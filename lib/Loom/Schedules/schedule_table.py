@@ -263,8 +263,14 @@ def preference_is_legal(policy, config, n, k, m_lo, m_hi):
     """Whether |config| is a legal schedule at N, K and every M in
     [m_lo, m_hi] for every decoded encoding, by the rules read_tables
     applies."""
-    if k % _common_block():
-        return False
+    return k % _common_block() == 0 and preference_fits(
+        policy, config, n, k, m_lo, m_hi
+    )
+
+
+def preference_fits(policy, config, n, k, m_lo, m_hi):
+    """Check the layout at the receiving shape. Only a listed training shape
+    needs K divisible by the common block size of every encoded format."""
     read = _read_f32_preference if policy == F32_POLICY else _read_preference
     try:
         for m in (m_lo, m_hi):

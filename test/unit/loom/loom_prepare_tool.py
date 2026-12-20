@@ -11,7 +11,8 @@ loom-link, for F32 and F16 output, prepares it with hip-loom-prepare, and
 checks prepared.json, dispatches.json and launch.json: every unit exists,
 every dispatch names a unit, a grid slot and its argument sources, the
 codebook table is the one fixed parameter, and the row count M stays a
-launch-time input. Structure only: exact bytes depend on the Loom pin.
+launch-time input. Also prepare an FP32 row preference at M=1, where
+unreachable multi-row kernels must not produce fixed-grid dispatches.
 """
 
 import argparse
@@ -123,6 +124,16 @@ def main():
     with tempfile.TemporaryDirectory(prefix="hip loom prepare ") as tmp:
         for storage in ("f32", "f16"):
             check(args.package, processor, storage, Path(tmp), libraries)
+        row_work = Path(tmp) / "single-row"
+        row_work.mkdir()
+        row_preference = Path(__file__).resolve().parent / "data/f32-row-at-one.loom"
+        check(
+            args.package,
+            processor,
+            "f32",
+            row_work,
+            [f"targets/{processor}_rules.loom", row_preference],
+        )
     print("hip-loom-prepare: ok")
 
 

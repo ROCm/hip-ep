@@ -1,16 +1,11 @@
 // Copyright (C) 2026 Advanced Micro Devices, Inc. All rights reserved.
 // Licensed under the MIT License.
 
-// Shared IQ2_XXS, IQ3_XXS and IQ3_S lookup, staging and contraction helpers.
-// Format helpers read fields from complete K256 blocks; contraction helpers return lane partials.
+// Staged-codebook (workgroup table layout 1) staging and contraction helpers.
+// The decoder reads group fields from complete K256 blocks; contraction helpers return lane partials.
 // The caller owns shape/storage validation, arithmetic permission, subgroup reduction and output publication.
 // Per-weight scaling and deferred scaling remain separate algorithms with different accumulator chains.
 // Do not infer arithmetic permission from an F32 result type or an F16 load.
-func.decl pure @hip_decoder_small_codebook_grid(%format: index) -> (i1)
-func.decl pure @hip_decoder_three_bit_separate_signs(%format: index) -> (i1)
-func.decl pure @hip_decoder_three_bit_codebook(%format: index) -> (i1)
-func.decl @hip_iq_unscaled_values4(%grid: vector<4xi8>,
-    %signs: index, %first: index) -> (vector<4xf32>)
 func.decl @hip_load_activation_row4(%half_storage: i1, %row_size: index, %row_origin: index, %i: index, %a: buffer) -> (vector<4xf32>)
 func.decl @hip_load_f16_components4(%row_size: index, %row_origin: index, %i: index, %a: buffer) -> (vector<4xf32>)
 
@@ -29,51 +24,23 @@ func.def public inline @hip_load_iq_activation4(%half_storage: i1, %row_size: in
   }
   func.return %values : vector<4xf32>
 }
-// IQ2_XXS/IQ3_XXS/IQ3_S cached headers and workgroup-grid contraction.
-func.decl @hip_iq_even_parity_signs(%code: index) -> (index)
-config.decl @gguf.table.iq3s_grid : index
-config.decl @gguf.table.iq2xxs_grid : index
-config.decl @gguf.table.iq3xxs_grid : index
+// Cached group headers and workgroup-grid contraction.
 func.decl @hip_accumulate4(%half_operands: i1, %a: vector<4xf32>,
     %w: vector<4xf32>, %acc: vector<4xf32>) -> (vector<4xf32>)
-func.decl @hip_bits(%value: index, %shift: index, %mask: index) -> (index)
-func.decl @hip_f16(%s: index, %b: view<[%s]xi8>, %i: index) -> (f32)
-func.decl @hip_u8(%s: index, %b: view<[%s]xi8>, %i: index) -> (index)
-func.decl @hip_u32(%s: index, %b: view<[%s]xi8>, %i: index) -> (i32)
-
-func.decl @hip_iq_values4(%grid: vector<4xi8>, %db: f32, %signs: index,
-    %lane: index) -> (vector<4xf32>)
 
 
 // All lanes must call this helper before any output-tail branch. The caller
-// selects IQ2_XXS, IQ3_XXS or IQ3_S with a compile-time format argument.
+// passes the decoder's group-grid workgroup table (hip_decoder_workgroup_table,
+// layout 1): its byte offset in the codebook parameter and its size, 1024 or
+// 2048 bytes.
 // Thread wave*width+lane copies one sixteen-byte chunk if it is inside the table.
-// IQ3_XXS copies 1024 bytes; IQ2_XXS and IQ3_S copy 2048 bytes.
-// The caller must supply at least 64 or 128 threads respectively to cover every chunk.
+// The caller must supply at least size / 16 threads to cover every chunk.
 // All threads reach the acquire/release workgroup barrier, including threads that copy no bytes.
-// The caller allocates the 2048-byte shared view. IQ3_XXS lookups never read its unused upper half.
-func.def public inline @hip_stage_codebook_grid(%format: index, %wave: index,
-    %lane: index, %width: index, %table_size: index,
+// The caller allocates the 2048-byte shared view. Lookups into a 1024-byte grid never read its unused upper half.
+func.def public inline @hip_stage_codebook_grid(%grid_start: index, %grid_size: index,
+    %wave: index, %lane: index, %width: index, %table_size: index,
     %tables: view<[%table_size]xi8>, %grid_view: view<2048xi8>) {
   %c16 = index.constant 16 : index
-  %iq3 = func.call pure @hip_decoder_small_codebook_grid(%format) : (index) -> (i1)
-  %iq3s = func.call pure @hip_decoder_three_bit_separate_signs(%format) : (index) -> (i1)
-  %c1024 = index.constant 1024 : index
-  %c2048 = index.constant 2048 : index
-  %grid_size = scf.select %iq3, %c1024, %c2048 : index
-  %grid_start = scf.if %iq3 -> (index) {
-    %v = config.get @gguf.table.iq3xxs_grid : index
-    scf.yield %v : index
-  } else {
-    %v = scf.if %iq3s -> (index) {
-      %s = config.get @gguf.table.iq3s_grid : index
-      scf.yield %s : index
-    } else {
-      %s = config.get @gguf.table.iq2xxs_grid : index
-      scf.yield %s : index
-    }
-    scf.yield %v : index
-  }
   %tid = index.madd %wave, %width, %lane : index
   %at = index.mul %tid, %c16 : index
   %last = index.sub %grid_size, %c16 : index
@@ -87,159 +54,15 @@ func.def public inline @hip_stage_codebook_grid(%format: index, %wave: index,
   func.return
 }
 
-// Read group 0..7 from one complete packed block and retain its reusable headers.
-// IQ2_XXS stores four grid indices and its sign/scale word together at byte 2+8*group.
-// IQ3 formats store eight low grid indices there, with separate sign fields.
-// IQ3_S also stores eight high-index bits per group and one four-bit scale per group.
-// Reconstruct each scale in F32. IQ2_XXS uses (d*(s+0.5))*0.25; IQ3_XXS uses (d*(s+0.5))*0.5.
-// IQ3_S uses d*(2*s+1). Keep the written multiplication order.
-// Return two raw header words, the sign/scale word, the F32 group scale and high-index bits.
-// quantization/ggml/iq.loom describes the complete packed layouts.
-func.def public inline @hip_staged_codebook_group_header(%format: index, %bs: index,
-    %packed: view<[%bs]xi8>, %group: index) -> (i32, i32, i32, f32, index) {
-  %c0 = index.constant 0 : index
-  %c1 = index.constant 1 : index
-  %c2 = index.constant 2 : index
-  %c4 = index.constant 4 : index
-  %c8 = index.constant 8 : index
-  %c66 = index.constant 66 : index
-  %c74 = index.constant 74 : index
-  %c106 = index.constant 106 : index
-  %small = func.call pure @hip_decoder_three_bit_separate_signs(%format) : (index) -> (i1)
-  %three = func.call pure @hip_decoder_three_bit_codebook(%format) : (index) -> (i1)
-  %header_offset = index.madd %group, %c8, %c2 : index
-  %header_bytes = vector.load %packed[%header_offset] : view<[%bs]xi8> -> vector<8xi8>
-  %header = vector.bitcast %header_bytes : vector<8xi8> to vector<2xi32>
-  %lo = vector.extract %header[0] : vector<2xi32> -> i32
-  %hi = vector.extract %header[1] : vector<2xi32> -> i32
-  %signscale = scf.if %three -> (i32) {
-    %base = scf.select %small, %c74, %c66 : index
-    %at = index.madd %group, %c4, %base : index
-    %word = func.call @hip_u32(%bs, %packed, %at) : (index, view<[%bs]xi8>, index) -> (i32)
-    scf.yield %word : i32
-  } else { scf.yield %hi : i32 }
-  %s28 = scalar.constant 28 : i32
-  %scale_bits = scalar.shrui %signscale, %s28 : i32
-  %sf = scalar.uitofp %scale_bits : i32 to f32
-  %half = scalar.constant 0.5 : f32
-  %quarter = scalar.constant 0.25 : f32
-  %fraction = scf.select %three, %half, %quarter : f32
-  %biased = scalar.addf %half, %sf : f32
-  %d = func.call @hip_f16(%bs, %packed, %c0) : (index, view<[%bs]xi8>, index) -> (f32)
-  %db, %high_codes = scf.if %small -> (f32, index) {
-    %sg = index.div %group, %c2 : index
-    %at = index.add %sg, %c106 : index
-    %sr = func.call @hip_u8(%bs, %packed, %at) : (index, view<[%bs]xi8>, index) -> (index)
-    %plane = index.rem %group, %c2 : index
-    %shift = index.mul %plane, %c4 : index
-    %mask = index.constant 15 : index
-    %scale = func.call @hip_bits(%sr, %shift, %mask) : (index, index, index) -> (index)
-    %odd = index.madd %scale, %c2, %c1 : index
-    %si = index.cast %odd : index to i32
-    %sf = scalar.uitofp %si : i32 to f32
-    %scaled = scalar.mulf %d, %sf : f32
-    %qh_at = index.add %group, %c66 : index
-    %qh = func.call @hip_u8(%bs, %packed, %qh_at) : (index, view<[%bs]xi8>, index) -> (index)
-    scf.yield %scaled, %qh : f32, index
-  } else {
-    %scaled = scalar.mulf %d, %biased : f32
-    %db = scalar.mulf %scaled, %fraction : f32
-    scf.yield %db, %c0 : f32, index
-  }
-  func.return %lo, %hi, %signscale, %db, %high_codes : i32, i32, i32, f32, index
-}
-
-// Decode eight weights from a cached header and the workgroup codebook.
-// The static unscaled flag selects sign insertion for deferred contractions.
-// Other callers apply db before sign-bit XOR, preserving negative scales.
-// The contraction continues to own operand rounding.
-// pair selects octet 0..3 within the cached 32-weight group.
-// IQ2_XXS selects one eight-byte entry. Each IQ3 format selects two four-byte entries.
-// IQ3_S adds one high bit to each index; its indices stay in 0..511.
-// XXS indices stay in 0..255. All complete loads fit the staged table.
-// XXS reconstructs eight signs with even parity; IQ3_S stores eight signs directly.
-func.def public inline @hip_staged_codebook_group_values8(%unscaled: i1, %format: index, %ts: index,
+// The decoder reads a staged-codebook group's header once per group
+// (hip_staged_codebook_group_header) and decodes each octet from it and the
+// staged grid (hip_staged_codebook_group_values8).
+func.decl @hip_staged_codebook_group_header(%format: index, %bs: index,
+    %packed: view<[%bs]xi8>, %group: index) -> (i32, i32, i32, f32, index)
+func.decl @hip_staged_codebook_group_values8(%unscaled: i1, %format: index, %ts: index,
     %t: view<[%ts]xi8>, %grid: view<2048xi8>, %lo: i32, %hi: i32,
     %signscale: i32, %db: f32, %high_codes: index, %pair: index)
-    -> (vector<4xf32>, vector<4xf32>) {
-  %c0 = index.constant 0 : index
-  %c1 = index.constant 1 : index
-  %c2 = index.constant 2 : index
-  %c4 = index.constant 4 : index
-  %c7 = index.constant 7 : index
-  %c8 = index.constant 8 : index
-  %c16 = index.constant 16 : index
-  %c256 = index.constant 256 : index
-  %small = func.call pure @hip_decoder_three_bit_separate_signs(%format) : (index) -> (i1)
-  %three = func.call pure @hip_decoder_three_bit_codebook(%format) : (index) -> (i1)
-  %sign_shift_index = index.mul %pair, %c7 : index
-  %sign_shift = index.cast %sign_shift_index : index to i32
-  %sign_word = scalar.shrui %signscale, %sign_shift : i32
-  %mask127 = scalar.constant 127 : i32
-  %sign_code = scalar.andi %sign_word, %mask127 : i32
-  %sign_code_index = index.cast %sign_code : i32 to index
-  %signs = scf.if %small -> (index) {
-    %byte_shift = index.mul %pair, %c8 : index
-    %shift = index.cast %byte_shift : index to i32
-    %word = scalar.shrui %signscale, %shift : i32
-    %mask = scalar.constant 255 : i32
-    %byte = scalar.andi %word, %mask : i32
-    %signs = index.cast %byte : i32 to index
-    scf.yield %signs : index
-  } else {
-    %signs = func.call @hip_iq_even_parity_signs(%sign_code_index) : (index) -> (index)
-    scf.yield %signs : index
-  }
-  %word, %shift_index = scf.if %three -> (i32, index) {
-    %upper = index.cmp uge, %pair, %c2 : index
-    %word = scf.select %upper, %hi, %lo : i32
-    %part = index.rem %pair, %c2 : index
-    %shift = index.mul %part, %c16 : index
-    scf.yield %word, %shift : i32, index
-  } else {
-    %shift = index.mul %pair, %c8 : index
-    scf.yield %lo, %shift : i32, index
-  }
-  %shift = index.cast %shift_index : index to i32
-  %indices = scalar.shrui %word, %shift : i32
-  %mask255 = scalar.constant 255 : i32
-  %index0 = scalar.andi %indices, %mask255 : i32
-  %gi0 = index.cast %index0 : i32 to index
-  %g0, %g1 = scf.if %three -> (index, index) {
-    %eight = scalar.constant 8 : i32
-    %shifted = scalar.shrui %indices, %eight : i32
-    %index1 = scalar.andi %shifted, %mask255 : i32
-    %gi1 = index.cast %index1 : i32 to index
-    %q0, %q1 = scf.if %small -> (index, index) {
-      %bit0 = index.mul %pair, %c2 : index
-      %bit1 = index.add %bit0, %c1 : index
-      %h0 = func.call @hip_bits(%high_codes, %bit0, %c1) : (index, index, index) -> (index)
-      %h1 = func.call @hip_bits(%high_codes, %bit1, %c1) : (index, index, index) -> (index)
-      %q0 = index.madd %h0, %c256, %gi0 : index
-      %q1 = index.madd %h1, %c256, %gi1 : index
-      scf.yield %q0, %q1 : index, index
-    } else { scf.yield %gi0, %gi1 : index, index }
-    %g0 = index.mul %q0, %c4 : index
-    %g1 = index.mul %q1, %c4 : index
-    scf.yield %g0, %g1 : index, index
-  } else {
-    %g0 = index.mul %gi0, %c8 : index
-    %g1 = index.add %g0, %c4 : index
-    scf.yield %g0, %g1 : index, index
-  }
-  %grid0 = vector.load %grid[%g0] : view<2048xi8> -> vector<4xi8>
-  %grid1 = vector.load %grid[%g1] : view<2048xi8> -> vector<4xi8>
-  %w0, %w1 = scf.if %unscaled -> (vector<4xf32>, vector<4xf32>) {
-    %w0 = func.call @hip_iq_unscaled_values4(%grid0, %signs, %c0) : (vector<4xi8>, index, index) -> (vector<4xf32>)
-    %w1 = func.call @hip_iq_unscaled_values4(%grid1, %signs, %c4) : (vector<4xi8>, index, index) -> (vector<4xf32>)
-    scf.yield %w0, %w1 : vector<4xf32>, vector<4xf32>
-  } else {
-    %w0 = func.call @hip_iq_values4(%grid0, %db, %signs, %c0) : (vector<4xi8>, f32, index, index) -> (vector<4xf32>)
-    %w1 = func.call @hip_iq_values4(%grid1, %db, %signs, %c4) : (vector<4xi8>, f32, index, index) -> (vector<4xf32>)
-    scf.yield %w0, %w1 : vector<4xf32>, vector<4xf32>
-  }
-  func.return %w0, %w1 : vector<4xf32>, vector<4xf32>
-}
+    -> (vector<4xf32>, vector<4xf32>)
 
 // Start the local dot at zero and visit the eight products in order 7, 6, ..., 0.
 // Each step is an F32 FMA. Then update acc with one F32 fma(scale, dot, acc).
@@ -473,4 +296,49 @@ func.def public inline @hip_dot_staged_codebook_pair(%half_storage: i1, %format:
   %paired = scalar.constant true : i1
   %result0, %result1 = func.call @hip_dot_staged_codebook_columns(%half_storage, %format, %k, %row, %col0, %col1, %paired, %lane, %wave_width, %as, %ps, %bs, %ts, %half_operands, %defer_scale, %a, %b, %t, %grid) : (i1, index, index, index, index, index, i1, index, index, index, index, index, index, i1, i1, buffer, view<[%ps]xi8>, view<[%ts]xi8>, view<2048xi8>) -> (f32, f32)
   func.return %result0, %result1 : f32, f32
+}
+
+func.decl @hip_decode8_codebook_group(%format: index, %bs: index,
+    %packed: view<[%bs]xi8>, %group: index, %pair: index, %ts: index, %tables: view<[%ts]xi8>) -> (vector<4xf32>, vector<4xf32>)
+
+// The staged FP16 row stores octets in [block][pair][lane] order.
+func.def public inline @hip_dot_codebook_subwave(%format: index, %k: index, %col: index, %local_lane: index,
+    %ps: index, %bs: index, %ts: index, %a: buffer, %b: view<[%ps]xi8>,
+    %tables: view<[%ts]xi8>) -> (f32) {
+  %zero = index.constant 0 : index
+  %one = index.constant 1 : index
+  %four = index.constant 4 : index
+  %eight = index.constant 8 : index
+  %block_elements = index.constant 256 : index
+  %round_to_half = scalar.constant true : i1
+  %pieces = index.constant 4 : index
+  %blocks = index.div %k, %block_elements : index
+  %col_block = index.mul %col, %blocks : index
+  %zeros = vector.splatf 0.0 : vector<4xf32>
+  %sums = scf.for %block = [%zero to %blocks step %one](%running = %zeros : vector<4xf32>) -> (vector<4xf32>) {
+    %address = index.add %col_block, %block : index
+    %offset = index.mul %address, %bs : index
+    %packed = view.subview %b[%offset] : view<[%ps]xi8> -> view<[%bs]xi8>
+    %origin = index.mul %block, %block_elements : index
+    %complete = scf.for %j = [%zero to %pieces step %one](%acc = %running : vector<4xf32>) -> (vector<4xf32>) unroll {
+      %staged = index.madd %j, %eight, %local_lane : index
+      %first = index.mul %staged, %eight : index
+      %second = index.add %first, %four : index
+      %a0 = func.call @hip_load_f16_components4(%block_elements, %origin, %first, %a) : (index, index, index, buffer) -> (vector<4xf32>)
+      %a1 = func.call @hip_load_f16_components4(%block_elements, %origin, %second, %a) : (index, index, index, buffer) -> (vector<4xf32>)
+      %w0, %w1 = func.call @hip_decode8_codebook_group(%format, %bs, %packed, %local_lane, %j, %ts, %tables) : (index, index, view<[%bs]xi8>, index, index, index, view<[%ts]xi8>) -> (vector<4xf32>, vector<4xf32>)
+      %lo = func.call @hip_accumulate4(%round_to_half, %a0, %w0, %acc) : (i1, vector<4xf32>, vector<4xf32>, vector<4xf32>) -> (vector<4xf32>)
+      %hi = func.call @hip_accumulate4(%round_to_half, %a1, %w1, %lo) : (i1, vector<4xf32>, vector<4xf32>, vector<4xf32>) -> (vector<4xf32>)
+      scf.yield %hi : vector<4xf32>
+    }
+    scf.yield %complete : vector<4xf32>
+  }
+  %a0 = vector.extract %sums[0] : vector<4xf32> -> f32
+  %a1 = vector.extract %sums[1] : vector<4xf32> -> f32
+  %a2 = vector.extract %sums[2] : vector<4xf32> -> f32
+  %a3 = vector.extract %sums[3] : vector<4xf32> -> f32
+  %lo = scalar.addf %a0, %a1 : f32
+  %hi = scalar.addf %a2, %a3 : f32
+  %sum = scalar.addf %lo, %hi : f32
+  func.return %sum : f32
 }

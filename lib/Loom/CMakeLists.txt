@@ -13,26 +13,64 @@ if(NOT HIP_EP_LOOM_TOOLCHAIN)
   message(FATAL_ERROR "HIP_EP_ENABLE_LOOM requires HIP_EP_LOOM_TOOLCHAIN")
 endif()
 
-# The toolchain must be the pinned revision and tree, and its tools the ones
-# the manifest names.
-set(_loom_pin_file "${CMAKE_CURRENT_SOURCE_DIR}/Toolchain/pin.json")
+# The third_party/hrx-system gitlink is the pin. The submodule must be checked
+# out at that commit, and the toolchain must have been built from that
+# checkout: its manifest records the revision and tree build_toolchain.py built.
+set(_loom_source "${PROJECT_SOURCE_DIR}/third_party/hrx-system")
 set(_loom_manifest_file "${HIP_EP_LOOM_TOOLCHAIN}/toolchain.json")
+find_package(Git REQUIRED)
+execute_process(
+  COMMAND "${GIT_EXECUTABLE}" -C "${PROJECT_SOURCE_DIR}"
+          ls-files --stage -- third_party/hrx-system
+  OUTPUT_VARIABLE _loom_gitlink OUTPUT_STRIP_TRAILING_WHITESPACE
+  RESULT_VARIABLE _loom_git_result)
+if(NOT _loom_git_result EQUAL 0 OR
+   NOT _loom_gitlink MATCHES "^160000 ([0-9a-f]+) ")
+  message(FATAL_ERROR "No third_party/hrx-system gitlink in ${PROJECT_SOURCE_DIR}")
+endif()
+set(_loom_pinned "${CMAKE_MATCH_1}")
+# Without its own .git, git -C would read the hip-ep checkout instead.
+if(NOT EXISTS "${_loom_source}/.git")
+  message(FATAL_ERROR
+    "third_party/hrx-system is not a git checkout. Run:\n"
+    "  git submodule update --init --depth 1 third_party/hrx-system")
+endif()
+execute_process(
+  COMMAND "${GIT_EXECUTABLE}" -C "${_loom_source}" rev-parse HEAD "HEAD^{tree}"
+          --git-path HEAD
+  OUTPUT_VARIABLE _loom_checkout OUTPUT_STRIP_TRAILING_WHITESPACE
+  RESULT_VARIABLE _loom_git_result)
+string(REPLACE "\n" ";" _loom_checkout "${_loom_checkout}")
+list(LENGTH _loom_checkout _loom_checkout_length)
+if(NOT _loom_git_result EQUAL 0 OR NOT _loom_checkout_length EQUAL 3)
+  message(FATAL_ERROR "Cannot read the third_party/hrx-system checkout")
+endif()
+list(GET _loom_checkout 0 _loom_revision)
+list(GET _loom_checkout 1 _loom_tree)
+list(GET _loom_checkout 2 _loom_head_file)
+if(NOT IS_ABSOLUTE "${_loom_head_file}")
+  set(_loom_head_file "${_loom_source}/${_loom_head_file}")
+endif()
+if(NOT _loom_revision STREQUAL _loom_pinned)
+  message(FATAL_ERROR
+    "third_party/hrx-system is at ${_loom_revision}, but its gitlink pins "
+    "${_loom_pinned}. Run:\n  git submodule update --depth 1 third_party/hrx-system")
+endif()
+# Moving the checkout rewrites its HEAD file; rebuilding the toolchain rewrites
+# the manifest.
 set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS
-  "${_loom_pin_file}" "${_loom_manifest_file}")
-file(READ "${_loom_pin_file}" _loom_pin)
+  "${_loom_head_file}" "${_loom_manifest_file}")
 file(READ "${_loom_manifest_file}" _loom_manifest)
-foreach(_field revision tree)
-  string(JSON _expected GET "${_loom_pin}" ${_field})
-  if(_field STREQUAL "revision")
-    string(JSON _actual GET "${_loom_manifest}" source)
-  else()
-    string(JSON _actual GET "${_loom_manifest}" tree)
-  endif()
-  if(NOT _expected STREQUAL _actual)
-    message(FATAL_ERROR
-      "Loom toolchain ${_field} ${_actual} does not match pin.json (${_expected})")
-  endif()
-endforeach()
+string(JSON _loom_built_revision GET "${_loom_manifest}" source)
+string(JSON _loom_built_tree GET "${_loom_manifest}" tree)
+if(NOT _loom_built_revision STREQUAL _loom_revision OR
+   NOT _loom_built_tree STREQUAL _loom_tree)
+  message(FATAL_ERROR
+    "The Loom toolchain in ${HIP_EP_LOOM_TOOLCHAIN} was built from "
+    "${_loom_built_revision} (tree ${_loom_built_tree}), not the pinned "
+    "third_party/hrx-system ${_loom_revision} (tree ${_loom_tree}); rebuild it "
+    "with lib/Loom/Toolchain/build_toolchain.py")
+endif()
 
 # hip-loom-prepare is built inside the toolchain from Tools/prepare: the
 # toolchain must have been built from the sources in this tree

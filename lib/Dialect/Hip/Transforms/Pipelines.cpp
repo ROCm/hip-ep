@@ -750,6 +750,7 @@ void mlir::hip::addRocMlirFusionPasses(
   pm.addNestedPass<func::FuncOp>(createMergeSiblingMatmulsPass());
   if (winograd)
     pm.addNestedPass<func::FuncOp>(createWinogradConvPass());
+  pm.addNestedPass<func::FuncOp>(createRocMlirMaxPoolAsViewsPass());
   pm.addNestedPass<func::FuncOp>(createHoistPointwiseOverViewsPass());
   pm.addNestedPass<func::FuncOp>(createRocMlirPrepareQuantPass());
   pm.addNestedPass<func::FuncOp>(createFuseRocMlirElementwisePass());

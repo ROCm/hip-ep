@@ -5,35 +5,51 @@ Licensed under the MIT License.
 # Loom toolchain
 
 The Loom backend (`HIP_EP_ENABLE_LOOM=ON`) compiles packed matmuls with Loom
-tools built from one pinned [ROCm/hrx-system](https://github.com/ROCm/hrx-system)
-commit. [pin.json](pin.json) records the repository, the revision and its Git
-tree; the build checks all three.
+tools built from one pinned hrx-system commit. The source is the
+`third_party/hrx-system` submodule, and its gitlink is the pin. Only Loom
+builds need it; builds without Loom never read it.
 
 ```sh
+git submodule update --init --depth 1 third_party/hrx-system
 python3 lib/Loom/Toolchain/build_toolchain.py \
-  --work /path/to/new/work-dir --prefix /path/to/toolchain --jobs 8 -- \
+  --work /path/to/new/build-dir --prefix /path/to/toolchain --jobs 8 -- \
   -DCMAKE_C_COMPILER=<clang> -DCMAKE_CXX_COMPILER=<clang++> -DIREE_ROCM_PATH=<rocm>
 ```
 
-`--repository <URL or local mirror>` fetches the same revision from elsewhere.
+`--depth 1` fetches only the pinned commit; without it, Git also fetches the
+commit's whole history. `build.py` runs that command itself for a Loom build
+(`--cmake_extra_defines HIP_EP_ENABLE_LOOM=ON`) when the submodule is not
+initialized.
+The builder fetches nothing. It builds the submodule checkout and refuses one
+that is not at the gitlink's commit or has local changes. `--source <checkout>`
+builds another hrx-system checkout under the same check, such as an existing
+clone during development.
 `--targets` lists the AMDGPU processors the tools can generate code for
 (default `gfx1151;gfx1201`, the boards the recipes are qualified on); the
 backend compiles packed matmuls only for those processors.
 The builder installs the tools under `<prefix>/bin` and writes
-`<prefix>/toolchain.json` with the revision, tree, targets and each tool's
-SHA-256.
-Configure hip-ep with `-DHIP_EP_ENABLE_LOOM=ON -DHIP_EP_LOOM_TOOLCHAIN=<prefix>`;
-configuration fails if the manifest does not match `pin.json` or a tool's hash.
-Only model compilation runs the tools; inference does not need them.
+`<prefix>/toolchain.json` with the checkout's revision and tree, the targets
+and each tool's SHA-256.
+Configure hip-ep with `-DHIP_EP_ENABLE_LOOM=ON -DHIP_EP_LOOM_TOOLCHAIN=<prefix>`.
+Configuration fails early, with the command above, when the submodule is not
+initialized. It also fails when the checkout is not at the gitlink's commit,
+when the manifest names another revision or tree, or when a tool's hash
+differs. Only model compilation runs the tools; inference does not need them.
+
+**Moving the pin.** Fetch and check out the new commit in the submodule
+(`git -C third_party/hrx-system fetch --depth 1 origin <commit>`, then
+`git -C third_party/hrx-system checkout <commit>`), commit the gitlink with
+`git add third_party/hrx-system`, and rebuild the toolchain.
 
 **Required Loom change.** Packed matmuls need ROCm/hrx-system#3770 (issue-time
 scalars for compiled commands), which is not merged yet. The pin is therefore
 ROCm/hrx-system `main` at `4736594d` (which already has ROCm/hrx-system#3802,
 keeping compile time low for kernels that specialize many inlined branches on
 a launch parameter) plus #3770 rebased as one commit, published as the tag
-`hip-ep-pin-4` of the public fork https://github.com/fhanuman/hrx-system. When
-#3770 merges, a one-line change moves `pin.json` to that ROCm/hrx-system
-commit.
+`hip-ep-pin-4` of the public fork https://github.com/fhanuman/hrx-system,
+which `.gitmodules` names. When #3770 merges, a follow-up points the
+submodule's URL in `.gitmodules` at ROCm/hrx-system and moves the gitlink to
+the merged commit.
 
 **hip-loom-prepare.** The builder also builds `hip-loom-prepare` from
 `lib/Loom/Tools/prepare` inside the Loom build and records a hash of

@@ -347,14 +347,6 @@ size_t preloadSizes() {
   return sizes;
 }
 
-long processId() {
-#ifdef _WIN32
-  return static_cast<long>(_getpid());
-#else
-  return static_cast<long>(::getpid());
-#endif
-}
-
 /// Whether `line` is a split signature (hex digits), so a damaged list never
 /// names a path.
 bool isSignature(const std::string &line) {
@@ -389,8 +381,9 @@ void recordStaticSize(const fs::path &cache, const std::string &name,
   if (sizes.size() > kKept)
     sizes.erase(sizes.begin(), sizes.end() - kKept);
   const fs::path list = cache / ("d" + name + ".static");
-  const fs::path aside =
-      fs::path(list.string() + "." + std::to_string(processId()) + ".tmp");
+  // A name of this write's own: two Engines of one process may record sizes
+  // for the same name at once.
+  const fs::path aside = fs::path(list.string() + ".tmp." + uniqueSuffix());
   {
     std::ofstream out(aside, std::ios::trunc);
     for (const std::string &size : sizes)

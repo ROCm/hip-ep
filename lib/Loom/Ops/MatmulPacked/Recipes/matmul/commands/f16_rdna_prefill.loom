@@ -7,9 +7,9 @@ template.decl @hip.packed.f16.matrix_choice(%format: index, %n: index, %k: index
 template.decl @hip.packed.f16.matrix_tile(%format: index, %n: index, %k: index, %slot: index) -> (index, index, index)
 func.decl pure @hip_wmma_wide_supported(%k: index, %stage_k: index, %tile_m: index) -> (i1)
 func.decl pure @hip_matmul_use_large_square(%m: index, %n: index) -> (i1)
-func.decl pure @hip_f16_exact_tile_columns(%format: index, %n: index, %k: index) -> (index)
+func.decl pure @hip_f16_exact_tile_columns(%format: index, %n: index, %k: index, %block_elements: index) -> (index)
 func.decl pure @hip_f16_rectangle_min_rows(%format: index, %n: index, %k: index) -> (index)
-func.decl pure @hip_f16_wide_min_rows(%format: index, %n: index, %k: index) -> (index)
+func.decl pure @hip_f16_wide_min_rows(%format: index, %n: index, %k: index, %block_elements: index) -> (index)
 func.decl pure @hip_f16_wide_geometry(%format: index, %n: index, %k: index) -> (index, index)
 kernel.decl @packed_matmul_wmma_f16(%m: index, %n: index) launch(
     %format: index, %n: index, %k: index, %block_elements: index,
@@ -65,7 +65,7 @@ command.def public @packed_matmul_f16_prefill(%format: index, %n: index, %k: ind
   %tables = command.parameter %parameters, "data/codebooks.bin" : view<[%table_size]xi8>
   %zero = index.constant 0 : index
   // Static preferences prune unused variants. M is tested only in a retained site.
-  %exact_columns = func.call pure @hip_f16_exact_tile_columns(%format, %n, %k) : (index, index, index) -> (index)
+  %exact_columns = func.call pure @hip_f16_exact_tile_columns(%format, %n, %k, %block_elements) : (index, index, index, index) -> (index)
   %n256 = index.constant 256 : index
   %n128 = index.constant 128 : index
   %n64 = index.constant 64 : index
@@ -123,7 +123,7 @@ command.def public @packed_matmul_f16_prefill(%format: index, %n: index, %k: ind
   } else {
     scf.yield %regular_m : index
   }
-  %wide_min_rows = func.call pure @hip_f16_wide_min_rows(%format, %n, %k) : (index, index, index) -> (index)
+  %wide_min_rows = func.call pure @hip_f16_wide_min_rows(%format, %n, %k, %block_elements) : (index, index, index, index) -> (index)
   %wide_stage_k, %wide_tile_m = func.call pure @hip_f16_wide_geometry(%format, %n, %k) : (index, index, index) -> (index, index)
   %wide_min_enabled = index.cmp ne, %wide_min_rows, %zero : index
   %wide_exact_enabled = index.cmp eq, %exact_columns, %n128 : index

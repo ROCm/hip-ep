@@ -31,11 +31,19 @@ set(CMAKE_CXX_STANDARD_REQUIRED ON)
 set(CMAKE_CXX_EXTENSIONS OFF)
 
 # The Loom compiler backend for hip.matmul_packed
-# (docs/design/packed-matmul-loom-backend.md). Needs a toolchain built by
-# lib/Loom/Toolchain/build_toolchain.py.
+# (docs/design/packed-matmul-loom-backend.md). Needs the Loom compiler source,
+# the third_party/hrx-system submodule, and a toolchain built from it by
+# lib/Loom/Toolchain/build_toolchain.py. Builds without Loom never read the
+# submodule.
 option(HIP_EP_ENABLE_LOOM "Compile packed matmuls with the Loom backend" OFF)
 if(HIP_EP_ENABLE_LOOM AND NOT CMAKE_SYSTEM_NAME STREQUAL "Linux")
   message(FATAL_ERROR "HIP_EP_ENABLE_LOOM requires Linux (ROCr)")
+endif()
+if(HIP_EP_ENABLE_LOOM AND
+   NOT EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/third_party/hrx-system/CMakeLists.txt")
+  message(FATAL_ERROR
+    "HIP_EP_ENABLE_LOOM needs the Loom compiler source in third_party/hrx-system. "
+    "Run:\n  git submodule update --init --depth 1 third_party/hrx-system")
 endif()
 
 # Compile the experimental implementation; runtime dispatch remains opt-in.
