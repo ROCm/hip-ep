@@ -156,6 +156,15 @@ void testArtifactTarget() {
   expectEq(rocMlirArtifactTarget(), "", "empty target with rocMLIR off");
   expectEq(rocMlirArtifactTargetFor(&twentyCU), "",
            "empty target with rocMLIR off, whatever the count");
+
+  setEnv("HIPDNN_EP_DEMOTE_F64", "0");
+  expectEq(rocMlirArtifactTarget(), "+no-demote-f64",
+           "+no-demote-f64 suffix with HIPDNN_EP_DEMOTE_F64=0 and rocMLIR off");
+  setEnv("HIPDNN_EP_ROCMLIR", "1");
+  expectEq(rocMlirArtifactTargetFor(&twentyCU), "gfx9999+cu=20+no-demote-f64",
+           "+no-demote-f64 suffix with HIPDNN_EP_DEMOTE_F64=0 and rocMLIR on");
+  setEnv("HIPDNN_EP_DEMOTE_F64", nullptr);
+  setEnv("HIPDNN_EP_ROCMLIR", nullptr);
 }
 
 // The provider options reach the target string: the level-1 pass and the

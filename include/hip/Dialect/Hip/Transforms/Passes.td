@@ -52,8 +52,9 @@ def SimplifyOnnxPass : Pass<"simplify-onnx", "mlir::ModuleOp"> {
           that type-donor slot.
 
       * f64 -> f32 demotion
-          The GPU runtime has no f64 cast kernels, and double precision is
-          rarely meaningful for compute inside an f32/f16 graph (the usual
+          The GPU runtime has f32 <-> f64 (and bf16 <-> f64) casts, but lacks
+          f16 <-> f64 casts and f64 kernels for most ops. Double precision is
+          also rarely meaningful for compute inside an f32/f16 graph (the usual
           source is a mixed-precision normalization that casts to double,
           reduces, and casts back). When a function's own signature has no
           f64 tensor, every f64 tensor value in its body becomes f32:
@@ -63,12 +64,14 @@ def SimplifyOnnxPass : Pass<"simplify-onnx", "mlir::ModuleOp"> {
           untouched when f64 crosses its boundary (arguments, results,
           block arguments, calls, regions), a constant cannot be rewritten
           inline, the function has an f64 onnx.Range (rounding its bounds
-          changes the produced sequence), or an op that touches f64 produces
-          an integer or BOOL result (rounding can change a cast, comparison,
-          or index; onnx.Shape and onnx.Size are exempt), an f64 constant
-          would overflow to infinity or underflow to 0 in f32, or it casts an
-          integer wider than 24 bits to f64 (f32 cannot represent all such
-          integers), so no caller/callee type mismatch can result.
+          changes the produced sequence), an f64 Floor/Ceil/Round/Sign/Mod
+          (rounding can flip integer or zero boundaries), an op that touches
+          f64 produces an integer or BOOL result (rounding can change a cast,
+          comparison, or index; onnx.Shape, onnx.Size, and exact-in-f32
+          ArgMax/ArgMin inputs are exempt), an f64 constant would overflow to
+          infinity or underflow to 0 in f32, or it casts an integer wider than
+          24 bits to f64 (f32 cannot represent all such integers), so no
+          caller/callee type mismatch can result.
 
     Future-friendly: additional simplifiers (e.g. onnx.EyeLike /
     onnx.RandomNormalLike, which are similar shape/type-donor patterns)

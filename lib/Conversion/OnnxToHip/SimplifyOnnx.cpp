@@ -109,10 +109,12 @@ static void simplifyCastLike(mlir::func::FuncOp funcOp) {
 
 // f64 -> f32 demotion.
 //
-// The runtime has no f64 cast kernels, and double precision is not meaningful
-// for compute that sits inside an f32/f16 graph: the typical producer is a
-// mixed-precision normalization that casts to double, reduces, and casts back.
-// Demoting keeps the whole region on f32 kernels that exist and are faster.
+// The runtime has f32 <-> f64 (and bf16 <-> f64) casts, but lacks f16 <-> f64
+// casts and f64 kernels for most ops. Double precision is also rarely
+// meaningful for compute that sits inside an f32/f16 graph: the typical
+// producer is a mixed-precision normalization that casts to double, reduces,
+// and casts back. Demoting keeps the whole region on f32 kernels that exist
+// and are faster.
 //
 // Scope is deliberately per function and all-or-nothing: a function is
 // rewritten only when its own signature has no f64 tensor, every op that
@@ -190,6 +192,76 @@ static bool isShapeOnly(llvm::StringRef opName) {
   return opName == "onnx.Shape" || opName == "onnx.Size";
 }
 
+// Elementwise ops whose output jumps at integer or zero boundaries; f32
+// rounding before the op can flip the result even though the output is float.
+static bool isBoundarySensitiveOp(llvm::StringRef opName) {
+  return opName == "onnx.Floor" || opName == "onnx.Ceil" ||
+         opName == "onnx.Round" || opName == "onnx.Sign" ||
+         opName == "onnx.Mod";
+}
+
+static bool isExactF32Value(const llvm::APFloat &value) {
+  if (!value.isFinite())
+    return false;
+  llvm::APFloat narrowed = value;
+  bool losesInfo = false;
+  narrowed.convert(llvm::APFloat::IEEEsingle(),
+                   llvm::APFloat::rmNearestTiesToEven, &losesInfo);
+  return !losesInfo;
+}
+
+static bool isExactF32Constant(mlir::Value v) {
+  mlir::Operation *def = v.getDefiningOp();
+  if (!def || def->getName().getStringRef() != "onnx.Constant")
+    return false;
+  auto dense =
+      mlir::dyn_cast_or_null<mlir::DenseFPElementsAttr>(def->getAttr("value"));
+  if (!dense || !dense.getElementType().isF64())
+    return false;
+  return dense.isSplat()
+             ? isExactF32Value(dense.getSplatValue<llvm::APFloat>())
+             : llvm::all_of(dense.getValues<llvm::APFloat>(), isExactF32Value);
+}
+
+static bool isExactF32CastFromNarrow(mlir::Value v) {
+  mlir::Operation *def = v.getDefiningOp();
+  if (!def || def->getName().getStringRef() != "onnx.Cast" ||
+      def->getNumOperands() < 1)
+    return false;
+  auto inTy = mlir::dyn_cast<mlir::TensorType>(def->getOperand(0).getType());
+  if (!inTy)
+    return false;
+  mlir::Type elem = inTy.getElementType();
+  if (elem.isF16() || elem.isBF16())
+    return true;
+  if (auto intTy = mlir::dyn_cast<mlir::IntegerType>(elem))
+    return intTy.getWidth() <= 24;
+  return false;
+}
+
+// Allow ArgMax/ArgMin on f64 when the input comes directly from a narrower
+// exact-in-f32 cast, optionally shifted by an exact-in-f32 constant (e.g. a
+// mask offset like [-500, 0, 0, 0] added to fp16 logits).
+static bool isExactF32ArgMax(mlir::Operation *op) {
+  llvm::StringRef name = op->getName().getStringRef();
+  if ((name != "onnx.ArgMax" && name != "onnx.ArgMin") ||
+      op->getNumOperands() < 1)
+    return false;
+  mlir::Value input = op->getOperand(0);
+  if (isExactF32CastFromNarrow(input))
+    return true;
+  mlir::Operation *def = input.getDefiningOp();
+  if (!def ||
+      (def->getName().getStringRef() != "onnx.Add" &&
+       def->getName().getStringRef() != "onnx.Sub") ||
+      def->getNumOperands() != 2)
+    return false;
+  mlir::Value lhs = def->getOperand(0);
+  mlir::Value rhs = def->getOperand(1);
+  return (isExactF32CastFromNarrow(lhs) && isExactF32Constant(rhs)) ||
+         (isExactF32CastFromNarrow(rhs) && isExactF32Constant(lhs));
+}
+
 static bool canDemoteF64(mlir::func::FuncOp funcOp) {
   mlir::FunctionType sig = funcOp.getFunctionType();
   if (llvm::any_of(sig.getInputs(), isF64Tensor) ||
@@ -219,13 +291,15 @@ static bool canDemoteF64(mlir::func::FuncOp funcOp) {
     if (op->getName().getStringRef() == "onnx.Range" ||
         op->getName().getStringRef() == "onnx.NonZero")
       blocked = true;
+    if (isBoundarySensitiveOp(op->getName().getStringRef()))
+      blocked = true;
     // Rounding to f32 can change an integer or BOOL result even when the f64
     // values are distinct: a cast can cross an integer boundary (1.99999999
     // becomes 2.0), a comparison of 16777216 and 16777217 becomes equal, and a
     // tiny nonzero constant underflows to 0 before NonZero, ArgMax or a BOOL
     // mask. Keep such functions at f64.
     if (hasIntegerElement(op->getResultTypes()) &&
-        !isShapeOnly(op->getName().getStringRef()))
+        !isShapeOnly(op->getName().getStringRef()) && !isExactF32ArgMax(op))
       blocked = true;
     // Only casts to a float type may be demoted.
     if (op->getName().getStringRef() == "onnx.Cast" &&
@@ -319,6 +393,10 @@ static void demoteF64ToF32(mlir::func::FuncOp funcOp) {
     cast->getResult(0).replaceAllUsesWith(cast->getOperand(0));
     cast->erase();
   }
+
+  if (!f64Ops.empty())
+    llvm::errs() << "simplify-onnx: demoted " << f64Ops.size()
+                 << " f64 ops to f32 in @" << funcOp.getName() << "\n";
 }
 
 //===----------------------------------------------------------------------===//

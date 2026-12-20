@@ -235,6 +235,11 @@ resolveRocMlirSettings(const std::optional<std::string> &rocmlirOption,
   return settings;
 }
 
+static bool demoteF64Enabled() {
+  std::string v = hip_get_env("HIPDNN_EP_DEMOTE_F64");
+  return v.empty() || hip_value_is_on(v);
+}
+
 std::string rocMlirArtifactTargetFor(const RocMlirSettings &settings,
                                      int64_t (*numCU)()) {
 #ifdef ENABLE_ROCMLIRTRITON
@@ -282,12 +287,16 @@ std::string rocMlirArtifactTargetFor(const RocMlirSettings &settings,
     // different artifact.
     if (!target.empty() && winogradRequested(mlir::hip::resolveRocMlirArch()))
       target += "+winograd";
+    if (!target.empty() && !demoteF64Enabled())
+      target += "+no-demote-f64";
     return target;
   }
 #else
   (void)settings;
   (void)numCU;
 #endif
+  if (!demoteF64Enabled())
+    return "+no-demote-f64";
   return "";
 }
 
@@ -580,7 +589,7 @@ bool CompilerDriver::runMLIRPasses(
 
     {
       mlir::PassManager headPm(module.getContext());
-      mlir::hip::buildOnnxToHipPipelineHead(headPm);
+      mlir::hip::buildOnnxToHipPipelineHead(headPm, demoteF64Enabled());
       // rocMLIR convolutions run in proportion to their outputs, so here a
       // slice that steps over output positions also becomes the stride of
       // the convolution it reads (the shared head leaves the step).
@@ -827,6 +836,7 @@ bool CompilerDriver::runMLIRPasses(
         mlir::hip::kDefaultExternalizeMinNumElements;
     onnxToHipOpts.skipConstantData = options.skip_constant_data;
     onnxToHipOpts.qmoeExpertOffload = options.qmoe_expert_offload;
+    onnxToHipOpts.demoteF64 = demoteF64Enabled();
 
     mlir::hip::buildOnnxToHipPipeline(pm, onnxToHipOpts, fileSystem_);
 

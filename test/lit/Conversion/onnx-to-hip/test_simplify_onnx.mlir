@@ -403,4 +403,68 @@ module {
   // CHECK-LABEL: func.func @demote_f64_ui8_cast
   // CHECK: "onnx.Cast"(%{{.*}}) {to = 1 : si64} : (tensor<4xui8>) -> tensor<4xf32>
   // CHECK: "onnx.Neg"(%{{.*}}) : (tensor<4xf32>) -> tensor<4xf32>
+
+  // -------------------------------------------------------------------------
+  // Case 19: Floor, Ceil, Round, Sign, and Mod jump at integer or zero
+  // boundaries, so f32 rounding before them can flip the result. Keep f64.
+  // -------------------------------------------------------------------------
+  func.func @keep_f64_floor(%x: tensor<4xf32>) -> tensor<4xf32> {
+    %d = "onnx.Cast"(%x) {to = 11 : si64} : (tensor<4xf32>) -> tensor<4xf64>
+    %fl = "onnx.Floor"(%d) : (tensor<4xf64>) -> tensor<4xf64>
+    %f = "onnx.Cast"(%fl) {to = 1 : si64} : (tensor<4xf64>) -> tensor<4xf32>
+    return %f : tensor<4xf32>
+  }
+
+  // CHECK-LABEL: func.func @keep_f64_floor
+  // CHECK: "onnx.Floor"(%{{.*}}) : (tensor<4xf64>) -> tensor<4xf64>
+
+  func.func @keep_f64_sign(%x: tensor<4xf32>) -> tensor<4xf32> {
+    %d = "onnx.Cast"(%x) {to = 11 : si64} : (tensor<4xf32>) -> tensor<4xf64>
+    %s = "onnx.Sign"(%d) : (tensor<4xf64>) -> tensor<4xf64>
+    %f = "onnx.Cast"(%s) {to = 1 : si64} : (tensor<4xf64>) -> tensor<4xf32>
+    return %f : tensor<4xf32>
+  }
+
+  // CHECK-LABEL: func.func @keep_f64_sign
+  // CHECK: "onnx.Sign"(%{{.*}}) : (tensor<4xf64>) -> tensor<4xf64>
+
+  func.func @keep_f64_mod(%x: tensor<4xf32>, %y: tensor<4xf32>) -> tensor<4xf32> {
+    %dx = "onnx.Cast"(%x) {to = 11 : si64} : (tensor<4xf32>) -> tensor<4xf64>
+    %dy = "onnx.Cast"(%y) {to = 11 : si64} : (tensor<4xf32>) -> tensor<4xf64>
+    %m = "onnx.Mod"(%dx, %dy) : (tensor<4xf64>, tensor<4xf64>) -> tensor<4xf64>
+    %f = "onnx.Cast"(%m) {to = 1 : si64} : (tensor<4xf64>) -> tensor<4xf32>
+    return %f : tensor<4xf32>
+  }
+
+  // CHECK-LABEL: func.func @keep_f64_mod
+  // CHECK: "onnx.Mod"(%{{.*}}, %{{.*}}) : (tensor<4xf64>, tensor<4xf64>) -> tensor<4xf64>
+
+  // -------------------------------------------------------------------------
+  // Case 20: ArgMax over fp16 widened to f64 plus an exact-in-f32 constant
+  // offset (e.g. mask [-500, -0, -0, -0]) is exact in f32 and demotes.
+  // Computed f64 feeding ArgMax still keeps f64.
+  // -------------------------------------------------------------------------
+  func.func @demote_f64_argmax_f16_offset(%x: tensor<1x4xf16>) -> tensor<1xi64> {
+    %c = "onnx.Cast"(%x) {to = 11 : si64} : (tensor<1x4xf16>) -> tensor<1x4xf64>
+    %k = "onnx.Constant"() {value = dense<[[-5.000000e+02, -0.000000e+00, -0.000000e+00, -0.000000e+00]]> : tensor<1x4xf64>} : () -> tensor<1x4xf64>
+    %a = "onnx.Add"(%c, %k) : (tensor<1x4xf64>, tensor<1x4xf64>) -> tensor<1x4xf64>
+    %i = "onnx.ArgMax"(%a) {axis = 1 : si64, keepdims = 0 : si64} : (tensor<1x4xf64>) -> tensor<1xi64>
+    return %i : tensor<1xi64>
+  }
+
+  // CHECK-LABEL: func.func @demote_f64_argmax_f16_offset
+  // CHECK: "onnx.Cast"(%{{.*}}) {to = 1 : si64} : (tensor<1x4xf16>) -> tensor<1x4xf32>
+  // CHECK: "onnx.Add"({{.*}}) : (tensor<1x4xf32>, tensor<1x4xf32>) -> tensor<1x4xf32>
+  // CHECK: "onnx.ArgMax"({{.*}}) {{{.*}}} : (tensor<1x4xf32>) -> tensor<1xi64>
+
+  func.func @keep_f64_argmax_computed(%x: tensor<1x4xf32>, %y: tensor<1x4xf32>) -> tensor<1xi64> {
+    %dx = "onnx.Cast"(%x) {to = 11 : si64} : (tensor<1x4xf32>) -> tensor<1x4xf64>
+    %dy = "onnx.Cast"(%y) {to = 11 : si64} : (tensor<1x4xf32>) -> tensor<1x4xf64>
+    %q = "onnx.Div"(%dx, %dy) : (tensor<1x4xf64>, tensor<1x4xf64>) -> tensor<1x4xf64>
+    %i = "onnx.ArgMax"(%q) {axis = 1 : si64, keepdims = 0 : si64} : (tensor<1x4xf64>) -> tensor<1xi64>
+    return %i : tensor<1xi64>
+  }
+
+  // CHECK-LABEL: func.func @keep_f64_argmax_computed
+  // CHECK: "onnx.ArgMax"({{.*}}) {{{.*}}} : (tensor<1x4xf64>) -> tensor<1xi64>
 }
