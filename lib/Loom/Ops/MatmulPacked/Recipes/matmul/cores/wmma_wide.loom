@@ -34,6 +34,7 @@ func.def public pure inline @hip_wmma_wide_supported(%k: index, %stage_k: index,
 }
 
 template.decl device @hip.matrix.f16_16x16x16.operand_width() -> (index)
+template.decl @hip.packed.wide.complete_weight_tiles() -> (i1)
 func.decl @hip_decode4(%format: index, %s: index, %b: view<[%s]xi8>,
     %e: index, %ts: index, %t: view<[%ts]xi8>) -> (vector<4xf32>)
 
@@ -43,7 +44,6 @@ func.def public inline @hip_wmma_wide_tile(%half_storage: i1, %half_output: i1, 
     %tile_n_arg: index, %m: index, %a: buffer, %b: view<[%packed_size]xi8>,
     %tables: view<[%table_size]xi8>, %y: buffer) {
   %zero = index.constant 0 : index
-  %four = index.constant 4 : index
   %eight = index.constant 8 : index
   %sixteen = index.constant 16 : index
   %operand_width = template.apply<@hip.matrix.f16_16x16x16.operand_width>() : () -> (index)
@@ -101,7 +101,6 @@ func.def public inline @hip_wmma_wide_tile(%half_storage: i1, %half_output: i1, 
   %activation_tile = buffer.view %arena[%weight_bytes] : buffer -> view<[%tile_m]x[%stage_pitch]xf16>
   %transpose = encoding.layout.strided [1, %stage_pitch] : encoding<layout>
   %transposed_activation = buffer.view %arena[%weight_bytes] : buffer -> view<[%stage_width]x[%tile_m]xf16, %transpose>
-  %half_zero = vector.splatf 0.0 : vector<4xf16>
   %zeros = vector.splatf 0.0 : vector<8xf32>
   %initial = vector.fragment<init> %zeros shape [%sixteen, %sixteen] : vector<8xf32>
   %sum0, %sum1, %sum2, %sum3, %sum4, %sum5, %sum6, %sum7 = scf.for %ki = [%zero to %k step %stage_width](%acc0 = %initial : vector<8xf32>, %acc1 = %initial : vector<8xf32>, %acc2 = %initial : vector<8xf32>, %acc3 = %initial : vector<8xf32>, %acc4 = %initial : vector<8xf32>, %acc5 = %initial : vector<8xf32>, %acc6 = %initial : vector<8xf32>, %acc7 = %initial : vector<8xf32>) -> (vector<8xf32>, vector<8xf32>, vector<8xf32>, vector<8xf32>, vector<8xf32>, vector<8xf32>, vector<8xf32>, vector<8xf32>) {
@@ -116,28 +115,19 @@ func.def public inline @hip_wmma_wide_tile(%half_storage: i1, %half_output: i1, 
     %a0, %a1, %a2, %a3 = func.call @hip_wmma_wide_load_activations(%half_storage, %m, %k, %base_m, %stage_row, %stage_row_step, %j, %a_packet_count, %thread_stage_elements, %full_m_tile, %a) : (i1, index, index, index, index, index, index, index, index, i1, buffer) -> (vector<[%thread_stage_elements]xf16>, vector<[%thread_stage_elements]xf16>, vector<[%thread_stage_elements]xf16>, vector<[%thread_stage_elements]xf16>)
     // All lanes stage their weight and activation rows. Inactive
     // matrix rows are zero-filled, so every wave reaches the same barriers.
-    scf.for %offset = [%zero to %tile_n step %stage_row_step] unroll {
-      %local_n = index.add %stage_row, %offset : index
-      %col = index.add %base_n, %local_n : index
-      %valid = index.cmp ult, %col, %n : index
-      // One four-value packet for K32, two for K64. The selected
-      // schedules keep every packet inside its original quantization block.
-      scf.for %packet_offset = [%zero to %thread_stage_elements step %four] unroll {
-        %packet_global = index.add %j, %packet_offset : index
-        %packet_within = index.rem %packet_global, %block_elements : index
-        %packet_stage_k = index.add %stage_k, %packet_offset : index
-        %weight = scf.if %valid -> (vector<4xf16>) {
-          %row_offset = index.mul %col, %row_bytes : index
-          %block_offset = index.madd %block, %block_bytes, %row_offset : index
-          %block_view = view.subview %b[%block_offset] : view<[%packed_size]xi8> -> view<[%block_bytes]xi8>
-          %decoded = func.call @hip_decode4(%format, %block_bytes, %block_view, %packet_within, %table_size, %tables) : (index, index, view<[%block_bytes]xi8>, index, index, view<[%table_size]xi8>) -> (vector<4xf32>)
-          %half = vector.fptrunc %decoded : vector<4xf32> to vector<4xf16>
-          scf.yield %half : vector<4xf16>
-        } else {
-          scf.yield %half_zero : vector<4xf16>
-        }
-        vector.store %weight, %weight_tile[%local_n, %packet_stage_k] : vector<4xf16>, view<[%tile_n]x[%stage_pitch]xf16>
-      }
+    // Where the target enables it, a tile whose columns all exist stages its
+    // weights without column checks, so the lane's packet reads are not
+    // split by branches. The staged values are the same either way.
+    %complete_tiles = template.apply<@hip.packed.wide.complete_weight_tiles>() : () -> (i1)
+    %tile_end_n = index.add %base_n, %tile_n : index
+    %columns_exist = index.cmp ule, %tile_end_n, %n : index
+    %full_n_tile = scalar.andi %complete_tiles, %columns_exist : i1
+    %check_none = scalar.constant false : i1
+    %check_columns = scalar.constant true : i1
+    scf.if %full_n_tile {
+      func.call @hip_wmma_wide_stage_weights(%check_none, %format, %n, %base_n, %tile_n, %stage_row, %stage_row_step, %stage_k, %thread_stage_elements, %j, %block, %block_elements, %block_bytes, %row_bytes, %packed_size, %table_size, %stage_pitch, %b, %tables, %weight_tile) : (i1, index, index, index, index, index, index, index, index, index, index, index, index, index, index, index, index, view<[%packed_size]xi8>, view<[%table_size]xi8>, view<[%tile_n]x[%stage_pitch]xf16>)
+    } else {
+      func.call @hip_wmma_wide_stage_weights(%check_columns, %format, %n, %base_n, %tile_n, %stage_row, %stage_row_step, %stage_k, %thread_stage_elements, %j, %block, %block_elements, %block_bytes, %row_bytes, %packed_size, %table_size, %stage_pitch, %b, %tables, %weight_tile) : (i1, index, index, index, index, index, index, index, index, index, index, index, index, index, index, index, index, view<[%packed_size]xi8>, view<[%table_size]xi8>, view<[%tile_n]x[%stage_pitch]xf16>)
     }
     %ap0 = index.constant 0 : index
     %a_live0 = index.cmp ult, %ap0, %a_packet_count : index
@@ -242,6 +232,48 @@ func.def public inline @hip_wmma_wide_tile(%half_storage: i1, %half_output: i1, 
   %row7 = index.add %output_m, %row_offset7 : index
   %column7 = index.add %output_n, %column_offset7 : index
   func.call @hip_wmma_wide_store(%half_output, %m, %n, %row7, %column7, %sum7, %arena, %wave_offset, %y) : (i1, index, index, index, index, vector<8xf32>, buffer, offset, buffer)
+  func.return
+}
+
+// Decode and stage this lane's weight packets of one K stage: one four-value
+// packet for K32, two for K64, at rows stage_row + i * stage_row_step. The
+// selected schedules keep every packet inside its original quantization
+// block. With check_columns (a compile-time constant), packets of columns at
+// or beyond N are zero; without it the caller guarantees every column exists.
+func.def inline @hip_wmma_wide_stage_weights(%check_columns: i1, %format: index, %n: index,
+    %base_n: index, %tile_n: index, %stage_row: index, %stage_row_step: index,
+    %stage_k: index, %thread_stage_elements: index, %j: index, %block: index,
+    %block_elements: index, %block_bytes: index, %row_bytes: index,
+    %packed_size: index, %table_size: index, %stage_pitch: index,
+    %b: view<[%packed_size]xi8>, %tables: view<[%table_size]xi8>,
+    %weight_tile: view<[%tile_n]x[%stage_pitch]xf16>) {
+  %zero = index.constant 0 : index
+  %four = index.constant 4 : index
+  %all = scalar.constant true : i1
+  %half_zero = vector.splatf 0.0 : vector<4xf16>
+  %unchecked = scalar.xori %check_columns, %all : i1
+  scf.for %offset = [%zero to %tile_n step %stage_row_step] unroll {
+    %local_n = index.add %stage_row, %offset : index
+    %col = index.add %base_n, %local_n : index
+    %in_range = index.cmp ult, %col, %n : index
+    %valid = scalar.ori %unchecked, %in_range : i1
+    scf.for %packet_offset = [%zero to %thread_stage_elements step %four] unroll {
+      %packet_global = index.add %j, %packet_offset : index
+      %packet_within = index.rem %packet_global, %block_elements : index
+      %packet_stage_k = index.add %stage_k, %packet_offset : index
+      %weight = scf.if %valid -> (vector<4xf16>) {
+        %row_offset = index.mul %col, %row_bytes : index
+        %block_offset = index.madd %block, %block_bytes, %row_offset : index
+        %block_view = view.subview %b[%block_offset] : view<[%packed_size]xi8> -> view<[%block_bytes]xi8>
+        %decoded = func.call @hip_decode4(%format, %block_bytes, %block_view, %packet_within, %table_size, %tables) : (index, index, view<[%block_bytes]xi8>, index, index, view<[%table_size]xi8>) -> (vector<4xf32>)
+        %half = vector.fptrunc %decoded : vector<4xf32> to vector<4xf16>
+        scf.yield %half : vector<4xf16>
+      } else {
+        scf.yield %half_zero : vector<4xf16>
+      }
+      vector.store %weight, %weight_tile[%local_n, %packet_stage_k] : vector<4xf16>, view<[%tile_n]x[%stage_pitch]xf16>
+    }
+  }
   func.return
 }
 
