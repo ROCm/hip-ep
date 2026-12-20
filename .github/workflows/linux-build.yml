@@ -46,7 +46,7 @@ env:
   # Space-separated microsoft/onnxruntime-genai PR numbers fetched from
   # pull/<n>.diff and applied on top of v<OGA_VERSION>. Part of the OGA cache
   # key. Remove a PR once it lands in the pinned OGA release.
-  OGA_PR_PATCHES: "3031 3032 3033"
+  OGA_PR_PATCHES: "3109 3032 3098 3107"
   # The GPU archs the artifact targets. CI runners have no GPU, so they are passed
   # explicitly (build.py auto-detects from /sys on a real GPU host).
   HIP_ARCHITECTURES: "gfx11-generic;gfx12-generic"
@@ -411,6 +411,37 @@ jobs:
           THEROCK="$BUILD/_therock"
           export LD_LIBRARY_PATH="${THEROCK}/lib:${LD_LIBRARY_PATH:-}"
           ctest --test-dir "$BUILD" -C Release -R '^HipGpuElfContract$' --output-on-failure
+
+      # Loom compiler backend (lib/Loom): initialize only the
+      # third_party/hrx-system submodule, build the toolchain from it, then a
+      # separate tree with HIP_EP_ENABLE_LOOM and the GGML frontend, and run
+      # build.py's CPU tests there (they include Loom.*; the GPU ones exit 77,
+      # skipped). The default build and its package above are unaffected.
+      - name: Build and test with the Loom backend
+        run: |
+          set -euo pipefail
+          sccache --zero-stats
+          trap 'sccache --show-stats' EXIT
+          THEROCK="${{ runner.workspace }}/build/$(basename "$PWD")/_therock"
+          TOOLS="${{ runner.workspace }}/loom-tools"
+          git submodule update --init --depth 1 -- third_party/hrx-system
+          python3 lib/Loom/Toolchain/build_toolchain.py \
+            --work "${{ runner.workspace }}/loom-toolchain" --prefix "$TOOLS" \
+            --jobs "$(nproc)" -- \
+            "-DCMAKE_C_COMPILER=$THEROCK/lib/llvm/bin/clang" \
+            "-DCMAKE_CXX_COMPILER=$THEROCK/lib/llvm/bin/clang++" \
+            -DCMAKE_C_COMPILER_LAUNCHER=sccache \
+            -DCMAKE_CXX_COMPILER_LAUNCHER=sccache \
+            "-DIREE_ROCM_PATH=$THEROCK"
+          python3 build.py \
+            --config Release \
+            --hip_arch "${{ env.HIP_ARCHITECTURES }}" \
+            --cmake_prefix_path "${{ runner.workspace }}/llvm-install;${{ runner.workspace }}/ort-install" \
+            --build_dir "${{ runner.workspace }}/build-loom" \
+            --install_dir "${{ runner.workspace }}/install-loom" \
+            --cmake_extra_defines HIP_EP_ENABLE_LOOM=ON \
+            --cmake_extra_defines "HIP_EP_LOOM_TOOLCHAIN=$TOOLS" \
+            --cmake_extra_defines HIPDNN_EP_BUILD_GGML=ON
 
       # -----------------------------------------------------------------------
       # OGA (onnxruntime-genai) for model_benchmark and engine_benchmark: a

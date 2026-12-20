@@ -417,6 +417,8 @@ static LogicalResult lowerPackedRuntimeWeights(ModuleOp module,
           if (auto product = dyn_cast<ggml::MulMatOp>(user))
             return product.getWeight() == argument &&
                    product.getInput() != argument;
+          if (auto rows = dyn_cast<ggml::GetRowsOp>(user))
+            return rows.getData() == argument && rows.getIndices() != argument;
           auto routed = dyn_cast<ggml::MulMatIdOp>(user);
           return routed && routed.getWeights() == argument &&
                  routed.getActivations() != argument;
@@ -424,7 +426,7 @@ static LogicalResult lowerPackedRuntimeWeights(ModuleOp module,
       return function.emitError()
              << "input " << argument.getArgNumber() << " is stored as "
              << layout.getStorage().getValue()
-             << " and read other than as a matmul weight";
+             << " and read other than as a matmul weight or a table's rows";
     if (type.getRank() != 4 || !type.hasStaticShape() ||
         type.getDimSize(3) % blocks->blockElements != 0)
       return function.emitError()
@@ -513,6 +515,8 @@ struct ConvertGgmlToHipPass
     populateGgmlMatmulConversionPatterns(patterns, encodings);
     populateGgmlSparseAttentionConversionPatterns(patterns);
     populateGgmlHyperConnectionConversionPatterns(patterns);
+    populateGgmlRecurrentConversionPatterns(patterns);
+    populateGgmlRmsNormConversionPatterns(patterns);
 
     if (failed(applyFullConversion(module, target, std::move(patterns)))) {
       signalPassFailure();

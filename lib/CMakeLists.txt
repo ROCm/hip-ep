@@ -11,7 +11,16 @@ add_subdirectory(Conversion)
 # depend on.
 set(HIP_EP_RUNTIME_COMPONENTS "")
 set(HIP_EP_RUNTIME_COMPONENT_DEPENDS "")
+# Shared libraries those runtime sources call; the compiler links each model
+# library against the ones present in its library directory.
+set(HIP_EP_RUNTIME_LIBRARIES "")
+if(HIP_EP_ENABLE_LOOM)
+  include(Loom/RuntimeComponents.cmake)
+endif()
 add_subdirectory(Runtime)
 add_subdirectory(Target/LLVM)
 add_subdirectory(Compiler)
+if(HIP_EP_ENABLE_LOOM)
+  add_subdirectory(Loom)
+endif()
 add_subdirectory(CAPI)
