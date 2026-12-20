@@ -833,6 +833,9 @@ class TestChannelsLastSwitch:
             assert 'input_view = "up2"' in on[3], (
                 "the upsampled half does not read its source in place"
             )
+        elif params is not None:
+            # The parameter set of the arch lists no view read: no conv reads the upsample's source in place.
+            assert "input_view" not in on[3], "a conv reads a view in place"
         rel = _rel_l2(on[0], off[0])
         print(f"one switch on vs off (winograd {winograd}): rel_l2 {rel:.3e}")
         assert rel <= 3e-3, f"the layout moved the output: rel_l2 {rel:.3e}"

@@ -1381,8 +1381,23 @@ class TestConvWinogradViewRead:
     def test_view_read_matches_stored_view(
         self, model_runner, monkeypatch, tmp_path, kind, c, k, hs, ws, leaky, n
     ):
-        monkeypatch.setenv("HIPDNN_EP_ROCMLIR_CHANNELS_LAST", "1")
+        params = layout_set(model_runner, monkeypatch, tmp_path)
         model, x = _make_view_model(kind, c, k, hs, ws, leaky, stored=False, n=n)
+        if params is not None and not has_view_reads(params):
+            # The parameter set of the arch lists no view read: the values only, and no conv reads the view.
+            actual, expected, ops = _run_dumped_sample(
+                model_runner,
+                monkeypatch,
+                tmp_path,
+                model,
+                x,
+                f"view_{kind}_{c}_{k}_{hs}x{ws}_{n}",
+                "1",
+            )
+            _check_corner_tiles(actual[0], expected[0], n, 2 * hs, 2 * ws)
+            assert not any("input_view" in op for op in ops), ops
+            return
+        monkeypatch.setenv("HIPDNN_EP_ROCMLIR_CHANNELS_LAST", "1")
         attrs = {}
         actual, expected, _ = _run_expecting_one_winograd(
             model_runner, monkeypatch, tmp_path, model, x, attrs
@@ -1488,6 +1503,14 @@ _WINOGRAD_LINE = re.compile(r"hip\.winograd_conv\([^\n]*")
 def _run_dumped(model_runner, monkeypatch, tmp_path, model, x, name, switch):
     """One run with HIPDNN_EP_ROCMLIR_CHANNELS_LAST=`switch`, checked against the CPU EP. Returns the output and the
     hip.winograd_conv lines of the compiled IR, in block order."""
+    actual, _, lines = _run_dumped_sample(
+        model_runner, monkeypatch, tmp_path, model, x, name, switch
+    )
+    return actual[0], lines
+
+
+def _run_dumped_sample(model_runner, monkeypatch, tmp_path, model, x, name, switch):
+    """_run_dumped, returning the outputs, the CPU EP outputs and the hip.winograd_conv lines."""
     dump_dir = tmp_path / f"ir_{name}"
     dump_dir.mkdir(exist_ok=True)
     monkeypatch.setenv("HIPDNN_EP_ROCMLIR_CHANNELS_LAST", switch)
@@ -1500,7 +1523,7 @@ def _run_dumped(model_runner, monkeypatch, tmp_path, model, x, name, switch):
         for p in sorted(dump_dir.glob("*.mlir"))
     )
     sections = [s for s in ir.split("// IR Dump After") if "hip.winograd_conv(" in s]
-    return actual[0], _WINOGRAD_LINE.findall(sections[-1]) if sections else []
+    return actual, expected, _WINOGRAD_LINE.findall(sections[-1]) if sections else []
 
 
 class TestConvWinogradViewReadNhwcSource:
@@ -1534,8 +1557,7 @@ class TestConvWinogradViewReadNhwcSource:
     def test_nhwc_source_matches_plain(
         self, model_runner, monkeypatch, tmp_path, leaky_after_view, cin, c, k, hs, ws
     ):
-        if not has_view_reads(layout_set(model_runner, monkeypatch, tmp_path)):
-            pytest.skip("the parameter set of the arch lists no view read")
+        params = layout_set(model_runner, monkeypatch, tmp_path)
         # Every shape here passes the Winograd gate; the batch of the last one reaches the 8-wave instance.
         model, x = _make_d2s_chain_model(
             cin, c, k, hs, ws, leaky_after_view, n=12 if k == 1000 else 1
@@ -1553,22 +1575,33 @@ class TestConvWinogradViewReadNhwcSource:
             f"d2s_chain_on_{tag}",
             "force:4",
         )
+        no_view_read = params is not None and not has_view_reads(params)
         # The layout off can be without a Winograd conv (a rocMLIR producer, and a reader behind a view).
-        if not plain[1] and not nhwc[1] and not _winograd_required():
+        if (
+            not plain[1]
+            and not nhwc[1]
+            and not no_view_read
+            and not _winograd_required()
+        ):
             pytest.skip("no Winograd conv in the compiled IR")
         assert not any("input_view" in op for op in plain[1]), plain[1]
-        assert (
-            sum(
-                'input_view = "d2s"' in op and "input_nhwc = true" in op
-                for op in nhwc[1]
-            )
-            == 1
-        ), nhwc[1]
-        # The producer is a Winograd conv with the channels-last store, or a conv kernel that stores channels-last.
-        producers = [op for op in nhwc[1] if "input_view" not in op]
-        assert len(producers) <= 1 and all(
-            "output_nhwc = true" in op for op in producers
-        ), nhwc[1]
+        if no_view_read:
+            # The parameter set of the arch lists no view read: the values only, and no conv reads the view.
+            assert not any("input_view" in op for op in nhwc[1]), nhwc[1]
+        else:
+            assert (
+                sum(
+                    'input_view = "d2s"' in op and "input_nhwc = true" in op
+                    for op in nhwc[1]
+                )
+                == 1
+            ), nhwc[1]
+            # The producer is a Winograd conv with the channels-last store, or a conv kernel that stores
+            # channels-last.
+            producers = [op for op in nhwc[1] if "input_view" not in op]
+            assert len(producers) <= 1 and all(
+                "output_nhwc = true" in op for op in producers
+            ), nhwc[1]
         ref = plain[0].astype(np.float64)
         rel = float(
             np.linalg.norm(nhwc[0].astype(np.float64) - ref)
@@ -1650,8 +1683,8 @@ class TestConvWinogradViewReadChain:
     def test_up2_behind_conv(
         self, model_runner, monkeypatch, tmp_path, cin, c, k, hs, ws
     ):
-        if not has_view_reads(layout_set(model_runner, monkeypatch, tmp_path)):
-            pytest.skip("the parameter set of the arch lists no view read")
+        params = layout_set(model_runner, monkeypatch, tmp_path)
+        no_view_read = params is not None and not has_view_reads(params)
         model, x = _make_up2_chain_model(cin, c, k, hs, ws)
         tag = f"{c}_{k}_{hs}x{ws}"
         off = _run_dumped(
@@ -1666,10 +1699,13 @@ class TestConvWinogradViewReadChain:
             f"up2_chain_on_{tag}",
             "force:4",
         )
-        if not on[1] and not _winograd_required():
+        if not on[1] and not no_view_read and not _winograd_required():
             pytest.skip("no Winograd conv in the compiled IR")
         assert not any("input_view" in op for op in off[1]), off[1]
-        assert sum('input_view = "up2"' in op for op in on[1]) == 1, on[1]
+        # Where the parameter set of the arch lists no view read: the values only, and no conv reads the view.
+        assert sum('input_view = "up2"' in op for op in on[1]) == (
+            0 if no_view_read else 1
+        ), on[1]
         # Off, the conv behind the upsample is a rocMLIR conv on the view: close, not equal.
         got = on[0].astype(np.float64)
         ref = off[0].astype(np.float64)
@@ -1786,6 +1822,40 @@ def _assert_bitwise(got, ref, what):
     )
 
 
+def _chain_forms_off(params):
+    """Whether the parameter set of the arch leaves out the forms a chain of Winograd convs is written against: it
+    takes no channels-last load behind a Winograd conv (loadBehindWinograd), and its gate runs some convs of these
+    chains as direct convs. A case then checks the values (_assert_layout_values) and that the compiler
+    picked none of the left-out forms, not the forms of the case."""
+    return params is not None and not loads_behind_winograd(params)
+
+
+def _assert_no_load_behind_winograd(forms, ref_forms, n_convs):
+    """The forms check of a chain of `n_convs` convs whose set takes no load behind a Winograd conv: where every conv
+    is a Winograd conv, no conv loads channels-last (each reads the graph input or a Winograd conv's result) and so
+    none stores so for its reader; a conv that keeps its Winograd form keeps its instance."""
+    if len(forms) == n_convs:
+        assert not any(f[1] or f[2] for f in forms), forms
+    if len(forms) == len(ref_forms):
+        assert [f[4] for f in forms] == [f[4] for f in ref_forms], (forms, ref_forms)
+
+
+def _assert_layout_values(got, ref, forms, ref_forms, what):
+    """The values of a case whose set leaves out its forms, against the layout off (each arm is checked against the
+    CPU EP in _run_dumped). Bitwise where both layouts run the same Winograd convs; where the gate of the set runs a
+    conv as a direct conv in one layout and as a Winograd conv in the other, the two compute differently: close, not
+    equal."""
+    if len(forms) == len(ref_forms):
+        _assert_bitwise(got, ref, what)
+        return
+    d = got.astype(np.float64) - ref.astype(np.float64)
+    rel = float(np.linalg.norm(d) / max(np.linalg.norm(ref.astype(np.float64)), 1e-30))
+    print(
+        f"{what}: {len(forms)} Winograd convs against {len(ref_forms)}, rel_l2 {rel:.3e}"
+    )
+    assert rel <= 3e-3, f"{what}: rel_l2 {rel:.3e}"
+
+
 class TestConvWinogradResidualNhwc:
     """A Winograd conv with a fused residual in a channels-last chain: it stores [N, H, W, K] and reads the residual
     [N, H, W, K] (always the output's layout), and loads its input [N, H, W, C] where the load rule admits it. Each
@@ -1878,6 +1948,7 @@ class TestConvWinogradResidualNhwc:
     ):
         if waves == 8 and tail != "leaky_scale_add_leaky":
             pytest.skip("the 8-wave shapes run one tail")
+        params = layout_set(model_runner, monkeypatch, tmp_path)
         # The cases are written against the load rule: check them here, not only on the GPU.
         r_nhwc = loads_nhwc(ca, cout, h, w)
         expect = (loads_nhwc(cb, ca, h, w), r_nhwc)
@@ -1893,12 +1964,21 @@ class TestConvWinogradResidualNhwc:
         got, forms = _run_layout_arm(
             model_runner, monkeypatch, tmp_path, model, x, f"resnhwc_{tag}", "force:4"
         )
-        if (
-            len(forms) != 4 or (any(form) and not any(f[1] or f[2] for f in forms))
-        ) and not _winograd_required():
-            pytest.skip(
-                "the convs are not Winograd convs with channels-last forms in the compiled IR"
-            )
+        if len(forms) != 4 or (any(form) and not any(f[1] or f[2] for f in forms)):
+            if _chain_forms_off(params):
+                _assert_no_load_behind_winograd(forms, ref_forms, 4)
+                _assert_layout_values(
+                    got,
+                    ref,
+                    forms,
+                    ref_forms,
+                    "residual chain, forms of the arch's set",
+                )
+                return
+            if not _winograd_required():
+                pytest.skip(
+                    "the convs are not Winograd convs with channels-last forms in the compiled IR"
+                )
         assert len(forms) == 4 and len(ref_forms) == 4, (forms, ref_forms)
         assert not any(f[1] or f[2] for f in ref_forms), ref_forms
         residual = [f for f in forms if f[0]]
@@ -1935,6 +2015,7 @@ class TestConvWinogradResidualNhwc:
         subnormal and inexact, where an instance that scales the inputs first rounds differently from one that
         fuses the scale. The two layouts are bitwise equal only when every conv runs the same instance in both, so
         this fails on any arch, whatever the data, if a layout form moves a conv to another instance."""
+        params = layout_set(model_runner, monkeypatch, tmp_path)
         scale = 2.0**-13
         model, x = _layout_chain_model(
             n, cin, ca, cb, cout, h, w, "leaky_scale_add_leaky", scale=scale
@@ -1948,8 +2029,15 @@ class TestConvWinogradResidualNhwc:
         got, forms = _run_layout_arm(
             model_runner, monkeypatch, tmp_path, model, x, f"subnhwc_{tag}", "force:4"
         )
-        if len(forms) != 4 and not _winograd_required():
-            pytest.skip("the convs are not Winograd convs in the compiled IR")
+        if len(forms) != 4:
+            if _chain_forms_off(params):
+                _assert_no_load_behind_winograd(forms, ref_forms, 4)
+                _assert_layout_values(
+                    got, ref, forms, ref_forms, f"subnormal chain {waves} waves"
+                )
+                return
+            if not _winograd_required():
+                pytest.skip("the convs are not Winograd convs in the compiled IR")
         assert len(forms) == 4 and len(ref_forms) == 4, (forms, ref_forms)
         assert not any(f[1] or f[2] for f in ref_forms), ref_forms
         # A conv takes a channels-last form only when that keeps its instance, and no conv changes its instance.
@@ -2035,12 +2123,21 @@ class TestConvWinogradOddNhwc:
         got, forms = _run_layout_arm(
             model_runner, monkeypatch, tmp_path, model, x, f"oddnhwc_{tag}", "force:4"
         )
-        if (
-            len(forms) != 4 or not any(f[1] or f[2] or f[3] for f in forms)
-        ) and not _winograd_required():
-            pytest.skip(
-                "the convs are not Winograd convs with the forms of the layout in the compiled IR"
-            )
+        if len(forms) != 4 or not any(f[1] or f[2] or f[3] for f in forms):
+            if _chain_forms_off(params):
+                _assert_no_load_behind_winograd(forms, ref_forms, 4)
+                _assert_layout_values(
+                    got,
+                    ref,
+                    forms,
+                    ref_forms,
+                    "odd-side chain, forms of the arch's set",
+                )
+                return
+            if not _winograd_required():
+                pytest.skip(
+                    "the convs are not Winograd convs with the forms of the layout in the compiled IR"
+                )
         assert len(forms) == 4 and len(ref_forms) == 4, (forms, ref_forms)
         assert not any(f[1] or f[2] or f[3] for f in ref_forms), ref_forms
         # conv1 .. conv3 load channels-last where the load rule of the arch's parameter set admits them behind a
@@ -2086,6 +2183,7 @@ class TestConvWinogradOddNhwc:
             .uniform(-1.0, 1.0, [n, c, h, w])
             .astype(np.float16)
         )
+        params = layout_set(model_runner, monkeypatch, tmp_path)
         tag = f"{n}_{c}_{k}_{h}x{w}"
         ref, ref_forms = _run_layout_arm(
             model_runner, monkeypatch, tmp_path, model, x, f"oddgen_{tag}", "0"
@@ -2093,8 +2191,20 @@ class TestConvWinogradOddNhwc:
         got, forms = _run_layout_arm(
             model_runner, monkeypatch, tmp_path, model, x, f"oddcls_{tag}", "1"
         )
-        if (len(forms) != 1 or not forms[0][3]) and not _winograd_required():
-            pytest.skip("no odd-class Winograd conv in the compiled IR")
+        if len(forms) != 1 or not forms[0][3]:
+            if _chain_forms_off(params):
+                # The gate of the arch's set runs the conv as a direct conv with the layout on: the values only.
+                assert not forms, forms
+                _assert_layout_values(
+                    got,
+                    ref,
+                    forms,
+                    ref_forms,
+                    "the conv with the layout on against the layout off",
+                )
+                return
+            if not _winograd_required():
+                pytest.skip("no odd-class Winograd conv in the compiled IR")
         assert len(forms) == 1 and len(ref_forms) == 1, (forms, ref_forms)
         assert not ref_forms[0][3], ref_forms
         assert (
