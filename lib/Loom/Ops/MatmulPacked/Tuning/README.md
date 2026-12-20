@@ -89,6 +89,59 @@ decoder layer names a format (`Loom.FormatBlindRecipes`). The
 `hip_decoder_qualified_*` capabilities still list the encodings a measured
 rule was qualified on.
 
+## How to retune
+
+`sweep/sweep.py` measures the sources the tables are generated from, with
+the protocol of the shipped sources: kernel times from a rocprofv3 trace,
+weights rotating through copies of at least 128 MiB so every launch reads
+them from memory, 200 warm-ups, 5 samples per point and 25 where a point is
+re-measured, every launch checked against its CPU prediction and every
+output against a sampled float64 reference. `sweep.py --help`, and each
+stage's `--help`, give the inputs, outputs and requirements.
+
+It needs a hip-ep build configured with `-DHIP_EP_ENABLE_LOOM=ON` and the
+Loom tests (its `CMakeCache.txt` supplies the mlir-translate, clang, gguf-py
+and GGML reference paths), numpy, gguf-py, GGML's reference library for the
+GGML-only encodings and rocprofv3. A settings file names the work directory,
+that build and the target GPU's CU count; a spec names the target, the
+measured encodings, the shapes and their row counts. The T48 tables were
+measured at the 123 corpus shapes with T40's row counts plus M = 2 to 6, 9,
+10, 12 and 14, with Q4_K, IQ2_XXS, Q1_0, IQ1_S and Q6_K weights.
+
+1. On the CPU, with no timing running on the machine:
+
+   ```
+   sweep.py --settings s.json plan spec.json
+   sweep.py --settings s.json inputs
+   sweep.py --settings s.json build    # reconfigures the build per forced table
+   sweep.py --settings s.json build --restore
+   sweep.py --settings s.json predict
+   ```
+
+2. On the GPU, with the machine to itself (nothing else running, no other
+   stage at the same time):
+
+   ```
+   sweep.py --settings s.json time
+   sweep.py --settings s.json resample
+   sweep.py --settings s.json time --samples 25 --repeat 2 --points WORK/resample/points.jsonl
+   sweep.py --settings s.json repeats
+   sweep.py --settings s.json time --repeat 1 --points WORK/repeats/points.jsonl
+   sweep.py --settings s.json noise
+   ```
+
+3. `sweep.py --settings s.json sources TAG` writes
+   `sources/<target>-<encoding>-f32-TAG.jsonl.gz` and
+   `sources/<target>-f32-TAG.provenance.json`. Point the target's function in
+   `regenerate.py` at them, with the thresholds from `WORK/noise.json` and the
+   shipped table as `--previous`, then run `python3 regenerate.py` and the
+   `Loom.Schedule*` tests.
+4. Before shipping, check the new table as the T48 tables were: a CPU census
+   of the launches it changes on every target, diff-timing of the changed
+   points on representative decoders, `--keep` for points where a
+   representative decoder is slower, and one score on held-out shapes the
+   sweep never measured.
+
 ## Shapes and row counts a table does not list
 
 The gfx1151 Q4_K schedule is generated with midpoint ranges
