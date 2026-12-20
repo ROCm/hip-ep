@@ -39,15 +39,15 @@ def _make_f16_via_f64_norm_model(shape: list[int]):
         helper.make_node("Cast", ["dv"], ["Y"], to=TensorProto.FLOAT16),
     ]
     return make_model_from_nodes(
-        nodes, [X], [Y], initializers=[two, eps, axes], opset_version=18
+        nodes, [X], [Y], initializers=[two, eps, axes], opset=18
     )
 
 
 @pytest.mark.parametrize("shape", [[2, 64], [4, 128]])
-def test_f16_via_f64_norm_demote(runner, shape):
+def test_f16_via_f64_norm_demote(model_runner, shape):
     model = _make_f16_via_f64_norm_model(shape)
     rng = np.random.default_rng(42)
     x = rng.standard_normal(shape).astype(np.float16)
 
-    gpu_out, cpu_out = runner.run_both(model, {"X": x})
+    gpu_out, cpu_out = model_runner.run_sample(model, [x], reference="cpu")
     compare_outputs(gpu_out, cpu_out, rtol=1e-2, atol=1e-2)
