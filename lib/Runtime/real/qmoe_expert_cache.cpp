@@ -29,6 +29,7 @@
 #include <windows.h>
 #else
 #include <pthread.h>
+#include <sys/mman.h>
 #include <unistd.h>
 #endif
 
@@ -43,6 +44,11 @@ constexpr int64_t kReserveBytes = 1024ll << 20;
 constexpr size_t kUploadChunk = 64u << 20;
 constexpr int kRingChunks = 4;
 constexpr size_t kRingChunkBytes = 8u << 20;
+// Pinned host copies are registered in pieces of this size. Registering a
+// whole table holds a lock that stalls other threads' host-to-device copies
+// for its duration (440 ms for 434 MiB on ROCm 7, against under 1 ms per
+// 32 MiB piece), and a copy may not span two registrations.
+constexpr size_t kPinPiece = 32u << 20;
 
 size_t alignUp(size_t v) { return (v + kAlign - 1) & ~(kAlign - 1); }
 
@@ -250,7 +256,7 @@ struct Cache {
 
   // Pinned host copy of each of the first host_nodes nodes' expert tables,
   // laid out like the resident tables. The pin thread publishes a node's copy
-  // once allocated; until then, and for the other nodes, misses read the file.
+  // once registered; until then, and for the other nodes, misses read the file.
   // An expert's rows are read from the file on its first miss and marked in
   // host_filled, which only the stream thread touches.
   std::unique_ptr<std::atomic<uint8_t *>[]> node_host;
@@ -258,6 +264,10 @@ struct Cache {
   size_t host_table_bytes = 0;
   size_t host_seg_off[kSegments] = {};
   std::vector<uint8_t> host_filled;
+  // Written by the pin thread, read after it is joined: each node's mapping
+  // and how many of its pieces are registered.
+  std::vector<uint8_t *> host_mapped;
+  std::vector<size_t> host_pieces;
   int pin_device = 0;
   std::atomic<bool> pin_stop{false};
 #ifdef _WIN32
@@ -287,6 +297,34 @@ struct Cache {
   size_t ring_bytes = 0;
   int ring_next = 0;
 };
+
+size_t pieceCount(size_t bytes) { return (bytes + kPinPiece - 1) / kPinPiece; }
+
+void unmapTable(uint8_t *base, size_t bytes) {
+#ifdef _WIN32
+  (void)bytes;
+  VirtualFree(base, 0, MEM_RELEASE);
+#else
+  munmap(base, bytes);
+#endif
+}
+
+// Queues a copy of bytes [off, off + bytes) of a pinned copy to dst, one
+// copy per registered piece it touches.
+bool copyFromHost(char *dst, const uint8_t *host, size_t off, size_t bytes,
+                  hipStream_t stream) {
+  while (bytes > 0) {
+    const size_t n = std::min(bytes, kPinPiece - off % kPinPiece);
+    if (hipMemcpyAsync(dst, host + off, n, hipMemcpyHostToDevice, stream) !=
+        hipSuccess) {
+      return false;
+    }
+    dst += n;
+    off += n;
+    bytes -= n;
+  }
+  return true;
+}
 
 void destroyRing(Cache *c) {
   if (c->copy_stream) {
@@ -336,9 +374,14 @@ void destroyCache(RuntimeState *state) {
     }
   }
   for (int64_t n = 0; n < c->host_nodes; ++n) {
-    if (uint8_t *host = c->node_host[n].load(std::memory_order_acquire)) {
-      (void)hipHostFree(host);
+    uint8_t *base = c->host_mapped[n];
+    if (!base) {
+      continue;
     }
+    for (size_t p = 0; p < c->host_pieces[n]; ++p) {
+      (void)hipHostUnregister(base + p * kPinPiece);
+    }
+    unmapTable(base, c->host_table_bytes);
   }
   if (c->host_idx) {
     (void)hipHostFree(c->host_idx);
@@ -354,6 +397,34 @@ void destroyCache(RuntimeState *state) {
   state->qmoe_expert_cache_destroy = nullptr;
 }
 
+// Maps and registers node n's table, or returns null; destroyCache releases
+// whatever a failed attempt left mapped or registered.
+uint8_t *pinTable(Cache *c, int64_t n) {
+  const size_t bytes = c->host_table_bytes;
+#ifdef _WIN32
+  auto *base = static_cast<uint8_t *>(
+      VirtualAlloc(nullptr, bytes, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE));
+#else
+  void *map = mmap(nullptr, bytes, PROT_READ | PROT_WRITE,
+                   MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+  auto *base = map == MAP_FAILED ? nullptr : static_cast<uint8_t *>(map);
+#endif
+  if (!base) {
+    return nullptr;
+  }
+  c->host_mapped[n] = base;
+  for (size_t p = 0; p < pieceCount(bytes); ++p) {
+    const size_t off = p * kPinPiece;
+    if (c->pin_stop.load(std::memory_order_relaxed) ||
+        hipHostRegister(base + off, std::min(kPinPiece, bytes - off),
+                        hipHostRegisterDefault) != hipSuccess) {
+      return nullptr;
+    }
+    c->host_pieces[n] = p + 1;
+  }
+  return base;
+}
+
 // Pinning a full set of tables takes seconds, so it runs off the stream thread.
 void pinTables(Cache *c) {
   if (hipSetDevice(c->pin_device) != hipSuccess) {
@@ -363,17 +434,17 @@ void pinTables(Cache *c) {
   }
   for (int64_t n = 0;
        n < c->host_nodes && !c->pin_stop.load(std::memory_order_relaxed); ++n) {
-    void *host = nullptr;
-    if (hipHostMalloc(&host, c->host_table_bytes, hipHostMallocDefault) !=
-        hipSuccess) {
-      fprintf(stderr,
-              "[QMoE offload] pinned copy stopped at node %lld of %lld: "
-              "hipHostMalloc of %zu bytes failed\n",
-              (long long)n, (long long)c->host_nodes, c->host_table_bytes);
+    uint8_t *host = pinTable(c, n);
+    if (!host) {
+      if (!c->pin_stop.load(std::memory_order_relaxed)) {
+        fprintf(stderr,
+                "[QMoE offload] pinning stopped at %lld of %lld nodes; the "
+                "rest read misses from the file\n",
+                (long long)n, (long long)c->host_nodes);
+      }
       return;
     }
-    c->node_host[n].store(static_cast<uint8_t *>(host),
-                          std::memory_order_release);
+    c->node_host[n].store(host, std::memory_order_release);
   }
 }
 
@@ -589,6 +660,8 @@ Cache *createCache(RuntimeState *state, const int64_t constants[kSegments],
         c->node_host[n].store(nullptr, std::memory_order_relaxed);
       }
       c->host_filled.assign(c->host_nodes * num_experts, 0);
+      c->host_mapped.assign(c->host_nodes, nullptr);
+      c->host_pieces.assign(c->host_nodes, 0);
       bool started = hipGetDevice(&c->pin_device) == hipSuccess;
 #ifdef _WIN32
       if (started) {
@@ -826,11 +899,10 @@ int loadFromHost(RuntimeState *state, Cache *c, int64_t node, Pool &pool,
       if (sb == 0) {
         continue;
       }
-      if (hipMemcpyAsync(
-              pool.seg[j] + static_cast<size_t>(misses[m].first) * sb,
-              host + c->host_seg_off[j] +
-                  static_cast<size_t>(misses[m].second) * sb,
-              run * sb, hipMemcpyHostToDevice, stream) != hipSuccess) {
+      if (!copyFromHost(
+              pool.seg[j] + static_cast<size_t>(misses[m].first) * sb, host,
+              c->host_seg_off[j] + static_cast<size_t>(misses[m].second) * sb,
+              run * sb, stream)) {
         fprintf(stderr, "[QMoE offload] expert upload failed\n");
         return -1;
       }
