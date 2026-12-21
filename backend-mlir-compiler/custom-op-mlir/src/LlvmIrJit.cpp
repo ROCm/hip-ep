@@ -257,6 +257,11 @@ extern "C" void hipdnn_ep_residency_budget_release(size_t bytes);
 extern "C" void hipdnn_ep_residency_budget_stats(size_t *budget,
                                                  size_t *reserved, size_t *peak,
                                                  size_t *rejects);
+extern "C" void
+hipdnn_ep_residency_register_reclaimer(void *ctx,
+                                       size_t (*fn)(void *ctx, size_t bytes));
+extern "C" void hipdnn_ep_residency_unregister_reclaimer(void *ctx);
+extern "C" size_t hipdnn_ep_residency_reclaim(size_t bytes);
 
 llvm::Error installRuntimeNativeShims(llvm::orc::LLJIT &jit) {
   llvm::orc::SymbolMap syms;
@@ -284,6 +289,12 @@ llvm::Error installRuntimeNativeShims(llvm::orc::LLJIT &jit) {
       reinterpret_cast<void *>(&hipdnn_ep_residency_budget_release));
   add("hipdnn_ep_residency_budget_stats",
       reinterpret_cast<void *>(&hipdnn_ep_residency_budget_stats));
+  add("hipdnn_ep_residency_register_reclaimer",
+      reinterpret_cast<void *>(&hipdnn_ep_residency_register_reclaimer));
+  add("hipdnn_ep_residency_unregister_reclaimer",
+      reinterpret_cast<void *>(&hipdnn_ep_residency_unregister_reclaimer));
+  add("hipdnn_ep_residency_reclaim",
+      reinterpret_cast<void *>(&hipdnn_ep_residency_reclaim));
   return jit.getMainJITDylib().define(
       llvm::orc::absoluteSymbols(std::move(syms)));
 }

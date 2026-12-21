@@ -51,6 +51,24 @@ void hipdnn_ep_residency_budget_release(size_t bytes);
 void hipdnn_ep_residency_budget_stats(size_t *budget, size_t *reserved,
                                       size_t *peak, size_t *rejects);
 
+// A reclaimer frees device memory it holds so that an allocation of `bytes`
+// can be retried, releasing what it frees from the ledger. It returns the
+// bytes freed, 0 when it has nothing it can free right now. It must not call
+// back into the reclaim registry.
+typedef size_t (*hipdnn_ep_residency_reclaimer_t)(void *ctx, size_t bytes);
+
+void hipdnn_ep_residency_register_reclaimer(void *ctx,
+                                            hipdnn_ep_residency_reclaimer_t fn);
+
+// Removes every reclaimer registered with `ctx`. Waits for a reclaim in
+// progress, so `ctx` can be destroyed once this returns.
+void hipdnn_ep_residency_unregister_reclaimer(void *ctx);
+
+// Asks the registered reclaimers in registration order until together they
+// free at least `bytes`, or one frees anything when `bytes` is 0. Returns the
+// bytes freed.
+size_t hipdnn_ep_residency_reclaim(size_t bytes);
+
 #ifdef __cplusplus
 } // extern "C"
 #endif

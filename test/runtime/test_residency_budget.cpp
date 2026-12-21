@@ -5,8 +5,8 @@
 
 /* GPU-free tests for the process-wide device-memory ledger
  * (lib/Runtime/residency_budget.cpp): accounting, the unlimited default, budget
- * rejection, the high-water mark, release underflow and the first-call-wins
- * rule for the configured budget.
+ * rejection, the high-water mark, release underflow, the first-call-wins
+ * rule for the configured budget and the reclaim registry.
  *
  * The ledger is process-global and never reset, so every case runs in the
  * order below and each one starts from the state the previous one left.
@@ -93,11 +93,59 @@ static void testFirstBudgetWins() {
   CHECK(stats().budget == 4096, "repeating the same budget is a no-op");
 }
 
+struct FakeReclaimer {
+  size_t held = 0;
+  int calls = 0;
+};
+
+static size_t fakeReclaim(void *ctx, size_t) {
+  auto *f = static_cast<FakeReclaimer *>(ctx);
+  ++f->calls;
+  const size_t freed = f->held;
+  f->held = 0;
+  return freed;
+}
+
+static void testReclaimRegistry() {
+  CHECK(hipdnn_ep_residency_reclaim(100) == 0,
+        "an empty registry frees nothing");
+
+  FakeReclaimer a{300};
+  FakeReclaimer b{500};
+  hipdnn_ep_residency_register_reclaimer(&a, fakeReclaim);
+  hipdnn_ep_residency_register_reclaimer(&b, fakeReclaim);
+
+  CHECK(hipdnn_ep_residency_reclaim(200) == 300,
+        "the first reclaimer covers the request");
+  CHECK(b.calls == 0, "reclaim stops once the request is covered");
+
+  CHECK(hipdnn_ep_residency_reclaim(400) == 500,
+        "a reclaimer with nothing left passes on to the next");
+  CHECK(a.calls == 2 && b.calls == 1, "both reclaimers were asked");
+
+  CHECK(hipdnn_ep_residency_reclaim(0) == 0,
+        "reclaim returns 0 when every reclaimer returns 0");
+  CHECK(a.calls == 3 && b.calls == 2, "every reclaimer was asked");
+
+  hipdnn_ep_residency_unregister_reclaimer(&a);
+  a.held = 100;
+  b.held = 100;
+  CHECK(hipdnn_ep_residency_reclaim(0) == 100,
+        "a zero-byte reclaim takes the first reclaimer that frees anything");
+  CHECK(a.calls == 3, "an unregistered reclaimer is not asked");
+
+  hipdnn_ep_residency_unregister_reclaimer(&b);
+  b.held = 100;
+  CHECK(hipdnn_ep_residency_reclaim(100) == 0,
+        "the registry is empty after unregistering everything");
+}
+
 int main() {
   testUnlimitedAccounts();
   testReleaseUnderflowClamps();
   testBudgetRejects();
   testFirstBudgetWins();
+  testReclaimRegistry();
 
   if (failures != 0) {
     std::fprintf(stderr, "%d residency budget check(s) failed\n", failures);
