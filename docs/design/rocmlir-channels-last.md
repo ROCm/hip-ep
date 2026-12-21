@@ -22,7 +22,7 @@ only variable it has.
 
 | Value | Meaning |
 |---|---|
-| unset | off |
+| unset | on (as `1`) on an arch whose parameter set has `layoutDefaultOn` (gfx1150-gfx1153, gfx1170-gfx1172, gfx1200, gfx1201; on gfx1150, gfx1152, gfx1153 and gfx1170-gfx1172 without Winograd by default); off on every other arch |
 | `0`, `off` | off: the module is the one built without the feature |
 | `1`, `on` | on: every tensor the rules below qualify is stored channels-last; a kernel without a tuned row is searched at session creation like any other kernel |
 | `auto`, `auto:<n>` | on with the row gate, per edge: a tensor is stored channels-last only when its producer and readers then have tuned problem-cache rows |
@@ -31,12 +31,16 @@ only variable it has.
 
 With the switch on, every part below is on. No part has a variable of its
 own; a test reaches a single part through the pass options
-(`hip-rocmlir-channels-last`, `hip-winograd-conv`).
+(`hip-rocmlir-channels-last`, `hip-winograd-conv`,
+`hip-split-conv-over-concat`, `hip-merge-conv-add`,
+`hip-merge-sibling-matmuls`).
 
 | Part | Needs | What it does |
 |---|---|---|
 | KYXC filters | - | a reader of a channels-last tensor takes its constant filter OHWI |
 | carriers | - | pad, resize, tiling pool and the absorbed nearest view keep a chain going |
+| concat split | - | a conv of a two-input concat runs as one conv per input, each reading its producer directly |
+| conv merges | - | the sum of two convs runs as one conv over the concat of their inputs; a conv that a concat or several kernels read joins the merged group of the convs on its input |
 | Winograd gate | Winograd | Winograd or rocMLIR conv is decided by the parameter set's gate lists for this layout |
 | Winograd store | Winograd, form `store` | a Winograd conv that only convolutions read stores channels-last |
 | Winograd load | Winograd, form `load` | a Winograd conv loads a channels-last input when the parameter set's load list admits its shape |
@@ -53,6 +57,82 @@ general channels-first instance and the channels-first gate.
 The artifact target records the setting and the parameter set
 (`+cl=<mode>:<n>+lp=<key>.<fit>`). `+lp=` names the set and its fit, so a
 changed value is a new artifact.
+
+## Convs around a concat and an add
+
+A convolution is linear in its input channels and has one filter row per
+output channel. Three rewrites use that (`ConvFusion.h`):
+
+| Rewrite | Pass | Form |
+|---|---|---|
+| sibling merge | `hip-merge-sibling-matmuls` | `conv(x, Wa)`, `conv(x, Wb)` -> `conv(x, [Wa ; Wb])`, sliced along the output channels |
+| add merge | `hip-merge-conv-add` | `conv(a, Wa) + conv(b, Wb)` -> `conv(concat(a, b), [Wa | Wb])` |
+| concat split | `hip-split-conv-over-concat` | `conv(concat(a, b), [Wa | Wb])` -> `conv(a, Wa) + conv(b, Wb)` |
+
+The add merge and the concat split are inverses. They run in a fixed order,
+each once: add merge, sibling merge, concat split. The add merge is first so
+that it takes convs of the model and not slices of a merged group; the split
+is after the sibling merge so that its halves are not merged with other
+readers of their inputs. A conv that one of the three wrote carries the
+derived mark (`hip.fusion_derived`), and none of them takes a marked conv, so
+a site never goes back and forth, in either order. The split pass is the last
+of the set and removes the marks.
+
+None of the three is priced, and no per-arch table decides one of them: a
+rewrite applies wherever its form matches and its structural guards hold.
+(The parameter set of the arch chooses kernels: Winograd or direct conv, and
+the load layout. It does not choose the form of the graph.)
+
+**Add merge.** The form: a `hip.add` of two ungrouped convs, each read by the
+add alone, with constant filters and biases, a batch of 1, and equal kernel
+shape, pads and dilations. Equal strides are kept; two 1x1 convs without
+padding whose strides differ (a projection shortcut) read their inputs
+through a step view and run with stride 1. Guards:
+
+- the concat copies no whole tensor. An input read at stride 1 must be
+  written into the concat by its producer: the channel range of a batch-1
+  concat is one contiguous span (`hip-forward-concat-slots`). A view, a
+  function argument, a constant, or a tensor that another concat owns would
+  be copied, and such a site is left alone. An input behind a step view is
+  stored as sampled: only the elements the conv reads;
+- the channels of each input fill whole vector loads: the type condition of
+  a channels-last tensor, and of a piece of the concat split. A concat of
+  another width could never be stored channels-last and would take an input
+  that can out of that layout for good;
+- the concat and the merged filter stay below 2^31 bytes (the kernels'
+  32-bit offsets);
+- neither conv is derived.
+
+**Sibling merge.** The form: convs on one input with equal kernel shape,
+strides, pads and dilations, ungrouped, with constant filters. A conv joins
+when its slice is read in place by one kernel, as before, and now also when
+the value its slice replaces is read by several kernels or by channel
+concats of a batch of 1 (the slice is then one contiguous span per reader).
+Guards: every pointwise op between the conv and those readers moves onto the
+merged result (an op left on a slice would run as a kernel of its own); any
+other reader (a graph output, a view) keeps the conv out; the merged result
+and filter stay below 2^31 bytes; a derived conv is no sibling, and a merged
+conv is derived (the split does not take it).
+
+**Concat split.** See "The concat split" below: it applies to a concat of the
+model when each half can read its producer directly, in that producer's
+layout.
+
+A merge puts a concat, or a slice with a reader that is no kernel, on tensors
+that were chain members, and those tensors are then stored channels-first
+(the report of `HIPDNN_EP_ROCMLIR_VERBOSE` lists them under
+`producer tensor.insert_slice` and `reader ... tensor.extract_slice`). The
+merges are applied all the same: measured on whole models, every merged site
+together was faster than the unmerged graph and faster than a selection of
+sites by estimated cost.
+
+The rewrites run in the rocMLIR fusion stage, as parts of the layout switch,
+and not in the backend-neutral pipeline, because each is beneficial only
+through a property of that stage: a slice of a merged conv is read in place
+by an outlined kernel (elsewhere every slice is a copy, so `n` convs would
+become one conv and `n` copies); a producer writes its concat slot and the
+add of a split is taken into the second conv's kernel; and the split's
+condition is the Winograd gate. The passes read HIP IR only.
 
 ## Which tensors are stored channels-last
 
@@ -152,6 +232,31 @@ the same bytes as before and adds no copy.
   in place when that source will be stored channels-last, where the channels
   of one position are contiguous.
 
+### The concat split
+
+A concat ends every chain: its inputs are stored into slots of one buffer,
+which only exists channels-first. `hip-split-conv-over-concat` (before the
+Winograd pass) removes the concat in front of a conv:
+`conv(concat(a, b)) = conv(a) + conv(b)`, each conv with its slice of the
+filter; the fusion takes the add and the activation into the second conv as a
+residual. Then `a` and `b` (a U-Net skip and the upsampled decoder tensor) are
+ordinary chain members: the skip can be stored channels-last, the pool that
+also reads it becomes a carrier, and the upsampled half is read through a
+view instead of being copied into the concat. The partial sum is rounded to
+the element type once more than in the single conv.
+The split is structural; nothing is priced. It takes a two-input concat of
+the model (not one the add merge built) that the conv alone reads, when each
+half can read its producer directly, in the layout that producer stores: the
+channels of each piece fill whole vector loads, the type condition of a
+channels-last tensor. The concat itself is one buffer that exists
+channels-first only, so without the split the conv and every other reader of
+the pieces read channels-first. Two more forms follow from the same split:
+
+- a half whose piece is a nearest-neighbour upsample reads the small source
+  through a view, and the upsampled tensor is never written;
+- a 3x3 half can run as a Winograd conv; the Winograd gate (the kernel
+  choice of the arch) decides that after the split.
+
 ## Where a chain ends
 
 With `HIPDNN_EP_ROCMLIR_VERBOSE=1` the pass prints, for the tensors a
@@ -170,13 +275,15 @@ reader that does not take the tensor.
 ## Tests
 
 - LIT (`test/lit/Dialect/hip-rocmlir-channels-last*.mlir`,
+  `test/lit/Transforms/test_split_conv_over_concat.mlir`,
   `test/lit/Transforms/test_winograd_view_read.mlir`,
   `test/lit/Conversion/hip-to-llvm/test_pool_channels_last.mlir`): each rule
   and each carrier, with the part's pass option; `test_winograd_conv_gate.mlir`:
   the gate lists and the convs that stay channels-first.
 - Unit (`test/unit/test_rocmlir_channels_last*.cpp`): the setting parser, the
   row gate.
-- Numeric (`test/numeric/tests/test_conv_winograd.py`): the layout on
-  against the layout off
+- Numeric (`test/numeric/tests/test_channels_last_cube.py`,
+  `test_concat_split_rocmlir.py`, `test_conv_fusion_rocmlir.py`,
+  `test_conv_winograd.py`): the layout on against the layout off
   (`HIPDNN_EP_ROCMLIR_CHANNELS_LAST=0`) and against the CPU EP, on graphs
   whose shapes make the rules choose each form.

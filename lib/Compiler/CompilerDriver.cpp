@@ -210,17 +210,22 @@ void dumpModuleText(mlir::ModuleOp module, llvm::StringRef label,
 #ifdef ENABLE_ROCMLIRTRITON
 // The Winograd kernels exist for gfx1151, gfx117x and the gfx12 family only
 // (winogradKernelSupportsArch).
-// HIPDNN_EP_WINOGRAD unset: on for gfx1151; 0 / off: off; anything else: on
+// HIPDNN_EP_WINOGRAD unset: on where the arch's parameter set says so
+// (winogradDefaultOn, ConvLayoutParams.h); 0 / off: off; anything else: on
 // wherever the kernels exist.
 // HIPDNN_EP_ROCMLIR_CHANNELS_LAST for this compile. The gated layout reads
 // the tables the autotuner reads, so it is off when there are none: no
 // autotune (HIP_ROCMLIR_SKIP_BENCHMARKING), or a tuning type, under which the
 // tables are not read for hits.
 mlir::hip::RocMlirChannelsLastSetting
-channelsLastSetting(const RocMlirSettings &settings) {
+channelsLastSetting(const RocMlirSettings &settings, llvm::StringRef arch) {
+  // Unset: on where the arch's parameter set says so (layoutDefaultOn), as
+  // the value 1; an arch without a fitted set stays channels-first.
+  std::string value = hip_get_env("HIPDNN_EP_ROCMLIR_CHANNELS_LAST");
+  if (value.empty())
+    value = mlir::hip::findConvLayoutParams(arch).layoutDefaultOn ? "1" : "0";
   mlir::hip::RocMlirChannelsLastSetting setting =
-      mlir::hip::parseRocMlirChannelsLastSetting(
-          hip_get_env("HIPDNN_EP_ROCMLIR_CHANNELS_LAST"));
+      mlir::hip::parseRocMlirChannelsLastSetting(value);
   mlir::hip::AutotuneSpace space;
   if (setting.gated && (!mlir::hip::rocMlirAutotuneSpace(settings, space) ||
                         mlir::hip::rocMlirTuningTypeProvided(settings)))
@@ -261,7 +266,8 @@ struct LayoutFeatures {
   bool viewUp2 = false;
   // The structural parts, on with the layout on every arch: KYXC filters,
   // the ops that carry a channels-last tensor (pad, resize, tiling pool, the
-  // absorbed nearest-upsample view of a reader).
+  // absorbed nearest-upsample view of a reader), the concat split and the
+  // conv merges around an add and a concat.
   bool structural = false;
 
   // hip-winograd-conv's view-read option.
@@ -306,7 +312,7 @@ bool winogradRequested(llvm::StringRef arch) {
   if (!mlir::hip::winogradKernelSupportsArch(arch))
     return false;
   if (hip_get_env("HIPDNN_EP_WINOGRAD").empty())
-    return arch == "gfx1151";
+    return mlir::hip::findConvLayoutParams(arch).winogradDefaultOn;
   return hip_env_is_on("HIPDNN_EP_WINOGRAD");
 }
 
@@ -380,7 +386,7 @@ std::string rocMlirArtifactTargetFor(const RocMlirSettings &settings,
     if (!target.empty()) {
       const std::string arch = mlir::hip::resolveRocMlirArch();
       const mlir::hip::RocMlirChannelsLastSetting channelsLast =
-          channelsLastSetting(settings);
+          channelsLastSetting(settings, arch);
       if (channelsLast.minSpatial > 0)
         target += std::string("+cl=") +
                   (!channelsLast.gated    ? "force"
@@ -740,7 +746,7 @@ bool CompilerDriver::runMLIRPasses(
       // kernel, to compare the kernels of two fusion pipelines.
       // The gated fp16 3x3 convs run with the ahead-of-time Winograd
       // F(2x2, 3x3) kernels where the shape rule says they win
-      // (HIPDNN_EP_WINOGRAD: unset = on for gfx1151, 0 = off); see
+      // (HIPDNN_EP_WINOGRAD: unset = the arch's default, 0 = off); see
       // docs/design/winograd-conv.md. The shape rules are the clause lists
       // of the arch's parameter set.
       const bool winograd = winogradRequested(fuseOpts.arch);
@@ -748,8 +754,9 @@ bool CompilerDriver::runMLIRPasses(
           mlir::hip::findConvLayoutParams(fuseOpts.arch);
       const std::string fusionReportPath =
           hip_get_env("HIPDNN_EP_ROCMLIR_FUSION_REPORT");
-      // HIPDNN_EP_ROCMLIR_CHANNELS_LAST (unset or 0: off; see
-      // parseRocMlirChannelsLastSetting) stores the tensors passed between
+      // HIPDNN_EP_ROCMLIR_CHANNELS_LAST (unset: on where the arch's
+      // parameter set says so; 0: off; see parseRocMlirChannelsLastSetting)
+      // stores the tensors passed between
       // convolution kernels NHWC, for the element types the arch runs on
       // matrix cores. It is the one switch of the layout: its parts
       // (layoutFeatures) follow it. "auto" keeps a tensor NHWC only when its
@@ -758,12 +765,14 @@ bool CompilerDriver::runMLIRPasses(
       // is off (NCHW) when there are none: no autotune, or a tuning type,
       // which does not read tables for hits.
       mlir::hip::RocMlirChannelsLastSetting channelsLast =
-          channelsLastSetting(rocMlir);
+          channelsLastSetting(rocMlir, fuseOpts.arch);
       const LayoutFeatures features =
           layoutFeatures(channelsLast.minSpatial > 0, winograd, layoutParams);
       mlir::hip::RocMlirFusionExtraOptions extraOpts;
       extraOpts.winogradViewRead = features.viewReadKinds();
       extraOpts.winogradViewMinSpatial = channelsLast.minSpatial;
+      extraOpts.concatSplit = features.structural;
+      extraOpts.convFusion = features.structural;
       extraOpts.layoutParams = features.layoutParams;
       extraOpts.winogradChannelsLastGate = features.winogradLayout;
       extraOpts.verbose = hip_env_is_on("HIPDNN_EP_ROCMLIR_VERBOSE");

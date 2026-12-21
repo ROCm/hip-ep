@@ -195,12 +195,20 @@ struct RocMlirFusionExtraOptions {
   /// hip-winograd-conv's view-min-spatial: the channels-last layout's
   /// smallest height x width, for a d2s source.
   int64_t winogradViewMinSpatial = 0;
-  /// hip-winograd-conv's layout-params: the parameter set of the Winograd
-  /// gate (ConvLayoutParams.h).
+  /// hip-split-conv-over-concat splits (the pass's own conditions decide
+  /// where).
+  bool concatSplit = false;
+  /// hip-winograd-conv's and hip-split-conv-over-concat's layout-params: the
+  /// parameter set of the Winograd gate (ConvLayoutParams.h).
   std::string layoutParams = "none";
-  /// Its channels-last-gate: the channels-last layout is on, so the gate
+  /// Their channels-last-gate: the channels-last layout is on, so the gate
   /// reads the set's lists for that layout.
   bool winogradChannelsLastGate = false;
+  /// The structural conv merges of ConvFusion.h: hip-merge-conv-add, and
+  /// the shared-reader members of hip-merge-sibling-matmuls.
+  /// hip-split-conv-over-concat then runs last whatever `concatSplit` says,
+  /// to remove the derived marks.
+  bool convFusion = false;
   /// The passes that can report what they did print it.
   bool verbose = false;
 };
@@ -229,8 +237,10 @@ void addRocMlirFusionReportPass(OpPassManager &pm, llvm::StringRef reportPath);
 /// with "auto" the row gate, decide which tensors go NHWC, not a size floor.
 constexpr int64_t kRocMlirChannelsLastGatedMinSpatial = 2;
 
-/// HIPDNN_EP_ROCMLIR_CHANNELS_LAST as the provider reads it. Empty, "0" and
-/// "off" keep NCHW: the module is the one built without the pass. "1" and
+/// HIPDNN_EP_ROCMLIR_CHANNELS_LAST as the provider reads it. The provider
+/// takes "1" when the variable is unset and the arch's parameter set has
+/// layoutDefaultOn (ConvLayoutParams.h), else "0". Empty, "0" and "off" keep
+/// NCHW: the module is the one built without the pass. "1" and
 /// "on" turn the layout on: every tensor the pass's rules qualify is stored
 /// NHWC, and a kernel without a tuned row is searched at session creation
 /// like any other ("force" is the same; "force:<n>" / "<n>", n >= 2, also set
