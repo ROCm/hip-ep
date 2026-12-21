@@ -526,6 +526,17 @@ int wrap_hipblasLtMatmul(RuntimeState *state, int op_state_slot, const void *A,
     OP_ROCTX_MARK("hip_ep.op.matmul.run.gemv");
     return hip_gemv_f32_nk(stream, A, B, output, K, N) == 0 ? 0 : -1;
   }
+  // The same router with an untransposed B (GLM-4.7-Flash, K=2048, N=64):
+  // hipBLASLt's one-row fp32 kernel took 33 us to read its 512 KB.
+  if (elem_size == 4 && M == 1 && batch_count == 1 && !transB && N > 0 &&
+      N <= 16384 && N % 4 == 0 && K > 0 && K <= 16384 &&
+      reinterpret_cast<uintptr_t>(B) % 16 == 0) {
+    RUNTIME_DEBUG_LOG("[REAL] wrap_hipblasLtMatmul: f32 GEMV (B [K,N]) N=%lld "
+                      "K=%lld\n",
+                      (long long)N, (long long)K);
+    OP_ROCTX_MARK("hip_ep.op.matmul.run.gemv");
+    return hip_gemv_f32_kn(stream, A, B, output, K, N) == 0 ? 0 : -1;
+  }
 
   const char *type_name = (elem_size == 2) ? "f16" : "f32";
   RUNTIME_DEBUG_LOG("[REAL] wrap_hipblasLtMatmul: M=%lld, N=%lld, K=%lld, "

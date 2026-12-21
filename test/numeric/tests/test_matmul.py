@@ -90,6 +90,26 @@ class TestMatMul:
         actual, expected = model_runner.run_sample(model, [x], reference="cpu")
         compare_outputs(actual, expected, atol=1e-3)
 
+    @pytest.mark.parametrize(
+        "input_shape,weight_shape",
+        [
+            ([1, 1, 2048], [2048, 64]),  # GLM-4.7-Flash router
+            ([1, 2880], [2880, 128]),
+            ([1, 1, 1000], [1000, 1024]),
+            ([1, 4096], [4096, 4100]),
+            ([1, 2048], [2048, 66]),  # N not a multiple of 4: hipBLASLt
+        ],
+    )
+    def test_matmul_one_row_f32(self, model_runner, input_shape, weight_shape):
+        """One fp32 row against an untransposed weight, an f32 router gate."""
+        model = _make_matmul_model(input_shape, weight_shape, np.float32)
+
+        rng = np.random.default_rng(42)
+        x = rng.uniform(-1, 1, input_shape).astype(np.float32)
+
+        actual, expected = model_runner.run_sample(model, [x], reference="cpu")
+        compare_outputs(actual, expected, atol=1e-4)
+
     @pytest.mark.parametrize("rows", [2, 4, 5])  # 5: above the GEMV row cap
     @pytest.mark.parametrize(
         "k,n", [(2048, 32), (2048, 512), (2880, 128)], ids=["n32", "n512", "router"]

@@ -25,13 +25,14 @@ bool checkHip(hipError_t error, const char *operation) {
   return hipdnn_ep::test::checkHip(error, operation, kTestName);
 }
 
-// out[n] = a . B[n, :] for B [N, K]. `aOffset` floats shift the activation off
-// 16-byte alignment, which (like a K not divisible by four) takes the scalar
-// loads. Each output must agree with a double-precision dot product within
-// fp32 rounding of the sum of |a_k * b_k|; the floats past N must stay as
-// they were.
+// out[n] = a . B[n, :] for B [N, K] (hip_gemv_f32_nk), or a . B[:, n] for B
+// [K, N] with `kn` (hip_gemv_f32_kn). `aOffset` floats shift the activation off
+// 16-byte alignment, which (like a K not divisible by four) takes the nk
+// kernel's scalar loads. Each output must agree with a double-precision dot
+// product within fp32 rounding of the sum of |a_k * b_k|; the floats past N
+// must stay as they were.
 bool runCase(hipStream_t stream, int64_t N, int64_t K, int64_t aOffset,
-             const char *label) {
+             const char *label, bool kn = false) {
   std::vector<float> a(K), B(N * K);
   uint32_t state = 0x9e3779b9u ^ static_cast<uint32_t>(N * 131 + K);
   auto next = [&state] {
@@ -64,10 +65,13 @@ bool runCase(hipStream_t stream, int64_t N, int64_t K, int64_t aOffset,
     return false;
 
   const int status =
-      hip_gemv_f32_nk(stream, activation, deviceB.get(), deviceOut.get(), K, N);
+      kn ? hip_gemv_f32_kn(stream, activation, deviceB.get(), deviceOut.get(),
+                           K, N)
+         : hip_gemv_f32_nk(stream, activation, deviceB.get(), deviceOut.get(),
+                           K, N);
   if (status != 0) {
-    std::fprintf(stderr, "%s: %s: hip_gemv_f32_nk returned %d\n", kTestName,
-                 label, status);
+    std::fprintf(stderr, "%s: %s: hip_gemv_f32_%s returned %d\n", kTestName,
+                 label, kn ? "kn" : "nk", status);
     return false;
   }
   if (!checkHip(hipStreamSynchronize(stream), "synchronize") ||
@@ -79,7 +83,8 @@ bool runCase(hipStream_t stream, int64_t N, int64_t K, int64_t aOffset,
   for (int64_t n = 0; n < N; ++n) {
     double expected = 0.0, magnitude = 0.0;
     for (int64_t k = 0; k < K; ++k) {
-      const double product = static_cast<double>(a[k]) * B[n * K + k];
+      const double product =
+          static_cast<double>(a[k]) * (kn ? B[k * N + n] : B[n * K + k]);
       expected += product;
       magnitude += std::fabs(product);
     }
@@ -124,6 +129,14 @@ int main() {
   ok &= runCase(stream, 1, 3, 0, "shorter than a wave");
   ok &= hip_gemv_f32_nk(stream, nullptr, nullptr, nullptr, 0, 1) != 0;
   ok &= hip_gemv_f32_nk(stream, nullptr, nullptr, nullptr, 1, 0) != 0;
+
+  ok &= runCase(stream, 64, 2048, 0, "B [K, N], GLM router", true);
+  ok &= runCase(stream, 128, 2880, 1, "B [K, N], unaligned activation", true);
+  ok &= runCase(stream, 1024, 1000, 0, "B [K, N], 32-column tiles", true);
+  ok &= runCase(stream, 4100, 4096, 0, "B [K, N], partial last tile", true);
+  ok &= runCase(stream, 4, 3, 0, "B [K, N], shorter than a row group", true);
+  ok &= hip_gemv_f32_kn(stream, nullptr, nullptr, nullptr, 0, 4) != 0;
+  ok &= hip_gemv_f32_kn(stream, nullptr, nullptr, nullptr, 8, 6) != 0;
 
   ok &= checkHip(hipStreamDestroy(stream), "stream destroy");
   return ok ? 0 : 1;

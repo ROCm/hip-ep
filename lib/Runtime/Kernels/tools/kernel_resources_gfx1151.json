@@ -693,6 +693,10 @@
 "_Z21gemm_wmma_fp16_kernelILi2ELi4EEvPKDF16_S1_PDF16_iii":[146,0,0,9,1546,0,0]
 },
 "gemv_f32_kernel":{
+"_Z18gemv_f32_kn_kernelILi1EEvPKfS1_Pfii":[36,0,0,16,279,4,32],
+"_Z18gemv_f32_kn_kernelILi2EEvPKfS1_Pfii":[38,0,0,16,292,4,32],
+"_Z18gemv_f32_kn_kernelILi32EEvPKfS1_Pfii":[38,0,0,16,227,4,32],
+"_Z18gemv_f32_kn_kernelILi8EEvPKfS1_Pfii":[38,0,0,16,256,4,32],
 "_Z18gemv_f32_nk_kernelILb0EEvPKfS1_Pfi":[9,0,0,16,117,2,32],
 "_Z18gemv_f32_nk_kernelILb1EEvPKfS1_Pfi":[15,0,0,16,128,2,32]
 },
