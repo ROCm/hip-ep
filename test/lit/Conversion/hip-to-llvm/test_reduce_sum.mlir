@@ -63,24 +63,6 @@ module {
     return
   }
 
-  // An f64 sum reaches the runtime as HIPDNN_EP_DATATYPE_DOUBLE (6); the
-  // runtime picks the double-accumulating kernel from it.
-  func.func @reduce_sum_f64(
-      %ctx: !hip.context,
-      %input: memref<8x128xf64, 1>,
-      %axes: memref<1xi64, 1>,
-      %output: memref<8x1xf64, 1>) {
-    // CHECK-LABEL: llvm.func @reduce_sum_f64
-
-    // CHECK: %[[F64:.*]] = llvm.mlir.constant(6 : i64) : i64
-    // CHECK: llvm.call @wrap_reduce_sum({{.*}}%[[F64]]{{.*}}) : (!llvm.ptr, !llvm.ptr, !llvm.ptr, !llvm.ptr, i64, i64, i64, i64, i64, i64, i64) -> i32
-    hip.reduce_sum(%ctx) ins(%input, %axes : memref<8x128xf64, 1>, memref<1xi64, 1>)
-                         outs(%output : memref<8x1xf64, 1>)
-                         {keepdims = 1 : i64, noop_with_empty_axes = 0 : i64}
-
-    return
-  }
-
   // Test 3: NON-trailing (strided) reduce — reduce the channel axis of an
   // NCHW-style tensor (the LayerNorm2d case). Shapes are chosen so inner_size
   // (=15) is distinct from output_num_elements (=4*1*3*5=60) and

@@ -8603,25 +8603,23 @@ class HipToTosaPass : public impl::ConvertHipToTosaPassBase<HipToTosaPass> {
     // predicates run matchHipReduceCore, which is the same structural match
     // the patterns run, so nothing is claimed that a pattern then refuses.
     //
-    // reduce_sum and reduce_mean are claimed by element type alone (besides
-    // the quantized-I/O case above): an f64 sum has a runtime kernel but no
-    // TOSA spelling that rocMLIR can compile, so it stays a hip op. The
-    // structural checks the other reductions run are left out on purpose; a
-    // structure the patterns refuse still fails the pass as it always has, and
-    // widening that is not this change's scope.
-    conversion.addDynamicallyLegalOp<ReduceSumOp>(
-        [](ReduceSumOp op) -> std::optional<bool> {
+    // reduce_sum and reduce_mean claim exactly f64 (besides the quantized-I/O
+    // case above): the runtime has an f64 kernel for both but rocMLIR cannot
+    // compile an f64 tosa.reduce_sum, so those stay hip ops. Any other type
+    // without a TOSA spelling (unsigned, f8) has no runtime kernel either, so
+    // it stays illegal and takes the converter path it always did, instead of
+    // reaching the runtime and failing there.
+    // The structural checks the other reductions run are left out on purpose;
+    // a structure the patterns refuse still fails the pass as it always has,
+    // and widening that is not this change's scope.
+    conversion.addDynamicallyLegalOp<ReduceSumOp, ReduceMeanOp>(
+        [](Operation *op) -> std::optional<bool> {
           if (getQdqIo(op).has_value())
             return true;
-          auto dataType = dyn_cast<RankedTensorType>(op.getData().getType());
-          return dataType && !isTosaReduceType(dataType.getElementType());
-        });
-    conversion.addDynamicallyLegalOp<ReduceMeanOp>(
-        [](ReduceMeanOp op) -> std::optional<bool> {
-          if (getQdqIo(op).has_value())
-            return true;
-          auto dataType = dyn_cast<RankedTensorType>(op.getData().getType());
-          return dataType && !isTosaReduceType(dataType.getElementType());
+          Value data = isa<ReduceSumOp>(op) ? cast<ReduceSumOp>(op).getData()
+                                            : cast<ReduceMeanOp>(op).getData();
+          auto dataType = dyn_cast<RankedTensorType>(data.getType());
+          return dataType && dataType.getElementType().isF64();
         });
     conversion.addDynamicallyLegalOp<ReduceMaxOp>([](ReduceMaxOp op) {
       return !isTosaExpressibleReduce(op, isTosaReduceType);
