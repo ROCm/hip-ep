@@ -27,6 +27,12 @@ template <> struct SwigluTraits<__half> {
     return __half2float(value);
   }
   __device__ static __half store(ComputeType value) {
+#ifdef __AMDGCN__
+    // Prevent AMDGPU ISel from fusing the preceding f32 multiply with fptrunc
+    // into single-rounded v_fma_mix{lo,hi}_f16 so f32->f16 stores match
+    // hip_mul(f32) + hip_cast(f32->f16) bit-for-bit on halfway ties.
+    asm("" : "+v"(value));
+#endif
     return __float2half(value);
   }
   __device__ static ComputeType expFn(ComputeType value) { return expf(value); }
