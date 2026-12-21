@@ -258,15 +258,22 @@ static DenseMap<Operation *, int32_t> collectKvSeqlenKeys(ModuleOp module) {
   // hip.get_pool pool stands for one allocation: the pool planner keeps
   // buffers that are live at the same time disjoint, so only values derived
   // from the view share its memory. Other lengths share memory with every
-  // value that may come from the same allocation. Unless they come only from
-  // allocations, writes the analysis cannot attribute to a value (unknown ops,
-  // calls, effects on no value) may reach them too. Lengths in the host
-  // scratch get no key: every hip.get_host_scratch returns the same buffer.
+  // value that may come from the same allocation. Writes the analysis cannot
+  // attribute to a value (unknown ops, calls, effects on no value) may reach
+  // them too, unless they come only from allocations or pool views that no op
+  // with unknown effects receives: such an op may keep the buffer for a later
+  // one to write. Lengths in the host scratch get no key: every
+  // hip.get_host_scratch returns the same buffer.
   struct Live {
     int32_t key;
     Value lengths;
     DenseSet<Value> poolViews;
     bool allocated;
+  };
+  auto escapes = [](Value value) {
+    return llvm::any_of(value.getUsers(), [](Operation *user) {
+      return hasUnknownEffects(user);
+    });
   };
   auto track = [&](Value lengths) -> std::optional<Live> {
     Live live{0, lengths, {}, true};
@@ -278,6 +285,7 @@ static DenseMap<Operation *, int32_t> collectKvSeqlenKeys(ModuleOp module) {
           viewLike.getViewSource().getDefiningOp<GetPoolOp>()) {
         for (Value view : aliases.resolve(value))
           live.poolViews.insert(view);
+        live.allocated = !llvm::any_of(live.poolViews, escapes);
         live.key = next++;
         return live;
       }
@@ -289,7 +297,8 @@ static DenseMap<Operation *, int32_t> collectKvSeqlenKeys(ModuleOp module) {
       Operation *def = v.getDefiningOp();
       if (def && isa<GetHostScratchOp>(def))
         return std::nullopt;
-      if (!def || !hasEffect<MemoryEffects::Allocate>(def, v))
+      if (!def || !hasEffect<MemoryEffects::Allocate>(def, v) ||
+          llvm::any_of(aliases.resolve(v), escapes))
         live.allocated = false;
     }
     live.key = next++;

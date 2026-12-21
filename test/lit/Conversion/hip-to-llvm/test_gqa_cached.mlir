@@ -427,6 +427,70 @@ func.func @unknown_call(%ctx: !hip.context, %q: memref<1x4x384xf16, 1>,
 
 // -----
 
+// A call that takes an allocation (%la) or a pool view (%lp) may keep it, so
+// any later call may write it: both get a new key after @update_retained.
+func.func private @retain(memref<1xi64, 1>)
+func.func private @update_retained(!hip.context)
+
+func.func @escaped_lengths(%ctx: !hip.context, %q: memref<1x4x384xf16, 1>,
+    %k: memref<1x2x64x96xf16, 1>, %v: memref<1x2x64x96xf16, 1>) {
+  %c0 = arith.constant 0 : index
+  %c64 = arith.constant 64 : index
+  %out = hip.alloc(%ctx) : memref<1x4x384xf16, 1>
+  %la = hip.alloc(%ctx) : memref<1xi64, 1>
+  %pool = hip.get_pool(%ctx, %c64) : memref<?xi8, 1>
+  %lp = memref.view %pool[%c0][] : memref<?xi8, 1> to memref<1xi64, 1>
+  func.call @retain(%la) : (memref<1xi64, 1>) -> ()
+  func.call @retain(%lp) : (memref<1xi64, 1>) -> ()
+  hip.gqa_cached(%ctx)
+      ins(%q, %k, %v : memref<1x4x384xf16, 1>, memref<1x2x64x96xf16, 1>,
+          memref<1x2x64x96xf16, 1>)
+      kv_seqlen(%la : memref<1xi64, 1>) outs(%out : memref<1x4x384xf16, 1>)
+      {num_heads = 4 : i64, kv_num_heads = 2 : i64, scale = 0.102 : f32}
+  hip.gqa_cached(%ctx)
+      ins(%q, %k, %v : memref<1x4x384xf16, 1>, memref<1x2x64x96xf16, 1>,
+          memref<1x2x64x96xf16, 1>)
+      kv_seqlen(%lp : memref<1xi64, 1>) outs(%out : memref<1x4x384xf16, 1>)
+      {num_heads = 4 : i64, kv_num_heads = 2 : i64, scale = 0.102 : f32}
+  func.call @update_retained(%ctx) : (!hip.context) -> ()
+  hip.gqa_cached(%ctx)
+      ins(%q, %k, %v : memref<1x4x384xf16, 1>, memref<1x2x64x96xf16, 1>,
+          memref<1x2x64x96xf16, 1>)
+      kv_seqlen(%la : memref<1xi64, 1>) outs(%out : memref<1x4x384xf16, 1>)
+      {num_heads = 4 : i64, kv_num_heads = 2 : i64, scale = 0.102 : f32}
+  hip.gqa_cached(%ctx)
+      ins(%q, %k, %v : memref<1x4x384xf16, 1>, memref<1x2x64x96xf16, 1>,
+          memref<1x2x64x96xf16, 1>)
+      kv_seqlen(%lp : memref<1xi64, 1>) outs(%out : memref<1x4x384xf16, 1>)
+      {num_heads = 4 : i64, kv_num_heads = 2 : i64, scale = 0.102 : f32}
+  return
+}
+
+// CHECK-LABEL: llvm.func @escaped_lengths
+// CHECK: llvm.mlir.constant(96 : i64) : i64
+// CHECK-NEXT: llvm.mlir.constant(96 : i64) : i64
+// CHECK-NEXT: llvm.mlir.constant(0 : i64) : i64
+// CHECK-NEXT: llvm.mlir.constant(0 : i32) : i32
+// CHECK-NEXT: llvm.call @wrap_gqa_cached
+// CHECK: llvm.mlir.constant(96 : i64) : i64
+// CHECK-NEXT: llvm.mlir.constant(96 : i64) : i64
+// CHECK-NEXT: llvm.mlir.constant(0 : i64) : i64
+// CHECK-NEXT: llvm.mlir.constant(1 : i32) : i32
+// CHECK-NEXT: llvm.call @wrap_gqa_cached
+// CHECK: llvm.call @update_retained
+// CHECK: llvm.mlir.constant(96 : i64) : i64
+// CHECK-NEXT: llvm.mlir.constant(96 : i64) : i64
+// CHECK-NEXT: llvm.mlir.constant(0 : i64) : i64
+// CHECK-NEXT: llvm.mlir.constant(2 : i32) : i32
+// CHECK-NEXT: llvm.call @wrap_gqa_cached
+// CHECK: llvm.mlir.constant(96 : i64) : i64
+// CHECK-NEXT: llvm.mlir.constant(96 : i64) : i64
+// CHECK-NEXT: llvm.mlir.constant(0 : i64) : i64
+// CHECK-NEXT: llvm.mlir.constant(3 : i32) : i32
+// CHECK-NEXT: llvm.call @wrap_gqa_cached
+
+// -----
+
 // Calls that may run more than once per Compute get no key (-1): those in a
 // function something references and those in a loop.
 func.func private @body(%ctx: !hip.context, %q: memref<1x4x384xf16, 1>,
