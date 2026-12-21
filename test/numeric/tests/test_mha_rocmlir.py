@@ -552,8 +552,10 @@ class _Attention:
 
 @pytest.fixture
 def attention(model_runner, rocmlir_fusion, monkeypatch):
-    # The switch that keeps the operation on the runtime must be off.
-    monkeypatch.delenv("HIPDNN_EP_ROCMLIR_NO_ATTENTION", raising=False)
+    # The switch that keeps the operation on the runtime must be off. The
+    # fusion takes every operation the kernel supports, on any shape, so the
+    # tests need no force (TestChoice checks that).
+    rocmlir_fusion.default_attention_choice()
     return _Attention(model_runner, rocmlir_fusion)
 
 
@@ -827,14 +829,28 @@ class TestRowsWithoutAVisibleKey:
             first = tensors["value"][batches, 0, :].astype(np.float64)
             np.testing.assert_allclose(other, first, atol=1e-3)
 
-    @pytest.mark.xfail(
-        strict=True,
-        reason="documented difference: a row without a visible key "
-        "(docs/design/rocmlir-fusion.md, Rows without a visible key)",
-    )
     def test_every_row_is_the_operation(self, attention, case, dtype):
+        """The rows without a visible key differ from the operation, and only
+        they: the run, the placement and the rows that keep a key are checked
+        as in any test, and the comparison of the other rows alone is the
+        expected failure. A case whose other rows agree fails: it is no
+        documented difference."""
         _, actual, expected = self._run(attention, case, dtype)
-        compare_outputs([actual], [expected], atol=1e-2, rtol=1e-2, cos_threshold=0.999)
+        limits = dict(atol=1e-2, rtol=1e-2, cos_threshold=0.999)
+        kept = case.kept(case.form)
+        assert np.isfinite(actual).all()
+        compare_outputs([actual[kept]], [expected[kept]], **limits)
+        try:
+            compare_outputs([actual[~kept]], [expected[~kept]], **limits)
+        except AssertionError:
+            pytest.xfail(
+                "documented difference: a row without a visible key "
+                "(docs/design/rocmlir-fusion.md, Rows without a visible key)"
+            )
+        pytest.fail(
+            "the rows without a visible key agree with the operation: this "
+            "case is not a documented difference"
+        )
 
 
 class TestEpOptionParsing:
@@ -892,3 +908,230 @@ class TestRuntimeAttention:
         runtime kernel."""
         monkeypatch.setenv("HIPDNN_EP_ROCMLIR_NO_ATTENTION", "1")
         attention.check(FORMS["cross"], F16, in_kernel=False)
+
+
+# The forms of TestChoice: 8 workgroups (2 batch entries of 4 heads, 8
+# queries), the same with a projection bias, and 96 workgroups. The choice
+# reads none of it.
+CHOICE_FORMS = {
+    "few_workgroups": Form(),
+    "few_workgroups_bias": Form(bias=True),
+    "many_workgroups": Form(heads=12, seq_q=128),
+}
+
+
+class TestChoice:
+    """The fusion takes every MultiHeadAttention the kernel supports, on any
+    device and at any size: the profitability rule applies only to an
+    attention in pieces. HIPDNN_EP_ROCMLIR_FORCE_ATTENTION does not change
+    the choice for the operation."""
+
+    def _check_taken(self, model_runner, rocmlir_fusion, form: Form):
+        attention = _Attention(model_runner, rocmlir_fusion)
+        actual, expected = attention._run(form, F16)
+        for compiled in rocmlir_fusion.compiles():
+            assert len(compiled.attentions) == 1, compiled.attentions
+            record = compiled.attentions[0]
+            assert record["op"] == _ATTENTION_OP
+            groups = form.batch * form.heads
+            assert record["groups"] == groups
+            assert record["workgroups"] == groups * -(-form.seq_q // 32)
+            assert record["decision"] == "taken", record
+            assert record["reason"] == "supported", record
+        attention._assert_placement(in_kernel=True)
+        compare_outputs(actual, expected, **_TOLERANCE[F16])
+
+    @pytest.mark.parametrize("name", CHOICE_FORMS.keys())
+    def test_supported_form_is_taken(self, model_runner, rocmlir_fusion, name):
+        if not rocmlir_fusion.active:
+            pytest.skip("the choice is made on the rocMLIR path")
+        rocmlir_fusion.default_attention_choice()
+        self._check_taken(model_runner, rocmlir_fusion, CHOICE_FORMS[name])
+
+    def test_force_does_not_change_the_choice(self, model_runner, rocmlir_fusion):
+        if not rocmlir_fusion.active:
+            pytest.skip("the choice is made on the rocMLIR path")
+        rocmlir_fusion.default_attention_choice()
+        rocmlir_fusion.force_attention()
+        self._check_taken(model_runner, rocmlir_fusion, CHOICE_FORMS["few_workgroups"])
+
+
+# Ported from #1998 (test_multi_head_attention.py there).
+class TestScoresAndMasks:
+    """Scores past the range of f16, rows whose keys are all masked, and a
+    score tensor past 32-bit offsets."""
+
+    @pytest.mark.parametrize("no_attention", [False, True])
+    def test_f16_large_scores_stay_finite(
+        self, model_runner, rocmlir_fusion, monkeypatch, no_attention
+    ):
+        """A score that overflows f16 does not turn the output into NaN.
+
+        Head 16, every query element 128, keys of 128 and of 0: the first
+        product is 262144 (65536 after the scale 0.25), which f16 cannot hold.
+        rock.attention accumulates the product in f32; its narrowing to the
+        f16 type of the pre-softmax body and the body's widening back to f32
+        are a round trip that rocMLIR's fast-math pass folds, so f32 scores
+        reach the scale and the softmax. The HIP runtime kernel keeps its
+        scores in f32 too. The softmax picks the first key, so the output is
+        its value.
+        """
+        rocmlir_fusion.default_attention_choice()
+        if no_attention:
+            monkeypatch.setenv("HIPDNN_EP_ROCMLIR_NO_ATTENTION", "1")
+        form = Form(batch=1, seq_q=1, seq_kv=2, heads=1, head=16)
+        tensors = _tensors(form, F16)
+        tensors["query"] = np.full_like(tensors["query"], 128)
+        tensors["key"][0, 0, :] = 128
+        tensors["key"][0, 1, :] = 0
+        attention = _Attention(model_runner, rocmlir_fusion)
+        actual, expected = attention._run(form, F16, tensors)
+        assert np.isfinite(actual[0]).all()
+        if rocmlir_fusion.active:
+            attention._assert_placement(in_kernel=not no_attention)
+        compare_outputs(actual, expected, **_TOLERANCE[F16])
+        compare_outputs(actual, [tensors["value"][:, :1, :]], **_TOLERANCE[F16])
+
+    @pytest.mark.parametrize("dtype", [F16, F32], ids=["f16", "f32"])
+    @pytest.mark.parametrize("mask", ["lengths", "per_key"])
+    @pytest.mark.parametrize(
+        "seq_q,seq_kv", [(1, 12), (8, 12)], ids=["decode", "prefill"]
+    )
+    def test_fully_masked_rows(
+        self, model_runner, rocmlir_fusion, dtype, mask, seq_q, seq_kv
+    ):
+        """A projection bias and a key padding mask that masks every key of
+        batch entry 0 and some keys of entry 1.
+
+        Each score of a fully masked row takes the same filter value, so
+        ONNX Runtime returns the softmax of the unmasked scores. A mask of
+        flags is an f32 term of the scores in the kernel and agrees. Lengths
+        with a masking filter value are the kernel's last valid key, and an
+        entry of length 0 attends to key 0 (the known difference of
+        lengthsAreNative in AttentionToTosa.cpp): expected to fail there.
+
+        The filter (-10000) added to every score rounds at a step of about
+        2^-10 in f32, so the limits are those of #1998 for both types.
+        """
+        rocmlir_fusion.default_attention_choice()
+        form = Form(seq_q=seq_q, seq_kv=seq_kv, heads=2, head=16, bias=True, mask=mask)
+        tensors = _tensors(form, dtype)
+        if mask == "lengths":
+            tensors["key_padding_mask"] = np.array([0, seq_kv - 5], np.int32)
+        else:
+            flags = np.ones((form.batch, seq_kv), np.int32)
+            flags[0, :] = 0
+            flags[1, [2, 5, seq_kv - 1]] = 0
+            tensors["key_padding_mask"] = flags
+        attention = _Attention(model_runner, rocmlir_fusion)
+        limits = dict(atol=1e-2, rtol=1e-2, cos_threshold=0.999)
+        if not rocmlir_fusion.active:
+            # The HIP runtime kernel, which does not run a key padding mask.
+            gap = _hip_runtime_gap(form, dtype)
+            try:
+                actual, expected = attention._run(form, dtype, tensors)
+                assert np.isfinite(actual[0]).all()
+                compare_outputs(actual, expected, **limits)
+            except Exception as error:
+                if gap is None:
+                    raise
+                pytest.xfail(
+                    f"the HIP runtime kernel does not run this form ({gap}): "
+                    f"{type(error).__name__}"
+                )
+            return
+
+        # The kernel: the run, the placement and every row that keeps a key
+        # are checked as in any test.
+        actual, expected = attention._run(form, dtype, tensors)
+        attention._assert_placement(in_kernel=True)
+        assert np.isfinite(actual[0]).all()
+        if mask != "lengths":
+            compare_outputs(actual, expected, **limits)
+            return
+        compare_outputs([actual[0][1:]], [expected[0][1:]], **limits)
+        # Only the entry of length 0 is the known difference.
+        try:
+            compare_outputs([actual[0][:1]], [expected[0][:1]], **limits)
+        except AssertionError:
+            pytest.xfail(
+                "documented difference: an entry of length 0 attends to key 0 "
+                "in the kernel, ONNX Runtime returns the unmasked softmax"
+            )
+
+    def test_oversized_score_tensor_merges(
+        self, model_runner, rocmlir_fusion, tmp_path
+    ):
+        """A score tensor past 32-bit offsets runs in the attention kernel.
+
+        B=2, N=2, S=T=46341 is 8.6e9 scores, and S * T alone exceeds
+        INT32_MAX. The kernel never writes the scores to memory, so the
+        result must be right in every batch entry and head, at the first and
+        the last rows. Entry 0 pads the keys from 30000 on; entry 1 pads none.
+        The inputs are a few MB. ONNX Runtime on the CPU would need the 8.6e9
+        scores, so 32 query rows per batch entry and head are checked against
+        a float64 reference. A small twin runs first against ONNX Runtime.
+        """
+        if not rocmlir_fusion.active:
+            pytest.skip("the HIP runtime kernel does not run a key padding mask")
+        rocmlir_fusion.default_attention_choice()
+        filter_value = -10000.0
+        rng = np.random.default_rng(42)
+
+        def build(seq, lengths):
+            form = Form(
+                seq_q=seq,
+                heads=2,
+                head=16,
+                mask="lengths",
+                mask_filter_value=filter_value,
+            )
+            # A range of 3 gives scores a spread of about 3 after the scale,
+            # so each row weighs a few keys and a misread key shows.
+            shape = [form.batch, seq, form.hidden]
+            tensors = {
+                name: rng.uniform(-3.0, 3.0, shape).astype(F16)
+                for name in ("query", "key", "value")
+            }
+            tensors["key_padding_mask"] = np.array(lengths, np.int32)
+            return form, tensors
+
+        attention = _Attention(model_runner, rocmlir_fusion)
+        form, tensors = build(16, [10, 16])
+        actual, expected = attention._run(form, F16, tensors)
+        attention._assert_placement(in_kernel=True)
+        compare_outputs(actual, expected, **_TOLERANCE[F16])
+
+        seq = 46341
+        form, tensors = build(seq, [30000, seq])
+        assert form.batch * form.heads * seq * seq > np.iinfo(np.uint32).max
+        assert seq * seq > np.iinfo(np.int32).max
+        path = tmp_path / "oversized.onnx"
+        path.write_bytes(_model(form, F16, tensors).SerializeToString())
+        rocmlir_fusion.start()
+        actual = model_runner.backend.run(str(path), list(tensors.values()))[0]
+        attention._assert_placement(in_kernel=True)
+        assert actual.shape == (form.batch, seq, form.hidden)
+
+        q, k, v = (tensors[name] for name in ("query", "key", "value"))
+        lengths = tensors["key_padding_mask"]
+        rows = np.unique(np.linspace(0, seq - 1, 32).astype(np.int64))
+        scale = 1.0 / np.sqrt(form.head)
+        for b in range(form.batch):
+            for h in range(form.heads):
+                head = slice(h * form.head, (h + 1) * form.head)
+                scores = (
+                    q[b, rows, head].astype(np.float64)
+                    @ k[b, :, head].astype(np.float64).T
+                ) * scale
+                scores[:, lengths[b] :] += filter_value
+                probs = np.exp(scores - scores.max(axis=1, keepdims=True))
+                probs /= probs.sum(axis=1, keepdims=True)
+                reference = probs @ v[b, :, head].astype(np.float64)
+                np.testing.assert_allclose(
+                    actual[b, rows, head].astype(np.float64),
+                    reference,
+                    atol=1e-2,
+                    rtol=1e-2,
+                    err_msg=f"batch {b}, head {h}",
+                )

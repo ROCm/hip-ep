@@ -409,6 +409,16 @@ extern "C" int hip_cast(
                        static_cast<const float*>(input),
                        static_cast<__half*>(output),
                        num_elements);
+  } else if (input_dtype == HIP_DTYPE_FLOAT32 && output_dtype == HIP_DTYPE_FLOAT64) {
+    CUSTOM_KERNELS_DEBUG_LOG("[custom_kernels] hip_cast: FLOAT32->FLOAT64, "
+            "num_elements=%lld\n", (long long)num_elements);
+    launch_cast_via_float<float, double>(hip_stream, input, output,
+                                         num_elements, grid_size, kBlockSize);
+  } else if (input_dtype == HIP_DTYPE_FLOAT64 && output_dtype == HIP_DTYPE_FLOAT32) {
+    CUSTOM_KERNELS_DEBUG_LOG("[custom_kernels] hip_cast: FLOAT64->FLOAT32, "
+            "num_elements=%lld\n", (long long)num_elements);
+    launch_cast_via_float<double, float>(hip_stream, input, output,
+                                         num_elements, grid_size, kBlockSize);
   } else if (input_dtype == HIP_DTYPE_FLOAT16 && output_dtype == HIP_DTYPE_FLOAT32) {
     CUSTOM_KERNELS_DEBUG_LOG("[custom_kernels] hip_cast: FLOAT16->FLOAT32, "
             "num_elements=%lld, grid=%d, block=%d\n",

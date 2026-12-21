@@ -31,6 +31,7 @@
 #include "llvm/ADT/DenseMap.h"
 #include "llvm/ADT/SmallVector.h"
 #include "llvm/ADT/StringExtras.h"
+#include "llvm/Support/Regex.h"
 #include "llvm/Support/raw_ostream.h"
 
 #include <algorithm>
@@ -55,6 +56,10 @@ struct Graph {
   std::vector<std::pair<unsigned, int64_t>> keyCounts = {};
   /// Whether the kernel masks the later keys itself.
   bool nativeCausal = false;
+  /// The fusion merges the Q, K and V projections in front of the operation.
+  /// A rejected attention kernel then leaves the merged projection and its
+  /// slices, not the three projections of the graph.
+  bool mergedProjections = false;
 };
 
 // Cross attention with a projection bias and key lengths under a -inf filter
@@ -213,6 +218,50 @@ func.func @main_graph(%ctx: !hip.context, %q: tensor<2x8x32xf16>,
 }
 )mlir";
 
+// The Q, K and V projections of one activation, each a gemm on [B*S, D]
+// with its bias and a reshape, as an encoder block holds them, and key
+// lengths under a -inf filter. The fusion
+// merges the three into one gemm kernel, and the attention kernel reads Q, K
+// and V as three slices of its one argument.
+constexpr const char *kMergedProjections = R"mlir(
+func.func @main_graph(%ctx: !hip.context, %x: tensor<16x32xf16>,
+                      %bias: tensor<96xf16>, %lengths: tensor<2xi32>)
+    -> tensor<2x8x32xf16> {
+  %wq = hip.constant {value = dense<0.03125> : tensor<32x32xf16>} : tensor<32x32xf16>
+  %wk = hip.constant {value = dense<0.0625> : tensor<32x32xf16>} : tensor<32x32xf16>
+  %wv = hip.constant {value = dense<0.125> : tensor<32x32xf16>} : tensor<32x32xf16>
+  %bq = hip.constant {value = dense<1.0> : tensor<32xf16>} : tensor<32xf16>
+  %bk = hip.constant {value = dense<2.0> : tensor<32xf16>} : tensor<32xf16>
+  %bv = hip.constant {value = dense<3.0> : tensor<32xf16>} : tensor<32xf16>
+  %e0 = tensor.empty() : tensor<16x32xf16>
+  %q0 = hip.gemm(%ctx) ins(%x, %wq, %bq : tensor<16x32xf16>,
+      tensor<32x32xf16>, tensor<32xf16>)
+      outs(%e0 : tensor<16x32xf16>) : tensor<16x32xf16>
+  %q = tensor.expand_shape %q0 [[0, 1], [2]] output_shape [2, 8, 32]
+      : tensor<16x32xf16> into tensor<2x8x32xf16>
+  %e1 = tensor.empty() : tensor<16x32xf16>
+  %k0 = hip.gemm(%ctx) ins(%x, %wk, %bk : tensor<16x32xf16>,
+      tensor<32x32xf16>, tensor<32xf16>)
+      outs(%e1 : tensor<16x32xf16>) : tensor<16x32xf16>
+  %k = tensor.expand_shape %k0 [[0, 1], [2]] output_shape [2, 8, 32]
+      : tensor<16x32xf16> into tensor<2x8x32xf16>
+  %e2 = tensor.empty() : tensor<16x32xf16>
+  %v0 = hip.gemm(%ctx) ins(%x, %wv, %bv : tensor<16x32xf16>,
+      tensor<32x32xf16>, tensor<32xf16>)
+      outs(%e2 : tensor<16x32xf16>) : tensor<16x32xf16>
+  %v = tensor.expand_shape %v0 [[0, 1], [2]] output_shape [2, 8, 32]
+      : tensor<16x32xf16> into tensor<2x8x32xf16>
+  %e = tensor.empty() : tensor<2x8x32xf16>
+  %a = hip.multi_head_attention(%ctx)
+      ins(%q, %k, %v, %bias, %lengths : tensor<2x8x32xf16>, tensor<2x8x32xf16>,
+          tensor<2x8x32xf16>, tensor<96xf16>, tensor<2xi32>)
+      outs(%e : tensor<2x8x32xf16>)
+      {num_heads = 4 : i64, mask_filter_value = 0xFF800000 : f32}
+      : tensor<2x8x32xf16>
+  return %a : tensor<2x8x32xf16>
+}
+)mlir";
+
 // The operation alone already has input fusions: the projection bias is one
 // add on each of Q, K and V, and the last valid key is the length, at least
 // 1, minus one.
@@ -258,7 +307,49 @@ const Graph kGraphs[] = {
      {},
      {},
      /*nativeCausal=*/true},
+    // The slices and reshapes are views: they add no fusion.
+    {"merged projections",
+     kMergedProjections,
+     2,
+     {"tensor.extract_slice:3", "tensor.expand_shape:3"},
+     {"addf", "addf", "addf", "addi", "maxsi"},
+     {},
+     {{2, 8}},
+     /*nativeCausal=*/false,
+     /*mergedProjections=*/true},
 };
+
+// The kernel symbols without their number: the attention kernel takes one,
+// so the kernels beside it are numbered differently without it.
+std::string dropKernelNumbers(std::string graph) {
+  llvm::Regex number("(kernel = @[a-z_0-9]*[a-z])_[0-9]+");
+  std::string next;
+  while ((next = number.sub("\\1", graph)) != graph)
+    graph = next;
+  return graph;
+}
+
+// The graph that a rejected attention kernel leaves when the fusion merged
+// the projections in front of it: the fusion up to the merge, then every
+// other kernel, with the operation a HIP op.
+std::string printMergedWithoutAttentionKernel(mlir::MLIRContext &context,
+                                              llvm::StringRef text) {
+  mlir::OwningOpRef<mlir::ModuleOp> module =
+      mlir::parseSourceString<mlir::ModuleOp>(text, &context);
+  mlir::hip::FuseRocMlirAnchorPassOptions options;
+  options.arch = "gfx1151";
+  options.attention = false;
+  mlir::PassManager pm(&context);
+  pm.addNestedPass<mlir::func::FuncOp>(
+      mlir::hip::createFuseRocMlirAttentionPass());
+  pm.addNestedPass<mlir::func::FuncOp>(
+      mlir::hip::createMergeSiblingMatmulsPass());
+  mlir::hip::addRocMlirFusionPasses(pm, options);
+  if (!module || mlir::failed(pm.run(*module)))
+    return "";
+  dropBinaries(*module);
+  return printGraph(*module);
+}
 
 bool isAttentionKernel(llvm::StringRef name) {
   return name.contains("multi_head_attention");
@@ -405,7 +496,11 @@ void testGraph(mlir::MLIRContext &context, const Graph &graph) {
   // fusion without the attention anchor.
   dropBinaries(*off);
   const std::string restored =
-      graph.kernels == 1 ? printGraph(*original) : printGraph(*off);
+      graph.mergedProjections
+          ? dropKernelNumbers(
+                printMergedWithoutAttentionKernel(context, graph.text))
+      : graph.kernels == 1 ? printGraph(*original)
+                           : printGraph(*off);
 
   for (const Rejection &rejection : {compileFails, deferredFails}) {
     const std::string stage = name + ": " + rejection.stage;
@@ -419,11 +514,12 @@ void testGraph(mlir::MLIRContext &context, const Graph &graph) {
               counts.dispatchesWithBinary == graph.kernels - 1,
           stage + " fails: the other kernels keep their binaries");
     dropBinaries(*module);
-    if (printGraph(*module) != restored)
-      llvm::errs() << "expected:\n"
-                   << restored << "found:\n"
-                   << printGraph(*module);
-    check(printGraph(*module) == restored,
+    const std::string found = graph.mergedProjections
+                                  ? dropKernelNumbers(printGraph(*module))
+                                  : printGraph(*module);
+    if (found != restored)
+      llvm::errs() << "expected:\n" << restored << "found:\n" << found;
+    check(found == restored,
           stage + " fails: every op of the kernel is back in main_graph "
                   "unchanged");
     check(reasons.size() == 1 && isAttentionKernel(reasons[0]) &&

@@ -1,0 +1,631 @@
+// Copyright (C) 2026 Advanced Micro Devices, Inc. All rights reserved.
+// Licensed under the MIT License.
+
+func.decl pure @hip_decoder_traversal(%format: index) -> (index)
+func.decl pure @hip_decoder_workgroup_table(%format: index) -> (index, index, index)
+func.decl pure @hip_iq_row_groups(%n: index, %paired: i1) -> (index)
+func.decl pure @hip_iq_row_first_column(%group: index, %wave: index, %paired: i1) -> (index)
+func.decl pure @hip_iq_row_waves() -> (index)
+func.decl pure @hip_iq_row_threads() -> (index)
+func.decl pure @hip_grouped_scale_row_partners(%n: index, %k: index, %blocks: index, %width: index, %half_storage: i1) -> (index)
+// Row execution with F32 output storage and explicit operand rounding. One wave
+// computes one output. Shared contractions own format decoding and packed-field reuse.
+// M is launch geometry only; each invocation reuses the compiled kernel.
+// The plain entry uses F32 activation operands. The F16-operand entry accepts F16 or F32 activation storage.
+// Format, N, K, storage and arithmetic policy specialize before execution. Row count can be static or runtime.
+// Four wave64 groups cover four columns of one row. Stage the decoder's workgroup table
+// (hip_decoder_workgroup_table) before the column-tail guard: a group grid through the
+// 2048-byte view, or a sign-column grid of the table's size. Grouped-scale codebooks read
+// their global table and F32 row view. The command selects the separate scaled core when permitted.
+// Each live wave reduces its lane partials in F32, then lane zero stores the result without output narrowing.
+// HIP owns activations, weights and outputs. The selected shared contraction owns block tails and operand rounding.
+target.decl @hip_wave64
+func.decl @hip_dot_native_block_rows(%format: index, %k: index, %tile_rows: index, %live_rows: index,
+    %row0: index, %row1: index, %row2: index, %row3: index, %row4: index, %row5: index, %row6: index, %row7: index, %col: index,
+    %lane: index, %wave_width: index, %ps: index, %bs: index, %ts: index, %be: index,
+    %outer_unroll: index, %large_block_lanes: index, %half_storage: i1, %half_operands: i1,
+    %a: buffer, %b: view<[%ps]xi8>, %t: view<[%ts]xi8>) -> (f32, f32, f32, f32, f32, f32, f32, f32)
+
+func.decl pure @hip_native_row_has_large_grid(%n: index) -> (i1)
+func.decl @hip_dot_native_block(%format: index, %large_grid: i1, %full_column_group: i1, %k: index, %row: index, %col: index,
+    %lane: index, %wave_width: index, %as: index, %ps: index, %bs: index, %ts: index, %be: index,
+    %outer_unroll: index, %half_storage: i1, %half_operands: i1,
+    %a: buffer, %b: view<[%ps]xi8>, %t: view<[%ts]xi8>) -> (f32)
+
+func.decl @hip_stage_codebook_grid(%start: index, %size: index, %wave: index, %lane: index,
+    %width: index, %table_size: index, %tables: view<[%table_size]xi8>,
+    %grid: view<2048xi8>)
+func.decl @hip_dot_staged_codebook(%half_storage: i1, %format: index, %k: index, %row: index, %col: index,
+    %lane: index, %wave_width: index, %as: index, %ps: index, %bs: index, %ts: index,
+    %half_operands: i1, %defer_scale: i1, %a: buffer, %b: view<[%ps]xi8>,
+    %t: view<[%ts]xi8>, %grid: view<2048xi8>) -> (f32)
+
+func.decl @hip_stage_sign_codebook_grid(%start: index, %size: index,
+    %thread: index, %threads: index, %ts: index, %tables: view<[%ts]xi8>,
+    %grid: view<[%size]xi8>)
+func.decl @hip_dot_sign_codebook_grid(%half_storage: i1, %small: i1, %grid_size: index, %k: index, %row: index, %col: index,
+    %lane: index, %wave_width: index, %ps: index, %bs: index, %ts: index,
+    %half_operands: i1, %a: buffer, %b: view<[%ps]xi8>,
+    %t: view<[%ts]xi8>, %grid: view<[%grid_size]xi8>) -> (f32)
+func.decl @hip_dot_grouped_scale(%partners: index, %transposed: i1, %half_storage: i1, %format: index, %k: index, %row: index, %col: index,
+    %lane: index, %wave_width: index, %ps: index, %bs: index, %ts: index,
+    %half_operands: i1, %a: buffer, %b: view<[%ps]xi8>,
+    %t: view<[%ts]xi8>) -> (f32)
+
+func.def inline @hip_rows_f32(%half_storage: i1, %format: index, %n: index, %k: index,
+    %block_elements: index, %block_bytes: index,
+    %packed_size: index, %table_size: index,
+    %half_operands: i1, %defer_scale: i1, %a: buffer, %b: view<[%packed_size]xi8>,
+    %tables: view<[%table_size]xi8>, %y: buffer) {
+  %zero = index.constant 0 : index
+  %one = index.constant 1 : index
+  %waves = func.call pure @hip_iq_row_waves() : () -> (index)
+  %element_bytes = index.constant 4 : offset
+  %row = kernel.workgroup.id<y> : index
+  %column_group = kernel.workgroup.id<x> : index
+  %wave = kernel.subgroup.id : index
+  %lane = kernel.subgroup.lane.id : index
+  %width = kernel.subgroup.size : index
+  %traversal = func.call pure @hip_decoder_traversal(%format) : (index) -> (index)
+  %table_start, %table_bytes, %table_layout = func.call pure @hip_decoder_workgroup_table(%format) : (index) -> (index, index, index)
+  %group_grid_layout = index.constant 1 : index
+  %staged_iq = index.cmp eq, %table_layout, %group_grid_layout : index
+  %storage_bytes = index.constant 2048 : offset
+  %origin = index.constant 0 : offset
+  %grid_buffer = buffer.alloca<workgroup> align(16) %storage_bytes : buffer
+  %grid = buffer.view %grid_buffer[%origin] : buffer -> view<2048xi8>
+  // Stage the codebook before testing the output column. All waves must reach
+  // the barrier even when the final workgroup has fewer than four columns.
+  scf.if %staged_iq {
+    func.call @hip_stage_codebook_grid(%table_start, %table_bytes, %wave, %lane, %width, %table_size, %tables, %grid) : (index, index, index, index, index, index, view<[%table_size]xi8>, view<2048xi8>)
+  }
+  %wide_sign_layout = index.constant 3 : index
+  %wide_signs = index.cmp eq, %table_layout, %wide_sign_layout : index
+  %sign_traversal = index.constant 2 : index
+  %sign_group = index.cmp eq, %traversal, %sign_traversal : index
+  %byte = index.constant 1 : offset
+  %sign_grid_bytes = index.scale %table_bytes, %byte : index, offset -> offset
+  %sign_grid_buffer = buffer.alloca<workgroup> align(16) %sign_grid_bytes : buffer
+  %sign_grid = buffer.view %sign_grid_buffer[%origin] : buffer -> view<[%table_bytes]xi8>
+  // The row launch has four waves. Stage before the column guard so every
+  // workgroup thread reaches the barrier, including partial output tiles.
+  scf.if %sign_group {
+    %thread = index.madd %wave, %width, %lane : index
+    %threads = index.mul %waves, %width : index
+    func.call @hip_stage_sign_codebook_grid(%table_start, %table_bytes, %thread, %threads, %table_size, %tables, %sign_grid) : (index, index, index, index, index, view<[%table_size]xi8>, view<[%table_bytes]xi8>)
+  }
+  %paired = scalar.constant false : i1
+  %col = func.call pure @hip_iq_row_first_column(%column_group, %wave, %paired) : (index, index, i1) -> (index)
+  %valid = index.cmp ult, %col, %n : index
+  scf.if %valid {
+    %partial = scf.if %staged_iq -> (f32) {
+      %value = func.call @hip_dot_staged_codebook(%half_storage, %format, %k, %row, %col, %lane, %width, %k, %packed_size, %block_bytes, %table_size, %half_operands, %defer_scale, %a, %b, %tables, %grid) : (i1, index, index, index, index, index, index, index, index, index, index, i1, i1, buffer, view<[%packed_size]xi8>, view<[%table_size]xi8>, view<2048xi8>) -> (f32)
+      scf.yield %value : f32
+    } else {
+      %grouped_traversal = index.constant 1 : index
+      %grouped_scale = index.cmp eq, %traversal, %grouped_traversal : index
+      %cached_group = scalar.ori %sign_group, %grouped_scale : i1
+      %value = scf.if %cached_group -> (f32) {
+        // Grouped scales read the global grid; sign columns use the grid staged above.
+        %cached = scf.if %grouped_scale -> (f32) {
+          // Only the reassociated F16-operand row may change its reduction tree.
+          %blocks = index.div %k, %block_elements : index
+          %scheduled = func.call pure @hip_grouped_scale_row_partners(%n, %k, %blocks, %width, %half_storage) : (index, index, index, index, i1) -> (index)
+          %partners = scf.select %half_operands, %scheduled, %one : index
+          %ordinary_layout = scalar.constant false : i1
+          %dot = func.call @hip_dot_grouped_scale(%partners, %ordinary_layout, %half_storage, %format, %k, %row, %col, %lane, %width, %packed_size, %block_bytes, %table_size, %half_operands, %a, %b, %tables) : (index, i1, i1, index, index, index, index, index, index, index, index, index, i1, buffer, view<[%packed_size]xi8>, view<[%table_size]xi8>) -> (f32)
+          scf.yield %dot : f32
+        } else {
+          %dot = func.call @hip_dot_sign_codebook_grid(%half_storage, %wide_signs, %table_bytes, %k, %row, %col, %lane, %width, %packed_size, %block_bytes, %table_size, %half_operands, %a, %b, %tables, %sign_grid) : (i1, i1, index, index, index, index, index, index, index, index, index, i1, buffer, view<[%packed_size]xi8>, view<[%table_size]xi8>, view<[%table_bytes]xi8>) -> (f32)
+          scf.yield %dot : f32
+        }
+        scf.yield %cached : f32
+      } else {
+        %large_grid = func.call pure @hip_native_row_has_large_grid(%n) : (index) -> (i1)
+        // With fewer columns than waves, use ordinary packets for the independent row.
+        %full_column_group = index.cmp uge, %n, %waves : index
+        %dot = func.call @hip_dot_native_block(%format, %large_grid, %full_column_group, %k, %row, %col, %lane, %width, %k, %packed_size, %block_bytes, %table_size, %block_elements, %one, %half_storage, %half_operands, %a, %b, %tables) : (index, i1, i1, index, index, index, index, index, index, index, index, index, index, index, i1, i1, buffer, view<[%packed_size]xi8>, view<[%table_size]xi8>) -> (f32)
+        scf.yield %dot : f32
+      }
+      scf.yield %value : f32
+    }
+    %sum = kernel.subgroup.reduce<addf> %partial : f32
+    %leader = index.cmp eq, %lane, %zero : index
+    scf.if %leader {
+      %row_element = index.mul %row, %n : index
+      %row_offset = index.scale %row_element, %element_bytes : index, offset -> offset
+      %yr = buffer.view %y[%row_offset] : buffer -> view<[%n]xf32>
+      view.store %sum, %yr[%col] : f32, view<[%n]xf32>
+    }
+  }
+  func.return
+}
+
+kernel.def target(@hip_wave64) @packed_matmul_rows_f32_f16(%m: index, %n: index) {
+  %one = index.constant 1 : index
+  %paired = scalar.constant false : i1
+  %wg = func.call pure @hip_iq_row_threads() : () -> (index)
+  %columns = func.call pure @hip_iq_row_groups(%n, %paired) : (index, i1) -> (index)
+  kernel.launch.config workgroups(%columns, %m, %one) workgroup_size(%wg, %one, %one) : index
+} launch(%half_storage: i1, %defer_scale: i1, %format: index, %n: index, %k: index,
+    %block_elements: index, %block_bytes: index,
+    %packed_size: index, %table_size: index,
+    %a: buffer, %b: view<[%packed_size]xi8>,
+    %tables: view<[%table_size]xi8>, %y: buffer) {
+  %half_operands = scalar.constant true : i1
+  func.call @hip_rows_f32(%half_storage, %format, %n, %k, %block_elements, %block_bytes, %packed_size, %table_size, %half_operands, %defer_scale, %a, %b, %tables, %y) : (i1, index, index, index, index, index, index, index, i1, i1, buffer, view<[%packed_size]xi8>, view<[%table_size]xi8>, buffer)
+  kernel.return
+}
+
+// tile_rows (2, 4 or 8, a compile-time constant of the calling entry)
+// activation rows per workgroup with F16 operands, for native-block decoders
+// (no codebook). Each wave reads its column's packed blocks once for all rows
+// of its tile; each output keeps the lane mapping, packet order, operand
+// rounding and reduction of packed_matmul_rows_f32_f16, so results are
+// bitwise identical. Four waves cover four columns; grid X is ceil(N/4),
+// grid Y is ceil(M/tile_rows). Missing rows of the last tile read the tile's
+// first row and are not stored. Commands launch these entries only for
+// decoders without a codebook; codebook decoders keep packed_matmul_rows_f32_f16.
+func.def inline @hip_row_tile_f32(%tile_rows: index, %half_storage: i1, %m: index, %format: index, %n: index, %k: index,
+    %block_elements: index, %block_bytes: index,
+    %packed_size: index, %table_size: index,
+    %a: buffer, %b: view<[%packed_size]xi8>,
+    %tables: view<[%table_size]xi8>, %y: buffer) {
+  %zero = index.constant 0 : index
+  %large_block_lanes = index.constant 8 : index
+  %outer_unroll = index.constant 1 : index
+  %half_operands = scalar.constant true : i1
+  %paired = scalar.constant false : i1
+  %tile = kernel.workgroup.id<y> : index
+  // The launch guarantees that the tile's first row exists.
+  %row0 = index.mul %tile, %tile_rows : index
+  %index1 = index.constant 1 : index
+  %row1 = index.add %row0, %index1 : index
+  %in_tile1 = index.cmp ult, %index1, %tile_rows : index
+  %in_m1 = index.cmp ult, %row1, %m : index
+  %live1 = scalar.andi %in_tile1, %in_m1 : i1
+  %safe1 = scf.select %live1, %row1, %row0 : index
+  %index2 = index.constant 2 : index
+  %row2 = index.add %row0, %index2 : index
+  %in_tile2 = index.cmp ult, %index2, %tile_rows : index
+  %in_m2 = index.cmp ult, %row2, %m : index
+  %live2 = scalar.andi %in_tile2, %in_m2 : i1
+  %safe2 = scf.select %live2, %row2, %row0 : index
+  %index3 = index.constant 3 : index
+  %row3 = index.add %row0, %index3 : index
+  %in_tile3 = index.cmp ult, %index3, %tile_rows : index
+  %in_m3 = index.cmp ult, %row3, %m : index
+  %live3 = scalar.andi %in_tile3, %in_m3 : i1
+  %safe3 = scf.select %live3, %row3, %row0 : index
+  %index4 = index.constant 4 : index
+  %row4 = index.add %row0, %index4 : index
+  %in_tile4 = index.cmp ult, %index4, %tile_rows : index
+  %in_m4 = index.cmp ult, %row4, %m : index
+  %live4 = scalar.andi %in_tile4, %in_m4 : i1
+  %safe4 = scf.select %live4, %row4, %row0 : index
+  %index5 = index.constant 5 : index
+  %row5 = index.add %row0, %index5 : index
+  %in_tile5 = index.cmp ult, %index5, %tile_rows : index
+  %in_m5 = index.cmp ult, %row5, %m : index
+  %live5 = scalar.andi %in_tile5, %in_m5 : i1
+  %safe5 = scf.select %live5, %row5, %row0 : index
+  %index6 = index.constant 6 : index
+  %row6 = index.add %row0, %index6 : index
+  %in_tile6 = index.cmp ult, %index6, %tile_rows : index
+  %in_m6 = index.cmp ult, %row6, %m : index
+  %live6 = scalar.andi %in_tile6, %in_m6 : i1
+  %safe6 = scf.select %live6, %row6, %row0 : index
+  %index7 = index.constant 7 : index
+  %row7 = index.add %row0, %index7 : index
+  %in_tile7 = index.cmp ult, %index7, %tile_rows : index
+  %in_m7 = index.cmp ult, %row7, %m : index
+  %live7 = scalar.andi %in_tile7, %in_m7 : i1
+  %safe7 = scf.select %live7, %row7, %row0 : index
+  // Rows of this tile that exist: min(tile_rows, m - row0), at least one.
+  %remaining = index.sub %m, %row0 : index
+  %full = index.cmp uge, %remaining, %tile_rows : index
+  %live_rows = scf.select %full, %tile_rows, %remaining : index
+  %column_group = kernel.workgroup.id<x> : index
+  %wave = kernel.subgroup.id : index
+  %lane = kernel.subgroup.lane.id : index
+  %width = kernel.subgroup.size : index
+  %col = func.call pure @hip_iq_row_first_column(%column_group, %wave, %paired) : (index, index, i1) -> (index)
+  %valid = index.cmp ult, %col, %n : index
+  scf.if %valid {
+    %p0, %p1, %p2, %p3, %p4, %p5, %p6, %p7 = func.call @hip_dot_native_block_rows(%format, %k, %tile_rows, %live_rows, %row0, %safe1, %safe2, %safe3, %safe4, %safe5, %safe6, %safe7, %col, %lane, %width, %packed_size, %block_bytes, %table_size, %block_elements, %outer_unroll, %large_block_lanes, %half_storage, %half_operands, %a, %b, %tables) : (index, index, index, index, index, index, index, index, index, index, index, index, index, index, index, index, index, index, index, index, index, i1, i1, buffer, view<[%packed_size]xi8>, view<[%table_size]xi8>) -> (f32, f32, f32, f32, f32, f32, f32, f32)
+    %s0 = kernel.subgroup.reduce<addf> %p0 : f32
+    %s1 = kernel.subgroup.reduce<addf> %p1 : f32
+    %s2 = kernel.subgroup.reduce<addf> %p2 : f32
+    %s3 = kernel.subgroup.reduce<addf> %p3 : f32
+    %s4 = kernel.subgroup.reduce<addf> %p4 : f32
+    %s5 = kernel.subgroup.reduce<addf> %p5 : f32
+    %s6 = kernel.subgroup.reduce<addf> %p6 : f32
+    %s7 = kernel.subgroup.reduce<addf> %p7 : f32
+    %leader = index.cmp eq, %lane, %zero : index
+    scf.if %leader {
+      %element_bytes = index.constant 4 : offset
+      func.call @hip_store_row_output(%row0, %col, %n, %s0, %element_bytes, %y) : (index, index, index, f32, offset, buffer)
+      scf.if %live1 {
+        func.call @hip_store_row_output(%row1, %col, %n, %s1, %element_bytes, %y) : (index, index, index, f32, offset, buffer)
+      }
+      scf.if %live2 {
+        func.call @hip_store_row_output(%row2, %col, %n, %s2, %element_bytes, %y) : (index, index, index, f32, offset, buffer)
+      }
+      scf.if %live3 {
+        func.call @hip_store_row_output(%row3, %col, %n, %s3, %element_bytes, %y) : (index, index, index, f32, offset, buffer)
+      }
+      scf.if %live4 {
+        func.call @hip_store_row_output(%row4, %col, %n, %s4, %element_bytes, %y) : (index, index, index, f32, offset, buffer)
+      }
+      scf.if %live5 {
+        func.call @hip_store_row_output(%row5, %col, %n, %s5, %element_bytes, %y) : (index, index, index, f32, offset, buffer)
+      }
+      scf.if %live6 {
+        func.call @hip_store_row_output(%row6, %col, %n, %s6, %element_bytes, %y) : (index, index, index, f32, offset, buffer)
+      }
+      scf.if %live7 {
+        func.call @hip_store_row_output(%row7, %col, %n, %s7, %element_bytes, %y) : (index, index, index, f32, offset, buffer)
+      }
+    }
+  }
+  func.return
+}
+
+// Grid for tile_rows rows per workgroup and four columns per workgroup.
+func.def pure inline @hip_row_tile_grid(%m: index, %n: index, %tile_rows: index) -> (index, index, index) {
+  %one = index.constant 1 : index
+  %paired = scalar.constant false : i1
+  %wg = func.call pure @hip_iq_row_threads() : () -> (index)
+  %columns = func.call pure @hip_iq_row_groups(%n, %paired) : (index, i1) -> (index)
+  %round = index.sub %tile_rows, %one : index
+  %rounded_rows = index.add %m, %round : index
+  %row_tiles = index.div %rounded_rows, %tile_rows : index
+  func.return %columns, %row_tiles, %wg : index, index, index
+}
+
+kernel.def target(@hip_wave64) @packed_matmul_rows2_f32_f16(%m: index, %n: index) {
+  %one = index.constant 1 : index
+  %tile_rows = index.constant 2 : index
+  %gx, %gy, %wg = func.call pure @hip_row_tile_grid(%m, %n, %tile_rows) : (index, index, index) -> (index, index, index)
+  kernel.launch.config workgroups(%gx, %gy, %one) workgroup_size(%wg, %one, %one) : index
+} launch(%half_storage: i1, %m: index, %format: index, %n: index, %k: index,
+    %block_elements: index, %block_bytes: index,
+    %packed_size: index, %table_size: index,
+    %a: buffer, %b: view<[%packed_size]xi8>,
+    %tables: view<[%table_size]xi8>, %y: buffer) {
+  %tile_rows = index.constant 2 : index
+  func.call @hip_row_tile_f32(%tile_rows, %half_storage, %m, %format, %n, %k, %block_elements, %block_bytes, %packed_size, %table_size, %a, %b, %tables, %y) : (index, i1, index, index, index, index, index, index, index, index, buffer, view<[%packed_size]xi8>, view<[%table_size]xi8>, buffer)
+  kernel.return
+}
+
+kernel.def target(@hip_wave64) @packed_matmul_rows4_f32_f16(%m: index, %n: index) {
+  %one = index.constant 1 : index
+  %tile_rows = index.constant 4 : index
+  %gx, %gy, %wg = func.call pure @hip_row_tile_grid(%m, %n, %tile_rows) : (index, index, index) -> (index, index, index)
+  kernel.launch.config workgroups(%gx, %gy, %one) workgroup_size(%wg, %one, %one) : index
+} launch(%half_storage: i1, %m: index, %format: index, %n: index, %k: index,
+    %block_elements: index, %block_bytes: index,
+    %packed_size: index, %table_size: index,
+    %a: buffer, %b: view<[%packed_size]xi8>,
+    %tables: view<[%table_size]xi8>, %y: buffer) {
+  %tile_rows = index.constant 4 : index
+  func.call @hip_row_tile_f32(%tile_rows, %half_storage, %m, %format, %n, %k, %block_elements, %block_bytes, %packed_size, %table_size, %a, %b, %tables, %y) : (index, i1, index, index, index, index, index, index, index, index, buffer, view<[%packed_size]xi8>, view<[%table_size]xi8>, buffer)
+  kernel.return
+}
+
+kernel.def target(@hip_wave64) @packed_matmul_rows8_f32_f16(%m: index, %n: index) {
+  %one = index.constant 1 : index
+  %tile_rows = index.constant 8 : index
+  %gx, %gy, %wg = func.call pure @hip_row_tile_grid(%m, %n, %tile_rows) : (index, index, index) -> (index, index, index)
+  kernel.launch.config workgroups(%gx, %gy, %one) workgroup_size(%wg, %one, %one) : index
+} launch(%half_storage: i1, %m: index, %format: index, %n: index, %k: index,
+    %block_elements: index, %block_bytes: index,
+    %packed_size: index, %table_size: index,
+    %a: buffer, %b: view<[%packed_size]xi8>,
+    %tables: view<[%table_size]xi8>, %y: buffer) {
+  %tile_rows = index.constant 8 : index
+  func.call @hip_row_tile_f32(%tile_rows, %half_storage, %m, %format, %n, %k, %block_elements, %block_bytes, %packed_size, %table_size, %a, %b, %tables, %y) : (index, i1, index, index, index, index, index, index, index, index, buffer, view<[%packed_size]xi8>, view<[%table_size]xi8>, buffer)
+  kernel.return
+}
+
+// Store one F32 result at (row, col) of the M x N output.
+func.def inline @hip_store_row_output(%row: index, %col: index, %n: index, %value: f32,
+    %element_bytes: offset, %y: buffer) {
+  %row_element = index.mul %row, %n : index
+  %row_offset = index.scale %row_element, %element_bytes : index, offset -> offset
+  %yr = buffer.view %y[%row_offset] : buffer -> view<[%n]xf32>
+  view.store %value, %yr[%col] : f32, view<[%n]xf32>
+  func.return
+}
+
+func.decl @hip_dot_codebook_subwave(%format: index, %k: index, %col: index, %local_lane: index,
+    %ps: index, %bs: index, %ts: index, %a: buffer, %b: view<[%ps]xi8>,
+    %tables: view<[%ts]xi8>) -> (f32)
+func.decl pure @hip_codebook_group_geometry() -> (index, index)
+func.decl pure @hip_codebook_column_groups(%n: index) -> (index)
+kernel.def target(@hip_wave64) @packed_matmul_rows_f32_codebook_columns(%m: index, %n: index) {
+  %one = index.constant 1 : index
+  %wg, %columns_per_group = func.call pure @hip_codebook_group_geometry() : () -> (index, index)
+  %columns = func.call pure @hip_codebook_column_groups(%n) : (index) -> (index)
+  kernel.launch.config workgroups(%columns, %m, %one) workgroup_size(%wg, %one, %one) : index
+} launch(%format: index, %n: index, %k: index, %bs: index,
+    %packed_size: index, %table_size: index, %a: buffer, %b: view<[%packed_size]xi8>,
+    %tables: view<[%table_size]xi8>, %y: buffer) {
+  %zero = index.constant 0 : index
+  %one = index.constant 1 : index
+  %origin = index.constant 0 : offset
+  %element_bytes = index.constant 4 : offset
+  %row = kernel.workgroup.id<y> : index
+  %column_group = kernel.workgroup.id<x> : index
+  %thread = kernel.workitem.id<x> : index
+  %threads = kernel.workgroup.size<x> : index
+  %half_bytes = index.constant 2 : offset
+  %a_bytes = index.scale %k, %half_bytes : index, offset -> offset
+  %shared_a = buffer.alloca<workgroup> align(16) %a_bytes : buffer
+  %fours = index.constant 4 : index
+  %traversal = func.call pure @hip_decoder_traversal(%format) : (index) -> (index)
+  %grouped_traversal = index.constant 1 : index
+  %grouped_scale = index.cmp eq, %traversal, %grouped_traversal : index
+  %start = index.mul %thread, %fours : index
+  %stride = index.mul %threads, %fours : index
+  %out_a = buffer.view %shared_a[%origin] : buffer -> view<[%k]xf16>
+  %row_element = index.mul %row, %k : index
+  %row_offset = index.scale %row_element, %element_bytes : index, offset -> offset
+  %in_a = buffer.view %a[%row_offset] : buffer -> view<[%k]xf32>
+  scf.for %i = [%start to %k step %stride] {
+    %wide = vector.load %in_a[%i] : view<[%k]xf32> -> vector<4xf32>
+    %half = vector.fptrunc %wide : vector<4xf32> to vector<4xf16>
+    %elements = index.constant 256 : index
+    %thirty_two = index.constant 32 : index
+    %eight = index.constant 8 : index
+    %block = index.div %i, %elements : index
+    %in_block = index.rem %i, %elements : index
+    %group = index.div %in_block, %thirty_two : index
+    %in_group = index.rem %in_block, %thirty_two : index
+    %octet = index.div %in_group, %eight : index
+    %inner = index.rem %in_group, %eight : index
+    %transposed = index.madd %octet, %eight, %group : index
+    %packet = index.madd %transposed, %eight, %inner : index
+    %destination = index.madd %block, %elements, %packet : index
+    vector.store %half, %out_a[%destination] : vector<4xf16>, view<[%k]xf16>
+  }
+  kernel.barrier<workgroup> scope(workgroup) ordering(acq_rel)
+  %lanes_per_col = index.constant 8 : index
+  %group_threads, %columns_per_group = func.call pure @hip_codebook_group_geometry() : () -> (index, index)
+  %owner = index.div %thread, %lanes_per_col : index
+  %local_lane = index.rem %thread, %lanes_per_col : index
+  %column = index.madd %column_group, %columns_per_group, %owner : index
+  %valid = index.cmp ult, %column, %n : index
+  %last = index.sub %n, %one : index
+  %safe = index.min %column, %last : index
+  %partial = scf.if %grouped_scale -> (f32) {
+    %rounded_half = scalar.constant true : i1
+    // Workgroup memory holds only the current row at offset zero.
+    %value = func.call @hip_dot_grouped_scale(%one, %rounded_half, %rounded_half, %format, %k, %zero, %safe, %local_lane, %lanes_per_col, %packed_size, %bs, %table_size, %rounded_half, %shared_a, %b, %tables) : (index, i1, i1, index, index, index, index, index, index, index, index, index, i1, buffer, view<[%packed_size]xi8>, view<[%table_size]xi8>) -> (f32)
+    scf.yield %value : f32
+  } else {
+    %value = func.call @hip_dot_codebook_subwave(%format, %k, %safe, %local_lane, %packed_size, %bs, %table_size, %shared_a, %b, %tables) : (index, index, index, index, index, index, index, buffer, view<[%packed_size]xi8>, view<[%table_size]xi8>) -> (f32)
+    scf.yield %value : f32
+  }
+  %sum = kernel.subgroup.reduce<addf> %partial {cluster_size = 8} : f32
+  %leader = index.cmp eq, %local_lane, %zero : index
+  %publish = scalar.andi %leader, %valid : i1
+  scf.if %publish {
+    %element = index.mul %row, %n : index
+    %offset = index.scale %element, %element_bytes : index, offset -> offset
+    %out = buffer.view %y[%offset] : buffer -> view<[%n]xf32>
+    view.store %sum, %out[%column] : f32, view<[%n]xf32>
+  }
+  kernel.return
+}
+
+func.decl @hip_decode8_codebook_group(%format: index, %bs: index,
+    %packed: view<[%bs]xi8>, %group: index, %pair: index, %ts: index, %tables: view<[%ts]xi8>) -> (vector<4xf32>, vector<4xf32>)
+func.decl @hip_decode8_codebook_group_staged(%format: index, %bs: index,
+    %packed: view<[%bs]xi8>, %group: index, %pair: index, %ts: index, %tables: view<[%ts]xi8>,
+    %grid: view<2048xi8>) -> (vector<4xf32>, vector<4xf32>)
+func.decl pure @hip_matmul_f32_staged_codebook_lookups() -> (i1)
+func.decl @hip_load_activation_row4(%half_storage: i1, %n: index, %origin: index, %i: index, %a: buffer) -> (vector<4xf32>)
+func.decl @hip_accumulate4(%half: i1, %a: vector<4xf32>, %w: vector<4xf32>, %acc: vector<4xf32>) -> (vector<4xf32>)
+// Contiguous octets of activations share each decoded block across live rows.
+// Each lane reads its group fields from the block. With staged set, the caller
+// has staged the decoder's group grid in |grid| (hip_stage_codebook_grid)
+// before any output-tail branch, and the lane looks its two grid entries up
+// there; otherwise it reads them from the global codebook table.
+func.def inline @hip_codebook_row_batch(%tile: index, %first_row: index, %column_group: index, %half_storage: i1, %format: index, %n: index, %k: index, %bs: index, %ps: index, %ts: index, %a: buffer, %b: view<[%ps]xi8>, %tables: view<[%ts]xi8>, %staged: i1, %grid: view<2048xi8>, %y: buffer) {
+  %zero = index.constant 0 : index
+  %one = index.constant 1 : index
+  %four = index.constant 4 : index
+  %eight = index.constant 8 : index
+  %thirty_two = index.constant 32 : index
+  %block_elements = index.constant 256 : index
+  %bytes = index.constant 4 : offset
+  %round = scalar.constant true : i1
+  %wave = kernel.subgroup.id : index
+  %width = kernel.subgroup.size : index
+  %lane = kernel.subgroup.lane.id : index
+  %waves = func.call pure @hip_iq_row_waves() : () -> (index)
+  %col = index.madd %column_group, %waves, %wave : index
+  %valid_n = index.cmp ult, %col, %n : index
+  scf.if %valid_n {
+    %blocks = index.div %k, %block_elements : index
+    %row_base = index.mul %col, %blocks : index
+    %block_lanes = index.div %width, %thirty_two : index
+    %lane_block = index.div %lane, %thirty_two : index
+    %octet = index.rem %lane, %thirty_two : index
+    %first = index.mul %octet, %eight : index
+    %second = index.add %first, %four : index
+    %empty = vector.splatf 0.0 : vector<32xf32>
+    %all = scf.for %block = [%lane_block to %blocks step %block_lanes](%running = %empty : vector<32xf32>) -> (vector<32xf32>) {
+      %iblock = index.add %row_base, %block : index
+      %offset = index.mul %iblock, %bs : index
+      %packed = view.subview %b[%offset] : view<[%ps]xi8> -> view<[%bs]xi8>
+      %block_k = index.mul %block, %block_elements : index
+      %group = index.div %octet, %four : index
+      %packet = index.rem %octet, %four : index
+      %w0, %w1 = scf.if %staged -> (vector<4xf32>, vector<4xf32>) {
+        %s0, %s1 = func.call @hip_decode8_codebook_group_staged(%format, %bs, %packed, %group, %packet, %ts, %tables, %grid) : (index, index, view<[%bs]xi8>, index, index, index, view<[%ts]xi8>, view<2048xi8>) -> (vector<4xf32>, vector<4xf32>)
+        scf.yield %s0, %s1 : vector<4xf32>, vector<4xf32>
+      } else {
+        %g0, %g1 = func.call @hip_decode8_codebook_group(%format, %bs, %packed, %group, %packet, %ts, %tables) : (index, index, view<[%bs]xi8>, index, index, index, view<[%ts]xi8>) -> (vector<4xf32>, vector<4xf32>)
+        scf.yield %g0, %g1 : vector<4xf32>, vector<4xf32>
+      }
+      %next = scf.for %row = [%zero to %tile step %one](%prior = %running : vector<32xf32>) -> (vector<32xf32>) unroll {
+        %input_row = index.add %row, %first_row : index
+        %start = index.madd %input_row, %k, %block_k : index
+        %a0 = func.call @hip_load_activation_row4(%half_storage, %block_elements, %start, %first, %a) : (i1, index, index, index, buffer) -> (vector<4xf32>)
+        %a1 = func.call @hip_load_activation_row4(%half_storage, %block_elements, %start, %second, %a) : (i1, index, index, index, buffer) -> (vector<4xf32>)
+        %base = index.mul %row, %four : index
+        %old = vector.slice %prior[%base] : vector<32xf32> -> vector<4xf32>
+        %low = func.call @hip_accumulate4(%round, %a0, %w0, %old) : (i1, vector<4xf32>, vector<4xf32>, vector<4xf32>) -> (vector<4xf32>)
+        %sum = func.call @hip_accumulate4(%round, %a1, %w1, %low) : (i1, vector<4xf32>, vector<4xf32>, vector<4xf32>) -> (vector<4xf32>)
+        %updated = scf.for %i = [%zero to %four step %one](%v = %prior : vector<32xf32>) -> (vector<32xf32>) unroll {
+          %element = vector.extract %sum[%i] : vector<4xf32> -> f32
+          %where = index.add %base, %i : index
+          %inserted = vector.insert %element into %v[%where] : f32, vector<32xf32>
+          scf.yield %inserted : vector<32xf32>
+        }
+        scf.yield %updated : vector<32xf32>
+      }
+      scf.yield %next : vector<32xf32>
+    }
+    %leader = index.cmp eq, %lane, %zero : index
+    scf.for %row = [%zero to %tile step %one] unroll {
+      %base = index.mul %row, %four : index
+      %v = vector.slice %all[%base] : vector<32xf32> -> vector<4xf32>
+      %v0 = vector.extract %v[0] : vector<4xf32> -> f32
+      %v1 = vector.extract %v[1] : vector<4xf32> -> f32
+      %v2 = vector.extract %v[2] : vector<4xf32> -> f32
+      %v3 = vector.extract %v[3] : vector<4xf32> -> f32
+      %lo = scalar.addf %v0, %v1 : f32
+      %hi = scalar.addf %v2, %v3 : f32
+      %partial = scalar.addf %lo, %hi : f32
+      %result = kernel.subgroup.reduce<addf> %partial : f32
+      scf.if %leader {
+        %output_row = index.add %row, %first_row : index
+        %row_start = index.mul %output_row, %n : index
+        %offset = index.scale %row_start, %bytes : index, offset -> offset
+        %out = buffer.view %y[%offset] : buffer -> view<[%n]xf32>
+        view.store %result, %out[%col] : f32, view<[%n]xf32>
+      }
+    }
+  }
+  func.return
+}
+
+kernel.def target(@hip_wave64) @packed_matmul_rows_f32_codebook_batch(%active: index, %n: index) {
+  %one = index.constant 1 : index
+  %no = scalar.constant false : i1
+  %threads = func.call pure @hip_iq_row_threads() : () -> (index)
+  %columns = func.call pure @hip_iq_row_groups(%n, %no) : (index, i1) -> (index)
+  %y = index.min %active, %one : index
+  kernel.launch.config workgroups(%columns, %y, %one) workgroup_size(%threads, %one, %one) : index
+} launch(%half_storage: i1, %m: index, %format: index, %n: index, %k: index, %bs: index, %ps: index, %ts: index, %a: buffer, %b: view<[%ps]xi8>, %tables: view<[%ts]xi8>, %y: buffer) {
+  %column_group = kernel.workgroup.id<x> : index
+  %first = index.constant 0 : index
+  // A target may read the grid entries of launches with at most four rows from
+  // a staged copy of the decoder's group grid; more rows read the global table.
+  %prefer_staged = func.call pure @hip_matmul_f32_staged_codebook_lookups() : () -> (i1)
+  %global = scalar.constant false : i1
+  %storage_bytes = index.constant 2048 : offset
+  %origin = index.constant 0 : offset
+  %grid_buffer = buffer.alloca<workgroup> align(16) %storage_bytes : buffer
+  %grid = buffer.view %grid_buffer[%origin] : buffer -> view<2048xi8>
+  // M is uniform, so every wave reaches the staging barrier before the row
+  // switch and the column guard.
+  scf.if %prefer_staged {
+    %staged_rows = index.constant 4 : index
+    %few_rows = index.cmp ule, %m, %staged_rows : index
+    scf.if %few_rows {
+      %table_start, %table_bytes, %table_layout = func.call pure @hip_decoder_workgroup_table(%format) : (index) -> (index, index, index)
+      %wave = kernel.subgroup.id : index
+      %lane = kernel.subgroup.lane.id : index
+      %width = kernel.subgroup.size : index
+      func.call @hip_stage_codebook_grid(%table_start, %table_bytes, %wave, %lane, %width, %ts, %tables, %grid) : (index, index, index, index, index, index, view<[%ts]xi8>, view<2048xi8>)
+    }
+  }
+  scf.switch %m {
+    case 2 {
+      %tile = index.constant 2 : index
+      func.call @hip_codebook_row_batch(%tile, %first, %column_group, %half_storage, %format, %n, %k, %bs, %ps, %ts, %a, %b, %tables, %prefer_staged, %grid, %y) : (index, index, index, i1, index, index, index, index, index, index, buffer, view<[%ps]xi8>, view<[%ts]xi8>, i1, view<2048xi8>, buffer)
+      scf.yield
+    }
+    case 3 {
+      %tile = index.constant 3 : index
+      func.call @hip_codebook_row_batch(%tile, %first, %column_group, %half_storage, %format, %n, %k, %bs, %ps, %ts, %a, %b, %tables, %prefer_staged, %grid, %y) : (index, index, index, i1, index, index, index, index, index, index, buffer, view<[%ps]xi8>, view<[%ts]xi8>, i1, view<2048xi8>, buffer)
+      scf.yield
+    }
+    case 4 {
+      %tile = index.constant 4 : index
+      func.call @hip_codebook_row_batch(%tile, %first, %column_group, %half_storage, %format, %n, %k, %bs, %ps, %ts, %a, %b, %tables, %prefer_staged, %grid, %y) : (index, index, index, i1, index, index, index, index, index, index, buffer, view<[%ps]xi8>, view<[%ts]xi8>, i1, view<2048xi8>, buffer)
+      scf.yield
+    }
+    case 5 {
+      %tile = index.constant 5 : index
+      func.call @hip_codebook_row_batch(%tile, %first, %column_group, %half_storage, %format, %n, %k, %bs, %ps, %ts, %a, %b, %tables, %global, %grid, %y) : (index, index, index, i1, index, index, index, index, index, index, buffer, view<[%ps]xi8>, view<[%ts]xi8>, i1, view<2048xi8>, buffer)
+      scf.yield
+    }
+    case 6 {
+      %tile = index.constant 6 : index
+      func.call @hip_codebook_row_batch(%tile, %first, %column_group, %half_storage, %format, %n, %k, %bs, %ps, %ts, %a, %b, %tables, %global, %grid, %y) : (index, index, index, i1, index, index, index, index, index, index, buffer, view<[%ps]xi8>, view<[%ts]xi8>, i1, view<2048xi8>, buffer)
+      scf.yield
+    }
+    case 7 {
+      %tile = index.constant 7 : index
+      func.call @hip_codebook_row_batch(%tile, %first, %column_group, %half_storage, %format, %n, %k, %bs, %ps, %ts, %a, %b, %tables, %global, %grid, %y) : (index, index, index, i1, index, index, index, index, index, index, buffer, view<[%ps]xi8>, view<[%ts]xi8>, i1, view<2048xi8>, buffer)
+      scf.yield
+    }
+    default { scf.yield }
+  }
+  kernel.return
+}
+
+// Adjacent X workgroups process four-row tiles that read the same weight columns.
+kernel.def target(@hip_wave64) @packed_matmul_rows_f32_codebook_narrow(%active: index, %n: index) {
+  %one = index.constant 1 : index
+  %no = scalar.constant false : i1
+  %threads = func.call pure @hip_iq_row_threads() : () -> (index)
+  %columns = func.call pure @hip_iq_row_groups(%n, %no) : (index, i1) -> (index)
+  %capacity = index.constant 4 : index
+  %extra = index.constant 3 : index
+  %extended = index.add %active, %extra : index
+  %row_groups = index.div %extended, %capacity : index
+  kernel.launch.config workgroups(%row_groups, %columns, %one) workgroup_size(%threads, %one, %one) : index
+} launch(%half_storage: i1, %m: index, %format: index, %n: index, %k: index, %bs: index, %ps: index, %ts: index, %a: buffer, %b: view<[%ps]xi8>, %tables: view<[%ts]xi8>, %y: buffer) {
+  %capacity = index.constant 4 : index
+  %column_group = kernel.workgroup.id<y> : index
+  %partition = kernel.workgroup.id<x> : index
+  %first = index.mul %partition, %capacity : index
+  %remaining = index.sub %m, %first : index
+  %height = index.min %capacity, %remaining : index
+  // Narrow launches have at least eight rows and read the global table.
+  %global = scalar.constant false : i1
+  %storage_bytes = index.constant 2048 : offset
+  %origin = index.constant 0 : offset
+  %grid_buffer = buffer.alloca<workgroup> align(16) %storage_bytes : buffer
+  %grid = buffer.view %grid_buffer[%origin] : buffer -> view<2048xi8>
+  scf.switch %height {
+    case 1 {
+      %tile = index.constant 1 : index
+      func.call @hip_codebook_row_batch(%tile, %first, %column_group, %half_storage, %format, %n, %k, %bs, %ps, %ts, %a, %b, %tables, %global, %grid, %y) : (index, index, index, i1, index, index, index, index, index, index, buffer, view<[%ps]xi8>, view<[%ts]xi8>, i1, view<2048xi8>, buffer)
+      scf.yield
+    }
+    case 2 {
+      %tile = index.constant 2 : index
+      func.call @hip_codebook_row_batch(%tile, %first, %column_group, %half_storage, %format, %n, %k, %bs, %ps, %ts, %a, %b, %tables, %global, %grid, %y) : (index, index, index, i1, index, index, index, index, index, index, buffer, view<[%ps]xi8>, view<[%ts]xi8>, i1, view<2048xi8>, buffer)
+      scf.yield
+    }
+    case 3 {
+      %tile = index.constant 3 : index
+      func.call @hip_codebook_row_batch(%tile, %first, %column_group, %half_storage, %format, %n, %k, %bs, %ps, %ts, %a, %b, %tables, %global, %grid, %y) : (index, index, index, i1, index, index, index, index, index, index, buffer, view<[%ps]xi8>, view<[%ts]xi8>, i1, view<2048xi8>, buffer)
+      scf.yield
+    }
+    case 4 {
+      %tile = index.constant 4 : index
+      func.call @hip_codebook_row_batch(%tile, %first, %column_group, %half_storage, %format, %n, %k, %bs, %ps, %ts, %a, %b, %tables, %global, %grid, %y) : (index, index, index, i1, index, index, index, index, index, index, buffer, view<[%ps]xi8>, view<[%ts]xi8>, i1, view<2048xi8>, buffer)
+      scf.yield
+    }
+    default { scf.yield }
+  }
+  kernel.return
+}
