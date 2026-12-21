@@ -187,12 +187,16 @@ struct PowScalarBaseToHip : public mlir::RewritePattern {
     if (expType != resultType)
       return rewriter.notifyMatchFailure(
           op, "pow_scalar_base result must have the exponent's type");
-    if (baseType.getNumElements() != 1)
+    if (!baseType.hasStaticShape() || baseType.getNumElements() != 1)
       return rewriter.notifyMatchFailure(op, "base is not a scalar");
 
     // The constant-exponent pattern owns the case of two constants.
     if (readExponent(exponent))
       return rewriter.notifyMatchFailure(op, "exponent is a constant scalar");
+    // readExponent rounds only to the final type, so a cast chain around the
+    // base would skip its intermediate roundings (f32 -> f16 -> f32); decline.
+    if (unwrapExponentCast(base) != base)
+      return rewriter.notifyMatchFailure(op, "Pow base is cast-wrapped");
     // The base is rounded through its own element type, as ONNX would.
     std::optional<double> baseValue = readExponent(base);
     if (!baseValue)

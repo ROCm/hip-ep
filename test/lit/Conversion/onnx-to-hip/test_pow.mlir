@@ -199,5 +199,27 @@ module {
   // CHECK: onnx.Pow
   // CHECK-NOT: hip.pow_scalar_base
 
+  // Test 14: a dynamic, non-constant base must stay unmatched, not assert.
+  func.func @test_pow_dynamic_base(%arg0: tensor<?xf32>, %arg1: tensor<?xf32>) -> tensor<?xf32> {
+    %0 = "onnx.Pow"(%arg0, %arg1) : (tensor<?xf32>, tensor<?xf32>) -> tensor<?xf32>
+    return %0 : tensor<?xf32>
+  }
+  // CHECK-LABEL: func.func @test_pow_dynamic_base
+  // CHECK: onnx.Pow
+  // CHECK-NOT: hip.pow_scalar_base
+
+  // Test 15: a cast-wrapped base is declined; folding would skip the
+  // intermediate f16 rounding (2049 -> 2048).
+  func.func @test_pow_scalar_base_cast(%arg0: tensor<4xf32>) -> tensor<4xf32> {
+    %c = arith.constant dense<2.049000e+03> : tensor<f32>
+    %h = "onnx.Cast"(%c) {to = 10 : si64} : (tensor<f32>) -> tensor<f16>
+    %base = "onnx.Cast"(%h) {to = 1 : si64} : (tensor<f16>) -> tensor<f32>
+    %0 = "onnx.Pow"(%base, %arg0) : (tensor<f32>, tensor<4xf32>) -> tensor<4xf32>
+    return %0 : tensor<4xf32>
+  }
+  // CHECK-LABEL: func.func @test_pow_scalar_base_cast
+  // CHECK: onnx.Pow
+  // CHECK-NOT: hip.pow_scalar_base
+
   "onnx.EntryPoint"() {func = @main_graph} : () -> ()
 }

@@ -4155,6 +4155,10 @@ def Hip_PowScalarBaseOp : Hip_DpsOp_AutoReify<"pow_scalar_base"> {
     F64Attr:$base
   );
 
+  // The lowering derives the element type and count from the output and reads
+  // that many exponent elements, so the two must agree.
+  let hasVerifier = 1;
+
   let assemblyFormat = [{
     `(` $ctx `)` `ins` `(` $exponent `:` type($exponent) `)`
     `outs` `(` $output `:` type($output) `)`
