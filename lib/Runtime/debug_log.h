@@ -75,6 +75,15 @@ inline int hipdnn_ep_qmoe_expert_major() {
   return m;
 }
 
+// hip.mla_attention decode on its int4 up-projections (query absorb and
+// v_b projection) instead of hipBLASLt over their fp16 copies. Default on;
+// HIPDNN_EP_MLA_INT4_DECODE=0 restores the hipBLASLt path for A/B.
+inline bool hipdnn_ep_mla_int4_decode_enabled() {
+  static const bool enabled =
+      hipdnn_ep::env_enabled_default_on("HIPDNN_EP_MLA_INT4_DECODE");
+  return enabled;
+}
+
 // 2-bit QMoE experts on the W2A8 dp4a fused decode (needs the dp4a path on
 // too).
 inline bool hipdnn_ep_qmoe_dp4a_u2_enabled() {
