@@ -24,9 +24,7 @@ def _make_f16_via_f64_norm_model(shape: list[int]):
     Y = helper.make_tensor_value_info("Y", TensorProto.FLOAT16, shape)
 
     two = numpy_helper.from_array(np.array(2.0, dtype=np.float64), name="two")
-    eps = numpy_helper.from_array(
-        np.array([1e-5], dtype=np.float64), name="eps"
-    )
+    eps = numpy_helper.from_array(np.array([1e-5], dtype=np.float64), name="eps")
     axes = numpy_helper.from_array(np.array([-1], dtype=np.int64), name="axes")
 
     nodes = [
