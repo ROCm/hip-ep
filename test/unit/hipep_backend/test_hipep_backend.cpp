@@ -323,6 +323,12 @@ Emitted emit(const SplitDescBuilder &split) {
   return {hip::ggml::emit::serializeModule(captured->graph, {})};
 }
 
+/// A recurrent state's step (llama.cpp's build_rs): a cell zeroed, the kept
+/// states copied into rows of it, and a copy of no states last. Each write
+/// of whole rows is the state with them replaced (ggml.store); the write of
+/// nothing leaves it as it was, the state the step hands on.
+/// Whole rows pooled and the functions GGML spells as operations of their own
+/// (attention temperature tuning, a squared ReLU): the module has them all.
 /// Whether `graph` exports the node of `t`'s name.
 bool isExported(const hipep_backend::Graph &graph, const Tensor *t) {
   for (size_t i = 0; i < graph.split.nodes.size(); ++i)
@@ -400,12 +406,6 @@ void testUnmarkedResults() {
         "an unread node that is its own operand is a result");
 }
 
-/// A recurrent state's step (llama.cpp's build_rs): a cell zeroed, the kept
-/// states copied into rows of it, and a copy of no states last. Each write
-/// of whole rows is the state with them replaced (ggml.store); the write of
-/// nothing leaves it as it was, the state the step hands on.
-/// Whole rows pooled and the functions GGML spells as operations of their own
-/// (attention temperature tuning, a squared ReLU): the module has them all.
 void testPooledRows() {
   Context c;
   Tensor *x = c.named(c.tensor(kF32, {64, 3}), "ROCm0#x#0");
@@ -833,12 +833,12 @@ void testSupportedOps() {
   }
   Tensor *experts = c.tensor(kQ4K, {256, 8, 4});
   Tensor *routed = c.tensor(kF32, {256, 1, 3});
-  Tensor *ids = c.tensor(kI32, {2, 3});
-  check(supported(c.mulMatId(experts, routed, ids)),
+  Tensor *expertIds = c.tensor(kI32, {2, 3});
+  check(supported(c.mulMatId(experts, routed, expertIds)),
         "the experts' products by packed experts");
-  check(!supported(c.mulMatId(c.tensor(kF16, {256, 8, 4}), routed, ids)),
+  check(!supported(c.mulMatId(c.tensor(kF16, {256, 8, 4}), routed, expertIds)),
         "none by f16 experts (no lowering takes them)");
-  check(!supported(c.mulMatId(experts, c.tensor(kF16, {256, 1, 3}), ids)),
+  check(!supported(c.mulMatId(experts, c.tensor(kF16, {256, 1, 3}), expertIds)),
         "none of f16 activations");
   check(supported(c.add(b, b)), "a sum");
   Tensor *h = c.tensor(kBF16, {256, 4});
@@ -863,21 +863,21 @@ void testSupportedOps() {
   check(supported(c.softMax(b)) && supported(c.argsortDescending(b)) &&
             supported(c.sumRows(b)) && supported(c.div(b, c.sumRows(b))),
         "a router's softmax, sort, sum and division");
-  Tensor *indices = c.tensor(kI32, {3});
-  check(supported(c.getRows(b, indices)), "f32 rows");
-  check(supported(c.getRows(c.tensor(kF16, {256, 8}), indices)),
+  check(supported(c.repeat(c.tensor(kF32, {1, 4}), {16, 4})), "a repeat");
+  Tensor *ids = c.tensor(kI32, {3});
+  check(supported(c.getRows(a, ids)), "a packed table's rows");
+  check(!supported(
+            c.getRows(c.tensor(kQ4K, {256, 8, 2}), c.tensor(kI32, {3, 2}))),
+        "no rows of a packed table per batch row");
+  check(supported(c.getRows(b, ids)), "f32 rows");
+  check(supported(c.getRows(c.tensor(kF16, {256, 8}), ids)),
         "f16 rows (a cache's), as f32");
-  check(supported(c.getRows(c.tensor(kI32, {1, 8}), indices)),
+  check(supported(c.getRows(c.tensor(kI32, {1, 8}), ids)),
         "i32 rows (positions of the rows a step keeps)");
   check(
       !supported(c.getRows(c.tensor(kI32, {1, 8, 2}), c.tensor(kI32, {3, 2}))),
       "no i32 rows per batch row");
-  check(supported(c.repeat(c.tensor(kF32, {1, 4}), {16, 4})), "a repeat");
-  check(supported(c.getRows(a, indices)), "a packed table's rows");
-  check(!supported(
-            c.getRows(c.tensor(kQ4K, {256, 8, 2}), c.tensor(kI32, {3, 2}))),
-        "no rows of a packed table per batch row");
-  check(supported(c.cast(indices, kF32)), "i32 ids as f32 (ggml_cast)");
+  check(supported(c.cast(ids, kF32)), "i32 ids as f32 (ggml_cast)");
   check(supported(c.fillInPlace(c.viewOf(b), 0.0f)), "a state's cell zeroed");
   check(supported(c.fillInPlace(c.viewOf(c.tensor(kF16, {256, 4})), 0.0f)),
         "an f16 fill (an attention mask)");
@@ -981,8 +981,8 @@ int main(int argc, char **argv) {
   testMergedViewFixesHeads();
   testRoutingSymbols();
   testViewsBoundSymbol();
-  testUnmarkedResults();
   testPooledRows();
+  testUnmarkedResults();
   testRecurrentStateWrites();
   testEmptyViews();
   testRearrangedStateRows();

@@ -702,12 +702,23 @@ void populateHipRowScaledQuantizeFusionPatterns(RewritePatternSet &patterns);
 /// quantization (hip.quantize_q8_1's prologue).
 void populateHipQuantizePrologueFusionPatterns(RewritePatternSet &patterns);
 void populateGgmlLayoutConversionPatterns(RewritePatternSet &patterns);
+/// Attention heads made ready in one pass: a rotation and the RMS norm of
+/// its heads before it as hip.head_norm_rope, rows a hip.set_rows alone
+/// writes made ready by the write, a query's constant scale folded into the
+/// attention's.
+void populateHipHeadRowsFusionPatterns(RewritePatternSet &patterns);
+/// Identity transposes (CONT's copies) of values a HIP operation made
+/// dense: the values themselves.
+void populateHipCopyFoldingPatterns(RewritePatternSet &patterns);
 void populateGgmlComputeConversionPatterns(RewritePatternSet &patterns);
 void populateGgmlMatmulConversionPatterns(
     RewritePatternSet &patterns, const llvm::StringSet<> &packedEncodings);
 void populateGgmlSparseAttentionConversionPatterns(RewritePatternSet &patterns);
 void populateGgmlHyperConnectionConversionPatterns(RewritePatternSet &patterns);
 void populateGgmlRecurrentConversionPatterns(RewritePatternSet &patterns);
+/// A recurrent state of one sequence read and written in its cache, before
+/// the conversion (its copy back may come before the op that computes it).
+void populateGgmlRecurrentFusionPatterns(RewritePatternSet &patterns);
 
 /// A rank-1 i64 shape tensor of `dimensions`, static or not.
 inline Value shapeTensor(PatternRewriter &rewriter, Location loc,

@@ -3167,6 +3167,35 @@ HIP_KERNEL_API int hip_hyper_connection_post_mix_norm_quant(
     void* a_quant,
     void* a_scale);
 
+/* Attention heads' rows made ready in one pass. Each row of F32 `rows`
+ * [tokens, width] is taken head by head: with `norm` (F32 [norm_width]) the
+ * head of norm_width values is RMS-normalized (epsilon) and multiplied by it;
+ * with `cos` and `sin` [tokens, rotary_dim / 2] each of `rope_heads` heads is
+ * rotated as hip_rope_forward rotates - its first rotary_dim values paired,
+ * adjacent when `interleaved`, rotary_dim / 2 apart otherwise (a rotated
+ * head is the normalized one). hip_ggml_set_rows (GGML's SET_ROWS) writes
+ * row t into row indices[t] (i32 or i64 by `index_bytes`) of the f16 or f32
+ * (`state_bytes`) state `output` [capacity, width], an index out of
+ * [0, capacity) writing nothing; hip_ggml_head_norm_rope writes F32 rows
+ * [tokens, width] times `scale`. */
+HIP_KERNEL_API int hip_ggml_set_rows(void *stream, const float *rows,
+                                     const void *indices, int index_bytes,
+                                     const float *cos, const float *sin,
+                                     const float *norm, int64_t norm_width,
+                                     float epsilon, void *output,
+                                     int state_bytes, int64_t tokens,
+                                     int64_t width, int64_t capacity,
+                                     int interleaved, int64_t rope_heads,
+                                     int64_t rotary_dim);
+HIP_KERNEL_API int hip_ggml_head_norm_rope(void *stream, const float *rows,
+                                           const float *cos, const float *sin,
+                                           const float *norm,
+                                           int64_t norm_width, float epsilon,
+                                           float scale, float *output,
+                                           int64_t tokens, int64_t width,
+                                           int interleaved, int64_t rope_heads,
+                                           int64_t rotary_dim);
+
 /*
  * 1 to 4 fp16 rows of hip.hyper_connection_up_pre_mix in a single launch:
  *   gate   = MatMulNBits(ScaledSiLU(x))   int4, symmetric (zero point 8)
@@ -5069,6 +5098,14 @@ HIP_KERNEL_API int hip_gated_delta_net(
 //                 state_stride floats past it (a cache's rows); no snapshot
 //                 is then needed
 // D must be 32, 64, 128 or 256 and Hv a multiple of Hqk.
+//   workspace     (nullable) hip_gated_delta_net_ggml_workspace_bytes of
+//                 device memory (0: none needed): a prompt then runs the
+//                 chunked recurrence on the matrix cores, its chunks' state-
+//                 independent parts prepared there; without it, token by
+//                 token
+// hip_gated_delta_net_ggml_packed takes the same workspace.
+HIP_KERNEL_API size_t hip_gated_delta_net_ggml_workspace_bytes(
+    int64_t batch, int64_t seq_len, int64_t num_heads_v, int64_t head_size);
 HIP_KERNEL_API int hip_gated_delta_net_ggml(
     void* stream,
     const float* q,
@@ -5085,7 +5122,8 @@ HIP_KERNEL_API int hip_gated_delta_net_ggml(
     int64_t num_heads_qk,
     int64_t num_heads_v,
     int64_t head_size,
-    int64_t snapshots);
+    int64_t snapshots,
+    void* workspace);
 
 /* Exact int32 matmul. A is [batch, M, K]. b_batch_stride is 0 when every
  * batch reuses one [K, N] matrix and K*N when B is batch-contiguous.
@@ -5884,6 +5922,32 @@ HIP_KERNEL_API int hip_kquant_moe_bias_f32(void *stream, float *output,
                                            int64_t N, int64_t expert_count,
                                            void *device_error_flag);
 
+/* GGML's SSM_CONV of one sequence with its state in place: x [tokens,
+ * channels] token-major, weights [channels, kernel], state [channels,
+ * kernel - 1]; output[t, c] = act(sum_k sx[c][t + k] * weights[c][k] +
+ * bias[c]) with sx[c] the state's columns then the tokens', bias [channels]
+ * when not null, act SiLU when `activation` is 1; new_state (which may be
+ * `state`) gets sx[c]'s last kernel - 1 columns. */
+HIP_KERNEL_API int hip_ssm_conv_ggml_cache_f32(
+    void *stream, const float *x, const float *weights, const float *state,
+    float *output, float *new_state, int64_t tokens, int64_t channels,
+    int64_t kernel, int activation, const float *bias);
+
+/* GGML's gated delta rule of one sequence over packed rows qkv [T,
+ * (2 Hk + Hv) D] (q heads, k heads, v heads): q and k normalized by
+ * 1 / sqrt(sum(x^2) + norm_epsilon), value head h reading q/k head h mod Hk,
+ * the gate exp(a[h] softplus(alpha[t, h] + dt_bias[h])), beta
+ * sigmoid(beta[t, h]); attention rows [T, Hv D] into `out`, scaled by
+ * 1 / sqrt(D), the state [Hv, D, D] from initial_state to final_state (which
+ * may be the same buffer); `workspace` as hip_gated_delta_net_ggml's (batch
+ * 1). */
+HIP_KERNEL_API int hip_gated_delta_net_ggml_packed(
+    void *stream, const float *qkv, const float *alpha, const float *beta,
+    const float *dt_bias, const float *a, const float *initial_state,
+    float *out, float *final_state, int64_t seq_len, int64_t num_heads_qk,
+    int64_t num_heads_v, int64_t head_size, float norm_epsilon,
+    void *workspace);
+
 /* The F32 activation is quantized into `q8_1_scratch` on the way. */
 HIP_KERNEL_API int hip_kquant_matmul(
     void *stream, const float *activation, const void *packed_weights,
@@ -5986,6 +6050,38 @@ HIP_KERNEL_API int hip_ssm_scan_strided_f32(
     int64_t sequence_count, int64_t token_count, int64_t head_count,
     int64_t head_width, int64_t group_count, int64_t state_width,
     void *device_error_flag);
+
+/* Sparse attention's indexer scores of one stream (llama.cpp's ggml path):
+ * output[t, n] = sum_h weights[t, h] * max(q[t, h, :] . k[n, :], 0) +
+ * mask[t or 0, n], q [tokens, heads, width] and weights F32, k [keys, width]
+ * of k_bytes (2: f16, 4: f32), mask [mask_rows, keys] of mask_bytes. */
+HIP_KERNEL_API int hip_lightning_indexer(void *stream, const float *q,
+                                         const void *k, const float *weights,
+                                         const void *mask, float *output,
+                                         int64_t tokens, int64_t heads,
+                                         int64_t width, int64_t keys,
+                                         int64_t mask_rows, int k_bytes,
+                                         int mask_bytes);
+
+/* Per row of `rows` F32 rows of n, the I32 indices of its k largest (k <= n),
+ * in no order (GGML's TOP_K; llama.cpp's ggml path). */
+HIP_KERNEL_API int hip_select_top_k(void *stream, const float *input,
+                                    int32_t *output, int64_t rows, int64_t n,
+                                    int64_t k);
+
+/* GGML's TOP_K_MASK: output [rows, cells] (element_bytes 2: f16, 4: f32) is
+ * minus infinity but at the kept cells, which take mask's value (mask
+ * [mask_rows, cells], mask_rows 1 or rows): the cells of each pick p =
+ * top_k[r, j] in [0, Q) whose score[r, p] (when given) is above minus
+ * infinity - p, or with blocks [Q, members] its block's members - and
+ * extra [r, 0..extra_width) (when given). Q is block_count with blocks,
+ * else score_width with scores, else cells. */
+HIP_KERNEL_API int
+hip_top_k_mask(void *stream, const void *mask, const int32_t *top_k,
+               void *output, int64_t rows, int64_t cells, int64_t mask_rows,
+               int64_t picks, const float *score, int64_t score_width,
+               const int32_t *blocks, int64_t block_count, int64_t members,
+               const int32_t *extra, int64_t extra_width, int element_bytes);
 
 /* Attention of F32 `query` [B, T, H, D] over a token-major F16 cache
  * [B, capacity, G, D] under an additive F16 `mask` [1|B, T, capacity], into

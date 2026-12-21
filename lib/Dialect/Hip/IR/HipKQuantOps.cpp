@@ -292,11 +292,19 @@ DEFINE_Q8_OUT_DPS_METHODS(KQuantMulMatIdSwigluQ8_1Op)
 DEFINE_DPS_METHODS(KQuantMulMatIdWeightedSumQ8_1Op, getOutputMutable)
 DEFINE_DPS_METHODS(GatedDeltaNetGgmlOp, getOutputMutable)
 DEFINE_DPS_METHODS(GatedDeltaNetGgmlCacheOp, getOutputsMutable)
+DEFINE_DPS_METHODS(SsmConvGgmlCacheOp, getOutputsMutable)
+DEFINE_DPS_METHODS(SetRowsOp, getOutputMutable)
+DEFINE_DPS_METHODS(HeadNormRopeOp, getOutputMutable)
+DEFINE_DPS_METHODS(GatedDeltaNetGgmlPackedOp, getOutputsMutable)
 DEFINE_DPS_METHODS(MoeRouteOp, getOutputsMutable)
 DEFINE_DPS_METHODS(TokenMajorGqaOp, getOutputMutable)
 DEFINE_DPS_METHODS(SsmScanOp, getOutputsMutable)
 DEFINE_DPS_METHODS(KQuantGetRowsOp, getOutputMutable)
 DEFINE_DPS_METHODS(StridedGatherOp, getOutputMutable)
+DEFINE_DPS_METHODS(LightningIndexerOp, getOutputMutable)
+DEFINE_DPS_METHODS(SelectTopKOp, getOutputMutable)
+DEFINE_DPS_METHODS(TopKMaskOp, getOutputMutable)
+
 
 #undef DEFINE_DPS_METHODS
 
@@ -735,6 +743,100 @@ LogicalResult KQuantSwigluQ8_1Op::verify() {
   return success();
 }
 
+LogicalResult LightningIndexerOp::verify() {
+  if (failed(verifyDpsMode(*this)))
+    return failure();
+  if (!hasIdentityMemRefLayout(getOutput()))
+    return emitOpError("requires an identity-layout output memref");
+  auto qType = cast<ShapedType>(getQ().getType());
+  auto kType = cast<ShapedType>(getK().getType());
+  auto weightsType = cast<ShapedType>(getWeights().getType());
+  auto maskType = cast<ShapedType>(getMask().getType());
+  auto outputType = cast<ShapedType>(getOutput().getType());
+  for (ShapedType type : {qType, kType, weightsType, maskType, outputType})
+    if (type.getRank() != 4 || type.getDimSize(0) != 1)
+      return emitOpError("requires rank-4 operands of one stream");
+  const auto f16OrF32 = [](Type type) { return type.isF16() || type.isF32(); };
+  if (!qType.getElementType().isF32() ||
+      !weightsType.getElementType().isF32() ||
+      !outputType.getElementType().isF32() ||
+      !f16OrF32(kType.getElementType()) || !f16OrF32(maskType.getElementType()))
+    return emitOpError("requires f32 q, weights and output, and f16 or f32 k "
+                       "and mask");
+  const int64_t heads = qType.getDimSize(2);
+  const int64_t width = qType.getDimSize(3);
+  if (ShapedType::isDynamic(heads) || ShapedType::isDynamic(width) ||
+      kType.getDimSize(2) != 1 || kType.getDimSize(3) != width ||
+      weightsType.getDimSize(1) != 1 || weightsType.getDimSize(3) != heads ||
+      outputType.getDimSize(1) != 1 || maskType.getDimSize(1) != 1)
+    return emitOpError("requires q [1, T, H, D], k [1, N, 1, D], weights "
+                       "[1, 1, T, H] of static H and D, a mask and an output "
+                       "[1, 1, rows, N]");
+  if (failed(mlir::verifyCompatibleShape(
+          ArrayRef<int64_t>{qType.getDimSize(1), kType.getDimSize(1)},
+          ArrayRef<int64_t>{outputType.getDimSize(2),
+                            outputType.getDimSize(3)})) ||
+      failed(mlir::verifyCompatibleShape(weightsType.getDimSize(2),
+                                         qType.getDimSize(1))) ||
+      failed(mlir::verifyCompatibleShape(maskType.getDimSize(3),
+                                         kType.getDimSize(1))))
+    return emitOpError("requires the output [1, 1, T, N] of q's tokens and "
+                       "k's keys, and a mask of the keys");
+  return success();
+}
+
+LogicalResult SelectTopKOp::verify() {
+  if (failed(verifyDpsMode(*this)))
+    return failure();
+  if (!hasIdentityMemRefLayout(getOutput()))
+    return emitOpError("requires an identity-layout output memref");
+  auto inputType = cast<ShapedType>(getInput().getType());
+  auto outputType = cast<ShapedType>(getOutput().getType());
+  if (!inputType.getElementType().isF32() ||
+      !outputType.getElementType().isInteger(32) || inputType.getRank() < 1 ||
+      inputType.getRank() != outputType.getRank() ||
+      failed(mlir::verifyCompatibleShape(inputType.getShape().drop_back(),
+                                         outputType.getShape().drop_back())))
+    return emitOpError("requires f32 rows and i32 index rows alike but for "
+                       "their last extent");
+  const int64_t n = inputType.getShape().back();
+  const int64_t k = outputType.getShape().back();
+  if (!ShapedType::isDynamic(n) && !ShapedType::isDynamic(k) && k > n)
+    return emitOpError("requires k at most the row's length");
+  return success();
+}
+
+LogicalResult TopKMaskOp::verify() {
+  if (failed(verifyDpsMode(*this)))
+    return failure();
+  if (!hasIdentityMemRefLayout(getOutput()))
+    return emitOpError("requires an identity-layout output memref");
+  auto maskType = cast<ShapedType>(getMask().getType());
+  auto outputType = cast<ShapedType>(getOutput().getType());
+  auto topKType = cast<ShapedType>(getTopK().getType());
+  if (maskType.getRank() != 2 || outputType.getRank() != 2 ||
+      topKType.getRank() != 2 ||
+      maskType.getElementType() != outputType.getElementType() ||
+      (!outputType.getElementType().isF16() &&
+       !outputType.getElementType().isF32()) ||
+      !topKType.getElementType().isInteger(32))
+    return emitOpError("requires an f16 or f32 [1|R, N] mask and output and "
+                       "i32 [R, P] picks");
+  const auto rank2 = [](Value value, bool isFloat) {
+    if (!value)
+      return true;
+    auto type = cast<ShapedType>(value.getType());
+    return type.getRank() == 2 &&
+           (isFloat ? type.getElementType().isF32()
+                    : type.getElementType().isInteger(32));
+  };
+  if (!rank2(getScore(), true) || !rank2(getBlocks(), false) ||
+      !rank2(getExtra(), false))
+    return emitOpError("requires f32 [R, Q] scores and i32 [Q, L] blocks and "
+                       "[R, E] extra cells");
+  return success();
+}
+
 LogicalResult TokenMajorGqaOp::verify() {
   if (failed(verifyDpsMode(*this)))
     return failure();
@@ -1092,6 +1194,82 @@ LogicalResult GatedDeltaNetGgmlCacheOp::verify() {
   }
   return success();
 }
+LogicalResult SsmConvGgmlCacheOp::verify() {
+  if (getOutputs().size() != 2)
+    return emitOpError("requires two outputs: the convolution and the state");
+  if (failed(verifyDpsMode(*this)))
+    return failure();
+  for (Value output : getOutputs())
+    if (!hasIdentityMemRefLayout(output))
+      return emitOpError("requires identity-layout output memrefs");
+  auto xType = cast<ShapedType>(getX().getType());
+  auto weightsType = cast<ShapedType>(getWeights().getType());
+  auto stateType = cast<ShapedType>(getState().getType());
+  auto outType = cast<ShapedType>(getOutputs()[0].getType());
+  auto newStateType = cast<ShapedType>(getOutputs()[1].getType());
+  for (ShapedType type : {xType, weightsType, stateType, outType, newStateType})
+    if (!type.getElementType().isF32())
+      return emitOpError("requires f32 operands");
+  const int64_t k = getKernelSize();
+  if (xType.getRank() != 4 || xType.getDimSize(0) != 1 ||
+      xType.getDimSize(1) != 1 || xType.isDynamicDim(3) ||
+      failed(mlir::verifyCompatibleShape(outType.getShape(), xType.getShape())))
+    return emitOpError("requires x and the output [1, 1, T, C] of static C");
+  const int64_t channels = xType.getDimSize(3);
+  if (k < 2 || !weightsType.hasStaticShape() ||
+      weightsType.getNumElements() != channels * k)
+    return emitOpError("requires K >= 2 taps for each channel");
+  if (!stateType.hasStaticShape() || stateType != newStateType ||
+      stateType.getNumElements() != channels * (k - 1))
+    return emitOpError("requires a state of K - 1 columns a channel, "
+                       "written back as the same type");
+  if (getActivation() != "none" && getActivation() != "silu")
+    return emitOpError("requires activation \"none\" or \"silu\"");
+  if (Value bias = getBias()) {
+    auto biasType = cast<ShapedType>(bias.getType());
+    if (!biasType.getElementType().isF32() || !biasType.hasStaticShape() ||
+        biasType.getNumElements() != channels)
+      return emitOpError("requires an F32 bias of one value a channel");
+  }
+  return success();
+}
+
+LogicalResult GatedDeltaNetGgmlPackedOp::verify() {
+  if (getOutputs().size() != 2)
+    return emitOpError("requires two outputs: the attention rows and the "
+                       "state");
+  if (failed(verifyDpsMode(*this)))
+    return failure();
+  for (Value output : getOutputs())
+    if (!hasIdentityMemRefLayout(output))
+      return emitOpError("requires identity-layout output memrefs");
+  const int64_t hk = getHeadsQk(), hv = getHeadsV(), d = getHeadSize();
+  if (hk <= 0 || hv <= 0 || hv % hk != 0 || (d != 64 && d != 128))
+    return emitOpError("requires Hv a multiple of Hk and D 64 or 128");
+  auto qkvType = cast<ShapedType>(getQkv().getType());
+  auto alphaType = cast<ShapedType>(getAlpha().getType());
+  auto betaType = cast<ShapedType>(getBeta().getType());
+  auto stateType = cast<ShapedType>(getState().getType());
+  auto outType = cast<ShapedType>(getOutputs()[0].getType());
+  for (Value value : {getQkv(), getAlpha(), getBeta(), getDtBias(), getA(),
+                      getState(), getOutputs()[0], getOutputs()[1]})
+    if (!cast<ShapedType>(value.getType()).getElementType().isF32())
+      return emitOpError("requires f32 operands");
+  if (qkvType.getRank() != 4 || qkvType.isDynamicDim(3) ||
+      qkvType.getDimSize(3) != (2 * hk + hv) * d || alphaType.getRank() != 4 ||
+      betaType.getRank() != 4 || alphaType.getDimSize(3) != hv ||
+      betaType.getDimSize(3) != hv)
+    return emitOpError("requires packed [1, 1, T, (2 Hk + Hv) D] rows and "
+                       "[1, 1, T, Hv] alpha and beta");
+  if (!stateType.hasStaticShape() || stateType.getNumElements() != hv * d * d ||
+      getOutputs()[1].getType() != getState().getType())
+    return emitOpError("requires a state of Hv * D * D values, written back as "
+                       "its type");
+  if (outType.getRank() != 4 || outType.isDynamicDim(3) ||
+      outType.getDimSize(3) != hv * d)
+    return emitOpError("requires [.., Hv * D] attention rows");
+  return success();
+}
 
 LogicalResult KQuantGetRowsOp::verify() {
   if (failed(verifyDpsMode(*this)))
@@ -1110,83 +1288,6 @@ LogicalResult KQuantGetRowsOp::verify() {
     return emitOpError("requires a row of the output per index");
   return verifyPackedWeights(*this, cast<ShapedType>(getTable().getType()),
                              getN(), getK(), getFormat(), "table");
-}
-
-LogicalResult StridedGatherOp::verify() {
-  if (failed(verifyDpsMode(*this)))
-    return failure();
-  if (!hasIdentityMemRefLayout(getOutput()))
-    return emitOpError("requires an identity-layout output memref");
-  auto sourceType = cast<ShapedType>(getSource().getType());
-  auto outputType = cast<ShapedType>(getOutput().getType());
-  if (outputType.getRank() != 4 || getStrides().size() != 4)
-    return emitOpError("requires a rank-4 output and a stride for each of "
-                       "its dimensions");
-  if (sourceType.getElementType() != outputType.getElementType())
-    return emitOpError("requires the source's element type");
-  Type element = outputType.getElementType();
-  const unsigned bits =
-      element.isIntOrFloat() ? element.getIntOrFloatBitWidth() : 0;
-  if (bits != 8 && bits != 16 && bits != 32 && bits != 64)
-    return emitOpError("requires elements of 1, 2, 4 or 8 bytes");
-  return success();
-}
-
-LogicalResult MoeRouteOp::verify() {
-  if (getOutputs().size() != 2)
-    return emitOpError("requires two outputs: the weights and the expert ids");
-  if (failed(verifyDpsMode(*this)))
-    return failure();
-  for (Value output : getOutputs())
-    if (!hasIdentityMemRefLayout(output))
-      return emitOpError("requires identity-layout output memrefs");
-  auto logitsType = cast<ShapedType>(getLogits().getType());
-  auto weightsType = cast<ShapedType>(getOutputs()[0].getType());
-  auto idsType = cast<ShapedType>(getOutputs()[1].getType());
-  if (!logitsType.getElementType().isF32() ||
-      !weightsType.getElementType().isF32() ||
-      !idsType.getElementType().isInteger(32))
-    return emitOpError("requires f32 logits and weights and i32 expert ids");
-  const int64_t rank = logitsType.getRank();
-  if (rank < 1 || weightsType.getRank() != rank || idsType.getRank() != rank)
-    return emitOpError("requires equal-rank logits and outputs");
-  const int64_t experts = logitsType.getDimSize(rank - 1);
-  const int64_t k = getK();
-  if (ShapedType::isDynamic(experts) || experts <= 0 ||
-      experts > HIP_MOE_ROUTE_MAX_EXPERTS)
-    return emitOpError("requires a static count of at most ")
-           << HIP_MOE_ROUTE_MAX_EXPERTS << " experts";
-  if (k <= 0 || k > HIP_MOE_ROUTE_MAX_SELECTED || k > experts)
-    return emitOpError("requires k in [1, min(")
-           << HIP_MOE_ROUTE_MAX_SELECTED << ", experts)]";
-  if (weightsType.getDimSize(rank - 1) != k ||
-      idsType.getDimSize(rank - 1) != k)
-    return emitOpError("requires k weights and expert ids per row");
-  for (int64_t dimension : llvm::seq<int64_t>(rank - 1)) {
-    const int64_t rows = logitsType.getDimSize(dimension);
-    if (!areCompatibleDimensions(rows, weightsType.getDimSize(dimension)) ||
-        !areCompatibleDimensions(rows, idsType.getDimSize(dimension)))
-      return emitOpError("requires the outputs' rows to be the logits'");
-  }
-  if (getGate() != "softmax" && getGate() != "sigmoid" && getGate() != "none")
-    return emitOpError("requires gate \"softmax\", \"sigmoid\" or \"none\"");
-  if ((getGate() == "sigmoid") != static_cast<bool>(getBias()))
-    return emitOpError("requires a bias exactly with gate \"sigmoid\"");
-  if (Value bias = getBias()) {
-    auto biasType = cast<ShapedType>(bias.getType());
-    if (!biasType.getElementType().isF32() || !biasType.hasStaticShape() ||
-        biasType.getNumElements() != experts)
-      return emitOpError("requires an F32 bias of one value an expert");
-  }
-  const llvm::APFloat &floor = getDenominatorFloorAttr().getValue();
-  if (!floor.isFinite() || floor.isNegative() ||
-      !getScaleAttr().getValue().isFinite())
-    return emitOpError(
-        "requires a finite non-negative floor and a finite scale");
-  if (getDelayedSoftmax() && (getGate() != "none" || !floor.isZero()))
-    return emitOpError(
-        "requires gate \"none\" and no floor for a softmax over the selection");
-  return success();
 }
 
 LogicalResult SsmScanOp::verify() {
@@ -1272,5 +1373,170 @@ LogicalResult SsmScanOp::verify() {
         biasType.getNumElements() != heads)
       return emitOpError("requires an F32 dt bias of one value a head");
   }
+  return success();
+}
+
+/// The head knobs of hip.set_rows and hip.head_norm_rope against rows of
+/// `width`: both angles or neither, `rope_heads` heads of an even rotation
+/// within them, and a norm of an F32 head (the rotated one, when rotated).
+static LogicalResult verifyHeadTransform(Operation *op, int64_t width,
+                                         Value cos, Value sin, Value norm,
+                                         int64_t ropeHeads, int64_t rotary) {
+  if (static_cast<bool>(cos) != static_cast<bool>(sin))
+    return op->emitOpError("requires both of cos and sin, or neither");
+  int64_t headWidth = width;
+  if (cos) {
+    if (ropeHeads <= 0 || width % ropeHeads != 0 || rotary <= 0 ||
+        rotary % 2 != 0 || rotary > width / ropeHeads)
+      return op->emitOpError("requires rope_heads dividing the width and an "
+                             "even rotary_dim within a head");
+    headWidth = width / ropeHeads;
+    for (Value angles : {cos, sin}) {
+      auto type = cast<ShapedType>(angles.getType());
+      if (!type.getElementType().isF32() || type.getRank() < 2 ||
+          type.isDynamicDim(type.getRank() - 1) ||
+          type.getShape().back() != rotary / 2)
+        return op->emitOpError(
+            "requires F32 cos and sin [.., T, rotary_dim / 2]");
+    }
+  }
+  if (!norm)
+    return success();
+  auto normType = cast<ShapedType>(norm.getType());
+  if (!normType.getElementType().isF32() || !normType.hasStaticShape() ||
+      normType.getNumElements() <= 0 ||
+      width % normType.getNumElements() != 0 ||
+      (cos && normType.getNumElements() != headWidth))
+    return op->emitOpError("requires an F32 norm of a head's width, the "
+                           "rotated head's when rotated");
+  return success();
+}
+
+LogicalResult SetRowsOp::verify() {
+  if (failed(verifyDpsMode(*this)))
+    return failure();
+  if (!hasIdentityMemRefLayout(getOutput()))
+    return emitOpError("requires an identity-layout output memref");
+  auto rowsType = cast<ShapedType>(getRows().getType());
+  auto indicesType = cast<ShapedType>(getIndices().getType());
+  auto destinationType = cast<ShapedType>(getDestination().getType());
+  auto outputType = cast<ShapedType>(getOutput().getType());
+  const Type stateType = outputType.getElementType();
+  if (!rowsType.getElementType().isF32() || rowsType.getRank() != 2 ||
+      outputType.getRank() != 2 || destinationType.getRank() != 2 ||
+      !(stateType.isF16() || stateType.isF32()) ||
+      destinationType.getElementType() != stateType ||
+      failed(mlir::verifyCompatibleShape(destinationType.getShape(),
+                                         outputType.getShape())))
+    return emitOpError("requires F32 rows [T, W] written into an f16 or f32 "
+                       "state [C, W] of the destination's type");
+  if (rowsType.isDynamicDim(1) || outputType.isDynamicDim(1) ||
+      rowsType.getDimSize(1) != outputType.getDimSize(1))
+    return emitOpError("requires the rows' static width to be the state's");
+  if (!(indicesType.getElementType().isInteger(32) ||
+        indicesType.getElementType().isInteger(64)) ||
+      indicesType.getRank() < 1 || indicesType.getRank() > 2 ||
+      (indicesType.getRank() == 2 && indicesType.getDimSize(1) != 1) ||
+      failed(mlir::verifyCompatibleShape(
+          ArrayRef<int64_t>{indicesType.getDimSize(0)},
+          ArrayRef<int64_t>{rowsType.getDimSize(0)})))
+    return emitOpError("requires i32 or i64 indices [T] or [T, 1], one a row");
+  return verifyHeadTransform(*this, rowsType.getDimSize(1), getCos(), getSin(),
+                             getNorm(), getRopeHeads(), getRotaryDim());
+}
+
+LogicalResult HeadNormRopeOp::verify() {
+  if (failed(verifyDpsMode(*this)))
+    return failure();
+  if (!hasIdentityMemRefLayout(getOutput()))
+    return emitOpError("requires an identity-layout output memref");
+  auto rowsType = cast<ShapedType>(getRows().getType());
+  auto outputType = cast<ShapedType>(getOutput().getType());
+  if (!rowsType.getElementType().isF32() ||
+      !outputType.getElementType().isF32() || rowsType.getRank() != 2 ||
+      rowsType.isDynamicDim(1) ||
+      failed(mlir::verifyCompatibleShape(rowsType.getShape(),
+                                         outputType.getShape())))
+    return emitOpError("requires F32 rows [T, W] of a static width, and "
+                       "output rows alike");
+  if (!getCos() && !getNorm())
+    return emitOpError("requires a norm or a rotation");
+  return verifyHeadTransform(*this, rowsType.getDimSize(1), getCos(), getSin(),
+                             getNorm(), getRopeHeads(), getRotaryDim());
+}
+
+LogicalResult MoeRouteOp::verify() {
+  if (getOutputs().size() != 2)
+    return emitOpError("requires two outputs: the weights and the expert ids");
+  if (failed(verifyDpsMode(*this)))
+    return failure();
+  for (Value output : getOutputs())
+    if (!hasIdentityMemRefLayout(output))
+      return emitOpError("requires identity-layout output memrefs");
+  auto logitsType = cast<ShapedType>(getLogits().getType());
+  auto weightsType = cast<ShapedType>(getOutputs()[0].getType());
+  auto idsType = cast<ShapedType>(getOutputs()[1].getType());
+  if (!logitsType.getElementType().isF32() ||
+      !weightsType.getElementType().isF32() ||
+      !idsType.getElementType().isInteger(32))
+    return emitOpError("requires f32 logits and weights and i32 expert ids");
+  const int64_t rank = logitsType.getRank();
+  if (rank < 1 || weightsType.getRank() != rank || idsType.getRank() != rank)
+    return emitOpError("requires equal-rank logits and outputs");
+  const int64_t experts = logitsType.getDimSize(rank - 1);
+  const int64_t k = getK();
+  if (ShapedType::isDynamic(experts) || experts <= 0 ||
+      experts > HIP_MOE_ROUTE_MAX_EXPERTS)
+    return emitOpError("requires a static count of at most ")
+           << HIP_MOE_ROUTE_MAX_EXPERTS << " experts";
+  if (k <= 0 || k > HIP_MOE_ROUTE_MAX_SELECTED || k > experts)
+    return emitOpError("requires k in [1, min(")
+           << HIP_MOE_ROUTE_MAX_SELECTED << ", experts)]";
+  if (weightsType.getDimSize(rank - 1) != k ||
+      idsType.getDimSize(rank - 1) != k)
+    return emitOpError("requires k weights and expert ids per row");
+  for (int64_t dimension : llvm::seq<int64_t>(rank - 1)) {
+    const int64_t rows = logitsType.getDimSize(dimension);
+    if (!areCompatibleDimensions(rows, weightsType.getDimSize(dimension)) ||
+        !areCompatibleDimensions(rows, idsType.getDimSize(dimension)))
+      return emitOpError("requires the outputs' rows to be the logits'");
+  }
+  if (getGate() != "softmax" && getGate() != "sigmoid" && getGate() != "none")
+    return emitOpError("requires gate \"softmax\", \"sigmoid\" or \"none\"");
+  if ((getGate() == "sigmoid") != static_cast<bool>(getBias()))
+    return emitOpError("requires a bias exactly with gate \"sigmoid\"");
+  if (Value bias = getBias()) {
+    auto biasType = cast<ShapedType>(bias.getType());
+    if (!biasType.getElementType().isF32() || !biasType.hasStaticShape() ||
+        biasType.getNumElements() != experts)
+      return emitOpError("requires an F32 bias of one value an expert");
+  }
+  const llvm::APFloat &floor = getDenominatorFloorAttr().getValue();
+  if (!floor.isFinite() || floor.isNegative() ||
+      !getScaleAttr().getValue().isFinite())
+    return emitOpError(
+        "requires a finite non-negative floor and a finite scale");
+  if (getDelayedSoftmax() && (getGate() != "none" || !floor.isZero()))
+    return emitOpError(
+        "requires gate \"none\" and no floor for a softmax over the selection");
+  return success();
+}
+LogicalResult StridedGatherOp::verify() {
+  if (failed(verifyDpsMode(*this)))
+    return failure();
+  if (!hasIdentityMemRefLayout(getOutput()))
+    return emitOpError("requires an identity-layout output memref");
+  auto sourceType = cast<ShapedType>(getSource().getType());
+  auto outputType = cast<ShapedType>(getOutput().getType());
+  if (outputType.getRank() != 4 || getStrides().size() != 4)
+    return emitOpError("requires a rank-4 output and a stride for each of "
+                       "its dimensions");
+  if (sourceType.getElementType() != outputType.getElementType())
+    return emitOpError("requires the source's element type");
+  Type element = outputType.getElementType();
+  const unsigned bits =
+      element.isIntOrFloat() ? element.getIntOrFloatBitWidth() : 0;
+  if (bits != 8 && bits != 16 && bits != 32 && bits != 64)
+    return emitOpError("requires elements of 1, 2, 4 or 8 bytes");
   return success();
 }
