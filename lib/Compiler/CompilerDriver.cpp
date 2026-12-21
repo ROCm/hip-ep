@@ -236,14 +236,36 @@ resolveRocMlirSettings(const std::optional<std::string> &rocmlirOption,
   return settings;
 }
 
+// Built-in pipeline only: HIPDNN_EP_DEMOTE_F64 feeds the head and tail builders.
 static bool demoteF64Enabled() {
   std::string v = hip_get_env("HIPDNN_EP_DEMOTE_F64");
   return v.empty() || hip_value_is_on(v);
 }
 
-static bool pipelineDisablesDemoteF64(const std::string &pipeline) {
-  return pipeline.find("demote-f64=false") != std::string::npos ||
-         pipeline.find("demote-f64=0") != std::string::npos;
+// The explicit demote-f64 value in a HIPDNN_EP_PIPELINE string, if any.
+static std::optional<bool>
+pipelineDemoteF64Setting(llvm::StringRef pipeline) {
+  constexpr llvm::StringRef key = "demote-f64=";
+  size_t pos = pipeline.find(key);
+  if (pos == llvm::StringRef::npos)
+    return std::nullopt;
+  llvm::StringRef rest = pipeline.drop_front(pos + key.size());
+  if (rest.starts_with("false") || rest.starts_with("0"))
+    return false;
+  if (rest.starts_with("true") || rest.starts_with("1"))
+    return true;
+  return std::nullopt;
+}
+
+// Whether demotion runs for this compile, as the artifact target records it.
+// A HIPDNN_EP_PIPELINE override bypasses the built-in builders, so the env var
+// never reaches the compile: its explicit demote-f64 option decides, else the
+// simplify-onnx default (on) applies.
+static bool demoteF64ForArtifact() {
+  std::string pipeline = hip_get_env("HIPDNN_EP_PIPELINE");
+  if (pipeline.empty())
+    return demoteF64Enabled();
+  return pipelineDemoteF64Setting(pipeline).value_or(true);
 }
 
 std::string rocMlirArtifactTargetFor(const RocMlirSettings &settings,
@@ -293,7 +315,7 @@ std::string rocMlirArtifactTargetFor(const RocMlirSettings &settings,
     // different artifact.
     if (!target.empty() && winogradRequested(mlir::hip::resolveRocMlirArch()))
       target += "+winograd";
-    if (!target.empty() && !demoteF64Enabled())
+    if (!target.empty() && !demoteF64ForArtifact())
       target += "+no-demote-f64";
     return target;
   }
@@ -301,8 +323,7 @@ std::string rocMlirArtifactTargetFor(const RocMlirSettings &settings,
   (void)settings;
   (void)numCU;
 #endif
-  if (!demoteF64Enabled() ||
-      pipelineDisablesDemoteF64(hip_get_env("HIPDNN_EP_PIPELINE")))
+  if (!demoteF64ForArtifact())
     return "+no-demote-f64";
   return "";
 }

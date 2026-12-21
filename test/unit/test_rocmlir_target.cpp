@@ -166,10 +166,26 @@ void testArtifactTarget() {
   setEnv("HIPDNN_EP_DEMOTE_F64", nullptr);
   setEnv("HIPDNN_EP_ROCMLIR", nullptr);
 
+  // A HIPDNN_EP_PIPELINE override bypasses the env-driven builders, so its
+  // explicit demote-f64 option decides the artifact target.
   setEnv("HIPDNN_EP_PIPELINE",
          "onnx-to-hip-pipeline{demote-f64=false},hip-to-llvm-pipeline");
   expectEq(rocMlirArtifactTarget(), "+no-demote-f64",
            "+no-demote-f64 suffix when HIPDNN_EP_PIPELINE sets demote-f64=false");
+  setEnv("HIPDNN_EP_DEMOTE_F64", "0");
+  expectEq(rocMlirArtifactTarget(), "+no-demote-f64",
+           "explicit demote-f64=false with HIPDNN_EP_DEMOTE_F64=0 keeps the suffix once");
+  setEnv("HIPDNN_EP_PIPELINE",
+         "onnx-to-hip-pipeline{demote-f64=true},hip-to-llvm-pipeline");
+  expectEq(rocMlirArtifactTarget(), "",
+           "explicit demote-f64=true beats HIPDNN_EP_DEMOTE_F64=0");
+  setEnv("HIPDNN_EP_PIPELINE", "onnx-to-hip-pipeline,hip-to-llvm-pipeline");
+  expectEq(rocMlirArtifactTarget(), "",
+           "override without demote-f64 is demoted; the env var does not reach it");
+  setEnv("HIPDNN_EP_DEMOTE_F64", nullptr);
+  setEnv("HIPDNN_EP_PIPELINE", "onnx-to-hip-pipeline{demote-f64=false}");
+  expectEq(rocMlirArtifactTarget(), "+no-demote-f64",
+           "explicit demote-f64=false with the env var unset");
   setEnv("HIPDNN_EP_PIPELINE", nullptr);
 }
 
