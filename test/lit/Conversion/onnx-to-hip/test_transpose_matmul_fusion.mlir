@@ -5,7 +5,7 @@
 // TEST PURPOSE:
 // Verify that onnx.Transpose(last-two-swap) feeding onnx.MatMul ends up as the
 // hip.matmul transA / transB attribute for attention Q @ K^T patterns: the
-// conversion emits hip.transpose and the hip.matmul canonicalization folds it.
+// conversion emits hip.transpose and hip-fold-transpose-into-matmul folds it.
 // ============================================================================
 
 // RUN: hip-mlir-opt --hip-add-context-arg --convert-onnx-to-hip --hip-fold-transpose-into-matmul %s | FileCheck %s
