@@ -11,7 +11,7 @@
 //   capture = captureSplit(split, tensors, symbols);
 //     - the split's nodes and what they read, written down; the capture
 //       refers to no tensor after it returns.
-//   compileSplit(*capture, directory);
+//   compileSplit(*capture, directory, dump);
 //     - the code, in `directory`.
 //
 // `symbols` is the SymbolSpec the code is compiled with - empty for code of
@@ -28,11 +28,13 @@
 // numbered as describeSplit numbers them.
 //
 // What `directory` gets: model.bc (the code, LLVM bitcode with hip-ep's
-// artifact ABI) and constants.bin, model.ggml.mlir (the module it was
-// compiled from), bindings.json (which described tensor each of the code's
-// inputs and outputs is, and which outputs may be written in place),
-// shapes.json (SplitShapes: each described tensor's sizes as expressions of
-// the symbols), split.json (the description), symbols.json.
+// artifact ABI) and constants.bin, bindings.json (which described tensor each
+// of the code's inputs and outputs is, and which outputs may be written in
+// place), shapes.json (SplitShapes: each described tensor's sizes as
+// expressions of the symbols), symbols.json. With `dump`, also what nothing
+// reads back but a person looking into a compile: model.ggml.mlir (the module
+// it was compiled from), split.json (the description) and the compiler's
+// manifest of the constants (model.constants.json).
 //
 //===----------------------------------------------------------------------===//
 
@@ -63,7 +65,8 @@ std::unique_ptr<SplitCapture> captureSplit(const SplitNodes &split,
                                            const SymbolSpec *symbols);
 
 /// Throws when it cannot be compiled.
-void compileSplit(const SplitCapture &capture, const std::string &directory);
+void compileSplit(const SplitCapture &capture, const std::string &directory,
+                  bool dump = false);
 
 } // namespace hip::ggml::capture
 
