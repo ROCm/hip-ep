@@ -251,6 +251,33 @@ HipGpuAllocator::HipGpuAllocator(const OrtMemoryInfo *memory_info,
   Info = InfoImpl;
   Reserve = ReserveImpl;
   GetStats = nullptr;
+#ifdef MORPHIZEN_RESIDENCY_LEDGER
+  if (device_only_) {
+    hipdnn_ep_residency_register_reclaimer(this, ReclaimIdle);
+  }
+#endif
+}
+
+size_t HipGpuAllocator::ReclaimIdle(void *ctx, size_t bytes) {
+  auto *self = static_cast<HipGpuAllocator *>(ctx);
+  DriverBuffers idle;
+  {
+    std::lock_guard<std::mutex> lk(self->pool_mutex_);
+    self->DrainLarge(idle);
+    self->DrainFreeLists(idle);
+  }
+  size_t freed = 0;
+  for (const auto &buffer : idle) {
+    freed += buffer.second;
+  }
+  if (freed == 0) {
+    return 0;
+  }
+  ReleaseToDriver(idle, self->DeviceId(), true);
+  LOG(WARNING) << "[MorphiZen HIP] released " << freed
+               << " idle pooled bytes for a " << bytes
+               << "-byte device allocation";
+  return freed;
 }
 
 int HipGpuAllocator::DeviceId() const noexcept {
@@ -516,6 +543,13 @@ HipGpuAllocator::~HipGpuAllocator() {
   // freed all outstanding tensors (they are back on free_lists_), but we walk
   // ptr_to_size_ rather than free_lists_ so any still-checked-out buffer is
   // also released instead of leaked.
+#ifdef MORPHIZEN_RESIDENCY_LEDGER
+  // Before pool_mutex_: a reclaim in flight holds the registry lock and waits
+  // for pool_mutex_.
+  if (device_only_) {
+    hipdnn_ep_residency_unregister_reclaimer(this);
+  }
+#endif
   std::lock_guard<std::mutex> lk(pool_mutex_);
   if (ptr_to_size_.empty()) {
     return;

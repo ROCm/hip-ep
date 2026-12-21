@@ -137,6 +137,7 @@ private:
   static void ORT_API_CALL FreeImpl(OrtAllocator *this_, void *p);
   static const OrtMemoryInfo *ORT_API_CALL InfoImpl(const OrtAllocator *this_);
   static void *ORT_API_CALL ReserveImpl(OrtAllocator *this_, size_t size);
+  static size_t ReclaimIdle(void *ctx, size_t bytes);
 
   // All seven expect pool_mutex_ held. The first four append buffers and their
   // allocated sizes, which the caller must hand to the driver after releasing
@@ -196,7 +197,9 @@ private:
   // Device-only buffers are charged against the process device budget from
   // the driver allocation to the driver free, so pooled buffers stay charged.
   // A device-only allocation the budget or the driver refuses asks the
-  // process reclaim registry to free memory and retries.
+  // process reclaim registry to free memory and retries. A device-only
+  // allocator is itself a registered reclaimer that returns both idle pools to
+  // the driver, so an allocation refused elsewhere in the process can use them.
   //
   // Reuse needs no per-handout stream sync: ORT only calls Free after Run
   // returns, and allocator-mode inference_compute ends with a full
