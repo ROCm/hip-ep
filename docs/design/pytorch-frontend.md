@@ -5,7 +5,7 @@ Licensed under the MIT License.
 # PyTorch frontend
 
 hip-ep compiles PyTorch graphs through `torch.compile(backend="hipep")` and
-compiles `torch.export` programs through `pytorch_ep_hip.compile_exported` and
+compiles `torch.export` programs through `pytorch_hip.compile_exported` and
 `hip-torch-runner`. Both paths export the graph, torch-mlir imports it as Torch
 dialect MLIR, and the native frontend lowers it to tensor-mode HIP IR. From there it shares
 the compiler pipeline, LLVM bitcode JIT and runtime with the ONNX Runtime
@@ -14,7 +14,7 @@ Execution Provider.
 ```text
 torch.compile ─► FX graph ───────────────┐
 torch.export program ─► tensor-only ─────┴─► torch.export ─► torch-mlir (Torch backend contract)
-   (.pt2, hip-torch-runner) wrapper          (Python: python/pytorch_ep_hip)  │ UTF-8 MLIR text
+   (.pt2, hip-torch-runner) wrapper          (Python: python/pytorch_hip)  │ UTF-8 MLIR text
                                                       ▼
 hipep_pytorch C ABI ─► convert-torch-to-hip ─► HIP compiler pipeline ─► bitcode
    (lib/Frontend/PyTorch)                                                 │
@@ -27,7 +27,7 @@ caller tensors + stream ─► inference_compute ◄─ LlvmIrJit + shared runti
 | Torch dialect (upstream torch-mlir subset) | `lib/Frontend/PyTorch/TorchMLIR/` | `HIPDNN_EP_BUILD_PYTORCH` |
 | Torch-to-HIP conversion | `lib/Frontend/PyTorch/Conversion/TorchToHip/` | `HIPDNN_EP_BUILD_PYTORCH` |
 | Native library and C ABI | `lib/Frontend/PyTorch/Backend.cpp`, [`include/hip-c/pytorch_backend.h`](../../include/hip-c/pytorch_backend.h) | `HIPDNN_EP_BUILD_PYTORCH`, real runtime |
-| `torch.compile` backend, `torch.export` entry point, `hip-torch-runner` and wheel | `python/pytorch_ep_hip/`, `python/PyTorchWheel.cmake` | `HIPDNN_EP_BUILD_PYTORCH` and `BUILD_PYTHON_WHEEL`, real runtime |
+| `torch.compile` backend, `torch.export` entry point, `hip-torch-runner` and wheel | `python/pytorch_hip/`, `python/PyTorchWheel.cmake` | `HIPDNN_EP_BUILD_PYTORCH` and `BUILD_PYTHON_WHEEL`, real runtime |
 
 ## Torch dialect dependency
 
@@ -172,7 +172,7 @@ committed. Every call restores the caller's current device.
 
 ## Python package
 
-`python/pytorch_ep_hip` holds both Python entry points. They share the import
+`python/pytorch_hip` holds both Python entry points. They share the import
 (`import_mlir`) and execution (`run_executable`) helpers:
 
 - **Import.** `torch.export` at concrete inputs fixes the calling convention.
@@ -210,7 +210,7 @@ executables. Tracing runs on the device that holds the program's state:
 torch-mlir imports the weights as constants, and hip-ep uploads them when it
 loads the graph. There is no PyTorch fallback.
 
-`hip-torch-runner` (`pytorch_ep_hip.runner`) loads a `.pt2` program or exports
+`hip-torch-runner` (`pytorch_hip.runner`) loads a `.pt2` program or exports
 a Python model file and compiles it with `compile_exported`. It runs the model
 on its example inputs and can time it and verify it against the exported
 program in eager mode. For the features both runners have, its options and

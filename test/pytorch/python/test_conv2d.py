@@ -2,7 +2,7 @@
 # Copyright (C) 2026 Advanced Micro Devices, Inc. All rights reserved.
 # Licensed under the MIT License.
 #
-"""Prove that an installed pytorch-ep-hip runs a convolution in hip-ep."""
+"""Prove that an installed pytorch-hip runs a convolution in hip-ep."""
 
 import importlib.util
 import os
@@ -22,9 +22,9 @@ def _skip_reason():
         return "requires torch-mlir"
     try:
         # backend="hipep" resolves through the installed wheel's entry point.
-        distribution("pytorch-ep-hip")
+        distribution("pytorch-hip")
     except PackageNotFoundError:
-        return "requires the installed pytorch-ep-hip wheel"
+        return "requires the installed pytorch-hip wheel"
     return None
 
 

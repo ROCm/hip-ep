@@ -17,7 +17,7 @@ target_link_libraries(test-pytorch-c-abi PRIVATE hipep_pytorch hip::host)
 set_target_properties(test-pytorch-c-abi PROPERTIES FOLDER "pytorch-tests")
 add_test(NAME PyTorchCAbiTest COMMAND test-pytorch-c-abi)
 
-# GPU-free checks of the pytorch_ep_hip binding against the source package.
+# GPU-free checks of the pytorch_hip binding against the source package.
 # They need PyTorch, which the build environment may lack.
 find_package(Python3 COMPONENTS Interpreter)
 if(Python3_Interpreter_FOUND)

@@ -3,19 +3,19 @@
 # ** Licensed under the MIT License.
 ##
 
-# The pytorch-ep-hip wheel: the torch.compile backend (python/pytorch_ep_hip),
+# The pytorch-hip wheel: the torch.compile backend (python/pytorch_hip),
 # hipep_pytorch and its per-arch custom kernels. The JIT loads the kernels from
-# hipep_pytorch's own directory, so both go to pytorch_ep_hip/_libs. The HIP
+# hipep_pytorch's own directory, so both go to pytorch_hip/_libs. The HIP
 # runtime and hipBLASLt are not bundled: ROCm PyTorch has already loaded them
 # when the backend loads hipep_pytorch, and a second copy would put two HIP
 # runtimes in one process.
 
 set(_torch_stage "${CMAKE_CURRENT_BINARY_DIR}/pytorch_pkg")
-set(_torch_pkg "${_torch_stage}/pytorch_ep_hip")
+set(_torch_pkg "${_torch_stage}/pytorch_hip")
 set(_torch_dist "${CMAKE_CURRENT_BINARY_DIR}/pytorch_dist")
 
 configure_file(
-  "${CMAKE_CURRENT_SOURCE_DIR}/pytorch_ep_hip.pyproject.toml.in"
+  "${CMAKE_CURRENT_SOURCE_DIR}/pytorch_hip.pyproject.toml.in"
   "${_torch_stage}/pyproject.toml"
   @ONLY)
 
@@ -36,7 +36,7 @@ if(HIPDNN_EP_LOAD_KERNEL_DLLS)
     else()
       message(WARNING
         "custom kernels target 'custom_kernels_${_arch}' not found; the "
-        "pytorch-ep-hip wheel cannot JIT-load GPU kernels for ${_arch}.")
+        "pytorch-hip wheel cannot JIT-load GPU kernels for ${_arch}.")
     endif()
   endforeach()
 endif()
@@ -44,9 +44,9 @@ endif()
 add_custom_target(pytorch_wheel ALL
   # Restage from scratch so removed sources or libraries do not linger.
   COMMAND ${CMAKE_COMMAND} -E rm -rf "${_torch_pkg}" "${_torch_stage}/build"
-          "${_torch_stage}/pytorch_ep_hip.egg-info" "${_torch_dist}"
+          "${_torch_stage}/pytorch_hip.egg-info" "${_torch_dist}"
   COMMAND ${CMAKE_COMMAND} -E copy_directory
-          "${CMAKE_CURRENT_SOURCE_DIR}/pytorch_ep_hip" "${_torch_pkg}"
+          "${CMAKE_CURRENT_SOURCE_DIR}/pytorch_hip" "${_torch_pkg}"
   COMMAND ${CMAKE_COMMAND} -E rm -rf "${_torch_pkg}/__pycache__"
   COMMAND ${CMAKE_COMMAND} -E copy
           "${CMAKE_CURRENT_BINARY_DIR}/pytorch_build_info.py"
@@ -59,7 +59,7 @@ add_custom_target(pytorch_wheel ALL
           --no-deps --wheel-dir "${_torch_dist}"
   DEPENDS ${_torch_wheel_deps}
   WORKING_DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}"
-  COMMENT "Building pytorch-ep-hip wheel -> ${_torch_dist}"
+  COMMENT "Building pytorch-hip wheel -> ${_torch_dist}"
   VERBATIM)
 
 message(STATUS "Python wheel target 'pytorch_wheel' configured (out: ${_torch_dist})")

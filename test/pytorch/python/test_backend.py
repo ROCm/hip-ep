@@ -10,8 +10,8 @@ from importlib.metadata import PackageNotFoundError, distribution, entry_points
 import pytest
 import torch
 
-from pytorch_ep_hip import HipepUnsupportedError
-from pytorch_ep_hip._backend import (
+from pytorch_hip import HipepUnsupportedError
+from pytorch_hip._backend import (
     compile_region,
     import_mlir,
     reject_aliased_outputs,
@@ -20,9 +20,9 @@ from pytorch_ep_hip._backend import (
 
 def test_wheel_registers_backend():
     try:
-        distribution("pytorch-ep-hip")
+        distribution("pytorch-hip")
     except PackageNotFoundError:
-        pytest.skip("pytorch-ep-hip is not installed; the entry point is absent")
+        pytest.skip("pytorch-hip is not installed; the entry point is absent")
     registered = entry_points(group="torch_dynamo_backends")
     assert registered["hipep"].load() is compile_region
     assert "hipep" in torch.compiler.list_backends()

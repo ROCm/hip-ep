@@ -5,7 +5,7 @@
 
 find_package(Python3 COMPONENTS Interpreter REQUIRED)
 
-# The pytorch-ep-hip wheel (target 'pytorch_wheel') builds on Windows and Linux.
+# The pytorch-hip wheel (target 'pytorch_wheel') builds on Windows and Linux.
 if(TARGET hipep_pytorch)
   include("${CMAKE_CURRENT_SOURCE_DIR}/PyTorchWheel.cmake")
 endif()

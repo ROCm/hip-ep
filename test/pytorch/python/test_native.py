@@ -12,7 +12,7 @@ import types
 import pytest
 import torch
 
-from pytorch_ep_hip import HipepError, HipepUnsupportedError, _native
+from pytorch_hip import HipepError, HipepUnsupportedError, _native
 
 
 class _FakeLibrary:
@@ -100,9 +100,9 @@ def test_bundled_library_is_used_without_override(monkeypatch, tmp_path):
     [("7.17.26434-abc", True), ("7.18.1", False), (None, False)],
 )
 def test_hip_runtime_must_match_build(monkeypatch, runtime, compatible):
-    build_info = types.ModuleType("pytorch_ep_hip._build_info")
+    build_info = types.ModuleType("pytorch_hip._build_info")
     build_info.HIP_VERSION = "7.17.26434"
-    monkeypatch.setitem(sys.modules, "pytorch_ep_hip._build_info", build_info)
+    monkeypatch.setitem(sys.modules, "pytorch_hip._build_info", build_info)
     monkeypatch.setattr(torch.version, "hip", runtime)
     if compatible:
         _native._check_hip_runtime()

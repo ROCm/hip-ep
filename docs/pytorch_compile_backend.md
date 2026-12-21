@@ -2,9 +2,9 @@
 Copyright (C) 2026 Advanced Micro Devices, Inc. All rights reserved.
 Licensed under the MIT License.
 -->
-# torch.compile and torch.export in hip-ep (`pytorch-ep-hip`)
+# torch.compile and torch.export in hip-ep (`pytorch-hip`)
 
-The `pytorch-ep-hip` wheel registers `backend="hipep"` with `torch.compile`.
+The `pytorch-hip` wheel registers `backend="hipep"` with `torch.compile`.
 TorchDynamo captures an FX graph, torch-mlir imports it as Torch MLIR, and the
 native `hipep_pytorch` library ([C ABI](../include/hip-c/pytorch_backend.h))
 compiles and runs it on the tensors' ROCm device. The
@@ -41,15 +41,15 @@ from the command line with `hip-torch-runner` (see [torch.export](#torchexport))
 
 ## torch.export
 
-`pytorch_ep_hip.compile_exported` compiles an `ExportedProgram` from
+`pytorch_hip.compile_exported` compiles an `ExportedProgram` from
 `torch.export.export` or `torch.export.load`:
 
 ```python
 import torch
-import pytorch_ep_hip
+import pytorch_hip
 
 program = torch.export.load("model.pt2")
-compiled = pytorch_ep_hip.compile_exported(program)  # device="cuda" by default
+compiled = pytorch_hip.compile_exported(program)  # device="cuda" by default
 args, kwargs = program.example_inputs
 outputs = compiled(*(a.to("cuda") for a in args), **{k: v.to("cuda") for k, v in kwargs.items()})
 ```
@@ -68,7 +68,7 @@ outputs = compiled(*(a.to("cuda") for a in args), **{k: v.to("cuda") for k, v in
 
 ### hip-torch-runner
 
-The wheel installs `hip-torch-runner` (also `python -m pytorch_ep_hip.runner`).
+The wheel installs `hip-torch-runner` (also `python -m pytorch_hip.runner`).
 It follows the command line of the torch-hip-plugin runner of the same name
 for the options both share:
 
@@ -107,14 +107,14 @@ Configure with `HIPDNN_EP_BUILD_PYTORCH=ON` (for `build.py`,
 `--cmake_extra_defines HIPDNN_EP_BUILD_PYTORCH=ON`) to build the PyTorch
 frontend. On real (non-mock) builds `build.py` also builds the wheel, on
 Windows and Linux, at
-`../build/hip-ep/python/pytorch_dist/pytorch_ep_hip-*.whl`. Build only the
+`../build/hip-ep/python/pytorch_dist/pytorch_hip-*.whl`. Build only the
 wheel with `cmake --build <build> --target pytorch_wheel`.
 
 Install it into an environment that already has ROCm PyTorch, keeping that
 PyTorch, then install the torch-mlir version the wheel pins:
 
 ```sh
-python -m pip install --no-deps <build>/python/pytorch_dist/pytorch_ep_hip-*.whl
+python -m pip install --no-deps <build>/python/pytorch_dist/pytorch_hip-*.whl
 python -m pip install "torch-mlir==20261101"
 ```
 
@@ -124,18 +124,18 @@ console script.
 
 ## Packaging contract
 
-- `pytorch_ep_hip/_libs/` holds `hipep_pytorch` and its per-arch
+- `pytorch_hip/_libs/` holds `hipep_pytorch` and its per-arch
   `custom_kernels_<arch>` libraries. The JIT loads the kernels from
   `hipep_pytorch`'s own directory.
 - The HIP runtime and hipBLASLt are not bundled. `import torch` loads ROCm
   PyTorch's copies before the backend loads `hipep_pytorch`, which then binds to
   them, so the process has one HIP runtime. The backend raises `HipepError`
   when `torch.version.hip` differs in major or minor version from the HIP
-  release hip-ep was built with (`pytorch_ep_hip/_build_info.py`).
+  release hip-ep was built with (`pytorch_hip/_build_info.py`).
 - torch-mlir emits the Torch MLIR that hip-ep parses with the torch-mlir
   revision pinned in [`cmake/deps.txt`](../cmake/deps.txt). Update the wheel's
-  torch-mlir pin in `python/pytorch_ep_hip.pyproject.toml.in` with it.
-- `PYTORCH_EP_HIP_LIBRARY` overrides the bundled library with a build-tree
+  torch-mlir pin in `python/pytorch_hip.pyproject.toml.in` with it.
+- `PYTORCH_HIP_LIBRARY` overrides the bundled library with a build-tree
   `hipep_pytorch`, for development without reinstalling the wheel.
 
 ## Tests
@@ -144,7 +144,7 @@ console script.
 | --- | --- | --- |
 | `PyTorchCAbiTest` (CTest) | GPU | The C ABI without Python. |
 | `PyTorchPythonUnit` (CTest, run by `build.py`) | PyTorch and pytest in the build's Python; registered only when importable | Option validation, fallback, the ctypes binding against a fake library, library lookup and the HIP-version guard. |
-| `PyTorchPythonUnit`: `test_export.py` | As above; its GPU cases also need ROCm PyTorch, torch-mlir and the native library (installed wheel or `PYTORCH_EP_HIP_LIBRARY`) and skip otherwise | `compile_exported` argument handling and per-signature compilation, `hip-torch-runner` model loading and comparison; on a GPU, a dynamic `.pt2` verified through the runner and run at two batch sizes. |
+| `PyTorchPythonUnit`: `test_export.py` | As above; its GPU cases also need ROCm PyTorch, torch-mlir and the native library (installed wheel or `PYTORCH_HIP_LIBRARY`) and skip otherwise | `compile_exported` argument handling and per-signature compilation, `hip-torch-runner` model loading and comparison; on a GPU, a dynamic `.pt2` verified through the runner and run at two batch sizes. |
 | `test/pytorch/python/test_conv2d.py` | Installed wheel, ROCm PyTorch, torch-mlir, GPU | `torch.compile(backend="hipep")` runs a convolution in hip-ep under strict mode, proven by the native `wrap_conv` diagnostic. |
 
 Run the GPU test from the environment where the wheel is installed:
