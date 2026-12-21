@@ -622,6 +622,8 @@ static int initialize_state_handles(RuntimeState **out_state) {
   state->qmoe_expert_cache = nullptr;
   state->qmoe_expert_cache_destroy = nullptr;
   state->qmoe_expert_cache_failed = false;
+  state->qmoe_expert_host = nullptr;
+  state->qmoe_expert_host_destroy = nullptr;
   state->qmoe_expert_cache_busy = false;
   state->qmoe_host_scratch = nullptr;
   state->qmoe_host_scratch_size = 0;
@@ -1405,6 +1407,9 @@ int hipdnn_ep_state_cleanup(RuntimeState *state) {
   hipdnn_ep_qmoe_cache_unregister(state);
   if (state->qmoe_expert_cache_destroy) {
     state->qmoe_expert_cache_destroy(state);
+  }
+  if (state->qmoe_expert_host_destroy) {
+    state->qmoe_expert_host_destroy(state);
   }
   destroy_transient_arena(state);
 

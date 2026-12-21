@@ -411,6 +411,11 @@ struct RuntimeState {
   void *qmoe_expert_cache;
   void (*qmoe_expert_cache_destroy)(RuntimeState *state);
   bool qmoe_expert_cache_failed;
+  // Pinned host copies of the expert tables, owned apart from the cache so
+  // that releasing the cache, which only frees device memory, keeps them.
+  // Cleanup calls the destroy hook after the cache's.
+  void *qmoe_expert_host;
+  void (*qmoe_expert_host_destroy)(RuntimeState *state);
   // Set while a wrap_qmoe call holds the tables or slot hook it bound, when
   // releasing the cache would free memory the call still uses. Changed only
   // through hipdnn_ep_state_set_qmoe_expert_cache_busy.
