@@ -11,9 +11,13 @@ For each selected (encoding, shape), strictly in sequence:
   1. time: for each (build, storage) measuring it, one
      test-loom-packed-device time-sampled process for all of its Ms under a
      rocprofv3 kernel trace. Each M idles 250 ms, launches once for the
-     output check, then WARMUPS + samples times on weights rotating through
-     copies of at least COLD_BYTES;
-  2. check: per M, split the trace into its 1 + WARMUPS + samples launches,
+     output check, then warms up and launches samples times on weights
+     rotating through copies of at least COLD_BYTES. The warm-up runs at
+     least WARMUPS launches and until its measured time reaches
+     WARMUP_SECONDS; the runner reports each M's launches and seconds;
+  2. check: a runner failure or a non-finite output stops the unit first.
+     Otherwise, per M, split the trace into its 1 + warm-up + samples
+     launches,
      compare every launch with the CPU prediction (entry, grid, workgroup)
      and apply the sampled float64 oracle to the first launch's output.
 The median of the sampled kernel times is the point's time.
@@ -25,6 +29,15 @@ isolation.jsonl with its start and end times. Finished (storage, build,
 shape, repeat) units are skipped on restart. Forced points that launch the
 built-in schedule's kernel and grid (same_as_default) are not timed: the
 built-in record measures that launch.
+
+The stage checks the measurement protocol (config.MEASUREMENT_PROTOCOL) three
+times: the installed runner must report it, every timed M must report it, and
+every finished unit it would skip on restart must carry it. Records and units
+carry the version, so a resumed sweep never mixes protocols, and the selection
+and sources stages refuse records of another version (records.load). Each M's
+report must also show the floor (at least WARMUPS launches lasting at least
+WARMUP_SECONDS, unless the runner stopped at WARMUP_LAUNCH_CAP launches), so
+every record carries the warm-up it was timed after.
 
 --repeat R tags the records: 0 for the sweep, 1 for noise repeats (repeats
 stage), 2 for re-measures (resample stage). --points FILE (JSON lines with
@@ -43,7 +56,15 @@ from pathlib import Path
 
 import numpy as np
 
-from config import COLD_BYTES, WARMUPS, source_commit
+from config import (
+    COLD_BYTES,
+    MEASUREMENT_PROTOCOL,
+    WARMUP_LAUNCH_CAP,
+    WARMUP_SECONDS,
+    WARMUPS,
+    require_runner_protocol,
+    source_commit,
+)
 from inputs import oracle_ratio
 
 GAP_NS = 200_000_000
@@ -62,8 +83,9 @@ def trace_rows(trace_dir):
     return rows
 
 
-def split_by_m(rows, count, samples):
-    """Per-M groups of 1 checked + WARMUPS + samples launches, by count.
+def split_by_m(rows, warmups, samples):
+    """Per-M groups of 1 checked + warm-up + samples launches, by count;
+    |warmups| holds each M's warm-up count, in order.
 
     The runner idles 250 ms before each M, so the first launch of every group
     after the first must follow a gap of more than 200 ms. The warm-up and
@@ -71,20 +93,23 @@ def split_by_m(rows, count, samples):
     2..end of a group must be shorter. The gap between the checked launch and
     the first warm-up is unconstrained: it includes copying back and scanning
     the whole output. Returns (groups, None) or (None, problem)."""
-    per = 1 + WARMUPS + samples
-    if len(rows) != per * count:
-        return None, f"trace has {len(rows)} launches for {count} M x {per}"
+    sizes = [1 + w + samples for w in warmups]
+    if len(rows) != sum(sizes):
+        return None, f"trace has {len(rows)} launches for groups of {sizes}"
 
     def gap(i):
         return int(rows[i]["Start_Timestamp"]) - int(rows[i - 1]["End_Timestamp"])
 
-    for j in range(count):
-        start = j * per
+    groups = []
+    start = 0
+    for j, per in enumerate(sizes):
         if j and gap(start) <= GAP_NS:
             return None, f"no idle gap before M index {j}"
         if any(gap(i) >= GAP_NS for i in range(start + 2, start + per)):
             return None, f"M index {j}: idle gap among warm-up and timed launches"
-    return [rows[j * per : (j + 1) * per] for j in range(count)], None
+        groups.append(rows[start : start + per])
+        start += per
+    return groups, None
 
 
 def launch_identity(row):
@@ -138,6 +163,7 @@ def run(settings, encodings=None, shapes=None, points=None, samples=5, repeat=0)
         predictions[key] = p
     prov = provenance(settings, plan)
     runner = settings.work / "bin" / "test-loom-packed-device"
+    require_runner_protocol(runner)
     builds = plan["builds"]
     only = _selected_points(points)
     selected_shapes = [(s["n"], s["k"]) for s in plan["shapes"]]
@@ -149,12 +175,7 @@ def run(settings, encodings=None, shapes=None, points=None, samples=5, repeat=0)
             continue
         out = settings.work / "runs" / encoding
         out.mkdir(parents=True, exist_ok=True)
-        done = set()
-        if (out / "units.jsonl").exists():
-            done = {
-                tuple(json.loads(x)["unit"])
-                for x in (out / "units.jsonl").read_text().splitlines()
-            }
+        done = _finished_units(out / "units.jsonl")
         for n, k in selected_shapes:
             _time_shape(
                 settings,
@@ -172,6 +193,28 @@ def run(settings, encodings=None, shapes=None, points=None, samples=5, repeat=0)
                 samples,
                 repeat,
             )
+
+
+def _finished_units(path):
+    """The units a restart skips. Exits when one was timed under another
+    measurement protocol (or before units carried one): its records would
+    claim a warm-up their runner did not apply."""
+    done = set()
+    if not path.exists():
+        return done
+    for line in path.read_text().splitlines():
+        if not line.strip():
+            continue
+        entry = json.loads(line)
+        if entry.get("protocol") != MEASUREMENT_PROTOCOL:
+            raise SystemExit(
+                f"{path}: unit {entry['unit']} was timed under measurement "
+                f"protocol {entry.get('protocol')}, this sweep uses "
+                f"{MEASUREMENT_PROTOCOL}; time into a new work directory or move "
+                f"{path.parent} aside"
+            )
+        done.add(tuple(entry["unit"]))
+    return done
 
 
 def _log(out, **fields):
@@ -258,7 +301,7 @@ def _time_shape(
             k,
             work,
             tag,
-            WARMUPS,
+            f"{WARMUPS}:{WARMUP_SECONDS}",
             samples,
             COLD_BYTES,
             *ms,
@@ -286,30 +329,15 @@ def _time_shape(
                 json.loads(x) for x in result.stdout.splitlines() if x.startswith("{")
             )
         }
-        segments, split_problem = split_by_m(trace_rows(trace), len(ms), samples)
         base = {"format": encoding, "storage": storage, "build": build, "n": n, "k": k}
-        stops = []
-        unwritten = {m: e for m, e in events.items() if e.get("nonfinite", 1) != 0}
-        if unwritten:
-            stops += [
-                {
-                    **base,
-                    "m": m,
-                    "error": "non-finite output",
-                    "nonfinite": e.get("nonfinite"),
-                }
-                for m, e in sorted(unwritten.items())
-            ]
-        elif result.returncode or split_problem or sorted(events) != sorted(ms):
-            stops.append(
-                {
-                    **base,
-                    "ms": ms,
-                    "error": f"rc {result.returncode}, {split_problem}",
-                    "stderr": (result.stderr + result.stdout)[-800:],
-                }
-            )
-        else:
+        stops = _runner_stops(base, ms, result, events)
+        segments = None
+        if not stops:
+            warmups = [int(events[m]["warmups"]) for m in ms]
+            segments, split_problem = split_by_m(trace_rows(trace), warmups, samples)
+            if split_problem:
+                stops.append({**base, "ms": ms, "error": split_problem})
+        if not stops:
             for m, segment in zip(ms, segments):
                 record = _record(
                     settings,
@@ -349,13 +377,83 @@ def _time_shape(
             raise SystemExit(3)
         with (out / "units.jsonl").open("a") as stream:
             unit = [encoding, storage, build, n, k, repeat]
-            stream.write(json.dumps({"unit": unit, "ms": ms}) + "\n")
+            stream.write(
+                json.dumps({"unit": unit, "ms": ms, "protocol": MEASUREMENT_PROTOCOL})
+                + "\n"
+            )
         shutil.rmtree(trace, ignore_errors=True)
         print(
             f"{encoding} {key} build {build} {storage} Ms={len(ms)} {t2 - t1:.1f}s",
             flush=True,
         )
     shutil.rmtree(work, ignore_errors=True)
+
+
+def _warm_up_complete(event):
+    """Whether one M's report shows the sweep's warm-up: the floor it applied
+    is WARMUP_SECONDS, and it ran at least WARMUPS launches lasting at least
+    that long, unless it stopped at WARMUP_LAUNCH_CAP launches."""
+    launches = int(event.get("warmups", 0))
+    seconds = float(event.get("warmup_seconds", 0))
+    return (
+        event.get("warmup_floor_seconds") == WARMUP_SECONDS
+        and launches >= WARMUPS
+        and (seconds >= WARMUP_SECONDS or launches >= WARMUP_LAUNCH_CAP)
+    )
+
+
+def _runner_stops(base, ms, result, events):
+    """The stops of one runner process, checked before its trace is read:
+    non-finite outputs (the runner reports them without a warm-up), then a
+    failed run, missing or extra M values, reports from another measurement
+    protocol, and warm-ups short of the floor. An empty list means every M can
+    be split and checked, and each record shows its own warm-up."""
+    unwritten = {m: e for m, e in events.items() if e.get("nonfinite", 1) != 0}
+    if unwritten:
+        return [
+            {
+                **base,
+                "m": m,
+                "error": "non-finite output",
+                "nonfinite": e.get("nonfinite"),
+            }
+            for m, e in sorted(unwritten.items())
+        ]
+    if result.returncode or sorted(events) != sorted(ms):
+        return [
+            {
+                **base,
+                "ms": ms,
+                "error": f"rc {result.returncode}, reported M values {sorted(events)}",
+                "stderr": (result.stderr + result.stdout)[-800:],
+            }
+        ]
+    other = {m: events[m].get("protocol") for m in ms}
+    other = {m: v for m, v in other.items() if v != MEASUREMENT_PROTOCOL}
+    if other:
+        return [
+            {
+                **base,
+                "ms": ms,
+                "error": f"runner reports measurement protocol {other}, "
+                f"expected {MEASUREMENT_PROTOCOL}",
+            }
+        ]
+    short = {
+        m: [events[m].get(f) for f in ("warmups", "warmup_seconds")]
+        for m in ms
+        if not _warm_up_complete(events[m])
+    }
+    if short:
+        return [
+            {
+                **base,
+                "ms": ms,
+                "error": f"warm-up short of {WARMUPS} launches and "
+                f"{WARMUP_SECONDS} s (launches, seconds): {short}",
+            }
+        ]
+    return []
 
 
 def _record(
@@ -381,7 +479,8 @@ def _record(
     p = predictions[(encoding, storage, build, n, k, m)]
     issued = {json.dumps(launch_identity(x)) for x in segment}
     expected = json.dumps([p["entry"], p["grid"], p["workgroup"]])
-    if len(segment) != 1 + WARMUPS + samples or issued != {expected}:
+    warmups = int(event["warmups"])
+    if len(segment) != 1 + warmups + samples or issued != {expected}:
         stops.append(
             {
                 **base,
@@ -436,14 +535,17 @@ def _record(
         "nonfinite": 0,
         "weight_bytes": weight_bytes,
         "weight_copies": copies,
-        "weight_bytes_read": weight_bytes * (1 + WARMUPS + samples),
+        "weight_bytes_read": weight_bytes * (1 + warmups + samples),
         "rotated_weight_bytes": copies * weight_bytes,
         # Cold only when the rotation spans the cold size (tiny weights hit
         # the runner's copy cap).
         "cold": copies * weight_bytes >= COLD_BYTES,
         "traffic_bytes_per_launch": weight_bytes + m * k * element + m * n * element,
         "cold_bytes": COLD_BYTES,
-        "warmups": WARMUPS,
+        "protocol": MEASUREMENT_PROTOCOL,
+        "warmups": warmups,
+        "warmup_seconds": event["warmup_seconds"],
+        "warmup_floor": {"launches": WARMUPS, "seconds": WARMUP_SECONDS},
         "samples": samples,
         "timing": "rocprofv3-kernel",
         "launch_event_median_us": event.get("median_us"),
