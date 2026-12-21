@@ -57,6 +57,12 @@ with another choice or another forward mark is split around them and the rest
 keeps its forward mark. A row count without a previous choice returns alone to
 the built-in schedule.
 
+With --previous-below B (FP32, needs --previous), every row count below B at
+every measured shape runs the previous table's choice with its forward mark,
+as if each were a --keep point. When the table lists the shapes the previous
+table lists, a shape the table does not list also takes the previous table's
+choice below B: it forwards from the same nearest group with the same ranges.
+
 Every measured shape of a policy needs every measured encoding; a shape
 missing one is an error.
 
@@ -106,8 +112,11 @@ often loses at its neighbours (schedule_interpolate.py --forward-margin
 scores the rule). With several encodings a shape the table does not list
 would otherwise run every encoding's built-in schedule, so a range is
 forwarded when its winner beat the built-in schedule of any encoding by more
-than F. With --previous, a range whose choice equals the previous table's at
-its measured M keeps the previous table's forward mark there.
+than F. With --forward-every it is forwarded only when its winner beat the
+built-in schedule of every encoding by more than F: a win carried by one
+encoding (an IQ format's at M = 128, say) can lose for the others at a
+neighbouring K. With --previous, a range whose choice equals the previous
+table's at its measured M keeps the previous table's forward mark there.
 """
 
 import argparse
@@ -435,6 +444,8 @@ def generate(
     previous=None,
     keep=None,
     measured_reach=None,
+    forward_every=False,
+    previous_below=None,
 ):
     if measured_reach is not None and m_rule != "midpoint":
         raise ValueError("a measured reach needs the midpoint rule")
@@ -446,6 +457,10 @@ def generate(
         raise ValueError("a previous table needs the noise bands and defaults")
     if keep and previous is None:
         raise ValueError("keep points need a previous table")
+    if previous_below is not None and previous is None:
+        raise ValueError("--previous-below needs a previous table")
+    if forward_every and forward_margin is None:
+        raise ValueError("--forward-every needs a forward margin")
     unused = set(keep or {})
     policies = {}
     for policy in (POLICY, F32_POLICY):
@@ -497,12 +512,15 @@ def generate(
             def forwards(m):
                 """Forwarding test. A choice equal to the previous table's at m
                 keeps the previous forward mark. Another is forwarded when it
-                beat the built-in of any encoding by more than the forward
-                margin: a shape the table does not list would otherwise run
-                every encoding's built-in."""
+                beat the built-in of any encoding (of every encoding with
+                forward_every) by more than the forward margin: a shape the
+                table does not list would otherwise run every encoding's
+                built-in."""
                 if chosen[m] == previous_at(earlier, m):
                     return forwarded_at(marks, m)
-                return points[m].beats_defaults(chosen[m], forward_margin, every=False)
+                return points[m].beats_defaults(
+                    chosen[m], forward_margin, every=forward_every
+                )
 
             def covers_midpoints(m):
                 """Midpoint test: the alternative between measured M's is every
@@ -543,9 +561,15 @@ def generate(
                     else:
                         marked.append((lo, hi, c, 0))
                 ranges = marked
-            if keep and policy == F32_POLICY and (n, k) in keep:
-                ranges = keep_previous(ranges, earlier, marks, keep[n, k], timings)
-                unused.discard((n, k))
+            kept_rows = set()
+            if policy == F32_POLICY:
+                if keep and (n, k) in keep:
+                    kept_rows |= keep[n, k]
+                    unused.discard((n, k))
+                if previous_below is not None:
+                    kept_rows |= set(range(1, previous_below))
+            if kept_rows:
+                ranges = keep_previous(ranges, earlier, marks, kept_rows, timings)
                 # A kept choice covers its previous bounds, which may reach
                 # past the measured reach.
                 ranges = [
@@ -639,6 +663,20 @@ def main():
         "sweep's largest M at (1 + this) times its largest measured M; larger "
         "M keep the built-in schedule, e.g. 0.15",
     )
+    parser.add_argument(
+        "--forward-every",
+        action="store_true",
+        help="FP32: forward a range only when its winner beat the built-in "
+        "schedule of every encoding by more than --forward-margin (default: "
+        "of any encoding)",
+    )
+    parser.add_argument(
+        "--previous-below",
+        type=int,
+        metavar="B",
+        help="FP32: every row count below B runs the --previous table's choice "
+        "with its forward mark at every measured shape, as a --keep point would",
+    )
     args = parser.parse_args()
     if args.band_edges and not args.epsilon:
         parser.error("--band-edges requires --epsilon")
@@ -654,6 +692,10 @@ def main():
         parser.error("--keep requires --previous")
     if args.measured_reach is not None and args.m_rule != "midpoint":
         parser.error("--measured-reach requires --m-rule midpoint")
+    if args.previous_below is not None and args.previous is None:
+        parser.error("--previous-below requires --previous")
+    if args.forward_every and args.forward_margin is None:
+        parser.error("--forward-every requires --forward-margin")
     bands = NoiseBands(args.epsilon, args.band_edges) if args.epsilon else None
     previous = json.loads(args.previous.read_text()) if args.previous else None
     provenance = json.loads(args.provenance.read_text())
@@ -673,6 +715,8 @@ def main():
             previous,
             read_keep(args.keep) if args.keep else None,
             args.measured_reach,
+            args.forward_every,
+            args.previous_below,
         )
     )
 
