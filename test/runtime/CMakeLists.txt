@@ -95,6 +95,18 @@ set_tests_properties(GqaAutotuneUnitTest PROPERTIES
     ENVIRONMENT "HIPDNN_EP_GQA_ARCH=gfx1151")
 set_target_properties(test-gqa-autotune PROPERTIES FOLDER "runtime-tests")
 
+# The fixture is built in-process and exercises the real versioned loader.
+add_executable(test-gqa-autotune-v2
+    test_gqa_autotune_v2.cpp
+    ${CMAKE_SOURCE_DIR}/lib/Runtime/Kernels/hip/autotune/gqa/gqa_autotune.cpp)
+target_compile_features(test-gqa-autotune-v2 PRIVATE cxx_std_17)
+target_compile_definitions(test-gqa-autotune-v2 PRIVATE HIPDNN_EP_GQA_AUTOTUNE_GPU_FREE=1)
+target_include_directories(test-gqa-autotune-v2 PRIVATE
+    ${CMAKE_SOURCE_DIR}/lib/Runtime/Kernels/hip/autotune/gqa)
+target_link_libraries(test-gqa-autotune-v2 PRIVATE HipSchemasLib)
+add_test(NAME GqaAutotuneV2UnitTest COMMAND test-gqa-autotune-v2)
+set_target_properties(test-gqa-autotune-v2 PROPERTIES FOLDER "runtime-tests")
+
 # ELF-only. Require DF_1_NODELETE and the two plugin entry points.
 # See test_hipgpu_elf_contract.cpp.
 if(UNIX AND NOT APPLE AND TARGET ${morphizen_CORE_DYNAMIC_UNIQUE_ID})

@@ -1794,6 +1794,46 @@ HIP_KERNEL_API int hip_gqa_flash_decode_configured(
     const void* key_bias,
     int key_bias_stride);
 
+// Additive configuration API. The legacy bool/LUT layout and entry retain
+// their meanings. STREAM is fp16 D128/D256 BHSD; hb divides heads per group,
+// bkv/use_wmma are zero, and lengths retain inclusive-final-index semantics.
+// Unsupported streaming features return an error; they remain supported by
+// the legacy entry. Caller owns [B,H,splits,D+2] FP32 partial workspace.
+#include "gqa_decode_config.h"
+#include "gqa_prefill_config.h"
+// Additive FP16 D256 prefill entry. Explicit unsupported configs fail.
+// Workspace is caller-owned; its size query performs no device work.
+HIP_KERNEL_API int hip_gqa_prefill_workspace_size_v2(int B,int H,int d,int sq,
+    int capacity,int window,size_t* bytes);
+HIP_KERNEL_API int hip_gqa_flash_prefill_configured_v2(void* stream,const void* Q,
+    const void* K,const void* V,void* O,void* workspace,size_t workspace_bytes,
+    int B,int H,int G,int sq,int skv,int d,int capacity,int past,float scale,
+    int window,const hip_gqa_prefill_config_v2* config,size_t config_size);
+HIP_KERNEL_API int hip_gqa_flash_prefill_online_v2(void* stream,const void* Q,
+    const void* K,const void* V,void* O,void* workspace,size_t workspace_bytes,
+    int B,int H,int G,int sq,int skv,int d,int capacity,int past,float scale,
+    int window,hip_gqa_prefill_config_v2* selected,size_t selected_size);
+HIP_KERNEL_API int hip_gqa_flash_decode_configured_v2(
+    void* stream, const void* Q, const void* K, const void* V, void* O,
+    void* partial, int B, int H, int G, int d, int skv, int capacity, int max_splits,
+    float scale, const void* lengths, int window, const void* sink, int smooth,
+    int kv_dtype, const void* k_scale, const void* v_scale, const void* key_bias,
+    int key_bias_stride, const hip_gqa_decode_config_v2* config, size_t config_size);
+
+// Additive online selection for aligned FP16 D128/D256 without sink,
+// smooth softmax, key bias or fused KV copy. Other features retain the
+// established entry. The returned config describes the actual final call;
+// lengths are inclusive final indices and capacity is the real BHSD stride.
+HIP_KERNEL_API int hip_gqa_flash_decode_online_v2(void* stream,const void* Q,
+    const void* K,const void* V,void* O,void* partial,int B,int H,int G,int d,
+    int skv,int capacity,int max_splits,float scale,const void* lengths,
+    int window,hip_gqa_decode_config_v2* selected,size_t selected_size);
+
+// Device-property catalog for the explicit FP16 streaming route. A null
+// output queries the count; capacity must hold all returned configurations.
+HIP_KERNEL_API int hip_gqa_decode_stream_candidates(int B,int H,int G,int d,
+    int effective_length,int max_splits,hip_gqa_decode_config_v2* output,int capacity);
+
 // Flash decode (sq=1, fp16, scalar split-K) that also performs the
 // separate-buffer KV concat: reads past K/V [B, G, past_seq, d] plus the new
 // token [B, 1, G, d], writes present [B, G, present_seq, d] positions
