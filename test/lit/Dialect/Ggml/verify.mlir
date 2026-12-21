@@ -304,22 +304,22 @@ func.func @indexer_mask(%q: tensor<1x3x2x4xf32>, %k: tensor<1x5x1x4xf32>,
 
 // -----
 
+func.func @top_k_mask_cells(%mask: tensor<1x1x1x8xf16>,
+                            %picks: tensor<1x1x2x3xi32>) {
+  // expected-error @below {{requires a row of the mask's cells}}
+  %0 = ggml.top_k_mask %mask, %picks
+    : (tensor<1x1x1x8xf16>, tensor<1x1x2x3xi32>) -> tensor<1x1x2x9xf16>
+  return
+}
+
+// -----
+
 // Ungated, a weight a stream and token.
 
 func.func @hc_pre_weights(%x: tensor<1x2x4x8xf32>, %w: tensor<1x1x2x3xf32>) {
   // expected-error @below {{requires streams [E, C, T] and weights [C, T], or [E, C, T] gated}}
   %0 = ggml.dsv4_hc_pre %x, %w {gated = false, scale = 1.0 : f32}
     : (tensor<1x2x4x8xf32>, tensor<1x1x2x3xf32>) -> tensor<1x1x2x8xf32>
-  return
-}
-
-// -----
-
-func.func @top_k_mask_cells(%mask: tensor<1x1x1x8xf16>,
-                            %picks: tensor<1x1x2x3xi32>) {
-  // expected-error @below {{requires a row of the mask's cells}}
-  %0 = ggml.top_k_mask %mask, %picks
-    : (tensor<1x1x1x8xf16>, tensor<1x1x2x3xi32>) -> tensor<1x1x2x9xf16>
   return
 }
 
@@ -407,6 +407,16 @@ func.func @fill_value(%input: tensor<1x1x2x3xf32>) {
   // expected-error @below {{requires `value` to be a number}}
   %0 = ggml.fill %input {value = 0x7FC00000 : f32}
     : (tensor<1x1x2x3xf32>) -> tensor<1x1x2x3xf32>
+  return
+}
+
+// -----
+
+// A varying extent is repeated once: to a fixed extent it is not.
+
+func.func @repeat_varying_to_fixed(%input: tensor<1x1x?x4xf32>) {
+  // expected-error @below {{repeats a varying extent to a fixed one, or the other way}}
+  %0 = ggml.repeat %input : (tensor<1x1x?x4xf32>) -> tensor<1x1x8x4xf32>
   return
 }
 

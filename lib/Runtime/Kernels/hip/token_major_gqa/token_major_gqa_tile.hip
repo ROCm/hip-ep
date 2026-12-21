@@ -15,9 +15,11 @@
 // The port keeps llama.cpp's arithmetic so results match its HIP backend: the
 // scaled query and the running weighted-V sum are F16, scores and softmax
 // statistics F32, with the same tile configurations for RDNA and other AMD
-// GPUs. It covers what hip.token_major_gqa uses - an additive mask and
-// attention sinks - and leaves out llama.cpp's NVIDIA and FP32 paths, logit
-// softcapping, ALiBi and asymmetric K/V widths.
+// GPUs. It covers what hip.token_major_gqa uses - an additive mask,
+// attention sinks, and every key and value width llama.cpp has, latent
+// attention's narrower values read from the keys' first columns
+// (hip/token_major_gqa_abi.h) - and leaves out llama.cpp's NVIDIA and FP32
+// paths, logit softcapping and ALiBi.
 //
 // llama.cpp sizes each launch from the KV length it knows on the host. A
 // compiled decoder's cache is a fixed capacity and its live length is only
@@ -33,6 +35,7 @@
 // the live length grows.
 
 #include "token_major_gqa_tile.h"
+#include "hip/token_major_gqa_abi.h"
 #include "hip_custom_kernels.h"
 
 #include <hip/hip_fp16.h>
@@ -74,16 +77,22 @@ constexpr int kMaximumParallelBlocks = 64;
 constexpr int kCopyBytes = 16;
 constexpr int kCopyWords = kCopyBytes / 4;
 // Key tiles the grouped (unchecked) form needs whole: FATTN_KQ_STRIDE.
-constexpr int kKqStride = 256;
-// The most tokens a step may have to group padded heads (visitShape).
+constexpr int kKqStride = HIP_TOKEN_MAJOR_GQA_KEY_TILE;
+// The widest keys a block may read for query heads one at a time.
+constexpr int kUngroupedMaxWidth = HIP_TOKEN_MAJOR_GQA_UNGROUPED_MAX_WIDTH;
+// The most tokens a step may have to group padded heads of keys a block may
+// also read ungrouped (visitShape).
 constexpr int kPaddedGroupTokens = 8;
+// The widest query tile, in columns (query tokens times grouped heads).
+constexpr int kMaxTileColumns = 64;
 // Head-room kept above the running maximum so F16 probabilities cannot
 // overflow (FATTN_KQ_MAX_OFFSET).
 constexpr float kKqMaxOffset = 3.0f * 0.6931f;
 
 //===----------------------------------------------------------------------===//
-// Configuration (ggml_cuda_fattn_tile_get_config_amd{,_rdna}) for the head
-// dimensions instantiated here.
+// Configuration (ggml_cuda_fattn_tile_get_config_amd{,_rdna}) for each key
+// width, which has one value width (HIP_TOKEN_MAJOR_GQA_WIDTHS), and query
+// tile of `ncols` columns.
 //===----------------------------------------------------------------------===//
 
 struct TileConfig {
@@ -107,6 +116,15 @@ __host__ __device__ constexpr TileConfig tileConfig(bool rdna, int d,
     CASE(256,  2,  64, 8,  32,  64) CASE(256,  4, 128, 6,  32, 256)
     CASE(256,  8, 128, 6,  32, 256) CASE(256, 16, 256, 5,  32, 256)
     CASE(256, 32, 256, 3,  64, 128)
+    CASE(192,  2,  64, 8,  32,  64) CASE(192,  4, 128, 6,  32,  64)
+    CASE(192,  8, 128, 6,  32,  64) CASE(192, 16, 256, 5,  32,  64)
+    CASE(192, 32, 256, 3,  64,  64)
+    CASE(320, 32, 256, 2, 128,  64)
+    CASE(512,  2,  64, 2,  64,  64) CASE(512,  4, 128, 2,  64,  64)
+    CASE(512,  8, 256, 2,  64,  64) CASE(512, 16, 256, 4,  64,  64)
+    CASE(512, 32, 256, 2, 128,  64)
+    CASE(576,  4, 128, 2,  64,  64) CASE(576,  8, 256, 2,  64,  64)
+    CASE(576, 16, 256, 4,  64,  64) CASE(576, 32, 256, 2, 128,  64)
   } else {
     CASE( 64,  2,  64, 3,  32,  64) CASE( 64,  4, 128, 3,  64,  64)
     CASE( 64,  8, 128, 2,  32,  64) CASE( 64, 16, 256, 2, 128,  64)
@@ -117,6 +135,15 @@ __host__ __device__ constexpr TileConfig tileConfig(bool rdna, int d,
     CASE(256,  2, 256, 2, 128,  64) CASE(256,  4, 256, 2,  64, 128)
     CASE(256,  8, 256, 2,  64, 128) CASE(256, 16, 256, 2,  32, 128)
     CASE(256, 32, 256, 2,  32, 128)
+    CASE(192,  2, 256, 2, 128,  64) CASE(192,  4, 256, 2,  64,  64)
+    CASE(192,  8, 256, 2,  64,  64) CASE(192, 16, 256, 2,  32,  64)
+    CASE(192, 32, 256, 2,  32,  64)
+    CASE(320, 32, 512, 1, 128,  64)
+    CASE(512,  2,  64, 2,  64,  64) CASE(512,  4, 128, 2,  64,  64)
+    CASE(512,  8, 256, 2,  64,  64) CASE(512, 16, 256, 2,  64,  64)
+    CASE(512, 32, 512, 1, 128,  64)
+    CASE(576,  4, 128, 2,  64,  64) CASE(576,  8, 256, 2,  64,  64)
+    CASE(576, 16, 256, 2,  64,  64) CASE(576, 32, 512, 1, 128,  64)
   }
   // 40, 72, 80, 96 and 112 use the same table on every AMD GPU.
   CASE( 40,  2,  64, 2,  32,  40) CASE( 40,  4, 128, 2,  32,  40)
@@ -137,6 +164,13 @@ __host__ __device__ constexpr TileConfig tileConfig(bool rdna, int d,
 #undef CASE
       // clang-format on
       return TileConfig{0, 0, 0, 0};
+}
+
+// Whether a query tile of `ncols` columns has a configuration for keys `d`
+// wide on every AMD GPU.
+__host__ __device__ constexpr bool hasTileConfig(int d, int ncols) {
+  return tileConfig(true, d, ncols).nthreads != 0 &&
+         tileConfig(false, d, ncols).nthreads != 0;
 }
 
 #if defined(HIP_TOKEN_MAJOR_GQA_TILE_RDNA)
@@ -472,6 +506,32 @@ iterateKeys(const __half2 *const queryTile, const __half2 *__restrict__ keys,
   }
 }
 
+// Whether any of the block's ncols1 query tokens sees a key of the tile
+// [key0, key0 + nbatchFa) (a mask entry above minus infinity): a tile every
+// query's mask removes adds nothing to the softmax, and is skipped - a
+// sparse attention's mask keeps only its picked cells. Block-uniform.
+template <int ncols1, int nbatchFa, int nthreads>
+__device__ __forceinline__ bool keyTileSeen(const __half *__restrict__ mask,
+                                            int maskStride,
+                                            const uint3 queryTokens,
+                                            int queryColumn0, int key0,
+                                            int keyLimit) {
+  constexpr uint16_t kMinusInfinity = 0xFC00;
+  const int thread = threadIdx.y * kWarpSize + threadIdx.x;
+  bool seen = false;
+#pragma unroll
+  for (int index = thread; index < ncols1 * nbatchFa; index += nthreads) {
+    const int j = index / nbatchFa;
+    const int i = index % nbatchFa;
+    if (i < keyLimit) {
+      const int row = fastModulo(queryColumn0 + j, queryTokens);
+      const __half value = mask[row * maskStride + key0 + i];
+      seen |= __half_as_ushort(value) != kMinusInfinity;
+    }
+  }
+  return __syncthreads_or(seen);
+}
+
 // Where a block finds the live key extent of its (sequence, query tile):
 // tileKvExtentKernel's output when it ran, or else the rows the cache update
 // wrote, which bound what any query can see, the same way that kernel derives
@@ -639,45 +699,37 @@ __launch_bounds__(tileConfig(kDeviceRdna, DKQ, ncols1 *ncols2).nthreads,
     // Ungrouped heads check every key against keyEnd.
     int key0 = blockIdx.y * nbatchFa;
     while (key0 < keyEnd - nbatchFa) {
-      iterateKeys<nwarps, ncols1, ncols2, DKQ, DV, nbatchFa, nbatchK, false>(
-          queryTile, keys, values, mask, queryTokens, kqTile, kvTile, keyStride,
-          valueStride, maskStride, kqMax, kqSum, vkq, key0, keyEnd,
-          queryColumn0);
+      if (!mask || keyTileSeen<ncols1, nbatchFa, config.nthreads>(
+                       mask, maskStride, queryTokens, queryColumn0, key0,
+                       keyEnd - key0))
+        iterateKeys<nwarps, ncols1, ncols2, DKQ, DV, nbatchFa, nbatchK, false>(
+            queryTile, keys, values, mask, queryTokens, kqTile, kvTile, keyStride,
+            valueStride, maskStride, kqMax, kqSum, vkq, key0, keyEnd,
+            queryColumn0);
       key0 += gridDim.y * nbatchFa;
     }
     if (key0 < keyEnd)
-      iterateKeys<nwarps, ncols1, ncols2, DKQ, DV, nbatchFa, nbatchK, true>(
-          queryTile, keys, values, mask, queryTokens, kqTile, kvTile, keyStride,
-          valueStride, maskStride, kqMax, kqSum, vkq, key0, keyEnd,
-          queryColumn0);
-  } else if constexpr (DKQ == DV) {
+      if (!mask || keyTileSeen<ncols1, nbatchFa, config.nthreads>(
+                       mask, maskStride, queryTokens, queryColumn0, key0,
+                       keyEnd - key0))
+        iterateKeys<nwarps, ncols1, ncols2, DKQ, DV, nbatchFa, nbatchK, true>(
+            queryTile, keys, values, mask, queryTokens, kqTile, kvTile, keyStride,
+            valueStride, maskStride, kqMax, kqSum, vkq, key0, keyEnd,
+            queryColumn0);
+  } else {
     // Grouped heads read whole tiles; the mask rejects keys past the extent,
     // which is whole tiles: the cache is whole kKqStride tiles (visitShape)
     // and the extent is rounded to nbatchFa. Without a checked tail the
     // kernel keeps llama.cpp's registers - one costs it two waves a SIMD.
     for (int key0 = blockIdx.y * nbatchFa; key0 < keyEnd;
          key0 += gridDim.y * nbatchFa)
-      iterateKeys<nwarps, ncols1, ncols2, DKQ, DV, nbatchFa, nbatchK, false>(
-          queryTile, keys, values, mask, queryTokens, kqTile, kvTile, keyStride,
-          valueStride, maskStride, kqMax, kqSum, vkq, key0, keyEnd,
-          queryColumn0);
-  } else {
-    // The compressed-key shape groups heads over a cache of any capacity
-    // (visitCompressedShape) and checks the last tile of one that is not
-    // whole tiles.
-    int key0 = blockIdx.y * nbatchFa;
-    while (key0 + nbatchFa <= keyEnd) {
-      iterateKeys<nwarps, ncols1, ncols2, DKQ, DV, nbatchFa, nbatchK, false>(
-          queryTile, keys, values, mask, queryTokens, kqTile, kvTile, keyStride,
-          valueStride, maskStride, kqMax, kqSum, vkq, key0, keyEnd,
-          queryColumn0);
-      key0 += gridDim.y * nbatchFa;
-    }
-    if (key0 < keyEnd)
-      iterateKeys<nwarps, ncols1, ncols2, DKQ, DV, nbatchFa, nbatchK, true>(
-          queryTile, keys, values, mask, queryTokens, kqTile, kvTile, keyStride,
-          valueStride, maskStride, kqMax, kqSum, vkq, key0, keyEnd,
-          queryColumn0);
+      if (!mask || keyTileSeen<ncols1, nbatchFa, config.nthreads>(
+                       mask, maskStride, queryTokens, queryColumn0, key0,
+                       keyEnd - key0))
+        iterateKeys<nwarps, ncols1, ncols2, DKQ, DV, nbatchFa, nbatchK, false>(
+            queryTile, keys, values, mask, queryTokens, kqTile, kvTile, keyStride,
+            valueStride, maskStride, kqMax, kqSum, vkq, key0, keyEnd,
+            queryColumn0);
   }
 
 #pragma unroll
@@ -981,8 +1033,9 @@ int planTile(const TileAttentionArgs &a, const DeviceInfo &device,
 
   constexpr int64_t kInt32Max = std::numeric_limits<int32_t>::max();
   const int64_t nb01 = a.queryHeads * DKQ * sizeof(float);
-  const int64_t cacheBytes =
-      a.cacheCapacity * a.kvHeads * DKQ * sizeof(__half);
+  const int64_t cacheBytes = a.cacheCapacity * a.kvHeads *
+                             std::max<int64_t>(DKQ, a.valueWidth) *
+                             sizeof(__half);
   if (a.cacheCapacity > kInt32Max || a.queryTokens > kInt32Max ||
       a.writtenRowCount > kInt32Max || a.queryTokens * nb01 > kInt32Max ||
       cacheBytes > kInt32Max ||
@@ -1019,7 +1072,9 @@ int launchTile(const TileAttentionArgs &a, const DeviceInfo &device) {
   const int64_t width = DKQ * sizeof(__half);
   const Strides key{a.kvHeads * width, width,
                     a.cacheCapacity * a.kvHeads * width};
-  const Strides value = key;
+  const int64_t valueWidth = a.valueWidth * sizeof(__half);
+  const Strides value{a.kvHeads * valueWidth, valueWidth,
+                      a.cacheCapacity * a.kvHeads * valueWidth};
   const int64_t queryTokenStride = a.queryHeads * DKQ * sizeof(float);
   const int64_t maskRowStride = a.cacheCapacity * sizeof(__half);
 
@@ -1088,83 +1143,87 @@ int launchTile(const TileAttentionArgs &a, const DeviceInfo &device) {
   return static_cast<int>(hipGetLastError());
 }
 
+// The narrowest query tile, in columns, with a configuration for keys DKQ
+// wide that holds ncols2 heads: 0 when there is none.
+template <int DKQ, int ncols2> constexpr int narrowestColumns() {
+  for (int columns = ncols2 < 2 ? 2 : ncols2; columns <= kMaxTileColumns;
+       columns *= 2)
+    if (hasTileConfig(DKQ, columns))
+      return columns;
+  return 0;
+}
+
 // The query tile llama.cpp's launcher picks (launch_fattn_tile_switch_ncols1
 // on HIP): ncols2 query heads of one KV group, and as many query tokens as
-// the narrowest of 64 (D <= 128), 32, 16, 8, 4 or 2 columns that holds more
-// than half the step's - a step of 4 tokens reads its keys in tiles of 8
-// columns, not of the widest.
-template <int D, int ncols2, typename Visitor>
+// the narrowest tile with a configuration that holds more than half the
+// step's - a step of 4 tokens reads its keys in tiles of 8 columns, not of
+// the widest - or, for fewer, the narrowest there is.
+template <int DKQ, int DV, int ncols2, int columns = kMaxTileColumns,
+          typename Visitor>
 int visitColumns(const TileAttentionArgs &a, Visitor &&visit) {
-  const int64_t tokens = a.queryTokens;
-  if constexpr (D <= 128) {
-    if (tokens > 32 / ncols2)
-      return visit(TileShape<D, D, 64 / ncols2, ncols2>{});
+  constexpr int narrowest = narrowestColumns<DKQ, ncols2>();
+  if constexpr (narrowest == 0) {
+    return kTileUnsupported;
+  } else if constexpr (columns == narrowest) {
+    return visit(TileShape<DKQ, DV, columns / ncols2, ncols2>{});
+  } else {
+    if constexpr (hasTileConfig(DKQ, columns))
+      if (a.queryTokens > columns / 2 / ncols2)
+        return visit(TileShape<DKQ, DV, columns / ncols2, ncols2>{});
+    return visitColumns<DKQ, DV, ncols2, columns / 2>(a, visit);
   }
-  if (tokens > 16 / ncols2)
-    return visit(TileShape<D, D, 32 / ncols2, ncols2>{});
-  if constexpr (ncols2 <= 8) {
-    if (tokens > 8 / ncols2)
-      return visit(TileShape<D, D, 16 / ncols2, ncols2>{});
-    if (tokens > 4 / ncols2)
-      return visit(TileShape<D, D, 8 / ncols2, ncols2>{});
-  }
-  if constexpr (ncols2 <= 4) {
-    if (tokens > 2 / ncols2)
-      return visit(TileShape<D, D, 4 / ncols2, ncols2>{});
-  }
-  if constexpr (ncols2 <= 2)
-    return visit(TileShape<D, D, 2 / ncols2, ncols2>{});
-  else
-    return visit(TileShape<D, D, 1, ncols2>{});
 }
 
-template <int D, typename Visitor>
+// The instantiations of `group` query heads a block, up to maxGroup.
+template <int DKQ, int DV, int maxGroup, int ncols2 = 1, typename Visitor>
+int visitGroup(int64_t group, const TileAttentionArgs &a, Visitor &&visit) {
+  if constexpr (ncols2 > maxGroup) {
+    return kTileUnsupported;
+  } else {
+    if constexpr (ncols2 > 1 || DKQ <= kUngroupedMaxWidth)
+      if (group == ncols2)
+        return visitColumns<DKQ, DV, ncols2>(a, visit);
+    return visitGroup<DKQ, DV, maxGroup, ncols2 * 2>(group, a, visit);
+  }
+}
+
+// How many query heads of a KV head a block reads the keys for: the most, up
+// to maxGroup, that divide them; else one, or, for keys too wide to read one
+// head at a time and for a short step, the heads padded to a group.
+template <int DKQ, int DV, int maxGroup, typename Visitor>
 int visitShape(const TileAttentionArgs &a, Visitor &&visit) {
   const int64_t ratio = a.queryHeads / a.kvHeads;
-  // Grouping heads skips the per-key bounds check, which needs a mask and
-  // whole kKqStride tiles (llama.cpp's use_gqa_opt).
+  // Grouping heads skips the per-key bounds check (llama.cpp's use_gqa_opt),
+  // which needs a mask and whole kKqStride tiles.
   const bool grouped = a.mask && a.cacheCapacity % kKqStride == 0;
-  if (grouped && ratio % 8 == 0)
-    return visitColumns<D, 8>(a, visit);
-  if (grouped && ratio % 4 == 0)
-    return visitColumns<D, 4>(a, visit);
-  if (grouped && ratio % 2 == 0)
-    return visitColumns<D, 2>(a, visit);
+  if (!grouped)
+    return visitGroup<DKQ, DV, maxGroup>(1, a, visit);
+  int64_t group = maxGroup;
+  while (group > 1 && ratio % group != 0)
+    group /= 2;
   // A group no power of two divides (three query heads a KV head) is padded
-  // to the next one when a step has few tokens: decoding reads the cache once
-  // a KV head instead of once a query head, at the cost of idle columns a
-  // longer step, bounded by its arithmetic, would pay for.
-  if (grouped && ratio > 1 && ratio < 8 && a.queryTokens <= kPaddedGroupTokens)
-    return ratio <= 4 ? visitColumns<D, 4>(a, visit)
-                      : visitColumns<D, 8>(a, visit);
-  if constexpr (D <= 256)
-    return visitColumns<D, 1>(a, visit);
-  return kTileUnsupported;
+  // to the next one: decoding reads the cache once a KV head instead of once
+  // a query head, at the cost of idle columns a longer step, bounded by its
+  // arithmetic, would pay for - unless the keys have no ungrouped form.
+  if (group == 1 && (DKQ > kUngroupedMaxWidth ||
+                     (ratio > 1 && ratio < maxGroup &&
+                      a.queryTokens <= kPaddedGroupTokens))) {
+    group = 2;
+    while (group < maxGroup && group < ratio)
+      group *= 2;
+  }
+  return visitGroup<DKQ, DV, maxGroup>(group, a, visit);
 }
 
-// Keep in step with hip_token_major_gqa_head_dimension_valid.
+// Every key and value width hip_token_major_gqa takes.
 template <typename Visitor>
 int visitTile(const TileAttentionArgs &a, Visitor &&visit) {
-  switch (a.headDimension) {
-  case 40:
-    return visitShape<40>(a, visit);
-  case 64:
-    return visitShape<64>(a, visit);
-  case 72:
-    return visitShape<72>(a, visit);
-  case 80:
-    return visitShape<80>(a, visit);
-  case 96:
-    return visitShape<96>(a, visit);
-  case 112:
-    return visitShape<112>(a, visit);
-  case 128:
-    return visitShape<128>(a, visit);
-  case 256:
-    return visitShape<256>(a, visit);
-  default:
-    return kTileUnsupported;
-  }
+#define VISIT_WIDTHS(KEY, VALUE, GROUP)                                        \
+  if (a.headDimension == (KEY) && a.valueDimension == (VALUE))                 \
+    return visitShape<KEY, VALUE, GROUP>(a, visit);
+  HIP_TOKEN_MAJOR_GQA_WIDTHS(VISIT_WIDTHS)
+#undef VISIT_WIDTHS
+  return kTileUnsupported;
 }
 
 } // namespace

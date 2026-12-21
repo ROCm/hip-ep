@@ -603,6 +603,12 @@ static int initialize_state_handles(RuntimeState **out_state) {
   state->qlpnormalization_scratch_size = 0;
   state->qsigmoid_scratch = nullptr;
   state->qsigmoid_scratch_size = 0;
+  state->q8_block_counters = nullptr;
+  state->q8_block_counters_size = 0;
+  state->prefetch_stream = nullptr;
+  for (hipEvent_t &event : state->prefetch_events)
+    event = nullptr;
+  state->prefetch_event_next = 0;
   state->matmul_dp4a_scratch = nullptr;
   state->matmul_dp4a_scratch_size = 0;
   state->matmul_group_scratch = nullptr;
@@ -632,6 +638,10 @@ static int initialize_state_handles(RuntimeState **out_state) {
   state->gqa_autotune_policy = nullptr;
   state->provider_options = nullptr;
   state->device_error_flag = nullptr;
+  state->defer_completion = false;
+  state->pinned_error_flag = nullptr;
+  state->error_flag_copied = nullptr;
+  state->error_flag_pending = false;
   state->host_error_flag = nullptr;
   state->pending_sync = false;
   state->seqlens_k_cached_valid = false;
@@ -1250,6 +1260,21 @@ int hipdnn_ep_state_cleanup(RuntimeState *state) {
     HIP_CLEANUP(hipdnn_ep_state_device_free(state, state->qsigmoid_scratch));
   }
 
+  if (state->q8_block_counters) {
+    HIP_CLEANUP(hipdnn_ep_state_device_free(state, state->q8_block_counters));
+  }
+
+#if defined(HIPDNN_EP_REAL_RUNTIME)
+  if (state->prefetch_stream) {
+    HIP_CLEANUP(hipStreamSynchronize(state->prefetch_stream));
+    for (hipEvent_t &event : state->prefetch_events)
+      if (event)
+        HIP_CLEANUP(hipEventDestroy(event));
+    HIP_CLEANUP(hipStreamDestroy(state->prefetch_stream));
+    state->prefetch_stream = nullptr;
+  }
+#endif
+
   // Free the W4A8 dp4a matmul_nbits scratch (if allocated).
   if (state->matmul_dp4a_scratch) {
     HIP_CLEANUP(hipdnn_ep_state_device_free(state, state->matmul_dp4a_scratch));
@@ -1335,6 +1360,12 @@ int hipdnn_ep_state_cleanup(RuntimeState *state) {
     HIP_CLEANUP(hipHostFree(state->host_error_flag));
   } else if (state->device_error_flag) {
     HIP_CLEANUP(hipFree(state->device_error_flag));
+  }
+  if (state->pinned_error_flag) {
+    HIP_CLEANUP(hipHostFree(state->pinned_error_flag));
+  }
+  if (state->error_flag_copied) {
+    HIP_CLEANUP(hipEventDestroy(state->error_flag_copied));
   }
 
   // Free host-mapped scratch buffer (if allocated)
@@ -1591,6 +1622,35 @@ extern "C"
   // Publish the session stream for ABI-fixed helpers (memrefCopy) that run
   // before/within main_graph and otherwise default to stream 0.
   hipdnn_ep_set_current_stream(static_cast<void *>(state->stream));
+}
+
+// Leaves the completion of each compute to the caller from now on (see
+// RuntimeState::defer_completion): hipdnn_ep_stream_sync returns without
+// waiting, and the error flag is checked a run late. For a caller that orders
+// its own work after the state's stream (hipdnn_ep_state_get_stream) by
+// events. 0, or -1 when the pinned flag or its event cannot be made.
+extern "C"
+#ifdef _WIN32
+    __declspec(dllexport)
+#endif
+        int hipdnn_ep_state_defer_completion(RuntimeState *state) {
+  if (!state)
+    return -1;
+  if (state->defer_completion)
+    return 0;
+  if (hipHostMalloc(reinterpret_cast<void **>(&state->pinned_error_flag),
+                    sizeof(int), hipHostMallocDefault) != hipSuccess) {
+    state->pinned_error_flag = nullptr;
+    return -1;
+  }
+  *state->pinned_error_flag = 0;
+  if (hipEventCreateWithFlags(&state->error_flag_copied,
+                              hipEventDisableTiming) != hipSuccess) {
+    state->error_flag_copied = nullptr;
+    return -1;
+  }
+  state->defer_completion = true;
+  return 0;
 }
 
 // Per-op profile flush hook. Moved out of hipdnn_ep_stream_sync (which is on
@@ -2283,6 +2343,85 @@ int hipdnn_ep_state_ensure_qsigmoid_scratch(RuntimeState *state,
   return 0;
 }
 
+int hipdnn_ep_state_prefetch(RuntimeState *state, const void *data,
+                             size_t bytes) {
+#if !defined(HIPDNN_EP_REAL_RUNTIME)
+  (void)state, (void)data, (void)bytes;
+  return 0;
+#else
+  if (!state || !state->stream || !data || bytes == 0)
+    return 0;
+  if (!state->prefetch_stream) {
+    if (hipStreamCreateWithFlags(&state->prefetch_stream,
+                                 hipStreamNonBlocking) != hipSuccess) {
+      state->prefetch_stream = nullptr;
+      return -1;
+    }
+    for (hipEvent_t &event : state->prefetch_events)
+      if (hipEventCreateWithFlags(&event, hipEventDisableTiming) != hipSuccess)
+        return -1;
+  }
+  // After everything before it on the state's stream; nothing waits on it.
+  hipEvent_t event = state->prefetch_events[state->prefetch_event_next];
+  state->prefetch_event_next =
+      (state->prefetch_event_next + 1) %
+      static_cast<int>(std::size(state->prefetch_events));
+  if (hipEventRecord(event, state->stream) != hipSuccess ||
+      hipStreamWaitEvent(state->prefetch_stream, event, 0) != hipSuccess)
+    return -1;
+  // A workgroup a compute unit (an arbitrary count if the device's is not
+  // known: the prefetch reads the same bytes either way).
+  constexpr int kDefaultWorkgroups = 40;
+  static const int workgroups = [] {
+    hipDeviceProp_t props;
+    int device = 0;
+    return hipGetDevice(&device) == hipSuccess &&
+                   hipGetDeviceProperties(&props, device) == hipSuccess
+               ? props.multiProcessorCount
+               : kDefaultWorkgroups;
+  }();
+  return hip_prefetch_bytes(state->prefetch_stream, data, bytes, workgroups);
+#endif
+}
+
+unsigned *hipdnn_ep_state_get_q8_block_counters(RuntimeState *state,
+                                                size_t count) {
+  if (!state || count == 0)
+    return nullptr;
+  const size_t needed = count * sizeof(unsigned);
+  if (state->q8_block_counters_size < needed) {
+    size_t alloc_size = needed;
+    const size_t grown =
+        state->q8_block_counters_size + state->q8_block_counters_size / 2;
+    if (grown > alloc_size)
+      alloc_size = grown;
+    if (state->q8_block_counters) {
+      if (state->stream)
+        hipStreamSynchronize(state->stream);
+      HIP_CLEANUP(hipdnn_ep_state_device_free(state, state->q8_block_counters));
+      state->q8_block_counters = nullptr;
+      state->q8_block_counters_size = 0;
+    }
+    if (hipdnn_ep_state_device_alloc(state, &state->q8_block_counters,
+                                     alloc_size) != hipSuccess) {
+      fprintf(stderr,
+              "hipdnn_ep_state_get_q8_block_counters: hipMalloc "
+              "failed for %zu bytes\n",
+              alloc_size);
+      return nullptr;
+    }
+    // Zero on the stream, ahead of the kernels that count in them.
+    if (hipMemsetAsync(state->q8_block_counters, 0, alloc_size,
+                       state->stream) != hipSuccess) {
+      HIP_CLEANUP(hipdnn_ep_state_device_free(state, state->q8_block_counters));
+      state->q8_block_counters = nullptr;
+      return nullptr;
+    }
+    state->q8_block_counters_size = alloc_size;
+  }
+  return static_cast<unsigned *>(state->q8_block_counters);
+}
+
 void *hipdnn_ep_state_get_matmul_dp4a_scratch(RuntimeState *state) {
   return state ? state->matmul_dp4a_scratch : nullptr;
 }
@@ -2628,6 +2767,30 @@ int hipdnn_ep_state_read_and_clear_error_flag(RuntimeState *state) {
     fprintf(stderr,
             "hipdnn_ep_state_read_and_clear_error_flag: invalid state\n");
     return -1;
+  }
+  if (state->defer_completion) {
+    // An earlier run's flag, once its copy has landed; then this run's
+    // copied and cleared in stream order, nothing waited for.
+    int earlier = 0;
+    if (state->error_flag_pending &&
+        hipEventQuery(state->error_flag_copied) == hipSuccess) {
+      earlier = *state->pinned_error_flag;
+      state->error_flag_pending = false;
+    }
+    if (earlier != 0)
+      return earlier;
+    if (!state->error_flag_pending) {
+      if (hipMemcpyAsync(state->pinned_error_flag, state->device_error_flag,
+                         sizeof(int), hipMemcpyDeviceToHost,
+                         state->stream) != hipSuccess ||
+          hipEventRecord(state->error_flag_copied, state->stream) != hipSuccess)
+        return -1;
+      state->error_flag_pending = true;
+    }
+    return hipMemsetAsync(state->device_error_flag, 0, sizeof(int),
+                          state->stream) == hipSuccess
+               ? 0
+               : -1;
   }
 
   int host_error = 0;

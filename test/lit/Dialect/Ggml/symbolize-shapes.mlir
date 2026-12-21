@@ -14,6 +14,10 @@
 // RUN: hip-mlir-opt %t/kept.mlir --ggml-symbolize-shapes | FileCheck %s --check-prefix=KEPT
 // RUN: hip-mlir-opt %t/kept-all.mlir --ggml-symbolize-shapes | FileCheck %s --check-prefix=FULL
 // RUN: hip-mlir-opt %t/window.mlir --ggml-symbolize-shapes | FileCheck %s --check-prefix=WINDOW
+// RUN: hip-mlir-opt %t/repeat-one.mlir --ggml-symbolize-shapes | FileCheck %s --check-prefix=REPEAT-ONE
+// RUN: hip-mlir-opt %t/permuted-free.mlir --ggml-symbolize-shapes | FileCheck %s --check-prefix=PERMUTED-FREE
+// RUN: hip-mlir-opt %t/reshape-two.mlir --ggml-symbolize-shapes | FileCheck %s --check-prefix=RESHAPE-TWO
+// RUN: hip-mlir-opt %t/rows-in-blocks.mlir --ggml-symbolize-shapes | FileCheck %s --check-prefix=ROWS-IN-BLOCKS
 // RUN: hip-mlir-opt %t/copy.mlir --ggml-symbolize-shapes | FileCheck %s --check-prefix=COPY
 
 //--- derive.mlir
@@ -508,6 +512,118 @@ func.func @main_graph(
     ggml.value_id = 3 : i64
   } : (tensor<1x1x8x4xf32, #mask>, tensor<1x1x8x4xf32, #mask>) -> tensor<1x1x8x4xf32, #mask>
   return %sum : tensor<1x1x8x4xf32, #mask>
+}
+}
+
+//--- repeat-one.mlir
+// GGML repeats an elementwise operation's second operand into its first a
+// whole number of times: the first one row (a step's single token), the
+// second is one row too, though it is the rows an index list - a guess even
+// at one - picked.
+
+// REPEAT-ONE: ggml.inferred = {g0 = 1 : i64, g1 = "g1"}
+
+#table = #ggml.layout<ne = [4, 5, 1, 1], nb = [4, 16, 80, 80], offset = 0>
+#ids = #ggml.layout<ne = [1, 1, 1, 1], nb = [4, 4, 4, 4], offset = 0>
+#row = #ggml.layout<ne = [4, 1, 1, 1], nb = [4, 16, 16, 16], offset = 0>
+
+module attributes {ggml.infer_symbols, ggml.symbols = [
+    {name = "g0", inputs = [{input = "ids", dimension = 0 : i64}]},
+    {name = "g1", inputs = [{input = "table", dimension = 1 : i64}]}]} {
+func.func @main_graph(%table: tensor<1x1x5x4xf32, #table> {
+      ggml.source_name = "table", ggml.value_id = 0 : i64},
+    %ids: tensor<1x1x1x1xi32, #ids> {
+      ggml.source_name = "ids", ggml.value_id = 1 : i64},
+    %x: tensor<1x1x1x4xf32, #row> {
+      ggml.source_name = "x", ggml.value_id = 2 : i64})
+    -> tensor<1x1x1x4xf32, #row> {
+  %rows = "ggml.get_rows"(%table, %ids) {
+    ggml.value_id = 3 : i64
+  } : (tensor<1x1x5x4xf32, #table>, tensor<1x1x1x1xi32, #ids>) -> tensor<1x1x1x4xf32, #row>
+  %product = "ggml.mul"(%x, %rows) {
+    ggml.value_id = 4 : i64
+  } : (tensor<1x1x1x4xf32, #row>, tensor<1x1x1x4xf32, #row>) -> tensor<1x1x1x4xf32, #row>
+  return %product : tensor<1x1x1x4xf32, #row>
+}
+}
+
+//--- permuted-free.mlir
+// Past two guessed extents a dimension of one has no dense stride to derive
+// (denseStrides keeps its neighbour's); permuted, it is still that
+// dimension's, and no stride to compare with what the capture saw.
+
+// PERMUTED-FREE: ggml.inferred = {g0 = "g0", g1 = "g1"}
+
+#rows = #ggml.layout<ne = [4, 3, 2, 1], nb = [4, 16, 48, 96], offset = 0>
+#swapped = #ggml.layout<ne = [4, 2, 3, 1], nb = [4, 48, 16, 96], offset = 0>
+
+module attributes {ggml.infer_symbols, ggml.symbols = [
+    {name = "g0", inputs = [{input = "rows", dimension = 1 : i64}]},
+    {name = "g1", inputs = [{input = "rows", dimension = 2 : i64}]}]} {
+func.func @main_graph(%rows: tensor<1x2x3x4xf32, #rows> {
+      ggml.source_name = "rows", ggml.value_id = 0 : i64})
+    -> tensor<1x3x2x4xf32, #swapped> {
+  %swapped = "ggml.permute"(%rows) <{axes = [0, 2, 1, 3]}> {
+    ggml.value_id = 1 : i64
+  } : (tensor<1x2x3x4xf32, #rows>) -> tensor<1x3x2x4xf32, #swapped>
+  return %swapped : tensor<1x3x2x4xf32, #swapped>
+}
+}
+
+//--- reshape-two.mlir
+// A reshape that keeps two guessed extents as they were (a mask of the
+// cells by the step's rows) has as many elements either way at any sizes:
+// it says nothing of either.
+
+// RESHAPE-TWO: ggml.inferred = {g0 = "g0", g1 = "g1"}
+
+#m = #ggml.layout<ne = [8, 3, 1, 1], nb = [2, 16, 48, 48], offset = 0>
+
+module attributes {ggml.infer_symbols, ggml.symbols = [
+    {name = "g0", inputs = [{input = "m", dimension = 0 : i64}]},
+    {name = "g1", inputs = [{input = "m", dimension = 1 : i64}]}]} {
+func.func @main_graph(%m: tensor<1x1x3x8xf16, #m> {
+      ggml.source_name = "m", ggml.value_id = 0 : i64})
+    -> tensor<1x1x3x8xf16, #m> {
+  %r = "ggml.reshape"(%m) {
+    ggml.value_id = 1 : i64
+  } : (tensor<1x1x3x8xf16, #m>) -> tensor<1x1x3x8xf16, #m>
+  return %r : tensor<1x1x3x8xf16, #m>
+}
+}
+
+//--- rows-in-blocks.mlir
+// A run of rows split into blocks of four (a sparse attention's keys
+// pooled): no extent of the reshape is one of its source's, so the blocks
+// are a size of their own - the other input's, the rows four times it - not
+// the numbers the capture saw.
+
+// ROWS-IN-BLOCKS: ggml.inferred = {g0 = "g0", g1 = "g1"}
+
+#rows = #ggml.layout<ne = [4, 8, 1, 1], nb = [4, 16, 128, 128], offset = 0>
+#blocks = #ggml.layout<ne = [4, 4, 2, 1], nb = [4, 16, 64, 128], offset = 0>
+#first = #ggml.layout<ne = [4, 2, 1, 1], nb = [4, 64, 128, 128], offset = 0>
+#dense = #ggml.layout<ne = [4, 2, 1, 1], nb = [4, 16, 32, 32], offset = 0>
+
+module attributes {ggml.infer_symbols, ggml.symbols = [
+    {name = "g0", inputs = [{input = "rows", dimension = 1 : i64}]},
+    {name = "g1", inputs = [{input = "pooled", dimension = 1 : i64}]}]} {
+func.func @main_graph(%rows: tensor<1x1x8x4xf32, #rows> {
+      ggml.source_name = "rows", ggml.value_id = 0 : i64},
+    %pooled: tensor<1x1x2x4xf32, #dense> {
+      ggml.source_name = "pooled", ggml.value_id = 1 : i64})
+    -> tensor<1x1x2x4xf32, #dense> {
+  %blocks = "ggml.reshape"(%rows) {
+    ggml.value_id = 2 : i64
+  } : (tensor<1x1x8x4xf32, #rows>) -> tensor<1x2x4x4xf32, #blocks>
+  %first = "ggml.view"(%blocks) {
+    ggml.value_id = 3 : i64
+  } : (tensor<1x2x4x4xf32, #blocks>) -> tensor<1x1x2x4xf32, #first>
+  %sum = "ggml.add"(%pooled, %first) {
+    ggml.value_id = 4 : i64
+  } : (tensor<1x1x2x4xf32, #dense>, tensor<1x1x2x4xf32, #first>)
+    -> tensor<1x1x2x4xf32, #dense>
+  return %sum : tensor<1x1x2x4xf32, #dense>
 }
 }
 

@@ -346,8 +346,11 @@ their aliases are bounded and their backend readers support mapped inputs. This
 avoids extra device-pool storage when early placement separates them from
 host-written buffers. Copies and payload accesses stay in their original order.
 
-A host load that may follow an async copy or HIP op on the slot becomes a
-synchronized `hip.readback_scalar`. A slot allocated inside a loop with such
+A host load that may follow an async writer of the slot becomes a
+synchronized `hip.readback_scalar`. Async writers are `memref.copy` into the
+slot and HIP ops whose declared memory effects write it; a HIP op that only
+reads the slot, such as `hip.expand` reading its shape operand, is not one,
+so a later host read needs no stream synchronization. A slot allocated inside a loop with such
 writers is preceded by `hip.stream_wait`: each iteration reuses the same slot,
 so its host accesses would otherwise race with the previous iteration's
 pending work. Loops include repetitive regions such as an `scf.for` body and

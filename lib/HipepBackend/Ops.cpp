@@ -131,15 +131,15 @@ const std::set<std::string> &supportedOps() {
         "DIV",
         "SCALE",
         "CLAMP",
-        // Sparse attention's indexer and mask (Qwen3.8, DeepSeek-V4).
-        "LIGHTNING_INDEXER",
-        "TOP_K_MASK",
         // Its experts' products, and their biases.
         "MUL_MAT_ID",
         "ADD_ID",
         // DeepSeek-V4's and Qwen3.8's hyper-connections.
         "DSV4_HC_PRE",
         "DSV4_HC_POST",
+        // Sparse attention's indexer and mask (Qwen3.8, DeepSeek-V4).
+        "LIGHTNING_INDEXER",
+        "TOP_K_MASK",
         // Logits padded by a row (llama.cpp's backend sampling).
         "PAD",
         // Recurrent layers (Qwen3.5's gated delta rule) and their states.
@@ -153,6 +153,15 @@ const std::set<std::string> &supportedOps() {
         "GATED_DELTA_NET",
         // A recurrent state's snapshot slots, in order (speculative decoding).
         "ARANGE",
+        // A Mamba-2 layer's scan.
+        "SSM_SCAN",
+        // Elementwise functions GGML spells as operations of their own, and
+        // the pooling of whole rows (attention temperature tuning, a Mamba
+        // block's squared ReLU).
+        "SQR",
+        "SQRT",
+        "LOG",
+        "POOL_1D",
     };
     const char *filter = std::getenv("HIPEP_BACKEND_OPS");
     if (filter == nullptr || *filter == 0)
@@ -202,20 +211,6 @@ bool supports(const hipep_backend_split_desc &desc,
        (tensorAt(desc, static_cast<size_t>(node.src[0])).ne[1] != 1 &&
         tensorAt(desc, static_cast<size_t>(node.src[0])).ne[1] != node.ne[1])))
     return false;
-  // F32 rows, or I32 or F16 ones by one vector of indices (GET_ROWS lowers no
-  // other dense type).
-  if (op == "GET_ROWS" && node.src[0] >= 0 && node.src[1] >= 0) {
-    const hipep_backend_tensor_desc &table =
-        tensorAt(desc, static_cast<size_t>(node.src[0]));
-    const hipep_backend_tensor_desc &indices =
-        tensorAt(desc, static_cast<size_t>(node.src[1]));
-    const std::string tableType = hip::ggml::typeName(table.type).value_or("");
-    if (!isKQuantType(table.type) && tableType != "f32" &&
-        ((tableType != "i32" && tableType != "f16") || table.ne[2] != 1 ||
-         table.ne[3] != 1 || indices.ne[1] != 1 || indices.ne[2] != 1 ||
-         indices.ne[3] != 1))
-      return false;
-  }
   // Only GGML's zero padding: the circular one wraps around.
   if (op == "PAD" && node.op_params[8] != 0)
     return false;
@@ -234,7 +229,9 @@ bool supports(const hipep_backend_split_desc &desc,
   if (op == "MUL_MAT" && node.src[0] >= 0 &&
       static_cast<size_t>(node.src[0]) < desc.n_tensors) {
     const int32_t type = tensorAt(desc, static_cast<size_t>(node.src[0])).type;
-    if (!isDenseType(type) && !isKQuantType(type)) {
+    // A bf16 weight is no block encoding: hip.ggml_dense_matmul reads it.
+    const bool bf16 = hip::ggml::typeName(type).value_or("") == "bf16";
+    if (!isDenseType(type) && !isKQuantType(type) && !bf16) {
       if (std::optional<llvm::StringRef> reason =
               packedMatmulRefusal(desc, node, packedEncodings)) {
         logRefusal(node, *reason);
@@ -260,18 +257,28 @@ bool supports(const hipep_backend_split_desc &desc,
       }
     }
   }
-  // The functions hip-ep has: GGML_UNARY_OP_NEG, TANH, SIGMOID, SILU, EXP,
-  // SOFTPLUS and ABS.
   // F32 only, as the lowerings take them (FILL F16 too: an attention mask).
   const std::string nodeType = hip::ggml::typeName(node.type).value_or("");
-  if (op == "UNARY" && nodeType != "f32")
+  if ((op == "UNARY" || op == "SQR" || op == "SQRT" || op == "LOG" ||
+       op == "POOL_1D") &&
+      nodeType != "f32")
     return false;
   if (op == "FILL" && nodeType != "f32" && nodeType != "f16")
     return false;
+  // The functions hip-ep has: GGML_UNARY_OP_ABS, SGN, NEG, TANH, RELU,
+  // SIGMOID, GELU, SILU, EXP, SOFTPLUS, GELU_ERF, FLOOR and CEIL.
   if (op == "UNARY") {
-    const int32_t kind = node.op_params[0];
-    if (kind != 0 && kind != 2 && kind != 4 && kind != 7 && kind != 10 &&
-        kind != 13 && kind != 15)
+    static const std::set<int32_t> kinds = {0,  1,  2,  4,  6,  7, 8,
+                                            10, 13, 15, 16, 18, 19};
+    if (kinds.count(node.op_params[0]) == 0)
+      return false;
+  }
+  // Unpadded windows that tile dimension zero (GGML_OP_POOL_MAX or _AVG,
+  // kernel, stride, padding).
+  if (op == "POOL_1D" && node.src[0] >= 0) {
+    const int32_t kernel = node.op_params[1];
+    if (kernel <= 0 || node.op_params[2] != kernel || node.op_params[3] != 0 ||
+        tensorAt(desc, static_cast<size_t>(node.src[0])).ne[0] % kernel != 0)
       return false;
   }
   // F32 and F16 copies between them, and F32 to I32 and back (ggml_cast).
@@ -292,10 +299,26 @@ bool supports(const hipep_backend_split_desc &desc,
         tensorAt(desc, static_cast<size_t>(node.src[0]));
     const hipep_backend_tensor_desc &indices =
         tensorAt(desc, static_cast<size_t>(node.src[1]));
+    // Otherwise F32 rows, or I32 or F16 ones by one vector of indices
+    // (GET_ROWS lowers no other dense type).
+    const std::string tableType = hip::ggml::typeName(table.type).value_or("");
+    if (!isKQuantType(table.type) && tableType != "f32" &&
+        ((tableType != "i32" && tableType != "f16") || table.ne[2] != 1 ||
+         table.ne[3] != 1 || indices.ne[1] != 1 || indices.ne[2] != 1 ||
+         indices.ne[3] != 1))
+      return false;
     if (isKQuantType(table.type) &&
         (std::string(table.op ? table.op : "") != "NONE" ||
          table.view_src >= 0 || table.ne[2] != 1 || table.ne[3] != 1 ||
          indices.ne[1] != 1 || indices.ne[2] != 1 || indices.ne[3] != 1))
+      return false;
+  }
+  // One decay a head (Mamba-2), one state snapshot, and a state row the
+  // kernel's wave carries (at most 8 floats a lane).
+  if (op == "SSM_SCAN" && node.src[0] >= 0 && node.src[3] >= 0) {
+    if (tensorAt(desc, static_cast<size_t>(node.src[3])).ne[0] != 1 ||
+        node.op_params[0] != 1 ||
+        tensorAt(desc, static_cast<size_t>(node.src[0])).ne[0] > 256)
       return false;
   }
   // A gate per value head, not per channel (KDA), and the kernel's widths.

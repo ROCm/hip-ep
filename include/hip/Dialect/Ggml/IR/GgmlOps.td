@@ -472,6 +472,52 @@ def Ggml_UnaryOp : Ggml_Op<"unary", [Pure]> {
   ];
 }
 
+/// One elementwise function GGML spells as an operation of its own.
+class Ggml_ElementwiseFunctionOp<string mnemonic, string operation,
+                                 string what>
+    : Ggml_Op<mnemonic, [Pure]> {
+  let summary = what;
+  let arguments = (ins AnyRankedTensor:$input);
+  let results = (outs AnyRankedTensor:$result);
+
+  let ggmlOperation = operation;
+}
+
+def Ggml_SqrOp : Ggml_ElementwiseFunctionOp<"sqr", "SQR",
+                                            "The square of every element">;
+def Ggml_SqrtOp : Ggml_ElementwiseFunctionOp<"sqrt", "SQRT",
+                                             "The square root of every element">;
+def Ggml_LogOp : Ggml_ElementwiseFunctionOp<"log", "LOG",
+                                            "The natural logarithm of every element">;
+
+def Ggml_Pool1dOp : Ggml_Op<"pool_1d", [Pure]> {
+  let summary = "A reduction of windows along GGML dimension zero";
+  let description = [{
+    GGML's POOL_1D (`ggml_pool_1d`): windows of `kernel` elements, `stride`
+    apart, of dimension zero padded by `padding` on both sides, each reduced
+    to its maximum or its average; the other dimensions are carried through.
+    The result's dimension zero is GGML's `(extent + 2 * padding - kernel) /
+    stride + 1`.
+  }];
+  let arguments = (ins
+    AnyRankedTensor:$input,
+    Ggml_PoolKindAttr:$pool_kind,
+    I64Attr:$kernel,
+    I64Attr:$stride,
+    I64Attr:$padding
+  );
+  let results = (outs AnyRankedTensor:$result);
+
+  let ggmlOperation = "POOL_1D";
+  let ggmlParameters = "Pool1dParameters";
+  let ggmlSources = [
+    FromI32Enum<"pool_kind", 0, "pool_kind_name", "poolKind">,
+    FromI32<"kernel", 1>,
+    FromI32<"stride", 2>,
+    FromI32<"padding", 3>
+  ];
+}
+
 def Ggml_RepeatOp : Ggml_Op<"repeat", [Pure]> {
   let summary = "The input tiled to the result's extents";
   let description = [{
@@ -570,6 +616,33 @@ def Ggml_SsmConvOp : Ggml_Op<"ssm_conv", [Pure]> {
   let results = (outs AnyRankedTensor:$result);
 
   let ggmlOperation = "SSM_CONV";
+}
+
+def Ggml_SsmScanOp : Ggml_Op<"ssm_scan", [Pure]> {
+  let summary = "A selective state-space scan (Mamba)";
+  let description = [{
+    GGML's SSM_SCAN (`ggml_ssm_scan`): each sequence continues the state row
+    `ids` names; one row of the per-token outputs, then
+    `state_snapshot_count` snapshots of each sequence's state. `a` is one
+    decay a head (Mamba-2) or one a state channel and head (Mamba-1).
+  }];
+  let arguments = (ins
+    AnyRankedTensor:$state,
+    AnyRankedTensor:$x,
+    AnyRankedTensor:$dt,
+    AnyRankedTensor:$a,
+    AnyRankedTensor:$b,
+    AnyRankedTensor:$c,
+    AnyRankedTensor:$ids,
+    I64Attr:$state_snapshot_count
+  );
+  let results = (outs AnyRankedTensor:$result);
+
+  let ggmlOperation = "SSM_SCAN";
+  let ggmlParameters = "SsmScanParameters";
+  let ggmlSources = [
+    FromI32<"state_snapshot_count", 0, "stateSnapshotCount">
+  ];
 }
 
 def Ggml_GatedDeltaNetOp : Ggml_Op<"gated_delta_net", [Pure]> {
@@ -704,64 +777,6 @@ def Ggml_GluOp : Ggml_Op<"glu", [Pure]> {
   ];
 }
 
-def Ggml_LightningIndexerOp : Ggml_Op<"lightning_indexer", [Pure]> {
-  let summary = "Sparse attention's indexer scores";
-  let description = [{
-    GGML's LIGHTNING_INDEXER (`ggml_lightning_indexer`): the score of key
-    `j` for token `t` is the sum over the indexer's heads `h` of the rectified
-    dot product of `q` [d, heads, tokens, streams] and `k` [d, 1, keys,
-    streams], weighted by `weights` [heads, tokens, 1, streams], plus the F16
-    `mask` [keys, tokens, 1, streams'] - to [keys, tokens, 1, streams].
-  }];
-  let arguments = (ins
-    AnyRankedTensor:$q,
-    AnyRankedTensor:$k,
-    AnyRankedTensor:$weights,
-    AnyRankedTensor:$mask
-  );
-  let results = (outs AnyRankedTensor:$result);
-
-  // What GGML asserts of its operands, said where the two were captured
-  // equal.
-  let extraClassDeclaration = [{
-    void constrainOperands(::mlir::ggml::ShapeConstraints &constraints);
-  }];
-
-  let ggmlOperation = "LIGHTNING_INDEXER";
-}
-
-def Ggml_TopKMaskOp : Ggml_Op<"top_k_mask", [Pure, AttrSizedOperandSegments]> {
-  let summary = "An attention mask that keeps only the picked cells";
-  let description = [{
-    GGML's TOP_K_MASK (`ggml_top_k_mask`): each row [cells] of the result is
-    minus infinity but at the cells it keeps, which hold `mask`'s value
-    (broadcast to the rows): the members of the picks `top_k` [picks, rows]
-    names - each pick a cell, or, with `blocks` [members, picks], a block of
-    cells - whose `score` [picks, rows] is above minus infinity, and the
-    `extra` [cells, rows] cells. A cell outside the row is kept nowhere.
-  }];
-  let arguments = (ins
-    AnyRankedTensor:$mask,
-    AnyRankedTensor:$top_k,
-    Optional<AnyRankedTensor>:$score,
-    Optional<AnyRankedTensor>:$blocks,
-    Optional<AnyRankedTensor>:$extra
-  );
-  let results = (outs AnyRankedTensor:$result);
-  let assemblyFormat = [{
-    $mask `,` $top_k (`score` $score^)? (`blocks` $blocks^)?
-    (`extra` $extra^)? attr-dict `:` functional-type(operands, results)
-  }];
-
-  // What GGML asserts of its operands, said where the two were captured
-  // equal.
-  let extraClassDeclaration = [{
-    void constrainOperands(::mlir::ggml::ShapeConstraints &constraints);
-  }];
-
-  let ggmlOperation = "TOP_K_MASK";
-}
-
 def Ggml_Dsv4HcPreOp : Ggml_Op<"dsv4_hc_pre", [Pure]> {
   let summary = "Hyper-connections' streams reduced to one";
   let description = [{
@@ -819,6 +834,64 @@ def Ggml_Dsv4HcPostOp : Ggml_Op<"dsv4_hc_post", [Pure]> {
   }];
 
   let ggmlOperation = "DSV4_HC_POST";
+}
+
+def Ggml_LightningIndexerOp : Ggml_Op<"lightning_indexer", [Pure]> {
+  let summary = "Sparse attention's indexer scores";
+  let description = [{
+    GGML's LIGHTNING_INDEXER (`ggml_lightning_indexer`): the score of key
+    `j` for token `t` is the sum over the indexer's heads `h` of the rectified
+    dot product of `q` [d, heads, tokens, streams] and `k` [d, 1, keys,
+    streams], weighted by `weights` [heads, tokens, 1, streams], plus the F16
+    `mask` [keys, tokens, 1, streams'] - to [keys, tokens, 1, streams].
+  }];
+  let arguments = (ins
+    AnyRankedTensor:$q,
+    AnyRankedTensor:$k,
+    AnyRankedTensor:$weights,
+    AnyRankedTensor:$mask
+  );
+  let results = (outs AnyRankedTensor:$result);
+
+  // What GGML asserts of its operands, said where the two were captured
+  // equal.
+  let extraClassDeclaration = [{
+    void constrainOperands(::mlir::ggml::ShapeConstraints &constraints);
+  }];
+
+  let ggmlOperation = "LIGHTNING_INDEXER";
+}
+
+def Ggml_TopKMaskOp : Ggml_Op<"top_k_mask", [Pure, AttrSizedOperandSegments]> {
+  let summary = "An attention mask that keeps only the picked cells";
+  let description = [{
+    GGML's TOP_K_MASK (`ggml_top_k_mask`): each row [cells] of the result is
+    minus infinity but at the cells it keeps, which hold `mask`'s value
+    (broadcast to the rows): the members of the picks `top_k` [picks, rows]
+    names - each pick a cell, or, with `blocks` [members, picks], a block of
+    cells - whose `score` [picks, rows] is above minus infinity, and the
+    `extra` [cells, rows] cells. A cell outside the row is kept nowhere.
+  }];
+  let arguments = (ins
+    AnyRankedTensor:$mask,
+    AnyRankedTensor:$top_k,
+    Optional<AnyRankedTensor>:$score,
+    Optional<AnyRankedTensor>:$blocks,
+    Optional<AnyRankedTensor>:$extra
+  );
+  let results = (outs AnyRankedTensor:$result);
+  let assemblyFormat = [{
+    $mask `,` $top_k (`score` $score^)? (`blocks` $blocks^)?
+    (`extra` $extra^)? attr-dict `:` functional-type(operands, results)
+  }];
+
+  // What GGML asserts of its operands, said where the two were captured
+  // equal.
+  let extraClassDeclaration = [{
+    void constrainOperands(::mlir::ggml::ShapeConstraints &constraints);
+  }];
+
+  let ggmlOperation = "TOP_K_MASK";
 }
 
 #endif // HIP_DIALECT_GGML_IR_GGMLOPS_TD
