@@ -18,6 +18,7 @@
 //===----------------------------------------------------------------------===//
 
 #include "hip/Frontend/Ggml/SplitCompiler.h"
+#include "hip/ggml_q40_runtime_abi.h"
 
 #include "hip/Dialect/Ggml/IR/GgmlDialect.h"
 #include "hip/Dialect/Ggml/IR/GgmlLayout.h"
@@ -516,7 +517,7 @@ std::unique_ptr<SplitCapture> captureSplit(const SplitNodes &split,
 }
 
 void compileSplit(const SplitCapture &captured,
-                  const std::string &directoryName) {
+                  const std::string &directoryName, bool q40MatmulNbits) {
   const fs::path directory(directoryName);
   fs::create_directories(directory);
 
@@ -545,6 +546,9 @@ void compileSplit(const SplitCapture &captured,
           &context);
   if (!module)
     fail("cannot parse the emitted module");
+  if (q40MatmulNbits)
+    (*module)->setAttr(HIP_GGML_Q40_MATMUL_NBITS_ATTR,
+                       mlir::UnitAttr::get(&context));
   mlir::PassManager manager(&context);
   manager.addPass(mlir::ggml::createGgmlSymbolizeShapesPass());
   if (mlir::failed(manager.run(*module)))

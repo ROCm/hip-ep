@@ -472,6 +472,86 @@ static void compactChecks() {
   CHECK(!empty.loaded, "invalid wire buffer accepted");
 }
 
+static bool acceptB8Gemv(void *, const mna::GemvAnswer &) { return true; }
+
+static void b8ScopeChecks() {
+  fbs::MatmulNbitsAutotuneLutT doc;
+  doc.schema_version = 5;
+  doc.gpu_arch = "gfx1151";
+  doc.kernel_abi = "matmul_nbits-v1";
+  doc.configs.emplace_back(fbs::MatmulNbitsConfigKind::Wmma, 4, 4, 2, 2, 2, 16,
+                           1, 0, 0);
+  doc.configs.emplace_back(fbs::MatmulNbitsConfigKind::Gemv, 0, 0, 0, 0, 0, 0,
+                           0, 64, 4);
+  doc.points.emplace_back(
+      fbs::MatmulNbitsPhase::Prefill, fbs::MatmulNbitsBits::B4,
+      fbs::MatmulNbitsGroupSize::G32, fbs::MatmulNbitsZeroPoint::Symmetric,
+      fbs::MatmulNbitsRowStride::Arrival, 0, 64, 512, 2560);
+  doc.m_intervals.emplace_back(
+      fbs::MatmulNbitsPhase::Prefill, fbs::MatmulNbitsBits::B8,
+      fbs::MatmulNbitsGroupSize::G32, fbs::MatmulNbitsZeroPoint::Symmetric,
+      fbs::MatmulNbitsRowStride::Arrival, 0, 16, 17, 8192, 260);
+  doc.m_intervals.emplace_back(
+      fbs::MatmulNbitsPhase::Decode, fbs::MatmulNbitsBits::B8,
+      fbs::MatmulNbitsGroupSize::G32, fbs::MatmulNbitsZeroPoint::Symmetric,
+      fbs::MatmulNbitsRowStride::Any, 1, 0, 1, 8192, 260);
+  loadFixture(doc);
+  mna::Request q;
+  q.bits = 8;
+  q.m = 17;
+  q.n = 260;
+  q.k = 8192;
+  q.group_size = 32;
+  CHECK(mna::resolve(q, acceptAll, acceptB8Gemv, nullptr).source ==
+            mna::Source::Interval,
+        "B8 prefill must resolve its measured literal shape");
+  for (int axis = 0; axis < 7; ++axis) {
+    auto other = q;
+    switch (axis) {
+    case 0:
+      ++other.m;
+      break;
+    case 1:
+      ++other.n;
+      break;
+    case 2:
+      other.k += 32;
+      break;
+    case 3:
+      other.group_size = 64;
+      break;
+    case 4:
+      other.has_zp = true;
+      break;
+    case 5:
+      other.b_row_bytes = 8192 + 128;
+      break;
+    case 6:
+      other.phase = mna::Phase::DecodeDp4a;
+      break;
+    }
+    CHECK(mna::resolve(other, acceptAll, acceptB8Gemv, nullptr).source ==
+              mna::Source::None,
+          "model-scoped B8 entry must not extrapolate along axis %d", axis);
+  }
+  q.phase = mna::Phase::Decode;
+  q.m = 1;
+  const auto decode = mna::resolve(q, nullptr, acceptB8Gemv, nullptr);
+  CHECK(decode.source == mna::Source::Interval && decode.gemv.threads == 64 &&
+            decode.gemv.tile_n == 4,
+        "B8 decode must use its own measured GEMV geometry");
+  q.bits = 4;
+  q.phase = mna::Phase::Prefill;
+  q.m = 64;
+  q.n = 512;
+  q.k = 2560;
+  CHECK(mna::resolve(q, acceptAll, nullptr, nullptr).source ==
+            mna::Source::Exact,
+        "B8 intervals must preserve the existing B4 lookup");
+  CHECK(mna::stats().invalid_intervals == 0,
+        "B8 prefill and decode keys must remain independent");
+}
+
 int main() {
   const auto *lut = fbs::GetMatmulNbitsAutotuneLut(kMatmulNbitsLutBlobs[0]);
   std::map<int, int> ext_variant; // configs index -> variant
@@ -600,6 +680,8 @@ int main() {
   std::printf("interval/compatibility checks: %d failure(s)\n", failures);
   u2Checks();
   std::printf("B2 lookup/isolation checks: %d failure(s)\n", failures);
+  b8ScopeChecks();
+  std::printf("B8 model-scope checks: %d failure(s)\n", failures);
   compactChecks();
   std::printf("v6 storage/equivalence checks: %d failure(s)\n", failures);
   return failures ? 1 : 0;

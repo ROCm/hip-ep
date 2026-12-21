@@ -4439,6 +4439,14 @@ static int getOrTuneGemvConfigI8(
     if (it != gemv_i8_cache.end())
         return it->second;
 
+    const int lut = batch == 1 ? matmulNbitsLutGemvConfig(
+        matmul_lut::Phase::Decode, static_cast<int>(M), static_cast<int>(N),
+        static_cast<int>(K), static_cast<int>(bs), has_zp, /*bits=*/8) : -1;
+    if (lut >= 0) {
+        gemv_i8_cache[key] = lut;
+        return lut;
+    }
+
     int best = tuneGemvConfigI8(stream, A, B, sc, zp, bi, out,
                                  M, N, K, batch, bs);
     gemv_i8_cache[key] = best;
@@ -8189,6 +8197,51 @@ static void launchWmmaConfigI8(
 #undef WMMA_I8_LAUNCH
 }
 
+// B8 uses its own live catalog: its warp tile is 2x2 and BK is BM/4.
+// Reject a geometry from another width rather than interpreting a pool index
+// as a kWmmaI8Configs index. Missing or online-mode tables retain the tuner.
+static int wmmaI8ConfigFromGeometry(const matmul_lut::WmmaAnswer& g,
+                                   const MatmulNbitsWmmaLutCtx& ctx) {
+    if (ctx.m < kBlockDim || ctx.n <= 0 || ctx.k % 32 != 0 ||
+        ctx.gs < 32 || ctx.gs % 32 != 0 || g.wt_m != 2 || g.wt_n != 2 ||
+        !g.fused || g.ext || g.variant != 0)
+        return -1;
+    for (int cid = 0; cid < kNumWmmaI8Configs; ++cid) {
+        const auto& c = kWmmaI8Configs[cid];
+        if (c.bm == g.bm && c.bn == g.bn && c.swizzle_n == g.swizzle_n &&
+            g.bk == c.bm / 4 && c.bn <= int64_t(ctx.n) * 2)
+            return cid;
+    }
+    return -1;
+}
+
+static bool matmulNbitsWmmaI8Validator(void* ctx,
+                                      const matmul_lut::WmmaAnswer& g) {
+    return wmmaI8ConfigFromGeometry(
+        g, *static_cast<MatmulNbitsWmmaLutCtx*>(ctx)) >= 0;
+}
+
+static int matmulNbitsLutWmmaConfigI8(int M, int N, int K, int gs,
+                                    bool has_zp) {
+    if (!matmulNbitsLutLookupEnabled()) return -1;
+    matmul_lut::Request req;
+    req.phase = matmul_lut::Phase::Prefill;
+    req.bits = 8;
+    req.m = M; req.n = N; req.k = K;
+    req.group_size = gs; req.has_zp = has_zp;
+    MatmulNbitsWmmaLutCtx ctx{M, N, K, gs, 0};
+    const auto result = matmul_lut::resolve(
+        req, matmulNbitsWmmaI8Validator, nullptr, &ctx);
+    if (result.source == matmul_lut::Source::None) return -1;
+    const int cid = wmmaI8ConfigFromGeometry(result.wmma, ctx);
+    if (cid >= 0)
+        MATMUL_NBITS_AUTOTUNE_LOG(
+            "[custom_kernels] LUT hit (src=%d d=%.3f) B8 M=%d N=%d K=%d "
+            "gs=%d -> config[%d]\n",
+            static_cast<int>(result.source), result.distance, M, N, K, gs, cid);
+    return cid;
+}
+
 static int tuneWmmaConfigI8(
     hipStream_t stream,
     int M, int N, int K,
@@ -8289,6 +8342,12 @@ static int getOrTuneWmmaConfigI8(
     auto it = wmma_i8_cache.find(key);
     if (it != wmma_i8_cache.end())
         return it->second;
+
+    const int lut = matmulNbitsLutWmmaConfigI8(M, N, K, gs, has_zp);
+    if (lut >= 0) {
+        wmma_i8_cache[key] = lut;
+        return lut;
+    }
 
     int best = tuneWmmaConfigI8(stream, M, N, K, A, lda, B,
                                  scales, zeros, gs, ngk, C, ldc, has_zp);

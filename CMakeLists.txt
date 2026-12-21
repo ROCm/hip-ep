@@ -163,6 +163,14 @@ option(ENABLE_ROCMLIRTRITON "Build rocmlirTriton (rocMLIR/Triton) in-tree, reusi
 # TheRock, morphizen, ONNX Runtime, protobuf).
 include(${CMAKE_CURRENT_SOURCE_DIR}/cmake/deps.cmake)
 
+# Native HIP compilation rules are directory scoped. GGML's separated static
+# kernels live outside lib/Runtime/Kernels, so initialize the language in their
+# common parent before those sibling directories create HIP source targets.
+if(HIPDNN_EP_BUILD_GGML AND NOT BUILD_MOCK_RUNTIME AND NOT WIN32)
+  include(${CMAKE_CURRENT_SOURCE_DIR}/lib/Runtime/Kernels/cmake/hip_utils.cmake)
+endif()
+
+
 # After the dependencies, so toggling the ggml path rebuilds none of them.
 if(HIPDNN_EP_BUILD_GGML)
   add_compile_definitions(HIPDNN_EP_BUILD_GGML)

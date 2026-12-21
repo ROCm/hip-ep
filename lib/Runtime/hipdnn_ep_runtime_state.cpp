@@ -585,6 +585,7 @@ static int initialize_state_handles(RuntimeState **out_state) {
   state->paged_attention_info_device = nullptr;
   state->gqa_fp32_adapter_scratch = nullptr;
   state->gqa_fp32_adapter_scratch_size = 0;
+  state->ggml_q40_runner = {};
   state->dense_half_scratch = nullptr;
   state->dense_half_scratch_size = 0;
   state->kv_seqlens = nullptr;
@@ -1499,6 +1500,18 @@ int hipdnn_ep_disk_constant_gather_rows(RuntimeState *state,
     fprintf(stderr, "disk-resident gather: row upload failed\n");
     return -1;
   }
+  return 0;
+}
+
+extern "C"
+#ifdef _WIN32
+    __declspec(dllexport)
+#endif
+        int hipdnn_ep_set_ggml_q40_runner(
+            RuntimeState *state, const hipdnn_ggml_q40_runner *runner) {
+  if (!state)
+    return -1;
+  state->ggml_q40_runner = runner ? *runner : hipdnn_ggml_q40_runner{};
   return 0;
 }
 

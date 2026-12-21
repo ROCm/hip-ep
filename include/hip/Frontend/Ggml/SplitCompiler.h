@@ -63,7 +63,8 @@ std::unique_ptr<SplitCapture> captureSplit(const SplitNodes &split,
                                            const SymbolSpec *symbols);
 
 /// Throws when it cannot be compiled.
-void compileSplit(const SplitCapture &capture, const std::string &directory);
+void compileSplit(const SplitCapture &capture, const std::string &directory,
+                  bool q40MatmulNbits = false);
 
 } // namespace hip::ggml::capture
 
