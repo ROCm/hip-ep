@@ -1,0 +1,42 @@
+// Copyright (C) 2026 Advanced Micro Devices, Inc. All rights reserved.
+// Licensed under the MIT License.
+
+// Only ordinary F32-buffer projections may consult this arithmetic profile.
+// Fused projections call the default command directly. Its inputs and ABI stay independent.
+command.decl @packed_matmul_f32_default(%format: index, %n: index, %k: index,
+    %block_elements: index, %block_bytes: index, %packed_size: index,
+    %table_size: index, %m: index, %input_bytes: index) launch(
+    %parameters: buffer, %a: buffer, %b_root: buffer, %y: buffer)
+template.decl @hip.packed.f32.choice(%format: index, %n: index, %k: index, %m: index) -> (index)
+func.decl pure @hip_matmul_f32_row_tiles_over_square32(%format: index, %n: index, %k: index,
+    %block_elements: index, %block_bytes: index) -> (index)
+command.decl @packed_matmul_f32_measured(%format: index, %n: index, %k: index,
+    %block_elements: index, %block_bytes: index, %packed_size: index, %table_size: index,
+    %m: index, %choice: index) launch(%parameters: buffer, %a: buffer, %b_root: buffer, %y: buffer)
+
+command.def public @packed_matmul_f32(%format: index, %n: index, %k: index,
+    %block_elements: index, %block_bytes: index, %packed_size: index,
+    %table_size: index, %m: index, %input_bytes: index) launch(
+    %parameters: buffer, %a: buffer, %b_root: buffer, %y: buffer) {
+  %zero = index.constant 0 : index
+  // Preserve the caller's storage. An exact, legal LUT choice consumes the
+  // live rows once; a miss retains the ordinary route.
+  %measured = template.apply<@hip.packed.f32.choice>(%format, %n, %k, %m) : (index, index, index, index) -> (index)
+  %f32_bytes = index.constant 4 : index
+  %f32_storage = index.cmp eq, %input_bytes, %f32_bytes : index
+  %table_choice = scf.select %f32_storage, %measured, %zero : index
+  // The table is measured with one decoder for every format. A target rule
+  // may return a square32 choice to the built-in schedule up to a row count,
+  // for decoders whose built-in schedule there is faster (0: never).
+  %square32 = index.constant 3 : index
+  %square32_choice = index.cmp eq, %table_choice, %square32 : index
+  %row_limit = func.call pure @hip_matmul_f32_row_tiles_over_square32(%format, %n, %k, %block_elements, %block_bytes) : (index, index, index, index, index) -> (index)
+  %within_limit = index.cmp ule, %m, %row_limit : index
+  %yield_choice = scalar.andi %square32_choice, %within_limit : i1
+  %choice = scf.select %yield_choice, %zero, %table_choice : index
+  %miss = index.cmp eq, %choice, %zero : index
+  %ordinary_m = scf.select %miss, %m, %zero : index
+  command.launch @packed_matmul_f32_measured[%format, %n, %k, %block_elements, %block_bytes, %packed_size, %table_size, %m, %choice](%parameters, %a, %b_root, %y) : [index, index, index, index, index, index, index, index, index](buffer, buffer, buffer, buffer)
+  command.launch @packed_matmul_f32_default[%format, %n, %k, %block_elements, %block_bytes, %packed_size, %table_size, %ordinary_m, %input_bytes](%parameters, %a, %b_root, %y) : [index, index, index, index, index, index, index, index, index](buffer, buffer, buffer, buffer)
+  command.return
+}

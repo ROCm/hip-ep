@@ -1,0 +1,85 @@
+// Copyright (C) 2026 Advanced Micro Devices, Inc. All rights reserved.
+// Licensed under the MIT License.
+
+// F16-storage prefill schedules: N128 with M128/M256, or M128 with N256.
+// The target schedule supplies static tile M and K32 or K64 staging.
+// Each wave owns M64 x N32: four M16 and two N16 fragments.
+// HIP owns A, packed B and Y; the staging arena is workgroup-local.
+// K must be divisible by the selected stage width. The command program
+// selects measured Q1/Q4 projections and fixes all tile dimensions.
+// wmma_wide owns the shared computation and guarded publication. The N128
+// entries use 2*tile_m threads; the N256 entry fixes 512 threads and K64 stages.
+target.decl @hip_packed_f16_matrix
+
+func.decl @hip_wmma_wide_tile(%half_storage: i1, %half_output: i1, %format: index,
+    %n: index, %k_arg: index, %block_elements: index, %block_bytes: index,
+    %packed_size: index, %table_size: index, %stage_width_arg: index,
+    %tile_m_arg: index, %tile_n_arg: index, %m: index, %a: buffer,
+    %b: view<[%packed_size]xi8>, %tables: view<[%table_size]xi8>, %y: buffer)
+
+// Eight or sixteen waves cover the tile. Each wave owns two N16 fragments
+// and four M16 fragments. Each operand fragment feeds several accumulators.
+// K ordering and F16 operands are unchanged.
+func.decl pure @hip_f16_prefill_tile_grid(%m: index, %n: index, %tile_m: index, %tile_n: index) -> (index, index, index)
+
+// Each entry fixes its tile M, so its workgroup size (2 * tile_m threads) is a
+// compile-time constant: kernels compile against an open workload, and the
+// wave mapping needs a static workgroup size. The command selects the entry
+// and passes the same tile M as a launch argument.
+kernel.def target(@hip_packed_f16_matrix) @packed_matmul_wmma_f16_wide(%m: index, %n: index) {
+  %one = index.constant 1 : index
+  %tile_m = index.constant 128 : index
+  %tile_n = index.constant 128 : index
+  %gx, %gy, %threads = func.call pure @hip_f16_prefill_tile_grid(%m, %n, %tile_m, %tile_n) : (index, index, index, index) -> (index, index, index)
+  kernel.launch.config workgroups(%gx, %gy, %one) workgroup_size(%threads, %one, %one) : index
+} launch(%format: index, %n: index, %k_arg: index,
+    %block_elements: index, %block_bytes: index, %packed_size: index,
+    %table_size: index, %stage_width_arg: index, %tile_m_arg: index, %m: index, %a: buffer, %b: view<[%packed_size]xi8>,
+    %tables: view<[%table_size]xi8>, %y: buffer) {
+  %tile_n_arg = index.constant 128 : index
+  %half_storage = scalar.constant true : i1
+  func.call @hip_wmma_wide_tile(%half_storage, %half_storage, %format, %n, %k_arg, %block_elements, %block_bytes, %packed_size, %table_size, %stage_width_arg, %tile_m_arg, %tile_n_arg, %m, %a, %b, %tables, %y) : (i1, i1, index, index, index, index, index, index, index, index, index, index, index, buffer, view<[%packed_size]xi8>, view<[%table_size]xi8>, buffer)
+  kernel.return
+}
+
+kernel.def target(@hip_packed_f16_matrix) @packed_matmul_wmma_f16_wide_m256(%m: index, %n: index) {
+  %one = index.constant 1 : index
+  %tile_m = index.constant 256 : index
+  %tile_n = index.constant 128 : index
+  %gx, %gy, %threads = func.call pure @hip_f16_prefill_tile_grid(%m, %n, %tile_m, %tile_n) : (index, index, index, index) -> (index, index, index)
+  kernel.launch.config workgroups(%gx, %gy, %one) workgroup_size(%threads, %one, %one) : index
+} launch(%format: index, %n: index, %k_arg: index,
+    %block_elements: index, %block_bytes: index, %packed_size: index,
+    %table_size: index, %stage_width_arg: index, %tile_m_arg: index, %m: index, %a: buffer, %b: view<[%packed_size]xi8>,
+    %tables: view<[%table_size]xi8>, %y: buffer) {
+  %tile_n_arg = index.constant 128 : index
+  %half_storage = scalar.constant true : i1
+  func.call @hip_wmma_wide_tile(%half_storage, %half_storage, %format, %n, %k_arg, %block_elements, %block_bytes, %packed_size, %table_size, %stage_width_arg, %tile_m_arg, %tile_n_arg, %m, %a, %b, %tables, %y) : (i1, i1, index, index, index, index, index, index, index, index, index, index, index, buffer, view<[%packed_size]xi8>, view<[%table_size]xi8>, buffer)
+  kernel.return
+}
+
+// The short-prefill entry shares the same arithmetic and storage body.
+// Its 16 waves cover twice as many columns without adding unused M rows.
+kernel.def target(@hip_packed_f16_matrix) @packed_matmul_wmma_f16_128x256(%m: index, %n: index) {
+  %one = index.constant 1 : index
+  %tile_n = index.constant 256 : index
+  %tile_m = index.constant 128 : index
+  %round_n = index.constant 255 : index
+  %round_m = index.constant 127 : index
+  %threads = index.constant 512 : index
+  %rounded_m = index.add %m, %round_m : index
+  %rounded_n = index.add %n, %round_n : index
+  %gx = index.div %rounded_n, %tile_n : index
+  %gy = index.div %rounded_m, %tile_m : index
+  kernel.launch.config workgroups(%gx, %gy, %one) workgroup_size(%threads, %one, %one) : index
+} launch(%format: index, %n: index, %k_arg: index,
+    %block_elements: index, %block_bytes: index, %packed_size: index,
+    %table_size: index, %m: index, %a: buffer, %b: view<[%packed_size]xi8>,
+    %tables: view<[%table_size]xi8>, %y: buffer) {
+  %stage_width_arg = index.constant 64 : index
+  %tile_m_arg = index.constant 128 : index
+  %tile_n_arg = index.constant 256 : index
+  %half_storage = scalar.constant true : i1
+  func.call @hip_wmma_wide_tile(%half_storage, %half_storage, %format, %n, %k_arg, %block_elements, %block_bytes, %packed_size, %table_size, %stage_width_arg, %tile_m_arg, %tile_n_arg, %m, %a, %b, %tables, %y) : (i1, i1, index, index, index, index, index, index, index, index, index, index, index, buffer, view<[%packed_size]xi8>, view<[%table_size]xi8>, buffer)
+  kernel.return
+}

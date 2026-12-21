@@ -142,6 +142,24 @@ const std::set<std::string> &supportedOps() {
         "DSV4_HC_POST",
         // Logits padded by a row (llama.cpp's backend sampling).
         "PAD",
+        // Recurrent layers (Qwen3.5's gated delta rule) and their states.
+        "UNARY",
+        "CONT",
+        "REPEAT",
+        "CPY",
+        "FILL",
+        "CONCAT",
+        "SSM_CONV",
+        "GATED_DELTA_NET",
+        // A recurrent state's snapshot slots, in order (speculative decoding).
+        "ARANGE",
+        // Elementwise functions GGML spells as operations of their own, and
+        // the pooling of whole rows (attention temperature tuning, a Mamba
+        // block's squared ReLU).
+        "SQR",
+        "SQRT",
+        "LOG",
+        "POOL_1D",
     };
     const char *filter = std::getenv("HIPEP_BACKEND_OPS");
     if (filter == nullptr || *filter == 0)
@@ -178,8 +196,10 @@ bool supports(const hipep_backend_split_desc &desc,
   if (supportedOps().count(op) == 0)
     return false;
   // A write into storage the op does not own is a state the split carries:
-  // only a cache's rows (SET_ROWS into a view of it).
-  if (node.view_src >= 0 && !isView(op) && op != "SET_ROWS")
+  // a cache's rows (SET_ROWS into a view of it), a recurrent state copied
+  // into it or zeroed.
+  if (node.view_src >= 0 && !isView(op) && op != "SET_ROWS" && op != "CPY" &&
+      op != "FILL")
     return false;
   if (!isDenseType(node.type))
     return false;
@@ -197,7 +217,7 @@ bool supports(const hipep_backend_split_desc &desc,
     const hipep_backend_tensor_desc &indices =
         tensorAt(desc, static_cast<size_t>(node.src[1]));
     const std::string tableType = hip::ggml::typeName(table.type).value_or("");
-    if (tableType != "f32" &&
+    if (!isKQuantType(table.type) && tableType != "f32" &&
         ((tableType != "i32" && tableType != "f16") || table.ne[2] != 1 ||
          table.ne[3] != 1 || indices.ne[1] != 1 || indices.ne[2] != 1 ||
          indices.ne[3] != 1))
@@ -247,6 +267,63 @@ bool supports(const hipep_backend_split_desc &desc,
       }
     }
   }
+  // F32 only, as the lowerings take them (FILL F16 too: an attention mask).
+  const std::string nodeType = hip::ggml::typeName(node.type).value_or("");
+  if ((op == "UNARY" || op == "SQR" || op == "SQRT" || op == "LOG" ||
+       op == "POOL_1D") &&
+      nodeType != "f32")
+    return false;
+  if (op == "FILL" && nodeType != "f32" && nodeType != "f16")
+    return false;
+  // The functions hip-ep has: GGML_UNARY_OP_ABS, SGN, NEG, TANH, RELU,
+  // SIGMOID, GELU, SILU, EXP, SOFTPLUS, GELU_ERF, FLOOR and CEIL.
+  if (op == "UNARY") {
+    static const std::set<int32_t> kinds = {0,  1,  2,  4,  6,  7, 8,
+                                            10, 13, 15, 16, 18, 19};
+    if (kinds.count(node.op_params[0]) == 0)
+      return false;
+  }
+  // Unpadded windows that tile dimension zero (GGML_OP_POOL_MAX or _AVG,
+  // kernel, stride, padding).
+  if (op == "POOL_1D" && node.src[0] >= 0) {
+    const int32_t kernel = node.op_params[1];
+    if (kernel <= 0 || node.op_params[2] != kernel || node.op_params[3] != 0 ||
+        tensorAt(desc, static_cast<size_t>(node.src[0])).ne[0] % kernel != 0)
+      return false;
+  }
+  // F32 and F16 copies between them, and F32 to I32 and back (ggml_cast).
+  if (op == "CPY" && node.src[0] >= 0) {
+    const std::string from =
+        hip::ggml::typeName(
+            tensorAt(desc, static_cast<size_t>(node.src[0])).type)
+            .value_or("");
+    const std::string to = hip::ggml::typeName(node.type).value_or("");
+    if (!(from == to || (from == "f32" && (to == "f16" || to == "i32")) ||
+          (to == "f32" && (from == "f16" || from == "i32"))))
+      return false;
+  }
+  // A packed table's rows: one table, read where it was loaded, and a vector
+  // of indices.
+  if (op == "GET_ROWS" && node.src[0] >= 0 && node.src[1] >= 0) {
+    const hipep_backend_tensor_desc &table =
+        tensorAt(desc, static_cast<size_t>(node.src[0]));
+    const hipep_backend_tensor_desc &indices =
+        tensorAt(desc, static_cast<size_t>(node.src[1]));
+    if (isKQuantType(table.type) &&
+        (std::string(table.op ? table.op : "") != "NONE" ||
+         table.view_src >= 0 || table.ne[2] != 1 || table.ne[3] != 1 ||
+         indices.ne[1] != 1 || indices.ne[2] != 1 || indices.ne[3] != 1))
+      return false;
+  }
+  // A gate per value head, not per channel (KDA), and the kernel's widths.
+  if (op == "GATED_DELTA_NET" && node.src[3] >= 0 && node.src[2] >= 0) {
+    const hipep_backend_tensor_desc &value =
+        tensorAt(desc, static_cast<size_t>(node.src[2]));
+    if (tensorAt(desc, static_cast<size_t>(node.src[3])).ne[0] != 1 ||
+        (value.ne[0] != 32 && value.ne[0] != 64 && value.ne[0] != 128 &&
+         value.ne[0] != 256))
+      return false;
+  }
   for (int i = 0; i < 10; ++i) {
     const int32_t s = node.src[i];
     if (s < 0 || static_cast<size_t>(s) >= desc.n_tensors)
@@ -263,11 +340,16 @@ bool supports(const hipep_backend_split_desc &desc,
         return false;
       continue;
     }
-    // A packed weight MUL_MAT multiplies by: the kernels read its blocks
-    // where llama.cpp loaded them.
-    if (!isDenseType(type) &&
+    // A bf16 weight (a multi-token prediction layer's gates) is widened.
+    const bool bf16Weight = i == 0 && op == "MUL_MAT" &&
+                            hip::ggml::typeName(type).value_or("") == "bf16";
+    // A packed weight MUL_MAT multiplies by, and a packed table's rows
+    // (GET_ROWS) are decoded from: the kernels read its blocks where
+    // llama.cpp loaded them.
+    if (!isDenseType(type) && !bf16Weight &&
         !(i == 0 && op == "MUL_MAT" &&
-          isMultiplicableWeightType(type, packedEncodings)))
+          isMultiplicableWeightType(type, packedEncodings)) &&
+        !(i == 0 && op == "GET_ROWS" && isKQuantType(type)))
       return false;
   }
   return true;

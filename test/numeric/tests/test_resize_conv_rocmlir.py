@@ -240,3 +240,213 @@ def test_nearest_upsample_in_epilogue_rocmlir(
         _assert_resize_absorbed(Path(dump_dir))
     assert np.isfinite(actual[0]).all()
     compare_outputs(actual, expected, atol=2e-2, rtol=2e-2)
+
+
+_NP_DTYPE = {TensorProto.FLOAT16: np.float16, TensorProto.FLOAT: np.float32}
+
+
+def _make_resize_view_conv_model(
+    in_shape: list[int],
+    spatial_scale: int,
+    nearest_mode: str,
+    crop_axis: int,
+    crop_step: int,
+    transpose: bool,
+    elem_type: int,
+    seed: int,
+):
+    """Resize(nearest) -> Slice(crop_axis) [-> Transpose] -> Conv.
+
+    crop_axis is 2 (rows) or 3 (columns). The slice starts at 1 and stops one
+    element short of the end of the upsampled axis, an odd-offset crop of the
+    repeated pixels. crop_step > 1 makes it a strided slice, which is not an
+    input view.
+    """
+    rng = np.random.default_rng(seed)
+    n, c, h, w = in_shape
+    up = [n, c, h * spatial_scale, w * spatial_scale]
+    starts = [0, 0, 0, 0]
+    ends = list(up)
+    steps = [1, 1, 1, 1]
+    starts[crop_axis] = 1
+    ends[crop_axis] = up[crop_axis] - 1
+    steps[crop_axis] = crop_step
+    cropped = list(up)
+    cropped[crop_axis] = len(range(starts[crop_axis], ends[crop_axis], crop_step))
+    flow = list(cropped)
+    if transpose:
+        flow = [cropped[0], cropped[1], cropped[3], cropped[2]]
+
+    np_type = _NP_DTYPE[elem_type]
+    wt = rng.uniform(-0.5, 0.5, [8, c, 3, 3]).astype(np_type)
+    b = rng.uniform(-0.5, 0.5, [8]).astype(np_type)
+    nodes = [
+        helper.make_node(
+            "Resize",
+            ["X", "", "scales"],
+            ["U"],
+            mode="nearest",
+            coordinate_transformation_mode="asymmetric",
+            nearest_mode=nearest_mode,
+        ),
+        helper.make_node("Slice", ["U", "starts", "ends", "axes", "steps"], ["S"]),
+    ]
+    conv_input = "S"
+    if transpose:
+        nodes.append(helper.make_node("Transpose", ["S"], ["T"], perm=[0, 1, 3, 2]))
+        conv_input = "T"
+    nodes.append(
+        helper.make_node(
+            "Conv",
+            [conv_input, "W", "B"],
+            ["Y"],
+            kernel_shape=[3, 3],
+            pads=[1, 1, 1, 1],
+            strides=[1, 1],
+        )
+    )
+    initializers = [
+        helper.make_tensor(
+            "scales",
+            TensorProto.FLOAT,
+            [4],
+            [1.0, 1.0, float(spatial_scale), float(spatial_scale)],
+        ),
+        helper.make_tensor("starts", TensorProto.INT64, [4], starts),
+        helper.make_tensor("ends", TensorProto.INT64, [4], ends),
+        helper.make_tensor("axes", TensorProto.INT64, [4], [0, 1, 2, 3]),
+        helper.make_tensor("steps", TensorProto.INT64, [4], steps),
+        helper.make_tensor("W", elem_type, wt.shape, wt.ravel()),
+        helper.make_tensor("B", elem_type, b.shape, b.ravel()),
+    ]
+    out_shape = [n, 8, flow[2], flow[3]]
+    return make_model_from_nodes(
+        nodes,
+        [helper.make_tensor_value_info("X", elem_type, in_shape)],
+        [helper.make_tensor_value_info("Y", elem_type, out_shape)],
+        initializers=initializers,
+        opset=13,
+    )
+
+
+def _assert_resize_kept(dump_dir: Path) -> None:
+    dumps = sorted(dump_dir.glob("*.mlir"))
+    if not dumps:
+        pytest.fail("HIPDNN_EP_IR_DUMP_PATH produced no IR")
+    ir = "\n".join(path.read_text(encoding="utf-8", errors="replace") for path in dumps)
+    if "hip.rocmlir" not in ir and "wrap_rocmlir" not in ir:
+        pytest.fail(
+            "compiled IR never dispatched rocMLIR, so the negative check did not "
+            "exercise the rocMLIR anchor pass"
+        )
+    if "hip.resize" not in ir and "wrap_resize" not in ir:
+        pytest.fail(
+            "the upsample was absorbed although its repeat view is not one the "
+            "kernel can read; it must stay a resize"
+        )
+
+
+@pytest.mark.parametrize(
+    "in_shape,spatial_scale,nearest_mode,crop_axis,transpose,elem_type",
+    [
+        # Odd-offset row crop, the case the first fold was written for.
+        ([1, 8, 16, 16], 2, "floor", 2, False, TensorProto.FLOAT16),
+        # Batch of 2, unequal height and width.
+        ([2, 4, 8, 10], 2, "floor", 2, False, TensorProto.FLOAT16),
+        # round_prefer_floor at scale 2 agrees with floor on every sample.
+        ([1, 8, 16, 16], 2, "round_prefer_floor", 2, False, TensorProto.FLOAT16),
+        # Column crop: the crop is on W, so the repeat must hold on that axis.
+        ([1, 8, 16, 16], 2, "floor", 3, False, TensorProto.FLOAT16),
+        # Scale 4 with floor.
+        ([1, 4, 8, 8], 4, "floor", 2, False, TensorProto.FLOAT16),
+        # f32 I/O.
+        ([1, 8, 16, 16], 2, "floor", 2, False, TensorProto.FLOAT),
+        # Crop then transpose: two absorbed input views in front of the conv.
+        ([1, 8, 16, 16], 2, "floor", 2, True, TensorProto.FLOAT16),
+    ],
+    ids=[
+        "rows_floor_x2",
+        "rows_floor_x2_batch2",
+        "rows_round_prefer_floor_x2",
+        "cols_floor_x2",
+        "rows_floor_x4",
+        "rows_floor_x2_f32",
+        "rows_transpose_floor_x2",
+    ],
+)
+def test_nearest_upsample_crop_conv_rocmlir(
+    model_runner,
+    monkeypatch,
+    request,
+    in_shape,
+    spatial_scale,
+    nearest_mode,
+    crop_axis,
+    transpose,
+    elem_type,
+):
+    """An odd-offset crop of a nearest upsample, behind any absorbed views, is
+    read by the rocMLIR kernel together with the upsample."""
+    _require_rocmlir_build(request)
+    monkeypatch.setenv("HIPDNN_EP_ROCMLIR", "1")
+    with tempfile.TemporaryDirectory(prefix="resize-crop-conv-") as dump_dir:
+        monkeypatch.setenv("HIPDNN_EP_IR_DUMP_PATH", str(Path(dump_dir) / "ir.mlir"))
+        monkeypatch.setenv("HIPDNN_EP_IR_DUMP_AFTER_ONLY", "1")
+        model = _make_resize_view_conv_model(
+            in_shape,
+            spatial_scale,
+            nearest_mode,
+            crop_axis,
+            1,
+            transpose,
+            elem_type,
+            seed=19,
+        )
+        x = (
+            np.random.default_rng(7)
+            .uniform(-1, 1, in_shape)
+            .astype(_NP_DTYPE[elem_type])
+        )
+        actual, expected = model_runner.run_sample(model, [x])
+        _assert_resize_absorbed(Path(dump_dir))
+    assert np.isfinite(actual[0]).all()
+    tol = 2e-2 if elem_type == TensorProto.FLOAT16 else 1e-3
+    compare_outputs(actual, expected, atol=tol, rtol=tol)
+
+
+@pytest.mark.parametrize(
+    "spatial_scale,nearest_mode,crop_step",
+    [
+        # A strided crop keeps every other row, so it is not an input view.
+        (2, "floor", 2),
+        # round_prefer_floor rounds some samples to the next pixel at scale 3.
+        (3, "round_prefer_floor", 1),
+    ],
+    ids=["strided_crop_x2", "round_prefer_floor_x3"],
+)
+def test_nearest_upsample_behind_unabsorbed_view_stays_resize(
+    model_runner, monkeypatch, request, spatial_scale, nearest_mode, crop_step
+):
+    """When the crop or the repeat view cannot be absorbed, the upsample stays a
+    hip.resize and the kernel reads its output, with the same CPU parity."""
+    _require_rocmlir_build(request)
+    monkeypatch.setenv("HIPDNN_EP_ROCMLIR", "1")
+    in_shape = [1, 8, 16, 16]
+    with tempfile.TemporaryDirectory(prefix="resize-kept-") as dump_dir:
+        monkeypatch.setenv("HIPDNN_EP_IR_DUMP_PATH", str(Path(dump_dir) / "ir.mlir"))
+        monkeypatch.setenv("HIPDNN_EP_IR_DUMP_AFTER_ONLY", "1")
+        model = _make_resize_view_conv_model(
+            in_shape,
+            spatial_scale,
+            nearest_mode,
+            2,
+            crop_step,
+            False,
+            TensorProto.FLOAT16,
+            seed=23,
+        )
+        x = np.random.default_rng(9).uniform(-1, 1, in_shape).astype(np.float16)
+        actual, expected = model_runner.run_sample(model, [x])
+        _assert_resize_kept(Path(dump_dir))
+    assert np.isfinite(actual[0]).all()
+    compare_outputs(actual, expected, atol=2e-2, rtol=2e-2)

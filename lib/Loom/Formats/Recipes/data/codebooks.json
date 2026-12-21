@@ -1,0 +1,99 @@
+{
+  "schema_version": 1,
+  "byte_order": "little",
+  "bytes": 56064,
+  "source": "ggml/src/ggml-common.h",
+  "source_sha256": "af255601767325f087313fa84b9435cb77aeec37df6b61b98d9ecc65f29fb4a0",
+  "sha256": "7927883af3c68146ba9918f57b28929618fa7d95eeeb9a47ee54d976ee60692c",
+  "tables": {
+    "ksigns_iq2xs": {
+      "offset": 0,
+      "bytes": 128,
+      "entries": 128,
+      "element_bytes": 1,
+      "sha256": "a76742a603f8beca5212ecce0f1f02f11a4887fd2f7c8b15aca0ea3eb3380c31"
+    },
+    "iq2xxs_grid": {
+      "offset": 256,
+      "bytes": 2048,
+      "entries": 256,
+      "element_bytes": 8,
+      "sha256": "05826b5d3e472a3a78f196be62ac78acf81df0f909626e12ab9fa2a5d490dd54"
+    },
+    "iq2xs_grid": {
+      "offset": 2304,
+      "bytes": 4096,
+      "entries": 512,
+      "element_bytes": 8,
+      "sha256": "06e47aaca60b4dc1d9b5a3f34540437058a6b142b4d7a59d5ded769b4d1bf1de"
+    },
+    "iq2s_grid": {
+      "offset": 6400,
+      "bytes": 8192,
+      "entries": 1024,
+      "element_bytes": 8,
+      "sha256": "e1aa1473412b0552c2174c30ef22ab4073f6a181b85a17056e8249bd2932fd88"
+    },
+    "iq3xxs_grid": {
+      "offset": 14592,
+      "bytes": 1024,
+      "entries": 256,
+      "element_bytes": 4,
+      "sha256": "46e35f5a997efdee6c99ce57854c8a0d4f0ff8ca57e5e8a60c0793ea580acf5d"
+    },
+    "iq3s_grid": {
+      "offset": 15616,
+      "bytes": 2048,
+      "entries": 512,
+      "element_bytes": 4,
+      "sha256": "bd1af4945a1717c65610b0284e4628b9a1ba3b306fae3a06f6e5f597356e349f"
+    },
+    "kvalues_iq4nl": {
+      "offset": 17664,
+      "bytes": 16,
+      "entries": 16,
+      "element_bytes": 1,
+      "sha256": "61aa47540aa024b5d6ddaa839b84ffe59f3d5a349af5c6c7ffcb5e0474b46163"
+    },
+    "kvalues_fp4": {
+      "offset": 17920,
+      "bytes": 16,
+      "entries": 16,
+      "element_bytes": 1,
+      "sha256": "adf76b672d47eb7fc0afd4db132d548d59d3190aa0ad118fdbf569d5fd478f97"
+    },
+    "iq1s_grid": {
+      "offset": 18176,
+      "bytes": 16384,
+      "entries": 2048,
+      "element_bytes": 8,
+      "sha256": "07540ffc1aeaf6ad4d97e96b0fcc765aae39671d4ae4a27bbd0e796fde167c6a"
+    },
+    "iq1s_grid_packed": {
+      "offset": 34560,
+      "bytes": 4096,
+      "entries": 2048,
+      "element_bytes": 2,
+      "sha256": "1d82676b00b2685044664a7ec621060629bae148f0b360af528814ee91702e8b",
+      "derived_from": "iq1s_grid",
+      "encoding": "eight signed two-bit components, least significant first"
+    },
+    "iq1s_grid_half_high": {
+      "offset": 38656,
+      "bytes": 16384,
+      "entries": 16384,
+      "element_bytes": 1,
+      "sha256": "95a557d399cc4172ad1e38bd90a86bbf8cf46e24e91b4174188f9c69292f72ca",
+      "derived_from": "iq1s_grid",
+      "encoding": "binary16 high byte per signed component"
+    },
+    "q3k_half_coefficients": {
+      "offset": 55040,
+      "bytes": 1024,
+      "entries": 1024,
+      "element_bytes": 1,
+      "sha256": "ba0c9b30280b5e26c6a3f4b93f26b0e48e75cca6e575285b06c05346a7e98f42",
+      "encoding": "binary16 byte planes of six-bit group scale times signed three-bit code"
+    }
+  }
+}

@@ -71,10 +71,10 @@ std::optional<std::string>
 rockAttentionUnsupportedReason(const AttentionDesc &desc);
 
 // The description of `op` when a rocMLIR kernel takes it: a
-// hip.multi_head_attention that is a well-formed attention (describeAttention)
-// and that rockAttentionUnsupportedReason accepts. convert-hip-to-tosa converts
-// exactly these. On failure `*reason`, when given, receives one line naming
-// the rule.
+// hip.multi_head_attention or a hip.rocmlir_attention that is a well-formed
+// attention (describeAttention) and that rockAttentionUnsupportedReason
+// accepts. convert-hip-to-tosa converts exactly these. On failure `*reason`,
+// when given, receives one line naming the rule.
 FailureOr<AttentionDesc> describeRockAttention(Operation *op,
                                                std::string *reason = nullptr);
 
