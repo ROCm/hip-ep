@@ -27,6 +27,7 @@
 #include <hip/hip_runtime_api.h>
 #endif
 #include <algorithm>
+#include <charconv>
 #include <chrono>
 #include <cstdint>
 #include <cstdio>
@@ -887,39 +888,38 @@ void MlirCustomOp::Compute(const OrtApi *api, OrtKernelContext *context) const {
 
   // Pass nullptr for "0" or an absent option too: the runtime must drain any
   // deferred copies before a non-mirrored compute can overwrite their rows.
-  const void *kv_mirror = nullptr;
+  uintptr_t address = 0;
   const std::string kv_mirror_option =
       context_->get_run_option("hipdnn_ep.kv_mirror", "");
   if (!kv_mirror_option.empty()) {
-    kv_mirror = reinterpret_cast<const void *>(static_cast<uintptr_t>(
-        std::strtoull(kv_mirror_option.c_str(), nullptr, 16)));
+    const char *first = kv_mirror_option.data();
+    const char *last = first + kv_mirror_option.size();
+    if (last - first >= 2 && first[0] == '0' &&
+        (first[1] == 'x' || first[1] == 'X'))
+      first += 2;
+    const auto parsed = std::from_chars(first, last, address, 16);
+    if (parsed.ec != std::errc{} || parsed.ptr != last || address % 8 != 0) {
+      (void)inference_state_->kv_mirror_begin(nullptr);
+      throw std::invalid_argument("Invalid hipdnn_ep.kv_mirror table address");
+    }
   }
-  const bool has_mirror_hooks = inference_state_->set_kv_mirror(kv_mirror);
-  const bool mirroring = kv_mirror && has_mirror_hooks;
-  if (kv_mirror && !has_mirror_hooks) {
-    static std::once_flag warned;
-    std::call_once(warned, [] {
-      LOG(WARNING) << "hipdnn_ep.kv_mirror is set, but the loaded model "
-                      "artifact does not export the KV mirror hooks; no rows "
-                      "are mirrored.";
-    });
-  }
+  const int mirroring = inference_state_->kv_mirror_begin(
+      reinterpret_cast<const void *>(address));
+  if (mirroring < 0)
+    throw std::runtime_error("KV mirror: initialization or drain failed");
 
   // Does everything: input marshaling, in-graph output allocation via the
   // callback, post-compute host D2H, and (when HIPDNN_EP_PERF is set) its own
   // timing + per-op profile flush.
   try {
     compute_with_output_allocator(context);
+    if (mirroring && inference_state_->kv_mirror_finish() != 0)
+      throw std::runtime_error("KV mirror: a copy to the host buffer failed");
   } catch (...) {
-    if (mirroring) {
-      // Drain queued copies and discard any unflushed rows before rethrowing.
-      (void)inference_state_->set_kv_mirror(nullptr);
-      (void)inference_state_->kv_mirror_finish();
-    }
+    // Discard unflushed rows and drain even when final submission throws.
+    if (mirroring)
+      (void)inference_state_->kv_mirror_begin(nullptr);
     throw;
-  }
-  if (mirroring && inference_state_->kv_mirror_finish() != 0) {
-    throw std::runtime_error("KV mirror: a copy to the host buffer failed");
   }
   MY_LOG(2) << "Compute completed successfully";
 }

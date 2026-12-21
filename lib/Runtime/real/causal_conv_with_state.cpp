@@ -69,8 +69,6 @@ int wrap_causal_conv_with_state(
     int64_t state_channels_last) {
   // Retained for ABI stability; this op holds no state (see above).
   (void)op_state_slot;
-  // The recurrent layer's linear-attention op flushes the copy of this state.
-  const KvMirrorOnReturn kv_mirror{state, present_state, nullptr, false};
 
   // ---- Cheap, configuration-level validation FIRST. None of these touch the
   // device, so do them before any device work to keep the OP_PROFILE scope
@@ -144,6 +142,8 @@ int wrap_causal_conv_with_state(
                     (long long)activation, (long long)element_size_bytes,
                     (long long)channels_last);
 
+  // Collect only a successfully written state. The following linear-attention
+  // op records the shared layer event.
   if (state_channels_last) {
     int rc = hip_causal_conv_nlc_state(stream, input, weight, bias, past_state,
                                        output, present_state, batch_size,
@@ -157,6 +157,7 @@ int wrap_causal_conv_with_state(
               rc);
       return -1;
     }
+    hipdnn_ep_kv_mirror_after_op(state, present_state);
     return 0;
   }
 
@@ -186,6 +187,7 @@ int wrap_causal_conv_with_state(
     }
     RUNTIME_DEBUG_LOG(
         "[REAL] wrap_causal_conv_with_state: completed via decode\n");
+    hipdnn_ep_kv_mirror_after_op(state, present_state);
     return 0;
   }
 
@@ -216,6 +218,7 @@ int wrap_causal_conv_with_state(
   RUNTIME_DEBUG_LOG(
       "[REAL] wrap_causal_conv_with_state: completed via prefill%s\n",
       channels_last ? " (nlc)" : "");
+  hipdnn_ep_kv_mirror_after_op(state, present_state);
   return 0;
 }
 

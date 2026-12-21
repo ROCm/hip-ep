@@ -97,10 +97,9 @@ public:
   void add_cpu_profile(const char *name, double cpu_start_us,
                        double cpu_ms) const;
 
-  // Install the table before compute(), or pass nullptr to drain deferred
-  // copies before a non-mirrored Run. Both calls are no-ops when the artifact
-  // predates the hooks; set_kv_mirror() then returns false.
-  bool set_kv_mirror(const void *table) const;
+  // Returns 1 for an active mirror, 0 if disabled, -1 on failure. Passing
+  // nullptr discards unsubmitted rows and drains any deferred copies.
+  int kv_mirror_begin(const void *table) const;
   int kv_mirror_finish() const;
 
   // Diagnostic-only accessor: returns the hipStream_t used by
@@ -165,11 +164,10 @@ private:
   using AddCpuProfileFn = void (*)(void *, const char *, double, double);
   AddCpuProfileFn add_cpu_profile_fn_;
 
-  // hipdnn_ep_runtime_set_kv_mirror / hipdnn_ep_runtime_kv_mirror_finish;
-  // null when the artifact predates them.
-  using SetKvMirrorFn = void (*)(void *, const void *);
+  // Optional paired hooks; never submit copies without a finish hook.
+  using KvMirrorBeginFn = int (*)(void *, const void *);
   using KvMirrorFinishFn = int (*)(void *);
-  SetKvMirrorFn set_kv_mirror_fn_;
+  KvMirrorBeginFn kv_mirror_begin_fn_;
   KvMirrorFinishFn kv_mirror_finish_fn_;
 };
 

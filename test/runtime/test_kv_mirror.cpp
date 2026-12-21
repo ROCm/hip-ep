@@ -19,13 +19,12 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
-#include <initializer_list>
 #include <map>
 #include <mutex>
 #include <vector>
 
-extern "C" void hipdnn_ep_runtime_set_kv_mirror(RuntimeState *state,
-                                                const void *table);
+extern "C" int hipdnn_ep_runtime_kv_mirror_begin(RuntimeState *state,
+                                                 const void *table);
 extern "C" int hipdnn_ep_runtime_kv_mirror_finish(RuntimeState *state);
 
 namespace {
@@ -44,6 +43,8 @@ struct Fake {
   int events_created = 0;
   int records = 0;
   int copies = 0;
+  bool fail_device = false;
+  bool fail_sync = false;
   bool fail_record = false;
   bool fail_copy = false;
   hipStream_t copy_stream = nullptr;
@@ -130,13 +131,12 @@ struct Session {
       state->kv_mirror_destroy(state);
     delete state;
   }
-  // One Run: the ops write `written` in order, then the layer ends.
-  int run(Table &t, std::initializer_list<const void *> written) {
-    hipdnn_ep_runtime_set_kv_mirror(state, t.get());
-    for (const void *p : written)
-      hipdnn_ep_kv_mirror_after_op(state, p);
-    hipdnn_ep_kv_mirror_flush(state);
-    return hipdnn_ep_runtime_kv_mirror_finish(state);
+  int run(Table &t, const void *first, const void *second = nullptr) {
+    const int active = hipdnn_ep_runtime_kv_mirror_begin(state, t.get());
+    if (active < 0)
+      return active;
+    hipdnn_ep_kv_mirror_after_layer(state, 0, first, second);
+    return active ? hipdnn_ep_runtime_kv_mirror_finish(state) : 0;
   }
 };
 
@@ -144,15 +144,15 @@ void testNoTableDoesNothing() {
   reset();
   Session s;
   Cache k(2, 8, 8, 4, 1);
-  hipdnn_ep_kv_mirror_after_op(s.state, k.src.data());
-  hipdnn_ep_kv_mirror_flush(s.state);
+  CHECK(hipdnn_ep_runtime_kv_mirror_begin(s.state, nullptr) == 0);
+  CHECK(hipdnn_ep_kv_mirror_after_layer(s.state, 0, k.src.data()) == 0);
   CHECK(hipdnn_ep_runtime_kv_mirror_finish(s.state) == 0);
   CHECK(s.state->kv_mirror == nullptr);
 
   Table t(1);
   k.bind(t.entry(0), 0, 4);
   t.get()->active = 0;
-  CHECK(s.run(t, {k.src.data()}) == 0);
+  CHECK(s.run(t, k.src.data()) == 0);
   const Fake f = snapshot();
   CHECK(f.copies == 0 && f.events_created == 0);
   CHECK(t.entry(0).copied == 0);
@@ -166,7 +166,7 @@ void testCopiesRowsWithPitches() {
   Table t(2);
   k.bind(t.entry(0), 3, 7);
   v.bind(t.entry(1), 3, 7);
-  CHECK(s.run(t, {k.src.data(), v.src.data()}) == 0);
+  CHECK(s.run(t, k.src.data(), v.src.data()) == 0);
   CHECK(k.holds_only(3, 7));
   CHECK(v.holds_only(3, 7));
   CHECK(t.entry(0).copied == 1 && t.entry(1).copied == 1);
@@ -184,7 +184,7 @@ void testMatchesByDevicePointer() {
   Cache k(1, 8, 8, 4, 5), other(1, 8, 8, 4, 6);
   Table t(1);
   k.bind(t.entry(0), 0, 8);
-  CHECK(s.run(t, {other.src.data()}) == 0);
+  CHECK(s.run(t, other.src.data()) == 0);
   CHECK(t.entry(0).copied == 0);
   CHECK(k.holds_only(0, 0));
   CHECK(snapshot().copies == 0);
@@ -197,13 +197,13 @@ void testMoreChunksDefersTheDrain() {
   Table first(1), last(1);
   k.bind(first.entry(0), 0, 4);
   first.get()->flags = kKvMirrorMoreChunks;
-  CHECK(s.run(first, {k.src.data()}) == 0);
+  CHECK(s.run(first, k.src.data()) == 0);
   Fake f = snapshot();
   CHECK(f.copies == 2); // The worker has submitted both heads.
   CHECK(f.syncs.count(&s.copy_stream) == 0);
 
   k.bind(last.entry(0), 4, 9);
-  CHECK(s.run(last, {k.src.data()}) == 0);
+  CHECK(s.run(last, k.src.data()) == 0);
   f = snapshot();
   CHECK(f.syncs.count(&s.copy_stream) && f.syncs.at(&s.copy_stream) == 1);
   CHECK(k.holds_only(0, 9));
@@ -218,21 +218,21 @@ void testDisabledMirrorDrainsBeforeCompute() {
   Table t(1);
   t.get()->flags = kKvMirrorMoreChunks;
   k.bind(t.entry(0), 0, 4);
-  CHECK(s.run(t, {k.src.data()}) == 0);
-  hipdnn_ep_runtime_set_kv_mirror(s.state, nullptr);
+  CHECK(s.run(t, k.src.data()) == 0);
+  CHECK(hipdnn_ep_runtime_kv_mirror_begin(s.state, nullptr) == 0);
   CHECK(s.state->kv_mirror_table == nullptr);
   CHECK(snapshot().syncs[&s.copy_stream] == 1);
 
-  CHECK(s.run(t, {k.src.data()}) == 0);
+  CHECK(s.run(t, k.src.data()) == 0);
   t.get()->active = 0;
-  hipdnn_ep_runtime_set_kv_mirror(s.state, t.get());
+  CHECK(hipdnn_ep_runtime_kv_mirror_begin(s.state, t.get()) == 0);
   CHECK(s.state->kv_mirror_table == nullptr);
   CHECK(snapshot().syncs[&s.copy_stream] == 2);
 
   t.get()->active = 1;
-  CHECK(s.run(t, {k.src.data()}) == 0);
+  CHECK(s.run(t, k.src.data()) == 0);
   ++t.get()->version;
-  hipdnn_ep_runtime_set_kv_mirror(s.state, t.get());
+  CHECK(hipdnn_ep_runtime_kv_mirror_begin(s.state, t.get()) == 0);
   CHECK(s.state->kv_mirror_table == nullptr);
   CHECK(snapshot().syncs[&s.copy_stream] == 3);
 }
@@ -245,11 +245,9 @@ void testClearedTableDrainsADeferredRun() {
   Table t(1);
   k.bind(t.entry(0), 0, 4);
   t.get()->flags = kKvMirrorMoreChunks;
-  hipdnn_ep_runtime_set_kv_mirror(s.state, t.get());
-  hipdnn_ep_kv_mirror_after_op(s.state, k.src.data());
-  hipdnn_ep_kv_mirror_flush(s.state);
-  hipdnn_ep_runtime_set_kv_mirror(s.state, nullptr);
-  CHECK(hipdnn_ep_runtime_kv_mirror_finish(s.state) == 0);
+  CHECK(hipdnn_ep_runtime_kv_mirror_begin(s.state, t.get()) == 1);
+  CHECK(hipdnn_ep_kv_mirror_after_layer(s.state, 0, k.src.data()) == 0);
+  CHECK(hipdnn_ep_runtime_kv_mirror_begin(s.state, nullptr) == 0);
   const Fake f = snapshot();
   CHECK(f.syncs.count(&s.copy_stream) && f.syncs.at(&s.copy_stream) == 1);
   CHECK(k.holds_only(0, 4));
@@ -262,13 +260,13 @@ void testFailedIntermediateChunkDrainsEarlierCopies() {
   Table t(1);
   t.get()->flags = kKvMirrorMoreChunks;
   k.bind(t.entry(0), 0, 4);
-  CHECK(s.run(t, {k.src.data()}) == 0);
+  CHECK(s.run(t, k.src.data()) == 0);
   {
     std::lock_guard<std::mutex> lock(mu);
     fake.fail_record = true;
   }
   k.bind(t.entry(0), 4, 8);
-  CHECK(s.run(t, {k.src.data()}) == -1);
+  CHECK(s.run(t, k.src.data()) == -1);
   const Fake f = snapshot();
   CHECK(f.syncs.count(&s.copy_stream) && f.syncs.at(&s.copy_stream) == 1);
   CHECK(k.holds_only(0, 4));
@@ -281,7 +279,7 @@ void testVersionMismatchDisablesTheMirror() {
   Table t(1);
   k.bind(t.entry(0), 0, 4);
   t.get()->version = kKvMirrorVersion + 1;
-  CHECK(s.run(t, {k.src.data()}) == 0);
+  CHECK(s.run(t, k.src.data()) == 0);
   CHECK(t.entry(0).copied == 0);
   CHECK(k.holds_only(0, 0));
   CHECK(snapshot().copies == 0);
@@ -298,7 +296,7 @@ void testCopyFailureIsLatched(uint32_t flags) {
     std::lock_guard<std::mutex> lock(mu);
     fake.fail_copy = true;
   }
-  CHECK(s.run(t, {k.src.data()}) == -1);
+  CHECK(s.run(t, k.src.data()) == -1);
   CHECK(snapshot().syncs[&s.copy_stream] == 1);
   int copies = 0;
   {
@@ -306,8 +304,78 @@ void testCopyFailureIsLatched(uint32_t flags) {
     fake.fail_copy = false;
     copies = fake.copies;
   }
-  CHECK(s.run(t, {k.src.data()}) == -1);
+  CHECK(s.run(t, k.src.data()) == -1);
   CHECK(snapshot().copies == copies);
+  CHECK(hipdnn_ep_runtime_kv_mirror_begin(s.state, nullptr) == 0);
+}
+
+void testWorkerDeviceFailure() {
+  reset();
+  Session s;
+  Cache k(1, 4, 4, 4, 33);
+  Table t(1);
+  k.bind(t.entry(0), 0, 4);
+  t.get()->flags = kKvMirrorMoreChunks;
+  fake.fail_device = true;
+  CHECK(s.run(t, k.src.data()) == -1);
+  CHECK(snapshot().copies == 0);
+  CHECK(k.holds_only(0, 0));
+}
+
+void testConvAndRecurrentShareLayerEvent() {
+  reset();
+  Session s;
+  Cache conv(1, 4, 4, 4, 35), recurrent(1, 4, 4, 4, 36);
+  Table t(2);
+  conv.bind(t.entry(0), 0, 4);
+  recurrent.bind(t.entry(1), 0, 4);
+  CHECK(hipdnn_ep_runtime_kv_mirror_begin(s.state, t.get()) == 1);
+  hipdnn_ep_kv_mirror_after_op(s.state, conv.src.data());
+  CHECK(snapshot().records == 0);
+  CHECK(hipdnn_ep_kv_mirror_after_layer(s.state, 0, recurrent.src.data()) == 0);
+  CHECK(snapshot().records == 1);
+  CHECK(hipdnn_ep_runtime_kv_mirror_finish(s.state) == 0);
+  CHECK(snapshot().records == 1);
+  CHECK(conv.holds_only(0, 4) && recurrent.holds_only(0, 4));
+}
+
+void testFailedOpDoesNotPublishRows() {
+  reset();
+  Session s;
+  Cache conv(1, 4, 4, 4, 35), recurrent(1, 4, 4, 4, 36);
+  Table t(2);
+  conv.bind(t.entry(0), 0, 4);
+  recurrent.bind(t.entry(1), 0, 4);
+  CHECK(hipdnn_ep_runtime_kv_mirror_begin(s.state, t.get()) == 1);
+  hipdnn_ep_kv_mirror_after_op(s.state, conv.src.data());
+  CHECK(hipdnn_ep_kv_mirror_after_layer(s.state, -1, recurrent.src.data()) ==
+        -1);
+  CHECK(hipdnn_ep_runtime_kv_mirror_begin(s.state, nullptr) == 0);
+  CHECK(t.entry(1).copied == 0);
+  CHECK(snapshot().records == 0);
+  // The next successful Run must not submit the prior unflushed conv state.
+  CHECK(s.run(t, recurrent.src.data()) == 0);
+  CHECK(snapshot().copies == 1);
+  CHECK(conv.holds_only(0, 0));
+  CHECK(recurrent.holds_only(0, 4));
+}
+
+void testFailedDrainIsRetried(bool deferred) {
+  reset();
+  Session s;
+  Cache k(1, 4, 4, 4, 37);
+  Table t(1);
+  k.bind(t.entry(0), 0, 4);
+  t.get()->flags = deferred ? kKvMirrorMoreChunks : 0;
+  fake.fail_sync = true;
+  CHECK(s.run(t, k.src.data()) == (deferred ? 0 : -1));
+  if (deferred)
+    CHECK(hipdnn_ep_runtime_kv_mirror_begin(s.state, nullptr) == -1);
+  CHECK(snapshot().syncs[&s.copy_stream] == 1);
+  fake.fail_sync = false;
+  CHECK(hipdnn_ep_runtime_kv_mirror_begin(s.state, nullptr) == 0);
+  CHECK(snapshot().syncs[&s.copy_stream] == 2);
+  CHECK(s.run(t, k.src.data()) == -1);
 }
 
 void testOffWithoutTheSessionCopyStream() {
@@ -316,7 +384,7 @@ void testOffWithoutTheSessionCopyStream() {
   Cache k(1, 4, 4, 4, 29);
   Table t(1);
   k.bind(t.entry(0), 0, 4);
-  CHECK(s.run(t, {k.src.data()}) == 0);
+  CHECK(s.run(t, k.src.data()) == 0);
   CHECK(t.entry(0).copied == 0);
   CHECK(k.holds_only(0, 0));
   const Fake f = snapshot();
@@ -329,7 +397,7 @@ extern "C" hipError_t hipStreamDestroy(hipStream_t) { return hipSuccess; }
 extern "C" hipError_t hipStreamSynchronize(hipStream_t stream) {
   std::lock_guard<std::mutex> lock(mu);
   ++fake.syncs[stream];
-  return hipSuccess;
+  return fake.fail_sync ? 1 : hipSuccess;
 }
 extern "C" hipError_t hipEventCreateWithFlags(hipEvent_t *event, unsigned) {
   std::lock_guard<std::mutex> lock(mu);
@@ -344,7 +412,10 @@ extern "C" hipError_t hipEventRecord(hipEvent_t, hipStream_t stream) {
   return fake.fail_record ? 1 : hipSuccess;
 }
 extern "C" hipError_t hipEventSynchronize(hipEvent_t) { return hipSuccess; }
-extern "C" hipError_t hipSetDevice(int) { return hipSuccess; }
+extern "C" hipError_t hipSetDevice(int) {
+  std::lock_guard<std::mutex> lock(mu);
+  return fake.fail_device ? 1 : hipSuccess;
+}
 extern "C" hipError_t hipGetDevice(int *device) {
   *device = 0;
   return hipSuccess;
@@ -371,6 +442,11 @@ int main() {
   testVersionMismatchDisablesTheMirror();
   testCopyFailureIsLatched(0);
   testCopyFailureIsLatched(kKvMirrorMoreChunks);
+  testWorkerDeviceFailure();
+  testConvAndRecurrentShareLayerEvent();
+  testFailedOpDoesNotPublishRows();
+  testFailedDrainIsRetried(/*deferred=*/false);
+  testFailedDrainIsRetried(/*deferred=*/true);
   testOffWithoutTheSessionCopyStream();
   if (failures) {
     std::fprintf(stderr, "%d check(s) failed\n", failures);

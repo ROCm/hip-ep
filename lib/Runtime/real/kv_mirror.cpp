@@ -67,7 +67,11 @@ hipError_t issue(const Copy &c, hipStream_t stream) {
 }
 
 void worker_loop(KvMirror *m, hipStream_t copy_stream) {
-  (void)hipSetDevice(m->device);
+  // After any failure retire queued jobs without issuing further HIP work.
+  // Exiting early would strand callers waiting for pending to reach zero.
+  bool ok = hipSetDevice(m->device) == hipSuccess;
+  if (!ok)
+    fprintf(stderr, "error: hipdnn_ep kv_mirror: worker hipSetDevice failed\n");
   std::unique_lock<std::mutex> lock(m->mu);
   for (;;) {
     m->cv.wait(lock, [m] { return m->stop || !m->jobs.empty(); });
@@ -76,7 +80,7 @@ void worker_loop(KvMirror *m, hipStream_t copy_stream) {
     Job job = std::move(m->jobs.front());
     m->jobs.pop_front();
     lock.unlock();
-    bool ok = hipEventSynchronize(job.event) == hipSuccess;
+    ok = ok && hipEventSynchronize(job.event) == hipSuccess;
     for (const Copy &c : job.copies)
       ok = ok && issue(c, copy_stream) == hipSuccess;
     lock.lock();
@@ -87,9 +91,7 @@ void worker_loop(KvMirror *m, hipStream_t copy_stream) {
   }
 }
 
-// Only device completion can be deferred. The last job can fail without a
-// subsequent flush to observe worker_failed, so always check its enqueue
-// result.
+// Only device completion can be deferred. Check the last enqueue result too.
 void finish_copies(RuntimeState *state, KvMirror *m, bool more_chunks) {
   if (!m || !m->in_flight)
     return;
@@ -106,6 +108,7 @@ void finish_copies(RuntimeState *state, KvMirror *m, bool more_chunks) {
   if (hipStreamSynchronize(state->kv_mirror_stream) != hipSuccess) {
     fprintf(stderr, "error: hipdnn_ep kv_mirror: copy stream sync failed\n");
     m->failed = true;
+    return; // Keep in_flight set until a drain actually succeeds.
   }
   m->in_flight = false;
 }
@@ -118,8 +121,8 @@ void destroy_mirror(RuntimeState *state) {
     {
       std::lock_guard<std::mutex> lock(m->mu);
       m->stop = true;
+      m->cv.notify_all();
     }
-    m->cv.notify_all();
     m->worker.join();
   }
   (void)hipStreamSynchronize(state->kv_mirror_stream);
@@ -127,6 +130,7 @@ void destroy_mirror(RuntimeState *state) {
     if (e)
       (void)hipEventDestroy(e);
   delete m;
+  state->kv_mirror_table = nullptr;
   state->kv_mirror = nullptr;
   state->kv_mirror_destroy = nullptr;
 }
@@ -178,7 +182,6 @@ void flush(RuntimeState *state, KvMirror *m) {
   m->jobs.push_back(std::move(job));
   ++m->pending;
   m->in_flight = true;
-  lock.unlock();
   m->cv.notify_all();
 }
 
@@ -207,13 +210,18 @@ void hipdnn_ep_kv_mirror_after_op(RuntimeState *state, const void *ptr) {
            g.width, g.height, g.dst_pitch, g.src_pitch});
 }
 
-void hipdnn_ep_kv_mirror_flush(RuntimeState *state) {
-  if (state && state->kv_mirror_table)
-    flush(state, static_cast<KvMirror *>(state->kv_mirror));
+int hipdnn_ep_kv_mirror_after_layer(RuntimeState *state, int status,
+                                    const void *first, const void *second) {
+  if (status || !state || !state->kv_mirror_table)
+    return status;
+  hipdnn_ep_kv_mirror_after_op(state, first);
+  hipdnn_ep_kv_mirror_after_op(state, second);
+  flush(state, static_cast<KvMirror *>(state->kv_mirror));
+  return status;
 }
 
 static bool usable_table(const RuntimeState *state, const KvMirrorTable *t) {
-  if (!t || !t->active)
+  if (!t)
     return false;
   // Not std::call_once: it needs thread-local symbols the runtime's JIT does
   // not resolve.
@@ -234,32 +242,37 @@ static bool usable_table(const RuntimeState *state, const KvMirrorTable *t) {
               t->magic, t->version, kKvMirrorMagic, kKvMirrorVersion);
     return false;
   }
-  return true;
+  return t->active != 0;
 }
 
-// Only a mirrored continuation can assume that the next compute writes
-// disjoint rows. Drain before a disabled Run can reuse either buffer.
+// 1: installed, 0: disabled, -1: cannot start the Run. Use a distinct symbol
+// from the old void setter so a cached artifact cannot supply a bogus status.
 extern "C"
 #ifdef _WIN32
     __declspec(dllexport)
 #endif
-        void hipdnn_ep_runtime_set_kv_mirror(RuntimeState *state,
-                                             const void *table) {
+        int hipdnn_ep_runtime_kv_mirror_begin(RuntimeState *state,
+                                              const void *table) {
   if (!state)
-    return;
+    return 0;
   state->kv_mirror_table = nullptr;
   auto *m = static_cast<KvMirror *>(state->kv_mirror);
+  if (m)
+    m->collected.clear();
   const auto *t = static_cast<const KvMirrorTable *>(table);
-  if (!usable_table(state, t)) {
+  const bool enabled = usable_table(state, t);
+  if (!enabled || (m && m->failed)) {
+    // A non-mirrored Run may reuse the buffers, but only after a successful
+    // drain. An old latched mirror failure alone must not block ordinary Runs.
     finish_copies(state, m, /*more_chunks=*/false);
-    return;
+    return (enabled || (m && m->in_flight)) ? -1 : 0;
   }
   if (!m)
     m = create_mirror(state);
   if (m->failed)
-    return;
-  m->collected.clear();
+    return -1;
   state->kv_mirror_table = t;
+  return 1;
 }
 
 // Ends the mirror for the last inference_compute. Unless its table was flagged

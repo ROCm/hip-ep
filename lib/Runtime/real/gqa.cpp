@@ -3114,7 +3114,6 @@ int wrap_group_query_attention_host_length(
     int64_t attn_bias_batch, int64_t attn_bias_num_heads, int64_t kv_bnsd,
     int64_t seq_len_new_kv, int32_t has_host_length, int32_t host_length_value,
     void *key_bias, int64_t key_bias_batch, int64_t key_bias_len) {
-  const KvMirrorOnReturn kv_mirror{state, present_key, present_value, true};
   const std::optional<int32_t> host_length =
       has_host_length ? std::optional<int32_t>(host_length_value)
                       : std::nullopt;
@@ -3377,7 +3376,8 @@ int wrap_group_query_attention_host_length(
               "wrap_group_query_attention: fp32 adapter / gqa_forward_fused "
               "failed (rc=%d)\n",
               arc);
-    return arc;
+    return hipdnn_ep_kv_mirror_after_layer(state, arc, present_key,
+                                           present_value);
   }
 
   if (!fused_supported) {
@@ -3418,7 +3418,8 @@ int wrap_group_query_attention_host_length(
               "wrap_group_query_attention: legacy decomposed pipeline failed "
               "(rc=%d)\n",
               lrc);
-    return lrc;
+    return hipdnn_ep_kv_mirror_after_layer(state, lrc, present_key,
+                                           present_value);
   }
 
   RUNTIME_DEBUG_LOG(
@@ -3441,7 +3442,7 @@ int wrap_group_query_attention_host_length(
             "wrap_group_query_attention: gqa_forward_fused failed "
             "(rc=%d)\n",
             rc);
-  return rc;
+  return hipdnn_ep_kv_mirror_after_layer(state, rc, present_key, present_value);
 }
 
 GqaGemmCache *gqa_gemm_cache_create() { return new GqaGemmCache(); }
@@ -3724,14 +3725,10 @@ int wrap_group_query_attention_ring_f16(
                                 past_value, seqlens_k, output, present_key,
                                 present_value, seq_len_q, seq_len_kv,
                                 past_buf_seq, host_length);
-      // Only the fallback below runs the ordinary GQA mirror hook.
-      if (rc == 0) {
-        const KvMirrorOnReturn kv_mirror{state, present_key, present_value,
-                                         true};
-        return 0;
-      }
+      // The fallback below runs the ordinary GQA mirror hook.
       if (rc != 1)
-        return rc;
+        return hipdnn_ep_kv_mirror_after_layer(state, rc, present_key,
+                                               present_value);
     }
   }
 #endif

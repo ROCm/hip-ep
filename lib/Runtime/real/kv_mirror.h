@@ -68,30 +68,13 @@ static_assert(offsetof(KvMirrorTable, flags) == 16 &&
               offsetof(KvMirrorEntry, copied) == 64 &&
               sizeof(KvMirrorEntry) == 72);
 
-// Called after the kernels that write `ptr` are enqueued. No-op unless a table
-// is active and has an entry for `ptr`. Only collects the copies; they are
-// enqueued at the next hipdnn_ep_kv_mirror_flush.
+// Collect a successful op's output (e.g. conv state) for the next layer event.
 void hipdnn_ep_kv_mirror_after_op(RuntimeState *state, const void *ptr);
 
-// One event on the compute stream covers every tensor collected since the last
-// flush (the layer's K and V, or its recurrent and conv state). The end of each
-// Run flushes whatever is left.
-void hipdnn_ep_kv_mirror_flush(RuntimeState *state);
-
-// Declared at the top of an op wrapper that writes cache or state tensors: when
-// the wrapper returns, its kernels are enqueued, so this collects the tensors'
-// copies and, at the end of a layer, flushes them.
-struct KvMirrorOnReturn {
-  RuntimeState *state;
-  const void *first;
-  const void *second; // may be null
-  bool end_of_layer;
-  ~KvMirrorOnReturn() {
-    hipdnn_ep_kv_mirror_after_op(state, first);
-    hipdnn_ep_kv_mirror_after_op(state, second);
-    if (end_of_layer)
-      hipdnn_ep_kv_mirror_flush(state);
-  }
-};
+// Forward the op status unchanged. Only successful layers publish outputs and
+// record one event for the K/V pair or the recurrent and conv states.
+int hipdnn_ep_kv_mirror_after_layer(RuntimeState *state, int status,
+                                    const void *first,
+                                    const void *second = nullptr);
 
 #endif

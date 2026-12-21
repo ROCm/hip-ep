@@ -40,7 +40,9 @@ The session is created with the provider option `kv_mirror=1`; without it the
 EP ignores mirror tables. The caller publishes a `KvMirrorTable`
 (`lib/Runtime/real/kv_mirror.h`) for a `Run` through the run option
 `hipdnn_ep.kv_mirror`, set to the table's address in hex. No option, or `"0"`,
-means no mirror.
+means no mirror. Only a trusted in-process caller can supply the address. The
+EP checks the hex syntax and 8-byte alignment, not the allocation's lifetime
+or size.
 
 - The table lists entries. Each entry names the data pointer of a cache tensor an
   op writes (`device_base`), a destination in the host buffer, and one strided
@@ -57,21 +59,20 @@ means no mirror.
   Later chunks write other rows, and the state is copied only in the last chunk.
 - Otherwise, when `Run` returns, every copy issued for this prompt is in host
   memory.
-- The EP sets `copied = 1` on each entry it copied, so the caller can detect a
-  cache tensor that no hooked op wrote.
+- The EP sets `copied = 1` when it collects an entry. Check these marks only
+  after a successful `Run` to detect cache tensors that no hooked op wrote.
+  A mark by itself does not signal copy completion.
 - `magic` and `version` must match the header. The layout is shared with
   onnxruntime-genai (`src/models/kv_mirror.h`); any change bumps the version.
 
 ## 3. Runtime flow
 
-1. `MlirCustomOp::Compute` reads the run option and installs the table with
-   `hipdnn_ep_runtime_set_kv_mirror` before `inference_compute`. That call
-   checks the table and the copy stream, and creates the events and the worker
-   thread on first use. A missing, zero, inactive or rejected table drains
-   deferred copies **before** compute can reuse the buffers.
-2. Op wrappers that write cache or state tensors declare a `KvMirrorOnReturn`:
-   when the wrapper returns, its kernels are enqueued, and the entries whose
-   `device_base` is one of those tensors are collected. Hooked ops: group query
+1. `MlirCustomOp::Compute` calls `hipdnn_ep_runtime_kv_mirror_begin` before
+   `inference_compute`. The hook returns 1 for an installed table, 0 for no
+   mirror, or -1 to stop the run. A missing, zero, inactive or rejected table
+   drains deferred copies **before** compute can reuse the buffers.
+2. Only after a successful kernel submission do op wrappers collect entries
+   whose `device_base` matches a written tensor. Hooked ops: group query
    attention (K and V), linear attention (recurrent state) and causal conv (conv
    state). A tensor written by another op is not copied, and the caller sees
    that from its `copied` mark.
@@ -82,7 +83,7 @@ means no mirror.
 5. After `inference_compute`, `hipdnn_ep_runtime_kv_mirror_finish` flushes what
    is left and waits for the worker's enqueue results, including the last job.
    Only a successful `kKvMirrorMoreChunks` run skips copy-stream synchronization.
-   On failure the runtime drains the stream before returning the error.
+   On failure the runtime attempts to drain the stream before returning the error.
 
 Design choices (the first three were measured on gfx1201):
 
@@ -103,17 +104,19 @@ Design choices (the first three were measured on gfx1201):
 - A table with a different magic or version, or a table for a session created
   without `kv_mirror=1`, is ignored, with one error message per process. The
   `Run` itself proceeds.
-- A failed event creation, event record, copy or synchronize is latched: `Run`
-  throws `KV mirror: a copy to the host buffer failed`. Every later `Run` that
-  publishes a table copies nothing and throws the same error; `Run`s without a
-  table are unaffected.
+- A failed worker device selection, event, copy or synchronization fails the
+  run and disables further mirroring for the session. The worker retires
+  outstanding jobs without submitting more copies after a failure. A failed
+  stream drain remains pending. A non-mirrored run can proceed only once a
+  drain succeeds.
 - If `inference_compute` throws, the EP clears the table and the mirror drains
   every copy, even in a chunk flagged `kKvMirrorMoreChunks`, before the
-  exception propagates. No copy writes to the buffer afterwards, so the caller
-  may free it.
-- A model artifact compiled before these hooks existed does not export
-  `hipdnn_ep_runtime_set_kv_mirror`. The EP then logs one warning and runs
-  without the mirror.
+  exception propagates. If HIP cannot synchronize the stream, retain the
+  buffers until successful synchronization or session teardown.
+- Both `hipdnn_ep_runtime_kv_mirror_begin` and `hipdnn_ep_runtime_kv_mirror_finish`
+  must be present. Older artifacts (including those with only the original
+  void setter) run without mirroring and log a warning when it is requested.
+  Rebuild the artifact to enable the pair. The OGA table layout is unchanged.
 
 ## 5. Configuration
 
@@ -127,8 +130,10 @@ Design choices (the first three were measured on gfx1201):
 `test/runtime/test_kv_mirror.cpp` runs `kv_mirror.cpp` against CPU stand-ins for
 the HIP calls it makes. It checks that an absent or inactive table does nothing,
 entry matching by pointer, per-row copies with pitches, one event per flush,
-the drain before non-mirrored compute, the session's copy stream, the version
-check, and latched worker failures on both intermediate and final chunks.
+conv and recurrent state sharing an event, cancellation after a failed op,
+the drain before non-mirrored compute, retry after failed synchronization,
+the session's copy stream, the version check, and latched worker failures on
+both intermediate and final chunks.
 
 End to end, onnxruntime-genai's `test/python/test_kv_mirror.py` and its
 `examples/c` `model_pd` example compare a prefill/decode handoff through the

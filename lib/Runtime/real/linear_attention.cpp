@@ -45,7 +45,6 @@ extern "C" int wrap_linear_attention(
         return std::string(b);
       },
       state);
-  const KvMirrorOnReturn kv_mirror{state, present_state, nullptr, true};
 
   RUNTIME_DEBUG_LOG("[linear_attention] enter: B=%lld seq_len=%lld "
                     "q_heads=%lld kv_heads=%lld n_k=%lld d_k=%lld d_v=%lld "
@@ -310,5 +309,5 @@ extern "C" int wrap_linear_attention(
 
 cleanup:
   RUNTIME_DEBUG_LOG("[linear_attention] exit result=%d\n", result);
-  return result;
+  return hipdnn_ep_kv_mirror_after_layer(state, result, present_state);
 }

@@ -1253,6 +1253,16 @@ int hipdnn_ep_state_cleanup(RuntimeState *state) {
     HIP_CLEANUP(hipStreamSynchronize(state->stream));
   }
 
+  // The copy stream is non-blocking: the compute fence above does not cover
+  // deferred mirror reads. Stop the worker before freeing any session buffers.
+  if (state->kv_mirror_destroy) {
+    state->kv_mirror_destroy(state);
+  }
+  if (state->kv_mirror_stream) {
+    HIP_CLEANUP(hipStreamDestroy(state->kv_mirror_stream));
+    state->kv_mirror_stream = nullptr;
+  }
+
   // Free shared workspace (if allocated)
   if (state->workspace) {
     HIP_CLEANUP(hipdnn_ep_state_device_free(state, state->workspace));
@@ -1408,13 +1418,6 @@ int hipdnn_ep_state_cleanup(RuntimeState *state) {
 
   if (state->qmoe_expert_cache_destroy) {
     state->qmoe_expert_cache_destroy(state);
-  }
-  if (state->kv_mirror_destroy) {
-    state->kv_mirror_destroy(state);
-  }
-  if (state->kv_mirror_stream) {
-    HIP_CLEANUP(hipStreamDestroy(state->kv_mirror_stream));
-    state->kv_mirror_stream = nullptr;
   }
   destroy_transient_arena(state);
 
