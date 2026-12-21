@@ -417,6 +417,10 @@ struct RuntimeState {
   void *qmoe_expert_cache;
   void (*qmoe_expert_cache_destroy)(RuntimeState *state);
   bool qmoe_expert_cache_failed;
+  // Installed by a slot cache. Frees expert slots so that a device charge or
+  // allocation of `bytes` can be retried; returns the bytes freed, 0 when
+  // nothing more can be freed. Synchronizes the state stream.
+  size_t (*qmoe_expert_cache_reclaim)(RuntimeState *state, size_t bytes);
 
   // KV mirror (real/kv_mirror.cpp). The table is borrowed from the caller and
   // set only for the duration of one inference_compute; the events and the
@@ -443,6 +447,7 @@ struct RuntimeState {
 // to the process-wide device budget otherwise. Both keep hipMalloc/hipFree
 // semantics, including the device synchronization on free; alloc returns
 // hipErrorOutOfMemory without allocating when the budget refuses the charge.
+// Before failing, alloc reclaims QMoE expert slots and retries.
 // The QMoE expert slot pools and resident tables live for the whole session
 // and are hipMalloc'd directly, not through these.
 hipError_t hipdnn_ep_state_device_alloc(RuntimeState *state, void **ptr,
@@ -453,8 +458,9 @@ hipError_t hipdnn_ep_state_device_free(RuntimeState *state, void *ptr);
 // (residency_budget.h) for buffers allocated with raw hipMalloc. Reserve BEFORE
 // the allocation and release exactly the bytes that were allocated.
 // reserve_device_bytes returns false when the charge would exceed a configured
-// budget, in which case nothing was charged and the caller must not allocate.
-// With an unlimited budget it only accounts.
+// budget even after reclaiming QMoE expert slots, in which case nothing was
+// charged and the caller must not allocate. With an unlimited budget it only
+// accounts.
 bool hipdnn_ep_state_reserve_device_bytes(RuntimeState *state, size_t bytes);
 void hipdnn_ep_state_release_device_bytes(size_t bytes);
 

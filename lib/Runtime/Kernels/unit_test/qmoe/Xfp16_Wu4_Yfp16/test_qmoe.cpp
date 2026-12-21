@@ -1419,3 +1419,4 @@ int qmoe_expert_cache_bind(RuntimeState *, const hipdnn_qmoe_offload_t *,
                            int64_t, const void *[6], const QMoEExpertHook **) {
   return -1;
 }
+void qmoe_expert_cache_release(RuntimeState *) {}

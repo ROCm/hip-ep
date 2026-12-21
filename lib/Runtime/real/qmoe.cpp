@@ -730,5 +730,8 @@ int wrap_qmoe(RuntimeState *state, const void *input, const void *router_probs,
       activation_beta, swiglu_limit, normalize_routing_weights, elem_size,
       correction_bias, routing_type, routed_scaling_factor, routing_norm_eps,
       hook);
+  if (hook) {
+    qmoe_expert_cache_release(state);
+  }
   return offload ? flagFailure(state, rc) : rc;
 }
