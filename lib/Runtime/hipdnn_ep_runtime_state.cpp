@@ -2295,7 +2295,7 @@ void *hipdnn_ep_state_get_matmul_dp4a_scratch(RuntimeState *state) {
 
 int hipdnn_ep_state_prefetch(RuntimeState *state, const void *data,
                              size_t bytes) {
-#if !defined(HIPDNN_EP_REAL_RUNTIME)
+#if !defined(HIPDNN_EP_REAL_RUNTIME) || !defined(HIPDNN_EP_BUILD_GGML)
   (void)state, (void)data, (void)bytes;
   return 0;
 #else

@@ -219,6 +219,9 @@ macro(compile_to_bitcode SOURCE_FILE OUTPUT_BC)
     set(IMPL_DEPS "")
     if(NOT BUILD_MOCK_RUNTIME)
         list(APPEND COMPILE_FLAGS "-DHIPDNN_EP_REAL_RUNTIME=1")
+        if(HIPDNN_EP_BUILD_GGML)
+            list(APPEND COMPILE_FLAGS "-DHIPDNN_EP_BUILD_GGML=1")
+        endif()
         list(APPEND COMPILE_FLAGS "-I" "${CMAKE_CURRENT_SOURCE_DIR}/real")
 
         # Add custom_kernels include directory
