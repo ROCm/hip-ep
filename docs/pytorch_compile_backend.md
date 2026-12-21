@@ -112,9 +112,10 @@ not part of this runner.
 
 ## Build and install
 
-Configure with `HIPDNN_EP_BUILD_PYTORCH=ON` (for `build.py`,
-`--cmake_extra_defines HIPDNN_EP_BUILD_PYTORCH=ON`) to build the PyTorch
-frontend. On real (non-mock) builds `build.py` also builds the wheel, on
+`build.py` builds the PyTorch frontend by default; configure with
+`HIPDNN_EP_BUILD_PYTORCH=OFF` (for `build.py`,
+`--cmake_extra_defines HIPDNN_EP_BUILD_PYTORCH=OFF`) to skip it. On real
+(non-mock) builds `build.py` also builds the wheel, on
 Windows and Linux, at
 `../build/hip-ep/python/pytorch_dist/pytorch_ep_hip-*.whl`. Build only the
 wheel with `cmake --build <build> --target pytorch_wheel`.

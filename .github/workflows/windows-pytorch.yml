@@ -9,7 +9,7 @@ name: Windows PyTorch
 # Windows counterpart of build-linux-pytorch in linux-build.yml and is called
 # from windows-build.yml only when build-required.yml reports a PyTorch input.
 #
-# build.py --pytorch builds hipep_pytorch and the pytorch-ep-hip wheel and
+# build.py builds hipep_pytorch and the pytorch-ep-hip wheel and
 # runs the lit suite (including the hip_pytorch tests). PyTorchPythonUnit runs
 # again in its own step with --no-tests=error so that a Python without torch
 # and pytest fails the job instead of skipping the tests.
@@ -124,8 +124,7 @@ jobs:
             --cmake_generator Ninja \
             --hip_arch "${{ env.HIP_ARCHITECTURES }}" \
             --cmake_prefix_path "${{ runner.workspace }}/ort-install;${{ runner.workspace }}/llvm-install" \
-            --cmake_extra_defines CMAKE_DISABLE_FIND_PACKAGE_OpenSSL=ON \
-            --pytorch
+            --cmake_extra_defines CMAKE_DISABLE_FIND_PACKAGE_OpenSSL=ON
 
       # build.py's test step skips PyTorchPythonUnit when it is not
       # registered; --no-tests=error makes that a failure here.

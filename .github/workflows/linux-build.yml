@@ -403,7 +403,8 @@ jobs:
           python3 build.py \
             --config Release \
             --hip_arch "${{ env.HIP_ARCHITECTURES }}" \
-            --cmake_prefix_path "${{ runner.workspace }}/llvm-install;${{ runner.workspace }}/ort-install"
+            --cmake_prefix_path "${{ runner.workspace }}/llvm-install;${{ runner.workspace }}/ort-install" \
+            --cmake_extra_defines HIPDNN_EP_BUILD_PYTORCH=OFF
 
       # Require DF_1_NODELETE and the plugin entry points. No GPU: constructors
       # must not touch a device.
@@ -901,11 +902,12 @@ jobs:
             --therock_dist "$THEROCK_SDK" \
             --cmake_extra_defines HIP_EP_ENABLE_LOOM=ON \
             --cmake_extra_defines "HIP_EP_LOOM_TOOLCHAIN=${{ runner.workspace }}/loom-tools" \
-            --cmake_extra_defines HIPDNN_EP_BUILD_GGML=ON
+            --cmake_extra_defines HIPDNN_EP_BUILD_GGML=ON \
+            --cmake_extra_defines HIPDNN_EP_BUILD_PYTORCH=OFF
 
-  # PyTorch frontend (lib/Frontend/PyTorch, HIPDNN_EP_BUILD_PYTORCH), off by
-  # default: a tree with the frontend, built beside build-linux so it adds no
-  # time to that job. build-required.yml runs it for every push and for a pull
+  # PyTorch frontend (lib/Frontend/PyTorch, HIPDNN_EP_BUILD_PYTORCH), on by
+  # default and turned off in the other build jobs: a tree with the frontend,
+  # built beside build-linux so it adds no time to that job. build-required.yml runs it for every push and for a pull
   # request or merge group that changes a PyTorch input. build.py runs the
   # lit suite (including the hip_pytorch tests) and builds the pytorch-ep-hip
   # wheel; the Python unit tests run in their own step so that a Python
@@ -1007,8 +1009,7 @@ jobs:
           python3 build.py \
             --config Release \
             --hip_arch "${{ env.HIP_ARCHITECTURES }}" \
-            --cmake_prefix_path "${{ runner.workspace }}/llvm-install;${{ runner.workspace }}/ort-install" \
-            --pytorch
+            --cmake_prefix_path "${{ runner.workspace }}/llvm-install;${{ runner.workspace }}/ort-install"
 
       # build.py's test step skips PyTorchPythonUnit when it is not
       # registered; --no-tests=error makes that a failure here.

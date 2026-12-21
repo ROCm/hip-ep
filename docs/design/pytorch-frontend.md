@@ -320,7 +320,7 @@ default build. The job runs on every push to main or a release branch, and on a
 pull request or merge group that changes a PyTorch input listed in
 `.github/workflows/build-required.yml` (the frontend, its tests and wheel, the
 shared HIP lowering and runtime, or a build file). It runs
-`build.py --pytorch` with CPU PyTorch and pytest installed, which covers the
+`build.py` with CPU PyTorch and pytest installed, which covers the
 lit suite including the `hip_pytorch` tests, `hipep_pytorch`, the
 `pytorch-ep-hip` wheel (uploaded as an artifact) and `PyTorchPythonUnit`. That
 last test runs again in its own step with `--no-tests=error`, so a Python
@@ -330,7 +330,7 @@ CI; run them on a GPU host.
 
 Windows has the same job, `build_pytorch` in `windows-build.yml`
 (`windows-pytorch.yml`), on a hosted MSVC runner behind the same gate. It also
-runs `build.py --pytorch` with CPU PyTorch, for one generic GPU architecture,
+runs `build.py` with CPU PyTorch, for one generic GPU architecture,
 and uploads the wheel. It does not feed the GPU test package, so no GPU
 suite covers the frontend yet.
 
