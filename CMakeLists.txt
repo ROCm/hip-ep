@@ -168,7 +168,7 @@ option(HIPDNN_EP_BUILD_GGML
   OFF)
 
 option(HIPDNN_EP_BUILD_PYTORCH
-  "Build the native PyTorch frontend for hip-ep" OFF)
+  "Build the native PyTorch frontend for hip-ep (-DHIPDNN_EP_BUILD_PYTORCH=OFF to skip it)" ON)
 
 # Build rocMLIR/Triton (rocmlirTriton) in-tree as a subdirectory, reusing the
 # same LLVM/MLIR this project already resolves (see cmake/deps.cmake). When ON,
