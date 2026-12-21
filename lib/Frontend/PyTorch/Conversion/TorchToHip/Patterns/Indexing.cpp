@@ -875,8 +875,8 @@ class GatherElementsLowering : public OpConversionPattern<Torch::AtenGatherOp> {
       return failure();
     Value context = *ctxOrFailure;
     Location loc = op.getLoc();
-    Type gathered = table ? Type(rewriter.getF32Type())
-                          : Type(resultType.getElementType());
+    Type gathered =
+        table ? Type(rewriter.getF32Type()) : Type(resultType.getElementType());
     if (table) {
       SmallVector<float> values;
       for (const APInt &value : table.getValues<APInt>())
@@ -889,10 +889,10 @@ class GatherElementsLowering : public OpConversionPattern<Torch::AtenGatherOp> {
     }
     Value init =
         emptyWithDimsOf(rewriter, loc, resultType.getShape(), gathered, index);
-    Value result = hip::GatherElementsOp::create(
-                       rewriter, loc, context, data, index, init,
-                       rewriter.getI64IntegerAttr(axis))
-                       ->getResult(0);
+    Value result =
+        hip::GatherElementsOp::create(rewriter, loc, context, data, index, init,
+                                      rewriter.getI64IntegerAttr(axis))
+            ->getResult(0);
     if (table)
       result = hip::CastOp::create(
                    rewriter, loc, context, result,
