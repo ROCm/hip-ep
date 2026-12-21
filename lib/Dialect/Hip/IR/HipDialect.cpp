@@ -4298,6 +4298,10 @@ void CausalConvWithStateOp::getEffects(
 
 LogicalResult CausalConvWithStateOp::verify() {
   auto dilation = static_cast<int64_t>(getDilation());
+  auto stateWindow = static_cast<int64_t>(getStateWindow());
+  if (stateWindow < 0) {
+    return emitOpError("state_window must be nonnegative, got ") << stateWindow;
+  }
   if (dilation < 1) {
     return emitOpError("dilation must be at least 1, got ") << dilation;
   }
@@ -4307,38 +4311,67 @@ LogicalResult CausalConvWithStateOp::verify() {
   if (dilation != 1 && !getStateChannelsLast()) {
     return emitOpError("dilation > 1 requires state_channels_last");
   }
-  if (!getStateChannelsLast()) {
+  if (!getStateChannelsLast() && stateWindow == 0) {
     return success();
   }
 
   auto inputType = cast<ShapedType>(getInput().getType());
   auto weightType = cast<ShapedType>(getWeight().getType());
   if (inputType.getRank() != 3 || weightType.getRank() != 3) {
-    return emitOpError("state_channels_last requires rank-3 input and weight");
+    return emitOpError(
+        "windowed/state-channels-last mode requires rank-3 input and weight");
   }
   if (weightType.isDynamicDim(2)) {
-    return emitOpError("state_channels_last requires a static kernel size");
+    return emitOpError(
+        "windowed/state-channels-last mode requires a static kernel size");
   }
   int64_t stateLen = (weightType.getDimSize(2) - 1) * dilation;
-  int64_t channels = inputType.getDimSize(2);
+  int64_t channels = inputType.getDimSize(getChannelsLast() ? 2 : 1);
   SmallVector<Value, 2> states = {getPresentState()};
   if (getPastState()) {
     states.push_back(getPastState());
   }
   for (Value state : states) {
     auto stateType = cast<ShapedType>(state.getType());
-    if (stateType.getRank() != 3) {
-      return emitOpError("state must be rank 3, got rank ")
-             << stateType.getRank();
+    int64_t expectedRank = stateWindow > 0 ? 4 : 3;
+    if (stateType.getRank() != expectedRank) {
+      return emitOpError("state must be rank ")
+             << expectedRank << ", got rank " << stateType.getRank();
     }
-    if (!stateType.isDynamicDim(1) && stateType.getDimSize(1) != stateLen) {
-      return emitOpError("state dim 1 must be (kernel_size - 1) * dilation = ")
-             << stateLen << ", got " << stateType.getDimSize(1);
+    int64_t batchDim = stateWindow > 0 ? 1 : 0;
+    int64_t channelDim;
+    int64_t stateDim;
+    if (getStateChannelsLast()) {
+      stateDim = stateWindow > 0 ? 2 : 1;
+      channelDim = stateWindow > 0 ? 3 : 2;
+    } else {
+      channelDim = stateWindow > 0 ? 2 : 1;
+      stateDim = stateWindow > 0 ? 3 : 2;
     }
-    if (!ShapedType::isDynamic(channels) && !stateType.isDynamicDim(2) &&
-        stateType.getDimSize(2) != channels) {
-      return emitOpError("state dim 2 must match the input channels ")
-             << channels << ", got " << stateType.getDimSize(2);
+    if (stateWindow > 0 && !stateType.isDynamicDim(0) &&
+        stateType.getDimSize(0) != stateWindow) {
+      return emitOpError("state dim 0 must match state_window ")
+             << stateWindow << ", got " << stateType.getDimSize(0);
+    }
+    int64_t batch = inputType.getDimSize(0);
+    if (!ShapedType::isDynamic(batch) && !stateType.isDynamicDim(batchDim) &&
+        stateType.getDimSize(batchDim) != batch) {
+      return emitOpError("state batch dim must match the input batch ")
+             << batch << ", got " << stateType.getDimSize(batchDim);
+    }
+    if (!stateType.isDynamicDim(stateDim) &&
+        stateType.getDimSize(stateDim) != stateLen) {
+      return emitOpError("state dim ")
+             << stateDim
+             << " must be (kernel_size - 1) * dilation = " << stateLen
+             << ", got " << stateType.getDimSize(stateDim);
+    }
+    if (!ShapedType::isDynamic(channels) &&
+        !stateType.isDynamicDim(channelDim) &&
+        stateType.getDimSize(channelDim) != channels) {
+      return emitOpError("state dim ")
+             << channelDim << " must match the input channels " << channels
+             << ", got " << stateType.getDimSize(channelDim);
     }
   }
   return success();
@@ -4612,6 +4645,91 @@ void LinearAttentionOp::getEffects(
     SmallVectorImpl<SideEffects::EffectInstance<MemoryEffects::Effect>>
         &effects) {
   emitDpsMemoryEffects(getDpsInputOperands(), getDpsInitsMutable(), effects);
+}
+
+LogicalResult LinearAttentionOp::verify() {
+  auto stateWindow = static_cast<int64_t>(getStateWindow());
+  if (stateWindow < 0) {
+    return emitOpError("state_window must be nonnegative, got ") << stateWindow;
+  }
+  auto qNumHeads = static_cast<int64_t>(getQNumHeads());
+  auto kvNumHeads = static_cast<int64_t>(getKvNumHeads());
+  if (qNumHeads < 1 || kvNumHeads < 1) {
+    return emitOpError("q_num_heads and kv_num_heads must be positive");
+  }
+
+  // The runtime derives B and d_k from the query, H_kv from kv_num_heads and
+  // d_v from present_state, then accesses [W,] B, H_kv, d_k, d_v state
+  // elements without bounds information. Every static state extent must
+  // therefore match those values.
+  int64_t batch = ShapedType::kDynamic;
+  int64_t headDimK = ShapedType::kDynamic;
+  auto queryType = cast<ShapedType>(getQuery().getType());
+  if (queryType.hasRank() && queryType.getRank() == 3) {
+    batch = queryType.getDimSize(0);
+    int64_t queryHidden = queryType.getDimSize(2);
+    if (!ShapedType::isDynamic(queryHidden)) {
+      if (queryHidden % qNumHeads != 0) {
+        return emitOpError("query hidden size ")
+               << queryHidden << " must be divisible by q_num_heads "
+               << qNumHeads;
+      }
+      headDimK = queryHidden / qNumHeads;
+    }
+  }
+
+  int64_t expectedRank = stateWindow > 0 ? 5 : 4;
+  int64_t batchDim = stateWindow > 0 ? 1 : 0;
+  auto presentType = cast<ShapedType>(getPresentState().getType());
+  SmallVector<std::pair<StringRef, ShapedType>, 2> states = {
+      {"present_state", presentType}};
+  if (getPastState()) {
+    states.push_back(
+        {"past_state", cast<ShapedType>(getPastState().getType())});
+  }
+  for (const auto &entry : states) {
+    StringRef name = entry.first;
+    ShapedType type = entry.second;
+    if (!type.hasRank()) {
+      continue;
+    }
+    if (type.getRank() != expectedRank) {
+      return emitOpError() << name << " must be rank " << expectedRank
+                           << " for state_window " << stateWindow
+                           << ", got rank " << type.getRank();
+    }
+    SmallVector<std::tuple<int64_t, int64_t, StringRef>, 4> expectedDims;
+    if (stateWindow > 0) {
+      expectedDims.push_back({0, stateWindow, "state_window"});
+    }
+    expectedDims.push_back({batchDim, batch, "the query batch"});
+    expectedDims.push_back({batchDim + 1, kvNumHeads, "kv_num_heads"});
+    expectedDims.push_back({batchDim + 2, headDimK, "the query head size"});
+    for (const auto &[dim, expected, what] : expectedDims) {
+      if (ShapedType::isDynamic(expected) || type.isDynamicDim(dim) ||
+          type.getDimSize(dim) == expected) {
+        continue;
+      }
+      return emitOpError() << name << " dim " << dim << " must match " << what
+                           << " " << expected << ", got "
+                           << type.getDimSize(dim);
+    }
+  }
+
+  if (getPastState()) {
+    auto pastType = cast<ShapedType>(getPastState().getType());
+    int64_t valueDim = expectedRank - 1;
+    if (pastType.hasRank() && presentType.hasRank() &&
+        !pastType.isDynamicDim(valueDim) &&
+        !presentType.isDynamicDim(valueDim) &&
+        pastType.getDimSize(valueDim) != presentType.getDimSize(valueDim)) {
+      return emitOpError("past_state dim ")
+             << valueDim << " must match present_state dim " << valueDim << " "
+             << presentType.getDimSize(valueDim) << ", got "
+             << pastType.getDimSize(valueDim);
+    }
+  }
+  return success();
 }
 
 //===----------------------------------------------------------------------===//
