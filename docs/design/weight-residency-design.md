@@ -278,10 +278,11 @@ caches.
 
 **Budget definition.**
 
-- The budget is a provider option, or else the free device memory that
-  `hipMemGetInfo` reports at the first `inference_init` of the process, minus
-  a margin. On an APU, free memory covers the GPU-allocatable pool (dedicated
-  plus shared).
+- The budget is a provider option. Without one the ledger only accounts and
+  never rejects, and a failed `hipMalloc` is the only limit; a default derived
+  from `hipMemGetInfo` waits for the margin measured in
+  [Rollout](#rollout) step 4. On an APU, free memory covers the
+  GPU-allocatable pool (dedicated plus shared).
 - The ledger sees only this process. Memory that other processes (the desktop
   compositor, a browser) take after that point is not visible; whether WDDM
   then fails an allocation or pages device memory is measured in
