@@ -73,6 +73,13 @@ static bool isLeadingColumnsOf(Value value, Value key) {
          valueOffset == getConvertedGgmlOffset(key);
 }
 
+/// The head widths the execution provider's token-major flash prefill takes
+/// (hip_mha_flash_prefill_bsnd_supports_head_dim): any other would run its
+/// attention through a materialized score matrix.
+static bool hasFlashPrefillHeadWidth(int64_t width) {
+  return width > 0 && width % 8 == 0 && width <= 160;
+}
+
 /// A mask of zeros, [1, 1, queries, keys] f16: every query sees every key.
 static Value zeroMask(PatternRewriter &rewriter, Location loc, Value context,
                       Value query, Value key) {
@@ -212,8 +219,9 @@ struct FuseFlashAttentionLayout final
           op, "requires the values' cache to be the keys' or their first "
               "columns");
     }
-    if (!isKnownContiguous(query) || !isKnownContiguous(key) ||
-        (!latentValues && !isKnownContiguous(value))) {
+    // A copied key or value is read from its cast, which is dense.
+    if (!isKnownContiguous(query) || (!keyCopy && !isKnownContiguous(key)) ||
+        (!latentValues && !valueCopy && !isKnownContiguous(value))) {
       return rewriter.notifyMatchFailure(
           op, "requires contiguous token-major query and cache inputs");
     }
@@ -281,6 +289,19 @@ struct FuseFlashAttentionLayout final
         createGgmlEmptyTensor(rewriter, op.getLoc(), resultType, query);
     if (!init)
       return failure();
+    // Without a mask, every query of an image over every key of it, head for
+    // head: the execution provider's flash prefill (hip.multi_head_attention,
+    // its token-major form) - not the cache kernel over a mask of zeros.
+    if (!mask && !sinks && !latentValues && queryHeads == kvHeads &&
+        hasFlashPrefillHeadWidth(headDimension) &&
+        valueDimension == headDimension) {
+      if (failed(multiHeadAttention(op, rewriter, *context, query, key, value,
+                                    init)))
+        return failure();
+      eraseInputs(rewriter, queryPermute, keyPermute, valuePermute, keyCopy,
+                  valueCopy);
+      return success();
+    }
     if (!mask)
       mask = zeroMask(rewriter, op.getLoc(), *context, query, key);
     if (keyCopy) {
@@ -304,15 +325,82 @@ struct FuseFlashAttentionLayout final
     copyGgmlResultProvenanceAttrs(op, fused);
 
     rewriter.replaceOp(op, fused.getResultTensors());
-    rewriter.eraseOp(queryPermute);
+    eraseInputs(rewriter, queryPermute, keyPermute, valuePermute, keyCopy,
+                valueCopy);
+    if (valueView)
+      rewriter.eraseOp(valueView);
+    return success();
+  }
+
+  static void eraseInputs(PatternRewriter &rewriter, ggml::PermuteOp query,
+                          ggml::PermuteOp key, ggml::PermuteOp value,
+                          ggml::CpyOp keyCopy, ggml::CpyOp valueCopy) {
+    rewriter.eraseOp(query);
     if (keyCopy)
       rewriter.eraseOp(keyCopy);
     if (valueCopy)
       rewriter.eraseOp(valueCopy);
-    rewriter.eraseOp(keyPermute);
-    rewriter.eraseOp(valuePermute);
-    if (valueView)
-      rewriter.eraseOp(valueView);
+    rewriter.eraseOp(key);
+    rewriter.eraseOp(value);
+  }
+
+  /// `op` as hip.multi_head_attention over the token-major query, keys and
+  /// values [B, S, H, D] read as [B, S, H * D] in f16, its f16 result widened
+  /// into `init`, `op`'s result.
+  static LogicalResult multiHeadAttention(ggml::FlashAttentionExtOp op,
+                                          PatternRewriter &rewriter,
+                                          Value context, Value query, Value key,
+                                          Value value, Value init) {
+    const Location loc = op.getLoc();
+    Type f16 = rewriter.getF16Type();
+    const auto rows = [&](Value tensor) {
+      Value half = castTensor(rewriter, loc, context, tensor, f16);
+      if (!half)
+        return Value();
+      auto type = cast<RankedTensorType>(half.getType());
+      const int64_t width = type.getDimSize(2) * type.getDimSize(3);
+      return Value(tensor::CollapseShapeOp::create(
+          rewriter, loc,
+          RankedTensorType::get({type.getDimSize(0), type.getDimSize(1), width},
+                                f16),
+          half, SmallVector<ReassociationIndices>{{0}, {1}, {2, 3}}));
+    };
+    Value q = rows(query), k = rows(key), v = rows(value);
+    if (!q || !k || !v)
+      return failure();
+    auto queryType = cast<RankedTensorType>(query.getType());
+    auto rowsType = cast<RankedTensorType>(q.getType());
+    SmallVector<Value> dynamicSizes;
+    const OpFoldResult tokens = tensor::getMixedSize(rewriter, loc, q, 1);
+    if (rowsType.isDynamicDim(1))
+      dynamicSizes.push_back(cast<Value>(tokens));
+    Value outputInit = tensor::EmptyOp::create(
+        rewriter, loc, rowsType.getShape(), f16, dynamicSizes);
+    auto attended = hip::MultiHeadAttentionOp::create(
+        rewriter, loc, TypeRange{rowsType}, context, q, k, v,
+        /*bias=*/Value(), /*key_padding_mask=*/Value(),
+        /*attention_bias=*/Value(), /*past_key=*/Value(),
+        /*past_value=*/Value(), /*past_sequence_length=*/Value(),
+        /*cache_indirection=*/Value(), /*row_ids=*/Value(),
+        /*col_ids=*/Value(), outputInit, /*present_key=*/Value(),
+        /*present_value=*/Value(), /*qk=*/Value(),
+        rewriter.getI64IntegerAttr(queryType.getDimSize(2)),
+        rewriter.getF32FloatAttr(-10000.0f), op.getScaleAttr(),
+        rewriter.getI64IntegerAttr(0));
+    auto headsType = RankedTensorType::get(queryType.getShape(), f16);
+    Value heads = tensor::ExpandShapeOp::create(
+        rewriter, loc, headsType, attended.getResultTensors().front(),
+        SmallVector<ReassociationIndices>{{0}, {1}, {2, 3}},
+        SmallVector<OpFoldResult>{
+            rewriter.getIndexAttr(queryType.getDimSize(0)), tokens,
+            rewriter.getIndexAttr(queryType.getDimSize(2)),
+            rewriter.getIndexAttr(queryType.getDimSize(3))});
+    auto widened = hip::CastOp::create(
+        rewriter, loc, TypeRange{init.getType()}, context, heads, init,
+        rewriter.getI64IntegerAttr(
+            *getHipCastElementTypeCode(rewriter.getF32Type())));
+    copyGgmlResultProvenanceAttrs(op, widened);
+    rewriter.replaceOp(op, widened.getResultTensors());
     return success();
   }
 };
