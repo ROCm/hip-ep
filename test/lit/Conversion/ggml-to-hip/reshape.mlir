@@ -85,16 +85,19 @@ func.func @nonzero_offset(%src: tensor<1x1x?x8xf32, #src> {ggml.source_name = "s
 }
 
 //--- strided-identity.mlir
-// An identity-shaped reshape of a non-dense input must still be rejected.
+// An identity-shaped reshape of a non-dense view must still be rejected.
 
+#buf = #ggml.layout<ne = [2*s0, 1*s1, 1, 1], nb = [2, 4*s0, 4*s0_s1, 4*s0_s1], offset = 0>
 #strided = #ggml.layout<ne = [1*s0, 1*s1, 1, 1], nb = [2, 4*s0, 4*s0_s1, 4*s0_s1], offset = 0>
 #dense = #ggml.layout<ne = [1*s0, 1*s1, 1, 1], nb = [2, 2*s0, 2*s0_s1, 2*s0_s1], offset = 0>
 
-module attributes {ggml.symbols = [{inputs = [{dimension = 0 : i64, input = "mask", scale = 1 : i64}], maximum = 64 : i64, minimum = 1 : i64, name = "s0", type = "index"}, {inputs = [{dimension = 1 : i64, input = "mask", scale = 1 : i64}], maximum = 64 : i64, minimum = 1 : i64, name = "s1", type = "index"}, {maximum = 4096 : i64, minimum = 1 : i64, name = "s0_s1", product = ["s0", "s1"], type = "index"}]} {
+module attributes {ggml.symbols = [{inputs = [{dimension = 0 : i64, input = "buf", scale = 2 : i64}], maximum = 64 : i64, minimum = 1 : i64, name = "s0", type = "index"}, {inputs = [{dimension = 1 : i64, input = "buf", scale = 1 : i64}], maximum = 64 : i64, minimum = 1 : i64, name = "s1", type = "index"}, {maximum = 4096 : i64, minimum = 1 : i64, name = "s0_s1", product = ["s0", "s1"], type = "index"}]} {
 // STRIDED-IDENTITY: failed to legalize operation 'ggml.reshape'
-func.func @strided_identity(%mask: tensor<1x1x?x?xf16, #strided> {ggml.source_name = "mask"})
+func.func @strided_identity(%buf: tensor<1x1x?x?xf16, #buf> {ggml.source_name = "buf"})
     -> tensor<1x1x?x?xf16, #dense> {
-  %r = ggml.reshape %mask
+  %v = ggml.view %buf
+    : (tensor<1x1x?x?xf16, #buf>) -> tensor<1x1x?x?xf16, #strided>
+  %r = ggml.reshape %v
     : (tensor<1x1x?x?xf16, #strided>) -> tensor<1x1x?x?xf16, #dense>
   return %r : tensor<1x1x?x?xf16, #dense>
 }
