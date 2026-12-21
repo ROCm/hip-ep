@@ -275,3 +275,42 @@ module {
     return %c, %q : tensor<1x128x64x64xf32>, tensor<1x128x64x64xi8>
   }
 }
+
+// -----
+
+// A custom-spelled quantization op (com.microsoft QLinearAdd via onnx.Custom)
+// also makes the whole mixed module off limits, big fp32 conv included.
+// CHECK-LABEL: func.func @unsupported_custom_quant_op
+// CHECK-NOT: f16
+// CHECK-NOT: onnx.Cast
+module {
+  func.func @unsupported_custom_quant_op(%x: tensor<1x128x64x64xf32>, %a: tensor<1x8xi8>, %b: tensor<1x8xi8>) -> (tensor<1x128x64x64xf32>, tensor<1x8xi8>) {
+    %wf = "onnx.Constant"() {value = dense<0.5> : tensor<128x128x3x3xf32>} : () -> tensor<128x128x3x3xf32>
+    %s = "onnx.Constant"() {value = dense<0.1> : tensor<f32>} : () -> tensor<f32>
+    %z = "onnx.Constant"() {value = dense<0> : tensor<i8>} : () -> tensor<i8>
+    %q = "onnx.Custom"(%a, %s, %z, %b, %s, %z, %s, %z) {
+      domain_name = "com.microsoft", function_name = "QLinearAdd"
+    } : (tensor<1x8xi8>, tensor<f32>, tensor<i8>, tensor<1x8xi8>, tensor<f32>, tensor<i8>, tensor<f32>, tensor<i8>) -> tensor<1x8xi8>
+    %c = "onnx.Conv"(%x, %wf) {kernel_shape = [3, 3], strides = [1, 1], pads = [1, 1, 1, 1], dilations = [1, 1], group = 1 : i64} : (tensor<1x128x64x64xf32>, tensor<128x128x3x3xf32>) -> tensor<1x128x64x64xf32>
+    return %c, %q : tensor<1x128x64x64xf32>, tensor<1x8xi8>
+  }
+}
+
+// -----
+
+// A zero-row Gemm in a module containing Q/DQ must not divide by zero when
+// selectRegions estimates anchor FLOPs (both non-transposed and transA = 1).
+// CHECK-LABEL: func.func @zero_row_gemm_in_qdq_module
+// CHECK-NOT: f16
+// CHECK-NOT: onnx.Cast
+module {
+  func.func @zero_row_gemm_in_qdq_module(%a: tensor<0x8xf32>, %at: tensor<8x0xf32>, %x: tensor<1x8xf32>) -> (tensor<0x16xf32>, tensor<0x16xf32>, tensor<1x8xi8>) {
+    %s = "onnx.Constant"() {value = dense<0.1> : tensor<f32>} : () -> tensor<f32>
+    %z = "onnx.Constant"() {value = dense<0> : tensor<i8>} : () -> tensor<i8>
+    %b = "onnx.Constant"() {value = dense<0.5> : tensor<8x16xf32>} : () -> tensor<8x16xf32>
+    %q = "onnx.QuantizeLinear"(%x, %s, %z) : (tensor<1x8xf32>, tensor<f32>, tensor<i8>) -> tensor<1x8xi8>
+    %g0 = "onnx.Gemm"(%a, %b) : (tensor<0x8xf32>, tensor<8x16xf32>) -> tensor<0x16xf32>
+    %g1 = "onnx.Gemm"(%at, %b) {transA = 1 : si64} : (tensor<8x0xf32>, tensor<8x16xf32>) -> tensor<0x16xf32>
+    return %g0, %g1, %q : tensor<0x16xf32>, tensor<0x16xf32>, tensor<1x8xi8>
+  }
+}
