@@ -13,8 +13,10 @@ grid, and "dispatcher_override" where the dispatcher chose the launch.
 Forced points that launch the built-in schedule's kernel and grid were not
 timed; the built-in record stands for them.
 
-Checks: no stops recorded; every record's launch matched its prediction;
-every point has exactly one built-in record.
+Checks: no stops recorded; every record was timed under the sweep's
+measurement protocol (records.load), which the provenance names; every
+record's launch matched its prediction; every point has exactly one built-in
+record.
 
 Writes TUNING/sources/<target>-<encoding>-f32-<tag>.jsonl.gz (records sorted
 by N, K, M and config; gzip with mtime 0, so the bytes are reproducible) and
@@ -27,7 +29,14 @@ import hashlib
 import io
 import json
 
-from config import COLD_BYTES, WARMUPS, source_commit
+from config import (
+    COLD_BYTES,
+    MEASUREMENT_PROTOCOL,
+    WARMUP_SECONDS,
+    WARMUPS,
+    source_commit,
+)
+import records
 
 F32_POLICY = "packed_matmul.f32_io.f16_operands.accum_f32.tree"
 
@@ -42,8 +51,7 @@ def _records(settings, encoding):
     if stops.exists() and stops.read_text().strip():
         raise SystemExit(f"{encoding}: stops recorded in {stops}")
     chosen = {}
-    for line in (run / "results.jsonl").read_text().splitlines():
-        r = json.loads(line)
+    for r in records.load(run / "results.jsonl"):
         if r["storage"] != "f32" or r["repeat"] not in (0, 2):
             continue
         if not r["prediction_match"]:
@@ -125,7 +133,8 @@ def run(settings, tag, sources_dir, encodings=None):
         "builds": builds,
         "protocol": {
             "timing": "rocprofv3 kernel time, median of the samples",
-            "warmups": WARMUPS,
+            "warmups": f"at least {WARMUPS} launches, then until the warm-up's measured time reaches {WARMUP_SECONDS} s, per M",
+            "measurement_protocol": MEASUREMENT_PROTOCOL,
             "cold_bytes": COLD_BYTES,
             "samples": "5 per point; 25 where the resample stage selected it",
             "launches": "every launch checked against its CPU prediction",
