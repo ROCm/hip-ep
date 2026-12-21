@@ -47,6 +47,21 @@ void ShapeSolver::declareProduct(StringRef product, StringRef a, StringRef b) {
     into->declareProduct(name, x, y);
 }
 
+void ShapeSolver::declareRequestProduct(StringRef product, const Expr &a,
+                                        const Expr &b) {
+  requestProducts.try_emplace(saver.save(product), a, b);
+}
+
+bool ShapeSolver::isMadeOfFreeInputs(const Expr &expression) const {
+  const Expr resolved = resolve(expression);
+  return !resolved.isConstant() &&
+         llvm::all_of(resolved.terms, [&](const auto &term) {
+           auto unknown = unknowns.find(term.first);
+           return unknown != unknowns.end() &&
+                  unknown->second.origin == Origin::Input && isFree(term.first);
+         });
+}
+
 std::optional<int64_t> ShapeSolver::valueOf(StringRef name) const {
   auto found = unknowns.find(name);
   if (found == unknowns.end())
@@ -362,6 +377,13 @@ bool ShapeSolver::pin(Origin origin, bool zeroOnly, bool undecidedOnly) {
           return other == unknowns.end() ||
                  other->second.origin == Origin::Input;
         }))
+      continue;
+    // A product of what a request makes, while that is free, is decided by
+    // it: pinned, it would fix its factors with it.
+    if (auto request = requestProducts.find(name);
+        undecidedOnly && request != requestProducts.end() &&
+        isMadeOfFreeInputs(request->second.first) &&
+        isMadeOfFreeInputs(request->second.second))
       continue;
     any = fix(name) || any;
   }

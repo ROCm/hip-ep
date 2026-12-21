@@ -50,6 +50,8 @@
 
 #include <algorithm>
 #include <array>
+#include <cstdio>
+#include <cstdlib>
 #include <limits>
 #include <memory>
 #include <numeric>
@@ -276,6 +278,25 @@ private:
   /// An extent `op` chose: a number of one or none, else an unknown.
   Expr choose(Operation *op, char role, unsigned index, int64_t value);
 
+  /// `a` times `b`, two unknowns multiplied named as one unknown of its own
+  /// (Origin::Product) equal to them: the same product wherever and whenever
+  /// it is met, and never one name for two. Recorded in `mergedProducts` when
+  /// `merged`.
+  std::optional<Expr> nameProduct(Operation *op, const Expr &a, const Expr &b,
+                                  bool merged);
+  /// Result extents `dimension` and the next of a reshape that are a merged
+  /// product of the source (mergedProducts), split back: its factors, the
+  /// first innermost.
+  std::optional<std::pair<Expr, Expr>> splitExtents(const Shape &source,
+                                                    ArrayRef<int64_t> observed,
+                                                    unsigned dimension);
+  /// Result extent `dimension` of a reshape that is a run of whole source
+  /// extents, two or more of them varying (an image's columns and rows of
+  /// patches as its tokens): their product, its unknowns' products named.
+  std::optional<Expr> mergedExtents(Operation *op, const Shape &source,
+                                    ArrayRef<int64_t> observed,
+                                    unsigned dimension);
+
   /// Hands `lhs` = `rhs` to the solver. A contradiction, which only a wrong
   /// rule makes, is kept to be reported on `op`.
   LogicalResult equate(Operation *op, ArrayRef<Product> lhs,
@@ -352,6 +373,20 @@ private:
     std::optional<Expr> width;
   };
   std::vector<StepStates> stepStates;
+  /// The products of varying extents a reshape merged into one
+  /// (mergedExtents): the product's name and its two factors. What a request
+  /// makes, not a size the capture fixes: inferring, which classes they join
+  /// is written beside the classes (`ggml.inferred_products`).
+  struct MergedProduct {
+    std::string name;
+    Expr a, b;
+  };
+  std::vector<MergedProduct> mergedProducts;
+  /// Of each declared product a reshape made of two whole extents (an
+  /// image's columns and rows of patches as its tokens), the innermost
+  /// factor: what a reshape splitting it back has first, where the two are
+  /// alike in the capture (a square image).
+  llvm::StringMap<StringRef> innerFactors;
   /// The first operation a round could not derive, and why.
   Operation *stuck = nullptr;
   std::string stuckReason;
@@ -823,28 +858,9 @@ LogicalResult Symbolizer::deriveNode(Operation *op) {
     // unknown of its own, equal to it, so that what follows still derives.
     // It is named by its factors: the same product wherever and whenever it
     // is met, and never one name for two.
-    const auto describe = [](const Expr &expression) {
-      std::string text = std::to_string(expression.offset);
-      for (const auto &[name, coefficient] : expression.terms)
-        text += "+" + std::to_string(coefficient) + "*" + name.str();
-      return text;
-    };
     arithmetic.unknownProduct = [&](const Expr &a,
                                     const Expr &b) -> std::optional<Expr> {
-      FailureOr<int64_t> left = solver->evaluate(a);
-      FailureOr<int64_t> right = solver->evaluate(b);
-      int64_t value = 0;
-      if (failed(left) || failed(right) ||
-          llvm::MulOverflow(*left, *right, value))
-        return std::nullopt;
-      std::string first = describe(a), second = describe(b);
-      if (second < first)
-        std::swap(first, second);
-      const Expr named = solver->resolve(solver->declare(
-          "%(" + first + ")*(" + second + ")", value, Origin::Product));
-      if (failed(equate(op, {Product{named}}, {Product{a, b}})))
-        return std::nullopt;
-      return named;
+      return nameProduct(op, a, b, /*merged=*/false);
     };
     ruled = rule.deriveResultShape(derivation);
     arithmetic.unknownProduct = nullptr;
@@ -915,6 +931,119 @@ ShapeSolver::Expr Symbolizer::unknown(Operation *op, char role, unsigned index,
   const std::string name =
       "%" + std::to_string(ordinals.lookup(op)) + role + std::to_string(index);
   return solver->resolve(solver->declare(name, value, origin));
+}
+
+std::optional<ShapeSolver::Expr> Symbolizer::nameProduct(Operation *op,
+                                                         const Expr &a,
+                                                         const Expr &b,
+                                                         bool merged) {
+  FailureOr<int64_t> left = solver->evaluate(a);
+  FailureOr<int64_t> right = solver->evaluate(b);
+  int64_t value = 0;
+  if (failed(left) || failed(right) || llvm::MulOverflow(*left, *right, value))
+    return std::nullopt;
+  const auto describe = [](const Expr &expression) {
+    std::string text = std::to_string(expression.offset);
+    for (const auto &[name, coefficient] : expression.terms)
+      text += "+" + std::to_string(coefficient) + "*" + name.str();
+    return text;
+  };
+  std::string first = describe(a), second = describe(b);
+  if (second < first)
+    std::swap(first, second);
+  const std::string name = "%(" + first + ")*(" + second + ")";
+  const Expr named =
+      solver->resolve(solver->declare(name, value, Origin::Product));
+  if (failed(equate(op, {Product{named}}, {Product{a, b}})))
+    return std::nullopt;
+  if (merged) {
+    solver->declareRequestProduct(name, a, b);
+    if (llvm::none_of(mergedProducts, [&](const MergedProduct &product) {
+          return product.name == name;
+        }))
+      mergedProducts.push_back({name, a, b});
+  }
+  return named;
+}
+
+std::optional<std::pair<ShapeSolver::Expr, ShapeSolver::Expr>>
+Symbolizer::splitExtents(const Shape &source, ArrayRef<int64_t> observed,
+                         unsigned dimension) {
+  if (mergedProducts.empty() || dimension + 1 >= kGgmlRank)
+    return std::nullopt;
+  int64_t start = 1;
+  for (unsigned below : llvm::seq<unsigned>(dimension))
+    if (llvm::MulOverflow(start, observed[below], start))
+      return std::nullopt;
+  int64_t sourceStart = 1;
+  unsigned k = 0;
+  for (; k < kGgmlRank && sourceStart < start; ++k) {
+    const int64_t extent = at(source[k]);
+    if (extent <= 0 || llvm::MulOverflow(sourceStart, extent, sourceStart))
+      return std::nullopt;
+  }
+  if (arithmetic.hasFailure() || sourceStart != start || k >= kGgmlRank)
+    return std::nullopt;
+  const Expr whole = solver->resolve(source[k]);
+  for (const MergedProduct &product : mergedProducts) {
+    const Expr named = solver->resolve(symbol(product.name));
+    if (!named.hasSameTerms(whole) || named.offset != whole.offset)
+      continue;
+    const Expr a = solver->resolve(product.a), b = solver->resolve(product.b);
+    if (at(a) == observed[dimension] && at(b) == observed[dimension + 1] &&
+        !arithmetic.hasFailure())
+      return std::make_pair(a, b);
+  }
+  arithmetic.clearFailure();
+  return std::nullopt;
+}
+
+std::optional<ShapeSolver::Expr>
+Symbolizer::mergedExtents(Operation *op, const Shape &source,
+                          ArrayRef<int64_t> observed, unsigned dimension) {
+  // Where the result extent begins, in elements, and the source extent that
+  // begins there.
+  int64_t start = 1;
+  for (unsigned below : llvm::seq<unsigned>(dimension))
+    if (llvm::MulOverflow(start, observed[below], start))
+      return std::nullopt;
+  int64_t sourceStart = 1;
+  unsigned first = 0;
+  for (; first < kGgmlRank && sourceStart < start; ++first) {
+    const int64_t extent = at(source[first]);
+    if (extent <= 0 || llvm::MulOverflow(sourceStart, extent, sourceStart))
+      return std::nullopt;
+  }
+  if (arithmetic.hasFailure() || sourceStart != start)
+    return std::nullopt;
+  // The whole source extents from there that make it.
+  int64_t value = 1;
+  unsigned varying = 0;
+  SmallVector<Expr, kGgmlRank> factors;
+  for (unsigned k = first; k < kGgmlRank && value < observed[dimension]; ++k) {
+    const int64_t extent = at(source[k]);
+    if (extent <= 0 || llvm::MulOverflow(value, extent, value))
+      return std::nullopt;
+    if (!isConstant(source[k]))
+      ++varying;
+    factors.push_back(source[k]);
+  }
+  if (arithmetic.hasFailure() || value != observed[dimension] || varying < 2)
+    return std::nullopt;
+  Expr made = constant(1);
+  for (const Expr &factor : factors) {
+    if (isConstant(made) || isConstant(factor)) {
+      made = arithmetic.multiply(made, factor);
+      if (arithmetic.hasFailure())
+        return std::nullopt;
+      continue;
+    }
+    std::optional<Expr> named = nameProduct(op, made, factor, /*merged=*/true);
+    if (!named)
+      return std::nullopt;
+    made = *named;
+  }
+  return made;
 }
 
 ShapeSolver::Expr Symbolizer::choose(Operation *op, char role, unsigned index,
@@ -989,12 +1118,33 @@ std::optional<Shape> Symbolizer::redraw(Operation *op, const Shape &source,
                                         ArrayRef<int64_t> observed) {
   unmatchedExtents.clear();
   std::optional<Shape> result = relayout(source, observed);
-  // (One too: blocks of rows a step of few tokens has only one of are as
-  // many as another step has.)
-  if (result)
-    for (unsigned dimension : unmatchedExtents)
+  // A run of whole source extents merged into one is their product, which
+  // the request makes. Any other is a size of its own (one too: blocks of
+  // rows a step of few tokens has only one of are as many as another step
+  // has).
+  // A merged product split back into its factors (the tokens laid out as
+  // the image's columns and rows again) is those factors.
+  if (result) {
+    SmallVector<bool, kGgmlRank> drawn(kGgmlRank, false);
+    for (unsigned dimension : unmatchedExtents) {
+      if (drawn[dimension])
+        continue;
+      if (std::optional<std::pair<Expr, Expr>> factors =
+              splitExtents(source, observed, dimension)) {
+        (*result)[dimension] = factors->first;
+        (*result)[dimension + 1] = factors->second;
+        drawn[dimension] = drawn[dimension + 1] = true;
+        continue;
+      }
+      if (std::optional<Expr> merged =
+              mergedExtents(op, source, observed, dimension)) {
+        (*result)[dimension] = *merged;
+        continue;
+      }
       (*result)[dimension] =
           unknown(op, 'r', dimension, observed[dimension], Origin::Extent);
+    }
+  }
   if (!result) {
     // No source extent survives where it is clear which: each is a size of
     // its own, which what else the graph requires decides.
@@ -1593,16 +1743,12 @@ std::optional<Shape> Symbolizer::relayout(const Shape &source,
                             " matches several source extents");
       return std::nullopt;
     }
+    // A capture where an extent happens to be one carries no evidence of
+    // which it is: every constant extent of one matches it just as well. The
+    // dimension is a size of its own, which the rest decides.
+    if (!matches.empty() && extent == 1)
+      matches.clear();
     if (!matches.empty()) {
-      // A capture where the symbol happens to equal one carries no evidence:
-      // every constant extent of one matches it just as well.
-      if (extent == 1) {
-        arithmetic.unresolved(
-            "dimension " + Twine(dimension) +
-            " is degenerate in this capture; a symbol whose value is one is "
-            "indistinguishable from a constant");
-        return std::nullopt;
-      }
       result.push_back(*matches.front());
     } else {
       result.push_back(constant(extent));
@@ -1709,6 +1855,8 @@ Symbolizer::relayoutByBoundaries(const Shape &source,
   Shape result;
   Expr below = constant(1);
   int64_t belowValue = 1;
+  // The source boundary the dimension below ends at, when it ends at one.
+  unsigned belowAt = 0;
   // Where the dimension below ends inside a source extent (a sequence's
   // tokens in the step's): that extent and the factor of it below.
   std::optional<std::pair<unsigned, Expr>> inside;
@@ -1742,6 +1890,20 @@ Symbolizer::relayoutByBoundaries(const Shape &source,
               !llvm::any_of(factors,
                             [&](const Expr &f) { return same(f, candidate); }))
             factors.push_back(candidate);
+        // A product made of two whole extents splits back as it was made.
+        if (factors.size() > 1)
+          if (std::optional<std::pair<StringRef, int64_t>> whole =
+                  source[k].getSingleTerm();
+              whole && whole->second == 1 && source[k].offset == 0)
+            if (auto inner = innerFactors.find(whole->first);
+                inner != innerFactors.end())
+              if (auto first =
+                      llvm::find_if(factors,
+                                    [&](const Expr &f) {
+                                      return same(f, symbol(inner->second));
+                                    });
+                  first != factors.end())
+                factors = {*first};
         if (factors.size() != 1) {
           arithmetic.unresolved("dimension " + Twine(dimension) +
                                 " splits extent " + Twine(k) + " in " +
@@ -1780,9 +1942,22 @@ Symbolizer::relayoutByBoundaries(const Shape &source,
                             sizes + ")");
       return std::nullopt;
     }
+    // Two whole source extents of one symbol each made one: a declared
+    // product, its inner factor remembered.
+    if (!inside && !endsInside && boundaryAt && *boundaryAt == belowAt + 2)
+      if (std::optional<std::pair<StringRef, int64_t>> made =
+              extent->getSingleTerm();
+          made && made->second == 1 && extent->offset == 0 &&
+          arithmetic.factorsOf(made->first))
+        if (std::optional<std::pair<StringRef, int64_t>> first =
+                source[belowAt].getSingleTerm();
+            first && first->second == 1 && source[belowAt].offset == 0)
+          innerFactors[made->first] = first->first;
     result.push_back(*extent);
     below = *boundary;
     belowValue = reach;
+    if (boundaryAt)
+      belowAt = *boundaryAt;
     inside = endsInside;
   }
   if (!same(below, bounds.back())) {
@@ -2002,8 +2177,33 @@ void Symbolizer::writeInferred() {
     rangeAttributes.push_back(builder.getNamedAttr(
         entry.getKey(), builder.getDenseI64ArrayAttr(
                             {entry.second.first, entry.second.second})));
+  // A class that is the product of two others (an image's tokens, its
+  // columns times its rows of patches), by the classes' guesses.
+  const auto guessOf = [&](const Expr &expression) -> std::optional<StringRef> {
+    const Expr resolved = solver->resolve(expression);
+    std::optional<std::pair<StringRef, int64_t>> term =
+        resolved.getSingleTerm();
+    if (!term || term->second != 1 || resolved.offset != 0 ||
+        !llvm::is_contained(declaredOrder, term->first))
+      return std::nullopt;
+    return term->first;
+  };
+  llvm::StringMap<std::pair<StringRef, StringRef>> productClasses;
+  for (const MergedProduct &product : mergedProducts) {
+    std::optional<StringRef> whole = guessOf(symbol(product.name));
+    std::optional<StringRef> a = guessOf(product.a), b = guessOf(product.b);
+    if (whole && a && b && *whole != *a && *whole != *b)
+      productClasses.try_emplace(*whole, *a, *b);
+  }
+  SmallVector<NamedAttribute> productAttributes;
+  for (const auto &entry : productClasses)
+    productAttributes.push_back(builder.getNamedAttr(
+        entry.getKey(),
+        builder.getStrArrayAttr({entry.second.first, entry.second.second})));
   if (auto module = function->getParentOfType<ModuleOp>()) {
     module->setAttr("ggml.inferred", builder.getDictionaryAttr(classes));
+    module->setAttr("ggml.inferred_products",
+                    builder.getDictionaryAttr(productAttributes));
     module->setAttr("ggml.inferred_bounds",
                     builder.getDictionaryAttr(rangeAttributes));
   }

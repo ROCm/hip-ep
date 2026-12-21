@@ -70,3 +70,26 @@ func.func @varying_inward(%x: tensor<1x?x?x1xf32, #columns> {ggml.source_name = 
   return %r : tensor<1x1x?x?xf32, #rows>
 }
 }
+
+// -----
+
+// An image's patches read as its tokens: the tokens' extent is the declared
+// product of the columns and the rows, computed from them.
+
+#image = #ggml.layout<ne = [8, 1*s0, 1*s1, 1], nb = [4, 32, 32*s0, 32*s0_s1], offset = 0>
+#tokens = #ggml.layout<ne = [8, 1*s0_s1, 1, 1], nb = [4, 32, 32*s0_s1, 32*s0_s1], offset = 0>
+
+module attributes {ggml.symbols = [{inputs = [{dimension = 1 : i64, input = "x", scale = 1 : i64}], maximum = 64 : i64, minimum = 1 : i64, name = "s0", type = "index"}, {inputs = [{dimension = 2 : i64, input = "x", scale = 1 : i64}], maximum = 64 : i64, minimum = 1 : i64, name = "s1", type = "index"}, {maximum = 4096 : i64, minimum = 1 : i64, name = "s0_s1", product = ["s0", "s1"], type = "index"}]} {
+// CHECK-LABEL: func.func @image_tokens(
+// CHECK-SAME: %[[X:[^:]+]]: tensor<1x?x?x8xf32>
+// CHECK: arith.muli
+// CHECK: tensor.reshape %[[X]]
+// CHECK-SAME: -> tensor<1x1x?x8xf32>
+// CHECK-NOT: ggml.
+func.func @image_tokens(%x: tensor<1x?x?x8xf32, #image> {ggml.source_name = "x"})
+    -> tensor<1x1x?x8xf32, #tokens> {
+  %t = ggml.reshape %x
+    : (tensor<1x?x?x8xf32, #image>) -> tensor<1x1x?x8xf32, #tokens>
+  return %t : tensor<1x1x?x8xf32, #tokens>
+}
+}

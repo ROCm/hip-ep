@@ -1187,12 +1187,32 @@ static FailureOr<Value> contResultShape(ggml::ContOp op, Value input,
       return failure();
     dynamicExtent = arith::ConstantIndexOp::create(
         rewriter, loc, *inputProduct / *resultProduct);
-  } else {
+  }
+  // Otherwise each varying extent of the result as its layout states it, in
+  // the request's symbols (an image's columns and rows of its tokens): what
+  // the symbolizer derived, which keeps the elements.
+  SmallVector<Value, 4> stated(resultType.getRank());
+  if (!dynamicExtent && !resultDynamic.empty()) {
+    SymbolValues symbols(op, rewriter);
+    for (int64_t dimension : resultDynamic) {
+      std::optional<ggml::ShapeExprView> extent =
+          ggml::getShapeExprView(getGgmlDimensionExpression(
+              op.getResult(), dimension, resultType.getRank()));
+      OpFoldResult size = extent && !extent->isConstant()
+                              ? symbols.materializeSize(*extent)
+                              : OpFoldResult();
+      if (!size)
+        return failure();
+      stated[dimension] = getValueOrCreateConstantIndexOp(rewriter, loc, size);
+    }
+  } else if (!dynamicExtent &&
+             !(inputDynamic.empty() && resultDynamic.empty())) {
     return failure();
   }
   SmallVector<Value> extents;
   for (int64_t dimension : llvm::seq<int64_t>(resultType.getRank())) {
-    Value extent = resultType.isDynamicDim(dimension)
+    Value extent = stated[dimension] ? stated[dimension]
+                   : resultType.isDynamicDim(dimension)
                        ? dynamicExtent
                        : arith::ConstantIndexOp::create(
                              rewriter, loc, resultType.getDimSize(dimension));

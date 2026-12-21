@@ -20,6 +20,7 @@
 
 #include "GgmlToHipUtils.h"
 #include "hip/Dialect/Ggml/IR/GgmlSymbols.h"
+#include "mlir/Dialect/Arith/Utils/Utils.h"
 #include "mlir/Interfaces/ViewLikeInterface.h"
 #include "llvm/ADT/Sequence.h"
 #include "llvm/ADT/SmallVector.h"
@@ -232,7 +233,29 @@ buildSafeReshapeShape(Operation *op, Value input, RankedTensorType inputType,
         found = true;
         break;
       }
-      if (!found)
+      if (!found) {
+        matched.assign(kGgmlRank, std::nullopt);
+        return false;
+      }
+    }
+    return true;
+  };
+
+  // Each varying extent of the result as its layout states it, in the
+  // request's symbols (an image's tokens, its columns times its rows; its
+  // columns and rows again): what the symbolizer derived, which keeps the
+  // elements.
+  SmallVector<OpFoldResult, 4> stated(kGgmlRank);
+  const auto stateVarying = [&]() {
+    SymbolValues symbols(op, rewriter);
+    for (int64_t dimension : resultDynamic) {
+      std::optional<mlir::ggml::ShapeExprView> extent =
+          mlir::ggml::getShapeExprView(getGgmlDimensionExpression(
+              op->getResult(0), dimension, kGgmlRank));
+      if (!extent || extent->isConstant())
+        return false;
+      stated[dimension] = symbols.materializeSize(*extent);
+      if (!stated[dimension])
         return false;
     }
     return true;
@@ -259,7 +282,7 @@ buildSafeReshapeShape(Operation *op, Value input, RankedTensorType inputType,
     resultDynamicExtent = arith::DivUIOp::create(
         rewriter, op->getLoc(), extent,
         arith::ConstantIndexOp::create(rewriter, op->getLoc(), *factor));
-  } else {
+  } else if (resultDynamic.empty() || !stateVarying()) {
     return failure();
   }
 
@@ -270,6 +293,9 @@ buildSafeReshapeShape(Operation *op, Value input, RankedTensorType inputType,
     if (matched[i]) {
       extent =
           tensor::DimOp::create(rewriter, op->getLoc(), input, *matched[i]);
+    } else if (stated[i]) {
+      extent =
+          getValueOrCreateConstantIndexOp(rewriter, op->getLoc(), stated[i]);
     } else if (resultType.isDynamicDim(i)) {
       extent = resultDynamicExtent;
     } else {

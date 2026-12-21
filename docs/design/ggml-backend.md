@@ -162,7 +162,7 @@ what it views, depth first), then the node -, and the library checks it;
    with: a split no code fits is compiled with the symbols derived at its
    sizes, where a size of one is no symbol (a decode step's code is for one
    token). A split of a structure whose dynamic-shape code does not fit it
-   (an encoder's image of another size than its warm-up's) gets static-shape
+   (a graph of another structure at some size) gets static-shape
    code, and its signature is listed in `d<dynamic signature>.static`: the
    latest of those (`HIPEP_BACKEND_PRELOAD_SIZES`, 8; 0 none) are loaded with
    the structure's dynamic-shape code - when a reserved graph is prepared,
@@ -264,7 +264,15 @@ Steps of two tokens to one fewer than the slots are then one dynamic-shape
 code, and steps of as many or more - a whole speculative step, a prompt -
 another. A product of two unknowns a rule makes (a head's width times the
 heads) is an unknown of its own until its factors are numbers. Inputs whose
-product is a number (a head's width times the heads) are that number. Each
+product is a number (a head's width times the heads) are that number - but a
+reshape's run of whole extents, two or more of them varying, merged into one
+(an image's columns and rows of patches as its tokens) is their product, which
+the request makes: it is not fixed at the capture's number, a reshape that
+splits it back gets its factors (the inner first, also where a square image
+captured both alike), and a class of guesses it is (the positions' count) is
+inferred their product (`ggml.inferred_products`) and carried by the factors'
+declared product symbol, so that an encoder's images of any size are one
+dynamic-shape code. Each
 class of guesses left is a symbol, read where it enters and bounded where the
 views stay inside their sources (a cache's window no wider than the cache; code
 of as many rows as the furthest row read needs, a row of the step's padded

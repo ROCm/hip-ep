@@ -19,6 +19,8 @@
 // RUN: hip-mlir-opt %t/reshape-two.mlir --ggml-symbolize-shapes | FileCheck %s --check-prefix=RESHAPE-TWO
 // RUN: hip-mlir-opt %t/rows-in-blocks.mlir --ggml-symbolize-shapes | FileCheck %s --check-prefix=ROWS-IN-BLOCKS
 // RUN: hip-mlir-opt %t/copy.mlir --ggml-symbolize-shapes | FileCheck %s --check-prefix=COPY
+// RUN: hip-mlir-opt %t/image-infer.mlir --ggml-symbolize-shapes | FileCheck %s --check-prefix=IMAGE-INFER
+// RUN: hip-mlir-opt %t/image.mlir --ggml-symbolize-shapes | FileCheck %s --check-prefix=IMAGE
 
 //--- derive.mlir
 // The capture ran four tokens through a two-wide embedding of eight rows and
@@ -648,5 +650,92 @@ func.func @main_graph(
   %copied = "ggml.cpy"(%src, %dst) {ggml.value_id = 2 : i64}
       : (tensor<1x1x6x64xf32, #rows>, tensor<1x1x6x64xf32, #rows>) -> tensor<1x1x6x64xf32, #rows>
   return %copied : tensor<1x1x6x64xf32, #rows>
+}
+}
+
+//--- image-infer.mlir
+// Inferring, an image's patches [channels, columns, rows] read as its tokens
+// [channels, columns * rows], to which a position each adds a row of a table,
+// and read again as the image: the columns and the rows are what the request
+// makes, and the positions' count is their product - not a number the
+// tokens' would fix, and with it the columns and rows.
+
+// IMAGE-INFER: ggml.inferred = {g0 = 8 : i64, g1 = "g1", g2 = "g2", g3 = "g3"}
+// IMAGE-INFER: ggml.inferred_products = {g3 = ["g1", "g2"]}
+
+#patches = #ggml.layout<ne = [8, 3, 2, 1], nb = [4, 32, 96, 192], offset = 0>
+#tokens = #ggml.layout<ne = [8, 6, 1, 1], nb = [4, 32, 192, 192], offset = 0>
+#table = #ggml.layout<ne = [8, 100, 1, 1], nb = [4, 32, 3200, 3200], offset = 0>
+#positions = #ggml.layout<ne = [6, 1, 1, 1], nb = [4, 24, 24, 24], offset = 0>
+
+module attributes {ggml.infer_symbols, ggml.symbols = [
+    {name = "g0", inputs = [{input = "patches", dimension = 0 : i64}]},
+    {name = "g1", inputs = [{input = "patches", dimension = 1 : i64}]},
+    {name = "g2", inputs = [{input = "patches", dimension = 2 : i64}]},
+    {name = "g3", inputs = [{input = "positions", dimension = 0 : i64}]}]} {
+func.func @main_graph(%patches: tensor<1x2x3x8xf32, #patches> {
+      ggml.source_name = "patches", ggml.value_id = 0 : i64},
+    %table: tensor<1x1x100x8xf32, #table> {
+      ggml.source_name = "table", ggml.value_id = 1 : i64},
+    %positions: tensor<1x1x1x6xi32, #positions> {
+      ggml.source_name = "positions", ggml.value_id = 2 : i64})
+    -> tensor<1x2x3x8xf32, #patches> {
+  %tokens = "ggml.reshape"(%patches) {
+    ggml.value_id = 3 : i64
+  } : (tensor<1x2x3x8xf32, #patches>) -> tensor<1x1x6x8xf32, #tokens>
+  %placed = "ggml.get_rows"(%table, %positions) {
+    ggml.value_id = 4 : i64
+  } : (tensor<1x1x100x8xf32, #table>, tensor<1x1x1x6xi32, #positions>) -> tensor<1x1x6x8xf32, #tokens>
+  %sum = "ggml.add"(%tokens, %placed) {
+    ggml.value_id = 5 : i64
+  } : (tensor<1x1x6x8xf32, #tokens>, tensor<1x1x6x8xf32, #tokens>) -> tensor<1x1x6x8xf32, #tokens>
+  %image = "ggml.reshape"(%sum) {
+    ggml.value_id = 6 : i64
+  } : (tensor<1x1x6x8xf32, #tokens>) -> tensor<1x2x3x8xf32, #patches>
+  return %image : tensor<1x2x3x8xf32, #patches>
+}
+}
+
+//--- image.mlir
+// The same graph compiled with the image's columns and rows as symbols and
+// the positions' count their declared product: the tokens are the product,
+// and read again as the image they split back as they were made - the
+// columns first, also where a square image captured both alike.
+
+// IMAGE-DAG: #[[IMAGE:layout[0-9]*]] = #ggml.layout<ne = [8, 1*s0, 1*s1, 1]
+// IMAGE-DAG: #[[TOKENS:layout[0-9]*]] = #ggml.layout<ne = [8, 1*s0_s1, 1, 1]
+// IMAGE: ggml.reshape %arg0 {{.*}} -> tensor<1x1x?x8xf32, #[[TOKENS]]>
+// IMAGE: ggml.reshape %{{.*}} -> tensor<1x?x?x8xf32, #[[IMAGE]]>
+
+#patches = #ggml.layout<ne = [8, 3, 3, 1], nb = [4, 32, 96, 288], offset = 0>
+#tokens = #ggml.layout<ne = [8, 9, 1, 1], nb = [4, 32, 288, 288], offset = 0>
+#table = #ggml.layout<ne = [8, 100, 1, 1], nb = [4, 32, 3200, 3200], offset = 0>
+#positions = #ggml.layout<ne = [9, 1, 1, 1], nb = [4, 36, 36, 36], offset = 0>
+
+module attributes {ggml.symbols = [
+    {name = "s0", inputs = [{input = "patches", dimension = 1 : i64}]},
+    {name = "s1", inputs = [{input = "patches", dimension = 2 : i64}]},
+    {name = "s0_s1", product = ["s0", "s1"],
+     inputs = [{input = "positions", dimension = 0 : i64}]}]} {
+func.func @main_graph(%patches: tensor<1x3x3x8xf32, #patches> {
+      ggml.source_name = "patches", ggml.value_id = 0 : i64},
+    %table: tensor<1x1x100x8xf32, #table> {
+      ggml.source_name = "table", ggml.value_id = 1 : i64},
+    %positions: tensor<1x1x1x9xi32, #positions> {
+      ggml.source_name = "positions", ggml.value_id = 2 : i64})
+    -> tensor<1x3x3x8xf32, #patches> {
+  %tokens = "ggml.reshape"(%patches) {
+    ggml.value_id = 3 : i64
+  } : (tensor<1x3x3x8xf32, #patches>) -> tensor<1x1x9x8xf32, #tokens>
+  %placed = "ggml.get_rows"(%table, %positions) {
+    ggml.value_id = 4 : i64
+  } : (tensor<1x1x100x8xf32, #table>, tensor<1x1x1x9xi32, #positions>) -> tensor<1x1x9x8xf32, #tokens>
+  %sum = "ggml.add"(%tokens, %placed) {
+    ggml.value_id = 5 : i64
+  } : (tensor<1x1x9x8xf32, #tokens>, tensor<1x1x9x8xf32, #tokens>) -> tensor<1x1x9x8xf32, #tokens>
+  %image = "ggml.reshape"(%sum) {
+    ggml.value_id = 6 : i64
+  } : (tensor<1x1x9x8xf32, #tokens>) -> tensor<1x3x3x8xf32, #patches>
+  return %image : tensor<1x3x3x8xf32, #patches>
 }
 }
