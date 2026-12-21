@@ -97,9 +97,9 @@ public:
   void add_cpu_profile(const char *name, double cpu_start_us,
                        double cpu_ms) const;
 
-  // KV mirror (lib/Runtime/real/kv_mirror.h): install the caller's table for
-  // the next compute(), then drain the copies it issued. Both are no-ops when
-  // the artifact predates the hooks; set_kv_mirror() then returns false.
+  // Install the table before compute(), or pass nullptr to drain deferred
+  // copies before a non-mirrored Run. Both calls are no-ops when the artifact
+  // predates the hooks; set_kv_mirror() then returns false.
   bool set_kv_mirror(const void *table) const;
   int kv_mirror_finish() const;
 

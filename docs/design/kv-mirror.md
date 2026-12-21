@@ -52,8 +52,9 @@ means no mirror.
 - `active = 0` makes the EP ignore the table for that `Run`. onnxruntime-genai
   sets it to 1 right before each mirrored `Run` and back to 0 after it.
 - `flags = kKvMirrorMoreChunks` marks a `Run` followed by another chunk of the
-  same prompt. Its copies may still be in flight when it returns: later chunks
-  write other rows, and the state is copied only in the last chunk.
+  same prompt. On success all copies have been submitted, but may still be in
+  flight. Keep the source and destination buffers alive until the drain.
+  Later chunks write other rows, and the state is copied only in the last chunk.
 - Otherwise, when `Run` returns, every copy issued for this prompt is in host
   memory.
 - The EP sets `copied = 1` on each entry it copied, so the caller can detect a
@@ -66,7 +67,8 @@ means no mirror.
 1. `MlirCustomOp::Compute` reads the run option and installs the table with
    `hipdnn_ep_runtime_set_kv_mirror` before `inference_compute`. That call
    checks the table and the copy stream, and creates the events and the worker
-   thread on first use.
+   thread on first use. A missing, zero, inactive or rejected table drains
+   deferred copies **before** compute can reuse the buffers.
 2. Op wrappers that write cache or state tensors declare a `KvMirrorOnReturn`:
    when the wrapper returns, its kernels are enqueued, and the entries whose
    `device_base` is one of those tensors are collected. Hooked ops: group query
@@ -78,8 +80,9 @@ means no mirror.
 4. A worker thread waits for each event on the host and then enqueues the copies
    on the mirror's copy stream, one `hipMemcpyAsync` per row.
 5. After `inference_compute`, `hipdnn_ep_runtime_kv_mirror_finish` flushes what
-   is left and, unless the table has `kKvMirrorMoreChunks`, waits for the worker
-   and synchronizes the copy stream.
+   is left and waits for the worker's enqueue results, including the last job.
+   Only a successful `kKvMirrorMoreChunks` run skips copy-stream synchronization.
+   On failure the runtime drains the stream before returning the error.
 
 Design choices (the first three were measured on gfx1201):
 
@@ -124,9 +127,8 @@ Design choices (the first three were measured on gfx1201):
 `test/runtime/test_kv_mirror.cpp` runs `kv_mirror.cpp` against CPU stand-ins for
 the HIP calls it makes. It checks that an absent or inactive table does nothing,
 entry matching by pointer, per-row copies with pitches, one event per flush,
-the deferred drain and the full drain once the table is cleared, the use of the
-session's copy stream, the version check, the latched failure, and that the
-mirror stays off without the copy stream.
+the drain before non-mirrored compute, the session's copy stream, the version
+check, and latched worker failures on both intermediate and final chunks.
 
 End to end, onnxruntime-genai's `test/python/test_kv_mirror.py` and its
 `examples/c` `model_pd` example compare a prefill/decode handoff through the

@@ -87,11 +87,27 @@ void worker_loop(KvMirror *m, hipStream_t copy_stream) {
   }
 }
 
-// Waits until the worker has enqueued every copy handed to it.
-bool wait_jobs(KvMirror *m) {
-  std::unique_lock<std::mutex> lock(m->mu);
-  m->cv.wait(lock, [m] { return m->pending == 0; });
-  return !m->worker_failed;
+// Only device completion can be deferred. The last job can fail without a
+// subsequent flush to observe worker_failed, so always check its enqueue
+// result.
+void finish_copies(RuntimeState *state, KvMirror *m, bool more_chunks) {
+  if (!m || !m->in_flight)
+    return;
+  {
+    std::unique_lock<std::mutex> lock(m->mu);
+    m->cv.wait(lock, [m] { return m->pending == 0; });
+    if (m->worker_failed) {
+      fprintf(stderr, "error: hipdnn_ep kv_mirror: copy failed\n");
+      m->failed = true;
+    }
+  }
+  if (more_chunks && !m->failed)
+    return;
+  if (hipStreamSynchronize(state->kv_mirror_stream) != hipSuccess) {
+    fprintf(stderr, "error: hipdnn_ep kv_mirror: copy stream sync failed\n");
+    m->failed = true;
+  }
+  m->in_flight = false;
 }
 
 void destroy_mirror(RuntimeState *state) {
@@ -196,10 +212,33 @@ void hipdnn_ep_kv_mirror_flush(RuntimeState *state) {
     flush(state, static_cast<KvMirror *>(state->kv_mirror));
 }
 
-// Installs the mirror table for the next inference_compute, or clears it
-// (table == nullptr). A table that is inactive, has another magic or version,
-// or comes without the session's copy stream is not installed. Exported for
-// the EP; optional from its side.
+static bool usable_table(const RuntimeState *state, const KvMirrorTable *t) {
+  if (!t || !t->active)
+    return false;
+  // Not std::call_once: it needs thread-local symbols the runtime's JIT does
+  // not resolve.
+  if (!state->kv_mirror_stream) {
+    static std::atomic<bool> warned{false};
+    if (!warned.exchange(true))
+      fprintf(stderr, "error: hipdnn_ep kv_mirror: the session was created "
+                      "without the provider option kv_mirror=1; mirror "
+                      "disabled\n");
+    return false;
+  }
+  if (t->magic != kKvMirrorMagic || t->version != kKvMirrorVersion) {
+    static std::atomic<bool> warned{false};
+    if (!warned.exchange(true))
+      fprintf(stderr,
+              "error: hipdnn_ep kv_mirror: table magic 0x%08x version %u, "
+              "expected 0x%08x version %u; mirror disabled\n",
+              t->magic, t->version, kKvMirrorMagic, kKvMirrorVersion);
+    return false;
+  }
+  return true;
+}
+
+// Only a mirrored continuation can assume that the next compute writes
+// disjoint rows. Drain before a disabled Run can reuse either buffer.
 extern "C"
 #ifdef _WIN32
     __declspec(dllexport)
@@ -209,30 +248,14 @@ extern "C"
   if (!state)
     return;
   state->kv_mirror_table = nullptr;
+  auto *m = static_cast<KvMirror *>(state->kv_mirror);
   const auto *t = static_cast<const KvMirrorTable *>(table);
-  if (!t || !t->active)
-    return;
-  // Not std::call_once: it needs thread-local symbols the runtime's JIT does
-  // not resolve.
-  if (!state->kv_mirror_stream) {
-    static std::atomic<bool> warned{false};
-    if (!warned.exchange(true))
-      fprintf(stderr, "error: hipdnn_ep kv_mirror: the session was created "
-                      "without the provider option kv_mirror=1; mirror "
-                      "disabled\n");
+  if (!usable_table(state, t)) {
+    finish_copies(state, m, /*more_chunks=*/false);
     return;
   }
-  if (t->magic != kKvMirrorMagic || t->version != kKvMirrorVersion) {
-    static std::atomic<bool> warned{false};
-    if (!warned.exchange(true))
-      fprintf(stderr,
-              "error: hipdnn_ep kv_mirror: table magic 0x%08x version %u, "
-              "expected 0x%08x version %u; mirror disabled\n",
-              t->magic, t->version, kKvMirrorMagic, kKvMirrorVersion);
-    return;
-  }
-  auto *m = state->kv_mirror ? static_cast<KvMirror *>(state->kv_mirror)
-                             : create_mirror(state);
+  if (!m)
+    m = create_mirror(state);
   if (m->failed)
     return;
   m->collected.clear();
@@ -255,20 +278,7 @@ extern "C"
   if (t)
     flush(state, m); // tensors mirrored after the last flush of the Run
   state->kv_mirror_table = nullptr;
-  // Only a successful intermediate Run can rely on a following chunk.
-  // On error the caller may release both the source and destination.
-  const bool defer = t && (t->flags & kKvMirrorMoreChunks) && !m->failed;
-  if (m->in_flight && !defer) {
-    if (!wait_jobs(m)) {
-      fprintf(stderr, "error: hipdnn_ep kv_mirror: copy failed\n");
-      m->failed = true;
-    }
-    if (hipStreamSynchronize(state->kv_mirror_stream) != hipSuccess) {
-      fprintf(stderr, "error: hipdnn_ep kv_mirror: copy stream sync failed\n");
-      m->failed = true;
-    }
-    m->in_flight = false;
-  }
+  finish_copies(state, m, t && (t->flags & kKvMirrorMoreChunks));
   m->collected.clear();
   return m->failed ? -1 : 0;
 }

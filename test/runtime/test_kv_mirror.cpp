@@ -199,6 +199,7 @@ void testMoreChunksDefersTheDrain() {
   first.get()->flags = kKvMirrorMoreChunks;
   CHECK(s.run(first, {k.src.data()}) == 0);
   Fake f = snapshot();
+  CHECK(f.copies == 2); // The worker has submitted both heads.
   CHECK(f.syncs.count(&s.copy_stream) == 0);
 
   k.bind(last.entry(0), 4, 9);
@@ -208,8 +209,35 @@ void testMoreChunksDefersTheDrain() {
   CHECK(k.holds_only(0, 9));
 }
 
-// What MlirCustomOp::Compute does when compute throws: with the table cleared,
-// finish drains even a Run flagged kKvMirrorMoreChunks.
+// Before the next compute can overwrite the source, disabling the mirror must
+// drain even when the previous Run successfully deferred its stream sync.
+void testDisabledMirrorDrainsBeforeCompute() {
+  reset();
+  Session s;
+  Cache k(1, 8, 8, 4, 11);
+  Table t(1);
+  t.get()->flags = kKvMirrorMoreChunks;
+  k.bind(t.entry(0), 0, 4);
+  CHECK(s.run(t, {k.src.data()}) == 0);
+  hipdnn_ep_runtime_set_kv_mirror(s.state, nullptr);
+  CHECK(s.state->kv_mirror_table == nullptr);
+  CHECK(snapshot().syncs[&s.copy_stream] == 1);
+
+  CHECK(s.run(t, {k.src.data()}) == 0);
+  t.get()->active = 0;
+  hipdnn_ep_runtime_set_kv_mirror(s.state, t.get());
+  CHECK(s.state->kv_mirror_table == nullptr);
+  CHECK(snapshot().syncs[&s.copy_stream] == 2);
+
+  t.get()->active = 1;
+  CHECK(s.run(t, {k.src.data()}) == 0);
+  ++t.get()->version;
+  hipdnn_ep_runtime_set_kv_mirror(s.state, t.get());
+  CHECK(s.state->kv_mirror_table == nullptr);
+  CHECK(snapshot().syncs[&s.copy_stream] == 3);
+}
+
+// Clearing the table after an exception must also wait for pending jobs.
 void testClearedTableDrainsADeferredRun() {
   reset();
   Session s;
@@ -259,17 +287,19 @@ void testVersionMismatchDisablesTheMirror() {
   CHECK(snapshot().copies == 0);
 }
 
-void testCopyFailureIsLatched() {
+void testCopyFailureIsLatched(uint32_t flags) {
   reset();
   Session s;
   Cache k(1, 4, 4, 4, 23);
   Table t(1);
+  t.get()->flags = flags;
   k.bind(t.entry(0), 0, 4);
   {
     std::lock_guard<std::mutex> lock(mu);
     fake.fail_copy = true;
   }
   CHECK(s.run(t, {k.src.data()}) == -1);
+  CHECK(snapshot().syncs[&s.copy_stream] == 1);
   int copies = 0;
   {
     std::lock_guard<std::mutex> lock(mu);
@@ -335,10 +365,12 @@ int main() {
   testCopiesRowsWithPitches();
   testMatchesByDevicePointer();
   testMoreChunksDefersTheDrain();
+  testDisabledMirrorDrainsBeforeCompute();
   testClearedTableDrainsADeferredRun();
   testFailedIntermediateChunkDrainsEarlierCopies();
   testVersionMismatchDisablesTheMirror();
-  testCopyFailureIsLatched();
+  testCopyFailureIsLatched(0);
+  testCopyFailureIsLatched(kKvMirrorMoreChunks);
   testOffWithoutTheSessionCopyStream();
   if (failures) {
     std::fprintf(stderr, "%d check(s) failed\n", failures);

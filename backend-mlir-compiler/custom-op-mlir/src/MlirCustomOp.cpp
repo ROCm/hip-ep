@@ -885,10 +885,8 @@ void MlirCustomOp::Compute(const OrtApi *api, OrtKernelContext *context) const {
   // leaving it on the fast path costs ~1 ns.
   inference_state_->begin_compute();
 
-  // KV mirror table for this Run (lib/Runtime/real/kv_mirror.h), published by
-  // the caller as a hex address; "0" or no option means no mirror. Its copies
-  // must have landed before Run returns, because the caller refills the table
-  // and hands the rows to the decode side afterwards.
+  // Pass nullptr for "0" or an absent option too: the runtime must drain any
+  // deferred copies before a non-mirrored compute can overwrite their rows.
   const void *kv_mirror = nullptr;
   const std::string kv_mirror_option =
       context_->get_run_option("hipdnn_ep.kv_mirror", "");
@@ -896,9 +894,9 @@ void MlirCustomOp::Compute(const OrtApi *api, OrtKernelContext *context) const {
     kv_mirror = reinterpret_cast<const void *>(static_cast<uintptr_t>(
         std::strtoull(kv_mirror_option.c_str(), nullptr, 16)));
   }
-  const bool mirroring =
-      kv_mirror != nullptr && inference_state_->set_kv_mirror(kv_mirror);
-  if (kv_mirror != nullptr && !mirroring) {
+  const bool has_mirror_hooks = inference_state_->set_kv_mirror(kv_mirror);
+  const bool mirroring = kv_mirror && has_mirror_hooks;
+  if (kv_mirror && !has_mirror_hooks) {
     static std::once_flag warned;
     std::call_once(warned, [] {
       LOG(WARNING) << "hipdnn_ep.kv_mirror is set, but the loaded model "
@@ -914,9 +912,7 @@ void MlirCustomOp::Compute(const OrtApi *api, OrtKernelContext *context) const {
     compute_with_output_allocator(context);
   } catch (...) {
     if (mirroring) {
-      // Without the table, finish waits for every copy, even in a chunk
-      // flagged kKvMirrorMoreChunks: the caller may free the buffer once Run
-      // has thrown.
+      // Drain queued copies and discard any unflushed rows before rethrowing.
       (void)inference_state_->set_kv_mirror(nullptr);
       (void)inference_state_->kv_mirror_finish();
     }

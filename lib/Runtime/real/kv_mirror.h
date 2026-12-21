@@ -12,10 +12,9 @@
 // creates the copy stream next to the compute stream. The caller (OGA) owns the
 // layout. It publishes a KvMirrorTable through the run option
 // "hipdnn_ep.kv_mirror" (the table address, in hex) and refills the table
-// before each Run. The EP hands the table to the runtime before
-// inference_compute and drains the copy stream after it, so when Run returns
-// every copy issued so far is in host memory. A Run flagged
-// kKvMirrorMoreChunks skips that drain; its copies finish during the next Run.
+// before each Run. The EP waits for the worker to submit every copy. Only
+// successful kKvMirrorMoreChunks Runs defer copy-stream synchronization.
+// A final chunk drains before returning; a disabled Run drains before compute.
 
 #ifndef HIPDNN_EP_KV_MIRROR_H
 #define HIPDNN_EP_KV_MIRROR_H
