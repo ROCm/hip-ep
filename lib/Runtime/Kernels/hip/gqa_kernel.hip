@@ -2934,12 +2934,17 @@ gqa_flash_decode_reduce_kernel(
 // inputs are one tensor and K is not roped; the launcher's caller signals it
 // by passing the K cache as Vcache.
 //
-// Grid: (G, K_SPLITS, B). Block: HPG/16 * 2 waves. Emits the shared
+// HPG need not be a multiple of 16 (GLM-4.7-Flash: 20 heads at d=576, a
+// 512-wide latent plus 64 RoPE dims). The last head tile is then partial: its
+// spare rows read the last head's Q and are never written out. At d=576 three
+// waves split D, so each keeps 12 O tiles in registers instead of 18.
+//
+// Grid: (G, K_SPLITS, B). Block: ceil(HPG/16) * NWD waves. Emits the shared
 // [B, H, K_SPLITS, D+2] partials, combined by gqa_flash_decode_wide_reduce_kernel.
 template <int D, int HPG, int BKV>
 struct FlashDecodeWideLayout {
-  static constexpr int NWH   = HPG / kWmmaTile;  // 16-head tiles
-  static constexpr int NWD   = 2;                // waves splitting one tile's D
+  static constexpr int NWH   = (HPG + kWmmaTile - 1) / kWmmaTile;  // head tiles
+  static constexpr int NWD   = D > 320 ? 3 : 2;  // waves splitting one tile's D
   static constexpr int NW    = NWH * NWD;
   static constexpr int DSTR  = D + 8;    // halves; keeps rows 16 B aligned
   static constexpr int S_STR = BKV + 4;  // floats
@@ -2956,7 +2961,7 @@ struct FlashDecodeWideLayout {
 };
 
 template <int D, int HPG, int BKV, bool V_FROM_K>
-__global__ void __launch_bounds__(HPG / kWmmaTile * 2 * 32)
+__global__ void __launch_bounds__((FlashDecodeWideLayout<D, HPG, BKV>::NW * 32))
 gqa_flash_decode_wide_kernel(
     const __half* __restrict__ Q_in,   // [B, H, D]
     const __half* __restrict__ K_in,   // [B, G, max_seq, D]
@@ -2970,7 +2975,6 @@ gqa_flash_decode_wide_kernel(
   constexpr int NWD     = L::NWD;
   constexpr int NW      = L::NW;
   constexpr int THREADS = NW * 32;
-  static_assert(THREADS == HPG / kWmmaTile * 2 * 32, "matches __launch_bounds__");
   constexpr int DSTR    = L::DSTR;
   constexpr int S_STR   = L::S_STR;
   constexpr int P_STR   = L::P_STR;
@@ -2979,11 +2983,11 @@ gqa_flash_decode_wide_kernel(
   constexpr int N_TILES = BKV / kWmmaTile;
   constexpr int VPR     = D / 8;                 // 16 B vectors per row
   constexpr int KV_VECS = BKV * VPR / THREADS;   // per thread per tile
-  constexpr int Q_VECS  = HPG * VPR / THREADS;
-  static_assert(D % kWmmaTile == 0 && HPG % kWmmaTile == 0 &&
-                BKV % kWmmaTile == 0 && D_TILES % NWD == 0, "tile multiples");
-  static_assert((BKV * VPR) % THREADS == 0 && (HPG * VPR) % THREADS == 0,
-                "every thread stages the same number of vectors");
+  constexpr bool FULL_TILES = HPG % kWmmaTile == 0;
+  static_assert(D % kWmmaTile == 0 && BKV % kWmmaTile == 0 &&
+                D_TILES % NWD == 0, "tile multiples");
+  static_assert((BKV * VPR) % THREADS == 0,
+                "every thread stages the same number of K/V vectors");
 
   const int head_kv = __builtin_amdgcn_readfirstlane(blockIdx.x);
   const int split   = __builtin_amdgcn_readfirstlane(blockIdx.y);
@@ -3033,16 +3037,23 @@ gqa_flash_decode_wide_kernel(
 
   {
     const __half* q_src = Q_in + ((size_t)batch * H + (size_t)head_kv * HPG) * D;
-    bytes16 qv[Q_VECS];
-    #pragma unroll
-    for (int s = 0; s < Q_VECS; ++s) {
-      const int i = tid + s * THREADS;
-      qv[s] = *reinterpret_cast<const bytes16*>(q_src + (size_t)(i / VPR) * D + (i % VPR) * 8);
-    }
-    #pragma unroll
-    for (int s = 0; s < Q_VECS; ++s) {
-      const int i = tid + s * THREADS;
-      *reinterpret_cast<bytes16*>(&Q_lds[(i / VPR) * DSTR + (i % VPR) * 8]) = qv[s];
+    if constexpr ((HPG * VPR) % THREADS == 0) {
+      constexpr int Q_VECS = HPG * VPR / THREADS;
+      bytes16 qv[Q_VECS];
+      #pragma unroll
+      for (int s = 0; s < Q_VECS; ++s) {
+        const int i = tid + s * THREADS;
+        qv[s] = *reinterpret_cast<const bytes16*>(q_src + (size_t)(i / VPR) * D + (i % VPR) * 8);
+      }
+      #pragma unroll
+      for (int s = 0; s < Q_VECS; ++s) {
+        const int i = tid + s * THREADS;
+        *reinterpret_cast<bytes16*>(&Q_lds[(i / VPR) * DSTR + (i % VPR) * 8]) = qv[s];
+      }
+    } else {
+      for (int i = tid; i < HPG * VPR; i += THREADS)
+        *reinterpret_cast<bytes16*>(&Q_lds[(i / VPR) * DSTR + (i % VPR) * 8]) =
+            *reinterpret_cast<const bytes16*>(q_src + (size_t)(i / VPR) * D + (i % VPR) * 8);
     }
   }
   if (lane < 16) {
@@ -3054,6 +3065,7 @@ gqa_flash_decode_wide_kernel(
   const size_t kv_base = (static_cast<size_t>(batch) * G + head_kv) *
                          static_cast<size_t>(max_seq) * D;
   const _Float16* Qw = Q_lds + mt * 16 * DSTR;
+  const int q_lane = FULL_TILES ? wmma_lane : min(wmma_lane, HPG - 1 - mt * 16);
   const float scale_log2e = scale * LOG2E;
   const int num_tiles = (kv_end - kv_start + BKV - 1) / BKV;
   float8 O_frag[DT_W] = {};
@@ -3096,7 +3108,7 @@ gqa_flash_decode_wide_kernel(
       float8 s_frag = {};
       #pragma unroll
       for (int tk = dh * DT_W; tk < (dh + 1) * DT_W; ++tk) {
-        half16 qf = HALF16(Qw[wmma_lane * DSTR + tk * 16], pair);
+        half16 qf = HALF16(Qw[q_lane * DSTR + tk * 16], pair);
         half16 kf = HALF16(K_lds[(sj * 16 + wmma_lane) * DSTR + tk * 16], pair);
         s_frag = HIPDNN_WMMA_F32_16X16X16_F16(qf, kf, s_frag);
       }
@@ -3168,11 +3180,13 @@ gqa_flash_decode_wide_kernel(
   for (int tj = 0; tj < DT_W; ++tj)
     #pragma unroll
     for (int ele = 0; ele < 8; ++ele) {
+      if (!FULL_TILES && mt * 16 + hipdnn_wmma_acc_row(pair, ele) >= HPG)
+        continue;
       const int head_q = head_kv * HPG + mt * 16 + hipdnn_wmma_acc_row(pair, ele);
       partials[flash_decode_partial_offset(batch, head_q, split, H, K_SPLITS, D) +
                2 + (dh * DT_W + tj) * 16 + wmma_lane] = O_frag[tj][ele];
     }
-  if (dh == 0 && lane < 16) {
+  if (dh == 0 && lane < 16 && (FULL_TILES || mt * 16 + lane < HPG)) {
     float* pd = partials + flash_decode_partial_offset(
                                batch, head_kv * HPG + mt * 16 + lane, split, H,
                                K_SPLITS, D);
@@ -3724,37 +3738,53 @@ gqa_flash_decode_wide_reduce_kernel(
   O[(batch * H + head_q) * D + tid] = __float2half(acc * s_inv_l);
 }
 
-// Wide-head decode (gqa_flash_decode_wide_kernel): the only geometry is the
-// absorbed-MLA 32:1:320. Vcache == Kcache selects the V_FROM_K variant.
+// Wide-head decode (gqa_flash_decode_wide_kernel): absorbed MLA with one KV
+// head, 32:1:320 (Mistral-Small-4) or 20:1:576 (GLM-4.7-Flash). Vcache ==
+// Kcache selects the V_FROM_K variant, the only one at d=576.
 static inline bool flash_decode_wide_geometry(int d, int hpg) {
-  return d == 320 && hpg == 32;
+  return (d == 320 && hpg == 32) || (d == 576 && hpg == 20);
 }
 
-static void launchFlashDecodeWide(
+template <int D, int HPG>
+static void launchFlashDecodeWideFor(
     int splits, hipStream_t stream, const __half* hQ, const __half* hK,
     const __half* hV, __half* hO, float* hP, int B, int H, int G, int max_seq,
     float scale, const int* iSeq, int local_window_size, const __half* hSink,
     int use_smooth_softmax) {
-  // 32-key tiles when only K is staged; with a separate V that would pass the
-  // 64 KB LDS limit, so it stays at 16.
-  constexpr int D = 320, HPG = 32, BKV_K = 32, BKV_KV = 16;
+  // 32-key tiles when only K is staged at d=320; with a separate V, or at
+  // d=576, that would pass the 64 KB LDS limit, so those stay at 16.
+  constexpr int BKV_K = D == 320 ? 32 : 16, BKV_KV = 16;
   using LK  = FlashDecodeWideLayout<D, HPG, BKV_K>;
-  using LKV = FlashDecodeWideLayout<D, HPG, BKV_KV>;
-  static_assert(LK::smem(true) <= 65536 && LKV::smem(false) <= 65536, "LDS");
+  static_assert(LK::smem(true) <= 65536, "LDS");
   const dim3 grid((unsigned)G, (unsigned)splits, (unsigned)B);
-  const bool v_from_k = hK == hV;
-  if (v_from_k)
+  if (hK == hV) {
     gqa_flash_decode_wide_kernel<D, HPG, BKV_K, true>
         <<<grid, LK::NW * 32, LK::smem(true), stream>>>(
             hQ, hK, hV, hP, H, G, max_seq, scale, iSeq, local_window_size,
             splits);
-  else
+  } else if constexpr (FlashDecodeWideLayout<D, HPG, BKV_KV>::smem(false) <=
+                       65536) {
+    using LKV = FlashDecodeWideLayout<D, HPG, BKV_KV>;
     gqa_flash_decode_wide_kernel<D, HPG, BKV_KV, false>
         <<<grid, LKV::NW * 32, LKV::smem(false), stream>>>(
             hQ, hK, hV, hP, H, G, max_seq, scale, iSeq, local_window_size,
             splits);
+  } else {
+    return;  // runGqaFlashDecode rejects this geometry
+  }
   gqa_flash_decode_wide_reduce_kernel<D><<<dim3(B * H), D, 0, stream>>>(
       hP, hO, H, hSink, H, use_smooth_softmax, splits);
+}
+
+static void launchFlashDecodeWide(
+    int d, int splits, hipStream_t stream, const __half* hQ, const __half* hK,
+    const __half* hV, __half* hO, float* hP, int B, int H, int G, int max_seq,
+    float scale, const int* iSeq, int local_window_size, const __half* hSink,
+    int use_smooth_softmax) {
+  auto* launch = d == 320 ? launchFlashDecodeWideFor<320, 32>
+                          : launchFlashDecodeWideFor<576, 20>;
+  launch(splits, stream, hQ, hK, hV, hO, hP, B, H, G, max_seq, scale, iSeq,
+         local_window_size, hSink, use_smooth_softmax);
 }
 
 static std::unordered_map<uint64_t, int> g_flash_decode_wide_cache;
@@ -3762,8 +3792,8 @@ static std::mutex g_flash_decode_wide_mutex;
 
 static int runGqaFlashDecodeWide(
     hipStream_t stream, const __half* hQ, const __half* hK, const __half* hV,
-    __half* hO, float* hP, int B, int H, int G, int skv, int max_seq, int cap,
-    float scale, const int* iSeq, int local_window_size, const __half* hSink,
+    __half* hO, float* hP, int B, int H, int G, int d, int skv, int max_seq,
+    int cap, float scale, const int* iSeq, int local_window_size, const __half* hSink,
     int use_smooth_softmax, int fixed_splits) {
   const int tune_len = (local_window_size > 0 && skv > local_window_size)
                            ? local_window_size
@@ -3780,13 +3810,13 @@ static int runGqaFlashDecodeWide(
   if (const char* e = getenv("HIPDNN_GQA_DECODE_NOAUTOTUNE"))
     no_autotune = no_autotune || atoi(e) != 0;
   auto launch = [&](int s) {
-    launchFlashDecodeWide(s, stream, hQ, hK, hV, hO, hP, B, H, G, max_seq,
+    launchFlashDecodeWide(d, s, stream, hQ, hK, hV, hO, hP, B, H, G, max_seq,
                           scale, iSeq, local_window_size, hSink,
                           use_smooth_softmax);
   };
   if (!forced && !no_autotune) {
     // The V_FROM_K variant reads half the bytes, so it tunes separately.
-    const uint64_t key = flashDecodeKey(B, H, G, 320, tune_len, false) |
+    const uint64_t key = flashDecodeKey(B, H, G, d, tune_len, false) |
                          (hK == hV ? (1ull << 63) : 0ull);
     std::lock_guard<std::mutex> lock(g_flash_decode_wide_mutex);
     auto it = g_flash_decode_wide_cache.find(key);
@@ -3884,6 +3914,12 @@ static int runGqaFlashDecode(
               hpg);
       return -1;
     }
+    if (d == 576 && Kcache != Vcache) {
+      fprintf(stderr,
+              "hip_gqa_flash_decode: d=576 HPG=%d needs V read from the K cache\n",
+              hpg);
+      return -1;
+    }
     int cap = max_splits < kFlashDecodeMaxSplits ? max_splits : kFlashDecodeMaxSplits;
     if (cap < 1) cap = 1;
     // The wide kernel has no impl or tile-size choice, so only the split
@@ -3899,7 +3935,7 @@ static int runGqaFlashDecode(
         static_cast<hipStream_t>(stream_ptr), static_cast<const __half*>(Q),
         static_cast<const __half*>(Kcache), static_cast<const __half*>(Vcache),
         static_cast<__half*>(O), static_cast<float*>(partials_workspace), B, H,
-        G, skv > 0 ? skv : max_seq, max_seq, cap, scale,
+        G, d, skv > 0 ? skv : max_seq, max_seq, cap, scale,
         static_cast<const int*>(seqlens_k), local_window_size,
         static_cast<const __half*>(head_sink), use_smooth_softmax,
         allow_autotune ? 0 : configured_splits);
