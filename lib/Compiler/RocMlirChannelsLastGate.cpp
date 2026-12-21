@@ -77,13 +77,14 @@ LogicalResult runRocMlirFusionWithChannelsLastGate(
     const FuseRocMlirAttentionPassOptions &attentionOptions, int64_t minSpatial,
     StringRef arch, int64_t numCU, llvm::function_ref<bool(StringRef)> hasRow,
     bool checkAll, bool perEdge, RocMlirChannelsLastGateResult &result,
-    const RocMlirChannelsLastOptions &layoutOptions) {
+    const RocMlirChannelsLastOptions &layoutOptions,
+    const RocMlirFusionExtraOptions &extra) {
   result = {};
   MLIRContext *context = module.getContext();
   {
     PassManager pm(context);
     addRocMlirFusionAnchorPasses(pm, fuseOptions, reportPath, winograd,
-                                 attentionOptions);
+                                 attentionOptions, extra);
     if (failed(pm.run(module)))
       return failure();
   }

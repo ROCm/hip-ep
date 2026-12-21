@@ -120,6 +120,65 @@ extern "C" int hip_winograd_f23_conv_f16(
 #else
   const bool fe = fold_at_end != 0, ft = full_transform != 0;
   const bool c16 = a.c % 16 == 0;
+  // shape_class is a set of flags: bit 0 allows the shape-class instance,
+  // bit 1 says the output is stored [N, H, W, K], bit 2 that the input is
+  // stored [N, H, W, C]. Only shape-class, residual and odd-class instances
+  // read or store channels-last, and they read whole 8-channel vectors: fail
+  // instead of reading or storing another layout. With a residual and bit 1
+  // the residual is stored [N, H, W, K] too. Bit 5 allows the odd-class
+  // instance for an odd H or W with both tensors channels-first (with bit 1
+  // or 2 an odd H or W always runs it).
+  // Bits 3 and 4: x is the source of a 2x view of the input (8: a
+  // DepthToSpace, blocksize 2, DCR; 16: a nearest 2x upsample). Shape-class
+  // instances only, with a packed output and no residual. The source is
+  // packed too, except a DepthToSpace source with bit 2, which is stored
+  // [N, H / 2, W / 2, 4 C] (C a multiple of 8).
+  if (shape_class & 24) {
+    a.inView = (shape_class & 8) ? 1 : 2;
+    a.inNhwc = (shape_class & 4) != 0;
+    if ((shape_class & 24) == 24 || (shape_class & 2) || residual ||
+        !hip_winograd_shape_class(a) ||
+        (a.inNhwc && (a.inView != 1 || a.c % 8 != 0)))
+      return -1;
+    using Kd = HipWinogradKind;
+    HipWinogradKind kind = c16 ? Kd::ClassC16Up2 : Kd::ClassUp2;
+    if (a.inView == 1 && a.inNhwc)
+      kind = c16 ? Kd::ClassC16D2sIn : Kd::ClassD2sIn;
+    else if (a.inView == 1)
+      kind = c16 ? Kd::ClassC16D2s : Kd::ClassD2s;
+    if (HipWinogradLaunch launch = findInstance(waves, fe, ft, kind))
+      return launchInstance(launch, a, waves, fe, ft, kind);
+    HipWinogradLaunch launch = findInstance(4, true, ft, kind);
+    return launch ? launchInstance(launch, a, 4, true, ft, kind) : -2;
+  }
+  if (shape_class & 6) {
+    a.outNhwc = (shape_class & 2) != 0;
+    a.inNhwc = (shape_class & 4) != 0;
+    if (a.inNhwc && a.c % 8 != 0)
+      return -1;
+    using Kd = HipWinogradKind;
+    HipWinogradKind kind;
+    if (residual) {
+      // The residual pairs or vectors load as 32-bit words.
+      if (!hip_winograd_shape_class(a) ||
+          reinterpret_cast<uintptr_t>(residual) % 4 != 0)
+        return -1;
+      kind = hip_winograd_layout_kind(Kd::Res, Kd::ResNhwc, c16, a.outNhwc,
+                                      a.inNhwc);
+    } else if (hip_winograd_shape_class(a)) {
+      kind = hip_winograd_layout_kind(Kd::Class, Kd::ClassNhwc, c16, a.outNhwc,
+                                      a.inNhwc);
+    } else if (hip_winograd_odd_class(a)) {
+      kind = hip_winograd_layout_kind(Kd::Odd, Kd::OddNhwc, c16, a.outNhwc,
+                                      a.inNhwc);
+    } else {
+      return -1;
+    }
+    if (HipWinogradLaunch launch = findInstance(waves, fe, ft, kind))
+      return launchInstance(launch, a, waves, fe, ft, kind);
+    HipWinogradLaunch launch = findInstance(4, true, ft, kind);
+    return launch ? launchInstance(launch, a, 4, true, ft, kind) : -2;
+  }
   if (residual) {
     // The residual instances are shape-class kernels; the residual pairs
     // load as 32-bit words.
@@ -137,9 +196,17 @@ extern "C" int hip_winograd_f23_conv_f16(
   }
   // The shape-class instance when allowed, in the class and compiled (for
   // this C), else the general one.
-  if (shape_class && hip_winograd_shape_class(a)) {
+  if ((shape_class & 1) && hip_winograd_shape_class(a)) {
     const HipWinogradKind kind =
         c16 ? HipWinogradKind::ClassC16 : HipWinogradKind::Class;
+    if (HipWinogradLaunch launch = findInstance(waves, fe, ft, kind))
+      return launchInstance(launch, a, waves, fe, ft, kind);
+  }
+  // The odd-class instance when allowed, for an odd H or W.
+  if ((shape_class & 32) && (a.h % 2 != 0 || a.w % 2 != 0) &&
+      hip_winograd_odd_class(a)) {
+    const HipWinogradKind kind =
+        c16 ? HipWinogradKind::OddC16 : HipWinogradKind::Odd;
     if (HipWinogradLaunch launch = findInstance(waves, fe, ft, kind))
       return launchInstance(launch, a, waves, fe, ft, kind);
   }

@@ -5,8 +5,8 @@
 
 """Numeric checks for fp16 3x3 convs run as fused Winograd F(2x2, 3x3) kernels.
 
-With HIPDNN_EP_ROCMLIR=1, on gfx1151 by default and on gfx12 with
-HIPDNN_EP_WINOGRAD=1 (HIPDNN_EP_WINOGRAD=0 turns it off), an fp16
+With HIPDNN_EP_ROCMLIR=1, on gfx1151, gfx1200 and gfx1201 by default and on
+gfx117x (gfx1170-gfx1172) and the other gfx12 parts with HIPDNN_EP_WINOGRAD=1 (HIPDNN_EP_WINOGRAD=0 turns it off), an fp16
 3x3 stride-1 pad-1 conv that the shape gate admits, with the LeakyRelu or ReLU
 that alone consumes it, runs as one hip.winograd_conv kernel compiled ahead of
 time. These cases cover each epilogue (bias + LeakyRelu, ReLU without a bias,
@@ -29,8 +29,17 @@ so the tolerance is that of an fp16 conv.
 The module runs unless Winograd is switched off. The compiler decides from
 the GPU whether a conv becomes a Winograd conv, so a case that requires one
 skips when the compiled IR has none and nothing says it must: that is a GPU
-without the kernels, or gfx12 without the opt-in. With HIPDNN_EP_WINOGRAD
-set on, or ROCK_ARCH naming gfx1151, a missing Winograd conv is a failure.
+without the kernels, or a gfx12 part without a parameter set and without the
+opt-in. With HIPDNN_EP_WINOGRAD set on, or ROCK_ARCH naming gfx1151,
+gfx1200 or gfx1201, a missing Winograd conv is a failure.
+
+The channels-last layout (HIPDNN_EP_ROCMLIR_CHANNELS_LAST, on by default on
+gfx1150-gfx1153, gfx117x, gfx1200 and gfx1201; gfx1150, gfx1152 and gfx1153
+have no Winograd kernels, and gfx117x runs Winograd only when opted in) changes which convs the gate admits and which
+instance runs them.
+The cases that test the kernel as such run with the layout off (the fixture
+below sets the switch to 0); the classes at the end turn it on and compare
+with the layout off.
 """
 
 import os
@@ -41,11 +50,18 @@ import pytest
 from onnx import TensorProto, helper, numpy_helper
 
 from framework.comparator import compare_outputs
+from framework.conv_layout_params import (
+    has_view_reads,
+    layout_set,
+    loads_behind_winograd,
+    loads_nhwc,
+)
 from framework.onnx_utils import make_model_from_nodes
 
 # HIPDNN_EP_WINOGRAD as the compiler reads it (winogradRequested in
-# lib/Compiler/CompilerDriver.cpp): unset is on for gfx1151, the usual
-# negatives are off, anything else is on wherever the kernels exist.
+# lib/Compiler/CompilerDriver.cpp): unset is on for gfx1151, gfx1200 and
+# gfx1201, the usual negatives are off, anything else is on wherever the
+# kernels exist.
 _WINOGRAD_ENV = os.environ.get("HIPDNN_EP_WINOGRAD", "").lower()
 _WINOGRAD_OFF = _WINOGRAD_ENV in ("0", "false", "off", "no")
 
@@ -56,11 +72,23 @@ pytestmark = pytest.mark.skipif(
 )
 
 
+@pytest.fixture(autouse=True)
+def _layout_off(monkeypatch):
+    """The layout off unless a test turns it on: the gate and the instances are then those of the channels-first
+    path, whatever the arch's default is."""
+    monkeypatch.setenv("HIPDNN_EP_ROCMLIR_CHANNELS_LAST", "0")
+
+
 def _winograd_required():
     """Whether a missing Winograd conv is a failure, not a GPU without the
-    kernels: the variable is set on, or ROCK_ARCH names gfx1151."""
+    kernels: the variable is set on, or ROCK_ARCH names an arch with a
+    parameter set that has Winograd on by default."""
     arch = os.environ.get("ROCK_ARCH", "").split(":")[0]
-    return bool(_WINOGRAD_ENV) or arch == "gfx1151"
+    return bool(_WINOGRAD_ENV) or arch in (
+        "gfx1151",
+        "gfx1200",
+        "gfx1201",
+    )
 
 
 def _make_model(n, in_c, out_c, h, w, bias, activation, seed=7):
@@ -228,7 +256,7 @@ def _run_expecting_one_winograd(
     if not configured and not _winograd_required():
         pytest.skip(
             "no Winograd conv in the compiled IR: Winograd is on by default "
-            "on gfx1151 only (HIPDNN_EP_WINOGRAD=1 requires it)"
+            "on gfx1151, gfx1200 and gfx1201 only (HIPDNN_EP_WINOGRAD=1 requires it)"
         )
     assert len(configured) == 1, (
         f"expected one Winograd conv, the compiled IR has {len(configured)}"
@@ -1239,3 +1267,953 @@ class TestConvWinogradOddC:
             f"channel {int(rel.argmax())} rel_l2 {rel.max():.2e}, "
             f"median {np.median(rel):.2e}"
         )
+
+
+def _d2s2(x):
+    """DepthToSpace, blocksize 2, DCR."""
+    n, c4, h, w = x.shape
+    c = c4 // 4
+    return np.ascontiguousarray(
+        x.reshape(n, 2, 2, c, h, w)
+        .transpose(0, 3, 4, 1, 5, 2)
+        .reshape(n, c, 2 * h, 2 * w)
+    )
+
+
+def _up2(x):
+    """Nearest 2x upsample: out[y, x] = in[y // 2, x // 2]."""
+    return np.ascontiguousarray(x.repeat(2, axis=2).repeat(2, axis=3))
+
+
+def _make_view_model(kind, c, k, hs, ws, leaky, stored, n=1, seed=29):
+    """[view of x ->] [LeakyRelu ->] Conv 3x3 (c -> k, bias) -> LeakyRelu.
+
+    `kind` is "d2s" (DepthToSpace, blocksize 2) or "up2" (nearest Resize by 2). With `stored` the graph input is the
+    view itself, [n, c, 2 hs, 2 ws] (computed by the caller), and the model has no view op: the same conv on the
+    stored view.
+    """
+    rng = np.random.default_rng(seed)
+    wts = (rng.standard_normal((k, c, 3, 3)) / np.sqrt(c * 9)).astype(np.float16)
+    inits = [
+        numpy_helper.from_array(wts, "w"),
+        numpy_helper.from_array(rng.uniform(-0.5, 0.5, (k,)).astype(np.float16), "b"),
+    ]
+    src_c = 4 * c if kind == "d2s" else c
+    nodes, cur = [], "x"
+    if not stored:
+        if kind == "d2s":
+            nodes.append(helper.make_node("DepthToSpace", [cur], ["v"], blocksize=2))
+        else:
+            inits.append(
+                numpy_helper.from_array(
+                    np.array([1, 1, 2, 2], dtype=np.float32), "scales"
+                )
+            )
+            nodes.append(
+                helper.make_node(
+                    "Resize",
+                    [cur, "", "scales"],
+                    ["v"],
+                    mode="nearest",
+                    coordinate_transformation_mode="asymmetric",
+                    nearest_mode="floor",
+                )
+            )
+        cur = "v"
+    if leaky:
+        nodes.append(helper.make_node("LeakyRelu", [cur], ["a"], alpha=0.2))
+        cur = "a"
+    nodes.append(
+        helper.make_node(
+            "Conv", [cur, "w", "b"], ["c0"], kernel_shape=[3, 3], pads=[1, 1, 1, 1]
+        )
+    )
+    nodes.append(helper.make_node("LeakyRelu", ["c0"], ["y"], alpha=0.1))
+    in_shape = [n, c, 2 * hs, 2 * ws] if stored else [n, src_c, hs, ws]
+    model = make_model_from_nodes(
+        nodes,
+        [helper.make_tensor_value_info("x", TensorProto.FLOAT16, in_shape)],
+        [
+            helper.make_tensor_value_info(
+                "y", TensorProto.FLOAT16, [n, k, 2 * hs, 2 * ws]
+            )
+        ],
+        initializers=inits,
+    )
+    x = rng.uniform(-1, 1, (n, src_c, hs, ws)).astype(np.float16)
+    return model, x
+
+
+class TestConvWinogradViewRead:
+    """With the channels-last layout on, a Winograd conv behind a nearest 2x upsample reads the upsample's source in
+    place. The kernel forms the same operands as on the stored view, so the output must be bitwise equal to the same
+    conv run on the stored view (computed here with numpy and fed as the input, layout off). (A DepthToSpace is read
+    in place only from a source stored channels-last: TestConvWinogradViewReadNhwcSource.)"""
+
+    @pytest.mark.parametrize("kind", ["up2"])
+    @pytest.mark.parametrize(
+        "c,k,hs,ws,leaky,n",
+        [
+            (64, 64, 36, 42, False, 1),  # C a multiple of 16
+            (
+                80,
+                80,
+                36,
+                42,
+                True,
+                1,
+            ),  # any-C instance, C % 16 != 0, a LeakyRelu between the view and the conv
+            (40, 72, 36, 42, False, 1),  # a half channel block and a half K block
+            (
+                20,
+                24,
+                7,
+                9,
+                True,
+                1,
+            ),  # C % 8 != 0, odd source sides: edge tiles on a small image
+            (
+                20,
+                16,
+                1,
+                1,
+                False,
+                1,
+            ),  # one tile: every border at once (C % 8 != 0: no tile bound in the gate)
+            (32, 32, 12, 10, False, 2),  # a batch of two
+            (128, 1000, 8, 10, False, 12),  # N * C * K >= 1.5M: the 8-wave instances
+        ],
+    )
+    def test_view_read_matches_stored_view(
+        self, model_runner, monkeypatch, tmp_path, kind, c, k, hs, ws, leaky, n
+    ):
+        params = layout_set(model_runner, monkeypatch, tmp_path)
+        model, x = _make_view_model(kind, c, k, hs, ws, leaky, stored=False, n=n)
+        if params is not None and not has_view_reads(params):
+            # The parameter set of the arch lists no view read: the values only, and no conv reads the view.
+            actual, expected, ops = _run_dumped_sample(
+                model_runner,
+                monkeypatch,
+                tmp_path,
+                model,
+                x,
+                f"view_{kind}_{c}_{k}_{hs}x{ws}_{n}",
+                "1",
+            )
+            _check_corner_tiles(actual[0], expected[0], n, 2 * hs, 2 * ws)
+            assert not any("input_view" in op for op in ops), ops
+            return
+        monkeypatch.setenv("HIPDNN_EP_ROCMLIR_CHANNELS_LAST", "1")
+        attrs = {}
+        actual, expected, _ = _run_expecting_one_winograd(
+            model_runner, monkeypatch, tmp_path, model, x, attrs
+        )
+        assert attrs.get("input_view") == f'"{kind}"', (
+            f"the conv did not read the view in place: {attrs}"
+        )
+        compare_outputs(actual, expected, atol=2e-2, rtol=2e-2, cos_threshold=0.999)
+        _check_corner_tiles(actual[0], expected[0], n, 2 * hs, 2 * ws)
+
+        # The same conv on the stored view, layout off: the channels-first instance.
+        monkeypatch.setenv("HIPDNN_EP_ROCMLIR_CHANNELS_LAST", "0")
+        stored_model, _ = _make_view_model(kind, c, k, hs, ws, leaky, stored=True, n=n)
+        view = _d2s2(x) if kind == "d2s" else _up2(x)
+        stored_attrs = {}
+        stored, _, _ = _run_expecting_one_winograd(
+            model_runner, monkeypatch, tmp_path, stored_model, view, stored_attrs
+        )
+        assert "input_view" not in stored_attrs, stored_attrs
+        assert np.array_equal(actual[0], stored[0]), (
+            f"view read differs from the conv on the stored view: max abs "
+            f"{np.abs(actual[0].astype(np.float64) - stored[0].astype(np.float64)).max():.3e}"
+        )
+
+    @pytest.mark.parametrize("kind", ["d2s", "up2"])
+    def test_no_view_read_with_the_layout_off(
+        self, model_runner, monkeypatch, tmp_path, kind
+    ):
+        monkeypatch.setenv("HIPDNN_EP_ROCMLIR_CHANNELS_LAST", "0")
+        model, x = _make_view_model(kind, 64, 64, 36, 42, False, stored=False)
+        dump_dir = tmp_path / "ir"
+        dump_dir.mkdir(exist_ok=True)
+        monkeypatch.setenv("HIPDNN_EP_IR_DUMP_PATH", str(dump_dir / "ir.mlir"))
+        monkeypatch.setenv("HIPDNN_EP_IR_DUMP_AFTER_ONLY", "1")
+        actual, expected = model_runner.run_sample(model, [x])
+        compare_outputs(actual, expected, atol=2e-2, rtol=2e-2, cos_threshold=0.999)
+        ir = "".join(
+            p.read_text(encoding="utf-8", errors="replace")
+            for p in dump_dir.glob("*.mlir")
+        )
+        assert "hip.winograd_conv(" not in ir, (
+            "a conv behind a view became a Winograd conv with the layout off"
+        )
+
+
+def _make_d2s_chain_model(cin, c, k, hs, ws, leaky_after_view, n=1, seed=31):
+    """Conv 3x3 (cin -> 4 c, bias) -> LeakyRelu -> DepthToSpace(2) -> Conv 3x3 (c -> k, bias) -> LeakyRelu, or with
+    `leaky_after_view` the LeakyRelu behind the DepthToSpace (both orders occur in models)."""
+    rng = np.random.default_rng(seed)
+    inits = [
+        numpy_helper.from_array(
+            (rng.standard_normal((4 * c, cin, 3, 3)) / np.sqrt(cin * 9)).astype(
+                np.float16
+            ),
+            "w0",
+        ),
+        numpy_helper.from_array(
+            rng.uniform(-0.5, 0.5, (4 * c,)).astype(np.float16), "b0"
+        ),
+        numpy_helper.from_array(
+            (rng.standard_normal((k, c, 3, 3)) / np.sqrt(c * 9)).astype(np.float16),
+            "w1",
+        ),
+        numpy_helper.from_array(rng.uniform(-0.5, 0.5, (k,)).astype(np.float16), "b1"),
+    ]
+    nodes = [
+        helper.make_node(
+            "Conv", ["x", "w0", "b0"], ["c0"], kernel_shape=[3, 3], pads=[1, 1, 1, 1]
+        )
+    ]
+    if leaky_after_view:
+        nodes += [
+            helper.make_node("DepthToSpace", ["c0"], ["v"], blocksize=2),
+            helper.make_node("LeakyRelu", ["v"], ["a"], alpha=0.2),
+        ]
+    else:
+        nodes += [
+            helper.make_node("LeakyRelu", ["c0"], ["s"], alpha=0.2),
+            helper.make_node("DepthToSpace", ["s"], ["a"], blocksize=2),
+        ]
+    nodes += [
+        helper.make_node(
+            "Conv", ["a", "w1", "b1"], ["c1"], kernel_shape=[3, 3], pads=[1, 1, 1, 1]
+        ),
+        helper.make_node("LeakyRelu", ["c1"], ["y"], alpha=0.1),
+    ]
+    model = make_model_from_nodes(
+        nodes,
+        [helper.make_tensor_value_info("x", TensorProto.FLOAT16, [n, cin, hs, ws])],
+        [
+            helper.make_tensor_value_info(
+                "y", TensorProto.FLOAT16, [n, k, 2 * hs, 2 * ws]
+            )
+        ],
+        initializers=inits,
+    )
+    return model, rng.uniform(-1, 1, (n, cin, hs, ws)).astype(np.float16)
+
+
+_WINOGRAD_LINE = re.compile(r"hip\.winograd_conv\([^\n]*")
+
+
+def _run_dumped(model_runner, monkeypatch, tmp_path, model, x, name, switch):
+    """One run with HIPDNN_EP_ROCMLIR_CHANNELS_LAST=`switch`, checked against the CPU EP. Returns the output and the
+    hip.winograd_conv lines of the compiled IR, in block order."""
+    actual, _, lines = _run_dumped_sample(
+        model_runner, monkeypatch, tmp_path, model, x, name, switch
+    )
+    return actual[0], lines
+
+
+def _run_dumped_sample(model_runner, monkeypatch, tmp_path, model, x, name, switch):
+    """_run_dumped, returning the outputs, the CPU EP outputs and the hip.winograd_conv lines."""
+    dump_dir = tmp_path / f"ir_{name}"
+    dump_dir.mkdir(exist_ok=True)
+    monkeypatch.setenv("HIPDNN_EP_ROCMLIR_CHANNELS_LAST", switch)
+    monkeypatch.setenv("HIPDNN_EP_IR_DUMP_PATH", str(dump_dir / "ir.mlir"))
+    monkeypatch.setenv("HIPDNN_EP_IR_DUMP_AFTER_ONLY", "1")
+    actual, expected = model_runner.run_sample(model, [x], name=name)
+    compare_outputs(actual, expected, atol=2e-2, rtol=2e-2, cos_threshold=0.999)
+    ir = "".join(
+        p.read_text(encoding="utf-8", errors="replace")
+        for p in sorted(dump_dir.glob("*.mlir"))
+    )
+    sections = [s for s in ir.split("// IR Dump After") if "hip.winograd_conv(" in s]
+    return actual, expected, _WINOGRAD_LINE.findall(sections[-1]) if sections else []
+
+
+class TestConvWinogradViewReadNhwcSource:
+    """The channels-last layout: the Winograd conv behind a DepthToSpace reads the source in place, stored
+    [N, H, W, 4 C] by its producer (a Winograd conv or a conv kernel), one vector load per tile position.
+    The layout off rounds differently (its conv behind the view is a rocMLIR conv, or its LeakyRelu runs on fp16
+    values instead of in the first conv's epilogue), so the result is close to it, not equal."""
+
+    @pytest.mark.parametrize("leaky_after_view", [False, True])
+    @pytest.mark.parametrize(
+        "cin,c,k,hs,ws",
+        [
+            (16, 64, 64, 36, 42),  # C a multiple of 16
+            (16, 80, 80, 36, 42),  # C % 16 == 8: the any-C instance
+            (
+                16,
+                40,
+                72,
+                6,
+                10,
+            ),  # a small image (60 tiles behind the view), half channel and K blocks
+            (
+                16,
+                128,
+                1000,
+                8,
+                10,
+            ),  # with a batch of 12, N * C * K >= 1.5M: the 8-wave instance
+        ],
+    )
+    def test_nhwc_source_matches_plain(
+        self, model_runner, monkeypatch, tmp_path, leaky_after_view, cin, c, k, hs, ws
+    ):
+        params = layout_set(model_runner, monkeypatch, tmp_path)
+        # Every shape here passes the Winograd gate; the batch of the last one reaches the 8-wave instance.
+        model, x = _make_d2s_chain_model(
+            cin, c, k, hs, ws, leaky_after_view, n=12 if k == 1000 else 1
+        )
+        tag = f"{c}_{k}_{hs}x{ws}_{int(leaky_after_view)}"
+        plain = _run_dumped(
+            model_runner, monkeypatch, tmp_path, model, x, f"d2s_chain_off_{tag}", "0"
+        )
+        nhwc = _run_dumped(
+            model_runner,
+            monkeypatch,
+            tmp_path,
+            model,
+            x,
+            f"d2s_chain_on_{tag}",
+            "force:4",
+        )
+        no_view_read = params is not None and not has_view_reads(params)
+        # The layout off can be without a Winograd conv (a rocMLIR producer, and a reader behind a view).
+        if (
+            not plain[1]
+            and not nhwc[1]
+            and not no_view_read
+            and not _winograd_required()
+        ):
+            pytest.skip("no Winograd conv in the compiled IR")
+        assert not any("input_view" in op for op in plain[1]), plain[1]
+        if no_view_read:
+            # The parameter set of the arch lists no view read: the values only, and no conv reads the view.
+            assert not any("input_view" in op for op in nhwc[1]), nhwc[1]
+        else:
+            assert (
+                sum(
+                    'input_view = "d2s"' in op and "input_nhwc = true" in op
+                    for op in nhwc[1]
+                )
+                == 1
+            ), nhwc[1]
+            # The producer is a Winograd conv with the channels-last store, or a conv kernel that stores
+            # channels-last.
+            producers = [op for op in nhwc[1] if "input_view" not in op]
+            assert len(producers) <= 1 and all(
+                "output_nhwc = true" in op for op in producers
+            ), nhwc[1]
+        ref = plain[0].astype(np.float64)
+        rel = float(
+            np.linalg.norm(nhwc[0].astype(np.float64) - ref)
+            / max(np.linalg.norm(ref), 1e-30)
+        )
+        print(
+            f"d2s view read (channels-last source) against the layout off: rel_l2 {rel:.3e}"
+        )
+        assert rel <= 3e-3, f"rel_l2 {rel:.3e}"
+
+    def test_graph_input_source_is_not_read_in_place(
+        self, model_runner, monkeypatch, tmp_path
+    ):
+        """A DepthToSpace of a tensor no conv produced cannot be stored channels-last: the conv behind it stays as
+        it is (from a packed source the view read costs twice the loads)."""
+        model, x = _make_view_model("d2s", 64, 64, 36, 42, False, stored=False)
+        _, ops = _run_dumped(
+            model_runner, monkeypatch, tmp_path, model, x, "d2s_graph_input", "force:4"
+        )
+        assert not any("input_view" in op for op in ops), (
+            "a DepthToSpace of a graph input was read in place"
+        )
+
+
+def _make_up2_chain_model(cin, c, k, hs, ws, seed=37):
+    """Conv 3x3 (cin -> c, bias) -> LeakyRelu -> nearest Resize by 2 -> Conv 3x3 (c -> k, bias) -> LeakyRelu."""
+    rng = np.random.default_rng(seed)
+    inits = [
+        numpy_helper.from_array(
+            (rng.standard_normal((c, cin, 3, 3)) / np.sqrt(cin * 9)).astype(np.float16),
+            "w0",
+        ),
+        numpy_helper.from_array(rng.uniform(-0.5, 0.5, (c,)).astype(np.float16), "b0"),
+        numpy_helper.from_array(
+            (rng.standard_normal((k, c, 3, 3)) / np.sqrt(c * 9)).astype(np.float16),
+            "w1",
+        ),
+        numpy_helper.from_array(rng.uniform(-0.5, 0.5, (k,)).astype(np.float16), "b1"),
+        numpy_helper.from_array(np.array([1, 1, 2, 2], dtype=np.float32), "scales"),
+    ]
+    nodes = [
+        helper.make_node(
+            "Conv", ["x", "w0", "b0"], ["c0"], kernel_shape=[3, 3], pads=[1, 1, 1, 1]
+        ),
+        helper.make_node("LeakyRelu", ["c0"], ["s"], alpha=0.2),
+        helper.make_node(
+            "Resize",
+            ["s", "", "scales"],
+            ["u"],
+            mode="nearest",
+            coordinate_transformation_mode="asymmetric",
+            nearest_mode="floor",
+        ),
+        helper.make_node(
+            "Conv", ["u", "w1", "b1"], ["c1"], kernel_shape=[3, 3], pads=[1, 1, 1, 1]
+        ),
+        helper.make_node("LeakyRelu", ["c1"], ["y"], alpha=0.1),
+    ]
+    model = make_model_from_nodes(
+        nodes,
+        [helper.make_tensor_value_info("x", TensorProto.FLOAT16, [1, cin, hs, ws])],
+        [
+            helper.make_tensor_value_info(
+                "y", TensorProto.FLOAT16, [1, k, 2 * hs, 2 * ws]
+            )
+        ],
+        initializers=inits,
+    )
+    return model, rng.uniform(-1, 1, (1, cin, hs, ws)).astype(np.float16)
+
+
+class TestConvWinogradViewReadChain:
+    """The view's source is the result of another conv (the form of real models; a conv rewritten before the view
+    read replaces the value the view was matched on)."""
+
+    @pytest.mark.parametrize(
+        "cin,c,k,hs,ws", [(16, 64, 32, 36, 42), (16, 40, 24, 7, 9)]
+    )
+    def test_up2_behind_conv(
+        self, model_runner, monkeypatch, tmp_path, cin, c, k, hs, ws
+    ):
+        params = layout_set(model_runner, monkeypatch, tmp_path)
+        no_view_read = params is not None and not has_view_reads(params)
+        model, x = _make_up2_chain_model(cin, c, k, hs, ws)
+        tag = f"{c}_{k}_{hs}x{ws}"
+        off = _run_dumped(
+            model_runner, monkeypatch, tmp_path, model, x, f"up2_chain_off_{tag}", "0"
+        )
+        on = _run_dumped(
+            model_runner,
+            monkeypatch,
+            tmp_path,
+            model,
+            x,
+            f"up2_chain_on_{tag}",
+            "force:4",
+        )
+        if not on[1] and not no_view_read and not _winograd_required():
+            pytest.skip("no Winograd conv in the compiled IR")
+        assert not any("input_view" in op for op in off[1]), off[1]
+        # Where the parameter set of the arch lists no view read: the values only, and no conv reads the view.
+        assert sum('input_view = "up2"' in op for op in on[1]) == (
+            0 if no_view_read else 1
+        ), on[1]
+        # Off, the conv behind the upsample is a rocMLIR conv on the view: close, not equal.
+        got = on[0].astype(np.float64)
+        ref = off[0].astype(np.float64)
+        rel = float(np.linalg.norm(got - ref) / max(np.linalg.norm(ref), 1e-30))
+        print(
+            f"up2 view read behind a conv: rel_l2 {rel:.3e} against the conv on the view"
+        )
+        assert rel <= 3e-3, f"rel_l2 {rel:.3e}"
+
+
+def _layout_chain_model(n, cin, ca, cb, cout, h, w, tail=None, seed=43, scale=1.0):
+    """Four 3x3 convs that all run as Winograd convs: conv0 (cin -> ca, LeakyRelu) = a; conv1 (ca -> cb, Relu) = b;
+    conv2 (cb -> ca) with the residual tail `tail` adding a (None: a LeakyRelu, no residual) = r; conv3 (ca -> cout,
+    LeakyRelu) = y, the graph output. a, b and r are the tensors between Winograd convs. `scale` multiplies the
+    input and the biases, so every tensor of the chain."""
+    rng = np.random.default_rng(seed)
+
+    def weights(co, ci):
+        return (rng.standard_normal((co, ci, 3, 3)) / np.sqrt(ci * 9)).astype(
+            np.float16
+        )
+
+    def bias(co):
+        return (rng.uniform(-0.5, 0.5, (co,)) * scale).astype(np.float16)
+
+    inits = []
+    for i, (co, ci) in enumerate([(ca, cin), (cb, ca), (ca, cb), (cout, ca)]):
+        inits += [
+            numpy_helper.from_array(weights(co, ci), f"w{i}"),
+            numpy_helper.from_array(bias(co), f"b{i}"),
+        ]
+
+    def conv(i, src, dst):
+        return helper.make_node(
+            "Conv",
+            [src, f"w{i}", f"b{i}"],
+            [dst],
+            kernel_shape=[3, 3],
+            pads=[1, 1, 1, 1],
+        )
+
+    nodes = [
+        conv(0, "x", "c0"),
+        helper.make_node("LeakyRelu", ["c0"], ["a"], alpha=0.2),
+        conv(1, "a", "c1"),
+        helper.make_node("Relu", ["c1"], ["b"]),
+        conv(2, "b", "c2"),
+    ]
+    if tail is None:
+        nodes.append(helper.make_node("LeakyRelu", ["c2"], ["r"], alpha=0.1))
+    else:
+        pre, tail_scale, post = _RESIDUAL_TAILS[tail]
+        v = "c2"
+        if pre:
+            nodes.append(_act_node(pre, v, "p"))
+            v = "p"
+        if tail_scale is not None:
+            inits.append(
+                numpy_helper.from_array(np.array([tail_scale], np.float16), "s")
+            )
+            nodes.append(helper.make_node("Mul", [v, "s"], ["m"]))
+            v = "m"
+        nodes.append(helper.make_node("Add", [v, "a"], ["r" if not post else "q"]))
+        if post:
+            nodes.append(_act_node(post, "q", "r"))
+    nodes += [
+        conv(3, "r", "c3"),
+        helper.make_node("LeakyRelu", ["c3"], ["y"], alpha=0.1),
+    ]
+    model = make_model_from_nodes(
+        nodes,
+        [helper.make_tensor_value_info("x", TensorProto.FLOAT16, [n, cin, h, w])],
+        [helper.make_tensor_value_info("y", TensorProto.FLOAT16, [n, cout, h, w])],
+        initializers=inits,
+    )
+    return model, (rng.uniform(-1, 1, (n, cin, h, w)) * scale).astype(np.float16)
+
+
+def _run_layout_arm(model_runner, monkeypatch, tmp_path, model, x, name, switch):
+    """One run of a model of Winograd convs with HIPDNN_EP_ROCMLIR_CHANNELS_LAST=`switch` ("0": every tensor
+    channels-first, the instances of the channels-first path; "force:4": the layout on every edge of at least 4
+    pixels, the forms chosen by the rules of the arch). Returns the output and, per Winograd conv in block order,
+    the flags (residual, input_nhwc, output_nhwc, odd_class, waves)."""
+    out, lines = _run_dumped(
+        model_runner, monkeypatch, tmp_path, model, x, name, switch
+    )
+    forms = []
+    for line in lines:
+        waves = re.search(r"waves = (\d+)", line)
+        forms.append(
+            (
+                "residual(" in line,
+                "input_nhwc = true" in line,
+                "output_nhwc = true" in line,
+                "odd_class = true" in line,
+                int(waves.group(1)) if waves else 0,
+            )
+        )
+    return out, forms
+
+
+def _keeps_instance(n, c, k):
+    """Whether a layout form leaves an [N, C, H, W] -> K conv on the instance of its channels-first form (the
+    compiler's winogradFormKeepsInstance): the 8-wave instance (N * C * K from 1.5M up, the eightWaveWork of every
+    parameter set) has a channels-last twin only for C a multiple of 16. A conv for which this is false stays
+    channels-first, and so do the tensors it reads and writes."""
+    return n * c * k < 1500000 or c % 16 == 0
+
+
+def _assert_bitwise(got, ref, what):
+    assert np.array_equal(got, ref), (
+        f"{what}: not bitwise equal, max abs "
+        f"{np.abs(got.astype(np.float64) - ref.astype(np.float64)).max():.3e}"
+    )
+
+
+def _chain_forms_off(params):
+    """Whether the parameter set of the arch leaves out the forms a chain of Winograd convs is written against: it
+    takes no channels-last load behind a Winograd conv (loadBehindWinograd), and its gate runs some convs of these
+    chains as direct convs. A case then checks the values (_assert_layout_values) and that the compiler
+    picked none of the left-out forms, not the forms of the case."""
+    return params is not None and not loads_behind_winograd(params)
+
+
+def _assert_no_load_behind_winograd(forms, ref_forms, n_convs):
+    """The forms check of a chain of `n_convs` convs whose set takes no load behind a Winograd conv: where every conv
+    is a Winograd conv, no conv loads channels-last (each reads the graph input or a Winograd conv's result) and so
+    none stores so for its reader; a conv that keeps its Winograd form keeps its instance."""
+    if len(forms) == n_convs:
+        assert not any(f[1] or f[2] for f in forms), forms
+    if len(forms) == len(ref_forms):
+        assert [f[4] for f in forms] == [f[4] for f in ref_forms], (forms, ref_forms)
+
+
+def _assert_layout_values(got, ref, forms, ref_forms, what):
+    """The values of a case whose set leaves out its forms, against the layout off (each arm is checked against the
+    CPU EP in _run_dumped). Bitwise where both layouts run the same Winograd convs; where the gate of the set runs a
+    conv as a direct conv in one layout and as a Winograd conv in the other, the two compute differently: close, not
+    equal."""
+    if len(forms) == len(ref_forms):
+        _assert_bitwise(got, ref, what)
+        return
+    d = got.astype(np.float64) - ref.astype(np.float64)
+    rel = float(np.linalg.norm(d) / max(np.linalg.norm(ref.astype(np.float64)), 1e-30))
+    print(
+        f"{what}: {len(forms)} Winograd convs against {len(ref_forms)}, rel_l2 {rel:.3e}"
+    )
+    assert rel <= 3e-3, f"{what}: rel_l2 {rel:.3e}"
+
+
+class TestConvWinogradResidualNhwc:
+    """A Winograd conv with a fused residual in a channels-last chain: it stores [N, H, W, K] and reads the residual
+    [N, H, W, K] (always the output's layout), and loads its input [N, H, W, C] where the load rule admits it. Each
+    instance computes every output value from the operands of the channels-first instance, so the model output is
+    bitwise equal to the run with the layout off (every tensor channels-first)."""
+
+    # (n, cin, ca, cb, cout, h, w, waves, form): the form of conv2, the residual conv (C = cb, K = ca), is
+    # (input_nhwc, output_nhwc). The load rule decides it: a conv with more than 48 input channels loads
+    # channels-first on an image above 52 x 52 pixels or with C * K >= 2^18, and its input tensor then stays
+    # channels-first; the residual a follows the layout of conv2's result r, which conv3 reads.
+    _CASES = [
+        (1, 16, 64, 64, 32, 20, 24, 4, (True, True)),  # C16, whole K blocks
+        (
+            1,
+            16,
+            40,
+            72,
+            32,
+            20,
+            24,
+            4,
+            (True, True),
+        ),  # any C (72), a half K block (K = 40)
+        (
+            2,
+            16,
+            32,
+            64,
+            32,
+            56,
+            56,
+            4,
+            (False, True),
+        ),  # store and residual only: conv2 reads 64 channels at 56x56
+        (1, 16, 40, 24, 32, 12, 14, 4, (True, True)),  # C % 16 == 8, small image
+        (
+            1,
+            16,
+            64,
+            32,
+            32,
+            56,
+            56,
+            4,
+            (True, False),
+        ),  # load only: conv3 refuses r, residual and output stay NCHW
+        (1, 16, 72, 40, 32, 56, 56, 4, (True, False)),  # load only, any C
+        (
+            12,
+            16,
+            1000,
+            128,
+            16,
+            12,
+            12,
+            8,
+            (False, False),
+        ),  # N * C * K >= 1.5M: 8 waves. conv1 (C = 1000, not a multiple of 16) has no channels-last twin of its
+        # instance and stays channels-first, so a, b and r (which needs the residual a) do too
+        (
+            12,
+            16,
+            1008,
+            128,
+            264,
+            12,
+            12,
+            8,
+            (True, False),
+        ),  # 8 waves, load only: conv3 has C * K >= 2^18; C % 16 == 0, so conv1 keeps 8 waves when it stores channels-last
+    ]
+
+    @pytest.mark.parametrize("tail", ["add", "relu_add_relu", "leaky_scale_add_leaky"])
+    @pytest.mark.parametrize("n,cin,ca,cb,cout,h,w,waves,form", _CASES)
+    def test_residual_nhwc_matches_nchw(
+        self,
+        model_runner,
+        monkeypatch,
+        tmp_path,
+        tail,
+        n,
+        cin,
+        ca,
+        cb,
+        cout,
+        h,
+        w,
+        waves,
+        form,
+    ):
+        if waves == 8 and tail != "leaky_scale_add_leaky":
+            pytest.skip("the 8-wave shapes run one tail")
+        params = layout_set(model_runner, monkeypatch, tmp_path)
+        # The cases are written against the load rule: check them here, not only on the GPU.
+        r_nhwc = loads_nhwc(ca, cout, h, w)
+        expect = (loads_nhwc(cb, ca, h, w), r_nhwc)
+        if not _keeps_instance(n, ca, cb):
+            # conv1 stays channels-first: it refuses a (so the residual conv cannot store r) and does not store b.
+            expect = (False, False)
+        assert form == expect, "case and load rule disagree"
+        model, x = _layout_chain_model(n, cin, ca, cb, cout, h, w, tail)
+        tag = f"{tail}_{n}_{ca}_{cb}_{cout}_{h}x{w}"
+        ref, ref_forms = _run_layout_arm(
+            model_runner, monkeypatch, tmp_path, model, x, f"resnchw_{tag}", "0"
+        )
+        got, forms = _run_layout_arm(
+            model_runner, monkeypatch, tmp_path, model, x, f"resnhwc_{tag}", "force:4"
+        )
+        if len(forms) != 4 or (any(form) and not any(f[1] or f[2] for f in forms)):
+            if _chain_forms_off(params):
+                _assert_no_load_behind_winograd(forms, ref_forms, 4)
+                _assert_layout_values(
+                    got,
+                    ref,
+                    forms,
+                    ref_forms,
+                    "residual chain, forms of the arch's set",
+                )
+                return
+            if not _winograd_required():
+                pytest.skip(
+                    "the convs are not Winograd convs with channels-last forms in the compiled IR"
+                )
+        assert len(forms) == 4 and len(ref_forms) == 4, (forms, ref_forms)
+        assert not any(f[1] or f[2] for f in ref_forms), ref_forms
+        residual = [f for f in forms if f[0]]
+        assert len(residual) == 1, forms
+        assert residual[0][1:3] == form and residual[0][4] == waves, forms
+        # The layout never changes the instance of a conv.
+        assert [f[4] for f in forms] == [f[4] for f in ref_forms], (forms, ref_forms)
+        if form[1]:
+            # The residual a is channels-last: its producer conv0 stores it so.
+            assert forms[0][2], forms
+        _assert_bitwise(got, ref, f"residual conv {form}")
+
+    @pytest.mark.parametrize(
+        "n,cin,ca,cb,cout,h,w,waves",
+        [
+            (1, 16, 40, 72, 32, 20, 24, 4),  # 4 waves, any C (72 and 40)
+            (12, 16, 1008, 128, 264, 12, 12, 8),  # 8 waves, C % 16 == 0
+            (
+                12,
+                16,
+                1000,
+                128,
+                16,
+                12,
+                12,
+                8,
+            ),  # 8 waves, C % 16 != 0: conv1 stays channels-first
+        ],
+    )
+    def test_subnormal_inputs_nhwc_matches_nchw(
+        self, model_runner, monkeypatch, tmp_path, n, cin, ca, cb, cout, h, w, waves
+    ):
+        """The same chains with every tensor scaled below 2^-12: the input transform's scaled values are then
+        subnormal and inexact, where an instance that scales the inputs first rounds differently from one that
+        fuses the scale. The two layouts are bitwise equal only when every conv runs the same instance in both, so
+        this fails on any arch, whatever the data, if a layout form moves a conv to another instance."""
+        params = layout_set(model_runner, monkeypatch, tmp_path)
+        scale = 2.0**-13
+        model, x = _layout_chain_model(
+            n, cin, ca, cb, cout, h, w, "leaky_scale_add_leaky", scale=scale
+        )
+        assert np.abs(x.astype(np.float64)).max() <= scale
+        assert np.count_nonzero(x) > x.size // 2
+        tag = f"{n}_{ca}_{cb}_{cout}_{h}x{w}"
+        ref, ref_forms = _run_layout_arm(
+            model_runner, monkeypatch, tmp_path, model, x, f"subnchw_{tag}", "0"
+        )
+        got, forms = _run_layout_arm(
+            model_runner, monkeypatch, tmp_path, model, x, f"subnhwc_{tag}", "force:4"
+        )
+        if len(forms) != 4:
+            if _chain_forms_off(params):
+                _assert_no_load_behind_winograd(forms, ref_forms, 4)
+                _assert_layout_values(
+                    got, ref, forms, ref_forms, f"subnormal chain {waves} waves"
+                )
+                return
+            if not _winograd_required():
+                pytest.skip("the convs are not Winograd convs in the compiled IR")
+        assert len(forms) == 4 and len(ref_forms) == 4, (forms, ref_forms)
+        assert not any(f[1] or f[2] for f in ref_forms), ref_forms
+        # A conv takes a channels-last form only when that keeps its instance, and no conv changes its instance.
+        convs = [(cin, ca), (ca, cb), (cb, ca), (ca, cout)]
+        for f, (c, k) in zip(forms, convs):
+            assert not (f[1] or f[2]) or f[0] or _keeps_instance(n, c, k), forms
+        assert [f[4] for f in forms] == [f[4] for f in ref_forms], (forms, ref_forms)
+        assert max(f[4] for f in forms) == waves, forms
+        if _keeps_instance(n, ca, cb) and _winograd_required():
+            assert any(f[1] or f[2] for f in forms), forms
+        assert np.count_nonzero(ref) > ref.size // 2, "the chain's output is zero"
+        _assert_bitwise(got, ref, "chain with subnormal scaled inputs")
+
+
+class TestConvWinogradOddNhwc:
+    """A Winograd conv with an odd H or W in a channels-last chain runs an odd-class instance (the shape class with
+    partial tiles in the last row or column): channels-last store, load or both, bitwise equal to the run with the
+    layout off (every tensor channels-first, the general instance). A conv whose input and output stay
+    channels-first runs the odd class too, with the same values."""
+
+    # (n, cin, ca, cb, cout, h, w, waves). Every conv behind a conv has more than 32 output tiles (the gate of the
+    # layout); which convs load channels-last follows from the load rule (loads_nhwc; the case comments are those
+    # of the gfx1151 set).
+    _CASES = [
+        (1, 16, 64, 64, 32, 35, 41, 4),  # both odd, C16; every edge channels-last
+        (1, 16, 40, 72, 32, 21, 12, 4),  # odd H only, any C, half K block
+        (1, 16, 72, 40, 32, 12, 21, 4),  # odd W only
+        (2, 16, 64, 32, 24, 9, 15, 4),  # small image (40 tiles), batch
+        (1, 16, 32, 64, 32, 7, 19, 4),  # 40 tiles, the last row partial
+        (
+            1,
+            16,
+            64,
+            32,
+            24,
+            57,
+            57,
+            4,
+        ),  # conv1 and conv3 load channels-first: store only (conv1), load only (conv2)
+        (1, 16, 32, 64, 32, 55, 59, 4),  # conv2 loads channels-first
+        (
+            12,
+            16,
+            1000,
+            128,
+            16,
+            13,
+            13,
+            8,
+        ),  # N * C * K >= 1.5M: 8 waves. conv1 (C = 1000) stays channels-first, conv2 stores for conv3
+        (
+            12,
+            16,
+            544,
+            496,
+            16,
+            13,
+            13,
+            8,
+        ),  # 8 waves: channels-first odd class (conv1), store only (conv2)
+        (
+            12,
+            16,
+            1000,
+            128,
+            264,
+            13,
+            13,
+            8,
+        ),  # 8 waves: conv1 (C = 1000) stays channels-first and conv3 loads so: every tensor channels-first
+    ]
+
+    @pytest.mark.parametrize("n,cin,ca,cb,cout,h,w,waves", _CASES)
+    def test_odd_nhwc_matches_nchw(
+        self, model_runner, monkeypatch, tmp_path, n, cin, ca, cb, cout, h, w, waves
+    ):
+        params = layout_set(model_runner, monkeypatch, tmp_path)
+        model, x = _layout_chain_model(n, cin, ca, cb, cout, h, w)
+        tag = f"{n}_{ca}_{cb}_{cout}_{h}x{w}"
+        ref, ref_forms = _run_layout_arm(
+            model_runner, monkeypatch, tmp_path, model, x, f"oddnchw_{tag}", "0"
+        )
+        got, forms = _run_layout_arm(
+            model_runner, monkeypatch, tmp_path, model, x, f"oddnhwc_{tag}", "force:4"
+        )
+        if len(forms) != 4 or not any(f[1] or f[2] or f[3] for f in forms):
+            if _chain_forms_off(params):
+                _assert_no_load_behind_winograd(forms, ref_forms, 4)
+                _assert_layout_values(
+                    got,
+                    ref,
+                    forms,
+                    ref_forms,
+                    "odd-side chain, forms of the arch's set",
+                )
+                return
+            if not _winograd_required():
+                pytest.skip(
+                    "the convs are not Winograd convs with the forms of the layout in the compiled IR"
+                )
+        assert len(forms) == 4 and len(ref_forms) == 4, (forms, ref_forms)
+        assert not any(f[1] or f[2] or f[3] for f in ref_forms), ref_forms
+        # conv1 .. conv3 load channels-last where the load rule of the arch's parameter set admits them behind a
+        # Winograd conv (conv0 reads the graph input) and the form keeps the instance of the conv and of its
+        # producer; a conv stores channels-last when its reader loads so (conv3 stores the graph output).
+        convs = [(cin, ca), (ca, cb), (cb, ca), (ca, cout)]
+        expect_load = [False] + [
+            loads_behind_winograd(params)
+            and loads_nhwc(c, k, h, w, params)
+            and _keeps_instance(n, c, k)
+            and _keeps_instance(n, *convs[i])
+            for i, (c, k) in enumerate(convs[1:])
+        ]
+        expect_store = expect_load[1:] + [False]
+        assert [f[1] for f in forms] == expect_load and [
+            f[2] for f in forms
+        ] == expect_store, forms
+        # A conv with both tensors channels-first runs the odd class of the channels-first layout.
+        assert all(f[3] for f in forms if not f[1] and not f[2]), forms
+        assert max(f[4] for f in forms) == waves, forms
+        _assert_bitwise(got, ref, "odd-side channels-last chain")
+
+    @pytest.mark.parametrize(
+        "n,c,k,h,w,waves",
+        [
+            (1, 64, 64, 35, 41, 4),  # both odd, C16
+            (1, 40, 72, 21, 12, 4),  # odd H only, any C, half K block
+            (1, 72, 40, 12, 21, 4),  # odd W only
+            (2, 64, 32, 9, 9, 4),  # small image, batch
+            (1, 24, 24, 3, 3, 4),  # four tiles, all partial
+            (1, 16, 16, 5, 3, 4),
+            (12, 128, 1000, 13, 13, 8),  # N * C * K >= 1.5M: the 8-wave instance
+        ],
+    )
+    def test_odd_class_matches_general(
+        self, model_runner, monkeypatch, tmp_path, n, c, k, h, w, waves
+    ):
+        """One conv on the graph input: it stays channels-first, where the gate has no tile bound, and with the
+        layout on it runs the odd class."""
+        model = _make_model(n, c, k, h, w, True, "leaky_relu")
+        x = (
+            np.random.default_rng(47)
+            .uniform(-1.0, 1.0, [n, c, h, w])
+            .astype(np.float16)
+        )
+        params = layout_set(model_runner, monkeypatch, tmp_path)
+        tag = f"{n}_{c}_{k}_{h}x{w}"
+        ref, ref_forms = _run_layout_arm(
+            model_runner, monkeypatch, tmp_path, model, x, f"oddgen_{tag}", "0"
+        )
+        got, forms = _run_layout_arm(
+            model_runner, monkeypatch, tmp_path, model, x, f"oddcls_{tag}", "1"
+        )
+        if len(forms) != 1 or not forms[0][3]:
+            if _chain_forms_off(params):
+                # The gate of the arch's set runs the conv as a direct conv with the layout on: the values only.
+                assert not forms, forms
+                _assert_layout_values(
+                    got,
+                    ref,
+                    forms,
+                    ref_forms,
+                    "the conv with the layout on against the layout off",
+                )
+                return
+            if not _winograd_required():
+                pytest.skip("no odd-class Winograd conv in the compiled IR")
+        assert len(forms) == 1 and len(ref_forms) == 1, (forms, ref_forms)
+        assert not ref_forms[0][3], ref_forms
+        assert (
+            forms[0][3] and not forms[0][1] and not forms[0][2] and forms[0][4] == waves
+        ), forms
+        _assert_bitwise(got, ref, "odd-class instance against the general instance")

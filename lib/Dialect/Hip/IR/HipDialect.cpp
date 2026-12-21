@@ -867,6 +867,20 @@ static bool isContiguousAtBase(MemRefType type) {
   return true;
 }
 
+SmallVector<int64_t, 4> WinogradConvOp::getConvInputShape() {
+  SmallVector<int64_t, 4> x(cast<ShapedType>(getInput().getType()).getShape());
+  if (x.size() != 4)
+    return x;
+  if (getInputNhwc())
+    x = {x[0], x[3], x[1], x[2]};
+  StringRef view = getInputView();
+  if (view == "d2s")
+    x = {x[0], x[1] / 4, 2 * x[2], 2 * x[3]};
+  else if (view == "up2")
+    x = {x[0], x[1], 2 * x[2], 2 * x[3]};
+  return x;
+}
+
 LogicalResult WinogradConvOp::verify() {
   auto shaped = [](Value v) { return cast<ShapedType>(v.getType()); };
   ShapedType input = shaped(getInput()), weights = shaped(getWeights()),
@@ -879,14 +893,44 @@ LogicalResult WinogradConvOp::verify() {
   if (!input.getElementType().isF16() || !weights.getElementType().isF16() ||
       !output.getElementType().isF16())
     return emitOpError("requires f16 input, weights and output");
-  ArrayRef<int64_t> x = input.getShape(), w = weights.getShape(),
-                    y = output.getShape();
+  ArrayRef<int64_t> w = weights.getShape(), y = output.getShape();
+  // The input's [N, C, H, W], however it is stored.
+  SmallVector<int64_t, 4> x = getConvInputShape();
+  StringRef view = getInputView();
+  if (view != "none") {
+    if (view != "d2s" && view != "up2")
+      return emitOpError("input_view must be none, d2s or up2");
+    // Only the DepthToSpace source has a channels-last form.
+    if ((getInputNhwc() && view != "d2s") || getOutputNhwc() || !getBias() ||
+        getResidual() || !isResidualClass(true, x[2], x[3], w[0]) ||
+        (view == "d2s" && input.getDimSize(getInputNhwc() ? 3 : 1) % 4 != 0))
+      return emitOpError("input_view requires a channels-first output, a "
+                         "bias, no residual, K % 8 == 0, for d2s a source "
+                         "with 4 C channels, and for up2 a channels-first "
+                         "input");
+  }
+  // A residual or a view read needs the even H and W of isResidualClass
+  // (checked there); another conv may have an odd H or W.
+  if (getInputNhwc()) {
+    if (!isLayoutClass(static_cast<bool>(getBias()), w[0]) || x[1] % 8 != 0)
+      return emitOpError("input_nhwc requires a bias, K % 8 == 0 and "
+                         "C % 8 == 0");
+  }
   if (w[2] != 3 || w[3] != 3)
     return emitOpError("requires a 3x3 filter");
-  if (w[1] != x[1] || y[0] != x[0] || y[1] != w[0] || y[2] != x[2] ||
-      y[3] != x[3])
+  if (getOutputNhwc()) {
+    if (w[1] != x[1] || y[0] != x[0] || y[3] != w[0] || y[1] != x[2] ||
+        y[2] != x[3])
+      return emitOpError("requires output [N, H, W, K] for input "
+                         "[N, C, H, W] and weights [K, C, 3, 3] with "
+                         "output_nhwc");
+    if (!isLayoutClass(static_cast<bool>(getBias()), w[0]))
+      return emitOpError("output_nhwc requires a bias and K % 8 == 0");
+  } else if (w[1] != x[1] || y[0] != x[0] || y[1] != w[0] || y[2] != x[2] ||
+             y[3] != x[3]) {
     return emitOpError("requires output [N, K, H, W] for input [N, C, H, W] "
                        "and weights [K, C, 3, 3]");
+  }
   if (Value bias = getBias()) {
     ShapedType b = shaped(bias);
     if (!b.hasStaticShape() || b.getRank() != 1 || b.getDimSize(0) != w[0] ||
