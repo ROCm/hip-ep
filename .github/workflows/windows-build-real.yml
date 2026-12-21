@@ -130,6 +130,8 @@ jobs:
           # for other inputs. Freeze the key here even if the build crosses UTC midnight.
           prefix="$SCCACHE_PREFIX-${HEADER_HASH:?Missing hip_custom_kernels.h}"
           echo "SCCACHE_DIR=${{ runner.workspace }}/sccache-dir" >> "$GITHUB_ENV"
+          echo "SCCACHE_LOG=sccache=debug" >> "$GITHUB_ENV"
+          echo "SCCACHE_ERROR_LOG=${{ runner.workspace }}/sccache-debug.log" >> "$GITHUB_ENV"
           echo "SCCACHE_HEADER_PREFIX=$prefix" >> "$GITHUB_ENV"
           echo "SCCACHE_KEY=$prefix-$(date -u +%Y%m%d)" >> "$GITHUB_ENV"
 
@@ -155,6 +157,14 @@ jobs:
             --hip_arch "${{ env.HIP_ARCHITECTURES }}" \
             --cmake_prefix_path "${{ runner.workspace }}/ort-install;${{ runner.workspace }}/llvm-install" \
             --cmake_extra_defines CMAKE_DISABLE_FIND_PACKAGE_OpenSSL=ON
+
+      - name: Upload sccache debug log
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: sccache-debug-log
+          path: ${{ runner.workspace }}/sccache-debug.log
+          retention-days: 3
 
       # -----------------------------------------------------------------------
       # Stage GPU test package:
