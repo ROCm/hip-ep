@@ -332,6 +332,27 @@ func.func @qdq_chain_int32_bias(%ctx: !hip.context, %a: tensor<4x8xui16>,
 
 // -----
 
+// Mixed: a weight-only matmul (f16 activation, quantized weight, f16 result)
+// plus a quantized bias with an f16 result fuses into one mixed matmul.
+
+// CHECK-LABEL: func.func @mixed_weight_only
+// CHECK:         hip.matmul(%{{.*}}) ins(%{{.*}}, %{{.*}}, %{{.*}} : tensor<4x8xf16>, tensor<8x6x!quant.uniform<i8:f16, 1.250000e-01:3>>, tensor<6x!quant.uniform<u16:f16, 6.250000e-02:32768>>) outs(%{{.*}} : tensor<4x6xf16>) : tensor<4x6xf16>
+// CHECK-NOT:     hip.add
+func.func @mixed_weight_only(%ctx: !hip.context, %a: tensor<4x8xf16>,
+                             %w: tensor<8x6x!quant.uniform<i8:f16, 1.250000e-01:3>>,
+                             %bias: tensor<6x!quant.uniform<u16:f16, 6.250000e-02:32768>>)
+    -> tensor<4x6xf16> {
+  %e0 = tensor.empty() : tensor<4x6xf16>
+  %m = hip.matmul(%ctx) ins(%a, %w : tensor<4x8xf16>, tensor<8x6x!quant.uniform<i8:f16, 1.250000e-01:3>>)
+      outs(%e0 : tensor<4x6xf16>) : tensor<4x6xf16>
+  %e1 = tensor.empty() : tensor<4x6xf16>
+  %y = hip.add(%ctx) ins(%m, %bias : tensor<4x6xf16>, tensor<6x!quant.uniform<u16:f16, 6.250000e-02:32768>>)
+      outs(%e1 : tensor<4x6xf16>) -> tensor<4x6xf16>
+  return %y : tensor<4x6xf16>
+}
+
+// -----
+
 // An integer matmul cannot lower with a bias (GemmLowering has no integer
 // types): the add stays.
 
