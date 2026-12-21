@@ -2883,7 +2883,8 @@
 "_Z35matmul_nbits_gemv_dp4a_group_kernelILi64ELi8ELi0ELb0EEvPKaPKf13Dp4aGroupArgsxx":[96,0,0,16,1618,8,32],
 "_Z35matmul_nbits_gemv_dp4a_group_kernelILi64ELi8ELi0ELb1EEvPKaPKf13Dp4aGroupArgsxx":[54,0,0,16,1952,8,32],
 "_Z35matmul_nbits_gemv_dp4a_group_kernelILi64ELi8ELi1ELb0EEvPKaPKf13Dp4aGroupArgsxx":[187,0,0,8,1916,16,64],
-"_Z35matmul_nbits_gemv_dp4a_group_kernelILi64ELi8ELi1ELb1EEvPKaPKf13Dp4aGroupArgsxx":[87,0,0,16,2199,16,64]
+"_Z35matmul_nbits_gemv_dp4a_group_kernelILi64ELi8ELi1ELb1EEvPKaPKf13Dp4aGroupArgsxx":[87,0,0,16,2199,16,64],
+"_Z40matmul_nbits_gemv_m1_smallk_heads_kernelPK6__halfPKhS1_S3_PS_iiijx":[33,0,0,16,347,5,68]
 },
 "multi_head_attention_kernel":{
 "_ZN12_GLOBAL__N_121mha_flash_bsnd_kernelILi128ELi4ELi32EEEvPKDF16_S2_S2_PDF16_iiiifi":[224,0,0,6,1940,64,1024],
