@@ -153,6 +153,14 @@ def cases(gguf, ggml, golden=None, production=False):
         # so the narrow row kernel sees both full and partial final row tiles.
         for encoding in codebook_encodings:
             result.append((encoding, "f32", 513, 768, list(range(2, 16)), "gguf"))
+        # Grouped-scale and sign-column decoders take the group row tiles from
+        # 256 output columns (hip.packed.f32.group_tile_min_columns): every
+        # small M with a partial last column pair, and a 68-block row, past
+        # the sign-column eight-row tile's limit (M = 5-8 take the row kernel
+        # there) where the grouped-scale tiles may split the row.
+        for encoding in ("iq1_s", "iq1_m", "iq2_xs", "iq2_s"):
+            result.append((encoding, "f32", 513, 768, list(range(2, 16)), "gguf"))
+            result.append((encoding, "f32", 257, 17408, [2, 4, 5, 8], "gguf"))
     return [
         {
             "encoding": e,
