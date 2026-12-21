@@ -6,7 +6,9 @@
 #include "AttentionToTosa.h"
 
 #include "hip/Conversion/HipToTosa/HipToTosaLegality.h"
+#include "hip/Conversion/HipToTosa/TosaAttention.h"
 #include "hip/Dialect/Hip/IR/HipDialect.h"
+#include "hip/Dialect/Hip/IR/HipQdqIo.h"
 #include "hip/Dialect/Hip/Transforms/Passes.h"
 #include "hip/debug_log.h"
 
@@ -2201,6 +2203,51 @@ struct LeakyReluConverter final : public OpConversionPattern<LeakyReluOp> {
   }
 };
 
+// hip.prelu is y = x >= 0 ? x : slope * x, with a slope that broadcasts onto
+// x: one value, or one per channel as 1xCx1x1 or Cx1x1. TOSA has no matching
+// op, and the slope is a tensor of any sign, so the maximum form of
+// hip.leaky_relu does not apply:
+//   tosa.select(tosa.greater(0, x), tosa.mul(x, slope), x).
+struct PReluConverter final : public OpConversionPattern<PReluOp> {
+  using OpConversionPattern<PReluOp>::OpConversionPattern;
+
+  LogicalResult
+  matchAndRewrite(PReluOp op, OpAdaptor adaptor,
+                  ConversionPatternRewriter &rewriter) const override {
+    if (op.getNumResults() != 1)
+      return rewriter.notifyMatchFailure(op, "expected tensor mode");
+
+    auto resultType = dyn_cast<RankedTensorType>(op.getResult(0).getType());
+    if (!resultType || !resultType.hasStaticShape())
+      return rewriter.notifyMatchFailure(op, "expected a static ranked tensor");
+    Value x = adaptor.getX();
+    if (x.getType() != resultType)
+      return rewriter.notifyMatchFailure(
+          op, "operand and result types must match exactly");
+    if (!isa<FloatType>(resultType.getElementType()))
+      return rewriter.notifyMatchFailure(op, "tosa op requires a float tensor");
+
+    // The slope rank-extends the way ONNX does; TOSA needs it at the result's
+    // rank and broadcasts its size-1 dimensions.
+    Location loc = op.getLoc();
+    Value slope = reshapeUnitToResult(adaptor.getSlope(), resultType, rewriter);
+    if (failed(tosa::EqualizeRanks(rewriter, loc, x, slope)))
+      return rewriter.notifyMatchFailure(op, "slope rank not equalizable");
+    if (!isTosaCompatibleOperand(slope, resultType))
+      return rewriter.notifyMatchFailure(op, "slope not tosa-broadcastable");
+
+    Value scaled = tosa::MulOp::create(rewriter, loc, resultType, x, slope,
+                                       createZeroMulShift(rewriter, loc));
+    Value zero = createSplatFloat(rewriter, loc, resultType, 0.0);
+    auto predType =
+        RankedTensorType::get(resultType.getShape(), rewriter.getI1Type());
+    Value negative = tosa::GreaterOp::create(rewriter, loc, predType, zero, x);
+    rewriter.replaceOpWithNewOp<tosa::SelectOp>(op, resultType, negative,
+                                                scaled, x);
+    return success();
+  }
+};
+
 bool extractConstantInts(Value v, SmallVectorImpl<int64_t> &out) {
   out.clear();
   IntegerAttr intAttr;
@@ -2289,9 +2336,10 @@ FailureOr<Value> emitTosaKeepdimsReduceMean(Value data, int32_t axis,
       .getResult();
 }
 
-// hip.miopen.softmax is last-dim softmax. TOSA has no softmax op; expand to
-// reduce_max/sub/exp/reduce_sum/reciprocal/mul, which TosaToRock attention
-// matching expects.
+// hip.miopen.softmax normalizes over its axis. TOSA has no softmax op; expand
+// to reduce_max/sub/exp/reduce_sum/reciprocal/mul, which TosaToRock attention
+// matching expects. TOSA reductions and broadcasting take any axis, so the
+// expansion is the same for the last axis and for the others.
 struct SoftmaxConverter final : public OpConversionPattern<MiopenSoftmaxOp> {
   using OpConversionPattern<MiopenSoftmaxOp>::OpConversionPattern;
 
@@ -2314,10 +2362,39 @@ struct SoftmaxConverter final : public OpConversionPattern<MiopenSoftmaxOp> {
       return rewriter.notifyMatchFailure(
           op, "tosa softmax requires a float tensor");
 
-    int32_t axis = static_cast<int32_t>(resultType.getRank() - 1);
-    auto reducedTy = keepdimsReduceType(resultType, axis);
+    const int64_t rank = resultType.getRank();
+    const int64_t softmaxAxis = op.getAxis() == -1 ? rank - 1 : op.getAxis();
+    if (softmaxAxis < 0 || softmaxAxis >= rank)
+      return rewriter.notifyMatchFailure(op, "softmax axis out of range");
+    const int32_t axis = static_cast<int32_t>(softmaxAxis);
     Location loc = op.getLoc();
     IntegerAttr axisAttr = rewriter.getI32IntegerAttr(axis);
+    if (op.getLogOutput()) {
+      // log softmax: (x - max) - log(sum(exp(x - max))), in fp32 for a
+      // narrower element type: the sum of a long row does not fit in f16,
+      // and its logarithm is what the result needs.
+      RankedTensorType wideTy = resultType;
+      if (!resultType.getElementType().isF32() &&
+          !resultType.getElementType().isF64()) {
+        wideTy = resultType.clone(rewriter.getF32Type());
+        input = tosa::CastOp::create(rewriter, loc, wideTy, input);
+      }
+      auto wideReducedTy = keepdimsReduceType(wideTy, axis);
+      auto rmax = tosa::ReduceMaxOp::create(rewriter, loc, wideReducedTy, input,
+                                            axisAttr);
+      auto sub = tosa::SubOp::create(rewriter, loc, wideTy, input, rmax);
+      auto exp = tosa::ExpOp::create(rewriter, loc, wideTy, sub);
+      auto rsum = tosa::ReduceSumOp::create(rewriter, loc, wideReducedTy, exp,
+                                            axisAttr);
+      auto logSum = tosa::LogOp::create(rewriter, loc, wideReducedTy, rsum);
+      Value result =
+          tosa::SubOp::create(rewriter, loc, wideTy, sub, logSum).getResult();
+      if (wideTy != resultType)
+        result = tosa::CastOp::create(rewriter, loc, resultType, result);
+      rewriter.replaceOp(op, result);
+      return success();
+    }
+    auto reducedTy = keepdimsReduceType(resultType, axis);
     auto rmax =
         tosa::ReduceMaxOp::create(rewriter, loc, reducedTy, input, axisAttr);
     auto sub = tosa::SubOp::create(rewriter, loc, resultType, input, rmax);
@@ -3294,11 +3371,9 @@ struct RmsNormConverter final : public OpConversionPattern<RmsNormOp> {
     auto resultTy = dyn_cast<RankedTensorType>(op.getResult(0).getType());
     if (!resultTy || !resultTy.hasStaticShape())
       return rewriter.notifyMatchFailure(op, "expected a static ranked tensor");
-    if (adaptor.getInput().getType() != resultTy ||
-        getElementTypeOrSelf(adaptor.getScale().getType()) !=
-            resultTy.getElementType())
-      return rewriter.notifyMatchFailure(
-          op, "RMS input/scale/result element types must match");
+    if (adaptor.getInput().getType() != resultTy)
+      return rewriter.notifyMatchFailure(op,
+                                         "RMS input/result types must match");
     FailureOr<Value> y =
         emitRmsNorm(adaptor.getInput(), adaptor.getScale(), op.getAxis(),
                     op.getEpsilon().convertToFloat(), op.getStashType() != 0,
@@ -3333,8 +3408,9 @@ struct TosaPoolWindow {
 // hip.pool's ONNX-shaped configuration space has a TOSA spelling. The rest has
 // no entry here and stays a hip.pool that ends the fusion chain.
 std::optional<TosaPoolWindow> getTosaPoolWindow(PoolOp op) {
-  // MaxPool's Indices result has no TOSA equivalent.
-  if (op.getNumResults() != 1)
+  // MaxPool's Indices result has no TOSA equivalent, and neither has a pool
+  // that converts between the quantization parameters of its two ends.
+  if (op.getNumResults() != 1 || getQdqIo(op.getOperation()))
     return std::nullopt;
   auto inTy = dyn_cast<RankedTensorType>(op.getInput().getType());
   auto outTy = dyn_cast<RankedTensorType>(op.getResult(0).getType());
@@ -3631,16 +3707,6 @@ struct SkipRmsNormConverter final : public OpConversionPattern<SkipRmsNormOp> {
     auto yTy = dyn_cast<RankedTensorType>(op.getResult(0).getType());
     if (!yTy || !yTy.hasStaticShape())
       return rewriter.notifyMatchFailure(op, "expected a static Y tensor");
-    // TOSA add/mul need one element type; a skip_rms_norm that mixes f16
-    // activations with an f32 gamma (the runtime's mixed entry) has no TOSA
-    // spelling here and stays a hip op.
-    Type elemTy = yTy.getElementType();
-    for (Value operand : {adaptor.getInput(), adaptor.getSkip(),
-                          adaptor.getGamma(), adaptor.getBias()})
-      if (operand && getElementTypeOrSelf(operand.getType()) != elemTy)
-        return rewriter.notifyMatchFailure(
-            op, "skip RMS input/skip/gamma/bias/result element types must "
-                "match");
     Value x = adaptor.getInput();
     Value skip = adaptor.getSkip();
     Location loc = op.getLoc();
@@ -8371,8 +8437,12 @@ static Type getSignlessType(Type type) {
 // Ops whose meaning does not depend on integer signedness: they move bits,
 // compare them for equality, or name their unsignedness in a rocmlir custom op.
 static bool isSignednessNeutral(Operation *op) {
+  // The attention op reads a ui8 input only as the flags of a term with a
+  // fill value, which it compares with zero (TosaAttention.h).
   if (auto custom = dyn_cast<tosa::CustomOp>(op))
-    return custom.getDomainName() == kRockCustomOpDomain;
+    return custom.getDomainName() == kRockCustomOpDomain ||
+           (custom.getDomainName() == kTosaAttentionDomain &&
+            custom.getOperatorName() == kTosaAttentionOperator);
   if (auto constant = dyn_cast<tosa::ConstOp>(op))
     return isa<DenseElementsAttr>(constant.getValues());
   // Two equal bit patterns are equal as signed and as unsigned values. The
@@ -8481,12 +8551,20 @@ class HipToTosaPass : public impl::ConvertHipToTosaPassBase<HipToTosaPass> {
         SubOp, MinOp, MaxOp, MulOp, DivOp, AbsOp, NegOp, CeilOp, FloorOp, ExpOp,
         LogOp, SinOp, CosOp, TanhOp, ErfOp, SigmoidOp, ReciprocalOp, SqrtOp,
         SoftplusOp, GeluOp, BiasGeluOp, FastGeluOp, SiluOp, SwishOp, WhereOp,
-        LeakyReluOp, MiopenSoftmaxOp, ReduceSumOp, ReduceMeanOp, CastOp,
-        QuantizeLinearOp, DequantizeLinearOp, QuantConvOp, QuantMatmulOp,
-        MatMulNBitsOp, UnpackInt4Op, DequantBnb4Op, GatherOp, GatherElementsOp,
-        GatherNDOp, GridSampleOp, SizeOp, OneHotOp, RangeOp, RopeOp, GqaOp,
-        MultiHeadAttentionOp, IfOp, LoopOp, RoundOp, ModOp, AtanOp, RmsNormOp,
-        LayerNormOp, InstanceNormOp, SkipRmsNormOp>();
+        LeakyReluOp, PReluOp, CastOp, QuantizeLinearOp, DequantizeLinearOp,
+        QuantConvOp, QuantMatmulOp, MatMulNBitsOp, UnpackInt4Op, DequantBnb4Op,
+        GatherOp, GatherElementsOp, GatherNDOp, GridSampleOp, SizeOp, OneHotOp,
+        RangeOp, RopeOp, GqaOp, MultiHeadAttentionOp, RocMlirAttentionOp, IfOp,
+        LoopOp, RoundOp, ModOp, AtanOp, RmsNormOp, SkipRmsNormOp>();
+    // These convert as well, except with quantized I/O (the qdq_* attributes):
+    // the converters work on the tensor as it is and would drop the
+    // parameters of the two ends. Such an op stays a hip op, as a
+    // quantized-I/O pool does (getTosaPoolWindow).
+    conversion.addDynamicallyLegalOp<MiopenSoftmaxOp, ReduceSumOp, ReduceMeanOp,
+                                     LayerNormOp, InstanceNormOp>(
+        [](Operation *op) -> std::optional<bool> {
+          return getQdqIo(op).has_value();
+        });
     // tosa.matmul (and other tosa ops) are not destination-passing, so
     // MatMulConverter drops each hip op's DPS `outs` operand. The
     // `tensor.empty` that fed it is then dead, but a full conversion still
@@ -8635,7 +8713,7 @@ class HipToTosaPass : public impl::ConvertHipToTosaPassBase<HipToTosaPass> {
         LogicalNotConverter, RoundConverter, ModConverter, AtanConverter,
         SqrtConverter, SoftplusConverter, GeluConverter, BiasGeluConverter,
         FastGeluConverter, SiluConverter, SwishConverter, SignConverter,
-        WhereConverter, LeakyReluConverter, SoftmaxConverter,
+        WhereConverter, LeakyReluConverter, PReluConverter, SoftmaxConverter,
         ReduceConverter<ReduceSumOp, tosa::ReduceSumOp>,
         ReduceConverter<ReduceMaxOp, tosa::ReduceMaxOp>,
         ReduceConverter<ReduceMinOp, tosa::ReduceMinOp>,
@@ -8850,6 +8928,10 @@ bool isTosaExpressiblePointwiseOp(Operation *op) {
           [&](auto unary) { return isFloat && sameType(unary.getX()); })
       .Case<SiluOp, SwishOp, LeakyReluOp>(
           [&](auto unary) { return isFloat && sameType(unary.getInput()); })
+      .Case([&](PReluOp prelu) {
+        return isFloat && sameType(prelu.getX()) &&
+               broadcasts(prelu.getSlope());
+      })
       .Case([&](GeluOp gelu) {
         StringRef approximate = gelu.getApproximate();
         return isFloat && sameType(gelu.getInput()) &&

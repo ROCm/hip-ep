@@ -6,7 +6,6 @@
 #include "../hipdnn_ep_runtime.h"
 #include "../op_profile.h"
 #include "../op_state.h"
-#include "../runtime_state_internal.h"
 #include "cache_utils.h"
 #include "error_check_macros.h"
 #include "hip_custom_kernels.h"
@@ -486,23 +485,21 @@ int wrap_hipblasLtMatmul(RuntimeState *state, int op_state_slot, const void *A,
     return -1;
   }
 
-  // One row against a row-major B (decode-step projections, MoE routers): one
-  // GEMV launch. A hipBLASLt call measured 5-12 us of host time, and its M=1
-  // kernels reached only 150-190 GB/s on the dense projections
-  // (N=1024..6144, K=1024..3584) where the GEMV streams B at 210-235 GB/s.
-  // N above 16384 (an LM head) gains nothing measurable and K above 8192 is
-  // unmeasured. With M=1 the activation is K contiguous elements whatever
-  // transA says.
+  // One row against a narrow row-major B (an MoE router: N=128, K=2880): one
+  // GEMV launch. A hipBLASLt call costs 5-12 us of host time on gfx1151,
+  // about as much as the whole GEMV here. Within these bounds the GEMV is also
+  // faster on the GPU; from N=1024 hipBLASLt's kernels match it, and K above
+  // 8192 is unmeasured. With M=1 the activation is K contiguous elements
+  // whatever transA says.
   //
   // Up to hipdnn_ep_matmul_gemv_max_m rows (4: a speculative-decoding verify
-  // call) run the same GEMV once per row when B is narrow (N <= 512), so a
-  // row re-reads it from cache; a wider B would be streamed from memory once
-  // per row. Every row gets exactly the result its own one-row call would
-  // give, which a GEMM does not promise. Rows are contiguous only without
-  // transA.
+  // call) run the same GEMV once per row: the weight is narrow, so a row
+  // re-reads it from cache, and every row gets exactly the result its own
+  // one-row call would give, which a GEMM does not promise. Rows are
+  // contiguous only without transA.
   if (elem_size == 2 && M >= 1 && M <= hipdnn_ep_matmul_gemv_max_m() &&
-      (M == 1 || (!transA && N <= 512)) && batch_count == 1 && !transB &&
-      N > 0 && N <= 16384 && K > 0 && K <= 8192 && N % 8 == 0 &&
+      (M == 1 || !transA) && batch_count == 1 && !transB && N > 0 && N <= 512 &&
+      K > 0 && K <= 8192 && N % 8 == 0 &&
       reinterpret_cast<uintptr_t>(B) % 16 == 0) {
     RUNTIME_DEBUG_LOG("[REAL] wrap_hipblasLtMatmul: GEMV N=%lld K=%lld\n",
                       (long long)N, (long long)K);

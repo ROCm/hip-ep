@@ -39,7 +39,8 @@ bool sameBits(float a, float b) { return std::memcmp(&a, &b, sizeof a) == 0; }
 
 bool equal(const TosaAttentionAttrs &a, const TosaAttentionAttrs &b) {
   return sameBits(a.scale, b.scale) && a.keyColumns == b.keyColumns &&
-         a.causal == b.causal && a.factor == b.factor && a.terms == b.terms &&
+         a.causal == b.causal && a.factor == b.factor &&
+         sameBits(a.factorScale, b.factorScale) && a.terms == b.terms &&
          a.lastValidKey == b.lastValidKey;
 }
 
@@ -61,6 +62,36 @@ void testText() {
                           "last_valid_key=1",
         "the text of every setting");
   check(attrs.numInputs() == 7, "factor, two terms and the last valid key");
+
+  // A term with a fill value is flags that keep or drop a score.
+  using Term = TosaAttentionAttrs::Term;
+  TosaAttentionAttrs fills;
+  fills.terms = {Term({2, 4, 8, 8}, -INFINITY, /*fillWhereSet=*/true),
+                 Term({2, 4, 8, 8}),
+                 Term({8, 8, 8}, -10000.0f, /*fillWhereSet=*/false),
+                 Term({8, 8, 8}, -0x1p127f, /*fillWhereSet=*/true)};
+  const std::string text = fills.encode();
+  check(text == "v1;scale=1;keys=rows;causal=0;factor=none;"
+                "terms=drop:-inf:2x4x8x8,2x4x8x8,keep:-1e+04:8x8x8,"
+                "drop:-1.7014118e+38:8x8x8;last_valid_key=0",
+        "the text of terms with a fill value: " + text);
+  std::optional<TosaAttentionAttrs> decoded = TosaAttentionAttrs::decode(text);
+  check(decoded && equal(*decoded, fills) && fills.numInputs() == 7,
+        "terms with a fill value survive encode and decode");
+
+  // A scalar behind the factor is written with it.
+  TosaAttentionAttrs scaled;
+  scaled.scale = 0.5f;
+  scaled.factor = {2, 4, 1, 1};
+  scaled.factorScale = 2.0f;
+  const std::string scaledText = scaled.encode();
+  check(scaledText == "v1;scale=0.5;keys=rows;causal=0;factor=2x4x1x1*2;"
+                      "terms=none;last_valid_key=0",
+        "the text of a scalar behind the factor: " + scaledText);
+  decoded = TosaAttentionAttrs::decode(scaledText);
+  check(decoded && equal(*decoded, scaled) &&
+            sameBits(decoded->factorScale, 2.0f) && scaled.numInputs() == 4,
+        "a scalar behind the factor survives encode and decode");
 }
 
 void testRoundTrips() {
@@ -217,6 +248,36 @@ void testRejects() {
       {"v1;scale=0.125;keys=rows;causal=1;factor=none;terms=2x4x8 ;"
        "last_valid_key=0",
        "a space in a shape"},
+      {"v1;scale=0.125;keys=rows;causal=1;factor=2x4x8*1;terms=none;"
+       "last_valid_key=0",
+       "a factor scale of 1, which is not written"},
+      {"v1;scale=0.125;keys=rows;causal=1;factor=2x4x8*0;terms=none;"
+       "last_valid_key=0",
+       "a factor scale of 0"},
+      {"v1;scale=0.125;keys=rows;causal=1;factor=2x4x8*;terms=none;"
+       "last_valid_key=0",
+       "a factor scale without a number"},
+      {"v1;scale=0.125;keys=rows;causal=1;factor=none*2;terms=none;"
+       "last_valid_key=0",
+       "a factor scale without a factor"},
+      {"v1;scale=0.125;keys=rows;causal=1;factor=none;terms=keep:inf:2x4x8;"
+       "last_valid_key=0",
+       "a fill value of +inf"},
+      {"v1;scale=0.125;keys=rows;causal=1;factor=none;terms=keep:nan:2x4x8;"
+       "last_valid_key=0",
+       "a fill value of NaN"},
+      {"v1;scale=0.125;keys=rows;causal=1;factor=none;terms=keep:-1.0:2x4x8;"
+       "last_valid_key=0",
+       "a second spelling of a fill value"},
+      {"v1;scale=0.125;keys=rows;causal=1;factor=none;terms=keep:2x4x8;"
+       "last_valid_key=0",
+       "flags without a fill value"},
+      {"v1;scale=0.125;keys=rows;causal=1;factor=none;terms=fill:-1:2x4x8;"
+       "last_valid_key=0",
+       "a term that neither keeps nor drops"},
+      {"v1;scale=0.125;keys=rows;causal=1;factor=none;terms=drop:-inf:;"
+       "last_valid_key=0",
+       "flags without a shape"},
       {"v1;scale=0.125;keys=rows;causal=1;factor=none;terms=none;"
        "last_valid_key=",
        "an empty flag"},
