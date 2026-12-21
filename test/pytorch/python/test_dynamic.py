@@ -9,10 +9,10 @@ import importlib.util
 import pytest
 import torch
 
-import pytorch_ep_hip
-from pytorch_ep_hip import HipepUnsupportedError
-from pytorch_ep_hip._backend import compile_region
-from pytorch_ep_hip._native import library_path
+import pytorch_hip
+from pytorch_hip import HipepUnsupportedError
+from pytorch_hip._backend import compile_region
+from pytorch_hip._native import library_path
 
 try:
     library_path()
@@ -48,7 +48,7 @@ def test_exported_program_compiles_once(monkeypatch):
     program = torch.export.export(
         model, (torch.randn(3, 5, 16),), dynamic_shapes={"x": {0: batch}}
     )
-    compiled = pytorch_ep_hip.compile_exported(program)
+    compiled = pytorch_hip.compile_exported(program)
     for size in (3, 5, 8, 2):
         x = torch.randn(size, 5, 16)
         torch.testing.assert_close(
