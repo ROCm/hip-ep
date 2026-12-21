@@ -408,10 +408,6 @@ struct RuntimeState {
   void *qmoe_expert_cache;
   void (*qmoe_expert_cache_destroy)(RuntimeState *state);
   bool qmoe_expert_cache_failed;
-  // Installed by a slot cache. Frees expert slots so that a device charge or
-  // allocation of `bytes` can be retried; returns the bytes freed, 0 when
-  // nothing more can be freed. Synchronizes the state stream.
-  size_t (*qmoe_expert_cache_reclaim)(RuntimeState *state, size_t bytes);
 
   // Bytes charged to the device budget per live hipdnn_ep_state_device_alloc
   // allocation that is not an arena block; null until the first one.
