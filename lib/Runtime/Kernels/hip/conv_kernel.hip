@@ -1278,6 +1278,11 @@ conv_window_kernel(const __half *__restrict__ x, const __half *__restrict__ w,
 //     in LDS, and all nine taps run off that one stage.
 //   * Each wave holds one 16-row fragment (WM = 1), which keeps register use
 //     low enough for more waves to be resident and hide the staging.
+//   * With PF, the next slice's filter and window are read into registers as
+//     soon as the current slice is published to LDS, so their global latency
+//     overlaps the current slice's nine taps instead of stalling the next
+//     slice's staging. The block's two stages stay single-buffered; the
+//     registers are the second buffer, and they cost occupancy.
 //   * With SPLIT, blockIdx.y takes a chunk of kChunk input channels (a
 //     multiple of the slice) and writes its partial sum, without bias, to ws
 //     as [split][N][Cout][Nout] for conv_splitk_reduce_kernel. It is a
@@ -1290,7 +1295,7 @@ conv_window_kernel(const __half *__restrict__ x, const __half *__restrict__ w,
 
 constexpr int kWin3Taps = 9;
 
-template <int BM, int TH, int TW, int IMGS, int WN, bool SPLIT>
+template <int BM, int TH, int TW, int IMGS, int WN, bool PF, bool SPLIT>
 __global__ __launch_bounds__((BM / kWmma) * ((IMGS * TH * TW) / (WN * kWmma)) *
                              32) void
 conv_window3x3_kernel(const __half *__restrict__ x,
@@ -1307,6 +1312,12 @@ conv_window3x3_kernel(const __half *__restrict__ x,
   static_assert(BN % (WN * kWmma) == 0, "N wave tiling");
   static_assert(kTile % kWmma == 0, "a fragment stays inside one image");
   static_assert(TW % 8 == 0, "window rows are staged in runs of eight");
+  constexpr int kVecA = kWmma * kWin3Taps / 8;
+  constexpr int kAItems = BM * kVecA;
+  constexpr int kAPer = (kAItems + kThreads - 1) / kThreads;
+  constexpr int kSeg = TW / 8 + 2;
+  constexpr int kWItems = IMGS * kWmma * WH * kSeg;
+  constexpr int kWPer = (kWItems + kThreads - 1) / kThreads;
 
   __shared__ __align__(16) _Float16 win[IMGS][WH][WW][kLdsK];
   __shared__ __align__(16) _Float16 As[BM][kWin3Taps][kLdsK];
@@ -1329,6 +1340,115 @@ conv_window3x3_kernel(const __half *__restrict__ x,
   const _Float16 *xh = reinterpret_cast<const _Float16 *>(x);
   const _Float16 *wh = reinterpret_cast<const _Float16 *>(w);
 
+  const auto fetchA = [&](int64_t c0, int v) {
+    const int r = v / kVecA, q = v % kVecA;
+    half8 val = static_cast<half8>(0.0f);
+    if (v < kAItems && m0 + r < pr.MPerGroup)
+      val = *reinterpret_cast<const half8 *>(wh + (m0 + r) * pr.K +
+                                             c0 * kWin3Taps + q * 8);
+    return val;
+  };
+  const auto putA = [&](int v, half8 val) {
+    const int r = v / kVecA, q = v % kVecA;
+#pragma unroll
+    for (int e = 0; e < 8; ++e) {
+      const int k = q * 8 + e;
+      As[r][k % kWin3Taps][k / kWin3Taps] = val[e];
+    }
+  };
+  // A halo item carries its one element in lane 0 of the vector.
+  const auto fetchW = [&](int64_t c0, int idx) {
+    const int s = idx % kSeg;
+    const int wr = (idx / kSeg) % WH;
+    const int c = (idx / (kSeg * WH)) % kWmma;
+    const int img = idx / (kSeg * WH * kWmma);
+    const int32_t r = oh0 - 1 + wr;
+    const bool rowOk = idx < kWItems && n0 + img < pr.N && r >= 0 && r < H;
+    const _Float16 *src = xh + ((n0 + img) * pr.Cin + c0 + c) * pr.inPlane +
+                          static_cast<int64_t>(r) * pr.in1;
+    half8 v = static_cast<half8>(0.0f);
+    if (s < TW / 8) {
+      const int32_t col = ow0 + s * 8;
+      if (rowOk && col < W) v = *reinterpret_cast<const half8 *>(src + col);
+    } else {
+      const int32_t col = ow0 - 1 + (s == TW / 8 ? 0 : WW - 1);
+      if (rowOk && col >= 0 && col < W) v[0] = src[col];
+    }
+    return v;
+  };
+  const auto putW = [&](int idx, half8 v) {
+    const int s = idx % kSeg;
+    const int wr = (idx / kSeg) % WH;
+    const int c = (idx / (kSeg * WH)) % kWmma;
+    const int img = idx / (kSeg * WH * kWmma);
+    if (s < TW / 8) {
+#pragma unroll
+      for (int e = 0; e < 8; ++e) win[img][wr][1 + s * 8 + e][c] = v[e];
+    } else {
+      win[img][wr][s == TW / 8 ? 0 : WW - 1][c] = v[0];
+    }
+  };
+
+  half8 aReg[PF ? kAPer : 1];
+  half8 wReg[PF ? kWPer : 1];
+  const auto prefetch = [&](int64_t c0) {
+#pragma unroll
+    for (int i = 0; i < kAPer; ++i) aReg[i] = fetchA(c0, tid + i * kThreads);
+#pragma unroll
+    for (int i = 0; i < kWPer; ++i) wReg[i] = fetchW(c0, tid + i * kThreads);
+  };
+  // Without prefetch each item is stored as soon as it lands, so the loop
+  // does not hold a slice's worth of registers. It does not go through
+  // fetchA/putA and fetchW/putW: through them the 8x40 strip compiled to 40
+  // more index instructions and ran 2-3% slower.
+  const auto stage = [&](int64_t c0) {
+    if constexpr (PF) {
+#pragma unroll
+      for (int i = 0; i < kAPer; ++i)
+        if (tid + i * kThreads < kAItems) putA(tid + i * kThreads, aReg[i]);
+#pragma unroll
+      for (int i = 0; i < kWPer; ++i)
+        if (tid + i * kThreads < kWItems) putW(tid + i * kThreads, wReg[i]);
+    } else {
+      for (int v = tid; v < kAItems; v += kThreads) {
+        const int r = v / kVecA, q = v - (v / kVecA) * kVecA;
+        half8 val = static_cast<half8>(0.0f);
+        if (m0 + r < pr.MPerGroup)
+          val = *reinterpret_cast<const half8 *>(wh + (m0 + r) * pr.K +
+                                                 c0 * kWin3Taps + q * 8);
+#pragma unroll
+        for (int e = 0; e < 8; ++e) {
+          const int k = q * 8 + e;
+          As[r][k % kWin3Taps][k / kWin3Taps] = val[e];
+        }
+      }
+      for (int idx = tid; idx < kWItems; idx += kThreads) {
+        const int s = idx % kSeg;
+        const int wr = (idx / kSeg) % WH;
+        const int c = (idx / (kSeg * WH)) % kWmma;
+        const int img = idx / (kSeg * WH * kWmma);
+        const int32_t r = oh0 - 1 + wr;
+        const bool rowOk = n0 + img < pr.N && r >= 0 && r < H;
+        const _Float16 *src =
+            xh + ((n0 + img) * pr.Cin + c0 + c) * pr.inPlane +
+            static_cast<int64_t>(r) * pr.in1;
+        if (s < TW / 8) {
+          const int32_t col = ow0 + s * 8;
+          half8 v = static_cast<half8>(0.0f);
+          if (rowOk && col < W) v = *reinterpret_cast<const half8 *>(src + col);
+#pragma unroll
+          for (int e = 0; e < 8; ++e) win[img][wr][1 + s * 8 + e][c] = v[e];
+        } else {
+          const int wc = s == TW / 8 ? 0 : WW - 1;
+          const int32_t col = ow0 - 1 + wc;
+          win[img][wr][wc][c] = (rowOk && col >= 0 && col < W)
+                                    ? src[col]
+                                    : static_cast<_Float16>(0.0f);
+        }
+      }
+    }
+  };
+
   float8 acc[WN];
 #pragma unroll
   for (int j = 0; j < WN; ++j) acc[j] = (float8)0.0f;
@@ -1336,48 +1456,13 @@ conv_window3x3_kernel(const __half *__restrict__ x,
   const int64_t cBeg = SPLIT ? static_cast<int64_t>(blockIdx.y) * pr.kChunk : 0;
   const int64_t cEnd =
       SPLIT && cBeg + pr.kChunk < pr.Cin ? cBeg + pr.kChunk : pr.Cin;
+  if constexpr (PF) prefetch(cBeg);
   for (int64_t c0 = cBeg; c0 < cEnd; c0 += kWmma) {
     __syncthreads(); // every tap of the previous slice is done with both stages
-    constexpr int kVecA = kWmma * kWin3Taps / 8;
-    for (int v = tid; v < BM * kVecA; v += kThreads) {
-      const int r = v / kVecA, q = v - (v / kVecA) * kVecA;
-      half8 val = static_cast<half8>(0.0f);
-      if (m0 + r < pr.MPerGroup)
-        val = *reinterpret_cast<const half8 *>(wh + (m0 + r) * pr.K +
-                                               c0 * kWin3Taps + q * 8);
-#pragma unroll
-      for (int e = 0; e < 8; ++e) {
-        const int k = q * 8 + e;
-        As[r][k % kWin3Taps][k / kWin3Taps] = val[e];
-      }
-    }
-    constexpr int kSeg = TW / 8 + 2;
-    constexpr int kItems = IMGS * kWmma * WH * kSeg;
-    for (int idx = tid; idx < kItems; idx += kThreads) {
-      const int s = idx % kSeg;
-      const int wr = (idx / kSeg) % WH;
-      const int c = (idx / (kSeg * WH)) % kWmma;
-      const int img = idx / (kSeg * WH * kWmma);
-      const int32_t r = oh0 - 1 + wr;
-      const bool rowOk = n0 + img < pr.N && r >= 0 && r < H;
-      const _Float16 *src =
-          xh + ((n0 + img) * pr.Cin + c0 + c) * pr.inPlane +
-          static_cast<int64_t>(r) * pr.in1;
-      if (s < TW / 8) {
-        const int32_t col = ow0 + s * 8;
-        half8 v = static_cast<half8>(0.0f);
-        if (rowOk && col < W) v = *reinterpret_cast<const half8 *>(src + col);
-#pragma unroll
-        for (int e = 0; e < 8; ++e) win[img][wr][1 + s * 8 + e][c] = v[e];
-      } else {
-        const int wc = s == TW / 8 ? 0 : WW - 1;
-        const int32_t col = ow0 - 1 + wc;
-        win[img][wr][wc][c] = (rowOk && col >= 0 && col < W)
-                                  ? src[col]
-                                  : static_cast<_Float16>(0.0f);
-      }
-    }
+    stage(c0);
     __syncthreads();
+    if constexpr (PF)
+      if (c0 + kWmma < cEnd) prefetch(c0 + kWmma);
 
 #pragma unroll
     for (int t = 0; t < kWin3Taps; ++t) {
@@ -2048,7 +2133,7 @@ static int window3x3BlocksPerWgp(const void *kernel, int threads) {
 // input channels. docs/design/conv-split-k.md has the measurements.
 constexpr int64_t kWin3MinSliceCin = 2 * kWmma;
 
-template <int BM, int TH, int TW, int IMGS, int WN>
+template <int BM, int TH, int TW, int IMGS, int WN, bool PF>
 static void launchWindow3x3(hipStream_t stream, const void *x, const void *w,
                             const void *bias, void *y, const ConvParams &base,
                             const SplitEnv &env) {
@@ -2057,7 +2142,7 @@ static void launchWindow3x3(hipStream_t stream, const void *x, const void *w,
   // The window kernels need WMMA, so the device is RDNA: two CUs per WGP.
   static const int perWgp = window3x3BlocksPerWgp(
       reinterpret_cast<const void *>(
-          &conv_window3x3_kernel<BM, TH, TW, IMGS, WN, false>),
+          &conv_window3x3_kernel<BM, TH, TW, IMGS, WN, PF, false>),
       threads);
   ConvParams pr = withWindow3x3Grid(base, BM, TH, TW);
   const int64_t imgBlocks = (pr.N + IMGS - 1) / IMGS;
@@ -2083,13 +2168,28 @@ static void launchWindow3x3(hipStream_t stream, const void *x, const void *w,
   const auto *bh = static_cast<const __half *>(bias);
   auto *yh = static_cast<__half *>(y);
   if (ws) {
-    hipLaunchKernelGGL((conv_window3x3_kernel<BM, TH, TW, IMGS, WN, true>),
-                       grid, dim3(threads), 0, stream, xh, wh, bh, yh, ws, pr);
+    hipLaunchKernelGGL(
+        (conv_window3x3_kernel<BM, TH, TW, IMGS, WN, PF, true>), grid,
+        dim3(threads), 0, stream, xh, wh, bh, yh, ws, pr);
     launchFp16SplitReduce(stream, bias, y, ws, pr, split);
   } else {
-    hipLaunchKernelGGL((conv_window3x3_kernel<BM, TH, TW, IMGS, WN, false>),
-                       grid, dim3(threads), 0, stream, xh, wh, bh, yh, ws, pr);
+    hipLaunchKernelGGL(
+        (conv_window3x3_kernel<BM, TH, TW, IMGS, WN, PF, false>), grid,
+        dim3(threads), 0, stream, xh, wh, bh, yh, ws, pr);
   }
+}
+
+template <int BM, int TH, int TW, int IMGS, int WN>
+static void launchWindow3x3Tile(hipStream_t stream, const void *x,
+                                const void *w, const void *bias, void *y,
+                                const ConvParams &pr, const SplitEnv &env,
+                                bool heavy) {
+  if (heavy)
+    launchWindow3x3<BM, TH, TW, IMGS, WN, true>(stream, x, w, bias, y, pr,
+                                                env);
+  else
+    launchWindow3x3<BM, TH, TW, IMGS, WN, false>(stream, x, w, bias, y, pr,
+                                                 env);
 }
 
 // Whether conv_window3x3_kernel can run this shape: a 3x3 "same" convolution
@@ -2208,21 +2308,40 @@ bool launchWmmaIfProfitable<__half>(hipStream_t stream, const void *x,
   // as 40 or 24 when that divides the map: a 16-row tile leaves a third of a
   // 24-high map and a sixth of a 40-high one off the map, and an 8x8 tile
   // re-reads its window halo too often to make up for it.
+  //
+  // Prefetch is on from 128 output channels; below that a tile has a single
+  // row block, nothing shares its window, and prefetch's registers cost more
+  // occupancy than they hide. A grid of at most one block per CU with no more
+  // than 256 input channels keeps it off too: split, each block walks only a
+  // few slices, too few for the next one's load to have anything to hide
+  // behind, and with prefetch the 24x24 maps with 128 and 256 channels took up
+  // to 1.3x as long.
   if (window3x3Eligible(pr, x, w)) {
+    const auto heavy = [&](int64_t th, int64_t tw) {
+      return pr.MPerGroup >= 128 &&
+             (pr.Cin > 256 || windowCovers(pr, 64, th, tw, cus + 1));
+    };
     if (pr.out1 <= 8 && pr.N >= 2)
-      launchWindow3x3<64, 8, 8, 2, 4>(stream, x, w, bias, y, pr, env);
+      launchWindow3x3Tile<64, 8, 8, 2, 4>(stream, x, w, bias, y, pr, env,
+                                          heavy(8, 8));
     else if (pr.out1 <= 8)
-      launchWindow3x3<64, 8, 8, 1, 2>(stream, x, w, bias, y, pr, env);
+      launchWindow3x3Tile<64, 8, 8, 1, 2>(stream, x, w, bias, y, pr, env,
+                                          heavy(8, 8));
     else if (pr.out1 % 16 != 0 && pr.out1 % 40 == 0)
-      launchWindow3x3<64, 8, 40, 1, 4>(stream, x, w, bias, y, pr, env);
+      launchWindow3x3Tile<64, 8, 40, 1, 4>(stream, x, w, bias, y, pr, env,
+                                           heavy(8, 40));
     else if (pr.out1 % 16 != 0 && pr.out1 % 24 == 0)
-      launchWindow3x3<64, 8, 24, 1, 4>(stream, x, w, bias, y, pr, env);
+      launchWindow3x3Tile<64, 8, 24, 1, 4>(stream, x, w, bias, y, pr, env,
+                                           heavy(8, 24));
     else if (pr.out1 % 16 != 0)
-      launchWindow3x3<64, 16, 8, 1, 4>(stream, x, w, bias, y, pr, env);
+      launchWindow3x3Tile<64, 16, 8, 1, 4>(stream, x, w, bias, y, pr, env,
+                                           heavy(16, 8));
     else if (pr.out1 < 32 || pr.out1 % 32 != 0)
-      launchWindow3x3<64, 16, 16, 1, 4>(stream, x, w, bias, y, pr, env);
+      launchWindow3x3Tile<64, 16, 16, 1, 4>(stream, x, w, bias, y, pr, env,
+                                            heavy(16, 16));
     else
-      launchWindow3x3<64, 8, 32, 1, 4>(stream, x, w, bias, y, pr, env);
+      launchWindow3x3Tile<64, 8, 32, 1, 4>(stream, x, w, bias, y, pr, env,
+                                           heavy(8, 32));
     return true;
   }
   // The window-staging kernel gets first refusal on the multi-tap 2-D shapes.
