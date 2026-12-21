@@ -49,6 +49,32 @@ func.def public inline @hip_iq_values4(%grid: vector<4xi8>, %db: f32, %signs: in
   func.return %result : vector<4xf32>
 }
 
+// Pair the output columns of a single IQ1_S or IQ1_M row (rows_f32_iq_pair
+// with the staged packed grid) when the paired grid gives at least 12
+// workgroups per CU, K is at least 2048 and N is at most 152064. On Strix at
+// M = 1 the pair was 1-14% faster on every measured projection from N = 4096
+// (K 2048-14336, up to 14% on the 152064x5120 output head analog). Below 12
+// paired workgroups per CU IQ1_M lost up to 3% (N = 2560 and 2816). Wider
+// vocabulary heads (N 248320 and 262144) keep the codebook column kernel,
+// which took 0.58-0.69 of the pair's time there.
+template.decl @hip.packed.f32.grouped_scale_pair(%n: index, %k: index) -> (i1)
+template.def<@hip.packed.f32.grouped_scale_pair> priority(2) @hip_gfx1151_grouped_scale_pair(%n: index, %k: index) -> (i1) {
+  %one = index.constant 1 : index
+  %min_groups_per_cu = index.constant 12 : index
+  %min_reduction = index.constant 2048 : index
+  %max_columns = index.constant 152064 : index
+  %paired = scalar.constant true : i1
+  %groups = func.call pure @hip_iq_row_groups(%n, %paired) : (index, i1) -> (index)
+  %cus = func.call pure @hip_target_active_cus_or(%one) : (index) -> (index)
+  %minimum = index.mul %cus, %min_groups_per_cu : index
+  %enough_groups = index.cmp uge, %groups, %minimum : index
+  %long_rows = index.cmp uge, %k, %min_reduction : index
+  %measured_columns = index.cmp ule, %n, %max_columns : index
+  %shape = scalar.andi %enough_groups, %long_rows : i1
+  %use = scalar.andi %shape, %measured_columns : i1
+  template.return %use : i1
+}
+
 // Two adjacent output columns per wave of a group row tile share each
 // activation load (the tiles are bound by their activation reads on Strix).
 template.decl @hip.packed.f32.group_tile_columns(%n: index, %k: index, %blocks: index) -> (index)

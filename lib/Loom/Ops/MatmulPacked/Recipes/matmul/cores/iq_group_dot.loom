@@ -736,6 +736,99 @@ func.def public inline @hip_dot_grouped_scale(%partners: index, %transposed: i1,
   func.return %result : f32
 }
 
+// hip_dot_grouped_scale with a staged grid (ordinary layout) for two output
+// columns of one row. Both columns share each activation load and its operand
+// rounding. Each column decodes its own octets from grid, the caller's
+// workgroup copy of hip_decoder_grouped_scale_grid, and accumulates them in the
+// single-column order, so each column's lane partial is bitwise equal to
+// hip_dot_grouped_scale's for that column with the same partners.
+func.def public inline @hip_dot_grouped_scale_pair(%partners: index, %half_storage: i1, %format: index,
+    %k: index, %row: index, %col0: index, %col1: index, %lane: index, %wave_width: index,
+    %ps: index, %bs: index, %half_operands: i1, %a: buffer, %b: view<[%ps]xi8>,
+    %grid_size: index, %grid: view<[%grid_size]xi8>) -> (f32, f32) {
+  %c0 = index.constant 0 : index
+  %c1 = index.constant 1 : index
+  %c2 = index.constant 2 : index
+  %c4 = index.constant 4 : index
+  %c8 = index.constant 8 : index
+  %c32 = index.constant 32 : index
+  %c256 = index.constant 256 : index
+  %lanes_per_block = index.mul %c8, %partners : index
+  %pairs_per_lane = index.div %c4, %partners : index
+  %blocks_per_wave = index.div %wave_width, %lanes_per_block : index
+  %round = index.sub %blocks_per_wave, %c1 : index
+  %lane_block = index.div %lane, %lanes_per_block : index
+  %block_lane = index.rem %lane, %lanes_per_block : index
+  %group = index.div %block_lane, %partners : index
+  %partner = index.rem %block_lane, %partners : index
+  %pair_base = index.mul %partner, %pairs_per_lane : index
+  %within = index.mul %group, %c32 : index
+  %blocks = index.div %k, %c256 : index
+  %rounded = index.add %blocks, %round : index
+  %tiles = index.div %rounded, %blocks_per_wave : index
+  %row_origin = index.mul %row, %k : index
+  %zero = vector.splatf 0.0 : vector<4xf32>
+  %sum0, %sum1 = scf.for %tile = [%c0 to %tiles step %c1](%acc0 = %zero : vector<4xf32>, %acc1 = %zero : vector<4xf32>) -> (vector<4xf32>, vector<4xf32>) {
+    %packet = index.madd %tile, %blocks_per_wave, %lane_block : index
+    %valid = index.cmp ult, %packet, %blocks : index
+    %next0, %next1 = scf.if %valid -> (vector<4xf32>, vector<4xf32>) {
+      %block_index0 = index.madd %col0, %blocks, %packet : index
+      %block_index1 = index.madd %col1, %blocks, %packet : index
+      %offset0 = index.mul %block_index0, %bs : index
+      %offset1 = index.mul %block_index1, %bs : index
+      %packed0 = view.subview %b[%offset0] : view<[%ps]xi8> -> view<[%bs]xi8>
+      %packed1 = view.subview %b[%offset1] : view<[%ps]xi8> -> view<[%bs]xi8>
+      %block_origin = index.mul %packet, %c256 : index
+      %activation_origin = index.add %row_origin, %block_origin : index
+      %qh0, %qs0, %block_scale0, %odd00, %odd01 = func.call @hip_grouped_scale_group(%format, %bs, %packed0, %group) : (index, index, view<[%bs]xi8>, index) -> (index, i32, f32, f32, f32)
+      %qh1, %qs1, %block_scale1, %odd10, %odd11 = func.call @hip_grouped_scale_group(%format, %bs, %packed1, %group) : (index, index, view<[%bs]xi8>, index) -> (index, i32, f32, f32, f32)
+      %dl00 = scalar.mulf %block_scale0, %odd00 : f32
+      %dl01 = scalar.mulf %block_scale0, %odd01 : f32
+      %dl10 = scalar.mulf %block_scale1, %odd10 : f32
+      %dl11 = scalar.mulf %block_scale1, %odd11 : f32
+      %group0, %group1 = scf.for %piece = [%c0 to %pairs_per_lane step %c1](%part0 = %acc0 : vector<4xf32>, %part1 = %acc1 : vector<4xf32>) -> (vector<4xf32>, vector<4xf32>) unroll {
+        %pair = index.add %piece, %pair_base : index
+        %gi0, %negative0, %delta0, %dl0 = func.call @hip_grouped_scale_octet(%format, %qh0, %qs0, %pair, %dl00, %dl01) : (index, index, i32, index, f32, f32) -> (index, i1, f32, f32)
+        %gi1, %negative1, %delta1, %dl1 = func.call @hip_grouped_scale_octet(%format, %qh1, %qs1, %pair, %dl10, %dl11) : (index, index, i32, index, f32, f32) -> (index, i1, f32, f32)
+        %entry_offset0 = index.mul %gi0, %c2 : index
+        %entry_offset1 = index.mul %gi1, %c2 : index
+        %entry0 = func.call @hip_u16(%grid_size, %grid, %entry_offset0) : (index, view<[%grid_size]xi8>, index) -> (index)
+        %entry1 = func.call @hip_u16(%grid_size, %grid, %entry_offset1) : (index, view<[%grid_size]xi8>, index) -> (index)
+        %entry_word0 = index.cast %entry0 : index to i32
+        %entry_word1 = index.cast %entry1 : index to i32
+        %w00, %w01 = func.call @hip_grouped_scale_packed_values(%entry_word0, %dl0, %delta0) : (i32, f32, f32) -> (vector<4xf32>, vector<4xf32>)
+        %w10, %w11 = func.call @hip_grouped_scale_packed_values(%entry_word1, %dl1, %delta1) : (i32, f32, f32) -> (vector<4xf32>, vector<4xf32>)
+        %local = index.madd %pair, %c8, %within : index
+        %local1 = index.add %local, %c4 : index
+        %a0 = func.call @hip_load_iq_activation4(%half_storage, %c256, %activation_origin, %local, %a) : (i1, index, index, index, buffer) -> (vector<4xf32>)
+        %a1 = func.call @hip_load_iq_activation4(%half_storage, %c256, %activation_origin, %local1, %a) : (i1, index, index, index, buffer) -> (vector<4xf32>)
+        %s00 = func.call @hip_accumulate4(%half_operands, %a0, %w00, %part0) : (i1, vector<4xf32>, vector<4xf32>, vector<4xf32>) -> (vector<4xf32>)
+        %s01 = func.call @hip_accumulate4(%half_operands, %a1, %w01, %s00) : (i1, vector<4xf32>, vector<4xf32>, vector<4xf32>) -> (vector<4xf32>)
+        %s10 = func.call @hip_accumulate4(%half_operands, %a0, %w10, %part1) : (i1, vector<4xf32>, vector<4xf32>, vector<4xf32>) -> (vector<4xf32>)
+        %s11 = func.call @hip_accumulate4(%half_operands, %a1, %w11, %s10) : (i1, vector<4xf32>, vector<4xf32>, vector<4xf32>) -> (vector<4xf32>)
+        scf.yield %s01, %s11 : vector<4xf32>, vector<4xf32>
+      }
+      scf.yield %group0, %group1 : vector<4xf32>, vector<4xf32>
+    } else { scf.yield %acc0, %acc1 : vector<4xf32>, vector<4xf32> }
+    scf.yield %next0, %next1 : vector<4xf32>, vector<4xf32>
+  }
+  %v00 = vector.extract %sum0[0] : vector<4xf32> -> f32
+  %v01 = vector.extract %sum0[1] : vector<4xf32> -> f32
+  %v02 = vector.extract %sum0[2] : vector<4xf32> -> f32
+  %v03 = vector.extract %sum0[3] : vector<4xf32> -> f32
+  %v10 = vector.extract %sum1[0] : vector<4xf32> -> f32
+  %v11 = vector.extract %sum1[1] : vector<4xf32> -> f32
+  %v12 = vector.extract %sum1[2] : vector<4xf32> -> f32
+  %v13 = vector.extract %sum1[3] : vector<4xf32> -> f32
+  %s001 = scalar.addf %v00, %v01 : f32
+  %s023 = scalar.addf %v02, %v03 : f32
+  %result0 = scalar.addf %s001, %s023 : f32
+  %s101 = scalar.addf %v10, %v11 : f32
+  %s123 = scalar.addf %v12, %v13 : f32
+  %result1 = scalar.addf %s101, %s123 : f32
+  func.return %result0, %result1 : f32, f32
+}
+
 // hip_dot_grouped_scale for a row tile, in its ordinary layout (the row
 // kernel's): tile_rows (2, 4 or 8, a compile-time constant) activation rows
 // from row0, of which the first live_rows exist. The lanes, partners, block
