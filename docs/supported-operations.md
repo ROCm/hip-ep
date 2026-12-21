@@ -111,7 +111,7 @@ The conversion registrations in `lib/Conversion/OnnxToHip/OnnxToHip.cpp` and the
 | SkipLayerNormalization (`com.microsoft`) | Custom HIP kernel, add and norm fused, including the optional input bias. A skip of whole trailing rows (`[S, H]` or `[1, S, H]` against `[B, S, H]`) is fused too; any other broadcasting skip is decomposed to Add + LayerNormalization |
 | EmbedLayerNormalization (`com.microsoft`) | Decomposed to Gather + Add + LayerNormalization. A missing position-id input uses `0 .. sequence-1` when the sequence length is static. `mask_index` is the count of ones along the sequence; with no mask it is zeros |
 | RMSNormalization | Custom HIP kernel |
-| SimplifiedLayerNormalization | Custom HIP kernel |
+| SimplifiedLayerNormalization | Custom HIP kernel. A primitive RMS or L2 norm chain (Mul, ReduceMean or ReduceSum, Add, Sqrt or Reciprocal) over the last axis folds into it, a same-shape residual Add in front folds into SkipSimplifiedLayerNormalization's kernel, and a following Mul by a plain SiLU folds into GatedRMSNorm's kernel; the f16↔f32 Casts around an fp32 norm fold into the kernel |
 | SkipSimplifiedLayerNormalization (`com.microsoft`) | Custom HIP kernel, add and norm fused. Feeding a grouped MatMulNBits (see below), one f16 row with a width that is a multiple of 32 also writes the int8 copy the group reads |
 | BranchwiseRMSNorm (`com.microsoft`) | Lowered to RMSNormalization over the branch axis. The scale input is required |
 | GatedRMSNorm (`com.microsoft`) | Custom HIP kernel; silu, swish or sigmoid gate |
