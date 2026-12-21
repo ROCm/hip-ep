@@ -151,7 +151,8 @@ std::string deviceIdentity(int device, const std::string &packed) {
 /// Which compiler a cached result or refusal is of: a library built since is
 /// asked again. The compiler backends' identity and the device's
 /// (deviceIdentity) are part of it, so a cached result never outlives either
-/// or moves to another board.
+/// or moves to another board. Each identity has a directory of its own
+/// (pruneBuilds).
 std::string compilerIdentity(const std::string &device) {
   std::error_code ec;
   const fs::path path(libraryPath());
@@ -177,6 +178,40 @@ llvm::json::Value readJson(const fs::path &path) {
   return std::move(*document);
 }
 
+/// The builds of the library whose code a board's directory keeps: this one
+/// and the ones used last before it (another llama.cpp build of the machine
+/// may still run).
+constexpr size_t kKeptBuilds = 3;
+
+/// Marks `current`, this library's directory in `board`, used now, and
+/// removes from `board` what no kept build uses: the directories of the
+/// builds used longest ago, and entries of a library that kept its code
+/// beside them rather than in a build's directory. Code of a removed build
+/// still running keeps its mapped files; should that build run again, it
+/// compiles again.
+void pruneBuilds(const fs::path &board, const fs::path &current) {
+  std::error_code ec;
+  fs::last_write_time(current, fs::file_time_type::clock::now(), ec);
+  std::vector<std::pair<fs::file_time_type, fs::path>> builds;
+  std::vector<fs::path> stale;
+  for (const fs::directory_entry &e : fs::directory_iterator(board, ec)) {
+    if (e.path() == current)
+      continue;
+    std::error_code timeError;
+    const fs::file_time_type used = fs::last_write_time(e.path(), timeError);
+    if (e.path().filename().string().rfind("build-", 0) == 0 && !timeError)
+      builds.emplace_back(used, e.path());
+    else
+      stale.push_back(e.path());
+  }
+  std::sort(builds.begin(), builds.end(),
+            [](const auto &a, const auto &b) { return a.first > b.first; });
+  for (size_t i = kKeptBuilds - 1; i < builds.size(); ++i)
+    stale.push_back(builds[i].second);
+  for (const fs::path &path : stale)
+    fs::remove_all(path, ec);
+}
+
 /// A suffix no other file or directory in flight has, in this process or
 /// another: two Engines of one process may compile or write the same entry
 /// at once (identical boards share a cache directory).
@@ -190,11 +225,13 @@ std::string printJson(const llvm::json::Value &document) {
   return llvm::formatv("{0}", document).str();
 }
 
-void writeJson(const fs::path &path, const llvm::json::Value &document) {
+/// `text` at `path`, written aside and renamed over it: a reader sees the
+/// old file or the new one.
+void writeText(const fs::path &path, const std::string &text) {
   const fs::path temporary = path.string() + ".tmp." + uniqueSuffix();
   {
     std::ofstream out(temporary);
-    out << printJson(document) << "\n";
+    out << text;
   }
   std::error_code ignored;
   fs::rename(temporary, path, ignored);
@@ -458,18 +495,23 @@ Engine::Engine(int device, const char *cacheDir) : device_(device) {
   }
   packedEncodings_.insert(encodings.begin(), encodings.end());
   // Engines on different boards share a cache root but never a directory:
-  // each board's compiled code goes under a hash of what it compiles for.
-  // Rebuilding the library keeps the directory; the compiler identity in
-  // each result's stamp invalidates what an older library compiled.
+  // each board's compiled code goes under a hash of what it compiles for,
+  // and in it, each build of the library's under a hash of the compiler's
+  // identity - what an older library compiled is never looked at.
   const std::string boardIdentity =
       deviceIdentity(device_, llvm::join(encodings, ","));
-  compilerIdentity_ = compilerIdentity(boardIdentity);
-  const std::string boardDirectory =
-      "device-" + llvm::utohexstr(llvm::xxh3_64bits(boardIdentity),
-                                  /*LowerCase=*/true, /*Width=*/16);
-  cacheDir_ = (fs::path(cacheDir_) / boardDirectory).string();
+  const auto hashed = [](const std::string &identity) {
+    return llvm::utohexstr(llvm::xxh3_64bits(identity), /*LowerCase=*/true,
+                           /*Width=*/16);
+  };
+  const fs::path board =
+      fs::path(cacheDir_) / ("device-" + hashed(boardIdentity));
+  const fs::path build =
+      board / ("build-" + hashed(compilerIdentity(boardIdentity)));
+  cacheDir_ = build.string();
   std::error_code ec;
-  fs::create_directories(cacheDir_, ec);
+  fs::create_directories(build, ec);
+  pruneBuilds(board, build);
 }
 
 Engine::~Engine() {
@@ -509,8 +551,7 @@ Engine::signatureEntryOf(const std::string &signature) {
   std::shared_ptr<Compiled> code;
   if (fs::exists(directory / "model.bc")) {
     code = load(directory.string(), error);
-    // Compiled by another build (its kernel library is not this one's):
-    // compiled again.
+    // Damaged (a compile cut short): compiled again.
     if (!code) {
       if (logging())
         std::fprintf(stderr,
@@ -524,15 +565,9 @@ Engine::signatureEntryOf(const std::string &signature) {
   if (code) {
     entry->code = code;
     entry->state = SignatureEntry::State::Ready;
-  } else if (std::ifstream failed(fs::path(cacheDir_) /
-                                  (signature + ".failed"));
-             failed) {
-    std::string compiler;
-    std::getline(failed, compiler);
-    if (compiler == compilerIdentity_) {
-      entry->state = SignatureEntry::State::Failed;
-      entry->error = "refused in an earlier run";
-    }
+  } else if (fs::exists(fs::path(cacheDir_) / (signature + ".failed"))) {
+    entry->state = SignatureEntry::State::Failed;
+    entry->error = "refused in an earlier run";
   }
   return entry;
 }
@@ -607,25 +642,21 @@ Engine::dynamicCodeOf(const std::string &name) {
         ++loaded;
     }
   }
-  const llvm::json::Value refused =
-      readJson(cache / ("d" + name + ".refused.json"));
+  // The symbols the compiler refused: one line each.
+  std::set<std::string> refused;
+  if (std::ifstream list(cache / ("d" + name + ".refused")); list)
+    for (std::string line; std::getline(list, line);)
+      if (!line.empty())
+        refused.insert(line);
   std::string failure;
-  if (std::ifstream failed(cache / ("d" + name + ".failed")); failed) {
-    std::string compiler;
-    std::getline(failed, compiler);
-    if (compiler == compilerIdentity_)
-      std::getline(failed, failure);
-  }
+  if (std::ifstream failed(cache / ("d" + name + ".failed")); failed)
+    if (!std::getline(failed, failure) || failure.empty())
+      failure = "refused in an earlier run";
   std::lock_guard<std::mutex> lock(mutex_);
   dynamic->failure = failure;
   dynamic->variants = std::move(variants);
   dynamic->generation = generations.empty() ? 0L : generations.rbegin()->first;
-  if (const llvm::json::Object *o = refused.getAsObject();
-      o != nullptr && o->getString("compiler") == compilerIdentity_)
-    if (const llvm::json::Array *list = o->getArray("refused"))
-      for (const llvm::json::Value &r : *list)
-        if (std::optional<llvm::StringRef> symbols = r.getAsString())
-          dynamic->refused.insert(symbols->str());
+  dynamic->refused.insert(refused.begin(), refused.end());
   return dynamic;
 }
 
@@ -933,7 +964,7 @@ void Engine::finish(const Job &job, std::shared_ptr<Compiled> code,
   if (job.dynamic) {
     const std::string name = job.key.substr(1);
     std::shared_ptr<DynamicCode> dynamic = dynamicCodeOf(name);
-    llvm::json::Array refusedSymbols;
+    std::string refusedSymbols;
     std::string replaced;
     {
       std::lock_guard<std::mutex> lock(mutex_);
@@ -965,12 +996,10 @@ void Engine::finish(const Job &job, std::shared_ptr<Compiled> code,
       std::lock_guard<std::mutex> lock(mutex_);
       (refused ? dynamic->refused : dynamic->failed).insert(job.symbols);
       for (const std::string &r : dynamic->refused)
-        refusedSymbols.push_back(r);
+        refusedSymbols += r + "\n";
     }
     if (refused)
-      writeJson(cache / (job.key + ".refused.json"),
-                llvm::json::Object{{"compiler", compilerIdentity_},
-                                   {"refused", std::move(refusedSymbols)}});
+      writeText(cache / (job.key + ".refused"), refusedSymbols);
     if (logging())
       std::fprintf(stderr, "hipep_backend: dynamic-shape code %s %s: %s\n",
                    name.substr(0, 12).c_str(), refused ? "refused" : "failed",
@@ -991,8 +1020,7 @@ void Engine::finish(const Job &job, std::shared_ptr<Compiled> code,
     recordStaticSize(cache, job.dynamicSignature, job.key);
   if (!code) {
     if (refused)
-      std::ofstream(cache / (job.key + ".failed")) << compilerIdentity_ << "\n"
-                                                   << error << "\n";
+      std::ofstream(cache / (job.key + ".failed")) << error << "\n";
     // Its dynamic-shape code failed it first: the structure has no code.
     if (!job.dynamicSignature.empty()) {
       std::shared_ptr<DynamicCode> dynamic =
@@ -1003,7 +1031,6 @@ void Engine::finish(const Job &job, std::shared_ptr<Compiled> code,
       }
       if (refused)
         std::ofstream(cache / ("d" + job.dynamicSignature + ".failed"))
-            << compilerIdentity_ << "\n"
             << error << "\n";
     }
     if (logging())
@@ -1045,20 +1072,11 @@ std::shared_ptr<Compiled> Engine::build(const Job &job,
     return nullptr;
   }
   const auto start = std::chrono::steady_clock::now();
-  // The split's code, LLVM bitcode, and which compiler made it: code of
-  // another is compiled again.
+  // The split's code, LLVM bitcode.
   bool ok = true;
   try {
-    {
-      CurrentDevice current(device_);
-      capture::compileSplit(captured, work.string(), dumping());
-    }
-    std::ofstream stamp(work / "compiler.txt");
-    stamp << compilerIdentity_ << "\n";
-    stamp.close();
-    if (!stamp)
-      throw std::runtime_error("cannot write " +
-                               (work / "compiler.txt").string());
+    CurrentDevice current(device_);
+    capture::compileSplit(captured, work.string(), dumping());
   } catch (const hip::ggml::Error &e) {
     ok = false;
     refused = true;
@@ -1099,15 +1117,6 @@ std::shared_ptr<Compiled> Engine::build(const Job &job,
 std::shared_ptr<Compiled> Engine::load(const std::string &directory,
                                        std::string &error) {
   const fs::path dir(directory);
-  {
-    std::ifstream stamp(dir / "compiler.txt");
-    std::string compiler;
-    std::getline(stamp, compiler);
-    if (compiler != compilerIdentity_) {
-      error = "compiled by another build";
-      return nullptr;
-    }
-  }
   std::vector<uint8_t> bitcode;
   {
     std::ifstream in(dir / "model.bc", std::ios::binary);

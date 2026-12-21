@@ -149,9 +149,8 @@ private:
   int device_;
   /// The block encodings the compiler backends lower on device_, asked once.
   llvm::StringSet<> packedEncodings_;
-  /// Which compiler and board cached results are of (Engine.cpp).
-  std::string compilerIdentity_;
-  /// The cache root's directory for device_'s board.
+  /// The cache root's directory for device_'s board and this library's
+  /// build: what is in it, this build compiled or refused.
   std::string cacheDir_;
   mutable std::mutex mutex_;
   std::condition_variable wake_;
