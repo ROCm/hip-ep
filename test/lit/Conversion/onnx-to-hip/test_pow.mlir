@@ -155,5 +155,49 @@ module {
   // CHECK: onnx.Pow
   // CHECK-NOT: hip.pow
 
+  // Test 10: a constant scalar base with a tensor exponent (b ** x[i]) lowers
+  // to hip.pow_scalar_base for any base, not only powers of two.
+  func.func @test_pow_scalar_base(%arg0: tensor<4x8xf32>) -> tensor<4x8xf32> {
+    %base = arith.constant dense<1.000000e+04> : tensor<f32>
+    %0 = "onnx.Pow"(%base, %arg0) : (tensor<f32>, tensor<4x8xf32>) -> tensor<4x8xf32>
+    return %0 : tensor<4x8xf32>
+  }
+  // CHECK-LABEL: func.func @test_pow_scalar_base
+  // CHECK-NOT: onnx.Pow
+  // CHECK: hip.pow_scalar_base
+  // CHECK-SAME: base = 1.000000e+04 : f64
+
+  // Test 11: dynamic shape keeps the exponent's extents on the destination.
+  func.func @test_pow_scalar_base_dynamic(%arg0: tensor<?xf16>) -> tensor<?xf16> {
+    %base = arith.constant dense<1.000000e+01> : tensor<f16>
+    %0 = "onnx.Pow"(%base, %arg0) : (tensor<f16>, tensor<?xf16>) -> tensor<?xf16>
+    return %0 : tensor<?xf16>
+  }
+  // CHECK-LABEL: func.func @test_pow_scalar_base_dynamic
+  // CHECK-NOT: onnx.Pow
+  // CHECK: tensor.dim
+  // CHECK: hip.pow_scalar_base
+  // CHECK-SAME: base = 1.000000e+01 : f64
+
+  // Test 12: a base of another type than the exponent is declined.
+  func.func @test_pow_scalar_base_mixed(%arg0: tensor<4xf32>) -> tensor<4xf32> {
+    %base = arith.constant dense<2> : tensor<i32>
+    %0 = "onnx.Pow"(%base, %arg0) : (tensor<i32>, tensor<4xf32>) -> tensor<4xf32>
+    return %0 : tensor<4xf32>
+  }
+  // CHECK-LABEL: func.func @test_pow_scalar_base_mixed
+  // CHECK: onnx.Pow
+  // CHECK-NOT: hip.pow_scalar_base
+
+  // Test 13: a base that broadcasts the result beyond the exponent is declined.
+  func.func @test_pow_scalar_base_broadcast(%arg0: tensor<8xf32>) -> tensor<4x8xf32> {
+    %base = arith.constant dense<[[2.0], [3.0], [4.0], [5.0]]> : tensor<4x1xf32>
+    %0 = "onnx.Pow"(%base, %arg0) : (tensor<4x1xf32>, tensor<8xf32>) -> tensor<4x8xf32>
+    return %0 : tensor<4x8xf32>
+  }
+  // CHECK-LABEL: func.func @test_pow_scalar_base_broadcast
+  // CHECK: onnx.Pow
+  // CHECK-NOT: hip.pow_scalar_base
+
   "onnx.EntryPoint"() {func = @main_graph} : () -> ()
 }

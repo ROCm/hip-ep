@@ -170,6 +170,8 @@ registerHipBufferizableOpInterfaceModels(DialectRegistry &registry) {
     TriluOp::attachInterface<HipDstBufferizableModel<TriluOp>>(*ctx);
     SwishOp::attachInterface<HipDstBufferizableModel<SwishOp>>(*ctx);
     PowOp::attachInterface<HipDstBufferizableModel<PowOp>>(*ctx);
+    PowScalarBaseOp::attachInterface<HipDstBufferizableModel<PowScalarBaseOp>>(
+        *ctx);
     SwigluOp::attachInterface<HipDstBufferizableModel<SwigluOp>>(*ctx);
     ScaledMaskedSoftmaxOp::attachInterface<
         HipDstBufferizableModel<ScaledMaskedSoftmaxOp>>(*ctx);

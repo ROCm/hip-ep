@@ -4124,6 +4124,44 @@ def Hip_PowOp : Hip_DpsOp_AutoReify<"pow"> {
   }];
 }
 
+def Hip_PowScalarBaseOp : Hip_DpsOp_AutoReify<"pow_scalar_base"> {
+  let summary = "Element-wise power with a compile-time scalar base";
+  let description = [{
+    Computes Y[i] = base ^ X[i] element-wise, where X is the exponent tensor
+    and the base is a compile-time scalar baked into the op. This is the
+    reverse of `hip.pow`, which raises a tensor to a constant exponent.
+
+    The result is computed with C `pow` semantics in the element type's compute
+    type (f32 for f16, f32 and bf16; f64 for f64) and rounded once, so a finite
+    result is not lost to an intermediate `exp(x * log(base))` overflow. For
+    example `pow(1, NaN)` is 1 and a negative base with a non-integer exponent
+    yields NaN.
+
+    The exponent and the output have the same shape and element type, which is
+    f16, f32, bf16 or f64. The runtime kernel supports exactly those types.
+
+    Example:
+    ```mlir
+    hip.pow_scalar_base(%ctx) ins(%x : memref<4x8xf32, 1>)
+                              outs(%y : memref<4x8xf32, 1>)
+                              {base = 1.0e4 : f64}
+    ```
+  }];
+
+  let arguments = (ins
+    Hip_ContextType:$ctx,
+    Hip_TensorOrMemRef:$exponent,
+    Hip_TensorOrMemRef:$output,
+    F64Attr:$base
+  );
+
+  let assemblyFormat = [{
+    `(` $ctx `)` `ins` `(` $exponent `:` type($exponent) `)`
+    `outs` `(` $output `:` type($output) `)`
+    attr-dict (`:` type($result_tensors)^)?
+  }];
+}
+
 def Hip_DivOp : Hip_DpsOp_Broadcast<"div", /*operandGetters=*/["Lhs", "Rhs"]> {
   let summary = "Elementwise division";
   let description = [{

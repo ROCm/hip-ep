@@ -43,7 +43,7 @@ The conversion registrations in `lib/Conversion/OnnxToHip/OnnxToHip.cpp` and the
 | Sqrt | Custom HIP kernel |
 | Exp | Custom HIP kernel |
 | Log | Custom HIP kernel |
-| Pow | Decomposed to Mul / Sqrt / Reciprocal for supported constant scalar exponents. Other constant scalar exponents use a custom HIP kernel. An exponent that is a DequantizeLinear of scalar constants counts as the constant it dequantizes to |
+| Pow | Decomposed to Mul / Sqrt / Reciprocal for supported constant scalar exponents. Other constant scalar exponents use a custom HIP kernel. A constant scalar base with a tensor exponent (`b ** x`) uses a custom HIP kernel (`hip.pow_scalar_base`) that computes C `pow` once per element; the exponent and result must have the same float type and shape. A tensor base with a tensor exponent is not supported. An exponent that is a DequantizeLinear of scalar constants counts as the constant it dequantizes to |
 | Sub | Custom HIP kernel |
 | Cast | Custom HIP kernel |
 | CastLike | Simplified to Cast |

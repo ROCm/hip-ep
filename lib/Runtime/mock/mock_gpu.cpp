@@ -2208,6 +2208,20 @@ int wrap_pow(RuntimeState *state, void *input, void *output,
   return 0;
 }
 
+int wrap_pow_scalar_base(RuntimeState *state, void *exponent, void *output,
+                         int64_t num_elements, int64_t data_type, double base) {
+  if (!state) {
+    fprintf(stderr, "Invalid state in wrap_pow_scalar_base\n");
+    return -1;
+  }
+
+  MOCK_PRINT("[MOCK] wrap_pow_scalar_base(num_elements=%lld, "
+             "data_type=%s(%lld), base=%f)\n",
+             (long long)num_elements, hipdnn_ep_datatype_name(data_type),
+             (long long)data_type, base);
+  return 0;
+}
+
 int wrap_swish(RuntimeState *state, void *input, void *output,
                int64_t num_elements, int64_t data_type, double alpha,
                double input_scale) {

@@ -3363,6 +3363,20 @@ void PowOp::getEffects(
 }
 
 //===----------------------------------------------------------------------===//
+// PowScalarBaseOp: ins(exponent), outs(output)
+//===----------------------------------------------------------------------===//
+
+MutableOperandRange PowScalarBaseOp::getDpsInitsMutable() {
+  return getOutputMutable();
+}
+
+void PowScalarBaseOp::getEffects(
+    SmallVectorImpl<SideEffects::EffectInstance<MemoryEffects::Effect>>
+        &effects) {
+  emitDpsMemoryEffects(getDpsInputOperands(), getDpsInitsMutable(), effects);
+}
+
+//===----------------------------------------------------------------------===//
 // SwigluOp: ins(gate, up), outs(output)
 //===----------------------------------------------------------------------===//
 
