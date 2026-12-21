@@ -11,7 +11,8 @@
 namespace mlir::hip {
 
 /// The patterns of convert-hip-to-tosa that convert hip.multi_head_attention
-/// into the attention op of TosaAttention.h with TOSA ops around it.
+/// and hip.rocmlir_attention into the attention op of TosaAttention.h with
+/// TOSA ops around it.
 void populateAttentionToTosaPatterns(RewritePatternSet &patterns);
 
 } // namespace mlir::hip

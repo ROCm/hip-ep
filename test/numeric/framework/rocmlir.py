@@ -75,6 +75,9 @@ class FusionCompile:
     host_ops: dict[str, int]
     kernels: list[dict] = field(default_factory=list)
     fallbacks: list[dict] = field(default_factory=list)
+    # One record for each attention a rocMLIR kernel can take: its sizes, the
+    # decision ("taken" or "declined") and the reason.
+    attentions: list[dict] = field(default_factory=list)
 
     def kernels_anchored_on(self, op: str) -> list[dict]:
         """The kernels whose anchor is ``op`` and that kept their binary."""
@@ -106,6 +109,17 @@ class RocMlirFusion:
         self._report = self._root / f"fusion-report-{self._runs}.jsonl"
         self._monkeypatch.setenv("HIPDNN_EP_ROCMLIR_FUSION_REPORT", str(self._report))
 
+    def force_attention(self) -> None:
+        """Take every attention in pieces that a rocMLIR kernel can take, also
+        where the kernel does not pay on this device. For tests of the kernel
+        itself. A MultiHeadAttention the kernel supports is taken without it."""
+        self._monkeypatch.setenv("HIPDNN_EP_ROCMLIR_FORCE_ATTENTION", "1")
+
+    def default_attention_choice(self) -> None:
+        """Leave the choice of the attention kernels to the fusion."""
+        self._monkeypatch.delenv("HIPDNN_EP_ROCMLIR_FORCE_ATTENTION", raising=False)
+        self._monkeypatch.delenv("HIPDNN_EP_ROCMLIR_NO_ATTENTION", raising=False)
+
     def compiles(self) -> list[FusionCompile]:
         """The compiles since :meth:`start`; fails when there is none."""
         if not self.active:
@@ -113,13 +127,21 @@ class RocMlirFusion:
         if self._report is None or not self._report.is_file():
             pytest.fail("the rocMLIR fusion wrote no report, so it did not run")
         compiles: list[FusionCompile] = []
+        # The fusion chooses the attention kernels first, so the decision
+        # records of a compile come before its main_graph record.
+        attentions: list[dict] = []
         for line in self._report.read_text().splitlines():
             if not line.strip():
                 continue
             record = json.loads(line)
             kind = record.get("kind")
             if kind == "host" and record.get("name") == "main_graph":
-                compiles.append(FusionCompile(host_ops=record.get("ops", {})))
+                compiles.append(
+                    FusionCompile(host_ops=record.get("ops", {}), attentions=attentions)
+                )
+                attentions = []
+            elif kind == "attention":
+                attentions.append(record)
             elif kind == "kernel" and compiles:
                 compiles[-1].kernels.append(record)
             elif kind == "fallback" and compiles:

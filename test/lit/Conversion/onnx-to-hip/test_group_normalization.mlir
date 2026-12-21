@@ -6,7 +6,8 @@
 //
 // 1. Static NCHW f16
 // 2. Dynamic batch and spatial extents, f32
-// 3. Schema-18 per-group scale/bias (length G != C) stays unconverted
+// 3. Schema-18 per-group scale/bias (length G != C) known only at run time
+//    stays unconverted (constants: test_group_normalization_tail.mlir)
 // 4. num_groups == C: both schema readings agree, so it converts
 // 5. Dynamic C stays unconverted: nothing proves scale and bias have C values
 

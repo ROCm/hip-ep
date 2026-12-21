@@ -7,11 +7,10 @@
  * Ported from ONNX Runtime v1.22.2:
  *   onnxruntime/core/providers/cuda/math/binary_elementwise_ops_impl.cu
  *
- * Important constraint: the HipToLLVM lowerings (Div / Mod / Equal /
- * Less) pass only `num_elements` -- no per-input shapes. Broadcasting is
- * NOT performed here; both inputs must already have identical layout.
- * Broadcasting must be materialised upstream via Expand. This matches
- * the BinaryElementWiseNoBroadcastImpl fast-path in the CUDA EP.
+ * The legacy flat entry points (Div / Mod / Equal / Less) pass only
+ * `num_elements` -- no per-input shapes -- so both inputs must already have
+ * identical layout. Higher-rank Div uses the separate N-D broadcast entry
+ * point defined near the end of this file.
  *
  * Type coverage (per-op):
  *   Div   : FP16, FP32, BF16, INT32, INT64
@@ -22,6 +21,7 @@
 
 #include "hip_custom_kernels.h"
 #include "debug_log.h"
+#include "hip/elementwise_abi.h"
 
 #include <cmath>
 #include <hip/hip_bf16.h>
@@ -1025,6 +1025,54 @@ __global__ void ew_bcast4d_kernel(const T *__restrict__ lhs,
   ew_store(output, tid, ew_apply(op, a, b));
 }
 
+// f64 cannot go through the kernels above: they compute in f32.
+// Min/Max match the ORT CPU EP: a NaN in either operand is returned, and a tie
+// returns rhs, so Min(+0, -0) = -0 and Min(-0, +0) = +0.
+__device__ __forceinline__ double ew_apply_f64(int op, double a, double b) {
+  switch (op) {
+  case 0:
+    return a + b;
+  case 1:
+    return a * b;
+  case 2:
+    return (__builtin_isnan(a) || a < b) ? a : b;
+  case 4:
+    return a / b;
+  default:
+    return (__builtin_isnan(a) || a > b) ? a : b;
+  }
+}
+
+__global__ void ew_flat_f64_kernel(const double *__restrict__ lhs,
+                                   const double *__restrict__ rhs,
+                                   double *__restrict__ output,
+                                   uint32_t num_elements, int op) {
+  uint32_t tid = blockIdx.x * blockDim.x + threadIdx.x;
+  if (tid >= num_elements)
+    return;
+  output[tid] = ew_apply_f64(op, lhs[tid], rhs[tid]);
+}
+
+__global__ void ew_bcast4d_f64_kernel(const double *__restrict__ lhs,
+                                      const double *__restrict__ rhs,
+                                      double *__restrict__ output,
+                                      uint32_t num_elements, int op,
+                                      Bcast4DMeta meta) {
+  uint32_t tid = blockIdx.x * blockDim.x + threadIdx.x;
+  if (tid >= num_elements)
+    return;
+  uint32_t rem = tid;
+  uint32_t li = 0, ri = 0;
+#pragma unroll
+  for (int d = 3; d >= 0; --d) {
+    uint32_t coord = rem % meta.out[d];
+    rem /= meta.out[d];
+    li += coord * meta.lstride[d];
+    ri += coord * meta.rstride[d];
+  }
+  output[tid] = ew_apply_f64(op, lhs[li], rhs[ri]);
+}
+
 // =====================================================================
 // Vectorised fast path
 //
@@ -1365,6 +1413,20 @@ extern "C" int hip_elementwise_binary_bcast(void *stream, const void *lhs,
                          static_cast<const __hip_bfloat16 *>(rhs),
                          static_cast<__hip_bfloat16 *>(output), n, op, meta);
     break;
+  case HIP_DTYPE_FLOAT64:
+    if (flat)
+      hipLaunchKernelGGL(ew_flat_f64_kernel, dim3(grid_size),
+                         dim3(kBlockSize), 0, hip_stream,
+                         static_cast<const double *>(lhs),
+                         static_cast<const double *>(rhs),
+                         static_cast<double *>(output), n, op);
+    else
+      hipLaunchKernelGGL(ew_bcast4d_f64_kernel, dim3(grid_size),
+                         dim3(kBlockSize), 0, hip_stream,
+                         static_cast<const double *>(lhs),
+                         static_cast<const double *>(rhs),
+                         static_cast<double *>(output), n, op, meta);
+    break;
   default:
     fprintf(stderr,
             "[custom_kernels] hip_elementwise_binary_bcast: unsupported "
@@ -1380,6 +1442,200 @@ extern "C" int hip_elementwise_binary_bcast(void *stream, const void *lhs,
             hipGetErrorString(err));
   }
   return static_cast<int>(err);
+}
+
+namespace {
+
+struct BcastNdMeta {
+  int32_t rank;
+  uint64_t out[HIP_ELEMENTWISE_MAX_BROADCAST_RANK];
+  uint64_t lhs_stride[HIP_ELEMENTWISE_MAX_BROADCAST_RANK];
+  uint64_t rhs_stride[HIP_ELEMENTWISE_MAX_BROADCAST_RANK];
+};
+
+// N-D broadcast Add/Mul/Sub/Div. Sub/Div reuse this indexing path while
+// retaining their established dtype sets and f16/bf16 rounding behavior.
+template <typename T> __device__ T binary_bcast_value(T lhs, T rhs, int op) {
+  switch (op) {
+  case HIP_ELEMENTWISE_BINARY_ADD:
+    return lhs + rhs;
+  case HIP_ELEMENTWISE_BINARY_MUL:
+    return lhs * rhs;
+  case HIP_ELEMENTWISE_BINARY_SUB:
+    return lhs - rhs;
+  case HIP_ELEMENTWISE_BINARY_DIV:
+    return lhs / rhs;
+  default:
+    return T{};
+  }
+}
+
+template <>
+__device__ __half binary_bcast_value(__half lhs, __half rhs, int op) {
+  float a = __half2float(lhs);
+  float b = __half2float(rhs);
+  switch (op) {
+  case HIP_ELEMENTWISE_BINARY_ADD:
+    return __float2half(a + b);
+  case HIP_ELEMENTWISE_BINARY_MUL:
+    return __float2half(a * b);
+  case HIP_ELEMENTWISE_BINARY_SUB:
+    return __float2half(a - b);
+  case HIP_ELEMENTWISE_BINARY_DIV:
+    return __float2half(a / b);
+  default:
+    return __float2half(0.0f);
+  }
+}
+
+template <>
+__device__ __hip_bfloat16 binary_bcast_value(__hip_bfloat16 lhs,
+                                             __hip_bfloat16 rhs, int op) {
+  float a = __bfloat162float(lhs);
+  float b = __bfloat162float(rhs);
+  switch (op) {
+  case HIP_ELEMENTWISE_BINARY_ADD:
+    return __float2bfloat16(a + b);
+  case HIP_ELEMENTWISE_BINARY_MUL:
+    return __float2bfloat16(a * b);
+  case HIP_ELEMENTWISE_BINARY_SUB:
+    return __float2bfloat16(a - b);
+  case HIP_ELEMENTWISE_BINARY_DIV:
+    return __float2bfloat16(a / b);
+  default:
+    return __float2bfloat16(0.0f);
+  }
+}
+
+template <typename T>
+__global__ void elementwise_binary_bcast_nd_kernel(const T *__restrict__ lhs,
+                                                   const T *__restrict__ rhs,
+                                                   T *__restrict__ output,
+                                                   uint64_t numElements,
+                                                   BcastNdMeta meta, int op) {
+  uint64_t index = uint64_t(blockIdx.x) * blockDim.x + threadIdx.x;
+  const uint64_t step = uint64_t(gridDim.x) * blockDim.x;
+  for (; index < numElements; index += step) {
+    uint64_t remaining = index;
+    uint64_t lhsIndex = 0;
+    uint64_t rhsIndex = 0;
+    for (int dim = meta.rank - 1; dim >= 0; --dim) {
+      uint64_t coordinate = remaining % meta.out[dim];
+      remaining /= meta.out[dim];
+      lhsIndex += coordinate * meta.lhs_stride[dim];
+      rhsIndex += coordinate * meta.rhs_stride[dim];
+    }
+    output[index] = binary_bcast_value(lhs[lhsIndex], rhs[rhsIndex], op);
+  }
+}
+
+template <typename T>
+int launchBinaryBcastNd(hipStream_t stream, const void *lhs, const void *rhs,
+                        void *output, uint64_t numElements, BcastNdMeta meta,
+                        int op) {
+  constexpr unsigned blockSize = 256;
+  uint64_t blockCount = (numElements + blockSize - 1) / blockSize;
+  if (blockCount > 65535)
+    blockCount = 65535;
+  (void)hipGetLastError();
+  hipLaunchKernelGGL(elementwise_binary_bcast_nd_kernel<T>,
+                     dim3(static_cast<unsigned>(blockCount)), dim3(blockSize),
+                     0, stream, static_cast<const T *>(lhs),
+                     static_cast<const T *>(rhs), static_cast<T *>(output),
+                     numElements, meta, op);
+  return static_cast<int>(hipGetLastError());
+}
+
+} // namespace
+
+extern "C" int hip_elementwise_binary_bcast_nd(
+    void *stream, const void *lhs, const void *rhs, void *output,
+    const int64_t *lhs_shape, const int64_t *rhs_shape,
+    const int64_t *out_shape, int64_t rank, int64_t out_num_elements, int op,
+    int hip_dtype) {
+  const bool validOp =
+      op == HIP_ELEMENTWISE_BINARY_ADD || op == HIP_ELEMENTWISE_BINARY_MUL ||
+      op == HIP_ELEMENTWISE_BINARY_SUB || op == HIP_ELEMENTWISE_BINARY_DIV;
+  const bool validDtype =
+      (op == HIP_ELEMENTWISE_BINARY_ADD || op == HIP_ELEMENTWISE_BINARY_MUL)
+          ? (hip_dtype == HIP_DTYPE_FLOAT16 ||
+             hip_dtype == HIP_DTYPE_BFLOAT16 ||
+             hip_dtype == HIP_DTYPE_FLOAT32 || hip_dtype == HIP_DTYPE_INT16 ||
+             hip_dtype == HIP_DTYPE_INT32 || hip_dtype == HIP_DTYPE_INT64)
+      : op == HIP_ELEMENTWISE_BINARY_SUB
+          ? (hip_dtype == HIP_DTYPE_FLOAT16 || hip_dtype == HIP_DTYPE_FLOAT32 ||
+             hip_dtype == HIP_DTYPE_INT32 || hip_dtype == HIP_DTYPE_INT64)
+          : (hip_dtype == HIP_DTYPE_FLOAT16 ||
+             hip_dtype == HIP_DTYPE_BFLOAT16 ||
+             hip_dtype == HIP_DTYPE_FLOAT32 || hip_dtype == HIP_DTYPE_INT32 ||
+             hip_dtype == HIP_DTYPE_INT64);
+  if (!lhs || !rhs || !output || rank < 0 ||
+      rank > HIP_ELEMENTWISE_MAX_BROADCAST_RANK ||
+      (rank > 0 && (!lhs_shape || !rhs_shape || !out_shape)) || !validOp ||
+      !validDtype || out_num_elements < 0)
+    return -1;
+
+  bool empty = false;
+  for (int64_t dim = 0; dim < rank; ++dim) {
+    int64_t lhsDim = lhs_shape[dim];
+    int64_t rhsDim = rhs_shape[dim];
+    int64_t outDim = out_shape[dim];
+    int64_t expected = lhsDim == rhsDim ? lhsDim
+                       : lhsDim == 1    ? rhsDim
+                       : rhsDim == 1    ? lhsDim
+                                        : -1;
+    if (lhsDim < 0 || rhsDim < 0 || outDim < 0 || outDim != expected)
+      return -1;
+    empty |= outDim == 0;
+  }
+  if (empty)
+    return out_num_elements == 0 ? 0 : -1;
+
+  BcastNdMeta meta{};
+  meta.rank = static_cast<int32_t>(rank);
+  uint64_t outputVolume = 1;
+  uint64_t lhsContiguousStride = 1;
+  uint64_t rhsContiguousStride = 1;
+  for (int64_t dim = rank; dim-- > 0;) {
+    int64_t lhsDim = lhs_shape[dim];
+    int64_t rhsDim = rhs_shape[dim];
+    int64_t outDim = out_shape[dim];
+    meta.out[dim] = static_cast<uint64_t>(outDim);
+    meta.lhs_stride[dim] = lhsDim == 1 ? 0 : lhsContiguousStride;
+    meta.rhs_stride[dim] = rhsDim == 1 ? 0 : rhsContiguousStride;
+    if (outputVolume >
+        static_cast<uint64_t>(INT64_MAX) / static_cast<uint64_t>(outDim))
+      return -1;
+    outputVolume *= static_cast<uint64_t>(outDim);
+    lhsContiguousStride *= static_cast<uint64_t>(lhsDim);
+    rhsContiguousStride *= static_cast<uint64_t>(rhsDim);
+  }
+  if (outputVolume != static_cast<uint64_t>(out_num_elements))
+    return -1;
+
+  hipStream_t hipStream = static_cast<hipStream_t>(stream);
+  switch (hip_dtype) {
+  case HIP_DTYPE_FLOAT16:
+    return launchBinaryBcastNd<__half>(hipStream, lhs, rhs, output, outputVolume,
+                                       meta, op);
+  case HIP_DTYPE_BFLOAT16:
+    return launchBinaryBcastNd<__hip_bfloat16>(
+        hipStream, lhs, rhs, output, outputVolume, meta, op);
+  case HIP_DTYPE_FLOAT32:
+    return launchBinaryBcastNd<float>(hipStream, lhs, rhs, output, outputVolume,
+                                      meta, op);
+  case HIP_DTYPE_INT16:
+    return launchBinaryBcastNd<int16_t>(hipStream, lhs, rhs, output,
+                                        outputVolume, meta, op);
+  case HIP_DTYPE_INT32:
+    return launchBinaryBcastNd<int32_t>(hipStream, lhs, rhs, output,
+                                        outputVolume, meta, op);
+  case HIP_DTYPE_INT64:
+    return launchBinaryBcastNd<int64_t>(hipStream, lhs, rhs, output,
+                                        outputVolume, meta, op);
+  default:
+    return -1;
+  }
 }
 
 extern "C" int hip_elementwise_div(void *stream, const void *lhs,

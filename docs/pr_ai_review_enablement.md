@@ -26,7 +26,9 @@ comments come from GitHub, and its instructions are already in the repository.
 Copilot has already reviewed pull requests in this repository, for example
 [ROCm/hip-ep#1934](https://github.com/ROCm/hip-ep/pull/1934). The `main-branch
 protection` ruleset has a Copilot code review rule on the default branch that
-reviews non-draft pull requests and each new push. The Copilot settings page also
+reviews non-draft pull requests. Its "review new pushes" option is off, so a
+new push does not trigger another review; re-request Copilot to review an
+updated diff. The Copilot settings page also
 shows that Copilot is not enabled for the organization; ask an organization owner
 to confirm what that means for this repository.
 
@@ -38,7 +40,7 @@ to confirm what that means for this repository.
    run of the facts in the job summary. Its `facts-selftest` job runs the PR's own
    facts workflow end to end and posts a comment marked
    `hip-ep-merge-facts-selftest`. Check that comment against `git` and the Checks
-   tab. Delete it before merge. The privileged `pull_request_target` run cannot start
+   tab. Delete it before merge. The privileged `workflow_run` stage cannot start
    until the workflow is on the default branch.
 1. **Optional: dry run first.** Before merging, set variable `PR_MERGE_FACTS_POST=false`.
    The facts then appear only in the job summary of the *PR merge-state facts*
@@ -83,6 +85,7 @@ to confirm what that means for this repository.
 | Stop posting, keep dry-run summaries | Set `PR_MERGE_FACTS_POST` to `false`. |
 | Stop the facts workflow | Set `PR_MERGE_FACTS_ENABLED` to `false`. |
 | Remove existing facts comments | Delete the comments that contain the hidden marker `hip-ep-merge-facts` (and `hip-ep-merge-facts-selftest` for self-test comments). |
+| Review an updated diff | Re-request a review from Copilot in the pull request's **Reviewers** list. |
 | Stop Copilot reviews | Remove the Copilot code review rule from the `main-branch protection` ruleset, or disable Copilot code review in the Copilot settings. |
 
 Turning off the facts workflow needs no code change and takes effect on the next
