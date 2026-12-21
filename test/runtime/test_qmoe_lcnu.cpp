@@ -23,7 +23,7 @@ static void testEligibilityAndTies() {
   std::vector<int32_t> victims;
   const std::vector<int64_t> owners{13, 5, 4, 0, 1, -1, 12};
   const std::vector<uint8_t> demanded{1, 0, 0, 0};
-  policy.observe(3, 1, false, {0});
+  policy.observe(3, 1, {0});
 
   // The current layer is 3, so layer 1 is farther away than layer 0.
   // Keys 4 and 5 have equal scores and must be ordered by key, not slot.
@@ -48,24 +48,30 @@ static void testRoutingEvidence() {
   std::vector<int32_t> victims;
   const std::vector<uint8_t> demanded(4);
   const std::vector<int64_t> owners{0, 1, 2, 3};
-  policy.observe(0, 1, false, {0});
-  policy.observe(0, 1, true, {1});
-  check(policy.selectVictims(1, 1, owners, demanded, 3, victims) &&
-            victims == std::vector<int32_t>{0, 2, 3},
-        "prefill contributes no hits and decode raises estimated reuse");
+  // Four top-1 rows routed to [2, 0, 2, 1] give the predictor three
+  // distinct experts. All three should tie despite their routing order.
+  policy.observe(0, 1, {2, 0, 1});
+  check(policy.selectVictims(1, 1, owners, demanded, 4, victims) &&
+            victims == std::vector<int32_t>{3, 0, 1, 2},
+        "all experts in a multi-row call outrank the unseen expert");
+
+  policy.observe(0, 1, {1});
+  check(policy.selectVictims(1, 1, owners, demanded, 4, victims) &&
+            victims == std::vector<int32_t>{3, 0, 2, 1},
+        "the expert routed on both visits is evicted last");
 
   for (int i = 0; i < 100000; ++i) {
-    policy.observe(0, 1, false, {1, 2});
+    policy.observe(0, 1, {});
   }
   check(policy.selectVictims(1, 1, owners, demanded, 4, victims) &&
             victims == std::vector<int32_t>{0, 2, 1, 3},
         "long sessions decay old evidence and keep smoothed frequency");
   for (int i = 0; i < 4; ++i) {
-    policy.observe(0, 1, true, {0});
+    policy.observe(0, 1, {0});
   }
   check(policy.selectVictims(1, 1, owners, demanded, 3, victims) &&
             victims == std::vector<int32_t>{2, 1, 3},
-        "repeated decode evidence dominates after long prefill");
+        "repeated hits dominate after a long gap");
 }
 
 int main() {
