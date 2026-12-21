@@ -37,6 +37,11 @@ def Ggml_SortOrderAttr :
   let assemblyFormat = "`<` $value `>`";
 }
 
+def Ggml_PoolKindAttr :
+    EnumAttr<Ggml_Dialect, Ggml_PoolKind, "pool_kind"> {
+  let assemblyFormat = "`<` $value `>`";
+}
+
 def Ggml_AffineTerm : AttrDef<Ggml_Dialect, "AffineTerm"> {
   let mnemonic = "affine_term";
   let summary = "One symbol scaled by a nonzero integer coefficient";
