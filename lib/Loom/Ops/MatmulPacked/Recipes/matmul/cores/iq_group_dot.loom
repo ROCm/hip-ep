@@ -570,9 +570,9 @@ func.def inline @hip_grouped_scale_word_values(%word: i32, %dl: f32, %delta: f32
 
 // One packed grouped-scale grid entry (hip_decoder_grouped_scale_grid: eight
 // signed two-bit components, least significant first) as its two halves of
-// four F32 weights, in hip_grouped_scale_values4's order: each component
-// converted to F32, plus delta, then times dl. The components are the
-// integers the byte grid holds, so the weights are bitwise equal.
+// four F32 weights with hip_grouped_scale_values4's values, dl * (g + delta)
+// for each component g converted to F32. The components are the integers the
+// byte grid holds.
 func.def inline @hip_grouped_scale_packed_values(%entry: i32, %dl: f32, %delta: f32) -> (vector<4xf32>, vector<4xf32>) {
   %b0 = scalar.bitfield.extracts %entry {offset = 0, width = 2} : i32 -> i32
   %b1 = scalar.bitfield.extracts %entry {offset = 2, width = 2} : i32 -> i32
@@ -592,12 +592,15 @@ func.def inline @hip_grouped_scale_packed_values(%entry: i32, %dl: f32, %delta: 
   %f7 = scalar.sitofp %b7 : i32 to f32
   %low = vector.from_elements %f0, %f1, %f2, %f3 : vector<4xf32>
   %high = vector.from_elements %f4, %f5, %f6, %f7 : vector<4xf32>
-  %offset = vector.splat %delta : vector<4xf32>
+  // dl * (g + delta) as one fused multiply-add per weight, g * dl + dl * delta:
+  // delta is +/-1/8, so dl * delta and g + delta are exact, and both forms
+  // round the same exact product once. The weights are bitwise the same for
+  // every nonzero dl (with dl zero only a zero weight's sign can differ).
+  %delta_scaled = scalar.mulf %dl, %delta : f32
+  %bias = vector.splat %delta_scaled : vector<4xf32>
   %scale = vector.splat %dl : vector<4xf32>
-  %low_adjusted = vector.addf %low, %offset : vector<4xf32>
-  %high_adjusted = vector.addf %high, %offset : vector<4xf32>
-  %first = vector.mulf %scale, %low_adjusted : vector<4xf32>
-  %second = vector.mulf %scale, %high_adjusted : vector<4xf32>
+  %first = vector.fmaf %low, %scale, %bias : vector<4xf32>
+  %second = vector.fmaf %high, %scale, %bias : vector<4xf32>
   func.return %first, %second : vector<4xf32>, vector<4xf32>
 }
 
