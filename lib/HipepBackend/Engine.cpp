@@ -1086,7 +1086,13 @@ std::shared_ptr<Compiled> Engine::build(const Job &job,
   }
   if (!ok) {
     // Why is the caller's to keep (`<signature>.failed`, when refused).
-    fs::remove_all(work, ec);
+    // Dumping, what the compile was given stays for a look.
+    if (dumping())
+      fs::rename(work,
+                 cache / (job.directory + ".refused-dump." + uniqueSuffix()),
+                 ec);
+    else
+      fs::remove_all(work, ec);
     return nullptr;
   }
   fs::rename(work, directory, ec);
