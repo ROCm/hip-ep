@@ -376,3 +376,76 @@ func.func @main_graph(%ctx: !hip.context, %x: tensor<2x3x4x8xi8>, %w: tensor<2x3
           saturate = 1 : i64} : tensor<2x3x4x5xi8>
   return %y : tensor<2x3x4x5xi8>
 }
+
+// -----
+
+// A row-broadcast gemm bias [M, 1] is not a column bias even when M == N,
+// so the gemm stays float instead of reshaping C to [1, N].
+
+// CHECK: hip.gemm(
+// CHECK-NOT: hip.quant_matmul
+func.func @main_graph(%ctx: !hip.context, %x: tensor<2x8xi8>)
+    -> tensor<2x2xi8> {
+  %xs = hip.constant {value = dense<0.5> : tensor<f32>} : tensor<f32>
+  %xz = hip.constant {value = dense<0> : tensor<i8>} : tensor<i8>
+  %xe = tensor.empty() : tensor<2x8xf32>
+  %dx = hip.dequantize_linear(%ctx) ins(%x, %xs : tensor<2x8xi8>, tensor<f32>)
+          zero_point(%xz : tensor<i8>) outs(%xe : tensor<2x8xf32>)
+          {axis = 1 : i64, block_size = 0 : i64} : tensor<2x8xf32>
+  %w = hip.constant {value = dense<1> : tensor<2x8xi8>} : tensor<2x8xi8>
+  %ws = hip.constant {value = dense<0.25> : tensor<f32>} : tensor<f32>
+  %wz = hip.constant {value = dense<0> : tensor<i8>} : tensor<i8>
+  %we = tensor.empty() : tensor<2x8xf32>
+  %dw = hip.dequantize_linear(%ctx) ins(%w, %ws : tensor<2x8xi8>, tensor<f32>)
+          zero_point(%wz : tensor<i8>) outs(%we : tensor<2x8xf32>)
+          {axis = 1 : i64, block_size = 0 : i64} : tensor<2x8xf32>
+  %c = hip.constant {value = dense<[[1.0], [2.0]]> : tensor<2x1xf32>} : tensor<2x1xf32>
+  %ge = tensor.empty() : tensor<2x2xf32>
+  %g = hip.gemm(%ctx) ins(%dx, %dw, %c : tensor<2x8xf32>, tensor<2x8xf32>,
+                                         tensor<2x1xf32>)
+         outs(%ge : tensor<2x2xf32>)
+         {alpha = 1.0 : f32, beta = 1.0 : f32, transA = 0 : i64,
+          transB = 1 : i64} : tensor<2x2xf32>
+  %ys = hip.constant {value = dense<0.25> : tensor<f32>} : tensor<f32>
+  %yz = hip.constant {value = dense<0> : tensor<i8>} : tensor<i8>
+  %ye = tensor.empty() : tensor<2x2xi8>
+  %y = hip.quantize_linear(%ctx) ins(%g, %ys : tensor<2x2xf32>, tensor<f32>)
+         zero_point(%yz : tensor<i8>) outs(%ye : tensor<2x2xi8>)
+         {axis = 1 : i64, block_size = 0 : i64, precision = 0 : i64,
+          saturate = 1 : i64} : tensor<2x2xi8>
+  return %y : tensor<2x2xi8>
+}
+
+// -----
+
+// An empty output dimension (N == 0) keeps the float matmul rather than
+// constructing an empty per-column multiplier vector.
+
+// CHECK: hip.matmul(
+// CHECK-NOT: hip.quant_matmul
+func.func @main_graph(%ctx: !hip.context, %x: tensor<4x8xi8>, %w: tensor<8x0xi8>)
+    -> tensor<4x0xi8> {
+  %as = hip.constant {value = dense<0.5> : tensor<f32>} : tensor<f32>
+  %az = hip.constant {value = dense<0> : tensor<i8>} : tensor<i8>
+  %ae = tensor.empty() : tensor<4x8xf32>
+  %ad = hip.dequantize_linear(%ctx) ins(%x, %as : tensor<4x8xi8>, tensor<f32>)
+          zero_point(%az : tensor<i8>) outs(%ae : tensor<4x8xf32>)
+          {axis = 1 : i64, block_size = 0 : i64} : tensor<4x8xf32>
+  %bs = hip.constant {value = dense<0.25> : tensor<f32>} : tensor<f32>
+  %bz = hip.constant {value = dense<0> : tensor<i8>} : tensor<i8>
+  %be = tensor.empty() : tensor<8x0xf32>
+  %bd = hip.dequantize_linear(%ctx) ins(%w, %bs : tensor<8x0xi8>, tensor<f32>)
+          zero_point(%bz : tensor<i8>) outs(%be : tensor<8x0xf32>)
+          {axis = 1 : i64, block_size = 0 : i64} : tensor<8x0xf32>
+  %ge = tensor.empty() : tensor<4x0xf32>
+  %g = hip.matmul(%ctx) ins(%ad, %bd : tensor<4x8xf32>, tensor<8x0xf32>)
+         outs(%ge : tensor<4x0xf32>) : tensor<4x0xf32>
+  %ys = hip.constant {value = dense<0.25> : tensor<f32>} : tensor<f32>
+  %yz = hip.constant {value = dense<0> : tensor<i8>} : tensor<i8>
+  %ye = tensor.empty() : tensor<4x0xi8>
+  %y = hip.quantize_linear(%ctx) ins(%g, %ys : tensor<4x0xf32>, tensor<f32>)
+         zero_point(%yz : tensor<i8>) outs(%ye : tensor<4x0xi8>)
+         {axis = 1 : i64, block_size = 0 : i64, precision = 0 : i64,
+          saturate = 1 : i64} : tensor<4x0xi8>
+  return %y : tensor<4x0xi8>
+}
