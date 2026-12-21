@@ -6,6 +6,7 @@
 #include "../hipdnn_ep_runtime.h"
 #include "../op_profile.h"
 #include "../op_state.h"
+#include "../residency_budget.h"
 #include "../runtime_state_internal.h"
 #include "error_check_macros.h"
 #include "hip_arch_compat.h"
@@ -50,8 +51,12 @@
 
 namespace {
 
-void *alloc_cache_entry(RuntimeState *state, size_t bytes, const char *what) {
-  if (!hipdnn_ep_state_reserve_device_bytes(state, bytes)) {
+// An optional entry has a slower fallback, so a budget refusal neither
+// reclaims QMoE expert slots nor reports.
+void *alloc_cache_entry(RuntimeState *state, size_t bytes, const char *what,
+                        bool optional = false) {
+  if (optional ? hipdnn_ep_residency_budget_reserve(bytes) != 0
+               : !hipdnn_ep_state_reserve_device_bytes(state, bytes)) {
     return nullptr;
   }
   void *dst = nullptr;
@@ -359,7 +364,7 @@ const void *get_or_dequant_b_fp16(MatmulNbitsState *mst, RuntimeState *state,
   if (it != mst->b_fp16.end() && it->second.second >= bytes)
     return it->second.first;
 
-  void *dst = alloc_cache_entry(state, bytes, "fp16 B cache");
+  void *dst = alloc_cache_entry(state, bytes, "fp16 B cache", true);
   if (!dst) {
     return nullptr;
   }
