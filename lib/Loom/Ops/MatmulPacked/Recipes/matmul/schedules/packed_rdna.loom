@@ -71,6 +71,15 @@ template.def<@hip.packed.f32.sign_tile8_max_blocks> priority(1) @hip_default_sig
   template.return %blocks : index
 }
 
+// How many adjacent output columns one wave of a grouped-scale or sign-column
+// row tile computes (1 or 2). Two columns load each activation once for both;
+// the results are the same either way. The default keeps one column per wave.
+template.decl @hip.packed.f32.group_tile_columns(%n: index, %k: index, %blocks: index) -> (index)
+template.def<@hip.packed.f32.group_tile_columns> priority(1) @hip_default_group_tile_columns(%n: index, %k: index, %blocks: index) -> (index) {
+  %one = index.constant 1 : index
+  template.return %one : index
+}
+
 // Each native row tile reuses a decoded block for two, four or eight rows.
 // On a narrow projection a single partially filled tile exposes few groups.
 // Schedule those rows independently when the column grid has at most four

@@ -29,8 +29,19 @@ kernel.decl @packed_matmul_rows8_f32_group_split(%m: index, %n: index, %split: i
     %packed_size: index, %table_size: index,
     %a: buffer, %b: view<[%packed_size]xi8>,
     %tables: view<[%table_size]xi8>, %y: buffer)
+template.decl @hip.packed.f32.group_tile_columns(%n: index, %k: index, %blocks: index) -> (index)
 template.decl @hip.packed.f32.group_tile_min_columns() -> (index)
 template.decl @hip.packed.f32.sign_tile8_max_blocks() -> (index)
+kernel.decl @packed_matmul_rows2_f32_group_split_pair(%m: index, %n: index, %split: index) launch(%half_storage: i1, %m: index, %split: index, %format: index, %n: index, %k: index,
+    %block_elements: index, %block_bytes: index,
+    %packed_size: index, %table_size: index,
+    %a: buffer, %b: view<[%packed_size]xi8>,
+    %tables: view<[%table_size]xi8>, %y: buffer)
+kernel.decl @packed_matmul_rows4_f32_group_split_pair(%m: index, %n: index, %split: index) launch(%half_storage: i1, %m: index, %split: index, %format: index, %n: index, %k: index,
+    %block_elements: index, %block_bytes: index,
+    %packed_size: index, %table_size: index,
+    %a: buffer, %b: view<[%packed_size]xi8>,
+    %tables: view<[%table_size]xi8>, %y: buffer)
 kernel.decl @packed_matmul_rows2_f32_f16(%m: index, %n: index) launch(%half_storage: i1, %m: index, %format: index, %n: index, %k: index,
     %block_elements: index, %block_bytes: index,
     %packed_size: index, %table_size: index,
@@ -153,10 +164,25 @@ command.def public @packed_matmul_f32_default(%format: index, %n: index, %k: ind
   scf.if %group_format {
     %group_blocks = index.div %k, %block_elements : index
     %split = template.apply<@hip.packed.f32.group_tile_split>(%n, %k, %group_blocks) : (index, index, index) -> (index)
-    kernel.launch @packed_matmul_rows2_f32_group_split[%rows2_m, %n, %split](%half_storage, %rows2_m, %split, %format, %n, %k, %block_elements, %block_bytes, %packed_size, %table_size, %a, %b, %tables, %y) : [index, index, index](i1, index, index, index, index, index, index, index, index, index, buffer, view<[%packed_size]xi8>, view<[%table_size]xi8>, buffer)
-    kernel.launch @packed_matmul_rows4_f32_group_split[%rows4_m, %n, %split](%half_storage, %rows4_m, %split, %format, %n, %k, %block_elements, %block_bytes, %packed_size, %table_size, %a, %b, %tables, %y) : [index, index, index](i1, index, index, index, index, index, index, index, index, index, buffer, view<[%packed_size]xi8>, view<[%table_size]xi8>, buffer)
-    scf.if %group8_tiles {
-      kernel.launch @packed_matmul_rows8_f32_group_split[%rows8_m, %n, %split](%half_storage, %rows8_m, %split, %format, %n, %k, %block_elements, %block_bytes, %packed_size, %table_size, %a, %b, %tables, %y) : [index, index, index](i1, index, index, index, index, index, index, index, index, index, buffer, view<[%packed_size]xi8>, view<[%table_size]xi8>, buffer)
+    // Two output columns per wave share each activation load
+    // (hip.packed.f32.group_tile_columns; 1 keeps one column per wave). The
+    // eight-row tile keeps one column per wave: two columns of eight rows
+    // exceed the register budget and spill.
+    %wave_columns = template.apply<@hip.packed.f32.group_tile_columns>(%n, %k, %group_blocks) : (index, index, index) -> (index)
+    %two_columns = index.constant 2 : index
+    %column_pairs = index.cmp eq, %wave_columns, %two_columns : index
+    scf.if %column_pairs {
+      kernel.launch @packed_matmul_rows2_f32_group_split_pair[%rows2_m, %n, %split](%half_storage, %rows2_m, %split, %format, %n, %k, %block_elements, %block_bytes, %packed_size, %table_size, %a, %b, %tables, %y) : [index, index, index](i1, index, index, index, index, index, index, index, index, index, buffer, view<[%packed_size]xi8>, view<[%table_size]xi8>, buffer)
+      kernel.launch @packed_matmul_rows4_f32_group_split_pair[%rows4_m, %n, %split](%half_storage, %rows4_m, %split, %format, %n, %k, %block_elements, %block_bytes, %packed_size, %table_size, %a, %b, %tables, %y) : [index, index, index](i1, index, index, index, index, index, index, index, index, index, buffer, view<[%packed_size]xi8>, view<[%table_size]xi8>, buffer)
+      scf.if %group8_tiles {
+        kernel.launch @packed_matmul_rows8_f32_group_split[%rows8_m, %n, %split](%half_storage, %rows8_m, %split, %format, %n, %k, %block_elements, %block_bytes, %packed_size, %table_size, %a, %b, %tables, %y) : [index, index, index](i1, index, index, index, index, index, index, index, index, index, buffer, view<[%packed_size]xi8>, view<[%table_size]xi8>, buffer)
+      }
+    } else {
+      kernel.launch @packed_matmul_rows2_f32_group_split[%rows2_m, %n, %split](%half_storage, %rows2_m, %split, %format, %n, %k, %block_elements, %block_bytes, %packed_size, %table_size, %a, %b, %tables, %y) : [index, index, index](i1, index, index, index, index, index, index, index, index, index, buffer, view<[%packed_size]xi8>, view<[%table_size]xi8>, buffer)
+      kernel.launch @packed_matmul_rows4_f32_group_split[%rows4_m, %n, %split](%half_storage, %rows4_m, %split, %format, %n, %k, %block_elements, %block_bytes, %packed_size, %table_size, %a, %b, %tables, %y) : [index, index, index](i1, index, index, index, index, index, index, index, index, index, buffer, view<[%packed_size]xi8>, view<[%table_size]xi8>, buffer)
+      scf.if %group8_tiles {
+        kernel.launch @packed_matmul_rows8_f32_group_split[%rows8_m, %n, %split](%half_storage, %rows8_m, %split, %format, %n, %k, %block_elements, %block_bytes, %packed_size, %table_size, %a, %b, %tables, %y) : [index, index, index](i1, index, index, index, index, index, index, index, index, index, buffer, view<[%packed_size]xi8>, view<[%table_size]xi8>, buffer)
+      }
     }
   }
   // Paired columns serve a single row. From two rows a staged codebook's batch
