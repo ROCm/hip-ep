@@ -2,13 +2,14 @@
 # Copyright (C) 2026 Advanced Micro Devices, Inc. All rights reserved.
 # Licensed under the MIT License.
 #
-"""Convert the Mistral-Small-4 OGA export to its latent-cache (MLA) form.
+"""Convert an OGA export with latent attention (MLA) to its latent-cache form.
 
-Every GroupQueryAttention layer of decoder/model.onnx is rewritten so the KV
-cache holds the 320-wide latent row [kv_a_layernorm(c) (256), roped k_pe (64)]
-instead of 32 heads of expanded K/V. The cache is a fixed
-[B, 1, max_length, 320] buffer shared between past and present (genai
-past_present_share_buffer):
+Supported: Mistral-Small-4 and GLM-4.7-Flash, or any export whose
+GroupQueryAttention layers get K and V from the same MLA expansion. Each
+layer is rewritten so the KV cache holds the latent row
+[kv_a_layernorm(c) (L), roped k_pe (R)] instead of H heads of expanded K/V.
+The cache is a fixed [B, 1, max_length, L + R] buffer shared between past
+and present (genai past_present_share_buffer):
   nonpad      = ReduceSum(attention_mask)
   present.key = TensorScatter(past.key, latent, nonpad - S, axis 2)
   K, V        = expand(present.key) with the k_nope / v rows of kv_b_proj
@@ -18,16 +19,22 @@ hip.mla_attention op that decodes over the latent cache directly. genai pairs
 every key cache with a value cache of the same shape, so the value cache is a
 copy of the key cache that the graph never reads.
 
-The source must be an export with a residual-scaled decoder (the fix for the
-fp16 overflow on the BOS token); the unconverted export is the baseline for
-comparisons.
+The geometry (H, nope, rope, v and latent widths) is read from the graph.
+A symmetric int4 kv_b_proj keeps its int4 rows. One with zero points (GPTQ
+asym, as in GLM-4.7-Flash) is dequantized to fp16 MatMul weights, because
+hip.mla_attention's fusion takes no zero points; it dequantizes int4 to fp16
+itself, so this changes nothing at runtime.
 
-The destination symlinks every top-level entry except decoder/ and the
-genai_config*.json files, hard-links the decoder's external data (ORT rejects
+A Mistral-Small-4 source must be an export with a residual-scaled decoder
+(the fix for the fp16 overflow on the BOS token).
+
+The model is decoder/model.onnx if the source has one, else model.onnx. The
+destination symlinks every other entry of the source except the
+genai_config*.json files, hard-links the model's external data (ORT rejects
 external data that resolves outside the model directory) and writes the new
-tensors to decoder/mla_latent.data.
+tensors to mla_latent.data next to the model.
 
-  convert_mistral_mla.py <src model dir> <dst model dir> [--copy-data]
+  convert_mla.py <src model dir> <dst model dir> [--copy-data]
 """
 
 import argparse
@@ -40,15 +47,6 @@ import sys
 import numpy as np
 import onnx
 from onnx import TensorProto, helper, numpy_helper
-
-# Mistral-Small-4 attention geometry.
-H = 32  # query heads
-D_NOPE = 64  # qk_nope_head_dim
-D_ROPE = 64  # qk_rope_head_dim
-D_V = 128  # v_head_dim
-D_LAT = 256  # kv_lora_rank
-D_QK = D_LAT + D_ROPE  # latent cache row
-N_LAYERS = 36
 
 F16 = TensorProto.FLOAT16
 
@@ -80,7 +78,7 @@ def external_tensor(name, dims, dtype, location, offset, length):
 
 
 def new_data_file(path):
-    # The decoder's data files are hard links into the source model: replace
+    # The model's data files are hard links into the source model: replace
     # the directory entry instead of truncating a shared inode.
     if os.path.lexists(path):
         os.unlink(path)
@@ -100,6 +98,10 @@ def read_tensor(t, ddir):
     ).reshape(t.dims)
 
 
+def const(init, name):
+    return numpy_helper.to_array(init[name]).tolist()
+
+
 # ---------------------------------------------------------------------------
 # Destination layout
 # ---------------------------------------------------------------------------
@@ -113,6 +115,13 @@ def is_within(path, root):
         return False
 
 
+def model_subdir(src):
+    for sub in ("decoder", ""):
+        if os.path.isfile(os.path.join(src, sub, "model.onnx")):
+            return sub
+    fail(f"{src} has neither decoder/model.onnx nor model.onnx")
+
+
 def link_or_copy(src, dst, copy):
     if copy:
         shutil.copyfile(src, dst)
@@ -124,33 +133,47 @@ def link_or_copy(src, dst, copy):
             fail(
                 f"cannot hard-link {src} into {os.path.dirname(dst)}: different "
                 "filesystems. Put the destination on the source's filesystem, or "
-                "pass --copy-data to copy the decoder data (~62 GB)."
+                f"pass --copy-data to copy it ({os.path.getsize(src) / 1e9:.0f} GB)."
             )
         raise
 
 
-def prepare_dst(src, dst, copy):
+def check_dst(src, dst):
+    # A dst inside src would show up in src's listing and be linked into
+    # itself.
+    if is_within(dst, src):
+        fail(f"{dst} is {src} or inside it; choose a directory outside the source")
     # Anything already there (a failed run, links into another model) would
     # mix with the new model, and writing through a link would change the
     # source.
     if os.path.lexists(dst) and (not os.path.isdir(dst) or os.listdir(dst)):
         fail(f"{dst} exists and is not an empty directory; choose a new one")
-    os.makedirs(os.path.join(dst, "decoder"))
+
+
+def prepare_dst(src, dst, sub, data_files, copy):
+    os.makedirs(os.path.join(dst, sub), exist_ok=True)
+
+    def place(sdir, ddir, name):
+        s = os.path.realpath(os.path.join(sdir, name))
+        if name in data_files:
+            link_or_copy(s, os.path.join(ddir, name), copy)
+        else:
+            os.symlink(s, os.path.join(ddir, name))
+
     for name in os.listdir(src):
-        if name == "decoder" or name.startswith("genai_config"):
+        if name.startswith("genai_config") or (sub and name == sub):
             continue
-        os.symlink(os.path.realpath(os.path.join(src, name)), os.path.join(dst, name))
-    sdec = os.path.join(src, "decoder")
-    for name in os.listdir(sdec):
-        if name != "model.onnx":
-            link_or_copy(
-                os.path.realpath(os.path.join(sdec, name)),
-                os.path.join(dst, "decoder", name),
-                copy,
-            )
+        if not sub and name == "model.onnx":
+            continue
+        place(src, dst, name)
+    if sub:
+        sdir = os.path.join(src, sub)
+        for name in os.listdir(sdir):
+            if name != "model.onnx":
+                place(sdir, os.path.join(dst, sub), name)
 
 
-def write_genai_configs(src, dst):
+def write_genai_configs(src, dst, width):
     names = [
         n
         for n in os.listdir(src)
@@ -162,7 +185,7 @@ def write_genai_configs(src, dst):
         with open(os.path.join(src, name)) as f:
             cfg = json.load(f)
         cfg["model"]["decoder"]["num_key_value_heads"] = 1
-        cfg["model"]["decoder"]["head_size"] = D_QK
+        cfg["model"]["decoder"]["head_size"] = width
         cfg["search"]["past_present_share_buffer"] = True
         with open(os.path.join(dst, name), "w") as f:
             json.dump(cfg, f, indent=4)
@@ -173,44 +196,53 @@ def write_genai_configs(src, dst):
 # ---------------------------------------------------------------------------
 
 
-def split_kv_b(node, init, sdec):
-    """kv_b_proj MatMulNBits -> ((packed, scales) of the k_nope rows, same of
-    the v rows). Rows are head-major [h][64 k_nope | 128 v] and blocks run
-    along K, so selecting rows keeps every block intact."""
+def split_kv_b(node, init, sdir, H, dn, dv):
+    """kv_b_proj MatMulNBits -> the k_nope and v rows. Rows are head-major
+    [h][dn k_nope | dv v] and blocks run along K, so selecting rows keeps
+    every block intact. Without zero points each part is (packed, scales) of
+    an int4 MatMulNBits; with zero points it is one fp16 MatMul weight
+    [L, n]."""
     attrs = {a.name: helper.get_attribute_value(a) for a in node.attribute}
-    if attrs["bits"] != 4 or len(node.input) != 3:
-        fail(f"{node.name}: expected int4 kv_b_proj without zero points")
-    if attrs["N"] != H * (D_NOPE + D_V) or attrs["K"] != D_LAT:
-        fail(f"{node.name}: unexpected kv_b_proj shape N={attrs['N']} K={attrs['K']}")
-    q = read_tensor(init[node.input[1]], sdec)
-    s = read_tensor(init[node.input[2]], sdec)
-    n = H * (D_NOPE + D_V)
-    rows = np.arange(n).reshape(H, D_NOPE + D_V)
-    s2 = s.reshape(n, -1)
-    out = []
-    for sel in (rows[:, :D_NOPE].reshape(-1), rows[:, D_NOPE:].reshape(-1)):
-        ss = (
-            s2[sel].reshape((len(sel),) + s.shape[1:])
-            if s.ndim > 1
-            else s2[sel].reshape(-1)
-        )
-        out.append((np.ascontiguousarray(q[sel]), np.ascontiguousarray(ss)))
-    return out, attrs
+    n = H * (dn + dv)
+    if attrs["bits"] != 4 or len(node.input) not in (3, 4):
+        fail(f"{node.name}: expected an int4 kv_b_proj without g_idx or bias")
+    if attrs["N"] != n:
+        fail(f"{node.name}: kv_b_proj N={attrs['N']}, expected {H} x ({dn} + {dv})")
+    rows = np.arange(n).reshape(H, dn + dv)
+    sels = (rows[:, :dn].reshape(-1), rows[:, dn:].reshape(-1))
+    q = read_tensor(init[node.input[1]], sdir)
+    s = read_tensor(init[node.input[2]], sdir)
+    if len(node.input) == 3:
+        s2 = s.reshape(n, -1)
+        out = []
+        for sel in sels:
+            ss = (
+                s2[sel].reshape((len(sel),) + s.shape[1:])
+                if s.ndim > 1
+                else s2[sel].reshape(-1)
+            )
+            out.append((np.ascontiguousarray(q[sel]), np.ascontiguousarray(ss)))
+        return out, attrs
+    k, blk = attrs["K"], attrs["block_size"]
+    nb = k // blk
+    q = q.reshape(n, nb, blk // 2)
+    s = s.reshape(n, nb).astype(np.float32)
+    z = read_tensor(init[node.input[3]], sdir).reshape(n, -1)
+    w = np.stack([q & 0xF, q >> 4], axis=-1).reshape(n, nb, blk).astype(np.float32)
+    zp = np.stack([z & 0xF, z >> 4], axis=-1).reshape(n, -1)[:, :nb].astype(np.float32)
+    w = ((w - zp[:, :, None]) * s[:, :, None]).reshape(n, k)
+    return [(np.ascontiguousarray(w[sel].T.astype(np.float16)),) for sel in sels], attrs
 
 
-def mla_consts():
+def mla_consts(H, dn, R, L):
     c = numpy_helper.from_array
     return [
-        c(np.array(1, np.int64), "mla/one"),
         c(np.array([1], np.int64), "mla/axis1"),
-        c(np.array([2], np.int64), "mla/axis2"),
-        c(np.array([D_LAT, D_ROPE], np.int64), "mla/split"),
-        c(np.array([0, 0, H, D_NOPE], np.int64), "mla/shape_kn"),
-        c(np.array([0, 0, 1, D_ROPE], np.int64), "mla/shape_kr"),
+        c(np.array([L, R], np.int64), "mla/split"),
+        c(np.array([0, 0, H, dn], np.int64), "mla/shape_kn"),
+        c(np.array([0, 0, 1, R], np.int64), "mla/shape_kr"),
         c(np.array([1, 1, H, 1], np.int64), "mla/heads"),
         c(np.array([0, 0, -1], np.int64), "mla/shape_flat"),
-        c(np.array(0.0, np.float32), "mla/zero_f"),
-        c(np.array(-65504.0, np.float32), "mla/neg_f"),
     ]
 
 
@@ -230,8 +262,10 @@ def mla_shared_nodes(mask, x):
 
 
 def mla_layer_nodes(
-    p, c_norm, k_pe, q, past_k, past_v, pres_k, pres_v, out, w, nbits, scale
+    p, c_norm, k_pe, q, past_k, past_v, pres_k, pres_v, out, w, nbits, geom, scale
 ):
+    H, dn, R, dv, L = geom
+
     def mk(op, ins, o, **kw):
         return helper.make_node(op, ins, [p + o], name=p + o, **kw)
 
@@ -259,14 +293,16 @@ def mla_layer_nodes(
         is_causal=1,
     )
 
-    def mm(w_, s_, o, n_):
+    def mm(key, o, n_):
+        if key + "_s" not in w:
+            return mk("MatMul", [p + "c", w[key]], o)
         return helper.make_node(
             "MatMulNBits",
-            [p + "c", w_, s_],
+            [p + "c", w[key], w[key + "_s"]],
             [p + o],
             name=p + o,
             domain="com.microsoft",
-            K=D_LAT,
+            K=L,
             N=n_,
             bits=4,
             block_size=nbits["block_size"],
@@ -285,18 +321,20 @@ def mla_layer_nodes(
             name=p + "split",
             axis=-1,
         ),
-        mm(w["kb"], w["kb_s"], "k_nope", H * D_NOPE),
+        mm("kb", "k_nope", H * dn),
         mk("Reshape", [p + "k_nope", "mla/shape_kn"], "k_nope4"),
         mk("Reshape", [p + "k_r", "mla/shape_kr"], "k_r4"),
         mk("Expand", [p + "k_r4", "mla/heads"], "k_rh"),
         mk("Concat", [p + "k_nope4", p + "k_rh"], "k4", axis=-1),
         mk("Reshape", [p + "k4", "mla/shape_flat"], "k"),
-        mm(w["vb"], w["vb_s"], "v", H * D_V),
+        mm("vb", "v", H * dv),
         attn,
     ]
 
 
-def to_latent_cache(g, sdec, ddir):
+def to_latent_cache(g, sdir):
+    """Rewrite g in place; returns the cache row width and the contents of
+    mla_latent.data."""
     init = {t.name: t for t in g.initializer}
     prod = {o: n for n in g.node for o in n.output}
 
@@ -310,58 +348,62 @@ def to_latent_cache(g, sdec, ddir):
         return n
 
     x_in = next(i.name for i in g.input if i.name in ("inputs_embeds", "input_ids"))
-    consts = mla_consts()
-    blobs, off = [], 0
+    consts, blobs, off = [], [], 0
     remove, inserts = set(), {}
+    geom = None
     gqas = [n for n in g.node if n.op_type == "GroupQueryAttention"]
-    if len(gqas) != N_LAYERS:
-        fail(
-            f"found {len(gqas)} GroupQueryAttention layers, expected {N_LAYERS}; "
-            "is the model already converted?"
-        )
     for li, gqa in enumerate(gqas):
         p = f"mla/l{li}/"
-        up(gqa.input[0], "Mul")  # q * temperature, kept
         r49 = up(gqa.input[1], "Reshape")
         c47 = up(r49.input[0], "Concat")
         s39 = up(c47.input[0], "Split")
         e44 = up(c47.input[1], "Expand")
         r43 = up(e44.input[0], "Reshape")
-        k_pe = r43.input[0]  # roped [B, S, 64]
+        k_pe = r43.input[0]  # roped [B, S, R]
         r38 = up(s39.input[0], "Reshape")
         kvb = up(r38.input[0], "MatMulNBits")
-        c_norm = kvb.input[0]  # [B, S, 256]
+        c_norm = kvb.input[0]  # [B, S, L]
         r40 = up(gqa.input[2], "Reshape")
-        if (
-            r40.input[0] != s39.output[1]
-            or numpy_helper.to_array(init[r38.input[1]]).tolist()
-            != [0, 0, H, D_NOPE + D_V]
-            or numpy_helper.to_array(init[s39.input[1]]).tolist() != [D_NOPE, D_V]
-        ):
-            fail(f"layer {li}: kv_b_proj split does not match Mistral-Small-4")
         up(k_pe, "RotaryEmbedding")
         up(c_norm, "RMSNormalization")
         attrs = {a.name: helper.get_attribute_value(a) for a in gqa.attribute}
-        if attrs.get("do_rotary", 0) != 0 or attrs["num_heads"] != H:
+        H = attrs["num_heads"]
+        if attrs.get("do_rotary", 0) != 0 or attrs["kv_num_heads"] != H:
             fail(f"layer {li}: unexpected GroupQueryAttention attributes {attrs}")
-
-        parts, nbits = split_kv_b(kvb, init, sdec)
-        names = {}
-        for key, arr in zip(
-            ("kb", "kb_s", "vb", "vb_s"), (a for pair in parts for a in pair)
+        dn, dv = const(init, s39.input[1])
+        R = const(init, r43.input[1])[3]
+        L = helper.get_attribute_value(next(a for a in kvb.attribute if a.name == "K"))
+        if (
+            r40.input[0] != s39.output[1]
+            or const(init, r38.input[1]) != [0, 0, H, dn + dv]
+            or const(init, e44.input[1]) != [1, 1, H, 1]
         ):
-            dt = TensorProto.UINT8 if arr.dtype == np.uint8 else F16
-            consts.append(
-                external_tensor(
-                    p + key, arr.shape, dt, "mla_latent.data", off, arr.nbytes
-                )
+            fail(f"layer {li}: kv_b_proj split does not match the MLA layout")
+        if geom is None:
+            geom = (H, dn, R, dv, L)
+            print(f"geometry: heads={H} nope={dn} rope={R} v={dv} latent={L}")
+            consts += mla_consts(H, dn, R, L)
+        elif (H, dn, R, dv, L) != geom:
+            fail(
+                f"layer {li}: geometry {(H, dn, R, dv, L)} differs from layer 0 {geom}"
             )
-            blobs.append(arr.tobytes())
-            off += arr.nbytes
-            pad = (-off) % 64
-            blobs.append(b"\0" * pad)
-            off += pad
-            names[key] = p + key
+
+        parts, nbits = split_kv_b(kvb, init, sdir, H, dn, dv)
+        names = {}
+        for key, part in zip(("kb", "vb"), parts):
+            for sfx, arr in zip(("", "_s"), part):
+                dt = TensorProto.UINT8 if arr.dtype == np.uint8 else F16
+                consts.append(
+                    external_tensor(
+                        p + key + sfx, arr.shape, dt, "mla_latent.data", off, arr.nbytes
+                    )
+                )
+                blobs.append(arr.tobytes())
+                off += arr.nbytes
+                pad = (-off) % 64
+                blobs.append(b"\0" * pad)
+                off += pad
+                names[key + sfx] = p + key + sfx
 
         new = mla_layer_nodes(
             p,
@@ -375,6 +417,7 @@ def to_latent_cache(g, sdec, ddir):
             gqa.output[0],
             names,
             nbits,
+            geom,
             attrs["scale"],
         )
         for n in (r49, c47, s39, e44, r43, r38, kvb, r40, gqa):
@@ -404,79 +447,77 @@ def to_latent_cache(g, sdec, ddir):
     del g.initializer[:]
     g.initializer.extend(keep + consts)
 
+    width = geom[4] + geom[2]
     past_seq = None
     for vi in list(g.input) + list(g.output):
         if vi.name.startswith(("past_key_values.", "present.")):
             d = vi.type.tensor_type.shape.dim
             d[1].dim_value = 1
-            d[3].dim_value = D_QK
+            d[3].dim_value = width
             # present is past written in place: same buffer, same length.
             if vi.name.startswith("past_key_values."):
                 past_seq = past_seq or d[2].dim_param
             else:
                 d[2].dim_param = past_seq
     del g.value_info[:]
-
-    with new_data_file(os.path.join(ddir, "mla_latent.data")) as f:
-        for b in blobs:
-            f.write(b)
     print(
         f"latent cache: rewrote {len(gqas)} attention layers, mla_latent.data "
         f"{off / 2**20:.0f} MiB"
     )
+    return width, blobs
 
 
-def precheck(m):
+def precheck(m, src):
     """Reject an unsuitable source before anything is written."""
     g = m.graph
     opset = next((o.version for o in m.opset_import if o.domain in ("", "ai.onnx")), 0)
     if opset < 24:
         fail(
-            f"the decoder imports ONNX opset {opset}; TensorScatter and "
+            f"the model imports ONNX opset {opset}; TensorScatter and "
             "Attention with nonpad_kv_seqlen need opset 24 (use a current export)"
         )
+    if not any(n.op_type == "GroupQueryAttention" for n in g.node):
+        fail("no GroupQueryAttention layers; is the model already converted?")
+    with open(os.path.join(src, "genai_config.json")) as f:
+        model_type = json.load(f)["model"]["type"]
     norms = [n for n in g.node if n.op_type == "SkipSimplifiedLayerNormalization"]
-    if len(norms) != 2 * N_LAYERS:
-        fail(
-            f"expected {N_LAYERS} decoder layers (2 skip norms each); is this the "
-            "Mistral-Small-4 decoder?"
-        )
-    if norms[0].input[0] == "inputs_embeds":
+    if model_type == "mistral3" and norms and norms[0].input[0] == "inputs_embeds":
         fail(
             "the decoder's residual stream is not scaled, so prompts that start "
             "with BOS overflow fp16 and give NaN logits; use a current export"
-        )
-    if sum(n.op_type == "GroupQueryAttention" for n in g.node) != N_LAYERS:
-        fail(
-            f"expected {N_LAYERS} GroupQueryAttention layers; is the model already "
-            "converted?"
         )
 
 
 def main():
     ap = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
-    ap.add_argument("src", help="Mistral-Small-4 OGA model directory")
+    ap.add_argument("src", help="OGA model directory")
     ap.add_argument("dst", help="new model directory (same filesystem as src)")
     ap.add_argument(
         "--copy-data",
         action="store_true",
-        help="copy the decoder's external data instead of hard-linking it",
+        help="copy the model's external data instead of hard-linking it",
     )
     a = ap.parse_args()
 
     src, dst = os.path.abspath(a.src), os.path.abspath(a.dst)
-    sdec = os.path.join(src, "decoder")
-    # A dst inside src would show up in src's listing and be linked into itself.
-    if is_within(dst, src):
-        fail(f"{dst} is {src} or inside it; choose a directory outside the source")
-    m = onnx.load(os.path.join(sdec, "model.onnx"), load_external_data=False)
+    check_dst(src, dst)
+    if not os.path.isfile(os.path.join(src, "genai_config.json")):
+        fail(f"{src} has no genai_config.json")
+    sub = model_subdir(src)
+    sdir = os.path.join(src, sub)
+    m = onnx.load(os.path.join(sdir, "model.onnx"), load_external_data=False)
     g = m.graph
-    precheck(m)
-    prepare_dst(src, dst, a.copy_data)
-    to_latent_cache(g, sdec, os.path.join(dst, "decoder"))
-    onnx.save(m, os.path.join(dst, "decoder", "model.onnx"))
-    write_genai_configs(src, dst)
-    print(f"wrote {dst} ({len(g.node)} decoder nodes)")
+    precheck(m, src)
+    data_files = {ext_info(t)["location"] for t in g.initializer if ext_info(t)}
+    width, blobs = to_latent_cache(g, sdir)
+    prepare_dst(src, dst, sub, data_files, a.copy_data)
+    ddir = os.path.join(dst, sub)
+    with new_data_file(os.path.join(ddir, "mla_latent.data")) as f:
+        for b in blobs:
+            f.write(b)
+    onnx.save(m, os.path.join(ddir, "model.onnx"))
+    write_genai_configs(src, dst, width)
+    print(f"wrote {dst} ({len(g.node)} nodes)")
 
 
 if __name__ == "__main__":
