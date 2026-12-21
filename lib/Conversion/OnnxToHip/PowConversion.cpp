@@ -4,13 +4,13 @@
  */
 //===- PowConversion.cpp - onnx.Pow -> hip.pow ---------------------------===//
 //
-// Constant scalar exponents that PowDecompose cannot express as Mul, Sqrt, or
-// Reciprocal become hip.pow. The exponent is a compile-time f64 attribute.
-// A non-constant exponent is left unmatched.
+// A constant scalar exponent becomes hip.pow, with the exponent a compile-time
+// f64 attribute. The hip-normalize pass then rewrites the exponents it can
+// into hip.mul, hip.sqrt and hip.reciprocal. A non-constant exponent is left
+// unmatched.
 //
-// PowDecompose runs in pre-lowering, before lowerOnnxConstants. This pattern
-// runs in convertComputeOps, so the exponent is a hip.constant (or still an
-// arith.constant in hand-written tests), optionally behind a cast.
+// This pattern runs in convertComputeOps, so the exponent is a hip.constant
+// (or still an arith.constant in hand-written tests), optionally behind a cast.
 //
 //   Before:
 //     %e = "onnx.Constant"() {value = dense<2.2> : tensor<f32>} : () ->
@@ -105,6 +105,16 @@ static bool isPowFloatType(mlir::Type type) {
   return ft && (ft.isF16() || ft.isF32() || ft.isF64() || ft.isBF16());
 }
 
+/// hip.pow has no integer kernel; hip-normalize multiplies an integer base out
+/// for an integer exponent of magnitude up to this bound, so only those
+/// reach it.
+static constexpr int64_t kMaxIntegerPowExponent = 16;
+
+static bool isDecomposableIntegerPow(mlir::Type type, double exponent) {
+  return type.isInteger() && exponent == std::floor(exponent) &&
+         std::abs(exponent) <= kMaxIntegerPowExponent;
+}
+
 struct PowToHip : public mlir::RewritePattern {
   PowToHip(mlir::MLIRContext *ctx)
       : RewritePattern("onnx.Pow", /*benefit=*/1, ctx) {}
@@ -122,10 +132,9 @@ struct PowToHip : public mlir::RewritePattern {
         mlir::dyn_cast<mlir::RankedTensorType>(op->getResult(0).getType());
     if (!baseType || !resultType)
       return rewriter.notifyMatchFailure(op, "ranked tensor required");
-    if (baseType.getElementType() != resultType.getElementType() ||
-        !isPowFloatType(baseType.getElementType()))
+    if (baseType.getElementType() != resultType.getElementType())
       return rewriter.notifyMatchFailure(
-          op, "Pow runtime supports matching f16, f32, bf16, and f64");
+          op, "Pow base and result element types must match");
     if (baseType.getRank() != resultType.getRank())
       return rewriter.notifyMatchFailure(op, "Pow result rank must match base");
     for (int64_t i : llvm::seq<int64_t>(baseType.getRank())) {
@@ -139,6 +148,11 @@ struct PowToHip : public mlir::RewritePattern {
     if (!exp)
       return rewriter.notifyMatchFailure(
           op, "Pow exponent is not a finite compile-time scalar");
+    if (!isPowFloatType(baseType.getElementType()) &&
+        !isDecomposableIntegerPow(baseType.getElementType(), *exp))
+      return rewriter.notifyMatchFailure(
+          op, "Pow runtime supports f16, f32, bf16 and f64, and integers "
+              "only for an integer exponent of magnitude up to 16");
 
     auto ctxOrFailure = getContextArg(op, rewriter);
     if (mlir::failed(ctxOrFailure))

@@ -42,7 +42,7 @@ The conversion registrations in `lib/Conversion/OnnxToHip/OnnxToHip.cpp` and the
 | Sqrt | Custom HIP kernel |
 | Exp | Custom HIP kernel |
 | Log | Custom HIP kernel |
-| Pow | Decomposed to Mul / Sqrt / Reciprocal for supported constant scalar exponents. Other constant scalar exponents use a custom HIP kernel. An exponent that is a DequantizeLinear of scalar constants counts as the constant it dequantizes to |
+| Pow | A constant scalar exponent lowers to `hip.pow`; the `hip-normalize` pass rewrites an integer exponent up to 16 in magnitude, 0.5 and -0.5 to Mul / Sqrt / Reciprocal. Other constant scalar exponents use a custom HIP kernel. An exponent that is a DequantizeLinear of scalar constants counts as the constant it dequantizes to |
 | Sub | Custom HIP kernel |
 | Cast | Custom HIP kernel |
 | CastLike | Simplified to Cast |
@@ -202,4 +202,4 @@ These operations are handled through standard MLIR transformations and generally
 
 ## Fusion and preprocessing
 
-The frontend also recognizes or simplifies selected patterns before operation conversion, including approximate/FastGelu chains, Erf-based Gelu chains, the exported GroupNorm decomposition (Reshape to `[0, G, -1]`, InstanceNormalization with a constant scale and bias, Reshape back, per-channel Mul/Add and an optional SiLU, fused into one GroupNorm; a scale and bias other than 1 and 0 are folded into the per-channel scale and bias, together with a constant Mul/Add; the scale and bias must be inline constants, so an initializer above the ORT bridge copy threshold keeps the unfused form), supported Pow forms, LpNormalization decompositions, CastLike simplification, and model-exporter cleanup patterns.
+The frontend also recognizes or simplifies selected patterns before operation conversion, including approximate/FastGelu chains, Erf-based Gelu chains, the exported GroupNorm decomposition (Reshape to `[0, G, -1]`, InstanceNormalization with a constant scale and bias, Reshape back, per-channel Mul/Add and an optional SiLU, fused into one GroupNorm; a scale and bias other than 1 and 0 are folded into the per-channel scale and bias, together with a constant Mul/Add; the scale and bias must be inline constants, so an initializer above the ORT bridge copy threshold keeps the unfused form), DequantizeLinear Pow exponents, LpNormalization decompositions, CastLike simplification, and model-exporter cleanup patterns.
