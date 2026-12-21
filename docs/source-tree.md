@@ -23,7 +23,7 @@ torch-mlir.
 | Runtime wrappers and current device kernels | [Runtime](../lib/Runtime) |
 | ggml split capture and emission as the ggml dialect | [Public headers](../include/hip/Frontend/Ggml) and [implementation](../lib/Frontend/Ggml) |
 | llama.cpp ggml backend library (`libhipep_backend`) | [HipepBackend](../lib/HipepBackend) |
-| Loom compiler backend for `hip.matmul_packed` (built with `HIP_EP_ENABLE_LOOM`): pinned toolchain, `hip-loom-prepare`, core, runtime launcher, formats, targets, schedules, the packed-matmul operator and its schedule tuning sweep (`Ops/MatmulPacked/Tuning`) | [Loom](../lib/Loom) |
+| Loom compiler backend for `hip.matmul_packed` (built with `HIP_EP_ENABLE_LOOM`): pinned toolchain, `hip-loom-prepare`, core, runtime launcher, formats, targets, and the packed-matmul operator with its schedules, table generator and tuning sweep (`Ops/MatmulPacked/Schedules`) | [Loom](../lib/Loom) |
 | MorphiZen and ONNX Runtime adapter | [EP integration](../backend-mlir-compiler) |
 | Loom compiler source (hrx-system), a git submodule that only `HIP_EP_ENABLE_LOOM` builds initialize; its gitlink pins the Loom toolchain | [third_party/hrx-system](../third_party/hrx-system) |
 

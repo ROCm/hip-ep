@@ -3,7 +3,7 @@
 # Copyright (C) 2026 Advanced Micro Devices, Inc. All rights reserved.
 # Licensed under the MIT License.
 #
-"""Check the tuning sweep's CPU stages (Tuning/sweep/sweep.py) without a build
+"""Check the tuning sweep's CPU stages (Schedules/sweep/sweep.py) without a build
 or a GPU: the plan of a small spec, the sampled indices, the resample,
 repeats and noise selections and the source files on synthetic records, the
 time stage's runner checks with a stand-in runner, and the refusal of records
@@ -19,7 +19,7 @@ import sys
 import tempfile
 
 F32 = "packed_matmul.f32_io.f16_operands.accum_f32.tree"
-# The sweep's measurement protocol (Tuning/sweep/config.py), which every record
+# The sweep's measurement protocol (Schedules/sweep/config.py), which every record
 # the time stage writes carries.
 PROTOCOL = 2
 
@@ -366,7 +366,7 @@ def check_protocol_refusals(tool, work):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument(
-        "sweep", type=Path, help="lib/Loom/Ops/MatmulPacked/Tuning/sweep"
+        "sweep", type=Path, help="lib/Loom/Ops/MatmulPacked/Schedules/sweep"
     )
     args = parser.parse_args()
     tool = args.sweep / "sweep.py"

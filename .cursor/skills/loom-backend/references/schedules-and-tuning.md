@@ -4,16 +4,20 @@ Licensed under the MIT License.
 -->
 # Schedules, tables and tuning
 
-`lib/Loom/Ops/MatmulPacked/Tuning/README.md` is the reference for the shipped
-tables, their generator commands and their scores; read it before retuning.
+`lib/Loom/Ops/MatmulPacked/Schedules/README.md` is the reference for the
+shipped tables, their generator commands and their scores; read it before
+retuning. Each operator keeps its schedules in its own `Ops/<Name>/Schedules`
+folder (tables, target rules, sources, generator, sweep and the
+`schedules.cmake` that packages them under the operator's recipe directory);
+a new operator adds its own folder instead of sharing packed matmul's.
 
 ## How a kernel is chosen
 
 1. **Built-in schedule.** The commands (`f32_default.loom`,
    `f32_rdna_prefill.loom`, `f16*.loom`) choose a kernel from M, N, K and the
    decoder's capabilities, using the templates in `packed_rdna.loom` and the
-   target's overrides in `Tuning/<target>.rules.loom`.
-2. **Table.** `Tuning/<target>.lut.json` overrides the built-in choice for the
+   target's overrides in `Schedules/<target>.rules.loom`.
+2. **Table.** `Schedules/<target>.lut.json` overrides the built-in choice for the
    FP32 policy (`packed_matmul.f32_io.f16_operands.accum_f32.tree`) per (N, K)
    group and M range. Each range is `[lo, hi, config]` with a forward mark;
    configs name layouts (`block_pair`, `rectangle128x64`, `square32`,
@@ -32,8 +36,8 @@ at exact shapes. That is a rule problem, not a table problem.
 
 ## Generating a table
 
-`regenerate.py` runs `lib/Loom/Schedules/schedule_generate.py` on the
-measured sources in `Tuning/sources/` and records the command;
+`regenerate.py` runs `Schedules/generator/schedule_generate.py` on the
+measured sources in `Schedules/sources/` and records the command;
 `Loom.ScheduleTablesUpToDate` fails when a checked-in table differs from its
 regeneration. Generator options that matter:
 
@@ -58,7 +62,7 @@ Lessons:
   different formats from shape to shape; keep the previous choices there
   unless every encoding wins.
 
-## Measuring sources (`Tuning/sweep/sweep.py`)
+## Measuring sources (`Schedules/sweep/sweep.py`)
 
 Stages: `plan`, `inputs`, `build` (reconfigures per forced table; restore
 afterwards), `predict`, `time`, `resample`, `repeats`, `noise`, `sources`.

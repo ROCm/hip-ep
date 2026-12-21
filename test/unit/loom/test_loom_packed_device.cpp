@@ -50,13 +50,13 @@
 //   test-loom-packed-device protocol
 //     Without a GPU: prints {"protocol": <version>}, the version of the time
 //     modes' measurement protocol. The tuning sweep refuses a runner that
-//     reports another version than its own (Tuning/sweep/config.py).
+//     reports another version than its own (Schedules/sweep/config.py).
 //   test-loom-packed-device predict <image.bin> <grid.so> <m>...
 //     Without a GPU, as grid: one JSON line per M with the selected entry,
 //     its dispatch index, grid (workgroups), workgroup size and a hash of
 //     its code object (FNV-1a 64), or an error (more or fewer than one
 //     dispatch, or a grid over the launch limits; exits 1). The tuning sweep
-//     (lib/Loom/Ops/MatmulPacked/Tuning/sweep) predicts every timed launch
+//     (lib/Loom/Ops/MatmulPacked/Schedules/sweep) predicts every timed launch
 //     with it.
 //   test-loom-packed-device time-sampled <image.bin> <grid.so> <storage> <n>
 //                           <k> <directory> <tag> <warmups> <samples>
@@ -350,7 +350,7 @@ struct WarmUp {
 
 /// The version of the time modes' measurement protocol. `protocol` prints it
 /// and every timed M reports it, so the tuning sweep can refuse a runner built
-/// from other sources (Tuning/sweep/config.py, MEASUREMENT_PROTOCOL).
+/// from other sources (Schedules/sweep/config.py, MEASUREMENT_PROTOCOL).
 /// Version 2: the warm-up runs until its measured time reaches the floor of
 /// <count>:<seconds>, and each M reports the launches and seconds it ran.
 constexpr int measurementProtocol = 2;
@@ -394,7 +394,7 @@ struct WarmUpRun {
 /// measured so far. While the clocks ramp, that estimate runs long and a
 /// batch falls short of the floor, so the loop measures again rather than
 /// trusting it. maximumLaunches caps the warm-up (the sweep's
-/// WARMUP_LAUNCH_CAP, Tuning/sweep/config.py).
+/// WARMUP_LAUNCH_CAP, Schedules/sweep/config.py).
 template <typename Launch>
 WarmUpRun warmUpLaunches(const WarmUp &warmUp, Launch &&launch, int32_t &status,
                          hipEvent_t start, hipEvent_t stop) {

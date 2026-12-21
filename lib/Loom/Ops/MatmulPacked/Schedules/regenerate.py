@@ -3,7 +3,7 @@
 # Copyright (C) 2026 Advanced Micro Devices, Inc. All rights reserved.
 # Licensed under the MIT License.
 #
-"""Regenerate the shipped schedule tables from tuning/sources (see README.md).
+"""Regenerate the shipped schedule tables from sources/ (see README.md).
 
 Each table holds one format-blind schedule per output policy: groups keyed by
 (N, K) whose ranges every encoding the recipes decode uses.
@@ -45,8 +45,9 @@ import json
 from pathlib import Path
 import sys
 
-TUNING = Path(__file__).resolve().parent
-sys.path.insert(0, str(TUNING.parents[2] / "Schedules"))
+# The packed-matmul schedule folder: tables, rules, sources and the generator.
+SCHEDULES = Path(__file__).resolve().parent
+sys.path.insert(0, str(SCHEDULES / "generator"))
 
 from schedule_generate import (  # noqa: E402
     NoiseBands,
@@ -63,7 +64,7 @@ from schedule_table import (  # noqa: E402
     read_tables,
 )
 
-SOURCES = TUNING / "sources"
+SOURCES = SCHEDULES / "sources"
 # One margin rule for both processors, chosen on the T41 corpus timings
 # (README.md): narrow wins serve only their own M and shape.
 MIDPOINT_MARGIN = 0.15
@@ -224,7 +225,7 @@ def main():
     args = parser.parse_args()
     stale = []
     for processor, build in (("gfx1151", gfx1151), ("gfx1201", gfx1201)):
-        path = TUNING / f"{processor}.lut.json"
+        path = SCHEDULES / f"{processor}.lut.json"
         text = build()
         if args.check:
             if not path.exists() or path.read_text() != text:

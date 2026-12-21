@@ -16,9 +16,14 @@ import shutil
 import subprocess
 from pathlib import Path
 
-TUNING = Path(__file__).resolve().parents[1]
-SOURCE = TUNING.parents[4]
-SCHEDULES = SOURCE / "lib" / "Loom" / "Schedules"
+# The packed-matmul schedule folder (Ops/MatmulPacked/Schedules) and its table
+# generator.
+SCHEDULES = Path(__file__).resolve().parents[1]
+GENERATOR = SCHEDULES / "generator"
+SOURCE = SCHEDULES.parents[4]
+# Where a build packages each processor's table (Schedules/schedules.cmake),
+# relative to the build directory.
+PACKAGED_TABLES = Path("share/hip-ep/loom/recipes/matmul/schedules/targets")
 LOOM_TESTS = SOURCE / "test" / "unit" / "loom"
 
 # The sweep's measurement protocol: every launch reads its weights from memory

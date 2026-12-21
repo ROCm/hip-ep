@@ -18,7 +18,7 @@ measurement protocol (records.load), which the provenance names; every
 record's launch matched its prediction; every point has exactly one built-in
 record.
 
-Writes TUNING/sources/<target>-<encoding>-f32-<tag>.jsonl.gz (records sorted
+Writes Schedules/sources/<target>-<encoding>-f32-<tag>.jsonl.gz (records sorted
 by N, K, M and config; gzip with mtime 0, so the bytes are reproducible) and
 <target>-f32-<tag>.provenance.json (the plan's spec, the source commit, each
 build's table and rules hashes, the protocol, the noise thresholds and the
