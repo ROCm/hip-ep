@@ -4852,30 +4852,30 @@ HIP_KERNEL_API int hip_linear_attention_decode(
 // between steps). Same parameters as hip_linear_attention_decode, but the
 // pointers are at time step 0 and the initial state is read from past_state
 // (null = zeros, may alias state), so no past->present copy is needed.
-// Returns 0 on success, 1 when the shape is not supported or
-// HIPDNN_EP_LA_COLS=0 (caller falls back), <0 on launch error.
+// query/key/value/beta/output are typed io_type and decay/past_state/state
+// state_type. A mixed pair needs an fp32 state with an fp16 or bf16 io_type.
+// A non-null decay_scale ([Hkv] fp32, with decay_bias) makes decay the raw
+// per-head io_type projection, and beta_sigmoid applies a sigmoid to beta
+// (the gate prologue of hip.linear_attention). Pass null / 0 for none.
+// Returns 0 on success, 1 when the shape or type combination is not supported
+// or HIPDNN_EP_LA_COLS=0 (caller falls back), <0 on launch error.
 HIP_KERNEL_API int hip_linear_attention_burst(
-    void* stream,
-    const void* query,
-    const void* key,
-    const void* value,
-    const void* decay,
-    const void* beta,
-    const void* past_state,
-    void* state,
-    void* output,
-    int64_t B,
-    int64_t seq_len,
-    int64_t Hq,
-    int64_t Hkv,
-    int64_t Nk,
-    int64_t dk,
-    int64_t dv,
-    float scale,
-    int64_t update_rule,
-    int64_t decay_per_key_dim,
-    int64_t beta_per_head,
-    int64_t type);
+    void* stream, const void* query, const void* key, const void* value,
+    const void* decay, const void* beta, const void* past_state, void* state,
+    void* output, int64_t B, int64_t seq_len, int64_t Hq, int64_t Hkv,
+    int64_t Nk, int64_t dk, int64_t dv, float scale, int64_t update_rule,
+    int64_t decay_per_key_dim, int64_t beta_per_head, int64_t io_type,
+    int64_t state_type, const float* decay_bias, const float* decay_scale,
+    int64_t beta_sigmoid);
+
+// Materializes the gate prologue for the non-burst paths:
+//   g_out[n]    = decay_scale[n % Hkv] * softplus(decay[n] + decay_bias[n % Hkv])
+//   beta_out[m] = sigmoid(beta[m]) rounded to io_type
+// for n < n_decay and m < n_beta (either count may be 0).
+HIP_KERNEL_API int hip_linear_attention_gate_prep(
+    void* stream, const void* decay, const float* decay_bias,
+    const float* decay_scale, float* g_out, int64_t n_decay, int64_t Hkv,
+    const void* beta, void* beta_out, int64_t n_beta, int64_t io_type);
 
 // Chunked-parallel gated/gated-delta prefill kernel (windowed launches,
 // processes the whole sequence). Returns >0 (=1) when it declines (caller must

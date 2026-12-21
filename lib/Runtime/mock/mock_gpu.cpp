@@ -82,7 +82,6 @@ extern "C" hipError_t hipStreamSynchronize(hipStream_t stream) {
   MOCK_PRINT("[MOCK] hipStreamSynchronize(%p)\n", stream);
   return hipSuccess;
 }
-
 extern "C" hipError_t hipDeviceSynchronize() {
   MOCK_PRINT("[MOCK] hipDeviceSynchronize()\n");
   return hipSuccess;
@@ -916,15 +915,14 @@ int wrap_paged_attention(RuntimeState *state, void *query, void *key,
   return 0;
 }
 
-int wrap_linear_attention(RuntimeState *state, const void *query,
-                          const void *key, const void *value,
-                          const void *past_state, const void *decay,
-                          const void *beta, void *output, void *present_state,
-                          int64_t Hq, int64_t Hkv, int64_t Nk,
-                          int64_t decay_per_key_dim, int64_t beta_per_head,
-                          float scale, int64_t chunk_size, int64_t update_rule,
-                          int64_t B, int64_t seq_len, int64_t dk, int64_t dv,
-                          int64_t type) {
+int wrap_linear_attention(
+    RuntimeState *state, const void *query, const void *key, const void *value,
+    const void *past_state, const void *decay, const void *beta, void *output,
+    void *present_state, int64_t Hq, int64_t Hkv, int64_t Nk,
+    int64_t decay_per_key_dim, int64_t beta_per_head, float scale,
+    int64_t chunk_size, int64_t update_rule, int64_t B, int64_t seq_len,
+    int64_t dk, int64_t dv, int64_t io_type, int64_t state_type,
+    const float *decay_bias, const float *decay_scale, int64_t beta_sigmoid) {
   if (!state || !query || !key || !value || !output || !present_state) {
     fprintf(stderr, "Invalid required argument in wrap_linear_attention\n");
     return -1;
@@ -959,7 +957,11 @@ int wrap_linear_attention(RuntimeState *state, const void *query,
   MOCK_PRINT("[MOCK]   scale=%f, chunk_size=%lld, update_rule=%s(%lld),\n",
              (double)scale, (long long)chunk_size, rule_name,
              (long long)update_rule);
-  MOCK_PRINT("[MOCK]   type=%lld,\n", (long long)type);
+  MOCK_PRINT("[MOCK]   io_type=%lld, state_type=%lld,\n", (long long)io_type,
+             (long long)state_type);
+  MOCK_PRINT("[MOCK]   gated_decay=%s, beta_sigmoid=%lld,\n",
+             decay_scale ? "yes" : "no", (long long)beta_sigmoid);
+  (void)decay_bias;
   MOCK_PRINT("[MOCK]   past_state=%s, decay=%s, beta=%s)\n",
              past_state ? "yes" : "null", decay ? "yes" : "null",
              beta ? "yes" : "null");

@@ -446,6 +446,20 @@ struct RuntimeState {
   // Bytes charged to the device budget per live hipdnn_ep_state_device_alloc
   // allocation that is not an arena block; null until the first one.
   void *device_charges;
+
+  // Per-session scratch for wrap_linear_attention mixed-type paths that widen
+  // the per-token tensors to the state type (prefill). The widened copies cover
+  // one block of tokens at a time, so the size is bounded whatever the prompt
+  // length. Grow-on-demand, never shrinks, freed in cleanup; one stream
+  // serialises every user.
+  void *la_mixed_scratch;
+  size_t la_mixed_scratch_size;
+
+  // Per-session scratch holding the materialized gate prologue (decay, beta)
+  // for wrap_linear_attention gate-prologue paths that cannot apply it on the
+  // fly. Same growth and lifetime policy as la_mixed_scratch.
+  void *la_gate_scratch;
+  size_t la_gate_scratch_size;
 };
 
 // Every session-owned device transient (pools, workspace, op scratch) must be

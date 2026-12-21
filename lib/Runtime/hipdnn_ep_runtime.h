@@ -2439,8 +2439,17 @@ int wrap_varlen_causal_conv_with_state(
 // (Hq < Hkv, Hkv % Hq == 0).  The output tensor's last dim is max(Hq, Hkv)*d_v,
 // packed in Q-head order for standard GQA and KV-head order for inverse GQA.
 // Optional pointer args: pass nullptr if the corresponding input is absent.
-// Last arg `type` is HIPDNN_EP_DATATYPE_FLOAT (0), HIPDNN_EP_DATATYPE_HALF (1),
-// or HIPDNN_EP_DATATYPE_BFLOAT16 (2).
+// io_type types query/key/value/beta/output and state_type types
+// past_state/decay/present_state; each is HIPDNN_EP_DATATYPE_FLOAT (0),
+// HIPDNN_EP_DATATYPE_HALF (1) or HIPDNN_EP_DATATYPE_BFLOAT16 (2). They are
+// equal for an ordinary op; a mixed pair is an fp32 recurrence fed by
+// fp16/bf16 activations.
+// Optional gate prologue, applied on the fly: when decay_bias/decay_scale
+// ([Hkv] fp32) are non-null, decay is the raw per-head projection
+// [B, seq_len, Hkv] typed io_type and the log-decay is
+// decay_scale[h] * softplus(decay + decay_bias[h]) (state_type must be fp32);
+// beta_sigmoid != 0 reads beta as sigmoid(beta) rounded to io_type. Pass
+// nullptr / 0 when there is no gate prologue.
 //
 // decay_per_key_dim / beta_per_head describe the layout of the optional
 // decay / beta tensors so the runtime can pick the correct stride. Values
@@ -2464,7 +2473,9 @@ int wrap_linear_attention(
     int64_t Hq, int64_t Hkv, int64_t Nk, int64_t decay_per_key_dim,
     int64_t beta_per_head, float scale, int64_t chunk_size,
     int64_t update_rule, // 0=linear, 1=gated, 2=delta, 3=gated_delta
-    int64_t B, int64_t seq_len, int64_t dk, int64_t dv, int64_t type);
+    int64_t B, int64_t seq_len, int64_t dk, int64_t dv, int64_t io_type,
+    int64_t state_type, const float *decay_bias, const float *decay_scale,
+    int64_t beta_sigmoid);
 
 // scale == 0 means 1 / sqrt(head_size_qk). qkv, decay, beta and output are
 // packed over total_tokens. With cumulative_sequence_length, request b owns

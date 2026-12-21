@@ -4663,20 +4663,34 @@ void GemmOp::getEffects(
 //===----------------------------------------------------------------------===//
 
 MutableOperandRange LinearAttentionOp::getDpsInitsMutable() {
-  // Operand segments:
-  //   ctx(1), query(1), key(1), value(1),
-  //   past_state(0|1), decay(0|1), beta(0|1),
-  //   output(1), present_state(1)
-  unsigned numInputs = 4; // ctx, query, key, value
-  if (getPastState())
-    ++numInputs;
-  if (getDecay())
-    ++numInputs;
-  if (getBeta())
-    ++numInputs;
+  return MutableOperandRange(
+      *this, /*start=*/getOutputMutable().getOperandNumber(), /*length=*/2);
+}
 
-  // DPS inits: output, present_state (always 2)
-  return MutableOperandRange(*this, /*start=*/numInputs, /*length=*/2);
+LogicalResult LinearAttentionOp::verify() {
+  Value bias = getDecayBias();
+  Value scale = getDecayScale();
+  if (!bias && !scale)
+    return success();
+  if (!bias || !scale || !getDecay())
+    return emitOpError("decay_bias and decay_scale require each other and "
+                       "decay");
+  auto shaped = [](Value v) { return cast<ShapedType>(v.getType()); };
+  int64_t heads = static_cast<int64_t>(getKvNumHeads());
+  for (Value v : {bias, scale})
+    if (shaped(v).getRank() != 1 || shaped(v).getDimSize(0) != heads ||
+        !shaped(v).getElementType().isF32())
+      return emitOpError("decay_bias and decay_scale must be [kv_num_heads] "
+                         "f32");
+  ShapedType decay = shaped(getDecay());
+  int64_t last = decay.getRank() ? decay.getDimSize(decay.getRank() - 1) : 0;
+  if (last != heads)
+    return emitOpError("a gated decay must be per head [B, T, kv_num_heads]");
+  if (decay.getElementType() != shaped(getQuery()).getElementType())
+    return emitOpError("a gated decay has the query element type");
+  if (!shaped(getPresentState()).getElementType().isF32())
+    return emitOpError("a gated decay requires an f32 state");
+  return success();
 }
 
 void LinearAttentionOp::getEffects(
