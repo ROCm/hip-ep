@@ -22,15 +22,16 @@ env:
   # Space-separated microsoft/onnxruntime-genai PR numbers fetched from
   # pull/<n>.diff and applied on top of v<OGA_VERSION>. Part of the OGA cache
   # key. Remove a PR once it lands in the pinned OGA release.
-  OGA_PR_PATCHES: "3031 3032 3098"
+  OGA_PR_PATCHES: "3109 3032 3098 3118"
   # The GPU archs the artifact targets. CI runners have no GPU, so they are passed
   # explicitly (build.py auto-detects from /sys on a real GPU host).
-  HIP_ARCHITECTURES: "gfx11-generic;gfx12-generic"
+  HIP_ARCHITECTURES: "gfx11-generic;gfx11-7-generic;gfx12-generic"
   SCCACHE_CACHE_SIZE: "1G"
 
 jobs:
   build-linux-rmt:
-    runs-on: ubuntu-latest
+    # Pinned to 24.04 (hip-ep#2164), see linux-build.yml.
+    runs-on: ubuntu-24.04
     # Optional on pull requests and pushes. In a merge group a failure fails
     # the job, so linux_rmt_gate in linux-build.yml can fail the group.
     continue-on-error: ${{ github.event_name != 'merge_group' }}
@@ -78,9 +79,9 @@ jobs:
         uses: actions/cache/restore@9255dc7a253b0ccc959486e2bca901246202afeb # v5.0.1
         with:
           path: ${{ runner.workspace }}/sccache-dir
-          key: sccache-linux-rmt-v2-${{ env.SCCACHE_KEY_DATE }}
+          key: sccache-linux-rmt-ubuntu-24.04-v2-${{ env.SCCACHE_KEY_DATE }}
           restore-keys: |
-            sccache-linux-rmt-v2-
+            sccache-linux-rmt-ubuntu-24.04-v2-
 
       - name: Setup sccache
         uses: mozilla-actions/sccache-action@v0.0.9
@@ -147,7 +148,7 @@ jobs:
         uses: actions/cache/restore@9255dc7a253b0ccc959486e2bca901246202afeb # v5.0.1
         with:
           path: ${{ runner.workspace }}/oga-artifacts
-          key: linux-oga-${{ env.OGA_VERSION }}-engbench-pr${{ env.OGA_PR_PATCHES }}-ort${{ env.ONNXRUNTIME_VERSION }}-ortpr${{ env.ONNXRUNTIME_PR_PATCHES }}
+          key: linux-oga-${{ env.OGA_VERSION }}-engbench-pr${{ env.OGA_PR_PATCHES }}-ort${{ env.ONNXRUNTIME_VERSION }}-ortpr${{ env.ONNXRUNTIME_PR_PATCHES }}-ubuntu-24.04
 
       # Checkout + build are skipped on an OGA cache hit (step-level gate); the
       # install-copy below always runs so the
@@ -265,7 +266,7 @@ jobs:
         uses: actions/cache/save@9255dc7a253b0ccc959486e2bca901246202afeb
         with:
           path: ${{ runner.workspace }}/oga-artifacts
-          key: linux-oga-${{ env.OGA_VERSION }}-engbench-pr${{ env.OGA_PR_PATCHES }}-ort${{ env.ONNXRUNTIME_VERSION }}-ortpr${{ env.ONNXRUNTIME_PR_PATCHES }}
+          key: linux-oga-${{ env.OGA_VERSION }}-engbench-pr${{ env.OGA_PR_PATCHES }}-ort${{ env.ONNXRUNTIME_VERSION }}-ortpr${{ env.ONNXRUNTIME_PR_PATCHES }}-ubuntu-24.04
 
       - name: Install OGA artifacts into install/
         run: |
@@ -450,6 +451,11 @@ jobs:
           echo "=== Staged package size ==="
           du -sh staging/
 
+      # Fail when a staged ELF needs a glibc or libstdc++ newer than Ubuntu
+      # 24.04 provides (hip-ep#2164).
+      - name: Check Linux ABI floor
+        run: python3 scripts/check_linux_abi_floor.py staging/bin staging/lib
+
       - name: Upload Linux GPU test package
         uses: actions/upload-artifact@v4
         with:
@@ -463,4 +469,4 @@ jobs:
         uses: actions/cache/save@9255dc7a253b0ccc959486e2bca901246202afeb # v5.0.1
         with:
           path: ${{ runner.workspace }}/sccache-dir
-          key: sccache-linux-rmt-v2-${{ env.SCCACHE_KEY_DATE }}
+          key: sccache-linux-rmt-ubuntu-24.04-v2-${{ env.SCCACHE_KEY_DATE }}

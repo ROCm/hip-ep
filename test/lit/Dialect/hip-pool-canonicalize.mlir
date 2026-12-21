@@ -348,6 +348,29 @@ module {
     return %y : tensor<1x4x8x8xf32>
   }
 
+  // KEEP: the inner pool has quantized I/O and requantizes its result, so the
+  // outer pool does not read the maximum of the input codes.
+  // CHECK-LABEL: func.func @quantized_io_inner_kept
+  // CHECK: %[[P:.*]] = hip.pool
+  // CHECK-SAME: qdq_input_scale
+  // CHECK: hip.pool(%{{.*}}) ins(%[[P]] :
+  func.func @quantized_io_inner_kept(%ctx: !hip.context, %x: tensor<1x4x16x16xui8>)
+      -> tensor<1x4x4x4xui8> {
+    %i0 = tensor.empty() : tensor<1x4x8x8xui8>
+    %p = hip.pool(%ctx) ins(%x : tensor<1x4x16x16xui8>) outs(%i0 : tensor<1x4x8x8xui8>)
+        {pool_mode = 1 : i64, kernel_shape = [2, 2], strides = [2, 2], pads = [0, 0, 0, 0],
+         dilations = [1, 1], ceil_mode = 0 : i64, storage_order = 0 : i64,
+         qdq_input_scale = 5.000000e-02 : f32, qdq_input_zp = 128 : i64,
+         qdq_output_scale = 2.500000e-02 : f32, qdq_output_zp = 0 : i64}
+        : tensor<1x4x8x8xui8>
+    %i1 = tensor.empty() : tensor<1x4x4x4xui8>
+    %y = hip.pool(%ctx) ins(%p : tensor<1x4x8x8xui8>) outs(%i1 : tensor<1x4x4x4xui8>)
+        {pool_mode = 1 : i64, kernel_shape = [2, 2], strides = [2, 2], pads = [0, 0, 0, 0],
+         dilations = [1, 1], ceil_mode = 0 : i64, storage_order = 0 : i64}
+        : tensor<1x4x4x4xui8>
+    return %y : tensor<1x4x4x4xui8>
+  }
+
   // KEEP: a 2x2 / 2 pool and a 1x2 / (1, 2) pool would merge into a 2x4
   // window, which is not square.
   // CHECK-LABEL: func.func @merged_window_not_square_kept

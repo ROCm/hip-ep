@@ -1,0 +1,158 @@
+// Copyright (C) 2026 Advanced Micro Devices, Inc. All rights reserved.
+// Licensed under the MIT License.
+
+func.decl pure @hip_matmul_f32_wide_decoder(%format: index) -> (i1)
+
+// Shared RDNA schedule. With no measured preference, row and matrix kernels
+// remain selectable from the shape and optional chip information.
+
+func.def public pure inline @hip_matmul_f16_prefill_min_rows() -> (index) {
+  %rows = index.constant 16 : index
+  func.return %rows : index
+}
+
+func.decl pure @hip_target_active_cus_or(%fallback: index) -> (index)
+func.decl pure @hip_grid_workitem_limits() -> (index, index, index, index)
+
+func.decl pure @hip_iq_row_groups(%n: index, %paired: i1) -> (index)
+
+// An ordinary row has enough column work when it exceeds four groups per CU.
+func.def public pure inline @hip_native_row_has_large_grid(%n: index) -> (i1) {
+  %zero = index.constant 0 : index
+  %one = index.constant 1 : index
+  %four = index.constant 4 : index
+  %no = scalar.constant false : i1
+  %groups = func.call pure @hip_iq_row_groups(%n, %no) : (index, i1) -> (index)
+  %cus = func.call pure @hip_target_active_cus_or(%zero) : (index) -> (index)
+  %last_group = index.sub %groups, %one : index
+  %last_cu = index.div %last_group, %four : index
+  %large_grid = index.cmp uge, %last_cu, %cus : index
+  func.return %large_grid : i1
+}
+
+// Each native row tile reuses a decoded block for two, four or eight rows.
+// On a narrow projection a single partially filled tile exposes few groups.
+// Schedule those rows independently when the column grid has at most four
+// workgroups per active CU. Full tiles still share weights.
+func.def public pure inline @hip_native_row_tile_counts(%rows: index, %n: index,
+    %eligible: i1) -> (index, index, index, index) {
+  %zero = index.constant 0 : index
+  %two = index.constant 2 : index
+  %four = index.constant 4 : index
+  %eight = index.constant 8 : index
+  %pair = index.cmp ule, %rows, %two : index
+  %above_four = index.cmp ugt, %rows, %four : index
+  %fits_eight = index.cmp ule, %rows, %eight : index
+  %use_eight = scalar.andi %above_four, %fits_eight : i1
+  %large_tile = scf.select %use_eight, %eight, %four : index
+  %tile = scf.select %pair, %two, %large_tile : index
+  %complete_batch = index.cmp uge, %rows, %tile : index
+  %large_grid = func.call pure @hip_native_row_has_large_grid(%n) : (index) -> (i1)
+  %tile_has_work = scalar.ori %complete_batch, %large_grid : i1
+  %several_rows = index.cmp uge, %rows, %two : index
+  %supported = scalar.andi %several_rows, %eligible : i1
+  %tiled = scalar.andi %supported, %tile_has_work : i1
+  %single = scf.select %tiled, %zero, %rows : index
+  %active = scf.select %tiled, %rows, %zero : index
+  %rows2 = scf.select %pair, %active, %zero : index
+  %remaining = scf.select %pair, %zero, %active : index
+  %rows4 = scf.select %use_eight, %zero, %remaining : index
+  %rows8 = scf.select %use_eight, %active, %zero : index
+  func.return %single, %rows2, %rows4, %rows8 : index, index, index, index
+}
+
+func.decl pure @hip_square_grid(%m: index, %n: index, %tile: index) -> (index, index, index)
+
+func.def public pure inline @hip_packed_grid_fits(%x: index, %y: index, %threads: index) -> (i1) {
+  %max_x, %max_y, %max_z, %max_flat = func.call pure @hip_grid_workitem_limits() : () -> (index, index, index, index)
+  %max_groups_x = index.div %max_x, %threads : index
+  %x_fits = index.cmp ule, %x, %max_groups_x : index
+  %one = index.constant 1 : index
+  %divisor = index.max %x, %one : index
+  %max_groups = index.div %max_flat, %threads : index
+  %flat_y = index.div %max_groups, %divisor : index
+  %bound_y = index.min %flat_y, %max_y : index
+  %y_fits = index.cmp ule, %y, %bound_y : index
+  %fits = scalar.andi %x_fits, %y_fits : i1
+  func.return %fits : i1
+}
+
+func.def pure inline @hip_square_grid_fits(%m: index, %n: index, %tile: index) -> (i1) {
+  %x, %y, %threads = func.call pure @hip_square_grid(%m, %n, %tile) : (index, index, index) -> (index, index, index)
+  %fits = func.call pure @hip_packed_grid_fits(%x, %y, %threads) : (index, index, index) -> (i1)
+  func.return %fits : i1
+}
+
+// Compare complete 64x64 tiles against a threshold without multiplying
+// runtime row and column counts. Partial tiles still launch and guard stores.
+func.def pure inline @hip_enough_square_tiles(%m: index, %n: index, %minimum: index) -> (i1) {
+  %extent = index.constant 64 : index
+  %one = index.constant 1 : index
+  %zero = index.constant 0 : index
+  %rows = index.div %m, %extent : index
+  %cols = index.div %n, %extent : index
+  %divisor = index.max %cols, %one : index
+  %last = index.sub %minimum, %one : index
+  %last_row = index.div %last, %divisor : index
+  %enough_rows = index.cmp ugt, %rows, %last_row : index
+  %has_columns = index.cmp ugt, %cols, %zero : index
+  %enough = scalar.andi %has_columns, %enough_rows : i1
+  func.return %enough : i1
+}
+
+func.def public pure inline @hip_matmul_use_large_square(%m: index, %n: index) -> (i1) {
+  %small = index.constant 32 : index
+  %large = index.constant 64 : index
+  %minimum = func.call pure @hip_target_active_cus_or(%large) : (index) -> (index)
+  %stock = func.call pure @hip_enough_square_tiles(%m, %n, %large) : (index, index, index) -> (i1)
+  // Both this comparison and the profile are constants after AOT linking.
+  // Test the one alternative a profile can introduce, with a constant tile.
+  %earlier = index.cmp ult, %minimum, %large : index
+  %alternate = scf.select %earlier, %large, %small : index
+  %fits = func.call pure @hip_square_grid_fits(%m, %n, %alternate) : (index, index, index) -> (i1)
+  %preferred = func.call pure @hip_enough_square_tiles(%m, %n, %minimum) : (index, index, index) -> (i1)
+  %chosen = scf.select %fits, %preferred, %stock : i1
+  func.return %chosen : i1
+}
+
+func.decl pure @hip_prefer_wide_iq(%format: index, %n: index, %k: index) -> (i1)
+// F32 output keeps the explicit F16 operand policy. Projections of the
+// decoders the target selects reuse operands across N128 x M128 tiles with K64
+// staging. The command program requires at least 512 live rows before this
+// selection.
+func.def public pure inline @hip_matmul_f32_wide_schedule(%format: index, %n: index, %k: index) -> (i1, index) {
+  %iq_selected = func.call pure @hip_prefer_wide_iq(%format, %n, %k) : (index, index, index) -> (i1)
+  %min_columns = index.constant 1024 : index
+  %min_reduction = index.constant 512 : index
+  %wide_decoder = func.call pure @hip_matmul_f32_wide_decoder(%format) : (index) -> (i1)
+  %wide_columns = index.cmp uge, %n, %min_columns : index
+  %wide_reduction = index.cmp uge, %k, %min_reduction : index
+  %wide_shape = scalar.andi %wide_columns, %wide_reduction : i1
+  %block_selected = scalar.andi %wide_decoder, %wide_shape : i1
+  %selected = scalar.ori %iq_selected, %block_selected : i1
+  %tile_m = index.constant 128 : index
+  func.return %selected, %tile_m : i1, index
+}
+
+// Rows the short-square WMMA tile (16x16, four waves splitting K, operands
+// decoded straight into WMMA registers) serves when the target prefers it for
+// the projection (hip_matmul_f32_short_square): one 16-row tile, from 8 rows.
+func.def public pure inline @hip_use_short_square(%eligible: i1, %rows: index) -> (i1) {
+  %lower = index.constant 8 : index
+  %upper = index.constant 16 : index
+  %enough = index.cmp uge, %rows, %lower : index
+  %one_tile = index.cmp ule, %rows, %upper : index
+  %use_tile = scalar.andi %enough, %one_tile : i1
+  %use_short = scalar.andi %eligible, %use_tile : i1
+  func.return %use_short : i1
+}
+
+// Whether the 128x128 WMMA tile stages a tile whose columns all exist without
+// per-column checks. The staged values and the K order are the same either
+// way; only the code differs. Off by default: a target enables it once its
+// timing shows the unchecked staging is not slower.
+template.decl @hip.packed.wide.complete_weight_tiles() -> (i1)
+template.def<@hip.packed.wide.complete_weight_tiles> priority(1) @hip_default_wide_complete_weight_tiles() -> (i1) {
+  %no = scalar.constant false : i1
+  template.return %no : i1
+}

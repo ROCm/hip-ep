@@ -5,6 +5,7 @@
 // RUN: hip-mlir-opt %t/single.mlir --hip-add-context-arg --convert-ggml-to-hip | FileCheck %s --check-prefix=LOWERED
 // RUN: hip-mlir-opt %t/shared.mlir --hip-add-context-arg --convert-ggml-to-hip --cse | FileCheck %s --check-prefix=SHARED
 // RUN: hip-mlir-opt %t/yarn.mlir --hip-add-context-arg --convert-ggml-to-hip | FileCheck %s --check-prefix=YARN
+// RUN: hip-mlir-opt %t/imrope.mlir --hip-add-context-arg --convert-ggml-to-hip | FileCheck %s --check-prefix=IMROPE
 
 // A rotation's angles are computed in the step from its positions, as
 // llama.cpp's GPU RoPE computes them: the position times powf(theta_scale,
@@ -96,6 +97,34 @@ module {
       frequency_scale = 0.25 : f32, mode = #ggml.rope_mode<neox>,
       original_context = 8 : i64
     }> : (tensor<1x2x1x8xf32>, tensor<1x1x1x2xi32>)
+      -> tensor<1x2x1x8xf32>
+    return %result : tensor<1x2x1x8xf32>
+  }
+}
+
+// Multi-section RoPE (IMROPE, Qwen3.5's): four position rows, one a section;
+// each rotary pair turns by its section's position, the sections
+// interleaved - pairs 0, 3 by time (t), 1 by height (h), 2 by width (w) -
+// and the halves rotated as NEOX's.
+// IMROPE-LABEL: func.func @imrope
+// IMROPE: hip.constant {value = dense<{{\[\[\[}}1.000000e+00, 0.000000e+00, 0.000000e+00, 1.000000e+00]]]> : tensor<1x1x4xf32>}
+// IMROPE: hip.constant {value = dense<{{\[\[\[}}0.000000e+00, 1.000000e+00, 0.000000e+00, 0.000000e+00]]]> : tensor<1x1x4xf32>}
+// IMROPE: hip.constant {value = dense<{{\[\[\[}}0.000000e+00, 0.000000e+00, 1.000000e+00, 0.000000e+00]]]> : tensor<1x1x4xf32>}
+// IMROPE: hip.rope
+// IMROPE-SAME: interleaved = 0 : i64
+// IMROPE-NOT: ggml.rope
+
+//--- imrope.mlir
+module {
+  func.func @imrope(%input: tensor<1x2x1x8xf32>,
+                    %positions: tensor<1x1x1x8xi32>) -> tensor<1x2x1x8xf32> {
+    %result = "ggml.rope"(%input, %positions) <{
+      attention_factor = 1.0 : f32, beta_fast = 32.0 : f32,
+      beta_slow = 1.0 : f32, dimensions = 8 : i64,
+      extension_factor = 0.0 : f32, frequency_base = 10000.0 : f32,
+      frequency_scale = 1.0 : f32, mode = #ggml.rope_mode<imrope>,
+      original_context = 8 : i64, sections = [2, 1, 1, 0]
+    }> : (tensor<1x2x1x8xf32>, tensor<1x1x1x8xi32>)
       -> tensor<1x2x1x8xf32>
     return %result : tensor<1x2x1x8xf32>
   }

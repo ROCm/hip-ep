@@ -116,6 +116,11 @@ Automated review output is advisory. Two kinds are in scope:
 
 Every pull request that is ready for review gets a first-round review from GitHub Copilot code review, using the repository's [Copilot instructions](.github/copilot-instructions.md), which are the only copy of the PR review checklist. A workflow also posts one comment of merge-state facts.
 
+Copilot reviews a pull request once, when it is opened as ready for review or marked ready. New pushes, including rebases and merges of `main`, do not trigger another review. When you want Copilot to look at the updated diff, re-request a review from Copilot in the pull request's **Reviewers** list. Re-request after a substantive change, not after a rebase or a `main` merge that does not change the PR's own diff.
+
+For stacked pull requests, keep the PRs above the one under review as drafts. Drafts are not reviewed, so a rebase of the stack does not produce a review per PR. Mark each PR ready when it is next to be reviewed.
+
+
 - Copilot's comments are a first pass for the author and human reviewers. Copilot may comment, but it must not approve. Only a human reviewer approves a pull request. Copilot's comments are not a change request or a required check, and they cannot merge or block a PR.
 - Copilot can be wrong. Verify each comment against the code before acting on it.
 - Merge-state facts (behind-main, merge conflicts, CI on the PR head) are computed by a script, not by a model.
