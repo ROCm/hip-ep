@@ -163,21 +163,6 @@ std::string compilerIdentity(const std::string &device) {
          ":" + device;
 }
 
-/// The document at `path`; null when there is none or it is no JSON.
-llvm::json::Value readJson(const fs::path &path) {
-  std::ifstream in(path);
-  if (!in)
-    return nullptr;
-  std::string text((std::istreambuf_iterator<char>(in)),
-                   std::istreambuf_iterator<char>());
-  llvm::Expected<llvm::json::Value> document = llvm::json::parse(text);
-  if (!document) {
-    llvm::consumeError(document.takeError());
-    return nullptr;
-  }
-  return std::move(*document);
-}
-
 /// The builds of the library whose code a board's directory keeps: this one
 /// and the ones used last before it (another llama.cpp build of the machine
 /// may still run).
@@ -292,6 +277,9 @@ struct Compiled {
   std::vector<int> donatedFrom;
   /// Which descriptions it runs.
   std::shared_ptr<const capture::SplitShapes> shapes;
+  /// The symbols it was compiled with (SymbolSpec JSON on one line), "" for
+  /// none.
+  std::string symbols;
   /// One run at a time: an artifact's state is its own.
   mutable std::mutex runMutex;
   /// Where an output is written first when ggml put it over one of the
@@ -600,18 +588,7 @@ Engine::dynamicCodeOf(const std::string &name) {
   }
   std::vector<DynamicCode::Variant> variants;
   for (auto it = generations.rbegin(); it != generations.rend(); ++it) {
-    const llvm::json::Value symbols = readJson(it->second / "symbols.json");
-    const std::string symbolsKey =
-        symbols.getAsObject() != nullptr ? printJson(symbols) : "";
     std::error_code ignored;
-    if (std::any_of(variants.begin(), variants.end(),
-                    [&](const DynamicCode::Variant &v) {
-                      return v.symbols == symbolsKey;
-                    })) {
-      // Covered by a later generation of these symbols.
-      fs::remove_all(it->second, ignored);
-      continue;
-    }
     std::string error;
     std::shared_ptr<Compiled> code = load(it->second.string(), error);
     if (!code) {
@@ -623,7 +600,17 @@ Engine::dynamicCodeOf(const std::string &name) {
       fs::remove_all(it->second, ignored);
       continue;
     }
-    variants.push_back({code, symbolsKey, it->second.filename().string()});
+    if (std::any_of(variants.begin(), variants.end(),
+                    [&](const DynamicCode::Variant &v) {
+                      return v.symbols == code->symbols;
+                    })) {
+      // Covered by a later generation of these symbols (one a process could
+      // not remove when it replaced it): unloaded before its files go.
+      code = nullptr;
+      fs::remove_all(it->second, ignored);
+      continue;
+    }
+    variants.push_back({code, code->symbols, it->second.filename().string()});
   }
   // The static-shape codes splits of it were compiled to, at sizes no code
   // of its fitted (an encoder's other image sizes): the latest few loaded
@@ -1177,10 +1164,23 @@ std::shared_ptr<Compiled> Engine::load(const std::string &directory,
     return nullptr;
   }
   const llvm::json::Object *metadata = metadataDocument->getAsObject();
-  const llvm::json::Value bindingsDocument = readJson(dir / "bindings.json");
-  const llvm::json::Object *bindings = bindingsDocument.getAsObject();
+  // What running it takes of the split, which the code carries
+  // (SplitCompiler.h).
+  const auto *infoText = static_cast<const char *>(
+      code->jit->lookup_raw(capture::kSplitInfoSymbol));
+  llvm::Expected<llvm::json::Value> infoDocument =
+      infoText ? llvm::json::parse(infoText)
+               : llvm::Expected<llvm::json::Value>(nullptr);
+  if (!infoDocument) {
+    error = "the code's split information: " +
+            llvm::toString(infoDocument.takeError());
+    return nullptr;
+  }
+  const llvm::json::Object *info = infoDocument->getAsObject();
+  const llvm::json::Object *bindings =
+      info != nullptr ? info->getObject("bindings") : nullptr;
   if (metadata == nullptr || bindings == nullptr) {
-    error = "no metadata or no bindings.json";
+    error = "the code carries no metadata or no split information";
     return nullptr;
   }
   const llvm::json::Array empty;
@@ -1222,15 +1222,17 @@ std::shared_ptr<Compiled> Engine::load(const std::string &directory,
       code->donatedFrom[output] =
           static_cast<int>((*pair)[1].getAsInteger().value_or(-1));
   }
-  if (fs::exists(dir / "shapes.json")) {
-    const llvm::json::Value shapes = readJson(dir / "shapes.json");
+  if (const llvm::json::Value *shapes = info->get("shapes")) {
     try {
-      code->shapes = std::make_shared<capture::SplitShapes>(shapes);
+      code->shapes = std::make_shared<capture::SplitShapes>(*shapes);
     } catch (const std::exception &e) {
-      error = std::string("shapes.json: ") + e.what();
+      error = std::string("the code's shapes: ") + e.what();
       return nullptr;
     }
   }
+  if (const llvm::json::Value *symbols = info->get("symbols");
+      symbols != nullptr && symbols->getAsObject() != nullptr)
+    code->symbols = printJson(*symbols);
   return code;
 }
 
