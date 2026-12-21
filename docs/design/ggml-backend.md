@@ -370,7 +370,10 @@ projection's leading weights into the last-level cache on a side stream after
 each streaming op, as many as the latency-bound kernels before the projection
 should take to run (`hip.prefetch`; `HIPDNN_EP_PREFETCH_SCALE` scales the
 budgets, 0 turns them off); an attention in between passes the bytes its cache
-streams, and over 16 MB the prefetch is dropped.
+streams, and over 16 MB the prefetch is dropped. The default scale is 1 on
+Linux and 0 on Windows, where event recording and stream waits can cost more
+than prefetching saves. Set `HIPDNN_EP_PREFETCH_SCALE=1` before launching the
+process to enable prefetching on Windows.
 
 For a prompt, a `hip.kquant_swiglu_q8_1`'s gate and up projections are one MMQ
 pass where a tile divides their rows (`hip_kquant_mmq_glu_from_q8_1`, and for

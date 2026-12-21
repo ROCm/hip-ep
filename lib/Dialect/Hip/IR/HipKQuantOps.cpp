@@ -15,9 +15,10 @@
 #include "mlir/IR/TypeUtilities.h"
 
 #include "llvm/ADT/STLExtras.h"
-#include "hip/row_program_abi.h"
 #include "llvm/ADT/Sequence.h"
 #include "llvm/Support/MathExtras.h"
+
+#include "hip/row_program_abi.h"
 
 #include <array>
 #include <cmath>
