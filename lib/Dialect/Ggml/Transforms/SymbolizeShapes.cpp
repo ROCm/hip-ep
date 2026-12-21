@@ -233,8 +233,7 @@ private:
   /// `unmatchedExtents` receives dimensions drawn at their captured extents
   /// when the source's elements could not be totalled (e.g., a product of two
   /// unknowns): sizes of their own, not numbers.
-  std::optional<Shape> relayout(const Shape &source,
-                                ArrayRef<int64_t> observed,
+  std::optional<Shape> relayout(const Shape &source, ArrayRef<int64_t> observed,
                                 SmallVectorImpl<unsigned> &unmatchedExtents);
 
   /// The same for a graph of declared products (an image's), where a
