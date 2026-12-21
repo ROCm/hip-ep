@@ -516,7 +516,7 @@ std::unique_ptr<SplitCapture> captureSplit(const SplitNodes &split,
 }
 
 void compileSplit(const SplitCapture &captured,
-                  const std::string &directoryName) {
+                  const std::string &directoryName, bool dump) {
   const fs::path directory(directoryName);
   fs::create_directories(directory);
 
@@ -555,7 +555,7 @@ void compileSplit(const SplitCapture &captured,
     module->print(stream);
   }
   const fs::path source = directory / "model.ggml.mlir";
-  if (!writeText(source, text))
+  if (dump && !writeText(source, text))
     throw std::runtime_error("cannot write " + source.string());
 
   // hip-ep's compiler, in this process: LLVM bitcode, its constants in
@@ -582,8 +582,15 @@ void compileSplit(const SplitCapture &captured,
   write(directory / "bindings.json", bindings(captured.graph, *module),
         /*pretty=*/true);
   write(directory / "shapes.json", shapes(*module, captured.description));
-  write(directory / "split.json", toJson(captured.description));
   write(directory / "symbols.json", toJson(captured.symbols), /*pretty=*/true);
+  if (dump) {
+    write(directory / "split.json", toJson(captured.description));
+  } else {
+    // The compiler writes the constants' manifest beside constants.bin; the
+    // code reads constants.bin alone.
+    std::error_code ignored;
+    fs::remove(directory / "model.constants.json", ignored);
+  }
 }
 
 } // namespace hip::ggml::capture

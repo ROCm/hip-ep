@@ -75,6 +75,12 @@ bool logging() {
   return log;
 }
 
+/// Whether each compile also keeps what only a person reads (SplitCompiler.h).
+bool dumping() {
+  static const bool dump = environment("HIPEP_BACKEND_DUMP", "0") != "0";
+  return dump;
+}
+
 /// This library's file.
 const std::string &libraryPath() {
   static const std::string path = [] {
@@ -1045,7 +1051,7 @@ std::shared_ptr<Compiled> Engine::build(const Job &job,
   try {
     {
       CurrentDevice current(device_);
-      capture::compileSplit(captured, work.string());
+      capture::compileSplit(captured, work.string(), dumping());
     }
     std::ofstream stamp(work / "compiler.txt");
     stamp << compilerIdentity_ << "\n";
