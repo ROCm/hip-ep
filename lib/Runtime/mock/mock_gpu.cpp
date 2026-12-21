@@ -2688,8 +2688,9 @@ int wrap_mrotary_embedding(RuntimeState *state, void *input, void *position_ids,
 
 int wrap_rms_norm(RuntimeState *state, void *input, void *scale, void *output,
                   int64_t input_num_elements, int64_t scale_num_elements,
-                  int64_t norm_num_elements, int64_t element_size_bytes,
-                  int64_t axis, float epsilon, int64_t stash_type) {
+                  int64_t norm_num_elements, int64_t input_dtype,
+                  int64_t scale_dtype, int64_t output_dtype, int64_t axis,
+                  float epsilon, int64_t stash_type) {
   if (!state) {
     fprintf(stderr, "Invalid state in wrap_rms_norm\n");
     return -1;
@@ -2697,29 +2698,34 @@ int wrap_rms_norm(RuntimeState *state, void *input, void *scale, void *output,
 
   MOCK_PRINT("[MOCK] wrap_rms_norm(input_num_elements=%lld, "
              "scale_num_elements=%lld, norm_num_elements=%lld, "
-             "element_size=%lld, axis=%lld, epsilon=%f, stash_type=%lld)\n",
+             "dtype in/scale/out=%lld/%lld/%lld, axis=%lld, epsilon=%f, "
+             "stash_type=%lld)\n",
              (long long)input_num_elements, (long long)scale_num_elements,
-             (long long)norm_num_elements, (long long)element_size_bytes,
-             (long long)axis, (double)epsilon, (long long)stash_type);
+             (long long)norm_num_elements, (long long)input_dtype,
+             (long long)scale_dtype, (long long)output_dtype, (long long)axis,
+             (double)epsilon, (long long)stash_type);
 
   return 0;
 }
 
 int wrap_gated_rms_norm(RuntimeState *state, void *input, void *scale,
                         void *gate, void *output, int64_t input_num_elements,
-                        int64_t norm_size, int64_t element_size_bytes,
-                        int64_t activation, float epsilon) {
+                        int64_t norm_size, int64_t input_dtype,
+                        int64_t scale_dtype, int64_t gate_dtype,
+                        int64_t output_dtype, int64_t activation,
+                        float epsilon) {
   if (!state) {
     fprintf(stderr, "Invalid state in wrap_gated_rms_norm\n");
     return -1;
   }
 
   MOCK_PRINT("[MOCK] wrap_gated_rms_norm(input_num_elements=%lld, "
-             "norm_size=%lld, element_size=%lld, activation=%lld, "
-             "epsilon=%f)\n",
+             "norm_size=%lld, dtype in/scale/gate/out=%lld/%lld/%lld/%lld, "
+             "activation=%lld, epsilon=%f)\n",
              (long long)input_num_elements, (long long)norm_size,
-             (long long)element_size_bytes, (long long)activation,
-             (double)epsilon);
+             (long long)input_dtype, (long long)scale_dtype,
+             (long long)gate_dtype, (long long)output_dtype,
+             (long long)activation, (double)epsilon);
 
   return 0;
 }
@@ -2920,7 +2926,8 @@ int wrap_skip_simplified_layer_norm_mixed(
     void *output, void *input_skip_bias_sum, int64_t input_num_elements,
     int64_t gamma_num_elements, int64_t input_element_size,
     int64_t skip_element_size, int64_t gamma_element_size,
-    int64_t output_element_size, int64_t sum_element_size, float epsilon) {
+    int64_t output_element_size, int64_t sum_element_size, float epsilon,
+    int32_t round_sum) {
   if (!state) {
     fprintf(stderr, "Invalid state in wrap_skip_simplified_layer_norm_mixed\n");
     return -1;
@@ -2929,12 +2936,12 @@ int wrap_skip_simplified_layer_norm_mixed(
   MOCK_PRINT("[MOCK] wrap_skip_simplified_layer_norm_mixed("
              "input_num_elements=%lld, gamma_num_elements=%lld, "
              "element_sizes=%lld/%lld/%lld/%lld/%lld, epsilon=%f, bias=%s, "
-             "input_skip_bias_sum=%s)\n",
+             "input_skip_bias_sum=%s, round_sum=%d)\n",
              (long long)input_num_elements, (long long)gamma_num_elements,
              (long long)input_element_size, (long long)skip_element_size,
              (long long)gamma_element_size, (long long)output_element_size,
              (long long)sum_element_size, (double)epsilon, bias ? "yes" : "no",
-             input_skip_bias_sum ? "yes" : "no");
+             input_skip_bias_sum ? "yes" : "no", (int)round_sum);
 
   return 0;
 }

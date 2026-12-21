@@ -1872,10 +1872,14 @@ int wrap_mrotary_embedding(RuntimeState *state, void *input, void *position_ids,
 // norm_num_elements is the reduction width the lowering derived from `axis`
 // (the product of the input dims from `axis` on). It is independent of
 // scale_num_elements, which may cover several rows for a grouped norm.
+// Each tensor has its own HIPDNN_EP_DATATYPE_* (FLOAT or HALF), e.g. an fp16
+// input normalized with an fp32 scale into an fp16 output. Equal dtypes run
+// the packed and narrow fast paths.
 int wrap_rms_norm(RuntimeState *state, void *input, void *scale, void *output,
                   int64_t input_num_elements, int64_t scale_num_elements,
-                  int64_t norm_num_elements, int64_t element_size_bytes,
-                  int64_t axis, float epsilon, int64_t stash_type);
+                  int64_t norm_num_elements, int64_t input_dtype,
+                  int64_t scale_dtype, int64_t output_dtype, int64_t axis,
+                  float epsilon, int64_t stash_type);
 
 // LayerNormalization operation wrapper (standard ONNX opset 17+)
 // bias, mean, inv_std may be nullptr when optional inputs/outputs are absent
@@ -1978,8 +1982,10 @@ int wrap_group_norm_qdq(RuntimeState *state, void *input, void *scale,
 // length. activation 0 is sigmoid, 1 is SiLU.
 int wrap_gated_rms_norm(RuntimeState *state, void *input, void *scale,
                         void *gate, void *output, int64_t input_num_elements,
-                        int64_t norm_size, int64_t element_size_bytes,
-                        int64_t activation, float epsilon);
+                        int64_t norm_size, int64_t input_dtype,
+                        int64_t scale_dtype, int64_t gate_dtype,
+                        int64_t output_dtype, int64_t activation,
+                        float epsilon);
 
 // com.microsoft EngramGate. key / query / output / normed are
 // (B, S, hc, hidden), value is (B, S, hidden), scales are (hc, hidden).
@@ -2063,15 +2069,17 @@ int wrap_skip_simplified_layer_norm(
     int64_t gamma_num_elements, int64_t element_size_bytes, float epsilon,
     void *a_quant, void *a_scale, int64_t quant_block_size);
 
-// Same op with an element size per tensor (bias shares skip's); emitted only
-// when they differ, e.g. an fp32 residual with fp16 skip/gamma/output. A
-// sum_element_size is ignored when input_skip_bias_sum is nullptr.
+// Same op with an element size per tensor (bias shares skip's); emitted when
+// they differ, e.g. an fp32 residual with fp16 skip/gamma/output, or when
+// round_sum is set. A sum_element_size is ignored when input_skip_bias_sum is
+// nullptr. round_sum rounds the sum to its storage type before normalizing.
 int wrap_skip_simplified_layer_norm_mixed(
     RuntimeState *state, void *input, void *skip, void *gamma, void *bias,
     void *output, void *input_skip_bias_sum, int64_t input_num_elements,
     int64_t gamma_num_elements, int64_t input_element_size,
     int64_t skip_element_size, int64_t gamma_element_size,
-    int64_t output_element_size, int64_t sum_element_size, float epsilon);
+    int64_t output_element_size, int64_t sum_element_size, float epsilon,
+    int32_t round_sum);
 
 // MatMulNBits operation wrapper (quantized N-bit matrix multiplication)
 // Dequantizes packed int4 weights and computes Y = A @ dequant(B)^T + bias
