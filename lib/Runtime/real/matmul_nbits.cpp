@@ -51,8 +51,8 @@
 
 namespace {
 
-// An optional entry has a slower fallback, so a budget refusal neither
-// reclaims QMoE expert slots nor reports.
+// An optional entry has a slower fallback, so a refusal neither reclaims QMoE
+// expert slots nor reports.
 void *alloc_cache_entry(RuntimeState *state, size_t bytes, const char *what,
                         bool optional = false) {
   if (optional ? hipdnn_ep_residency_budget_reserve(bytes) != 0
@@ -61,9 +61,12 @@ void *alloc_cache_entry(RuntimeState *state, size_t bytes, const char *what,
   }
   void *dst = nullptr;
   if (hipMalloc(&dst, bytes) != hipSuccess) {
+    (void)hipGetLastError();
     hipdnn_ep_state_release_device_bytes(bytes);
-    fprintf(stderr, "matmul_nbits: hipMalloc(%zu) for %s failed\n", bytes,
-            what);
+    if (!optional) {
+      fprintf(stderr, "matmul_nbits: hipMalloc(%zu) for %s failed\n", bytes,
+              what);
+    }
     return nullptr;
   }
   return dst;

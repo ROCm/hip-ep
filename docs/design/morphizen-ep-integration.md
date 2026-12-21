@@ -206,8 +206,8 @@ in MiB, `0` disables it; overrides `HIPDNN_EP_TRANSIENT_ARENA_MB`; see
 offload device memory and pinned host memory budgets in MiB; see
 [compilation-options.md](compilation-options.md)), and `residency_budget_mb`
 (process-wide device memory limit in MiB, `0` or unset only accounts; the
-first session's value holds for the process; the KV cache and other tensors
-that ORT allocates through the EP allocator are not counted).
+first value any session sets holds for the process; the KV cache and other
+tensors that ORT allocates through the EP allocator are not counted).
 
 `hipdnn_ep_runtime_begin_compute` is called by the EP at the top of every
 `Compute()` (before input marshaling) to invalidate per-`Compute()` runtime
