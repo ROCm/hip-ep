@@ -111,6 +111,35 @@ int main() {
   expect(!hasResidualClassInstance(8, false, false, 1008), "no fold-at-end");
   expect(!hasResidualClassInstance(8, true, true, 1008), "raw filter store");
   expect(!hasResidualClassInstance(16, true, false, 1008), "16 waves");
+  // The archs with instances (lib/Runtime/Kernels/CMakeLists.txt). Of the
+  // gfx11 ones gfx1151 has its own parameter set and gfx117x takes the
+  // gfx120x one (gfx12 WMMA format): Winograd on by default on both.
+  using mlir::hip::findConvLayoutParams;
+  using mlir::hip::winogradKernelSupportsArch;
+  for (const char *arch : {"gfx1151", "gfx1170", "gfx1171", "gfx1172",
+                           "gfx1200", "gfx1201", "gfx1250"})
+    expect(winogradKernelSupportsArch(arch),
+           std::string(arch) + " has the Winograd kernels");
+  for (const char *arch :
+       {"gfx1100", "gfx1101", "gfx1102", "gfx1103", "gfx1150", "gfx1152",
+        "gfx1153", "gfx1154", "gfx1173", "gfx11-generic", "gfx11-7-generic",
+        "gfx115x", "gfx117x", "gfx942", "gfx1030", "gfx11", ""})
+    expect(!winogradKernelSupportsArch(arch),
+           std::string("'") + arch + "' has no Winograd kernels");
+  for (const char *arch : {"gfx1170", "gfx1171", "gfx1172"}) {
+    const mlir::hip::ConvLayoutParams &params = findConvLayoutParams(arch);
+    expect(&params == &findConvLayoutParams("gfx1201") &&
+               params.winogradDefaultOn && params.layoutDefaultOn,
+           std::string(arch) + ": the gfx120x set, Winograd on by default");
+  }
+  for (const char *arch : {"gfx1150", "gfx1152", "gfx1153", "gfx1100"}) {
+    const mlir::hip::ConvLayoutParams &params = findConvLayoutParams(arch);
+    expect(params.key == "none" && !params.winogradDefaultOn &&
+               !params.layoutDefaultOn,
+           std::string(arch) + ": no parameter set, Winograd off by default");
+  }
+  expect(findConvLayoutParams("gfx1151").winogradDefaultOn,
+         "gfx1151: Winograd on by default");
   if (g_failures) {
     llvm::errs() << g_failures << " check(s) failed\n";
     return 1;

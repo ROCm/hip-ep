@@ -8,12 +8,13 @@ With `HIPDNN_EP_ROCMLIR=1`, eligible fp16 3x3 convolutions can run as one fused
 Winograd F(2x2, 3x3) kernel instead of a rocMLIR conv kernel. The kernel,
 `winograd_conv_f23_wmma` in `lib/Runtime/Kernels/hip/winograd/winograd_f23_wmma.h`
 (derived from AMD MIGraphX's Winograd kernel, MIT), is compiled ahead of time.
-It needs WMMA, so it exists for gfx1151 and the gfx12 family only. gfx1151 and
-the gfx120x family (gfx1200 and gfx1201) run Winograd by default, each with
-its own parameter set; the other gfx12 parts (gfx125x) only with
-`HIPDNN_EP_WINOGRAD=1`, and that path is untested. No CI slice ships gfx12:
-the gfx120x set was fitted on gfx1201 and validated by hand on gfx1200 and
-gfx1201. `HIPDNN_EP_WINOGRAD=0` turns it off.
+It needs WMMA, so it exists for gfx1151, gfx117x (gfx1170-gfx1172) and the
+gfx12 family only. gfx1151 and the gfx120x family (gfx1200 and gfx1201) run
+Winograd by default, each with its own parameter set; gfx117x, which has the
+gfx12 WMMA format, takes the gfx120x set (validation on gfx1170 pending). The
+other gfx12 parts (gfx125x) run it only with `HIPDNN_EP_WINOGRAD=1`, and that
+path is untested. No CI slice ships gfx12: the gfx120x set was fitted on gfx1201 and
+validated by hand on gfx1200 and gfx1201. `HIPDNN_EP_WINOGRAD=0` turns it off.
 
 ## Pipeline
 
@@ -93,11 +94,16 @@ gfx12 measurements show it winning.
 The grid is (K blocks, tile groups); tile groups past 65535 continue in z
 (`t_block = y + grid_y * z`), and the work groups the z rounding adds return.
 
-The kernel's gfx11 WMMA path (vec16 fragments, `v_permlanex16_b32`) is keyed on
-`HIP_WINOGRAD_DEVICE_GFX11`, set for the device pass of the gfx1151 build that
-the gfx1151 and gfx11-generic slices link; the gfx12 slices build the
-instances for their own arch with the gfx12 operand layout. Slices without
-Winograd code (`HIP_WINOGRAD_NO_INSTANCES`) do not compile the instances; the
+The kernel has two WMMA operand formats, selected by the WMMA generation of
+the device target and not by its gfx11/gfx12 name: the gfx11 format (vec16
+fragments, `v_permlanex16_b32`) on gfx1151, the gfx12 one on gfx1170-gfx1172
+(gfx11 parts with gfx12 WMMA) and gfx12. The build passes
+`HIP_WINOGRAD_DEVICE_GFX11` for the same choice, and the kernel header fails
+the build if the two disagree. The gfx1151 and gfx11-generic slices link the
+instances compiled for gfx1151 alone (a gfx11-generic compile spills; the
+other gfx115x parts have no instances). The gfx117x and gfx12 slices
+(including gfx11-7-generic and gfx12-generic) build the instances for their
+own arch. Slices without Winograd code (`HIP_WINOGRAD_NO_INSTANCES`) do not compile the instances; the
 entry point returns -2 there.
 
 The epilogue gets the fp32 accumulator: it adds the bias converted to fp32,
@@ -294,7 +300,7 @@ of `+inf` is `+inf` and ReLU of `-inf` is 0.
 
 | Variable | Effect |
 |---|---|
-| `HIPDNN_EP_WINOGRAD` | unset: on where the arch's parameter set says so (gfx1151, gfx1200, gfx1201); `0`: off; otherwise on wherever the kernels exist (the other gfx12 parts: opt-in) |
+| `HIPDNN_EP_WINOGRAD` | unset: on where the arch's parameter set says so (gfx1151, gfx1170-gfx1172, gfx1200, gfx1201); `0`: off; otherwise on wherever the kernels exist (the other gfx12 parts: opt-in) |
 | `HIPDNN_EP_ROCMLIR_CHANNELS_LAST` | the channels-last layout, which adds the channels-last forms, the view reads and the odd class of the Winograd kernel and its gate lists ([rocmlir-channels-last.md](rocmlir-channels-last.md)); `0` keeps the channels-first gate and the general instances |
 
 On an arch without a parameter set (gfx1200 today) Winograd is

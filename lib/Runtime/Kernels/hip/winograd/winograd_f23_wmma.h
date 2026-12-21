@@ -47,11 +47,29 @@
 #include "hip_custom_kernels.h"
 #include "winograd_conv.h"
 
-// Device pass of a gfx11 instance (HIP_WINOGRAD_DEVICE_GFX11): the gfx11 WMMA
-// operand layout (vec16 fragments, permlanex16). Otherwise gfx12's (also what
-// the host pass parses; it never runs the device functions).
-#if defined(__HIP_DEVICE_COMPILE__) && HIP_WINOGRAD_DEVICE_GFX11
-#define HIP_WINOGRAD_GFX11 1
+// The WMMA operand format of the device target, by the WMMA generation and
+// not by the gfx11/gfx12 name: gfx1170-gfx1172 (gfx11-7-generic) are gfx11
+// parts with the gfx12 WMMA format. HIP_WINOGRAD_GFX11 is 1 in the device pass
+// of a target with the gfx11 format: the gfx11 WMMA operand layout (vec16
+// fragments, permlanex16). Otherwise gfx12's (also what the host pass parses;
+// it never runs the device functions).
+#if defined(__HIP_DEVICE_COMPILE__)
+#if defined(__gfx1170__) || defined(__gfx1171__) || defined(__gfx1172__) ||    \
+    defined(__gfx11_7_generic__)
+#define HIP_WINOGRAD_WMMA_GFX11 0
+#elif defined(__GFX11__)
+#define HIP_WINOGRAD_WMMA_GFX11 1
+#else
+#define HIP_WINOGRAD_WMMA_GFX11 0
+#endif
+// The build selects the same format for the slice (HIP_WINOGRAD_DEVICE_GFX11,
+// lib/Runtime/Kernels/CMakeLists.txt); a mismatch is a build error, not a
+// wrong operand layout at run time.
+#if HIP_WINOGRAD_DEVICE_ENABLED &&                                             \
+    HIP_WINOGRAD_DEVICE_GFX11 != HIP_WINOGRAD_WMMA_GFX11
+#error "HIP_WINOGRAD_DEVICE_GFX11 does not match the WMMA format of the target"
+#endif
+#define HIP_WINOGRAD_GFX11 HIP_WINOGRAD_WMMA_GFX11
 #else
 #define HIP_WINOGRAD_GFX11 0
 #endif

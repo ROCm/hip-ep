@@ -362,10 +362,15 @@ void checkLookup() {
            std::string("'") + arch + "' takes the gfx120x set");
   expect(&findConvLayoutParams("gfx1200") == &findConvLayoutParams("gfx1201"),
          "gfx1200 and gfx1201 share one set");
-  // Other gfx12 parts are not in the family.
+  // gfx117x (gfx12 WMMA format) takes the gfx120x set by alias.
+  for (const char *arch : {"gfx1170", "gfx1171", "gfx1172", "gfx1170:xnack-"})
+    expect(&findConvLayoutParams(arch) == &findConvLayoutParams("gfx1201"),
+           std::string("'") + arch + "' takes the gfx120x set");
+  // Other gfx12 parts are not in the family, nor the other gfx11 parts.
   for (const char *arch :
-       {"gfx1150", "gfx1152", "gfx1100", "gfx1250", "gfx1251", "gfx125x",
-        "gfx12", "gfx11", "gfx115x", "none", "", "x"})
+       {"gfx1150", "gfx1152", "gfx1153", "gfx1100", "gfx1173", "gfx117x",
+        "gfx1250", "gfx1251", "gfx125x", "gfx12", "gfx11", "gfx115x", "none",
+        "", "x"})
     expect(&findConvLayoutParams(arch) == &convLayoutParamsNone(),
            std::string("no set for '") + arch + "'");
   const ConvLayoutParams &none = convLayoutParamsNone();
@@ -411,6 +416,8 @@ void checkLookup() {
   expect(keyOf("gfx1250") == "gfx12", "then the shorter family");
   expect(keyOf("gfx1151") == "gfx1151", "exact gfx1151");
   expect(keyOf("gfx1150:xnack-") == "gfx11", "gfx1150 -> gfx11");
+  expect(keyOf("gfx1170") == "gfx120x", "gfx1170: the alias before families");
+  expect(keyOf("gfx1173") == "gfx11", "gfx1173 has no alias");
   expect(keyOf("gfx1036") == "<null>", "no key");
   expect(keyOf("gfx120x") == "gfx120x", "a key names itself");
   expect(keyOf("") == "<null>" && keyOf("g") == "<null>", "short names");

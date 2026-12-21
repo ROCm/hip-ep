@@ -263,6 +263,16 @@ ConvLayoutParams buildNone() {
   return none;
 }
 
+// Archs that take the set of another key, tried after their full name.
+// gfx117x (gfx1170-gfx1172; not the other gfx11 parts) has the gfx12 WMMA
+// format, so it takes the gfx12 set; validation on gfx1170 is pending.
+struct SetAlias {
+  llvm::StringLiteral arch;
+  llvm::StringLiteral key;
+};
+constexpr SetAlias kSetAliases[] = {
+    {"gfx1170", "gfx120x"}, {"gfx1171", "gfx120x"}, {"gfx1172", "gfx120x"}};
+
 } // namespace
 
 llvm::ArrayRef<ConvLayoutParams> mlir::hip::convLayoutParamsTable() {
@@ -281,9 +291,13 @@ mlir::hip::findConvLayoutParams(llvm::StringRef arch,
   // The processor only: an arch string may carry target features
   // (gfx1151:xnack-).
   const llvm::StringRef name = arch.split(':').first.trim();
-  // gfx1151 -> gfx1151, gfx115x, gfx11.
-  llvm::SmallVector<std::string, 3> keys;
+  // gfx1151 -> gfx1151, gfx115x, gfx11; gfx1170 -> gfx1170, gfx120x (alias),
+  // gfx117x, gfx11.
+  llvm::SmallVector<std::string, 4> keys;
   keys.push_back(name.str());
+  for (const SetAlias &alias : kSetAliases)
+    if (name == alias.arch)
+      keys.push_back(alias.key.str());
   if (name.size() > 2) {
     keys.push_back(name.drop_back(1).str() + "x");
     keys.push_back(name.drop_back(2).str());

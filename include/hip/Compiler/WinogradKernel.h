@@ -24,8 +24,9 @@
 
 namespace mlir::hip {
 
-/// Whether hip.winograd_conv is used for `arch` (gfx1151 and the gfx12
-/// parts; on by default where the arch's parameter set says so).
+/// Whether hip.winograd_conv is used for `arch` (gfx1151, gfx1170-gfx1172
+/// and the gfx12 parts; on by default where the arch's parameter set says
+/// so: gfx1151, gfx117x, gfx1200 and gfx1201).
 bool winogradKernelSupportsArch(llvm::StringRef arch);
 
 /// A kernel configuration. The kernels have one output block and no channel
