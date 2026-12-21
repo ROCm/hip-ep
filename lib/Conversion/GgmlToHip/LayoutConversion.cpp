@@ -212,19 +212,38 @@ buildSafeReshapeShape(Operation *op, Value input, RankedTensorType inputType,
   SmallVector<int64_t> inputDynamic = getDynamicDimensions(inputType);
   SmallVector<int64_t> resultDynamic = getDynamicDimensions(resultType);
   Value resultDynamicExtent;
+  // Each varying extent of the result one of the input's, matched one to
+  // one (a [1, B, N, 1] table read as [1, 1, B, N]): the input's extents.
+  SmallVector<std::optional<int64_t>, 4> matched(kGgmlRank);
+  const auto matchVarying = [&]() {
+    if (inputDynamic.size() != resultDynamic.size() ||
+        *inputStaticProduct != *resultStaticProduct || *inputStaticProduct == 0)
+      return false;
+    SmallVector<bool, 4> used(inputDynamic.size(), false);
+    for (int64_t result : resultDynamic) {
+      bool found = false;
+      for (auto [index, source] : llvm::enumerate(inputDynamic)) {
+        if (used[index] ||
+            !haveEquivalentGgmlDimensionExtent(op->getOperand(0), source,
+                                               op->getResult(0), result))
+          continue;
+        used[index] = true;
+        matched[result] = source;
+        found = true;
+        break;
+      }
+      if (!found)
+        return false;
+    }
+    return true;
+  };
 
   if (inputDynamic.empty() && resultDynamic.empty()) {
     if (*inputStaticProduct != *resultStaticProduct) {
       return failure();
     }
-  } else if (inputDynamic.size() == 1 && resultDynamic.size() == 1 &&
-             *inputStaticProduct == *resultStaticProduct &&
-             *inputStaticProduct != 0 &&
-             haveEquivalentGgmlDimensionExtent(
-                 op->getOperand(0), inputDynamic.front(), op->getResult(0),
-                 resultDynamic.front())) {
-    resultDynamicExtent = tensor::DimOp::create(rewriter, op->getLoc(), input,
-                                                inputDynamic.front());
+  } else if (!resultDynamic.empty() && matchVarying()) {
+    // Read below, dimension by dimension.
   } else if (std::optional<int64_t> factor =
                  inputDynamic.size() == 1 && resultDynamic.size() == 1
                      ? dynamicExtentFactor(op, inputDynamic.front(),
@@ -248,7 +267,10 @@ buildSafeReshapeShape(Operation *op, Value input, RankedTensorType inputType,
   dimensions.reserve(kGgmlRank);
   for (int64_t i : llvm::seq<int64_t>(kGgmlRank)) {
     Value extent;
-    if (resultType.isDynamicDim(i)) {
+    if (matched[i]) {
+      extent =
+          tensor::DimOp::create(rewriter, op->getLoc(), input, *matched[i]);
+    } else if (resultType.isDynamicDim(i)) {
       extent = resultDynamicExtent;
     } else {
       extent = arith::ConstantIndexOp::create(rewriter, op->getLoc(),
@@ -294,7 +316,10 @@ static LogicalResult lowerDenseReshape(Operation *op, Value input,
     return rewriter.notifyMatchFailure(
         op, "input is not proven to have a dense logical layout");
   }
-  if (!hasDenseByteStrides(byteStrides, resultType)) {
+  // The byte strides prove a layout of one varying extent; a layout the
+  // result still states proves its own, whatever its varying extents.
+  if (!deriveConvertedContiguity(op->getResult(0)) &&
+      !hasDenseByteStrides(byteStrides, resultType)) {
     return rewriter.notifyMatchFailure(
         op, "GGML byte strides do not prove a dense result layout");
   }
