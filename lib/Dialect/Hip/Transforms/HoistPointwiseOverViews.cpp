@@ -117,6 +117,10 @@ Operation *hoist(RewriterBase &rewriter, Operation *op,
   if (isAnchorOp(anchor) && reliesOnSplitK(anchor) &&
       !isSplitKEpilogueOp(*op, DenseSet<Value>{data->get()}))
     return nullptr;
+  // Nor does a PRelu move into the epilogue of a convolution that keeps it
+  // outside.
+  if (isa<PReluOp>(op) && keepsPReluOutOfEpilogue(anchor))
+    return nullptr;
 
   // A set: after CSE, the op and a move can share one tensor.empty init.
   llvm::SmallSetVector<Value, 4> deadInits;

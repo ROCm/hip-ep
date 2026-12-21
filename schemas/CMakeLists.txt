@@ -32,6 +32,10 @@ set(FBS_SCHEMAS
     ${CMAKE_SOURCE_DIR}/lib/Runtime/Kernels/hip/autotune/matmul_nbits/matmul_nbits_autotune.fbs
     ${CMAKE_SOURCE_DIR}/tools/problem-cache/problem_cache.fbs
 )
+# The Loom packed-matmul image (lib/Loom/Runtime) only in Loom builds.
+if(HIP_EP_ENABLE_LOOM)
+    list(APPEND FBS_SCHEMAS ${CMAKE_SOURCE_DIR}/lib/Loom/Runtime/packed_matmul_image.fbs)
+endif()
 
 set(GENERATED_HEADERS "")
 foreach(schema ${FBS_SCHEMAS})

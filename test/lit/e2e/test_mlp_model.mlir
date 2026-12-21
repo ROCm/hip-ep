@@ -18,6 +18,7 @@
 // CHECK-SAME: hipdnn.output_count = 1
 // CHECK: llvm.func @wrap_hipblasLtMatmul
 // CHECK: llvm.func @inference_init
+// CHECK: llvm.call @hipdnn_ep_pool_init
 // CHECK: llvm.func @inference_compute
 // CHECK: llvm.func @inference_cleanup
 // CHECK: llvm.func @inference_get_metadata_json
@@ -53,7 +54,13 @@
 
 // Multi-intermediate production IR: transients are pooled and the graph output
 // is runtime-owned, with no per-buffer allocation/free or deallocation clone.
+// The module must carry @main_graph's pool summary: hip-pool-allocs records it
+// on the function and hip-collect-pool-metadata copies it to the module.
+// Without it, session start does not size pool 0.
+// POOLED: module attributes {{.*}}hipdnn.buffer_count = {{[1-9][0-9]*}} : i64
+// POOLED-SAME: hipdnn.pool_size = {{[1-9][0-9]*}} : i64
 // POOLED-LABEL: func.func @main_graph
+// POOLED-NOT: hipdnn.pool_size
 // POOLED-NOT: memref.alloc
 // POOLED-NOT: memref.dealloc
 // POOLED-NOT: bufferization.dealloc

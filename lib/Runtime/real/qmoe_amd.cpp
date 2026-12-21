@@ -200,9 +200,8 @@ int wrap_qmoe_amd(
   const bool use_prefill_grouped =
       fused_supported && num_tokens > 1 && !hipdnn_device_is_wave64();
 
-  // Per-session grow-on-demand scratch (own qmoe_amd_scratch field --
-  // independent from com.microsoft QMoE's qmoe_scratch). 64-byte aligned
-  // sub-buffers, offsets recomputed per call.
+  // Per-session qmoe_amd_scratch, separate from the shared workspace.
+  // 64-byte aligned sub-buffers, offsets recomputed per call.
   auto align_up_64 = [](size_t s) -> size_t { return (s + 63) & ~size_t(63); };
   // The general path uses the fc1/fc2 buffers for one active expert's rows
   // (at most num_tokens); the fused/grouped paths use [num_tokens * k, ...]

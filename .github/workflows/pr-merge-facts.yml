@@ -12,6 +12,12 @@
 # variable PR_MERGE_FACTS_ENABLED to 'false' to stop it. Set PR_MERGE_FACTS_POST to
 # 'false' to write the comment to the job summary instead of the PR (dry run).
 #
+# Trigger: the second stage of a two-stage workflow. pr-event.yml runs on the plain
+# pull_request event and does nothing; its completion fires `workflow_run` here. The
+# pull request is found through the API from that run's head repository, branch, and
+# SHA. Nothing produced by pr-event.yml (artifact, output, log) is trusted or read,
+# because a pull request can edit its own copy of that file.
+#
 # Security model:
 #   * This workflow runs from the default branch with a write-scoped job token. It
 #     must never build, check out, or execute pull request content. The PR head is
@@ -27,13 +33,15 @@
 # workflow or tools/pr-review runs its own copy, posting under a separate marker.
 # That path runs the pull request's own scripts with a write-scoped token, so the
 # caller restricts it to same-repository pull requests. The default-branch triggers
-# below never set `scripts_ref` and always check out the default branch.
+# below (workflow_run, workflow_dispatch) never set `scripts_ref` and always check
+# out the default branch.
 
 name: PR merge-state facts
 
 on:
-  pull_request_target:
-    types: [opened, reopened, ready_for_review, synchronize]
+  workflow_run:
+    workflows: ["PR event"]
+    types: [completed]
   workflow_dispatch:
     inputs:
       pr_number:
@@ -56,7 +64,7 @@ on:
 permissions: {}
 
 concurrency:
-  group: pr-merge-facts-${{ github.event_name }}-${{ github.event.pull_request.number || inputs.pr_number }}
+  group: pr-merge-facts-${{ github.event_name }}-${{ github.event.pull_request.number || inputs.pr_number || format('{0}:{1}', github.event.workflow_run.head_repository.full_name, github.event.workflow_run.head_branch) }}
   cancel-in-progress: true
 
 jobs:
@@ -64,7 +72,10 @@ jobs:
     if: >-
       vars.PR_MERGE_FACTS_ENABLED != 'false' && (
         github.event_name == 'workflow_dispatch' ||
-        !github.event.pull_request.draft
+        (github.event_name == 'workflow_run' &&
+          github.event.workflow_run.event == 'pull_request' &&
+          github.event.workflow_run.conclusion == 'success') ||
+        (github.event_name == 'pull_request' && !github.event.pull_request.draft)
       )
     runs-on: ubuntu-latest
     timeout-minutes: 10
@@ -92,18 +103,43 @@ jobs:
           script: |
             const fs = require('fs');
             const path = require('path');
-            const raw = String(process.env.PR_NUMBER_RAW || '');
-            if (!/^[0-9]+$/.test(raw)) {
-              core.setFailed('pull request number is not numeric');
-              return;
-            }
-            const number = Number(raw);
             const { owner, repo } = context.repo;
+            const skip = (why) => {
+              core.info(why);
+              core.setOutput('skip', 'true');
+            };
+            let number;
+            if (context.eventName === 'workflow_run') {
+              // The "PR event" run is untrusted. Use only the identity GitHub records
+              // for it, and accept the open pull request whose head is that exact SHA.
+              const run = context.payload.workflow_run;
+              const headOwner = run.head_repository && run.head_repository.owner
+                ? run.head_repository.owner.login : '';
+              if (!headOwner || !run.head_branch) {
+                return skip('The triggering run has no head repository or branch.');
+              }
+              const prs = await github.paginate(github.rest.pulls.list, {
+                owner, repo, state: 'open', head: `${headOwner}:${run.head_branch}`, per_page: 100,
+              });
+              const match = prs.find((p) => p.head.sha === run.head_sha);
+              if (!match) {
+                return skip(`No open pull request has head ${run.head_sha}; it moved or closed.`);
+              }
+              number = match.number;
+            } else {
+              const raw = String(process.env.PR_NUMBER_RAW || '');
+              if (!/^[0-9]+$/.test(raw)) {
+                core.setFailed('pull request number is not numeric');
+                return;
+              }
+              number = Number(raw);
+            }
             const { data: pr } = await github.rest.pulls.get({ owner, repo, pull_number: number });
             if (pr.state !== 'open') {
-              core.info(`PR #${number} is ${pr.state}; nothing to report.`);
-              core.setOutput('skip', 'true');
-              return;
+              return skip(`PR #${number} is ${pr.state}; nothing to report.`);
+            }
+            if (pr.draft && context.eventName !== 'workflow_dispatch') {
+              return skip(`PR #${number} is a draft; facts are posted once it is ready.`);
             }
             const tmp = process.env.RUNNER_TEMP;
             const collect = async (ref, file) => {

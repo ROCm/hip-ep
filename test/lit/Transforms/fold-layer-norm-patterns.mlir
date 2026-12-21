@@ -286,3 +286,56 @@ func.func @residual_pack_restore_keeps_dynamic_extents(
        : tensor<?x?x4x5x8xf32>
   return %y : tensor<?x?x4x5x8xf32>
 }
+
+// -----
+
+// A mixed-precision LayerNorm that widens (x - mean) from f16 to f64 for
+// variance and division and narrows back to f16 before the affine tail folds
+// into a single hip.layer_norm.
+// CHECK-LABEL: func.func @widened_f16_via_f64_layer_norm
+// CHECK-NOT: hip.cast
+// CHECK-NOT: hip.reduce_mean
+// CHECK-NOT: hip.div
+// CHECK: hip.layer_norm(%arg0) ins(%arg1, %arg2, %arg3 : tensor<1x4x8xf16>, tensor<8xf16>, tensor<8xf16>)
+func.func @widened_f16_via_f64_layer_norm(
+    %ctx: !hip.context, %x: tensor<1x4x8xf16>, %g: tensor<8xf16>,
+    %b: tensor<8xf16>) -> tensor<1x4x8xf16> {
+  %axes = arith.constant dense<-1> : tensor<1xi64>
+  %eps = arith.constant dense<1.0e-5> : tensor<f64>
+  %e0 = tensor.empty() : tensor<1x4x1xf16>
+  %mean = hip.reduce_mean(%ctx) ins(%x, %axes : tensor<1x4x8xf16>, tensor<1xi64>)
+          outs(%e0 : tensor<1x4x1xf16>) {keepdims = 1 : i64, reduced_axes = array<i64: -1>}
+          : tensor<1x4x1xf16>
+  %e1 = tensor.empty() : tensor<1x4x8xf16>
+  %d = hip.sub(%ctx) ins(%x, %mean : tensor<1x4x8xf16>, tensor<1x4x1xf16>)
+       outs(%e1 : tensor<1x4x8xf16>) : tensor<1x4x8xf16>
+  %e2 = tensor.empty() : tensor<1x4x8xf64>
+  %d64 = hip.cast(%ctx) ins(%d : tensor<1x4x8xf16>) outs(%e2 : tensor<1x4x8xf64>)
+         {to = 11 : i64} : tensor<1x4x8xf64>
+  %e3 = tensor.empty() : tensor<1x4x8xf64>
+  %sq = hip.pow(%ctx) ins(%d64 : tensor<1x4x8xf64>) outs(%e3 : tensor<1x4x8xf64>)
+        {exponent = 2.0 : f64} : tensor<1x4x8xf64>
+  %e4 = tensor.empty() : tensor<1x4x1xf64>
+  %var = hip.reduce_mean(%ctx) ins(%sq, %axes : tensor<1x4x8xf64>, tensor<1xi64>)
+         outs(%e4 : tensor<1x4x1xf64>) {keepdims = 1 : i64, reduced_axes = array<i64: -1>}
+         : tensor<1x4x1xf64>
+  %e5 = tensor.empty() : tensor<1x4x1xf64>
+  %a = hip.add(%ctx) ins(%var, %eps : tensor<1x4x1xf64>, tensor<f64>)
+       outs(%e5 : tensor<1x4x1xf64>) -> tensor<1x4x1xf64>
+  %e6 = tensor.empty() : tensor<1x4x1xf64>
+  %std = hip.sqrt(%ctx) ins(%a : tensor<1x4x1xf64>) outs(%e6 : tensor<1x4x1xf64>)
+         : tensor<1x4x1xf64>
+  %e7 = tensor.empty() : tensor<1x4x8xf64>
+  %n64 = hip.div(%ctx) ins(%d64, %std : tensor<1x4x8xf64>, tensor<1x4x1xf64>)
+         outs(%e7 : tensor<1x4x8xf64>) : tensor<1x4x8xf64>
+  %e8 = tensor.empty() : tensor<1x4x8xf16>
+  %n = hip.cast(%ctx) ins(%n64 : tensor<1x4x8xf64>) outs(%e8 : tensor<1x4x8xf16>)
+       {to = 10 : i64} : tensor<1x4x8xf16>
+  %e9 = tensor.empty() : tensor<1x4x8xf16>
+  %m = hip.mul(%ctx) ins(%n, %g : tensor<1x4x8xf16>, tensor<8xf16>)
+       outs(%e9 : tensor<1x4x8xf16>) -> tensor<1x4x8xf16>
+  %e10 = tensor.empty() : tensor<1x4x8xf16>
+  %y = hip.add(%ctx) ins(%m, %b : tensor<1x4x8xf16>, tensor<8xf16>)
+       outs(%e10 : tensor<1x4x8xf16>) -> tensor<1x4x8xf16>
+  return %y : tensor<1x4x8xf16>
+}
