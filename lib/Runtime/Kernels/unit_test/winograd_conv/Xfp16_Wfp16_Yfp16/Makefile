@@ -66,7 +66,7 @@ ifneq ($(filter gfx1151 gfx11-generic,$(ARCH)),)
     WINOGRAD_DEFINES   := -DHIP_WINOGRAD_DEVICE_ENABLED=1 -DHIP_WINOGRAD_DEVICE_GFX11=1
     ENTRY_DEFINES      :=
     WINOGRAD_INSTANCES := nw4 nw8
-else ifneq ($(filter gfx12-generic gfx1200 gfx1201,$(ARCH)),)
+else ifneq ($(filter gfx1170 gfx1171 gfx1172 gfx11-7-generic gfx12-generic gfx1200 gfx1201,$(ARCH)),)
     WINOGRAD_OFFLOAD   := $(OFFLOAD)
     WINOGRAD_DEFINES   := -DHIP_WINOGRAD_DEVICE_ENABLED=1 -DHIP_WINOGRAD_DEVICE_GFX11=0
     ENTRY_DEFINES      :=

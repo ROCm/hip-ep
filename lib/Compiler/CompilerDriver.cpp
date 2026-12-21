@@ -205,7 +205,8 @@ void dumpModuleText(mlir::ModuleOp module, llvm::StringRef label,
 #endif
 
 #ifdef ENABLE_ROCMLIRTRITON
-// The Winograd kernels exist for gfx1151 and the gfx12 family only.
+// The Winograd kernels exist for gfx1151, gfx117x and the gfx12 family only
+// (winogradKernelSupportsArch).
 // HIPDNN_EP_WINOGRAD unset: on for gfx1151; 0 / off: off; anything else: on
 // wherever the kernels exist.
 bool winogradRequested(llvm::StringRef arch) {

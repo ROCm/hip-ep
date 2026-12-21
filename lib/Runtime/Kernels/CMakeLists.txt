@@ -345,20 +345,28 @@ foreach(_arch IN LISTS HIP_ARCHITECTURES)
             -DHIP_EP_KV_PARETO_DEVICE_ENABLED=${_kv_pareto_device_enabled})
     endif()
     set(_compile_options ${_ring_compile_options})
-    # Winograd conv instances. In the gfx11 series the compiler emits Winograd
-    # for gfx1151 only (winogradKernelSupportsArch), so the slices a gfx1151
-    # loads (gfx1151, gfx11-generic) link the instances compiled for gfx1151
-    # alone (custom_kernels_winograd_gfx1151 below): what was measured, with no
-    # gfx11-generic spills. The other kernels of the slice keep its arch; the
-    # HIP runtime picks the code object per translation unit. gfx12 slices
-    # build the instances for their own arch (opt-in). Every other slice builds
-    # the entry point without instances (it returns -2), and the compiler
-    # never emits Winograd for it.
+    # Winograd conv instances. The kernel has two WMMA operand formats, and
+    # the slice selects one by the WMMA generation of its arch, not by the
+    # gfx11/gfx12 name (winograd_f23_wmma.h checks that the two agree):
+    # - gfx11 format: in the gfx11 series the compiler emits Winograd for
+    #   gfx1151 only of this format (winogradKernelSupportsArch), so the
+    #   slices a gfx1151 loads (gfx1151, gfx11-generic) link the instances
+    #   compiled for gfx1151 alone (custom_kernels_winograd_gfx1151 below):
+    #   what was measured, with no gfx11-generic spills. The other kernels of
+    #   the slice keep its arch; the HIP runtime picks the code object per
+    #   translation unit.
+    # - gfx12 format (gfx1170-gfx1172, which are gfx11 parts, and gfx12): the
+    #   slice builds the instances for its own arch. gfx11-7-generic and
+    #   gfx12-generic compile to the same code as their members.
+    # Winograd is on by default on gfx1151; the other archs with instances
+    # (gfx117x, gfx12) need HIPDNN_EP_WINOGRAD=1. Every other slice builds the
+    # entry point without instances (it returns -2), and the compiler never
+    # emits Winograd for it.
     set(_winograd_link_gfx1151 OFF)
     set(_arch_kernel_sources ${_kernel_sources})
     if(_arch STREQUAL "gfx1151" OR _arch STREQUAL "gfx11-generic")
         set(_winograd_link_gfx1151 ON)
-    elseif(_arch MATCHES "^gfx12-generic$|^gfx120[01]$")
+    elseif(_arch MATCHES "^gfx117[0-2]$|^gfx11-7-generic$|^gfx12-generic$|^gfx120[01]$")
         list(APPEND _arch_kernel_sources ${_winograd_instance_sources})
         list(APPEND _compile_options
             -DHIP_WINOGRAD_DEVICE_ENABLED=1
