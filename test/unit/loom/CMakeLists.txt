@@ -41,14 +41,22 @@ add_test(NAME Loom.ScheduleInterpolate
   COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/schedule_interpolate_test.py"
           "${_loom_schedules}")
 
-# The shipped interpolation rule is the one leave-one-shape-out on the T40
-# measurements selects.
+# The shipped interpolation rule is the one leave-one-shape-out on the T48
+# gfx1151 measurements of the five training encodings selects.
 add_test(NAME Loom.ScheduleInterpolationChoice
   COMMAND "${Python3_EXECUTABLE}" -B "${_loom_schedules}/schedule_interpolate.py"
-          "${PROJECT_SOURCE_DIR}/lib/Loom/Ops/MatmulPacked/Tuning/sources/gfx1151-q4_K-f32-t40.jsonl.gz"
-          --epsilon 0.0332 0.05 --band-edges 16
+          "${PROJECT_SOURCE_DIR}/lib/Loom/Ops/MatmulPacked/Tuning/sources/gfx1151-q4_K-f32-t48.jsonl.gz"
+          "${PROJECT_SOURCE_DIR}/lib/Loom/Ops/MatmulPacked/Tuning/sources/gfx1151-iq2_xxs-f32-t48.jsonl.gz"
+          "${PROJECT_SOURCE_DIR}/lib/Loom/Ops/MatmulPacked/Tuning/sources/gfx1151-q1_0-f32-t48.jsonl.gz"
+          "${PROJECT_SOURCE_DIR}/lib/Loom/Ops/MatmulPacked/Tuning/sources/gfx1151-iq1_s-f32-t48.jsonl.gz"
+          "${PROJECT_SOURCE_DIR}/lib/Loom/Ops/MatmulPacked/Tuning/sources/gfx1151-q6_K-f32-t48.jsonl.gz"
+          --encoding q4_K iq2_xxs q1_0 iq1_s q6_K
+          --previous "${PROJECT_SOURCE_DIR}/lib/Loom/Ops/MatmulPacked/Tuning/sources/gfx1151-f32-t40.lut.json"
+          --keep "${PROJECT_SOURCE_DIR}/lib/Loom/Ops/MatmulPacked/Tuning/sources/gfx1151-f32-t48-keep.jsonl"
+          --epsilon 0.0373 0.0362 --band-edges 16
           --agreement "${PROJECT_SOURCE_DIR}/lib/Loom/Ops/MatmulPacked/Tuning/gfx1201.lut.json"
-          --midpoint-margin 0.15 --forward-margin 0.4
+          --midpoint-margin 0.15 --forward-margin 0.4 --forward-every
+          --previous-below 9
           --check-table "${PROJECT_SOURCE_DIR}/lib/Loom/Ops/MatmulPacked/Tuning/gfx1151.lut.json"
           --expect nearest midpoint)
 

@@ -21,14 +21,31 @@ SOURCE = TUNING.parents[4]
 SCHEDULES = SOURCE / "lib" / "Loom" / "Schedules"
 LOOM_TESTS = SOURCE / "test" / "unit" / "loom"
 
-# The protocol of the shipped sources (T40/T47): every launch reads its
-# weights from memory (the weights rotate through copies of at least
-# COLD_BYTES), WARMUPS launches bring the clocks up, then each of the samples
-# is one kernel time from a rocprofv3 trace.
+# The sweep's measurement protocol: every launch reads its weights from memory
+# (the weights rotate through copies of at least COLD_BYTES), WARMUPS launches
+# bring the clocks up, then each of the samples is one kernel time from a
+# rocprofv3 trace. The warm-up also lasts at least WARMUP_SECONDS: 200
+# launches of a 50-130 us kernel take 10-26 ms, too short for the card's
+# clocks to settle, so whole processes sampled in different clock states,
+# 6-18% apart on gfx1201; with the floor the same points vary by 1-3% between
+# processes. The runner keeps launching until the warm-up's measured time
+# reaches the floor, at most WARMUP_LAUNCH_CAP launches, and reports the
+# launches and seconds it ran for each M. Sources measured before protocol 2
+# (the shipped tables' sources among them) warmed up with 200 launches by
+# count and say so in their provenance.
 WARMUPS = 200
+WARMUP_SECONDS = 0.3
+WARMUP_LAUNCH_CAP = 1000000
 SAMPLES = 5
 RESAMPLES = 25
 COLD_BYTES = 128 << 20
+
+# The version of the runner's measurement protocol (test-loom-packed-device
+# protocol) these stages expect. Version 2 is the measured warm-up floor. The
+# build stage installs the runner it just built and checks it; the time stage
+# checks the installed runner, every timed M's report and the completed units
+# it would resume, so no record claims a protocol its runner did not apply.
+MEASUREMENT_PROTOCOL = 2
 
 EXAMPLE = {
     "work": "sweep-work",
@@ -127,3 +144,27 @@ def source_commit(source):
         ["git", "-C", str(source), "rev-parse", "HEAD"], capture_output=True, text=True
     )
     return result.stdout.strip() or None
+
+
+def require_runner_protocol(runner):
+    """Exits unless |runner| (test-loom-packed-device) reports
+    MEASUREMENT_PROTOCOL. A runner from before versioning has no `protocol`
+    mode and fails the check."""
+    reported = None
+    try:
+        result = subprocess.run(
+            [str(runner), "protocol"], capture_output=True, text=True, check=False
+        )
+    except OSError:
+        result = None
+    if result is not None and result.returncode == 0:
+        try:
+            reported = json.loads(result.stdout)["protocol"]
+        except (ValueError, KeyError, TypeError):
+            reported = None
+    if reported != MEASUREMENT_PROTOCOL:
+        raise SystemExit(
+            f"{runner} reports measurement protocol {reported}, the sweep needs "
+            f"{MEASUREMENT_PROTOCOL}: rebuild test-loom-packed-device from these "
+            "sources (the build stage installs it)"
+        )

@@ -12,6 +12,36 @@
 func.decl pure @hip_decoder_traversal(%format: index) -> (index)
 func.decl pure @hip_decoder_workgroup_table(%format: index) -> (index, index, index)
 func.decl pure @hip_native_row_tile_counts(%rows: index, %n: index, %eligible: i1) -> (index, index, index, index)
+template.decl @hip.packed.f32.group_row_tiles() -> (i1)
+template.decl @hip.packed.f32.group_tile_split(%n: index, %k: index, %blocks: index) -> (index)
+kernel.decl @packed_matmul_rows2_f32_group_split(%m: index, %n: index, %split: index) launch(%half_storage: i1, %m: index, %split: index, %format: index, %n: index, %k: index,
+    %block_elements: index, %block_bytes: index,
+    %packed_size: index, %table_size: index,
+    %a: buffer, %b: view<[%packed_size]xi8>,
+    %tables: view<[%table_size]xi8>, %y: buffer)
+kernel.decl @packed_matmul_rows4_f32_group_split(%m: index, %n: index, %split: index) launch(%half_storage: i1, %m: index, %split: index, %format: index, %n: index, %k: index,
+    %block_elements: index, %block_bytes: index,
+    %packed_size: index, %table_size: index,
+    %a: buffer, %b: view<[%packed_size]xi8>,
+    %tables: view<[%table_size]xi8>, %y: buffer)
+kernel.decl @packed_matmul_rows8_f32_group_split(%m: index, %n: index, %split: index) launch(%half_storage: i1, %m: index, %split: index, %format: index, %n: index, %k: index,
+    %block_elements: index, %block_bytes: index,
+    %packed_size: index, %table_size: index,
+    %a: buffer, %b: view<[%packed_size]xi8>,
+    %tables: view<[%table_size]xi8>, %y: buffer)
+template.decl @hip.packed.f32.group_tile_columns(%n: index, %k: index, %blocks: index) -> (index)
+template.decl @hip.packed.f32.group_tile_min_columns() -> (index)
+template.decl @hip.packed.f32.sign_tile8_max_blocks() -> (index)
+kernel.decl @packed_matmul_rows2_f32_group_split_pair(%m: index, %n: index, %split: index) launch(%half_storage: i1, %m: index, %split: index, %format: index, %n: index, %k: index,
+    %block_elements: index, %block_bytes: index,
+    %packed_size: index, %table_size: index,
+    %a: buffer, %b: view<[%packed_size]xi8>,
+    %tables: view<[%table_size]xi8>, %y: buffer)
+kernel.decl @packed_matmul_rows4_f32_group_split_pair(%m: index, %n: index, %split: index) launch(%half_storage: i1, %m: index, %split: index, %format: index, %n: index, %k: index,
+    %block_elements: index, %block_bytes: index,
+    %packed_size: index, %table_size: index,
+    %a: buffer, %b: view<[%packed_size]xi8>,
+    %tables: view<[%table_size]xi8>, %y: buffer)
 kernel.decl @packed_matmul_rows2_f32_f16(%m: index, %n: index) launch(%half_storage: i1, %m: index, %format: index, %n: index, %k: index,
     %block_elements: index, %block_bytes: index,
     %packed_size: index, %table_size: index,
@@ -92,12 +122,68 @@ command.def public @packed_matmul_f32_default(%format: index, %n: index, %k: ind
   %codebook_groups = index.cmp ne, %traversal, %native_traversal : index
   %staged_table = index.cmp ne, %table_bytes, %zero : index
   %codebook = scalar.ori %codebook_groups, %staged_table : i1
-  %tile_format = scalar.xori %codebook, %tiles_true : i1
-  %row_m, %rows2_m, %rows4_m, %rows8_m = func.call pure @hip_native_row_tile_counts(%active_rows, %n, %tile_format) : (index, index, i1) -> (index, index, index, index)
-  scf.if %tile_format {
+  %native_format = scalar.xori %codebook, %tiles_true : i1
+  // Grouped-scale and sign-column decoders share the row tiles where the
+  // target prefers them; staged group-grid decoders keep the batch kernels.
+  %group_tiles = template.apply<@hip.packed.f32.group_row_tiles>() : () -> (i1)
+  // A group row tile puts every row of a column in one wave, so a projection
+  // with few output columns launches too few workgroups to fill the GPU;
+  // there the row kernel's one workgroup per row is faster
+  // (hip.packed.f32.group_tile_min_columns).
+  %group_min_columns = template.apply<@hip.packed.f32.group_tile_min_columns>() : () -> (index)
+  %enough_columns = index.cmp uge, %n, %group_min_columns : index
+  %group_wanted = scalar.andi %group_tiles, %enough_columns : i1
+  %group_format = scalar.andi %codebook_groups, %group_wanted : i1
+  %tile_format = scalar.ori %native_format, %group_format : i1
+  %row_m_tiles, %rows2_m, %rows4_m, %rows8_m = func.call pure @hip_native_row_tile_counts(%active_rows, %n, %tile_format) : (index, index, i1) -> (index, index, index, index)
+  // A sign-column decoder's eight-row tile walks its eight rows in one wave
+  // and loses to the row kernel on long rows; above
+  // hip.packed.f32.sign_tile8_max_blocks packed blocks per row those rows take
+  // the row kernel. Grouped-scale decoders keep the tile at any row length.
+  // The format and K are fixed per image, so the choice folds at compile
+  // time: the eight-row launches sit under scf.if rather than taking a zero
+  // count, because a constant zero count compiles to a static dispatch that
+  // the host-selected launch protocol cannot bind.
+  %group_row_blocks = index.div %k, %block_elements : index
+  %sign8_max_blocks = template.apply<@hip.packed.f32.sign_tile8_max_blocks>() : () -> (index)
+  %long_group_rows = index.cmp ugt, %group_row_blocks, %sign8_max_blocks : index
+  %sign_columns_traversal = index.constant 2 : index
+  %sign_columns = index.cmp eq, %traversal, %sign_columns_traversal : index
+  %long_sign_rows = scalar.andi %sign_columns, %long_group_rows : i1
+  %group8_to_rows = scalar.andi %group_format, %long_sign_rows : i1
+  %rows8_as_rows = index.add %row_m_tiles, %rows8_m : index
+  %row_m = scf.select %group8_to_rows, %rows8_as_rows, %row_m_tiles : index
+  %group8_tiles = scalar.xori %group8_to_rows, %tiles_true : i1
+  scf.if %native_format {
     kernel.launch @packed_matmul_rows2_f32_f16[%rows2_m, %n](%half_storage, %rows2_m, %format, %n, %k, %block_elements, %block_bytes, %packed_size, %table_size, %a, %b, %tables, %y) : [index, index](i1, index, index, index, index, index, index, index, index, buffer, view<[%packed_size]xi8>, view<[%table_size]xi8>, buffer)
     kernel.launch @packed_matmul_rows4_f32_f16[%rows4_m, %n](%half_storage, %rows4_m, %format, %n, %k, %block_elements, %block_bytes, %packed_size, %table_size, %a, %b, %tables, %y) : [index, index](i1, index, index, index, index, index, index, index, index, buffer, view<[%packed_size]xi8>, view<[%table_size]xi8>, buffer)
     kernel.launch @packed_matmul_rows8_f32_f16[%rows8_m, %n](%half_storage, %rows8_m, %format, %n, %k, %block_elements, %block_bytes, %packed_size, %table_size, %a, %b, %tables, %y) : [index, index](i1, index, index, index, index, index, index, index, index, buffer, view<[%packed_size]xi8>, view<[%table_size]xi8>, buffer)
+  }
+  // Grouped-scale and sign-column tiles split long rows across the waves of a
+  // workgroup (hip.packed.f32.group_tile_split; 1 keeps one wave per column).
+  scf.if %group_format {
+    %group_blocks = index.div %k, %block_elements : index
+    %split = template.apply<@hip.packed.f32.group_tile_split>(%n, %k, %group_blocks) : (index, index, index) -> (index)
+    // Two output columns per wave share each activation load
+    // (hip.packed.f32.group_tile_columns; 1 keeps one column per wave). The
+    // eight-row tile keeps one column per wave: two columns of eight rows
+    // exceed the register budget and spill.
+    %wave_columns = template.apply<@hip.packed.f32.group_tile_columns>(%n, %k, %group_blocks) : (index, index, index) -> (index)
+    %two_columns = index.constant 2 : index
+    %column_pairs = index.cmp eq, %wave_columns, %two_columns : index
+    scf.if %column_pairs {
+      kernel.launch @packed_matmul_rows2_f32_group_split_pair[%rows2_m, %n, %split](%half_storage, %rows2_m, %split, %format, %n, %k, %block_elements, %block_bytes, %packed_size, %table_size, %a, %b, %tables, %y) : [index, index, index](i1, index, index, index, index, index, index, index, index, index, buffer, view<[%packed_size]xi8>, view<[%table_size]xi8>, buffer)
+      kernel.launch @packed_matmul_rows4_f32_group_split_pair[%rows4_m, %n, %split](%half_storage, %rows4_m, %split, %format, %n, %k, %block_elements, %block_bytes, %packed_size, %table_size, %a, %b, %tables, %y) : [index, index, index](i1, index, index, index, index, index, index, index, index, index, buffer, view<[%packed_size]xi8>, view<[%table_size]xi8>, buffer)
+      scf.if %group8_tiles {
+        kernel.launch @packed_matmul_rows8_f32_group_split[%rows8_m, %n, %split](%half_storage, %rows8_m, %split, %format, %n, %k, %block_elements, %block_bytes, %packed_size, %table_size, %a, %b, %tables, %y) : [index, index, index](i1, index, index, index, index, index, index, index, index, index, buffer, view<[%packed_size]xi8>, view<[%table_size]xi8>, buffer)
+      }
+    } else {
+      kernel.launch @packed_matmul_rows2_f32_group_split[%rows2_m, %n, %split](%half_storage, %rows2_m, %split, %format, %n, %k, %block_elements, %block_bytes, %packed_size, %table_size, %a, %b, %tables, %y) : [index, index, index](i1, index, index, index, index, index, index, index, index, index, buffer, view<[%packed_size]xi8>, view<[%table_size]xi8>, buffer)
+      kernel.launch @packed_matmul_rows4_f32_group_split[%rows4_m, %n, %split](%half_storage, %rows4_m, %split, %format, %n, %k, %block_elements, %block_bytes, %packed_size, %table_size, %a, %b, %tables, %y) : [index, index, index](i1, index, index, index, index, index, index, index, index, index, buffer, view<[%packed_size]xi8>, view<[%table_size]xi8>, buffer)
+      scf.if %group8_tiles {
+        kernel.launch @packed_matmul_rows8_f32_group_split[%rows8_m, %n, %split](%half_storage, %rows8_m, %split, %format, %n, %k, %block_elements, %block_bytes, %packed_size, %table_size, %a, %b, %tables, %y) : [index, index, index](i1, index, index, index, index, index, index, index, index, index, buffer, view<[%packed_size]xi8>, view<[%table_size]xi8>, buffer)
+      }
+    }
   }
   // Paired columns serve a single row. From two rows a staged codebook's batch
   // kernel reads each weight once for every row, where the pair reads it once

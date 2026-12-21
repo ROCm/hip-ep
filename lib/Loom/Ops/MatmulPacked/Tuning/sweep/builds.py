@@ -12,9 +12,11 @@ build<b>, rebuilds test-loom-packed-compiler and copies it with its package
 to WORK/builds/<b>/{bin,share/hip-ep/loom}. It then compiles every
 (encoding, storage, shape) the build measures into WORK/builds/<b>/images/
 <encoding>-<storage>/<NxK>/: image.bin and grid.mlir, with the grid function
-translated (mlir-translate) and built (clang) into grid.so. The first build
-also copies test-loom-packed-device, which predicts and times the launches,
-to WORK/bin.
+translated (mlir-translate) and built (clang) into grid.so. Every build also
+rebuilds test-loom-packed-device, which predicts and times the launches,
+installs it to WORK/bin and checks that it reports the sweep's measurement
+protocol (config.MEASUREMENT_PROTOCOL), so a runner left from other sources
+never times a resumed sweep.
 
 The build directory keeps the last forced table until --restore configures
 it back to the schedule directory it had before the first build."""
@@ -24,6 +26,7 @@ import json
 import shutil
 import subprocess
 
+from config import require_runner_protocol
 from inputs import Encodings
 
 
@@ -66,10 +69,8 @@ def package(settings, plan, build):
     logs = settings.work / "logs"
     logs.mkdir(parents=True, exist_ok=True)
     _original_schedule_dir(settings)
-    targets = ["test-loom-packed-compiler"]
+    targets = ["test-loom-packed-compiler", "test-loom-packed-device"]
     runner = settings.work / "bin" / "test-loom-packed-device"
-    if not runner.exists():
-        targets.append("test-loom-packed-device")
     configure(
         settings,
         settings.work / "tables" / f"build{build}",
@@ -88,9 +89,9 @@ def package(settings, plan, build):
         raise SystemExit(
             f"build {build}: the packaged {target} table is not the forced one"
         )
-    if not runner.exists():
-        runner.parent.mkdir(parents=True, exist_ok=True)
-        shutil.copy2(settings.build / "bin" / "test-loom-packed-device", runner)
+    runner.parent.mkdir(parents=True, exist_ok=True)
+    shutil.copy2(settings.build / "bin" / "test-loom-packed-device", runner)
+    require_runner_protocol(runner)
 
 
 def compile_one(settings, encodings, plan, build, encoding, storage, key):

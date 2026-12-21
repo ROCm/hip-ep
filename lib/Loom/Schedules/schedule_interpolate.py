@@ -260,6 +260,17 @@ def main():
         "the sweep's largest M at (1 + this) times its largest measured M "
         "(schedule_generate.py --measured-reach)",
     )
+    parser.add_argument(
+        "--forward-every",
+        action="store_true",
+        help="schedule_generate.py --forward-every",
+    )
+    parser.add_argument(
+        "--previous-below",
+        type=int,
+        metavar="B",
+        help="schedule_generate.py --previous-below",
+    )
     parser.add_argument("--epsilon", nargs="+", type=Fraction, required=True)
     parser.add_argument("--band-edges", nargs="*", type=int, default=[])
     parser.add_argument("--agreement", type=Path, help="table for the tiebreak")
@@ -318,6 +329,8 @@ def main():
             previous,
             keep,
             args.measured_reach if m_rule == "midpoint" else None,
+            args.forward_every,
+            args.previous_below,
         )
         return json.loads(raw)["policies"][args.policy]
 
