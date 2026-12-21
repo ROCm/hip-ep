@@ -264,10 +264,9 @@ struct Cache {
   size_t host_table_bytes = 0;
   size_t host_seg_off[kSegments] = {};
   std::vector<uint8_t> host_filled;
-  // Written by the pin thread, read after it is joined: each node's mapping
-  // and how many of its pieces are registered.
+  // Written by the pin thread, read after it is joined: each node's mapping,
+  // set once all of its pieces are registered.
   std::vector<uint8_t *> host_mapped;
-  std::vector<size_t> host_pieces;
   int pin_device = 0;
   std::atomic<bool> pin_stop{false};
 #ifdef _WIN32
@@ -296,6 +295,9 @@ struct Cache {
   std::array<RingChunk, kRingChunks> ring;
   size_t ring_bytes = 0;
   int ring_next = 0;
+  // Set when a failed call's uploads could not be drained. They may still
+  // write slots it released, so every later call fails.
+  bool upload_failed = false;
 };
 
 size_t pieceCount(size_t bytes) { return (bytes + kPinPiece - 1) / kPinPiece; }
@@ -378,7 +380,7 @@ void destroyCache(RuntimeState *state) {
     if (!base) {
       continue;
     }
-    for (size_t p = 0; p < c->host_pieces[n]; ++p) {
+    for (size_t p = 0; p < pieceCount(c->host_table_bytes); ++p) {
       (void)hipHostUnregister(base + p * kPinPiece);
     }
     unmapTable(base, c->host_table_bytes);
@@ -397,8 +399,8 @@ void destroyCache(RuntimeState *state) {
   state->qmoe_expert_cache_destroy = nullptr;
 }
 
-// Maps and registers node n's table, or returns null; destroyCache releases
-// whatever a failed attempt left mapped or registered.
+// Maps and registers node n's table, or returns null with none of it left
+// mapped or registered.
 uint8_t *pinTable(Cache *c, int64_t n) {
   const size_t bytes = c->host_table_bytes;
 #ifdef _WIN32
@@ -412,16 +414,19 @@ uint8_t *pinTable(Cache *c, int64_t n) {
   if (!base) {
     return nullptr;
   }
-  c->host_mapped[n] = base;
   for (size_t p = 0; p < pieceCount(bytes); ++p) {
     const size_t off = p * kPinPiece;
     if (c->pin_stop.load(std::memory_order_relaxed) ||
         hipHostRegister(base + off, std::min(kPinPiece, bytes - off),
                         hipHostRegisterDefault) != hipSuccess) {
+      while (p-- > 0) {
+        (void)hipHostUnregister(base + p * kPinPiece);
+      }
+      unmapTable(base, bytes);
       return nullptr;
     }
-    c->host_pieces[n] = p + 1;
   }
+  c->host_mapped[n] = base;
   return base;
 }
 
@@ -661,7 +666,6 @@ Cache *createCache(RuntimeState *state, const int64_t constants[kSegments],
       }
       c->host_filled.assign(c->host_nodes * num_experts, 0);
       c->host_mapped.assign(c->host_nodes, nullptr);
-      c->host_pieces.assign(c->host_nodes, 0);
       bool started = hipGetDevice(&c->pin_device) == hipSuccess;
 #ifdef _WIN32
       if (started) {
@@ -916,9 +920,6 @@ int loadFromHost(RuntimeState *state, Cache *c, int64_t node, Pool &pool,
 // waits only to reuse a ring chunk, never for the last uploads.
 int loadMisses(RuntimeState *state, Cache *c, int64_t node, Pool &pool,
                hipStream_t stream) {
-  if (ensureRing(c) != 0) {
-    return -1;
-  }
   // Expert order makes adjacent misses one contiguous read per segment.
   std::sort(c->misses.begin(), c->misses.end(),
             [](const auto &a, const auto &b) { return a.second < b.second; });
@@ -927,6 +928,9 @@ int loadMisses(RuntimeState *state, Cache *c, int64_t node, Pool &pool,
                       : nullptr;
   if (host) {
     return loadFromHost(state, c, node, pool, stream, host);
+  }
+  if (ensureRing(c) != 0) {
+    return -1;
   }
   const size_t nm = c->misses.size();
   const Cache::RingChunk *last = nullptr;
@@ -1042,14 +1046,24 @@ int prepareSlots(PrepareCtx *ctx, void *d_expert_indices, void *d_order_ids,
 }
 
 // A failed prepare can leave its misses owning slots whose rows were never
-// written, so they are released; only this call fails.
+// written, so they are released once the uploads it queued have finished;
+// only this call fails.
 int prepare(void *ctx_ptr, void *d_expert_indices, void *d_order_ids,
             int64_t num_tokens, int64_t k, const void *pools_out[6]) {
   auto *ctx = static_cast<PrepareCtx *>(ctx_ptr);
+  Cache *c = ctx->cache;
+  if (c->upload_failed) {
+    return -1;
+  }
   const int rc = prepareSlots(ctx, d_expert_indices, d_order_ids, num_tokens, k,
                               pools_out);
   if (rc != 0) {
-    Cache *c = ctx->cache;
+    if (c->copy_stream && hipStreamSynchronize(c->copy_stream) != hipSuccess) {
+      fprintf(stderr, "[QMoE offload] expert uploads could not be drained; "
+                      "later offloaded calls fail\n");
+      c->upload_failed = true;
+      return rc;
+    }
     Pool &pool = c->pools[c->node_pool[ctx->node]];
     for (const auto &[slot, expert] : c->misses) {
       c->key_slot[ctx->node * c->num_experts + expert] = -1;
