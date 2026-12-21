@@ -141,3 +141,77 @@ module {
     return %y : tensor<?x8x64xf32>
   }
 }
+
+// -----
+
+// The op verifier rejects a placeholder whose result_index or dim does not
+// exist in the named branches, before the pass runs.
+module {
+  func.func @bad_result_index(%ctx: !hip.context, %c: i1, %x: tensor<?x?xf32>)
+      -> index {
+    // expected-error @+1 {{result_index 1 is out of range: idx_then returns 1 values}}
+    %d0 = hip.if_result_dim(%c) captures(%x : tensor<?x?xf32>)
+        then @idx_then else @idx_then {result_index = 1 : i32, dim = 0 : i64}
+    return %d0 : index
+  }
+
+  func.func private @idx_then(%ctx: !hip.context, %x: tensor<?x?xf32>)
+      -> tensor<?xf32> {
+    %y = tensor.collapse_shape %x [[0, 1]] : tensor<?x?xf32> into tensor<?xf32>
+    return %y : tensor<?xf32>
+  }
+}
+
+// -----
+
+module {
+  func.func @bad_dim(%ctx: !hip.context, %c: i1, %x: tensor<?x?xf32>)
+      -> index {
+    // expected-error @+1 {{dim 1 is out of range for result 0 of dim_then ('tensor<?xf32>')}}
+    %d0 = hip.if_result_dim(%c) captures(%x : tensor<?x?xf32>)
+        then @dim_then else @dim_then {result_index = 0 : i32, dim = 1 : i64}
+    return %d0 : index
+  }
+
+  func.func private @dim_then(%ctx: !hip.context, %x: tensor<?x?xf32>)
+      -> tensor<?xf32> {
+    %y = tensor.collapse_shape %x [[0, 1]] : tensor<?x?xf32> into tensor<?xf32>
+    return %y : tensor<?xf32>
+  }
+}
+
+// -----
+
+module {
+  func.func @negative_dim(%ctx: !hip.context, %c: i1, %x: tensor<?x?xf32>)
+      -> index {
+    // expected-error @+1 {{dim must be non-negative, got -1}}
+    %d0 = hip.if_result_dim(%c) captures(%x : tensor<?x?xf32>)
+        then @neg_then else @neg_then {result_index = 0 : i32, dim = -1 : i64}
+    return %d0 : index
+  }
+
+  func.func private @neg_then(%ctx: !hip.context, %x: tensor<?x?xf32>)
+      -> tensor<?xf32> {
+    %y = tensor.collapse_shape %x [[0, 1]] : tensor<?x?xf32> into tensor<?xf32>
+    return %y : tensor<?xf32>
+  }
+}
+
+// -----
+
+module {
+  func.func @missing_branch(%ctx: !hip.context, %c: i1, %x: tensor<?x?xf32>)
+      -> index {
+    // expected-error @+1 {{else_func 'nowhere' does not reference a func.func}}
+    %d0 = hip.if_result_dim(%c) captures(%x : tensor<?x?xf32>)
+        then @have_then else @nowhere {result_index = 0 : i32, dim = 0 : i64}
+    return %d0 : index
+  }
+
+  func.func private @have_then(%ctx: !hip.context, %x: tensor<?x?xf32>)
+      -> tensor<?xf32> {
+    %y = tensor.collapse_shape %x [[0, 1]] : tensor<?x?xf32> into tensor<?xf32>
+    return %y : tensor<?xf32>
+  }
+}

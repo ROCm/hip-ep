@@ -79,3 +79,34 @@ class TestIfDynamicOutputs:
             _model(), [x, past, np.array([use_cache])]
         )
         compare_outputs(actual, expected)
+
+    def test_branch_switch_in_one_session(self, model_runner):
+        # One compiled session runs the no-cache branch, then the cache
+        # branch with growing past lengths, then the no-cache branch again,
+        # so each run sizes its outputs anew instead of reusing the last.
+        backend = model_runner.backend
+        if not hasattr(backend, "create_session"):
+            pytest.skip(f"{backend.name} has no create_session")
+        model_path = model_runner._next_subdir() / "model.onnx"
+        model_path.write_bytes(_model().SerializeToString())
+        sess = backend.create_session(str(model_path))
+        rng = np.random.default_rng(0)
+        for use_cache, seq, past_len in [
+            (False, 5, 0),
+            (True, 1, 4),
+            (True, 2, 9),
+            (False, 3, 0),
+        ]:
+            x = rng.standard_normal((seq, _WIDTH)).astype(np.float32)
+            past = rng.standard_normal((past_len, _WIDTH)).astype(np.float32)
+            actual = sess.run(
+                None, {"x": x, "past": past, "use_cache": np.array([use_cache])}
+            )
+            if use_cache:
+                expected = [
+                    np.concatenate([past, x]),
+                    np.zeros((0, _WIDTH), np.float32),
+                ]
+            else:
+                expected = [np.maximum(x, 0), -x]
+            compare_outputs(actual, expected)

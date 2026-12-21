@@ -46,6 +46,7 @@
 #include "mlir/Interfaces/InferTypeOpInterface.h"
 #include "mlir/Interfaces/SideEffectInterfaces.h"
 #include "mlir/Pass/Pass.h"
+#include "mlir/Pass/PassManager.h"
 
 #include "llvm/ADT/DenseMap.h"
 #include "llvm/ADT/SmallBitVector.h"
@@ -586,16 +587,33 @@ private:
       if (isa<RankedTensorType>(in.getType()))
         ins.push_back(in);
 
-    // An operand with one element broadcasts; otherwise shapes must match.
+    // Operands broadcast to the result shape as in ONNX: right-aligned, with
+    // a size-1 dimension repeating its single element.
     auto operandElement = [&](Value operand) -> FailureOr<Value> {
       auto opTy = dyn_cast<RankedTensorType>(operand.getType());
-      if (!opTy || !opTy.hasStaticShape())
+      if (!opTy || !opTy.hasStaticShape() || !ty.hasStaticShape())
         return failure();
       if (opTy.getNumElements() == 1)
         return element(operand, 0, depth + 1);
-      if (opTy.getShape() != ty.getShape())
+      if (opTy.getShape() == ty.getShape())
+        return element(operand, idx, depth + 1);
+      int64_t lead = ty.getRank() - opTy.getRank();
+      if (lead < 0)
         return failure();
-      return element(operand, idx, depth + 1);
+      SmallVector<int64_t> pos(ty.getRank());
+      int64_t rem = idx;
+      for (int64_t d = ty.getRank() - 1; d >= 0; --d) {
+        pos[d] = rem % ty.getDimSize(d);
+        rem /= ty.getDimSize(d);
+      }
+      int64_t opLinear = 0;
+      for (int64_t d = 0; d < opTy.getRank(); ++d) {
+        int64_t size = opTy.getDimSize(d);
+        if (size != 1 && size != ty.getDimSize(lead + d))
+          return failure();
+        opLinear = opLinear * size + (size == 1 ? 0 : pos[lead + d]);
+      }
+      return element(operand, opLinear, depth + 1);
     };
 
     // Arithmetic is rebuilt at index width; the branch computes it at the
@@ -774,9 +792,19 @@ static FailureOr<Value> resolveBranchDim(OpBuilder &b, IfResultDimOp op,
     return failure();
   }
   auto ret = dyn_cast<func::ReturnOp>(branch.getBody().front().getTerminator());
-  unsigned resultIdx = op.getResultIndex();
-  if (!ret || resultIdx >= ret.getNumOperands())
+  if (!ret) {
+    op.emitOpError("cannot size If output ")
+        << op.getResultIndex() << ": branch " << branch.getName()
+        << " does not end in func.return";
     return failure();
+  }
+  unsigned resultIdx = op.getResultIndex();
+  if (resultIdx >= ret.getNumOperands()) {
+    op.emitOpError("result_index ")
+        << resultIdx << " is out of range: branch " << branch.getName()
+        << " returns " << ret.getNumOperands() << " values";
+    return failure();
+  }
   BranchDimResolver resolver(b, branch, op.getCaptures(), allowMemorySources);
   FailureOr<Value> size = resolver.dim(ret.getOperand(resultIdx), op.getDim());
   if (failed(size)) {
@@ -815,12 +843,31 @@ static FailureOr<Value> resolveBranchDim(OpBuilder &b, IfResultDimOp op,
 
 struct ResolveIfResultDimsPass
     : public impl::ResolveIfResultDimsPassBase<ResolveIfResultDimsPass> {
+  using Base::Base;
   ResolveIfResultDimsPass() = default;
-  explicit ResolveIfResultDimsPass(bool allowMemorySources)
-      : allowMemorySources(allowMemorySources) {}
+  ResolveIfResultDimsPass(bool allowMemorySources, bool inferShapesFirst)
+      : allowMemorySources(allowMemorySources) {
+    inferShapes = inferShapesFirst;
+  }
+
+  void getDependentDialects(DialectRegistry &registry) const override {
+    Base::getDependentDialects(registry);
+    createInferShapesPass()->getDependentDialects(registry);
+  }
 
   void runOnOperation() override {
     ModuleOp module = getOperation();
+    bool any = module
+                   .walk([](IfResultDimOp) { return WalkResult::interrupt(); })
+                   .wasInterrupted();
+    if (!any)
+      return;
+    if (inferShapes) {
+      OpPassManager infer(ModuleOp::getOperationName());
+      infer.addPass(createInferShapesPass());
+      if (failed(runPipeline(infer, module)))
+        return signalPassFailure();
+    }
     SmallVector<IfResultDimOp> ops;
     module.walk([&](IfResultDimOp op) { ops.push_back(op); });
 
@@ -862,8 +909,10 @@ struct ResolveIfResultDimsPass
 
 } // namespace
 
-std::unique_ptr<Pass> createResolveIfResultDimsPass(bool allowMemorySources) {
-  return std::make_unique<ResolveIfResultDimsPass>(allowMemorySources);
+std::unique_ptr<Pass> createResolveIfResultDimsPass(bool allowMemorySources,
+                                                    bool inferShapes) {
+  return std::make_unique<ResolveIfResultDimsPass>(allowMemorySources,
+                                                   inferShapes);
 }
 
 } // namespace hip

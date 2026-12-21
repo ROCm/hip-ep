@@ -334,20 +334,28 @@ LogicalResult OnnxIfOutlinePass::outlineIf(Operation *ifOp, unsigned &counter) {
   if (thenYield->getNumOperands() != elseYield->getNumOperands())
     return ifOp->emitOpError("then/else yield operand count mismatch");
 
-  llvm::SetVector<Value> usedAbove;
-  if (failed(collectBranchCaptures(thenRegion, usedAbove)) ||
-      failed(collectBranchCaptures(elseRegion, usedAbove)))
+  llvm::SetVector<Value> thenAbove;
+  llvm::SetVector<Value> elseAbove;
+  if (failed(collectBranchCaptures(thenRegion, thenAbove)) ||
+      failed(collectBranchCaptures(elseRegion, elseAbove)))
     return ifOp->emitOpError("failed to collect branch captures");
 
+  // Each branch gets copies of only the small constants it reads.
   llvm::SetVector<Value> capturesUnion;
-  SmallVector<Operation *> sunkConstants;
-  for (Value v : usedAbove) {
-    Operation *def = v.getDefiningOp();
-    if (def && isSmallConstant(def))
-      sunkConstants.push_back(def);
-    else
-      capturesUnion.insert(v);
-  }
+  SmallVector<Operation *> thenConstants;
+  SmallVector<Operation *> elseConstants;
+  auto split = [&](const llvm::SetVector<Value> &above,
+                   SmallVectorImpl<Operation *> &sunk) {
+    for (Value v : above) {
+      Operation *def = v.getDefiningOp();
+      if (def && isSmallConstant(def))
+        sunk.push_back(def);
+      else
+        capturesUnion.insert(v);
+    }
+  };
+  split(thenAbove, thenConstants);
+  split(elseAbove, elseConstants);
 
   std::string thenFnName;
   std::string elseFnName;
@@ -355,11 +363,11 @@ LogicalResult OnnxIfOutlinePass::outlineIf(Operation *ifOp, unsigned &counter) {
   llvm::ArrayRef<Value> signatureCaptures = capturesUnion.getArrayRef();
 
   if (failed(outlineBranch(thenRegion, loc, module, parentFn, "_if_then_n",
-                           counter, signatureCaptures, sunkConstants,
+                           counter, signatureCaptures, thenConstants,
                            thenFnName)))
     return ifOp->emitOpError("failed to outline then_branch");
   if (failed(outlineBranch(elseRegion, loc, module, parentFn, "_if_else_n",
-                           counter, signatureCaptures, sunkConstants,
+                           counter, signatureCaptures, elseConstants,
                            elseFnName)))
     return ifOp->emitOpError("failed to outline else_branch");
 

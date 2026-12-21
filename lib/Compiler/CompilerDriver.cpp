@@ -675,10 +675,11 @@ bool CompilerDriver::runMLIRPasses(
           mlir::hip::createDecomposeConvTransposePass());
       // Size dynamic hip.if outputs while the caller-side shape arithmetic is
       // still plain HIP ops; the rocMLIR fusion may outline it into opaque
-      // hip.rocmlir kernels. The tail's run is then a no-op.
-      headPm.addPass(mlir::hip::createInferShapesPass());
-      headPm.addPass(
-          mlir::hip::createResolveIfResultDimsPass(fileSystem_ != nullptr));
+      // hip.rocmlir kernels. The tail's run is then a no-op. The pass runs
+      // hip-infer-shapes first only when there is a dynamic hip.if output,
+      // so other models reach the fusion with the IR they had before.
+      headPm.addPass(mlir::hip::createResolveIfResultDimsPass(
+          fileSystem_ != nullptr, /*inferShapes=*/true));
       headPm.addPass(mlir::createCanonicalizerPass());
       mlir::hip::FuseRocMlirAnchorPassOptions fuseOpts;
       fuseOpts.arch = mlir::hip::resolveRocMlirArch();
