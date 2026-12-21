@@ -19,10 +19,10 @@ Supported and measured:
 Half of each converted cache is the unused value cache, see
 [Limitations](#limitations).
 
-On gfx1151 (Strix Halo), decode at a 16k text context gets 2.5x faster on
-Mistral-Small-4 (28.0 instead of 70.2 ms per token) and 2.7x on GLM-4.7-Flash
-(33.0 instead of 90.3 ms). Prefill is at most about 1.5% slower (at 16k). At
-a 128-token context, decode is 2.5% slower on Mistral-Small-4 and 19% slower
+On gfx1151 (Strix Halo), decode at a 16k text context gets 2.6x faster on
+Mistral-Small-4 (26.3 instead of 68.4 ms per token) and 2.9x on GLM-4.7-Flash
+(31.5 instead of 90.6 ms). Prefill is at most about 1.7% slower (at 16k). At
+a 128-token context, decode is 1.3% slower on Mistral-Small-4 and 8.6% slower
 on GLM-4.7-Flash; see [Measuring](#measuring).
 
 ## What it does
@@ -47,13 +47,9 @@ and the `Attention` with one `hip.mla_attention` per layer.
 
 The converter reads the geometry (heads, nope, rope, v and latent widths)
 from the graph and refuses any layer that doesn't have the MLA expansion it
-expects. `kv_b_proj` is split into its `k_nope` and `v` rows:
-
-- Symmetric int4 (Mistral-Small-4) stays int4 `MatMulNBits`.
-- int4 with zero points (GLM-4.7-Flash) becomes fp16 `MatMul` weights,
-  because the `hip.mla_attention` fusion takes no zero points. The fused op
-  dequantizes int4 weights to fp16 itself, so this changes nothing at
-  runtime, but it makes the new data file larger (411 MiB for GLM).
+expects. `kv_b_proj` is split into its `k_nope` and `v` rows, which stay
+int4 `MatMulNBits` with their scales and, for GLM-4.7-Flash (GPTQ asym),
+their zero points. Decode runs on those int4 rows.
 
 The Mistral-Small-4 export carries the residual stream scaled by 1/16
 (without it, the BOS token overflows fp16 and every chat prompt returns NaN
@@ -71,9 +67,16 @@ scaling.
   model directory. `--copy-data` copies it instead.
 - Running the result on hip-ep needs ONNX `TensorScatter` and
   `nonpad_kv_seqlen` `Attention` support to compile it, and the
-  `hip.mla_attention` op with its fusion for the speedup above. GLM-4.7-Flash
-  gets a fused decode kernel for its geometry with #2269; without it, decode
-  takes the decomposed path, which the GLM figures below use unless noted.
+  `hip.mla_attention` op with its fusion for the speedup above.
+  - Decode runs on the int4 rows with #2292; without it, they go through
+    hipBLASLt on fp16 copies.
+  - The fusion accepts GLM-4.7-Flash's zero points with #2293. Without it,
+    the GLM layers become `hip.gqa_cached` over K/V expanded at every step:
+    correct, but decode takes 27.3 instead of 21.7 ms per token at 128
+    tokens.
+  - GLM-4.7-Flash gets a fused decode kernel for its geometry with #2269.
+    Without it, decode takes the decomposed path, which the GLM figures
+    below use.
 
 ## Usage
 
@@ -94,7 +97,7 @@ for Mistral-Small-4, and for GLM-4.7-Flash:
 
 ```
 geometry: heads=20 nope=192 rope=64 v=256 latent=512
-latent cache: rewrote 47 attention layers, mla_latent.data 411 MiB
+latent cache: rewrote 47 attention layers, mla_latent.data 119 MiB
 wrote <mla model dir> (2762 nodes)
 ```
 
@@ -140,16 +143,15 @@ Rep 1, decode in ms per token (median of 64 steps), prefill in seconds:
 
 | Model | 128: prefill | 128: decode | 2048: prefill | 2048: decode | 16384: prefill | 16384: decode |
 |---|---:|---:|---:|---:|---:|---:|
-| Mistral-Small-4 export | 0.30 | 24.74 | 1.47 | 30.20 | 11.47 | 70.18 |
-| Mistral-Small-4 MLA | 0.23 | 25.37 | 1.43 | 25.95 | 11.62 | 27.96 |
-| GLM-4.7-Flash export | 0.115 | 19.68 | 1.004 | 29.05 | 15.13 | 90.27 |
-| GLM-4.7-Flash MLA | 0.112 | 23.34 | 0.954 | 24.41 | 15.34 | 32.97 |
-| GLM-4.7-Flash MLA, #2269 | | 21.7 | | 22.5 | | 26.5 |
+| Mistral-Small-4 export | 0.242 | 23.31 | 1.42 | 28.70 | 11.52 | 68.44 |
+| Mistral-Small-4 MLA | 0.237 | 23.61 | 1.41 | 24.30 | 11.71 | 26.33 |
+| GLM-4.7-Flash export | 0.114 | 20.01 | 1.02 | 29.05 | 15.31 | 90.63 |
+| GLM-4.7-Flash MLA | 0.112 | 21.74 | 0.96 | 22.98 | 15.55 | 31.48 |
 
-The GLM-4.7-Flash rows are the mean of two interleaved rounds on one build.
-The remaining gap at 128 tokens comes from the fp16 up-projections, which
-the fused decode reads in full: about 9.2 MB per layer, against about 2.7 MB
-for the original int4 `kv_b_proj`.
+Each row is the mean of two interleaved rounds, all on one hip-ep build with
+#2292 and #2293. GLM-4.7-Flash takes the decomposed decode path here. On an
+older build with fp16 `k_b` / `v_b` rows, #2269's fused kernel took GLM
+decode from 23.3 to 21.7 ms at 128 tokens and from 33.0 to 26.5 ms at 16k.
 
 `eval_logits.py` records teacher-forced logits, so two models (or two builds)
 can be compared by NLL, top-1 agreement and KL:
@@ -178,10 +180,10 @@ reporting CPU numbers. Set `HIPDNN_EP_STRICT=` (empty) to allow the fallback.
 - **Numerics.** The fused decode reorders the math (absorbed `W_k` / `W_v`),
   so logits are not bit-identical to the export. Over 1024 teacher-forced
   tokens of the CI's `prompt_16k.txt`:
-  - Mistral-Small-4, with BOS: mean KL against the export 0.017, top-1
-    agreement 96.1%, perplexity 7.11 vs 7.12. The top-4 MoE routing turns
-    small rounding differences into a few high-KL tokens (max KL 3.9).
-  - GLM-4.7-Flash, after a 256-token context: mean KL 0.00095, top-1
-    agreement 98.7%, perplexity 6.629 vs 6.614.
+  - Mistral-Small-4, with BOS: mean KL against the export 0.022, top-1
+    agreement 96.0%, perplexity 7.17 vs 7.12. The top-4 MoE routing turns
+    small rounding differences into a few high-KL tokens (max KL 3.8).
+  - GLM-4.7-Flash, after a 256-token context: mean KL 0.00094, top-1
+    agreement 99.0%, perplexity 6.626 vs 6.614.
 
   Repeated runs of one model are bit-identical.

@@ -20,10 +20,9 @@ every key cache with a value cache of the same shape, so the value cache is a
 copy of the key cache that the graph never reads.
 
 The geometry (H, nope, rope, v and latent widths) is read from the graph.
-A symmetric int4 kv_b_proj keeps its int4 rows. One with zero points (GPTQ
-asym, as in GLM-4.7-Flash) is dequantized to fp16 MatMul weights, because
-hip.mla_attention's fusion takes no zero points; it dequantizes int4 to fp16
-itself, so this changes nothing at runtime.
+The k_nope and v rows of kv_b_proj stay int4 MatMulNBits with their scales
+and, for GPTQ asym exports such as GLM-4.7-Flash, their zero points.
+hip.mla_attention runs decode on those int4 rows.
 
 A Mistral-Small-4 source must be an export with a residual-scaled decoder
 (the fix for the fp16 overflow on the BOS token).
@@ -199,39 +198,30 @@ def write_genai_configs(src, dst, width):
 def split_kv_b(node, init, sdir, H, dn, dv):
     """kv_b_proj MatMulNBits -> the k_nope and v rows. Rows are head-major
     [h][dn k_nope | dv v] and blocks run along K, so selecting rows keeps
-    every block intact. Without zero points each part is (packed, scales) of
-    an int4 MatMulNBits; with zero points it is one fp16 MatMul weight
-    [L, n]."""
+    every block intact. Each part is (packed, scales) of an int4
+    MatMulNBits, plus the packed uint8 zero points when the source has
+    them."""
     attrs = {a.name: helper.get_attribute_value(a) for a in node.attribute}
     n = H * (dn + dv)
     if attrs["bits"] != 4 or len(node.input) not in (3, 4):
         fail(f"{node.name}: expected an int4 kv_b_proj without g_idx or bias")
     if attrs["N"] != n:
         fail(f"{node.name}: kv_b_proj N={attrs['N']}, expected {H} x ({dn} + {dv})")
+    if len(node.input) == 4 and init[node.input[3]].data_type != TensorProto.UINT8:
+        fail(f"{node.name}: expected packed uint8 zero points")
     rows = np.arange(n).reshape(H, dn + dv)
     sels = (rows[:, :dn].reshape(-1), rows[:, dn:].reshape(-1))
-    q = read_tensor(init[node.input[1]], sdir)
-    s = read_tensor(init[node.input[2]], sdir)
-    if len(node.input) == 3:
-        s2 = s.reshape(n, -1)
-        out = []
-        for sel in sels:
-            ss = (
-                s2[sel].reshape((len(sel),) + s.shape[1:])
-                if s.ndim > 1
-                else s2[sel].reshape(-1)
-            )
-            out.append((np.ascontiguousarray(q[sel]), np.ascontiguousarray(ss)))
-        return out, attrs
-    k, blk = attrs["K"], attrs["block_size"]
-    nb = k // blk
-    q = q.reshape(n, nb, blk // 2)
-    s = s.reshape(n, nb).astype(np.float32)
-    z = read_tensor(init[node.input[3]], sdir).reshape(n, -1)
-    w = np.stack([q & 0xF, q >> 4], axis=-1).reshape(n, nb, blk).astype(np.float32)
-    zp = np.stack([z & 0xF, z >> 4], axis=-1).reshape(n, -1)[:, :nb].astype(np.float32)
-    w = ((w - zp[:, :, None]) * s[:, :, None]).reshape(n, k)
-    return [(np.ascontiguousarray(w[sel].T.astype(np.float16)),) for sel in sels], attrs
+    tensors = [read_tensor(init[name], sdir) for name in node.input[1:]]
+    out = []
+    for sel in sels:
+        part = []
+        for t in tensors:
+            # Scales and zero points may be flat [n * blocks].
+            rows_t = t.reshape(n, -1)[sel]
+            shape = (len(sel),) + t.shape[1:] if t.ndim > 1 else (-1,)
+            part.append(np.ascontiguousarray(rows_t.reshape(shape)))
+        out.append(tuple(part))
+    return out, attrs
 
 
 def mla_consts(H, dn, R, L):
@@ -294,11 +284,10 @@ def mla_layer_nodes(
     )
 
     def mm(key, o, n_):
-        if key + "_s" not in w:
-            return mk("MatMul", [p + "c", w[key]], o)
+        zp = [w[key + "_zp"]] if key + "_zp" in w else []
         return helper.make_node(
             "MatMulNBits",
-            [p + "c", w[key], w[key + "_s"]],
+            [p + "c", w[key], w[key + "_s"], *zp],
             [p + o],
             name=p + o,
             domain="com.microsoft",
@@ -391,7 +380,7 @@ def to_latent_cache(g, sdir):
         parts, nbits = split_kv_b(kvb, init, sdir, H, dn, dv)
         names = {}
         for key, part in zip(("kb", "vb"), parts):
-            for sfx, arr in zip(("", "_s"), part):
+            for sfx, arr in zip(("", "_s", "_zp"), part):
                 dt = TensorProto.UINT8 if arr.dtype == np.uint8 else F16
                 consts.append(
                     external_tensor(
