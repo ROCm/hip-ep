@@ -811,6 +811,9 @@ static int initialize_state_handles(RuntimeState **out_state,
   state->seqlens_k_cached_valid = false;
   state->seqlens_k_cached_val = 0;
   state->seqlens_k_cached_ptr = nullptr;
+  state->seqlens_k_hint_valid = false;
+  state->seqlens_k_hint_advanced = false;
+  state->seqlens_k_hint = 0;
   state->sai_past_len_cached_valid = false;
   state->sai_past_len_cached_val = 0;
   state->sai_past_len_cached_ptr = nullptr;
@@ -1814,6 +1817,7 @@ extern "C"
   }
   state->seqlens_k_cached_valid = false;
   state->seqlens_k_cached_ptr = nullptr;
+  state->seqlens_k_hint_advanced = false;
   state->sai_past_len_cached_valid = false;
   state->sai_past_len_cached_ptr = nullptr;
   // Publish the session stream for ABI-fixed helpers (memrefCopy) that run

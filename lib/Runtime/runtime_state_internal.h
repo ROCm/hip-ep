@@ -321,6 +321,15 @@ struct RuntimeState {
   int32_t seqlens_k_cached_val;
   const void *seqlens_k_cached_ptr;
 
+  // Host estimate of seqlens_k for B == 1 in-place decode, where the value
+  // only selects a tuned kernel config (kernels read the device value). Set
+  // by every exact read and advanced once per Compute() otherwise, so steady
+  // decode never drains the stream for it. Drift (e.g. a rewind) affects
+  // config choice only.
+  bool seqlens_k_hint_valid;
+  bool seqlens_k_hint_advanced;
+  int32_t seqlens_k_hint;
+
   // SparseAttentionIndexer past_sequence_length, same lifetime as above.
   bool sai_past_len_cached_valid;
   int32_t sai_past_len_cached_val;
