@@ -545,6 +545,28 @@ single source of truth for LLVM/MLIR/LLD, protobuf, flatbuffers, ONNX Runtime
 and TheRock. To move to a newer version, edit the relevant line there; the next
 configure picks it up (rebuilding from source, or re-resolving from your prefix).
 
+### Rebuild the Windows TheRock SDK (maintainers only)
+
+Normal builds use the pinned SDK. Pushes, pull requests and merge groups never
+start the [Windows TheRock SDK Selfbuild](../.github/workflows/windows-sdk-selfbuild.yml)
+workflow. To build the package from the pinned ROCm sources, select **Actions →
+Windows TheRock SDK Selfbuild → Run workflow** on `main`, or run:
+
+```bash
+gh workflow run windows-sdk-selfbuild.yml -R ROCm/hip-ep --ref main
+```
+
+The self-hosted Windows x64 runner needs VS 2022 with C++ and the Windows SDK,
+Git with permission to create symlinks, `curl.exe`, `tar.exe` and space for a
+full LLVM build. The default label is `StrixHalo-Staging`; set the repository
+variable `THEROCK_SDK_RUNNER` to use another prepared runner label. The workflow
+sets up Python 3.12, CMake, Ninja and sccache.
+
+Download the verified `.tar.gz` from the run's **Artifacts** within seven days
+(`gh run download <run-id> -R ROCm/hip-ep -D sdk-artifacts`). The archive has a
+single `rocm/` root. Its SHA-256 is in the **Pack SDK tarball** log. This workflow
+does not publish a release or update `therock_windows` in `cmake/deps.txt`.
+
 ## Troubleshooting
 
 ### CMake builds LLVM from source unexpectedly (slow cold configure)
