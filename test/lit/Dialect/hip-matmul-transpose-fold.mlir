@@ -141,3 +141,22 @@ func.func @gemm_fold(%ctx: !hip.context, %a: tensor<4x8xf32>,
                       outs(%o : tensor<4x16xf32>) : tensor<4x16xf32>
   return %r : tensor<4x16xf32>
 }
+
+// -----
+
+// An i32 hip.matmul keeps its transpose: its lowering rejects transpose flags.
+// CHECK-LABEL: func.func @i32_matmul_kept
+// CHECK:         hip.transpose
+// CHECK:         hip.matmul
+// CHECK-NOT:     transB = 1
+func.func @i32_matmul_kept(%ctx: !hip.context, %a: tensor<4x8xi32>,
+                           %b: tensor<16x8xi32>) -> tensor<4x16xi32> {
+  %e = tensor.empty() : tensor<8x16xi32>
+  %bt = hip.transpose(%ctx) ins(%b : tensor<16x8xi32>)
+                            outs(%e : tensor<8x16xi32>)
+                            {perm = [1, 0]} : tensor<8x16xi32>
+  %o = tensor.empty() : tensor<4x16xi32>
+  %r = hip.matmul(%ctx) ins(%a, %bt : tensor<4x8xi32>, tensor<8x16xi32>)
+                        outs(%o : tensor<4x16xi32>) : tensor<4x16xi32>
+  return %r : tensor<4x16xi32>
+}

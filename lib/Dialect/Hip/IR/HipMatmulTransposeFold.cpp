@@ -30,6 +30,8 @@
 
 #include "llvm/ADT/SmallVector.h"
 
+#include <type_traits>
+
 using namespace mlir;
 using namespace mlir::hip;
 
@@ -69,6 +71,12 @@ struct FoldTransposeIntoOperands : public OpRewritePattern<OpT> {
                                 PatternRewriter &rewriter) const override {
     if (op->getNumResults() != 1)
       return rewriter.notifyMatchFailure(op, "not in tensor form");
+
+    // The i32 matmul lowering takes no transpose flags (MatmulLowering.cpp).
+    if constexpr (std::is_same_v<OpT, MatmulOp>) {
+      if (cast<ShapedType>(op.getA().getType()).getElementType().isInteger(32))
+        return rewriter.notifyMatchFailure(op, "i32 matmul has no transpose");
+    }
 
     Value a = GetA::get(op);
     Value b = GetB::get(op);
