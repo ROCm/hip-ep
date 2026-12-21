@@ -15,11 +15,13 @@
 #include <llvm/Bitcode/BitcodeWriter.h>
 #include <llvm/IR/DataLayout.h>
 #include <llvm/IR/Module.h>
+#include <llvm/IR/PassInstrumentation.h>
 #include <llvm/IR/Verifier.h>
 #include <llvm/Passes/PassBuilder.h>
 #include <llvm/Support/FileSystem.h>
 #include <llvm/Support/raw_ostream.h>
 #include <llvm/TargetParser/Triple.h>
+#include <llvm/Transforms/IPO/CalledValuePropagation.h>
 
 #if HIPDNN_EP_ENABLE_NATIVE_ARTIFACTS
 #include <llvm/Bitcode/BitcodeReader.h>
@@ -97,8 +99,19 @@ void LLVMBackend::optimizeLLVMIR(llvm::Module *module, int optLevel,
     return;
   }
 
+  // PassBuilder has no switch for CalledValuePropagation. It is an optional
+  // pass (not isRequired), so a should-run callback leaves it out. The
+  // callbacks must outlive the analysis managers that reference them.
+  llvm::PassInstrumentationCallbacks callbacks;
+  if (skipCalledValuePropagation)
+    callbacks.registerShouldRunOptionalPassCallback(
+        [](llvm::StringRef pass, llvm::IRUnitRef) {
+          return pass != llvm::CalledValuePropagationPass::name();
+        });
+
   // Create pass builder with optimization level
-  llvm::PassBuilder PB;
+  llvm::PassBuilder PB(nullptr, llvm::PipelineTuningOptions(), std::nullopt,
+                       &callbacks);
 
   // Create analysis managers
   llvm::LoopAnalysisManager LAM;
@@ -121,33 +134,6 @@ void LLVMBackend::optimizeLLVMIR(llvm::Module *module, int optLevel,
     MPM = PB.buildPerModuleDefaultPipeline(llvm::OptimizationLevel::O2);
   } else if (optLevel == 3) {
     MPM = PB.buildPerModuleDefaultPipeline(llvm::OptimizationLevel::O3);
-  }
-
-  // The same pipeline without CalledValuePropagation: PassBuilder has no
-  // switch for it, so the pipeline is printed by pass name (a PassBuilder
-  // constructed with instrumentation callbacks registers the names), the
-  // pass dropped, and the text parsed back.
-  if (skipCalledValuePropagation) {
-    llvm::PassInstrumentationCallbacks callbacks;
-    llvm::PassBuilder named(nullptr, llvm::PipelineTuningOptions(),
-                            std::nullopt, &callbacks);
-    std::string text;
-    llvm::raw_string_ostream os(text);
-    MPM.printPipeline(os, [&](llvm::StringRef name) -> llvm::StringRef {
-      return callbacks.getPassNameForClassName(name);
-    });
-    os.flush();
-    for (llvm::StringRef pass :
-         {"called-value-propagation,", ",called-value-propagation"})
-      if (size_t at = text.find(pass.str()); at != std::string::npos)
-        text.erase(at, pass.size());
-    llvm::ModulePassManager reduced;
-    if (llvm::Error error = PB.parsePassPipeline(reduced, text)) {
-      // The default pipeline, then: slower, the same code.
-      llvm::consumeError(std::move(error));
-    } else {
-      MPM = std::move(reduced);
-    }
   }
 
   // Run optimization passes
