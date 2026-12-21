@@ -101,22 +101,22 @@
 
 # ---------------------------------------------------------------------------
 # PyTorch frontend: Torch dialect import, the C ABI, the torch.compile backend
-# and pytorch-ep-hip wheel, their tests, examples, docs and CI workflow. The
+# and pytorch-hip wheel, their tests, examples, docs and CI workflow. The
 # code is shared with the core maintainers. These rules override the
 # /test/lit/, /include/hip-c/ and /docs/design/ rules above, so keep this
 # section below them.
 # ---------------------------------------------------------------------------
-/lib/Frontend/PyTorch/                    @akj10 @jandre-amd @noors-amd @guwacAMD @fhanuman @edelaye @qianglin-amd @amd-bqiao @mingyueliuh
-/test/lit/Frontend/PyTorch/               @akj10 @jandre-amd @noors-amd @guwacAMD @fhanuman @edelaye @qianglin-amd @amd-bqiao @mingyueliuh
-/test/pytorch/                            @akj10 @jandre-amd @noors-amd @guwacAMD @fhanuman @edelaye @qianglin-amd @amd-bqiao @mingyueliuh
-/include/hip-c/pytorch_backend.h          @akj10 @jandre-amd @noors-amd @guwacAMD @fhanuman @edelaye @qianglin-amd @amd-bqiao @mingyueliuh
-/python/pytorch_ep_hip/                   @akj10 @jandre-amd @noors-amd @guwacAMD @fhanuman @edelaye @qianglin-amd @amd-bqiao @mingyueliuh
-/python/pytorch_ep_hip.pyproject.toml.in  @akj10 @jandre-amd @noors-amd @guwacAMD @fhanuman @edelaye @qianglin-amd @amd-bqiao @mingyueliuh
-/python/PyTorchWheel.cmake                @akj10 @jandre-amd @noors-amd @guwacAMD @fhanuman @edelaye @qianglin-amd @amd-bqiao @mingyueliuh
-/python/examples/pytorch_*                @akj10 @jandre-amd @noors-amd @guwacAMD @fhanuman @edelaye @qianglin-amd @amd-bqiao @mingyueliuh
-/docs/design/pytorch-*                    @akj10 @jandre-amd @noors-amd @guwacAMD @fhanuman @edelaye @qianglin-amd @amd-bqiao @mingyueliuh
-/docs/pytorch_compile_backend.md          @akj10 @jandre-amd @noors-amd @guwacAMD @fhanuman @edelaye @qianglin-amd @amd-bqiao @mingyueliuh
-/.github/workflows/windows-pytorch.yml    @akj10 @jandre-amd @noors-amd @guwacAMD @fhanuman @edelaye @qianglin-amd @amd-bqiao @mingyueliuh
+/lib/Frontend/PyTorch/                  @akj10 @jandre-amd @noors-amd @guwacAMD @fhanuman @edelaye @qianglin-amd @amd-bqiao @mingyueliuh
+/test/lit/Frontend/PyTorch/             @akj10 @jandre-amd @noors-amd @guwacAMD @fhanuman @edelaye @qianglin-amd @amd-bqiao @mingyueliuh
+/test/pytorch/                          @akj10 @jandre-amd @noors-amd @guwacAMD @fhanuman @edelaye @qianglin-amd @amd-bqiao @mingyueliuh
+/include/hip-c/pytorch_backend.h        @akj10 @jandre-amd @noors-amd @guwacAMD @fhanuman @edelaye @qianglin-amd @amd-bqiao @mingyueliuh
+/python/pytorch_hip/                    @akj10 @jandre-amd @noors-amd @guwacAMD @fhanuman @edelaye @qianglin-amd @amd-bqiao @mingyueliuh
+/python/pytorch_hip.pyproject.toml.in   @akj10 @jandre-amd @noors-amd @guwacAMD @fhanuman @edelaye @qianglin-amd @amd-bqiao @mingyueliuh
+/python/PyTorchWheel.cmake              @akj10 @jandre-amd @noors-amd @guwacAMD @fhanuman @edelaye @qianglin-amd @amd-bqiao @mingyueliuh
+/python/examples/pytorch_*              @akj10 @jandre-amd @noors-amd @guwacAMD @fhanuman @edelaye @qianglin-amd @amd-bqiao @mingyueliuh
+/docs/design/pytorch-*                  @akj10 @jandre-amd @noors-amd @guwacAMD @fhanuman @edelaye @qianglin-amd @amd-bqiao @mingyueliuh
+/docs/pytorch_compile_backend.md        @akj10 @jandre-amd @noors-amd @guwacAMD @fhanuman @edelaye @qianglin-amd @amd-bqiao @mingyueliuh
+/.github/workflows/windows-pytorch.yml  @akj10 @jandre-amd @noors-amd @guwacAMD @fhanuman @edelaye @qianglin-amd @amd-bqiao @mingyueliuh
 
 # ---------------------------------------------------------------------------
 # Automated PR review: the merge-state facts workflow, its scripts, the Copilot
