@@ -1739,6 +1739,13 @@ int wrap_pool(RuntimeState *state, void *input, void *output, void *indices,
               int64_t p1, int64_t p2, int64_t dil0, int64_t dil1, int64_t dil2,
               int64_t storage_order, int64_t ceil_mode, int64_t has_indices,
               int64_t count_include_pad, int64_t p);
+// hip.pool with channels_last: AVERAGE or MAX over K x K windows with stride
+// K (K 2 or 4), no padding and no dilation, on input [N, H, W, C] into output
+// [N, H / K, W / K, C]. data_type: HIPDNN_EP_DATATYPE_* (FLOAT, HALF,
+// BFLOAT16).
+int wrap_pool_tile_nhwc(RuntimeState *state, void *input, void *output,
+                        int64_t data_type, int64_t pool_mode, int64_t N,
+                        int64_t H, int64_t W, int64_t C, int64_t K);
 // hip.pool with quantized I/O (its qdq_* attributes): the arguments of
 // wrap_pool, then the parameters of the two ends. input and output hold codes
 // of data_type (INT8, UINT8, INT16 or UINT16); the kernel dequantizes what it

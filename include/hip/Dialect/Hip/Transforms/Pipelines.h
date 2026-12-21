@@ -183,10 +183,79 @@ void buildHipdnnPipeline(OpPassManager &pm,
 /// options stay the same across tools. With `winograd`, hip-winograd-conv runs
 /// after the sibling merge and takes the convs that the shape rule gates in
 /// before the anchor fusion.
+/// A positive `channelsLast.minSpatial` adds hip-rocmlir-channels-last after
+/// the anchor fusion, before the merge of duplicate kernels; the default (0)
+/// builds the module without it.
+/// Options of the fusion passes that are off by default and have no slot in
+/// the pass options above.
+struct RocMlirFusionExtraOptions {
+  /// hip-winograd-conv's view-read: the kinds of conv inputs a Winograd
+  /// kernel reads in place from the source of a view. Empty: none.
+  std::string winogradViewRead;
+  /// hip-winograd-conv's view-min-spatial: the channels-last layout's
+  /// smallest height x width, for a d2s source.
+  int64_t winogradViewMinSpatial = 0;
+  /// hip-split-conv-over-concat splits (the pass's own conditions decide
+  /// where).
+  bool concatSplit = false;
+  /// hip-winograd-conv's and hip-split-conv-over-concat's layout-params: the
+  /// parameter set of the Winograd gate (ConvLayoutParams.h).
+  std::string layoutParams = "none";
+  /// Their channels-last-gate: the channels-last layout is on, so the gate
+  /// reads the set's lists for that layout.
+  bool winogradChannelsLastGate = false;
+  /// The structural conv merges of ConvFusion.h: hip-merge-conv-add, and
+  /// the shared-reader members of hip-merge-sibling-matmuls.
+  /// hip-split-conv-over-concat then runs last whatever `concatSplit` says,
+  /// to remove the derived marks.
+  bool convFusion = false;
+  /// The passes that can report what they did print it.
+  bool verbose = false;
+};
+
 void addRocMlirFusionPasses(
     OpPassManager &pm, const FuseRocMlirAnchorPassOptions &fuseOptions,
     llvm::StringRef reportPath = "", bool winograd = false,
-    const FuseRocMlirAttentionPassOptions &attentionOptions = {});
+    const FuseRocMlirAttentionPassOptions &attentionOptions = {},
+    const RocMlirChannelsLastPassOptions &channelsLast = {},
+    const RocMlirFusionExtraOptions &extra = {});
+
+/// addRocMlirFusionPasses in three parts, for a caller that decides on
+/// hip-rocmlir-channels-last after seeing what it changed: the passes up to
+/// and including the anchor fusion, then (after the optional channels-last
+/// pass) the merge of duplicate kernels, then the report. Run in that order
+/// they build the same module as addRocMlirFusionPasses.
+void addRocMlirFusionAnchorPasses(
+    OpPassManager &pm, const FuseRocMlirAnchorPassOptions &fuseOptions,
+    llvm::StringRef reportPath = "", bool winograd = false,
+    const FuseRocMlirAttentionPassOptions &attentionOptions = {},
+    const RocMlirFusionExtraOptions &extra = {});
+void addRocMlirFusionFinishPasses(OpPassManager &pm);
+void addRocMlirFusionReportPass(OpPassManager &pm, llvm::StringRef reportPath);
+
+/// The default min-spatial of the channels-last layout. The pass's rules, and
+/// with "auto" the row gate, decide which tensors go NHWC, not a size floor.
+constexpr int64_t kRocMlirChannelsLastGatedMinSpatial = 2;
+
+/// HIPDNN_EP_ROCMLIR_CHANNELS_LAST as the provider reads it. The provider
+/// takes "1" when the variable is unset and the arch's parameter set has
+/// layoutDefaultOn (ConvLayoutParams.h), else "0". Empty, "0" and "off" keep
+/// NCHW: the module is the one built without the pass. "1" and
+/// "on" turn the layout on: every tensor the pass's rules qualify is stored
+/// NHWC, and a kernel without a tuned row is searched at session creation
+/// like any other ("force" is the same; "force:<n>" / "<n>", n >= 2, also set
+/// the smallest height x width). "auto" adds the row gate: a tensor between
+/// two convolution kernels is stored NHWC only when its producer and its
+/// readers then have tuned problem-cache rows, per edge ("auto:<n>" sets the
+/// smallest height x width). "auto-model" / "auto-model:<n>" gate the whole
+/// model instead: NHWC only when every kernel the pass changes has a row.
+struct RocMlirChannelsLastSetting {
+  int64_t minSpatial = 0;
+  bool gated = false;
+  bool perEdge = false;
+};
+RocMlirChannelsLastSetting
+parseRocMlirChannelsLastSetting(llvm::StringRef value);
 
 struct RocMlirFusionPipelineOptions
     : PassPipelineOptions<RocMlirFusionPipelineOptions> {
@@ -229,6 +298,62 @@ struct RocMlirFusionPipelineOptions
       *this, "report",
       llvm::cl::desc("Append the fusion report records to this file"),
       llvm::cl::init("")};
+  Option<int64_t> channelsLastMinSpatial{
+      *this, "channels-last-min-spatial",
+      llvm::cl::desc("Run hip-rocmlir-channels-last (ungated) with this "
+                     "min-spatial on channels-last-accel-types; 0 is off"),
+      llvm::cl::init(0)};
+  ListOption<std::string> channelsLastAccelTypes{
+      *this, "channels-last-accel-types",
+      llvm::cl::desc("Element types hip-rocmlir-channels-last stores "
+                     "channels-last (the types the arch runs on matrix "
+                     "cores)")};
+  Option<bool> channelsLastWinogradStore{
+      *this, "channels-last-winograd-store",
+      llvm::cl::desc("With channels-last, shape-class Winograd convs store "
+                     "channels-last"),
+      llvm::cl::init(false)};
+  Option<std::string> channelsLastLayoutParams{
+      *this, "channels-last-layout-params",
+      llvm::cl::desc("The parameter set channels-last-winograd-load=params "
+                     "reads (an arch name or a key of ConvLayoutParams.cpp)"),
+      llvm::cl::init("none")};
+  Option<std::string> channelsLastWinogradLoad{
+      *this, "channels-last-winograd-load",
+      llvm::cl::desc("With channels-last, the shape-class Winograd convs "
+                     "that load channels-last inputs: off, params, or "
+                     "<channels>[:all] (hip-rocmlir-channels-last's "
+                     "winograd-load)"),
+      llvm::cl::init("off")};
+  Option<bool> channelsLastWinogradViewLoad{
+      *this, "channels-last-winograd-view-load",
+      llvm::cl::desc("With channels-last, a Winograd conv that reads a "
+                     "DepthToSpace source in place takes it channels-last"),
+      llvm::cl::init(false)};
+  Option<bool> channelsLastPadCarrier{
+      *this, "channels-last-pad-carrier",
+      llvm::cl::desc("With channels-last, pads with compile-time pads carry "
+                     "channels-last tensors"),
+      llvm::cl::init(false)};
+  Option<bool> channelsLastPoolCarrier{
+      *this, "channels-last-pool-carrier",
+      llvm::cl::desc("With channels-last, K x K stride-K average and max "
+                     "pools without padding carry channels-last tensors"),
+      llvm::cl::init(false)};
+  Option<bool> channelsLastResizeCarrier{
+      *this, "channels-last-resize-carrier",
+      llvm::cl::desc("With channels-last, static resizes of H and W carry "
+                     "channels-last tensors"),
+      llvm::cl::init(false)};
+  Option<bool> channelsLastCommuteViews{
+      *this, "channels-last-commute-views",
+      llvm::cl::desc("With channels-last, absorbed nearest-upsample views "
+                     "are read channels-last"),
+      llvm::cl::init(false)};
+  Option<bool> channelsLastKyxc{
+      *this, "channels-last-kyxc",
+      llvm::cl::desc("With channels-last, pass constant filters KYXC"),
+      llvm::cl::init(false)};
 };
 
 /// The rocMLIR fusion as one pipeline, for LIT and hip-mlir-opt.

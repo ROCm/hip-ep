@@ -67,6 +67,8 @@ struct ConvFields {
   std::string inputFusions;
   std::string outputFusions;
   std::string supportsSplitK;
+  // The " -outputOrder=" the autotuner appends for a fused output transpose.
+  std::string outputOrder;
 };
 
 struct GemmShape {
@@ -234,6 +236,7 @@ std::optional<ConvFields> parseConvProblem(std::string key) {
   fields.inputFusions = parseEqualsFlag(conv, "-inputFusions=").value_or("");
   fields.outputFusions = parseEqualsFlag(conv, "-outputFusions=").value_or("");
   fields.supportsSplitK = parseWordFlag(conv, "-supportsSplitK ").value_or("");
+  fields.outputOrder = parseEqualsFlag(conv, "-outputOrder=").value_or("");
   return fields;
 }
 
@@ -278,7 +281,8 @@ bool sameGroup(const ConvFields &query, const ConvFields &row) {
     return false;
   return query.inputFusions == row.inputFusions &&
          query.outputFusions == row.outputFusions &&
-         query.supportsSplitK == row.supportsSplitK;
+         query.supportsSplitK == row.supportsSplitK &&
+         query.outputOrder == row.outputOrder;
 }
 
 // The distances are doubles end to end. A weight that fits a float, up to
@@ -307,6 +311,7 @@ struct FusionFields {
   std::string inputFusions;
   std::string outputFusions;
   std::string supportsSplitK;
+  std::string outputOrder;
 };
 
 struct Axes {
@@ -358,6 +363,7 @@ FusionFields parseFusions(std::string_view body) {
   fusions.inputFusions = parseEqualsFlag(body, "-inputFusions=").value_or("");
   fusions.outputFusions = parseEqualsFlag(body, "-outputFusions=").value_or("");
   fusions.supportsSplitK = parseWordFlag(body, "-supportsSplitK ").value_or("");
+  fusions.outputOrder = parseEqualsFlag(body, "-outputOrder=").value_or("");
   return fusions;
 }
 
@@ -382,7 +388,8 @@ bool sameOptionalInt(const std::optional<int64_t> &query,
 bool sameFusions(const FusionFields &query, const FusionFields &row) {
   return query.inputFusions == row.inputFusions &&
          query.outputFusions == row.outputFusions &&
-         query.supportsSplitK == row.supportsSplitK;
+         query.supportsSplitK == row.supportsSplitK &&
+         query.outputOrder == row.outputOrder;
 }
 
 bool parseIntList(std::string_view text, std::vector<int64_t> &out) {
@@ -2237,6 +2244,27 @@ findNearestConvTune(std::string_view problemKey,
                          weightM, weightN, weightK, parseGemmProblem,
                          sameGemmGroup, gemmAxes, gemmTileLegal);
   return std::nullopt;
+}
+
+std::string_view withoutOutputOrder(std::string_view problemKey) {
+  const size_t at = problemKey.find(" -outputOrder=");
+  return at == std::string_view::npos ? problemKey : problemKey.substr(0, at);
+}
+
+std::optional<NearestConvTuneHit>
+findConvTuneForStoreOrder(std::string_view problemKey,
+                          const std::vector<ProblemCacheConvEntry> &entries,
+                          const std::vector<std::string> &rejectedSolutions,
+                          double weightM, double weightN, double weightK,
+                          bool allowNearest, bool plainFallback) {
+  std::optional<NearestConvTuneHit> hit =
+      findNearestConvTune(problemKey, entries, rejectedSolutions, weightM,
+                          weightN, weightK, allowNearest);
+  const std::string_view plain = withoutOutputOrder(problemKey);
+  if (!hit && plainFallback && plain.size() != problemKey.size())
+    hit = findNearestConvTune(plain, entries, rejectedSolutions, weightM,
+                              weightN, weightK, allowNearest);
+  return hit;
 }
 
 } // namespace hip

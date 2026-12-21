@@ -717,7 +717,23 @@ void mlir::hip::buildRocMlirPipeline(
 void mlir::hip::addRocMlirFusionPasses(
     OpPassManager &pm, const FuseRocMlirAnchorPassOptions &fuseOptions,
     llvm::StringRef reportPath, bool winograd,
-    const FuseRocMlirAttentionPassOptions &attentionOptions) {
+    const FuseRocMlirAttentionPassOptions &attentionOptions,
+    const RocMlirChannelsLastPassOptions &channelsLast,
+    const RocMlirFusionExtraOptions &extra) {
+  addRocMlirFusionAnchorPasses(pm, fuseOptions, reportPath, winograd,
+                               attentionOptions, extra);
+  // Before duplicates merge, while every kernel still has one caller.
+  if (channelsLast.minSpatial > 0)
+    pm.addPass(createRocMlirChannelsLastPass(channelsLast));
+  addRocMlirFusionFinishPasses(pm);
+  addRocMlirFusionReportPass(pm, reportPath);
+}
+
+void mlir::hip::addRocMlirFusionAnchorPasses(
+    OpPassManager &pm, const FuseRocMlirAnchorPassOptions &fuseOptions,
+    llvm::StringRef reportPath, bool winograd,
+    const FuseRocMlirAttentionPassOptions &attentionOptions,
+    const RocMlirFusionExtraOptions &extra) {
   // First, on the ops as the importer left them: an attention that arrives
   // as separate ops becomes one region before any pass regroups its ops. The
   // pass chooses the attention anchors, which every pass below reads from
@@ -727,24 +743,104 @@ void mlir::hip::addRocMlirFusionPasses(
     options.report = reportPath.str();
     pm.addNestedPass<func::FuncOp>(createFuseRocMlirAttentionPass(options));
   }
+  // The conv rewrites around an add and a channel concat (ConvFusion.h), in
+  // a fixed order, each once. The add merge first: it takes convs of the
+  // model, not the slices of a merged sibling group.
+  if (extra.convFusion) {
+    MergeConvAddPassOptions addOptions;
+    addOptions.verbose = extra.verbose;
+    pm.addNestedPass<func::FuncOp>(createMergeConvAddPass(addOptions));
+  }
   // Before the quantize preparation, which splits hip.matmul_nbits into the
   // chain the anchor fusion outlines: the merged op is split the same way.
   // Before Winograd too, so a merged sibling conv group stays one rocMLIR conv.
-  pm.addNestedPass<func::FuncOp>(createMergeSiblingMatmulsPass());
-  if (winograd)
-    pm.addNestedPass<func::FuncOp>(createWinogradConvPass());
+  MergeSiblingMatmulsPassOptions siblingOptions;
+  if (extra.convFusion) {
+    siblingOptions.sharedReaders = true;
+    siblingOptions.verbose = extra.verbose;
+  }
+  // The split pass below then leaves a merged conv alone and removes the
+  // mark.
+  siblingOptions.markDerived = extra.concatSplit || extra.convFusion;
+  pm.addNestedPass<func::FuncOp>(createMergeSiblingMatmulsPass(siblingOptions));
+  // After the sibling merge, so the two convs of a split are not merged with
+  // other readers of their inputs into a sliced group; before Winograd, whose
+  // gate then sees each half. It leaves the convs of the add merge alone
+  // (the derived mark) and, as the last pass of the set, removes the marks.
+  if (extra.concatSplit || extra.convFusion) {
+    SplitConvOverConcatPassOptions splitOptions;
+    splitOptions.split = extra.concatSplit;
+    splitOptions.stripDerived = true;
+    splitOptions.winograd = winograd;
+    splitOptions.layoutParams = extra.layoutParams;
+    splitOptions.channelsLastGate = extra.winogradChannelsLastGate;
+    splitOptions.viewRead = extra.winogradViewRead;
+    splitOptions.viewMinSpatial = extra.winogradViewMinSpatial;
+    splitOptions.verbose = extra.verbose;
+    pm.addNestedPass<func::FuncOp>(createSplitConvOverConcatPass(splitOptions));
+  }
+  if (winograd) {
+    WinogradConvPassOptions winogradOptions;
+    winogradOptions.viewRead = extra.winogradViewRead;
+    winogradOptions.viewMinSpatial = extra.winogradViewMinSpatial;
+    winogradOptions.layoutParams = extra.layoutParams;
+    winogradOptions.channelsLastGate = extra.winogradChannelsLastGate;
+    pm.addNestedPass<func::FuncOp>(createWinogradConvPass(winogradOptions));
+  }
   pm.addNestedPass<func::FuncOp>(createRocMlirMaxPoolAsViewsPass());
   pm.addNestedPass<func::FuncOp>(createHoistPointwiseOverViewsPass());
   pm.addNestedPass<func::FuncOp>(createRocMlirPrepareQuantPass());
   pm.addNestedPass<func::FuncOp>(createFuseRocMlirElementwisePass());
   pm.addNestedPass<func::FuncOp>(createRocMlirPreFusionPass());
   pm.addNestedPass<func::FuncOp>(createFuseRocMlirAnchorPass(fuseOptions));
+}
+
+void mlir::hip::addRocMlirFusionFinishPasses(OpPassManager &pm) {
   pm.addPass(func::createDuplicateFunctionEliminationPass());
-  if (!reportPath.empty()) {
-    FuseROCMlirReportPassOptions reportOptions;
-    reportOptions.output = reportPath.str();
-    pm.addPass(createFuseROCMlirReportPass(reportOptions));
+}
+
+void mlir::hip::addRocMlirFusionReportPass(OpPassManager &pm,
+                                           llvm::StringRef reportPath) {
+  if (reportPath.empty())
+    return;
+  FuseROCMlirReportPassOptions reportOptions;
+  reportOptions.output = reportPath.str();
+  pm.addPass(createFuseROCMlirReportPass(reportOptions));
+}
+
+mlir::hip::RocMlirChannelsLastSetting
+mlir::hip::parseRocMlirChannelsLastSetting(llvm::StringRef value) {
+  value = value.trim();
+  RocMlirChannelsLastSetting setting;
+  auto minSpatialOf = [](llvm::StringRef text) {
+    int64_t minSpatial = 0;
+    if (text.trim().getAsInteger(10, minSpatial) || minSpatial <= 0)
+      return int64_t(0);
+    return minSpatial;
+  };
+  if (value.empty() || value == "0" || value.equals_insensitive("off") ||
+      value.equals_insensitive("false") || value.equals_insensitive("no"))
+    return setting;
+  if (value == "auto" || value == "auto-model") {
+    setting.minSpatial = kRocMlirChannelsLastGatedMinSpatial;
+    setting.gated = true;
+    setting.perEdge = value != "auto-model";
+    return setting;
   }
+  const bool perModel = value.consume_front("auto-model:");
+  if (perModel || value.consume_front("auto:")) {
+    setting.minSpatial = minSpatialOf(value);
+    setting.gated = setting.minSpatial > 0;
+    setting.perEdge = setting.gated && !perModel;
+    return setting;
+  }
+  if (value == "1" || value.equals_insensitive("on") || value == "force") {
+    setting.minSpatial = kRocMlirChannelsLastGatedMinSpatial;
+    return setting;
+  }
+  value.consume_front("force:");
+  setting.minSpatial = minSpatialOf(value);
+  return setting;
 }
 
 void mlir::hip::buildRocMlirFusionPipeline(
@@ -760,8 +856,21 @@ void mlir::hip::buildRocMlirFusionPipeline(
   attentionOptions.force = options.forceAttention;
   attentionOptions.numCU = options.numCU;
   attentionOptions.cacheBytes = options.cacheBytes;
+  RocMlirChannelsLastPassOptions channelsLast;
+  channelsLast.minSpatial = options.channelsLastMinSpatial;
+  channelsLast.kyxc = options.channelsLastKyxc;
+  channelsLast.winogradStore = options.channelsLastWinogradStore;
+  channelsLast.padCarrier = options.channelsLastPadCarrier;
+  channelsLast.layoutParams = options.channelsLastLayoutParams;
+  channelsLast.winogradLoad = options.channelsLastWinogradLoad;
+  channelsLast.winogradViewLoad = options.channelsLastWinogradViewLoad;
+  channelsLast.resizeCarrier = options.channelsLastResizeCarrier;
+  channelsLast.poolCarrier = options.channelsLastPoolCarrier;
+  channelsLast.commuteViews = options.channelsLastCommuteViews;
+  channelsLast.accelTypes.assign(options.channelsLastAccelTypes.begin(),
+                                 options.channelsLastAccelTypes.end());
   addRocMlirFusionPasses(pm, fuseOptions, options.report, /*winograd=*/false,
-                         attentionOptions);
+                         attentionOptions, channelsLast);
 }
 
 std::unique_ptr<Pass> mlir::hip::createConvertHipToLLVMWithBackendsPass() {

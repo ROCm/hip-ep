@@ -68,6 +68,7 @@
 // repeated reshapes of one tensor). A group needs at least min-siblings
 // members.
 
+#include "ConvFusion.h"
 #include "KernelOutline.h"
 #include "RocMlirFusionPredicates.h"
 
@@ -89,6 +90,7 @@
 #include "llvm/ADT/MapVector.h"
 #include "llvm/ADT/STLExtras.h"
 #include "llvm/ADT/SmallVector.h"
+#include "llvm/Support/raw_ostream.h"
 
 #include <algorithm>
 #include <cmath>
@@ -123,6 +125,11 @@ struct Sibling {
   // The attributes that must match across a group: nbits' without N, conv's
   // kernel shape, strides, pads, dilations and group. Null for matmul/gemm.
   DictionaryAttr sharedAttrs;
+  // A conv admitted by its shared readers (hasSharedReaders) and not by
+  // readByKernel, and the number of pointwise ops up to the value those
+  // readers read, all of which must move onto the merged result.
+  bool sharedReaders = false;
+  size_t readerChain = 0;
 };
 
 struct Group {
@@ -131,6 +138,8 @@ struct Group {
   Value activation;
   bool hasBias;
   SmallVector<Sibling> members;
+  // The merged op gets the derived mark of the conv rewrites (ConvFusion.h).
+  bool markDerived = false;
 };
 
 bool isByteSizedFloat(Type type) {
@@ -222,7 +231,8 @@ std::optional<Sibling> asSibling(Operation *op) {
     attrs.erase("N");
     s.sharedAttrs = attrs.getDictionary(op->getContext());
   } else if (auto conv = dyn_cast<ConvOp>(op)) {
-    if (conv.getGroup() != 1)
+    // A conv that the add merge or the concat split wrote has its form.
+    if (conv.getGroup() != 1 || convfusion::isDerived(op))
       return std::nullopt;
     s.kind = Kind::Conv;
     s.ctx = conv.getCtx();
@@ -970,6 +980,8 @@ bool mergeGroup(const Group &group, IRRewriter &rewriter,
   Operation *merged =
       rewriter.create(loc, first.op->getName().getIdentifier(), operands,
                       TypeRange{mergedResultType}, attrs.getAttrs());
+  if (group.markDerived)
+    convfusion::markDerived(merged);
 
   // The folded scales are in the weights now. Without them the members may
   // share more ops (a member's scale before a Relu that every member applies),
@@ -1182,6 +1194,54 @@ bool readByKernel(Value value, Block *block) {
   return false;
 }
 
+/// The second reader rule, for a conv: the value at the end of the pointwise
+/// ops that follow \p result (\p chain of them; the merged conv takes them as
+/// its epilogue, see settleSharedReaders) is read only by anchors, each
+/// directly and as data, and by channel concats of a batch of 1. A slice with
+/// one reader that is an anchor is read in place. Any other is copied, once
+/// per concat and, when several anchors read it, once per anchor: one
+/// contiguous span each, since the slice is a channel range of a batch-1
+/// tensor. False for any other kind of reader (a graph output, a view, an op
+/// that is not an anchor), whose copy is not such a span.
+bool hasSharedReaders(Value result, Block *block, size_t &chain) {
+  SmallVector<Operation *> epilogue = getEpilogue(result, block);
+  chain = epilogue.size();
+  Value end = epilogue.empty() ? result : epilogue.back()->getResult(0);
+  if (end.use_empty() || !isKernelIOValue(end) ||
+      !convfusion::isStaticRank4(end.getType()) ||
+      cast<RankedTensorType>(end.getType()).getDimSize(0) != 1)
+    return false;
+  for (OpOperand &use : end.getUses()) {
+    Operation *reader = use.getOwner();
+    if (reader->getBlock() != block)
+      return false;
+    if (auto insert = dyn_cast<tensor::InsertSliceOp>(reader)) {
+      if (insert.getSource() != end || insert.getDest() == end ||
+          !convfusion::channelBlockOffset(insert))
+        return false;
+      continue;
+    }
+    if (auto concat = dyn_cast<ConcatOp>(reader)) {
+      if (concat.getAxis() != 1)
+        return false;
+      continue;
+    }
+    auto dps = dyn_cast<DestinationStyleOpInterface>(reader);
+    if (!isAnchorOp(reader) || (dps && dps.isDpsInit(&use)) ||
+        !isKernelIOValue(reader->getResult(0)))
+      return false;
+    for (Value operand : reader->getOperands())
+      if (auto type = dyn_cast<TensorType>(operand.getType());
+          type && !type.hasStaticShape())
+        return false;
+    if (llvm::none_of(getInputRoots(reader), [&](std::pair<Value, bool> root) {
+          return root.first == end && root.second;
+        }))
+      return false;
+  }
+  return true;
+}
+
 bool sameGroup(const Group &group, Operation *op, const Sibling &s) {
   const Sibling &first = group.members.front();
   return group.kind == op->getName() && group.ctx == s.ctx &&
@@ -1189,6 +1249,55 @@ bool sameGroup(const Group &group, Operation *op, const Sibling &s) {
          sameActivation(group.activation, s.activation) && first.k == s.k &&
          first.elementType == s.elementType && first.transB == s.transB &&
          first.sharedAttrs == s.sharedAttrs;
+}
+
+/// Settles the members of \p group that joined by their shared readers.
+/// Such a member stays only when every pointwise op up to its readers moves
+/// onto the merged result: an op left on its slice would run in a kernel of
+/// its own and copy the slice. Nothing is priced. A group whose merged
+/// result or filter would reach 2^31 bytes loses its shared-reader members.
+/// Returns false when fewer than \p minSiblings members are left.
+bool settleSharedReaders(Group &group, int64_t minSiblings,
+                         DominanceInfo &dominance, bool verbose) {
+  auto isShared = [](const Sibling &s) { return s.sharedReaders; };
+  auto enough = [&] {
+    return static_cast<int64_t>(group.members.size()) >= minSiblings;
+  };
+  while (enough() && llvm::any_of(group.members, isShared)) {
+    SmallVector<SmallVector<Operation *>> epilogues;
+    for (const Sibling &s : group.members)
+      epilogues.push_back(getEpilogue(s.op->getResult(0), s.op->getBlock()));
+    const size_t common =
+        hoistablePrefix(epilogues.front(), commonEpilogueLength(epilogues),
+                        group.members.front().op, dominance);
+    auto *leaves = llvm::find_if(group.members, [&](const Sibling &s) {
+      return s.sharedReaders && s.readerChain != common;
+    });
+    if (leaves != group.members.end()) {
+      group.members.erase(leaves);
+      continue;
+    }
+    int64_t resultBytes = 0, filterBytes = 0, channels = 0;
+    for (Sibling s : group.members) { // a copy: op accessors are non-const
+      resultBytes += convfusion::tensorBytes(s.op->getResult(0).getType());
+      filterBytes += convfusion::tensorBytes(s.weights.getType());
+      channels += s.n;
+    }
+    const bool fits = convfusion::fitsKernelOffsets(resultBytes) &&
+                      convfusion::fitsKernelOffsets(filterBytes);
+    if (verbose)
+      llvm::errs() << "[sibling-merge] " << group.members.size() << " convs of "
+                   << group.members.front().k << " channels as one of "
+                   << channels << ", "
+                   << llvm::count_if(group.members, isShared)
+                   << " with shared readers: "
+                   << (fits ? "merged" : "kept (above the kernel offset range)")
+                   << "\n";
+    if (!fits)
+      llvm::erase_if(group.members, isShared);
+    break;
+  }
+  return enough();
 }
 
 struct MergeSiblingMatmulsPass
@@ -1203,8 +1312,14 @@ struct MergeSiblingMatmulsPass
       if (!sibling)
         return;
       if (requireKernelReaders &&
-          !readByKernel(op->getResult(0), op->getBlock()))
-        return;
+          !readByKernel(op->getResult(0), op->getBlock())) {
+        if (!sharedReaders || sibling->kind != Kind::Conv)
+          return;
+        if (!hasSharedReaders(op->getResult(0), op->getBlock(),
+                              sibling->readerChain))
+          return;
+        sibling->sharedReaders = true;
+      }
       SmallVector<Group> &groups = blocks[op->getBlock()];
       for (Group &group : groups) {
         if (sameGroup(group, op, *sibling)) {
@@ -1216,7 +1331,8 @@ struct MergeSiblingMatmulsPass
                              sibling->ctx,
                              sibling->activation,
                              static_cast<bool>(sibling->bias),
-                             {*sibling}});
+                             {*sibling},
+                             markDerived && sibling->kind == Kind::Conv});
     };
     func::FuncOp funcOp = getOperation();
     if (requireKernelReaders) {
@@ -1234,7 +1350,9 @@ struct MergeSiblingMatmulsPass
     DominanceInfo dominance(funcOp);
     for (auto &[block, groups] : blocks)
       for (Group &group : groups)
-        if (static_cast<int64_t>(group.members.size()) >= minSiblings)
+        if (static_cast<int64_t>(group.members.size()) >= minSiblings &&
+            (!sharedReaders ||
+             settleSharedReaders(group, minSiblings, dominance, verbose)))
           (void)mergeGroup(group, rewriter, dominance);
   }
 };

@@ -8,9 +8,15 @@ With `HIPDNN_EP_ROCMLIR=1`, eligible fp16 3x3 convolutions can run as one fused
 Winograd F(2x2, 3x3) kernel instead of a rocMLIR conv kernel. The kernel,
 `winograd_conv_f23_wmma` in `lib/Runtime/Kernels/hip/winograd/winograd_f23_wmma.h`
 (derived from AMD MIGraphX's Winograd kernel, MIT), is compiled ahead of time.
-It needs WMMA, so it exists for gfx1151 and the gfx12 family only. gfx1151 runs
-Winograd by default; the gfx12 family only with `HIPDNN_EP_WINOGRAD=1`, and that
-path is untested (no CI slice ships gfx12). `HIPDNN_EP_WINOGRAD=0` turns it off.
+It needs WMMA, so it exists for gfx1151, gfx117x (gfx1170-gfx1172) and the
+gfx12 family only. gfx1151 and the gfx120x family (gfx1200 and gfx1201) run
+Winograd by default, each with its own parameter set. gfx117x, which has the
+gfx12 WMMA format, takes the `layout-only` set: the gfx120x rules measured
+slower there than the channels-last layout alone, so Winograd is opt-in
+(`HIPDNN_EP_WINOGRAD=1`, with the values of the set `none`) until a gfx117x
+fit exists. The other gfx12 parts (gfx125x) run it only with
+`HIPDNN_EP_WINOGRAD=1`, and that path is untested. No CI slice ships gfx12: the gfx120x set was fitted on gfx1201 and
+validated by hand on gfx1200 and gfx1201. `HIPDNN_EP_WINOGRAD=0` turns it off.
 
 ## Pipeline
 
@@ -57,7 +63,30 @@ each in three kinds:
   dropped too; `4,1,0` also has a variant for any other C, `8,1,0` only the
   `C16` one (another C runs its general instance);
 - residual: the shape-class kernel with the residual epilogue (below), `C16`
-  for both configurations and any C for `4,1,0`.
+  for both configurations and any C for `4,1,0`;
+- odd class: the shape class without the even H and W (a bias, K a multiple
+  of 8, an odd H or W; the kernel's `ODD` parameter), in the same C variants.
+  The tiles of the last row or column are partial: their loads outside the
+  input return 0 as in the general kernel, and their stores outside the output
+  go to the buffer descriptor's out-of-range offset, which drops them, so the
+  writeback has no branch per lane. It exists for the channels-last layout
+  (below); with that layout on, a conv with a channels-first input and output
+  runs it too (`odd_class` on the op) when the arch's parameter set lists the
+  form, else the general instance.
+
+The shape-class, residual and odd-class kinds each have four layouts: the
+input channels-first or channels-last (`input_nhwc`, C a multiple of 8, one
+128-bit load per tile position and 8 channels) and the output channels-first
+or channels-last (`output_nhwc`, one 128-bit store per pixel and 8 K rows).
+A residual is always stored like the output: with `output_nhwc` the kernel
+regroups the fp32 accumulator to contiguous K rows first and reads the
+residual's 8 values of the pixel with one load at the store's offset. Every
+layout computes each output value from the operands of the channels-first
+instance (bit-identical). The odd-class instances form the scaled input
+transform as the general kernel does (the inputs scaled first), in every
+layout, so each is bit-identical to the general instance it replaces also
+where a scaled input is subnormal; the shape-class and residual instances keep
+the form of the shape class.
 
 That is 8 kernels. The template also supports the raw filter store
 (`full_transform`, `G g` applied while loading); it is not instantiated
@@ -67,11 +96,16 @@ gfx12 measurements show it winning.
 The grid is (K blocks, tile groups); tile groups past 65535 continue in z
 (`t_block = y + grid_y * z`), and the work groups the z rounding adds return.
 
-The kernel's gfx11 WMMA path (vec16 fragments, `v_permlanex16_b32`) is keyed on
-`HIP_WINOGRAD_DEVICE_GFX11`, set for the device pass of the gfx1151 build that
-the gfx1151 and gfx11-generic slices link; the gfx12 slices build the
-instances for their own arch with the gfx12 operand layout. Slices without
-Winograd code (`HIP_WINOGRAD_NO_INSTANCES`) do not compile the instances; the
+The kernel has two WMMA operand formats, selected by the WMMA generation of
+the device target and not by its gfx11/gfx12 name: the gfx11 format (vec16
+fragments, `v_permlanex16_b32`) on gfx1151, the gfx12 one on gfx1170-gfx1172
+(gfx11 parts with gfx12 WMMA) and gfx12. The build passes
+`HIP_WINOGRAD_DEVICE_GFX11` for the same choice, and the kernel header fails
+the build if the two disagree. The gfx1151 and gfx11-generic slices link the
+instances compiled for gfx1151 alone (a gfx11-generic compile spills; the
+other gfx115x parts have no instances). The gfx117x and gfx12 slices
+(including gfx11-7-generic and gfx12-generic) build the instances for their
+own arch. Slices without Winograd code (`HIP_WINOGRAD_NO_INSTANCES`) do not compile the instances; the
 entry point returns -2 there.
 
 The epilogue gets the fp32 accumulator: it adds the bias converted to fp32,
@@ -157,17 +191,76 @@ transpose, reshape or slice (which the rocMLIR conv reads as a view), or when
 every reader of its result is a `tensor.extract_slice` (a sibling group merged
 by `hip-merge-sibling-matmuls`, whose slices rocMLIR reads in place).
 
+### Reading a view in place
+
+With `view-read` (the kinds `d2s` and `up2` are on with the channels-last
+layout on an arch whose parameter set lists them,
+[rocmlir-channels-last.md](rocmlir-channels-last.md); `linear` is a pass
+option only), a conv in the shape class whose input is a 2x view
+of a tensor S does not stay on rocMLIR: it becomes a `hip.winograd_conv` with
+`input_view` whose `input` is S, and the kernel reads S at the positions the
+view names. The view is never stored. Two views are taken, directly in front
+of the conv or behind one LeakyRelu (which then runs on S, since it commutes
+with a view that only moves elements; the view reads are rewritten first, so
+that LeakyRelu becomes the activation of the conv that produces S):
+
+- `up2`: the nearest 2x upsample that reads `S[y / 2, x / 2]`. A tile covers 3
+  rows and 3 columns of S: three 64-bit row loads per channel instead of four.
+- `d2s`: the DepthToSpace with blocksize 2 in DCR mode, as the importer writes
+  it (`expand_shape`, `hip.transpose` `[0, 3, 4, 1, 5, 2]`, `collapse_shape`),
+  `X[c, y, x] = S[((y & 1) * 2 + (x & 1)) * C + c, y / 2, x / 2]`. It is taken
+  only when S will be stored channels-last, `[N, H / 2, W / 2, 4 C]`
+  (`sourceStoresChannelsLast`: S is the single-reader result of a conv, C a
+  multiple of 8; `hip-rocmlir-channels-last` then sets `input_nhwc`,
+  winograd-view-load). In that order the C channels of one position of the
+  conv input are contiguous in S, so the 8 channels of a tile position are
+  one 128-bit load: 16 loads per 8-channel chunk, against 32 on a stored
+  input. From a packed S the same read needs 64 loads per chunk (two planes
+  per row and channel) and is slower than a conv on the stored view; that
+  instance exists only as the fallback for a source the layout pass did not
+  take channels-last after all (the row gate).
+
+The input transform sees the operands of the stored view, so the result is
+bit-identical to the conv on the stored view. The view instances are
+shape-class kernels with a channels-first output and no residual
+(`hip_winograd_f23_conv_view_kernel`; flag bits 3 and 4 of `shape_class` in
+the runtime call, with bit 2 for the channels-last DepthToSpace source).
+`linear` makes a resize that is not a repeat view (a linear one) count as a
+producer instead of a view, since it stores its result anyway; it is not part
+of the layout switch. The gate below still decides on the conv's own shape.
+
 The gate (`isProfitable` in `lib/Dialect/Hip/Transforms/WinogradConv.cpp`)
-decides whether Winograd beats the tuned rocMLIR conv: a channel/spatial-size
-heuristic for NCHW fp16, minus the band of both channel counts at least 511
-with a spatial side of at most 32. There is no accuracy gate: on real inputs
+decides whether Winograd beats the tuned rocMLIR conv. It evaluates the
+clause lists of the arch's parameter set (`ConvLayoutParams.cpp`, named by
+the pass option `layout-params`): without the channels-last layout a
+channel/spatial-size heuristic for NCHW fp16, minus the band of both channel
+counts at least 511 with a spatial side of at most 32; with the layout on
+(pass option `channels-last-gate`) the set's lists for that layout
+([rocmlir-channels-last.md](rocmlir-channels-last.md)).
+`WinogradGateUnit` checks the lists. There is no accuracy gate: on real inputs
 Winograd moves model outputs by about as much as any other exact fp16 conv
 path.
 
 The rule (`pickWinogradInstance` in `lib/Compiler/WinogradKernel.cpp`) then
 picks the instance of each admitted conv by shape alone: `4,1,0` by default,
-`8,1,0` when N * C * K is 1.5M or more. `WinogradRuleUnit`
+`8,1,0` when N * C * K reaches the parameter set's `eightWaveWork` (1.5M).
+`WinogradRuleUnit`
 (`test/unit/test_winograd_rule.cpp`) pins its picks.
+
+A layout or view form never changes that pick. The channels-last store and
+load and the view reads exist only as shape-class instances (`4,1,0` for any
+C, `8,1,0` for C a multiple of 16), and the general `8,1,0` instance scales
+the inputs first while the shape class fuses the scale, so the two round
+differently where a scaled input is subnormal. A conv therefore takes
+`output_nhwc`, `input_nhwc` or `input_view` only when a shape-class instance
+exists for its own configuration (`winogradFormKeepsInstance` in
+`ConvLayoutParams.h`, asked where the form is decided: `hip-winograd-conv` for
+a view read, `hip-rocmlir-channels-last` for the store and the load). Today
+the one conv it refuses has 8-wave work and C not a multiple of 16: it stays
+channels-first on the general instance, and so do the tensors it reads and
+writes. So the two layouts of a model run every conv on the same instance and
+give the same bits. A residual conv runs a residual instance in either layout
+(the `4,1,0` fallback above), so it is not refused.
 
 ## Value range
 
@@ -209,7 +302,15 @@ of `+inf` is `+inf` and ReLU of `-inf` is 0.
 
 | Variable | Effect |
 |---|---|
-| `HIPDNN_EP_WINOGRAD` | unset: on for gfx1151; `0`: off; otherwise on wherever the kernels exist (gfx12 opt-in) |
+| `HIPDNN_EP_WINOGRAD` | unset: on where the arch's parameter set says so (gfx1151, gfx1200, gfx1201); `0`: off; otherwise on wherever the kernels exist (gfx1170-gfx1172 and the other gfx12 parts: opt-in) |
+| `HIPDNN_EP_ROCMLIR_CHANNELS_LAST` | the channels-last layout, which adds the channels-last forms, the view reads and the odd class of the Winograd kernel and its gate lists ([rocmlir-channels-last.md](rocmlir-channels-last.md)); `0` keeps the channels-first gate and the general instances |
+
+On an arch without a parameter set (gfx1200 today) Winograd is
+opt-in and runs the general channels-first instances with the channels-first
+gate, also when the layout is turned on by hand: no other form is used on an
+arch before its numeric suites passed there. No variable overrides the gate
+for a shape; the pass options (`layout-params`, `channels-last-gate`,
+`view-read`) do that in LIT.
 
 Winograd changes which convolutions run as rocMLIR kernels, so the artifact
 target gets a `+winograd` suffix.
