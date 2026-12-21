@@ -146,3 +146,13 @@ func.def public pure inline @hip_use_short_square(%eligible: i1, %rows: index) -
   %use_short = scalar.andi %eligible, %use_tile : i1
   func.return %use_short : i1
 }
+
+// Whether the 128x128 WMMA tile stages a tile whose columns all exist without
+// per-column checks. The staged values and the K order are the same either
+// way; only the code differs. Off by default: a target enables it once its
+// timing shows the unchecked staging is not slower.
+template.decl @hip.packed.wide.complete_weight_tiles() -> (i1)
+template.def<@hip.packed.wide.complete_weight_tiles> priority(1) @hip_default_wide_complete_weight_tiles() -> (i1) {
+  %no = scalar.constant false : i1
+  template.return %no : i1
+}

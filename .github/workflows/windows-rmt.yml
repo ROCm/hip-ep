@@ -44,13 +44,13 @@ jobs:
 
     env:
       ACTIONS_ALLOW_USE_UNSECURE_NODE_VERSION: "true"
-      HIP_ARCHITECTURES: "gfx11-generic;gfx1170"
+      HIP_ARCHITECTURES: "gfx11-generic;gfx11-7-generic;gfx12-generic"
       SCCACHE_CACHE_SIZE: "1G"
       SCCACHE_PREFIX: sccache-windows-rmt-v2
       ONNXRUNTIME_VERSION: "1.31.0"
       ONNXRUNTIME_PR_PATCHES: ""
       OGA_VERSION: "0.20.0"
-      OGA_PR_PATCHES: "3109 3032 3098"
+      OGA_PR_PATCHES: "3109 3032 3098 3118"
       AMDGPU_EP_REF: "81e33904c7d652a54b07009d2d0eeeab741ebe2b"
       AMDGPU_PR_PATCHES: "187 188"
 

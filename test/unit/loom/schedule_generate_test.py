@@ -477,6 +477,73 @@ def check_keep_forward_mark(work, command):
     assert f32["groups"][0]["ranges"] == [[3, 6, 0], [7, 7, 0, 0], [8, 16, 0]], f32
 
 
+def check_measured_reach(work, command):
+    """--measured-reach: a shape measured below the sweep's largest M ends its
+    ranges at (1 + reach) times its largest measured M, kept choices included;
+    larger M keep the built-in schedule. A shape measured up to the sweep's
+    largest M keeps the cap."""
+    # 8192x4096 is measured up to M = 64, the sweep's largest M.
+    deeper = [
+        record(F32, m, config, time, n=8192, default=config is DEFAULT)
+        for m in (8, 64)
+        for config, time in ((DEFAULT, 200.0), (FASTER, 100.0))
+    ]
+    rows = [*pair(8, 200.0, 100.0), *pair(14, 200.0, 100.0), *deeper]
+    (work / "m.jsonl").write_text("\n".join(json.dumps(r) for r in rows))
+    midpoint = [*command, "--epsilon", "0.03", "--m-rule", "midpoint"]
+
+    def ranges(n):
+        f32 = json.loads((work / "t.json").read_text())["policies"][F32]
+        return next(g["ranges"] for g in f32["groups"] if g["n"] == n)
+
+    subprocess.run(midpoint, check=True)
+    # 8 covers 2 (square64 needs M > 1) .. isqrt(112) = 10; 14, the largest
+    # M, holds up to the cap.
+    assert ranges(4096) == [[2, 10, 0], [11, 65536, 0]]
+    assert ranges(8192) == [[2, 22, 0], [23, 65536, 0]]
+    subprocess.run([*midpoint, "--measured-reach", "0.15"], check=True)
+    # floor(14 * 1.15) = 16; 8192x4096 reached the sweep's largest M.
+    assert ranges(4096) == [[2, 10, 0], [11, 16, 0]]
+    assert ranges(8192) == [[2, 22, 0], [23, 65536, 0]]
+
+    # A kept previous choice at the largest M is limited the same way.
+    shipped = {
+        "schema_version": 4,
+        "target": "gfx1151",
+        "provenance": {},
+        "policies": {
+            F16: {"configs": [], "groups": []},
+            F32: {
+                "configs": [SLOWER],
+                "groups": [{"n": 4096, "k": 4096, "ranges": [[11, 65536, 0]]}],
+            },
+        },
+    }
+    (work / "previous.json").write_text(json.dumps(shipped))
+    # The built-in schedule wins at 14, so only the kept point lists it.
+    rows = [*pair(8, 200.0, 100.0), *pair(14, 100.0, 200.0), *deeper]
+    (work / "m.jsonl").write_text("\n".join(json.dumps(r) for r in rows))
+    (work / "keep.jsonl").write_text(json.dumps({"n": 4096, "k": 4096, "m": 14}))
+    kept = [
+        *midpoint,
+        "--previous",
+        str(work / "previous.json"),
+        "--keep",
+        str(work / "keep.jsonl"),
+    ]
+    subprocess.run(kept, check=True)
+    assert ranges(4096)[-1][:2] == [11, 65536]
+    subprocess.run([*kept, "--measured-reach", "0.15"], check=True)
+    assert ranges(4096)[-1][:2] == [11, 16]
+
+    result = subprocess.run(
+        [*command, "--epsilon", "0.03", "--measured-reach", "0.15"],
+        capture_output=True,
+        text=True,
+    )
+    assert result.returncode and "--m-rule midpoint" in result.stderr, result.stderr
+
+
 def check_forward_margin(work, command, schedules):
     """--forward-margin: every range serves its own shape; one whose winner
     beat the built-in schedule by no more than the margin is marked 0."""
@@ -606,6 +673,7 @@ def main():
         check_previous_marks(work, command)
         check_previous_bounds(work, command)
         check_keep_forward_mark(work, command)
+        check_measured_reach(work, command)
     print("schedule generator: ok")
 
 

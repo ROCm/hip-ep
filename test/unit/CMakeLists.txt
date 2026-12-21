@@ -435,6 +435,8 @@ target_link_libraries(test-mlir-graph-inputs PRIVATE
 )
 add_test(NAME MlirGraphInputsUnit COMMAND test-mlir-graph-inputs)
 
-# Loom backend tests. The schedule and layout tests run in every build; the
-# compiler tests need HIP_EP_ENABLE_LOOM.
-add_subdirectory(loom)
+# Loom backend tests (test/unit/loom), only with HIP_EP_ENABLE_LOOM: a build
+# without the backend registers none of them.
+if(HIP_EP_ENABLE_LOOM)
+  add_subdirectory(loom)
+endif()

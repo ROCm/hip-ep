@@ -10,7 +10,7 @@
 // includes eight padding slots, which do not enter the matrix product.
 // K contains complete quantization blocks. M and N tails use zero-filled
 // operands and guarded stores; tail lanes must still reach every barrier.
-func.decl pure @hip_decoder_cached_block_scale(%format: index) -> (i1)
+func.decl pure @hip_matmul_f32_cached_block_scale(%format: index) -> (i1)
 template.decl device @hip.matrix.f16_16x16x16.operand_width() -> (index)
 func.decl @hip_decode4(%format: index, %s: index, %b: view<[%s]xi8>,
     %e: index, %ts: index, %t: view<[%ts]xi8>) -> (vector<4xf32>)
@@ -64,19 +64,21 @@ func.def public inline @hip_wmma_128x64(%half_storage: i1, %half_output: i1, %fo
   %half_zero = vector.splatf 0.0 : vector<4xf16>
   %zeros = vector.splatf 0.0 : vector<8xf32>
   %initial = vector.fragment<init> %zeros shape [%sixteen, %sixteen] : vector<8xf32>
-  %is_iq2 = func.call pure @hip_decoder_cached_block_scale(%format) : (index) -> (i1)
+  // The target chooses which decoders reuse one block scale across the K32
+  // groups of a block.
+  %declared_scale = func.call pure @hip_matmul_f32_cached_block_scale(%format) : (index) -> (i1)
   %false = scalar.constant false : i1
   // Cache the declared block scale only for F32-output callers.
   // This saves repeated scale decoding without moving F16 weight rounding.
-  %cache_iq2 = scf.select %half_output, %false, %is_iq2 : i1
-  %block_step = index.constant 256 : index
+  %cache_scale = scf.select %half_output, %false, %declared_scale : i1
   // A fixed inner trip count lets specialization remove the one-step loop
-  // for every other format. IQ2 keeps eight ordered K32 steps per block.
-  %outer_step = scf.select %cache_iq2, %block_step, %thirty_two : index
+  // for every other decoder. A cached block scale steps one whole block at a
+  // time, in ordered K32 groups.
+  %outer_step = scf.select %cache_scale, %block_elements, %thirty_two : index
   %sum0, %sum1, %sum2, %sum3 = scf.for %kb = [%zero to %k step %outer_step](%outer0 = %initial : vector<8xf32>, %outer1 = %initial : vector<8xf32>, %outer2 = %initial : vector<8xf32>, %outer3 = %initial : vector<8xf32>) -> (vector<8xf32>, vector<8xf32>, vector<8xf32>, vector<8xf32>) {
-    // The block scale applies to all eight K32 groups. Each group still reads
+    // The block scale applies to every K32 group of the block. Each group reads
     // its own sign/local-scale word. Invalid N rows perform no packed loads.
-    %d0, %d1 = scf.if %cache_iq2 -> (f32, f32) {
+    %d0, %d1 = scf.if %cache_scale -> (f32, f32) {
       %local0 = index.add %stage_row, %zero : index
       %col0 = index.add %base_n, %local0 : index
       %valid0 = index.cmp ult, %col0, %n : index
@@ -125,7 +127,7 @@ func.def public inline @hip_wmma_128x64(%half_storage: i1, %half_output: i1, %fo
           %row_offset = index.mul %col, %row_bytes : index
           %block_offset = index.madd %block, %block_bytes, %row_offset : index
           %block_view = view.subview %b[%block_offset] : view<[%packed_size]xi8> -> view<[%block_bytes]xi8>
-          %decoded = scf.if %cache_iq2 -> (vector<4xf32>) {
+          %decoded = scf.if %cache_scale -> (vector<4xf32>) {
             %first = index.cmp eq, %offset, %zero : index
             %d = scf.select %first, %d0, %d1 : f32
             %values = func.call @hip_decode4_cached_block_scale(%block_bytes, %block_view, %within, %table_size, %tables, %d) : (index, view<[%block_bytes]xi8>, index, index, view<[%table_size]xi8>, f32) -> (vector<4xf32>)

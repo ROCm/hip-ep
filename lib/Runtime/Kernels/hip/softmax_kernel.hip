@@ -38,6 +38,10 @@
 //            1024 threads up to kWideRowCols. The row is read once and
 //            written once.
 //   general  one block per row, three strided passes over memory. Any cols.
+//   strided  softmax along a middle axis of an [outer, axis_len, inner]
+//            buffer: the axis in registers when it is short, else split
+//            across a block's threads with an online max and sum. See the
+//            section "Middle axis" below.
 // This is the usual three-tier row-softmax design (warp per row, block per
 // row with the row cached, uncached fallback), as in OneFlow's softmax.cuh
 // and PyTorch's SoftMax.cu.
@@ -51,6 +55,7 @@
 #include <hip/hip_bf16.h>
 #include <hip/hip_fp16.h>
 
+#include <atomic>
 #include <climits>
 #include <cstdint>
 #include <initializer_list>
@@ -754,7 +759,530 @@ int launch_softmax(void* stream_ptr, const void* input, void* output, int rows,
   return hipGetLastError();
 }
 
+// --- Middle axis --------------------------------------------------------
+//
+// Softmax over an axis that is not the last one. The input is a contiguous
+// [outer, axis_len, inner] buffer, so the values of one group (fixed outer
+// and inner index) sit `inner` elements apart. Lanes of a wavefront always
+// take consecutive inner indices, so every access across a wave is
+// contiguous. Two launch shapes, picked in `launch_softmax_strided`:
+//   register  one thread per VEC adjacent groups, for axis_len up to
+//             kStridedRegMaxAxis. The groups stay in registers: one read, one
+//             exp and one write per value, with VEC-wide vector accesses.
+//   split     one block per (outer, tile of up to 32 lanes of VEC inner
+//             indices), with the axis divided between the block's rows of
+//             threads. One pass keeps an online max and rescaled sum per
+//             thread, an LDS tree combines them, and a second pass normalizes
+//             and stores. Any shape, and the one with enough threads when
+//             outer * inner is small.
+// The contiguous case (inner == 1) goes to the row kernels. A group is read
+// and written by one block only, and the block reads every value before it
+// writes it, so an in-place call is safe. The register kernel's read and the
+// split kernel's second read are the last reads of the input; for a large
+// input they are non-temporal (see kStridedStreamBytes).
+
+// Largest axis the register kernel holds, and its per-thread budget of fp32
+// values (AMAX * VEC). 128 values keep the kernel clear of a spill.
+static constexpr int kStridedRegMaxAxis = 64;
+static constexpr int kStridedRegValues = 128;
+
+// Input size from which the last read of each input value is non-temporal.
+// Once input and output together overflow the last-level cache, streaming the
+// input leaves the cache to the output, which the next op reads. With the
+// input freshly written by a producer and the output read by a consumer, this
+// cut softmax plus consumer time by 25-45% from 22 MB of input up, and cost
+// up to 2x at 12-17 MB, where normal loads still hit the cache (measured on
+// gfx1151, 32 MB last-level cache).
+static constexpr int64_t kStridedStreamBytes = 20ll << 20;
+
+// The RawVec widths as clang vector types, which the non-temporal builtins
+// accept.
+typedef unsigned int StreamU32x4 __attribute__((ext_vector_type(4)));
+typedef unsigned int StreamU32x2 __attribute__((ext_vector_type(2)));
+template <int BYTES> struct StreamVec;
+template <> struct StreamVec<16> { using type = StreamU32x4; };
+template <> struct StreamVec<8> { using type = StreamU32x2; };
+template <> struct StreamVec<4> { using type = unsigned int; };
+template <> struct StreamVec<2> { using type = unsigned short; };
+
+template <bool STREAM, typename V> __device__ inline V load_vec(const V* p) {
+  if constexpr (STREAM)
+    return __builtin_nontemporal_load(p);
+  else
+    return *p;
+}
+
+template <typename T, int AMAX, int VEC, bool STREAM>
+__global__ void __launch_bounds__(kMaxThreads)
+    softmax_strided_reg_kernel(const T* in, T* out, int64_t threads,
+                               int axis_len, int64_t inner_vecs) {
+  using Raw = typename StreamVec<VEC * sizeof(T)>::type;
+  const int64_t g = (int64_t)blockIdx.x * blockDim.x + threadIdx.x;
+  if (g >= threads)
+    return;
+  const int64_t o = g / inner_vecs;
+  const int64_t first = o * axis_len * inner_vecs + (g - o * inner_vecs);
+  const Raw* src = reinterpret_cast<const Raw*>(in) + first;
+  Raw* dst = reinterpret_cast<Raw*>(out) + first;
+
+  // All loads are issued before any value is used, so they overlap.
+  Raw raw[AMAX];
+#pragma unroll
+  for (int a = 0; a < AMAX; ++a)
+    if (a < axis_len)
+      raw[a] = load_vec<STREAM>(src + a * inner_vecs);
+
+  float x[AMAX][VEC];
+  float m[VEC], s[VEC];
+#pragma unroll
+  for (int e = 0; e < VEC; ++e) {
+    m[e] = -INFINITY;
+    s[e] = 0.0f;
+  }
+#pragma unroll
+  for (int a = 0; a < AMAX; ++a) {
+    if (a < axis_len) {
+      const T* v = reinterpret_cast<const T*>(&raw[a]);
+#pragma unroll
+      for (int e = 0; e < VEC; ++e) {
+        x[a][e] = SoftmaxIO<T>::load(v[e], SoftmaxIOParams<T>{});
+        m[e] = fmaxf(m[e], x[a][e]);
+      }
+    }
+  }
+#pragma unroll
+  for (int a = 0; a < AMAX; ++a) {
+    if (a < axis_len) {
+#pragma unroll
+      for (int e = 0; e < VEC; ++e) {
+        x[a][e] = exp2f((x[a][e] - m[e]) * LOG2E);
+        s[e] += x[a][e];
+      }
+    }
+  }
+#pragma unroll
+  for (int e = 0; e < VEC; ++e)
+    s[e] = 1.0f / s[e];
+#pragma unroll
+  for (int a = 0; a < AMAX; ++a) {
+    if (a < axis_len) {
+      Raw r;
+      T* v = reinterpret_cast<T*>(&r);
+#pragma unroll
+      for (int e = 0; e < VEC; ++e)
+        v[e] = SoftmaxIO<T>::store(x[a][e] * s[e], SoftmaxIOParams<T>{});
+      dst[a * inner_vecs] = r;
+    }
+  }
+}
+
+template <typename T, int AMAX, int VEC>
+int launch_strided_reg_vec(hipStream_t stream, const void* in, void* out,
+                           int64_t outer, int axis_len, int64_t inner,
+                           bool stream_in) {
+  const int64_t inner_vecs = inner / VEC;
+  const int64_t threads = outer * inner_vecs;
+  const int64_t grid = (threads + kMaxThreads - 1) / kMaxThreads;
+  if (grid > INT_MAX)
+    return -1;
+  (void)hipGetLastError();
+  auto kernel = stream_in ? softmax_strided_reg_kernel<T, AMAX, VEC, true>
+                          : softmax_strided_reg_kernel<T, AMAX, VEC, false>;
+  kernel<<<static_cast<unsigned int>(grid), kMaxThreads, 0, stream>>>(
+      static_cast<const T*>(in), static_cast<T*>(out), threads, axis_len,
+      inner_vecs);
+  return hipGetLastError();
+}
+
+// AMAX of the register kernel for an axis: the next of 4, 8, 16, 32, 64.
+inline int strided_reg_amax(int axis_len) {
+  int amax = 4;
+  while (amax < axis_len)
+    amax *= 2;
+  return amax;
+}
+
+template <typename T, int AMAX>
+int launch_strided_reg_amax(hipStream_t stream, const void* in, void* out,
+                            int64_t outer, int axis_len, int64_t inner,
+                            int vec, bool stream_in) {
+  constexpr int kVecMax =
+      (int)(16 / sizeof(T)) < kStridedRegValues / AMAX
+          ? (int)(16 / sizeof(T))
+          : kStridedRegValues / AMAX;
+  if constexpr (kVecMax >= 8)
+    if (vec >= 8)
+      return launch_strided_reg_vec<T, AMAX, 8>(stream, in, out, outer,
+                                                axis_len, inner, stream_in);
+  if constexpr (kVecMax >= 4)
+    if (vec >= 4)
+      return launch_strided_reg_vec<T, AMAX, 4>(stream, in, out, outer,
+                                                axis_len, inner, stream_in);
+  if constexpr (kVecMax >= 2)
+    if (vec >= 2)
+      return launch_strided_reg_vec<T, AMAX, 2>(stream, in, out, outer,
+                                                axis_len, inner, stream_in);
+  return launch_strided_reg_vec<T, AMAX, 1>(stream, in, out, outer, axis_len,
+                                            inner, stream_in);
+}
+
+// Widest vector, in elements, of at most `max_vec` that divides `inner` and is
+// aligned in both buffers. Every group start is then aligned because the axis
+// stride is a multiple of the vector.
+template <typename T>
+int strided_vec(const void* in, const void* out, int64_t inner, int max_vec) {
+  const uintptr_t addr_bits = reinterpret_cast<uintptr_t>(in) |
+                              reinterpret_cast<uintptr_t>(out);
+  int vec = max_vec;
+  while (vec > 1 && (inner % vec != 0 || addr_bits % (vec * sizeof(T)) != 0))
+    vec /= 2;
+  return vec;
+}
+
+// Widest vector the register kernel can use within its register budget.
+template <typename T>
+int strided_reg_vec(const void* in, const void* out, int axis_len,
+                    int64_t inner) {
+  int vec = static_cast<int>(16 / sizeof(T));
+  while (vec * strided_reg_amax(axis_len) > kStridedRegValues)
+    vec /= 2;
+  return strided_vec<T>(in, out, inner, vec);
+}
+
+template <typename T>
+int launch_strided_reg(hipStream_t stream, const void* in, void* out,
+                       int64_t outer, int axis_len, int64_t inner, int vec,
+                       bool stream_in) {
+  switch (strided_reg_amax(axis_len)) {
+  case 4:
+    return launch_strided_reg_amax<T, 4>(stream, in, out, outer, axis_len,
+                                         inner, vec, stream_in);
+  case 8:
+    return launch_strided_reg_amax<T, 8>(stream, in, out, outer, axis_len,
+                                         inner, vec, stream_in);
+  case 16:
+    return launch_strided_reg_amax<T, 16>(stream, in, out, outer, axis_len,
+                                          inner, vec, stream_in);
+  case 32:
+    return launch_strided_reg_amax<T, 32>(stream, in, out, outer, axis_len,
+                                          inner, vec, stream_in);
+  default:
+    return launch_strided_reg_amax<T, kStridedRegMaxAxis>(
+        stream, in, out, outer, axis_len, inner, vec, stream_in);
+  }
+}
+
+// Online softmax update of a running (max, sum) with N values: one rescale
+// for the batch, then one exp per value. A -inf value adds nothing, and is
+// not run through the exp because (-inf) - (-inf) would turn the sum NaN
+// while the max is still -inf. A NaN value must reach the sum so the whole
+// group comes out NaN, as in the row kernels; fmaxf drops it from the max,
+// so it is the sum that carries it.
+template <int N>
+__device__ inline void online_softmax_add(const float (&x)[N], float& m,
+                                          float& s) {
+  float bm = x[0];
+#pragma unroll
+  for (int k = 1; k < N; ++k)
+    bm = fmaxf(bm, x[k]);
+  if (bm > m) {
+    s *= exp2f((m - bm) * LOG2E);
+    m = bm;
+  }
+#pragma unroll
+  for (int k = 0; k < N; ++k)
+    s += x[k] == -INFINITY ? 0.0f : exp2f((x[k] - m) * LOG2E);
+}
+
+static constexpr int kSplitBatch = 4;
+
+// Block of `tile` lanes along inner, each owning VEC adjacent groups, by
+// blockDim.x / tile rows along the axis, a power of two. LDS holds one
+// (max, sum) pair per group per thread: 2 * VEC * blockDim.x floats.
+template <typename T, int VEC, bool STREAM>
+__global__ void __launch_bounds__(kWideRowThreads)
+    softmax_strided_split_kernel(const T* in, T* out, int64_t axis_len,
+                                 int64_t inner_vecs, int64_t tiles, int tile) {
+  using Raw = typename StreamVec<VEC * sizeof(T)>::type;
+  extern __shared__ float smem[];
+  float* part_m = smem;
+  float* part_s = smem + VEC * blockDim.x;
+  const int tid = threadIdx.x;
+  const int tx = tid % tile;
+  const int ty = tid / tile;
+  const int rows = blockDim.x / tile;
+  const int64_t o = blockIdx.x / tiles;
+  const int64_t iv = (blockIdx.x - o * tiles) * tile + tx;
+  const bool valid = iv < inner_vecs;
+  const int64_t first = o * axis_len * inner_vecs + iv;
+  const Raw* src = reinterpret_cast<const Raw*>(in) + first;
+  Raw* dst = reinterpret_cast<Raw*>(out) + first;
+
+  float m[VEC], s[VEC];
+#pragma unroll
+  for (int e = 0; e < VEC; ++e) {
+    m[e] = -INFINITY;
+    s[e] = 0.0f;
+  }
+  if (valid) {
+    // Batches of kSplitBatch loads are issued together so a thread with a
+    // long stretch of the axis keeps several in flight.
+    // 64-bit: a + (kSplitBatch - 1) * rows and the tail step must not wrap
+    // for an axis near INT_MAX.
+    int64_t a = ty;
+    for (; a + (kSplitBatch - 1) * rows < axis_len; a += kSplitBatch * rows) {
+      Raw raw[kSplitBatch];
+#pragma unroll
+      for (int k = 0; k < kSplitBatch; ++k)
+        raw[k] = src[(a + k * rows) * inner_vecs];
+#pragma unroll
+      for (int e = 0; e < VEC; ++e) {
+        float x[kSplitBatch];
+#pragma unroll
+        for (int k = 0; k < kSplitBatch; ++k)
+          x[k] = SoftmaxIO<T>::load(reinterpret_cast<const T*>(&raw[k])[e],
+                                    SoftmaxIOParams<T>{});
+        online_softmax_add(x, m[e], s[e]);
+      }
+    }
+    for (; a < axis_len; a += rows) {
+      const Raw raw = src[a * inner_vecs];
+      const T* v = reinterpret_cast<const T*>(&raw);
+#pragma unroll
+      for (int e = 0; e < VEC; ++e) {
+        const float x[1] = {SoftmaxIO<T>::load(v[e], SoftmaxIOParams<T>{})};
+        online_softmax_add(x, m[e], s[e]);
+      }
+    }
+  }
+#pragma unroll
+  for (int e = 0; e < VEC; ++e) {
+    part_m[e * blockDim.x + tid] = m[e];
+    part_s[e * blockDim.x + tid] = s[e];
+  }
+  __syncthreads();
+
+  // Tree fold over the rows (a power of two), leaving row 0 with the result.
+  for (int half = rows / 2; half > 0; half /= 2) {
+    if (ty < half) {
+#pragma unroll
+      for (int e = 0; e < VEC; ++e) {
+        const int k = e * blockDim.x + tid;
+        const int j = k + half * tile;
+        const float gm = fmaxf(part_m[k], part_m[j]);
+        // An empty partial (sum 0, max -inf) is skipped because its rescale
+        // would be (-inf) - (-inf); a NaN sum is kept so it reaches the group.
+        float gs = 0.0f;
+        if (part_s[k] != 0.0f)
+          gs += part_s[k] * exp2f((part_m[k] - gm) * LOG2E);
+        if (part_s[j] != 0.0f)
+          gs += part_s[j] * exp2f((part_m[j] - gm) * LOG2E);
+        part_m[k] = gm;
+        part_s[k] = gs;
+      }
+    }
+    __syncthreads();
+  }
+
+  if (valid) {
+    float gm[VEC], inv[VEC];
+#pragma unroll
+    for (int e = 0; e < VEC; ++e) {
+      gm[e] = part_m[e * blockDim.x + tx];
+      inv[e] = 1.0f / part_s[e * blockDim.x + tx];
+    }
+    for (int64_t a = ty; a < axis_len; a += rows) {
+      const Raw raw = load_vec<STREAM>(src + a * inner_vecs);
+      const T* v = reinterpret_cast<const T*>(&raw);
+      Raw r;
+      T* w = reinterpret_cast<T*>(&r);
+#pragma unroll
+      for (int e = 0; e < VEC; ++e)
+        w[e] = SoftmaxIO<T>::store(
+            exp2f((SoftmaxIO<T>::load(v[e], SoftmaxIOParams<T>{}) - gm[e]) *
+                  LOG2E) *
+                inv[e],
+            SoftmaxIOParams<T>{});
+      dst[a * inner_vecs] = r;
+    }
+  }
+}
+
+template <typename T, int VEC>
+int launch_strided_split_vec(hipStream_t stream, const void* in, void* out,
+                             int64_t outer, int64_t axis_len, int64_t inner,
+                             int tile, int threads, bool stream_in) {
+  const int64_t inner_vecs = inner / VEC;
+  const int64_t tiles = (inner_vecs + tile - 1) / tile;
+  const int64_t blocks = outer * tiles;
+  if (blocks > INT_MAX)
+    return -1;
+  (void)hipGetLastError();
+  auto kernel = stream_in ? softmax_strided_split_kernel<T, VEC, true>
+                          : softmax_strided_split_kernel<T, VEC, false>;
+  kernel<<<static_cast<unsigned int>(blocks), threads,
+           2 * VEC * threads * sizeof(float), stream>>>(
+      static_cast<const T*>(in), static_cast<T*>(out), axis_len, inner_vecs,
+      tiles, tile);
+  return hipGetLastError();
+}
+
+// `tile` counts lanes, each covering `vec` groups; `vec` must divide `inner`
+// and keep both buffers aligned. `threads / tile` must be a power of two.
+template <typename T>
+int launch_strided_split(hipStream_t stream, const void* in, void* out,
+                         int64_t outer, int64_t axis_len, int64_t inner, int tile,
+                         int threads, int vec, bool stream_in) {
+  if constexpr (sizeof(T) <= 2)
+    if (vec >= 8)
+      return launch_strided_split_vec<T, 8>(stream, in, out, outer, axis_len,
+                                            inner, tile, threads, stream_in);
+  if (vec >= 4)
+    return launch_strided_split_vec<T, 4>(stream, in, out, outer, axis_len,
+                                          inner, tile, threads, stream_in);
+  if (vec >= 2)
+    return launch_strided_split_vec<T, 2>(stream, in, out, outer, axis_len,
+                                          inner, tile, threads, stream_in);
+  return launch_strided_split_vec<T, 1>(stream, in, out, outer, axis_len,
+                                        inner, tile, threads, stream_in);
+}
+
+// Compute-unit count of the current device, cached per device ordinal. Sessions
+// on different threads can reach their first strided softmax on one device
+// together, so the cache is atomic. 0 means the probe failed.
+int strided_device_cu_count() {
+  constexpr int kMaxCachedDevices = 16;
+  static std::atomic<int> cached[kMaxCachedDevices] = {};
+  auto probe = [](int d) {
+    int n = 0;
+    return hipDeviceGetAttribute(&n, hipDeviceAttributeMultiprocessorCount,
+                                 d) == hipSuccess
+               ? n
+               : 0;
+  };
+  int dev = 0;
+  if (hipGetDevice(&dev) != hipSuccess || dev < 0)
+    return 0;
+  if (dev >= kMaxCachedDevices)
+    return probe(dev);
+  int n = cached[dev].load(std::memory_order_relaxed);
+  if (n == 0) {
+    // A failed probe stores 0 and is retried; racing probes store one value.
+    n = probe(dev);
+    cached[dev].store(n, std::memory_order_relaxed);
+  }
+  return n;
+}
+
+// Threads in flight, per compute unit as counted by the device attribute,
+// that cover memory latency. The register kernel needs this many to beat the
+// split kernel, and the split kernel adds rows of threads along the axis
+// until it reaches it.
+static constexpr int kStridedThreadsPerCU = 1536;
+
+// Last-level cache the split kernel's second pass relies on to reread its
+// input (gfx1151: 32 MB).
+static constexpr int64_t kStridedCacheBytes = 32ll << 20;
+
+// Inner tile and block size of the split kernel, for `inner_vecs` lanes along
+// inner of `lane_bytes` each. The tile is the smallest power of two covering
+// them, at most 32 lanes. Rows of threads along the axis double, up to a
+// 1024-thread block and no more rows than axis values, until
+//  - the grid reaches the thread target. Small blocks are preferred: with the
+//    same thread count, 64-thread blocks beat 256-thread ones because each
+//    block's barrier and LDS combine is short.
+//  - for an input larger than the cache, the columns resident at once fit in
+//    half of it. Each column's axis is read by the first pass and reread by
+//    the second; with fewer rows the second pass misses and rereads DRAM
+//    (1x100x512x512 fp32: 4 rows 15% faster than 1).
+void pick_strided_split_shape(int64_t outer, int64_t axis_len, int64_t inner_vecs,
+                              int lane_bytes, int cus, int wave, int* tile,
+                              int* threads) {
+  int t = 32;
+  while (t > 1 && t / 2 >= inner_vecs)
+    t /= 2;
+  const int64_t blocks = outer * ((inner_vecs + t - 1) / t);
+  const int64_t target = static_cast<int64_t>(kStridedThreadsPerCU) * cus;
+  const int64_t cols = blocks * t;
+  const int64_t col_bytes = static_cast<int64_t>(lane_bytes) * axis_len;
+  const bool over_cache = cols * col_bytes > kStridedCacheBytes;
+  auto resident_bytes = [&](int rows) {
+    const int64_t resident = target / rows < cols ? target / rows : cols;
+    return resident * col_bytes;
+  };
+  int rows = 1;
+  while (t * rows * 2 <= kWideRowThreads && rows * 2 <= axis_len &&
+         (t * rows < wave || blocks * t * rows < target ||
+          (over_cache && resident_bytes(rows) > kStridedCacheBytes / 2)))
+    rows *= 2;
+  *tile = t;
+  *threads = t * rows;
+}
+
+template <typename T>
+int launch_softmax_strided(void* stream_ptr, const void* input, void* output,
+                           int64_t outer, int64_t axis_len, int64_t inner) {
+  if (outer == 0 || axis_len == 0 || inner == 0)
+    return 0;
+  if (!input || !output || outer < 0 || axis_len < 0 || inner < 0)
+    return -1;
+  // The contiguous case is the row kernel over outer rows of axis_len.
+  if (inner == 1) {
+    if (outer > INT_MAX || axis_len > INT_MAX)
+      return -1;
+    return launch_softmax<T, false>(stream_ptr, input, output,
+                                    static_cast<int>(outer),
+                                    static_cast<int>(axis_len));
+  }
+  if (axis_len > INT_MAX)
+    return -1;
+  hipStream_t stream = static_cast<hipStream_t>(stream_ptr);
+  const int len = static_cast<int>(axis_len);
+  const int probed_cus = strided_device_cu_count();
+  const int cus = probed_cus > 0 ? probed_cus : 1;
+  const bool stream_in =
+      outer * axis_len * inner * static_cast<int64_t>(sizeof(T)) >=
+      kStridedStreamBytes;
+
+  if (len <= kStridedRegMaxAxis) {
+    const int vec = strided_reg_vec<T>(input, output, len, inner);
+    if (outer * (inner / vec) >=
+        static_cast<int64_t>(kStridedThreadsPerCU) * cus)
+      return launch_strided_reg<T>(stream, input, output, outer, len, inner,
+                                   vec, stream_in);
+  }
+  const int vec =
+      strided_vec<T>(input, output, inner, static_cast<int>(16 / sizeof(T)));
+  int tile, threads;
+  pick_strided_split_shape(outer, axis_len, inner / vec,
+                           vec * static_cast<int>(sizeof(T)), cus,
+                           hipdnn_device_wave_size(), &tile, &threads);
+  return launch_strided_split<T>(stream, input, output, outer, axis_len, inner,
+                                 tile, threads, vec, stream_in);
+}
+
 } // namespace
+
+extern "C" int hip_softmax_strided_fp16(void* stream_ptr, const void* input,
+                                        void* output, int64_t outer,
+                                        int64_t axis_len, int64_t inner) {
+  return launch_softmax_strided<__half>(stream_ptr, input, output, outer,
+                                        axis_len, inner);
+}
+
+extern "C" int hip_softmax_strided_bf16(void* stream_ptr, const void* input,
+                                        void* output, int64_t outer,
+                                        int64_t axis_len, int64_t inner) {
+  return launch_softmax_strided<__hip_bfloat16>(stream_ptr, input, output,
+                                                outer, axis_len, inner);
+}
+
+extern "C" int hip_softmax_strided_fp32(void* stream_ptr, const void* input,
+                                        void* output, int64_t outer,
+                                        int64_t axis_len, int64_t inner) {
+  return launch_softmax_strided<float>(stream_ptr, input, output, outer,
+                                       axis_len, inner);
+}
 
 extern "C" int hip_softmax_row_2d(void* stream_ptr, const void* input,
                                     void* output, int rows, int cols) {

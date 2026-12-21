@@ -1,0 +1,216 @@
+#!/usr/bin/env python3
+#
+# Copyright (C) 2026 Advanced Micro Devices, Inc. All rights reserved.
+# Licensed under the MIT License.
+#
+"""Check the tuning sweep's CPU stages (Tuning/sweep/sweep.py) without a build
+or a GPU: the plan of a small spec, the sampled indices, the resample,
+repeats and noise selections and the source files on synthetic records."""
+
+import argparse
+import gzip
+import hashlib
+import json
+from pathlib import Path
+import subprocess
+import sys
+import tempfile
+
+F32 = "packed_matmul.f32_io.f16_operands.accum_f32.tree"
+
+
+def record(build, n, k, m, median, samples=None, repeat=0, config=None, **extra):
+    return {
+        "storage": "f32",
+        "build": build,
+        "n": n,
+        "k": k,
+        "m": m,
+        "repeat": repeat,
+        "config": config,
+        "median_us": median,
+        "samples_us": samples or [median] * 5,
+        "kernel": "packed_matmul_rows_f32_f16",
+        "grid": [1, 1, 1],
+        "prediction_match": True,
+        **extra,
+    }
+
+
+def check_plan(tool, work):
+    spec = {
+        "target": "gfx1151",
+        "encodings": ["q4_K", "q1_0"],
+        "shapes": [[4096, 4096], [2048, 512]],
+        "shape_ms": {"4096x4096": [1, 4, 64], "2048x512": [1, 8]},
+    }
+    (work / "spec.json").write_text(json.dumps(spec))
+    settings = {"work": "work", "build": "no-build", "compute_units": 40}
+    (work / "settings.json").write_text(json.dumps(settings))
+    subprocess.run(
+        [sys.executable, "-B", str(tool), "--settings", str(work / "settings.json")]
+        + ["plan", str(work / "spec.json")],
+        check=True,
+    )
+    plan = json.loads((work / "work" / "plan.json").read_text())
+    builds = plan["builds"]
+    # The built-in schedule and the six F32 layouts.
+    assert len(builds) == 7, [b["config"] for b in builds]
+    assert builds[0]["points"] == {"2048x512": [1, 8], "4096x4096": [1, 4, 64]}
+    configs = [b["config"]["layout"] for b in builds[1:]]
+    assert configs[0] == "row" and configs[-1] == "wide128x128", configs
+    # block_pair serves M = 1 only.
+    assert builds[2]["points"] == {"2048x512": [1], "4096x4096": [1]}, builds[2]
+    assert plan["runs"]["q1_0"] == [[b, "f32"] for b in range(7)], plan["runs"]
+    table = json.loads((work / "work/tables/build2/gfx1151.lut.json").read_text())
+    groups = table["policies"][F32]["groups"]
+    assert [g["ranges"] for g in groups] == [[[1, 1, 0]], [[1, 1, 0]]], groups
+
+
+def check_indices(sweep_dir):
+    try:
+        import numpy  # noqa: F401
+    except ImportError:
+        print("numpy is not installed: the sampled indices are not checked")
+        return
+    sys.dont_write_bytecode = True
+    sys.path.insert(0, str(sweep_dir))
+    from inputs import indices
+
+    small = indices(65, 256, 3)
+    assert len(small) == 3 * 65 and list(small) == sorted(set(small))
+    large = indices(4096, 4096, 64)
+    assert len(large) == 512 and large[0] == 0 and large[-1] == 64 * 4096 - 1
+    assert list(indices(4096, 4096, 64)) == list(large)  # reproducible
+
+
+def check_selection(tool, work):
+    runs = work / "work" / "runs"
+    rows = [
+        # A near tie between the built-in and square32 at 4096x4096, M = 4.
+        record(0, 4096, 4096, 4, 100.0),
+        record(3, 4096, 4096, 4, 103.0, config={"layout": "square32"}),
+        # A wide spread at M = 64; a clear winner at M = 1.
+        record(0, 4096, 4096, 64, 100.0, samples=[90.0, 100.0, 100.0, 100.0, 120.0]),
+        record(0, 4096, 4096, 1, 100.0),
+        record(1, 4096, 4096, 1, 50.0, config={"layout": "row"}),
+    ]
+    for encoding in ("q4_K", "q1_0"):
+        (runs / encoding).mkdir(parents=True)
+        (runs / encoding / "results.jsonl").write_text(
+            "".join(json.dumps(r) + "\n" for r in rows)
+        )
+    command = [
+        sys.executable,
+        "-B",
+        str(tool),
+        "--settings",
+        str(work / "settings.json"),
+    ]
+    subprocess.run(command + ["resample"], check=True, capture_output=True)
+    points = [
+        json.loads(x)
+        for x in (work / "work/resample/points-q4_K.jsonl").read_text().splitlines()
+    ]
+    chosen = {(p["build"], p["m"]): p["reasons"] for p in points}
+    assert chosen == {
+        (0, 4): ["near-tie"],
+        (3, 4): ["near-tie"],
+        (0, 64): ["spread"],
+    }, chosen
+
+    subprocess.run(command + ["repeats"], check=True, capture_output=True)
+    repeated = (work / "work/repeats/points-q1_0.jsonl").read_text().splitlines()
+    expected = [
+        m
+        for m in (4, 64, 1)
+        if hashlib.sha256(f"q1_0 f32 4096 4096 {m}".encode()).digest()[0] % 8 == 0
+    ]
+    assert [json.loads(x)["m"] for x in repeated] == expected, repeated
+
+    # Noise: repeat 1 of the built-in at M = 4 (2% off) and M = 64 (4% off).
+    for encoding in ("q4_K", "q1_0"):
+        with (runs / encoding / "results.jsonl").open("a") as stream:
+            stream.write(json.dumps(record(0, 4096, 4096, 4, 102.0, repeat=1)) + "\n")
+            stream.write(json.dumps(record(0, 4096, 4096, 64, 104.0, repeat=1)) + "\n")
+    subprocess.run(command + ["noise"], check=True, capture_output=True)
+    noise = json.loads((work / "work/noise.json").read_text())
+    assert noise["points_per_band"] == {"below_16": 2, "from_16": 2}, noise
+    assert abs(noise["epsilon_below_16"] - 2 / 102) < 1e-12, noise
+    assert abs(noise["epsilon_from_16"] - 4 / 104) < 1e-12, noise
+
+
+def check_sources(tool, work):
+    for encoding in ("q4_K", "q1_0"):
+        with (work / "work/runs" / encoding / "results.jsonl").open("a") as stream:
+            # A 25-sample re-measure replaces the sweep's record.
+            stream.write(
+                json.dumps(
+                    record(
+                        3, 4096, 4096, 4, 101.0, repeat=2, config={"layout": "square32"}
+                    )
+                )
+                + "\n"
+            )
+    (work / "work/tables").mkdir(exist_ok=True)
+    out = work / "sources"
+    command = [
+        sys.executable,
+        "-B",
+        str(tool),
+        "--settings",
+        str(work / "settings.json"),
+    ]
+    for attempt in range(2):
+        subprocess.run(
+            command + ["sources", "t99", "--out", str(out)],
+            check=True,
+            capture_output=True,
+        )
+        data = (out / "gfx1151-q4_K-f32-t99.jsonl.gz").read_bytes()
+        if attempt == 0:
+            first = data
+    assert data == first, "the source bytes are not reproducible"
+    records = [json.loads(x) for x in gzip.decompress(data).decode().splitlines()]
+    # Records sort by (N, K, M, config JSON), as the shipped sources do.
+    assert [(r["m"], r["config"], r.get("default")) for r in records] == [
+        (1, {"layout": "row"}, None),
+        (1, {}, True),
+        (4, {"layout": "square32"}, None),
+        (4, {}, True),
+        (64, {}, True),
+    ], records
+    assert records[2]["median_us"] == 101.0 and records[2]["samples"] == 5
+    provenance = json.loads((out / "gfx1151-f32-t99.provenance.json").read_text())
+    assert provenance["records"]["q4_K"]["resampled_25"] == 1, provenance
+    # A forced record without a built-in record at its point is an error.
+    with (work / "work/runs/q4_K/results.jsonl").open("a") as stream:
+        stream.write(
+            json.dumps(record(1, 1024, 1024, 1, 9.0, config={"layout": "row"})) + "\n"
+        )
+    result = subprocess.run(
+        command + ["sources", "t99", "--out", str(out)], capture_output=True, text=True
+    )
+    assert result.returncode and "without a built-in record" in result.stderr, (
+        result.stderr
+    )
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument(
+        "sweep", type=Path, help="lib/Loom/Ops/MatmulPacked/Tuning/sweep"
+    )
+    args = parser.parse_args()
+    tool = args.sweep / "sweep.py"
+    with tempfile.TemporaryDirectory() as tmp:
+        work = Path(tmp)
+        check_plan(tool, work)
+        check_indices(args.sweep)
+        check_selection(tool, work)
+        check_sources(tool, work)
+    print("tuning sweep: ok")
+
+
+if __name__ == "__main__":
+    main()

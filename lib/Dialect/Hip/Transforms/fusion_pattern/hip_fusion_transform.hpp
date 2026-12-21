@@ -38,7 +38,6 @@
 #include "gelu_fusion.hpp"
 #include "hc_pre_mix_gemm_fusion.hpp"
 #include "hyper_connection_up_pre_mix.hpp"
-#include "linear_attention_cast_fold.hpp"
 #include "linear_attention_group_fold.hpp"
 #include "matmul_nbits_group.hpp"
 #include "mla_attention_fusion.hpp"
@@ -342,9 +341,7 @@ isHipL2EquivalentRmsNorm(mlir::PatternRewriter &, mlir::PDLResultList &,
 
   auto inputType =
       mlir::dyn_cast<mlir::RankedTensorType>(rms.getInput().getType());
-  if (!inputType || inputType.getRank() == 0 ||
-      inputType.getElementType() !=
-          mlir::getElementTypeOrSelf(rms.getOutput().getType()))
+  if (!inputType || inputType.getRank() == 0)
     return mlir::failure();
   int64_t rank = inputType.getRank();
 
@@ -1300,8 +1297,14 @@ createDequantizeWithScalar(mlir::PatternRewriter &rewriter,
 inline bool hasQdqIoKernel(mlir::Operation *op) {
   // Softmax over the last dim: every form the float op takes, except the
   // log softmax, which has no kernel with quantized I/O.
-  if (auto softmax = mlir::dyn_cast<mlir::hip::MiopenSoftmaxOp>(op))
-    return !softmax.getLogOutput();
+  if (auto softmax = mlir::dyn_cast<mlir::hip::MiopenSoftmaxOp>(op)) {
+    if (softmax.getLogOutput())
+      return false;
+    auto type =
+        mlir::dyn_cast<mlir::RankedTensorType>(softmax.getInput().getType());
+    return softmax.getAxis() == -1 ||
+           (type && softmax.getAxis() == type.getRank() - 1);
+  }
   // A window pool of any mode with the pooled values as its one output: the
   // float kernels reduce each window, so average, max and Lp all apply. (A
   // max pool between matching parameters could also compare the codes; this
@@ -1748,10 +1751,8 @@ constexpr unsigned kGeluFusionBenefit = 2;
 /// divide.
 constexpr unsigned kBatchNormFusionBenefit = 2;
 
-/// Patterns rooted at `hip.linear_attention` rewrite disjoint operands and
-/// compose in either order.
+/// The only pattern rooted at `hip.linear_attention`.
 constexpr unsigned kLinearAttentionGroupFoldBenefit = 1;
-constexpr unsigned kLinearAttentionCastFoldBenefit = 1;
 
 /// The only pattern rooted at `hip.pad`.
 constexpr unsigned kPadPadFusionBenefit = 1;
@@ -1805,8 +1806,6 @@ inline mlir::LogicalResult run(mlir::ModuleOp module,
                                  mlir::PatternBenefit(kBatchNormFusionBenefit));
   populateLinearAttentionGroupFoldPattern(
       patterns, mlir::PatternBenefit(kLinearAttentionGroupFoldBenefit));
-  populateLinearAttentionCastFoldPattern(
-      patterns, mlir::PatternBenefit(kLinearAttentionCastFoldBenefit));
   populateScaledMaskedSoftmaxFusionPattern(
       patterns, mlir::PatternBenefit(kScaledMaskedSoftmaxFusionBenefit));
   populateDecomposedAttentionFusionPattern(
