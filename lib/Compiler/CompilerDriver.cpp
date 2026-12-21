@@ -464,6 +464,8 @@ bool CompilerDriver::compileImpl(mlir::ModuleOp module,
         hipdnn::abi::kRuntimeBeginCompute,
         hipdnn::abi::kSetOutputAllocator,
         hipdnn::abi::kRuntimeFlushOpProfile,
+        hipdnn::abi::kStateDeviceAlloc,
+        hipdnn::abi::kStateDeviceFree,
         "hipdnn_ep_runtime_add_cpu_profile"};
     std::vector<std::string> libraries;
     std::vector<std::string> library_paths;

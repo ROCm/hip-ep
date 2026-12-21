@@ -16,10 +16,12 @@
 
 // Component headers
 #include "../../common/dynamic_batch.hpp"
+#include "../../common/temp_path.hpp"
 #include "../../level-1-pass/src/MlirCompiler.h"
 #include "HipDevice.h"
 #include "InferenceState.h"
 #include "hip/Compiler/RocMlir/RocMlirArtifactTarget.h"
+#include "hip/Support/DiskFileSystem.h"
 #include "hip/env.h" // shared cross-platform env reader (single Win32 call)
 #include "hip/init_config_abi.h"
 #include "hip/native_artifacts.h"
@@ -33,10 +35,13 @@
 #include <chrono>
 #include <cstdio>
 #include <cstdlib>
+#include <filesystem>
 #include <mutex>
 #include <optional>
 #include <stdexcept>
 #include <string>
+#include <system_error>
+#include <unordered_set>
 #include <vector>
 
 // Environment parameters (global scope, before namespace)
@@ -595,7 +600,8 @@ struct OutputAllocatorCtx {
   // first `rows` of each output through `pad_out_scratch` (0 = no padding).
   int64_t rows = 0;
   int64_t padded_rows = 0;
-  std::vector<HostOutputScratch> *pad_out_scratch = nullptr;
+  const customop::InferenceState *state = nullptr;
+  std::vector<StateDeviceScratch> *pad_out_scratch = nullptr;
   // First failure found inside the callback; thrown after the compute.
   std::string error;
 };
@@ -625,7 +631,95 @@ static void *ensure_host_out_slot(std::vector<HostOutputScratch> &scratch,
   }
   return slot.ptr;
 }
+
+// Ensure scratch[idx] holds at least nbytes of device memory from `state`'s
+// transient arena (hipdnn_ep_state_device_alloc/free). If the slot was
+// previously allocated from another state or is too small, release it back to
+// its owning state first. LOG(FATAL) on failure -- never returns null.
+static void *ensure_state_scratch_slot(std::vector<StateDeviceScratch> &scratch,
+                                       const customop::InferenceState &state,
+                                       size_t idx, size_t nbytes) {
+  if (idx >= scratch.size())
+    scratch.resize(idx + 1);
+  StateDeviceScratch &slot = scratch[idx];
+  const size_t alloc_bytes = nbytes ? nbytes : 1;
+  if (!slot.ptr || slot.owner != &state || slot.capacity < alloc_bytes) {
+    if (slot.ptr) {
+      (void)slot.owner->device_free(slot.ptr);
+      slot.ptr = nullptr;
+      slot.capacity = 0;
+      slot.owner = nullptr;
+    }
+    void *p = nullptr;
+    const auto e = static_cast<hipError_t>(state.device_alloc(&p, alloc_bytes));
+    if (e != hipSuccess || !p)
+      LOG(FATAL) << "hipdnn_ep_state_device_alloc(" << alloc_bytes
+                 << ") for dynamic-batch padding scratch failed: "
+                 << hipGetErrorString(e);
+    slot.ptr = p;
+    slot.capacity = alloc_bytes;
+    slot.owner = &state;
+  }
+  return slot.ptr;
+}
 #endif // HIPDNN_EP_LINK_HIP_HOST
+
+// Session-local writable overlay over the loaded EPContext FileSystem.
+// On-demand batch compilation writes new externalized constants into a
+// temporary directory instead of mutating a read-only/mmap-backed archive,
+// while reads check the overlay first and fall back to the archive.
+class OverlayFileSystem : public morphizen::FileSystem {
+public:
+  OverlayFileSystem(morphizen::FileSystem *base_fs,
+                    std::filesystem::path temp_dir)
+      : base_fs_(base_fs), temp_dir_(std::move(temp_dir)),
+        writable_fs_(temp_dir_.string().c_str()) {}
+
+  ~OverlayFileSystem() override {
+    std::error_code ec;
+    std::filesystem::remove_all(temp_dir_, ec);
+  }
+
+  morphizen::FileReader *create_reader(const char *path) override {
+    if (!path)
+      return nullptr;
+    if (auto *r = writable_fs_.create_reader(path))
+      return r;
+    if (!base_fs_)
+      return nullptr;
+    if (auto *r = base_fs_->create_reader(path)) {
+      base_readers_.insert(r);
+      return r;
+    }
+    return nullptr;
+  }
+
+  morphizen::FileWriter *create_writer(const char *path) override {
+    if (!path)
+      return nullptr;
+    return writable_fs_.create_writer(path);
+  }
+
+  void destroy_reader(morphizen::FileReader *reader) override {
+    if (!reader)
+      return;
+    if (base_readers_.erase(reader) > 0) {
+      base_fs_->destroy_reader(reader);
+      return;
+    }
+    writable_fs_.destroy_reader(reader);
+  }
+
+  void destroy_writer(morphizen::FileWriter *writer) override {
+    writable_fs_.destroy_writer(writer);
+  }
+
+private:
+  morphizen::FileSystem *base_fs_;
+  std::filesystem::path temp_dir_;
+  mlir::hip::DiskFileSystem writable_fs_;
+  std::unordered_set<morphizen::FileReader *> base_readers_;
+};
 
 // C callback installed on the RuntimeState (output_allocator_t.allocate).
 // noexcept: invoked from C (the model.dll runtime); a C++ exception crossing
@@ -658,8 +752,9 @@ void *output_allocate_cb(void *self, int64_t out_idx, const int64_t *shape,
       size_t padded_bytes = static_cast<size_t>(elem_size);
       for (int64_t d : out_shape)
         padded_bytes *= static_cast<size_t>(d);
-      void *gpu = ensure_host_out_slot(
-          *octx->pad_out_scratch, static_cast<size_t>(out_idx), padded_bytes);
+      void *gpu =
+          ensure_state_scratch_slot(*octx->pad_out_scratch, *octx->state,
+                                    static_cast<size_t>(out_idx), padded_bytes);
       octx->allocated[static_cast<size_t>(out_idx)] = true;
       if (rank < 1 || shape[0] != octx->padded_rows) {
         // The batch axis did not reach this output, which the independence
@@ -753,6 +848,14 @@ MlirCustomOp::MlirCustomOp(
   // Dynamic batch: the artifacts compiled for one batch each.
   if (!metadata_.source_bytecode().empty() ||
       !metadata_.specializations().empty()) {
+    if (!metadata_.source_bytecode().empty()) {
+      // Keep the archive open after session creation so on-demand batch
+      // compiles can read source_bytecode even under non-embed EPContext
+      // creation (PassContextImp::on_custom_op_create_end otherwise resets
+      // tar_file_).
+      const_cast<morphizen::PassContext *>(context_.get())
+          ->disable_delete_tar_file_in_session_created();
+    }
     for (int i = 0; i < meta_def->inputs_size(); ++i)
       for (const auto &input : metadata_.inputs())
         if (input.name() == meta_def->inputs(i) && input.shape_size() > 0 &&
@@ -806,11 +909,18 @@ void MlirCustomOp::warn_if_buckets_differ_from_options() const {
 
 std::unique_ptr<customop::InferenceState>
 MlirCustomOp::load_state(const std::vector<uint8_t> &artifact_bytes,
-                         std::string *error) const {
-  // Get FileSystem from PassContext for constants file resolution.
+                         std::string *error,
+                         morphizen::FileSystem *fs_override) const {
+  // Get FileSystem from PassContext for constants file resolution unless a
+  // caller-provided overlay FileSystem is supplied.
   // const_cast follows the established morphizen pattern (custom_op_imp.hpp).
-  auto fs =
-      const_cast<morphizen::PassContext *>(context_.get())->get_file_system();
+  std::unique_ptr<morphizen::FileSystem> context_fs;
+  morphizen::FileSystem *fs = fs_override;
+  if (!fs) {
+    context_fs =
+        const_cast<morphizen::PassContext *>(context_.get())->get_file_system();
+    fs = context_fs.get();
+  }
   // The config borrows `options`, so it must outlive the create() call below.
   using ProviderOptionMap = std::map<std::string, std::string>;
   auto options = context_->get_all_provider_options();
@@ -832,20 +942,29 @@ MlirCustomOp::load_state(const std::vector<uint8_t> &artifact_bytes,
         *key = it->first.c_str();
         *value = it->second.c_str();
       }};
-  return customop::InferenceState::create(artifact_bytes, fs.get(), &config,
+  return customop::InferenceState::create(artifact_bytes, fs, &config,
                                           artifact_kind_, error);
 }
 
 MlirCustomOp::~MlirCustomOp() {
 #ifdef HIPDNN_EP_LINK_HIP_HOST
-  // Free the host-output GPU scratch (one buffer per host output index) and the
-  // dynamic-batch padding scratch (inputs and outputs). No-op for a vector that
-  // stayed empty.
-  for (const std::vector<HostOutputScratch> *scratch :
-       {&host_out_scratch_, &pad_in_scratch_, &pad_out_scratch_})
-    for (const HostOutputScratch &slot : *scratch)
-      if (slot.ptr)
-        (void)hipFree(slot.ptr);
+  // Free the host-output GPU scratch (one buffer per host output index) and
+  // return the dynamic-batch padding scratch to its owning state's transient
+  // arena before member destructors tear down any InferenceState.
+  for (const HostOutputScratch &slot : host_out_scratch_)
+    if (slot.ptr)
+      (void)hipFree(slot.ptr);
+  for (std::vector<StateDeviceScratch> *scratch :
+       {&pad_in_scratch_, &pad_out_scratch_}) {
+    for (StateDeviceScratch &slot : *scratch) {
+      if (slot.ptr) {
+        (void)slot.owner->device_free(slot.ptr);
+        slot.ptr = nullptr;
+        slot.capacity = 0;
+        slot.owner = nullptr;
+      }
+    }
+  }
 
   // Release the lazy-allocated HIPDNN_EP_PERF event pair. Created on first
   // perf-enabled Compute() and reused for the session lifetime; nullptr here
@@ -904,8 +1023,8 @@ void MlirCustomOp::compute_with_output_allocator(
         row *= static_cast<size_t>(shape[d]);
       const size_t real = row * static_cast<size_t>(batch);
       const size_t total = row * static_cast<size_t>(padded);
-      char *dst =
-          static_cast<char *>(ensure_host_out_slot(pad_in_scratch_, k, total));
+      char *dst = static_cast<char *>(
+          ensure_state_scratch_slot(pad_in_scratch_, state, k, total));
       hipError_t e =
           hipMemcpy(dst, t.data, real,
                     t.memory_type == TENSOR_MEMORY_GPU ? hipMemcpyDeviceToDevice
@@ -940,6 +1059,7 @@ void MlirCustomOp::compute_with_output_allocator(
   if (padded > 0) {
     octx.rows = batch;
     octx.padded_rows = padded;
+    octx.state = &state;
     octx.pad_out_scratch = &pad_out_scratch_;
   }
 
@@ -1161,22 +1281,35 @@ MlirCustomOp::compile_batch(int64_t batch) const {
         load_artifact_from_epcontext(context_, metadata_.source_bytecode());
     hipdnn::level1pass::CompilationConfig config =
         hipdnn::level1pass::MlirCompiler::loadConfig(*context_);
+    config.artifactFormat = artifact_kind_ == customop::ArtifactKind::NATIVE
+                                ? hipdnn::level1pass::ArtifactFormat::NATIVE
+                                : hipdnn::level1pass::ArtifactFormat::LLVM_IR;
     config.rocMlir.enabled = metadata_.specialization_rocmlir();
     config.rocMlir.autotune = metadata_.specialization_autotune();
     config.rocMlir.autotuneFromOption = true;
     for (const BatchInput &input : batch_inputs_)
       config.inputShapes.push_back(
           mlir_compiler_utils::inputShapeSpec(input.name, input.dims, batch));
-    auto fs =
+    auto base_fs =
         const_cast<morphizen::PassContext *>(context_.get())->get_file_system();
+    const std::filesystem::path overlay_dir =
+        mlir_compiler_utils::generateTempPath("_dynbatch");
+    std::error_code ec;
+    std::filesystem::create_directories(overlay_dir, ec);
+    if (ec) {
+      LOG(WARNING) << "dynamic batch: failed to create scratch directory "
+                   << overlay_dir.string() << ": " << ec.message();
+      return nullptr;
+    }
+    OverlayFileSystem overlay_fs(base_fs.get(), overlay_dir);
     auto artifact = hipdnn::level1pass::MlirCompiler::compileFromBytecode(
-        std::string(source.begin(), source.end()), config, fs.get());
+        std::string(source.begin(), source.end()), config, &overlay_fs);
     if (!artifact) {
       LOG(WARNING) << "dynamic batch: compiling batch " << batch << " failed";
       return nullptr;
     }
     std::string error;
-    slot.state = load_state(artifact->bytes, &error);
+    slot.state = load_state(artifact->bytes, &error, &overlay_fs);
     if (!slot.state) {
       LOG(WARNING) << "dynamic batch: batch " << batch
                    << " compiled but could not be loaded: " << error;

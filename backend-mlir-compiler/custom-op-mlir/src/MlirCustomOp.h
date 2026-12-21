@@ -32,6 +32,16 @@ struct HostOutputScratch {
   size_t capacity = 0; // bytes currently allocated at ptr
 };
 
+// One grow-on-demand GPU scratch buffer allocated through a specific
+// InferenceState's transient arena (hipdnn_ep_state_device_alloc/free).
+// Tracking `owner` guarantees every allocation is released back to the same
+// state's arena on growth, bucket switch, or session teardown.
+struct StateDeviceScratch {
+  void *ptr = nullptr;
+  size_t capacity = 0;
+  const customop::InferenceState *owner = nullptr;
+};
+
 // Custom Op implementation for MLIR-compiled models
 // Loads artifacts from EPContext and executes inference
 class MlirCustomOp : public morphizen::CustomOpImp {
@@ -61,11 +71,12 @@ private:
                                      int64_t batch, int64_t padded) const;
 
   // Loads an artifact into a runtime state with this session's file system
-  // and provider options.
+  // (or `fs_override` when non-null) and provider options.
   // Null with the reason in `*error` when given; fatal otherwise.
   std::unique_ptr<customop::InferenceState>
   load_state(const std::vector<uint8_t> &artifact_bytes,
-             std::string *error = nullptr) const;
+             std::string *error = nullptr,
+             morphizen::FileSystem *fs_override = nullptr) const;
   void warn_if_buckets_differ_from_options() const;
 
   // Dynamic batch: the state this call runs. A specialization compiled for
@@ -144,9 +155,10 @@ private:
   mutable size_t runtime_compiled_ = 0;
   mutable std::set<std::string> generic_warned_;
   // Grow-only device scratch for padded inputs (one per batch input) and
-  // padded outputs (one per output index).
-  mutable std::vector<HostOutputScratch> pad_in_scratch_;
-  mutable std::vector<HostOutputScratch> pad_out_scratch_;
+  // padded outputs (one per output index), served from the selected state's
+  // transient arena and freed in ~MlirCustomOp before any InferenceState.
+  mutable std::vector<StateDeviceScratch> pad_in_scratch_;
+  mutable std::vector<StateDeviceScratch> pad_out_scratch_;
 
   // Held for a whole Compute(). The runtime state, its output-allocator slot,
   // pools and stream, and host_out_scratch_ are shared by every caller, so

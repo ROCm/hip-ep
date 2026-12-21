@@ -9,6 +9,9 @@
 #include "hip/timing.h"
 #include "morphizen/env_config.hpp"
 #include "morphizen/morphizen.hpp"
+#ifdef HIPDNN_EP_LINK_HIP_HOST
+#include <hip/hip_runtime_api.h>
+#endif
 #include <cstddef>
 #include <cstdlib>
 #include <glog/logging.h>
@@ -42,6 +45,21 @@ void *runInit(const LoadedArtifact &artifact, morphizen::FileSystem *fs,
   int ret = init_fn(&state, static_cast<void *>(fs), config);
   if (ret != 0) {
     if (error) {
+      if (state) {
+        auto cleanup_fn =
+            artifact.get_method<int, void *>(hipdnn::abi::kInferenceCleanup);
+        if (cleanup_fn) {
+          int cleanup_ret = cleanup_fn(state);
+          if (cleanup_ret != 0) {
+            LOG(WARNING) << "inference_cleanup() after failed inference_init "
+                            "failed with code: "
+                         << cleanup_ret;
+          }
+        } else {
+          LOG(WARNING) << "inference_cleanup not found in artifact; cannot "
+                          "release partially initialized state.";
+        }
+      }
       *error = "inference_init() failed with code: " + std::to_string(ret);
       return nullptr;
     }
@@ -72,6 +90,10 @@ void InferenceState::resolveEntryPoints(const LoadedArtifact &artifact) {
   add_cpu_profile_fn_ =
       artifact.get_method<void, void *, const char *, double, double>(
           "hipdnn_ep_runtime_add_cpu_profile");
+  device_alloc_fn_ = artifact.get_method<int, void *, void **, size_t>(
+      hipdnn::abi::kStateDeviceAlloc);
+  device_free_fn_ =
+      artifact.get_method<int, void *, void *>(hipdnn::abi::kStateDeviceFree);
 }
 
 InferenceState::InferenceState(PrivateTag, void *state,
@@ -79,7 +101,8 @@ InferenceState::InferenceState(PrivateTag, void *state,
     : state_(state), artifact_(std::move(artifact)), compute_fn_(nullptr),
       cleanup_fn_(nullptr), begin_compute_fn_(nullptr),
       set_output_allocator_fn_(nullptr), flush_op_profile_fn_(nullptr),
-      add_cpu_profile_fn_(nullptr) {
+      add_cpu_profile_fn_(nullptr), device_alloc_fn_(nullptr),
+      device_free_fn_(nullptr) {
   resolveEntryPoints(*artifact_);
 
   MY_LOG(2) << "begin_compute symbol "
@@ -230,6 +253,33 @@ void InferenceState::add_cpu_profile(const char *name, double cpu_start_us,
   if (add_cpu_profile_fn_ && state_) {
     add_cpu_profile_fn_(state_, name, cpu_start_us, cpu_ms);
   }
+}
+
+int InferenceState::device_alloc(void **ptr, size_t size) const {
+  if (device_alloc_fn_ && device_free_fn_ && state_) {
+    return device_alloc_fn_(state_, ptr, size);
+  }
+#ifdef HIPDNN_EP_LINK_HIP_HOST
+  return static_cast<int>(hipMalloc(ptr, size));
+#else
+  (void)ptr;
+  (void)size;
+  return -1;
+#endif
+}
+
+int InferenceState::device_free(void *ptr) const {
+  if (!ptr) {
+    return 0;
+  }
+  if (device_alloc_fn_ && device_free_fn_ && state_) {
+    return device_free_fn_(state_, ptr);
+  }
+#ifdef HIPDNN_EP_LINK_HIP_HOST
+  return static_cast<int>(hipFree(ptr));
+#else
+  return -1;
+#endif
 }
 
 // First-field cast onto RuntimeState (see runtime_state_internal.h).

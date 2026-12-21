@@ -101,6 +101,13 @@ public:
   void add_cpu_profile(const char *name, double cpu_start_us,
                        double cpu_ms) const;
 
+  // Allocate / free device memory through this state's transient arena
+  // (hipdnn_ep_state_device_alloc / hipdnn_ep_state_device_free). Falls back
+  // to hipMalloc / hipFree for artifacts predating those exports. Returns a
+  // hipError_t code (0 == hipSuccess).
+  int device_alloc(void **ptr, size_t size) const;
+  int device_free(void *ptr) const;
+
   // Diagnostic-only accessor: returns the hipStream_t used by
   // inference_compute, as a void*.  Relies on RuntimeState
   // (lib/Runtime/runtime_state_internal.h) keeping hipStream_t as its first
@@ -162,6 +169,13 @@ private:
   // resolve-once / null-when-absent contract as flush_op_profile_fn_ above.
   using AddCpuProfileFn = void (*)(void *, const char *, double, double);
   AddCpuProfileFn add_cpu_profile_fn_;
+
+  // Cached hipdnn_ep_state_device_alloc / hipdnn_ep_state_device_free for
+  // routing EP-side device transients through this state's transient arena.
+  using DeviceAllocFn = int (*)(void *, void **, size_t);
+  using DeviceFreeFn = int (*)(void *, void *);
+  DeviceAllocFn device_alloc_fn_;
+  DeviceFreeFn device_free_fn_;
 };
 
 } // namespace mlir_compilation::customop

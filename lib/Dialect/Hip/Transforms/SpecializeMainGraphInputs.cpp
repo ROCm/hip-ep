@@ -84,6 +84,10 @@ struct SpecializeMainGraphInputsPass
     // was.
     SmallVector<std::pair<unsigned, RankedTensorType>> updates;
     std::string tag = "model";
+    if (auto sym =
+            module->getAttrOfType<StringAttr>(SymbolTable::getSymbolAttrName()))
+      if (!sym.getValue().empty())
+        tag = sym.getValue().str();
     for (const std::string &text : inputShapes) {
       std::optional<InputShapeSpec> spec = parseInputShape(text);
       if (!spec) {
@@ -139,9 +143,8 @@ struct SpecializeMainGraphInputsPass
     mainFunc.setType(
         builder.getFunctionType(mainFunc.getBody().front().getArgumentTypes(),
                                 mainFunc.getFunctionType().getResults()));
-    if (!module->hasAttr(SymbolTable::getSymbolAttrName()))
-      module->setAttr(SymbolTable::getSymbolAttrName(),
-                      builder.getStringAttr(tag));
+    module->setAttr(SymbolTable::getSymbolAttrName(),
+                    builder.getStringAttr(tag));
   }
 };
 
