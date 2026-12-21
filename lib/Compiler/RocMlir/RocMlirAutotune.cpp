@@ -1206,7 +1206,7 @@ bool RocMlirAutotuner::Impl::autotuneKernel(ModuleOp module,
       size.m = gemmSize.m;
       size.n = gemmSize.n;
       size.k = gemmSize.k;
-      static const int64_t numCU = resolveRocMlirNumCU();
+      const int64_t numCU = resolveRocMlirNumCU();
       if (numCU > 0)
         size.numCU = numCU;
       std::vector<std::string> quick;
