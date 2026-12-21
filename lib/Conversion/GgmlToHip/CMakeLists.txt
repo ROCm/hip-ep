@@ -12,6 +12,7 @@ add_library(GgmlToHip STATIC
   FlashAttentionFusion.cpp
   GgmlToHip.cpp
   HeadRowsFusion.cpp
+  HyperConnectionConversion.cpp
   KQuantMoeFusion.cpp
   KQuantSwiGluFusion.cpp
   LayoutConversion.cpp
