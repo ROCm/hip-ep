@@ -84,7 +84,7 @@ attention sinks, head widths 40 to 128 and 256, on llama.cpp's tile kernel),
 the views (`VIEW`, `RESHAPE`,
 `PERMUTE`, `TRANSPOSE`), a router's `SOFT_MAX`, `ARGSORT`, `TOP_K`, `SUM_ROWS`,
 `SUB`, `DIV`, `SCALE` and `CLAMP`, `PAD` (zeros; llama.cpp's backend sampling
-pads the logits by a row) and `REPEAT`, the experts' `MUL_MAT_ID` and their
+pads the logits by a row) and `REPEAT` (also of one to the step's rows), the experts' `MUL_MAT_ID` and their
 biases' `ADD_ID`, sparse attention's `LIGHTNING_INDEXER` (the indexer's scores:
 two products around a ReLU, plus the mask) and `TOP_K_MASK` (a mask that keeps
 the picked blocks' cells, a scatter of the picks into each row), and
