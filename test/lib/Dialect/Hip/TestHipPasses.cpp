@@ -7,12 +7,20 @@
 
 #include "hip/Dialect/Hip/IR/HipDialect.h"
 
+#ifdef ENABLE_ROCMLIRTRITON
+#include "hip/Compiler/RocMlir/RocMlirKernelCompiler.h"
+#include "hip/Compiler/RocMlirChannelsLastGate.h"
+
+#include "llvm/Support/raw_ostream.h"
+#endif
+
 #include "mlir/IR/BuiltinOps.h"
 #include "mlir/IR/DialectRegistry.h"
 #include "mlir/IR/OpDefinition.h"
 #include "mlir/IR/PatternMatch.h"
 #include "mlir/Pass/Pass.h"
 
+#include <algorithm>
 #include <iterator>
 
 namespace {
@@ -158,6 +166,81 @@ struct TestHipDpsDefaultReifyPass final
   }
 };
 
+#ifdef ENABLE_ROCMLIRTRITON
+/// Runs the rocMLIR fusion through the channels-last no-row gate, per model or
+/// per edge, with a table in which every looked-up key has a row except the
+/// miss-at'th one and any key containing miss-match, and prints the decision.
+/// Keys are computed for gfx1151 with 20 WGPs; f16 is the accelerated type.
+struct TestRocMlirChannelsLastGatePass final
+    : public mlir::PassWrapper<TestRocMlirChannelsLastGatePass,
+                               mlir::OperationPass<mlir::ModuleOp>> {
+  MLIR_DEFINE_EXPLICIT_INTERNAL_INLINE_TYPE_ID(TestRocMlirChannelsLastGatePass)
+
+  TestRocMlirChannelsLastGatePass() = default;
+  TestRocMlirChannelsLastGatePass(const TestRocMlirChannelsLastGatePass &pass)
+      : PassWrapper(pass) {}
+
+  llvm::StringRef getArgument() const final {
+    return "test-hip-rocmlir-channels-last-gate";
+  }
+  llvm::StringRef getDescription() const final {
+    return "Test the no-row gate of hip-rocmlir-channels-last";
+  }
+  void getDependentDialects(mlir::DialectRegistry &registry) const final {
+    mlir::hip::registerRocMlirDialects(registry);
+  }
+
+  Option<int64_t> minSpatial{*this, "min-spatial",
+                             llvm::cl::desc("hip-rocmlir-channels-last option"),
+                             llvm::cl::init(16)};
+  Option<int64_t> missAt{
+      *this, "miss-at",
+      llvm::cl::desc("Index of the looked-up key that has no row; -1: none"),
+      llvm::cl::init(-1)};
+  Option<std::string> missMatch{
+      *this, "miss-match",
+      llvm::cl::desc("Keys containing this text ('_' for a space) have no row"),
+      llvm::cl::init("")};
+  Option<bool> checkAll{*this, "check-all", llvm::cl::desc("Look up every key"),
+                        llvm::cl::init(false)};
+  Option<bool> perEdge{*this, "per-edge",
+                       llvm::cl::desc("Decide per edge, not per model"),
+                       llvm::cl::init(false)};
+  Option<bool> kyxc{*this, "kyxc", llvm::cl::desc("KYXC filters"),
+                    llvm::cl::init(false)};
+
+  void runOnOperation() final {
+    int64_t index = 0;
+    std::string match = missMatch;
+    std::replace(match.begin(), match.end(), '_', ' ');
+    auto hasRow = [&](llvm::StringRef key) {
+      return index++ != missAt && (match.empty() || !key.contains(match));
+    };
+    mlir::hip::RocMlirChannelsLastOptions layout;
+    layout.accelTypes.push_back("f16");
+    layout.kyxcFilters = kyxc;
+    mlir::hip::RocMlirChannelsLastGateResult result;
+    if (mlir::failed(mlir::hip::runRocMlirFusionWithChannelsLastGate(
+            getOperation(), mlir::hip::FuseRocMlirAnchorPassOptions(),
+            /*reportPath=*/"", /*winograd=*/false,
+            mlir::hip::FuseRocMlirAttentionPassOptions(), minSpatial, "gfx1151",
+            /*numCU=*/20, hasRow, checkAll, perEdge, result, layout)))
+      return signalPassFailure();
+    llvm::errs() << "channels-last gate: decision="
+                 << (result.edgesKept == result.edges ? "nhwc"
+                     : result.edgesKept == 0          ? "nchw"
+                                                      : "mixed")
+                 << " changed=" << result.changedKernels
+                 << " checked=" << result.keysChecked
+                 << " missing=" << result.keysWithoutRows.size()
+                 << " edges=" << result.edges << " kept=" << result.edgesKept
+                 << " rounds=" << result.rounds << "\n";
+    for (const std::string &key : result.keysWithoutRows)
+      llvm::errs() << "no row: " << key << "\n";
+  }
+};
+#endif
+
 } // namespace
 
 void mlir::hip::test::registerHipTestPasses(DialectRegistry &registry) {
@@ -165,4 +248,7 @@ void mlir::hip::test::registerHipTestPasses(DialectRegistry &registry) {
     RegisteredOperationName::insert<TestMalformedReifyOp>(*dialect);
   });
   PassRegistration<TestHipDpsDefaultReifyPass>();
+#ifdef ENABLE_ROCMLIRTRITON
+  PassRegistration<TestRocMlirChannelsLastGatePass>();
+#endif
 }

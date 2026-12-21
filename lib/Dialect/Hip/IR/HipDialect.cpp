@@ -3494,11 +3494,79 @@ LogicalResult GegluOp::verify() {
 
 MutableOperandRange PoolOp::getDpsInitsMutable() { return getOutputsMutable(); }
 
+// The window size K of a pool whose attributes are those of the tiling class
+// (AVERAGE or MAX, a K x K kernel with stride K, K 2 or 4, no padding, no
+// dilation, one output, no quantized I/O), else 0.
+static int64_t tilingPoolKernel(PoolOp pool) {
+  if ((pool.getPoolMode() != 0 && pool.getPoolMode() != 1) ||
+      pool.getOutputs().size() != 1 || getQdqIo(pool.getOperation()))
+    return 0;
+  auto values = [](ArrayAttr attr) {
+    SmallVector<int64_t, 4> out;
+    for (Attribute a : attr)
+      out.push_back(cast<IntegerAttr>(a).getInt());
+    return out;
+  };
+  SmallVector<int64_t, 4> kernel = values(pool.getKernelShape());
+  if (kernel.size() != 2 || kernel[0] != kernel[1] ||
+      (kernel[0] != 2 && kernel[0] != 4) ||
+      values(pool.getStrides()) != kernel ||
+      values(pool.getDilations()) != SmallVector<int64_t, 4>{1, 1} ||
+      values(pool.getPads()) != SmallVector<int64_t, 4>{0, 0, 0, 0})
+    return 0;
+  return kernel[0];
+}
+
+int64_t PoolOp::getChannelsLastClassKernel() {
+  const int64_t k = tilingPoolKernel(*this);
+  if (k == 0)
+    return 0;
+  auto in = dyn_cast<ShapedType>(getInput().getType());
+  auto out = dyn_cast<ShapedType>(getOutputs().front().getType());
+  if (!in || !out || !in.hasStaticShape() || !out.hasStaticShape() ||
+      in.getRank() != 4 || out.getRank() != 4 ||
+      !isa<FloatType>(in.getElementType()) ||
+      in.getElementTypeBitWidth() > 32 ||
+      in.getElementType() != out.getElementType())
+    return 0;
+  ArrayRef<int64_t> x = in.getShape(), y = out.getShape();
+  if (x[2] % k != 0 || x[3] % k != 0 || y[0] != x[0] || y[1] != x[1] ||
+      y[2] * k != x[2] || y[3] * k != x[3])
+    return 0;
+  return k;
+}
+
 LogicalResult PoolOp::verify() {
   // Quantized I/O covers the pooled values; there is no quantized form of
   // the argmax indices.
   if (getQdqIo(getOperation()) && getOutputs().size() != 1)
     return emitOpError("with qdq_* attributes has one output");
+  if (getChannelsLast() != 0) {
+    // The channels-last form exists for the tiling class only, on
+    // [N, H, W, C] -> [N, H / K, W / K, C].
+    const int64_t k = tilingPoolKernel(*this);
+    auto in = dyn_cast<ShapedType>(getInput().getType());
+    auto out = getOutputs().empty()
+                   ? ShapedType()
+                   : dyn_cast<ShapedType>(getOutputs().front().getType());
+    bool ok = getChannelsLast() == 1 && k != 0 && in && out &&
+              in.hasStaticShape() && out.hasStaticShape() &&
+              in.getRank() == 4 && out.getRank() == 4 &&
+              isa<FloatType>(in.getElementType()) &&
+              in.getElementTypeBitWidth() <= 32 &&
+              in.getElementType() == out.getElementType();
+    if (ok) {
+      ArrayRef<int64_t> x = in.getShape(), y = out.getShape();
+      ok = x[1] % k == 0 && x[2] % k == 0 && y[0] == x[0] && y[3] == x[3] &&
+           y[1] * k == x[1] && y[2] * k == x[2];
+    }
+    if (!ok)
+      return emitOpError(
+          "channels_last = 1 requires a static [N, H, W, C] float AVERAGE or "
+          "MAX pool with a K x K kernel and stride K (K 2 or 4), no padding, "
+          "no dilation, one output [N, H / K, W / K, C] and no qdq_* "
+          "attributes");
+  }
   if (getOutputs().empty())
     return success();
   return verifyQdqIo(getOperation(), getInput(), getOutputs().front());
