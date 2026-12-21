@@ -1420,3 +1420,4 @@ int qmoe_expert_cache_bind(RuntimeState *, const hipdnn_qmoe_offload_t *,
   return -1;
 }
 void qmoe_expert_cache_release(RuntimeState *) {}
+bool qmoe_expert_cache_planned(const RuntimeState *) { return true; }

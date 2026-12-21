@@ -37,9 +37,6 @@
 namespace {
 
 constexpr int kSegments = 6;
-// hip_qmoe_bucket_tokens_ragged keeps a num_experts-entry LDS histogram and
-// rejects more than this many experts.
-constexpr int64_t kMaxPoolSlots = 1024;
 constexpr size_t kAlign = 256;
 constexpr int64_t kReserveBytes = 1024ll << 20;
 constexpr size_t kUploadChunk = 64u << 20;
@@ -157,7 +154,8 @@ size_t availablePhysicalMemoryBytes() {
 // slot cache. The provider option qmoe_expert_ddr_budget_mb sets it and 0
 // turns it off; otherwise it is the available physical memory, measured after
 // the slot pools are allocated, minus the larger of 4 GiB and a quarter of
-// physical memory.
+// physical memory. On an integrated GPU it is capped at what the shared
+// segment can still take, minus kReserveBytes.
 int64_t ddrBudget(RuntimeState *state) {
   const char *v =
       hipdnn_ep_runtime_get_provider_option(state, "qmoe_expert_ddr_budget_mb");
@@ -169,6 +167,10 @@ int64_t ddrBudget(RuntimeState *state) {
     const int64_t physical = static_cast<int64_t>(physicalMemoryBytes());
     const int64_t keep = std::max<int64_t>(4ll << 30, physical / 4);
     budget = static_cast<int64_t>(availablePhysicalMemoryBytes()) - keep;
+  }
+  const int64_t headroom = hipdnn_ep_state_igpu_shared_headroom(state);
+  if (headroom >= 0) {
+    budget = std::min(budget, headroom - kReserveBytes);
   }
   return std::max<int64_t>(budget, 0);
 }
@@ -217,12 +219,12 @@ bool planSlotCache(int64_t budget, int64_t num_nodes, int64_t num_experts,
     return false;
   }
   int64_t slots = std::min(all, budget / expert_bytes);
-  const int64_t cap = num_nodes * kMaxPoolSlots;
+  const int64_t cap = num_nodes * kQMoEMaxPoolSlots;
   if (slots > cap) {
     slots = cap;
   }
   while (slots >= num_experts) {
-    const int64_t pools = (slots + kMaxPoolSlots - 1) / kMaxPoolSlots;
+    const int64_t pools = (slots + kQMoEMaxPoolSlots - 1) / kQMoEMaxPoolSlots;
     if (pools <= 0 || pools > num_nodes || slots / pools < num_experts) {
       --slots;
       continue;
@@ -306,6 +308,7 @@ struct Cache {
   // set once all of its pieces are registered.
   std::vector<uint8_t *> host_mapped;
   int pin_device = 0;
+  RuntimeState *state = nullptr;
   std::atomic<bool> pin_stop{false};
 #ifdef _WIN32
   HANDLE pin_thread = nullptr;
@@ -601,6 +604,18 @@ void pinTables(Cache *c) {
   }
   for (int64_t n = 0;
        n < c->host_nodes && !c->pin_stop.load(std::memory_order_relaxed); ++n) {
+    // Transient allocations made since the budget was planned count too.
+    // hipHostFree does not give the shared segment back, so a pinned copy is
+    // never reclaimed and only pinned while the segment keeps its reserve.
+    const int64_t headroom = hipdnn_ep_state_igpu_shared_headroom(c->state);
+    if (headroom >= 0 &&
+        headroom - static_cast<int64_t>(c->host_table_bytes) < kReserveBytes) {
+      fprintf(stderr,
+              "[QMoE offload] pinned copy stopped at node %lld of %lld: "
+              "%lld bytes of shared GPU memory left\n",
+              (long long)n, (long long)c->host_nodes, (long long)headroom);
+      return;
+    }
     uint8_t *host = pinTable(c, n);
     if (!host) {
       if (!c->pin_stop.load(std::memory_order_relaxed)) {
@@ -682,6 +697,7 @@ int readTable(Cache *c, const DiskConstant &dc, int64_t offset, void *dst,
 Cache *createCache(RuntimeState *state, const int64_t constants[kSegments],
                    int64_t num_nodes, int64_t num_experts) {
   auto *c = new Cache();
+  c->state = state;
   c->num_nodes = num_nodes;
   c->num_experts = num_experts;
   for (int j = 0; j < kSegments; ++j) {
@@ -779,7 +795,7 @@ Cache *createCache(RuntimeState *state, const int64_t constants[kSegments],
   c->node_pool.resize(num_nodes);
   if (!c->resident) {
     c->key_slot.assign(all, -1);
-    c->eviction.emplace(num_nodes, num_experts, kMaxPoolSlots);
+    c->eviction.emplace(num_nodes, num_experts, kQMoEMaxPoolSlots);
     c->demand.reserve(num_experts);
     c->demanded.resize(num_experts);
     c->victims.reserve(num_experts);
@@ -1282,6 +1298,10 @@ int qmoe_expert_cache_bind(RuntimeState *state,
   }
   *hook = c->resident ? nullptr : &c->node_hook[node];
   return 0;
+}
+
+bool qmoe_expert_cache_planned(const RuntimeState *state) {
+  return state->qmoe_expert_cache || state->qmoe_expert_cache_failed;
 }
 
 void qmoe_expert_cache_release(RuntimeState *state) {

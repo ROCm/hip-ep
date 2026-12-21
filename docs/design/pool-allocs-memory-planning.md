@@ -369,7 +369,14 @@ stay allocated until `hipdnn_ep_state_cleanup`. Slot pools can shrink: when
 `hipdnn_ep_state_device_alloc` or `hipdnn_ep_state_reserve_device_bytes` fails,
 the cache frees the largest slot pool that the running QMoE does not use, the
 request is retried, and the pool is rebuilt smaller the next time one of its
-QMoEs runs.
+QMoEs runs. On an integrated GPU under Windows, pinned host memory and device
+allocations past the carve-out share the adapter's shared system memory
+segment, and filling it fails kernels and copies with
+`hipErrorLaunchFailure` instead of failing the allocation. There, a state with
+a slot cache also treats a charge as refused when it would leave less than
+512 MiB of that segment, and reclaims the whole shortfall so the rebuilt pool
+leaves that margin free. The first offloaded QMoE call allocates its
+workspace before the cache sizes itself from free device memory.
 
 The arena is released in `hipdnn_ep_state_cleanup` after every transient and
 before the constants blob.
