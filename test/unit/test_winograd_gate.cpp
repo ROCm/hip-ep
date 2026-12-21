@@ -350,12 +350,13 @@ void checkGateComposition() {
 void checkLookup() {
   // The product table: gfx1151 under its full name, the gfx120x family
   // (gfx1200 and gfx1201, fitted on gfx1201 and validated on both) and the
-  // layout-only set (gfx1150, gfx1152, gfx1153 by alias).
+  // layout-only set (gfx1150, gfx1152, gfx1153 and gfx1170-gfx1172 by
+  // alias).
   expect(convLayoutParamsTable().size() == 3 &&
              convLayoutParamsTable()[0].key == "gfx1151" &&
              convLayoutParamsTable()[1].key == "gfx120x" &&
-             convLayoutParamsTable()[2].key == "gfx115x-layout",
-         "the table has exactly gfx1151, gfx120x and gfx115x-layout");
+             convLayoutParamsTable()[2].key == "layout-only",
+         "the table has exactly gfx1151, gfx120x and layout-only");
   expect(findConvLayoutParams("gfx1151").key == "gfx1151", "gfx1151");
   expect(findConvLayoutParams("gfx1151:xnack-").key == "gfx1151",
          "target features are ignored");
@@ -364,10 +365,6 @@ void checkLookup() {
            std::string("'") + arch + "' takes the gfx120x set");
   expect(&findConvLayoutParams("gfx1200") == &findConvLayoutParams("gfx1201"),
          "gfx1200 and gfx1201 share one set");
-  // gfx117x (gfx12 WMMA format) takes the gfx120x set by alias.
-  for (const char *arch : {"gfx1170", "gfx1171", "gfx1172", "gfx1170:xnack-"})
-    expect(&findConvLayoutParams(arch) == &findConvLayoutParams("gfx1201"),
-           std::string("'") + arch + "' takes the gfx120x set");
   // Other gfx12 parts are not in the family, nor the other gfx11 parts.
   for (const char *arch :
        {"gfx1100", "gfx1101", "gfx1102", "gfx1103", "gfx1154", "gfx1173",
@@ -391,11 +388,12 @@ void checkLookup() {
              gfx1151.wLoad && gfx1151.loadBehindWinograd &&
              gfx1151.eightWaveWork == 1500000 && !gfx1151.fit.empty(),
          "the gfx1151 set");
-  // gfx1150, gfx1152 and gfx1153 take the layout-only set by alias: "none"
-  // with the layout on by default.
-  for (const char *arch : {"gfx1150", "gfx1152", "gfx1153", "gfx1152:xnack-"}) {
+  // gfx1150, gfx1152, gfx1153 and gfx117x take the layout-only set by
+  // alias: "none" with the layout on by default.
+  for (const char *arch : {"gfx1150", "gfx1152", "gfx1153", "gfx1152:xnack-",
+                           "gfx1170", "gfx1171", "gfx1172", "gfx1170:xnack-"}) {
     const ConvLayoutParams &params = findConvLayoutParams(arch);
-    expect(params.key == "gfx115x-layout" && params.layoutDefaultOn &&
+    expect(params.key == "layout-only" && params.layoutDefaultOn &&
                !params.winogradDefaultOn && params.winogradForms == 0 &&
                !params.wLoad && !params.gateCL && !params.gateCFFit &&
                params.gateTable.empty() && !params.loadBehindWinograd &&
@@ -415,12 +413,13 @@ void checkLookup() {
 
   // The chain on a made-up table: full name, then the families from the
   // longest prefix, then nothing.
-  std::vector<ConvLayoutParams> table(5);
+  std::vector<ConvLayoutParams> table(6);
   table[0].key = "gfx12";
   table[1].key = "gfx120x";
   table[2].key = "gfx1201";
   table[3].key = "gfx11";
   table[4].key = "gfx1151";
+  table[5].key = "layout-only";
   auto keyOf = [&](const char *arch) -> std::string {
     const ConvLayoutParams *params = findConvLayoutParams(arch, table);
     return params ? params->key : "<null>";
@@ -429,8 +428,11 @@ void checkLookup() {
   expect(keyOf("gfx1200") == "gfx120x", "then the longest family");
   expect(keyOf("gfx1250") == "gfx12", "then the shorter family");
   expect(keyOf("gfx1151") == "gfx1151", "exact gfx1151");
-  expect(keyOf("gfx1150:xnack-") == "gfx11", "gfx1150 -> gfx11");
-  expect(keyOf("gfx1170") == "gfx120x", "gfx1170: the alias before families");
+  expect(keyOf("gfx1150:xnack-") == "layout-only",
+         "gfx1150: the alias before families");
+  expect(keyOf("gfx1170") == "layout-only",
+         "gfx1170: the alias before families");
+  expect(keyOf("gfx1100") == "gfx11", "gfx1100 -> gfx11");
   expect(keyOf("gfx1173") == "gfx11", "gfx1173 has no alias");
   expect(keyOf("gfx1036") == "<null>", "no key");
   expect(keyOf("gfx120x") == "gfx120x", "a key names itself");

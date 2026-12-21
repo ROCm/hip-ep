@@ -29,8 +29,8 @@ namespace mlir::hip {
 bool winogradKernelSupportsArch(llvm::StringRef arch) {
   // The gfx11 archs whose slices have the instances
   // (lib/Runtime/Kernels/CMakeLists.txt): gfx1151 with the gfx11 WMMA format,
-  // gfx117x with the gfx12 one (and the gfx120x parameter set,
-  // ConvLayoutParams.cpp).
+  // gfx117x with the gfx12 one (Winograd opt-in there: the layout-only
+  // parameter set, ConvLayoutParams.cpp).
   static constexpr llvm::StringLiteral kGfx11[] = {"gfx1151", "gfx1170",
                                                    "gfx1171", "gfx1172"};
   return llvm::is_contained(kGfx11, arch) || arch.starts_with("gfx12");

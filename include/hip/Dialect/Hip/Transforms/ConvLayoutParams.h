@@ -97,9 +97,10 @@ llvm::ArrayRef<ConvLayoutParams> convLayoutParamsTable();
 const ConvLayoutParams &convLayoutParamsNone();
 
 /// The entry of \p table for \p arch (target features after ':' are
-/// ignored): its full name, else the key it is an alias of (gfx1170-gfx1172:
-/// "gfx120x"), else its families from the longest prefix ("gfx1151",
-/// "gfx115x", "gfx11"). Null when no key matches.
+/// ignored): its full name, else the key it is an alias of (gfx1150,
+/// gfx1152, gfx1153, gfx1170-gfx1172: "layout-only"), else its families from
+/// the longest prefix ("gfx1151", "gfx115x", "gfx11"). Null when no key
+/// matches.
 const ConvLayoutParams *
 findConvLayoutParams(llvm::StringRef arch,
                      llvm::ArrayRef<ConvLayoutParams> table);

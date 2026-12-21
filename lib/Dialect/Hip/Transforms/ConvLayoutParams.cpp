@@ -261,35 +261,38 @@ std::vector<ConvLayoutParams> buildTable() {
   gfx120x.eightWaveWork = kEightWaveWorkGfx1151;
   table.push_back(std::move(gfx120x));
 
-  // The layout without Winograd, for gfx1150, gfx1152 and gfx1153 (by
-  // alias, kSetAliases): the set "none" with the layout on by default.
-  // Validated on gfx1152, layout only: 22 models with the layout forced on
-  // against off, geomean 0.81, none slower by more than 2%. The rules of
-  // the direct convs (KYXC filters, carriers, the per-edge gate) are the
+  // The layout without Winograd, for gfx1150, gfx1152, gfx1153 and gfx117x
+  // (gfx1170-gfx1172; by alias, kSetAliases): the set "none" with the layout
+  // on by default. Validated layout only, 22 models with the layout forced
+  // on against off: geomean 0.81 on gfx1152 and 0.815 on gfx1170. The rules
+  // of the direct convs (KYXC filters, carriers, the per-edge gate) are the
   // same on every arch, so the layout needs no other value here. Winograd
-  // stays off: these parts have the smaller register file, on which the
-  // Winograd instances spill, so the kernels are not built for them
-  // (winogradKernelSupportsArch) and the Winograd values are never read.
+  // stays off by default. On gfx1150, gfx1152 and gfx1153 the Winograd
+  // instances spill on the smaller register file, so the kernels are not
+  // built for them (winogradKernelSupportsArch) and the Winograd values are
+  // never read. On gfx117x the instances exist, but the gfx12 Winograd rules
+  // measured slower than the layout alone; HIPDNN_EP_WINOGRAD=1 still turns
+  // Winograd on, with the channels-first gate and the general form of the
+  // set "none". A gfx117x fit is pending.
   ConvLayoutParams layoutOnly = buildNone();
-  layoutOnly.key = "gfx115x-layout";
+  layoutOnly.key = "layout-only";
   layoutOnly.fit = "20261221";
   layoutOnly.layoutDefaultOn = true;
   table.push_back(std::move(layoutOnly));
   return table;
 }
 
-// Archs that take the set of another key, tried after their full name.
-// gfx117x (gfx1170-gfx1172; not the other gfx11 parts) has the gfx12 WMMA
-// format, so it takes the gfx12 set; validation on gfx1170 is pending.
-// gfx1150, gfx1152 and gfx1153 (not gfx1151) take the layout-only set.
+// Archs that take the set of another key, tried after their full name:
+// gfx1150, gfx1152, gfx1153 (not gfx1151) and gfx117x (gfx1170-gfx1172; not
+// the other gfx11 parts) take the layout-only set.
 struct SetAlias {
   llvm::StringLiteral arch;
   llvm::StringLiteral key;
 };
 constexpr SetAlias kSetAliases[] = {
-    {"gfx1170", "gfx120x"},        {"gfx1171", "gfx120x"},
-    {"gfx1172", "gfx120x"},        {"gfx1150", "gfx115x-layout"},
-    {"gfx1152", "gfx115x-layout"}, {"gfx1153", "gfx115x-layout"}};
+    {"gfx1150", "layout-only"}, {"gfx1152", "layout-only"},
+    {"gfx1153", "layout-only"}, {"gfx1170", "layout-only"},
+    {"gfx1171", "layout-only"}, {"gfx1172", "layout-only"}};
 
 } // namespace
 
@@ -309,8 +312,8 @@ mlir::hip::findConvLayoutParams(llvm::StringRef arch,
   // The processor only: an arch string may carry target features
   // (gfx1151:xnack-).
   const llvm::StringRef name = arch.split(':').first.trim();
-  // gfx1151 -> gfx1151, gfx115x, gfx11; gfx1170 -> gfx1170, gfx120x (alias),
-  // gfx117x, gfx11.
+  // gfx1151 -> gfx1151, gfx115x, gfx11; gfx1170 -> gfx1170, layout-only
+  // (alias), gfx117x, gfx11.
   llvm::SmallVector<std::string, 4> keys;
   keys.push_back(name.str());
   for (const SetAlias &alias : kSetAliases)

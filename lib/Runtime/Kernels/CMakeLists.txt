@@ -358,9 +358,9 @@ foreach(_arch IN LISTS HIP_ARCHITECTURES)
     # - gfx12 format (gfx1170-gfx1172, which are gfx11 parts, and gfx12): the
     #   slice builds the instances for its own arch. gfx11-7-generic and
     #   gfx12-generic compile to the same code as their members.
-    # Winograd is on by default where the arch has a parameter set (gfx1151,
-    # gfx117x, gfx1200, gfx1201); the other archs with instances (gfx125x)
-    # need HIPDNN_EP_WINOGRAD=1. Every other slice builds the
+    # Winograd is on by default where the arch's parameter set says so
+    # (gfx1151, gfx1200, gfx1201); the other archs with instances (gfx117x,
+    # gfx125x) need HIPDNN_EP_WINOGRAD=1. Every other slice builds the
     # entry point without instances (it returns -2), and the compiler never
     # emits Winograd for it.
     set(_winograd_link_gfx1151 OFF)

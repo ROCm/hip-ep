@@ -112,8 +112,8 @@ int main() {
   expect(!hasResidualClassInstance(8, true, true, 1008), "raw filter store");
   expect(!hasResidualClassInstance(16, true, false, 1008), "16 waves");
   // The archs with instances (lib/Runtime/Kernels/CMakeLists.txt). Of the
-  // gfx11 ones gfx1151 has its own parameter set and gfx117x takes the
-  // gfx120x one (gfx12 WMMA format): Winograd on by default on both.
+  // gfx11 ones gfx1151 has its own parameter set (Winograd on by default)
+  // and gfx117x takes the layout-only one (Winograd opt-in).
   using mlir::hip::findConvLayoutParams;
   using mlir::hip::winogradKernelSupportsArch;
   for (const char *arch : {"gfx1151", "gfx1170", "gfx1171", "gfx1172",
@@ -128,15 +128,15 @@ int main() {
            std::string("'") + arch + "' has no Winograd kernels");
   for (const char *arch : {"gfx1170", "gfx1171", "gfx1172"}) {
     const mlir::hip::ConvLayoutParams &params = findConvLayoutParams(arch);
-    expect(&params == &findConvLayoutParams("gfx1201") &&
-               params.winogradDefaultOn && params.layoutDefaultOn,
-           std::string(arch) + ": the gfx120x set, Winograd on by default");
+    expect(params.key == "layout-only" && !params.winogradDefaultOn &&
+               params.layoutDefaultOn,
+           std::string(arch) + ": the layout-only set, Winograd opt-in");
   }
   // gfx1150, gfx1152 and gfx1153: the layout on by default, Winograd off
   // (no instances: they spill on the smaller register file).
   for (const char *arch : {"gfx1150", "gfx1152", "gfx1153"}) {
     const mlir::hip::ConvLayoutParams &params = findConvLayoutParams(arch);
-    expect(params.key == "gfx115x-layout" && !params.winogradDefaultOn &&
+    expect(params.key == "layout-only" && !params.winogradDefaultOn &&
                params.layoutDefaultOn,
            std::string(arch) + ": the layout-only set, Winograd off");
   }

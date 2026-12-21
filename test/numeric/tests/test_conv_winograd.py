@@ -5,8 +5,8 @@
 
 """Numeric checks for fp16 3x3 convs run as fused Winograd F(2x2, 3x3) kernels.
 
-With HIPDNN_EP_ROCMLIR=1, on gfx1151, gfx117x (gfx1170-gfx1172), gfx1200 and gfx1201
-by default and on the other gfx12 parts with HIPDNN_EP_WINOGRAD=1 (HIPDNN_EP_WINOGRAD=0 turns it off), an fp16
+With HIPDNN_EP_ROCMLIR=1, on gfx1151, gfx1200 and gfx1201 by default and on
+gfx117x (gfx1170-gfx1172) and the other gfx12 parts with HIPDNN_EP_WINOGRAD=1 (HIPDNN_EP_WINOGRAD=0 turns it off), an fp16
 3x3 stride-1 pad-1 conv that the shape gate admits, with the LeakyRelu or ReLU
 that alone consumes it, runs as one hip.winograd_conv kernel compiled ahead of
 time. These cases cover each epilogue (bias + LeakyRelu, ReLU without a bias,
@@ -30,12 +30,12 @@ The module runs unless Winograd is switched off. The compiler decides from
 the GPU whether a conv becomes a Winograd conv, so a case that requires one
 skips when the compiled IR has none and nothing says it must: that is a GPU
 without the kernels, or a gfx12 part without a parameter set and without the
-opt-in. With HIPDNN_EP_WINOGRAD set on, or ROCK_ARCH naming gfx1151, gfx1170-gfx1172,
+opt-in. With HIPDNN_EP_WINOGRAD set on, or ROCK_ARCH naming gfx1151,
 gfx1200 or gfx1201, a missing Winograd conv is a failure.
 
 The channels-last layout (HIPDNN_EP_ROCMLIR_CHANNELS_LAST, on by default on
 gfx1150-gfx1153, gfx117x, gfx1200 and gfx1201; gfx1150, gfx1152 and gfx1153
-have no Winograd kernels) changes which convs the gate admits and which
+have no Winograd kernels, and gfx117x runs Winograd only when opted in) changes which convs the gate admits and which
 instance runs them.
 The cases that test the kernel as such run with the layout off (the fixture
 below sets the switch to 0); the classes at the end turn it on and compare
@@ -59,8 +59,8 @@ from framework.conv_layout_params import (
 from framework.onnx_utils import make_model_from_nodes
 
 # HIPDNN_EP_WINOGRAD as the compiler reads it (winogradRequested in
-# lib/Compiler/CompilerDriver.cpp): unset is on for gfx1151, gfx117x, gfx1200
-# and gfx1201, the usual negatives are off, anything else is on wherever the
+# lib/Compiler/CompilerDriver.cpp): unset is on for gfx1151, gfx1200 and
+# gfx1201, the usual negatives are off, anything else is on wherever the
 # kernels exist.
 _WINOGRAD_ENV = os.environ.get("HIPDNN_EP_WINOGRAD", "").lower()
 _WINOGRAD_OFF = _WINOGRAD_ENV in ("0", "false", "off", "no")
@@ -86,9 +86,6 @@ def _winograd_required():
     arch = os.environ.get("ROCK_ARCH", "").split(":")[0]
     return bool(_WINOGRAD_ENV) or arch in (
         "gfx1151",
-        "gfx1170",
-        "gfx1171",
-        "gfx1172",
         "gfx1200",
         "gfx1201",
     )
@@ -259,7 +256,7 @@ def _run_expecting_one_winograd(
     if not configured and not _winograd_required():
         pytest.skip(
             "no Winograd conv in the compiled IR: Winograd is on by default "
-            "on gfx1151, gfx117x, gfx1200 and gfx1201 only (HIPDNN_EP_WINOGRAD=1 requires it)"
+            "on gfx1151, gfx1200 and gfx1201 only (HIPDNN_EP_WINOGRAD=1 requires it)"
         )
     assert len(configured) == 1, (
         f"expected one Winograd conv, the compiled IR has {len(configured)}"
