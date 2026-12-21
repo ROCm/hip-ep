@@ -107,24 +107,19 @@ constexpr size_t kArenaMinConstantsMiB = 256;
 constexpr size_t kMaxArenaMiB = 4096;
 constexpr double kMiB = 1024.0 * 1024.0;
 
-// Explicitly configured budget: provider option first, then the environment,
-// mirroring transient_arena_mb's precedence. 0 disables the limit. Returns
-// false when neither is set (or the value is malformed).
+// Budget from the provider option residency_budget_mb; 0 disables the limit.
+// Returns false when it is unset or malformed.
 static bool configured_budget_bytes(RuntimeState *state, size_t *bytes) {
   const char *v =
       hipdnn_ep_runtime_get_provider_option(state, "residency_budget_mb");
-  const char *source = "provider option residency_budget_mb";
-  if (!v || !v[0]) {
-    v = getenv("HIPDNN_EP_RESIDENCY_BUDGET_MB");
-    source = "HIPDNN_EP_RESIDENCY_BUDGET_MB";
-  }
   if (!v || !v[0]) {
     return false;
   }
   char *end = nullptr;
   const unsigned long long mib = strtoull(v, &end, 10);
   if (v[0] < '0' || v[0] > '9' || *end != '\0' || mib > (1ull << 30)) {
-    fprintf(stderr, "[RESIDENCY] ignoring malformed %s='%s'\n", source, v);
+    fprintf(stderr, "[RESIDENCY] ignoring malformed residency_budget_mb='%s'\n",
+            v);
     return false;
   }
   *bytes = static_cast<size_t>(mib) << 20;
@@ -252,8 +247,8 @@ static bool reserve_device_bytes(RuntimeState *state, size_t bytes,
   hipdnn_ep_residency_budget_stats(&budget, &reserved, &peak, &rejects);
   fprintf(stderr,
           "[RESIDENCY] budget exhausted: %zu bytes requested, %zu of %zu "
-          "already reserved (state=%p). Raise residency_budget_mb or "
-          "HIPDNN_EP_RESIDENCY_BUDGET_MB (0 disables the limit).\n",
+          "already reserved (state=%p). Raise residency_budget_mb (0 "
+          "disables the limit).\n",
           bytes, reserved, budget, static_cast<void *>(state));
   return false;
 }
