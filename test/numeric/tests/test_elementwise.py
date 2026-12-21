@@ -10,6 +10,8 @@ The Llama-3.1-8B-fixed model uses:
   Mul: [1, S, 14336] * [1, S, 14336] for the SiLU gate (gate * sigmoid)
 """
 
+from __future__ import annotations
+
 import numpy as np
 import pytest
 from onnx import helper
@@ -37,9 +39,9 @@ def _make_binary_model(op_type: str, dtype, shape: list[int]):
 def _make_broadcast_binary_model(
     op_type: str,
     dtype,
-    lhs_shape: list[int],
-    rhs_shape: list[int],
-    out_shape: list[int],
+    lhs_shape: list[int | str],
+    rhs_shape: list[int | str],
+    out_shape: list[int | str],
 ):
     """Build a 2-input elementwise ONNX model with broadcasting."""
     tp = np_to_onnx_type(dtype)
@@ -48,6 +50,64 @@ def _make_broadcast_binary_model(
     Z = helper.make_tensor_value_info("Z", tp, out_shape)
     node = helper.make_node(op_type, ["X", "Y"], ["Z"])
     return make_model_from_nodes([node], [X, Y], [Z])
+
+
+@pytest.mark.parametrize("op", ["Add", "Mul", "Sub", "Div", "Min", "Max"])
+def test_empty_result(model_runner, tmp_path, op):
+    """Reuse one session as the broadcast result becomes empty and grows again."""
+    import onnxruntime as ort
+
+    model = _make_broadcast_binary_model(
+        op, np.float32, ["M", "N"], ["P", "Q"], ["U", "V"]
+    )
+    path = tmp_path / "binary.onnx"
+    path.write_bytes(model.SerializeToString())
+    session = model_runner.backend.create_session(str(path))
+    cpu = ort.InferenceSession(str(path), providers=["CPUExecutionProvider"])
+
+    for lhs, rhs in [
+        ((0, 4), (0, 4)),
+        ((3, 4), (1, 4)),
+        ((3, 0), (3, 0)),
+        ((0, 1), (1, 4)),
+        ((3, 1), (1, 0)),
+        ((1, 4), (3, 4)),
+    ]:
+        inputs = {"X": np.full(lhs, 6, np.float32), "Y": np.full(rhs, 2, np.float32)}
+        (actual,) = session.run(None, inputs)
+        (expected,) = cpu.run(None, inputs)
+        assert actual.shape == expected.shape == np.broadcast_shapes(lhs, rhs)
+        assert actual.dtype == expected.dtype == np.float32
+        np.testing.assert_array_equal(actual, expected)
+
+    # A zero first axis cannot hide incompatible dynamic widths.
+    with pytest.raises(Exception, match="inference_compute .*code: -4"):
+        session.run(
+            None,
+            {"X": np.empty((0, 4), np.float32), "Y": np.empty((0, 2), np.float32)},
+        )
+
+
+def test_empty_broadcast_divisor(model_runner):
+    """A scalar divided by a dynamic tensor takes the Reciprocal + Mul path."""
+    model = _make_broadcast_binary_model("Div", np.float32, [], ["N", 4], ["N", 4])
+    inputs = [np.array(6, np.float32), np.empty((0, 4), np.float32)]
+    actual, expected = model_runner.run_sample(model, inputs, reference="cpu")
+    assert actual[0].shape == expected[0].shape == (0, 4)
+    assert actual[0].dtype == expected[0].dtype == np.float32
+
+
+def test_incompatible_empty_divisor(model_runner, tmp_path):
+    """An empty Reciprocal temporary may have storage even with zero elements."""
+    model = _make_broadcast_binary_model("Div", np.float32, [2, 4], ["N", 4], [2, 4])
+    path = tmp_path / "div.onnx"
+    path.write_bytes(model.SerializeToString())
+    session = model_runner.backend.create_session(str(path))
+    with pytest.raises(Exception, match="inference_compute .*code: -4"):
+        session.run(
+            None,
+            {"X": np.ones((2, 4), np.float32), "Y": np.empty((0, 4), np.float32)},
+        )
 
 
 class TestElementwiseSub:

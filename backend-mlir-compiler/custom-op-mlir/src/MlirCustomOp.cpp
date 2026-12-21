@@ -593,7 +593,7 @@ struct OutputAllocatorCtx {
 // hipFree + hipMalloc (never shrinks). Safe within a Compute(): each output
 // index is allocated exactly once, so a grow here cannot invalidate a pointer
 // the DLL is still about to write this pass (distinct indices = distinct
-// buffers). LOG(FATAL) on failure -- never returns null.
+// buffers). Allocation failures are fatal. A zero-byte slot may be null.
 static void *ensure_host_out_slot(std::vector<HostOutputScratch> &scratch,
                                   size_t idx, size_t nbytes) {
   if (idx >= scratch.size())
@@ -617,9 +617,8 @@ static void *ensure_host_out_slot(std::vector<HostOutputScratch> &scratch,
 
 // C callback installed on the RuntimeState (output_allocator_t.allocate).
 // noexcept: invoked from C (the model.dll runtime); a C++ exception crossing
-// that boundary is UB. Any failure aborts via LOG(FATAL) with a clear message
-// rather than returning null (a null would be written by the DLL -> segfault
-// with no diagnostic).
+// that boundary is UB. Failures abort via LOG(FATAL). A successful GetOutput
+// for an empty tensor can have a null data pointer.
 void *output_allocate_cb(void *self, int64_t out_idx, const int64_t *shape,
                          int64_t rank, int64_t elem_size) noexcept {
   auto *octx = static_cast<OutputAllocatorCtx *>(self);

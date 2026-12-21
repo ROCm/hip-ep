@@ -54,6 +54,10 @@ extern "C" void *hipdnn_ep_alloc_output(RuntimeState *state, int64_t out_idx,
             "hipdnn_ep_alloc_output: no output allocator installed "
             "(out_idx=%lld)\n",
             (long long)out_idx);
+    // A null pointer alone cannot signal failure for a zero-element result.
+    // Report a missing callback through inference_compute's error flag.
+    if (state)
+      hipdnn_ep_state_set_error_flag(state, HIPDNN_EP_ERR_NULL_POINTER);
     return nullptr;
   }
   return state->output_allocator.allocate(state->output_allocator.self, out_idx,

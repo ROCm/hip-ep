@@ -35,13 +35,16 @@ namespace {
 
 int launchReciprocalHip(RuntimeState *state, void *input, void *output,
                         int64_t num_elements, int64_t data_type) {
+  // A broadcasting Div can lower to Mul(lhs, Reciprocal(rhs)). An empty
+  // divisor has no data to read and its reciprocal needs no storage.
+  const int hip_dtype = hipdnn_ep_to_hip_dtype_elementwise_unary(data_type);
+  if (state && num_elements == 0 && hip_dtype >= 0)
+    return 0;
   if (!state || !input || !output) {
     fprintf(stderr, "launchReciprocalHip: null argument\n");
     return -1;
   }
 
-  void *stream = hipdnn_ep_state_get_stream(state);
-  int hip_dtype = hipdnn_ep_to_hip_dtype_elementwise_unary(data_type);
   if (hip_dtype < 0) {
     fprintf(stderr,
             "[REAL] wrap_power (reciprocal HIP): unsupported data_type %lld "
@@ -54,6 +57,7 @@ int launchReciprocalHip(RuntimeState *state, void *input, void *output,
       "[REAL] wrap_power (reciprocal HIP 1/x): num_elements=%lld, dtype=%s\n",
       (long long)num_elements, hipdnn_ep_datatype_name(data_type));
 
+  void *stream = hipdnn_ep_state_get_stream(state);
   return hip_elementwise_reciprocal(stream, input, output, num_elements,
                                     hip_dtype);
 }
@@ -94,10 +98,6 @@ int wrap_power(RuntimeState *state, void *input, void *output,
         return std::string(b);
       },
       state);
-  if (!state || !input || !output) {
-    fprintf(stderr, "error: wrap_power: null argument\n");
-    return -1;
-  }
 
   // hip.reciprocal lowers to wrap_power(…, 0, 1, -1).
   if (alpha == 0.0 && beta == 1.0 && gamma == -1.0)
