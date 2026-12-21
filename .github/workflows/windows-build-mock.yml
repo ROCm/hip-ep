@@ -124,6 +124,13 @@ jobs:
       - name: Build hip-ep (mock)
         id: build
         shell: bash
+        # GITHUB_TOKEN authenticates the configure step's GitHub source-archive
+        # downloads, which a shared egress address otherwise hits rate limits
+        # on. The tool cache lies outside runner.workspace, so a self-hosted
+        # runner keeps the downloaded archives for its later builds.
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+          HIPDNN_EP_DOWNLOAD_CACHE: ${{ runner.tool_cache }}/hip-ep-downloads
         run: |
           python build.py \
             --mock \
