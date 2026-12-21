@@ -20,9 +20,9 @@ message Metadata {
   // cache identity does not cover the arch or HIPDNN_EP_ROCMLIR, so the EP
   // refuses to load an artifact whose value differs from the current one.
   string rocmlir_arch = 5;
-  // The graph cache key does not include provider options. Mark diagnostic
-  // builds so they cannot silently be reused by a default-on session.
-  bool pool_domain_resolution_disabled = 6;
+  // Presence distinguishes an explicitly protected plan (false) from legacy
+  // artifacts compiled before the pool ownership check existed.
+  optional bool pool_domain_resolution_disabled = 6;
 }
 
 message Input {

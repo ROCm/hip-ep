@@ -14,9 +14,9 @@
 
 #include "PoolLifetimeAnalysis.h"
 #include "PoolMetadata.h"
+#include "hip/Dialect/Hip/Transforms/BufferUtils.h"
 #include "hip/Dialect/Hip/Transforms/Passes.h"
 
-#include "mlir/Dialect/Arith/Transforms/BufferViewFlowOpInterfaceImpl.h"
 #include "mlir/IR/Matchers.h"
 
 #include "llvm/ADT/DenseMap.h"
@@ -333,7 +333,7 @@ static Mapping planDomains(const PoolLifetimeAnalysis &analysis) {
 struct ResolvePoolDomainConflictsPass
     : impl::ResolvePoolDomainConflictsPassBase<ResolvePoolDomainConflictsPass> {
   void getDependentDialects(DialectRegistry &registry) const override {
-    arith::registerBufferViewFlowOpInterfaceExternalModels(registry);
+    registerBufferViewFlowModels(registry);
   }
 
   void runOnOperation() override {
@@ -399,7 +399,7 @@ struct VerifyPoolDomainsPass
   using VerifyPoolDomainsPassBase::VerifyPoolDomainsPassBase;
 
   void getDependentDialects(DialectRegistry &registry) const override {
-    arith::registerBufferViewFlowOpInterfaceExternalModels(registry);
+    registerBufferViewFlowModels(registry);
   }
 
   void runOnOperation() override {

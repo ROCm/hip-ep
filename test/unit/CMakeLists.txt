@@ -11,6 +11,13 @@
 
 message(STATUS "Configuring MLIR dialect/pass unit tests")
 
+add_executable(test-pool-domain-policy test_pool_domain_policy.cpp)
+target_include_directories(test-pool-domain-policy PRIVATE
+  ${CMAKE_SOURCE_DIR}/backend-mlir-compiler/custom-op-mlir/src
+)
+target_link_libraries(test-pool-domain-policy PRIVATE mlir_compilation_proto)
+add_test(NAME PoolDomainPolicyUnit COMMAND test-pool-domain-policy)
+
 # Downstream projects can use a legacy .td path as the main mlir-tblgen input.
 # A forwarding include alone exits successfully but emits no C++ interface.
 set(hip_build_includes "${PROJECT_BINARY_DIR}/include")

@@ -12,10 +12,13 @@
 #include "PoolLifetimeAnalysis.h"
 
 #include "mlir/Dialect/Arith/IR/Arith.h"
+#include "mlir/Dialect/Bufferization/IR/BufferViewFlowOpInterface.h"
 #include "mlir/Dialect/Bufferization/Transforms/BufferViewFlowAnalysis.h"
 #include "mlir/Dialect/MemRef/IR/MemRef.h"
 #include "mlir/IR/SymbolTable.h"
 #include "mlir/Interfaces/CallInterfaces.h"
+#include "mlir/Interfaces/ControlFlowInterfaces.h"
+#include "mlir/Interfaces/ViewLikeInterface.h"
 
 #include "llvm/ADT/DenseSet.h"
 #include "llvm/ADT/STLExtras.h"
@@ -130,6 +133,13 @@ LogicalResult PoolLifetimeAnalysis::collectFunctions(ModuleOp module) {
         return addEdge(op, call.resolveCallableInTable(&symbols), ref,
                        /*isolated=*/false, op->getBlock() == &fn.op.front());
       }
+      // A stored descriptor can be reloaded after the call without an SSA
+      // edge. Check helpers too: they can store a capture without acquiring
+      // a local pool. Ordinary stores of data into a pool are fine.
+      if (auto store = dyn_cast<memref::StoreOp>(op);
+          store && isa<BaseMemRefType>(store.getValue().getType()))
+        return store.emitError("cannot track a stored memref descriptor "
+                               "across pool acquisitions");
       auto pool = dyn_cast<GetPoolOp>(op);
       if (!pool)
         return WalkResult::advance();
@@ -230,6 +240,13 @@ verifyPoolUses(GetPoolOp pool, unsigned id,
         return use->emitError("pool descriptor may escape its owner");
       if (llvm::any_of(use->getResultTypes(), llvm::IsaPred<TensorType>))
         return use->emitError("cannot track tensor alias of pool domain ")
+               << id;
+      // BufferViewFlowAnalysis treats unknown results as terminals, not as
+      // aliases. Absence of an edge is not proof of independent storage.
+      if (llvm::any_of(use->getResultTypes(), llvm::IsaPred<BaseMemRefType>) &&
+          !isa<bufferization::BufferViewFlowOpInterface, ViewLikeOpInterface,
+               RegionBranchOpInterface, CallOpInterface>(use))
+        return use->emitError("cannot track memref alias of pool domain ")
                << id;
 
       auto conflict = llvm::find_if(fn.calls, [&](const auto &call) {

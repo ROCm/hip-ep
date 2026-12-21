@@ -70,6 +70,12 @@ can overwrite a live capture or invalidate an earlier view if the pool grows.
 Scan switches to a separate array for its body and descendants.
 
 `PoolLifetimeAnalysis` tracks the caller's base and aliases at each call.
+Local packing and both domain passes follow `memref.distinct_objects`
+operand/result pairs independently: each result still aliases its input.
+The domain passes reject stored memref descriptors (including in helpers)
+because a later reload has no SSA edge to the original descriptor. They
+also reject unmodeled memref-producing uses of a pool or its aliases.
+
 New outlined operations implement `HipOutlinedCallOpInterface`: return every
 possible body from `getOutlinedCallees()` and report whether the driver switches
 pool arrays in `usesIsolatedPool()`. Ordinary direct calls use MLIR's
@@ -95,10 +101,11 @@ Conflict resolution runs by default in the EP and compiler pipelines.
 For diagnosis only, set the EP provider option `resolve_pool_domain_conflicts=0`
 or pass `resolve-pool-domain-conflicts=false` to `--onnx-to-hip-pipeline` or
 `--hipdnn-pipeline`. This restores independent local planning and can produce
-incorrect results. Recompile cached artifacts and EPContext models, including
-those built before this setting was recorded. New artifacts record the opt-out
-and reject a mismatched session. A custom `HIPDNN_EP_PIPELINE` still controls
-its own pass list.
+incorrect results. The EP records the setting explicitly, including when
+resolution is enabled. It rejects cached artifacts and EPContext models if
+the setting is missing or differs from the session. Recompile legacy artifacts
+before loading them. A custom `HIPDNN_EP_PIPELINE` still controls its own pass
+list.
 
 `hip-verify-pool-domains` checks a plan without changing it. Base addresses
 used only in equality or inequality checks by allocation lowering remain live

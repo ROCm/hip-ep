@@ -37,6 +37,7 @@ int hipdnn_ep_run_if(Pools *p, bool then, Branch t, Branch f, int outputs,
 
 extern int probe(Pools *, bool);
 extern int reuse(Pools *, bool);
+extern int forwarded(Pools *);
 extern int timeline(Pools *, uint64_t, bool);
 extern void reserve(Pools *, uint64_t);
 
@@ -82,6 +83,9 @@ static void checkCapacity(bool baseline) {
 int main(int argc, char **argv) {
   bool baseline = argc == 2 && argv[1][0] == 'b';
   checkCapacity(baseline);
+  Pools aliases = {0};
+  if (forwarded(&aliases) != (baseline ? 20 : 10))
+    return 1;
   // Cold small-only and large-only, both warm orders, alternating arms.
   const char *paths[] = {"SSSS", "LLLL", "SSLL", "LLSS", "SLSL", "LSLS"};
   for (unsigned path = 0; path < sizeof(paths) / sizeof(*paths); ++path) {

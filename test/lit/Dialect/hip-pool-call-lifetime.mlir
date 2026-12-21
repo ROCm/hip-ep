@@ -7,6 +7,9 @@
 // The safe reuse control below must retain exactly the baseline capacity.
 // RUN: hip-mlir-opt --hip-pool-allocs %s | FileCheck %s --check-prefix=LOCAL
 // RUN: hip-mlir-opt --hip-pool-allocs --hip-resolve-pool-domain-conflicts --hip-verify-pool-domains %s | FileCheck %s --check-prefix=ASSIGNED
+// RUN: hip-mlir-opt --hip-pool-allocs --hip-resolve-pool-domain-conflicts %s -o %t
+// RUN: not hip-mlir-opt %t --hip-verify-pool-domains='propose=overwrite:1:0' 2>&1 | FileCheck %s --check-prefix=UNSAFE
+// UNSAFE: live caller pool domain 0 may be acquired by @overwrite
 
 // ASSIGNED-LABEL: func.func @probe
 // ASSIGNED: hip.get_pool({{.*}}) : memref<?xi8>
@@ -99,5 +102,31 @@ func.func private @reuse_body(%ctx: !hip.context, %a: memref<1xi32>,
   %y = memref.load %b[%zero] : memref<128xi32>
   %sum = arith.addi %x, %y : i32
   memref.store %sum, %out[%zero] : memref<1xi32>
+  return
+}
+
+// Only the second result aliases the pool. The forwarded descriptor, not
+// the original SSA value, is live across the call.
+// ASSIGNED-LABEL: func.func @forwarded(
+// ASSIGNED: memref.distinct_objects
+// ASSIGNED-LABEL: func.func private @overwrite(
+// ASSIGNED: hip.get_pool({{.*}}) {domain_id = 1 : i64}
+func.func @forwarded(%ctx: !hip.context) -> i32 {
+  %zero = arith.constant 0 : index
+  %ten = arith.constant 10 : i32
+  %other = memref.alloca() : memref<1xi32>
+  %a = memref.alloc() : memref<64xi32>
+  %unused, %alias = memref.distinct_objects %other, %a : memref<1xi32>, memref<64xi32>
+  memref.store %ten, %alias[%zero] : memref<64xi32>
+  call @overwrite(%ctx) : (!hip.context) -> ()
+  %after = memref.load %alias[%zero] : memref<64xi32>
+  return %after : i32
+}
+
+func.func private @overwrite(%ctx: !hip.context) {
+  %zero = arith.constant 0 : index
+  %twenty = arith.constant 20 : i32
+  %b = memref.alloc() : memref<64xi32>
+  memref.store %twenty, %b[%zero] : memref<64xi32>
   return
 }
