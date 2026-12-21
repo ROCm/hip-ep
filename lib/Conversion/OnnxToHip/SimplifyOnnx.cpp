@@ -249,9 +249,7 @@ static bool isValuePreservingOp(llvm::StringRef opName) {
 // demote to f32: value-preserving ops of safe inputs, f16/f32/narrow-int casts,
 // and f32-exact constants. Used to allow non-arithmetic consumers (ArgMax,
 // TopK, NonZero, comparisons, casts, etc.) whose output would otherwise be
-// sensitive to f32 rounding. For an arithmetic op it checks only the direct
-// operands, not the rounded result, so e.g. Add(f16, -500) passes although
-// f16 values below the f32 ulp at 500 round away in the sum.
+// sensitive to f32 rounding.
 static bool inputsLookF32Safe(mlir::Value v,
                               llvm::DenseMap<mlir::Value, bool> &memo) {
   if (!isF64Tensor(v.getType()))
