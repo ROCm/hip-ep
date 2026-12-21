@@ -2336,9 +2336,10 @@ FailureOr<Value> emitTosaKeepdimsReduceMean(Value data, int32_t axis,
       .getResult();
 }
 
-// hip.miopen.softmax is last-dim softmax. TOSA has no softmax op; expand to
-// reduce_max/sub/exp/reduce_sum/reciprocal/mul, which TosaToRock attention
-// matching expects.
+// hip.miopen.softmax normalizes over its axis. TOSA has no softmax op; expand
+// to reduce_max/sub/exp/reduce_sum/reciprocal/mul, which TosaToRock attention
+// matching expects. TOSA reductions and broadcasting take any axis, so the
+// expansion is the same for the last axis and for the others.
 struct SoftmaxConverter final : public OpConversionPattern<MiopenSoftmaxOp> {
   using OpConversionPattern<MiopenSoftmaxOp>::OpConversionPattern;
 
@@ -2361,7 +2362,11 @@ struct SoftmaxConverter final : public OpConversionPattern<MiopenSoftmaxOp> {
       return rewriter.notifyMatchFailure(
           op, "tosa softmax requires a float tensor");
 
-    int32_t axis = static_cast<int32_t>(resultType.getRank() - 1);
+    const int64_t rank = resultType.getRank();
+    const int64_t softmaxAxis = op.getAxis() == -1 ? rank - 1 : op.getAxis();
+    if (softmaxAxis < 0 || softmaxAxis >= rank)
+      return rewriter.notifyMatchFailure(op, "softmax axis out of range");
+    const int32_t axis = static_cast<int32_t>(softmaxAxis);
     Location loc = op.getLoc();
     IntegerAttr axisAttr = rewriter.getI32IntegerAttr(axis);
     if (op.getLogOutput()) {
@@ -3366,11 +3371,9 @@ struct RmsNormConverter final : public OpConversionPattern<RmsNormOp> {
     auto resultTy = dyn_cast<RankedTensorType>(op.getResult(0).getType());
     if (!resultTy || !resultTy.hasStaticShape())
       return rewriter.notifyMatchFailure(op, "expected a static ranked tensor");
-    if (adaptor.getInput().getType() != resultTy ||
-        getElementTypeOrSelf(adaptor.getScale().getType()) !=
-            resultTy.getElementType())
-      return rewriter.notifyMatchFailure(
-          op, "RMS input/scale/result element types must match");
+    if (adaptor.getInput().getType() != resultTy)
+      return rewriter.notifyMatchFailure(op,
+                                         "RMS input/result types must match");
     FailureOr<Value> y =
         emitRmsNorm(adaptor.getInput(), adaptor.getScale(), op.getAxis(),
                     op.getEpsilon().convertToFloat(), op.getStashType() != 0,
@@ -3704,16 +3707,6 @@ struct SkipRmsNormConverter final : public OpConversionPattern<SkipRmsNormOp> {
     auto yTy = dyn_cast<RankedTensorType>(op.getResult(0).getType());
     if (!yTy || !yTy.hasStaticShape())
       return rewriter.notifyMatchFailure(op, "expected a static Y tensor");
-    // TOSA add/mul need one element type; a skip_rms_norm that mixes f16
-    // activations with an f32 gamma (the runtime's mixed entry) has no TOSA
-    // spelling here and stays a hip op.
-    Type elemTy = yTy.getElementType();
-    for (Value operand : {adaptor.getInput(), adaptor.getSkip(),
-                          adaptor.getGamma(), adaptor.getBias()})
-      if (operand && getElementTypeOrSelf(operand.getType()) != elemTy)
-        return rewriter.notifyMatchFailure(
-            op, "skip RMS input/skip/gamma/bias/result element types must "
-                "match");
     Value x = adaptor.getInput();
     Value skip = adaptor.getSkip();
     Location loc = op.getLoc();

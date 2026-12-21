@@ -80,6 +80,20 @@ that does not clear X keeps the previous table's range bounds instead, within
 the row counts nearest its M: the previous table served those rows with it,
 and no measured M between them chose otherwise.
 
+With --measured-reach R (midpoint rule), a shape measured only below the
+sweep's top row count (the largest M measured for any shape of the policy)
+ends its ranges at the largest row count within a factor 1 + R of its
+largest measured M:
+
+  m_hi <= floor(largest measured M * (1 + R))
+
+Without it, the largest measured M's choice holds up to M_CAP, so a shape
+measured only at small M serves every larger M with a choice nobody timed
+there. Larger M then keep the built-in schedule. Kept points (--keep) are
+limited the same way. A shape measured up to the sweep's top keeps M_CAP:
+no shape was timed above it, so the built-in schedule is no better measured
+there.
+
 With --forward-margin F (FP32 only; needs --epsilon), every range still
 serves its own (N, K), but a shape the table does not list forwards to it
 (ScheduleForwarding.h) only when its winner beat the built-in schedule by
@@ -420,7 +434,10 @@ def generate(
     midpoint_margin=None,
     previous=None,
     keep=None,
+    measured_reach=None,
 ):
+    if measured_reach is not None and m_rule != "midpoint":
+        raise ValueError("a measured reach needs the midpoint rule")
     if bands is None and (forward_margin is not None or midpoint_margin is not None):
         raise ValueError(
             "a forward or midpoint margin needs the noise bands and defaults"
@@ -446,6 +463,12 @@ def generate(
                 raise ValueError(
                     f"{policy} {n}x{k}: no measurements for {', '.join(missing)}"
                 )
+        # The largest M measured for any shape: --measured-reach limits only
+        # the shapes measured below it.
+        sweep_top = max(
+            (max(t) for per_encoding in shapes.values() for t in per_encoding.values()),
+            default=0,
+        )
         for (n, k), per_encoding in shapes.items():
             group = (policy, "+".join(sorted(per_encoding)), n, k)
             rows = {frozenset(t) for t in per_encoding.values()}
@@ -487,14 +510,18 @@ def generate(
                 return points[m].beats_defaults(chosen[m], midpoint_margin, every=False)
 
             timings = next(iter(per_encoding.values()))
+            reach = M_CAP
+            if measured_reach is not None and max(timings) < sweep_top:
+                factor = 1 + Fraction(str(measured_reach))
+                reach = min(M_CAP, math.floor(max(timings) * factor))
             if m_rule == "midpoint":
                 choices = {m: chosen.get(m, DEFAULT) for m in timings}
                 ranges = []
                 for lo, hi, c in midpoint_ranges(choices):
-                    if lo > M_CAP:
+                    if lo > reach:
                         continue
                     m = next(x for x in chosen if lo <= x <= hi and chosen[x] == c)
-                    hi = min(hi, M_CAP)
+                    hi = min(hi, reach)
                     if midpoint_margin is not None and not covers_midpoints(m):
                         if c == previous_at(earlier, m):
                             # A kept or re-chosen previous choice keeps its
@@ -519,6 +546,13 @@ def generate(
             if keep and policy == F32_POLICY and (n, k) in keep:
                 ranges = keep_previous(ranges, earlier, marks, keep[n, k], timings)
                 unused.discard((n, k))
+                # A kept choice covers its previous bounds, which may reach
+                # past the measured reach.
+                ranges = [
+                    (lo, min(hi, reach), *rest)
+                    for lo, hi, *rest in ranges
+                    if lo <= reach
+                ]
             # With measured defaults, a shape whose built-in schedule always
             # won is still listed, with no ranges, so it is not forwarded.
             if ranges or bands is not None:
@@ -598,6 +632,13 @@ def main():
         help="JSON Lines of FP32 (n, k, m) points that keep the --previous "
         "table's choice",
     )
+    parser.add_argument(
+        "--measured-reach",
+        type=Fraction,
+        help="midpoint rule: end the ranges of each shape measured below the "
+        "sweep's largest M at (1 + this) times its largest measured M; larger "
+        "M keep the built-in schedule, e.g. 0.15",
+    )
     args = parser.parse_args()
     if args.band_edges and not args.epsilon:
         parser.error("--band-edges requires --epsilon")
@@ -611,6 +652,8 @@ def main():
         parser.error("--previous requires --epsilon")
     if args.keep is not None and args.previous is None:
         parser.error("--keep requires --previous")
+    if args.measured_reach is not None and args.m_rule != "midpoint":
+        parser.error("--measured-reach requires --m-rule midpoint")
     bands = NoiseBands(args.epsilon, args.band_edges) if args.epsilon else None
     previous = json.loads(args.previous.read_text()) if args.previous else None
     provenance = json.loads(args.provenance.read_text())
@@ -629,6 +672,7 @@ def main():
             args.midpoint_margin,
             previous,
             read_keep(args.keep) if args.keep else None,
+            args.measured_reach,
         )
     )
 

@@ -808,17 +808,6 @@ def FoldLayerNormPass
     the rank>4 packs. On the rocMLIR path a neighbouring anchor kernel takes
     the transpose as a view.
 
-    Without the mean subtraction, x * rsqrt(ReduceMean(x * x) + eps) becomes
-    hip.rms_norm with a scale of ones, and the L2 form
-    x * rsqrt(ReduceSum(x * x) + eps) becomes hip.rms_norm with a scale of
-    1/sqrt(D) and epsilon eps/D, D being the last dimension. A same-shape
-    hip.add feeding a hip.rms_norm folds into hip.skip_rms_norm {round_sum},
-    which normalizes the sum rounded to its element type as the separate add
-    did; rms_norm(x) * swish(z) with a plain f32 SiLU becomes
-    hip.gated_rms_norm {silu}; and exact f16<->f32 casts around these norms
-    fold into them. A residual whose dynamic extents are not proven equal
-    stays separate.
-
     Only f16 and f32 chains with a static normalized dimension and a scalar
     constant epsilon fold; an intermediate with other users stays for them. It runs
     in the shared ONNX->HIP head right after hip-fold-batchnorm, so any
@@ -964,20 +953,9 @@ def PromoteStridedHipOperandsPass
 
     This placement ensures the new transient allocations are routed through
     the HIP memory pool instead of producing extra hipMalloc calls.
-
-    A floating-point input whose static layout may still be dense at runtime
-    (for example a slice whose strided outer extents are dynamic and turn out
-    to be 1) is copied only when `hip.is_contiguous` fails. Otherwise the
-    consumer reads `hip.contiguous_alias` of the source through an
-    `arith.select`, which keeps both the source and the temporary live through
-    the consumer for pool planning. Inputs the consumer writes are always
-    copied.
   }];
   let dependentDialects = [
-    "mlir::arith::ArithDialect",
-    "mlir::hip::HipDialect",
-    "mlir::memref::MemRefDialect",
-    "mlir::scf::SCFDialect"
+    "mlir::memref::MemRefDialect"
   ];
 }
 
@@ -1607,7 +1585,7 @@ def ExternalizeConstantsPass
   let description = [{
     Validates every `hip.constant` and the unique compiler-owned absolute order,
     appends unmarked plugin carriers in stable module walk order, plans one
-    64-byte-aligned layout, serializes the current constants.bin/json artifacts,
+    256-byte-aligned layout, serializes the current constants.bin/json artifacts,
     and only then commits IR rewrites and the existing parallel module metadata
     arrays.
 
@@ -1752,28 +1730,13 @@ def MergeSiblingMatmulsPass
 
     Ops with a transposed A, dynamic K or N, non-constant weights, or siblings
     in another block are left unchanged.
-
-    With `require-kernel-readers=false` every sibling in every block joins,
-    whatever reads it; a reader that needs a dense operand gets a copy from
-    `hip-promote-strided-operands`, and one that reads a dense slice in place
-    (a single decode row) does not. The default ONNX-to-HIP pipeline runs it
-    this way with `decode-gemv-only` after `hip-fusion-transform` (and before
-    constant externalization), so only single-row or dynamic-M fp16 `hip.matmul`
-    projections with exclusive constant weights and GEMV-eligible dimensions
-    (`!transB`, `K <= 8192`, `N % 8 == 0`, merged `N <= 16384`) merge into one
-    wide GEMV without affecting static multi-row models, duplicating shared
-    weights, or interfering with matmul-matching fusions.
   }];
   let options = [
     Option<"minSiblings", "min-siblings", "int64_t", "2",
            "Smallest number of sibling matmuls to merge">,
     Option<"requireKernelReaders", "require-kernel-readers", "bool", "true",
            "Merge only siblings whose one reader is an anchor, through "
-           "fusable views and pointwise ops">,
-    Option<"decodeGemvOnly", "decode-gemv-only", "bool", "false",
-           "Merge only fp16 hip.matmul siblings eligible for the single-row "
-           "GEMV (!transB, K <= 8192, N % 8 == 0, merged N <= 16384), with "
-           "exclusive constant weights and no static outer extent > 1">
+           "fusable views and pointwise ops">
   ];
   let dependentDialects = ["mlir::tensor::TensorDialect"];
 }

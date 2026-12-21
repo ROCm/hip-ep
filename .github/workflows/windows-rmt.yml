@@ -44,7 +44,7 @@ jobs:
 
     env:
       ACTIONS_ALLOW_USE_UNSECURE_NODE_VERSION: "true"
-      HIP_ARCHITECTURES: "gfx11-generic;gfx1170"
+      HIP_ARCHITECTURES: "gfx11-generic;gfx11-7-generic;gfx12-generic"
       SCCACHE_CACHE_SIZE: "1G"
       SCCACHE_PREFIX: sccache-windows-rmt-v2
       ONNXRUNTIME_VERSION: "1.31.0"
