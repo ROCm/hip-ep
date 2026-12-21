@@ -2,15 +2,16 @@
 // Licensed under the MIT License.
 
 // Test Pow E2E full pipeline (constant scalar exponent decompose path).
-// onnx.Pow(x, 2) is decomposed to hip.mul (x*x), which lowers to the
-// wrap_elementwise runtime call.
+// onnx.Pow(x, 2) becomes hip.pow, which hip-normalize decomposes to hip.mul
+// (x*x), which lowers to the wrap_elementwise runtime call.
 //
 // Verifies the complete hipdnn-pipeline:
-// 1. convert-onnx-to-hip: onnx.Pow -> hip.mul (decompose)
-// 2. canonicalize: Simplify redundant operations
-// 3. memory-pooling: Pool output buffer into single allocation
-// 4. convert-hip-to-llvm: HIP ops -> LLVM runtime calls
-// 5. generate-interface: Create inference_init/compute/cleanup/metadata
+// 1. convert-onnx-to-hip: onnx.Pow -> hip.pow
+// 2. hip-normalize: hip.pow (exponent 2) -> hip.mul
+// 3. canonicalize: Simplify redundant operations
+// 4. memory-pooling: Pool output buffer into single allocation
+// 5. convert-hip-to-llvm: HIP ops -> LLVM runtime calls
+// 6. generate-interface: Create inference_init/compute/cleanup/metadata
 
 // RUN: hip-mlir-opt %s --hipdnn-pipeline | FileCheck %s
 

@@ -13,7 +13,8 @@ module {
     return %arg0 : tensor<4xf32>
   }
 
-  // (4 - 0) * 0.5 = 2: x * x.
+  // (4 - 0) * 0.5 = 2: x * x, by the small-integer Pow rewrite in
+  // ProjectorOpsRewrites.cpp.
   // CHECK-LABEL: func.func @square
   // CHECK-SAME: (%[[CTX:[^:, ]+]]: !hip.context, %[[X:[^:, ]+]]: tensor<4x8xf16>)
   // CHECK-NOT: hip.dequantize_linear
@@ -28,8 +29,8 @@ module {
     return %y : tensor<4x8xf16>
   }
 
-  // A zero point, unsigned codes above 127, no decomposition:
-  // (200 - 189) * 0.2 = 2.2 in fp32, a hip.pow.
+  // A zero point and unsigned codes above 127:
+  // (200 - 189) * 0.2 = 2.2 in fp32.
   // CHECK-LABEL: func.func @zero_point_and_fraction
   // CHECK-NOT: hip.dequantize_linear
   // CHECK: hip.pow(%{{.*}}) ins(%{{.*}} : tensor<4x8xf32>) outs(%{{.*}} : tensor<4x8xf32>) {exponent = 2.2000000476837158 : f64}
@@ -43,11 +44,10 @@ module {
   }
 
   // A signed code without a zero point, in a one-element tensor:
-  // -2 * 0.25 = -0.5, the reciprocal of the square root.
+  // -2 * 0.25 = -0.5.
   // CHECK-LABEL: func.func @signed_code_no_zero_point
   // CHECK-NOT: hip.dequantize_linear
-  // CHECK: %[[R:.*]] = hip.sqrt(
-  // CHECK: hip.reciprocal(%{{.*}}) ins(%[[R]] :
+  // CHECK: hip.pow(%{{.*}}) ins(%{{.*}} : tensor<4x8xf32>) outs(%{{.*}} : tensor<4x8xf32>) {exponent = -5.000000e-01 : f64}
   func.func @signed_code_no_zero_point(%x: tensor<4x8xf32>) -> tensor<4x8xf32> {
     %q = "onnx.Constant"() {value = dense<[-2]> : tensor<1xi8>} : () -> tensor<1xi8>
     %s = "onnx.Constant"() {value = dense<0.25> : tensor<f32>} : () -> tensor<f32>

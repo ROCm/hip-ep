@@ -911,15 +911,12 @@ void populateQsaPairFoldPatterns(RewritePatternSet &patterns, MLIRContext *ctx);
 void populateFastGeluFusionPatterns(RewritePatternSet &patterns,
                                     MLIRContext *ctx);
 
-/// Pre-lowering pattern set: decompose `onnx.Pow(x, c)` (constant scalar
-/// exponent c, optionally wrapped in `onnx.Cast`/`onnx.CastLike`) into ONNX
-/// primitives (`onnx.Mul` / `onnx.Sqrt` / `onnx.Reciprocal`), which then flow
-/// through their own ONNX→HIP converters in `convertComputeOps`. It runs before
-/// `lowerOnnxConstants` because the matcher follows generic ONNX Constant/Cast
-/// chains. Carrier values remain inspectable; the standalone externalizer runs
-/// only after compute conversion. See PowerConversion.cpp.
-void populatePowDecompositionPatterns(RewritePatternSet &patterns,
-                                      MLIRContext *ctx);
+/// Pre-lowering pattern set: fold a DequantizeLinear of scalar constants used
+/// as the exponent of `onnx.Pow` into a constant, so PowToHip can read it. It
+/// runs before `lowerOnnxConstants` because the matcher follows generic ONNX
+/// constants. See PowerConversion.cpp.
+void populatePowExponentFoldPatterns(RewritePatternSet &patterns,
+                                     MLIRContext *ctx);
 /// Pre-lowering pattern set: collapse the inlined erf-form `Gelu` primitive
 /// chain (Div / Erf / Sum / Mul, optionally wrapped in CastLike scalars and
 /// `Sqrt(2.0)`) back into a single `onnx.Gelu(approximate="none")`. Some
@@ -955,15 +952,15 @@ void populateProjectorOpsRewritePatterns(RewritePatternSet &patterns,
 /// Pre-lowering pattern set: decompose `onnx.HardSigmoid` into
 /// `onnx.Mul` / `onnx.Add` / `onnx.Clip`, which then flow through their own
 /// ONNX→HIP converters in `convertComputeOps`. Lives in the pre-lowering loop
-/// for the same reason as PowDecompose: the emitted onnx.* primitives are only
-/// picked up because that loop runs to a fixed point. See
+/// for the same reason as the Pow exponent fold: the emitted onnx.* primitives
+/// are only picked up because that loop runs to a fixed point. See
 /// HardSigmoidConversion.cpp.
 void populateHardSigmoidConversionPatterns(RewritePatternSet &patterns,
                                            MLIRContext *ctx);
 
 /// onnx.LogSoftmax over the last axis -> ReduceMax / Sub / Exp / ReduceSum /
 /// Log / Sub, the form that keeps every intermediate in range. Pre-lowering,
-/// for the same reason as PowDecompose. See LogSoftmaxConversion.cpp.
+/// for the same reason as the Pow exponent fold. See LogSoftmaxConversion.cpp.
 void populateLogSoftmaxConversionPatterns(RewritePatternSet &patterns,
                                           MLIRContext *ctx);
 
