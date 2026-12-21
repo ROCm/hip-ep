@@ -274,7 +274,9 @@ streaming works per MoE op, which is one model layer's experts.
 ledger ([#1871](https://github.com/ROCm/hip-ep/pull/1871)). Every device buffer
 a session owns reserves through it: the constants blob, streaming buffers,
 expert slot pools, the transient arena, pools, op scratch, and derived weight
-caches.
+caches. Device memory that ORT allocates through the EP's device allocator,
+such as the KV cache, is charged to the same ledger
+([#2263](https://github.com/ROCm/hip-ep/pull/2263)).
 
 **Budget definition.**
 
@@ -498,7 +500,7 @@ Each step can merge on its own.
 | Step | Change | Effect |
 |------|--------|--------|
 | 1 | Log device memory use at `inference_init` ([#1834](https://github.com/ROCm/hip-ep/pull/1834)) | Baseline for later steps |
-| 2 | Process-wide budget; existing caches and expert slot pools reserve through it, and a failed charge or allocation reclaims expert slots ([#1871](https://github.com/ROCm/hip-ep/pull/1871)) | Sessions and partitions stop over-committing each other; an offloaded MoE model slows down instead of failing when transient memory grows |
+| 2 | Process-wide budget; existing caches and expert slot pools reserve through it, and a failed charge or allocation reclaims expert slots ([#1871](https://github.com/ROCm/hip-ep/pull/1871)); the EP device allocator charges the same budget and reclaims too ([#2263](https://github.com/ROCm/hip-ep/pull/2263)) | Sessions and partitions stop over-committing each other; an offloaded MoE model slows down instead of failing when transient memory grows |
 | 3 | Per-constant metadata in the model metadata, no behavior change ([#1914](https://github.com/ROCm/hip-ep/pull/1914)) | EPContext no longer fixes placement |
 | 4 | Microbenchmarks on a discrete GPU and an APU: host-to-device copy, zero-copy GEMV, and device-side fill bandwidth from pinned memory; whether pinned memory counts against the shared limit; WDDM behavior when device memory is over-committed; the cost of one stream synchronization per MoE op | Decides the T1 read mode, the pinned budget, and the margin |
 | 5 | Derived weight caches keyed by constant index ([#1947](https://github.com/ROCm/hip-ep/pull/1947)) | Constant pointers may change without stale cache hits |
