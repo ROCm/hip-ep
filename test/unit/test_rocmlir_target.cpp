@@ -165,6 +165,12 @@ void testArtifactTarget() {
            "+no-demote-f64 suffix with HIPDNN_EP_DEMOTE_F64=0 and rocMLIR on");
   setEnv("HIPDNN_EP_DEMOTE_F64", nullptr);
   setEnv("HIPDNN_EP_ROCMLIR", nullptr);
+
+  setEnv("HIPDNN_EP_PIPELINE",
+         "onnx-to-hip-pipeline{demote-f64=false},hip-to-llvm-pipeline");
+  expectEq(rocMlirArtifactTarget(), "+no-demote-f64",
+           "+no-demote-f64 suffix when HIPDNN_EP_PIPELINE sets demote-f64=false");
+  setEnv("HIPDNN_EP_PIPELINE", nullptr);
 }
 
 // The provider options reach the target string: the level-1 pass and the

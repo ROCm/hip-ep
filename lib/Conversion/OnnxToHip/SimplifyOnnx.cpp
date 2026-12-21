@@ -251,7 +251,8 @@ static bool isValuePreservingOp(llvm::StringRef opName) {
 // TopK, NonZero, comparisons, casts, etc.) whose output would otherwise be
 // sensitive to f32 rounding.
 static bool inputsLookF32Safe(mlir::Value v,
-                              llvm::DenseMap<mlir::Value, bool> &memo) {
+                              llvm::DenseMap<mlir::Value, bool> &memo,
+                              bool allowArithmeticHeuristic) {
   if (!isF64Tensor(v.getType()))
     return true;
   if (auto it = memo.find(v); it != memo.end())
@@ -278,9 +279,9 @@ static bool inputsLookF32Safe(mlir::Value v,
     exact = isExactF32Constant(v);
   } else if (isValuePreservingOp(name)) {
     exact = llvm::all_of(def->getOperands(), [&](mlir::Value operand) {
-      return inputsLookF32Safe(operand, memo);
+      return inputsLookF32Safe(operand, memo, allowArithmeticHeuristic);
     });
-  } else if (def->getNumOperands() >= 1) {
+  } else if (allowArithmeticHeuristic && def->getNumOperands() >= 1) {
     // Any other op, e.g. the mask offset Add(f16 cast, [-500, 0, 0, 0]) on
     // samdec: each f64 operand must be an f16 cast or an f32-exact constant.
     // Heuristic: the result is not checked, see the comment above.
@@ -295,9 +296,10 @@ static bool inputsLookF32Safe(mlir::Value v,
 }
 
 static bool allF64OperandsLookF32Safe(mlir::Operation *op,
-                                      llvm::DenseMap<mlir::Value, bool> &memo) {
+                                      llvm::DenseMap<mlir::Value, bool> &memo,
+                                      bool allowArithmeticHeuristic) {
   return llvm::all_of(op->getOperands(), [&](mlir::Value operand) {
-    return inputsLookF32Safe(operand, memo);
+    return inputsLookF32Safe(operand, memo, allowArithmeticHeuristic);
   });
 }
 
@@ -314,6 +316,7 @@ static bool canDemoteF64(mlir::func::FuncOp funcOp) {
 
   bool sawF64 = false;
   bool blocked = false;
+  llvm::DenseMap<mlir::Value, bool> exactMemo;
   llvm::DenseMap<mlir::Value, bool> f32SafeMemo;
   funcOp.walk([&](mlir::Operation *op) {
     if (op == funcOp.getOperation())
@@ -326,12 +329,14 @@ static bool canDemoteF64(mlir::func::FuncOp funcOp) {
     llvm::StringRef opName = op->getName().getStringRef();
     if (!opName.starts_with("onnx.") || op->getNumRegions() != 0)
       blocked = true;
-    // Range and Mod perform arithmetic that can diverge in f32 even on exact
-    // f32 inputs (e.g. Range(16777216, 16777220, 1)).
-    if (opName == "onnx.Range" || opName == "onnx.Mod")
+    // Range, Mod, and Resize (via f64 scales -> floor(dim * scale)) can
+    // diverge in f32 or change output extents even on exact f32 inputs.
+    if (opName == "onnx.Range" || opName == "onnx.Mod" ||
+        opName == "onnx.Resize")
       blocked = true;
     if (isBoundarySensitiveOp(opName) &&
-        !allF64OperandsLookF32Safe(op, f32SafeMemo))
+        !allF64OperandsLookF32Safe(op, exactMemo,
+                                   /*allowArithmeticHeuristic=*/false))
       blocked = true;
     // Rounding to f32 can change an integer or BOOL result even when the f64
     // values are distinct: a cast can cross an integer boundary (1.99999999
@@ -340,13 +345,15 @@ static bool canDemoteF64(mlir::func::FuncOp funcOp) {
     // mask. Keep such functions at f64 unless all f64 operands are proven
     // exact in f32.
     if (hasIntegerElement(op->getResultTypes()) && !isShapeOnly(opName) &&
-        !allF64OperandsLookF32Safe(op, f32SafeMemo))
+        !allF64OperandsLookF32Safe(op, f32SafeMemo,
+                                   /*allowArithmeticHeuristic=*/true))
       blocked = true;
     // Only casts to a float type may be demoted, unless the f64 input is
     // already exact in f32.
     if (opName == "onnx.Cast" &&
         llvm::any_of(op->getOperandTypes(), isF64Tensor) &&
-        !allF64OperandsLookF32Safe(op, f32SafeMemo)) {
+        !allF64OperandsLookF32Safe(op, exactMemo,
+                                   /*allowArithmeticHeuristic=*/false)) {
       auto to = op->getAttrOfType<mlir::IntegerAttr>("to");
       auto toType = op->getAttrOfType<mlir::TypeAttr>("to");
       // ONNX TensorProto::FLOAT, FLOAT16, DOUBLE and BFLOAT16.

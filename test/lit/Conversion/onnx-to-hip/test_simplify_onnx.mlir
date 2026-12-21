@@ -471,4 +471,35 @@ module {
 
   // CHECK-LABEL: func.func @keep_f64_argmax_computed
   // CHECK: "onnx.ArgMax"({{.*}}) {{{.*}}} : (tensor<1x4xf64>) -> tensor<1xi64>
+
+  // -------------------------------------------------------------------------
+  // Case 21: Ceil fed by Add(Cast_f16, exact_f32_const) can still cross an
+  // integer boundary in f32 (e.g. 1.0 + 2^-24 rounds to 1.0 -> Ceil = 1 vs 2).
+  // Keep f64 for boundary-sensitive ops unless operands are proven f32-exact.
+  // -------------------------------------------------------------------------
+  func.func @keep_f64_ceil_f16_add(%x: tensor<4xf16>) -> tensor<4xf32> {
+    %c = "onnx.Cast"(%x) {to = 11 : si64} : (tensor<4xf16>) -> tensor<4xf64>
+    %k = "onnx.Constant"() {value = dense<5.9604644775390625e-08> : tensor<4xf64>} : () -> tensor<4xf64>
+    %a = "onnx.Add"(%c, %k) : (tensor<4xf64>, tensor<4xf64>) -> tensor<4xf64>
+    %ce = "onnx.Ceil"(%a) : (tensor<4xf64>) -> tensor<4xf64>
+    %f = "onnx.Cast"(%ce) {to = 1 : si64} : (tensor<4xf64>) -> tensor<4xf32>
+    return %f : tensor<4xf32>
+  }
+
+  // CHECK-LABEL: func.func @keep_f64_ceil_f16_add
+  // CHECK: "onnx.Ceil"(%{{.*}}) : (tensor<4xf64>) -> tensor<4xf64>
+
+  // -------------------------------------------------------------------------
+  // Case 22: onnx.Resize with f64 scales computes floor(dim * scale), so f32
+  // narrowing can change the output extent. Keep f64.
+  // -------------------------------------------------------------------------
+  func.func @keep_f64_resize_scales(%x: tensor<1x1x4x4xf32>) -> tensor<1x1x7x7xf32> {
+    %none = "onnx.NoValue"() {value} : () -> none
+    %scales = "onnx.Constant"() {value = dense<[1.0, 1.0, 1.9999999, 1.9999999]> : tensor<4xf64>} : () -> tensor<4xf64>
+    %r = "onnx.Resize"(%x, %none, %scales, %none) {mode = "nearest"} : (tensor<1x1x4x4xf32>, none, tensor<4xf64>, none) -> tensor<1x1x7x7xf32>
+    return %r : tensor<1x1x7x7xf32>
+  }
+
+  // CHECK-LABEL: func.func @keep_f64_resize_scales
+  // CHECK: "onnx.Resize"(%{{.*}}, %{{.*}}, %{{.*}}, %{{.*}}) {{{.*}}} : (tensor<1x1x4x4xf32>, none, tensor<4xf64>, none) -> tensor<1x1x7x7xf32>
 }

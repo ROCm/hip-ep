@@ -241,6 +241,11 @@ static bool demoteF64Enabled() {
   return v.empty() || hip_value_is_on(v);
 }
 
+static bool pipelineDisablesDemoteF64(const std::string &pipeline) {
+  return pipeline.find("demote-f64=false") != std::string::npos ||
+         pipeline.find("demote-f64=0") != std::string::npos;
+}
+
 std::string rocMlirArtifactTargetFor(const RocMlirSettings &settings,
                                      int64_t (*numCU)()) {
 #ifdef ENABLE_ROCMLIRTRITON
@@ -296,7 +301,8 @@ std::string rocMlirArtifactTargetFor(const RocMlirSettings &settings,
   (void)settings;
   (void)numCU;
 #endif
-  if (!demoteF64Enabled())
+  if (!demoteF64Enabled() ||
+      pipelineDisablesDemoteF64(hip_get_env("HIPDNN_EP_PIPELINE")))
     return "+no-demote-f64";
   return "";
 }
