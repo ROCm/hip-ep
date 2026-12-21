@@ -275,29 +275,42 @@ def _make_transposed_matmul_model(a_shape, b_shape, transpose_a, transpose_b):
     return make_model_from_nodes(nodes, [A, B], [Y])
 
 
+_TRANSPOSED_OPERAND_CASES = pytest.mark.parametrize(
+    "a_shape,b_shape,transpose_a,transpose_b",
+    [
+        ([1, 12, 8, 64], [1, 12, 8, 64], False, True),  # Q @ K^T
+        ([2, 4, 16, 32], [2, 4, 24, 32], False, True),
+        ([2, 4, 32, 16], [2, 4, 32, 24], True, False),
+        ([2, 4, 32, 16], [2, 4, 24, 32], True, True),
+        ([16, 32], [24, 32], False, True),
+        ([32, 16], [32, 24], True, False),
+    ],
+    ids=["qkt", "b_t", "a_t", "ab_t", "rank2_b_t", "rank2_a_t"],
+)
+
+
+def _run_transposed_matmul(model_runner, a_shape, b_shape, transpose_a, transpose_b):
+    model = _make_transposed_matmul_model(a_shape, b_shape, transpose_a, transpose_b)
+    rng = np.random.default_rng(7)
+    a = rng.uniform(-1, 1, a_shape).astype(np.float16)
+    b = rng.uniform(-1, 1, b_shape).astype(np.float16)
+    actual, expected = model_runner.run_sample(model, [a, b], reference="cpu")
+    compare_outputs(actual, expected, atol=1e-2)
+
+
 class TestMatMulFoldedTranspose:
     """A Transpose feeding MatMul is folded into the matmul's transA/transB."""
 
-    @pytest.mark.parametrize(
-        "a_shape,b_shape,transpose_a,transpose_b",
-        [
-            ([1, 12, 8, 64], [1, 12, 8, 64], False, True),  # Q @ K^T
-            ([2, 4, 16, 32], [2, 4, 24, 32], False, True),
-            ([2, 4, 32, 16], [2, 4, 32, 24], True, False),
-            ([2, 4, 32, 16], [2, 4, 24, 32], True, True),
-            ([16, 32], [24, 32], False, True),
-            ([32, 16], [32, 24], True, False),
-        ],
-        ids=["qkt", "b_t", "a_t", "ab_t", "rank2_b_t", "rank2_a_t"],
-    )
+    @_TRANSPOSED_OPERAND_CASES
     def test_transposed_operands(
         self, model_runner, a_shape, b_shape, transpose_a, transpose_b
     ):
-        model = _make_transposed_matmul_model(
-            a_shape, b_shape, transpose_a, transpose_b
-        )
-        rng = np.random.default_rng(7)
-        a = rng.uniform(-1, 1, a_shape).astype(np.float16)
-        b = rng.uniform(-1, 1, b_shape).astype(np.float16)
-        actual, expected = model_runner.run_sample(model, [a, b], reference="cpu")
-        compare_outputs(actual, expected, atol=1e-2)
+        _run_transposed_matmul(model_runner, a_shape, b_shape, transpose_a, transpose_b)
+
+    @_TRANSPOSED_OPERAND_CASES
+    def test_transposed_operands_rocmlir(
+        self, model_runner, rocmlir_flow, a_shape, b_shape, transpose_a, transpose_b
+    ):
+        """The same graphs on the rocMLIR flow, where the transpose is fused
+        into a rocMLIR kernel and the fold must leave it alone."""
+        _run_transposed_matmul(model_runner, a_shape, b_shape, transpose_a, transpose_b)
