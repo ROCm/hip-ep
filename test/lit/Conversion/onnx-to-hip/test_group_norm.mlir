@@ -58,6 +58,34 @@ module {
   // CHECK: hip.group_norm
   // CHECK-SAME: groups = 2
 
+  // An f16 X keeps f32 gamma and beta in the com.microsoft schema. The kernel
+  // reads all three as one data type, so both are narrowed to f16 first.
+  func.func @group_norm_f16_x_f32_params(%X: tensor<1x4x4x8xf16>,
+                                         %gamma: tensor<8xf32>,
+                                         %beta: tensor<8xf32>) -> tensor<1x4x4x8xf16> {
+    %Y = "onnx.Custom"(%X, %gamma, %beta)
+        <{function_name = "GroupNorm"}>
+        {domain_name = "com.microsoft",
+         groups = 2 : si64,
+         activation = 1 : si64,
+         channels_last = 1 : si64}
+        : (tensor<1x4x4x8xf16>, tensor<8xf32>, tensor<8xf32>)
+        -> tensor<1x4x4x8xf16>
+    return %Y : tensor<1x4x4x8xf16>
+  }
+
+  // CHECK-LABEL: func.func @group_norm_f16_x_f32_params
+  // CHECK-SAME: (%[[CTX:.*]]: !hip.context, %[[X:.*]]: tensor<1x4x4x8xf16>, %[[GAMMA:.*]]: tensor<8xf32>, %[[BETA:.*]]: tensor<8xf32>)
+  // CHECK-NOT: onnx.Custom
+  // CHECK: %[[G16:.*]] = hip.cast(%[[CTX]])
+  // CHECK-SAME: ins(%[[GAMMA]] :
+  // CHECK-SAME: to = 10
+  // CHECK: %[[B16:.*]] = hip.cast(%[[CTX]])
+  // CHECK-SAME: ins(%[[BETA]] :
+  // CHECK-SAME: to = 10
+  // CHECK: hip.group_norm(%[[CTX]])
+  // CHECK-SAME: ins(%[[X]], %[[G16]], %[[B16]] :
+
   func.func @group_norm_wrong_domain(%X: tensor<1x8x4x4xf32>,
                                      %gamma: tensor<8xf32>,
                                      %beta: tensor<8xf32>) -> tensor<1x8x4x4xf32> {

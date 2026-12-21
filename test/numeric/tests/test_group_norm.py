@@ -47,9 +47,12 @@ def _group_affine(groups: int, dtype, seed: int):
     return scale, bias
 
 
-def _group_norm_model(shape, groups, channels_last, activation, dtype, seed):
+def _group_norm_model(
+    shape, groups, channels_last, activation, dtype, seed, param_dtype=None
+):
     channels = shape[-1] if channels_last else shape[1]
-    gamma, beta = _affine(channels, dtype, seed)
+    p_dtype = dtype if param_dtype is None else param_dtype
+    gamma, beta = _affine(channels, p_dtype, seed)
     tp = _TENSOR_PROTO[dtype]
     node = helper.make_node(
         "GroupNorm",
@@ -82,6 +85,7 @@ def _reference_model(
     seed,
     compute=np.float32,
     group_affine=False,
+    param_dtype=None,
 ):
     """The same GroupNorm from ops ORT CPU implements, in *compute* precision
     (fp32 through InstanceNormalization, or fp64 from primitives). With
@@ -89,7 +93,8 @@ def _reference_model(
     (fp32 only)."""
     rank = len(shape)
     channels = shape[-1] if channels_last else shape[1]
-    gamma, beta = _affine(channels, dtype, seed)
+    p_dtype = dtype if param_dtype is None else param_dtype
+    gamma, beta = _affine(channels, p_dtype, seed)
     nchw = [shape[0], shape[-1], *shape[1:-1]] if channels_last else list(shape)
     affine_shape = [channels] + [1] * (rank - 2)
     tp = _TENSOR_PROTO[dtype]
@@ -331,6 +336,53 @@ class TestGroupNorm:
         )
         rng = np.random.default_rng(seed)
         # An offset per channel keeps |mean| well above the stddev.
+        channels = shape[-1] if channels_last else shape[1]
+        offset_shape = (
+            [channels] if channels_last else [channels] + [1] * (len(shape) - 2)
+        )
+        offset = rng.uniform(-3, 3, offset_shape)
+        x = (rng.uniform(-1, 1, shape) + offset).astype(dtype)
+        actual, expected = model_runner.run_sample(
+            model, [x], reference_model=reference
+        )
+        atol, rtol = _TOLERANCE[dtype]
+        compare_outputs(actual, expected, atol=atol, rtol=rtol)
+
+    # com.microsoft GroupNorm with fp16 X and fp32 gamma/beta (as used by
+    # FP16 Stable Diffusion UNet/VAE): covers fused/row, split NHWC, and
+    # split NCHW paths.
+    @pytest.mark.parametrize(
+        "case",
+        [
+            ([1, 8, 4, 4], 2, 0, 1, np.float16),
+            ([1, 8, 8, 64], 32, 1, 1, np.float16),
+            ([1, 64, 64, 512], 32, 1, 1, np.float16),
+            ([1, 512, 64, 64], 32, 0, 1, np.float16),
+        ],
+        ids=_case_id,
+    )
+    def test_group_norm_f16_fp32_params(self, model_runner, case):
+        shape, groups, channels_last, activation, dtype = case
+        seed = zlib.crc32(f"fp32params-{_case_id(case)}".encode())
+        model = _group_norm_model(
+            shape,
+            groups,
+            channels_last,
+            activation,
+            dtype,
+            seed,
+            param_dtype=np.float32,
+        )
+        reference = _reference_model(
+            shape,
+            groups,
+            channels_last,
+            activation,
+            dtype,
+            seed,
+            param_dtype=np.float32,
+        )
+        rng = np.random.default_rng(seed)
         channels = shape[-1] if channels_last else shape[1]
         offset_shape = (
             [channels] if channels_last else [channels] + [1] * (len(shape) - 2)
