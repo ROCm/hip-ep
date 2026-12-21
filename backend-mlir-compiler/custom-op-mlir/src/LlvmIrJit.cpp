@@ -694,9 +694,13 @@ splitForThreads(llvm::orc::LLJIT &jit, std::unique_ptr<llvm::Module> module,
   return result;
 }
 
-// The shared JIT, made on first use; null when it cannot be.
-SharedRuntimeJit *sharedRuntimeJit() {
-  static SharedRuntimeJit *shared = []() -> SharedRuntimeJit * {
+// The shared JIT and the libraries its modules link against, made on first
+// use; null when it cannot be. Loading a library may run its constructors - a
+// kernel library's registering its code with HIP, under the loader's lock -
+// which must not race the HIP calls of the thread that asks: that thread
+// loads them, and only the runtime's compile goes elsewhere.
+llvm::orc::LLJIT *sharedJitWithLibraries() {
+  static llvm::orc::LLJIT *shared = []() -> llvm::orc::LLJIT * {
     ensureLLVMNativeTargetInitialized();
     llvm::orc::LLJITBuilder builder = makeLLJITBuilder();
     // The runtime in parts compiled on threads of their own; and each
@@ -727,6 +731,18 @@ SharedRuntimeJit *sharedRuntimeJit() {
       return nullptr;
     }
     if (!installSearchGenerators(*jit))
+      return nullptr;
+    return jit.release();
+  }();
+  return shared;
+}
+
+// The shared JIT with the runtime compiled and initialized, made on first
+// use; null when it cannot be.
+SharedRuntimeJit *sharedRuntimeJit() {
+  static SharedRuntimeJit *shared = []() -> SharedRuntimeJit * {
+    llvm::orc::LLJIT *jit = sharedJitWithLibraries();
+    if (jit == nullptr)
       return nullptr;
     if (runtime_bc_data_size == 0) {
       LOG(ERROR) << "LlvmIrJit: embedded runtime.bc is empty";
@@ -781,7 +797,7 @@ SharedRuntimeJit *sharedRuntimeJit() {
       delete result;
       return nullptr;
     }
-    result->jit = std::move(jit);
+    result->jit.reset(jit);
     return result;
   }();
   return shared;
@@ -1019,6 +1035,12 @@ LlvmIrJit::create(const std::vector<uint8_t> &bitcode,
   result->impl_->initialized = true;
   return result;
 }
+
+bool LlvmIrJit::loadSharedRuntimeLibraries() {
+  return sharedJitWithLibraries() != nullptr;
+}
+
+bool LlvmIrJit::prepareSharedRuntime() { return sharedRuntimeJit() != nullptr; }
 
 std::unique_ptr<LlvmIrJit>
 LlvmIrJit::createSharingRuntime(const std::vector<uint8_t> &bitcode,

@@ -130,6 +130,7 @@ part).
 | call | |
 |---|---|
 | `hipep_backend_abi_version()` | the header's `HIPEP_BACKEND_ABI_VERSION`, or the backend registers no device |
+| `hipep_backend_prepare()` | starts compiling the runtime every code links against on a thread of its own, saying so on stderr and when it is done; ggml-hip calls it as it initializes its devices, so that the runtime compiles while the model loads rather than when the first code is found (which waits for it, saying how long) |
 | `hipep_backend_open(device, cache_dir)` | a context per HIP device; the cache: `cache_dir`, else `HIPEP_BACKEND_CACHE`, else `~/.cache/hipep`, with one `device-<hash>` directory per processor, compute-unit count and lowered encodings, and in it one `build-<hash>` directory per build of the library (its file, the compiler backends' identity, the board): what a library finds there it compiled. Opening keeps the three builds used last and removes the rest |
 | `hipep_backend_supports(ctx, node)` | whether it compiles an operation, its sources and what it views |
 | `hipep_backend_find(ctx, split, status)` | code compiled already, here or in the cache, for the split's sizes or with dynamic shapes that fit it; null otherwise, `status` saying why: being compiled (`HIPEP_BACKEND_STATUS_COMPILING`), not compiled (`_NOT_COMPILED`), never from this context (`_REFUSED`), or a description it does not read (`_INVALID`) |
@@ -207,10 +208,11 @@ what it views, depth first), then the node -, and the library checks it;
    The cache holds no other file of it.
 3. **Run**: the bitcode is JIT-loaded as the execution provider loads its
    models, the kernel library found beside `libhipep_backend.so` - but the
-   runtime's bitcode compiled once in the process, and each code in a
-   JITDylib of its own linking against it
-   (`LlvmIrJit::createSharingRuntime`: a code's load is its own bitcode's
-   compile, not the runtime's again), and run
+   runtime's bitcode compiled once in the process (in parts, on as many
+   threads; early, `hipep_backend_prepare`), and each code in a JITDylib of
+   its own linking against it (`LlvmIrJit::createSharingRuntime`: a code's
+   load is its own bitcode's compile, without an optimizing code generator -
+   host code that hands tensors to kernels - not the runtime's again), and run
    through the artifact ABI (`inference_init`, `inference_compute`, the output
    allocator) on the split's tensors where ggml put them - inputs read in
    place, outputs written to their tensors' memory (first to a buffer of the

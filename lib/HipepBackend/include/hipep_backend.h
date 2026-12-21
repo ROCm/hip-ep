@@ -118,6 +118,16 @@ enum hipep_backend_status {
 
 HIPEP_BACKEND_API int hipep_backend_abi_version(void);
 
+/* Starts compiling, on a thread of its own, the runtime every context's code
+   links against - seconds a process otherwise spends when its first code is
+   found or compiled - and says so on stderr, and when it is done. Call it
+   early (while a model loads); later calls do nothing. Without it, the first
+   code compiles the runtime. */
+HIPEP_BACKEND_API void hipep_backend_prepare(void);
+/* Defined where hipep_backend_prepare is: a backend built against an older
+   header does without it. */
+#define HIPEP_BACKEND_HAS_PREPARE 1
+
 /* The library for HIP device `device`, its code cached in `cache_dir` (NULL:
    HIPEP_BACKEND_CACHE, else ~/.cache/hipep). Null when there is no such
    device. */

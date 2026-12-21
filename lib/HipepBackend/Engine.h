@@ -67,6 +67,13 @@ struct hipep_backend_code {
 
 namespace hipep_backend {
 
+/// The runtime every code links against, compiled on a thread of its own
+/// (hipep_backend_prepare): started once, waited for by the first code that
+/// needs it, and joined before the process tears LLVM down.
+void prepareRuntime();
+/// Waits for a preparation under way; nothing when none was started.
+void waitForRuntime();
+
 class Engine {
 public:
   /// Throws when there is no such device.

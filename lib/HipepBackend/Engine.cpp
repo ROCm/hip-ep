@@ -31,6 +31,7 @@
 #include <atomic>
 #include <cerrno>
 #include <chrono>
+#include <condition_variable>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -38,6 +39,7 @@
 #include <fstream>
 #include <map>
 #include <mutex>
+#include <thread>
 #include <unordered_map>
 
 #ifdef _WIN32
@@ -1107,6 +1109,80 @@ std::shared_ptr<Compiled> Engine::build(const Job &job,
   return load(directory.string(), error);
 }
 
+namespace {
+
+class RuntimePreparation {
+public:
+  static RuntimePreparation &get() {
+    static RuntimePreparation preparation;
+    return preparation;
+  }
+
+  void start() {
+    std::lock_guard<std::mutex> lock(mutex_);
+    if (thread_.joinable() || done_)
+      return;
+    // Its libraries here: their loading runs constructors that call HIP,
+    // which must not race this thread's HIP calls under the loader's lock.
+    if (!LlvmIrJit::loadSharedRuntimeLibraries()) {
+      std::fprintf(stderr, "hipep_backend: the runtime's libraries could not "
+                           "be loaded\n");
+      done_ = true;
+      return;
+    }
+    std::fprintf(
+        stderr, "hipep_backend: compiling the runtime in the background ...\n");
+    thread_ = std::thread([this] {
+      const auto start = std::chrono::steady_clock::now();
+      const bool ready = LlvmIrJit::prepareSharedRuntime();
+      const double seconds = std::chrono::duration<double>(
+                                 std::chrono::steady_clock::now() - start)
+                                 .count();
+      std::fprintf(stderr,
+                   ready ? "hipep_backend: the runtime compiled in %.1f s\n"
+                         : "hipep_backend: the runtime could not be compiled "
+                           "(%.1f s)\n",
+                   seconds);
+      std::lock_guard<std::mutex> lock(mutex_);
+      done_ = true;
+      finished_.notify_all();
+    });
+  }
+
+  void wait() {
+    std::unique_lock<std::mutex> lock(mutex_);
+    if (!thread_.joinable() || done_)
+      return;
+    const auto start = std::chrono::steady_clock::now();
+    finished_.wait(lock, [this] { return done_; });
+    std::fprintf(
+        stderr,
+        "hipep_backend: the first code waited %.1f s for the "
+        "runtime\n",
+        std::chrono::duration<double>(std::chrono::steady_clock::now() - start)
+            .count());
+  }
+
+  ~RuntimePreparation() {
+    // Before LLVM's own statics go: a process that exits while it compiles
+    // waits for it.
+    if (thread_.joinable())
+      thread_.join();
+  }
+
+private:
+  std::mutex mutex_;
+  std::condition_variable finished_;
+  std::thread thread_;
+  bool done_ = false;
+};
+
+} // namespace
+
+void prepareRuntime() { RuntimePreparation::get().start(); }
+
+void waitForRuntime() { RuntimePreparation::get().wait(); }
+
 std::shared_ptr<Compiled> Engine::load(const std::string &directory,
                                        std::string &error) {
   const fs::path dir(directory);
@@ -1128,6 +1204,7 @@ std::shared_ptr<Compiled> Engine::load(const std::string &directory,
   // In-process, as the execution provider loads its models, the kernel
   // libraries found beside this library - but the runtime's bitcode compiled
   // once for every split's code, not once each.
+  waitForRuntime();
   code->jit = LlvmIrJit::createSharingRuntime(bitcode, "split");
   if (!code->jit) {
     error = "the code cannot be JIT-loaded";
