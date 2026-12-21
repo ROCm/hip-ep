@@ -73,6 +73,40 @@ static bool isLeadingColumnsOf(Value value, Value key) {
          valueOffset == getConvertedGgmlOffset(key);
 }
 
+/// A mask of zeros, [1, 1, queries, keys] f16: every query sees every key.
+static Value zeroMask(PatternRewriter &rewriter, Location loc, Value context,
+                      Value query, Value key) {
+  auto queryType = cast<RankedTensorType>(query.getType());
+  auto keyType = cast<RankedTensorType>(key.getType());
+  Type f16 = rewriter.getF16Type();
+  auto maskType = RankedTensorType::get(
+      {1, 1, queryType.getDimSize(1), keyType.getDimSize(1)}, f16);
+  SmallVector<Value> extents, dynamicSizes;
+  for (int64_t dimension : llvm::seq<int64_t>(4)) {
+    Value extent =
+        dimension < 2
+            ? arith::ConstantIndexOp::create(rewriter, loc, 1).getResult()
+            : tensor::DimOp::create(rewriter, loc, dimension == 2 ? query : key,
+                                    1)
+                  .getResult();
+    if (maskType.isDynamicDim(dimension))
+      dynamicSizes.push_back(extent);
+    extents.push_back(arith::IndexCastOp::create(
+        rewriter, loc, rewriter.getI64Type(), extent));
+  }
+  Value shape = tensor::FromElementsOp::create(
+      rewriter, loc, RankedTensorType::get({4}, rewriter.getI64Type()),
+      extents);
+  auto zeroType = RankedTensorType::get({1, 1, 1, 1}, f16);
+  Value zero = hip::ConstantOp::create(
+      rewriter, loc, zeroType,
+      DenseElementsAttr::get(zeroType, rewriter.getFloatAttr(f16, 0.0)));
+  Value init = tensor::EmptyOp::create(rewriter, loc, maskType.getShape(), f16,
+                                       dynamicSizes);
+  return hip::ExpandOp::create(rewriter, loc, context, zero, shape, init)
+      ->getResult(0);
+}
+
 /// Recognize the layout boundary around GGML FLASH_ATTN_EXT and retain its
 /// explicit-mask semantics in one HIP operation. This is deliberately a
 /// pre-conversion fusion: erasing the now-dead source permutes is safe in the
@@ -84,17 +118,33 @@ struct FuseFlashAttentionLayout final
 
   LogicalResult matchAndRewrite(ggml::FlashAttentionExtOp op,
                                 PatternRewriter &rewriter) const override {
-    if (!op.getMask() || op.getScale().convertToDouble() <= 0.0 ||
+    if (op.getScale().convertToDouble() <= 0.0 ||
         op.getMaxBias().convertToDouble() != 0.0 ||
         op.getLogitSoftcap().convertToDouble() != 0.0 ||
         op.getPrecision() != ggml::ComputePrecision::F32) {
       return rewriter.notifyMatchFailure(
-          op, "requires explicit-mask f32 GGML flash-attention semantics");
+          op, "requires f32 GGML flash-attention semantics");
     }
 
+    // Keys and values may be f16 copies of the permutations (a vision
+    // encoder casts its head-major keys): the token-major source, cast to
+    // f16 instead, is the same cache.
+    const auto halfCopy = [](Value value) -> ggml::CpyOp {
+      auto copy = value.getDefiningOp<ggml::CpyOp>();
+      auto type = dyn_cast<RankedTensorType>(value.getType());
+      if (!copy || copy.getDestination() || !copy->hasOneUse() || !type ||
+          !type.getElementType().isF16() ||
+          !copy.getSource().getDefiningOp<ggml::PermuteOp>())
+        return {};
+      return copy;
+    };
+    ggml::CpyOp keyCopy = halfCopy(op.getKey());
+    ggml::CpyOp valueCopy = halfCopy(op.getValue());
     auto queryPermute = op.getQuery().getDefiningOp<ggml::PermuteOp>();
-    auto keyPermute = op.getKey().getDefiningOp<ggml::PermuteOp>();
-    auto valuePermute = op.getValue().getDefiningOp<ggml::PermuteOp>();
+    auto keyPermute = (keyCopy ? keyCopy.getSource() : op.getKey())
+                          .getDefiningOp<ggml::PermuteOp>();
+    auto valuePermute = (valueCopy ? valueCopy.getSource() : op.getValue())
+                            .getDefiningOp<ggml::PermuteOp>();
     constexpr int64_t kTokenMajorToHeadMajor[] = {0, 2, 1, 3};
     if (!queryPermute || !keyPermute || !valuePermute ||
         !queryPermute->hasOneUse() || !keyPermute->hasOneUse() ||
@@ -116,27 +166,47 @@ struct FuseFlashAttentionLayout final
     Value query = queryPermute.getInput();
     Value key = keyPermute.getInput();
     Value value = valuePermute.getInput();
+    // The type the kernel reads a copied source at.
+    const auto readType = [](Value source, ggml::CpyOp copy) {
+      auto type = dyn_cast<RankedTensorType>(source.getType());
+      return type && copy
+                 ? RankedTensorType::get(type.getShape(),
+                                         copy.getType().getElementType())
+                 : type;
+    };
+    // Without a mask (a vision encoder's attention over all its patches)
+    // every query sees every key: a mask of zeros, made below.
     Value mask = op.getMask();
     auto queryType = dyn_cast<RankedTensorType>(query.getType());
-    auto keyType = dyn_cast<RankedTensorType>(key.getType());
-    auto valueType = dyn_cast<RankedTensorType>(value.getType());
-    auto maskType = dyn_cast<RankedTensorType>(mask.getType());
+    auto keyType = readType(key, keyCopy);
+    auto valueType = readType(value, valueCopy);
+    if ((keyCopy || valueCopy) &&
+        (!keyCopy || !valueCopy || keyPermute == valuePermute ||
+         !isa<FloatType>(
+             cast<RankedTensorType>(key.getType()).getElementType()) ||
+         !isa<FloatType>(
+             cast<RankedTensorType>(value.getType()).getElementType())))
+      return rewriter.notifyMatchFailure(
+          op, "requires both keys and values copied from their own "
+              "permutations");
+    auto maskType =
+        mask ? dyn_cast<RankedTensorType>(mask.getType()) : RankedTensorType();
     auto resultType = dyn_cast<RankedTensorType>(op.getResult().getType());
-    if (!queryType || !keyType || !valueType || !maskType || !resultType ||
-        queryType.getRank() != 4 || keyType.getRank() != 4 ||
-        valueType.getRank() != 4 || maskType.getRank() != 4 ||
+    if (!queryType || !keyType || !valueType || (mask && !maskType) ||
+        !resultType || queryType.getRank() != 4 || keyType.getRank() != 4 ||
+        valueType.getRank() != 4 || (maskType && maskType.getRank() != 4) ||
         resultType.getRank() != 4 || !queryType.getElementType().isF32() ||
         !resultType.getElementType().isF32() ||
         !keyType.getElementType().isF16() ||
         !valueType.getElementType().isF16() ||
-        !maskType.getElementType().isF16() ||
+        (maskType && !maskType.getElementType().isF16()) ||
         resultType.getShape().drop_back() != queryType.getShape().drop_back() ||
         resultType.getDimSize(3) != valueType.getDimSize(3)) {
       return rewriter.notifyMatchFailure(
           op, "requires F32 BSHD query/result and F16 BSGD caches");
     }
     // The values: a cache like the keys', or the first columns of the keys'.
-    const bool latentValues = valueType != keyType;
+    const bool latentValues = !valueCopy && valueType != keyType;
     if (latentValues && !isLeadingColumnsOf(value, key)) {
       return rewriter.notifyMatchFailure(
           op, "requires the values' cache to be the keys' or their first "
@@ -169,14 +239,15 @@ struct FuseFlashAttentionLayout final
          !isTokenMajorGqaCapacity(headDimension, cacheCapacity)) ||
         queryHeads % kvHeads != 0 || keyType.getDimSize(0) != batch ||
         keyType.getDimSize(3) != headDimension ||
-        (maskType.getDimSize(0) != 1 && maskType.getDimSize(0) != batch) ||
-        maskType.getDimSize(1) != 1 ||
-        !haveEquivalentGgmlDimensionExtent(key, 1, mask, 3) ||
+        (mask &&
+         ((maskType.getDimSize(0) != 1 && maskType.getDimSize(0) != batch) ||
+          maskType.getDimSize(1) != 1 ||
+          !haveEquivalentGgmlDimensionExtent(key, 1, mask, 3))) ||
         !haveEquivalentGgmlDimensionExtent(key, 1, value, 1)) {
       return rewriter.notifyMatchFailure(
           op, "requires compatible grouped-attention geometry");
     }
-    if (!haveEquivalentGgmlDimensionExtent(query, 1, mask, 2)) {
+    if (mask && !haveEquivalentGgmlDimensionExtent(query, 1, mask, 2)) {
       return op.emitOpError(
           "cannot prove matching query and mask token dimensions for fused "
           "HIP attention");
@@ -210,6 +281,16 @@ struct FuseFlashAttentionLayout final
         createGgmlEmptyTensor(rewriter, op.getLoc(), resultType, query);
     if (!init)
       return failure();
+    if (!mask)
+      mask = zeroMask(rewriter, op.getLoc(), *context, query, key);
+    if (keyCopy) {
+      key = castTensor(rewriter, op.getLoc(), *context, key,
+                       rewriter.getF16Type());
+      value = castTensor(rewriter, op.getLoc(), *context, value,
+                         rewriter.getF16Type());
+      if (!key || !value)
+        return failure();
+    }
 
     // The rows this step's cache update writes do not bound the rows its
     // queries see: llama.cpp reuses freed cells (seq_rm moves the head back),
@@ -224,6 +305,10 @@ struct FuseFlashAttentionLayout final
 
     rewriter.replaceOp(op, fused.getResultTensors());
     rewriter.eraseOp(queryPermute);
+    if (keyCopy)
+      rewriter.eraseOp(keyCopy);
+    if (valueCopy)
+      rewriter.eraseOp(valueCopy);
     rewriter.eraseOp(keyPermute);
     rewriter.eraseOp(valuePermute);
     if (valueView)
