@@ -46,7 +46,6 @@
 #include "mlir/Interfaces/InferTypeOpInterface.h"
 #include "mlir/Interfaces/SideEffectInterfaces.h"
 #include "mlir/Pass/Pass.h"
-#include "mlir/Pass/PassManager.h"
 
 #include "llvm/ADT/DenseMap.h"
 #include "llvm/ADT/SmallBitVector.h"
@@ -843,31 +842,12 @@ static FailureOr<Value> resolveBranchDim(OpBuilder &b, IfResultDimOp op,
 
 struct ResolveIfResultDimsPass
     : public impl::ResolveIfResultDimsPassBase<ResolveIfResultDimsPass> {
-  using Base::Base;
   ResolveIfResultDimsPass() = default;
-  ResolveIfResultDimsPass(bool allowMemorySources, bool inferShapesFirst)
-      : allowMemorySources(allowMemorySources) {
-    inferShapes = inferShapesFirst;
-  }
-
-  void getDependentDialects(DialectRegistry &registry) const override {
-    Base::getDependentDialects(registry);
-    createInferShapesPass()->getDependentDialects(registry);
-  }
+  explicit ResolveIfResultDimsPass(bool allowMemorySources)
+      : allowMemorySources(allowMemorySources) {}
 
   void runOnOperation() override {
     ModuleOp module = getOperation();
-    bool any = module
-                   .walk([](IfResultDimOp) { return WalkResult::interrupt(); })
-                   .wasInterrupted();
-    if (!any)
-      return;
-    if (inferShapes) {
-      OpPassManager infer(ModuleOp::getOperationName());
-      infer.addPass(createInferShapesPass());
-      if (failed(runPipeline(infer, module)))
-        return signalPassFailure();
-    }
     SmallVector<IfResultDimOp> ops;
     module.walk([&](IfResultDimOp op) { ops.push_back(op); });
 
@@ -909,10 +889,8 @@ struct ResolveIfResultDimsPass
 
 } // namespace
 
-std::unique_ptr<Pass> createResolveIfResultDimsPass(bool allowMemorySources,
-                                                    bool inferShapes) {
-  return std::make_unique<ResolveIfResultDimsPass>(allowMemorySources,
-                                                   inferShapes);
+std::unique_ptr<Pass> createResolveIfResultDimsPass(bool allowMemorySources) {
+  return std::make_unique<ResolveIfResultDimsPass>(allowMemorySources);
 }
 
 } // namespace hip
