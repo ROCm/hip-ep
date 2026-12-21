@@ -12,9 +12,9 @@ import textwrap
 import pytest
 import torch
 
-import pytorch_ep_hip
-from pytorch_ep_hip import HipepError, HipepUnsupportedError, _export, runner
-from pytorch_ep_hip._native import library_path
+import pytorch_hip
+from pytorch_hip import HipepError, HipepUnsupportedError, _export, runner
+from pytorch_hip._native import library_path
 
 
 class _Scaled(torch.nn.Module):
@@ -178,7 +178,7 @@ def test_rejects_unsupported_inputs(fake_native):
 
 def test_compile_exported_requires_a_program():
     with pytest.raises(TypeError, match="ExportedProgram"):
-        pytorch_ep_hip.compile_exported(_Scaled())
+        pytorch_hip.compile_exported(_Scaled())
 
 
 def test_load_model_sources(tmp_path):
@@ -245,7 +245,7 @@ def test_runner_verifies_pt2_on_gpu(tmp_path):
     pt2 = tmp_path / "model.pt2"
     torch.export.save(_program(), pt2)
     result = subprocess.run(
-        [sys.executable, "-m", "pytorch_ep_hip.runner", "-m", str(pt2), "--verify"],
+        [sys.executable, "-m", "pytorch_hip.runner", "-m", str(pt2), "--verify"],
         capture_output=True,
         text=True,
         check=False,
@@ -257,7 +257,7 @@ def test_runner_verifies_pt2_on_gpu(tmp_path):
 @pytest.mark.skipif(_gpu_skip_reason() is not None, reason=str(_gpu_skip_reason()))
 def test_compile_exported_on_gpu():
     program = _program()
-    compiled = pytorch_ep_hip.compile_exported(program)
+    compiled = pytorch_hip.compile_exported(program)
     for batch in (2, 5):
         (x, scale), kwargs = _inputs(batch)
         expected = program.module()(x, scale, **kwargs)

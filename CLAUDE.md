@@ -37,7 +37,7 @@ The generated model ABI uses `inference_compute(state, inputs)`. Graph outputs a
 | Compiler tests | `test/lit/`, `test/e2e/`, `test/runtime/` |
 | Numeric and model tests | `test/numeric/`, `test/python/` |
 | Design documentation | `docs/design/` |
-| PyTorch frontend, `torch.compile` backend and `torch.export` entry point with `hip-torch-runner` (`HIPDNN_EP_BUILD_PYTORCH`, `pytorch-ep-hip` wheel) | `lib/Frontend/PyTorch/`, `include/hip-c/pytorch_backend.h`, `python/pytorch_ep_hip/`, `test/pytorch/`, `test/lit/Frontend/PyTorch/`, [docs/design/pytorch-frontend.md](docs/design/pytorch-frontend.md) |
+| PyTorch frontend, `torch.compile` backend and `torch.export` entry point with `hip-torch-runner` (`HIPDNN_EP_BUILD_PYTORCH`, `pytorch-hip` wheel) | `lib/Frontend/PyTorch/`, `include/hip-c/pytorch_backend.h`, `python/pytorch_hip/`, `test/pytorch/`, `test/lit/Frontend/PyTorch/`, [docs/design/pytorch-frontend.md](docs/design/pytorch-frontend.md) |
 | ggml graphs and `libhipep_backend` (llama.cpp's ggml-hip with `GGML_HIP_HIPEP`, `HIPDNN_EP_BUILD_GGML`) | `lib/Dialect/Ggml/`, `lib/Conversion/GgmlToHip/`, `lib/Frontend/Ggml/`, `lib/HipepBackend/`, [docs/design/ggml-backend.md](docs/design/ggml-backend.md) |
 
 ## Build, test, and lint

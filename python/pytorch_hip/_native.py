@@ -32,7 +32,7 @@ _PTR = ctypes.POINTER
 
 # A developer override for an uninstalled build tree; the wheel bundles the
 # library and its per-arch custom kernels in _libs/.
-LIBRARY_ENV = "PYTORCH_EP_HIP_LIBRARY"
+LIBRARY_ENV = "PYTORCH_HIP_LIBRARY"
 _LIBRARY_NAME = "hipep_pytorch.dll" if os.name == "nt" else "libhipep_pytorch.so"
 _BUNDLED_LIBRARY = Path(__file__).resolve().parent / "_libs" / _LIBRARY_NAME
 
@@ -134,7 +134,7 @@ def _check_hip_runtime():
     runtime = torch.version.hip or ""
     if runtime.split(".")[:2] != HIP_VERSION.split(".")[:2]:
         raise HipepError(
-            f"pytorch-ep-hip was built for HIP {HIP_VERSION}, but PyTorch uses "
+            f"pytorch-hip was built for HIP {HIP_VERSION}, but PyTorch uses "
             f"HIP {runtime or 'none'}"
         )
 
