@@ -44,14 +44,19 @@ def is_elf(path):
 
 
 def needed_versions(path):
-    out = subprocess.run(
+    res = subprocess.run(
         ["readelf", "-V", str(path)],
         capture_output=True,
         text=True,
         errors="replace",
         check=False,
-    ).stdout
-    return {(m.group(1), m.group(2)) for m in NEED.finditer(out)}
+    )
+    if res.returncode != 0:
+        # An empty report would look like "no newer symbols", so a failed readelf must fail the check.
+        raise RuntimeError(
+            f"readelf -V {path} failed (exit {res.returncode}): {res.stderr.strip()}"
+        )
+    return {(m.group(1), m.group(2)) for m in NEED.finditer(res.stdout)}
 
 
 def floor_text(prefix):
@@ -73,7 +78,12 @@ def main(argv):
             if path.is_symlink() or not path.is_file() or not is_elf(path):
                 continue
             checked += 1
-            for prefix, version in sorted(needed_versions(path)):
+            try:
+                needed = sorted(needed_versions(path))
+            except RuntimeError as err:
+                print(f"ERROR: {err}", file=sys.stderr)
+                return 1
+            for prefix, version in needed:
                 if parse(version) > FLOORS[prefix]:
                     violations.append(
                         f"{path}: needs {prefix}_{version} (floor {floor_text(prefix)})"
