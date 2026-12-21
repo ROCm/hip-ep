@@ -398,9 +398,32 @@ func.def public pure inline @hip_matmul_grouped_scale_long_row(%n: index, %block
   func.return %long : i1
 }
 
+func.decl pure @hip_decoder_qualified_f32_prefill_rectangle(%format: index) -> (i1)
+
+func.def pure inline @hip_gfx1151_prefill_rectangle(%format: index, %n: index, %k: index) -> (i1) {
+  %min_columns = index.constant 2816 : index
+  %max_columns = index.constant 17920 : index
+  %min_reduction = index.constant 2048 : index
+  %qualified = func.call pure @hip_decoder_qualified_f32_prefill_rectangle(%format) : (index) -> (i1)
+  %wide_n = index.cmp uge, %n, %min_columns : index
+  %measured_n = index.cmp ule, %n, %max_columns : index
+  %long_k = index.cmp uge, %k, %min_reduction : index
+  %columns = scalar.andi %wide_n, %measured_n : i1
+  %shape = scalar.andi %columns, %long_k : i1
+  %rectangle = scalar.andi %qualified, %shape : i1
+  func.return %rectangle : i1
+}
+
 // F32 storage uses the same explicit F16 operand policy. The M128 x N64
 // schedule reduces decoded-weight staging on these measured projections.
 // The command program handles wide and square selections separately.
+// The decoders that declare hip_decoder_qualified_f32_prefill_rectangle
+// (IQ2_XS, IQ2_XXS, IQ3_S, IQ3_XXS, Q8_0) take it on every projection from
+// 2816 to 17920 columns with a 2048-element reduction or longer. Output heads
+// above 17920 columns were not measured. On Strix at M 128-512 it was
+// 1.29-1.37x faster than the 64-wide square (median per decoder, 1.01-1.48)
+// and 1.12-1.18x faster than the wide tile (0.98-1.52) on five corpus shapes
+// from 2816x8192 to 17920x5120.
 func.def public pure inline @hip_matmul_f32_rectangle(%format: index, %n: index, %k: index, %block_elements: index, %block_bytes: index) -> (i1) {
   %hidden = index.constant 5120 : index
   %intermediate = index.constant 17408 : index
@@ -426,7 +449,9 @@ func.def public pure inline @hip_matmul_f32_rectangle(%format: index, %n: index,
   %yes = scalar.constant true : i1
   %uncached = scalar.xori %cached, %yes : i1
   %up_projection = scalar.andi %uncached, %up : i1
-  %selected = scalar.ori %low_bit_projection, %up_projection : i1
+  %measured = scalar.ori %low_bit_projection, %up_projection : i1
+  %prefill_rectangle = func.call pure @hip_gfx1151_prefill_rectangle(%format, %n, %k) : (index, index, index) -> (i1)
+  %selected = scalar.ori %measured, %prefill_rectangle : i1
   func.return %selected : i1
 }
 
@@ -497,7 +522,13 @@ func.def public pure inline @hip_prefer_wide_iq(%format: index, %n: index, %k: i
   %ffn_projection = scalar.andi %wide_ffn, %n_intermediate : i1
   %qkv_projection = scalar.andi %wide_qkv, %n_qkv : i1
   %projection = scalar.ori %ffn_projection, %qkv_projection : i1
-  %iq_selected = scalar.andi %projection, %k_hidden : i1
+  %iq_projection = scalar.andi %projection, %k_hidden : i1
+  // The 128x64 tile beat the wide tile for the prefill-rectangle decoders
+  // (hip_gfx1151_prefill_rectangle), which keep it at these shapes too.
+  %rectangle = func.call pure @hip_gfx1151_prefill_rectangle(%format, %n, %k) : (index, index, index) -> (i1)
+  %yes = scalar.constant true : i1
+  %not_rectangle = scalar.xori %rectangle, %yes : i1
+  %iq_selected = scalar.andi %iq_projection, %not_rectangle : i1
   func.return %iq_selected : i1
 }
 
