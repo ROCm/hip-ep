@@ -39,9 +39,9 @@ The conversion registrations in `lib/Conversion/OnnxToHip/OnnxToHip.cpp` and the
 | Frame-masked vision attention (head-major `Transpose` of f16 Q/K/V `[S, H, D]`, `MatMul`, scale, `Where(Equal(ids, ids^T))` mask, `Softmax`, `MatMul`, `Transpose` back) | Fused by `hip-fusion-transform` into `hip.multi_head_attention` with an id mask, which runs the flash prefill kernel and never writes the `[H, S, S]` scores. Needs one id vector for both axes, a mask fill of exactly negative infinity, H and D static, and no other value uses of the scores, probabilities and context. Scores and probabilities are fp32 in the kernel where the decomposed chain rounds them to fp16 |
 | BiasGelu (`com.microsoft`) | Custom HIP kernel |
 | FastGelu (`com.microsoft`) | Custom HIP kernel |
-| Reciprocal | Custom HIP kernel |
+| Reciprocal | Custom HIP kernel. f16, bf16, f32, and f64 |
 | Sqrt | Custom HIP kernel |
-| Exp | Custom HIP kernel |
+| Exp | Custom HIP kernel. f16, f32, and f64 |
 | Log | Custom HIP kernel |
 | Pow | Decomposed to Mul / Sqrt / Reciprocal for supported constant scalar exponents. Other constant scalar exponents use a custom HIP kernel. An exponent that is a DequantizeLinear of scalar constants counts as the constant it dequantizes to |
 | Sub | Custom HIP kernel |
@@ -62,11 +62,11 @@ The conversion registrations in `lib/Conversion/OnnxToHip/OnnxToHip.cpp` and the
 | BitwiseXor | custom HIP kernel |
 | BitwiseNot | custom HIP kernel  |
 | Abs | Custom HIP kernel |
-| Cos | Custom HIP kernel |
+| Cos | Custom HIP kernel. f16, f32, and f64 |
 | Erf | Custom HIP kernel |
-| Sin | Custom HIP kernel |
+| Sin | Custom HIP kernel. f16, f32, and f64 |
 | Atan | Custom HIP kernel |
-| Div | Custom HIP kernel. f16, bf16, f32, i32, and i64; rank 0–4 with NumPy broadcast. f16 and bf16 divide in f32 and round once. Broadcast bf16/f32 Div lowers to `Reciprocal` + `Mul`, which rounds twice; broadcast f16 Div does so only for a scalar constant divisor with a normal f16 reciprocal, because the f16 reciprocal of a divisor below 2^-16 overflows to inf (0 / eps would become NaN). Other broadcast float Div runs in the native broadcasting elementwise kernel. Inside a rocMLIR-fused kernel, float Div becomes `tosa.reciprocal` + `tosa.mul`, widened to f32 for f16 operands. Integer broadcast Div expands the operands via `hip_expand` in `wrap_div`; integers truncate toward zero |
+| Div | Custom HIP kernel. f16, bf16, f32, f64, i32, and i64; rank 0–4 with NumPy broadcast. f16 and bf16 divide in f32 and round once; f64 divides in f64. Broadcast bf16/f32 Div lowers to `Reciprocal` + `Mul`, which rounds twice; broadcast f16 Div does so only for a scalar constant divisor with a normal f16 reciprocal, because the f16 reciprocal of a divisor below 2^-16 overflows to inf (0 / eps would become NaN). Other broadcast float Div runs in the native broadcasting elementwise kernel. Inside a rocMLIR-fused kernel, float Div becomes `tosa.reciprocal` + `tosa.mul`, widened to f32 for f16 operands. Integer broadcast Div expands the operands via `hip_expand` in `wrap_div`; integers truncate toward zero |
 | Mod | Custom HIP kernel |
 | Sign | Custom HIP kernel |
 | Where | Custom HIP kernel |
