@@ -261,6 +261,41 @@ LogicalResult RocMlirElementwiseOp::verify() {
 }
 
 //===----------------------------------------------------------------------===//
+// RocMlirAttentionOp
+//===----------------------------------------------------------------------===//
+
+// The verifier checks the frame only. Whether the body is one attention is
+// the answer of describeAttention (AttentionDesc.h), which the passes ask.
+LogicalResult RocMlirAttentionOp::verify() {
+  Block &body = getBody().front();
+  if (body.getNumArguments() != getInputs().size() + 1 ||
+      !isa<ContextType>(body.getArgument(0).getType()))
+    return emitOpError("expects a !hip.context block argument followed by "
+                       "one block argument per input");
+  for (auto [input, arg] :
+       llvm::zip(getInputs(), body.getArguments().drop_front()))
+    if (input.getType() != arg.getType())
+      return emitOpError("block argument type ")
+             << arg.getType() << " does not match input type "
+             << input.getType();
+  auto yield = cast<YieldOp>(body.getTerminator());
+  if (yield.getValues().size() != 1 ||
+      yield.getValues()[0].getType() != getResult().getType())
+    return emitOpError("yields a value that does not match the result");
+  for (Operation &op : body.without_terminator()) {
+    StringRef dialect = op.getDialect() ? op.getDialect()->getNamespace() : "";
+    bool allowed =
+        op.getNumRegions() == 0 &&
+        (dialect == HipDialect::getDialectNamespace() ||
+         isa<tensor::EmptyOp, tensor::ExpandShapeOp, tensor::CollapseShapeOp>(
+             op));
+    if (!allowed)
+      return op.emitOpError("is not allowed in a hip.rocmlir_attention body");
+  }
+  return success();
+}
+
+//===----------------------------------------------------------------------===//
 // ConstantOp: policy-neutral externalizable constant carrier
 //===----------------------------------------------------------------------===//
 
@@ -2829,7 +2864,29 @@ LogicalResult MiopenSoftmaxOp::verify() {
     return failure();
   if (getLogOutput() && getQdqIo(getOperation()))
     return emitOpError("has no log softmax with qdq_* attributes");
-  return verifyQdqIo(getOperation(), getInput(), getOutput());
+  if (failed(verifyQdqIo(getOperation(), getInput(), getOutput())))
+    return failure();
+
+  // -1 names the last axis and needs no rank; any other value must be a
+  // dimension of the input.
+  const int64_t axis = getAxis();
+  bool isLastAxis = axis == -1;
+  if (axis != -1) {
+    if (axis < 0)
+      return emitOpError("axis must be -1 (last) or a non-negative dimension, "
+                         "got ")
+             << axis;
+    if (auto shaped = dyn_cast<ShapedType>(getInput().getType());
+        shaped && shaped.hasRank()) {
+      if (axis >= shaped.getRank())
+        return emitOpError("axis ")
+               << axis << " is out of range for rank " << shaped.getRank();
+      isLastAxis = axis == shaped.getRank() - 1;
+    }
+  }
+  if (!isLastAxis && (getLogOutput() || getQdqIo(getOperation())))
+    return emitOpError("log_output and qdq_* require the last axis");
+  return success();
 }
 
 ParseResult MiopenSoftmaxOp::parse(OpAsmParser &parser,
@@ -2838,7 +2895,9 @@ ParseResult MiopenSoftmaxOp::parse(OpAsmParser &parser,
 }
 
 void MiopenSoftmaxOp::print(OpAsmPrinter &p) {
-  SmallVector<StringRef, 1> elided;
+  SmallVector<StringRef, 2> elided;
+  if (getAxis() == -1)
+    elided.push_back(getAxisAttrName());
   if (!getLogOutput())
     elided.push_back(getLogOutputAttrName());
   printSingleInitDpsOp(p, *this, getCtx(), /*scalarArgs=*/{}, {getInput()},

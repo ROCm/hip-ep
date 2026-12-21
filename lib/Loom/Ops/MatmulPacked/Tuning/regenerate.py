@@ -12,10 +12,18 @@ Each table holds one format-blind schedule per output policy: groups keyed by
       generated with the per-band noise thresholds, midpoint row-count
       ranges (schedule_interpolate.py) and the midpoint and forward margins.
       FP16 keeps the built-in schedule.
-  gfx1201.lut.json: FP32 from the T41 timings (Q4_K weights; the corpus
-      row counts plus M = 2 to 14), with their noise thresholds, midpoint
-      ranges and the midpoint and forward margins. FP16 keeps the built-in
-      schedule until it is regenerated with ranges and scored.
+  gfx1201.lut.json: FP32 from the T48 timings of five encodings (Q4_K,
+      IQ2_XXS, Q1_0, IQ1_S and Q6_K weights; the corpus row counts plus M = 2 to
+      14), with their pooled noise thresholds, midpoint ranges and the
+      midpoint and forward margins. An entry must beat every encoding's
+      built-in schedule, and the previous table (generated from the T41 Q4_K
+      timings) changes only where every encoding allows it. At the row counts
+      in sources/gfx1201-f32-t48-keep.jsonl, where a diff-timing of ten formats
+      found the new choice slower, the previous choice stays. A shape measured
+      only below the sweep's largest M ends its ranges at 1.15 times its
+      largest measured M (--measured-reach); larger M keep the built-in
+      schedule. FP16 keeps the built-in schedule until it is regenerated with
+      ranges and scored.
 
 --check compares instead of writing and fails when a shipped table is out of
 date.
@@ -31,7 +39,13 @@ import sys
 TUNING = Path(__file__).resolve().parent
 sys.path.insert(0, str(TUNING.parents[2] / "Schedules"))
 
-from schedule_generate import NoiseBands, generate, read_lines, read_measurements  # noqa: E402
+from schedule_generate import (  # noqa: E402
+    NoiseBands,
+    generate,
+    read_keep,
+    read_lines,
+    read_measurements,
+)
 from schedule_table import (  # noqa: E402
     F32_POLICY,
     POLICY,
@@ -48,11 +62,24 @@ T40_BANDS = NoiseBands(epsilons=[0.0332, 0.05], edges=[16])
 # (README.md): narrow wins serve only their own M and shape.
 MIDPOINT_MARGIN = 0.15
 FORWARD_MARGIN = 0.4
-# T41 FP32 default repeat, nearest-rank p95 as for T40. Below M = 16 the row
-# kernel is bimodal across the rotated weight copies, hence the large threshold.
-T41_BANDS = NoiseBands(epsilons=[0.3568, 0.0519], edges=[16])
+# T48 FP32 built-in repeats of the five gfx1201 training encodings at every
+# point, pooled per band; nearest-rank p95 as for T40, rounded up.
+T48_EPSILONS = [0.0440, 0.0377]
+T48_BANDS = NoiseBands(epsilons=T48_EPSILONS, edges=[16])
 # The weights each source's timings were measured with.
 MEASURED_WITH = "q4_K"
+# One gfx1201 FP32 schedule serves every format. These encodings cover the
+# built-in FP32 kernel families at small M: row tiles (Q4_K, Q1_0), codebook
+# row tiles (IQ2_XXS), ordinary rows (IQ1_S) and split-half row tiles (Q6_K).
+GFX1201_ENCODINGS = ["q4_K", "iq2_xxs", "q1_0", "iq1_s", "q6_K"]
+GFX1201_PREVIOUS = "gfx1201-f32-t41.lut.json"
+# How far above its largest measured M a gfx1201 shape's choices reach: the
+# vocabulary-sized shapes were measured only up to M = 14, and their M = 14
+# choice must not serve prefill row counts nobody timed. Shapes measured up to
+# the sweep's largest M (16,384) keep their ranges to M_CAP. gfx1151 keeps the
+# unlimited reach until its own tables are timed with it.
+GFX1201_MEASURED_REACH = MIDPOINT_MARGIN
+GFX1201_KEEP = "gfx1201-f32-t48-keep.jsonl"
 
 
 def _read(name):
@@ -60,14 +87,14 @@ def _read(name):
 
 
 def _sha256(name):
-    """SHA-256 of a source's content; a .gz source is hashed uncompressed, so
-    the table provenance does not depend on the compression."""
+    """SHA-256 of a source's content; a .gz source is hashed uncompressed and a
+    text source with LF line endings, so the table provenance depends on
+    neither the compression nor the checkout's line endings."""
     path = SOURCES / name
-    data = (
-        gzip.decompress(path.read_bytes())
-        if path.suffix == ".gz"
-        else path.read_bytes()
-    )
+    if path.suffix == ".gz":
+        data = gzip.decompress(path.read_bytes())
+    else:
+        data = path.read_bytes().replace(b"\r\n", b"\n")
     return hashlib.sha256(data).hexdigest()
 
 
@@ -116,26 +143,37 @@ def gfx1151():
 
 def gfx1201():
     provenance = {}
-    timings = SOURCES / "gfx1201-q4_K-f32-t41.jsonl.gz"
-    measured, defaults = read_measurements(read_lines(timings))
+    timings = [f"gfx1201-{encoding}-f32-t48.jsonl.gz" for encoding in GFX1201_ENCODINGS]
+    lines = [line for name in timings for line in read_lines(SOURCES / name)]
+    measured, defaults = read_measurements(lines)
     f32 = json.loads(
         generate(
             "gfx1201",
             {},
             measured,
             defaults,
-            T41_BANDS,
+            T48_BANDS,
             m_rule="midpoint",
             forward_margin=FORWARD_MARGIN,
             midpoint_margin=MIDPOINT_MARGIN,
+            previous=_read(GFX1201_PREVIOUS),
+            keep=read_keep(SOURCES / GFX1201_KEEP),
+            measured_reach=GFX1201_MEASURED_REACH,
         )
     )["policies"][F32_POLICY]
     provenance["f32"] = {
-        "measured_with": MEASURED_WITH,
-        "source": _read("gfx1201-q4_K-f32-t41.provenance.json"),
-        "source_sha256": _sha256(timings.name),
-        "generated": "schedule_generate.py --epsilon 0.3568 0.0519 --band-edges 16 "
-        "--m-rule midpoint --midpoint-margin 0.15 --forward-margin 0.4",
+        "measured_with": GFX1201_ENCODINGS,
+        "source": _read("gfx1201-f32-t48.provenance.json"),
+        "source_sha256": {name: _sha256(name) for name in timings},
+        "previous": GFX1201_PREVIOUS,
+        "previous_sha256": _sha256(GFX1201_PREVIOUS),
+        "keep": GFX1201_KEEP,
+        "keep_sha256": _sha256(GFX1201_KEEP),
+        "generated": "schedule_generate.py --epsilon {:.4f} {:.4f} --band-edges 16 "
+        "--m-rule midpoint --midpoint-margin 0.15 --forward-margin 0.4 "
+        "--previous sources/{} --keep sources/{} --measured-reach {}".format(
+            *T48_EPSILONS, GFX1201_PREVIOUS, GFX1201_KEEP, GFX1201_MEASURED_REACH
+        ),
     }
     return _finish("gfx1201", provenance, {POLICY: EMPTY, F32_POLICY: f32})
 

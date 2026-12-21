@@ -2,18 +2,33 @@
 // Licensed under the MIT License.
 
 func.decl pure @hip_target_subgroup_size() -> (index)
-func.decl pure @hip_prefer_grouped_scale_pair(%n: index, %k: index, %medium: i1, %half_storage: i1, %derived: i1) -> (i1)
+func.decl pure @hip_prefer_grouped_scale_pair(%n: index, %k: index, %half_storage: i1, %derived: i1) -> (i1)
+func.decl pure @hip_native_row_has_large_grid(%n: index) -> (i1)
+func.decl pure @hip_matmul_grouped_scale_long_row(%n: index, %blocks: index) -> (i1)
 
-// Eight groups of 32 values per IQ1 block. Split each group between
+// Eight groups of 32 values per grouped-scale block. Split each group between
 // two lanes if all blocks still fit in one wave. The caller guards reassociation.
-func.def public pure inline @hip_grouped_scale_row_partners(%n: index, %k: index, %blocks: index, %width: index, %medium: i1, %half_storage: i1) -> (index) {
+// A long FP32-storage row on a large column grid gives each group four
+// lanes, one per eight-value piece. Adjacent lanes then read adjacent
+// activations, which halves the 64-byte lines per wave load but lengthens
+// the traversal. The target preference decides which rows are long enough;
+// other rows keep their existing lane count.
+func.def public pure inline @hip_grouped_scale_row_partners(%n: index, %k: index, %blocks: index, %width: index, %half_storage: i1) -> (index) {
   %one = index.constant 1 : index
   %two = index.constant 2 : index
   %lanes_per_paired_block = index.constant 16 : index
   %capacity = index.div %width, %lanes_per_paired_block : index
   %fits = index.cmp ule, %blocks, %capacity : index
-  %paired = func.call pure @hip_prefer_grouped_scale_pair(%n, %k, %medium, %half_storage, %fits) : (index, index, i1, i1, i1) -> (i1)
-  %partners = scf.select %paired, %two, %one : index
+  %paired = func.call pure @hip_prefer_grouped_scale_pair(%n, %k, %half_storage, %fits) : (index, index, i1, i1) -> (i1)
+  %short_partners = scf.select %paired, %two, %one : index
+  %long_row = func.call pure @hip_matmul_grouped_scale_long_row(%n, %blocks) : (index, index) -> (i1)
+  %large_grid = func.call pure @hip_native_row_has_large_grid(%n) : (index) -> (i1)
+  %true = scalar.constant true : i1
+  %f32_storage = scalar.xori %half_storage, %true : i1
+  %long_large = scalar.andi %long_row, %large_grid : i1
+  %octets = scalar.andi %long_large, %f32_storage : i1
+  %octets_per_group = index.constant 4 : index
+  %partners = scf.select %octets, %octets_per_group, %short_partners : index
   func.return %partners : index
 }
 
@@ -62,4 +77,92 @@ func.def public pure inline @hip_iq_row_groups(%n: index, %paired: i1) -> (index
   %rounded = index.add %n, %tail : index
   %groups = index.div %rounded, %columns : index
   func.return %groups : index
+}
+
+func.decl pure @hip_target_active_cus_or(%fallback: index) -> (index)
+
+// Each consecutive group of eight workitems computes one output column.
+func.def public pure inline @hip_codebook_group_geometry() -> (index, index) {
+  %threads = index.constant 512 : index
+  %lanes_per_column = index.constant 8 : index
+  %columns = index.div %threads, %lanes_per_column : index
+  func.return %threads, %columns : index, index
+}
+
+func.def public pure inline @hip_codebook_column_groups(%n: index) -> (index) {
+  %one = index.constant 1 : index
+  %threads, %columns = func.call pure @hip_codebook_group_geometry() : () -> (index, index)
+  %extra = index.sub %columns, %one : index
+  %rounded = index.add %n, %extra : index
+  %groups = index.div %rounded, %columns : index
+  func.return %groups : index
+}
+
+template.decl @hip.packed.codebook_columns.min_groups_per_cu() -> (index)
+template.def<@hip.packed.codebook_columns.min_groups_per_cu> priority(1) @hip_default_column_groups_per_cu() -> (index) {
+  %groups = index.constant 8 : index
+  template.return %groups : index
+}
+
+func.decl pure @hip_decoder_traversal(%format: index) -> (index)
+func.decl pure @hip_decoder_workgroup_table(%format: index) -> (index, index, index)
+
+func.def public pure inline @hip_use_codebook_columns(%format: index, %n: index, %k: index, %groups_per_cu: index) -> (i1) {
+  %one = index.constant 1 : index
+  %capacity = index.constant 16384 : index
+  %fits = index.cmp ule, %k, %capacity : index
+  %cus = func.call pure @hip_target_active_cus_or(%one) : (index) -> (index)
+  %groups = func.call pure @hip_codebook_column_groups(%n) : (index) -> (index)
+  // The column kernel stages activations for 64 columns per workgroup.
+  // Underfilled grids favor the ordinary row kernel.
+  %minimum_groups = index.mul %cus, %groups_per_cu : index
+  %enough = index.cmp uge, %groups, %minimum_groups : index
+  // Group-grid codebooks (workgroup table layout 1) and grouped-scale
+  // codebooks (traversal 1) have column decoders.
+  %group_grid_layout = index.constant 1 : index
+  %grouped_traversal = index.constant 1 : index
+  %table_start, %table_bytes, %table_layout = func.call pure @hip_decoder_workgroup_table(%format) : (index) -> (index, index, index)
+  %traversal = func.call pure @hip_decoder_traversal(%format) : (index) -> (index)
+  %staged = index.cmp eq, %table_layout, %group_grid_layout : index
+  %grouped_scale = index.cmp eq, %traversal, %grouped_traversal : index
+  %can_decode = scalar.ori %staged, %grouped_scale : i1
+  %fits_device = scalar.andi %enough, %fits : i1
+  %use = scalar.andi %fits_device, %can_decode : i1
+  func.return %use : i1
+}
+
+template.decl @hip.packed.codebook_batch.min_rows(%groups: index, %cus: index, %blocks: index) -> (index)
+template.def<@hip.packed.codebook_batch.min_rows> priority(1) @hip_default_codebook_batch_min_rows(%groups: index, %cus: index, %blocks: index) -> (index) {
+  %two = index.constant 2 : index
+  template.return %two : index
+}
+
+// Partition the built-in row path. Return both static grid conditions so
+// the command omits tile entries that cannot run for this projection.
+func.def public pure inline @hip_codebook_row_tile_counts(%rows: index, %n: index, %column_groups: index, %cus: index, %min_batch_rows: index, %eligible: i1) -> (index, index, index, i1, i1) {
+  %zero = index.constant 0 : index
+  %two = index.constant 2 : index
+  %eight = index.constant 8 : index
+  %sixteen = index.constant 16 : index
+  %narrow_limit = index.constant 1536 : index
+  // A row tile merges independent M workgroups. Keep those rows separate
+  // when the column groups supply fewer than two workgroups per active CU.
+  %pairs_of_groups = index.div %column_groups, %two : index
+  %enough_groups = index.cmp uge, %pairs_of_groups, %cus : index
+  %can_tile = scalar.andi %eligible, %enough_groups : i1
+  %narrow = index.cmp ult, %n, %narrow_limit : index
+  %deep_enough = index.cmp uge, %rows, %min_batch_rows : index
+  %below_eight = index.cmp ult, %rows, %eight : index
+  %small_batch = scalar.andi %deep_enough, %below_eight : i1
+  %use_batch = scalar.andi %can_tile, %small_batch : i1
+  %at_least_eight = index.cmp uge, %rows, %eight : index
+  %below_sixteen = index.cmp ult, %rows, %sixteen : index
+  %middle_batch = scalar.andi %at_least_eight, %below_sixteen : i1
+  %narrow_batch = scalar.andi %narrow, %middle_batch : i1
+  %use_narrow = scalar.andi %can_tile, %narrow_batch : i1
+  %batched = scalar.ori %use_batch, %use_narrow : i1
+  %single_rows = scf.select %batched, %zero, %rows : index
+  %batch_rows = scf.select %use_batch, %rows, %zero : index
+  %narrow_rows = scf.select %use_narrow, %rows, %zero : index
+  func.return %single_rows, %batch_rows, %narrow_rows, %can_tile, %narrow : index, index, index, i1, i1
 }

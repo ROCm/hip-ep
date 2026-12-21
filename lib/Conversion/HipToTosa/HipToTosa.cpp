@@ -6,6 +6,7 @@
 #include "AttentionToTosa.h"
 
 #include "hip/Conversion/HipToTosa/HipToTosaLegality.h"
+#include "hip/Conversion/HipToTosa/TosaAttention.h"
 #include "hip/Dialect/Hip/IR/HipDialect.h"
 #include "hip/Dialect/Hip/IR/HipQdqIo.h"
 #include "hip/Dialect/Hip/Transforms/Passes.h"
@@ -2335,9 +2336,10 @@ FailureOr<Value> emitTosaKeepdimsReduceMean(Value data, int32_t axis,
       .getResult();
 }
 
-// hip.miopen.softmax is last-dim softmax. TOSA has no softmax op; expand to
-// reduce_max/sub/exp/reduce_sum/reciprocal/mul, which TosaToRock attention
-// matching expects.
+// hip.miopen.softmax normalizes over its axis. TOSA has no softmax op; expand
+// to reduce_max/sub/exp/reduce_sum/reciprocal/mul, which TosaToRock attention
+// matching expects. TOSA reductions and broadcasting take any axis, so the
+// expansion is the same for the last axis and for the others.
 struct SoftmaxConverter final : public OpConversionPattern<MiopenSoftmaxOp> {
   using OpConversionPattern<MiopenSoftmaxOp>::OpConversionPattern;
 
@@ -2360,7 +2362,11 @@ struct SoftmaxConverter final : public OpConversionPattern<MiopenSoftmaxOp> {
       return rewriter.notifyMatchFailure(
           op, "tosa softmax requires a float tensor");
 
-    int32_t axis = static_cast<int32_t>(resultType.getRank() - 1);
+    const int64_t rank = resultType.getRank();
+    const int64_t softmaxAxis = op.getAxis() == -1 ? rank - 1 : op.getAxis();
+    if (softmaxAxis < 0 || softmaxAxis >= rank)
+      return rewriter.notifyMatchFailure(op, "softmax axis out of range");
+    const int32_t axis = static_cast<int32_t>(softmaxAxis);
     Location loc = op.getLoc();
     IntegerAttr axisAttr = rewriter.getI32IntegerAttr(axis);
     if (op.getLogOutput()) {
@@ -8443,8 +8449,12 @@ static Type getSignlessType(Type type) {
 // Ops whose meaning does not depend on integer signedness: they move bits,
 // compare them for equality, or name their unsignedness in a rocmlir custom op.
 static bool isSignednessNeutral(Operation *op) {
+  // The attention op reads a ui8 input only as the flags of a term with a
+  // fill value, which it compares with zero (TosaAttention.h).
   if (auto custom = dyn_cast<tosa::CustomOp>(op))
-    return custom.getDomainName() == kRockCustomOpDomain;
+    return custom.getDomainName() == kRockCustomOpDomain ||
+           (custom.getDomainName() == kTosaAttentionDomain &&
+            custom.getOperatorName() == kTosaAttentionOperator);
   if (auto constant = dyn_cast<tosa::ConstOp>(op))
     return isa<DenseElementsAttr>(constant.getValues());
   // Two equal bit patterns are equal as signed and as unsigned values. The
@@ -8556,8 +8566,8 @@ class HipToTosaPass : public impl::ConvertHipToTosaPassBase<HipToTosaPass> {
         LeakyReluOp, PReluOp, CastOp, QuantizeLinearOp, DequantizeLinearOp,
         QuantConvOp, QuantMatmulOp, MatMulNBitsOp, UnpackInt4Op, DequantBnb4Op,
         GatherOp, GatherElementsOp, GatherNDOp, GridSampleOp, SizeOp, OneHotOp,
-        RangeOp, RopeOp, GqaOp, MultiHeadAttentionOp, IfOp, LoopOp, RoundOp,
-        ModOp, AtanOp, RmsNormOp, SkipRmsNormOp>();
+        RangeOp, RopeOp, GqaOp, MultiHeadAttentionOp, RocMlirAttentionOp, IfOp,
+        LoopOp, RoundOp, ModOp, AtanOp, RmsNormOp, SkipRmsNormOp>();
     // These convert as well, except with quantized I/O (the qdq_* attributes):
     // the converters work on the tensor as it is and would drop the
     // parameters of the two ends. Such an op stays a hip op, as a

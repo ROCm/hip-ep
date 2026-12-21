@@ -12,9 +12,9 @@
 //     when there is no HIP device.
 //   test-loom-packed-device grid <image.bin> <grid.so> <m>...
 //     Without a GPU: for each M, the dispatch the launcher would select
-//     (exactly one with a nonzero grid): "<m> <x> <y> <z>" when its grid is
-//     within HIP's launch limits, "<m> over" when it is not. Exits 2 when the
-//     grid function refuses M or does not select exactly one dispatch.
+//     (exactly one with a nonzero grid): "<m> <x> <y> <z> <entry>" when its
+//     grid is within HIP's launch limits, "<m> over" when it is not. Exits 2
+//     when the grid function refuses M or does not select exactly one dispatch.
 //   test-loom-packed-device run <image.bin> <grid.so> <encoding> <storage>
 //                           <n> <k> <m>...
 //     Launches the image with the grid function from grid.so on random
@@ -34,11 +34,29 @@
 //     through device copies totalling at least <cold bytes> (so each launch
 //     reads them from memory), <warmups> launches bring the clocks up, and
 //     each of <samples> launches is timed with HIP events on the stream.
-//     Prints one JSON line per M. The event time includes the host work of
-//     each launch (the grid function, kernel argument packing and launch
-//     latency); for kernel time, trace the run with rocprofv3: each M idles
-//     250 ms before its launches so its dispatches form one segment of
-//     1 + <warmups> + <samples> launches.
+//     The rotation continues across the M values, so no M starts on a copy
+//     the previous M left in the cache. Prints one JSON line per M, with
+//     the bytes one launch reads (weights, activations) and writes (output).
+//     The event time includes the host work of each launch (the grid function,
+//     kernel argument packing and launch latency); for kernel time, trace the
+//     run with rocprofv3: each M idles 250 ms before its launches so its
+//     dispatches form one segment of 1 + <warmups> + <samples> launches.
+//   test-loom-packed-device predict <image.bin> <grid.so> <m>...
+//     Without a GPU, as grid: one JSON line per M with the selected entry,
+//     its dispatch index, grid (workgroups), workgroup size and a hash of
+//     its code object (FNV-1a 64), or an error (more or fewer than one
+//     dispatch, or a grid over the launch limits; exits 1). The tuning sweep
+//     (lib/Loom/Ops/MatmulPacked/Tuning/sweep) predicts every timed launch
+//     with it.
+//   test-loom-packed-device time-sampled <image.bin> <grid.so> <storage> <n>
+//                           <k> <directory> <tag> <warmups> <samples>
+//                           <cold bytes> <m>...
+//     time-files for shapes whose full float64 reference is too large: per M
+//     the inputs are <directory>/weights.bin, a_<m>.f32 (F16 values) and
+//     idx_<m>.i64 (flat output indices to keep). The first launch's output is
+//     scanned for NaN or Inf (a hit fails that M), and its values at the kept
+//     indices go to <directory>/y_<m>.<tag>.f32 for the caller's float64
+//     check. Then timing as time-files.
 
 #include "PackedDeviceProfile.h"
 #include "packed_matmul_image.h"
@@ -456,6 +474,8 @@ int timeFiles(char **argv, int argc) {
   HIP_OK(hipEventCreate(&start));
   HIP_OK(hipEventCreate(&stop));
   int failures = 0;
+  // The next weight copy to launch on, carried from one M to the next.
+  int64_t nextCopy = 0;
   for (int arg = 11; arg < argc; ++arg) {
     const int64_t m = std::atoll(argv[arg]);
     const std::string suffix = "_" + std::string(argv[arg]);
@@ -483,10 +503,10 @@ int timeFiles(char **argv, int argc) {
     HIP_OK(hipMalloc(&dy, m * n * element));
     HIP_OK(hipMemcpy(da, a.data(), a.size(), hipMemcpyHostToDevice));
     auto run = [&](int64_t i) {
-      return wrap_packed_matmul(state, arg, compiled.image.data(),
-                                compiled.bytes,
-                                reinterpret_cast<void *>(compiled.grid), da,
-                                deviceWeights[i % copies], dy, m, m);
+      return wrap_packed_matmul(
+          state, arg, compiled.image.data(), compiled.bytes,
+          reinterpret_cast<void *>(compiled.grid), da,
+          deviceWeights[(nextCopy + i) % copies], dy, m, m);
     };
     int32_t status = 0;
     for (int i = 0; i < warmups; ++i)
@@ -501,6 +521,8 @@ int timeFiles(char **argv, int argc) {
       HIP_OK(hipEventElapsedTime(&ms, start, stop));
       times.push_back(1000.0 * ms);
     }
+    const int64_t firstCopy = nextCopy % copies;
+    nextCopy += warmups + samples;
     HIP_OK(hipFree(da));
     HIP_OK(hipFree(dy));
     if (status != 0 || packed_test::errorFlag != 0) {
@@ -518,8 +540,14 @@ int timeFiles(char **argv, int argc) {
     for (size_t i = 0; i < times.size(); ++i)
       std::printf("%s%.3f", i ? ", " : "", times[i]);
     std::printf("], \"warmups\": %d, \"samples\": %d, \"weight_copies\": %lld, "
+                "\"first_copy\": %lld, \"weight_bytes\": %lld, "
+                "\"activation_bytes\": %lld, \"output_bytes\": %lld, "
                 "\"timing\": \"hip-events-including-host-launch\"}\n",
-                warmups, samples, static_cast<long long>(copies));
+                warmups, samples, static_cast<long long>(copies),
+                static_cast<long long>(firstCopy),
+                static_cast<long long>(weights.size()),
+                static_cast<long long>(a.size()),
+                static_cast<long long>(m * n * element));
   }
   for (void *copy : deviceWeights)
     HIP_OK(hipFree(copy));
@@ -529,6 +557,183 @@ int timeFiles(char **argv, int argc) {
   free(state);
   HIP_OK(hipStreamDestroy(packed_test::stream));
   return failures ? EXIT_FAILURE : EXIT_SUCCESS;
+}
+
+/// Outputs that are NaN or Inf.
+int64_t countNonFinite(const std::vector<uint8_t> &y, size_t element) {
+  int64_t count = 0;
+  for (size_t i = 0; i + element <= y.size(); i += element) {
+    double value;
+    if (element == 2) {
+      value = readF16(&y[i]);
+    } else {
+      float f;
+      std::memcpy(&f, &y[i], sizeof(f));
+      value = f;
+    }
+    count += !std::isfinite(value);
+  }
+  return count;
+}
+
+int timeSampled(char **argv, int argc) {
+  Compiled compiled;
+  if (!loadCompiled(argv[2], argv[3], compiled)) {
+    std::fprintf(stderr, "cannot load the image or grid\n");
+    return 2;
+  }
+  const bool f16 = std::string(argv[4]) == "f16";
+  const size_t element = f16 ? 2 : 4;
+  const int64_t n = std::atoll(argv[5]), k = std::atoll(argv[6]);
+  const std::string directory = argv[7], tag = argv[8];
+  const int warmups = std::atoi(argv[9]), samples = std::atoi(argv[10]);
+  const int64_t coldBytes = std::atoll(argv[11]);
+  auto weights = readValues<uint8_t>(directory + "/weights.bin");
+  if (weights.empty() || samples <= 0 || warmups < 0) {
+    std::fprintf(stderr, "missing weights or bad counts\n");
+    return 2;
+  }
+  HIP_OK(hipSetDevice(0));
+  HIP_OK(hipStreamCreate(&packed_test::stream));
+  auto *state = static_cast<RuntimeState *>(calloc(1, sizeof(RuntimeState)));
+  const int64_t copies = std::max<int64_t>(
+      1, std::min<int64_t>(4096, coldBytes / int64_t(weights.size()) + 1));
+  std::vector<void *> deviceWeights(copies);
+  for (void *&copy : deviceWeights) {
+    HIP_OK(hipMalloc(&copy, weights.size()));
+    HIP_OK(
+        hipMemcpy(copy, weights.data(), weights.size(), hipMemcpyHostToDevice));
+  }
+  hipEvent_t start, stop;
+  HIP_OK(hipEventCreate(&start));
+  HIP_OK(hipEventCreate(&stop));
+  int failures = 0;
+  // The rotation continues across Ms, so every launch of a shape reads a
+  // different copy than the one before it.
+  int64_t next = 0;
+  for (int arg = 12; arg < argc; ++arg) {
+    const int64_t m = std::atoll(argv[arg]);
+    const std::string suffix = "_" + std::string(argv[arg]);
+    auto activationF32 = readValues<float>(directory + "/a" + suffix + ".f32");
+    auto indices = readValues<int64_t>(directory + "/idx" + suffix + ".i64");
+    if (activationF32.size() != size_t(m * k) || indices.empty()) {
+      std::fprintf(stderr, "FAIL: M=%lld: missing or short inputs\n",
+                   static_cast<long long>(m));
+      ++failures;
+      continue;
+    }
+    std::vector<double> activation(activationF32.begin(), activationF32.end());
+    auto a = storeActivations(activation, f16);
+    std::this_thread::sleep_for(std::chrono::milliseconds(250));
+    auto y = launch(state, arg, compiled, a, weights, m, n, element);
+    if (!y) {
+      ++failures;
+      continue;
+    }
+    const int64_t nonFinite = countNonFinite(*y, element);
+    if (nonFinite != 0) {
+      std::printf("{\"m\": %lld, \"nonfinite\": %lld, \"error\": "
+                  "\"non-finite output\"}\n",
+                  static_cast<long long>(m), static_cast<long long>(nonFinite));
+      std::fflush(stdout);
+      ++failures;
+      continue;
+    }
+    std::vector<float> kept;
+    for (int64_t index : indices) {
+      if (index < 0 || index >= m * n) {
+        std::fprintf(stderr, "FAIL: M=%lld: sample index out of range\n",
+                     static_cast<long long>(m));
+        return 2;
+      }
+      const uint8_t *at = &(*y)[index * element];
+      if (f16) {
+        kept.push_back(static_cast<float>(readF16(at)));
+      } else {
+        float value;
+        std::memcpy(&value, at, sizeof(value));
+        kept.push_back(value);
+      }
+    }
+    {
+      std::ofstream out(directory + "/y" + suffix + "." + tag + ".f32",
+                        std::ios::binary);
+      out.write(reinterpret_cast<const char *>(kept.data()),
+                kept.size() * sizeof(float));
+    }
+    y.reset();
+    void *da, *dy;
+    HIP_OK(hipMalloc(&da, a.size()));
+    HIP_OK(hipMalloc(&dy, m * n * element));
+    HIP_OK(hipMemcpy(da, a.data(), a.size(), hipMemcpyHostToDevice));
+    auto run = [&]() {
+      return wrap_packed_matmul(state, arg, compiled.image.data(),
+                                compiled.bytes,
+                                reinterpret_cast<void *>(compiled.grid), da,
+                                deviceWeights[next++ % copies], dy, m, m);
+    };
+    int32_t status = 0;
+    for (int i = 0; i < warmups; ++i)
+      status |= run();
+    std::vector<double> times;
+    for (int i = 0; i < samples; ++i) {
+      HIP_OK(hipEventRecord(start, packed_test::stream));
+      status |= run();
+      HIP_OK(hipEventRecord(stop, packed_test::stream));
+      HIP_OK(hipEventSynchronize(stop));
+      float ms = 0;
+      HIP_OK(hipEventElapsedTime(&ms, start, stop));
+      times.push_back(1000.0 * ms);
+    }
+    HIP_OK(hipFree(da));
+    HIP_OK(hipFree(dy));
+    if (status != 0 || packed_test::errorFlag != 0) {
+      std::fprintf(stderr, "FAIL: M=%lld: timed launch failed\n",
+                   static_cast<long long>(m));
+      ++failures;
+      continue;
+    }
+    std::vector<double> sorted = times;
+    std::sort(sorted.begin(), sorted.end());
+    std::printf("{\"m\": %lld, \"median_us\": %.3f, \"samples_us\": [",
+                static_cast<long long>(m), sorted[sorted.size() / 2]);
+    for (size_t i = 0; i < times.size(); ++i)
+      std::printf("%s%.3f", i ? ", " : "", times[i]);
+    std::printf("], \"warmups\": %d, \"samples\": %d, \"weight_copies\": "
+                "%lld, \"kept\": %zu, \"nonfinite\": 0}\n",
+                warmups, samples, static_cast<long long>(copies), kept.size());
+    std::fflush(stdout);
+  }
+  for (void *copy : deviceWeights)
+    HIP_OK(hipFree(copy));
+  HIP_OK(hipEventDestroy(start));
+  HIP_OK(hipEventDestroy(stop));
+  packed_test::releaseSlots();
+  free(state);
+  HIP_OK(hipStreamDestroy(packed_test::stream));
+  return failures ? EXIT_FAILURE : EXIT_SUCCESS;
+}
+
+/// The dispatch the launcher selects at M (packed_matmul.cpp): the only one
+/// whose grid tuple is nonzero. Returns its index, or -1 with |problem| set.
+template <typename Image>
+int selectDispatch(const Image *image, const std::vector<uint64_t> &results,
+                   int64_t m, std::string &problem) {
+  int selected = -1;
+  for (unsigned i = 0; i < image->dispatches()->size(); ++i) {
+    const uint64_t *tuple =
+        results.data() + image->dispatches()->Get(i)->grid_result();
+    if (!tuple[0] || !tuple[1] || !tuple[2])
+      continue;
+    if (selected >= 0) {
+      problem = "M=" + std::to_string(m) + " selects two dispatches";
+      return -1;
+    }
+    selected = static_cast<int>(i);
+  }
+  if (selected < 0)
+    problem = "M=" + std::to_string(m) + " selects no dispatch";
+  return selected;
 }
 
 /// The launcher's selection at each M (packed_matmul.cpp), on the CPU.
@@ -552,37 +757,87 @@ int selectGrids(char **argv, int argc) {
                    static_cast<long long>(m));
       return 2;
     }
-    const uint64_t *selected = nullptr;
-    const flatbuffers::Vector<uint32_t> *selectedWorkgroup = nullptr;
-    for (const auto *dispatch : *image->dispatches()) {
-      const uint64_t *tuple = results.data() + dispatch->grid_result();
-      if (!tuple[0] || !tuple[1] || !tuple[2])
-        continue;
-      if (selected) {
-        std::fprintf(stderr, "M=%lld selects two dispatches\n",
-                     static_cast<long long>(m));
-        return 2;
-      }
-      selected = tuple;
-      selectedWorkgroup = dispatch->workgroup();
-    }
-    if (!selected) {
-      std::fprintf(stderr, "M=%lld selects no dispatch\n",
-                   static_cast<long long>(m));
+    std::string problem;
+    const int selected = selectDispatch(image, results, m, problem);
+    if (selected < 0) {
+      std::fprintf(stderr, "%s\n", problem.c_str());
       return 2;
     }
-    const uint32_t workgroup[3] = {selectedWorkgroup->Get(0),
-                                   selectedWorkgroup->Get(1),
-                                   selectedWorkgroup->Get(2)};
-    if (!hip::packed::launchFits(selected, workgroup))
+    const auto *dispatch = image->dispatches()->Get(selected);
+    const uint64_t *tuple = results.data() + dispatch->grid_result();
+    const uint32_t workgroup[3] = {dispatch->workgroup()->Get(0),
+                                   dispatch->workgroup()->Get(1),
+                                   dispatch->workgroup()->Get(2)};
+    if (!hip::packed::launchFits(tuple, workgroup))
       std::printf("%lld over\n", static_cast<long long>(m));
     else
-      std::printf("%lld %llu %llu %llu\n", static_cast<long long>(m),
-                  static_cast<unsigned long long>(selected[0]),
-                  static_cast<unsigned long long>(selected[1]),
-                  static_cast<unsigned long long>(selected[2]));
+      std::printf("%lld %llu %llu %llu %s\n", static_cast<long long>(m),
+                  static_cast<unsigned long long>(tuple[0]),
+                  static_cast<unsigned long long>(tuple[1]),
+                  static_cast<unsigned long long>(tuple[2]),
+                  dispatch->entry()->c_str());
   }
   return 0;
+}
+
+/// The launch the launcher makes at each M, as JSON lines (predict mode).
+int predictLaunches(char **argv, int argc) {
+  Compiled compiled;
+  if (!loadCompiled(argv[2], argv[3], compiled)) {
+    std::fprintf(stderr, "cannot load the image or grid function\n");
+    return 2;
+  }
+  const auto *image =
+      hip::packed::verifyImage(compiled.image.data(), compiled.bytes);
+  if (!image) {
+    std::fprintf(stderr, "the image fails the runtime's checks\n");
+    return 2;
+  }
+  int failures = 0;
+  std::vector<uint64_t> results(image->result_count());
+  for (int i = 4; i < argc; ++i) {
+    const int64_t m = std::atoll(argv[i]);
+    if (compiled.grid(&m, 1, results.data(), results.size()) != 0) {
+      std::printf("{\"m\": %lld, \"error\": \"the grid function refused M\"}\n",
+                  static_cast<long long>(m));
+      ++failures;
+      continue;
+    }
+    std::string problem;
+    const int selected = selectDispatch(image, results, m, problem);
+    if (selected < 0) {
+      std::printf("{\"m\": %lld, \"error\": \"%s\"}\n",
+                  static_cast<long long>(m), problem.c_str());
+      ++failures;
+      continue;
+    }
+    const auto *dispatch = image->dispatches()->Get(selected);
+    const uint64_t *tuple = results.data() + dispatch->grid_result();
+    const uint32_t workgroup[3] = {dispatch->workgroup()->Get(0),
+                                   dispatch->workgroup()->Get(1),
+                                   dispatch->workgroup()->Get(2)};
+    if (!hip::packed::launchFits(tuple, workgroup)) {
+      std::printf("{\"m\": %lld, \"error\": \"grid over the launch "
+                  "limits\"}\n",
+                  static_cast<long long>(m));
+      ++failures;
+      continue;
+    }
+    // Which code object launches (FNV-1a 64 over its bytes).
+    uint64_t codeHash = 1469598103934665603ull;
+    for (uint8_t byte : *dispatch->code_object())
+      codeHash = (codeHash ^ byte) * 1099511628211ull;
+    std::printf("{\"m\": %lld, \"entry\": \"%s\", \"dispatch\": %d, "
+                "\"grid\": [%llu, %llu, %llu], \"workgroup\": [%u, %u, %u], "
+                "\"code_hash\": \"%016llx\"}\n",
+                static_cast<long long>(m), dispatch->entry()->c_str(), selected,
+                static_cast<unsigned long long>(tuple[0]),
+                static_cast<unsigned long long>(tuple[1]),
+                static_cast<unsigned long long>(tuple[2]), workgroup[0],
+                workgroup[1], workgroup[2],
+                static_cast<unsigned long long>(codeHash));
+  }
+  return failures ? 1 : 0;
 }
 
 } // namespace
@@ -590,6 +845,8 @@ int selectGrids(char **argv, int argc) {
 int main(int argc, char **argv) {
   if (argc >= 5 && std::string(argv[1]) == "grid")
     return selectGrids(argv, argc);
+  if (argc >= 5 && std::string(argv[1]) == "predict")
+    return predictLaunches(argv, argc);
   if (argc == 2 && std::string(argv[1]) == "device") {
     // No GPU is a skip (exit 77) for the tests that ask; any other error
     // fails them.
@@ -622,6 +879,8 @@ int main(int argc, char **argv) {
     return runFiles(argv, argc);
   if (argc >= 12 && std::string(argv[1]) == "time-files")
     return timeFiles(argv, argc);
+  if (argc >= 13 && std::string(argv[1]) == "time-sampled")
+    return timeSampled(argv, argc);
   std::fprintf(stderr,
                "usage: see the header of test_loom_packed_device.cpp\n");
   return 2;

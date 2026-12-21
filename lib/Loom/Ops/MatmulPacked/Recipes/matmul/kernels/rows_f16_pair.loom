@@ -16,7 +16,15 @@
 // This entry uses registers and wave reductions, with no shared-memory staging or workgroup barrier.
 // Schedule fences constrain compiler motion; they do not complete GPU memory reads.
 target.decl @hip_wave64
-func.decl pure @hip_decoder_one_bit_codes(%format: index) -> (i1)
+// The decoder's block state kind (hip_block_cache_kind): 4 is the one-bit
+// code words a lane reuses across a block.
+func.decl pure @hip_block_cache_kind(%format: index) -> (index)
+func.def inline @hip_rows_pair_one_bit(%format: index) -> (i1) {
+  %code_words = index.constant 4 : index
+  %kind = func.call pure @hip_block_cache_kind(%format) : (index) -> (index)
+  %one_bit = index.cmp eq, %kind, %code_words : index
+  func.return %one_bit : i1
+}
 func.decl pure @hip_matmul_one_bit_prefetch(%n: index, %k: index) -> (i1)
 func.decl @hip_one_bit_block_cache(%s: index,
     %b: view<[%s]xi8>) -> (vector<4xi32>, f32)
@@ -30,7 +38,7 @@ func.decl @hip_decode4_paired_row(%format: index, %s: index,
 // decoders keep their loads; their unused register values specialize away.
 func.def inline @hip_rows_pair_cache(%format: index, %s: index,
     %b: view<[%s]xi8>) -> (vector<4xi32>, f32) {
-  %is_q1 = func.call pure @hip_decoder_one_bit_codes(%format) : (index) -> (i1)
+  %is_q1 = func.call @hip_rows_pair_one_bit(%format) : (index) -> (i1)
   %codes, %scale = scf.if %is_q1 -> (vector<4xi32>, f32) {
     %words, %d = func.call @hip_one_bit_block_cache(%s, %b) : (index, view<[%s]xi8>) -> (vector<4xi32>, f32)
     scf.yield %words, %d : vector<4xi32>, f32
@@ -139,7 +147,7 @@ kernel.def target(@hip_wave64) @packed_matmul_rows_f16_pair(%m: index, %n: index
   %valid0 = index.cmp ult, %col0, %n : index
   scf.if %valid0 {
     %valid1 = index.cmp ult, %col1, %n : index
-    %one_bit = func.call pure @hip_decoder_one_bit_codes(%format) : (index) -> (i1)
+    %one_bit = func.call @hip_rows_pair_one_bit(%format) : (index) -> (i1)
     %always = scalar.constant true : i1
     %other_format = scalar.xori %one_bit, %always : i1
     %small = index.cmp eq, %block_elements, %c32 : index

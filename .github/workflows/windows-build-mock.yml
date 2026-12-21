@@ -36,6 +36,7 @@ jobs:
     env:
       ACTIONS_ALLOW_USE_UNSECURE_NODE_VERSION: "true"
       SCCACHE_CACHE_SIZE: "200M"
+      SCCACHE_PREFIX: sccache-windows-mock-v2
 
     steps:
       - name: Checkout
@@ -83,22 +84,29 @@ jobs:
 
       - name: Prepare sccache local cache
         shell: bash
+        env:
+          HEADER_HASH: ${{ hashFiles('lib/Runtime/Kernels/include/hip_custom_kernels.h') }}
         run: |
-          echo "SCCACHE_DIR=${{ runner.workspace }}/sccache-dir" >> $GITHUB_ENV
-          echo "SCCACHE_KEY_DATE=$(date -u +'%Y%m%d')" >> $GITHUB_ENV
+          # Follow the real build's snapshot cadence, keeping mock objects separate.
+          prefix="$SCCACHE_PREFIX-${HEADER_HASH:?Missing hip_custom_kernels.h}"
+          echo "SCCACHE_DIR=${{ runner.workspace }}/sccache-dir" >> "$GITHUB_ENV"
+          echo "SCCACHE_HEADER_PREFIX=$prefix" >> "$GITHUB_ENV"
+          echo "SCCACHE_KEY=$prefix-$(date -u +%Y%m%d)" >> "$GITHUB_ENV"
 
       - name: Restore sccache directory
         uses: actions/cache/restore@9255dc7a253b0ccc959486e2bca901246202afeb # v5.0.1
         with:
           path: ${{ runner.workspace }}/sccache-dir
-          key: sccache-windows-mock-v2-${{ env.SCCACHE_KEY_DATE }}
+          key: ${{ env.SCCACHE_KEY }}
           restore-keys: |
-            sccache-windows-mock-v2-
+            ${{ env.SCCACHE_HEADER_PREFIX }}-
+            ${{ env.SCCACHE_PREFIX }}-
 
       - name: Setup sccache
         uses: mozilla-actions/sccache-action@v0.0.9
 
       - name: Build hip-ep (mock)
+        id: build
         shell: bash
         run: |
           python build.py \
@@ -130,9 +138,11 @@ jobs:
           ctest --test-dir "$BUILD" -C Release -R StaticPlugins --output-on-failure
 
       - name: Save sccache directory
-        if: always() && github.event_name == 'push' && github.ref == 'refs/heads/main'
+        if: >-
+          !cancelled() && steps.build.outcome == 'success' &&
+          github.event_name == 'push' && github.ref == 'refs/heads/main'
         continue-on-error: true
         uses: actions/cache/save@9255dc7a253b0ccc959486e2bca901246202afeb # v5.0.1
         with:
           path: ${{ runner.workspace }}/sccache-dir
-          key: sccache-windows-mock-v2-${{ env.SCCACHE_KEY_DATE }}
+          key: ${{ env.SCCACHE_KEY }}

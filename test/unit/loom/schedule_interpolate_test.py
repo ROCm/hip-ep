@@ -6,8 +6,11 @@
 """Check the packed schedule interpolation rules (schedule_interpolate.py)."""
 
 import argparse
+import json
 from pathlib import Path
+import subprocess
 import sys
+import tempfile
 
 A, B, C = {"layout": "square32"}, {"layout": "square64"}, {"layout": "row"}
 
@@ -21,9 +24,10 @@ def main():
         agreement,
         lookup,
         predict,
-        predict_forwarded,
+        shape_schedules,
         select,
     )
+    from schedule_generate import M_CAP
     from schedule_table import DEFAULT, M_LIMIT, midpoint_ranges
 
     # Boundaries at floor(sqrt(m_i * m_i+1)); the built-in schedule's
@@ -54,12 +58,33 @@ def main():
     # Forwarding with a margin: the nearest listed shape (every measured
     # shape), restricted to its forwarded ranges; a listed shape keeps all of
     # its own.
-    listed = {small: [(1, 9, A), (10, M_LIMIT, C)], large: [(1, M_LIMIT, B)]}
-    forwarded = {small: [(10, M_LIMIT, C)], large: []}
-    assert predict_forwarded(small, 4, listed, forwarded) == A
-    assert predict_forwarded((2048, 2048), 4, listed, forwarded) is DEFAULT
-    assert predict_forwarded((2048, 2048), 12, listed, forwarded) == C
-    assert predict_forwarded((6144, 6144), 12, listed, forwarded) is DEFAULT
+    profile = {
+        "configs": [A, B, C],
+        "groups": [
+            {
+                "n": small[0],
+                "k": small[1],
+                "ranges": [[1, 1, 2], [4, 4, 0, 0], [10, M_CAP, 1]],
+            },
+            {"n": large[0], "k": large[1], "ranges": []},
+        ],
+    }
+    listed, forwarded = shape_schedules(profile)
+
+    def nearest(shape, m):
+        return predict("nearest", shape, m, listed, forwarded)
+
+    assert nearest(small, 4) == A
+    assert nearest(small, 5) is DEFAULT
+    assert nearest((2048, 2048), 4) is DEFAULT
+    assert nearest((2048, 2048), 1) == C
+    assert nearest((2048, 2048), M_CAP) == B
+    assert nearest((2048, 2048), M_CAP + 1) is DEFAULT
+    assert nearest((32, 1024), 12) is DEFAULT  # square64 requires N >= 64
+    assert nearest((1024, 1056), 12) == B  # valid receiving K for short blocks
+    assert nearest(large, 12) is DEFAULT
+    assert nearest((6144, 6144), 12) is DEFAULT  # closest group is empty
+    assert predict("nearest", small, 12, {}) is DEFAULT
 
     # Selection: within 0.1% is a tie, won by agreement, then RULES order.
     results = [
@@ -79,6 +104,39 @@ def main():
         pass
     else:
         raise AssertionError("agreement with no entries passed")
+
+    # Every requested encoding must be measured.
+    record = {
+        "policy": "packed_matmul.f32_io.f16_operands.accum_f32.tree",
+        "encoding": "q4_K",
+        "m": 1,
+        "n": 4096,
+        "k": 4096,
+        "config": C,
+        "median_us": 10.0,
+        "default": True,
+    }
+    with tempfile.TemporaryDirectory() as tmp:
+        measurements = Path(tmp) / "m.jsonl"
+        measurements.write_text(json.dumps(record) + "\n")
+        result = subprocess.run(
+            [
+                sys.executable,
+                "-B",
+                str(args.schedules / "schedule_interpolate.py"),
+                str(measurements),
+                "--encoding",
+                "q4_K",
+                "q6_K",
+                "--epsilon",
+                "0.03",
+            ],
+            capture_output=True,
+            text=True,
+        )
+    assert result.returncode and "no measurements for encoding q6_K" in result.stderr, (
+        result.stderr
+    )
     print("schedule interpolate: ok")
 
 

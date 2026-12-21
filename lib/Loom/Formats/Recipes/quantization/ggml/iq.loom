@@ -89,8 +89,8 @@ func.def public inline @hip_iq_sign(%value: f32, %signs: index, %lane: index) ->
 // The group scale is (d * (s + 0.5)) * fraction in the written F32 order.
 // fraction is 0.25 for IQ2_XXS and 0.5 for IQ3_XXS.
 // Return the selected magnitude byte's table offset, group scale, sign mask and octet lane.
-func.def public inline @hip_iq_xxs_fields_cached(%s: index, %b: view<[%s]xi8>, %e: index,
-    %ts: index, %tables: view<[%ts]xi8>, %three: i1, %use_cached_scale: i1, %cached_scale: f32) -> (index, f32, index, index) {
+func.def public inline @hip_iq_xxs_group_fields(%s: index, %b: view<[%s]xi8>, %group: index, %packet: index, %lane: index,
+    %ts: index, %tables: view<[%ts]xi8>, %three: i1, %use_cached_scale: i1, %cached_scale: f32, %compute_signs: i1) -> (index, f32, index, index) {
   %c0 = index.constant 0 : index
   %c2 = index.constant 2 : index
   %c4 = index.constant 4 : index
@@ -102,10 +102,6 @@ func.def public inline @hip_iq_xxs_fields_cached(%s: index, %b: view<[%s]xi8>, %
   %c32 = index.constant 32 : index
   %c66 = index.constant 66 : index
   %c127 = index.constant 127 : index
-  %group = index.div %e, %c32 : index
-  %within = index.rem %e, %c32 : index
-  %packet = index.div %within, %c8 : index
-  %lane = index.rem %e, %c8 : index
   %ai = scf.if %three -> (index) {
     %i = index.madd %group, %c4, %c66 : index
     scf.yield %i : index
@@ -116,9 +112,15 @@ func.def public inline @hip_iq_xxs_fields_cached(%s: index, %b: view<[%s]xi8>, %
   %a = func.call @hip_u32(%s, %b, %ai) : (index, view<[%s]xi8>, index) -> (i32)
   %sign_shift = index.mul %packet, %c7 : index
   %sign_code = func.call @hip_bits32(%a, %sign_shift, %c127) : (i32, index, index) -> (index)
-  %sign_offset = config.get @gguf.table.ksigns_iq2xs : index
-  %sign_i = index.add %sign_offset, %sign_code : index
-  %signs = func.call @hip_u8(%ts, %tables, %sign_i) : (index, view<[%ts]xi8>, index) -> (index)
+  %signs = scf.if %compute_signs -> (index) {
+    %mask = func.call @hip_iq_even_parity_signs(%sign_code) : (index) -> (index)
+    scf.yield %mask : index
+  } else {
+    %start = config.get @gguf.table.ksigns_iq2xs : index
+    %entry = index.add %start, %sign_code : index
+    %mask = func.call @hip_u8(%ts, %tables, %entry) : (index, view<[%ts]xi8>, index) -> (index)
+    scf.yield %mask : index
+  }
   %index_offset = scf.if %three -> (index) {
     %half = index.div %lane, %c4 : index
     %v = index.madd %packet, %c2, %half : index
@@ -155,6 +157,19 @@ func.def public inline @hip_iq_xxs_fields_cached(%s: index, %b: view<[%s]xi8>, %
   %scaled = scalar.mulf %d, %biased : f32
   %db = scalar.mulf %scaled, %fraction : f32
   func.return %grid_i, %db, %signs, %lane : index, f32, index, index
+}
+
+func.def public inline @hip_iq_xxs_fields_cached(%s: index, %b: view<[%s]xi8>, %e: index,
+    %ts: index, %tables: view<[%ts]xi8>, %three: i1, %use_cached_scale: i1, %cached_scale: f32) -> (index, f32, index, index) {
+  %c8 = index.constant 8 : index
+  %c32 = index.constant 32 : index
+  %group = index.div %e, %c32 : index
+  %within = index.rem %e, %c32 : index
+  %packet = index.div %within, %c8 : index
+  %lane = index.rem %e, %c8 : index
+  %compute_signs = scalar.constant false : i1
+  %at, %db, %signs, %pos = func.call @hip_iq_xxs_group_fields(%s, %b, %group, %packet, %lane, %ts, %tables, %three, %use_cached_scale, %cached_scale, %compute_signs) : (index, view<[%s]xi8>, index, index, index, index, view<[%ts]xi8>, i1, i1, f32, i1) -> (index, f32, index, index)
+  func.return %at, %db, %signs, %pos : index, f32, index, index
 }
 // Use the same field decoder when the caller has no cached block scale.
 func.def public inline @hip_iq_xxs_fields(%s: index, %b: view<[%s]xi8>, %e: index,

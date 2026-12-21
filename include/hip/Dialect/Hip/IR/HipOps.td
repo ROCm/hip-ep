@@ -3078,19 +3078,34 @@ def Hip_MaxOp : Hip_DpsOp_Broadcast<"max",
 }
 
 def Hip_MiopenSoftmaxOp : Hip_DpsOp_AutoReifyInfer<"miopen.softmax"> {
-  let summary = "Softmax via miopenSoftmaxForward_V2 (row-wise, last dim)";
+  let summary = "Softmax over one axis of the input (last axis by default)";
   let description = [{
-    Softmax over the last dim of a float tensor. `log_output` makes it a log
-    softmax, x - max - log(sum(exp(x - max))), computed by the same kernels
-    without forming the probabilities. With the `qdq_*` attributes (see
-    Hip_QdqIoAttrs) `input` and `output` hold quantized codes of one 8- or
-    16-bit type and the kernel dequantizes and quantizes them itself; there
-    is no log softmax with quantized I/O.
+    Normalizes `input` over `axis`. `axis` is a non-negative dimension index,
+    or -1 for the last dimension. The default is -1.
+
+    With the input viewed as [outer, axis_len, inner], the last axis is the
+    contiguous row case (`inner == 1`). Any other axis lowers to the strided
+    runtime entry point, which reads `inner` elements apart.
+
+    `log_output` makes it a log softmax, x - max - log(sum(exp(x - max))),
+    computed by the same row kernels without forming the probabilities (last
+    axis only). With the `qdq_*` attributes (see Hip_QdqIoAttrs) `input` and
+    `output` hold quantized codes of one 8- or 16-bit type and the kernel
+    dequantizes and quantizes them itself (last axis only; there is no log
+    softmax with quantized I/O).
+
+    Example:
+    ```mlir
+    hip.miopen.softmax(%ctx) ins(%x : memref<1x30x512x512xf32, 1>)
+                             outs(%y : memref<1x30x512x512xf32, 1>)
+                             {axis = 1 : i64}
+    ```
   }];
   let arguments = !con((ins
     Hip_ContextType:$ctx,
     Hip_TensorOrMemRef:$input,
     Hip_TensorOrMemRef:$output,
+    DefaultValuedAttr<I64Attr, "-1">:$axis,
     DefaultValuedAttr<BoolAttr, "false">:$log_output
   ), Hip_QdqIoAttrs);
   // result_tensors inherited from Hip_DpsOp
@@ -3098,8 +3113,10 @@ def Hip_MiopenSoftmaxOp : Hip_DpsOp_AutoReifyInfer<"miopen.softmax"> {
   let builders = [
     OpBuilder<(ins "::mlir::Value":$ctx, "::mlir::Value":$input,
                    "::mlir::Value":$output,
-                   CArg<"bool", "false">:$log_output), [{
+                   CArg<"bool", "false">:$log_output,
+                   CArg<"int64_t", "-1">:$axis), [{
       build($_builder, $_state, ctx, input, output,
+            $_builder.getI64IntegerAttr(axis),
             $_builder.getBoolAttr(log_output), ::mlir::FloatAttr(),
             ::mlir::IntegerAttr(), ::mlir::FloatAttr(), ::mlir::IntegerAttr());
     }]>
@@ -5906,11 +5923,12 @@ def Hip_GqaCachedOp : Hip_DpsOp_AutoReifyInfer<"gqa_cached", "Output",
 // ===== rocMLIR Elementwise Groups ============================================
 
 def Hip_YieldOp : Hip_Op<"yield", [Pure, Terminator,
-    HasParent<"RocMlirElementwiseOp">]> {
+    ParentOneOf<["RocMlirElementwiseOp", "RocMlirAttentionOp"]>]> {
   let summary = "Yield results from an outline region";
   let description = [{
-    Terminates the body of a `hip.rocmlir_elementwise` operation, forwarding
-    the computed results back to the parent op.
+    Terminates the body of a `hip.rocmlir_elementwise` or a
+    `hip.rocmlir_attention` operation, forwarding the computed results back to
+    the parent op.
 
     Example:
     ```mlir
@@ -5969,6 +5987,62 @@ def Hip_RocMlirElementwiseOp : Hip_Op<"rocmlir_elementwise", [
   let assemblyFormat = [{
     `(` $ctx `)` (`ins` `(` $inputs^ `:` type($inputs) `)`)? `->`
     type($results) $body attr-dict
+  }];
+  let hasVerifier = 1;
+}
+
+// ===== rocMLIR Attention Regions =============================================
+
+def Hip_RocMlirAttentionOp : Hip_Op<"rocmlir_attention", [
+    SingleBlockImplicitTerminator<"YieldOp">,
+    IsolatedFromAbove,
+    RecursiveMemoryEffects
+]> {
+  let summary = "The ops of one attention, kept for one rocMLIR kernel";
+  let description = [{
+    Holds an attention that reached the compiler as separate ops: the product
+    of the queries and the keys, the ops on the scores, the softmax over the
+    keys and the product with the values. hip-fuse-rocmlir-attention wraps
+    the ops, unchanged and in their order, when `describeAttention` reads them
+    as one attention that a rocMLIR kernel takes. hip-fuse-rocmlir-anchor then
+    outlines the op as an attention anchor, or puts its body back
+    (hip-inline-rocmlir-attention does the same). No op of this kind survives
+    the rocMLIR fusion, and none has a lowering of its own.
+
+    The block arguments are the context, then the inputs: Q, K, V and the
+    tensors the scores read. The one result is the result of the second
+    product. Constants the description reads (a scale, a mask fill value, a
+    causal mask) are in the body.
+
+    Example:
+    ```mlir
+    %y = hip.rocmlir_attention(%ctx)
+        ins(%q, %k, %v : tensor<2x4x16x8xf16>, tensor<2x4x8x16xf16>,
+                         tensor<2x4x16x8xf16>) -> tensor<2x4x16x8xf16> {
+    ^bb0(%c: !hip.context, %a0: tensor<2x4x16x8xf16>,
+         %a1: tensor<2x4x8x16xf16>, %a2: tensor<2x4x16x8xf16>):
+      %e0 = tensor.empty() : tensor<2x4x16x16xf16>
+      %s = hip.matmul(%c) ins(%a0, %a1 : tensor<2x4x16x8xf16>,
+                                         tensor<2x4x8x16xf16>)
+          outs(%e0 : tensor<2x4x16x16xf16>) : tensor<2x4x16x16xf16>
+      %e1 = tensor.empty() : tensor<2x4x16x16xf16>
+      %p = hip.miopen.softmax(%c) ins(%s : tensor<2x4x16x16xf16>)
+          outs(%e1 : tensor<2x4x16x16xf16>) -> tensor<2x4x16x16xf16>
+      %e2 = tensor.empty() : tensor<2x4x16x8xf16>
+      %r = hip.matmul(%c) ins(%p, %a2 : tensor<2x4x16x16xf16>,
+                                         tensor<2x4x16x8xf16>)
+          outs(%e2 : tensor<2x4x16x8xf16>) : tensor<2x4x16x8xf16>
+      hip.yield %r : tensor<2x4x16x8xf16>
+    }
+    ```
+  }];
+
+  let arguments = (ins Hip_ContextType:$ctx, Variadic<AnyRankedTensor>:$inputs);
+  let results = (outs AnyRankedTensor:$result);
+  let regions = (region SizedRegion<1>:$body);
+  let assemblyFormat = [{
+    `(` $ctx `)` (`ins` `(` $inputs^ `:` type($inputs) `)`)? `->`
+    type($result) $body attr-dict
   }];
   let hasVerifier = 1;
 }

@@ -16,6 +16,7 @@
 #ifdef ENABLE_ROCMLIRTRITON
 #include "hip/Compiler/RocMlir/RocMlirAutotune.h"
 #include "hip/Compiler/RocMlir/RocMlirKernelCompiler.h"
+#include "hip/Compiler/RocMlir/RocMlirProblemCache.h"
 #include "hip/Compiler/WinogradKernel.h"
 #include "mlir/Dialect/Func/IR/FuncOps.h"
 #include "mlir/Dialect/Func/Transforms/Passes.h"
@@ -101,8 +102,10 @@ rocMlirSettingsFor(const mlir::hip::CompilationOptionsT &options) {
 // fusion reads, one file per compiled graph. The first line records the
 // fusion options in --hip-rocmlir-fusion syntax, so that hip-mlir-opt can
 // replay the same fusion without a GPU.
-void dumpPreFusionIR(mlir::ModuleOp module,
-                     const mlir::hip::FuseRocMlirAnchorPassOptions &fuseOpts) {
+void dumpPreFusionIR(
+    mlir::ModuleOp module,
+    const mlir::hip::FuseRocMlirAnchorPassOptions &fuseOpts,
+    const mlir::hip::FuseRocMlirAttentionPassOptions &attentionOpts) {
   std::string dir = hip_get_env("HIPDNN_EP_ROCMLIR_PRE_FUSION_DUMP");
   if (dir.empty())
     return;
@@ -128,7 +131,10 @@ void dumpPreFusionIR(mlir::ModuleOp module,
      << " standalone-elementwise="
      << (fuseOpts.standaloneElementwise ? "true" : "false")
      << " int4-weights=" << (fuseOpts.int4Weights ? "true" : "false")
-     << " attention=" << (fuseOpts.attention ? "true" : "false") << "\n";
+     << " attention=" << (fuseOpts.attention ? "true" : "false")
+     << " force-attention=" << (attentionOpts.force ? "true" : "false")
+     << " num-cu=" << attentionOpts.numCU
+     << " cache-bytes=" << attentionOpts.cacheBytes << "\n";
   module->print(os);
 }
 
@@ -264,8 +270,15 @@ std::string rocMlirArtifactTargetFor(const RocMlirSettings &settings,
       target += "+no-standalone-ew";
     // And without attention kernels every hip.multi_head_attention runs on
     // the HIP runtime.
+    // With them, HIPDNN_EP_ROCMLIR_FORCE_ATTENTION takes the kernels of the
+    // attentions in pieces that the fusion would decline as unprofitable.
+    // What it declines otherwise follows from the arch and the CU count
+    // above.
     if (!target.empty() && hip_env_is_on("HIPDNN_EP_ROCMLIR_NO_ATTENTION"))
       target += "+no-attention";
+    else if (!target.empty() &&
+             hip_env_is_on("HIPDNN_EP_ROCMLIR_FORCE_ATTENTION"))
+      target += "+force-attention";
     // Winograd changes which convs run as rocMLIR kernels, so it is a
     // different artifact.
     if (!target.empty() && winogradRequested(mlir::hip::resolveRocMlirArch()))
@@ -592,6 +605,16 @@ bool CompilerDriver::runMLIRPasses(
       // HIPDNN_EP_ROCMLIR_NO_ATTENTION=1 keeps every hip.multi_head_attention
       // on the HIP runtime, to compare the two paths.
       fuseOpts.attention = !hip_env_is_on("HIPDNN_EP_ROCMLIR_NO_ATTENTION");
+      // Every hip.multi_head_attention a kernel supports becomes one. Which
+      // attentions in pieces become kernels is a choice by the target: the
+      // compute units of the device and the last-level cache of the arch.
+      // HIPDNN_EP_ROCMLIR_FORCE_ATTENTION=1 takes every attention in pieces
+      // a kernel can take, to measure the choice.
+      mlir::hip::FuseRocMlirAttentionPassOptions attentionOpts;
+      attentionOpts.force = hip_env_is_on("HIPDNN_EP_ROCMLIR_FORCE_ATTENTION");
+      attentionOpts.numCU = mlir::hip::resolveRocMlirNumCU();
+      attentionOpts.cacheBytes =
+          mlir::hip::getRocMlirLastLevelCacheBytes(fuseOpts.arch);
       // Autotuning skips the perfConfigs under which rocMLIR cannot pack an
       // i4 filter; the default perfConfig is one of them for f32.
       mlir::hip::AutotuneSpace int4Space;
@@ -601,7 +624,7 @@ bool CompilerDriver::runMLIRPasses(
         error_message = "ONNX->HIP passes before the rocMLIR fusion failed";
         return false;
       }
-      dumpPreFusionIR(module, fuseOpts);
+      dumpPreFusionIR(module, fuseOpts, attentionOpts);
       mlir::PassManager fusePm(module.getContext());
       // HIPDNN_EP_ROCMLIR_FUSION_REPORT=<file> appends one JSON line per
       // kernel, to compare the kernels of two fusion pipelines.
@@ -612,7 +635,7 @@ bool CompilerDriver::runMLIRPasses(
       const bool winograd = winogradRequested(fuseOpts.arch);
       mlir::hip::addRocMlirFusionPasses(
           fusePm, fuseOpts, hip_get_env("HIPDNN_EP_ROCMLIR_FUSION_REPORT"),
-          winograd);
+          winograd, attentionOpts);
       if (mlir::failed(fusePm.run(module))) {
         error_message = "rocMLIR fusion passes failed";
         return false;
@@ -674,9 +697,17 @@ bool CompilerDriver::runMLIRPasses(
     // function_refs into it.
     std::optional<mlir::hip::RocMlirAutotuner> autotuner;
     mlir::hip::AutotuneSpace autotuneSpace;
-    const std::string problemCacheRw =
-        hip_get_env("HIPDNN_EP_ROCMLIR_PROBLEM_CACHE_RW");
+    // HIPDNN_EP_ROCMLIR_PROBLEM_CACHE_RW, on by default; see
+    // hip/Compiler/RocMlir/RocMlirProblemCache.h.
+    const mlir::hip::ProblemCacheRwSetting problemCacheSetting =
+        mlir::hip::resolveProblemCacheRw(embedOpts.arch,
+                                         mlir::hip::problemCacheRwEnv());
+    const std::string &problemCacheRw = problemCacheSetting.path;
     bool updateProblemCache = !problemCacheRw.empty();
+    // A value that is not an on or off word enables the cache, with a warning.
+    if (!problemCacheSetting.warning.empty())
+      llvm::errs() << "[CompilerDriver] " << problemCacheSetting.warning
+                   << "\n";
     if (mlir::hip::rocMlirAutotuneSpace(rocMlir, autotuneSpace)) {
       mlir::hip::AutotuneOptions autotuneOpts;
       autotuneOpts.space = autotuneSpace;
@@ -690,13 +721,18 @@ bool CompilerDriver::runMLIRPasses(
       // HIPDNN_EP_ROCMLIR_VERBOSE also turns on the per-candidate lines, one
       // per config per kernel, which hip-rocmlir-compiler --verbose prints.
       autotuneOpts.verbose = embedOpts.log != nullptr;
-      // HIPDNN_EP_ROCMLIR_PROBLEM_CACHE_RW=<file.json>: the provider's
-      // counterpart of hip-rocmlir-compiler --enable-problem-cache-rw. The
-      // file is read as the external problem cache, and this compile's
-      // benchmarked winners are merged back into it once the kernels are
-      // embedded. Without it problemCachePath stays empty, and the shipped
-      // LUT is skipped only when rocmlir_autotune / HIPDNN_EP_ROCMLIR_AUTOTUNE
-      // names a space.
+      // HIPDNN_EP_ROCMLIR_PROBLEM_CACHE_RW: the provider's counterpart of
+      // hip-rocmlir-compiler --enable-problem-cache-rw. On unless set to 0,
+      // false, off or no, with a generated per-arch file reused by every later
+      // run. Any other value, an empty one included, leaves it on with a
+      // warning. The switch does not take a file name. The file is
+      // read as the external problem cache, and this compile's benchmarked
+      // winners are merged back into it once the kernels are embedded. When
+      // it is off problemCachePath stays empty. Lookup order: shipped LUT,
+      // this session's winners, the file, then the search. When
+      // rocmlir_autotune / HIPDNN_EP_ROCMLIR_AUTOTUNE names a space the
+      // shipped LUT and the file are not read for hits: the search runs and
+      // its winners overwrite the file's rows for those problems.
       if (!problemCacheRw.empty()) {
         autotuneOpts.problemCachePath = problemCacheRw;
         autotuneOpts.problemCacheRewrite = true;
@@ -723,17 +759,18 @@ bool CompilerDriver::runMLIRPasses(
       std::string cacheError;
       if (!problemCacheRw.empty() &&
           !autotuner->checkProblemCacheFile(cacheError)) {
-        llvm::errs() << "[CompilerDriver] HIPDNN_EP_ROCMLIR_PROBLEM_CACHE_RW "
-                        "ignored, not read or updated: "
-                     << cacheError << "\n";
+        llvm::errs() << "[CompilerDriver] "
+                     << mlir::hip::problemCacheRwBadFileMessage(cacheError)
+                     << "\n";
         updateProblemCache = false;
       }
       autotuner->installInto(embedOpts);
     }
-    if (!autotuner && !problemCacheRw.empty())
-      llvm::errs() << "[CompilerDriver] HIPDNN_EP_ROCMLIR_PROBLEM_CACHE_RW "
-                      "ignored: rocMLIR autotune is off, so "
-                   << problemCacheRw << " is not read or updated\n";
+    if (!autotuner && problemCacheSetting.requested && !problemCacheRw.empty())
+      llvm::errs() << "[CompilerDriver] "
+                   << mlir::hip::problemCacheRwAutotuneOffMessage(
+                          problemCacheRw)
+                   << "\n";
 
     const bool embedOk =
         mlir::hip::compileAndEmbedRocMlirKernels(module, embedOpts).succeeded();
@@ -755,14 +792,16 @@ bool CompilerDriver::runMLIRPasses(
       return false;
     }
 
-    // HIPDNN_EP_ROCMLIR_PROBLEM_CACHE_RW=<file.json>: merge the winners this
-    // compile benchmarked into the file, after a successful embed so a failed
-    // compile adds nothing. The file is one table across compiles, so unlike
-    // the dumps it is not numbered. A failure to update it is reported and
-    // does not fail the compile, as with the dumps.
+    // HIPDNN_EP_ROCMLIR_PROBLEM_CACHE_RW (on by default): merge the winners
+    // this compile benchmarked into the file, after a successful embed so a
+    // failed compile adds nothing. The file is one table across compiles, so
+    // unlike the dumps it is not numbered. A failure to update it is reported
+    // and does not fail the compile, as with the dumps.
     if (autotuner && updateProblemCache && !autotuner->updateProblemCacheFile())
-      llvm::errs() << "[CompilerDriver] failed to update problem cache "
-                   << problemCacheRw << "\n";
+      llvm::errs() << "[CompilerDriver] "
+                   << mlir::hip::problemCacheRwUpdateFailedMessage(
+                          problemCacheRw)
+                   << "\n";
 
     mlir::hip::OnnxToHipPipelineOptions tailOpts;
     tailOpts.externalizeMinNumElements =

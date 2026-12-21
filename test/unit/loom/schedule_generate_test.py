@@ -148,6 +148,402 @@ def check_midpoint_margin(work, command):
     assert result.returncode and "--m-rule midpoint" in result.stderr, result.stderr
 
 
+def encodings_at(m, default_us, faster_us, slower_us=None):
+    """The built-in schedule and FASTER at one M for two encodings; a third
+    config, SLOWER, where |slower_us| is given."""
+    rows = []
+    for encoding, default_time, faster_time in zip(
+        ("q4_K", "iq2_xxs"), default_us, faster_us
+    ):
+        rows.append(
+            record(F32, m, DEFAULT, default_time, encoding=encoding, default=True)
+        )
+        rows.append(record(F32, m, FASTER, faster_time, encoding=encoding))
+    if slower_us is not None:
+        for encoding, time in zip(("q4_K", "iq2_xxs"), slower_us):
+            rows.append(record(F32, m, SLOWER, time, encoding=encoding))
+    return rows
+
+
+SLOWER = {"layout": "square32"}
+
+
+def check_encodings(work, command):
+    """With several encodings, an entry must beat every encoding's built-in
+    schedule; the lowest geomean of time over default wins among those."""
+    measurements = [
+        *encodings_at(8, (100.0, 100.0), (50.0, 90.0)),  # both win
+        *encodings_at(16, (100.0, 100.0), (50.0, 120.0)),  # one encoding loses
+        # Both configs win for both; SLOWER has the lower geomean ratio.
+        *encodings_at(32, (100.0, 100.0), (60.0, 60.0), (50.0, 70.0)),
+    ]
+    (work / "m.jsonl").write_text("\n".join(json.dumps(r) for r in measurements))
+    subprocess.run([*command, "--epsilon", "0.03"], check=True)
+    f32 = json.loads((work / "t.json").read_text())["policies"][F32]
+    assert f32["configs"] == [SLOWER, FASTER], f32["configs"]
+    assert f32["groups"][0]["ranges"] == [[8, 8, 1], [32, 32, 0]], f32
+    # Every encoding must be measured at the same row counts.
+    uneven = [*measurements, *encodings_at(64, (100.0, 100.0), (50.0, 50.0))[:2]]
+    (work / "m.jsonl").write_text("\n".join(json.dumps(r) for r in uneven))
+    result = subprocess.run(
+        [*command, "--epsilon", "0.03"], capture_output=True, text=True
+    )
+    assert result.returncode and "different M" in result.stderr, result.stderr
+    # Every shape must be measured with every encoding.
+    partial = [
+        *encodings_at(8, (100.0, 100.0), (50.0, 90.0)),
+        record(F32, 8, DEFAULT, 100.0, n=2048, default=True),
+        record(F32, 8, FASTER, 50.0, n=2048),
+    ]
+    (work / "m.jsonl").write_text("\n".join(json.dumps(r) for r in partial))
+    result = subprocess.run(
+        [*command, "--epsilon", "0.03"], capture_output=True, text=True
+    )
+    assert (
+        result.returncode and "2048x4096: no measurements for iq2_xxs" in result.stderr
+    ), result.stderr
+    # The row counts between measured M's run every encoding's built-in
+    # schedule, so FASTER at 8 (100% faster for q4_K, 11% for iq2_xxs) covers
+    # its midpoint range from M = 2, where square64 becomes legal; at 32 it
+    # beats neither built-in by more than the 15% margin and covers only 32.
+    narrow = [
+        *encodings_at(8, (100.0, 100.0), (50.0, 90.0)),
+        *encodings_at(16, (100.0, 100.0), (50.0, 120.0)),
+        *encodings_at(32, (100.0, 100.0), (95.0, 92.0)),
+    ]
+    (work / "m.jsonl").write_text("\n".join(json.dumps(r) for r in narrow))
+    midpoint = [*command, "--epsilon", "0.03", "--m-rule", "midpoint"]
+    subprocess.run([*midpoint, "--midpoint-margin", "0.15"], check=True)
+    f32 = json.loads((work / "t.json").read_text())["policies"][F32]
+    assert f32["groups"][0]["ranges"] == [[2, 11, 0], [32, 32, 0]], f32
+
+
+def check_previous(work, command):
+    """--previous: a shipped choice changes only where every encoding allows
+    it."""
+    measurements = [
+        # The shipped FASTER loses for q4_K but wins for iq2_xxs: kept.
+        *encodings_at(8, (100.0, 100.0), (120.0, 50.0)),
+        # The shipped FASTER loses for both encodings: dropped.
+        *encodings_at(16, (100.0, 100.0), (120.0, 110.0)),
+        # SLOWER beats both defaults but is slower than the shipped FASTER
+        # for iq2_xxs, so FASTER stays.
+        *encodings_at(32, (100.0, 100.0), (80.0, 50.0), (60.0, 80.0)),
+        # SLOWER beats both defaults and the shipped FASTER: replaced.
+        *encodings_at(64, (100.0, 100.0), (80.0, 80.0), (60.0, 70.0)),
+    ]
+    (work / "m.jsonl").write_text("\n".join(json.dumps(r) for r in measurements))
+    shipped = {
+        "schema_version": 4,
+        "target": "gfx1151",
+        "provenance": {},
+        "policies": {
+            F16: {"configs": [], "groups": []},
+            F32: {
+                "configs": [FASTER],
+                "groups": [
+                    {
+                        "n": 4096,
+                        "k": 4096,
+                        "ranges": [[8, 8, 0], [16, 16, 0], [32, 32, 0], [64, 64, 0]],
+                    }
+                ],
+            },
+        },
+    }
+    (work / "previous.json").write_text(json.dumps(shipped))
+    previous = ["--previous", str(work / "previous.json")]
+    subprocess.run([*command, "--epsilon", "0.03", *previous], check=True)
+    f32 = json.loads((work / "t.json").read_text())["policies"][F32]
+    assert f32["configs"] == [SLOWER, FASTER], f32["configs"]
+    assert f32["groups"][0]["ranges"] == [[8, 8, 1], [32, 32, 1], [64, 64, 0]], f32
+    # A kept choice extends between measured rows by its win for the encoding
+    # it is kept for: FASTER at 8 beats the iq2_xxs default by 100%. Its
+    # range starts at M = 2, where square64 becomes legal.
+    midpoint = [*command, "--epsilon", "0.03", "--m-rule", "midpoint", *previous]
+    subprocess.run([*midpoint, "--midpoint-margin", "0.15"], check=True)
+    f32 = json.loads((work / "t.json").read_text())["policies"][F32]
+    assert f32["groups"][0]["ranges"] == [
+        [2, 11, 1],
+        [23, 45, 1],
+        [46, 65536, 0],
+    ], f32
+    # --keep: M = 30 had no shipped entry, so it returns to the built-in
+    # schedule; M = 64 returns to the shipped FASTER with the shipped forward
+    # mark (forwarded). Every other row count keeps its choice and forward mark.
+    (work / "keep.jsonl").write_text(
+        "\n".join(json.dumps({"n": 4096, "k": 4096, "m": m}) for m in (30, 64))
+    )
+    keep = ["--keep", str(work / "keep.jsonl")]
+    subprocess.run([*midpoint, "--midpoint-margin", "0.15", *keep], check=True)
+    f32 = json.loads((work / "t.json").read_text())["policies"][F32]
+    assert f32["groups"][0]["ranges"] == [
+        [2, 11, 1],
+        [23, 29, 1],
+        [31, 45, 1],
+        [46, 63, 0],
+        [64, 64, 1],
+        [65, 65536, 0],
+    ], f32
+    (work / "keep.jsonl").write_text(json.dumps({"n": 1024, "k": 4096, "m": 8}))
+    result = subprocess.run([*midpoint, *keep], capture_output=True, text=True)
+    assert result.returncode and "unmeasured shapes" in result.stderr, result.stderr
+    result = subprocess.run(
+        [*command, "--epsilon", "0.03", *keep], capture_output=True, text=True
+    )
+    assert result.returncode and "requires --previous" in result.stderr, result.stderr
+    result = subprocess.run([*command, *previous], capture_output=True, text=True)
+    assert result.returncode and "requires --epsilon" in result.stderr, result.stderr
+
+
+def check_previous_marks(work, command):
+    """--previous with --forward-margin: a previous choice that ties every
+    encoding's built-in stays, and a choice equal to the previous one keeps
+    the previous forward mark. A new choice is forwarded when it beat the
+    built-in of any encoding by more than the margin."""
+    measurements = [
+        # The shipped FASTER ties both built-ins: it stays, still local.
+        *encodings_at(2, (100.0, 100.0), (101.0, 99.0)),
+        # The shipped FASTER ties both built-ins: it stays, still forwarded.
+        *encodings_at(8, (100.0, 100.0), (101.0, 99.0)),
+        # Re-chosen with a 100% win for both, but shipped local: stays local.
+        *encodings_at(16, (100.0, 100.0), (50.0, 50.0)),
+        # Re-chosen with an 11% win, shipped forwarded: stays forwarded.
+        *encodings_at(32, (100.0, 100.0), (90.0, 90.0)),
+        # New: 100% faster for q4_K, 11% for iq2_xxs: forwarded.
+        *encodings_at(64, (100.0, 100.0), (50.0, 90.0)),
+        # New: 11% faster for both: local.
+        *encodings_at(128, (100.0, 100.0), (90.0, 90.0)),
+    ]
+    (work / "m.jsonl").write_text("\n".join(json.dumps(r) for r in measurements))
+    shipped = {
+        "schema_version": 4,
+        "target": "gfx1151",
+        "provenance": {},
+        "policies": {
+            F16: {"configs": [], "groups": []},
+            F32: {
+                "configs": [FASTER],
+                "groups": [
+                    {
+                        "n": 4096,
+                        "k": 4096,
+                        "ranges": [
+                            [2, 2, 0, 0],
+                            [8, 8, 0],
+                            [16, 16, 0, 0],
+                            [32, 32, 0],
+                        ],
+                    }
+                ],
+            },
+        },
+    }
+    (work / "previous.json").write_text(json.dumps(shipped))
+    subprocess.run(
+        [
+            *command,
+            "--epsilon",
+            "0.03",
+            "--forward-margin",
+            "0.4",
+            "--previous",
+            str(work / "previous.json"),
+        ],
+        check=True,
+    )
+    f32 = json.loads((work / "t.json").read_text())["policies"][F32]
+    assert f32["configs"] == [FASTER], f32["configs"]
+    assert f32["groups"][0]["ranges"] == [
+        [2, 2, 0, 0],
+        [8, 8, 0],
+        [16, 16, 0, 0],
+        [32, 32, 0],
+        [64, 64, 0],
+        [128, 128, 0, 0],
+    ], f32
+
+
+def check_previous_bounds(work, command):
+    """--previous with --midpoint-margin: a previous choice kept at its
+    measured M keeps its previous range bounds within that M's midpoint range;
+    --keep restores a previous choice over its previous range."""
+    shipped = {
+        "schema_version": 4,
+        "target": "gfx1151",
+        "provenance": {},
+        "policies": {
+            F16: {"configs": [], "groups": []},
+            F32: {
+                "configs": [FASTER],
+                "groups": [{"n": 4096, "k": 4096, "ranges": [[7, 8, 0]]}],
+            },
+        },
+    }
+    (work / "previous.json").write_text(json.dumps(shipped))
+    generate = [
+        *command,
+        "--epsilon",
+        "0.03",
+        "--m-rule",
+        "midpoint",
+        "--midpoint-margin",
+        "0.15",
+        "--forward-margin",
+        "0.4",
+        "--previous",
+        str(work / "previous.json"),
+    ]
+    rows = [
+        *encodings_at(1, (100.0, 100.0), (100.0, 100.0)),
+        # The shipped FASTER ties both built-ins at 8: it stays on [7, 8].
+        *encodings_at(8, (100.0, 100.0), (101.0, 99.0)),
+        *encodings_at(32, (100.0, 100.0), (200.0, 200.0)),
+    ]
+    (work / "m.jsonl").write_text("\n".join(json.dumps(r) for r in rows))
+    subprocess.run(generate, check=True)
+    f32 = json.loads((work / "t.json").read_text())["policies"][F32]
+    assert f32["groups"][0]["ranges"] == [[7, 8, 0]], f32
+    # A neighbour measured at 7 chooses SLOWER, which beats both built-ins
+    # and FASTER; its midpoint range ends at 7, so FASTER keeps only [8, 8].
+    neighbour = [*rows, *encodings_at(7, (100.0, 100.0), (100.0, 100.0), (60.0, 60.0))]
+    (work / "m.jsonl").write_text("\n".join(json.dumps(r) for r in neighbour))
+    subprocess.run(generate, check=True)
+    f32 = json.loads((work / "t.json").read_text())["policies"][F32]
+    assert f32["configs"] == [SLOWER, FASTER], f32["configs"]
+    assert f32["groups"][0]["ranges"] == [[3, 7, 0], [8, 8, 1]], f32
+    # SLOWER replaces FASTER at 8 and covers its midpoint range [3, 16];
+    # --keep at the unmeasured M = 7 restores FASTER on its previous range
+    # [7, 8] with the shipped forward mark.
+    replaced = [
+        *encodings_at(1, (100.0, 100.0), (100.0, 100.0)),
+        *encodings_at(8, (100.0, 100.0), (100.0, 100.0), (60.0, 60.0)),
+        *encodings_at(32, (100.0, 100.0), (200.0, 200.0)),
+    ]
+    (work / "m.jsonl").write_text("\n".join(json.dumps(r) for r in replaced))
+    subprocess.run(generate, check=True)
+    f32 = json.loads((work / "t.json").read_text())["policies"][F32]
+    assert f32["groups"][0]["ranges"] == [[3, 16, 0]], f32
+    (work / "keep.jsonl").write_text(json.dumps({"n": 4096, "k": 4096, "m": 7}))
+    subprocess.run([*generate, "--keep", str(work / "keep.jsonl")], check=True)
+    f32 = json.loads((work / "t.json").read_text())["policies"][F32]
+    assert f32["groups"][0]["ranges"] == [[3, 6, 0], [7, 8, 1], [9, 16, 0]], f32
+
+
+def check_keep_forward_mark(work, command):
+    """--keep restores the previous forward mark: a range with the kept choice
+    but another mark is split around the kept rows."""
+    shipped = {
+        "schema_version": 4,
+        "target": "gfx1151",
+        "provenance": {},
+        "policies": {
+            F16: {"configs": [], "groups": []},
+            F32: {
+                "configs": [SLOWER],
+                "groups": [{"n": 4096, "k": 4096, "ranges": [[7, 7, 0, 0]]}],
+            },
+        },
+    }
+    (work / "previous.json").write_text(json.dumps(shipped))
+    rows = [
+        *encodings_at(1, (100.0, 100.0), (100.0, 100.0)),
+        # SLOWER is new at 8, 100% faster than both built-ins: forwarded over
+        # its midpoint range [3, 16].
+        *encodings_at(8, (100.0, 100.0), (100.0, 100.0), (50.0, 50.0)),
+        *encodings_at(32, (100.0, 100.0), (100.0, 100.0), (200.0, 200.0)),
+    ]
+    (work / "m.jsonl").write_text("\n".join(json.dumps(r) for r in rows))
+    (work / "keep.jsonl").write_text(json.dumps({"n": 4096, "k": 4096, "m": 7}))
+    generate = [
+        *command,
+        "--epsilon",
+        "0.03",
+        "--m-rule",
+        "midpoint",
+        "--midpoint-margin",
+        "0.15",
+        "--forward-margin",
+        "0.4",
+        "--previous",
+        str(work / "previous.json"),
+    ]
+    subprocess.run(generate, check=True)
+    f32 = json.loads((work / "t.json").read_text())["policies"][F32]
+    assert f32["groups"][0]["ranges"] == [[3, 16, 0]], f32
+    # The shipped SLOWER at 7 was local, so M = 7 stays local.
+    subprocess.run([*generate, "--keep", str(work / "keep.jsonl")], check=True)
+    f32 = json.loads((work / "t.json").read_text())["policies"][F32]
+    assert f32["groups"][0]["ranges"] == [[3, 6, 0], [7, 7, 0, 0], [8, 16, 0]], f32
+
+
+def check_measured_reach(work, command):
+    """--measured-reach: a shape measured below the sweep's largest M ends its
+    ranges at (1 + reach) times its largest measured M, kept choices included;
+    larger M keep the built-in schedule. A shape measured up to the sweep's
+    largest M keeps the cap."""
+    # 8192x4096 is measured up to M = 64, the sweep's largest M.
+    deeper = [
+        record(F32, m, config, time, n=8192, default=config is DEFAULT)
+        for m in (8, 64)
+        for config, time in ((DEFAULT, 200.0), (FASTER, 100.0))
+    ]
+    rows = [*pair(8, 200.0, 100.0), *pair(14, 200.0, 100.0), *deeper]
+    (work / "m.jsonl").write_text("\n".join(json.dumps(r) for r in rows))
+    midpoint = [*command, "--epsilon", "0.03", "--m-rule", "midpoint"]
+
+    def ranges(n):
+        f32 = json.loads((work / "t.json").read_text())["policies"][F32]
+        return next(g["ranges"] for g in f32["groups"] if g["n"] == n)
+
+    subprocess.run(midpoint, check=True)
+    # 8 covers 2 (square64 needs M > 1) .. isqrt(112) = 10; 14, the largest
+    # M, holds up to the cap.
+    assert ranges(4096) == [[2, 10, 0], [11, 65536, 0]]
+    assert ranges(8192) == [[2, 22, 0], [23, 65536, 0]]
+    subprocess.run([*midpoint, "--measured-reach", "0.15"], check=True)
+    # floor(14 * 1.15) = 16; 8192x4096 reached the sweep's largest M.
+    assert ranges(4096) == [[2, 10, 0], [11, 16, 0]]
+    assert ranges(8192) == [[2, 22, 0], [23, 65536, 0]]
+
+    # A kept previous choice at the largest M is limited the same way.
+    shipped = {
+        "schema_version": 4,
+        "target": "gfx1151",
+        "provenance": {},
+        "policies": {
+            F16: {"configs": [], "groups": []},
+            F32: {
+                "configs": [SLOWER],
+                "groups": [{"n": 4096, "k": 4096, "ranges": [[11, 65536, 0]]}],
+            },
+        },
+    }
+    (work / "previous.json").write_text(json.dumps(shipped))
+    # The built-in schedule wins at 14, so only the kept point lists it.
+    rows = [*pair(8, 200.0, 100.0), *pair(14, 100.0, 200.0), *deeper]
+    (work / "m.jsonl").write_text("\n".join(json.dumps(r) for r in rows))
+    (work / "keep.jsonl").write_text(json.dumps({"n": 4096, "k": 4096, "m": 14}))
+    kept = [
+        *midpoint,
+        "--previous",
+        str(work / "previous.json"),
+        "--keep",
+        str(work / "keep.jsonl"),
+    ]
+    subprocess.run(kept, check=True)
+    assert ranges(4096)[-1][:2] == [11, 65536]
+    subprocess.run([*kept, "--measured-reach", "0.15"], check=True)
+    assert ranges(4096)[-1][:2] == [11, 16]
+
+    result = subprocess.run(
+        [*command, "--epsilon", "0.03", "--measured-reach", "0.15"],
+        capture_output=True,
+        text=True,
+    )
+    assert result.returncode and "--m-rule midpoint" in result.stderr, result.stderr
+
+
 def check_forward_margin(work, command, schedules):
     """--forward-margin: every range serves its own shape; one whose winner
     beat the built-in schedule by no more than the margin is marked 0."""
@@ -254,8 +650,7 @@ def main():
         result = subprocess.run(command, capture_output=True, text=True)
         assert result.returncode and "require M=1" in result.stderr, result.stderr
 
-        # One format-blind schedule per policy: timings of two encodings
-        # for one policy are ambiguous.
+        # Several encodings need the noise test: each has its own default.
         (work / "m.jsonl").write_text(
             "\n".join(
                 json.dumps(record(F32, 1, {"layout": "row"}, 1.0, encoding=e))
@@ -264,7 +659,7 @@ def main():
             + "\n"
         )
         result = subprocess.run(command, capture_output=True, text=True)
-        assert result.returncode and "one encoding per shape" in result.stderr, (
+        assert result.returncode and "need the noise bands" in result.stderr, (
             result.stderr
         )
 
@@ -273,6 +668,12 @@ def main():
         check_midpoint_legality(work, command)
         check_midpoint_margin(work, command)
         check_forward_margin(work, command, args.generator.parent)
+        check_encodings(work, command)
+        check_previous(work, command)
+        check_previous_marks(work, command)
+        check_previous_bounds(work, command)
+        check_keep_forward_mark(work, command)
+        check_measured_reach(work, command)
     print("schedule generator: ok")
 
 

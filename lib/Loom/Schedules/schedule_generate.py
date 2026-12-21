@@ -11,9 +11,11 @@ Input is JSON Lines with one record per timed candidate:
    "config": {"layout": "block_pair"}, "median_us": 12.5}
 
 The schedule is format-blind: "encoding" names the weights the timings were
-measured with (provenance), and a table keys its groups by (N, K) only. A
-policy's shapes must therefore come from one measured encoding, and every
-emitted range must be legal for every encoding the recipes decode.
+measured with, a table keys its groups by (N, K) only, and every emitted range
+must be legal for every encoding the recipes decode. A policy may be measured
+with several encodings at the same points. Where a table has no entry, each
+encoding runs its own built-in schedule, so an entry is emitted only where it
+beats every measured encoding's built-in schedule (see --epsilon).
 
 For each (policy, N, K, M) the fastest config wins. Each measured
 M becomes a single-row range; generated tables are never edited by hand.
@@ -27,10 +29,36 @@ when the default's time exceeds the winner's by more than epsilon:
 
   default_us > winner_us * (1 + epsilon)
 
-Otherwise there is no entry, and that M keeps the built-in schedule. One
+Otherwise there is no entry, and that M keeps the built-in schedule. With
+several encodings, a config is emitted only when every encoding's default
+exceeds that config's time by more than epsilon; among those configs the one
+with the lowest geomean of time over default wins. A layout an encoding did
+not list at a point launched its built-in schedule and has the default's time.
+
+With --previous TABLE, the table also changes the shipped choices only where
+every measured encoding allows it. At a measured point whose previous choice
+was a config P, a new config must also be no slower than P beyond epsilon for
+every encoding. If none qualifies, P stays unless some encoding measures it
+slower than its default beyond epsilon and none faster: a P that ties every
+encoding's built-in changes no launch at the measured shape and keeps serving
+the shapes it is forwarded to. A dropped P leaves the point without an entry. One
 epsilon may be given for each M band; --band-edges B1 ... separate the bands,
 so band i covers B(i) <= M < B(i+1). Times and thresholds compare as exact
 decimals, so a speedup of exactly epsilon emits no entry.
+
+With --keep POINTS (FP32, needs --previous), each listed (N, K, M) runs the
+previous table's choice at that M, or the built-in schedule where the
+previous table had none. POINTS is JSON Lines with "n", "k" and "m"; other
+fields record the evidence, for example a timing of formats the sweeps did
+not measure that found the new choice slower there. The kept choice covers
+its previous range, within the row counts nearest the measured M closest to
+that row count, with the previous forward mark; a range that covers those rows
+with another choice or another forward mark is split around them and the rest
+keeps its forward mark. A row count without a previous choice returns alone to
+the built-in schedule.
+
+Every measured shape of a policy needs every measured encoding; a shape
+missing one is an error.
 
 With --m-rule midpoint, each choice covers the row counts whose log is
 closer to its M than to the neighbouring measured M's, and the largest
@@ -43,7 +71,28 @@ emits each measured M as a single-row range.
 With --midpoint-margin X (midpoint rule; needs --epsilon), a winner that beat
 the built-in schedule by no more than X at its M covers only that M (a
 single-row range): a narrow win at one measured M often loses at the row
-counts between it and its neighbours.
+counts between it and its neighbours. With several encodings the row counts
+between measured M's would otherwise run every encoding's built-in schedule,
+so a winner covers its midpoint range when it beat the built-in schedule of
+any encoding by more than X, and only its own M when it beat none by more
+than X. A choice equal to the previous table's at its M (re-chosen or kept)
+that does not clear X keeps the previous table's range bounds instead, within
+the row counts nearest its M: the previous table served those rows with it,
+and no measured M between them chose otherwise.
+
+With --measured-reach R (midpoint rule), a shape measured only below the
+sweep's top row count (the largest M measured for any shape of the policy)
+ends its ranges at the largest row count within a factor 1 + R of its
+largest measured M:
+
+  m_hi <= floor(largest measured M * (1 + R))
+
+Without it, the largest measured M's choice holds up to M_CAP, so a shape
+measured only at small M serves every larger M with a choice nobody timed
+there. Larger M then keep the built-in schedule. Kept points (--keep) are
+limited the same way. A shape measured up to the sweep's top keeps M_CAP:
+no shape was timed above it, so the built-in schedule is no better measured
+there.
 
 With --forward-margin F (FP32 only; needs --epsilon), every range still
 serves its own (N, K), but a shape the table does not list forwards to it
@@ -54,7 +103,11 @@ more than F at that range's measured M:
 
 Other ranges are written [m_lo, m_hi, config, 0]. A narrow win at one shape
 often loses at its neighbours (schedule_interpolate.py --forward-margin
-scores the rule).
+scores the rule). With several encodings a shape the table does not list
+would otherwise run every encoding's built-in schedule, so a range is
+forwarded when its winner beat the built-in schedule of any encoding by more
+than F. With --previous, a range whose choice equals the previous table's at
+its measured M keeps the previous table's forward mark there.
 """
 
 import argparse
@@ -62,6 +115,7 @@ from collections import defaultdict
 from fractions import Fraction
 import gzip
 import json
+import math
 from pathlib import Path
 
 from schedule_table import (
@@ -190,12 +244,183 @@ def legal_range(policy, group, config, lo, hi, m):
     return low, top
 
 
-def wins_by(group, timings, defaults, margin, m):
-    """Whether the winner at |m| beats the built-in schedule by more than
-    |margin| (exact decimals, like the epsilon test)."""
-    candidates = timings[m]
-    best = min(candidates.values())
-    return candidates[defaults[(*group, m)]] > best * (1 + Fraction(str(margin)))
+class Point:
+    """The candidate times of every measured encoding at one (policy, N, K, M)."""
+
+    def __init__(self, policy, n, k, m, per_encoding, defaults):
+        self.m = m
+        self.timings = {e: timings[m] for e, timings in per_encoding.items()}
+        self.defaults = {}
+        for encoding in per_encoding:
+            key = (policy, encoding, n, k, m)
+            if key not in defaults:
+                raise ValueError(f"no default config measured for {key}")
+            self.defaults[encoding] = defaults[key]
+
+    def time(self, encoding, config):
+        # A layout an encoding did not list launched its built-in schedule.
+        timings = self.timings[encoding]
+        return timings.get(config, timings[self.defaults[encoding]])
+
+    def default_time(self, encoding):
+        return self.timings[encoding][self.defaults[encoding]]
+
+    def configs(self):
+        listed = set().union(*self.timings.values())
+        return sorted(listed - set(self.defaults.values()))
+
+    def beats_defaults(self, config, margin, every=True):
+        """Whether |config| beats the default by more than |margin| for every
+        encoding, or with every=False for at least one."""
+        margin = 1 + Fraction(str(margin))
+        wins = [
+            self.default_time(e) > self.time(e, config) * margin for e in self.timings
+        ]
+        return all(wins) if every else any(wins)
+
+    def relative(self, config):
+        """Sum over encodings of log(time / default time)."""
+        return sum(
+            math.log(self.time(e, config) / self.default_time(e)) for e in self.timings
+        )
+
+
+def point_choice(point, epsilon, previous):
+    """(config, kept) for one measured point, or (DEFAULT, False)."""
+    allowed = []
+    for config in point.configs():
+        if not point.beats_defaults(config, epsilon):
+            continue
+        if previous is not DEFAULT and any(
+            point.time(e, config) > point.time(e, previous) * (1 + epsilon)
+            for e in point.timings
+        ):
+            continue
+        allowed.append(config)
+    if allowed:
+        return min(allowed, key=lambda c: (point.relative(c), c)), False
+    if previous is not DEFAULT:
+        # A previous choice goes only where some encoding measures it slower
+        # than its built-in beyond epsilon and none faster; a tie keeps it.
+        gains = point.beats_defaults(previous, epsilon, every=False)
+        loses = any(
+            point.time(e, previous) > point.default_time(e) * (1 + epsilon)
+            for e in point.timings
+        )
+        if gains or not loses:
+            return previous, True
+    return DEFAULT, False
+
+
+def previous_choices(previous, policy, n, k):
+    """{(lo, hi): config json} of a previous table's policy at (N, K)."""
+    if previous is None:
+        return []
+    profile = previous["policies"][policy]
+    configs = [json.dumps(c, sort_keys=True) for c in profile["configs"]]
+    for group in profile["groups"]:
+        if (group["n"], group["k"]) == (n, k):
+            return [(lo, hi, configs[index]) for lo, hi, index, *_ in group["ranges"]]
+    return []
+
+
+def previous_at(ranges, m):
+    for lo, hi, config in ranges:
+        if lo <= m <= hi:
+            return config
+    return DEFAULT
+
+
+def previous_bounds(ranges, m):
+    """(lo, hi) of the previous range holding row count m."""
+    return next((lo, hi) for lo, hi, _ in ranges if lo <= m <= hi)
+
+
+def nearest_rows(measured_ms, m):
+    """(lo, hi) of the row counts whose log is closest to the measured M that
+    is closest to m (the midpoint range of that M)."""
+    intervals = midpoint_ranges({x: x for x in measured_ms})
+    return next((lo, hi) for lo, hi, _ in intervals if lo <= m <= hi)
+
+
+def previous_marks(previous, policy, n, k):
+    """[(lo, hi, forwarded)] of a previous table's policy at (N, K)."""
+    if previous is None:
+        return []
+    for group in previous["policies"][policy]["groups"]:
+        if (group["n"], group["k"]) == (n, k):
+            return [(lo, hi, not mark) for lo, hi, _, *mark in group["ranges"]]
+    return []
+
+
+def forwarded_at(marks, m):
+    for lo, hi, forwarded in marks:
+        if lo <= m <= hi:
+            return forwarded
+    return False
+
+
+def read_keep(path):
+    """{(n, k): {m, ...}} of a --keep file (JSON Lines with n, k and m)."""
+    keep = defaultdict(set)
+    for number, line in enumerate(read_lines(path), 1):
+        if not line.strip():
+            continue
+        point = json.loads(line)
+        if not isinstance(point, dict) or not {"n", "k", "m"} <= point.keys():
+            raise ValueError(f"keep point {number}: needs n, k and m")
+        keep[point["n"], point["k"]].add(point["m"])
+    return dict(keep)
+
+
+def keep_previous(ranges, earlier, marks, rows, measured_ms):
+    """Make each row count in |rows| run the previous choice in |earlier|.
+
+    A kept previous choice covers its previous range, within the row counts
+    nearest the measured M closest to the row count (|measured_ms|), and keeps
+    the previous table's forward mark (|marks|). A row count without a previous
+    choice returns alone to the built-in schedule. A range that covers the kept
+    rows with another choice or another forward mark is split around them; its
+    other rows keep their forward mark."""
+    for m in sorted(rows):
+        shipped = previous_at(earlier, m)
+        first, last = m, m
+        kept_mark = ()
+        if shipped is not DEFAULT:
+            previous_lo, previous_hi = previous_bounds(earlier, m)
+            nearest_lo, nearest_hi = nearest_rows(measured_ms, m)
+            first = max(previous_lo, nearest_lo)
+            last = min(previous_hi, nearest_hi)
+            kept_mark = () if forwarded_at(marks, m) else (0,)
+        # A range serves the kept rows as shipped only with the shipped choice
+        # and its forward mark.
+        kept = (shipped, kept_mark)
+        split = []
+        for lo, hi, config, *mark in ranges:
+            if hi < first or last < lo or (config, tuple(mark)) == kept:
+                split.append((lo, hi, config, *mark))
+                continue
+            if lo < first:
+                split.append((lo, first - 1, config, *mark))
+            if last < hi:
+                split.append((last + 1, hi, config, *mark))
+        if shipped is not DEFAULT:
+            # Only ranges of the shipped choice and mark still overlap
+            # [first, last]; they keep their bounds, and the kept choice fills
+            # the gaps.
+            start = first
+            gaps = []
+            for lo, hi, config, *mark in sorted(split):
+                if (config, tuple(mark)) != kept or hi < start or last < lo:
+                    continue
+                if start < lo:
+                    gaps.append((start, lo - 1))
+                start = hi + 1
+            if start <= last:
+                gaps.append((start, last))
+            split.extend((lo, hi, shipped, *kept_mark) for lo, hi in gaps)
+        ranges = sorted(split)
+    return ranges
 
 
 def generate(
@@ -207,36 +432,104 @@ def generate(
     m_rule="exact",
     forward_margin=None,
     midpoint_margin=None,
+    previous=None,
+    keep=None,
+    measured_reach=None,
 ):
+    if measured_reach is not None and m_rule != "midpoint":
+        raise ValueError("a measured reach needs the midpoint rule")
     if bands is None and (forward_margin is not None or midpoint_margin is not None):
         raise ValueError(
             "a forward or midpoint margin needs the noise bands and defaults"
         )
+    if bands is None and previous is not None:
+        raise ValueError("a previous table needs the noise bands and defaults")
+    if keep and previous is None:
+        raise ValueError("keep points need a previous table")
+    unused = set(keep or {})
     policies = {}
     for policy in (POLICY, F32_POLICY):
         groups = {}
-        sources = {group[1] for group in measured if group[0] == policy}
-        if len(sources) > 1:
-            raise ValueError(
-                f"{policy}: one format-blind schedule needs timings of one "
-                f"encoding per shape, got {sorted(sources)}"
-            )
-        for group, timings in measured.items():
-            if group[0] != policy:
-                continue
-            chosen = winners(group, timings, defaults, bands)
+        shapes = defaultdict(dict)
+        for (p, encoding, n, k), timings in measured.items():
+            if p == policy:
+                shapes[n, k][encoding] = timings
+        # Every shape needs every encoding: an entry must beat each one's
+        # built-in schedule, so a missing encoding would weaken that test.
+        encodings = set().union(*shapes.values())
+        for (n, k), per_encoding in sorted(shapes.items()):
+            missing = sorted(encodings - per_encoding.keys())
+            if missing:
+                raise ValueError(
+                    f"{policy} {n}x{k}: no measurements for {', '.join(missing)}"
+                )
+        # The largest M measured for any shape: --measured-reach limits only
+        # the shapes measured below it.
+        sweep_top = max(
+            (max(t) for per_encoding in shapes.values() for t in per_encoding.values()),
+            default=0,
+        )
+        for (n, k), per_encoding in shapes.items():
+            group = (policy, "+".join(sorted(per_encoding)), n, k)
+            rows = {frozenset(t) for t in per_encoding.values()}
+            if len(rows) != 1:
+                raise ValueError(f"{policy} {n}x{k}: encodings measured different M")
+            if bands is None:
+                if len(per_encoding) != 1:
+                    raise ValueError("several encodings need the noise bands")
+                ((encoding, timings),) = per_encoding.items()
+                chosen = winners((policy, encoding, n, k), timings)
+            else:
+                earlier = previous_choices(previous, policy, n, k)
+                marks = previous_marks(previous, policy, n, k)
+                points = {
+                    m: Point(policy, n, k, m, per_encoding, defaults)
+                    for m in next(iter(per_encoding.values()))
+                }
+                chosen = {}
+                for m, point in points.items():
+                    choice, _ = point_choice(
+                        point, bands.epsilon(m), previous_at(earlier, m)
+                    )
+                    if choice is not DEFAULT:
+                        chosen[m] = choice
+
+            def forwards(m):
+                """Forwarding test. A choice equal to the previous table's at m
+                keeps the previous forward mark. Another is forwarded when it
+                beat the built-in of any encoding by more than the forward
+                margin: a shape the table does not list would otherwise run
+                every encoding's built-in."""
+                if chosen[m] == previous_at(earlier, m):
+                    return forwarded_at(marks, m)
+                return points[m].beats_defaults(chosen[m], forward_margin, every=False)
+
+            def covers_midpoints(m):
+                """Midpoint test: the alternative between measured M's is every
+                encoding's built-in, so one encoding's wide win is enough."""
+                return points[m].beats_defaults(chosen[m], midpoint_margin, every=False)
+
+            timings = next(iter(per_encoding.values()))
+            reach = M_CAP
+            if measured_reach is not None and max(timings) < sweep_top:
+                factor = 1 + Fraction(str(measured_reach))
+                reach = min(M_CAP, math.floor(max(timings) * factor))
             if m_rule == "midpoint":
                 choices = {m: chosen.get(m, DEFAULT) for m in timings}
                 ranges = []
                 for lo, hi, c in midpoint_ranges(choices):
-                    if lo > M_CAP:
+                    if lo > reach:
                         continue
                     m = next(x for x in chosen if lo <= x <= hi and chosen[x] == c)
-                    hi = min(hi, M_CAP)
-                    if midpoint_margin is not None and not wins_by(
-                        group, timings, defaults, midpoint_margin, m
-                    ):
-                        lo = hi = m
+                    hi = min(hi, reach)
+                    if midpoint_margin is not None and not covers_midpoints(m):
+                        if c == previous_at(earlier, m):
+                            # A kept or re-chosen previous choice keeps its
+                            # previous bounds within its midpoint range.
+                            previous_lo, previous_hi = previous_bounds(earlier, m)
+                            lo, hi = max(lo, previous_lo), min(hi, previous_hi)
+                        else:
+                            lo = hi = m
                     ranges.append((*legal_range(policy, group, c, lo, hi, m), c))
             else:
                 ranges = [(m, m, c) for m, c in sorted(chosen.items())]
@@ -245,15 +538,25 @@ def generate(
                 for lo, hi, c in ranges:
                     # Each range holds exactly one measured M: its own.
                     m = next(x for x in chosen if lo <= x <= hi)
-                    if wins_by(group, timings, defaults, forward_margin, m):
+                    if forwards(m):
                         marked.append((lo, hi, c))
                     else:
                         marked.append((lo, hi, c, 0))
                 ranges = marked
+            if keep and policy == F32_POLICY and (n, k) in keep:
+                ranges = keep_previous(ranges, earlier, marks, keep[n, k], timings)
+                unused.discard((n, k))
+                # A kept choice covers its previous bounds, which may reach
+                # past the measured reach.
+                ranges = [
+                    (lo, min(hi, reach), *rest)
+                    for lo, hi, *rest in ranges
+                    if lo <= reach
+                ]
             # With measured defaults, a shape whose built-in schedule always
             # won is still listed, with no ranges, so it is not forwarded.
             if ranges or bands is not None:
-                groups[group[2:]] = ranges
+                groups[n, k] = ranges
         configs = sorted({r[2] for ranges in groups.values() for r in ranges})
         index = {config: i for i, config in enumerate(configs)}
         policies[policy] = {
@@ -269,6 +572,8 @@ def generate(
                 for (n, k), ranges in sorted(groups.items())
             ],
         }
+    if unused:
+        raise ValueError(f"keep points at unmeasured shapes: {sorted(unused)}")
     table = {
         "schema_version": SCHEMA_VERSION,
         "target": target,
@@ -309,11 +614,30 @@ def main():
         "beat the built-in schedule by more than this, e.g. 0.3",
     )
     parser.add_argument(
+        "--previous",
+        type=Path,
+        help="shipped table whose choices change only where every measured "
+        "encoding allows it (needs --epsilon)",
+    )
+    parser.add_argument(
         "--band-edges",
         nargs="*",
         type=int,
         default=[],
         help="first M of each band after the first, e.g. 16",
+    )
+    parser.add_argument(
+        "--keep",
+        type=Path,
+        help="JSON Lines of FP32 (n, k, m) points that keep the --previous "
+        "table's choice",
+    )
+    parser.add_argument(
+        "--measured-reach",
+        type=Fraction,
+        help="midpoint rule: end the ranges of each shape measured below the "
+        "sweep's largest M at (1 + this) times its largest measured M; larger "
+        "M keep the built-in schedule, e.g. 0.15",
     )
     args = parser.parse_args()
     if args.band_edges and not args.epsilon:
@@ -324,7 +648,14 @@ def main():
         not args.epsilon or args.m_rule != "midpoint"
     ):
         parser.error("--midpoint-margin requires --epsilon and --m-rule midpoint")
+    if args.previous is not None and not args.epsilon:
+        parser.error("--previous requires --epsilon")
+    if args.keep is not None and args.previous is None:
+        parser.error("--keep requires --previous")
+    if args.measured_reach is not None and args.m_rule != "midpoint":
+        parser.error("--measured-reach requires --m-rule midpoint")
     bands = NoiseBands(args.epsilon, args.band_edges) if args.epsilon else None
+    previous = json.loads(args.previous.read_text()) if args.previous else None
     provenance = json.loads(args.provenance.read_text())
     if not isinstance(provenance, dict):
         raise ValueError("provenance must be a JSON object")
@@ -339,6 +670,9 @@ def main():
             args.m_rule,
             args.forward_margin,
             args.midpoint_margin,
+            previous,
+            read_keep(args.keep) if args.keep else None,
+            args.measured_reach,
         )
     )
 
