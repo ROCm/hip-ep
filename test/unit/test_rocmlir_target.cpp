@@ -297,8 +297,21 @@ void testGfx117xTarget() {
     check(!has(rocMlirArtifactTargetFor(&noCU), "+winograd"),
           std::string(arch) + ", HIPDNN_EP_WINOGRAD=0: Winograd off");
   }
-  for (const char *arch : {"gfx1100", "gfx1103", "gfx1150", "gfx1152",
-                           "gfx1153", "gfx11-generic"}) {
+  // gfx1150, gfx1152, gfx1153: the layout on, without Winograd (no
+  // kernels, so HIPDNN_EP_WINOGRAD=1 does not turn it on).
+  for (const char *arch : {"gfx1150", "gfx1152", "gfx1153"}) {
+    setEnv("ROCK_ARCH", arch);
+    setEnv("HIPDNN_EP_WINOGRAD", nullptr);
+    std::string target = rocMlirArtifactTargetFor(&noCU);
+    check(!has(target, "+winograd") && !has(target, "+lp=") &&
+              has(target, "+cl=force:"),
+          std::string(arch) + ", unset: the layout on, Winograd off");
+    setEnv("HIPDNN_EP_WINOGRAD", "1");
+    check(!has(rocMlirArtifactTargetFor(&noCU), "+winograd"),
+          std::string(arch) + ": no Winograd kernels, no Winograd");
+  }
+  for (const char *arch :
+       {"gfx1100", "gfx1101", "gfx1102", "gfx1103", "gfx11-generic"}) {
     setEnv("ROCK_ARCH", arch);
     setEnv("HIPDNN_EP_WINOGRAD", nullptr);
     std::string target = rocMlirArtifactTargetFor(&noCU);

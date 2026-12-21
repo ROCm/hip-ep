@@ -132,7 +132,15 @@ int main() {
                params.winogradDefaultOn && params.layoutDefaultOn,
            std::string(arch) + ": the gfx120x set, Winograd on by default");
   }
-  for (const char *arch : {"gfx1150", "gfx1152", "gfx1153", "gfx1100"}) {
+  // gfx1150, gfx1152 and gfx1153: the layout on by default, Winograd off
+  // (no instances: they spill on the smaller register file).
+  for (const char *arch : {"gfx1150", "gfx1152", "gfx1153"}) {
+    const mlir::hip::ConvLayoutParams &params = findConvLayoutParams(arch);
+    expect(params.key == "gfx115x-layout" && !params.winogradDefaultOn &&
+               params.layoutDefaultOn,
+           std::string(arch) + ": the layout-only set, Winograd off");
+  }
+  for (const char *arch : {"gfx1100", "gfx1101", "gfx1102", "gfx1103"}) {
     const mlir::hip::ConvLayoutParams &params = findConvLayoutParams(arch);
     expect(params.key == "none" && !params.winogradDefaultOn &&
                !params.layoutDefaultOn,

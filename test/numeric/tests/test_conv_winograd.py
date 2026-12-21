@@ -34,8 +34,9 @@ opt-in. With HIPDNN_EP_WINOGRAD set on, or ROCK_ARCH naming gfx1151, gfx1170-gfx
 gfx1200 or gfx1201, a missing Winograd conv is a failure.
 
 The channels-last layout (HIPDNN_EP_ROCMLIR_CHANNELS_LAST, on by default on
-gfx1151, gfx117x, gfx1200 and gfx1201) changes which convs the gate admits and which instance
-runs them.
+gfx1150-gfx1153, gfx117x, gfx1200 and gfx1201; gfx1150, gfx1152 and gfx1153
+have no Winograd kernels) changes which convs the gate admits and which
+instance runs them.
 The cases that test the kernel as such run with the layout off (the fixture
 below sets the switch to 0); the classes at the end turn it on and compare
 with the layout off.

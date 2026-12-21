@@ -348,12 +348,14 @@ void checkGateComposition() {
 }
 
 void checkLookup() {
-  // The product table: gfx1151 under its full name, and the gfx120x family
-  // (gfx1200 and gfx1201, fitted on gfx1201 and validated on both).
-  expect(convLayoutParamsTable().size() == 2 &&
+  // The product table: gfx1151 under its full name, the gfx120x family
+  // (gfx1200 and gfx1201, fitted on gfx1201 and validated on both) and the
+  // layout-only set (gfx1150, gfx1152, gfx1153 by alias).
+  expect(convLayoutParamsTable().size() == 3 &&
              convLayoutParamsTable()[0].key == "gfx1151" &&
-             convLayoutParamsTable()[1].key == "gfx120x",
-         "the table has exactly gfx1151 and gfx120x");
+             convLayoutParamsTable()[1].key == "gfx120x" &&
+             convLayoutParamsTable()[2].key == "gfx115x-layout",
+         "the table has exactly gfx1151, gfx120x and gfx115x-layout");
   expect(findConvLayoutParams("gfx1151").key == "gfx1151", "gfx1151");
   expect(findConvLayoutParams("gfx1151:xnack-").key == "gfx1151",
          "target features are ignored");
@@ -368,9 +370,9 @@ void checkLookup() {
            std::string("'") + arch + "' takes the gfx120x set");
   // Other gfx12 parts are not in the family, nor the other gfx11 parts.
   for (const char *arch :
-       {"gfx1150", "gfx1152", "gfx1153", "gfx1100", "gfx1173", "gfx117x",
-        "gfx1250", "gfx1251", "gfx125x", "gfx12", "gfx11", "gfx115x", "none",
-        "", "x"})
+       {"gfx1100", "gfx1101", "gfx1102", "gfx1103", "gfx1154", "gfx1173",
+        "gfx117x", "gfx1250", "gfx1251", "gfx125x", "gfx12", "gfx11", "gfx115x",
+        "none", "", "x"})
     expect(&findConvLayoutParams(arch) == &convLayoutParamsNone(),
            std::string("no set for '") + arch + "'");
   const ConvLayoutParams &none = convLayoutParamsNone();
@@ -389,6 +391,18 @@ void checkLookup() {
              gfx1151.wLoad && gfx1151.loadBehindWinograd &&
              gfx1151.eightWaveWork == 1500000 && !gfx1151.fit.empty(),
          "the gfx1151 set");
+  // gfx1150, gfx1152 and gfx1153 take the layout-only set by alias: "none"
+  // with the layout on by default.
+  for (const char *arch : {"gfx1150", "gfx1152", "gfx1153", "gfx1152:xnack-"}) {
+    const ConvLayoutParams &params = findConvLayoutParams(arch);
+    expect(params.key == "gfx115x-layout" && params.layoutDefaultOn &&
+               !params.winogradDefaultOn && params.winogradForms == 0 &&
+               !params.wLoad && !params.gateCL && !params.gateCFFit &&
+               params.gateTable.empty() && !params.loadBehindWinograd &&
+               params.eightWaveWork == none.eightWaveWork &&
+               !params.fit.empty(),
+           std::string("'") + arch + "' takes the layout-only set");
+  }
   const ConvLayoutParams &gfx1201 = findConvLayoutParams("gfx1201");
   expect(gfx1201.key == "gfx120x" && gfx1201.winogradDefaultOn &&
              gfx1201.layoutDefaultOn &&

@@ -197,6 +197,22 @@ ClauseList winogradLoadGfx1201() {
           V::ChannelsFirst};
 }
 
+// Not fitted: the layout and Winograd are opt-in, the gate is the
+// channels-first one with and without the layout, and a Winograd conv keeps
+// the general channels-first form (no form was validated on the arch).
+ConvLayoutParams buildNone() {
+  ConvLayoutParams none;
+  none.key = "none";
+  none.fit = "0";
+  none.winogradDefaultOn = false;
+  none.layoutDefaultOn = false;
+  none.winogradForms = 0;
+  none.gateCF = gateChannelsFirst();
+  none.loadBehindWinograd = false;
+  none.eightWaveWork = kEightWaveWorkGfx1151;
+  return none;
+}
+
 std::vector<ConvLayoutParams> buildTable() {
   std::vector<ConvLayoutParams> table;
   ConvLayoutParams gfx1151;
@@ -244,34 +260,36 @@ std::vector<ConvLayoutParams> buildTable() {
   // Not fitted on the family: the gfx1151 value.
   gfx120x.eightWaveWork = kEightWaveWorkGfx1151;
   table.push_back(std::move(gfx120x));
-  return table;
-}
 
-// Not fitted: the layout and Winograd are opt-in, the gate is the
-// channels-first one with and without the layout, and a Winograd conv keeps
-// the general channels-first form (no form was validated on the arch).
-ConvLayoutParams buildNone() {
-  ConvLayoutParams none;
-  none.key = "none";
-  none.fit = "0";
-  none.winogradDefaultOn = false;
-  none.layoutDefaultOn = false;
-  none.winogradForms = 0;
-  none.gateCF = gateChannelsFirst();
-  none.loadBehindWinograd = false;
-  none.eightWaveWork = kEightWaveWorkGfx1151;
-  return none;
+  // The layout without Winograd, for gfx1150, gfx1152 and gfx1153 (by
+  // alias, kSetAliases): the set "none" with the layout on by default.
+  // Validated on gfx1152, layout only: 22 models with the layout forced on
+  // against off, geomean 0.81, none slower by more than 2%. The rules of
+  // the direct convs (KYXC filters, carriers, the per-edge gate) are the
+  // same on every arch, so the layout needs no other value here. Winograd
+  // stays off: these parts have the smaller register file, on which the
+  // Winograd instances spill, so the kernels are not built for them
+  // (winogradKernelSupportsArch) and the Winograd values are never read.
+  ConvLayoutParams layoutOnly = buildNone();
+  layoutOnly.key = "gfx115x-layout";
+  layoutOnly.fit = "20261221";
+  layoutOnly.layoutDefaultOn = true;
+  table.push_back(std::move(layoutOnly));
+  return table;
 }
 
 // Archs that take the set of another key, tried after their full name.
 // gfx117x (gfx1170-gfx1172; not the other gfx11 parts) has the gfx12 WMMA
 // format, so it takes the gfx12 set; validation on gfx1170 is pending.
+// gfx1150, gfx1152 and gfx1153 (not gfx1151) take the layout-only set.
 struct SetAlias {
   llvm::StringLiteral arch;
   llvm::StringLiteral key;
 };
 constexpr SetAlias kSetAliases[] = {
-    {"gfx1170", "gfx120x"}, {"gfx1171", "gfx120x"}, {"gfx1172", "gfx120x"}};
+    {"gfx1170", "gfx120x"},        {"gfx1171", "gfx120x"},
+    {"gfx1172", "gfx120x"},        {"gfx1150", "gfx115x-layout"},
+    {"gfx1152", "gfx115x-layout"}, {"gfx1153", "gfx115x-layout"}};
 
 } // namespace
 

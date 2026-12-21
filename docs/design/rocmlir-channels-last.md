@@ -22,7 +22,7 @@ only variable it has.
 
 | Value | Meaning |
 |---|---|
-| unset | on (as `1`) on an arch whose parameter set has `layoutDefaultOn` (gfx1151, gfx1170-gfx1172, gfx1200, gfx1201); off on every other arch |
+| unset | on (as `1`) on an arch whose parameter set has `layoutDefaultOn` (gfx1150-gfx1153, gfx1170-gfx1172, gfx1200, gfx1201; on gfx1150, gfx1152 and gfx1153 without Winograd); off on every other arch |
 | `0`, `off` | off: the module is the one built without the feature |
 | `1`, `on` | on: every tensor the rules below qualify is stored channels-last; a kernel without a tuned row is searched at session creation like any other kernel |
 | `auto`, `auto:<n>` | on with the row gate, per edge: a tensor is stored channels-last only when its producer and readers then have tuned problem-cache rows |
@@ -204,7 +204,7 @@ the same bytes as before and adds no copy.
   the set `none` when no key matches (layout and Winograd opt-in, no
   Winograd form, the channels-first gate); a family key is added only after a
   second arch of the family is validated with the first one's values. Two
-  sets exist today, both with the layout and Winograd on by default:
+  fitted sets exist today, both with the layout and Winograd on by default:
   `gfx1151` (every Winograd form; Winograd refused from 511 channels and
   for large filters, and channels-last up to half a work group of tiles; the
   channels-last load up to 48 channels or up to 52x52 with a small filter,
@@ -215,8 +215,13 @@ the same bytes as before and adds no copy.
   576x672 with 64 channels and more; the channels-last load up to 48
   channels or up to 28x28, behind a rocMLIR conv only). gfx117x
   (gfx1170-gfx1172), which has the gfx12 WMMA format, takes `gfx120x` by
-  alias (validation on gfx1170 pending). The other gfx12 parts (gfx125x) are
-  not in the family and take `none`. The
+  alias (validation on gfx1170 pending). gfx1150, gfx1152 and gfx1153 take
+  `gfx115x-layout` by alias: `none` with the layout on by default and
+  Winograd off (validated on gfx1152, layout only: 22 models, geomean 0.81
+  against the layout off, none slower by more than 2%). They have the
+  smaller register file, on which the Winograd instances spill, so they have
+  no Winograd kernels and `HIPDNN_EP_WINOGRAD=1` does not turn it on. The
+  other gfx12 parts (gfx125x) are not in the family and take `none`. The
   passes take the set by name (`layout-params=<key>`). `WinogradGateUnit`
   checks the lists, the lookup and the evaluator.
 - **View reads** (`hip-winograd-conv`, see [winograd-conv.md](winograd-conv.md)):
