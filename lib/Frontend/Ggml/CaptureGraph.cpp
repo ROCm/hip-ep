@@ -234,7 +234,9 @@ CapturedGraph observeSplit(const std::vector<const Tensor *> &nodes,
 
     for (int slot = 0; slot < kMaxSources; ++slot) {
       const Tensor *sourceTensor = tensor->src[slot];
-      if (sourceTensor == nullptr) {
+      // GGML points a copy that makes its own destination (ggml_cast) at
+      // itself: no operand.
+      if (sourceTensor == nullptr || sourceTensor == tensor) {
         continue;
       }
       node.operands.push_back({slot, graph.ids.at(sourceTensor)});

@@ -4,11 +4,14 @@
 ##
 
 add_library(HipDialectIR STATIC
+  AttentionDesc.cpp
+  AttentionRegionDesc.cpp
   HipAddCanonicalize.cpp
   HipCastCanonicalize.cpp
   HipCausalConvCanonicalize.cpp
   HipGatherCanonicalize.cpp
   HipConstantData.cpp
+  HipQdqIo.cpp
   HipDialect.cpp
   HipDpsOpInterface.cpp
   HipMulCanonicalize.cpp
@@ -17,12 +20,14 @@ add_library(HipDialectIR STATIC
   HipPReluCanonicalize.cpp
   HipOpStateInterface.cpp
   HipPadCanonicalize.cpp
+  HipPackedMatmul.cpp
   HipPoolCanonicalize.cpp
   RuntimeAccessOpInterface.cpp
   HipReadbackCanonicalize.cpp
   HipReduceCanonicalize.cpp
   HipReifyResultShapesImpl.cpp
   HipResizeCanonicalize.cpp
+  HipRopeCanonicalize.cpp
   HipShapeUtils.cpp
   HipShapeUtilsGather.cpp
   HipGatherElementsCanonicalize.cpp
@@ -33,6 +38,7 @@ add_library(HipDialectIR STATIC
   HipTileExpandCanonicalize.cpp
   HipTransposeCanonicalize.cpp
   HipTransposeUnitDimCanonicalize.cpp
+  HipTransposeReshapeCanonicalize.cpp
   HipTransposeUtils.cpp
 )
 

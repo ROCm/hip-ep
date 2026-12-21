@@ -76,7 +76,7 @@ static std::vector<int> array(const std::string& s) {
   if(v.empty() || s.back()==',')throw std::invalid_argument("empty array item");return v;
 }
 static float floating(const std::string& s) { size_t n;float x=std::stof(s,&n);if(n!=s.size())throw std::invalid_argument("invalid float");return x; }
-static const std::vector<std::string> errors={"none","cum_start","cum_end","cum_order","negative_past","decode_length","post_overflow","table_small","bad_page","workspace","workspace_alignment","alias","pool_alias","softcap","negative_scale","nan_scale","inf_scale","nan_softcap","d256_window","geometry","write_conflict","size_overflow","tensor_alignment","output_alignment","pool_alignment","mrope_layout","mrope_sections","mrope_dim","mrope_scale","mrope_null"};
+static const std::vector<std::string> errors={"none","cum_start","cum_end","cum_order","negative_past","decode_length","post_overflow","table_small","bad_page","workspace","workspace_alignment","alias","pool_alias","softcap","negative_scale","nan_scale","inf_scale","nan_softcap","geometry","write_conflict","size_overflow","tensor_alignment","output_alignment","pool_alignment","mrope_layout","mrope_sections","mrope_dim","mrope_scale","mrope_null"};
 static Case parse_single(int argc,char** argv,bool& single,int& coverage,bool& list_cases) {
   Case c;coverage=3;
   if(const char* e=std::getenv("HIPDNN_UT_COVERAGE"))coverage=int(input::integer(e,"coverage",1,3));
@@ -136,8 +136,6 @@ static void validate_case(const Case& c) {
      c.sections[0]<0 || c.sections[1]<0 || c.sections[2]<0 || c.sections[0]+c.sections[1]+c.sections[2]!=c.rotary_dim/2 ||
      c.mrope_layout<0 || c.mrope_layout>1 || !std::isfinite(c.mrope_scale))throw std::invalid_argument("invalid MRoPE attributes");
   if(c.positions!="distinct"&&c.positions!="same"&&c.positions!="out-of-cache")throw std::invalid_argument("unknown position mode");
-  if (!kDecode && c.D==256 && c.window>0)
-    throw std::invalid_argument("prefill base D256+window unsupported; use ERROR=d256_window");
   const int hpg=c.H/c.G;
   const bool decode_geometry=hpg==1||hpg==2||hpg==3||hpg==4||hpg==5||hpg==6||hpg==8||hpg==16||(hpg==9&&c.D==128);
   if ((kDecode||c.error=="decode_length")&&!decode_geometry)
@@ -157,7 +155,6 @@ static void validate_case(const Case& c) {
   if(pages>c.P)throw std::invalid_argument("base physical pool insufficient");
   if(c.map!="ordered"&&c.map!="permuted"&&c.map!="shared")throw std::invalid_argument("unknown page map");
   if(std::find(errors.begin(),errors.end(),c.error)==errors.end())throw std::invalid_argument("unknown error case");
-  if(kDecode&&c.error=="d256_window")throw std::invalid_argument("ERROR=d256_window is prefill-only; decode D256+window is legal");
   const std::set<std::string> needs_tokens={"cum_start","cum_end","cum_order","negative_past","decode_length","post_overflow","table_small","bad_page","write_conflict","workspace","workspace_alignment","alias","pool_alias","tensor_alignment","mrope_null","output_alignment","pool_alignment"};
   if(!tokens&&needs_tokens.count(c.error))throw std::invalid_argument("ERROR="+c.error+" requires T>0; all-empty entry is a no-op");
   if(c.error=="write_conflict"&&active<2)throw std::invalid_argument("ERROR=write_conflict requires at least two active requests (q>0)");
@@ -180,7 +177,6 @@ static std::vector<Case> build_cases(int coverage) {
   // Every tier retains both layouts, full/partial rotation, three position
   // patterns, physical maps, head dimensions, inactive/ragged requests.
   for(int d:{64,96,128,256})for(int layout:{0,1})for(int full:{0,1})for(int window:{-1,0,1,20,153}){
-    if(!kDecode&&d==256&&window>0)continue;
     Case c;c.D=d;c.H=6;c.G=1;c.mrope_layout=layout;c.window=window;c.past={34,51,68};c.seed=0x11250000u;c.rotary_dim=full?d:32;
     const int n=c.rotary_dim/2;c.sections={n/3,n/3,n-2*(n/3)};
     c.positions=full?"distinct":"out-of-cache";c.mrope_scale=full?1:0.5f;
@@ -204,7 +200,7 @@ static std::vector<Case> build_cases(int coverage) {
     Case c;c.H=24;c.G=4;c.D=256;c.S=page;c.past={tier*257,0,tier*513};
     c.q=kDecode?std::vector<int>{1,0,1}:std::vector<int>{tier*33,0,tier*65};compact(c);out.push_back(c);
   }
-  for(const auto& error:errors){if(error=="none"||(kDecode&&error=="d256_window"))continue;
+  for(const auto& error:errors){if(error=="none")continue;
     Case c;c.D=64;c.H=4;c.G=1;c.error=error;compact(c);out.push_back(c);}
   return out;
 }
@@ -366,7 +362,6 @@ static Host prepare(const Case& c) {
   else if(e=="nan_scale"){d.scale=NAN;h.host_status=HIP_PAGED_ATTENTION_INVALID_ARGUMENT;}
   else if(e=="inf_scale"){d.scale=INFINITY;h.host_status=HIP_PAGED_ATTENTION_INVALID_ARGUMENT;}
   else if(e=="nan_softcap"){d.softcap=NAN;h.host_status=HIP_PAGED_ATTENTION_INVALID_ARGUMENT;}
-  else if(e=="d256_window"){d.head_dim=256;d.local_window_size=1;h.host_status=HIP_PAGED_ATTENTION_UNSUPPORTED;}
   else if(e=="geometry"){d.num_heads=0;h.host_status=HIP_PAGED_ATTENTION_INVALID_ARGUMENT;}
   else if(e=="size_overflow"){d.num_heads=d.kv_num_heads=d.num_pages=d.page_size=INT32_MAX;h.host_status=HIP_PAGED_ATTENTION_INVALID_ARGUMENT;}
   else if(e=="tensor_alignment")h.host_status=HIP_PAGED_ATTENTION_INVALID_ARGUMENT;

@@ -126,6 +126,40 @@ class TestDiv:
         actual, expected = model_runner.run_sample(model, [a, b])
         compare_outputs(actual, expected, atol=0)
 
+    @pytest.mark.parametrize("dtype", [np.float16, np.float32])
+    @pytest.mark.parametrize(
+        "lhs_shape,rhs_shape",
+        [
+            ([1, 4, 8, 64], [1, 4, 1, 64]),
+            ([4, 8], [4, 1]),
+            ([2, 3, 8], [8]),
+            ([4, 1], [1, 8]),
+        ],
+    )
+    def test_div_broadcast(self, model_runner, dtype, lhs_shape, rhs_shape):
+        """Broadcasting float Div, including 0 / eps and x / eps.
+
+        A divisor of 1.19e-7 has no finite f16 reciprocal, so decomposing the
+        Div into Mul(x, Reciprocal(y)) would return NaN for 0 / eps and inf
+        for x / eps (the linear-attention normalizer pattern).
+        """
+        out_shape = list(np.broadcast_shapes(tuple(lhs_shape), tuple(rhs_shape)))
+        tp = np_to_onnx_type(dtype)
+        A = helper.make_tensor_value_info("A", tp, lhs_shape)
+        B = helper.make_tensor_value_info("B", tp, rhs_shape)
+        Y = helper.make_tensor_value_info("Y", tp, out_shape)
+        node = helper.make_node("Div", ["A", "B"], ["Y"])
+        model = make_model_from_nodes([node], [A, B], [Y])
+
+        rng = np.random.default_rng(211)
+        a = rng.uniform(0.0, 1e-3, lhs_shape).astype(dtype)
+        a[rng.random(lhs_shape) < 0.25] = 0
+        b = _safe_divisor(rng, dtype, rhs_shape)
+        b[rng.random(rhs_shape) < 0.5] = dtype(1.1920928955078125e-07)
+        actual, expected = model_runner.run_sample(model, [a, b])
+        atol = 1e-3 if dtype == np.float16 else 1e-5
+        compare_outputs(actual, expected, atol=atol, rtol=1e-3)
+
 
 # ---------------------------------------------------------------------------
 # Equal : y = (a == b), bool output

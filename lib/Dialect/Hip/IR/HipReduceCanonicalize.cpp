@@ -40,6 +40,7 @@
 //===----------------------------------------------------------------------===//
 
 #include "hip/Dialect/Hip/IR/HipDialect.h"
+#include "hip/Dialect/Hip/IR/HipQdqIo.h"
 
 #include "mlir/Dialect/Tensor/IR/Tensor.h"
 #include "mlir/IR/PatternMatch.h"
@@ -72,6 +73,10 @@ std::optional<SingleElementReduction> matchSingleElementReduction(OpTy op) {
   // `noop_with_empty_axes`; neither form is handled here.
   if (!dataType || op->getNumResults() != 1 || !reducedAxes ||
       reducedAxes.empty())
+    return std::nullopt;
+  // With quantized I/O the result is requantized: it is not the input even
+  // when each slice holds one element.
+  if (getQdqIo(op.getOperation()))
     return std::nullopt;
   auto resultType = cast<RankedTensorType>(op->getResult(0).getType());
   if (resultType.getElementType() != dataType.getElementType())
