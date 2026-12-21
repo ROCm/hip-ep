@@ -5797,6 +5797,20 @@ LogicalResult MlaAttentionOp::verify() {
       (!scalesOk(getKBScales(), nope) || !scalesOk(getVBScales(), dv)))
     return emitOpError("k_b_scales/v_b_scales must hold num_heads * dim * "
                        "(kv_lora_rank / block_size) elements");
+  if (!quantized && (getKBZeroPoints() || getVBZeroPoints()))
+    return emitOpError("zero points need block_size > 0");
+  auto zeroPointsOk = [&](Value z, int64_t n) {
+    if (!z)
+      return true;
+    auto t = cast<ShapedType>(z.getType());
+    return t.hasStaticShape() && t.getElementType().isInteger(8) &&
+           t.getNumElements() == heads * n * ((lat / block + 1) / 2);
+  };
+  if (quantized && (!zeroPointsOk(getKBZeroPoints(), nope) ||
+                    !zeroPointsOk(getVBZeroPoints(), dv)))
+    return emitOpError("k_b_zero_points/v_b_zero_points must be packed uint8 "
+                       "holding num_heads * dim * ceil((kv_lora_rank / "
+                       "block_size) / 2) elements");
   return success();
 }
 
