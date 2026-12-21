@@ -148,6 +148,12 @@ struct VerifyNoConstantCarriersPass
                    "at BeforeBufferization");
       found = true;
     });
+    // Bufferization would size the o_init by an index nothing computes.
+    getOperation().walk([&](mlir::hip::IfResultDimOp op) {
+      op.emitError("hip.if_result_dim survived past "
+                   "hip-resolve-if-result-dims");
+      found = true;
+    });
     if (found)
       signalPassFailure();
   }

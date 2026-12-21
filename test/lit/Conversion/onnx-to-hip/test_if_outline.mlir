@@ -162,8 +162,8 @@ module {
 // -----
 
 // A small outer constant (the LayerNorm Pow exponent in merged decoders) is
-// copied into each branch rather than captured, so converters that need a
-// constant operand still see one. The large one stays a capture.
+// copied into the branch that reads it rather than captured, so converters
+// that need a constant operand still see one. The large one stays a capture.
 module {
   func.func @main_graph_sink(%cond: tensor<i1>, %x: tensor<4xf32>) -> tensor<4xf32> {
     %two = "onnx.Constant"() {value = dense<2.0> : tensor<f32>} : () -> tensor<f32>
@@ -188,4 +188,43 @@ module {
   // CHECK-SAME: (%{{[^,]*}}, %[[X:[^:]*]]: tensor<4xf32>, %{{[^:]*}}: tensor<128xf32>)
   // CHECK: %[[TWO:.*]] = "onnx.Constant"() {value = dense<2.000000e+00> : tensor<f32>}
   // CHECK: "onnx.Pow"(%[[X]], %[[TWO]])
+  // Only the then branch reads the exponent, so the else branch has no copy.
+  // CHECK-LABEL: func.func private @main_graph_sink_if_else_n1
+  // CHECK-NOT: dense<2.000000e+00>
+  // CHECK: return
+}
+
+// -----
+
+// The sinking threshold is 64 elements: the 64-element constant is copied
+// into the branch, the 65-element one stays a capture.
+module {
+  func.func @main_graph_threshold(%cond: tensor<i1>, %x: tensor<f32>) -> tensor<f32> {
+    %a = "onnx.Constant"() {value = dense<1.0> : tensor<64xf32>} : () -> tensor<64xf32>
+    %b = "onnx.Constant"() {value = dense<2.0> : tensor<65xf32>} : () -> tensor<65xf32>
+    %res = "onnx.If"(%cond) ({
+    ^bb0():
+      %sa = "onnx.ReduceSum"(%a) {keepdims = 0 : si64} : (tensor<64xf32>) -> tensor<f32>
+      %sb = "onnx.ReduceSum"(%b) {keepdims = 0 : si64} : (tensor<65xf32>) -> tensor<f32>
+      %s = "onnx.Add"(%sa, %sb) : (tensor<f32>, tensor<f32>) -> tensor<f32>
+      "onnx.Yield"(%s) : (tensor<f32>) -> ()
+    }, {
+    ^bb0():
+      "onnx.Yield"(%x) : (tensor<f32>) -> ()
+    }) : (tensor<i1>) -> tensor<f32>
+    return %res : tensor<f32>
+  }
+
+  // CHECK-LABEL: func.func @main_graph_threshold
+  // CHECK: hip.if(%{{[^)]*}}, %{{[^)]*}})
+  // CHECK-SAME: captures(%{{[^:]*}} : tensor<65xf32>, tensor<f32>)
+  // CHECK-LABEL: func.func private @main_graph_threshold_if_then_n0
+  // CHECK-SAME: (%{{[^,]*}}, %[[B:[^:]*]]: tensor<65xf32>, %{{[^:]*}}: tensor<f32>)
+  // CHECK: %[[A:.*]] = "onnx.Constant"() {value = dense<1.000000e+00> : tensor<64xf32>}
+  // CHECK-NOT: tensor<65xf32>} : () -> tensor<65xf32>
+  // CHECK: "onnx.ReduceSum"(%[[A]])
+  // CHECK: "onnx.ReduceSum"(%[[B]])
+  // CHECK-LABEL: func.func private @main_graph_threshold_if_else_n1
+  // CHECK-NOT: "onnx.Constant"
+  // CHECK: return
 }

@@ -697,6 +697,59 @@ module {
 
 // -----
 
+// A broadcasting add: tensor<1x3xi64> [n, 8, 64] + tensor<3xi64> [1, 0, 0],
+// flattened into the Reshape target. Element 0 pairs with element 0 of the
+// rank-1 operand under right-aligned broadcasting.
+module {
+  func.func @broadcast_add(%ctx: !hip.context, %c: i1, %x: tensor<?x?xf32>)
+      -> tensor<?x8x64xf32> {
+    %d0 = hip.if_result_dim(%c) captures(%x : tensor<?x?xf32>)
+        then @bcast_then else @bcast_else {result_index = 0 : i32, dim = 0 : i64}
+    %init = tensor.empty(%d0) : tensor<?x8x64xf32>
+    %r = hip.if(%ctx, %c) outs(%init : tensor<?x8x64xf32>)
+        captures(%x : tensor<?x?xf32>) -> (tensor<?x8x64xf32>)
+        then @bcast_then else @bcast_else {num_outputs = 1 : i32}
+    return %r : tensor<?x8x64xf32>
+  }
+
+  func.func private @bcast_then(%ctx: !hip.context, %x: tensor<?x?xf32>)
+      -> tensor<?x8x64xf32> {
+    %c0 = arith.constant 0 : index
+    %n = tensor.dim %x, %c0 : tensor<?x?xf32>
+    %n64 = arith.index_cast %n : index to i64
+    %c8 = arith.constant 8 : i64
+    %c64 = arith.constant 64 : i64
+    %shape = tensor.from_elements %n64, %c8, %c64 : tensor<1x3xi64>
+    %delta = arith.constant dense<[1, 0, 0]> : tensor<3xi64>
+    %sum_init = tensor.empty() : tensor<1x3xi64>
+    %sum = hip.add(%ctx) ins(%shape, %delta : tensor<1x3xi64>, tensor<3xi64>)
+        outs(%sum_init : tensor<1x3xi64>) -> tensor<1x3xi64>
+    %flat = tensor.collapse_shape %sum [[0, 1]]
+        : tensor<1x3xi64> into tensor<3xi64>
+    %y = tensor.reshape %x(%flat)
+        : (tensor<?x?xf32>, tensor<3xi64>) -> tensor<?x8x64xf32>
+    return %y : tensor<?x8x64xf32>
+  }
+
+  func.func private @bcast_else(%ctx: !hip.context, %x: tensor<?x?xf32>)
+      -> tensor<?x8x64xf32> {
+    %shape = arith.constant dense<[4, 8, 64]> : tensor<3xi64>
+    %y = tensor.reshape %x(%shape)
+        : (tensor<?x?xf32>, tensor<3xi64>) -> tensor<?x8x64xf32>
+    return %y : tensor<?x8x64xf32>
+  }
+}
+
+// CHECK-LABEL: func.func @broadcast_add(
+// CHECK-SAME: %{{.*}}: !hip.context, %[[COND:.*]]: i1, %[[X:.*]]: tensor<?x?xf32>)
+// CHECK: %[[N:.*]] = tensor.dim %[[X]], %{{.*}} : tensor<?x?xf32>
+// CHECK: %[[THEN:.*]] = arith.addi %{{.*}}, %{{.*}} : index
+// CHECK: %[[SIZE:.*]] = arith.select %[[COND]], %[[THEN]], %{{.*}} : index
+// CHECK: tensor.empty(%[[SIZE]]) : tensor<?x8x64xf32>
+// CHECK-NOT: hip.if_result_dim
+
+// -----
+
 // The Reshape target is computed before the If by a hip op on the caller's
 // dims and captured as an i32 shape tensor: the caller's arithmetic is
 // followed through the capture.

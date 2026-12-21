@@ -581,7 +581,8 @@ def Hip_IfOp : Hip_Op<"if",
   let hasVerifier = 1;
 }
 
-def Hip_IfResultDimOp : Hip_Op<"if_result_dim", [Pure]> {
+def Hip_IfResultDimOp : Hip_Op<"if_result_dim",
+    [Pure, DeclareOpInterfaceMethods<SymbolUserOpInterface>]> {
   let summary = "Run-time size of one dynamic dimension of a hip.if output";
   let description = [{
     Size of dimension `$dim` of output `$result_index` of the hip.if whose
@@ -593,7 +594,11 @@ def Hip_IfResultDimOp : Hip_Op<"if_result_dim", [Pure]> {
     there, so the size is not yet known. `hip-resolve-if-result-dims` replaces
     the op after conversion: it rebuilds each branch's size from its captures
     on the host and selects between them on `$cond`. The op must not survive
-    to bufferization.
+    to bufferization; the pipeline checks that before bufferizing.
+
+    `$then_func` and `$else_func` must name func.func ops, each with more
+    than `$result_index` results, and `$dim` must be a dimension of that
+    result when it is a ranked tensor.
 
     Example:
     ```mlir
@@ -621,6 +626,7 @@ def Hip_IfResultDimOp : Hip_Op<"if_result_dim", [Pure]> {
     `then` $then_func `else` $else_func
     attr-dict
   }];
+  let hasVerifier = 1;
 }
 
 def Hip_FreeOp : Hip_Op<"free",

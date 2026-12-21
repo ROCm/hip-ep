@@ -659,6 +659,40 @@ LogicalResult IfOp::verifySymbolUses(SymbolTableCollection &symbolTable) {
   return success();
 }
 
+LogicalResult IfResultDimOp::verify() {
+  if (getResultIndexAttr().getInt() < 0)
+    return emitOpError("result_index must be non-negative, got ")
+           << getResultIndexAttr().getInt();
+  if (getDimAttr().getInt() < 0)
+    return emitOpError("dim must be non-negative, got ")
+           << getDimAttr().getInt();
+  return success();
+}
+
+LogicalResult
+IfResultDimOp::verifySymbolUses(SymbolTableCollection &symbolTable) {
+  for (auto [role, sym] : {std::make_pair("then_func", getThenFuncAttr()),
+                           std::make_pair("else_func", getElseFuncAttr())}) {
+    auto fn = symbolTable.lookupNearestSymbolFrom<func::FuncOp>(*this, sym);
+    if (!fn)
+      return emitOpError() << role << " '" << sym.getValue()
+                           << "' does not reference a func.func";
+    ArrayRef<Type> results = fn.getFunctionType().getResults();
+    int64_t idx = getResultIndexAttr().getInt();
+    if (idx < 0 || idx >= static_cast<int64_t>(results.size()))
+      return emitOpError("result_index ")
+             << idx << " is out of range: " << sym.getValue() << " returns "
+             << results.size() << " values";
+    int64_t dim = getDimAttr().getInt();
+    if (auto ty = dyn_cast<RankedTensorType>(results[idx]))
+      if (dim < 0 || dim >= ty.getRank())
+        return emitOpError("dim ")
+               << dim << " is out of range for result " << idx << " of "
+               << sym.getValue() << " (" << ty << ")";
+  }
+  return success();
+}
+
 LogicalResult
 IfOp::inferReturnTypes(MLIRContext *context, std::optional<Location> location,
                        ValueRange operands, DictionaryAttr attributes,
