@@ -8760,8 +8760,10 @@ def Hip_SsmScanOp : Hip_DpsOp_AutoReify<"ssm_scan", [AttrSizedOperandSegments]> 
     output its dot with C. `outputs[0]` `[1, 1, 1, B*T*H*D + B*H*D*S]` packs
     the outputs `[B, T, H, D]` and then the final states `[B, H, D, S]`, as
     GGML's result does with one snapshot; with `outputs[1]` (F32, B*H*D*S
-    values: a cache of B rows) the final states go there instead, which may
-    be `states`' buffer (each lane reads its channels before it writes them).
+    values: a cache of B rows) the final states go there instead. That may be
+    `states`' buffer only when every sequence continues its own row
+    (`ids[b] == b`): a row is read before its own sequence writes it, but
+    another sequence's write may come first.
     `skip` (optional F32, one value a head; Mamba-2's D) adds skip[h] * x to
     each output; `dt_bias` (optional F32, one value a head) is added to dt
     before its softplus. `x`, `b` and `c` may be strided along their sequences and

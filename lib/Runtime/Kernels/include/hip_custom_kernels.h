@@ -5785,8 +5785,9 @@ HIP_KERNEL_API int hip_kquant_mmq_f32(void *stream, const float *activation,
 //     B's, then C's - dense, or Mamba-2's xBC columns of one packed row), the
 //     heads (groups) and their values dense within a token
 //   output [B, T, H, D] of outputs, then the final states [B, H, D, S]
-//     (in `final_states` when it is not null - which may be `states`, a cache
-//     of one row read and written in place)
+//     (in `final_states` when it is not null - which may be `states` only
+//     when ids[b] == b for every b, as for a cache of one row read and
+//     written in place)
 // `skip` (one value a head, or null) adds skip[h] * x to each output
 // (Mamba-2's D); `dt_bias` (one value a head, or null) is added to dt before
 // its softplus. H a multiple of G, S at most 8 times the wave size. An id out
