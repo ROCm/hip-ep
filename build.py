@@ -283,10 +283,9 @@ def generate_build_tree(args, build_dir, prefix_paths, hip_arch, mock):
         f"-DCMAKE_INSTALL_PREFIX={args.install_dir}",
         "-DCMAKE_EXPORT_COMPILE_COMMANDS=ON",
     ]
-    if args.pytorch:
-        cmd.append("-DHIPDNN_EP_BUILD_PYTORCH=ON")
-    # Linux has only the PyTorch wheel, which needs the real runtime.
-    if not mock and not args.skip_wheel and (IS_WINDOWS or args.pytorch):
+    # The wheels need the real runtime. Linux has only the PyTorch wheel, which
+    # python/CMakeLists.txt skips when the PyTorch frontend is not built.
+    if not mock and not args.skip_wheel:
         cmd.append("-DBUILD_PYTHON_WHEEL=ON")
     if prefix_paths:
         # CMAKE_PREFIX_PATH always uses ';' as the list separator.
@@ -481,14 +480,8 @@ def parse_arguments():
     p.add_argument(
         "--skip_wheel",
         action="store_true",
-        help="do not build the Python wheels (built by default on real Windows "
-        "builds and on real Linux builds with --pytorch)",
-    )
-    p.add_argument(
-        "--pytorch",
-        action="store_true",
-        help="build the PyTorch frontend (HIPDNN_EP_BUILD_PYTORCH) and, on real "
-        "builds, the pytorch-ep-hip wheel",
+        help="do not build the Python wheels (built by default on real builds; "
+        "on Linux only the PyTorch wheel, with HIPDNN_EP_BUILD_PYTORCH=ON)",
     )
     p.add_argument(
         "--skip_tests",

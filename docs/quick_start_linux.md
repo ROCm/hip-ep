@@ -72,7 +72,7 @@ python3 build.py
 ```
 
 Set `HIPDNN_EP_BUILD_PYTORCH=ON` to configure the native Torch dialect targets,
-e.g. `python3 build.py --pytorch`. On a real (non-mock) build this also builds
+e.g. `python3 build.py --cmake_extra_defines HIPDNN_EP_BUILD_PYTORCH=ON`. On a real (non-mock) build this also builds
 the `pytorch-ep-hip` wheel for `torch.compile(backend="hipep")` and
 `torch.export` programs (`hip-torch-runner`); see
 [pytorch_compile_backend.md](pytorch_compile_backend.md). Set
