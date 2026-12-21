@@ -30,6 +30,47 @@ func.def public pure inline @hip_native_row_has_large_grid(%n: index) -> (i1) {
   func.return %large_grid : i1
 }
 
+// Row tiles for the grouped-scale and sign-column codebook traversals
+// (hip_decoder_traversal 1 and 2). A target enables them where it measured
+// them faster than one row per workgroup; elsewhere those decoders keep
+// packed_matmul_rows_f32_f16 for every row.
+template.decl @hip.packed.f32.group_row_tiles() -> (i1)
+template.def<@hip.packed.f32.group_row_tiles> priority(1) @hip_default_group_row_tiles() -> (i1) {
+  %no = scalar.constant false : i1
+  template.return %no : i1
+}
+
+// How many waves of a grouped-scale or sign-column row tile share one output
+// column, each walking 1/split of the row (1, 2 or 4). The default keeps one
+// wave per column.
+template.decl @hip.packed.f32.group_tile_split(%n: index, %k: index, %blocks: index) -> (index)
+template.def<@hip.packed.f32.group_tile_split> priority(1) @hip_default_group_tile_split(%n: index, %k: index, %blocks: index) -> (index) {
+  %one = index.constant 1 : index
+  template.return %one : index
+}
+
+// Fewest output columns for which the grouped-scale and sign-column row tiles
+// replace the row kernel: at N = 1 and 48 the tiles took 1.2-2.7x the row
+// kernel's time on gfx1151 (one wave holds every row of a column, so a narrow
+// projection launches few workgroups), from N = 256 0.36-0.93 (40 corpus
+// shapes, M = 2-8).
+template.decl @hip.packed.f32.group_tile_min_columns() -> (index)
+template.def<@hip.packed.f32.group_tile_min_columns> priority(1) @hip_default_group_tile_min_columns() -> (index) {
+  %columns = index.constant 256 : index
+  template.return %columns : index
+}
+
+// Longest row, in packed blocks, for which a sign-column decoder keeps the
+// eight-row group tile. On gfx1151 it beat the row kernel at M = 5-7 up to 64
+// blocks (0.56-0.99, closest to 1 at 64 blocks and M = 7) and took 1.32x the
+// row kernel's time at 80 blocks and M = 8; grouped-scale decoders were faster
+// at every length measured (0.46-0.85, up to 80 blocks).
+template.decl @hip.packed.f32.sign_tile8_max_blocks() -> (index)
+template.def<@hip.packed.f32.sign_tile8_max_blocks> priority(1) @hip_default_sign_tile8_max_blocks() -> (index) {
+  %blocks = index.constant 64 : index
+  template.return %blocks : index
+}
+
 // Each native row tile reuses a decoded block for two, four or eight rows.
 // On a narrow projection a single partially filled tile exposes few groups.
 // Schedule those rows independently when the column grid has at most four
