@@ -10,9 +10,11 @@ namespace hip {
 namespace {
 
 // hip.mla_attention(%ctx) ins(%q, %cache, %k_b, %v_b) [k_b_scales(..)]
-//     [v_b_scales(..)] [kv_seqlen(..)] outs(%out) {attrs...}
+//     [v_b_scales(..)] [k_b_zero_points(..)] [v_b_zero_points(..)]
+//     [kv_seqlen(..)] outs(%out) {attrs...}
 // -> wrap_mla_attention(state, slot, q, cache, k_b, v_b, k_b_scales,
-//                       v_b_scales, kv_seqlen, out, num_heads, kv_lora_rank,
+//                       v_b_scales, k_b_zero_points, v_b_zero_points,
+//                       kv_seqlen, out, num_heads, kv_lora_rank,
 //                       qk_nope_dim, qk_rope_dim, v_dim, scale, block_size,
 //                       batch, seq_len_q, cache_seq, shape_mismatch)
 //
@@ -62,6 +64,8 @@ struct MlaAttentionOpLowering : public ConvertOpToLLVMPattern<MlaAttentionOp> {
         ptrOrNull(adaptor.getVB()),
         ptrOrNull(adaptor.getKBScales()),
         ptrOrNull(adaptor.getVBScales()),
+        ptrOrNull(adaptor.getKBZeroPoints()),
+        ptrOrNull(adaptor.getVBZeroPoints()),
         ptrOrNull(adaptor.getKvSeqlen()),
         ptrOrNull(adaptor.getOutput()),
         i64Const(op.getNumHeads()),
@@ -93,7 +97,7 @@ struct MlaAttentionOpLowering : public ConvertOpToLLVMPattern<MlaAttentionOp> {
     args.push_back(check.result());
 
     SmallVector<Type> paramTypes = {ptrType, i32Type};
-    paramTypes.append(8, ptrType);
+    paramTypes.append(10, ptrType);
     paramTypes.append(5, i64Type);
     paramTypes.push_back(f32Type);
     paramTypes.append(5, i64Type);

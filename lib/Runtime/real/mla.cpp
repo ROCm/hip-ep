@@ -91,7 +91,9 @@ struct MlaState : OpStateT<MlaState> {
   // device pointers alone.
   const void *k_src = nullptr, *v_src = nullptr;
   const void *ks_src = nullptr, *vs_src = nullptr;
+  const void *kz_src = nullptr, *vz_src = nullptr;
   void *k_deq = nullptr, *v_deq = nullptr; // fp16 [H * n, L]
+  void *k_zp = nullptr, *v_zp = nullptr;   // u8 [H * n, L / block] or null
   void *identity = nullptr;                // fp16 [R, R]
   WeightView wk, wv;
   std::unordered_map<GemmKey, GemmEntry, GemmKeyHash, GemmKeyEq> gemms;
@@ -109,7 +111,7 @@ struct MlaState : OpStateT<MlaState> {
       if (e.desc)
         hipblasLtMatmulDescDestroy(e.desc);
     }
-    for (void *p : {k_deq, v_deq, identity})
+    for (void *p : {k_deq, v_deq, k_zp, v_zp, identity})
       if (p)
         (void)hipFree(p);
   }
@@ -285,25 +287,50 @@ int valid_rows(RuntimeState *state, hipStream_t stream, const void *kv_seqlen,
 
 int prepare_weights(MlaState *ms, hipStream_t stream, const void *k_b,
                     const void *v_b, const void *k_s, const void *v_s,
-                    int64_t H, int64_t L, int64_t dn, int64_t R, int64_t dv,
-                    int64_t block) {
+                    const void *k_z, const void *v_z, int64_t H, int64_t L,
+                    int64_t dn, int64_t R, int64_t dv, int64_t block) {
   if (ms->k_src == k_b && ms->v_src == v_b && ms->ks_src == k_s &&
-      ms->vs_src == v_s)
+      ms->vs_src == v_s && ms->kz_src == k_z && ms->vz_src == v_z)
     return 0;
   ms->k_src = ms->v_src = ms->ks_src = ms->vs_src = nullptr;
+  ms->kz_src = ms->vz_src = nullptr;
   if (block > 0) {
-    for (auto [src, sc, dst, n] : {std::make_tuple(k_b, k_s, &ms->k_deq, dn),
-                                   std::make_tuple(v_b, v_s, &ms->v_deq, dv)}) {
-      if (*dst)
-        (void)hipFree(*dst);
-      *dst = nullptr;
-      if (hipMalloc(dst, static_cast<size_t>(H * n * L) * 2) != hipSuccess)
+    const int64_t blocks = L / block;
+    for (auto [src, sc, zp, dst, zdst, n] :
+         {std::make_tuple(k_b, k_s, k_z, &ms->k_deq, &ms->k_zp, dn),
+          std::make_tuple(v_b, v_s, v_z, &ms->v_deq, &ms->v_zp, dv)}) {
+      for (void **p : {dst, zdst}) {
+        if (*p)
+          (void)hipFree(*p);
+        *p = nullptr;
+      }
+      const int rows = static_cast<int>(H * n);
+      // The decode kernels read u8 zero points, the prefill dequantization
+      // fp16 ones, which are only needed here.
+      void *zp_fp16 = nullptr;
+      if (hipMalloc(dst, static_cast<size_t>(H * n * L) * 2) != hipSuccess ||
+          (zp && (hipMalloc(zdst, static_cast<size_t>(H * n * blocks)) !=
+                      hipSuccess ||
+                  hipMalloc(&zp_fp16, static_cast<size_t>(H * n * blocks) *
+                                          2) != hipSuccess))) {
+        (void)hipFree(zp_fp16);
         return -1;
+      }
       (void)hipGetLastError();
-      hip_matmul_nbits_dequant_b_fp16(
-          stream, src, sc, nullptr, *dst, static_cast<int>(H * n),
-          static_cast<int>(L), static_cast<int>(block));
-      if (const hipError_t err = hipGetLastError(); err != hipSuccess) {
+      if (zp) {
+        hip_matmul_nbits_unpack_zp_u8(stream, zp, *zdst, rows,
+                                      static_cast<int>(blocks));
+        hip_matmul_nbits_convert_zp_fp16(stream, zp, zp_fp16, rows,
+                                         static_cast<int>(blocks));
+      }
+      hip_matmul_nbits_dequant_b_fp16(stream, src, sc, zp_fp16, *dst, rows,
+                                      static_cast<int>(L),
+                                      static_cast<int>(block));
+      const hipError_t err = hipGetLastError();
+      if (zp_fp16 && (hipStreamSynchronize(stream) != hipSuccess ||
+                      hipFree(zp_fp16) != hipSuccess))
+        return -1;
+      if (err != hipSuccess) {
         fprintf(stderr, "mla_attention: weight dequantization failed: %s\n",
                 hipGetErrorString(err));
         return -1;
@@ -328,6 +355,8 @@ int prepare_weights(MlaState *ms, hipStream_t stream, const void *k_b,
   ms->v_src = v_b;
   ms->ks_src = k_s;
   ms->vs_src = v_s;
+  ms->kz_src = k_z;
+  ms->vz_src = v_z;
   return 0;
 }
 
@@ -341,7 +370,8 @@ hipdnn_ep_op_state_construct_mla_attention(RuntimeState *state, int32_t slot) {
 
 static int mla_attention(RuntimeState *state, int op_state_slot, void *query,
                          void *cache, void *k_b, void *v_b, void *k_b_scales,
-                         void *v_b_scales, void *kv_seqlen, void *output,
+                         void *v_b_scales, void *k_b_zero_points,
+                         void *v_b_zero_points, void *kv_seqlen, void *output,
                          int64_t num_heads, int64_t kv_lora_rank,
                          int64_t qk_nope_dim, int64_t qk_rope_dim,
                          int64_t v_dim, float scale, int64_t block_size,
@@ -366,8 +396,9 @@ static int mla_attention(RuntimeState *state, int op_state_slot, void *query,
   if (!stream)
     return -1;
   std::lock_guard<std::mutex> lock(ms->mu);
-  if (prepare_weights(ms, stream, k_b, v_b, k_b_scales, v_b_scales, H, L, dn, R,
-                      dv, block_size) != 0) {
+  if (prepare_weights(ms, stream, k_b, v_b, k_b_scales, v_b_scales,
+                      k_b_zero_points, v_b_zero_points, H, L, dn, R, dv,
+                      block_size) != 0) {
     fprintf(stderr, "wrap_mla_attention: weight preparation failed\n");
     return -1;
   }
@@ -394,7 +425,7 @@ static int mla_attention(RuntimeState *state, int op_state_slot, void *query,
         block_size > 0 && B == 1 && hipdnn_ep_mla_int4_decode_enabled();
     int rc = hipErrorInvalidValue;
     if (int4) {
-      rc = hip_mla_absorb_q_int4(stream, query, dq, k_b, k_b_scales, nullptr,
+      rc = hip_mla_absorb_q_int4(stream, query, dq, k_b, k_b_scales, ms->k_zp,
                                  q_lat, dl, H, dn, L, R, block_size);
       if (rc != hipSuccess && rc != hipErrorInvalidValue)
         return -1;
@@ -416,7 +447,7 @@ static int mla_attention(RuntimeState *state, int op_state_slot, void *query,
       return -1;
     if (int4) {
       rc = hip_matmul_nbits_m1_smallk_heads(stream, o_lat, dl, v_b, v_b_scales,
-                                            nullptr, output, H, dv, L,
+                                            ms->v_zp, output, H, dv, L,
                                             block_size);
       if (rc == hipSuccess)
         return 0;
@@ -490,7 +521,8 @@ static int mla_attention(RuntimeState *state, int op_state_slot, void *query,
 
 int wrap_mla_attention(RuntimeState *state, int op_state_slot, void *query,
                        void *cache, void *k_b, void *v_b, void *k_b_scales,
-                       void *v_b_scales, void *kv_seqlen, void *output,
+                       void *v_b_scales, void *k_b_zero_points,
+                       void *v_b_zero_points, void *kv_seqlen, void *output,
                        int64_t num_heads, int64_t kv_lora_rank,
                        int64_t qk_nope_dim, int64_t qk_rope_dim, int64_t v_dim,
                        float scale, int64_t block_size, int64_t batch,
@@ -514,10 +546,11 @@ int wrap_mla_attention(RuntimeState *state, int op_state_slot, void *query,
             "query [%lld, %lld] over %lld cache rows\n",
             (long long)batch, (long long)seq_len_q, (long long)cache_seq);
   else
-    status = mla_attention(state, op_state_slot, query, cache, k_b, v_b,
-                           k_b_scales, v_b_scales, kv_seqlen, output, num_heads,
-                           kv_lora_rank, qk_nope_dim, qk_rope_dim, v_dim, scale,
-                           block_size, batch, seq_len_q, cache_seq);
+    status =
+        mla_attention(state, op_state_slot, query, cache, k_b, v_b, k_b_scales,
+                      v_b_scales, k_b_zero_points, v_b_zero_points, kv_seqlen,
+                      output, num_heads, kv_lora_rank, qk_nope_dim, qk_rope_dim,
+                      v_dim, scale, block_size, batch, seq_len_q, cache_seq);
   if (status != 0)
     hipdnn_ep_state_set_error_flag(state, status);
   return status;

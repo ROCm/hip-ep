@@ -29,7 +29,8 @@
 //
 //   After:
 //     %y = hip.mla_attention ins(%q, %cache, %W_k, %W_v)
-//            [k_b_scales(%s_k) v_b_scales(%s_v)] [kv_seqlen(%len)]
+//            [k_b_scales(%s_k) v_b_scales(%s_v)]
+//            [k_b_zero_points(%z_k)] [v_b_zero_points(%z_v)] [kv_seqlen(%len)]
 //
 // A reshape round trip (collapse_shape then expand_shape with the same
 // [[0], [1], [2, 3]] grouping) between the key and its transpose is looked
@@ -200,13 +201,13 @@ bool feedsOnly(Value v, mlir::Operation *attn) {
 }
 
 struct Projection {
-  Value weight, scales;
+  Value weight, scales, zeroPoints;
   int64_t blockSize = 0;
 };
 
 // out = c @ W with W an fp16 [L, n] hip.matmul weight or an int4
-// hip.matmul_nbits weight (K = L, N = n, fp16 scales, implicit zero point,
-// no bias).
+// hip.matmul_nbits weight (K = L, N = n, fp16 scales, optional packed uint8
+// zero points, no bias).
 std::optional<Projection> matchProjection(Value out, Value c, int64_t lat,
                                           int64_t n) {
   RankedTensorType outType = rankedType(out);
@@ -221,12 +222,11 @@ std::optional<Projection> matchProjection(Value out, Value c, int64_t lat,
         !w.hasStaticShape() || w.getRank() != 2 || w.getDimSize(0) != lat ||
         w.getDimSize(1) != n || !w.getElementType().isF16())
       return std::nullopt;
-    return Projection{matmul.getB(), Value(), 0};
+    return Projection{matmul.getB(), Value(), Value(), 0};
   }
 
   auto nbits = out.getDefiningOp<mlir::hip::MatMulNBitsOp>();
-  if (!nbits || nbits.getA() != c || nbits.getZeroPoints() || nbits.getGIdx() ||
-      nbits.getBias())
+  if (!nbits || nbits.getA() != c || nbits.getGIdx() || nbits.getBias())
     return std::nullopt;
   const auto block = static_cast<int64_t>(nbits.getBlockSize());
   if (static_cast<int64_t>(nbits.getK()) != lat ||
@@ -242,7 +242,15 @@ std::optional<Projection> matchProjection(Value out, Value c, int64_t lat,
       !wt.getElementType().isInteger(8) || !st || !st.hasStaticShape() ||
       st.getNumElements() != n * (lat / block) || !st.getElementType().isF16())
     return std::nullopt;
-  return Projection{w, s, block};
+  Value z = nbits.getZeroPoints();
+  if (z) {
+    RankedTensorType zt = rankedType(z);
+    if (!isConstant(z) || nbits.getZpElemSize() != 1 || !zt ||
+        !zt.hasStaticShape() || !zt.getElementType().isInteger(8) ||
+        zt.getNumElements() != n * ((lat / block + 1) / 2))
+      return std::nullopt;
+  }
+  return Projection{w, s, z, block};
 }
 
 struct MlaAttentionFusion
@@ -376,9 +384,9 @@ struct MlaAttentionFusion
     auto mla = mlir::hip::MlaAttentionOp::create(
         rewriter, attn.getLoc(), attn.getCtx(), attn.getQuery(), cache,
         kProj->weight, vProj->weight, kProj->scales, vProj->scales,
-        attn.getKvSeqlen(), attn.getOutput(), i64(heads), i64(latent),
-        i64(nope), i64(rope), i64(dv), attn.getScaleAttr(),
-        i64(kProj->blockSize));
+        kProj->zeroPoints, vProj->zeroPoints, attn.getKvSeqlen(),
+        attn.getOutput(), i64(heads), i64(latent), i64(nope), i64(rope),
+        i64(dv), attn.getScaleAttr(), i64(kProj->blockSize));
     rewriter.replaceOp(attn, mla->getResults());
     ++NumMlaFused;
     return mlir::success();
