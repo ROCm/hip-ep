@@ -157,7 +157,7 @@ what it views, depth first), then the node -, and the library checks it;
    takes its whole row, nor a flash attention's bound on the cells a sparse
    attention keeps - in
    `d<dynamic signature>-<n>/`, its `n`th generation, when its shapes
-   (`shapes.json`) fit and it hands out every node the split does. A dynamic
+   (`shapes`, below) fit and it hands out every node the split does. A dynamic
    signature keeps a code for each assignment of symbols it was compiled
    with: a split no code fits is compiled with the symbols derived at its
    sizes, where a size of one is no symbol (a decode step's code is for one
@@ -187,10 +187,14 @@ what it views, depth first), then the node -, and the library checks it;
    (`convert-ggml-to-hip`, to `hip` IR, then the tail ONNX shares), to LLVM
    bitcode
    (`model.bc`, and `constants.bin` when the code has constants to keep
-   apart; the weights are inputs). `bindings.json` says
-   which described tensor each of the code's inputs and outputs is, in order,
-   and which outputs may be written into an input's memory (a cache updated
-   in place, which `ProveStateDonation.cpp` proves from the graph).
+   apart; the weights are inputs). The code carries what running it takes
+   of the split, a JSON string it exports as `hipep_split_info`: `bindings`,
+   which described tensor each of its inputs and outputs is, in order, and
+   which outputs may be written into an input's memory (a cache updated in
+   place, which `ProveStateDonation.cpp` proves from the graph); `shapes`,
+   each described tensor's extents, strides and view offset as expressions of
+   the symbols (the guard above); and `symbols`, those it was compiled with.
+   The cache holds no other file of it.
 3. **Run**: the bitcode is JIT-loaded as the execution provider loads its
    models, the kernel library found beside `libhipep_backend.so` - but the
    runtime's bitcode compiled once in the process, and each code in a

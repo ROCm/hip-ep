@@ -28,13 +28,16 @@
 // numbered as describeSplit numbers them.
 //
 // What `directory` gets: model.bc (the code, LLVM bitcode with hip-ep's
-// artifact ABI) and constants.bin, bindings.json (which described tensor each
-// of the code's inputs and outputs is, and which outputs may be written in
-// place), shapes.json (SplitShapes: each described tensor's sizes as
-// expressions of the symbols), symbols.json. With `dump`, also what nothing
-// reads back but a person looking into a compile: model.ggml.mlir (the module
-// it was compiled from), split.json (the description) and the compiler's
-// manifest of the constants (model.constants.json).
+// artifact ABI) and constants.bin. Beside the ABI's entry points the code
+// exports what running it takes of the split (kSplitInfoSymbol, a JSON
+// document): `bindings` (which described tensor each of its inputs and
+// outputs is, and which outputs may be written in place), `shapes`
+// (SplitShapes: each described tensor's sizes as expressions of the symbols)
+// and `symbols` (the SymbolSpec it was compiled with). With `dump`, also what
+// nothing reads back but a person looking into a compile: model.ggml.mlir
+// (the module it was compiled from), split.json (the description), info.json
+// (that document) and the compiler's manifest of the constants
+// (model.constants.json).
 //
 //===----------------------------------------------------------------------===//
 
@@ -48,6 +51,10 @@
 #include <string>
 
 namespace hip::ggml::capture {
+
+/// The code's constant, NUL-terminated string of what running it takes of
+/// the split (above).
+inline constexpr const char *kSplitInfoSymbol = "hipep_split_info";
 
 struct SplitCapture {
   CapturedGraph graph;

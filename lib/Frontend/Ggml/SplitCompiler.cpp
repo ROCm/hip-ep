@@ -41,8 +41,18 @@
 #include "mlir/Pass/PassManager.h"
 
 #include "llvm/ADT/Sequence.h"
+#include "llvm/Bitcode/BitcodeReader.h"
+#include "llvm/Bitcode/BitcodeWriter.h"
+#include "llvm/IR/Constants.h"
+#include "llvm/IR/GlobalVariable.h"
+#include "llvm/IR/LLVMContext.h"
+#include "llvm/IR/Module.h"
+#include "llvm/Support/Error.h"
+#include "llvm/Support/FileSystem.h"
 #include "llvm/Support/FormatVariadic.h"
 #include "llvm/Support/JSON.h"
+#include "llvm/Support/MemoryBuffer.h"
+#include "llvm/Support/raw_ostream.h"
 
 #include "compilation_options_generated.h"
 #include "hip/Compiler/CompilerDriver.h"
@@ -118,7 +128,7 @@ llvm::json::Value bindings(const capture::CapturedGraph &graph,
                             {"copied", std::move(copied)}};
 }
 
-/// A shape expression as shapes.json spells it: a number, or
+/// A shape expression as a compile's shapes spell it: a number, or
 /// {"offset": c, "terms": {symbol: coefficient}}.
 llvm::json::Value expression(mlir::Attribute attribute) {
   std::optional<mlir::ggml::ShapeExprView> view =
@@ -217,6 +227,45 @@ void write(const fs::path &path, const llvm::json::Value &document,
   if (!writeText(path, pretty ? llvm::formatv("{0:2}", document).str()
                               : llvm::formatv("{0}", document).str()))
     throw std::runtime_error("cannot write " + path.string());
+}
+
+/// `info` in the code at `path`, a constant string it exports as
+/// kSplitInfoSymbol: the code carries what running it takes, and nothing
+/// beside it can disagree with it.
+void embedInfo(const fs::path &path, const llvm::json::Value &info) {
+  llvm::LLVMContext context;
+  std::unique_ptr<llvm::Module> module;
+  {
+    // Read, not mapped: the file is written over below.
+    llvm::ErrorOr<std::unique_ptr<llvm::MemoryBuffer>> buffer =
+        llvm::MemoryBuffer::getFile(path.string(), /*IsText=*/false,
+                                    /*RequiresNullTerminator=*/false,
+                                    /*IsVolatile=*/true);
+    if (!buffer)
+      throw std::runtime_error("cannot read " + path.string() + ": " +
+                               buffer.getError().message());
+    llvm::Expected<std::unique_ptr<llvm::Module>> parsed =
+        llvm::parseBitcodeFile((*buffer)->getMemBufferRef(), context);
+    if (!parsed)
+      throw std::runtime_error("cannot read the code in " + path.string() +
+                               ": " + llvm::toString(parsed.takeError()));
+    module = std::move(*parsed);
+  }
+  llvm::Constant *text = llvm::ConstantDataArray::getString(
+      context, llvm::formatv("{0}", info).str(), /*AddNull=*/true);
+  new llvm::GlobalVariable(*module, text->getType(), /*isConstant=*/true,
+                           llvm::GlobalValue::ExternalLinkage, text,
+                           capture::kSplitInfoSymbol);
+  std::error_code ec;
+  llvm::raw_fd_ostream out(path.string(), ec, llvm::sys::fs::OF_None);
+  if (!ec) {
+    llvm::WriteBitcodeToFile(*module, out);
+    out.close();
+  }
+  if (ec || out.has_error()) {
+    out.clear_error();
+    throw std::runtime_error("cannot write " + path.string());
+  }
 }
 
 /// Each captured value named by the described tensor it is ("t7"); a leaf
@@ -579,11 +628,13 @@ void compileSplit(const SplitCapture &captured,
          compileError.empty() ? std::string() : ": " + compileError);
   }
 
-  write(directory / "bindings.json", bindings(captured.graph, *module),
-        /*pretty=*/true);
-  write(directory / "shapes.json", shapes(*module, captured.description));
-  write(directory / "symbols.json", toJson(captured.symbols), /*pretty=*/true);
+  const llvm::json::Value info =
+      llvm::json::Object{{"bindings", bindings(captured.graph, *module)},
+                         {"shapes", shapes(*module, captured.description)},
+                         {"symbols", toJson(captured.symbols)}};
+  embedInfo(directory / "model.bc", info);
   if (dump) {
+    write(directory / "info.json", info, /*pretty=*/true);
     write(directory / "split.json", toJson(captured.description));
   } else {
     // The compiler writes the constants' manifest beside constants.bin; the
