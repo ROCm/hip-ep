@@ -250,13 +250,20 @@ void destroy_transient_arena(RuntimeState *state) {
 }
 } // namespace
 
+static bool reclaim_device_bytes(RuntimeState *state, size_t bytes) {
+  return state && state->qmoe_expert_cache_reclaim &&
+         state->qmoe_expert_cache_reclaim(state, bytes) > 0;
+}
+
 bool hipdnn_ep_state_reserve_device_bytes(RuntimeState *state, size_t bytes) {
   if (bytes == 0) {
     return true;
   }
-  if (hipdnn_ep_residency_budget_reserve(bytes) == 0) {
-    return true;
-  }
+  do {
+    if (hipdnn_ep_residency_budget_reserve(bytes) == 0) {
+      return true;
+    }
+  } while (reclaim_device_bytes(state, bytes));
   size_t budget = 0;
   size_t reserved = 0;
   size_t peak = 0;
@@ -313,13 +320,20 @@ hipError_t hipdnn_ep_state_device_alloc(RuntimeState *state, void **ptr,
       return hipSuccess;
     }
   }
-  if (!hipdnn_ep_state_reserve_device_bytes(state, size)) {
-    return hipErrorOutOfMemory;
-  }
-  const hipError_t err = hipMalloc(ptr, size);
-  if (err != hipSuccess) {
+  hipError_t err = hipSuccess;
+  for (;;) {
+    if (!hipdnn_ep_state_reserve_device_bytes(state, size)) {
+      return hipErrorOutOfMemory;
+    }
+    err = hipMalloc(ptr, size);
+    if (err == hipSuccess) {
+      break;
+    }
     hipdnn_ep_state_release_device_bytes(size);
-    return err;
+    if (!reclaim_device_bytes(state, size)) {
+      return err;
+    }
+    (void)hipGetLastError();
   }
   if (!state->device_charges) {
     state->device_charges = new DeviceCharges();
@@ -742,6 +756,7 @@ static int initialize_state_handles(RuntimeState **out_state) {
   state->qmoe_expert_cache = nullptr;
   state->qmoe_expert_cache_destroy = nullptr;
   state->qmoe_expert_cache_failed = false;
+  state->qmoe_expert_cache_reclaim = nullptr;
   state->qmoe_host_scratch = nullptr;
   state->qmoe_host_scratch_size = 0;
   state->qmoe_amd_scratch = nullptr;
