@@ -14,7 +14,7 @@
 // CHECK-LABEL: func.func @main_graph
 // CHECK-SAME: (%[[CTX:[^:, ]+]]: !hip.context, %[[X:[^:, ]+]]: memref<8x64x7x7xf32>)
 // CHECK:         %[[OUT:.*]] = hip.alloc_output(%[[CTX]]) {out_idx = 0 : i64} : memref<8x64xf32>
-// CHECK:         hip.reduce_max(%[[CTX]]) ins(%[[X]], %{{.*}} : memref<8x64x7x7xf32>, memref<2xi64>) outs(%[[OUT]] : memref<8x64xf32>) {keepdims = 0 : i64, reduced_axes = array<i64: 2, 3>}
+// CHECK:         hip.reduce_max(%[[CTX]]) ins(%[[X]], %{{.*}} : memref<8x64x7x7xf32>, memref<2xi64>) outs(%[[OUT]] : memref<8x64xf32>) {keepdims = 0 : i64, quant_types = [f32, i64, f32], reduced_axes = array<i64: 2, 3>}
 // CHECK-NOT:     hip.reduce_max
 // CHECK:         return %[[OUT]]
 module {
