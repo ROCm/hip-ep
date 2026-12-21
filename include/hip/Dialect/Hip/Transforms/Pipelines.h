@@ -129,8 +129,12 @@ void buildGgmlToHipPipeline(OpPassManager &pm,
 /// boundary (simplify-onnx). On by default.
 /// \p fp16Compute -- run an fp32 graph's compute in f16 (onnx-fp16-compute,
 /// right after the ONNX simplifications). Off by default.
+/// \p allowMemorySources -- authorize onnx-fp16-compute to read process-local
+/// ORT memory-address constant carriers while their backing storage is live
+/// (matching ExternalizeConstants). Off by default.
 void buildOnnxToHipPipelineHead(OpPassManager &pm, bool demoteF64 = true,
-                                bool fp16Compute = false);
+                                bool fp16Compute = false,
+                                bool allowMemorySources = false);
 
 /// Build the ONNX-to-HIP compilation pipeline.
 ///

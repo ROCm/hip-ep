@@ -152,6 +152,24 @@ module {
 
 // -----
 
+// A layout op whose only consumer is an anchor that rejects conversion (here a
+// Conv with an f16-overflowing weight) stays f32 rather than round-tripping
+// the activation through f16 without accelerating the Conv.
+// CHECK-LABEL: func.func @layout_before_rejected_anchor
+// CHECK-NOT: f16
+// CHECK-NOT: onnx.Cast
+module {
+  func.func @layout_before_rejected_anchor(%x: tensor<1x3x64xf32>) -> tensor<1x4x8x8xf32> {
+    %shape = "onnx.Constant"() {value = dense<[1, 3, 8, 8]> : tensor<4xi64>} : () -> tensor<4xi64>
+    %w = "onnx.Constant"() {value = dense<1.0e6> : tensor<4x3x1x1xf32>} : () -> tensor<4x3x1x1xf32>
+    %r = "onnx.Reshape"(%x, %shape) : (tensor<1x3x64xf32>, tensor<4xi64>) -> tensor<1x3x8x8xf32>
+    %c = "onnx.Conv"(%r, %w) {kernel_shape = [1, 1], strides = [1, 1], pads = [0, 0, 0, 0], dilations = [1, 1], group = 1 : i64} : (tensor<1x3x8x8xf32>, tensor<4x3x1x1xf32>) -> tensor<1x4x8x8xf32>
+    return %c : tensor<1x4x8x8xf32>
+  }
+}
+
+// -----
+
 // A Conv whose weight is an activation is not converted; neither is a
 // pointwise op with no f16 operand.
 // CHECK-LABEL: func.func @nonconst_weight
@@ -228,6 +246,24 @@ module {
     %w = "onnx.Constant"() {location = "*/_ORT_MEM_ADDR_/*", offset = 0 : i64, size = 8 : i64} : () -> tensor<4x3x1x1xf32>
     %c = "onnx.Conv"(%x, %w) {kernel_shape = [1, 1], strides = [1, 1], pads = [0, 0, 0, 0], dilations = [1, 1], group = 1 : i64} : (tensor<1x3x8x8xf32>, tensor<4x3x1x1xf32>) -> tensor<1x4x8x8xf32>
     return %c : tensor<1x4x8x8xf32>
+  }
+}
+
+// -----
+
+// Even with a matching byte size (4 * 3 * 1 * 1 * 4 = 48 bytes), standalone
+// hip-mlir-opt has not authorized live process-memory backing storage, so
+// neither a null address nor a non-null invalid address is dereferenced.
+// CHECK-LABEL: func.func @external_weight_unauthorized_addr
+// CHECK-NOT: f16
+// CHECK-NOT: onnx.Cast
+module {
+  func.func @external_weight_unauthorized_addr(%x: tensor<1x3x8x8xf32>) -> (tensor<1x4x8x8xf32>, tensor<1x4x8x8xf32>) {
+    %w_null = "onnx.Constant"() {location = "*/_ORT_MEM_ADDR_/*", offset = 0 : i64, size = 48 : i64} : () -> tensor<4x3x1x1xf32>
+    %c0 = "onnx.Conv"(%x, %w_null) {kernel_shape = [1, 1], strides = [1, 1], pads = [0, 0, 0, 0], dilations = [1, 1], group = 1 : i64} : (tensor<1x3x8x8xf32>, tensor<4x3x1x1xf32>) -> tensor<1x4x8x8xf32>
+    %w_bad = "onnx.Constant"() {location = "*/_ORT_MEM_ADDR_/*", offset = 4096 : i64, size = 48 : i64} : () -> tensor<4x3x1x1xf32>
+    %c1 = "onnx.Conv"(%x, %w_bad) {kernel_shape = [1, 1], strides = [1, 1], pads = [0, 0, 0, 0], dilations = [1, 1], group = 1 : i64} : (tensor<1x3x8x8xf32>, tensor<4x3x1x1xf32>) -> tensor<1x4x8x8xf32>
+    return %c0, %c1 : tensor<1x4x8x8xf32>, tensor<1x4x8x8xf32>
   }
 }
 

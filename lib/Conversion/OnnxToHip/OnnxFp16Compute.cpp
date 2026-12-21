@@ -142,11 +142,23 @@ constexpr double kMinNetGainSec = 50e-6;
 constexpr double kMinTimeShare = 0.02;
 
 // Quantization ops other than plain QuantizeLinear / DequantizeLinear
-// (DynamicQuantizeLinear, QLinear*, *Integer) make the whole module off
-// limits: the int8 path must not change.
-bool isQuantOp(llvm::StringRef name) {
+// (DynamicQuantizeLinear, QLinear*, *Integer, including onnx.Custom ops whose
+// function_name matches such as com.microsoft QLinearAdd / QLinearMul) make the
+// whole module off limits: the int8 path must not change.
+bool isQuantName(llvm::StringRef name) {
   return name.contains("Quant") || name.contains("QLinear") ||
          name.contains("Integer");
+}
+
+bool isQuantOp(Operation *op) {
+  llvm::StringRef name = op->getName().getStringRef();
+  if (isQuantName(name))
+    return true;
+  if (name == "onnx.Custom") {
+    auto fn = op->getAttrOfType<StringAttr>("function_name");
+    return fn && isQuantName(fn.getValue());
+  }
+  return false;
 }
 
 // The importer spells com.microsoft QuantizeLinear / DequantizeLinear as
@@ -200,9 +212,12 @@ public:
   };
 
   // \p qdq: the module has QDQ ops, see the file comment.
-  FuncConverter(func::FuncOp func, bool qdq)
+  // \p allowMemorySources: compiler authorized reading process-local ORT
+  // memory-address constant carriers while their backing storage is live.
+  FuncConverter(func::FuncOp func, bool qdq, bool allowMemorySources)
       : func(func), ctx(func.getContext()), f16(Float16Type::get(ctx)),
-        f32(Float32Type::get(ctx)), qdq(qdq) {}
+        f32(Float32Type::get(ctx)), qdq(qdq),
+        allowMemorySources(allowMemorySources) {}
 
   Stats run() {
     if (!func.getBody().hasOneBlock())
@@ -233,6 +248,7 @@ private:
   MLIRContext *ctx;
   Type f16, f32;
   bool qdq;
+  bool allowMemorySources;
   Stats stats;
   // f16 form of an f32 value: a cast, or the folded constant.
   llvm::DenseMap<Value, Value> halfOf;
@@ -310,11 +326,16 @@ private:
       }
     } else if (auto loc = def->getAttrOfType<StringAttr>("location")) {
       // The EP hands large initializers over as a pointer into ORT-owned
-      // memory (see lowerOnnxConstants); the compile runs in-process, so it
-      // can be read here. Anything else (a constants file) is left alone.
+      // memory (see lowerOnnxConstants); only read it when the compiler
+      // explicitly authorizes live backing storage, matching
+      // ExternalizeConstants. Anything else (a constants file, an unauthorized
+      // invocation, or a null address) is left alone.
+      if (!allowMemorySources)
+        return std::nullopt;
       auto offset = def->getAttrOfType<IntegerAttr>("offset");
       auto size = def->getAttrOfType<IntegerAttr>("size");
       if (loc.getValue() != "*/_ORT_MEM_ADDR_/*" || !offset || !size ||
+          offset.getInt() == 0 || size.getInt() <= 0 ||
           size.getInt() != numel * 4)
         return std::nullopt;
       ok = fold(reinterpret_cast<const float *>(
@@ -395,8 +416,8 @@ private:
     });
   }
 
-  // Whether every reader of \p v is an anchor, or a layout op whose result
-  // is wanted in f16 by the same rule.
+  // Whether every reader of \p v is an eligible anchor, or a layout op whose
+  // result is wanted in f16 by the same rule.
   bool wantsHalf(Value v) {
     auto it = wanted.find(v);
     if (it != wanted.end())
@@ -408,10 +429,11 @@ private:
       if (user->getParentOp() != func.getOperation() || isPinned(user))
         result = false;
       else if (llvm::is_contained(kAnchors, name))
-        continue;
+        result &= canConvert(user, /*anchor=*/true);
       else if (llvm::is_contained(kLayout, name) &&
                use.getOperandNumber() == 0 && user->getNumResults() == 1 &&
-               isTensorOf(user->getResult(0).getType(), f32))
+               isTensorOf(user->getResult(0).getType(), f32) &&
+               canConvert(user, /*anchor=*/false, /*starts=*/true))
         result &= wantsHalf(user->getResult(0));
       else
         result = false;
@@ -435,10 +457,11 @@ private:
     return true;
   }
 
-  // Convert \p op to f16, or leave it untouched and return false.
-  // \p starts: the op may start an f16 region (an anchor, or a layout op that
-  // only feeds anchors) instead of needing an f16 operand.
-  bool convert(Operation *op, bool anchor, bool starts = false) {
+  // Check whether \p op can be converted to f16 without mutating the IR.
+  // When eligible and \p toHalfOut is non-null, writes the f32 operand indices
+  // that must be cast or constant-folded.
+  bool canConvert(Operation *op, bool anchor, bool starts = false,
+                  llvm::SmallVectorImpl<unsigned> *toHalfOut = nullptr) {
     llvm::StringRef name = op->getName().getStringRef();
     // Unconvertible shapes first: nothing may be created before the op is
     // known to convert.
@@ -489,6 +512,18 @@ private:
         return false;
     }
     if (anchor && toHalf.empty() && !hasHalf)
+      return false;
+    if (toHalfOut)
+      *toHalfOut = std::move(toHalf);
+    return true;
+  }
+
+  // Convert \p op to f16, or leave it untouched and return false.
+  // \p starts: the op may start an f16 region (an anchor, or a layout op that
+  // only feeds anchors) instead of needing an f16 operand.
+  bool convert(Operation *op, bool anchor, bool starts = false) {
+    llvm::SmallVector<unsigned> toHalf;
+    if (!canConvert(op, anchor, starts, &toHalf))
       return false;
 
     for (unsigned i : toHalf) {
@@ -602,6 +637,8 @@ private:
       return 1;
     if (i < 0)
       i += tensor.getRank();
+    if (i < 0 || i >= tensor.getRank())
+      return 1;
     int64_t d = tensor.getShape()[i];
     return d == ShapedType::kDynamic ? 1 : d;
   }
@@ -611,12 +648,20 @@ private:
     llvm::StringRef name = op->getName().getStringRef();
     Type x = op->getOperand(0).getType(), w = op->getOperand(1).getType();
     double out = numElems(op->getResult(0).getType());
-    if (name == "onnx.Conv")
-      return 2 * out * (numElems(w) / dim(w, 0));
-    if (name == "onnx.ConvTranspose")
-      return 2 * numElems(x) * (numElems(w) / dim(w, 0));
-    if (name == "onnx.Gemm")
-      return 2 * out * (numElems(x) / dim(op->getResult(0).getType(), 0));
+    if (name == "onnx.Conv") {
+      int64_t oc = dim(w, 0);
+      return oc == 0 ? 0.0 : 2 * out * (numElems(w) / oc);
+    }
+    if (name == "onnx.ConvTranspose") {
+      int64_t ic = dim(w, 0);
+      return ic == 0 ? 0.0 : 2 * numElems(x) * (numElems(w) / ic);
+    }
+    if (name == "onnx.Gemm") {
+      auto transA = op->getAttrOfType<IntegerAttr>("transA");
+      int64_t k =
+          (transA && !transA.getValue().isZero()) ? dim(x, 0) : dim(x, 1);
+      return 2 * out * k;
+    }
     return 2 * out * dim(x, -1); // MatMul
   }
 
@@ -732,6 +777,10 @@ private:
 
 struct OnnxFp16ComputePass
     : public impl::OnnxFp16ComputePassBase<OnnxFp16ComputePass> {
+  OnnxFp16ComputePass() = default;
+  explicit OnnxFp16ComputePass(bool allowMemorySources)
+      : allowMemorySources(allowMemorySources) {}
+
   void runOnOperation() override {
     ModuleOp module = getOperation();
     // Models with a quantization op other than plain QuantizeLinear /
@@ -741,7 +790,7 @@ struct OnnxFp16ComputePass
     module.walk([&](Operation *op) {
       if (isQ(op) || isDQ(op))
         qdq = true;
-      else if (isQuantOp(op->getName().getStringRef()))
+      else if (isQuantOp(op))
         eligible = false;
       for (Type type : op->getOperandTypes())
         eligible &= !isHalfType(type);
@@ -758,15 +807,22 @@ struct OnnxFp16ComputePass
       return;
     for (auto func : module.getOps<func::FuncOp>())
       if (!func.isDeclaration()) {
-        FuncConverter::Stats stats = FuncConverter(func, qdq).run();
+        FuncConverter::Stats stats =
+            FuncConverter(func, qdq, allowMemorySources).run();
         anchorsConverted += stats.anchors;
         regionsKept += stats.regionsKept;
         regionsSkipped += stats.regionsSkipped;
       }
   }
+
+  bool allowMemorySources = false;
 };
 
 } // namespace
+
+std::unique_ptr<mlir::Pass> createOnnxFp16ComputePass(bool allowMemorySources) {
+  return std::make_unique<OnnxFp16ComputePass>(allowMemorySources);
+}
 
 } // namespace hip
 } // namespace mlir

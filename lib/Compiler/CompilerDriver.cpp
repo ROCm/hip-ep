@@ -615,8 +615,9 @@ bool CompilerDriver::runMLIRPasses(
 
     {
       mlir::PassManager headPm(module.getContext());
-      mlir::hip::buildOnnxToHipPipelineHead(headPm, demoteF64Enabled(),
-                                            rocMlir.precision == "fp16");
+      mlir::hip::buildOnnxToHipPipelineHead(
+          headPm, demoteF64Enabled(), rocMlir.precision == "fp16",
+          /*allowMemorySources=*/fileSystem_ != nullptr);
       // rocMLIR convolutions run in proportion to their outputs, so here a
       // slice that steps over output positions also becomes the stride of
       // the convolution it reads (the shared head leaves the step).
