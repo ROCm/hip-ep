@@ -171,7 +171,7 @@ generator.
 The PyTorch frontend is built by default (`HIPDNN_EP_BUILD_PYTORCH=OFF` skips it): the native Torch
 dialect, the `convert-torch-to-hip` pass (available in `hip-mlir-opt`) and, with a
 real HIP runtime, the `hipep_pytorch` shared library and its C ABI
-(`include/hip-c/pytorch_backend.h`). `build.py` builds the `pytorch-ep-hip` wheel (on real builds) for `torch.compile(backend="hipep")` and
+(`include/hip-c/pytorch_backend.h`). `build.py` builds the `pytorch-hip` wheel (on real builds) for `torch.compile(backend="hipep")` and
 `torch.export` programs (`hip-torch-runner`); see
 [pytorch_compile_backend.md](pytorch_compile_backend.md).
 Set `HIPDNN_EP_TORCH_MLIR_ARCHIVE` to use a local copy of the pinned source

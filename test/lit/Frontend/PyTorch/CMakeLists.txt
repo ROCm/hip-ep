@@ -21,7 +21,7 @@ add_test(NAME PyTorchCAbiDynamicStrict COMMAND test-pytorch-c-abi)
 set_tests_properties(PyTorchCAbiDynamicStrict PROPERTIES
   ENVIRONMENT "HIPDNN_EP_STRICT=1")
 
-# GPU-free checks of the pytorch_ep_hip binding against the source package.
+# GPU-free checks of the pytorch_hip binding against the source package.
 # They need PyTorch, which the build environment may lack.
 find_package(Python3 COMPONENTS Interpreter)
 if(Python3_Interpreter_FOUND)

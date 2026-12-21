@@ -9,7 +9,7 @@ requires = ["setuptools>=77", "wheel"]
 build-backend = "setuptools.build_meta"
 
 [project]
-name = "pytorch-ep-hip"
+name = "pytorch-hip"
 version = "@PROJECT_VERSION@"
 description = "hip-ep torch.compile backend for ROCm PyTorch (AMD GPU via HIP)"
 requires-python = ">=3.10"
@@ -26,14 +26,14 @@ native = ["torch-mlir==20261101"]
 test = ["pytest>=8"]
 
 [project.scripts]
-hip-torch-runner = "pytorch_ep_hip.runner:main"
+hip-torch-runner = "pytorch_hip.runner:main"
 
 [project.entry-points.torch_dynamo_backends]
-hipep = "pytorch_ep_hip._backend:compile_region"
+hipep = "pytorch_hip._backend:compile_region"
 
 [tool.setuptools]
 # _libs holds the native libraries, not Python modules.
-packages = ["pytorch_ep_hip", "pytorch_ep_hip._libs"]
+packages = ["pytorch_hip", "pytorch_hip._libs"]
 
 [tool.setuptools.package-data]
-"pytorch_ep_hip._libs" = ["*.dll", "*.so"]
+"pytorch_hip._libs" = ["*.dll", "*.so"]
