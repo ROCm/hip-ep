@@ -24,7 +24,7 @@ jobs:
     # Pin to VS 2022: windows-latest now serves the VS 2026 image
     # (actions/runner-images#14017), which the pinned LLVM/ORT deps were
     # not validated against.
-    runs-on: windows-2022
+    runs-on: [self-hosted, Windows, X64, Windows-Build]
     # Only pull-request runs share a group per ref (a newer commit replaces
     # the older one). Push and merge-queue runs get a group per run: a group
     # holds one running and one pending job, so several main pushes sharing
@@ -39,6 +39,22 @@ jobs:
       SCCACHE_PREFIX: sccache-windows-mock-v2
 
     steps:
+      # Staging probe for the self-hosted Windows-Build runner. Unlike a
+      # GitHub-hosted VM, its runner.workspace survives between jobs, and the
+      # real and RMT builds share build.py's default build and install trees.
+      # Start every job from an empty workspace (keeping only the checkout)
+      # so each build is timed from the same cold state as a hosted runner.
+      - name: Clean persistent self-hosted workspace
+        shell: pwsh
+        run: |
+          $ws = "${{ runner.workspace }}"
+          $keep = Split-Path "${{ github.workspace }}" -Leaf
+          Get-ChildItem -LiteralPath $ws -Force -ErrorAction SilentlyContinue |
+            Where-Object Name -ne $keep |
+            ForEach-Object { Write-Host "Removing $($_.FullName)"; Remove-Item -LiteralPath $_.FullName -Recurse -Force }
+          $c = Get-PSDrive C
+          Write-Host ("C: free {0:N0} GB of {1:N0} GB" -f ($c.Free / 1GB), (($c.Used + $c.Free) / 1GB))
+
       - name: Checkout
         uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
         with:
