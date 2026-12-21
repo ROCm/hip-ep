@@ -1025,7 +1025,8 @@ struct ViewConversion final : OpConversionPattern<mlir::ggml::ViewOp> {
 };
 
 /// GGML's CONCAT as `tensor.concat` along the joined dimension, every other
-/// extent proven equal and the joined one proven the operands' sum.
+/// extent proven equal and the joined one proven the operands' sum - a
+/// number added to the other's, or two extents that vary added.
 struct ConcatConversion final : OpConversionPattern<mlir::ggml::ConcatOp> {
   using OpConversionPattern::OpConversionPattern;
 
@@ -1067,10 +1068,12 @@ struct ConcatConversion final : OpConversionPattern<mlir::ggml::ConcatOp> {
       else if (!ShapedType::isDynamic(rhsExtent))
         proven = haveGgmlDimensionExtentWithOffset(
             op.getLhs(), current, op.getResult(), current, rhsExtent);
+      else
+        proven = haveGgmlDimensionExtentSum(op.getLhs(), op.getRhs(),
+                                            op.getResult(), current);
       if (!proven) {
-        return op.emitOpError()
-               << "cannot prove concatenated GGML dimension " << current
-               << " from one dynamic operand plus one static operand";
+        return op.emitOpError() << "cannot prove concatenated GGML dimension "
+                                << current << " the operands' sum";
       }
     }
     rewriter.replaceOpWithNewOp<tensor::ConcatOp>(

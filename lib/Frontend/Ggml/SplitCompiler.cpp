@@ -321,6 +321,9 @@ struct Seed {
   int32_t tensor = 0;
   int dimension = 0;
   std::string symbol;
+  /// The extent is this many times the symbol (an image's width, its patches
+  /// times the patch).
+  int64_t scale = 1;
 };
 
 /// The largest value a symbol is compiled for when nothing bounds it.
@@ -337,7 +340,8 @@ callerSymbols(const std::vector<Seed> &seeds,
     for (const Seed &seed : seeds)
       if (seed.symbol == name)
         symbol.places.push_back({"t" + std::to_string(seed.tensor),
-                                 static_cast<unsigned>(seed.dimension), 1});
+                                 static_cast<unsigned>(seed.dimension),
+                                 seed.scale});
     symbols.push_back(std::move(symbol));
   }
   // A tensor of two symbolic extents has their product in its strides; an
@@ -351,7 +355,8 @@ callerSymbols(const std::vector<Seed> &seeds,
       for (const Seed &seed : seeds)
         if (seed.symbol == product.name)
           product.places.push_back({"t" + std::to_string(seed.tensor),
-                                    static_cast<unsigned>(seed.dimension), 1});
+                                    static_cast<unsigned>(seed.dimension),
+                                    seed.scale});
       symbols.push_back(std::move(product));
     }
   return symbols;
@@ -366,6 +371,12 @@ struct Inferred {
   /// Classes that are the product of two others (an image's tokens), by
   /// their guesses.
   std::map<std::string, std::pair<std::string, std::string>> products;
+  /// Guesses that are a multiple of their class (an image's width, its
+  /// patches times the patch), and the multiple.
+  std::map<std::string, int64_t> scales;
+  /// Product classes that are a multiple of their factors' product (an
+  /// image's tokens, its patches in threes), and the multiple.
+  std::map<std::string, int64_t> productScales;
 };
 
 /// ggml-symbolize-shapes on the split with `seeds`: whether every extent
@@ -414,6 +425,16 @@ Inferred symbolize(const capture::CapturedGraph &graph,
         inferred.products[entry.getName().str()] = {
             llvm::cast<mlir::StringAttr>(factors[0]).str(),
             llvm::cast<mlir::StringAttr>(factors[1]).str()};
+  if (auto scales = (*module)->getAttrOfType<mlir::DictionaryAttr>(
+          "ggml.inferred_scales"))
+    for (mlir::NamedAttribute entry : scales)
+      if (auto scale = llvm::dyn_cast<mlir::IntegerAttr>(entry.getValue()))
+        inferred.scales[entry.getName().str()] = scale.getInt();
+  if (auto scales = (*module)->getAttrOfType<mlir::DictionaryAttr>(
+          "ggml.inferred_product_scales"))
+    for (mlir::NamedAttribute entry : scales)
+      if (auto scale = llvm::dyn_cast<mlir::IntegerAttr>(entry.getValue()))
+        inferred.productScales[entry.getName().str()] = scale.getInt();
   if (auto ranges = (*module)->getAttrOfType<mlir::DictionaryAttr>(
           "ggml.inferred_bounds"))
     for (mlir::NamedAttribute entry : ranges)
@@ -475,11 +496,12 @@ capture::SymbolSpec deriveSymbols(const capture::SplitDescription &description,
   std::vector<Seed> productSeeds;
   std::map<std::string, int64_t> maxima;
   std::map<std::string, int64_t> minima;
+  // A guess's class; a class no guess is (a quotient's) is its own.
   const auto rootOf =
       [&](const std::string &guess) -> std::optional<std::string> {
     auto found = inferred.classes.find(guess);
     if (found == inferred.classes.end())
-      return std::nullopt;
+      return guess;
     return found->second;
   };
   const auto isProduct = [&](const std::string &root) {
@@ -495,7 +517,10 @@ capture::SymbolSpec deriveSymbols(const capture::SplitDescription &description,
       continue;
     const std::string &root = *found->second;
     if (isProduct(root)) {
-      productSeeds.push_back({guess.tensor, guess.dimension, root});
+      auto scale = inferred.productScales.find(root);
+      productSeeds.push_back(
+          {guess.tensor, guess.dimension, root,
+           scale == inferred.productScales.end() ? 1 : scale->second});
       continue;
     }
     auto [name, inserted] = names.emplace(root, "");
@@ -510,7 +535,9 @@ capture::SymbolSpec deriveSymbols(const capture::SplitDescription &description,
       minima[name->second] = minimum;
       maxima[name->second] = maximum;
     }
-    seeds.push_back({guess.tensor, guess.dimension, name->second});
+    auto scale = inferred.scales.find(guess.symbol);
+    seeds.push_back({guess.tensor, guess.dimension, name->second,
+                     scale == inferred.scales.end() ? 1 : scale->second});
   }
   // A product class's places carry its factors' product symbol, named as
   // callerSymbols names it: the factors in the order of their names.
@@ -538,7 +565,7 @@ capture::SymbolSpec deriveSymbols(const capture::SplitDescription &description,
     symbol.name = seed.symbol;
     symbol.minimum = minima.at(seed.symbol);
     symbol.maximum = maxima.at(seed.symbol);
-    symbol.places.push_back({seed.tensor, seed.dimension, 1});
+    symbol.places.push_back({seed.tensor, seed.dimension, seed.scale});
   }
   capture::SymbolSpec spec;
   for (auto &[name, symbol] : symbols)
@@ -552,7 +579,7 @@ capture::SymbolSpec deriveSymbols(const capture::SplitDescription &description,
       product.product = {spec.symbols[a].name, spec.symbols[b].name};
       for (const Seed &seed : productSeeds)
         if (seed.symbol == product.name)
-          product.places.push_back({seed.tensor, seed.dimension, 1});
+          product.places.push_back({seed.tensor, seed.dimension, seed.scale});
       spec.symbols.push_back(std::move(product));
     }
   return spec;
