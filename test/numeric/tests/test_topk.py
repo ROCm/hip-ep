@@ -510,6 +510,14 @@ class TestTopK:
         compare_outputs(actual, expected, atol=0, rtol=0)
 
 
+def _assert_exact(actual, expected):
+    """Integer outputs must match bit for bit. compare_outputs works in float64
+    with a relative tolerance, which cannot tell 2**60 from 2**60 + 1."""
+    assert len(actual) == len(expected)
+    for act, exp in zip(actual, expected):
+        np.testing.assert_array_equal(act, exp)
+
+
 # ORT CPU has no uint16 TopK, so the reference cannot cover it.
 _INT_DTYPES = [np.int8, np.uint8, np.int16, np.int32, np.int64]
 
@@ -528,7 +536,7 @@ class TestTopKInteger:
             [1, x.shape[1]], 5, axis=1, largest=largest, sorted_=1, dtype=np.int64
         )
         actual, expected = model_runner.run_sample(model, [x])
-        compare_outputs(actual, expected, atol=0)
+        _assert_exact(actual, expected)
 
     @pytest.mark.parametrize("largest", [1, 0])
     @pytest.mark.parametrize("dtype", _INT_DTYPES)
@@ -538,7 +546,7 @@ class TestTopKInteger:
             list(x.shape), 5, axis=1, largest=largest, sorted_=1, dtype=dtype
         )
         actual, expected = model_runner.run_sample(model, [x])
-        compare_outputs(actual, expected, atol=0)
+        _assert_exact(actual, expected)
 
     @pytest.mark.parametrize("largest", [1, 0])
     def test_topk_i32_non_last_axis(self, model_runner, largest):
@@ -548,7 +556,7 @@ class TestTopKInteger:
             list(x.shape), 6, axis=0, largest=largest, sorted_=1, dtype=np.int32
         )
         actual, expected = model_runner.run_sample(model, [x])
-        compare_outputs(actual, expected, atol=0)
+        _assert_exact(actual, expected)
 
     @pytest.mark.parametrize("largest", [1, 0])
     def test_topk_i32_extremes(self, model_runner, largest):
@@ -558,7 +566,7 @@ class TestTopKInteger:
             list(x.shape), 4, axis=1, largest=largest, sorted_=1, dtype=np.int32
         )
         actual, expected = model_runner.run_sample(model, [x])
-        compare_outputs(actual, expected, atol=0)
+        _assert_exact(actual, expected)
 
     @pytest.mark.parametrize("largest", [1, 0])
     def test_topk_negative_i8(self, model_runner, largest):
@@ -567,7 +575,7 @@ class TestTopKInteger:
             list(x.shape), 5, axis=1, largest=largest, sorted_=1, dtype=np.int8
         )
         actual, expected = model_runner.run_sample(model, [x])
-        compare_outputs(actual, expected, atol=0)
+        _assert_exact(actual, expected)
 
     @pytest.mark.parametrize("largest", [1, 0])
     def test_topk_u8_above_127(self, model_runner, largest):
@@ -576,4 +584,4 @@ class TestTopKInteger:
             list(x.shape), 5, axis=1, largest=largest, sorted_=1, dtype=np.uint8
         )
         actual, expected = model_runner.run_sample(model, [x])
-        compare_outputs(actual, expected, atol=0)
+        _assert_exact(actual, expected)
