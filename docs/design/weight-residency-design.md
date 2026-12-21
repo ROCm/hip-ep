@@ -308,6 +308,15 @@ synchronizes the stream, invalidates the affected slot table entries, and
 releases the memory. Pools never shrink during a call, so a call always sees
 the streaming buffers its plan was checked against.
 
+**Reclaim on allocation failure.** The estimate can be low. When a charge or
+an allocation still fails, the allocator synchronizes the stream, frees the
+largest expert slot pool that no in-flight MoE op reads, and retries. The freed
+pool is rebuilt at the next op that uses it, smaller by the bytes the failed
+request took, halving down to one slot per expert; when even that does not fit,
+its MoE ops share another pool. Its experts are read again from T1 or T2, so
+outputs do not change. Only when every MoE op shares one minimal pool does the
+allocation fail, and the graph returns an allocation error.
+
 **`hipdnn_ep_constant_get` as the single entry point.**
 
 - T0 constant: returns the device pointer.
@@ -471,7 +480,9 @@ accumulates in top-`k` slot order and is unaffected.
   slot starts only after the kernels that read its previous occupant have
   completed, either by stream order or by waiting on an event recorded after
   the last of them.
-- Slot pools and streaming buffers change size only between calls.
+- Streaming buffers change size only between calls. A slot pool changes size
+  only while no in-flight op reads it: reclaim frees it after synchronizing the
+  stream, and the next op that uses it rebuilds it.
 - HIP graph capture of `inference_compute` is incompatible with streamed
   constants, because their pointers change between calls.
 - When the plan places every constant in T0, `hipdnn_ep_constant_get` is an
@@ -486,7 +497,7 @@ Each step can merge on its own.
 | Step | Change | Effect |
 |------|--------|--------|
 | 1 | Log device memory use at `inference_init` ([#1834](https://github.com/ROCm/hip-ep/pull/1834)) | Baseline for later steps |
-| 2 | Process-wide budget; existing caches reserve through it ([#1871](https://github.com/ROCm/hip-ep/pull/1871)) | Sessions and partitions stop over-committing each other |
+| 2 | Process-wide budget; existing caches and expert slot pools reserve through it, and a failed charge or allocation reclaims expert slots ([#1871](https://github.com/ROCm/hip-ep/pull/1871)) | Sessions and partitions stop over-committing each other; an offloaded MoE model slows down instead of failing when transient memory grows |
 | 3 | Per-constant metadata in the model metadata, no behavior change ([#1914](https://github.com/ROCm/hip-ep/pull/1914)) | EPContext no longer fixes placement |
 | 4 | Microbenchmarks on a discrete GPU and an APU: host-to-device copy, zero-copy GEMV, and device-side fill bandwidth from pinned memory; whether pinned memory counts against the shared limit; WDDM behavior when device memory is over-committed; the cost of one stream synchronization per MoE op | Decides the T1 read mode, the pinned budget, and the margin |
 | 5 | Derived weight caches keyed by constant index ([#1947](https://github.com/ROCm/hip-ep/pull/1947)) | Constant pointers may change without stale cache hits |
