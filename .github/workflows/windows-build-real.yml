@@ -23,6 +23,19 @@ on:
         description: Cache key of the prebuilt OGA artifact set.
         required: true
         type: string
+      priority:
+        description: >-
+          Build on the self-hosted Windows-Build runner instead of a
+          GitHub-hosted one. Set for a pull request labelled ci-priority.
+        type: boolean
+        default: false
+    outputs:
+      package_url:
+        description: >-
+          Artifactory URL of the gpu-test-package zip when the build ran on
+          the self-hosted runner (input priority); empty otherwise, and the
+          package is the gpu-test-package artifact.
+        value: ${{ jobs.build.outputs.package_url }}
 
 permissions:
   contents: read
@@ -33,7 +46,12 @@ jobs:
     # pinned onnxruntime-genai / onnxruntime_extensions fails to build
     # (gsl/util C2220 warning-as-error). Pin to the VS 2022 image per
     # actions/runner-images#14017.
-    runs-on: [self-hosted, Windows, X64, Windows-Build]
+    # A pull request labelled ci-priority (input priority) builds on the
+    # self-hosted Windows-Build runner instead, which does not wait for a
+    # hosted runner and sits next to the GPU test boards.
+    runs-on: ${{ inputs.priority && fromJSON('["self-hosted", "Windows", "X64", "Windows-Build"]') || 'windows-2022' }}
+    outputs:
+      package_url: ${{ steps.publish.outputs.url }}
     # Only pull-request runs share a group per ref (a newer commit replaces
     # the older one). Push and merge-queue runs get a group per run: a group
     # holds one running and one pending job, so several main pushes sharing
@@ -52,12 +70,13 @@ jobs:
       VLM_BENCHMARK_REF: f02a82c8312224ef3e2f673c4c6569d487d47e64
 
     steps:
-      # Staging probe for the self-hosted Windows-Build runner. Unlike a
-      # GitHub-hosted VM, its runner.workspace survives between jobs, and the
-      # real and RMT builds share build.py's default build and install trees.
-      # Start every job from an empty workspace (keeping only the checkout)
-      # so each build is timed from the same cold state as a hosted runner.
+      # Unlike a GitHub-hosted VM, the self-hosted Windows-Build runner keeps
+      # runner.workspace between jobs, and the real and RMT builds share
+      # build.py's default build and install trees. Start every job there
+      # from an empty workspace (keeping only the checkout) so no stale
+      # build or install output leaks into the package.
       - name: Clean persistent self-hosted workspace
+        if: runner.environment == 'self-hosted'
         shell: pwsh
         run: |
           $ws = "${{ runner.workspace }}"
@@ -359,7 +378,20 @@ jobs:
               --library "$library" --dll-dir "$(cygpath -w "$PWD/staging/bin")"
           done
 
+      # The self-hosted runner hands the GPU boards an Artifactory URL (job
+      # output package_url) instead of a GitHub artifact: both sit on the AMD
+      # network, so the package never goes through GitHub artifact storage.
+      - name: Publish GPU test package to Artifactory
+        id: publish
+        if: inputs.priority
+        uses: ./.github/actions/publish-test-package
+        with:
+          path: staging
+          name: gpu-test-package
+          server-id: ${{ vars.HIPEP_JF_SERVER_ID }}
+
       - name: Upload GPU test package
+        if: ${{ !inputs.priority }}
         uses: actions/upload-artifact@v4
         with:
           name: gpu-test-package

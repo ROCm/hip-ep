@@ -17,6 +17,13 @@ on:
           Set for a pull request labelled ci-priority.
         type: boolean
         default: false
+      package_url:
+        description: >-
+          Artifactory URL of the gpu-test-package zip, set when the build ran
+          on the self-hosted Windows-Build runner. Empty downloads the
+          gpu-test-package artifact of the run.
+        type: string
+        default: ""
 
 permissions:
   contents: read
@@ -112,6 +119,7 @@ jobs:
         uses: ./hip-ep-ci/.github/actions/download-gpu-test-package
         with:
           path: kernel-ut-package
+          url: ${{ inputs.package_url }}
 
       - name: Run kernel unit tests (GPU)
         shell: cmd

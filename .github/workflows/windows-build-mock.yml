@@ -15,6 +15,12 @@ on:
         description: Cache key of the prebuilt ONNX Runtime install prefix.
         required: true
         type: string
+      priority:
+        description: >-
+          Build on the self-hosted Windows-Build runner instead of a
+          GitHub-hosted one. Set for a pull request labelled ci-priority.
+        type: boolean
+        default: false
 
 permissions:
   contents: read
@@ -24,7 +30,10 @@ jobs:
     # Pin to VS 2022: windows-latest now serves the VS 2026 image
     # (actions/runner-images#14017), which the pinned LLVM/ORT deps were
     # not validated against.
-    runs-on: [self-hosted, Windows, X64, Windows-Build]
+    # A pull request labelled ci-priority (input priority) builds on the
+    # self-hosted Windows-Build runner instead, which does not wait for a
+    # hosted runner and sits next to the GPU test boards.
+    runs-on: ${{ inputs.priority && fromJSON('["self-hosted", "Windows", "X64", "Windows-Build"]') || 'windows-2022' }}
     # Only pull-request runs share a group per ref (a newer commit replaces
     # the older one). Push and merge-queue runs get a group per run: a group
     # holds one running and one pending job, so several main pushes sharing
@@ -39,12 +48,13 @@ jobs:
       SCCACHE_PREFIX: sccache-windows-mock-v2
 
     steps:
-      # Staging probe for the self-hosted Windows-Build runner. Unlike a
-      # GitHub-hosted VM, its runner.workspace survives between jobs, and the
-      # real and RMT builds share build.py's default build and install trees.
-      # Start every job from an empty workspace (keeping only the checkout)
-      # so each build is timed from the same cold state as a hosted runner.
+      # Unlike a GitHub-hosted VM, the self-hosted Windows-Build runner keeps
+      # runner.workspace between jobs, and the real and RMT builds share
+      # build.py's default build and install trees. Start every job there
+      # from an empty workspace (keeping only the checkout) so no stale
+      # build or install output leaks into the package.
       - name: Clean persistent self-hosted workspace
+        if: runner.environment == 'self-hosted'
         shell: pwsh
         run: |
           $ws = "${{ runner.workspace }}"
