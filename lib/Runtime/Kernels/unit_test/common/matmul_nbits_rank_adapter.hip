@@ -91,7 +91,7 @@ extern "C" int hipdnn_ut_nbits_config(const UtNbitsShape* shape, int id, UtNbits
       const auto& c = kWmmaI8Configs[id];
       if (c.bn > s.n * 2) return -2;
       config.bm = c.bm; config.bn = c.bn; config.swizzle = c.swizzle_n;
-      config.wt_m = 2; config.wt_n = 2; config.bk = 8;
+      config.wt_m = 2; config.wt_n = 2; config.bk = c.bm / 4;
     } else {
       if (id >= (s.bits == 2 ? kNumWmmaU2Configs : kNumWmmaU3Configs)) return -2;
       // Both retained tables have the same descriptor fields, but different types.
