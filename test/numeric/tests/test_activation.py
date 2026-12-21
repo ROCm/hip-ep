@@ -312,6 +312,28 @@ class TestElu:
         actual, expected = model_runner.run_sample(model, [x])
         compare_outputs(actual, expected, atol=atol, rtol=rtol)
 
+    def test_elu_f16_near_zero_and_large_alpha(self, model_runner):
+        """f16 negative branch runs in f32 so near-zero negative inputs do not
+        round exp(x) to 1 (returning 0) and an f32 alpha beyond f16 max does
+        not round to inf when the final product fits in f16."""
+        near_zero = np.array(
+            [[-1e-4, -2e-4, -5e-4, -1e-3, -2e-3, 0.0, 1e-4, 12.0]],
+            dtype=np.float16,
+        )
+        model_default = _make_unary_model("Elu", np.float16, list(near_zero.shape))
+        actual, expected = model_runner.run_sample(model_default, [near_zero])
+        compare_outputs(actual, expected, atol=1e-6, rtol=2e-3)
+
+        large_alpha_x = np.array(
+            [[-1e-4, -2e-4, -5e-4, -1e-3, -5e-3, -0.1, 0.0, 1.0]],
+            dtype=np.float16,
+        )
+        model_large_alpha = _make_unary_model(
+            "Elu", np.float16, list(large_alpha_x.shape), alpha=1e5
+        )
+        actual, expected = model_runner.run_sample(model_large_alpha, [large_alpha_x])
+        compare_outputs(actual, expected, atol=1e-1, rtol=2e-3)
+
 
 def _make_quick_gelu_model(dtype, shape: list[int], alpha=None):
     """com.microsoft.QuickGelu: y = x * sigmoid(alpha * x), alpha default 1.702."""

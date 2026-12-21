@@ -9,12 +9,17 @@
 // one-shot-bufferize aborts with "op was not bufferized".
 //
 // Decomposed into ONNX primitives, like HardSigmoidConversion.cpp, from the
-// pre-lowering loop so Exp/Sub/Mul/Less/Where reach their own converters.
+// pre-lowering loop so Cast/Exp/Sub/Mul/Less/Where reach their own converters.
 // exp(x) overflows to +inf for large x, but Where only selects it for x < 0.
-// f16 and f32 only: see HardSigmoidConversion.cpp for why.
+// f16 and f32 only: see HardSigmoidConversion.cpp for why. For f16, the
+// negative branch is computed in f32 (including alpha) and cast back after
+// multiplication so small negative inputs do not round exp(x) to 1 and an f32
+// alpha outside f16 range does not round to inf before multiplying.
 //
-//   %e = onnx.Exp(%x); %m = onnx.Sub(%e, 1); %n = onnx.Mul(%m, alpha)
-//   %c = onnx.Less(%x, 0); %y = onnx.Where(%c, %n, %x)
+//   f32: %e = onnx.Exp(%x); %m = onnx.Sub(%e, 1); %n = onnx.Mul(%m, alpha)
+//        %c = onnx.Less(%x, 0); %y = onnx.Where(%c, %n, %x)
+//   f16: %x32 = onnx.Cast(%x) : f32; ... in f32 ...; %n = onnx.Cast(%n32) : f16
+//        %c = onnx.Less(%x, 0); %y = onnx.Where(%c, %n, %x)
 //
 //===----------------------------------------------------------------------===//
 
@@ -63,12 +68,12 @@ struct EluDecompose : public mlir::RewritePattern {
     mlir::Location loc = op->getLoc();
     mlir::Value x = op->getOperand(0);
 
-    auto scalar = [&](double value) -> mlir::Value {
+    auto scalar = [&](double value, mlir::FloatType targetType) -> mlir::Value {
       llvm::APFloat converted(value);
       bool losesInfo = false;
-      converted.convert(elemType.getFloatSemantics(),
+      converted.convert(targetType.getFloatSemantics(),
                         llvm::APFloat::rmNearestTiesToEven, &losesInfo);
-      auto type = mlir::RankedTensorType::get({}, elemType);
+      auto type = mlir::RankedTensorType::get({}, targetType);
       mlir::OperationState state(loc, "onnx.Constant");
       state.addTypes(type);
       state.addAttribute("value",
@@ -84,12 +89,27 @@ struct EluDecompose : public mlir::RewritePattern {
       return rewriter.create(state)->getResult(0);
     };
 
-    mlir::Value e = onnxOp("onnx.Exp", resultType, {x});
-    mlir::Value m = onnxOp("onnx.Sub", resultType, {e, scalar(1.0)});
-    mlir::Value neg = onnxOp("onnx.Mul", resultType, {m, scalar(alpha)});
+    mlir::Value neg;
+    if (elemType.isF16()) {
+      mlir::FloatType f32Type = rewriter.getF32Type();
+      auto f32TensorType =
+          mlir::RankedTensorType::get(resultType.getShape(), f32Type);
+      mlir::Value x32 = onnxOp("onnx.Cast", f32TensorType, {x});
+      mlir::Value e = onnxOp("onnx.Exp", f32TensorType, {x32});
+      mlir::Value m =
+          onnxOp("onnx.Sub", f32TensorType, {e, scalar(1.0, f32Type)});
+      mlir::Value n32 =
+          onnxOp("onnx.Mul", f32TensorType, {m, scalar(alpha, f32Type)});
+      neg = onnxOp("onnx.Cast", resultType, {n32});
+    } else {
+      mlir::Value e = onnxOp("onnx.Exp", resultType, {x});
+      mlir::Value m =
+          onnxOp("onnx.Sub", resultType, {e, scalar(1.0, elemType)});
+      neg = onnxOp("onnx.Mul", resultType, {m, scalar(alpha, elemType)});
+    }
     auto condType = mlir::RankedTensorType::get(resultType.getShape(),
                                                 rewriter.getI1Type());
-    mlir::Value lt = onnxOp("onnx.Less", condType, {x, scalar(0.0)});
+    mlir::Value lt = onnxOp("onnx.Less", condType, {x, scalar(0.0, elemType)});
     rewriter.replaceOp(op, onnxOp("onnx.Where", resultType, {lt, neg, x}));
     ++NumEluRewrites;
     return mlir::success();

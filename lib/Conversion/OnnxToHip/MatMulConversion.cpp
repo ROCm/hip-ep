@@ -39,10 +39,33 @@ broadcastMatmulBatch(mlir::PatternRewriter &rewriter, mlir::Location loc,
   llvm::SmallVector<mlir::Operation *> created;
   auto broadcast = [&](mlir::Value &value, mlir::RankedTensorType type) {
     llvm::ArrayRef<int64_t> shape = type.getShape();
-    if (shape.drop_back(2) == llvm::ArrayRef<int64_t>(batch))
+    llvm::ArrayRef<int64_t> valBatch = shape.drop_back(2);
+    if (valBatch == llvm::ArrayRef<int64_t>(batch))
       return;
     llvm::SmallVector<int64_t> target(batch);
     target.append(shape.end() - 2, shape.end());
+    const int64_t rankDiff = static_cast<int64_t>(batch.size()) -
+                             static_cast<int64_t>(valBatch.size());
+    if (rankDiff > 0 &&
+        llvm::all_of(llvm::ArrayRef<int64_t>(batch).take_front(rankDiff),
+                     [](int64_t dim) { return dim == 1; }) &&
+        valBatch == llvm::ArrayRef<int64_t>(batch).drop_front(rankDiff)) {
+      llvm::SmallVector<mlir::ReassociationIndices> reassociation;
+      reassociation.reserve(shape.size());
+      mlir::ReassociationIndices leading;
+      for (int64_t i : llvm::seq<int64_t>(rankDiff + 1))
+        leading.push_back(i);
+      reassociation.push_back(std::move(leading));
+      for (int64_t i : llvm::seq<int64_t>(1, shape.size()))
+        reassociation.push_back({rankDiff + i});
+      auto expandShape = mlir::tensor::ExpandShapeOp::create(
+          rewriter, loc,
+          mlir::RankedTensorType::get(target, type.getElementType()), value,
+          reassociation);
+      created.push_back(expandShape);
+      value = expandShape.getResult();
+      return;
+    }
     auto shapeType = mlir::RankedTensorType::get(
         {static_cast<int64_t>(target.size())}, rewriter.getI64Type());
     auto shapeOp = mlir::arith::ConstantOp::create(
@@ -92,11 +115,11 @@ mlir::LogicalResult MatMulToHip::rewriteVectorOperand(
     mlir::Value a, mlir::Value b, mlir::RankedTensorType aType,
     mlir::RankedTensorType bType, mlir::RankedTensorType resultType,
     int64_t transA, int64_t transB) const {
-  // TransposeMatMulFold only stamps transposes on rank >= 2 operands.
-  if (transA || transB)
-    return rewriter.notifyMatchFailure(op, "matmul.vector_operand_transposed");
   const bool promoteA = aType.getRank() == 1;
   const bool promoteB = bType.getRank() == 1;
+  // Only rank >= 2 operands can carry a last-two-dim transpose.
+  if ((promoteA && transA) || (promoteB && transB))
+    return rewriter.notifyMatchFailure(op, "matmul.vector_operand_transposed");
   llvm::SmallVector<int64_t> aShape(aType.getShape());
   llvm::SmallVector<int64_t> bShape(bType.getShape());
   if (promoteA)
@@ -104,25 +127,52 @@ mlir::LogicalResult MatMulToHip::rewriteVectorOperand(
   if (promoteB)
     bShape.push_back(1);
 
+  // broadcastMatmulBatch only handles static shapes. When A is promoted from a
+  // vector, decline before emitting IR if dynamic extents skip broadcasting A
+  // against a B whose batch dims are not all statically 1.
+  if (promoteA && (!aType.hasStaticShape() || !bType.hasStaticShape()) &&
+      !llvm::all_of(llvm::ArrayRef<int64_t>(bShape).drop_back(2),
+                    [](int64_t dim) { return dim == 1; }))
+    return rewriter.notifyMatchFailure(
+        op, "matmul.vector_a_dynamic_batched_broadcast");
+
   // Validate on the promoted shapes before building anything, so a decline
   // leaves the IR unchanged.
-  FailureOr<llvm::SmallVector<int64_t>> promotedShape =
-      inferMatmulShape(aShape, bShape, [&] { return op->emitError(); });
+  FailureOr<llvm::SmallVector<int64_t>> promotedShape = inferMatmulShape(
+      aShape, bShape, [&] { return op->emitError(); }, transA, transB);
   if (failed(promotedShape))
     return mlir::failure();
   const int64_t promotedRank = promotedShape->size();
   const int64_t targetRank = promotedRank - promoteA - promoteB;
-  if (resultType.getRank() != targetRank)
-    return rewriter.notifyMatchFailure(op, "matmul.vector_result_rank");
+  llvm::SmallVector<int64_t> collapsedShape;
+  collapsedShape.reserve(targetRank);
+  llvm::append_range(collapsedShape,
+                     llvm::ArrayRef<int64_t>(*promotedShape).drop_back(2));
+  if (!promoteA)
+    collapsedShape.push_back((*promotedShape)[promotedRank - 2]);
+  if (!promoteB)
+    collapsedShape.push_back((*promotedShape)[promotedRank - 1]);
+  if (!isResultTypeCompatibleWithInferredShape(resultType, collapsedShape))
+    return rewriter.notifyMatchFailure(op, "matmul.vector_result_shape");
 
   mlir::Location loc = op->getLoc();
   llvm::SmallVector<mlir::ReassociationIndices> pairToVector = {{0, 1}};
   llvm::SmallVector<mlir::Operation *> expanded;
   auto expand = [&](mlir::Value value, llvm::ArrayRef<int64_t> shape,
                     mlir::Type elemType) {
+    llvm::SmallVector<mlir::OpFoldResult> outputShape;
+    for (int64_t dim : shape) {
+      if (mlir::ShapedType::isDynamic(dim)) {
+        auto dimOp = mlir::tensor::DimOp::create(rewriter, loc, value, 0);
+        expanded.push_back(dimOp);
+        outputShape.push_back(dimOp.getResult());
+      } else {
+        outputShape.push_back(rewriter.getIndexAttr(dim));
+      }
+    }
     auto expandOp = mlir::tensor::ExpandShapeOp::create(
         rewriter, loc, mlir::RankedTensorType::get(shape, elemType), value,
-        pairToVector);
+        pairToVector, outputShape);
     expanded.push_back(expandOp);
     return expandOp.getResult();
   };
@@ -132,10 +182,10 @@ mlir::LogicalResult MatMulToHip::rewriteVectorOperand(
     b = expand(b, bShape, bType.getElementType());
   expanded.append(broadcastMatmulBatch(rewriter, loc, context, a, b));
 
-  auto promotedType =
-      mlir::RankedTensorType::get(*promotedShape, resultType.getElementType());
-  FailureOr<mlir::Value> init =
-      createMatmulEmptyTensor(rewriter, loc, promotedType, a, b, 0, 0);
+  auto promotedType = mlir::RankedTensorType::get(
+      *promotedShape, resultType.getElementType(), resultType.getEncoding());
+  FailureOr<mlir::Value> init = createMatmulEmptyTensor(
+      rewriter, loc, promotedType, a, b, transA, transB);
   if (failed(init)) {
     // A declined rewrite must leave the IR as it was.
     for (mlir::Operation *created : llvm::reverse(expanded))
@@ -144,8 +194,8 @@ mlir::LogicalResult MatMulToHip::rewriteVectorOperand(
         op, "matmul destination does not match the operand shapes");
   }
   llvm::SmallVector<mlir::NamedAttribute> attrs = {
-      rewriter.getNamedAttr("transA", rewriter.getI64IntegerAttr(0)),
-      rewriter.getNamedAttr("transB", rewriter.getI64IntegerAttr(0))};
+      rewriter.getNamedAttr("transA", rewriter.getI64IntegerAttr(transA)),
+      rewriter.getNamedAttr("transB", rewriter.getI64IntegerAttr(transB))};
   llvm::SmallVector<mlir::Value> operands = {context, a, b, *init};
   mlir::Value product =
       mlir::hip::MatmulOp::create(rewriter, loc, operands, attrs).getResult(0);
@@ -158,8 +208,16 @@ mlir::LogicalResult MatMulToHip::rewriteVectorOperand(
   if (!collapse.empty())
     for (int64_t dim : llvm::seq<int64_t>(targetRank, promotedRank))
       collapse.back().push_back(dim);
-  rewriter.replaceOpWithNewOp<mlir::tensor::CollapseShapeOp>(op, resultType,
-                                                             product, collapse);
+  auto collapsedType = mlir::RankedTensorType::get(
+      collapsedShape, resultType.getElementType(), resultType.getEncoding());
+  mlir::Value collapsed = mlir::tensor::CollapseShapeOp::create(
+                              rewriter, loc, collapsedType, product, collapse)
+                              .getResult();
+  if (collapsedType != resultType)
+    collapsed =
+        mlir::tensor::CastOp::create(rewriter, loc, resultType, collapsed)
+            .getResult();
+  rewriter.replaceOp(op, collapsed);
   return mlir::success();
 }
 

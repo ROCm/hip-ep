@@ -280,8 +280,15 @@ class TestMatMulVectorOperand:
             ([4, 64], [64], [4], "B"),
             ([64], [64, 32], [32], "A"),  # vector input, matrix weight
             ([64], [2, 64, 32], [2, 32], "A"),  # vector broadcast over B's batch
+            ([64], [64], [], "B"),  # dot product -> rank-0 scalar
         ],
-        ids=["batched_vec_b", "matrix_vec_b", "vec_a_matrix", "vec_a_batched"],
+        ids=[
+            "batched_vec_b",
+            "matrix_vec_b",
+            "vec_a_matrix",
+            "vec_a_batched",
+            "vec_both",
+        ],
     )
     def test_vector_operand(
         self, model_runner, a_shape, b_shape, y_shape, const, dtype
