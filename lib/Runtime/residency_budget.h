@@ -53,8 +53,10 @@ void hipdnn_ep_residency_budget_stats(size_t *budget, size_t *reserved,
 
 // A reclaimer frees device memory it holds so that an allocation of `bytes`
 // can be retried, releasing what it frees from the ledger. It returns the
-// bytes freed, 0 when it has nothing it can free right now. It must not call
-// back into the reclaim registry.
+// bytes freed, 0 when it has nothing it can free right now. It runs on
+// whichever thread is allocating, with the registry lock held, so it must not
+// call back into the registry and must not block on a lock its owner may hold
+// while allocating: it should try-lock and return 0 instead.
 typedef size_t (*hipdnn_ep_residency_reclaimer_t)(void *ctx, size_t bytes);
 
 void hipdnn_ep_residency_register_reclaimer(void *ctx,

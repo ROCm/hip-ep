@@ -275,10 +275,9 @@ struct Cache {
   std::optional<hipdnn_ep::QMoELayerCycleNextUse> eviction;
   std::vector<int32_t> demand, victims;
   std::vector<uint8_t> demanded;
-  // Held by a slot-cache wrap_qmoe call from bind to release. Reclaim runs on
-  // any thread that allocates device memory, so it only try-locks: a call on
-  // another thread makes it skip this cache, and a nested allocation on the
-  // calling thread gets in but skips locked_pool.
+  // Held by a slot-cache wrap_qmoe call from bind to release. Reclaim
+  // try-locks it, so a nested allocation on the calling thread gets in and
+  // skips locked_pool.
   std::recursive_mutex mutex;
   // Pool of the wrap_qmoe call between bind and release; reclaim skips it.
   int locked_pool = -1;
