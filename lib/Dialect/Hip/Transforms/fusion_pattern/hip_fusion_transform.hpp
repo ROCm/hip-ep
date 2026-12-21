@@ -360,9 +360,9 @@ canTakeMatmulBias(mlir::PatternRewriter &, mlir::PDLResultList &,
                        (a.getRank() == 2 || matmul.getTransA() == 0));
 }
 
-/// all values share one element type, and GemmLowering accepts it (a bias of
-/// another precision has no single meaning on the fused op, and an integer
-/// matmul cannot be lowered with a bias)
+/// all values (A, B, bias, matmul and add results) share one element type, and
+/// GemmLowering accepts it (a bias of another precision has no single meaning
+/// on the fused op, and an integer matmul cannot be lowered with a bias)
 inline mlir::LogicalResult
 hasOneGemmElementType(mlir::PatternRewriter &, mlir::PDLResultList &,
                       llvm::ArrayRef<mlir::PDLValue> args) {
