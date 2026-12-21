@@ -726,3 +726,55 @@ func.func @cast(%ctx: !hip.context,
       : tensor<2x3x4xf16>
   return %t2 : tensor<2x3x4xf16>
 }
+
+// -----
+
+// Stays: hip.reverse has the same (ctx, input, init) shape as the per-element
+// ops, but reversing axis 1 of the transposed tensor reverses a different axis
+// of the original one, so the transposes must not be removed. Only
+// isPerElementOp can reject it.
+// CHECK-LABEL: func.func @reverse_not_per_element
+// CHECK:       hip.transpose
+// CHECK:       hip.reverse
+// CHECK:       hip.transpose
+func.func @reverse_not_per_element(%ctx: !hip.context,
+                                   %x: tensor<1x49x768xf32>)
+    -> tensor<1x49x768xf32> {
+  %e1 = tensor.empty() : tensor<1x768x49xf32>
+  %t1 = hip.transpose(%ctx) ins(%x : tensor<1x49x768xf32>)
+      outs(%e1 : tensor<1x768x49xf32>) {perm = [0, 2, 1]}
+      : tensor<1x768x49xf32>
+  %e2 = tensor.empty() : tensor<1x768x49xf32>
+  %r = hip.reverse(%ctx) ins(%t1 : tensor<1x768x49xf32>)
+      outs(%e2 : tensor<1x768x49xf32>) {axes = [1]} : tensor<1x768x49xf32>
+  %e3 = tensor.empty() : tensor<1x49x768xf32>
+  %t2 = hip.transpose(%ctx) ins(%r : tensor<1x768x49xf32>)
+      outs(%e3 : tensor<1x49x768xf32>) {perm = [0, 2, 1]}
+      : tensor<1x49x768xf32>
+  return %t2 : tensor<1x49x768xf32>
+}
+
+// -----
+
+// Stays: hip.trilu keeps a triangle of the last two dimensions, which a
+// transpose swaps, so it does not commute with one.
+// CHECK-LABEL: func.func @trilu_not_per_element
+// CHECK:       hip.transpose
+// CHECK:       hip.trilu
+// CHECK:       hip.transpose
+func.func @trilu_not_per_element(%ctx: !hip.context,
+                                 %x: tensor<2x4x4xf32>) -> tensor<2x4x4xf32> {
+  %e1 = tensor.empty() : tensor<2x4x4xf32>
+  %t1 = hip.transpose(%ctx) ins(%x : tensor<2x4x4xf32>)
+      outs(%e1 : tensor<2x4x4xf32>) {perm = [0, 2, 1]}
+      : tensor<2x4x4xf32>
+  %e2 = tensor.empty() : tensor<2x4x4xf32>
+  %t = hip.trilu(%ctx) ins(%t1 : tensor<2x4x4xf32>)
+      outs(%e2 : tensor<2x4x4xf32>) {k = 0 : si64, upper = 1 : si64}
+      : tensor<2x4x4xf32>
+  %e3 = tensor.empty() : tensor<2x4x4xf32>
+  %t2 = hip.transpose(%ctx) ins(%t : tensor<2x4x4xf32>)
+      outs(%e3 : tensor<2x4x4xf32>) {perm = [0, 2, 1]}
+      : tensor<2x4x4xf32>
+  return %t2 : tensor<2x4x4xf32>
+}
