@@ -47,8 +47,9 @@ FP32 ranges and forward marks with the corresponding shipped table.
 - **gfx1201:** the FP32 schedule is generated from the five encodings'
   timings with `schedule_generate.py --epsilon 0.0440 0.0377 --band-edges 16
   --m-rule midpoint --midpoint-margin 0.15 --forward-margin 0.4 --previous
-  sources/gfx1201-f32-t41.lut.json` (noise thresholds: nearest-rank p95 of a
-  repeated built-in run at every point of the five sweeps, pooled per band).
+  sources/gfx1201-f32-t41.lut.json --measured-reach 0.15` (noise
+  thresholds: nearest-rank p95 of a repeated built-in run at every point of
+  the five sweeps, pooled per band).
   The encodings cover the built-in FP32 kernel families at small M: row tiles
   (Q4_K, Q1_0), codebook row tiles (IQ2_XXS), ordinary rows (IQ1_S) and
   split-half row tiles (Q6_K). A new
@@ -73,9 +74,16 @@ FP32 ranges and forward marks with the corresponding shipped table.
   kept points also change the choice for some shapes the table does not
   list.
   Measuring M = 2 to 14 keeps every midpoint range between measured row
-  counts. FP16 keeps the built-in schedule: its earlier measured entries
-  covered single row counts and were never scored, so they return only
-  regenerated with ranges and scored.
+  counts. A shape measured only below the sweep's largest M ends its ranges
+  at 1.15 times its largest measured M (`--measured-reach 0.15`), and larger
+  M keep the built-in schedule. The vocabulary-sized shapes (N = 100,352 to
+  262,208) were measured only up to M = 14; without the limit their M = 14
+  choice, the 32x32 tile, served every M up to 65,536, including prefill row
+  counts where it ran at about a quarter of GGML Vulkan's speed. They now end
+  at M = 16. The other shapes were measured up to the sweep's largest M,
+  16,384, and keep their ranges to 65,536. FP16 keeps the built-in schedule:
+  its earlier measured entries covered single row counts and were never
+  scored, so they return only regenerated with ranges and scored.
 
 The gfx1151 schedule was measured with Q4_K weights and the gfx1201 schedule
 with five encodings; the encodings only select which timings an entry must
@@ -147,8 +155,10 @@ measured at the 123 corpus shapes with T40's row counts plus M = 2 to 6, 9,
 The gfx1151 Q4_K schedule is generated with midpoint ranges
 (`schedule_generate.py --m-rule midpoint`): a measured choice covers the row
 counts whose log is closer to its M than to the neighbouring measured M's,
-and the largest measured M's choice holds above it up to M = 65,536. Above
-that cap the built-in schedule applies: every range's launch grid must be
+and the largest measured M's choice holds above it up to M = 65,536 (gfx1201:
+up to 1.15 times the largest measured M of a shape measured below the sweep's
+largest M). Above that the built-in schedule applies: every range's launch
+grid must be
 provable at link time, and the host launch plan cannot evaluate the grid-limit
 check for a live M. For an (N, K) a table does not list, the packed compiler
 uses the nearest listed shape of the same output storage

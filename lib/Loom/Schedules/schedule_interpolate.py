@@ -56,6 +56,8 @@ allows it (schedule_generate.py --previous), and --keep the points that keep
 its choice (schedule_generate.py --keep). A kept point keeps the previous
 forward mark, and a range split around it forwards only its other rows, so
 kept points can change the scores. Every --encoding must be measured.
+--measured-reach limits the midpoint profile's ranges as the generator does
+(schedule_generate.py --measured-reach); the exact profile is unaffected.
 """
 
 import argparse
@@ -251,6 +253,13 @@ def main():
         type=Path,
         help="FP32 (n, k, m) points that keep the --previous table's choice",
     )
+    parser.add_argument(
+        "--measured-reach",
+        type=Fraction,
+        help="midpoint profile: end the ranges of each shape measured below "
+        "the sweep's largest M at (1 + this) times its largest measured M "
+        "(schedule_generate.py --measured-reach)",
+    )
     parser.add_argument("--epsilon", nargs="+", type=Fraction, required=True)
     parser.add_argument("--band-edges", nargs="*", type=int, default=[])
     parser.add_argument("--agreement", type=Path, help="table for the tiebreak")
@@ -308,6 +317,7 @@ def main():
             args.midpoint_margin,
             previous,
             keep,
+            args.measured_reach if m_rule == "midpoint" else None,
         )
         return json.loads(raw)["policies"][args.policy]
 

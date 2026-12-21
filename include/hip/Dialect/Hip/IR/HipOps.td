@@ -3130,19 +3130,34 @@ def Hip_MaxOp : Hip_DpsOp_Broadcast<"max",
 }
 
 def Hip_MiopenSoftmaxOp : Hip_DpsOp_AutoReifyInfer<"miopen.softmax"> {
-  let summary = "Softmax via miopenSoftmaxForward_V2 (row-wise, last dim)";
+  let summary = "Softmax over one axis of the input (last axis by default)";
   let description = [{
-    Softmax over the last dim of a float tensor. `log_output` makes it a log
-    softmax, x - max - log(sum(exp(x - max))), computed by the same kernels
-    without forming the probabilities. With the `qdq_*` attributes (see
-    Hip_QdqIoAttrs) `input` and `output` hold quantized codes of one 8- or
-    16-bit type and the kernel dequantizes and quantizes them itself; there
-    is no log softmax with quantized I/O.
+    Normalizes `input` over `axis`. `axis` is a non-negative dimension index,
+    or -1 for the last dimension. The default is -1.
+
+    With the input viewed as [outer, axis_len, inner], the last axis is the
+    contiguous row case (`inner == 1`). Any other axis lowers to the strided
+    runtime entry point, which reads `inner` elements apart.
+
+    `log_output` makes it a log softmax, x - max - log(sum(exp(x - max))),
+    computed by the same row kernels without forming the probabilities (last
+    axis only). With the `qdq_*` attributes (see Hip_QdqIoAttrs) `input` and
+    `output` hold quantized codes of one 8- or 16-bit type and the kernel
+    dequantizes and quantizes them itself (last axis only; there is no log
+    softmax with quantized I/O).
+
+    Example:
+    ```mlir
+    hip.miopen.softmax(%ctx) ins(%x : memref<1x30x512x512xf32, 1>)
+                             outs(%y : memref<1x30x512x512xf32, 1>)
+                             {axis = 1 : i64}
+    ```
   }];
   let arguments = !con((ins
     Hip_ContextType:$ctx,
     Hip_TensorOrMemRef:$input,
     Hip_TensorOrMemRef:$output,
+    DefaultValuedAttr<I64Attr, "-1">:$axis,
     DefaultValuedAttr<BoolAttr, "false">:$log_output
   ), Hip_QdqIoAttrs);
   // result_tensors inherited from Hip_DpsOp
@@ -3150,8 +3165,10 @@ def Hip_MiopenSoftmaxOp : Hip_DpsOp_AutoReifyInfer<"miopen.softmax"> {
   let builders = [
     OpBuilder<(ins "::mlir::Value":$ctx, "::mlir::Value":$input,
                    "::mlir::Value":$output,
-                   CArg<"bool", "false">:$log_output), [{
+                   CArg<"bool", "false">:$log_output,
+                   CArg<"int64_t", "-1">:$axis), [{
       build($_builder, $_state, ctx, input, output,
+            $_builder.getI64IntegerAttr(axis),
             $_builder.getBoolAttr(log_output), ::mlir::FloatAttr(),
             ::mlir::IntegerAttr(), ::mlir::FloatAttr(), ::mlir::IntegerAttr());
     }]>

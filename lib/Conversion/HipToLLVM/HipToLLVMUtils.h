@@ -112,6 +112,7 @@ inline constexpr const char *kWrapHyperConnectionPostMixNorm =
 inline constexpr const char *kMiopenAdd = "hip_miopen_add";
 inline constexpr const char *kMiopenMul = "hip_miopen_mul";
 inline constexpr const char *kSoftmaxTyped = "hip_softmax_typed";
+inline constexpr const char *kSoftmaxStrided = "hip_softmax_strided_typed";
 inline constexpr const char *kLogSoftmaxTyped = "hip_log_softmax_typed";
 // The softmax with quantized I/O: the arguments of hip_softmax_typed and
 // the four of appendQdqIoArgs.

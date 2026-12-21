@@ -15,6 +15,7 @@
 
 // RUN: hip-mlir-opt %s --convert-hip-to-llvm | FileCheck %s
 
+// CHECK-DAG: llvm.func @hip_softmax_strided_typed(!llvm.ptr, !llvm.ptr, !llvm.ptr, i64, i64, i64, i64)
 // CHECK-DAG: llvm.func @hip_softmax_typed(!llvm.ptr, !llvm.ptr, !llvm.ptr, i64, i64, i64)
 // CHECK-DAG: llvm.func @hip_log_softmax_typed(!llvm.ptr, !llvm.ptr, !llvm.ptr, i64, i64, i64)
 // CHECK-DAG: llvm.func @hip_softmax_typed_qdq(!llvm.ptr, !llvm.ptr, !llvm.ptr, i64, i64, i64, f32, i64, f32, i64)
@@ -58,6 +59,30 @@ module {
                          %output: memref<4x4096xf32, 1>) {
     hip.miopen.softmax(%ctx) ins(%input : memref<4x4096xf32, 1>)
                              outs(%output : memref<4x4096xf32, 1>)
+    return
+  }
+
+  // A non-last axis is the strided entry point: outer = product of the dims
+  // before the axis, axis_len = the axis, inner = product of the dims after it.
+  // CHECK-LABEL: llvm.func @softmax_axis1_strided
+  // CHECK: llvm.call @hip_softmax_strided_typed(%{{.*}}, %{{.*}}, %{{.*}}, %{{.*}}, %{{.*}}, %{{.*}}, %{{.*}})
+  // CHECK-NOT: llvm.call @hip_softmax_typed
+  func.func @softmax_axis1_strided(%ctx: !hip.context,
+                                   %input: memref<2x8x64xf32, 1>,
+                                   %output: memref<2x8x64xf32, 1>) {
+    hip.miopen.softmax(%ctx) ins(%input : memref<2x8x64xf32, 1>)
+                             outs(%output : memref<2x8x64xf32, 1>) {axis = 1 : i64}
+    return
+  }
+
+  // CHECK-LABEL: llvm.func @softmax_last_explicit
+  // CHECK: llvm.call @hip_softmax_typed(%{{.*}}, %{{.*}}, %{{.*}}, %{{.*}}, %{{.*}}, %{{.*}})
+  // CHECK-NOT: llvm.call @hip_softmax_strided_typed
+  func.func @softmax_last_explicit(%ctx: !hip.context,
+                                   %input: memref<2x8x64xf32, 1>,
+                                   %output: memref<2x8x64xf32, 1>) {
+    hip.miopen.softmax(%ctx) ins(%input : memref<2x8x64xf32, 1>)
+                             outs(%output : memref<2x8x64xf32, 1>) {axis = 2 : i64}
     return
   }
 
