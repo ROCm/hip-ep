@@ -1372,15 +1372,18 @@ conv_window3x3_kernel(const __half *__restrict__ x,
     const int img = idx / (kSeg * WH * kWmma);
     const int32_t r = oh0 - 1 + wr;
     const bool rowOk = idx < kWItems && n0 + img < pr.N && r >= 0 && r < H;
-    const _Float16 *src = xh + ((n0 + img) * pr.Cin + c0 + c) * pr.inPlane +
-                          static_cast<int64_t>(r) * pr.in1;
+    // An offset, not a pointer: off a row or past the batch it would point
+    // outside the input.
+    const int64_t off = ((n0 + img) * pr.Cin + c0 + c) * pr.inPlane +
+                        static_cast<int64_t>(r) * pr.in1;
     half8 v = static_cast<half8>(0.0f);
     if (s < TW / 8) {
       const int32_t col = ow0 + s * 8;
-      if (rowOk && col < W) v = *reinterpret_cast<const half8 *>(src + col);
+      if (rowOk && col < W)
+        v = *reinterpret_cast<const half8 *>(xh + off + col);
     } else {
       const int32_t col = ow0 - 1 + (s == TW / 8 ? 0 : WW - 1);
-      if (rowOk && col >= 0 && col < W) v[0] = src[col];
+      if (rowOk && col >= 0 && col < W) v[0] = xh[off + col];
     }
     return v;
   };
@@ -1437,20 +1440,20 @@ conv_window3x3_kernel(const __half *__restrict__ x,
         const int img = idx / (kSeg * WH * kWmma);
         const int32_t r = oh0 - 1 + wr;
         const bool rowOk = n0 + img < pr.N && r >= 0 && r < H;
-        const _Float16 *src =
-            xh + ((n0 + img) * pr.Cin + c0 + c) * pr.inPlane +
-            static_cast<int64_t>(r) * pr.in1;
+        const int64_t off = ((n0 + img) * pr.Cin + c0 + c) * pr.inPlane +
+                            static_cast<int64_t>(r) * pr.in1;
         if (s < TW / 8) {
           const int32_t col = ow0 + s * 8;
           half8 v = static_cast<half8>(0.0f);
-          if (rowOk && col < W) v = *reinterpret_cast<const half8 *>(src + col);
+          if (rowOk && col < W)
+            v = *reinterpret_cast<const half8 *>(xh + off + col);
 #pragma unroll
           for (int e = 0; e < 8; ++e) win[img][wr][1 + s * 8 + e][c] = v[e];
         } else {
           const int wc = s == TW / 8 ? 0 : WW - 1;
           const int32_t col = ow0 - 1 + wc;
           win[img][wr][wc][c] = (rowOk && col >= 0 && col < W)
-                                    ? src[col]
+                                    ? xh[off + col]
                                     : static_cast<_Float16>(0.0f);
         }
       }
@@ -1873,31 +1876,45 @@ static void launchDepthwiseForShape(hipStream_t stream, const void *x,
 // Launch
 // ---------------------------------------------------------------------------
 
+// Per-device host caches below hold this many device ordinals; a higher one is
+// queried on every call.
+constexpr int kMaxCachedDevices = 16;
+
 // Compute units the driver reports. On RDNA this counts WGPs rather than CUs (a
 // 40-CU 8060S reports 20), so it is only ever usable as a relative "how wide is
-// this part" figure -- never to derive an absolute CU count.
+// this part" figure -- never to derive an absolute CU count. Cached per device
+// ordinal; a failed query is not cached, and clears the error it left so the
+// check after the launch does not report it.
 static int deviceUnitCount() {
-  static const int units = [] {
-    int dev = 0;
-    hipDeviceProp_t prop{};
-    if (hipGetDevice(&dev) != hipSuccess ||
-        hipGetDeviceProperties(&prop, dev) != hipSuccess ||
-        prop.multiProcessorCount <= 0)
-      return 16; // assume a small part rather than over-tiling a big one
-    return prop.multiProcessorCount;
-  }();
-  return units;
+  static int cached[kMaxCachedDevices] = {}; // 0 == not queried yet
+  int dev = 0;
+  hipDeviceProp_t prop{};
+  if (hipGetDevice(&dev) != hipSuccess || dev < 0) {
+    (void)hipGetLastError();
+    return 16; // assume a small part rather than over-tiling a big one
+  }
+  if (dev < kMaxCachedDevices && cached[dev] > 0) return cached[dev];
+  if (hipGetDeviceProperties(&prop, dev) != hipSuccess ||
+      prop.multiProcessorCount <= 0) {
+    (void)hipGetLastError();
+    return 16;
+  }
+  if (dev < kMaxCachedDevices) cached[dev] = prop.multiProcessorCount;
+  return prop.multiProcessorCount;
 }
 
 constexpr int kBK = 16;
 
 // Which kernel a shape landed on. Only the pick, so that a model run under
 // HIPDNN_EP_DEBUG can be tallied by kernel without re-deriving the ladder.
-static inline void logPick(const char *what, const ConvParams &pr) {
+// `detail` names the instance after the pick and its space, so a tally by
+// pick= still counts every instance of a kernel together.
+static inline void logPick(const char *what, const ConvParams &pr,
+                           const char *detail = "") {
   CUSTOM_KERNELS_DEBUG_LOG(
-      "[custom_kernels] hip_conv pick=%s Cin/g=%lld M/g=%lld out=[%lld,%lld] "
-      "k=[%lld,%lld] s=[%lld,%lld]\n",
-      what, (long long)pr.CinPerGroup, (long long)pr.MPerGroup,
+      "[custom_kernels] hip_conv pick=%s%s Cin/g=%lld M/g=%lld "
+      "out=[%lld,%lld] k=[%lld,%lld] s=[%lld,%lld]\n",
+      what, detail, (long long)pr.CinPerGroup, (long long)pr.MPerGroup,
       (long long)pr.out0, (long long)pr.out1, (long long)pr.k0,
       (long long)pr.k1, (long long)pr.s0, (long long)pr.s1);
 }
@@ -2017,15 +2034,31 @@ static bool planFp16Split(const ConvParams &pr, int64_t blocks, int64_t total,
   return true;
 }
 
-// Adds the split-K slices (and the bias) into y, as for the scalar tiles.
-static void launchFp16SplitReduce(hipStream_t stream, const void *bias, void *y,
-                                  float *ws, const ConvParams &pr, int split) {
+// Adds the split-K slices (and the bias) into y, as for the scalar tiles. Not
+// launched if the partial-sum kernel `what` failed to launch, since the slices
+// would be stale. Errors are peeked, not cleared: launch() returns them.
+static void launchFp16SplitReduce(hipStream_t stream, const char *what,
+                                  const void *bias, void *y, float *ws,
+                                  const ConvParams &pr, int split) {
+  const hipError_t perr = hipPeekAtLastError();
+  if (perr != hipSuccess) {
+    fprintf(stderr,
+            "[custom_kernels] hip_conv %s+splitk partial-sum launch failed, "
+            "reduce not launched: %s\n",
+            what, hipGetErrorString(perr));
+    return;
+  }
   const int64_t total = pr.N * pr.Cout * pr.Nout;
   hipLaunchKernelGGL(conv_splitk_reduce_kernel<__half>,
                      dim3(static_cast<unsigned>((total + 255) / 256)),
                      dim3(256), 0, stream, ws,
                      static_cast<const __half *>(bias), static_cast<__half *>(y),
                      total, split, pr.Cout, pr.Nout);
+  const hipError_t rerr = hipPeekAtLastError();
+  if (rerr != hipSuccess)
+    fprintf(stderr,
+            "[custom_kernels] hip_conv %s+splitk reduce launch failed: %s\n",
+            what, hipGetErrorString(rerr));
 }
 
 template <int BM, int BN, int WM, int WN>
@@ -2061,7 +2094,8 @@ static void launchWmma(hipStream_t stream, const void *x, const void *w,
                          static_cast<const __half *>(w),
                          static_cast<const __half *>(bias),
                          static_cast<__half *>(y), ws, pr);
-      if (split > 1) launchFp16SplitReduce(stream, bias, y, ws, pr, split);
+      if (split > 1)
+        launchFp16SplitReduce(stream, "wmma", bias, y, ws, pr, split);
       return;
     }
   }
@@ -2070,7 +2104,8 @@ static void launchWmma(hipStream_t stream, const void *x, const void *w,
                      static_cast<const __half *>(w),
                      static_cast<const __half *>(bias),
                      static_cast<__half *>(y), ws, pr);
-  if (split > 1) launchFp16SplitReduce(stream, bias, y, ws, pr, split);
+  if (split > 1)
+    launchFp16SplitReduce(stream, "wmma", bias, y, ws, pr, split);
 }
 
 constexpr int kWinKMax = 3; // largest kernel extent the window kernel stages
@@ -2112,25 +2147,33 @@ static void launchWindow(hipStream_t stream, const void *x, const void *w,
                      static_cast<const __half *>(w),
                      static_cast<const __half *>(bias),
                      static_cast<__half *>(y), ws, pr);
-  if (split > 1) launchFp16SplitReduce(stream, bias, y, ws, pr, split);
+  if (split > 1)
+    launchFp16SplitReduce(stream, "window", bias, y, ws, pr, split);
 }
 
 // How many blocks of a window3x3 kernel one WGP holds at once, by its VGPRs
 // (1024 per lane on the smallest gfx11 SIMD, four SIMDs) and its LDS (128 KB
-// per WGP on gfx11); 0 if the attributes are unavailable, which leaves the
-// split only its two-slice floor where that applies. Parts with more VGPRs per
-// SIMD hold more blocks than this, so there the split aims low.
-// It counts at most eight waves per SIMD. More resident blocks than that did
-// not pay for more slices: when the 8x40 strip's VGPRs fell from 98 to 83 and
-// allowed ten, aiming for them cut 40x40 512->64 into eight slices instead of
-// four (1.04x as long) and the 40x40 128-channel grids into four instead of
-// two (1.14x).
+// per WGP on gfx11); 0 if the attributes are unavailable, and then the grid
+// runs unsplit. Parts with more VGPRs per SIMD hold more blocks than this, so
+// there the split aims low.
+// It counts at most eight waves per SIMD: more resident blocks than that do not
+// pay for more slices.
 // HIP's occupancy query charges one CU's LDS to a whole WGP on RDNA (see
 // kv_pareto_k8v8.hip), so it is not used.
-static int window3x3BlocksPerWgp(const void *kernel, int threads) {
+// The attributes can differ between devices, so `cached` (one array per kernel)
+// holds the count plus one per device ordinal; a failed query is not cached.
+static int window3x3BlocksPerWgp(const void *kernel, int threads,
+                                 int (&cached)[kMaxCachedDevices]) {
+  int dev = 0;
   hipFuncAttributes a{};
+  // launch() reads hipGetLastError() after dispatch to judge the kernel, so a
+  // failed query clears the error it left.
+  if (hipGetDevice(&dev) != hipSuccess || dev < 0) {
+    (void)hipGetLastError();
+    return 0;
+  }
+  if (dev < kMaxCachedDevices && cached[dev] > 0) return cached[dev] - 1;
   if (hipFuncGetAttributes(&a, kernel) != hipSuccess || a.numRegs <= 0) {
-    // launch() reads hipGetLastError() after dispatch to judge the kernel.
     (void)hipGetLastError();
     return 0;
   }
@@ -2140,25 +2183,20 @@ static int window3x3BlocksPerWgp(const void *kernel, int threads) {
   const int byLds = a.sharedSizeBytes > 0
                         ? static_cast<int>((128 << 10) / a.sharedSizeBytes)
                         : byRegs;
-  return byRegs < byLds ? byRegs : byLds;
+  const int perWgp = byRegs < byLds ? byRegs : byLds;
+  if (dev < kMaxCachedDevices) cached[dev] = perWgp + 1;
+  return perWgp;
 }
 
 // A 3x3 window grid of at most one block per CU cuts its input channels into
 // slices, as planFp16Split does for the other WMMA kernels, but it aims for the
 // blocks the device holds at once instead of two blocks per CU. The slices
 // read disjoint parts of the filter, so the traffic stays the same and more
-// blocks read it: the 8x8 1280-channel SD layer with one image makes 20 blocks
-// and takes two slices, 40x40 512->64 makes 5 and takes four. On a 40-CU
-// gfx1151 two blocks per CU cut 40x40 512->64 into sixteen slices (1.36x
-// slower) and the 8x8 1280-channel layer with two images into four (1.37x
-// slower). A grid that already fills the blocks held at once runs unsplit:
-// two slices took 16x16 2560->1280 with two images (20 blocks, 20 held) 1.2x
-// as long once its blocks prefetch, and the 48x48 128-channel grid with two
-// images 1.3x. Without prefetch a block waits on every slice's loads, and from
-// 256 input channels such a grid still takes at least two slices: unsplit,
-// 40x40 512->256 (20 blocks, 20 held) took 1.1x as long from a cold cache. A
-// slice keeps at least 32 input channels. docs/design/conv-split-k.md has the
-// measurements.
+// blocks read it. A grid that already fills the blocks held at once runs
+// unsplit, except without prefetch: there a block waits on every slice's
+// loads, and from 256 input channels the grid still takes at least two
+// slices. A slice keeps at least 32 input channels.
+// docs/design/conv-split-k.md has the measurements.
 constexpr int64_t kWin3MinSliceCin = 2 * kWmma;
 
 template <int BM, int TH, int TW, int IMGS, int WM, int WN, bool PF>
@@ -2168,17 +2206,18 @@ static void launchWindow3x3(hipStream_t stream, const void *x, const void *w,
   constexpr int threads =
       (BM / (WM * kWmma)) * ((IMGS * TH * TW) / (WN * kWmma)) * 32;
   // The window kernels need WMMA, so the device is RDNA: two CUs per WGP.
-  static const int perWgp = window3x3BlocksPerWgp(
+  static int perWgpCache[kMaxCachedDevices] = {};
+  const int perWgp = window3x3BlocksPerWgp(
       reinterpret_cast<const void *>(
           &conv_window3x3_kernel<BM, TH, TW, IMGS, WM, WN, PF, false>),
-      threads);
+      threads, perWgpCache);
   ConvParams pr = withWindow3x3Grid(base, BM, TH, TW);
   const int64_t imgBlocks = (pr.N + IMGS - 1) / IMGS;
   const int64_t blocks = pr.nBlkM * pr.nBlkN * imgBlocks;
   const int64_t held = env.cus / 2 * perWgp;
   const int64_t sliceBytes = pr.N * pr.Cout * pr.Nout * 4;
   SliceSplit sp{1, 0};
-  if (blocks <= env.cus)
+  if (blocks <= env.cus && held > 0)
     sp = sliceSplit(blocks, pr.Cin, kWmma, kWin3MinSliceCin,
                     !PF && pr.Cin >= 256 && held < 2 * blocks ? 2 * blocks
                                                               : held,
@@ -2189,7 +2228,11 @@ static void launchWindow3x3(hipStream_t stream, const void *x, const void *w,
   const int split = ws ? sp.split : 1;
   pr.kSplit = split;
   pr.kChunk = ws ? sp.chunk : 0;
-  logPick(ws ? "window3x3+splitk" : "window3x3", pr);
+  char inst[64] = "";
+  if (custom_kernels_debug_enabled())
+    snprintf(inst, sizeof(inst), " tile=%dx%dx%d imgs=%d wm=%d pf=%d", BM, TH,
+             TW, IMGS, WM, PF ? 1 : 0);
+  logPick(ws ? "window3x3+splitk" : "window3x3", pr, inst);
   const dim3 grid(static_cast<unsigned>(pr.nBlkM * pr.nBlkN),
                   static_cast<unsigned>(split),
                   static_cast<unsigned>(imgBlocks));
@@ -2201,7 +2244,7 @@ static void launchWindow3x3(hipStream_t stream, const void *x, const void *w,
     hipLaunchKernelGGL(
         (conv_window3x3_kernel<BM, TH, TW, IMGS, WM, WN, PF, true>), grid,
         dim3(threads), 0, stream, xh, wh, bh, yh, ws, pr);
-    launchFp16SplitReduce(stream, bias, y, ws, pr, split);
+    launchFp16SplitReduce(stream, "window3x3", bias, y, ws, pr, split);
   } else {
     hipLaunchKernelGGL(
         (conv_window3x3_kernel<BM, TH, TW, IMGS, WM, WN, PF, false>), grid,
@@ -2229,8 +2272,9 @@ static bool window3x3Eligible(const ConvParams &pr, const void *x,
                               const void *w) {
   const uintptr_t align = reinterpret_cast<uintptr_t>(x) |
                           reinterpret_cast<uintptr_t>(w);
-  return pr.group == 1 && pr.k0 == 3 && pr.k1 == 3 && pr.k2 == 1 &&
-         pr.in2 == 1 && pr.out2 == 1 && pr.s0 == 1 && pr.s1 == 1 &&
+  return pr.innerAxis == 1 && pr.group == 1 && pr.k0 == 3 && pr.k1 == 3 &&
+         pr.k2 == 1 && pr.in2 == 1 && pr.out2 == 1 && pr.s0 == 1 &&
+         pr.s1 == 1 &&
          pr.d0 == 1 && pr.d1 == 1 && pr.p0 == 1 && pr.p1 == 1 &&
          pr.out0 == pr.in0 && pr.out1 == pr.in1 && pr.in1 % 8 == 0 &&
          pr.Cin % kWmma == 0 && pr.Cin >= 128 && pr.MPerGroup >= 64 &&
@@ -2240,9 +2284,12 @@ static bool window3x3Eligible(const ConvParams &pr, const void *x,
 // Whether the window kernel can run this shape at all. Everything here is a
 // correctness gate, not a profitability one: the window extent has to be a
 // compile-time constant for it to be an LDS array, which pins stride, dilation
-// and the largest kernel extent.
+// and the largest kernel extent. Rank 2 takes the caller's rank as well as the
+// third axis's extents: a rank-3 conv whose last axis has extent 1 can still
+// stride or pad it.
 static bool windowEligible(const ConvParams &pr) {
-  return pr.k2 == 1 && pr.in2 == 1 && pr.out2 == 1 && // rank 2
+  return pr.innerAxis == 1 && pr.k2 == 1 && pr.in2 == 1 &&
+         pr.out2 == 1 && // rank 2
          pr.s0 == 1 && pr.s1 == 1 && pr.d0 == 1 && pr.d1 == 1 &&
          pr.k0 >= 1 && pr.k0 <= kWinKMax && pr.k1 >= 1 && pr.k1 <= kWinKMax &&
          pr.kvol > 1; // a 1x1 has nothing to amortise and no halo to pay for
@@ -2345,7 +2392,9 @@ bool launchWmmaIfProfitable<__half>(hipStream_t stream, const void *x,
   // than 256 input channels keeps it off too: split, each block walks only a
   // few slices, too few for the next one's load to have anything to hide
   // behind, and with prefetch the 24x24 maps with 128 and 256 channels took up
-  // to 1.3x as long.
+  // to 1.3x as long. The grid is counted in 64-row blocks of one image each,
+  // so the two-image 8x8 tile, whose blocks hold two, keeps prefetch off only
+  // up to half a block per CU.
   //
   // Where prefetch is on, row blocks share a window, so a wave takes
   // two fragment rows to reuse each window fragment, and on the 16- to
@@ -2353,11 +2402,9 @@ bool launchWmmaIfProfitable<__half>(hipStream_t stream, const void *x,
   // channels -- when it leaves no partial row block and still makes enough
   // blocks to keep half the device busy. One image on an 8x8 tile already
   // has as many waves as fragment columns, so it keeps one fragment row.
-  // The 8x32 tile short of a 128-row block (320 output channels: SDXL at
-  // 128x128, SD at 64x64) and the 8x40 strip make enough blocks to hide
-  // their loads by occupancy, so they run without prefetch and with one
-  // fragment row: with both, SDXL's 128x128 320-channel conv took 1.15x as
-  // long, and the 40x40 yolov5lu layers up to 1.1x.
+  // The 8x32 tile short of a 128-row block and the 8x40 strip make enough
+  // blocks to hide their loads by occupancy, so they run without prefetch and
+  // with one fragment row.
   if (window3x3Eligible(pr, x, w)) {
     const auto heavy = [&](int64_t th, int64_t tw) {
       return pr.MPerGroup >= 128 &&
@@ -2399,16 +2446,12 @@ bool launchWmmaIfProfitable<__half>(hipStream_t stream, const void *x,
       else
         launchWindow3x3<64, 16, 16, 1, 2, 2, true>(stream, x, w, bias, y, pr,
                                                    env);
+    } else if (heavy(8, 32) && rows128(8, 32)) {
+      launchWindow3x3<128, 8, 32, 1, 2, 4, true>(stream, x, w, bias, y, pr,
+                                                 env);
     } else {
-      if (!heavy(8, 32))
-        launchWindow3x3<64, 8, 32, 1, 1, 4, false>(stream, x, w, bias, y, pr,
-                                                   env);
-      else if (rows128(8, 32))
-        launchWindow3x3<128, 8, 32, 1, 2, 4, true>(stream, x, w, bias, y, pr,
-                                                   env);
-      else
-        launchWindow3x3<64, 8, 32, 1, 1, 4, false>(stream, x, w, bias, y, pr,
-                                                   env);
+      launchWindow3x3<64, 8, 32, 1, 1, 4, false>(stream, x, w, bias, y, pr,
+                                                 env);
     }
     return true;
   }

@@ -26,7 +26,8 @@ within an absolute plus relative tolerance of 2e-3 each:
 - every tile of the 3x3 window kernel (`conv_window3x3_kernel`): two images
   per 8x8 tile, one image per 8x8 tile, 8x8 tiles stacked down a taller map,
   a map shorter than it, and the 8x24, 8x40, 16x8, 16x16 and 8x32 tiles with
-  ragged rows, columns and output-channel blocks;
+  ragged rows, columns and output-channel blocks, each with and without
+  prefetch where the dispatch uses both, and the 128-row blocks;
 - that kernel's split-K. The leaf passes `hip_conv` a workspace for every 3x3
   window shape, as the EP does, and the kernel decides whether to split, so
   model layers take the path they take in a model. A case passes on either
@@ -52,7 +53,10 @@ Each case also checks which kernel ran. The leaf sets `HIPDNN_EP_DEBUG=1`
 before its first call, reads `hip_conv`'s `pick=` diagnostic back (see
 `unit_test/README.md` "Run") and fails a case whose shape names a kernel
 (`window3x3`, or the kernel a gate reject falls to) that did not run; a 3x3
-window shape may also log `+splitk` (see above). Under
+window shape may also log `+splitk` (see above). The 3x3 window kernel names
+its instance after the pick (`tile=64x8x8 imgs=2 wm=2 pf=1`); the leaf
+checks only the pick, so a threshold change that moves a shape to another
+instance of the same kernel still passes. Under
 `hipdnn-kernel-ut.exe` the diagnostic always reaches the leaf, so a case that
 names a kernel and logs no pick fails. Run on its own against the DLL, the
 leaf cannot see the diagnostic; the pick is then not checked and the row's
@@ -65,11 +69,13 @@ plus misaligned tensors and a run without a workspace for the 3x3 window
 shapes. `COVERAGE` only thins the
 shape list: tier1 covers one shape per 3x3 window tile (the 8x8 tile with two
 images, with one image, and stacked down a 20-row map, and the 8x24, 16x8,
-16x16 and 8x32 tiles), one split-K grid and one gate reject; tier2 adds a
+16x16, 8x32 and 8x40 tiles, and the 8x24 and 16x8 tiles with prefetch), one
+split-K grid and one gate reject; tier2 adds a
 single image down a 24-row map, a short map, an odd batch with a ragged
-output-channel block, the 8x40 tile, one whole 16x16 tile, split-K with two
-images and a short last slice and on a 16x16 tile, 128-row 8x24 strips, two
-fragment rows per wave on 16x16 with a ragged channel block, and the width,
+output-channel block, one whole 16x16 tile, split-K with two
+images and a short last slice and on a 16x16 tile with two fragment rows per
+wave, one image on an 8x8 tile with prefetch, 128-row 8x24, 8x32 and 16x16
+blocks, a 16x16 tile with a ragged channel block, and the width,
 input-channel, output-channel, group and stride rejects; tier3 (default) adds model layers (SD1.5 UNet 8x8,
 sd-turbo 8x8 and 32x32, SD at 768 48x48, yolov5lu 40x40 and 80x80). A successful run
 prints one `PASS relL2=...` line per case, `PASS path window3x3 ran` and

@@ -224,6 +224,45 @@ class TestConv:
         actual, expected = model_runner.run_sample(model, [x])
         compare_outputs(actual, expected, atol=1e-2, rtol=1e-2, cos_threshold=0.999)
 
+    def test_conv3d_3x3_padded_unit_axis(self, model_runner):
+        """Rank-5 conv that is 3x3 "same" on D and H but not a 2-D conv.
+
+        The last axis has extent 1 in the input, the kernel and the output, but
+        it is padded (begin 1, end 0) at stride 2, so its one output position
+        samples the padding and every output is the bias alone. The 3x3 window
+        kernels handle rank 2 only and must not take it.
+        """
+        cin, cout, d, h = 128, 64, 8, 8
+        inp = helper.make_tensor_value_info(
+            "input", TensorProto.FLOAT16, [1, cin, d, h, 1]
+        )
+        out = helper.make_tensor_value_info(
+            "output", TensorProto.FLOAT16, [1, cout, d, h, 1]
+        )
+        rng = np.random.default_rng(7)
+        w = rng.uniform(-0.1, 0.1, [cout, cin, 3, 3, 1]).astype(np.float16)
+        b = rng.uniform(-0.1, 0.1, [cout]).astype(np.float16)
+        node = helper.make_node(
+            "Conv",
+            ["input", "weight", "bias"],
+            ["output"],
+            kernel_shape=[3, 3, 1],
+            strides=[1, 1, 2],
+            pads=[1, 1, 1, 1, 1, 0],
+        )
+        model = make_model_from_nodes(
+            [node],
+            [inp],
+            [out],
+            initializers=[
+                numpy_helper.from_array(w, name="weight"),
+                numpy_helper.from_array(b, name="bias"),
+            ],
+        )
+        x = rng.uniform(-1.0, 1.0, [1, cin, d, h, 1]).astype(np.float16)
+        actual, expected = model_runner.run_sample(model, [x])
+        compare_outputs(actual, expected, atol=1e-2, rtol=1e-2, cos_threshold=0.999)
+
 
 class TestConvSplitK:
     """Shapes whose tile grid is far short of the device: a long reduction over few

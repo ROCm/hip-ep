@@ -85,45 +85,22 @@ but with its own target:
   a multiple of 16 channels.
 
 The slices read disjoint parts of the filter, so the split adds blocks without
-adding filter traffic. Measured on the same 40-CU gfx1151 with hipGraph replay,
-each pair interleaved in one process, median of three runs (one in reverse
-order), on 7 model layers and a 48-shape grid of small maps (N 1-2, Cin 128 and
-256, Cout 64 and 128, square maps of 8 to 48):
+adding filter traffic. Measured on a 40-CU gfx1151, each batch of calls queued
+behind a long memset so that only kernel time counts:
 
-| Shape | Blocks | Held | Slices | Slices at two blocks per CU | Speedup over that |
-|---|---|---|---|---|---|
-| 40x40 512->64 | 5 | 20 | 4 | 16 | 1.36x |
-| 8x8 1280->1280, N2 | 24 | 60 | 3 | 4 | 1.37x |
-| 16x16 2560->1280 | 24 | 20 | 2 | 4 | 1.17x |
-| 8x8 2560->1280 | 24 | 60 | 3 | 4 | 0.80x |
-| grid, Cin 256, 32x32, two shapes | 8 | 40 | 4 | 8 | 1.31-1.35x |
-
-Against the two-blocks-per-CU target of the other WMMA kernels, this rule was
-faster on 27 of the 55 shapes, slower on 2 and the same on the rest (geometric
-mean 1.08x). Aiming for `held` without the two-slice floor left grids of `held`
-blocks or more unsplit: 16x16 2560->1280 ran about 1.7x slower than with two
-slices. Two fixed slices for any grid that fills at most half of `held` left
-three grids of one or two blocks over 256 channels slower than
-`conv_window_kernel` (0.72-0.87x), which cuts them into eight slices. A minimum slice of
-64 channels was slower than 32 on the 128-channel grids.
-
-The one shape that loses, 8x8 2560->1280 with one image, prefers four slices,
-while the same grid with 1280 channels and two images prefers three; a rule on
-the grid alone cannot give both.
-
-Once the kernel prefetches its next slice and reuses window fragments, the
-two-slice floor costs more than it saves, and it now holds only without
-prefetch from 256 input channels. Measured again on the same part, with each
-batch of calls queued behind a long memset so that only kernel time counts, on
-52 SD, SDXL, VAE and yolo 3x3 layers and the same 48-shape grid: 16x16
-2560->1280 with two images (20 blocks, 20 held) ran 1.2x faster unsplit than in
-two slices, and the 48x48 128-channel grid with two images 1.3x faster. Without
-prefetch a block waits on every slice's loads, and there the floor still pays
-from 256 input channels: unsplit, 40x40 512->256 (20 blocks, 20 held) took 1.1x
-as long from a cold cache. The eight-wave cap on `held` keeps the split counts
-of the kernels whose VGPRs fell in that change: without it the 8x40 strip, at
-83 VGPRs, counted two blocks per WGP instead of one, cut 40x40 512->64 into
-eight slices and took 1.04x as long, and the 40x40 128-channel grids 1.14x.
+- Against the other WMMA kernels' two blocks per CU: SD's 8x8 2560->1280 with
+  one image (20 blocks, 40 held) runs in two slices instead of four, 1.25x
+  faster; the 16x16 1280- and 2560-channel SD layers (20 held) run unsplit
+  instead of in four, 1.05-1.33x faster. On the other three 8x8 SD layers three
+  slices would be 4-5% faster than two.
+- The two-slice floor pays only without prefetch, where a block waits on every
+  slice's loads: unsplit, 40x40 512->256 (20 blocks, 20 held) takes 1.1x as long
+  from a cold cache. With prefetch, two slices take 16x16 2560->1280 with two
+  images 1.2x as long.
+- Without the eight-wave cap the 8x40 strip would count two blocks per WGP
+  instead of one and cut 40x40 512->64 into eight slices instead of four, 1.04x
+  as long.
+- The reduce adds 4-7 us to a split 8x8 SD layer.
 
 ## Constants
 
