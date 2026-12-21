@@ -15,6 +15,10 @@
 // runtime reaches it as an ordinary external function (see
 // LlvmIrJit::installRuntimeNativeShims).
 //
+// Native model DLLs (the NATIVE artifact mode) link their own copy of
+// hipdnn-ep-tls, so each of them keeps a separate ledger that neither the JIT'd
+// sessions nor the other DLLs see.
+//
 // Deliberately free of HIP calls so the mock runtime and the GPU-free unit test
 // link it unchanged.
 #include <stddef.h>
@@ -25,11 +29,9 @@ extern "C" {
 
 // Set the process budget in bytes. 0 means "accounting only, never reject",
 // which is also the state before the first call. The first call wins: a later
-// explicit value that differs keeps the first and warns, because two sessions
-// of one process sharing a device must agree on one number. A later call with
-// `is_default` non-zero is ignored silently: a default derived from free device
-// memory shrinks as earlier sessions allocate.
-void hipdnn_ep_residency_budget_init(size_t budget_bytes, int is_default);
+// value that differs keeps the first and warns, because two sessions of one
+// process sharing a device must agree on one number.
+void hipdnn_ep_residency_budget_init(size_t budget_bytes);
 
 // Charge `bytes` against the budget. Returns 0 when the charge was taken and
 // non-zero when it would exceed the budget (nothing is charged in that case).
