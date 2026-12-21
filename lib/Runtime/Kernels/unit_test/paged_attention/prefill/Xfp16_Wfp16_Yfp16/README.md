@@ -365,3 +365,42 @@ Every coverage tier includes B=256/257. Prefill additionally checks the
 1024/1025 written-page boundary using page size one. The fused append path
 uses a conservative host bound and retains separate validation/append when
 the cooperative validator would otherwise require serial fallback.
+
+When built against a source supporting shared streaming decode, the original
+Flash comparison catalog also includes explicit `route=stream;` decode tuples.
+The native pin retains that prefix and validates the full geometry. These
+complete calls still include original append/RoPE and use BHSD cache capacity
+strides. Page uses PSHD strides, so matching math and geometry alone does not
+isolate page-table addressing. Prefill streaming pins are rejected.
+
+For two complete entries in one native ranking use
+`HIPDNN_UT_COMPARE_RANK=paired` and
+`HIPDNN_UT_COMPARE_PAIRED_CONFIGS=<CSV>`. The exact header is `side,config`;
+provide exactly two rows with side `page` or `dense` and full native config
+strings. Dense streaming uses `route=stream;wmma=0;splits=...;bkv=0;hb=...;qw=0;mt=0;nd=0`.
+The current linked streaming kernel is used independently of `FLASH_SOURCE`;
+legacy dense arithmetic, append and rotary use the supplied original source.
+This mode retains native correctness, rotation, group totals and priority
+confirmation. Pins/public preparation conflict with ranking as usual.
+
+A dense paired row `route=online;wmma=0;splits=0;bkv=0;hb=0;qw=0;mt=0;nd=0`
+uses the additive production shared online selection. Set
+`HIPDNN_GQA_AUTOTUNE_MODE=online`; preparation and cache fill happen during
+untimed validation, and the actual selected route is logged by the adapter.
+The original source supplies the comparison's legacy paths.
+
+Fixed decode configurations accept legal positive split counts through 64,
+including counts outside the autotune ladder. Scalar decode uses bkv=0,
+mt=0 and hb=0 (or existing D256 grouped hb=1/2/3); streaming uses mt=1 and
+bkv=256/(D/8) with a supported head-group divisor. Candidate enumeration and
+old knob meanings remain unchanged. This permits an exact mapped GQA LUT
+configuration without silently replacing its split count.
+
+Shared-GQA experiments may put two to four complete entries in the paired
+CSV. Dense prefill `route=shared;wmma=0;...` uses the current versioned
+configured entry; `splits=1` selects key-range slicing and `splits=0` is
+unsliced. Dense decode retains `route=stream;...`. The legacy dense route
+still uses the exact `FLASH_SOURCE`. Partial storage is allocated before
+timing. Each entry includes the same rotary and KV-append work; attention-only
+rank measurements are a separate boundary. Unsupported legacy D256 windowed
+prefill has no old fused baseline, and must be reported as N/A.

@@ -23,6 +23,7 @@
 #include <random>
 #include <set>
 #include <sstream>
+#include <fstream>
 #include <stdexcept>
 #include <string>
 #include <thread>
@@ -690,7 +691,7 @@ static void run_compare(const Case& c){
   if(c.error!="none")throw std::invalid_argument("compare requires normal case");
   const char* rank_request=std::getenv("HIPDNN_UT_COMPARE_RANK");
   const std::string rank_side=rank_request?rank_request:"";
-  if(!rank_side.empty()&&rank_side!="page"&&rank_side!="flash")throw std::invalid_argument("compare rank side must be page or flash");
+  if(!rank_side.empty()&&rank_side!="page"&&rank_side!="flash"&&rank_side!="paired")throw std::invalid_argument("compare rank side must be page, flash or paired");
   const bool complete_only=std::getenv("HIPDNN_UT_COMPARE_COMPLETE_ONLY")&&std::string(std::getenv("HIPDNN_UT_COMPARE_COMPLETE_ONLY"))=="1";
   Host h=prepare(c);std::vector<int> active;for(int b=0;b<c.B;++b)if(c.q[b])active.push_back(b);
   if(active.empty())throw std::invalid_argument("compare requires at least one active request");
@@ -745,12 +746,19 @@ static void run_compare(const Case& c){
       q.upload(h.q.data());k.upload(h.k.data());v.upload(h.v.data());keys.upload(dk.data());values.upload(dv.data());lengths.upload(seq.data());
       Buffer common_q(h.q.size()*2),posts(post.size()*4),status(4),page_part(std::max<size_t>(size_t(c.B)*64,size_t(std::max(h.desc.tokens,1))*size_t(gqa_paged_prefill_slices(h.desc,nullptr)))*c.H*(c.D+2)*4,256);
       int zero=0;common_q.upload(h.q_rotated.data());posts.upload(post.data());status.upload(&zero);
+      size_t dense_prefill_bytes=0;
+      if(!kDecode&&c.D==256&&maximum>8192) {
+        int max_q=0;for(int b:active)max_q=std::max(max_q,c.q[b]);
+        if(hipdnn_ut_shared_prefill_workspace_size(batched?A:1,c.H,c.D,max_q,
+            capacity,c.window,&dense_prefill_bytes))throw std::runtime_error("shared prefill workspace query failed");
+      }
+      Buffer dense_prefill_partial(std::max<size_t>(dense_prefill_bytes,16),256);
       const float scale=c.scale==0?1.0f/std::sqrt(float(c.D)):c.scale;
       const char* dense_pin=std::getenv("HIPDNN_UT_FLASH_CFG");
       const bool force_dense=dense_pin&&*dense_pin;
       const auto dense_geometry=force_dense?requested_config(h.desc,dense_pin):GqaPagedConfig{};
       std::vector<HipdnnUtOriginalConfig> native_configs;bool force_native=false;
-      auto native_name=[&](const std::vector<HipdnnUtOriginalConfig>& values){std::string name;for(const auto& g:values){if(!name.empty())name+="|";name+="wmma="+std::to_string(g.wmma)+";"+config_string(g.geometry);}return name;};
+      auto native_name=[&](const std::vector<HipdnnUtOriginalConfig>& values){std::string name;for(const auto& g:values){if(!name.empty())name+="|";if(g.route)name+=g.route==2?"route=online;":kDecode?"route=stream;":"route=shared;";name+="wmma="+std::to_string(g.wmma)+";"+config_string(g.geometry);}return name;};
       const char* native_pin=std::getenv("HIPDNN_UT_FLASH_NATIVE_CFG");
       if(native_pin&&*native_pin){
         if(force_dense)throw std::invalid_argument("conflicting original Flash pins");
@@ -759,6 +767,9 @@ static void run_compare(const Case& c){
           HipdnnUtOriginalConfig g{};
           g.geometry={timing::rankConfigInt(request,"splits"),timing::rankConfigInt(request,"bkv"),timing::rankConfigInt(request,"hb"),timing::rankConfigInt(request,"qw"),timing::rankConfigInt(request,"mt"),timing::rankConfigInt(request,"nd")};
           g.wmma=timing::rankConfigInt(request,"wmma");
+          g.route=(request.rfind("route=stream;",0)==0||request.rfind("route=shared;",0)==0)?1:request.rfind("route=online;",0)==0?2:0;
+          if(request.rfind("route=",0)==0&&!g.route)throw std::invalid_argument("unknown native route");
+          if((!kDecode&&request.rfind("route=stream;",0)==0)||(kDecode&&request.rfind("route=shared;",0)==0))throw std::invalid_argument("native pin route differs from its phase");
           if(!kDecode&&g.wmma)throw std::invalid_argument("prefill native pin has decode WMMA flag");
           native_configs.push_back(g);
         }
@@ -766,16 +777,19 @@ static void run_compare(const Case& c){
         const int n=hipdnn_ut_original_candidates(kDecode,c.H,c.G,c.D,maximum,c.window,nullptr,0);
         std::vector<HipdnnUtOriginalConfig> legal(n);
         if(n<=0||hipdnn_ut_original_candidates(kDecode,c.H,c.G,c.D,maximum,c.window,legal.data(),n)!=n)throw std::invalid_argument("native Flash pin enumeration failed");
-        for(const auto& g:native_configs){bool valid=false;for(const auto& l:legal)if(l.wmma==g.wmma&&config_string(l.geometry)==config_string(g.geometry))valid=true;if(!valid)throw std::invalid_argument("native Flash pin is outside original legal candidates");}
+        for(const auto& g:native_configs)if(!hipdnn_ut_original_config_valid(kDecode,c.H,c.G,c.D,maximum,c.window,&g))throw std::invalid_argument("native Flash pin is outside configured production geometry");
         force_native=true;
+      }
+      if(rank_side=="paired"&&!kDecode&&c.D==256&&c.window>0) {
+        native_configs={HipdnnUtOriginalConfig{{},0,2}};force_native=true;
       }
       auto dense_flash=[&](const void* Q,const void* K,const void* V)->int{
         if(force_native){
           const auto& native_config=native_configs.front();
           if(kDecode)return hipdnn_ut_original_native_decode(Q,K,V,out.ptr(),partial.ptr(),A,c.H,c.G,c.D,maximum,capacity,scale,lengths.ptr(),c.window,&native_config);
-          if(batched)return hipdnn_ut_original_prefill_configured(Q,K,V,out.ptr(),A,c.H,c.G,c.q[active[0]],maximum,c.D,capacity,c.past[active[0]],scale,c.window,&native_config.geometry);
+          if(batched)return hipdnn_ut_original_native_prefill(Q,K,V,out.ptr(),dense_prefill_partial.ptr(),dense_prefill_bytes,A,c.H,c.G,c.q[active[0]],maximum,c.D,capacity,c.past[active[0]],scale,c.window,&native_config);
           for(int a=0;a<A;++a){const int b=active[a];const size_t qo=size_t(h.cum[b])*c.H*c.D*2,bo=size_t(a)*c.G*capacity*c.D*2;
-            const int rc=hipdnn_ut_original_prefill_configured(static_cast<const unsigned char*>(Q)+qo,static_cast<const unsigned char*>(K)+bo,static_cast<const unsigned char*>(V)+bo,static_cast<unsigned char*>(out.ptr())+qo,1,c.H,c.G,c.q[b],post[b],c.D,capacity,c.past[b],scale,c.window,&native_configs[native_configs.size()==1?0:a].geometry);if(rc)return rc;}
+            const int rc=hipdnn_ut_original_native_prefill(static_cast<const unsigned char*>(Q)+qo,static_cast<const unsigned char*>(K)+bo,static_cast<const unsigned char*>(V)+bo,static_cast<unsigned char*>(out.ptr())+qo,dense_prefill_partial.ptr(),dense_prefill_bytes,1,c.H,c.G,c.q[b],post[b],c.D,capacity,c.past[b],scale,c.window,&native_configs[native_configs.size()==1?0:a]);if(rc)return rc;}
           return 0;
         }
         if(force_dense){
@@ -833,11 +847,45 @@ static void run_compare(const Case& c){
         auto page_launch=[&](int i){auto d=page.desc;if(i){d.k_pool=cache[i-1]->pk.ptr();d.v_pool=cache[i-1]->pv.ptr();}return page_complete_entry(nullptr,&d,page.workspace.ptr(),workspace,&config,sizeof(config));};
         auto dense_launch=[&](int i){return dense_complete(i?cache[i-1]->dk.ptr():keys.ptr(),i?cache[i-1]->dv.ptr():values.ptr());};
         if(!rank_side.empty()){
+          if(rank_side=="paired"&&!kDecode&&c.D==256&&c.window>0&&!native_pin)force_native=false;
           if(public_entry()||(pin&&*pin)||force_dense||force_native||std::getenv("HIPDNN_PAGED_ATTENTION_PRODUCTION_PREPARE"))throw std::invalid_argument("compare ranking conflicts with production prepare/public/pins");
           timing::RankOptions options;
           std::vector<GqaPagedConfig> page_configs;
           std::vector<std::vector<HipdnnUtOriginalConfig>> flash_configs;
-          if(rank_side=="page"){
+          bool paired_is_page=true;
+          if(rank_side=="paired"){
+            const char* path=std::getenv("HIPDNN_UT_COMPARE_PAIRED_CONFIGS");
+            if(!path||!*path)throw std::invalid_argument("paired compare requires side,config CSV");
+            std::ifstream input(path);std::string line;
+            if(!std::getline(input,line)||line!="side,config")throw std::invalid_argument("paired CSV header must be side,config");
+            std::vector<bool> sides;
+            while(std::getline(input,line)){
+              if(!line.empty()&&line.back()=='\r')line.pop_back();
+              if(line.empty())continue;
+              const auto comma=line.find(',');if(comma==std::string::npos)throw std::invalid_argument("paired CSV missing geometry");
+              const auto side=line.substr(0,comma),request=line.substr(comma+1);
+              if(side=="page"){
+                page_configs.push_back(requested_config(h.desc,request.c_str()));flash_configs.push_back({});sides.push_back(true);
+              }else if(side=="dense"){
+                std::vector<HipdnnUtOriginalConfig> values;std::istringstream requests(request);std::string part;
+                while(std::getline(requests,part,'|')){
+                  HipdnnUtOriginalConfig g{};
+                  g.geometry={timing::rankConfigInt(part,"splits"),timing::rankConfigInt(part,"bkv"),timing::rankConfigInt(part,"hb"),timing::rankConfigInt(part,"qw"),timing::rankConfigInt(part,"mt"),timing::rankConfigInt(part,"nd")};
+                  g.wmma=timing::rankConfigInt(part,"wmma");g.route=(part.rfind("route=stream;",0)==0||part.rfind("route=shared;",0)==0)?1:part.rfind("route=online;",0)==0?2:0;
+                  if(part.rfind("route=",0)==0&&!g.route)throw std::invalid_argument("unknown paired native route");
+                  if((!kDecode&&part.rfind("route=stream;",0)==0)||(kDecode&&part.rfind("route=shared;",0)==0))throw std::invalid_argument("paired native route differs from its phase");
+                  if(!hipdnn_ut_original_config_valid(kDecode,c.H,c.G,c.D,maximum,c.window,&g))throw std::invalid_argument("paired dense config is not supported");
+                  values.push_back(g);
+                }
+                if(values.empty()||(values.size()!=1&&(batched||values.size()!=size_t(A))))throw std::invalid_argument("paired dense config count differs");
+                flash_configs.push_back(values);page_configs.push_back({});sides.push_back(false);
+              }else throw std::invalid_argument("paired side must be page or dense");
+              options.configs.push_back(side+":"+request);
+            }
+            if(sides.size()<2||sides.size()>4)throw std::invalid_argument("paired compare requires two to four complete entries");
+            options.priority=true;
+            options.select=[&,sides](size_t i){paired_is_page=sides.at(i);if(paired_is_page)config=page_configs.at(i);else{force_native=true;native_configs=flash_configs.at(i);}};
+          }else if(rank_side=="page"){
 #ifndef HIPDNN_UT_RANK_PAGED_ADAPTER
             throw std::invalid_argument("Page compare rank requires RANK=1 build");
 #else
@@ -864,7 +912,7 @@ static void run_compare(const Case& c){
           }
           options.validate=[&](size_t i){
             options.select(i);
-            const bool is_page=rank_side=="page";
+            const bool is_page=rank_side=="page"||(rank_side=="paired"&&paired_is_page);
             if((is_page?page_launch(0):dense_launch(0)))throw std::runtime_error("complete rank candidate launch failed");check(hipDeviceSynchronize());
             auto acc=accuracy(output_floats(is_page?page.o:out),h.reference);
             if(acc.nonfinite||!(acc.rel<(kDecode?2e-2:2e-3)))throw std::runtime_error("complete rank candidate CPU precision FAIL");
@@ -872,11 +920,12 @@ static void run_compare(const Case& c){
             if(device_state||!matches(page.kp.download(),h.expected_k.data(),h.expected_k.size()*2)||!matches(page.vp.download(),h.expected_v.data(),h.expected_v.size()*2)||!matches(keys.download(),expected_original_k.data(),dense_elems*2)||!matches(values.download(),expected_original_v.data(),dense_elems*2)||!matches(q.download(),h.q.data(),h.q.size()*2)||!matches(k.download(),h.k.data(),h.k.size()*2)||!matches(v.download(),h.v.data(),h.v.size()*2)||!matches(page.q.download(),h.q.data(),h.q.size()*2)||!matches(page.k.download(),h.k.data(),h.k.size()*2)||!matches(page.v.download(),h.v.data(),h.v.size()*2)||!matches(page.cum.download(),h.cum.data(),h.cum.size()*4)||!matches(page.past.download(),h.past.data(),h.past.size()*4)||!matches(page.table.download(),h.table.data(),h.table.size()*4)||!matches(lengths.download(),seq.data(),seq.size()*4))throw std::runtime_error("complete rank candidate cache/readonly/metadata FAIL");
             return acc.rel;
           };
+          auto paired_launch=[&](int i){return paired_is_page?page_launch(i):dense_launch(i);};
           const std::string rank_shape=shape+"_entry"+rank_side+"_complete_rank";
-          timing::CaseScope scope(kLeaf,rank_shape,rank_side=="page"?"hip_paged_attention_f16_configured_v2":"original_RoPE_append_Flash");
+          timing::CaseScope scope(kLeaf,rank_shape,rank_side=="paired"?"matched_Page_dense_complete":rank_side=="page"?"hip_paged_attention_f16_configured_v2":"original_RoPE_append_Flash");
           // The owning rank engine retains screen/standard/conditional
           // confirm and all valid groups, emitting the winner and configs.
-          timing::adaptiveRotatedMeanMs(nullptr,rotation,rank_side=="page"?std::function<int(int)>(page_launch):std::function<int(int)>(dense_launch),flag,[&](const int* p){hold_stream<<<1,1>>>(p);},warm,size_t(128)<<20,"paged_flash_compare",rank_side=="page"?"hip_paged_attention_f16_configured_v2":"original_RoPE_append_Flash",timing::NoPreparation{},&options);
+          timing::adaptiveRotatedMeanMs(nullptr,rotation,rank_side=="paired"?std::function<int(int)>(paired_launch):rank_side=="page"?std::function<int(int)>(page_launch):std::function<int(int)>(dense_launch),flag,[&](const int* p){hold_stream<<<1,1>>>(p);},warm,size_t(128)<<20,"paged_flash_compare",rank_side=="paired"?"matched_Page_dense_complete":rank_side=="page"?"hip_paged_attention_f16_configured_v2":"original_RoPE_append_Flash",timing::NoPreparation{},&options);
           check(hipDeviceSynchronize());check(hipHostFree(flag));flag=nullptr;
           return;
         }

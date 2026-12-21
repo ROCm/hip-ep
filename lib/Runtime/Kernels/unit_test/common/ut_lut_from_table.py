@@ -111,7 +111,8 @@ def key_fields(op):
 
 def table_key(op, point):
     """Stable, JSON-valued key; --keys accepts one such array per line."""
-    return json.dumps([point[k] for k in key_fields(op)], separators=(',', ':'))
+    fields = key_fields(op) + (('local_window',) if op == 'gqa' and 'local_window' in point else ())
+    return json.dumps([point[k] for k in fields], separators=(',', ':'))
 
 
 def config_text(values):
@@ -275,8 +276,11 @@ def native_config(op, doc, point):
     if op == 'paged_attention':
         return config_text({k:c[k] for k in (('splits','bkv','hb','qw','mt','nd') if doc['schema_version']==2 else ('splits','bkv'))})
     if op == 'gqa':
-        return config_text(dict(wmma=c['use_wmma'], splits=point['splits'],
-                                **{k: c[k] for k in ('bkv', 'hb', 'qw', 'mt', 'nd')}))
+        values = dict(wmma=c['use_wmma'], splits=point['splits'] if point['phase'] == 'Decode' else 0,
+                      **{k: c[k] for k in ('bkv', 'hb', 'qw', 'mt', 'nd')})
+        if c['kind'] == 'DecodeStream': values = dict(route='stream', **values)
+        if c['kind'] == 'PrefillSliced': values = dict(slice=1, **values)
+        return config_text(values)
     ext = {e['config']: e['variant'] for e in doc.get('extended_configs', [])}
     return config_text(dict(route='wmma' if c['kind'] == 'Wmma' else 'gemv',
                             bm=c['bm16'] * 16, bn=c['bn16'] * 16, swizzle=c['swizzle'],
@@ -344,20 +348,29 @@ def point_input(op, doc, point, activation='fp16', prefill_kv='fp16'):
             raise ValueError('INT8 prefill leaf only covers past=0')
         leaf = f'gqa/{"decode" if decode else "prefill"}/Xfp16_W{"i8" if kv == "int8" else "fp16"}_Yfp16'
         shape = f'B{b}_H{h}_G{g}_D{d}_len{skv}' if decode else f'B{b}_H{h}_G{g}_D{d}_sq{sq}' + (f'_past{skv - sq}' if kv == 'fp16' else '')
-        if decode and not 1 <= point['splits'] <= 64 or not decode and point['splits'] != 0:
+        sliced = doc['configs'][point['config']]['kind'] == 'PrefillSliced'
+        if decode and not 1 <= point['splits'] <= 64 or not decode and point['splits'] != int(sliced):
             raise ValueError('splits outside the configured leaf range')
+        window = point.get('local_window', 0)
+        if not isinstance(window, int) or window < 0:
+            raise ValueError('invalid versioned GQA window')
+        if sliced and (decode or d != 256 or window > 0 or skv <= 8192):
+            raise ValueError('unsupported sliced-prefill table class')
+        if window > 0:
+            shape += f'_win{window}'
     if any(point[k] <= 0 for k in (('m', 'n', 'k') if op == 'matmul_nbits' else ('batch', 'num_heads', 'kv_num_heads', 'seq_q', 'seq_kv'))):
         raise ValueError('nonpositive dimensions')
     return dict(key=table_key(op, point), leaf=leaf, shape=shape,
                 old_config=native_config(op, doc, point), point=point)
 
 
-def inventory(op, doc, activation='fp16', prefill_kv='fp16'):
+def inventory(op, doc, activation='fp16', prefill_kv='fp16', versioned=False):
     if op=='paged_attention': paged_header(doc); validate_paged_runtime_aliases(doc)
     if op == 'matmul_nbits':
         doc = nbits_format.normalize(doc)
     points, skipped, seen = [], [], set()
-    for p in doc['points']:
+    if versioned and op != 'gqa': raise ValueError('versioned input is GQA-only')
+    for p in doc.get('v2_points', []) if versioned else doc['points']:
         key = table_key(op, p)
         if key in seen:
             raise ValueError('ambiguous duplicate table key ' + key)
@@ -381,11 +394,12 @@ def read_table(path):
 
 def seed(args, installed):
     doc = read_table(args.from_lut)
-    points, skipped = inventory(args.op, doc, getattr(args, 'activation', 'fp16'), getattr(args, 'prefill_kv', 'fp16'))
+    points, skipped = inventory(args.op, doc, getattr(args, 'activation', 'fp16'), getattr(args, 'prefill_kv', 'fp16'), versioned=getattr(args, 'versioned', False))
     requested = None
     if args.keys:
         requested = {json.dumps(json.loads(line), separators=(',', ':')) for line in Path(args.keys).read_text().splitlines() if line.strip()}
-        unknown = requested - {table_key(args.op, p) for p in doc['points']}
+        source = doc.get('v2_points', []) if getattr(args, 'versioned', False) else doc['points']
+        unknown = requested - {table_key(args.op, p) for p in source}
         if unknown:
             raise ValueError('unknown --keys: ' + ', '.join(sorted(unknown)))
     selected = []
@@ -462,22 +476,26 @@ def record_point(op, record):
     decode = '/decode/' in record['leaf']
     return dict(phase='Decode' if decode else 'PrefillV8x' if d['D'] == 256 else 'PrefillV6x', head_dim='D' + str(d['D']),
                 kv_dtype='Int8' if decode and '_Wi8_' in record['leaf'] else 'Fp16', num_heads=d['H'], kv_num_heads=d['G'], batch=d['B'],
-                seq_q=1 if decode else d['sq'], seq_kv=min(d['len'] if decode else d['sq'] + d.get('past', 0), d.get('win', 0) or 2**31 - 1))
+                seq_q=1 if decode else d['sq'], seq_kv=min(d['len'], d['win']) if decode and d.get('win', 0) > 0 else d['len'] if decode else d['sq'] + d.get('past', 0))
 
 
-def update_points(op, doc, records):
+def update_points(op, doc, records, versioned=False):
     """Preserve original point order, fields and duplicate config indices."""
     if op == 'matmul_nbits':
         logical = nbits_format.normalize(doc)
         doc.clear()
         doc.update(logical)
+    if versioned and op != 'gqa': raise ValueError('versioned points are GQA-only')
+    destination = doc.setdefault('v2_points', []) if versioned else doc['points']
     skipped, seen = [], set()
-    by_key = {table_key(op, p): p for p in doc['points']}
-    if len(by_key) != len(doc['points']):
+    by_key = {table_key(op, p): p for p in destination}
+    if len(by_key) != len(destination):
         raise ValueError('ambiguous duplicate base table key')
     for record in records:
         try:
             p = record_point(op, record)
+            if versioned:
+                p['local_window'] = max(0, int(rank.fields(record['shape']).get('win', 0)))
         except ValueError as error:
             skipped.append(dict(leaf=record['leaf'], shape=record['shape'], reason=str(error)))
             continue
@@ -496,9 +514,12 @@ def update_points(op, doc, records):
             config=paged_config(p['shape'],text)
             pool=paged_pool(doc)
         elif op == 'gqa':
-            config = dict(kind='Decode' if p['phase'] == 'Decode' else 'Prefill', use_wmma=c['wmma'],
+            stream, sliced = c.get('route') == 'stream', bool(c.get('slice', 0))
+            if (stream or sliced or (p['phase'] == 'PrefillV8x' and c['hb'] == 6)) and not versioned:
+                raise ValueError('new GQA routes require explicit --versioned import')
+            config = dict(kind='DecodeStream' if stream else 'PrefillSliced' if sliced else 'Decode' if p['phase'] == 'Decode' else 'Prefill', use_wmma=c['wmma'],
                           **{k: c[k] for k in ('bkv', 'hb', 'qw', 'mt', 'nd')})
-            p['splits'] = c['splits']
+            p['splits'] = c['splits'] if p['phase'] == 'Decode' else int(sliced)
             pool = doc['configs']
         else:
             pool = [dict(v) for v in doc['configs']]
@@ -525,15 +546,17 @@ def update_points(op, doc, records):
                 doc['configs'].append(plain)
         p['config'] = pool.index(config) if config in pool else len(pool)
         if old is None:
-            doc['points'].append(p)
+            destination.append(p)
+            by_key[key] = p
         else:
             old.update(p)
+    if versioned: doc['schema_version'] = 10
     return dict(updated=len(seen), skipped=skipped)
 
 
 def report(args, installed):
     doc = read_table(args.from_lut)
-    points, unsupported = inventory(args.op, doc, getattr(args, 'activation', 'fp16'), getattr(args, 'prefill_kv', 'fp16'))
+    points, unsupported = inventory(args.op, doc, getattr(args, 'activation', 'fp16'), getattr(args, 'prefill_kv', 'fp16'), versioned=getattr(args, 'versioned', False))
     by_id = {(p['leaf'], p['shape']): p for p in points}
     records = rank.evidence(args.rank_log)
     output = rank.private_path(args.out, installed)

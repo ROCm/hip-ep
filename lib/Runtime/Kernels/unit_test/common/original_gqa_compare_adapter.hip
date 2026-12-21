@@ -33,10 +33,16 @@
 #define hip_gqa_softmax_inplace hipdnn_original_hip_gqa_softmax_inplace
 #define hip_gqa_flash_decode hipdnn_original_hip_gqa_flash_decode
 #define hip_gqa_flash_decode_configured hipdnn_original_hip_gqa_flash_decode_configured
+#define hip_gqa_flash_decode_configured_v2 hipdnn_original_hip_gqa_flash_decode_configured_v2
+#define hip_gqa_decode_stream_candidates hipdnn_original_hip_gqa_decode_stream_candidates
+#define hip_gqa_flash_decode_online_v2 hipdnn_original_hip_gqa_flash_decode_online_v2
 #define hip_gqa_flash_decode_fused_copy hipdnn_original_hip_gqa_flash_decode_fused_copy
 #define hip_gqa_flash_prefill_v2 hipdnn_original_hip_gqa_flash_prefill_v2
 #define hip_gqa_flash_prefill hipdnn_original_hip_gqa_flash_prefill
 #define hip_gqa_flash_prefill_v3_configured hipdnn_original_hip_gqa_flash_prefill_v3_configured
+#define hip_gqa_prefill_workspace_size_v2 hipdnn_original_hip_gqa_prefill_workspace_size_v2
+#define hip_gqa_flash_prefill_configured_v2 hipdnn_original_hip_gqa_flash_prefill_configured_v2
+#define hip_gqa_flash_prefill_online_v2 hipdnn_original_hip_gqa_flash_prefill_online_v2
 #define hip_gqa_fused_decode hipdnn_original_hip_gqa_fused_decode
 #include "hip_custom_kernels.h"
 #include "hip_arch_compat.h"
@@ -50,6 +56,16 @@ namespace original_flash {
 #include "gqa_paged_attention.h"
 #include HIPDNN_ORIGINAL_GQA_SOURCE
 }
+// The optional new route forwards to the current linked production kernel.
+// Legacy catalog/append/rotary arithmetic stays in the exact FLASH_SOURCE.
+#undef hip_gqa_flash_decode_configured_v2
+#undef hip_gqa_decode_stream_candidates
+#undef hip_gqa_flash_decode_online_v2
+#undef hip_gqa_prefill_workspace_size_v2
+#undef hip_gqa_flash_prefill_configured_v2
+#undef hip_gqa_flash_prefill_online_v2
+#include "ut_gqa_rank.h"
+extern "C" int hip_gqa_decode_stream_candidates(int,int,int,int,int,int,hip_gqa_decode_config_v2*,int);
 using GqaPagedConfig = original_flash::GqaPagedConfig;
 static thread_local std::string original_forced_config;
 extern "C" const char* hipdnn_ut_original_config() {
@@ -74,6 +90,30 @@ extern "C" int hipdnn_ut_original_decode_configured(const void* Q,const void* K,
 }
 
 #include "ut_original_gqa_compare.h"
+// The current prefill entry shares the production arithmetic with Page.
+// The original source remains available as route 0 for a fixed baseline.
+extern "C" int hipdnn_ut_shared_prefill_workspace_size(int B,int H,int D,int sq,
+    int capacity,int window,size_t* bytes) {
+  return ::hip_gqa_prefill_workspace_size_v2(B,H,D,sq,capacity,window,bytes);
+}
+extern "C" int hipdnn_ut_original_native_prefill(const void* Q,const void* K,const void* V,
+    void* O,void* workspace,size_t workspace_bytes,int B,int H,int G,int sq,int skv,
+    int D,int capacity,int past,float scale,int window,const HipdnnUtOriginalConfig* c) {
+  if(!c)return -1;
+  const auto& g=c->geometry;
+  if(!c->route)return hipdnn_ut_original_prefill_configured(Q,K,V,O,B,H,G,sq,skv,D,
+      capacity,past,scale,window,&g);
+  hip_gqa_prefill_config_v2 config{g.hb,g.qw,g.mt,g.bkv,g.nd,g.splits};
+  int rc=-1;
+  if(c->route==1)rc=::hip_gqa_flash_prefill_configured_v2(nullptr,Q,K,V,O,workspace,
+      workspace_bytes,B,H,G,sq,skv,D,capacity,past,scale,window,&config,sizeof(config));
+  else if(c->route==2)rc=::hip_gqa_flash_prefill_online_v2(nullptr,Q,K,V,O,workspace,
+      workspace_bytes,B,H,G,sq,skv,D,capacity,past,scale,window,&config,sizeof(config));
+  original_forced_config="shared-prefill:nd="+std::to_string(config.nd)+
+      ";hb="+std::to_string(config.hb)+";bkv="+std::to_string(config.bkv)+
+      ";sliced="+std::to_string(config.sliced);
+  return rc;
+}
 extern "C" int hipdnn_ut_original_selected(int decode,int B,int H,int G,int D,int sq,int skv,int window,HipdnnUtOriginalConfig* out) {
   if(!out)return -1;
   if(decode){
@@ -105,6 +145,14 @@ extern "C" int hipdnn_ut_original_candidates(int decode,int H,int G,int D,int sk
         values.push_back({{splits[i],bkv,0,0,0,0},wmma});
       }
     }
+#ifdef HIP_GQA_HAS_STREAM_V2
+    if (D == 128 || D == 256) {
+      hip_gqa_decode_config_v2 configs[2];
+      const int length=window>0?std::min(skv,window):skv;
+      const int count=::hip_gqa_decode_stream_candidates(1,H,G,D,length,64,configs,2);
+      for(int i=0;i<count;++i)values.push_back({{configs[i].splits,0,configs[i].hb,0,0,0},0,HIP_GQA_DECODE_STREAM});
+    }
+#endif
   } else if(D==256) {
     original_flash::PrefillV8xCfg configs[original_flash::kPrefillV8xMaxCandidates];
     const int n=original_flash::prefillV8xCandidates(D,H,G,configs);
@@ -121,6 +169,59 @@ extern "C" int hipdnn_ut_original_candidates(int decode,int H,int G,int D,int sk
 extern "C" int hipdnn_ut_original_native_decode(const void* Q,const void* K,const void* V,void* O,void* partial,
     int B,int H,int G,int D,int skv,int capacity,float scale,const void* lengths,int window,const HipdnnUtOriginalConfig* c) {
   const auto& g=c->geometry;
+#ifdef HIP_GQA_HAS_STREAM_V2
+  if (c->route == 2) {
+    hip_gqa_decode_config_v2 selected{};
+    const int rc=::hip_gqa_flash_decode_online_v2(nullptr,Q,K,V,O,partial,
+        B,H,G,D,skv,capacity,64,scale,lengths,window,&selected,sizeof(selected));
+    original_forced_config="online:shared:route="+std::to_string(selected.route)+
+        ";wmma="+std::to_string(selected.use_wmma)+";splits="+std::to_string(selected.splits)+
+        ";bkv="+std::to_string(selected.bkv)+";hb="+std::to_string(selected.hb);
+    return rc;
+  }
+  if (c->route == HIP_GQA_DECODE_STREAM) {
+    const hip_gqa_decode_config_v2 config{HIP_GQA_DECODE_STREAM, c->wmma, g.splits, g.bkv, g.hb};
+    original_forced_config="fixed:stream:splits="+std::to_string(g.splits)+";hb="+std::to_string(g.hb);
+    return ::hip_gqa_flash_decode_configured_v2(nullptr,Q,K,V,O,partial,
+        B,H,G,D,skv,capacity,64,scale,lengths,window,nullptr,0,HIP_KV_DTYPE_FP16,
+        nullptr,nullptr,nullptr,0,&config,sizeof(config));
+  }
+#endif
+  if (c->route != 0) return -1;
   original_forced_config="fixed:original:wmma="+std::to_string(c->wmma)+";splits="+std::to_string(g.splits)+";bkv="+std::to_string(g.bkv);
   return original_flash::hipdnn_original_hip_gqa_flash_decode_configured(nullptr,Q,K,V,O,partial,B,H,G,D,skv,capacity,64,scale,lengths,window,nullptr,0,HIP_KV_DTYPE_FP16,nullptr,nullptr,c->wmma,g.splits,g.bkv,nullptr,0);
+}
+
+extern "C" int hipdnn_ut_original_config_valid(int decode,int H,int G,int D,int skv,
+    int window,const HipdnnUtOriginalConfig* c) {
+  if(!c||G<1||H<1||H%G)return 0;
+  const auto& g=c->geometry;
+#ifdef HIP_GQA_HAS_STREAM_V2
+  if(decode&&c->route==2)return (D==128||D==256)&&!c->wmma&&
+      !g.splits&&!g.bkv&&!g.hb&&!g.qw&&!g.mt&&!g.nd;
+  if(decode&&c->route==HIP_GQA_DECODE_STREAM)
+    return (D==128||D==256)&&c->wmma==0&&g.splits>=1&&g.splits<=64&&
+      g.bkv==0&&original_flash::pagedStreamSupported(D,g.hb)&&(H/G)%g.hb==0&&
+      !g.qw&&!g.mt&&!g.nd;
+#endif
+  if(!decode&&c->route==2)return D==256&&!c->wmma&&!g.splits&&!g.bkv&&
+      !g.hb&&!g.qw&&!g.mt&&!g.nd;
+  if(!decode&&c->route==1) {
+    const bool extra=g.nd==2&&g.hb==6&&(g.bkv==16||g.bkv==32)&&(H/G)%6==0;
+    const original_flash::PrefillV8xCfg cfg{g.nd,g.hb,g.bkv};
+    return D==256&&!c->wmma&&!g.qw&&!g.mt&&
+        (g.splits==0||(g.splits==1&&window<=0&&skv>8192))&&
+        (extra||original_flash::prefillV8xBuilt(D,H,G,cfg));
+  }
+  if(c->route)return 0;
+  const int n=hipdnn_ut_original_candidates(decode,H,G,D,skv,window,nullptr,0);
+  std::vector<HipdnnUtOriginalConfig> configs(n);
+  if(hipdnn_ut_original_candidates(decode,H,G,D,skv,window,configs.data(),n)!=n)return 0;
+  for(auto x:configs){
+    if(decode){if(g.splits<1||g.splits>64)continue;x.geometry.splits=g.splits;}
+    const auto& a=x.geometry;
+    if(x.route==c->route&&x.wmma==c->wmma&&a.splits==g.splits&&a.bkv==g.bkv&&a.hb==g.hb&&
+       a.qw==g.qw&&a.mt==g.mt&&a.nd==g.nd)return 1;
+  }
+  return 0;
 }

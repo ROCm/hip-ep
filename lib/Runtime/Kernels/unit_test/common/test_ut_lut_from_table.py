@@ -73,6 +73,75 @@ class TableTests(unittest.TestCase):
             self.assertNotEqual(result.returncode, 0)
         return result
 
+    def test_gqa_versioned_stream_preserves_legacy_and_window_keys(self):
+        doc = dict(schema_version=9, configs=[dict(kind='Decode', use_wmma=0,
+                   bkv=16, hb=0, qw=0, mt=0, nd=0)], points=[dict(phase='Decode',
+                   head_dim='D256', kv_dtype='Fp16', num_heads=24, kv_num_heads=4,
+                   batch=1, seq_q=1, seq_kv=2008, splits=32, config=0)])
+        original = copy.deepcopy(doc)
+        point = table.inventory('gqa', doc)[0][0]
+        records = []
+        for window in [0, 4096]:
+            record = synthetic(point)
+            record['shape'] += f'_win{window}' if window else ''
+            record['candidates'][0]['config'] = point['old_config']
+            record['candidates'][1]['config'] = 'route=stream;wmma=0;splits=5;bkv=0;hb=6;qw=0;mt=0;nd=0'
+            records.append(record)
+        table.update_points('gqa', doc, records, versioned=True)
+        self.assertEqual(doc['points'], original['points'])
+        self.assertEqual(doc['configs'][:1], original['configs'])
+        self.assertEqual(doc['schema_version'], 10)
+        self.assertEqual([p['local_window'] for p in doc['v2_points']], [0, 4096])
+        points, skipped = table.inventory('gqa', doc, versioned=True)
+        self.assertFalse(skipped)
+        self.assertEqual(len(points), 2)
+        self.assertNotEqual(points[0]['key'], points[1]['key'])
+        self.assertTrue(points[1]['shape'].endswith('_win4096'))
+        with self.assertRaisesRegex(ValueError, 'versioned'):
+            table.update_points('gqa', original, records[:1])
+
+    def test_gqa_versioned_slice_roundtrip_and_rejection(self):
+        doc = dict(schema_version=9, configs=[dict(kind='Prefill', use_wmma=0,
+                   bkv=32, hb=3, qw=0, mt=0, nd=2)], points=[dict(phase='PrefillV8x',
+                   head_dim='D256', kv_dtype='Fp16', num_heads=24, kv_num_heads=4,
+                   batch=1, seq_q=512, seq_kv=16384, splits=0, config=0)])
+        point = table.inventory('gqa', doc)[0][0]
+        record = synthetic(point)
+        record['candidates'][0]['config'] = point['old_config']
+        expected = 'slice=1;wmma=0;splits=0;bkv=32;hb=6;qw=0;mt=0;nd=2'
+        record['candidates'][1]['config'] = expected
+        table.update_points('gqa', doc, [record], versioned=True)
+        points, skipped = table.inventory('gqa', doc, versioned=True)
+        self.assertFalse(skipped)
+        self.assertEqual(points[0]['old_config'], expected)
+        self.assertEqual(points[0]['point']['splits'], 1)
+        bad = copy.deepcopy(doc); bad['v2_points'][0]['local_window'] = 1024
+        points, skipped = table.inventory('gqa', bad, versioned=True)
+        self.assertFalse(points)
+        self.assertIn('unsupported sliced', skipped[0]['reason'])
+
+    def test_gqa_versioned_measured_default_preserves_legacy(self):
+        # Native default and an installed legacy LUT answer can differ. A
+        # measured default winner must be representable in the additive vector.
+        doc = dict(schema_version=9, configs=[dict(kind='Prefill', use_wmma=0,
+                   bkv=32, hb=2, qw=0, mt=0, nd=2)], points=[dict(phase='PrefillV8x',
+                   head_dim='D256', kv_dtype='Fp16', num_heads=16, kv_num_heads=8,
+                   batch=1, seq_q=392, seq_kv=392, splits=0, config=0)])
+        original = copy.deepcopy(doc)
+        point = table.inventory('gqa', doc)[0][0]
+        record = synthetic(point, singleton=True)
+        record['shape'] += '_win1024'
+        expected = 'wmma=0;splits=0;bkv=16;hb=2;qw=0;mt=0;nd=2'
+        record['candidates'][0]['config'] = expected
+        table.update_points('gqa', doc, [record], versioned=True)
+        self.assertEqual(doc['points'], original['points'])
+        self.assertEqual(doc['configs'][:1], original['configs'])
+        points, skipped = table.inventory('gqa', doc, versioned=True)
+        self.assertFalse(skipped)
+        self.assertEqual(len(points), 1)
+        self.assertEqual(points[0]['old_config'], expected)
+        self.assertEqual(points[0]['point']['local_window'], 1024)
+
     def test_paged_mrope_leaf_and_roundtrip(self):
         doc=empty_page_table()
         doc['gpu_arch']='gfx1151'
