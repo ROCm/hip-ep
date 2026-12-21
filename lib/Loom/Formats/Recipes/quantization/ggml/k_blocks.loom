@@ -1,0 +1,275 @@
+// Copyright (C) 2026 Advanced Micro Devices, Inc. All rights reserved.
+// Licensed under the MIT License.
+
+// GGML K-family 256-element block layouts. These helpers decode one logical
+// element; packet recipes can reuse the layout while hoisting shared fields.
+// e is a logical element index in 0..255. Byte offsets are relative to the supplied block.
+// The caller supplies a complete block and a valid element index; these helpers do not mask reads.
+// Return F32 values. The contraction owns later F16 operand rounding and the accumulator policy.
+// Keep the written scale products and subtractions separate.
+// These helpers allocate no storage and perform no collective operations.
+func.decl @hip_u8(%s: index, %b: view<[%s]xi8>, %i: index) -> (index)
+func.decl @hip_f16(%s: index, %b: view<[%s]xi8>, %i: index) -> (f32)
+func.decl @hip_float(index) -> (f32)
+func.decl @hip_signed_byte(index) -> (index)
+func.decl @hip_bits(index, index, index) -> (index)
+
+// Q2_K has 84 bytes: 16 scale/minimum bytes, 64 code bytes, then F16 d and dmin.
+// Each 16-element group shares one byte: low nibble for scale, high nibble for minimum.
+// Each 128-element half uses 32 bytes with four two-bit planes.
+// Return the code-byte address, its bit shift, d*scale and dmin*minimum.
+func.def public inline @hip_q2_fields(%s: index, %b: view<[%s]xi8>, %e: index) -> (index, index, f32, f32) {
+  %c2 = index.constant 2 : index
+  %c3 = index.constant 3 : index
+  %c4 = index.constant 4 : index
+  %c15 = index.constant 15 : index
+  %c16 = index.constant 16 : index
+  %c32 = index.constant 32 : index
+  %c80 = index.constant 80 : index
+  %c82 = index.constant 82 : index
+  %c128 = index.constant 128 : index
+  %group = index.div %e, %c16 : index
+  %sc = func.call @hip_u8(%s, %b, %group) : (index, view<[%s]xi8>, index) -> (index)
+  %scale = index.andi %sc, %c15 : index
+  %min = index.shrui %sc, %c4 : index
+  %part = index.div %e, %c128 : index
+  %lane = index.rem %e, %c32 : index
+  %q0 = index.madd %part, %c32, %lane : index
+  %qi = index.add %q0, %c16 : index
+  %within = index.rem %e, %c128 : index
+  %plane = index.div %within, %c32 : index
+  %shift = index.mul %plane, %c2 : index
+  %d = func.call @hip_f16(%s, %b, %c80) : (index, view<[%s]xi8>, index) -> (f32)
+  %dm = func.call @hip_f16(%s, %b, %c82) : (index, view<[%s]xi8>, index) -> (f32)
+  %sf = func.call @hip_float(%scale) : (index) -> (f32)
+  %mf = func.call @hip_float(%min) : (index) -> (f32)
+  %ds = scalar.mulf %d, %sf : f32
+  %ms = scalar.mulf %dm, %mf : f32
+  func.return %qi, %shift, %ds, %ms : index, index, f32, f32
+}
+
+// Decode q in 0..3, then compute (d*scale)*q - dmin*minimum in F32.
+func.def public inline @hip_decode_q2_k(%s: index, %b: view<[%s]xi8>, %e: index) -> (f32) {
+  %c3 = index.constant 3 : index
+  %qi, %shift, %ds, %ms = func.call @hip_q2_fields(%s, %b, %e) : (index, view<[%s]xi8>, index) -> (index, index, f32, f32)
+  %raw = func.call @hip_u8(%s, %b, %qi) : (index, view<[%s]xi8>, index) -> (index)
+  %q = func.call @hip_bits(%raw, %shift, %c3) : (index, index, index) -> (index)
+  %qf = func.call @hip_float(%q) : (index) -> (f32)
+  %v = scalar.mulf %ds, %qf : f32
+  %result = scalar.subf %v, %ms : f32
+  func.return %result : f32
+}
+
+// Shared field addresses and scale for one Q3_K element or four-value packet.
+// Q3_K has 110 bytes: 32 high-mask bytes, 64 low-code bytes, 12 scale bytes and F16 d.
+// Combine a nibble and two high bits. The selector minus 32 is the signed group scale.
+// Return both field addresses and shifts, the block scale and the six-bit group selector.
+func.def public inline @hip_q3_scale_fields(%s: index, %b: view<[%s]xi8>, %e: index) -> (index, index, index, index, f32, index) {
+  %c1 = index.constant 1 : index
+  %c2 = index.constant 2 : index
+  %c3 = index.constant 3 : index
+  %c4 = index.constant 4 : index
+  %c8 = index.constant 8 : index
+  %c15 = index.constant 15 : index
+  %c16 = index.constant 16 : index
+  %c32 = index.constant 32 : index
+  %c96 = index.constant 96 : index
+  %c104 = index.constant 104 : index
+  %c108 = index.constant 108 : index
+  %c128 = index.constant 128 : index
+  %group = index.div %e, %c16 : index
+  %sl = index.rem %group, %c8 : index
+  %sli = index.add %sl, %c96 : index
+  %slraw = func.call @hip_u8(%s, %b, %sli) : (index, view<[%s]xi8>, index) -> (index)
+  %slplane = index.div %group, %c8 : index
+  %slshift = index.mul %slplane, %c4 : index
+  %slo = func.call @hip_bits(%slraw, %slshift, %c15) : (index, index, index) -> (index)
+  %sh = index.rem %group, %c4 : index
+  %shi = index.add %sh, %c104 : index
+  %shraw = func.call @hip_u8(%s, %b, %shi) : (index, view<[%s]xi8>, index) -> (index)
+  %shplane = index.div %group, %c4 : index
+  %shshift = index.mul %shplane, %c2 : index
+  %shbits = func.call @hip_bits(%shraw, %shshift, %c3) : (index, index, index) -> (index)
+  %shi4 = index.mul %shbits, %c16 : index
+  %unsigned_scale = index.add %slo, %shi4 : index
+  %part = index.div %e, %c128 : index
+  %lane = index.rem %e, %c32 : index
+  %q0 = index.madd %part, %c32, %lane : index
+  %qi = index.add %q0, %c32 : index
+  %within = index.rem %e, %c128 : index
+  %plane = index.div %within, %c32 : index
+  %shift = index.mul %plane, %c2 : index
+  %hshift = index.div %e, %c32 : index
+  %d = func.call @hip_f16(%s, %b, %c108) : (index, view<[%s]xi8>, index) -> (f32)
+  func.return %qi, %lane, %shift, %hshift, %d, %unsigned_scale : index, index, index, index, f32, index
+}
+
+func.def public inline @hip_q3_fields(%s: index, %b: view<[%s]xi8>, %e: index) -> (index, index, index, index, f32) {
+  %qi, %lane, %shift, %hshift, %d, %selector = func.call @hip_q3_scale_fields(%s, %b, %e) : (index, view<[%s]xi8>, index) -> (index, index, index, index, f32, index)
+  %c32 = index.constant 32 : index
+  %scale = index.sub %selector, %c32 : index
+  %sf = func.call @hip_float(%scale) : (index) -> (f32)
+  %ds = scalar.mulf %d, %sf : f32
+  func.return %qi, %lane, %shift, %hshift, %ds : index, index, index, index, f32
+}
+
+// The high mask uses inverted polarity: q = low_two_bits - 4*(1-high_bit).
+// Multiply q in -4..3 by the reconstructed F32 group scale.
+func.def public inline @hip_decode_q3_k(%s: index, %b: view<[%s]xi8>, %e: index) -> (f32) {
+  %c1 = index.constant 1 : index
+  %c3 = index.constant 3 : index
+  %c4 = index.constant 4 : index
+  %qi, %lane, %shift, %hshift, %ds = func.call @hip_q3_fields(%s, %b, %e) : (index, view<[%s]xi8>, index) -> (index, index, index, index, f32)
+  %raw = func.call @hip_u8(%s, %b, %qi) : (index, view<[%s]xi8>, index) -> (index)
+  %low = func.call @hip_bits(%raw, %shift, %c3) : (index, index, index) -> (index)
+  %hr = func.call @hip_u8(%s, %b, %lane) : (index, view<[%s]xi8>, index) -> (index)
+  %high = func.call @hip_bits(%hr, %hshift, %c1) : (index, index, index) -> (index)
+  %inverted = index.sub %c1, %high : index
+  %negative = index.mul %inverted, %c4 : index
+  %q = index.sub %low, %negative : index
+  %qf = func.call @hip_float(%q) : (index) -> (f32)
+  %result = scalar.mulf %ds, %qf : f32
+  func.return %result : f32
+}
+
+// Extract one 6-bit scale or minimum from the shared twelve-byte K4 header.
+// group is 0..7; minimum selects the minimum field instead of the scale field.
+// Groups 0..3 use the low six bits of their header bytes.
+// Groups 4..7 join a nibble with two high bits from the earlier header bytes.
+// index.assume records the reconstructed 0..63 range; it is not a runtime check.
+func.def inline @hip_k4_scale(%s: index, %b: view<[%s]xi8>, %group: index, %minimum: i1) -> (index) {
+  %c3 = index.constant 3 : index
+  %c4 = index.constant 4 : index
+  %c6 = index.constant 6 : index
+  %c8 = index.constant 8 : index
+  %c15 = index.constant 15 : index
+  %c16 = index.constant 16 : index
+  %c63 = index.constant 63 : index
+  %first = index.cmp ult, %group, %c4 : index
+  %result = scf.if %first -> (index) {
+    %offset = scf.if %minimum -> (index) { scf.yield %c8 : index } else { scf.yield %c4 : index }
+    %i = index.add %offset, %group : index
+    %raw = func.call @hip_u8(%s, %b, %i) : (index, view<[%s]xi8>, index) -> (index)
+    %v = index.andi %raw, %c63 : index
+    scf.yield %v : index
+  } else {
+    %li = index.add %group, %c8 : index
+    %raw = func.call @hip_u8(%s, %b, %li) : (index, view<[%s]xi8>, index) -> (index)
+    %lo = scf.if %minimum -> (index) {
+      %v = func.call @hip_bits(%raw, %c4, %c15) : (index, index, index) -> (index)
+      scf.yield %v : index
+    } else {
+      %v = index.andi %raw, %c15 : index
+      scf.yield %v : index
+    }
+    %hi_index = scf.if %minimum -> (index) {
+      %i = index.add %group, %c4 : index
+      scf.yield %i : index
+    } else { scf.yield %group : index }
+    %hr = func.call @hip_u8(%s, %b, %hi_index) : (index, view<[%s]xi8>, index) -> (index)
+    %hi = func.call @hip_bits(%hr, %c6, %c3) : (index, index, index) -> (index)
+    %hi32 = index.cast %hi : index to i32
+    %lo32 = index.cast %lo : index to i32
+    %four = scalar.constant 4 : i32
+    %upper = scalar.shli %hi32, %four : i32
+    %joined = scalar.ori %lo32, %upper : i32
+    %converted = index.cast %joined : i32 to index
+    %v = index.assume %converted [range(%converted, 0, 63)] : index
+    scf.yield %v : index
+  }
+  func.return %result : index
+}
+
+// Q4_K has 144 bytes. Q5_K has 176 bytes and inserts 32 high-code bytes before the low codes.
+// Both start with F16 d/dmin and the same twelve-byte scale/minimum header.
+// Eight K32 groups share code bytes in low/high nibble pairs.
+// Q5_K adds bit group from high-code byte e%32 as the fifth code bit.
+// Return (d*scale)*q - dmin*minimum with q in 0..15 or 0..31.
+func.def public inline @hip_decode_q45_k(%s: index, %b: view<[%s]xi8>, %e: index, %five: i1) -> (f32) {
+  %c0 = index.constant 0 : index
+  %c1 = index.constant 1 : index
+  %c2 = index.constant 2 : index
+  %c4 = index.constant 4 : index
+  %c15 = index.constant 15 : index
+  %c16 = index.constant 16 : index
+  %c32 = index.constant 32 : index
+  %c48 = index.constant 48 : index
+  %c64 = index.constant 64 : index
+  %false = scalar.constant false : i1
+  %true = scalar.constant true : i1
+  %group = index.div %e, %c32 : index
+  %scale = func.call @hip_k4_scale(%s, %b, %group, %false) : (index, view<[%s]xi8>, index, i1) -> (index)
+  %minimum = func.call @hip_k4_scale(%s, %b, %group, %true) : (index, view<[%s]xi8>, index, i1) -> (index)
+  %part = index.div %e, %c64 : index
+  %lane = index.rem %e, %c32 : index
+  %q0 = index.madd %part, %c32, %lane : index
+  %offset = scf.if %five -> (index) { scf.yield %c48 : index } else { scf.yield %c16 : index }
+  %qi = index.add %q0, %offset : index
+  %plane = index.rem %group, %c2 : index
+  %shift = index.mul %plane, %c4 : index
+  %raw = func.call @hip_u8(%s, %b, %qi) : (index, view<[%s]xi8>, index) -> (index)
+  %lo = func.call @hip_bits(%raw, %shift, %c15) : (index, index, index) -> (index)
+  %q = scf.if %five -> (index) {
+    %hi_index = index.add %lane, %c16 : index
+    %hr = func.call @hip_u8(%s, %b, %hi_index) : (index, view<[%s]xi8>, index) -> (index)
+    %hi = func.call @hip_bits(%hr, %group, %c1) : (index, index, index) -> (index)
+    %hi4 = index.mul %hi, %c16 : index
+    %v = index.add %lo, %hi4 : index
+    scf.yield %v : index
+  } else { scf.yield %lo : index }
+  %d = func.call @hip_f16(%s, %b, %c0) : (index, view<[%s]xi8>, index) -> (f32)
+  %dm = func.call @hip_f16(%s, %b, %c2) : (index, view<[%s]xi8>, index) -> (f32)
+  %sf = func.call @hip_float(%scale) : (index) -> (f32)
+  %mf = func.call @hip_float(%minimum) : (index) -> (f32)
+  %qf = func.call @hip_float(%q) : (index) -> (f32)
+  %ds = scalar.mulf %d, %sf : f32
+  %ms = scalar.mulf %dm, %mf : f32
+  %v = scalar.mulf %ds, %qf : f32
+  %result = scalar.subf %v, %ms : f32
+  func.return %result : f32
+}
+
+// Q6_K has 210 bytes: 128 low-code bytes, 64 high-code bytes, 16 signed scales and F16 d.
+// Each 128-element half combines a four-bit low plane with a two-bit high plane.
+// Subtract 32 from the six-bit code. Sign-extend the scale shared by each K16 group.
+// Return (d*scale)*q with q in -32..31, preserving both F32 multiplications.
+func.def public inline @hip_decode_q6_k(%s: index, %b: view<[%s]xi8>, %e: index) -> (f32) {
+  %c2 = index.constant 2 : index
+  %c3 = index.constant 3 : index
+  %c4 = index.constant 4 : index
+  %c15 = index.constant 15 : index
+  %c16 = index.constant 16 : index
+  %c32 = index.constant 32 : index
+  %c64 = index.constant 64 : index
+  %c128 = index.constant 128 : index
+  %c192 = index.constant 192 : index
+  %c208 = index.constant 208 : index
+  %part = index.div %e, %c128 : index
+  %within = index.rem %e, %c128 : index
+  %qlane = index.rem %e, %c64 : index
+  %qi = index.madd %part, %c64, %qlane : index
+  %qplane = index.div %within, %c64 : index
+  %qshift = index.mul %qplane, %c4 : index
+  %raw = func.call @hip_u8(%s, %b, %qi) : (index, view<[%s]xi8>, index) -> (index)
+  %lo = func.call @hip_bits(%raw, %qshift, %c15) : (index, index, index) -> (index)
+  %hlane = index.rem %e, %c32 : index
+  %h0 = index.madd %part, %c32, %hlane : index
+  %hi_index = index.add %h0, %c128 : index
+  %hplane = index.div %within, %c32 : index
+  %hshift = index.mul %hplane, %c2 : index
+  %hr = func.call @hip_u8(%s, %b, %hi_index) : (index, view<[%s]xi8>, index) -> (index)
+  %hi = func.call @hip_bits(%hr, %hshift, %c3) : (index, index, index) -> (index)
+  %hi4 = index.mul %hi, %c16 : index
+  %qraw = index.add %lo, %hi4 : index
+  %q = index.sub %qraw, %c32 : index
+  %group = index.div %e, %c16 : index
+  %si = index.add %group, %c192 : index
+  %sr = func.call @hip_u8(%s, %b, %si) : (index, view<[%s]xi8>, index) -> (index)
+  %scale = func.call @hip_signed_byte(%sr) : (index) -> (index)
+  %sf = func.call @hip_float(%scale) : (index) -> (f32)
+  %qf = func.call @hip_float(%q) : (index) -> (f32)
+  %d = func.call @hip_f16(%s, %b, %c208) : (index, view<[%s]xi8>, index) -> (f32)
+  %ds = scalar.mulf %d, %sf : f32
+  %result = scalar.mulf %ds, %qf : f32
+  func.return %result : f32
+}

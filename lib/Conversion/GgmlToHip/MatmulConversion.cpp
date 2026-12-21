@@ -6,6 +6,7 @@
 //===- MatmulConversion.cpp - Lower GGML matrix multiplication ------------===//
 
 #include "GgmlToHipUtils.h"
+#include "PackedMatmulConversion.h"
 #include "hip/Dialect/Ggml/IR/GgmlShapeExpr.h"
 #include "hip/Dialect/Ggml/IR/GgmlSymbols.h"
 #include "mlir/Dialect/Arith/IR/Arith.h"
@@ -180,12 +181,13 @@ static LogicalResult packedMatmul(ggml::MulMatOp op, PatternRewriter &rewriter,
   return success();
 }
 
-/// `op` by a dense f32 or f16 weight (a router's gate, a model kept in
-/// f16): hip.matmul against the weight's rows, the weight widened to the
-/// activation's f32 first as GGML's f32 product computes it. hip.matmul
-/// pairs the weight's matrices with the input's batches one to one, or
-/// repeats a single matrix across all of them; GGML's repeat along one batch
-/// dimension but not the other is neither.
+/// `op` by a dense f32, f16 or bf16 weight (a router's gate, a model kept in
+/// f16, a multi-token prediction layer's gates kept in bf16): hip.matmul
+/// against the weight's rows, the weight widened to the activation's f32 first
+/// as GGML's f32 product computes it. hip.matmul pairs the weight's matrices
+/// with the input's batches one to one, or repeats a single matrix across all
+/// of them; GGML's repeat along one batch dimension but not the other is
+/// neither.
 static LogicalResult denseMatmul(ggml::MulMatOp op, PatternRewriter &rewriter,
                                  Value context, Value input,
                                  Value weightOperand) {
@@ -193,8 +195,9 @@ static LogicalResult denseMatmul(ggml::MulMatOp op, PatternRewriter &rewriter,
   auto weightType = cast<RankedTensorType>(weightOperand.getType());
   auto resultType = cast<RankedTensorType>(op.getResult().getType());
   if (!weightType.getElementType().isF16() &&
+      !weightType.getElementType().isBF16() &&
       !weightType.getElementType().isF32())
-    return op.emitOpError("HIP lowering requires a dense f16/f32 weight");
+    return op.emitOpError("HIP lowering requires a dense f16/bf16/f32 weight");
   const bool oneMatrix =
       weightType.getDimSize(0) == 1 && weightType.getDimSize(1) == 1;
   for (int64_t dimension = 0; dimension < 2 && !oneMatrix; ++dimension) {
@@ -221,7 +224,11 @@ static LogicalResult denseMatmul(ggml::MulMatOp op, PatternRewriter &rewriter,
 }
 
 struct MulMatToHip final : OpRewritePattern<ggml::MulMatOp> {
-  using OpRewritePattern::OpRewritePattern;
+  MulMatToHip(MLIRContext *context, const llvm::StringSet<> &packedEncodings)
+      : OpRewritePattern(context), packedEncodings(packedEncodings) {}
+
+  // Encodings to lower to hip.matmul_packed (owned by the pass).
+  const llvm::StringSet<> &packedEncodings;
 
   LogicalResult matchAndRewrite(ggml::MulMatOp op,
                                 PatternRewriter &rewriter) const override {
@@ -272,10 +279,17 @@ struct MulMatToHip final : OpRewritePattern<ggml::MulMatOp> {
         encoding ? getGgmlKQuantFormatInfo(encoding.getValue()) : std::nullopt;
     const int64_t n = weightType.getDimSize(2);
     const int64_t k = weightType.getDimSize(3);
-    if (!bytesType || !bytesType.hasStaticShape() || !packedFormat ||
-        weightType.getDimSize(0) != 1 || weightType.getDimSize(1) != 1 ||
-        ShapedType::isDynamic(n) || ShapedType::isDynamic(k) ||
-        k % packedFormat->blockElements != 0)
+    const bool staticMatrix =
+        bytesType && bytesType.hasStaticShape() &&
+        weightType.getDimSize(0) == 1 && weightType.getDimSize(1) == 1 &&
+        !ShapedType::isDynamic(n) && !ShapedType::isDynamic(k);
+    if (staticMatrix && succeeded(tryLowerPackedMatmul(
+                            op, rewriter, *context, cast, packedEncodings))) {
+      if (cast->use_empty())
+        rewriter.eraseOp(cast);
+      return success();
+    }
+    if (!staticMatrix || !packedFormat || k % packedFormat->blockElements != 0)
       return op.emitOpError("a packed runtime weight must be one static "
                             "matrix of whole blocks the native kernels read");
     Value flat = tensor::CollapseShapeOp::create(
@@ -383,9 +397,9 @@ struct MulMatIdToHip final : OpRewritePattern<ggml::MulMatIdOp> {
     if (!init)
       return failure();
     auto projected = KQuantMulMatIdQ8_1Op::create(
-        rewriter, loc, *context, quantized, packed, op.getExpertIds(), init,
-        rewriter.getI64IntegerAttr(k), rewriter.getI64IntegerAttr(n),
-        rewriter.getI64IntegerAttr(expertCount),
+        rewriter, loc, *context, quantized, packed, op.getExpertIds(),
+        /*bias=*/Value(), init, rewriter.getI64IntegerAttr(k),
+        rewriter.getI64IntegerAttr(n), rewriter.getI64IntegerAttr(expertCount),
         rewriter.getStringAttr(kquant::getFormatName(packedFormat->format)));
     rewriter.replaceOp(op, projected.getResultTensors());
     if (cast->use_empty())
@@ -396,8 +410,10 @@ struct MulMatIdToHip final : OpRewritePattern<ggml::MulMatIdOp> {
 
 } // namespace
 
-void populateGgmlMatmulConversionPatterns(RewritePatternSet &patterns) {
-  patterns.add<MulMatToHip, MulMatIdToHip>(patterns.getContext());
+void populateGgmlMatmulConversionPatterns(
+    RewritePatternSet &patterns, const llvm::StringSet<> &packedEncodings) {
+  patterns.add<MulMatToHip>(patterns.getContext(), packedEncodings);
+  patterns.add<MulMatIdToHip>(patterns.getContext());
 }
 
 } // namespace hip

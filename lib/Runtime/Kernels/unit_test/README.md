@@ -87,7 +87,9 @@ prefix gets one `kernel-tests/<arch>/`, named exactly like that entry's
     hipdnn-kernel-ut-gather-block-quantized-xi64-wu8-yfp16.exe
     hipdnn-kernel-ut-gather-block-quantized-xi64-wfp8-yfp16.exe
     hipdnn-kernel-ut-cast-xany-yany-bf16.exe
+    hipdnn-kernel-ut-cast-xfp32-yfp64.exe
     hipdnn-kernel-ut-div-xbf16-wbf16-ybf16.exe
+    hipdnn-kernel-ut-elementwise-binary-xfp64-wfp64-yfp64.exe
 ```
 
 ### Run (on a machine with a supported AMD GPU)
@@ -215,7 +217,9 @@ unit_test/
   qmoe_ragged_mm/Xfp16_Wu4_Yfp16/
   gather_block_quantized/Xi64_W{u4,u8,fp8}_Yfp16/
   cast/Xany_Yany_bf16/
+  cast/Xfp32_Yfp64/
   div/Xbf16_Wbf16_Ybf16/
+  elementwise_binary/Xfp64_Wfp64_Yfp64/
   group_norm/X{fp16,bf16,fp32,fp64}_W<same>_Y<same>/
   conv/Xfp16_Wfp16_Yfp16/
   winograd_conv/Xfp16_Wfp16_Yfp16/

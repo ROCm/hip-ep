@@ -1,0 +1,5 @@
+// Copyright (C) 2026 Advanced Micro Devices, Inc. All rights reserved.
+// Licensed under the MIT License.
+
+// The rectangular and wide kernels require a physical 32-lane wave.
+amdgpu.target<gfx11-generic> @hip_packed_f16_matrix {subgroup_size = 32}

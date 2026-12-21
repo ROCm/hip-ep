@@ -7,27 +7,89 @@
 # incremental-development, AI-tool-use, and compiler pass guidelines.
 # Also labels PRs above the soft size threshold as `large-pr`. The bot
 # does not generate review content; it only posts static guidance and a label.
+# The separate pr-merge-facts.yml workflow posts script-computed merge-state facts.
+#
+# Trigger: the second stage of a two-stage workflow. pr-event.yml runs on the plain
+# pull_request event and does nothing; its completion fires `workflow_run` here, from
+# the default branch, with a write-scoped token. The pull request is found through the
+# API from that run's head repository, branch, and SHA. Nothing produced by
+# pr-event.yml is trusted or read, because a pull request can edit its own copy.
+#
+# pr-event.yml fires on every push, so the reminder is posted once per pull request
+# (found by its hidden marker) and the size label is re-evaluated on each event.
 
 name: PR policy reminder
 
 on:
-  pull_request_target:
-    types: [opened]
+  workflow_run:
+    workflows: ["PR event"]
+    types: [completed]
 
-permissions:
-  pull-requests: write
-  issues: write
+permissions: {}
 
 jobs:
   remind:
+    if: >-
+      github.event.workflow_run.event == 'pull_request' &&
+      github.event.workflow_run.conclusion == 'success'
+    concurrency:
+      group: pr-policy-reminder-${{ github.event.workflow_run.head_repository.full_name }}-${{ github.event.workflow_run.head_branch }}
+      cancel-in-progress: false
     runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      pull-requests: write
+      issues: write
     steps:
-      - name: Post policy reminder
+      - name: Post the policy reminder and label oversized PRs
         uses: actions/github-script@v7
         with:
           script: |
-            const pr = context.payload.pull_request;
+            const { owner, repo } = context.repo;
+            // The "PR event" run is untrusted. Use only the identity GitHub records
+            // for it, and accept the open pull request whose head is that exact SHA.
+            const run = context.payload.workflow_run;
+            const headOwner = run.head_repository && run.head_repository.owner
+              ? run.head_repository.owner.login : '';
+            if (!headOwner || !run.head_branch) {
+              core.info('The triggering run has no head repository or branch.');
+              return;
+            }
+            const prs = await github.paginate(github.rest.pulls.list, {
+              owner, repo, state: 'open', head: `${headOwner}:${run.head_branch}`, per_page: 100,
+            });
+            const match = prs.find((p) => p.head.sha === run.head_sha);
+            if (!match) {
+              core.info(`No open pull request has head ${run.head_sha}; it moved or closed.`);
+              return;
+            }
+            // pulls.list omits the size fields, so read the pull request itself.
+            const { data: pr } = await github.rest.pulls.get({ owner, repo, pull_number: match.number });
+            const issue_number = pr.number;
+
+            const LOC_LIMIT = 1000;
+            const FILE_LIMIT = 20;
+            const changedLoc = (pr.additions || 0) + (pr.deletions || 0);
+            const changedFiles = pr.changed_files || 0;
+            if (changedLoc > LOC_LIMIT || changedFiles > FILE_LIMIT) {
+              await github.rest.issues.addLabels({ owner, repo, issue_number, labels: ["large-pr"] });
+            }
+
+            const MARKER = "<!-- hip-ep-policy-reminder -->";
+            // Reminders posted before the marker existed start with this line.
+            const LEGACY_OPENING = "Thanks for opening a PR!";
+            const comments = await github.paginate(github.rest.issues.listComments, {
+              owner, repo, issue_number, per_page: 100,
+            });
+            const posted = comments.some(
+              (c) => c.user && c.user.type === "Bot" && c.body &&
+                (c.body.includes(MARKER) || c.body.startsWith(LEGACY_OPENING)),
+            );
+            if (posted) {
+              return;
+            }
             const body = [
+              MARKER,
               "Thanks for opening a PR!",
               "",
               "This project follows LLVM's incremental-development and AI-tool-use",
@@ -52,27 +114,4 @@ jobs:
               "[`CODEOWNERS`](../blob/main/.github/CODEOWNERS) where ownership",
               "is configured.",
             ].join("\n");
-            await github.rest.issues.createComment({
-              owner: context.repo.owner,
-              repo: context.repo.repo,
-              issue_number: pr.number,
-              body,
-            });
-
-      - name: Label oversized PRs
-        uses: actions/github-script@v7
-        with:
-          script: |
-            const pr = context.payload.pull_request;
-            const LOC_LIMIT = 1000;
-            const FILE_LIMIT = 20;
-            const changedLoc = (pr.additions || 0) + (pr.deletions || 0);
-            const changedFiles = pr.changed_files || 0;
-            if (changedLoc > LOC_LIMIT || changedFiles > FILE_LIMIT) {
-              await github.rest.issues.addLabels({
-                owner: context.repo.owner,
-                repo: context.repo.repo,
-                issue_number: pr.number,
-                labels: ["large-pr"],
-              });
-            }
+            await github.rest.issues.createComment({ owner, repo, issue_number, body });

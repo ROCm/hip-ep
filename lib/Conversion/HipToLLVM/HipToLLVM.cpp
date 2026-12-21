@@ -29,9 +29,15 @@ namespace {
 struct ConvertHipToLLVMPass
     : public impl::ConvertHipToLLVMPassBase<ConvertHipToLLVMPass> {
   using Base::Base;
+  explicit ConvertHipToLLVMPass(
+      ArrayRef<HipToLLVMPatternPopulator> backendPatterns)
+      : backendPatterns(backendPatterns) {}
   void runOnOperation() override;
 
 private:
+  /// Lowerings of the compiler backends the pipeline was built with.
+  SmallVector<HipToLLVMPatternPopulator> backendPatterns;
+
   Type getMemRefStructType(OpBuilder &builder, int64_t rank,
                            unsigned addrSpace) {
     MLIRContext *ctx = builder.getContext();
@@ -273,6 +279,8 @@ populateLoweringPatterns(LLVMTypeConverter &typeConverter,
 #endif
   populateDynamicSparseAttentionLoweringPatterns(typeConverter, patterns);
   populateSparseAttentionIndexerLoweringPatterns(typeConverter, patterns);
+  populatePackedSparseAttentionIndexerLoweringPatterns(typeConverter, patterns);
+  populateSparsePagedAttentionLoweringPatterns(typeConverter, patterns);
   populateGraphLoweringPatterns(typeConverter, patterns);
   populateLoopLoweringPatterns(typeConverter, patterns);
   populateScanLoweringPatterns(typeConverter, patterns);
@@ -280,6 +288,7 @@ populateLoweringPatterns(LLVMTypeConverter &typeConverter,
   populateCausalConvWithStateLoweringPatterns(typeConverter, patterns);
   populateNGramHashMappingLoweringPatterns(typeConverter, patterns);
   populateWhereLoweringPatterns(typeConverter, patterns);
+  populateBitwiseLoweringPatterns(typeConverter, patterns);
   populateEqualLoweringPatterns(typeConverter, patterns);
   populateOrLoweringPatterns(typeConverter, patterns);
   populateAndLoweringPatterns(typeConverter, patterns);
@@ -306,6 +315,7 @@ populateLoweringPatterns(LLVMTypeConverter &typeConverter,
   populateRoiAlignLoweringPatterns(typeConverter, patterns);
   populateGlobalPoolLoweringPatterns(typeConverter, patterns);
   populateQElementwiseLoweringPatterns(typeConverter, patterns);
+  populateReduceProductLoweringPatterns(typeConverter, patterns);
   populateQMatMulLoweringPatterns(typeConverter, patterns);
   populateQGemmLoweringPatterns(typeConverter, patterns);
   populateQConvLoweringPatterns(typeConverter, patterns);
@@ -413,6 +423,8 @@ void ConvertHipToLLVMPass::runOnOperation() {
       module, overrides, typeConverter.getIndexTypeBitwidth(),
       reportHostScalars);
   populateLoweringPatterns(typeConverter, patterns, hostScalars);
+  for (HipToLLVMPatternPopulator populate : backendPatterns)
+    populate(typeConverter, patterns);
   // Preserve native-before-plugin order for equal-benefit patterns.
   for (auto &pattern : alternatives.getNativePatterns())
     patterns.add(std::move(pattern));
@@ -433,6 +445,15 @@ void ConvertHipToLLVMPass::runOnOperation() {
 }
 
 } // namespace
+
+std::unique_ptr<Pass> createConvertHipToLLVMPass() {
+  return std::make_unique<ConvertHipToLLVMPass>();
+}
+
+std::unique_ptr<Pass> createConvertHipToLLVMPass(
+    ArrayRef<HipToLLVMPatternPopulator> backendPatterns) {
+  return std::make_unique<ConvertHipToLLVMPass>(backendPatterns);
+}
 
 } // namespace hip
 } // namespace mlir

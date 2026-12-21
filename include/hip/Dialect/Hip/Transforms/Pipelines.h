@@ -9,6 +9,9 @@
 #include "mlir/Pass/PassManager.h"
 #include "mlir/Pass/PassOptions.h"
 
+#include <string>
+#include <vector>
+
 namespace morphizen {
 class FileSystem;
 } // namespace morphizen
@@ -91,6 +94,16 @@ void buildOnnxToHipPipelineTail(OpPassManager &pm,
                                 const OnnxToHipPipelineOptions &options,
                                 morphizen::FileSystem *fs = nullptr);
 
+/// Block encodings (GGUF names) the compiler lowers through
+/// `hip.matmul_packed`: those an enabled compiler backend compiles ahead of
+/// time. Empty when no such backend is built.
+std::vector<std::string> getPackedMatmulEncodings();
+
+/// Identity of the compiled-in compiler backends (for example the Loom
+/// package hash). Part of the compiler identity used by compiled-graph
+/// caches; empty when no backend is built.
+std::string getCompilerBackendIdentity();
+
 #ifdef HIPDNN_EP_BUILD_GGML
 /// ggml graphs (HIPDNN_EP_BUILD_GGML): a module of the ggml dialect, as a
 /// ggml backend's split is captured (docs/design/ggml-backend.md), converted
@@ -161,15 +174,19 @@ void buildHipdnnPipeline(OpPassManager &pm,
 /// hip.rocmlir_elementwise modules, the outline of each anchor with its
 /// modules into a rock.kernel function, then the merge of duplicate kernels.
 /// A non-empty reportPath
-/// appends the --hip-rocmlir-fusion-report records to that file. Every caller
+/// appends the --hip-rocmlir-fusion-report records to that file, and the
+/// decision records of hip-fuse-rocmlir-attention before them. With
+/// fuseOptions.attention, hip-fuse-rocmlir-attention runs first and chooses
+/// the attention anchors under attentionOptions (the target facts and
+/// `force`; its `report` is set from reportPath). Every caller
 /// builds the fusion through this function so that the pass order and the
 /// options stay the same across tools. With `winograd`, hip-winograd-conv runs
-/// first and takes the convs that the shape rule gates in before the anchor
-/// fusion.
-void addRocMlirFusionPasses(OpPassManager &pm,
-                            const FuseRocMlirAnchorPassOptions &fuseOptions,
-                            llvm::StringRef reportPath = "",
-                            bool winograd = false);
+/// after the sibling merge and takes the convs that the shape rule gates in
+/// before the anchor fusion.
+void addRocMlirFusionPasses(
+    OpPassManager &pm, const FuseRocMlirAnchorPassOptions &fuseOptions,
+    llvm::StringRef reportPath = "", bool winograd = false,
+    const FuseRocMlirAttentionPassOptions &attentionOptions = {});
 
 struct RocMlirFusionPipelineOptions
     : PassPipelineOptions<RocMlirFusionPipelineOptions> {
@@ -189,6 +206,25 @@ struct RocMlirFusionPipelineOptions
       *this, "int4-weights",
       llvm::cl::desc("Take packed-int4 weight dequantizes into the kernel"),
       llvm::cl::init(false)};
+  Option<bool> attention{
+      *this, "attention",
+      llvm::cl::desc("Outline hip.multi_head_attention as a rocMLIR kernel"),
+      llvm::cl::init(true)};
+  Option<bool> forceAttention{
+      *this, "force-attention",
+      llvm::cl::desc("Take every attention in pieces a rocMLIR kernel can "
+                     "take, also where the kernel does not pay"),
+      llvm::cl::init(false)};
+  Option<int64_t> numCU{
+      *this, "num-cu",
+      llvm::cl::desc("Compute units of the target device, for the choice of "
+                     "the attention kernels; 0 when not known"),
+      llvm::cl::init(0)};
+  Option<int64_t> cacheBytes{
+      *this, "cache-bytes",
+      llvm::cl::desc("Bytes of the last-level cache of the target GPU, for "
+                     "the choice of the attention kernels; 0 when not known"),
+      llvm::cl::init(0)};
   Option<std::string> report{
       *this, "report",
       llvm::cl::desc("Append the fusion report records to this file"),

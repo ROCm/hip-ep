@@ -76,7 +76,6 @@ extern "C" hipError_t hipStreamSynchronize(hipStream_t stream) {
   MOCK_PRINT("[MOCK] hipStreamSynchronize(%p)\n", stream);
   return hipSuccess;
 }
-
 extern "C" hipError_t hipDeviceSynchronize() {
   MOCK_PRINT("[MOCK] hipDeviceSynchronize()\n");
   return hipSuccess;
@@ -789,10 +788,15 @@ int wrap_multi_head_attention(
     // Attributes (4)
     int64_t num_heads, float mask_filter_value, float scale,
     int64_t unidirectional,
-    // Shape info (10)
+    // Shape info (22)
     int64_t batch_size, int64_t seq_len_q, int64_t seq_len_kv,
     int64_t query_hidden, int64_t v_hidden, int64_t head_size,
-    int64_t query_rank, int64_t element_size_bytes, int64_t row_ids_len,
+    int64_t query_rank, int64_t element_size_bytes,
+    int64_t key_padding_mask_rank, int64_t key_padding_mask_dim0,
+    int64_t key_padding_mask_dim1, int64_t key_padding_mask_dim2,
+    int64_t bias_len, int64_t key_batch, int64_t key_hidden,
+    int64_t value_batch, int64_t value_seq_len, int64_t output_batch,
+    int64_t output_seq_len, int64_t output_hidden, int64_t row_ids_len,
     int64_t col_ids_len) {
   if (!state) {
     fprintf(stderr, "Invalid state in wrap_multi_head_attention\n");
@@ -803,7 +807,6 @@ int wrap_multi_head_attention(
   (void)col_ids;
 
   (void)query;
-  (void)bias;
   (void)key_padding_mask;
   (void)attention_bias;
   (void)past_key;
@@ -829,6 +832,18 @@ int wrap_multi_head_attention(
              "query_rank=%lld, elem_size=%lld,\n",
              (long long)query_hidden, (long long)v_hidden, (long long)head_size,
              (long long)query_rank, (long long)element_size_bytes);
+  MOCK_PRINT("[MOCK]   bias=%s, bias_len=%lld, key_padding_mask_rank=%lld, "
+             "key_padding_mask_dims=%lld,%lld,%lld,\n",
+             bias ? "yes" : "null", (long long)bias_len,
+             (long long)key_padding_mask_rank, (long long)key_padding_mask_dim0,
+             (long long)key_padding_mask_dim1,
+             (long long)key_padding_mask_dim2);
+  MOCK_PRINT("[MOCK]   key_batch=%lld, key_hidden=%lld, value_batch=%lld, "
+             "value_seq_len=%lld, output_dims=%lld,%lld,%lld,\n",
+             (long long)key_batch, (long long)key_hidden,
+             (long long)value_batch, (long long)value_seq_len,
+             (long long)output_batch, (long long)output_seq_len,
+             (long long)output_hidden);
   MOCK_PRINT("[MOCK]   row_ids_len=%lld, col_ids_len=%lld)\n",
              (long long)row_ids_len, (long long)col_ids_len);
 
@@ -880,15 +895,14 @@ int wrap_paged_attention(RuntimeState *state, void *query, void *key,
   return 0;
 }
 
-int wrap_linear_attention(RuntimeState *state, const void *query,
-                          const void *key, const void *value,
-                          const void *past_state, const void *decay,
-                          const void *beta, void *output, void *present_state,
-                          int64_t Hq, int64_t Hkv, int64_t Nk,
-                          int64_t decay_per_key_dim, int64_t beta_per_head,
-                          float scale, int64_t chunk_size, int64_t update_rule,
-                          int64_t B, int64_t seq_len, int64_t dk, int64_t dv,
-                          int64_t type) {
+int wrap_linear_attention(
+    RuntimeState *state, const void *query, const void *key, const void *value,
+    const void *past_state, const void *decay, const void *beta, void *output,
+    void *present_state, int64_t Hq, int64_t Hkv, int64_t Nk,
+    int64_t decay_per_key_dim, int64_t beta_per_head, float scale,
+    int64_t chunk_size, int64_t update_rule, int64_t B, int64_t seq_len,
+    int64_t dk, int64_t dv, int64_t io_type, int64_t state_type,
+    const float *decay_bias, const float *decay_scale, int64_t beta_sigmoid) {
   if (!state || !query || !key || !value || !output || !present_state) {
     fprintf(stderr, "Invalid required argument in wrap_linear_attention\n");
     return -1;
@@ -923,7 +937,11 @@ int wrap_linear_attention(RuntimeState *state, const void *query,
   MOCK_PRINT("[MOCK]   scale=%f, chunk_size=%lld, update_rule=%s(%lld),\n",
              (double)scale, (long long)chunk_size, rule_name,
              (long long)update_rule);
-  MOCK_PRINT("[MOCK]   type=%lld,\n", (long long)type);
+  MOCK_PRINT("[MOCK]   io_type=%lld, state_type=%lld,\n", (long long)io_type,
+             (long long)state_type);
+  MOCK_PRINT("[MOCK]   gated_decay=%s, beta_sigmoid=%lld,\n",
+             decay_scale ? "yes" : "no", (long long)beta_sigmoid);
+  (void)decay_bias;
   MOCK_PRINT("[MOCK]   past_state=%s, decay=%s, beta=%s)\n",
              past_state ? "yes" : "null", decay ? "yes" : "null",
              beta ? "yes" : "null");
@@ -931,15 +949,13 @@ int wrap_linear_attention(RuntimeState *state, const void *query,
   return 0;
 }
 
-int wrap_gated_delta_net(RuntimeState *state, const void *qkv,
-                         const float *decay, const float *beta,
-                         const void *cumulative_sequence_length,
-                         const float *initial_state, const float *a_log,
-                         const float *dt_bias, void *output, float *final_state,
-                         int64_t total_tokens, int64_t batch,
-                         int64_t num_heads_qk, int64_t num_heads_v,
-                         int64_t head_size_qk, int64_t head_size_v, float scale,
-                         int64_t element_size_bytes) {
+int wrap_gated_delta_net(
+    RuntimeState *state, const void *qkv, const void *decay, const void *beta,
+    const void *cumulative_sequence_length, const float *initial_state,
+    const float *a_log, const float *dt_bias, void *output, float *final_state,
+    int64_t total_tokens, int64_t batch, int64_t num_heads_qk,
+    int64_t num_heads_v, int64_t head_size_qk, int64_t head_size_v, float scale,
+    int64_t element_size_bytes, int64_t gate_f16, int64_t gate_stride) {
   if (!state || !qkv || !decay || !beta || !initial_state || !a_log ||
       !dt_bias || !output || !final_state) {
     fprintf(stderr, "Invalid required argument in wrap_gated_delta_net\n");
@@ -999,14 +1015,28 @@ int wrap_kquant_matmul(RuntimeState *state, const float *activation,
   return 0;
 }
 
+int wrap_kquant_get_rows(RuntimeState *state, const void *table,
+                         const int32_t *indices, float *output,
+                         int64_t index_count, int64_t row_count, int64_t width,
+                         int64_t format_id) {
+  if (!state || !table || !indices || !output)
+    return -1;
+  MOCK_PRINT("[MOCK] wrap_kquant_get_rows(rows=%lld of %lld, K=%lld, "
+             "format=%lld)\n",
+             (long long)index_count, (long long)row_count, (long long)width,
+             (long long)format_id);
+  return 0;
+}
+
 int wrap_kquant_mul_mat_id_q8_1(RuntimeState *state,
                                 const void *quantized_activations,
                                 const void *packed_weights,
                                 const int32_t *expert_ids, float *output,
                                 int64_t token_count, int64_t activation_routes,
                                 int64_t selected_experts, int64_t expert_count,
-                                int64_t N, int64_t K, int64_t format_id) {
-  (void)activation_routes, (void)expert_count;
+                                int64_t N, int64_t K, int64_t format_id,
+                                const void *bias) {
+  (void)activation_routes, (void)expert_count, (void)bias;
   if (!state || !quantized_activations || !packed_weights || !expert_ids ||
       !output)
     return -1;
@@ -1022,9 +1052,11 @@ int wrap_kquant_mul_mat_id_swiglu_q8_1(
     const void *gate_weights, const void *up_weights, const int32_t *expert_ids,
     float *output, int64_t token_count, int64_t activation_routes,
     int64_t selected_experts, int64_t expert_count, int64_t N, int64_t K,
-    int64_t gate_format_id, int64_t up_format_id) {
+    int64_t gate_format_id, int64_t up_format_id, const void *gate_bias,
+    const void *up_bias, float alpha, float beta, float limit) {
   (void)activation_routes, (void)expert_count, (void)gate_format_id;
-  (void)up_format_id;
+  (void)up_format_id, (void)gate_bias, (void)up_bias, (void)alpha, (void)beta;
+  (void)limit;
   if (!state || !quantized_activations || !gate_weights || !up_weights ||
       !expert_ids || !output)
     return -1;
@@ -1040,8 +1072,8 @@ int wrap_kquant_mul_mat_id_weighted_sum_q8_1(
     const void *packed_weights, const int32_t *expert_ids,
     const float *route_weights, float *output, int64_t token_count,
     int64_t selected_experts, int64_t expert_count, int64_t N, int64_t K,
-    int64_t format_id) {
-  (void)expert_count, (void)format_id;
+    int64_t format_id, const void *bias) {
+  (void)expert_count, (void)format_id, (void)bias;
   if (!state || !quantized_activations || !packed_weights || !expert_ids ||
       !route_weights || !output)
     return -1;
@@ -1124,10 +1156,10 @@ int wrap_kquant_swiglu_q8_1(RuntimeState *state,
                             int64_t up_weight_bytes, int64_t output_dim0,
                             int64_t output_dim1, int64_t output_dim2, int64_t K,
                             int64_t N, int64_t gate_format_id,
-                            int64_t up_format_id) {
+                            int64_t up_format_id, int64_t activation) {
   (void)q8_dim0, (void)q8_dim1, (void)gate_weight_bytes, (void)up_weight_bytes;
   (void)output_dim0, (void)output_dim1, (void)output_dim2;
-  (void)gate_format_id, (void)up_format_id;
+  (void)gate_format_id, (void)up_format_id, (void)activation;
   if (!state || !quantized_activation || !gate_weights || !up_weights ||
       !output)
     return -1;
@@ -1144,9 +1176,9 @@ int wrap_token_major_gqa(RuntimeState *state, const float *query,
                          int64_t head_dimension, int64_t mask_batch_count,
                          int64_t mask_query_tokens, int64_t output_query_tokens,
                          float scale, const void *written_rows,
-                         int64_t written_row_count) {
+                         int64_t written_row_count, const void *sinks) {
   (void)mask_batch_count, (void)mask_query_tokens, (void)output_query_tokens;
-  (void)scale, (void)written_rows, (void)written_row_count;
+  (void)scale, (void)written_rows, (void)written_row_count, (void)sinks;
   if (!state || !query || !key_cache || !value_cache || !mask || !output)
     return -1;
   MOCK_PRINT(
@@ -1288,6 +1320,90 @@ int wrap_sparse_attention_indexer(
              (double)epsilon, (double)scale, mask ? 1 : 0,
              (long long)(rotary_position_ids ? id_rows : 0),
              selected_counts ? 1 : 0, pair_format ? 1 : 0);
+  return 0;
+}
+
+int wrap_packed_sparse_attention_indexer(
+    RuntimeState *state, const void *query, const void *key,
+    const void *query_norm_weight, const void *key_norm_weight,
+    const void *cos_cache, const void *sin_cache,
+    const void *cumulative_sequence_lengths, const void *past_sequence_lengths,
+    const void *past_key_state, const void *past_kv_buffer,
+    const void *past_state_lengths, void *selected_indices,
+    void *selected_counts, void *present_key_state, void *present_kv_buffer,
+    void *present_state_lengths, int64_t tokens, int64_t batch,
+    int64_t num_heads, int64_t head_size, int64_t packed_key,
+    int64_t rotary_width, int64_t rotary_rows, int64_t rotary_batched,
+    int64_t cos_batch, int64_t sin_batch, int64_t sin_rows, int64_t cu_len,
+    int64_t past_lengths_len, int64_t state_capacity, int64_t present_batch,
+    int64_t present_capacity, int64_t buffer_batch,
+    int64_t present_buffer_batch, int64_t lengths_batch,
+    int64_t present_lengths_batch, int64_t compress_ratio, int64_t token_budget,
+    int64_t element_size_bytes, float epsilon, float scale) {
+  if (!state || !query || (!key && !packed_key) || !query_norm_weight ||
+      !key_norm_weight || !cos_cache || !sin_cache ||
+      !cumulative_sequence_lengths || !past_sequence_lengths ||
+      !past_key_state || !past_kv_buffer || !past_state_lengths ||
+      !selected_indices || !selected_counts || !present_key_state ||
+      !present_kv_buffer || !present_state_lengths) {
+    fprintf(stderr, "Invalid required argument in "
+                    "wrap_packed_sparse_attention_indexer\n");
+    return -1;
+  }
+  (void)sin_batch;
+  (void)sin_rows;
+  (void)cu_len;
+  (void)past_lengths_len;
+  (void)present_batch;
+  (void)present_capacity;
+  (void)buffer_batch;
+  (void)present_buffer_batch;
+  (void)lengths_batch;
+  (void)present_lengths_batch;
+  MOCK_PRINT("[MOCK] wrap_packed_sparse_attention_indexer(T=%lld, B=%lld, "
+             "N=%lld, D=%lld, packed_key=%lld, R=%lld, X=%lld, batched=%lld, "
+             "cos_batch=%lld, capacity=%lld, r=%lld, budget=%lld, elem=%lld, "
+             "eps=%g, scale=%f)\n",
+             (long long)tokens, (long long)batch, (long long)num_heads,
+             (long long)head_size, (long long)packed_key,
+             (long long)rotary_width, (long long)rotary_rows,
+             (long long)rotary_batched, (long long)cos_batch,
+             (long long)state_capacity, (long long)compress_ratio,
+             (long long)token_budget, (long long)element_size_bytes,
+             (double)epsilon, (double)scale);
+  return 0;
+}
+
+int wrap_sparse_paged_attention(
+    RuntimeState *state, const void *query, const void *key, const void *value,
+    const void *key_cache, const void *value_cache,
+    const void *cumulative_sequence_length, const void *past_seqlens,
+    const void *block_table, const void *selected_indices,
+    const void *selected_counts, void *output, void *key_cache_out,
+    void *value_cache_out, int64_t tokens, int64_t batch, int64_t num_heads,
+    int64_t kv_num_heads, int64_t head_size, int64_t num_blocks,
+    int64_t block_size, int64_t max_blocks, int64_t max_selected,
+    int64_t element_size_bytes, float scale) {
+  (void)query;
+  (void)key;
+  (void)value;
+  (void)selected_indices;
+  (void)selected_counts;
+  (void)output;
+  if (!state || !key_cache || !value_cache || !cumulative_sequence_length ||
+      !past_seqlens || !block_table || !key_cache_out || !value_cache_out) {
+    fprintf(stderr, "Invalid required argument in "
+                    "wrap_sparse_paged_attention\n");
+    return -1;
+  }
+  MOCK_PRINT("[MOCK] wrap_sparse_paged_attention(T=%lld, B=%lld, N=%lld, "
+             "kvN=%lld, D=%lld, blocks=%lld, block_size=%lld, "
+             "max_blocks=%lld, max_selected=%lld, elem=%lld, scale=%f)\n",
+             (long long)tokens, (long long)batch, (long long)num_heads,
+             (long long)kv_num_heads, (long long)head_size,
+             (long long)num_blocks, (long long)block_size,
+             (long long)max_blocks, (long long)max_selected,
+             (long long)element_size_bytes, (double)scale);
   return 0;
 }
 
@@ -1571,12 +1687,14 @@ int wrap_arg_max(RuntimeState *state, void *data, void *indices, int64_t axis,
   return 0;
 }
 
-int wrap_top_k(RuntimeState *state, void *x, void *k, void *values,
-               void *indices, int64_t axis, int64_t largest, int64_t sorted,
-               int64_t rank, const int64_t *x_shape, int64_t num_elements,
-               int64_t data_type) {
+int wrap_top_k_kvalue(RuntimeState *state, void *x, void *k, int64_t k_value,
+                      void *values, void *indices, int64_t axis,
+                      int64_t largest, int64_t sorted, int64_t rank,
+                      const int64_t *x_shape, int64_t num_elements,
+                      int64_t data_type) {
   (void)x;
   (void)k;
+  (void)k_value;
   (void)values;
   (void)indices;
   (void)x_shape;
@@ -1589,6 +1707,15 @@ int wrap_top_k(RuntimeState *state, void *x, void *k, void *values,
              (long long)axis, (long long)largest, (long long)sorted,
              (long long)rank, (long long)num_elements, (long long)data_type);
   return 0;
+}
+
+int wrap_top_k(RuntimeState *state, void *x, void *k, void *values,
+               void *indices, int64_t axis, int64_t largest, int64_t sorted,
+               int64_t rank, const int64_t *x_shape, int64_t num_elements,
+               int64_t data_type) {
+  return wrap_top_k_kvalue(state, x, k, /*k_value=*/-1, values, indices, axis,
+                           largest, sorted, rank, x_shape, num_elements,
+                           data_type);
 }
 
 int wrap_range(RuntimeState *state, void *start, void *limit, void *delta,
@@ -1763,6 +1890,57 @@ int wrap_pool(RuntimeState *state, void *input, void *output, void *indices,
              (long long)ceil_mode, (long long)has_indices,
              (long long)count_include_pad, (long long)p, input ? "yes" : "null",
              output ? "yes" : "null", indices ? "yes" : "null");
+  return 0;
+}
+
+int wrap_pool_qdq(RuntimeState *state, void *input, void *output, void *indices,
+                  int64_t data_type, int64_t pool_mode, int64_t spatial_rank,
+                  int64_t N, int64_t C, int64_t in0, int64_t in1, int64_t in2,
+                  int64_t out0, int64_t out1, int64_t out2, int64_t k0,
+                  int64_t k1, int64_t k2, int64_t s0, int64_t s1, int64_t s2,
+                  int64_t p0, int64_t p1, int64_t p2, int64_t dil0,
+                  int64_t dil1, int64_t dil2, int64_t storage_order,
+                  int64_t ceil_mode, int64_t has_indices,
+                  int64_t count_include_pad, int64_t p, float input_scale,
+                  int64_t input_zp, float output_scale, int64_t output_zp) {
+  if (!state) {
+    fprintf(stderr, "Invalid state in wrap_pool_qdq\n");
+    return -1;
+  }
+  (void)input;
+  (void)output;
+  (void)indices;
+  (void)N;
+  (void)C;
+  (void)in0;
+  (void)in1;
+  (void)in2;
+  (void)out0;
+  (void)out1;
+  (void)out2;
+  (void)k0;
+  (void)k1;
+  (void)k2;
+  (void)s0;
+  (void)s1;
+  (void)s2;
+  (void)p0;
+  (void)p1;
+  (void)p2;
+  (void)dil0;
+  (void)dil1;
+  (void)dil2;
+  (void)storage_order;
+  (void)ceil_mode;
+  (void)has_indices;
+  (void)count_include_pad;
+  (void)p;
+  MOCK_PRINT("[MOCK] wrap_pool_qdq(mode=%s, dtype=%s(%lld), rank=%lld, "
+             "in=(%g, %lld), out=(%g, %lld))\n",
+             hipdnn_ep_pool_mode_name(pool_mode),
+             hipdnn_ep_datatype_name(data_type), (long long)data_type,
+             (long long)spatial_rank, (double)input_scale, (long long)input_zp,
+             (double)output_scale, (long long)output_zp);
   return 0;
 }
 
@@ -2082,6 +2260,62 @@ extern "C" int hip_softmax_typed(RuntimeState *state, const void *input,
   return 0;
 }
 
+// Mock impl of the runtime symbol referenced by the non-last-axis
+// hip.miopen.softmax lowering. Signature must match
+// lib/Runtime/real/activation.cpp.
+extern "C" int hip_softmax_strided_typed(RuntimeState *state, const void *input,
+                                         void *output, int64_t outer,
+                                         int64_t axis_len, int64_t inner,
+                                         int64_t data_type) {
+  if (!state) {
+    fprintf(stderr, "Invalid state in hip_softmax_strided_typed\n");
+    return -1;
+  }
+  (void)input;
+  (void)output;
+  MOCK_PRINT("[MOCK] hip_softmax_strided_typed(outer=%lld, axis_len=%lld, "
+             "inner=%lld, data_type=%s(%lld))\n",
+             (long long)outer, (long long)axis_len, (long long)inner,
+             hipdnn_ep_datatype_name(data_type), (long long)data_type);
+  return 0;
+}
+
+extern "C" int hip_log_softmax_typed(RuntimeState *state, const void *input,
+                                     void *output, int64_t rows, int64_t cols,
+                                     int64_t data_type) {
+  if (!state) {
+    fprintf(stderr, "Invalid state in hip_log_softmax_typed\n");
+    return -1;
+  }
+  (void)input;
+  (void)output;
+  MOCK_PRINT("[MOCK] hip_log_softmax_typed(rows=%lld, cols=%lld, "
+             "data_type=%s(%lld))\n",
+             (long long)rows, (long long)cols,
+             hipdnn_ep_datatype_name(data_type), (long long)data_type);
+  return 0;
+}
+
+// Signature must match lib/Runtime/real/activation.cpp.
+extern "C" int hip_softmax_typed_qdq(RuntimeState *state, const void *input,
+                                     void *output, int64_t rows, int64_t cols,
+                                     int64_t data_type, float input_scale,
+                                     int64_t input_zp, float output_scale,
+                                     int64_t output_zp) {
+  if (!state) {
+    fprintf(stderr, "Invalid state in hip_softmax_typed_qdq\n");
+    return -1;
+  }
+  (void)input;
+  (void)output;
+  MOCK_PRINT("[MOCK] hip_softmax_typed_qdq(rows=%lld, cols=%lld, "
+             "data_type=%s(%lld), in=(%g, %lld), out=(%g, %lld))\n",
+             (long long)rows, (long long)cols,
+             hipdnn_ep_datatype_name(data_type), (long long)data_type,
+             (double)input_scale, (long long)input_zp, (double)output_scale,
+             (long long)output_zp);
+  return 0;
+}
 // Signature must match lib/Runtime/real/activation.cpp.
 extern "C" int hip_scaled_masked_softmax(
     RuntimeState *state, const void *input, const void *row_ids,
@@ -2158,8 +2392,9 @@ int wrap_mrotary_embedding(RuntimeState *state, void *input, void *position_ids,
 
 int wrap_rms_norm(RuntimeState *state, void *input, void *scale, void *output,
                   int64_t input_num_elements, int64_t scale_num_elements,
-                  int64_t norm_num_elements, int64_t element_size_bytes,
-                  int64_t axis, float epsilon, int64_t stash_type) {
+                  int64_t norm_num_elements, int64_t input_dtype,
+                  int64_t scale_dtype, int64_t output_dtype, int64_t axis,
+                  float epsilon, int64_t stash_type) {
   if (!state) {
     fprintf(stderr, "Invalid state in wrap_rms_norm\n");
     return -1;
@@ -2167,29 +2402,34 @@ int wrap_rms_norm(RuntimeState *state, void *input, void *scale, void *output,
 
   MOCK_PRINT("[MOCK] wrap_rms_norm(input_num_elements=%lld, "
              "scale_num_elements=%lld, norm_num_elements=%lld, "
-             "element_size=%lld, axis=%lld, epsilon=%f, stash_type=%lld)\n",
+             "dtype in/scale/out=%lld/%lld/%lld, axis=%lld, epsilon=%f, "
+             "stash_type=%lld)\n",
              (long long)input_num_elements, (long long)scale_num_elements,
-             (long long)norm_num_elements, (long long)element_size_bytes,
-             (long long)axis, (double)epsilon, (long long)stash_type);
+             (long long)norm_num_elements, (long long)input_dtype,
+             (long long)scale_dtype, (long long)output_dtype, (long long)axis,
+             (double)epsilon, (long long)stash_type);
 
   return 0;
 }
 
 int wrap_gated_rms_norm(RuntimeState *state, void *input, void *scale,
                         void *gate, void *output, int64_t input_num_elements,
-                        int64_t norm_size, int64_t element_size_bytes,
-                        int64_t activation, float epsilon) {
+                        int64_t norm_size, int64_t input_dtype,
+                        int64_t scale_dtype, int64_t gate_dtype,
+                        int64_t output_dtype, int64_t activation,
+                        float epsilon) {
   if (!state) {
     fprintf(stderr, "Invalid state in wrap_gated_rms_norm\n");
     return -1;
   }
 
   MOCK_PRINT("[MOCK] wrap_gated_rms_norm(input_num_elements=%lld, "
-             "norm_size=%lld, element_size=%lld, activation=%lld, "
-             "epsilon=%f)\n",
+             "norm_size=%lld, dtype in/scale/gate/out=%lld/%lld/%lld/%lld, "
+             "activation=%lld, epsilon=%f)\n",
              (long long)input_num_elements, (long long)norm_size,
-             (long long)element_size_bytes, (long long)activation,
-             (double)epsilon);
+             (long long)input_dtype, (long long)scale_dtype,
+             (long long)gate_dtype, (long long)output_dtype,
+             (long long)activation, (double)epsilon);
 
   return 0;
 }
@@ -2358,7 +2598,8 @@ int wrap_skip_simplified_layer_norm_mixed(
     void *output, void *input_skip_bias_sum, int64_t input_num_elements,
     int64_t gamma_num_elements, int64_t input_element_size,
     int64_t skip_element_size, int64_t gamma_element_size,
-    int64_t output_element_size, int64_t sum_element_size, float epsilon) {
+    int64_t output_element_size, int64_t sum_element_size, float epsilon,
+    int32_t round_sum) {
   if (!state) {
     fprintf(stderr, "Invalid state in wrap_skip_simplified_layer_norm_mixed\n");
     return -1;
@@ -2367,12 +2608,12 @@ int wrap_skip_simplified_layer_norm_mixed(
   MOCK_PRINT("[MOCK] wrap_skip_simplified_layer_norm_mixed("
              "input_num_elements=%lld, gamma_num_elements=%lld, "
              "element_sizes=%lld/%lld/%lld/%lld/%lld, epsilon=%f, bias=%s, "
-             "input_skip_bias_sum=%s)\n",
+             "input_skip_bias_sum=%s, round_sum=%d)\n",
              (long long)input_num_elements, (long long)gamma_num_elements,
              (long long)input_element_size, (long long)skip_element_size,
              (long long)gamma_element_size, (long long)output_element_size,
              (long long)sum_element_size, (double)epsilon, bias ? "yes" : "no",
-             input_skip_bias_sum ? "yes" : "no");
+             input_skip_bias_sum ? "yes" : "no", (int)round_sum);
 
   return 0;
 }
@@ -2836,6 +3077,16 @@ int wrap_where(RuntimeState *state, void *condition, void *x, void *y,
   return 0;
 }
 
+int wrap_bitwise(RuntimeState *state, const void *, const void *, void *,
+                 const int64_t *, const int64_t *, const int64_t *,
+                 int64_t rank, int32_t element_bytes, int32_t kind) {
+  if (!state)
+    return -1;
+  MOCK_PRINT("[MOCK] wrap_bitwise(kind=%d, rank=%lld, element_bytes=%d)\n",
+             kind, (long long)rank, element_bytes);
+  return 0;
+}
+
 int wrap_equal(RuntimeState *state, void *a, void *b, void *output, int64_t a_n,
                int64_t a_c, int64_t a_h, int64_t a_w, int64_t b_n, int64_t b_c,
                int64_t b_h, int64_t b_w, int64_t out_n, int64_t out_c,
@@ -2902,6 +3153,28 @@ int wrap_qelementwise(RuntimeState *state, void *lhs, void *rhs, void *output,
   if (!state)
     return -1;
   MOCK_PRINT("[MOCK] wrap_qelementwise,kind=%lld", (long long)kind);
+  return 0;
+}
+
+int wrap_reduce_product(RuntimeState *state, void *lhs, void *rhs, void *output,
+                        const int64_t *lhs_shape, int64_t lhs_rank,
+                        const int64_t *rhs_shape, int64_t rhs_rank,
+                        int64_t first_axis, int64_t num_axes, int64_t mean,
+                        int64_t data_type) {
+  if (!state) {
+    fprintf(stderr, "Invalid state in wrap_reduce_product\n");
+    return -1;
+  }
+  (void)lhs;
+  (void)rhs;
+  (void)output;
+  (void)lhs_shape;
+  (void)rhs_shape;
+  MOCK_PRINT("[MOCK] wrap_reduce_product(lhs_rank=%lld, rhs_rank=%lld, "
+             "first_axis=%lld, num_axes=%lld, mean=%lld, data_type=%s)\n",
+             (long long)lhs_rank, (long long)rhs_rank, (long long)first_axis,
+             (long long)num_axes, (long long)mean,
+             hipdnn_ep_datatype_name(data_type));
   return 0;
 }
 
@@ -3097,6 +3370,34 @@ int wrap_qlpnormalization(RuntimeState *state, const void *input, void *output,
              "axis=%lld p=%lld\n",
              (long long)num_elements, (long long)norm_num_elements,
              hipdnn_ep_datatype_name(data_type), (long long)axis, (long long)p);
+  return 0;
+}
+
+int wrap_reduce_qdq(RuntimeState *state, void *data, void *axes, void *output,
+                    int64_t data_num_elements, int64_t output_num_elements,
+                    int64_t axes_num_elements, int64_t data_type,
+                    int64_t keepdims, int64_t noop_with_empty_axes,
+                    int64_t inner_size, int64_t reduce_mode, float input_scale,
+                    int64_t input_zp, float output_scale, int64_t output_zp) {
+  (void)data;
+  (void)axes;
+  (void)output;
+  (void)axes_num_elements;
+  (void)keepdims;
+  (void)noop_with_empty_axes;
+  (void)inner_size;
+  (void)input_scale;
+  (void)input_zp;
+  (void)output_scale;
+  (void)output_zp;
+  if (!state)
+    return -1;
+  MOCK_PRINT(
+      "[MOCK] wrap_reduce_qdq(data_num_elements=%lld, "
+      "output_num_elements=%lld, data_type=%s(%lld), reduce_mode=%lld)\n",
+      (long long)data_num_elements, (long long)output_num_elements,
+      hipdnn_ep_datatype_name(data_type), (long long)data_type,
+      (long long)reduce_mode);
   return 0;
 }
 
@@ -3748,6 +4049,33 @@ int wrap_layer_normalization(RuntimeState *state, void *input, void *scale,
   return 0;
 }
 
+int wrap_layer_normalization_qdq(
+    RuntimeState *state, void *input, void *scale, void *bias, void *output,
+    void *mean, void *inv_std, int64_t input_num_elements,
+    int64_t scale_num_elements, int64_t element_size_bytes, int64_t axis,
+    float epsilon, int64_t stash_type, int64_t data_type, float input_scale,
+    int64_t input_zp, float output_scale, int64_t output_zp) {
+  if (!state) {
+    fprintf(stderr, "Invalid state in wrap_layer_normalization_qdq\n");
+    return -1;
+  }
+  (void)input;
+  (void)scale;
+  (void)output;
+  (void)mean;
+  (void)inv_std;
+  (void)element_size_bytes;
+  (void)stash_type;
+  MOCK_PRINT("[MOCK] wrap_layer_normalization_qdq(input_num_elements=%lld, "
+             "scale_num_elements=%lld, axis=%lld, epsilon=%f, dtype=%s, "
+             "bias=%s, in=(%g, %lld), out=(%g, %lld))\n",
+             (long long)input_num_elements, (long long)scale_num_elements,
+             (long long)axis, epsilon, hipdnn_ep_datatype_name(data_type),
+             bias ? "yes" : "null", (double)input_scale, (long long)input_zp,
+             (double)output_scale, (long long)output_zp);
+  return 0;
+}
+
 int wrap_skip_layer_norm(RuntimeState *state, void *input, void *skip,
                          void *gamma, void *beta, void *bias, void *output,
                          void *input_skip_bias_sum, int64_t input_num_elements,
@@ -3775,6 +4103,37 @@ int wrap_skip_layer_norm(RuntimeState *state, void *input, void *skip,
   return 0;
 }
 
+int wrap_skip_layer_norm_qdq(
+    RuntimeState *state, void *input, void *skip, void *gamma, void *beta,
+    void *bias, void *output, void *input_skip_bias_sum,
+    int64_t input_num_elements, int64_t skip_num_elements,
+    int64_t gamma_num_elements, int64_t element_size_bytes, float epsilon,
+    int32_t round_sum, int64_t data_type, float input_scale, int64_t input_zp,
+    float output_scale, int64_t output_zp, float skip_scale, int64_t skip_zp) {
+  if (!state) {
+    fprintf(stderr, "Invalid state in wrap_skip_layer_norm_qdq\n");
+    return -1;
+  }
+  (void)input;
+  (void)skip;
+  (void)gamma;
+  (void)output;
+  (void)input_skip_bias_sum;
+  (void)element_size_bytes;
+  (void)round_sum;
+  MOCK_PRINT("[MOCK] wrap_skip_layer_norm_qdq(input_num_elements=%lld, "
+             "skip_num_elements=%lld, gamma_num_elements=%lld, epsilon=%f, "
+             "dtype=%s, beta=%s, bias=%s, in=(%g, %lld), out=(%g, %lld), "
+             "skip=(%g, %lld))\n",
+             (long long)input_num_elements, (long long)skip_num_elements,
+             (long long)gamma_num_elements, epsilon,
+             hipdnn_ep_datatype_name(data_type), beta ? "yes" : "null",
+             bias ? "yes" : "null", (double)input_scale, (long long)input_zp,
+             (double)output_scale, (long long)output_zp, (double)skip_scale,
+             (long long)skip_zp);
+  return 0;
+}
+
 int wrap_instance_normalization(RuntimeState *state, void *input, void *scale,
                                 void *bias, void *output, int64_t n, int64_t c,
                                 int64_t spatial, int64_t data_type,
@@ -3788,6 +4147,29 @@ int wrap_instance_normalization(RuntimeState *state, void *input, void *scale,
              "data_type=%lld, epsilon=%f)\n",
              (long long)n, (long long)c, (long long)spatial,
              (long long)data_type, epsilon);
+  (void)input;
+  (void)scale;
+  (void)bias;
+  (void)output;
+  return 0;
+}
+
+int wrap_instance_normalization_qdq(RuntimeState *state, void *input,
+                                    void *scale, void *bias, void *output,
+                                    int64_t n, int64_t c, int64_t spatial,
+                                    int64_t data_type, float epsilon,
+                                    float input_scale, int64_t input_zp,
+                                    float output_scale, int64_t output_zp) {
+  if (!state) {
+    fprintf(stderr, "Invalid state in wrap_instance_normalization_qdq\n");
+    return -1;
+  }
+  MOCK_PRINT("[MOCK] wrap_instance_normalization_qdq(n=%lld, c=%lld, "
+             "spatial=%lld, data_type=%s, epsilon=%f, in=(%g, %lld), "
+             "out=(%g, %lld))\n",
+             (long long)n, (long long)c, (long long)spatial,
+             hipdnn_ep_datatype_name(data_type), epsilon, (double)input_scale,
+             (long long)input_zp, (double)output_scale, (long long)output_zp);
   (void)input;
   (void)scale;
   (void)bias;
@@ -3818,6 +4200,32 @@ int wrap_batch_normalization(RuntimeState *state, void *input, void *scale,
   return 0;
 }
 
+int wrap_batch_normalization_qdq(RuntimeState *state, void *input, void *scale,
+                                 void *bias, void *mean, void *variance,
+                                 void *output, int64_t n, int64_t c,
+                                 int64_t spatial, int64_t data_type,
+                                 float epsilon, float input_scale,
+                                 int64_t input_zp, float output_scale,
+                                 int64_t output_zp) {
+  if (!state) {
+    fprintf(stderr, "Invalid state in wrap_batch_normalization_qdq\n");
+    return -1;
+  }
+  MOCK_PRINT("[MOCK] wrap_batch_normalization_qdq(n=%lld, c=%lld, "
+             "spatial=%lld, data_type=%s, epsilon=%f, in=(%g, %lld), "
+             "out=(%g, %lld))\n",
+             (long long)n, (long long)c, (long long)spatial,
+             hipdnn_ep_datatype_name(data_type), epsilon, (double)input_scale,
+             (long long)input_zp, (double)output_scale, (long long)output_zp);
+  (void)input;
+  (void)scale;
+  (void)bias;
+  (void)mean;
+  (void)variance;
+  (void)output;
+  return 0;
+}
+
 int wrap_group_norm(RuntimeState *state, void *input, void *scale, void *bias,
                     void *residual, void *output, int64_t n, int64_t c,
                     int64_t spatial, int64_t groups, int64_t channels_last,
@@ -3835,6 +4243,30 @@ int wrap_group_norm(RuntimeState *state, void *input, void *scale, void *bias,
       (long long)n, (long long)c, (long long)spatial, (long long)groups,
       (long long)channels_last, (long long)activation, residual ? 1 : 0,
       (long long)data_type, alpha, epsilon);
+  (void)input;
+  (void)scale;
+  (void)bias;
+  (void)output;
+  return 0;
+}
+
+int wrap_group_norm_qdq(RuntimeState *state, void *input, void *scale,
+                        void *bias, void *output, int64_t n, int64_t c,
+                        int64_t spatial, int64_t groups, int64_t channels_last,
+                        int64_t activation, int64_t data_type, float epsilon,
+                        float input_scale, int64_t input_zp, float output_scale,
+                        int64_t output_zp) {
+  if (!state) {
+    fprintf(stderr, "Invalid state in wrap_group_norm_qdq\n");
+    return -1;
+  }
+  MOCK_PRINT("[MOCK] wrap_group_norm_qdq(n=%lld, c=%lld, spatial=%lld, "
+             "groups=%lld, channels_last=%lld, activation=%lld, data_type=%s, "
+             "epsilon=%f, in=(%g, %lld), out=(%g, %lld))\n",
+             (long long)n, (long long)c, (long long)spatial, (long long)groups,
+             (long long)channels_last, (long long)activation,
+             hipdnn_ep_datatype_name(data_type), epsilon, (double)input_scale,
+             (long long)input_zp, (double)output_scale, (long long)output_zp);
   (void)input;
   (void)scale;
   (void)bias;

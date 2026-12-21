@@ -400,6 +400,192 @@ void utPagedRuntimeCheckClassReuse() {
   }
 }
 
+void utPagedRuntimeCheckClassReuseWindow() {
+  constexpr int H = 8, G = 2, D = 256, S = 16, cols = 4, pages = 8;
+  constexpr int batch = 2, tokens = 2, window = 1;
+  constexpr int pasts[2] = {17, 5};
+  constexpr int steps = 2;
+  constexpr int32_t cum[steps][3] = {{0, 1, 2}, {0, 2, 2}};
+  constexpr int order[] = {0, 1, 0};
+  std::mt19937 rng(2561);
+  std::uniform_real_distribution<float> dist(-1.f, 1.f);
+  auto fill = [&](std::vector<uint16_t> &xs) {
+    for (auto &x : xs) x = toHalf(dist(rng));
+  };
+  std::vector<uint16_t> hist_k[2], hist_v[2], q[steps], knew[steps], vnew[steps];
+  for (int r = 0; r < batch; ++r) {
+    hist_k[r].assign(size_t(pasts[r]) * G * D, 0);
+    hist_v[r].assign(hist_k[r].size(), 0);
+    fill(hist_k[r]);
+    fill(hist_v[r]);
+  }
+  for (int s = 0; s < steps; ++s) {
+    q[s].assign(size_t(tokens) * H * D, 0);
+    knew[s].assign(size_t(tokens) * G * D, 0);
+    vnew[s].assign(knew[s].size(), 0);
+    fill(q[s]);
+    fill(knew[s]);
+    fill(vnew[s]);
+  }
+  std::vector<int32_t> table(size_t(batch) * cols);
+  for (int r = 0; r < batch; ++r)
+    for (int blk = 0; blk < cols; ++blk) table[size_t(r) * cols + blk] = r * cols + blk;
+  const size_t pool_n = size_t(pages) * S * G * D;
+  std::vector<uint16_t> kpool(pool_n, 0), vpool(pool_n, 0);
+  auto place = [&](std::vector<uint16_t> &pool, int req, const std::vector<uint16_t> &src) {
+    for (int p = 0; p < pasts[req]; ++p) {
+      const int page = table[size_t(req) * cols + p / S];
+      const size_t at = (size_t(page) * S + size_t(p % S)) * G * D;
+      std::memcpy(&pool[at], &src[size_t(p) * G * D], size_t(G) * D * sizeof(uint16_t));
+    }
+  };
+  for (int r = 0; r < batch; ++r) {
+    place(kpool, r, hist_k[r]);
+    place(vpool, r, hist_v[r]);
+  }
+  std::unique_ptr<UtPagedRuntime, decltype(&utPagedRuntimeDestroy)> rt(utPagedRuntimeCreate(),
+                                                                        &utPagedRuntimeDestroy);
+  std::vector<void *> owned;
+  auto upload = [&](const void *data, size_t bytes) {
+    void *ptr = nullptr;
+    checked(hipMalloc(&ptr, bytes));
+    owned.push_back(ptr);
+    checked(hipMemcpy(ptr, data, bytes, hipMemcpyHostToDevice));
+    return ptr;
+  };
+  try {
+    auto *dkp = upload(kpool.data(), pool_n * 2);
+    auto *dvp = upload(vpool.data(), pool_n * 2);
+    void *dout = nullptr;
+    checked(hipMalloc(&dout, size_t(tokens) * H * D * 2));
+    owned.push_back(dout);
+    struct StepBuf { void *q, *k, *v, *cum; } buf[steps];
+    for (int s = 0; s < steps; ++s) {
+      buf[s].q = upload(q[s].data(), q[s].size() * 2);
+      buf[s].k = upload(knew[s].data(), knew[s].size() * 2);
+      buf[s].v = upload(vnew[s].data(), vnew[s].size() * 2);
+      buf[s].cum = upload(cum[s], sizeof(cum[s]));
+    }
+    const int32_t past_host[2] = {pasts[0], pasts[1]};
+    auto *dpast = upload(past_host, sizeof(past_host));
+    auto *dtable = upload(table.data(), table.size() * 4);
+    auto keyAt = [&](int s, int req, int p, int g, bool value) {
+      const uint16_t *base = p < pasts[req]
+                                 ? (value ? hist_v[req].data() : hist_k[req].data()) + size_t(p) * G * D
+                                 : (value ? vnew[s].data() : knew[s].data()) +
+                                       size_t(cum[s][req] + (p - pasts[req])) * G * D;
+      return base + size_t(g) * D;
+    };
+    auto checkOutput = [&](int s) {
+      std::vector<uint16_t> got(size_t(tokens) * H * D);
+      checked(hipMemcpy(got.data(), dout, got.size() * 2, hipMemcpyDeviceToHost));
+      const float scale = 1.f / std::sqrt(float(D));
+      double err = 0, norm = 0;
+      for (int t = 0; t < tokens; ++t) {
+        int req = 0;
+        while (cum[s][req + 1] <= t) ++req;
+        const int qi = t - cum[s][req];
+        const int abs_q = pasts[req] + qi;
+        const int lo = abs_q - window + 1;
+        for (int h = 0; h < H; ++h) {
+          const int ghead = h / (H / G);
+          std::vector<double> score;
+          std::vector<int> pos;
+          double peak = -INFINITY;
+          for (int p = lo; p <= abs_q; ++p) {
+            const uint16_t *qq = &q[s][(size_t(t) * H + h) * D];
+            const uint16_t *kk = keyAt(s, req, p, ghead, false);
+            double dot = 0;
+            for (int di = 0; di < D; ++di) dot += double(fromHalf(qq[di])) * fromHalf(kk[di]);
+            score.push_back(dot * scale);
+            pos.push_back(p);
+            peak = std::max(peak, score.back());
+          }
+          double sum = 0;
+          for (auto &sc : score) {
+            sc = std::exp(sc - peak);
+            sum += sc;
+          }
+          for (int di = 0; di < D; ++di) {
+            double ref = 0;
+            for (size_t i = 0; i < score.size(); ++i)
+              ref += score[i] * fromHalf(keyAt(s, req, pos[i], ghead, true)[di]);
+            ref /= sum;
+            const double diff = fromHalf(got[(size_t(t) * H + h) * D + di]) - ref;
+            err += diff * diff;
+            norm += ref * ref;
+          }
+        }
+      }
+      const double rel = std::sqrt(err / norm);
+      if (!(rel < 2e-2))
+        throw std::runtime_error("class reuse window: output CPU reference FAIL step " + std::to_string(s));
+      return rel;
+    };
+    int second_tuned = 0;
+    double worst = 0;
+    for (int pass = 0; pass < 2; ++pass)
+      for (int step : order) {
+        hip_paged_attention_f16_desc desc{};
+        desc.q = buf[step].q;
+        desc.k_new = buf[step].k;
+        desc.v_new = buf[step].v;
+        desc.k_pool = dkp;
+        desc.v_pool = dvp;
+        desc.o = dout;
+        desc.block_table = static_cast<int32_t *>(dtable);
+        desc.cum = static_cast<int32_t *>(buf[step].cum);
+        desc.past_seqlens = static_cast<int32_t *>(dpast);
+        desc.batch = batch;
+        desc.tokens = tokens;
+        desc.num_heads = H;
+        desc.kv_num_heads = G;
+        desc.head_dim = D;
+        desc.num_pages = pages;
+        desc.page_size = S;
+        desc.table_columns = cols;
+        desc.local_window_size = window;
+        if (utPagedRuntimeCall(rt.get(), desc) || utPagedRuntimeStatus(rt.get()))
+          throw std::runtime_error("class reuse window: runtime call failed");
+        const std::string source = utPagedRuntimeSource();
+        if (pass == 1) {
+          second_tuned += source.size() >= 26 &&
+                          source.compare(source.size() - 26, 26, "->autotune:runtime-prepare") == 0;
+          if (source.find("->runtime-capacity-steady") == std::string::npos)
+            throw std::runtime_error("class reuse window: warm call did not reuse a class (" + source + ")");
+        }
+        worst = std::max(worst, checkOutput(step));
+      }
+    if (second_tuned != 0) throw std::runtime_error("class reuse window: second pass tuned");
+    std::vector<uint16_t> kgot(pool_n), vgot(pool_n);
+    checked(hipMemcpy(kgot.data(), dkp, pool_n * 2, hipMemcpyDeviceToHost));
+    checked(hipMemcpy(vgot.data(), dvp, pool_n * 2, hipMemcpyDeviceToHost));
+    auto expectSlot = [&](const std::vector<uint16_t> &pool, int req, int p, const std::vector<uint16_t> &src,
+                          int token) {
+      const int page = table[size_t(req) * cols + p / S];
+      const size_t at = (size_t(page) * S + size_t(p % S)) * G * D;
+      if (std::memcmp(&pool[at], &src[size_t(token) * G * D], size_t(G) * D * 2))
+        throw std::runtime_error("class reuse window: appended cache bytes differ");
+    };
+    // Last call is the decode shape, so it overwrites each request's first new
+    // slot. The prefill-only second slot of request 0 stays from the middle call.
+    expectSlot(kgot, 0, 17, knew[0], 0);
+    expectSlot(vgot, 0, 17, vnew[0], 0);
+    expectSlot(kgot, 1, 5, knew[0], 1);
+    expectSlot(vgot, 1, 5, vnew[0], 1);
+    expectSlot(kgot, 0, 18, knew[1], 1);
+    expectSlot(vgot, 0, 18, vnew[1], 1);
+    for (void *ptr : owned) checked(hipFree(ptr));
+    owned.clear();
+    std::printf("RUNTIME_CLASS_REUSE_WINDOW PASS calls=%d tuned_second_pass=%d relL2=%.3g window=%d history=%d,%d\n",
+                2 * int(sizeof(order) / sizeof(order[0])), second_tuned, worst, window, pasts[0], pasts[1]);
+  } catch (...) {
+    (void)hipDeviceSynchronize();
+    for (void *ptr : owned) (void)hipFree(ptr);
+    throw;
+  }
+}
+
 // This check deliberately queues calls without the completed-consumer sync.
 // It exercises event-not-ready ownership, same-static-shape ragged phase flips,
 // independent streams, length jumps and GPU errors following warm hits.

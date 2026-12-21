@@ -57,7 +57,9 @@ set(_kernel_sources
     hip/geglu_kernel.hip
     hip/softplus_kernel.hip
     hip/elementwise_where_kernel.hip
+    hip/elementwise_bitwise_kernel.hip
     hip/qelementwise_kernel.hip
+    hip/reduce_product_kernel.hip
     hip/qmatmul_kernel.hip
     hip/qgemm_kernel.hip
     hip/qconv_kernel.hip
@@ -109,6 +111,7 @@ set(_kernel_sources
     hip/gated_delta_net_kernel.hip
     hip/dynamic_sparse_attention_kernel.hip
     hip/sparse_attention_indexer_kernel.hip
+    hip/packed_sparse_attention_indexer_kernel.hip
     hip/transpose_kernel.hip
     hip/causal_conv_step_kernel.hip
     hip/varlen_causal_conv_kernel.hip
@@ -161,8 +164,12 @@ set_source_files_properties(hip/winograd_weight_kernel.hip
 set(_winograd_include_dirs ${CMAKE_CURRENT_SOURCE_DIR}/include)
 # The kernels of llama.cpp's ggml path, built with it (HIPDNN_EP_BUILD_GGML).
 set(_ggml_kernel_sources
+    hip/kquant/kquant_get_rows_kernel.hip
     hip/kquant/kquant_matmul_kernel.hip
+    hip/kquant/kquant_mmq_iquant.hip
+    hip/kquant/kquant_mmq_k_quant.hip
     hip/kquant/kquant_mmq_kernel.hip
+    hip/kquant/kquant_mmq_small_block.hip
     hip/strided_gather/strided_gather_kernel.hip
     hip/token_major_gqa/token_major_gqa_kernel.hip
     hip/token_major_gqa/token_major_gqa_tile.hip
