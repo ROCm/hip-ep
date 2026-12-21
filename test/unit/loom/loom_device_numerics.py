@@ -169,6 +169,12 @@ def cases(gguf, ggml, golden=None, production=False):
         for encoding in ("iq1_s", "iq1_m", "iq2_xs", "iq2_s"):
             result.append((encoding, "f32", 513, 768, list(range(2, 16)), "gguf"))
             result.append((encoding, "f32", 257, 17408, [2, 4, 5, 8], "gguf"))
+        # gfx1151's single-row kernel stages the grouped-scale packed grid from
+        # 256 output columns (hip.packed.f32.row_grouped_scale_grid): rows on
+        # both sides of that boundary.
+        for encoding in ("iq1_s", "iq1_m"):
+            for n in (255, 256):
+                result.append((encoding, "f32", n, 768, [1, 3], "gguf"))
     return [
         {
             "encoding": e,

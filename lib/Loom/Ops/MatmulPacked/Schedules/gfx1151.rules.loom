@@ -24,6 +24,19 @@ template.def<@hip.packed.f32.group_row_tiles> priority(2) @hip_gfx1151_group_row
   template.return %yes : i1
 }
 
+// At M = 1 each IQ1_S or IQ1_M octet's codebook lookup serves one row, and the
+// global gather leaves the single-row kernel below its VALU bound on Strix.
+// Stage the 4 KB packed grid in workgroup memory from 256 output columns, the
+// group row tiles' boundary (hip.packed.f32.group_tile_min_columns). Below it
+// the row kernel serves every row of a narrow projection and the per-workgroup
+// staging is not repaid (N = 1 and 48 lost on halo20, N = 320 gained).
+template.decl @hip.packed.f32.row_grouped_scale_grid(%n: index) -> (i1)
+template.def<@hip.packed.f32.row_grouped_scale_grid> priority(2) @hip_gfx1151_row_grouped_scale_grid(%n: index) -> (i1) {
+  %min_columns = index.constant 256 : index
+  %wide = index.cmp uge, %n, %min_columns : index
+  template.return %wide : i1
+}
+
 // Two adjacent output columns per wave of a group row tile share each
 // activation load (the tiles are bound by their activation reads on Strix).
 template.decl @hip.packed.f32.group_tile_columns(%n: index, %k: index, %blocks: index) -> (index)

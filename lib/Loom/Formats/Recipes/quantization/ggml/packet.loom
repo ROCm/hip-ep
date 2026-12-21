@@ -1750,6 +1750,7 @@ config.decl @gguf.table.iq2xxs_grid : index
 config.decl @gguf.table.iq3xxs_grid : index
 config.decl @gguf.table.iq2xs_grid : index
 config.decl @gguf.table.iq2s_grid : index
+config.decl @gguf.table.iq1s_grid_packed : index
 func.decl pure @hip_decoder_staged_codebook(%format: index) -> (i1)
 func.decl pure @hip_decoder_small_codebook_grid(%format: index) -> (i1)
 func.decl pure @hip_decoder_sign_codebook_columns(%format: index) -> (i1)
@@ -1831,6 +1832,27 @@ func.def public pure inline @hip_decoder_workgroup_table(%format: index) -> (ind
     scf.yield %sign_start, %sign_size, %sign_layout : index, index, index
   }
   func.return %start, %bytes, %layout : index, index, index
+}
+
+// The packed grid a row kernel may stage in workgroup memory for a
+// grouped-scale decoder (traversal 1: IQ1_S, IQ1_M): its byte offset in the
+// codebook parameter and its byte count (a multiple of 16), or zeros for any
+// other decoder. 2048 sixteen-bit entries, each the eight signed two-bit
+// components (-1, 0 or 1, least significant first) of the iq1s_grid entry
+// with the same index (iq1s_grid_packed, derived by extract_codebooks.py), so
+// an octet's lookup reads two bytes of workgroup memory instead of eight
+// bytes of the global codebook.
+func.def public pure inline @hip_decoder_grouped_scale_grid(%format: index) -> (index, index) {
+  %none = index.constant 0 : index
+  %grouped = func.call pure @hip_decoder_grouped_scale_codebook(%format) : (index) -> (i1)
+  %start, %bytes = scf.if %grouped -> (index, index) {
+    %packed_start = config.get @gguf.table.iq1s_grid_packed : index
+    %packed_bytes = index.constant 4096 : index
+    scf.yield %packed_start, %packed_bytes : index, index
+  } else {
+    scf.yield %none, %none : index, index
+  }
+  func.return %start, %bytes : index, index
 }
 
 // Return the scales for the lower and upper sixteen weights of group 0..7.
