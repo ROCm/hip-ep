@@ -9003,6 +9003,156 @@ def Hip_GatedDeltaNetGgmlOp : Hip_DpsOp_AutoReify<"gated_delta_net_ggml"> {
   let hasVerifier = 1;
 }
 
+def Hip_GatedDeltaNetGgmlPackedOp
+    : Hip_DpsOp_AutoReify<"gated_delta_net_ggml_packed"> {
+  let summary = "GGML's gated delta rule of one sequence over packed rows";
+  let description = [{
+    GGML's GATED_DELTA_NET of one sequence as llama.cpp builds it around a
+    packed convolution output `qkv` `[1, 1, T, 2 * Hk * D + Hv * D]` (F32;
+    q heads, k heads, v heads): q and k normalized as `x / sqrt(sum(x^2) +
+    norm_epsilon)`, value head h reading q and k head h mod Hk, the gate
+    `exp(a[h] * softplus(alpha[t, h] + dt_bias[h]))` and beta
+    `sigmoid(beta[t, h])` (`alpha`, `beta` `[1, 1, T, Hv]`, `dt_bias`, `a`
+    Hv values), the state `state` (Hv * D * D, of the cache's slot) updated
+    over the step and written to `outputs[1]` (`state`'s type; may be its
+    buffer: each thread reads its part before it writes it), and the
+    attention rows `[T, Hv * D]` from the start of `outputs[0]`, whose rows
+    past them are left as they are. The output is scaled by 1 / sqrt(D).
+  }];
+  let arguments = (ins
+    Hip_ContextType:$ctx,
+    Hip_TensorOrMemRef:$qkv,
+    Hip_TensorOrMemRef:$alpha,
+    Hip_TensorOrMemRef:$beta,
+    Hip_TensorOrMemRef:$dt_bias,
+    Hip_TensorOrMemRef:$a,
+    Hip_TensorOrMemRef:$state,
+    Variadic<Hip_TensorOrMemRef>:$outputs,
+    I64Attr:$heads_qk,
+    I64Attr:$heads_v,
+    I64Attr:$head_size,
+    F32Attr:$norm_epsilon
+  );
+  let assemblyFormat = [{
+    `(` $ctx `)` `ins` `(` $qkv `,` $alpha `,` $beta `,` $dt_bias `,` $a `,`
+    $state `:` type($qkv) `,` type($alpha) `,` type($beta) `,`
+    type($dt_bias) `,` type($a) `,` type($state) `)`
+    `outs` `(` $outputs `:` type($outputs) `)`
+    attr-dict (`:` type($result_tensors)^)?
+  }];
+  let hasVerifier = 1;
+}
+
+def Hip_SsmConvGgmlCacheOp : Hip_DpsOp_AutoReify<"ssm_conv_ggml_cache",
+                                                [AttrSizedOperandSegments]> {
+  let summary = "GGML's SSM_CONV of one sequence, its state kept in a cache";
+  let description = [{
+    A depthwise causal convolution over tokens of F32 `x` `[1, 1, T, C]`
+    (token-major), channel c's taps `weights` `[C, K]` (row-major) and its
+    carried K - 1 columns in `state` (`C * (K - 1)` F32 values, channel
+    after channel): with `sx[c]` the carried columns then the step's,
+    `outputs[0][t, c] = act(sum_k sx[c][t + k] * weights[c][k] + bias[c])`
+    (`bias`, optional F32 `[C]`, as GGML's ADD after the convolution;
+    `activation` "silu": `v / (1 + exp(-v))`, or "none"), and `outputs[1]`, the state's
+    new value (`state`'s shape), `sx[c]`'s last K - 1 columns. `outputs[1]`
+    may be `state`'s buffer: each channel's columns are read before they are
+    written, by the thread that writes them. GGML's concatenation, SSM_CONV
+    and copy of the new columns into the cache, in one.
+  }];
+  let arguments = (ins
+    Hip_ContextType:$ctx,
+    Hip_TensorOrMemRef:$x,
+    Hip_TensorOrMemRef:$weights,
+    Hip_TensorOrMemRef:$state,
+    Optional<Hip_TensorOrMemRef>:$bias,
+    Variadic<Hip_TensorOrMemRef>:$outputs,
+    I64Attr:$kernel_size,
+    DefaultValuedStrAttr<StrAttr, "none">:$activation
+  );
+  let assemblyFormat = [{
+    `(` $ctx `)` `ins` `(` $x `,` $weights `,` $state `:` type($x) `,`
+    type($weights) `,` type($state) `)`
+    (`bias` `(` $bias^ `:` type($bias) `)`)?
+    `outs` `(` $outputs `:` type($outputs) `)`
+    attr-dict (`:` type($result_tensors)^)?
+  }];
+  let hasVerifier = 1;
+}
+
+def Hip_SetRowsOp : Hip_DpsOp_AutoReify<"set_rows", [AttrSizedOperandSegments]> {
+  let summary = "Rows written into a state at row indices, made ready first";
+  let description = [{
+    GGML's SET_ROWS of F32 rows: row t of `rows` `[T, W]` into row
+    `indices[t]` (`[T]` or `[T, 1]`, i32 or i64) of `output` `[C, W]`
+    (f16 or f32), rounded to its type; `output` is `destination` with the
+    rows written (the same buffer when bufferization donates it, a copy
+    otherwise). A row index out of `[0, C)` writes nothing. Each row is first
+    made ready as hip.head_norm_rope makes it (scale one): its heads
+    RMS-normalized by `norm` and rotated by `cos` and `sin`, when given.
+  }];
+  let arguments = (ins
+    Hip_ContextType:$ctx,
+    Hip_TensorOrMemRef:$rows,
+    Hip_TensorOrMemRef:$indices,
+    Hip_TensorOrMemRef:$destination,
+    Optional<Hip_TensorOrMemRef>:$cos,
+    Optional<Hip_TensorOrMemRef>:$sin,
+    Optional<Hip_TensorOrMemRef>:$norm,
+    Hip_TensorOrMemRef:$output,
+    DefaultValuedAttr<I64Attr, "0">:$interleaved,
+    DefaultValuedAttr<I64Attr, "1">:$rope_heads,
+    DefaultValuedAttr<I64Attr, "0">:$rotary_dim,
+    DefaultValuedAttr<F32Attr, "0.0f">:$epsilon
+  );
+  let assemblyFormat = [{
+    `(` $ctx `)` `ins` `(` $rows `,` $indices `,` $destination `:`
+    type($rows) `,` type($indices) `,` type($destination) `)`
+    (`cos` `(` $cos^ `:` type($cos) `)`)?
+    (`sin` `(` $sin^ `:` type($sin) `)`)?
+    (`norm` `(` $norm^ `:` type($norm) `)`)?
+    `outs` `(` $output `:` type($output) `)`
+    attr-dict (`:` type($result_tensors)^)?
+  }];
+  let hasVerifier = 1;
+}
+
+def Hip_HeadNormRopeOp :
+    Hip_DpsOp_AutoReify<"head_norm_rope", [AttrSizedOperandSegments]> {
+  let summary = "Attention heads RMS-normalized, rotated and scaled";
+  let description = [{
+    Each row of F32 `rows` `[T, W]` taken head by head into F32 `output`
+    `[T, W]`: with `norm` (F32 `[D]`), each head of D values RMS-normalized
+    (`epsilon`) and multiplied by it, as GGML's RMS_NORM then MUL; with `cos`
+    and `sin` (F32 `[.., T, R / 2]`) each of the row's `rope_heads` heads
+    rotated as hip.rope rotates it - its first R values paired, adjacent
+    when `interleaved`, R / 2 apart otherwise - after the norm (a rotated
+    head is then the normalized one); then times `scale`. A query's
+    preparation for attention in one pass.
+  }];
+  let arguments = (ins
+    Hip_ContextType:$ctx,
+    Hip_TensorOrMemRef:$rows,
+    Optional<Hip_TensorOrMemRef>:$cos,
+    Optional<Hip_TensorOrMemRef>:$sin,
+    Optional<Hip_TensorOrMemRef>:$norm,
+    Hip_TensorOrMemRef:$output,
+    DefaultValuedAttr<I64Attr, "0">:$interleaved,
+    DefaultValuedAttr<I64Attr, "1">:$rope_heads,
+    DefaultValuedAttr<I64Attr, "0">:$rotary_dim,
+    DefaultValuedAttr<F32Attr, "0.0f">:$epsilon,
+    DefaultValuedAttr<F32Attr, "1.0f">:$scale
+  );
+  let assemblyFormat = [{
+    `(` $ctx `)` `ins` `(` $rows `:` type($rows) `)`
+    (`cos` `(` $cos^ `:` type($cos) `)`)?
+    (`sin` `(` $sin^ `:` type($sin) `)`)?
+    (`norm` `(` $norm^ `:` type($norm) `)`)?
+    `outs` `(` $output `:` type($output) `)`
+    attr-dict (`:` type($result_tensors)^)?
+  }];
+  let hasVerifier = 1;
+}
+
 def Hip_GatedDeltaNetGgmlCacheOp
     : Hip_DpsOp_AutoReify<"gated_delta_net_ggml_cache",
                           [AttrSizedOperandSegments]> {
@@ -9053,32 +9203,81 @@ def Hip_GatedDeltaNetGgmlCacheOp
   let hasVerifier = 1;
 }
 
-def Hip_StridedGatherOp : Hip_DpsOp_AutoReify<"strided_gather"> {
-  let summary = "A strided read of a buffer, made dense";
+def Hip_LightningIndexerOp : Hip_DpsOp_AutoReify<"lightning_indexer"> {
+  let summary = "Sparse attention's indexer scores, one stream";
   let description = [{
-    Element (i0, i1, i2, i3) of the rank-4 `output` is element
-    `offset + i0 * strides[0] + i1 * strides[1] + i2 * strides[2] +
-    i3 * strides[3]` of `source`, its elements counted from its first in
-    row-major order. A view of GGML's that no slice of its storage is
-    (windows that overlap, strides that do not nest) reads its storage
-    this way. Elements are moved whole, whatever their type.
-
-    ```mlir
-    hip.strided_gather(%ctx) ins(%rows : memref<1x1x2x6xf32>)
-        offset(%c1) strides(%c0, %c6, %c1, %c1)
-        outs(%windows : memref<1x2x2x3xf32>)
-    ```
+    GGML's LIGHTNING_INDEXER of one stream: `output` `[1, 1, T, N]` F32,
+    token t's score of key n the sum over the heads h of `weights[t, h]`
+    times the rectified dot product of `q[t, h, :]` and `k[n, :]`, plus
+    `mask[t, n]` (`mask` `[1, 1, T or 1, N]`, f16 or f32; one row serves all
+    tokens). `q` `[1, T, H, D]` and `weights` `[1, 1, T, H]` are F32, `k`
+    `[1, N, 1, D]` f16 or f32.
   }];
   let arguments = (ins
     Hip_ContextType:$ctx,
-    Hip_TensorOrMemRef:$source,
-    Index:$offset,
-    Variadic<Index>:$strides,
+    Hip_TensorOrMemRef:$q,
+    Hip_TensorOrMemRef:$k,
+    Hip_TensorOrMemRef:$weights,
+    Hip_TensorOrMemRef:$mask,
     Hip_TensorOrMemRef:$output
   );
   let assemblyFormat = [{
-    `(` $ctx `)` `ins` `(` $source `:` type($source) `)`
-    `offset` `(` $offset `)` `strides` `(` $strides `)`
+    `(` $ctx `)` `ins` `(` $q `,` $k `,` $weights `,` $mask `:` type($q) `,`
+    type($k) `,` type($weights) `,` type($mask) `)`
+    `outs` `(` $output `:` type($output) `)`
+    attr-dict (`:` type($result_tensors)^)?
+  }];
+  let hasVerifier = 1;
+}
+
+def Hip_SelectTopKOp : Hip_DpsOp_AutoReify<"select_top_k"> {
+  let summary = "Each row's k largest elements' indices, in no order";
+  let description = [{
+    GGML's TOP_K: per row of F32 `input` `[..., N]`, the I32 indices of its
+    k largest elements into `output` `[..., k]` (k <= N), in no particular
+    order; of elements equal to the k-th largest, which are taken is
+    unspecified.
+  }];
+  let arguments = (ins
+    Hip_ContextType:$ctx,
+    Hip_TensorOrMemRef:$input,
+    Hip_TensorOrMemRef:$output
+  );
+  let assemblyFormat = [{
+    `(` $ctx `)` `ins` `(` $input `:` type($input) `)`
+    `outs` `(` $output `:` type($output) `)`
+    attr-dict (`:` type($result_tensors)^)?
+  }];
+  let hasVerifier = 1;
+}
+
+def Hip_TopKMaskOp : Hip_DpsOp_AutoReify<"top_k_mask",
+                                         [AttrSizedOperandSegments]> {
+  let summary = "An attention mask that keeps only the picked cells";
+  let description = [{
+    GGML's TOP_K_MASK over R rows of N cells: row r of `output` `[R, N]` is
+    minus infinity but at the cells it keeps, which hold `mask`'s (`[1, N]`
+    or `[R, N]`, the output's element type). Row r keeps the cells of its
+    picks `top_k` `[R, P]` (i32) - a pick p in [0, Q) whose `score[r, p]`
+    (`[R, Q]` F32, optional) is above minus infinity; its cell p, or with
+    `blocks` `[Q, L]` (i32) the cells `blocks[p, 0..L)` - and its `extra`
+    `[R, E]` (i32, optional) cells. Q is the blocks' count, else the
+    scores', else N. A cell outside [0, N) is kept nowhere.
+  }];
+  let arguments = (ins
+    Hip_ContextType:$ctx,
+    Hip_TensorOrMemRef:$mask,
+    Hip_TensorOrMemRef:$top_k,
+    Optional<Hip_TensorOrMemRef>:$score,
+    Optional<Hip_TensorOrMemRef>:$blocks,
+    Optional<Hip_TensorOrMemRef>:$extra,
+    Hip_TensorOrMemRef:$output
+  );
+  let assemblyFormat = [{
+    `(` $ctx `)` `ins` `(` $mask `,` $top_k `:` type($mask) `,` type($top_k) `)`
+    (`score` `(` $score^ `:` type($score) `)`)?
+    (`blocks` `(` $blocks^ `:` type($blocks) `)`)?
+    (`extra` `(` $extra^ `:` type($extra) `)`)?
     `outs` `(` $output `:` type($output) `)`
     attr-dict (`:` type($result_tensors)^)?
   }];
@@ -9123,6 +9322,38 @@ def Hip_MoeRouteOp : Hip_DpsOp_AutoReify<"moe_route",
     `(` $ctx `)` `ins` `(` $logits `:` type($logits) `)`
     (`bias` `(` $bias^ `:` type($bias) `)`)?
     `outs` `(` $outputs `:` type($outputs) `)`
+    attr-dict (`:` type($result_tensors)^)?
+  }];
+  let hasVerifier = 1;
+}
+
+def Hip_StridedGatherOp : Hip_DpsOp_AutoReify<"strided_gather"> {
+  let summary = "A strided read of a buffer, made dense";
+  let description = [{
+    Element (i0, i1, i2, i3) of the rank-4 `output` is element
+    `offset + i0 * strides[0] + i1 * strides[1] + i2 * strides[2] +
+    i3 * strides[3]` of `source`, its elements counted from its first in
+    row-major order. A view of GGML's that no slice of its storage is
+    (windows that overlap, strides that do not nest) reads its storage
+    this way. Elements are moved whole, whatever their type.
+
+    ```mlir
+    hip.strided_gather(%ctx) ins(%rows : memref<1x1x2x6xf32>)
+        offset(%c1) strides(%c0, %c6, %c1, %c1)
+        outs(%windows : memref<1x2x2x3xf32>)
+    ```
+  }];
+  let arguments = (ins
+    Hip_ContextType:$ctx,
+    Hip_TensorOrMemRef:$source,
+    Index:$offset,
+    Variadic<Index>:$strides,
+    Hip_TensorOrMemRef:$output
+  );
+  let assemblyFormat = [{
+    `(` $ctx `)` `ins` `(` $source `:` type($source) `)`
+    `offset` `(` $offset `)` `strides` `(` $strides `)`
+    `outs` `(` $output `:` type($output) `)`
     attr-dict (`:` type($result_tensors)^)?
   }];
   let hasVerifier = 1;

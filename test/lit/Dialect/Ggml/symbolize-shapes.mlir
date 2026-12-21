@@ -2,6 +2,8 @@
 // Licensed under the MIT License.
 
 // RUN: split-file %s %t
+// RUN: hip-mlir-opt %t/permuted-free.mlir --ggml-symbolize-shapes | FileCheck %s --check-prefix=PERMUTED-FREE
+// RUN: hip-mlir-opt %t/repeat-one.mlir --ggml-symbolize-shapes | FileCheck %s --check-prefix=REPEAT-ONE
 // RUN: hip-mlir-opt %t/derive.mlir --ggml-symbolize-shapes | FileCheck %s --check-prefix=DERIVE
 // RUN: not hip-mlir-opt %t/contradiction.mlir --ggml-symbolize-shapes 2>&1 | FileCheck %s --check-prefix=CONTRADICTION
 // RUN: not hip-mlir-opt %t/no-seed.mlir --ggml-symbolize-shapes 2>&1 | FileCheck %s --check-prefix=NO-SEED

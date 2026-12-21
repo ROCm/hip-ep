@@ -577,3 +577,13 @@ func.func @scan_skip(
     outs(%out : tensor<1x1x1x672xf32>) : tensor<1x1x1x672xf32>
   return %r : tensor<1x1x1x672xf32>
 }
+
+// -----
+
+func.func @select_top_k_too_many(%ctx: !hip.context, %x: tensor<4x16xf32>,
+                                 %picks: tensor<4x32xi32>) {
+  // expected-error @+1 {{requires k at most the row's length}}
+  %r = hip.select_top_k(%ctx) ins(%x : tensor<4x16xf32>)
+      outs(%picks : tensor<4x32xi32>) : tensor<4x32xi32>
+  return
+}
