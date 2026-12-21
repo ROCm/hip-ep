@@ -432,4 +432,4 @@ with every split run by compiled code.
 | `HIPEP_BACKEND_OPS=MUL_MAT,ADD` | only these operations (bisecting) |
 | `HIPEP_BACKEND_PROFILE=1` | where the time went (ggml-hip) |
 | `HIPEP_BACKEND_COMPILE=0` | code from the cache only |
-| `HIPEP_BACKEND_DUMP=1` | each compile also keeps, beside its code, the `ggml` module it compiled (`model.ggml.mlir`), the split's description (`split.json`) and the compiler's constants manifest (`model.constants.json`) |
+| `HIPEP_BACKEND_DUMP=1` | each compile also keeps, beside its code, the `ggml` module it compiled (`model.ggml.mlir`), the split's description (`split.json`) and the compiler's constants manifest (`model.constants.json`); a compile that fails is kept in `<key>.refused-dump.<n>/` |
