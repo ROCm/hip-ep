@@ -45,6 +45,7 @@ struct GpuPhase { void begin() {} void finish(bool = false) {} void timingBegin(
 #endif
 
 #include <hip/hip_fp16.h>
+#include "hip_arch_compat.h"
 #include "hip_custom_kernels.h"
 
 #ifndef HIPDNN_KERNEL_UT_LINKS_SHARED_KERNELS
@@ -2091,6 +2092,117 @@ static int run() {
 }  // namespace group
 
 // ============================================================
+// Scratch that does not fit. A K % 32 != 0 call copies A into a zero-padded
+// scratch buffer that grows with M, whichever WMMA config serves it. With the
+// device full, a call that has to grow the buffer returns hipErrorOutOfMemory
+// without launching and leaves no pending error; once memory is back the same
+// call succeeds and matches the reference. It runs only with
+// HIPDNN_UT_SCRATCH_OOM=1: filling the device takes system memory on an APU.
+// ============================================================
+namespace scratch_oom {
+
+constexpr int kK = 4304, kN = 256, kGs = 32;
+
+struct Call {
+  int M;
+  CaseData d;
+  void *A = nullptr, *B = nullptr, *S = nullptr, *C = nullptr;
+};
+
+static void upload(Call& c) {
+  HIP_CHECK(hipMalloc(&c.A, c.d.A16.size() * sizeof(__half)));
+  HIP_CHECK(hipMalloc(&c.B, c.d.Bpacked.size()));
+  HIP_CHECK(hipMalloc(&c.S, c.d.scales.size() * sizeof(__half)));
+  HIP_CHECK(hipMalloc(&c.C, c.d.Cref16.size() * sizeof(__half)));
+  HIP_CHECK(hipMemcpy(c.A, c.d.A16.data(), c.d.A16.size() * sizeof(__half),
+                      hipMemcpyHostToDevice));
+  HIP_CHECK(hipMemcpy(c.B, c.d.Bpacked.data(), c.d.Bpacked.size(), hipMemcpyHostToDevice));
+  HIP_CHECK(hipMemcpy(c.S, c.d.scales.data(), c.d.scales.size() * sizeof(__half),
+                      hipMemcpyHostToDevice));
+}
+
+static void release(Call& c) {
+  hipFree(c.A);
+  hipFree(c.B);
+  hipFree(c.S);
+  hipFree(c.C);
+}
+
+static int invoke(hipStream_t stream, const Call& c) {
+  // 0xFFFF is an fp16 NaN: an output the kernel never writes fails.
+  HIP_CHECK(hipMemset(c.C, 0xFF, c.d.Cref16.size() * sizeof(__half)));
+  const int rc = hip_matmul_nbits(stream, c.A, c.B, c.S, nullptr, nullptr, c.C,
+                                  c.M, kN, kK, 1, 4, kGs, 2, 2, nullptr, nullptr);
+  HIP_CHECK(hipStreamSynchronize(stream));
+  return rc;
+}
+
+static bool matches(const Call& c) {
+  std::vector<__half> out(c.d.Cref16.size());
+  HIP_CHECK(hipMemcpy(out.data(), c.C, out.size() * sizeof(__half), hipMemcpyDeviceToHost));
+  for (size_t i = 0; i < out.size(); ++i) {
+    const float g = half_to_float(out[i]);
+    const float r = half_to_float(c.d.Cref16[i]);
+    if (!(std::fabs(g - r) <= std::fabs(r) * 0.05f + 0.1f) || !std::isfinite(g)) return false;
+  }
+  return true;
+}
+
+// Takes device memory until none is left, largest pieces first.
+static std::vector<void*> fillDevice() {
+  std::vector<void*> taken;
+  for (size_t piece = size_t(256) << 20; piece >= (size_t(1) << 20); piece /= 4) {
+    void* p = nullptr;
+    while (hipMalloc(&p, piece) == hipSuccess) taken.push_back(p);
+  }
+  (void)hipGetLastError();
+  return taken;
+}
+
+static int run() {
+  // The M=32 call sizes the buffer and loads the kernels; the M=512 one needs
+  // 16x the buffer (4.4 MB). (Not "small": windows.h defines it as a macro.)
+  Call m32{32}, m512{512};
+  genCase(m32.M, kK, kN, kGs, /*zero=*/false, /*fp32=*/false, 9500u, m32.d);
+  genCase(m512.M, kK, kN, kGs, /*zero=*/false, /*fp32=*/false, 9501u, m512.d);
+  // Held until the memory taken below is freed.
+  hipdnn_ep_test::GpuExecutionScope gpu_execution([] { HIP_CHECK(hipDeviceSynchronize()); });
+  hipStream_t stream;
+  HIP_CHECK(hipStreamCreate(&stream));
+  upload(m32);
+  upload(m512);
+  int fail = 0;
+  auto expect = [&](bool ok, const char* what) {
+    std::printf("  scratch OOM: %-58s %s\n", what, ok ? "PASS" : "*** FAIL ***");
+    if (!ok) ++fail;
+  };
+
+  expect(invoke(stream, m32) == 0 && matches(m32), "M=32 before the device is full");
+
+  std::vector<void*> taken = fillDevice();
+  size_t free_bytes = 0, total_bytes = 0;
+  HIP_CHECK(hipMemGetInfo(&free_bytes, &total_bytes));
+  std::printf("  scratch OOM: device full, %zu KiB free\n", free_bytes >> 10);
+  const int rc = invoke(stream, m512);
+  const hipError_t pending = hipGetLastError();
+  for (void* p : taken) HIP_CHECK(hipFree(p));
+  expect(rc == static_cast<int>(hipErrorOutOfMemory),
+         "M=512 on a full device returns hipErrorOutOfMemory");
+  expect(pending == hipSuccess, "no pending error after it");
+
+  expect(invoke(stream, m512) == 0 && matches(m512), "M=512 once memory is back");
+  expect(invoke(stream, m32) == 0 && matches(m32), "M=32 on the grown buffer");
+
+  release(m32);
+  release(m512);
+  HIP_CHECK(hipStreamDestroy(stream));
+  std::printf("\nscratch OOM: %d failed\n", fail);
+  return fail == 0 ? 0 : 1;
+}
+
+}  // namespace scratch_oom
+
+// ============================================================
 // Single-shape convenience path (make test_custom): in-process rng, no data
 // files. SIZE=MxKxN GS=<group_size> [NO_ZEROS=1].
 // ============================================================
@@ -2210,7 +2322,21 @@ static int runMain(int argc, char* argv[]) {
   else
     forced_rc = forced::run();
   const int group_rc = group::run();
-  return sweep_rc != 0 || dp4a_rc != 0 || forced_rc != 0 || group_rc != 0 ? 1 : 0;
+  // Last: it fills the device for a moment.
+  int oom_rc = 0;
+  const char* oom = std::getenv("HIPDNN_UT_SCRATCH_OOM");
+  if (!oom || std::strcmp(oom, "1") != 0)
+    std::printf("SKIP: scratch OOM fills device memory; set HIPDNN_UT_SCRATCH_OOM=1 "
+                "to run it\n");
+  else if (hipdnn_device_is_wave64())
+    std::printf("SKIP: scratch OOM needs the K-pad WMMA path, which wave64 %s does "
+                "not take\n", prop.gcnArchName);
+  else
+    oom_rc = scratch_oom::run();
+  return sweep_rc != 0 || dp4a_rc != 0 || forced_rc != 0 || group_rc != 0 ||
+                 oom_rc != 0
+             ? 1
+             : 0;
 }
 
 int main(int argc, char* argv[]) {

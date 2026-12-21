@@ -128,12 +128,12 @@ For the full DLL contract and `FileSystem` interface definition, see
 ### constants.bin Format
 
 Constants remain in declaration order. Each constant begins at the next
-64-byte boundary; zero-filled bytes occupy alignment gaps. The file ends at the
-end of the final constant (there is no mandatory trailing 64-byte pad):
+256-byte boundary; zero-filled bytes occupy alignment gaps. The file ends at the
+end of the final constant (there is no mandatory trailing 256-byte pad):
 
 ```
-[constant_a][zero padding to 64-byte boundary]
-[constant_b][zero padding to 64-byte boundary]
+[constant_a][zero padding to 256-byte boundary]
+[constant_b][zero padding to 256-byte boundary]
 [constant_c]
 ...
 ```
@@ -237,7 +237,7 @@ attribute is emitted.
 With `skip-constant-data`, the current streaming/hybrid contract is preserved:
 splat and file references stay in the existing parallel source arrays, while
 live memory-address and non-splat inline bytes are packed into a compact
-64-byte-aligned partial constants file. The runtime FlatBuffer schema and
+256-byte-aligned partial constants file. The runtime FlatBuffer schema and
 `MemSource` contract are unchanged. Pure streaming and hybrid compilation do
 not open file-reference sources because those bytes are read later by the
 runtime. Full-sidecar and threshold-zero inline modes validate/read file ranges

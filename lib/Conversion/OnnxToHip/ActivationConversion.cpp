@@ -19,18 +19,21 @@ struct SoftmaxToHip : public mlir::RewritePattern {
                   mlir::PatternRewriter &rewriter) const override;
 };
 
-// hip.miopen.softmax normalizes over the last dimension only. A normalized
-// `axis` of rank-1 means exactly that under both the opset < 13 rule (flatten
-// from `axis`) and the opset >= 13 rule (one axis), so it is the only value
-// accepted. A missing `axis` defaults to 1 before opset 13 and to -1 from it;
-// the two agree only for rank 2 (for rank 1, the old default flattens to
-// [N, 1] and gives all ones), and the op carries no opset, so a missing `axis`
-// on any other rank is rejected rather than guessed.
+// hip.miopen.softmax normalizes over `axis`. The ONNX axis is normalized to
+// [0, rank) and carried on the op: the last axis is the contiguous row case,
+// and every other axis takes the strided runtime path. A normalized `axis`
+// outside [0, rank) is rejected.
 //
-// Before: %y = "onnx.Softmax"(%x) {axis = 2 : si64}
+// Before opset 13, Softmax flattens the dimensions from `axis` onward and
+// normalizes the flattened suffix, and `axis` defaults to 1; from opset 13 it
+// normalizes the one dimension and `axis` defaults to -1. The importer marks
+// the older form with `legacy_axis_flatten`; an op without it has the opset 13
+// meaning. The two agree exactly when `axis` is the last dimension, so a
+// marked op is lowered only then and any other axis stays as onnx.Softmax.
+//
+// Before: %y = "onnx.Softmax"(%x) {axis = 1 : si64}
 //              : (tensor<2x8x64xf16>) -> tensor<2x8x64xf16>
-// After:  %y = hip.miopen.softmax(%ctx) ins(%x) outs(%init)
-// Not matched: axis = 1 on the same input (falls back to another provider).
+// After:  %y = hip.miopen.softmax(%ctx) ins(%x) outs(%init) {axis = 1 : i64}
 mlir::LogicalResult
 SoftmaxToHip::matchAndRewrite(mlir::Operation *op,
                               mlir::PatternRewriter &rewriter) const {
@@ -39,15 +42,16 @@ SoftmaxToHip::matchAndRewrite(mlir::Operation *op,
   if (!inputType || inputType.getRank() < 1)
     return rewriter.notifyMatchFailure(op, "softmax.unranked_or_scalar");
   const int64_t rank = inputType.getRank();
-  if (auto axisAttr = op->getAttrOfType<mlir::IntegerAttr>("axis")) {
-    int64_t axis = axisAttr.getSInt();
-    if (axis < 0)
-      axis += rank;
-    if (axis != rank - 1)
-      return rewriter.notifyMatchFailure(op, "softmax.axis_not_last");
-  } else if (rank != 2) {
-    return rewriter.notifyMatchFailure(op, "softmax.default_axis_ambiguous");
-  }
+  const bool legacy = op->hasAttr("legacy_axis_flatten");
+  int64_t axis = legacy ? 1 : -1;
+  if (auto axisAttr = op->getAttrOfType<mlir::IntegerAttr>("axis"))
+    axis = axisAttr.getSInt();
+  if (axis < 0)
+    axis += rank;
+  if (axis < 0 || axis >= rank)
+    return rewriter.notifyMatchFailure(op, "softmax.axis_out_of_range");
+  if (legacy && axis != rank - 1)
+    return rewriter.notifyMatchFailure(op, "softmax.legacy_flatten_axis");
   mlir::Type elemType = inputType.getElementType();
   if (!elemType.isF16() && !elemType.isBF16() && !elemType.isF32())
     return rewriter.notifyMatchFailure(op, "softmax.unsupported_dtype");
@@ -66,6 +70,7 @@ SoftmaxToHip::matchAndRewrite(mlir::Operation *op,
   // result type == outs operand type.
   auto hipOp =
       mlir::hip::MiopenSoftmaxOp::create(rewriter, loc, context, input, init);
+  hipOp.setAxisAttr(rewriter.getI64IntegerAttr(axis));
   rewriter.replaceOp(op, hipOp->getResult(0));
   return mlir::success();
 }

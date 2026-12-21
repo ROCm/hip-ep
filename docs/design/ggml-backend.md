@@ -75,22 +75,36 @@ weights in any of GGML's block formats but the ternary ones
 the I-quants IQ1_S to IQ4_XS, and Q4_0, Q4_1, Q5_0, Q5_1, Q8_0, IQ4_NL and
 MXFP4) or dense F32/F16 (experts: block formats only), F16 KV caches, and the
 operations `lib/HipepBackend/Ops.cpp` lists - `ADD`, `MUL`, `RMS_NORM`,
-`MUL_MAT`, `ROPE` (normal and NEOX, with YaRN), `GLU` (SwiGLU, SWIGLU_OAI,
-GEGLU and GEGLU_ERF, of two operands or the halves of one), `GET_ROWS` (F32 or
-I32, F16 by one vector of indices), `SET_ROWS` (F32 rows into an F16 cache, or an F32 state),
-`FLASH_ATTN_EXT` (masked, with or without attention sinks, head widths 40 to
-128 and 256, on llama.cpp's tile kernel), the views (`VIEW`, `RESHAPE`,
+`MUL_MAT` (by packed, F32, F16 or BF16 weights), `ROPE` (normal, NEOX and
+multi-section, with YaRN), `GLU` (SwiGLU, SWIGLU_OAI, GEGLU and GEGLU_ERF, of
+two operands or the halves of one), `GET_ROWS` (F32 or I32, F16 by one vector
+of indices, or the rows of one packed table, decoded), `SET_ROWS` (F32 rows
+into an F16 cache, or an F32 state), `FLASH_ATTN_EXT` (masked, with or without
+attention sinks, head widths 40 to 128 and 256, on llama.cpp's tile kernel),
+the views (`VIEW`, `RESHAPE`,
 `PERMUTE`, `TRANSPOSE`), a router's `SOFT_MAX`, `ARGSORT`, `TOP_K`, `SUM_ROWS`,
-`SUB`, `DIV`, `SCALE`, `CLAMP` and `PAD` (zeros; llama.cpp's backend sampling
-pads the logits by a row), the experts' `MUL_MAT_ID` and their biases'
-`ADD_ID`, and sparse attention's `LIGHTNING_INDEXER` (the indexer's scores: two
-products around a ReLU, plus the mask) and `TOP_K_MASK` (a mask that keeps the
-picked blocks' cells, a scatter of the picks into each row), and
+`SUB`, `DIV`, `SCALE` and `CLAMP`, `PAD` (zeros; llama.cpp's backend sampling
+pads the logits by a row) and `REPEAT` (also of one to the step's rows), the experts' `MUL_MAT_ID` and their
+biases' `ADD_ID`, sparse attention's `LIGHTNING_INDEXER` (the indexer's scores:
+two products around a ReLU, plus the mask) and `TOP_K_MASK` (a mask that keeps
+the picked blocks' cells, a scatter of the picks into each row), and
 hyper-connections' `DSV4_HC_PRE` and `DSV4_HC_POST` (the streams mixed into a
 block's input and its output back into them, as `hip.hyper_connection_pre_mix`
-and `hip.hyper_connection_post_mix`). Several sequences are taken over one KV
-cache (`-kvu`); a cache of a stream per sequence is refused. Whatever it does
-not compile, ggml-hip runs (`HIPEP_BACKEND_OPS` narrows what it compiles, as a
+and `hip.hyper_connection_post_mix`); and hybrid models' recurrent layers
+(Qwen3.5/3.6): `SSM_CONV`, `GATED_DELTA_NET` (a gate per value head), `UNARY`
+(SiLU, sigmoid, softplus, exp, neg, tanh, abs, sign, ReLU, GELU, floor,
+ceil), `CONT`, `CPY`, `FILL` (F32 or F16), `CONCAT` and `ARANGE`, their states
+updated in place; and `SQR`, `SQRT`, `LOG` and `POOL_1D` (windows that tile a
+row: attention temperature tuning, a squared ReLU). Several sequences are
+taken over one KV cache (`-kvu`); a cache of a stream per sequence is refused.
+With them it takes DFlash speculative decoding (`--spec-type draft-dflash`):
+the target's verifying step, which writes the layers' inputs the draft reads
+into column ranges of one F32 state, and the draft's steps; multi-token
+prediction (`draft-mtp`, the target's own next-token layer); and DFlash2's
+(`draft-dflash2`), whose draft adds token-wise convolutions (`REPEAT`,
+left-padded views) and a selector over the top candidates (rows of packed
+selector embeddings, a batched product). Whatever it does not compile,
+ggml-hip runs (`HIPEP_BACKEND_OPS` narrows what it compiles, as a
 model it takes in part).
 ## The library
 
@@ -180,8 +194,19 @@ what it views, depth first), then the node -, and the library checks it;
    in place is handed its memory, and only its new rows are written. Rows
    written by parts - each a column range of the same rows of one state, the
    ranges side by side across it, nothing else reading the parts - are one
-   write of the parts joined (`ggml.concat`), as the state's whole; the
-   state's last write hands it on. A packed
+   write of the parts joined (`ggml.concat`), as the state's whole. Rows
+   written into one column range alone (an indexer's pooled keys beside its
+   raw ones in one cache row) are written whole too: the rows' other columns
+   read back (`ggml.get_rows` of the state's column ranges) and joined with the
+   new ones. A view of a state's columns built before a write and read after it
+   reads what the state holds then, rebuilt from it. The state's last write
+   hands it on. A state leaves as all of it also where
+   that write (`SET_ROWS`, `CPY`) wrote some of it: the code's output is the
+   whole state, at the state's memory. The gated delta rule's kept states,
+   copied into a recurrent state's slots (llama.cpp's speculative decoding
+   keeps one per token it may roll back), are written there by the rule
+   itself (`hip.gated_delta_net_ggml_cache`) rather than after its attention
+   and then copied. A packed
    weight is a `u8` input of its blocks, which the kernels read where
    llama.cpp loaded them: the native kernels for the `HIP_KQUANT_FORMATS`
    formats, and for the block encodings the compiler lowers through
@@ -192,30 +217,56 @@ what it views, depth first), then the node -, and the library checks it;
    the backends' identity and that list.
 
 Which of a split's sizes vary the split alone says (`SplitCompiler.h`). Each
-extent of what it reads, and each length of a view of what it reads that runs
-along an extent of it, is a candidate - a guess of its own; a candidate of one
-is one (a broadcast; a decode step's code is for one token).
-`ggml-symbolize-shapes` derives the split from the guesses in its order, as
-it derives every compile, and learns as it goes: what each operation
-requires of its operands (`constrainOperands`: a product's shared dimension,
-the keys as many as the mask is wide and its rows a query each, a position
-per token, a written row per index, elementwise operands alike) and a
-reshape's elements make two guesses one size, or a guess the number the
-other side leaves it (a weight's, a cache's, one an operation makes: `24 *
-h = 3072`). What cannot be derived is fixed at what the capture saw. Each
-size left that an input carries is a symbol, bounded by the room a view of a
-cache has, and from below by what a view at a fixed offset reads (a row of the
-step's logits: code of as many rows as the furthest one read needs);
-the pass derives the rest from them, and the guard checks every
-extent before code runs another split. No name, and nothing outside the
-split, means anything to it. For Llama that is
-two symbols - the step's tokens and the KV cells it attends -, so prefill of
-any length is one dynamic-shape code and decode another (llama.cpp's reserved
-graphs compile both while the context is made). The llama.cpp side is the
-`ggml-hipep` branch: ggml-hip's use of the library
-(`ggml/src/ggml-cuda/hipep`), the scheduler marking each split's outputs
-(`GGML_TENSOR_FLAG_SPLIT_OUTPUT`) for the backends that ask for them, and the
-reserved graphs' splits compiled while the context is made.
+extent of what it reads that is not the model's (a weight's, a cache's) is a
+guess of its own; one of one is one (a broadcast; a decode step's code is for
+one token), except an index list's - rows, positions, cells, which never
+broadcast (the one row of logits a step asks for is a symbol at one).
+`ggml-symbolize-shapes` derives the split with the guesses, and each length and
+start of its views, as unknowns: the operations' shape rules carry them to
+their results, and what the operations require is equations an integer solver
+eliminates (`ShapeSolver.h`) - a product's shared dimension, the keys as many
+as the mask is wide and its rows a query each, a position per token, a written
+row per index, elementwise operands alike, a reshape's elements, and a view
+that reached its source's end in the capture reaching it at every size (a row's
+last columns, the step's last token) - unless the source is a cache or a
+recurrent state, whose size is what it was made to hold (a reserved graph's
+window over the whole cache). Derivation and solving alternate until nothing
+new is learnt; a view's start or length nothing decides is then fixed at what
+the capture saw - a start at its source's beginning first, then lengths, then
+the other starts - and the rounds go on. One size is taken from how llama.cpp
+builds its graphs rather than derived: a step that keeps its recurrent states
+for rollback writes those after each of its last min(tokens, slots) tokens - a
+gated delta rule's states, a convolution's windows - and a view's count of them
+that the capture saw equal to the step's tokens, fewer than the slots, is the
+tokens (as many as the slots, the views reaching their ends make it the slots).
+Steps of two tokens to one fewer than the slots are then one dynamic-shape
+code, and steps of as many or more - a whole speculative step, a prompt -
+another. A product of two unknowns a rule makes (a head's width times the
+heads) is an unknown of its own until its factors are numbers. Inputs whose
+product is a number (a head's width times the heads) are that number. Each
+class of guesses left is a symbol, read where it enters and bounded where the
+views stay inside their sources (a cache's window no wider than the cache; code
+of as many rows as the furthest row read needs, a row of the step's padded
+logits). The pass derives the compile from them the same way, and the guard
+checks every extent before code runs another split. No name, and nothing
+outside the split, means anything to it. For Llama that is two symbols - the
+step's tokens and the KV cells it attends -, so prefill of any length is one
+dynamic-shape code and decode another (llama.cpp's reserved graphs compile both
+before the first step). The llama.cpp side is the `ggml-hipep` branch:
+ggml-hip's use of the library (`ggml/src/ggml-cuda/hipep`), the scheduler
+marking each split's outputs (`GGML_TENSOR_FLAG_SPLIT_OUTPUT`) for the backends
+that ask for them, a split's clears of a recurrent state's row (an in-place
+`FILL` of a cache, before anything else of the split touches it) run by
+ggml-hip ahead of the compiled runs, which leave them out - so that a step that
+starts a sequence and one that does not are one code -, and the splits of the
+graphs a context reserved last compiled when the reservation is complete
+(`ggml_backend_sched_end_reservation`), or else before its first step. A
+context reserves, besides a prompt's ubatch and a decode step, a step of fewer
+tokens than the states it keeps (a speculative step), and the rows speculative
+decoding feeds a draft (the target's layer inputs, its h_nextn rows).
+Speculative decoding, once it has set what the contexts output and take in, has
+them reserve again (`llama_reserve`): what they reserved before is dropped, and
+every graph either runs is compiled then.
 
 ## Layout
 
@@ -235,10 +286,10 @@ Built with `HIPDNN_EP_BUILD_GGML`, where hip-ep keeps the like of it:
 `rms_norm`, `rope`, `gather`, `cast`, `swiglu`, `matmul`, `top_k` and
 `scatter_nd` (a cache's new rows), the ggml splits use these, defined with the
 rest of the dialect (`include/hip/Dialect/Hip/IR/HipOps.td`, `HipKQuantOps.cpp`)
-and lowered to the runtime (`lib/Runtime/real/kquant.cpp`,
+and lowered to the runtime (`lib/Runtime/real/kquant.cpp`, `moe_route.cpp`,
 `token_major_gqa.cpp`, `gated_delta_net_ggml.cpp`) and its kernels
 (`lib/Runtime/Kernels/hip/kquant`, `token_major_gqa`,
-`gated_delta_net_kernel.hip`):
+`gated_delta_net_kernel.hip`, and QMoE's routing in `qmoe_kernel.hip`):
 
 | op | |
 |---|---|
@@ -247,6 +298,7 @@ and lowered to the runtime (`lib/Runtime/real/kquant.cpp`,
 | `hip.skip_rms_norm_q8_1` | `hip.skip_rms_norm` whose normalized value only projections read, in Q8_1 |
 | `hip.kquant_matmul_q8_1` | a projection of a Q8_1 activation (MMVQ, or llama.cpp's MMQ tiles), of rows from `row_offset` of its weight |
 | `hip.kquant_swiglu_q8_1` | the gate and up projections of a Q8_1 activation and their SwiGLU or GEGLU |
+| `hip.moe_route` | a mixture of experts' routing - a softmax or a biased sigmoid gate, top-k and weights - in one kernel (QMoE's routing, in llama.cpp's forms) |
 | `hip.kquant_mul_mat_id_q8_1` | each route by its expert's matrix (MUL_MAT_ID; MMQ over expert-sorted rows for a prompt), with the expert's bias (ADD_ID) |
 | `hip.kquant_mul_mat_id_swiglu_q8_1` | the experts' gate and up projections, their biases and their SwiGLU or SWIGLU_OAI |
 | `hip.kquant_mul_mat_id_weighted_sum_q8_1` | the experts' down projections and biases summed by the routes' weights |
@@ -269,13 +321,24 @@ of each range's rows of the weight (`row_offset`), read in place, so no part is
 copied out of the product and the gate-up halves fuse with their GLU
 (`KQuantSwiGluFusion.cpp`).
 
+A view is a strided read of the nearest dense value of its chain, which GGML
+measures its offset from whatever views led to it (`LayoutConversion.cpp`).
+Where its dimensions step along the root's own - a plane of the routes'
+products, a cache's first rows, a row's last columns, a token's row - it is a
+slice of the root, split where a dimension of the view steps inside one of the
+root's (the heads of a row); where its strides nest otherwise (the states a
+scan packs after its rows, read as heads), a slice of the root's elements;
+otherwise (windows that overlap, a transposing read) `hip.strided_gather`
+copies its elements. A start or extent that varies with the request is read
+off the input that carries its symbol.
+
 ## Checking it
 
 | test | |
 |---|---|
 | `MorphizenMLIRLitTests` (lit feature `hip_ggml`) | the `ggml` dialect, `convert-ggml-to-hip` and the `ggml-to-hip-pipeline` |
 | `HipepBackendUnitTest` | `hipep-backend-test`: descriptions of CPU-built graphs, the sizes their operations make one, dynamic signatures and fits |
-| `ctest -L custom-kernels-gpu` (`test/runtime/custom_kernels`) | the packed-weight, Q8_1, token-major GQA and gated delta rule kernels on a gfx1151 GPU (built with hip-ep, without `HIPDNN_EP_BUILD_GGML`) |
+| `ctest -L custom-kernels-gpu` (`test/runtime/custom_kernels`) | the packed-weight, Q8_1, routing, token-major GQA and gated delta rule kernels on a gfx1151 GPU (built with hip-ep, without `HIPDNN_EP_BUILD_GGML`) |
 | `test-backend-ops -b ROCm0 -o MUL_MAT` (llama.cpp, `HIPEP_BACKEND_WAIT=1`) | an operation against ggml's CPU backend, every case compiled |
 
 End to end, against ggml-hip in the same llama.cpp build: the same greedy
