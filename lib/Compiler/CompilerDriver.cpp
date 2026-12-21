@@ -237,7 +237,8 @@ resolveRocMlirSettings(const std::optional<std::string> &rocmlirOption,
   return settings;
 }
 
-// Built-in pipeline only: HIPDNN_EP_DEMOTE_F64 feeds the head and tail builders.
+// Built-in pipeline only: HIPDNN_EP_DEMOTE_F64 feeds the head and tail
+// builders.
 static bool demoteF64Enabled() {
   std::string v = hip_get_env("HIPDNN_EP_DEMOTE_F64");
   return v.empty() || hip_value_is_on(v);
@@ -251,9 +252,8 @@ std::string rocMlirArtifactTargetFor(const RocMlirSettings &settings,
   // combination gets its own cache identity.
   std::string customPipeline = hip_get_env("HIPDNN_EP_PIPELINE");
   if (!customPipeline.empty()) {
-    return "+pipeline=" +
-           llvm::utohexstr(llvm::xxh3_64bits(customPipeline),
-                           /*LowerCase=*/true, /*Width=*/16);
+    return "+pipeline=" + llvm::utohexstr(llvm::xxh3_64bits(customPipeline),
+                                          /*LowerCase=*/true, /*Width=*/16);
   }
 #ifdef ENABLE_ROCMLIRTRITON
   if (rocMlirPipelineRequested(settings)) {

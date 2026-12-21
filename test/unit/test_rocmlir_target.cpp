@@ -171,18 +171,20 @@ void testArtifactTarget() {
   setEnv("HIPDNN_EP_PIPELINE",
          "onnx-to-hip-pipeline{demote-f64=false},hip-to-llvm-pipeline");
   std::string pipeNoDemote = rocMlirArtifactTarget();
-  expectEq(pipeNoDemote.substr(0, 10), "+pipeline=",
-           "HIPDNN_EP_PIPELINE starts with +pipeline=");
+  expectEq(pipeNoDemote.substr(0, 10),
+           "+pipeline=", "HIPDNN_EP_PIPELINE starts with +pipeline=");
   expectEq(std::to_string(pipeNoDemote.size()), "26",
            "HIPDNN_EP_PIPELINE fingerprint is 16 hex chars");
   setEnv("HIPDNN_EP_DEMOTE_F64", "0");
-  expectEq(rocMlirArtifactTarget(), pipeNoDemote,
-           "HIPDNN_EP_DEMOTE_F64 does not alter a HIPDNN_EP_PIPELINE fingerprint");
+  expectEq(
+      rocMlirArtifactTarget(), pipeNoDemote,
+      "HIPDNN_EP_DEMOTE_F64 does not alter a HIPDNN_EP_PIPELINE fingerprint");
   setEnv("HIPDNN_EP_PIPELINE",
          "onnx-to-hip-pipeline{demote-f64=true},hip-to-llvm-pipeline");
   std::string pipeDemote = rocMlirArtifactTarget();
-  expectEq(pipeDemote == pipeNoDemote ? "same" : "diff", "diff",
-           "different HIPDNN_EP_PIPELINE strings produce distinct fingerprints");
+  expectEq(
+      pipeDemote == pipeNoDemote ? "same" : "diff", "diff",
+      "different HIPDNN_EP_PIPELINE strings produce distinct fingerprints");
   setEnv("HIPDNN_EP_DEMOTE_F64", nullptr);
   setEnv("HIPDNN_EP_PIPELINE", nullptr);
 }
