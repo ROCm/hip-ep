@@ -2092,6 +2092,239 @@ static int run() {
 }  // namespace group
 
 // ============================================================
+// MLA decode projections on int4 kv_b_proj rows. hip_mla_absorb_q_int4 is
+// checked against a CPU reference (fp32 sum of the dequantized weights) and
+// must copy the rotary tail bit for bit; hip_matmul_nbits_m1_smallk_heads
+// must give, head by head, the bytes of hip_matmul_nbits_m1_smallk on that
+// head's activation row and weight rows. Shapes: Mistral-Small-4 (32 heads,
+// latent 256, block 128, no zero points), GLM-4.7-Flash (20 heads, latent
+// 512, block 32, zero points), a partial 256-wide tile and the widest rows.
+// ============================================================
+namespace mla {
+
+using group::Bytes;
+using group::alloc;
+using group::download;
+using group::randHalf;
+using group::upload;
+
+static int cases_run = 0, cases_failed = 0;
+
+static void verdict(bool pass, const char* what) {
+  ++cases_run;
+  if (!pass) ++cases_failed;
+  std::printf("  %s  %s\n", what, pass ? "PASS" : "*** FAIL ***");
+}
+
+struct Weights {
+  std::vector<uint8_t> packed, zp;  // zp empty: implied 8
+  std::vector<__half> scales;
+  std::vector<float> deq;           // [N, K]
+};
+
+// MatMulNBits layout: row-major [N, K/2], low nibble first, one fp16 scale
+// and (optionally) one unpacked uint8 zero point per (row, block).
+static Weights makeWeights(int64_t N, int64_t K, int64_t bs, bool zero, unsigned seed) {
+  std::mt19937 rng(seed);
+  std::uniform_int_distribution<int> q(0, 15), z(6, 10);
+  std::uniform_real_distribution<float> sc(0.01f, 0.05f);
+  const int64_t kb = K / bs;
+  Weights w;
+  w.packed.assign(static_cast<size_t>(N * K / 2), 0);
+  w.scales.resize(static_cast<size_t>(N * kb));
+  if (zero) w.zp.resize(static_cast<size_t>(N * kb));
+  w.deq.resize(static_cast<size_t>(N * K));
+  for (int64_t g = 0; g < N * kb; ++g) {
+    w.scales[g] = __float2half(sc(rng));
+    if (zero) w.zp[g] = static_cast<uint8_t>(z(rng));
+  }
+  for (int64_t n = 0; n < N; ++n)
+    for (int64_t k = 0; k < K; ++k) {
+      const int v = q(rng);
+      w.packed[(n * K + k) / 2] |= static_cast<uint8_t>(k % 2 ? v << 4 : v);
+      const int64_t g = n * kb + k / bs;
+      const float zp = zero ? static_cast<float>(w.zp[g]) : 8.f;
+      w.deq[n * K + k] = __half2float(w.scales[g]) * (static_cast<float>(v) - zp);
+    }
+  return w;
+}
+
+struct Dev {
+  void *B = nullptr, *S = nullptr, *Z = nullptr;
+  explicit Dev(const Weights& w)
+      : B(upload(w.packed)), S(upload(w.scales)), Z(w.zp.empty() ? nullptr : upload(w.zp)) {}
+  ~Dev() {
+    for (void* p : {B, S, Z})
+      if (p) HIP_CHECK(hipFree(p));
+  }
+};
+
+// Worst |got - ref| over the bound 2^-10 |ref| + 2^-14 max|ref|: fp16
+// rounding of the result plus fp32 reordering.
+static double worstRatio(const std::vector<__half>& got, const std::vector<double>& ref) {
+  double peak = 0, worst = 0;
+  for (double r : ref) peak = std::max(peak, std::fabs(r));
+  for (size_t i = 0; i < ref.size(); ++i) {
+    const double bound = std::ldexp(std::fabs(ref[i]), -10) + std::ldexp(peak, -14);
+    worst = std::max(worst, std::fabs(__half2float(got[i]) - ref[i]) / bound);
+  }
+  return worst;
+}
+
+static std::vector<__half> toHost(const Bytes& b) {
+  std::vector<__half> h(b.size() / sizeof(__half));
+  std::memcpy(h.data(), b.data(), b.size());
+  return h;
+}
+
+static void absorb() {
+  struct Shape { int64_t H, rows, K, R, bs; bool zero; const char* name; };
+  const Shape shapes[] = {
+      {32, 64, 256, 64, 128, false, "mistral-small-4"},
+      {32, 64, 256, 64, 128, true, "mistral-small-4 zp"},
+      {20, 192, 512, 64, 32, true, "glm-4.7-flash"},
+      {20, 192, 512, 64, 32, false, "glm-4.7-flash no zp"},
+      {3, 40, 96, 0, 32, true, "partial tile, no rope"},
+      {2, 512, 384, 16, 64, false, "512 rows"},
+  };
+  for (const Shape& s : shapes) {
+    const int64_t ldx = s.rows + s.R + 8, ldo = s.K + s.R + 16;
+    const Weights w = makeWeights(s.H * s.rows, s.K, s.bs, s.zero, 7100 + s.rows);
+    const auto x = randHalf(static_cast<size_t>(s.H * ldx), 7200 + s.K, -1.f, 1.f);
+    Dev d(w);
+    void* dx = upload(x);
+    void* dout = alloc(s.H * ldo * sizeof(__half));
+    const int rc = hip_mla_absorb_q_int4(nullptr, dx, ldx, d.B, d.S, d.Z, dout, ldo, s.H, s.rows,
+                                         s.K, s.R, s.bs);
+    const auto out = toHost(download(dout, s.H * ldo * sizeof(__half)));
+    std::vector<__half> lat;
+    std::vector<double> ref;
+    bool rope_ok = true, pad_ok = true;
+    for (int64_t h = 0; h < s.H; ++h) {
+      for (int64_t k = 0; k < s.K; ++k) {
+        double acc = 0;
+        for (int64_t j = 0; j < s.rows; ++j)
+          acc += static_cast<double>(__half2float(x[h * ldx + j])) *
+                 w.deq[(h * s.rows + j) * s.K + k];
+        ref.push_back(acc);
+        lat.push_back(out[h * ldo + k]);
+      }
+      for (int64_t i = 0; i < s.R; ++i)
+        rope_ok = rope_ok && std::memcmp(&out[h * ldo + s.K + i], &x[h * ldx + s.rows + i], 2) == 0;
+      for (int64_t i = s.K + s.R; i < ldo; ++i) {
+        uint16_t v;
+        std::memcpy(&v, &out[h * ldo + i], 2);
+        pad_ok = pad_ok && v == 0xA5A5;
+      }
+    }
+    const double worst = worstRatio(lat, ref);
+    char what[200];
+    std::snprintf(what, sizeof(what),
+                  "mla absorb %s H=%lld rows=%lld K=%lld R=%lld bs=%lld: error %.2f of bound, "
+                  "rope %s, padding %s rc=%d",
+                  s.name, (long long)s.H, (long long)s.rows, (long long)s.K, (long long)s.R,
+                  (long long)s.bs, worst, rope_ok ? "equal" : "DIFFERS",
+                  pad_ok ? "untouched" : "WRITTEN", rc);
+    verdict(rc == 0 && worst <= 1.0 && rope_ok && pad_ok, what);
+    for (void* p : {dx, dout}) HIP_CHECK(hipFree(p));
+  }
+
+  struct Bad { int64_t ldx, rows, K, R, ldo, bs; const char* why; };
+  const Bad bad[] = {
+      {600, 513, 256, 0, 256, 32, "rows 513"},
+      {64, 64, 48, 0, 48, 16, "K 48"},
+      {64, 64, 256, 0, 256, 16, "block 16"},
+      {64, 64, 96, 0, 96, 64, "block 64 not dividing K 96"},
+      {64, 64, 256, 64, 320, 32, "ldx below rows + R"},
+      {128, 64, 256, 64, 300, 32, "ldo below K + R"},
+  };
+  for (const Bad& b : bad) {
+    void* dummy = alloc(64);
+    const int rc = hip_mla_absorb_q_int4(nullptr, dummy, b.ldx, dummy, dummy, nullptr, dummy, b.ldo,
+                                         1, b.rows, b.K, b.R, b.bs);
+    char what[128];
+    std::snprintf(what, sizeof(what), "mla absorb refuses %s rc=%d", b.why, rc);
+    verdict(rc == hipErrorInvalidValue, what);
+    HIP_CHECK(hipFree(dummy));
+  }
+}
+
+static void smallkHeads() {
+  struct Shape { int64_t H, n, K, bs; bool zero; const char* name; };
+  const Shape shapes[] = {
+      {32, 128, 256, 128, false, "mistral-small-4"},
+      {20, 256, 512, 32, true, "glm-4.7-flash"},
+      {3, 16, 32, 32, true, "16 columns per head"},
+  };
+  for (const Shape& s : shapes) {
+    const int64_t lda = s.K + 64, kb = s.K / s.bs;
+    const Weights w = makeWeights(s.H * s.n, s.K, s.bs, s.zero, 7300 + s.n);
+    const auto a = randHalf(static_cast<size_t>(s.H * lda), 7400 + s.K, -1.f, 1.f);
+    Dev d(w);
+    void* da = upload(a);
+    const size_t out_bytes = s.H * s.n * sizeof(__half);
+    void* dout = alloc(out_bytes);
+    void* dref = alloc(out_bytes);
+    const int rc = hip_matmul_nbits_m1_smallk_heads(nullptr, da, lda, d.B, d.S, d.Z, dout, s.H,
+                                                    s.n, s.K, s.bs);
+    int rc_ref = 0;
+    for (int64_t h = 0; h < s.H; ++h)
+      rc_ref |= hip_matmul_nbits_m1_smallk(
+          nullptr, static_cast<const __half*>(da) + h * lda,
+          static_cast<const uint8_t*>(d.B) + h * s.n * s.K / 2,
+          static_cast<const __half*>(d.S) + h * s.n * kb,
+          d.Z ? static_cast<const uint8_t*>(d.Z) + h * s.n * kb : nullptr, nullptr,
+          static_cast<__half*>(dref) + h * s.n, s.n, s.K, s.bs);
+    const Bytes got = download(dout, out_bytes), per_head = download(dref, out_bytes);
+    std::vector<double> ref;
+    for (int64_t h = 0; h < s.H; ++h)
+      for (int64_t i = 0; i < s.n; ++i) {
+        double acc = 0;
+        for (int64_t k = 0; k < s.K; ++k)
+          acc += static_cast<double>(__half2float(a[h * lda + k])) *
+                 w.deq[(h * s.n + i) * s.K + k];
+        ref.push_back(acc);
+      }
+    const double worst = worstRatio(toHost(got), ref);
+    char what[200];
+    std::snprintf(what, sizeof(what),
+                  "m1_smallk_heads %s H=%lld n=%lld K=%lld bs=%lld: per-head calls %s, error "
+                  "%.2f of bound rc=%d/%d",
+                  s.name, (long long)s.H, (long long)s.n, (long long)s.K, (long long)s.bs,
+                  got == per_head ? "equal" : "DIFFER", worst, rc, rc_ref);
+    verdict(rc == 0 && rc_ref == 0 && got == per_head && worst <= 1.0, what);
+    for (void* p : {da, dout, dref}) HIP_CHECK(hipFree(p));
+  }
+
+  struct Bad { int64_t lda, n, K, bs; const char* why; };
+  const Bad bad[] = {
+      {256, 8, 256, 32, "n 8"},
+      {544, 16, 544, 32, "K 544"},
+      {200, 16, 256, 32, "lda below K"},
+      {256, 16, 256, 16, "block 16"},
+  };
+  for (const Bad& b : bad) {
+    void* dummy = alloc(64);
+    const int rc = hip_matmul_nbits_m1_smallk_heads(nullptr, dummy, b.lda, dummy, dummy, nullptr,
+                                                    dummy, 2, b.n, b.K, b.bs);
+    char what[128];
+    std::snprintf(what, sizeof(what), "m1_smallk_heads refuses %s rc=%d", b.why, rc);
+    verdict(rc == hipErrorInvalidValue, what);
+    HIP_CHECK(hipFree(dummy));
+  }
+}
+
+static int run() {
+  absorb();
+  smallkHeads();
+  std::printf("\nMLA int4 decode projections: %d cases, %d failed\n", cases_run,
+              cases_failed);
+  return cases_failed == 0 ? 0 : 1;
+}
+
+}  // namespace mla
+
+// ============================================================
 // Scratch that does not fit. A K % 32 != 0 call copies A into a zero-padded
 // scratch buffer that grows with M, whichever WMMA config serves it. With the
 // device full, a call that has to grow the buffer returns hipErrorOutOfMemory
@@ -2322,6 +2555,7 @@ static int runMain(int argc, char* argv[]) {
   else
     forced_rc = forced::run();
   const int group_rc = group::run();
+  const int mla_rc = mla::run();
   // Last: it fills the device for a moment.
   int oom_rc = 0;
   const char* oom = std::getenv("HIPDNN_UT_SCRATCH_OOM");
@@ -2334,7 +2568,7 @@ static int runMain(int argc, char* argv[]) {
   else
     oom_rc = scratch_oom::run();
   return sweep_rc != 0 || dp4a_rc != 0 || forced_rc != 0 || group_rc != 0 ||
-                 oom_rc != 0
+                 mla_rc != 0 || oom_rc != 0
              ? 1
              : 0;
 }

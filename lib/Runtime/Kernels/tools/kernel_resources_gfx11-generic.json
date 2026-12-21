@@ -2702,6 +2702,7 @@
 "_Z24matmul_nbits_gemv_kernelILi64ELi8ELb1ELi1EEvPK6__halfPKhS2_S4_S2_PS0_xxxx":[111,0,0,9,3908,8,32],
 "_Z24matmul_nbits_gemv_kernelILi64ELi8ELb1ELi4EEvPK6__halfPKhS2_S4_S2_PS0_xxxx":[256,652,180,4,8999,32,128],
 "_Z24matmul_nbits_gemv_kernelILi64ELi8ELb1ELi8EEvPK6__halfPKhS2_S4_S2_PS0_xxxx":[256,1524,483,4,15651,64,256],
+"_Z24mla_absorb_q_int4_kernelPK6__halfPKhS1_S3_PS_iiiixx":[41,0,0,16,627,9,52],
 "_Z24u4_prepack_padrow_kernelPKhPhiii":[12,0,0,16,114,0,0],
 "_Z27matmul_nbits_gemv_kernel_i8ILi1024ELi16ELi1EEvPK6__halfPKhS2_S4_S2_PS0_xxxx":[112,268,98,9,4299,16,64],
 "_Z27matmul_nbits_gemv_kernel_i8ILi1024ELi1ELi1EEvPK6__halfPKhS2_S4_S2_PS0_xxxx":[31,0,0,9,679,1,4],
