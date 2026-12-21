@@ -104,29 +104,6 @@ jobs:
           echo "Merge-queue runs of ${{ github.sha }}: ${n:-0} -> tested=$tested"
           echo "tested=$tested" >> "$GITHUB_OUTPUT"
 
-  # The required check is the inner name gpu_test / test, the aggregate of
-  # the callee's GPU jobs. Skipping this caller leaves that name unreported.
-  # A documentation-only diff still runs the callee, which records success
-  # without the GPU suites.
-  gpu_test:
-    needs: [build_required, build_real, queue_tested]
-    if: >-
-      !cancelled() &&
-      needs.queue_tested.outputs.tested != 'true' &&
-      (needs.build_real.result == 'success' ||
-       (needs.build_required.result == 'success' &&
-        needs.build_required.outputs.run == 'false'))
-    uses: ./.github/workflows/windows-gpu-test.yml
-    with:
-      docs_only: ${{ needs.build_required.outputs.run == 'false' }}
-      priority: ${{ github.event_name == 'pull_request' && contains(github.event.pull_request.labels.*.name, 'ci-priority') }}
-    # A callee's GITHUB_TOKEN is capped by the caller job, and the GPU job
-    # posts perf / GenAI accuracy results as PR comments.
-    permissions:
-      contents: read
-      pull-requests: write
-      actions: read
-
   kernel_ut:
     needs: [build_real, queue_tested]
     if: >-
