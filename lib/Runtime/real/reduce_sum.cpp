@@ -34,6 +34,8 @@ static int hipdnn_to_hip_dtype(int64_t hipdnn_type) {
     return HIP_DTYPE_FLOAT16;
   case HIPDNN_EP_DATATYPE_FLOAT:
     return HIP_DTYPE_FLOAT32;
+  case HIPDNN_EP_DATATYPE_DOUBLE:
+    return HIP_DTYPE_FLOAT64;
   case HIPDNN_EP_DATATYPE_INT32:
     return HIP_DTYPE_INT32;
   case HIPDNN_EP_DATATYPE_INT64:
@@ -91,7 +93,7 @@ int wrap_reduce_sum(RuntimeState *state, void *data, void *axes, void *output,
   if (hip_dtype < 0) {
     fprintf(stderr,
             "error: [REAL] wrap_reduce_sum: unsupported data_type=%s(%lld) "
-            "(supported: f16, f32, i32, i64)\n",
+            "(supported: f16, f32, f64, i32, i64)\n",
             hipdnn_ep_datatype_name(data_type), (long long)data_type);
     return -1;
   }
@@ -109,7 +111,8 @@ int wrap_reduce_sum(RuntimeState *state, void *data, void *axes, void *output,
   // the kernel still runs, with one block per row.
   void *scratch = nullptr;
   size_t scratch_bytes = 0;
-  if (hip_dtype == HIP_DTYPE_FLOAT16 || hip_dtype == HIP_DTYPE_FLOAT32) {
+  if (hip_dtype == HIP_DTYPE_FLOAT16 || hip_dtype == HIP_DTYPE_FLOAT32 ||
+      hip_dtype == HIP_DTYPE_FLOAT64) {
     scratch_bytes = hip_reduce_scratch_bytes(data_num_elements,
                                              output_num_elements, inner_size);
     if (scratch_bytes != 0 &&

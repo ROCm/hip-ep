@@ -2130,13 +2130,14 @@ HIP_KERNEL_API int hip_ngram_hash_mapping(
  *   hip_dtype           - data type (hip_dtype_t value cast to int)
  *
  * Currently supported types: HIP_DTYPE_INT64, HIP_DTYPE_INT32, HIP_DTYPE_FLOAT16,
- * HIP_DTYPE_FLOAT32
+ * HIP_DTYPE_FLOAT32, HIP_DTYPE_FLOAT64
  *   - INT32 accumulates in int64 internally to avoid overflow on large slices.
  *   - FLOAT16 accumulates in float internally to preserve precision; the
  *     final result is narrowed back to half.
  *   - FLOAT32 accumulates and stores in float; required by models that upcast
  *     to fp32 before the sum for numerical stability.
- * FLOAT16/FLOAT32 use the shape-dispatched kernels shared with
+ *   - FLOAT64 accumulates and stores in double.
+ * FLOAT16/FLOAT32/FLOAT64 use the shape-dispatched kernels shared with
  * hip_reduce_mean, including its `scratch` contract (size it with
  * hip_reduce_scratch_bytes; null is allowed). Integer types ignore `scratch`.
  * Returns: 0 on success, non-zero on failure
@@ -2166,13 +2167,14 @@ HIP_KERNEL_API int hip_reduce_sum(
  * division is performed in-kernel so the op needs no compile-time-static reduce
  * dim and tolerates a dynamic reduce axis.
  *
- * Supported types: HIP_DTYPE_FLOAT16 and HIP_DTYPE_FLOAT32 (ONNX ReduceMean is
- * float-domain; both the true-fp16 path and fp32-upcast RMSNorm-style paths
- * feed this). Both accumulate in float. Other dtypes return -1.
+ * Supported types: HIP_DTYPE_FLOAT16, HIP_DTYPE_FLOAT32 and HIP_DTYPE_FLOAT64
+ * (ONNX ReduceMean is float-domain; the true-fp16 path, fp32-upcast
+ * RMSNorm-style paths and fp64 statistics feed this). FLOAT16 and FLOAT32
+ * accumulate in float, FLOAT64 in double. Other dtypes return -1.
  *
  * The kernel is chosen from the shape (see reduce_sum_kernel.hip). For a
  * contiguous reduce (inner_size == 1) with few long rows the reduce axis is
- * split across blocks and the fp32 partial sums go through `scratch`; size it
+ * split across blocks and the partial sums go through `scratch`; size it
  * with hip_reduce_scratch_bytes. `scratch` may be null (or smaller than
  * that): the launch then uses one block per row, which is correct but slower.
  * The scratch must stay valid until the stream has drained the launch.
@@ -2189,7 +2191,7 @@ HIP_KERNEL_API int hip_reduce_mean(
     void* scratch,
     size_t scratch_bytes);
 
-/* Bytes of scratch hip_reduce_sum (FLOAT16/FLOAT32) or hip_reduce_mean can use
+/* Bytes of scratch hip_reduce_sum (FLOAT16/FLOAT32/FLOAT64) or hip_reduce_mean can use
  * for this shape; 0 when the shape needs none. */
 HIP_KERNEL_API size_t hip_reduce_scratch_bytes(
     int64_t num_input_elements,

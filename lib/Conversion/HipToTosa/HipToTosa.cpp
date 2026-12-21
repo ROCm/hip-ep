@@ -8560,11 +8560,11 @@ class HipToTosaPass : public impl::ConvertHipToTosaPassBase<HipToTosaPass> {
     // the converters work on the tensor as it is and would drop the
     // parameters of the two ends. Such an op stays a hip op, as a
     // quantized-I/O pool does (getTosaPoolWindow).
-    conversion.addDynamicallyLegalOp<MiopenSoftmaxOp, ReduceSumOp, ReduceMeanOp,
-                                     LayerNormOp, InstanceNormOp>(
-        [](Operation *op) -> std::optional<bool> {
-          return getQdqIo(op).has_value();
-        });
+    conversion
+        .addDynamicallyLegalOp<MiopenSoftmaxOp, LayerNormOp, InstanceNormOp>(
+            [](Operation *op) -> std::optional<bool> {
+              return getQdqIo(op).has_value();
+            });
     // tosa.matmul (and other tosa ops) are not destination-passing, so
     // MatMulConverter drops each hip op's DPS `outs` operand. The
     // `tensor.empty` that fed it is then dead, but a full conversion still
@@ -8603,9 +8603,26 @@ class HipToTosaPass : public impl::ConvertHipToTosaPassBase<HipToTosaPass> {
     // predicates run matchHipReduceCore, which is the same structural match
     // the patterns run, so nothing is claimed that a pattern then refuses.
     //
-    // reduce_sum and reduce_mean stay outright illegal: that is pre-existing
-    // behaviour with its own coverage, and changing it is not in this change's
-    // scope, though the same argument applies to them.
+    // reduce_sum and reduce_mean are claimed by element type alone (besides
+    // the quantized-I/O case above): an f64 sum has a runtime kernel but no
+    // TOSA spelling that rocMLIR can compile, so it stays a hip op. The
+    // structural checks the other reductions run are left out on purpose; a
+    // structure the patterns refuse still fails the pass as it always has, and
+    // widening that is not this change's scope.
+    conversion.addDynamicallyLegalOp<ReduceSumOp>(
+        [](ReduceSumOp op) -> std::optional<bool> {
+          if (getQdqIo(op).has_value())
+            return true;
+          auto dataType = dyn_cast<RankedTensorType>(op.getData().getType());
+          return dataType && !isTosaReduceType(dataType.getElementType());
+        });
+    conversion.addDynamicallyLegalOp<ReduceMeanOp>(
+        [](ReduceMeanOp op) -> std::optional<bool> {
+          if (getQdqIo(op).has_value())
+            return true;
+          auto dataType = dyn_cast<RankedTensorType>(op.getData().getType());
+          return dataType && !isTosaReduceType(dataType.getElementType());
+        });
     conversion.addDynamicallyLegalOp<ReduceMaxOp>([](ReduceMaxOp op) {
       return !isTosaExpressibleReduce(op, isTosaReduceType);
     });
