@@ -309,7 +309,7 @@ hipError_t hipdnn_ep_state_device_alloc(RuntimeState *state, void **ptr,
       break;
     }
     hipdnn_ep_state_release_device_bytes(size);
-    if (!reclaim_device_bytes(size, &freed)) {
+    if (err != hipErrorOutOfMemory || !reclaim_device_bytes(size, &freed)) {
       return err;
     }
     (void)hipGetLastError();

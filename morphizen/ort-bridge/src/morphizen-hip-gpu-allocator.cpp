@@ -431,7 +431,7 @@ void *ORT_API_CALL HipGpuAllocator::AllocImpl(OrtAllocator *this_,
       ReleaseToDriver(drained, device, self->device_only_);
       err = DriverAlloc(&ptr, alloc_size, self->device_only_);
     }
-    while (err != hipSuccess && self->device_only_ &&
+    while (err == hipErrorOutOfMemory && self->device_only_ &&
            ReclaimDevice(alloc_size) > 0) {
       err = DriverAlloc(&ptr, alloc_size, self->device_only_);
     }
