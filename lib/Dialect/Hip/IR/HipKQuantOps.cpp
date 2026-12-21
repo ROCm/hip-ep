@@ -889,6 +889,13 @@ LogicalResult SsmScanOp::verify() {
   if (outputType.getDimSize(0) != 1 || outputType.getDimSize(1) != 1 ||
       outputType.getDimSize(2) != 1)
     return emitOpError("requires a packed output [1, 1, 1, N]");
+  const int64_t sequences = xType.getDimSize(0);
+  const int64_t tokens = xType.getDimSize(1);
+  if (!ShapedType::isDynamic(sequences) && !ShapedType::isDynamic(tokens) &&
+      !outputType.isDynamicDim(3) &&
+      outputType.getDimSize(3) !=
+          sequences * heads * width * (tokens + stateWidth))
+    return emitOpError("requires a packed output of B*T*H*D + B*H*D*S values");
   if (getOutputs().size() == 2) {
     auto finalType = cast<ShapedType>(getOutputs()[1].getType());
     if (!finalType.getElementType().isF32() || !finalType.hasStaticShape() ||
