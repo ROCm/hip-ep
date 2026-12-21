@@ -33,7 +33,11 @@ built-in record measures that launch.
 The stage checks the measurement protocol (config.MEASUREMENT_PROTOCOL) three
 times: the installed runner must report it, every timed M must report it, and
 every finished unit it would skip on restart must carry it. Records and units
-carry the version, so a resumed sweep never mixes protocols.
+carry the version, so a resumed sweep never mixes protocols, and the selection
+and sources stages refuse records of another version (records.load). Each M's
+report must also show the floor (at least WARMUPS launches lasting at least
+WARMUP_SECONDS, unless the runner stopped at WARMUP_LAUNCH_CAP launches), so
+every record carries the warm-up it was timed after.
 
 --repeat R tags the records: 0 for the sweep, 1 for noise repeats (repeats
 stage), 2 for re-measures (resample stage). --points FILE (JSON lines with
@@ -55,6 +59,7 @@ import numpy as np
 from config import (
     COLD_BYTES,
     MEASUREMENT_PROTOCOL,
+    WARMUP_LAUNCH_CAP,
     WARMUP_SECONDS,
     WARMUPS,
     require_runner_protocol,
@@ -373,9 +378,7 @@ def _time_shape(
         with (out / "units.jsonl").open("a") as stream:
             unit = [encoding, storage, build, n, k, repeat]
             stream.write(
-                json.dumps(
-                    {"unit": unit, "ms": ms, "protocol": MEASUREMENT_PROTOCOL}
-                )
+                json.dumps({"unit": unit, "ms": ms, "protocol": MEASUREMENT_PROTOCOL})
                 + "\n"
             )
         shutil.rmtree(trace, ignore_errors=True)
@@ -386,12 +389,25 @@ def _time_shape(
     shutil.rmtree(work, ignore_errors=True)
 
 
+def _warm_up_complete(event):
+    """Whether one M's report shows the sweep's warm-up: the floor it applied
+    is WARMUP_SECONDS, and it ran at least WARMUPS launches lasting at least
+    that long, unless it stopped at WARMUP_LAUNCH_CAP launches."""
+    launches = int(event.get("warmups", 0))
+    seconds = float(event.get("warmup_seconds", 0))
+    return (
+        event.get("warmup_floor_seconds") == WARMUP_SECONDS
+        and launches >= WARMUPS
+        and (seconds >= WARMUP_SECONDS or launches >= WARMUP_LAUNCH_CAP)
+    )
+
+
 def _runner_stops(base, ms, result, events):
     """The stops of one runner process, checked before its trace is read:
     non-finite outputs (the runner reports them without a warm-up), then a
-    failed run, missing or extra M values, and reports from another
-    measurement protocol. An empty list means every M can be split and
-    checked."""
+    failed run, missing or extra M values, reports from another measurement
+    protocol, and warm-ups short of the floor. An empty list means every M can
+    be split and checked, and each record shows its own warm-up."""
     unwritten = {m: e for m, e in events.items() if e.get("nonfinite", 1) != 0}
     if unwritten:
         return [
@@ -421,6 +437,20 @@ def _runner_stops(base, ms, result, events):
                 "ms": ms,
                 "error": f"runner reports measurement protocol {other}, "
                 f"expected {MEASUREMENT_PROTOCOL}",
+            }
+        ]
+    short = {
+        m: [events[m].get(f) for f in ("warmups", "warmup_seconds")]
+        for m in ms
+        if not _warm_up_complete(events[m])
+    }
+    if short:
+        return [
+            {
+                **base,
+                "ms": ms,
+                "error": f"warm-up short of {WARMUPS} launches and "
+                f"{WARMUP_SECONDS} s (launches, seconds): {short}",
             }
         ]
     return []

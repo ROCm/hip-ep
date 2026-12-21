@@ -13,8 +13,10 @@ grid, and "dispatcher_override" where the dispatcher chose the launch.
 Forced points that launch the built-in schedule's kernel and grid were not
 timed; the built-in record stands for them.
 
-Checks: no stops recorded; every record's launch matched its prediction;
-every point has exactly one built-in record.
+Checks: no stops recorded; every record was timed under the sweep's
+measurement protocol (records.load), which the provenance names; every
+record's launch matched its prediction; every point has exactly one built-in
+record.
 
 Writes TUNING/sources/<target>-<encoding>-f32-<tag>.jsonl.gz (records sorted
 by N, K, M and config; gzip with mtime 0, so the bytes are reproducible) and
@@ -34,6 +36,7 @@ from config import (
     WARMUPS,
     source_commit,
 )
+import records
 
 F32_POLICY = "packed_matmul.f32_io.f16_operands.accum_f32.tree"
 
@@ -48,8 +51,7 @@ def _records(settings, encoding):
     if stops.exists() and stops.read_text().strip():
         raise SystemExit(f"{encoding}: stops recorded in {stops}")
     chosen = {}
-    for line in (run / "results.jsonl").read_text().splitlines():
-        r = json.loads(line)
+    for r in records.load(run / "results.jsonl"):
         if r["storage"] != "f32" or r["repeat"] not in (0, 2):
             continue
         if not r["prediction_match"]:

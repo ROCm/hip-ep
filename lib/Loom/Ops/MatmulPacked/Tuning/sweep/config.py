@@ -21,18 +21,21 @@ SOURCE = TUNING.parents[4]
 SCHEDULES = SOURCE / "lib" / "Loom" / "Schedules"
 LOOM_TESTS = SOURCE / "test" / "unit" / "loom"
 
-# The protocol of the shipped sources (T40/T47): every launch reads its
-# weights from memory (the weights rotate through copies of at least
-# COLD_BYTES), WARMUPS launches bring the clocks up, then each of the samples
-# is one kernel time from a rocprofv3 trace. The warm-up also lasts at least
-# WARMUP_SECONDS: 200 launches of a 50-130 us kernel take 10-26 ms, too short
-# for the card's clocks to settle, so whole processes sampled in different
-# clock states, 6-18% apart on gfx1201; with the floor the same points vary by
-# 1-3% between processes. The runner keeps launching until the warm-up's
-# measured time reaches the floor, and reports the launches and seconds it ran
-# for each M.
+# The sweep's measurement protocol: every launch reads its weights from memory
+# (the weights rotate through copies of at least COLD_BYTES), WARMUPS launches
+# bring the clocks up, then each of the samples is one kernel time from a
+# rocprofv3 trace. The warm-up also lasts at least WARMUP_SECONDS: 200
+# launches of a 50-130 us kernel take 10-26 ms, too short for the card's
+# clocks to settle, so whole processes sampled in different clock states,
+# 6-18% apart on gfx1201; with the floor the same points vary by 1-3% between
+# processes. The runner keeps launching until the warm-up's measured time
+# reaches the floor, at most WARMUP_LAUNCH_CAP launches, and reports the
+# launches and seconds it ran for each M. Sources measured before protocol 2
+# (the shipped tables' sources among them) warmed up with 200 launches by
+# count and say so in their provenance.
 WARMUPS = 200
 WARMUP_SECONDS = 0.3
+WARMUP_LAUNCH_CAP = 1000000
 SAMPLES = 5
 RESAMPLES = 25
 COLD_BYTES = 128 << 20

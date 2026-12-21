@@ -393,10 +393,11 @@ struct WarmUpRun {
 /// probeLaunches launches; each later batch is sized from the time per launch
 /// measured so far. While the clocks ramp, that estimate runs long and a
 /// batch falls short of the floor, so the loop measures again rather than
-/// trusting it. maximumLaunches caps the warm-up.
+/// trusting it. maximumLaunches caps the warm-up (the sweep's
+/// WARMUP_LAUNCH_CAP, Tuning/sweep/config.py).
 template <typename Launch>
-WarmUpRun warmUpLaunches(const WarmUp &warmUp, Launch &&launch,
-                         int32_t &status, hipEvent_t start, hipEvent_t stop) {
+WarmUpRun warmUpLaunches(const WarmUp &warmUp, Launch &&launch, int32_t &status,
+                         hipEvent_t start, hipEvent_t stop) {
   constexpr int probeLaunches = 20;
   constexpr int maximumLaunches = 1000000;
   WarmUpRun done;
@@ -646,8 +647,8 @@ int timeFiles(char **argv, int argc) {
                 "\"first_copy\": %lld, \"weight_bytes\": %lld, "
                 "\"activation_bytes\": %lld, \"output_bytes\": %lld, "
                 "\"timing\": \"hip-events-including-host-launch\"}\n",
-                measurementProtocol, warmups, warmUpRun.seconds,
-                warmUp.seconds, samples, static_cast<long long>(copies),
+                measurementProtocol, warmups, warmUpRun.seconds, warmUp.seconds,
+                samples, static_cast<long long>(copies),
                 static_cast<long long>(firstCopy),
                 static_cast<long long>(weights.size()),
                 static_cast<long long>(a.size()),
@@ -810,9 +811,8 @@ int timeSampled(char **argv, int argc) {
     std::printf("], \"protocol\": %d, \"warmups\": %d, \"warmup_seconds\": "
                 "%.4f, \"warmup_floor_seconds\": %.4f, \"samples\": %d, "
                 "\"weight_copies\": %lld, \"kept\": %zu, \"nonfinite\": 0}\n",
-                measurementProtocol, warmups, warmUpRun.seconds,
-                warmUp.seconds, samples, static_cast<long long>(copies),
-                kept.size());
+                measurementProtocol, warmups, warmUpRun.seconds, warmUp.seconds,
+                samples, static_cast<long long>(copies), kept.size());
     std::fflush(stdout);
   }
   for (void *copy : deviceWeights)

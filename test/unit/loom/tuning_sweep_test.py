@@ -5,8 +5,9 @@
 #
 """Check the tuning sweep's CPU stages (Tuning/sweep/sweep.py) without a build
 or a GPU: the plan of a small spec, the sampled indices, the resample,
-repeats and noise selections and the source files on synthetic records, and
-the time stage's runner checks with a stand-in runner."""
+repeats and noise selections and the source files on synthetic records, the
+time stage's runner checks with a stand-in runner, and the refusal of records
+from another measurement protocol."""
 
 import argparse
 import gzip
@@ -18,6 +19,9 @@ import sys
 import tempfile
 
 F32 = "packed_matmul.f32_io.f16_operands.accum_f32.tree"
+# The sweep's measurement protocol (Tuning/sweep/config.py), which every record
+# the time stage writes carries.
+PROTOCOL = 2
 
 
 def record(build, n, k, m, median, samples=None, repeat=0, config=None, **extra):
@@ -34,6 +38,7 @@ def record(build, n, k, m, median, samples=None, repeat=0, config=None, **extra)
         "kernel": "packed_matmul_rows_f32_f16",
         "grid": [1, 1, 1],
         "prediction_match": True,
+        "protocol": PROTOCOL,
         **extra,
     }
 
@@ -252,7 +257,7 @@ def check_time_stage(sweep_dir, work):
             "rocprofv3": str(root / "rocprofv3"),
         }
     )
-    state = {"runner": 2, "reported": 2, "nonfinite": set()}
+    state = {"runner": 2, "reported": 2, "nonfinite": set(), "seconds": 0.31}
     real_run = subprocess.run
 
     def stand_in(command, *args, **kwargs):
@@ -273,7 +278,7 @@ def check_time_stage(sweep_dir, work):
                         "median_us": 10.0,
                         "protocol": state["reported"],
                         "warmups": 3000,
-                        "warmup_seconds": 0.31,
+                        "warmup_seconds": state["seconds"],
                         "warmup_floor_seconds": 0.3,
                         "samples": 5,
                         "nonfinite": 0,
@@ -309,6 +314,13 @@ def check_time_stage(sweep_dir, work):
         assert time_stage() == 3
         stop = json.loads(stops_path.read_text().splitlines()[-1])
         assert stop["ms"] == [1, 8] and "protocol {1: 1, 8: 1}" in stop["error"], stop
+        # A warm-up short of the floor stops the unit: every record shows its own.
+        state["reported"] = 2
+        state["seconds"] = 0.2
+        assert time_stage() == 3
+        stop = json.loads(stops_path.read_text().splitlines()[-1])
+        assert "warm-up short" in stop["error"] and "[3000, 0.2]" in stop["error"], stop
+        state["seconds"] = 0.31
         # A runner of another protocol is refused before anything runs.
         state["runner"] = 1
         code = time_stage()
@@ -321,6 +333,34 @@ def check_time_stage(sweep_dir, work):
         assert "timed under measurement protocol None" in str(code), code
     finally:
         subprocess.run = real_run
+
+
+def check_protocol_refusals(tool, work):
+    """The resample, noise and sources stages refuse a work directory holding
+    a record without a measurement protocol, as a runner from before protocol
+    2 wrote, so no selection or source file mixes warm-ups."""
+    settings = work / "settings-refuse.json"
+    settings.write_text(
+        json.dumps({"work": "refuse-work", "build": "no-build", "compute_units": 40})
+    )
+    command = [sys.executable, "-B", str(tool), "--settings", str(settings)]
+    subprocess.run(
+        command + ["plan", str(work / "spec.json")], check=True, capture_output=True
+    )
+    older = record(0, 4096, 4096, 4, 101.0, repeat=1)
+    del older["protocol"]
+    rows = [record(0, 4096, 4096, 4, 100.0), older]
+    for encoding in ("q4_K", "q1_0"):
+        path = work / "refuse-work" / "runs" / encoding / "results.jsonl"
+        path.parent.mkdir(parents=True)
+        path.write_text("".join(json.dumps(r) + "\n" for r in rows))
+    (work / "refuse-work" / "tables").mkdir(exist_ok=True)
+    out = work / "refuse-sources"
+    for stage in (["resample"], ["noise"], ["sources", "t99", "--out", str(out)]):
+        result = subprocess.run(command + stage, capture_output=True, text=True)
+        refused = "another measurement protocol than 2" in result.stderr
+        assert result.returncode and refused, (stage, result.stderr)
+    assert not out.exists() or not any(out.iterdir()), sorted(out.iterdir())
 
 
 def main():
@@ -337,6 +377,7 @@ def main():
         check_selection(tool, work)
         check_sources(tool, work)
         check_time_stage(args.sweep, work)
+        check_protocol_refusals(tool, work)
     print("tuning sweep: ok")
 
 
