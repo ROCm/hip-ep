@@ -17,6 +17,22 @@ template.def<@hip.packed.codebook_columns.min_groups_per_cu> priority(2) @hip_gf
   template.return %groups : index
 }
 
+// Grouped-scale and sign-column decoders (IQ1_S, IQ1_M, IQ2_XS, IQ2_S) decode
+// each octet once for every row of a row tile instead of once per row.
+template.decl @hip.packed.f32.group_row_tiles() -> (i1)
+template.def<@hip.packed.f32.group_row_tiles> priority(2) @hip_gfx1151_group_row_tiles() -> (i1) {
+  %yes = scalar.constant true : i1
+  template.return %yes : i1
+}
+
+// Two adjacent output columns per wave of a group row tile share each
+// activation load (the tiles are bound by their activation reads on Strix).
+template.decl @hip.packed.f32.group_tile_columns(%n: index, %k: index, %blocks: index) -> (index)
+template.def<@hip.packed.f32.group_tile_columns> priority(2) @hip_gfx1151_group_tile_columns(%n: index, %k: index, %blocks: index) -> (index) {
+  %two = index.constant 2 : index
+  template.return %two : index
+}
+
 // In a short batch the independent row kernel launches more workgroups.
 // Strix benefits from that parallelism for rows of 16 to 63 packed blocks
 // when batching would leave fewer than eight column workgroups per CU.
