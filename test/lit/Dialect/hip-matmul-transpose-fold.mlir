@@ -160,3 +160,23 @@ func.func @i32_matmul_kept(%ctx: !hip.context, %a: tensor<4x8xi32>,
                         outs(%o : tensor<4x16xi32>) : tensor<4x16xi32>
   return %r : tensor<4x16xi32>
 }
+
+// -----
+
+// A kernel outlined for rocMLIR keeps its transpose: rocMLIR fuses it.
+// CHECK-LABEL: func.func @rocmlir_kernel_kept
+// CHECK:         hip.transpose
+// CHECK:         hip.matmul
+// CHECK-NOT:     transB = 1
+func.func @rocmlir_kernel_kept(%ctx: !hip.context, %a: tensor<4x8xf32>,
+                               %b: tensor<16x8xf32>) -> tensor<4x16xf32>
+    attributes {rock.kernel} {
+  %e = tensor.empty() : tensor<8x16xf32>
+  %bt = hip.transpose(%ctx) ins(%b : tensor<16x8xf32>)
+                            outs(%e : tensor<8x16xf32>)
+                            {perm = [1, 0]} : tensor<8x16xf32>
+  %o = tensor.empty() : tensor<4x16xf32>
+  %r = hip.matmul(%ctx) ins(%a, %bt : tensor<4x8xf32>, tensor<8x16xf32>)
+                        outs(%o : tensor<4x16xf32>) : tensor<4x16xf32>
+  return %r : tensor<4x16xf32>
+}

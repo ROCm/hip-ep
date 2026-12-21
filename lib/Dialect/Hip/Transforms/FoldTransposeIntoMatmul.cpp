@@ -23,6 +23,10 @@ struct FoldTransposeIntoMatmulPass
     : public impl::FoldTransposeIntoMatmulPassBase<
           FoldTransposeIntoMatmulPass> {
   void runOnOperation() override {
+    // A kernel outlined for rocMLIR already has the transpose fused, and its
+    // int4 weight path needs transB = 0: leave its body as the fusion made it.
+    if (getOperation()->hasAttr("rock.kernel"))
+      return;
     RewritePatternSet patterns(&getContext());
     populateFoldTransposeIntoMatmulPatterns(patterns);
     if (failed(applyPatternsGreedily(getOperation(), std::move(patterns))))

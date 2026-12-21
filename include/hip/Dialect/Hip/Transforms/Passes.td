@@ -717,8 +717,9 @@ def FoldTransposeIntoMatmulPass
     is an operand of `hip.matmul` or `hip.gemm` is erased, and the operand reads
     the transpose's input with its `transA` / `transB` flag flipped. hipBLASLt
     applies the transpose, so no transpose kernel runs. The result type and
-    destination are unchanged. Not run in the rocMLIR head: rocMLIR fuses the
-    transpose into its kernel, and its int4 weight path needs `transB = 0`.
+    destination are unchanged. Not run in the rocMLIR head, and it skips a
+    function marked `rock.kernel`: rocMLIR fuses the transpose into its kernel,
+    and its int4 weight path needs `transB = 0`.
   }];
 }
 
