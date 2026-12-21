@@ -107,7 +107,10 @@ class LayerNormLowering : public OpConversionPattern<TorchOp> {
     auto norm = hip::LayerNormOp::create(
         rewriter, op.getLoc(), TypeRange{resultType}, *ctxOrFailure, input,
         weight, bias, ValueRange{init}, rewriter.getI64IntegerAttr(axis),
-        rewriter.getF32FloatAttr(epsilon), rewriter.getI64IntegerAttr(1));
+        rewriter.getF32FloatAttr(epsilon), rewriter.getI64IntegerAttr(1),
+        // No quantized input or output: the float form of the op.
+        /*qdq_input_scale=*/FloatAttr{}, /*qdq_input_zp=*/IntegerAttr{},
+        /*qdq_output_scale=*/FloatAttr{}, /*qdq_output_zp=*/IntegerAttr{});
     if constexpr (isNative)
       rewriter.replaceOpWithMultiple(op, {norm->getResults(), {}, {}});
     else
