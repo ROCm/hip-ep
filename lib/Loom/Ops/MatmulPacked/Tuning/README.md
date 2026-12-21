@@ -27,7 +27,9 @@ FP32 ranges and forward marks with the corresponding shipped table.
 
 | File | Contents |
 |---|---|
-| `sources/gfx1151-q4_K-f32-t40.jsonl.gz` | Strix Halo FP32 timings (gzip-compressed JSON lines; the tools read it directly), measured with Q4_K weights, for the built-in schedule (`"default": true`) and every legal FP32 layout at 2,752 (N, K, M) points over 123 shapes (the corpus row counts, plus M = 2 to 6 and 9, 10, 12, 14), measured cold with every launch checked against its predicted kernel (`*.provenance.json`). A layout that launches the built-in schedule's own kernel and grid at a point is not listed there |
+| `sources/gfx1151-<encoding>-f32-t48.jsonl.gz` | Strix Halo FP32 timings (gzip-compressed JSON lines; the tools read them directly), one file per training encoding (Q4_K, IQ2_XXS, Q1_0, IQ1_S, Q6_K), for the built-in schedule (`"default": true`) and every FP32 layout legal for every decoded encoding at 2,752 (N, K, M) points over 123 shapes (the corpus row counts, plus M = 2 to 6 and 9, 10, 12, 14), measured cold with every launch checked against its predicted kernel; points whose winner is within the noise were re-measured with 25 samples. Q6_K was measured on a second Strix Halo board with the same commit and protocol; each encoding is compared only with its own built-in schedule (`gfx1151-f32-t48.provenance.json`). A layout that launches the built-in schedule's own kernel and grid at a point is not listed there |
+| `sources/gfx1151-f32-t40.lut.json` | The gfx1151 table shipped before, generated from the T40 Q4_K timings; the previous table for `--previous` |
+| `sources/gfx1151-f32-t48-keep.jsonl` | The (N, K, M) points that keep the previous gfx1151 choice, each with the formats a diff-timing found slower there (time ratios in both HIP orders and on replay) |
 | `sources/gfx1201-<encoding>-f32-t48.jsonl.gz` | RX 9070 XT FP32 timings (gzip-compressed JSON lines), one file each measured with Q4_K, IQ2_XXS, Q1_0, IQ1_S and Q6_K weights, for the built-in schedule and every FP32 layout legal for every decoded encoding at the same 2,506 (N, K, M) points over 123 shapes: the corpus row counts (1,645 points) and M = 2, 3, 4, 6, 9, 12, 14 (861 points), 25-sample medians measured cold with every launch checked against its predicted kernel (`gfx1201-f32-t48.provenance.json`). A layout that launches the built-in schedule's own kernel, grid and code at a point is not listed there |
 | `sources/gfx1201-f32-t41.lut.json` | The gfx1201 table shipped before, generated from the T41 Q4_K timings (its provenance is inside it); the generator changes it only where every measured encoding allows |
 | `sources/gfx1201-f32-t48-keep.jsonl` | The (N, K, M) points that keep the previous gfx1201 choice, each with the formats a diff-timing found slower there (time ratios in both HIP orders and on replay) |
@@ -36,14 +38,29 @@ FP32 ranges and forward marks with the corresponding shipped table.
 
 ## How the tables are built
 
-- **gfx1151:** the FP32 schedule is generated from the timings with
-  `schedule_generate.py --epsilon 0.0332 0.05 --band-edges 16 --m-rule midpoint
-  --midpoint-margin 0.15 --forward-margin 0.4`.
-  A layout is kept only where it beat the built-in schedule by more than the
-  run-to-run noise of its M band (3.32% below M = 16, 5.00% from M = 16;
-  nearest-rank p95 of repeated runs). A win of at most 15% covers only its own
-  M, and only wins of more than 40% are forwarded to shapes the table does
-  not list. FP16 keeps the built-in schedule.
+- **gfx1151:** the FP32 schedule is generated from the five encodings'
+  timings with `schedule_generate.py --epsilon 0.0373 0.0362 --band-edges 16
+  --m-rule midpoint --midpoint-margin 0.15 --forward-margin 0.4
+  --forward-every --previous-below 9 --previous
+  sources/gfx1151-f32-t40.lut.json`. An entry is kept only where it beat
+  every encoding's built-in schedule by more than the run-to-run noise of its
+  M band (3.73% below M = 16 and 3.62% from M = 16: nearest-rank p95 of the
+  built-in schedule's repeat-to-repeat change at 1,345 repeated points, pooled
+  over the Q4_K, IQ2_XXS, Q1_0 and IQ1_S sweeps) and is no slower than the
+  previous choice for any encoding. Below M = 9 every shape keeps the
+  previous choice and forward mark (`--previous-below 9`): at M = 3 to 5 the
+  choice between square32 and the built-in schedule favours different
+  formats from shape to shape, so the table leaves small M as shipped, at
+  listed shapes and, by forwarding from the same groups, at the others. A win
+  of at most 15% covers only its own M, and a range is forwarded to shapes
+  the table does not list only where its winner beat every encoding's
+  built-in schedule by more than 40% (`--forward-every`; by default one
+  encoding's win is enough).
+  At the points in `sources/gfx1151-f32-t48-keep.jsonl` the previous choice
+  stays (`--keep`): there a diff-timing against the previous table (eleven,
+  then fourteen decoders) found the generated choice slower beyond noise, and
+  slower in both HIP orders again on replay in fresh processes (98 points, 201
+  format/point pairs). FP16 keeps the built-in schedule.
 - **gfx1201:** the FP32 schedule is generated from the five encodings'
   timings with `schedule_generate.py --epsilon 0.0440 0.0377 --band-edges 16
   --m-rule midpoint --midpoint-margin 0.15 --forward-margin 0.4 --previous
@@ -85,9 +102,8 @@ FP32 ranges and forward marks with the corresponding shipped table.
   its earlier measured entries covered single row counts and were never
   scored, so they return only regenerated with ranges and scored.
 
-The gfx1151 schedule was measured with Q4_K weights and the gfx1201 schedule
-with five encodings; the encodings only select which timings an entry must
-beat. Timings of other encodings can refine or reject the one schedule for
+Both schedules were measured with the same five encodings; the encodings only
+select which timings an entry must beat. Timings of other encodings can refine or reject the one schedule for
 every encoding; they do not add per-encoding entries.
 
 Where a table has no entry, the recipes' built-in schedule and
@@ -165,9 +181,85 @@ uses the nearest listed shape of the same output storage
 (`../../../Core/ScheduleForwarding.h`), the rule `../../../Schedules/schedule_interpolate.py`
 selected.
 
-### The shipped gfx1151 table: held-out set 3
+### gfx1151 FP32: scores
 
-The shipped table (built from all 123 T40 shapes, with M = 9, 10, 12 and 14
+Every F32 launch the table changes for fourteen decoders (Q4_0, Q5_1, Q8_0,
+IQ4_NL, MXFP4, NVFP4, Q1_0, Q2_K, Q4_K, Q6_K, IQ1_S, IQ2_XXS, IQ2_XS and
+IQ3_S) at 35 row counts from 1 to 8,192 was timed on Strix Halo against the
+previous table, at the 123 corpus shapes and 16 more shapes: 784 points on
+34 shapes, all at M = 9 and up, cold, the previous and the new launch in both
+orders, every launch equal to its CPU prediction. The table takes 0.748 of
+the previous table's time at those points (geomean), 758 points are faster
+beyond noise, and none is slower beyond noise in both orders (noise:
+nearest-rank p95 of the repeat-to-repeat change per M band, 1.4% to 2.4%).
+Below M = 9 no launch changes, at listed shapes or at the others.
+
+| M band | 9 to 15 | 16 to 63 | 64 to 511 | 512 and up |
+|---|---:|---:|---:|---:|
+| Points | 14 | 28 | 294 | 448 |
+| New / previous | 0.631 | 0.162 | 0.801 | 0.791 |
+
+Five more formats (Q3_K, Q5_K, IQ3_XXS, IQ1_M and TQ2_0) were timed the same way at
+the same changed points: 280 points at 0.759 of the previous table's time, worst
+1.048, none slower beyond noise in both orders and again on replay.
+
+The keep list comes from these timings. In the first round (eleven decoders
+at the corpus shapes, 1,583 points) the table without a keep list took 0.815
+of the previous time, but 185 points were slower beyond noise, 163 of them at
+row counts between measured ones, where a measured choice extends over its
+midpoint range (Q4_K and Q6_K at M = 64 to 511). A second round with
+fourteen decoders kept 17 more points: IQ2_XS and IQ1_S at M = 3 to 6, where
+the built-in schedule had replaced square32, and Q2_K at M = 6, 768 and
+1,536. A kept point returns the previous choice over its range. Measuring
+more row counts between 64 and 512 would let a later sweep keep more of the
+gain.
+
+Leave-one-shape-out over the five encodings at the 123 corpus shapes (13,760
+predictions), which serves each held-out shape from the nearest other shape's
+forwarded ranges, scores the shipped table 1.0565 against the best measured
+layout (312 predictions slower than the built-in schedule beyond noise), the
+same as the previous table: below M = 9 both forward the same choices, and
+from M = 9 a new range is forwarded only where it beat every encoding's
+built-in schedule by more than 40%. No forwarded row of the previous table
+is dropped.
+
+### Held-out set 19 (one encoding's wins forwarded)
+
+A table generated without `--forward-every` or `--previous-below`, and with
+10 projections of public models between the corpus shapes listed beside
+them, was scored once on held-out set 19: 6 shapes in no corpus at M = 1 to 8, 12, 32, 128 and 512 with Q4_0, Q1_0,
+Q4_K, Q5_K, Q6_K, Q8_0, IQ2_XXS, IQ3_XXS, IQ3_S, IQ1_S and IQ2_XS (792 points,
+timed cold in both orders against the previous table, replayed where slower).
+The 13 changed points took 0.904 of the previous time, but at N = 5120,
+K = 27392, M = 128, the rectangle128x64 range forwarded from N = 6144,
+K = 23040 was slower for Q4_K (1.049), Q5_K (1.062) and Q6_K (1.138), again
+on replay, so that table was not shipped. The forwarding rule above comes
+from the training data's leave-one-shape-out (Q4_K and Q6_K lost at N = 8192,
+K = 22016, M = 128 there for the same reason), not from these points.
+
+### Held-out set 21 (the projections listed, small M changed)
+
+The same table with `--forward-every` was scored once on held-out set 21: 6
+shapes in no corpus at M = 1 to 8, 12, 32, 64, 128, 256 and 512 with the same
+11 formats (924 points). Nothing changed from M = 9; the 4 changed points
+took 0.929 of the previous time, but IQ1_S at N = 10240, K = 8192, M = 3
+(1.058) and IQ2_XS at N = 8192, K = 5376, M = 4 (1.050) were slower, again
+on replay. The listed projections had become those shapes' nearest groups
+and changed their choice between square32 and the built-in schedule, which
+the two formats prefer differently. The table therefore lists only the corpus
+shapes and keeps small M as shipped (`--previous-below 9`); it is scored on a
+new set.
+
+A control point of that score, Q4_K at N = 6400, K = 4096, M = 128, launched
+the same kernel, grid and code on both sides and still measured 1.036 in both
+orders and 1.03 on replay on one board, against that board's noise threshold
+of 1.26% at M of 64 and up. A single point a few percent over the threshold
+can be noise the pairing does not remove; a confirmed point on a changed
+launch is still read as a loss.
+
+### The previous gfx1151 table (T40 timings): held-out set 3
+
+The previous table (built from all 123 T40 shapes, with M = 9, 10, 12 and 14
 measured and the margins above) was scored once on held-out set 3: 10 Q4_K
 shapes in no corpus, at M = 3, 5, 7, 9, 11, 13 and 15 (70 points, the built-in
 schedule and every legal FP32 layout timed cold with 25 samples on Strix Halo,
@@ -176,7 +268,7 @@ before the score: no point slower than the built-in schedule beyond the noise
 threshold, and closer to the best layout than the previous table. Both are
 met: no point is slower than the built-in schedule beyond the threshold
 (worst 1.012x), and the chosen schedule's geomean over the best layout was
-1.168, against 1.307 for the previous table, in 0.67x of the built-in
+1.168, against 1.307 for the table before it, in 0.67x of the built-in
 schedule's time. The built-in schedule has since changed kernels at M = 8 to
 15 for larger N. Every launch that changed with it is one already timed in
 the same run; rescored from those timings, the geomean over the best layout
