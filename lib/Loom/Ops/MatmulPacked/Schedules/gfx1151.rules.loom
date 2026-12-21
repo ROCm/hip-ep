@@ -519,26 +519,30 @@ func.def public pure inline @hip_matmul_f32_short_square(%format: index, %n: ind
   func.return %eligible : i1
 }
 
-// Pair output columns on the FFN and QKV-input projections, where paired
-// resident rows measured faster for every decoder whose codebook the row
-// kernel stages (the command launches the pair only for those, and only for a
-// single row; from two rows the codebook batch runs). The command program
-// retains the M16 WMMA cutoff and the plain F32 route.
+func.decl pure @hip_iq_row_groups(%n: index, %paired: i1) -> (index)
+func.decl pure @hip_target_active_cus_or(%fallback: index) -> (index)
+
+// Pair output columns (rows_f32_iq_pair) for the decoders whose codebook the
+// row kernel stages (the command launches the pair only for those, and only
+// for a single row; from two rows the codebook batch runs). Two columns per
+// wave share each activation load and halve the workgroups. On Strix at M = 1
+// the pair was 2-10% faster than one column per wave for IQ2_XXS, IQ3_XXS and
+// IQ3_S from N = 4096 (at least 12 paired workgroups per CU on 40 CUs) with K
+// of 4096 or more. It lost up to 5% at N = 2816 (about 9 per CU), and IQ3_S
+// lost 2% at K = 2048. The command program retains the M16 WMMA cutoff and the
+// plain F32 route.
 func.def public pure inline @hip_matmul_f32_iq_pair(%format: index, %n: index, %k: index) -> (i1) {
-  %hidden = index.constant 5120 : index
-  %intermediate = index.constant 17408 : index
-  %qkv = index.constant 10240 : index
-  %n_hidden = index.cmp eq, %n, %hidden : index
-  %k_hidden = index.cmp eq, %k, %hidden : index
-  %n_intermediate = index.cmp eq, %n, %intermediate : index
-  %k_intermediate = index.cmp eq, %k, %intermediate : index
-  %up = scalar.andi %n_intermediate, %k_hidden : i1
-  %down = scalar.andi %n_hidden, %k_intermediate : i1
-  %ffn = scalar.ori %up, %down : i1
-  %n_qkv = index.cmp eq, %n, %qkv : index
-  %qkv_input = scalar.andi %n_qkv, %k_hidden : i1
-  %paired = scalar.ori %ffn, %qkv_input : i1
-  func.return %paired : i1
+  %one = index.constant 1 : index
+  %min_groups_per_cu = index.constant 12 : index
+  %min_reduction = index.constant 4096 : index
+  %paired = scalar.constant true : i1
+  %groups = func.call pure @hip_iq_row_groups(%n, %paired) : (index, i1) -> (index)
+  %cus = func.call pure @hip_target_active_cus_or(%one) : (index) -> (index)
+  %minimum = index.mul %cus, %min_groups_per_cu : index
+  %enough_groups = index.cmp uge, %groups, %minimum : index
+  %long_rows = index.cmp uge, %k, %min_reduction : index
+  %use = scalar.andi %enough_groups, %long_rows : i1
+  func.return %use : i1
 }
 
 
