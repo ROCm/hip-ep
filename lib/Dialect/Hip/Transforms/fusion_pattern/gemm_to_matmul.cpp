@@ -19,7 +19,7 @@
 
 #include "gemm_to_matmul.hpp"
 
-#include "hip/Dialect/Hip/IR/HipDialect.h"
+#include "hip/Dialect/IR/HipDialect.h"
 
 #include "mlir/Dialect/Tensor/IR/Tensor.h"
 #include "mlir/IR/BuiltinTypes.h"

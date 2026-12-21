@@ -387,3 +387,23 @@ func.func @mixed_precision_not_fused(%ctx: !hip.context, %a: tensor<4x8xf16>, %w
       outs(%e1 : tensor<4x6xf32>) -> tensor<4x6xf32>
   return %y : tensor<4x6xf32>
 }
+
+// -----
+
+// A and B of different precisions are not fused even when the result and the
+// bias agree: the fused op's verifier requires one element type for all four.
+
+// CHECK-LABEL: func.func @mixed_operand_types_not_fused
+// CHECK:         hip.matmul
+// CHECK-NOT:     ins({{.*}}, %{{.*}}, %{{.*}} :
+// CHECK:         hip.add
+func.func @mixed_operand_types_not_fused(%ctx: !hip.context, %a: tensor<4x8xf16>, %w: tensor<8x6xf32>, %bias: tensor<6xf16>)
+    -> tensor<4x6xf16> {
+  %e0 = tensor.empty() : tensor<4x6xf16>
+  %m = hip.matmul(%ctx) ins(%a, %w : tensor<4x8xf16>, tensor<8x6xf32>)
+      outs(%e0 : tensor<4x6xf16>) : tensor<4x6xf16>
+  %e1 = tensor.empty() : tensor<4x6xf16>
+  %y = hip.add(%ctx) ins(%m, %bias : tensor<4x6xf16>, tensor<6xf16>)
+      outs(%e1 : tensor<4x6xf16>) -> tensor<4x6xf16>
+  return %y : tensor<4x6xf16>
+}

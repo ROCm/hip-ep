@@ -59,6 +59,7 @@
 #include "fusion_pattern/runtime_shape.hpp"
 
 #include "hip/Dialect/Hip/IR/HipDialect.h"
+#include "hip/Dialect/Hip/IR/HipQdqIo.h"
 #include "hip/Dialect/Hip/Transforms/Passes.h"
 
 #include "mlir/Dialect/Func/IR/FuncOps.h"
@@ -103,6 +104,10 @@ struct NormParts {
 
 std::optional<NormParts> readNorm(Value value, mlir::Builder &builder) {
   NormParts p;
+  // A norm with quantized I/O writes codes: its epilogue is not the float
+  // kernel's, and the kernel takes no residual.
+  if (Operation *def = value.getDefiningOp(); def && mlir::hip::getQdqIo(def))
+    return std::nullopt;
   if (auto gn = value.getDefiningOp<mlir::hip::GroupNormOp>()) {
     p.op = gn;
     p.ctx = gn.getCtx();

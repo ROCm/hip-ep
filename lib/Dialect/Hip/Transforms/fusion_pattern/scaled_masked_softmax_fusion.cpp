@@ -84,6 +84,9 @@ struct ScaledMaskedSoftmaxFusion
   mlir::LogicalResult
   matchAndRewrite(mlir::hip::MiopenSoftmaxOp softmax,
                   mlir::PatternRewriter &rewriter) const override {
+    // The fused kernel writes probabilities, not their logarithm.
+    if (softmax.getLogOutput())
+      return rewriter.notifyMatchFailure(softmax, "log softmax");
     auto where = softmax.getInput().getDefiningOp<mlir::hip::WhereOp>();
     if (!where)
       return rewriter.notifyMatchFailure(softmax, "input is not hip.where");
@@ -107,6 +110,12 @@ struct ScaledMaskedSoftmaxFusion
         mlir::dyn_cast<mlir::RankedTensorType>(softmax->getResult(0).getType());
     if (!resultType || resultType.getRank() < 2)
       return rewriter.notifyMatchFailure(softmax, "needs rank >= 2 scores");
+    // The fused kernel masks the last two axes and normalizes the last one, so
+    // a softmax over any other axis must not be fused.
+    if (softmax.getAxis() != -1 &&
+        softmax.getAxis() != resultType.getRank() - 1)
+      return rewriter.notifyMatchFailure(softmax,
+                                         "softmax axis is not the last axis");
     mlir::Type elemType = resultType.getElementType();
     if (!elemType.isF16() && !elemType.isF32())
       return rewriter.notifyMatchFailure(softmax, "only f16 and f32");

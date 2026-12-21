@@ -16,6 +16,7 @@
 #include <algorithm>
 #include <cassert>
 #include <cmath>
+#include <cstdint>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -649,76 +650,185 @@ static int multi_head_attention_impl(
   // in registers and never writes S: only K/V need transposing to BNSD; Q and
   // O stay in their native BSND layout (no Q/O transpose). Always on for
   // eligible shapes; the decomposed path below still handles the ineligible
-  // cases (decode Sq==1, causal/unidirectional, and a padded head dim the
-  // kernel has no specialization for: 144..240 and above 256).
+  // cases (decode Sq==1, causal/unidirectional, head dims neither flash kernel
+  // takes).
   //
-  // The kernel is built on the RDNA-only wave32 WMMA intrinsic, which compiles
-  // to __builtin_trap() on CDNA (wave64, e.g. MI350) and aborts the HSA queue
-  // on launch, so wave64 takes the decomposed path instead. The kernel has no
-  // key padding mask, so masked calls take the decomposed path too.
-  // hip_mha_flash_prefill is specialized for a subset of padded head dims;
-  // the rest (for example 144..240) take the decomposed path.
-  // launch_mha_prefill sets grid.y = N, which the device caps at 65535. More
-  // heads stay on the decomposed path, which strides its mask kernel.
-  if (Sq > 1 && unidirectional != 1 && !key_padding_mask && N <= 65535 &&
-      hip_mha_flash_prefill_supports_head_dim(static_cast<int>(H)) &&
-      !hipdnn_device_is_wave64()) {
-    const size_t sz_kv = align_up((size_t)B * N * Skv * H * 2);
-    const size_t fa_ws = sz_bias + sz_kv * 2;
-    if (hipdnn_ep_state_ensure_workspace(state, fa_ws) != 0) {
-      fprintf(stderr,
-              "error: [multi_head_attention] flash path failed to ensure "
-              "workspace of %zu bytes\n",
-              fa_ws);
-      return -1;
+  // The kernels are built on the RDNA-only wave32 WMMA intrinsic, which
+  // compiles to __builtin_trap() on CDNA (wave64, e.g. MI350) and aborts the
+  // HSA queue on launch, so wave64 takes the decomposed path instead. Neither
+  // kernel has a key padding mask, so masked calls take the decomposed path
+  // too, and both put one head per grid.y block, which the device caps at
+  // 65535; more heads stay on the decomposed path, which strides its mask
+  // kernel.
+  const bool flash_ok = Sq > 1 && unidirectional != 1 && !key_padding_mask &&
+                        N <= 65535 && !hipdnn_device_is_wave64();
+  // The BSND kernel has no id mask and takes its own head dims;
+  // hip_mha_flash_prefill takes the id mask but only the head dims it has a
+  // tile for. A BSND launch the kernel would decline (rc 1) is not prepared:
+  // on a long key range that would mean a workspace and two K/V transposes
+  // for nothing. The biased copies sit at 64-byte offsets of the workspace,
+  // so only unbiased inputs need their alignment checked; on a long key range
+  // the kernel reads the transposed K/V copies instead of the inputs.
+  auto aligned16 = [](const void *p) {
+    return (reinterpret_cast<uintptr_t>(p) & 15u) == 0;
+  };
+  const bool bsnd_ok = flash_ok && !has_ids &&
+                       hip_mha_flash_prefill_bsnd_supports(
+                           static_cast<int>(Skv), static_cast<int>(H), scale) &&
+                       aligned16(output) && (bias || aligned16(query));
+  const bool bsnd_kv_in_place_ok = bias || (aligned16(key) && aligned16(value));
+  const bool prefill_ok =
+      flash_ok && hip_mha_flash_prefill_supports_head_dim(static_cast<int>(H));
+  // Growing the workspace frees the old buffer, so the biased copies are
+  // written once the workspace has its final size for the path taken, each
+  // time from the op's inputs. A call that falls through to the decomposed
+  // path gets the inputs back and is biased there again.
+  void *const query_in = query;
+  void *const key_in = key;
+  void *const value_in = value;
+  auto bias_into = [&](char *ws_base) {
+    query = query_in;
+    key = key_in;
+    value = value_in;
+    return add_bias(ws_base);
+  };
+  if (bsnd_ok || prefill_ok) {
+    // Q, K, V and O are all BSND here. The BSND kernel reads Q and writes O in
+    // place and takes K/V either in place or transposed to BNSD.
+    //
+    // Every block of a head reads all of that head's keys, and in place those
+    // sit a whole position (N * H) apart, at one offset within each. Over a
+    // long key range those staging loads cost more than the two transposes
+    // that put a head's keys back to back; shorter key ranges keep the
+    // in-place read and skip the transposes.
+    constexpr size_t kKvContigMinBytes = size_t{8} << 20; // K, one batch item
+    const bool kv_contig = (size_t)Skv * N * H * 2 >= kKvContigMinBytes;
+    // Logs the outcome of a BSND launch and passes its rc through.
+    auto bsnd_result = [&](int bsnd_rc, const char *kv_layout) {
+      if (bsnd_rc == 0) {
+        RUNTIME_DEBUG_LOG(
+            "[multi_head_attention] flash BSND (%s K/V): B=%lld N=%lld "
+            "Sq=%lld Skv=%lld H=%lld scale=%.6f\n",
+            kv_layout, (long long)B, (long long)N, (long long)Sq,
+            (long long)Skv, (long long)H, (double)scale);
+      } else if (bsnd_rc < 0) {
+        fprintf(stderr,
+                "error: [multi_head_attention] BSND flash kernel (%s K/V) "
+                "failed (rc=%d): B=%lld N=%lld Sq=%lld Skv=%lld H=%lld\n",
+                kv_layout, bsnd_rc, (long long)B, (long long)N, (long long)Sq,
+                (long long)Skv, (long long)H);
+      }
+      return bsnd_rc;
+    };
+    if (bsnd_ok && !kv_contig && bsnd_kv_in_place_ok) {
+      if (bias) {
+        if (hipdnn_ep_state_ensure_workspace(state, sz_bias) != 0) {
+          fprintf(stderr,
+                  "error: [multi_head_attention] flash path failed to ensure "
+                  "workspace of %zu bytes\n",
+                  sz_bias);
+          return -1;
+        }
+        char *bw = static_cast<char *>(hipdnn_ep_state_get_workspace(state));
+        if (!bw) {
+          fprintf(stderr, "error: [multi_head_attention] flash workspace "
+                          "pointer is null\n");
+          return -1;
+        }
+        if (bias_into(bw) != 0)
+          return -1;
+      }
+      OP_ROCTX_MARK("hip_ep.op.multi_head_attention.attn.flash_bsnd");
+      const int bsnd_rc = bsnd_result(
+          hip_mha_flash_prefill_bsnd(
+              stream, query, key, value, output, static_cast<int>(B),
+              static_cast<int>(N), static_cast<int>(Sq), static_cast<int>(Skv),
+              static_cast<int>(H), scale),
+          "in-place");
+      if (bsnd_rc <= 0)
+        return bsnd_rc;
     }
-    char *fa = static_cast<char *>(hipdnn_ep_state_get_workspace(state));
-    if (!fa) {
-      fprintf(stderr, "error: [multi_head_attention] flash workspace "
-                      "pointer is null\n");
-      return -1;
-    }
-    if (add_bias(fa) != 0)
-      return -1;
-    void *d_Kbnsh = fa + sz_bias;
-    void *d_Vbnsh = fa + sz_bias + sz_kv;
 
-    // Transpose K/V from BSND [B,Skv,N,H] to BNSD [B,N,Skv,H] (fp16).
-    OP_ROCTX_MARK("hip_ep.op.multi_head_attention.prep.transpose");
-    if (hip_gqa_transpose_mid_dims(stream, key, d_Kbnsh, static_cast<int>(B),
-                                   static_cast<int>(Skv), static_cast<int>(N),
-                                   static_cast<int>(H), 2) != 0 ||
-        hip_gqa_transpose_mid_dims(stream, value, d_Vbnsh, static_cast<int>(B),
-                                   static_cast<int>(Skv), static_cast<int>(N),
-                                   static_cast<int>(H), 2) != 0) {
-      fprintf(stderr, "error: [multi_head_attention] flash path K/V "
-                      "transpose failed\n");
-      return -1;
-    }
+    // Without hip_mha_flash_prefill to fall back on, the transposed K/V only
+    // serve the BSND kernel on a long key range; a short one it cannot read
+    // in place goes straight to the decomposed path.
+    if (prefill_ok || (bsnd_ok && kv_contig)) {
+      const size_t sz_kv = align_up((size_t)B * N * Skv * H * 2);
+      const size_t fa_ws = sz_bias + sz_kv * 2;
+      if (hipdnn_ep_state_ensure_workspace(state, fa_ws) != 0) {
+        fprintf(stderr,
+                "error: [multi_head_attention] flash path failed to ensure "
+                "workspace of %zu bytes\n",
+                fa_ws);
+        return -1;
+      }
+      char *fa = static_cast<char *>(hipdnn_ep_state_get_workspace(state));
+      if (!fa) {
+        fprintf(stderr, "error: [multi_head_attention] flash workspace "
+                        "pointer is null\n");
+        return -1;
+      }
+      if (bias_into(fa) != 0)
+        return -1;
+      void *d_Kbnsh = fa + sz_bias;
+      void *d_Vbnsh = fa + sz_bias + sz_kv;
 
-    // Q is BSND [B,Sq,N,H] == the kernel's expected [B,sq,N,d]; O written in
-    // place (BSND). K/V cache is the just-transposed BNSD with max_seq = Skv.
-    OP_ROCTX_MARK("hip_ep.op.multi_head_attention.attn.flash_prefill");
-    int rc = hip_mha_flash_prefill(
-        stream, query, d_Kbnsh, d_Vbnsh, output, static_cast<int>(B),
-        static_cast<int>(N), static_cast<int>(Sq), static_cast<int>(Skv),
-        static_cast<int>(H), static_cast<int>(Skv), scale, row_ids, col_ids,
-        static_cast<int>(row_ids_len), static_cast<int>(col_ids_len));
-    if (rc != 0) {
-      fprintf(stderr,
-              "error: [multi_head_attention] hip_mha_flash_prefill failed "
-              "(rc=%d) for B=%lld N=%lld Sq=%lld Skv=%lld H=%lld\n",
-              rc, (long long)B, (long long)N, (long long)Sq, (long long)Skv,
-              (long long)H);
-      return -1;
+      // Transpose K/V from BSND [B,Skv,N,H] to BNSD [B,N,Skv,H] (fp16).
+      OP_ROCTX_MARK("hip_ep.op.multi_head_attention.prep.transpose");
+      if (hip_gqa_transpose_mid_dims(stream, key, d_Kbnsh, static_cast<int>(B),
+                                     static_cast<int>(Skv), static_cast<int>(N),
+                                     static_cast<int>(H), 2) != 0 ||
+          hip_gqa_transpose_mid_dims(stream, value, d_Vbnsh,
+                                     static_cast<int>(B), static_cast<int>(Skv),
+                                     static_cast<int>(N), static_cast<int>(H),
+                                     2) != 0) {
+        fprintf(stderr, "error: [multi_head_attention] flash path K/V "
+                        "transpose failed\n");
+        return -1;
+      }
+
+      if (bsnd_ok && kv_contig) {
+        OP_ROCTX_MARK("hip_ep.op.multi_head_attention.attn.flash_bsnd_kv");
+        const int bsnd_rc = bsnd_result(
+            hip_mha_flash_prefill_bsnd_kv(
+                stream, query, d_Kbnsh, d_Vbnsh, output, static_cast<int>(B),
+                static_cast<int>(N), static_cast<int>(Sq),
+                static_cast<int>(Skv), static_cast<int>(H), scale),
+            "per-head");
+        if (bsnd_rc <= 0)
+          return bsnd_rc;
+      }
+
+      if (prefill_ok) {
+        // Q is BSND [B,Sq,N,H] == the kernel's expected [B,sq,N,d]; O written
+        // in place (BSND). K/V cache is the just-transposed BNSD with
+        // max_seq = Skv.
+        OP_ROCTX_MARK("hip_ep.op.multi_head_attention.attn.flash_prefill");
+        int rc = hip_mha_flash_prefill(
+            stream, query, d_Kbnsh, d_Vbnsh, output, static_cast<int>(B),
+            static_cast<int>(N), static_cast<int>(Sq), static_cast<int>(Skv),
+            static_cast<int>(H), static_cast<int>(Skv), scale, row_ids, col_ids,
+            static_cast<int>(row_ids_len), static_cast<int>(col_ids_len));
+        if (rc != 0) {
+          fprintf(stderr,
+                  "error: [multi_head_attention] hip_mha_flash_prefill failed "
+                  "(rc=%d) for B=%lld N=%lld Sq=%lld Skv=%lld H=%lld\n",
+                  rc, (long long)B, (long long)N, (long long)Sq, (long long)Skv,
+                  (long long)H);
+          return -1;
+        }
+        RUNTIME_DEBUG_LOG(
+            "[multi_head_attention] flash success: B=%lld N=%lld Sq=%lld "
+            "Skv=%lld H=%lld scale=%.6f\n",
+            (long long)B, (long long)N, (long long)Sq, (long long)Skv,
+            (long long)H, (double)scale);
+        return 0;
+      }
     }
-    RUNTIME_DEBUG_LOG(
-        "[multi_head_attention] flash success: B=%lld N=%lld Sq=%lld "
-        "Skv=%lld H=%lld scale=%.6f\n",
-        (long long)B, (long long)N, (long long)Sq, (long long)Skv, (long long)H,
-        (double)scale);
-    return 0;
   }
+  query = query_in;
+  key = key_in;
+  value = value_in;
 
   // ---- Score-plane limits of the decomposed path ----
   // The shared softmax and causal-mask kernels take the score-plane stride
