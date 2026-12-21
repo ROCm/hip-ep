@@ -3057,10 +3057,14 @@ HIP_KERNEL_API int hip_group_norm_qdq(
  *                        r % scale_rows; 1 is the ordinary shared-gain case,
  *                        >1 is a grouped norm such as scale [G, D] applied to
  *                        input [N, G, D] with axis = -1.
- * `hip_dtype`          : I/O type for input/scale/output -- FLOAT16 or FLOAT32.
+ * `input_dtype`, `scale_dtype`, `output_dtype`: each FLOAT16 or FLOAT32. The
+ *                        math is FP32 and the result is rounded once to the
+ *                        output type, so an fp16 input can take an fp32 scale
+ *                        into an fp16 output (Casts folded into the norm).
  *
- * FLOAT16 automatically uses a packed __half2 body when norm_size is even and
- * all three pointers are 4-byte aligned; otherwise it falls back to scalar.
+ * When all three dtypes are FLOAT16 it automatically uses a packed __half2
+ * body when norm_size is even and all three pointers are 4-byte aligned;
+ * otherwise it falls back to scalar. Mixed dtypes take the scalar body.
  */
 HIP_KERNEL_API int hip_rms_norm(
     void* stream,
@@ -3071,7 +3075,9 @@ HIP_KERNEL_API int hip_rms_norm(
     int64_t norm_size,
     int64_t scale_rows,
     float epsilon,
-    int hip_dtype);
+    int input_dtype,
+    int scale_dtype,
+    int output_dtype);
 
 /* =========================================================================
  * Gated RMS Normalization (com.microsoft GatedRMSNorm)
@@ -3081,7 +3087,8 @@ HIP_KERNEL_API int hip_rms_norm(
  *
  * input / gate / output are [outer, norm_size]; scale is [norm_size].
  * `activation`: 0 = sigmoid(z), 1 = SiLU z * sigmoid(z). FP32 math, one
- * rounding to the I/O type. `hip_dtype`: FLOAT16 or FLOAT32.
+ * rounding to the output type. The input, scale, gate and output dtypes are
+ * each FLOAT16 or FLOAT32.
  */
 HIP_KERNEL_API int hip_gated_rms_norm(
     void* stream,
@@ -3093,7 +3100,10 @@ HIP_KERNEL_API int hip_gated_rms_norm(
     int64_t norm_size,
     int activation,
     float epsilon,
-    int hip_dtype);
+    int input_dtype,
+    int scale_dtype,
+    int gate_dtype,
+    int output_dtype);
 
 /* =========================================================================
  * Engram gate (com.microsoft EngramGate)
@@ -3314,11 +3324,17 @@ HIP_KERNEL_API int hip_skip_rms_norm(
     int hip_dtype);
 
 /* hip_skip_rms_norm with a dtype per tensor (bias shares skip's). Besides the
- * all-equal case, which forwards to hip_skip_rms_norm, the supported
- * combination is input FLOAT32, skip FLOAT16, gamma FLOAT16, output FLOAT16,
- * sum FLOAT32: an fp32 residual stream in an fp16 model, with the Casts on
- * skip, gamma and output folded in. Pass sum_dtype = input_dtype when
- * input_skip_bias_sum is null. Returns -1 for any other combination. */
+ * all-equal case, which forwards to hip_skip_rms_norm unless round_sum is
+ * set, the supported combinations are
+ *   - input FLOAT32, skip/gamma/output FLOAT16, sum FLOAT32: an fp32 residual
+ *     stream in an fp16 model, with the Casts on skip, gamma and output
+ *     folded in;
+ *   - input/skip/output/sum FLOAT16, gamma FLOAT32: an fp16 residual stream
+ *     normalized with an fp32 scale.
+ * Pass sum_dtype = input_dtype when input_skip_bias_sum is null. A non-zero
+ * round_sum rounds the sum to sum_dtype before the norm reads it, which is
+ * what a separate Add followed by an RMS norm computes. Returns -1 for any
+ * other combination. */
 HIP_KERNEL_API int hip_skip_rms_norm_mixed(
     void* stream,
     const void* input,
@@ -3334,7 +3350,8 @@ HIP_KERNEL_API int hip_skip_rms_norm_mixed(
     int skip_dtype,
     int gamma_dtype,
     int output_dtype,
-    int sum_dtype);
+    int sum_dtype,
+    int round_sum);
 
 /* Most rows a producer quantizes for hip.matmul_nbits_group: a decode row or
  * the rows of a speculative verify call. */
