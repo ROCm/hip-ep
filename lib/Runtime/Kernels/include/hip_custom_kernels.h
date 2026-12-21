@@ -5586,6 +5586,22 @@ HIP_KERNEL_API int hip_kv_pareto_k8v8_gqa(void* stream, const void* query,
  * success.
  * =================================================================== */
 
+/* The F32 pre-mix and post-mix-norm (llama.cpp's ggml path) that also write
+ * `output` / `normed` as Q8_1 blocks into `quantized`, as hip_quantize_q8_1
+ * writes them with K a multiple of 32 dividing the row (hidden % 32 == 0):
+ * `sum_integer` holds one row's integer sums (hip/kquant_abi.h). */
+HIP_KERNEL_API int hip_hyper_connection_pre_mix_q8_1(
+    void *stream, const float *streams, const float *pre_mix, float *output,
+    void *quantized, int64_t rows, int64_t branches, int64_t hidden,
+    int feature_gate, int gate_sigmoid, float reduction_scale,
+    int sum_integer);
+HIP_KERNEL_API int hip_hyper_connection_post_mix_norm_q8_1(
+    void *stream, const float *streams, const float *block_output,
+    const float *gate, const float *stream_mix, const float *scale,
+    float *residual, float *normed, void *quantized, int64_t rows,
+    int64_t branches, int64_t hidden, int feature_gate, int gate_activation,
+    float epsilon, int sum_integer);
+
 HIP_KERNEL_API int hip_quantize_q8_1(void *stream, const float *activation,
                                      void *quantized_activation, int64_t M,
                                      int64_t K, int64_t batch_count);
@@ -5602,6 +5618,12 @@ HIP_KERNEL_API int hip_skip_rms_norm_q8_1(void *stream, const float *lhs,
  * each below row_count) of `table`, width values each in format_id's blocks,
  * decoded to F32 [index_count, width]. An index out of range writes NaNs and
  * sets *error_flag (device memory) to -1. */
+/* Reads `bytes` of `data` (its whole 16-byte words) on `workgroups`
+ * workgroups and drops them: they are then in the last-level cache for
+ * whatever reads them next. */
+HIP_KERNEL_API int hip_prefetch_bytes(void *stream, const void *data,
+                                      size_t bytes, int workgroups);
+
 HIP_KERNEL_API int hip_kquant_get_rows(void *stream, const void *table,
                                        const int32_t *indices, float *output,
                                        int64_t index_count, int64_t row_count,
@@ -5619,6 +5641,37 @@ HIP_KERNEL_API int hip_strided_gather(void *stream, void *dst, const void *src,
 
 /* Two to eight rows run llama.cpp's MMVQ over several columns, whose
  * Q4_K/Q5_K minimums take the quants' integer sums as llama.cpp's do. */
+/* A few F32 rows [rows, K] by a dense matrix [N, K] (K contiguous) of f32,
+ * f16 or bf16 weights (format), into output [rows, N], accumulated in F32:
+ * llama.cpp's ggml path's decode step by a weight kept dense.
+ * hip_ggml_gemv_supported says whether the call fits (at most 4 rows, rows
+ * of whole 16-byte chunks, 16-byte aligned input and weight). */
+#define HIP_GGML_GEMV_F32 0
+#define HIP_GGML_GEMV_F16 1
+#define HIP_GGML_GEMV_BF16 2
+HIP_KERNEL_API int hip_ggml_gemv_supported(const void *input,
+                                           const void *weight, int64_t rows,
+                                           int64_t N, int64_t K, int format);
+HIP_KERNEL_API int hip_ggml_gemv(void *stream, const float *input,
+                                 const void *weight, float *output,
+                                 int64_t rows, int64_t N, int64_t K,
+                                 int format);
+
+/* Any number of F32 rows [rows, K] by a narrow dense matrix [N, K] (N at
+ * most 8; K contiguous, format as hip_ggml_gemv's) into output [rows, N],
+ * accumulated in F32: a prompt's product by a weight kept dense of a few
+ * outputs (a shared expert's gate, a hyper-connection's mixing weights).
+ * hip_ggml_narrow_matmul_supported says whether the call fits (rows of whole
+ * 16-byte chunks, 16-byte aligned input and weight). */
+HIP_KERNEL_API int hip_ggml_narrow_matmul_supported(const void *input,
+                                                    const void *weight,
+                                                    int64_t rows, int64_t N,
+                                                    int64_t K, int format);
+HIP_KERNEL_API int hip_ggml_narrow_matmul(void *stream, const float *input,
+                                          const void *weight, float *output,
+                                          int64_t rows, int64_t N, int64_t K,
+                                          int format);
+
 HIP_KERNEL_API int hip_kquant_matmul_q8_1(void *stream,
                                           const void *quantized_activation,
                                           const void *packed_weights,
@@ -5820,7 +5873,10 @@ HIP_KERNEL_API int hip_ssm_scan_strided_f32(
 
 /* Attention of F32 `query` [B, T, H, D] over a token-major F16 cache
  * [B, capacity, G, D] under an additive F16 `mask` [1|B, T, capacity], into
- * F32 `output` [B, T, H, Dv], on llama.cpp's tile kernel. The values are the
+ * F32 `output` [B, T, H, Dv], on the kernel its autotune table resolves for
+ * the shape (autotune/token_major_gqa: the matrix-core kernel on gfx11, or
+ * llama.cpp's tile kernel; HIPDNN_TOKEN_MAJOR_GQA_LUT_LOG=1 logs each
+ * shape's choice once). The values are the
  * first Dv (`value_dim`) columns of `value_cache` [B, capacity, G,
  * `value_width`]: D itself, or a latent attention's narrower values read from
  * its keys' cache. `written_rows`, when
@@ -5839,21 +5895,20 @@ HIP_KERNEL_API int hip_token_major_gqa(
     int64_t value_width, int64_t mask_batch_count, float scale,
     const float *sinks, void *scratch, size_t scratch_size);
 
-/* Head dimensions hip_token_major_gqa has a tile kernel for. */
-static inline int hip_token_major_gqa_head_dimension_valid(int64_t head_dim) {
-  return head_dim == 40 || head_dim == 64 || head_dim == 72 || head_dim == 80 ||
-         head_dim == 96 || head_dim == 112 || head_dim == 128 ||
-         head_dim == 256 || head_dim == 512;
-}
-
-/* Key and value widths it has one for: alike, or 320 and 256 (32 query heads
- * a key head). */
-static inline int hip_token_major_gqa_dimensions_valid(int64_t head_dim,
-                                                       int64_t value_dim) {
-  return value_dim == head_dim
-             ? hip_token_major_gqa_head_dimension_valid(head_dim)
-             : head_dim == 320 && value_dim == 256;
-}
+/* hip_token_major_gqa on the kernel a caller names rather than the one its
+ * autotune table resolves (autotune/token_major_gqa): llama.cpp's tile
+ * kernel, or the matrix-core one. For the table's sweep and for tests; -1 when
+ * the call cannot run there. */
+#define HIP_TOKEN_MAJOR_GQA_KERNEL_TILE 0
+#define HIP_TOKEN_MAJOR_GQA_KERNEL_WMMA 1
+HIP_KERNEL_API int hip_token_major_gqa_configured(
+    void *stream, const float *query, const void *key_cache,
+    const void *value_cache, const void *mask, float *output,
+    int64_t batch_count, int64_t query_tokens, int64_t query_heads,
+    int64_t kv_heads, int64_t cache_capacity, const int64_t *written_rows,
+    int64_t written_row_count, int64_t head_dim, int64_t value_dim,
+    int64_t value_width, int64_t mask_batch_count, float scale,
+    const float *sinks, void *scratch, size_t scratch_size, int kernel);
 
 /* 0 when hip_token_major_gqa takes no call of this shape. */
 HIP_KERNEL_API size_t hip_token_major_gqa_scratch_size(

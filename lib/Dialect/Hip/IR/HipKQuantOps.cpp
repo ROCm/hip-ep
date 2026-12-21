@@ -12,6 +12,8 @@
 #include "hip/Dialect/Hip/IR/HipKQuant.h"
 #include "hip/moe_route_abi.h"
 
+#include "mlir/IR/TypeUtilities.h"
+
 #include "llvm/ADT/STLExtras.h"
 #include "llvm/ADT/Sequence.h"
 #include "llvm/Support/MathExtras.h"
@@ -276,6 +278,7 @@ DEFINE_DPS_METHODS(MoeRouteOp, getOutputsMutable)
 DEFINE_DPS_METHODS(TokenMajorGqaOp, getOutputMutable)
 DEFINE_DPS_METHODS(SsmScanOp, getOutputsMutable)
 DEFINE_DPS_METHODS(KQuantGetRowsOp, getOutputMutable)
+DEFINE_DPS_METHODS(GgmlDenseMatmulOp, getOutputsMutable)
 DEFINE_DPS_METHODS(StridedGatherOp, getOutputMutable)
 
 #undef DEFINE_DPS_METHODS
@@ -496,10 +499,20 @@ LogicalResult TokenMajorGqaOp::verify() {
   if (ShapedType::isDynamic(valueShape[3]) ||
       ShapedType::isDynamic(valueDimension) || valueShape[3] < valueDimension)
     return emitOpError("requires the output's D to be at most value_cache's");
-  if (!isTokenMajorGqaDimensions(queryShape[3], valueDimension))
-    return emitOpError("requires D to be 40, 64, 72, 80, 96, 112, 128, 256 or "
-                       "512 and the output's alike, or D 320 and the output's "
-                       "256");
+  if (!isTokenMajorGqaDimensions(queryShape[3], valueDimension)) {
+    InFlightDiagnostic diagnostic = emitOpError(
+        "requires D and the output's D to be a pair the kernel has, one of");
+#define HIP_TOKEN_MAJOR_GQA_WIDTHS_PRINT(KEY, VALUE, GROUP)                    \
+  diagnostic << " " #KEY "/" #VALUE;
+    HIP_TOKEN_MAJOR_GQA_WIDTHS(HIP_TOKEN_MAJOR_GQA_WIDTHS_PRINT)
+#undef HIP_TOKEN_MAJOR_GQA_WIDTHS_PRINT
+    return diagnostic;
+  }
+  if (!ShapedType::isDynamic(cacheCapacity) &&
+      !isTokenMajorGqaCapacity(queryShape[3], cacheCapacity))
+    return emitOpError("requires a cache of whole ")
+           << HIP_TOKEN_MAJOR_GQA_KEY_TILE << "-row tiles for " << queryShape[3]
+           << "-wide keys";
   if (queryShape[2] % keyShape[2] != 0)
     return emitOpError("requires query H to be a multiple of the caches' G");
   if (ShapedType::isDynamic(maskShape[0]) ||
@@ -741,6 +754,53 @@ LogicalResult GatedDeltaNetGgmlCacheOp::verify() {
     if (getFirstElement() + (getSnapshots() - 1) * getSlotStride() + state >
         cacheType.getNumElements())
       return emitOpError("requires every slot in the cache");
+  }
+  return success();
+}
+
+void PrefetchOp::getEffects(
+    SmallVectorImpl<SideEffects::EffectInstance<MemoryEffects::Effect>>
+        &effects) {
+  effects.emplace_back(MemoryEffects::Read::get(), &getSourceMutable(),
+                       SideEffects::DefaultResource::get());
+  // The side stream's work: not to be dropped or moved as a pure read.
+  effects.emplace_back(MemoryEffects::Write::get(),
+                       SideEffects::DefaultResource::get());
+}
+
+LogicalResult GgmlDenseMatmulOp::verify() {
+  if (failed(verifyDpsMode(*this)))
+    return failure();
+  for (Value output : getOutputs())
+    if (!hasIdentityMemRefLayout(output))
+      return emitOpError("requires identity-layout output memrefs");
+  auto inputType = cast<ShapedType>(getInput().getType());
+  auto weightType = cast<ShapedType>(getWeight().getType());
+  Type weightElement = weightType.getElementType();
+  if (!weightElement.isF32() && !weightElement.isF16() &&
+      !weightElement.isBF16())
+    return emitOpError("requires an f32, f16 or bf16 weight");
+  if (weightType.getRank() != 4 || !weightType.hasStaticShape() ||
+      weightType.getDimSize(0) != 1 || weightType.getDimSize(1) != 1)
+    return emitOpError("requires one static weight matrix [1, 1, N, K]");
+  const int64_t n = weightType.getDimSize(2);
+  const int64_t k = weightType.getDimSize(3);
+  if (getOutputs().size() != (weightElement.isF32() ? 1u : 2u))
+    return emitOpError("requires the output, and the widened weight exactly "
+                       "when the weight is not f32");
+  auto outputType = cast<ShapedType>(getOutputs()[0].getType());
+  if (!inputType.getElementType().isF32() ||
+      !outputType.getElementType().isF32() || inputType.getRank() < 1 ||
+      inputType.getRank() != outputType.getRank() ||
+      inputType.getShape().back() != k || outputType.getShape().back() != n ||
+      failed(mlir::verifyCompatibleShape(inputType.getShape().drop_back(),
+                                         outputType.getShape().drop_back())))
+    return emitOpError("requires f32 input rows of K and output rows of N");
+  if (getOutputs().size() == 2) {
+    auto widenedType = cast<ShapedType>(getOutputs()[1].getType());
+    if (!widenedType.getElementType().isF32() ||
+        widenedType.getShape() != weightType.getShape())
+      return emitOpError("requires an f32 widened weight shaped as the weight");
   }
   return success();
 }

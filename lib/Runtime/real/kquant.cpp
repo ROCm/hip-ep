@@ -18,6 +18,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <cstdio>
+#include <cstdlib>
 #include <initializer_list>
 #include <limits>
 
@@ -792,6 +793,129 @@ int wrap_kquant_mul_mat_id_weighted_sum_q8_1(
         stream, quantized_activations, packed_weights, expert_ids,
         route_weights, static_cast<const float *>(bias), output, token_count,
         selected_experts, expert_count, N, K, format, flag);
+  }());
+}
+
+int wrap_hyper_connection_pre_mix_q8_1(
+    RuntimeState *state, const float *streams, const float *pre_mix,
+    float *output, void *quantized, int64_t stream_num_elements,
+    int64_t branches, int64_t hidden, int64_t feature_gate,
+    int64_t gate_sigmoid, float reduction_scale) {
+  return flagFailure(state, [&]() -> int {
+    const int64_t span = branches * hidden;
+    if (!state || !streams || !pre_mix || !output || !quantized ||
+        branches <= 0 || hidden <= 0 || stream_num_elements < 0 ||
+        stream_num_elements % span != 0 || hidden % HIP_Q8_1_BLOCK_ELEMENTS ||
+        !hipdnn_ep::kquant::hasQ8Alignment(quantized)) {
+      std::fprintf(stderr, "error: wrap_hyper_connection_pre_mix_q8_1: invalid "
+                           "arguments\n");
+      return -1;
+    }
+    void *stream = hipdnn_ep_state_get_stream(state);
+    if (!stream)
+      return -1;
+    const int64_t rows = stream_num_elements / span;
+    return hip_hyper_connection_pre_mix_q8_1(
+        stream, streams, pre_mix, output, quantized, rows, branches, hidden,
+        static_cast<int>(feature_gate), static_cast<int>(gate_sigmoid),
+        reduction_scale, rows == 1);
+  }());
+}
+
+int wrap_hyper_connection_post_mix_norm_q8_1(
+    RuntimeState *state, const float *streams, const float *block_output,
+    const float *gate, const float *stream_mix, const float *norm_scale,
+    float *residual, float *normed, void *quantized,
+    int64_t stream_num_elements, int64_t branches, int64_t hidden,
+    int64_t feature_gate, int64_t gate_activation, float epsilon) {
+  return flagFailure(state, [&]() -> int {
+    const int64_t span = branches * hidden;
+    if (!state || !streams || !block_output || !gate || !norm_scale ||
+        !residual || !normed || !quantized || branches <= 0 || hidden <= 0 ||
+        stream_num_elements < 0 || stream_num_elements % span != 0 ||
+        hidden % HIP_Q8_1_BLOCK_ELEMENTS ||
+        !hipdnn_ep::kquant::hasQ8Alignment(quantized)) {
+      std::fprintf(stderr,
+                   "error: wrap_hyper_connection_post_mix_norm_q8_1: invalid "
+                   "arguments\n");
+      return -1;
+    }
+    void *stream = hipdnn_ep_state_get_stream(state);
+    if (!stream)
+      return -1;
+    const int64_t rows = stream_num_elements / span;
+    return hip_hyper_connection_post_mix_norm_q8_1(
+        stream, streams, block_output, gate, stream_mix, norm_scale, residual,
+        normed, quantized, rows, branches, hidden,
+        static_cast<int>(feature_gate), static_cast<int>(gate_activation),
+        epsilon, rows == 1);
+  }());
+}
+
+int wrap_prefetch(RuntimeState *state, const void *data, int64_t bytes,
+                  int64_t limit, int64_t competing_bytes, int64_t rows) {
+  // HIPDNN_EP_PREFETCH_SCALE scales every budget (0: no prefetches).
+  static const double scale = [] {
+    const char *value = std::getenv("HIPDNN_EP_PREFETCH_SCALE");
+    return value ? std::atof(value) : 1.0;
+  }();
+  // Attention streaming more than the last-level cache holds would evict
+  // what this reads before the projection reads it.
+  constexpr int64_t kMaxCompetingBytes = int64_t{16} << 20;
+  // A prompt's work in between keeps the device busy.
+  constexpr int64_t kMaxRows = 4;
+  if (!state || !data || scale <= 0.0 || bytes <= 0 ||
+      competing_bytes > kMaxCompetingBytes || rows > kMaxRows)
+    return 0;
+  const int64_t scaled = std::min<int64_t>(
+      limit, static_cast<int64_t>(static_cast<double>(bytes) * scale));
+  // A prefetch only speeds what follows: its failure is not the run's.
+  (void)hipdnn_ep_state_prefetch(state, data, static_cast<size_t>(scaled));
+  return 0;
+}
+
+int wrap_ggml_dense_matmul(RuntimeState *state, const float *input,
+                           const void *weight, float *output, float *widened,
+                           int64_t rows, int64_t N, int64_t K,
+                           int64_t weight_type, int32_t op_state_slot) {
+  return flagFailure(state, [&]() -> int {
+    const bool f32 = weight_type == HIPDNN_EP_DATATYPE_FLOAT;
+    if (!state || !input || !weight || !output || (!f32 && !widened) ||
+        rows < 0 || N <= 0 || K <= 0 ||
+        (!f32 && weight_type != HIPDNN_EP_DATATYPE_HALF &&
+         weight_type != HIPDNN_EP_DATATYPE_BFLOAT16)) {
+      std::fprintf(stderr,
+                   "error: wrap_ggml_dense_matmul: invalid arguments\n");
+      return -1;
+    }
+    if (rows == 0)
+      return 0;
+    void *stream = hipdnn_ep_state_get_stream(state);
+    if (!stream)
+      return -1;
+    // A few rows (decode) read the weight once, as it is.
+    const int format = f32 ? HIP_GGML_GEMV_F32
+                       : weight_type == HIPDNN_EP_DATATYPE_HALF
+                           ? HIP_GGML_GEMV_F16
+                           : HIP_GGML_GEMV_BF16;
+    if (hip_ggml_gemv_supported(input, weight, rows, N, K, format))
+      return hip_ggml_gemv(stream, input, weight, output, rows, N, K, format);
+    // More rows by a weight of a few outputs: the rows read in order, the
+    // weight as it is.
+    if (hip_ggml_narrow_matmul_supported(input, weight, rows, N, K, format))
+      return hip_ggml_narrow_matmul(stream, input, weight, output, rows, N, K,
+                                    format);
+    const void *matrix = weight;
+    if (!f32) {
+      if (wrap_cast(state, const_cast<void *>(weight), widened, N * K,
+                    weight_type, HIPDNN_EP_DATATYPE_FLOAT) != 0)
+        return -1;
+      matrix = widened;
+    }
+    return wrap_hipblasLtMatmul(state, op_state_slot, input, matrix, output,
+                                rows, N, K, /*batch_count=*/1,
+                                /*elem_size=*/4, /*b_batch_stride=*/0,
+                                /*transA=*/0, /*transB=*/1);
   }());
 }
 

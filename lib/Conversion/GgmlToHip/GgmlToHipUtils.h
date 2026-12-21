@@ -678,6 +678,10 @@ void populateGgmlComputeConversionPatterns(RewritePatternSet &patterns);
 void populateGgmlMatmulConversionPatterns(
     RewritePatternSet &patterns, const llvm::StringSet<> &packedEncodings);
 void populateGgmlSparseAttentionConversionPatterns(RewritePatternSet &patterns);
+/// A hyper-connection's post mix and the next mix's normalization in one
+/// (hip.hyper_connection_post_mix_norm).
+void populateHipHyperConnectionQ8Patterns(RewritePatternSet &patterns);
+void populateGgmlHyperConnectionFusionPatterns(RewritePatternSet &patterns);
 void populateGgmlHyperConnectionConversionPatterns(RewritePatternSet &patterns);
 void populateGgmlRecurrentConversionPatterns(RewritePatternSet &patterns);
 

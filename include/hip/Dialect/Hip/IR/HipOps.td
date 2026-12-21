@@ -2251,7 +2251,9 @@ def Hip_HyperConnectionPreMixOp :
 
     Optional quantized copy of `output` (0 or 2 buffers in `quant_outputs`),
     attached by fusion when the output feeds hip.matmul_nbits_group, with the
-    layout and contract of hip.skip_rms_norm's quant_outputs.
+    layout and contract of hip.skip_rms_norm's quant_outputs. One buffer
+    instead holds the F32 output as Q8_1 blocks (hip.quantize_q8_1's, rows of
+    `hidden` values), attached when it feeds a packed projection.
 
     Example:
     ```mlir
@@ -2493,7 +2495,9 @@ def Hip_HyperConnectionPostMixNormOp : Hip_DpsOp_AutoReify<
 
     Optional quantized copy of `normed` over its flattened (branches * hidden)
     row (0 or 2 buffers in `quant_outputs`), with the layout and contract of
-    hip.skip_rms_norm's quant_outputs.
+    hip.skip_rms_norm's quant_outputs. One buffer instead holds the F32
+    `normed` as Q8_1 blocks (hip.quantize_q8_1's, rows of branches * hidden
+    values).
   }];
 
   let arguments = (ins
@@ -8570,6 +8574,90 @@ def Hip_QSigmoidOp : Hip_DpsOp_AutoReifyInfer<"qsigmoid"> {
 // or, when the activation is a single row, the exact signed `sum(quants)`
 // integer bits (hip/kquant_abi.h). Only Q4_K and Q5_K read the sum.
 //===----------------------------------------------------------------------===//
+
+def Hip_PrefetchOp : Hip_Op<"prefetch",
+    [DeclareOpInterfaceMethods<MemoryEffectsOpInterface>,
+     AttrSizedOperandSegments]> {
+  let summary = "A buffer's bytes read into the last-level cache, aside";
+  let description = [{
+    Reads `bytes` bytes of `source` from byte `offset` (at most to its end)
+    on a side stream, after the work before it and with nothing waiting on
+    it: a projection's weights brought into the last-level cache while the
+    work before the projection leaves the memory idle. `competing_bytes`,
+    when given, is what that work streams itself (an attention's cache):
+    more than the cache holds and the prefetch is dropped, as the stream
+    would evict it. `rows`, when given, is the projection's activation rows:
+    more than a decode step's few and the prefetch is dropped (a prompt's
+    work in between is not latency-bound). A ggml graph's decode step's
+    (`hip-ggml-weight-prefetch`);
+    memref form only. Its effects keep it in place: it reads `source` and
+    writes nothing a result shows.
+
+    Example:
+    ```mlir
+    hip.prefetch(%ctx) %w : memref<9437184xui8, 1>
+        competing(%kv) {bytes = 4194304 : i64}
+    ```
+  }];
+  let arguments = (ins
+    Hip_ContextType:$ctx,
+    AnyMemRef:$source,
+    Optional<I64>:$competing_bytes,
+    Optional<I64>:$rows,
+    I64Attr:$bytes,
+    DefaultValuedAttr<I64Attr, "0">:$offset
+  );
+  let assemblyFormat = [{
+    `(` $ctx `)` $source `:` type($source)
+    (`competing` `(` $competing_bytes^ `)`)? (`rows` `(` $rows^ `)`)?
+    attr-dict
+  }];
+}
+
+def Hip_GgmlDenseMatmulOp : Hip_DpsOp_AutoReify<"ggml_dense_matmul",
+                                                [OpStateOpInterface]> {
+  let summary = "GGML's MUL_MAT by one dense f32, f16 or bf16 matrix";
+  let description = [{
+    F32 `input` rows (`[..., K]`, every leading index a row) by `weight`
+    `[1, 1, N, K]` (f32, f16 or bf16, K contiguous): `outputs[0]` `[..., N]`
+    F32, row r's element n the sum over k of `input[r, k] * weight[n, k]`,
+    accumulated in F32. A call of a few rows (a decode step's) reads the
+    weight as it is; more rows widen it to F32 into `outputs[1]`, scratch the
+    shape of `weight` (present exactly when the weight is not F32), and take
+    hipBLASLt. GGML's product by a weight kept in f32, f16 or bf16 (a router,
+    a shared expert's gate, an indexer's projections).
+
+    ```mlir
+    hip.ggml_dense_matmul(%ctx)
+        ins(%x, %w : tensor<1x1x?x2560xf32>, tensor<1x1x512x2560xbf16>)
+        outs(%y, %widened : tensor<1x1x?x512xf32>, tensor<1x1x512x2560xf32>)
+    ```
+  }];
+  let arguments = (ins
+    Hip_ContextType:$ctx,
+    Hip_TensorOrMemRef:$input,
+    Hip_TensorOrMemRef:$weight,
+    Variadic<Hip_TensorOrMemRef>:$outputs
+  );
+  let assemblyFormat = [{
+    `(` $ctx `)` `ins` `(` $input `,` $weight `:` type($input) `,`
+    type($weight) `)`
+    `outs` `(` $outputs `:` type($outputs) `)`
+    attr-dict (`:` type($result_tensors)^)?
+  }];
+  // OpStateOpInterface: hip.matmul's per-session state, for the hipBLASLt
+  // calls of many rows.
+  let extraClassDeclaration = [{
+    ::mlir::Value generateOpStateInit(::mlir::OpBuilder &builder,
+                                      ::mlir::Location loc,
+                                      ::mlir::Value statePtr, int32_t slot) {
+      return ::mlir::hip::emitOpStateConstruct(
+          builder, loc, statePtr, slot, "hipdnn_ep_op_state_construct_matmul",
+          {});
+    }
+  }];
+  let hasVerifier = 1;
+}
 
 def Hip_QuantizeQ8_1Op : Hip_DpsOp_AutoReifyInfer<"quantize_q8_1"> {
   let summary = "Quantize an F32 activation into Q8_1 blocks";

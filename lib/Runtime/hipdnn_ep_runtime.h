@@ -412,6 +412,12 @@ int hipdnn_ep_state_ensure_qlpnormalization_scratch(RuntimeState *state,
 // Per-session scratch for wrap_qsigmoid: one f32 workspace plus device
 // scalars for the Q/DQ kernels. Same grow-on-demand, never-shrink policy
 // as conv_scratch; lazily allocated on first call, freed in cleanup.
+// Reads `bytes` of `data` on a side stream after the work the state's stream
+// has so far, nothing waiting on it: weights a later projection reads land in
+// the last-level cache while the work in between leaves the memory idle.
+int hipdnn_ep_state_prefetch(RuntimeState *state, const void *data,
+                             size_t bytes);
+
 void *hipdnn_ep_state_get_qsigmoid_scratch(RuntimeState *state);
 int hipdnn_ep_state_ensure_qsigmoid_scratch(RuntimeState *state,
                                             size_t needed_size);
@@ -2012,6 +2018,22 @@ int wrap_hyper_connection_post_mix_norm(
     int64_t feature_gate, int64_t gate_activation, int64_t element_size_bytes,
     float epsilon, void *a_quant, void *a_scale);
 
+// hip.hyper_connection_pre_mix and hip.hyper_connection_post_mix_norm (F32)
+// with a Q8_1 copy of `output` / `normed` in `quantized`, quantized per row
+// of `hidden` / `branches * hidden` values (hip_custom_kernels.h,
+// hip_hyper_connection_pre_mix_q8_1, hip_hyper_connection_post_mix_norm_q8_1).
+int wrap_hyper_connection_pre_mix_q8_1(
+    RuntimeState *state, const float *streams, const float *pre_mix,
+    float *output, void *quantized, int64_t stream_num_elements,
+    int64_t branches, int64_t hidden, int64_t feature_gate,
+    int64_t gate_sigmoid, float reduction_scale);
+int wrap_hyper_connection_post_mix_norm_q8_1(
+    RuntimeState *state, const float *streams, const float *block_output,
+    const float *gate, const float *stream_mix, const float *norm_scale,
+    float *residual, float *normed, void *quantized,
+    int64_t stream_num_elements, int64_t branches, int64_t hidden,
+    int64_t feature_gate, int64_t gate_activation, float epsilon);
+
 // SkipSimplifiedLayerNormalization operation wrapper (Full MS spec)
 // Computes: input_skip_bias_sum = input + skip [+ bias]
 //           output = RMSNorm(input_skip_bias_sum) * gamma
@@ -2541,6 +2563,23 @@ int wrap_gated_delta_net_ggml_cache(
 // A strided read made dense (hip_custom_kernels.h, hip_strided_gather):
 // output [n0, n1, n2, n3], element i of it source element
 // offset + sum(i_d * s_d).
+// hip.prefetch: `bytes` of `data` (at most `limit`) read on a side stream
+// into the last-level cache (hipdnn_ep_state_prefetch), unless the work it
+// overlaps streams `competing_bytes` more than the cache holds or the
+// projection's activation has more than a decode step's few `rows`.
+int wrap_prefetch(RuntimeState *state, const void *data, int64_t bytes,
+                  int64_t limit, int64_t competing_bytes, int64_t rows);
+
+// hip.ggml_dense_matmul: `rows` F32 rows of K by `weight` [N, K] (data type
+// `weight_type`: HIPDNN_EP_DATATYPE_FLOAT, _HALF or _BFLOAT16) into output
+// [rows, N]; a few
+// rows, or a weight of few outputs, read the weight as it is, more widen it
+// into `widened` (null for an f32 weight) for hipBLASLt.
+int wrap_ggml_dense_matmul(RuntimeState *state, const float *input,
+                           const void *weight, float *output, float *widened,
+                           int64_t rows, int64_t N, int64_t K,
+                           int64_t weight_type, int32_t op_state_slot);
+
 int wrap_strided_gather(RuntimeState *state, const void *source, void *output,
                         int64_t element_bytes, int64_t n0, int64_t n1,
                         int64_t n2, int64_t n3, int64_t offset, int64_t s0,

@@ -6,6 +6,7 @@
 // Runtime wrapper of hip.token_major_gqa.
 
 #include "../hipdnn_ep_runtime.h"
+#include "hip/token_major_gqa_abi.h"
 #include "hip_custom_kernels.h"
 
 #include <cmath>
@@ -40,7 +41,7 @@ int wrap_token_major_gqa(RuntimeState *state, const float *query,
     }
     if (batchCount <= 0 || queryTokens <= 0 || queryHeads <= 0 ||
         kvHeads <= 0 || cacheCapacity <= 0 ||
-        !hip_token_major_gqa_dimensions_valid(headDimension, valueDimension) ||
+        !hip_token_major_gqa_widths_valid(headDimension, valueDimension) ||
         valueWidth < valueDimension || queryHeads % kvHeads != 0 ||
         (maskBatchCount != 1 && maskBatchCount != batchCount) ||
         !std::isfinite(scale) || scale <= 0.0f) {
