@@ -40,6 +40,9 @@ config.hip_rocmlir = @HIPDNN_ROCMLIR_LIT_FEATURE@
 # Whether the native PyTorch frontend was built (HIPDNN_EP_BUILD_PYTORCH);
 # lit.cfg.py turns this into the `hip_pytorch` feature.
 config.hip_pytorch = @HIPDNN_PYTORCH_LIT_FEATURE@
+# Whether the Loom compiler backend was built (HIP_EP_ENABLE_LOOM).
+config.hip_loom = @HIP_EP_LOOM_LIT_FEATURE@
+config.hip_loom_processor = "@HIP_EP_LOOM_LIT_PROCESSOR@"
 
 if "@HIP_EP_RING_ENABLED@" == "1":
     config.available_features.add("ring-gqa")

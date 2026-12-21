@@ -11,7 +11,9 @@ only it reads on the query, key and value as a prologue, and takes the views
 and pointwise ops on its result as an epilogue. A projection MatMul before or
 after the operation is an anchor of its own, and the two kernels share the
 ops between them by the rule of any two anchors: a view goes to the kernel
-that reads it, a pointwise op to the kernel that produces its input.
+that reads it, a pointwise op to the kernel that produces its input. The Q, K
+and V projections of one activation are one merged projection kernel, whose
+result the attention kernel reads through three slices.
 
 Each graph of ``GRAPHS`` asserts, from the fusion report, which HIP ops the
 attention kernel holds and that none of them is left on the host, and
@@ -180,7 +182,9 @@ class Graph:
     in_attention_kernel: dict[str, int] = field(default_factory=dict)
     # How many kernels a projection (a matmul or a gemm) anchors.
     projection_kernels: int = 0
-    # The HIP runtime kernel does not run the operation of this graph.
+    # The HIP runtime kernel does not run the operation of this graph, which
+    # matters only on the default path: the rocMLIR path takes every
+    # operation the kernel supports.
     runtime_gap: str | None = None
     # The float types the graph exists in.
     dtypes: tuple[np.dtype, ...] = (F16, F32)
@@ -318,6 +322,17 @@ def _projection_block(g: Builder):
     g.output(g.node("Add", [_projection(g, result), hidden]), [B, S, D])
 
 
+def _scaled_projection_block(g: Builder):
+    """The projection block with a scalar scale on Q and a scalar divisor on
+    K, each applied by that projection alone (the attention scale of an
+    exporter, say)."""
+    hidden = g.floats([B, S, D])
+    query = g.node("Mul", [_projection(g, hidden), g.scalar(0.35, g.compute)])
+    key = g.node("Div", [_projection(g, hidden), g.scalar(3.0, g.compute)])
+    result = g.attention(query, key, _projection(g, hidden))
+    g.output(g.node("Add", [_projection(g, result), hidden]), [B, S, D])
+
+
 def _sequence_first_block(g: Builder):
     """The same block on [S, B, D] activations: a transpose between each
     projection and the operation."""
@@ -372,20 +387,35 @@ GRAPHS = {
         tolerance=dict(atol=1.0, rtol=0.0, cos_threshold=0.999),
     ),
     "view_on_lengths": Graph(_view_on_lengths, runtime_gap="key_padding_mask"),
-    # The neighbouring projections are anchors of their own, and each takes
-    # the Add after it. The attention kernel holds the operation alone.
+    # The Q, K and V projections of one activation merge into one projection
+    # kernel, and the attention kernel reads its three operands as slices of
+    # that kernel's result. The output projection takes the Adds after it.
     "encoder_block": Graph(
         _encoder_block,
-        projection_kernels=4,
+        in_attention_kernel={"tensor.extract_slice": 3},
+        projection_kernels=2,
         runtime_gap="projection bias and key_padding_mask",
     ),
-    "projection_block": Graph(_projection_block, projection_kernels=4),
-    # The attention kernel reads the three transposes before it; the output
-    # projection reads the transpose after it.
+    # Each projection has its bias (a gemm); the merged one has all three.
+    "projection_block": Graph(
+        _projection_block,
+        in_attention_kernel={"tensor.extract_slice": 3},
+        projection_kernels=2,
+    ),
+    # The scale of Q and the divisor of K are folded into their columns of
+    # the merged projection weights and biases: the attention kernel reads
+    # plain slices and recomputes no pointwise op on a reload.
+    "scaled_projection_block": Graph(
+        _scaled_projection_block,
+        in_attention_kernel={"tensor.extract_slice": 3},
+        projection_kernels=2,
+    ),
+    # The attention kernel reads the three slices and the three transposes
+    # before it; the output projection reads the transpose after it.
     "sequence_first_block": Graph(
         _sequence_first_block,
-        in_attention_kernel={"hip.transpose": 3},
-        projection_kernels=4,
+        in_attention_kernel={"hip.transpose": 3, "tensor.extract_slice": 3},
+        projection_kernels=2,
     ),
 }
 
@@ -400,6 +430,7 @@ _NEVER_ON_HOST = [
     "hip.add",
     "hip.sigmoid",
     "hip.mul",
+    "hip.div",
     "hip.cast",
     "tensor.extract_slice",
     "hip.dequantize_linear",
@@ -454,12 +485,11 @@ _CASES = [
 
 
 @pytest.mark.parametrize("graph,dtype", _CASES)
-def test_attention_kernel_neighbours(
-    model_runner, rocmlir_fusion, monkeypatch, graph, dtype
-):
+def test_attention_kernel_neighbours(model_runner, rocmlir_fusion, graph, dtype):
     """The attention kernel holds the ops the graph names, and the result
     matches ONNX Runtime CPU."""
-    monkeypatch.delenv("HIPDNN_EP_ROCMLIR_NO_ATTENTION", raising=False)
+    # Every operation the kernel supports is taken, on any shape.
+    rocmlir_fusion.default_attention_choice()
     tested = Builder(dtype, dtype)
     graph.build(tested)
     reference = Builder(dtype, F32)

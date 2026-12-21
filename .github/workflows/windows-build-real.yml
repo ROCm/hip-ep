@@ -47,7 +47,8 @@ jobs:
       # Node.js 24 releases yet; allow Node.js 20 until they are updated.
       ACTIONS_ALLOW_USE_UNSECURE_NODE_VERSION: "true"
       HIP_ARCHITECTURES: "gfx11-generic;gfx11-7-generic;gfx12-generic"
-      SCCACHE_CACHE_SIZE: "200M"
+      SCCACHE_CACHE_SIZE: "512M"
+      SCCACHE_PREFIX: sccache-windows-real-v2
       VLM_BENCHMARK_REF: f02a82c8312224ef3e2f673c4c6569d487d47e64
 
     steps:
@@ -122,26 +123,30 @@ jobs:
 
       - name: Prepare sccache local cache
         shell: bash
+        env:
+          HEADER_HASH: ${{ hashFiles('lib/Runtime/Kernels/include/hip_custom_kernels.h') }}
         run: |
-          echo "SCCACHE_DIR=${{ runner.workspace }}/sccache-dir" >> $GITHUB_ENV
-          # A cache key can be saved only once, so the key decides how often the
-          # cache is refreshed. Use a 6-hour UTC slot (4 per day) instead of a
-          # whole day: after a change that invalidates many objects, builds
-          # stop missing them once the next slot's cache is saved.
-          echo "SCCACHE_KEY_SLOT=$(date -u +'%Y%m%d')-$(( 10#$(date -u +'%H') / 6 ))" >> $GITHUB_ENV
+          # Snapshots are immutable. Refresh on shared header changes and daily
+          # for other inputs. Freeze the key here even if the build crosses UTC midnight.
+          prefix="$SCCACHE_PREFIX-${HEADER_HASH:?Missing hip_custom_kernels.h}"
+          echo "SCCACHE_DIR=${{ runner.workspace }}/sccache-dir" >> "$GITHUB_ENV"
+          echo "SCCACHE_HEADER_PREFIX=$prefix" >> "$GITHUB_ENV"
+          echo "SCCACHE_KEY=$prefix-$(date -u +%Y%m%d)" >> "$GITHUB_ENV"
 
       - name: Restore sccache directory
         uses: actions/cache/restore@9255dc7a253b0ccc959486e2bca901246202afeb # v5.0.1
         with:
           path: ${{ runner.workspace }}/sccache-dir
-          key: sccache-windows-real-v2-${{ env.SCCACHE_KEY_SLOT }}
+          key: ${{ env.SCCACHE_KEY }}
           restore-keys: |
-            sccache-windows-real-v2-
+            ${{ env.SCCACHE_HEADER_PREFIX }}-
+            ${{ env.SCCACHE_PREFIX }}-
 
       - name: Setup sccache
         uses: mozilla-actions/sccache-action@v0.0.9
 
       - name: Build hip-ep
+        id: build
         shell: bash
         run: |
           python build.py \
@@ -434,9 +439,11 @@ jobs:
           retention-days: ${{ (github.ref == 'refs/heads/main' || contains(github.ref, 'release')) && 90 || 3 }}
 
       - name: Save sccache directory
-        if: always() && github.event_name == 'push' && github.ref == 'refs/heads/main'
+        if: >-
+          !cancelled() && steps.build.outcome == 'success' &&
+          github.event_name == 'push' && github.ref == 'refs/heads/main'
         continue-on-error: true
         uses: actions/cache/save@9255dc7a253b0ccc959486e2bca901246202afeb # v5.0.1
         with:
           path: ${{ runner.workspace }}/sccache-dir
-          key: sccache-windows-real-v2-${{ env.SCCACHE_KEY_SLOT }}
+          key: ${{ env.SCCACHE_KEY }}
