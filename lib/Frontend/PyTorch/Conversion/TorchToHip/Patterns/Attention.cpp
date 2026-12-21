@@ -253,9 +253,10 @@ class ScaledDotProductAttentionLowering
                                             rewriter.getI64IntegerAttr(data)))
               ->getResult(0);
         };
-        Value range = hip::RangeOp::create(
-                          rewriter, loc, context, constant(0), constant(count),
-                          constant(1), empty({rewriter.getIndexAttr(count)}, rewriter.getI64Type()))
+        Value range = hip::RangeOp::create(rewriter, loc, context, constant(0),
+                                           constant(count), constant(1),
+                                           empty({rewriter.getIndexAttr(count)},
+                                                 rewriter.getI64Type()))
                           ->getResult(0);
         SmallVector<int64_t> shape = column ? SmallVector<int64_t>{1, count}
                                             : SmallVector<int64_t>{count, 1};
