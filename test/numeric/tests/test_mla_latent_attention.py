@@ -16,7 +16,8 @@ steps at short and long cache lengths, plus a batch of two sequences with
 different valid lengths.
 
 Geometry: H = 32, kv_lora_rank = 256, qk_rope = 64, qk_nope = 64, v = 128;
-up-projections as int4 MatMulNBits (block 128) or fp16 MatMul.
+up-projections as int4 MatMulNBits (block 128, with or without zero points)
+or fp16 MatMul.
 """
 
 import numpy as np
@@ -35,19 +36,33 @@ BLOCK = 128
 SCALE = 0.19496949
 
 
-def _quantize_int4(w):
-    """RTN int4 with the implicit zero point 8: packed, scales, dequantized."""
+def _quantize_int4(w, zero_points=False):
+    """RTN int4: packed, scales, packed zero points (None for the implicit 8),
+    dequantized. With zero_points each block is asymmetric, as in GPTQ asym
+    exports."""
     n, k = w.shape
     blocks = w.reshape(n, k // BLOCK, BLOCK)
-    scales = np.abs(blocks).max(-1, keepdims=True) / 7.0
-    scales = scales.astype(np.float16).astype(np.float32)
-    q = np.clip(np.rint(blocks / scales) + 8, 0, 15).astype(np.uint8)
+    if zero_points:
+        lo, hi = blocks.min(-1, keepdims=True), blocks.max(-1, keepdims=True)
+        scales = ((hi - lo) / 15.0).astype(np.float16).astype(np.float32)
+        zp = np.clip(np.rint(-lo / scales), 0, 15)
+    else:
+        scales = np.abs(blocks).max(-1, keepdims=True) / 7.0
+        scales = scales.astype(np.float16).astype(np.float32)
+        zp = np.full_like(scales, 8.0)
+    q = np.clip(np.rint(blocks / scales) + zp, 0, 15).astype(np.uint8)
     packed = q[..., 0::2] | (q[..., 1::2] << 4)
-    deq = ((q.astype(np.float32) - 8) * scales).reshape(n, k)
-    return packed, scales.reshape(-1).astype(np.float16), deq
+    deq = ((q.astype(np.float32) - zp) * scales).reshape(n, k)
+    zp_packed = None
+    if zero_points:
+        z = zp.reshape(n, -1).astype(np.uint8)
+        if z.shape[1] % 2:
+            z = np.pad(z, ((0, 0), (0, 1)))
+        zp_packed = z[:, 0::2] | (z[:, 1::2] << 4)
+    return packed, scales.reshape(-1).astype(np.float16), zp_packed, deq
 
 
-def _make_model(rng, dense, batch=1):
+def _make_model(rng, dense, batch=1, zero_points=False):
     """One latent-cache attention layer: (q, c_norm, k_pe, past_k, mask) ->
     (o, present_k). The new rows go into the fixed past_k buffer at
     nonpad - S, nonpad = ReduceSum(mask), and the causal Attention reads the
@@ -64,17 +79,21 @@ def _make_model(rng, dense, batch=1):
     extra_opsets = None
     for name, out, n in (("kb", "k_nope", H * NOPE), ("vb", "v", H * DV)):
         w = (rng.standard_normal((n, LAT)) * 0.06).astype(np.float32)
-        packed, scales, deq = _quantize_int4(w)
+        packed, scales, zp, deq = _quantize_int4(w, zero_points)
         if dense:
             inits.append(numpy_helper.from_array(deq.T.astype(np.float16).copy(), name))
             projections.append(helper.make_node("MatMul", ["c", name], [out]))
         else:
             inits.append(numpy_helper.from_array(packed, name))
             inits.append(numpy_helper.from_array(scales, name + "_s"))
+            ins = ["c", name, name + "_s"]
+            if zp is not None:
+                inits.append(numpy_helper.from_array(zp, name + "_z"))
+                ins.append(name + "_z")
             projections.append(
                 helper.make_node(
                     "MatMulNBits",
-                    ["c", name, name + "_s"],
+                    ins,
                     [out],
                     domain="com.microsoft",
                     K=LAT,
@@ -146,7 +165,11 @@ def _make_model(rng, dense, batch=1):
 
 
 class TestMlaLatentAttention:
-    @pytest.mark.parametrize("dense", [False, True], ids=["int4", "fp16"])
+    @pytest.mark.parametrize(
+        "dense,zero_points",
+        [(False, False), (False, True), (True, False)],
+        ids=["int4", "int4_zp", "fp16"],
+    )
     @pytest.mark.parametrize(
         "past,seq,rows",
         [
@@ -159,10 +182,10 @@ class TestMlaLatentAttention:
         ],
         ids=["prefill_full", "prefill", "chunk", "chunk_odd", "decode", "decode_long"],
     )
-    def test_latent_attention(self, model_runner, dense, past, seq, rows):
+    def test_latent_attention(self, model_runner, dense, zero_points, past, seq, rows):
         """Rows past the valid prefix hold noise the attention must not read."""
         rng = np.random.default_rng(7302)
-        model = _make_model(rng, dense)
+        model = _make_model(rng, dense, zero_points=zero_points)
         q = (rng.standard_normal((1, seq, H * (NOPE + ROPE))) * 0.5).astype(np.float16)
         c_norm = rng.standard_normal((1, seq, LAT)).astype(np.float16)
         k_pe = rng.standard_normal((1, seq, ROPE)).astype(np.float16)
@@ -180,12 +203,13 @@ class TestMlaLatentAttention:
         [((0, 96), 128, 384), ((200, 64), 37, 400), ((300, 511), 1, 700)],
         ids=["prefill", "chunk", "decode"],
     )
-    def test_ragged_batch(self, model_runner, pasts, seq, rows):
+    @pytest.mark.parametrize("zero_points", [False, True], ids=["int4", "int4_zp"])
+    def test_ragged_batch(self, model_runner, zero_points, pasts, seq, rows):
         """Two sequences with their own valid lengths: prefill expands and
         attends each over its own rows, decode reads per-batch lengths on the
         device."""
         rng = np.random.default_rng(7303)
-        model = _make_model(rng, dense=False, batch=2)
+        model = _make_model(rng, dense=False, batch=2, zero_points=zero_points)
         q = (rng.standard_normal((2, seq, H * (NOPE + ROPE))) * 0.5).astype(np.float16)
         c_norm = rng.standard_normal((2, seq, LAT)).astype(np.float16)
         k_pe = rng.standard_normal((2, seq, ROPE)).astype(np.float16)
