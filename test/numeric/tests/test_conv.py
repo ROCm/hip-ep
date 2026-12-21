@@ -162,6 +162,9 @@ class TestConv:
             (1, 128, 136, 24, 24),  # 8x24 strips, ragged channel block
             (2, 160, 96, 40, 40),  # 8x40 strips
             (1, 128, 64, 20, 56),  # 16x8 tiles, ragged rows
+            (1, 128, 256, 96, 24),  # 128-row 8x24 strips
+            (1, 128, 200, 16, 16),  # 16x16, two fragment rows, ragged channel block
+            (1, 256, 256, 64, 64),  # 128-row 8x32 blocks
             (2, 128, 64, 8, 48),  # 16x16 tile taller than the map
             (1, 128, 64, 20, 64),  # ragged 8x32 strips
             (1, 512, 64, 8, 8),  # one block: splits on any device

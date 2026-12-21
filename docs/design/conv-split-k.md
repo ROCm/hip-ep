@@ -77,8 +77,10 @@ but with its own target:
 
 - It applies when the grid is at most one block per CU, as `planFp16Split`.
 - The target is the number of blocks the device holds at once (`held`: CUs / 2
-  times the blocks one WGP holds, from the kernel's VGPRs and LDS), or twice the
-  grid if that is more, so a split always has at least two slices.
+  times the blocks one WGP holds, from the kernel's VGPRs and LDS, counting at
+  most eight waves per SIMD). A grid of `held` blocks or more runs unsplit,
+  except that a kernel without prefetch over 256 input channels or more still
+  aims for twice the grid, so it takes at least two slices.
 - A slice keeps at least 32 input channels (`kWin3MinSliceCin`), and a chunk is
   a multiple of 16 channels.
 
@@ -108,6 +110,20 @@ three grids of one or two blocks over 256 channels slower than
 The one shape that loses, 8x8 2560->1280 with one image, prefers four slices,
 while the same grid with 1280 channels and two images prefers three; a rule on
 the grid alone cannot give both.
+
+Once the kernel prefetches its next slice and reuses window fragments, the
+two-slice floor costs more than it saves, and it now holds only without
+prefetch from 256 input channels. Measured again on the same part, with each
+batch of calls queued behind a long memset so that only kernel time counts, on
+52 SD, SDXL, VAE and yolo 3x3 layers and the same 48-shape grid: 16x16
+2560->1280 with two images (20 blocks, 20 held) ran 1.2x faster unsplit than in
+two slices, and the 48x48 128-channel grid with two images 1.3x faster. Without
+prefetch a block waits on every slice's loads, and there the floor still pays
+from 256 input channels: unsplit, 40x40 512->256 (20 blocks, 20 held) took 1.1x
+as long from a cold cache. The eight-wave cap on `held` keeps the split counts
+of the kernels whose VGPRs fell in that change: without it the 8x40 strip, at
+83 VGPRs, counted two blocks per WGP instead of one, cut 40x40 512->64 into
+eight slices and took 1.04x as long, and the 40x40 128-channel grids 1.14x.
 
 ## Constants
 

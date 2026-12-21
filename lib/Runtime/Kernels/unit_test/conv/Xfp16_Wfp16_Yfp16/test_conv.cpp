@@ -93,6 +93,8 @@ constexpr Shape kShapes[] = {
     {2, 256, 128, 16, 16, 3, 1, 1, 1, "window3x3", 2}, // one 16x16 tile
     {2, 592, 128, 8, 8, 3, 1, 1, 1, "window3x3", 2},   // split, two images, 37 x 16 channels: short last slice
     {1, 512, 128, 16, 16, 3, 1, 1, 1, "window3x3", 2}, // split, one 16x16 tile
+    {1, 128, 256, 96, 24, 3, 1, 1, 1, "window3x3", 2}, // 128-row 8x24 strips
+    {1, 128, 200, 16, 16, 3, 1, 1, 1, "window3x3", 2}, // 16x16, two fragment rows, ragged channel block
     {1, 128, 128, 12, 12, 3, 1, 1, 1, "window", 2},    // width not a multiple of 8
     {1, 136, 128, 16, 16, 3, 1, 1, 1, "window", 2},    // input channels not a multiple of 16
     {1, 128, 48, 16, 16, 3, 1, 1, 1, "window", 2},     // fewer than 64 output channels

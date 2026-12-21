@@ -230,7 +230,7 @@ COVERAGE=N` (any leaf, or the top-level aggregator) builds and runs it.
   each shape its gate turns away -- crossed with bias `{on,off}`, plus
   misaligned tensors and a run without a workspace for the 3x3 window
   shapes; COVERAGE thins it (tier1 = 9
-  shapes, tier2 = 22, tier3 = 28 with SD and yolov5lu layers). Every case
+  shapes, tier2 = 24, tier3 = 30 with SD and yolov5lu layers). Every case
   checks the kernel `hip_conv` reports it picked, guard regions and
   bitwise-identical output over two launches; the run fails unless the 3x3
   window kernel ran both split and unsplit.
