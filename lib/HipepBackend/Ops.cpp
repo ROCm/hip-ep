@@ -8,8 +8,8 @@
 #include "Graph.h"
 
 #include "hip/Conversion/GgmlToHip/PackedMatmulAdmission.h"
+#include "hip/Dialect/Hip/IR/HipKQuant.h"
 #include "hip/Dialect/Hip/Transforms/Pipelines.h"
-#include "hip/Dialect/IR/HipKQuant.h"
 #include "hip/Frontend/Ggml/GgmlTensor.h"
 
 #include "llvm/ADT/STLExtras.h"
