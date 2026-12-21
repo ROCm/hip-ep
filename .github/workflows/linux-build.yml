@@ -909,7 +909,7 @@ jobs:
   # default and turned off in the other build jobs: a tree with the frontend,
   # built beside build-linux so it adds no time to that job. build-required.yml runs it for every push and for a pull
   # request or merge group that changes a PyTorch input. build.py runs the
-  # lit suite (including the hip_pytorch tests) and builds the pytorch-ep-hip
+  # lit suite (including the hip_pytorch tests) and builds the pytorch-hip
   # wheel; the Python unit tests run in their own step so that a Python
   # without torch and pytest fails the job instead of skipping them. The
   # runner has no GPU, so the C ABI test and the GPU Python tests do not run.
@@ -1020,18 +1020,18 @@ jobs:
           ctest --test-dir "$BUILD" -C Release -R '^PyTorchPythonUnit$' \
             --no-tests=error --output-on-failure
 
-      - name: Collect the pytorch-ep-hip wheel
+      - name: Collect the pytorch-hip wheel
         run: |
           set -euo pipefail
           BUILD="${{ runner.workspace }}/build/$(basename "$PWD")"
           mkdir -p "$RUNNER_TEMP/pytorch-wheel"
-          find "$BUILD" -name 'pytorch_ep_hip-*.whl' -exec cp {} "$RUNNER_TEMP/pytorch-wheel/" \;
+          find "$BUILD" -name 'pytorch_hip-*.whl' -exec cp {} "$RUNNER_TEMP/pytorch-wheel/" \;
           ls -l "$RUNNER_TEMP/pytorch-wheel"
           test -n "$(ls -A "$RUNNER_TEMP/pytorch-wheel")"
 
       - uses: actions/upload-artifact@v4
         with:
-          name: linux-pytorch-ep-hip-wheel
+          name: linux-pytorch-hip-wheel
           path: ${{ runner.temp }}/pytorch-wheel/*.whl
           if-no-files-found: error
 

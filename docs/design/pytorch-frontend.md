@@ -322,7 +322,7 @@ pull request or merge group that changes a PyTorch input listed in
 shared HIP lowering and runtime, or a build file). It runs
 `build.py` with CPU PyTorch and pytest installed, which covers the
 lit suite including the `hip_pytorch` tests, `hipep_pytorch`, the
-`pytorch-ep-hip` wheel (uploaded as an artifact) and `PyTorchPythonUnit`. That
+`pytorch-hip` wheel (uploaded as an artifact) and `PyTorchPythonUnit`. That
 last test runs again in its own step with `--no-tests=error`, so a Python
 without torch and pytest fails the job instead of skipping the tests. The
 runner has no GPU, so the C ABI test and the GPU Python tests do not run in
