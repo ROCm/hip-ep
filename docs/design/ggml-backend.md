@@ -323,7 +323,9 @@ projection's leading weights into the last-level cache on a side stream after
 each streaming op, as many as the latency-bound kernels before the projection
 should take to run (`hip.prefetch`; `HIPDNN_EP_PREFETCH_SCALE` scales the
 budgets, 0 turns them off); an attention in between passes the bytes its cache
-streams, and over 16 MB the prefetch is dropped.
+streams, and over 16 MB the prefetch is dropped. On Windows the scale is 0
+unless the variable is set: the event record and stream wait that order each
+prefetch cost a decode step more there than the read-ahead saves.
 | `hip.lightning_indexer` | a sparse attention's indexer scores of one stream: each key's weighted ReLU'd dot products with a token's query heads, plus the mask (WMMA for a prompt's f16 keys) |
 | `hip.select_top_k` | each row's k largest, in no order (GGML's TOP_K of more picks than one pass of `hip.top_k` takes), by a radix selection |
 | `hip.top_k_mask` | the mask of the cells a sparse attention's picks keep - picks or picks of blocks, those of a score of minus infinity dropped, extra cells - minus infinity elsewhere |
