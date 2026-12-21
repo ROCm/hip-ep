@@ -13,7 +13,8 @@ Loom is an optional compiler backend (`HIP_EP_ENABLE_LOOM=ON`, default `OFF`;
 Linux and the real runtime only). The `loom-compile-packed-matmul` pass
 compiles each `hip.matmul_packed` with Loom recipes into a code-object image
 plus a host grid function, and `wrap_packed_matmul` launches the one dispatch
-the grid function selects for each M. Read
+the grid function selects for each M. Read `docs/design/loom-backend.md`
+(architecture, rules, decisions and the plan for more operators) and
 `docs/design/packed-matmul-loom-backend.md` before any non-trivial change;
 `lib/Loom/Toolchain/README.md` covers the pinned toolchain and
 `lib/Loom/Ops/MatmulPacked/Schedules/README.md` the schedules.
