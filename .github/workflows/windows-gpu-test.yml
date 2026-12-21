@@ -12,6 +12,11 @@ name: Windows GPU Test
 # run. perf_summary then combines the OGA and VLM results into one TTFT / TPS
 # vs main report and gates on it.
 #
+# A manual run (workflow_dispatch, input build_run_id) runs the same jobs
+# against the artifacts of an earlier Windows Build run. Unlike a caller's
+# run, it appears on this workflow's Actions page. Its results report the
+# commit that build run built.
+#
 # The job named test is the single check that stands for all of them: it runs
 # last, on a hosted runner, and passes only when gpu_suites, vlm_benchmark,
 # perf_summary and genai_accuracy_gate all passed. It cannot be a dependency
@@ -53,12 +58,67 @@ on:
           GenAI accuracy legs keep their own runners.
         type: boolean
         default: false
+      build_run_id:
+        description: >-
+          Manual runs only. Empty for a caller, which tests the artifacts of
+          its own run.
+        type: string
+        default: ""
+  # Manual run against an earlier Windows Build run's artifacts.
+  workflow_dispatch:
+    inputs:
+      build_run_id:
+        description: Windows Build run ID whose gpu-test-package and hip-python-package artifacts to test.
+        required: true
+        type: string
+      priority:
+        description: >-
+          Run the StrixHalo jobs (gpu_suites and vlm_benchmark) on the StrixHalo-PQ
+          runner label.
+        type: boolean
+        default: false
 
 permissions:
   contents: read
   actions: read
 
 jobs:
+  # The Windows Build run whose artifacts this run tests. A caller and a
+  # pull-request or merge-queue run use their own run; a manual run uses
+  # build_run_id. The reported commit is the one that build run built.
+  build_run:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      run_id: ${{ steps.resolve.outputs.run_id }}
+      sha: ${{ steps.resolve.outputs.sha }}
+    steps:
+      - name: Resolve build run
+        id: resolve
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          BUILD_RUN_ID: ${{ inputs.build_run_id }}
+          CURRENT_RUN: ${{ github.run_id }}
+          CURRENT_SHA: ${{ github.event.pull_request.head.sha || github.sha }}
+        run: |
+          set -euo pipefail
+          if [ -n "$BUILD_RUN_ID" ]; then
+            run_id="$BUILD_RUN_ID"
+            if ! [[ "$run_id" =~ ^[0-9]+$ ]]; then
+              echo "::error::build_run_id must be a numeric run ID, got '$run_id'"
+              exit 1
+            fi
+            sha=$(gh api "repos/$REPO/actions/runs/$run_id" --jq '.head_sha')
+          else
+            run_id="$CURRENT_RUN"
+            sha="$CURRENT_SHA"
+          fi
+          echo "Testing Windows Build run $run_id at commit $sha"
+          echo "run_id=$run_id" >> "$GITHUB_OUTPUT"
+          echo "sha=$sha" >> "$GITHUB_OUTPUT"
+
   # Candidate main baseline runs for the DLL size, TTFT / TPS and GenAI
   # accuracy comparisons, newest main commit first. A merge-queue run tests
   # exactly the commit that the queue then fast-forwards main to, so the
@@ -105,7 +165,7 @@ jobs:
           echo "runs=$runs" >> "$GITHUB_OUTPUT"
 
   gpu_suites:
-    needs: main_baselines
+    needs: [main_baselines, build_run]
     # Run even if main_baselines somehow failed: the gates then just have no
     # baseline, while gpu_test / test must still report.
     if: ${{ !cancelled() }}
@@ -166,6 +226,7 @@ jobs:
         uses: ./hip-ep-ci/.github/actions/download-gpu-test-package
         with:
           path: gpu-test-package
+          run-id: ${{ needs.build_run.outputs.run_id }}
 
       - name: Download Python wheel package
         if: ${{ !inputs.docs_only && success() }}
@@ -173,6 +234,7 @@ jobs:
         with:
           name: hip-python-package
           path: wheelpkg
+          run-id: ${{ needs.build_run.outputs.run_id }}
 
       - name: Run onnxruntime_perf_test (GPU)
         if: ${{ !inputs.docs_only && success() }}
@@ -574,7 +636,7 @@ jobs:
         run: |
           $resultsDir = "gpu-test-package/results"
           $runUrl = "https://github.com/${{ github.repository }}/actions/runs/${{ github.run_id }}"
-          $rawSha = if ("${{ github.event_name }}" -eq "pull_request") { "${{ github.event.pull_request.head.sha }}" } else { "${{ github.sha }}" }
+          $rawSha = "${{ needs.build_run.outputs.sha }}"
           $sha = $rawSha.Substring(0, 7)
           $prNumber = "${{ github.event.pull_request.number }}"
 
@@ -896,6 +958,7 @@ jobs:
   # Runs every model directory under amdgpu-vlm-models; perf_summary reports
   # each model in its VLM_MODELS without a directory as missing.
   vlm_benchmark:
+    needs: build_run
     if: ${{ !inputs.docs_only }}
     runs-on: ${{ github.event_name == 'merge_group' && 'StrixHalo-MQ' || (inputs.priority && 'StrixHalo-PQ' || 'StrixHalo') }}
     # Per-ref group for pull requests only; see the gpu_suites job.
@@ -930,6 +993,7 @@ jobs:
         uses: ./hip-ep-ci/.github/actions/download-gpu-test-package
         with:
           path: gpu-test-package
+          run-id: ${{ needs.build_run.outputs.run_id }}
 
       # The venv needs Python 3.14 (the package wheels are cp314).
       - name: Setup Python 3.14
@@ -1024,7 +1088,7 @@ jobs:
   # name; the shortest matching directory wins. Directories that match no
   # name are still reported.
   perf_summary:
-    needs: [main_baselines, gpu_suites, vlm_benchmark]
+    needs: [main_baselines, build_run, gpu_suites, vlm_benchmark]
     if: ${{ !inputs.docs_only && !cancelled() }}
     runs-on: ubuntu-latest
 
@@ -1143,7 +1207,7 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           $runUrl = "https://github.com/${{ github.repository }}/actions/runs/${{ github.run_id }}"
-          $rawSha = if ("${{ github.event_name }}" -eq "pull_request") { "${{ github.event.pull_request.head.sha }}" } else { "${{ github.sha }}" }
+          $rawSha = "${{ needs.build_run.outputs.sha }}"
           $sha = $rawSha.Substring(0, 7)
           $prNumber = "${{ github.event.pull_request.number }}"
 
@@ -1397,7 +1461,7 @@ jobs:
   # label used instead of runner for merge-queue runs.
   # See test/genai_accuracy/README.md.
   genai_accuracy:
-    needs: main_baselines
+    needs: [main_baselines, build_run]
     if: ${{ !inputs.docs_only && !cancelled() }}
     strategy:
       fail-fast: false
@@ -1469,6 +1533,7 @@ jobs:
         uses: ./hip-ep-src/.github/actions/download-gpu-test-package
         with:
           path: gpu-test-package
+          run-id: ${{ needs.build_run.outputs.run_id }}
 
       # -----------------------------------------------------------------------
       # GenAI accuracy: hipdnn-accuracy-test on each model in matrix.models
@@ -1601,8 +1666,8 @@ jobs:
             $regressions = @(Get-Content -LiteralPath "genai-accuracy-regressions.txt")
           }
 
-          # On a PR, github.sha is the temporary merge commit; show the PR head.
-          $sha = "${{ github.event.pull_request.head.sha || github.sha }}"
+          # The built commit (build_run), not the merge commit or the dispatch ref.
+          $sha = "${{ needs.build_run.outputs.sha }}"
           $commitUrl = "${{ github.server_url }}/$repo/commit/$sha"
           $runUrl = "${{ github.server_url }}/$repo/actions/runs/${{ github.run_id }}/attempts/${{ github.run_attempt }}"
           $header = "**Runner:** ``${{ matrix.runner }}`` - **Commit:** [``$($sha.Substring(0, 7))``]($commitUrl) - **Run:** [${{ github.run_id }}]($runUrl)"

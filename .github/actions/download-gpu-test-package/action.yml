@@ -19,6 +19,11 @@ inputs:
   path:
     description: Directory to download the package into.
     required: true
+  run-id:
+    description: >-
+      Windows Build run whose gpu-test-package to download. A caller passes
+      its own run ID; a manual run passes the build run it tests.
+    required: true
 
 runs:
   using: composite
@@ -30,6 +35,7 @@ runs:
       with:
         name: gpu-test-package
         path: ${{ inputs.path }}
+        run-id: ${{ inputs.run-id }}
 
     - name: Verify GPU test package
       id: verify
@@ -48,6 +54,7 @@ runs:
       with:
         name: gpu-test-package
         path: ${{ inputs.path }}
+        run-id: ${{ inputs.run-id }}
 
     - name: Verify GPU test package (retry)
       if: steps.verify.outputs.complete == 'false'
