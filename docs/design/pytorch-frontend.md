@@ -328,6 +328,12 @@ without torch and pytest fails the job instead of skipping the tests. The
 runner has no GPU, so the C ABI test and the GPU Python tests do not run in
 CI; run them on a GPU host.
 
+Windows has the same job, `build_pytorch` in `windows-build.yml`
+(`windows-pytorch.yml`), on a hosted MSVC runner behind the same gate. It also
+runs `build.py --pytorch` with CPU PyTorch, for one generic GPU architecture,
+and uploads the wheel. It does not feed the GPU test package, so no GPU
+suite covers the frontend yet.
+
 ## Limitations
 
 - **Whole graphs only.** A captured region compiles completely or runs in

@@ -27,10 +27,12 @@ name: Build required
 # workflow_dispatch run it, so a change elsewhere that breaks the Loom build
 # still shows on main. Every fallback that builds also sets loom.
 #
-# pytorch gates linux-build.yml's PyTorch frontend job the same way
-# (is_pytorch_input below): a pull request or merge group runs it only for a
-# change to the frontend, its tests and wheel, or a build file the job uses.
-# push and workflow_dispatch run it, and so does every fallback that builds.
+# pytorch gates the PyTorch frontend jobs the same way (is_pytorch_input
+# below): linux-build.yml's build-linux-pytorch and windows-build.yml's
+# build_pytorch. A pull request or merge group runs them only for a change to
+# the frontend, its tests and wheel, the shared lowering and runtime, or a
+# build file they use. push and workflow_dispatch run them, and so does every
+# fallback that builds.
 on:
   workflow_call:
     outputs:
@@ -116,6 +118,8 @@ jobs:
               lib/Runtime/*) ;;
               CMakeLists.txt | build.py | cmake/*) ;;
               .github/workflows/linux-build.yml) ;;
+              .github/workflows/windows-build.yml) ;;
+              .github/workflows/windows-pytorch.yml) ;;
               .github/workflows/build-required.yml) ;;
               *) return 1 ;;
             esac

@@ -78,6 +78,16 @@ jobs:
       llvm_cache_key: ${{ needs.prebuild.outputs.llvm_cache_key }}
       ort_cache_key: ${{ needs.prebuild.outputs.ort_cache_key }}
 
+  # PyTorch frontend, off by default: built and tested without a GPU only
+  # when build-required.yml reports a PyTorch input (see windows-pytorch.yml).
+  build_pytorch:
+    needs: [build_required, prebuild]
+    if: needs.build_required.outputs.pytorch == 'true'
+    uses: ./.github/workflows/windows-pytorch.yml
+    with:
+      llvm_cache_key: ${{ needs.prebuild.outputs.llvm_cache_key }}
+      ort_cache_key: ${{ needs.prebuild.outputs.ort_cache_key }}
+
   # A push of a commit that the merge queue already tested skips the GPU
   # suites: the queue fast-forwards main to the exact commit its merge_group
   # run tested, and that run's artifacts serve as the main baselines (see
