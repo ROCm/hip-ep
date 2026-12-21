@@ -12,14 +12,16 @@
 #include "hip_custom_kernels.h"
 
 // GEMV out[N] = a[K] . B[K, N], B row-major (N contiguous), fp32 accumulation,
-// for the narrow MatMuls of a decode step: MoE routers (fp16 K=2880, N=128;
-// fp32 K=2048, N=256 and K=4096, N=288).
+// for fp16 (hip_gemv_f16_kn) and fp32 (hip_gemv_f32_kn) operands: the narrow
+// MatMuls of a decode step, MoE routers (fp16 K=2880, N=128; fp32 K=2048,
+// N=256 and K=4096, N=288). hip_gemv_f32_nk in gemv_f32_kernel.hip serves a
+// transposed B.
 //
 // Each workgroup owns LANES_N 16-byte vectors of columns over all of K:
 // LANES_N lanes each load one vector of a row, kThreads / LANES_N row groups
 // stride over K with U rows per thread in flight, and the row groups reduce
-// through LDS. Every workgroup reads the same rows, so a row's bytes are
-// fetched from DRAM once and served to the rest from L2.
+// through LDS in two stages. Every workgroup reads the same rows, so a row's
+// bytes are fetched from DRAM once and served to the rest from L2.
 static constexpr int kThreads = 256;
 
 template <typename T> struct GemvElem;
@@ -81,15 +83,31 @@ gemv_kn_kernel(const T* __restrict__ a, const T* __restrict__ B,
     }
   }
 
+  // Column sums in two stages: every thread adds kPer of one column's kRows
+  // partials, then kCols threads add the kSlices results, instead of kCols
+  // threads adding kRows partials each.
   __shared__ float red[kRows][kCols + 1];
 #pragma unroll
   for (int v = 0; v < kVec; v++) red[rg][ln * kVec + v] = acc[v];
   __syncthreads();
-  for (int i = threadIdx.x; i < kCols; i += blockDim.x) {
+  constexpr int kSlices = kThreads / kCols;
+  constexpr int kPer = kRows / kSlices;
+  static_assert(kThreads % kCols == 0 && kRows % kSlices == 0,
+                "the slices must split the threads and the row groups evenly");
+  const int c = threadIdx.x % kCols;
+  const int sl = threadIdx.x / kCols;
+  float part = 0.0f;
+#pragma unroll
+  for (int r = 0; r < kPer; r++) part += red[sl * kPer + r][c];
+  __syncthreads();
+  red[sl][c] = part;
+  __syncthreads();
+  if (threadIdx.x < kCols) {
     float s = 0.0f;
-    for (int r = 0; r < kRows; r++) s += red[r][i];
-    const int c = blockIdx.x * kCols + i;
-    if (c < N) out[c] = E::store(s);
+#pragma unroll 8
+    for (int r = 0; r < kSlices; r++) s += red[r][threadIdx.x];
+    const int oc = blockIdx.x * kCols + threadIdx.x;
+    if (oc < N) out[oc] = E::store(s);
   }
 }
 
@@ -119,9 +137,9 @@ static int gemv_kn(const char* name, void* stream, const void* a, const void* B,
   const auto* pB = static_cast<const T*>(B);
   auto* po = static_cast<T*>(out);
   // At these sizes the workgroup count, not the workgroup width, sets the
-  // bandwidth. gfx1151, cold weights: fp32 K=2048 N=256 11.0 us at 2 lanes vs
-  // 17.5 us at 8; fp32 K=4096 N=288 23.0 vs 36.2 us; fp16 K=2880 N=128 6.2 us
-  // at 1 lane vs 7.4 us at 2 and 11.8 us at 4.
+  // bandwidth: one workgroup per vector of columns, or two vectors (2 lanes)
+  // only while that still leaves at least 32 workgroups (vecs >= 64). Wider
+  // workgroups (4 or 8 lanes) were slower at every router shape.
   const int64_t vecs = N / kVec;
   (void)hipGetLastError();
   if (vecs >= 64)

@@ -75,6 +75,7 @@ class TestMatMul:
             ([1, 520], [520, 8]),
             ([1, 1, 2048], [2048, 256]),
             ([1, 1, 2048], [2048, 512]),
+            ([1, 1000], [1000, 512]),  # 2-lane layout, K ends in a partial step
             ([1, 1, 2048], [2048, 520]),  # above the one-row GEMV N cap
             ([1, 8192], [8192, 128]),
             ([1, 8200], [8200, 128]),  # above the one-row GEMV K cap
@@ -150,6 +151,8 @@ class TestMatMul:
             ([1, 1, 4096], [4096, 128]),  # Mistral-Small-4 router
             ([1, 1, 4096], [4096, 288]),  # Step-3.5-Flash router
             ([1, 520], [520, 4]),
+            ([1, 1000], [1000, 256]),  # 2-lane layout, K ends in a partial step
+            ([1, 1, 2048], [2048, 260]),  # the last workgroup has one vector
             ([1, 1, 2048], [2048, 516]),  # above the one-row GEMV N cap
             ([1, 8200], [8200, 128]),  # above the one-row GEMV K cap
         ],
