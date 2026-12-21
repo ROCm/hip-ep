@@ -4,8 +4,8 @@
 // RUN: split-file %s %t
 // RUN: hip-mlir-opt %t/rows-in-blocks.mlir --hip-add-context-arg --convert-ggml-to-hip | FileCheck %s --check-prefix=ROWS-IN-BLOCKS
 // RUN: hip-mlir-opt %t/same-extents.mlir --hip-add-context-arg --convert-ggml-to-hip | FileCheck %s --check-prefix=SAME-EXTENTS
-// RUN: not hip-mlir-opt %t/non-dividing-factor.mlir --hip-add-context-arg --convert-ggml-to-hip 2>&1 | FileCheck %s --check-prefix=NON-DIVIDING
-// RUN: not hip-mlir-opt %t/nonzero-offset.mlir --hip-add-context-arg --convert-ggml-to-hip 2>&1 | FileCheck %s --check-prefix=NONZERO-OFFSET
+// RUN: hip-mlir-opt %t/non-dividing-factor.mlir --hip-add-context-arg --convert-ggml-to-hip | FileCheck %s --check-prefix=NON-DIVIDING
+// RUN: hip-mlir-opt %t/nonzero-offset.mlir --hip-add-context-arg --convert-ggml-to-hip | FileCheck %s --check-prefix=NONZERO-OFFSET
 // RUN: not hip-mlir-opt %t/strided-identity.mlir --hip-add-context-arg --convert-ggml-to-hip 2>&1 | FileCheck %s --check-prefix=STRIDED-IDENTITY
 // RUN: hip-mlir-opt %t/varying-inward.mlir --hip-add-context-arg --convert-ggml-to-hip | FileCheck %s --check-prefix=VARYING-INWARD
 
@@ -54,13 +54,22 @@ func.func @same_extents(%mask: tensor<1x1x?x?xf16, #mask> {ggml.source_name = "m
 }
 
 //--- non-dividing-factor.mlir
-// 3*s0 -> 2*s0 does not divide evenly, so lowering must reject it.
+// 3*s0 rows of 4 as 2*s0 rows of 6: the same 12*s0 elements, the result's
+// rows the input's over 3, times 2.
 
 #src = #ggml.layout<ne = [4, 3*s0, 1, 1], nb = [4, 16, 48*s0, 48*s0], offset = 0>
 #dst = #ggml.layout<ne = [6, 2*s0, 1, 1], nb = [4, 24, 48*s0, 48*s0], offset = 0>
 
 module attributes {ggml.symbols = [{inputs = [{dimension = 1 : i64, input = "src", scale = 3 : i64}], maximum = 64 : i64, minimum = 1 : i64, name = "s0", type = "index"}]} {
-// NON-DIVIDING: failed to legalize operation 'ggml.reshape'
+// NON-DIVIDING-LABEL: func.func @non_dividing(
+// NON-DIVIDING-DAG: %[[C3:.*]] = arith.constant 3 : index
+// NON-DIVIDING-DAG: %[[C2:.*]] = arith.constant 2 : index
+// NON-DIVIDING: %[[ROWS:.*]] = tensor.dim %{{.*}}, %[[C2]]
+// NON-DIVIDING: %[[S0:.*]] = arith.divui %[[ROWS]], %[[C3]]
+// NON-DIVIDING: arith.muli %[[S0]], %[[C2]]
+// NON-DIVIDING: tensor.reshape
+// NON-DIVIDING-SAME: -> tensor<1x1x?x6xf32>
+// NON-DIVIDING-NOT: ggml.
 func.func @non_dividing(%src: tensor<1x1x?x4xf32, #src> {ggml.source_name = "src"})
     -> tensor<1x1x?x6xf32, #dst> {
   %r = ggml.reshape %src
@@ -70,13 +79,23 @@ func.func @non_dividing(%src: tensor<1x1x?x4xf32, #src> {ggml.source_name = "src
 }
 
 //--- nonzero-offset.mlir
-// Dynamic extents with a nonzero offset are not supported by the factor split.
+// 4*s0 + 4 rows split into blocks of four: s0 + 1 blocks, s0 recovered from
+// the rows less the offset.
 
 #src = #ggml.layout<ne = [8, 4*s0 + 4, 1, 1], nb = [4, 32, 128*s0 + 128, 128*s0 + 128], offset = 0>
 #dst = #ggml.layout<ne = [8, 4, 1*s0 + 1, 1], nb = [4, 32, 128, 128*s0 + 128], offset = 0>
 
 module attributes {ggml.symbols = [{inputs = [{dimension = 1 : i64, input = "src", scale = 4 : i64}], maximum = 64 : i64, minimum = 1 : i64, name = "s0", type = "index"}]} {
-// NONZERO-OFFSET: failed to legalize operation 'ggml.reshape'
+// NONZERO-OFFSET-LABEL: func.func @nonzero_offset(
+// NONZERO-OFFSET-DAG: %[[C1:.*]] = arith.constant 1 : index
+// NONZERO-OFFSET-DAG: %[[C4:.*]] = arith.constant 4 : index
+// NONZERO-OFFSET: %[[ROWS:.*]] = tensor.dim
+// NONZERO-OFFSET: %[[LESS:.*]] = arith.subi %[[ROWS]], %[[C4]]
+// NONZERO-OFFSET: %[[S0:.*]] = arith.divui %[[LESS]], %[[C4]]
+// NONZERO-OFFSET: arith.addi %[[S0]], %[[C1]]
+// NONZERO-OFFSET: tensor.reshape
+// NONZERO-OFFSET-SAME: -> tensor<1x?x4x8xf32>
+// NONZERO-OFFSET-NOT: ggml.
 func.func @nonzero_offset(%src: tensor<1x1x?x8xf32, #src> {ggml.source_name = "src"})
     -> tensor<1x?x4x8xf32, #dst> {
   %r = ggml.reshape %src
@@ -124,5 +143,28 @@ func.func @varying_inward(%x: tensor<1x?x?x1xf32, #columns> {ggml.source_name = 
   %r = ggml.reshape %x
     : (tensor<1x?x?x1xf32, #columns>) -> tensor<1x1x?x?xf32, #rows>
   return %r : tensor<1x1x?x?xf32, #rows>
+}
+}
+
+// -----
+
+// An image's patches read as its tokens: the tokens' extent is the declared
+// product of the columns and the rows, computed from them.
+
+#image = #ggml.layout<ne = [8, 1*s0, 1*s1, 1], nb = [4, 32, 32*s0, 32*s0_s1], offset = 0>
+#tokens = #ggml.layout<ne = [8, 1*s0_s1, 1, 1], nb = [4, 32, 32*s0_s1, 32*s0_s1], offset = 0>
+
+module attributes {ggml.symbols = [{inputs = [{dimension = 1 : i64, input = "x", scale = 1 : i64}], maximum = 64 : i64, minimum = 1 : i64, name = "s0", type = "index"}, {inputs = [{dimension = 2 : i64, input = "x", scale = 1 : i64}], maximum = 64 : i64, minimum = 1 : i64, name = "s1", type = "index"}, {maximum = 4096 : i64, minimum = 1 : i64, name = "s0_s1", product = ["s0", "s1"], type = "index"}]} {
+// CHECK-LABEL: func.func @image_tokens(
+// CHECK-SAME: %[[X:[^:]+]]: tensor<1x?x?x8xf32>
+// CHECK: arith.muli
+// CHECK: tensor.reshape %[[X]]
+// CHECK-SAME: -> tensor<1x1x?x8xf32>
+// CHECK-NOT: ggml.
+func.func @image_tokens(%x: tensor<1x?x?x8xf32, #image> {ggml.source_name = "x"})
+    -> tensor<1x1x?x8xf32, #tokens> {
+  %t = ggml.reshape %x
+    : (tensor<1x?x?x8xf32, #image>) -> tensor<1x1x?x8xf32, #tokens>
+  return %t : tensor<1x1x?x8xf32, #tokens>
 }
 }

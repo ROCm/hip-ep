@@ -63,6 +63,10 @@ public:
   Expr declare(StringRef name, int64_t value, Origin origin);
   /// Declares `product` an unknown whose value is that of `a` times `b`'s.
   void declareProduct(StringRef product, StringRef a, StringRef b);
+  /// Says that the unknown `product` (Origin::Product) is `a` times `b`, two
+  /// extents a request makes (an image's columns and rows of patches): while
+  /// both are made of free inputs, `pin` leaves it to them.
+  void declareRequestProduct(StringRef product, const Expr &a, const Expr &b);
   bool isDeclared(StringRef name) const { return unknowns.count(name); }
   std::optional<int64_t> valueOf(StringRef name) const;
 
@@ -95,8 +99,8 @@ public:
   /// were declared - each pinned may make an equation linear that decides
   /// the next. Only those captured at zero, if `zeroOnly`; only those still
   /// made of unknowns other than inputs' (not decided by the request), if
-  /// `undecidedOnly`. One already a number is left. Whether anything was
-  /// learnt.
+  /// `undecidedOnly` - a request product of free inputs is decided by them.
+  /// One already a number is left. Whether anything was learnt.
   bool pin(Origin origin, bool zeroOnly, bool undecidedOnly);
   /// Pins `name` at its captured size. Whether anything was learnt.
   bool fix(StringRef name);
@@ -126,6 +130,8 @@ private:
 
   /// Whether `name` is a declared product.
   bool isProductName(StringRef name) const;
+  /// Whether `expression` is made of free inputs alone, and not a number.
+  bool isMadeOfFreeInputs(const Expr &expression) const;
   /// Eliminates an unknown of `difference` = 0. Whether one was.
   bool eliminate(const Expr &difference);
   /// Replaces `name` by `value` everywhere it was solved in.
@@ -144,6 +150,8 @@ private:
   SmallVector<StringRef> order;
   /// Declared products: by product, its factors.
   DenseMap<StringRef, std::pair<StringRef, StringRef>> products;
+  /// The request products: by product, its factors (declareRequestProduct).
+  llvm::StringMap<std::pair<Expr, Expr>> requestProducts;
   /// Each eliminated unknown in the free ones.
   llvm::StringMap<Expr> solved;
   std::vector<Pending> pending;
