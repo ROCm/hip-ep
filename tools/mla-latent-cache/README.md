@@ -20,9 +20,9 @@ Half of each converted cache is the unused value cache, see
 [Limitations](#limitations).
 
 On gfx1151 (Strix Halo), decode at a 16k text context gets 2.6x faster on
-Mistral-Small-4 (26.3 instead of 68.4 ms per token) and 2.9x on GLM-4.7-Flash
-(31.5 instead of 90.6 ms). Prefill is at most about 1.7% slower (at 16k). At
-a 128-token context, decode is 1.3% slower on Mistral-Small-4 and 8.6% slower
+Mistral-Small-4 (26.3 instead of 68.5 ms per token) and 2.9x on GLM-4.7-Flash
+(31.4 instead of 90.7 ms). Prefill is at most about 1.7% slower (at 16k). At
+a 128-token context, decode is 0.9% slower on Mistral-Small-4 and 8.5% slower
 on GLM-4.7-Flash; see [Measuring](#measuring).
 
 ## What it does
@@ -143,10 +143,10 @@ Rep 1, decode in ms per token (median of 64 steps), prefill in seconds:
 
 | Model | 128: prefill | 128: decode | 2048: prefill | 2048: decode | 16384: prefill | 16384: decode |
 |---|---:|---:|---:|---:|---:|---:|
-| Mistral-Small-4 export | 0.242 | 23.31 | 1.42 | 28.70 | 11.52 | 68.44 |
-| Mistral-Small-4 MLA | 0.237 | 23.61 | 1.41 | 24.30 | 11.71 | 26.33 |
-| GLM-4.7-Flash export | 0.114 | 20.01 | 1.02 | 29.05 | 15.31 | 90.63 |
-| GLM-4.7-Flash MLA | 0.112 | 21.74 | 0.96 | 22.98 | 15.55 | 31.48 |
+| Mistral-Small-4 export | 0.242 | 23.32 | 1.41 | 28.72 | 11.50 | 68.49 |
+| Mistral-Small-4 MLA | 0.237 | 23.53 | 1.41 | 24.26 | 11.70 | 26.31 |
+| GLM-4.7-Flash export | 0.115 | 19.99 | 1.03 | 28.92 | 15.41 | 90.66 |
+| GLM-4.7-Flash MLA | 0.112 | 21.68 | 0.96 | 22.93 | 15.55 | 31.35 |
 
 Each row is the mean of two interleaved rounds, all on one hip-ep build with
 #2292 and #2293. GLM-4.7-Flash takes the decomposed decode path here. On an
