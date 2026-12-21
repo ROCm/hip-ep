@@ -102,11 +102,16 @@ rule was qualified on.
 `sweep/sweep.py` measures the sources the tables are generated from, with
 the protocol of the shipped sources: kernel times from a rocprofv3 trace,
 weights rotating through copies of at least 128 MiB so every launch reads
-them from memory, a warm-up of at least 200 launches and 0.3 s (shorter
-warm-ups leave short kernels in unsettled clock states), 5 samples per point
+them from memory, a warm-up of at least 200 launches that runs until its
+measured time reaches 0.3 s (shorter warm-ups leave short kernels in unsettled
+clock states), 5 samples per point
 and 25 where a point is re-measured, every launch checked against its CPU
-prediction and every output against a sampled float64 reference. `sweep.py --help`, and each
-stage's `--help`, give the inputs, outputs and requirements.
+prediction and every output against a sampled float64 reference. The runner
+(`test-loom-packed-device`) reports the version of this measurement protocol;
+the build stage installs the runner it builds, and the time stage refuses a
+runner, a timed point or a finished unit of another version, so a resumed
+sweep never mixes protocols. `sweep.py --help`, and each stage's `--help`,
+give the inputs, outputs and requirements.
 
 It needs a hip-ep build configured with `-DHIP_EP_ENABLE_LOOM=ON` and the
 Loom tests (its `CMakeCache.txt` supplies the mlir-translate, clang, gguf-py

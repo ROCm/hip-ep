@@ -33,19 +33,24 @@
 //     Checks each M as run-files does, then times it: the weights rotate
 //     through device copies totalling at least <cold bytes> (so each launch
 //     reads them from memory), <warmups> launches bring the clocks up
-//     (<count>:<seconds> runs at least <seconds> of launches: the first 20
-//     are timed with HIP events to estimate one, and the warm-up runs
-//     max(<count>, <seconds> / that time) launches; each M prints the count
-//     it ran), and
+//     (<count>:<seconds> runs at least <count> launches and keeps launching
+//     in batches until the warm-up's time, measured with HIP events from its
+//     first launch, reaches <seconds>; each M prints the count it ran and
+//     the measured seconds), and
 //     each of <samples> launches is timed with HIP events on the stream.
 //     The rotation continues across the M values, so no M starts on a copy
 //     the previous M left in the cache. Prints one JSON line per M, with
-//     the bytes one launch reads (weights, activations) and writes (output).
+//     the bytes one launch reads (weights, activations) and writes (output)
+//     and the measurement protocol version.
 //     The event time includes the host work of each launch (the grid function,
 //     kernel argument packing and launch latency); for kernel time, trace the
 //     run with rocprofv3: each M idles 250 ms before its launches so its
 //     dispatches form one segment of 1 + <warmups> + <samples> launches,
 //     with the warm-up count printed for that M.
+//   test-loom-packed-device protocol
+//     Without a GPU: prints {"protocol": <version>}, the version of the time
+//     modes' measurement protocol. The tuning sweep refuses a runner that
+//     reports another version than its own (Tuning/sweep/config.py).
 //   test-loom-packed-device predict <image.bin> <grid.so> <m>...
 //     Without a GPU, as grid: one JSON line per M with the selected entry,
 //     its dispatch index, grid (workgroups), workgroup size and a hash of
@@ -343,6 +348,13 @@ struct WarmUp {
   double seconds = 0;
 };
 
+/// The version of the time modes' measurement protocol. `protocol` prints it
+/// and every timed M reports it, so the tuning sweep can refuse a runner built
+/// from other sources (Tuning/sweep/config.py, MEASUREMENT_PROTOCOL).
+/// Version 2: the warm-up runs until its measured time reaches the floor of
+/// <count>:<seconds>, and each M reports the launches and seconds it ran.
+constexpr int measurementProtocol = 2;
+
 bool parseWarmUp(const std::string &text, WarmUp &warmUp) {
   // Each field must be a complete number: "200:x", "abc" or "200:" are
   // rejected rather than read as 200:0 or 0 launches.
@@ -368,33 +380,49 @@ bool parseWarmUp(const std::string &text, WarmUp &warmUp) {
   return true;
 }
 
-/// Runs the warm-up launches (|launch| takes the launch index) and returns
-/// their count. With a time floor, the first launches are timed with |start|
-/// and |stop| to estimate one launch, and the warm-up runs
-/// max(launches, seconds / that time) launches.
+/// The warm-up one M ran: its launch count and its time, measured with HIP
+/// events from before the first launch to after the last.
+struct WarmUpRun {
+  int launches = 0;
+  double seconds = 0;
+};
+
+/// Runs the warm-up launches (|launch| takes the launch index): at least
+/// warmUp.launches, and in batches until the time measured with |start| and
+/// |stop| reaches warmUp.seconds. The first batch of a timed warm-up has
+/// probeLaunches launches; each later batch is sized from the time per launch
+/// measured so far. While the clocks ramp, that estimate runs long and a
+/// batch falls short of the floor, so the loop measures again rather than
+/// trusting it. maximumLaunches caps the warm-up.
 template <typename Launch>
-int warmUpLaunches(const WarmUp &warmUp, Launch &&launch, int32_t &status,
-                   hipEvent_t start, hipEvent_t stop) {
+WarmUpRun warmUpLaunches(const WarmUp &warmUp, Launch &&launch,
+                         int32_t &status, hipEvent_t start, hipEvent_t stop) {
   constexpr int probeLaunches = 20;
   constexpr int maximumLaunches = 1000000;
-  int launches = warmUp.launches;
-  int done = 0;
-  if (warmUp.seconds > 0) {
-    HIP_OK(hipEventRecord(start, packed_test::stream));
-    for (; done < probeLaunches; ++done)
-      status |= launch(done);
+  WarmUpRun done;
+  int batch = warmUp.seconds > 0 ? probeLaunches : warmUp.launches;
+  HIP_OK(hipEventRecord(start, packed_test::stream));
+  while (true) {
+    for (int i = 0; i < batch; ++i)
+      status |= launch(done.launches++);
     HIP_OK(hipEventRecord(stop, packed_test::stream));
     HIP_OK(hipEventSynchronize(stop));
     float ms = 0;
     HIP_OK(hipEventElapsedTime(&ms, start, stop));
-    const double perLaunch = std::max(ms / 1000.0 / probeLaunches, 1e-9);
-    const double needed = std::ceil(warmUp.seconds / perLaunch);
-    launches = std::max(
-        launches, static_cast<int>(std::min<double>(needed, maximumLaunches)));
+    done.seconds = ms / 1000.0;
+    const bool countReached = done.launches >= warmUp.launches;
+    if ((countReached && done.seconds >= warmUp.seconds) ||
+        done.launches >= maximumLaunches)
+      return done;
+    const double perLaunch =
+        std::max(done.seconds / std::max(done.launches, 1), 1e-9);
+    const double forTime =
+        std::ceil(std::max(warmUp.seconds - done.seconds, 0.0) / perLaunch);
+    const double forCount = warmUp.launches - done.launches;
+    const double needed = std::max({forTime, forCount, 1.0});
+    batch = static_cast<int>(
+        std::min<double>(needed, maximumLaunches - done.launches));
   }
-  for (; done < launches; ++done)
-    status |= launch(done);
-  return done;
 }
 
 template <typename T> std::vector<T> readValues(const std::string &path) {
@@ -581,7 +609,9 @@ int timeFiles(char **argv, int argc) {
           deviceWeights[(nextCopy + i) % copies], dy, m, m);
     };
     int32_t status = 0;
-    const int warmups = warmUpLaunches(warmUp, run, status, start, stop);
+    const WarmUpRun warmUpRun =
+        warmUpLaunches(warmUp, run, status, start, stop);
+    const int warmups = warmUpRun.launches;
     std::vector<double> times;
     for (int i = 0; i < samples; ++i) {
       HIP_OK(hipEventRecord(start, packed_test::stream));
@@ -610,11 +640,14 @@ int timeFiles(char **argv, int argc) {
                 sorted[sorted.size() / 2]);
     for (size_t i = 0; i < times.size(); ++i)
       std::printf("%s%.3f", i ? ", " : "", times[i]);
-    std::printf("], \"warmups\": %d, \"samples\": %d, \"weight_copies\": %lld, "
+    std::printf("], \"protocol\": %d, \"warmups\": %d, \"warmup_seconds\": "
+                "%.4f, \"warmup_floor_seconds\": %.4f, \"samples\": %d, "
+                "\"weight_copies\": %lld, "
                 "\"first_copy\": %lld, \"weight_bytes\": %lld, "
                 "\"activation_bytes\": %lld, \"output_bytes\": %lld, "
                 "\"timing\": \"hip-events-including-host-launch\"}\n",
-                warmups, samples, static_cast<long long>(copies),
+                measurementProtocol, warmups, warmUpRun.seconds,
+                warmUp.seconds, samples, static_cast<long long>(copies),
                 static_cast<long long>(firstCopy),
                 static_cast<long long>(weights.size()),
                 static_cast<long long>(a.size()),
@@ -705,9 +738,10 @@ int timeSampled(char **argv, int argc) {
     }
     const int64_t nonFinite = countNonFinite(*y, element);
     if (nonFinite != 0) {
-      std::printf("{\"m\": %lld, \"nonfinite\": %lld, \"error\": "
-                  "\"non-finite output\"}\n",
-                  static_cast<long long>(m), static_cast<long long>(nonFinite));
+      std::printf("{\"m\": %lld, \"protocol\": %d, \"nonfinite\": %lld, "
+                  "\"error\": \"non-finite output\"}\n",
+                  static_cast<long long>(m), measurementProtocol,
+                  static_cast<long long>(nonFinite));
       std::fflush(stdout);
       ++failures;
       continue;
@@ -746,8 +780,9 @@ int timeSampled(char **argv, int argc) {
                                 deviceWeights[next++ % copies], dy, m, m);
     };
     int32_t status = 0;
-    const int warmups = warmUpLaunches(
+    const WarmUpRun warmUpRun = warmUpLaunches(
         warmUp, [&](int) { return run(); }, status, start, stop);
+    const int warmups = warmUpRun.launches;
     std::vector<double> times;
     for (int i = 0; i < samples; ++i) {
       HIP_OK(hipEventRecord(start, packed_test::stream));
@@ -772,9 +807,12 @@ int timeSampled(char **argv, int argc) {
                 static_cast<long long>(m), sorted[sorted.size() / 2]);
     for (size_t i = 0; i < times.size(); ++i)
       std::printf("%s%.3f", i ? ", " : "", times[i]);
-    std::printf("], \"warmups\": %d, \"samples\": %d, \"weight_copies\": "
-                "%lld, \"kept\": %zu, \"nonfinite\": 0}\n",
-                warmups, samples, static_cast<long long>(copies), kept.size());
+    std::printf("], \"protocol\": %d, \"warmups\": %d, \"warmup_seconds\": "
+                "%.4f, \"warmup_floor_seconds\": %.4f, \"samples\": %d, "
+                "\"weight_copies\": %lld, \"kept\": %zu, \"nonfinite\": 0}\n",
+                measurementProtocol, warmups, warmUpRun.seconds,
+                warmUp.seconds, samples, static_cast<long long>(copies),
+                kept.size());
     std::fflush(stdout);
   }
   for (void *copy : deviceWeights)
@@ -920,6 +958,10 @@ int main(int argc, char **argv) {
     return selectGrids(argv, argc);
   if (argc >= 5 && std::string(argv[1]) == "predict")
     return predictLaunches(argv, argc);
+  if (argc == 2 && std::string(argv[1]) == "protocol") {
+    std::printf("{\"protocol\": %d}\n", measurementProtocol);
+    return 0;
+  }
   if (argc == 2 && std::string(argv[1]) == "device") {
     // No GPU is a skip (exit 77) for the tests that ask; any other error
     // fails them.

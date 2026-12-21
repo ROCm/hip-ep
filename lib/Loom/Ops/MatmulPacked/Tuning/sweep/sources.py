@@ -27,7 +27,13 @@ import hashlib
 import io
 import json
 
-from config import COLD_BYTES, WARMUP_SECONDS, WARMUPS, source_commit
+from config import (
+    COLD_BYTES,
+    MEASUREMENT_PROTOCOL,
+    WARMUP_SECONDS,
+    WARMUPS,
+    source_commit,
+)
 
 F32_POLICY = "packed_matmul.f32_io.f16_operands.accum_f32.tree"
 
@@ -125,7 +131,8 @@ def run(settings, tag, sources_dir, encodings=None):
         "builds": builds,
         "protocol": {
             "timing": "rocprofv3 kernel time, median of the samples",
-            "warmups": f"at least {WARMUPS} launches and {WARMUP_SECONDS} s per M (the runner sizes it from its first launches)",
+            "warmups": f"at least {WARMUPS} launches, then until the warm-up's measured time reaches {WARMUP_SECONDS} s, per M",
+            "measurement_protocol": MEASUREMENT_PROTOCOL,
             "cold_bytes": COLD_BYTES,
             "samples": "5 per point; 25 where the resample stage selected it",
             "launches": "every launch checked against its CPU prediction",
