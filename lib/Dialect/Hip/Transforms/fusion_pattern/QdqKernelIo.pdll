@@ -1,0 +1,84 @@
+//===- QdqKernelIo.pdll ---------------------------------------------------===//
+//
+// A dequantize / float op / quantize chain becomes the op with quantized
+// I/O: its kernel dequantizes each element it reads and quantizes each
+// element it writes, in registers, instead of three launches through two
+// float tensors.
+//
+// Included by HipFusionTransformPatterns.pdll, which declares the native
+// helpers used below. Not compilable on its own.
+//
+// The op keeps its name, operands and attributes and gains the four qdq_*
+// attributes (Hip_QdqIoAttrs in HipOps.td). The op is left unnamed here, so
+// giving another kernel quantized I/O is one entry in the list behind
+// CanFuseQdqIntoKernel (hasQdqIoKernel) rather than another pattern and
+// another fused op.
+//
+// The op computes new values, so unlike the eliminations of
+// QdqRoundTrip.pdll the two ends may carry different parameters.
+//===----------------------------------------------------------------------===//
+
+// Benefit below the eliminations of QdqRoundTrip.pdll (10): where a matching
+// pair around an op can simply go away, that is the better rewrite.
+Pattern HipQdqKernelIo with benefit(9) {
+  let dq = op<hip.dequantize_linear>(ctx: Value, input: Value,
+                                     input_scale: Value,
+                                     input_tail: ValueRange);
+  // Unnamed: `ctx` at operand 0 pins this to a hip op, the dequantized tensor
+  // is its data input, and the trailing range absorbs the other operands and
+  // the init, which the native rewrite finds through the DPS interface.
+  let kernel_op = op<>(ctx, dq.0, kernel_tail: ValueRange);
+  let q = op<hip.quantize_linear>(ctx, kernel_op.0, output_scale: Value,
+                                  output_tail: ValueRange);
+
+  // One constraint: the op list, the storage types, the per-tensor
+  // parameters and the single reader of the float result (a second one would
+  // keep the float chain alive beside the fused op).
+  CanFuseQdqIntoKernel(dq, kernel_op, q);
+
+  rewrite q with {
+    let fused = CreateQdqKernelOp(dq, kernel_op, q);
+    replace q with fused;
+  };
+}
+
+// The same for an op with two data inputs that each come from a dequantize
+// (the two addends of a residual layer norm): both stay codes, each with its
+// own parameters. The list is behind CanFuseTwoInputQdqIntoKernel
+// (hasTwoInputQdqIoKernel).
+Pattern HipQdqKernelIoTwoInputs with benefit(9) {
+  let dq_a = op<hip.dequantize_linear>(ctx: Value, input_a: Value,
+                                       scale_a: Value, tail_a: ValueRange);
+  let dq_b = op<hip.dequantize_linear>(ctx, input_b: Value, scale_b: Value,
+                                       tail_b: ValueRange);
+  let kernel_op = op<>(ctx, dq_a.0, dq_b.0, kernel_tail: ValueRange);
+  let q = op<hip.quantize_linear>(ctx, kernel_op.0, output_scale: Value,
+                                  output_tail: ValueRange);
+
+  CanFuseTwoInputQdqIntoKernel(dq_a, dq_b, kernel_op, q);
+
+  rewrite q with {
+    let fused = CreateTwoInputQdqKernelOp(dq_a, dq_b, kernel_op, q);
+    replace q with fused;
+  };
+}
+
+// An average hip.global_pool is the mean over the spatial dims, and that
+// reduction has quantized I/O (hip.reduce_sum and hip.reduce_mean are in the
+// list above). The default flow reaches this pass with the op as converted,
+// so it is matched here and becomes hip.reduce_mean with the qdq_* attributes.
+Pattern HipQdqGlobalAveragePool with benefit(9) {
+  let dq = op<hip.dequantize_linear>(ctx: Value, input: Value,
+                                     input_scale: Value,
+                                     input_tail: ValueRange);
+  let pool = op<hip.global_pool>(ctx, dq.0, pool_init: Value);
+  let q = op<hip.quantize_linear>(ctx, pool.0, output_scale: Value,
+                                  output_tail: ValueRange);
+
+  CanFuseQdqGlobalAveragePool(dq, pool, q);
+
+  rewrite q with {
+    let fused = CreateQdqGlobalAverageMean(dq, pool, q);
+    replace q with fused;
+  };
+}

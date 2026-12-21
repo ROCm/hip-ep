@@ -10,10 +10,12 @@
 
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <climits>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <memory>
 #include <optional>
 #include <vector>
 
@@ -25,6 +27,9 @@
 #define WIN32_LEAN_AND_MEAN
 #endif
 #include <windows.h>
+#else
+#include <pthread.h>
+#include <unistd.h>
 #endif
 
 namespace {
@@ -74,8 +79,59 @@ size_t physicalMemoryBytes() {
   if (GlobalMemoryStatusEx(&status)) {
     return static_cast<size_t>(status.ullTotalPhys);
   }
+#else
+  const long pages = sysconf(_SC_PHYS_PAGES);
+  const long page = sysconf(_SC_PAGE_SIZE);
+  if (pages > 0 && page > 0) {
+    return static_cast<size_t>(pages) * static_cast<size_t>(page);
+  }
 #endif
   return 0;
+}
+
+// 0 when unknown.
+size_t availablePhysicalMemoryBytes() {
+#ifdef _WIN32
+  MEMORYSTATUSEX status = {};
+  status.dwLength = sizeof(status);
+  if (GlobalMemoryStatusEx(&status)) {
+    return static_cast<size_t>(status.ullAvailPhys);
+  }
+#else
+  // MemAvailable counts reclaimable page cache, unlike _SC_AVPHYS_PAGES.
+  size_t kb = 0;
+  if (std::FILE *f = std::fopen("/proc/meminfo", "r")) {
+    char line[128];
+    while (std::fgets(line, sizeof(line), f)) {
+      if (std::sscanf(line, "MemAvailable: %zu kB", &kb) == 1) {
+        break;
+      }
+    }
+    std::fclose(f);
+  }
+  return kb * 1024;
+#endif
+  return 0;
+}
+
+// Bytes of pinned host memory for the expert tables of nodes served by the
+// slot cache. The provider option qmoe_expert_ddr_budget_mb sets it and 0
+// turns it off; otherwise it is the available physical memory, measured after
+// the slot pools are allocated, minus the larger of 4 GiB and a quarter of
+// physical memory.
+int64_t ddrBudget(RuntimeState *state) {
+  const char *v =
+      hipdnn_ep_runtime_get_provider_option(state, "qmoe_expert_ddr_budget_mb");
+  if (v && std::strcmp(v, "0") == 0) {
+    return 0;
+  }
+  int64_t budget = optionBytes(state, "qmoe_expert_ddr_budget_mb");
+  if (budget <= 0) {
+    const int64_t physical = static_cast<int64_t>(physicalMemoryBytes());
+    const int64_t keep = std::max<int64_t>(4ll << 30, physical / 4);
+    budget = static_cast<int64_t>(availablePhysicalMemoryBytes()) - keep;
+  }
+  return std::max<int64_t>(budget, 0);
 }
 
 // Largest single hipMalloc that succeeds right now. Each attempt is freed, so
@@ -190,6 +246,25 @@ struct Cache {
   std::vector<void *> node_base;
   std::vector<std::array<char *, kSegments>> node_seg;
 
+  // Pinned host copy of each of the first host_nodes nodes' expert tables,
+  // laid out like the resident tables. The pin thread publishes a node's copy
+  // once allocated; until then, and for the other nodes, misses read the file.
+  // An expert's rows are read from the file on its first miss and marked in
+  // host_filled, which only the stream thread touches.
+  std::unique_ptr<std::atomic<uint8_t *>[]> node_host;
+  int64_t host_nodes = 0;
+  size_t host_table_bytes = 0;
+  size_t host_seg_off[kSegments] = {};
+  std::vector<uint8_t> host_filled;
+  int pin_device = 0;
+  std::atomic<bool> pin_stop{false};
+#ifdef _WIN32
+  HANDLE pin_thread = nullptr;
+#else
+  pthread_t pin_thread{};
+  bool pin_started = false;
+#endif
+
   int32_t *host_idx = nullptr;
   size_t host_idx_cap = 0;
   uint8_t *staging = nullptr;
@@ -203,6 +278,17 @@ void destroyCache(RuntimeState *state) {
   if (!c) {
     return;
   }
+  c->pin_stop.store(true, std::memory_order_relaxed);
+#ifdef _WIN32
+  if (c->pin_thread) {
+    WaitForSingleObject(c->pin_thread, INFINITE);
+    CloseHandle(c->pin_thread);
+  }
+#else
+  if (c->pin_started) {
+    pthread_join(c->pin_thread, nullptr);
+  }
+#endif
   for (Pool &p : c->pools) {
     if (p.base) {
       (void)hipFree(p.base);
@@ -211,6 +297,11 @@ void destroyCache(RuntimeState *state) {
   for (void *base : c->node_base) {
     if (base) {
       (void)hipFree(base);
+    }
+  }
+  for (int64_t n = 0; n < c->host_nodes; ++n) {
+    if (uint8_t *host = c->node_host[n].load(std::memory_order_acquire)) {
+      (void)hipHostFree(host);
     }
   }
   if (c->host_idx) {
@@ -226,6 +317,41 @@ void destroyCache(RuntimeState *state) {
   state->qmoe_expert_cache = nullptr;
   state->qmoe_expert_cache_destroy = nullptr;
 }
+
+// Pinning a full set of tables takes seconds, so it runs off the stream thread.
+void pinTables(Cache *c) {
+  if (hipSetDevice(c->pin_device) != hipSuccess) {
+    fprintf(stderr, "[QMoE offload] pinned copy not started: hipSetDevice "
+                    "failed\n");
+    return;
+  }
+  for (int64_t n = 0;
+       n < c->host_nodes && !c->pin_stop.load(std::memory_order_relaxed); ++n) {
+    void *host = nullptr;
+    if (hipHostMalloc(&host, c->host_table_bytes, hipHostMallocDefault) !=
+        hipSuccess) {
+      fprintf(stderr,
+              "[QMoE offload] pinned copy stopped at node %lld of %lld: "
+              "hipHostMalloc of %zu bytes failed\n",
+              (long long)n, (long long)c->host_nodes, c->host_table_bytes);
+      return;
+    }
+    c->node_host[n].store(static_cast<uint8_t *>(host),
+                          std::memory_order_release);
+  }
+}
+
+#ifdef _WIN32
+DWORD WINAPI pinThread(LPVOID arg) {
+  pinTables(static_cast<Cache *>(arg));
+  return 0;
+}
+#else
+void *pinThread(void *arg) {
+  pinTables(static_cast<Cache *>(arg));
+  return nullptr;
+}
+#endif
 
 int growPinned(void **buf, size_t *cap, size_t need) {
   if (need <= *cap) {
@@ -306,7 +432,6 @@ Cache *createCache(RuntimeState *state, const int64_t constants[kSegments],
   const int64_t all = num_nodes * num_experts;
   const size_t resident_bytes =
       bytesForSlots(num_experts, c->seg_bytes) * static_cast<size_t>(num_nodes);
-  const int64_t host_budget = optionBytes(state, "qmoe_expert_host_budget_mb");
   int64_t budget = optionBytes(state, "qmoe_expert_gpu_budget_mb");
   bool probed_budget = false;
   if (budget <= 0) {
@@ -337,8 +462,7 @@ Cache *createCache(RuntimeState *state, const int64_t constants[kSegments],
           total_bytes > 0 ? total_bytes : static_cast<size_t>(16ull << 30);
       // hipMalloc can succeed past what the machine can back; never probe
       // beyond physical memory.
-      const size_t physical = host_budget > 0 ? static_cast<size_t>(host_budget)
-                                              : physicalMemoryBytes();
+      const size_t physical = physicalMemoryBytes();
       if (physical > static_cast<size_t>(kReserveBytes)) {
         upper = std::min(upper, physical - static_cast<size_t>(kReserveBytes));
       }
@@ -346,10 +470,6 @@ Cache *createCache(RuntimeState *state, const int64_t constants[kSegments],
       budget = static_cast<int64_t>(probed) - kReserveBytes;
       probed_budget = true;
     }
-  }
-  // On an iGPU, device allocations come out of host memory.
-  if (host_budget > 0) {
-    budget = std::min(budget, host_budget - kReserveBytes);
   }
   // A probed budget can exceed what an iGPU carve-out backs, so it only sizes
   // a slot cache and never selects resident tables.
@@ -418,14 +538,49 @@ Cache *createCache(RuntimeState *state, const int64_t constants[kSegments],
     }
   }
   if (!c->resident) {
+    c->host_table_bytes = resident_bytes / num_nodes;
+    size_t off = 0;
+    for (int j = 0; j < kSegments; ++j) {
+      c->host_seg_off[j] = off;
+      off += alignUp(static_cast<size_t>(num_experts * c->seg_bytes[j]));
+    }
+    c->host_nodes = std::min<int64_t>(
+        num_nodes,
+        ddrBudget(state) / static_cast<int64_t>(c->host_table_bytes));
+    if (c->host_nodes > 0) {
+      c->node_host.reset(new std::atomic<uint8_t *>[c->host_nodes]);
+      for (int64_t n = 0; n < c->host_nodes; ++n) {
+        c->node_host[n].store(nullptr, std::memory_order_relaxed);
+      }
+      c->host_filled.assign(c->host_nodes * num_experts, 0);
+      bool started = hipGetDevice(&c->pin_device) == hipSuccess;
+#ifdef _WIN32
+      if (started) {
+        c->pin_thread = CreateThread(nullptr, 0, pinThread, c, 0, nullptr);
+        started = c->pin_thread != nullptr;
+      }
+#else
+      if (started) {
+        c->pin_started =
+            pthread_create(&c->pin_thread, nullptr, pinThread, c) == 0;
+        started = c->pin_started;
+      }
+#endif
+      if (!started) {
+        fprintf(stderr, "[QMoE offload] pinned copy not started\n");
+      }
+    }
     // Unconditional: decode through the slot cache is much slower than with
     // resident experts, and nothing else tells the user which one ran.
     fprintf(stderr,
             "[QMoE offload] warning: expert tables need %zu bytes but %lld "
             "bytes are available; serving %lld experts from %lld slots in "
-            "%lld pools\n",
+            "%lld pools; %lld of %lld nodes keep their tables in %zu bytes "
+            "of pinned host memory, pinned in the background\n",
             resident_bytes, (long long)std::max<int64_t>(budget, 0),
-            (long long)all, (long long)total, (long long)n_pools);
+            (long long)all, (long long)total, (long long)n_pools,
+            (long long)c->host_nodes, (long long)num_nodes,
+            static_cast<size_t>(c->host_nodes) * c->host_table_bytes);
   }
 
   state->qmoe_expert_cache = c;
@@ -563,11 +718,81 @@ int loadBatch(RuntimeState *state, Cache *c, int64_t node, Pool &pool,
   return 0;
 }
 
+// Pinned rows are written once, before their first copy, and never reused for
+// another expert, so in-flight copies need no synchronization.
+int loadFromHost(RuntimeState *state, Cache *c, int64_t node, Pool &pool,
+                 hipStream_t stream, uint8_t *host) {
+  const int64_t base = node * c->num_experts;
+  const auto &misses = c->misses;
+  const size_t nm = misses.size();
+  for (int j = 0; j < kSegments; ++j) {
+    const size_t sb = static_cast<size_t>(c->seg_bytes[j]);
+    if (sb == 0) {
+      continue;
+    }
+    const DiskConstant &dc = state->disk_constants[c->node_constants[node][j]];
+    uint8_t *table = host + c->host_seg_off[j];
+    for (size_t m = 0; m < nm;) {
+      const int32_t e = misses[m].second;
+      if (c->host_filled[base + e]) {
+        ++m;
+        continue;
+      }
+      size_t run = 1;
+      while (m + run < nm &&
+             misses[m + run].second == e + static_cast<int32_t>(run) &&
+             !c->host_filled[base + e + static_cast<int64_t>(run)]) {
+        ++run;
+      }
+      if (readTable(c, dc, static_cast<int64_t>(e) * sb, table + e * sb,
+                    run * sb) != 0) {
+        return -1;
+      }
+      m += run;
+    }
+  }
+  for (const auto &miss : misses) {
+    c->host_filled[base + miss.second] = 1;
+  }
+  for (size_t m = 0; m < nm;) {
+    size_t run = 1;
+    while (m + run < nm &&
+           misses[m + run].first ==
+               misses[m].first + static_cast<int32_t>(run) &&
+           misses[m + run].second ==
+               misses[m].second + static_cast<int32_t>(run)) {
+      ++run;
+    }
+    for (int j = 0; j < kSegments; ++j) {
+      const size_t sb = static_cast<size_t>(c->seg_bytes[j]);
+      if (sb == 0) {
+        continue;
+      }
+      if (hipMemcpyAsync(
+              pool.seg[j] + static_cast<size_t>(misses[m].first) * sb,
+              host + c->host_seg_off[j] +
+                  static_cast<size_t>(misses[m].second) * sb,
+              run * sb, hipMemcpyHostToDevice, stream) != hipSuccess) {
+        fprintf(stderr, "[QMoE offload] expert upload failed\n");
+        return -1;
+      }
+    }
+    m += run;
+  }
+  return 0;
+}
+
 int loadMisses(RuntimeState *state, Cache *c, int64_t node, Pool &pool,
                hipStream_t stream) {
   // Expert order makes adjacent misses one contiguous read per segment.
   std::sort(c->misses.begin(), c->misses.end(),
             [](const auto &a, const auto &b) { return a.second < b.second; });
+  uint8_t *host = node < c->host_nodes
+                      ? c->node_host[node].load(std::memory_order_acquire)
+                      : nullptr;
+  if (host) {
+    return loadFromHost(state, c, node, pool, stream, host);
+  }
   const size_t nm = c->misses.size();
   const size_t batch =
       std::max<size_t>(1, kUploadChunk / static_cast<size_t>(c->expert_bytes));
@@ -624,9 +849,7 @@ int prepareSlots(PrepareCtx *ctx, void *d_expert_indices, void *d_order_ids,
     missing += c->key_slot[base + e] < 0;
   }
 
-  // The slot hook knows the row count. A single row supplies decode
-  // evidence, while multi-row calls still advance the layer visit clock.
-  c->eviction->observe(node, k, num_tokens == 1, c->demand);
+  c->eviction->observe(node, k, c->demand);
   const size_t evictions = missing - std::min(missing, pool.free_slots.size());
   if (!c->eviction->selectVictims(node, k, pool.owner, c->demanded, evictions,
                                   c->victims)) {

@@ -1,0 +1,92 @@
+// Copyright (C) 2026 Advanced Micro Devices, Inc. All rights reserved.
+// Licensed under the MIT License.
+
+// Two output columns share the native K-block traversal and activation loads.
+// The existing block contraction owns decoding, rounding and FMA order.
+// The caller supplies a live first column; partial pairs clamp the second.
+// Return two lane partials. The kernel owns subgroup reduction and suppresses the absent column's store.
+// Activations use the selected storage type; weights retain their native block layout.
+// be counts weights per block; bs and ps count bytes. row and col count matrix rows and output columns.
+// K must contain complete blocks. The caller supplies a wave width divisible by lanes_per_block.
+// This helper has no shared-memory allocation or workgroup barrier.
+func.decl @hip_dot_block(%format: index, %as: index, %bs: index, %ts: index,
+    %be: index, %packet: index, %within: index, %stride: index,
+    %half_storage: i1, %half_operands: i1, %single_row: i1, %single_column: i1, %reuse_row_block: i1, %packed_coefficients: i1, %row_origin: index,
+    %packed: view<[%bs]xi8>, %t: view<[%ts]xi8>,
+    %a: buffer, %accumulator: vector<4xf32>) -> (vector<4xf32>)
+
+// Two independent contractions over one activation row: column col_0 of b_0 and
+// column col_1 of b_1. Both views share one packed layout and byte size.
+func.def public inline @hip_dot_native_columns(%format: index, %k: index, %row: index, %lane: index, %wave_width: index, %as: index, %ps: index, %bs: index, %ts: index, %be: index, %outer_unroll: index, %large_block_lanes: index, %half_storage: i1, %half_operands: i1, %a: buffer, %b_0: view<[%ps]xi8>, %col_0: index, %b_1: view<[%ps]xi8>, %col_1: index, %t: view<[%ts]xi8>) -> (f32, f32) {
+  %single_row = scalar.constant true : i1
+  %single_column = scalar.constant false : i1
+  %packed_coefficients = scalar.constant false : i1
+  %c0 = index.constant 0 : index
+  %c1 = index.constant 1 : index
+  %c4 = index.constant 4 : index
+  %c32 = index.constant 32 : index
+  // Four lanes share a K32 block. Larger blocks use the caller's static lane count.
+  // Each lane starts with four adjacent elements and advances by four times that lane count.
+  %small = index.cmp eq, %be, %c32 : index
+  %lanes_per_block = scf.select %small, %c4, %large_block_lanes : index
+  %blocks_per_wave = index.div %wave_width, %lanes_per_block : index
+  %round = index.sub %blocks_per_wave, %c1 : index
+  %stride = index.mul %lanes_per_block, %c4 : index
+  %lane_block = index.div %lane, %lanes_per_block : index
+  %lane_packet = index.rem %lane, %lanes_per_block : index
+  %within = index.mul %lane_packet, %c4 : index
+  %blocks = index.div %k, %be : index
+  %rounded = index.add %blocks, %round : index
+  %tiles = index.div %rounded, %blocks_per_wave : index
+  %row_origin = index.mul %row, %k : index
+  %zero = vector.splatf 0.0 : vector<4xf32>
+  // Traverse block tiles in ascending order. A partial final tile skips invalid block reads.
+  // Inline both contractions with the same activation addresses and independent accumulator chains.
+  // Native-code inspection is required to establish whether the compiler shares those loads.
+  // outer_unroll changes loop scheduling; it does not permit a different sum order.
+  %sum_0, %sum_1 = scf.for %tile = [%c0 to %tiles step %c1](%acc_0 = %zero : vector<4xf32>, %acc_1 = %zero : vector<4xf32>) -> (vector<4xf32>, vector<4xf32>) unroll(%outer_unroll) {
+    %packet = index.madd %tile, %blocks_per_wave, %lane_block : index
+    %valid = index.cmp ult, %packet, %blocks : index
+    %next0, %next1 = scf.if %valid -> (vector<4xf32>, vector<4xf32>) {
+      %block_index_0 = index.madd %col_0, %blocks, %packet : index
+      %offset_0 = index.mul %block_index_0, %bs : index
+      %packed_0 = view.subview %b_0[%offset_0] : view<[%ps]xi8> -> view<[%bs]xi8>
+      %block_sum_0 = func.call @hip_dot_block(%format, %k, %bs, %ts, %be, %packet, %within, %stride, %half_storage, %half_operands, %single_row, %single_column, %single_row, %packed_coefficients, %row_origin, %packed_0, %t, %a, %acc_0) : (index, index, index, index, index, index, index, index, i1, i1, i1, i1, i1, i1, index, view<[%bs]xi8>, view<[%ts]xi8>, buffer, vector<4xf32>) -> (vector<4xf32>)
+      %block_index_1 = index.madd %col_1, %blocks, %packet : index
+      %offset_1 = index.mul %block_index_1, %bs : index
+      %packed_1 = view.subview %b_1[%offset_1] : view<[%ps]xi8> -> view<[%bs]xi8>
+      %block_sum_1 = func.call @hip_dot_block(%format, %k, %bs, %ts, %be, %packet, %within, %stride, %half_storage, %half_operands, %single_row, %single_column, %single_row, %packed_coefficients, %row_origin, %packed_1, %t, %a, %acc_1) : (index, index, index, index, index, index, index, index, i1, i1, i1, i1, i1, i1, index, view<[%bs]xi8>, view<[%ts]xi8>, buffer, vector<4xf32>) -> (vector<4xf32>)
+      scf.yield %block_sum_0, %block_sum_1 : vector<4xf32>, vector<4xf32>
+    } else {
+      scf.yield %acc_0, %acc_1 : vector<4xf32>, vector<4xf32>
+    }
+    scf.yield %next0, %next1 : vector<4xf32>, vector<4xf32>
+  }
+  // Collapse each lane's four accumulators as (v0+v1)+(v2+v3), before the caller's wave reduction.
+  %v0_0 = vector.extract %sum_0[0] : vector<4xf32> -> f32
+  %v1_0 = vector.extract %sum_0[1] : vector<4xf32> -> f32
+  %v2_0 = vector.extract %sum_0[2] : vector<4xf32> -> f32
+  %v3_0 = vector.extract %sum_0[3] : vector<4xf32> -> f32
+  %s01_0 = scalar.addf %v0_0, %v1_0 : f32
+  %s23_0 = scalar.addf %v2_0, %v3_0 : f32
+  %result_0 = scalar.addf %s01_0, %s23_0 : f32
+  %v0_1 = vector.extract %sum_1[0] : vector<4xf32> -> f32
+  %v1_1 = vector.extract %sum_1[1] : vector<4xf32> -> f32
+  %v2_1 = vector.extract %sum_1[2] : vector<4xf32> -> f32
+  %v3_1 = vector.extract %sum_1[3] : vector<4xf32> -> f32
+  %s01_1 = scalar.addf %v0_1, %v1_1 : f32
+  %s23_1 = scalar.addf %v2_1, %v3_1 : f32
+  %result_1 = scalar.addf %s01_1, %s23_1 : f32
+  func.return %result_0, %result_1 : f32, f32
+}
+
+// Adjacent output columns col and col+1 of one weight view. A partial final
+// pair clamps the second column to col; the caller suppresses its store.
+func.def public inline @hip_dot_native_pair(%format: index, %k: index, %row: index, %col: index, %n: index, %lane: index, %wave_width: index, %as: index, %ps: index, %bs: index, %ts: index, %be: index, %outer_unroll: index, %large_block_lanes: index, %half_storage: i1, %half_operands: i1, %a: buffer, %b: view<[%ps]xi8>, %t: view<[%ts]xi8>) -> (f32, f32) {
+  %c1 = index.constant 1 : index
+  %next_col = index.add %col, %c1 : index
+  %valid_next_col = index.cmp ult, %next_col, %n : index
+  %col_1 = scf.select %valid_next_col, %next_col, %col : index
+  %p0, %p1 = func.call @hip_dot_native_columns(%format, %k, %row, %lane, %wave_width, %as, %ps, %bs, %ts, %be, %outer_unroll, %large_block_lanes, %half_storage, %half_operands, %a, %b, %col, %b, %col_1, %t) : (index, index, index, index, index, index, index, index, index, index, index, index, i1, i1, buffer, view<[%ps]xi8>, index, view<[%ps]xi8>, index, view<[%ts]xi8>) -> (f32, f32)
+  func.return %p0, %p1 : f32, f32
+}

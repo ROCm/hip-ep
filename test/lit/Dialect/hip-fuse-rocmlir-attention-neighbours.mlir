@@ -366,13 +366,15 @@ func.func @main_graph(%ctx: !hip.context, %q: tensor<2x8x32xf16>,
 
 // -----
 
-// A view and then pointwise ops on the result.
+// A view and then pointwise ops on the result. The kernel takes all three;
+// hip-hoist-pointwise-over-views first moves the unary op in front of the
+// view, onto the result of the anchor.
 
-// CHECK-LABEL: func.func @mlir_multi_head_attention_transpose_neg_add_0(
+// CHECK-LABEL: func.func @mlir_multi_head_attention_neg_transpose_add_0(
 // CHECK: %[[A:.*]] = hip.multi_head_attention(
-// CHECK: %[[T:.*]] = hip.transpose(%{{.*}}) ins(%[[A]] :
-// CHECK: %[[N:.*]] = hip.neg(%{{.*}}) ins(%[[T]] :
-// CHECK: %[[R:.*]] = hip.add(%{{.*}}) ins(%[[N]],
+// CHECK: %[[N:.*]] = hip.neg(%{{.*}}) ins(%[[A]] :
+// CHECK: %[[T:.*]] = hip.transpose(%{{.*}}) ins(%[[N]] :
+// CHECK: %[[R:.*]] = hip.add(%{{.*}}) ins(%[[T]],
 // CHECK-NEXT: return %[[R]]
 // CHECK-LABEL: func.func @main_graph
 // CHECK-NOT: hip.transpose
