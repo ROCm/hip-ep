@@ -26,6 +26,11 @@ name: Build required
 # and packed matmul it compiles, or a build file the job uses. push and
 # workflow_dispatch run it, so a change elsewhere that breaks the Loom build
 # still shows on main. Every fallback that builds also sets loom.
+#
+# pytorch gates linux-build.yml's PyTorch frontend job the same way
+# (is_pytorch_input below): a pull request or merge group runs it only for a
+# change to the frontend, its tests and wheel, or a build file the job uses.
+# push and workflow_dispatch run it, and so does every fallback that builds.
 on:
   workflow_call:
     outputs:
@@ -35,6 +40,9 @@ on:
       loom:
         description: true when the Loom backend job must run
         value: ${{ jobs.detect.outputs.loom }}
+      pytorch:
+        description: true when the PyTorch frontend job must run
+        value: ${{ jobs.detect.outputs.pytorch }}
 
 permissions:
   contents: read
@@ -45,6 +53,7 @@ jobs:
     outputs:
       run: ${{ steps.detect.outputs.run }}
       loom: ${{ steps.detect.outputs.loom }}
+      pytorch: ${{ steps.detect.outputs.pytorch }}
     steps:
       - name: Detect compile inputs
         id: detect
@@ -58,14 +67,17 @@ jobs:
           MQ_HEAD: ${{ github.event.merge_group.head_sha }}
         run: |
           set -euo pipefail
-          # build takes loom's value; only a classified diff passes false.
+          # build takes loom's and pytorch's values; only a classified diff
+          # passes false.
           build() {
             echo "run=true" >> "$GITHUB_OUTPUT"
             echo "loom=${1:-true}" >> "$GITHUB_OUTPUT"
+            echo "pytorch=${2:-true}" >> "$GITHUB_OUTPUT"
           }
           skip() {
             echo "run=false" >> "$GITHUB_OUTPUT"
             echo "loom=false" >> "$GITHUB_OUTPUT"
+            echo "pytorch=false" >> "$GITHUB_OUTPUT"
           }
           # A change to one of these can break the Loom build or its tests.
           is_loom_input() {
@@ -84,6 +96,24 @@ jobs:
               lib/Conversion/GgmlToHip/*) ;;
               test/lit/Conversion/ggml-to-hip/*) ;;
               test/lit/Pipeline/ggml/* | tools/ggml-tblgen/*) ;;
+              CMakeLists.txt | build.py | cmake/*) ;;
+              .github/workflows/linux-build.yml) ;;
+              .github/workflows/build-required.yml) ;;
+              *) return 1 ;;
+            esac
+          }
+
+          # A change to one of these can break the PyTorch frontend build,
+          # its wheel or its tests. The shared lowering and runtime are
+          # listed because the frontend compiles into them.
+          is_pytorch_input() {
+            case "$1" in
+              lib/Frontend/PyTorch/* | test/lit/Frontend/PyTorch/*) ;;
+              test/pytorch/* | python/*) ;;
+              include/hip-c/pytorch_backend.h) ;;
+              lib/Conversion/HipToLLVM/* | lib/Dialect/Hip/*) ;;
+              include/hip/Dialect/Hip/* | include/hip/Conversion/HipToLLVM/*) ;;
+              lib/Runtime/*) ;;
               CMakeLists.txt | build.py | cmake/*) ;;
               .github/workflows/linux-build.yml) ;;
               .github/workflows/build-required.yml) ;;
@@ -167,6 +197,7 @@ jobs:
 
           code=
           loom=false
+          pytorch=false
           while IFS= read -r f; do
             [ -z "$f" ] && continue
             case "$f" in
@@ -176,6 +207,9 @@ jobs:
                 if is_loom_input "$f"; then
                   loom=true
                 fi
+                if is_pytorch_input "$f"; then
+                  pytorch=true
+                fi
                 ;;
             esac
           done <<< "$list"
@@ -184,7 +218,8 @@ jobs:
             echo "Compile inputs:"
             printf '%s' "$code"
             echo "Loom backend inputs changed: $loom"
-            build "$loom"
+            echo "PyTorch frontend inputs changed: $pytorch"
+            build "$loom" "$pytorch"
           else
             echo "Documentation and site changes only; skipping compile"
             printf '%s\n' "$list"

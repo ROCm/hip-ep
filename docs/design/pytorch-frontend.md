@@ -313,6 +313,21 @@ A test that claims GPU execution must prove native dispatch. Strict mode
 turns a silent PyTorch fallback into an error, and the conv2d test checks the
 native `wrap_conv` diagnostic.
 
+### CI
+
+Linux CI builds the frontend in its own job, `build-linux-pytorch`, beside the
+default build. The job runs on every push to main or a release branch, and on a
+pull request or merge group that changes a PyTorch input listed in
+`.github/workflows/build-required.yml` (the frontend, its tests and wheel, the
+shared HIP lowering and runtime, or a build file). It runs
+`build.py --pytorch` with CPU PyTorch and pytest installed, which covers the
+lit suite including the `hip_pytorch` tests, `hipep_pytorch`, the
+`pytorch-ep-hip` wheel (uploaded as an artifact) and `PyTorchPythonUnit`. That
+last test runs again in its own step with `--no-tests=error`, so a Python
+without torch and pytest fails the job instead of skipping the tests. The
+runner has no GPU, so the C ABI test and the GPU Python tests do not run in
+CI; run them on a GPU host.
+
 ## Limitations
 
 - **Whole graphs only.** A captured region compiles completely or runs in
