@@ -150,6 +150,7 @@ class TestMatMul:
             ([1, 1, 3072], [3072, 256]),  # Laguna-S router
             ([1, 1, 4096], [4096, 128]),  # Mistral-Small-4 router
             ([1, 1, 4096], [4096, 288]),  # Step-3.5-Flash router
+            ([1, 1, 2048], [2048, 64]),  # GLM-4.7-Flash router
             ([1, 520], [520, 4]),
             ([1, 1000], [1000, 256]),  # 2-lane layout, K ends in a partial step
             ([1, 1, 2048], [2048, 260]),  # the last workgroup has one vector

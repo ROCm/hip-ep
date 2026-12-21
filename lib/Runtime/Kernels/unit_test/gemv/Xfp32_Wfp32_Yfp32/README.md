@@ -35,12 +35,13 @@ the shapes; the rejected-argument cases run at every tier.
 | 2880 | 128 | 2 | one vector, K ends in a partial step |
 | 3072 | 256 | 2 | Laguna-S router |
 | 4096 | 288 | 2 | Step-3.5-Flash router |
+| 2048 | 64 | 2 | GLM-4.7-Flash router, 16 workgroups |
 | 2048 | 260 | 2 | two vectors, odd vector count: the last workgroup has one |
 | 520 | 4 | 3 | one workgroup, K below one step |
 | 16 | 8 | 3 | K below the row groups of one step |
 | 8192 | 512 | 3 | the MatMul dispatch's largest K and N |
 
-Tier 1 runs 3 shapes, tier 2 7, tier 3 10.
+Tier 1 runs 3 shapes, tier 2 8, tier 3 11.
 
 ## Targets
 

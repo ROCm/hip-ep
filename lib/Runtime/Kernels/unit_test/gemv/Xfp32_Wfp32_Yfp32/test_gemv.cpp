@@ -500,6 +500,7 @@ constexpr Shape kShapes[] = {
     {2880, 128, 2, "one vector, K ends in a partial step"},
     {3072, 256, 2, "Laguna-S router"},
     {4096, 288, 2, "Step-3.5-Flash router"},
+    {2048, 64, 2, "GLM-4.7-Flash router, 16 workgroups"},
     {2048, 260, 2, "two vectors, odd vector count: the last workgroup has one"},
     {520, 4, 3, "one workgroup, K below one step"},
     {16, 8, 3, "K below the row groups of one step"},
