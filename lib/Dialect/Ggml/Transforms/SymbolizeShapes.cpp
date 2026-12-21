@@ -230,8 +230,12 @@ private:
                      unsigned *free = nullptr);
 
   /// Recovers the symbols in a reinterpreted shape from the element layout.
+  /// `unmatchedExtents` receives dimensions drawn at their captured extents
+  /// when the source's elements could not be totalled (e.g., a product of two
+  /// unknowns): sizes of their own, not numbers.
   std::optional<Shape> relayout(const Shape &source,
-                                ArrayRef<int64_t> observed);
+                                ArrayRef<int64_t> observed,
+                                SmallVectorImpl<unsigned> &unmatchedExtents);
 
   /// The same for a graph of declared products (an image's), where a
   /// boundary may also fall inside a source extent - splitting an image's
@@ -248,10 +252,6 @@ private:
   /// fall alike, else unknowns of their own; either way as many elements.
   std::optional<Shape> redraw(Operation *op, const Shape &source,
                               ArrayRef<int64_t> observed);
-  /// The dimensions the last `relayout` drew at their captured extents
-  /// though it could not total its source's elements (a product of two
-  /// unknowns): sizes of their own, not numbers.
-  SmallVector<unsigned, kGgmlRank> unmatchedExtents;
 
   /// A view's walk of its source (`op`'s operand).
   std::optional<ViewWalk> walkView(Operation *op, ArrayRef<int64_t> extents,
@@ -954,8 +954,8 @@ bool Symbolizer::fixInputsOf(Operation *op) {
 
 std::optional<Shape> Symbolizer::redraw(Operation *op, const Shape &source,
                                         ArrayRef<int64_t> observed) {
-  unmatchedExtents.clear();
-  std::optional<Shape> result = relayout(source, observed);
+  SmallVector<unsigned, kGgmlRank> unmatchedExtents;
+  std::optional<Shape> result = relayout(source, observed, unmatchedExtents);
   // (One too: blocks of rows a step of few tokens has only one of are as
   // many as another step has.)
   if (result)
@@ -1522,8 +1522,10 @@ std::optional<Shape> Symbolizer::permutedDenseStrides(BlockArgument argument,
   return strides;
 }
 
-std::optional<Shape> Symbolizer::relayout(const Shape &source,
-                                          ArrayRef<int64_t> observed) {
+std::optional<Shape>
+Symbolizer::relayout(const Shape &source, ArrayRef<int64_t> observed,
+                     SmallVectorImpl<unsigned> &unmatchedExtents) {
+  unmatchedExtents.clear();
   if (arithmetic.hasProducts())
     return relayoutByBoundaries(source, observed);
   // RESHAPE and a zero-offset VIEW keep every element at the same linear index
@@ -1585,7 +1587,7 @@ std::optional<Shape> Symbolizer::relayout(const Shape &source,
   const Expr resultTotal = arithmetic.product(result);
   if (arithmetic.getFailureKind() == Arithmetic::FailureKind::NonAffine) {
     arithmetic.clearFailure();
-    unmatchedExtents = std::move(unmatched);
+    unmatchedExtents.assign(unmatched.begin(), unmatched.end());
     return result;
   }
   const int64_t recovered = at(resultTotal);
@@ -1636,7 +1638,7 @@ std::optional<Shape> Symbolizer::relayout(const Shape &source,
     // What the source's varying extents became, its numbers do not say (a
     // run of rows split into blocks of them): the result's other extents
     // are sizes of their own.
-    unmatchedExtents = std::move(unmatched);
+    unmatchedExtents.assign(unmatched.begin(), unmatched.end());
   }
   if (recovered != expected) {
     arithmetic.nonAffine("reinterpreted shape holds " + Twine(recovered) +

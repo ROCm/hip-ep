@@ -139,23 +139,37 @@ withoutCommonProducts(
     ArrayRef<ShapeSolver::Product> lhs, ArrayRef<ShapeSolver::Product> rhs,
     llvm::function_ref<ShapeSolver::Expr(const ShapeSolver::Expr &)> resolve) {
   using Expr = ShapeSolver::Expr;
+  struct NormalizedProduct {
+    int64_t constantFactor = 1;
+    SmallVector<Expr, 2> dynamicFactors;
+  };
   const auto factors = [&](const ShapeSolver::Product &product) {
-    SmallVector<Expr, 2> made;
+    NormalizedProduct made;
     for (const Expr &factor : product) {
       Expr resolved = resolve(factor);
-      if (!(resolved.isConstant() && resolved.offset == 1))
-        made.push_back(std::move(resolved));
+      if (resolved.isConstant()) {
+        int64_t combined = 0;
+        if (!llvm::MulOverflow(made.constantFactor, resolved.offset,
+                               combined)) {
+          made.constantFactor = combined;
+          continue;
+        }
+      }
+      made.dynamicFactors.push_back(std::move(resolved));
     }
     return made;
   };
-  const auto same = [&](ArrayRef<Expr> a, ArrayRef<Expr> b) {
-    if (a.size() != b.size())
+  const auto same = [&](const NormalizedProduct &a,
+                        const NormalizedProduct &b) {
+    if (a.constantFactor != b.constantFactor ||
+        a.dynamicFactors.size() != b.dynamicFactors.size())
       return false;
-    SmallVector<bool, 2> used(b.size(), false);
-    for (const Expr &x : a) {
+    SmallVector<bool, 2> used(b.dynamicFactors.size(), false);
+    for (const Expr &x : a.dynamicFactors) {
       bool found = false;
-      for (size_t i = 0; i < b.size() && !found; ++i)
-        if (!used[i] && x.hasSameTerms(b[i]) && x.offset == b[i].offset)
+      for (size_t i = 0; i < b.dynamicFactors.size() && !found; ++i)
+        if (!used[i] && x.hasSameTerms(b.dynamicFactors[i]) &&
+            x.offset == b.dynamicFactors[i].offset)
           used[i] = found = true;
       if (!found)
         return false;

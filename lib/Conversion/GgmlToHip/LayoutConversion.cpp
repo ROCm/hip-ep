@@ -212,6 +212,7 @@ buildSafeReshapeShape(Operation *op, Value input, RankedTensorType inputType,
   SmallVector<int64_t> inputDynamic = getDynamicDimensions(inputType);
   SmallVector<int64_t> resultDynamic = getDynamicDimensions(resultType);
   Value resultDynamicExtent;
+  int64_t scaledStaticProduct = 0;
 
   if (inputDynamic.empty() && resultDynamic.empty()) {
     if (*inputStaticProduct != *resultStaticProduct) {
@@ -230,8 +231,10 @@ buildSafeReshapeShape(Operation *op, Value input, RankedTensorType inputType,
                      ? dynamicExtentFactor(op, inputDynamic.front(),
                                            resultDynamic.front())
                      : std::nullopt;
-             factor && *factor > 1 &&
-             *inputStaticProduct * *factor == *resultStaticProduct) {
+             factor && *factor > 1 && *inputStaticProduct != 0 &&
+             checkedMultiply(*inputStaticProduct, *factor,
+                             scaledStaticProduct) &&
+             scaledStaticProduct == *resultStaticProduct) {
     // A varying extent split in two, a number of its elements a row (a run
     // of rows into blocks of them): the varying part is the input's over
     // the factor.
@@ -276,16 +279,6 @@ static LogicalResult lowerDenseReshape(Operation *op, Value input,
     return rewriter.notifyMatchFailure(op,
                                        "requires fixed rank-4 tensor types");
   }
-  // The same extents (two that vary, which the dense layouts below do not
-  // model): the same elements.
-  if (inputType == resultType &&
-      llvm::all_of(llvm::seq<int64_t>(0, kGgmlRank), [&](int64_t dimension) {
-        return haveEquivalentGgmlDimensionExtent(op->getOperand(0), dimension,
-                                                 op->getResult(0), dimension);
-      })) {
-    rewriter.replaceOp(op, input);
-    return success();
-  }
   if (!hasDenseOutputEvidence(op)) {
     return rewriter.notifyMatchFailure(
         op, "requires unambiguous ggml.contiguous = true evidence");
@@ -293,6 +286,16 @@ static LogicalResult lowerDenseReshape(Operation *op, Value input,
   if (!hasDenseInputEvidence(op->getOperand(0))) {
     return rewriter.notifyMatchFailure(
         op, "input is not proven to have a dense logical layout");
+  }
+  // The same extents (two that vary, which the dense byte-stride check below
+  // does not model): the same elements.
+  if (inputType == resultType &&
+      llvm::all_of(llvm::seq<int64_t>(0, kGgmlRank), [&](int64_t dimension) {
+        return haveEquivalentGgmlDimensionExtent(op->getOperand(0), dimension,
+                                                 op->getResult(0), dimension);
+      })) {
+    rewriter.replaceOp(op, input);
+    return success();
   }
   if (!hasDenseByteStrides(byteStrides, resultType)) {
     return rewriter.notifyMatchFailure(
