@@ -205,9 +205,9 @@ in MiB, `0` disables it; overrides `HIPDNN_EP_TRANSIENT_ARENA_MB`; see
 `qmoe_expert_gpu_budget_mb` / `qmoe_expert_ddr_budget_mb` (QMoE expert
 offload device memory and pinned host memory budgets in MiB; see
 [compilation-options.md](compilation-options.md)), and `residency_budget_mb`
-(process-wide device memory limit in MiB, `0` or unset only accounts;
-overrides `HIPDNN_EP_RESIDENCY_BUDGET_MB`; the first session's value holds for
-the process).
+(process-wide device memory limit in MiB, `0` or unset only accounts; the
+first session's value holds for the process; the KV cache and other tensors
+that ORT allocates through the EP allocator are not counted).
 
 `hipdnn_ep_runtime_begin_compute` is called by the EP at the top of every
 `Compute()` (before input marshaling) to invalidate per-`Compute()` runtime
