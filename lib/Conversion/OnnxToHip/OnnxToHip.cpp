@@ -302,6 +302,8 @@ static mlir::LogicalResult convertComputeOps(mlir::func::FuncOp funcOp,
   populateGatedDeltaNetConversionPatterns(patterns, ctx);
   populateDynamicSparseAttentionConversionPatterns(patterns, ctx);
   populateSparseAttentionIndexerConversionPatterns(patterns, ctx);
+  populatePackedSparseAttentionIndexerConversionPatterns(patterns, ctx);
+  populateSparsePagedAttentionConversionPatterns(patterns, ctx);
   populateRangeConversionPatterns(patterns, ctx);
   populateEqualConversionPatterns(patterns, ctx);
   populateDivConversionPatterns(patterns, ctx);
@@ -641,6 +643,7 @@ void ConvertOnnxToHipPass::runOnOperation() {
         populatePowDecompositionPatterns(preLoweringPatterns, ctx);
         populateHardSigmoidConversionPatterns(preLoweringPatterns, ctx);
         populateLogSoftmaxConversionPatterns(preLoweringPatterns, ctx);
+        populateHardSwishConversionPatterns(preLoweringPatterns, ctx);
         ChangeFlagListener listener;
         mlir::GreedyRewriteConfig preLoweringConfig;
         preLoweringConfig.setStrictness(

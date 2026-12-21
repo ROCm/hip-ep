@@ -244,7 +244,9 @@ macro(compile_to_bitcode SOURCE_FILE OUTPUT_BC)
             ${CMAKE_SOURCE_DIR}/lib/Runtime/Kernels/hip/autotune/gqa/gqa_autotune.h
             ${CMAKE_CURRENT_SOURCE_DIR}/real/zp_unpack_cache.h
             ${CMAKE_CURRENT_SOURCE_DIR}/real/qmoe_expert_cache.h
+            ${CMAKE_CURRENT_SOURCE_DIR}/real/qmoe_lcnu.h
             ${CMAKE_CURRENT_SOURCE_DIR}/real/kquant_contract.h
+            ${HIP_EP_RUNTIME_COMPONENT_DEPENDS}
             ${CMAKE_SOURCE_DIR}/include/hip/kquant_abi.h
             ${CMAKE_SOURCE_DIR}/lib/Runtime/Kernels/include/hip_custom_kernels.h)
     else()
@@ -328,6 +330,15 @@ if(NOT BUILD_MOCK_RUNTIME)
     compile_to_bitcode(real/power.cpp runtime_power.bc)
     compile_to_bitcode(real/matmul.cpp runtime_matmul.bc)
     compile_to_bitcode(real/rocmlir.cpp runtime_rocmlir.bc)
+    # Compiler backends' runtime sources (HIP_EP_RUNTIME_COMPONENTS,
+    # lib/CMakeLists.txt).
+    set(_runtime_component_modules "")
+    foreach(_component IN LISTS HIP_EP_RUNTIME_COMPONENTS)
+        get_filename_component(_component_name "${_component}" NAME_WE)
+        compile_to_bitcode(${_component} runtime_${_component_name}.bc)
+        list(APPEND _runtime_component_modules
+            ${CMAKE_CURRENT_BINARY_DIR}/runtime_${_component_name}.bc)
+    endforeach()
     compile_to_bitcode(real/activation.cpp runtime_activation.bc)
     compile_to_bitcode(real/trilu.cpp runtime_trilu.bc)
     compile_to_bitcode(real/bias_gelu.cpp runtime_bias_gelu.bc)
@@ -355,6 +366,7 @@ if(NOT BUILD_MOCK_RUNTIME)
     compile_to_bitcode(real/ngram_hash_mapping.cpp runtime_ngram_hash_mapping.bc)
     compile_to_bitcode(real/reduce_sum.cpp runtime_reduce_sum.bc)
     compile_to_bitcode(real/reduce_mean.cpp runtime_reduce_mean.bc)
+    compile_to_bitcode(real/reduce_qdq.cpp runtime_reduce_qdq.bc)
     compile_to_bitcode(real/reduce_l2.cpp runtime_reduce_l2.bc)
     compile_to_bitcode(real/reduce_max.cpp runtime_reduce_max.bc)
     compile_to_bitcode(real/reduce_min.cpp runtime_reduce_min.bc)
@@ -380,6 +392,10 @@ if(NOT BUILD_MOCK_RUNTIME)
                        runtime_dynamic_sparse_attention.bc)
     compile_to_bitcode(real/sparse_attention_indexer.cpp
                        runtime_sparse_attention_indexer.bc)
+    compile_to_bitcode(real/packed_sparse_attention_indexer.cpp
+                       runtime_packed_sparse_attention_indexer.bc)
+    compile_to_bitcode(real/sparse_paged_attention.cpp
+                       runtime_sparse_paged_attention.bc)
     compile_to_bitcode(real/transpose.cpp runtime_transpose.bc)
     compile_to_bitcode(real/abs.cpp runtime_abs.bc)
     compile_to_bitcode(real/neg.cpp runtime_neg.bc)
@@ -421,6 +437,7 @@ if(NOT BUILD_MOCK_RUNTIME)
     compile_to_bitcode(real/roi_align.cpp runtime_roi_align.bc)
     compile_to_bitcode(real/global_pool.cpp runtime_global_pool.bc)
     compile_to_bitcode(real/qelementwise.cpp runtime_qelementwise.bc)
+    compile_to_bitcode(real/reduce_product.cpp runtime_reduce_product.bc)
     compile_to_bitcode(real/qmatmul.cpp runtime_qmatmul.bc)
     compile_to_bitcode(real/qgemm.cpp runtime_qgemm.bc)
     compile_to_bitcode(real/qconv.cpp runtime_qconv.bc)
@@ -445,6 +462,7 @@ if(NOT BUILD_MOCK_RUNTIME)
         ${CMAKE_CURRENT_BINARY_DIR}/runtime_power.bc
         ${CMAKE_CURRENT_BINARY_DIR}/runtime_matmul.bc
         ${CMAKE_CURRENT_BINARY_DIR}/runtime_rocmlir.bc
+        ${_runtime_component_modules}
         ${CMAKE_CURRENT_BINARY_DIR}/runtime_activation.bc
         ${CMAKE_CURRENT_BINARY_DIR}/runtime_trilu.bc
         ${CMAKE_CURRENT_BINARY_DIR}/runtime_bias_gelu.bc
@@ -472,6 +490,7 @@ if(NOT BUILD_MOCK_RUNTIME)
         ${CMAKE_CURRENT_BINARY_DIR}/runtime_ngram_hash_mapping.bc
         ${CMAKE_CURRENT_BINARY_DIR}/runtime_reduce_sum.bc
         ${CMAKE_CURRENT_BINARY_DIR}/runtime_reduce_mean.bc
+        ${CMAKE_CURRENT_BINARY_DIR}/runtime_reduce_qdq.bc
         ${CMAKE_CURRENT_BINARY_DIR}/runtime_reduce_l2.bc
         ${CMAKE_CURRENT_BINARY_DIR}/runtime_reduce_max.bc
         ${CMAKE_CURRENT_BINARY_DIR}/runtime_reduce_min.bc
@@ -493,6 +512,8 @@ if(NOT BUILD_MOCK_RUNTIME)
         ${CMAKE_CURRENT_BINARY_DIR}/runtime_gated_delta_net.bc
         ${CMAKE_CURRENT_BINARY_DIR}/runtime_dynamic_sparse_attention.bc
         ${CMAKE_CURRENT_BINARY_DIR}/runtime_sparse_attention_indexer.bc
+        ${CMAKE_CURRENT_BINARY_DIR}/runtime_packed_sparse_attention_indexer.bc
+        ${CMAKE_CURRENT_BINARY_DIR}/runtime_sparse_paged_attention.bc
         ${CMAKE_CURRENT_BINARY_DIR}/runtime_transpose.bc
         ${CMAKE_CURRENT_BINARY_DIR}/runtime_abs.bc
         ${CMAKE_CURRENT_BINARY_DIR}/runtime_neg.bc
@@ -536,6 +557,7 @@ if(NOT BUILD_MOCK_RUNTIME)
         ${CMAKE_CURRENT_BINARY_DIR}/runtime_gather_block_quantized.bc
         ${CMAKE_CURRENT_BINARY_DIR}/runtime_qdq.bc
         ${CMAKE_CURRENT_BINARY_DIR}/runtime_qelementwise.bc
+        ${CMAKE_CURRENT_BINARY_DIR}/runtime_reduce_product.bc
         ${CMAKE_CURRENT_BINARY_DIR}/runtime_qmatmul.bc
         ${CMAKE_CURRENT_BINARY_DIR}/runtime_qgemm.bc
         ${CMAKE_CURRENT_BINARY_DIR}/runtime_qconv.bc

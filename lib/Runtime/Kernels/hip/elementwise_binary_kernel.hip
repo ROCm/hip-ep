@@ -969,7 +969,7 @@ __device__ __forceinline__ __hip_bfloat16 ew_cast<__hip_bfloat16>(float v) {
   return __float2bfloat16(v);
 }
 
-// op: 0=add, 1=mul, 2=min, 3=max
+// op: 0=add, 1=mul, 2=min, 3=max, 4=div
 __device__ __forceinline__ float ew_apply(int op, float a, float b) {
   switch (op) {
   case 0:
@@ -978,6 +978,8 @@ __device__ __forceinline__ float ew_apply(int op, float a, float b) {
     return a * b;
   case 2:
     return a < b ? a : b;
+  case 4:
+    return a / b;
   default:
     return a > b ? a : b;
   }
@@ -1021,6 +1023,54 @@ __global__ void ew_bcast4d_kernel(const T *__restrict__ lhs,
   float a = ew_load(lhs, li);
   float b = ew_load(rhs, ri);
   ew_store(output, tid, ew_apply(op, a, b));
+}
+
+// f64 cannot go through the kernels above: they compute in f32.
+// Min/Max match the ORT CPU EP: a NaN in either operand is returned, and a tie
+// returns rhs, so Min(+0, -0) = -0 and Min(-0, +0) = +0.
+__device__ __forceinline__ double ew_apply_f64(int op, double a, double b) {
+  switch (op) {
+  case 0:
+    return a + b;
+  case 1:
+    return a * b;
+  case 2:
+    return (__builtin_isnan(a) || a < b) ? a : b;
+  case 4:
+    return a / b;
+  default:
+    return (__builtin_isnan(a) || a > b) ? a : b;
+  }
+}
+
+__global__ void ew_flat_f64_kernel(const double *__restrict__ lhs,
+                                   const double *__restrict__ rhs,
+                                   double *__restrict__ output,
+                                   uint32_t num_elements, int op) {
+  uint32_t tid = blockIdx.x * blockDim.x + threadIdx.x;
+  if (tid >= num_elements)
+    return;
+  output[tid] = ew_apply_f64(op, lhs[tid], rhs[tid]);
+}
+
+__global__ void ew_bcast4d_f64_kernel(const double *__restrict__ lhs,
+                                      const double *__restrict__ rhs,
+                                      double *__restrict__ output,
+                                      uint32_t num_elements, int op,
+                                      Bcast4DMeta meta) {
+  uint32_t tid = blockIdx.x * blockDim.x + threadIdx.x;
+  if (tid >= num_elements)
+    return;
+  uint32_t rem = tid;
+  uint32_t li = 0, ri = 0;
+#pragma unroll
+  for (int d = 3; d >= 0; --d) {
+    uint32_t coord = rem % meta.out[d];
+    rem /= meta.out[d];
+    li += coord * meta.lstride[d];
+    ri += coord * meta.rstride[d];
+  }
+  output[tid] = ew_apply_f64(op, lhs[li], rhs[ri]);
 }
 
 // =====================================================================
@@ -1362,6 +1412,20 @@ extern "C" int hip_elementwise_binary_bcast(void *stream, const void *lhs,
                          static_cast<const __hip_bfloat16 *>(lhs),
                          static_cast<const __hip_bfloat16 *>(rhs),
                          static_cast<__hip_bfloat16 *>(output), n, op, meta);
+    break;
+  case HIP_DTYPE_FLOAT64:
+    if (flat)
+      hipLaunchKernelGGL(ew_flat_f64_kernel, dim3(grid_size),
+                         dim3(kBlockSize), 0, hip_stream,
+                         static_cast<const double *>(lhs),
+                         static_cast<const double *>(rhs),
+                         static_cast<double *>(output), n, op);
+    else
+      hipLaunchKernelGGL(ew_bcast4d_f64_kernel, dim3(grid_size),
+                         dim3(kBlockSize), 0, hip_stream,
+                         static_cast<const double *>(lhs),
+                         static_cast<const double *>(rhs),
+                         static_cast<double *>(output), n, op, meta);
     break;
   default:
     fprintf(stderr,

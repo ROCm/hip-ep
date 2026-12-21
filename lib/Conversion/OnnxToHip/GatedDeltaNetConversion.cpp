@@ -181,15 +181,19 @@ GatedDeltaNetToHip::matchAndRewrite(mlir::Operation *op,
   }
   gateShape.push_back(seq);
   gateShape.push_back(numHeadsV);
-  if (!matches(decay, f32, gateShape)) {
+  auto decayType = mlir::dyn_cast<mlir::RankedTensorType>(decay.getType());
+  if (!decayType ||
+      (!decayType.getElementType().isF16() &&
+       !decayType.getElementType().isF32()) ||
+      !matches(decay, decayType.getElementType(), gateShape)) {
     return rewriter.notifyMatchFailure(
-        op, hasCuSeqlens ? "decay must be f32 [T, Hv]"
-                         : "decay must be f32 [B, L, Hv]");
+        op, hasCuSeqlens ? "decay must be f32 or f16 [T, Hv]"
+                         : "decay must be f32 or f16 [B, L, Hv]");
   }
-  if (!matches(beta, f32, gateShape)) {
-    return rewriter.notifyMatchFailure(op, hasCuSeqlens
-                                               ? "beta must be f32 [T, Hv]"
-                                               : "beta must be f32 [B, L, Hv]");
+  if (!matches(beta, decayType.getElementType(), gateShape)) {
+    return rewriter.notifyMatchFailure(
+        op, hasCuSeqlens ? "beta must be [T, Hv] of decay's element type"
+                         : "beta must be [B, L, Hv] of decay's element type");
   }
   if (!matches(aLog, f32, {numHeadsV})) {
     return rewriter.notifyMatchFailure(op, "a_log must be f32 [Hv]");

@@ -31,6 +31,8 @@ static int hipdnn_to_hip_dtype(int64_t hipdnn_type) {
     return HIP_DTYPE_FLOAT16;
   case HIPDNN_EP_DATATYPE_BFLOAT16:
     return HIP_DTYPE_BFLOAT16;
+  case HIPDNN_EP_DATATYPE_DOUBLE:
+    return HIP_DTYPE_FLOAT64;
   case HIPDNN_EP_DATATYPE_INT32:
     return HIP_DTYPE_INT32;
   case HIPDNN_EP_DATATYPE_INT64:
@@ -65,7 +67,7 @@ extern "C" int8_t hipdnn_ep_op_state_construct_optensor(RuntimeState *state,
 //
 // Dispatches to custom HIP kernels: hip_elementwise_{mul,add,min,max} for
 // int16/int32/int64, and the native broadcasting kernel
-// hip_elementwise_binary_bcast for float16/bfloat16/float32.  Any other
+// hip_elementwise_binary_bcast for float16/bfloat16/float32/float64.  Any other
 // data_type / tensor_op combination is unsupported and returns an error.
 //
 // Each operand's shape is passed as 4D (N, C, H, W). For the integer path,
@@ -73,8 +75,8 @@ extern "C" int8_t hipdnn_ep_op_state_construct_optensor(RuntimeState *state,
 // before the flat kernel runs; the float path broadcasts natively (dimension
 // 1 in one operand vs >1 in the other) without materialisation.
 // The compiler (HipToLLVM) left-pads shapes with 1 for rank < 4.
-// Currently supported data_types: float16, bfloat16, float32, int32, int64,
-// int16
+// Currently supported data_types: float16, bfloat16, float32, float64, int32,
+// int64, int16
 // Currently supported tensor_ops: MUL, ADD, MIN, MAX
 //===----------------------------------------------------------------------===//
 
@@ -307,7 +309,8 @@ int wrap_elementwise(RuntimeState *state, int op_state_slot, void *lhs,
   // unsupported-combination error below -- there is no fallback.
   if ((data_type == HIPDNN_EP_DATATYPE_HALF ||
        data_type == HIPDNN_EP_DATATYPE_BFLOAT16 ||
-       data_type == HIPDNN_EP_DATATYPE_FLOAT) &&
+       data_type == HIPDNN_EP_DATATYPE_FLOAT ||
+       data_type == HIPDNN_EP_DATATYPE_DOUBLE) &&
       (tensor_op == HIPDNN_EP_TENSOR_OP_ADD ||
        tensor_op == HIPDNN_EP_TENSOR_OP_MUL ||
        tensor_op == HIPDNN_EP_TENSOR_OP_MIN ||
