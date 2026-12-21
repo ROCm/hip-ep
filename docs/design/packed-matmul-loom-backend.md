@@ -47,7 +47,7 @@ main plus that PR, published as a tag of a public fork.
 flowchart LR
   GGML[GGML frontend] -->|hip.matmul_packed| HIR[HIP IR pipeline]
   ONNX[ONNX frontend, later] -.->|hip.matmul_packed| HIR
-  HIR -->|loom-compile-packed-matmul pass| Loom[Loom backend<br/>lib/Loom]
+  HIR -->|loom-compile pass| Loom[Loom backend<br/>lib/Loom]
   Loom -->|code-object image + grid function| HIR
   HIR -->|wrap_packed_matmul| RT[HIP runtime: load and launch code objects<br/>on the session stream]
 ```
@@ -62,10 +62,12 @@ flowchart LR
    launches that one dispatch with `hipModuleLaunchKernel` on the session's
    stream, loading its code object with `hipModuleLoadData` the first time. The launcher consumes the image ABI; it does not run the
    Loom compiler.
-3. **Loom fills in the image.** The Loom backend is one pass,
-   `loom-compile-packed-matmul`, that compiles each `hip.matmul_packed` with Loom
-   recipes and attaches the image and grid function. It lives entirely under
-   `lib/Loom/` (packed matmul in `lib/Loom/Ops/MatmulPacked/`).
+3. **Loom fills in the image.** The backend's compile pass, `loom-compile`
+   (earlier name: `loom-compile-packed-matmul`), hands each `hip.matmul_packed`
+   to packed matmul's operator provider, which compiles it with Loom recipes
+   and attaches the image and grid function. It lives entirely under
+   `lib/Loom/` (packed matmul in `lib/Loom/Ops/MatmulPacked/`; the provider
+   layer in [loom-backend.md](loom-backend.md#operator-providers)).
 4. **A few compiler-backend hooks.** With hip-ep built with
    `HIP_EP_ENABLE_LOOM=ON` (default `OFF`), the backend fills four hooks:
    `buildHipToLLVMPipeline` (`lib/Dialect/Hip/Transforms/Pipelines.cpp`,

@@ -4,9 +4,10 @@
 // What Loom refuses to compile, each before any tool runs.
 
 // REQUIRES: hip_loom
+// RUN: hip-mlir-opt %s --split-input-file --verify-diagnostics --loom-compile="processor=%loom_processor compute-units=40"
 // RUN: hip-mlir-opt %s --split-input-file --verify-diagnostics --loom-compile-packed-matmul="processor=%loom_processor compute-units=40"
-// RUN: not hip-mlir-opt %s --split-input-file --loom-compile-packed-matmul="processor=gfx90a compute-units=104" 2>&1 | FileCheck %s --check-prefix=PROCESSOR
-// RUN: not hip-mlir-opt %s --split-input-file --loom-compile-packed-matmul="processor=%loom_processor" 2>&1 | FileCheck %s --check-prefix=UNITS
+// RUN: not hip-mlir-opt %s --split-input-file --loom-compile="processor=gfx90a compute-units=104" 2>&1 | FileCheck %s --check-prefix=PROCESSOR
+// RUN: not hip-mlir-opt %s --split-input-file --loom-compile="processor=%loom_processor" 2>&1 | FileCheck %s --check-prefix=UNITS
 
 // PROCESSOR: no Loom packed-matmul recipes for processor gfx90a
 // UNITS: processor {{gfx[0-9a-z]+}} needs a positive compute-units

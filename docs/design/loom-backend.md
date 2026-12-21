@@ -331,64 +331,76 @@ operator lands.
 
 ### Operator providers
 
-An operator joins the backend by implementing one interface; the shared
-backend owns the compile pass, the tool runs, the image, the launch and the
-identity. The contract follows the prototype's `OperationProvider`, without
-its runtime adapter:
+An operator joins the backend by implementing one interface
+(`lib/Loom/Core/OperatorProvider.h`); the shared backend owns the compile
+pass, the registry and the HIP-to-LLVM hook. The contract follows the
+prototype's `OperationProvider`, without its runtime adapter:
 
 ```cpp
 namespace mlir::hip::loom {
-/// What a provider does with one operation on the current target.
+/// What a provider does with an operation it owns, on the current target.
 enum class Disposition {
-  Unclaimed, ///< Not this provider's operation.
-  Selected,  ///< The provider compiles it.
-  Declined,  ///< The provider leaves it to hip-ep's own lowering.
-  Rejected,  ///< The provider owns it but cannot compile it: an error.
+  Selected, ///< The provider compiles it.
+  Declined, ///< The provider leaves it to hip-ep's own lowering.
+  Rejected, ///< The provider cannot compile it, and nothing else may: an error.
 };
 
 class OperatorProvider {
 public:
-  virtual ~OperatorProvider();
-  virtual llvm::StringRef name() const = 0;
-  /// Pure query: no diagnostics, no IR changes; must agree with describe().
-  virtual Disposition probe(Operation *op, const DeviceTarget &target) const = 0;
-  /// The recipe invocation for a Selected operation: the root recipe and
-  /// flags, schedule libraries, compile-time scalars, the live dimensions
-  /// (issue scalars) and the buffer bindings with their roles and extents.
-  virtual FailureOr<RecipeInvocation>
-  describe(Operation *op, const DeviceTarget &target) const = 0;
-  /// Lowers the compiled operation to its launcher call.
+  virtual StringRef getName() const = 0;
+  /// The operations it owns, by full name; one provider per name.
+  virtual ArrayRef<StringRef> getOperationNames() const = 0;
+  /// Recipes and a toolchain target exist for this processor.
+  virtual llvm::Error checkTarget(const DeviceTarget &target) const = 0;
+  /// Pure: no diagnostics, no IR changes; agrees with compile().
+  virtual Probe probe(Operation *op, const CompileSession &session) const = 0;
+  /// Compiles the selected operations: images and grid functions.
+  virtual LogicalResult compile(ArrayRef<Operation *> ops,
+                                CompileSession &session) const = 0;
+  /// Lowers the compiled operations to their launcher calls.
   virtual void populateLoweringPatterns(const LLVMTypeConverter &converter,
                                         RewritePatternSet &patterns) const = 0;
 };
 } // namespace mlir::hip::loom
 ```
 
-- A registry in `Core` holds the providers of a build; exactly one provider
-  may claim an operation, and nothing shared switches on an operator name.
-- One compile pass, `loom-compile`, probes every operation, and for each
-  `Selected` operation runs the shared recipe compiler: link, prepare,
-  compile, assemble. `Declined` keeps hip-ep's own path; `Rejected` is a
-  compile error with the provider's diagnostic.
-- `include/hip/Loom/Loom.h` keeps the same four hooks, now over every
-  registered provider.
-- Each provider owns its admission query, so a frontend asks the provider that
-  will compile the operation.
+- `Ops/Registry.cpp` builds the registry from each operator's registration
+  function (`Ops/Providers.h`). It is the one list of operators; nothing
+  else shared names one.
+- One compile pass, `loom-compile` (`Core/CompilePass.cpp`), groups the
+  module's operations by owner. A module without owned operations needs no
+  device. Otherwise it resolves the target once, asks each provider's
+  `checkTarget`, probes every operation (`Rejected` stops compilation with
+  the provider's reason, `Declined` keeps hip-ep's path) and hands the
+  selected ones to `compile`. `loom-compile-packed-matmul` remains as an
+  alias of the pass while scripts move.
+- `include/hip/Loom/Loom.h` keeps four hooks: the compile pass, the lowering
+  of every provider, the package identity and packed matmul's accepted
+  encodings, the query its frontends use for admission.
 
-Migration, each step behavior-preserving and checked with the identity gate
+Packed matmul is the first provider
+(`Ops/MatmulPacked/Compiler/PackedMatmulProvider.cpp`). Its probe holds the
+checks the pass used to make (dense rows, an entry function, the arithmetic,
+a decoder for the encoding), and its compile keeps one product per encoding,
+N, K and storage, as before.
+
+The next steps, each behavior-preserving and checked with the identity gate
 (every image and grid function byte-identical to the base):
 
-1. Add the interface, the registry and the generic pass; packed matmul becomes
-   the first provider around today's compiler. `loom-compile-packed-matmul`
-   stays as an alias until scripts and docs move.
-2. Split today's packed compiler into the shared recipe compiler in `Core`
-   (link, prepare, compile, assemble) and packed matmul's invocation builder;
-   `hip-loom-prepare` takes named bindings instead of the fixed projection
-   roles.
-3. Introduce the general image and launcher below and move packed matmul onto
+1. **Done:** the interface, the registry and the generic pass, with packed
+   matmul as the first provider around its compiler.
+2. **A shared recipe compiler.** Split the packed compiler into a recipe
+   compiler in `Core` (verify the package, link, prepare, compile,
+   assemble) and packed matmul's description of its invocation, replacing
+   `compile` with a `describe` that returns a `RecipeInvocation`: the root
+   recipe and flags, schedule libraries, compile-time scalars, the live
+   dimensions (issue scalars) and the buffer bindings with their roles and
+   extents. `hip-loom-prepare` then takes named bindings instead of the
+   fixed projection roles.
+3. **The general image and launcher** below, with packed matmul moved onto
    them (the code objects stay identical; the image format and its cache
    identity change).
-4. Add the second operator on the layer.
+4. **The second operator** on the layer.
 
 ### A general image and launcher
 
@@ -455,7 +467,7 @@ The compute-unit question decides the design; the rest is porting.
 | Step | Delivers | Gate |
 |---|---|---|
 | Done | Packed matmul end to end: operation, admission, compile pass, image, launcher, 27 formats, gfx1151 and gfx1201, generated schedules, per-operator schedule folders | CPU tests, numerics on both GPUs, identity, held-out scores |
-| 1 | Operator providers: interface, registry, generic pass; packed matmul as the first provider | identity 100%, CPU tests, lit |
+| 1 | Operator providers: interface, registry, generic pass; packed matmul as the first provider (in progress) | identity 100%, CPU tests, lit |
 | 2 | Shared recipe compiler in `Core`; named bindings in `hip-loom-prepare` | identity 100% |
 | 3 | General image and launcher; packed matmul migrated | identity of code objects, numerics on both GPUs |
 | 4 | First fusion (packed matmul with a residual or activation epilogue) | numerics, diff-timing, held-out |
