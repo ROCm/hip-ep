@@ -1524,6 +1524,143 @@ struct StoreToHip final : OpRewritePattern<ggml::StoreOp> {
 struct SetRowsToHip final : OpRewritePattern<ggml::SetRowsOp> {
   using OpRewritePattern::OpRewritePattern;
 
+  /// SET_ROWS into each table of a batch: updates [1, B, R, W] into a
+  /// destination [1, B, C, W], the indices [1, 1, 1 or B, R] one vector for
+  /// every table or one each (GGML broadcasts them). The tables are one of
+  /// B * C rows, each update's row index b * C + its index: hip.set_rows of
+  /// B * R rows. (A draft model's logits over its own vocabulary placed in
+  /// the target's, rows of one column, a token's vocabulary a table.)
+  static LogicalResult lowerBatched(ggml::SetRowsOp op,
+                                    PatternRewriter &rewriter, Value context) {
+    const Location loc = op.getLoc();
+    auto updatesType = cast<RankedTensorType>(op.getUpdates().getType());
+    auto indicesType = cast<RankedTensorType>(op.getIndices().getType());
+    auto resultType = cast<RankedTensorType>(op.getResult().getType());
+    if (!haveEquivalentGgmlDimensionExtent(op.getUpdates(), 1,
+                                           op.getDestination(), 1) ||
+        !haveEquivalentGgmlDimensionExtent(op.getUpdates(), 2, op.getIndices(),
+                                           3) ||
+        !haveEquivalentGgmlDimensionExtent(op.getUpdates(), 3,
+                                           op.getDestination(), 3) ||
+        (indicesType.getDimSize(2) != 1 &&
+         !haveEquivalentGgmlDimensionExtent(op.getIndices(), 2, op.getUpdates(),
+                                            1)))
+      return op.emitOpError("HIP lowering cannot prove a batch of SET_ROWS "
+                            "tables of compatible rows, width and indices");
+    const auto extent = [&](Value value, int64_t dimension) -> Value {
+      return tensor::DimOp::create(rewriter, loc, value, dimension);
+    };
+    const auto foldedProduct = [&](Value a, Value b) -> OpFoldResult {
+      std::optional<int64_t> x = getConstantIntValue(a);
+      std::optional<int64_t> y = getConstantIntValue(b);
+      if (x && y)
+        return rewriter.getIndexAttr(*x * *y);
+      return arith::MulIOp::create(rewriter, loc, a, b).getResult();
+    };
+    const auto staticProduct = [](int64_t a, int64_t b) {
+      return ShapedType::isDynamic(a) || ShapedType::isDynamic(b)
+                 ? ShapedType::kDynamic
+                 : a * b;
+    };
+    const int64_t width = resultType.getDimSize(3);
+    Value batch = extent(op.getUpdates(), 1);
+    Value rows = extent(op.getUpdates(), 2);
+    Value capacity = extent(op.getDestination(), 2);
+    Value lists = extent(op.getIndices(), 2);
+    const OpFoldResult updateRows = foldedProduct(batch, rows);
+    const OpFoldResult tableRows = foldedProduct(batch, capacity);
+    const int64_t staticTableRows =
+        staticProduct(resultType.getDimSize(1), resultType.getDimSize(2));
+
+    auto updatesFlatType = RankedTensorType::get(
+        {staticProduct(updatesType.getDimSize(1), updatesType.getDimSize(2)),
+         width},
+        updatesType.getElementType());
+    Value updates =
+        reshapeTensor(rewriter, loc, op.getUpdates(), updatesFlatType,
+                      {updateRows, rewriter.getIndexAttr(width)});
+    auto tablesType = RankedTensorType::get({staticTableRows, width},
+                                            resultType.getElementType());
+    Value tables = reshapeTensor(rewriter, loc, op.getDestination(), tablesType,
+                                 {tableRows, rewriter.getIndexAttr(width)});
+
+    // Each table's first row, b * C, beside each of its indices.
+    auto i64 = rewriter.getI64Type();
+    const auto scalar = [&](OpFoldResult value) -> Value {
+      Value index = getValueOrCreateConstantIndexOp(rewriter, loc, value);
+      return tensor::FromElementsOp::create(
+          rewriter, loc, RankedTensorType::get({}, i64),
+          ValueRange{arith::IndexCastOp::create(rewriter, loc, i64, index)});
+    };
+    auto firstsType = RankedTensorType::get({resultType.getDimSize(1)}, i64);
+    SmallVector<Value> firstsSizes;
+    if (firstsType.isDynamicDim(0))
+      firstsSizes.push_back(batch);
+    Value firsts =
+        hip::RangeOp::create(rewriter, loc, TypeRange{firstsType}, context,
+                             scalar(rewriter.getIndexAttr(0)),
+                             scalar(tableRows), scalar(capacity),
+                             tensor::EmptyOp::create(rewriter, loc,
+                                                     firstsType.getShape(), i64,
+                                                     firstsSizes))
+            ->getResult(0);
+    auto firstsColumnType =
+        RankedTensorType::get({firstsType.getDimSize(0), 1}, i64);
+    firsts = reshapeTensor(rewriter, loc, firsts, firstsColumnType,
+                           {batch, rewriter.getIndexAttr(1)});
+    Value indices = castTensor(rewriter, loc, context, op.getIndices(), i64);
+    if (!indices)
+      return op.emitOpError("cannot widen the SET_ROWS indices to i64");
+    auto listsType = RankedTensorType::get(
+        {indicesType.getDimSize(2), indicesType.getDimSize(3)}, i64);
+    indices = reshapeTensor(rewriter, loc, indices, listsType, {lists, rows});
+    auto placedType = RankedTensorType::get(
+        {updatesType.getDimSize(1), updatesType.getDimSize(2)}, i64);
+    SmallVector<Value> placedSizes;
+    if (placedType.isDynamicDim(0))
+      placedSizes.push_back(batch);
+    if (placedType.isDynamicDim(1))
+      placedSizes.push_back(rows);
+    Value placed = hip::AddOp::create(rewriter, loc, context, firsts, indices,
+                                      tensor::EmptyOp::create(
+                                          rewriter, loc, placedType.getShape(),
+                                          i64, placedSizes))
+                       .getResultTensors()
+                       .front();
+    placed = reshapeTensor(
+        rewriter, loc, placed,
+        RankedTensorType::get({updatesFlatType.getDimSize(0)}, i64),
+        {updateRows});
+
+    // The result at the public state type, as the unbatched write keeps it.
+    SmallVector<Value> dynamicSizes;
+    for (int64_t dimension : llvm::seq<int64_t>(resultType.getRank()))
+      if (resultType.isDynamicDim(dimension))
+        dynamicSizes.push_back(extent(op.getDestination(), dimension));
+    Value resultInit = bufferization::AllocTensorOp::create(
+        rewriter, loc, resultType, dynamicSizes);
+    Value init = reshapeTensor(rewriter, loc, resultInit, tablesType,
+                               {tableRows, rewriter.getIndexAttr(width)});
+    Value written = hip::SetRowsOp::create(
+                        rewriter, loc, TypeRange{tablesType}, context, updates,
+                        placed, tables, /*cos=*/Value(), /*sin=*/Value(),
+                        /*norm=*/Value(), init, /*interleaved=*/0,
+                        /*rope_heads=*/1, /*rotary_dim=*/0,
+                        /*epsilon=*/APFloat(0.0f))
+                        .getResultTensors()
+                        .front();
+    SmallVector<OpFoldResult> resultSizes;
+    for (int64_t dimension : llvm::seq<int64_t>(resultType.getRank()))
+      resultSizes.push_back(
+          resultType.isDynamicDim(dimension)
+              ? OpFoldResult(extent(op.getDestination(), dimension))
+              : OpFoldResult(
+                    rewriter.getIndexAttr(resultType.getDimSize(dimension))));
+    rewriter.replaceOp(
+        op, reshapeTensor(rewriter, loc, written, resultType, resultSizes));
+    return success();
+  }
+
   LogicalResult matchAndRewrite(ggml::SetRowsOp op,
                                 PatternRewriter &rewriter) const override {
     FailureOr<Value> context = getHipContext(op, rewriter);
@@ -1552,23 +1689,23 @@ struct SetRowsToHip final : OpRewritePattern<ggml::SetRowsOp> {
       return rewriter.notifyMatchFailure(
           op, "requires f32 rows written into an f16 or f32 state");
     }
-    // The current decomposition collapses all dimensions outside [rows,
-    // width]. Accepting a batch or another non-unit outer dimension here
-    // would silently merge independent cache updates.
-    if (updatesType.getDimSize(0) != 1 || updatesType.getDimSize(1) != 1 ||
-        indicesType.getDimSize(0) != 1 || indicesType.getDimSize(1) != 1 ||
-        indicesType.getDimSize(2) != 1 || destinationType.getDimSize(0) != 1 ||
-        destinationType.getDimSize(1) != 1) {
+    // The outermost dimension is one; the next may be a batch of row
+    // tables (below). Accepting another non-unit outer dimension here would
+    // silently merge independent cache updates.
+    if (updatesType.getDimSize(0) != 1 || indicesType.getDimSize(0) != 1 ||
+        indicesType.getDimSize(1) != 1 || destinationType.getDimSize(0) != 1) {
       return op.emitOpError(
-          "HIP lowering requires updates dimensions 0 and 1, indices "
-          "dimensions 0 through 2, and destination dimensions 0 and 1 to "
-          "be statically equal to one");
+          "HIP lowering requires updates, indices and destination dimension "
+          "0, and indices dimension 1, to be statically equal to one");
     }
     // The capacity may be the session's: the cache's slots then come from
     // the cache itself.
     if (destinationType.isDynamicDim(3) || updatesType.isDynamicDim(3)) {
       return rewriter.notifyMatchFailure(op, "requires a static row width");
     }
+    if (updatesType.getDimSize(1) != 1 || indicesType.getDimSize(2) != 1 ||
+        destinationType.getDimSize(1) != 1)
+      return lowerBatched(op, rewriter, *context);
     if (!haveEquivalentGgmlDimensionExtent(op.getUpdates(), 2, op.getIndices(),
                                            3) ||
         !haveEquivalentGgmlDimensionExtent(op.getUpdates(), 3,
