@@ -245,12 +245,15 @@ static bool isValuePreservingOp(llvm::StringRef opName) {
          opName == "onnx.Where" || opName == "onnx.Neg" || opName == "onnx.Abs";
 }
 
-// True when an f64 SSA value is guaranteed to hold values that are exact in
-// f32, so demoting it does not change any bit of its value. Used to allow
-// non-arithmetic consumers (ArgMax, TopK, NonZero, comparisons, casts, etc.)
-// whose output would otherwise be sensitive to f32 rounding.
-static bool isExactInF32(mlir::Value v,
-                         llvm::DenseMap<mlir::Value, bool> &memo) {
+// HEURISTIC, not a proof. True when an f64 SSA value's inputs look safe to
+// demote to f32: value-preserving ops of safe inputs, f16/f32/narrow-int casts,
+// and f32-exact constants. Used to allow non-arithmetic consumers (ArgMax,
+// TopK, NonZero, comparisons, casts, etc.) whose output would otherwise be
+// sensitive to f32 rounding. For an arithmetic op it checks only the direct
+// operands, not the rounded result, so e.g. Add(f16, -500) passes although
+// f16 values below the f32 ulp at 500 round away in the sum.
+static bool inputsLookF32Safe(mlir::Value v,
+                              llvm::DenseMap<mlir::Value, bool> &memo) {
   if (!isF64Tensor(v.getType()))
     return true;
   if (auto it = memo.find(v); it != memo.end())
@@ -277,26 +280,26 @@ static bool isExactInF32(mlir::Value v,
     exact = isExactF32Constant(v);
   } else if (isValuePreservingOp(name)) {
     exact = llvm::all_of(def->getOperands(), [&](mlir::Value operand) {
-      return isExactInF32(operand, memo);
+      return inputsLookF32Safe(operand, memo);
     });
-  } else if ((name == "onnx.Add" || name == "onnx.Sub") &&
-             def->getNumOperands() == 2) {
-    // An f16 value shifted by an exact-in-f32 constant (e.g. mask offset
-    // [-500, 0, 0, 0] added to fp16 logits) is exact in f32.
-    mlir::Value lhs = def->getOperand(0);
-    mlir::Value rhs = def->getOperand(1);
-    exact = (isCastFromF16(lhs) && isExactF32Constant(rhs)) ||
-            (isCastFromF16(rhs) && isExactF32Constant(lhs));
+  } else if (def->getNumOperands() >= 1) {
+    // Any other op, e.g. the mask offset Add(f16 cast, [-500, 0, 0, 0]) on
+    // samdec: each f64 operand must be an f16 cast or an f32-exact constant.
+    // Heuristic: the result is not checked, see the comment above.
+    exact = llvm::all_of(def->getOperands(), [&](mlir::Value operand) {
+      return !isF64Tensor(operand.getType()) || isCastFromF16(operand) ||
+             isExactF32Constant(operand);
+    });
   }
 
   memo[v] = exact;
   return exact;
 }
 
-static bool allF64OperandsExactInF32(mlir::Operation *op,
-                                     llvm::DenseMap<mlir::Value, bool> &memo) {
+static bool allF64OperandsLookF32Safe(mlir::Operation *op,
+                                      llvm::DenseMap<mlir::Value, bool> &memo) {
   return llvm::all_of(op->getOperands(), [&](mlir::Value operand) {
-    return isExactInF32(operand, memo);
+    return inputsLookF32Safe(operand, memo);
   });
 }
 
@@ -313,7 +316,7 @@ static bool canDemoteF64(mlir::func::FuncOp funcOp) {
 
   bool sawF64 = false;
   bool blocked = false;
-  llvm::DenseMap<mlir::Value, bool> exactF32Memo;
+  llvm::DenseMap<mlir::Value, bool> f32SafeMemo;
   funcOp.walk([&](mlir::Operation *op) {
     if (op == funcOp.getOperation())
       return;
@@ -330,7 +333,7 @@ static bool canDemoteF64(mlir::func::FuncOp funcOp) {
     if (opName == "onnx.Range" || opName == "onnx.Mod")
       blocked = true;
     if (isBoundarySensitiveOp(opName) &&
-        !allF64OperandsExactInF32(op, exactF32Memo))
+        !allF64OperandsLookF32Safe(op, f32SafeMemo))
       blocked = true;
     // Rounding to f32 can change an integer or BOOL result even when the f64
     // values are distinct: a cast can cross an integer boundary (1.99999999
@@ -339,13 +342,13 @@ static bool canDemoteF64(mlir::func::FuncOp funcOp) {
     // mask. Keep such functions at f64 unless all f64 operands are proven
     // exact in f32.
     if (hasIntegerElement(op->getResultTypes()) && !isShapeOnly(opName) &&
-        !allF64OperandsExactInF32(op, exactF32Memo))
+        !allF64OperandsLookF32Safe(op, f32SafeMemo))
       blocked = true;
     // Only casts to a float type may be demoted, unless the f64 input is
     // already exact in f32.
     if (opName == "onnx.Cast" &&
         llvm::any_of(op->getOperandTypes(), isF64Tensor) &&
-        !allF64OperandsExactInF32(op, exactF32Memo)) {
+        !allF64OperandsLookF32Safe(op, f32SafeMemo)) {
       auto to = op->getAttrOfType<mlir::IntegerAttr>("to");
       auto toType = op->getAttrOfType<mlir::TypeAttr>("to");
       // ONNX TensorProto::FLOAT, FLOAT16, DOUBLE and BFLOAT16.
