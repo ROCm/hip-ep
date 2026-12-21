@@ -17,8 +17,11 @@
 # model compilation sees only them, never the sources they come from.
 
 set(_matmul_schedules "${CMAKE_CURRENT_LIST_DIR}")
+get_filename_component(_matmul_operator "${_matmul_schedules}" DIRECTORY)
 set(_matmul_schedule_generator "${_matmul_schedules}/generator")
 set(_matmul_schedule_package "recipes/matmul/schedules/targets")
+# Loom.FormatBlindRecipes requires shipped tables in every registered folder.
+set_property(GLOBAL APPEND PROPERTY HIP_LOOM_SCHEDULE_FOLDERS "${_matmul_schedules}")
 
 # HIP_EP_LOOM_SCHEDULE_DIR holds <processor>.lut.json and, optionally,
 # <processor>.rules.loom: this directory by default, a directory of forced
@@ -27,7 +30,9 @@ set(_matmul_schedule_package "recipes/matmul/schedules/targets")
 # schedule; a directory that does not exist is an error, since it would
 # silently drop every table. Build trees configured before the schedules moved
 # here cached the old default, Ops/MatmulPacked/Tuning; it now means this
-# directory.
+# directory. The name predates other operators' schedules: an operator added
+# later takes its own HIP_EP_LOOM_<OPERATOR>_SCHEDULE_DIR, and this variable
+# keeps meaning packed matmul's, so existing build trees and sweeps still work.
 set(_matmul_schedule_doc
     "Directory with the packed-matmul schedule table and rules of each processor")
 if(HIP_EP_LOOM_SCHEDULE_DIR STREQUAL
@@ -50,10 +55,24 @@ set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS
   "${_matmul_schedule_generator}/schedule_encodings.py"
   "${CMAKE_CURRENT_SOURCE_DIR}/Formats/Formats.def")
 
+# The package directory holds only the files written below. A recipe packaged
+# there could collide with a generated file, or be deleted with the stale
+# preference libraries.
+foreach(_path IN LISTS _loom_inputs)
+  string(FIND "${_path}" "${_matmul_schedule_package}/" _position)
+  if(_position EQUAL 0)
+    message(FATAL_ERROR
+      "Loom recipe ${_path} is in ${_matmul_schedule_package}/, which holds "
+      "only packed matmul's generated schedule files")
+  endif()
+endforeach()
+
 foreach(_processor IN LISTS HIP_LOOM_PROCESSORS)
   set(_rules "${_matmul_schedule_package}/${_processor}_rules.loom")
   set(_table "${_matmul_schedule_package}/${_processor}.lut.json")
-  foreach(_path IN ITEMS "${_rules}" "${_table}")
+  foreach(_path IN ITEMS "${_rules}" "${_table}"
+                         "${_matmul_schedule_package}/${_processor}_f16.loom"
+                         "${_matmul_schedule_package}/${_processor}_f32.loom")
     if("${_path}" IN_LIST _loom_inputs)
       message(FATAL_ERROR "Loom schedule file ${_path} is packaged twice")
     endif()
@@ -66,7 +85,7 @@ foreach(_processor IN LISTS HIP_LOOM_PROCESSORS)
     "${_source_rules}")
   if(NOT EXISTS "${_source_rules}")
     set(_source_rules
-      "${CMAKE_CURRENT_SOURCE_DIR}/Ops/MatmulPacked/Recipes/matmul/schedules/packed_preferences.loom")
+      "${_matmul_operator}/Recipes/matmul/schedules/packed_preferences.loom")
   endif()
   configure_file("${_source_rules}" "${HIP_LOOM_PACKAGE_DIR}/${_rules}" COPYONLY)
   list(APPEND _loom_inputs "${_rules}")

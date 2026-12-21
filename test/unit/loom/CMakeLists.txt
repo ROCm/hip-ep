@@ -25,10 +25,17 @@ add_test(NAME Loom.Codebooks
           "${PROJECT_SOURCE_DIR}/lib/Loom/Formats/extract_codebooks.py" --verify)
 
 # Kernels, schedules and tables never name a format; they query the decoder
-# capabilities in Formats/Recipes/quantization/ggml/capabilities.loom.
+# capabilities in Formats/Recipes/quantization/ggml/capabilities.loom. Every
+# schedule folder an operator registers (HIP_LOOM_SCHEDULE_FOLDERS) must hold
+# tables.
+get_property(_loom_schedule_folders GLOBAL PROPERTY HIP_LOOM_SCHEDULE_FOLDERS)
+set(_loom_schedule_folder_args "")
+foreach(_folder IN LISTS _loom_schedule_folders)
+  list(APPEND _loom_schedule_folder_args --schedules "${_folder}")
+endforeach()
 add_test(NAME Loom.FormatBlindRecipes
   COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/format_blind_recipes.py"
-          "${PROJECT_SOURCE_DIR}")
+          "${PROJECT_SOURCE_DIR}" ${_loom_schedule_folder_args})
 
 add_test(NAME Loom.ScheduleInputs
   COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/schedule_inputs.py"
