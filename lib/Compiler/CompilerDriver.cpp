@@ -50,6 +50,7 @@
 #include "llvm/Support/Path.h"
 #include "llvm/Support/SourceMgr.h"
 #include "llvm/Support/raw_ostream.h"
+#include "llvm/Support/xxhash.h"
 
 #include "hip/debug_log.h"
 
@@ -242,39 +243,20 @@ static bool demoteF64Enabled() {
   return v.empty() || hip_value_is_on(v);
 }
 
-// The explicit demote-f64 value in a HIPDNN_EP_PIPELINE string, if any.
-static std::optional<bool>
-pipelineDemoteF64Setting(llvm::StringRef pipeline) {
-  constexpr llvm::StringRef key = "demote-f64=";
-  size_t pos = pipeline.find(key);
-  if (pos == llvm::StringRef::npos)
-    return std::nullopt;
-  llvm::StringRef rest = pipeline.drop_front(pos + key.size());
-  if (rest.starts_with("false") || rest.starts_with("0"))
-    return false;
-  if (rest.starts_with("true") || rest.starts_with("1"))
-    return true;
-  return std::nullopt;
-}
-
-// Whether demotion runs for this compile, as the artifact target records it.
-// A HIPDNN_EP_PIPELINE override bypasses the built-in builders, so the env var
-// never reaches the compile: its explicit demote-f64 option decides, else the
-// simplify-onnx default (on) applies.
-static bool demoteF64ForArtifact() {
-  std::string pipeline = hip_get_env("HIPDNN_EP_PIPELINE");
-  if (pipeline.empty())
-    return demoteF64Enabled();
-  return pipelineDemoteF64Setting(pipeline).value_or(true);
-}
-
 std::string rocMlirArtifactTargetFor(const RocMlirSettings &settings,
                                      int64_t (*numCU)()) {
-#ifdef ENABLE_ROCMLIRTRITON
   // Mirror the dispatch order in compileImpl: HIPDNN_EP_PIPELINE takes
-  // precedence, so the rocMLIR arm (and its HSACO) is not reached under it.
-  if (hip_get_env("HIPDNN_EP_PIPELINE").empty() &&
-      rocMlirPipelineRequested(settings)) {
+  // precedence and bypasses the built-in builders (and HIPDNN_EP_DEMOTE_F64).
+  // Fingerprint the full override string so any custom pipeline or option
+  // combination gets its own cache identity.
+  std::string customPipeline = hip_get_env("HIPDNN_EP_PIPELINE");
+  if (!customPipeline.empty()) {
+    return "+pipeline=" +
+           llvm::utohexstr(llvm::xxh3_64bits(customPipeline),
+                           /*LowerCase=*/true, /*Width=*/16);
+  }
+#ifdef ENABLE_ROCMLIRTRITON
+  if (rocMlirPipelineRequested(settings)) {
     std::string target = mlir::hip::resolveRocMlirArch();
     // Which perfConfig each kernel was tuned to is baked into the embedded
     // HSACO. Autotune runs unless HIP_ROCMLIR_SKIP_BENCHMARKING is set, so
@@ -315,7 +297,7 @@ std::string rocMlirArtifactTargetFor(const RocMlirSettings &settings,
     // different artifact.
     if (!target.empty() && winogradRequested(mlir::hip::resolveRocMlirArch()))
       target += "+winograd";
-    if (!target.empty() && !demoteF64ForArtifact())
+    if (!target.empty() && !demoteF64Enabled())
       target += "+no-demote-f64";
     return target;
   }
@@ -323,7 +305,7 @@ std::string rocMlirArtifactTargetFor(const RocMlirSettings &settings,
   (void)settings;
   (void)numCU;
 #endif
-  if (!demoteF64ForArtifact())
+  if (!demoteF64Enabled())
     return "+no-demote-f64";
   return "";
 }

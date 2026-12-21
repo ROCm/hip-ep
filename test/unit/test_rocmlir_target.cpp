@@ -166,26 +166,24 @@ void testArtifactTarget() {
   setEnv("HIPDNN_EP_DEMOTE_F64", nullptr);
   setEnv("HIPDNN_EP_ROCMLIR", nullptr);
 
-  // A HIPDNN_EP_PIPELINE override bypasses the env-driven builders, so its
-  // explicit demote-f64 option decides the artifact target.
+  // A HIPDNN_EP_PIPELINE override bypasses the env-driven builders, so the
+  // full override string is fingerprinted into the artifact target.
   setEnv("HIPDNN_EP_PIPELINE",
          "onnx-to-hip-pipeline{demote-f64=false},hip-to-llvm-pipeline");
-  expectEq(rocMlirArtifactTarget(), "+no-demote-f64",
-           "+no-demote-f64 suffix when HIPDNN_EP_PIPELINE sets demote-f64=false");
+  std::string pipeNoDemote = rocMlirArtifactTarget();
+  expectEq(pipeNoDemote.substr(0, 10), "+pipeline=",
+           "HIPDNN_EP_PIPELINE starts with +pipeline=");
+  expectEq(std::to_string(pipeNoDemote.size()), "26",
+           "HIPDNN_EP_PIPELINE fingerprint is 16 hex chars");
   setEnv("HIPDNN_EP_DEMOTE_F64", "0");
-  expectEq(rocMlirArtifactTarget(), "+no-demote-f64",
-           "explicit demote-f64=false with HIPDNN_EP_DEMOTE_F64=0 keeps the suffix once");
+  expectEq(rocMlirArtifactTarget(), pipeNoDemote,
+           "HIPDNN_EP_DEMOTE_F64 does not alter a HIPDNN_EP_PIPELINE fingerprint");
   setEnv("HIPDNN_EP_PIPELINE",
          "onnx-to-hip-pipeline{demote-f64=true},hip-to-llvm-pipeline");
-  expectEq(rocMlirArtifactTarget(), "",
-           "explicit demote-f64=true beats HIPDNN_EP_DEMOTE_F64=0");
-  setEnv("HIPDNN_EP_PIPELINE", "onnx-to-hip-pipeline,hip-to-llvm-pipeline");
-  expectEq(rocMlirArtifactTarget(), "",
-           "override without demote-f64 is demoted; the env var does not reach it");
+  std::string pipeDemote = rocMlirArtifactTarget();
+  expectEq(pipeDemote == pipeNoDemote ? "same" : "diff", "diff",
+           "different HIPDNN_EP_PIPELINE strings produce distinct fingerprints");
   setEnv("HIPDNN_EP_DEMOTE_F64", nullptr);
-  setEnv("HIPDNN_EP_PIPELINE", "onnx-to-hip-pipeline{demote-f64=false}");
-  expectEq(rocMlirArtifactTarget(), "+no-demote-f64",
-           "explicit demote-f64=false with the env var unset");
   setEnv("HIPDNN_EP_PIPELINE", nullptr);
 }
 
