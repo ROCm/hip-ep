@@ -52,8 +52,9 @@ struct Strides {
 // channels, `Channels` a lane (0: any width up to kChannelsPerLane a lane, with
 // bounds checks), and the tokens are walked in order. `skip` (one value a
 // head, or null) adds skip[h] * x to each output; `dtBias` (one value a head,
-// or null) is added to dt. `finalStates` may be
-// `states`: each lane reads its channels before it writes them.
+// or null) is added to dt. `finalStates` may be `states` only when every
+// sequence continues its own row (ids[b] == b): a row's channels are read
+// before they are written, but another sequence's row may already be written.
 template <int Channels>
 __global__ void __launch_bounds__(kThreads) ssmScanKernel(
     const float *states, const float *__restrict__ x,
@@ -134,6 +135,121 @@ __global__ void __launch_bounds__(kThreads) ssmScanKernel(
   }
 }
 
+// A wave a row spends most of a token on work every lane repeats (dt's
+// softplus, the decay, the addresses) and on a five-step reduction for only
+// the state's channels. Over several tokens, kLanesPerRow lanes a row instead
+// share that work four ways and reduce in two steps: lane j of a row carries
+// channels j + kLanesPerRow * k, `Quarter` of them. Same operands and aliasing
+// rule as ssmScanKernel.
+constexpr int kLanesPerRow = 4;
+
+// The sum of v[Begin, Begin + Count), added pairwise.
+template <int Begin, int Count> struct PairwiseSum {
+  __device__ __forceinline__ static float of(const float *v) {
+    return PairwiseSum<Begin, Count / 2>::of(v) +
+           PairwiseSum<Begin + Count / 2, Count - Count / 2>::of(v);
+  }
+};
+template <int Begin> struct PairwiseSum<Begin, 1> {
+  __device__ __forceinline__ static float of(const float *v) {
+    return v[Begin];
+  }
+};
+
+template <int Quarter>
+__global__ void __launch_bounds__(kThreads) ssmScanRowKernel(
+    const float *states, const float *__restrict__ x,
+    const float *__restrict__ dt, const float *__restrict__ a,
+    const float *__restrict__ b, const float *__restrict__ c,
+    const int32_t *__restrict__ ids, const float *__restrict__ skip,
+    const float *__restrict__ dtBias, float *__restrict__ output,
+    float *finalStates, Strides strides, int64_t stateRows,
+    int64_t sequenceCount, int64_t tokenCount, int64_t headCount,
+    int64_t headWidth, int64_t groupCount, int64_t stateWidth,
+    int *deviceErrorFlag) {
+  static_assert(Quarter % 4 == 0, "partial sums of four channels");
+  const int lane = threadIdx.x % kLanesPerRow;
+  // A row's lanes are adjacent, so they return together and every shuffle
+  // below stays within a row.
+  const int64_t row =
+      static_cast<int64_t>(blockIdx.x) * (kThreads / kLanesPerRow) +
+      threadIdx.x / kLanesPerRow;
+  if (row >= sequenceCount * headCount * headWidth)
+    return;
+  const int64_t column = row % headWidth;
+  const int64_t head = (row / headWidth) % headCount;
+  const int64_t sequence = row / (headWidth * headCount);
+  const int64_t group = head / (headCount / groupCount);
+
+  const int32_t id = ids[sequence];
+  if (id < 0 || id >= stateRows) {
+    if (lane == 0)
+      atomicCAS(deviceErrorFlag, 0, -1);
+    return;
+  }
+  const int64_t rowState = (head * headWidth + column) * stateWidth + lane;
+  const int64_t stateSize = headCount * headWidth * stateWidth;
+  const float *initial = states + id * stateSize + rowState;
+  float *finalState = finalStates + sequence * stateSize + rowState;
+
+  float state[Quarter];
+#pragma unroll
+  for (int k = 0; k < Quarter; ++k)
+    state[k] = initial[k * kLanesPerRow];
+
+  const float decay = a[head];
+  const float skipped = skip ? skip[head] : 0.0F;
+  const float bias = dtBias ? dtBias[head] : 0.0F;
+  const float *xRow =
+      x + sequence * strides.xSequence + head * headWidth + column;
+  const float *dtRow = dt + sequence * tokenCount * headCount + head;
+  const float *bRow =
+      b + sequence * strides.bSequence + group * stateWidth + lane;
+  const float *cRow =
+      c + sequence * strides.cSequence + group * stateWidth + lane;
+  float *outputs =
+      output + (sequence * tokenCount * headCount + head) * headWidth + column;
+  for (int64_t token = 0; token < tokenCount; ++token) {
+    const float step = softplus(dtRow[token * headCount] + bias);
+    const float decayed = expf(step * decay);
+    const float value = xRow[token * strides.xToken];
+    const float input = value * step;
+    const float *bToken = bRow + token * strides.bToken;
+    const float *cToken = cRow + token * strides.cToken;
+    // The token's B and C first, so their loads are all in flight together.
+    float bv[Quarter], cv[Quarter];
+#pragma unroll
+    for (int k = 0; k < Quarter; ++k) {
+      bv[k] = bToken[k * kLanesPerRow];
+      cv[k] = cToken[k * kLanesPerRow];
+    }
+    // Four channels a partial sum, then pairwise: as deep as the wave
+    // kernel's sum. One chain of `Quarter` terms a lane loses several times
+    // the accuracy where the terms cancel.
+    float partial[Quarter / 4];
+#pragma unroll
+    for (int p = 0; p < Quarter / 4; ++p) {
+      float sum = 0.0F;
+#pragma unroll
+      for (int k = 4 * p; k < 4 * p + 4; ++k) {
+        state[k] = state[k] * decayed + bv[k] * input;
+        sum += state[k] * cv[k];
+      }
+      partial[p] = sum;
+    }
+    float sum = PairwiseSum<0, Quarter / 4>::of(partial);
+    sum += __shfl_xor(sum, 2, kLanesPerRow);
+    sum += __shfl_xor(sum, 1, kLanesPerRow);
+    if (lane == 0)
+      outputs[token * headCount * headWidth] =
+          skip ? sum + skipped * value : sum;
+  }
+
+#pragma unroll
+  for (int k = 0; k < Quarter; ++k)
+    finalState[k * kLanesPerRow] = state[k];
+}
+
 bool checkedMultiply(int64_t lhs, int64_t rhs, int64_t &result) {
   if (lhs < 0 || rhs < 0 ||
       (rhs != 0 && lhs > std::numeric_limits<int64_t>::max() / rhs))
@@ -182,9 +298,10 @@ extern "C" int hip_ssm_scan_strided_f32(
                  static_cast<long long>(state_width), kChannelsPerLane * warp);
     return -1;
   }
-  const int64_t rowsPerBlock = kThreads / warp;
-  const int64_t blocks = (rows + rowsPerBlock - 1) / rowsPerBlock;
-  if (blocks > std::numeric_limits<unsigned int>::max()) {
+  // The wave kernel's grid is the larger of the two.
+  const int64_t waveRows = kThreads / warp;
+  const int64_t laneRows = kThreads / kLanesPerRow;
+  if ((rows + waveRows - 1) / waveRows > std::numeric_limits<unsigned int>::max()) {
     std::fprintf(stderr, "[custom_kernels] hip_ssm_scan_strided_f32: grid overflow\n");
     return -1;
   }
@@ -193,7 +310,8 @@ extern "C" int hip_ssm_scan_strided_f32(
   float *finalStates = final_states ? final_states : output + outputs;
   const Strides layout{strides[0], strides[1], strides[2],
                        strides[3], strides[4], strides[5]};
-  const auto launch = [&](auto kernel) {
+  const auto launch = [&](auto kernel, int64_t rowsPerBlock) {
+    const int64_t blocks = (rows + rowsPerBlock - 1) / rowsPerBlock;
     (void)hipGetLastError();
     hipLaunchKernelGGL(kernel, dim3(static_cast<unsigned int>(blocks)),
                        dim3(kThreads), 0, static_cast<hipStream_t>(stream),
@@ -204,15 +322,26 @@ extern "C" int hip_ssm_scan_strided_f32(
                        static_cast<int *>(device_error_flag));
     return hipGetLastError();
   };
+  // One token (decode) is bound by the state's traffic on either kernel and
+  // keeps the wave one.
+  const bool lanes = token_count > 1;
   hipError_t error;
-  if (state_width == 2 * warp)
-    error = launch(ssmScanKernel<2>);
+  if (lanes && state_width == 16 * kLanesPerRow)
+    error = launch(ssmScanRowKernel<16>, laneRows);
+  else if (lanes && state_width == 24 * kLanesPerRow)
+    error = launch(ssmScanRowKernel<24>, laneRows);
+  else if (lanes && state_width == 32 * kLanesPerRow)
+    error = launch(ssmScanRowKernel<32>, laneRows);
+  else if (lanes && state_width == 64 * kLanesPerRow)
+    error = launch(ssmScanRowKernel<64>, laneRows);
+  else if (state_width == 2 * warp)
+    error = launch(ssmScanKernel<2>, waveRows);
   else if (state_width == 4 * warp)
-    error = launch(ssmScanKernel<4>);
+    error = launch(ssmScanKernel<4>, waveRows);
   else if (state_width == 8 * warp)
-    error = launch(ssmScanKernel<8>);
+    error = launch(ssmScanKernel<8>, waveRows);
   else
-    error = launch(ssmScanKernel<0>);
+    error = launch(ssmScanKernel<0>, waveRows);
   if (error != hipSuccess) {
     std::fprintf(stderr, "[custom_kernels] hip_ssm_scan_strided_f32: launch failed (%s)\n",
                  hipGetErrorString(error));

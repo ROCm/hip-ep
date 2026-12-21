@@ -9,7 +9,8 @@
 // and the final states to a relative 1e-4, each sequence continuing the state
 // row its id names, over dense x, B and C and over columns of one packed row
 // with a skip, a dt bias and the states written in place; and an id out of
-// range raising the error flag.
+// range raising the error flag. One token runs a wave a row; several tokens
+// four lanes a row when the state is 64, 96, 128 or 256 wide, else a wave.
 //
 //===----------------------------------------------------------------------===//
 
@@ -33,6 +34,9 @@ constexpr const char *kTestName = "ssm_scan_test";
 struct Case {
   const char *name;
   int64_t rows, sequences, tokens, heads, width, groups, stateWidth;
+  // fp32 rounding grows with the tokens a state carries: a prompt of 128
+  // reaches 1e-4 on any summation order.
+  double tolerance = 1e-4;
 };
 
 /// GGML's Mamba-2 scan: per sequence s (state row ids[s]), head h (group
@@ -155,7 +159,8 @@ bool run(const Case &c, std::mt19937 &random) {
         std::max(stateError, std::abs(out[expectedOut.size() + i] -
                                       expectedFinal[i]) /
                                  (std::abs(expectedFinal[i]) + 1e-2));
-  const bool passed = outError < 1e-4 && stateError < 1e-4 && flag == 0;
+  const bool passed =
+      outError < c.tolerance && stateError < c.tolerance && flag == 0;
   std::printf("  %s %s: outputs %.2e, states %.2e, flag %d\n",
               passed ? "ok  " : "FAIL", c.name, outError, stateError, flag);
   return passed;
@@ -308,6 +313,8 @@ int main() {
       {"prompt of 37", 1, 1, 37, 16, 64, 8, 128},
       {"two sequences", 4, 2, 5, 8, 16, 2, 64},
       {"state 256", 1, 1, 3, 4, 8, 1, 256},
+      {"state 96, prompt of 64", 1, 1, 64, 8, 16, 2, 96},
+      {"prompt of 128", 1, 1, 128, 16, 64, 8, 128, 5e-4},
       {"state 48 (bounds checked)", 2, 1, 4, 4, 8, 4, 48},
   };
   bool passed = true;
