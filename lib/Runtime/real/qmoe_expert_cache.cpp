@@ -6,6 +6,7 @@
 #include "qmoe_lcnu.h"
 
 #include "../hipdnn_ep_runtime.h"
+#include "../residency_budget.h"
 #include "../runtime_state_internal.h"
 
 #include <algorithm>
@@ -61,6 +62,36 @@ size_t bytesForSlots(int64_t slots, const int64_t seg_bytes[kSegments]) {
     }
   }
   return bytes;
+}
+
+// Bytes the process device budget can still charge; INT64_MAX when unlimited.
+int64_t budgetHeadroom() {
+  size_t budget = 0;
+  size_t reserved = 0;
+  hipdnn_ep_residency_budget_stats(&budget, &reserved, nullptr, nullptr);
+  if (budget == 0) {
+    return INT64_MAX;
+  }
+  return budget > reserved ? static_cast<int64_t>(budget - reserved) : 0;
+}
+
+hipError_t chargedMalloc(void **ptr, size_t bytes) {
+  if (hipdnn_ep_residency_budget_reserve(bytes) != 0) {
+    return hipErrorOutOfMemory;
+  }
+  const hipError_t err = hipMalloc(ptr, bytes);
+  if (err != hipSuccess) {
+    (void)hipGetLastError();
+    hipdnn_ep_residency_budget_release(bytes);
+  }
+  return err;
+}
+
+void chargedFree(void *ptr, size_t bytes) {
+  if (ptr) {
+    (void)hipFree(ptr);
+    hipdnn_ep_residency_budget_release(bytes);
+  }
 }
 
 // Provider option `name`, given in MiB, as bytes; 0 when unset. A value that is
@@ -219,6 +250,7 @@ bool planSlotCache(int64_t budget, int64_t num_nodes, int64_t num_experts,
 struct Pool {
   int64_t slots = 0;
   void *base = nullptr;
+  size_t bytes = 0;
   char *seg[kSegments] = {};
   std::vector<int64_t> owner; // slot -> node * num_experts + expert, or -1
   std::vector<int32_t> free_slots;
@@ -251,6 +283,7 @@ struct Cache {
   // All experts fit: each node uploads its whole tables once and runs
   // without the slot hook, so there is no per-call readback.
   bool resident = false;
+  size_t node_bytes = 0;
   std::vector<void *> node_base;
   std::vector<std::array<char *, kSegments>> node_seg;
 
@@ -366,14 +399,10 @@ void destroyCache(RuntimeState *state) {
 #endif
   destroyRing(c);
   for (Pool &p : c->pools) {
-    if (p.base) {
-      (void)hipFree(p.base);
-    }
+    chargedFree(p.base, p.bytes);
   }
   for (void *base : c->node_base) {
-    if (base) {
-      (void)hipFree(base);
-    }
+    chargedFree(base, c->node_bytes);
   }
   for (int64_t n = 0; n < c->host_nodes; ++n) {
     uint8_t *base = c->host_mapped[n];
@@ -583,6 +612,7 @@ Cache *createCache(RuntimeState *state, const int64_t constants[kSegments],
       probed_budget = true;
     }
   }
+  budget = std::min(budget, budgetHeadroom());
   // A probed budget can exceed what an iGPU carve-out backs, so it only sizes
   // a slot cache and never selects resident tables.
   c->resident = !probed_budget && budget > 0 &&
@@ -629,13 +659,14 @@ Cache *createCache(RuntimeState *state, const int64_t constants[kSegments],
     for (int j = 0; j < kSegments; ++j) {
       bytes += alignUp(static_cast<size_t>(pool.slots * c->seg_bytes[j]));
     }
-    if (hipMalloc(&pool.base, bytes) != hipSuccess) {
+    if (chargedMalloc(&pool.base, bytes) != hipSuccess) {
       fprintf(stderr, "[QMoE offload] pool alloc of %zu bytes failed\n", bytes);
       pool.base = nullptr;
       state->qmoe_expert_cache = c;
       destroyCache(state);
       return nullptr;
     }
+    pool.bytes = bytes;
     char *cursor = static_cast<char *>(pool.base);
     for (int j = 0; j < kSegments; ++j) {
       if (c->seg_bytes[j] > 0) {
@@ -730,7 +761,8 @@ int registerNode(RuntimeState *state, Cache *c, int64_t node,
     for (int j = 0; j < kSegments; ++j) {
       bytes += alignUp(static_cast<size_t>(c->num_experts * c->seg_bytes[j]));
     }
-    if (hipMalloc(&c->node_base[node], bytes) != hipSuccess) {
+    c->node_bytes = bytes;
+    if (chargedMalloc(&c->node_base[node], bytes) != hipSuccess) {
       c->node_base[node] = nullptr;
       fprintf(stderr, "[QMoE offload] expert alloc of %zu bytes failed\n",
               bytes);
@@ -750,7 +782,7 @@ int registerNode(RuntimeState *state, Cache *c, int64_t node,
                        chunk) != 0) {
           fprintf(stderr, "[QMoE offload] staging alloc of %zu bytes failed\n",
                   chunk);
-          (void)hipFree(c->node_base[node]);
+          chargedFree(c->node_base[node], bytes);
           c->node_base[node] = nullptr;
           return -1;
         }
@@ -761,7 +793,7 @@ int registerNode(RuntimeState *state, Cache *c, int64_t node,
               hipMemcpy(cursor + done, c->staging, n, hipMemcpyHostToDevice) !=
                   hipSuccess) {
             fprintf(stderr, "[QMoE offload] expert upload failed\n");
-            (void)hipFree(c->node_base[node]);
+            chargedFree(c->node_base[node], bytes);
             c->node_base[node] = nullptr;
             return -1;
           }
