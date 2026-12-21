@@ -13,9 +13,9 @@ endif()
 # The onnxruntime-ep-hip wheel (target 'wheel') is Windows-only.
 if(NOT WIN32)
   if(NOT TARGET hipep_pytorch)
-    message(FATAL_ERROR
+    message(STATUS
       "BUILD_PYTHON_WHEEL on Linux packages only the PyTorch backend; "
-      "re-configure with HIPDNN_EP_BUILD_PYTORCH=ON or without BUILD_PYTHON_WHEEL.")
+      "no wheel without HIPDNN_EP_BUILD_PYTORCH=ON")
   endif()
   return()
 endif()
