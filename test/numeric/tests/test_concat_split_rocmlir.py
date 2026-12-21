@@ -220,7 +220,15 @@ class TestConcatSplit:
             print(
                 f"concat ops in main_graph: layout off {_concat_ops(off[1])}, on {_concat_ops(on[1])}"
             )
-            assert _concat_ops(on[1]) == 0, "the conv was not split over its concat"
+            if winograd is None and kernel == 3 and not upsample:
+                # Both pieces read channel slices of one merged sibling conv,
+                # and a Winograd conv does not read a slice: split, the
+                # Winograd conv would become two direct convs, so it stays
+                # whole as a Winograd conv.
+                assert _concat_ops(on[1]) > 0, "the conv was split although a piece loses Winograd"
+                assert on[1].get("hip.winograd_conv", 0) >= 1, "the conv is not a Winograd conv"
+            else:
+                assert _concat_ops(on[1]) == 0, "the conv was not split over its concat"
         rel = _rel_l2(on[0], off[0])
         print(f"concat split vs single conv: rel_l2 {rel:.3e}")
         assert rel <= 3e-3, f"the split moved the output: rel_l2 {rel:.3e}"
