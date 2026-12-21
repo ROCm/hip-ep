@@ -25,7 +25,7 @@ struct ScatterElementsGeom {
 };
 
 // U is the updates' type; it differs from T only for an fp16 add accumulated
-// in an fp32 buffer (see hip_scatter_elements).
+// in an fp32 buffer (see hip_scatter_elements_ex).
 template <typename T, typename IdxT, typename U = T>
 __global__ void scatter_elements_kernel(const IdxT *__restrict__ indices,
                                         const U *__restrict__ updates,
@@ -113,8 +113,8 @@ static int launch_scatter_elements(void *stream, const void *indices,
     hw_float_add = reduction_id == SCATTER_ADD &&
                    hipPointerGetAttributes(&attr, output) == hipSuccess &&
                    attr.type == hipMemoryTypeDevice;
-    (void)hipGetLastError();
   }
+  (void)hipGetLastError();
 
   if (indices_element_size_bytes == 4) {
     hipLaunchKernelGGL(HIP_KERNEL_NAME(scatter_elements_kernel<T, int32_t, U>),
@@ -142,7 +142,7 @@ static int launch_scatter_elements(void *stream, const void *indices,
 
 } // namespace
 
-extern "C" int hip_scatter_elements(
+extern "C" int hip_scatter_elements_ex(
     void *stream, const void *data, const void *indices, const void *updates,
     void *output, int64_t axis, int64_t reduction_id, int64_t rank,
     const int64_t *data_shape, const int64_t *indices_shape,
@@ -203,21 +203,39 @@ extern "C" int hip_scatter_elements(
     int64_t convert_grid =
         (total_data_elements + kConvertBlock - 1) / kConvertBlock;
     float *acc = static_cast<float *>(workspace);
+    (void)hipGetLastError();
     hipLaunchKernelGGL(scatter_half_to_float_kernel,
                        dim3(static_cast<unsigned>(convert_grid)),
                        dim3(kConvertBlock), 0, hip_stream,
                        static_cast<const __half *>(data), acc,
                        total_data_elements);
+    hipError_t err = hipGetLastError();
+    if (err != hipSuccess) {
+      fprintf(
+          stderr,
+          "[custom_kernels] scatter_half_to_float_kernel launch failed: %s\n",
+          hipGetErrorString(err));
+      return static_cast<int>(err);
+    }
     int rc = launch_scatter_elements<float, __half>(
         stream, indices, updates, acc, num_updates, geom, reduction_id,
         indices_element_size_bytes);
     if (rc != 0)
       return rc;
+    (void)hipGetLastError();
     hipLaunchKernelGGL(scatter_float_to_half_kernel,
                        dim3(static_cast<unsigned>(convert_grid)),
                        dim3(kConvertBlock), 0, hip_stream, acc,
                        static_cast<__half *>(output), total_data_elements);
-    return static_cast<int>(hipGetLastError());
+    err = hipGetLastError();
+    if (err != hipSuccess) {
+      fprintf(
+          stderr,
+          "[custom_kernels] scatter_float_to_half_kernel launch failed: %s\n",
+          hipGetErrorString(err));
+      return static_cast<int>(err);
+    }
+    return 0;
   }
 
   CUSTOM_KERNELS_DEBUG_LOG(
@@ -246,4 +264,16 @@ extern "C" int hip_scatter_elements(
             element_size_bytes);
     return -1;
   }
+}
+
+extern "C" int hip_scatter_elements(
+    void *stream, const void *data, const void *indices, const void *updates,
+    void *output, int64_t axis, int64_t reduction_id, int64_t rank,
+    const int64_t *data_shape, const int64_t *indices_shape,
+    int64_t num_updates, int element_size_bytes,
+    int indices_element_size_bytes) {
+  return hip_scatter_elements_ex(
+      stream, data, indices, updates, output, axis, reduction_id, rank,
+      data_shape, indices_shape, num_updates, element_size_bytes,
+      indices_element_size_bytes, nullptr, 0);
 }

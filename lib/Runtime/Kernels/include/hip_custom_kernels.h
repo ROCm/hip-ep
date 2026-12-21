@@ -2054,6 +2054,25 @@ HIP_KERNEL_API int hip_scatter_elements(
     const int64_t* indices_shape,
     int64_t num_updates,
     int element_size_bytes,
+    int indices_element_size_bytes);
+
+/* Workspace-enabled variant of hip_scatter_elements. For fp16 reduction="add",
+ * passing a workspace of at least numel(data) * sizeof(float) bytes accumulates
+ * in fp32 with hardware float atomics and rounds once to fp16; a null or
+ * smaller workspace falls back to the in-place path. */
+HIP_KERNEL_API int hip_scatter_elements_ex(
+    void* stream,
+    const void* data,
+    const void* indices,
+    const void* updates,
+    void* output,
+    int64_t axis,
+    int64_t reduction_id,
+    int64_t rank,
+    const int64_t* data_shape,
+    const int64_t* indices_shape,
+    int64_t num_updates,
+    int element_size_bytes,
     int indices_element_size_bytes,
     void* workspace,
     size_t workspace_bytes);

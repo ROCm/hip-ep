@@ -53,7 +53,7 @@ int wrap_scatter_elements(RuntimeState *state, void *data, void *indices,
   void *stream = hipdnn_ep_state_get_stream(state);
   RUNTIME_DEBUG_LOG(
       "[REAL] wrap_scatter_elements: axis=%lld, reduction=%s, rank=%lld, "
-      "num=%lld -> hip_scatter_elements\n",
+      "num=%lld -> hip_scatter_elements_ex\n",
       (long long)axis, reduction_name(reduction_id), (long long)rank,
       (long long)num_updates);
 
@@ -71,9 +71,9 @@ int wrap_scatter_elements(RuntimeState *state, void *data, void *indices,
     }
   }
 
-  return hip_scatter_elements(stream, data, indices, updates, output, axis,
-                              reduction_id, rank, data_shape, indices_shape,
-                              num_updates, static_cast<int>(element_size_bytes),
-                              static_cast<int>(indices_element_size_bytes),
-                              workspace, workspace_bytes);
+  return hip_scatter_elements_ex(
+      stream, data, indices, updates, output, axis, reduction_id, rank,
+      data_shape, indices_shape, num_updates,
+      static_cast<int>(element_size_bytes),
+      static_cast<int>(indices_element_size_bytes), workspace, workspace_bytes);
 }
