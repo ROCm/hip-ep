@@ -349,6 +349,53 @@ def Hip_PackedViewOp : Hip_Op<"packed_view", [
   let hasVerifier = 1;
 }
 
+def Hip_IsContiguousOp : Hip_Op<"is_contiguous", [Pure]> {
+  let summary = "Whether a memref is packed row-major at runtime";
+  let description = [{
+    Returns true when the runtime descriptor of `source` addresses a dense
+    row-major block: every dimension whose extent is not 1 has the stride
+    implied by the inner extents, and the first element is aligned to
+    `alignment` bytes. A dimension of extent 1 constrains nothing, so a slice
+    that is strided in general can be contiguous for particular extents.
+
+    Example:
+    ```mlir
+    %dense = hip.is_contiguous %slice {alignment = 16 : i64}
+        : memref<?x?x2048xf16, strided<[?, 6144, 1], offset: 2048>>
+    ```
+  }];
+  let arguments = (ins AnyMemRef:$source, I64Attr:$alignment);
+  let results = (outs I1:$result);
+  let assemblyFormat = "$source attr-dict `:` type($source)";
+  let hasVerifier = 1;
+}
+
+def Hip_ContiguousAliasOp : Hip_Op<"contiguous_alias", [
+    Pure,
+    DeclareOpInterfaceMethods<ViewLikeOpInterface, ["getViewSource"]>
+  ]> {
+  let summary = "Identity-layout alias of a memref that is dense at runtime";
+  let description = [{
+    Names `source`'s elements through an identity-layout memref of the same
+    shape whose aligned pointer is `source`'s first element. The alias only
+    addresses the same elements when `hip.is_contiguous` holds for `source`;
+    otherwise it must not be read.
+
+    Example:
+    ```mlir
+    %alias = hip.contiguous_alias %slice
+        : memref<?x2048xf16, strided<[6144, 1], offset: ?>>
+          to memref<?x2048xf16>
+    ```
+  }];
+  let arguments = (ins AnyMemRef:$source);
+  let results = (outs AnyMemRef:$result);
+  let assemblyFormat = [{
+    $source attr-dict `:` type($source) `to` type($result)
+  }];
+  let hasVerifier = 1;
+}
+
 def Hip_AllocOutputOp : Hip_Op<"alloc_output",
     [DeclareOpInterfaceMethods<MemoryEffectsOpInterface>]> {
   let summary = "Obtain a graph-output buffer from the EP output allocator";

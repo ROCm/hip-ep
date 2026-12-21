@@ -124,7 +124,7 @@ original overwrite and the corrected results using host-backed pools.
 
 ### Correctness and ABI preparation
 
-`hip-promote-strided-operands` materializes identity-layout temporaries for non-identity-layout DPS-input memrefs. Selecting by interface covers HIP and plugin runtime consumers without coupling the pass to a dialect or operation-name prefix. The pass must run before pooling so its temporaries become pool views.
+`hip-promote-strided-operands` materializes identity-layout temporaries for non-identity-layout DPS-input memrefs. Selecting by interface covers HIP and plugin runtime consumers without coupling the pass to a dialect or operation-name prefix. The pass must run before pooling so its temporaries become pool views. When a floating-point input may be dense at runtime, the copy runs under `scf.if` only when `hip.is_contiguous` fails, and the consumer reads `arith.select(dense, hip.contiguous_alias(source), temporary)`. Liveness follows both arms through the view-like alias and the select view-flow model, so the source and the temporary each stay live through the consumer.
 
 `hip-winograd-guard-inputs` copies the input of a guarded `hip.winograd_conv` into a fresh entry-block allocation when the input is not already backed by one (a function argument, `hip.alloc_output`, a global, host scratch). It runs after promote-strided and before pooling, so the copy becomes a pool view and the kernel's guard-byte reads stay inside the pool slack described under [Compiler/runtime contract](#compilerruntime-contract).
 
