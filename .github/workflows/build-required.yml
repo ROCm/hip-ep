@@ -19,12 +19,22 @@ name: Build required
 # push.
 #
 # Mixed diffs and any compare the API cannot fully return still build.
+#
+# loom gates linux-build.yml's Loom backend job. The backend is off by
+# default, so a pull request or merge group runs that job only when it
+# changes a Loom input (is_loom_input below): the backend, the GGML frontend
+# and packed matmul it compiles, or a build file the job uses. push and
+# workflow_dispatch run it, so a change elsewhere that breaks the Loom build
+# still shows on main. Every fallback that builds also sets loom.
 on:
   workflow_call:
     outputs:
       run:
         description: true when compile jobs must run
         value: ${{ jobs.detect.outputs.run }}
+      loom:
+        description: true when the Loom backend job must run
+        value: ${{ jobs.detect.outputs.loom }}
 
 permissions:
   contents: read
@@ -34,6 +44,7 @@ jobs:
     runs-on: ubuntu-latest
     outputs:
       run: ${{ steps.detect.outputs.run }}
+      loom: ${{ steps.detect.outputs.loom }}
     steps:
       - name: Detect compile inputs
         id: detect
@@ -47,8 +58,38 @@ jobs:
           MQ_HEAD: ${{ github.event.merge_group.head_sha }}
         run: |
           set -euo pipefail
-          build() { echo "run=true" >> "$GITHUB_OUTPUT"; }
-          skip() { echo "run=false" >> "$GITHUB_OUTPUT"; }
+          # build takes loom's value; only a classified diff passes false.
+          build() {
+            echo "run=true" >> "$GITHUB_OUTPUT"
+            echo "loom=${1:-true}" >> "$GITHUB_OUTPUT"
+          }
+          skip() {
+            echo "run=false" >> "$GITHUB_OUTPUT"
+            echo "loom=false" >> "$GITHUB_OUTPUT"
+          }
+          # A change to one of these can break the Loom build or its tests.
+          is_loom_input() {
+            case "$1" in
+              lib/Loom/* | include/hip/Loom/*) ;;
+              test/unit/loom/* | test/lit/Loom/*) ;;
+              third_party/hrx-system | .gitmodules) ;;
+              include/hip/Dialect/Hip/IR/BlockEncodings.h) ;;
+              lib/Dialect/Hip/IR/HipPackedMatmul.cpp) ;;
+              test/lit/Dialect/hip-matmul-packed*) ;;
+              lib/HipepBackend/* | test/unit/hipep_backend/*) ;;
+              include/hip/Frontend/Ggml/* | lib/Frontend/Ggml/*) ;;
+              include/hip/Dialect/Ggml/* | lib/Dialect/Ggml/*) ;;
+              test/lib/Dialect/Ggml/* | test/lit/Dialect/Ggml/*) ;;
+              include/hip/Conversion/GgmlToHip/*) ;;
+              lib/Conversion/GgmlToHip/*) ;;
+              test/lit/Conversion/ggml-to-hip/*) ;;
+              test/lit/Pipeline/ggml/* | tools/ggml-tblgen/*) ;;
+              CMakeLists.txt | build.py | cmake/*) ;;
+              .github/workflows/linux-build.yml) ;;
+              .github/workflows/build-required.yml) ;;
+              *) return 1 ;;
+            esac
+          }
 
           case "$EVENT" in
             workflow_dispatch)
@@ -125,18 +166,25 @@ jobs:
           fi
 
           code=
+          loom=false
           while IFS= read -r f; do
             [ -z "$f" ] && continue
             case "$f" in
               docs/*|site/*|*.md) ;;
-              *) code+="$f"$'\n' ;;
+              *)
+                code+="$f"$'\n'
+                if is_loom_input "$f"; then
+                  loom=true
+                fi
+                ;;
             esac
           done <<< "$list"
 
           if [ -n "$code" ]; then
             echo "Compile inputs:"
             printf '%s' "$code"
-            build
+            echo "Loom backend inputs changed: $loom"
+            build "$loom"
           else
             echo "Documentation and site changes only; skipping compile"
             printf '%s\n' "$list"
