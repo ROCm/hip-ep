@@ -706,7 +706,6 @@ HIP_KERNEL_API int hip_qlinear_matmul(
  *   Neg       : FLOAT16, BFLOAT16, INT32, INT64 (+ FLOAT32 for free);
  *               bf16 flips the sign bit (exact, NaN payload kept)
  *   Sign      : FLOAT16, INT32, INT64 (+ FLOAT32 for free)
- *   Cos/Sin   : FLOAT16, FLOAT32
  *   Not       : bool (i.e. 1-byte; pass element_size_bytes is unused -- the
  *               kernel reads/writes 1 byte unconditionally and ignores
  *               hip_dtype)
@@ -820,20 +819,17 @@ HIP_KERNEL_API int hip_isnan(
  *
  * Mul / Add / Min / Max are reached from wrap_elementwise: the
  * int16/int32/int64 path lands in this file's flat kernels (after
- * hip_expand materialises any broadcast), while the float16/bfloat16/float32
- * path uses the native broadcasting kernel below instead.
+ * hip_expand materialises any broadcast), while the floating-point path uses
+ * the native broadcasting kernel below instead.
  *
  * Div / Mod / Equal / Less were added for the Qwen3.5 vision path. Equal and
  * Less write bool (1 byte); their hip_dtype refers to the input element type.
- * Div and Mod preserve the input dtype. Div supports f16, bf16, f32, i32 and
- * i64.
+ * Div and Mod preserve the input dtype.
  *
  * Broadcasting is not performed in these kernels. lhs and rhs must already
  * match in shape; upstream Expand / broadcast materialization is required.
  * For Div, wrap_div (lib/Runtime/real/div.cpp) materialises broadcasts with
- * hip_expand before calling hip_elementwise_div. The Div dtype list above
- * is repeated in elementwise_binary_kernel.hip, the wrap_div error message
- * and docs/supported-operations.md; change all four together.
+ * hip_expand before calling hip_elementwise_div.
  *
  * Returns: 0 on success (hipSuccess), non-zero hipError_t on failure.
  */
@@ -971,7 +967,6 @@ HIP_KERNEL_API int hip_elementwise_and(
  * miopenActivationPOWER (used for other wrap_power cases) does not match
  * ONNX 1/x for negative inputs; see lib/Runtime/real/power.cpp.
  *
- * Supported hip_dtype: HIP_DTYPE_FLOAT32, HIP_DTYPE_FLOAT16, HIP_DTYPE_BFLOAT16
  * Returns: 0 on success (hipSuccess), non-zero hipError_t on failure
  */
 HIP_KERNEL_API int hip_elementwise_reciprocal(
