@@ -168,8 +168,10 @@ struct FuseFlashAttentionLayout final
         // 512-wide heads run only grouped: two or more query heads a key
         // head.
         (headDimension == 512 && queryHeads == kvHeads) ||
-        // A latent attention's heads run grouped, 32 query heads a key head.
-        (latentValues && (queryHeads / kvHeads) % 32 != 0) ||
+        // A latent attention's heads run grouped, 32 query heads a key head,
+        // over whole 256-row key tiles (kKqStride in token_major_gqa_tile.hip).
+        (latentValues && ((queryHeads / kvHeads) % 32 != 0 ||
+                          (!sessionCapacity && cacheCapacity % 256 != 0))) ||
         keyType.getDimSize(0) != batch ||
         keyType.getDimSize(3) != headDimension ||
         (maskType.getDimSize(0) != 1 && maskType.getDimSize(0) != batch) ||
