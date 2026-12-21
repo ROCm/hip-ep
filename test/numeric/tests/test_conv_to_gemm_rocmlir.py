@@ -35,13 +35,28 @@ from framework.rocmlir import RocMlirFusion, rocmlir_path_active
 _RNG = np.random.default_rng(7)
 
 
+def _inline_threshold_bytes(config) -> int:
+    """The importer's inline-initializer threshold, in bytes (127 by default)."""
+    for option in config.getoption("--ep-option"):
+        key, sep, value = option.partition("=")
+        if sep and key.strip() == "XLNX_model_clone_external_data_threshold":
+            return int(value)
+    return int(os.environ.get("XLNX_ABI_2_0_CLONE_EXTERNAL_DATA_THRESHOLD") or "127")
+
+
 class _RocMlirSession:
     """The sample outputs of a run on the rocMLIR path and its kernel records."""
 
-    def __init__(self, model_runner, fusion):
+    def __init__(self, model_runner, fusion, inline_threshold_bytes: int):
         self._runner = model_runner
         self._fusion = fusion
+        self.inline_threshold_bytes = inline_threshold_bytes
         self.records = []
+
+    def filter_is_inline(self, w_shape, dtype) -> bool:
+        """Whether the importer keeps a filter of this shape and dtype inline."""
+        nbytes = int(np.prod(w_shape)) * np.dtype(dtype).itemsize
+        return nbytes <= self.inline_threshold_bytes
 
     def run_sample(self, model, feeds):
         self._fusion.start()
@@ -62,7 +77,11 @@ def rocmlir_session(model_runner, monkeypatch, request, tmp_path):
         request.config.getoption("--ep-dll"), request.config.getoption("--ep-option")
     ):
         pytest.skip("the EP was built without ENABLE_ROCMLIRTRITON or has rocmlir off")
-    return _RocMlirSession(model_runner, RocMlirFusion(True, monkeypatch, tmp_path))
+    return _RocMlirSession(
+        model_runner,
+        RocMlirFusion(True, monkeypatch, tmp_path),
+        _inline_threshold_bytes(request.config),
+    )
 
 
 def _conv_model(dtype, x_shape, w_shape, stride, bias, relu=False):
@@ -118,14 +137,6 @@ def _check(rocmlir_session, dtype, model, x_shape, expect_gemm):
     assert has_gemm == expect_gemm and has_conv != expect_gemm, ops
 
 
-# The 1x1 rewrite pre-transposes the filter, so it must read the constant at
-# compile time. The importer moves anything over 127 bytes out of reach unless
-# this variable (or the XLNX_model_clone_external_data_threshold EP option) is
-# set before the process starts, as test_pointwise_conv_pair.py notes; without
-# it the 1x1 convs are expected to stay convolution kernels.
-_FILTERS_READABLE = bool(os.environ.get("XLNX_ABI_2_0_CLONE_EXTERNAL_DATA_THRESHOLD"))
-
-
 class TestConvToGemm:
     @pytest.mark.parametrize("dtype", [np.float32, np.float16])
     @pytest.mark.parametrize("bias", [True, False])
@@ -145,13 +156,21 @@ class TestConvToGemm:
     @pytest.mark.parametrize("n", [1, 2])
     def test_pointwise_f32(self, rocmlir_session, stride, bias, relu, n):
         x_shape = [n, 256, 6, 6]
-        model = _conv_model(np.float32, x_shape, [256, 256, 1, 1], stride, bias, relu)
+        w_shape = [256, 256, 1, 1]
+        model = _conv_model(np.float32, x_shape, w_shape, stride, bias, relu)
+        # The 1x1 rewrite pre-transposes the filter, so it must read the
+        # constant at compile time. The importer moves anything larger than the
+        # inline threshold (127 bytes by default, overridden by the
+        # XLNX_model_clone_external_data_threshold EP option or
+        # XLNX_ABI_2_0_CLONE_EXTERNAL_DATA_THRESHOLD env var) out of reach;
+        # without a large enough threshold the 1x1 convs stay convolutions.
         _check(
             rocmlir_session,
             np.float32,
             model,
             x_shape,
-            expect_gemm=_FILTERS_READABLE and n == 1,
+            expect_gemm=rocmlir_session.filter_is_inline(w_shape, np.float32)
+            and n == 1,
         )
 
     def test_pointwise_activation_bound_stays_conv(self, rocmlir_session):
