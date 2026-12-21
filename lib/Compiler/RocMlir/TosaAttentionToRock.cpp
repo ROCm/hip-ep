@@ -17,6 +17,8 @@
 #include "llvm/ADT/STLExtras.h"
 #include "llvm/ADT/SmallVector.h"
 
+#include <utility>
+
 namespace mlir {
 namespace hip {
 
@@ -117,11 +119,13 @@ std::optional<Attention> readAttention(tosa::CustomOp op, std::string &error) {
       {groups, seqQ, seqKV}, Float32Type::get(op.getContext()));
 
   // A factor or a term fits its shape when it has the rank of the shape,
-  // broadcasts to it, and the shape holds the scores.
-  auto addScoreInput = [&](Value input, const ScoreShape &shape) {
+  // broadcasts to it, and the shape holds the scores. The flags of a term
+  // with a fill value are bytes; every other input is a float.
+  auto addScoreInput = [&](Value input, const ScoreShape &shape, bool flags) {
     auto type = dyn_cast<RankedTensorType>(input.getType());
     if (!type || !type.hasStaticShape() ||
-        !isScoreFloat(type.getElementType()) ||
+        (flags ? !type.getElementType().isSignlessInteger(8)
+               : !isScoreFloat(type.getElementType())) ||
         type.getRank() != static_cast<int64_t>(shape.size()) ||
         ShapedType::getNumElements(shape) !=
             attention.scoreType.getNumElements())
@@ -134,16 +138,20 @@ std::optional<Attention> readAttention(tosa::CustomOp op, std::string &error) {
     return true;
   };
   unsigned next = 3;
-  if (attrs->factor && !addScoreInput(inputs[next++], *attrs->factor)) {
+  if (attrs->factor &&
+      !addScoreInput(inputs[next++], *attrs->factor, /*flags=*/false)) {
     error = "the factor is not a float tensor of at most 32 bits that "
             "broadcasts to its shape, a view of the scores";
     return std::nullopt;
   }
-  for (const ScoreShape &shape : attrs->terms)
-    if (!addScoreInput(inputs[next++], shape)) {
+  for (const TosaAttentionAttrs::Term &term : attrs->terms)
+    if (!addScoreInput(inputs[next++], term.shape, term.fill.has_value())) {
       error = "input " + std::to_string(next - 1) +
-              ", a term, is not a float tensor of at most 32 bits that "
-              "broadcasts to its shape, a view of the scores";
+              (term.fill ? ", the flags of a term with a fill value, is not "
+                           "an i8 tensor"
+                         : ", a term, is not a float tensor of at most 32 "
+                           "bits") +
+              " that broadcasts to its shape, a view of the scores";
       return std::nullopt;
     }
   if (attrs->lastValidKey) {
@@ -175,11 +183,20 @@ Value scoreView(ImplicitLocOpBuilder &b, Value input, const ScoreShape &shape,
           b.getIndexTensorAttr(scores)));
 }
 
-/// The pre-softmax body: scale * factor * qk + terms, in f32. Every block
-/// argument has one use, which keeps one view chain per argument.
+/// The pre-softmax body: scale * factor * qk, then the terms in order, in
+/// f32. A term is added, or its flags select between the scores and its fill
+/// value: a selection, not an addition of the fill value, so that a score
+/// that is not finite is replaced too. Every block argument has one use,
+/// which keeps one view chain per argument.
+///
+/// `scale`, `factorScale` and `fills` are the constants in front of the op
+/// that the body reads: the scale, the scalar behind the factor (null
+/// without one), and for each term with a fill value the zero its flags
+/// are compared with and the fill value.
 void emitScoreBody(ImplicitLocOpBuilder &b, rock::AttentionOp op,
-                   const Attention &attention, Value scale,
-                   ArrayRef<Value> scoreInputs) {
+                   const Attention &attention, Value scale, Value factorScale,
+                   ArrayRef<Value> scoreInputs,
+                   ArrayRef<std::pair<Value, Value>> fills) {
   RankedTensorType scoreType = attention.scoreType;
   Block *body = &op.getPreSoftmaxBody().emplaceBlock();
   ImplicitLocOpBuilder inBody(b.getLoc(), OpBuilder::atBlockEnd(body));
@@ -203,10 +220,28 @@ void emitScoreBody(ImplicitLocOpBuilder &b, rock::AttentionOp op,
     scores = arith::MulFOp::create(
         inBody, scores, addArgument(elementTypeOf(scoreInputs.front())));
     scoreInputs = scoreInputs.drop_front();
+    // A scalar behind the factor stays behind it, as in the graph.
+    if (factorScale)
+      scores = arith::MulFOp::create(inBody, scores, factorScale);
   }
-  for (Value term : scoreInputs)
-    scores =
-        arith::AddFOp::create(inBody, scores, addArgument(elementTypeOf(term)));
+  for (auto [input, term] :
+       llvm::zip_equal(scoreInputs, attention.attrs.terms)) {
+    if (!term.fill) {
+      scores = arith::AddFOp::create(inBody, scores,
+                                     addArgument(elementTypeOf(input)));
+      continue;
+    }
+    // A flag is set when its byte is not 0, as a hip.where reads it.
+    auto [zero, fill] = fills.front();
+    fills = fills.drop_front();
+    Value flags =
+        body->addArgument(scoreType.clone(elementTypeOf(input)), b.getLoc());
+    Value set =
+        arith::CmpIOp::create(inBody, arith::CmpIPredicate::ne, flags, zero);
+    scores = term.fillWhereSet
+                 ? arith::SelectOp::create(inBody, set, fill, scores)
+                 : arith::SelectOp::create(inBody, set, scores, fill);
+  }
   rock::YieldOp::create(inBody, ValueRange{scores});
 }
 
@@ -227,6 +262,28 @@ void emitRockAttention(tosa::CustomOp op, const Attention &attention) {
     scale = tosa::ConstOp::create(
         b, scoreType, DenseElementsAttr::get(scoreType, attrs.scale));
 
+  Value factorScale;
+  if (attrs.factorScale != 1.0f)
+    factorScale = tosa::ConstOp::create(
+        b, scoreType, DenseElementsAttr::get(scoreType, attrs.factorScale));
+
+  SmallVector<std::pair<Value, Value>, 1> fills;
+  for (auto [input, term] : llvm::zip_equal(
+           ArrayRef(attention.scoreInputs).take_back(attrs.terms.size()),
+           attrs.terms)) {
+    if (!term.fill)
+      continue;
+    RankedTensorType flagsType = scoreType.clone(
+        cast<RankedTensorType>(input.getType()).getElementType());
+    Value zero = tosa::ConstOp::create(
+        b, flagsType,
+        DenseElementsAttr::get(
+            flagsType, b.getIntegerAttr(flagsType.getElementType(), 0)));
+    Value fill = tosa::ConstOp::create(
+        b, scoreType, DenseElementsAttr::get(scoreType, *term.fill));
+    fills.emplace_back(zero, fill);
+  }
+
   IntegerAttr one = b.getI32IntegerAttr(1);
   auto rockAttention = rock::AttentionOp::create(
       b, attention.resultType, /*lse=*/Type(), attention.queries,
@@ -241,7 +298,8 @@ void emitRockAttention(tosa::CustomOp op, const Attention &attention) {
       /*slidingWindowLookBack=*/IntegerAttr(), /*causalLookBack=*/IntegerAttr(),
       TypeAttr::get(scoreType.getElementType()), /*params0=*/nullptr,
       /*params1=*/nullptr);
-  emitScoreBody(b, rockAttention, attention, scale, scoreInputs);
+  emitScoreBody(b, rockAttention, attention, scale, factorScale, scoreInputs,
+                fills);
 
   op.getOutputList()[0].replaceAllUsesWith(rockAttention.getResult());
   op->erase();
