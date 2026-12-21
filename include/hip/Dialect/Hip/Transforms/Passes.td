@@ -1469,22 +1469,12 @@ def ResolveIfResultDimsPass
 
     Runs after `convert-onnx-to-hip` and before
     `hip-externalize-constants`, which moves the shape constants the
-    arithmetic reads out of the IR. The rocMLIR flow also runs it before
-    the rocMLIR fusion, which would otherwise hide caller-side shape
-    arithmetic inside opaque `hip.rocmlir` kernels. There it sets
-    `infer-shapes`, so `hip-infer-shapes` runs first, and only for a
-    module that has a `hip.if_result_dim`: a model without one keeps the
-    `?` dims the rocMLIR fusion sees on its own.
+    arithmetic reads out of the IR.
 
     Memory-address shape carriers are rejected here; only the in-process
     production pipeline, which owns the importer's storage, creates the
     pass with them enabled.
   }];
-  let options = [
-    Option<"inferShapes", "infer-shapes", "bool", /*default=*/"false",
-           "Run hip-infer-shapes first when the module has a "
-           "hip.if_result_dim">
-  ];
   let dependentDialects = [
     "mlir::affine::AffineDialect",
     "mlir::arith::ArithDialect",

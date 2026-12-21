@@ -483,11 +483,6 @@ int main(int argc, char **argv) {
   // plain convolutions before the rocMLIR fusion outlines a kernel around it.
   pm.addNestedPass<mlir::func::FuncOp>(
       mlir::hip::createDecomposeConvTransposePass());
-  // Size dynamic hip.if outputs before the rocMLIR fusion can outline the
-  // caller-side shape arithmetic into opaque hip.rocmlir kernels; as in
-  // CompilerDriver, hip-infer-shapes runs only when there is one.
-  pm.addPass(mlir::hip::createResolveIfResultDimsPass(
-      /*allowMemorySources=*/false, /*inferShapes=*/true));
   pm.addPass(mlir::createCanonicalizerPass());
   // The same arch and gemm accelerated types as CompilerDriver, so an offline
   // compile forms the same kernels (gemm-elementwise-gemm needs the types).
