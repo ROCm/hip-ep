@@ -51,6 +51,7 @@ add_library(HipDialectTransforms STATIC
   DecomposeMatMulNBits.cpp
   ExternalizeConstants.cpp
   FixLoopAccumulatorOffset.cpp
+  FoldQdqToGraphDialect.cpp
   FoldBatchNorm.cpp
   FoldSliceStackTranspose.cpp
   FoldLayerNorm.cpp
@@ -75,6 +76,7 @@ add_library(HipDialectTransforms STATIC
   InferLoopBodyShapesPass.cpp
   InferShapesPass.cpp
   KernelOutline.cpp
+  LegalizeGraphDialect.cpp
   LoopBodyToOutParams.cpp
   LowerAllocs.cpp
   HoistPointwiseOverUpsample.cpp

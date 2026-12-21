@@ -160,6 +160,24 @@ set_target_properties(test-dtype-mapping PROPERTIES
   FOLDER "mlir/Test/Unit"
 )
 
+# HipQuantCapableOpInterface queries (GPU-free). C++ API, unreachable from LIT.
+add_executable(test-quant-capable-interface test_quant_capable_interface.cpp)
+target_compile_features(test-quant-capable-interface PRIVATE cxx_std_17)
+target_include_directories(test-quant-capable-interface PRIVATE
+  ${MLIR_INCLUDE_DIRS}
+  ${LLVM_INCLUDE_DIRS}
+)
+target_link_libraries(test-quant-capable-interface PRIVATE
+  HipDialectIR
+  MLIRParser
+  MLIRFuncDialect
+  MLIRTensorDialect
+  MLIRQuantDialect
+)
+add_test(NAME QuantCapableInterfaceUnit
+  COMMAND test-quant-capable-interface
+)
+
 #=============================================================================
 # Loom packed-matmul image checks and launcher test (lib/Loom/Runtime), in
 # builds with HIP_EP_ENABLE_LOOM. Structural checks of ahead-of-time images

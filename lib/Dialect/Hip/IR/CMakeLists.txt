@@ -22,6 +22,7 @@ add_library(HipDialectIR STATIC
   HipPadCanonicalize.cpp
   HipPackedMatmul.cpp
   HipPoolCanonicalize.cpp
+  HipGraphDialect.cpp
   RuntimeAccessOpInterface.cpp
   HipReadbackCanonicalize.cpp
   HipReduceCanonicalize.cpp
@@ -47,6 +48,7 @@ add_dependencies(HipDialectIR
   HipTypesIncGen
   HipDpsOpInterfaceIncGen
   HipOpStateInterfaceIncGen
+  HipQuantCapableOpInterfaceIncGen
   RuntimeAccessOpInterfaceIncGen
   HipElementMoveInterfaceIncGen
   HipOpsIncGen
@@ -69,6 +71,7 @@ target_link_libraries(HipDialectIR PUBLIC
   MLIRInferTypeOpInterface
   MLIRTensorDialect
   MLIRMemRefDialect
+  MLIRQuantDialect
   # OpStateOpInterface's emitOpStateConstruct helper emits LLVM-dialect calls
   # (the per-op state constructor calls woven into the op-state init function).
   MLIRLLVMDialect
