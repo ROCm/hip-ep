@@ -140,8 +140,7 @@ touches only its own layer:
 | `lib/Loom/Runtime` | HPM1 image schema, image checks and the HIP stream launcher |
 | `lib/Loom/Formats` | the format registry (`Formats.def`), decoder recipes and codebooks |
 | `lib/Loom/Targets` | processor recipes: wave sizes, hardware facts, grid limits, target flags |
-| `lib/Loom/Schedules` | table schema, generator, interpolation and preference-library generation |
-| `lib/Loom/Ops/MatmulPacked` | the packed-matmul compile pass, packed compiler, lowering to `wrap_packed_matmul`, its recipes, and its schedule tables and tuning sources |
+| `lib/Loom/Ops/MatmulPacked` | the packed-matmul compile pass, packed compiler, lowering to `wrap_packed_matmul`, its recipes, and its schedules (`Schedules/`: tables, target rules, tuning sources, table generator and sweep) |
 | `lib/Loom/Toolchain`, `lib/Loom/Tools/prepare` | the pinned toolchain and the command preparation tool |
 
 The recipes of Formats, Targets and Ops/MatmulPacked install into one package

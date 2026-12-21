@@ -16,7 +16,7 @@ plus a host grid function, and `wrap_packed_matmul` launches the one dispatch
 the grid function selects for each M. Read
 `docs/design/packed-matmul-loom-backend.md` before any non-trivial change;
 `lib/Loom/Toolchain/README.md` covers the pinned toolchain and
-`lib/Loom/Ops/MatmulPacked/Tuning/README.md` the schedule tables.
+`lib/Loom/Ops/MatmulPacked/Schedules/README.md` the schedules.
 
 ## Invariants
 
@@ -29,7 +29,7 @@ the grid function selects for each M. Read
   enforces it.
 - **Targets stay independent.** A path tuned on one GPU goes behind a template
   that is off by default (`packed_rdna.loom`) and is enabled in that target's
-  rules (`Tuning/gfx1151.rules.loom`). Prove that other targets' compiled
+  rules (`Schedules/gfx1151.rules.loom`). Prove that other targets' compiled
   images are byte-identical.
 - **Admission matches lowering.** The GGML frontend and `hipep_backend` share
   one admission check (`PackedMatmulAdmission.h`); a node the backend admits
@@ -51,8 +51,7 @@ the grid function selects for each M. Read
 | `lib/Loom/Runtime` | HPM1 image schema and checks, `wrap_packed_matmul` launcher |
 | `lib/Loom/Formats` | `Formats.def`, decoder recipes and capabilities, IQ codebooks |
 | `lib/Loom/Targets` | processor recipes: wave size, hardware facts, grid limits, flags |
-| `lib/Loom/Ops/MatmulPacked` | compile pass and packed compiler, lowering, matmul recipes, `Tuning/` tables and sweep |
-| `lib/Loom/Schedules` | table schema, generator, interpolation scoring, preference library |
+| `lib/Loom/Ops/MatmulPacked` | compile pass and packed compiler, lowering, matmul recipes, `Schedules/` (tables, target rules, sources, generator, sweep) |
 | `lib/Loom/Toolchain`, `lib/Loom/Tools/prepare` | pinned toolchain builder, `hip-loom-prepare` |
 | `test/unit/loom`, `test/lit/Loom` | `Loom.*` CTests (CPU and GPU), golden decode data, lit tests |
 

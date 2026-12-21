@@ -26,7 +26,7 @@ import json
 import shutil
 import subprocess
 
-from config import require_runner_protocol
+from config import PACKAGED_TABLES, require_runner_protocol
 from inputs import Encodings
 
 
@@ -83,7 +83,7 @@ def package(settings, plan, build):
     shutil.copy2(settings.build / "bin" / "test-loom-packed-compiler", out / "bin")
     shutil.copytree(settings.build / "share/hip-ep/loom", out / "share/hip-ep/loom")
     target = plan["target"]
-    packaged = out / f"share/hip-ep/loom/recipes/targets/{target}.lut.json"
+    packaged = out / PACKAGED_TABLES / f"{target}.lut.json"
     forced = settings.work / "tables" / f"build{build}" / f"{target}.lut.json"
     if not packaged.exists() or packaged.read_text() != forced.read_text():
         raise SystemExit(

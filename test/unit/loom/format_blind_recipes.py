@@ -15,7 +15,9 @@
   kernels reach decoders through capability-named entry points.
 - No schedule table entry names a format: the policies hold configurations
   and (N, K) groups only. A table's provenance may record the weights its
-  timings were measured with.
+  timings were measured with. Every operator keeps its tables in
+  lib/Loom/Ops/<Name>/Schedules; finding none there is an error, so a moved
+  folder cannot leave this check with nothing to read.
 - No recipe outside the decoder layer queries a decoder's block state or
   codebook structure directly (the capabilities N17 retired): cores and
   schedules use the block-scope entries hip_block_open, hip_block_advance,
@@ -41,6 +43,8 @@ FORMAT_SYMBOL = re.compile(
     re.I,
 )
 CHECKED = ("lib/Loom/Ops", "lib/Loom/Targets")
+# Each operator's shipped schedule tables.
+SCHEDULE_TABLES = "lib/Loom/Ops/*/Schedules/*.lut.json"
 RETIRED = re.compile(
     r"@hip_decoder_(?:scale_min_header|split_halves|one_bit_codes|"
     r"cached_two_bit_scales|f16_rounded_weights|block_caches|"
@@ -79,7 +83,9 @@ def main():
             (root / "lib/Loom/Formats/Formats.def").read_text(),
         )
     }
-    tables = sorted((root / "lib/Loom/Ops/MatmulPacked/Tuning").glob("*.lut.json"))
+    tables = sorted(root.glob(SCHEDULE_TABLES))
+    if not tables:
+        errors.append(f"no schedule tables match {SCHEDULE_TABLES}")
     for path in tables:
         policies = json.dumps(json.loads(path.read_text())["policies"])
         for name in sorted(names):

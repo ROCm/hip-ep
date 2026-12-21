@@ -131,21 +131,9 @@ foreach(_root IN LISTS _loom_recipe_roots)
   endforeach()
 endforeach()
 
-# Schedule tables: one per processor the toolchain generates code for, schema 4
-# (Schedules/schedule_table.py). A processor without a table in
-# HIP_EP_LOOM_SCHEDULE_DIR gets an empty one, so every projection keeps the
-# recipes' built-in schedule. Each table becomes one preference library per
-# output storage, linked for every encoding; model compilation sees only those
-# libraries.
 find_package(Python3 REQUIRED COMPONENTS Interpreter)
-set(HIP_EP_LOOM_SCHEDULE_DIR "${CMAKE_CURRENT_SOURCE_DIR}/Ops/MatmulPacked/Tuning" CACHE PATH
-    "Directory with one packed-matmul schedule table per processor")
-set(_loom_generator "${CMAKE_CURRENT_SOURCE_DIR}/Schedules")
-set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS
-  "${_loom_generator}/schedule_library.py"
-  "${_loom_generator}/schedule_table.py"
-  "${_loom_generator}/schedule_encodings.py"
-  "${CMAKE_CURRENT_SOURCE_DIR}/Formats/Formats.def")
+
+# The processors the toolchain generates code for (toolchain.json).
 string(JSON _loom_target_count ERROR_VARIABLE _loom_targets_error
        LENGTH "${_loom_manifest}" targets)
 if(_loom_targets_error OR _loom_target_count EQUAL 0)
@@ -160,53 +148,11 @@ foreach(_index RANGE ${_loom_last_target})
 endforeach()
 # Tests that run Loom code objects on the GPU build them for these processors.
 set_property(GLOBAL PROPERTY HIP_LOOM_PROCESSORS "${HIP_LOOM_PROCESSORS}")
-foreach(_processor IN LISTS HIP_LOOM_PROCESSORS)
-  # Hand-written preferences: Ops/MatmulPacked/Tuning/<processor>.rules.loom when present,
-  # otherwise the neutral defaults. The packed compiler links
-  # recipes/targets/<processor>_rules.loom for every projection.
-  set(_rules "recipes/targets/${_processor}_rules.loom")
-  set(_source_rules "${HIP_EP_LOOM_SCHEDULE_DIR}/${_processor}.rules.loom")
-  set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS
-    "${_source_rules}")
-  if(NOT EXISTS "${_source_rules}")
-    set(_source_rules
-      "${CMAKE_CURRENT_SOURCE_DIR}/Ops/MatmulPacked/Recipes/matmul/schedules/packed_preferences.loom")
-  endif()
-  configure_file("${_source_rules}" "${HIP_LOOM_PACKAGE_DIR}/${_rules}" COPYONLY)
-  list(APPEND _loom_inputs "${_rules}")
 
-  set(_table "recipes/targets/${_processor}.lut.json")
-  set(_source_table "${HIP_EP_LOOM_SCHEDULE_DIR}/${_processor}.lut.json")
-  set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS
-    "${_source_table}")
-  if(EXISTS "${_source_table}")
-    configure_file("${_source_table}" "${HIP_LOOM_PACKAGE_DIR}/${_table}"
-                   COPYONLY)
-  else()
-    message(STATUS "Loom: no schedule table for ${_processor}; using an empty one")
-    execute_process(
-      COMMAND "${Python3_EXECUTABLE}" -B "${_loom_generator}/schedule_table.py"
-              --empty --processor "${_processor}"
-              --output "${HIP_LOOM_PACKAGE_DIR}/${_table}"
-      COMMAND_ERROR_IS_FATAL ANY)
-  endif()
-  # One format-blind preference library per output storage
-  # (<processor>_<f16|f32>.loom), the same for every encoding.
-  file(GLOB _stale "${HIP_LOOM_PACKAGE_DIR}/recipes/targets/${_processor}_f16*.loom"
-                   "${HIP_LOOM_PACKAGE_DIR}/recipes/targets/${_processor}_f32*.loom")
-  if(_stale)
-    file(REMOVE ${_stale})
-  endif()
-  execute_process(
-    COMMAND "${Python3_EXECUTABLE}" -B "${_loom_generator}/schedule_library.py"
-            "${HIP_LOOM_PACKAGE_DIR}/${_table}" --processor "${_processor}"
-            --output-dir "${HIP_LOOM_PACKAGE_DIR}/recipes/targets"
-    COMMAND_ERROR_IS_FATAL ANY)
-  file(GLOB _libraries RELATIVE "${HIP_LOOM_PACKAGE_DIR}"
-       "${HIP_LOOM_PACKAGE_DIR}/recipes/targets/${_processor}_f16.loom"
-       "${HIP_LOOM_PACKAGE_DIR}/recipes/targets/${_processor}_f32.loom")
-  list(APPEND _loom_inputs "${_table}" ${_libraries})
-endforeach()
+# Schedules: each operator keeps its schedule tables, target rules and table
+# generator in Ops/<Name>/Schedules and packages them per processor under
+# its own recipe directory, so two operators never share a schedule file.
+include(Ops/MatmulPacked/Schedules/schedules.cmake)
 
 list(SORT _loom_inputs)
 set(_loom_identity "")

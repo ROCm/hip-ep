@@ -21,7 +21,7 @@ later build offers exactly one format-blind layout of one output policy
 matrix tiles) as an exact [M, M] range at every point where
 schedule_table.preference_is_legal accepts it for every decoded encoding;
 the other policy stays empty. Every table directory carries the target's
-production rules (Tuning/<target>.rules.loom), so the dispatcher still
+production rules (Schedules/<target>.rules.loom), so the dispatcher still
 applies them.
 
 Writes WORK/plan.json and WORK/tables/build<b>/<target>.lut.json."""
@@ -30,9 +30,9 @@ import json
 import shutil
 import sys
 
-from config import SCHEDULES, TUNING
+from config import GENERATOR, SCHEDULES
 
-sys.path.insert(0, str(SCHEDULES))
+sys.path.insert(0, str(GENERATOR))
 from schedule_table import (  # noqa: E402
     F32_POLICY,
     MATRIX_TILES,
@@ -112,7 +112,7 @@ def builds_of(shapes, storages):
 
 def write_tables(work, target, builds, tag):
     """One table directory per build: the forced table and the rules."""
-    rules = TUNING / f"{target}.rules.loom"
+    rules = SCHEDULES / f"{target}.rules.loom"
     for build in builds:
         directory = work / "tables" / f"build{build['build']}"
         directory.mkdir(parents=True, exist_ok=True)
