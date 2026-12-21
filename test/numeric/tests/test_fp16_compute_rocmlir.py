@@ -23,6 +23,35 @@ from onnx import TensorProto, helper, numpy_helper
 
 from framework.comparator import compare_outputs
 from framework.onnx_utils import make_model_from_nodes
+from framework.rocmlir import rocmlir_path_active
+
+
+class _RocMlirSession:
+    """Runs a model on the EP and the reference, with the IR the rocMLIR fusion
+    reads dumped to ``<root>/pre-fusion<n>/``."""
+
+    def __init__(self, model_runner, monkeypatch, root):
+        self._runner = model_runner
+        self._monkeypatch = monkeypatch
+        self._root = root
+        self._runs = 0
+
+    def run_sample(self, model, feeds):
+        self._runs += 1
+        dump = self._root / f"pre-fusion{self._runs}"
+        self._monkeypatch.setenv("HIPDNN_EP_ROCMLIR_PRE_FUSION_DUMP", str(dump))
+        return self._runner.run_sample(model, feeds)
+
+
+@pytest.fixture
+def rocmlir_session(model_runner, monkeypatch, request, tmp_path):
+    """A session with the rocMLIR path on; skipped when the EP cannot run it."""
+    monkeypatch.setenv("HIPDNN_EP_ROCMLIR", "1")
+    if not rocmlir_path_active(
+        request.config.getoption("--ep-dll"), request.config.getoption("--ep-option")
+    ):
+        pytest.skip("the EP was built without ENABLE_ROCMLIRTRITON or has rocmlir off")
+    return _RocMlirSession(model_runner, monkeypatch, tmp_path)
 
 
 def _conv_net(seed=3):
