@@ -3014,14 +3014,10 @@ HIP_KERNEL_API int hip_group_norm_qdq(
  *                        r % scale_rows; 1 is the ordinary shared-gain case,
  *                        >1 is a grouped norm such as scale [G, D] applied to
  *                        input [N, G, D] with axis = -1.
- * `input_dtype`, `scale_dtype`, `output_dtype`: each FLOAT16 or FLOAT32. The
- *                        math is FP32 and the result is rounded once to the
- *                        output type, so an fp16 input can take an fp32 scale
- *                        into an fp16 output (Casts folded into the norm).
+ * `hip_dtype`          : I/O type for input/scale/output -- FLOAT16 or FLOAT32.
  *
- * When all three dtypes are FLOAT16 it automatically uses a packed __half2
- * body when norm_size is even and all three pointers are 4-byte aligned;
- * otherwise it falls back to scalar. Mixed dtypes take the scalar body.
+ * FLOAT16 automatically uses a packed __half2 body when norm_size is even and
+ * all three pointers are 4-byte aligned; otherwise it falls back to scalar.
  */
 HIP_KERNEL_API int hip_rms_norm(
     void* stream,
@@ -3032,9 +3028,7 @@ HIP_KERNEL_API int hip_rms_norm(
     int64_t norm_size,
     int64_t scale_rows,
     float epsilon,
-    int input_dtype,
-    int scale_dtype,
-    int output_dtype);
+    int hip_dtype);
 
 /* =========================================================================
  * Gated RMS Normalization (com.microsoft GatedRMSNorm)
@@ -3044,8 +3038,7 @@ HIP_KERNEL_API int hip_rms_norm(
  *
  * input / gate / output are [outer, norm_size]; scale is [norm_size].
  * `activation`: 0 = sigmoid(z), 1 = SiLU z * sigmoid(z). FP32 math, one
- * rounding to the output type. The input, scale, gate and output dtypes are
- * each FLOAT16 or FLOAT32.
+ * rounding to the I/O type. `hip_dtype`: FLOAT16 or FLOAT32.
  */
 HIP_KERNEL_API int hip_gated_rms_norm(
     void* stream,
@@ -3057,10 +3050,7 @@ HIP_KERNEL_API int hip_gated_rms_norm(
     int64_t norm_size,
     int activation,
     float epsilon,
-    int input_dtype,
-    int scale_dtype,
-    int gate_dtype,
-    int output_dtype);
+    int hip_dtype);
 
 /* =========================================================================
  * Engram gate (com.microsoft EngramGate)
@@ -3252,17 +3242,11 @@ HIP_KERNEL_API int hip_skip_rms_norm(
     int hip_dtype);
 
 /* hip_skip_rms_norm with a dtype per tensor (bias shares skip's). Besides the
- * all-equal case, which forwards to hip_skip_rms_norm unless round_sum is
- * set, the supported combinations are
- *   - input FLOAT32, skip/gamma/output FLOAT16, sum FLOAT32: an fp32 residual
- *     stream in an fp16 model, with the Casts on skip, gamma and output
- *     folded in;
- *   - input/skip/output/sum FLOAT16, gamma FLOAT32: an fp16 residual stream
- *     normalized with an fp32 scale.
- * Pass sum_dtype = input_dtype when input_skip_bias_sum is null. A non-zero
- * round_sum rounds the sum to sum_dtype before the norm reads it, which is
- * what a separate Add followed by an RMS norm computes. Returns -1 for any
- * other combination. */
+ * all-equal case, which forwards to hip_skip_rms_norm, the supported
+ * combination is input FLOAT32, skip FLOAT16, gamma FLOAT16, output FLOAT16,
+ * sum FLOAT32: an fp32 residual stream in an fp16 model, with the Casts on
+ * skip, gamma and output folded in. Pass sum_dtype = input_dtype when
+ * input_skip_bias_sum is null. Returns -1 for any other combination. */
 HIP_KERNEL_API int hip_skip_rms_norm_mixed(
     void* stream,
     const void* input,
@@ -3278,8 +3262,7 @@ HIP_KERNEL_API int hip_skip_rms_norm_mixed(
     int skip_dtype,
     int gamma_dtype,
     int output_dtype,
-    int sum_dtype,
-    int round_sum);
+    int sum_dtype);
 
 /* Most rows a producer quantizes for hip.matmul_nbits_group: a decode row or
  * the rows of a speculative verify call. */
@@ -4762,30 +4745,30 @@ HIP_KERNEL_API int hip_linear_attention_decode(
 // between steps). Same parameters as hip_linear_attention_decode, but the
 // pointers are at time step 0 and the initial state is read from past_state
 // (null = zeros, may alias state), so no past->present copy is needed.
-// query/key/value/beta/output are typed io_type and decay/past_state/state
-// state_type. A mixed pair needs an fp32 state with an fp16 or bf16 io_type.
-// A non-null decay_scale ([Hkv] fp32, with decay_bias) makes decay the raw
-// per-head io_type projection, and beta_sigmoid applies a sigmoid to beta
-// (the gate prologue of hip.linear_attention). Pass null / 0 for none.
-// Returns 0 on success, 1 when the shape or type combination is not supported
-// or HIPDNN_EP_LA_COLS=0 (caller falls back), <0 on launch error.
+// Returns 0 on success, 1 when the shape is not supported or
+// HIPDNN_EP_LA_COLS=0 (caller falls back), <0 on launch error.
 HIP_KERNEL_API int hip_linear_attention_burst(
-    void* stream, const void* query, const void* key, const void* value,
-    const void* decay, const void* beta, const void* past_state, void* state,
-    void* output, int64_t B, int64_t seq_len, int64_t Hq, int64_t Hkv,
-    int64_t Nk, int64_t dk, int64_t dv, float scale, int64_t update_rule,
-    int64_t decay_per_key_dim, int64_t beta_per_head, int64_t io_type,
-    int64_t state_type, const float* decay_bias, const float* decay_scale,
-    int64_t beta_sigmoid);
-
-// Materializes the gate prologue for the non-burst paths:
-//   g_out[n]    = decay_scale[n % Hkv] * softplus(decay[n] + decay_bias[n % Hkv])
-//   beta_out[m] = sigmoid(beta[m]) rounded to io_type
-// for n < n_decay and m < n_beta (either count may be 0).
-HIP_KERNEL_API int hip_linear_attention_gate_prep(
-    void* stream, const void* decay, const float* decay_bias,
-    const float* decay_scale, float* g_out, int64_t n_decay, int64_t Hkv,
-    const void* beta, void* beta_out, int64_t n_beta, int64_t io_type);
+    void* stream,
+    const void* query,
+    const void* key,
+    const void* value,
+    const void* decay,
+    const void* beta,
+    const void* past_state,
+    void* state,
+    void* output,
+    int64_t B,
+    int64_t seq_len,
+    int64_t Hq,
+    int64_t Hkv,
+    int64_t Nk,
+    int64_t dk,
+    int64_t dv,
+    float scale,
+    int64_t update_rule,
+    int64_t decay_per_key_dim,
+    int64_t beta_per_head,
+    int64_t type);
 
 // Chunked-parallel gated/gated-delta prefill kernel (windowed launches,
 // processes the whole sequence). Returns >0 (=1) when it declines (caller must
@@ -5506,8 +5489,7 @@ HIP_KERNEL_API int hip_conv_transpose(
     int64_t group);
 
 // fp16 GEMV out[N] = a[K] . B[K, N] with B row-major (N contiguous), fp32
-// accumulation. For single-row decode MatMuls, from MoE routers (N=128) to
-// dense projections.
+// accumulation. For narrow decode MatMuls such as an MoE router (N=128).
 // N must be a multiple of 8 and B 16-byte aligned; returns -1 otherwise.
 HIP_KERNEL_API int hip_gemv_f16_kn(void* stream, const void* a, const void* B,
                                    void* out, int64_t K, int64_t N);
@@ -5729,6 +5711,23 @@ HIP_KERNEL_API int hip_kquant_moe_weighted_sum_f32(
     const float *route_weights, const float *bias, float *output,
     int64_t tokens, int64_t selected_experts, int64_t N, int64_t expert_count,
     void *device_error_flag);
+/* A mixture of experts' routing, one row of router logits [experts] a token:
+ * gate them (HIP_MOE_ROUTE_GATE_SOFTMAX: a softmax over the experts;
+ * _SIGMOID: each logit's sigmoid, selected by the sigmoid plus `bias`
+ * [experts] and weighted by the sigmoid alone; _NONE: the logits), select the
+ * `selected_count` largest (ties to the lower expert) into expert_ids
+ * [rows, selected], then their weights: divided by
+ * max(their sum, denominator_floor) when the floor is positive (with
+ * `additive_floor`, by sum + floor), or a softmax over them
+ * (`delayed_softmax`, gate _NONE), times `scale`. The gates and bounds are
+ * hip/moe_route_abi.h's. */
+HIP_KERNEL_API int hip_moe_route(void *stream, const float *logits,
+                                 float *weights, int32_t *expert_ids,
+                                 int64_t row_count, int64_t expert_count,
+                                 int64_t selected_count, int gate,
+                                 float denominator_floor, int delayed_softmax,
+                                 float scale, int additive_floor,
+                                 const float *bias);
 
 /* The routed GLU of `gate` and `up` rows [rows, N] (`output` may be `up`),
  * as hip_kquant_mul_mat_id_swiglu_q8_1 ends: each with its row's expert's

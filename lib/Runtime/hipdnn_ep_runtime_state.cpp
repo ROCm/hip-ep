@@ -621,10 +621,6 @@ static int initialize_state_handles(RuntimeState **out_state) {
   state->gqa_fp32_adapter_scratch_size = 0;
   state->mla_scratch = nullptr;
   state->mla_scratch_size = 0;
-  state->la_mixed_scratch = nullptr;
-  state->la_mixed_scratch_size = 0;
-  state->la_gate_scratch = nullptr;
-  state->la_gate_scratch_size = 0;
   state->kv_seqlens = nullptr;
   state->kv_seqlens_cap = 0;
   state->zp_unpack_cache = nullptr;
@@ -637,9 +633,6 @@ static int initialize_state_handles(RuntimeState **out_state) {
   state->seqlens_k_cached_valid = false;
   state->seqlens_k_cached_val = 0;
   state->seqlens_k_cached_ptr = nullptr;
-  state->seqlens_k_hint_valid = false;
-  state->seqlens_k_hint_advanced = false;
-  state->seqlens_k_hint = 0;
   state->sai_past_len_cached_valid = false;
   state->sai_past_len_cached_val = 0;
   state->sai_past_len_cached_ptr = nullptr;
@@ -929,6 +922,7 @@ struct ConstantsFileReaderCache {
       reader; // default-init: null pointer, deleter unused
   const uint8_t *mmap_base = nullptr; // non-null when reader->mmap() succeeded
   size_t total_size = 0;
+  uint64_t pos = 0; // read position of `reader` on the non-mmap path
   bool tried_open = false;
 };
 
@@ -953,6 +947,8 @@ static bool constants_file_cache_open(ConstantsFileReaderCache *c,
   }
   c->total_size = c->reader->size();
   c->mmap_base = static_cast<const uint8_t *>(c->reader->mmap());
+  if (!c->mmap_base)
+    c->reader->rewind();
   return true;
 }
 
@@ -972,14 +968,17 @@ static int constants_file_fetch(ConstantsFileReaderCache *c, int64_t offset,
     std::memcpy(staging, c->mmap_base + offset, size);
     return 0;
   }
-  // Non-mmap reader: rewind + skip + fread. morphizen::FileReader does
-  // not expose a seek primitive, so we read-and-discard up to offset.
-  // The constants file is touched once per entry in entry order, so this
-  // still streams linearly through the file.
-  c->reader->rewind();
+  // Non-mmap reader: morphizen::FileReader has no seek primitive, so we
+  // read-and-discard up to offset. Entries arrive in offset order; skipping
+  // from the current position (rewinding only to go backwards) keeps the
+  // whole load one linear pass instead of re-reading the prefix per entry.
+  if ((uint64_t)offset < c->pos) {
+    c->reader->rewind();
+    c->pos = 0;
+  }
   static constexpr size_t kSkipChunk = 64 * 1024;
   uint8_t skip_buf[kSkipChunk];
-  uint64_t remaining_skip = (uint64_t)offset;
+  uint64_t remaining_skip = (uint64_t)offset - c->pos;
   while (remaining_skip > 0) {
     size_t toRead = (size_t)std::min<uint64_t>(remaining_skip, kSkipChunk);
     size_t got = c->reader->fread(skip_buf, toRead);
@@ -998,6 +997,7 @@ static int constants_file_fetch(ConstantsFileReaderCache *c, int64_t offset,
             got, size);
     return 1;
   }
+  c->pos = (uint64_t)offset + size;
   return 0;
 }
 
@@ -1292,14 +1292,6 @@ int hipdnn_ep_state_cleanup(RuntimeState *state) {
     HIP_CLEANUP(hipdnn_ep_state_device_free(state, state->kv_seqlens));
   }
 
-  if (state->la_mixed_scratch) {
-    HIP_CLEANUP(hipdnn_ep_state_device_free(state, state->la_mixed_scratch));
-  }
-
-  if (state->la_gate_scratch) {
-    HIP_CLEANUP(hipdnn_ep_state_device_free(state, state->la_gate_scratch));
-  }
-
   // Tear down per-op state slots. Each entry's deletor destroys its concrete
   // type; slots reference nothing in other slots, so order is irrelevant. The
   // stream sync at the top has drained any in-flight op that may read a slot.
@@ -1585,7 +1577,6 @@ extern "C"
   }
   state->seqlens_k_cached_valid = false;
   state->seqlens_k_cached_ptr = nullptr;
-  state->seqlens_k_hint_advanced = false;
   state->sai_past_len_cached_valid = false;
   state->sai_past_len_cached_ptr = nullptr;
   // Publish the session stream for ABI-fixed helpers (memrefCopy) that run
