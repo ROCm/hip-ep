@@ -123,8 +123,7 @@ int wrap_qlpnormalization(RuntimeState *state, const void *input, void *output,
   }
 
   rc = hip_rms_norm(stream, dq, scale_vec, rms, num_rows, norm_num_elements,
-                    /*scale_rows=*/1, /*epsilon=*/0.0f, HIP_DTYPE_FLOAT32,
-                    HIP_DTYPE_FLOAT32, HIP_DTYPE_FLOAT32);
+                    /*scale_rows=*/1, /*epsilon=*/0.0f, HIP_DTYPE_FLOAT32);
   if (rc != 0) {
     fprintf(stderr, "[REAL] wrap_qlpnormalization: rms_norm failed (%d)\n", rc);
     return rc;
