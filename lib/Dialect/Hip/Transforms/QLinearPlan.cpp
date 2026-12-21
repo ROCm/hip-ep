@@ -708,10 +708,10 @@ static constexpr int64_t kMaxDequantizedMatMulDepth = 65535;
 // result, rank 2 or, for a matmul, rank 3 or 4 with equal batch dimensions,
 // where DQ(a) is per-tensor with inline parameters on u8 or i8,
 // and DQ(b) is i8 with a zero zero point and inline per-tensor or per-column
-// scales. A gemm has alpha = beta = 1, no transA, and a constant C. With an
-// input zero point that needs a correction, B must be inline and the matmul
-// rank 2, and a batched matmul has per-tensor B scales. Anything else keeps
-// the float matmul.
+// scales. A gemm has alpha = beta = 1, no transA, and a constant
+// column-broadcast C. With an input zero point that needs a correction, B must
+// be inline and the matmul rank 2, and a batched matmul has per-tensor B
+// scales. Anything else keeps the float matmul.
 std::optional<DequantizedMatMulPlan> planDequantizedMatMul(Operation *op) {
   Value a, b, c;
   bool transB = false;
@@ -758,6 +758,7 @@ std::optional<DequantizedMatMulPlan> planDequantizedMatMul(Operation *op) {
   if (bType.getDimSize(transB ? rank - 1 : rank - 2) != k ||
       bType.getShape().drop_back(2) != aType.getShape().drop_back(2) ||
       resultType.getShape() != ArrayRef<int64_t>(resultShape) ||
+      llvm::is_contained(aType.getShape(), 0) || n == 0 ||
       k > kMaxDequantizedMatMulDepth)
     return std::nullopt;
 
@@ -792,6 +793,18 @@ std::optional<DequantizedMatMulPlan> planDequantizedMatMul(Operation *op) {
   plan.a = aDq.getInput();
   plan.b = bDq.getInput();
   if (c) {
+    // Only a column-broadcast C ([N], [1, N], or scalar when N == 1) reshapes
+    // to [1, N] without changing the broadcast axis.
+    auto cType = dyn_cast<RankedTensorType>(c.getType());
+    if (!cType || !cType.hasStaticShape())
+      return std::nullopt;
+    ArrayRef<int64_t> cShape = cType.getShape();
+    bool isColumnBroadcast =
+        (cShape.size() == 1 && cShape[0] == n) ||
+        (cShape.size() == 2 && cShape[0] == 1 && cShape[1] == n) ||
+        (cShape.empty() && n == 1);
+    if (!isColumnBroadcast)
+      return std::nullopt;
     // The conv helper's [1, N, 1, 1] constant, as the gemm adds [1, N].
     DenseElementsAttr bias = getConstantConvBias(c, n);
     if (!bias)
