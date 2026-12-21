@@ -29,6 +29,7 @@
 #include <windows.h>
 #else
 #include <pthread.h>
+#include <sys/mman.h>
 #include <unistd.h>
 #endif
 
@@ -39,8 +40,18 @@ constexpr int kSegments = 6;
 // rejects more than this many experts.
 constexpr int64_t kMaxPoolSlots = 1024;
 constexpr size_t kAlign = 256;
-constexpr int64_t kReserveBytes = 1024ll << 20;
+// Device memory left free when sizing the cache. Besides the transients that
+// can release the cache, it backs requests that cannot: the GPU page tables of
+// pinned host memory and code objects loaded at a kernel's first launch.
+constexpr int64_t kReserveBytes = 1536ll << 20;
 constexpr size_t kUploadChunk = 64u << 20;
+constexpr int kRingChunks = 4;
+constexpr size_t kRingChunkBytes = 8u << 20;
+// Pinned host copies are registered in pieces of this size. Registering a
+// whole table holds a lock that stalls other threads' host-to-device copies
+// for its duration (440 ms for 434 MiB on ROCm 7, against under 1 ms per
+// 32 MiB piece), and a copy may not span two registrations.
+constexpr size_t kPinPiece = 32u << 20;
 
 size_t alignUp(size_t v) { return (v + kAlign - 1) & ~(kAlign - 1); }
 
@@ -220,7 +231,7 @@ struct Pool {
 // resident tables. A thread pins them in node order, as many as the DDR budget
 // holds, and publishes each in `node`; until then, and past the budget, a
 // node's misses read the file. An expert's rows are read from the file on its
-// first miss and marked in `filled`, which only the stream thread touches.
+// first miss and marked in `filled`, which only the calling thread touches.
 struct HostTables {
   int64_t num_nodes = 0;
   int64_t num_experts = 0;
@@ -238,37 +249,76 @@ struct HostTables {
 #else
   pthread_t thread{};
 #endif
+  // Written by the pinning thread, read after it is joined: each node's
+  // mapping, set once all of its pieces are registered.
+  std::vector<uint8_t *> mapped;
 };
 
-// Pinning a full set of tables takes seconds, so it runs off the stream thread.
-void pinTables(HostTables *h) {
-  if (hipSetDevice(h->device) != hipSuccess) {
-    fprintf(stderr, "[QMoE offload] pinned copy not started: hipSetDevice "
-                    "failed\n");
-    return;
+size_t pieceCount(size_t bytes) { return (bytes + kPinPiece - 1) / kPinPiece; }
+
+void unmapTable(uint8_t *base, size_t bytes) {
+#ifdef _WIN32
+  (void)bytes;
+  VirtualFree(base, 0, MEM_RELEASE);
+#else
+  munmap(base, bytes);
+#endif
+}
+
+// Maps and registers node n's table, or returns null with nothing held.
+uint8_t *pinTable(HostTables *h, int64_t n) {
+  const size_t bytes = h->table_bytes;
+#ifdef _WIN32
+  auto *base = static_cast<uint8_t *>(
+      VirtualAlloc(nullptr, bytes, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE));
+#else
+  void *map = mmap(nullptr, bytes, PROT_READ | PROT_WRITE,
+                   MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+  auto *base = map == MAP_FAILED ? nullptr : static_cast<uint8_t *>(map);
+#endif
+  if (!base) {
+    return nullptr;
   }
-  for (int64_t n = 0;
-       n < h->planned && !h->stop.load(std::memory_order_relaxed); ++n) {
-    void *host = nullptr;
-    if (hipHostMalloc(&host, h->table_bytes, hipHostMallocDefault) !=
-        hipSuccess) {
-      fprintf(stderr,
-              "[QMoE offload] pinned copy stopped at node %lld of %lld: "
-              "hipHostMalloc of %zu bytes failed\n",
-              (long long)n, (long long)h->planned, h->table_bytes);
+  for (size_t p = 0; p < pieceCount(bytes); ++p) {
+    const size_t off = p * kPinPiece;
+    if (h->stop.load() ||
+        hipHostRegister(base + off, std::min(kPinPiece, bytes - off),
+                        hipHostRegisterDefault) != hipSuccess) {
+      while (p-- > 0) {
+        (void)hipHostUnregister(base + p * kPinPiece);
+      }
+      unmapTable(base, bytes);
+      return nullptr;
+    }
+  }
+  h->mapped[n] = base;
+  return base;
+}
+
+void pinTables(HostTables *h) {
+  (void)hipSetDevice(h->device);
+  for (int64_t n = 0; n < h->planned && !h->stop.load(); ++n) {
+    uint8_t *host = pinTable(h, n);
+    if (!host) {
+      if (!h->stop.load()) {
+        fprintf(stderr,
+                "[QMoE offload] pinning stopped at %lld of %lld nodes; the "
+                "rest read misses from the file\n",
+                (long long)n, (long long)h->planned);
+      }
       return;
     }
-    h->node[n].store(static_cast<uint8_t *>(host), std::memory_order_release);
+    h->node[n].store(host);
   }
 }
 
 #ifdef _WIN32
-DWORD WINAPI pinThread(LPVOID arg) {
+DWORD WINAPI pinTablesThread(LPVOID arg) {
   pinTables(static_cast<HostTables *>(arg));
   return 0;
 }
 #else
-void *pinThread(void *arg) {
+void *pinTablesThread(void *arg) {
   pinTables(static_cast<HostTables *>(arg));
   return nullptr;
 }
@@ -279,7 +329,7 @@ void destroyHost(RuntimeState *state) {
   if (!h) {
     return;
   }
-  h->stop.store(true, std::memory_order_relaxed);
+  h->stop.store(true);
   if (h->started) {
 #ifdef _WIN32
     WaitForSingleObject(h->thread, INFINITE);
@@ -288,10 +338,15 @@ void destroyHost(RuntimeState *state) {
     pthread_join(h->thread, nullptr);
 #endif
   }
-  for (int64_t n = 0; n < h->planned; ++n) {
-    if (uint8_t *host = h->node[n].load(std::memory_order_acquire)) {
-      (void)hipHostFree(host);
+  for (int64_t n = 0; n < h->num_nodes; ++n) {
+    uint8_t *base = h->mapped[n];
+    if (!base) {
+      continue;
     }
+    for (size_t p = 0; p < pieceCount(h->table_bytes); ++p) {
+      (void)hipHostUnregister(base + p * kPinPiece);
+    }
+    unmapTable(base, h->table_bytes);
   }
   delete h;
   state->qmoe_expert_host = nullptr;
@@ -337,13 +392,64 @@ struct Cache {
   size_t staging_cap = 0;
   std::vector<std::pair<int32_t, int32_t>> misses; // (slot, expert)
   std::vector<std::pair<const char *, std::FILE *>> files;
+
+  // Slot uploads go through a ring of pinned chunks on copy_stream, so the
+  // read of one chunk overlaps the upload of the previous one. A chunk's event
+  // marks when its last upload has read it.
+  struct RingChunk {
+    uint8_t *buf = nullptr;
+    hipEvent_t uploaded = nullptr;
+    bool pending = false;
+  };
+  hipStream_t copy_stream = nullptr;
+  std::array<RingChunk, kRingChunks> ring;
+  size_t ring_bytes = 0;
+  int ring_next = 0;
+  // Set when a failed call's uploads could not be drained. They may still
+  // write slots it released, so every later call fails.
+  bool upload_failed = false;
 };
 
 // The node's pinned copy, once the pinning thread has published it.
 uint8_t *hostTables(const Cache *c, int64_t node) {
-  return c->host && node < c->host->planned
-             ? c->host->node[node].load(std::memory_order_acquire)
-             : nullptr;
+  return c->host ? c->host->node[node].load() : nullptr;
+}
+
+// Queues a copy of bytes [off, off + bytes) of a pinned copy to dst, one
+// copy per registered piece it touches.
+bool copyFromHost(char *dst, const uint8_t *host, size_t off, size_t bytes,
+                  hipStream_t stream) {
+  while (bytes > 0) {
+    const size_t n = std::min(bytes, kPinPiece - off % kPinPiece);
+    if (hipMemcpyAsync(dst, host + off, n, hipMemcpyHostToDevice, stream) !=
+        hipSuccess) {
+      return false;
+    }
+    dst += n;
+    off += n;
+    bytes -= n;
+  }
+  return true;
+}
+
+void destroyRing(Cache *c) {
+  if (c->copy_stream) {
+    (void)hipStreamSynchronize(c->copy_stream);
+  }
+  for (Cache::RingChunk &chunk : c->ring) {
+    if (chunk.uploaded) {
+      (void)hipEventDestroy(chunk.uploaded);
+    }
+    if (chunk.buf) {
+      (void)hipHostFree(chunk.buf);
+    }
+    chunk = {};
+  }
+  if (c->copy_stream) {
+    (void)hipStreamDestroy(c->copy_stream);
+    c->copy_stream = nullptr;
+  }
+  c->ring_next = 0;
 }
 
 void destroyCache(RuntimeState *state) {
@@ -351,6 +457,7 @@ void destroyCache(RuntimeState *state) {
   if (!c) {
     return;
   }
+  destroyRing(c);
   for (Pool &p : c->pools) {
     if (p.base) {
       (void)hipFree(p.base);
@@ -451,13 +558,14 @@ HostTables *ensureHost(RuntimeState *state, const Cache *c,
     return h;
   }
   destroyHost(state);
+  const int64_t budget = ddrBudget(state);
   const int64_t planned =
       table_bytes > 0
           ? std::min<int64_t>(c->num_nodes,
-                              ddrBudget(state) /
-                                  static_cast<int64_t>(table_bytes))
+                              budget / static_cast<int64_t>(table_bytes))
           : 0;
-  if (planned <= 0) {
+  int device = 0;
+  if (planned <= 0 || hipGetDevice(&device) != hipSuccess) {
     return nullptr;
   }
   h = new HostTables();
@@ -471,24 +579,22 @@ HostTables *ensureHost(RuntimeState *state, const Cache *c,
   }
   h->table_bytes = table_bytes;
   h->planned = planned;
-  h->node.reset(new std::atomic<uint8_t *>[planned]);
-  for (int64_t n = 0; n < planned; ++n) {
-    h->node[n].store(nullptr, std::memory_order_relaxed);
+  h->device = device;
+  h->node.reset(new std::atomic<uint8_t *>[c->num_nodes]);
+  for (int64_t n = 0; n < c->num_nodes; ++n) {
+    h->node[n].store(nullptr);
   }
-  h->filled.assign(planned * c->num_experts, 0);
-  bool started = hipGetDevice(&h->device) == hipSuccess;
+  h->filled.assign(c->num_nodes * c->num_experts, 0);
+  h->mapped.assign(c->num_nodes, nullptr);
+  // Pinning runs at a few GB/s, seconds for a large model, so it is kept off
+  // the first call; the nodes it has not reached yet read the file.
 #ifdef _WIN32
-  if (started) {
-    h->thread = CreateThread(nullptr, 0, pinThread, h, 0, nullptr);
-    started = h->thread != nullptr;
-  }
+  h->thread = CreateThread(nullptr, 0, pinTablesThread, h, 0, nullptr);
+  h->started = h->thread != nullptr;
 #else
-  if (started) {
-    started = pthread_create(&h->thread, nullptr, pinThread, h) == 0;
-  }
+  h->started = pthread_create(&h->thread, nullptr, pinTablesThread, h) == 0;
 #endif
-  h->started = started;
-  if (!started) {
+  if (!h->started) {
     fprintf(stderr, "[QMoE offload] pinned copy not started\n");
   }
   state->qmoe_expert_host = h;
@@ -726,67 +832,89 @@ int registerNode(RuntimeState *state, Cache *c, int64_t node,
   return 0;
 }
 
-int loadBatch(RuntimeState *state, Cache *c, int64_t node, Pool &pool,
-              hipStream_t stream, const std::pair<int32_t, int32_t> *misses,
-              size_t nm) {
-  size_t seg_off[kSegments] = {};
-  size_t need = 0;
-  for (int j = 0; j < kSegments; ++j) {
-    seg_off[j] = need;
-    need += alignUp(nm * static_cast<size_t>(c->seg_bytes[j]));
+// Creates the copy stream and the staging ring on the first slot upload.
+int ensureRing(Cache *c) {
+  if (c->copy_stream) {
+    return 0;
   }
-  if (growPinned(reinterpret_cast<void **>(&c->staging), &c->staging_cap,
-                 need) != 0) {
-    fprintf(stderr, "[QMoE offload] staging alloc of %zu bytes failed\n", need);
+  size_t widest = 0;
+  for (int j = 0; j < kSegments; ++j) {
+    widest = std::max(widest, static_cast<size_t>(c->seg_bytes[j]));
+  }
+  c->ring_bytes = std::max(kRingChunkBytes, alignUp(widest));
+  if (hipStreamCreateWithFlags(&c->copy_stream, hipStreamNonBlocking) !=
+      hipSuccess) {
+    c->copy_stream = nullptr;
+    fprintf(stderr, "[QMoE offload] copy stream creation failed\n");
     return -1;
   }
-  for (int j = 0; j < kSegments; ++j) {
-    const size_t sb = static_cast<size_t>(c->seg_bytes[j]);
-    if (sb == 0) {
-      continue;
-    }
-    const DiskConstant &dc = state->disk_constants[c->node_constants[node][j]];
-    for (size_t m = 0; m < nm;) {
-      size_t run = 1;
-      while (m + run < nm && misses[m + run].second ==
-                                 misses[m].second + static_cast<int32_t>(run)) {
-        ++run;
-      }
-      if (readTable(c, dc, static_cast<int64_t>(misses[m].second) * sb,
-                    c->staging + seg_off[j] + m * sb, run * sb) != 0) {
-        return -1;
-      }
-      m += run;
+  for (Cache::RingChunk &chunk : c->ring) {
+    if (hipHostMalloc(reinterpret_cast<void **>(&chunk.buf), c->ring_bytes,
+                      hipHostMallocDefault) != hipSuccess ||
+        hipEventCreateWithFlags(&chunk.uploaded, hipEventDisableTiming) !=
+            hipSuccess) {
+      fprintf(stderr, "[QMoE offload] staging alloc of %zu bytes failed\n",
+              c->ring_bytes);
+      destroyRing(c);
+      return -1;
     }
   }
-  for (size_t m = 0; m < nm;) {
+  return 0;
+}
+
+// Reads misses [first, first + n) of segment j into the next ring chunk and
+// queues their uploads to the slots on the copy stream.
+int uploadPiece(RuntimeState *state, Cache *c, int64_t node, Pool &pool, int j,
+                size_t first, size_t n) {
+  const size_t sb = static_cast<size_t>(c->seg_bytes[j]);
+  const std::pair<int32_t, int32_t> *misses = c->misses.data() + first;
+  Cache::RingChunk &chunk = c->ring[c->ring_next];
+  c->ring_next = (c->ring_next + 1) % kRingChunks;
+  // The chunk's previous upload may still read it.
+  if (chunk.pending && hipEventSynchronize(chunk.uploaded) != hipSuccess) {
+    fprintf(stderr, "[QMoE offload] expert upload failed\n");
+    return -1;
+  }
+  chunk.pending = false;
+  const DiskConstant &dc = state->disk_constants[c->node_constants[node][j]];
+  for (size_t m = 0; m < n;) {
     size_t run = 1;
-    while (m + run < nm && misses[m + run].first ==
-                               misses[m].first + static_cast<int32_t>(run)) {
+    while (m + run < n && misses[m + run].second ==
+                              misses[m].second + static_cast<int32_t>(run)) {
       ++run;
     }
-    for (int j = 0; j < kSegments; ++j) {
-      const size_t sb = static_cast<size_t>(c->seg_bytes[j]);
-      if (sb == 0) {
-        continue;
-      }
-      if (hipMemcpyAsync(pool.seg[j] +
-                             static_cast<size_t>(misses[m].first) * sb,
-                         c->staging + seg_off[j] + m * sb, run * sb,
-                         hipMemcpyHostToDevice, stream) != hipSuccess) {
-        fprintf(stderr, "[QMoE offload] expert upload failed\n");
-        return -1;
-      }
+    if (readTable(c, dc, static_cast<int64_t>(misses[m].second) * sb,
+                  chunk.buf + m * sb, run * sb) != 0) {
+      return -1;
     }
     m += run;
   }
+  for (size_t m = 0; m < n;) {
+    size_t run = 1;
+    while (m + run < n && misses[m + run].first ==
+                              misses[m].first + static_cast<int32_t>(run)) {
+      ++run;
+    }
+    if (hipMemcpyAsync(pool.seg[j] + static_cast<size_t>(misses[m].first) * sb,
+                       chunk.buf + m * sb, run * sb, hipMemcpyHostToDevice,
+                       c->copy_stream) != hipSuccess) {
+      fprintf(stderr, "[QMoE offload] expert upload failed\n");
+      return -1;
+    }
+    m += run;
+  }
+  if (hipEventRecord(chunk.uploaded, c->copy_stream) != hipSuccess) {
+    fprintf(stderr, "[QMoE offload] expert upload failed\n");
+    return -1;
+  }
+  chunk.pending = true;
   return 0;
 }
 
 // Pinned rows are written once, before their first copy, and never reused for
 // another expert, so in-flight copies need no synchronization.
-int loadFromHost(RuntimeState *state, Cache *c, int64_t node, Pool &pool,
-                 hipStream_t stream, uint8_t *host) {
+int loadFromHost(RuntimeState *state, Cache *c, int64_t node, uint8_t *host,
+                 Pool &pool, hipStream_t stream) {
   HostTables *h = c->host;
   const int64_t base = node * c->num_experts;
   const auto &misses = c->misses;
@@ -834,11 +962,10 @@ int loadFromHost(RuntimeState *state, Cache *c, int64_t node, Pool &pool,
       if (sb == 0) {
         continue;
       }
-      if (hipMemcpyAsync(
-              pool.seg[j] + static_cast<size_t>(misses[m].first) * sb,
-              host + h->seg_off[j] +
-                  static_cast<size_t>(misses[m].second) * sb,
-              run * sb, hipMemcpyHostToDevice, stream) != hipSuccess) {
+      if (!copyFromHost(
+              pool.seg[j] + static_cast<size_t>(misses[m].first) * sb, host,
+              h->seg_off[j] + static_cast<size_t>(misses[m].second) * sb,
+              run * sb, stream)) {
         fprintf(stderr, "[QMoE offload] expert upload failed\n");
         return -1;
       }
@@ -848,27 +975,39 @@ int loadFromHost(RuntimeState *state, Cache *c, int64_t node, Pool &pool,
   return 0;
 }
 
+// Uploads the misses to their slots and makes `stream` wait for them. The host
+// waits only to reuse a ring chunk, never for the last uploads.
 int loadMisses(RuntimeState *state, Cache *c, int64_t node, Pool &pool,
                hipStream_t stream) {
   // Expert order makes adjacent misses one contiguous read per segment.
   std::sort(c->misses.begin(), c->misses.end(),
             [](const auto &a, const auto &b) { return a.second < b.second; });
   if (uint8_t *host = hostTables(c, node)) {
-    return loadFromHost(state, c, node, pool, stream, host);
+    return loadFromHost(state, c, node, host, pool, stream);
+  }
+  if (ensureRing(c) != 0) {
+    return -1;
   }
   const size_t nm = c->misses.size();
-  const size_t batch =
-      std::max<size_t>(1, kUploadChunk / static_cast<size_t>(c->expert_bytes));
-  for (size_t first = 0; first < nm; first += batch) {
-    // The previous batch's uploads still read the staging buffer.
-    if (first > 0 && hipStreamSynchronize(stream) != hipSuccess) {
-      fprintf(stderr, "[QMoE offload] expert upload failed\n");
-      return -1;
+  const Cache::RingChunk *last = nullptr;
+  for (int j = 0; j < kSegments; ++j) {
+    const size_t sb = static_cast<size_t>(c->seg_bytes[j]);
+    if (sb == 0) {
+      continue;
     }
-    if (loadBatch(state, c, node, pool, stream, c->misses.data() + first,
-                  std::min(batch, nm - first)) != 0) {
-      return -1;
+    const size_t per_chunk = c->ring_bytes / sb;
+    for (size_t first = 0; first < nm; first += per_chunk) {
+      last = &c->ring[c->ring_next];
+      if (uploadPiece(state, c, node, pool, j, first,
+                      std::min(per_chunk, nm - first)) != 0) {
+        return -1;
+      }
     }
+  }
+  // The copy stream is in order, so its last event covers every upload.
+  if (last && hipStreamWaitEvent(stream, last->uploaded, 0) != hipSuccess) {
+    fprintf(stderr, "[QMoE offload] expert upload failed\n");
+    return -1;
   }
   return 0;
 }
@@ -963,14 +1102,24 @@ int prepareSlots(PrepareCtx *ctx, void *d_expert_indices, void *d_order_ids,
 }
 
 // A failed prepare can leave its misses owning slots whose rows were never
-// written, so they are released; only this call fails.
+// written, so they are released once the uploads it queued have finished;
+// only this call fails.
 int prepare(void *ctx_ptr, void *d_expert_indices, void *d_order_ids,
             int64_t num_tokens, int64_t k, const void *pools_out[6]) {
   auto *ctx = static_cast<PrepareCtx *>(ctx_ptr);
+  Cache *c = ctx->cache;
+  if (c->upload_failed) {
+    return -1;
+  }
   const int rc = prepareSlots(ctx, d_expert_indices, d_order_ids, num_tokens, k,
                               pools_out);
   if (rc != 0) {
-    Cache *c = ctx->cache;
+    if (c->copy_stream && hipStreamSynchronize(c->copy_stream) != hipSuccess) {
+      fprintf(stderr, "[QMoE offload] expert uploads could not be drained; "
+                      "later offloaded calls fail\n");
+      c->upload_failed = true;
+      return rc;
+    }
     Pool &pool = c->pools[c->node_pool[ctx->node]];
     for (const auto &[slot, expert] : c->misses) {
       c->key_slot[ctx->node * c->num_experts + expert] = -1;
