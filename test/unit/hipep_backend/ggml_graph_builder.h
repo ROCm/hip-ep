@@ -222,31 +222,6 @@ struct Context {
     r->src[0] = a;
     return r;
   }
-  /// ggml_fill_inplace: `value` into `a`'s own bytes.
-  Tensor *fillInPlace(const Tensor *a, float value) {
-    Tensor *r = viewOf(a);
-    std::memcpy(r->opParams, &value, sizeof(value));
-    r->op = "FILL";
-    r->src[0] = a;
-    return r;
-  }
-  /// ggml_cast: `a`'s elements as `type`, the copy its own destination.
-  Tensor *cast(const Tensor *a, int32_t type) {
-    Tensor *r = tensor(type, {a->ne[0], a->ne[1], a->ne[2], a->ne[3]});
-    r->op = "CPY";
-    r->src[0] = a, r->src[1] = r;
-    return r;
-  }
-  /// ggml_pad: `rows` rows of zeros after the last.
-  Tensor *padRows(const Tensor *a, int32_t rows) {
-    Tensor *r =
-        tensor(a->type, {a->ne[0], a->ne[1] + rows, a->ne[2], a->ne[3]});
-    r->opParams[3] = rows;
-    r->op = "PAD";
-    r->src[0] = a;
-    return r;
-  }
-
   /// ggml_pool_1d over windows of `kernel`, as many apart (GGML_OP_POOL_MAX:
   /// 0).
   Tensor *pool1d(const Tensor *a, int32_t kind, int32_t kernel) {
@@ -269,6 +244,30 @@ struct Context {
   Tensor *function(const char *op, const Tensor *a) {
     Tensor *r = like(a);
     r->op = op;
+    r->src[0] = a;
+    return r;
+  }
+  /// ggml_fill_inplace: `value` into `a`'s own bytes.
+  Tensor *fillInPlace(const Tensor *a, float value) {
+    Tensor *r = viewOf(a);
+    std::memcpy(r->opParams, &value, sizeof(value));
+    r->op = "FILL";
+    r->src[0] = a;
+    return r;
+  }
+  /// ggml_cast: `a`'s elements as `type`, the copy its own destination.
+  Tensor *cast(const Tensor *a, int32_t type) {
+    Tensor *r = tensor(type, {a->ne[0], a->ne[1], a->ne[2], a->ne[3]});
+    r->op = "CPY";
+    r->src[0] = a, r->src[1] = r;
+    return r;
+  }
+  /// ggml_pad: `rows` rows of zeros after the last.
+  Tensor *padRows(const Tensor *a, int32_t rows) {
+    Tensor *r =
+        tensor(a->type, {a->ne[0], a->ne[1] + rows, a->ne[2], a->ne[3]});
+    r->opParams[3] = rows;
+    r->op = "PAD";
     r->src[0] = a;
     return r;
   }

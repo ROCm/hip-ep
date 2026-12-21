@@ -45,6 +45,7 @@
 #include "llvm/ADT/DenseMap.h"
 #include "llvm/ADT/STLExtras.h"
 #include "llvm/ADT/Sequence.h"
+#include "llvm/ADT/SmallSet.h"
 #include "llvm/ADT/StringMap.h"
 
 #include <algorithm>
@@ -251,7 +252,6 @@ private:
   /// fall alike, else unknowns of their own; either way as many elements.
   std::optional<Shape> redraw(Operation *op, const Shape &source,
                               ArrayRef<int64_t> observed);
-
   /// A view's walk of its source (`op`'s operand).
   std::optional<ViewWalk> walkView(Operation *op, ArrayRef<int64_t> extents,
                                    ArrayRef<int64_t> strides,

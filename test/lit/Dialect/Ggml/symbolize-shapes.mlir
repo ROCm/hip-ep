@@ -14,12 +14,12 @@
 // RUN: hip-mlir-opt %t/kept.mlir --ggml-symbolize-shapes | FileCheck %s --check-prefix=KEPT
 // RUN: hip-mlir-opt %t/kept-all.mlir --ggml-symbolize-shapes | FileCheck %s --check-prefix=FULL
 // RUN: hip-mlir-opt %t/window.mlir --ggml-symbolize-shapes | FileCheck %s --check-prefix=WINDOW
-// RUN: hip-mlir-opt %t/copy.mlir --ggml-symbolize-shapes | FileCheck %s --check-prefix=COPY
-// RUN: hip-mlir-opt %t/reshape-two.mlir --ggml-symbolize-shapes | FileCheck %s --check-prefix=RESHAPE-TWO
-// RUN: hip-mlir-opt %t/rows-in-blocks.mlir --ggml-symbolize-shapes | FileCheck %s --check-prefix=ROWS-IN-BLOCKS
-// RUN: hip-mlir-opt %t/one-block.mlir --ggml-symbolize-shapes | FileCheck %s --check-prefix=ONE-BLOCK
 // RUN: hip-mlir-opt %t/repeat-one.mlir --ggml-symbolize-shapes | FileCheck %s --check-prefix=REPEAT-ONE
 // RUN: hip-mlir-opt %t/permuted-free.mlir --ggml-symbolize-shapes | FileCheck %s --check-prefix=PERMUTED-FREE
+// RUN: hip-mlir-opt %t/reshape-two.mlir --ggml-symbolize-shapes | FileCheck %s --check-prefix=RESHAPE-TWO
+// RUN: hip-mlir-opt %t/rows-in-blocks.mlir --ggml-symbolize-shapes | FileCheck %s --check-prefix=ROWS-IN-BLOCKS
+// RUN: hip-mlir-opt %t/copy.mlir --ggml-symbolize-shapes | FileCheck %s --check-prefix=COPY
+// RUN: hip-mlir-opt %t/one-block.mlir --ggml-symbolize-shapes | FileCheck %s --check-prefix=ONE-BLOCK
 
 //--- derive.mlir
 // The capture ran four tokens through a two-wide embedding of eight rows and
@@ -516,27 +516,58 @@ func.func @main_graph(
 }
 }
 
-//--- copy.mlir
-// Inferring, a copy between two inputs of one shape: as many elements on
-// both sides, and each extent its counterpart's - which says nothing of
-// what either is. The width and the tokens stay two classes.
+//--- repeat-one.mlir
+// GGML repeats an elementwise operation's second operand into its first a
+// whole number of times: the first one row (a step's single token), the
+// second is one row too, though it is the rows an index list - a guess even
+// at one - picked.
 
-// COPY: ggml.inferred = {g0 = "g0", g1 = "g1", g2 = "g0", g3 = "g1"}
+// REPEAT-ONE: ggml.inferred = {g0 = 1 : i64, g1 = "g1"}
 
-#rows = #ggml.layout<ne = [64, 6, 1, 1], nb = [4, 256, 1536, 1536], offset = 0>
+#table = #ggml.layout<ne = [4, 5, 1, 1], nb = [4, 16, 80, 80], offset = 0>
+#ids = #ggml.layout<ne = [1, 1, 1, 1], nb = [4, 4, 4, 4], offset = 0>
+#row = #ggml.layout<ne = [4, 1, 1, 1], nb = [4, 16, 16, 16], offset = 0>
 
 module attributes {ggml.infer_symbols, ggml.symbols = [
-    {name = "g0", inputs = [{input = "src", dimension = 0 : i64}]},
-    {name = "g1", inputs = [{input = "src", dimension = 1 : i64}]},
-    {name = "g2", inputs = [{input = "dst", dimension = 0 : i64}]},
-    {name = "g3", inputs = [{input = "dst", dimension = 1 : i64}]}]} {
-func.func @main_graph(
-    %src: tensor<1x1x6x64xf32, #rows> {ggml.source_name = "src", ggml.value_id = 0 : i64},
-    %dst: tensor<1x1x6x64xf32, #rows> {ggml.source_name = "dst", ggml.value_id = 1 : i64})
-    -> tensor<1x1x6x64xf32, #rows> {
-  %copied = "ggml.cpy"(%src, %dst) {ggml.value_id = 2 : i64}
-      : (tensor<1x1x6x64xf32, #rows>, tensor<1x1x6x64xf32, #rows>) -> tensor<1x1x6x64xf32, #rows>
-  return %copied : tensor<1x1x6x64xf32, #rows>
+    {name = "g0", inputs = [{input = "ids", dimension = 0 : i64}]},
+    {name = "g1", inputs = [{input = "table", dimension = 1 : i64}]}]} {
+func.func @main_graph(%table: tensor<1x1x5x4xf32, #table> {
+      ggml.source_name = "table", ggml.value_id = 0 : i64},
+    %ids: tensor<1x1x1x1xi32, #ids> {
+      ggml.source_name = "ids", ggml.value_id = 1 : i64},
+    %x: tensor<1x1x1x4xf32, #row> {
+      ggml.source_name = "x", ggml.value_id = 2 : i64})
+    -> tensor<1x1x1x4xf32, #row> {
+  %rows = "ggml.get_rows"(%table, %ids) {
+    ggml.value_id = 3 : i64
+  } : (tensor<1x1x5x4xf32, #table>, tensor<1x1x1x1xi32, #ids>) -> tensor<1x1x1x4xf32, #row>
+  %product = "ggml.mul"(%x, %rows) {
+    ggml.value_id = 4 : i64
+  } : (tensor<1x1x1x4xf32, #row>, tensor<1x1x1x4xf32, #row>) -> tensor<1x1x1x4xf32, #row>
+  return %product : tensor<1x1x1x4xf32, #row>
+}
+}
+
+//--- permuted-free.mlir
+// Past two guessed extents a dimension of one has no dense stride to derive
+// (denseStrides keeps its neighbour's); permuted, it is still that
+// dimension's, and no stride to compare with what the capture saw.
+
+// PERMUTED-FREE: ggml.inferred = {g0 = "g0", g1 = "g1"}
+
+#rows = #ggml.layout<ne = [4, 3, 2, 1], nb = [4, 16, 48, 96], offset = 0>
+#swapped = #ggml.layout<ne = [4, 2, 3, 1], nb = [4, 48, 16, 96], offset = 0>
+
+module attributes {ggml.infer_symbols, ggml.symbols = [
+    {name = "g0", inputs = [{input = "rows", dimension = 1 : i64}]},
+    {name = "g1", inputs = [{input = "rows", dimension = 2 : i64}]}]} {
+func.func @main_graph(%rows: tensor<1x2x3x4xf32, #rows> {
+      ggml.source_name = "rows", ggml.value_id = 0 : i64})
+    -> tensor<1x3x2x4xf32, #swapped> {
+  %swapped = "ggml.permute"(%rows) <{axes = [0, 2, 1, 3]}> {
+    ggml.value_id = 1 : i64
+  } : (tensor<1x2x3x4xf32, #rows>) -> tensor<1x3x2x4xf32, #swapped>
+  return %swapped : tensor<1x3x2x4xf32, #swapped>
 }
 }
 
@@ -597,6 +628,30 @@ func.func @main_graph(%rows: tensor<1x1x8x4xf32, #rows> {
 }
 }
 
+//--- copy.mlir
+// Inferring, a copy between two inputs of one shape: as many elements on
+// both sides, and each extent its counterpart's - which says nothing of
+// what either is. The width and the tokens stay two classes.
+
+// COPY: ggml.inferred = {g0 = "g0", g1 = "g1", g2 = "g0", g3 = "g1"}
+
+#rows = #ggml.layout<ne = [64, 6, 1, 1], nb = [4, 256, 1536, 1536], offset = 0>
+
+module attributes {ggml.infer_symbols, ggml.symbols = [
+    {name = "g0", inputs = [{input = "src", dimension = 0 : i64}]},
+    {name = "g1", inputs = [{input = "src", dimension = 1 : i64}]},
+    {name = "g2", inputs = [{input = "dst", dimension = 0 : i64}]},
+    {name = "g3", inputs = [{input = "dst", dimension = 1 : i64}]}]} {
+func.func @main_graph(
+    %src: tensor<1x1x6x64xf32, #rows> {ggml.source_name = "src", ggml.value_id = 0 : i64},
+    %dst: tensor<1x1x6x64xf32, #rows> {ggml.source_name = "dst", ggml.value_id = 1 : i64})
+    -> tensor<1x1x6x64xf32, #rows> {
+  %copied = "ggml.cpy"(%src, %dst) {ggml.value_id = 2 : i64}
+      : (tensor<1x1x6x64xf32, #rows>, tensor<1x1x6x64xf32, #rows>) -> tensor<1x1x6x64xf32, #rows>
+  return %copied : tensor<1x1x6x64xf32, #rows>
+}
+}
+
 //--- one-block.mlir
 // The same with one block (a step of few tokens): the one is the blocks'
 // size too, not the number one.
@@ -627,60 +682,5 @@ func.func @main_graph(%rows: tensor<1x1x4x4xf32, #rows> {
   } : (tensor<1x1x1x4xf32, #dense>, tensor<1x1x1x4xf32, #first>)
     -> tensor<1x1x1x4xf32, #dense>
   return %sum : tensor<1x1x1x4xf32, #dense>
-}
-}
-
-//--- repeat-one.mlir
-// GGML repeats an elementwise operation's second operand into its first a
-// whole number of times: the first one row (a step's single token), the
-// second is one row too, though it is the rows an index list - a guess even
-// at one - picked.
-
-// REPEAT-ONE: ggml.inferred = {g0 = 1 : i64, g1 = "g1"}
-
-#table = #ggml.layout<ne = [4, 5, 1, 1], nb = [4, 16, 80, 80], offset = 0>
-#ids = #ggml.layout<ne = [1, 1, 1, 1], nb = [4, 4, 4, 4], offset = 0>
-#row = #ggml.layout<ne = [4, 1, 1, 1], nb = [4, 16, 16, 16], offset = 0>
-
-module attributes {ggml.infer_symbols, ggml.symbols = [
-    {name = "g0", inputs = [{input = "ids", dimension = 0 : i64}]},
-    {name = "g1", inputs = [{input = "table", dimension = 1 : i64}]}]} {
-func.func @main_graph(%table: tensor<1x1x5x4xf32, #table> {
-      ggml.source_name = "table", ggml.value_id = 0 : i64},
-    %ids: tensor<1x1x1x1xi32, #ids> {
-      ggml.source_name = "ids", ggml.value_id = 1 : i64},
-    %x: tensor<1x1x1x4xf32, #row> {
-      ggml.source_name = "x", ggml.value_id = 2 : i64})
-    -> tensor<1x1x1x4xf32, #row> {
-  %rows = "ggml.get_rows"(%table, %ids) {
-    ggml.value_id = 3 : i64
-  } : (tensor<1x1x5x4xf32, #table>, tensor<1x1x1x1xi32, #ids>) -> tensor<1x1x1x4xf32, #row>
-  %product = "ggml.mul"(%x, %rows) {
-    ggml.value_id = 4 : i64
-  } : (tensor<1x1x1x4xf32, #row>, tensor<1x1x1x4xf32, #row>) -> tensor<1x1x1x4xf32, #row>
-  return %product : tensor<1x1x1x4xf32, #row>
-}
-}
-
-//--- permuted-free.mlir
-// Past two guessed extents a dimension of one has no dense stride to derive
-// (denseStrides keeps its neighbour's); permuted, it is still that
-// dimension's, and no stride to compare with what the capture saw.
-
-// PERMUTED-FREE: ggml.inferred = {g0 = "g0", g1 = "g1"}
-
-#rows = #ggml.layout<ne = [4, 3, 2, 1], nb = [4, 16, 48, 96], offset = 0>
-#swapped = #ggml.layout<ne = [4, 2, 3, 1], nb = [4, 48, 16, 96], offset = 0>
-
-module attributes {ggml.infer_symbols, ggml.symbols = [
-    {name = "g0", inputs = [{input = "rows", dimension = 1 : i64}]},
-    {name = "g1", inputs = [{input = "rows", dimension = 2 : i64}]}]} {
-func.func @main_graph(%rows: tensor<1x2x3x4xf32, #rows> {
-      ggml.source_name = "rows", ggml.value_id = 0 : i64})
-    -> tensor<1x3x2x4xf32, #swapped> {
-  %swapped = "ggml.permute"(%rows) <{axes = [0, 2, 1, 3]}> {
-    ggml.value_id = 1 : i64
-  } : (tensor<1x2x3x4xf32, #rows>) -> tensor<1x3x2x4xf32, #swapped>
-  return %swapped : tensor<1x3x2x4xf32, #swapped>
 }
 }

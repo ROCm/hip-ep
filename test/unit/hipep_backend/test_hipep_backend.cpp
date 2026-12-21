@@ -28,6 +28,8 @@
 
 #include "llvm/ADT/StringRef.h"
 
+#include "llvm/ADT/StringRef.h"
+
 #include <algorithm>
 #include <array>
 #include <cstdio>
@@ -400,10 +402,6 @@ void testUnmarkedResults() {
         "an unread node that is its own operand is a result");
 }
 
-/// A recurrent state's step (llama.cpp's build_rs): a cell zeroed, the kept
-/// states copied into rows of it, and a copy of no states last. Each write
-/// of whole rows is the state with them replaced (ggml.store); the write of
-/// nothing leaves it as it was, the state the step hands on.
 /// Whole rows pooled and the functions GGML spells as operations of their own
 /// (attention temperature tuning, a squared ReLU): the module has them all.
 void testPooledRows() {
@@ -431,6 +429,10 @@ void testPooledRows() {
         "SQR, SQRT and LOG");
 }
 
+/// A recurrent state's step (llama.cpp's build_rs): a cell zeroed, the kept
+/// states copied into rows of it, and a copy of no states last. Each write
+/// of whole rows is the state with them replaced (ggml.store); the write of
+/// nothing leaves it as it was, the state the step hands on.
 void testRecurrentStateWrites() {
   constexpr int64_t width = 8, cells = 4;
   const size_t row = width * typeSize(kF32);
@@ -759,6 +761,10 @@ void testSupportedOps() {
   check(!supportedWith(c.mulMat(batched, c.tensor(kF32, {256, 4, 2})), batched),
         "no tq2_0 product by a batched weight");
   check(!supported(c.mulMat(b, a)), "no product of a packed activation");
+  // A bf16 weight (a multi-token prediction layer's gates, an indexer's
+  // projections) is no block encoding: hip.ggml_dense_matmul reads it.
+  check(supported(c.mulMat(c.tensor(kBF16, {256, 8}), b)),
+        "a product by a bf16 weight");
   // A product in a native format the compiler also lowers is bounded like
   // the others: its dynamic code would serve any later graph the backend
   // admits.
@@ -981,8 +987,8 @@ int main(int argc, char **argv) {
   testMergedViewFixesHeads();
   testRoutingSymbols();
   testViewsBoundSymbol();
-  testUnmarkedResults();
   testPooledRows();
+  testUnmarkedResults();
   testRecurrentStateWrites();
   testEmptyViews();
   testRearrangedStateRows();

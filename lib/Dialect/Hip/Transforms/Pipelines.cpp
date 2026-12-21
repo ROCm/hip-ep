@@ -480,6 +480,8 @@ void mlir::hip::buildGgmlToHipPipeline(OpPassManager &pm,
   llvm::append_range(ggmlOptions.packedEncodings, getPackedMatmulEncodings());
   pm.addPass(createConvertGgmlToHipPass(ggmlOptions));
   buildOnnxToHipPipelineTail(pm, options, fs);
+  // On the pooled memref IR: weights read ahead of their projections.
+  pm.addNestedPass<func::FuncOp>(createHipGgmlWeightPrefetchPass());
 }
 #endif
 

@@ -105,6 +105,13 @@ inline FailureOr<Value> getHipContext(Operation *op, PatternRewriter &) {
   return context;
 }
 
+/// Whether `quantize` quantizes its activation as it is: no scale, activation
+/// or gate on the way.
+inline bool isPlainQuantize(QuantizeQ8_1Op quantize) {
+  return !quantize.getGate() && quantize.getInputActivation() == "none" &&
+         quantize.getInputScale().convertToFloat() == 1.0f;
+}
+
 /// Create a DPS tensor.empty whose dynamic extents are taken positionally
 /// from a same-rank shaped value.
 inline Value createGgmlEmptyTensor(OpBuilder &builder, Location loc,
@@ -671,8 +678,37 @@ void populateGgmlMoeRoutingFusionPatterns(RewritePatternSet &patterns);
 void populateGgmlRmsNormScaleFusionPatterns(RewritePatternSet &patterns);
 void populateGgmlRmsNormConversionPatterns(RewritePatternSet &patterns);
 void populateHipAddRmsNormQ8FusionPatterns(RewritePatternSet &patterns);
+/// Attention heads made ready in one pass: a rotation and the RMS norm of
+/// its heads before it as hip.head_norm_rope, rows a hip.set_rows alone
+/// writes made ready by the write, a query's constant scale folded into the
+/// attention's.
+void populateHipHeadRowsFusionPatterns(RewritePatternSet &patterns);
+/// Up to four hip.kquant_matmul_q8_1 of one activation, format and K as one
+/// hip.kquant_matmul_q8_1_parts.
+void populateHipProjectionMergingPatterns(RewritePatternSet &patterns);
+/// A quantization of a K-quant product's output (and its squared ReLU) done
+/// by the product as it writes it (its quantized output).
+void populateHipQuantizedOutputPatterns(RewritePatternSet &patterns);
+/// A shared expert's down projection added to the routes' weighted sum, made
+/// by the weighted sum (before the quantized outputs: it reads its
+/// activation's Q8_1 rows for any number of rows).
+void populateHipSharedExpertFoldPatterns(RewritePatternSet &patterns);
+/// The row-wise chains between projections (RMS norms, products by vectors,
+/// sums of rows, quantizations) as hip.row_program launches.
+void fuseHipRowPrograms(ModuleOp module);
+/// Identity transposes (CONT's copies) of values a HIP operation made
+/// dense: the values themselves.
+void populateHipCopyFoldingPatterns(RewritePatternSet &patterns);
+/// One quantization of rows that several quantize, reshaped or not.
+void populateHipShareQuantizedRowsPatterns(RewritePatternSet &patterns);
 void populateHipKQuantSwiGluFusionPatterns(RewritePatternSet &patterns);
 void populateHipKQuantMoeFusionPatterns(RewritePatternSet &patterns);
+/// A row's rescaling by a power of two of its magnitude into its
+/// quantization (hip.quantize_q8_1_row_scaled).
+void populateHipRowScaledQuantizeFusionPatterns(RewritePatternSet &patterns);
+/// Elementwise work that makes a packed projection's activation, done by its
+/// quantization (hip.quantize_q8_1's prologue).
+void populateHipQuantizePrologueFusionPatterns(RewritePatternSet &patterns);
 void populateGgmlLayoutConversionPatterns(RewritePatternSet &patterns);
 void populateGgmlComputeConversionPatterns(RewritePatternSet &patterns);
 void populateGgmlMatmulConversionPatterns(
@@ -680,6 +716,14 @@ void populateGgmlMatmulConversionPatterns(
 void populateGgmlSparseAttentionConversionPatterns(RewritePatternSet &patterns);
 void populateGgmlHyperConnectionConversionPatterns(RewritePatternSet &patterns);
 void populateGgmlRecurrentConversionPatterns(RewritePatternSet &patterns);
+/// A recurrent state of one sequence read and written in its cache, before
+/// the conversion (its copy back may come before the op that computes it).
+void populateGgmlRecurrentFusionPatterns(RewritePatternSet &patterns);
+void populateGgmlHyperConnectionConversionPatterns(RewritePatternSet &patterns);
+/// A hyper-connection's post mix and the next mix's normalization in one
+/// (hip.hyper_connection_post_mix_norm).
+void populateGgmlHyperConnectionFusionPatterns(RewritePatternSet &patterns);
+void populateGgmlSparseAttentionConversionPatterns(RewritePatternSet &patterns);
 
 /// A rank-1 i64 shape tensor of `dimensions`, static or not.
 inline Value shapeTensor(PatternRewriter &rewriter, Location loc,

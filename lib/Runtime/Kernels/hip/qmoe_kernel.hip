@@ -24,6 +24,13 @@
 #include <unordered_map>
 
 static constexpr int kBlock = 256;
+static constexpr int kMaxK = 32;
+static_assert(kMaxK <= 32, "topk_routing_wave_kernel keeps selected expert i "
+                           "in lane i of a 32-lane group");
+static_assert(HIP_MOE_ROUTE_MAX_SELECTED <= kMaxK &&
+                  HIP_MOE_ROUTE_MAX_EXPERTS <= 32 * 16,
+              "hip_moe_route runs on topk_routing_wave, at most 16 experts a "
+              "lane");
 static_assert(HIP_QMOE_MAX_TOP_K <= 32,
               "topk_routing_wave_kernel keeps selected expert i "
               "in lane i of a 32-lane group");

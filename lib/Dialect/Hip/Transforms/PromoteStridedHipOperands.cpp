@@ -27,6 +27,8 @@
 // descriptor, so its input keeps its layout. Promoting it would add the very
 // copy the op exists to avoid.
 //
+// hip.ssm_scan reads x, B and C through their sequence and token strides, so
+// those columns of one packed row are read in place.
 // hip.gated_delta_net reads f16 decay and beta from offset pointers and one
 // shared token stride. When both are f16 views that slice only the last axis
 // of contiguous buffers of the same width (e.g. the halves of one

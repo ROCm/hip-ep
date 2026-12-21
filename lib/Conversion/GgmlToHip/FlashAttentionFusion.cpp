@@ -164,15 +164,10 @@ struct FuseFlashAttentionLayout final
         ShapedType::isDynamic(headDimension) ||
         ShapedType::isDynamic(valueDimension) ||
         !isTokenMajorGqaDimensions(headDimension, valueDimension) ||
-        queryHeads % kvHeads != 0 ||
-        // 512-wide heads run only grouped: two or more query heads a key
-        // head.
-        (headDimension == 512 && queryHeads == kvHeads) ||
-        // A latent attention's heads run grouped, 32 query heads a key head,
-        // over whole 256-row key tiles (kKqStride in token_major_gqa_tile.hip).
-        (latentValues && ((queryHeads / kvHeads) % 32 != 0 ||
-                          (!sessionCapacity && cacheCapacity % 256 != 0))) ||
-        keyType.getDimSize(0) != batch ||
+        // A session's capacity is checked when it runs.
+        (!sessionCapacity &&
+         !isTokenMajorGqaCapacity(headDimension, cacheCapacity)) ||
+        queryHeads % kvHeads != 0 || keyType.getDimSize(0) != batch ||
         keyType.getDimSize(3) != headDimension ||
         (maskType.getDimSize(0) != 1 && maskType.getDimSize(0) != batch) ||
         maskType.getDimSize(1) != 1 ||
@@ -196,7 +191,8 @@ struct FuseFlashAttentionLayout final
                << dimension;
       }
     }
-    // Sinks: one f32 logit per query head, read as stored.
+    // Sinks: one f32 logit per query head, read as stored. Checked before
+    // anything is created, so a refusal leaves the IR as it was.
     Value sinks = op.getSinks();
     if (sinks) {
       auto sinksType = dyn_cast<RankedTensorType>(sinks.getType());

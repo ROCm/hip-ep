@@ -165,6 +165,20 @@ struct RuntimeState {
   void *qsigmoid_scratch;
   size_t qsigmoid_scratch_size;
 
+  // Per-session counters the K-quant decode products quantizing their own
+  // outputs keep, one a Q8_1 block (hipdnn_ep_state_get_q8_block_counters):
+  // zeroed when allocated, left zero by every kernel that uses them. Grows,
+  // never shrinks; freed in hipdnn_ep_state_cleanup.
+  void *q8_block_counters;
+  size_t q8_block_counters_size;
+
+  // The side stream weight prefetches run on (wrap_prefetch), each after an
+  // event of the state's stream from a small ring: created on first use,
+  // destroyed in hipdnn_ep_state_cleanup.
+  hipStream_t prefetch_stream;
+  hipEvent_t prefetch_events[4];
+  int prefetch_event_next;
+
   // Per-session scratch for the W4A8 dp4a matmul_nbits decode path
   // (hip_matmul_nbits_dp4a). One contiguous device buffer holding the
   // per-token quantized activation (int8, K bytes, nibble-deinterleaved) plus
@@ -284,6 +298,16 @@ struct RuntimeState {
   // reset means the previous inference returned without a completed sync, so
   // its kernels may still write the flag; that reset drains the stream first.
   bool pending_sync;
+
+  // Completion left to the caller (hipdnn_ep_state_defer_completion): a
+  // compute returns without waiting for its stream, which the caller orders
+  // its later work after. The error flag a run sets is then copied, in
+  // stream order, into pinned memory and read at a later run once
+  // `error_flag_copied` has completed - a failure surfaces a run late.
+  bool defer_completion;
+  int *pinned_error_flag;
+  hipEvent_t error_flag_copied;
+  bool error_flag_pending;
 
   // Per-Compute() cache for seqlens_k_val (decode hot path).
   //
