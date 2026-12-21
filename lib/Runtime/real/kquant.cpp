@@ -361,8 +361,16 @@ int wrap_prefetch(RuntimeState *state, const void *data, int64_t bytes,
                   int64_t limit, int64_t competing_bytes, int64_t rows) {
   // HIPDNN_EP_PREFETCH_SCALE scales every budget (0: no prefetches).
   static const double scale = [] {
-    const char *value = std::getenv("HIPDNN_EP_PREFETCH_SCALE");
-    return value ? std::atof(value) : 1.0;
+    if (const char *value = std::getenv("HIPDNN_EP_PREFETCH_SCALE"))
+      return std::atof(value);
+#ifdef _WIN32
+    // On Windows the event record and wait that order each prefetch after
+    // the state's stream cost more a token than the read-ahead saves, so the
+    // prefetches are opt-in there.
+    return 0.0;
+#else
+    return 1.0;
+#endif
   }();
   // Attention streaming more than the last-level cache holds would evict
   // what this reads before the projection reads it.
