@@ -29,6 +29,10 @@
 #include <cstring>
 #include <string>
 
+#ifdef MORPHIZEN_RESIDENCY_LEDGER
+#include "residency_budget.h"
+#endif
+
 namespace morphizen {
 
 namespace {
@@ -109,22 +113,65 @@ static_assert(LargeCapacity(64ull << 20) - (64ull << 20) >= 512 * 4096,
 // hipHostFree unpins pages and is as heavyweight as the hipHostMalloc that
 // pinned them, so holding the lock would serialize every other allocation
 // behind it.
-void ReleaseToDriver(const std::vector<void *> &buffers, int device_id,
+bool ChargeDevice(size_t bytes) {
+#ifdef MORPHIZEN_RESIDENCY_LEDGER
+  return hipdnn_ep_residency_budget_reserve(bytes) == 0;
+#else
+  (void)bytes;
+  return true;
+#endif
+}
+
+void UnchargeDevice(size_t bytes) {
+#ifdef MORPHIZEN_RESIDENCY_LEDGER
+  if (bytes != 0) {
+    hipdnn_ep_residency_budget_release(bytes);
+  }
+#else
+  (void)bytes;
+#endif
+}
+
+size_t ReclaimDevice(size_t bytes) {
+#ifdef MORPHIZEN_RESIDENCY_LEDGER
+  return hipdnn_ep_residency_reclaim(bytes);
+#else
+  (void)bytes;
+  return 0;
+#endif
+}
+
+void ReleaseToDriver(const DriverBuffers &buffers, int device_id,
                      bool device_only) {
   if (buffers.empty()) {
     return;
   }
   ScopedDevice _(device_id);
-  for (void *p : buffers) {
-    (void)(device_only ? hipFree(p) : hipHostFree(p));
+  for (const auto &[p, bytes] : buffers) {
+    if (device_only) {
+      (void)hipFree(p);
+      UnchargeDevice(bytes);
+    } else {
+      (void)hipHostFree(p);
+    }
   }
 }
 
 hipError_t DriverAlloc(void **ptr, size_t size, bool device_only) {
-  return device_only
-             ? hipMalloc(ptr, size)
-             : hipHostMalloc(ptr, size,
-                             hipHostMallocMapped | hipHostMallocCoherent);
+  if (device_only && !ChargeDevice(size)) {
+    return hipErrorOutOfMemory;
+  }
+  const hipError_t err =
+      device_only ? hipMalloc(ptr, size)
+                  : hipHostMalloc(ptr, size,
+                                  hipHostMallocMapped | hipHostMallocCoherent);
+  if (err != hipSuccess) {
+    (void)hipGetLastError();
+    if (device_only) {
+      UnchargeDevice(size);
+    }
+  }
+  return err;
 }
 
 bool UseDeviceOnly(const OrtMemoryInfo *memory_info) noexcept {
@@ -219,12 +266,12 @@ int HipGpuAllocator::DeviceId() const noexcept {
 // append, has jumped past every smaller capacity at once; were one of them
 // still cycling, dropping it costs a single re-pin.
 void HipGpuAllocator::DropOutgrown(size_t size, bool grown,
-                                   std::vector<void *> &out) {
+                                   DriverBuffers &out) {
   auto it = large_free_.lower_bound(grown ? size - size / 16 : 0);
   while (it != large_free_.end() && it->first < size) {
     for (void *ptr : it->second.free) {
       ptr_to_size_.erase(ptr);
-      out.push_back(ptr);
+      out.emplace_back(ptr, it->first);
     }
     it = large_free_.erase(it);
   }
@@ -234,7 +281,7 @@ void HipGpuAllocator::DropOutgrown(size_t size, bool grown,
 // touched once per free and once per hit for every buffer in circulation, so
 // four times the peak live count is two turnarounds of slack: a cycling bucket
 // never ages out, a one-off capacity goes stale within a couple of inferences.
-void HipGpuAllocator::TrimLarge(std::vector<void *> &out) {
+void HipGpuAllocator::TrimLarge(DriverBuffers &out) {
   const uint64_t slack =
       4 * static_cast<uint64_t>(std::max<size_t>(peak_live_count_, 1));
   if (large_ops_ <= slack) {
@@ -248,7 +295,7 @@ void HipGpuAllocator::TrimLarge(std::vector<void *> &out) {
     }
     for (void *ptr : it->second.free) {
       ptr_to_size_.erase(ptr);
-      out.push_back(ptr);
+      out.emplace_back(ptr, it->first);
     }
     it = large_free_.erase(it);
   }
@@ -282,14 +329,24 @@ bool HipGpuAllocator::ReplacedByLiveBuffer(size_t requested) const {
   return it != live_requested_.end() && it->first - it->first / 64 <= requested;
 }
 
-void HipGpuAllocator::DrainLarge(std::vector<void *> &out) {
+void HipGpuAllocator::DrainLarge(DriverBuffers &out) {
   for (auto &entry : large_free_) {
     for (void *ptr : entry.second.free) {
       ptr_to_size_.erase(ptr);
-      out.push_back(ptr);
+      out.emplace_back(ptr, entry.first);
     }
   }
   large_free_.clear();
+}
+
+void HipGpuAllocator::DrainFreeLists(DriverBuffers &out) {
+  for (size_t i = 0; i < kNumSizeClasses; ++i) {
+    for (void *ptr : free_lists_[i]) {
+      ptr_to_size_.erase(ptr);
+      out.emplace_back(ptr, kSizeClasses[i]);
+    }
+    free_lists_[i].clear();
+  }
 }
 
 void *ORT_API_CALL HipGpuAllocator::AllocImpl(OrtAllocator *this_,
@@ -305,7 +362,7 @@ void *ORT_API_CALL HipGpuAllocator::AllocImpl(OrtAllocator *this_,
   // whether it replaces a live buffer or a grown buffer has been reused.
   size_t alloc_size = (cls >= 0) ? kSizeClasses[cls] : size;
   bool grown = false;
-  std::vector<void *> stale;
+  DriverBuffers stale;
 
   // Fast path: reuse a buffer with no driver call. A size class holds buffers
   // all at the class capacity, so any of them fits. A large request takes the
@@ -361,16 +418,21 @@ void *ORT_API_CALL HipGpuAllocator::AllocImpl(OrtAllocator *this_,
   void *ptr = nullptr;
   hipError_t err = DriverAlloc(&ptr, alloc_size, self->device_only_);
   if (err != hipSuccess) {
-    // The large pool may be sitting on pinned pages this allocation could use,
-    // and failing while holding reclaimable memory would be worse than not
+    // The pools may be sitting on pages this allocation could use, and
+    // failing while holding reclaimable memory would be worse than not
     // pooling at all.
-    std::vector<void *> drained;
+    DriverBuffers drained;
     {
       std::lock_guard<std::mutex> lk(self->pool_mutex_);
       self->DrainLarge(drained);
+      self->DrainFreeLists(drained);
     }
     if (!drained.empty()) {
       ReleaseToDriver(drained, device, self->device_only_);
+      err = DriverAlloc(&ptr, alloc_size, self->device_only_);
+    }
+    while (err != hipSuccess && self->device_only_ &&
+           ReclaimDevice(alloc_size) > 0) {
       err = DriverAlloc(&ptr, alloc_size, self->device_only_);
     }
   }
@@ -397,13 +459,14 @@ void ORT_API_CALL HipGpuAllocator::FreeImpl(OrtAllocator *this_, void *p) {
   }
   auto *self = static_cast<HipGpuAllocator *>(this_);
   // Only ever holds p: this path never evicts.
-  std::vector<void *> to_release;
+  DriverBuffers to_release;
   {
     std::lock_guard<std::mutex> lk(self->pool_mutex_);
     auto it = self->ptr_to_size_.find(p);
     if (it == self->ptr_to_size_.end()) {
-      // Defensive: a pointer we never handed out. Release rather than leak.
-      to_release.push_back(p);
+      // Defensive: a pointer we never handed out, so never charged. Release
+      // rather than leak.
+      to_release.emplace_back(p, 0);
     } else if (const int cls = SizeClassIndex(it->second); cls >= 0) {
       // Pooled small/medium buffer (<= 16 MB): return to its free list for
       // reuse; do NOT release to the driver here. Stays tracked in
@@ -430,7 +493,7 @@ void ORT_API_CALL HipGpuAllocator::FreeImpl(OrtAllocator *this_, void *p) {
 
       if (!keep || self->grown_live_count_ == 0) {
         self->ptr_to_size_.erase(it);
-        to_release.push_back(p);
+        to_release.emplace_back(p, capacity);
       } else {
         auto &bucket = self->large_free_[capacity];
         bucket.free.push_back(p);
@@ -464,6 +527,9 @@ HipGpuAllocator::~HipGpuAllocator() {
     if (err != hipSuccess) {
       LOG(WARNING) << "[MorphiZen HIP] driver free failed (device " << device
                    << "): " << hipGetErrorString(err);
+    }
+    if (device_only_) {
+      UnchargeDevice(kv.second);
     }
   }
   for (auto &fl : free_lists_) {

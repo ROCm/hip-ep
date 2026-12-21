@@ -74,6 +74,11 @@ if(morphizen_ENABLE_HIP_GPU_ALLOCATOR)
   find_package(hip REQUIRED)
   target_link_libraries(ort-bridge PUBLIC hip::host)
   target_compile_definitions(ort-bridge PUBLIC MORPHIZEN_ENABLE_HIP_GPU_ALLOCATOR=1)
+  # The host project's process-wide device ledger. hipdnn-ep defines it after
+  # adding morphizen, so it is looked up at generate time.
+  target_link_libraries(ort-bridge PRIVATE $<TARGET_NAME_IF_EXISTS:hipdnn-ep-tls>)
+  target_compile_definitions(ort-bridge PRIVATE
+    $<$<TARGET_EXISTS:hipdnn-ep-tls>:MORPHIZEN_RESIDENCY_LEDGER=1>)
 endif()
 
 if(TARGET ${morphizen_ONNXRUNTIME_MORPHIZEN_EP_TARGET})
