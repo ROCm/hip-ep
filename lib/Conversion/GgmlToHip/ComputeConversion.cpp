@@ -2025,12 +2025,52 @@ rotationAngles(PatternRewriter &rewriter, ggml::RopeOp op, Value context,
 /// A rotation of [B, S, H, D] rows, B = 1, by per-row cosines and sines
 /// ([1, S, pairs], rotationAngles): hip.rope on the same storage as [B, S,
 /// H*D], its tables indexed by the row.
+/// The head dimensions of `value` [B, S, H, D] in the order `order` names
+/// them (hip.gather along D).
+static Value permuteHeadDimensions(PatternRewriter &rewriter, Location loc,
+                                   Value context, Value value,
+                                   ArrayRef<int32_t> order) {
+  auto orderType = RankedTensorType::get({static_cast<int64_t>(order.size())},
+                                         rewriter.getI32Type());
+  Value indices = hip::ConstantOp::create(
+      rewriter, loc, orderType, DenseElementsAttr::get(orderType, order));
+  Value init = createGgmlEmptyTensor(
+      rewriter, loc, cast<RankedTensorType>(value.getType()), value);
+  if (!init)
+    return {};
+  return hip::GatherOp::create(rewriter, loc, context, value, indices, init,
+                               rewriter.getI64IntegerAttr(3))
+      .getResultTensors()
+      .front();
+}
+
 static FailureOr<Value> rotateRows(PatternRewriter &rewriter, ggml::RopeOp op,
                                    Value context, Value cosine, Value sine,
                                    bool interleaved) {
   const Location loc = op.getLoc();
   auto inputType = cast<RankedTensorType>(op.getInput().getType());
   auto resultType = cast<RankedTensorType>(op.getResult().getType());
+  // A rotation of the head dimensions from n_offs on (a 2-D rotation's
+  // second axis): those first, rotated as hip.rope rotates a head's first
+  // dimensions, then put back.
+  const int64_t offset = op.getNOffs();
+  const int64_t headDimensions = inputType.getDimSize(3);
+  SmallVector<int32_t> order, inverse(headDimensions);
+  if (offset != 0) {
+    for (int64_t d : llvm::seq<int64_t>(offset, offset + op.getDimensions()))
+      order.push_back(static_cast<int32_t>(d));
+    for (int64_t d : llvm::seq<int64_t>(0, headDimensions))
+      if (d < offset || d >= offset + op.getDimensions())
+        order.push_back(static_cast<int32_t>(d));
+    for (auto [place, d] : llvm::enumerate(order))
+      inverse[d] = static_cast<int32_t>(place);
+  }
+  Value input = op.getInput();
+  if (offset != 0) {
+    input = permuteHeadDimensions(rewriter, loc, context, input, order);
+    if (!input)
+      return failure();
+  }
   int64_t hiddenSize = 0;
   if (llvm::MulOverflow(inputType.getDimSize(2), inputType.getDimSize(3),
                         hiddenSize))
@@ -2039,12 +2079,12 @@ static FailureOr<Value> rotateRows(PatternRewriter &rewriter, ggml::RopeOp op,
   // rank-3 form interprets the identical storage as [B, S, H*D], so flatten
   // the two static inner dimensions instead of materializing BNSH before
   // RoPE and transposing it back afterwards.
-  Value tokens = tensor::DimOp::create(rewriter, loc, op.getInput(), 1);
+  Value tokens = tensor::DimOp::create(rewriter, loc, input, 1);
   auto bshType = RankedTensorType::get(
       {inputType.getDimSize(0), inputType.getDimSize(1), hiddenSize},
       inputType.getElementType());
   Value bsh =
-      reshapeTensor(rewriter, loc, op.getInput(), bshType,
+      reshapeTensor(rewriter, loc, input, bshType,
                     {rewriter.getIndexAttr(inputType.getDimSize(0)),
                      OpFoldResult(tokens), rewriter.getIndexAttr(hiddenSize)});
   if (!bsh)
@@ -2064,6 +2104,11 @@ static FailureOr<Value> rotateRows(PatternRewriter &rewriter, ggml::RopeOp op,
        rewriter.getIndexAttr(resultType.getDimSize(3))});
   if (!restored || restored.getType() != resultType)
     return rewriter.notifyMatchFailure(op, "cannot restore GGML RoPE layout");
+  if (offset != 0) {
+    restored = permuteHeadDimensions(rewriter, loc, context, restored, inverse);
+    if (!restored)
+      return failure();
+  }
   return restored;
 }
 
@@ -2191,9 +2236,9 @@ struct RopeToHip final : OpRewritePattern<ggml::RopeOp> {
                               op.getMode() == ggml::RopeMode::Imrope;
     if ((op.getMode() != ggml::RopeMode::Normal &&
          op.getMode() != ggml::RopeMode::Neox && !multiSection) ||
-        op.getNPast() != 0 || op.getLegacyContext() != 0 ||
-        op.getNOffs() != 0 || hasSections != multiSection ||
-        !std::isfinite(extension) ||
+        op.getNPast() != 0 || op.getLegacyContext() != 0 || op.getNOffs() < 0 ||
+        op.getNOffs() % 2 != 0 || (op.getNOffs() != 0 && multiSection) ||
+        hasSections != multiSection || !std::isfinite(extension) ||
         (extension != 0.0f &&
          (!(frequencyScale > 0.0f) || op.getOriginalContext() <= 0))) {
       return rewriter.notifyMatchFailure(
@@ -2241,6 +2286,8 @@ struct RopeToHip final : OpRewritePattern<ggml::RopeOp> {
       return rewriter.notifyMatchFailure(
           op, "requires static head count and head dimension");
     }
+    if (op.getNOffs() + op.getDimensions() > inputType.getDimSize(3))
+      return op.emitOpError("rotates head dimensions past the head");
     if (!positionsType.getElementType().isInteger(32)) {
       return op.emitOpError(
           "HIP lowering requires i32 GGML RoPE position indices");
