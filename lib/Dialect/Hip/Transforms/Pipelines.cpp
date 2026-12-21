@@ -225,6 +225,22 @@ void mlir::hip::buildOnnxToHipPipelineTail(
   // inline and file-backed parameters it reads into memory-backed ones.
   pm.addNestedPass<func::FuncOp>(mlir::hip::createFoldBatchNormPass());
 
+  // Default flow only (the rocMLIR flow rewrites convs in its fusion passes):
+  // eligible fp16 3x3 convs run as the ahead-of-time Winograd kernels. After
+  // the batch-norm fold, which rewrites conv filters, and before
+  // externalization, since the pass takes only a hip.constant filter. A
+  // hip.resize input is its own kernel here, and no later step picks the
+  // configuration, so the pass does. See docs/design/winograd-conv.md.
+  if (options.winograd) {
+    mlir::hip::WinogradConvPassOptions winogradOptions;
+    winogradOptions.gate = options.winogradGate;
+    winogradOptions.resizeInput = true;
+    winogradOptions.assignConfigs = true;
+    winogradOptions.logConfigs = options.winogradLog;
+    pm.addNestedPass<func::FuncOp>(
+        mlir::hip::createWinogradConvPass(winogradOptions));
+  }
+
   // Apply constant storage policy only after HIP shape inference has consumed
   // every inspectable dense carrier payload. This keeps compile-time shape
   // values visible through conversion and reification while still replacing

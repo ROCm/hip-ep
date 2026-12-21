@@ -7,7 +7,8 @@
 // hip_winograd_f23_conv_f16 picks the compiled instance for a configuration
 // and launches it. The instances live in winograd_conv_nw<waves>.hip, one
 // table each; the shape rule (pickWinogradInstance in
-// lib/Compiler/WinogradKernel.cpp) only assigns configurations from them.
+// lib/Dialect/Hip/Transforms/WinogradKernel.cpp) only assigns configurations
+// from them.
 // A slice without Winograd code (HIP_WINOGRAD_NO_INSTANCES) does not compile
 // those units, and the entry returns -2.
 // hip_winograd_f23_conv_f16_last_config reads back the instance that ran.

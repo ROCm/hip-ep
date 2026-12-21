@@ -172,7 +172,8 @@ def _make_pooled_model(n, in_c, out_c, h, w, pre, input_is_output=False, seed=11
 
 # The compiled IR (HIPDNN_EP_IR_DUMP_PATH) shows each conv that runs as a
 # Winograd kernel as one hip.winograd_conv with its configuration attributes
-# (assignWinogradConfigs, lib/Compiler/WinogradKernel.cpp). Without this check
+# (assignWinogradConfigs, lib/Dialect/Hip/Transforms/WinogradKernel.cpp).
+# Without this check
 # a conv the gate rejected would run as an ordinary rocMLIR conv and the
 # guard-byte cases would pass without exercising the guard path. The IR dump
 # is a file the EP writes, unlike its stderr log, which pytest's capture does
@@ -310,7 +311,7 @@ class TestConvWinogradPooledInput:
 
 # No switch forces an instance: the shape picks it, and each case asserts the
 # pick from the compiled IR. The rule (pickWinogradInstance,
-# lib/Compiler/WinogradKernel.cpp) runs 4,1,0 (waves, fold_at_end,
+# lib/Dialect/Hip/Transforms/WinogradKernel.cpp) runs 4,1,0 (waves, fold_at_end,
 # full_transform) below N * C * K = 1.5M and 8,1,0 from there on; the gate
 # keeps C * K under 700000, so the 8-wave shapes have a batch. A residual conv
 # runs 8,1,0 only for C a multiple of 16, else 4,1,0. At run time a shape in
