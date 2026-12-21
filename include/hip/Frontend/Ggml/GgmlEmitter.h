@@ -39,6 +39,9 @@ struct CallerSymbol {
   int64_t maximum = 1;
   std::vector<Place> places;
   std::vector<std::string> product;
+  /// The least of symbol `minOf` and `minCap`; empty: no such symbol.
+  std::string minOf;
+  int64_t minCap = 0;
 };
 
 struct Options {

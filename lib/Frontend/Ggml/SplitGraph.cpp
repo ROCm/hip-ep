@@ -323,6 +323,8 @@ llvm::json::Value toJson(const SymbolSpec &spec) {
         product.push_back(factor);
       o["product"] = std::move(product);
     }
+    if (!s.minOf.empty())
+      o["min"] = llvm::json::Object{{"of", s.minOf}, {"cap", s.minCap}};
     llvm::json::Array places;
     for (const SymbolSpec::Place &p : s.places)
       places.push_back(llvm::json::Object{{"tensor", p.tensor},
@@ -347,6 +349,10 @@ SymbolSpec symbolSpecFromJson(const llvm::json::Value &document) {
     if (const llvm::json::Array *product = o.getArray("product"))
       for (const llvm::json::Value &factor : *product)
         s.product.push_back(factor.getAsString().value_or("").str());
+    if (const llvm::json::Object *least = o.getObject("min")) {
+      s.minOf = stringAt(*least, "of");
+      s.minCap = integerAt(*least, "cap");
+    }
     if (const llvm::json::Array *places = o.getArray("places"))
       for (const llvm::json::Value &place : *places) {
         const llvm::json::Object &p = objectOf(place);
@@ -383,6 +389,11 @@ SplitShapes::SplitShapes(const llvm::json::Value &document) {
         product != nullptr && product->size() == 2)
       products_[i] = {index((*product)[0].getAsString().value_or("")),
                       index((*product)[1].getAsString().value_or(""))};
+  mins_.assign(symbols_.size(), {-1, 0});
+  for (size_t i = 0; i < symbols_.size(); ++i)
+    if (const llvm::json::Object *least = objectOf(symbols[i]).getObject("min"))
+      mins_[i] = {index(least->getString("of").value_or("")),
+                  least->getInteger("cap").value_or(0)};
   for (const llvm::json::Value &tensor : arrayAt(root, "tensors")) {
     Shape shape;
     if (tensor.kind() != llvm::json::Value::Null) {
@@ -493,6 +504,18 @@ bool SplitShapes::bind(const SplitDescription &description,
     if (products_[s].first >= 0 && values[products_[s].first] >= 0 &&
         values[products_[s].second] >= 0)
       values[s] = values[products_[s].first] * values[products_[s].second];
+  // The least of a symbol and a number: what a view says it is must be that.
+  for (size_t s = 0; s < symbols_.size(); ++s) {
+    if (mins_[s].first < 0 || values[mins_[s].first] < 0)
+      continue;
+    const int64_t least = std::min(values[mins_[s].first], mins_[s].second);
+    if (values[s] < 0)
+      values[s] = least;
+    else if (values[s] != least)
+      return refuse(symbols_[s] + " is " + std::to_string(values[s]) +
+                    ", not the least of " + symbols_[mins_[s].first] + " and " +
+                    std::to_string(mins_[s].second));
+  }
   for (size_t s = 0; s < symbols_.size(); ++s)
     if (values[s] >= 0 &&
         (values[s] < bounds_[s].first || values[s] > bounds_[s].second))
