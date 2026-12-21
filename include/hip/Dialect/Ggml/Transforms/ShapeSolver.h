@@ -63,11 +63,25 @@ public:
   Expr declare(StringRef name, int64_t value, Origin origin);
   /// Declares `product` an unknown whose value is that of `a` times `b`'s.
   void declareProduct(StringRef product, StringRef a, StringRef b);
-  /// Says that the unknown `product` (Origin::Product) is `a` times `b`, two
-  /// extents a request makes (an image's columns and rows of patches): while
-  /// both are made of free inputs, `pin` leaves it to them.
-  void declareRequestProduct(StringRef product, const Expr &a, const Expr &b);
+  /// Says that the unknown `name` is made of `parts` alone: a product
+  /// (Origin::Product) of its factors (an image's columns and rows of
+  /// patches), a quotient of its dividend (an image's width in patches). It
+  /// is decided by the request while they all are, and `pin` leaves it to
+  /// them.
+  void declareMadeOf(StringRef name, ArrayRef<Expr> parts);
   bool isDeclared(StringRef name) const { return unknowns.count(name); }
+  /// The declared unknown `name`, named by the solver's own copy of it.
+  Expr symbolOf(StringRef name) const {
+    return shape_expr::symbol(unknowns.find(name)->first());
+  }
+  /// The factors of the declared product `product`.
+  std::optional<std::pair<StringRef, StringRef>>
+  factorsOf(StringRef product) const {
+    auto found = products.find(product);
+    if (found == products.end())
+      return std::nullopt;
+    return found->second;
+  }
   std::optional<int64_t> valueOf(StringRef name) const;
 
   /// `expression` at the sizes the capture saw.
@@ -99,9 +113,14 @@ public:
   /// were declared - each pinned may make an equation linear that decides
   /// the next. Only those captured at zero, if `zeroOnly`; only those still
   /// made of unknowns other than inputs' (not decided by the request), if
-  /// `undecidedOnly` - a request product of free inputs is decided by them.
+  /// `undecidedOnly` - what is made of inputs alone (declareMadeOf) is
+  /// decided by them.
   /// One already a number is left. Whether anything was learnt.
   bool pin(Origin origin, bool zeroOnly, bool undecidedOnly);
+  /// Pins each unknown of `origin` still free (solved in no others, nor a
+  /// declared product its factors make) at its captured size. Whether
+  /// anything was learnt.
+  bool pinFree(Origin origin);
   /// Pins `name` at its captured size. Whether anything was learnt.
   bool fix(StringRef name);
   /// For an equation still not linear whose products of inputs equal a
@@ -130,8 +149,10 @@ private:
 
   /// Whether `name` is a declared product.
   bool isProductName(StringRef name) const;
-  /// Whether `expression` is made of free inputs alone, and not a number.
-  bool isMadeOfFreeInputs(const Expr &expression) const;
+  /// Whether the request decides the unknown `name`: whether it is an
+  /// input's extent, made of such alone (declareMadeOf), or solved in such.
+  /// `seen` holds the unknowns being asked about: one made of itself is not.
+  bool isDecided(StringRef name, SmallVectorImpl<StringRef> &seen) const;
   /// Eliminates an unknown of `difference` = 0. Whether one was.
   bool eliminate(const Expr &difference);
   /// Replaces `name` by `value` everywhere it was solved in.
@@ -150,8 +171,8 @@ private:
   SmallVector<StringRef> order;
   /// Declared products: by product, its factors.
   DenseMap<StringRef, std::pair<StringRef, StringRef>> products;
-  /// The request products: by product, its factors (declareRequestProduct).
-  llvm::StringMap<std::pair<Expr, Expr>> requestProducts;
+  /// What unknowns are made of alone (declareMadeOf).
+  llvm::StringMap<SmallVector<Expr, 2>> madeOf;
   /// Each eliminated unknown in the free ones.
   llvm::StringMap<Expr> solved;
   std::vector<Pending> pending;

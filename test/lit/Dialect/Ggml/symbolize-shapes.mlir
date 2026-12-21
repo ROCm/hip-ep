@@ -21,6 +21,10 @@
 // RUN: hip-mlir-opt %t/copy.mlir --ggml-symbolize-shapes | FileCheck %s --check-prefix=COPY
 // RUN: hip-mlir-opt %t/image-infer.mlir --ggml-symbolize-shapes | FileCheck %s --check-prefix=IMAGE-INFER
 // RUN: hip-mlir-opt %t/image.mlir --ggml-symbolize-shapes | FileCheck %s --check-prefix=IMAGE
+// RUN: hip-mlir-opt %t/grid-infer.mlir --ggml-symbolize-shapes | FileCheck %s --check-prefix=GRID-INFER
+// RUN: hip-mlir-opt %t/grid.mlir --ggml-symbolize-shapes | FileCheck %s --check-prefix=GRID
+// RUN: hip-mlir-opt %t/pooled-infer.mlir --ggml-symbolize-shapes | FileCheck %s --check-prefix=POOLED-INFER
+// RUN: hip-mlir-opt %t/pooled.mlir --ggml-symbolize-shapes | FileCheck %s --check-prefix=POOLED
 
 //--- derive.mlir
 // The capture ran four tokens through a two-wide embedding of eight rows and
@@ -737,5 +741,269 @@ func.func @main_graph(%patches: tensor<1x3x3x8xf32, #patches> {
     ggml.value_id = 6 : i64
   } : (tensor<1x1x9x8xf32, #tokens>) -> tensor<1x3x3x8xf32, #patches>
   return %image : tensor<1x3x3x8xf32, #patches>
+}
+}
+
+//--- grid-infer.mlir
+// Inferring, an image's patches (its width and height in whole patches,
+// quotients of the input's) merged two by two into rows of patch pairs, to
+// which a table of positions fitted to the patches adds a row each - the
+// table's grid upscaled to the patches' and merged alike. The upscaled
+// grid's extents are chosen ones the graph only says to be as many as the
+// patches; that the image is in pairs of patches makes its width and height
+// multiples of four, not the numbers the capture saw.
+
+// GRID-INFER: ggml.inferred = {g0 = "%(0+1*%(0+1*g0)/2)/2", g1 = "%(0+1*%(0+1*g1)/2)/2", g2 = 3 : i64}
+// GRID-INFER: ggml.inferred_scales = {g0 = 4 : i64, g1 = 4 : i64}
+
+#image = #ggml.layout<ne = [16, 12, 3, 1], nb = [4, 64, 768, 2304], offset = 0>
+#kernel = #ggml.layout<ne = [2, 2, 3, 5], nb = [2, 4, 8, 24], offset = 0>
+#patches = #ggml.layout<ne = [12, 8, 6, 1], nb = [4, 48, 384, 2304], offset = 0>
+#pairs = #ggml.layout<ne = [24, 4, 6, 1], nb = [4, 96, 384, 2304], offset = 0>
+#blocks = #ggml.layout<ne = [24, 4, 2, 3], nb = [4, 96, 384, 768], offset = 0>
+#merged = #ggml.layout<ne = [24, 2, 4, 3], nb = [4, 384, 96, 768], offset = 0>
+#tokens = #ggml.layout<ne = [12, 48, 1, 1], nb = [4, 48, 2304, 2304], offset = 0>
+#table = #ggml.layout<ne = [12, 9, 1, 1], nb = [4, 48, 432, 432], offset = 0>
+#grid = #ggml.layout<ne = [12, 3, 3, 1], nb = [4, 48, 144, 432], offset = 0>
+#planes = #ggml.layout<ne = [3, 3, 12, 1], nb = [48, 144, 4, 432], offset = 0>
+#fitted = #ggml.layout<ne = [8, 6, 12, 1], nb = [4, 32, 192, 2304], offset = 0>
+#rows = #ggml.layout<ne = [12, 8, 6, 1], nb = [192, 4, 32, 2304], offset = 0>
+
+module attributes {ggml.infer_symbols, ggml.symbols = [
+    {name = "g0", inputs = [{input = "image", dimension = 0 : i64}]},
+    {name = "g1", inputs = [{input = "image", dimension = 1 : i64}]},
+    {name = "g2", inputs = [{input = "image", dimension = 2 : i64}]}]} {
+func.func @main_graph(%kernel: tensor<5x3x2x2xf16, #kernel> {
+      ggml.source_name = "kernel", ggml.value_id = 0 : i64},
+    %image: tensor<1x3x12x16xf32, #image> {
+      ggml.source_name = "image", ggml.value_id = 1 : i64},
+    %table: tensor<1x1x9x12xf32, #table> {
+      ggml.source_name = "table", ggml.value_id = 2 : i64})
+    -> tensor<1x1x48x12xf32, #tokens> {
+  %patches = "ggml.im2col"(%kernel, %image) {
+    stride0 = 2 : i64, stride1 = 2 : i64, padding0 = 0 : i64,
+    padding1 = 0 : i64, dilation0 = 1 : i64, dilation1 = 1 : i64,
+    two_d = true, ggml.value_id = 3 : i64
+  } : (tensor<5x3x2x2xf16, #kernel>, tensor<1x3x12x16xf32, #image>) -> tensor<1x6x8x12xf32, #patches>
+  %pairs = "ggml.reshape"(%patches) {ggml.value_id = 4 : i64}
+    : (tensor<1x6x8x12xf32, #patches>) -> tensor<1x6x4x24xf32, #pairs>
+  %blocks = "ggml.reshape"(%pairs) {ggml.value_id = 5 : i64}
+    : (tensor<1x6x4x24xf32, #pairs>) -> tensor<3x2x4x24xf32, #blocks>
+  %merged = "ggml.permute"(%blocks) {axes = [0, 2, 1, 3], ggml.value_id = 6 : i64}
+    : (tensor<3x2x4x24xf32, #blocks>) -> tensor<3x4x2x24xf32, #merged>
+  %tokens = "ggml.cont"(%merged) {ggml.value_id = 7 : i64}
+    : (tensor<3x4x2x24xf32, #merged>) -> tensor<1x1x48x12xf32, #tokens>
+  %grid = "ggml.reshape"(%table) {ggml.value_id = 8 : i64}
+    : (tensor<1x1x9x12xf32, #table>) -> tensor<1x3x3x12xf32, #grid>
+  %planes = "ggml.permute"(%grid) {axes = [2, 0, 1, 3], ggml.value_id = 9 : i64}
+    : (tensor<1x3x3x12xf32, #grid>) -> tensor<1x12x3x3xf32, #planes>
+  %fitted = "ggml.upscale"(%planes) {mode = 257 : i64, ggml.value_id = 10 : i64}
+    : (tensor<1x12x3x3xf32, #planes>) -> tensor<1x12x6x8xf32, #fitted>
+  %rows = "ggml.permute"(%fitted) {axes = [1, 2, 0, 3], ggml.value_id = 11 : i64}
+    : (tensor<1x12x6x8xf32, #fitted>) -> tensor<1x6x8x12xf32, #rows>
+  %flat = "ggml.cont"(%rows) {ggml.value_id = 12 : i64}
+    : (tensor<1x6x8x12xf32, #rows>) -> tensor<1x1x48x12xf32, #tokens>
+  %fpairs = "ggml.cont"(%flat) {ggml.value_id = 13 : i64}
+    : (tensor<1x1x48x12xf32, #tokens>) -> tensor<1x6x4x24xf32, #pairs>
+  %fblocks = "ggml.reshape"(%fpairs) {ggml.value_id = 14 : i64}
+    : (tensor<1x6x4x24xf32, #pairs>) -> tensor<3x2x4x24xf32, #blocks>
+  %fmerged = "ggml.permute"(%fblocks) {axes = [0, 2, 1, 3], ggml.value_id = 15 : i64}
+    : (tensor<3x2x4x24xf32, #blocks>) -> tensor<3x4x2x24xf32, #merged>
+  %placed = "ggml.cont"(%fmerged) {ggml.value_id = 16 : i64}
+    : (tensor<3x4x2x24xf32, #merged>) -> tensor<1x1x48x12xf32, #tokens>
+  %sum = "ggml.add"(%tokens, %placed) {ggml.value_id = 17 : i64}
+    : (tensor<1x1x48x12xf32, #tokens>, tensor<1x1x48x12xf32, #tokens>) -> tensor<1x1x48x12xf32, #tokens>
+  return %sum : tensor<1x1x48x12xf32, #tokens>
+}
+}
+
+//--- grid.mlir
+// The same graph compiled with the image's width and height in fours as
+// symbols: the fitted grid is the patches' columns and rows, and the tokens
+// four times their product.
+
+// GRID-DAG: #[[TOKENS:layout[0-9]*]] = #ggml.layout<ne = [12, 4*s0_s1, 1, 1]
+// GRID-DAG: #[[FITTED:layout[0-9]*]] = #ggml.layout<ne = [2*s0, 2*s1, 12, 1]
+// GRID: ggml.upscale {{.*}} -> tensor<1x12x?x?xf32, #[[FITTED]]>
+// GRID: ggml.add {{.*}} -> tensor<1x1x?x12xf32, #[[TOKENS]]>
+
+#image = #ggml.layout<ne = [16, 12, 3, 1], nb = [4, 64, 768, 2304], offset = 0>
+#kernel = #ggml.layout<ne = [2, 2, 3, 5], nb = [2, 4, 8, 24], offset = 0>
+#patches = #ggml.layout<ne = [12, 8, 6, 1], nb = [4, 48, 384, 2304], offset = 0>
+#pairs = #ggml.layout<ne = [24, 4, 6, 1], nb = [4, 96, 384, 2304], offset = 0>
+#blocks = #ggml.layout<ne = [24, 4, 2, 3], nb = [4, 96, 384, 768], offset = 0>
+#merged = #ggml.layout<ne = [24, 2, 4, 3], nb = [4, 384, 96, 768], offset = 0>
+#tokens = #ggml.layout<ne = [12, 48, 1, 1], nb = [4, 48, 2304, 2304], offset = 0>
+#table = #ggml.layout<ne = [12, 9, 1, 1], nb = [4, 48, 432, 432], offset = 0>
+#grid = #ggml.layout<ne = [12, 3, 3, 1], nb = [4, 48, 144, 432], offset = 0>
+#planes = #ggml.layout<ne = [3, 3, 12, 1], nb = [48, 144, 4, 432], offset = 0>
+#fitted = #ggml.layout<ne = [8, 6, 12, 1], nb = [4, 32, 192, 2304], offset = 0>
+#rows = #ggml.layout<ne = [12, 8, 6, 1], nb = [192, 4, 32, 2304], offset = 0>
+
+module attributes {ggml.symbols = [
+    {name = "s0", inputs = [{input = "image", dimension = 0 : i64, scale = 4 : i64}]},
+    {name = "s1", inputs = [{input = "image", dimension = 1 : i64, scale = 4 : i64}]},
+    {name = "s0_s1", product = ["s0", "s1"]}]} {
+func.func @main_graph(%kernel: tensor<5x3x2x2xf16, #kernel> {
+      ggml.source_name = "kernel", ggml.value_id = 0 : i64},
+    %image: tensor<1x3x12x16xf32, #image> {
+      ggml.source_name = "image", ggml.value_id = 1 : i64},
+    %table: tensor<1x1x9x12xf32, #table> {
+      ggml.source_name = "table", ggml.value_id = 2 : i64})
+    -> tensor<1x1x48x12xf32, #tokens> {
+  %patches = "ggml.im2col"(%kernel, %image) {
+    stride0 = 2 : i64, stride1 = 2 : i64, padding0 = 0 : i64,
+    padding1 = 0 : i64, dilation0 = 1 : i64, dilation1 = 1 : i64,
+    two_d = true, ggml.value_id = 3 : i64
+  } : (tensor<5x3x2x2xf16, #kernel>, tensor<1x3x12x16xf32, #image>) -> tensor<1x6x8x12xf32, #patches>
+  %pairs = "ggml.reshape"(%patches) {ggml.value_id = 4 : i64}
+    : (tensor<1x6x8x12xf32, #patches>) -> tensor<1x6x4x24xf32, #pairs>
+  %blocks = "ggml.reshape"(%pairs) {ggml.value_id = 5 : i64}
+    : (tensor<1x6x4x24xf32, #pairs>) -> tensor<3x2x4x24xf32, #blocks>
+  %merged = "ggml.permute"(%blocks) {axes = [0, 2, 1, 3], ggml.value_id = 6 : i64}
+    : (tensor<3x2x4x24xf32, #blocks>) -> tensor<3x4x2x24xf32, #merged>
+  %tokens = "ggml.cont"(%merged) {ggml.value_id = 7 : i64}
+    : (tensor<3x4x2x24xf32, #merged>) -> tensor<1x1x48x12xf32, #tokens>
+  %grid = "ggml.reshape"(%table) {ggml.value_id = 8 : i64}
+    : (tensor<1x1x9x12xf32, #table>) -> tensor<1x3x3x12xf32, #grid>
+  %planes = "ggml.permute"(%grid) {axes = [2, 0, 1, 3], ggml.value_id = 9 : i64}
+    : (tensor<1x3x3x12xf32, #grid>) -> tensor<1x12x3x3xf32, #planes>
+  %fitted = "ggml.upscale"(%planes) {mode = 257 : i64, ggml.value_id = 10 : i64}
+    : (tensor<1x12x3x3xf32, #planes>) -> tensor<1x12x6x8xf32, #fitted>
+  %rows = "ggml.permute"(%fitted) {axes = [1, 2, 0, 3], ggml.value_id = 11 : i64}
+    : (tensor<1x12x6x8xf32, #fitted>) -> tensor<1x6x8x12xf32, #rows>
+  %flat = "ggml.cont"(%rows) {ggml.value_id = 12 : i64}
+    : (tensor<1x6x8x12xf32, #rows>) -> tensor<1x1x48x12xf32, #tokens>
+  %fpairs = "ggml.cont"(%flat) {ggml.value_id = 13 : i64}
+    : (tensor<1x1x48x12xf32, #tokens>) -> tensor<1x6x4x24xf32, #pairs>
+  %fblocks = "ggml.reshape"(%fpairs) {ggml.value_id = 14 : i64}
+    : (tensor<1x6x4x24xf32, #pairs>) -> tensor<3x2x4x24xf32, #blocks>
+  %fmerged = "ggml.permute"(%fblocks) {axes = [0, 2, 1, 3], ggml.value_id = 15 : i64}
+    : (tensor<3x2x4x24xf32, #blocks>) -> tensor<3x4x2x24xf32, #merged>
+  %placed = "ggml.cont"(%fmerged) {ggml.value_id = 16 : i64}
+    : (tensor<3x4x2x24xf32, #merged>) -> tensor<1x1x48x12xf32, #tokens>
+  %sum = "ggml.add"(%tokens, %placed) {ggml.value_id = 17 : i64}
+    : (tensor<1x1x48x12xf32, #tokens>, tensor<1x1x48x12xf32, #tokens>) -> tensor<1x1x48x12xf32, #tokens>
+  return %sum : tensor<1x1x48x12xf32, #tokens>
+}
+}
+
+//--- pooled-infer.mlir
+// Inferring, an image's patches as its tokens, to which a position each adds
+// a row of a table, read back as the image's columns and rows and pooled in
+// threes: the image is a multiple of six wide and high, and the positions'
+// count - which the graph only reads as the tokens, split back as they were
+// made - nine times the product of the image's sizes in sixes.
+
+// POOLED-INFER: ggml.inferred = {g0 = "%(0+1*%(0+1*g0)/2)/3", g1 = "%(0+1*%(0+1*g1)/2)/3", g2 = 2 : i64, g3 = "g3"}
+// POOLED-INFER: ggml.inferred_product_scales = {g3 = 9 : i64}
+// POOLED-INFER: ggml.inferred_products = {g3 = ["%(0+1*%(0+1*g0)/2)/3", "%(0+1*%(0+1*g1)/2)/3"]}
+// POOLED-INFER: ggml.inferred_scales = {g0 = 6 : i64, g1 = 6 : i64}
+
+#image = #ggml.layout<ne = [30, 24, 2, 1], nb = [4, 120, 2880, 5760], offset = 0>
+#kernel = #ggml.layout<ne = [2, 2, 2, 4], nb = [2, 4, 8, 16], offset = 0>
+#patches = #ggml.layout<ne = [8, 15, 12, 1], nb = [4, 32, 480, 5760], offset = 0>
+#tokens = #ggml.layout<ne = [8, 180, 1, 1], nb = [4, 32, 5760, 5760], offset = 0>
+#table = #ggml.layout<ne = [8, 400, 1, 1], nb = [4, 32, 12800, 12800], offset = 0>
+#positions = #ggml.layout<ne = [180, 1, 1, 1], nb = [4, 720, 720, 720], offset = 0>
+#columns = #ggml.layout<ne = [180, 8, 1, 1], nb = [32, 4, 5760, 5760], offset = 0>
+#grid = #ggml.layout<ne = [15, 12, 8, 1], nb = [4, 60, 720, 5760], offset = 0>
+#pooled = #ggml.layout<ne = [5, 4, 8, 1], nb = [4, 20, 80, 640], offset = 0>
+#merged = #ggml.layout<ne = [20, 8, 1, 1], nb = [4, 80, 640, 640], offset = 0>
+
+module attributes {ggml.infer_symbols, ggml.symbols = [
+    {name = "g0", inputs = [{input = "image", dimension = 0 : i64}]},
+    {name = "g1", inputs = [{input = "image", dimension = 1 : i64}]},
+    {name = "g2", inputs = [{input = "image", dimension = 2 : i64}]},
+    {name = "g3", inputs = [{input = "positions", dimension = 0 : i64}]}]} {
+func.func @main_graph(%kernel: tensor<4x2x2x2xf16, #kernel> {
+      ggml.source_name = "kernel", ggml.value_id = 0 : i64},
+    %image: tensor<1x2x24x30xf32, #image> {
+      ggml.source_name = "image", ggml.value_id = 1 : i64},
+    %table: tensor<1x1x400x8xf32, #table> {
+      ggml.source_name = "table", ggml.value_id = 2 : i64},
+    %positions: tensor<1x1x1x180xi32, #positions> {
+      ggml.source_name = "positions", ggml.value_id = 3 : i64})
+    -> tensor<1x1x8x20xf32, #merged> {
+  %patches = "ggml.im2col"(%kernel, %image) {
+    stride0 = 2 : i64, stride1 = 2 : i64, padding0 = 0 : i64,
+    padding1 = 0 : i64, dilation0 = 1 : i64, dilation1 = 1 : i64,
+    two_d = true, ggml.value_id = 4 : i64
+  } : (tensor<4x2x2x2xf16, #kernel>, tensor<1x2x24x30xf32, #image>) -> tensor<1x12x15x8xf32, #patches>
+  %tokens = "ggml.reshape"(%patches) {ggml.value_id = 5 : i64}
+    : (tensor<1x12x15x8xf32, #patches>) -> tensor<1x1x180x8xf32, #tokens>
+  %placed = "ggml.get_rows"(%table, %positions) {ggml.value_id = 6 : i64}
+    : (tensor<1x1x400x8xf32, #table>, tensor<1x1x1x180xi32, #positions>) -> tensor<1x1x180x8xf32, #tokens>
+  %sum = "ggml.add"(%tokens, %placed) {ggml.value_id = 7 : i64}
+    : (tensor<1x1x180x8xf32, #tokens>, tensor<1x1x180x8xf32, #tokens>) -> tensor<1x1x180x8xf32, #tokens>
+  %columns = "ggml.permute"(%sum) {axes = [1, 0, 2, 3], ggml.value_id = 8 : i64}
+    : (tensor<1x1x180x8xf32, #tokens>) -> tensor<1x1x8x180xf32, #columns>
+  %grid = "ggml.cont"(%columns) {ggml.value_id = 9 : i64}
+    : (tensor<1x1x8x180xf32, #columns>) -> tensor<1x8x12x15xf32, #grid>
+  %pooled = "ggml.pool_2d"(%grid) {pool_kind = #ggml.pool_kind<average>,
+    kernel0 = 3 : i64, kernel1 = 3 : i64, stride0 = 3 : i64, stride1 = 3 : i64,
+    padding0 = 0 : i64, padding1 = 0 : i64, ggml.value_id = 10 : i64}
+    : (tensor<1x8x12x15xf32, #grid>) -> tensor<1x8x4x5xf32, #pooled>
+  %merged = "ggml.reshape"(%pooled) {ggml.value_id = 11 : i64}
+    : (tensor<1x8x4x5xf32, #pooled>) -> tensor<1x1x8x20xf32, #merged>
+  return %merged : tensor<1x1x8x20xf32, #merged>
+}
+}
+
+//--- pooled.mlir
+// The same graph compiled with the image's sizes in sixes as symbols and the
+// positions nine times their product.
+
+// POOLED-DAG: #[[WINDOWS:layout[0-9]*]] = #ggml.layout<ne = [3*s0, 3*s1, 8, 1]
+// POOLED-DAG: #[[AVERAGES:layout[0-9]*]] = #ggml.layout<ne = [1*s0, 1*s1, 8, 1]
+// POOLED: ggml.pool_2d {{.*}} : (tensor<1x8x?x?xf32, #[[WINDOWS]]>) -> tensor<1x8x?x?xf32, #[[AVERAGES]]>
+
+#image = #ggml.layout<ne = [30, 24, 2, 1], nb = [4, 120, 2880, 5760], offset = 0>
+#kernel = #ggml.layout<ne = [2, 2, 2, 4], nb = [2, 4, 8, 16], offset = 0>
+#patches = #ggml.layout<ne = [8, 15, 12, 1], nb = [4, 32, 480, 5760], offset = 0>
+#tokens = #ggml.layout<ne = [8, 180, 1, 1], nb = [4, 32, 5760, 5760], offset = 0>
+#table = #ggml.layout<ne = [8, 400, 1, 1], nb = [4, 32, 12800, 12800], offset = 0>
+#positions = #ggml.layout<ne = [180, 1, 1, 1], nb = [4, 720, 720, 720], offset = 0>
+#columns = #ggml.layout<ne = [180, 8, 1, 1], nb = [32, 4, 5760, 5760], offset = 0>
+#grid = #ggml.layout<ne = [15, 12, 8, 1], nb = [4, 60, 720, 5760], offset = 0>
+#pooled = #ggml.layout<ne = [5, 4, 8, 1], nb = [4, 20, 80, 640], offset = 0>
+#merged = #ggml.layout<ne = [20, 8, 1, 1], nb = [4, 80, 640, 640], offset = 0>
+
+module attributes {ggml.symbols = [
+    {name = "s0", inputs = [{input = "image", dimension = 0 : i64, scale = 6 : i64}]},
+    {name = "s1", inputs = [{input = "image", dimension = 1 : i64, scale = 6 : i64}]},
+    {name = "s0_s1", product = ["s0", "s1"],
+     inputs = [{input = "positions", dimension = 0 : i64, scale = 9 : i64}]}]} {
+func.func @main_graph(%kernel: tensor<4x2x2x2xf16, #kernel> {
+      ggml.source_name = "kernel", ggml.value_id = 0 : i64},
+    %image: tensor<1x2x24x30xf32, #image> {
+      ggml.source_name = "image", ggml.value_id = 1 : i64},
+    %table: tensor<1x1x400x8xf32, #table> {
+      ggml.source_name = "table", ggml.value_id = 2 : i64},
+    %positions: tensor<1x1x1x180xi32, #positions> {
+      ggml.source_name = "positions", ggml.value_id = 3 : i64})
+    -> tensor<1x1x8x20xf32, #merged> {
+  %patches = "ggml.im2col"(%kernel, %image) {
+    stride0 = 2 : i64, stride1 = 2 : i64, padding0 = 0 : i64,
+    padding1 = 0 : i64, dilation0 = 1 : i64, dilation1 = 1 : i64,
+    two_d = true, ggml.value_id = 4 : i64
+  } : (tensor<4x2x2x2xf16, #kernel>, tensor<1x2x24x30xf32, #image>) -> tensor<1x12x15x8xf32, #patches>
+  %tokens = "ggml.reshape"(%patches) {ggml.value_id = 5 : i64}
+    : (tensor<1x12x15x8xf32, #patches>) -> tensor<1x1x180x8xf32, #tokens>
+  %placed = "ggml.get_rows"(%table, %positions) {ggml.value_id = 6 : i64}
+    : (tensor<1x1x400x8xf32, #table>, tensor<1x1x1x180xi32, #positions>) -> tensor<1x1x180x8xf32, #tokens>
+  %sum = "ggml.add"(%tokens, %placed) {ggml.value_id = 7 : i64}
+    : (tensor<1x1x180x8xf32, #tokens>, tensor<1x1x180x8xf32, #tokens>) -> tensor<1x1x180x8xf32, #tokens>
+  %columns = "ggml.permute"(%sum) {axes = [1, 0, 2, 3], ggml.value_id = 8 : i64}
+    : (tensor<1x1x180x8xf32, #tokens>) -> tensor<1x1x8x180xf32, #columns>
+  %grid = "ggml.cont"(%columns) {ggml.value_id = 9 : i64}
+    : (tensor<1x1x8x180xf32, #columns>) -> tensor<1x8x12x15xf32, #grid>
+  %pooled = "ggml.pool_2d"(%grid) {pool_kind = #ggml.pool_kind<average>,
+    kernel0 = 3 : i64, kernel1 = 3 : i64, stride0 = 3 : i64, stride1 = 3 : i64,
+    padding0 = 0 : i64, padding1 = 0 : i64, ggml.value_id = 10 : i64}
+    : (tensor<1x8x12x15xf32, #grid>) -> tensor<1x8x4x5xf32, #pooled>
+  %merged = "ggml.reshape"(%pooled) {ggml.value_id = 11 : i64}
+    : (tensor<1x8x4x5xf32, #pooled>) -> tensor<1x1x8x20xf32, #merged>
+  return %merged : tensor<1x1x8x20xf32, #merged>
 }
 }

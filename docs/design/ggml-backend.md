@@ -76,14 +76,20 @@ the I-quants IQ1_S to IQ4_XS, and Q4_0, Q4_1, Q5_0, Q5_1, Q8_0, IQ4_NL and
 MXFP4) or dense F32/F16 (experts: block formats only), F16 KV caches, and the
 operations `lib/HipepBackend/Ops.cpp` lists - `ADD`, `MUL`, `RMS_NORM`,
 `MUL_MAT` (by packed, F32, F16 or BF16 weights; a packed weight of a matrix
-per head, a latent attention's, decoded each run for a dense batched product), `ROPE` (normal, NEOX
-and multi-section, with YaRN), `GLU` (SwiGLU, SWIGLU_OAI, GEGLU and GEGLU_ERF,
+per head, a latent attention's, decoded each run for a dense batched product;
+F16 or BF16 activations widened first; many rows by an F16 weight as
+hipBLASLt's F16 product), `ROPE` (normal, NEOX, multi-section and vision,
+with YaRN; of a head's dimensions from an offset on), `GLU` (SwiGLU, SWIGLU_OAI, GEGLU and GEGLU_ERF,
 of two operands or the halves of one), `GET_ROWS` (F32 or I32, F16 by one vector
 of indices, or the rows of one packed table, decoded), `SET_ROWS` (F32 rows into
-an F16 cache, or an F32 state), `FLASH_ATTN_EXT` (masked, with or without
+an F16 cache, or an F32 state; also into each table of a batch),
+`FLASH_ATTN_EXT` (masked, with or without
 attention sinks, the key and value widths of llama.cpp's tile kernel,
 `hip/token_major_gqa_abi.h`: alike from 40 to 512, or a latent attention's keys
-whose first columns are its values, with any number of query heads a key head),
+whose first columns are its values, with any number of query heads a key head;
+unmasked - an image's attention over all its patches, its keys and values f16
+copies or not - as the execution provider's token-major flash prefill,
+`hip.multi_head_attention`),
 the views (`VIEW`, `RESHAPE`, `PERMUTE`, `TRANSPOSE`), a router's `SOFT_MAX`,
 `ARGSORT`, `TOP_K` (more than 32 a row of F32 by a radix selection, others by
 sorting each row whole; as many as the row, each row's indices), `SUM_ROWS`,
@@ -95,7 +101,11 @@ head), `SSM_SCAN` (one decay a head, states of up to 256), `UNARY` (SiLU,
 sigmoid, softplus, exp, neg, tanh, abs, sign, ReLU, GELU, floor, ceil), `CONT`,
 `CPY`, `FILL` (F32 or F16), `CONCAT` and `ARANGE`, their states updated in
 place; and `SQR`, `SQRT`, `LOG` and `POOL_1D` (windows that tile a row:
-attention temperature tuning, a squared ReLU); and hyper-connections'
+attention temperature tuning, a squared ReLU); and vision encoders' `NORM`
+(with the scale and bias that follow it, `hip.layer_norm`), `IM2COL` (2-D, of
+patches that tile the image: a transpose of its blocks), `UPSCALE` (bilinear,
+corners aligned or not: `hip.resize`) and `POOL_2D` (`hip.pool`); and
+hyper-connections'
 `DSV4_HC_PRE` and `DSV4_HC_POST` (the streams mixed into a block's input and its
 output back into them, as `hip.hyper_connection_pre_mix` and
 `hip.hyper_connection_post_mix`; a mixed value a packed projection reads written
@@ -272,7 +282,28 @@ splits it back gets its factors (the inner first, also where a square image
 captured both alike), and a class of guesses it is (the positions' count) is
 inferred their product (`ggml.inferred_products`) and carried by the factors'
 declared product symbol, so that an encoder's images of any size are one
-dynamic-shape code. Each
+dynamic-shape code. A rule's division a number does not make exactly (an
+image's width in patches, its columns of patch pairs) is a quotient, an
+unknown of its own that the divisor times is the dividend. What is made of
+the request's sizes alone - a quotient of them, a product of such - is decided
+by the request and not fixed at the capture's number; a product of two scaled
+unknowns is the numbers times the unknowns' declared product, which the solver
+multiplies wherever the two meet, and checks against what it was solved as once
+a factor is; an input's extent may be solved as such a product (the
+positions' count as nine times the image's patch columns times rows in threes),
+and is then of a product class (`ggml.inferred_products`) at that multiple
+(`ggml.inferred_product_scales`). A reshape that splits a merged product it
+reads (a fitted grid's patches as rows of patch pairs) splits its factors, and
+one that splits a request's size (the positions' count) exactly as a merged
+product of as many was made - the two factors captured unlike, which a square
+image's are not - takes it for that product; a merged product the graph
+equates with a declared product symbol times a number takes the declared
+factors, each times the part of the number the capture saw; an `UPSCALE`'s
+channels and batch the capture kept are its input's. Which of the graph's own
+unknowns of one a unit extent is never matters. With the module's
+symbols, a product of internal unknowns none of them makes (three of an
+image's sizes) is fixed at what the capture saw, and an extent or stride
+written back must be stated in the symbols. Each
 class of guesses left is a symbol, read where it enters and bounded where the
 views stay inside their sources (a cache's window no wider than the cache; code
 of as many rows as the furthest row read needs, a row of the step's padded
