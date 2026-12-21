@@ -30,8 +30,39 @@ from onnx import helper, numpy_helper
 
 from framework.comparator import compare_outputs
 from framework.onnx_utils import make_model_from_nodes, np_to_onnx_type
+from framework.rocmlir import RocMlirFusion, rocmlir_path_active
 
 _RNG = np.random.default_rng(7)
+
+
+class _RocMlirSession:
+    """The sample outputs of a run on the rocMLIR path and its kernel records."""
+
+    def __init__(self, model_runner, fusion):
+        self._runner = model_runner
+        self._fusion = fusion
+        self.records = []
+
+    def run_sample(self, model, feeds):
+        self._fusion.start()
+        result = self._runner.run_sample(model, feeds)
+        self.records = [
+            kernel
+            for compiled in self._fusion.compiles()
+            for kernel in compiled.kernels
+        ]
+        return result
+
+
+@pytest.fixture
+def rocmlir_session(model_runner, monkeypatch, request, tmp_path):
+    """A session with the rocMLIR path on; skipped when the EP cannot run it."""
+    monkeypatch.setenv("HIPDNN_EP_ROCMLIR", "1")
+    if not rocmlir_path_active(
+        request.config.getoption("--ep-dll"), request.config.getoption("--ep-option")
+    ):
+        pytest.skip("the EP was built without ENABLE_ROCMLIRTRITON or has rocmlir off")
+    return _RocMlirSession(model_runner, RocMlirFusion(True, monkeypatch, tmp_path))
 
 
 def _conv_model(dtype, x_shape, w_shape, stride, bias, relu=False):
@@ -71,8 +102,7 @@ def _conv_model(dtype, x_shape, w_shape, stride, bias, relu=False):
 def _kernel_ops(session):
     ops = set()
     for r in session.records:
-        if r.get("kind") == "kernel":
-            ops.update(r.get("ops", {}))
+        ops.update(r.get("ops", {}))
     return ops
 
 
