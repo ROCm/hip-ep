@@ -116,6 +116,12 @@ const std::set<std::string> &supportedOps() {
         "ADD",
         "MUL",
         "RMS_NORM",
+        // A vision encoder's: its layer norms, its patches, its position
+        // embeddings fitted to the image, its pooling.
+        "NORM",
+        "IM2COL",
+        "UPSCALE",
+        "POOL_2D",
         "MUL_MAT",
         "ROPE",
         "GLU",
@@ -262,7 +268,7 @@ bool supports(const hipep_backend_split_desc &desc,
   // F32 only, as the lowerings take them (FILL F16 too: an attention mask).
   const std::string nodeType = hip::ggml::typeName(node.type).value_or("");
   if ((op == "UNARY" || op == "SQR" || op == "SQRT" || op == "LOG" ||
-       op == "POOL_1D") &&
+       op == "POOL_1D" || op == "NORM" || op == "POOL_2D" || op == "UPSCALE") &&
       nodeType != "f32")
     return false;
   if (op == "FILL" && nodeType != "f32" && nodeType != "f16")
@@ -281,6 +287,31 @@ bool supports(const hipep_backend_split_desc &desc,
     const int32_t kernel = node.op_params[1];
     if (kernel <= 0 || node.op_params[2] != kernel || node.op_params[3] != 0 ||
         tensorAt(desc, static_cast<size_t>(node.src[0])).ne[0] % kernel != 0)
+      return false;
+  }
+  // A bilinear interpolation of dimensions zero and one (corners aligned or
+  // not), the others carried: hip.resize.
+  if (op == "UPSCALE" && node.src[0] >= 0) {
+    const hipep_backend_tensor_desc &input =
+        tensorAt(desc, static_cast<size_t>(node.src[0]));
+    constexpr int32_t kBilinear = 1, kAlignCorners = 1 << 8;
+    if ((node.op_params[0] & ~kAlignCorners) != kBilinear ||
+        input.ne[2] != node.ne[2] || input.ne[3] != node.ne[3])
+      return false;
+  }
+  // A 2-D im2col of windows that tile the image (a vision encoder's
+  // patches: stride the kernel, no padding or dilation), into F32 or F16.
+  if (op == "IM2COL" && node.src[0] >= 0 && node.src[1] >= 0) {
+    const hipep_backend_tensor_desc &kernel =
+        tensorAt(desc, static_cast<size_t>(node.src[0]));
+    const hipep_backend_tensor_desc &image =
+        tensorAt(desc, static_cast<size_t>(node.src[1]));
+    const std::string from = hip::ggml::typeName(image.type).value_or("");
+    if (node.op_params[6] != 1 || node.op_params[0] != kernel.ne[0] ||
+        node.op_params[1] != kernel.ne[1] || node.op_params[2] != 0 ||
+        node.op_params[3] != 0 || node.op_params[4] != 1 ||
+        node.op_params[5] != 1 || (from != "f32" && from != "f16") ||
+        (nodeType != "f32" && nodeType != "f16"))
       return false;
   }
   // F32 and F16 copies between them, and F32 to I32 and back (ggml_cast).
