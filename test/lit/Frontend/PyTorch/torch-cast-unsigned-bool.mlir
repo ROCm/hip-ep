@@ -19,4 +19,3 @@ module {
     return %r : !torch.vtensor<[2,3],i1>
   }
 }
-
