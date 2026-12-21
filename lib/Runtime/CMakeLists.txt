@@ -671,10 +671,6 @@ add_custom_target(RuntimeBitcode DEPENDS HipRuntime)
 # calls exported shim functions, while this native library dynamically resolves
 # ROCTx only when requested. Keeping both shims in one archive means the
 # existing JIT host and native-model link paths need no additional library.
-#
-# The residency budget ledger is native for the same reason as the stream slot:
-# runtime.bc is instantiated once per JIT, so a per-process budget cannot live
-# inside it. See residency_budget.h.
 add_library(hipdnn-ep-tls STATIC tls_stream.cpp roctx_shim.cpp
     residency_budget.cpp)
 set_target_properties(hipdnn-ep-tls PROPERTIES POSITION_INDEPENDENT_CODE ON)

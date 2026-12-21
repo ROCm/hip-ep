@@ -437,7 +437,8 @@ void destroyCache(RuntimeState *state) {
 bool allocPool(Cache *c, Pool &pool, int64_t slots) {
   const size_t bytes = bytesForSlots(slots, c->seg_bytes);
   void *base = nullptr;
-  if (chargedMalloc(&base, bytes) != hipSuccess) {
+  if (static_cast<int64_t>(bytes) > budgetHeadroom() ||
+      chargedMalloc(&base, bytes) != hipSuccess) {
     return false;
   }
   pool.slots = slots;
@@ -741,7 +742,14 @@ Cache *createCache(RuntimeState *state, const int64_t constants[kSegments],
       probed_budget = true;
     }
   }
-  budget = std::min(budget, budgetHeadroom());
+  // Leave kReserveBytes of the process budget for later transients unless that
+  // would leave too little for even one minimal pool; reclaim covers the rest.
+  const int64_t headroom = budgetHeadroom();
+  const int64_t min_pool =
+      static_cast<int64_t>(bytesForSlots(num_experts, c->seg_bytes));
+  budget = std::min(budget, headroom - kReserveBytes >= min_pool
+                                ? headroom - kReserveBytes
+                                : headroom);
   // A probed budget can exceed what an iGPU carve-out backs, so it only sizes
   // a slot cache and never selects resident tables.
   c->resident = !probed_budget && budget > 0 &&

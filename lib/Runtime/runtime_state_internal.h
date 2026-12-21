@@ -448,8 +448,8 @@ struct RuntimeState {
 // semantics, including the device synchronization on free; alloc returns
 // hipErrorOutOfMemory without allocating when the budget refuses the charge.
 // Before failing, alloc reclaims QMoE expert slots and retries.
-// The QMoE expert slot pools and resident tables live for the whole session
-// and are hipMalloc'd directly, not through these.
+// The QMoE expert slot pools and resident tables are hipMalloc'd directly and
+// charge the budget themselves; reclaim may free and rebuild the slot pools.
 hipError_t hipdnn_ep_state_device_alloc(RuntimeState *state, void **ptr,
                                         size_t size);
 hipError_t hipdnn_ep_state_device_free(RuntimeState *state, void *ptr);

@@ -202,9 +202,12 @@ Runtime-read provider options include `gqa_autotune_mode`,
 `matmul_autotune_mode`, `transient_arena_mb` (session transient arena size
 in MiB, `0` disables it; overrides `HIPDNN_EP_TRANSIENT_ARENA_MB`; see
 [pool-allocs-memory-planning.md](pool-allocs-memory-planning.md#session-transient-arena)),
-and `qmoe_expert_gpu_budget_mb` / `qmoe_expert_ddr_budget_mb` (QMoE expert
+`qmoe_expert_gpu_budget_mb` / `qmoe_expert_ddr_budget_mb` (QMoE expert
 offload device memory and pinned host memory budgets in MiB; see
-[compilation-options.md](compilation-options.md)).
+[compilation-options.md](compilation-options.md)), and `residency_budget_mb`
+(process-wide device memory limit in MiB, `0` or unset only accounts;
+overrides `HIPDNN_EP_RESIDENCY_BUDGET_MB`; the first session's value holds for
+the process).
 
 `hipdnn_ep_runtime_begin_compute` is called by the EP at the top of every
 `Compute()` (before input marshaling) to invalidate per-`Compute()` runtime

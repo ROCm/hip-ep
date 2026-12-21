@@ -28,8 +28,7 @@ Ledger &ledger() {
 
 } // namespace
 
-extern "C" void hipdnn_ep_residency_budget_init(size_t budget_bytes,
-                                                int is_default) {
+extern "C" void hipdnn_ep_residency_budget_init(size_t budget_bytes) {
   Ledger &l = ledger();
   std::lock_guard<std::mutex> lock(l.mutex);
   if (!l.initialized) {
@@ -37,7 +36,7 @@ extern "C" void hipdnn_ep_residency_budget_init(size_t budget_bytes,
     l.budget = budget_bytes;
     return;
   }
-  if (is_default || l.budget == budget_bytes) {
+  if (l.budget == budget_bytes) {
     return;
   }
   fprintf(stderr,

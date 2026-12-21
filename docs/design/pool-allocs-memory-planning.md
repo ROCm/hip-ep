@@ -301,9 +301,12 @@ Allocations that live for the whole session and whose size comes from a
 memory budget rather than from the graph are allocated with `hipMalloc` /
 `hipFree` directly. Today these are the QMoE expert slot pools and resident
 expert tables (`real/qmoe_expert_cache.cpp`), sized from free device memory or
-`qmoe_expert_gpu_budget_mb`. They are not transients: they take as much of
-the budget as the expert tables need and stay allocated until
-`hipdnn_ep_state_cleanup`, so they do not go through the transient arena.
+`qmoe_expert_gpu_budget_mb` and charged to the process device budget. They are
+not transients, so they do not go through the transient arena. Resident tables
+stay allocated until `hipdnn_ep_state_cleanup`. Slot pools can shrink: when a
+transient charge or allocation fails, `hipdnn_ep_state_device_alloc` has the
+cache free the largest slot pool that the running QMoE does not use, retries,
+and the pool is rebuilt smaller the next time one of its QMoEs runs.
 
 The arena is released in `hipdnn_ep_state_cleanup` after every transient and
 before the constants blob.

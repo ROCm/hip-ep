@@ -107,17 +107,6 @@ constexpr size_t kArenaMinConstantsMiB = 256;
 constexpr size_t kMaxArenaMiB = 4096;
 constexpr double kMiB = 1024.0 * 1024.0;
 
-//===----------------------------------------------------------------------===//
-// Process-wide device-memory budget
-//===----------------------------------------------------------------------===//
-//
-// Every device buffer this file hands out reserves through the ledger defined
-// in residency_budget.h, so two sessions or partitions of one process cannot
-// each size themselves from the free memory they happen to observe.
-//
-// reserve is called BEFORE the buffer it pays for, and the bytes released are
-// the ones actually allocated.
-
 // Explicitly configured budget: provider option first, then the environment,
 // mirroring transient_arena_mb's precedence. 0 disables the limit. Returns
 // false when neither is set (or the value is malformed).
@@ -134,29 +123,12 @@ static bool configured_budget_bytes(RuntimeState *state, size_t *bytes) {
   }
   char *end = nullptr;
   const unsigned long long mib = strtoull(v, &end, 10);
-  if (end == v || *end != '\0') {
+  if (v[0] < '0' || v[0] > '9' || *end != '\0' || mib > (1ull << 30)) {
     fprintf(stderr, "[RESIDENCY] ignoring malformed %s='%s'\n", source, v);
     return false;
   }
   *bytes = static_cast<size_t>(mib) << 20;
   return true;
-}
-
-// Default budget: free device memory minus max(5% of total, 512 MiB), or 0
-// (unlimited) when the query fails or leaves nothing above the margin.
-static size_t default_budget_bytes() {
-#if defined(HIPDNN_EP_REAL_RUNTIME)
-  size_t free_bytes = 0;
-  size_t total_bytes = 0;
-  if (hipMemGetInfo(&free_bytes, &total_bytes) != hipSuccess) {
-    (void)hipGetLastError();
-    return 0;
-  }
-  const size_t margin = std::max<size_t>(total_bytes / 20, size_t{512} << 20);
-  return free_bytes > margin ? free_bytes - margin : 0;
-#else
-  return 0;
-#endif
 }
 
 struct TransientArena {
@@ -250,12 +222,21 @@ void destroy_transient_arena(RuntimeState *state) {
 }
 } // namespace
 
-static bool reclaim_device_bytes(RuntimeState *state, size_t bytes) {
-  return state && state->qmoe_expert_cache_reclaim &&
-         state->qmoe_expert_cache_reclaim(state, bytes) > 0;
+// `freed` accumulates what earlier reclaims for the same request gave back, so
+// each reclaim only asks for the bytes still missing.
+static bool reclaim_device_bytes(RuntimeState *state, size_t bytes,
+                                 size_t *freed) {
+  if (!state || !state->qmoe_expert_cache_reclaim) {
+    return false;
+  }
+  const size_t got = state->qmoe_expert_cache_reclaim(
+      state, bytes > *freed ? bytes - *freed : 0);
+  *freed += got;
+  return got > 0;
 }
 
-bool hipdnn_ep_state_reserve_device_bytes(RuntimeState *state, size_t bytes) {
+static bool reserve_device_bytes(RuntimeState *state, size_t bytes,
+                                 size_t *freed) {
   if (bytes == 0) {
     return true;
   }
@@ -263,7 +244,7 @@ bool hipdnn_ep_state_reserve_device_bytes(RuntimeState *state, size_t bytes) {
     if (hipdnn_ep_residency_budget_reserve(bytes) == 0) {
       return true;
     }
-  } while (reclaim_device_bytes(state, bytes));
+  } while (reclaim_device_bytes(state, bytes, freed));
   size_t budget = 0;
   size_t reserved = 0;
   size_t peak = 0;
@@ -277,16 +258,21 @@ bool hipdnn_ep_state_reserve_device_bytes(RuntimeState *state, size_t bytes) {
   return false;
 }
 
+bool hipdnn_ep_state_reserve_device_bytes(RuntimeState *state, size_t bytes) {
+  size_t freed = 0;
+  return reserve_device_bytes(state, bytes, &freed);
+}
+
 void hipdnn_ep_state_release_device_bytes(size_t bytes) {
   if (bytes != 0) {
     hipdnn_ep_residency_budget_release(bytes);
   }
 }
 
-// Debug-only counterpart to hipdnn_ep_log_device_memory: after a session has
-// released everything it held, its share should be gone from the process
-// ledger. A non-zero reserved here means an allocation path skipped its
-// release.
+// Debug-only counterpart to hipdnn_ep_log_device_memory, printed after a
+// session has released everything it held. reserved is the process total, so
+// it drops to 0 only after the last session; a non-zero value then means an
+// allocation path skipped its release.
 static void hipdnn_ep_log_residency_release(const RuntimeState *state) {
   if (!hipdnn_ep_debug_enabled()) {
     return;
@@ -321,8 +307,10 @@ hipError_t hipdnn_ep_state_device_alloc(RuntimeState *state, void **ptr,
     }
   }
   hipError_t err = hipSuccess;
+  size_t freed = 0;
   for (;;) {
-    if (!hipdnn_ep_state_reserve_device_bytes(state, size)) {
+    if (!reserve_device_bytes(state, size, &freed)) {
+      *ptr = nullptr;
       return hipErrorOutOfMemory;
     }
     err = hipMalloc(ptr, size);
@@ -330,7 +318,7 @@ hipError_t hipdnn_ep_state_device_alloc(RuntimeState *state, void **ptr,
       break;
     }
     hipdnn_ep_state_release_device_bytes(size);
-    if (!reclaim_device_bytes(state, size)) {
+    if (!reclaim_device_bytes(state, size, &freed)) {
       return err;
     }
     (void)hipGetLastError();
@@ -603,12 +591,10 @@ int hipdnn_ep_state_init_with_fs(RuntimeState **out_state, void *fs,
 
   // One budget per process: the ledger keeps the first value it sees and warns
   // on a later disagreement, because two sessions sharing one device must size
-  // themselves against the same number.
+  // themselves against the same number. Without one it only accounts.
   size_t budget_bytes = 0;
   if (configured_budget_bytes(*out_state, &budget_bytes)) {
-    hipdnn_ep_residency_budget_init(budget_bytes, 0);
-  } else {
-    hipdnn_ep_residency_budget_init(default_budget_bytes(), 1);
+    hipdnn_ep_residency_budget_init(budget_bytes);
   }
 
 #if defined(HIPDNN_EP_REAL_RUNTIME)
