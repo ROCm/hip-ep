@@ -5,7 +5,9 @@
 #
 """Check the tuning sweep's CPU stages (Tuning/sweep/sweep.py) without a build
 or a GPU: the plan of a small spec, the sampled indices, the resample,
-repeats and noise selections and the source files on synthetic records."""
+repeats and noise selections and the source files on synthetic records, the
+time stage's runner checks with a stand-in runner, and the refusal of records
+from another measurement protocol."""
 
 import argparse
 import gzip
@@ -17,6 +19,9 @@ import sys
 import tempfile
 
 F32 = "packed_matmul.f32_io.f16_operands.accum_f32.tree"
+# The sweep's measurement protocol (Tuning/sweep/config.py), which every record
+# the time stage writes carries.
+PROTOCOL = 2
 
 
 def record(build, n, k, m, median, samples=None, repeat=0, config=None, **extra):
@@ -33,6 +38,7 @@ def record(build, n, k, m, median, samples=None, repeat=0, config=None, **extra)
         "kernel": "packed_matmul_rows_f32_f16",
         "grid": [1, 1, 1],
         "prediction_match": True,
+        "protocol": PROTOCOL,
         **extra,
     }
 
@@ -196,6 +202,167 @@ def check_sources(tool, work):
     )
 
 
+def check_time_stage(sweep_dir, work):
+    """The time stage's checks before it reads a trace, with subprocess.run
+    replaced by a stand-in runner: a non-finite M among finite ones writes its
+    stop to stops.jsonl (the runner reports it without a warm-up count), a
+    timed M of another measurement protocol stops its unit, and a runner or
+    finished units of another protocol are refused."""
+    try:
+        import numpy  # noqa: F401
+    except ImportError:
+        print("numpy is not installed: the time stage is not checked")
+        return
+    sys.dont_write_bytecode = True
+    sys.path.insert(0, str(sweep_dir))
+    import config
+    import timing
+
+    root = work / "time-work"
+    (root / "bin").mkdir(parents=True)
+    runner = root / "bin" / "test-loom-packed-device"
+    runner.write_bytes(b"stand-in")
+    (root / "inputs" / "q1_0" / "2048x512").mkdir(parents=True)
+    plan = json.loads((work / "work" / "plan.json").read_text())
+    (root / "plan.json").write_text(json.dumps(plan))
+    with (root / "predictions.jsonl").open("w") as stream:
+        for build, _ in plan["runs"]["q1_0"]:
+            for m in plan["builds"][build]["points"].get("2048x512", []):
+                prediction = {
+                    "format": "q1_0",
+                    "storage": "f32",
+                    "build": build,
+                    "n": 2048,
+                    "k": 512,
+                    "m": m,
+                    "entry": "packed_matmul_rows_f32_f16",
+                    "grid": [8, 1, 1],
+                    "workgroup": [256, 1, 1],
+                    "image_sha256": "0" * 64,
+                }
+                stream.write(json.dumps(prediction) + "\n")
+    points = root / "points.jsonl"
+    points.write_text(
+        "".join(
+            json.dumps({"format": "q1_0", "build": 0, "n": 2048, "k": 512, "m": m})
+            + "\n"
+            for m in (1, 8)
+        )
+    )
+    settings = config.Settings(
+        overrides={
+            "work": str(root),
+            "build": str(root / "no-build"),
+            "compute_units": 40,
+            "rocprofv3": str(root / "rocprofv3"),
+        }
+    )
+    state = {"runner": 2, "reported": 2, "nonfinite": set(), "seconds": 0.31}
+    real_run = subprocess.run
+
+    def stand_in(command, *args, **kwargs):
+        command = [str(c) for c in command]
+        if command == [str(runner), "protocol"]:
+            stdout = json.dumps({"protocol": state["runner"]}) + "\n"
+            return subprocess.CompletedProcess(command, 0, stdout, "")
+        if "time-sampled" in command:
+            ms = [int(m) for m in command[command.index("time-sampled") + 11 :]]
+            lines = []
+            for m in ms:
+                if m in state["nonfinite"]:
+                    line = {"m": m, "protocol": state["reported"], "nonfinite": 3}
+                    line["error"] = "non-finite output"
+                else:
+                    line = {
+                        "m": m,
+                        "median_us": 10.0,
+                        "protocol": state["reported"],
+                        "warmups": 3000,
+                        "warmup_seconds": state["seconds"],
+                        "warmup_floor_seconds": 0.3,
+                        "samples": 5,
+                        "nonfinite": 0,
+                    }
+                lines.append(json.dumps(line) + "\n")
+            code = 1 if state["nonfinite"] else 0
+            return subprocess.CompletedProcess(command, code, "".join(lines), "")
+        return real_run(command, *args, **kwargs)
+
+    def time_stage():
+        try:
+            timing.run(settings, ["q1_0"], ["2048x512"], points, samples=5)
+        except SystemExit as stop:
+            return stop.code
+        return 0
+
+    stops_path = root / "runs" / "q1_0" / "stops.jsonl"
+    base = {"format": "q1_0", "storage": "f32", "build": 0, "n": 2048, "k": 512}
+    subprocess.run = stand_in
+    try:
+        # M = 8 non-finite, M = 1 finite: the stop names M = 8, nothing records.
+        state["nonfinite"] = {8}
+        assert time_stage() == 3
+        stops = [json.loads(x) for x in stops_path.read_text().splitlines()]
+        assert stops == [
+            {**base, "m": 8, "error": "non-finite output", "nonfinite": 3}
+        ], stops
+        assert not (root / "runs/q1_0/results.jsonl").read_text()
+        assert not (root / "runs/q1_0/units.jsonl").exists()
+        # Finite outputs reported under another protocol stop the unit.
+        state["nonfinite"] = set()
+        state["reported"] = 1
+        assert time_stage() == 3
+        stop = json.loads(stops_path.read_text().splitlines()[-1])
+        assert stop["ms"] == [1, 8] and "protocol {1: 1, 8: 1}" in stop["error"], stop
+        # A warm-up short of the floor stops the unit: every record shows its own.
+        state["reported"] = 2
+        state["seconds"] = 0.2
+        assert time_stage() == 3
+        stop = json.loads(stops_path.read_text().splitlines()[-1])
+        assert "warm-up short" in stop["error"] and "[3000, 0.2]" in stop["error"], stop
+        state["seconds"] = 0.31
+        # A runner of another protocol is refused before anything runs.
+        state["runner"] = 1
+        code = time_stage()
+        assert "reports measurement protocol 1" in str(code), code
+        # A finished unit without the protocol is refused on restart.
+        state["runner"] = 2
+        unit = {"unit": ["q1_0", "f32", 0, 2048, 512, 0], "ms": [1, 8]}
+        (root / "runs/q1_0/units.jsonl").write_text(json.dumps(unit) + "\n")
+        code = time_stage()
+        assert "timed under measurement protocol None" in str(code), code
+    finally:
+        subprocess.run = real_run
+
+
+def check_protocol_refusals(tool, work):
+    """The resample, noise and sources stages refuse a work directory holding
+    a record without a measurement protocol, as a runner from before protocol
+    2 wrote, so no selection or source file mixes warm-ups."""
+    settings = work / "settings-refuse.json"
+    settings.write_text(
+        json.dumps({"work": "refuse-work", "build": "no-build", "compute_units": 40})
+    )
+    command = [sys.executable, "-B", str(tool), "--settings", str(settings)]
+    subprocess.run(
+        command + ["plan", str(work / "spec.json")], check=True, capture_output=True
+    )
+    older = record(0, 4096, 4096, 4, 101.0, repeat=1)
+    del older["protocol"]
+    rows = [record(0, 4096, 4096, 4, 100.0), older]
+    for encoding in ("q4_K", "q1_0"):
+        path = work / "refuse-work" / "runs" / encoding / "results.jsonl"
+        path.parent.mkdir(parents=True)
+        path.write_text("".join(json.dumps(r) + "\n" for r in rows))
+    (work / "refuse-work" / "tables").mkdir(exist_ok=True)
+    out = work / "refuse-sources"
+    for stage in (["resample"], ["noise"], ["sources", "t99", "--out", str(out)]):
+        result = subprocess.run(command + stage, capture_output=True, text=True)
+        refused = "another measurement protocol than 2" in result.stderr
+        assert result.returncode and refused, (stage, result.stderr)
+    assert not out.exists() or not any(out.iterdir()), sorted(out.iterdir())
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument(
@@ -209,6 +376,8 @@ def main():
         check_indices(args.sweep)
         check_selection(tool, work)
         check_sources(tool, work)
+        check_time_stage(args.sweep, work)
+        check_protocol_refusals(tool, work)
     print("tuning sweep: ok")
 
 
