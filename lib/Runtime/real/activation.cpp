@@ -5,6 +5,7 @@
 #include "../debug_log.h"
 #include "../hipdnn_ep_runtime.h"
 #include "../op_profile.h"
+#include "dense_gemm.h"
 #include "hip_custom_kernels.h"
 #include "runtime_types.h"
 
@@ -497,6 +498,63 @@ int wrap_geglu(RuntimeState *state, void *input, void *output, int64_t rows,
     return -1;
   }
   return 0;
+}
+
+int wrap_gemm_geglu(RuntimeState *state, const void *input, const void *weight,
+                    const void *bias, void *output, int64_t M, int64_t K,
+                    int64_t H) {
+  using namespace hipdnn_ep::dense_gemm;
+  OP_PROFILE(
+      "gemm_geglu",
+      [&] {
+        char b[64];
+        snprintf(b, sizeof(b), "m=%lld,k=%lld,h=%lld", (long long)M,
+                 (long long)K, (long long)H);
+        return std::string(b);
+      },
+      state);
+  if (!state || !input || !weight || !bias || !output || M < 0 || K <= 0 ||
+      H <= 0) {
+    fprintf(stderr,
+            "error: wrap_gemm_geglu: invalid arguments (M=%lld K=%lld "
+            "H=%lld)\n",
+            (long long)M, (long long)K, (long long)H);
+    return flagFailure(state, -1);
+  }
+  if (M == 0)
+    return 0;
+
+  void *stream = hipdnn_ep_state_get_stream(state);
+  int rc = hip_gemm_geglu_f16(stream, input, weight, bias, output, M, K, H);
+  if (rc > 0)
+    fprintf(stderr, "error: wrap_gemm_geglu: launch failed: %s\n",
+            hipGetErrorString(static_cast<hipError_t>(rc)));
+  if (rc != -1)
+    return flagFailure(state, rc);
+
+  // Unfused: the [M, 2H] projection leads the session workspace and the GEMM's
+  // own workspace follows it.
+  int64_t N, projectionCount;
+  size_t projectionBytes, gemmBytes;
+  if (!multiply(2, H, N) || !multiply(M, N, projectionCount) ||
+      !byteSize(projectionCount, sizeof(uint16_t), projectionBytes) ||
+      projectionBytes > SIZE_MAX - 63 ||
+      !workspaceSize(M, N, K, 0, 0, 0, 0, 1, gemmBytes))
+    return flagFailure(state, -1);
+  const size_t gemmOffset = (projectionBytes + 63) & ~size_t(63);
+  if (gemmBytes > SIZE_MAX - gemmOffset ||
+      hipdnn_ep_state_ensure_workspace(state, gemmOffset + gemmBytes))
+    return flagFailure(state, -1);
+  char *workspace = static_cast<char *>(hipdnn_ep_state_get_workspace(state));
+  rc = launchBatched(stream, input, weight, bias, workspace, M, N, K,
+                     /*alpha=*/1.0f, /*beta=*/1.0f, /*ta=*/0, /*tb=*/0,
+                     /*input=*/0, /*output=*/0, /*batches=*/1, 0, 0, 0,
+                     projectionCount,
+                     gemmBytes ? workspace + gemmOffset : nullptr, gemmBytes,
+                     /*cRows=*/1, /*cCols=*/N);
+  if (rc != 0)
+    return flagFailure(state, rc);
+  return wrap_geglu(state, workspace, output, M, H, HIPDNN_EP_DATATYPE_HALF);
 }
 
 // The same flat shape contract as wrap_swiglu, with FP32 intermediates.

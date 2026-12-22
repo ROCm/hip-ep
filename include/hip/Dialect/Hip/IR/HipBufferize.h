@@ -174,6 +174,7 @@ registerHipBufferizableOpInterfaceModels(DialectRegistry &registry) {
     ScaledMaskedSoftmaxOp::attachInterface<
         HipDstBufferizableModel<ScaledMaskedSoftmaxOp>>(*ctx);
     GegluOp::attachInterface<HipDstBufferizableModel<GegluOp>>(*ctx);
+    GemmGegluOp::attachInterface<HipDstBufferizableModel<GemmGegluOp>>(*ctx);
     QuantizeQ8_1Op::attachInterface<HipDstBufferizableModel<QuantizeQ8_1Op>>(
         *ctx);
     SkipRmsNormQ8_1Op::attachInterface<

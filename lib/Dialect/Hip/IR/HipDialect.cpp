@@ -3314,6 +3314,60 @@ LogicalResult GegluOp::verify() {
 }
 
 //===----------------------------------------------------------------------===//
+// GemmGegluOp: ins(input [M, K], weight [K, 2H], bias [2H]), outs([M, H])
+//===----------------------------------------------------------------------===//
+
+MutableOperandRange GemmGegluOp::getDpsInitsMutable() {
+  return getOutputMutable();
+}
+
+void GemmGegluOp::getEffects(
+    SmallVectorImpl<SideEffects::EffectInstance<MemoryEffects::Effect>>
+        &effects) {
+  emitDpsMemoryEffects(getDpsInputOperands(), getDpsInitsMutable(), effects);
+}
+
+LogicalResult GemmGegluOp::verify() {
+  if (failed(verifyDpsComputeOp(
+          *this, {getInput(), getWeight(), getBias(), getOutput()},
+          /*numInits=*/1)))
+    return failure();
+  auto input = dyn_cast<ShapedType>(getInput().getType());
+  auto weight = dyn_cast<ShapedType>(getWeight().getType());
+  auto bias = dyn_cast<ShapedType>(getBias().getType());
+  auto output = dyn_cast<ShapedType>(getOutput().getType());
+  if (!input || !weight || !bias || !output || !input.hasRank() ||
+      !weight.hasRank() || !bias.hasRank() || !output.hasRank() ||
+      input.getRank() != 2 || weight.getRank() != 2 || bias.getRank() != 1 ||
+      output.getRank() != 2)
+    return emitOpError("expected rank-2 input, weight and output and a rank-1 "
+                       "bias");
+  for (ShapedType t : {input, weight, bias, output})
+    if (!t.getElementType().isF16())
+      return emitOpError("supports only f16");
+  auto mismatch = [](int64_t a, int64_t b) {
+    return !ShapedType::isDynamic(a) && !ShapedType::isDynamic(b) && a != b;
+  };
+  if (mismatch(input.getDimSize(1), weight.getDimSize(0)))
+    return emitOpError("input K ")
+           << input.getDimSize(1) << " differs from weight K "
+           << weight.getDimSize(0);
+  if (mismatch(weight.getDimSize(1), bias.getDimSize(0)))
+    return emitOpError("bias extent ")
+           << bias.getDimSize(0) << " differs from weight columns "
+           << weight.getDimSize(1);
+  if (mismatch(input.getDimSize(0), output.getDimSize(0)))
+    return emitOpError("output rows ")
+           << output.getDimSize(0) << " differ from input rows "
+           << input.getDimSize(0);
+  const int64_t n = weight.getDimSize(1), h = output.getDimSize(1);
+  if (!ShapedType::isDynamic(n) && !ShapedType::isDynamic(h) && n != 2 * h)
+    return emitOpError("weight columns ")
+           << n << " must be twice the output's " << h;
+  return success();
+}
+
+//===----------------------------------------------------------------------===//
 // PoolOp: ins(input), outs([output] or [output, indices])
 //===----------------------------------------------------------------------===//
 

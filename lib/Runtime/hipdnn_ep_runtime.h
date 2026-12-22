@@ -2615,6 +2615,15 @@ int wrap_gemm_typed(RuntimeState *state, int op_state_slot, const void *A,
                     int64_t transA, int64_t transB, int64_t input_code,
                     int64_t cDim0, int64_t cDim1, int64_t output_code);
 
+// hip.gemm_geglu: f16 GEMM with a bias whose [M, 2H] result feeds GEGLU:
+//   P = input[M, K] @ weight[K, 2H] + bias[2H]
+//   output[m, j] = P[m, j] * gelu_erf(P[m, H + j]),   j < H
+// Runs one fused kernel where the device and shape allow; otherwise the dense
+// GEMM into the session workspace, then wrap_geglu.
+int wrap_gemm_geglu(RuntimeState *state, const void *input, const void *weight,
+                    const void *bias, void *output, int64_t M, int64_t K,
+                    int64_t H);
+
 // Element-wise Equal. Operand shapes are passed as 4D (N, C, H, W), left-
 // padded with 1 by the compiler; `data_type` is the INPUT (comparison
 // operand) type and the output is always 1 byte per element. General ONNX
