@@ -386,6 +386,14 @@ int main() {
   const bool wideDecode =
       runCase(/*B=*/1, /*T=*/1, /*H=*/16, /*G=*/2, /*C=*/33, /*D=*/256,
               /*maskB=*/1, /*fullyMasked=*/false, "D=256 decode");
+  // Gemma 4's 512-wide global heads, grouped over their key head (no
+  // one-column 512 instance): a decode step and a prompt.
+  const bool widestDecode =
+      runCase(/*B=*/1, /*T=*/1, /*H=*/16, /*G=*/8, /*C=*/512, /*D=*/512,
+              /*maskB=*/1, /*fullyMasked=*/false, "D=512 decode");
+  const bool widestPrefill =
+      runCase(/*B=*/1, /*T=*/21, /*H=*/16, /*G=*/8, /*C=*/256, /*D=*/512,
+              /*maskB=*/1, /*fullyMasked=*/false, "D=512 prefill");
   // The rows a cache update just wrote bound the keys the kernel reads; the
   // mask lets the single decode token see through row 3, and the last prefill
   // token through row 7.
@@ -409,8 +417,9 @@ int main() {
   const bool rejected = testRejectedArguments();
   return decode && fullyMaskedDecode && prefill && tiledHeads && llamaDecode &&
                  llamaPrefill && paddedGroupDecode && paddedWideGroupDecode &&
-                 wideDecode && writtenRowsDecode && writtenRowsPrefill &&
-                 sinksDecode && sinksPrefill && rejected
+                 wideDecode && widestDecode && widestPrefill &&
+                 writtenRowsDecode && writtenRowsPrefill && sinksDecode &&
+                 sinksPrefill && rejected
              ? 0
              : 1;
 }
