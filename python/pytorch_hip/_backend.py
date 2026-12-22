@@ -4,7 +4,10 @@
 #
 """TorchDynamo binding to torch-mlir and the hip-ep runtime."""
 
+import contextlib
 import operator
+import os
+import sys
 
 import torch
 from torch.export.graph_signature import InputKind, OutputKind, TensorArgument
@@ -12,6 +15,34 @@ from torch.utils._pytree import tree_unflatten
 
 from . import HipepUnsupportedError
 from ._native import Executable, configured_library
+
+
+@contextlib.contextmanager
+def _private_symbols():
+    """Load native extensions without publishing their symbols process-wide.
+
+    The PyPI torch-mlir wheel statically links its own LLVM. On Linux, a
+    library loaded ``RTLD_GLOBAL`` puts that LLVM in the lookup scope of every
+    library loaded later, so two LLVM copies (torch-mlir's and PyTorch's) can
+    share one ``llvm::cl`` registry and abort in ``ParseCommandLineOptions``.
+    ``RTLD_LOCAL`` stops torch-mlir publishing its symbols, but its own
+    references still resolve through the global scope first, which can reach
+    PyTorch's LLVM. ``RTLD_DEEPBIND`` (glibc only) makes it search its own
+    libraries first. Windows DLLs already have private symbol namespaces, and
+    it has neither ``sys.setdlopenflags`` nor ``os.RTLD_LOCAL``, so there this
+    does nothing.
+    """
+    if not (hasattr(sys, "setdlopenflags") and hasattr(os, "RTLD_LOCAL")):
+        yield
+        return
+    previous = sys.getdlopenflags()
+    flags = (previous & ~os.RTLD_GLOBAL) | os.RTLD_LOCAL
+    flags |= getattr(os, "RTLD_DEEPBIND", 0)
+    sys.setdlopenflags(flags)
+    try:
+        yield
+    finally:
+        sys.setdlopenflags(previous)
 
 
 def input_signature(inputs):
@@ -139,9 +170,10 @@ def _expose_non_persistent_buffers(program):
 def import_mlir(module, example_inputs):
     """Export ``module`` at ``example_inputs`` and import it as Torch MLIR."""
     try:
-        from torch_mlir import fx
-        from torch_mlir.compiler_utils import TorchMlirCompilerError
-        from torch_mlir.extras.fx_decomp_util import get_decomposition_table
+        with _private_symbols():
+            from torch_mlir import fx
+            from torch_mlir.compiler_utils import TorchMlirCompilerError
+            from torch_mlir.extras.fx_decomp_util import get_decomposition_table
     except ImportError as error:
         raise HipepUnsupportedError(
             "Install torch-mlir in the PyTorch environment"

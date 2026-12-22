@@ -5,6 +5,8 @@
 """GPU-free checks of the torch.compile backend contract."""
 
 import importlib.util
+import os
+import sys
 from importlib.metadata import PackageNotFoundError, distribution, entry_points
 
 import pytest
@@ -13,6 +15,7 @@ import torch
 from pytorch_hip import HipepError, HipepUnsupportedError
 from pytorch_hip import _backend, _native
 from pytorch_hip._backend import (
+    _private_symbols,
     compile_region,
     import_mlir,
     reject_aliased_outputs,
@@ -229,3 +232,39 @@ def test_independent_outputs_are_accepted():
             return y.view(-1), x * 2, torch.max(x, dim=1)
 
     reject_aliased_outputs(_exported(Independent()))
+
+
+def test_private_symbols_loads_posix_extensions_locally(monkeypatch):
+    flags = {"value": 0}
+    monkeypatch.setattr(sys, "getdlopenflags", lambda: flags["value"], raising=False)
+    monkeypatch.setattr(
+        sys, "setdlopenflags", lambda v: flags.update(value=v), raising=False
+    )
+    monkeypatch.setattr(os, "RTLD_LOCAL", 4, raising=False)
+    monkeypatch.setattr(os, "RTLD_GLOBAL", 8, raising=False)
+    monkeypatch.setattr(os, "RTLD_NOW", 2, raising=False)
+    monkeypatch.setattr(os, "RTLD_DEEPBIND", 16, raising=False)
+
+    flags["value"] = 2 | 8
+    with _private_symbols():
+        assert flags["value"] == 2 | 4 | 16
+    assert flags["value"] == 2 | 8
+
+    # RTLD_DEEPBIND is glibc only; its absence must not break the guard.
+    monkeypatch.delattr(os, "RTLD_DEEPBIND")
+    with _private_symbols():
+        assert flags["value"] == 2 | 4
+    assert flags["value"] == 2 | 8
+
+    with pytest.raises(RuntimeError):
+        with _private_symbols():
+            raise RuntimeError
+    assert flags["value"] == 2 | 8
+
+
+def test_private_symbols_is_a_noop_without_dlopen_flags(monkeypatch):
+    # Windows has neither sys.setdlopenflags nor os.RTLD_LOCAL.
+    monkeypatch.delattr(sys, "setdlopenflags", raising=False)
+    monkeypatch.delattr(os, "RTLD_LOCAL", raising=False)
+    with _private_symbols():
+        pass
