@@ -256,15 +256,13 @@ bool isProfitableDefaultFlow(int64_t inC, int64_t outC, int64_t height,
   return !(std::min(inC, outC) >= 512 && std::min(height, width) >= 256);
 }
 
-enum class Gate { RocMlir, Default, Mixed8, None };
+enum class Gate { RocMlir, Default, None };
 
 std::optional<Gate> parseGate(StringRef name) {
   if (name == "rocmlir")
     return Gate::RocMlir;
   if (name == "default")
     return Gate::Default;
-  if (name == "mixed8")
-    return Gate::Mixed8;
   if (name == "none")
     return Gate::None;
   return std::nullopt;
@@ -320,13 +318,6 @@ bool isEligible(ConvOp conv, Gate gate, bool resizeInput) {
   switch (gate) {
   case Gate::RocMlir:
     return isProfitable(x[1], w[0], x[2], x[3]);
-  case Gate::Mixed8:
-    // Leave only these two extra shapes on hip.conv. The runtime selects
-    // the kernel; older builds without the tuned window3x3 prefer Winograd.
-    if (x[0] == 2 && x[2] == 8 && x[3] == 8 && w[0] == 1280 &&
-        (x[1] == 1280 || x[1] == 2560))
-      return false;
-    [[fallthrough]];
   case Gate::Default:
     return isProfitableDefaultFlow(x[1], w[0], x[2], x[3]);
   case Gate::None:
@@ -344,7 +335,7 @@ struct WinogradConvPass : public impl::WinogradConvPassBase<WinogradConvPass> {
     if (!parsedGate) {
       getOperation().emitError()
           << "hip-winograd-conv: unknown gate '" << gateName
-          << "' (expected rocmlir, default, mixed8 or none)";
+          << "' (expected rocmlir, default or none)";
       return signalPassFailure();
     }
     SmallVector<ConvOp> convs;

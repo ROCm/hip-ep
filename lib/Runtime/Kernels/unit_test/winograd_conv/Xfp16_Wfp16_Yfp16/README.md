@@ -76,8 +76,8 @@ thins the shape list (N x C x H x W -> K): tier1 covers whole blocks, a first
 conv with C = 3, odd C above 16 with K % 16 == 8, and odd H and W with
 C % 16 != 0 and K % 8 != 0 at N = 2; tier2 adds an odd K, N = 3, H = W = 1, a
 single tile row and a 64-channel 64x64 trunk; tier3 (default) adds the ResNet
-128 x 56x56 and 256 x 28x28 stages, the 1280-channel 8x8 shape that the rule
-gives 8 waves, and a 64-channel 180x320 frame. A successful run prints one
+128 x 56x56 and 256 x 28x28 stages, the 1280-channel 8x8 shape (large
+C * K over few tiles, 4 waves by the rule), and a 64-channel 180x320 frame. A successful run prints one
 `PASS relL2=...` line per case and ends with `ALL PASS`.
 
 ## Devices

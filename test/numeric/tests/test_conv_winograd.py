@@ -312,8 +312,9 @@ class TestConvWinogradPooledInput:
 # No switch forces an instance: the shape picks it, and each case asserts the
 # pick from the compiled IR. The rule (pickWinogradInstance,
 # lib/Dialect/Hip/Transforms/WinogradKernel.cpp) runs 4,1,0 (waves, fold_at_end,
-# full_transform) below N * C * K = 1.5M and 8,1,0 from there on; the gate
-# keeps C * K under 700000, so the 8-wave shapes have a batch. A residual conv
+# full_transform) below N * C * K = 1.5M and 8,1,0 from there on when the
+# conv has at least 128 output tiles (every 8-wave case here has more); the
+# gate keeps C * K under 700000, so the 8-wave shapes have a batch. A residual conv
 # runs 8,1,0 only for C a multiple of 16, else 4,1,0. At run time a shape in
 # the class (bias, even H and W, K a multiple of 8) takes the shape-class
 # instance of its configuration (with the C16 flag for C a multiple of 16; the

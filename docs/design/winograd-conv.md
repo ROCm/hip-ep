@@ -62,13 +62,6 @@ another setting is refused rather than reused.
 - `default` (the default): `isProfitableDefaultFlow` keeps a convolution on
   `hip.conv` when both channel counts are at least 512 and both spatial
   dimensions are at least 256. It admits the other eligible convolutions.
-- `mixed8`: applies `default` and also leaves two batch-2 shapes on `hip.conv`:
-  8x8 inputs with 1280 or 2560 channels and 1280 output channels. This also
-  leaves any residual add outside Winograd. Use `HIPDNN_EP_WINOGRAD=1` and
-  `HIPDNN_EP_WINOGRAD_GATE=mixed8` together on gfx1151 with the tuned
-  `window3x3` kernel. The gate does not detect or force a particular runtime
-  kernel: `wrap_conv` still dispatches these shapes. Without the tuned kernel,
-  prefer `default`. Use separate caches when comparing gates.
 - `rocmlir`: `isProfitable`, measured against the tuned rocMLIR conv. On the
   default flow it keeps most of the convs where Winograd would win.
 - `none`: every eligible conv, to time the kernel against the default
@@ -210,7 +203,11 @@ path.
 The rule (`pickWinogradInstance` in
 `lib/Dialect/Hip/Transforms/WinogradKernel.cpp`) then
 picks the instance of each admitted conv by shape alone: `4,1,0` by default,
-`8,1,0` when N * C * K is 1.5M or more. `WinogradRuleUnit`
+`8,1,0` when N * C * K is 1.5M or more and the conv has at least 128 output
+tiles (N * ceil(H / 2) * ceil(W / 2)), enough for every wave of an eight-wave
+work group. With fewer tiles, as for a large C and K at 8x8, half or more of
+the eight waves would only help stage the filter, and `4,1,0` runs up to
+twice as fast. `WinogradRuleUnit`
 (`test/unit/test_winograd_rule.cpp`) pins its picks.
 
 ## Value range
@@ -254,7 +251,7 @@ of `+inf` is `+inf` and ReLU of `-inf` is 0.
 | Variable | Effect |
 |---|---|
 | `HIPDNN_EP_WINOGRAD` | rocMLIR flow: unset: on for gfx1151; `0`: off; otherwise on wherever the kernels exist (gfx12 opt-in). Default flow: on only when set and on (gfx1151 only) |
-| `HIPDNN_EP_WINOGRAD_GATE` | Default flow: the gate, `default` (default), `mixed8`, `rocmlir` or `none` |
+| `HIPDNN_EP_WINOGRAD_GATE` | Default flow: the gate, `default` (default), `rocmlir` or `none` |
 | `HIPDNN_EP_WINOGRAD_VERBOSE` | Default flow: print one `[winograd] config` line per distinct conv to stderr |
 
 Winograd changes which convolutions run as rocMLIR kernels, so the artifact
@@ -265,7 +262,7 @@ target gets a `+winograd` suffix.
 No switch forces an instance; the tests reach each one through the shape.
 
 - Numeric (`test/numeric/tests/test_conv_winograd.py`): N * C * K below 1.5M
-  runs `4,1,0`, at or above it `8,1,0`. A shape in the class (bias, even H and
+  runs `4,1,0`, at or above it (with at least 128 tiles) `8,1,0`. A shape in the class (bias, even H and
   W, K a multiple of 8) runs the shape-class instance, with the C16 flag when
   C is a multiple of 16; any other shape runs the general one. A residual tail
   runs the residual instance. One shape with more than 65535 tile groups
@@ -275,8 +272,9 @@ No switch forces an instance; the tests reach each one through the shape.
   Winograd conv skips when the compiled IR has none (a GPU without the
   kernels), and fails instead when the variable is set on or `ROCK_ARCH`
   names gfx1151.
-- LIT: `test/lit/Transforms/test_winograd_default_flow.mlir` checks the two
-  `mixed8` exceptions, nearby shapes and the shared large-map exclusion.
+- LIT: `test/lit/Transforms/test_winograd_default_flow.mlir` checks the
+  default flow's options and gates, the large-map exclusion and the four-wave
+  pick for a large C and K over few tiles.
   `--hip-winograd-conv=fuse-residual=false` leaves the residual tail as
   separate ops (`test/lit/Transforms/test_winograd_residual.mlir`); the
   lowering test writes the configuration and `shape_class` on the op

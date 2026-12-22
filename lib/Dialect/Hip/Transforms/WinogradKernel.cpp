@@ -35,17 +35,19 @@ WinogradConfig pickWinogradInstance(int64_t n, int64_t c, int64_t k, int64_t h,
   // shapes that the gate admits: four waves with fold-at-end and the T store
   // win on nearly every shape, including small C over a large image. Eight
   // waves with fold-at-end win when the work per output tile times the tile
-  // count is large (N * C * K about 1.5M and up). The raw filter store
-  // (8 waves, full transform) lost to fold-at-end on every timed gfx1151
-  // shape, so it is not instantiated; the kernel keeps its code path, and it
-  // can be instantiated again if gfx12 timings show it winning. Every
-  // configuration returned here must be one of the instances compiled in
-  // lib/Runtime/Kernels/hip/winograd/winograd_conv_nw<waves>.hip.
-  (void)h;
-  (void)w;
+  // count is large (N * C * K about 1.5M and up), as long as the tiles fill
+  // an eight-wave work group (16 tiles per wave, 128 in all); with fewer,
+  // half or more of its waves have no tile and four waves run up to twice as
+  // fast. The raw filter store (8 waves, full transform) lost to fold-at-end
+  // on every timed gfx1151 shape, so it is not instantiated; the kernel keeps
+  // its code path, and it can be instantiated again if gfx12 timings show it
+  // winning. Every configuration returned here must be one of the instances
+  // compiled in lib/Runtime/Kernels/hip/winograd/winograd_conv_nw<waves>.hip.
   WinogradConfig config;
   constexpr int64_t kEightWaveWork = 1500000;
-  if (n * c * k >= kEightWaveWork)
+  constexpr int64_t kEightWaveTiles = 128;
+  const int64_t tiles = n * ((h + 1) / 2) * ((w + 1) / 2);
+  if (n * c * k >= kEightWaveWork && tiles >= kEightWaveTiles)
     config.waves = 8;
   return config;
 }

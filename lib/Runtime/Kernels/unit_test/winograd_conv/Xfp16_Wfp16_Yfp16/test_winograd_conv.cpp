@@ -100,7 +100,7 @@ constexpr Shape kShapes[] = {
     {1, 64, 64, 64, 64, 2},   // super-resolution trunk
     {1, 128, 56, 56, 128, 3}, // ResNet stage
     {1, 256, 28, 28, 256, 3}, // ResNet stage
-    {1, 1280, 8, 8, 1280, 3}, // N * C * K >= 1.5M: the rule picks 8 waves
+    {1, 1280, 8, 8, 1280, 3}, // large C * K over 16 tiles: the rule picks 4
     {1, 64, 180, 320, 64, 3}, // super-resolution trunk, 180x320 frame
 };
 
@@ -390,8 +390,12 @@ struct ResultRow {
 
 // The compiler's rule (pickWinogradInstance,
 // lib/Dialect/Hip/Transforms/WinogradKernel.cpp):
-// 4 waves, 8 when N * C * K >= 1.5M; always fold-at-end and the T store.
-int rule_waves(const Shape &s) { return s.n * s.c * s.k >= 1500000 ? 8 : 4; }
+// 4 waves, 8 when N * C * K >= 1.5M and there are at least 128 output tiles;
+// always fold-at-end and the T store.
+int rule_waves(const Shape &s) {
+  const int64_t tiles = s.n * ((s.h + 1) / 2) * ((s.w + 1) / 2);
+  return s.n * s.c * s.k >= 1500000 && tiles >= 128 ? 8 : 4;
+}
 
 // The shape class of the class and residual instances
 // (hip_winograd_shape_class, hip/winograd/winograd_conv.h).
