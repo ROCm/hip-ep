@@ -145,10 +145,12 @@ from the registered patterns, so it cannot drift from the code:
 | `operators` | `torch.operator` names the decompositions accept. |
 | `structural` | Constants, lists and `vtensor.literal`. |
 | `dynamic` | `true` when the shaped run calls accept symbolic sizes. Additive: `schema` is unchanged. |
-| `keep_whole` | Ops the importer must not decompose. It holds `aten.scaled_dot_product_attention`, which lowers as one HIP attention op. |
+| `keep_whole` | Ops the importer must not decompose: `aten.scaled_dot_product_attention`, which lowers as one HIP attention op, and `aten.native_layer_norm` and `aten.native_group_norm`, whose decompositions need FP64 sums and divisions that hip-ep has no kernel for. |
 
 A listed op may support only a subset of its dtypes, shapes or attributes.
-The Python backend passes `keep_whole` to torch-mlir as `backend_legal_ops`.
+The Python backend reads `keep_whole` from this document and passes it to
+torch-mlir as `backend_legal_ops` and to the decomposition table, so the list is
+owned by the native library and not repeated in Python.
 Print the document from a build with:
 
 ```sh

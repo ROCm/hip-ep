@@ -5,6 +5,7 @@
 """ctypes binding for hip-ep's native MLIR compiler and runtime."""
 
 import ctypes
+import json
 import os
 import weakref
 from functools import lru_cache
@@ -114,6 +115,8 @@ def _load_library(path):
             library.supports_dynamic_shapes = True
         except AttributeError:
             library.supports_dynamic_shapes = False
+        library.hipep_pytorch_capabilities_json.argtypes = []
+        library.hipep_pytorch_capabilities_json.restype = ctypes.c_char_p
         library.hipep_pytorch_release_graph.argtypes = [_POINTER]
         library.hipep_pytorch_release_graph.restype = None
         library.hipep_pytorch_last_error.argtypes = []
@@ -158,6 +161,18 @@ def configured_library():
     path = library_path()
     _check_hip_runtime()
     return _load_library(path)
+
+
+@lru_cache(maxsize=None)
+def keep_whole_ops(library):
+    """The ops the library lowers whole, which the importer must not decompose."""
+    try:
+        keep_whole = json.loads(library.hipep_pytorch_capabilities_json())["keep_whole"]
+    except (ValueError, KeyError, TypeError) as error:
+        raise HipepError(
+            f"The hip-ep PyTorch backend library has no keep_whole list: {error!r}"
+        ) from error
+    return tuple(keep_whole)
 
 
 def _check_status(library, status, operation, *, compiling=False):

@@ -55,7 +55,7 @@ def fake_native(monkeypatch):
         def output_shapes(self, shapes):
             return shapes
 
-    def fake_import(module, inputs, dynamic_shapes=None):
+    def fake_import(module, inputs, dynamic_shapes=None, *, keep_whole):
         compiled.append(tuple(tensor.shape for tensor in inputs))
         program = torch.export.export(module, inputs, strict=False)
         return b"", program.call_spec.out_spec
@@ -64,6 +64,7 @@ def fake_native(monkeypatch):
         return [tensor.clone() for tensor in inputs]
 
     monkeypatch.setattr(_export, "configured_library", object)
+    monkeypatch.setattr(_export, "keep_whole_ops", lambda library: ())
     monkeypatch.setattr(_export, "import_mlir", fake_import)
     monkeypatch.setattr(_export, "Executable", FakeExecutable)
     monkeypatch.setattr(_export, "run_executable", fake_run)
@@ -121,7 +122,10 @@ def test_a_cpu_trace_is_retargeted_to_the_compile_device(fake_native, monkeypatc
     monkeypatch.setattr(
         _export,
         "import_mlir",
-        lambda module, inputs, shapes=None: (cpu_graph, fake_import(module, inputs)[1]),
+        lambda module, inputs, shapes=None, **_: (
+            cpu_graph,
+            fake_import(module, inputs, keep_whole=())[1],
+        ),
     )
     compiled = _export.CompiledProgram(_program(), torch.device("cuda", 0))
     leaves, spec = torch.utils._pytree.tree_flatten(_inputs())
@@ -131,10 +135,10 @@ def test_a_cpu_trace_is_retargeted_to_the_compile_device(fake_native, monkeypatc
 
 def test_falls_back_to_a_static_compile(fake_native, monkeypatch):
     # A graph that cannot be compiled with symbolic sizes compiles per shape.
-    def refuse(module, inputs, dynamic_shapes=None):
+    def refuse(module, inputs, dynamic_shapes=None, **kwargs):
         if dynamic_shapes is not None:
             raise HipepUnsupportedError("no symbolic sizes")
-        return fake_import(module, inputs)
+        return fake_import(module, inputs, **kwargs)
 
     fake_import = _export.import_mlir
     monkeypatch.setattr(_export, "import_mlir", refuse)

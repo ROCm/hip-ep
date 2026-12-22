@@ -19,7 +19,12 @@ from ._backend import (
     run_executable,
     symbolic_dimensions,
 )
-from ._native import Executable, ShapeMismatchError, configured_library
+from ._native import (
+    Executable,
+    ShapeMismatchError,
+    configured_library,
+    keep_whole_ops,
+)
 
 # Cached in place of a dynamic compile that failed, so it is not retried.
 _NO_DYNAMIC = object()
@@ -207,7 +212,12 @@ class CompiledProgram:
             tensor.to(self._trace_device).contiguous() for tensor in tensors
         )
         with torch.no_grad():
-            assembly, output_tree = import_mlir(wrapper, trace_inputs, dynamic_shapes)
+            assembly, output_tree = import_mlir(
+                wrapper,
+                trace_inputs,
+                dynamic_shapes,
+                keep_whole=keep_whole_ops(self._library),
+            )
         if self._trace_device.type == "cpu":
             assembly = _retarget_cpu_devices(assembly, self.device)
         executable = Executable(

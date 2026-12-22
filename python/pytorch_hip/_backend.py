@@ -14,7 +14,7 @@ from torch.fx.experimental.symbolic_shapes import ConstraintViolationError
 from torch.utils._pytree import tree_unflatten
 
 from . import HipepUnsupportedError
-from ._native import Executable, configured_library
+from ._native import Executable, configured_library, keep_whole_ops
 
 
 def input_signature(inputs, dynamic_axes=None):
@@ -224,9 +224,11 @@ def _expose_non_persistent_buffers(program):
             program.state_dict[spec.target] = program.constants[spec.target]
 
 
-def import_mlir(module, example_inputs, dynamic_shapes=None):
+def import_mlir(module, example_inputs, dynamic_shapes=None, *, keep_whole):
     """Export ``module`` at ``example_inputs`` and import it as Torch MLIR.
 
+    ``keep_whole`` names the ops the native library lowers as one op, which the
+    importer must not decompose (see ``_native.keep_whole_ops``).
     ``module`` takes its inputs as ``*tensors``. ``dynamic_shapes`` holds one
     entry per input, as the ``torch.export.export`` argument of that name does;
     the imported graph then carries the shape symbols and their ranges instead
@@ -247,11 +249,7 @@ def import_mlir(module, example_inputs, dynamic_shapes=None):
     # Ops hip-ep lowers whole. Left undecomposed they reach its lowerings as one
     # op; decomposed, a norm turns into FP64 sums and divisions that hip-ep has
     # no kernel for.
-    legal_ops = [
-        "aten.scaled_dot_product_attention",
-        "aten.native_layer_norm",
-        "aten.native_group_norm",
-    ]
+    legal_ops = list(keep_whole)
     try:
         program = torch.export.export(
             module,
@@ -448,7 +446,10 @@ def compile_region(graph_module, example_inputs, *, options=None, mode=None):
             # export runs outside it.
             with torch._guards.tracing(None) if dynamic_shapes else nullcontext():
                 assembly, output_tree = import_mlir(
-                    module, contiguous_inputs, dynamic_shapes
+                    module,
+                    contiguous_inputs,
+                    dynamic_shapes,
+                    keep_whole=keep_whole_ops(library),
                 )
             executable = Executable(
                 library, device.index, assembly, output_tree.num_leaves
