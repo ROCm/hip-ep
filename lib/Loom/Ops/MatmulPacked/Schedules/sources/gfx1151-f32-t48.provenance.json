@@ -1,0 +1,265 @@
+{
+ "builds": {
+  "0": {
+   "config": null,
+   "lut_sha256": "25d13e78d5fd12ea115d72d49ff5f8489f7e89ff125f8ae764de4fe8596240e4",
+   "packaged_rules_sha256": "183dcf0aa1e311438eef46b6a8820820d73cf9bdc727fb3ab84d73174836521a",
+   "rules_sha256": "183dcf0aa1e311438eef46b6a8820820d73cf9bdc727fb3ab84d73174836521a"
+  },
+  "1": {
+   "config": {
+    "layout": "row"
+   },
+   "lut_sha256": "299d497d91f753f255144fd8c7f364ea418623d5ba373bfb82d5b5eed3e02626",
+   "packaged_rules_sha256": "183dcf0aa1e311438eef46b6a8820820d73cf9bdc727fb3ab84d73174836521a",
+   "rules_sha256": "183dcf0aa1e311438eef46b6a8820820d73cf9bdc727fb3ab84d73174836521a"
+  },
+  "2": {
+   "config": {
+    "layout": "block_pair"
+   },
+   "lut_sha256": "f2db9c4f83dc356a3a35c03031b7090ef47e3e3c33267913bbfdf6996c8182e1",
+   "packaged_rules_sha256": "183dcf0aa1e311438eef46b6a8820820d73cf9bdc727fb3ab84d73174836521a",
+   "rules_sha256": "183dcf0aa1e311438eef46b6a8820820d73cf9bdc727fb3ab84d73174836521a"
+  },
+  "3": {
+   "config": {
+    "layout": "square32"
+   },
+   "lut_sha256": "0da12a79aae9410c3143ff5647e4cac7016ad0b13f4495ce14f1e41bbd9b2c68",
+   "packaged_rules_sha256": "183dcf0aa1e311438eef46b6a8820820d73cf9bdc727fb3ab84d73174836521a",
+   "rules_sha256": "183dcf0aa1e311438eef46b6a8820820d73cf9bdc727fb3ab84d73174836521a"
+  },
+  "4": {
+   "config": {
+    "layout": "square64"
+   },
+   "lut_sha256": "71fa7811f597baeb37d056fba8e5c6de3af8732bb8e0cc70ed4616de2696bd55",
+   "packaged_rules_sha256": "183dcf0aa1e311438eef46b6a8820820d73cf9bdc727fb3ab84d73174836521a",
+   "rules_sha256": "183dcf0aa1e311438eef46b6a8820820d73cf9bdc727fb3ab84d73174836521a"
+  },
+  "5": {
+   "config": {
+    "layout": "rectangle128x64"
+   },
+   "lut_sha256": "d332b4d60c14e04cc86b1ce3064981ff8656321b7863be92f4596e6ba3dd6cc2",
+   "packaged_rules_sha256": "183dcf0aa1e311438eef46b6a8820820d73cf9bdc727fb3ab84d73174836521a",
+   "rules_sha256": "183dcf0aa1e311438eef46b6a8820820d73cf9bdc727fb3ab84d73174836521a"
+  },
+  "6": {
+   "config": {
+    "layout": "wide128x128"
+   },
+   "lut_sha256": "ba66f340ebae80601f9f7477c5a48c3e144f3eb88f850566de39c1a3e37880de",
+   "packaged_rules_sha256": "183dcf0aa1e311438eef46b6a8820820d73cf9bdc727fb3ab84d73174836521a",
+   "rules_sha256": "183dcf0aa1e311438eef46b6a8820820d73cf9bdc727fb3ab84d73174836521a"
+  }
+ },
+ "commit": "36b99eb6",
+ "dispatcher_override": "forced-layout records whose launch is the dispatcher's choice (gfx1151 rules or the layout's variant) are timed as launched (seq 222 condition 1)",
+ "kit_set": "-rt",
+ "machines": {
+  "board A": "Q4_K, IQ2_XXS, Q1_0 and IQ1_S (kit set -rt), and the built-in repeats for the noise thresholds",
+  "board B": "Q6_K (kit set -r6): a second Strix Halo board with the same commit, spec, protocol and 25-sample criteria. Each encoding is compared only with its own built-in record on its board; a smoke comparison of the two boards measured 1.005"
+ },
+ "noise": {
+  "epsilon_below_16": 0.03728370305703499,
+  "epsilon_from_16": 0.03619680576893458,
+  "method": "built-in (build 0) repeat, |r0/r1 - 1|, nearest-rank p95, pooled over the training formats; points chosen by sha256('format storage N K M') % 8 == 0, timed with the sweep's protocol (5 samples, 200 warm-ups, cold)",
+  "points_per_band": {
+   "below_16": 684,
+   "from_16": 661
+  },
+  "repeated_points": {
+   "iq1_s": 332,
+   "iq2_xxs": 317,
+   "q1_0": 361,
+   "q4_K": 335
+  }
+ },
+ "points": {
+  "iq1_s": "02e520d7354d2d2407dbecae34aaa2681eb73c4c21f4be3c8bfebde94c244dfa",
+  "iq2_xxs": "28e657a87111bc7745612bed4b21624105f7fee7056d83d14ee974388ad1bc6c",
+  "q1_0": "8e19abeafa1a9477397841dab65652d6f9317d42833c640f2bfd7ff09479c846",
+  "q4_K": "02b9ed6d10021f9b4b54307b360655205be07ca72c00b7350d55c146017af03c"
+ },
+ "predictions": "1063849ac3d515e262f0bc28c23a298303bdd86009f4276ad2a8943e34823924",
+ "predictions_raw": "8cae23d9bbbb7a7731e4de35c647b900a8f199948bfa42f6c55151dabd063809",
+ "q6_K": {
+  "kit_set": "-r6",
+  "points": "6782b2b268954cb4c9c85298fb64424ca8bfd516795c567084f722349991fad2",
+  "predictions": "b32d45661065f7b1795e4c479e0a2bbe954742f9bba146d285fce07738478349",
+  "predictions_summary": {
+   "default_entries": {
+    "f32 packed_matmul_rows2_f32_f16": 123,
+    "f32 packed_matmul_rows4_f32_f16": 384,
+    "f32 packed_matmul_rows8_f32_f16": 237,
+    "f32 packed_matmul_rows_f32_f16": 181,
+    "f32 packed_matmul_wmma_rows_f32": 857,
+    "f32 packed_matmul_wmma_rows_f32_large": 410,
+    "f32 packed_matmul_wmma_rows_f32_wide": 560
+   },
+   "errors": 0,
+   "fallbacks": 218,
+   "first_errors": [],
+   "first_fallbacks": [
+    {
+     "build": 3,
+     "code_hash": "d68bf1ba8e508722",
+     "config": {
+      "layout": "square32"
+     },
+     "dispatch": 1,
+     "entry": "packed_matmul_rows2_f32_f16",
+     "error": null,
+     "fallback": true,
+     "format": "q6_K",
+     "grid": [
+      25088,
+      1,
+      1
+     ],
+     "image_sha256": "90675efa1da1f00f582df35061a75d92dfc4249477f7b5b704b169c17fcd0467",
+     "k": 5120,
+     "m": 2,
+     "n": 100352,
+     "same_as_default": true,
+     "storage": "f32",
+     "workgroup": [
+      256,
+      1,
+      1
+     ]
+    },
+    {
+     "build": 3,
+     "code_hash": "11158fccdf688634",
+     "config": {
+      "layout": "square32"
+     },
+     "dispatch": 1,
+     "entry": "packed_matmul_rows2_f32_f16",
+     "error": null,
+     "fallback": true,
+     "format": "q6_K",
+     "grid": [
+      2560,
+      1,
+      1
+     ],
+     "image_sha256": "dae4be0b740e1024e9e57457d03a199355225ac465e8155384d9d20ae72297c1",
+     "k": 2560,
+     "m": 2,
+     "n": 10240,
+     "same_as_default": true,
+     "storage": "f32",
+     "workgroup": [
+      256,
+      1,
+      1
+     ]
+    },
+    {
+     "build": 3,
+     "code_hash": "c9c2578272b483ec",
+     "config": {
+      "layout": "square32"
+     },
+     "dispatch": 2,
+     "entry": "packed_matmul_rows4_f32_f16",
+     "error": null,
+     "fallback": true,
+     "format": "q6_K",
+     "grid": [
+      2560,
+      1,
+      1
+     ],
+     "image_sha256": "dae4be0b740e1024e9e57457d03a199355225ac465e8155384d9d20ae72297c1",
+     "k": 2560,
+     "m": 3,
+     "n": 10240,
+     "same_as_default": true,
+     "storage": "f32",
+     "workgroup": [
+      256,
+      1,
+      1
+     ]
+    },
+    {
+     "build": 3,
+     "code_hash": "c9c2578272b483ec",
+     "config": {
+      "layout": "square32"
+     },
+     "dispatch": 2,
+     "entry": "packed_matmul_rows4_f32_f16",
+     "error": null,
+     "fallback": true,
+     "format": "q6_K",
+     "grid": [
+      2560,
+      1,
+      1
+     ],
+     "image_sha256": "dae4be0b740e1024e9e57457d03a199355225ac465e8155384d9d20ae72297c1",
+     "k": 2560,
+     "m": 4,
+     "n": 10240,
+     "same_as_default": true,
+     "storage": "f32",
+     "workgroup": [
+      256,
+      1,
+      1
+     ]
+    },
+    {
+     "build": 3,
+     "code_hash": "fc2aaa6d612f4088",
+     "config": {
+      "layout": "square32"
+     },
+     "dispatch": 1,
+     "entry": "packed_matmul_rows2_f32_f16",
+     "error": null,
+     "fallback": true,
+     "format": "q6_K",
+     "grid": [
+      2560,
+      1,
+      1
+     ],
+     "image_sha256": "66cd760a4df5d7d184b19066e3a4451c20f0e2a6ef12c46491ebc2560fafe144",
+     "k": 5120,
+     "m": 2,
+     "n": 10240,
+     "same_as_default": true,
+     "storage": "f32",
+     "workgroup": [
+      256,
+      1,
+      1
+     ]
+    }
+   ],
+   "predictions": 13400,
+   "same_as_default": {
+    "f32 {\"layout\": \"row\"}": 121,
+    "f32 {\"layout\": \"square32\"}": 1075,
+    "f32 {\"layout\": \"square64\"}": 410,
+    "f32 {\"layout\": \"wide128x128\"}": 560
+   }
+  },
+  "resample": "3997c7323ef01c53f912682a77dfa0cd3802b5fbfec42aaf3f95763999104e3c"
+ },
+ "records": {
+  "iq1_s": 11452,
+  "iq2_xxs": 11045,
+  "q1_0": 11105,
+  "q4_K": 11168,
+  "q6_K": 11234
+ },
+ "spec": "581696b8d38e94d79df040313e67d1e69d5c7c93688792acbcd92c92eadca452"
+}

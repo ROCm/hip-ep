@@ -288,6 +288,7 @@ macro(compile_to_bitcode SOURCE_FILE OUTPUT_BC)
                 ${CMAKE_SOURCE_DIR}/include/hip/datatype_abi.h
                 ${CMAKE_SOURCE_DIR}/include/hip/qmoe_abi.h
                 ${CMAKE_SOURCE_DIR}/include/hip/bitwise_abi.h
+                ${CMAKE_SOURCE_DIR}/include/hip/elementwise_abi.h
                 ${CMAKE_SOURCE_DIR}/include/hip/init_config_abi.h
                 ${CMAKE_CURRENT_SOURCE_DIR}/runtime_state_internal.h
                 ${CMAKE_CURRENT_SOURCE_DIR}/transient_arena.h
@@ -574,12 +575,14 @@ if(NOT BUILD_MOCK_RUNTIME)
                            runtime_gated_delta_net_ggml.bc)
         compile_to_bitcode(real/strided_gather.cpp runtime_strided_gather.bc)
         compile_to_bitcode(real/moe_route.cpp runtime_moe_route.bc)
+        compile_to_bitcode(real/ssm_scan.cpp runtime_ssm_scan.bc)
         list(APPEND RUNTIME_BC_MODULES
             ${CMAKE_CURRENT_BINARY_DIR}/runtime_kquant.bc
             ${CMAKE_CURRENT_BINARY_DIR}/runtime_token_major_gqa.bc
             ${CMAKE_CURRENT_BINARY_DIR}/runtime_gated_delta_net_ggml.bc
             ${CMAKE_CURRENT_BINARY_DIR}/runtime_strided_gather.bc
-            ${CMAKE_CURRENT_BINARY_DIR}/runtime_moe_route.bc)
+            ${CMAKE_CURRENT_BINARY_DIR}/runtime_moe_route.bc
+            ${CMAKE_CURRENT_BINARY_DIR}/runtime_ssm_scan.bc)
     endif()
     # Vendor-symbol stubs (see the compile_to_bitcode above) join runtime.bc only
     # when the vendor BLAS/DNN backends are disabled.
