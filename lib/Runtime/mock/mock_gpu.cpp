@@ -328,6 +328,21 @@ int wrap_conv(RuntimeState *state, int32_t op_state_slot, const void *input,
   return 0;
 }
 
+int wrap_conv_channels_last_input(
+    RuntimeState *state, int32_t op_state_slot, const void *input,
+    const void *weights, const void *bias, void *output, int64_t data_type,
+    int64_t spatial_rank, int64_t N, int64_t Cin, int64_t Cout, int64_t in0,
+    int64_t in1, int64_t in2, int64_t out0, int64_t out1, int64_t out2,
+    int64_t k0, int64_t k1, int64_t k2, int64_t s0, int64_t s1, int64_t s2,
+    int64_t p0, int64_t p1, int64_t p2, int64_t dil0, int64_t dil1,
+    int64_t dil2, int64_t group) {
+  MOCK_PRINT("[MOCK] wrap_conv_channels_last_input: ");
+  return wrap_conv(state, op_state_slot, input, weights, bias, output,
+                   data_type, spatial_rank, N, Cin, Cout, in0, in1, in2, out0,
+                   out1, out2, k0, k1, k2, s0, s1, s2, p0, p1, p2, dil0, dil1,
+                   dil2, group);
+}
+
 int wrap_conv_transpose(RuntimeState *state, int32_t op_state_slot,
                         const void *input, int64_t input_n, int64_t input_c,
                         int64_t input_h, int64_t input_w, const void *weights,

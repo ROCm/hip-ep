@@ -63,6 +63,8 @@ inline constexpr const char *kWrapStridedCopyNd = "wrap_strided_copy_nd";
 inline constexpr const char *kWrapConcat = "wrap_concat";
 
 inline constexpr const char *kWrapConv = "wrap_conv";
+inline constexpr const char *kWrapConvChannelsLastInput =
+    "wrap_conv_channels_last_input";
 inline constexpr const char *kWrapConvTranspose = "wrap_conv_transpose";
 inline constexpr const char *kWrapHipblasltMatmul = "wrap_hipblasLtMatmul";
 inline constexpr const char *kWrapMatmulI32 = "wrap_matmul_i32";

@@ -94,7 +94,9 @@ int rankGeneral(const UtGemmShape& s, int id) {
   if (id < base) return -1;
   const int output = s.output < 0 ? s.dtype : s.output;
   if (s.batches < 1 || s.a_group != 1 || s.b_group != 1 || s.ta) return -1;
-  if (s.beta != 0 && !(s.beta == 1 && s.crows == 1 && s.ccols == s.n)) return -1;
+  if (s.beta != 0 && !(s.beta == 1 && ((s.crows == 1 && s.ccols == s.n) ||
+                                       (s.dtype == 0 && s.crows == s.m && s.ccols == 1))))
+    return -1;
   int index = id - base;
   for (int g = 0; g < gemm_gen::kNumCfg; ++g)
     if (gemm_gen::legal(gemm_gen::kCfg[g], s.m, s.n, s.k, s.ta, s.tb, s.dtype, output, s.batches) &&

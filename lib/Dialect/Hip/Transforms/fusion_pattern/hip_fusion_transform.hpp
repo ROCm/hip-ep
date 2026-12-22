@@ -31,6 +31,7 @@
 #include "hip/Dialect/Hip/IR/HipDialect.h"
 
 #include "batch_norm_fusion.hpp"
+#include "conv1x1_channels_last_input.hpp"
 #include "fusion_utils.hpp"
 #include "geglu_fusion.hpp"
 #include "gelu_fusion.hpp"
@@ -1354,6 +1355,9 @@ inline void registerNativeHelpers(mlir::PDLPatternModule &pdlPatterns) {
 /// declines -- which is the whole reason QConvFusion roots at `hip.conv`
 /// rather than at the `hip.quantize_linear` it replaces.
 constexpr unsigned kPatchEmbedConvToGemmBenefit = 5;
+/// Also below the Q/DQ fusions rooted at `hip.conv`; it takes only fp16 1x1
+/// convolutions, which patch-embed declines.
+constexpr unsigned kConv1x1ChannelsLastInputBenefit = 5;
 /// No other pattern roots at `hip.matmul_nbits`.
 constexpr unsigned kMatMulNBitsGroupBenefit = 1;
 
@@ -1403,6 +1407,8 @@ inline mlir::LogicalResult run(mlir::ModuleOp module,
   // add c++ patterns here
   populatePatchEmbedConvToGemmPattern(
       patterns, mlir::PatternBenefit(kPatchEmbedConvToGemmBenefit));
+  populateConv1x1ChannelsLastInputPattern(
+      patterns, mlir::PatternBenefit(kConv1x1ChannelsLastInputBenefit));
   populateMatMulNBitsGroupPattern(
       patterns, mlir::PatternBenefit(kMatMulNBitsGroupBenefit));
   populateSwigluFusionPattern(patterns,

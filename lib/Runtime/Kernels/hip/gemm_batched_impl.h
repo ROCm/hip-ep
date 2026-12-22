@@ -795,7 +795,7 @@ static int gemmGenSelect(int m,int n,int k,int ta,int tb,int in,int out,int batc
   static const int forced=gemmEnvInt("HIPDNN_EP_GEMM_GEN_CFG",-1);
   if(!on||in!=out||(in!=0&&in!=1)||ag!=1||bg!=1||batches<1||!m||!n||!k||
      hipdnn_device_is_wave64())return -1;
-  if(beta!=0.f&&!(beta==1.f&&c&&crows==1&&ccols==n))return -1;
+  if(beta!=0.f&&!(beta==1.f&&c&&((crows==1&&ccols==n)||(in==0&&crows==m&&ccols==1))))return -1;
 #ifdef HIPDNN_UT_RANK_GEMM_ADAPTER
   if(gemmGenRankConfig<0)return -1;
   return gemmGenRankConfig<gemm_gen::kNumCfg&&
@@ -853,6 +853,13 @@ extern "C" int hip_gemm_workspace_size(int m,int n,int k,int ta,int tb,int in,in
   if(count>uint64_t(PTRDIFF_MAX)/sizeof(float)/batches/splits ||
      count>uint64_t(INT_MAX)*256/batches)return -1;
   *bytes=std::max(general,size_t(count)*batches*splits*sizeof(float));return 0;
+}
+
+extern "C" int hip_gemm_general_selected(int m,int n,int k,int ta,int tb,int in,int batches,
+    int row_bias) {
+  static const int marker=0;
+  return gemmGenSelect(m,n,k,ta,tb,in,in,batches,1,1,row_bias?&marker:nullptr,
+                       row_bias?m:1,1,row_bias?1.f:0.f)>=0;
 }
 
 template <typename T,typename Out,bool TA,bool TB>
@@ -1038,8 +1045,9 @@ extern "C" int hip_gemm_strided_batched(void*stream,const void*a,const void*b,co
         (batches==1||((sa|sb)&7)==0));
     if(gid>=0&&aligned) {
       if(gemm_gen::workspaceBytes(gemm_gen::kCfg[gid],m,n,batches)>required)return -1;
+      const int bias=beta==0.f?0:crows==1&&ccols==n?1:2;
       return gemm_gen::launch(gid,static_cast<hipStream_t>(stream),a,b,c,y,m,n,k,tb,alpha,
-          beta!=0.f?1:0,batches,sa,sb,sc,sy,workspace,ta);
+          bias,batches,sa,sb,sc,sy,workspace,ta);
     }
   }
   GemmBatchChoice choice;
