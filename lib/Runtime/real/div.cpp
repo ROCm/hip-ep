@@ -35,6 +35,24 @@ static int div_hipdnn_to_hip_dtype(int64_t hipdnn_type) {
   }
 }
 
+// Broadcast expansion only copies payloads. Use an integer instantiation of
+// the same width so FP16 subnormal bit patterns are not altered by a half
+// typed load/store before the actual division.
+static int div_expand_hip_dtype(int64_t hipdnn_type) {
+  switch (hipdnn_ep_datatype_size(hipdnn_type)) {
+  case 1:
+    return HIP_DTYPE_INT8;
+  case 2:
+    return HIP_DTYPE_INT16;
+  case 4:
+    return HIP_DTYPE_INT32;
+  case 8:
+    return HIP_DTYPE_INT64;
+  default:
+    return -1;
+  }
+}
+
 int wrap_div(RuntimeState *state, void *lhs, void *rhs, void *output,
              int64_t lhs_n, int64_t lhs_c, int64_t lhs_h, int64_t lhs_w,
              int64_t rhs_n, int64_t rhs_c, int64_t rhs_h, int64_t rhs_w,
@@ -100,6 +118,11 @@ int wrap_div(RuntimeState *state, void *lhs, void *rhs, void *output,
 
   if (!lhs_eq_out || !rhs_eq_out) {
     const int64_t elem_bytes = hipdnn_ep_datatype_size(data_type);
+    const int expand_dtype = div_expand_hip_dtype(data_type);
+    if (expand_dtype < 0) {
+      fprintf(stderr, "error: [REAL] wrap_div: unsupported expand data type\n");
+      return -1;
+    }
     const size_t per_side = static_cast<size_t>(out_vol * elem_bytes);
     const size_t needed = per_side * static_cast<size_t>((!lhs_eq_out ? 1 : 0) +
                                                          (!rhs_eq_out ? 1 : 0));
@@ -115,8 +138,8 @@ int wrap_div(RuntimeState *state, void *lhs, void *rhs, void *output,
 
     if (!lhs_eq_out) {
       const int64_t in_lhs[4] = {lhs_n, lhs_c, lhs_h, lhs_w};
-      int rc =
-          hip_expand(stream, lhs, ws_byte, in_lhs, 4, out_shape, 4, hip_dtype);
+      int rc = hip_expand(stream, lhs, ws_byte, in_lhs, 4, out_shape, 4,
+                          expand_dtype);
       if (rc != 0) {
         fprintf(stderr, "error: [REAL] wrap_div: hip_expand(lhs) failed (%d)\n",
                 rc);
@@ -127,8 +150,8 @@ int wrap_div(RuntimeState *state, void *lhs, void *rhs, void *output,
     }
     if (!rhs_eq_out) {
       const int64_t in_rhs[4] = {rhs_n, rhs_c, rhs_h, rhs_w};
-      int rc =
-          hip_expand(stream, rhs, ws_byte, in_rhs, 4, out_shape, 4, hip_dtype);
+      int rc = hip_expand(stream, rhs, ws_byte, in_rhs, 4, out_shape, 4,
+                          expand_dtype);
       if (rc != 0) {
         fprintf(stderr, "error: [REAL] wrap_div: hip_expand(rhs) failed (%d)\n",
                 rc);

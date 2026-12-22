@@ -92,6 +92,39 @@ class TestDiv:
             atol = 1e-5
         compare_outputs(actual, expected, atol=atol, rtol=1e-3)
 
+    def test_div_fp16_broadcast_subnormal(self, model_runner):
+        """Rank-4 broadcast Div preserves finite FP16 subnormal operands."""
+        lhs_shape = [1, 37, 4, 4]
+        rhs_shape = [1, 37, 1, 4]
+        in_tp = np_to_onnx_type(np.float16)
+        A = helper.make_tensor_value_info("A", in_tp, lhs_shape)
+        B = helper.make_tensor_value_info("B", in_tp, rhs_shape)
+        Y = helper.make_tensor_value_info("Y", in_tp, lhs_shape)
+        model = make_model_from_nodes(
+            [helper.make_node("Div", ["A", "B"], ["Y"])], [A, B], [Y]
+        )
+
+        a = np.ones(lhs_shape, dtype=np.float16)
+        b = np.ones(rhs_shape, dtype=np.float16)
+        a[0, 18, :, 1] = np.array(
+            [3.39746475e-6, 1.07288361e-6, 1.07288361e-6, 5.78165054e-6],
+            dtype=np.float16,
+        )
+        b[0, 18, 0, 1] = np.float16(1.23381615e-5)
+        a[0, 24, :, 1] = np.array(
+            [6.97374344e-6, 1.1920929e-6, 1.07288361e-6, 4.76837158e-6],
+            dtype=np.float16,
+        )
+        b[0, 24, 0, 1] = np.float16(1.50203705e-5)
+
+        actual, _ = model_runner.run_sample(model, [a, b])
+        rhs = np.broadcast_to(b, lhs_shape)
+        expected = (a.astype(np.float32) / rhs.astype(np.float32)).astype(
+            np.float16
+        )
+        assert np.isfinite(actual[0]).all()
+        np.testing.assert_allclose(actual[0], expected, atol=1e-3, rtol=1e-3)
+
     def test_div_5d_broadcast(self, model_runner):
         """Rank-5 Div with a broadcast channel axis."""
         lhs_shape = [2, 3, 4, 2, 5]
