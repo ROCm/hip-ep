@@ -34,8 +34,9 @@ from the command line with `hip-torch-runner` (see [torch.export](#torchexport))
   failure, an operation hip-ep does not lower) runs through PyTorch.
   `options={"require_full_compilation": True}` turns that fallback into
   `HipepUnsupportedError`; PyTorch may wrap it in `BackendCompilerFailed`.
-- `HipepError` reports installation, compilation and execution faults. A
-  native failure is never replayed in PyTorch.
+- `HipepError` reports installation, compilation and execution faults, a
+  missing native library included. A native failure is never replayed in
+  PyTorch.
 - Outputs are allocated by PyTorch on the current stream. The native run uses
   that stream and synchronizes it before returning.
 

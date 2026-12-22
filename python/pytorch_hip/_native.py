@@ -118,7 +118,9 @@ def library_path():
     path = Path(override).expanduser() if override else _BUNDLED_LIBRARY
     if not path.is_file():
         source = LIBRARY_ENV if override else "the installed package"
-        raise HipepUnsupportedError(
+        # An installation fault, not an unsupported graph: it must not be
+        # mistaken for a reason to run the graph in PyTorch instead.
+        raise HipepError(
             f"The hip-ep PyTorch backend library is missing from {source}: {path}"
         )
     return path.resolve()

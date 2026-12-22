@@ -80,8 +80,9 @@ def test_executable_maps_native_failures(kwargs, error, message):
 def test_override_library_must_exist(monkeypatch, tmp_path):
     missing = tmp_path / "missing" / "hipep_pytorch.dll"
     monkeypatch.setenv(_native.LIBRARY_ENV, str(missing))
-    with pytest.raises(HipepUnsupportedError, match=_native.LIBRARY_ENV):
+    with pytest.raises(HipepError, match=_native.LIBRARY_ENV) as raised:
         _native.library_path()
+    assert not isinstance(raised.value, HipepUnsupportedError)
 
     missing.parent.mkdir()
     missing.write_bytes(b"")
@@ -92,8 +93,9 @@ def test_bundled_library_is_used_without_override(monkeypatch, tmp_path):
     bundled = tmp_path / "_libs" / "hipep_pytorch.dll"
     monkeypatch.delenv(_native.LIBRARY_ENV, raising=False)
     monkeypatch.setattr(_native, "_BUNDLED_LIBRARY", bundled)
-    with pytest.raises(HipepUnsupportedError, match="installed package"):
+    with pytest.raises(HipepError, match="installed package") as raised:
         _native.library_path()
+    assert not isinstance(raised.value, HipepUnsupportedError)
 
 
 @pytest.mark.parametrize(
