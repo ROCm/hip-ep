@@ -22,9 +22,7 @@
 # row's TTFT, TPS, and prompt-token counts from the same validated snapshot when
 # refreshing this file.
 #
-# Windows Strix Halo runs. Most rows use the v0.5.7 Windows Build artifact.
-# Earlier sources: Windows Build 49051007191 (both Qwen2.5 models),
-# 49376175421 (Gemma 4 26B), and 50822354944 (MiniCPM, text prompts).
+# Each row uses the baseline HIP EP revision unless it specifies a different commit.
 
 snapshot:
   placeholder: false
@@ -60,11 +58,11 @@ prompt_lengths: [128, 2048, 16384]
 # Only the model-card prefill rate uses this, and only because a rate computed
 # from the nominal length would be wrong by 15x on a VLM.
 #
-builds:
-  "9232d3e3": "https://github.com/ROCm/hip-ep/actions/runs/50915089868"
-  "2250c708": "https://github.com/ROCm/hip-ep/actions/runs/49051007191"
-  "4820eef0": "https://github.com/ROCm/hip-ep/actions/runs/49376175421"
-  "6f39032c": "https://github.com/ROCm/hip-ep/actions/runs/50822354944"
+revisions:
+  "9232d3e3": "https://github.com/ROCm/hip-ep/commit/9232d3e3661ea8bc3438d75c8785ad1d540d0749"
+  "2250c708": "https://github.com/ROCm/hip-ep/commit/2250c708ca402176bb28420afa48a69ea6c562aa"
+  "4820eef0": "https://github.com/ROCm/hip-ep/commit/4820eef0cdfad0885fe2c4ed151b74c1e886aea8"
+  "6f39032c": "https://github.com/ROCm/hip-ep/commit/6f39032ced820e706d2438f4ebe2c4a6f0512f99"
 
 lm:
   - id: gpt-oss-120b

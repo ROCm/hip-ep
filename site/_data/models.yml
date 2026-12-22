@@ -17,8 +17,7 @@
 # model only when its public identity and family page can be maintained.
 # Benchmark coverage is recorded separately for each snapshot.
 #
-# `status: Validated` is relative to `snapshot.release` in
-# benchmarks.yml. Demote last release's new models when that moves.
+# `status: New this release` refers to the release in benchmarks.yml.
 #
 # `id` is the join key. Every id used in site/_data/benchmarks.yml must exist
 # here, or that row renders with a bare slug and no model behind it.
@@ -43,11 +42,8 @@
 # row. Keep the two in step by hand. `quant` is what the table sorts and
 # filters on, `precision` is what the family page prints in full.
 #
-# `name` is the base model, not the artifact. The quantized ONNX exports the
-# validation suite actually runs live in AMD-owned Hugging Face repositories
-# that are not all public, so naming the base model plus the quantization is
-# both accurate and linkable. `hf` is the base model's repository.
-# `public_onnx` is the separately verified AMD export from the public download table.
+# `hf` identifies the upstream model on Hugging Face. `public_onnx` identifies
+# the corresponding AMD ONNX download when one is publicly available.
 
 llm:
   - id: gpt-oss-20b

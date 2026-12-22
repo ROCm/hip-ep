@@ -4,11 +4,7 @@ Licensed under the MIT License.
 
 Generation rate for every model in the snapshot, as a horizontal bar chart.
 
-Inline SVG built from _data/benchmarks.yml rather than a charting library: the
-internal appliance cannot be relied on to reach a CDN, vendoring a library to
-draw sixteen rectangles is not a trade worth making, and a committed image file
-would drift from the data the moment a snapshot is refreshed. This way the
-chart and the table underneath it cannot disagree.
+The chart and the accessible results table share _data/benchmarks.yml.
 
 Takes no parameters. It renders nothing at all when the snapshot is a
 placeholder -- a bar chart of zeros is sixteen empty rows that read as a
@@ -82,7 +78,7 @@ bar never touches the value labels and the ticks stay round.
       aria-label="Generation rate for every model in the {{ snap.release }} snapshot, at a {{ quoted_len }}-token prompt">
       <desc>Horizontal bar chart. Every model in the table below, ordered by
         tokens generated per second at a {{ quoted_len }}-token prompt on
-        {{ snap.gpu }}. The table lists the measurements and their builds.</desc>
+        {{ snap.gpu }}. The table lists the measurements and HIP EP revisions.</desc>
 
       {%- for t in (0..tick_count) -%}
       {%- assign tick_val = t | times: 20 -%}
@@ -116,11 +112,7 @@ bar never touches the value labels and the ticks stay round.
 
   <figcaption>
     Tokens generated per second at a {{ quoted_len }}-token prompt, on
-    {{ snap.gpu }}, using builds through {{ snap.release }}. Higher is better. The order is the
-    measured rate at this one prompt length and nothing else — these models
-    differ in size, task and modality, so it is not a ranking of them against
-    each other, and a model that leads here need not lead at
-    {{ site.data.benchmarks.prompt_lengths | last }} tokens.
+    {{ snap.gpu }}. Higher values indicate faster generation for this prompt length.
   </figcaption>
 </figure>
 {%- endunless -%}

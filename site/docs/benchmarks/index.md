@@ -43,9 +43,9 @@ driver, power configuration, or thermal state are not directly comparable.
 
 ## What this page covers
 
-This snapshot uses {{ snap.release }} as its baseline. When a matching run is
-available from an earlier commit, the table links the build used for that
-model. A dash marks a prompt length without a measurement in that run.
+The results use HIP EP {{ snap.release }} and selected earlier revisions.
+The table identifies the revision for each model. A dash indicates that the
+benchmark did not measure that prompt length.
 
 MiniCPM results cover 128- and 2,048-token text prompts.
 
@@ -71,19 +71,19 @@ The benchmarks use prompt lengths of {{ lens | join: ", " }} tokens.
 {% include bench-bars.html %}
 
 {% unless snap.placeholder %}
-TPS at a {{ lens[1] }}-token prompt on {{ snap.gpu }}, using builds through HIP EP {{ snap.release }}. Higher is better. The table
-identifies the build used for each model.
+The chart shows decode throughput at a {{ lens[1] }}-token prompt on
+{{ snap.gpu }}. Higher values indicate faster generation.
 {% endunless %}
 
 <div class="table-scroll" markdown="1">
 
-| Model | Parameters | {% for l in lens %}TTFT {{ l }} (s) | {% endfor %}{% for l in lens %}TPS {{ l }} | {% endfor %}Build |
+| Model | Parameters | {% for l in lens %}TTFT {{ l }} (s) | {% endfor %}{% for l in lens %}TPS {{ l }} | {% endfor %}HIP EP revision |
 |---|---|{% for l in lens %}---:|{% endfor %}{% for l in lens %}---:|{% endfor %}---|
 {% for row in site.data.benchmarks.lm -%}
 {% assign m = catalog | where: "id", row.id | first -%}
 {% assign commit = row.commit | default: snap.commit -%}
-{% assign build = site.data.benchmarks.builds[commit] -%}
-| {{ m.name | default: row.id }} | {{ m.params }} | {% for v in row.ttft %}{{ v | default: "—" }} | {% endfor %}{% for v in row.tps %}{{ v | default: "—" }} | {% endfor %}[{{ commit }}]({{ build }}) |
+{% assign revision = site.data.benchmarks.revisions[commit] -%}
+| {{ m.name | default: row.id }} | {{ m.params }} | {% for v in row.ttft %}{{ v | default: "—" }} | {% endfor %}{% for v in row.tps %}{{ v | default: "—" }} | {% endfor %}[{{ commit }}]({{ revision }}) |
 {% endfor %}
 
 </div>
@@ -99,13 +99,6 @@ count than the total parameter count.
 For vision-language models, TTFT includes the vision encoder. This contributes
 to the higher TTFT often seen at short prompt lengths.
 
-{% comment %}
-This section opened with "Sixteen generative models, and nothing else", i.e.
-with what IS on the page, under a heading promising what is not. Reordered on a
-hip-ep developer's review. Same content, the other way round. The heading it
-was reordered under, "What is not on this page", was later renamed to "Scope"
-by the page owner; the ordering is the part that came from the review.
-{% endcomment %}
 ## Scope
 
 This page covers generative model benchmarks using TTFT and TPS. Other workload

@@ -68,5 +68,5 @@ simply does not appear, and the benchmarks page explains why in one place
 instead of sixteen.
 {%- endcomment -%}
 {%- unless snap.placeholder %}{% if b %}
-- **Benchmark:** {{ b.tps[col] }} tokens/s and {{ b.ttft[col] }} s to first token at a {{ quoted_len }}-token prompt. [Results and build details]({{ '/docs/benchmarks/' | relative_url }})
+- **Benchmark:** {{ b.tps[col] }} tokens/s and {{ b.ttft[col] }} s to first token at a {{ quoted_len }}-token prompt. [Benchmark results and HIP EP revisions]({{ '/docs/benchmarks/' | relative_url }})
 {%- endif %}{% endunless %}
