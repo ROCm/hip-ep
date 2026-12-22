@@ -47,8 +47,7 @@ This snapshot uses {{ snap.release }} as its baseline. When a matching run is
 available from an earlier commit, the table links the build used for that
 model. A dash marks a prompt length without a measurement in that run.
 
-MiniCPM was measured with text prompts. The CI copy and public download have
-matching GenAI configurations. Weight identity is unverified.
+MiniCPM results cover 128- and 2,048-token text prompts.
 
 ## Metrics
 
