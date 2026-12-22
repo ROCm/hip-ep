@@ -20,7 +20,8 @@ with torch.inference_mode():
 ```
 
 It also compiles a `torch.export` program, in Python with `compile_exported` or
-from the command line with `hip-torch-runner` (see [torch.export](#torchexport)).
+from the command line with `hip-torch-runner` (see [torch.export](#torchexport)),
+and serves LLMs through vLLM (see [pytorch_vllm.md](pytorch_vllm.md)).
 
 ## Behavior
 
@@ -219,6 +220,7 @@ console script.
 | `PyTorchPythonUnit` (CTest, run by `build.py`) | PyTorch and pytest in the build's Python; registered only when importable | Option validation, fallback, the ctypes binding against a fake library, library lookup and the HIP-version guard. |
 | `PyTorchPythonUnit`: `test_export.py` | As above; its GPU cases also need ROCm PyTorch, torch-mlir and the native library (installed wheel or `PYTORCH_HIP_LIBRARY`) and skip otherwise | `compile_exported` argument handling and per-signature compilation, `hip-torch-runner` model loading and comparison; on a GPU, a dynamic `.pt2` verified through the runner and run at two batch sizes. |
 | `PyTorchPythonUnit`: `test_attention.py` | As `test_export.py` for the GPU cases | `paged_attention` against an eager float32 reference over prefill and decode, GQA and MHA, with the caches checked slot by slot, and the device status for a bad block id. |
+| `PyTorchPythonUnit`: `test_vllm.py` | As above; the vLLM bindings need an importable vLLM and skip without it | The vLLM plugin; see [pytorch_vllm.md](pytorch_vllm.md#tests). |
 | `test/pytorch/python/test_conv2d.py` | Installed wheel, ROCm PyTorch, torch-mlir, GPU | `torch.compile(backend="hipep")` runs a convolution in hip-ep under strict mode, proven by the native `wrap_conv` diagnostic. |
 
 Run the GPU test from the environment where the wheel is installed:
