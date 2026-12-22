@@ -159,6 +159,49 @@ inputs hold generated data (floats in [-1, 1), small integers), not zeros. An
 integer argument that an attention kernel reads as its count of valid keys
 holds the number of keys, so that the kernel visits every key.
 
+`Metadata.abi_fingerprint` records the runtime ABI the artifact was compiled
+against: `hip::compiler::artifactAbiFingerprint()`
+(`include/hip/Compiler/ArtifactAbiFingerprint.h`), for example
+`abi1;rt=3f2a9c1d0b7e4a55;host=9e01c3aa0d4b7f12;plugins=none`. An LLVM IR
+artifact does not carry the runtime: `LlvmIrJit` links it against the EP's
+embedded `runtime.bc` and any plugin runtime bitcode by symbol name alone, so
+an artifact from another EP build could otherwise bind to functions whose
+signatures changed. The parts are:
+
+- `abi<N>`: `hipdnn::abi::kArtifactAbiEpoch` in `include/hip/artifact_abi.h`.
+  Bump it when generated code and the runtime or EP change what a call means
+  without changing any signature, layout or schema field: an argument's units,
+  a status code, a struct field's meaning, or a contract new generated code
+  relies on, such as the status checks in
+  [Inference Failure Propagation](#inference-failure-propagation).
+- `rt`: computed at build time by `tools/hip-abi-fingerprint` from `runtime.bc`
+  and `schemas/model_metadata.fbs`. It covers the name and LLVM type of every
+  defined function and global with external (or weak) linkage and a C
+  (unmangled) name, plus the schema with comments and whitespace normalized.
+  Function bodies, attributes and initializers are not covered, so a change to
+  the runtime's implementation alone keeps LLVM IR caches valid. Adding an
+  exported runtime function does change it. `linkonce_odr`/`weak_odr` copies
+  are not covered either: they are emitted per target (`__clang_call_terminate`
+  on Linux, UCRT inline `printf` helpers on Windows), and leaving them out lets
+  Linux and Windows builds of the same runtime agree on `rt`. They still
+  disagree if the exported signatures lower differently, for example a struct
+  passed by value or a `long` parameter. Because of this, every runtime or
+  plugin function generated code calls must be an ordinary definition with
+  external linkage, not `inline`: an `inline` C entry point is emitted as
+  `linkonce_odr`, and a change to its signature would not change the
+  fingerprint.
+- `host`: the sizes and offsets of the EP-side boundary structs `tensor_t`,
+  `span_t`, `output_allocator_t` (`custom_op_mlir.hpp`) and
+  `hipdnn_ep_init_config` (`include/hip/init_config_abi.h`).
+- `plugins`: the same interface digest as `rt` for every buffer a compiler
+  plugin contributed with `addRuntimeBitcode`, in registration order, computed
+  when a session starts; `none` when no plugin contributes bitcode.
+
+The level-1 pass records the value and the custom op compares it with its own
+before reading the artifact. A mismatch, or an EPContext with no fingerprint,
+is fatal and names the part that differs; delete the model cache or EPContext
+model and recompile.
+
 ---
 
 ## Schema: Single Source of Truth

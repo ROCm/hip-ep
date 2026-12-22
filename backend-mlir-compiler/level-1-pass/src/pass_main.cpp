@@ -4,6 +4,7 @@
  */
 
 #include "MlirCompiler.h"
+#include "hip/Compiler/ArtifactAbiFingerprint.h"
 #include "hip/Compiler/RocMlir/RocMlirArtifactTarget.h"
 #include "hip/debug_log.h"
 
@@ -195,6 +196,9 @@ static std::string build_metadata_json(const CompilationArtifact &artifact,
   // arch CompilerDriver embedded rocMLIR kernels for (empty if it did not).
   metadata.set_rocmlir_arch(
       hip::compiler::rocMlirArtifactTarget(config.rocMlir));
+  // The runtime this EP links artifacts against; the custom op compares it
+  // with its own before loading the artifact.
+  metadata.set_abi_fingerprint(hip::compiler::artifactAbiFingerprint());
 
   GraphRef graphRef(graph);
 

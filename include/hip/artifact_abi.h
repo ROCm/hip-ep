@@ -56,6 +56,16 @@ inline constexpr const char *kOpStateSet = "hipdnn_ep_op_state_set";
 inline constexpr const char *kMetadataBlobGlobal = "__metadata_blob";
 inline constexpr const char *kMetadataJsonGlobal = "__metadata_json";
 
+// Leading part of the artifact ABI fingerprint
+// (hip/Compiler/ArtifactAbiFingerprint.h). The rest of the fingerprint follows
+// exported runtime signatures, the metadata schema and the EP's boundary struct
+// layouts on its own. Bump this when generated code and the runtime or EP
+// change what a call means without changing any of those: an argument's units,
+// a status code, a struct field's meaning, or a contract the generated code now
+// relies on (for example the per-op status checks). Every cached artifact is
+// then refused and recompiled.
+inline constexpr unsigned kArtifactAbiEpoch = 1;
+
 // Bytes before and after its input that a compiled Winograd conv kernel may
 // read (hip.winograd_conv input_guard_bytes). Defined here because both sides
 // depend on it: the compiler records it on each op, and the runtime's pool

@@ -20,6 +20,12 @@ message Metadata {
   // cache identity does not cover the arch or HIPDNN_EP_ROCMLIR, so the EP
   // refuses to load an artifact whose value differs from the current one.
   string rocmlir_arch = 5;
+  // Runtime ABI the artifact was compiled against
+  // (see hip::compiler::artifactAbiFingerprint). The cache identity does not
+  // cover the EP build, and an LLVM IR artifact is linked against the EP's
+  // runtime by symbol name alone, so the EP refuses to load an artifact whose
+  // value differs from its own, or that has none.
+  string abi_fingerprint = 6;
 }
 
 message Input {

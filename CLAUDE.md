@@ -164,7 +164,7 @@ See [CONTRIBUTING.md](CONTRIBUTING.md) for PR, formatting, AI-disclosure, and co
 - Functions called from generated code require `extern "C"` declarations in `lib/Runtime/hipdnn_ep_runtime.h`.
 - Keep declaration and definition export attributes consistent for runtime sources that are also compiled natively.
 - Runtime bitcode modules rebuild from the compiler's depfile when an included header changes; a header generated at build time must still be listed in the bitcode `DEPENDS` in `lib/Runtime/CMakeLists.txt`.
-- Runtime and custom-kernel changes may leave cached compiled models stale; invalidate the model cache when validating those changes.
+- The EP refuses a cached artifact whose ABI fingerprint (exported runtime signatures, metadata schema, boundary struct layouts, `kArtifactAbiEpoch`) differs from its own; see [docs/design/compiler-runtime-contract.md](docs/design/compiler-runtime-contract.md). Implementation-only runtime and custom-kernel changes are not fingerprinted and may still leave cached compiled models stale; invalidate the model cache when validating those changes.
 
 ### Kernel launch status
 
@@ -201,6 +201,7 @@ design, rewrite examples, and testing.
 ### Change runtime code or ABI
 
 - Keep runtime declarations in the C ABI header.
+- Bump `hipdnn::abi::kArtifactAbiEpoch` (`include/hip/artifact_abi.h`) when a call's meaning changes without any signature or layout change.
 - Verify bitcode dependency tracking.
 - Rebuild and invalidate cached model artifacts before testing.
 - Add a GPU-free runtime unit test when the contract can be exercised without HIP libraries.
