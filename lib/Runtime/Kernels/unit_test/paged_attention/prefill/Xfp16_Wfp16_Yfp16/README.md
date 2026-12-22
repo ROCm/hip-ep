@@ -49,6 +49,22 @@ and conflicts with ranking. Legacy two-field requests are converted and validate
 Exact keys preserve q/past arrays, page geometry/mapping, RoPE/position/options
 and seed. There is no nearest matching across incompatible ragged cases.
 
+Production FP16 runtime lookup (RUNTIME=1 with HIPDNN_UT_PAGED_RUNTIME=1)
+first checks exact capacity and actual-length aliases. On a miss it may reuse
+the nearest measured actual-length alias for one request. Phase, H/G/D,
+page size, window and scale must agree; Q/KV lengths use log2 distance,
+with physical pool/table capacity only breaking ties. Every candidate still
+passes production config validation against the current descriptor. Native
+ragged/seed keys remain exact; capacity bounds are not treated as actual
+lengths. Multi-request and MRoPE aliases keep the previous exact/online route.
+A genuine miss uses the Page tuner, never the ordinary GQA table.
+HIPDNN_PAGED_ATTENTION_LUT_LOG=1 prints cold resolution source, current key,
+measured key and resolver tuple; it is off by default and warm cached calls
+do not print. On a miss the tuple is a default proposal, not the eventual
+tuned configuration. Use the UT final binding for the executed tuple. A compatible-table load message alone does not establish a hit.
+A capacity pre-probe may miss before an actual-length hit; use the final
+source/config binding rather than counting every probe as a call.
+
 Expected rejection and all-empty cases have no timing and retain a CSV row.
 The output threshold inherits the dense leaf: decode relL2<2e-2, prefill <2e-3.
 All FP16 cache writes and untouched inputs/storage are checked bit-exactly.

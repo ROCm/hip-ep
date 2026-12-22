@@ -293,6 +293,66 @@
       "shape": "prefill_B1_H16_G8_D256_P85_S256_M85_q8187_past8192_rope0_rD0_inter0_pos4096_scale1_win1024_cap0_mappermuted_shared0_seed1218_errnone",
       "config": 4,
       "runtime_shape": "prefill_model_b1_t8187_h16_g8_d256_p85_s256_cols85_qbound0_kvbound0_lower0_maxq8187_maxkv16379_window1024_rotary0_scale1_maxpos0_modelookup"
+    },
+    {
+      "phase": "prefill",
+      "shape": "prefill_B1_H16_G8_D256_P23_S256_M23_q1251_past0_rope0_rD0_inter0_pos4096_scale1_win1024_cap0_mappermuted_shared0_seed1218_errnone",
+      "config": 3,
+      "runtime_shape": "prefill_model_b1_t1251_h16_g8_d256_p23_s256_cols23_qbound0_kvbound0_lower0_maxq1251_maxkv1251_window1024_rotary0_scale1_maxpos0_modelookup"
+    },
+    {
+      "phase": "prefill",
+      "shape": "prefill_B1_H24_G4_D256_P151_S256_M151_q101_past34816_rope0_rD0_inter0_pos4096_scale0.0625_win-1_cap0_mappermuted_shared0_seed1218_errnone",
+      "config": 5,
+      "runtime_shape": "prefill_model_b1_t101_h24_g4_d256_p151_s256_cols151_qbound0_kvbound0_lower0_maxq101_maxkv34917_window-1_rotary0_scale0.0625_maxpos0_modelookup"
+    },
+    {
+      "phase": "prefill",
+      "shape": "prefill_B1_H24_G4_D256_P283_S256_M283_q512_past67072_rope0_rD0_inter0_pos4096_scale0.0625_win-1_cap0_mappermuted_shared0_seed1218_errnone",
+      "config": 5,
+      "runtime_shape": "prefill_model_b1_t512_h24_g4_d256_p283_s256_cols283_qbound0_kvbound0_lower0_maxq512_maxkv67584_window-1_rotary0_scale0.0625_maxpos0_modelookup"
+    },
+    {
+      "phase": "prefill",
+      "shape": "prefill_B1_H16_G8_D256_P52_S256_M52_q131_past8192_rope0_rD0_inter0_pos4096_scale1_win1024_cap0_mappermuted_shared0_seed1218_errnone",
+      "config": 3,
+      "runtime_shape": "prefill_model_b1_t131_h16_g8_d256_p52_s256_cols52_qbound0_kvbound0_lower0_maxq131_maxkv8323_window1024_rotary0_scale1_maxpos0_modelookup"
+    },
+    {
+      "phase": "prefill",
+      "shape": "prefill_B1_H24_G4_D256_P23_S256_M23_q340_past2560_rope0_rD0_inter0_pos4096_scale0.0625_win-1_cap0_mappermuted_shared0_seed1218_errnone",
+      "config": 0,
+      "runtime_shape": "prefill_model_b1_t340_h24_g4_d256_p23_s256_cols23_qbound0_kvbound0_lower0_maxq340_maxkv2900_window-1_rotary0_scale0.0625_maxpos0_modelookup"
+    },
+    {
+      "phase": "prefill",
+      "shape": "prefill_B1_H16_G8_D256_P52_S256_M52_q8192_past0_rope0_rD0_inter0_pos4096_scale1_win1024_cap0_mappermuted_shared0_seed1218_errnone",
+      "config": 4,
+      "runtime_shape": "prefill_model_b1_t8192_h16_g8_d256_p52_s256_cols52_qbound0_kvbound0_lower0_maxq8192_maxkv8192_window1024_rotary0_scale1_maxpos0_modelookup"
+    },
+    {
+      "phase": "prefill",
+      "shape": "prefill_B1_H24_G4_D256_P546_S256_M546_q512_past135680_rope0_rD0_inter0_pos4096_scale0.0625_win-1_cap0_mappermuted_shared0_seed1218_errnone",
+      "config": 5,
+      "runtime_shape": "prefill_model_b1_t512_h24_g4_d256_p546_s256_cols546_qbound0_kvbound0_lower0_maxq512_maxkv136192_window-1_rotary0_scale0.0625_maxpos0_modelookup"
+    },
+    {
+      "phase": "decode",
+      "shape": "decode_B1_H24_G4_D256_P283_S256_M283_q1_past67957_rope0_rD0_inter0_pos4096_scale0.0625_win-1_cap0_mappermuted_shared0_seed1218_errnone",
+      "config": 6,
+      "runtime_shape": "decode_model_b1_t1_h24_g4_d256_p283_s256_cols283_qbound0_kvbound0_lower0_maxq1_maxkv67958_window-1_rotary0_scale0.0625_maxpos0_modelookup"
+    },
+    {
+      "phase": "decode",
+      "shape": "decode_B1_H24_G4_D256_P546_S256_M546_q1_past136598_rope0_rD0_inter0_pos4096_scale0.0625_win-1_cap0_mappermuted_shared0_seed1218_errnone",
+      "config": 7,
+      "runtime_shape": "decode_model_b1_t1_h24_g4_d256_p546_s256_cols546_qbound0_kvbound0_lower0_maxq1_maxkv136599_window-1_rotary0_scale0.0625_maxpos0_modelookup"
+    },
+    {
+      "phase": "decode",
+      "shape": "decode_B1_H16_G8_D256_P151_S256_M151_q1_past32491_rope0_rD0_inter0_pos4096_scale1_win1024_cap0_mappermuted_shared0_seed1218_errnone",
+      "config": 8,
+      "runtime_shape": "decode_model_b1_t1_h16_g8_d256_p151_s256_cols151_qbound0_kvbound0_lower0_maxq1_maxkv32492_window1024_rotary0_scale1_maxpos0_modelookup"
     }
   ],
   "configs_v2": [
@@ -343,6 +403,30 @@
       "qw": 0,
       "mt": 1,
       "nd": 2
+    },
+    {
+      "splits": 3,
+      "bkv": 8,
+      "hb": 6,
+      "qw": 0,
+      "mt": 1,
+      "nd": 0
+    },
+    {
+      "splits": 0,
+      "bkv": 0,
+      "hb": 3,
+      "qw": 0,
+      "mt": 0,
+      "nd": 0
+    },
+    {
+      "splits": 3,
+      "bkv": 8,
+      "hb": 2,
+      "qw": 0,
+      "mt": 1,
+      "nd": 0
     }
   ],
   "fallbacks_v2": []
