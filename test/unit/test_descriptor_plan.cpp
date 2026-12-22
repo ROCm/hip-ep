@@ -22,7 +22,7 @@ int g_failures = 0;
   } while (0)
 
 void testRmsNormPlanner() {
-  hip_ep::KernelLaunchPlan p{};
+  hip_ep::KernelLaunchPlan p;
   // gfx1151 narrow wave-per-row fast path on width 128, outer >= 8.
   CHECK(hip_ep::plan_rms_norm(16, 128, 1, 1e-6f, HIP_DTYPE_FLOAT16, 16,
                               "gfx1151", p));
@@ -45,7 +45,7 @@ void testRmsNormPlanner() {
 }
 
 void testSkipRmsNormPlanner() {
-  hip_ep::KernelLaunchPlan p{};
+  hip_ep::KernelLaunchPlan p;
   // Register-resident 1024-wide row (norm4=256 <= 256 -> v1_b256) with in-place
   // residual update.
   CHECK(hip_ep::plan_skip_rms_norm(1, 1024, 1e-6f, HIP_DTYPE_FLOAT16,
@@ -71,7 +71,7 @@ void testSkipRmsNormPlanner() {
 }
 
 void testSwigluPlanner() {
-  hip_ep::KernelLaunchPlan p{};
+  hip_ep::KernelLaunchPlan p;
   CHECK(hip_ep::plan_swiglu(3072, HIP_DTYPE_FLOAT16, false, 16, p));
   CHECK(std::strcmp(p.symbol, "hipep_native_swiglu_vec8_f16") == 0);
   CHECK(p.grid_x == 2u && p.block_x == 256u && p.scalars[0].i64 == 384);
@@ -83,7 +83,7 @@ void testSwigluPlanner() {
 }
 
 void testCastSliceGatherRopePlanners() {
-  hip_ep::KernelLaunchPlan p{};
+  hip_ep::KernelLaunchPlan p;
   char symBuf[48]{};
   CHECK(
       hip_ep::plan_cast(1024, HIP_DTYPE_FLOAT32, HIP_DTYPE_FLOAT16, p, symBuf));
@@ -111,7 +111,7 @@ void testCastSliceGatherRopePlanners() {
 }
 
 void testMatmulNbitsAndGqaPlanners() {
-  hip_ep::KernelLaunchPlan p{};
+  hip_ep::KernelLaunchPlan p;
   CHECK(hip_ep::plan_matmul_nbits_gemv_u4(1, 4096, 1024, 32, false, p));
   CHECK(std::strcmp(p.symbol,
                     "hipep_native_matmul_nbits_gemv_u4_f16_bs64_tn4") == 0);
@@ -123,7 +123,7 @@ void testMatmulNbitsAndGqaPlanners() {
         0);
   CHECK(p.block_x == 128u && p.grid_x == (151936u + 7u) / 8u);
 
-  hip_ep::KernelLaunchPlan kv{}, dec{}, red{};
+  hip_ep::KernelLaunchPlan kv, dec, red;
   uint64_t partialsBytes = 0;
   CHECK(hip_ep::plan_gqa_decode(1, 16, 8, 128, 4096, 4096, -1, 0.0883883f,
                                 false, false, HIP_DTYPE_FLOAT16, kv, dec, red,

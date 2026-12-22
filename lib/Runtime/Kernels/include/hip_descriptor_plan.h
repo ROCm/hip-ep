@@ -23,29 +23,18 @@ namespace hip_ep {
 struct KernelScalarArg {
   enum class Kind : uint8_t { Int32 = 0, Int64 = 1, Float32 = 2 };
   Kind kind = Kind::Int64;
-  union {
-    int32_t i32;
-    int64_t i64;
-    float f32;
-  };
+  int32_t i32 = 0;
+  int64_t i64 = 0;
+  float f32 = 0.0f;
 
   static constexpr KernelScalarArg makeI32(int32_t v) noexcept {
-    KernelScalarArg a{};
-    a.kind = Kind::Int32;
-    a.i32 = v;
-    return a;
+    return KernelScalarArg{Kind::Int32, v, 0, 0.0f};
   }
   static constexpr KernelScalarArg makeI64(int64_t v) noexcept {
-    KernelScalarArg a{};
-    a.kind = Kind::Int64;
-    a.i64 = v;
-    return a;
+    return KernelScalarArg{Kind::Int64, 0, v, 0.0f};
   }
   static constexpr KernelScalarArg makeF32(float v) noexcept {
-    KernelScalarArg a{};
-    a.kind = Kind::Float32;
-    a.f32 = v;
-    return a;
+    return KernelScalarArg{Kind::Float32, 0, 0, v};
   }
 };
 
@@ -61,7 +50,19 @@ struct KernelLaunchPlan {
   uint32_t block_z = 1;
   uint32_t smem_bytes = 0;
   uint32_t num_scalars = 0;
-  KernelScalarArg scalars[kMaxScalars]{};
+  KernelScalarArg scalars[kMaxScalars];
+
+  void reset() noexcept {
+    symbol = nullptr;
+    grid_x = 1;
+    grid_y = 1;
+    grid_z = 1;
+    block_x = 256;
+    block_y = 1;
+    block_z = 1;
+    smem_bytes = 0;
+    num_scalars = 0;
+  }
 
   void addI32(int32_t v) noexcept {
     if (num_scalars < kMaxScalars)
@@ -94,7 +95,7 @@ inline bool plan_rms_norm(int64_t outer, int64_t norm_size, int64_t scale_rows,
   if (static_cast<uint64_t>(outer) > 0x7fffffffULL)
     return false;
 
-  out = KernelLaunchPlan{};
+  out.reset();
   out.block_x = 256;
 
   if (hip_dtype == HIP_DTYPE_FLOAT16) {
@@ -146,7 +147,7 @@ inline bool plan_skip_rms_norm(int64_t outer, int64_t norm_size, float epsilon,
       static_cast<uint64_t>(outer) > 0x7fffffffULL)
     return false;
 
-  out = KernelLaunchPlan{};
+  out.reset();
   out.grid_x = static_cast<uint32_t>(outer);
 
   const size_t elem_bytes = (hip_dtype == HIP_DTYPE_FLOAT16)   ? 2u
@@ -230,7 +231,7 @@ inline bool plan_swiglu(int64_t num_elements, int hip_dtype, bool promote_f32,
     return false;
 
   constexpr int64_t kBlock = 256;
-  out = KernelLaunchPlan{};
+  out.reset();
   out.block_x = static_cast<uint32_t>(kBlock);
 
   if (hip_dtype == HIP_DTYPE_FLOAT16) {
@@ -359,7 +360,7 @@ inline bool plan_cast(int64_t num_elements, int src_dtype, int dst_dtype,
   pos += dlen;
   symbol_storage[pos] = '\0';
 
-  out = KernelLaunchPlan{};
+  out.reset();
   out.symbol = symbol_storage;
   out.block_x = static_cast<uint32_t>(kBlock);
   out.grid_x = static_cast<uint32_t>(blocks);
@@ -425,7 +426,7 @@ inline bool plan_slice(int rank, const int64_t *input_shape,
   if (blocks > 0x7fffffffLL)
     return false;
 
-  out = KernelLaunchPlan{};
+  out.reset();
   out.symbol = sym;
   out.block_x = static_cast<uint32_t>(kBlock);
   out.grid_x = static_cast<uint32_t>(blocks);
@@ -498,7 +499,7 @@ inline bool plan_gather(int64_t outer_size, int64_t axis_size,
   if (blocks > 0x7fffffffLL)
     return false;
 
-  out = KernelLaunchPlan{};
+  out.reset();
   out.symbol = sym;
   out.block_x = static_cast<uint32_t>(kBlock);
   out.grid_x = static_cast<uint32_t>(blocks);
@@ -553,7 +554,7 @@ inline bool plan_rope(int64_t batch_size, int64_t seq_len, int64_t num_heads,
   constexpr int64_t kBlock = 256;
   const int64_t blocks = (total + kBlock - 1) / kBlock;
 
-  out = KernelLaunchPlan{};
+  out.reset();
   out.symbol = sym;
   out.block_x = static_cast<uint32_t>(kBlock);
   out.grid_x = static_cast<uint32_t>(blocks);
@@ -609,7 +610,7 @@ inline bool plan_matmul_nbits_gemv_u4(int64_t M, int64_t N, int64_t K,
   if (gx > 0x7fffffffLL || M > 0xffffLL)
     return false;
 
-  out = KernelLaunchPlan{};
+  out.reset();
   out.symbol = sym;
   out.block_x = bs;
   out.grid_x = static_cast<uint32_t>(gx);
@@ -707,7 +708,7 @@ inline bool plan_gqa_decode(int64_t batch, int64_t num_heads, int64_t kv_heads,
   if (k_splits < 1)
     k_splits = 1;
 
-  kv_update_plan = KernelLaunchPlan{};
+  kv_update_plan.reset();
   kv_update_plan.symbol = "hipep_native_kv_update_f16";
   kv_update_plan.block_x = 256;
   const int64_t kv_elems_per_tok = kv_heads * head_dim;
@@ -722,7 +723,7 @@ inline bool plan_gqa_decode(int64_t batch, int64_t num_heads, int64_t kv_heads,
   kv_update_plan.addI32(static_cast<int32_t>(past_seq));
   kv_update_plan.addI32(static_cast<int32_t>(max_seq));
 
-  flash_decode_plan = KernelLaunchPlan{};
+  flash_decode_plan.reset();
   flash_decode_plan.symbol = decode_sym;
   flash_decode_plan.block_x = static_cast<uint32_t>(hpg * 32);
   flash_decode_plan.grid_x = static_cast<uint32_t>(batch * kv_heads);
@@ -734,7 +735,7 @@ inline bool plan_gqa_decode(int64_t batch, int64_t num_heads, int64_t kv_heads,
   flash_decode_plan.addI32(static_cast<int32_t>(local_window_size));
   flash_decode_plan.addI32(k_splits);
 
-  flash_reduce_plan = KernelLaunchPlan{};
+  flash_reduce_plan.reset();
   flash_reduce_plan.symbol = reduce_sym;
   flash_reduce_plan.block_x = static_cast<uint32_t>(head_dim);
   flash_reduce_plan.grid_x = static_cast<uint32_t>(batch * num_heads);
