@@ -235,9 +235,12 @@ later takes its own `HIP_EP_LOOM_<OPERATOR>_SCHEDULE_DIR`.
 schedule and every legal layout at the corpus shapes and row counts, for
 several training formats that cover the kernel families, under a fixed
 measurement protocol (cold weights, a measured warm-up floor, rocprofv3 kernel
-times, every launch checked against its CPU prediction). The generator keeps
-an entry only where it beats the built-in schedule for every training format
-by more than the measured noise, and `regenerate.py` rebuilds the shipped
+times, every launch checked against its CPU prediction). The generator adds
+or changes an entry only where the new choice beats the built-in schedule for
+every training format by more than the measured noise and is no slower than
+the previous table's choice for any of them. It keeps the previous table's
+choice below a chosen row count (`--previous-below`) and at the points a
+diff-timing found slower (`--keep`). `regenerate.py` rebuilds the shipped
 tables byte for byte from the sources. The operator's
 [Schedules README](../../lib/Loom/Ops/MatmulPacked/Schedules/README.md) has the
 commands and the shipped tables' scores.
@@ -293,7 +296,7 @@ commands and the shipped tables' scores.
 | Identity | a refactor changes no compiled code | compare image and grid-function bytes against the base for every format, storage and corpus shape |
 | Numerics | results meet the arithmetic contract | `Loom.DeviceNumerics*` against float64 and GGML references, golden decodes, production kernels; byte comparison for bitwise claims |
 | Diff-timing | a performance change is faster | every changed point of a fixed corpus sample, base and change in alternating process order, rocprofv3 kernel times, replays for regressions |
-| Held-out set | the gain holds on shapes the change never saw | a set chosen after the change is frozen, scored once |
+| Held-out set | the gain holds on shapes the change never saw | real-model shapes outside every corpus, plan and earlier set, chosen before the change is frozen, revealed after the freeze and scored once |
 
 Comparisons with llama.cpp's Vulkan backend report decode (M = 1) and prefill
 (M = 128 to 512) separately, use both Vulkan builds (with and without integer
@@ -407,8 +410,10 @@ for example a packed matmul followed by a residual add or an activation. The
 recipes already separate the matmul core from its epilogue, so the fused
 kernel is the same recipe with an epilogue argument; the region's arithmetic
 contract is the composition of its operations' contracts. Fusion needs the
-general image (an extra input binding) and a matching rule in the frontend or
-the HIP pipeline that keeps the region together.
+general image (an extra input binding), a matching rule in the frontend or
+the HIP pipeline that keeps the region together, and region ownership in the
+registry: providers own single operations today, while a fusion provider
+claims a group of operations as one unit.
 
 ### More operators
 
