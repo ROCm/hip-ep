@@ -120,7 +120,9 @@ def main():
     )
     args = parser.parse_args()
     processor = json.loads((args.package / "toolchain.json").read_text())["targets"][0]
-    libraries = [f"targets/{processor}_rules.loom", *args.library]
+    # The processor's packaged rules (Ops/MatmulPacked/Schedules/schedules.cmake).
+    rules = f"matmul/schedules/targets/{processor}_rules.loom"
+    libraries = [rules, *args.library]
     with tempfile.TemporaryDirectory(prefix="hip loom prepare ") as tmp:
         for storage in ("f32", "f16"):
             check(args.package, processor, storage, Path(tmp), libraries)
@@ -132,7 +134,7 @@ def main():
             processor,
             "f32",
             row_work,
-            [f"targets/{processor}_rules.loom", row_preference],
+            [rules, row_preference],
         )
     print("hip-loom-prepare: ok")
 

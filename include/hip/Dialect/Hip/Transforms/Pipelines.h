@@ -72,6 +72,12 @@ struct OnnxToHipPipelineOptions
       *this, "resolve-pool-domain-conflicts",
       llvm::cl::desc("Resolve device pool domain conflicts across calls"),
       llvm::cl::init(true)};
+  Option<bool> demoteF64{
+      *this, "demote-f64",
+      llvm::cl::desc(
+          "Demote f64 tensors to f32 inside functions with no f64 boundary "
+          "(default: true)"),
+      llvm::cl::init(true)};
 };
 
 /// Pipeline options for the HIP-to-LLVM lowering pipeline.
@@ -121,7 +127,7 @@ void buildGgmlToHipPipeline(OpPassManager &pm,
 /// work between the two -- the rocMLIR path outlines kernels and compiles them
 /// there, which has to happen on tensor-level HIP IR before the tail
 /// bufferizes.
-void buildOnnxToHipPipelineHead(OpPassManager &pm);
+void buildOnnxToHipPipelineHead(OpPassManager &pm, bool demoteF64 = true);
 
 /// Build the ONNX-to-HIP compilation pipeline.
 ///
@@ -167,6 +173,12 @@ struct HipdnnPipelineOptions
   Option<bool> resolvePoolDomainConflicts{
       *this, "resolve-pool-domain-conflicts",
       llvm::cl::desc("Resolve device pool domain conflicts across calls"),
+      llvm::cl::init(true)};
+  Option<bool> demoteF64{
+      *this, "demote-f64",
+      llvm::cl::desc(
+          "Demote f64 tensors to f32 inside functions with no f64 boundary "
+          "(default: true)"),
       llvm::cl::init(true)};
 };
 

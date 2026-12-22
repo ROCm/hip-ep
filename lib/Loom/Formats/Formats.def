@@ -7,7 +7,7 @@
 // The type id is the value the recipes switch on (projection.format); the
 // block layout must match hip.matmul_packed's (hip/Dialect/Hip/IR/
 // BlockEncodings.h). Read by the C++ compiler and by
-// schedules/schedule_encodings.py.
+// Ops/MatmulPacked/Schedules/generator/schedule_encodings.py.
 HIP_LOOM_PACKED_DECODER("q4_0", 2, 18, 32, true)
 HIP_LOOM_PACKED_DECODER("q4_1", 3, 20, 32, false)
 HIP_LOOM_PACKED_DECODER("q5_0", 6, 22, 32, true)

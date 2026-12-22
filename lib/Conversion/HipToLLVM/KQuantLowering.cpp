@@ -507,6 +507,60 @@ struct MoeRouteOpLowering : public ConvertOpToLLVMPattern<MoeRouteOp> {
   }
 };
 
+/// The rows of states, the sequences and tokens, the heads and their width,
+/// the groups and the state width.
+struct SsmScanOpLowering : public ConvertOpToLLVMPattern<SsmScanOp> {
+  using ConvertOpToLLVMPattern::ConvertOpToLLVMPattern;
+
+  LogicalResult
+  matchAndRewrite(SsmScanOp op, OpAdaptor adaptor,
+                  ConversionPatternRewriter &rewriter) const override {
+    Location loc = op.getLoc();
+    auto statesType = cast<MemRefType>(op.getStates().getType());
+    auto xType = cast<MemRefType>(op.getX().getType());
+    auto bType = cast<MemRefType>(op.getB().getType());
+    // x, B and C as their first elements and their sequence and token
+    // strides: they may be columns of one packed row.
+    SmallVector<Value> scalars{
+        getMemRefDimSize(statesType, 0, adaptor.getStates(), rewriter, loc),
+        getMemRefDimSize(xType, 0, adaptor.getX(), rewriter, loc),
+        getMemRefDimSize(xType, 1, adaptor.getX(), rewriter, loc),
+        createI64(rewriter, loc, xType.getDimSize(2)),
+        createI64(rewriter, loc, xType.getDimSize(3)),
+        createI64(rewriter, loc, bType.getDimSize(2)),
+        createI64(rewriter, loc, statesType.getDimSize(3))};
+    for (auto [value, descriptor] : {std::pair{op.getX(), adaptor.getX()},
+                                     {op.getB(), adaptor.getB()},
+                                     {op.getC(), adaptor.getC()}}) {
+      Value data =
+          extractMemRefDataPtr(descriptor, cast<MemRefType>(value.getType()),
+                               getTypeConverter(), rewriter, loc);
+      if (!data)
+        return rewriter.notifyMatchFailure(op, "unsupported element type");
+      MemRefDescriptor memref(descriptor);
+      scalars.push_back(data);
+      scalars.push_back(memref.stride(rewriter, loc, 0));
+      scalars.push_back(memref.stride(rewriter, loc, 1));
+    }
+    // An optional operand's pointer, or null.
+    auto optional = [&](Value operand, Value converted) -> Value {
+      return operand ? extractContiguousMemRefPtr(converted, rewriter, loc)
+                     : LLVM::ZeroOp::create(rewriter, loc, getPtrType())
+                           .getResult();
+    };
+    const bool finalStates = op.getOutputs().size() == 2;
+    scalars.push_back(optional(op.getSkip(), adaptor.getSkip()));
+    scalars.push_back(optional(op.getDtBias(), adaptor.getDtBias()));
+    scalars.push_back(
+        optional(finalStates ? op.getOutputs()[1] : Value(),
+                 finalStates ? adaptor.getOutputs()[1] : Value()));
+    return callWrapper(op, kWrapSsmScan, adaptor.getCtx(),
+                       {adaptor.getStates(), adaptor.getDt(), adaptor.getA(),
+                        adaptor.getIds(), adaptor.getOutputs()[0]},
+                       scalars, rewriter);
+  }
+};
+
 // The cache shape gives C, G and D; the query B, S and H; the mask's batch is
 // 1 or B. The mask's and the output's S go along for the wrapper to check
 // against the query's.
@@ -564,13 +618,15 @@ struct TokenMajorGqaOpLowering
 
 void populateKQuantLoweringPatterns(const LLVMTypeConverter &converter,
                                     RewritePatternSet &patterns) {
-  patterns.add<QuantizeQ8_1OpLowering, SkipRmsNormQ8_1OpLowering,
-               KQuantMatmulOpLowering, KQuantMatmulQ8_1OpLowering,
-               KQuantSwigluQ8_1OpLowering, MoeRouteOpLowering,
-               KQuantMulMatIdQ8_1OpLowering, KQuantMulMatIdSwigluQ8_1OpLowering,
-               KQuantMulMatIdWeightedSumQ8_1OpLowering, KQuantGetRowsOpLowering,
-               GatedDeltaNetGgmlOpLowering, GatedDeltaNetGgmlCacheOpLowering,
-               StridedGatherOpLowering, TokenMajorGqaOpLowering>(converter);
+  patterns
+      .add<QuantizeQ8_1OpLowering, SkipRmsNormQ8_1OpLowering,
+           KQuantMatmulOpLowering, KQuantMatmulQ8_1OpLowering,
+           KQuantSwigluQ8_1OpLowering, MoeRouteOpLowering,
+           KQuantMulMatIdQ8_1OpLowering, KQuantMulMatIdSwigluQ8_1OpLowering,
+           KQuantMulMatIdWeightedSumQ8_1OpLowering, KQuantGetRowsOpLowering,
+           GatedDeltaNetGgmlOpLowering, GatedDeltaNetGgmlCacheOpLowering,
+           StridedGatherOpLowering, SsmScanOpLowering, TokenMajorGqaOpLowering>(
+          converter);
 }
 
 } // namespace hip
