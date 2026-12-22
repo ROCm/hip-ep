@@ -159,6 +159,47 @@ func.func @post_norm(%x: tensor<1x1x2x8xf32, #rows>,
 #weights = #ggml.layout<ne = [4, 2, 1, 1], nb = [4, 16, 32, 32], offset = 0>
 #rows = #ggml.layout<ne = [8, 2, 1, 1], nb = [4, 32, 64, 64], offset = 0>
 #gamma = #ggml.layout<ne = [8, 4, 1, 1], nb = [4, 32, 128, 128], offset = 0>
+
+// The streams read before the norm's scale, where the fused operation would
+// define them: the post mix and the norm stay two operations.
+
+// CHECK-LABEL: func.func @post_norm_early_reader(
+// CHECK-NOT: hip.hyper_connection_post_mix_norm
+// CHECK: %[[STREAMS:.*]] = hip.hyper_connection_post_mix(
+// CHECK: %[[EARLY:.*]] = hip.mul(%{{.*}}) ins(%[[STREAMS]],
+// CHECK: %[[NORMED:.*]] = hip.rms_norm(%{{.*}}) ins(%[[STREAMS]],
+// CHECK: return %[[EARLY]], %[[NORMED]]
+func.func @post_norm_early_reader(%x: tensor<1x1x2x8xf32, #rows>,
+                                  %res: tensor<1x2x4x8xf32, #streams>,
+                                  %z: tensor<1x1x2x4xf32, #weights>,
+                                  %gamma: tensor<1x1x4x8xf32, #gamma>)
+    -> (tensor<1x2x4x8xf32, #streams>, tensor<1x2x4x8xf32, #streams>) {
+  %q = ggml.scale %z {scale = 0.25 : f32, bias = 0.0 : f32}
+    : (tensor<1x1x2x4xf32, #weights>) -> tensor<1x1x2x4xf32, #weights>
+  %s = ggml.unary %q {unary_kind = #ggml.unary_kind<sigmoid>}
+    : (tensor<1x1x2x4xf32, #weights>) -> tensor<1x1x2x4xf32, #weights>
+  %w = ggml.scale %s {scale = 2.0 : f32, bias = 0.0 : f32}
+    : (tensor<1x1x2x4xf32, #weights>) -> tensor<1x1x2x4xf32, #weights>
+  %r = ggml.dsv4_hc_post %x, %res, %w
+    : (tensor<1x1x2x8xf32, #rows>, tensor<1x2x4x8xf32, #streams>,
+       tensor<1x1x2x4xf32, #weights>)
+      -> tensor<1x2x4x8xf32, #streams>
+  %early = ggml.scale %r {scale = 3.0 : f32, bias = 0.0 : f32}
+    : (tensor<1x2x4x8xf32, #streams>) -> tensor<1x2x4x8xf32, #streams>
+  %n = ggml.rms_norm %r {epsilon = 1.0e-6 : f32}
+    : (tensor<1x2x4x8xf32, #streams>) -> tensor<1x2x4x8xf32, #streams>
+  %m = "ggml.mul"(%n, %gamma)
+    : (tensor<1x2x4x8xf32, #streams>, tensor<1x1x4x8xf32, #gamma>)
+      -> tensor<1x2x4x8xf32, #streams>
+  return %early, %m : tensor<1x2x4x8xf32, #streams>, tensor<1x2x4x8xf32, #streams>
+}
+
+// -----
+
+#streams = #ggml.layout<ne = [8, 4, 2, 1], nb = [4, 32, 128, 256], offset = 0>
+#weights = #ggml.layout<ne = [4, 2, 1, 1], nb = [4, 16, 32, 32], offset = 0>
+#rows = #ggml.layout<ne = [8, 2, 1, 1], nb = [4, 32, 64, 64], offset = 0>
+#gamma = #ggml.layout<ne = [8, 4, 1, 1], nb = [4, 32, 128, 128], offset = 0>
 #product = #ggml.layout<ne = [12, 2, 1, 1], nb = [4, 48, 96, 96], offset = 0>
 #inject = #ggml.layout<ne = [4, 2, 1, 1], nb = [4, 48, 96, 96], offset = 32>
 

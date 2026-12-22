@@ -15,6 +15,7 @@
 #include "GgmlToHipUtils.h"
 
 #include "mlir/Dialect/Tensor/IR/Tensor.h"
+#include "mlir/IR/Dominance.h"
 #include "mlir/IR/IRMapping.h"
 
 namespace mlir::hip {
@@ -198,6 +199,12 @@ struct FuseHcPostNorm final : OpRewritePattern<ggml::MulOp> {
     FailureOr<Value> context = getHipContext(mul, rewriter);
     if (failed(context))
       return failure();
+    // The fused operation defines the streams at `mul`: no other reader of
+    // them may come before it.
+    DominanceInfo dominance(mul->getParentOfType<func::FuncOp>());
+    for (Operation *user : post.getResult().getUsers())
+      if (user != norm && !dominance.properlyDominates(mul, user))
+        return failure();
 
     const Location loc = mul.getLoc();
     const OpFoldResult one = rewriter.getIndexAttr(1);
