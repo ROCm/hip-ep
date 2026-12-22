@@ -295,6 +295,8 @@ int hipdnn_ep_state_cleanup(RuntimeState *state);
 void *hipdnn_ep_state_get_stream(RuntimeState *state);
 int hipdnn_ep_set_ggml_q40_runner(RuntimeState *state,
                                   const hipdnn_ggml_q40_runner *runner);
+const hipdnn_ggml_q40_runner *
+hipdnn_ep_state_get_ggml_q40_runner(RuntimeState *state);
 
 // Current inference session stream (hipStream_t as void*), set per Compute by
 // hipdnn_ep_runtime_begin_compute. Lets ABI-fixed runtime helpers that don't

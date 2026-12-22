@@ -869,13 +869,13 @@ int wrap_kquant_matmul(RuntimeState *state, const float *activation,
       std::fprintf(stderr, "error: wrap_kquant_matmul: null HIP stream\n");
       return -1;
     }
-    if (mappedFormat == HIP_KQUANT_FORMAT_Q4_0 && state->ggml_q40_runner.run) {
+    const auto *q40Runner = hipdnn_ep_state_get_ggml_q40_runner(state);
+    if (mappedFormat == HIP_KQUANT_FORMAT_Q4_0 && q40Runner && q40Runner->run) {
       int64_t rows = 0;
       if (!hipdnn_ep::kquant::checkedMultiply(M, batchCount, rows))
         return -1;
-      return state->ggml_q40_runner.run(state->ggml_q40_runner.owner, stream,
-                                        activation, packedWeights, output, rows,
-                                        N, K);
+      return q40Runner->run(q40Runner->owner, stream, activation, packedWeights,
+                            output, rows, N, K);
     }
     void *q8Scratch = nullptr;
     size_t q8DataBytes = 0;

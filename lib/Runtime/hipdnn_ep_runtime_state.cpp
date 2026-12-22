@@ -1589,6 +1589,11 @@ extern "C"
   return 0;
 }
 
+const hipdnn_ggml_q40_runner *
+hipdnn_ep_state_get_ggml_q40_runner(RuntimeState *state) {
+  return state ? &state->ggml_q40_runner : nullptr;
+}
+
 void *hipdnn_ep_state_get_stream(RuntimeState *state) {
   return state ? static_cast<void *>(state->stream) : nullptr;
 }
