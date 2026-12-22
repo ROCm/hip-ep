@@ -692,6 +692,22 @@ empty group becomes the nearest answer of every request in that group. The F32
 exact-only family 10 for the same reason (imported as a legacy point it moved
 F32 4096x3840x6912 from 0.81x to 1.05x of hipBLASLt).
 
+### SD 1.5 1x1 convolutions (2026-12-22)
+
+`wrap_conv` runs an fp16 1x1 convolution as `Y[n] = W * X[n] + bias` (M = Cout,
+N = H*W, K = Cin, W shared through a zero batch stride, bias as an [M,1] C)
+when the key has an exact general-family point. The 14 NN keys of the SD 1.5
+UNet's 46 1x1 convolutions (512x512, batch 2) and the 4 NT keys of its
+`proj_out` convolutions read channels-last were ranked on xsjnucstrhalo08
+(Radeon 8060S) with the native flow. The importable evidence is the tight
+B = 2 layout; the zero-stride (`_sa0`) and [M,1]-bias (`_bias_crows<M>_ccols1`)
+runs of the same keys were measured alongside: the imported winners are within
+1.4% of the zero-stride winners summed over the 18 keys, and every biased
+candidate passed the CPU check. 18 points and 5 configs are added; no existing
+point or config changes. Summed over one call per NN key and weighted by its
+count in the UNet, the winners take 3.05 ms against 5.25 ms for
+`conv1x1_wmma_kernel` on the same board.
+
 ## Generating the table
 
 The 2026-10-23 gfx1151 WMMA refresh used checked REALTIME medians of the final product

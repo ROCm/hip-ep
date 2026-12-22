@@ -365,16 +365,19 @@ struct Case {
 // `family` is the general family the call must take (1..10), or 0 when it
 // must stay on the existing routes. `bias`: 0 none, 1 beta = 1 with C [1,N]
 // (the fused general-family bias), 2 beta = 0.5 with C [1,N], 3 beta = 1
-// with a full C [M,N]. Every case also passes the full CPU check.
+// with a full C [M,N], 4 beta = 1 with C [M,1] and A and C shared by every
+// batch (a 1x1 convolution, see wrap_conv). Every case also passes the full
+// CPU check.
 struct RouteCase {
   int m, n, k, ta, tb, batches, a_group, bias, family, tier;
   const char* name;
 };
 
 static Case routeToCase(const RouteCase& r) {
-  Case t{r.m, r.n, r.k, r.ta, r.tb, r.bias == 3 ? r.m : 1, -1, 1.0f,
-         r.bias == 0 ? 0.0f : r.bias == 2 ? 0.5f : 1.0f, r.name, r.batches,
-         r.a_group, 1};
+  Case t{r.m, r.n, r.k, r.ta, r.tb, r.bias >= 3 ? r.m : 1, r.bias == 4 ? 1 : -1,
+         1.0f, r.bias == 0 ? 0.0f : r.bias == 2 ? 0.5f : 1.0f, r.name,
+         r.batches, r.a_group, 1};
+  if (r.bias == 4) t.sa = t.sc = 0;
   return t;
 }
 
@@ -682,6 +685,9 @@ static const RouteCase kRoutes[] = {
     {7664, 128, 2880, 0, 0, 1, 1, 0, 8, 1, "gen-nnl"},             // G04 gpt-oss router
     {1, 288, 4096, 0, 0, 1, 1, 2, 0, 1, "gate-beta"},           // beta != 1 is not fused
     {125, 128, 2880, 0, 0, 1, 1, 3, 0, 1, "gate-full-c"},       // full C [M,N] is not fused
+    {320, 4096, 320, 0, 0, 2, 1, 4, 8, 1, "gen-nnl-rowbias"},   // SD 1.5 1x1 conv 320 @ 64x64
+    {1280, 64, 1280, 0, 0, 2, 1, 4, 7, 1, "gen-wmma2-rowbias"}, // SD 1.5 1x1 conv 1280 @ 8x8, split K
+    {320, 4096, 320, 0, 1, 2, 1, 4, 1, 2, "gen-wmma-nt-rowbias"},
     {1, 128, 2880, 0, 0, 1, 1, 1, 2, 2, "gen-gemv-bias"},
     {1, 288, 4096, 0, 0, 1, 1, 1, 9, 2, "gen-gemvs-bias"},
     {128, 3840, 640, 0, 0, 1, 1, 0, 1, 2, "gen-wmma"},
