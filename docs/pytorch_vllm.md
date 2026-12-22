@@ -4,6 +4,8 @@ Licensed under the MIT License.
 -->
 # Serving with vLLM (`pytorch-hip` plugin)
 
+> This is a prototype. Read [Prototype status](#prototype-status) first.
+
 The `pytorch-hip` wheel contains a vLLM platform plugin. With it, vLLM compiles
 the model's non-attention subgraphs with hip-ep (the same path as
 [`torch.compile(backend="hipep")`](pytorch_compile_backend.md)) and runs
@@ -112,6 +114,57 @@ inputs, not as constants. Quantized models are not supported: their custom ops
 do not compile. Other limits are those of the PyTorch frontend; see
 [pytorch-frontend.md](design/pytorch-frontend.md).
 
+## Prototype status
+
+One model has run end to end: Qwen3-0.6B in FP16 on Windows, three prompts of 16
+greedy tokens, equal to Hugging Face Transformers. Every compiled subgraph ran in
+hip-ep. That run used the replacements listed in
+[examples/vllm_windows_prototype](../examples/vllm_windows_prototype/README.md),
+so it covers the compiler and the attention backend, but not:
+
+- **The platform and vLLM's GPU worker.** `VLLM_PLUGINS=hipep` has not been run
+  with a model, on Linux or on Windows. The platform's contracts are only unit
+  tested.
+- **The C++ changes.** The dynamic `index_select` lowering and
+  `hipep_pytorch_paged_attention`, with their LIT and ABI tests, have not been
+  compiled. The run replaced both.
+- **Speed.** Nothing has been benchmarked.
+
+Known gaps:
+
+- Warm-up fails; see below.
+- BF16 models are refused, and hip-ep does not lower BF16 `aten.mm` either.
+- vLLM's `fuse_*` graph passes were off in the run. The platform leaves them
+  alone, and their fused ops are not lowered.
+- Every start compiles again. The run needed 6 native compilations.
+
+### Warm-up
+
+Before serving, vLLM runs dummy batches to compile the graphs and to warm the
+kernels. The attention kernel is expected to reject them with status 8
+(`HIP_PAGED_ATTENTION_WRITE_CONFLICT`), which stops the start. The Windows run
+hit this and skips warm-up.
+
+1. A dummy batch owns no cache blocks. vLLM's `get_dummy_block_tables` returns
+   zeros, so every page of every request is block 0, the reserved null block.
+2. vLLM marks the batch as "store nothing" in a second tensor: its
+   `get_dummy_slot_mappings` fills the slot mapping with -1. vLLM's own backends
+   write through that mapping, so they write nothing.
+3. hip-ep's backend does not read the slot mapping. Its kernel computes where to
+   write from the block table and the past lengths. Two requests, or one request
+   longer than a block, then write the same slots of block 0.
+4. The kernel checks for overlapping writes before it stores anything, because
+   for a real batch they mean a corrupt cache. It is right to refuse.
+
+The memory-profiling pass is not affected: it runs without attention metadata,
+and the backend returns zeros.
+
+The fix belongs in the attention backend: detect a dummy batch and return zeros,
+as in profiling. The slot mapping is a device tensor, so testing it in each step
+would add a readback. Testing it only after a status 8 avoids that: if every
+slot is -1, the batch was a dummy and the status can be cleared. Attention
+kernels would then not be warmed, but the subgraphs would be compiled.
+
 ## Troubleshooting
 
 | Symptom | Cause |
@@ -121,6 +174,7 @@ do not compile. Other limits are those of the PyTorch frontend; see
 | `hip-ep cannot compile the subgraph ...` | The message carries the lowering failure. Report it, or set `PYTORCH_HIP_VLLM_FALLBACK=1` to run that subgraph in PyTorch. |
 | `needs the KV cache in the LHBNC layout` | `VLLM_KV_CACHE_LAYOUT` is set; unset it. |
 | `The hip-ep PyTorch backend library is missing` | The wheel's native library is absent; set `PYTORCH_HIP_LIBRARY` for a build tree. |
+| Status 8 at startup | vLLM's warm-up; see [Warm-up](#warm-up). |
 | Slow start | Each distinct subgraph is compiled natively on every start, per range; there is no on-disk cache. Check `compile_stats()` for `reused`. |
 
 ## Tests
