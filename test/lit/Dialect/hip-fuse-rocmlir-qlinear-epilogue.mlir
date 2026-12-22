@@ -387,3 +387,77 @@ func.func @main_graph(%ctx: !hip.context, %x: tensor<1x2x4x4xui8>,
           saturate = 1 : i64} : tensor<1x2x4x4xui8>
   return %o, %y : tensor<1x2x4x4xui8>, tensor<1x2x4x4xui8>
 }
+
+// -----
+
+// Residual add whose skip side also feeds a conv: hip-rocmlir-prepare-quant
+// retypes the skip to i8 with its zero point lowered by 128, while the conv
+// result and the add result stay ui8. The add still takes the QLinearAdd form
+// in ui8 codes: the kernel adds 128 back to the skip before scaling it, so
+// the constants are those of the all-ui8 residual add above.
+
+// CHECK-LABEL: func.func @mlir_{{[a-z0-9_]*}}_dequantize_linear_add_quantize_linear_{{[0-9]+}}
+// CHECK-SAME: (%[[S:[^:]*]]: tensor<1x2x4x4xi8>, {{.*}}) -> tensor<1x2x4x4xui8>
+// CHECK: %[[Y:.*]] = hip.quantize_linear
+// CHECK: %[[YF:.*]] = hip.cast(%{{.*}}) ins(%[[Y]] :
+// CHECK: %[[A:.*]] = hip.mul(%{{.*}}) ins(%[[YF]], %{{.*}} :
+// CHECK: %[[SF:.*]] = hip.cast(%{{.*}}) ins(%[[S]] : tensor<1x2x4x4xi8>)
+// CHECK: %[[C128:.*]] = hip.constant {value = dense<1.280000e+02> : tensor<f32>}
+// CHECK: %[[SU:.*]] = hip.add(%{{.*}}) ins(%[[SF]], %[[C128]] :
+// CHECK: %[[SS:.*]] = hip.mul(%{{.*}}) ins(%[[SU]], %{{.*}} :
+// CHECK: %[[FIXED:.*]] = hip.constant {value = dense<-6.200000e+01> : tensor<f32>}
+// CHECK: %[[BP:.*]] = hip.add(%{{.*}}) ins(%[[SS]], %[[FIXED]] :
+// CHECK: %[[SUM:.*]] = hip.add(%{{.*}}) ins(%[[A]], %[[BP]] :
+// CHECK: %[[Z0:.*]] = hip.constant {value = dense<0> : tensor<ui8>}
+// CHECK: %[[OUT:.*]] = hip.quantize_linear(%{{.*}}) ins(%[[SUM]], %{{.*}}) zero_point(%[[Z0]] : tensor<ui8>)
+// CHECK-NOT: hip.dequantize_linear
+// CHECK: return %[[OUT]]
+
+// CHECK-LABEL: func.func @main_graph
+// CHECK-NOT: hip.dequantize_linear
+// CHECK: hip.rocmlir
+func.func @main_graph(%ctx: !hip.context, %x: tensor<1x2x4x4xui8>)
+    -> tensor<1x2x4x4xui8> {
+  %xs = hip.constant {value = dense<0.5> : tensor<f32>} : tensor<f32>
+  %xz = hip.constant {value = dense<0> : tensor<ui8>} : tensor<ui8>
+  %w = hip.constant {value = dense<1> : tensor<2x2x1x1xi8>} : tensor<2x2x1x1xi8>
+  %ws = hip.constant {value = dense<0.25> : tensor<f32>} : tensor<f32>
+  %wz = hip.constant {value = dense<0> : tensor<i8>} : tensor<i8>
+  %ss = hip.constant {value = dense<0.125> : tensor<f32>} : tensor<f32>
+  %sz = hip.constant {value = dense<4> : tensor<ui8>} : tensor<ui8>
+  %se = tensor.empty() : tensor<1x2x4x4xui8>
+  %s = hip.qlinear_conv(%ctx) ins(%x, %xs, %xz, %w, %ws, %wz, %ss, %sz :
+         tensor<1x2x4x4xui8>, tensor<f32>, tensor<ui8>, tensor<2x2x1x1xi8>,
+         tensor<f32>, tensor<i8>, tensor<f32>, tensor<ui8>)
+         outs(%se : tensor<1x2x4x4xui8>)
+         {dilations = [1, 1], group = 1 : i64, kernel_shape = [1, 1],
+          pads = [0, 0, 0, 0], strides = [1, 1]} : tensor<1x2x4x4xui8>
+  %ys = hip.constant {value = dense<0.25> : tensor<f32>} : tensor<f32>
+  %yz = hip.constant {value = dense<128> : tensor<ui8>} : tensor<ui8>
+  %ye = tensor.empty() : tensor<1x2x4x4xui8>
+  %y = hip.qlinear_conv(%ctx) ins(%s, %ss, %sz, %w, %ws, %wz, %ys, %yz :
+         tensor<1x2x4x4xui8>, tensor<f32>, tensor<ui8>, tensor<2x2x1x1xi8>,
+         tensor<f32>, tensor<i8>, tensor<f32>, tensor<ui8>)
+         outs(%ye : tensor<1x2x4x4xui8>)
+         {dilations = [1, 1], group = 1 : i64, kernel_shape = [1, 1],
+          pads = [0, 0, 0, 0], strides = [1, 1]} : tensor<1x2x4x4xui8>
+  %fe0 = tensor.empty() : tensor<1x2x4x4xf32>
+  %da = hip.dequantize_linear(%ctx) ins(%y, %ys : tensor<1x2x4x4xui8>, tensor<f32>)
+          zero_point(%yz : tensor<ui8>) outs(%fe0 : tensor<1x2x4x4xf32>)
+          {axis = 1 : i64, block_size = 0 : i64} : tensor<1x2x4x4xf32>
+  %fe1 = tensor.empty() : tensor<1x2x4x4xf32>
+  %db = hip.dequantize_linear(%ctx) ins(%s, %ss : tensor<1x2x4x4xui8>, tensor<f32>)
+          zero_point(%sz : tensor<ui8>) outs(%fe1 : tensor<1x2x4x4xf32>)
+          {axis = 1 : i64, block_size = 0 : i64} : tensor<1x2x4x4xf32>
+  %ae = tensor.empty() : tensor<1x2x4x4xf32>
+  %a = hip.add(%ctx) ins(%da, %db : tensor<1x2x4x4xf32>, tensor<1x2x4x4xf32>)
+         outs(%ae : tensor<1x2x4x4xf32>) -> tensor<1x2x4x4xf32>
+  %os = hip.constant {value = dense<0.5> : tensor<f32>} : tensor<f32>
+  %oz = hip.constant {value = dense<3> : tensor<ui8>} : tensor<ui8>
+  %oe = tensor.empty() : tensor<1x2x4x4xui8>
+  %o = hip.quantize_linear(%ctx) ins(%a, %os : tensor<1x2x4x4xf32>, tensor<f32>)
+         zero_point(%oz : tensor<ui8>) outs(%oe : tensor<1x2x4x4xui8>)
+         {axis = 1 : i64, block_size = 0 : i64, precision = 0 : i64,
+          saturate = 1 : i64} : tensor<1x2x4x4xui8>
+  return %o : tensor<1x2x4x4xui8>
+}

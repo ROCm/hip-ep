@@ -18,19 +18,25 @@
 namespace mlir::hip {
 namespace {
 
-// One dequantized operand: (data - zeroPoint) * scale, per tensor.
+// One dequantized operand: (data - zeroPoint) * scale, per tensor. The
+// arithmetic reads data + shift and zeroPoint + shift, the codes of the
+// 8-bit type the op computes in.
 struct DequantizedOperand {
   Value data;
   float scale;
   int32_t zeroPoint;
+  int32_t shift = 0;
 };
 
 // q(add(dq(a), dq(b))) or q(mul(dq(a), dq(b))) with per-tensor parameters.
+// outZeroPoint is in the type the op computes in; the result is stored as
+// that code plus outShift.
 struct QuantizedBinary {
   bool isAdd;
   DequantizedOperand lhs, rhs;
   float outScale;
   int32_t outZeroPoint;
+  int32_t outShift = 0;
 };
 
 static DenseElementsAttr getScalarAttr(Value value) {
@@ -74,6 +80,10 @@ static bool isByte(Type type) {
   return intType && intType.getWidth() == 8;
 }
 
+static bool isUnsigned(Type type) {
+  return getElementTypeOrSelf(type).isUnsignedInteger();
+}
+
 static std::optional<DequantizedOperand> matchDequantize(Value value) {
   auto dq = value.getDefiningOp<DequantizeLinearOp>();
   if (!dq || dq->getNumResults() != 1 || dq.getPackedInt4() ||
@@ -115,18 +125,33 @@ static std::optional<QuantizedBinary> matchQuantizedBinary(QuantizeLinearOp q) {
       !std::isfinite(rhs->scale / *outScale) ||
       !std::isfinite(lhs->scale * rhs->scale / *outScale))
     return std::nullopt;
-  // QLinearAdd and QLinearMul take one 8-bit type for A, B, and C.
-  Type outElement = getElementTypeOrSelf(q.getResult(0).getType());
-  if (getElementTypeOrSelf(lhs->data.getType()) != outElement ||
-      getElementTypeOrSelf(rhs->data.getType()) != outElement)
-    return std::nullopt;
+  // QLinearAdd and QLinearMul take one 8-bit type for A, B, and C, but
+  // hip-rocmlir-prepare-quant retypes a ui8 value that also feeds an integer
+  // conv or matmul to i8 with its zero point lowered by 128. A mix of the two
+  // is therefore a ui8 op: compute in ui8 codes, as ORT does, and store an i8
+  // result 128 lower.
+  Type outType = q.getResult(0).getType();
+  bool inUnsigned = isUnsigned(outType) || isUnsigned(lhs->data.getType()) ||
+                    isUnsigned(rhs->data.getType());
+  int32_t outShift = 0;
+  if (inUnsigned) {
+    for (DequantizedOperand *operand : {&*lhs, &*rhs})
+      if (!isUnsigned(operand->data.getType())) {
+        operand->shift = 128;
+        operand->zeroPoint += 128;
+      }
+    if (!isUnsigned(outType)) {
+      outShift = -128;
+      *outZeroPoint += 128;
+    }
+  }
   bool isAdd = isa<AddOp>(def);
   // ORT adds a broadcast span either to a span of the same shape or to one
   // scalar; other broadcasts have no single QLinearAdd form to follow.
   if (isAdd && lhsValue.getType() != rhsValue.getType() &&
       (getNumElements(lhsValue) == 1) == (getNumElements(rhsValue) == 1))
     return std::nullopt;
-  return QuantizedBinary{isAdd, *lhs, *rhs, *outScale, *outZeroPoint};
+  return QuantizedBinary{isAdd, *lhs, *rhs, *outScale, *outZeroPoint, outShift};
 }
 
 class Emitter {
@@ -145,6 +170,15 @@ public:
     return CastOp::create(builder, loc, TypeRange{type}, ctx, data, empty(type),
                           builder.getI64IntegerAttr(/*FLOAT=*/1))
         .getResult(0);
+  }
+  // The operand's codes as f32. Adding the shift is exact: every 8-bit code
+  // and its shift are small integers.
+  Value code(const DequantizedOperand &operand) {
+    Value value = toFloat(operand.data);
+    if (operand.shift == 0)
+      return value;
+    return binary<AddOp>(value, f32(static_cast<float>(operand.shift)),
+                         floatTypeOf(operand.data));
   }
   template <typename OpTy>
   Value binary(Value lhs, Value rhs, RankedTensorType type) {
@@ -191,16 +225,16 @@ static Value emitQLinearAdd(Emitter &emit, const QuantizedBinary &op,
   float fixed = static_cast<float>(op.outZeroPoint) -
                 std::fma(rA, static_cast<float>(a.zeroPoint), bZeroTerm);
 
-  Value aTerm = emit.binary<MulOp>(emit.toFloat(a.data), emit.f32(rA),
+  Value aTerm = emit.binary<MulOp>(emit.code(a), emit.f32(rA),
                                    Emitter::floatTypeOf(a.data));
   Value bPart;
   if (std::optional<int32_t> constantB = getScalarInt(b.data);
       scalarB && constantB) {
-    float bTerm = static_cast<float>(*constantB) * rB;
+    float bTerm = static_cast<float>(*constantB + b.shift) * rB;
     bPart = emit.f32(fixed + bTerm);
   } else {
     RankedTensorType bType = Emitter::floatTypeOf(b.data);
-    Value bTerm = emit.binary<MulOp>(emit.toFloat(b.data), emit.f32(rB), bType);
+    Value bTerm = emit.binary<MulOp>(emit.code(b), emit.f32(rB), bType);
     bPart = emit.binary<AddOp>(bTerm, emit.f32(fixed), bType);
   }
   return emit.binary<AddOp>(aTerm, bPart, resultType);
@@ -216,12 +250,14 @@ static Value emitQLinearMul(Emitter &emit, const QuantizedBinary &op,
                             RankedTensorType resultType) {
   float scaleProduct = op.lhs.scale * op.rhs.scale;
   float ratio = scaleProduct / op.outScale;
+  // data - zeroPoint is the same exact integer in either type's codes.
   auto centered = [&](const DequantizedOperand &operand) {
     Value value = emit.toFloat(operand.data);
-    if (operand.zeroPoint == 0)
+    int32_t storedZeroPoint = operand.zeroPoint - operand.shift;
+    if (storedZeroPoint == 0)
       return value;
     return emit.binary<SubOp>(value,
-                              emit.f32(static_cast<float>(operand.zeroPoint)),
+                              emit.f32(static_cast<float>(storedZeroPoint)),
                               Emitter::floatTypeOf(operand.data));
   };
   Value product =
@@ -263,11 +299,14 @@ void rewriteQuantizedBinaryOps(func::FuncOp kernel) {
     auto resultType = cast<RankedTensorType>(q.getInput().getType());
     Value value = op->isAdd ? emitQLinearAdd(emit, *op, resultType)
                             : emitQLinearMul(emit, *op, resultType);
+    // The quantize rounds before it adds the zero point, so outShift moves the
+    // rounded code exactly.
     Type outElement = getElementTypeOrSelf(q.getResult(0).getType());
     auto zeroType = RankedTensorType::get({}, outElement);
-    Value zero =
-        ConstantOp::create(builder, q.getLoc(), zeroType,
-                           DenseElementsAttr::get(zeroType, APInt(8, 0)));
+    Value zero = ConstantOp::create(
+        builder, q.getLoc(), zeroType,
+        DenseElementsAttr::get(
+            zeroType, APInt(8, static_cast<uint64_t>(op->outShift), true)));
     q.getInputMutable().assign(value);
     q.getScaleMutable().assign(emit.f32(1.0f));
     q.getZeroPointMutable().assign(zero);

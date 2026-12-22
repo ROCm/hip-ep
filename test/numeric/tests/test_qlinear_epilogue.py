@@ -9,7 +9,9 @@ With HIPDNN_EP_ROCMLIR=1 the conv and the ops after it run as one rocMLIR
 kernel. There, QLinearAdd and QLinearMul compute ORT CPU's own formulas, so
 at these scales the scalar add and the mul match it exactly over every input.
 A tensor add can differ by one unit where its sum rounds at a half and the
-compiler does not fuse its outer multiply-add, as ORT does. Ops that
+compiler does not fuse its outer multiply-add, as ORT does. A residual add
+whose skip operand also feeds a conv reads that operand as i8 rebiased by 128
+and still computes ORT's ui8 formula. Ops that
 dequantize to f32 and quantize again (Div, HardSigmoid) may also differ by
 one unit. The HIP kernels of the default path keep their tolerance of one
 unit.
@@ -153,6 +155,65 @@ class TestQLinearBinaryAfterConv:
             extra_opsets=_MS,
         )
         actual, expected = model_runner.run_sample(model, [_ROWS, _COLS])
+        compare_outputs(actual, expected, atol=_EXACT, rtol=0)
+
+
+# (sA, zA, sB, zB, sC, zC) of the first residual add of YOLOv3 int8.
+_ADD_RESIDUAL = [
+    (0.191234291, 24, 0.158037797, 27, 0.204079539, 27),
+    _ADD_TENSOR[0],
+]
+
+
+def _conv_2ch(x, weights, in_scale, in_zp, out_scale, out_zp, out, prefix):
+    names = [f"{prefix}{n}" for n in ("s", "z", "w", "ws", "wz", "os", "oz")]
+    node = helper.make_node(
+        "QLinearConv",
+        [x, names[0], names[1], names[2], names[3], names[4], names[5], names[6]],
+        [out],
+        kernel_shape=[1, 1],
+        strides=[1, 1],
+        pads=[0, 0, 0, 0],
+        dilations=[1, 1],
+        group=1,
+    )
+    inits = [
+        _scalar(names[0], in_scale, np.float32),
+        _scalar(names[1], in_zp, np.uint8),
+        numpy_helper.from_array(
+            np.array(weights, dtype=np.int8).reshape(2, 2, 1, 1), names[2]
+        ),
+        _scalar(names[3], 1.0, np.float32),
+        _scalar(names[4], 0, np.int8),
+        _scalar(names[5], out_scale, np.float32),
+        _scalar(names[6], out_zp, np.uint8),
+    ]
+    return node, inits
+
+
+class TestQLinearResidualAdd:
+    """z = QLinearAdd(s, conv(s)): s also feeds a conv, so the fused add reads
+    it as i8 next to the conv's ui8 result. Channel 0 of s holds the row
+    index and channel 1 the column index, and the second conv swaps them, so
+    the add sees every row paired with every column."""
+
+    @pytest.mark.parametrize("params", _ADD_RESIDUAL, ids=["yolov3", "s0"])
+    def test_add_skip_feeds_conv(self, model_runner, params):
+        sa, za, sb, zb, _, _ = params
+        shape = [1, 2, 256, 256]
+        skip, skip_inits = _conv_2ch("x", [1, 0, 0, 1], sa, za, sa, za, "s", "p_")
+        branch, branch_inits = _conv_2ch("s", [0, 1, 1, 0], sa, za, sb, zb, "t", "q_")
+        add, add_inits = _binary("QLinearAdd", "s", "t", params, "z", "a_")
+        model = make_model_from_nodes(
+            [skip, branch, add],
+            [_u8("x", shape)],
+            [_u8("z", shape)],
+            initializers=skip_inits + branch_inits + add_inits,
+            opset=12,
+            extra_opsets=_MS,
+        )
+        x = np.concatenate([_ROWS, _COLS], axis=1)
+        actual, expected = model_runner.run_sample(model, [x])
         compare_outputs(actual, expected, atol=_EXACT, rtol=0)
 
 
