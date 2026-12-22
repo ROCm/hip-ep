@@ -40,7 +40,6 @@ public:
       return addTensor(t, /*node=*/false, false);
     SplitDescription::Tensor d = tensorMetadata(t);
     d.op = "NONE";
-    d.flags = t->flags & kFlagInput;
     d.weight = tensors_.weights.count(t) != 0;
     d.cache = tensors_.caches.count(t) != 0;
     return push(t, std::move(d));
@@ -67,9 +66,8 @@ public:
     SplitDescription::Tensor d = tensorMetadata(t);
     d.op = t->op;
     std::memcpy(d.opParams, t->opParams, sizeof(d.opParams));
-    d.flags = t->flags & kFlagInput;
     if (node && output)
-      d.flags |= kFlagOutput;
+      d.flags = kFlagOutput;
     d.output = node && output;
     for (int i = 0; i < kMaxSources; ++i)
       d.src[i] = src[i];

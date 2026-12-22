@@ -166,7 +166,10 @@ what it views, depth first), then the node -, and the library checks it;
 ## A split in the library
 
 1. **Find**: code compiled with static shapes for its signature (the
-   description without the names: equal splits are one) in this process or
+   description without the names and ggml's input flags: equal splits are
+   one, an input and the scheduler's copy of it alike - what a split reads
+   from outside is an input of the code, a constant if it is a weight) in
+   this process or
    the cache (`<signature>/`), else code compiled with dynamic shapes for its
    *dynamic signature* - the signature without extents, strides and view
    offsets but for the weights' and the written caches', with whether a top-k
