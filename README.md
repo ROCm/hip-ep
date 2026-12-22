@@ -12,13 +12,22 @@ See the [HIP EP website](https://rocm.github.io/hip-ep/) for documentation and b
 
 ## What's new
 
+### 2026-12-22
+- **[v0.5.7](https://github.com/ROCm/hip-ep/releases/tag/v0.5.7) released** — discrete GPU support for Radeon RX 9070 series and Radeon AI PRO R9700 (gfx1201), OGA 0.20.0, and QMoE expert offloading with a GPU slot cache.
+  - Discrete GPU performance on Radeon AI PRO R9700 (Ubuntu 24.04):
+    - Qwen4-35B-A3B: TTFT: 3.9 s (32K-token input) | Decode: 231 TPS with [speculative decoding](https://huggingface.co/amd/Qwen4-35B-A3B-DFlash2-MTP-Router-Quark-hip-ep)
+    - Qwen3.8-Flash-Next: TTFT: 13.2 s (32K-token input) | Decode: 92.5 TPS with [speculative decoding](https://huggingface.co/amd/Qwen3.8-Flash-Next-DFlash2-Quark-trained-hip-ep)
+- **Faster speculative decoding** — Qwen4-35B-A3B reaches 155 TPS on Strix Halo (Windows), up from 109 TPS at initial support: a 42% improvement from faster plain inference and [speculative decoding](https://huggingface.co/amd/Qwen4-35B-A3B-DFlash2-MTP-Router-Quark-hip-ep).
+- **Faster at 16K** since the previous update — Step-3.5-Flash TTFT drops from 225.8 s to 20.3 s, Mistral-Small-4-119B decode is 2.5× faster, and Gemma 4 26B-A4B decode is 35% faster.
+- **New model support** — Muse-Glimmer-1.5-30B, Hy-Memory-30B-A3B, GLM-4.7-Flash, Ornith-1.5-122B, NVIDIA Nemotron-Labs-Dory1.0-4B, and Microsoft Aion-1.0-Instruct-2.3B.
+
+<details>
+<summary><b>Earlier updates</b></summary>
+
 ### 2026-12-04
 - **Qwen4-35B-A3B Support:** Added support for the newly released [Qwen4-35B-A3B](https://huggingface.co/amd/Qwen4-35B-A3B-fp16-ve-fp16-int4-rtn-gs32) model in HIP-EP, available on `main` as of commit [`85c9103`](https://github.com/ROCm/hip-ep/commit/85c9103). Performance on Strix Halo:
   - Text-only (16K tokens): TTFT: 7.13 s | Decode: 62.34 TPS
   - Multimodal (16K text tokens + 1.8K image tokens): TTFT: 9.20 s | Decode: 59.47 TPS
-
-<details>
-<summary><b>Earlier updates</b></summary>
 
 ### 2026-11-30
 - **[FastFlow now runs on AMD GPUs](https://www.amd.com/en/developer/resources/technical-articles/2026/fastflow-now-runs-on-amd-gpus.html)** — FastFlow v1.0.13 introduces the first Early Access integration with HIP EP v0.5.3 through the new `oga-hipep` backend.
@@ -44,21 +53,27 @@ See the [HIP EP website](https://rocm.github.io/hip-ep/) for documentation and b
 
 ## Performance
 
-As of 2026-11-30: `main` ([`af84c96`](https://github.com/ROCm/hip-ep/commit/af84c96)) on Strix Halo. See the [benchmarks page](https://rocm.github.io/hip-ep/docs/benchmarks/) for more models and prompt lengths.
+As of 2026-12-21: v0.5.7 ([`9232d3e`](https://github.com/ROCm/hip-ep/commit/9232d3e)) on Strix Halo, without speculative decoding. See the [benchmarks page](https://rocm.github.io/hip-ep/docs/benchmarks/) for more models and prompt lengths.
 
 | Model | Input (tokens) | TTFT (s) | Decode TPS |
 |---|---|--:|--:|
-| Qwen3.8-Flash-Next | 16K text + 1.8K image | 14.57 | 35.37 |
-| Qwen3.8-27B | 16K text + 1.8K image | 39.63 | 13.98 |
-| Qwen3.5-122B-A10B | 16K text + 1.8K image | 21.58 | 29.14 |
-| Nemotron-3-Super-120B-A12B | 16K text | 25.23 | 22.80 |
-| Nemotron-3.5-Lightning-30B-A3B | 16K text | 6.56 | 70.01 |
-| Laguna-S-2.1 (118B) | 16K text | 12.64 | 32.02 |
-| Laguna-XS-2.1 | 16K text | 5.70 | 59.66 |
-| Mistral-Small-4-119B-2603 | 16K text + 2.4K image | 15.20 | 12.94 |
-| Gemma 4 26B-A4B | 16K text + 0.25K image | 9.75 | 42.61 |
-| Step-3.5-Flash | 16K text | 225.78 | 27.25 |
-| OptiMind-RL (new) | 16K text | 4.68 | 77.47 |
+| Qwen4-35B-A3B (new) | 16K text + 1.8K image | 8.45 | 65.32 |
+| Qwen3.8-Flash-Next | 16K text + 1.8K image | 13.31 | 40.20 |
+| Qwen3.8-27B | 16K text + 1.8K image | 38.14 | 14.21 |
+| Qwen3.5-122B-A10B | 16K text + 1.8K image | 20.89 | 29.89 |
+| Nemotron-3-Super-120B-A12B | 16K text | 24.07 | 23.51 |
+| Nemotron-3.5-Lightning-30B-A3B | 16K text | 6.19 | 70.17 |
+| Nemotron-Labs-Dory1.0-4B (new) | 16K text | 11.97 | 38.10 |
+| Laguna-S-2.1 (118B) | 16K text | 12.26 | 32.80 |
+| Laguna-XS-2.1 | 16K text | 5.51 | 61.67 |
+| Mistral-Small-4-119B-2603 | 16K text + 2.4K image | 14.31 | 33.02 |
+| Gemma 4 26B-A4B | 16K text + 0.25K image | 9.17 | 57.38 |
+| Step-3.5-Flash | 16K text | 20.35 | 30.36 |
+| Ornith-1.5-122B (new) | 16K text + 1.8K image | 17.31 | 28.41 |
+| Muse-Glimmer-1.5-30B (new) | 16K text + 2.4K image | 43.72 | 12.78 |
+| Hy-Memory-30B-A3B (new) | 2K text | 0.71 | 68.04 |
+| GLM-4.7-Flash (new) | 16K text | 14.20 | 10.74 |
+| Aion-1.0-Instruct-2.3B (new) | 16K text | 3.56 | 86.61 |
 
 ## Key features
 
