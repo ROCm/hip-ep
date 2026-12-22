@@ -30,6 +30,16 @@ python lib/Loom/Toolchain/build_toolchain.py `
   '-DCMAKE_C_COMPILER=cl.exe' '-DCMAKE_CXX_COMPILER=cl.exe' '-DIREE_ROCM_PATH=C:/path/to/therock'
 ```
 
+A Windows checkout made before `.gitattributes` kept Loom's files LF has CRLF
+copies of them, so its `prepare_sources` and package hashes differ from a
+Linux checkout of the same commit. Refresh those files, which discards local
+changes to them, and then rebuild the toolchain. From Git Bash:
+
+```sh
+git ls-files -z -- lib/Loom test/unit/loom test/lit/Loom | xargs -0 rm -f
+git checkout -- lib/Loom test/unit/loom test/lit/Loom
+```
+
 `--depth 1` fetches only the pinned commit; without it, Git also fetches the
 commit's whole history. `build.py` runs that command itself for a Loom build
 (`--cmake_extra_defines HIP_EP_ENABLE_LOOM=ON`) when the submodule is not
