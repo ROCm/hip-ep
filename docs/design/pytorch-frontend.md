@@ -363,6 +363,9 @@ exit codes follow the torch-hip-plugin runner of the same name.
 
 [pytorch_compile_backend.md](../pytorch_compile_backend.md) covers usage,
 installation, the wheel's packaging contract and the Python tests.
+[pytorch_vllm.md](../pytorch_vllm.md) covers the vLLM plugin, which compiles
+vLLM's piecewise subgraphs through the `torch.compile` backend's
+`compile_region`.
 
 ## Testing
 

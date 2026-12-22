@@ -23,6 +23,8 @@ dependencies = ["torch>=2.8"]
 # torch-mlir emits the Torch MLIR that hip-ep parses with the torch-mlir
 # revision pinned in cmake/deps.txt; update both together.
 native = ["torch-mlir==20261101"]
+# The vLLM plugin uses vLLM internals of this release; see docs/pytorch_vllm.md.
+vllm = ["vllm>=0.35,<0.36"]
 test = ["pytest>=8"]
 
 [project.scripts]
@@ -31,9 +33,14 @@ hip-torch-runner = "pytorch_hip.runner:main"
 [project.entry-points.torch_dynamo_backends]
 hipep = "pytorch_hip._backend:compile_region"
 
+# Inert unless VLLM_PLUGINS names it: vLLM loads every installed plugin when the
+# variable is unset, and the platform this one returns replaces vLLM's ROCm one.
+[project.entry-points."vllm.platform_plugins"]
+hipep = "pytorch_hip.vllm:register_platform"
+
 [tool.setuptools]
 # _libs holds the native libraries, not Python modules.
-packages = ["pytorch_hip", "pytorch_hip._libs"]
+packages = ["pytorch_hip", "pytorch_hip._libs", "pytorch_hip.vllm"]
 
 [tool.setuptools.package-data]
 "pytorch_hip._libs" = ["*.dll", "*.so"]
