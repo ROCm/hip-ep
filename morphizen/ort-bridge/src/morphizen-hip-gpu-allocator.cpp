@@ -539,10 +539,6 @@ void ORT_API_CALL HipGpuAllocator::FreeImpl(OrtAllocator *this_, void *p) {
 }
 
 HipGpuAllocator::~HipGpuAllocator() {
-  // Release every pinned buffer the pool ever allocated. By teardown ORT has
-  // freed all outstanding tensors (they are back on free_lists_), but we walk
-  // ptr_to_size_ rather than free_lists_ so any still-checked-out buffer is
-  // also released instead of leaked.
 #ifdef MORPHIZEN_RESIDENCY_LEDGER
   // Before pool_mutex_: a reclaim in flight holds the registry lock and waits
   // for pool_mutex_.
@@ -550,6 +546,10 @@ HipGpuAllocator::~HipGpuAllocator() {
     hipdnn_ep_residency_unregister_reclaimer(this);
   }
 #endif
+  // Release every pinned buffer the pool ever allocated. By teardown ORT has
+  // freed all outstanding tensors (they are back on free_lists_), but we walk
+  // ptr_to_size_ rather than free_lists_ so any still-checked-out buffer is
+  // also released instead of leaked.
   std::lock_guard<std::mutex> lk(pool_mutex_);
   if (ptr_to_size_.empty()) {
     return;
