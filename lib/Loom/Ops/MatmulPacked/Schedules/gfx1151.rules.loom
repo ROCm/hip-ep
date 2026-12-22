@@ -270,13 +270,22 @@ func.def public pure inline @hip_matmul_f32_row_tiles_over_square32(%format: ind
   func.return %limit : index
 }
 
-// No square64 table choice moves to the 128x64 rectangle yet: returns the row
-// range [first, last] where it would (first > last: none).
+// The decoders and shapes of hip_gfx1151_prefill_rectangle (the decoders that
+// declare hip_decoder_qualified_f32_prefill_rectangle, 2816 to 17920 columns,
+// K >= 2048) move the table's square64 choices to the 128x64 rectangle from
+// 128 rows; other decoders and shapes get the empty range (first > last).
+// On Strix Halo, 128x64 took 0.72-0.77 of square64's time for IQ1_M at three
+// Saluki-27B table shapes (5120x6144, 5120x17408, 6144x5120, M 512-16384).
 func.def public pure inline @hip_matmul_f32_rectangle_over_square64(%format: index, %n: index, %k: index,
     %block_elements: index, %block_bytes: index) -> (index, index) {
+  %rectangle = func.call pure @hip_gfx1151_prefill_rectangle(%format, %n, %k) : (index, index, index) -> (i1)
   %one = index.constant 1 : index
   %zero = index.constant 0 : index
-  func.return %one, %zero : index, index
+  %tile_rows = index.constant 128 : index
+  %any_rows = index.constant 65536 : index
+  %first = scf.select %rectangle, %tile_rows, %one : index
+  %last = scf.select %rectangle, %any_rows, %zero : index
+  func.return %first, %last : index, index
 }
 
 // Decoders that read native blocks: no codebook (staged, sign or grouped
