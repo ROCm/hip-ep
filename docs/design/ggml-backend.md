@@ -49,8 +49,11 @@ hip-ep needs neither llama.cpp nor ggml to build: a split arrives as plain C
 type numbers, which GGUF files store, the bytes a block of each type takes,
 and where each operation keeps its parameters (`GgmlOps.td`) - are written
 down in hip-ep (`GgmlTensor.h`, `GgmlBlockLayout.h`). Parameters are read as
-ggml 1.0 lays them out, and the library refuses a description of another ggml
-minor version.
+ggml 1.0 lays them out, which ggml 1.3 keeps; the library refuses a
+description of any other ggml minor version. ggml 1.3 adds sources that no
+lowering reads (a `MUL_MAT`'s or `MUL_MAT_ID`'s scales, a `FLASH_ATTN_EXT`'s
+bias, a `GATED_DELTA_NET`'s replay of pending tokens), and the library
+refuses a node that has one.
 
 llama.cpp, from the AMD-Ecosystem fork's `ggml-hipep` branch, finds the
 library with `find_package(hipep_backend)` and includes `hipep_backend.h`
@@ -73,17 +76,23 @@ mixtures of experts (Qwen3-30B-A3B, granite MoE, gpt-oss) need with `-fa on`:
 weights in any of GGML's block formats but the ternary ones
 (`HIP_KQUANT_FORMATS` in `include/hip/kquant_abi.h`: the K-quants Q2_K to Q6_K,
 the I-quants IQ1_S to IQ4_XS, and Q4_0, Q4_1, Q5_0, Q5_1, Q8_0, IQ4_NL and
-MXFP4) or dense F32/F16 (experts: block formats only), F16 KV caches, and the operations
-`lib/HipepBackend/Ops.cpp` lists - `ADD`, `MUL`, `RMS_NORM`, `MUL_MAT` (by
-packed, F32, F16 or BF16 weights; a packed weight of a matrix per head, a latent
-attention's, decoded each run for a dense batched product), `ROPE` (normal, NEOX
-and multi-section, with YaRN), `GLU` (SwiGLU, SWIGLU_OAI, GEGLU and GEGLU_ERF,
+MXFP4) or dense F32/F16 (experts: block formats only), F16 KV caches, and the
+operations `lib/HipepBackend/Ops.cpp` lists - `ADD`, `MUL`, `RMS_NORM`,
+`MUL_MAT` (by packed, F32, F16 or BF16 weights; a packed weight of a matrix
+per head, a latent attention's, decoded each run for a dense batched product;
+F16 or BF16 activations widened first; many rows by an F16 weight as
+hipBLASLt's F16 product), `ROPE` (normal, NEOX, multi-section and vision,
+with YaRN; of a head's dimensions from an offset on), `GLU` (SwiGLU, SWIGLU_OAI, GEGLU and GEGLU_ERF,
 of two operands or the halves of one), `GET_ROWS` (F32 or I32, F16 by one vector
 of indices, or the rows of one packed table, decoded), `SET_ROWS` (F32 rows into
-an F16 cache, or an F32 state), `FLASH_ATTN_EXT` (masked, with or without
+an F16 cache, or an F32 state; also into each table of a batch),
+`FLASH_ATTN_EXT` (masked, with or without
 attention sinks, the key and value widths of llama.cpp's tile kernel,
 `hip/token_major_gqa_abi.h`: alike from 40 to 512, or a latent attention's keys
-whose first columns are its values, with any number of query heads a key head),
+whose first columns are its values, with any number of query heads a key head;
+unmasked - an image's attention over all its patches, its keys and values f16
+copies or not - as the execution provider's token-major flash prefill,
+`hip.multi_head_attention`),
 the views (`VIEW`, `RESHAPE`, `PERMUTE`, `TRANSPOSE`), a router's `SOFT_MAX`,
 `ARGSORT`, `TOP_K` (more than 32 a row of F32 by a radix selection, others by
 sorting each row whole; as many as the row, each row's indices), `SUM_ROWS`,
@@ -95,7 +104,11 @@ head), `SSM_SCAN` (one decay a head, states of up to 256), `UNARY` (SiLU,
 sigmoid, softplus, exp, neg, tanh, abs, sign, ReLU, GELU, floor, ceil), `CONT`,
 `CPY`, `FILL` (F32 or F16), `CONCAT` and `ARANGE`, their states updated in
 place; and `SQR`, `SQRT`, `LOG` and `POOL_1D` (windows that tile a row:
-attention temperature tuning, a squared ReLU); and hyper-connections'
+attention temperature tuning, a squared ReLU); and vision encoders' `NORM`
+(with the scale and bias that follow it, `hip.layer_norm`), `IM2COL` (2-D, of
+patches that tile the image: a transpose of its blocks), `UPSCALE` (bilinear,
+corners aligned or not: `hip.resize`) and `POOL_2D` (`hip.pool`); and
+hyper-connections'
 `DSV4_HC_PRE` and `DSV4_HC_POST` (the streams mixed into a block's input and its
 output back into them, as `hip.hyper_connection_pre_mix` and
 `hip.hyper_connection_post_mix`; a mixed value a packed projection reads written
@@ -120,7 +133,8 @@ part).
 | call | |
 |---|---|
 | `hipep_backend_abi_version()` | the header's `HIPEP_BACKEND_ABI_VERSION`, or the backend registers no device |
-| `hipep_backend_open(device, cache_dir)` | a context per HIP device; the cache: `cache_dir`, else `HIPEP_BACKEND_CACHE`, else `~/.cache/hipep`, with one `device-<hash>` directory per processor, compute-unit count and lowered encodings |
+| `hipep_backend_prepare()` | starts compiling the runtime every code links against on a thread of its own, saying so on stderr and when it is done; ggml-hip calls it as it initializes its devices, so that the runtime compiles while the model loads rather than when the first code is found (which waits for it, saying how long) |
+| `hipep_backend_open(device, cache_dir)` | a context per HIP device; the cache: `cache_dir`, else `HIPEP_BACKEND_CACHE`, else `~/.cache/hipep`, with one `device-<hash>` directory per processor, compute-unit count and lowered encodings, and in it one `build-<hash>` directory per build of the library (its file, the compiler backends' identity, the board): what a library finds there it compiled. Opening keeps the three builds used last and removes the rest |
 | `hipep_backend_supports(ctx, node)` | whether it compiles an operation, its sources and what it views |
 | `hipep_backend_find(ctx, split, status)` | code compiled already, here or in the cache, for the split's sizes or with dynamic shapes that fit it; null otherwise, `status` saying why: being compiled (`HIPEP_BACKEND_STATUS_COMPILING`), not compiled (`_NOT_COMPILED`), never from this context (`_REFUSED`), or a description it does not read (`_INVALID`) |
 | `hipep_backend_compile(ctx, split, wait, status)` | the split compiled on this thread (`wait`) or in the background; a split the compiler refused is not tried again, here or in a later process; one whose code could not be made or loaded (the disk, the device's memory) not in this process; find and compile say so (`status`) |
@@ -157,12 +171,12 @@ what it views, depth first), then the node -, and the library checks it;
    attention's bound on the cells a sparse attention keeps, and with whether
    a top-k takes its whole row - in
    `d<dynamic signature>-<n>/`, its `n`th generation, when its shapes
-   (`shapes.json`) fit and it hands out every node the split does. A dynamic
+   (`shapes`, below) fit and it hands out every node the split does. A dynamic
    signature keeps a code for each assignment of symbols it was compiled
    with: a split no code fits is compiled with the symbols derived at its
    sizes, where a size of one is no symbol (a decode step's code is for one
    token). A split of a structure whose dynamic-shape code does not fit it
-   (an encoder's image of another size than its warm-up's) gets static-shape
+   (a graph of another structure at some size) gets static-shape
    code, and its signature is listed in `d<dynamic signature>.static`: the
    latest of those (`HIPEP_BACKEND_PRELOAD_SIZES`, 8; 0 none) are loaded with
    the structure's dynamic-shape code - when a reserved graph is prepared,
@@ -170,7 +184,8 @@ what it views, depth first), then the node -, and the library checks it;
    with its own refuses its structure: a split of it at another size runs
    on ggml-hip without a compile. The cache keeps only what the compiler
    refused (`<signature>.failed`, `d<dynamic signature>.failed`,
-   `d<dynamic signature>.refused.json`), for the library that refused it; a
+   `d<dynamic signature>.refused`: a line per assignment of symbols), in the
+   directory of the library's build that refused it; a
    split whose code could not be made or loaded otherwise - the disk, memory,
    the device - is refused in this process alone. A view
    of storage the split does not compute (a cache's window another backend
@@ -186,13 +201,21 @@ what it views, depth first), then the node -, and the library checks it;
    (`convert-ggml-to-hip`, to `hip` IR, then the tail ONNX shares), to LLVM
    bitcode
    (`model.bc`, and `constants.bin` when the code has constants to keep
-   apart; the weights are inputs). `bindings.json` says
-   which described tensor each of the code's inputs and outputs is, in order,
-   and which outputs may be written into an input's memory (a cache updated
-   in place, which `ProveStateDonation.cpp` proves from the graph).
+   apart; the weights are inputs). The code carries what running it takes
+   of the split, a JSON string it exports as `hipep_split_info`: `bindings`,
+   which described tensor each of its inputs and outputs is, in order, and
+   which outputs may be written into an input's memory (a cache updated in
+   place, which `ProveStateDonation.cpp` proves from the graph); `shapes`,
+   each described tensor's extents, strides and view offset as expressions of
+   the symbols (the guard above); and `symbols`, those it was compiled with.
+   The cache holds no other file of it.
 3. **Run**: the bitcode is JIT-loaded as the execution provider loads its
-   models (`LlvmIrJit`: the runtime's bitcode linked in, the kernel library
-   found beside `libhipep_backend.so`), and run
+   models, the kernel library found beside `libhipep_backend.so` - but the
+   runtime's bitcode compiled once in the process (in parts, on as many
+   threads; early, `hipep_backend_prepare`), and each code in a JITDylib of
+   its own linking against it (`LlvmIrJit::createSharingRuntime`: a code's
+   load is its own bitcode's compile, without an optimizing code generator -
+   host code that hands tensors to kernels - not the runtime's again), and run
    through the artifact ABI (`inference_init`, `inference_compute`, the output
    allocator) on the split's tensors where ggml put them - inputs read in
    place, outputs written to their tensors' memory (first to a buffer of the
@@ -226,8 +249,8 @@ what it views, depth first), then the node -, and the library checks it;
    `hip.matmul_packed` on this device (`getPackedMatmulEncodings()`), the
    kernels that compiler backend built. An encoding both read goes to the
    compiler backend first. `hipep_backend_supports` admits exactly those
-   weight types, and the compiled-graph cache's compiler identity includes
-   the backends' identity and that list.
+   weight types, and the identity a build's cache directory is named by
+   includes the backends' identity and that list.
 
 Which of a split's sizes vary the split alone says (`SplitCompiler.h`). Each
 extent of what it reads that is not the model's (a weight's, a cache's) is a
@@ -256,11 +279,43 @@ Steps of two tokens to one fewer than the slots are then one dynamic-shape
 code, and steps of as many or more - a whole speculative step, a prompt -
 another. A product of two unknowns a rule makes (a head's width times the
 heads) is an unknown of its own until its factors are numbers. Inputs whose
-product is a number (a head's width times the heads) are that number. Each
+product is a number (a head's width times the heads) are that number - but a
+reshape's run of whole extents, two or more of them varying, merged into one
+(an image's columns and rows of patches as its tokens) is their product, which
+the request makes: it is not fixed at the capture's number, a reshape that
+splits it back gets its factors (the inner first, also where a square image
+captured both alike), and a class of guesses it is (the positions' count) is
+inferred their product (`ggml.inferred_products`) and carried by the factors'
+declared product symbol, so that an encoder's images of any size are one
+dynamic-shape code. A rule's division a number does not make exactly (an
+image's width in patches, its columns of patch pairs) is a quotient, an
+unknown of its own that the divisor times is the dividend. What is made of
+the request's sizes alone - a quotient of them, a product of such - is decided
+by the request and not fixed at the capture's number; a product of two scaled
+unknowns is the numbers times the unknowns' declared product, which the solver
+multiplies wherever the two meet, and checks against what it was solved as once
+a factor is; an input's extent may be solved as such a product (the
+positions' count as nine times the image's patch columns times rows in threes),
+and is then of a product class (`ggml.inferred_products`) at that multiple
+(`ggml.inferred_product_scales`). A reshape that splits a merged product it
+reads (a fitted grid's patches as rows of patch pairs) splits its factors, and
+one that splits a request's size (the positions' count) exactly as a merged
+product of as many was made - the two factors captured unlike, which a square
+image's are not - takes it for that product; a merged product the graph
+equates with a declared product symbol times a number takes the declared
+factors, each times the part of the number the capture saw; an `UPSCALE`'s
+channels and batch the capture kept are its input's. Which of the graph's own
+unknowns of one a unit extent is never matters. A reshape that keeps every
+varying extent whole and its numbers alike puts in an axis of one (rows read
+as one stream, to repeat into several): that axis is the number one. With the module's
+symbols, a product of internal unknowns none of them makes (three of an
+image's sizes) is fixed at what the capture saw, and an extent or stride
+written back must be stated in the symbols. Each
 class of guesses left is a symbol, read where it enters and bounded where the
 views stay inside their sources (a cache's window no wider than the cache; code
 of as many rows as the furthest row read needs, a row of the step's padded
-logits). The pass derives the compile from them the same way, and the guard
+logits). The pass derives the compile from them the same way - once: the
+module that check derives is the one compiled -, and the guard
 checks every extent before code runs another split. No name, and nothing
 outside the split, means anything to it. For Llama that is two symbols - the
 step's tokens and the KV cells it attends -, so prefill of any length is one
@@ -428,3 +483,4 @@ with every split run by compiled code.
 | `HIPEP_BACKEND_OPS=MUL_MAT,ADD` | only these operations (bisecting) |
 | `HIPEP_BACKEND_PROFILE=1` | where the time went (ggml-hip) |
 | `HIPEP_BACKEND_COMPILE=0` | code from the cache only |
+| `HIPEP_BACKEND_DUMP=1` | each compile also keeps, beside its code, the `ggml` module it compiled (`model.ggml.mlir`), the split's description (`split.json`) and the compiler's constants manifest (`model.constants.json`); a compile that fails is kept in `<key>.refused-dump.<n>/` |
