@@ -188,6 +188,7 @@ static void launch_cumsum(hipStream_t stream, const void *x, void *y,
                           bool exclusive, bool reverse) {
   const int64_t num_slices = outer * inner;
   constexpr int64_t kBlockScanMaxSlices = 2048;
+  (void)hipGetLastError();
   if (axis_size >= kScanThreads && num_slices <= kBlockScanMaxSlices) {
     hipLaunchKernelGGL(HIP_KERNEL_NAME(hip_cumsum_block_kernel<T, ACC>),
                        dim3(static_cast<unsigned>(num_slices)),
@@ -224,6 +225,10 @@ extern "C" int hip_cumsum(void *stream, const void *x, void *y,
   case HIP_DTYPE_FLOAT32:
     launch_cumsum<float, float>(hip_stream, x, y, outer, axis_size, inner,
                                 excl, rev);
+    break;
+  case HIP_DTYPE_FLOAT64:
+    launch_cumsum<double, double>(hip_stream, x, y, outer, axis_size, inner,
+                                  excl, rev);
     break;
   case HIP_DTYPE_INT32:
     launch_cumsum<int32_t, int32_t>(hip_stream, x, y, outer, axis_size, inner,
