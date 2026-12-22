@@ -188,10 +188,19 @@ func.def public pure inline @hip_decoder_qualified_f32_prefill_rectangle(%format
   %id3 = index.constant 18 : index
   %match3 = index.cmp eq, %format, %id3 : index
   %any3 = scalar.ori %any2, %match3 : i1
-  %id4 = index.constant 21 : index
+  %id4 = index.constant 19 : index
   %match4 = index.cmp eq, %format, %id4 : index
   %any4 = scalar.ori %any3, %match4 : i1
-  func.return %any4 : i1
+  %id5 = index.constant 21 : index
+  %match5 = index.cmp eq, %format, %id5 : index
+  %any5 = scalar.ori %any4, %match5 : i1
+  %id6 = index.constant 22 : index
+  %match6 = index.cmp eq, %format, %id6 : index
+  %any6 = scalar.ori %any5, %match6 : i1
+  %id7 = index.constant 29 : index
+  %match7 = index.cmp eq, %format, %id7 : index
+  %any7 = scalar.ori %any6, %match7 : i1
+  func.return %any7 : i1
 }
 
 // F32 wide tile measured for this decoder on FFN up shapes (gfx1151).
