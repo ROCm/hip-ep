@@ -604,7 +604,7 @@ struct SsmScanOpLowering : public ConvertOpToLLVMPattern<SsmScanOp> {
 
 // The cache shape gives C, G and D; the query B, S and H; the mask's batch is
 // 1 or B. The mask's and the output's S go along for the wrapper to check
-// against the query's.
+// against the query's. Without max_visible the bound is 0: none.
 struct TokenMajorGqaOpLowering
     : public ConvertOpToLLVMPattern<TokenMajorGqaOp> {
   using ConvertOpToLLVMPattern::ConvertOpToLLVMPattern;
@@ -653,7 +653,9 @@ struct TokenMajorGqaOpLowering
          dim(outputType, 1, adaptor.getOutput()),
          LLVM::ConstantOp::create(rewriter, loc, rewriter.getF32Type(),
                                   op.getScaleAttr()),
-         writtenRowsPointer, writtenRowCount, sinksPointer},
+         writtenRowsPointer, writtenRowCount, sinksPointer,
+         op.getMaxVisible() ? adaptor.getMaxVisible()
+                            : createI64(rewriter, loc, 0)},
         rewriter);
   }
 };

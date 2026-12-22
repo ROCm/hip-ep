@@ -148,7 +148,8 @@ void sweep(const Shape &s, float targetMs, FILE *all, FILE *best) {
 
   Buffers b;
   b.scratchBytes = hip_token_major_gqa_scratch_size(
-      s.batch, s.seqQ, s.numHeads, s.kvHeads, s.seqKv, s.headDim, s.headDim);
+      s.batch, s.seqQ, s.numHeads, s.kvHeads, s.seqKv, s.headDim, s.headDim,
+      /*maxVisible=*/0);
   if (!check(hipMalloc(&b.query, queryCount * sizeof(float)), "alloc") ||
       !check(hipMalloc(&b.output, queryCount * sizeof(float)), "alloc") ||
       !check(hipMalloc(&b.key, cacheCount * sizeof(__half)), "alloc") ||
@@ -172,7 +173,8 @@ void sweep(const Shape &s, float targetMs, FILE *all, FILE *best) {
     return hip_token_major_gqa_configured(
         nullptr, b.query, b.key, b.value, b.mask, b.output, s.batch, s.seqQ,
         s.numHeads, s.kvHeads, s.seqKv, nullptr, 0, s.headDim, s.headDim,
-        s.headDim, 1, scale, nullptr, b.scratch, b.scratchBytes,
+        s.headDim, 1, scale, nullptr, /*maxVisible=*/0, b.scratch,
+        b.scratchBytes,
         c.kernel == hipdnn_ep::TokenMajorGqaKernel::Wmma
             ? HIP_TOKEN_MAJOR_GQA_KERNEL_WMMA
             : HIP_TOKEN_MAJOR_GQA_KERNEL_TILE);

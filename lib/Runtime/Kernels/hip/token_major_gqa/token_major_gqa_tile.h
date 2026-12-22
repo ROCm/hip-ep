@@ -43,6 +43,9 @@ struct TileAttentionArgs {
   int64_t maskBatchCount;
   float scale;
   const float *sinks; // [H], or null
+  // The most keys any query's mask row leaves visible (finite), or 0 when
+  // unknown: a bound well under the capacity reads only the visible rows.
+  int64_t maxVisible;
   void *scratch;
   size_t scratchBytes;
 };

@@ -2611,7 +2611,8 @@ int wrap_ssm_scan(RuntimeState *state, const float *states, const float *dt,
 // and value cache [B, C, G, value_width] f16, the values its first Dv
 // (value_dimension) columns; mask [1|B, 1, S, C] f16. written_rows (nullable)
 // holds written_row_count i64 cache rows; sinks (nullable) one f32 logit per
-// query head.
+// query head. max_visible, when not 0, bounds the finite entries of every
+// mask row (hip.token_major_gqa's max_visible).
 int wrap_token_major_gqa(RuntimeState *state, const float *query,
                          const void *key_cache, const void *value_cache,
                          const void *mask, float *output, int64_t batch_count,
@@ -2621,7 +2622,8 @@ int wrap_token_major_gqa(RuntimeState *state, const float *query,
                          int64_t value_width, int64_t mask_batch_count,
                          int64_t mask_query_tokens, int64_t output_query_tokens,
                          float scale, const void *written_rows,
-                         int64_t written_row_count, const void *sinks);
+                         int64_t written_row_count, const void *sinks,
+                         int64_t max_visible);
 
 // fp16 only. past_* may alias present_*. head_size is query width / num_heads
 // (/ (num_heads + 2 * kv_num_heads) for a packed query, when key and value

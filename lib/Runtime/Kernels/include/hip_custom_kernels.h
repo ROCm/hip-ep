@@ -5887,7 +5887,10 @@ HIP_KERNEL_API int hip_ssm_scan_strided_f32(
  * its keys' cache. `written_rows`, when
  * not null, are the `written_row_count` cache rows just written: rows past
  * the largest are not read. `sinks`, when not null, are a logit per query
- * head [H] that joins each query's softmax and attends to nothing. `scratch`
+ * head [H] that joins each query's softmax and attends to nothing.
+ * `max_visible`, when not 0, bounds the finite entries of every mask row: a
+ * bound well under the capacity has each query read only its visible rows
+ * (llama.cpp's sparse flash attention, GGML's n_kv_max). `scratch`
  * of `scratch_size` bytes holds partial results;
  * hip_token_major_gqa_scratch_size bytes are what the shape wants, and less
  * runs with fewer parallel blocks, down to two. */
@@ -5898,7 +5901,8 @@ HIP_KERNEL_API int hip_token_major_gqa(
     int64_t kv_heads, int64_t cache_capacity, const int64_t *written_rows,
     int64_t written_row_count, int64_t head_dim, int64_t value_dim,
     int64_t value_width, int64_t mask_batch_count, float scale,
-    const float *sinks, void *scratch, size_t scratch_size);
+    const float *sinks, int64_t max_visible, void *scratch,
+    size_t scratch_size);
 
 /* hip_token_major_gqa on the kernel a caller names rather than the one its
  * autotune table resolves (autotune/token_major_gqa): llama.cpp's tile
@@ -5913,13 +5917,14 @@ HIP_KERNEL_API int hip_token_major_gqa_configured(
     int64_t kv_heads, int64_t cache_capacity, const int64_t *written_rows,
     int64_t written_row_count, int64_t head_dim, int64_t value_dim,
     int64_t value_width, int64_t mask_batch_count, float scale,
-    const float *sinks, void *scratch, size_t scratch_size, int kernel);
+    const float *sinks, int64_t max_visible, void *scratch,
+    size_t scratch_size, int kernel);
 
 /* 0 when hip_token_major_gqa takes no call of this shape. */
 HIP_KERNEL_API size_t hip_token_major_gqa_scratch_size(
     int64_t batch_count, int64_t query_tokens, int64_t query_heads,
     int64_t kv_heads, int64_t cache_capacity, int64_t head_dim,
-    int64_t value_dim);
+    int64_t value_dim, int64_t max_visible);
 
 /* fp16 causal paged attention. Metadata pointers may be host or device memory.
  * scratch is device memory of at least hip_paged_attention_scratch_bytes()

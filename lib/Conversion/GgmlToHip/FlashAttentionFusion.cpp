@@ -12,6 +12,32 @@ namespace mlir {
 namespace hip {
 namespace {
 
+/// The most cells a row of `mask` keeps when it is a TOP_K_MASK's (through
+/// reshapes): its picks times their members, plus its extra cells - GGML's
+/// n_kv_max of a sparse attention, from extents the step's context sets, so
+/// computed rather than read off the operation. Null for any other mask.
+static Value maxVisibleCells(PatternRewriter &rewriter, Location loc,
+                             Value mask) {
+  while (auto reshape = mask.getDefiningOp<ggml::ReshapeOp>())
+    mask = reshape.getInput();
+  auto topKMask = mask.getDefiningOp<ggml::TopKMaskOp>();
+  if (!topKMask)
+    return {};
+  // Tensor types, outermost first: top_k [.., rows, picks], blocks [..,
+  // picks, members], extra [.., rows, cells].
+  const auto innermost = [&](Value value) -> Value {
+    auto type = cast<RankedTensorType>(value.getType());
+    return tensor::DimOp::create(rewriter, loc, value, type.getRank() - 1)
+        .getResult();
+  };
+  Value cells = innermost(topKMask.getTopK());
+  if (Value blocks = topKMask.getBlocks())
+    cells = arith::MulIOp::create(rewriter, loc, cells, innermost(blocks));
+  if (Value extra = topKMask.getExtra())
+    cells = arith::AddIOp::create(rewriter, loc, cells, innermost(extra));
+  return cells;
+}
+
 static bool hasPermutation(ggml::PermuteOp op, ArrayRef<int64_t> expected) {
   ArrayAttr axes = op.getAxes();
   if (axes.size() != expected.size())
@@ -214,11 +240,12 @@ struct FuseFlashAttentionLayout final
     // queries see: llama.cpp reuses freed cells (seq_rm moves the head back),
     // so a step can write below cells that are still live. Without
     // written_rows the kernel reads the extent off the mask.
+    Value maxVisible = maxVisibleCells(rewriter, op.getLoc(), mask);
     Operation *valueView = latentValues ? value.getDefiningOp() : nullptr;
     auto fused = TokenMajorGqaOp::create(
         rewriter, op.getLoc(), TypeRange{resultType}, *context, query, key,
-        latentValues ? key : value, mask, sinks, /*written_rows=*/Value(), init,
-        op.getScaleAttr());
+        latentValues ? key : value, mask, sinks, /*written_rows=*/Value(),
+        maxVisible, init, op.getScaleAttr());
     copyGgmlResultProvenanceAttrs(op, fused);
 
     rewriter.replaceOp(op, fused.getResultTensors());

@@ -55,7 +55,7 @@ func.func @projections(
 // CHECK-LABEL: llvm.func @attention
 // CHECK: %[[NULL:.*]] = llvm.mlir.zero : !llvm.ptr
 // CHECK: %[[ZERO:.*]] = llvm.mlir.constant(0 : i64) : i64
-// CHECK: llvm.call @wrap_token_major_gqa({{.*}}, %[[NULL]], %[[ZERO]], %{{.*}}) : (!llvm.ptr, !llvm.ptr, !llvm.ptr, !llvm.ptr, !llvm.ptr, !llvm.ptr, i64, i64, i64, i64, i64, i64, i64, i64, i64, i64, i64, f32, !llvm.ptr, i64, !llvm.ptr) -> i32
+// CHECK: llvm.call @wrap_token_major_gqa({{.*}}, %[[NULL]], %[[ZERO]], %{{.*}}, %{{.*}}) : (!llvm.ptr, !llvm.ptr, !llvm.ptr, !llvm.ptr, !llvm.ptr, !llvm.ptr, i64, i64, i64, i64, i64, i64, i64, i64, i64, i64, i64, f32, !llvm.ptr, i64, !llvm.ptr, i64) -> i32
 func.func @attention(
     %ctx: !hip.context, %q: memref<1x?x8x64xf32, 1>,
     %k: memref<1x?x2x64xf16, 1>, %v: memref<1x?x2x64xf16, 1>,
@@ -63,6 +63,22 @@ func.func @attention(
   hip.token_major_gqa(%ctx)
     ins(%q, %k, %v, %mask : memref<1x?x8x64xf32, 1>, memref<1x?x2x64xf16, 1>,
         memref<1x?x2x64xf16, 1>, memref<1x1x?x?xf16, 1>)
+    outs(%o : memref<1x?x8x64xf32, 1>) {scale = 0.125 : f32}
+  return
+}
+
+// A bound on each mask row's visible keys goes as the last argument.
+// CHECK-LABEL: llvm.func @attention_visible(
+// CHECK-SAME: %{{[^:]+}}: !llvm.ptr, %[[BOUND:[^:]+]]: i64
+// CHECK: llvm.call @wrap_token_major_gqa({{.*}}, %[[BOUND]]) :
+func.func @attention_visible(
+    %ctx: !hip.context, %bound: index, %q: memref<1x?x8x64xf32, 1>,
+    %k: memref<1x?x2x64xf16, 1>, %v: memref<1x?x2x64xf16, 1>,
+    %mask: memref<1x1x?x?xf16, 1>, %o: memref<1x?x8x64xf32, 1>) {
+  hip.token_major_gqa(%ctx)
+    ins(%q, %k, %v, %mask : memref<1x?x8x64xf32, 1>, memref<1x?x2x64xf16, 1>,
+        memref<1x?x2x64xf16, 1>, memref<1x1x?x?xf16, 1>)
+    visible(%bound)
     outs(%o : memref<1x?x8x64xf32, 1>) {scale = 0.125 : f32}
   return
 }

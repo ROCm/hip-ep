@@ -347,6 +347,10 @@ otherwise (windows that overlap, a transposing read) `hip.strided_gather`
 copies its elements. A start or extent that varies with the request is read
 off the input that carries its symbol.
 
+For a sparse `TOP_K_MASK`, `hip.token_major_gqa` takes an optional `visible`
+bound (picks times block size plus extra cells). Eligible one- and two-token
+decode tiles gather only the visible keys and values.
+
 ## Checking it
 
 | test | |

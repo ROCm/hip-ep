@@ -1231,18 +1231,21 @@ int wrap_token_major_gqa(RuntimeState *state, const float *query,
                          int64_t value_width, int64_t mask_batch_count,
                          int64_t mask_query_tokens, int64_t output_query_tokens,
                          float scale, const void *written_rows,
-                         int64_t written_row_count, const void *sinks) {
+                         int64_t written_row_count, const void *sinks,
+                         int64_t max_visible) {
   (void)value_dimension, (void)value_width;
   (void)mask_batch_count, (void)mask_query_tokens, (void)output_query_tokens;
   (void)scale, (void)written_rows, (void)written_row_count, (void)sinks;
+  if (max_visible < 0)
+    return -1;
   if (!state || !query || !key_cache || !value_cache || !mask || !output)
     return -1;
   MOCK_PRINT(
       "[MOCK] wrap_token_major_gqa(B=%lld, S=%lld, H=%lld, G=%lld, C=%lld, "
-      "D=%lld)\n",
+      "D=%lld, max_visible=%lld)\n",
       (long long)batch_count, (long long)query_tokens, (long long)query_heads,
-      (long long)kv_heads, (long long)cache_capacity,
-      (long long)head_dimension);
+      (long long)kv_heads, (long long)cache_capacity, (long long)head_dimension,
+      (long long)max_visible);
   return 0;
 }
 
