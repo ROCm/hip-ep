@@ -257,6 +257,10 @@ inline mlir::LogicalResult isRowBias(mlir::PatternRewriter &,
       args[1].cast<mlir::Value>().getType());
   if (!bias || !result || result.getRank() == 0)
     return mlir::failure();
+  // toRowBias collapses a [1, ..., 1, N] bias, which a per-axis or blocked
+  // element type would not survive.
+  if (bias.getRank() > 1 && mlir::hip::isLayoutDependentQuantType(bias))
+    return mlir::failure();
   int64_t n = result.getShape().back();
   return mlir::success(bias.hasStaticShape() && bias.getRank() >= 1 &&
                        bias.getRank() <= result.getRank() &&

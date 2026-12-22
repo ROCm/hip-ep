@@ -7,12 +7,15 @@
 #include "hip/Dialect/Hip/IR/HipDialect.h"
 
 #include "llvm/ADT/STLExtras.h"
+#include "llvm/Support/MathExtras.h"
+
+#include <algorithm>
 
 using namespace mlir;
 using namespace mlir::hip;
 
 IntegerType mlir::hip::getHipStorageType(quant::QuantizedType type) {
-  unsigned width = type.getStorageTypeIntegralWidth();
+  unsigned width = std::max(type.getStorageTypeIntegralWidth(), 8u);
   return IntegerType::get(type.getContext(), width,
                           type.isSigned() ? IntegerType::Signless
                                           : IntegerType::Unsigned);
@@ -20,6 +23,59 @@ IntegerType mlir::hip::getHipStorageType(quant::QuantizedType type) {
 
 bool mlir::hip::isQuantized(Type type) {
   return isa<quant::QuantizedType>(getElementTypeOrSelf(type));
+}
+
+bool mlir::hip::isLayoutDependentQuantType(Type type) {
+  return isa<quant::UniformQuantizedPerAxisType,
+             quant::UniformQuantizedSubChannelType>(getElementTypeOrSelf(type));
+}
+
+LogicalResult mlir::hip::verifyQuantTypeFitsShape(
+    Type quantType, ShapedType shaped,
+    function_ref<InFlightDiagnostic()> emitError) {
+  if (auto perAxis = dyn_cast<quant::UniformQuantizedPerAxisType>(quantType)) {
+    if (!shaped.hasRank())
+      return success();
+    int64_t axis = perAxis.getQuantizedDimension();
+    if (axis >= shaped.getRank())
+      return emitError() << "per-axis quantized dimension " << axis
+                         << " is out of range for rank " << shaped.getRank();
+    int64_t dim = shaped.getDimSize(axis);
+    int64_t numScales = perAxis.getScales().size();
+    if (!ShapedType::isDynamic(dim) && dim != numScales)
+      return emitError() << "per-axis type has " << numScales
+                         << " scales for dimension " << axis << " of size "
+                         << dim;
+    return success();
+  }
+
+  auto subChannel = dyn_cast<quant::UniformQuantizedSubChannelType>(quantType);
+  if (!subChannel || !shaped.hasRank())
+    return success();
+  ArrayRef<int64_t> scaleShape = subChannel.getScales().getType().getShape();
+  if (static_cast<int64_t>(scaleShape.size()) != shaped.getRank())
+    return emitError() << "sub-channel scales have rank " << scaleShape.size()
+                       << ", the tensor has rank " << shaped.getRank();
+  // A dim that is not listed is one block spanning the whole dim. As in ONNX
+  // (and unlike upstream's quant cast ops), the last block may be partial:
+  // a dim of size d in blocks of b has ceil(d / b) scales.
+  SmallVector<int64_t> blockSizes(shaped.getShape());
+  for (auto [dim, blockSize] : subChannel.getBlockSizeInfo()) {
+    if (dim >= shaped.getRank())
+      return emitError() << "sub-channel quantized dimension " << dim
+                         << " is out of range for rank " << shaped.getRank();
+    blockSizes[dim] = blockSize;
+  }
+  for (auto [index, dim] : llvm::enumerate(shaped.getShape())) {
+    if (ShapedType::isDynamic(dim))
+      continue;
+    int64_t blockSize = blockSizes[index];
+    if (blockSize <= 0 || llvm::divideCeil(dim, blockSize) != scaleShape[index])
+      return emitError() << "sub-channel scales of shape [" << scaleShape
+                         << "] do not tile dimension " << index << " of size "
+                         << dim << " in blocks of " << blockSize;
+  }
+  return success();
 }
 
 Type mlir::hip::toHipStorageType(Type type) {
@@ -70,8 +126,15 @@ mlir::hip::getQuantElementTypes(Operation *op) {
 LogicalResult mlir::hip::verifyQuantTypes(Operation *op, ValueRange operands) {
   // Operands may mix quantized and float types (e.g. a weight-only matmul).
   auto attr = op->getAttrOfType<ArrayAttr>("quant_types");
-  if (!attr)
+  auto emitError = [op] { return op->emitOpError(); };
+  if (!attr) {
+    for (Value value : operands)
+      if (auto shaped = dyn_cast<ShapedType>(value.getType()))
+        if (failed(verifyQuantTypeFitsShape(shaped.getElementType(), shaped,
+                                            emitError)))
+          return failure();
     return success();
+  }
 
   if (llvm::any_of(operands,
                    [](Value value) { return isQuantized(value.getType()); }))
@@ -92,6 +155,10 @@ LogicalResult mlir::hip::verifyQuantTypes(Operation *op, ValueRange operands) {
       return op->emitOpError("operand element type ")
              << operandType << " does not match the 'quant_types' entry "
              << typeAttr.getValue();
+    if (auto shaped = dyn_cast<ShapedType>(value.getType()))
+      if (failed(
+              verifyQuantTypeFitsShape(typeAttr.getValue(), shaped, emitError)))
+        return failure();
   }
   return success();
 }
@@ -219,7 +286,8 @@ LogicalResult StorageCastOp::verify() {
     return emitOpError("storage type ")
            << storage << " does not match " << quantType << " (expected "
            << getHipStorageType(quantType) << ")";
-  return success();
+  return verifyQuantTypeFitsShape(quantType, inType,
+                                  [this] { return emitOpError(); });
 }
 
 OpFoldResult StorageCastOp::fold(FoldAdaptor) {

@@ -5,7 +5,7 @@
 // without a C, with alpha or beta != 1, or a C that is not a row bias, stay
 // hip.gemm.
 
-// RUN: hip-mlir-opt --hip-fold-qdq-to-quant-types --hip-fusion-transform --split-input-file %s | FileCheck %s
+// RUN: hip-mlir-opt --hip-fold-qdq-to-quant-types="fold-per-axis-and-blocked=false" --hip-fusion-transform --split-input-file %s | FileCheck %s
 
 // CHECK-LABEL: func.func @row_bias
 // CHECK:         hip.matmul(%{{.*}}) ins(%{{.*}}, %{{.*}}, %{{.*}} : tensor<64x128xf16>, tensor<32x128xf16>, tensor<32xf16>) outs(%{{.*}} : tensor<64x32xf16>) {transB = 1 : i64} : tensor<64x32xf16>
@@ -116,4 +116,21 @@ func.func @bf16_row_bias(%ctx: !hip.context, %a: tensor<64x128xbf16>,
   %y = hip.gemm(%ctx) ins(%a, %b, %c : tensor<64x128xbf16>, tensor<128x32xbf16>, tensor<32xbf16>)
       outs(%e : tensor<64x32xbf16>) : tensor<64x32xbf16>
   return %y : tensor<64x32xbf16>
+}
+
+// -----
+
+// A per-axis [1, N] C would need its axis moved by the [N] collapse: stays
+// hip.gemm.
+// CHECK-LABEL: func.func @per_axis_c_2d
+// CHECK:         hip.gemm
+// CHECK-NOT:     hip.matmul
+// CHECK-NOT:     tensor.collapse_shape
+func.func @per_axis_c_2d(%ctx: !hip.context, %a: tensor<4x8xf32>, %w: tensor<8x2xf32>, %c: tensor<1x2xi8>)
+    -> tensor<4x2xf32> {
+  %qc = hip.storage_cast %c : tensor<1x2xi8> to tensor<1x2x!quant.uniform<i8:f32:1, {0.5, 0.25}>>
+  %e = tensor.empty() : tensor<4x2xf32>
+  %g = hip.gemm(%ctx) ins(%a, %w, %qc : tensor<4x8xf32>, tensor<8x2xf32>, tensor<1x2x!quant.uniform<i8:f32:1, {0.5, 0.25}>>)
+      outs(%e : tensor<4x2xf32>) : tensor<4x2xf32>
+  return %g : tensor<4x2xf32>
 }

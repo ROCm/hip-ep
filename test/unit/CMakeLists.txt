@@ -178,6 +178,27 @@ add_test(NAME QuantCapableInterfaceUnit
   COMMAND test-quant-capable-interface
 )
 
+# hip-fold-qdq-to-quant-types reading Q/DQ parameters from memory-address
+# constants (GPU-free). Needs live addresses, so unreachable from LIT.
+add_executable(test-fold-qdq-memory-constants test_fold_qdq_memory_constants.cpp)
+target_compile_features(test-fold-qdq-memory-constants PRIVATE cxx_std_17)
+target_include_directories(test-fold-qdq-memory-constants PRIVATE
+  ${MLIR_INCLUDE_DIRS}
+  ${LLVM_INCLUDE_DIRS}
+)
+target_link_libraries(test-fold-qdq-memory-constants PRIVATE
+  HipDialectTransforms
+  HipDialectIR
+  MLIRParser
+  MLIRPass
+  MLIRFuncDialect
+  MLIRTensorDialect
+  MLIRQuantDialect
+)
+add_test(NAME FoldQdqMemoryConstantsUnit
+  COMMAND test-fold-qdq-memory-constants
+)
+
 #=============================================================================
 # Loom packed-matmul image checks and launcher test (lib/Loom/Runtime), in
 # builds with HIP_EP_ENABLE_LOOM. Structural checks of ahead-of-time images

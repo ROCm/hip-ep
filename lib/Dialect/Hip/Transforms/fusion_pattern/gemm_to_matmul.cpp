@@ -19,6 +19,7 @@
 
 #include "gemm_to_matmul.hpp"
 
+#include "hip/Dialect/Hip/IR/HipGraphDialect.h"
 #include "hip/Dialect/IR/HipDialect.h"
 
 #include "mlir/Dialect/Tensor/IR/Tensor.h"
@@ -65,6 +66,10 @@ struct GemmToMatmul : public OpRewritePattern<GemmOp> {
                    cType.getShape().back() == n;
     if (!rowBias || !gemm.getBeta().isExactlyValue(1.0))
       return rewriter.notifyMatchFailure(gemm, "not a row bias");
+    // The [1, N] -> [N] collapse below would leave a per-axis or blocked
+    // element type describing the wrong dims.
+    if (cType.getRank() == 2 && mlir::hip::isLayoutDependentQuantType(cType))
+      return rewriter.notifyMatchFailure(gemm, "C quant type tied to [1, N]");
     if (cType.getRank() == 2)
       bias = tensor::CollapseShapeOp::create(
           rewriter, gemm.getLoc(), bias,

@@ -634,12 +634,30 @@ def FoldQdqToGraphDialectPass
     operand: each per-tensor DQ input folds, a float input stays float, and
     the result is quantized only if it has a single per-tensor Q user of the
     same shape. The op may therefore mix quantized and float types (e.g. a
-    weight-only matmul). A DQ input that is not per-tensor (per-column, packed
-    4-bit, runtime scale) leaves the whole op to the Q-specific PDLL fusions
-    of hip-fusion-transform. Ops with a non-float result (comparisons, index
-    ops) are left alone. Kernel availability is not checked here;
+    weight-only matmul). Ops with a non-float result (comparisons, index ops)
+    are left alone. Kernel availability is not checked here;
     hip-legalize-quant-types does that.
+
+    Every ONNX granularity with constant scales and zero points folds. The
+    parameters are read from inline and file-backed constants, and from
+    memory-address ones only when the pass is created with
+    `resolveMemorySources` (the production pipeline). A per-tensor Q/DQ folds
+    into `!quant.uniform`, a per-axis one into its per-axis form (`UniformQuantizedPerAxisType`), a blocked one
+    (`block_size` > 0, last block possibly partial) into the sub-channel form
+    (`UniformQuantizedSubChannelType`), and a `packed_int4` DQ into 4-bit
+    storage types, its packed zero points decoded. With
+    `fold-per-axis-and-blocked=false` only per-tensor, unpacked Q/DQ fold. A DQ
+    input that does not fold (runtime or memory-address scale, malformed
+    parameters, or a granularity turned off) leaves the whole op to the
+    Q-specific PDLL fusions of hip-fusion-transform.
   }];
+  let options = [
+    Option<"foldPerAxisAndBlocked", "fold-per-axis-and-blocked", "bool",
+           /*default=*/"true",
+           "Also fold per-axis, blocked and packed 4-bit Q/DQ. The production "
+           "pipeline turns this off until kernels take these types, so the "
+           "Q-specific fusions keep handling them.">
+  ];
   let dependentDialects = ["mlir::quant::QuantDialect",
                            "mlir::tensor::TensorDialect",
                            "mlir::hip::HipDialect"];

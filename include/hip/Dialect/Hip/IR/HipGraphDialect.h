@@ -22,6 +22,8 @@
 namespace mlir::hip {
 
 /// hip storage integer for `type`: `uiN` if unsigned, signless `iN` if signed.
+/// Sub-byte storage (`i4`/`u4`) lives packed two per byte in an 8-bit tensor
+/// at the logical element count (the `packed_int4` convention), so N is 8.
 IntegerType getHipStorageType(quant::QuantizedType type);
 
 /// `type` (scalar or shaped) with any quantized element type replaced by its
@@ -30,6 +32,19 @@ Type toHipStorageType(Type type);
 
 /// True if the shaped or scalar `type` has a quantized element type.
 bool isQuantized(Type type);
+
+/// True if the element type of `type` is a quant type whose parameters are
+/// laid out along the tensor's dims (per-axis or sub-channel), so the same
+/// element type does not stay valid across a reshape, transpose or collapse.
+bool isLayoutDependentQuantType(Type type);
+
+/// Checks that the quantized element type `quantType` fits a tensor of
+/// `shaped`'s shape: a per-axis axis is in range with one scale per index; a
+/// sub-channel scale tensor has the tensor's rank and tiles each static dim.
+/// Per-tensor and non-quantized types always fit.
+LogicalResult
+verifyQuantTypeFitsShape(Type quantType, ShapedType shaped,
+                         function_ref<InFlightDiagnostic()> emitError);
 
 // Interface queries for any Operation *; an op without the interface is
 // answered from its own element types.
@@ -42,12 +57,14 @@ bool isQuantizedOp(Operation *op);
 SmallVector<Type> getOperandQuantTypes(Operation *op);
 
 /// Per-tensor quant types of a quant-capable op (getQuantOperands order);
-/// empty unless every one is per-tensor quantized.
+/// empty unless every one is per-tensor quantized (per-axis, sub-channel or
+/// float operands give an empty result).
 SmallVector<quant::UniformQuantizedType, 3> getQuantElementTypes(Operation *op);
 
 /// HipQuantCapableOpInterface's verifier. Operands may mix quantized and float
-/// types. After legalization, `quant_types` has one entry per operand, each
-/// quantized with a matching storage type or equal to the operand type.
+/// types, and each quant type must fit its operand's shape. After
+/// legalization, `quant_types` has one entry per operand, each quantized with
+/// a matching storage type or equal to the operand type.
 LogicalResult verifyQuantTypes(Operation *op, ValueRange operands);
 
 /// Default getQuantOperands(): shaped DPS inputs, then the inits (non-DPS:

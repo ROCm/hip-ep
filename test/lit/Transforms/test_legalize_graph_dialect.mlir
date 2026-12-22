@@ -276,3 +276,43 @@ func.func @quantized_matmul_bias(%ctx: !hip.context, %a: tensor<4x8xui16>,
   %r = hip.storage_cast %m : tensor<4x6x!quant.uniform<u16:f32, 1.0:32768>> to tensor<4x6xui16>
   return %r : tensor<4x6xui16>
 }
+
+// -----
+
+// Per-axis and blocked types fold for any op, but no kernel takes them yet:
+// legalization reports the op instead of falling back to DQ -> op -> Q.
+
+func.func @per_axis_matmul_no_kernel(%ctx: !hip.context, %a: tensor<4x8xf32>, %b: tensor<8x2xi8>)
+    -> tensor<4x2xf32> {
+  %qb = hip.storage_cast %b : tensor<8x2xi8> to tensor<8x2x!quant.uniform<i8:f32:1, {0.5, 0.25}>>
+  %e = tensor.empty() : tensor<4x2xf32>
+  // expected-error @+1 {{has no kernel for its quantized types ('f32', '!quant.uniform<i8:f32:1, {5.000000e-01,2.500000e-01}>' -> 'f32')}}
+  %m = hip.matmul(%ctx) ins(%a, %qb : tensor<4x8xf32>, tensor<8x2x!quant.uniform<i8:f32:1, {0.5, 0.25}>>)
+      outs(%e : tensor<4x2xf32>) : tensor<4x2xf32>
+  return %m : tensor<4x2xf32>
+}
+
+// -----
+
+func.func @blocked_gelu_no_kernel(%ctx: !hip.context, %x: tensor<8x2xui8>) -> tensor<8x2xf32> {
+  %qx = hip.storage_cast %x : tensor<8x2xui8> to tensor<8x2x!quant.uniform<u4:f32:{0:4, 1:1}, {{0.5, 0.25}, {0.125, 0.0625}}>>
+  %e = tensor.empty() : tensor<8x2xf32>
+  // expected-error @+1 {{has no kernel for its quantized types}}
+  %g = hip.gelu(%ctx) ins(%qx : tensor<8x2x!quant.uniform<u4:f32:{0:4, 1:1}, {{0.5, 0.25}, {0.125, 0.0625}}>>)
+      outs(%e : tensor<8x2xf32>) : tensor<8x2xf32>
+  return %g : tensor<8x2xf32>
+}
+
+// -----
+
+// A reshape between the fold and legalization that leaves a per-axis type on a
+// tensor it no longer fits is rejected, not silently retyped.
+
+func.func @per_axis_reshaped(%ctx: !hip.context, %x: tensor<1x2xi8>) -> tensor<2xf32> {
+  %q = hip.storage_cast %x : tensor<1x2xi8> to tensor<1x2x!quant.uniform<i8:f32:1, {0.5, 0.25}>>
+  // expected-error @+1 {{per-axis quantized dimension 1 is out of range for rank 1}}
+  %c = tensor.collapse_shape %q [[0, 1]] : tensor<1x2x!quant.uniform<i8:f32:1, {0.5, 0.25}>> into tensor<2x!quant.uniform<i8:f32:1, {0.5, 0.25}>>
+  %e = tensor.empty() : tensor<2xf32>
+  %g = hip.gelu(%ctx) ins(%c : tensor<2x!quant.uniform<i8:f32:1, {0.5, 0.25}>>) outs(%e : tensor<2xf32>) : tensor<2xf32>
+  return %g : tensor<2xf32>
+}

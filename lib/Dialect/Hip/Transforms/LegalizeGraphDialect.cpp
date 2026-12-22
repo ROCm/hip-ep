@@ -32,9 +32,26 @@ struct LegalizeGraphDialectPass
     func::FuncOp func = getOperation();
     Builder builder(&getContext());
 
+    // 0. A per-axis or sub-channel type describes its tensor's dims, so a
+    //    reshape or transpose between the fold and here (e.g. a tensor.*
+    //    op a fusion inserted) may have left one on a tensor it does not fit.
+    //    Retyping to storage integers would hide that, so reject it first.
+    WalkResult result = func.walk([&](Operation *op) {
+      for (Value value : op->getResults()) {
+        auto shaped = dyn_cast<ShapedType>(value.getType());
+        if (shaped && failed(verifyQuantTypeFitsShape(
+                          shaped.getElementType(), shaped,
+                          [op] { return op->emitOpError(); })))
+          return WalkResult::interrupt();
+      }
+      return WalkResult::advance();
+    });
+    if (result.wasInterrupted())
+      return signalPassFailure();
+
     // 1. Record the element types on each quant-capable op, float or
     //    quantized, so lowering reads one place to pick the kernel.
-    WalkResult result = func.walk([&](Operation *op) {
+    result = func.walk([&](Operation *op) {
       auto quantOp = dyn_cast<HipQuantCapableOpInterface>(op);
       if (!quantOp) {
         if (!isa<StorageCastOp>(op) &&
