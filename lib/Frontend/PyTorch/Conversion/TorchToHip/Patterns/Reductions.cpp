@@ -889,17 +889,24 @@ class SoftmaxLowering : public OpConversionPattern<Torch::Aten_SoftmaxOp> {
     return success();
   }
 };
-class SoftmaxIntLowering : public OpConversionPattern<Torch::AtenSoftmaxIntOp> {
-  using OpConversionPattern::OpConversionPattern;
+/// softmax.int and log_softmax.int. The log form is the same row kernel with
+/// log_output, so it never forms the probabilities; it, like the quantized
+/// kernels, reads the last axis only. Softmax over any other axis uses the
+/// strided kernel, with no transpose copies around it.
+template <typename TorchOp, bool Log>
+class SoftmaxIntLowering : public OpConversionPattern<TorchOp> {
+  using Base = OpConversionPattern<TorchOp>;
+  using Base::Base;
   LogicalResult
-  matchAndRewrite(Torch::AtenSoftmaxIntOp op, OneToNOpAdaptor adaptor,
+  matchAndRewrite(TorchOp op, typename Base::OneToNOpAdaptor adaptor,
                   ConversionPatternRewriter &rewriter) const override {
     if (adaptor.getSelf().size() != 1)
       return rewriter.notifyMatchFailure(op, "requires a tensor input");
     Value input = adaptor.getSelf().front();
     auto source = dyn_cast<RankedTensorType>(input.getType());
     auto result =
-        getTypeConverter()->convertType<RankedTensorType>(op.getResult());
+        this->getTypeConverter()->template convertType<RankedTensorType>(
+            op.getResult());
     int64_t axis;
     if (!source || !result || source.getRank() == 0 ||
         source.getShape() != result.getShape() ||
@@ -907,9 +914,12 @@ class SoftmaxIntLowering : public OpConversionPattern<Torch::AtenSoftmaxIntOp> {
       return rewriter.notifyMatchFailure(
           op, "requires an unchanged shape and axis");
     axis = Torch::toPositiveDim(axis, source.getRank());
-    if (axis != source.getRank() - 1)
-      return rewriter.notifyMatchFailure(op,
-                                         "requires the last softmax dimension");
+    if (axis < 0 || axis >= source.getRank())
+      return rewriter.notifyMatchFailure(op, "softmax dimension out of range");
+    const bool lastAxis = axis == source.getRank() - 1;
+    if (Log && !lastAxis)
+      return rewriter.notifyMatchFailure(
+          op, "requires the last log_softmax dimension");
     Type inElement = source.getElementType();
     Type outElement = result.getElementType();
     if (isa<Torch::NoneType>(op.getDtype().getType())) {
@@ -940,7 +950,8 @@ class SoftmaxIntLowering : public OpConversionPattern<Torch::AtenSoftmaxIntOp> {
                   ->getResult(0);
     }
     Value init = hip::pytorch::emptyLike(rewriter, loc, input, outElement);
-    rewriter.replaceOpWithNewOp<hip::MiopenSoftmaxOp>(op, context, input, init);
+    rewriter.template replaceOpWithNewOp<hip::MiopenSoftmaxOp>(
+        op, context, input, init, Log, lastAxis ? int64_t(-1) : axis);
     return success();
   }
 };
@@ -1064,7 +1075,8 @@ void populateReductionPatterns(RewritePatternSet &patterns,
       MaxAllLowering<Torch::AtenMinOp, hip::ReduceMinOp>,
       MaxDimLowering<Torch::AtenMaxDimOp, false>,
       MaxDimLowering<Torch::AtenMinDimOp, true>, ArgmaxLowering,
-      SoftmaxLowering, SoftmaxIntLowering, CumsumLowering>(
+      SoftmaxLowering, SoftmaxIntLowering<Torch::AtenSoftmaxIntOp, false>,
+      SoftmaxIntLowering<Torch::AtenLogSoftmaxIntOp, true>, CumsumLowering>(
       converter, patterns.getContext());
 }
 
