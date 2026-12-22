@@ -732,6 +732,12 @@ void testSupportedOps() {
     d.addTensor(op, {op}, true);
     return hipep_backend::supports(d.desc());
   };
+  Tensor *bf16 =
+      Context::named(c.tensor(kBF16, {256, 8}), "blk.3.indexer.k_proj.weight");
+  check(supportedWith(c.mulMat(bf16, b), bf16), "bf16 weight in prefill");
+  check(supportedWith(c.mulMat(bf16, c.tensor(kF32, {256, 1})), bf16),
+        "bf16 weight in decode");
+  check(!supported(c.mulMat(b, bf16)), "no bf16 activation");
   // A block format the native kernels read is admitted whether or not a
   // compiler backend also lowers it.
   Tensor *q40 = Context::named(c.tensor(kQ40, {256, 8}), "blk.0.q40.weight");
