@@ -949,6 +949,18 @@ LogicalResult Symbolizer::deriveNode(Operation *op) {
     }
   }
 
+  // A permutation's strides are its operand's, relabelled: one its operand's
+  // dense layout leaves free stays free where it lands. Read before record():
+  // inserting the result may grow `derived` and move what `operands` points at.
+  unsigned permutedFree = 0;
+  auto permute = dyn_cast<PermuteOp>(op);
+  if (permute) {
+    const unsigned operandFree = operands.find(0)->second->freeStrides;
+    for (auto [source, destination] : llvm::enumerate(permute.getAxes()))
+      if (operandFree & (1u << source))
+        permutedFree |= 1u << cast<IntegerAttr>(destination).getInt();
+  }
+
   std::optional<std::optional<Shape>> strides;
   if (derivation.stridesPending)
     strides = std::optional<Shape>();
@@ -957,16 +969,8 @@ LogicalResult Symbolizer::deriveNode(Operation *op) {
   if (failed(record(result, std::move(derivation.shape), std::move(strides),
                     std::move(offset))))
     return failure();
-  // A permutation's strides are its operand's, relabelled: one its operand's
-  // dense layout leaves free stays free where it lands.
-  if (auto permute = dyn_cast<PermuteOp>(op)) {
-    const unsigned operandFree = operands.find(0)->second->freeStrides;
-    unsigned free = 0;
-    for (auto [source, destination] : llvm::enumerate(permute.getAxes()))
-      if (operandFree & (1u << source))
-        free |= 1u << cast<IntegerAttr>(destination).getInt();
-    derived[result].freeStrides |= free;
-  }
+  if (permute)
+    derived[result].freeStrides |= permutedFree;
   return success();
 }
 
@@ -2136,6 +2140,29 @@ Symbolizer::relayout(const Shape &source, ArrayRef<int64_t> observed,
         unmatched.push_back(dimension);
     }
     running *= extent;
+  }
+
+  // Every varying source extent survived whole and the numbers multiply alike:
+  // an extent of one the reshape put between them (a unit axis to repeat
+  // along) is the number one, not a size of its own.
+  if (!unmatched.empty() && llvm::all_of(unmatched, [&](unsigned dimension) {
+        return observed[dimension] == 1;
+      })) {
+    int64_t sourceNumbers = 1, resultNumbers = 1;
+    bool allKept = true;
+    for (const Expr &extent : source) {
+      if (isConstant(extent))
+        sourceNumbers *= at(extent);
+      else
+        allKept &= llvm::any_of(result, [&](const Expr &kept) {
+          return kept.hasSameTerms(extent) && kept.offset == extent.offset;
+        });
+    }
+    for (const Expr &extent : result)
+      if (isConstant(extent))
+        resultNumbers *= at(extent);
+    if (allKept && sourceNumbers == resultNumbers && !arithmetic.hasFailure())
+      unmatched.clear();
   }
 
   // Totals of two unknown extents multiplied are no affine expression yet:

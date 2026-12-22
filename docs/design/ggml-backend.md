@@ -302,14 +302,17 @@ image's are not - takes it for that product; a merged product the graph
 equates with a declared product symbol times a number takes the declared
 factors, each times the part of the number the capture saw; an `UPSCALE`'s
 channels and batch the capture kept are its input's. Which of the graph's own
-unknowns of one a unit extent is never matters. With the module's
+unknowns of one a unit extent is never matters. A reshape that keeps every
+varying extent whole and its numbers alike puts in an axis of one (rows read
+as one stream, to repeat into several): that axis is the number one. With the module's
 symbols, a product of internal unknowns none of them makes (three of an
 image's sizes) is fixed at what the capture saw, and an extent or stride
 written back must be stated in the symbols. Each
 class of guesses left is a symbol, read where it enters and bounded where the
 views stay inside their sources (a cache's window no wider than the cache; code
 of as many rows as the furthest row read needs, a row of the step's padded
-logits). The pass derives the compile from them the same way, and the guard
+logits). The pass derives the compile from them the same way - once: the
+module that check derives is the one compiled -, and the guard
 checks every extent before code runs another split. No name, and nothing
 outside the split, means anything to it. For Llama that is two symbols - the
 step's tokens and the KV cells it attends -, so prefill of any length is one

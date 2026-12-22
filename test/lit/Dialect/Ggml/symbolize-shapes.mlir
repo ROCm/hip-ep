@@ -17,6 +17,7 @@
 // RUN: hip-mlir-opt %t/repeat-one.mlir --ggml-symbolize-shapes | FileCheck %s --check-prefix=REPEAT-ONE
 // RUN: hip-mlir-opt %t/permuted-free.mlir --ggml-symbolize-shapes | FileCheck %s --check-prefix=PERMUTED-FREE
 // RUN: hip-mlir-opt %t/reshape-two.mlir --ggml-symbolize-shapes | FileCheck %s --check-prefix=RESHAPE-TWO
+// RUN: hip-mlir-opt %t/unit-axis.mlir --ggml-symbolize-shapes | FileCheck %s --check-prefix=UNIT-AXIS
 // RUN: hip-mlir-opt %t/rows-in-blocks.mlir --ggml-symbolize-shapes | FileCheck %s --check-prefix=ROWS-IN-BLOCKS
 // RUN: hip-mlir-opt %t/copy.mlir --ggml-symbolize-shapes | FileCheck %s --check-prefix=COPY
 // RUN: hip-mlir-opt %t/one-block.mlir --ggml-symbolize-shapes | FileCheck %s --check-prefix=ONE-BLOCK
@@ -596,6 +597,38 @@ func.func @main_graph(%m: tensor<1x1x3x8xf16, #m> {
     ggml.value_id = 1 : i64
   } : (tensor<1x1x3x8xf16, #m>) -> tensor<1x1x3x8xf16, #m>
   return %r : tensor<1x1x3x8xf16, #m>
+}
+}
+
+//--- unit-axis.mlir
+// A reshape that puts an axis of one between kept extents (the rows of
+// embeddings as one stream, then repeated into four) adds the number one,
+// not a size of its own: the repeat makes four of it, as its weight has.
+
+// UNIT-AXIS: ggml.inferred = {g0 = "g0"}
+
+#x = #ggml.layout<ne = [8, 3, 1, 1], nb = [4, 32, 96, 96], offset = 0>
+#unit = #ggml.layout<ne = [8, 1, 3, 1], nb = [4, 32, 32, 96], offset = 0>
+#streams = #ggml.layout<ne = [8, 4, 3, 1], nb = [4, 32, 128, 384], offset = 0>
+#w = #ggml.layout<ne = [8, 4, 1, 1], nb = [4, 32, 128, 128], offset = 0>
+
+module attributes {ggml.infer_symbols, ggml.symbols = [
+    {name = "g0", inputs = [{input = "x", dimension = 1 : i64}]}]} {
+func.func @main_graph(%x: tensor<1x1x3x8xf32, #x> {
+      ggml.source_name = "x", ggml.value_id = 0 : i64},
+    %w: tensor<1x1x4x8xf32, #w> {
+      ggml.source_name = "w", ggml.value_id = 1 : i64})
+    -> tensor<1x3x4x8xf32, #streams> {
+  %unit = "ggml.reshape"(%x) {
+    ggml.value_id = 2 : i64
+  } : (tensor<1x1x3x8xf32, #x>) -> tensor<1x3x1x8xf32, #unit>
+  %streams = "ggml.repeat"(%unit) {
+    ggml.value_id = 3 : i64
+  } : (tensor<1x3x1x8xf32, #unit>) -> tensor<1x3x4x8xf32, #streams>
+  %scaled = "ggml.mul"(%streams, %w) {
+    ggml.value_id = 4 : i64
+  } : (tensor<1x3x4x8xf32, #streams>, tensor<1x1x4x8xf32, #w>) -> tensor<1x3x4x8xf32, #streams>
+  return %scaled : tensor<1x3x4x8xf32, #streams>
 }
 }
 
