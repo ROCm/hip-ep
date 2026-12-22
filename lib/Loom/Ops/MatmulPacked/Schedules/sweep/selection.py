@@ -12,8 +12,9 @@ resample: the points to re-measure with 25 samples (time --samples 25
      but whose median differs from the built-in record's by more than the
      threshold: both records;
   c) the two fastest configurations of a point within the threshold: both.
-  The threshold is max(band epsilon, 5%) with the T40 bands (3.89% below
-  M = 16, 5.00% from M = 16), so 5% in both bands. Writes
+  The threshold is max(band epsilon, 5%) with the noise bands of an earlier
+  gfx1151 Q4_K sweep (3.89% below M = 16, 5.00% from M = 16), so 5% in both
+  bands. Writes
   WORK/resample/points-<encoding>.jsonl, points.jsonl (every encoding's) and
   summary.json.
 repeats: the built-in record (build 0) at every point whose
@@ -36,7 +37,7 @@ from collections import defaultdict
 
 import records
 
-T40_EPSILONS = {False: 0.0389, True: 0.0500}
+RESAMPLE_EPSILONS = {False: 0.0389, True: 0.0500}
 SPREAD = 0.10
 TIE = 0.05
 BAND_EDGE = 16
@@ -73,7 +74,7 @@ def resample(settings, encodings):
         for key, r in main.items():
             by_point[key[1:]].append(r)
         for point, rs in by_point.items():
-            threshold = max(T40_EPSILONS[point[2] >= BAND_EDGE], TIE)
+            threshold = max(RESAMPLE_EPSILONS[point[2] >= BAND_EDGE], TIE)
             default = next((r for r in rs if r["build"] == 0), None)
             if default is None:
                 continue

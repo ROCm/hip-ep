@@ -243,7 +243,7 @@ choice below a chosen row count (`--previous-below`) and at the points a
 diff-timing found slower (`--keep`). `regenerate.py` rebuilds the shipped
 tables byte for byte from the sources. The operator's
 [Schedules README](../../lib/Loom/Ops/MatmulPacked/Schedules/README.md) has the
-commands and the shipped tables' scores.
+commands and how each shipped table is generated.
 
 ## Formats, targets and frontends
 
@@ -309,10 +309,9 @@ numbers.
 
 ### Why the first series has one operator
 
-The upstream series compiles one operator end to end, on purpose. The wider
-HIP-to-Loom prototype (hip-to-loom) already ran attention, MoE, gated delta and
-vision operators through Loom, but three decisions kept that out of the first
-series:
+The upstream series compiles one operator end to end, on purpose. An earlier
+HIP-to-Loom prototype already ran attention, MoE, gated delta and vision
+operators through Loom, but three decisions kept that out of the first series:
 
 - **Scope.** Packed matmul was the operator qualified to upstream standards on
   both GPUs; the others stayed in the prototype.
@@ -506,7 +505,7 @@ The compute-unit question decides the design; the rest is porting.
 - [packed-matmul-loom-backend.md](packed-matmul-loom-backend.md): the packed
   matmul operation, its image and launcher, and its GGML integration.
 - [Schedules README](../../lib/Loom/Ops/MatmulPacked/Schedules/README.md):
-  packed matmul's tables, generator, sweep and scores.
+  packed matmul's tables, generator and sweep.
 - [Toolchain README](../../lib/Loom/Toolchain/README.md): building and pinning
   the Loom tools.
 - [The Loom skill](../../.cursor/skills/loom-backend/SKILL.md): the working

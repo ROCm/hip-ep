@@ -50,18 +50,18 @@ add_test(NAME Loom.ScheduleInterpolate
   COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/schedule_interpolate_test.py"
           "${_matmul_schedule_generator}")
 
-# The shipped interpolation rule is the one leave-one-shape-out on the T48
-# gfx1151 measurements of the five training encodings selects.
+# The shipped interpolation rule is the one leave-one-shape-out on the gfx1151
+# measurements of the five training encodings selects.
 add_test(NAME Loom.ScheduleInterpolationChoice
   COMMAND "${Python3_EXECUTABLE}" -B "${_matmul_schedule_generator}/schedule_interpolate.py"
-          "${_matmul_schedules}/sources/gfx1151-q4_K-f32-t48.jsonl.gz"
-          "${_matmul_schedules}/sources/gfx1151-iq2_xxs-f32-t48.jsonl.gz"
-          "${_matmul_schedules}/sources/gfx1151-q1_0-f32-t48.jsonl.gz"
-          "${_matmul_schedules}/sources/gfx1151-iq1_s-f32-t48.jsonl.gz"
-          "${_matmul_schedules}/sources/gfx1151-q6_K-f32-t48.jsonl.gz"
+          "${_matmul_schedules}/sources/gfx1151-q4_K-f32-2026-12.jsonl.gz"
+          "${_matmul_schedules}/sources/gfx1151-iq2_xxs-f32-2026-12.jsonl.gz"
+          "${_matmul_schedules}/sources/gfx1151-q1_0-f32-2026-12.jsonl.gz"
+          "${_matmul_schedules}/sources/gfx1151-iq1_s-f32-2026-12.jsonl.gz"
+          "${_matmul_schedules}/sources/gfx1151-q6_K-f32-2026-12.jsonl.gz"
           --encoding q4_K iq2_xxs q1_0 iq1_s q6_K
-          --previous "${_matmul_schedules}/sources/gfx1151-f32-t40.lut.json"
-          --keep "${_matmul_schedules}/sources/gfx1151-f32-t48-keep.jsonl"
+          --previous "${_matmul_schedules}/sources/gfx1151-f32-previous.lut.json"
+          --keep "${_matmul_schedules}/sources/gfx1151-f32-keep.jsonl"
           --epsilon 0.0373 0.0362 --band-edges 16
           --agreement "${_matmul_schedules}/gfx1201.lut.json"
           --midpoint-margin 0.15 --forward-margin 0.4 --forward-every
@@ -73,14 +73,14 @@ add_test(NAME Loom.ScheduleInterpolationChoice
 # timings (regenerate.py).
 add_test(NAME Loom.ScheduleInterpolationChoiceGfx1201
   COMMAND "${Python3_EXECUTABLE}" -B "${_matmul_schedule_generator}/schedule_interpolate.py"
-          "${_matmul_schedules}/sources/gfx1201-q4_K-f32-t48.jsonl.gz"
-          "${_matmul_schedules}/sources/gfx1201-iq2_xxs-f32-t48.jsonl.gz"
-          "${_matmul_schedules}/sources/gfx1201-q1_0-f32-t48.jsonl.gz"
-          "${_matmul_schedules}/sources/gfx1201-iq1_s-f32-t48.jsonl.gz"
-          "${_matmul_schedules}/sources/gfx1201-q6_K-f32-t48.jsonl.gz"
+          "${_matmul_schedules}/sources/gfx1201-q4_K-f32-2026-12.jsonl.gz"
+          "${_matmul_schedules}/sources/gfx1201-iq2_xxs-f32-2026-12.jsonl.gz"
+          "${_matmul_schedules}/sources/gfx1201-q1_0-f32-2026-12.jsonl.gz"
+          "${_matmul_schedules}/sources/gfx1201-iq1_s-f32-2026-12.jsonl.gz"
+          "${_matmul_schedules}/sources/gfx1201-q6_K-f32-2026-12.jsonl.gz"
           --encoding q4_K iq2_xxs q1_0 iq1_s q6_K
-          --previous "${_matmul_schedules}/sources/gfx1201-f32-t41.lut.json"
-          --keep "${_matmul_schedules}/sources/gfx1201-f32-t48-keep.jsonl"
+          --previous "${_matmul_schedules}/sources/gfx1201-f32-previous.lut.json"
+          --keep "${_matmul_schedules}/sources/gfx1201-f32-keep.jsonl"
           --epsilon 0.0440 0.0377 --band-edges 16 --midpoint-margin 0.15 --forward-margin 0.4
           --measured-reach 0.15
           --check-table "${_matmul_schedules}/gfx1201.lut.json"
