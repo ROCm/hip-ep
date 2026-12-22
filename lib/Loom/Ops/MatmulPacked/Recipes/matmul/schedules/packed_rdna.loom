@@ -64,6 +64,16 @@ template.def<@hip.packed.f32.grouped_scale_pair> priority(1) @hip_default_groupe
   template.return %no : i1
 }
 
+// Whether a single row of a sign-column decoder (IQ2_XS, IQ2_S) computes two
+// output columns per wave (rows_f32_iq_pair), sharing each activation load and
+// its operand rounding. Each output is bitwise the same as the row kernel's.
+// Off by default: a target enables it where its timing shows the pair is faster.
+template.decl @hip.packed.f32.sign_column_pair(%n: index, %k: index) -> (i1)
+template.def<@hip.packed.f32.sign_column_pair> priority(1) @hip_default_sign_column_pair(%n: index, %k: index) -> (i1) {
+  %no = scalar.constant false : i1
+  template.return %no : i1
+}
+
 // How many waves of a grouped-scale or sign-column row tile share one output
 // column, each walking 1/split of the row (1, 2 or 4). The default keeps one
 // wave per column.

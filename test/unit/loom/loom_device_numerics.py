@@ -175,11 +175,12 @@ def cases(gguf, ggml, golden=None, production=False):
         # both sides of that boundary, whose launches check() asserts.
         for encoding, n in sorted(STAGED_GRID_CASES):
             result.append((encoding, "f32", n, STAGED_GRID_K, [1, 3], "gguf"))
-        # gfx1151 pairs a single grouped-scale row's output columns
-        # (hip.packed.f32.grouped_scale_pair): rows on both sides of the
-        # 40-CU boundary, whose M = 1 launches check() asserts.
-        for encoding, n in sorted(PAIR_CASES):
-            result.append((encoding, "f32", n, PAIR_K, [1, 3], "gguf"))
+        # gfx1151 pairs a single grouped-scale or sign-column row's output
+        # columns (hip.packed.f32.grouped_scale_pair and sign_column_pair):
+        # rows on both sides of the 40-CU boundary, whose M = 1 launches
+        # check() asserts.
+        for encoding, n, k in sorted(PAIR_CASES):
+            result.append((encoding, "f32", n, k, [1, 3], "gguf"))
     return [
         {
             "encoding": e,
@@ -315,14 +316,23 @@ STAGED_GRID_K = 768
 STAGED_GRID_COLUMNS = 256
 STAGED_GRID_BYTES = 4096
 
-# gfx1151 computes two output columns per wave for a single IQ1_S or IQ1_M row
-# (rows_f32_iq_pair) when the paired grid, one workgroup per eight columns,
-# gives at least 12 workgroups per CU and K is at least 2048
-# (hip.packed.f32.grouped_scale_pair in gfx1151.rules.loom). On 40 CUs the
+# gfx1151 computes two output columns per wave for a single row (rows_f32_iq_pair)
+# when the paired grid, one workgroup per eight columns, gives at least 12
+# workgroups per CU and K is long enough: at least 2048 for IQ1_S and IQ1_M
+# (hip.packed.f32.grouped_scale_pair) and 4096 for IQ2_XS and IQ2_S
+# (hip.packed.f32.sign_column_pair, both in gfx1151.rules.loom). On 40 CUs the
 # boundary falls between N = 3832 and 3840, and check() asserts which kernel
-# each case launches at M = 1.
-PAIR_CASES = {("iq1_s", 3832), ("iq1_s", 3840), ("iq1_m", 3832), ("iq1_m", 3840)}
-PAIR_K = 2048
+# each (encoding, N, K) case launches at M = 1.
+PAIR_CASES = {
+    ("iq1_s", 3832, 2048),
+    ("iq1_s", 3840, 2048),
+    ("iq1_m", 3832, 2048),
+    ("iq1_m", 3840, 2048),
+    ("iq2_xs", 3832, 4096),
+    ("iq2_xs", 3840, 4096),
+    ("iq2_s", 3832, 4096),
+    ("iq2_s", 3840, 4096),
+}
 PAIR_COLUMNS_PER_GROUP = 8
 PAIR_GROUPS_PER_CU = 12
 PAIR_KERNEL = "packed_matmul_rows_f32_iq_pair"
@@ -448,8 +458,7 @@ def check(args, work, device):
                     )
             sizes = sorted({size for _, size in launches.values()})
             print(f"{label} staged grid: {staged} (workgroup bytes {sizes})")
-        pair_case = (case["encoding"], case["n"]) in PAIR_CASES
-        if pair_case and case["k"] == PAIR_K:
+        if (case["encoding"], case["n"], case["k"]) in PAIR_CASES:
             processor, units = device.split()
             groups = -(-case["n"] // PAIR_COLUMNS_PER_GROUP)
             enough_groups = groups >= PAIR_GROUPS_PER_CU * int(units)

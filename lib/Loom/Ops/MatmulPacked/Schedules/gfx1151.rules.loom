@@ -75,6 +75,28 @@ template.def<@hip.packed.f32.grouped_scale_pair> priority(2) @hip_gfx1151_groupe
   template.return %use : i1
 }
 
+// Pair the output columns of a single IQ2_XS or IQ2_S row (rows_f32_iq_pair
+// with the staged sign grid) under the staged-grid decoders' rule: at least 12
+// paired workgroups per CU and K of 4096 or more. On Strix at M = 1 the pair
+// was 4-112% faster at all 20 measured projections inside the rule (N
+// 4096-152064, K 5120-53248), most at long rows, where the single-column row
+// kernel is bound by rereading the F32 activation row. Below 12 paired
+// workgroups per CU (N = 640 and 2816) it was up to 4% slower.
+template.decl @hip.packed.f32.sign_column_pair(%n: index, %k: index) -> (i1)
+template.def<@hip.packed.f32.sign_column_pair> priority(2) @hip_gfx1151_sign_column_pair(%n: index, %k: index) -> (i1) {
+  %one = index.constant 1 : index
+  %min_groups_per_cu = index.constant 12 : index
+  %min_reduction = index.constant 4096 : index
+  %paired = scalar.constant true : i1
+  %groups = func.call pure @hip_iq_row_groups(%n, %paired) : (index, i1) -> (index)
+  %cus = func.call pure @hip_target_active_cus_or(%one) : (index) -> (index)
+  %minimum = index.mul %cus, %min_groups_per_cu : index
+  %enough_groups = index.cmp uge, %groups, %minimum : index
+  %long_rows = index.cmp uge, %k, %min_reduction : index
+  %use = scalar.andi %enough_groups, %long_rows : i1
+  template.return %use : i1
+}
+
 // Two adjacent output columns per wave of a group row tile share each
 // activation load (the tiles are bound by their activation reads on Strix).
 template.decl @hip.packed.f32.group_tile_columns(%n: index, %k: index, %blocks: index) -> (index)

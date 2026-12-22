@@ -194,6 +194,80 @@ func.def public inline @hip_dot_sign_codebook_grid(%half_storage: i1, %small: i1
   func.return %result : f32
 }
 
+// hip_dot_sign_codebook_grid for two output columns of one row. Both columns
+// share each activation load and its operand rounding. Each column reads its
+// own group fields and accumulates its octets in the single-column order, so
+// each column's lane partial is bitwise equal to hip_dot_sign_codebook_grid's
+// for that column.
+func.def public inline @hip_dot_sign_codebook_grid_pair(%half_storage: i1, %small: i1, %grid_size: index, %k: index,
+    %row: index, %col0: index, %col1: index, %lane: index, %wave_width: index, %ps: index, %bs: index, %ts: index,
+    %half_operands: i1, %a: buffer, %b: view<[%ps]xi8>,
+    %t: view<[%ts]xi8>, %grid: view<[%grid_size]xi8>) -> (f32, f32) {
+  %c0 = index.constant 0 : index
+  %c1 = index.constant 1 : index
+  %c4 = index.constant 4 : index
+  %c8 = index.constant 8 : index
+  %c32 = index.constant 32 : index
+  %c256 = index.constant 256 : index
+  %blocks_per_wave = index.div %wave_width, %c8 : index
+  %round = index.sub %blocks_per_wave, %c1 : index
+  %lane_block = index.div %lane, %c8 : index
+  %group = index.rem %lane, %c8 : index
+  %within = index.mul %group, %c32 : index
+  %blocks = index.div %k, %c256 : index
+  %rounded = index.add %blocks, %round : index
+  %tiles = index.div %rounded, %blocks_per_wave : index
+  %row_origin = index.mul %row, %k : index
+  %zero = vector.splatf 0.0 : vector<4xf32>
+  %sum0, %sum1 = scf.for %tile = [%c0 to %tiles step %c1](%acc0 = %zero : vector<4xf32>, %acc1 = %zero : vector<4xf32>) -> (vector<4xf32>, vector<4xf32>) {
+    %packet = index.madd %tile, %blocks_per_wave, %lane_block : index
+    %valid = index.cmp ult, %packet, %blocks : index
+    %next0, %next1 = scf.if %valid -> (vector<4xf32>, vector<4xf32>) {
+      %block_index0 = index.madd %col0, %blocks, %packet : index
+      %block_index1 = index.madd %col1, %blocks, %packet : index
+      %offset0 = index.mul %block_index0, %bs : index
+      %offset1 = index.mul %block_index1, %bs : index
+      %packed0 = view.subview %b[%offset0] : view<[%ps]xi8> -> view<[%bs]xi8>
+      %packed1 = view.subview %b[%offset1] : view<[%ps]xi8> -> view<[%bs]xi8>
+      %block_origin = index.mul %packet, %c256 : index
+      %lo0, %hi0, %qh0, %sr0, %d0 = func.call @hip_sign_codebook_group_header(%small, %bs, %packed0, %group) : (i1, index, view<[%bs]xi8>, index) -> (i32, i32, index, index, f32)
+      %lo1, %hi1, %qh1, %sr1, %d1 = func.call @hip_sign_codebook_group_header(%small, %bs, %packed1, %group) : (i1, index, view<[%bs]xi8>, index) -> (i32, i32, index, index, f32)
+      %group0, %group1 = scf.for %pair = [%c0 to %c4 step %c1](%part0 = %acc0 : vector<4xf32>, %part1 = %acc1 : vector<4xf32>) -> (vector<4xf32>, vector<4xf32>) unroll {
+        %w00, %w01 = func.call @hip_sign_codebook_pair_values(%small, %pair, %lo0, %hi0, %qh0, %sr0, %d0, %ts, %t, %grid_size, %grid) : (i1, index, i32, i32, index, index, f32, index, view<[%ts]xi8>, index, view<[%grid_size]xi8>) -> (vector<4xf32>, vector<4xf32>)
+        %w10, %w11 = func.call @hip_sign_codebook_pair_values(%small, %pair, %lo1, %hi1, %qh1, %sr1, %d1, %ts, %t, %grid_size, %grid) : (i1, index, i32, i32, index, index, f32, index, view<[%ts]xi8>, index, view<[%grid_size]xi8>) -> (vector<4xf32>, vector<4xf32>)
+        %local = index.madd %pair, %c8, %within : index
+        %local1 = index.add %local, %c4 : index
+        %at0 = index.add %block_origin, %local : index
+        %at1 = index.add %block_origin, %local1 : index
+        %a0 = func.call @hip_load_iq_activation4(%half_storage, %k, %row_origin, %at0, %a) : (i1, index, index, index, buffer) -> (vector<4xf32>)
+        %a1 = func.call @hip_load_iq_activation4(%half_storage, %k, %row_origin, %at1, %a) : (i1, index, index, index, buffer) -> (vector<4xf32>)
+        %s00 = func.call @hip_accumulate4(%half_operands, %a0, %w00, %part0) : (i1, vector<4xf32>, vector<4xf32>, vector<4xf32>) -> (vector<4xf32>)
+        %s01 = func.call @hip_accumulate4(%half_operands, %a1, %w01, %s00) : (i1, vector<4xf32>, vector<4xf32>, vector<4xf32>) -> (vector<4xf32>)
+        %s10 = func.call @hip_accumulate4(%half_operands, %a0, %w10, %part1) : (i1, vector<4xf32>, vector<4xf32>, vector<4xf32>) -> (vector<4xf32>)
+        %s11 = func.call @hip_accumulate4(%half_operands, %a1, %w11, %s10) : (i1, vector<4xf32>, vector<4xf32>, vector<4xf32>) -> (vector<4xf32>)
+        scf.yield %s01, %s11 : vector<4xf32>, vector<4xf32>
+      }
+      scf.yield %group0, %group1 : vector<4xf32>, vector<4xf32>
+    } else { scf.yield %acc0, %acc1 : vector<4xf32>, vector<4xf32> }
+    scf.yield %next0, %next1 : vector<4xf32>, vector<4xf32>
+  }
+  %v00 = vector.extract %sum0[0] : vector<4xf32> -> f32
+  %v01 = vector.extract %sum0[1] : vector<4xf32> -> f32
+  %v02 = vector.extract %sum0[2] : vector<4xf32> -> f32
+  %v03 = vector.extract %sum0[3] : vector<4xf32> -> f32
+  %v10 = vector.extract %sum1[0] : vector<4xf32> -> f32
+  %v11 = vector.extract %sum1[1] : vector<4xf32> -> f32
+  %v12 = vector.extract %sum1[2] : vector<4xf32> -> f32
+  %v13 = vector.extract %sum1[3] : vector<4xf32> -> f32
+  %s001 = scalar.addf %v00, %v01 : f32
+  %s023 = scalar.addf %v02, %v03 : f32
+  %result0 = scalar.addf %s001, %s023 : f32
+  %s101 = scalar.addf %v10, %v11 : f32
+  %s123 = scalar.addf %v12, %v13 : f32
+  %result1 = scalar.addf %s101, %s123 : f32
+  func.return %result0, %result1 : f32, f32
+}
+
 // Add one decoded octet (w0 for its positions 0..3, w1 for 4..7) to the four
 // chains of tile row |slot| in |acc|, in the single-row cores' order: the
 // lower half, then the upper half.
