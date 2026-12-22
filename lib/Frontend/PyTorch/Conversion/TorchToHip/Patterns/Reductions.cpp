@@ -116,8 +116,13 @@ class StaticReductionLowering : public OpConversionPattern<TorchOp> {
   LogicalResult
   matchAndRewrite(TorchOp op, typename Base::OneToNOpAdaptor adaptor,
                   ConversionPatternRewriter &rewriter) const override {
-    if (adaptor.getSelf().size() != 1 || !adaptor.getDtype().empty())
-      return rewriter.notifyMatchFailure(op, "requires the input's dtype");
+    if (adaptor.getSelf().size() != 1)
+      return rewriter.notifyMatchFailure(op, "requires a tensor input");
+    // An explicit dtype is the result type already; it never asks for a cast
+    // of its own, so it is accepted exactly when it names that type.
+    if (!isa<Torch::NoneType>(op.getDtype().getType()) &&
+        !hip::pytorch::dtypeOperandMatchesResult(op.getDtype(), op.getResult()))
+      return rewriter.notifyMatchFailure(op, "dtype must match the result");
     Value input = adaptor.getSelf().front();
     auto inputType = dyn_cast<RankedTensorType>(input.getType());
     auto resultType =
@@ -138,8 +143,11 @@ class StaticReductionLowering : public OpConversionPattern<TorchOp> {
     const bool sameType =
         source == element && (element.isF16() || element.isBF16() ||
                               element.isF32() || element.isSignlessInteger(64));
+    // A sum of INT32 accumulates in INT64, as ATen promotes integers.
+    const bool widenInt32 =
+        isSum && source.isSignlessInteger(32) && element.isSignlessInteger(64);
     constexpr bool isMean = std::is_same_v<HipOp, hip::ReduceMeanOp>;
-    if ((!countMask && !sameType) ||
+    if ((!countMask && !sameType && !widenInt32) ||
         (isMean && !element.isF16() && !element.isF32()))
       return rewriter.notifyMatchFailure(op, "unsupported reduction dtype");
 
@@ -189,6 +197,12 @@ class StaticReductionLowering : public OpConversionPattern<TorchOp> {
                                    integers)
                   ->getResult(0);
     }
+    if (widenInt32)
+      input = hip::CastOp::create(
+                  rewriter, loc, context, input,
+                  hip::pytorch::emptyLike(rewriter, loc, input, element),
+                  rewriter.getI64IntegerAttr(hip::pytorch::kCastInt64))
+                  ->getResult(0);
     bool contiguous =
         axes.back() - axes.front() + 1 == static_cast<int64_t>(axes.size());
     if (!contiguous && isMean)

@@ -232,11 +232,128 @@ class LinearLowering : public OpConversionPattern<Torch::AtenLinearOp> {
     return success();
   }
 };
+/// aten.matmul of operands whose ranks differ, as one 2D matrix product between
+/// reshapes. Vectors gain a unit axis that the result drops again, and the
+/// leading dimensions of a rank-3-or-more left operand fold into its rows when
+/// the right one is a plain matrix. Every reshape is a view of contiguous
+/// memory: the only kernel is the product.
+class MatmulMixedRankLowering
+    : public OpConversionPattern<Torch::AtenMatmulOp> {
+  using OpConversionPattern::OpConversionPattern;
+
+  LogicalResult
+  matchAndRewrite(Torch::AtenMatmulOp op, OpAdaptor adaptor,
+                  ConversionPatternRewriter &rewriter) const override {
+    Value lhs = adaptor.getSelf();
+    Value rhs = adaptor.getOther();
+    auto lhsType = dyn_cast<RankedTensorType>(lhs.getType());
+    auto rhsType = dyn_cast<RankedTensorType>(rhs.getType());
+    auto resultType =
+        getTypeConverter()->convertType<RankedTensorType>(op.getResult());
+    if (!lhsType || !rhsType || !resultType || !lhsType.hasStaticShape() ||
+        !rhsType.hasStaticShape() || !resultType.hasStaticShape() ||
+        (lhsType.getRank() == rhsType.getRank() && lhsType.getRank() != 1) ||
+        lhsType.getRank() < 1 || rhsType.getRank() < 1 ||
+        rhsType.getRank() > 2 ||
+        llvm::any_of(lhsType.getShape(), [](int64_t d) { return d <= 0; }) ||
+        llvm::any_of(rhsType.getShape(), [](int64_t d) { return d <= 0; }))
+      return rewriter.notifyMatchFailure(op,
+                                         "requires static, nonempty operands "
+                                         "of different ranks, or two vectors");
+    Type element = lhsType.getElementType();
+    if ((!element.isF16() && !element.isF32()) ||
+        rhsType.getElementType() != element ||
+        resultType.getElementType() != element)
+      return rewriter.notifyMatchFailure(
+          op, "requires matching FP16 or FP32 tensor types");
+    const int64_t lhsRank = lhsType.getRank();
+    const int64_t rhsRank = rhsType.getRank();
+    const int64_t k = lhsType.getDimSize(lhsRank - 1);
+    if (k != rhsType.getDimSize(0))
+      return rewriter.notifyMatchFailure(op, "contraction extents differ");
+    if (lhsRank == 1 && rhsRank == 1 && resultType.getRank() != 0)
+      return rewriter.notifyMatchFailure(op, "dot product result is a scalar");
+
+    Location loc = op.getLoc();
+    Value left = lhs;
+    Value right = rhs;
+    int64_t rows;
+    int64_t columns = rhsRank == 2 ? rhsType.getDimSize(1) : 1;
+    if (lhsRank == 1) {
+      rows = 1;
+      left = tensor::ExpandShapeOp::create(
+          rewriter, loc, RankedTensorType::get({1, k}, element), lhs,
+          ArrayRef<ReassociationIndices>{{0, 1}});
+    } else {
+      rows = 1;
+      for (int64_t axis = 0; axis + 1 < lhsRank; ++axis)
+        rows *= lhsType.getDimSize(axis);
+      if (lhsRank > 2) {
+        if (rhsRank != 2)
+          return rewriter.notifyMatchFailure(
+              op, "a batched left operand needs a matrix on the right");
+        ReassociationIndices leading;
+        for (int64_t axis = 0; axis + 1 < lhsRank; ++axis)
+          leading.push_back(axis);
+        left = tensor::CollapseShapeOp::create(
+            rewriter, loc, RankedTensorType::get({rows, k}, element), lhs,
+            ArrayRef<ReassociationIndices>{leading, {lhsRank - 1}});
+      }
+    }
+    if (rhsRank == 1)
+      right = tensor::ExpandShapeOp::create(
+          rewriter, loc, RankedTensorType::get({k, 1}, element), rhs,
+          ArrayRef<ReassociationIndices>{{0, 1}});
+    if (resultType.getNumElements() != rows * columns)
+      return rewriter.notifyMatchFailure(op, "result size disagrees");
+
+    FailureOr<Value> ctxOrFailure = hip::getContextArg(op, rewriter);
+    if (failed(ctxOrFailure))
+      return failure();
+    auto productType = RankedTensorType::get({rows, columns}, element);
+    Value init =
+        tensor::EmptyOp::create(rewriter, loc, productType.getShape(), element);
+    SmallVector<NamedAttribute> attrs{
+        rewriter.getNamedAttr("transA", rewriter.getI64IntegerAttr(0)),
+        rewriter.getNamedAttr("transB", rewriter.getI64IntegerAttr(0))};
+    Value product =
+        hip::MatmulOp::create(
+            rewriter, loc, ValueRange{*ctxOrFailure, left, right, init}, attrs)
+            .getResult(0);
+    // The product is [rows, columns]; the result is those elements reshaped.
+    if (productType != resultType) {
+      if (resultType.getRank() == 0) {
+        product =
+            tensor::CollapseShapeOp::create(rewriter, loc, resultType, product,
+                                            ArrayRef<ReassociationIndices>{});
+      } else if (resultType.getRank() == 1) {
+        product = tensor::CollapseShapeOp::create(
+            rewriter, loc, resultType, product,
+            ArrayRef<ReassociationIndices>{{0, 1}});
+      } else {
+        ReassociationIndices leading;
+        for (int64_t axis = 0; axis + 1 < resultType.getRank(); ++axis)
+          leading.push_back(axis);
+        SmallVector<OpFoldResult> shape;
+        for (int64_t dim : resultType.getShape())
+          shape.push_back(rewriter.getIndexAttr(dim));
+        product = tensor::ExpandShapeOp::create(
+            rewriter, loc, resultType, product,
+            ArrayRef<ReassociationIndices>{leading, {resultType.getRank() - 1}},
+            shape);
+      }
+    }
+    rewriter.replaceOp(op, product);
+    return success();
+  }
+};
+
 } // namespace
 
 void hip::pytorch::populateMatmulPatterns(RewritePatternSet &patterns,
                                           const TypeConverter &converter) {
-  patterns.add<LinearLowering, MatmulLowering<Torch::AtenMmOp, 2>,
+  patterns.add<LinearLowering, MatmulMixedRankLowering,
+               MatmulLowering<Torch::AtenMmOp, 2>,
                MatmulLowering<Torch::AtenBmmOp, 3>,
                MatmulLowering<Torch::AtenMatmulOp, 2>,
                MatmulLowering<Torch::AtenMatmulOp, 3>>(converter,
