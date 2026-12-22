@@ -692,6 +692,11 @@ __launch_bounds__(tileConfig(kDeviceRdna, DKQ, ncols1 *ncols2).nthreads,
   }
   __syncthreads();
 
+  // Whether tiles that no query sees are looked for. Not for 256-wide keys:
+  // with the test in their loop the compiler keeps fewer key loads in flight,
+  // and a decode step over a full cache took up to 43% longer on gfx1151.
+  constexpr bool kSkipsTiles = DKQ != 256 || ncols <= 2;
+
   // Main loop over the live keys.
   const int keyEnd =
       blockKeyExtent(keyExtent, sequence * gridDim.x + blockIdx.x);
@@ -699,9 +704,9 @@ __launch_bounds__(tileConfig(kDeviceRdna, DKQ, ncols1 *ncols2).nthreads,
     // Ungrouped heads check every key against keyEnd.
     int key0 = blockIdx.y * nbatchFa;
     while (key0 < keyEnd - nbatchFa) {
-      if (!mask || keyTileSeen<ncols1, nbatchFa, config.nthreads>(
-                       mask, maskStride, queryTokens, queryColumn0, key0,
-                       keyEnd - key0))
+      if (!kSkipsTiles || !mask ||
+          keyTileSeen<ncols1, nbatchFa, config.nthreads>(
+              mask, maskStride, queryTokens, queryColumn0, key0, keyEnd - key0))
         iterateKeys<nwarps, ncols1, ncols2, DKQ, DV, nbatchFa, nbatchK, false>(
             queryTile, keys, values, mask, queryTokens, kqTile, kvTile, keyStride,
             valueStride, maskStride, kqMax, kqSum, vkq, key0, keyEnd,
@@ -709,9 +714,9 @@ __launch_bounds__(tileConfig(kDeviceRdna, DKQ, ncols1 *ncols2).nthreads,
       key0 += gridDim.y * nbatchFa;
     }
     if (key0 < keyEnd)
-      if (!mask || keyTileSeen<ncols1, nbatchFa, config.nthreads>(
-                       mask, maskStride, queryTokens, queryColumn0, key0,
-                       keyEnd - key0))
+      if (!kSkipsTiles || !mask ||
+          keyTileSeen<ncols1, nbatchFa, config.nthreads>(
+              mask, maskStride, queryTokens, queryColumn0, key0, keyEnd - key0))
         iterateKeys<nwarps, ncols1, ncols2, DKQ, DV, nbatchFa, nbatchK, true>(
             queryTile, keys, values, mask, queryTokens, kqTile, kvTile, keyStride,
             valueStride, maskStride, kqMax, kqSum, vkq, key0, keyEnd,
@@ -723,9 +728,9 @@ __launch_bounds__(tileConfig(kDeviceRdna, DKQ, ncols1 *ncols2).nthreads,
     // kernel keeps llama.cpp's registers - one costs it two waves a SIMD.
     for (int key0 = blockIdx.y * nbatchFa; key0 < keyEnd;
          key0 += gridDim.y * nbatchFa)
-      if (!mask || keyTileSeen<ncols1, nbatchFa, config.nthreads>(
-                       mask, maskStride, queryTokens, queryColumn0, key0,
-                       keyEnd - key0))
+      if (!kSkipsTiles || !mask ||
+          keyTileSeen<ncols1, nbatchFa, config.nthreads>(
+              mask, maskStride, queryTokens, queryColumn0, key0, keyEnd - key0))
         iterateKeys<nwarps, ncols1, ncols2, DKQ, DV, nbatchFa, nbatchK, false>(
             queryTile, keys, values, mask, queryTokens, kqTile, kvTile, keyStride,
             valueStride, maskStride, kqMax, kqSum, vkq, key0, keyEnd,
