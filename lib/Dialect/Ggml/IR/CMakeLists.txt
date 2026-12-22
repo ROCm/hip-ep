@@ -26,6 +26,7 @@ add_library(GgmlDialectIR STATIC
   ops/Pad.cpp
   ops/Permute.cpp
   ops/Pool1d.cpp
+  ops/Pool2d.cpp
   ops/Repeat.cpp
   ops/Reshape.cpp
   ops/Rope.cpp

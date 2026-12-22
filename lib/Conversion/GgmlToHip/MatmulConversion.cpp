@@ -445,10 +445,12 @@ struct MulMatToHip final : OpRewritePattern<ggml::MulMatOp> {
         weightType.getRank() != 4 || resultType.getRank() != 4) {
       return op.emitOpError("HIP lowering requires rank-4 tensor operands");
     }
-    if (!inputType.getElementType().isF32() ||
+    const Type activationType = inputType.getElementType();
+    if (!(activationType.isF32() || activationType.isF16() ||
+          activationType.isBF16()) ||
         !resultType.getElementType().isF32()) {
-      return op.emitOpError(
-          "HIP lowering requires f32 activations and an f32 result");
+      return op.emitOpError("HIP lowering requires f32, f16 or bf16 "
+                            "activations and an f32 result");
     }
     if (!haveEquivalentGgmlDimensionExtent(weightOperand, 3, input, 3) ||
         !haveEquivalentGgmlDimensionExtent(input, 0, op.getResult(), 0) ||
@@ -458,6 +460,14 @@ struct MulMatToHip final : OpRewritePattern<ggml::MulMatOp> {
                                            3)) {
       return op.emitOpError(
           "HIP lowering cannot prove GGML matrix/result dimension identities");
+    }
+    // Half-precision activations (an im2col's, a convolution's patches) are
+    // widened to f32 first: the product is GGML's f32 one either way.
+    if (!activationType.isF32()) {
+      input = castTensor(rewriter, op.getLoc(), *context, input,
+                         rewriter.getF32Type());
+      if (!input)
+        return op.emitOpError("cannot widen the activations to f32");
     }
 
     // A packed weight the caller hands over (a ggml backend's split reads

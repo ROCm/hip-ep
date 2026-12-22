@@ -67,6 +67,13 @@ struct hipep_backend_code {
 
 namespace hipep_backend {
 
+/// The runtime every code links against, compiled on a thread of its own
+/// (hipep_backend_prepare): started once, waited for by the first code that
+/// needs it, and joined before the process tears LLVM down.
+void prepareRuntime();
+/// Waits for a preparation under way; nothing when none was started.
+void waitForRuntime();
+
 class Engine {
 public:
   /// Throws when there is no such device.
@@ -149,9 +156,8 @@ private:
   int device_;
   /// The block encodings the compiler backends lower on device_, asked once.
   llvm::StringSet<> packedEncodings_;
-  /// Which compiler and board cached results are of (Engine.cpp).
-  std::string compilerIdentity_;
-  /// The cache root's directory for device_'s board.
+  /// The cache root's directory for device_'s board and this library's
+  /// build: what is in it, this build compiled or refused.
   std::string cacheDir_;
   mutable std::mutex mutex_;
   std::condition_variable wake_;

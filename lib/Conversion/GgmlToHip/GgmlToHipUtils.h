@@ -432,6 +432,50 @@ inline bool haveGgmlDimensionExtentWithOffset(Value input,
          inputView->offset + constant == resultView->offset;
 }
 
+/// One tensor dimension's extent as an expression: its number where the type
+/// states one, else the graph-declared expression.
+inline std::optional<mlir::ggml::ShapeExprView>
+getGgmlDimensionView(Value value, int64_t dimension) {
+  auto type = dyn_cast<RankedTensorType>(value.getType());
+  if (!type || dimension < 0 || dimension >= type.getRank())
+    return std::nullopt;
+  if (!type.isDynamicDim(dimension)) {
+    mlir::ggml::ShapeExprView view;
+    view.offset = type.getDimSize(dimension);
+    return view;
+  }
+  return mlir::ggml::getShapeExprView(
+      getGgmlDimensionExpression(value, dimension, type.getRank()));
+}
+
+/// Prove that `result == lhs + rhs` for one tensor dimension: GGML's CONCAT
+/// of operands whose joined extents both vary (a window's past rows and the
+/// step's new ones).
+inline bool haveGgmlDimensionExtentSum(Value lhs, Value rhs, Value result,
+                                       int64_t dimension) {
+  std::optional<mlir::ggml::ShapeExprView> a =
+      getGgmlDimensionView(lhs, dimension);
+  std::optional<mlir::ggml::ShapeExprView> b =
+      getGgmlDimensionView(rhs, dimension);
+  std::optional<mlir::ggml::ShapeExprView> sum =
+      getGgmlDimensionView(result, dimension);
+  if (!a || !b || !sum)
+    return false;
+  llvm::SmallDenseMap<StringRef, int64_t, 4> coefficients;
+  for (const auto &[name, coefficient] : a->terms)
+    coefficients[name] += coefficient;
+  for (const auto &[name, coefficient] : b->terms)
+    coefficients[name] += coefficient;
+  for (const auto &[name, coefficient] : sum->terms)
+    coefficients[name] -= coefficient;
+  int64_t offset = 0;
+  if (llvm::AddOverflow(a->offset, b->offset, offset))
+    return false;
+  return offset == sum->offset &&
+         llvm::all_of(coefficients,
+                      [](const auto &entry) { return entry.second == 0; });
+}
+
 /// Prove that the sole dynamic input/result dimensions carry the same
 /// graph-declared expression. Ranked tensor types erase symbolic identity to
 /// anonymous `?`, so type equality alone cannot distinguish T from T-1.
