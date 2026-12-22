@@ -884,7 +884,13 @@ int wrap_ggml_dense_matmul(RuntimeState *state, const float *input,
               state, op_state_slot, static_cast<const float *>(weight), N * K))
         return hip_ggml_gemv(stream, input, narrowed, output, rows, N, K,
                              HIP_GGML_GEMV_BF16);
-    if (hip_ggml_gemv_supported(input, weight, rows, N, K, format))
+    // The GEMV reads the weight once a row. An f32 weight too large for the
+    // last-level cache (32 MiB on gfx1151) costs hipBLASLt less from three
+    // rows on.
+    const bool rereadsMemory =
+        f32 && rows > 2 && N * K * 4 > (int64_t{32} << 20);
+    if (!rereadsMemory &&
+        hip_ggml_gemv_supported(input, weight, rows, N, K, format))
       return hip_ggml_gemv(stream, input, weight, output, rows, N, K, format);
     // More rows by a weight of a few outputs: the rows read in order, the
     // weight as it is.
