@@ -111,7 +111,7 @@ print(json.dumps(json.loads(lib.hipep_pytorch_capabilities_json()), indent=1))"
 
 `hipep_pytorch` is a shared library with a C ABI and no Python or LibTorch
 dependency. A C client can compile and run a graph on its own (see
-`test/pytorch/test_c_abi.cpp`). The header documents each call; the contract is:
+`test/lit/Frontend/PyTorch/test_c_abi.cpp`). The header documents each call; the contract is:
 
 | Call | Behavior |
 | --- | --- |
@@ -132,8 +132,10 @@ dependency. A C client can compile and run a graph on its own (see
    `hipdnn.*` module attributes, which the generated model ABI uses. See
    [compiler-runtime-contract.md](compiler-runtime-contract.md).
 4. Run the fixed HIP-input pipeline with `CompilerDriver::compileHipModuleToBitcode`.
-   `HIPDNN_EP_PIPELINE` does not apply to HIP input; setting it prints a
-   warning.
+   It runs the folds of the ONNX head and then the common tail (see
+   [HIP-dialect input](../pipeline_pass_menu.md#hip-dialect-input)).
+   `HIPDNN_EP_PIPELINE` and `HIPDNN_EP_ROCMLIR` do not apply to HIP input;
+   setting either prints a warning.
 5. JIT-load the bitcode with `LlvmIrJit::createSharingRuntime`, run
    `inference_init`, wait for initialization on the runtime's own stream, and
    then drop the host copies of the externalized constants. The constants
@@ -166,8 +168,9 @@ committed. Every call restores the caller's current device.
 - The runtime state's stream is swapped for the caller's stream for the
   duration of the call (`hipStreamLegacy` for a null stream). The thread's
   current stream is restored afterwards.
-- The call synchronizes the caller's stream before it returns. The runtime may
-  enqueue work after its last synchronization, and an error path may skip it.
+- The call synchronizes the caller's stream before it returns, also when the run
+  fails. The runtime may enqueue work after its last synchronization, and an
+  error path may skip it.
 - One executable serializes concurrent `run_graph` calls with a mutex.
 
 ## Python package
@@ -224,7 +227,7 @@ installation, the wheel's packaging contract and the Python tests.
 | Suite | Location | Requirements | Proves |
 | --- | --- | --- | --- |
 | Conversion lit tests | `test/lit/Frontend/PyTorch/` | `HIPDNN_EP_BUILD_PYTORCH` (the `hip_pytorch` lit feature); no GPU, so they also run in mock builds | Each lowering's HIP IR with FileCheck, and the diagnostics for refused cases. |
-| C ABI test (`PyTorchCAbiTest`) | `test/pytorch/test_c_abi.cpp` | GPU | Descriptors, results against references, ordering on a caller stream, aliased and multiple outputs, invalid arguments, and that a rejected device does not lock the process. |
+| C ABI test (`PyTorchCAbiTest`) | `test/lit/Frontend/PyTorch/test_c_abi.cpp` | GPU | Descriptors, results against references, ordering on a caller stream and the default stream, a kernel launch on the default stream, aliased and multiple outputs, invalid arguments, and that a rejected device does not lock the process. |
 | Python unit tests (`PyTorchPythonUnit`) | `test/pytorch/python/` | PyTorch and pytest in the build's Python | Backend options and fallback, the ctypes binding, library lookup and the HIP-version check. |
 | torch.export tests (part of `PyTorchPythonUnit`) | `test/pytorch/python/test_export.py` | As above. GPU cases also need ROCm PyTorch, torch-mlir and the native library, and skip otherwise | Signature caching and argument handling with a fake native layer, plus runner loading and comparison. On a GPU: `compile_exported` at two batch sizes of a dynamic program, and `hip-torch-runner --verify` on a `.pt2`. |
 | GPU dispatch test | `test/pytorch/python/test_conv2d.py` | Installed wheel, ROCm PyTorch, torch-mlir, GPU | `torch.compile(backend="hipep")` runs in hip-ep under strict mode. |
