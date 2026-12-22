@@ -290,6 +290,12 @@ std::string dynamicSignature(const SplitDescription &description) {
       t.opParams[0] =
           description.tensors[static_cast<size_t>(t.src[0])].ne[0] ==
           description.tensors[i].ne[0];
+    // An attention over the caches of several sequences at once (a cache
+    // kept per sequence: a stream each) is other code than one over a
+    // single cache - code the compiler may refuse while it takes the other.
+    if (t.op == "FLASH_ATTN_EXT" && t.src[1] >= 0 &&
+        description.tensors[static_cast<size_t>(t.src[1])].ne[3] > 1)
+      t.ne[3] = -1;
   }
   return signature(withoutSizes);
 }

@@ -706,6 +706,21 @@ void testDynamicSignature() {
   check(capture::dynamicSignature(topK(64, 64)) !=
             capture::dynamicSignature(topK(600, 512)),
         "a whole row's top-k and a part's are two");
+  // An attention over the caches of several sequences (a stream each) and
+  // one over a single cache are two; the number of streams is a size.
+  const auto streams = [](int64_t n) {
+    capture::SplitDescription d = attentionSplit(6, 256);
+    d.tensors[5].ne[3] = n; // the rotated queries
+    d.tensors[8].ne[3] = n; // the cache's window
+    d.tensors[9].ne[3] = n; // the attention
+    return d;
+  };
+  check(capture::dynamicSignature(streams(1)) !=
+            capture::dynamicSignature(streams(2)),
+        "an attention over one cache and one over several are two");
+  check(capture::dynamicSignature(streams(2)) ==
+            capture::dynamicSignature(streams(4)),
+        "attentions over any number of caches are one");
 }
 
 void testCompiledShapesFit() {
