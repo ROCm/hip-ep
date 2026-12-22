@@ -18,6 +18,7 @@ VLLM_PLUGINS=hipep vllm serve Qwen/Qwen3-0.6B --dtype float16
 
 ## Requirements
 
+- Linux. vLLM does not support Windows, and the plugin does not work around it.
 - A ROCm build of PyTorch, vLLM 0.35 (`pip install "pytorch-hip[vllm]"` states
   the range) and one supported AMD GPU. The plugin uses vLLM internals, so it
   pins the minor release.
@@ -116,15 +117,15 @@ do not compile. Other limits are those of the PyTorch frontend; see
 
 ## Prototype status
 
-One model has run end to end: Qwen3-0.6B in FP16 on Windows, three prompts of 16
-greedy tokens, equal to Hugging Face Transformers. Every compiled subgraph ran in
-hip-ep. That run used the replacements listed in
-[examples/vllm_windows_prototype](../examples/vllm_windows_prototype/README.md),
-so it covers the compiler and the attention backend, but not:
+The plugin has not been run on Linux yet. One model has run end to end:
+Qwen3-0.6B in FP16, three prompts of 16 greedy tokens, equal to Hugging Face
+Transformers. Every compiled subgraph ran in hip-ep. That run was on Windows, with
+replacements for vLLM's platform, worker and compiled ops that are no longer in
+the tree (last in commit `b2ef8bddf`). It covers the compiler and the attention
+backend, but not:
 
 - **The platform and vLLM's GPU worker.** `VLLM_PLUGINS=hipep` has not been run
-  with a model, on Linux or on Windows. The platform's contracts are only unit
-  tested.
+  with a model. The platform's contracts are only unit tested.
 - **The C++ changes.** The dynamic `index_select` lowering and
   `hipep_pytorch_paged_attention`, with their LIT and ABI tests, have not been
   compiled. The run replaced both.
@@ -142,8 +143,8 @@ Known gaps:
 
 Before serving, vLLM runs dummy batches to compile the graphs and to warm the
 kernels. The attention kernel is expected to reject them with status 8
-(`HIP_PAGED_ATTENTION_WRITE_CONFLICT`), which stops the start. The Windows run
-hit this and skips warm-up.
+(`HIP_PAGED_ATTENTION_WRITE_CONFLICT`), which stops the start. The run above
+hit this and skipped warm-up.
 
 1. A dummy batch owns no cache blocks. vLLM's `get_dummy_block_tables` returns
    zeros, so every page of every request is block 0, the reserved null block.

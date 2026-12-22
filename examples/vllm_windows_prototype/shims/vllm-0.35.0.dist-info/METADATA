@@ -1,4 +1,0 @@
-Metadata-Version: 2.1
-Name: vllm
-Version: 0.35.0
-Summary: dist-info stub so importlib.metadata finds the in-tree vLLM clone
