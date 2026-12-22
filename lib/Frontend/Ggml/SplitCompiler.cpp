@@ -379,14 +379,32 @@ struct Inferred {
   std::map<std::string, int64_t> productScales;
 };
 
-/// ggml-symbolize-shapes on the split with `seeds`: whether every extent
+/// The symbols a split's code is compiled with, as the emitter takes them.
+std::vector<hip::ggml::emit::CallerSymbol>
+callerSymbolsOf(const capture::SymbolSpec &spec) {
+  std::vector<hip::ggml::emit::CallerSymbol> symbols;
+  for (const capture::SymbolSpec::Symbol &s : spec.symbols) {
+    hip::ggml::emit::CallerSymbol symbol;
+    symbol.name = s.name;
+    symbol.minimum = s.minimum;
+    symbol.maximum = s.maximum;
+    symbol.product = s.product;
+    for (const capture::SymbolSpec::Place &p : s.places)
+      symbol.places.push_back({"t" + std::to_string(p.tensor),
+                               static_cast<unsigned>(p.dimension), p.scale});
+    symbols.push_back(std::move(symbol));
+  }
+  return symbols;
+}
+
+/// ggml-symbolize-shapes on the split with `symbols`: whether every extent
 /// follows from them (fails as the pass does), or, inferring, which of them
-/// are one size.
+/// are one size. `symbolized`, when given, takes the module it derived.
 Inferred symbolize(const capture::CapturedGraph &graph,
-                   const std::vector<Seed> &seeds,
-                   const std::map<std::string, int64_t> &bounds, bool infer) {
+                   std::vector<hip::ggml::emit::CallerSymbol> symbols,
+                   bool infer, std::string *symbolized = nullptr) {
   hip::ggml::emit::Options options;
-  options.callerSymbols = callerSymbols(seeds, bounds, /*products=*/!infer);
+  options.callerSymbols = std::move(symbols);
   mlir::DialectRegistry registry;
   registry.insert<mlir::func::FuncDialect, mlir::ggml::GgmlDialect>();
   mlir::MLIRContext context(registry);
@@ -409,6 +427,10 @@ Inferred symbolize(const capture::CapturedGraph &graph,
   manager.addPass(mlir::ggml::createGgmlSymbolizeShapesPass());
   if (mlir::failed(manager.run(*module)))
     fail("the extents do not follow: ", diagnostics);
+  if (symbolized != nullptr) {
+    llvm::raw_string_ostream stream(*symbolized);
+    module->print(stream);
+  }
   Inferred inferred;
   if (auto classes =
           (*module)->getAttrOfType<mlir::DictionaryAttr>("ggml.inferred"))
@@ -457,7 +479,8 @@ std::vector<bool> modelMemory(const capture::SplitDescription &description) {
 /// The symbols of a split (SplitCompiler.h). Empty when no extent is free:
 /// compiled for its sizes.
 capture::SymbolSpec deriveSymbols(const capture::SplitDescription &description,
-                                  const capture::CapturedGraph &graph) {
+                                  const capture::CapturedGraph &graph,
+                                  std::string &symbolized) {
   const std::vector<bool> isModelMemory = modelMemory(description);
   // Only what the capture holds: a tensor it left out is no value to place
   // a guess on.
@@ -487,7 +510,8 @@ capture::SymbolSpec deriveSymbols(const capture::SplitDescription &description,
   if (guesses.empty())
     return {};
   const Inferred inferred =
-      symbolize(graph, guesses, guessBounds, /*infer=*/true);
+      symbolize(graph, callerSymbols(guesses, guessBounds, /*products=*/false),
+                /*infer=*/true);
 
   // Each class a symbol, s0, s1, ... in the order they are read - but a
   // class that is the product of two others, which is their product symbol.
@@ -553,11 +577,6 @@ capture::SymbolSpec deriveSymbols(const capture::SplitDescription &description,
   }
   if (seeds.empty())
     return {};
-  std::vector<Seed> allSeeds = seeds;
-  allSeeds.insert(allSeeds.end(), productSeeds.begin(), productSeeds.end());
-  // As the code is compiled: what does not follow from them is compiled for
-  // its sizes.
-  symbolize(graph, allSeeds, maxima, /*infer=*/false);
 
   std::map<std::string, capture::SymbolSpec::Symbol> symbols;
   for (const Seed &seed : seeds) {
@@ -582,6 +601,9 @@ capture::SymbolSpec deriveSymbols(const capture::SplitDescription &description,
           product.places.push_back({seed.tensor, seed.dimension, seed.scale});
       spec.symbols.push_back(std::move(product));
     }
+  // As the code is compiled, whose compile takes the module derived here:
+  // what does not follow from them is compiled for its sizes.
+  symbolize(graph, callerSymbolsOf(spec), /*infer=*/false, &symbolized);
   return spec;
 }
 
@@ -630,10 +652,12 @@ std::unique_ptr<SplitCapture> captureSplit(const SplitNodes &split,
   nameValues(graph, result->description, ids);
   if (symbols == nullptr) {
     try {
-      result->symbols = deriveSymbols(result->description, graph);
+      result->symbols =
+          deriveSymbols(result->description, graph, result->symbolized);
     } catch (const std::exception &error) {
       // Not derivable at these sizes: compiled for them.
       result->symbols = {};
+      result->symbolized.clear();
       result->symbolsError = error.what();
     }
   } else {
@@ -649,37 +673,31 @@ void compileSplit(const SplitCapture &captured,
   const fs::path directory(directoryName);
   fs::create_directories(directory);
 
-  hip::ggml::emit::Options emitOptions;
-  for (const SymbolSpec::Symbol &s : captured.symbols.symbols) {
-    hip::ggml::emit::CallerSymbol symbol;
-    symbol.name = s.name;
-    symbol.minimum = s.minimum;
-    symbol.maximum = s.maximum;
-    symbol.product = s.product;
-    for (const SymbolSpec::Place &p : s.places)
-      symbol.places.push_back({"t" + std::to_string(p.tensor),
-                               static_cast<unsigned>(p.dimension), p.scale});
-    emitOptions.callerSymbols.push_back(std::move(symbol));
-  }
-
   // The module, its extents derived: what the compiler takes, and what the
-  // bindings and shapes are read from.
+  // bindings and shapes are read from. The capture derived it already when it
+  // derived the symbols.
   mlir::DialectRegistry registry;
   registry.insert<mlir::func::FuncDialect, mlir::ggml::GgmlDialect>();
   mlir::MLIRContext context(registry);
   context.loadAllAvailableDialects();
-  mlir::OwningOpRef<mlir::ModuleOp> module =
-      mlir::parseSourceString<mlir::ModuleOp>(
-          hip::ggml::emit::serializeModule(captured.graph, emitOptions),
-          &context);
-  if (!module)
-    fail("cannot parse the emitted module");
-  mlir::PassManager manager(&context);
-  manager.addPass(mlir::ggml::createGgmlSymbolizeShapesPass());
-  if (mlir::failed(manager.run(*module)))
-    fail("the compiler cannot derive the split's extents");
-  std::string text;
-  {
+  std::string text = captured.symbolized;
+  mlir::OwningOpRef<mlir::ModuleOp> module;
+  if (!text.empty()) {
+    module = mlir::parseSourceString<mlir::ModuleOp>(text, &context);
+    if (!module)
+      fail("cannot parse the derived module");
+  } else {
+    hip::ggml::emit::Options emitOptions;
+    emitOptions.callerSymbols = callerSymbolsOf(captured.symbols);
+    module = mlir::parseSourceString<mlir::ModuleOp>(
+        hip::ggml::emit::serializeModule(captured.graph, emitOptions),
+        &context);
+    if (!module)
+      fail("cannot parse the emitted module");
+    mlir::PassManager manager(&context);
+    manager.addPass(mlir::ggml::createGgmlSymbolizeShapesPass());
+    if (mlir::failed(manager.run(*module)))
+      fail("the compiler cannot derive the split's extents");
     llvm::raw_string_ostream stream(text);
     module->print(stream);
   }
