@@ -10,6 +10,9 @@
 // 1. convtranspose_basic   — standard deconv with bias (3x3 kernel, stride 1)
 // 2. convtranspose_stride2 — strided deconv (stride 2)
 // 3. convtranspose_dynamic — dynamic batch dim (tensor.dim + tensor.empty)
+// 4. convtranspose_output_shape_* — pads derived from output_shape: an even
+//    total split evenly, an odd total with the extra row at the head, and
+//    with auto_pad = SAME_UPPER at the tail
 //
 // All cases assert:
 // - context argument prepended
@@ -93,4 +96,48 @@ module {
   // CHECK: %[[INIT:.*]] = tensor.empty(%[[DIM0]]) : tensor<?x2x5x5xf32>
   // CHECK: hip.conv_transpose(%[[CTX]]) ins(%[[IN]], %[[W]] : tensor<?x1x3x3xf32>, tensor<1x2x3x3xf32>) outs(%[[INIT]] : tensor<?x2x5x5xf32>)
   // CHECK-NOT: hip.alloc
+
+  // --------------------------------------------------------------------------
+  // 4. output_shape without pads: the full result is 2 * (3 - 1) + k, and the
+  //    pads trim it to output_shape.
+  // --------------------------------------------------------------------------
+  // k4: full 8, output 6, total 2 -> [1, 1].
+  func.func @convtranspose_output_shape_even(%input: tensor<1x1x3x3xf32>, %weights: tensor<1x2x4x4xf32>) -> tensor<1x2x6x6xf32> {
+    %output = "onnx.ConvTranspose"(%input, %weights) {
+      kernel_shape = [4, 4],
+      strides = [2, 2],
+      output_shape = [6, 6]
+    } : (tensor<1x1x3x3xf32>, tensor<1x2x4x4xf32>) -> tensor<1x2x6x6xf32>
+    return %output : tensor<1x2x6x6xf32>
+  }
+
+  // CHECK-LABEL: func.func @convtranspose_output_shape_even
+  // CHECK: hip.conv_transpose({{.*}}) ins({{.*}}) outs({{.*}}) {dilations = [1, 1], group = 1 : i64, kernel_shape = [4, 4], output_padding = [0, 0], pads = [1, 1, 1, 1], strides = [2, 2]}
+
+  // k3: full 7, output 6, total 1 -> head 1, tail 0.
+  func.func @convtranspose_output_shape_odd(%input: tensor<1x1x3x3xf32>, %weights: tensor<1x2x3x3xf32>) -> tensor<1x2x6x6xf32> {
+    %output = "onnx.ConvTranspose"(%input, %weights) {
+      kernel_shape = [3, 3],
+      strides = [2, 2],
+      output_shape = [6, 6]
+    } : (tensor<1x1x3x3xf32>, tensor<1x2x3x3xf32>) -> tensor<1x2x6x6xf32>
+    return %output : tensor<1x2x6x6xf32>
+  }
+
+  // CHECK-LABEL: func.func @convtranspose_output_shape_odd
+  // CHECK: hip.conv_transpose({{.*}}) ins({{.*}}) outs({{.*}}) {dilations = [1, 1], group = 1 : i64, kernel_shape = [3, 3], output_padding = [0, 0], pads = [1, 1, 0, 0], strides = [2, 2]}
+
+  // SAME_UPPER puts the odd row at the tail: head 0, tail 1.
+  func.func @convtranspose_output_shape_same_upper(%input: tensor<1x1x3x3xf32>, %weights: tensor<1x2x3x3xf32>) -> tensor<1x2x6x6xf32> {
+    %output = "onnx.ConvTranspose"(%input, %weights) {
+      auto_pad = "SAME_UPPER",
+      kernel_shape = [3, 3],
+      strides = [2, 2],
+      output_shape = [6, 6]
+    } : (tensor<1x1x3x3xf32>, tensor<1x2x3x3xf32>) -> tensor<1x2x6x6xf32>
+    return %output : tensor<1x2x6x6xf32>
+  }
+
+  // CHECK-LABEL: func.func @convtranspose_output_shape_same_upper
+  // CHECK: hip.conv_transpose({{.*}}) ins({{.*}}) outs({{.*}}) {dilations = [1, 1], group = 1 : i64, kernel_shape = [3, 3], output_padding = [0, 0], pads = [0, 0, 1, 1], strides = [2, 2]}
 }

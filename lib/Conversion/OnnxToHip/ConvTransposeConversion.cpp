@@ -124,6 +124,25 @@ ConvTransposeToHip::matchAndRewrite(mlir::Operation *op,
       static_cast<int64_t>(pads.size()) != numSpatial * 2)
     return rewriter.notifyMatchFailure(op, "conv_transpose attribute arity");
 
+  // With output_shape given, ONNX derives the pads from it instead of the pads
+  // attribute; an odd total puts the extra row at the head unless auto_pad is
+  // SAME_UPPER (ONNX spec and ORT's DistributePadding).
+  auto inputType = mlir::dyn_cast<mlir::RankedTensorType>(input.getType());
+  if (inputType && static_cast<int64_t>(outputShape.size()) == numSpatial) {
+    for (int64_t s : llvm::seq<int64_t>(numSpatial)) {
+      const int64_t in = inputType.getDimSize(2 + s);
+      if (mlir::ShapedType::isDynamic(in))
+        continue;
+      const int64_t total = std::max<int64_t>(
+          0, strides[s] * (in - 1) + outputPadding[s] +
+                 dilations[s] * (kernelShape[s] - 1) + 1 - outputShape[s]);
+      const int64_t head =
+          autoPad == "SAME_UPPER" ? total / 2 : total - total / 2;
+      pads[s] = head;
+      pads[numSpatial + s] = total - head;
+    }
+  }
+
   // A dynamic spatial extent is not the input's: the result is the
   // input grown by the stride and kernel, so a tensor.dim of the input would
   // size the init too small and the kernel, which takes its output extent from
