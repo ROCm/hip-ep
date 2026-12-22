@@ -1,6 +1,6 @@
 ---
 title: Benchmarks
-description: Benchmark results for the HIP EP %VERSION% release.
+description: HIP EP performance on Ryzen AI Max, with latency and throughput by prompt length.
 ---
 
 {% assign snap = site.data.benchmarks.snapshot -%}

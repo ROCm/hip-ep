@@ -8,7 +8,7 @@ part of ONNX Runtime rather than as a standalone inference server or API. Once
 registered, ONNX Runtime delegates supported parts of the graph to HIP EP for
 GPU execution.
 
-This site documents **{{ site.hip_ep_version }}**. Release-specific links on
+This overview documents **{{ site.hip_ep_version }}**. Release-specific links on
 this page point to the **{{ site.hip_ep_version }}** tag rather than `main`, so
 the documentation remains tied to that release.
 
@@ -139,7 +139,7 @@ These files are the source of truth if the table above differs from the reposito
 </div>
 
 The
-[model matrix]({{ '/docs/models/' | relative_url }}) lists the models included in the {{ site.hip_ep_version }} snapshot, while the
+[model matrix]({{ '/docs/models/' | relative_url }}) lists models validated with HIP EP, while the
 [benchmarks]({{ '/docs/benchmarks/' | relative_url }}) page explains how to interpret the results. For implementation details, see
 the [design documentation]({{ site.repo_url }}/tree/{{ site.hip_ep_version }}/docs/design)
 which covers pass ordering, the compiler/runtime ABI and memory planning.

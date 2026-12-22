@@ -1,25 +1,15 @@
 ---
 title: Model Matrix
-description: The models included in the HIP EP %VERSION% benchmark snapshot.
+description: Models validated with HIP EP, with links to model details and benchmark results.
 ---
 
 {%- assign all_llm = site.data.models.llm -%}
 {%- assign all_vlm = site.data.models.vlm -%}
 {%- assign total = all_llm.size | plus: all_vlm.size -%}
 
-{% comment %}
-Keep the distinction between the benchmark snapshot and broader validation:
-models in this table have published measurements, while the wider validated set
-does not necessarily have performance data on this site.
-{% endcomment %}
-This page lists the models with published quantized exports and benchmark
-results in this release. It is not a complete list of models supported by HIP
-EP. <span class="text-accent">More than 50 models are validated across a
-release cycle</span>, while this matrix covers only the models included in this
-benchmark snapshot.
-
-A model not listed here may still run successfully. Use the same ONNX Runtime or
-OGA path, verify GPU execution, and benchmark it on your target hardware.
+The matrix lists models validated with HIP EP. Model pages link to public ONNX
+packages where available. See the [Benchmarks]({{ '/docs/benchmarks/' | relative_url }})
+page for the hardware, prompt lengths and HIP EP revisions used to measure them.
 
 {% comment %}
 This section used to be seven sub-sections, one per family, each with a blurb
