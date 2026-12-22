@@ -16,7 +16,6 @@
 // whose KYXC key has no row.
 
 #include "hip/Compiler/RocMlir/RocMlirKernelCompiler.h"
-#include "hip/Compiler/RocMlirChannelsLastGate.h"
 #include "hip/Dialect/Hip/IR/HipConstantData.h"
 #include "hip/Dialect/Hip/IR/HipDialect.h"
 #include "hip/Dialect/Hip/Transforms/Pipelines.h"
@@ -30,12 +29,10 @@
 #include "mlir/Parser/Parser.h"
 #include "mlir/Pass/PassManager.h"
 
-#include "llvm/ADT/StringSet.h"
 #include "llvm/Support/raw_ostream.h"
 
 #include <cstdint>
 #include <cstring>
-#include <functional>
 #include <string>
 #include <vector>
 
@@ -384,84 +381,24 @@ void testKyxcRewrite(mlir::MLIRContext &context) {
         "without KYXC every filter stays OIHW");
 }
 
-struct Gated {
-  bool ok = false;
-  std::string ir;
-  mlir::hip::RocMlirChannelsLastGateResult result;
-  std::vector<std::string> keys;
-};
-
-Gated gate(mlir::MLIRContext &context, bool kyxc,
-           const std::function<bool(llvm::StringRef)> &hasRow) {
-  Gated gated;
-  mlir::OwningOpRef<mlir::ModuleOp> module = parseChain(context, nullptr);
-  if (!module)
-    return gated;
-  auto lookup = [&](llvm::StringRef key) {
-    gated.keys.push_back(key.str());
-    return hasRow(key);
-  };
-  mlir::hip::RocMlirChannelsLastOptions options;
-  options.kyxcFilters = kyxc;
-  options.accelTypes.push_back("f16");
-  gated.ok = mlir::succeeded(mlir::hip::runRocMlirFusionWithChannelsLastGate(
-      *module, mlir::hip::FuseRocMlirAnchorPassOptions(), /*reportPath=*/"",
-      /*winograd=*/false, mlir::hip::FuseRocMlirAttentionPassOptions(),
-      kChainMinSpatial, "gfx1151", /*numCU=*/20, lookup, /*checkAll=*/false,
-      /*perEdge=*/true, gated.result, options));
-  gated.ir = print(*module);
-  return gated;
+// HIPDNN_EP_ROCMLIR_CHANNELS_LAST as the provider parses it.
+void checkSetting(llvm::StringRef value, int64_t minSpatial) {
+  mlir::hip::RocMlirChannelsLastSetting setting =
+      mlir::hip::parseRocMlirChannelsLastSetting(value);
+  check(setting.minSpatial == minSpatial,
+        "CHANNELS_LAST='" + value.str() + "' -> min-spatial " +
+            std::to_string(setting.minSpatial));
 }
 
-void testKyxcGate(mlir::MLIRContext &context) {
-  auto all = [](llvm::StringRef) { return true; };
-  Gated oihw = gate(context, false, all);
-  check(oihw.ok && oihw.result.edgesKept == 1 &&
-            oihw.result.kyxcKernels.empty(),
-        "gate without KYXC: the edge is NHWC, no KYXC reader");
-  Gated kyxc = gate(context, true, all);
-  check(kyxc.ok && kyxc.result.edgesKept == 1 &&
-            kyxc.result.kyxcKernels.size() == 1 &&
-            kyxc.result.oihwFallbacks.empty(),
-        "gate with KYXC, every row: the reader keeps its KYXC filter (its key "
-        "lowers through rocMLIR)");
-  mlir::OwningOpRef<mlir::ModuleOp> kept =
-      mlir::parseSourceString<mlir::ModuleOp>(kyxc.ir, &context);
-  check(kept && inspectChain(*kept).readerKyxc,
-        "gate with KYXC, every row: the module holds the OHWI filter view");
-
-  llvm::StringSet<> oihwKeys, kyxcKeys;
-  for (const std::string &key : oihw.keys)
-    oihwKeys.insert(key);
-  int newKeys = 0;
-  for (const std::string &key : kyxc.keys) {
-    kyxcKeys.insert(key);
-    newKeys += !oihwKeys.contains(key);
-  }
-  check(newKeys == 1, "KYXC gives the reader a new problem key (got " +
-                          std::to_string(newKeys) + " new keys)");
-  for (const std::string &key : kyxc.keys)
-    if (!oihwKeys.contains(key))
-      llvm::outs() << "       KYXC key: " << key << "\n";
-
-  // Only today's rows: the reader falls back to its OIHW filter and the edge
-  // stays NHWC, exactly as without KYXC.
-  Gated fallback = gate(context, true, [&](llvm::StringRef key) {
-    return oihwKeys.contains(key);
-  });
-  check(fallback.ok && fallback.result.edgesKept == 1 &&
-            fallback.result.oihwFallbacks.size() == 1 &&
-            fallback.result.kyxcKernels.empty(),
-        "no KYXC row: the reader falls back to OIHW, the edge stays NHWC");
-  check(fallback.ir == oihw.ir, "no KYXC row: module == the gate without KYXC");
-
-  // KYXC rows only: kept with KYXC.
-  Gated kyxcRows = gate(context, true, [&](llvm::StringRef key) {
-    return kyxcKeys.contains(key);
-  });
-  check(kyxcRows.ok && kyxcRows.ir == kyxc.ir &&
-            kyxcRows.result.oihwFallbacks.empty(),
-        "KYXC rows: module == the gate with every row");
+void testSetting() {
+  checkSetting("", 0);
+  checkSetting("0", 0);
+  checkSetting("off", 0);
+  checkSetting("1", 2);
+  checkSetting("on", 2);
+  checkSetting("force", 2);
+  checkSetting("force:256", 256);
+  checkSetting("65536", 65536);
 }
 
 } // namespace
@@ -476,7 +413,7 @@ int main() {
   testCube(context);
   testPermutations(context);
   testKyxcRewrite(context);
-  testKyxcGate(context);
+  testSetting();
 
   if (g_failures) {
     llvm::errs() << g_failures << " check(s) failed\n";

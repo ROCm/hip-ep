@@ -1202,38 +1202,6 @@ std::optional<std::string> RocMlirAutotuner::Impl::lookupExternalCache(
   return searchLut(lut, problem, rejected);
 }
 
-std::function<bool(StringRef)>
-rocMlirProblemCacheRowLookup(StringRef arch, StringRef problemCachePath) {
-  // Compare the processor only: the arch may carry target features.
-  auto hasRow = [arch = arch.split(':').first.str()](const ProblemCacheLut &lut,
-                                                     StringRef key) {
-    if (!lut.gpuArch.empty() && lut.gpuArch != arch)
-      return false;
-    return findConvTuneForStoreOrder(std::string_view(key.data(), key.size()),
-                                     lut.entries, {}, lut.weightM, lut.weightN,
-                                     lut.weightK, /*allowNearest=*/false,
-                                     /*plainFallback=*/false)
-        .has_value();
-  };
-  auto shipped = [hasRow](StringRef key) {
-    return kRocmlirProblemCacheBlobCount != 0 &&
-           llvm::any_of(
-               shippedProblemCaches(),
-               [&](const ProblemCacheLut &lut) { return hasRow(lut, key); });
-  };
-  if (problemCachePath.empty())
-    return shipped;
-  // As in the autotuner's lookup: the shipped LUT first, then the external
-  // file.
-  auto external = std::make_shared<ProblemCacheLut>();
-  std::string error;
-  if (!loadProblemCacheLutJsonFile(problemCachePath.str(), *external, error))
-    *external = {};
-  return [hasRow, shipped, external](StringRef key) {
-    return shipped(key) || hasRow(*external, key);
-  };
-}
-
 bool RocMlirAutotuner::Impl::autotuneKernel(ModuleOp module,
                                             StringRef kernelName,
                                             CompiledKernel &out,
@@ -1713,11 +1681,6 @@ bool RocMlirAutotuner::checkProblemCacheFile(std::string &error) {
 }
 bool RocMlirAutotuner::updateProblemCacheFile() const { return false; }
 void RocMlirAutotuner::installInto(RocMlirEmbedOptions &) {}
-
-std::function<bool(StringRef)> rocMlirProblemCacheRowLookup(StringRef,
-                                                            StringRef) {
-  return [](StringRef) { return false; };
-}
 
 #endif
 

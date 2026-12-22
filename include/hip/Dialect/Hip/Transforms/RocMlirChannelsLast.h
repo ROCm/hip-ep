@@ -3,11 +3,8 @@
  * Licensed under the MIT License.
  */
 
-// hip-rocmlir-channels-last one edge at a time, for the channels-last gate. An
-// edge is one result of a convolution kernel that the pass may store NHWC,
-// together with every kernel that reads it: storing it NHWC changes the
-// signature (and so the problem key) of the producer and of each reader, and
-// of nothing else. The pass itself rewrites every edge.
+// The options of hip-rocmlir-channels-last, for a caller that runs the
+// rewrite on a module without the pass manager.
 
 #ifndef HIP_DIALECT_TRANSFORMS_ROCMLIRCHANNELSLAST_H
 #define HIP_DIALECT_TRANSFORMS_ROCMLIRCHANNELSLAST_H
@@ -17,7 +14,6 @@
 #include "mlir/IR/BuiltinOps.h"
 #include "mlir/Support/LLVM.h"
 
-#include "llvm/ADT/STLFunctionalExtras.h"
 #include "llvm/ADT/SmallVector.h"
 #include "llvm/ADT/StringRef.h"
 
@@ -26,16 +22,6 @@
 
 namespace mlir {
 namespace hip {
-
-struct RocMlirChannelsLastEdge {
-  // The producer kernel's symbol. The pass only rewrites a kernel that one
-  // dispatch calls, so the symbol names the dispatch too. For a Winograd
-  // conv that stores the edge: "hip.winograd_conv@<n>".
-  std::string producer;
-  unsigned result = 0;
-  // The symbols of the kernels that read the result, each once.
-  llvm::SmallVector<std::string, 2> readers;
-};
 
 struct RocMlirChannelsLastOptions {
   // The element types, printed as in IR (f16, bf16, ...), that the target
@@ -67,9 +53,7 @@ struct RocMlirChannelsLastOptions {
   // 8-channel vector load wins for few channels and on small images and
   // loses for many channels on large ones. Unless the rule says
   // behindWinograd, the load is offered only behind a producer that is not
-  // a Winograd conv (a convolution kernel, directly or through carriers). A
-  // Winograd reader has no problem key, so the row gate decides such an
-  // edge by its other kernels only.
+  // a Winograd conv (a convolution kernel, directly or through carriers).
   WinogradLoadRule winogradLoad;
   // A hip.winograd_conv that reads a DepthToSpace source in place
   // (input_view "d2s", C % 8 == 0) takes the source channels-last: the conv
@@ -121,25 +105,14 @@ struct RocMlirChannelsLastOptions {
   bool kyxcFilters = false;
   // Read memory-address hip.constant carriers (the EP, where they are live).
   bool memorySources = false;
-  // Readers (by kernel symbol) whose filter stays OIHW, e.g. because the gate
-  // found no row for their KYXC key.
-  llvm::function_ref<bool(llvm::StringRef)> keepOihwFilter;
 };
 
-// The edges hip-rocmlir-channels-last would rewrite in \p module at
-// \p minSpatial, in the order it rewrites them. Each is decided on the module
-// as it is, so any subset of them can be rewritten.
-llvm::SmallVector<RocMlirChannelsLastEdge, 0>
-findRocMlirChannelsLastEdges(ModuleOp module, int64_t minSpatial,
-                             const RocMlirChannelsLastOptions &options);
-
-// Rewrites the edges of findRocMlirChannelsLastEdges(module, minSpatial) for
-// which \p keep is true. Keeping every edge is the pass. Returns the reader
-// kernels whose filter it stored OHWI.
-llvm::SmallVector<std::string> applyRocMlirChannelsLast(
-    ModuleOp module, int64_t minSpatial,
-    llvm::function_ref<bool(const RocMlirChannelsLastEdge &)> keep,
-    const RocMlirChannelsLastOptions &options);
+// Stores channels-last every tensor of \p module that the pass's rules
+// qualify at \p minSpatial. Returns the reader kernels whose filter it stored
+// OHWI.
+llvm::SmallVector<std::string>
+applyRocMlirChannelsLast(ModuleOp module, int64_t minSpatial,
+                         const RocMlirChannelsLastOptions &options);
 
 } // namespace hip
 } // namespace mlir

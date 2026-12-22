@@ -232,22 +232,9 @@ void addRocMlirFusionPasses(
     const RocMlirChannelsLastPassOptions &channelsLast = {},
     const RocMlirFusionExtraOptions &extra = {});
 
-/// addRocMlirFusionPasses in three parts, for a caller that decides on
-/// hip-rocmlir-channels-last after seeing what it changed: the passes up to
-/// and including the anchor fusion, then (after the optional channels-last
-/// pass) the merge of duplicate kernels, then the report. Run in that order
-/// they build the same module as addRocMlirFusionPasses.
-void addRocMlirFusionAnchorPasses(
-    OpPassManager &pm, const FuseRocMlirAnchorPassOptions &fuseOptions,
-    llvm::StringRef reportPath = "", bool winograd = false,
-    const FuseRocMlirAttentionPassOptions &attentionOptions = {},
-    const RocMlirFusionExtraOptions &extra = {});
-void addRocMlirFusionFinishPasses(OpPassManager &pm);
-void addRocMlirFusionReportPass(OpPassManager &pm, llvm::StringRef reportPath);
-
-/// The default min-spatial of the channels-last layout. The pass's rules, and
-/// with "auto" the row gate, decide which tensors go NHWC, not a size floor.
-constexpr int64_t kRocMlirChannelsLastGatedMinSpatial = 2;
+/// The default min-spatial of the channels-last layout. The pass's rules
+/// decide which tensors go NHWC, not a size floor.
+constexpr int64_t kRocMlirChannelsLastMinSpatial = 2;
 
 /// HIPDNN_EP_ROCMLIR_CHANNELS_LAST as the provider reads it. The provider
 /// takes "1" when the variable is unset and the arch's parameter set has
@@ -256,15 +243,9 @@ constexpr int64_t kRocMlirChannelsLastGatedMinSpatial = 2;
 /// "on" turn the layout on: every tensor the pass's rules qualify is stored
 /// NHWC, and a kernel without a tuned row is searched at session creation
 /// like any other ("force" is the same; "force:<n>" / "<n>", n >= 2, also set
-/// the smallest height x width). "auto" adds the row gate: a tensor between
-/// two convolution kernels is stored NHWC only when its producer and its
-/// readers then have tuned problem-cache rows, per edge ("auto:<n>" sets the
-/// smallest height x width). "auto-model" / "auto-model:<n>" gate the whole
-/// model instead: NHWC only when every kernel the pass changes has a row.
+/// the smallest height x width).
 struct RocMlirChannelsLastSetting {
   int64_t minSpatial = 0;
-  bool gated = false;
-  bool perEdge = false;
 };
 RocMlirChannelsLastSetting
 parseRocMlirChannelsLastSetting(llvm::StringRef value);

@@ -724,20 +724,6 @@ void mlir::hip::addRocMlirFusionPasses(
     const FuseRocMlirAttentionPassOptions &attentionOptions,
     const RocMlirChannelsLastPassOptions &channelsLast,
     const RocMlirFusionExtraOptions &extra) {
-  addRocMlirFusionAnchorPasses(pm, fuseOptions, reportPath, winograd,
-                               attentionOptions, extra);
-  // Before duplicates merge, while every kernel still has one caller.
-  if (channelsLast.minSpatial > 0)
-    pm.addPass(createRocMlirChannelsLastPass(channelsLast));
-  addRocMlirFusionFinishPasses(pm);
-  addRocMlirFusionReportPass(pm, reportPath);
-}
-
-void mlir::hip::addRocMlirFusionAnchorPasses(
-    OpPassManager &pm, const FuseRocMlirAnchorPassOptions &fuseOptions,
-    llvm::StringRef reportPath, bool winograd,
-    const FuseRocMlirAttentionPassOptions &attentionOptions,
-    const RocMlirFusionExtraOptions &extra) {
   // First, on the ops as the importer left them: an attention that arrives
   // as separate ops becomes one region before any pass regroups its ops. The
   // pass chooses the attention anchors, which every pass below reads from
@@ -797,19 +783,15 @@ void mlir::hip::addRocMlirFusionAnchorPasses(
   pm.addNestedPass<func::FuncOp>(createFuseRocMlirElementwisePass());
   pm.addNestedPass<func::FuncOp>(createRocMlirPreFusionPass());
   pm.addNestedPass<func::FuncOp>(createFuseRocMlirAnchorPass(fuseOptions));
-}
-
-void mlir::hip::addRocMlirFusionFinishPasses(OpPassManager &pm) {
+  // Before duplicates merge, while every kernel still has one caller.
+  if (channelsLast.minSpatial > 0)
+    pm.addPass(createRocMlirChannelsLastPass(channelsLast));
   pm.addPass(func::createDuplicateFunctionEliminationPass());
-}
-
-void mlir::hip::addRocMlirFusionReportPass(OpPassManager &pm,
-                                           llvm::StringRef reportPath) {
-  if (reportPath.empty())
-    return;
-  FuseROCMlirReportPassOptions reportOptions;
-  reportOptions.output = reportPath.str();
-  pm.addPass(createFuseROCMlirReportPass(reportOptions));
+  if (!reportPath.empty()) {
+    FuseROCMlirReportPassOptions reportOptions;
+    reportOptions.output = reportPath.str();
+    pm.addPass(createFuseROCMlirReportPass(reportOptions));
+  }
 }
 
 mlir::hip::RocMlirChannelsLastSetting
@@ -825,21 +807,8 @@ mlir::hip::parseRocMlirChannelsLastSetting(llvm::StringRef value) {
   if (value.empty() || value == "0" || value.equals_insensitive("off") ||
       value.equals_insensitive("false") || value.equals_insensitive("no"))
     return setting;
-  if (value == "auto" || value == "auto-model") {
-    setting.minSpatial = kRocMlirChannelsLastGatedMinSpatial;
-    setting.gated = true;
-    setting.perEdge = value != "auto-model";
-    return setting;
-  }
-  const bool perModel = value.consume_front("auto-model:");
-  if (perModel || value.consume_front("auto:")) {
-    setting.minSpatial = minSpatialOf(value);
-    setting.gated = setting.minSpatial > 0;
-    setting.perEdge = setting.gated && !perModel;
-    return setting;
-  }
   if (value == "1" || value.equals_insensitive("on") || value == "force") {
-    setting.minSpatial = kRocMlirChannelsLastGatedMinSpatial;
+    setting.minSpatial = kRocMlirChannelsLastMinSpatial;
     return setting;
   }
   value.consume_front("force:");

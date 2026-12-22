@@ -367,7 +367,7 @@ bool isWinogradLoadReader(WinogradConvOp conv, OpOperand &use,
 using Producer = std::pair<Operation *, unsigned>;
 
 // The tensors of main_graph to store channels-last, in block order: the
-// largest set of candidates (isProducer, isChannelsLastType, `allowed`) in
+// largest set of candidates (isProducer, isChannelsLastType) in
 // which every tensor is read only by inputs of convolution kernels and by
 // carriers whose result is in the set, and every carrier in the set reads a
 // tensor of the set. Found by removing tensors that break the rule until none
@@ -375,7 +375,6 @@ using Producer = std::pair<Operation *, unsigned>;
 SmallVector<Producer, 0>
 qualifyingResults(ModuleOp module, int64_t minSpatial,
                   const RocMlirChannelsLastOptions &options,
-                  llvm::function_ref<bool(Operation *, unsigned)> allowed,
                   llvm::raw_ostream *log = nullptr) {
   SmallVector<Producer, 0> chosen;
   if (minSpatial <= 0)
@@ -388,8 +387,7 @@ qualifyingResults(ModuleOp module, int64_t minSpatial,
   for (Operation &op : mainGraph.getBody().front())
     for (OpResult result : op.getResults())
       if (isChannelsLastType(result.getType(), minSpatial, options) &&
-          isProducer(&op, result.getResultNumber(), kernels, options) &&
-          (!allowed || allowed(&op, result.getResultNumber())))
+          isProducer(&op, result.getResultNumber(), kernels, options))
         set.insert(result);
 
   // Why `result` cannot stay in the set, and the op that says so; no reason
@@ -500,8 +498,6 @@ qualifyingResults(ModuleOp module, int64_t minSpatial,
         reason = "type (element type, channels or size): " + nameOf(&op);
       else if (!isProducer(&op, result.getResultNumber(), kernels, options))
         reason = "producer " + nameOf(&op);
-      else if (allowed && !allowed(&op, result.getResultNumber()))
-        reason = "row gate: " + nameOf(&op);
       else if (Blocker b = blocker(result); b.why)
         reason = std::string(b.why) + ": " + nameOf(b.op);
       else
@@ -519,36 +515,6 @@ qualifyingResults(ModuleOp module, int64_t minSpatial,
   for (const auto &[count, reason] : sorted)
     *log << "[channels-last]   " << count << " x " << reason << "\n";
   return chosen;
-}
-
-// The name of an edge's producer: the kernel symbol of a dispatch, or
-// "<op name>@<n>" for the n-th op of that name in main_graph (a Winograd
-// conv, a carrier).
-std::string producerName(Operation *producer) {
-  if (auto dispatch = dyn_cast<RocMlirOp>(producer))
-    return dispatch.getKernel().str();
-  unsigned ordinal = 0;
-  for (Operation &op : *producer->getBlock()) {
-    if (&op == producer)
-      break;
-    ordinal += op.getName() == producer->getName() ? 1 : 0;
-  }
-  return (producer->getName().getStringRef() + "@" + Twine(ordinal)).str();
-}
-
-RocMlirChannelsLastEdge describe(Operation *producer, unsigned index) {
-  RocMlirChannelsLastEdge edge;
-  edge.producer = producerName(producer);
-  edge.result = index;
-  for (Operation *user : producer->getResult(index).getUsers()) {
-    auto dispatch = dyn_cast<RocMlirOp>(user);
-    if (!dispatch)
-      continue; // a carrier: no kernel of its own, no problem key
-    std::string reader = dispatch.getKernel().str();
-    if (!llvm::is_contained(edge.readers, reader))
-      edge.readers.push_back(std::move(reader));
-  }
-  return edge;
 }
 
 // The pads of a carrier pad for its channels-last tensor: begin and end pads
@@ -865,37 +831,17 @@ public:
     options.winogradViewLoad = winogradViewLoad;
     options.verbose = verbose;
     options.commuteViews = commuteViews;
-    applyRocMlirChannelsLast(
-        getOperation(), minSpatial,
-        [](const RocMlirChannelsLastEdge &) { return true; }, options);
+    applyRocMlirChannelsLast(getOperation(), minSpatial, options);
   }
 };
 
 } // namespace
 
-SmallVector<RocMlirChannelsLastEdge, 0>
-findRocMlirChannelsLastEdges(ModuleOp module, int64_t minSpatial,
-                             const RocMlirChannelsLastOptions &options) {
-  SmallVector<RocMlirChannelsLastEdge, 0> edges;
-  for (auto [producer, index] :
-       qualifyingResults(module, minSpatial, options, nullptr))
-    edges.push_back(describe(producer, index));
-  return edges;
-}
-
-SmallVector<std::string> applyRocMlirChannelsLast(
-    ModuleOp module, int64_t minSpatial,
-    llvm::function_ref<bool(const RocMlirChannelsLastEdge &)> keep,
-    const RocMlirChannelsLastOptions &options) {
-  // Every edge is decided before any is rewritten. An edge that is not kept
-  // takes the carriers that read it, and what they feed, with it: the kept
-  // set is closed again under the rule.
-  auto allowed = [&](Operation *producer, unsigned index) {
-    return keep(describe(producer, index));
-  };
-  SmallVector<Producer, 0> chosen =
-      qualifyingResults(module, minSpatial, options, allowed,
-                        options.verbose ? &llvm::errs() : nullptr);
+SmallVector<std::string>
+applyRocMlirChannelsLast(ModuleOp module, int64_t minSpatial,
+                         const RocMlirChannelsLastOptions &options) {
+  SmallVector<Producer, 0> chosen = qualifyingResults(
+      module, minSpatial, options, options.verbose ? &llvm::errs() : nullptr);
   SmallVector<NhwcArgument, 0> nhwcArguments;
   llvm::DenseMap<Operation *, ConstantOp> padCopies;
   for (auto [producer, index] : chosen)
@@ -908,8 +854,7 @@ SmallVector<std::string> applyRocMlirChannelsLast(
   for (NhwcArgument &nhwc : nhwcArguments) {
     std::string name = nhwc.reader.getKernel().str();
     // A reader holds one conv, so at most one of its arguments is its input.
-    if (llvm::is_contained(kyxcKernels, name) ||
-        (options.keepOihwFilter && options.keepOihwFilter(name)))
+    if (llvm::is_contained(kyxcKernels, name))
       continue;
     if (storeFilterOhwi(nhwc.reader, nhwc.nchwView, options.memorySources,
                         copies))

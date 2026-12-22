@@ -9,7 +9,7 @@ hip-rocmlir-channels-last stores the tensor between two rocMLIR conv kernels
 NHWC and has the reader transpose it back. For a 1xCxCxC tensor the NHWC type
 equals the NCHW one; the pass used to take that as "reader already rewritten"
 and skip it, so the reader read the NHWC data as NCHW. The edges are forced
-NHWC (HIPDNN_EP_ROCMLIR_CHANNELS_LAST=<min-spatial>, no row gate); the cube
+NHWC (HIPDNN_EP_ROCMLIR_CHANNELS_LAST=<min-spatial>); the cube
 case and a non-cube control must both match the CPU EP.
 
 HIPDNN_EP_ROCMLIR_CHANNELS_LAST is the one switch: with the layout on, every

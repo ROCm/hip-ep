@@ -25,8 +25,6 @@ only variable it has.
 | unset | on (as `1`) on an arch whose parameter set has `layoutDefaultOn` (gfx1150-gfx1153, gfx1170-gfx1172, gfx1200, gfx1201; on gfx1150, gfx1152, gfx1153 and gfx1170-gfx1172 without Winograd by default); off on every other arch |
 | `0`, `off` | off: the module is the one built without the feature |
 | `1`, `on` | on: every tensor the rules below qualify is stored channels-last; a kernel without a tuned row is searched at session creation like any other kernel |
-| `auto`, `auto:<n>` | on with the row gate, per edge: a tensor is stored channels-last only when its producer and readers then have tuned problem-cache rows |
-| `auto-model`, `auto-model:<n>` | the row gate for the whole model |
 | `force`, `force:<n>`, `<n>` | as `1`, with the smallest height x width `<n>` |
 
 With the switch on, every part below is on. No part has a variable of its
@@ -281,7 +279,7 @@ reader that does not take the tensor.
   and each carrier, with the part's pass option; `test_winograd_conv_gate.mlir`:
   the gate lists and the convs that stay channels-first.
 - Unit (`test/unit/test_rocmlir_channels_last*.cpp`): the setting parser, the
-  row gate.
+  rewrite and its KYXC filters.
 - Numeric (`test/numeric/tests/test_channels_last_cube.py`,
   `test_concat_split_rocmlir.py`, `test_conv_fusion_rocmlir.py`,
   `test_conv_winograd.py`): the layout on against the layout off

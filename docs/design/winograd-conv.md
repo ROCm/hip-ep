@@ -220,7 +220,7 @@ that LeakyRelu becomes the activation of the conv that produces S):
   input. From a packed S the same read needs 64 loads per chunk (two planes
   per row and channel) and is slower than a conv on the stored view; that
   instance exists only as the fallback for a source the layout pass did not
-  take channels-last after all (the row gate).
+  take channels-last after all.
 
 The input transform sees the operands of the stored view, so the result is
 bit-identical to the conv on the stored view. The view instances are
