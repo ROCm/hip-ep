@@ -98,14 +98,36 @@ constexpr unsigned kToolTimeoutSeconds = 600;
 
 Error runTool(const fs::path &package, const fs::path &scratch, StringRef name,
               std::vector<std::string> args) {
+#ifdef _WIN32
+  fs::path executable = package / "bin" / (name.str() + ".exe");
+#else
   fs::path executable = package / "bin" / name.str();
+#endif
   args.insert(args.begin(), utf8(executable));
   SmallVector<StringRef> argv(args.begin(), args.end());
   auto log = scratch / "tool.stderr";
   std::string logName = utf8(log), error;
   std::optional<StringRef> redirects[] = {StringRef(), StringRef(), logName};
+#ifdef _WIN32
+  // A Windows child inherits every inheritable handle open when it is
+  // created, including another compile's redirected log, which then stays
+  // open after that compile's tool exits and blocks its next tool from
+  // reopening the log. Create one tool at a time, so no other thread holds an
+  // open redirect while a child is created; the tools still run in parallel.
+  static std::mutex creation;
+  sys::ProcessInfo process;
+  {
+    std::lock_guard<std::mutex> lock(creation);
+    process = sys::ExecuteNoWait(argv.front(), argv, std::nullopt, redirects, 0,
+                                 &error);
+  }
+  int status = -1;
+  if (process.Pid != sys::ProcessInfo::InvalidPid)
+    status = sys::Wait(process, kToolTimeoutSeconds, &error).ReturnCode;
+#else
   int status = sys::ExecuteAndWait(argv.front(), argv, std::nullopt, redirects,
                                    kToolTimeoutSeconds, 0, &error);
+#endif
   if (status == 0)
     return Error::success();
   auto diagnostics = MemoryBuffer::getFile(logName);
