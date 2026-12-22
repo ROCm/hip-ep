@@ -14,7 +14,8 @@
 # does not rewrite line endings on every CI run.
 .cursor/** text eol=lf working-tree-encoding=UTF-8
 
-# Loom schedule tables and tuning sources: regenerate.py hashes the sources
-# and compares the tables byte for byte, so keep LF on every checkout.
-lib/Loom/Ops/MatmulPacked/Tuning/**/*.json text eol=lf
-lib/Loom/Ops/MatmulPacked/Tuning/**/*.jsonl text eol=lf
+# Loom schedule tables and tuning sources, in each operator's Schedules
+# folder: regenerate.py hashes the sources and compares the tables byte for
+# byte, so keep LF on every checkout.
+lib/Loom/Ops/*/Schedules/**/*.json text eol=lf
+lib/Loom/Ops/*/Schedules/**/*.jsonl text eol=lf

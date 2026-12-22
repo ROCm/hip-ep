@@ -165,7 +165,7 @@ func.func @swiglu_activation(%ctx: !hip.context, %q: tensor<1x1x4x576xui8>,
 func.func @head_dimension(%ctx: !hip.context, %q: tensor<1x4x8x48xf32>,
                           %k: tensor<1x16x2x48xf16>, %mask: tensor<1x1x4x16xf16>,
                           %o: tensor<1x4x8x48xf32>) {
-  // expected-error @+1 {{requires D to be 40, 64, 72, 80, 96, 112, 128 or 256}}
+  // expected-error @+1 {{requires D to be 40, 64, 72, 80, 96, 112, 128, 256 or 512}}
   %r = hip.token_major_gqa(%ctx)
     ins(%q, %k, %k, %mask : tensor<1x4x8x48xf32>, tensor<1x16x2x48xf16>,
         tensor<1x16x2x48xf16>, tensor<1x1x4x16xf16>)

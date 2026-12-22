@@ -917,6 +917,23 @@ HIP_KERNEL_API int hip_elementwise_binary_bcast(
     int op,
     int hip_dtype);
 
+/* N-D broadcast Add/Mul/Sub/Div. Shape arrays contain `rank` row-major
+ * dimensions; supported rank is bounded by
+ * HIP_ELEMENTWISE_MAX_BROADCAST_RANK. Op values come from
+ * hip/elementwise_abi.h. */
+HIP_KERNEL_API int hip_elementwise_binary_bcast_nd(
+    void* stream,
+    const void* lhs,
+    const void* rhs,
+    void* output,
+    const int64_t* lhs_shape,
+    const int64_t* rhs_shape,
+    const int64_t* out_shape,
+    int64_t rank,
+    int64_t out_num_elements,
+    int op,
+    int hip_dtype);
+
 /*
  * Element-wise Equal with optional scalar broadcast.
  *
@@ -5822,7 +5839,7 @@ HIP_KERNEL_API int hip_token_major_gqa(
 static inline int hip_token_major_gqa_head_dimension_valid(int64_t head_dim) {
   return head_dim == 40 || head_dim == 64 || head_dim == 72 || head_dim == 80 ||
          head_dim == 96 || head_dim == 112 || head_dim == 128 ||
-         head_dim == 256;
+         head_dim == 256 || head_dim == 512;
 }
 
 /* 0 when hip_token_major_gqa takes no call of this shape. */

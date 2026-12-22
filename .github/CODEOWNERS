@@ -113,6 +113,22 @@
 /docs/pr_ai_review_enablement.md            @amd-mingw @amd-huizhan1 @fhanuman @edelaye @qianglin-amd @amd-bqiao @mingyueliuh
 
 # ---------------------------------------------------------------------------
+# Loom backend: the Loom compiler integration, kernel recipes, schedules,
+# launcher and tools, their unit and lit tests, the design doc, the agent
+# skill, and the Loom compiler submodule. Owned by fhanuman alone. Keep this
+# after the sections it overrides (/lib/, /include/hip/, /test/lit/,
+# /docs/design/). Shared files that only reference Loom (build files, CI,
+# pipelines, GGML admission) keep their area's owners.
+# ---------------------------------------------------------------------------
+/lib/Loom/                                   @fhanuman
+/include/hip/Loom/                           @fhanuman
+/test/unit/loom/                             @fhanuman
+/test/lit/Loom/                              @fhanuman
+/docs/design/packed-matmul-loom-backend.md   @fhanuman
+/.cursor/skills/loom-backend/                @fhanuman
+/third_party/hrx-system                      @fhanuman
+
+# ---------------------------------------------------------------------------
 # Ownership rules: this file.
 # ---------------------------------------------------------------------------
 /.github/CODEOWNERS                     @fhanuman @edelaye @qianglin-amd @amd-bqiao @mingyueliuh

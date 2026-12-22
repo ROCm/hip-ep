@@ -3,14 +3,16 @@
 # Copyright (C) 2026 Advanced Micro Devices, Inc. All rights reserved.
 # Licensed under the MIT License.
 #
-"""The encodings the Loom recipes decode (Formats/Formats.def)."""
+"""The encodings the Loom recipes decode (lib/Loom/Formats/Formats.def)."""
 
 from dataclasses import dataclass
 from functools import lru_cache
 from pathlib import Path
 import re
 
-_DECODERS = Path(__file__).resolve().parents[1] / "Formats" / "Formats.def"
+# This file is lib/Loom/Ops/MatmulPacked/Schedules/generator/schedule_encodings.py.
+_LOOM = Path(__file__).resolve().parents[4]
+_DECODERS = _LOOM / "Formats" / "Formats.def"
 
 
 @dataclass(frozen=True)
