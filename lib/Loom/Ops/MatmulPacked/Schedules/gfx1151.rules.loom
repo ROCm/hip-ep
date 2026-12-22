@@ -37,6 +37,18 @@ template.def<@hip.packed.f32.row_grouped_scale_grid> priority(2) @hip_gfx1151_ro
   template.return %wide : i1
 }
 
+func.decl @hip_iq_values4_sign_first(%grid: vector<4xi8>, %db: f32, %signs: index,
+    %lane: index) -> (vector<4xf32>)
+
+// The IQ2 and IQ3 decoders are VALU-bound at M = 1 on Strix, so they sign each
+// grid magnitude before the scale multiply (packet.loom's sign-first body,
+// one instruction fewer per weight, bitwise the same weights).
+func.def public inline @hip_iq_values4(%grid: vector<4xi8>, %db: f32, %signs: index,
+    %lane: index) -> (vector<4xf32>) {
+  %result = func.call @hip_iq_values4_sign_first(%grid, %db, %signs, %lane) : (vector<4xi8>, f32, index, index) -> (vector<4xf32>)
+  func.return %result : vector<4xf32>
+}
+
 // Two adjacent output columns per wave of a group row tile share each
 // activation load (the tiles are bound by their activation reads on Strix).
 template.decl @hip.packed.f32.group_tile_columns(%n: index, %k: index, %blocks: index) -> (index)

@@ -695,7 +695,8 @@ func.def public inline @hip_iq_unscaled_values4(%grid: vector<4xi8>,
 // Multiply each unsigned magnitude by db in F32 before toggling its selected sign bit.
 // Sign XOR retains the sign of a negative scale, including signed zero.
 // lane selects four consecutive signs in the octet; the caller supplies a valid starting position.
-func.def public inline @hip_iq_values4(%grid: vector<4xi8>, %db: f32, %signs: index,
+// The default implementation of hip_iq_values4 (packed_preferences.loom).
+func.def public inline @hip_iq_values4_scale_first(%grid: vector<4xi8>, %db: f32, %signs: index,
     %lane: index) -> (vector<4xf32>) {
   %values = vector.uitofp %grid : vector<4xi8> to vector<4xf32>
   %scale = vector.splat %db : vector<4xf32>
@@ -717,6 +718,27 @@ func.def public inline @hip_iq_values4(%grid: vector<4xi8>, %db: f32, %signs: in
   %result = vector.from_elements %r0, %r1, %r2, %r3 : vector<4xf32>
   func.return %result : vector<4xf32>
 }
+
+// Copy each selected sign onto its unsigned magnitude first
+// (hip_iq_unscaled_values4: a shift and a bitfield insert per weight), then
+// multiply by db. db * (-g) is -(db * g) exactly for every finite db, signed
+// zero included, so the weights are bitwise the same as
+// hip_iq_values4_scale_first's with one instruction fewer per weight.
+func.def public inline @hip_iq_values4_sign_first(%grid: vector<4xi8>, %db: f32, %signs: index,
+    %lane: index) -> (vector<4xf32>) {
+  %signed = func.call @hip_iq_unscaled_values4(%grid, %signs, %lane) : (vector<4xi8>, index, index) -> (vector<4xf32>)
+  %scale = vector.splat %db : vector<4xf32>
+  %weights = vector.mulf %scale, %signed : vector<4xf32>
+  func.return %weights : vector<4xf32>
+}
+
+// Scale four unsigned grid magnitudes by db and apply their selected signs,
+// with one of the two bodies above. The target rules library chooses which
+// (a one-line wrapper in packed_preferences.loom or a processor's rules), so a
+// target can change the code without changing the recipes other targets
+// compile.
+func.decl @hip_iq_values4(%grid: vector<4xi8>, %db: f32, %signs: index,
+    %lane: index) -> (vector<4xf32>)
 
 // Four magnitudes and their signs; callers prove the packet fits one codebook
 // entry. This arithmetic is shared by all IQ2 and IQ3 packet families.
