@@ -11,12 +11,14 @@
 #include "HipDevice.h"
 #include "HipDeviceSelection.h"
 #include "LlvmIrJit.h"
+#include "compilation_options_schema.h"
 #include "custom_op_mlir.hpp"
 #include "hip-c/pytorch_backend.h"
 #include "hip/Compiler/CompilerDriver.h"
 #include "hip/Dialect/Hip/IR/HipDialect.h"
 #include "hip/InitAllPasses.h"
 #include "hip/artifact_abi.h"
+#include "hip/flatbuffers_json.h"
 #include "hipdnn_ep_runtime.h"
 #include "morphizen-foundation/file_io.hpp"
 
@@ -404,7 +406,47 @@ namespace {
 // with room for them.
 constexpr unsigned kCompileStackBytes = 64u << 20;
 
+std::string packOptions(const mlir::hip::CompilationOptionsT &options) {
+  flatbuffers::FlatBufferBuilder builder;
+  builder.Finish(mlir::hip::CompilationOptions::Pack(builder, &options));
+  return std::string(reinterpret_cast<const char *>(builder.GetBufferPointer()),
+                     builder.GetSize());
+}
+
+// Only the settings a PyTorch compile can honor are accepted, so that no other
+// one is ignored or yields an unusable executable.
+mlir::hip::CompilationOptionsT parseOptions(const char *json) {
+  mlir::hip::CompilationOptionsT result;
+  if (!json || !*json)
+    return result;
+  auto parse = [](const char *text) {
+    mlir::hip::CompilationOptionsT options;
+    std::string error;
+    if (!mlir::hip::fromJson(text, mlir::hip::k_compilation_options_schema(),
+                             options, error))
+      throw std::invalid_argument("invalid compile options: " + error);
+    return options;
+  };
+  const auto requested = parse(json);
+  result.opt_level = requested.opt_level;
+  result.verbose = requested.verbose;
+
+  // An unset field parses to its schema default, which can differ from the
+  // struct's, so compare with a parsed empty object. Comparing serialized forms
+  // also rejects settings added to the schema later.
+  auto supported = parse("{}");
+  supported.opt_level = requested.opt_level;
+  supported.verbose = requested.verbose;
+  if (packOptions(requested) != packOptions(supported))
+    throw std::invalid_argument(
+        "PyTorch compile options support only opt_level and verbose");
+  if (result.opt_level < 0 || result.opt_level > 3)
+    throw std::invalid_argument("opt_level must be between 0 and 3");
+  return result;
+}
+
 void compileToBitcode(llvm::StringRef text,
+                      const mlir::hip::CompilationOptionsT &options,
                       hipep_pytorch_executable &executable,
                       llvm::SmallVectorImpl<char> &bitcode) {
   hip::compiler::dispatchPluginRegistrationsOnce();
@@ -431,7 +473,6 @@ void compileToBitcode(llvm::StringRef text,
   llvm::raw_svector_ostream bitcodeOutput(bitcode);
   hip::compiler::CompilerDriver compiler;
   compiler.setFileSystem(&executable.files);
-  mlir::hip::CompilationOptionsT options;
   std::string error;
   if (!compiler.compileHipModuleToBitcode(*source, bitcodeOutput, options,
                                           error))
@@ -455,7 +496,7 @@ void runOnLargeStack(llvm::function_ref<void()> function) {
 } // namespace
 
 int32_t hipep_pytorch_compile_mlir(const char *data, size_t size,
-                                   int32_t device,
+                                   int32_t device, const char *options_json,
                                    hipep_pytorch_executable **out) {
   if (out)
     *out = nullptr;
@@ -464,6 +505,7 @@ int32_t hipep_pytorch_compile_mlir(const char *data, size_t size,
     if (!data || !size || !out || device < 0)
       throw std::invalid_argument(
           "MLIR text, device ordinal and output handle are required");
+    const auto options = parseOptions(options_json);
 
     // Reject devices that do not exist or are unsupported before
     // requireHipDevice: a successful request commits the process-wide
@@ -495,7 +537,8 @@ int32_t hipep_pytorch_compile_mlir(const char *data, size_t size,
     runOnLargeStack([&] {
       const DeviceGuard threadGuard(device);
       llvm::SmallVector<char, 0> bitcode;
-      compileToBitcode(llvm::StringRef(data, size), *executable, bitcode);
+      compileToBitcode(llvm::StringRef(data, size), options, *executable,
+                       bitcode);
       loadExecutable(*executable,
                      llvm::StringRef(bitcode.data(), bitcode.size()));
     });
