@@ -129,10 +129,16 @@ class LinearLowering : public OpConversionPattern<Torch::AtenLinearOp> {
     auto weightType = dyn_cast<RankedTensorType>(weight.getType());
     auto outputType =
         getTypeConverter()->convertType<RankedTensorType>(op.getResult());
-    if (!inputType || !weightType || !outputType || inputType.getRank() != 2 ||
-        weightType.getRank() != 2 || outputType.getRank() != 2 ||
-        !weightType.hasStaticShape() || inputType.isDynamicDim(1) ||
-        outputType.isDynamicDim(1) ||
+    // The leading dimensions of an input of rank above two are one batch of
+    // rows: they collapse into the row dimension of a single GEMM (the bias is
+    // its beta term, so it is one kernel) and expand back. Both reshapes are
+    // views of contiguous memory, so neither launches a kernel nor copies.
+    if (!inputType || !weightType || !outputType || inputType.getRank() < 2 ||
+        weightType.getRank() != 2 ||
+        outputType.getRank() != inputType.getRank() ||
+        !weightType.hasStaticShape() ||
+        inputType.isDynamicDim(inputType.getRank() - 1) ||
+        outputType.isDynamicDim(outputType.getRank() - 1) ||
         !llvm::all_of(inputType.getShape(),
                       [](int64_t dim) {
                         return dim > 0 || dim == ShapedType::kDynamic;
@@ -140,21 +146,54 @@ class LinearLowering : public OpConversionPattern<Torch::AtenLinearOp> {
         !llvm::all_of(weightType.getShape(),
                       [](int64_t dim) { return dim > 0; }))
       return rewriter.notifyMatchFailure(
-          op, "requires rank-two tensors with static features");
+          op, "requires an input of rank two or more with static features");
+    const int64_t rank = inputType.getRank();
     Type element = inputType.getElementType();
+    bool sameRows = true;
+    for (int64_t axis = 0; axis + 1 < rank; ++axis)
+      if (!inputType.isDynamicDim(axis) && !outputType.isDynamicDim(axis) &&
+          inputType.getDimSize(axis) != outputType.getDimSize(axis))
+        sameRows = false;
     if ((!element.isF16() && !element.isF32()) ||
         weightType.getElementType() != element ||
         outputType.getElementType() != element ||
-        inputType.getDimSize(1) != weightType.getDimSize(1) ||
-        (!inputType.isDynamicDim(0) && !outputType.isDynamicDim(0) &&
-         outputType.getDimSize(0) != inputType.getDimSize(0)) ||
-        outputType.getDimSize(1) != weightType.getDimSize(0))
+        inputType.getDimSize(rank - 1) != weightType.getDimSize(1) ||
+        !sameRows ||
+        outputType.getDimSize(rank - 1) != weightType.getDimSize(0))
       return rewriter.notifyMatchFailure(op,
                                          "incompatible linear shapes or dtype");
+    Location loc = op.getLoc();
+    const int64_t features = weightType.getDimSize(0);
+    ReassociationIndices rows;
+    for (int64_t axis = 0; axis + 1 < rank; ++axis)
+      rows.push_back(axis);
+    SmallVector<ReassociationIndices> groups{rows, {rank - 1}};
+    // The input as the matrix of rows the GEMM reads, and the result's shape.
+    Value matrix = input;
+    SmallVector<OpFoldResult> outputShape;
+    if (rank > 2) {
+      int64_t rowCount = 1;
+      for (int64_t axis = 0; axis + 1 < rank; ++axis) {
+        outputShape.push_back(tensor::getMixedSize(rewriter, loc, input, axis));
+        rowCount =
+            inputType.isDynamicDim(axis) || rowCount == ShapedType::kDynamic
+                ? ShapedType::kDynamic
+                : rowCount * inputType.getDimSize(axis);
+      }
+      outputShape.push_back(rewriter.getIndexAttr(features));
+      matrix = tensor::CollapseShapeOp::create(
+          rewriter, loc,
+          RankedTensorType::get({rowCount, inputType.getDimSize(rank - 1)},
+                                element),
+          input, groups);
+    }
+    auto matrixType = cast<RankedTensorType>(matrix.getType());
+    auto resultType =
+        RankedTensorType::get({matrixType.getDimSize(0), features}, element);
     FailureOr<Value> ctxOrFailure = hip::getContextArg(op, rewriter);
     if (failed(ctxOrFailure))
       return failure();
-    SmallVector<Value> operands{*ctxOrFailure, input, weight};
+    SmallVector<Value> operands{*ctxOrFailure, matrix, weight};
     if (!adaptor.getBias().empty()) {
       Value bias = adaptor.getBias().front();
       auto biasType = dyn_cast<RankedTensorType>(bias.getType());
@@ -165,16 +204,16 @@ class LinearLowering : public OpConversionPattern<Torch::AtenLinearOp> {
             op, "bias must match the output features");
       operands.push_back(bias);
     }
-    if (outputType.hasStaticShape()) {
+    if (resultType.hasStaticShape()) {
       operands.push_back(tensor::EmptyOp::create(
-          rewriter, op.getLoc(), outputType.getShape(), element));
+          rewriter, loc, resultType.getShape(), element));
     } else {
       // Rows follow the input at run time; the features are the weight's.
       SmallVector<OpFoldResult> sizes{
-          tensor::getMixedSizes(rewriter, op.getLoc(), input).front(),
-          rewriter.getIndexAttr(weightType.getDimSize(0))};
+          tensor::getMixedSizes(rewriter, loc, matrix).front(),
+          rewriter.getIndexAttr(features)};
       FailureOr<Value> empty =
-          hip::pytorch::createEmpty(rewriter, op, outputType, sizes);
+          hip::pytorch::createEmpty(rewriter, op, resultType, sizes);
       if (failed(empty))
         return failure();
       operands.push_back(*empty);
@@ -184,8 +223,12 @@ class LinearLowering : public OpConversionPattern<Torch::AtenLinearOp> {
         rewriter.getNamedAttr("beta", rewriter.getF32FloatAttr(1.0f)),
         rewriter.getNamedAttr("transA", rewriter.getI64IntegerAttr(0)),
         rewriter.getNamedAttr("transB", rewriter.getI64IntegerAttr(1))};
-    auto result = hip::GemmOp::create(rewriter, op.getLoc(), operands, attrs);
-    rewriter.replaceOp(op, result.getResult(0));
+    auto result = hip::GemmOp::create(rewriter, loc, operands, attrs);
+    Value output = result.getResult(0);
+    if (rank > 2)
+      output = tensor::ExpandShapeOp::create(rewriter, loc, outputType, output,
+                                             groups, outputShape);
+    rewriter.replaceOp(op, output);
     return success();
   }
 };
