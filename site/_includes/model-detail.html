@@ -48,6 +48,9 @@ heading into that list as a lazy continuation line.
 {%- if m.hf %}
 - **Base model:** [{{ m.hf }}](https://huggingface.co/{{ m.hf }})
 {%- endif %}
+{%- if m.public_onnx %}
+- **Public ONNX download:** [{{ m.public_onnx }}](https://huggingface.co/{{ m.public_onnx }})
+{%- endif %}
 {% comment -%}
 No leading whitespace dash on the tag above: it is holding the newline that
 ends the previous bullet. Strip it and the two list items merge into one.
@@ -65,5 +68,5 @@ simply does not appear, and the benchmarks page explains why in one place
 instead of sixteen.
 {%- endcomment -%}
 {%- unless snap.placeholder %}{% if b %}
-- **Measured in {{ snap.release }}:** {{ b.tps[col] }} tokens/s, {{ b.ttft[col] }} s to first token, at a {{ quoted_len }}-token prompt — [all three lengths]({{ '/docs/benchmarks/' | relative_url }})
+- **Benchmark:** {{ b.tps[col] }} tokens/s and {{ b.ttft[col] }} s to first token at a {{ quoted_len }}-token prompt. [Results and build details]({{ '/docs/benchmarks/' | relative_url }})
 {%- endif %}{% endunless %}

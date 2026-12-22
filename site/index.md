@@ -159,7 +159,7 @@ the first paragraph of /docs/models/, which every card now links into.
     and stay put when they do not. The two happen to agree today.
     {%- endcomment -%}
     <h2 class="headline-md">Models that already run on your GPU
-      <span class="headline-badge"><span class="visually-hidden">Measured on release </span>{{ site.data.benchmarks.snapshot.release }}</span>
+      <span class="headline-badge"><span class="visually-hidden">Benchmark baseline </span>{{ site.data.benchmarks.snapshot.release }}</span>
     </h2>
 
     <div class="model-tabs" data-model-tabs>

@@ -32,7 +32,7 @@ styling applies either way -- `.docs-content table` matches on the element.
 {%- endcomment -%}
 <table>
   <tbody>
-    <tr><th scope="row">Release</th><td>{{ snap.release }}</td></tr>
+    <tr><th scope="row">Release baseline</th><td>{{ snap.release }}</td></tr>
     <tr><th scope="row">OS</th><td>{{ snap.os }}</td></tr>
     <tr><th scope="row">Hardware</th><td>{{ snap.gpu }}</td></tr>
   </tbody>
@@ -43,12 +43,12 @@ driver, power configuration, or thermal state are not directly comparable.
 
 ## What this page covers
 
-This page reports a single benchmark snapshot for {{ snap.release }}. It is not
-a release history or a comparison with other runtimes.
+This snapshot uses {{ snap.release }} as its baseline. When a matching run is
+available from an earlier commit, the table links the build used for that
+model. A dash marks a prompt length without a measurement in that run.
 
-The results apply to {{ snap.release }} on the hardware listed above. If you are
-running a different release or configuration, treat these numbers as reference
-data rather than measurements of your setup.
+MiniCPM was measured with text prompts. The CI copy and public download have
+matching GenAI configurations. Weight identity is unverified.
 
 ## Metrics
 
@@ -60,19 +60,7 @@ data rather than measurements of your setup.
 TTFT is primarily affected by prefill and therefore increases with prompt
 length. TPS measures decode throughput after the first token.
 
-{% comment %}
-Version-bound claim, re-checked at each release bump. The last static check
-was v0.5.1: the EP exposed the same caching-related provider options and had
-gained no on-disk artifact store. This v0.5.3 edit carries that sentence
-forward through `site.hip_ep_version` and does not repeat the check. The same
-claim appears three times on
-docs/get-started/binary-package.md, which carries the fuller note and the
-re-test to run. If it falls there, it falls here too.
-{% endcomment %}
-Compile time is excluded from both metrics. HIP EP compiles the graph on first
-use; subsequent calls use the compiled graph. In {{ site.hip_ep_version }},
-compiled artifacts are kept for the lifetime of the session and are not cached
-on disk, so a new process recompiles the graph.
+Compile time is excluded from both metrics.
 
 See the [Overview]({{ '/docs/' | relative_url }}) for details on the compilation
 flow.
@@ -84,18 +72,19 @@ The benchmarks use prompt lengths of {{ lens | join: ", " }} tokens.
 {% include bench-bars.html %}
 
 {% unless snap.placeholder %}
-TPS at a {{ lens[1] }}-token prompt on {{ snap.gpu }}, using HIP EP
-{{ snap.release }}. Higher is better. The chart shows one prompt length; the
-table below contains results for all three.
+TPS at a {{ lens[1] }}-token prompt on {{ snap.gpu }}, using builds through HIP EP {{ snap.release }}. Higher is better. The table
+identifies the build used for each model.
 {% endunless %}
 
 <div class="table-scroll" markdown="1">
 
-| Model | Parameters | {% for l in lens %}TTFT {{ l }} (s) | {% endfor %}{% for l in lens %}TPS {{ l }} | {% endfor %}
-|---|---|{% for l in lens %}---:|{% endfor %}{% for l in lens %}---:|{% endfor %}
+| Model | Parameters | {% for l in lens %}TTFT {{ l }} (s) | {% endfor %}{% for l in lens %}TPS {{ l }} | {% endfor %}Build |
+|---|---|{% for l in lens %}---:|{% endfor %}{% for l in lens %}---:|{% endfor %}---|
 {% for row in site.data.benchmarks.lm -%}
 {% assign m = catalog | where: "id", row.id | first -%}
-| {{ m.name | default: row.id }} | {{ m.params }} | {% for v in row.ttft %}{{ v }} | {% endfor %}{% for v in row.tps %}{{ v }} | {% endfor %}
+{% assign commit = row.commit | default: snap.commit -%}
+{% assign build = site.data.benchmarks.builds[commit] -%}
+| {{ m.name | default: row.id }} | {{ m.params }} | {% for v in row.ttft %}{{ v | default: "—" }} | {% endfor %}{% for v in row.tps %}{{ v | default: "—" }} | {% endfor %}[{{ commit }}]({{ build }}) |
 {% endfor %}
 
 </div>
@@ -122,14 +111,6 @@ by the page owner; the ordering is the part that came from the review.
 
 This page covers generative model benchmarks using TTFT and TPS. Other workload
 classes are validated separately and are not included here.
-
-{% comment %}
-Re-check this statement at each release bump rather than carrying it forward;
-the paragraph should be removed once the suite is ready for published results.
-{% endcomment %}
-The Procyon AI Inference Benchmark is also part of the test suite. For
-{{ snap.release }}, its workloads are functionality-verified, with performance
-optimization still in progress. Results are therefore not published here.
 
 ## Measurement conditions
 

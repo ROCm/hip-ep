@@ -14,10 +14,10 @@
 # without also adding the page sections and the benchmark rows to match.
 #
 # This is the curated model set used by the site's release snapshot. Add a
-# model only when its public identity, family page, and benchmark row can be
-# maintained together.
+# model only when its public identity and family page can be maintained.
+# Benchmark coverage is recorded separately for each snapshot.
 #
-# `status: New this release` is relative to `snapshot.release` in
+# `status: Validated` is relative to `snapshot.release` in
 # benchmarks.yml. Demote last release's new models when that moves.
 #
 # `id` is the join key. Every id used in site/_data/benchmarks.yml must exist
@@ -47,6 +47,7 @@
 # validation suite actually runs live in AMD-owned Hugging Face repositories
 # that are not all public, so naming the base model plus the quantization is
 # both accurate and linkable. `hf` is the base model's repository.
+# `public_onnx` is the separately verified AMD export from the public download table.
 
 llm:
   - id: gpt-oss-20b
@@ -67,6 +68,7 @@ llm:
     family: gpt-oss
     name: GPT-OSS 120B
     hf: openai/gpt-oss-120b
+    public_onnx: amd/GPT-OSS-120B_gpuep_1.0_gpu_128
     params: 120B total, 5.1B active
     arch: Sparse mixture of experts
     task: Text generation, reasoning
@@ -81,6 +83,7 @@ llm:
     family: qwen
     name: Qwen2.5 14B Instruct
     hf: Qwen/Qwen2.5-14B-Instruct
+    public_onnx: amd/Qwen2.5-14B-Instruct_gpuep_1.0_gpu_128
     params: 14B
     arch: Dense transformer
     task: Text generation
@@ -92,6 +95,7 @@ llm:
     family: qwen
     name: Qwen2.5-Coder 14B Instruct
     hf: Qwen/Qwen2.5-Coder-14B-Instruct
+    public_onnx: amd/Qwen2.5-Coder-14B-Instruct_gpuep_1.0_gpu_128
     params: 14B
     arch: Dense transformer
     task: Code generation
@@ -153,23 +157,25 @@ llm:
     family: laguna
     name: Laguna XS 2.1
     hf: poolside/Laguna-XS-2.1
+    public_onnx: amd/Laguna-XS-2.1_gpuep_1.0_gpu_128
     params: 33B total, 3B active
     arch: Sparse mixture of experts
     task: Text generation, coding
     precision: int4 RTN, group 128
     quant: int4 RTN
-    status: New this release
+    status: Validated
 
   - id: laguna-s-2.1
     family: laguna
     name: Laguna S 2.1
     hf: poolside/Laguna-S-2.1
+    public_onnx: amd/Laguna-S-2.1_gpuep_1.0_gpu_128
     params: 118B total, 8B active
     arch: Sparse mixture of experts
     task: Text generation, coding
     precision: int4 RTN, group 128
     quant: int4 RTN
-    status: New this release
+    status: Validated
     tagline: >-
       Added in v0.5.3. A 118B MoE coding model that still fits the same Strix
       Halo validation path as the rest of the matrix.
@@ -178,12 +184,13 @@ llm:
     family: nemotron
     name: Nemotron 3.5 Lightning 30B-A3B
     hf: nvidia/NVIDIA-Nemotron-3.5-Lightning-30B-A3B-BF16
+    public_onnx: amd/Nemotron-3.5-Lightning-30B-A3B-BF16_gpuep_1.0_gpu_128
     params: 30B total, 3B active
     arch: Hybrid Mamba-2 + sparse mixture of experts
     task: Text generation, agentic
     precision: int4 RTN
     quant: int4 RTN
-    status: New this release
+    status: Validated
 
   - id: nemotron-3-super-120b-a12b
     family: nemotron
@@ -194,18 +201,19 @@ llm:
     task: Text generation, agentic
     precision: int4 RTN, quantized MoE
     quant: int4 QMoE
-    status: New this release
+    status: Validated
 
   - id: step-3.5-flash
     family: step
     name: Step 3.5 Flash
     hf: stepfun-ai/Step-3.5-Flash
+    public_onnx: amd/Step-3.5-Flash_gpuep_1.0_gpu_128
     params: 196B total, 11B active
     arch: Sparse mixture of experts
     task: Text generation, reasoning
     precision: int4 RTN, group 128
     quant: int4 RTN
-    status: New this release
+    status: Validated
     tagline: >-
       Added in v0.5.3. A 196B MoE that activates about 11B parameters per token.
 
@@ -214,6 +222,7 @@ vlm:
     family: qwen
     name: Qwen3.5 9B
     hf: Qwen/Qwen3.5-9B
+    public_onnx: amd/Qwen3.5-9B_gpuep_1.0_gpu_128
     params: 9B
     arch: Dense transformer + vision encoder
     task: Image understanding, text generation
@@ -225,6 +234,7 @@ vlm:
     family: qwen
     name: Qwen3.5 35B-A3B
     hf: Qwen/Qwen3.5-35B-A3B
+    public_onnx: amd/Qwen3.5-35B-A3B_gpuep_1.0_gpu_128
     params: 35B total, 3B active
     arch: Sparse mixture of experts + vision encoder
     task: Image understanding, text generation
@@ -236,17 +246,19 @@ vlm:
     family: qwen
     name: Qwen3.5 122B-A10B
     hf: Qwen/Qwen3.5-122B-A10B
+    public_onnx: amd/Qwen3.5-122B-A10B_gpuep_1.0_gpu_128
     params: 122B total, 10B active
     arch: Sparse mixture of experts + vision encoder
     task: Image understanding, text generation
     precision: int4 text decoder, group 32; fp16 vision encoder
     quant: int4
-    status: New this release
+    status: Validated
 
   - id: qwen3.6-27b
     family: qwen
     name: Qwen3.6 27B
     hf: Qwen/Qwen3.6-27B
+    public_onnx: amd/Qwen3.6-27B_gpuep_1.0_gpu_128
     params: 27B
     arch: Dense transformer + vision encoder
     task: Image understanding, text generation
@@ -258,6 +270,7 @@ vlm:
     family: qwen
     name: Qwen3.6 35B-A3B
     hf: Qwen/Qwen3.6-35B-A3B
+    public_onnx: amd/Qwen3.6-35B-A3B_gpuep_1.0_gpu_128
     params: 35B total, 3B active
     arch: Gated DeltaNet + sparse mixture of experts
     task: Image understanding, text generation
@@ -272,6 +285,7 @@ vlm:
     family: qwen
     name: Qwen3.8 27B
     hf: Qwen/Qwen3.8-27B
+    public_onnx: amd/Qwen3.8-27B_gpuep_1.0_gpu_128
     params: 27B
     arch: Dense transformer + vision encoder
     task: Image understanding, text generation
@@ -291,20 +305,34 @@ vlm:
     family: qwen
     name: Qwen3.8 Flash-Next
     hf: Qwen/Qwen3.8-Flash-Next
+    public_onnx: amd/Qwen3.8-Flash-Next_gpuep_1.0_gpu_128
     params: 125B total, 6B active
     arch: Hybrid Gated DeltaNet + QSA + sparse MoE + n-gram embedding
     task: Image understanding, text generation
     precision: int4 RTN text decoder, group 32; fp8 n-gram embedding; fp16 vision encoder
     quant: int4 RTN
-    status: New this release
+    status: Validated
     tagline: >-
       Added in v0.5.3. Hybrid attention, a sparse MoE, and an off-accelerator
       n-gram embedding table in one compiled graph.
+
+  - id: qwen4-35b-a3b
+    family: qwen
+    name: Qwen4-35B-A3B
+    hf: Qwen/Qwen4-35B-A3B
+    public_onnx: amd/Qwen4-35B-A3B-fp16-ve-fp16-int4-rtn-gs32
+    params: 35B total, 3B active, plus n-gram embeddings
+    arch: Hybrid attention and sparse mixture of experts with an n-gram embedding table
+    task: Image understanding, text generation
+    precision: int4 RTN text decoder, group 32; fp16 vision encoder
+    quant: int4 RTN
+    status: Validated
 
   - id: gemma-3-4b-it
     family: gemma
     name: Gemma 3 4B IT
     hf: google/gemma-3-4b-it
+    public_onnx: amd/Gemma3-4B-it_gpuep_1.0_gpu_128
     params: 4B
     arch: Dense transformer + vision encoder
     task: Image understanding, text generation
@@ -324,12 +352,13 @@ vlm:
     task: Image understanding, text generation
     precision: uint4 AWQ text decoder; fp16 vision encoder
     quant: uint4 AWQ
-    status: New this release
+    status: Validated
 
   - id: gemma-4-12b-it
     family: gemma
     name: Gemma 4 12B IT
     hf: google/gemma-4-12B-it
+    public_onnx: amd/Gemma-4-12B-it_gpuep_1.0_gpu_128
     params: 12B
     arch: Dense transformer + vision encoder
     task: Image understanding, text generation
@@ -344,6 +373,7 @@ vlm:
     family: gemma
     name: Gemma 4 26B-A4B IT
     hf: google/gemma-4-26B-A4B-it
+    public_onnx: amd/Gemma-4-26B-A4B-it_gpuep_1.0_gpu_128
     params: 26B total, 4B active
     arch: Sparse mixture of experts + vision encoder
     task: Image understanding, text generation
@@ -360,7 +390,19 @@ vlm:
     task: Image understanding, text generation
     precision: int4 RTN text decoder, group 128; fp16 vision encoder
     quant: int4 RTN
-    status: New this release
+    status: Validated
     tagline: >-
       Added in v0.5.3. A multimodal MoE that puts Mistral into the same size
       class as the matrix's other 100B+ entries.
+
+  - id: minicpm-v-4.7-1b
+    family: minicpm
+    name: MiniCPM-V-4.7-1B
+    hf: openbmb/MiniCPM-V-4.7-1B
+    public_onnx: amd/MiniCPM-V-4.7-1B-fp16
+    params: 1B
+    arch: Vision-language transformer
+    task: Image understanding, text generation
+    precision: fp16 decoder, embedding and vision encoder
+    quant: fp16
+    status: Validated

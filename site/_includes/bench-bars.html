@@ -82,8 +82,7 @@ bar never touches the value labels and the ticks stay round.
       aria-label="Generation rate for every model in the {{ snap.release }} snapshot, at a {{ quoted_len }}-token prompt">
       <desc>Horizontal bar chart. Every model in the table below, ordered by
         tokens generated per second at a {{ quoted_len }}-token prompt on
-        {{ snap.gpu }}. The table carries the same figures at all
-        {{ site.data.benchmarks.prompt_lengths | size }} prompt lengths.</desc>
+        {{ snap.gpu }}. The table lists the measurements and their builds.</desc>
 
       {%- for t in (0..tick_count) -%}
       {%- assign tick_val = t | times: 20 -%}
@@ -117,7 +116,7 @@ bar never touches the value labels and the ticks stay round.
 
   <figcaption>
     Tokens generated per second at a {{ quoted_len }}-token prompt, on
-    {{ snap.gpu }}, in {{ snap.release }}. Higher is better. The order is the
+    {{ snap.gpu }}, using builds through {{ snap.release }}. Higher is better. The order is the
     measured rate at this one prompt length and nothing else — these models
     differ in size, task and modality, so it is not a ranking of them against
     each other, and a model that leads here need not lead at
