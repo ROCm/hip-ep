@@ -12,6 +12,7 @@ import torch
 
 from pytorch_hip import HipepUnsupportedError
 from pytorch_hip._backend import (
+    _blob_hooks,
     compile_region,
     import_mlir,
     input_signature,
@@ -165,17 +166,32 @@ def test_import_passes_weights_beside_the_text():
 @pytest.mark.skipif(
     importlib.util.find_spec("torch_mlir") is None, reason="requires torch-mlir"
 )
-def test_import_shares_a_weight_used_twice():
-    class Tied(torch.nn.Module):
-        def __init__(self):
-            super().__init__()
-            self.w = torch.nn.Parameter(torch.arange(6.0))
+def test_a_weight_resolved_twice_keeps_one_resource_key():
+    from torch_mlir.ir import Context, InsertionPoint, Location, Module, Type
+    from torch_mlir.dialects import torch as torch_dialect
 
-        def forward(self, x):
-            return x * self.w + self.w
+    class FakeContext:
+        def tensor_to_vtensor_type(self, tensor):
+            return Type.parse(f"!torch.vtensor<{list(tensor.shape)},f32>")
 
-    graph, _ = import_mlir(Tied().eval(), (torch.ones(6),))
-    assert len(graph.blobs) == 1
+    class FakeImporter:
+        _cc = FakeContext()
+
+    weight = torch.arange(6.0).reshape(2, 3)
+    with Context() as context, Location.unknown():
+        torch_dialect.register_dialect(context)
+        module = Module.create()
+        hooks = _blob_hooks()
+        with InsertionPoint(module.body):
+            # A tied embedding and output head reach the hooks as two requests
+            # for one tensor. Parsing the key twice would give the second
+            # handle a uniquified key (hipep_blob_0_1), which then names no blob.
+            hooks.resolve_literal(FakeImporter(), weight, None)
+            hooks.resolve_literal(FakeImporter(), weight, None)
+        text = str(module)
+    assert len(hooks.blobs) == 1
+    assert text.count("dense_resource<hipep_blob_0>") == 2
+    assert "hipep_blob_0_" not in text
 
 
 @pytest.mark.skipif(

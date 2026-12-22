@@ -216,6 +216,9 @@ def _blob_hooks():
         def __init__(self):
             self.blobs = []
             self._index = {}
+            # One attribute per blob. Parsing the same key again would give the
+            # second handle a uniquified key (hipep_blob_0_1).
+            self._placeholders = {}
             # A temporary literal (a Boolean widened to uint8) may be freed and
             # its address reused by another tensor, which would alias their
             # keys. Holding every literal keeps each address unique.
@@ -247,9 +250,11 @@ def _blob_hooks():
             # A resource with no data is opaque to the folders that run on the
             # module, as a real weight is. A splat placeholder would be folded
             # as if it held the weight.
-            placeholder = Attribute.parse(
-                f"dense_resource<hipep_blob_{index}> : {tensor_type}"
-            )
+            placeholder = self._placeholders.get(index)
+            if placeholder is None:
+                placeholder = self._placeholders[index] = Attribute.parse(
+                    f"dense_resource<hipep_blob_{index}> : {tensor_type}"
+                )
             return Operation.create(
                 "torch.vtensor.literal",
                 results=[gni._cc.tensor_to_vtensor_type(literal)],

@@ -930,8 +930,13 @@ void bindBlobs(mlir::ModuleOp module,
     if (!value || value.getRawHandle().getBlob())
       return;
     llvm::StringRef key = value.getRawHandle().getKey();
+    // MLIR uniquifies a key a second handle reuses (hipep_blob_3_1), so only
+    // the leading digits name the blob.
     size_t id = 0;
-    if (!key.consume_front(prefix) || key.getAsInteger(10, id))
+    if (!key.consume_front(prefix))
+      return;
+    key = key.take_while([](char c) { return c >= '0' && c <= '9'; });
+    if (key.getAsInteger(10, id))
       return;
     auto type = mlir::cast<mlir::ShapedType>(value.getType());
     if (id >= blobs.size())

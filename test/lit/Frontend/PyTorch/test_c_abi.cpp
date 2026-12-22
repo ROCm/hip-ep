@@ -54,6 +54,18 @@ module {
 }
 )";
 
+// Two literals of one weight, as a tied embedding and output head are. MLIR
+// names the second handle hipep_blob_0_1.
+static const char *kBlobTwice = R"(
+module {
+  func.func @main(%arg0: !torch.vtensor<[2,3],f32>) -> (!torch.vtensor<[2,3],f32>, !torch.vtensor<[2,3],f32>) {
+    %0 = torch.vtensor.literal(dense_resource<hipep_blob_0> : tensor<2x3xf32>) : !torch.vtensor<[2,3],f32>
+    %1 = torch.vtensor.literal(dense_resource<hipep_blob_0_1> : tensor<2x3xf32>) : !torch.vtensor<[2,3],f32>
+    return %0, %1 : !torch.vtensor<[2,3],f32>, !torch.vtensor<[2,3],f32>
+  }
+}
+)";
+
 static const char *kUnsupported = R"(
 module {
   func.func @main(%arg0: !torch.vtensor<[2,3],f32>) -> !torch.vtensor<[2,3],f32> {
@@ -546,6 +558,32 @@ static void testBlobLiteral() {
   EXPECT(none == nullptr);
 }
 
+// Literals that share a weight bind to the same blob, including the one whose
+// key MLIR uniquified.
+static void testBlobSharedByTwoLiterals() {
+  const std::vector<float> weights = {1.f, 2.f, 3.f, 4.f, 5.f, 6.f};
+  const hipep_pytorch_blob blobs[] = {
+      {weights.data(), weights.size() * sizeof(float)}};
+  hipep_pytorch_executable *executable = nullptr;
+  EXPECT(hipep_pytorch_compile_mlir(kBlobTwice, std::strlen(kBlobTwice), blobs,
+                                    1, 0, &executable) == HIPEP_PYTORCH_OK);
+  if (!executable)
+    return;
+  void *in = deviceBuffer(std::vector<float>(6, -1.f));
+  void *a = deviceBuffer(std::vector<float>(6, 0.f));
+  void *b = deviceBuffer(std::vector<float>(6, 0.f));
+  void *const inputs[] = {in};
+  void *const outputs[] = {a, b};
+  EXPECT(hipep_pytorch_run_graph(executable, inputs, 1, outputs, 2, nullptr) ==
+         HIPEP_PYTORCH_OK);
+  EXPECT(readBack(a, 6) == weights);
+  EXPECT(readBack(b, 6) == weights);
+  (void)hipFree(in);
+  (void)hipFree(a);
+  (void)hipFree(b);
+  hipep_pytorch_release_graph(executable);
+}
+
 int main() {
   int devices = 0;
   if (hipGetDeviceCount(&devices) != hipSuccess || devices == 0) {
@@ -572,6 +610,7 @@ int main() {
   testNonLinearInputBinding();
   testShapedOnStaticGraph();
   testBlobLiteral();
+  testBlobSharedByTwoLiterals();
   if (failures)
     std::fprintf(stderr, "%d expectation(s) failed\n", failures);
   return failures ? 1 : 0;
