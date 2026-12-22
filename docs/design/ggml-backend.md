@@ -49,8 +49,11 @@ hip-ep needs neither llama.cpp nor ggml to build: a split arrives as plain C
 type numbers, which GGUF files store, the bytes a block of each type takes,
 and where each operation keeps its parameters (`GgmlOps.td`) - are written
 down in hip-ep (`GgmlTensor.h`, `GgmlBlockLayout.h`). Parameters are read as
-ggml 1.0 lays them out, and the library refuses a description of another ggml
-minor version.
+ggml 1.0 lays them out, which ggml 1.3 keeps; the library refuses a
+description of any other ggml minor version. ggml 1.3 adds sources that no
+lowering reads (a `MUL_MAT`'s or `MUL_MAT_ID`'s scales, a `FLASH_ATTN_EXT`'s
+bias, a `GATED_DELTA_NET`'s replay of pending tokens), and the library
+refuses a node that has one.
 
 llama.cpp, from the AMD-Ecosystem fork's `ggml-hipep` branch, finds the
 library with `find_package(hipep_backend)` and includes `hipep_backend.h`

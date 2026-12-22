@@ -889,6 +889,27 @@ void testSupportedOps() {
         "an f16 fill (an attention mask)");
   check(!supported(c.fillInPlace(c.viewOf(c.tensor(kI32, {256, 4})), 0.0f)),
         "no i32 fill (the lowering has none)");
+  // ggml 1.3's sources that no lowering reads: a product's scale
+  // (ggml_mul_mat_ext) and an attention's bias (ggml_flash_attn_ext_set_bias).
+  Tensor *scaled = c.mulMat(a, b);
+  scaled->src[2] = c.tensor(kF32, {1});
+  check(!supported(scaled), "no product with a scale");
+  Tensor *q = c.tensor(kF32, {64, 4, 2});
+  Tensor *kv = c.tensor(kF16, {64, 32, 2});
+  Tensor *biased = c.flashAttn(q, kv, kv, c.tensor(kF16, {32, 4}), 0.125f);
+  check(supported(biased), "an attention");
+  biased->src[6] = c.tensor(kF32, {8, 2, 4});
+  check(!supported(biased), "no attention with a bias");
+  // A description of ggml 1.3 is read, one of another minor version is not.
+  const auto supportedAt = [](const Tensor *op, uint32_t version) {
+    SplitDescBuilder d({}, {});
+    d.addTensor(op, {op}, true);
+    hipep_backend_split_desc desc = d.desc();
+    desc.ggml_version = version;
+    return hipep_backend::supports(desc);
+  };
+  check(supportedAt(c.mulMat(a, b), 10300), "a split of ggml 1.3");
+  check(!supportedAt(c.mulMat(a, b), 10200), "no split of ggml 1.2");
 }
 
 /// ggml's type numbers (GgmlTensor.h) name types the dialect has a block
