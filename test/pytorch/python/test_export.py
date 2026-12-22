@@ -134,6 +134,35 @@ def test_load_model_sources(tmp_path):
     assert runner.run(["-m", str(tmp_path / "missing.pt2")]) == runner.EXIT_ERROR
 
 
+def test_load_model_supports_postponed_dataclass_annotations(tmp_path):
+    source = tmp_path / "model.py"
+    source.write_text(
+        textwrap.dedent(
+            """
+            from __future__ import annotations
+
+            import dataclasses
+
+            import torch
+
+            @dataclasses.dataclass
+            class Config:
+                width: int = 2
+
+            model = torch.nn.Linear(4, Config().width)
+            example_inputs = (torch.randn(3, 4),)
+            """
+        )
+    )
+    program, _, _ = runner.load_model(source)
+    assert isinstance(program, torch.export.ExportedProgram)
+
+    (tmp_path / "broken.py").write_text("raise RuntimeError('boom')\n")
+    with pytest.raises(RuntimeError, match="boom"):
+        runner.load_model(tmp_path / "broken.py")
+    assert "hip_torch_runner_model" not in sys.modules
+
+
 @pytest.mark.parametrize(
     "actual, expected, passed",
     [

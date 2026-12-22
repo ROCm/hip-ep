@@ -34,7 +34,14 @@ class ModelSourceError(Exception):
 def _load_python(path):
     spec = importlib.util.spec_from_file_location("hip_torch_runner_model", path)
     module = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(module)
+    # Registered before execution: a dataclass with postponed annotations looks
+    # its own module up in sys.modules while the class body runs.
+    sys.modules[spec.name] = module
+    try:
+        spec.loader.exec_module(module)
+    except BaseException:
+        del sys.modules[spec.name]
+        raise
     model = getattr(module, "model", None)
     if not isinstance(model, torch.nn.Module) or not hasattr(module, "example_inputs"):
         raise ModelSourceError(
