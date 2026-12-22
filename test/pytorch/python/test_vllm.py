@@ -388,6 +388,23 @@ def test_a_weight_read_through_data_stays_an_input(compiler):
     torch.testing.assert_close(run(*args)[0], x * weight)
 
 
+def test_compilation_is_isolated_from_vllms_tracing(subgraph, monkeypatch):
+    graph, fakes = subgraph
+    seen = []
+
+    def compile_region(graph, args, **kwargs):
+        seen.append((type(torch.ones(1)), torch._guards.TracingContext.try_get()))
+        return graph
+
+    monkeypatch.setattr(_backend, "compile_region", compile_region)
+    fake_mode = fakes[0].fake_mode
+    context = torch._guards.TracingContext(fake_mode)
+    # The range covers the dynamic and the one-token graph.
+    with torch._guards.tracing(context), fake_mode:
+        _regions.compile_subgraph(graph, fakes, _Range(1, 64))
+    assert seen == [(torch.Tensor, None)] * 2
+
+
 def test_the_static_wrapper_exports_to_static_torch_mlir(subgraph):
     pytest.importorskip("torch_mlir")
     graph, fakes = subgraph
