@@ -4,12 +4,12 @@
  */
 
 // An unregistered composite ATen op arrives from the importer as
-// `torch.operator "torch.aten.<name>"`. The ops concat, _weight_norm and diff
-// (names listed in TorchOperators.cpp) are rewritten here into registered Torch
-// ops, and the dialect conversion then legalizes those ops with their existing
-// lowerings. Dtype and shape checks therefore stay in one place; if any
-// created op is rejected, the rewrite is rolled back and the original
-// `torch.operator` is reported as not legalized.
+// `torch.operator "torch.aten.<name>"`. The ops concat, _weight_norm, diff and
+// _native_batch_norm_legit_no_training (names listed in TorchOperators.cpp) are
+// rewritten here into registered Torch ops, and the dialect conversion then
+// legalizes those ops with their existing lowerings. Dtype and shape checks
+// therefore stay in one place; if any created op is rejected, the rewrite is
+// rolled back and the original `torch.operator` is reported as not legalized.
 //
 // Before / after, for diff with n = 1 on dim 1 of a 4x5 tensor:
 //   %0 = torch.operator "torch.aten.diff"(%x, %n, %dim, %none, %none)
@@ -299,10 +299,32 @@ class DiffOperatorLowering : public OpConversionPattern<Torch::OperatorOp> {
   }
 };
 
+// Inference batch norm with supplied statistics is aten.native_batch_norm with
+// training = false; rewriting to it keeps the dtype and shape checks of
+// BatchNormLowering in one place.
+class BatchNormNoTrainingOperatorLowering
+    : public OpConversionPattern<Torch::OperatorOp> {
+  using OpConversionPattern::OpConversionPattern;
+  LogicalResult
+  matchAndRewrite(Torch::OperatorOp op, OneToNOpAdaptor adaptor,
+                  ConversionPatternRewriter &rewriter) const override {
+    if (!hip::pytorch::matchAtenOperator(
+            op, "aten._native_batch_norm_legit_no_training", 7, 3))
+      return failure();
+    rewriter.replaceOpWithNewOp<Torch::AtenNativeBatchNormOp>(
+        op, op->getResultTypes(), op->getOperand(0), op->getOperand(1),
+        op->getOperand(2), op->getOperand(3), op->getOperand(4),
+        torchBool(rewriter, op.getLoc(), false), op->getOperand(5),
+        op->getOperand(6));
+    return success();
+  }
+};
+
 } // namespace
 
 void mlir::hip::pytorch::populateOperatorDecompositionPatterns(
     RewritePatternSet &patterns, const TypeConverter &converter) {
   patterns.add<ConcatOperatorLowering, WeightNormOperatorLowering,
-               DiffOperatorLowering>(converter, patterns.getContext());
+               DiffOperatorLowering, BatchNormNoTrainingOperatorLowering>(
+      converter, patterns.getContext());
 }
