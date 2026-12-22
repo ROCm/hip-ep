@@ -83,8 +83,13 @@ def compare(actual, expected, *, cosine, rel_l2):
         return match == 1.0, f"match {match:.6f}"
     actual, expected = actual.double(), expected.double()
     finite = torch.isfinite(expected)
-    if not torch.equal(torch.isfinite(actual), finite) or not torch.equal(
-        actual[~finite], expected[~finite]
+    # torch.equal treats NaN as unequal to itself, so NaNs are matched by
+    # position and only the infinities are matched by value.
+    infinite = torch.isinf(expected)
+    if (
+        not torch.equal(torch.isnan(actual), torch.isnan(expected))
+        or not torch.equal(torch.isfinite(actual), finite)
+        or not torch.equal(actual[infinite], expected[infinite])
     ):
         return False, "non-finite values differ"
     actual, expected = actual[finite], expected[finite]
