@@ -180,31 +180,34 @@ func.def public pure inline @hip_decoder_qualified_f32_wide_qkv(%format: index) 
 func.def public pure inline @hip_decoder_qualified_f32_prefill_rectangle(%format: index) -> (i1) {
   %id0 = index.constant 2 : index
   %match0 = index.cmp eq, %format, %id0 : index
-  %id1 = index.constant 8 : index
+  %id1 = index.constant 3 : index
   %match1 = index.cmp eq, %format, %id1 : index
   %any1 = scalar.ori %match0, %match1 : i1
-  %id2 = index.constant 16 : index
+  %id2 = index.constant 8 : index
   %match2 = index.cmp eq, %format, %id2 : index
   %any2 = scalar.ori %any1, %match2 : i1
-  %id3 = index.constant 17 : index
+  %id3 = index.constant 16 : index
   %match3 = index.cmp eq, %format, %id3 : index
   %any3 = scalar.ori %any2, %match3 : i1
-  %id4 = index.constant 18 : index
+  %id4 = index.constant 17 : index
   %match4 = index.cmp eq, %format, %id4 : index
   %any4 = scalar.ori %any3, %match4 : i1
-  %id5 = index.constant 19 : index
+  %id5 = index.constant 18 : index
   %match5 = index.cmp eq, %format, %id5 : index
   %any5 = scalar.ori %any4, %match5 : i1
-  %id6 = index.constant 21 : index
+  %id6 = index.constant 19 : index
   %match6 = index.cmp eq, %format, %id6 : index
   %any6 = scalar.ori %any5, %match6 : i1
-  %id7 = index.constant 22 : index
+  %id7 = index.constant 21 : index
   %match7 = index.cmp eq, %format, %id7 : index
   %any7 = scalar.ori %any6, %match7 : i1
-  %id8 = index.constant 29 : index
+  %id8 = index.constant 22 : index
   %match8 = index.cmp eq, %format, %id8 : index
   %any8 = scalar.ori %any7, %match8 : i1
-  func.return %any8 : i1
+  %id9 = index.constant 29 : index
+  %match9 = index.cmp eq, %format, %id9 : index
+  %any9 = scalar.ori %any8, %match9 : i1
+  func.return %any9 : i1
 }
 
 // F32 wide tile measured for this decoder on FFN up shapes (gfx1151).
