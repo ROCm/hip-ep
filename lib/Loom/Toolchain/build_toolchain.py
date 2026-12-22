@@ -39,6 +39,10 @@ PRODUCTS = {
 # Ninja knows each tool by its file name: the target name on Linux, and
 # <name>.exe on Windows, where the Loom tools have no target of that name.
 BUILD_TARGETS = [Path(p).name + EXECUTABLE_SUFFIX for p in PRODUCTS.values()]
+# The tools read paths through narrow argv and file functions, which use the
+# process code page on Windows, but expect UTF-8, which the compiler passes.
+# This manifest makes the code page UTF-8 (Windows 10 1903 or newer).
+UTF8_MANIFEST = LOOM_DIR / "Toolchain/utf8-code-page.manifest"
 
 
 def prepare_sources_sha256(directory=PREPARE_SOURCES):
@@ -108,6 +112,17 @@ def install(build, prefix, revision, tree, targets):
     for name, product in PRODUCTS.items():
         target = directory / (name + EXECUTABLE_SUFFIX)
         shutil.copy2(build / (product + EXECUTABLE_SUFFIX), target)
+        if WINDOWS:
+            subprocess.run(
+                [
+                    "mt.exe",
+                    "-nologo",
+                    "-manifest",
+                    UTF8_MANIFEST,
+                    f"-updateresource:{target};#1",
+                ],
+                check=True,
+            )
         hashes[name] = hashlib.sha256(target.read_bytes()).hexdigest()
     (prefix / "toolchain.json").write_text(
         json.dumps(
