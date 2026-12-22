@@ -9774,6 +9774,10 @@ def Hip_TokenMajorGqaOp : Hip_DpsOp_AutoReifyInfer<"token_major_gqa", "Output",
     a logit per query head that joins every query's softmax and attends to
     nothing.
 
+    `max_visible`, an optional index, bounds the finite entries of every mask
+    row (GGML's `n_kv_max`, a sparse attention's selection): a bound well
+    under `C` has each query read only the rows its mask keeps.
+
     Example:
     ```mlir
     hip.token_major_gqa(%ctx) ins(%q, %k, %v, %mask : memref<1x?x24x128xf32, 1>,
@@ -9791,6 +9795,7 @@ def Hip_TokenMajorGqaOp : Hip_DpsOp_AutoReifyInfer<"token_major_gqa", "Output",
     Hip_TensorOrMemRef:$mask,
     Optional<Hip_TensorOrMemRef>:$sinks,
     Optional<Hip_TensorOrMemRef>:$written_rows,
+    Optional<Index>:$max_visible,
     Hip_TensorOrMemRef:$output,
     F32Attr:$scale
   );
@@ -9800,6 +9805,7 @@ def Hip_TokenMajorGqaOp : Hip_DpsOp_AutoReifyInfer<"token_major_gqa", "Output",
     type($mask) `)`
     (`sinks` `(` $sinks^ `:` type($sinks) `)`)?
     (`rows` `(` $written_rows^ `:` type($written_rows) `)`)?
+    (`visible` `(` $max_visible^ `)`)?
     `outs` `(` $output `:` type($output) `)`
     attr-dict (`:` type($result_tensors)^)?
   }];

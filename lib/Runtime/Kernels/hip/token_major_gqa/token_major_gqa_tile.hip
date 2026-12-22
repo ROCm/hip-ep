@@ -71,6 +71,11 @@ namespace {
 constexpr int kWarpSize = 32;
 constexpr int kExtentThreads = 256;
 constexpr int kExtentKeysPerBlock = 16 * kExtentThreads;
+// The widest query tile, in query tokens, with a gathered (sparse) form: a
+// decode step's. A wider tile's union of visible rows nears the whole cache.
+constexpr int kMaxSparseTokens = 2;
+constexpr int kVisibleThreads = 512;
+constexpr int kVisibleKeysPerThread = 8;
 constexpr int kMaximumParallelBlocks = 64;
 // Widest single load or store (ggml_cuda_get_max_cpy_bytes) and the 32-bit
 // words it moves.
@@ -251,11 +256,13 @@ __device__ __forceinline__ uint32_t fastModulo(uint32_t n, const uint3 d) {
 
 // flash_attn_tile_load_tile: rows [0, I) of J halves from global memory into a
 // shared tile with rows of J/2 + padding half2, zero past `rowLimit` when
-// checked.
-template <int nwarps, int I, int J, int padding, bool checked>
+// checked. Gathered (kGather), row i is source row rows[i] rather than i.
+template <int nwarps, int I, int J, int padding, bool checked,
+          bool kGather = false>
 __device__ __forceinline__ void loadTile(const __half2 *__restrict__ source,
                                          __half2 *__restrict__ tile,
-                                         int sourceStride, int rowLimit) {
+                                         int sourceStride, int rowLimit,
+                                         const int *__restrict__ rows = nullptr) {
   static_assert(J % 8 == 0 && (J / 2) % kCopyWords == 0, "bad J");
   auto load = [&](int n) {
     const int strideJ = kWarpSize >> n;
@@ -282,9 +289,11 @@ __device__ __forceinline__ void loadTile(const __half2 *__restrict__ source,
               (strideJ == kWarpSize ? threadIdx.x : threadIdx.x % strideJ) *
                   kCopyWords;
           const __align__(16) __half2 zero[kCopyWords] = {};
+          const int64_t row = kGather ? rows[i] : i;
           copyOnce<kCopyBytes>(
               tile + i * (J / 2 + padding) + j,
-              !checked || i < rowLimit ? source + i * sourceStride + j : zero);
+              !checked || i < rowLimit ? source + row * sourceStride + j
+                                       : zero);
         }
       }
     }
@@ -295,18 +304,18 @@ __device__ __forceinline__ void loadTile(const __half2 *__restrict__ source,
 // flash_attn_tile_iter_KQ: accumulates nbatchK columns of K.Q for nbatchFa
 // keys.
 template <int nwarps, int ncols1, int ncols2, int DKQ, int nbatchFa,
-          int nbatchK, bool checked>
+          int nbatchK, bool checked, bool kGather>
 __device__ __forceinline__ void
 iterateKq(const __half2 *const queryTile, const __half2 *__restrict__ keys,
           __half2 *const kvTile, int keyStride, int key0, int keyLimit,
-          int column0, float *kqAccumulator) {
+          int column0, float *kqAccumulator, const int *__restrict__ rows) {
   constexpr int ncols = ncols1 * ncols2;
   constexpr int cpw = ncols > nwarps ? ncols / nwarps : 1;
   constexpr int np = nwarps > ncols ? nwarps / ncols : 1;
 
-  loadTile<nwarps, nbatchFa, nbatchK, kCopyWords, checked>(
-      keys + int64_t(key0) * keyStride + column0 / 2, kvTile, keyStride,
-      keyLimit);
+  loadTile<nwarps, nbatchFa, nbatchK, kCopyWords, checked, kGather>(
+      keys + (kGather ? 0 : int64_t(key0) * keyStride) + column0 / 2, kvTile,
+      keyStride, keyLimit, kGather ? rows + key0 : nullptr);
   __syncthreads();
 
   static_assert((nbatchK / 2) % kCopyWords == 0, "bad nbatchK");
@@ -341,16 +350,19 @@ iterateKq(const __half2 *const queryTile, const __half2 *__restrict__ keys,
 }
 
 // flash_attn_tile_iter: one pass over nbatchFa keys - scores, online softmax,
-// and the V product.
+// and the V product. Gathered (kGather), key i is cache row rows[i] of a
+// visible-row list padded to whole tiles: the keys from keyEnd on are padding,
+// which the mask removes.
 template <int nwarps, int ncols1, int ncols2, int DKQ, int DV, int nbatchFa,
-          int nbatchK, bool checked>
+          int nbatchK, bool checked, bool kGather = false>
 __device__ __forceinline__ void
 iterateKeys(const __half2 *const queryTile, const __half2 *__restrict__ keys,
             const __half2 *__restrict__ values, const __half *__restrict__ mask,
             const uint3 queryTokens, __half *const kqTile,
             __half2 *const kvTile, int keyStride, int valueStride,
             int maskStride, float *const kqMax, float *const kqSum,
-            __half2 *const vkq, int key0, int keyEnd, int queryColumn0) {
+            __half2 *const vkq, int key0, int keyEnd, int queryColumn0,
+            const int *__restrict__ rows = nullptr) {
   constexpr int ncols = ncols1 * ncols2;
   constexpr int cpw = ncols > nwarps ? ncols / nwarps : 1;
   constexpr int np = nwarps > ncols ? nwarps / ncols : 1;
@@ -371,13 +383,13 @@ iterateKeys(const __half2 *const queryTile, const __half2 *__restrict__ keys,
   constexpr int nbatchKLast = DKQ % nbatchK;
 #pragma unroll
   for (int column0 = 0; column0 < DKQ - nbatchKLast; column0 += nbatchK)
-    iterateKq<nwarps, ncols1, ncols2, DKQ, nbatchFa, nbatchK, checked>(
-        queryTile, keys, kvTile, keyStride, key0, keyLimit, column0,
-        kqAccumulator);
+    iterateKq<nwarps, ncols1, ncols2, DKQ, nbatchFa, nbatchK, checked,
+              kGather>(queryTile, keys, kvTile, keyStride, key0, keyLimit,
+                       column0, kqAccumulator, rows);
   if constexpr (nbatchKLast > 0)
-    iterateKq<nwarps, ncols1, ncols2, DKQ, nbatchFa, nbatchKLast, checked>(
-        queryTile, keys, kvTile, keyStride, key0, keyLimit, DKQ - nbatchKLast,
-        kqAccumulator);
+    iterateKq<nwarps, ncols1, ncols2, DKQ, nbatchFa, nbatchKLast, checked,
+              kGather>(queryTile, keys, kvTile, keyStride, key0, keyLimit,
+                       DKQ - nbatchKLast, kqAccumulator, rows);
 
     // Mask, then the running maximum.
 #pragma unroll
@@ -392,7 +404,12 @@ iterateKeys(const __half2 *const queryTile, const __half2 *__restrict__ keys,
       // The query was scaled by 1/4 to keep the F16 products in range.
       score *= 4.0f;
 #endif
-      if (!checked || i < keyLimit) {
+      if constexpr (kGather) {
+        score += i < keyLimit
+                     ? __half2float(mask[j * maskStride + rows[key0 + i]])
+                     : -INFINITY;
+        kqMaxNew[jc0] = fmaxf(kqMaxNew[jc0], score + kKqMaxOffset);
+      } else if (!checked || i < keyLimit) {
         score += (ncols2 > 1 || mask)
                      ? __half2float(mask[j * maskStride + key0 + i])
                      : 0.0f;
@@ -465,9 +482,9 @@ iterateKeys(const __half2 *const queryTile, const __half2 *__restrict__ keys,
   static_assert(nbatchFa % nbatchV == 0 && nbatchV % np == 0, "bad nbatchV");
 #pragma unroll
   for (int k0 = 0; k0 < nbatchFa; k0 += nbatchV) {
-    loadTile<nwarps, nbatchV, DV, 0, checked>(
-        values + int64_t(key0 + k0) * valueStride, kvTile, valueStride,
-        keyLimit - k0);
+    loadTile<nwarps, nbatchV, DV, 0, checked, kGather>(
+        values + (kGather ? 0 : int64_t(key0 + k0) * valueStride), kvTile,
+        valueStride, keyLimit - k0, kGather ? rows + key0 + k0 : nullptr);
     __syncthreads();
 
 #pragma unroll
@@ -581,7 +598,12 @@ __device__ int blockKeyExtent(const KeyExtent &extent, int index) {
 // KV heads' groups, and a column past the KV head's last query head reads a
 // zero query and writes nothing - the KV head's keys and values are read
 // once, not once a query head.
-template <int DKQ, int DV, int ncols1, int ncols2>
+//
+// Sparse (kSparse), the block reads only the cache rows its queries see:
+// `visibleRows` holds, for each (sequence, query tile), `listCapacity` cache
+// rows in ascending order (visibleRowsKernel), the first kvMax of them
+// visible to some query of the tile and the rest padding to whole tiles.
+template <int DKQ, int DV, int ncols1, int ncols2, bool kSparse = false>
 __launch_bounds__(tileConfig(kDeviceRdna, DKQ, ncols1 *ncols2).nthreads,
                   tileConfig(kDeviceRdna, DKQ, ncols1 *ncols2).occupancy)
     __global__ void flashAttentionTileKernel(
@@ -596,7 +618,8 @@ __launch_bounds__(tileConfig(kDeviceRdna, DKQ, ncols1 *ncols2).nthreads,
         const int32_t keyHeadStride, const int64_t keySequenceStride,
         const int32_t valueRowStride, const int32_t valueHeadStride,
         const int64_t valueSequenceStride, const int32_t maskBatches,
-        const int32_t maskRowStride, const int64_t maskBatchStride) {
+        const int32_t maskRowStride, const int64_t maskBatchStride,
+        const int *__restrict__ visibleRows, const int32_t listCapacity) {
   constexpr TileConfig config = tileConfig(kDeviceRdna, DKQ, ncols1 * ncols2);
   static_assert(config.nthreads != 0, "kernel config not defined");
   constexpr int ncols = ncols1 * ncols2;
@@ -695,7 +718,18 @@ __launch_bounds__(tileConfig(kDeviceRdna, DKQ, ncols1 *ncols2).nthreads,
   // Main loop over the live keys.
   const int keyEnd =
       blockKeyExtent(keyExtent, sequence * gridDim.x + blockIdx.x);
-  if constexpr (ncols2 == 1) {
+  if constexpr (kSparse) {
+    // The list is whole tiles: no per-key bounds check, and no tile to skip.
+    const int *rows =
+        visibleRows +
+        int64_t(sequence * gridDim.x + blockIdx.x) * listCapacity;
+    for (int key0 = blockIdx.y * nbatchFa; key0 < keyEnd;
+         key0 += gridDim.y * nbatchFa)
+      iterateKeys<nwarps, ncols1, ncols2, DKQ, DV, nbatchFa, nbatchK, false,
+                  true>(queryTile, keys, values, mask, queryTokens, kqTile,
+                        kvTile, keyStride, valueStride, maskStride, kqMax,
+                        kqSum, vkq, key0, keyEnd, queryColumn0, rows);
+  } else if constexpr (ncols2 == 1) {
     // Ungrouped heads check every key against keyEnd.
     int key0 = blockIdx.y * nbatchFa;
     while (key0 < keyEnd - nbatchFa) {
@@ -849,6 +883,83 @@ __global__ void __launch_bounds__(kExtentThreads)
   }
 }
 
+// A sparse block's list of the cache rows its queries see
+// (flash_attn_mask_to_sparse_indices): the rows below liveKeys whose mask
+// entry is finite for any of query tile x's ncols1 tokens of sequence y,
+// ascending, at most listCapacity of them. Their count goes to kvMax, and the
+// list is padded to whole nbatchFa tiles with its first row, which the
+// attention masks.
+__global__ void __launch_bounds__(kVisibleThreads)
+    visibleRowsKernel(const __half *__restrict__ mask, int *__restrict__ rows,
+                      int *__restrict__ kvMax, int64_t liveKeys,
+                      int64_t cacheCapacity, int64_t queryTokens, int ncols1,
+                      int64_t maskBatchCount, int listCapacity, int nbatchFa) {
+  constexpr int kWarps = kVisibleThreads / kWarpSize;
+  constexpr int kKeysPerPass = kVisibleThreads * kVisibleKeysPerThread;
+  const int list = blockIdx.y * gridDim.x + blockIdx.x;
+  const int64_t firstToken = static_cast<int64_t>(blockIdx.x) * ncols1;
+  const int tokens =
+      static_cast<int>(std::min<int64_t>(ncols1, queryTokens - firstToken));
+  const __half *maskRow =
+      mask + ((blockIdx.y % maskBatchCount) * queryTokens + firstToken) *
+                 cacheCapacity;
+  int *out = rows + int64_t(list) * listCapacity;
+  const int warp = threadIdx.x / kWarpSize;
+  const int lane = threadIdx.x % kWarpSize;
+  __shared__ int warpCounts[kWarps];
+
+  int count = 0;
+  for (int64_t pass = 0; pass < liveKeys; pass += kKeysPerPass) {
+    const int64_t first =
+        pass + static_cast<int64_t>(threadIdx.x) * kVisibleKeysPerThread;
+    // Each thread's keys, one bit a key: finite (not every exponent bit set).
+    uint32_t bits = 0;
+#pragma unroll
+    for (int e = 0; e < kVisibleKeysPerThread; ++e)
+      if (first + e < liveKeys)
+        for (int t = 0; t < tokens; ++t)
+          if ((__half_as_ushort(maskRow[t * cacheCapacity + first + e]) &
+               0x7c00) != 0x7c00) {
+            bits |= 1u << e;
+            break;
+          }
+    const int keys = __popc(bits);
+    int inclusive = keys;
+#pragma unroll
+    for (int offset = 1; offset < kWarpSize; offset <<= 1) {
+      const int below = __shfl_up(inclusive, offset, kWarpSize);
+      if (lane >= offset)
+        inclusive += below;
+    }
+    if (lane == kWarpSize - 1)
+      warpCounts[warp] = inclusive;
+    __syncthreads();
+    int slot = count + inclusive - keys;
+    int passKeys = 0;
+#pragma unroll
+    for (int w = 0; w < kWarps; ++w) {
+      slot += w < warp ? warpCounts[w] : 0;
+      passKeys += warpCounts[w];
+    }
+    for (; bits != 0; bits &= bits - 1, ++slot)
+      if (slot < listCapacity)
+        out[slot] = static_cast<int>(first + __ffs(bits) - 1);
+    count += passKeys;
+    __syncthreads();
+  }
+
+  count = min(count, listCapacity);
+  const int padded =
+      min(listCapacity, (count + nbatchFa - 1) / nbatchFa * nbatchFa);
+  if (count > 0) {
+    const int pad = out[0];
+    for (int i = count + threadIdx.x; i < padded; i += kVisibleThreads)
+      out[i] = pad;
+  }
+  if (threadIdx.x == 0)
+    kvMax[list] = count;
+}
+
 // llama.cpp's flash_attn_combine_results, except that it reads only the
 // parallel blocks that had keys to process (block y covers key tiles y,
 // y + parallelBlocks, ...), a row with no visible key (every partial sum
@@ -969,10 +1080,30 @@ struct TilePlan {
   int64_t rows = 0;
   size_t extentBytes = 0;
   size_t bytesPerBlock = 0;
+  // Sparse: each query tile's list of visible rows, listCapacity rows long.
+  bool sparse = false;
+  int listCapacity = 0;
+  size_t listBytes = 0;
   size_t scratchBytes() const {
-    return extentBytes + static_cast<size_t>(parallelBlocks) * bytesPerBlock;
+    return extentBytes + listBytes +
+           static_cast<size_t>(parallelBlocks) * bytesPerBlock;
   }
 };
+
+// Whether a call whose rows see at most maxVisible keys each reads them
+// gathered rather than over the whole cache: llama.cpp's break-even for RDNA
+// 2 and 3 (ggml_cuda_flash_attn_ext_tile_shall_use_sparse), the gathered
+// rows' cost against the fraction of the cache they are.
+bool sparseWorthIt(const TileAttentionArgs &a) {
+  if (a.maxVisible <= 0)
+    return false;
+  const int64_t visible = std::min(a.maxVisible, a.cacheCapacity);
+  if (2 * visible > a.cacheCapacity)
+    return false;
+  return 4 * visible > a.cacheCapacity
+             ? a.queryTokens * visible <= 4 * a.cacheCapacity
+             : true;
+}
 
 template <typename Shape>
 int planTile(const TileAttentionArgs &a, const DeviceInfo &device,
@@ -1028,6 +1159,15 @@ int planTile(const TileAttentionArgs &a, const DeviceInfo &device,
   plan.rows = a.batchCount * a.queryTokens * a.queryHeads;
   plan.extentBytes =
       static_cast<size_t>(plan.tilesX * a.batchCount) * sizeof(int);
+  if (ncols1 <= kMaxSparseTokens && a.mask && sparseWorthIt(a)) {
+    // A tile's list is the union of its queries' visible rows.
+    plan.sparse = true;
+    const int64_t visible = std::min(ncols1 * a.maxVisible, a.cacheCapacity);
+    plan.listCapacity = static_cast<int>(
+        (visible + plan.nbatchFa - 1) / plan.nbatchFa * plan.nbatchFa);
+    plan.listBytes = static_cast<size_t>(plan.tilesX * a.batchCount) *
+                     plan.listCapacity * sizeof(int);
+  }
   plan.bytesPerBlock =
       static_cast<size_t>(plan.rows) * (DV * sizeof(float) + sizeof(float2));
 
@@ -1054,16 +1194,18 @@ int launchTile(const TileAttentionArgs &a, const DeviceInfo &device) {
     return status;
   // Partial results, their (max, sum) pairs and the extents share the
   // caller's scratch, which may hold fewer parallel blocks than planned.
-  if (!a.scratch || a.scratchBytes < plan.extentBytes + 2 * plan.bytesPerBlock)
+  const size_t fixedBytes = plan.extentBytes + plan.listBytes;
+  if (!a.scratch || a.scratchBytes < fixedBytes + 2 * plan.bytesPerBlock)
     return kTileUnsupported;
   const int parallelBlocks = static_cast<int>(
-      std::min<size_t>((a.scratchBytes - plan.extentBytes) / plan.bytesPerBlock,
+      std::min<size_t>((a.scratchBytes - fixedBytes) / plan.bytesPerBlock,
                        static_cast<size_t>(plan.parallelBlocks)));
 
   auto *parts = static_cast<float *>(a.scratch);
   auto *meta =
       reinterpret_cast<float2 *>(parts + plan.rows * parallelBlocks * DV);
   auto *kvMax = reinterpret_cast<int *>(meta + plan.rows * parallelBlocks);
+  int *visibleRows = kvMax + plan.tilesX * a.batchCount;
 
   // Byte strides of a token-major cache's row, KV head, and sequence.
   struct Strides {
@@ -1096,7 +1238,18 @@ int launchTile(const TileAttentionArgs &a, const DeviceInfo &device) {
       static_cast<int32_t>(a.cacheCapacity),
       granularity};
   (void)hipGetLastError();
-  if (!a.writtenRows && (a.queryTokens > 1 || a.batchCount > 1)) {
+  if (plan.sparse) {
+    // The lists, and their lengths as the extents.
+    keyExtent.kvMax = kvMax;
+    hipLaunchKernelGGL(visibleRowsKernel,
+                       dim3(static_cast<unsigned>(plan.tilesX),
+                            static_cast<unsigned>(a.batchCount)),
+                       dim3(kVisibleThreads), 0, a.stream, a.mask, visibleRows,
+                       kvMax, std::min<int64_t>(a.liveKeys, a.cacheCapacity),
+                       a.cacheCapacity, a.queryTokens, ncols1,
+                       std::max<int64_t>(a.maskBatchCount, 1),
+                       plan.listCapacity, plan.nbatchFa);
+  } else if (!a.writtenRows && (a.queryTokens > 1 || a.batchCount > 1)) {
     keyExtent.kvMax = kvMax;
     const int64_t liveKeys = std::min<int64_t>(a.liveKeys, a.cacheCapacity);
     if (hipError_t status =
@@ -1112,28 +1265,40 @@ int launchTile(const TileAttentionArgs &a, const DeviceInfo &device) {
                        liveKeys, a.cacheCapacity, a.queryTokens, ncols1,
                        std::max<int64_t>(a.maskBatchCount, 1), granularity);
   }
-  hipLaunchKernelGGL(
-      (flashAttentionTileKernel<DKQ, DV, ncols1, ncols2>),
-      dim3(static_cast<unsigned>(plan.tilesX),
-           static_cast<unsigned>(parallelBlocks),
-           static_cast<unsigned>(plan.tilesZ)),
-      dim3(kWarpSize, plan.nthreads / kWarpSize), 0, a.stream,
-      reinterpret_cast<const char *>(a.query),
-      reinterpret_cast<const char *>(a.keyCache),
-      reinterpret_cast<const char *>(a.valueCache),
-      reinterpret_cast<const char *>(a.mask), keyExtent, parts, meta,
-      a.scale,
-      fastdivValues(static_cast<uint32_t>(a.queryTokens)),
-      static_cast<int32_t>(a.queryHeads),
-      static_cast<int32_t>(queryTokenStride),
-      static_cast<int32_t>(DKQ * sizeof(float)),
-      static_cast<int32_t>(a.queryTokens * queryTokenStride),
-      static_cast<int32_t>(a.cacheCapacity), static_cast<int32_t>(a.kvHeads),
-      static_cast<int32_t>(key.row), static_cast<int32_t>(key.head),
-      key.sequence, static_cast<int32_t>(value.row),
-      static_cast<int32_t>(value.head), value.sequence,
-      static_cast<int32_t>(std::max<int64_t>(a.maskBatchCount, 1)),
-      static_cast<int32_t>(maskRowStride), a.queryTokens * maskRowStride);
+  const auto launchKernel = [&](auto sparse) {
+    hipLaunchKernelGGL(
+        (flashAttentionTileKernel<DKQ, DV, ncols1, ncols2,
+                                  decltype(sparse)::value>),
+        dim3(static_cast<unsigned>(plan.tilesX),
+             static_cast<unsigned>(parallelBlocks),
+             static_cast<unsigned>(plan.tilesZ)),
+        dim3(kWarpSize, plan.nthreads / kWarpSize), 0, a.stream,
+        reinterpret_cast<const char *>(a.query),
+        reinterpret_cast<const char *>(a.keyCache),
+        reinterpret_cast<const char *>(a.valueCache),
+        reinterpret_cast<const char *>(a.mask), keyExtent, parts, meta,
+        a.scale,
+        fastdivValues(static_cast<uint32_t>(a.queryTokens)),
+        static_cast<int32_t>(a.queryHeads),
+        static_cast<int32_t>(queryTokenStride),
+        static_cast<int32_t>(DKQ * sizeof(float)),
+        static_cast<int32_t>(a.queryTokens * queryTokenStride),
+        static_cast<int32_t>(a.cacheCapacity), static_cast<int32_t>(a.kvHeads),
+        static_cast<int32_t>(key.row), static_cast<int32_t>(key.head),
+        key.sequence, static_cast<int32_t>(value.row),
+        static_cast<int32_t>(value.head), value.sequence,
+        static_cast<int32_t>(std::max<int64_t>(a.maskBatchCount, 1)),
+        static_cast<int32_t>(maskRowStride), a.queryTokens * maskRowStride,
+        visibleRows, plan.listCapacity);
+  };
+  if constexpr (ncols1 <= kMaxSparseTokens) {
+    if (plan.sparse)
+      launchKernel(std::true_type{});
+    else
+      launchKernel(std::false_type{});
+  } else {
+    launchKernel(std::false_type{});
+  }
   hipLaunchKernelGGL(tileCombineKernel<DV>,
                      dim3(static_cast<unsigned>(a.queryHeads),
                           static_cast<unsigned>(a.queryTokens),

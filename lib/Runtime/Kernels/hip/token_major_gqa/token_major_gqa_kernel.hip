@@ -47,9 +47,9 @@ tileArguments(int64_t batchCount, int64_t queryTokens, int64_t queryHeads,
 extern "C" size_t hip_token_major_gqa_scratch_size(
     int64_t batchCount, int64_t queryTokens, int64_t queryHeads,
     int64_t kvHeads, int64_t cacheCapacity, int64_t headDimension,
-    int64_t valueDimension) {
+    int64_t valueDimension, int64_t maxVisible) {
   if (batchCount <= 0 || queryTokens <= 0 || queryHeads <= 0 || kvHeads <= 0 ||
-      cacheCapacity <= 0 || queryHeads % kvHeads != 0 ||
+      cacheCapacity <= 0 || queryHeads % kvHeads != 0 || maxVisible < 0 ||
       !hip_token_major_gqa_widths_valid(headDimension, valueDimension))
     return 0;
   // (The value cache's row width moves no scratch.)
@@ -59,6 +59,7 @@ extern "C" size_t hip_token_major_gqa_scratch_size(
   // Only the shape matters for the plan; a non-null pointer stands for the
   // mask.
   args.mask = reinterpret_cast<const __half *>(&args);
+  args.maxVisible = maxVisible;
   return token_major_gqa::tileAttentionScratchBytes(args);
 }
 
@@ -74,7 +75,8 @@ int runAttention(void *stream, const float *query, const void *keyCache,
                  const int64_t *writtenRows, int64_t writtenRowCount,
                  int64_t headDimension, int64_t valueDimension,
                  int64_t valueWidth, int64_t maskBatchCount, float scale,
-                 const float *sinks, void *scratch, size_t scratchSize,
+                 const float *sinks, int64_t maxVisible, void *scratch,
+                 size_t scratchSize,
                  const hipdnn_ep::TokenMajorGqaConfig *config) {
   if (!query || !keyCache || !valueCache || !mask || !output) {
     std::fprintf(stderr,
@@ -87,7 +89,7 @@ int runAttention(void *stream, const float *query, const void *keyCache,
       !hip_token_major_gqa_widths_valid(headDimension, valueDimension) ||
       valueWidth < valueDimension || queryHeads % kvHeads != 0 ||
       (maskBatchCount != 1 && maskBatchCount != batchCount) ||
-      !std::isfinite(scale) || scale <= 0.0f) {
+      maxVisible < 0 || !std::isfinite(scale) || scale <= 0.0f) {
     std::fprintf(stderr,
                  "[custom_kernels] hip_token_major_gqa: invalid shape or "
                  "scale\n");
@@ -106,6 +108,7 @@ int runAttention(void *stream, const float *query, const void *keyCache,
   args.writtenRowCount = writtenRowCount;
   args.scale = scale;
   args.sinks = sinks;
+  args.maxVisible = maxVisible;
   args.scratch = scratch;
   args.scratchBytes = scratchSize;
   token_major_gqa::AttentionPlan plan;
@@ -143,13 +146,14 @@ extern "C" int hip_token_major_gqa(
     int64_t kvHeads, int64_t cacheCapacity, const int64_t *writtenRows,
     int64_t writtenRowCount, int64_t headDimension, int64_t valueDimension,
     int64_t valueWidth, int64_t maskBatchCount, float scale,
-    const float *sinks, void *scratch, size_t scratchSize) {
+    const float *sinks, int64_t maxVisible, void *scratch,
+    size_t scratchSize) {
   return runAttention(stream, query, keyCache, valueCache, mask, output,
                       batchCount, queryTokens, queryHeads, kvHeads,
                       cacheCapacity, writtenRows, writtenRowCount,
                       headDimension, valueDimension, valueWidth,
-                      maskBatchCount, scale, sinks, scratch, scratchSize,
-                      /*config=*/nullptr);
+                      maskBatchCount, scale, sinks, maxVisible, scratch,
+                      scratchSize, /*config=*/nullptr);
 }
 
 extern "C" int hip_token_major_gqa_configured(
@@ -159,7 +163,8 @@ extern "C" int hip_token_major_gqa_configured(
     int64_t kvHeads, int64_t cacheCapacity, const int64_t *writtenRows,
     int64_t writtenRowCount, int64_t headDimension, int64_t valueDimension,
     int64_t valueWidth, int64_t maskBatchCount, float scale,
-    const float *sinks, void *scratch, size_t scratchSize, int kernel) {
+    const float *sinks, int64_t maxVisible, void *scratch, size_t scratchSize,
+    int kernel) {
   if (kernel != HIP_TOKEN_MAJOR_GQA_KERNEL_TILE &&
       kernel != HIP_TOKEN_MAJOR_GQA_KERNEL_WMMA)
     return -1;
@@ -171,6 +176,6 @@ extern "C" int hip_token_major_gqa_configured(
                       batchCount, queryTokens, queryHeads, kvHeads,
                       cacheCapacity, writtenRows, writtenRowCount,
                       headDimension, valueDimension, valueWidth,
-                      maskBatchCount, scale, sinks, scratch, scratchSize,
-                      &config);
+                      maskBatchCount, scale, sinks, maxVisible, scratch,
+                      scratchSize, &config);
 }
