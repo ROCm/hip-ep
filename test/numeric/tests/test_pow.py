@@ -80,8 +80,8 @@ class TestPowScalarBase:
     def test_finite_result_near_fp32_overflow(self, model_runner):
         # exp(x * ln 10) overflows FP32 for exponents such as 38.53 where
         # 10 ** x is still finite (about 3.4e38).
-        model = _make_scalar_base_pow_model(np.float32, [4], 10.0)
-        x = np.array([38.0, 38.5, 38.53, -37.0], dtype=np.float32)
+        model = _make_scalar_base_pow_model(np.float32, [5], 10.0)
+        x = np.array([38.0, 38.5, 38.53, 38.531837, -37.0], dtype=np.float32)
         actual, expected = model_runner.run_sample(model, [x])
         assert np.all(np.isfinite(expected[0]))
         # Compare directly: compare_outputs adds a cosine check that is not meant
@@ -93,7 +93,10 @@ class TestPowScalarBase:
         x = np.array([np.nan, -1.0, 0.5, np.inf, -np.inf, 0.0], dtype=np.float32)
         for base in (1.0, 0.0, -2.0):
             model = _make_scalar_base_pow_model(np.float32, [6], base)
-            actual, expected = model_runner.run_sample(model, [x])
+            # Each base is a different model; give it its own reference cache.
+            actual, expected = model_runner.run_sample(
+                model, [x], name=f"pow_scalar_base_special_{base}"
+            )
             # compare_outputs does not handle inf and NaN.
             np.testing.assert_allclose(
                 actual[0], expected[0], rtol=1e-5, atol=0.0, equal_nan=True

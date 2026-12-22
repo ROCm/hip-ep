@@ -179,10 +179,22 @@ module {
   // CHECK: hip.pow_scalar_base
   // CHECK-SAME: base = 1.000000e+01 : f64
 
-  // Test 12: a base of another type than the exponent is declined.
-  func.func @test_pow_scalar_base_mixed(%arg0: tensor<4xf32>) -> tensor<4xf32> {
-    %base = arith.constant dense<2> : tensor<i32>
-    %0 = "onnx.Pow"(%base, %arg0) : (tensor<i32>, tensor<4xf32>) -> tensor<4xf32>
+  // Test 11b: bf16 is supported by the kernel and converts like f16.
+  func.func @test_pow_scalar_base_bf16(%arg0: tensor<4xbf16>) -> tensor<4xbf16> {
+    %base = arith.constant dense<1.000000e+01> : tensor<bf16>
+    %0 = "onnx.Pow"(%base, %arg0) : (tensor<bf16>, tensor<4xbf16>) -> tensor<4xbf16>
+    return %0 : tensor<4xbf16>
+  }
+  // CHECK-LABEL: func.func @test_pow_scalar_base_bf16
+  // CHECK-NOT: onnx.Pow
+  // CHECK: hip.pow_scalar_base
+  // CHECK-SAME: base = 1.000000e+01 : f64
+
+  // Test 12: ONNX Pow's result has the base's type; an exponent of another
+  // type than the result is declined.
+  func.func @test_pow_scalar_base_mixed(%arg0: tensor<4xi32>) -> tensor<4xf32> {
+    %base = arith.constant dense<2.000000e+00> : tensor<f32>
+    %0 = "onnx.Pow"(%base, %arg0) : (tensor<f32>, tensor<4xi32>) -> tensor<4xf32>
     return %0 : tensor<4xf32>
   }
   // CHECK-LABEL: func.func @test_pow_scalar_base_mixed
