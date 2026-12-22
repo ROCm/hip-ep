@@ -6,7 +6,8 @@
 """Numeric checks for fp16 3x3 convs run as fused Winograd F(2x2, 3x3) kernels.
 
 With HIPDNN_EP_ROCMLIR=1, on gfx1151 by default and on gfx12 with
-HIPDNN_EP_WINOGRAD=1 (HIPDNN_EP_WINOGRAD=0 turns it off), an fp16
+HIPDNN_EP_WINOGRAD=1 (HIPDNN_EP_WINOGRAD=0 turns it off), and on the default
+flow with HIPDNN_EP_WINOGRAD=1, an fp16
 3x3 stride-1 pad-1 conv that the shape gate admits, with the LeakyRelu or ReLU
 that alone consumes it, runs as one hip.winograd_conv kernel compiled ahead of
 time. These cases cover each epilogue (bias + LeakyRelu, ReLU without a bias,
@@ -26,7 +27,8 @@ input as a graph output (a runtime-owned buffer, copied).
 Winograd accumulates in fp32 through WMMA but transforms the input in fp16,
 so the tolerance is that of an fp16 conv.
 
-The module runs unless Winograd is switched off. The compiler decides from
+The module runs with HIPDNN_EP_ROCMLIR=1 unless Winograd is switched off,
+and on the default flow with HIPDNN_EP_WINOGRAD=1. The compiler decides from
 the GPU whether a conv becomes a Winograd conv, so a case that requires one
 skips when the compiled IR has none and nothing says it must: that is a GPU
 without the kernels, or gfx12 without the opt-in. With HIPDNN_EP_WINOGRAD
@@ -49,10 +51,12 @@ from framework.onnx_utils import make_model_from_nodes
 _WINOGRAD_ENV = os.environ.get("HIPDNN_EP_WINOGRAD", "").lower()
 _WINOGRAD_OFF = _WINOGRAD_ENV in ("0", "false", "off", "no")
 
+# The rocMLIR flow (HIPDNN_EP_ROCMLIR=1) runs Winograd unless it is switched
+# off; the default flow only with HIPDNN_EP_WINOGRAD set on.
 pytestmark = pytest.mark.skipif(
-    os.environ.get("HIPDNN_EP_ROCMLIR") != "1" or _WINOGRAD_OFF,
-    reason="Winograd convs run only with HIPDNN_EP_ROCMLIR=1 and without "
-    "HIPDNN_EP_WINOGRAD=0",
+    _WINOGRAD_OFF or not (os.environ.get("HIPDNN_EP_ROCMLIR") == "1" or _WINOGRAD_ENV),
+    reason="Winograd convs run with HIPDNN_EP_ROCMLIR=1 (unless "
+    "HIPDNN_EP_WINOGRAD=0) or, on the default flow, with HIPDNN_EP_WINOGRAD=1",
 )
 
 

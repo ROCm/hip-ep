@@ -1496,21 +1496,19 @@ HIP_KERNEL_API int hip_gqa_softmax_inplace(
  * (full_transform = 0), or the raw g, 3 x 3 (full_transform = 1), blocked by
  * 16 K x 16 C as [Kp/16, Cp/16, rows * 3, 16, 16] with Kp, Cp the K, C
  * rounded up to 16 and the padding zero. `store` holds
- * hip_winograd_f23_store_bytes(K, C, full_transform) bytes, the last
- * HIP_WINOGRAD_FILTER_SLACK_BYTES of them set to 0. Returns the launch status.
+ * hip_winograd_f23_store_bytes(K, C, full_transform) bytes. Returns the
+ * launch status.
  *
  * The store is scaled by HIP_WINOGRAD_FILTER_SCALE, and the T store holds its
  * middle column halved again, so that no stored value and no partial sum of
  * the kernel's column transform exceeds the largest weight: the transformed
  * filter is finite for every finite fp16 filter. The conv kernel scales its
  * fp32 accumulator back (winograd_f23_wmma.h, "Value range"). */
-#define HIP_WINOGRAD_FILTER_SLACK_BYTES 16
 #define HIP_WINOGRAD_FILTER_SCALE 0.25f
 static inline int64_t hip_winograd_f23_store_bytes(int64_t K, int64_t C,
                                                    int full_transform) {
   return (full_transform ? 9 : 12) * ((K + 15) / 16 * 16) *
-             ((C + 15) / 16 * 16) * 2 +
-         HIP_WINOGRAD_FILTER_SLACK_BYTES;
+         ((C + 15) / 16 * 16) * 2;
 }
 HIP_KERNEL_API int hip_winograd_f23_weight_transform_f16(void* stream, const void* weights, void* store,
                                                          int64_t K, int64_t C, int full_transform);

@@ -46,9 +46,8 @@ where the reference is finite.
   both sides of the input. Each case launches twice, with NaN and then with
   the largest finite fp16 in the guard, and the two outputs must be bitwise
   identical;
-- the filter store: it starts as NaN, so the transform must write every half
-  and zero the `HIP_WINOGRAD_FILTER_SLACK_BYTES` after it, and must not write
-  past the slack;
+- the filter store: it starts as NaN, so the transform must write every half,
+  the zero padding to 16 K and 16 C included, and must not write past it;
 - NaN after the bias and after the residual, guard regions around the output
   and a fill pattern that fails any output left unwritten.
 

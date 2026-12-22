@@ -310,9 +310,13 @@ bool isEligible(ConvOp conv, Gate gate, bool resizeInput) {
   if (input.getNumElements() * 2 + 2 * hipdnn::abi::kWinogradInputGuardBytes >=
       (int64_t{1} << 31))
     return false;
-  // The output and the filter store are indexed with 32-bit offsets too.
+  // The output and the filter store are indexed with 32-bit offsets too. The
+  // store holds 12 halves per (k, c) with K and C padded to 16, and the
+  // kernel addresses it in bytes.
+  const int64_t paddedK = (weights.getDimSize(0) + 15) / 16 * 16;
+  const int64_t paddedC = (input.getDimSize(1) + 15) / 16 * 16;
   if (output.getNumElements() >= (int64_t{1} << 31) ||
-      12 * weights.getDimSize(0) * input.getDimSize(1) >= (int64_t{1} << 31))
+      12 * paddedK * paddedC * 2 >= (int64_t{1} << 31))
     return false;
   ArrayRef<int64_t> x = input.getShape(), w = weights.getShape();
   switch (gate) {

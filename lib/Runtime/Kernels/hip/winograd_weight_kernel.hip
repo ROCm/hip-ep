@@ -33,10 +33,6 @@ __global__ void winograd_f23_weight_kernel(const __half* __restrict__ g,
   const int64_t cp = (c_n + 15) / 16 * 16;
   const int64_t rows3 = full_transform ? 9 : 12;
   const int64_t idx = blockIdx.x * static_cast<int64_t>(blockDim.x) + threadIdx.x;
-  // The slack after the store (HIP_WINOGRAD_FILTER_SLACK_BYTES) is zeroed so
-  // that every byte the descriptor covers is finite.
-  if (idx < HIP_WINOGRAD_FILTER_SLACK_BYTES / 2)
-    u[rows3 * kp * cp + idx] = __float2half(0.0f);
   if (idx >= kp * cp)
     return;
   const int64_t k = idx / cp, c = idx % cp;
