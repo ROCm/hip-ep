@@ -119,11 +119,12 @@
 /.github/workflows/windows-pytorch.yml  @akj10 @jandre-amd @noors-amd @guwacAMD @fhanuman @edelaye @qianglin-amd @amd-bqiao @mingyueliuh
 
 # ---------------------------------------------------------------------------
-# Automated PR review: the merge-state facts workflow, its scripts, the Copilot
-# instructions, and the rubric. Changing the instructions changes what the review
-# checks. Owned by the same group as this file.
+# Automated PR review: merge-state facts, transform review workflows and
+# scripts, Copilot instructions, and the rubric.
 # ---------------------------------------------------------------------------
 /.github/workflows/pr-merge-facts.yml      @amd-mingw @amd-huizhan1 @fhanuman @edelaye @qianglin-amd @amd-bqiao @mingyueliuh
+/.github/workflows/transform-review-event.yml @amd-mingw @amd-huizhan1 @fhanuman @edelaye @qianglin-amd @amd-bqiao @mingyueliuh
+/.github/workflows/transform-review.yml    @amd-mingw @amd-huizhan1 @fhanuman @edelaye @qianglin-amd @amd-bqiao @mingyueliuh
 /.github/copilot-instructions.md           @amd-mingw @amd-huizhan1 @fhanuman @edelaye @qianglin-amd @amd-bqiao @mingyueliuh
 /tools/pr-review/                           @amd-mingw @amd-huizhan1 @fhanuman @edelaye @qianglin-amd @amd-bqiao @mingyueliuh
 /docs/pr_review_checklist.md                @amd-mingw @amd-huizhan1 @fhanuman @edelaye @qianglin-amd @amd-bqiao @mingyueliuh

@@ -64,6 +64,13 @@ public:
   /// GGML requires the operands at `slot` and `otherSlot` to hold as many
   /// elements (a copy's source and destination).
   virtual void equateElements(int64_t slot, int64_t otherSlot) {}
+
+  /// GGML repeats the operand at `slot` a whole number of times along
+  /// `dimension` to fill the operand at `otherSlot` (an elementwise operation's
+  /// second operand into its first): where that one is a single element, so
+  /// is this.
+  virtual void repeatInto(int64_t slot, unsigned dimension, int64_t otherSlot,
+                          unsigned otherDimension) {}
 };
 
 /// What a shape rule may read and what it produces.
