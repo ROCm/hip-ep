@@ -63,6 +63,10 @@ struct SplitCapture {
   SymbolSpec symbols;
   /// Why none were derived, when they were asked for and none were.
   std::string symbolsError;
+  /// The module with its extents derived from `symbols`, printed, when the
+  /// capture derived them: what compileSplit takes instead of deriving it
+  /// again.
+  std::string symbolized;
 };
 
 /// Throws when the split cannot be captured (an operation the capture has no
