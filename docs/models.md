@@ -111,11 +111,6 @@ Each link below opens an AMD ONNX export on Hugging Face that you can download w
   </tbody>
 </table>
 
-### Qwen4 and MiniCPM exports
-
-- **Qwen4-35B-A3B** provides an INT4 RTN text decoder and an FP16 vision encoder. HIP EP has Windows Strix Halo results for the 128, 2,048 and 16,384 token prompt cases.
-- **MiniCPM-V-4.7-1B** provides FP16 decoder, embedding and vision graphs. The available Windows Strix Halo measurements cover 128 and 2,048 token text prompts. The CI copy and the public export have matching GenAI configurations. Weight identity is unverified.
-
 ## Export metadata
 
 [`models.json`](models.json) contains structured metadata for AMD GPU EP exports on Hugging Face, including the files needed to run each export. Every entry uses the same fields.
