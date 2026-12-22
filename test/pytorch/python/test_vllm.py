@@ -480,6 +480,28 @@ def test_parameter_subclasses_reach_the_executable_as_tensors(subgraph, monkeypa
     assert received[0][0].data_ptr() == weight.data_ptr()
 
 
+def test_identical_subgraphs_skip_the_export(compiler):
+    cache, runs = _regions.ExecutableCache(), []
+
+    def compiles(model):
+        before = len(compiler.calls)
+        graph, fakes = _capture(model)
+        runs.append(_regions.compile_subgraph(graph, fakes, _Range(1, 64), cache))
+        return len(compiler.calls) - before
+
+    assert compiles(_Layer()) == 2  # the range and the single token
+    assert compiles(_Layer()) == 0
+    assert runs[1] is runs[0]
+    # A constant in the graph is part of the key.
+    assert compiles(_Twice()) == 2
+    assert compiles(_Thrice()) == 2
+
+
+def test_a_graph_with_its_own_tensors_has_no_key():
+    graph = torch.fx.symbolic_trace(_Lifted(1.0))
+    assert _regions._graph_key(graph, [torch.zeros(4)], _Range(4, 4)) is None
+
+
 def test_the_static_wrapper_exports_to_static_torch_mlir(subgraph):
     pytest.importorskip("torch_mlir")
     graph, fakes = subgraph

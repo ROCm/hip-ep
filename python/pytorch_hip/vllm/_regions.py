@@ -39,7 +39,8 @@ class RegionStats:
     """What the compiler did.
 
     ``native_compiles`` are hip-ep compilations, ``reused`` are executables
-    taken from the cache because an identical module had been compiled, and
+    or whole subgraphs taken from the cache because an identical one had been
+    compiled, and
     ``fallbacks`` are subgraphs run in eager PyTorch. A range normally needs one
     executable; one that starts below a dynamic size's lower bound needs one
     more per size below it.
@@ -90,12 +91,14 @@ class ExecutableCache:
     to the same module and need one native compilation. The key is the whole
     module, after ``_canonical``, with the device and the output count: a module
     that differs in any constant, shape or range, such as a lifted tensor with
-    other contents, is compiled again. Only the native compile is skipped; each
-    layer is still exported and imported.
+    other contents, is compiled again. A subgraph equal to an earlier one by
+    ``_graph_key`` skips the export and import as well.
     """
 
     def __init__(self):
         self._executables = {}
+        # Compiled callables by ``_graph_key``, which skip the export too.
+        self.regions = {}
 
     def __call__(self, key, build):
         assembly, device, output_leaves = key
@@ -357,6 +360,43 @@ def _plain(value):
     return value
 
 
+def _graph_key(graph, example_inputs, compile_range):
+    """A key equal only for subgraphs that compute the same function.
+
+    It covers every node's operation and arguments with nodes numbered in
+    order, so only names are ignored, and every input's dtype, device and
+    shape with symbols numbered the same way. Returns None for a graph that
+    holds tensors or modules of its own, whose contents the key cannot cover.
+    """
+    numbers, symbols, nodes = {}, {}, []
+
+    def size_key(size):
+        if not _backend.is_symbolic(size):
+            return int(size)
+        expr = _plain_symbol(size)
+        bounds = size.node.shape_env.var_to_range[expr]
+        number = symbols.setdefault(expr, len(symbols))
+        return ("symbol", number, str(bounds.lower), str(bounds.upper))
+
+    for node in graph.graph.nodes:
+        if node.op in ("get_attr", "call_module"):
+            return None
+        arguments = torch.fx.map_arg(
+            (node.args, node.kwargs), lambda arg: f"<node {numbers[arg]}>"
+        )
+        target = "" if node.op == "placeholder" else node.target
+        # A function's name does not identify it; the object does.
+        nodes.append((node.op, target, repr(arguments)))
+        numbers[node] = len(numbers)
+    inputs = tuple(
+        (value.dtype, value.device, tuple(size_key(size) for size in value.shape))
+        if isinstance(value, torch.Tensor)
+        else size_key(value)
+        for value in example_inputs
+    )
+    return tuple(nodes), inputs, compile_range.start, compile_range.end
+
+
 def compile_subgraph(graph, example_inputs, compile_range, executables=None):
     """Compile one vLLM subgraph for ``compile_range`` token counts.
 
@@ -368,6 +408,11 @@ def compile_subgraph(graph, example_inputs, compile_range, executables=None):
         executables = ExecutableCache()
     _read_weights_directly(graph)
     example_inputs, merged = _unify_token_counts(graph, example_inputs)
+    key = _graph_key(graph, example_inputs, compile_range)
+    if key is not None and key in executables.regions:
+        STATS.reused += 1
+        return executables.regions[key]
+    fallbacks = STATS.fallbacks
     # vLLM compiles inside its own fake tensor mode and Dynamo trace. Export
     # would create constants without contents in the first, and take guards on
     # the outer graph's inputs from the second.
@@ -381,6 +426,9 @@ def compile_subgraph(graph, example_inputs, compile_range, executables=None):
     def run(*args):
         return compiled(*map(_plain, args))
 
+    # A fallback is not shared, so that each one is reported.
+    if key is not None and STATS.fallbacks == fallbacks:
+        executables.regions[key] = run
     return run
 
 
