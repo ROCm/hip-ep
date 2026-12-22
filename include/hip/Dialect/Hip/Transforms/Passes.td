@@ -51,6 +51,28 @@ def SimplifyOnnxPass : Pass<"simplify-onnx", "mlir::ModuleOp"> {
           frees up any function argument that was wired up only to feed
           that type-donor slot.
 
+      * f64 -> f32 demotion
+          The GPU runtime has f32 <-> f64 (and bf16 <-> f64) casts, but lacks
+          f16 <-> f64 casts and f64 kernels for most ops. Double precision is
+          also rarely meaningful for compute inside an f32/f16 graph (the usual
+          source is a mixed-precision normalization that casts to double,
+          reduces, and casts back). When a function's own signature has no
+          f64 tensor, every f64 tensor value in its body becomes f32:
+          result types, onnx.Constant / dense attribute payloads, and the
+          integer dtype attributes (`to`, `dtype`) that name f64. Casts that
+          become same-type identities are forwarded. A function is left
+          untouched when f64 crosses its boundary (arguments, results,
+          block arguments, calls, regions), a constant cannot be rewritten
+          inline, the function has an f64 onnx.Range (rounding its bounds
+          changes the produced sequence), an f64 Floor/Ceil/Round/Sign/Mod
+          (rounding can flip integer or zero boundaries), an op that touches
+          f64 produces an integer or BOOL result (rounding can change a cast,
+          comparison, or index; onnx.Shape, onnx.Size, and consumers whose f64
+          operands are proven exact in f32 are exempt), an f64 constant would overflow to
+          infinity or underflow to 0 in f32, or it casts an integer wider than
+          24 bits to f64 (f32 cannot represent all such integers), so no
+          caller/callee type mismatch can result.
+
     Future-friendly: additional simplifiers (e.g. onnx.EyeLike /
     onnx.RandomNormalLike, which are similar shape/type-donor patterns)
     can be added by writing one `static void simplify<Op>(func::FuncOp)`
@@ -63,7 +85,15 @@ def SimplifyOnnxPass : Pass<"simplify-onnx", "mlir::ModuleOp"> {
         so the existing "metadata captures the original signature"
         contract asserted by test/lit/Pipeline/module-metadata.mlir
         stays intact.
+      * Functions with call sites (func.call in the module) keep their
+        argument lists, so no call is left with a mismatched operand count.
+
+    Set `demote-f64=false` to keep f64 untouched.
   }];
+  let options = [
+    Option<"demoteF64", "demote-f64", "bool", /*default=*/"true",
+           "Demote f64 tensors to f32 inside functions with no f64 boundary.">
+  ];
   let dependentDialects = [
     "mlir::func::FuncDialect"
   ];
@@ -778,17 +808,6 @@ def FoldLayerNormPass
     the rank>4 packs. On the rocMLIR path a neighbouring anchor kernel takes
     the transpose as a view.
 
-    Without the mean subtraction, x * rsqrt(ReduceMean(x * x) + eps) becomes
-    hip.rms_norm with a scale of ones, and the L2 form
-    x * rsqrt(ReduceSum(x * x) + eps) becomes hip.rms_norm with a scale of
-    1/sqrt(D) and epsilon eps/D, D being the last dimension. A same-shape
-    hip.add feeding a hip.rms_norm folds into hip.skip_rms_norm {round_sum},
-    which normalizes the sum rounded to its element type as the separate add
-    did; rms_norm(x) * swish(z) with a plain f32 SiLU becomes
-    hip.gated_rms_norm {silu}; and exact f16<->f32 casts around these norms
-    fold into them. A residual whose dynamic extents are not proven equal
-    stays separate.
-
     Only f16 and f32 chains with a static normalized dimension and a scalar
     constant epsilon fold; an intermediate with other users stays for them. It runs
     in the shared ONNX->HIP head right after hip-fold-batchnorm, so any
@@ -934,20 +953,9 @@ def PromoteStridedHipOperandsPass
 
     This placement ensures the new transient allocations are routed through
     the HIP memory pool instead of producing extra hipMalloc calls.
-
-    A floating-point input whose static layout may still be dense at runtime
-    (for example a slice whose strided outer extents are dynamic and turn out
-    to be 1) is copied only when `hip.is_contiguous` fails. Otherwise the
-    consumer reads `hip.contiguous_alias` of the source through an
-    `arith.select`, which keeps both the source and the temporary live through
-    the consumer for pool planning. Inputs the consumer writes are always
-    copied.
   }];
   let dependentDialects = [
-    "mlir::arith::ArithDialect",
-    "mlir::hip::HipDialect",
-    "mlir::memref::MemRefDialect",
-    "mlir::scf::SCFDialect"
+    "mlir::memref::MemRefDialect"
   ];
 }
 
@@ -1722,28 +1730,13 @@ def MergeSiblingMatmulsPass
 
     Ops with a transposed A, dynamic K or N, non-constant weights, or siblings
     in another block are left unchanged.
-
-    With `require-kernel-readers=false` every sibling in every block joins,
-    whatever reads it; a reader that needs a dense operand gets a copy from
-    `hip-promote-strided-operands`, and one that reads a dense slice in place
-    (a single decode row) does not. The default ONNX-to-HIP pipeline runs it
-    this way with `decode-gemv-only` after `hip-fusion-transform` (and before
-    constant externalization), so only single-row or dynamic-M fp16 `hip.matmul`
-    projections with exclusive constant weights and GEMV-eligible dimensions
-    (`!transB`, `K <= 8192`, `N % 8 == 0`, merged `N <= 16384`) merge into one
-    wide GEMV without affecting static multi-row models, duplicating shared
-    weights, or interfering with matmul-matching fusions.
   }];
   let options = [
     Option<"minSiblings", "min-siblings", "int64_t", "2",
            "Smallest number of sibling matmuls to merge">,
     Option<"requireKernelReaders", "require-kernel-readers", "bool", "true",
            "Merge only siblings whose one reader is an anchor, through "
-           "fusable views and pointwise ops">,
-    Option<"decodeGemvOnly", "decode-gemv-only", "bool", "false",
-           "Merge only fp16 hip.matmul siblings eligible for the single-row "
-           "GEMV (!transB, K <= 8192, N % 8 == 0, merged N <= 16384), with "
-           "exclusive constant weights and no static outer extent > 1">
+           "fusable views and pointwise ops">
   ];
   let dependentDialects = ["mlir::tensor::TensorDialect"];
 }
