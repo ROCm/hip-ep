@@ -258,9 +258,11 @@ def import_mlir(module, example_inputs, dynamic_shapes=None):
             decomposition_table={},
             import_symbolic_shape_expressions=dynamic_shapes is not None,
         )
-    except (NotImplementedError, TorchMlirCompilerError) as error:
+    except (NotImplementedError, TorchMlirCompilerError, KeyError) as error:
+        # A KeyError is the importer's lookup of a dtype it has no MLIR type for
+        # (torch.uint16), so it is as unsupported as a NotImplementedError.
         raise HipepUnsupportedError(
-            f"torch-mlir could not import the graph: {error}"
+            f"torch-mlir could not import the graph: {error!r}"
         ) from error
     return str(mlir).encode("utf-8"), program.call_spec.out_spec
 

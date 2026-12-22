@@ -80,6 +80,17 @@ def test_missing_library_raises_instead_of_falling_back(monkeypatch, tmp_path):
     assert not isinstance(raised.value, HipepUnsupportedError)
 
 
+def test_import_reports_a_dtype_torch_mlir_cannot_import():
+    pytest.importorskip("torch_mlir")
+
+    class Unsigned(torch.nn.Module):
+        def forward(self, x):
+            return (x.to(torch.uint16) + 1).to(torch.float32)
+
+    with pytest.raises(HipepUnsupportedError, match="could not import"):
+        import_mlir(Unsigned(), (torch.randn(4),))
+
+
 @pytest.mark.parametrize(
     "kwargs, message",
     [
