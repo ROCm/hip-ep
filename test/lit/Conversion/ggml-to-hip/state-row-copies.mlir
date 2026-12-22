@@ -6,6 +6,7 @@
 // RUN: hip-mlir-opt %t/chained.mlir --convert-ggml-to-hip --one-shot-bufferize="bufferize-function-boundaries function-boundary-type-conversion=identity-layout-map" | FileCheck %s --check-prefix=CHAINED-BUF
 // RUN: hip-mlir-opt %t/gather.mlir --convert-ggml-to-hip | FileCheck %s --check-prefix=GATHER
 // RUN: hip-mlir-opt %t/gather-axis.mlir --convert-ggml-to-hip | FileCheck %s --check-prefix=GATHER-AXIS
+// RUN: hip-mlir-opt %t/gather-static.mlir --convert-ggml-to-hip | FileCheck %s --check-prefix=GATHER-STATIC
 
 // A second row write into a state the first wrote: in place, so that the
 // state is not copied whole into a fresh one. The first write keeps its own
@@ -76,4 +77,24 @@ func.func @gather_row_range(%ctx: !hip.context, %state: tensor<1x1x64x32xf16>,
   %rows = hip.gather(%ctx) ins(%slice, %ids : tensor<1x1x32x32xf16>, tensor<?xi32>)
       outs(%init : tensor<1x1x?x32xf16>) {axis = 2 : i64} : tensor<1x1x?x32xf16>
   return %rows : tensor<1x1x?x32xf16>
+}
+
+// A static count of indices keeps the gathered rows static: the slice's
+// sizes match its type.
+// GATHER-STATIC-LABEL: func.func @gather_static_columns
+// GATHER-STATIC: %[[ROWS:.*]] = hip.gather(%{{.*}}) ins(%{{.*}}, %{{.*}} : tensor<1x1x64x32xf16>, tensor<4xi32>)
+// GATHER-STATIC-SAME: {axis = 2 : i64} : tensor<1x1x4x32xf16>
+// GATHER-STATIC: tensor.extract_slice %[[ROWS]][0, 0, 0, 0] [1, 1, 4, 16] [1, 1, 1, 1] : tensor<1x1x4x32xf16> to tensor<1x1x4x16xf16>
+
+//--- gather-static.mlir
+func.func @gather_static_columns(%ctx: !hip.context, %state: tensor<1x1x64x32xf16>,
+                                 %ids: tensor<4xi32>) -> tensor<1x1x4x16xf16> {
+  %slice = tensor.extract_slice %state[0, 0, 0, 0] [1, 1, 64, 16] [1, 1, 1, 1]
+      : tensor<1x1x64x32xf16> to tensor<64x16xf16>
+  %columns = tensor.expand_shape %slice [[0, 1, 2], [3]] output_shape [1, 1, 64, 16]
+      : tensor<64x16xf16> into tensor<1x1x64x16xf16>
+  %init = tensor.empty() : tensor<1x1x4x16xf16>
+  %rows = hip.gather(%ctx) ins(%columns, %ids : tensor<1x1x64x16xf16>, tensor<4xi32>)
+      outs(%init : tensor<1x1x4x16xf16>) {axis = 2 : i64} : tensor<1x1x4x16xf16>
+  return %rows : tensor<1x1x4x16xf16>
 }
