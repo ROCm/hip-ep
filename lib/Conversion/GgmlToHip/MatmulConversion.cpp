@@ -186,6 +186,26 @@ static LogicalResult packedMatmul(ggml::MulMatOp op, PatternRewriter &rewriter,
   return success();
 }
 
+/// Whether `value` is, through casts of its type, an argument of its function
+/// that the split marks a constant of the model (ggml.source_kind): the same
+/// values on every run.
+static bool isModelConstant(Value value) {
+  while (auto cast = value.getDefiningOp<UnrealizedConversionCastOp>()) {
+    if (cast->getNumOperands() != 1)
+      return false;
+    value = cast->getOperand(0);
+  }
+  auto argument = dyn_cast<BlockArgument>(value);
+  if (!argument)
+    return false;
+  auto function = dyn_cast<func::FuncOp>(argument.getOwner()->getParentOp());
+  if (!function || argument.getOwner() != &function.getBody().front())
+    return false;
+  auto kind = function.getArgAttrOfType<StringAttr>(argument.getArgNumber(),
+                                                    "ggml.source_kind");
+  return kind && kind.getValue() == "constant";
+}
+
 /// `op` by a dense f32, f16 or bf16 weight (a router's gate, a model kept in
 /// f16, a multi-token prediction layer's gates kept in bf16): one static
 /// matrix as hip.ggml_dense_matmul, which reads it as it is stored for a
@@ -230,6 +250,9 @@ static LogicalResult denseMatmul(ggml::MulMatOp op, PatternRewriter &rewriter,
     auto matmul =
         hip::GgmlDenseMatmulOp::create(rewriter, op.getLoc(), resultTypes,
                                        context, input, weightOperand, outputs);
+    // A constant f32 weight may be read as bf16 by a decode step's product.
+    if (weightType.getElementType().isF32() && isModelConstant(weightOperand))
+      matmul.setNarrowWeight(true);
     rewriter.replaceOp(op, matmul.getResultTensors().front());
     return success();
   }

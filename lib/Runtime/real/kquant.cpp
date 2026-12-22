@@ -758,7 +758,8 @@ int wrap_kquant_swiglu_q8_1(RuntimeState *state,
 int wrap_ggml_dense_matmul(RuntimeState *state, const float *input,
                            const void *weight, float *output, float *widened,
                            int64_t rows, int64_t N, int64_t K,
-                           int64_t weight_type, int32_t op_state_slot) {
+                           int64_t weight_type, int64_t narrow_weight,
+                           int32_t op_state_slot) {
   return flagFailure(state, [&]() -> int {
     const bool f32 = weight_type == HIPDNN_EP_DATATYPE_FLOAT;
     if (!state || !input || !weight || !output || (!f32 && !widened) ||
@@ -779,6 +780,14 @@ int wrap_ggml_dense_matmul(RuntimeState *state, const float *input,
                        : weight_type == HIPDNN_EP_DATATYPE_HALF
                            ? HIP_GGML_GEMV_F16
                            : HIP_GGML_GEMV_BF16;
+    // A constant f32 weight read at half the bytes: a decode step's product
+    // is bound by reading it. The products of more rows keep it as it is.
+    if (f32 && narrow_weight &&
+        hip_ggml_gemv_supported(input, weight, rows, N, K, HIP_GGML_GEMV_BF16))
+      if (const void *narrowed = hipdnn_ep_matmul_narrowed_weight(
+              state, op_state_slot, static_cast<const float *>(weight), N * K))
+        return hip_ggml_gemv(stream, input, narrowed, output, rows, N, K,
+                             HIP_GGML_GEMV_BF16);
     if (hip_ggml_gemv_supported(input, weight, rows, N, K, format))
       return hip_ggml_gemv(stream, input, weight, output, rows, N, K, format);
     // More rows by a weight of a few outputs: the rows read in order, the

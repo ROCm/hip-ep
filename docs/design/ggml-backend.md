@@ -386,7 +386,7 @@ kernels (`lib/Runtime/Kernels/hip/kquant`, `token_major_gqa`, `ssm_scan`,
 | `hip.select_top_k` | each row's k largest, in no order (GGML's TOP_K of more picks than one pass of `hip.top_k` takes), by a radix selection |
 | `hip.top_k_mask` | the mask of the cells a sparse attention's picks keep - picks or picks of blocks, those of a score of minus infinity dropped, extra cells - minus infinity elsewhere |
 | `hip.moe_route` | a mixture of experts' routing - a softmax or a biased sigmoid gate, top-k and weights - in one kernel (QMoE's routing, in llama.cpp's forms) |
-| `hip.ggml_dense_matmul` | F32 rows by one dense f32, f16 or bf16 matrix: a decode step's few rows read it as stored (`hip_ggml_gemv`), a prompt's by a matrix of at most 8 outputs in one kernel that reads the rows in order (`hip_ggml_narrow_matmul`), wider ones by hipBLASLt, the weight widened first |
+| `hip.ggml_dense_matmul` | F32 rows by one dense f32, f16 or bf16 matrix: a decode step's few rows read it as stored (`hip_ggml_gemv`) - an f32 weight that is a constant of the model (`narrow_weight`) as a bf16 copy made once and kept with the op, at half the bytes and f32's range -, a prompt's by a matrix of at most 8 outputs in one kernel that reads the rows in order (`hip_ggml_narrow_matmul`), wider ones by hipBLASLt, the weight widened first |
 | `hip.strided_gather` | a strided read of a buffer made dense, offset and strides at run time: a view no slice of its storage is |
 | `hip.gated_delta_net_ggml` | GGML's GATED_DELTA_NET with one gate per value head: the attention, then the states after the step's last `snapshots` tokens |
 | `hip.gated_delta_net_ggml_cache` | the same, with those states written directly into slots of a recurrent cache instead of after the attention |

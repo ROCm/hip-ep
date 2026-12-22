@@ -9752,6 +9752,10 @@ def Hip_GgmlDenseMatmulOp : Hip_DpsOp_AutoReify<"ggml_dense_matmul",
     hipBLASLt. GGML's product by a weight kept in f32, f16 or bf16 (a router,
     a shared expert's gate, an indexer's projections).
 
+    `narrow_weight`: the f32 weight is a constant of the model, so a call of
+    a few rows may read it as bf16, made from it once and kept with the op's
+    state; a product of more rows reads it as it is.
+
     ```mlir
     hip.ggml_dense_matmul(%ctx)
         ins(%x, %w : tensor<1x1x?x2560xf32>, tensor<1x1x512x2560xbf16>)
@@ -9762,7 +9766,8 @@ def Hip_GgmlDenseMatmulOp : Hip_DpsOp_AutoReify<"ggml_dense_matmul",
     Hip_ContextType:$ctx,
     Hip_TensorOrMemRef:$input,
     Hip_TensorOrMemRef:$weight,
-    Variadic<Hip_TensorOrMemRef>:$outputs
+    Variadic<Hip_TensorOrMemRef>:$outputs,
+    UnitAttr:$narrow_weight
   );
   let assemblyFormat = [{
     `(` $ctx `)` `ins` `(` $input `,` $weight `:` type($input) `,`
@@ -9771,7 +9776,7 @@ def Hip_GgmlDenseMatmulOp : Hip_DpsOp_AutoReify<"ggml_dense_matmul",
     attr-dict (`:` type($result_tensors)^)?
   }];
   // OpStateOpInterface: hip.matmul's per-session state, for the hipBLASLt
-  // calls of many rows.
+  // calls of many rows (and a narrowed weight's bf16 copy).
   let extraClassDeclaration = [{
     ::mlir::Value generateOpStateInit(::mlir::OpBuilder &builder,
                                       ::mlir::Location loc,
