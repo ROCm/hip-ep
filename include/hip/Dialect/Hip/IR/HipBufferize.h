@@ -201,6 +201,7 @@ registerHipBufferizableOpInterfaceModels(DialectRegistry &registry) {
     StridedGatherOp::attachInterface<HipDstBufferizableModel<StridedGatherOp>>(
         *ctx);
     MoeRouteOp::attachInterface<HipDstBufferizableModel<MoeRouteOp>>(*ctx);
+    SsmScanOp::attachInterface<HipDstBufferizableModel<SsmScanOp>>(*ctx);
     TokenMajorGqaOp::attachInterface<HipDstBufferizableModel<TokenMajorGqaOp>>(
         *ctx);
     ResizeOp::attachInterface<HipDstBufferizableModel<ResizeOp>>(*ctx);

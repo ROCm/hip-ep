@@ -48,10 +48,10 @@ def shapes(listed):
     return sorted(points)
 
 
-def synthetic_f16_table(tuning, directory):
+def synthetic_f16_table(schedule_dir, directory):
     """An FP16 table with one-column-per-wave ranges at the gfx1201 FP32
     group shapes, written to |directory|."""
-    source = json.loads((tuning / "gfx1201.lut.json").read_text())
+    source = json.loads((schedule_dir / "gfx1201.lut.json").read_text())
     shapes = [(g["n"], g["k"]) for g in source["policies"][F32]["groups"]]
     table = dict(source)
     table["policies"] = {
@@ -110,20 +110,30 @@ def check_marked(tool, table_path, distance, ranked):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--tool", type=Path, required=True)
-    parser.add_argument("--schedules", type=Path, required=True)
-    parser.add_argument("--tuning", type=Path, required=True)
+    parser.add_argument(
+        "--generator",
+        type=Path,
+        required=True,
+        help="lib/Loom/Ops/MatmulPacked/Schedules/generator",
+    )
+    parser.add_argument(
+        "--schedule-dir",
+        type=Path,
+        required=True,
+        help="the shipped tables (HIP_EP_LOOM_SCHEDULE_DIR)",
+    )
     parser.add_argument("--driver", type=Path, required=True)
     parser.add_argument("--package", type=Path, required=True)
     args = parser.parse_args()
-    sys.path.insert(0, str(args.schedules))
+    sys.path.insert(0, str(args.generator))
     from schedule_interpolate import _nearest_distance, _ranked
 
     scratch = tempfile.mkdtemp(prefix="loom-forwarding-")
     for processor, storage in CASES:
         if processor == "synthetic":
-            table_path = synthetic_f16_table(args.tuning, scratch)
+            table_path = synthetic_f16_table(args.schedule_dir, scratch)
         else:
-            table_path = args.tuning / f"{processor}.lut.json"
+            table_path = args.schedule_dir / f"{processor}.lut.json"
         table = json.loads(table_path.read_text())
         policy = F16 if storage == "f16" else F32
         groups = table["policies"][policy]["groups"]
@@ -152,7 +162,7 @@ def main():
         print(f"{processor} {storage}: {len(points)} shapes agree")
 
     check_marked(
-        args.tool, args.tuning / "gfx1151.lut.json", _nearest_distance, _ranked
+        args.tool, args.schedule_dir / "gfx1151.lut.json", _nearest_distance, _ranked
     )
 
     # Compile an unlisted F32 shape on gfx1151 from a relocated package; a
@@ -162,7 +172,7 @@ def main():
         print(f"package targets {targets}: compiling with the gfx1151 table skipped")
         return
 
-    table = json.loads((args.tuning / "gfx1151.lut.json").read_text())
+    table = json.loads((args.schedule_dir / "gfx1151.lut.json").read_text())
     groups = {(g["n"], g["k"]): g["ranges"] for g in table["policies"][F32]["groups"]}
     shape = (4000, 4352)
     assert shape not in groups

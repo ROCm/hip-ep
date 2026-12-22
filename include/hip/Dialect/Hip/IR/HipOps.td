@@ -8791,6 +8791,57 @@ def Hip_KQuantSwigluQ8_1Op : Hip_DpsOp_AutoReifyInfer<"kquant_swiglu_q8_1"> {
   let hasVerifier = 1;
 }
 
+def Hip_SsmScanOp : Hip_DpsOp_AutoReify<"ssm_scan", [AttrSizedOperandSegments]> {
+  let summary = "GGML's selective state-space scan, one decay per head";
+  let description = [{
+    GGML's SSM_SCAN (Mamba-2) on F32 operands in GGML's layouts reversed:
+    `states` `[rows, H, D, S]`, of which sequence b continues row `ids[b]`
+    (`ids` i32 `[1, 1, 1, B]`); `x` `[B, T, H, D]`, `dt` `[1, B, T, H]`, `a`
+    `[1, 1, H, 1]`, `b` and `c` `[B, T, G, S]`, H a multiple of G. Per token
+    the state is `state * exp(dt' a) + B x dt'` (dt' = softplus(dt)) and the
+    output its dot with C. `outputs[0]` `[1, 1, 1, B*T*H*D + B*H*D*S]` packs
+    the outputs `[B, T, H, D]` and then the final states `[B, H, D, S]`, as
+    GGML's result does with one snapshot; with `outputs[1]` (F32, B*H*D*S
+    values: a cache of B rows) the final states go there instead. That may be
+    `states`' buffer only when every sequence continues its own row
+    (`ids[b] == b`): a row is read before its own sequence writes it, but
+    another sequence's write may come first.
+    `skip` (optional F32, one value a head; Mamba-2's D) adds skip[h] * x to
+    each output; `dt_bias` (optional F32, one value a head) is added to dt
+    before its softplus. `x`, `b` and `c` may be strided along their sequences and
+    tokens (Mamba-2's xBC columns of one packed row): their heads (groups) and
+    values dense within a token.
+
+    ```mlir
+    hip.ssm_scan(%ctx) ins(%s, %x, %dt, %a, %b, %c, %ids : ...)
+        outs(%out : memref<1x1x1x?xf32, 1>)
+    ```
+  }];
+  let arguments = (ins
+    Hip_ContextType:$ctx,
+    Hip_TensorOrMemRef:$states,
+    Hip_TensorOrMemRef:$x,
+    Hip_TensorOrMemRef:$dt,
+    Hip_TensorOrMemRef:$a,
+    Hip_TensorOrMemRef:$b,
+    Hip_TensorOrMemRef:$c,
+    Hip_TensorOrMemRef:$ids,
+    Optional<Hip_TensorOrMemRef>:$skip,
+    Optional<Hip_TensorOrMemRef>:$dt_bias,
+    Variadic<Hip_TensorOrMemRef>:$outputs
+  );
+  let assemblyFormat = [{
+    `(` $ctx `)` `ins` `(` $states `,` $x `,` $dt `,` $a `,` $b `,` $c `,`
+    $ids `:` type($states) `,` type($x) `,` type($dt) `,` type($a) `,`
+    type($b) `,` type($c) `,` type($ids) `)`
+    (`skip` `(` $skip^ `:` type($skip) `)`)?
+    (`dt_bias` `(` $dt_bias^ `:` type($dt_bias) `)`)?
+    `outs` `(` $outputs `:` type($outputs) `)`
+    attr-dict (`:` type($result_tensors)^)?
+  }];
+  let hasVerifier = 1;
+}
+
 def Hip_KQuantMulMatIdQ8_1Op :
     Hip_DpsOp_AutoReifyInfer<"kquant_mul_mat_id_q8_1"> {
   let summary = "Expert-indexed packed products of Q8_1 activations";
@@ -9123,14 +9174,17 @@ def Hip_TokenMajorGqaOp : Hip_DpsOp_AutoReifyInfer<"token_major_gqa", "Output",
                                                    [AttrSizedOperandSegments]> {
   let summary = "Grouped-query attention over a cached token-major KV state";
   let description = [{
-    Attention of F32 `query` `[B, S, H, D]` over F16 `key_cache` and
-    `value_cache` `[B, C, G, D]` (token-major: a row of `C` holds every KV
-    head) under an additive F16 `mask` `[1|B, 1, S, C]`, into F32 `output`
-    `[B, S, H, D]`. The caches are only read; `H` is a multiple of `G`.
+    Attention of F32 `query` `[B, S, H, D]` over F16 `key_cache` `[B, C, G,
+    D]` and `value_cache` `[B, C, G, W]` (token-major: a row of `C` holds
+    every KV head) under an additive F16 `mask` `[1|B, 1, S, C]`, into F32
+    `output` `[B, S, H, Dv]`: the values are the first `Dv` columns of
+    `value_cache`'s rows - all of them, or a latent attention's values read
+    from its keys' cache. The caches are only read; `H` is a multiple of `G`.
     Unlike `hip.gqa`, which appends to a BNSH cache and masks by sequence
     lengths, the cache is written beforehand (by `hip.scatter_nd`) and the
     mask says which rows each query sees. Only `S` and `C` may be dynamic.
-    `D` is one of 40, 64, 72, 80, 96, 112, 128 and 256.
+    `D` and `Dv` are one of 40, 64, 72, 80, 96, 112, 128 and 256, or `D` 320
+    and `Dv` 256.
 
     `written_rows`, optional i64 `[1, 1, 1, S]`, are the cache rows the
     preceding update wrote for these queries: the rows past the largest are
