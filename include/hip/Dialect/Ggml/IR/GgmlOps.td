@@ -630,6 +630,39 @@ def Ggml_Im2colOp : Ggml_Op<"im2col", [Pure]> {
   ];
 }
 
+def Ggml_Conv2dDwOp : Ggml_Op<"conv_2d_dw", [Pure]> {
+  let summary = "A direct depthwise 2-D convolution";
+  let description = [{
+    GGML's CONV_2D_DW (`ggml_conv_2d_dw_direct`): each channel of the input
+    [W, H, C, N] convolved with its own kernel of the kernel [KW, KH, 1, C],
+    with GGML's strides, paddings and dilations, to [OW, OH, C, N] where
+    OW is `(W + 2 * pad_w - dilation_w * (KW - 1) - 1) / stride_w + 1` (OH
+    alike).
+  }];
+  let arguments = (ins
+    AnyRankedTensor:$kernel,
+    AnyRankedTensor:$input,
+    I64Attr:$stride_w,
+    I64Attr:$stride_h,
+    I64Attr:$pad_w,
+    I64Attr:$pad_h,
+    I64Attr:$dilation_w,
+    I64Attr:$dilation_h
+  );
+  let results = (outs AnyRankedTensor:$result);
+
+  let ggmlOperation = "CONV_2D_DW";
+  let ggmlParameters = "Conv2dDwParameters";
+  let ggmlSources = [
+    FromI32<"stride_w", 0>,
+    FromI32<"stride_h", 1>,
+    FromI32<"pad_w", 2>,
+    FromI32<"pad_h", 3>,
+    FromI32<"dilation_w", 4>,
+    FromI32<"dilation_h", 5>
+  ];
+}
+
 def Ggml_RepeatOp : Ggml_Op<"repeat", [Pure]> {
   let summary = "The input tiled to the result's extents";
   let description = [{

@@ -107,7 +107,9 @@ place; and `SQR`, `SQRT`, `LOG` and `POOL_1D` (windows that tile a row:
 attention temperature tuning, a squared ReLU); and vision encoders' `NORM`
 (with the scale and bias that follow it, `hip.layer_norm`), `IM2COL` (2-D, of
 patches that tile the image: a transpose of its blocks), `UPSCALE` (bilinear,
-corners aligned or not: `hip.resize`) and `POOL_2D` (`hip.pool`); and
+corners aligned or not: `hip.resize`) and `POOL_2D` (`hip.pool`); a
+depthwise `CONV_2D_DW` of one kernel row (F32 or F16 taps, unit strides, no
+padding; token-wise convolutions); and
 hyper-connections'
 `DSV4_HC_PRE` and `DSV4_HC_POST` (the streams mixed into a block's input and its
 output back into them, as `hip.hyper_connection_pre_mix` and

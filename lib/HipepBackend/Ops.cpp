@@ -169,6 +169,8 @@ const std::set<std::string> &supportedOps() {
         "SQRT",
         "LOG",
         "POOL_1D",
+        // A depthwise convolution of one kernel row.
+        "CONV_2D_DW",
     };
     const char *filter = std::getenv("HIPEP_BACKEND_OPS");
     if (filter == nullptr || *filter == 0)
@@ -285,7 +287,8 @@ bool supports(const hipep_backend_split_desc &desc,
   // F32 only, as the lowerings take them (FILL F16 too: an attention mask).
   const std::string nodeType = hip::ggml::typeName(node.type).value_or("");
   if ((op == "UNARY" || op == "SQR" || op == "SQRT" || op == "LOG" ||
-       op == "POOL_1D" || op == "NORM" || op == "POOL_2D" || op == "UPSCALE") &&
+       op == "POOL_1D" || op == "NORM" || op == "POOL_2D" || op == "UPSCALE" ||
+       op == "CONV_2D_DW") &&
       nodeType != "f32")
     return false;
   if (op == "FILL" && nodeType != "f32" && nodeType != "f16")
@@ -330,6 +333,31 @@ bool supports(const hipep_backend_split_desc &desc,
         node.op_params[5] != 1 || (from != "f32" && from != "f16") ||
         (nodeType != "f32" && nodeType != "f16"))
       return false;
+  }
+  // One f32 or f16 kernel row over an f32 input, unit strides and no padding
+  // (stride, padding and dilation pairs), over channels in GGML's [W, H, C, N]
+  // order.
+  if (op == "CONV_2D_DW") {
+    if (node.src[0] < 0 || node.src[1] < 0)
+      return false;
+    const hipep_backend_tensor_desc &kernel =
+        tensorAt(desc, static_cast<size_t>(node.src[0]));
+    const std::string kernelType =
+        hip::ggml::typeName(kernel.type).value_or("");
+    if ((kernelType != "f32" && kernelType != "f16") ||
+        hip::ggml::typeName(
+            tensorAt(desc, static_cast<size_t>(node.src[1])).type)
+                .value_or("") != "f32") {
+      logRefusal(node, "a kernel of neither f32 nor f16, or an input not f32");
+      return false;
+    }
+    if (kernel.ne[1] != 1 || node.op_params[0] != 1 || node.op_params[1] != 1 ||
+        node.op_params[2] != 0 || node.op_params[3] != 0 ||
+        node.op_params[4] <= 0 || node.nb[0] != 4) {
+      logRefusal(node, "not one kernel row, unit strides, no padding and "
+                       "channels apart");
+      return false;
+    }
   }
   // F32 and F16 copies between them, and F32 to I32 and back (ggml_cast).
   if (op == "CPY" && node.src[0] >= 0) {
