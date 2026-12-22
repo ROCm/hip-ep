@@ -22,6 +22,7 @@
 #include <array>
 #include <cmath>
 #include <limits>
+#include <numeric>
 #include <string>
 #include <vector>
 
@@ -181,12 +182,13 @@ static LogicalResult packedMatmul(ggml::MulMatOp op, PatternRewriter &rewriter,
   return success();
 }
 
-/// `op` by a dense f32 or f16 weight (a router's gate, a model kept in
-/// f16): hip.matmul against the weight's rows, the weight widened to the
-/// activation's f32 first as GGML's f32 product computes it. hip.matmul
-/// pairs the weight's matrices with the input's batches one to one, or
-/// repeats a single matrix across all of them; GGML's repeat along one batch
-/// dimension but not the other is neither.
+/// `op` by a dense f32, f16 or bf16 weight (a router's gate, a model kept in
+/// f16, a multi-token prediction layer's gates kept in bf16): hip.matmul
+/// against the weight's rows, the weight widened to the activation's f32 first
+/// as GGML's f32 product computes it. hip.matmul pairs the weight's matrices
+/// with the input's batches one to one, or repeats a single matrix across all
+/// of them; GGML's repeat along one batch dimension but not the other is
+/// neither.
 static LogicalResult denseMatmul(ggml::MulMatOp op, PatternRewriter &rewriter,
                                  Value context, Value input,
                                  Value weightOperand) {
@@ -194,8 +196,9 @@ static LogicalResult denseMatmul(ggml::MulMatOp op, PatternRewriter &rewriter,
   auto weightType = cast<RankedTensorType>(weightOperand.getType());
   auto resultType = cast<RankedTensorType>(op.getResult().getType());
   if (!weightType.getElementType().isF16() &&
+      !weightType.getElementType().isBF16() &&
       !weightType.getElementType().isF32())
-    return op.emitOpError("HIP lowering requires a dense f16/f32 weight");
+    return op.emitOpError("HIP lowering requires a dense f16/bf16/f32 weight");
   const bool oneMatrix =
       weightType.getDimSize(0) == 1 && weightType.getDimSize(1) == 1;
   for (int64_t dimension = 0; dimension < 2 && !oneMatrix; ++dimension) {
@@ -218,6 +221,54 @@ static LogicalResult denseMatmul(ggml::MulMatOp op, PatternRewriter &rewriter,
                                       weight, init, /*transA=*/0,
                                       /*transB=*/1);
   rewriter.replaceOp(op, matmul.getResultTensors());
+  return success();
+}
+
+/// A packed weight of several matrices, one per batch of the input (a
+/// latent attention's per-head projections, [1, H, N, K]): the native kernels
+/// take one matrix, so its rows are decoded whole each run
+/// (hip.kquant_get_rows of every row) and the product is the dense batched
+/// one.
+static LogicalResult batchedPackedMatmul(ggml::MulMatOp op,
+                                         PatternRewriter &rewriter,
+                                         Value context, Value input,
+                                         UnrealizedConversionCastOp packed,
+                                         const GgmlKQuantFormatInfo &format) {
+  auto weightType = cast<RankedTensorType>(op.getWeight().getType());
+  Value bytes = packed.getInputs().front();
+  auto bytesType = cast<RankedTensorType>(bytes.getType());
+  const Location loc = op.getLoc();
+  const int64_t rows = weightType.getDimSize(1) * weightType.getDimSize(2);
+  const int64_t k = weightType.getDimSize(3);
+  if (rows > std::numeric_limits<int32_t>::max())
+    return op.emitOpError("a packed weight of more rows than I32 indexes");
+  Value table = tensor::CollapseShapeOp::create(
+      rewriter, loc,
+      RankedTensorType::get({bytesType.getNumElements()},
+                            bytesType.getElementType()),
+      bytes, SmallVector<ReassociationIndices>{{0, 1, 2, 3}});
+  auto indicesType = RankedTensorType::get({rows}, rewriter.getI32Type());
+  SmallVector<int32_t> every(static_cast<size_t>(rows));
+  std::iota(every.begin(), every.end(), 0);
+  // (hip.constant: the code's constants are on the device.)
+  Value indices = hip::ConstantOp::create(
+      rewriter, loc, indicesType,
+      DenseElementsAttr::get(indicesType, ArrayRef<int32_t>(every)));
+  auto decodedType =
+      RankedTensorType::get(weightType.getShape(), rewriter.getF32Type());
+  Value init = tensor::EmptyOp::create(rewriter, loc, decodedType.getShape(),
+                                       decodedType.getElementType());
+  Value weight =
+      hip::KQuantGetRowsOp::create(
+          rewriter, loc, TypeRange{decodedType}, context, table, indices, init,
+          rewriter.getI64IntegerAttr(k), rewriter.getI64IntegerAttr(rows),
+          rewriter.getStringAttr(kquant::getFormatName(format.format)))
+          .getResultTensors()
+          .front();
+  if (failed(denseMatmul(op, rewriter, context, input, weight)))
+    return failure();
+  if (packed->use_empty())
+    rewriter.eraseOp(packed);
   return success();
 }
 
@@ -277,6 +328,11 @@ struct MulMatToHip final : OpRewritePattern<ggml::MulMatOp> {
         encoding ? getGgmlKQuantFormatInfo(encoding.getValue()) : std::nullopt;
     const int64_t n = weightType.getDimSize(2);
     const int64_t k = weightType.getDimSize(3);
+    if (bytesType && bytesType.hasStaticShape() && packedFormat &&
+        weightType.hasStaticShape() && weightType.getDimSize(0) == 1 &&
+        weightType.getDimSize(1) > 1 && k % packedFormat->blockElements == 0)
+      return batchedPackedMatmul(op, rewriter, *context, input, cast,
+                                 *packedFormat);
     const bool staticMatrix =
         bytesType && bytesType.hasStaticShape() &&
         weightType.getDimSize(0) == 1 && weightType.getDimSize(1) == 1 &&

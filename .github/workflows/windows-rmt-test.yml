@@ -7,13 +7,14 @@ name: Windows RMT Test
 # Runs onnxruntime_perf_test with the hipgpu EP on the rocMLIR path over every
 # model under <runner workspace>\rmt-models on a Strix runner, using the
 # gpu-test-package-rmt artifact that windows-rmt.yml (build_rmt) uploaded in
-# the same run. Each model's QPS is compared with the newest successful main
-# push run with complete results. Model failures and QPS drops beyond
-# RMT_QPS_THRESHOLD are advisory while the suite is being validated.
+# the same run. Each model's average inference time is compared with the
+# newest successful main push run with complete results. Model failures and
+# average-time increases beyond RMT_AVG_TIME_THRESHOLD are advisory while the
+# suite is being validated.
 #
 # The Strix job (performance) runs every model before reporting failures.
 # Raw results mirror the model directory; the relative path without .onnx
-# is the stable key for comparing QPS on the hosted report runner.
+# is the stable key for comparing results on the hosted report runner.
 #
 # Keep the existing gate check name, but surface issues as warnings only.
 # Merge groups and documentation-only changes still skip the measurements.
@@ -33,7 +34,9 @@ permissions:
 
 jobs:
   performance:
-    if: ${{ !inputs.docs_only && github.event_name != 'merge_group' }}
+    # Temporary Strix pause: skip before allocating a runner or downloading
+    # the package. The hosted gate below must still report.
+    if: ${{ false }}
     runs-on: Strix
     timeout-minutes: 120
     outputs:
@@ -168,7 +171,7 @@ jobs:
             } catch {
               $failed += $name
               Write-Host "::warning title=Windows RMT Test::${name}: $($_.Exception.Message)"
-              # A process can print QPS and then crash. Never publish that QPS.
+              # A process can print results and then crash. Never publish them.
               Add-Content -LiteralPath $out -Value "`n[RMT FAILED] $($_.Exception.Message)" -ErrorAction Continue
             }
           }
@@ -204,8 +207,8 @@ jobs:
       actions: read
 
     env:
-      # Warn on a relative QPS drop greater than this fraction.
-      RMT_QPS_THRESHOLD: "0.20"
+      # Warn on a relative average inference time increase greater than this fraction.
+      RMT_AVG_TIME_THRESHOLD: "0.10"
 
     steps:
       - name: Download raw RMT results
@@ -265,7 +268,7 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           $ErrorActionPreference = "Continue"
-          $threshold = [double]"${{ env.RMT_QPS_THRESHOLD }}"
+          $threshold = [double]"${{ env.RMT_AVG_TIME_THRESHOLD }}"
           $runUrl = "https://github.com/${{ github.repository }}/actions/runs/${{ github.run_id }}"
           $rawSha = if ("${{ github.event_name }}" -eq "pull_request") { "${{ github.event.pull_request.head.sha }}" } else { "${{ github.sha }}" }
           $sha = $rawSha.Substring(0, 7)
@@ -285,13 +288,13 @@ jobs:
           foreach ($f in (Get-ChildItem -LiteralPath $resultsDir -Recurse -File -Filter "*.txt" -ErrorAction SilentlyContinue | Sort-Object FullName)) {
             $model = $f.FullName.Substring($resultsDir.Length + 1) -replace '\\', '/' -replace '\.txt$', ''
             $content = [string](Get-Content -LiteralPath $f.FullName -Raw)
-            $qpsM = [regex]::Match($content, 'Number of inferences per second:\s+([\d.]+(?:[eE][+-]?\d+)?)')
+            $avgM = [regex]::Match($content, 'Average inference time cost total:\s+([\d.]+(?:[eE][+-]?\d+)?)\s+ms')
             $sessM = [regex]::Match($content, 'Session creation time cost:\s+([\d.]+)\s+s')
             $firstM = [regex]::Match($content, 'First inference time cost:\s+(\d+)\s+ms')
             $cpuM = [regex]::Match($content, 'Avg CPU usage:\s+(\d+)\s+%')
             $memM = [regex]::Match($content, 'Peak working set size:\s+(\d+)\s+bytes')
             $entry = [ordered]@{
-              qps        = if ($qpsM.Success -and $content -notmatch '(?m)^\[RMT FAILED\]') { [double]$qpsM.Groups[1].Value } else { $null }
+              avg_ms     = if ($avgM.Success -and $content -notmatch '(?m)^\[RMT FAILED\]') { [double]$avgM.Groups[1].Value } else { $null }
               session_s  = if ($sessM.Success) { [double]$sessM.Groups[1].Value } else { $null }
               first_ms   = if ($firstM.Success) { [int]$firstM.Groups[1].Value } else { $null }
               cpu_pct    = if ($cpuM.Success) { [int]$cpuM.Groups[1].Value } else { $null }
@@ -300,20 +303,20 @@ jobs:
             $results[$model] = $entry
 
             $base = $null
-            if ($null -ne $main -and $null -ne $main.$model) { $base = $main.$model.qps }
-            $qpsCell = if ($null -ne $entry.qps) { "{0:F2}" -f $entry.qps } else { "failed" }
-            $mainCell = if ($null -ne $base) { "{0:F2}" -f [double]$base } else { "-" }
+            if ($null -ne $main -and $null -ne $main.$model) { $base = $main.$model.avg_ms }
+            $avgCell = if ($null -ne $entry.avg_ms) { "{0:F3}" -f $entry.avg_ms } else { "failed" }
+            $mainCell = if ($null -ne $base) { "{0:F3}" -f [double]$base } else { "-" }
             $deltaCell = "-"
-            if ($null -ne $entry.qps -and $null -ne $base -and [double]$base -gt 0) {
-              $delta = ($entry.qps - [double]$base) / [double]$base
+            if ($null -ne $entry.avg_ms -and $null -ne $base -and [double]$base -gt 0) {
+              $delta = ($entry.avg_ms - [double]$base) / [double]$base
               $deltaCell = "{0:+0.0;-0.0;0.0}%" -f ($delta * 100)
-              if ($delta -lt -$threshold) {
-                $regressions += "${model}: QPS $qpsCell vs main $mainCell ($deltaCell)"
+              if ($delta -gt $threshold) {
+                $regressions += "${model}: avg $avgCell ms vs main $mainCell ms ($deltaCell)"
               }
             }
-            if ($null -eq $entry.qps) { $regressions += "${model}: failed" }
+            if ($null -eq $entry.avg_ms) { $regressions += "${model}: failed" }
             $fmt = { param($v) if ($null -ne $v) { "$v" } else { "-" } }
-            $rows += "| $model | $qpsCell | $mainCell | $deltaCell | $(& $fmt $entry.session_s) | $(& $fmt $entry.first_ms) | $(& $fmt $entry.cpu_pct) | $(& $fmt $entry.mem_mb) |`n"
+            $rows += "| $model | $avgCell | $mainCell | $deltaCell | $(& $fmt $entry.session_s) | $(& $fmt $entry.first_ms) | $(& $fmt $entry.cpu_pct) | $(& $fmt $entry.mem_mb) |`n"
           }
           if (-not $rows) {
             $rows = "| (no results) | - | - | - | - | - | - | - |`n"
@@ -326,17 +329,17 @@ jobs:
 
           New-Item -ItemType Directory -Force -Path "rmt-perf-results" | Out-Null
           $complete = "${{ needs.performance.outputs.complete }}" -eq "true" -and $results.Count -gt 0 -and
-                      -not ($results.Values | Where-Object { $null -eq $_.qps })
+                      -not ($results.Values | Where-Object { $null -eq $_.avg_ms })
           @{ commit = "${{ github.sha }}"; complete = $complete; models = $results } | ConvertTo-Json -Depth 5 |
             Set-Content -LiteralPath "rmt-perf-results/rmt-perf-results.json" -Encoding utf8
 
           $pct = "{0:F0}" -f ($threshold * 100)
           $summary = "## MorphiZen EP RMT Performance Results`n`n" +
                      "**Runner:** ``Strix`` - rocMLIR path (``rocmlir|1``, ``HIPDNN_EP_ROCMLIR=1``)`n`n" +
-                     "| Model | QPS | main | Delta | Session (s) | 1st Infer (ms) | CPU% | Mem (MB) |`n" +
+                     "| Model | Avg Infer (ms) | main | Delta | Session (s) | 1st Infer (ms) | CPU% | Mem (MB) |`n" +
                      "|-------|----:|-----:|------:|----:|----:|----:|----:|`n" +
                      $rows +
-                     "`nWarning only: model failures and QPS drops greater than $pct% vs main do not block PRs.`n" +
+                     "`nWarning only: model failures and average inference time increases greater than $pct% vs main do not block PRs.`n" +
                      "Main baseline: $mainNote`n" +
                      "`nRun: [${{ github.run_number }}]($runUrl) - Commit: ``$sha``"
           Write-Host $summary
@@ -399,6 +402,10 @@ jobs:
           fi
           if [ "$EVENT" = "merge_group" ]; then
             echo "Merge queue: RMT performance is not re-measured here."
+            exit 0
+          fi
+          if [ "$PERF" = "skipped" ]; then
+            echo "Strix tests temporarily paused: RMT performance skipped."
             exit 0
           fi
           if [ "$PERF" != "success" ] || [ "$REPORT" != "success" ] || [ "$COMPLETE" != "true" ] || [ "$WARNINGS" != "false" ]; then

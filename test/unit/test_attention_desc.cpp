@@ -204,6 +204,10 @@ void testSeparate(mlir::MLIRContext &context) {
         "self: query, key and value operands");
   check(desc.packing == AttentionDesc::Packing::Separate, "self: packing");
   check(desc.kvLayout == AttentionDesc::Layout::BSD, "self: kv layout");
+  // The operation never has the forms of an attention in pieces.
+  check(desc.queryLayout == AttentionDesc::Layout::BSD && !desc.keyColumns &&
+            !desc.scoreScale.value,
+        "self: query layout of the operation");
   check(desc.batch == 2 && desc.seqQ == 4 && desc.seqNew == 4, "self: B, S, L");
   check(desc.seqPast == 0 && desc.seqKV() == 4, "self: P and T");
   check(desc.numHeads == 2 && desc.headDimQK == 8 && desc.headDimV == 8,
@@ -324,7 +328,7 @@ void testAttentionBias(mlir::MLIRContext &context) {
     check(biased.desc->scoreTerms.size() == 1 &&
               biased.desc->scoreTerms[0].value ==
                   biased.op.getAttentionBias() &&
-              !biased.desc->projectionBias,
+              !biased.desc->scoreScale.value && !biased.desc->projectionBias,
           name + ": the one score term");
     // The term broadcasts to the scores [B, N, S, T].
     check(biased.desc->scoreTerms[0].scoreShape ==

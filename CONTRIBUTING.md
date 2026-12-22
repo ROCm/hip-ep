@@ -19,7 +19,7 @@ The sections below describe the project-specific workflow.
 - For a bug, include a minimal reproduction, relevant logs, platform details, and expected versus actual behavior.
 - Coordinate substantial work in a GitHub issue or discussion before implementation. This helps contributors avoid duplicate work and gives maintainers a chance to provide early design feedback.
 - Changes to public compiler/runtime ABIs, dialect semantics, artifact formats, or pipeline architecture should have a documented design discussion before implementation begins.
-- For compiler changes, read the [compiler pass guidelines](COMPILER_PASS_GUIDELINES.md).
+- For compiler changes, read the [compiler pass guidelines](COMPILER_PASS_GUIDELINES.md). For any [generic transform change](COMPILER_PASS_GUIDELINES.md#submitting-a-generic-transform-change), describe the problem in a GitHub issue before opening even a draft PR.
 - For kernel unit tests, read the [kernel unit-test leaf guidelines](lib/Runtime/Kernels/unit_test/GUIDELINES.md).
 - Use the [Windows quick start](docs/quick_start.md) or [Linux quick start](docs/quick_start_linux.md) to prepare a development environment.
 
@@ -82,6 +82,7 @@ The [pull-request template](.github/pull_request_template.md) asks for:
 | Section | What to include |
 |---|---|
 | Summary | Always: what changed and its user- or developer-visible effect |
+| Related issue or design | Generic transform changes must link the prior GitHub issue. For other changes, link the issue or discussion if applicable. |
 | Why | The problem and design rationale when the choice is not obvious |
 | What | Concrete implementation details for non-trivial changes |
 | Test plan | What was run and the result, or why testing was not needed |
@@ -116,6 +117,11 @@ Automated review output is advisory. Two kinds are in scope:
 
 Every pull request that is ready for review gets a first-round review from GitHub Copilot code review, using the repository's [Copilot instructions](.github/copilot-instructions.md), which are the only copy of the PR review checklist. A workflow also posts one comment of merge-state facts.
 
+Copilot reviews a pull request once, when it is opened as ready for review or marked ready. New pushes, including rebases and merges of `main`, do not trigger another review. When you want Copilot to look at the updated diff, re-request a review from Copilot in the pull request's **Reviewers** list. Re-request after a substantive change, not after a rebase or a `main` merge that does not change the PR's own diff.
+
+For stacked pull requests, keep the PRs above the one under review as drafts. Drafts are not reviewed, so a rebase of the stack does not produce a review per PR. Mark each PR ready when it is next to be reviewed.
+
+
 - Copilot's comments are a first pass for the author and human reviewers. Copilot may comment, but it must not approve. Only a human reviewer approves a pull request. Copilot's comments are not a change request or a required check, and they cannot merge or block a PR.
 - Copilot can be wrong. Verify each comment against the code before acting on it.
 - Merge-state facts (behind-main, merge conflicts, CI on the PR head) are computed by a script, not by a model.
@@ -137,6 +143,10 @@ Use the model or tool that actually contributed to the change, and preserve the 
 If a pushed commit is missing attribution, do not rewrite reviewed history solely to add it. Add correct attribution to subsequent commits and note the omission in the PR when appropriate.
 
 ## Review process
+
+The standard minimum is **one human approval**, including for frontend-only conversion changes. Existing [CODEOWNERS](.github/CODEOWNERS) requirements still apply.
+
+PRs that include a [generic transform change](COMPILER_PASS_GUIDELINES.md#submitting-a-generic-transform-change) require **at least two distinct human reviewers to approve**, including the designated compiler maintainer. If the maintainer authors the PR, two other reviewers must approve. Before adding the PR to the merge queue, verify the linked issue and approvals.
 
 Work with reviewers to resolve correctness, design, testing, documentation, and maintainability concerns. Address each review thread or explain why no change is needed.
 

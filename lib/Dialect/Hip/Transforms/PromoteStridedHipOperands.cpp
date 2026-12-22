@@ -32,6 +32,9 @@
 // of contiguous buffers of the same width (e.g. the halves of one
 // [B, L, 2*Hv] projection), they are read in place.
 //
+// hip.ssm_scan reads x, B and C through their sequence and token strides, so
+// those columns of one packed row are read in place.
+//
 // hip.concat reads each input from one offset-aware pointer, so a contiguous
 // view (one flat run with a descriptor offset) is read in place. Each strided
 // input still needs a copy before the kernel. The concat kernel launches once
@@ -71,14 +74,11 @@
 #include "hip/Dialect/Hip/Transforms/BufferUtils.h"
 #include "hip/Dialect/Hip/Transforms/Passes.h"
 
-#include "mlir/Dialect/Arith/IR/Arith.h"
 #include "mlir/Dialect/Func/IR/FuncOps.h"
 #include "mlir/Dialect/MemRef/IR/MemRef.h"
-#include "mlir/Dialect/SCF/IR/SCF.h"
 #include "mlir/Dialect/Utils/StaticValueUtils.h"
 #include "mlir/IR/BuiltinTypes.h"
 #include "mlir/Interfaces/DestinationStyleOpInterface.h"
-#include "mlir/Interfaces/SideEffectInterfaces.h"
 
 #include "llvm/ADT/Statistic.h"
 #include "llvm/Support/Debug.h"
@@ -89,8 +89,6 @@ STATISTIC(NumOperandsPromoted,
           "Number of non-identity-layout DPS inputs promoted");
 STATISTIC(NumConcatsSplit,
           "Number of hip.concat ops split into per-input slot copies");
-STATISTIC(NumOperandsInPlace,
-          "Number of promoted DPS inputs read in place when dense at runtime");
 
 namespace mlir {
 namespace hip {
@@ -100,16 +98,28 @@ namespace hip {
 
 namespace {
 
-/// Runtime wrappers may issue 16-byte vector loads on inputs that otherwise
-/// always come from pool slots aligned at least this far.
-constexpr int64_t kInPlaceAlignmentBytes = 16;
-
 /// Returns true iff \p type's layout is non-identity, i.e., the memref has
 /// either a non-zero offset or non-contiguous strides. Identity-layout
 /// memrefs (no layout attribute, or a strided<> attribute that happens to be
 /// canonical) are reported as false.
 static bool isNonIdentityMemRef(MemRefType type) {
   return !type.getLayout().isIdentity();
+}
+
+/// hip.ssm_scan reads x, B and C through their sequence and token strides
+/// (Mamba-2's xBC columns of one packed row), its heads and their values dense
+/// within a token: such an operand needs no copy.
+static bool isTokenStridedScanOperand(SsmScanOp scan, OpOperand &input,
+                                      MemRefType type) {
+  if (input.get() != scan.getX() && input.get() != scan.getB() &&
+      input.get() != scan.getC())
+    return false;
+  SmallVector<int64_t> strides;
+  int64_t offset = 0;
+  if (type.getRank() != 4 || type.isDynamicDim(3) ||
+      failed(type.getStridesAndOffset(strides, offset)))
+    return false;
+  return strides[3] == 1 && strides[2] == type.getDimSize(3);
 }
 
 /// Builds a memref type with the same shape, element type, and memory space
@@ -132,66 +142,14 @@ static SmallVector<Value> collectDynamicSizes(OpBuilder &builder, Location loc,
   return sizes;
 }
 
-/// False when the static layout already proves that some dimension of extent
-/// other than 1 is not packed. A dynamic extent may be 1 at runtime, so it
-/// neither constrains its own stride nor lets the expected outer stride be
-/// known.
-static bool mayBeDenseAtRuntime(MemRefType type) {
-  SmallVector<int64_t> strides;
-  int64_t offset;
-  if (failed(type.getStridesAndOffset(strides, offset)))
-    return false;
-  std::optional<int64_t> expected = 1;
-  for (int64_t i = type.getRank() - 1; i >= 0; --i) {
-    int64_t size = type.getDimSize(i);
-    if (size == 1)
-      continue;
-    if (ShapedType::isDynamic(size)) {
-      expected.reset();
-      continue;
-    }
-    if (expected && !ShapedType::isDynamic(strides[i]) &&
-        strides[i] != *expected)
-      return false;
-    if (expected)
-      *expected *= size;
-  }
-  return true;
-}
-
-/// Reading the source in place is only sound when the consumer does not write
-/// it; an op without declared effects is assumed to.
-static bool consumerOnlyReads(Operation *consumer, Value value) {
-  auto effects = dyn_cast<MemoryEffectOpInterface>(consumer);
-  if (!effects)
-    return false;
-  SmallVector<MemoryEffects::EffectInstance> instances;
-  effects.getEffectsOnValue(value, instances);
-  return llvm::none_of(instances, [](const MemoryEffects::EffectInstance &e) {
-    return !isa<MemoryEffects::Read>(e.getEffect());
-  });
-}
-
 /// Materializes an identity-layout copy of \p input immediately before
 /// \p consumer and rewrites the operand to use it. Returns the temporary so the
 /// caller can place a paired deallocation.
 ///
-/// Resulting IR when the layout is statically never dense:
+/// Resulting IR (alloc + copy only):
 ///   %tmp = memref.alloc(%dyn0, %dyn1, ...) : memref<...identity...>
 ///   memref.copy %source, %tmp
 ///   <consumer rewritten to read %tmp>
-///
-/// A floating-point view that may be dense at runtime (a slice whose strided
-/// outer extents are 1) is copied only when it is not, so the consumer reads
-/// the source in place on the dense path:
-///   %tmp = memref.alloc(...)
-///   %dense = hip.is_contiguous %source
-///   scf.if (!%dense) { memref.copy %source, %tmp }
-///   %alias = hip.contiguous_alias %source
-///   %in = arith.select %dense, %alias, %tmp
-///   <consumer rewritten to read %in>
-/// Both arms stay live through the consumer for pool planning: the alias is
-/// view-like and arith.select carries a view-flow model.
 static Value materializeIdentityLayoutCopy(OpOperand &input,
                                            Operation *consumer) {
   Value source = input.get();
@@ -205,26 +163,9 @@ static Value materializeIdentityLayoutCopy(OpOperand &input,
       collectDynamicSizes(builder, loc, source, sourceType);
 
   auto allocOp = memref::AllocOp::create(builder, loc, identityType, dynSizes);
-  Value promoted = allocOp.getResult();
-  if (isa<FloatType>(sourceType.getElementType()) &&
-      mayBeDenseAtRuntime(sourceType) && consumerOnlyReads(consumer, source)) {
-    Value dense =
-        IsContiguousOp::create(builder, loc, source, kInPlaceAlignmentBytes);
-    Value strided = arith::XOrIOp::create(
-        builder, loc, dense, arith::ConstantIntOp::create(builder, loc, 1, 1));
-    auto ifOp = scf::IfOp::create(builder, loc, strided);
-    OpBuilder::InsertionGuard guard(builder);
-    builder.setInsertionPointToStart(ifOp.thenBlock());
-    memref::CopyOp::create(builder, loc, source, promoted);
-    builder.setInsertionPoint(consumer);
-    Value alias = ContiguousAliasOp::create(builder, loc, identityType, source);
-    promoted = arith::SelectOp::create(builder, loc, dense, alias, promoted);
-    ++NumOperandsInPlace;
-  } else {
-    memref::CopyOp::create(builder, loc, source, promoted);
-  }
+  memref::CopyOp::create(builder, loc, source, allocOp.getResult());
 
-  input.set(promoted);
+  input.set(allocOp.getResult());
 
   ++NumOperandsPromoted;
   LLVM_DEBUG(llvm::dbgs() << "  promoted " << sourceType << " -> "
@@ -350,8 +291,7 @@ struct PromoteStridedHipOperandsPass
           PromoteStridedHipOperandsPass> {
 
   void getDependentDialects(DialectRegistry &registry) const override {
-    registry.insert<arith::ArithDialect, HipDialect, memref::MemRefDialect,
-                    scf::SCFDialect>();
+    registry.insert<memref::MemRefDialect>();
   }
 
   void runOnOperation() override;
@@ -373,6 +313,7 @@ void PromoteStridedHipOperandsPass::runOnOperation() {
     if (isa<ReverseOp>(consumer))
       continue;
     auto concat = dyn_cast<ConcatOp>(consumer);
+    auto scan = dyn_cast<SsmScanOp>(consumer);
     if (concat && splitStridedConcat(concat))
       continue;
     SmallVector<Value> temporaries;
@@ -381,6 +322,8 @@ void PromoteStridedHipOperandsPass::runOnOperation() {
       if (!type || !isNonIdentityMemRef(type))
         continue;
       if (concat && isContiguousView(type))
+        continue;
+      if (scan && isTokenStridedScanOperand(scan, *input, type))
         continue;
       if (isGatedDeltaNetGateView(consumer, *input))
         continue;
