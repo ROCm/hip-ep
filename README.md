@@ -200,7 +200,6 @@ Community HIP-EP testing was performed on a legacy 2012 Intel Ivy Bridge host pa
 | RAM | 32 GB DDR3-1333 (4 × 8 GB) |
 | Memory modules | G.Skill F3-19200C10-8GBZHD |
 | GPU | AMD Radeon AI PRO R9700 (gfx1201), 32 GB VRAM |
-| GPU connection | OCuLink / Minisforum DEG1 |
 | OS | Windows 10 Pro, build 19045 |
 | ROCm SDK | 10.0 |
 | HIP-EP | 0.5.7 development build, upstream commit `5faf063d6` with local packaging fixes |
