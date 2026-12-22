@@ -5,8 +5,33 @@
 
 message(STATUS "Building Compiler Library")
 
+# Canonical forms of the artifact ABI fingerprint, and the comparison of two
+# fingerprints. A library of its own, on
+# LLVM alone, because tools/hip-abi-fingerprint runs it on runtime.bc at build
+# time to generate part of runtime-bc-embed, which LibHipCompiler links: it
+# must not depend on runtime-bc-embed or on anything that does.
+add_library(HipAbiFingerprintCore STATIC
+  AbiFingerprintCore.cpp
+  ArtifactAbiMismatch.cpp
+)
+llvm_map_components_to_libnames(_abi_fingerprint_llvm_libs
+  Support
+  Core
+  BitReader
+)
+target_link_libraries(HipAbiFingerprintCore PUBLIC ${_abi_fingerprint_llvm_libs})
+target_include_directories(HipAbiFingerprintCore PUBLIC
+  ${CMAKE_SOURCE_DIR}/include
+  ${LLVM_INCLUDE_DIRS}
+)
+set_target_properties(HipAbiFingerprintCore PROPERTIES
+  POSITION_INDEPENDENT_CODE ON
+  FOLDER "mlir/Compiler"
+)
+
 # Create compiler library
 add_library(LibHipCompiler STATIC
+  ArtifactAbiFingerprint.cpp
   CompilerDriver.cpp
   PluginRegistry.cpp
   # Static compiler-plugin dispatch. Includes the CMake-generated
@@ -14,6 +39,14 @@ add_library(LibHipCompiler STATIC
   # cmake/HipEpPlugins.cmake); empty => dispatch is a no-op.
   StaticPlugins.cpp
 )
+# The fingerprint's host part reads the EP-side boundary structs, which live in
+# the custom op's self-contained header. Scoped to that one file so no other
+# source here sees the custom op's private headers.
+set_source_files_properties(ArtifactAbiFingerprint.cpp PROPERTIES
+  INCLUDE_DIRECTORIES
+    "${CMAKE_SOURCE_DIR}/backend-mlir-compiler/custom-op-mlir/src")
+# runtime_abi_fingerprint comes from runtime-bc-embed, which HipTargetLLVM links.
+target_link_libraries(LibHipCompiler PRIVATE HipAbiFingerprintCore)
 # Libraries the model runtime's backend components call (lib/CMakeLists.txt).
 list(JOIN HIP_EP_RUNTIME_LIBRARIES "," _hip_ep_runtime_libraries)
 target_compile_definitions(LibHipCompiler PRIVATE

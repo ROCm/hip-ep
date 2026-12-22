@@ -23,6 +23,12 @@ message Metadata {
   // Presence distinguishes an explicitly protected plan (false) from legacy
   // artifacts compiled before the pool ownership check existed.
   optional bool pool_domain_resolution_disabled = 6;
+  // Runtime ABI the artifact was compiled against
+  // (see hip::compiler::artifactAbiFingerprint). The cache identity does not
+  // cover the EP build, and an LLVM IR artifact is linked against the EP's
+  // runtime by symbol name alone, so the EP refuses to load an artifact whose
+  // value differs from its own, or that has none.
+  string abi_fingerprint = 7;
 }
 
 message Input {

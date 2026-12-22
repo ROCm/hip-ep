@@ -31,7 +31,9 @@ target_link_libraries(${LIB_NAME} PRIVATE
     glog::glog
     mlir_compilation_proto  # Shared protobuf library
     cpptrace::cpptrace
-    LibHipCompiler  # rocMlirArtifactTarget, recorded in the artifact metadata
+    # rocMlirArtifactTarget and artifactAbiFingerprint, recorded in the
+    # artifact metadata
+    LibHipCompiler
 )
 
 # Include directories

@@ -18,6 +18,7 @@
 #include "../../../lib/Runtime/hipdnn_ep_errors.h"
 #include "HipDevice.h"
 #include "InferenceState.h"
+#include "hip/Compiler/ArtifactAbiFingerprint.h"
 #include "hip/Compiler/RocMlir/RocMlirArtifactTarget.h"
 #include "hip/env.h" // shared cross-platform env reader (single Win32 call)
 #include "hip/init_config_abi.h"
@@ -328,6 +329,23 @@ void check_rocmlir_arch(const morphizen::PassContext &context,
                 "ROCK_ARCH / active GPU, or a default of one of these that "
                 "changed with the EP version). Delete the model cache or "
                 "EPContext model and recompile.";
+}
+
+// Nor does that identity cover the EP build. An LLVM IR artifact is linked
+// against this EP's runtime.bc (and plugin runtime bitcode) by symbol name
+// alone, so one compiled against another runtime interface would bind to
+// functions whose signatures changed. Refuse it before it is read or loaded.
+void check_abi_fingerprint(const std::string &recorded) {
+  const std::string current = hip::compiler::artifactAbiFingerprint();
+  const auto mismatch = hip::compiler::describeAbiMismatch(recorded, current);
+  if (!mismatch)
+    return;
+  LOG(FATAL) << "Cached MLIR artifact was compiled against a different "
+                "runtime ABI: "
+             << *mismatch << " (artifact '" << recorded << "', this EP '"
+             << current
+             << "'). Delete the model cache or EPContext model and "
+                "recompile.";
 }
 } // anonymous namespace
 
@@ -706,6 +724,7 @@ MlirCustomOp::MlirCustomOp(
         "Cached MLIR artifact has a missing or mismatched "
         "resolve_pool_domain_conflicts setting. Recompile the model cache "
         "or EPContext with matching options.");
+  check_abi_fingerprint(metadata_.abi_fingerprint());
   // Precompute index mappings (compiler order -> ORT kernel context order)
   input_index_map_ = build_input_index_map(*meta_def);
   output_index_map_ = build_output_index_map(metadata_.outputs(), *meta_def);
