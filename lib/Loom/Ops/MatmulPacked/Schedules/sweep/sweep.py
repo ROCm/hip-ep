@@ -150,7 +150,7 @@ def main():
         description=_doc("sources"),
         formatter_class=argparse.RawDescriptionHelpFormatter,
     )
-    p.add_argument("tag", help="source tag, for example t48")
+    p.add_argument("tag", help="source tag, for example the month measured: 2027-01")
     p.add_argument(
         "--out",
         type=Path,

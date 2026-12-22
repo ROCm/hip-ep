@@ -56,11 +56,10 @@
   }
  },
  "commit": "36b99eb6",
- "dispatcher_override": "forced-layout records whose launch is the dispatcher's choice (gfx1151 rules or the layout's variant) are timed as launched (seq 222 condition 1)",
- "kit_set": "-rt",
+ "dispatcher_override": "forced-layout records whose launch is the dispatcher's choice (gfx1151 rules or the layout's variant) are timed as launched",
  "machines": {
-  "board A": "Q4_K, IQ2_XXS, Q1_0 and IQ1_S (kit set -rt), and the built-in repeats for the noise thresholds",
-  "board B": "Q6_K (kit set -r6): a second Strix Halo board with the same commit, spec, protocol and 25-sample criteria. Each encoding is compared only with its own built-in record on its board; a smoke comparison of the two boards measured 1.005"
+  "board A": "Q4_K, IQ2_XXS, Q1_0 and IQ1_S, and the built-in repeats for the noise thresholds",
+  "board B": "Q6_K: a second Strix Halo board with the same commit, spec, protocol and 25-sample criteria. Each encoding is compared only with its own built-in record on its board; a smoke comparison of the two boards measured 1.005"
  },
  "noise": {
   "epsilon_below_16": 0.03728370305703499,
@@ -86,7 +85,6 @@
  "predictions": "1063849ac3d515e262f0bc28c23a298303bdd86009f4276ad2a8943e34823924",
  "predictions_raw": "8cae23d9bbbb7a7731e4de35c647b900a8f199948bfa42f6c55151dabd063809",
  "q6_K": {
-  "kit_set": "-r6",
   "points": "6782b2b268954cb4c9c85298fb64424ca8bfd516795c567084f722349991fad2",
   "predictions": "b32d45661065f7b1795e4c479e0a2bbe954742f9bba146d285fce07738478349",
   "predictions_summary": {
