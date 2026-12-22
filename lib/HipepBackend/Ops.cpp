@@ -18,6 +18,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <map>
 #include <optional>
 #include <set>
 #include <sstream>
@@ -217,6 +218,24 @@ bool supports(const hipep_backend_split_desc &desc,
        (tensorAt(desc, static_cast<size_t>(node.src[0])).ne[1] != 1 &&
         tensorAt(desc, static_cast<size_t>(node.src[0])).ne[1] != node.ne[1])))
     return false;
+  // Sources ggml 1.3 adds, which no lowering reads: a product's scales
+  // (ggml_mul_mat_ext, ggml_mul_mat_id_ext), an attention's bias
+  // (ggml_flash_attn_ext_set_bias) and a gated delta rule's replay of pending
+  // tokens (ggml_gated_delta_net_ext).
+  static const std::map<std::string, int> kFirstUnreadSource = {
+      {"MUL_MAT", 2},
+      {"MUL_MAT_ID", 3},
+      {"FLASH_ATTN_EXT", 6},
+      {"GATED_DELTA_NET", 6},
+  };
+  if (auto it = kFirstUnreadSource.find(op); it != kFirstUnreadSource.end()) {
+    for (int i = it->second; i < 10; ++i) {
+      if (node.src[i] >= 0) {
+        logRefusal(node, "a source the lowering does not read");
+        return false;
+      }
+    }
+  }
   // Only GGML's zero padding: the circular one wraps around.
   if (op == "PAD" && node.op_params[8] != 0)
     return false;
