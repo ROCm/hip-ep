@@ -1795,13 +1795,17 @@ void SkipRmsNormOp::getEffects(
 // `source` and f32 scales with one entry per 32-element run of its last axis.
 // The kernels write both with the source's row stride and no bounds check,
 // and always in 32-element groups, so another block size would size a_scale
-// for fewer entries than they write.
+// for fewer entries than they write. `allowQ8_1`: the operation's lowering
+// also takes one quant_output, `source` as Q8_1 blocks.
 template <typename OpT>
-static LogicalResult verifyQuantOutputs(OpT op, Value source) {
+static LogicalResult verifyQuantOutputs(OpT op, Value source,
+                                        bool allowQ8_1 = false) {
   size_t numQuant = op.getQuantOutputs().size();
-  if (numQuant > 2)
-    return op.emitOpError("expected 0, 1 (Q8_1 blocks) or 2 quant_outputs "
-                          "(a_quant, a_scale), got ")
+  if (numQuant > 2 || (numQuant == 1 && !allowQ8_1))
+    return op.emitOpError(allowQ8_1 ? "expected 0, 1 (Q8_1 blocks) or 2 "
+                                      "quant_outputs (a_quant, a_scale), got "
+                                    : "expected 0 or 2 quant_outputs (a_quant, "
+                                      "a_scale), got ")
            << numQuant;
   if (numQuant == 0)
     return success();
@@ -2331,7 +2335,7 @@ void HyperConnectionPreMixOp::getEffects(
 }
 
 LogicalResult HyperConnectionPreMixOp::verify() {
-  if (failed(verifyQuantOutputs(*this, getOutput())))
+  if (failed(verifyQuantOutputs(*this, getOutput(), /*allowQ8_1=*/true)))
     return failure();
   SmallVector<Value> dataOperands{getStreams(), getPreMix(), getOutput()};
   llvm::append_range(dataOperands, getQuantOutputs());
@@ -2574,7 +2578,7 @@ LogicalResult HyperConnectionPostMixNormOp::verify() {
     dataOperands.push_back(getStreamMix());
   dataOperands.push_back(getOutputs()[0]);
   dataOperands.push_back(getOutputs()[1]);
-  if (failed(verifyQuantOutputs(*this, getOutputs()[1])))
+  if (failed(verifyQuantOutputs(*this, getOutputs()[1], /*allowQ8_1=*/true)))
     return failure();
   llvm::append_range(dataOperands, getQuantOutputs());
   if (failed(verifyDpsComputeOp(*this, dataOperands,
