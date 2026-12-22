@@ -236,12 +236,17 @@ Expected<fs::path> verifiedCompilerPackage() {
   return root;
 }
 
-Expected<CompiledProjection>
-compilePackedProjection(const fs::path &package, const ProjectionSpec &spec) {
-  if (spec.k <= 0 || spec.n <= 0 || !llvm::isUInt<31>(spec.k) ||
-      !llvm::isUInt<31>(spec.n))
+Error checkPackedDimensions(int64_t n, int64_t k) {
+  if (k <= 0 || n <= 0 || !llvm::isUInt<31>(k) || !llvm::isUInt<31>(n))
     return createStringError(
         "Loom packed K and N must fit a positive 32-bit index");
+  return Error::success();
+}
+
+Expected<CompiledProjection>
+compilePackedProjection(const fs::path &package, const ProjectionSpec &spec) {
+  if (auto err = checkPackedDimensions(spec.n, spec.k))
+    return std::move(err);
   if (spec.blockElements <= 0 || spec.blockBytes <= 0 ||
       spec.k % spec.blockElements != 0 ||
       spec.packedBytes !=

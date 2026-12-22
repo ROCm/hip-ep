@@ -10,7 +10,8 @@ description: Work on hip-ep's Loom compiler backend for packed (GGUF block-quant
 # Loom backend (packed matmul)
 
 Loom is an optional compiler backend (`HIP_EP_ENABLE_LOOM=ON`, default `OFF`;
-Linux and the real runtime only). The `loom-compile-packed-matmul` pass
+Linux and the real runtime only). The `loom-compile` pass hands each
+operation to the operator provider that owns it; packed matmul's provider
 compiles each `hip.matmul_packed` with Loom recipes into a code-object image
 plus a host grid function, and `wrap_packed_matmul` launches the one dispatch
 the grid function selects for each M. Read `docs/design/loom-backend.md`

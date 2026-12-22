@@ -3,16 +3,19 @@
  * Licensed under the MIT License.
  */
 
-// Entry points of the Loom backend: which encodings it compiles, and the pass
-// that compiles each hip.matmul_packed into a packed-matmul image and host
-// grid function before the HIP-to-LLVM lowering.
+// Packed matmul as a Loom operator (docs/design/loom-backend.md, "Operator
+// providers"): the provider that compiles each hip.matmul_packed into a
+// packed-matmul image and host grid function, and the encodings it accepts,
+// which the frontends ask before they emit the operation.
 
 #include "hip/Loom/Loom.h"
 
 #include "DeviceTarget.h"
 #include "HostLaunchLowering.h"
+#include "OperatorProvider.h"
 #include "PackedCompiler.h"
-#include "PackedToolchain.h"
+#include "PackedMatmulLowering.h"
+#include "Providers.h"
 #include "hip/Dialect/Hip/IR/HipDialect.h"
 #include "mlir/Dialect/Func/IR/FuncOps.h"
 #include "mlir/Dialect/LLVMIR/LLVMDialect.h"
@@ -24,12 +27,6 @@
 #include <map>
 #include <optional>
 #include <tuple>
-
-namespace mlir::hip::loom {
-#define GEN_PASS_DECL_LOOMCOMPILEPACKEDMATMUL
-#define GEN_PASS_DEF_LOOMCOMPILEPACKEDMATMUL
-#include "LoomPasses.h.inc"
-} // namespace mlir::hip::loom
 
 namespace mlir::hip::loom {
 namespace {
@@ -114,99 +111,95 @@ FailureOr<CompiledSymbols> compileProjection(PackedMatmulOp op, ModuleOp module,
   return symbols;
 }
 
-struct CompilePackedMatmulPass
-    : impl::LoomCompilePackedMatmulBase<CompilePackedMatmulPass> {
-  using LoomCompilePackedMatmulBase::LoomCompilePackedMatmulBase;
+/// Packed matmul as a Loom operator: it owns hip.matmul_packed, compiles one
+/// product per (encoding, N, K, storage bits) and lowers the operations to
+/// wrap_packed_matmul.
+class PackedMatmulProvider final : public OperatorProvider {
+public:
+  StringRef getName() const override { return "packed matmul"; }
 
-  FailureOr<DeviceTarget> target(ModuleOp module) {
-    if (!processor.empty()) {
-      if (computeUnits <= 0)
-        return module.emitError("loom-compile-packed-matmul: processor ")
-               << processor << " needs a positive compute-units";
-      return DeviceTarget{processor, computeUnits};
-    }
-    auto device = queryCurrentDevice();
-    if (!device)
-      return module.emitError("loom-compile-packed-matmul: ")
-             << llvm::toString(device.takeError());
-    return *device;
+  ArrayRef<StringRef> getOperationNames() const override {
+    static const StringRef names[] = {PackedMatmulOp::getOperationName()};
+    return names;
   }
 
-  void runOnOperation() override {
-    ModuleOp module = getOperation();
-    SmallVector<PackedMatmulOp> ops;
-    module.walk([&](PackedMatmulOp op) { ops.push_back(op); });
-    if (ops.empty())
-      return;
+  llvm::Error checkTarget(const DeviceTarget &target) const override {
+    return checkPackedProcessor(target.processor);
+  }
 
-    auto device = target(module);
-    if (failed(device))
-      return signalPassFailure();
-    if (auto err = checkPackedProcessor(device->processor)) {
-      module.emitError("loom-compile-packed-matmul: ")
-          << llvm::toString(std::move(err));
-      return signalPassFailure();
-    }
+  Probe probe(Operation *operation,
+              const CompileSession &session) const override {
+    auto op = cast<PackedMatmulOp>(operation);
+    auto input = dyn_cast<MemRefType>(op.getInput().getType());
+    auto output = dyn_cast<MemRefType>(op.getOutput().getType());
+    auto weights = dyn_cast<MemRefType>(op.getPacked().getType());
+    if (!input || !output || !weights || !hasDenseRows(input) ||
+        !hasDenseRows(output) || !hasDenseRows(weights))
+      return reject("Loom requires bufferized operands with dense rows");
+    // The runtime keeps one launch state per operation, so the operation
+    // must run in a public top-level function nothing else calls.
+    ModuleOp module = session.getModule();
+    auto entry = dyn_cast<func::FuncOp>(op->getParentOp());
+    if (!entry || entry->getParentOp() != module.getOperation() ||
+        entry.isPrivate() || !SymbolTable::symbolKnownUseEmpty(entry, module))
+      return reject("Loom compiles only operations in an entry function");
+    if (op.getArithmetic() != kArithmetic ||
+        input.getElementType() != output.getElementType())
+      return reject(("Loom requires arithmetic " +
+                     stringifyArithmetic(kArithmetic) +
+                     " and matching activation and output storage")
+                        .str());
+    if (!decoderFormat(op.getEncoding()))
+      return reject(
+          ("no Loom recipe decodes encoding " + op.getEncoding()).str());
+    if (llvm::Error error = checkPackedDimensions(op.getN(), op.getK()))
+      return reject(llvm::toString(std::move(error)));
+    return {};
+  }
 
+  LogicalResult compile(ArrayRef<Operation *> ops,
+                        CompileSession &session) const override {
     // One product per (encoding, N, K, storage bits).
     using Key = std::tuple<std::string, int64_t, int64_t, unsigned>;
     std::map<Key, CompiledSymbols> products;
     std::optional<fs::path> package;
-    for (PackedMatmulOp op : ops) {
-      auto input = dyn_cast<MemRefType>(op.getInput().getType());
-      auto output = dyn_cast<MemRefType>(op.getOutput().getType());
-      auto weights = dyn_cast<MemRefType>(op.getPacked().getType());
-      if (!input || !output || !weights || !hasDenseRows(input) ||
-          !hasDenseRows(output) || !hasDenseRows(weights)) {
-        op.emitOpError("Loom requires bufferized operands with dense rows");
-        return signalPassFailure();
-      }
-      // The runtime keeps one launch state per operation, so the operation
-      // must run in a public top-level function nothing else calls.
-      auto entry = dyn_cast<func::FuncOp>(op->getParentOp());
-      if (!entry || entry->getParentOp() != module.getOperation() ||
-          entry.isPrivate() ||
-          !SymbolTable::symbolKnownUseEmpty(entry, module)) {
-        op.emitOpError("Loom compiles only operations in an entry function");
-        return signalPassFailure();
-      }
-      if (op.getArithmetic() != kArithmetic ||
-          input.getElementType() != output.getElementType()) {
-        op.emitOpError("Loom requires arithmetic ")
-            << stringifyArithmetic(kArithmetic)
-            << " and matching activation and output storage";
-        return signalPassFailure();
-      }
-      std::optional<int64_t> format = decoderFormat(op.getEncoding());
-      if (!format) {
-        op.emitOpError("no Loom recipe decodes encoding ") << op.getEncoding();
-        return signalPassFailure();
-      }
-
-      unsigned bits = input.getElementTypeBitWidth();
+    for (Operation *operation : ops) {
+      auto op = cast<PackedMatmulOp>(operation);
+      unsigned bits =
+          cast<MemRefType>(op.getInput().getType()).getElementTypeBitWidth();
       Key key{op.getEncoding().str(), op.getN(), op.getK(), bits};
       auto it = products.find(key);
       if (it == products.end()) {
         if (!package) {
           auto installed = verifiedCompilerPackage();
-          if (!installed) {
-            op.emitOpError() << llvm::toString(installed.takeError());
-            return signalPassFailure();
-          }
+          if (!installed)
+            return op.emitOpError() << llvm::toString(installed.takeError());
           package = std::move(*installed);
         }
-        auto symbols = compileProjection(op, module, *device, *format,
-                                         bits == 16 ? "f16" : "f32",
-                                         products.size(), *package);
+        auto symbols = compileProjection(
+            op, session.getModule(), session.getTarget(),
+            *decoderFormat(op.getEncoding()), bits == 16 ? "f16" : "f32",
+            products.size(), *package);
         if (failed(symbols))
-          return signalPassFailure();
+          return failure();
         it = products.emplace(key, std::move(*symbols)).first;
       }
       op->setAttr("hip.packed.image",
-                  FlatSymbolRefAttr::get(&getContext(), it->second.image));
+                  FlatSymbolRefAttr::get(op.getContext(), it->second.image));
       op->setAttr("hip.packed.grid",
-                  FlatSymbolRefAttr::get(&getContext(), it->second.grid));
+                  FlatSymbolRefAttr::get(op.getContext(), it->second.grid));
     }
+    return success();
+  }
+
+  void populateLoweringPatterns(const LLVMTypeConverter &converter,
+                                RewritePatternSet &patterns) const override {
+    populatePackedMatmulLoweringPatterns(converter, patterns);
+  }
+
+private:
+  static Probe reject(std::string reason) {
+    return {Disposition::Rejected, std::move(reason)};
   }
 };
 
@@ -232,10 +225,8 @@ std::vector<std::string> getAcceptedEncodings() {
   };
 }
 
-std::unique_ptr<Pass> createCompilePackedMatmulPass() {
-  return std::make_unique<CompilePackedMatmulPass>();
+void registerPackedMatmulProvider(OperatorRegistry &registry) {
+  registry.add(std::make_unique<PackedMatmulProvider>());
 }
-
-std::string getPackageIdentity() { return HIP_LOOM_PACKAGE_ID; }
 
 } // namespace mlir::hip::loom
