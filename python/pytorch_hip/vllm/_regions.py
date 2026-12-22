@@ -15,6 +15,7 @@ step is every decode.
 
 import hashlib
 import logging
+import operator
 import os
 import re
 from dataclasses import dataclass
@@ -275,6 +276,80 @@ def _read_weights_directly(graph):
     graph.recompile()
 
 
+def _unify_token_counts(graph, example_inputs):
+    """Give every dynamic size of a subgraph the first one's shape symbol.
+
+    vLLM marks the token dimension of ``input_ids`` and ``positions`` dynamic
+    separately, so the first subgraph has two symbols for one token count.
+    Returns the example inputs with one symbol, and the ``(position, axis)`` of
+    every size that was merged; the caller checks that they agree at run time.
+    """
+    sizes = [
+        (position, axis, size)
+        for position, value in enumerate(example_inputs)
+        if isinstance(value, torch.Tensor)
+        for axis, size in enumerate(value.shape)
+        if _backend.is_symbolic(size)
+    ]
+    if len({_plain_symbol(size) for *_, size in sizes}) < 2:
+        return example_inputs, ()
+    token_count = sizes[0][2]
+    placeholders = [node for node in graph.graph.nodes if node.op == "placeholder"]
+    unified = []
+    for node, value in zip(placeholders, example_inputs, strict=True):
+        if isinstance(value, torch.SymInt) and _backend.is_symbolic(value):
+            value = token_count
+        elif isinstance(value, torch.Tensor) and any(
+            _backend.is_symbolic(size) for size in value.shape
+        ):
+            shape = [
+                token_count if _backend.is_symbolic(size) else size
+                for size in value.shape
+            ]
+            with value.fake_mode:
+                value = torch.empty(shape, dtype=value.dtype, device=value.device)
+        else:
+            unified.append(value)
+            continue
+        # compile_region reads the symbols from here.
+        node.meta["example_value"] = value
+        unified.append(value)
+    # With one token count, ``positions[:tokens]`` is all of ``positions``.
+    counts = {
+        node
+        for node, value in zip(placeholders, unified, strict=True)
+        if isinstance(value, torch.SymInt)
+    }
+    merged = {placeholders[position] for position, axis, _ in sizes if axis == 0}
+    for node in list(graph.graph.nodes):
+        if (
+            node.target is operator.getitem
+            and node.args[0] in merged
+            and isinstance(node.args[1], slice)
+            and node.args[1].start in (None, 0)
+            and node.args[1].stop in counts
+            and node.args[1].step in (None, 1)
+        ):
+            node.replace_all_uses_with(node.args[0])
+            graph.graph.erase_node(node)
+    graph.recompile()
+    return unified, tuple((position, axis) for position, axis, _ in sizes)
+
+
+def _check_token_counts(compiled, merged):
+    """``compiled``, refusing a call whose ``merged`` sizes are not all equal."""
+
+    def run(*args):
+        counts = {args[position].shape[axis] for position, axis in merged}
+        if len(counts) != 1:
+            raise HipepError(
+                f"The subgraph takes one token count, but got {sorted(counts)}"
+            )
+        return compiled(*args)
+
+    return run
+
+
 def compile_subgraph(graph, example_inputs, compile_range, executables=None):
     """Compile one vLLM subgraph for ``compile_range`` token counts.
 
@@ -285,11 +360,15 @@ def compile_subgraph(graph, example_inputs, compile_range, executables=None):
     if executables is None:
         executables = ExecutableCache()
     _read_weights_directly(graph)
+    example_inputs, merged = _unify_token_counts(graph, example_inputs)
     # vLLM compiles inside its own fake tensor mode and Dynamo trace. Export
     # would create constants without contents in the first, and take guards on
     # the outer graph's inputs from the second.
     with unset_fake_temporarily(), torch._guards.tracing(None):
-        return _compile_range(graph, example_inputs, compile_range, executables)
+        compiled = _compile_range(graph, example_inputs, compile_range, executables)
+    if merged:
+        compiled = _check_token_counts(compiled, merged)
+    return compiled
 
 
 def _compile_range(graph, example_inputs, compile_range, executables):

@@ -405,6 +405,60 @@ def test_compilation_is_isolated_from_vllms_tracing(subgraph, monkeypatch):
     assert seen == [(torch.Tensor, None)] * 2
 
 
+class _Embed(torch.nn.Module):
+    """Takes ids and positions, whose lengths are one token count."""
+
+    def __init__(self):
+        super().__init__()
+        self.table = torch.nn.Parameter(torch.randn(32, 16))
+
+    def forward(self, ids, positions):
+        embedding = torch.nn.functional.embedding
+        return embedding(ids, self.table) + embedding(
+            positions[: ids.shape[0]], self.table
+        )
+
+
+def test_ids_and_positions_share_one_token_count(compiler):
+    # Other lengths in the capture keep Dynamo from giving both one symbol.
+    graph, fakes = _capture_inputs(_Embed(), torch.arange(5), torch.arange(7))
+    symbols = {str(f.shape[0]) for f in fakes if isinstance(f, torch.Tensor)} - {"32"}
+    assert len(symbols) == 2
+    run = _regions.compile_subgraph(graph, fakes, _Range(2, 16))
+
+    lengths = [
+        a.shape[0]
+        for a in compiler.calls[0][1]
+        if isinstance(a, torch.Tensor) and a.dim() == 1
+    ]
+    assert len(lengths) == 2 and lengths[0] == lengths[1]
+    # positions[:tokens] is all of positions, and hip-ep cannot lower that slice.
+    assert not any(
+        isinstance(argument, slice)
+        for node in compiler.calls[0][0].graph.nodes
+        for argument in node.args
+    )
+
+    table = torch.randn(32, 16)
+
+    def arguments(ids, positions):
+        vectors = iter((ids, positions))
+        return [
+            ids.shape[0]
+            if isinstance(f, torch.SymInt)
+            else table
+            if f.dim() == 2
+            else next(vectors)
+            for f in fakes
+        ]
+
+    ids, positions = torch.tensor([3, 1, 4]), torch.tensor([0, 1, 2])
+    result = run(*arguments(ids, positions))[0]
+    torch.testing.assert_close(result, table[ids] + table[positions])
+    with pytest.raises(HipepError, match=r"one token count, but got \[3, 4\]"):
+        run(*arguments(ids, torch.arange(4)))
+
+
 def test_the_static_wrapper_exports_to_static_torch_mlir(subgraph):
     pytest.importorskip("torch_mlir")
     graph, fakes = subgraph
