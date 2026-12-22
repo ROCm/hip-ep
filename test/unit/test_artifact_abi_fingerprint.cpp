@@ -220,14 +220,22 @@ void testSchemaDigest() {
         "line comments and whitespace do not change the schema digest");
   check(hashSchemaText("/* block */ table T { a: int32; }") == base,
         "block comments do not change the schema digest");
+  check(hashSchemaText("table T{a:int32;}") == base,
+        "whitespace next to punctuation does not change the schema digest");
+  check(hashSchemaText("table U { a: int32; }") != base &&
+            hashSchemaText("tableT { a: int32; }") != base,
+        "whitespace between words still separates them");
+  check(hashSchemaText("table T { shape:[int64]; }") ==
+            hashSchemaText("table T { shape: [ int64 ] ; }"),
+        "spacing inside a vector type does not change the schema digest");
   check(hashSchemaText("table T { a: int64; }") != base,
         "a changed field type changes the schema digest");
   check(hashSchemaText("table T { a: int32; b: int32; }") != base,
         "an added field changes the schema digest");
-  check(
-      hip::compiler::normalizeSchemaText("attribute \"x // not a comment\";") ==
-          "attribute \"x // not a comment\";",
-      "string literals are kept verbatim");
+  check(hip::compiler::normalizeSchemaText(
+            "attribute \"x  // not a comment\";") ==
+            "attribute\"x  // not a comment\";",
+        "string literals are kept verbatim");
 }
 
 void testMismatch() {

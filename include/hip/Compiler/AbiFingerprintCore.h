@@ -41,8 +41,8 @@ std::string hashModuleInterface(const llvm::Module &module);
 std::optional<std::string> hashBitcodeInterface(llvm::MemoryBufferRef buffer,
                                                 std::string &error);
 
-/// \p text with `//` and `/* */` comments removed, whitespace runs collapsed to
-/// one space, and the ends trimmed. String literals are kept verbatim.
+/// \p text with `//` and `/* */` comments removed and whitespace kept only as
+/// one space between two word tokens. String literals are kept verbatim.
 std::string normalizeSchemaText(llvm::StringRef text);
 
 /// abiDigest(normalizeSchemaText(text)).

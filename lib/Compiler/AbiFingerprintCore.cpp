@@ -90,8 +90,11 @@ std::optional<std::string> hashBitcodeInterface(llvm::MemoryBufferRef buffer,
 std::string normalizeSchemaText(llvm::StringRef text) {
   std::string out;
   bool pendingSpace = false;
+  auto isWord = [](char c) { return llvm::isAlnum(c) || c == '_'; };
+  // Whitespace only separates two word tokens; next to punctuation it is
+  // formatting, so `a:[int]` and `a: [ int ]` normalize the same.
   auto emit = [&](char c) {
-    if (pendingSpace && !out.empty())
+    if (pendingSpace && !out.empty() && isWord(out.back()) && isWord(c))
       out += ' ';
     pendingSpace = false;
     out += c;
