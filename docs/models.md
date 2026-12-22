@@ -97,6 +97,13 @@ These AMD ONNX models are available on Hugging Face without signing in. See the 
   </tbody>
   <tbody>
     <tr>
+      <th scope="rowgroup">Mistral</th>
+      <td><a href="https://huggingface.co/amd/Mistral-Small-4-119B-2603_gpuep_1.0_gpu_128">Mistral Small 4 119B</a></td>
+      <td>Text and images</td>
+    </tr>
+  </tbody>
+  <tbody>
+    <tr>
       <th scope="rowgroup">Nemotron</th>
       <td><a href="https://huggingface.co/amd/Nemotron-3.5-Lightning-30B-A3B-BF16_gpuep_1.0_gpu_128">Nemotron 3.5 Lightning 30B-A3B</a></td>
       <td>Text</td>
