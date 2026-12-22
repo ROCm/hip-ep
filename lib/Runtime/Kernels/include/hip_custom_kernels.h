@@ -3635,6 +3635,14 @@ HIP_KERNEL_API int hip_matmul_nbits_dp4a(
     int64_t M, int64_t N, int64_t K, int64_t block_size,
     void* a_qb_scratch, void* a_scale_scratch);
 
+/** Same as hip_matmul_nbits_dp4a with fp16 zero points [N, ceil(K/block_size)]. */
+HIP_KERNEL_API int hip_matmul_nbits_dp4a_f16zp(
+    void* stream,
+    const void* A, const void* B, const void* scales, const void* zp_fp16,
+    const void* bias, void* out,
+    int64_t M, int64_t N, int64_t K, int64_t block_size,
+    void* a_qb_scratch, void* a_scale_scratch);
+
 /**
  * Single-row (M == 1) fp16 int4 GEMV for short K, without activation
  * quantization.
@@ -3693,6 +3701,13 @@ HIP_KERNEL_API int hip_matmul_nbits_dp4a_group(
     const int64_t* N, int64_t K, int64_t block_size, int epilogue,
     int quantize_a, void* a_qb_scratch, void* a_scale_scratch);
 
+/** Same as hip_matmul_nbits_dp4a_group with fp16 zero points [N[s], ceil(K/block_size)]. */
+HIP_KERNEL_API int hip_matmul_nbits_dp4a_group_f16zp(
+    void* stream, const void* A, int nseg, const void* const* B,
+    const void* const* scales, const void* const* zp_fp16, void* const* out,
+    const int64_t* N, int64_t K, int64_t block_size, int epilogue,
+    int quantize_a, void* a_qb_scratch, void* a_scale_scratch);
+
 /**
  * hip_matmul_nbits_dp4a_group for 2..8 activation rows, the rows of a
  * speculative verify call: one quantization of the M rows into the scratch
@@ -3714,6 +3729,13 @@ HIP_KERNEL_API int hip_matmul_nbits_dp4a_group(
 HIP_KERNEL_API int hip_matmul_nbits_dp4a_group_rows(
     void* stream, const void* A, int64_t M, int nseg, const void* const* B,
     const void* const* scales, const void* const* zp_u8, void* const* out,
+    const int64_t* N, int64_t K, int64_t block_size, int epilogue,
+    int quantize_a, void* a_qb_scratch, void* a_scale_scratch);
+
+/** Same as hip_matmul_nbits_dp4a_group_rows with fp16 zero points [N[s], ceil(K/block_size)]. */
+HIP_KERNEL_API int hip_matmul_nbits_dp4a_group_rows_f16zp(
+    void* stream, const void* A, int64_t M, int nseg, const void* const* B,
+    const void* const* scales, const void* const* zp_fp16, void* const* out,
     const int64_t* N, int64_t K, int64_t block_size, int epilogue,
     int quantize_a, void* a_qb_scratch, void* a_scale_scratch);
 
