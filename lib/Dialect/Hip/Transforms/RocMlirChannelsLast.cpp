@@ -197,6 +197,10 @@ ConstantOp carrierPads(PadOp pad) {
 bool isCarrierResize(ResizeOp resize) {
   if (!resize.getRuntimeScales().empty() || resize->getNumResults() != 1)
     return false;
+  // A saved launch (prefix_count / spatial_rank) names the channels-first
+  // axes, and the lowering uses it as it is: such a resize is not retyped.
+  if (resize->hasAttr("prefix_count") || resize->hasAttr("spatial_rank"))
+    return false;
   auto in = dyn_cast<RankedTensorType>(resize.getInput().getType());
   auto out = dyn_cast<RankedTensorType>(resize->getResult(0).getType());
   if (!in || !out || in.getRank() != 4 || out.getRank() != 4 ||
