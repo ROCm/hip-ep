@@ -521,6 +521,17 @@ func.def public pure inline @hip_matmul_f32_wide_decoder(%format: index) -> (i1)
   func.return %wide : i1
 }
 
+// Decoders that declare both the wide tile and the prefill rectangle keep the
+// rectangle on its projections (hip_gfx1151_prefill_rectangle). For Q4_0, the
+// only such decoder, the 128x64 tile was 1.25x faster than the wide tile
+// (geomean of 20 points at M 512-16384 on the eight projections measured at
+// hip_matmul_f32_rectangle): 1.17-1.51x at 19, and within noise (0.99) at
+// 8192x2048 M 512.
+func.def public pure inline @hip_matmul_f32_rectangle_over_wide(%format: index, %n: index, %k: index) -> (i1) {
+  %rectangle = func.call pure @hip_gfx1151_prefill_rectangle(%format, %n, %k) : (index, index, index) -> (i1)
+  func.return %rectangle : i1
+}
+
 // The 128x64 F32 tile reuses one decoded block scale across a block's eight
 // K32 groups for the decoders that declare it (cached_block_scale).
 func.def public pure inline @hip_matmul_f32_cached_block_scale(%format: index) -> (i1) {
