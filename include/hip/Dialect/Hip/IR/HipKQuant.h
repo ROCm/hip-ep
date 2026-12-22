@@ -142,6 +142,16 @@ inline constexpr bool isTokenMajorGqaHeadDimension(int64_t headDimension) {
          headDimension == 128 || headDimension == 256 || headDimension == 512;
 }
 
+/// The key and value widths it has one for
+/// (hip_token_major_gqa_dimensions_valid): alike, or a latent attention's
+/// 320-wide keys and 256-wide values.
+inline constexpr bool isTokenMajorGqaDimensions(int64_t headDimension,
+                                                int64_t valueDimension) {
+  return valueDimension == headDimension
+             ? isTokenMajorGqaHeadDimension(headDimension)
+             : headDimension == 320 && valueDimension == 256;
+}
+
 } // namespace mlir::hip
 
 #endif // HIP_DIALECT_IR_HIPKQUANT_H

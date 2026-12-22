@@ -4,14 +4,14 @@
  "epsilon": "4.40% for M < 16, 3.77% for M >= 16 (built-in repeat at every point of the five sweeps, pooled per band; nearest-rank p95 of the run-to-run change, rounded up)",
  "excluded": "forced records whose kernel, grid, workgroup and code object equal the built-in schedule's at the same point (the default record represents that launch)",
  "ggml": "ggml-org/llama.cpp f749e1390ba0ed2aeb049432a82aaf1cc6658797 (Vulkan baseline)",
- "harness": "HIP-EP's test-loom-packed-device launcher and float64 reference with a persistent weight ring, and a llama.cpp Vulkan harness with its own weight ring; neither is in this repository, and the raw records are kept out of tree",
+ "harness": "test-loom-packed-device (time-sampled) with a float64 reference for Loom, and one GGML MUL_MAT on llama.cpp's Vulkan backend for the Vulkan baseline, each with its own ring of weight copies; this repository holds the per-point medians, not the raw records",
  "loom_pin": "hrx-system tag hip-ep-pin-4 of https://github.com/fhanuman/hrx-system (ce50953ed31295669a02364174aee93df19ffeea): ROCm/hrx-system main 4736594d plus ROCm/hrx-system#3770",
  "median_us": "25-sample median",
- "previous": "gfx1201-f32-t41.lut.json, the table shipped before this one (generated from the T41 Q4_K timings; its provenance is inside it)",
+ "previous": "gfx1201-f32-previous.lut.json, the table shipped before this one (generated from Q4_K timings alone; its provenance is inside it)",
  "protocol": "every legal FP32 layout of every decoded encoding and the built-in schedule, cold weights (a ring of more than 128 MiB of weight copies, carried across M), 200 warm-ups, 25 timed launches, rocprofv3 kernel time; every launch matched its CPU-predicted kernel, grid and workgroup on the expected card; every output checked against a float64 reference with a 64 KiB guard",
  "sweeps": {
   "iq1_s": {
-   "card": "RX 9070 XT (gfx1201, 64 CUs), ctr-navi4x-aj57-ws04, 0000:10:00.0",
+   "card": "RX 9070 XT (gfx1201, 64 CUs), card 2",
    "kernels": "681cf3e1",
    "noise_p95": "4.71% below M = 16, 3.51% from M = 16",
    "raw_data_manifest_sha256": "cc6168cee68553ac1d1193838d4e629ca5421ceff03a99f18cd84362b39f8c20",
@@ -20,7 +20,7 @@
    "worst_error": "0.183 of the float64 bound"
   },
   "iq2_xxs": {
-   "card": "RX 9070 XT (gfx1201, 64 CUs), ctr-navi4x-aj57-ws03, 0000:0f:00.0",
+   "card": "RX 9070 XT (gfx1201, 64 CUs), card 1",
    "kernels": "681cf3e1",
    "noise_p95": "4.59% below M = 16, 4.03% from M = 16",
    "raw_data_manifest_sha256": "de8f2e3548742f36e35f1c1b5c9720e15594d9fbd5ea5f83c3ad69cd535a2c6a",
@@ -29,7 +29,7 @@
    "worst_error": "0.207 of the float64 bound"
   },
   "q1_0": {
-   "card": "RX 9070 XT (gfx1201, 64 CUs), ctr-navi4x-aj57-ws06, 0000:10:00.0",
+   "card": "RX 9070 XT (gfx1201, 64 CUs), card 3",
    "kernels": "681cf3e1",
    "noise_p95": "4.93% below M = 16, 4.47% from M = 16",
    "raw_data_manifest_sha256": "2318e481b3c1c94257b03d448c679788ad0b57e3eded851624c4353a4b14c719",
@@ -38,7 +38,7 @@
    "worst_error": "0.002 of the float64 bound"
   },
   "q4_K": {
-   "card": "RX 9070 XT (gfx1201, 64 CUs), ctr-navi4x-aj57-ws03, 0000:0f:00.0",
+   "card": "RX 9070 XT (gfx1201, 64 CUs), card 1",
    "kernels": "395e28d4; every timed program equals 681cf3e1's (rebind comparison)",
    "noise_p95": "3.70% below M = 16, 3.69% from M = 16",
    "raw_data_manifest_sha256": "af1eb6995b69f4032801ec110f8348bfe27041e2a2da6e24e73d0504eafc5282",
@@ -47,7 +47,7 @@
    "worst_error": "0.118 of the float64 bound"
   },
   "q6_K": {
-   "card": "RX 9070 XT (gfx1201, 64 CUs), ctr-navi4x-aj57-ws04, 0000:10:00.0",
+   "card": "RX 9070 XT (gfx1201, 64 CUs), card 2",
    "kernels": "681cf3e1",
    "noise_p95": "3.93% below M = 16, 2.95% from M = 16",
    "raw_data_manifest_sha256": "ea29361f354fd4fde0b083c461aaa10ef4517a0fda9067832bde7e7547bc7f4c",
