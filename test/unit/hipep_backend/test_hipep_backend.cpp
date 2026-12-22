@@ -925,6 +925,30 @@ void testTypeTable() {
         "Q8_1's blocks are the kernels'");
 }
 
+/// Which of a split's inputs are the model's weights. What another split
+/// computed is a "constant" of this one too, with other values each step.
+void testModelWeights() {
+  Context c;
+  Tensor *up = Context::named(c.tensor(kF32, {32, 64}), "up.weight");
+  Tensor *down = Context::named(c.tensor(kF32, {8, 16}), "down.weight");
+  Tensor *computed = Context::named(c.tensor(kF32, {64, 8}), "node_7");
+  Tensor *x = Context::named(c.tensor(kF32, {32, 1}), "inp");
+  x->flags = hip::ggml::kFlagInput;
+  const SplitDescBuilder desc(
+      Context::forward({c.mulMat(down, c.mulMat(computed, c.mulMat(up, x)))}),
+      {"up.weight", "down.weight"});
+  hipep_backend::Graph graph(desc.desc());
+  const auto captured =
+      capture::captureSplit(graph.split, graph.tensors, nullptr);
+  const std::string module =
+      hip::ggml::emit::serializeModule(captured->graph, {});
+  size_t marked = 0;
+  for (size_t at = 0;
+       (at = module.find("ggml.model_weight", at)) != std::string::npos; ++at)
+    ++marked;
+  check(marked == 2, "only the two weights are marked as weights");
+}
+
 /// Compiles one packed projection per GGML block encoding, at M = 1 and
 /// 128, through the split capture and compiler the backend uses, into
 /// <root>/<encoding>/<m>/ for every encoding supports() admits; prints the
@@ -990,6 +1014,7 @@ int main(int argc, char **argv) {
   testCastIsItsOwnDestination();
   testPartialRowWrites();
   testDescriptionOrder();
+  testModelWeights();
   testDynamicSignature();
   testCompiledShapesFit();
   testSupportedOps();

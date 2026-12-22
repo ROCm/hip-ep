@@ -246,8 +246,11 @@ void nameValues(
   std::unordered_map<int64_t, std::string> names;
   for (const capture::Value &value : graph.values)
     names.emplace(value.id, value.name);
-  for (capture::Input &input : graph.inputs)
+  for (capture::Input &input : graph.inputs) {
     input.name = names.at(input.id);
+    input.weight = input.role == "constant" &&
+                   description.tensors[indexOfId.at(input.id)].weight;
+  }
   for (capture::Output &output : graph.outputs)
     output.name = names.at(output.id);
   for (capture::Node &node : graph.nodes)

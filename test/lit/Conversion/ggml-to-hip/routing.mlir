@@ -397,8 +397,8 @@ func.func @gate(%x: tensor<1x1x4x16xf32>, %w32: tensor<1x1x8x16xf32>,
   return %a, %b : tensor<1x1x4x8xf32>, tensor<1x1x4x8xf32>
 }
 
-// An f32 gate the split marks a constant of the model may be read as bf16 by
-// a decode step's product (narrow_weight); one that is not stays f32.
+// An f32 gate the split marks a weight of the model may be read as bf16 by a
+// decode step's product (narrow_weight); another "constant" stays f32.
 
 // GATE-CONSTANT-LABEL: func.func @gate_constant(
 // GATE-CONSTANT: hip.ggml_dense_matmul
@@ -410,8 +410,8 @@ func.func @gate(%x: tensor<1x1x4x16xf32>, %w32: tensor<1x1x8x16xf32>,
 
 //--- gate-constant.mlir
 func.func @gate_constant(%x: tensor<1x1x4x16xf32>,
-                         %w: tensor<1x1x8x16xf32> {ggml.source_kind = "constant"},
-                         %v: tensor<1x1x8x16xf32> {ggml.source_kind = "state"})
+                         %w: tensor<1x1x8x16xf32> {ggml.source_kind = "constant", ggml.model_weight},
+                         %v: tensor<1x1x8x16xf32> {ggml.source_kind = "constant"})
     -> (tensor<1x1x4x8xf32>, tensor<1x1x4x8xf32>) {
   %a = "ggml.mul_mat"(%w, %x) <{
     precision = #ggml.compute_precision<default>, hint = 0 : i64

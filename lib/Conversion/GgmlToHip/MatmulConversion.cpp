@@ -183,7 +183,7 @@ static LogicalResult packedMatmul(ggml::MulMatOp op, PatternRewriter &rewriter,
 }
 
 /// Whether `value` is, through casts of its type, an argument of its function
-/// that the split marks a constant of the model (ggml.source_kind): the same
+/// that the split marks a weight of the model (ggml.model_weight): the same
 /// values on every run.
 static bool isModelConstant(Value value) {
   while (auto cast = value.getDefiningOp<UnrealizedConversionCastOp>()) {
@@ -197,9 +197,8 @@ static bool isModelConstant(Value value) {
   auto function = dyn_cast<func::FuncOp>(argument.getOwner()->getParentOp());
   if (!function || argument.getOwner() != &function.getBody().front())
     return false;
-  auto kind = function.getArgAttrOfType<StringAttr>(argument.getArgNumber(),
-                                                    "ggml.source_kind");
-  return kind && kind.getValue() == "constant";
+  return function.getArgAttr(argument.getArgNumber(), "ggml.model_weight") !=
+         nullptr;
 }
 
 /// `op` by a dense f32, f16 or bf16 weight (a router's gate, a model kept in
