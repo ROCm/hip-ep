@@ -2709,6 +2709,12 @@ int hipdnn_ep_state_reset_error_flag(RuntimeState *state) {
     fprintf(stderr, "hipdnn_ep_state_reset_error_flag: invalid state\n");
     return -1;
   }
+  // A caller that waits for the stream itself
+  // (hipdnn_ep_state_defer_completion) gets the flag cleared in stream order at
+  // the end of every run (hipdnn_ep_state_read_and_clear_error_flag): nothing
+  // to clear, and nothing to wait for, here.
+  if (state->defer_completion)
+    return 0;
   if (state->host_error_flag) {
     // Called before this inference queues any kernel. The previous inference
     // normally ended with a completed stream sync: the generated code syncs
