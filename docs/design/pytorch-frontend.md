@@ -161,7 +161,7 @@ print(json.dumps(json.loads(lib.hipep_pytorch_capabilities_json()), indent=1))"
 
 `hipep_pytorch` is a shared library with a C ABI and no Python or LibTorch
 dependency. A C client can compile and run a graph on its own (see
-`test/pytorch/test_c_abi.cpp`). The header documents each call; the contract is:
+`test/lit/Frontend/PyTorch/test_c_abi.cpp`). The header documents each call; the contract is:
 
 | Call | Behavior |
 | --- | --- |
@@ -185,8 +185,10 @@ dependency. A C client can compile and run a graph on its own (see
    `hipdnn.*` module attributes, which the generated model ABI uses. See
    [compiler-runtime-contract.md](compiler-runtime-contract.md).
 4. Run the fixed HIP-input pipeline with `CompilerDriver::compileHipModuleToBitcode`.
-   `HIPDNN_EP_PIPELINE` does not apply to HIP input; setting it prints a
-   warning.
+   It runs the folds of the ONNX head and then the common tail (see
+   [HIP-dialect input](../pipeline_pass_menu.md#hip-dialect-input)).
+   `HIPDNN_EP_PIPELINE` and `HIPDNN_EP_ROCMLIR` do not apply to HIP input;
+   setting either prints a warning.
 5. JIT-load the bitcode with `LlvmIrJit::createSharingRuntime`, run
    `inference_init`, wait for initialization on the runtime's own stream, and
    then drop the host copies of the externalized constants. The constants
@@ -225,8 +227,9 @@ committed. Every call restores the caller's current device.
 - The runtime state's stream is swapped for the caller's stream for the
   duration of the call (`hipStreamLegacy` for a null stream). The thread's
   current stream is restored afterwards.
-- The call synchronizes the caller's stream before it returns. The runtime may
-  enqueue work after its last synchronization, and an error path may skip it.
+- The call synchronizes the caller's stream before it returns, also when the run
+  fails. The runtime may enqueue work after its last synchronization, and an
+  error path may skip it.
 - One executable serializes concurrent `run_graph` calls with a mutex.
 - `run_graph_shaped` first resolves the shape symbols from the input sizes,
   checks them, computes every output size and then runs as above on buffers of
@@ -303,7 +306,7 @@ installation, the wheel's packaging contract and the Python tests.
 | Suite | Location | Requirements | Proves |
 | --- | --- | --- | --- |
 | Conversion lit tests | `test/lit/Frontend/PyTorch/` | `HIPDNN_EP_BUILD_PYTORCH` (the `hip_pytorch` lit feature); no GPU, so they also run in mock builds | Each lowering's HIP IR with FileCheck, and the diagnostics for refused cases. |
-| C ABI test (`PyTorchCAbiTest`, `PyTorchCAbiDynamicStrict`) | `test/pytorch/test_c_abi.cpp` | GPU | Descriptors, results against references, ordering on a caller stream, aliased and multiple outputs, invalid arguments, that a rejected device does not lock the process, and one dynamic executable run at several sizes with its symbol ranges, output shapes and constraint violations. |
+| C ABI test (`PyTorchCAbiTest`, `PyTorchCAbiDynamicStrict`) | `test/lit/Frontend/PyTorch/test_c_abi.cpp` | GPU | Descriptors, results against references, ordering on a caller stream and the default stream, a kernel launch on the default stream, aliased and multiple outputs, invalid arguments, that a rejected device does not lock the process, and one dynamic executable run at several sizes with its symbol ranges, output shapes and constraint violations. |
 | Python unit tests (`PyTorchPythonUnit`) | `test/pytorch/python/` | PyTorch and pytest in the build's Python | Backend options and fallback, the ctypes binding, library lookup and the HIP-version check. |
 | torch.export tests (part of `PyTorchPythonUnit`) | `test/pytorch/python/test_export.py` | As above. GPU cases also need ROCm PyTorch, torch-mlir and the native library, and skip otherwise | Signature caching and argument handling with a fake native layer, plus runner loading and comparison. On a GPU: `compile_exported` at two batch sizes of a dynamic program, and `hip-torch-runner --verify` on a `.pt2`. |
 | Dynamic shape tests | `test/pytorch/python/test_dynamic.py` | ROCm PyTorch, torch-mlir, GPU and the native library | `compile_exported` and `torch.compile(dynamic=True)` compile once and match PyTorch at several batch sizes under strict mode. |

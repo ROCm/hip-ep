@@ -852,7 +852,12 @@ void runBound(hipep_pytorch_executable *executable, void *const *inputs,
       stream ? static_cast<hipStream_t>(stream) : hipStreamLegacy;
   void *threadStream = hipdnn_ep_get_current_stream();
   void *ownedStream = executable->exchangeStream(executable->state, hipStream);
+  // A failed run may leave work in flight that reads the staging buffers or
+  // writes caller outputs, so every exit drains the caller's stream.
+  bool drained = false;
   llvm::scope_exit restore([&] {
+    if (!drained)
+      (void)hipStreamSynchronize(hipStream);
     executable->setOutputAllocator(executable->state, nullptr);
     executable->exchangeStream(executable->state, ownedStream);
     hipdnn_ep_set_current_stream(threadStream);
@@ -862,16 +867,11 @@ void runBound(hipep_pytorch_executable *executable, void *const *inputs,
   const output_allocator_t allocator{&binding, &OutputBinding::allocate};
   executable->setOutputAllocator(executable->state, &allocator);
   mlir_compilation::span_t boundInputs{tensors.data(), tensors.size()};
-  if (const int status = executable->compute(executable->state, &boundInputs)) {
-    // The generated error path may skip the final synchronization.
-    (void)hipStreamSynchronize(hipStream);
+  if (const int status = executable->compute(executable->state, &boundInputs))
     throw std::runtime_error("inference_compute failed: " +
                              std::to_string(status));
-  }
-  if (!binding.error.empty()) {
-    (void)hipStreamSynchronize(hipStream);
+  if (!binding.error.empty())
     throw std::runtime_error(binding.error);
-  }
   // The runtime may enqueue work after its last synchronization, and the
   // header promises the caller's stream is complete on return.
   for (uint32_t index = 0; index < outputCount; ++index)
@@ -881,6 +881,7 @@ void runBound(hipep_pytorch_executable *executable, void *const *inputs,
                               hipMemcpyDeviceToDevice, hipStream),
                "copy a staged output back");
   checkHip(hipStreamSynchronize(hipStream), "synchronize the caller's stream");
+  drained = true;
 }
 
 } // namespace

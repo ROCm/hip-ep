@@ -5,8 +5,9 @@
 
 // Exercises the hipep_pytorch C ABI end to end on a GPU: compile, descriptor
 // queries, execution on a caller stream, outputs that alias inputs, and
-// argument validation. The graphs are identities because the frontend lowers
-// only signatures and constants at this point.
+// argument validation. The Torch graphs are identities because the frontend
+// lowers only signatures and constants at this point, so a kernel launch is
+// covered by a HIP-dialect graph.
 
 #include <hip/hip_runtime_api.h>
 
@@ -133,6 +134,16 @@ module {
 }
 )";
 
+static const char *kMatMul = R"(
+module {
+  func.func @main_graph(%ctx: !hip.context, %a: tensor<2x3xf32>, %b: tensor<3x2xf32>) -> tensor<2x2xf32> {
+    %init = tensor.empty() : tensor<2x2xf32>
+    %0 = hip.matmul(%ctx) ins(%a, %b : tensor<2x3xf32>, tensor<3x2xf32>) outs(%init : tensor<2x2xf32>) : tensor<2x2xf32>
+    return %0 : tensor<2x2xf32>
+  }
+}
+)";
+
 static hipep_pytorch_executable *compile(const char *text, int32_t expected) {
   hipep_pytorch_executable *executable = nullptr;
   const int32_t status =
@@ -246,17 +257,28 @@ static void testRunOnCallerStream() {
     runOrderedOnStream(executable, stream, busy, busyBytes, in, out, input);
 
   // The default stream, selected with null.
-  void *const inputs[] = {in};
-  void *const outputs[] = {out};
-  EXPECT(hipMemcpy(in, input.data(), input.size() * sizeof(float),
-                   hipMemcpyHostToDevice) == hipSuccess);
-  EXPECT(hipMemset(out, 0, 6 * sizeof(float)) == hipSuccess);
-  EXPECT(hipep_pytorch_run_graph(executable, inputs, 1, outputs, 1, nullptr) ==
-         HIPEP_PYTORCH_OK);
-  EXPECT(readBack(out, 6) == input);
+  runOrderedOnStream(executable, nullptr, busy, busyBytes, in, out, input);
   (void)hipStreamDestroy(stream);
   (void)hipFree(busy);
   (void)hipFree(in);
+  (void)hipFree(out);
+  hipep_pytorch_release_graph(executable);
+}
+
+static void testKernelOnDefaultStream() {
+  hipep_pytorch_executable *executable = compile(kMatMul, HIPEP_PYTORCH_OK);
+  if (!executable)
+    return;
+  void *a = deviceBuffer({1, 2, 3, 4, 5, 6});
+  void *b = deviceBuffer({1, 0, 0, 1, 1, 1});
+  void *out = deviceBuffer(std::vector<float>(4, 0.f));
+  void *const inputs[] = {a, b};
+  void *const outputs[] = {out};
+  EXPECT(hipep_pytorch_run_graph(executable, inputs, 2, outputs, 1, nullptr) ==
+         HIPEP_PYTORCH_OK);
+  EXPECT(readBack(out, 4) == std::vector<float>({4, 5, 10, 11}));
+  (void)hipFree(a);
+  (void)hipFree(b);
   (void)hipFree(out);
   hipep_pytorch_release_graph(executable);
 }
@@ -505,6 +527,7 @@ int main() {
     EXPECT(capabilities && std::strstr(capabilities, name) != nullptr);
   testDescriptors();
   testRunOnCallerStream();
+  testKernelOnDefaultStream();
   testAliasedOutput();
   testTwoOutputs();
   testInvalidArguments();
