@@ -20,12 +20,14 @@ from ._native import configured_library
 
 _ABI_FLOAT16 = 2
 _UNSUPPORTED = 1
+_ERROR = 3
 _I32 = ctypes.c_int32
 _I64 = ctypes.c_int64
 _U32 = ctypes.c_uint32
 _POINTER = ctypes.c_void_p
 
 # hip_paged_attention_device_status_t in hip_custom_kernels.h.
+_WRITE_CONFLICT = 8
 _DEVICE_STATUS = {
     1: "BAD_CUM (query_start is not cumulative from 0 to the token count)",
     2: "BAD_PAST (a past length is negative)",
@@ -34,7 +36,7 @@ _DEVICE_STATUS = {
     5: "TABLE_TOO_SMALL (block_table has too few columns for a request)",
     6: "BAD_PAGE (a block id is outside the caches)",
     7: "BAD_POSITION",
-    8: "WRITE_CONFLICT (two tokens write the same cache slot)",
+    _WRITE_CONFLICT: "WRITE_CONFLICT (two tokens write the same cache slot)",
 }
 
 
@@ -97,6 +99,18 @@ def _native_failure(library, status, operation):
     raise HipepError(f"{operation}: {detail}")
 
 
+def _attention_failure(library, result, status):
+    """Raise for a failed call, unless ``status`` already holds the error.
+
+    The first call of a geometry waits for the device and returns a metadata
+    error at once; later calls only latch it. Leaving a latched error to
+    ``check_status`` gives callers one place to handle it.
+    """
+    if result == _ERROR and int(status.item()):
+        return
+    _native_failure(library, result, "hip-ep paged attention failed")
+
+
 def _require(tensor, name, dtype, device):
     if not isinstance(tensor, torch.Tensor):
         raise ValueError(f"{name} must be a tensor, got {type(tensor).__name__}")
@@ -150,7 +164,8 @@ def paged_attention(
     float tensors are float16 and every tensor is contiguous, on one HIP device.
     ``scale`` defaults to ``1 / sqrt(head_size)``.
 
-    Nothing is returned and nothing waits for the GPU. The device validates the
+    Nothing is returned, and only the first call of a geometry and a failed call
+    wait for the GPU. The device validates the
     metadata before it writes, and a failure is latched into ``status``, which
     is sticky: pass a fresh zeroed tensor to start over, and read it with
     ``check_status`` after the stream has finished.
@@ -273,21 +288,27 @@ def paged_attention(
             stream.cuda_stream,
         )
     if result:
-        _native_failure(library, result, "hip-ep paged attention failed")
+        _attention_failure(library, result, status)
 
 
-def check_status(status):
+def check_status(status, ignore_write_conflict=None):
     """Raise ``HipepError`` if the device status word of a call is nonzero.
 
     Reads the word back, so it waits for the work queued on the current
     stream; call it after the attention has been submitted and, in a hot loop,
     only when a failure should be surfaced.
+
+    ``ignore_write_conflict`` is called only after a write conflict, which is
+    not raised if it returns true. The call then wrote neither the caches nor
+    the output.
     """
     if not isinstance(status, torch.Tensor) or status.dtype != torch.int32:
         raise ValueError("status must be an int32 tensor")
     if status.numel() != 1:
         raise ValueError(f"status must hold one element, got {status.numel()}")
     code = int(status.reshape(1).item())
+    if code == _WRITE_CONFLICT and ignore_write_conflict and ignore_write_conflict():
+        return
     if code:
         name = _DEVICE_STATUS.get(code, "unknown")
         raise HipepError(

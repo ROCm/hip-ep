@@ -100,7 +100,7 @@ class _Kernel:
     def paged_attention(self, *args, **kwargs):
         self.calls.append((args, kwargs))
 
-    def check_status(self, status):
+    def check_status(self, status, ignore_write_conflict=None):
         self.checks.append(status)
         if self.failure:
             raise HipepError(self.failure)
@@ -123,7 +123,7 @@ def _lhbnc_layer(blocks=6, block_size=16, heads=2, dim=8):
     return raw.permute(1, 0, 2, 3)
 
 
-def _step(layer_count=3, tokens=7, lengths=((5, 3), (4, 4))):
+def _step(layer_count=3, tokens=7, lengths=((5, 3), (4, 4)), slots=None):
     """Metadata for requests of (sequence length, query length), padded."""
     seq_lens = torch.tensor([seq for seq, _ in lengths] + [0, 0], dtype=torch.int32)
     starts = [0]
@@ -133,7 +133,13 @@ def _step(layer_count=3, tokens=7, lengths=((5, 3), (4, 4))):
     query_start_loc = torch.tensor(starts + [starts[-1]] * 2, dtype=torch.int32)
     block_table = torch.arange(4 * 5, dtype=torch.int32).reshape(4, 5)
     return _paged.step_metadata(
-        tokens, query_start_loc, seq_lens, block_table, len(lengths), layer_count
+        tokens,
+        query_start_loc,
+        seq_lens,
+        block_table,
+        torch.arange(tokens) if slots is None else slots,
+        len(lengths),
+        layer_count,
     )
 
 
@@ -154,11 +160,35 @@ def test_step_metadata_converts_int64_inputs():
         torch.tensor([0, 1, 1]),
         torch.tensor([3, 0]),
         torch.zeros(2, 3, dtype=torch.int64),
+        torch.zeros(1, dtype=torch.int64),
         1,
         1,
     )
     assert step.query_start.dtype == step.block_table.dtype == torch.int32
     assert step.past_lengths.tolist() == [2]
+
+
+def test_a_write_conflict_of_a_dummy_batch_is_ignored():
+    # vLLM's warm-up: no blocks, and every slot says "do not store".
+    step = _step(layer_count=1, slots=torch.full((7,), -1))
+    step.status.fill_(8)
+    step.layer_done()
+    assert step.checked
+
+
+@pytest.mark.parametrize(
+    ("status", "slots"),
+    [
+        (8, [0, 1, 2, 3, 4, 5, 6]),
+        (8, [-1, -1, -1, -1, -1, -1, 6]),  # one real token
+        (6, [-1] * 7),
+    ],
+)
+def test_other_failures_are_not_mistaken_for_a_dummy_batch(status, slots):
+    step = _step(layer_count=1, slots=torch.tensor(slots))
+    step.status.fill_(status)
+    with pytest.raises(HipepError, match=f"status {status}"):
+        step.layer_done()
 
 
 def test_status_is_read_back_once_after_the_last_layer(kernel):
@@ -1052,6 +1082,7 @@ def _vllm_step(vllm_platform, layers=2, **kwargs):
             query_start_loc=torch.tensor([0, 3, 7, 7, 7], dtype=torch.int32),
             seq_lens=torch.tensor([5, 4, 0, 0], dtype=torch.int32),
             block_table_tensor=torch.arange(20, dtype=torch.int32).reshape(4, 5),
+            slot_mapping=torch.arange(7),
         ),
     )
     return builder, metadata
@@ -1154,8 +1185,20 @@ def test_an_unchecked_step_is_checked_when_the_next_is_built(
                 query_start_loc=torch.tensor([0, 1], dtype=torch.int32),
                 seq_lens=torch.tensor([1], dtype=torch.int32),
                 block_table_tensor=torch.zeros(1, 5, dtype=torch.int32),
+                slot_mapping=torch.zeros(1, dtype=torch.int64),
             ),
         )
+
+
+@requires_vllm
+def test_a_late_check_does_not_trust_the_overwritten_slot_mapping(vllm_platform):
+    builder, metadata = _vllm_step(vllm_platform, layers=2)
+    metadata.layer_done()  # the step stopped after one of two layers
+    metadata.status.fill_(8)
+    # vLLM prepares a dummy batch next, in the same tensor.
+    metadata.slot_mapping.fill_(-1)
+    with pytest.raises(HipepError, match="status 8"):
+        builder.build(0, None)
 
 
 @requires_vllm

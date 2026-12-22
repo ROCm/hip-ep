@@ -10,6 +10,10 @@ from dataclasses import dataclass, field
 import torch
 
 
+# vLLM's PAD_SLOT_ID: the token is not stored in the KV cache.
+_PAD_SLOT = -1
+
+
 def _attention_module():
     # Resolved at call time: the kernel module needs the native library, and
     # the plugin must load and report configuration errors without it.
@@ -20,8 +24,8 @@ def paged_attention(*args, **kwargs):
     return _attention_module().paged_attention(*args, **kwargs)
 
 
-def check_status(status):
-    return _attention_module().check_status(status)
+def check_status(status, ignore_write_conflict=None):
+    return _attention_module().check_status(status, ignore_write_conflict)
 
 
 @dataclass
@@ -33,6 +37,9 @@ class StepMetadata:
     layers, which must only ever set it on failure (never clear it): a
     failure in an early layer then survives the layers after it, and one
     readback after the last layer reports it.
+
+    ``slot_mapping`` is vLLM's own tensor, which it refills for every step, so
+    it describes this step only until the next one is prepared.
     """
 
     num_actual_tokens: int
@@ -40,6 +47,7 @@ class StepMetadata:
     past_lengths: torch.Tensor
     block_table: torch.Tensor
     status: torch.Tensor
+    slot_mapping: torch.Tensor
     layer_count: int
     layers_run: int = field(default=0, init=False)
     checked: bool = field(default=False, init=False)
@@ -48,13 +56,22 @@ class StepMetadata:
         """Count a finished layer; the last one reads the status back."""
         self.layers_run += 1
         if self.layers_run == self.layer_count:
-            self.check()
+            self.check(ignore_write_conflict=self._stores_nothing)
 
-    def check(self):
-        """Raise if any layer reported a failure. Reads back at most once."""
+    def check(self, ignore_write_conflict=None):
+        """Raise if any layer reported a failure. Reads the status at most once."""
         if not self.checked:
             self.checked = True
-            check_status(self.status)
+            check_status(self.status, ignore_write_conflict)
+
+    def _stores_nothing(self):
+        """Whether this is one of vLLM's dummy batches, as in warm-up.
+
+        They own no blocks: every block table entry is the null block 0, so
+        their writes collide, and every slot is -1, "do not store". The kernel
+        does not take the slots and reports a write conflict.
+        """
+        return bool((self.slot_mapping == _PAD_SLOT).all())
 
 
 def step_metadata(
@@ -62,6 +79,7 @@ def step_metadata(
     query_start_loc,
     seq_lens,
     block_table,
+    slot_mapping,
     num_reqs,
     layer_count,
     *,
@@ -82,6 +100,7 @@ def step_metadata(
         past_lengths=seq_lens - query_lengths,
         block_table=block_table[:num_reqs].to(torch.int32),
         status=torch.zeros(1, dtype=torch.int32, device=query_start.device),
+        slot_mapping=slot_mapping,
         layer_count=layer_count,
     )
 

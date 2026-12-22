@@ -16,7 +16,11 @@ import pytest
 import torch
 
 from pytorch_hip import HipepError, HipepUnsupportedError
-from pytorch_hip._attention import check_status, paged_attention
+from pytorch_hip._attention import (
+    _attention_failure,
+    check_status,
+    paged_attention,
+)
 from pytorch_hip._native import library_path
 
 try:
@@ -69,6 +73,33 @@ def test_check_status_requires_one_int32():
         check_status(torch.zeros(1))
     with pytest.raises(ValueError, match="one element"):
         check_status(torch.zeros(2, dtype=torch.int32))
+
+
+def test_check_status_ignores_only_a_write_conflict_and_only_if_told():
+    conflict = torch.tensor([8], dtype=torch.int32)
+    check_status(conflict, lambda: True)
+    for ignore in (None, lambda: False):
+        with pytest.raises(HipepError, match="status 8.*WRITE_CONFLICT"):
+            check_status(conflict, ignore)
+    with pytest.raises(HipepError, match="status 6"):
+        check_status(torch.tensor([6], dtype=torch.int32), lambda: True)
+
+
+def test_a_failed_call_raises_unless_the_status_holds_the_error():
+    class Library:
+        @staticmethod
+        def hipep_pytorch_last_error():
+            return b"native detail"
+
+    clear, latched = (torch.tensor([code], dtype=torch.int32) for code in (0, 8))
+    _attention_failure(Library, 3, latched)
+    with pytest.raises(HipepError, match="native detail"):
+        _attention_failure(Library, 3, clear)
+    # Argument errors are never metadata errors of this call.
+    with pytest.raises(HipepUnsupportedError, match="native detail"):
+        _attention_failure(Library, 1, latched)
+    with pytest.raises(HipepError, match="native detail"):
+        _attention_failure(Library, 2, latched)
 
 
 def test_check_status_names_the_code():
@@ -268,15 +299,29 @@ def test_bad_block_id_is_reported_and_blocks_writes():
     table = arguments["block_table"].cpu()
     table[1, 1] = batch.num_blocks  # one past the last block
     arguments["block_table"] = table.cuda()
-    try:
-        paged_attention(**arguments)
-    except HipepError:
-        # The first call of a geometry may report the error immediately.
-        pass
+    paged_attention(**arguments)
     torch.cuda.synchronize()
     with pytest.raises(HipepError, match="status 6.*BAD_PAGE"):
         check_status(batch.status)
     # The device found the error before the append and wrote nothing.
+    assert torch.equal(batch.key_cache, before[0])
+    assert torch.equal(batch.value_cache, before[1])
+    assert torch.isnan(arguments["output"]).all()
+
+
+@needs_gpu
+def test_a_write_conflict_in_the_first_call_is_left_to_the_status():
+    # No other test uses this geometry, so the native call itself fails. All
+    # pages are block 0, as in vLLM's dummy batches.
+    batch = _Batch(16, 8, 128, [50, 50, 50], seed=6)
+    arguments, before, _ = batch.step(
+        [50, 50, 50], table=torch.zeros(3, batch.max_blocks, dtype=torch.int32)
+    )
+    for _ in range(2):  # the layers of a step share the status
+        paged_attention(**arguments)
+    with pytest.raises(HipepError, match="status 8.*WRITE_CONFLICT"):
+        check_status(batch.status)
+    check_status(batch.status, lambda: True)
     assert torch.equal(batch.key_cache, before[0])
     assert torch.equal(batch.value_cache, before[1])
     assert torch.isnan(arguments["output"]).all()

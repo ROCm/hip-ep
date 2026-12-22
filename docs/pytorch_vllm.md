@@ -133,7 +133,7 @@ backend, but not:
 
 Known gaps:
 
-- Warm-up fails; see below.
+- vLLM's warm-up has run only in part; see below.
 - BF16 models are refused, and hip-ep does not lower BF16 `aten.mm` either.
 - vLLM's `fuse_*` graph passes were off in the run. The platform leaves them
   alone, and their fused ops are not lowered.
@@ -142,9 +142,11 @@ Known gaps:
 ### Warm-up
 
 Before serving, vLLM runs dummy batches to compile the graphs and to warm the
-kernels. The attention kernel is expected to reject them with status 8
-(`HIP_PAGED_ATTENTION_WRITE_CONFLICT`), which stops the start. The run above
-hit this and skipped warm-up.
+kernels. The attention kernel rejects most of them with status 8
+(`HIP_PAGED_ATTENTION_WRITE_CONFLICT`), which the backend ignores for a dummy
+batch. In the setup of the run above, both of vLLM's dummy batches hit this and
+passed, and the output afterwards was unchanged. The warm-up steps that need
+Triton, or vLLM's GPU worker, have not been run.
 
 1. A dummy batch owns no cache blocks. vLLM's `get_dummy_block_tables` returns
    zeros, so every page of every request is block 0, the reserved null block.
@@ -160,11 +162,19 @@ hit this and skipped warm-up.
 The memory-profiling pass is not affected: it runs without attention metadata,
 and the backend returns zeros.
 
-The fix belongs in the attention backend: detect a dummy batch and return zeros,
-as in profiling. The slot mapping is a device tensor, so testing it in each step
-would add a readback. Testing it only after a status 8 avoids that: if every
-slot is -1, the batch was a dummy and the status can be cleared. Attention
-kernels would then not be warmed, but the subgraphs would be compiled.
+The first call of a geometry waits for the device and returns the error at once;
+later calls only latch it in the status word. `paged_attention` leaves both to the
+status check. The backend looks at the slot mapping only after a status 8: if every slot is
+-1, nothing was meant to be stored and the status is ignored. Any other status, or
+a single real slot, still raises. Testing the slots up front would instead add a
+readback to every step. A rejected call writes neither the cache nor the output,
+so a dummy batch compiles the subgraphs but does not warm the attention kernel,
+and its hidden states are meaningless. vLLM's GPU worker also runs warm-up steps
+with real blocks (`warmup_kernels`), which are ordinary batches to the backend.
+
+A status that is read late, when the next step is built (see
+[Error reporting](#error-reporting)), is never ignored: vLLM reuses one slot
+mapping tensor, which by then describes the next batch.
 
 ## Troubleshooting
 
@@ -175,7 +185,7 @@ kernels would then not be warmed, but the subgraphs would be compiled.
 | `hip-ep cannot compile the subgraph ...` | The message carries the lowering failure. Report it, or set `PYTORCH_HIP_VLLM_FALLBACK=1` to run that subgraph in PyTorch. |
 | `needs the KV cache in the LHBNC layout` | `VLLM_KV_CACHE_LAYOUT` is set; unset it. |
 | `The hip-ep PyTorch backend library is missing` | The wheel's native library is absent; set `PYTORCH_HIP_LIBRARY` for a build tree. |
-| Status 8 at startup | vLLM's warm-up; see [Warm-up](#warm-up). |
+| Status 8 | Two tokens of a real batch write the same cache slot, or a warm-up step stopped before its last layer; see [Warm-up](#warm-up). |
 | Slow start | Each distinct subgraph is compiled natively on every start, per range; there is no on-disk cache. Check `compile_stats()` for `reused`. |
 
 ## Tests

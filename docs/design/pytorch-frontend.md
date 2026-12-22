@@ -278,7 +278,9 @@ status word and a stream.
   caches and output. The word is sticky, so it must start at zero and be read
   after the stream completes. The first call of a geometry may synchronize the
   stream once to read the launch summary, and a metadata error found then is also
-  returned as `ERROR`.
+  returned as `ERROR`. `pytorch_hip._attention.paged_attention` does not raise for
+  an `ERROR` whose code is in the status word: `check_status` reports it, as for
+  later calls.
 - The call only submits work. It uses the caller's stream (null selects the
   default stream) and the current HIP device, and it does not synchronize
   otherwise. The workspace must stay untouched until the stream has finished.
