@@ -20,7 +20,9 @@
 // place, so its attributes (transA/B, alpha/beta, ...) and optional operands
 // are untouched. Folding is per operand: a float input or a result without a
 // Q stays float, so the op may mix quantized and float types (e.g. a
-// weight-only matmul). Kernel availability is not checked here.
+// weight-only matmul). Each operand keeps its own granularity: per-tensor,
+// per-axis or blocked (sub-channel) types fold the same way, whatever the op.
+// Kernel availability is not checked here.
 
 #include "HipQdqUtils.h"
 
@@ -41,12 +43,37 @@ namespace mlir::hip {
 
 namespace {
 
-/// Per-tensor quant type of the Q or DQ `qdq`, or null if it has none or if
-/// its integer side `storage` and float side `value` differ in shape
-/// (hip.storage_cast needs equal shapes).
-quant::UniformQuantizedType getFoldableQuantType(Operation *qdq, Value storage,
-                                                 Value value) {
-  auto type = ::hip::fusion_transform::getHipQdqQuantType(qdq);
+using ::hip::fusion_transform::HipQdqGranularity;
+
+/// Quant types of the Q/DQ ops read so far in one pass run. The greedy driver
+/// revisits an op several times, and every visit would otherwise re-read the
+/// scales and zero points of all its Q/DQ, which may be file-backed and large
+/// (blocked scales). The pass creates no Q/DQ, so a live Q/DQ looked up here
+/// is never a recycled address of an erased one.
+class QdqTypeCache {
+public:
+  explicit QdqTypeCache(HipQdqGranularity granularity)
+      : granularity(granularity) {}
+
+  quant::QuantizedType get(Operation *qdq) {
+    auto [it, inserted] = types.try_emplace(qdq);
+    if (inserted)
+      it->second =
+          ::hip::fusion_transform::getHipQdqQuantType(qdq, granularity);
+    return it->second;
+  }
+
+private:
+  HipQdqGranularity granularity;
+  DenseMap<Operation *, quant::QuantizedType> types;
+};
+
+/// Quant type of the Q or DQ `qdq`, or null if it has none or if its integer
+/// side `storage` and float side `value` differ in shape (hip.storage_cast
+/// needs equal shapes).
+quant::QuantizedType getFoldableQuantType(QdqTypeCache &cache, Operation *qdq,
+                                          Value storage, Value value) {
+  auto type = cache.get(qdq);
   auto storageType = dyn_cast<RankedTensorType>(storage.getType());
   auto valueType = dyn_cast<RankedTensorType>(value.getType());
   if (!type || !storageType || !valueType ||
@@ -57,7 +84,8 @@ quant::UniformQuantizedType getFoldableQuantType(Operation *qdq, Value storage,
 
 struct FoldQdqIntoQuantCapableOp
     : public OpInterfaceRewritePattern<HipQuantCapableOpInterface> {
-  using OpInterfaceRewritePattern::OpInterfaceRewritePattern;
+  FoldQdqIntoQuantCapableOp(MLIRContext *ctx, QdqTypeCache &cache)
+      : OpInterfaceRewritePattern(ctx), cache(cache) {}
 
   LogicalResult matchAndRewrite(HipQuantCapableOpInterface quantOp,
                                 PatternRewriter &rewriter) const override {
@@ -72,36 +100,37 @@ struct FoldQdqIntoQuantCapableOp
     if (!isa<FloatType>(getElementTypeOrSelf(op->getResult(0))))
       return rewriter.notifyMatchFailure(op, "result is not float");
 
-    // Each input that is a per-tensor DQ folds; float inputs stay float, so
+    // Each input that is a foldable DQ folds; float inputs stay float, so
     // the op may mix quantized and float types. Integer inputs (indices) are
-    // never DQ results. A DQ that is not per-tensor (per-axis, packed int4,
-    // runtime scale) leaves the whole op to the Q-specific fusions.
+    // never DQ results. A DQ that does not fold (runtime scale, or a
+    // granularity the pass option leaves out) leaves the whole op to the
+    // Q-specific fusions.
     SmallVector<Value> operands = quantOp.getQuantOperands();
     if (operands.size() < 2)
       return rewriter.notifyMatchFailure(op, "no input");
     Value init = operands.back();
-    SmallVector<std::pair<DequantizeLinearOp, quant::UniformQuantizedType>> dqs;
+    SmallVector<std::pair<DequantizeLinearOp, quant::QuantizedType>> dqs;
     for (Value input : ArrayRef(operands).drop_back()) {
       auto dq = input.getDefiningOp<DequantizeLinearOp>();
       if (!dq)
         continue;
-      auto type = getFoldableQuantType(dq, dq.getInput(), input);
+      auto type = getFoldableQuantType(cache, dq, dq.getInput(), input);
       if (!type)
         return rewriter.notifyMatchFailure(
-            op, "DQ input is not per-tensor; left to the Q-specific fusions");
+            op, "DQ input does not fold; left to the Q-specific fusions");
       dqs.emplace_back(dq, type);
     }
 
-    // The output folds if the float result feeds exactly one per-tensor Q;
+    // The output folds if the float result feeds exactly one foldable Q;
     // otherwise it stays float.
     Value result = op->getResult(0);
     auto resultType = cast<RankedTensorType>(result.getType());
     QuantizeLinearOp q;
-    quant::UniformQuantizedType outQuant;
+    quant::QuantizedType outQuant;
     if (isa<FloatType>(resultType.getElementType()) && result.hasOneUse()) {
       q = dyn_cast<QuantizeLinearOp>(*result.getUsers().begin());
       if (q && q.getInput() == result)
-        outQuant = getFoldableQuantType(q, q->getResult(0), result);
+        outQuant = getFoldableQuantType(cache, q, q->getResult(0), result);
     }
     if (dqs.empty() && !outQuant)
       return rewriter.notifyMatchFailure(op, "no foldable Q or DQ");
@@ -143,13 +172,20 @@ struct FoldQdqIntoQuantCapableOp
     }
     return success();
   }
+
+private:
+  QdqTypeCache &cache;
 };
 
 struct FoldQdqToGraphDialectPass
     : public impl::FoldQdqToGraphDialectPassBase<FoldQdqToGraphDialectPass> {
+  using Base::Base;
+
   void runOnOperation() override {
+    QdqTypeCache cache(foldPerAxisAndBlocked ? HipQdqGranularity::Any
+                                             : HipQdqGranularity::PerTensor);
     RewritePatternSet patterns(&getContext());
-    patterns.add<FoldQdqIntoQuantCapableOp>(&getContext());
+    patterns.add<FoldQdqIntoQuantCapableOp>(&getContext(), cache);
     if (failed(applyPatternsGreedily(getOperation(), std::move(patterns))))
       signalPassFailure();
   }

@@ -58,7 +58,7 @@ def HipQuantCapableOpInterface : OpInterface<"HipQuantCapableOpInterface"> {
     InterfaceMethod<
       [{
         Per-tensor quant type of quant operand `index` (the result is last);
-        null if float or per-axis.
+        null if float, per-axis or sub-channel.
       }],
       "::mlir::quant::UniformQuantizedType", "getUniformQuantType",
       (ins "unsigned":$index), [{}], [{

@@ -5,7 +5,7 @@
 // checks structure only (shapes, single use, one float element type), so float
 // and quant-typed chains fuse alike, and not whether a kernel exists.
 
-// RUN: hip-mlir-opt --hip-fold-qdq-to-quant-types --hip-fusion-transform --split-input-file %s | FileCheck %s
+// RUN: hip-mlir-opt --hip-fold-qdq-to-quant-types="fold-per-axis-and-blocked=false" --hip-fusion-transform --split-input-file %s | FileCheck %s
 
 // The op keeps A's rank-3 shape: no reshape, no gemm.
 
@@ -406,4 +406,33 @@ func.func @mixed_operand_types_not_fused(%ctx: !hip.context, %a: tensor<4x8xf16>
   %y = hip.add(%ctx) ins(%m, %bias : tensor<4x6xf16>, tensor<6xf16>)
       outs(%e1 : tensor<4x6xf16>) -> tensor<4x6xf16>
   return %y : tensor<4x6xf16>
+}
+
+// -----
+
+// A per-axis [1, N] bias would need its axis moved by the [N] collapse, so the
+// add stays; a per-axis [N] bias needs no collapse and fuses.
+// CHECK-LABEL: func.func @per_axis_bias
+// CHECK:         %[[M0:.*]] = hip.matmul(%{{.*}}) ins(%{{.*}}, %{{.*}} : tensor<4x8xf32>, tensor<8x2xf32>)
+// CHECK:         hip.add(%{{.*}}) ins(%[[M0]], %{{.*}} : tensor<4x2xf32>, tensor<1x2x!quant.uniform<i8:f32:1, {{.*}}>>)
+// CHECK:         hip.matmul(%{{.*}}) ins(%{{.*}}, %{{.*}}, %{{.*}} : tensor<4x8xf32>, tensor<8x2xf32>, tensor<2x!quant.uniform<i8:f32:0, {{.*}}>>)
+// CHECK-NOT:     tensor.collapse_shape
+func.func @per_axis_bias(%ctx: !hip.context, %a: tensor<4x8xf32>, %w: tensor<8x2xf32>,
+                         %b2: tensor<1x2xi8>, %b1: tensor<2xi8>)
+    -> (tensor<4x2xf32>, tensor<4x2xf32>) {
+  %q2 = hip.storage_cast %b2 : tensor<1x2xi8> to tensor<1x2x!quant.uniform<i8:f32:1, {0.5, 0.25}>>
+  %q1 = hip.storage_cast %b1 : tensor<2xi8> to tensor<2x!quant.uniform<i8:f32:0, {0.5, 0.25}>>
+  %e0 = tensor.empty() : tensor<4x2xf32>
+  %m0 = hip.matmul(%ctx) ins(%a, %w : tensor<4x8xf32>, tensor<8x2xf32>)
+      outs(%e0 : tensor<4x2xf32>) : tensor<4x2xf32>
+  %e1 = tensor.empty() : tensor<4x2xf32>
+  %y0 = hip.add(%ctx) ins(%m0, %q2 : tensor<4x2xf32>, tensor<1x2x!quant.uniform<i8:f32:1, {0.5, 0.25}>>)
+      outs(%e1 : tensor<4x2xf32>) -> tensor<4x2xf32>
+  %e2 = tensor.empty() : tensor<4x2xf32>
+  %m1 = hip.matmul(%ctx) ins(%a, %w : tensor<4x8xf32>, tensor<8x2xf32>)
+      outs(%e2 : tensor<4x2xf32>) : tensor<4x2xf32>
+  %e3 = tensor.empty() : tensor<4x2xf32>
+  %y1 = hip.add(%ctx) ins(%m1, %q1 : tensor<4x2xf32>, tensor<2x!quant.uniform<i8:f32:0, {0.5, 0.25}>>)
+      outs(%e3 : tensor<4x2xf32>) -> tensor<4x2xf32>
+  return %y0, %y1 : tensor<4x2xf32>, tensor<4x2xf32>
 }

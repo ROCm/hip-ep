@@ -204,8 +204,16 @@ void mlir::hip::buildOnnxToHipPipelineTail(
   pm.addPass(mlir::hip::createInferShapesPass());
 
   // 1b*. Fold the Q/DQ around quant-capable ops into quant types, so the
-  //      fusions below see one op for QDQ and float models.
-  pm.addNestedPass<func::FuncOp>(mlir::hip::createFoldQdqToGraphDialectPass());
+  //      fusions below see one op for QDQ and float models. Per-axis, blocked
+  //      and packed 4-bit Q/DQ stay with the Q-specific fusions (hip.qmatmul,
+  //      hip.qgemm, ...) until kernels take those types: folded, they would
+  //      reach hip-legalize-quant-types without a kernel.
+  {
+    mlir::hip::FoldQdqToGraphDialectPassOptions foldOptions;
+    foldOptions.foldPerAxisAndBlocked = false;
+    pm.addNestedPass<func::FuncOp>(
+        mlir::hip::createFoldQdqToGraphDialectPass(foldOptions));
+  }
 
   // 1b**. HIP-to-HIP pattern rewriting, Such as Q/DQ fusion
   pm.addPass(mlir::hip::createHipFusionTransformPass());

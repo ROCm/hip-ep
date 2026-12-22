@@ -1,7 +1,7 @@
 // Copyright (C) 2026 Advanced Micro Devices, Inc. All rights reserved.
 // Licensed under the MIT License.
 
-// RUN: hip-mlir-opt --hip-fold-qdq-to-quant-types --hip-fusion-transform --split-input-file %s | FileCheck %s
+// RUN: hip-mlir-opt --hip-fold-qdq-to-quant-types="fold-per-axis-and-blocked=false" --hip-fusion-transform --split-input-file %s | FileCheck %s
 
 // transB=1 reads B as [N, K], so Y is [64, 32]; the rank-1 C broadcasts along
 // M. The Q/DQ fold into the gemm's element types; alpha, beta and transB stay
@@ -297,8 +297,8 @@ func.func @qgemm_int32_bias(%ctx: !hip.context, %a: tensor<8x32xi8>,
 
 // -----
 
-// A packed 4-bit B is two values per byte, so it cannot be a quant type: a
-// per-tensor one still fuses to hip.qgemm with B_bits = 4.
+// With the production fold setting, a packed 4-bit B is not folded into a
+// quant type: a per-tensor one still fuses to hip.qgemm with B_bits = 4.
 
 // CHECK-LABEL: func.func @qgemm_per_tensor_w4
 // CHECK-NOT:     hip.storage_cast
@@ -377,8 +377,8 @@ func.func @gemm_int32_bias(%ctx: !hip.context, %a: tensor<4x8xi8>,
 
 // -----
 
-// A packed 4-bit weight is not one value per element, so even per-tensor it
-// stays on hip.qgemm instead of becoming a quant type.
+// With the production fold setting, a packed 4-bit weight is not folded even
+// per-tensor, so it stays on hip.qgemm instead of becoming a quant type.
 
 // CHECK-LABEL: func.func @gemm_packed_int4_per_tensor
 // CHECK-NOT:     hip.storage_cast

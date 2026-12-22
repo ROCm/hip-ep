@@ -48,11 +48,56 @@ matmul and gemm into quant types, so those patterns only fire when
   (`[f32, f32, f32]`). Lowering asks only whether those entries are quantized,
   so a `ui16` quantized add is never mistaken for an integer add.
 
+## Granularity
+
+Each tensor's element type carries its own granularity, using the upstream
+`quant` types. Ops, the interface, the casts and legalization treat them alike;
+only kernels (none yet beyond per-tensor) care which one they get.
+
+| ONNX Q/DQ | Element type | Example |
+|---|---|---|
+| per-tensor: one scale and zero point | `UniformQuantizedType` | `!quant.uniform<i8:f32, 0.5:3>` |
+| per-axis: 1-D scale along `axis` | `UniformQuantizedPerAxisType` | `!quant.uniform<i8:f32:1, {0.5, 0.25}>` |
+| blocked: `block_size` > 0, scale of the input's rank | `UniformQuantizedSubChannelType` | `!quant.uniform<u4:f16:{0:32, 1:1}, {{...}}>` |
+
+- A per-axis `axis` is normalized to be non-negative. A splat scale with one
+  zero point is per-tensor whatever `axis` and `block_size` say; a splat scale
+  with per-index zero points is per-axis.
+- A blocked Q/DQ lists every dim: block size `block_size` on `axis`, 1
+  elsewhere (one scale per element). As in ONNX, the last block may be
+  partial: a dim of size d has ceil(d / `block_size`) scales. The hip verifiers
+  use that rule; upstream's `quant` cast ops (which hip does not use) would
+  require `block_size` to divide the dim.
+- Dynamic dims are allowed for per-axis and blocked types: the constant scale
+  shape stands for them, and only static dims are checked.
+- `packed_int4` storage folds to 4-bit storage (`i4` / `u4`) on a DQ; a Q is
+  never packed, since its result would be a packed runtime tensor. The tensor
+  stays an 8-bit tensor at the logical element count, as the `packed_int4`
+  layout has it: `hip.storage_cast` and legalization map 4-bit storage to
+  `i8` / `ui8`. Packed zero points are decoded (two per byte, low nibble
+  first, flattened row-major): a one-element one from its byte, a larger one
+  from its ceil(n/2) packed bytes in a file. An inline multi-element zero point
+  holds a byte per element and is not packed data, so it does not fold.
+- Scales and zero points are read from inline or file-backed `hip.constant`s
+  (`readConstantData`); the fold runs before `hip-externalize-constants`. A
+  runtime scale, or a memory-address constant, does not fold: memory addresses
+  are process-local and never resolved by the compiler (see "Known gaps").
+- A per-axis or sub-channel type carries all its scales and zero points, so
+  it is as large as they are, is kept by the MLIRContext for the whole
+  compilation, and is printed in full in IR dumps (attribute eliding does not
+  reach into types).
+- The parameters of a per-axis or sub-channel type are laid out along the
+  tensor's dims, so a reshape, transpose or collapse invalidates them. The
+  verifiers (`hip.storage_cast`, the interface verifier and the check in
+  `hip-legalize-quant-types`) reject a type that does not fit its tensor's
+  shape, and the bias collapses in `gemm_to_matmul.cpp` / `MatmulBiasFusion.pdll`
+  skip such a bias (`isLayoutDependentQuantType`).
+
 ## Flow
 
 | Step | Where | What |
 |---|---|---|
-| Fold Q/DQ into types | `hip-fold-qdq-to-quant-types` (`FoldQdqToGraphDialect.cpp`), run just before `hip-fusion-transform` | Per operand: each DQ input with a per-tensor type (splat constant scale, readable zero point, integer storage, not packed) folds into the input's type, and a single same-shaped per-tensor Q folds into the result type. Float inputs and a result without a Q stay float, so ops may mix quantized and float types. A DQ input that is not per-tensor leaves the op to the Q-specific fusions, and an op with a non-float result (comparison, index op) is left alone. Kernels are not checked here. |
+| Fold Q/DQ into types | `hip-fold-qdq-to-quant-types` (`FoldQdqToGraphDialect.cpp`), run just before `hip-fusion-transform` | Per operand: each DQ input with a quant type (constant scale and zero point, integer storage; see "Granularity") folds into the input's type, and a single same-shaped Q folds into the result type. Float inputs and a result without a Q stay float, so ops may mix quantized and float types. A DQ input that does not fold leaves the op to the Q-specific fusions, and an op with a non-float result (comparison, index op) is left alone. Kernels are not checked here. The production pipeline sets `fold-per-axis-and-blocked=false` (only per-tensor, unpacked Q/DQ fold) until kernels take the other granularities; see "Known gaps". |
 | Quant-type-agnostic fusions | `hip-fusion-transform`, PDLL in `fusion_pattern/` (`MatmulBiasFusion.pdll`) and native `gemm_to_matmul.cpp` | Read element types only, so float and quant-typed chains share them. See below. |
 | Legalize | `hip-legalize-quant-types`, before bufferization | Memrefs cannot hold quant types: the element types of every quant-capable op (float or quantized) move into its `quant_types` attribute, quantized tensors become storage integers, casts disappear. |
 | Lower | `convert-hip-to-llvm` | quantized `quant_types` → `wrap_qelementwise` (scales/zero points from the types); otherwise `wrap_elementwise`. |
@@ -66,12 +111,11 @@ calls the existing `wrap_qmatmul` / `wrap_qgemm` with the same arguments the
 attribute forms (`hip.qmatmul`, `hip.qgemm`) produce, so the kernels are
 unchanged.
 
-What stays on `hip.qmatmul` / `hip.qgemm` (QMatMulFusion.pdll,
-QGemmFusion.pdll), because it is not expressible as a per-tensor type:
-
-- per-column weights: their scales and zero points are file-backed constants,
-  not type parameters;
-- packed 4-bit weights: two values per byte, not one per element.
+Per-column, blocked and packed 4-bit weights fold into per-axis, sub-channel
+and 4-bit types (see "Granularity"), but no matmul or gemm kernel takes those
+types yet. In the production pipeline they therefore stay on `hip.qmatmul` /
+`hip.qgemm` (QMatMulFusion.pdll, QGemmFusion.pdll), and on `hip.matmul_nbits` /
+rocMLIR for blocked weight-only matmuls.
 
 Matmul + bias Add is not fused into a gemm yet.
 
@@ -108,7 +152,7 @@ default-implemented in the interface, so an op gets them for free:
 | `isQuantized()` | `false` | `true` |
 | `getOperandQuantTypes()` | `[f32, f32, f32]` | `[!quant.uniform<…>, …]` |
 | `getInputQuantType(i)` / `getResultQuantType()` | `f32` | `!quant.uniform<…>` |
-| `getUniformQuantType(i)` (scale, zero point) | null | the per-tensor type |
+| `getUniformQuantType(i)` (scale, zero point) | null | the per-tensor type (null for per-axis / sub-channel) |
 
 The answer does not depend on the stage: it is read from the tensor element
 types before `hip-legalize-quant-types` and from `quant_types` after.
@@ -142,7 +186,9 @@ A `hip.gemm` that is a plain matmul plus a row bias (alpha = 1; no C, or
 beta = 1 with a `[N]` / `[1, N]` C) becomes `hip.matmul` (with its bias), so
 fusions and quant types are written against one op. Other gemms stay
 `hip.gemm` and keep their own Q/DQ folds. A weight with per-channel or packed
-4-bit Q/DQ also keeps `hip.gemm`, since only `QGemmFusion.pdll` handles those.
+4-bit Q/DQ also keeps `hip.gemm`, since only `QGemmFusion.pdll` handles those
+in the production pipeline. A `[1, N]` C with a per-axis or sub-channel type
+also stays `hip.gemm`: collapsing it to `[N]` would invalidate its type.
 The rewrite is type-agnostic, so its order against the Q/DQ folds does not
 matter (the generic fold covers the converted form).
 
@@ -172,13 +218,14 @@ quantized matmul with a bias calls `wrap_qgemm`, a float one `wrap_gemm`
   quantizes once. The result is not bit-identical to the unfused chain.
 - The Q/DQ must first fold into types, and the matmul and add must agree on the
   intermediate quant type, i.e. no requantization between them.
-- Not covered: `transA` with rank > 2, and an add whose Q/DQ do not fold (e.g.
-  an int32 bias against a 16-bit matmul result).
+- Not covered: `transA` with rank > 2, an add whose Q/DQ do not fold (e.g.
+  an int32 bias against a 16-bit matmul result), and a `[1, N]` bias with a
+  per-axis or sub-channel type (the collapse to `[N]` would invalidate it).
 
 ## Known gaps
 
 **The Q/DQ folds do not check kernels (temporary).** A fold fires whenever
-every Q/DQ has a per-tensor quant type, so that later fusions are not blocked
+every Q/DQ has a quant type, so that later fusions are not blocked
 by a kernel that only the unfused op would need. Example: an int32-bias
 MatMul + Add, whose add (u16 + i32 -> u16) has no elementwise kernel but is
 fused into `hip.matmul(a, w, bias)`, which has one.
@@ -192,5 +239,19 @@ cases that hit it today:
   compile until an A16W16 quantized matmul kernel exists.
 - A mixed-width add that is not fused away (e.g. u16 + i8 -> u16).
 - A matmul with a 16-bit weight.
+- Any op with a per-axis, sub-channel or 4-bit type. This is why the production
+  pipeline runs the fold with `fold-per-axis-and-blocked=false`: folded, these
+  would replace working `hip.qmatmul` / `hip.qgemm` / `hip.qconv` paths with ops
+  that fail here. Flip the option once kernels (table entries in
+  `QuantKernels.cpp`) take these types.
+
+**Per-axis and blocked parameters behind memory addresses do not fold.** The
+ORT bridge passes every initializer larger than its external-data threshold
+(127 bytes by default), and every 4-bit one, as a memory-address
+`hip.constant`, which the compiler does not dereference. Through ORT, per-axis
+scales of more than 31 f32 channels, nearly all blocked scales and all packed
+zero points of more than one element are therefore not readable when the fold
+runs, and those Q/DQ stay unfolded even with `fold-per-axis-and-blocked=true`.
+File-backed and inline parameters (the hip-compile and LIT paths) fold.
 
 Revisit once the missing kernels exist or the fallback policy is decided.

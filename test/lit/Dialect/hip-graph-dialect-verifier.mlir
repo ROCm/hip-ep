@@ -143,3 +143,70 @@ func.func @gemm_attr_count(%ctx: !hip.context, %a: memref<4x8xi8>, %b: memref<8x
       {quant_types = [!quant.uniform<i8:f32, 0.5>, !quant.uniform<i8:f32, 0.5>, !quant.uniform<i8:f32, 0.5>]}
   return
 }
+
+// -----
+
+// A per-axis type needs one scale per index of its axis.
+
+func.func @storage_cast_per_axis_count(%a: tensor<4x3xi8>) {
+  // expected-error @+1 {{per-axis type has 2 scales for dimension 1 of size 3}}
+  %0 = hip.storage_cast %a : tensor<4x3xi8> to tensor<4x3x!quant.uniform<i8:f32:1, {0.5, 0.25}>>
+  return
+}
+
+// -----
+
+func.func @storage_cast_per_axis_rank(%a: tensor<4xi8>) {
+  // expected-error @+1 {{per-axis quantized dimension 1 is out of range for rank 1}}
+  %0 = hip.storage_cast %a : tensor<4xi8> to tensor<4x!quant.uniform<i8:f32:1, {0.5, 0.25}>>
+  return
+}
+
+// -----
+
+// Sub-channel scales must tile the tensor: 8 rows in blocks of 4 need 2 rows
+// of scales (a partial last block counts, so 6 rows would need 2 as well).
+
+func.func @storage_cast_sub_channel_tiling(%a: tensor<8x2xi8>) {
+  // expected-error @+1 {{sub-channel scales of shape [3, 2] do not tile dimension 0 of size 8 in blocks of 4}}
+  %0 = hip.storage_cast %a : tensor<8x2xi8> to tensor<8x2x!quant.uniform<i8:f32:{0:4, 1:1}, {{0.5, 0.5}, {0.5, 0.5}, {0.5, 0.5}}>>
+  return
+}
+
+// -----
+
+// 4-bit storage lives in an 8-bit tensor (the packed_int4 layout).
+
+func.func @storage_cast_i4_container(%a: tensor<8xi4>) {
+  // expected-error @+1 {{storage type 'i4' does not match '!quant.uniform<i4:f32, 5.000000e-01>' (expected 'i8')}}
+  %0 = hip.storage_cast %a : tensor<8xi4> to tensor<8x!quant.uniform<i4:f32, 0.5>>
+  return
+}
+
+// -----
+
+// The interface verifier checks operand shapes against per-axis types too.
+
+func.func @matmul_per_axis_shape(%ctx: !hip.context, %a: tensor<4x8xf32>,
+                                 %b: tensor<8x6x!quant.uniform<i8:f32:1, {0.5, 0.25}>>)
+    -> tensor<4x6xf32> {
+  %e = tensor.empty() : tensor<4x6xf32>
+  // expected-error @+1 {{per-axis type has 2 scales for dimension 1 of size 6}}
+  %m = hip.matmul(%ctx) ins(%a, %b : tensor<4x8xf32>, tensor<8x6x!quant.uniform<i8:f32:1, {0.5, 0.25}>>)
+      outs(%e : tensor<4x6xf32>) : tensor<4x6xf32>
+  return %m : tensor<4x6xf32>
+}
+
+// -----
+
+// After legalization the `quant_types` entry is checked against the storage
+// operand's shape.
+
+func.func @matmul_attr_per_axis_shape(%ctx: !hip.context, %a: memref<4x8xf32>,
+                                      %b: memref<8x6xi8>, %out: memref<4x6xf32>) {
+  // expected-error @+1 {{per-axis type has 2 scales for dimension 1 of size 6}}
+  hip.matmul(%ctx) ins(%a, %b : memref<4x8xf32>, memref<8x6xi8>)
+      outs(%out : memref<4x6xf32>)
+      {quant_types = [f32, !quant.uniform<i8:f32:1, {0.5, 0.25}>, f32]}
+  return
+}
