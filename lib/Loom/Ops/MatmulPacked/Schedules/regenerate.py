@@ -3,15 +3,24 @@
 # Copyright (C) 2026 Advanced Micro Devices, Inc. All rights reserved.
 # Licensed under the MIT License.
 #
-"""Regenerate the shipped schedule tables from tuning/sources (see README.md).
+"""Regenerate the shipped schedule tables from sources/ (see README.md).
 
 Each table holds one format-blind schedule per output policy: groups keyed by
 (N, K) whose ranges every encoding the recipes decode uses.
 
-  gfx1151.lut.json: FP32 from the T40 timings (measured with Q4_K weights),
-      generated with the per-band noise thresholds, midpoint row-count
-      ranges (schedule_interpolate.py) and the midpoint and forward margins.
-      FP16 keeps the built-in schedule.
+  gfx1151.lut.json: FP32 from the T48 timings of five training encodings
+      (Q4_K, IQ2_XXS, Q1_0, IQ1_S, Q6_K), generated with the measured
+      per-band noise thresholds, midpoint row-count ranges
+      (schedule_interpolate.py), the midpoint and forward margins, and the
+      table shipped before as --previous (sources/gfx1151-f32-t40.lut.json):
+      an entry stays only where it beats every encoding's built-in schedule
+      beyond the noise and no encoding is slower than with the previous
+      choice. Below M = 9 every shape keeps the shipped choice. A range is
+      forwarded to shapes the table does not list only where its winner beat
+      every encoding's built-in schedule by the forward margin. At the row counts in sources/gfx1151-f32-t48-keep.jsonl, where
+      diff-timings of eleven and then fourteen decoders found the new choice
+      slower in both orders on replay, the previous choice stays. FP16 keeps
+      the built-in schedule.
   gfx1201.lut.json: FP32 from the T48 timings of five encodings (Q4_K,
       IQ2_XXS, Q1_0, IQ1_S and Q6_K weights; the corpus row counts plus M = 2 to
       14), with their pooled noise thresholds, midpoint ranges and the
@@ -36,8 +45,9 @@ import json
 from pathlib import Path
 import sys
 
-TUNING = Path(__file__).resolve().parent
-sys.path.insert(0, str(TUNING.parents[2] / "Schedules"))
+# The packed-matmul schedule folder: tables, rules, sources and the generator.
+SCHEDULES = Path(__file__).resolve().parent
+sys.path.insert(0, str(SCHEDULES / "generator"))
 
 from schedule_generate import (  # noqa: E402
     NoiseBands,
@@ -54,10 +64,7 @@ from schedule_table import (  # noqa: E402
     read_tables,
 )
 
-SOURCES = TUNING / "sources"
-# T40 FP32 winner and default repeats, nearest-rank p95 of the run-to-run
-# change, below and from M = 16.
-T40_BANDS = NoiseBands(epsilons=[0.0332, 0.05], edges=[16])
+SOURCES = SCHEDULES / "sources"
 # One margin rule for both processors, chosen on the T41 corpus timings
 # (README.md): narrow wins serve only their own M and shape.
 MIDPOINT_MARGIN = 0.15
@@ -66,8 +73,26 @@ FORWARD_MARGIN = 0.4
 # point, pooled per band; nearest-rank p95 as for T40, rounded up.
 T48_EPSILONS = [0.0440, 0.0377]
 T48_BANDS = NoiseBands(epsilons=T48_EPSILONS, edges=[16])
-# The weights each source's timings were measured with.
-MEASURED_WITH = "q4_K"
+# T48 FP32 noise thresholds for the gfx1151 sweeps, below and from M = 16:
+# nearest-rank p95 of the built-in schedule's repeat-to-repeat change at 1,345
+# repeated points, pooled over the Q4_K, IQ2_XXS, Q1_0 and IQ1_S sweeps.
+GFX1151_EPSILONS = [0.0373, 0.0362]
+GFX1151_BANDS = NoiseBands(epsilons=GFX1151_EPSILONS, edges=[16])
+# One gfx1151 FP32 schedule serves every format. These encodings cover the
+# built-in FP32 kernel families at small M on gfx1151: native-block row tiles
+# (Q4_K, Q1_0), split-half row tiles (Q6_K), staged-codebook row tiles
+# (IQ2_XXS) and grouped-scale codebook rows (IQ1_S).
+GFX1151_ENCODINGS = ["q4_K", "iq2_xxs", "q1_0", "iq1_s", "q6_K"]
+GFX1151_PREVIOUS = "gfx1151-f32-t40.lut.json"
+GFX1151_KEEP = "gfx1151-f32-t48-keep.jsonl"
+# Below M = 9 every listed shape keeps the shipped table's choice and forward
+# mark (schedule_generate.py --previous-below), so small-M launches equal the
+# shipped table's at every shape: the square32-or-built-in choice at M = 3 to 5
+# differs between formats from shape to shape. A new range is forwarded only
+# where its winner beat every encoding's built-in schedule by the forward
+# margin (schedule_generate.py --forward-every): an M = 128 win carried by the
+# IQ formats lost for Q4_K and Q6_K at a neighbouring K.
+GFX1151_PREVIOUS_BELOW = 9
 # One gfx1201 FP32 schedule serves every format. These encodings cover the
 # built-in FP32 kernel families at small M: row tiles (Q4_K, Q1_0), codebook
 # row tiles (IQ2_XXS), ordinary rows (IQ1_S) and split-half row tiles (Q6_K).
@@ -114,28 +139,44 @@ EMPTY = {"configs": [], "groups": []}
 
 
 def gfx1151():
-    timings = SOURCES / "gfx1151-q4_K-f32-t40.jsonl.gz"
-    measured, defaults = read_measurements(read_lines(timings))
+    timings = [f"gfx1151-{encoding}-f32-t48.jsonl.gz" for encoding in GFX1151_ENCODINGS]
+    lines = [line for name in timings for line in read_lines(SOURCES / name)]
+    measured, defaults = read_measurements(lines)
     f32 = json.loads(
         generate(
             "gfx1151",
             {},
             measured,
             defaults,
-            T40_BANDS,
+            GFX1151_BANDS,
             m_rule="midpoint",
             forward_margin=FORWARD_MARGIN,
             midpoint_margin=MIDPOINT_MARGIN,
+            previous=_read(GFX1151_PREVIOUS),
+            keep=read_keep(SOURCES / GFX1151_KEEP),
+            forward_every=True,
+            previous_below=GFX1151_PREVIOUS_BELOW,
         )
     )["policies"][F32_POLICY]
     provenance = {
         "f16": "built-in schedule only",
         "f32": {
-            "measured_with": MEASURED_WITH,
-            "source": _read("gfx1151-q4_K-f32-t40.provenance.json"),
-            "source_sha256": _sha256(timings.name),
-            "generated": "schedule_generate.py --epsilon 0.0332 0.05 --band-edges 16 "
-            "--m-rule midpoint --midpoint-margin 0.15 --forward-margin 0.4",
+            "measured_with": GFX1151_ENCODINGS,
+            "source": _read("gfx1151-f32-t48.provenance.json"),
+            "source_sha256": {name: _sha256(name) for name in timings},
+            "previous": GFX1151_PREVIOUS,
+            "previous_sha256": _sha256(GFX1151_PREVIOUS),
+            "keep": GFX1151_KEEP,
+            "keep_sha256": _sha256(GFX1151_KEEP),
+            "generated": "schedule_generate.py --epsilon {:.4f} {:.4f} --band-edges 16 "
+            "--m-rule midpoint --midpoint-margin 0.15 --forward-margin 0.4 "
+            "--forward-every --previous-below {} --previous sources/{} "
+            "--keep sources/{}".format(
+                *GFX1151_EPSILONS,
+                GFX1151_PREVIOUS_BELOW,
+                GFX1151_PREVIOUS,
+                GFX1151_KEEP,
+            ),
         },
     }
     return _finish("gfx1151", provenance, {POLICY: EMPTY, F32_POLICY: f32})
@@ -184,7 +225,7 @@ def main():
     args = parser.parse_args()
     stale = []
     for processor, build in (("gfx1151", gfx1151), ("gfx1201", gfx1201)):
-        path = TUNING / f"{processor}.lut.json"
+        path = SCHEDULES / f"{processor}.lut.json"
         text = build()
         if args.check:
             if not path.exists() or path.read_text() != text:

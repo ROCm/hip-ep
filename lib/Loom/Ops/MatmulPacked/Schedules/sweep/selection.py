@@ -24,12 +24,17 @@ repeats: the built-in record (build 0) at every point whose
 noise: per repeated point, |median(repeat 0) / median(repeat 1) - 1| of the
   built-in record; each band's threshold is the nearest-rank p95 over every
   repeated point of the band (M < 16 and M >= 16), pooled over the encodings.
-  Writes WORK/noise.json; the generator takes the two values as --epsilon."""
+  Writes WORK/noise.json; the generator takes the two values as --epsilon.
+
+Each stage reads the records through records.load, which refuses records of
+another measurement protocol."""
 
 import hashlib
 import json
 import math
 from collections import defaultdict
+
+import records
 
 T40_EPSILONS = {False: 0.0389, True: 0.0500}
 SPREAD = 0.10
@@ -39,15 +44,11 @@ BAND_EDGE = 16
 
 def _records(settings, encoding, repeats):
     path = settings.work / "runs" / encoding / "results.jsonl"
-    if not path.exists():
-        raise SystemExit(f"no sweep records for {encoding}: {path}")
-    out = []
-    for line in path.read_text().splitlines():
-        if line.strip():
-            record = json.loads(line)
-            if record["storage"] == "f32" and record["repeat"] in repeats:
-                out.append(record)
-    return out
+    return [
+        record
+        for record in records.load(path)
+        if record["storage"] == "f32" and record["repeat"] in repeats
+    ]
 
 
 def _write(path, rows):

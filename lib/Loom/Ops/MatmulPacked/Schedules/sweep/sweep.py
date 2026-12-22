@@ -17,7 +17,7 @@ work directory, and each is resumable:
   repeats   built-in points to time again (time --repeat 1)
   noise     the per-band noise thresholds from the repeats
   sources   <target>-<encoding>-f32-<tag>.jsonl.gz and the provenance, under
-            Tuning/sources, for regenerate.py
+            Schedules/sources, for regenerate.py
 
 Only time needs the GPU, and it needs it to itself. The other stages run on
 the CPU and must not run while time does on the same machine.
@@ -39,7 +39,7 @@ Settings file (JSON; paths relative to the file):
    "mlir_translate": ..., "clang": ..., "gguf_py": ...,
    "ggml_reference": ..., "rocprofv3": ..., "jobs": 8}  # optional
 
-See Tuning/README.md, "How to retune", for a whole retune."""
+See Schedules/README.md, "How to retune", for a whole retune."""
 
 import argparse
 import ast
@@ -50,7 +50,7 @@ from pathlib import Path
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))
 
-from config import RESAMPLES, SAMPLES, TUNING, Settings  # noqa: E402
+from config import RESAMPLES, SAMPLES, SCHEDULES, Settings  # noqa: E402
 
 
 def _list(text):
@@ -146,7 +146,7 @@ def main():
 
     p = stages.add_parser(
         "sources",
-        help="the generator's sources under Tuning/sources",
+        help="the generator's sources under Schedules/sources",
         description=_doc("sources"),
         formatter_class=argparse.RawDescriptionHelpFormatter,
     )
@@ -154,8 +154,8 @@ def main():
     p.add_argument(
         "--out",
         type=Path,
-        default=TUNING / "sources",
-        help="output directory (default: Tuning/sources)",
+        default=SCHEDULES / "sources",
+        help="output directory (default: Schedules/sources)",
     )
     p.add_argument("--encodings", help="comma-separated subset (default: all)")
 

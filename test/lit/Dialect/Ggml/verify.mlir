@@ -412,6 +412,16 @@ func.func @fill_value(%input: tensor<1x1x2x3xf32>) {
 
 // -----
 
+// A varying extent is repeated once: to a fixed extent it is not.
+
+func.func @repeat_varying_to_fixed(%input: tensor<1x1x?x4xf32>) {
+  // expected-error @below {{repeats a varying extent to a fixed one, or the other way}}
+  %0 = ggml.repeat %input : (tensor<1x1x?x4xf32>) -> tensor<1x1x8x4xf32>
+  return
+}
+
+// -----
+
 func.func @repeat_multiple(%input: tensor<1x1x2x3xf32>) {
   // expected-error @below {{requires each result extent a multiple of the input's}}
   %0 = ggml.repeat %input : (tensor<1x1x2x3xf32>) -> tensor<1x1x2x4xf32>
