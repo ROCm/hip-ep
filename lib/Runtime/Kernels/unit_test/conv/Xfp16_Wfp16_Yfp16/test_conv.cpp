@@ -6,10 +6,11 @@
  * 2-D, against a CPU reference accumulated in double from the rounded inputs.
  *
  * The shapes walk the fp16 dispatch: every tile of the 3x3 window kernel
- * (conv_window3x3_kernel), full and ragged, the shapes its gate turns away
- * (too few input channels, input channels not a multiple of 16, too few output
- * channels, a width that is not a multiple of 8, group 2, stride 2) and model
- * layers. The 3x3 window shapes get a split-K workspace, as under the EP, and
+ * (conv_window3x3_kernel), full and ragged, its stride-2 instance, the shapes
+ * its gate turns away (too few input channels, input channels not a multiple of
+ * 16, too few output channels, a width that is not a multiple of 8, group 2, a
+ * stride-2 width that is not a multiple of 8) and model layers. The 3x3 window
+ * shapes get a split-K workspace, as under the EP, and
  * the kernel decides whether to split. Every shape runs with and without bias;
  * the 3x3 window shapes also run with tensors one element off a 16-byte
  * boundary, which that kernel's vector loads cannot take.
@@ -94,6 +95,11 @@ constexpr Shape kShapes[] = {
     {1, 128, 256, 64, 48, 3, 1, 1, 1, "window3x3", 1}, // 128-row 16x16 tiles
     {1, 128, 256, 96, 32, 3, 1, 1, 1, "window3x3", 1}, // 128-row 8x32 strips
     {1, 128, 256, 96, 24, 3, 1, 1, 1, "window3x3", 1}, // 128-row 8x24 strips
+    {1, 128, 128, 16, 16, 3, 2, 1, 1, "window3x3s2", 1},  // stride 2, one image on an 8x8 tile
+    {2, 128, 64, 16, 16, 3, 2, 1, 1, "window3x3s2", 1},   // stride 2, two images per 8x8 tile
+    {1, 512, 128, 32, 32, 3, 2, 1, 1, "window3x3s2", 1},  // stride 2, one image, with prefetch
+    {2, 512, 128, 16, 16, 3, 2, 1, 1, "window3x3s2", 1},  // stride 2, two images, with prefetch
+    {1, 512, 64, 16, 16, 3, 2, 1, 1, "window3x3s2", 1},   // stride 2, one block: splits on any device
     {1, 64, 64, 16, 16, 3, 1, 1, 1, "window", 1},      // too few input channels
     {1, 128, 96, 24, 8, 3, 1, 1, 1, "window3x3", 2},   // one image, three 8x8 tiles down the map
     {2, 128, 64, 4, 8, 3, 1, 1, 1, "window3x3", 2},    // map shorter than the 8x8 tile
@@ -105,13 +111,18 @@ constexpr Shape kShapes[] = {
     {1, 128, 48, 16, 16, 3, 1, 1, 1, "window", 2},     // fewer than 64 output channels
     {1, 320, 4, 64, 64, 3, 1, 1, 1, "wmma", 2},        // SD UNet output conv, 320 -> 4
     {1, 256, 256, 16, 16, 3, 1, 1, 2, "window", 2},    // group 2
-    {1, 128, 128, 16, 16, 3, 2, 1, 1, "", 2},          // stride 2
+    {1, 128, 64, 40, 24, 3, 2, 1, 1, "window3x3s2", 2},   // stride 2, ragged output rows and columns
+    {3, 256, 200, 16, 16, 3, 2, 1, 1, "window3x3s2", 2},  // stride 2, odd batch, ragged channel block
+    {1, 128, 128, 12, 12, 3, 2, 1, 1, "", 2},          // stride 2, width not a multiple of 8
     {2, 1280, 1280, 8, 8, 3, 1, 1, 1, "window3x3", 3}, // SD1.5 UNet 8x8
     {1, 1280, 1280, 8, 8, 3, 1, 1, 1, "window3x3", 3}, // sd-turbo UNet 8x8
     {1, 640, 640, 32, 32, 3, 1, 1, 1, "window3x3", 3}, // sd-turbo UNet 32x32
     {1, 640, 640, 48, 48, 3, 1, 1, 1, "window3x3", 3}, // SD UNet at 768, 48x48
     {1, 512, 64, 40, 40, 3, 1, 1, 1, "window3x3", 3},  // yolov5lu 40x40
     {1, 256, 256, 80, 80, 3, 1, 1, 1, "window3x3", 3}, // yolov5lu 80x80
+    {2, 320, 320, 64, 64, 3, 2, 1, 1, "window3x3s2", 3},    // SD1.5 UNet downsample 64 -> 32
+    {2, 640, 640, 32, 32, 3, 2, 1, 1, "window3x3s2", 3},    // SD1.5 UNet downsample 32 -> 16
+    {2, 1280, 1280, 16, 16, 3, 2, 1, 1, "window3x3s2", 3},  // SD1.5 UNet downsample 16 -> 8
 };
 
 int64_t out_extent(int64_t in, int64_t k, int64_t stride, int64_t pad) {
@@ -611,9 +622,11 @@ bool run_case(const Shape &s, const ShapeData &d, int with_bias,
   const bool deterministic = status == 0 && first == second;
 
   // The 3x3 window kernel needs 16-byte aligned input and weights; turned
-  // away, a 3x3 unit-stride shape goes to the general window kernel.
+  // away, a 3x3 unit-stride shape goes to the general window kernel and a
+  // stride-2 one to the im2col WMMA tile.
   const std::string expect = !misaligned        ? s.expect
                              : !is_window3x3(s) ? ""
+                             : s.stride == 2    ? "wmma"
                                                 : "window";
   // Given a workspace, a 3x3 window shape splits or not by its grid against
   // the device (CU count and the kernel's VGPRs), so either pick passes.
@@ -708,7 +721,8 @@ bool run_path_coverage(const Picks &picks) {
   if (picks.empty())
     return true;
   bool ok = true;
-  for (const char *path : {"window3x3", "window3x3+splitk"}) {
+  for (const char *path : {"window3x3", "window3x3+splitk", "window3x3s2",
+                           "window3x3s2+splitk"}) {
     const bool ran = std::find(picks.begin(), picks.end(), path) != picks.end();
     std::cout << (ran ? "PASS" : "FAIL") << " path " << path
               << (ran ? " ran" : " did not run") << '\n';
