@@ -21,6 +21,7 @@
 //
 //===----------------------------------------------------------------------===//
 
+#include "hip/Compiler/WinogradKernel.h"
 #include "hip/Dialect/Hip/IR/HipConstantData.h"
 #include "hip/Dialect/Hip/IR/HipDialect.h"
 #include "hip/Dialect/Hip/Transforms/Passes.h"
@@ -78,11 +79,17 @@ bool isProfitable(int64_t inC, int64_t outC, int64_t height, int64_t width) {
 
 // A producer that the rocMLIR conv would read as a view (an upsample, a
 // transpose, a reshape or a slice) costs a copy when the conv runs on its own
-// kernel, which can outweigh the Winograd gain.
-bool isAbsorbedView(Value input) {
+// kernel, which can outweigh the Winograd gain. With `resizeInput` (the
+// default flow, which runs a hip.resize as its own kernel either way) an
+// upsample is not such a view.
+bool isAbsorbedView(Value input, bool resizeInput) {
   Operation *def = input.getDefiningOp();
-  return def && isa<ResizeOp, TransposeOp, tensor::ExtractSliceOp,
-                    tensor::ExpandShapeOp, tensor::CollapseShapeOp>(def);
+  if (!def)
+    return false;
+  if (isa<ResizeOp>(def))
+    return !resizeInput;
+  return isa<TransposeOp, tensor::ExtractSliceOp, tensor::ExpandShapeOp,
+             tensor::CollapseShapeOp>(def);
 }
 
 // The splat value of a constant with at most 64 elements.
@@ -213,7 +220,7 @@ Epilogue findEpilogue(ConvOp conv, bool fuseResidual) {
   // Same shape and type as the result (no broadcast); a view the rocMLIR
   // kernel would read in place would cost a copy here.
   if (!residual || residual.getType() != value.getType() ||
-      isAbsorbedView(residual))
+      isAbsorbedView(residual, /*resizeInput=*/false))
     return e;
   r.residual = residual;
   r.ops.push_back(user);
@@ -243,11 +250,30 @@ bool isSlicedGroup(ConvOp conv) {
          });
 }
 
+// Keep large maps with wide channels on the default flow's direct kernels.
+bool isProfitableDefaultFlow(int64_t inC, int64_t outC, int64_t height,
+                             int64_t width) {
+  return !(std::min(inC, outC) >= 512 && std::min(height, width) >= 256);
+}
+
+enum class Gate { RocMlir, Default, Mixed8, None };
+
+std::optional<Gate> parseGate(StringRef name) {
+  if (name == "rocmlir")
+    return Gate::RocMlir;
+  if (name == "default")
+    return Gate::Default;
+  if (name == "mixed8")
+    return Gate::Mixed8;
+  if (name == "none")
+    return Gate::None;
+  return std::nullopt;
+}
+
 // Whether an fp16 3x3 conv can and should run as a Winograd kernel: the
-// layout checks here, then the gate (isProfitable); the compiler chooses the
-// configuration (the rule). See "Eligibility and gate" in
-// docs/design/winograd-conv.md.
-bool isEligible(ConvOp conv) {
+// layout checks here, then `gate`; the compiler chooses the configuration (the
+// rule). See "Eligibility and gate" in docs/design/winograd-conv.md.
+bool isEligible(ConvOp conv, Gate gate, bool resizeInput) {
   auto input = dyn_cast<RankedTensorType>(conv.getInput().getType());
   auto weights = dyn_cast<RankedTensorType>(conv.getWeights().getType());
   auto output = dyn_cast<RankedTensorType>(conv.getOutput().getType());
@@ -272,7 +298,7 @@ bool isEligible(ConvOp conv) {
     if (!b || !b.getElementType().isF16())
       return false;
   }
-  if (isAbsorbedView(conv.getInput()) || isSlicedGroup(conv))
+  if (isAbsorbedView(conv.getInput(), resizeInput) || isSlicedGroup(conv))
     return false;
   // The kernel reads a few bytes around its input, so the input must sit in
   // a runtime pool (hip-winograd-guard-inputs). hip-pool-allocs only pools
@@ -291,16 +317,39 @@ bool isEligible(ConvOp conv) {
       12 * weights.getDimSize(0) * input.getDimSize(1) >= (int64_t{1} << 31))
     return false;
   ArrayRef<int64_t> x = input.getShape(), w = weights.getShape();
-  return isProfitable(x[1], w[0], x[2], x[3]);
+  switch (gate) {
+  case Gate::RocMlir:
+    return isProfitable(x[1], w[0], x[2], x[3]);
+  case Gate::Mixed8:
+    // Leave only these two extra shapes on hip.conv. The runtime selects
+    // the kernel; older builds without the tuned window3x3 prefer Winograd.
+    if (x[0] == 2 && x[2] == 8 && x[3] == 8 && w[0] == 1280 &&
+        (x[1] == 1280 || x[1] == 2560))
+      return false;
+    [[fallthrough]];
+  case Gate::Default:
+    return isProfitableDefaultFlow(x[1], w[0], x[2], x[3]);
+  case Gate::None:
+    return true;
+  }
+  return false;
 }
 
 struct WinogradConvPass : public impl::WinogradConvPassBase<WinogradConvPass> {
   using impl::WinogradConvPassBase<WinogradConvPass>::WinogradConvPassBase;
 
   void runOnOperation() override {
+    const std::string gateName = gate.getValue();
+    std::optional<Gate> parsedGate = parseGate(gateName);
+    if (!parsedGate) {
+      getOperation().emitError()
+          << "hip-winograd-conv: unknown gate '" << gateName
+          << "' (expected rocmlir, default, mixed8 or none)";
+      return signalPassFailure();
+    }
     SmallVector<ConvOp> convs;
     getOperation().walk([&](ConvOp op) {
-      if (isEligible(op))
+      if (isEligible(op, *parsedGate, resizeInput))
         convs.push_back(op);
     });
     IRRewriter rewriter(&getContext());
@@ -324,6 +373,9 @@ struct WinogradConvPass : public impl::WinogradConvPassBase<WinogradConvPass> {
         rewriter.eraseOp(conv);
       }
     }
+    if (assignConfigs && !convs.empty())
+      assignWinogradConfigs(getOperation(),
+                            logConfigs ? &llvm::errs() : nullptr);
   }
 };
 

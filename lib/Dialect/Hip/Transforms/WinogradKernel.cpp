@@ -69,11 +69,11 @@ WinogradConfig residualConfig(const WinogradConfig &c, int64_t channels) {
 
 } // namespace
 
-void assignWinogradConfigs(ModuleOp module, llvm::raw_ostream *log) {
-  MLIRContext *ctx = module.getContext();
+void assignWinogradConfigs(Operation *root, llvm::raw_ostream *log) {
+  MLIRContext *ctx = root->getContext();
   Type i64 = IntegerType::get(ctx, 64);
   llvm::StringSet<> logged;
-  module.walk([&](WinogradConvOp op) {
+  root->walk([&](WinogradConvOp op) {
     auto x = cast<ShapedType>(op.getInput().getType()).getShape();
     const int64_t k = cast<ShapedType>(op.getWeights().getType()).getDimSize(0);
     // A configuration already on the op (waves != 0) stays; the rest take

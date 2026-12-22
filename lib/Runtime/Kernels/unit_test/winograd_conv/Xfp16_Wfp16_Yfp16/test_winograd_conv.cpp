@@ -388,7 +388,8 @@ struct ResultRow {
 // The configuration that runs
 //===----------------------------------------------------------------------===//
 
-// The compiler's rule (pickWinogradInstance, lib/Compiler/WinogradKernel.cpp):
+// The compiler's rule (pickWinogradInstance,
+// lib/Dialect/Hip/Transforms/WinogradKernel.cpp):
 // 4 waves, 8 when N * C * K >= 1.5M; always fold-at-end and the T store.
 int rule_waves(const Shape &s) { return s.n * s.c * s.k >= 1500000 ? 8 : 4; }
 

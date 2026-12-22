@@ -682,11 +682,35 @@ def WinogradConvPass : Pass<"hip-winograd-conv", "mlir::func::FuncOp"> {
     compiler later picks the compiled instance by the shape rule
     (pickWinogradInstance). The pass runs first in the rocMLIR fusion passes
     when Winograd is on.
+
+    The default (non-rocMLIR) flow runs it in the ONNX-to-HIP tail with
+    `resize-input` and `assign-configs`: there a `hip.resize` is its own
+    kernel anyway, so a conv that reads one loses nothing by running as
+    Winograd, and no later step assigns the configuration. `gate` picks the
+    shape gate: `rocmlir` (isProfitable, measured against the tuned rocMLIR
+    conv), `default` (measured against the default flow's conv kernels; all
+    but both channel counts >= 512 at a side >= 256), `mixed8` (like
+    `default`, but also keep batch-2 8x8 convs with 1280 or 2560 input
+    channels and 1280 output channels on `hip.conv`) or `none` (every
+    eligible conv).
   }];
   let options = [
     Option<"fuseResidual", "fuse-residual", "bool", /*default=*/"true",
            "Take a residual add (with an optional scale before it and an "
-           "activation after it) into the op">
+           "activation after it) into the op">,
+    Option<"gate", "gate", "std::string", /*default=*/"\"rocmlir\"",
+           "Shape gate: rocmlir (against the rocMLIR conv), default "
+           "(against the default flow's conv kernels), mixed8 (keep two "
+           "8x8 shapes on hip.conv) or none (every eligible conv)">,
+    Option<"resizeInput", "resize-input", "bool", /*default=*/"false",
+           "Rewrite a conv that reads a hip.resize (the default flow runs "
+           "the resize as its own kernel)">,
+    Option<"assignConfigs", "assign-configs", "bool", /*default=*/"false",
+           "Pick each new op's compiled instance (assignWinogradConfigs) "
+           "here instead of in a later compiler step">,
+    Option<"logConfigs", "log-configs", "bool", /*default=*/"false",
+           "With assign-configs, print one [winograd] config line per "
+           "distinct conv to stderr">
   ];
   let dependentDialects = ["mlir::hip::HipDialect"];
 }
