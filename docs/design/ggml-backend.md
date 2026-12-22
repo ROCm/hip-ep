@@ -71,6 +71,9 @@ split by ggml-hip alone.
 
 ## What it takes
 
+Depthwise `CONV_2D_DW` accepts one kernel row of f32 or f16 taps, unit
+strides and no padding.
+
 It takes what Llama-style dense decoders (Llama, Mistral, Gemma 3, Phi-4) and
 mixtures of experts (Qwen3-30B-A3B, granite MoE, gpt-oss) need with `-fa on`:
 weights in any of GGML's block formats but the ternary ones
