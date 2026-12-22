@@ -118,7 +118,7 @@ class Encodings:
             values = rng.uniform(-1.0, 1.0, size=(count, k)).astype(np.float32) / 64
             part = np.zeros(count * (k // elements) * block_bytes, dtype=np.uint8)
             g._check(
-                g.lib.h2l_reference_quantize(
+                g.lib.loom_ggml_reference_quantize(
                     code,
                     values.ctypes.data_as(f32p),
                     ctypes.c_int64(count),
@@ -145,7 +145,7 @@ class Encodings:
         g = self.ggml()
         out = np.zeros((rows, k), dtype=np.float32)
         g._check(
-            g.lib.h2l_reference_decode(
+            g.lib.loom_ggml_reference_decode(
                 self.ggml_types[encoding],
                 flat.ctypes.data_as(ctypes.c_void_p),
                 ctypes.c_int64(rows),
