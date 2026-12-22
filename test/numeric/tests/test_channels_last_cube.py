@@ -819,7 +819,14 @@ class TestChannelsLastSwitch:
             print(
                 f"switch on: concat ops {concat}, kernel transposes {off[2]} -> {on[2]}"
             )
-            assert concat == 0, "the decoder conv was not split over its concat"
+            if winograd is None and params is not None and not has_view_reads(params):
+                # The decoder conv is a Winograd conv, and its upsampled half would not be one on an arch whose
+                # parameter set lists no view reads: the conv stays whole.
+                assert concat > 0, (
+                    "the decoder conv was split although a half loses Winograd"
+                )
+            else:
+                assert concat == 0, "the decoder conv was not split over its concat"
         if os.environ.get("HIPDNN_EP_ROCMLIR") != "1":
             pass  # the layout is a rocMLIR-path feature: only the result is compared on the default path
         elif winograd == "0":

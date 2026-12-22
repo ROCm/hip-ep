@@ -26,7 +26,7 @@ import pytest
 from onnx import TensorProto, helper, numpy_helper
 
 from framework.comparator import compare_outputs
-from framework.conv_layout_params import layout_set
+from framework.conv_layout_params import has_view_reads, layout_set
 from framework.onnx_utils import make_model_from_nodes
 
 pytestmark = pytest.mark.skipif(
@@ -242,15 +242,17 @@ class TestConcatSplit:
             )
             if (
                 kernel == 3
-                and not upsample
                 and _whole_conv_is_winograd(params, ca + cb, cout, h, w)
+                and (not upsample or not has_view_reads(params))
             ):
-                # The whole conv is a Winograd conv on this GPU. Both pieces
-                # read channel slices of one merged sibling conv, and a
-                # Winograd conv does not read a slice: split, the Winograd
-                # conv would become two direct convs, so it stays whole as a
-                # Winograd conv. Where the set's gate runs the whole conv
-                # direct (or the GPU has no Winograd by default), it is split.
+                # The whole conv is a Winograd conv on this GPU, and split, a
+                # half would not be one: without the upsample both pieces read
+                # channel slices of one merged sibling conv, which a Winograd
+                # conv does not read; with it, the upsampled piece is a view,
+                # which a Winograd conv reads only where the set lists the
+                # view reads. So it stays whole as a Winograd conv. Where the
+                # set's gate runs the whole conv direct (or the GPU has no
+                # Winograd by default), it is split.
                 assert _concat_ops(on[1]) > 0, (
                     "the conv was split although a piece loses Winograd"
                 )

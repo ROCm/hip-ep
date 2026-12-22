@@ -265,7 +265,7 @@ std::vector<ConvLayoutParams> buildTable() {
   // (gfx1170-gfx1172; by alias, kSetAliases): the set "none" with the layout
   // on by default. Validated layout only, 22 models with the layout forced
   // on against off: geomean 0.81 on gfx1152 and 0.815 on gfx1170. The rules
-  // of the direct convs (KYXC filters, carriers, the per-edge gate) are the
+  // of the direct convs (KYXC filters, carriers) are the
   // same on every arch, so the layout needs no other value here. Winograd
   // stays off by default. On gfx1150, gfx1152 and gfx1153 the Winograd
   // instances spill on the smaller register file, so the kernels are not
