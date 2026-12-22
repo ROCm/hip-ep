@@ -950,6 +950,18 @@ LogicalResult Symbolizer::deriveNode(Operation *op) {
     }
   }
 
+  // A permutation's strides are its operand's, relabelled: one its operand's
+  // dense layout leaves free stays free where it lands. Read before record():
+  // inserting the result may grow `derived` and move what `operands` points at.
+  unsigned permutedFree = 0;
+  auto permute = dyn_cast<PermuteOp>(op);
+  if (permute) {
+    const unsigned operandFree = operands.find(0)->second->freeStrides;
+    for (auto [source, destination] : llvm::enumerate(permute.getAxes()))
+      if (operandFree & (1u << source))
+        permutedFree |= 1u << cast<IntegerAttr>(destination).getInt();
+  }
+
   std::optional<std::optional<Shape>> strides;
   if (derivation.stridesPending)
     strides = std::optional<Shape>();
@@ -958,16 +970,8 @@ LogicalResult Symbolizer::deriveNode(Operation *op) {
   if (failed(record(result, std::move(derivation.shape), std::move(strides),
                     std::move(offset))))
     return failure();
-  // A permutation's strides are its operand's, relabelled: one its operand's
-  // dense layout leaves free stays free where it lands.
-  if (auto permute = dyn_cast<PermuteOp>(op)) {
-    const unsigned operandFree = operands.find(0)->second->freeStrides;
-    unsigned free = 0;
-    for (auto [source, destination] : llvm::enumerate(permute.getAxes()))
-      if (operandFree & (1u << source))
-        free |= 1u << cast<IntegerAttr>(destination).getInt();
-    derived[result].freeStrides |= free;
-  }
+  if (permute)
+    derived[result].freeStrides |= permutedFree;
   return success();
 }
 
