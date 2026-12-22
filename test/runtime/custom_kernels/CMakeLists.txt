@@ -4,8 +4,8 @@
 ##
 
 # The fp32 GEMV, packed-weight (products and rows), Q8_1, routing, token-major
-# GQA and gated delta rule kernels of custom_kernels_<arch> against host
-# references, on a gfx1151 GPU (exit 77: no such GPU, skipped).
+# GQA and gated delta rule kernels, and the fp64 reduce scratch contract, of
+# custom_kernels_<arch> against host references, on a gfx1151 GPU (exit 77: no such GPU, skipped).
 # Each slice a gfx1151 loads is tested: its own and the gfx11-generic one
 # release builds ship.
 
@@ -34,22 +34,29 @@ if(WIN32)
   endif()
 endif()
 
+# The reduce scratch contract is independent of ggml; the rest need the ggml
+# build.
+set(_custom_kernels_test_sources reduce_scratch_test.hip)
+if(HIPDNN_EP_BUILD_GGML)
+  list(APPEND _custom_kernels_test_sources
+    gated_delta_net_ggml_test.hip
+    gemv_f32_test.hip
+    kquant_get_rows_test.hip
+    kquant_matmul_test.hip
+    kquant_mul_mat_id_test.hip
+    kquant_small_block_test.hip
+    kquant_swiglu_test.hip
+    moe_route_test.hip
+    skip_rms_norm_q8_1_test.hip
+    strided_gather_test.hip
+    token_major_gqa_test.hip)
+endif()
+
 foreach(arch IN ITEMS gfx1151 gfx11-generic)
   if(NOT "${arch}" IN_LIST HIP_ARCHITECTURES OR NOT TARGET custom_kernels_${arch})
     continue()
   endif()
-  foreach(source IN ITEMS
-      gated_delta_net_ggml_test.hip
-      gemv_f32_test.hip
-      kquant_get_rows_test.hip
-      kquant_matmul_test.hip
-      kquant_mul_mat_id_test.hip
-      kquant_small_block_test.hip
-      kquant_swiglu_test.hip
-      moe_route_test.hip
-      skip_rms_norm_q8_1_test.hip
-      strided_gather_test.hip
-      token_major_gqa_test.hip)
+  foreach(source IN LISTS _custom_kernels_test_sources)
     get_filename_component(name "${source}" NAME_WE)
     set(target "${name}-${arch}")
     # hipcc defaults to C++14 on Windows, where MSVC's STL then hides the
