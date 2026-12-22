@@ -8,6 +8,7 @@
 #include "../op_profile.h"
 #include "error_check_macros.h"
 #include "hip_custom_kernels.h"
+#include "kv_mirror.h"
 #include "runtime_types.h"
 
 #include <algorithm>
@@ -308,5 +309,5 @@ extern "C" int wrap_linear_attention(
 
 cleanup:
   RUNTIME_DEBUG_LOG("[linear_attention] exit result=%d\n", result);
-  return result;
+  return hipdnn_ep_kv_mirror_after_layer(state, result, present_state);
 }
