@@ -265,6 +265,18 @@ __global__ void __launch_bounds__(kTopKSmallBlock)
       });
 }
 
+// K above the per-thread list size kTopKSmallMax stays exact in the two-pass
+// kernels as long as no thread is handed more than kTopKSmallMax candidates in
+// either pass: then every thread list holds its whole share and is never
+// truncated (chunk pass: kTopKChunk / block, merge pass: chunks * K / block).
+// That covers the low-rank candidate head of EAGLE-4 drafts (K = 128 over a
+// 248k vocab: 61 chunks, 31 candidates per thread in the merge).
+constexpr int64_t kTopKTwoPassMaxK = 256;
+
+// The merge keeps each round's winning index in shared memory and gathers the
+// output values after the last round, one load per thread. Reading a value
+// inside a round would make every round wait for a global load of a row that
+// is far larger than the cache (about 4 us at K = 32 over a 248k row).
 template <typename T>
 __global__ void __launch_bounds__(kTopKSmallBlock)
     topk_merge_pass_kernel(const T *__restrict__ data,
@@ -272,6 +284,7 @@ __global__ void __launch_bounds__(kTopKSmallBlock)
                            const int *__restrict__ cidx, T *__restrict__ values,
                            int64_t *__restrict__ indices, int64_t axis_size,
                            int n_per_row, int k) {
+  __shared__ int s_win[kTopKTwoPassMaxK];
   const int64_t row = blockIdx.x;
   const uint32_t *rk = ckey + row * n_per_row;
   const int *ri = cidx + row * n_per_row;
@@ -281,24 +294,19 @@ __global__ void __launch_bounds__(kTopKSmallBlock)
         key = rk[j];
         idx = ri[j];
       },
-      [&](int j, uint32_t, int idx) {
-        values[row * k + j] = data[row * axis_size + idx];
-        indices[row * k + j] = idx;
-      });
+      [&](int j, uint32_t, int idx) { s_win[j] = idx; });
+  __syncthreads();
+  for (int j = threadIdx.x; j < k; j += kTopKSmallBlock) {
+    const int idx = s_win[j];
+    values[row * k + j] = data[row * axis_size + idx];
+    indices[row * k + j] = idx;
+  }
 }
 
 static bool topk_small_last_axis_ok(const TopKGeom &geom) {
   return geom.k >= 2 && geom.k <= kTopKSmallMax && geom.k <= geom.axis_size &&
          geom.axis == geom.rank - 1 && geom.axis_size < INT32_MAX;
 }
-
-// K above the per-thread list size kTopKSmallMax stays exact in the two-pass
-// kernels as long as no thread is handed more than kTopKSmallMax candidates in
-// either pass: then every thread list holds its whole share and is never
-// truncated (chunk pass: kTopKChunk / block, merge pass: chunks * K / block).
-// That covers the low-rank candidate head of EAGLE-4 drafts (K = 128 over a
-// 248k vocab: 61 chunks, 31 candidates per thread in the merge).
-constexpr int64_t kTopKTwoPassMaxK = 256;
 
 static bool topk_two_pass_ok(const TopKGeom &geom) {
   if (geom.axis_size <= 2 * kTopKChunk || geom.num_rows > 65535)
