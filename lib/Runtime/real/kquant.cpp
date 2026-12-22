@@ -910,6 +910,34 @@ int wrap_ggml_dense_matmul(RuntimeState *state, const float *input,
     if (hip_ggml_narrow_matmul_supported(input, weight, rows, N, K, format))
       return hip_ggml_narrow_matmul(stream, input, weight, output, rows, N, K,
                                     format);
+    // Many rows by an f16 weight (a vision encoder's projections): the rows
+    // rounded to f16 and hipBLASLt's f16 product, as ggml-hip computes it,
+    // rather than an f32 product by the weight widened.
+    constexpr int64_t kHalfProductRows = 64;
+    if (weight_type == HIPDNN_EP_DATATYPE_HALF && rows >= kHalfProductRows) {
+      const size_t inputBytes = static_cast<size_t>(rows * K) * 2;
+      const size_t productBytes = static_cast<size_t>(rows * N) * 2;
+      // The product's start aligned for hipBLASLt.
+      const size_t productOffset = (inputBytes + 255) & ~size_t{255};
+      if (hipdnn_ep_state_ensure_matmul_dp4a_scratch(
+              state, productOffset + productBytes) != 0)
+        return -1;
+      auto *scratch =
+          static_cast<char *>(hipdnn_ep_state_get_matmul_dp4a_scratch(state));
+      if (!scratch)
+        return -1;
+      void *halfInput = scratch;
+      void *halfProduct = scratch + productOffset;
+      if (wrap_cast(state, const_cast<float *>(input), halfInput, rows * K,
+                    HIPDNN_EP_DATATYPE_FLOAT, HIPDNN_EP_DATATYPE_HALF) != 0 ||
+          wrap_hipblasLtMatmul(state, op_state_slot, halfInput, weight,
+                               halfProduct, rows, N, K, /*batch_count=*/1,
+                               /*elem_size=*/2, /*b_batch_stride=*/0,
+                               /*transA=*/0, /*transB=*/1) != 0)
+        return -1;
+      return wrap_cast(state, halfProduct, output, rows * N,
+                       HIPDNN_EP_DATATYPE_HALF, HIPDNN_EP_DATATYPE_FLOAT);
+    }
     const void *matrix = weight;
     if (!f32) {
       if (wrap_cast(state, const_cast<void *>(weight), widened, N * K,
