@@ -333,11 +333,9 @@ int plan_qdq(const char *name, const void *input, const void *scale,
     fprintf(stderr, "[custom_kernels] %s: null required argument\n", name);
     return -1;
   }
-  if (input_rank < 0 || input_rank > HIP_QDQ_MAX_RANK || scale_rank < 0 ||
-      scale_rank > HIP_QDQ_MAX_RANK) {
-    fprintf(stderr,
-            "[custom_kernels] %s: rank out of range (max=%d input=%d scale=%d)\n",
-            name, HIP_QDQ_MAX_RANK, input_rank, scale_rank);
+  if (input_rank < 0 || scale_rank < 0) {
+    fprintf(stderr, "[custom_kernels] %s: negative rank (input=%d scale=%d)\n",
+            name, input_rank, scale_rank);
     return -1;
   }
   if (block_size < 0) {
@@ -359,12 +357,6 @@ int plan_qdq(const char *name, const void *input, const void *scale,
     fprintf(stderr, "[custom_kernels] %s: scale tensor is empty\n", name);
     return -1;
   }
-
-  QdqDimsND input_nd = {}, scale_nd = {};
-  for (int d = 0; d < input_rank; ++d)
-    input_nd.v[d] = input_shape[d];
-  for (int d = 0; d < scale_rank; ++d)
-    scale_nd.v[d] = scale_shape[d];
 
   int mode;
   int64_t inner = 1;
@@ -432,6 +424,29 @@ int plan_qdq(const char *name, const void *input, const void *scale,
               "1-D per-axis scale, or block_size > 0 for blocked\n",
               name, scale_rank, (long long)scale_total, block_size);
       return -1;
+    }
+  }
+
+  // Only blocked indexing needs coordinates. For higher ranks, fold the
+  // matching dimensions on each side of the block axis after validating
+  // them individually. This preserves row-major offsets in both tensors.
+  QdqDimsND input_nd = {}, scale_nd = {};
+  if (mode == kQdqBlocked) {
+    if (input_rank <= HIP_QDQ_MAX_RANK) {
+      for (int d = 0; d < input_rank; ++d) {
+        input_nd.v[d] = input_shape[d];
+        scale_nd.v[d] = scale_shape[d];
+      }
+    } else {
+      int64_t prefix = 1, suffix = 1;
+      for (int d = 0; d < axis; ++d)
+        prefix *= input_shape[d];
+      for (int d = axis + 1; d < input_rank; ++d)
+        suffix *= input_shape[d];
+      input_nd = {{prefix, input_shape[axis], suffix}};
+      scale_nd = {{prefix, scale_shape[axis], suffix}};
+      input_rank = 3;
+      axis = 1;
     }
   }
 

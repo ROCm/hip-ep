@@ -156,9 +156,17 @@ mlir::LogicalResult DynamicQuantizeLinearToHip::matchAndRewrite(
     return rewriter.notifyMatchFailure(
         op, "DynamicQuantizeLinear input must be f32");
   if (!yType.getElementType().isUnsignedInteger(8) ||
-      yType.getShape() != inputType.getShape())
+      yType.getRank() != inputType.getRank())
     return rewriter.notifyMatchFailure(
         op, "DynamicQuantizeLinear y must be ui8 with the input shape");
+  // A producer may have refined the input since y was typed. createEmptyTensor
+  // takes dynamic sizes from the input, but each static y size must be proven.
+  for (auto [xDim, yDim] :
+       llvm::zip_equal(inputType.getShape(), yType.getShape())) {
+    if (!mlir::ShapedType::isDynamic(yDim) && yDim != xDim)
+      return rewriter.notifyMatchFailure(
+          op, "DynamicQuantizeLinear y has an incompatible static dimension");
+  }
   if (!scaleType.getElementType().isF32() || !isSingleElement(scaleType))
     return rewriter.notifyMatchFailure(
         op, "DynamicQuantizeLinear y_scale must be a single f32 element");
