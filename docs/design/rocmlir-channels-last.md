@@ -23,9 +23,9 @@ only variable it has.
 | Value | Meaning |
 |---|---|
 | unset | on (as `1`) on an arch whose parameter set has `layoutDefaultOn` (gfx1150-gfx1153, gfx1170-gfx1172, gfx1200, gfx1201; on gfx1150, gfx1152, gfx1153 and gfx1170-gfx1172 without Winograd by default); off on every other arch |
-| `0`, `off` | off: the module is the one built without the feature |
-| `1`, `on` | on: every tensor the rules below qualify is stored channels-last; a kernel without a tuned row is searched at session creation like any other kernel |
-| `force`, `force:<n>`, `<n>` | as `1`, with the smallest height x width `<n>` |
+| `0`, `false`, `off`, `no` (any case) | off: the module is the one built without the feature |
+| anything else (`1`, `on`, `true`, ...) | on, as for every switch of the EP: every tensor the rules below qualify is stored channels-last; a kernel without a tuned row is searched at session creation like any other kernel |
+| `<n>`, `force:<n>` (n >= 2) | on, with the smallest height x width `<n>` |
 
 With the switch on, every part below is on. No part has a variable of its
 own; a test reaches a single part through the pass options

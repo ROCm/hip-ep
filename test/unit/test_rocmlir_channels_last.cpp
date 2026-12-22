@@ -399,6 +399,17 @@ void testSetting() {
   checkSetting("force", 2);
   checkSetting("force:256", 256);
   checkSetting("65536", 65536);
+  // The shared on / off rule: the negatives in any case are off, anything
+  // else is on, also a value the parser does not know.
+  checkSetting("OFF", 0);
+  checkSetting("False", 0);
+  checkSetting("no", 0);
+  checkSetting(" 0 ", 0);
+  checkSetting("true", 2);
+  checkSetting("yes", 2);
+  checkSetting("ON", 2);
+  checkSetting("typo", 2);
+  checkSetting("force:junk", 2);
 }
 
 } // namespace

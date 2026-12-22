@@ -798,21 +798,16 @@ mlir::hip::RocMlirChannelsLastSetting
 mlir::hip::parseRocMlirChannelsLastSetting(llvm::StringRef value) {
   value = value.trim();
   RocMlirChannelsLastSetting setting;
-  auto minSpatialOf = [](llvm::StringRef text) {
-    int64_t minSpatial = 0;
-    if (text.trim().getAsInteger(10, minSpatial) || minSpatial <= 0)
-      return int64_t(0);
-    return minSpatial;
-  };
-  if (value.empty() || value == "0" || value.equals_insensitive("off") ||
-      value.equals_insensitive("false") || value.equals_insensitive("no"))
+  // The on / off rule of every switch (hip_value_is_on): empty, 0, false,
+  // off and no are off, anything else is on.
+  if (!hip_value_is_on(value.str()))
     return setting;
-  if (value == "1" || value.equals_insensitive("on") || value == "force") {
-    setting.minSpatial = kRocMlirChannelsLastMinSpatial;
-    return setting;
-  }
+  // On. Only a number, alone or after "force:", sets the smallest size.
+  setting.minSpatial = kRocMlirChannelsLastMinSpatial;
   value.consume_front("force:");
-  setting.minSpatial = minSpatialOf(value);
+  int64_t minSpatial = 0;
+  if (!value.getAsInteger(10, minSpatial) && minSpatial > 1)
+    setting.minSpatial = minSpatial;
   return setting;
 }
 

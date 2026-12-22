@@ -238,12 +238,13 @@ constexpr int64_t kRocMlirChannelsLastMinSpatial = 2;
 
 /// HIPDNN_EP_ROCMLIR_CHANNELS_LAST as the provider reads it. The provider
 /// takes "1" when the variable is unset and the arch's parameter set has
-/// layoutDefaultOn (ConvLayoutParams.h), else "0". Empty, "0" and "off" keep
-/// NCHW: the module is the one built without the pass. "1" and
-/// "on" turn the layout on: every tensor the pass's rules qualify is stored
-/// NHWC, and a kernel without a tuned row is searched at session creation
-/// like any other ("force" is the same; "force:<n>" / "<n>", n >= 2, also set
-/// the smallest height x width).
+/// layoutDefaultOn (ConvLayoutParams.h), else "0". The value follows the on /
+/// off rule of every switch (hip_value_is_on): empty, "0", "false", "off"
+/// and "no" (any case) keep NCHW, and the module is the one built without
+/// the pass; anything else turns the layout on. On, every tensor the pass's
+/// rules qualify is stored NHWC, and a kernel without a tuned row is searched
+/// at session creation like any other. "<n>" and "force:<n>", n >= 2, also
+/// set the smallest height x width.
 struct RocMlirChannelsLastSetting {
   int64_t minSpatial = 0;
 };
