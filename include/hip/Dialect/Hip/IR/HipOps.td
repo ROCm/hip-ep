@@ -5622,8 +5622,11 @@ def Hip_MlaAttentionOp : Hip_DpsOp_AutoReifyInfer<"mla_attention", "Output",
     `block_size`:
       * 0: fp16 [kv_lora_rank, num_heads * dim] (a MatMul weight).
       * > 0: int4 MatMulNBits [num_heads * dim, kv_lora_rank / block_size,
-        block_size / 2] with fp16 scales [num_heads * dim * blocks] and the
-        implicit zero point 8.
+        block_size / 2] with fp16 scales [num_heads * dim * blocks] and
+        optional zero points `k_b_zero_points` / `v_b_zero_points`, packed
+        two 4-bit values per byte as MatMulNBits stores them
+        (num_heads * dim * ceil(blocks / 2) uint8). Without them the zero
+        point is 8.
 
     The runtime picks the evaluation order per call from S: S > 1 expands
     K/V once and runs head_dim (qk_nope_dim + qk_rope_dim) attention, S == 1
@@ -5666,6 +5669,8 @@ def Hip_MlaAttentionOp : Hip_DpsOp_AutoReifyInfer<"mla_attention", "Output",
     Hip_TensorOrMemRef:$v_b,
     Optional<Hip_TensorOrMemRef>:$k_b_scales,
     Optional<Hip_TensorOrMemRef>:$v_b_scales,
+    Optional<Hip_TensorOrMemRef>:$k_b_zero_points,
+    Optional<Hip_TensorOrMemRef>:$v_b_zero_points,
     Optional<Hip_TensorOrMemRef>:$kv_seqlen,  // [B] i64
     Hip_TensorOrMemRef:$output,     // [B, S, num_heads * v_dim]
     I64Attr:$num_heads,
@@ -5682,6 +5687,8 @@ def Hip_MlaAttentionOp : Hip_DpsOp_AutoReifyInfer<"mla_attention", "Output",
         type($query) `,` type($cache) `,` type($k_b) `,` type($v_b) `)`
     (`k_b_scales` `(` $k_b_scales^ `:` type($k_b_scales) `)`)?
     (`v_b_scales` `(` $v_b_scales^ `:` type($v_b_scales) `)`)?
+    (`k_b_zero_points` `(` $k_b_zero_points^ `:` type($k_b_zero_points) `)`)?
+    (`v_b_zero_points` `(` $v_b_zero_points^ `:` type($v_b_zero_points) `)`)?
     (`kv_seqlen` `(` $kv_seqlen^ `:` type($kv_seqlen) `)`)?
     `outs` `(` $output `:` type($output) `)`
     attr-dict (`:` type($result_tensors)^)?

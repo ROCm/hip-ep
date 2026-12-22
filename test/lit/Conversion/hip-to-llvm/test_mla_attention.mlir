@@ -4,8 +4,9 @@
 // ============================================================================
 // TEST PURPOSE:
 // Verify hip.mla_attention lowers to a wrap_mla_attention call:
-// - 8 pointers (query, cache, k_b, v_b, k_b_scales, v_b_scales, kv_seqlen,
-//   output), null for absent optional operands
+// - 10 pointers (query, cache, k_b, v_b, k_b_scales, v_b_scales,
+//   k_b_zero_points, v_b_zero_points, kv_seqlen, output), null for absent
+//   optional operands
 // - the five geometry attributes, scale and block_size as constants
 // - batch and query length from query dims 0/1, cache length from cache dim 2
 // - shape_mismatch: runtime comparisons of every dim the verifier skips
@@ -15,7 +16,8 @@
 // RUN: hip-mlir-opt --assign-op-state-slots --convert-hip-to-llvm %s | FileCheck %s
 
 module {
-  // ===== int4 up-projections, valid-row count, dynamic lengths =====
+  // ===== int4 up-projections, k_b zero points, valid-row count, dynamic
+  // lengths =====
   func.func @mla_int4(%ctx: !hip.context,
                       %q: memref<1x?x4096xf16, 1>,
                       %cache: memref<1x1x?x320xf16, 1>,
@@ -23,6 +25,7 @@ module {
                       %vb: memref<4096x2x64xui8, 1>,
                       %ks: memref<2048x2xf16, 1>,
                       %vs: memref<4096x2xf16, 1>,
+                      %kz: memref<2048x1xui8, 1>,
                       %lengths: memref<1xi64, 1>,
                       %out: memref<1x?x4096xf16, 1>) {
     hip.mla_attention(%ctx)
@@ -31,6 +34,7 @@ module {
             memref<4096x2x64xui8, 1>)
         k_b_scales(%ks : memref<2048x2xf16, 1>)
         v_b_scales(%vs : memref<4096x2xf16, 1>)
+        k_b_zero_points(%kz : memref<2048x1xui8, 1>)
         kv_seqlen(%lengths : memref<1xi64, 1>)
         outs(%out : memref<1x?x4096xf16, 1>)
         {num_heads = 32 : i64, kv_lora_rank = 256 : i64, qk_nope_dim = 64 : i64,
@@ -53,8 +57,9 @@ module {
   // CHECK-NEXT: %[[QS:.*]] = llvm.extractvalue %{{[0-9]+}}[3, 1]
   // CHECK-NEXT: %[[NE:.*]] = llvm.icmp "ne" %[[OS]], %[[QS]] : i64
   // CHECK-NEXT: %[[MM:.*]] = llvm.zext %[[NE]] : i1 to i64
-  // CHECK-NEXT: llvm.call @wrap_mla_attention(%{{[^,]*}}, %{{[^,]*}}, %{{[^,]*}}, %{{[^,]*}}, %{{[^,]*}}, %{{[^,]*}}, %{{[^,]*}}, %{{[^,]*}}, %{{[^,]*}}, %{{[^,]*}}, %[[H]], %[[L]], %[[DN]], %[[R]], %[[DV]], %[[SCALE]], %[[BS]], %{{[^,]*}}, %{{[^,]*}}, %{{[^,]*}}, %[[MM]])
-  // CHECK-SAME: (!llvm.ptr, i32, !llvm.ptr, !llvm.ptr, !llvm.ptr, !llvm.ptr, !llvm.ptr, !llvm.ptr, !llvm.ptr, !llvm.ptr, i64, i64, i64, i64, i64, f32, i64, i64, i64, i64, i64) -> i32
+  // Absent v_b zero points are null:
+  // CHECK-NEXT: llvm.call @wrap_mla_attention(%{{[^,]*}}, %{{[^,]*}}, %{{[^,]*}}, %{{[^,]*}}, %{{[^,]*}}, %{{[^,]*}}, %{{[^,]*}}, %{{[^,]*}}, %{{[^,]*}}, %[[NULL]], %{{[^,]*}}, %{{[^,]*}}, %[[H]], %[[L]], %[[DN]], %[[R]], %[[DV]], %[[SCALE]], %[[BS]], %{{[^,]*}}, %{{[^,]*}}, %{{[^,]*}}, %[[MM]])
+  // CHECK-SAME: (!llvm.ptr, i32, !llvm.ptr, !llvm.ptr, !llvm.ptr, !llvm.ptr, !llvm.ptr, !llvm.ptr, !llvm.ptr, !llvm.ptr, !llvm.ptr, !llvm.ptr, i64, i64, i64, i64, i64, f32, i64, i64, i64, i64, i64) -> i32
 
   // ===== fp16 up-projections: no scales, no valid-row count =====
   func.func @mla_fp16(%ctx: !hip.context,
@@ -80,7 +85,7 @@ module {
   // CHECK-NEXT: %[[T:.*]] = llvm.mlir.constant(77 : i64) : i64
   // CHECK: %[[BS0:.*]] = llvm.mlir.constant(0 : i64) : i64
   // CHECK-NEXT: %[[NOMM:.*]] = llvm.mlir.constant(0 : i64) : i64
-  // CHECK-NEXT: llvm.call @wrap_mla_attention(%{{[^,]*}}, %{{[^,]*}}, %{{[^,]*}}, %{{[^,]*}}, %{{[^,]*}}, %{{[^,]*}}, %[[NULL2]], %[[NULL2]], %[[NULL2]], %{{[^,]*}}, %{{[^,]*}}, %{{[^,]*}}, %{{[^,]*}}, %{{[^,]*}}, %{{[^,]*}}, %{{[^,]*}}, %[[BS0]], %[[B]], %[[S]], %[[T]], %[[NOMM]])
+  // CHECK-NEXT: llvm.call @wrap_mla_attention(%{{[^,]*}}, %{{[^,]*}}, %{{[^,]*}}, %{{[^,]*}}, %{{[^,]*}}, %{{[^,]*}}, %[[NULL2]], %[[NULL2]], %[[NULL2]], %[[NULL2]], %[[NULL2]], %{{[^,]*}}, %{{[^,]*}}, %{{[^,]*}}, %{{[^,]*}}, %{{[^,]*}}, %{{[^,]*}}, %{{[^,]*}}, %[[BS0]], %[[B]], %[[S]], %[[T]], %[[NOMM]])
 
   // ===== every dim the verifier skips is compared at runtime =====
   func.func @mla_dynamic(%ctx: !hip.context,

@@ -275,15 +275,16 @@ module {
 
 // -----
 
-// ===== Negative: MatMulNBits up-projection with zero points =====
+// ===== MatMulNBits up-projection with packed uint8 zero points =====
 module {
   func.func @main_graph(%q: tensor<1x?x32xf16>, %cache: tensor<1x1x64x40xf16>,
                         %nonpad: tensor<1xi64>)
       -> tensor<1x?x32xf16> {
     // CHECK-LABEL: func.func @main_graph
-    // CHECK-NOT: hip.mla_attention
-    // CHECK: hip.gqa_cached
-    // CHECK-NOT: hip.mla_attention
+    // CHECK: hip.mla_attention(%{{.*}}) ins(%{{.*}}, %{{.*}}, %{{.*}}, %{{.*}} : tensor<1x?x32xf16>, tensor<1x1x64x40xf16>, tensor<16x2x8xui8>, tensor<32x2x8xui8>)
+    // CHECK-SAME: k_b_scales(%{{.*}} : tensor<16x2xf16>) v_b_scales(%{{.*}} : tensor<32x2xf16>) k_b_zero_points(%{{.*}} : tensor<16x1xui8>) kv_seqlen(
+    // CHECK-NOT: hip.gqa_cached
+    // CHECK-NOT: hip.matmul_nbits
     %c1 = "onnx.Constant"() {value = dense<1> : tensor<1xi64>} : () -> tensor<1xi64>
     %split = "onnx.Constant"() {value = dense<[32, 8]> : tensor<2xi64>} : () -> tensor<2xi64>
     %shkn = "onnx.Constant"() {value = dense<[0, 0, 2, 8]> : tensor<4xi64>} : () -> tensor<4xi64>

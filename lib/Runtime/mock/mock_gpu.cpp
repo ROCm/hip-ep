@@ -651,7 +651,8 @@ int wrap_group_query_attention_host_length(
 
 int wrap_mla_attention(RuntimeState *state, int op_state_slot, void *query,
                        void *cache, void *k_b, void *v_b, void *k_b_scales,
-                       void *v_b_scales, void *kv_seqlen, void *output,
+                       void *v_b_scales, void *k_b_zero_points,
+                       void *v_b_zero_points, void *kv_seqlen, void *output,
                        int64_t num_heads, int64_t kv_lora_rank,
                        int64_t qk_nope_dim, int64_t qk_rope_dim, int64_t v_dim,
                        float scale, int64_t block_size, int64_t batch,
@@ -664,6 +665,8 @@ int wrap_mla_attention(RuntimeState *state, int op_state_slot, void *query,
   (void)op_state_slot;
   (void)k_b_scales;
   (void)v_b_scales;
+  (void)k_b_zero_points;
+  (void)v_b_zero_points;
   MOCK_PRINT("[MOCK] wrap_mla_attention(num_heads=%lld, kv_lora_rank=%lld, "
              "qk_nope_dim=%lld, qk_rope_dim=%lld, v_dim=%lld, scale=%f, "
              "block_size=%lld, batch=%lld, seq_q=%lld, cache_seq=%lld, "
