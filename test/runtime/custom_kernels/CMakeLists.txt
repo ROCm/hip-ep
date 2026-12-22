@@ -45,8 +45,12 @@ if(HIPDNN_EP_BUILD_GGML)
     kquant_get_rows_test.hip
     kquant_matmul_test.hip
     kquant_mul_mat_id_test.hip
+    kquant_q8_output_test.hip
     kquant_small_block_test.hip
     kquant_swiglu_test.hip
+    quantize_q8_1_row_scaled_test.hip
+    quantize_q8_1_prologue_test.hip
+    row_program_test.hip
     moe_route_test.hip
     skip_rms_norm_q8_1_test.hip
     ssm_scan_test.hip
