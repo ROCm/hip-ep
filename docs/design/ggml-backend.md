@@ -288,11 +288,12 @@ Built with `HIPDNN_EP_BUILD_GGML`, where hip-ep keeps the like of it:
 ## The hip operations it lowers to
 
 For decode GEMVs, `hip.ggml_dense_matmul` can read a model's f32 weight
-from a bf16 copy (`narrow_weight`). It is off by default:
-`HIPDNN_EP_GGML_NARROW_WEIGHT_MB` is the memory all copies may take together,
-and a weight that does not fit stays f32. The op caches the copy for the
-session and refreshes it if the weight is in another allocation; a weight
-rewritten in place is not noticed. Larger products keep the f32 weight.
+from a bf16 copy (`narrow_weight`). `HIPDNN_EP_GGML_NARROW_WEIGHT_MB` is the
+memory all copies may take together (default 512; 0 turns them off), and a
+weight that does not fit stays f32. The op caches the copy for the session and
+refreshes it if the weight is in another allocation, but stops when code runs
+on several weights in turn. A weight rewritten in place is not noticed: turn
+the copies off for that. Larger products keep the f32 weight.
 
 `convert-ggml-to-hip` emits `hip` IR only. Besides hip-ep's element-wise,
 `rms_norm`, `rope`, `gather`, `cast`, `swiglu`, `matmul`, `top_k` and

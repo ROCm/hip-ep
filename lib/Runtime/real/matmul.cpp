@@ -120,11 +120,12 @@ struct MatmulAlgoTable {
 };
 
 // Device memory the bf16 copies of f32 weights may take together:
-// HIPDNN_EP_GGML_NARROW_WEIGHT_MB MiB, by default 0, no copies.
+// HIPDNN_EP_GGML_NARROW_WEIGHT_MB MiB, by default 512; 0 makes no copies.
 static size_t narrowWeightBudgetBytes() {
   static const size_t bytes = [] {
-    const int mebibytes =
-        atoi(hipdnn_ep::env_string("HIPDNN_EP_GGML_NARROW_WEIGHT_MB").c_str());
+    const std::string v =
+        hipdnn_ep::env_string("HIPDNN_EP_GGML_NARROW_WEIGHT_MB");
+    const int mebibytes = v.empty() ? 512 : atoi(v.c_str());
     return mebibytes > 0 ? static_cast<size_t>(mebibytes) << 20 : size_t{0};
   }();
   return bytes;
@@ -145,6 +146,7 @@ struct MatmulState : OpStateT<MatmulState> {
   unsigned long long narrowedBuffer = 0; // HIP's id of its allocation
   void *narrowed = nullptr;
   int64_t narrowedElements = 0;
+  int64_t narrowedReads = 0; // of this copy; -1 when no more are made
   MatmulState() {
     int dev = 0;
     hipGetDevice(&dev);
@@ -168,7 +170,7 @@ extern "C" const void *hipdnn_ep_matmul_narrowed_weight(RuntimeState *state,
                                                         int64_t elements) {
   MatmulState *op = MatmulState::get_op_state(state, slot);
   const size_t budget = narrowWeightBudgetBytes();
-  if (!op || !weight || elements <= 0 || budget == 0)
+  if (!op || !weight || elements <= 0 || budget == 0 || op->narrowedReads < 0)
     return nullptr;
   // Another weight may be loaded at a freed one's address: only the id of its
   // allocation tells them apart.
@@ -179,8 +181,18 @@ extern "C" const void *hipdnn_ep_matmul_narrowed_weight(RuntimeState *state,
     return nullptr;
   }
   if (op->narrowed && op->narrowedFrom == weight &&
-      op->narrowedBuffer == buffer && op->narrowedElements == elements)
+      op->narrowedBuffer == buffer && op->narrowedElements == elements) {
+    ++op->narrowedReads;
     return op->narrowed;
+  }
+  // Equal splits share their code: one that runs on several weights in turn
+  // would make a copy a run, which costs more than reading the f32 weight.
+  constexpr int64_t kReadsToPayOff = 8;
+  if (op->narrowed && op->narrowedReads < kReadsToPayOff) {
+    op->freeNarrowed();
+    op->narrowedReads = -1;
+    return nullptr;
+  }
   if (op->narrowedElements != elements) {
     op->freeNarrowed();
     const size_t bytes = static_cast<size_t>(elements) * 2;
@@ -201,6 +213,7 @@ extern "C" const void *hipdnn_ep_matmul_narrowed_weight(RuntimeState *state,
   }
   op->narrowedFrom = weight;
   op->narrowedBuffer = buffer;
+  op->narrowedReads = 1;
   return op->narrowed;
 }
 
