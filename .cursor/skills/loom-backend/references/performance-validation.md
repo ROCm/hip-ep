@@ -56,6 +56,9 @@ fresh set.
 
 ## 5. Comparison with llama.cpp's Vulkan backend
 
+`docs/design/packed-matmul-benchmarking.md` has the shapes, the protocol and
+the commands; the schedule sweep's `vulkan` and `compare` stages run it.
+
 - Same machine, shapes, formats, row counts and cold-weight protocol. Time
   Vulkan with GGML's perf logger, twice per point in separate processes, and
   keep the faster.

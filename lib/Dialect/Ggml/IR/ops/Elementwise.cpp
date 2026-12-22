@@ -22,7 +22,8 @@ namespace {
 /// the second's. Where the capture saw the two equal and the second spans
 /// more than one element, the first holds a single copy: a count of copies
 /// that moved with the request would have had to come out at exactly one for
-/// the captured request.
+/// the captured request. Where the first has one element, the second has
+/// one too, whatever moves its own extent.
 void constrainBroadcast(Value lhs, Value rhs, ShapeConstraints &constraints) {
   auto lhsType = dyn_cast<RankedTensorType>(lhs.getType());
   auto rhsType = dyn_cast<RankedTensorType>(rhs.getType());
@@ -30,6 +31,7 @@ void constrainBroadcast(Value lhs, Value rhs, ShapeConstraints &constraints) {
       rhsType.getRank() != kGgmlRank)
     return;
   for (unsigned dimension = 0; dimension < kGgmlRank; ++dimension) {
+    constraints.repeatInto(/*slot=*/1, dimension, /*otherSlot=*/0, dimension);
     // The tensor type spells GGML's dimensions outermost first.
     const int64_t lhsExtent = lhsType.getDimSize(kGgmlRank - 1 - dimension);
     const int64_t rhsExtent = rhsType.getDimSize(kGgmlRank - 1 - dimension);

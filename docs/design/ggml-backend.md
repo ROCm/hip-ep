@@ -75,7 +75,9 @@ weights in any of GGML's block formats but the ternary ones
 the I-quants IQ1_S to IQ4_XS, and Q4_0, Q4_1, Q5_0, Q5_1, Q8_0, IQ4_NL and
 MXFP4) or dense F32/F16 (experts: block formats only), F16 KV caches, and the
 operations `lib/HipepBackend/Ops.cpp` lists - `ADD`, `MUL`, `RMS_NORM`,
-`MUL_MAT` (by packed, F32, F16 or BF16 weights), `ROPE` (normal, NEOX and
+`MUL_MAT` (by packed, F32, F16 or BF16 weights; a packed weight of a matrix
+per head, a latent attention's, decoded each run for a dense batched
+product), `ROPE` (normal, NEOX and
 multi-section, with YaRN), `GLU` (SwiGLU, SWIGLU_OAI, GEGLU and GEGLU_ERF, of
 two operands or the halves of one), `GET_ROWS` (F32 or I32, F16 by one vector
 of indices, or the rows of one packed table, decoded), `SET_ROWS` (F32 rows
@@ -93,7 +95,8 @@ the picked blocks' cells, a scatter of the picks into each row), and
 hyper-connections' `DSV4_HC_PRE` and `DSV4_HC_POST` (the streams mixed into a
 block's input and its output back into them, as `hip.hyper_connection_pre_mix`
 and `hip.hyper_connection_post_mix`); and hybrid models' recurrent layers
-(Qwen3.5/3.6): `SSM_CONV`, `GATED_DELTA_NET` (a gate per value head), `UNARY`
+(Qwen3.5/3.6, Mamba-2): `SSM_CONV`, `GATED_DELTA_NET` (a gate per value head),
+`SSM_SCAN` (one decay a head, states of up to 256), `UNARY`
 (SiLU, sigmoid, softplus, exp, neg, tanh, abs, sign, ReLU, GELU, floor,
 ceil), `CONT`, `CPY`, `FILL` (F32 or F16), `CONCAT` and `ARANGE`, their states
 updated in place; and `SQR`, `SQRT`, `LOG` and `POOL_1D` (windows that tile a

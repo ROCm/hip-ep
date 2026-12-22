@@ -5,11 +5,11 @@ Licensed under the MIT License.
 # Schedules, tables and tuning
 
 `lib/Loom/Ops/MatmulPacked/Schedules/README.md` is the reference for the
-shipped tables, their generator commands and their scores; read it before
-retuning. Each operator keeps its schedules in its own `Ops/<Name>/Schedules`
-folder (tables, target rules, sources, generator, sweep and the
-`schedules.cmake` that packages them under the operator's recipe directory);
-a new operator adds its own folder instead of sharing packed matmul's.
+shipped tables and their generator commands; read it before retuning. Each
+operator keeps its schedules in its own `Ops/<Name>/Schedules` folder (tables,
+target rules, sources, generator, sweep and the `schedules.cmake` that
+packages them under the operator's recipe directory); a new operator adds its
+own folder instead of sharing packed matmul's.
 
 ## How a kernel is chosen
 
