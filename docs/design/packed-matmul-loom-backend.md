@@ -4,6 +4,10 @@ Licensed under the MIT License.
 -->
 # Packed matmul and Loom as a compiler backend
 
+This note covers packed matmul, the backend's first operator. The backend's
+architecture, the rules every change keeps, schedules, validation and the
+plan for further operators are in [loom-backend.md](loom-backend.md).
+
 ## Motivation
 
 GGUF models store most projection weights in one of 27 block-quantized
@@ -213,4 +217,7 @@ FP16 and FP32 output use separate kernel families today.
   `hip.matmul_packed`; the op and the execution path are frontend-neutral.
 - Fused epilogues and Loom for other operators (attention, MoE); the image
   and launcher are designed so they can follow without changing this series.
-- Windows: Loom-compiled images are Linux-only at first.
+  [loom-backend.md](loom-backend.md#scaling-the-backend) describes the
+  operator providers, the general image and the order of the work.
+- Windows: Loom-compiled images are Linux-only at first; the remaining work is
+  listed in [loom-backend.md](loom-backend.md#windows).
