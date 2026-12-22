@@ -27,6 +27,9 @@
 //                     would lose Winograd (a resize is a view it does not
 //                     read); with view-read=linear the resize is a producer,
 //                     both halves keep Winograd, and the conv is split
+// 11. chained        - the result of one split conv is a piece of the next
+//                     one's concat: both are split, and the second reads the
+//                     sum that replaced the first
 // ============================================================================
 
 // RUN: hip-mlir-opt %s --split-input-file --hip-split-conv-over-concat | FileCheck %s --check-prefixes=CHECK,PLAIN
@@ -275,4 +278,39 @@ func.func @linear_upsample(%ctx: !hip.context, %a: tensor<1x64x96x96xf16>,
       {kernel_shape = [3, 3], strides = [1, 1], pads = [1, 1, 1, 1],
        dilations = [1, 1], group = 1 : i64} : tensor<1x96x96x96xf16>
   return %c : tensor<1x96x96x96xf16>
+}
+
+// -----
+
+// CHECK-LABEL: func.func @chained
+// CHECK-SAME: %[[A:[a-z0-9]+]]: tensor<1x16x24x32xf16>, %[[B:[a-z0-9]+]]: tensor<1x32x24x32xf16>, %[[C:[a-z0-9]+]]: tensor<1x48x24x32xf16>
+// CHECK-NOT: hip.concat
+// CHECK: %[[T1:.*]] = hip.conv(%{{.*}}) ins(%[[A]], %{{.*}} : tensor<1x16x24x32xf16>, tensor<64x16x1x1xf16>)
+// CHECK: %[[L1:.*]] = hip.conv(%{{.*}}) ins(%[[B]], %{{.*}} : tensor<1x32x24x32xf16>, tensor<64x32x1x1xf16>)
+// CHECK: %[[Y1:.*]] = hip.add(%{{.*}}) ins(%[[L1]], %[[T1]] :
+// CHECK: %[[T2:.*]] = hip.conv(%{{.*}}) ins(%[[Y1]], %{{.*}} : tensor<1x64x24x32xf16>, tensor<16x64x1x1xf16>)
+// CHECK: %[[L2:.*]] = hip.conv(%{{.*}}) ins(%[[C]], %{{.*}} : tensor<1x48x24x32xf16>, tensor<16x48x1x1xf16>)
+// CHECK: %[[Y2:.*]] = hip.add(%{{.*}}) ins(%[[L2]], %[[T2]] :
+// CHECK: return %[[Y2]]
+func.func @chained(%ctx: !hip.context, %a: tensor<1x16x24x32xf16>,
+                   %b: tensor<1x32x24x32xf16>, %c: tensor<1x48x24x32xf16>) -> tensor<1x16x24x32xf16> {
+  %w1 = hip.constant {value = dense<0.5> : tensor<64x48x1x1xf16>} : tensor<64x48x1x1xf16>
+  %e1 = tensor.empty() : tensor<1x48x24x32xf16>
+  %k1 = hip.concat(%ctx) ins(%a, %b : tensor<1x16x24x32xf16>, tensor<1x32x24x32xf16>)
+      outs(%e1 : tensor<1x48x24x32xf16>) {axis = 1 : i64} : tensor<1x48x24x32xf16>
+  %i1 = tensor.empty() : tensor<1x64x24x32xf16>
+  %y1 = hip.conv(%ctx) ins(%k1, %w1 : tensor<1x48x24x32xf16>, tensor<64x48x1x1xf16>)
+      outs(%i1 : tensor<1x64x24x32xf16>)
+      {kernel_shape = [1, 1], strides = [1, 1], pads = [0, 0, 0, 0],
+       dilations = [1, 1], group = 1 : i64} : tensor<1x64x24x32xf16>
+  %w2 = hip.constant {value = dense<0.25> : tensor<16x112x1x1xf16>} : tensor<16x112x1x1xf16>
+  %e2 = tensor.empty() : tensor<1x112x24x32xf16>
+  %k2 = hip.concat(%ctx) ins(%y1, %c : tensor<1x64x24x32xf16>, tensor<1x48x24x32xf16>)
+      outs(%e2 : tensor<1x112x24x32xf16>) {axis = 1 : i64} : tensor<1x112x24x32xf16>
+  %i2 = tensor.empty() : tensor<1x16x24x32xf16>
+  %y2 = hip.conv(%ctx) ins(%k2, %w2 : tensor<1x112x24x32xf16>, tensor<16x112x1x1xf16>)
+      outs(%i2 : tensor<1x16x24x32xf16>)
+      {kernel_shape = [1, 1], strides = [1, 1], pads = [0, 0, 0, 0],
+       dilations = [1, 1], group = 1 : i64} : tensor<1x16x24x32xf16>
+  return %y2 : tensor<1x16x24x32xf16>
 }

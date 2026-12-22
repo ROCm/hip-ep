@@ -206,17 +206,15 @@ struct SplitConvOverConcatPass
   }
 
   void runOnOperation() override {
-    struct Candidate {
-      ConvOp conv;
-      ChannelConcat concat;
-      bool winogradForm;
-    };
-    SmallVector<Candidate, 0> candidates;
+    // Only the convs are kept from this walk. A split replaces its conv, and
+    // the result of that conv can be a piece of a later candidate's concat, so
+    // the pieces are matched again when the candidate's turn comes.
+    SmallVector<ConvOp> candidates;
     if (split)
       getOperation().walk([&](ConvOp conv) {
         bool winogradForm = false;
-        if (std::optional<ChannelConcat> concat = match(conv, winogradForm))
-          candidates.push_back({conv, *concat, winogradForm});
+        if (match(conv, winogradForm))
+          candidates.push_back(conv);
       });
     IRRewriter rewriter(&getContext());
     unsigned split = 0, splitWinogradForm = 0, kept = 0;
@@ -224,8 +222,11 @@ struct SplitConvOverConcatPass
       return winogradConvEligible(op, viewRead, viewMinSpatial, layoutParams,
                                   channelsLastGate, leaving);
     };
-    for (Candidate &candidate : candidates) {
-      ConvOp conv = candidate.conv;
+    for (ConvOp conv : candidates) {
+      bool winogradForm = false;
+      const std::optional<ChannelConcat> concat = match(conv, winogradForm);
+      if (!concat)
+        continue;
       // Whether the conv as it is runs as a Winograd conv; then the halves
       // must too.
       const bool wholeWinograd = winograd && takesWinograd(conv, {});
@@ -249,16 +250,14 @@ struct SplitConvOverConcatPass
       }
       ArrayRef<int64_t> w = weightsType.getShape();
       const int64_t c0 =
-          cast<RankedTensorType>(candidate.concat.first.getType())
-              .getDimSize(1);
+          cast<RankedTensorType>(concat->first.getType()).getDimSize(1);
       const int64_t c1 = w[1] - c0;
       if (verbose)
         llvm::errs() << "[concat-split] site " << c0 << "+" << c1 << "->"
                      << w[0] << " " << w[2] << "x" << w[3] << " @"
                      << resultType.getDimSize(2) << "x"
                      << resultType.getDimSize(3)
-                     << (candidate.winogradForm ? ", Winograd form" : "")
-                     << "\n";
+                     << (winogradForm ? ", Winograd form" : "") << "\n";
       Location loc = conv.getLoc();
       rewriter.setInsertionPoint(conv);
       auto filter = [&](int64_t begin, int64_t count) -> Value {
@@ -275,12 +274,10 @@ struct SplitConvOverConcatPass
       // reader takes through a view (an upsample) when exactly one is,
       // else the first.
       const bool secondIsPartial =
-          isa_and_present<ResizeOp>(candidate.concat.second.getDefiningOp()) &&
-          !isa_and_present<ResizeOp>(candidate.concat.first.getDefiningOp());
-      Value partialInput =
-          secondIsPartial ? candidate.concat.second : candidate.concat.first;
-      Value finalInput =
-          secondIsPartial ? candidate.concat.first : candidate.concat.second;
+          isa_and_present<ResizeOp>(concat->second.getDefiningOp()) &&
+          !isa_and_present<ResizeOp>(concat->first.getDefiningOp());
+      Value partialInput = secondIsPartial ? concat->second : concat->first;
+      Value finalInput = secondIsPartial ? concat->first : concat->second;
       Value partialFilter = secondIsPartial ? filter(c0, c1) : filter(0, c0);
       Value finalFilter = secondIsPartial ? filter(0, c0) : filter(c0, c1);
 
@@ -302,7 +299,7 @@ struct SplitConvOverConcatPass
       // A Winograd-form partial conv gets a zero bias: the Winograd
       // instances built for a shape class need one, and it adds nothing.
       Value partialBias;
-      if (candidate.winogradForm && conv.getBias()) {
+      if (winogradForm && conv.getBias()) {
         auto biasType =
             RankedTensorType::get({w[0]}, weightsType.getElementType());
         SmallVector<char> zeros(static_cast<size_t>(w[0]) * elementBytes, 0);
@@ -320,8 +317,8 @@ struct SplitConvOverConcatPass
                       ->getResult(0);
       // The halves as they are after the split: the conv and the concat
       // are about to go.
-      SmallVector<Operation *, 4> leaving(candidate.concat.ops.begin(),
-                                          candidate.concat.ops.end());
+      SmallVector<Operation *, 4> leaving(concat->ops.begin(),
+                                          concat->ops.end());
       leaving.push_back(conv);
       if (wholeWinograd &&
           (!takesWinograd(partial.getDefiningOp<ConvOp>(), leaving) ||
@@ -344,13 +341,13 @@ struct SplitConvOverConcatPass
       }
       rewriter.replaceOp(conv, sum);
       // The concat, which the conv alone read.
-      for (Operation *op : candidate.concat.ops) {
+      for (Operation *op : concat->ops) {
         if (!op->use_empty())
           break;
         rewriter.eraseOp(op);
       }
       ++split;
-      splitWinogradForm += candidate.winogradForm ? 1 : 0;
+      splitWinogradForm += winogradForm ? 1 : 0;
     }
     if (stripDerived)
       stripDerivedMarks(getOperation());
