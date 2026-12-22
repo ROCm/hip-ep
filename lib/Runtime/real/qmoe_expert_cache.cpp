@@ -487,6 +487,8 @@ size_t reclaim(RuntimeState *state, size_t bytes) {
   if (victim < 0) {
     return 0;
   }
+  // Until the pool is rebuilt, the pin thread would see its bytes as free.
+  c->pin_stop.store(true, std::memory_order_release);
   // Earlier calls' kernels and slot uploads may still use the pool. Uploads
   // run on copy_stream, which the state stream does not wait on after a
   // failed prepare.
@@ -605,9 +607,12 @@ void pinTables(Cache *c) {
   for (int64_t n = 0;
        n < c->host_nodes && !c->pin_stop.load(std::memory_order_relaxed); ++n) {
     // Transient allocations made since the budget was planned count too.
-    // hipHostFree does not give the shared segment back, so a pinned copy is
-    // never reclaimed and only pinned while the segment keeps its reserve.
     const int64_t headroom = hipdnn_ep_state_igpu_shared_headroom(c->state);
+    // A reclaim stops pinning before it frees a pool, so a headroom that
+    // already counts the freed pool comes with the stop.
+    if (c->pin_stop.load(std::memory_order_acquire)) {
+      return;
+    }
     if (headroom >= 0 &&
         headroom - static_cast<int64_t>(c->host_table_bytes) < kReserveBytes) {
       fprintf(stderr,
