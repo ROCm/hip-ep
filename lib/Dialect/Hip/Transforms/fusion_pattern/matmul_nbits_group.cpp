@@ -77,8 +77,12 @@ constexpr int64_t kEpilogueSiluMul = 1;
 
 /// A projection the grouped kernel can serve: int4 weights, symmetric or with
 /// packed uint8 zero points, an fp16 activation and a single tensor result.
+/// A hip-qmoe-next-router guess stays out: the runtime skips it when the
+/// expert cache would not use it, which it cannot do inside a group, and in
+/// a full group it would push out a projection that always runs.
 bool isGroupable(mlir::hip::MatMulNBitsOp op) {
-  if (op.getGIdx() || op.getBias() || op.getRowOffset() != 0)
+  if (op.getGIdx() || op.getBias() || op.getRowOffset() != 0 ||
+      op->hasAttr(mlir::hip::kQMoEGuessAttrName))
     return false;
   if (op.getZeroPoints() && op.getZpElemSize() != 1)
     return false;

@@ -415,6 +415,10 @@ struct RuntimeState {
   // Set once the cache has been released to make room for another allocation,
   // which may still be live when the next call rebuilds it.
   bool qmoe_expert_cache_released;
+  // Set when the last hip-qmoe-next-router guess ran, and read and cleared by
+  // the offloaded wrap_qmoe it feeds: a skipped guess leaves its logits
+  // unwritten.
+  bool qmoe_guess_ready;
   // Pinned host copies of the expert tables, owned apart from the cache so
   // that releasing the cache, which only frees device memory, keeps them.
   // Cleanup calls the destroy hook after the cache's.

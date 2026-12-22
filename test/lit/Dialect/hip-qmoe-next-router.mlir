@@ -6,16 +6,18 @@
 // RUN: hip-mlir-opt --hip-qmoe-next-router %t/skip.mlir | FileCheck %s --check-prefix=SKIP
 // RUN: hip-mlir-opt --hip-qmoe-next-router %t/merged.mlir | FileCheck %s --check-prefix=MERGED
 
-// Each hip.qmoe but the last gets the next one's router on its own input.
+// Each hip.qmoe but the last gets the next one's router on its own input,
+// marked as a guess so that the runtime can skip it.
 // CHECK-LABEL: func.func @chain
 // CHECK-SAME:    %[[X0:[a-z0-9]+]]: tensor<?x?x64xf16>, %[[X1:[a-z0-9]+]]: tensor<?x?x64xf16>, %[[X2:[a-z0-9]+]]: tensor<?x?x64xf16>
 // CHECK-SAME:    %[[W0:[a-z0-9]+]]: tensor<4x2x16xui8>, %[[W1:[a-z0-9]+]]: tensor<4x2x16xui8>, %[[W2:[a-z0-9]+]]: tensor<4x2x16xui8>
 // CHECK-SAME:    %[[S0:[a-z0-9]+]]: tensor<4x2xf16>, %[[S1:[a-z0-9]+]]: tensor<4x2xf16>, %[[S2:[a-z0-9]+]]: tensor<4x2xf16>
 // CHECK:       hip.matmul_nbits(%{{.*}}) ins(%[[X0]], %[[W0]], %[[S0]] : {{.*}})
+// CHECK-NOT:   hip.qmoe_guess
 // CHECK:       %[[D0:.*]] = tensor.dim %[[X0]], %{{.*}} : tensor<?x?x64xf16>
 // CHECK:       %[[D1:.*]] = tensor.dim %[[X0]], %{{.*}} : tensor<?x?x64xf16>
 // CHECK-NEXT:  %[[E0:.*]] = tensor.empty(%[[D0]], %[[D1]]) : tensor<?x?x4xf16>
-// CHECK-NEXT:  %[[N0:.*]] = hip.matmul_nbits(%{{.*}}) ins(%[[X0]], %[[W1]], %[[S1]] : {{.*}}) outs(%[[E0]] : tensor<?x?x4xf16>)
+// CHECK-NEXT:  %[[N0:.*]] = hip.matmul_nbits(%{{.*}}) ins(%[[X0]], %[[W1]], %[[S1]] : {{.*}}) outs(%[[E0]] : tensor<?x?x4xf16>) {{.*}}hip.qmoe_guess
 // CHECK-NEXT:  %[[C0:.*]] = tensor.collapse_shape %[[N0]] {{\[}}[0, 1], [2]] : tensor<?x?x4xf16> into tensor<?x4xf16>
 // CHECK-NEXT:  hip.qmoe(%{{.*}}) ins(%[[X0]], {{.*}}) next_router_probs(%[[C0]] : tensor<?x4xf16>) outs(
 // CHECK:       hip.matmul_nbits(%{{.*}}) ins(%[[X1]], %[[W2]], %[[S2]] : {{.*}})

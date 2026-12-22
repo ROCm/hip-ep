@@ -10,6 +10,7 @@
 #include "error_check_macros.h"
 #include "hip_arch_compat.h"
 #include "hip_custom_kernels.h"
+#include "qmoe_expert_cache.h"
 #include "runtime_types.h"
 #include "zp_unpack_cache.h"
 
@@ -998,6 +999,28 @@ cleanup:
 }
 
 } // namespace
+
+int wrap_matmul_nbits_qmoe_guess(
+    RuntimeState *state, int op_state_slot, const void *A, const void *B,
+    const void *scales, const void *zero_points, const void *g_idx,
+    const void *bias, void *output, int64_t M, int64_t N, int64_t K,
+    int64_t batch_count, int64_t bits, int64_t block_size, int64_t elem_size,
+    int64_t zp_elem_size, int64_t scale_elem_size) {
+  if (!state) {
+    fprintf(stderr, "wrap_matmul_nbits_qmoe_guess: null state\n");
+    return -1;
+  }
+  state->qmoe_guess_ready = false;
+  if (!qmoe_expert_cache_wants_guess(state)) {
+    return 0;
+  }
+  const int rc =
+      wrap_matmul_nbits(state, op_state_slot, A, B, scales, zero_points, g_idx,
+                        bias, output, M, N, K, batch_count, bits, block_size,
+                        elem_size, zp_elem_size, scale_elem_size);
+  state->qmoe_guess_ready = rc == 0;
+  return rc;
+}
 
 // hip.matmul_nbits_group: int4 weights without bias that share one
 // activation, either all symmetric or all with packed uint8 zero points. A

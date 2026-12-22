@@ -144,7 +144,9 @@ bool addNextRouter(QMoEOp cur, QMoEOp next, DominanceInfo &dom, OpBuilder &b) {
   IRMapping map;
   map.map(mm.getA(), x);
   map.map(mm.getOutput(), init);
-  Value logits = b.clone(*mm, map)->getResult(0);
+  Operation *clone = b.clone(*mm, map);
+  clone->setAttr(kQMoEGuessAttrName, b.getUnitAttr());
+  Value logits = clone->getResult(0);
   if (tensor::ExtractSliceOp slice = router->slice) {
     const int64_t rank = outType.getRank();
     SmallVector<OpFoldResult> offsets(rank, b.getIndexAttr(0));

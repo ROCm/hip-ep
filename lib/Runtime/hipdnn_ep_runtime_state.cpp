@@ -636,6 +636,7 @@ static int initialize_state_handles(RuntimeState **out_state) {
   state->qmoe_expert_cache_destroy = nullptr;
   state->qmoe_expert_cache_failed = false;
   state->qmoe_expert_cache_released = false;
+  state->qmoe_guess_ready = false;
   state->qmoe_expert_host = nullptr;
   state->qmoe_expert_host_destroy = nullptr;
   state->qmoe_expert_cache_busy = false;

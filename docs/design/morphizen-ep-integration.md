@@ -205,7 +205,8 @@ in MiB, `0` disables it; overrides `HIPDNN_EP_TRANSIENT_ARENA_MB`; see
 `qmoe_expert_gpu_budget_mb` / `qmoe_expert_ddr_budget_mb` (QMoE expert
 offload device memory and pinned host memory budgets in MiB) and
 `qmoe_expert_prefetch_k` (experts per token guessed and prefetched for the next
-QMoE layer, `0` off; the compiler reads it too); see
+QMoE layer, `0` off and the default on integrated GPUs; the compiler reads
+it too); see
 [compilation-options.md](compilation-options.md).
 
 `hipdnn_ep_runtime_begin_compute` is called by the EP at the top of every

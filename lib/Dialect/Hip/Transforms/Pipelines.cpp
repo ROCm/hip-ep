@@ -205,8 +205,8 @@ void mlir::hip::buildOnnxToHipPipelineTail(
 
   // Each offloaded hip.qmoe gets the next one's router logits on its own
   // input, so the expert cache can start copying the next layer's experts
-  // early. Before the fusion transform, which groups the cloned router with
-  // the op's own.
+  // early. Before the fusion transform, which keeps the cloned router out of
+  // MatMulNBits groups so that the runtime can skip it.
   if (options.skipConstantData && options.qmoeExpertOffload &&
       options.qmoeExpertPrefetch)
     pm.addNestedPass<func::FuncOp>(mlir::hip::createQMoENextRouterPass());

@@ -2072,6 +2072,20 @@ int wrap_matmul_nbits(
     int64_t zp_elem_size,    // zero_points element size: 1=uint8 packed, 2=fp16
     int64_t scale_elem_size); // scales element size in bytes: 2=fp16, 4=fp32
 
+// wrap_matmul_nbits for the next router that hip-qmoe-next-router clones onto
+// an offloaded hip.qmoe's input. Its logits only feed that op's guess at the
+// next node's experts, so it does nothing when the expert cache would not use
+// the guess: resident experts, no pinned host copies, or
+// qmoe_expert_prefetch_k 0. The op reads the guess only if this call ran.
+int wrap_matmul_nbits_qmoe_guess(RuntimeState *state, int op_state_slot,
+                                 const void *A, const void *B,
+                                 const void *scales, const void *zero_points,
+                                 const void *g_idx, const void *bias,
+                                 void *output, int64_t M, int64_t N, int64_t K,
+                                 int64_t batch_count, int64_t bits,
+                                 int64_t block_size, int64_t elem_size,
+                                 int64_t zp_elem_size, int64_t scale_elem_size);
+
 // MatMulNBits (no zero points / g_idx / bias) whose [rows, branches * hidden]
 // output is the sigmoid feature gate of a HyperConnectionPreMix, fused:
 //   output[r, h] = reduction_scale *

@@ -47,4 +47,10 @@ int qmoe_expert_cache_run(RuntimeState *state,
                                      const QMoEExpertHook *hook),
                           void *ctx);
 
+// Whether the next offloaded call can use a guess at the following node's
+// experts: only a slot cache with pinned host copies and a nonzero
+// qmoe_expert_prefetch_k does. Before the cache is built, whether the
+// provider option (or the device default) asks for guesses.
+bool qmoe_expert_cache_wants_guess(RuntimeState *state);
+
 #endif // HIPDNN_EP_REAL_QMOE_EXPERT_CACHE_H

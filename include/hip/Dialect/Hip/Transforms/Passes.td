@@ -727,10 +727,13 @@ def QMoENextRouterPass
     runtime expert cache copies the guessed experts it lacks while the first
     op computes. Results are unchanged.
 
-    The clone shares its activation with the first op's own router, so the
-    fusion transform can group the two into one launch. Router weights must
-    dominate the first op. Runs after shape inference and before the fusion
-    transform, and only when QMoE expert offload is enabled.
+    The clone carries `hip.qmoe_guess`: it stays out of MatMulNBits groups
+    and lowers to `wrap_matmul_nbits_qmoe_guess`, which skips the launch when
+    the expert cache would not use the guess (resident experts, no pinned
+    host copy, or no guessing), so a model whose experts fit pays nothing.
+    Router weights must dominate the first op. Runs after shape inference and
+    before the fusion transform, and only when QMoE expert offload is
+    enabled.
 
     Before:
       %r1 = hip.matmul_nbits(%ctx) ins(%x1, %W1, %S1) outs(%e1)
@@ -742,6 +745,7 @@ def QMoENextRouterPass
       %y2 = hip.qmoe(%ctx) ins(%x2, %p2, ...) outs(...)
     After:
       %n1 = hip.matmul_nbits(%ctx) ins(%x1, %W2, %S2) outs(%e)
+          {..., hip.qmoe_guess}
       %q1 = tensor.collapse_shape %n1 [[0, 1], [2]]
       %y1 = hip.qmoe(%ctx) ins(%x1, %p1, ...) next_router_probs(%q1 : ...)
           outs(...)

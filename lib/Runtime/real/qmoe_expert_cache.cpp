@@ -86,6 +86,20 @@ int64_t optionBytes(RuntimeState *state, const char *name) {
   return static_cast<int64_t>(mib) << 20;
 }
 
+// An integrated GPU copies experts within the memory its kernels are bound
+// by, and prefetching there is unmeasured, so it guesses only when asked to.
+int64_t defaultPredictK() {
+  int device = 0;
+  int integrated = 0;
+  if (hipGetDevice(&device) == hipSuccess &&
+      hipDeviceGetAttribute(&integrated, hipDeviceAttributeIntegrated,
+                            device) == hipSuccess &&
+      integrated) {
+    return 0;
+  }
+  return kDefaultPredictK;
+}
+
 // Experts per token guessed for the next node, at most the routing kernel's
 // top-k limit. The provider option qmoe_expert_prefetch_k sets it and 0 turns
 // guessing off.
@@ -93,13 +107,13 @@ int64_t predictK(RuntimeState *state) {
   const char *name = "qmoe_expert_prefetch_k";
   const char *v = hipdnn_ep_runtime_get_provider_option(state, name);
   if (!v || !v[0]) {
-    return kDefaultPredictK;
+    return defaultPredictK();
   }
   char *end = nullptr;
   const unsigned long long n = strtoull(v, &end, 10);
   if (end == v || *end != '\0' || n > kMaxPredictK) {
     fprintf(stderr, "[QMoE offload] ignoring malformed %s='%s'\n", name, v);
-    return kDefaultPredictK;
+    return defaultPredictK();
   }
   return static_cast<int64_t>(n);
 }
@@ -1390,6 +1404,8 @@ int qmoe_expert_cache_run(RuntimeState *state,
     fprintf(stderr, "wrap_qmoe: invalid expert offload arguments\n");
     return -1;
   }
+  const bool guessed = state->qmoe_guess_ready;
+  state->qmoe_guess_ready = false;
   int rc = 0;
   for (int attempt = 0; attempt < 2; ++attempt) {
     const void *tables[kSegments] = {};
@@ -1399,7 +1415,8 @@ int qmoe_expert_cache_run(RuntimeState *state,
     rc = bindExperts(state, offload, num_experts, tables, &hook);
     auto *c = static_cast<Cache *>(state->qmoe_expert_cache);
     QMoEExpertHook guessing;
-    if (rc == 0 && hook && offload->next_router_probs && c->predict_k > 0) {
+    if (rc == 0 && hook && guessed && offload->next_router_probs &&
+        c->predict_k > 0) {
       guessing = *hook;
       guessing.next_router_probs = offload->next_router_probs;
       guessing.predict_k = c->predict_k;
@@ -1430,4 +1447,15 @@ int qmoe_expert_cache_run(RuntimeState *state,
     }
   }
   return rc;
+}
+
+bool qmoe_expert_cache_wants_guess(RuntimeState *state) {
+  if (!state || state->qmoe_expert_cache_failed) {
+    return false;
+  }
+  const auto *c = static_cast<const Cache *>(state->qmoe_expert_cache);
+  if (!c) {
+    return predictK(state) > 0;
+  }
+  return !c->resident && c->predict_k > 0 && !c->upload_failed;
 }

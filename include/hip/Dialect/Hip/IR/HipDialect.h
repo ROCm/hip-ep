@@ -83,6 +83,12 @@ inline constexpr int64_t kPoolLp = 2;
 inline constexpr ::llvm::StringLiteral kAbiShapeAttrName = "hipdnn.abi_shape";
 inline constexpr ::llvm::StringLiteral kAbiGroupsAttrName = "hipdnn.abi_groups";
 
+/// Unit attribute on the hip.matmul_nbits that hip-qmoe-next-router clones
+/// onto an offloaded hip.qmoe's input. It lowers to
+/// wrap_matmul_nbits_qmoe_guess, which skips the launch when the expert cache
+/// would not use the guess. Dropped when the op joins a hip.matmul_nbits_group.
+inline constexpr ::llvm::StringLiteral kQMoEGuessAttrName = "hip.qmoe_guess";
+
 /// Shared helper for `OpStateOpInterface::generateOpStateInit` bodies: declare
 /// (or look up) the extern construct symbol `ctorSymbol` with signature
 /// `(RuntimeState*, i32 slot, i64 x N) -> i8`, emit the call passing
