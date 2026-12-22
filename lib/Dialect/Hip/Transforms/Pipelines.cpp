@@ -629,6 +629,15 @@ void mlir::hip::buildOnnxToHipPipeline(OpPassManager &pm,
   buildOnnxToHipPipelineTail(pm, options, fs);
 }
 
+void mlir::hip::buildHipInputPipeline(OpPassManager &pm,
+                                      const OnnxToHipPipelineOptions &options,
+                                      morphizen::FileSystem *fs) {
+  addHipFoldPasses(pm);
+  addHipPermutationFoldPasses(pm);
+  pm.addNestedPass<func::FuncOp>(createHoistPointwiseOverUpsamplePass());
+  buildOnnxToHipPipelineTail(pm, options, fs);
+}
+
 void mlir::hip::buildHipToLLVMPipeline(
     OpPassManager &pm, const HipToLLVMPipelineOptions &options) {
   // Rewrite multi-dyn-per-group memref.expand_shape ops into
@@ -798,6 +807,14 @@ void mlir::hip::registerHipPipelines() {
       "externalization",
       [](OpPassManager &pm, const OnnxToHipPipelineOptions &opts) {
         buildOnnxToHipPipeline(pm, opts);
+      });
+
+  PassPipelineRegistration<OnnxToHipPipelineOptions>(
+      "hip-input-pipeline",
+      "Lower HIP tensor IR to bufferized HIP memref IR, as for a graph a "
+      "frontend delivers in the HIP dialect",
+      [](OpPassManager &pm, const OnnxToHipPipelineOptions &opts) {
+        buildHipInputPipeline(pm, opts);
       });
 
   PassPipelineRegistration<HipToLLVMPipelineOptions>(

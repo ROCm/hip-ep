@@ -547,7 +547,7 @@ bool CompilerDriver::runMLIRPasses(
         mlir::hip::kDefaultExternalizeMinNumElements;
     hipOpts.skipConstantData = options.skip_constant_data;
     hipOpts.qmoeExpertOffload = options.qmoe_expert_offload;
-    mlir::hip::buildOnnxToHipPipelineTail(pm, hipOpts, fileSystem_);
+    mlir::hip::buildHipInputPipeline(pm, hipOpts, fileSystem_);
 
     mlir::hip::HipToLLVMPipelineOptions llvmOpts;
     llvmOpts.constantsFile = options.constants_file;
