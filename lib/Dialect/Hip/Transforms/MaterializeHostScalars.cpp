@@ -21,15 +21,14 @@
 //             : memref<?xi8> to memref<1xi32>
 //         memref.store %n, %a[%c0] : memref<1xi32>
 //
-// A host load placed after a memref.copy into the buffer or a HIP op whose
-// memory effects write it becomes a stream-synchronized hip.readback_scalar.
-// Both run asynchronously, so a plain load could read the slot before they
-// land. A loop-local slot with queued GPU work on it, reading or writing, is
-// preceded by hip.stream_wait: the next iteration's host accesses reuse the
-// slot while the previous iteration's work may be pending. Loops include
-// cf.br/cf.cond_br cycles. Slots in outlined hip.loop and hip.scan bodies, in
-// functions referenced inside a loop, and in functions they reach, count as
-// loop-local.
+// A host load placed after a memref.copy into the buffer or a HIP op using it
+// becomes a stream-synchronized hip.readback_scalar. Both run asynchronously,
+// so a plain load could read the slot before they land. A loop-local slot
+// with such writers, or used as a memref.copy source, is preceded by
+// hip.stream_wait: the next iteration's host accesses reuse the slot while the
+// previous iteration's work may be pending. Loops include cf.br/cf.cond_br
+// cycles. Slots in outlined hip.loop and hip.scan bodies, in functions
+// referenced inside a loop, and in functions they reach, count as loop-local.
 // For a slot allocated outside a loop, each host store in the loop waits
 // first, and each host load in it becomes a readback if the slot has an
 // async writer. A dynamic memref.reshape whose shape operand follows such a
@@ -67,7 +66,6 @@
 #include "mlir/IR/SymbolTable.h"
 #include "mlir/Interfaces/ControlFlowInterfaces.h"
 #include "mlir/Interfaces/DataLayoutInterfaces.h"
-#include "mlir/Interfaces/SideEffectInterfaces.h"
 #include "mlir/Interfaces/ViewLikeInterface.h"
 
 #include "llvm/ADT/SmallPtrSet.h"
@@ -295,39 +293,23 @@ static DenseElementsAttr getHostConstantCandidate(memref::GetGlobalOp op) {
   return init;
 }
 
-/// Whether \p user is a hip op queued on the stream. hip ops are async kernels.
-static bool isAsyncHipOp(Operation *user) {
-  return user->getDialect() && user->getDialect()->getNamespace() == "hip" &&
-         !isa<ReadbackScalarOp, ReadbackDimOp>(user);
-}
-
-/// Whether \p user, reached through \p val, may write the buffer from queued
-/// GPU work. memref.copy lowers to an async hipMemcpy. A hip op counts as a
-/// writer unless its declared memory effects only read \p val, such as the
-/// shape operand of hip.expand: a host read after it needs no sync, and one
-/// per layer would serialize the whole graph.
+/// Whether \p user, reached through \p val, may access the buffer from queued
+/// GPU work. memref.copy lowers to an async hipMemcpy and hip ops are async
+/// kernels. Hip users count as writers whatever their operand role; a
+/// needless sync only costs time.
 static bool isAsyncWriter(Operation *user, Value val) {
-  if (auto copy = dyn_cast<memref::CopyOp>(user))
-    return copy.getTarget() == val;
-  if (!isAsyncHipOp(user))
-    return false;
-  auto iface = dyn_cast<MemoryEffectOpInterface>(user);
-  if (!iface)
-    return true;
-  SmallVector<MemoryEffects::EffectInstance> effects;
-  iface.getEffects(effects);
-  return llvm::any_of(effects, [&](const MemoryEffects::EffectInstance &e) {
-    return isa<MemoryEffects::Write>(e.getEffect()) &&
-           (!e.getValue() || e.getValue() == val);
-  });
+  auto copy = dyn_cast<memref::CopyOp>(user);
+  bool isHip = user->getDialect() &&
+               user->getDialect()->getNamespace() == "hip" &&
+               !isa<ReadbackScalarOp, ReadbackDimOp>(user);
+  return (copy && copy.getTarget() == val) || isHip;
 }
 
 /// Whether \p user, reached through \p val, may access the buffer from queued
-/// GPU work, as a reader or a writer.
+/// GPU work, as a writer or as an async memref.copy source.
 static bool isQueuedAccess(Operation *user, Value val) {
   auto copy = dyn_cast<memref::CopyOp>(user);
-  return isAsyncHipOp(user) ||
-         (copy && (copy.getSource() == val || copy.getTarget() == val));
+  return isAsyncWriter(user, val) || (copy && copy.getSource() == val);
 }
 
 /// Whether \p block lies on a control-flow cycle of its region that does not
