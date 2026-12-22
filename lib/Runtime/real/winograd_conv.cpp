@@ -107,9 +107,8 @@ int wrap_winograd_conv(RuntimeState *state, int32_t op_state_slot,
   }
   void *stream = hipdnn_ep_state_get_stream(state);
   if (!ws->store) {
-    const size_t bytes = static_cast<size_t>(full_transform ? 9 : 12) * K * C *
-                             sizeof(uint16_t) +
-                         HIP_WINOGRAD_FILTER_SLACK_BYTES;
+    const size_t bytes = static_cast<size_t>(
+        hip_winograd_f23_store_bytes(K, C, full_transform ? 1 : 0));
     void *store = nullptr;
     if (hipdnn_ep_state_device_alloc(state, &store, bytes) != hipSuccess) {
       fprintf(stderr,

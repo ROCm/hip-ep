@@ -1492,12 +1492,12 @@ HIP_KERNEL_API int hip_gqa_softmax_inplace(
     int use_smooth_softmax);
 
 /* Rewrite a [K, C, 3, 3] fp16 conv filter into the Winograd F(2x2, 3x3) store
- * that the Winograd conv kernel reads, C innermost: T = G g as
- * [4, 3, K, C] (full_transform = 0) or the raw g as [3, 3, K, C]
- * (full_transform = 1). `store` holds (full_transform ? 9 : 12) * K * C
- * halves and HIP_WINOGRAD_FILTER_SLACK_BYTES more, which this sets to 0: the
- * conv kernel's last filter loads end up to that far past the halves when C
- * is not a multiple of 8. Returns the launch status.
+ * that the Winograd conv kernel reads: T = G g, 4 x 3 per (k, c)
+ * (full_transform = 0), or the raw g, 3 x 3 (full_transform = 1), blocked by
+ * 16 K x 16 C as [Kp/16, Cp/16, rows * 3, 16, 16] with Kp, Cp the K, C
+ * rounded up to 16 and the padding zero. `store` holds
+ * hip_winograd_f23_store_bytes(K, C, full_transform) bytes, the last
+ * HIP_WINOGRAD_FILTER_SLACK_BYTES of them set to 0. Returns the launch status.
  *
  * The store is scaled by HIP_WINOGRAD_FILTER_SCALE, and the T store holds its
  * middle column halved again, so that no stored value and no partial sum of
@@ -1506,6 +1506,12 @@ HIP_KERNEL_API int hip_gqa_softmax_inplace(
  * fp32 accumulator back (winograd_f23_wmma.h, "Value range"). */
 #define HIP_WINOGRAD_FILTER_SLACK_BYTES 16
 #define HIP_WINOGRAD_FILTER_SCALE 0.25f
+static inline int64_t hip_winograd_f23_store_bytes(int64_t K, int64_t C,
+                                                   int full_transform) {
+  return (full_transform ? 9 : 12) * ((K + 15) / 16 * 16) *
+             ((C + 15) / 16 * 16) * 2 +
+         HIP_WINOGRAD_FILTER_SLACK_BYTES;
+}
 HIP_KERNEL_API int hip_winograd_f23_weight_transform_f16(void* stream, const void* weights, void* store,
                                                          int64_t K, int64_t C, int full_transform);
 
