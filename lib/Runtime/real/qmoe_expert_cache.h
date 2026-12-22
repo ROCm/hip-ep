@@ -23,13 +23,19 @@ struct QMoEExpertHook {
   void *ctx;
 };
 
-// Resolves the expert operands of one offloaded wrap_qmoe call. Resident
-// tables come back in `tables` (fc1 weights, scales, bias, fc2 weights,
-// scales, bias) with `hook` null; otherwise `hook` points to a slot hook that
-// stays valid for the session.
-int qmoe_expert_cache_bind(RuntimeState *state,
-                           const hipdnn_qmoe_offload_t *offload,
-                           int64_t num_experts, const void *tables[6],
-                           const QMoEExpertHook **hook);
+// Runs one offloaded wrap_qmoe call: resolves the node's expert operands and
+// calls `run` with them. Resident tables come in `tables` (fc1 weights,
+// scales, bias, fc2 weights, scales, bias) with `hook` null; otherwise `hook`
+// is a slot hook. Both are valid only during `run`: between calls, an
+// out-of-memory allocation in any session may release the cache, and the
+// next call rebuilds it. If `run` fails because the workspace it needs does
+// not fit beside the cache, the cache is released, the workspace grown, and
+// the call resolved and run once more.
+int qmoe_expert_cache_run(RuntimeState *state,
+                          const hipdnn_qmoe_offload_t *offload,
+                          int64_t num_experts,
+                          int (*run)(void *ctx, const void *const tables[6],
+                                     const QMoEExpertHook *hook),
+                          void *ctx);
 
 #endif // HIPDNN_EP_REAL_QMOE_EXPERT_CACHE_H

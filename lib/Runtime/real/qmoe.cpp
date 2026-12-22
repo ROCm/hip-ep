@@ -320,9 +320,10 @@ static int hipdnn_ep_qmoe_run(
   // Routing, offload and the final reduce all use the session stream. No
   // scratch escapes this op, so the next op on that stream can reuse it.
   // Do not grow the workspace again while these views are live.
+  // ensure_workspace reports the failure unless an offloaded call retries.
   if (hipdnn_ep_state_ensure_workspace(state, total_scratch) != 0) {
-    fprintf(stderr, "error: wrap_qmoe: ensure_workspace(%zu) failed\n",
-            total_scratch);
+    RUNTIME_DEBUG_LOG("wrap_qmoe: ensure_workspace(%zu) failed\n",
+                      total_scratch);
     return -1;
   }
   char *scratch_base =
@@ -706,29 +707,28 @@ int wrap_qmoe(RuntimeState *state, const void *input, const void *router_probs,
               const void *correction_bias, int64_t routing_type,
               float routed_scaling_factor, float routing_norm_eps,
               const hipdnn_qmoe_offload_t *offload) {
-  const QMoEExpertHook *hook = nullptr;
-  if (offload) {
-    const void *tables[6] = {};
-    const int rc =
-        qmoe_expert_cache_bind(state, offload, num_experts, tables, &hook);
-    if (rc != 0) {
-      return flagFailure(state, rc);
-    }
-    fc1_weights = tables[0];
-    fc1_scales = tables[1];
-    fc1_bias = tables[2];
-    fc2_weights = tables[3];
-    fc2_scales = tables[4];
-    fc2_bias = tables[5];
+  auto run = [&](const void *const tables[6], const QMoEExpertHook *hook) {
+    return hipdnn_ep_qmoe_run(
+        state, input, router_probs, router_weights, tables[0], tables[1],
+        tables[2], tables[3], tables[4], tables[5], fc3_weights, fc3_scales,
+        fc3_bias, fc1_zero_points, fc2_zero_points, fc3_zero_points, output,
+        num_tokens, hidden_size, inter_size, num_experts, k, expert_weight_bits,
+        block_size, swiglu_fusion, activation_type, activation_alpha,
+        activation_beta, swiglu_limit, normalize_routing_weights, elem_size,
+        correction_bias, routing_type, routed_scaling_factor, routing_norm_eps,
+        hook);
+  };
+  if (!offload) {
+    const void *const tables[6] = {fc1_weights, fc1_scales, fc1_bias,
+                                   fc2_weights, fc2_scales, fc2_bias};
+    return run(tables, nullptr);
   }
-  const int rc = hipdnn_ep_qmoe_run(
-      state, input, router_probs, router_weights, fc1_weights, fc1_scales,
-      fc1_bias, fc2_weights, fc2_scales, fc2_bias, fc3_weights, fc3_scales,
-      fc3_bias, fc1_zero_points, fc2_zero_points, fc3_zero_points, output,
-      num_tokens, hidden_size, inter_size, num_experts, k, expert_weight_bits,
-      block_size, swiglu_fusion, activation_type, activation_alpha,
-      activation_beta, swiglu_limit, normalize_routing_weights, elem_size,
-      correction_bias, routing_type, routed_scaling_factor, routing_norm_eps,
-      hook);
-  return offload ? flagFailure(state, rc) : rc;
+  using Run = decltype(run);
+  const int rc = qmoe_expert_cache_run(
+      state, offload, num_experts,
+      [](void *ctx, const void *const tables[6], const QMoEExpertHook *hook) {
+        return (*static_cast<Run *>(ctx))(tables, hook);
+      },
+      &run);
+  return flagFailure(state, rc);
 }

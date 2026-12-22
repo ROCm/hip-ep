@@ -661,7 +661,11 @@ add_custom_target(RuntimeBitcode DEPENDS HipRuntime)
 # calls exported shim functions, while this native library dynamically resolves
 # ROCTx only when requested. Keeping both shims in one archive means the
 # existing JIT host and native-model link paths need no additional library.
-add_library(hipdnn-ep-tls STATIC tls_stream.cpp roctx_shim.cpp)
+#
+# The QMoE expert cache registry is here because every JIT'd module has its
+# own copy of runtime.bc's globals; only native storage is process-wide.
+add_library(hipdnn-ep-tls STATIC tls_stream.cpp roctx_shim.cpp
+    qmoe_cache_registry.cpp)
 set_target_properties(hipdnn-ep-tls PROPERTIES POSITION_INDEPENDENT_CODE ON)
 target_include_directories(hipdnn-ep-tls PUBLIC
     ${CMAKE_CURRENT_SOURCE_DIR}
@@ -670,6 +674,12 @@ target_include_directories(hipdnn-ep-tls PUBLIC
 # entry points. JIT resolves these by address; native model DLLs link their
 # own copy of this lib.
 target_compile_definitions(hipdnn-ep-tls PRIVATE HIPDNN_EP_RT_NO_EXPORT)
+# morphizen is configured first. Its HIP allocator releases expert caches
+# through the registry when hipMalloc runs out of memory.
+if(TARGET ort-bridge)
+  target_link_libraries(ort-bridge PRIVATE hipdnn-ep-tls)
+  target_compile_definitions(ort-bridge PRIVATE MORPHIZEN_QMOE_CACHE_REGISTRY=1)
+endif()
 
 # Install the static shim lib so NATIVE model DLLs can link it on a deploy
 # host that only has the packaged tree (no build dir). CompilerDriver bakes the

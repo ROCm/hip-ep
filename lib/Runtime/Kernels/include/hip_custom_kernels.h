@@ -3491,6 +3491,19 @@ HIP_KERNEL_API int hip_dequant_bnb4(
  * one in force; calling this at all is optional. */
 HIP_KERNEL_API void hip_matmul_nbits_autotune_set_mode(const char* provider_mode);
 
+/* Lets the library's own scratch allocations (MatMulNBits dequant, padding and
+ * transpose buffers) make room when the device is full: `release(device,
+ * nullptr)` frees memory held elsewhere in the process, e.g. a QMoE expert
+ * cache, and returns nonzero when it did. The allocation is then retried.
+ * Without a hook, such an allocation fails with hipErrorOutOfMemory.
+ *
+ * `owner` keys the hook, e.g. a session; remove it before `release`'s code can
+ * unload. Removal waits for a running call to return, so `release` must not
+ * add or remove hooks. Owners sharing one `release` are tried once. */
+HIP_KERNEL_API void hip_custom_kernels_add_oom_release(
+    void* owner, int (*release)(int device, void* preferred));
+HIP_KERNEL_API void hip_custom_kernels_remove_oom_release(void* owner);
+
 /* Ragged expert-batch int4 WMMA for QMoE prefill.
  *
  * A/output store the expert slices back-to-back in routing order, so slice e

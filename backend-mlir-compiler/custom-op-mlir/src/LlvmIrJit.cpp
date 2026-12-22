@@ -249,6 +249,11 @@ extern "C" int hipdnn_ep_roctx_range_push(const char *name);
 extern "C" void hipdnn_ep_roctx_range_pop(void);
 extern "C" int hipdnn_ep_roctx_enabled(void);
 extern "C" void hipdnn_ep_roctx_mark(const char *name);
+extern "C" void hipdnn_ep_qmoe_cache_register(void *owner, int device,
+                                              int (*release)(void *owner));
+extern "C" void hipdnn_ep_qmoe_cache_unregister(void *owner);
+extern "C" void hipdnn_ep_qmoe_cache_set_busy(void *owner, int busy);
+extern "C" int hipdnn_ep_qmoe_cache_release_one(int device, void *preferred);
 
 llvm::Error installRuntimeNativeShims(llvm::orc::LLJIT &jit) {
   llvm::orc::SymbolMap syms;
@@ -268,6 +273,14 @@ llvm::Error installRuntimeNativeShims(llvm::orc::LLJIT &jit) {
   add("hipdnn_ep_roctx_enabled",
       reinterpret_cast<void *>(&hipdnn_ep_roctx_enabled));
   add("hipdnn_ep_roctx_mark", reinterpret_cast<void *>(&hipdnn_ep_roctx_mark));
+  add("hipdnn_ep_qmoe_cache_register",
+      reinterpret_cast<void *>(&hipdnn_ep_qmoe_cache_register));
+  add("hipdnn_ep_qmoe_cache_unregister",
+      reinterpret_cast<void *>(&hipdnn_ep_qmoe_cache_unregister));
+  add("hipdnn_ep_qmoe_cache_set_busy",
+      reinterpret_cast<void *>(&hipdnn_ep_qmoe_cache_set_busy));
+  add("hipdnn_ep_qmoe_cache_release_one",
+      reinterpret_cast<void *>(&hipdnn_ep_qmoe_cache_release_one));
   return jit.getMainJITDylib().define(
       llvm::orc::absoluteSymbols(std::move(syms)));
 }

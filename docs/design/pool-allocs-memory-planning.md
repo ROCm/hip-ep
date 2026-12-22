@@ -297,13 +297,28 @@ Every session-owned device transient goes through
   immediately.
 - If reserving the arena fails, the session runs without one.
 
-Allocations that live for the whole session and whose size comes from a
-memory budget rather than from the graph are allocated with `hipMalloc` /
-`hipFree` directly. Today these are the QMoE expert slot pools and resident
-expert tables (`real/qmoe_expert_cache.cpp`), sized from free device memory or
-`qmoe_expert_gpu_budget_mb`. They are not transients: they take as much of
-the budget as the expert tables need and stay allocated until
-`hipdnn_ep_state_cleanup`, so they do not go through the transient arena.
+Allocations whose size comes from a memory budget rather than from the graph
+are allocated with `hipMalloc` / `hipFree` directly. Today these are the QMoE
+expert slot pools and resident expert tables (`real/qmoe_expert_cache.cpp`),
+sized from free device memory or `qmoe_expert_gpu_budget_mb` at the first
+QMoE call. They are not transients: they take as much of the budget as the
+expert tables need, so they do not go through the transient arena.
+
+Because the expert cache is sized before a later, larger shape has grown the
+pools and workspace, in its own session or in another one on the same device
+(onnxruntime-genai runs the embedding and text models of a VLM as separate
+sessions), it yields to transients. When `hipMalloc` in
+`hipdnn_ep_state_device_alloc` runs out of memory, expert caches on the device
+are released one at a time, the state's own first, until the allocation
+succeeds; each owner's next QMoE call rebuilds its cache from the memory then
+free. The caches are found through a process-wide registry in the native
+`hipdnn-ep-tls` library (`qmoe_cache_registry.cpp`), since every JIT'd module
+has its own copy of the runtime's globals; a native model DLL links its own
+copy and sees only its own caches. A QMoE call holds pointers into its cache,
+so the cache is marked busy and not released during one: if the workspace the
+call needs does not fit, the call releases its cache after the failed attempt,
+grows the workspace, and binds again. Each release prints a `[QMoE offload]`
+line. Otherwise a cache stays allocated until `hipdnn_ep_state_cleanup`.
 
 The arena is released in `hipdnn_ep_state_cleanup` after every transient and
 before the constants blob.
