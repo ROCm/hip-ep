@@ -301,8 +301,10 @@ commands and how each shipped table is generated.
 Comparisons with llama.cpp's Vulkan backend report decode (M = 1) and prefill
 (M = 128 to 512) separately, use both Vulkan builds (with and without integer
 dot products), state the numerics difference (Vulkan quantizes activations),
-and report output-projection shapes separately from layer shapes. Results go
-in the PR that changes performance; this note records the method, not the
+and report output-projection shapes separately from layer shapes.
+[packed-matmul-benchmarking.md](packed-matmul-benchmarking.md) gives the
+shapes, the protocol and the sweep stages that run both sides. Results go in
+the PR that changes performance; this note records the method, not the
 numbers.
 
 ## Scaling the backend
@@ -506,6 +508,8 @@ The compute-unit question decides the design; the rest is porting.
   matmul operation, its image and launcher, and its GGML integration.
 - [Schedules README](../../lib/Loom/Ops/MatmulPacked/Schedules/README.md):
   packed matmul's tables, generator and sweep.
+- [packed-matmul-benchmarking.md](packed-matmul-benchmarking.md): how packed
+  matmul is benchmarked against llama.cpp's Vulkan backend.
 - [Toolchain README](../../lib/Loom/Toolchain/README.md): building and pinning
   the Loom tools.
 - [The Loom skill](../../.cursor/skills/loom-backend/SKILL.md): the working
