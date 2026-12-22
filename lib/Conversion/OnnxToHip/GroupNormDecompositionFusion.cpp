@@ -54,6 +54,23 @@
 // onnx.GroupNormalization followed by the same Mul / Add / SiLU tail fuses
 // the same way (NativeGroupNormTailFusion below).
 //
+// A com.microsoft GroupNorm with activation 0 takes the SiLU after it as
+// activation 1 (GroupNormSiluFusion below). Models that carry GroupNorm
+// already can still spell that SiLU as Sigmoid and Mul:
+//
+//   Before (rooted on onnx.Custom GroupNorm):
+//     %n   = onnx.Custom(%x, %gamma, %beta) <{function_name = "GroupNorm"}>
+//              {domain_name = "com.microsoft", activation = 0, ...}
+//     %sg  = onnx.Sigmoid(%n)
+//     %y   = onnx.Mul(%n, %sg)                      // either operand order
+//
+//   After:
+//     %y   = onnx.Custom(%x, %gamma, %beta) <{function_name = "GroupNorm"}>
+//              {domain_name = "com.microsoft", activation = 1, ...}
+//
+// %n must have exactly these two uses and %sg only the Mul, so nothing else
+// reads the value before the SiLU.
+//
 //===----------------------------------------------------------------------===//
 
 #include "OnnxToHipUtils.h"
@@ -70,6 +87,9 @@
 STATISTIC(NumGroupNormFused,
           "Number of Reshape + InstanceNormalization chains and "
           "GroupNormalization tails fused to com.microsoft GroupNorm");
+STATISTIC(NumGroupNormSiluFused,
+          "Number of Sigmoid + Mul tails folded into a com.microsoft GroupNorm "
+          "as activation 1");
 
 namespace mlir {
 namespace hip {
@@ -588,11 +608,67 @@ struct NativeGroupNormTailFusion : public mlir::RewritePattern {
   }
 };
 
+/// A com.microsoft GroupNorm with activation 0 whose only readers are a SiLU,
+/// as Sigmoid and the Mul of the two, becomes the same GroupNorm with
+/// activation 1.
+struct GroupNormSiluFusion : public mlir::RewritePattern {
+  GroupNormSiluFusion(mlir::MLIRContext *ctx)
+      : RewritePattern("onnx.Custom", /*benefit=*/1, ctx) {}
+
+  mlir::LogicalResult
+  matchAndRewrite(mlir::Operation *norm,
+                  mlir::PatternRewriter &rewriter) const override {
+    auto function = norm->getAttrOfType<mlir::StringAttr>("function_name");
+    auto domain = norm->getAttrOfType<mlir::StringAttr>("domain_name");
+    if (!function || function.getValue() != "GroupNorm" || !domain ||
+        domain.getValue() != "com.microsoft")
+      return rewriter.notifyMatchFailure(norm, "not a com.microsoft GroupNorm");
+    if (norm->getNumOperands() != 3 || norm->getNumResults() != 1)
+      return rewriter.notifyMatchFailure(norm, "operand count");
+    auto activation = norm->getAttrOfType<mlir::IntegerAttr>("activation");
+    if (!activation || activation.getValue().getSExtValue() != 0)
+      return rewriter.notifyMatchFailure(norm, "activation is not 0");
+
+    mlir::Value y = norm->getResult(0);
+    if (llvm::range_size(y.getUsers()) != 2)
+      return rewriter.notifyMatchFailure(norm, "result needs exactly two uses");
+    mlir::Operation *sigmoid = nullptr, *product = nullptr;
+    for (mlir::Operation *user : y.getUsers()) {
+      if (isOnnxOp(user, "onnx.Sigmoid"))
+        sigmoid = user;
+      else if (isOnnxOp(user, "onnx.Mul"))
+        product = user;
+    }
+    if (!sigmoid || !product || sigmoid->getNumResults() != 1 ||
+        !hasSingleUser(sigmoid->getResult(0), product) ||
+        otherOperand(product, y) != sigmoid->getResult(0) ||
+        product->getResult(0).getType() != y.getType())
+      return rewriter.notifyMatchFailure(norm,
+                                         "not followed by y * Sigmoid(y)");
+
+    rewriter.modifyOpInPlace(norm, [&] {
+      norm->setAttr("activation",
+                    rewriter.getIntegerAttr(activation.getType(), 1));
+      if (auto outputs =
+              product->getAttrOfType<mlir::ArrayAttr>("node.outputs"))
+        norm->setAttr("node.outputs", outputs);
+    });
+    rewriter.replaceOp(product, y);
+    rewriter.eraseOp(sigmoid);
+
+    LLVM_DEBUG(llvm::dbgs()
+               << "[" DEBUG_TYPE "] folded SiLU at " << norm->getLoc() << "\n");
+    ++NumGroupNormSiluFused;
+    return mlir::success();
+  }
+};
+
 } // namespace
 
 void populateGroupNormDecompositionFusionPatterns(
     mlir::RewritePatternSet &patterns, mlir::MLIRContext *ctx) {
-  patterns.add<GroupNormDecompositionFusion, NativeGroupNormTailFusion>(ctx);
+  patterns.add<GroupNormDecompositionFusion, NativeGroupNormTailFusion,
+               GroupNormSiluFusion>(ctx);
 }
 
 } // namespace hip
