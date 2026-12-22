@@ -88,6 +88,26 @@ def test_compiles_once_per_signature(fake_native):
     assert fake_native[1:] == [((5, 4), (3,))]
 
 
+def test_scalar_values_are_keyed_by_type_and_exact_value(fake_native, monkeypatch):
+    compiled = _export.CompiledProgram(_program(), torch.device("cpu"))
+    calls = []
+    # A scalar the program was not exported with fails its guard, so count the
+    # compilations without running them.
+    monkeypatch.setattr(
+        compiled, "_compile", lambda *args: calls.append(args) or (object(), None)
+    )
+    (x, _), kwargs = _inputs()
+
+    # Equal as Python values, different as graph inputs.
+    for scale in (1.0, 1.0, 1, True, 0.0, -0.0, 0, False):
+        compiled.prepare(x, scale, **kwargs)
+    assert len(calls) == 7
+    # A NaN misses a plain ``==`` lookup every time; it must hit the cache.
+    for _ in range(3):
+        compiled.prepare(x, float("nan"), **kwargs)
+    assert len(calls) == 8
+
+
 def test_rejects_unsupported_inputs(fake_native):
     compiled = _export.CompiledProgram(_program(), torch.device("cpu"))
     (x, _), kwargs = _inputs()

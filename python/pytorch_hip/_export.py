@@ -48,6 +48,19 @@ def _trace_device(program):
     return devices.pop() if devices else torch.device("cpu")
 
 
+def _constant_key(leaf):
+    """A cache key element that tells apart non-tensor values the graph does.
+
+    ``1``, ``1.0`` and ``True`` compare equal yet trace to different graphs, so
+    the type is part of the key. A float is keyed by its hex form: ``nan`` then
+    matches itself instead of missing the cache on every call, and ``0.0``
+    stays distinct from ``-0.0``.
+    """
+    if type(leaf) is float:
+        return float, leaf.hex()
+    return type(leaf), leaf
+
+
 class CompiledProgram:
     """An exported program that runs in hip-ep.
 
@@ -101,7 +114,9 @@ class CompiledProgram:
         if any(device != self.device for device, _, _ in signature):
             raise HipepUnsupportedError(f"hip-ep requires inputs on {self.device}")
         constants = tuple(
-            leaf for slot, leaf in enumerate(leaves) if slot not in tensor_slots
+            _constant_key(leaf)
+            for slot, leaf in enumerate(leaves)
+            if slot not in tensor_slots
         )
         key = (spec, tensor_slots, constants, signature)
         try:
