@@ -3,6 +3,7 @@
  * Licensed under the MIT License.
  */
 
+#include "Conversion/TorchToHip/CompileDevice.h"
 #include "Conversion/TorchToHip/Patterns.h"
 
 #include "Conversion/TorchToHip/TorchShape.h"
@@ -223,8 +224,12 @@ class AssertTensorMetadata
   matchAndRewrite(Torch::Aten_AssertTensorMetadataOp op, OneToNOpAdaptor,
                   ConversionPatternRewriter &rewriter) const override {
     auto type = dyn_cast<Torch::ValueTensorType>(op.getA().getType());
+    // Every tensor of the graph lives on the compile device: inputs are bound
+    // there and a creation op placed elsewhere is refused. So an asserted
+    // device holds when it names the compile device, and cannot otherwise.
     if (!type || !type.hasSizes() || !type.hasDtype() ||
-        !isa<Torch::NoneType>(op.getDevice().getType()))
+        !hip::pytorch::isCompileDevice(op.getDevice(),
+                                       /*noneInheritsInput=*/true))
       return rewriter.notifyMatchFailure(
           op, "cannot prove requested device metadata");
 
