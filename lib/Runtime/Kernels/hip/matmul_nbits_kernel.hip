@@ -7309,23 +7309,65 @@ static void launchWmmaConfig(
 // The scratch buffers below are sized by the first call of each shape, which
 // can come after the QMoE expert caches have taken the free memory. They do not
 // go through the runtime's allocator, so they release a cache themselves.
-static std::atomic<int (*)(int, void*)> g_oom_release{nullptr};
+// Each session adds its registry's release hook; a native model's hook lives in
+// its own DLL, so it must be removed before that DLL can unload.
+struct OomRelease {
+    void* owner;
+    int (*release)(int device, void* preferred);
+};
 
-// Session-init hook; see hip_custom_kernels.h.
-extern "C" void hip_custom_kernels_set_oom_release(
-    int (*release)(int device, void* preferred)) {
-    g_oom_release.store(release, std::memory_order_relaxed);
+// Leaked so that no session outlives them at process exit.
+static std::mutex& oomReleaseMutex() {
+    static auto* mutex = new std::mutex();
+    return *mutex;
+}
+
+static std::vector<OomRelease>& oomReleases() {
+    static auto* list = new std::vector<OomRelease>();
+    return *list;
+}
+
+// Session hooks; see hip_custom_kernels.h.
+extern "C" void hip_custom_kernels_add_oom_release(
+    void* owner, int (*release)(int device, void* preferred)) {
+    std::lock_guard<std::mutex> lock(oomReleaseMutex());
+    oomReleases().push_back({owner, release});
+}
+
+extern "C" void hip_custom_kernels_remove_oom_release(void* owner) {
+    std::lock_guard<std::mutex> lock(oomReleaseMutex());
+    auto& list = oomReleases();
+    list.erase(std::remove_if(list.begin(), list.end(),
+                              [owner](const OomRelease& r) {
+                                  return r.owner == owner;
+                              }),
+               list.end());
+}
+
+// Releases one cache on `device` through the first hook that has one. Holds
+// the lock across the call so that removing a hook waits for it to return.
+static bool releaseForScratch(int device) {
+    std::lock_guard<std::mutex> lock(oomReleaseMutex());
+    const auto& list = oomReleases();
+    for (size_t i = 0; i < list.size(); ++i) {
+        bool tried = false;
+        for (size_t j = 0; j < i && !tried; ++j)
+            tried = list[j].release == list[i].release;
+        if (!tried && list[i].release(device, nullptr)) return true;
+    }
+    return false;
 }
 
 // Clears the error of a failed allocation; callers check the return value.
+// Without `may_release`, an out-of-memory allocation fails without releasing a
+// cache, for scratch the caller can do without.
 template <typename T>
-static hipError_t scratchMalloc(T** ptr, size_t bytes) {
+static hipError_t scratchMalloc(T** ptr, size_t bytes,
+                                bool may_release = true) {
     hipError_t err = hipMalloc(reinterpret_cast<void**>(ptr), bytes);
     int device = 0;
-    while (err == hipErrorOutOfMemory) {
-        auto release = g_oom_release.load(std::memory_order_relaxed);
-        if (!release || hipGetDevice(&device) != hipSuccess ||
-            !release(device, nullptr))
+    while (err == hipErrorOutOfMemory && may_release) {
+        if (hipGetDevice(&device) != hipSuccess || !releaseForScratch(device))
             break;
         fprintf(stderr,
                 "[custom_kernels] released an expert cache to make room for "
@@ -7344,11 +7386,13 @@ static hipError_t scratchMalloc(T** ptr, size_t bytes) {
 // Grows a cached scratch buffer to `need` elements. Null when the device is
 // full; the buffer is then empty, so the next call tries again.
 template <typename T>
-static T* ensureScratch(T*& buf, size_t& elems, size_t need) {
+static T* ensureScratch(T*& buf, size_t& elems, size_t need,
+                        bool may_release = true) {
     if (buf && elems >= need) return buf;
     if (buf) hipFree(buf);
     elems = 0;
-    if (scratchMalloc(&buf, need * sizeof(T)) != hipSuccess) return nullptr;
+    if (scratchMalloc(&buf, need * sizeof(T), may_release) != hipSuccess)
+        return nullptr;
     elems = need;
     return buf;
 }
@@ -7359,6 +7403,13 @@ static size_t    g_dq_buf_elems = 0;
 
 static _Float16* ensureDqBuffer(int N, int K) {
     return ensureScratch(g_dq_buf, g_dq_buf_elems, static_cast<size_t>(N) * K);
+}
+
+// The tuners time the separate-dequant configs only when this buffer fits
+// without releasing an expert cache; null skips them.
+static _Float16* ensureTuneDqBuffer(int N, int K) {
+    return ensureScratch(g_dq_buf, g_dq_buf_elems, static_cast<size_t>(N) * K,
+                         false);
 }
 
 /* -----------------------------------------------------------------------
@@ -7476,7 +7527,7 @@ static int tuneWmmaConfig(
     hipEventCreate(&ev0);
     hipEventCreate(&ev1);
 
-    _Float16* dq_buf = ensureDqBuffer(N, K);
+    _Float16* dq_buf = ensureTuneDqBuffer(N, K);
 
     float best_ms = 1e30f;
     int   best_id = wmmaFallbackConfig(N, K, gs);
@@ -9284,7 +9335,7 @@ static int tuneWmmaConfigU3(
     constexpr int ITERS  = 7;
 
     // Scratch fp16 buffer for the separate-dequant configs (fused=false).
-    _Float16* dq_buf = ensureDqBuffer(N, K);
+    _Float16* dq_buf = ensureTuneDqBuffer(N, K);
 
     // --- Clock settle -------------------------------------------------------
     // Autotune compares configs by wall-time, so every config must be measured
@@ -10003,7 +10054,7 @@ static int tuneWmmaConfigU2(
     constexpr int WARMUP = 2;
     constexpr int ITERS  = 7;
 
-    _Float16* dq_buf = ensureDqBuffer(N, K);
+    _Float16* dq_buf = ensureTuneDqBuffer(N, K);
 
     // --- Clock settle (see tuneWmmaConfigU3 for rationale) ---------------
     {

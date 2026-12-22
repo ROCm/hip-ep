@@ -385,6 +385,7 @@ int releaseCache(void *owner) {
   // The owner's earlier QMoE calls may still read the pools on its stream.
   (void)hipDeviceSynchronize();
   destroyCache(state);
+  state->qmoe_expert_cache_released = true;
   return 1;
 }
 
@@ -496,8 +497,12 @@ HostTables *ensureHost(RuntimeState *state, const Cache *c,
   return h;
 }
 
+// Null on failure, with `*out_of_memory` set when the device had too little
+// free memory, which a later call may find.
 Cache *createCache(RuntimeState *state, const int64_t constants[kSegments],
-                   int64_t num_nodes, int64_t num_experts) {
+                   int64_t num_nodes, int64_t num_experts,
+                   bool *out_of_memory) {
+  *out_of_memory = false;
   auto *c = new Cache();
   c->num_nodes = num_nodes;
   c->num_experts = num_experts;
@@ -523,9 +528,20 @@ Cache *createCache(RuntimeState *state, const int64_t constants[kSegments],
   const int64_t all = num_nodes * num_experts;
   const size_t resident_bytes =
       bytesForSlots(num_experts, c->seg_bytes) * static_cast<size_t>(num_nodes);
-  int64_t budget = optionBytes(state, "qmoe_expert_gpu_budget_mb");
+  const int64_t configured = optionBytes(state, "qmoe_expert_gpu_budget_mb");
+  int64_t budget = configured;
   bool probed_budget = false;
-  if (budget <= 0) {
+  if (configured > 0 && state->qmoe_expert_cache_released) {
+    // The allocation the cache was released for may still be live.
+    size_t free_bytes = 0;
+    size_t total_bytes = 0;
+    if (hipMemGetInfo(&free_bytes, &total_bytes) == hipSuccess &&
+        free_bytes > 0) {
+      budget = std::min<int64_t>(
+          budget, static_cast<int64_t>(free_bytes) - kReserveBytes);
+    }
+  }
+  if (configured <= 0) {
     size_t free_bytes = 0;
     size_t total_bytes = 0;
     const bool mem_info_ok =
@@ -576,6 +592,7 @@ Cache *createCache(RuntimeState *state, const int64_t constants[kSegments],
             "experts\n",
             (long long)std::max<int64_t>(budget, 0), (long long)num_experts);
     delete c;
+    *out_of_memory = true;
     return nullptr;
   }
 
@@ -610,9 +627,11 @@ Cache *createCache(RuntimeState *state, const int64_t constants[kSegments],
     }
     if (hipMalloc(&pool.base, bytes) != hipSuccess) {
       fprintf(stderr, "[QMoE offload] pool alloc of %zu bytes failed\n", bytes);
+      (void)hipGetLastError();
       pool.base = nullptr;
       state->qmoe_expert_cache = c;
       destroyCache(state);
+      *out_of_memory = true;
       return nullptr;
     }
     char *cursor = static_cast<char *>(pool.base);
@@ -653,6 +672,10 @@ Cache *createCache(RuntimeState *state, const int64_t constants[kSegments],
   return c;
 }
 
+constexpr int kOutOfMemory = -2;
+
+// 0 on success; kOutOfMemory when the node's resident tables do not fit, -1
+// on a layout or read error.
 int registerNode(RuntimeState *state, Cache *c, int64_t node,
                  const int64_t constants[kSegments]) {
   if (node < 0 || node >= c->num_nodes) {
@@ -683,10 +706,11 @@ int registerNode(RuntimeState *state, Cache *c, int64_t node,
       bytes += alignUp(static_cast<size_t>(c->num_experts * c->seg_bytes[j]));
     }
     if (hipMalloc(&c->node_base[node], bytes) != hipSuccess) {
+      (void)hipGetLastError();
       c->node_base[node] = nullptr;
       fprintf(stderr, "[QMoE offload] expert alloc of %zu bytes failed\n",
               bytes);
-      return -1;
+      return kOutOfMemory;
     }
     char *cursor = static_cast<char *>(c->node_base[node]);
     for (int j = 0; j < kSegments; ++j) {
@@ -704,7 +728,7 @@ int registerNode(RuntimeState *state, Cache *c, int64_t node,
                   chunk);
           (void)hipFree(c->node_base[node]);
           c->node_base[node] = nullptr;
-          return -1;
+          return kOutOfMemory;
         }
         for (size_t done = 0; done < table; done += chunk) {
           const size_t n = std::min(chunk, table - done);
@@ -998,9 +1022,16 @@ int bindExperts(RuntimeState *state, const hipdnn_qmoe_offload_t *offload,
   }
   auto *c = static_cast<Cache *>(state->qmoe_expert_cache);
   if (!c) {
-    c = createCache(state, offload->constants, num_nodes, num_experts);
+    bool out_of_memory = false;
+    c = createCache(state, offload->constants, num_nodes, num_experts,
+                    &out_of_memory);
     if (!c) {
-      state->qmoe_expert_cache_failed = true;
+      if (out_of_memory) {
+        fprintf(stderr, "[QMoE offload] not enough device memory for the "
+                        "expert cache; the next QMoE call tries again\n");
+      } else {
+        state->qmoe_expert_cache_failed = true;
+      }
       return -1;
     }
     if (!c->resident) {
@@ -1013,8 +1044,19 @@ int bindExperts(RuntimeState *state, const hipdnn_qmoe_offload_t *offload,
       }
     }
   }
-  if (c->num_nodes != num_nodes || c->num_experts != num_experts ||
-      registerNode(state, c, node, offload->constants) != 0) {
+  const int registered =
+      c->num_nodes != num_nodes || c->num_experts != num_experts
+          ? -1
+          : registerNode(state, c, node, offload->constants);
+  if (registered == kOutOfMemory) {
+    // Planned from memory another allocation has since taken; the next call
+    // plans the cache around what is free then.
+    releaseCache(state);
+    fprintf(stderr, "[QMoE offload] not enough device memory for the "
+                    "expert cache; the next QMoE call rebuilds it\n");
+    return -1;
+  }
+  if (registered != 0) {
     fprintf(stderr,
             "wrap_qmoe: node %lld does not match the expert cache layout\n",
             (long long)node);
@@ -1051,13 +1093,21 @@ int qmoe_expert_cache_run(RuntimeState *state,
       rc = run(ctx, tables, hook);
     }
     hipdnn_ep_state_set_qmoe_expert_cache_busy(state, false);
-    // The workspace of a larger shape did not fit beside the cache, which was
-    // sized at an earlier call. Grow the workspace first, then bind again so
-    // the rebuilt cache sizes itself around it.
     const size_t unmet = state->workspace_unmet;
-    if (rc == 0 || attempt > 0 || unmet == 0 ||
-        !hipdnn_ep_state_release_qmoe_expert_cache(state, unmet) ||
-        hipdnn_ep_state_ensure_workspace(state, unmet) != 0) {
+    if (rc == 0 || unmet == 0) {
+      break;
+    }
+    if (attempt > 0) {
+      fprintf(stderr,
+              "wrap_qmoe: workspace of %zu bytes cannot be allocated\n",
+              unmet);
+      break;
+    }
+    // The workspace of a larger shape did not fit beside the cache, which was
+    // sized at an earlier call and could not yield while busy. Grow it now,
+    // releasing caches only if memory is still short, this state's first; a
+    // released cache is rebuilt around the workspace.
+    if (hipdnn_ep_state_ensure_workspace(state, unmet) != 0) {
       break;
     }
   }

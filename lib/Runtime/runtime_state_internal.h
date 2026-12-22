@@ -406,11 +406,15 @@ struct RuntimeState {
 
   // QMoE expert slot cache (real/qmoe_expert_cache.cpp), created by the first
   // offloaded wrap_qmoe. Cleanup calls the destroy hook it installs, before the
-  // disk-resident views go away. A failed create or node registration is
-  // latched so later calls do not retry it.
+  // disk-resident views go away.
   void *qmoe_expert_cache;
   void (*qmoe_expert_cache_destroy)(RuntimeState *state);
+  // Set by a layout or constant error, which no later call can fix. Running
+  // out of device memory while building the cache does not set it.
   bool qmoe_expert_cache_failed;
+  // Set once the cache has been released to make room for another allocation,
+  // which may still be live when the next call rebuilds it.
+  bool qmoe_expert_cache_released;
   // Pinned host copies of the expert tables, owned apart from the cache so
   // that releasing the cache, which only frees device memory, keeps them.
   // Cleanup calls the destroy hook after the cache's.

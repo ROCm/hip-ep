@@ -7,6 +7,7 @@
 // so only host-native storage is shared by all sessions and partitions.
 #include "hipdnn_ep_runtime.h"
 
+#include <condition_variable>
 #include <mutex>
 #include <vector>
 
@@ -17,12 +18,20 @@ struct Entry {
   int device;
   int (*release)(void *owner);
   bool busy;
+  // Set while release_one runs the owner's callback outside the lock.
+  bool releasing;
 };
 
 // Leaked so that no session outlives them at process exit.
 std::mutex &registryMutex() {
   static auto *mutex = new std::mutex();
   return *mutex;
+}
+
+// Notified whenever a release finishes.
+std::condition_variable &releaseDone() {
+  static auto *cv = new std::condition_variable();
+  return *cv;
 }
 
 std::vector<Entry> &entries() {
@@ -41,8 +50,16 @@ Entry *find(void *owner) {
 Entry &findOrAdd(void *owner) {
   if (Entry *e = find(owner))
     return *e;
-  entries().push_back({owner, -1, nullptr, false});
+  entries().push_back({owner, -1, nullptr, false, false});
   return entries().back();
+}
+
+// Blocks, with `lock` held on return, until no release of `owner` runs.
+void waitForRelease(std::unique_lock<std::mutex> &lock, void *owner) {
+  releaseDone().wait(lock, [owner] {
+    const Entry *e = find(owner);
+    return !e || !e->releasing;
+  });
 }
 
 } // namespace
@@ -58,7 +75,8 @@ hipdnn_ep_qmoe_cache_register(void *owner, int device,
 
 extern "C" HIPDNN_EP_RT_EXPORT void
 hipdnn_ep_qmoe_cache_unregister(void *owner) {
-  std::lock_guard<std::mutex> lock(registryMutex());
+  std::unique_lock<std::mutex> lock(registryMutex());
+  waitForRelease(lock, owner);
   std::vector<Entry> &list = entries();
   for (size_t i = 0; i < list.size(); ++i) {
     if (list[i].owner == owner) {
@@ -70,22 +88,52 @@ hipdnn_ep_qmoe_cache_unregister(void *owner) {
 
 extern "C" HIPDNN_EP_RT_EXPORT void hipdnn_ep_qmoe_cache_set_busy(void *owner,
                                                                   int busy) {
-  std::lock_guard<std::mutex> lock(registryMutex());
+  std::unique_lock<std::mutex> lock(registryMutex());
+  if (busy)
+    waitForRelease(lock, owner);
   findOrAdd(owner).busy = busy != 0;
 }
 
 extern "C" HIPDNN_EP_RT_EXPORT int
 hipdnn_ep_qmoe_cache_release_one(int device, void *preferred) {
-  std::lock_guard<std::mutex> lock(registryMutex());
-  auto release = [&](Entry &e) {
-    return !e.busy && e.release && e.device == device &&
-           e.release(e.owner) != 0;
+  std::unique_lock<std::mutex> lock(registryMutex());
+  // Owners whose callback found no cache; at most one try each.
+  std::vector<void *> tried;
+  auto eligible = [&](const Entry &e) {
+    if (e.busy || e.releasing || !e.release || e.device != device)
+      return false;
+    for (void *t : tried) {
+      if (t == e.owner)
+        return false;
+    }
+    return true;
   };
-  if (Entry *e = find(preferred); e && release(*e))
-    return 1;
-  for (Entry &e : entries()) {
-    if (e.owner != preferred && release(e))
+  for (;;) {
+    Entry *victim = find(preferred);
+    if (!victim || !eligible(*victim)) {
+      victim = nullptr;
+      for (Entry &e : entries()) {
+        if (eligible(e)) {
+          victim = &e;
+          break;
+        }
+      }
+    }
+    if (!victim)
+      return 0;
+    // The callback synchronizes the device and frees the cache; other owners
+    // and devices must not wait for that.
+    void *owner = victim->owner;
+    int (*release)(void *) = victim->release;
+    victim->releasing = true;
+    lock.unlock();
+    const int released = release(owner);
+    lock.lock();
+    // Unregister and set_busy wait for this, so the entry is still there.
+    find(owner)->releasing = false;
+    releaseDone().notify_all();
+    if (released)
       return 1;
+    tried.push_back(owner);
   }
-  return 0;
 }

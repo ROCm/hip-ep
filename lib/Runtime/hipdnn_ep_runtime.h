@@ -333,7 +333,8 @@ HIPDNN_EP_RT_EXPORT void hipdnn_ep_roctx_mark(const char *name);
 // native model DLL links its own copy and sees only its own caches.
 //
 // `release(owner)` frees the owner's cache and returns nonzero if there was
-// one. It runs under the registry lock and must not call back into it.
+// one. It runs outside the registry lock; until it returns, marking that owner
+// busy or unregistering it waits, so it must not do either itself.
 HIPDNN_EP_RT_EXPORT void
 hipdnn_ep_qmoe_cache_register(void *owner, int device,
                               int (*release)(void *owner));

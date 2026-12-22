@@ -379,6 +379,12 @@ void *ORT_API_CALL HipGpuAllocator::AllocImpl(OrtAllocator *this_,
       ReleaseToDriver(drained, device, self->device_only_);
       err = DriverAlloc(&ptr, alloc_size, self->device_only_);
     }
+    // A grown capacity's headroom is optional; the request itself may fit.
+    if (err != hipSuccess && alloc_size > size && cls < 0) {
+      (void)hipGetLastError();
+      alloc_size = size;
+      err = DriverAlloc(&ptr, alloc_size, self->device_only_);
+    }
   }
 #ifdef MORPHIZEN_QMOE_CACHE_REGISTRY
   // An expert cache sizes itself from the device memory free when it is
