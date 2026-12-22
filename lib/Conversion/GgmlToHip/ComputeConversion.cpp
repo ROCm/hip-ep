@@ -1138,6 +1138,113 @@ struct Pool1dToHip final : OpRewritePattern<ggml::Pool1dOp> {
   }
 };
 
+/// GGML's CONV_2D_DW of one kernel row, unit strides and no padding (a dilated
+/// causal convolution over a sequence): the sum over the kernel's KW taps of
+/// the input's columns from tap * dilation on, times each channel's tap. An
+/// f16 kernel is widened to f32 once, as the products are f32.
+struct Conv2dDwToHip final : OpRewritePattern<ggml::Conv2dDwOp> {
+  using OpRewritePattern::OpRewritePattern;
+
+  LogicalResult matchAndRewrite(ggml::Conv2dDwOp op,
+                                PatternRewriter &rewriter) const override {
+    auto kernelType = dyn_cast<RankedTensorType>(op.getKernel().getType());
+    auto inputType = dyn_cast<RankedTensorType>(op.getInput().getType());
+    auto resultType = dyn_cast<RankedTensorType>(op.getResult().getType());
+    if (!kernelType || !inputType || !resultType ||
+        !kernelType.hasStaticShape() ||
+        !(kernelType.getElementType().isF32() ||
+          kernelType.getElementType().isF16()) ||
+        !inputType.getElementType().isF32() ||
+        !resultType.getElementType().isF32())
+      return op.emitOpError("HIP lowering requires an f32 input and result, "
+                            "and a static f32 or f16 kernel");
+    // Kernel [C, 1, KH, KW], input [N, C, H, W], result [N, C, H, OW].
+    const int64_t channels = kernelType.getDimSize(0);
+    const int64_t taps = kernelType.getDimSize(3);
+    const int64_t dilation = static_cast<int64_t>(op.getDilationW());
+    if (kernelType.getDimSize(2) != 1 || op.getStrideW() != 1 ||
+        op.getStrideH() != 1 || op.getPadW() != 0 || op.getPadH() != 0 ||
+        inputType.getDimSize(1) != channels)
+      return op.emitOpError("HIP lowering requires one kernel row, unit "
+                            "strides and no padding");
+    FailureOr<Value> context = getHipContext(op, rewriter);
+    if (failed(context))
+      return failure();
+
+    const Location loc = op.getLoc();
+    Value input = op.getInput();
+    Value kernel = castTensor(rewriter, loc, *context, op.getKernel(),
+                              rewriter.getF32Type());
+    if (!kernel)
+      return failure();
+    SmallVector<OpFoldResult> sizes;
+    for (int64_t dimension : llvm::seq<int64_t>(0, 3))
+      sizes.push_back(tensor::getMixedSize(rewriter, loc, input, dimension));
+    const int64_t reach = dilation * (taps - 1);
+    if (inputType.isDynamicDim(3))
+      sizes.push_back(arith::SubIOp::create(
+                          rewriter, loc,
+                          tensor::DimOp::create(rewriter, loc, input, 3),
+                          arith::ConstantIndexOp::create(rewriter, loc, reach))
+                          .getResult());
+    else
+      sizes.push_back(rewriter.getIndexAttr(inputType.getDimSize(3) - reach));
+    SmallVector<int64_t> sliceShape;
+    for (OpFoldResult size : sizes)
+      sliceShape.push_back(
+          getConstantIntValue(size).value_or(ShapedType::kDynamic));
+    auto sliceType = RankedTensorType::get(sliceShape, rewriter.getF32Type());
+    auto tapType = RankedTensorType::get({channels}, rewriter.getF32Type());
+    auto tapRowType =
+        RankedTensorType::get({1, channels, 1, 1}, rewriter.getF32Type());
+
+    const SmallVector<OpFoldResult> ones(4, rewriter.getIndexAttr(1));
+    Value sum;
+    for (int64_t tap : llvm::seq<int64_t>(0, taps)) {
+      Value columns = tensor::ExtractSliceOp::create(
+          rewriter, loc, sliceType, input,
+          SmallVector<OpFoldResult>{
+              rewriter.getIndexAttr(0), rewriter.getIndexAttr(0),
+              rewriter.getIndexAttr(0), rewriter.getIndexAttr(tap * dilation)},
+          sizes, ones);
+      Value weights = tensor::ExtractSliceOp::create(
+          rewriter, loc, tapType, kernel,
+          SmallVector<OpFoldResult>{
+              rewriter.getIndexAttr(0), rewriter.getIndexAttr(0),
+              rewriter.getIndexAttr(0), rewriter.getIndexAttr(tap)},
+          SmallVector<OpFoldResult>{
+              rewriter.getIndexAttr(channels), rewriter.getIndexAttr(1),
+              rewriter.getIndexAttr(1), rewriter.getIndexAttr(1)},
+          ones);
+      weights = tensor::ExpandShapeOp::create(
+          rewriter, loc, tapRowType, weights,
+          SmallVector<ReassociationIndices>{{0, 1, 2, 3}});
+      Value productInit =
+          createGgmlEmptyTensor(rewriter, loc, sliceType, columns);
+      if (!productInit)
+        return failure();
+      Value product = hip::MulOp::create(rewriter, loc, *context, columns,
+                                         weights, productInit)
+                          .getResultTensors()
+                          .front();
+      if (!sum) {
+        sum = product;
+        continue;
+      }
+      Value sumInit = createGgmlEmptyTensor(rewriter, loc, sliceType, product);
+      if (!sumInit)
+        return failure();
+      sum = hip::AddOp::create(rewriter, loc, *context, sum, product, sumInit)
+                .getResultTensors()
+                .front();
+    }
+    if (sum.getType() != resultType)
+      sum = tensor::CastOp::create(rewriter, loc, resultType, sum);
+    rewriter.replaceOp(op, sum);
+    return success();
+  }
+};
+
 static std::optional<int64_t> staticDimensionProduct(RankedTensorType type) {
   int64_t product = 1;
   for (int64_t extent : type.getShape()) {
@@ -2637,9 +2744,9 @@ void populateGgmlArgsortPrefixFusionPatterns(RewritePatternSet &patterns) {
 void populateGgmlComputeConversionPatterns(RewritePatternSet &patterns) {
   patterns.add<SumRowsToHip, ClampToHip, ScaleToHip, SoftMaxToHip, ArgsortToHip,
                TopKToHip, GluToHip, PadToHip, UnaryToHip, SqrToHip, SqrtToHip,
-               LogToHip, Pool1dToHip, ContToHip, ArangeToHip, FillToHip,
-               SetRowsToHip, StoreToHip, RopeToHip, RepeatToHip, Pool2dToHip,
-               UpscaleToHip, Im2colToHip>(patterns.getContext());
+               LogToHip, Pool1dToHip, Conv2dDwToHip, ContToHip, ArangeToHip,
+               FillToHip, SetRowsToHip, StoreToHip, RopeToHip, RepeatToHip,
+               Pool2dToHip, UpscaleToHip, Im2colToHip>(patterns.getContext());
 }
 
 } // namespace hip
