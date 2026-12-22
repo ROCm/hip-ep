@@ -674,6 +674,502 @@ __global__ void __launch_bounds__(kBlockSize) gatedDeltaNetChunkedKernel(
   }
 }
 
+// Split form of the chunked recurrence for one 128 x 128 state per value head.
+// What a chunk needs besides the state - T, P and the per-token factors - does
+// not depend on earlier chunks, so gatedDeltaNetPrepKernel computes it for all
+// chunks in parallel into a workspace, once per head instead of once per state
+// slice. gatedDeltaNetSplitKernel then walks the chunks with one block per
+// head. It keeps S^T in fp32 WMMA accumulators and forms the next product's
+// operand by swapping lane halves: a result holds rows 2e + half of a lane's
+// column, so a lane and its peer (lane ^ 16) together own the whole column and
+// the state never goes through the LDS. The products, their fp16 hi + lo
+// splits and the fp32 norms are those of gatedDeltaNetChunkedKernel.
+constexpr int kTriTiles = 3 * kWt * kWt;
+// Halfs of T hi, T lo, P hi, P lo (lower tiles (0,0) (1,0) (1,1)), then per
+// token (beta, beta e^G |k|^-1, e^G |q|^-1, e^{Glast-G} |k|^-1), then e^Glast.
+constexpr int kPrepBytes = 4 * kTriTiles * 2 + kChunk * 16 + 16;
+constexpr int kPrepVec4 = kPrepBytes / 16;
+constexpr int kPrepBlockSize = 128;
+static_assert(kPrepBytes % 16 == 0 && kPrepVec4 <= 2 * kBlockSize);
+
+#if HIPDNN_HAS_WMMA && HIPDNN_WMMA_FRAG_ELEMS == 16
+#define GDN_HAS_SPLIT 1
+typedef _Float16 gdnHalf2 __attribute__((ext_vector_type(2)));
+typedef uint32_t gdnU4 __attribute__((ext_vector_type(4)));
+typedef uint32_t gdnU8 __attribute__((ext_vector_type(8)));
+
+// Position of contracted index j inside its 16-wide tile: evens, then odds,
+// the order in which a lane and its peer hold a result's rows.
+__device__ __forceinline__ int gdnFragPos(int j) {
+  return (j & ~15) | ((j & 1) << 3) | ((j & 15) >> 1);
+}
+
+// Element (i, j), j <= i | 15, of a matrix stored as its lower tiles.
+__device__ __forceinline__ int gdnTriPos(int i, int j) {
+  return ((i >> 4) + (j >> 4)) * kWt * kWt + (i & 15) * kWt +
+         (gdnFragPos(j) & 15);
+}
+
+__device__ __forceinline__ uint32_t gdnSwapHalves(uint32_t v) {
+  return __builtin_amdgcn_permlanex16(v, v, 0x76543210u, 0xfedcba98u, false,
+                                      false);
+}
+
+__device__ __forceinline__ uint32_t gdnPack(_Float16 a, _Float16 b) {
+  return __builtin_bit_cast(uint32_t, gdnHalf2{a, b});
+}
+
+__device__ __forceinline__ gdnHalfFrag gdnLoadFrag(const _Float16 *p) {
+  const gdnU4 a = *reinterpret_cast<const gdnU4 *>(p);
+  const gdnU4 b = *reinterpret_cast<const gdnU4 *>(p + 8);
+  gdnU8 r;
+#pragma unroll
+  for (int i = 0; i < 4; ++i) {
+    r[i] = a[i];
+    r[4 + i] = b[i];
+  }
+  return __builtin_bit_cast(gdnHalfFrag, r);
+}
+
+// A WMMA result as the next product's B operand, split into fp16 hi + lo.
+__device__ __forceinline__ void gdnResultFrag(const gdnFloat8 &x, int half,
+                                              gdnHalfFrag &hi,
+                                              gdnHalfFrag &lo) {
+  gdnU8 h;
+  gdnU8 l;
+#pragma unroll
+  for (int i = 0; i < 4; ++i) {
+    const float a = x[2 * i];
+    const float b = x[2 * i + 1];
+    const _Float16 ah = static_cast<_Float16>(a);
+    const _Float16 bh = static_cast<_Float16>(b);
+    const uint32_t ownHi = gdnPack(ah, bh);
+    const uint32_t ownLo =
+        gdnPack(static_cast<_Float16>(a - static_cast<float>(ah)),
+                static_cast<_Float16>(b - static_cast<float>(bh)));
+    const uint32_t peerHi = gdnSwapHalves(ownHi);
+    const uint32_t peerLo = gdnSwapHalves(ownLo);
+    h[i] = half ? peerHi : ownHi;
+    h[4 + i] = half ? ownHi : peerHi;
+    l[i] = half ? peerLo : ownLo;
+    l[4 + i] = half ? ownLo : peerLo;
+  }
+  hi = __builtin_bit_cast(gdnHalfFrag, h);
+  lo = __builtin_bit_cast(gdnHalfFrag, l);
+}
+
+__device__ __forceinline__ gdnFloat8 gdnWmma(const gdnHalfFrag &a,
+                                             const gdnHalfFrag &b,
+                                             const gdnFloat8 &acc) {
+  return HIPDNN_WMMA_F32_16X16X16_F16(a, b, acc);
+}
+
+// Keeps the compiler from moving LDS loads across it: it would load the
+// fragments of every following tile up front and spill. Emits nothing.
+__device__ __forceinline__ void gdnLoadFence() {
+  __asm__ volatile("" : : : "memory");
+}
+
+// acc + (aHi + aLo)(bHi + bLo) without the lo * lo term.
+__device__ __forceinline__ gdnFloat8
+gdnWmmaSplit(const gdnHalfFrag &aHi, const gdnHalfFrag &aLo,
+             const gdnHalfFrag &bHi, const gdnHalfFrag &bLo,
+             const gdnFloat8 &acc) {
+  return gdnWmma(aLo, bHi, gdnWmma(aHi, bLo, gdnWmma(aHi, bHi, acc)));
+}
+#else
+#define GDN_HAS_SPLIT 0
+#endif
+
+// G is float or __half; decay and beta are read at tok * gateStride + hv.
+template <typename G>
+__global__ void __launch_bounds__(kPrepBlockSize) gatedDeltaNetPrepKernel(
+    const __half *__restrict__ qkv, const G *__restrict__ decay,
+    const G *__restrict__ beta, const float *__restrict__ aLog,
+    const float *__restrict__ dtBias, char *__restrict__ prep, int seqLen,
+    int numHeadsQk, int numHeadsV, int gateStride) {
+#if GDN_HAS_SPLIT
+  constexpr int DK = kChunkDk;
+  constexpr int kWaves = kPrepBlockSize / kLanes;
+  const int chunks = (seqLen + kChunk - 1) / kChunk;
+  const int c = static_cast<int>(blockIdx.y);
+  const int hv = static_cast<int>(blockIdx.x) % numHeadsV;
+  const int b = static_cast<int>(blockIdx.x) / numHeadsV;
+  const int hq = hv * numHeadsQk / numHeadsV;
+  const int tid = static_cast<int>(threadIdx.x);
+  const int wave = tid / kLanes;
+  const int lane = tid % kLanes;
+  const int half = lane / kWt;
+  const int ln = lane % kWt;
+  const int t0 = c * kChunk;
+  const int n = min(kChunk, seqLen - t0);
+  const int64_t tok0 = static_cast<int64_t>(b) * seqLen + t0;
+  const int64_t packed = static_cast<int64_t>(2 * numHeadsQk + numHeadsV) * DK;
+
+  __shared__ __align__(16) _Float16 kRaw[kChunk][kRawStride];
+  __shared__ __align__(16) _Float16 qRaw[kChunk][kRawStride];
+  __shared__ __align__(16) float aTri[kChunk][kTileStride];
+  __shared__ __align__(16) float t22[kWt][kWt + 4];
+  __shared__ float kNorm[kChunk];
+  __shared__ float qNorm[kChunk];
+
+#pragma unroll
+  for (int j = 0; j < kChunk / kWaves; ++j) {
+    const int tok = wave + j * kWaves;
+    gdnHalf4 q = {};
+    gdnHalf4 k = {};
+    if (tok < n) {
+      const __half *row = qkv + (tok0 + tok) * packed;
+      q = *reinterpret_cast<const gdnHalf4 *>(row + hq * DK + lane * 4);
+      k = *reinterpret_cast<const gdnHalf4 *>(row + (numHeadsQk + hq) * DK +
+                                              lane * 4);
+    }
+    *reinterpret_cast<gdnHalf4 *>(&qRaw[tok][lane * 4]) = q;
+    *reinterpret_cast<gdnHalf4 *>(&kRaw[tok][lane * 4]) = k;
+    float qq = 0.0f;
+    float kk = 0.0f;
+#pragma unroll
+    for (int e = 0; e < 4; ++e) {
+      qq += static_cast<float>(q[e]) * static_cast<float>(q[e]);
+      kk += static_cast<float>(k[e]) * static_cast<float>(k[e]);
+    }
+    qq = groupSum<kLanes>(qq);
+    kk = groupSum<kLanes>(kk);
+    if (lane == 0) {
+      qNorm[tok] = tok < n ? rsqrtf(qq + 1e-12f) : 0.0f;
+      kNorm[tok] = tok < n ? rsqrtf(kk + 1e-12f) : 0.0f;
+    }
+  }
+  // A chunk's tokens past the sequence have zero q and k, decay 1 and beta 0.
+  const int64_t gateTok = (tok0 + min(lane, n - 1)) * gateStride + hv;
+  const float rawDecay = toF32(decay[gateTok]);
+  const float rawBeta = toF32(beta[gateTok]);
+  float gCum =
+      lane < n ? -expf(aLog[hv]) * softplus(rawDecay + dtBias[hv]) : 0.0f;
+  const float betaTok = lane < n ? 1.0f / (1.0f + expf(-rawBeta)) : 0.0f;
+#pragma unroll
+  for (int off = 1; off < kLanes; off <<= 1) {
+    const float y = __shfl_up(gCum, off, kLanes);
+    if (lane >= off) {
+      gCum += y;
+    }
+  }
+  const float gLast = __shfl(gCum, kChunk - 1, kLanes);
+  __syncthreads();
+
+  _Float16 *tHi = reinterpret_cast<_Float16 *>(
+      prep + ((static_cast<int64_t>(b) * numHeadsV + hv) * chunks + c) *
+                 kPrepBytes);
+  _Float16 *tLo = tHi + kTriTiles;
+  _Float16 *pHi = tLo + kTriTiles;
+  _Float16 *pLo = pHi + kTriTiles;
+  float *factors = reinterpret_cast<float *>(pLo + kTriTiles);
+  // Waves 0-2 own the lower tiles of A and P.
+  if (wave < 3) {
+    const int ti = wave == 0 ? 0 : 1;
+    const int tc = wave == 2 ? 1 : 0;
+    gdnFloat8 a = {};
+    gdnFloat8 p = {};
+#pragma unroll
+    for (int k0 = 0; k0 < DK; k0 += kWt) {
+      const gdnHalfFrag rhs = gdnLoadFrag(&kRaw[tc * kWt + ln][k0]);
+      a = gdnWmma(gdnLoadFrag(&kRaw[ti * kWt + ln][k0]), rhs, a);
+      p = gdnWmma(gdnLoadFrag(&qRaw[ti * kWt + ln][k0]), rhs, p);
+    }
+    const int j = tc * kWt + ln;
+    const float gj = __shfl(gCum, j, kLanes);
+    const float kj = kNorm[j];
+#pragma unroll
+    for (int e = 0; e < 8; ++e) {
+      const int i = ti * kWt + gdnAccRow(half, e);
+      const float w = __expf(__shfl(gCum, i, kLanes) - gj) * kj;
+      const float bi = __shfl(betaTok, i, kLanes);
+      aTri[i][j] = j < i ? bi * w * kNorm[i] * a[e] : 0.0f;
+      const float pij = j <= i ? w * qNorm[i] * p[e] : 0.0f;
+      const _Float16 hi = static_cast<_Float16>(pij);
+      pHi[gdnTriPos(i, j)] = hi;
+      pLo[gdnTriPos(i, j)] =
+          static_cast<_Float16>(pij - static_cast<float>(hi));
+    }
+  }
+  __syncthreads();
+  if (wave != 0) {
+    return;
+  }
+
+  // T = [T11 0; T21 T22]. The half-waves invert the diagonal blocks, a lane per
+  // column, then T21 = -T22 (A21 T11).
+  float x[kWt];
+  const int diag = half * kWt;
+#pragma unroll
+  for (int i = 0; i < kWt; ++i) {
+    float acc = i == ln ? 1.0f : 0.0f;
+#pragma unroll
+    for (int j = 0; j < i; ++j) {
+      acc -= aTri[diag + i][diag + j] * x[j];
+    }
+    x[i] = acc;
+  }
+  gdnHalfFrag aHi;
+  gdnHalfFrag aLo;
+  gdnHalfFrag bHi;
+  gdnHalfFrag bLo;
+#pragma unroll
+  for (int i = 0; i < kWt; ++i) {
+    const _Float16 hi = static_cast<_Float16>(x[i]);
+    tHi[gdnTriPos(diag + i, diag + ln)] = hi;
+    tLo[gdnTriPos(diag + i, diag + ln)] =
+        static_cast<_Float16>(x[i] - static_cast<float>(hi));
+    if (half) {
+      t22[i][gdnFragPos(ln)] = x[i];
+    }
+    // Both half-waves take T11's column ln, held by lanes 0-15.
+    const float peer = __builtin_bit_cast(
+        float, gdnSwapHalves(__builtin_bit_cast(uint32_t, x[i])));
+    const float t11 = half ? peer : x[i];
+    const float a21 = aTri[kWt + ln][i];
+    aHi[i] = static_cast<_Float16>(a21);
+    aLo[i] = static_cast<_Float16>(a21 - static_cast<float>(aHi[i]));
+    bHi[i] = static_cast<_Float16>(t11);
+    bLo[i] = static_cast<_Float16>(t11 - static_cast<float>(bHi[i]));
+  }
+  gdnFloat8 m = {};
+  m = gdnWmmaSplit(aHi, aLo, bHi, bLo, m);
+  // Only this wave uses t22, and its LDS accesses complete in order.
+  __builtin_amdgcn_wave_barrier();
+#pragma unroll
+  for (int i = 0; i < kWt; ++i) {
+    const float v = t22[ln][i];
+    aHi[i] = static_cast<_Float16>(v);
+    aLo[i] = static_cast<_Float16>(v - static_cast<float>(aHi[i]));
+  }
+  gdnResultFrag(m, half, bHi, bLo);
+  m = gdnFloat8{};
+  m = gdnWmmaSplit(aHi, aLo, bHi, bLo, m);
+#pragma unroll
+  for (int e = 0; e < 8; ++e) {
+    const float v = -m[e];
+    const _Float16 hi = static_cast<_Float16>(v);
+    const int at = gdnTriPos(kWt + gdnAccRow(half, e), ln);
+    tHi[at] = hi;
+    tLo[at] = static_cast<_Float16>(v - static_cast<float>(hi));
+  }
+  const float eg = __expf(gCum);
+  *reinterpret_cast<float4 *>(factors + lane * 4) =
+      make_float4(betaTok, betaTok * eg * kNorm[lane], eg * qNorm[lane],
+                  __expf(gLast - gCum) * kNorm[lane]);
+  if (lane == 0) {
+    factors[4 * kChunk] = __expf(gLast);
+  }
+#else
+  __builtin_trap();
+#endif
+}
+
+// A block reads its head's state before writing it, so initial_state may alias
+// final_state. Wave w owns state rows (value columns) [16 w, 16 w + 16).
+__global__ void __launch_bounds__(kBlockSize) gatedDeltaNetSplitKernel(
+    const __half *__restrict__ qkv, const float *initialState,
+    __half *__restrict__ output, float *finalState,
+    const char *__restrict__ prep, int seqLen, int numHeadsQk, int numHeadsV,
+    float scale) {
+#if GDN_HAS_SPLIT
+  constexpr int DK = kChunkDk;
+  constexpr int kWaves = kBlockSize / kLanes;
+  constexpr int kTiles = DK / kWt;
+  constexpr int kTokensPerWave = kChunk / kWaves;
+  const int chunks = (seqLen + kChunk - 1) / kChunk;
+  const int hv = static_cast<int>(blockIdx.x) % numHeadsV;
+  const int b = static_cast<int>(blockIdx.x) / numHeadsV;
+  const int hq = hv * numHeadsQk / numHeadsV;
+  const int tid = static_cast<int>(threadIdx.x);
+  const int wave = tid / kLanes;
+  const int lane = tid % kLanes;
+  const int half = lane / kWt;
+  const int ln = lane % kWt;
+  const int64_t tokBase = static_cast<int64_t>(b) * seqLen;
+  const int64_t packed = static_cast<int64_t>(2 * numHeadsQk + numHeadsV) * DK;
+  const int v = wave * kWt + ln;
+  const int64_t head = static_cast<int64_t>(b) * numHeadsV + hv;
+  const int64_t stateRow = (head * DK + v) * DK;
+
+  // q and k [token][k], k^T [k][token], the contracted index in gdnFragPos
+  // order, v [token][value column] and the chunk's block of the workspace.
+  __shared__ __align__(16) _Float16 qRows[kChunk][kRawStride];
+  __shared__ __align__(16) _Float16 kRows[kChunk][kRawStride];
+  __shared__ __align__(16) _Float16 kCols[DK][kTileStride];
+  __shared__ __align__(16) _Float16 vRows[kChunk][kRawStride];
+  __shared__ __align__(16) gdnU4 block[kPrepVec4];
+  const _Float16 *tHi = reinterpret_cast<const _Float16 *>(block);
+  const _Float16 *tLo = tHi + kTriTiles;
+  const _Float16 *pHi = tLo + kTriTiles;
+  const _Float16 *pLo = pHi + kTriTiles;
+  const float4 *factors = reinterpret_cast<const float4 *>(pLo + kTriTiles);
+
+  gdnFloat8 s[kTiles];
+#pragma unroll
+  for (int t = 0; t < kTiles; ++t) {
+#pragma unroll
+    for (int e = 0; e < 8; ++e) {
+      s[t][e] = initialState[stateRow + t * kWt + gdnAccRow(half, e)];
+    }
+  }
+
+  gdnHalf4 pq[kTokensPerWave];
+  gdnHalf4 pk[kTokensPerWave];
+  gdnU4 pv[2];
+  gdnU4 pb[2];
+  // The 16 values of token vTok this thread stages.
+  const int vTok = tid / (DK / kWt);
+  const int vAt = tid % (DK / kWt) * kWt;
+  const int blockAt1 = min(tid + kBlockSize, kPrepVec4 - 1);
+  // Addresses are a block-uniform base plus a 32-bit lane offset, which takes
+  // half the registers of 64-bit lane addresses.
+  const uint32_t rowHalfs = static_cast<uint32_t>(packed);
+  const uint32_t outAt = static_cast<uint32_t>(half * numHeadsV * DK + v);
+  // Rows are clamped to the sequence here and masked where they are used, so
+  // no load waits for another.
+  auto prefetch = [&](int t0) {
+    const int n = min(kChunk, seqLen - t0);
+    const __half *rows = qkv + (tokBase + t0) * packed;
+#pragma unroll
+    for (int j = 0; j < kTokensPerWave; ++j) {
+      const uint32_t at = min(wave + j * kWaves, n - 1) * rowHalfs + lane * 4;
+      pq[j] = *reinterpret_cast<const gdnHalf4 *>(rows + hq * DK + at);
+      pk[j] =
+          *reinterpret_cast<const gdnHalf4 *>(rows + (numHeadsQk + hq) * DK + at);
+    }
+    const __half *values = rows + (2 * numHeadsQk + hv) * DK;
+    const uint32_t at = min(vTok, n - 1) * rowHalfs + vAt;
+    pv[0] = *reinterpret_cast<const gdnU4 *>(values + at);
+    pv[1] = *reinterpret_cast<const gdnU4 *>(values + at + 8);
+    const gdnU4 *src = reinterpret_cast<const gdnU4 *>(
+        prep + (head * chunks + t0 / kChunk) * kPrepBytes);
+    pb[0] = src[tid];
+    pb[1] = src[blockAt1];
+  };
+
+  prefetch(0);
+  for (int t0 = 0; t0 < seqLen; t0 += kChunk) {
+    const int n = min(kChunk, seqLen - t0);
+#pragma unroll
+    for (int j = 0; j < kTokensPerWave; ++j) {
+      const int tok = wave + j * kWaves;
+      const gdnHalf4 q = tok < n ? pq[j] : gdnHalf4{};
+      const gdnHalf4 k = tok < n ? pk[j] : gdnHalf4{};
+      const int even = gdnFragPos(lane * 4);
+      const int odd = gdnFragPos(lane * 4 + 1);
+      *reinterpret_cast<uint32_t *>(&qRows[tok][even]) = gdnPack(q[0], q[2]);
+      *reinterpret_cast<uint32_t *>(&qRows[tok][odd]) = gdnPack(q[1], q[3]);
+      *reinterpret_cast<uint32_t *>(&kRows[tok][even]) = gdnPack(k[0], k[2]);
+      *reinterpret_cast<uint32_t *>(&kRows[tok][odd]) = gdnPack(k[1], k[3]);
+#pragma unroll
+      for (int e = 0; e < 4; ++e) {
+        kCols[lane * 4 + e][gdnFragPos(tok)] = k[e];
+      }
+    }
+    block[tid] = pb[0];
+    block[blockAt1] = pb[1];
+    *reinterpret_cast<gdnU4 *>(&vRows[vTok][vAt]) = vTok < n ? pv[0] : gdnU4{};
+    *reinterpret_cast<gdnU4 *>(&vRows[vTok][vAt + 8]) =
+        vTok < n ? pv[1] : gdnU4{};
+    __syncthreads();
+    if (t0 + kChunk < seqLen) {
+      prefetch(t0 + kChunk);
+    }
+
+    // S k and S q, token rows by value columns.
+    gdnFloat8 r[2] = {};
+    gdnFloat8 o[2] = {};
+#pragma unroll
+    for (int t = 0; t < kTiles; ++t) {
+      gdnLoadFence();
+      gdnHalfFrag hi;
+      gdnHalfFrag lo;
+      gdnResultFrag(s[t], half, hi, lo);
+#pragma unroll
+      for (int i = 0; i < 2; ++i) {
+        const gdnHalfFrag k = gdnLoadFrag(&kRows[i * kWt + ln][t * kWt]);
+        r[i] = gdnWmma(k, lo, gdnWmma(k, hi, r[i]));
+        const gdnHalfFrag q = gdnLoadFrag(&qRows[i * kWt + ln][t * kWt]);
+        o[i] = gdnWmma(q, lo, gdnWmma(q, hi, o[i]));
+      }
+    }
+#pragma unroll
+    for (int i = 0; i < 2; ++i) {
+#pragma unroll
+      for (int e = 0; e < 8; ++e) {
+        const int tok = i * kWt + gdnAccRow(half, e);
+        const float4 f = factors[tok];
+        r[i][e] = f.x * static_cast<float>(vRows[tok][v]) - f.y * r[i][e];
+        o[i][e] *= f.z;
+      }
+    }
+    // acc += L x for a lower-triangular L of 2 x 2 tiles.
+    auto triMul = [&](const _Float16 *lHi, const _Float16 *lLo,
+                      const gdnFloat8(&x)[2], gdnFloat8(&acc)[2]) {
+      gdnHalfFrag hi;
+      gdnHalfFrag lo;
+      gdnResultFrag(x[0], half, hi, lo);
+#pragma unroll
+      for (int i = 0; i < 2; ++i) {
+        const int at = (i * kWt + ln) * kWt;
+        acc[i] = gdnWmmaSplit(gdnLoadFrag(lHi + at), gdnLoadFrag(lLo + at), hi,
+                              lo, acc[i]);
+      }
+      gdnResultFrag(x[1], half, hi, lo);
+      const int at = (2 * kWt + ln) * kWt;
+      acc[1] = gdnWmmaSplit(gdnLoadFrag(lHi + at), gdnLoadFrag(lLo + at), hi,
+                            lo, acc[1]);
+    };
+    gdnFloat8 u[2] = {};
+    triMul(tHi, tLo, r, u);
+    triMul(pHi, pLo, u, o);
+#pragma unroll
+    for (int i = 0; i < 2; ++i) {
+#pragma unroll
+      for (int e = 0; e < 8; ++e) {
+        // Token even + half: one lane offset serves all 16 rows.
+        const int even = i * kWt + 2 * e;
+        if (half < n - even) {
+          __half *row =
+              output + ((tokBase + t0 + even) * numHeadsV + hv) * DK;
+          row[outAt] = __float2half(scale * o[i][e]);
+        }
+        u[i][e] *= factors[even + half].w;
+      }
+    }
+
+    const float decayAll = factors[kChunk].x;
+    gdnHalfFrag uHi[2];
+    gdnHalfFrag uLo[2];
+    gdnResultFrag(u[0], half, uHi[0], uLo[0]);
+    gdnResultFrag(u[1], half, uHi[1], uLo[1]);
+#pragma unroll
+    for (int t = 0; t < kTiles; ++t) {
+      gdnLoadFence();
+      s[t] *= decayAll;
+#pragma unroll
+      for (int i = 0; i < 2; ++i) {
+        const gdnHalfFrag k = gdnLoadFrag(&kCols[t * kWt + ln][i * kWt]);
+        s[t] = gdnWmma(k, uLo[i], gdnWmma(k, uHi[i], s[t]));
+      }
+    }
+    __syncthreads();
+  }
+
+#pragma unroll
+  for (int t = 0; t < kTiles; ++t) {
+#pragma unroll
+    for (int e = 0; e < 8; ++e) {
+      finalState[stateRow + t * kWt + gdnAccRow(half, e)] = s[t][e];
+    }
+  }
+#else
+  __builtin_trap();
+#endif
+}
+
 // The chunked kernel runs on gfx11 and gfx12. gfx117x (gfx12-style WMMA on a
 // gfx11 number) has not been run with it and, like devices without WMMA, keeps
 // the recurrent kernel. gcnArchName may carry feature suffixes ("gfx1151:xnack-").
@@ -717,6 +1213,53 @@ hipError_t launchChunked(hipStream_t stream, const void *qkv,
                      initialState, aLog, dtBias, static_cast<__half *>(output),
                      finalState, seqLen, numHeadsQk, numHeadsV, headSizeV,
                      scale, cuSeqlens, totalTokens);
+  return hipGetLastError();
+}
+
+// Whether the split prefill form runs: fp16, equal-length requests and one
+// 128 x 128 state per value head, on the gfx11 WMMA encoding it was written for.
+bool splitApplies(int elementSizeBytes, bool ragged, int64_t seqLen,
+                  int64_t headSizeQk, int64_t headSizeV) {
+  if (elementSizeBytes != 2 || ragged || seqLen < kChunkedMinSeqLen ||
+      headSizeQk != kChunkDk || headSizeV != kChunkDk || !chunkedDevice()) {
+    return false;
+  }
+  hipDeviceProp_t p;
+  int dev = 0;
+  return hipGetDevice(&dev) == hipSuccess &&
+         hipGetDeviceProperties(&p, dev) == hipSuccess &&
+         std::strncmp(p.gcnArchName, "gfx11", 5) == 0;
+}
+
+size_t splitPrepBytes(int64_t batch, int64_t seqLen, int64_t numHeadsV) {
+  return static_cast<size_t>(batch * numHeadsV *
+                             ((seqLen + kChunk - 1) / kChunk)) *
+         kPrepBytes;
+}
+
+template <typename G>
+hipError_t launchSplit(hipStream_t stream, const void *qkv, const G *decay,
+                       const G *beta, const float *initialState,
+                       const float *aLog, const float *dtBias, void *output,
+                       float *finalState, int batch, int seqLen, int numHeadsQk,
+                       int numHeadsV, float scale, int gateStride,
+                       void *workspace) {
+  const unsigned heads = static_cast<unsigned>(batch * numHeadsV);
+  const unsigned chunks = static_cast<unsigned>((seqLen + kChunk - 1) / kChunk);
+  char *prep = static_cast<char *>(workspace);
+  (void)hipGetLastError();
+  hipLaunchKernelGGL(gatedDeltaNetPrepKernel<G>, dim3(heads, chunks),
+                     dim3(kPrepBlockSize), 0, stream,
+                     static_cast<const __half *>(qkv), decay, beta, aLog,
+                     dtBias, prep, seqLen, numHeadsQk, numHeadsV, gateStride);
+  const hipError_t err = hipGetLastError();
+  if (err != hipSuccess) {
+    return err;
+  }
+  hipLaunchKernelGGL(gatedDeltaNetSplitKernel, dim3(heads), dim3(kBlockSize), 0,
+                     stream, static_cast<const __half *>(qkv), initialState,
+                     static_cast<__half *>(output), finalState, prep, seqLen,
+                     numHeadsQk, numHeadsV, scale);
   return hipGetLastError();
 }
 
@@ -840,6 +1383,22 @@ hipError_t dispatchRecurrentF16Gates(
 
 } // namespace
 
+extern "C" size_t hip_gated_delta_net_workspace_bytes(
+    int64_t total_tokens, int64_t batch, int64_t num_heads_v,
+    int64_t head_size_qk, int64_t head_size_v, int element_size_bytes,
+    int gate_f16, int ragged) {
+  if (total_tokens <= 1 || batch <= 0 || num_heads_v <= 0) {
+    return 0;
+  }
+  if (splitApplies(element_size_bytes, ragged != 0, total_tokens / batch,
+                   head_size_qk, head_size_v)) {
+    return splitPrepBytes(batch, total_tokens / batch, num_heads_v);
+  }
+  return gate_f16 ? static_cast<size_t>(2 * total_tokens * num_heads_v) *
+                        sizeof(float)
+                  : 0;
+}
+
 extern "C" int hip_gated_delta_net(
     void *stream, const void *qkv, const void *decay_v, const void *beta_v,
     const void *cumulative_sequence_length, const float *initial_state,
@@ -847,7 +1406,7 @@ extern "C" int hip_gated_delta_net(
     int64_t total_tokens, int64_t batch, int64_t num_heads_qk,
     int64_t num_heads_v, int64_t head_size_qk, int64_t head_size_v, float scale,
     int element_size_bytes, int gate_f16, int64_t gate_stride,
-    void *gate_scratch) {
+    void *workspace, size_t workspace_bytes) {
   const float *decay = static_cast<const float *>(decay_v);
   const float *beta = static_cast<const float *>(beta_v);
   if (!qkv || !decay || !beta || !initial_state || !a_log || !dt_bias ||
@@ -892,6 +1451,30 @@ extern "C" int hip_gated_delta_net(
   const int Hv = static_cast<int>(num_heads_v);
   const int Dv = static_cast<int>(head_size_v);
   hipError_t err;
+  if (workspace &&
+      splitApplies(element_size_bytes, cu != nullptr, L, head_size_qk,
+                   head_size_v) &&
+      workspace_bytes >= splitPrepBytes(B, L, Hv) &&
+      (!gate_f16 || (gate_stride >= num_heads_v && gate_stride <= INT32_MAX))) {
+    err = gate_f16
+              ? launchSplit(s, qkv, static_cast<const __half *>(decay_v),
+                            static_cast<const __half *>(beta_v), initial_state,
+                            a_log, dt_bias, output, final_state, B, L, Hqk, Hv,
+                            scale, static_cast<int>(gate_stride), workspace)
+              : launchSplit(s, qkv, decay, beta, initial_state, a_log, dt_bias,
+                            output, final_state, B, L, Hqk, Hv, scale, Hv,
+                            workspace);
+    if (err != hipSuccess) {
+      fprintf(stderr,
+              "[custom_kernels] hip_gated_delta_net: launch failed (%s)\n",
+              hipGetErrorString(err));
+    }
+    return static_cast<int>(err);
+  }
+  void *gate_scratch =
+      workspace_bytes >= static_cast<size_t>(T) * Hv * 2 * sizeof(float)
+          ? workspace
+          : nullptr;
   if (gate_f16) {
     if (gate_stride < num_heads_v || gate_stride > INT32_MAX) {
       fprintf(stderr,
