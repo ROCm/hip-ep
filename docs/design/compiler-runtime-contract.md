@@ -185,7 +185,11 @@ signatures changed. The parts are:
   on Linux, UCRT inline `printf` helpers on Windows), and leaving them out lets
   Linux and Windows builds of the same runtime agree on `rt`. They still
   disagree if the exported signatures lower differently, for example a struct
-  passed by value or a `long` parameter.
+  passed by value or a `long` parameter. Because of this, every runtime or
+  plugin function generated code calls must be an ordinary definition with
+  external linkage, not `inline`: an `inline` C entry point is emitted as
+  `linkonce_odr`, and a change to its signature would not change the
+  fingerprint.
 - `host`: the sizes and offsets of the EP-side boundary structs `tensor_t`,
   `span_t`, `output_allocator_t` (`custom_op_mlir.hpp`) and
   `hipdnn_ep_init_config` (`include/hip/init_config_abi.h`).
