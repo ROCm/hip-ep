@@ -84,6 +84,7 @@ add_custom_target(wheel ALL
           --rocm-dist "${THEROCK_DIST}"
           ${_rocm_arch_args}
           --with-crt
+  COMMAND ${CMAKE_COMMAND} -E copy_directory "${_pkg_src}/onnxruntime_ep_amdgpu" "${_libs_dir}"
   # 3. Build the wheel (PEP 517). Drop setuptools' build cache + egg-info first:
   #    they linger across runs and would re-pack stale (e.g. removed) artifacts.
   #    --no-deps: do not pull deps here.
