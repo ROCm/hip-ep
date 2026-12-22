@@ -23,7 +23,7 @@
 namespace mlir::hip {
 
 /// Whether hip.winograd_conv is used for `arch` (gfx1151; gfx1170-gfx1172
-/// and the gfx12 family are opt-in and untested).
+/// and the gfx12 family are opt-in; CI runs the kernels on gfx1151 only).
 bool winogradKernelSupportsArch(llvm::StringRef arch);
 
 /// A kernel configuration. The kernels have one output block and no channel

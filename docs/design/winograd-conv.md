@@ -10,8 +10,9 @@ Winograd F(2x2, 3x3) kernel instead of a rocMLIR conv kernel. The kernel,
 (derived from AMD MIGraphX's Winograd kernel, MIT), is compiled ahead of time.
 It needs WMMA, so it exists for gfx1151, gfx117x (gfx1170-gfx1172) and the
 gfx12 family only. gfx1151 runs Winograd by default; gfx117x, which has the
-gfx12 WMMA format, and the gfx12 family only with `HIPDNN_EP_WINOGRAD=1`, and
-that path is untested. `HIPDNN_EP_WINOGRAD=0` turns it off.
+gfx12 WMMA format, and the gfx12 family only with `HIPDNN_EP_WINOGRAD=1`. CI
+runs the kernel unit test on gfx1151 only; on gfx1170, gfx1200 and gfx1201 it
+is run by hand. `HIPDNN_EP_WINOGRAD=0` turns it off.
 
 ## Pipeline
 
