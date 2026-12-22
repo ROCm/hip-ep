@@ -216,7 +216,76 @@ void launchNarrow(hipStream_t stream, const float *input, const void *weight,
     launch(ggmlNarrowKernel<W, 8, 2, 2>, 8, 2);
 }
 
+constexpr int kRowThreads = 256;
+// The rows whose threads a launch can number.
+constexpr int64_t kMaxHalfRows = 0xffffffffll / kRowThreads;
+
+// A block a row: the row times the power of two that brings its norm below
+// one, as F16, and that power's inverse.
+__global__ void __launch_bounds__(kRowThreads)
+    ggmlHalfRowsKernel(const float *__restrict__ input,
+                       __half *__restrict__ output, float *__restrict__ scales,
+                       int64_t K) {
+  const float *x = input + blockIdx.x * K;
+  __half *y = output + blockIdx.x * K;
+  float sum = 0.f;
+  for (int64_t k = threadIdx.x; k < K; k += kRowThreads)
+    sum += x[k] * x[k];
+  for (int offset = warpSize / 2; offset > 0; offset >>= 1)
+    sum += __shfl_xor(sum, offset);
+  __shared__ float waveSums[kRowThreads / 32];
+  if (threadIdx.x % warpSize == 0)
+    waveSums[threadIdx.x / warpSize] = sum;
+  __syncthreads();
+  float total = 0.f;
+  for (int wave = 0; wave < kRowThreads / warpSize; ++wave)
+    total += waveSums[wave];
+  int exponent = 0;
+  if (total > 0.f && isfinite(total))
+    (void)frexpf(sqrtf(total), &exponent);
+  const float scale = ldexpf(1.f, -exponent);
+  for (int64_t k = threadIdx.x; k < K; k += kRowThreads)
+    y[k] = __float2half_rn(x[k] * scale);
+  if (threadIdx.x == 0)
+    scales[blockIdx.x] = ldexpf(1.f, exponent);
+}
+
+__global__ void __launch_bounds__(kRowThreads)
+    ggmlScaleRowsKernel(const __half *__restrict__ input,
+                        const float *__restrict__ scales,
+                        float *__restrict__ output, int64_t N) {
+  const float scale = scales[blockIdx.x];
+  for (int64_t n = threadIdx.x; n < N; n += kRowThreads)
+    output[blockIdx.x * N + n] = __half2float(input[blockIdx.x * N + n]) * scale;
+}
+
 } // namespace
+
+extern "C" int hip_ggml_half_rows(void *stream, const float *input,
+                                  void *output, float *scales, int64_t rows,
+                                  int64_t K) {
+  if (!input || !output || !scales || rows <= 0 || rows > kMaxHalfRows ||
+      K <= 0)
+    return -1;
+  (void)hipGetLastError();
+  hipLaunchKernelGGL(ggmlHalfRowsKernel, dim3(static_cast<unsigned>(rows)),
+                     dim3(kRowThreads), 0, static_cast<hipStream_t>(stream),
+                     input, static_cast<__half *>(output), scales, K);
+  return static_cast<int>(hipGetLastError());
+}
+
+extern "C" int hip_ggml_scale_rows(void *stream, const void *input,
+                                   const float *scales, float *output,
+                                   int64_t rows, int64_t N) {
+  if (!input || !scales || !output || rows <= 0 || rows > kMaxHalfRows ||
+      N <= 0)
+    return -1;
+  (void)hipGetLastError();
+  hipLaunchKernelGGL(ggmlScaleRowsKernel, dim3(static_cast<unsigned>(rows)),
+                     dim3(kRowThreads), 0, static_cast<hipStream_t>(stream),
+                     static_cast<const __half *>(input), scales, output, N);
+  return static_cast<int>(hipGetLastError());
+}
 
 extern "C" int hip_ggml_gemv_supported(const void *input, const void *weight,
                                        int64_t rows, int64_t N, int64_t K,

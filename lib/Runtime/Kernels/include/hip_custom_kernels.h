@@ -5666,6 +5666,17 @@ HIP_KERNEL_API int hip_ggml_narrow_matmul(void *stream, const float *input,
                                           int64_t rows, int64_t N, int64_t K,
                                           int format);
 
+/* F32 rows [rows, K] as F16 for a product by an F16 weight, each times the
+ * power of two that brings its norm below one: its products are then at most
+ * the weight rows' norms and stay in F16's range. hip_ggml_scale_rows takes
+ * the product [rows, N] back to F32 by the inverses in `scales` [rows]. */
+HIP_KERNEL_API int hip_ggml_half_rows(void *stream, const float *input,
+                                      void *output, float *scales, int64_t rows,
+                                      int64_t K);
+HIP_KERNEL_API int hip_ggml_scale_rows(void *stream, const void *input,
+                                       const float *scales, float *output,
+                                       int64_t rows, int64_t N);
+
 HIP_KERNEL_API int hip_kquant_matmul_q8_1(void *stream,
                                           const void *quantized_activation,
                                           const void *packed_weights,

@@ -133,6 +133,54 @@ bool run(int64_t rows, int64_t N, int64_t K, int format, bool narrow,
   return passed;
 }
 
+/// Rows as F16 and back: each norm below one, also of a row past F16's range
+/// and of zeros, and the values as F16 rounds them.
+bool runHalfRows() {
+  constexpr int64_t rows = 3, K = 1000;
+  std::vector<float> input(rows * K);
+  for (int64_t k = 0; k < K; ++k) {
+    input[k] = std::sin(0.37f * static_cast<float>(k) + 0.2f);
+    input[K + k] = 1.0e6f * input[k];
+  }
+  DeviceBuffer dInput(rows * K * 4), dHalf(rows * K * 2), dScales(rows * 4),
+      dBack(rows * K * 4);
+  std::vector<uint16_t> half(rows * K);
+  std::vector<float> back(rows * K);
+  if (!checkHip(hipMemcpy(dInput.get(), input.data(), rows * K * 4,
+                          hipMemcpyHostToDevice),
+                "hipMemcpy", kTestName) ||
+      hip_ggml_half_rows(nullptr, static_cast<const float *>(dInput.get()),
+                         dHalf.get(), static_cast<float *>(dScales.get()), rows,
+                         K) != 0 ||
+      hip_ggml_scale_rows(nullptr, dHalf.get(),
+                          static_cast<const float *>(dScales.get()),
+                          static_cast<float *>(dBack.get()), rows, K) != 0 ||
+      !checkHip(hipDeviceSynchronize(), "hipDeviceSynchronize", kTestName) ||
+      !checkHip(hipMemcpy(half.data(), dHalf.get(), rows * K * 2,
+                          hipMemcpyDeviceToHost),
+                "hipMemcpy", kTestName) ||
+      !checkHip(hipMemcpy(back.data(), dBack.get(), rows * K * 4,
+                          hipMemcpyDeviceToHost),
+                "hipMemcpy", kTestName))
+    return false;
+  bool passed = true;
+  for (int64_t r = 0; r < rows; ++r) {
+    double norm = 0.0;
+    for (int64_t k = 0; k < K; ++k) {
+      const double value = widened(half[r * K + k], HIP_GGML_GEMV_F16);
+      norm += value * value;
+      // F16's rounding, or its smallest step for the smallest values.
+      const double largest = r == 0 ? 1.0 : r == 1 ? 1.0e6 : 0.0;
+      passed &= std::fabs(back[r * K + k] - input[r * K + k]) <=
+                4.9e-4 * std::fabs(input[r * K + k]) + 3.0e-6 * largest;
+    }
+    passed &= norm < 1.001;
+  }
+  std::printf("  %-48s %s\n", "half rows: in range, and back",
+              passed ? "passed" : "FAILED");
+  return passed;
+}
+
 } // namespace
 
 int main() {
@@ -159,6 +207,7 @@ int main() {
                 "narrow: f16 weight, eight outputs");
   passed &= run(9, 3, 168, HIP_GGML_GEMV_BF16, true,
                 "narrow: bf16 weight, K shorter than a stride");
+  passed &= runHalfRows();
   // Refused: more than 8 outputs, K not whole 16-byte chunks.
   const bool refused =
       !hip_ggml_narrow_matmul_supported(nullptr, nullptr, 512, 9, 2048,
