@@ -243,7 +243,7 @@ choice below a chosen row count (`--previous-below`) and at the points a
 diff-timing found slower (`--keep`). `regenerate.py` rebuilds the shipped
 tables byte for byte from the sources. The operator's
 [Schedules README](../../lib/Loom/Ops/MatmulPacked/Schedules/README.md) has the
-commands and the shipped tables' scores.
+commands and how each shipped table is generated.
 
 ## Formats, targets and frontends
 
@@ -301,18 +301,19 @@ commands and the shipped tables' scores.
 Comparisons with llama.cpp's Vulkan backend report decode (M = 1) and prefill
 (M = 128 to 512) separately, use both Vulkan builds (with and without integer
 dot products), state the numerics difference (Vulkan quantizes activations),
-and report output-projection shapes separately from layer shapes. Results go
-in the PR that changes performance; this note records the method, not the
+and report output-projection shapes separately from layer shapes.
+[packed-matmul-benchmarking.md](packed-matmul-benchmarking.md) gives the
+shapes, the protocol and the sweep stages that run both sides. Results go in
+the PR that changes performance; this note records the method, not the
 numbers.
 
 ## Scaling the backend
 
 ### Why the first series has one operator
 
-The upstream series compiles one operator end to end, on purpose. The wider
-HIP-to-Loom prototype (hip-to-loom) already ran attention, MoE, gated delta and
-vision operators through Loom, but three decisions kept that out of the first
-series:
+The upstream series compiles one operator end to end, on purpose. An earlier
+HIP-to-Loom prototype already ran attention, MoE, gated delta and vision
+operators through Loom, but three decisions kept that out of the first series:
 
 - **Scope.** Packed matmul was the operator qualified to upstream standards on
   both GPUs; the others stayed in the prototype.
@@ -506,7 +507,9 @@ The compute-unit question decides the design; the rest is porting.
 - [packed-matmul-loom-backend.md](packed-matmul-loom-backend.md): the packed
   matmul operation, its image and launcher, and its GGML integration.
 - [Schedules README](../../lib/Loom/Ops/MatmulPacked/Schedules/README.md):
-  packed matmul's tables, generator, sweep and scores.
+  packed matmul's tables, generator and sweep.
+- [packed-matmul-benchmarking.md](packed-matmul-benchmarking.md): how packed
+  matmul is benchmarked against llama.cpp's Vulkan backend.
 - [Toolchain README](../../lib/Loom/Toolchain/README.md): building and pinning
   the Loom tools.
 - [The Loom skill](../../.cursor/skills/loom-backend/SKILL.md): the working

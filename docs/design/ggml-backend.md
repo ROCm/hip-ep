@@ -94,7 +94,8 @@ the picked blocks' cells, a scatter of the picks into each row), and
 hyper-connections' `DSV4_HC_PRE` and `DSV4_HC_POST` (the streams mixed into a
 block's input and its output back into them, as `hip.hyper_connection_pre_mix`
 and `hip.hyper_connection_post_mix`); and hybrid models' recurrent layers
-(Qwen3.5/3.6): `SSM_CONV`, `GATED_DELTA_NET` (a gate per value head), `UNARY`
+(Qwen3.5/3.6, Mamba-2): `SSM_CONV`, `GATED_DELTA_NET` (a gate per value head),
+`SSM_SCAN` (one decay a head, states of up to 256), `UNARY`
 (SiLU, sigmoid, softplus, exp, neg, tanh, abs, sign, ReLU, GELU, floor,
 ceil), `CONT`, `CPY`, `FILL` (F32 or F16), `CONCAT` and `ARANGE`, their states
 updated in place; and `SQR`, `SQRT`, `LOG` and `POOL_1D` (windows that tile a
