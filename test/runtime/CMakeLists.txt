@@ -52,6 +52,12 @@ target_include_directories(test-qmoe-lcnu PRIVATE ${CMAKE_SOURCE_DIR}/lib/Runtim
 add_test(NAME QMoELcnuUnitTest COMMAND test-qmoe-lcnu)
 set_target_properties(test-qmoe-lcnu PROPERTIES FOLDER "runtime-tests")
 
+add_executable(test-qmoe-prefetch test_qmoe_prefetch.cpp)
+target_compile_features(test-qmoe-prefetch PRIVATE cxx_std_17)
+target_include_directories(test-qmoe-prefetch PRIVATE ${CMAKE_SOURCE_DIR}/lib/Runtime/real)
+add_test(NAME QMoEPrefetchUnitTest COMMAND test-qmoe-prefetch)
+set_target_properties(test-qmoe-prefetch PROPERTIES FOLDER "runtime-tests")
+
 # GQA offline autotune tests are GPU-free: they link the real embedded table
 # (lut/gfx1151.fb) and drive the same resolver that ships in
 # custom_kernels_<arch>, through the exported extern "C" shims. The resolver's

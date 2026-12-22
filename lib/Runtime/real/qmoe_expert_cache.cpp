@@ -4,6 +4,7 @@
  */
 #include "qmoe_expert_cache.h"
 #include "qmoe_lcnu.h"
+#include "qmoe_prefetch.h"
 
 #include "../hipdnn_ep_runtime.h"
 #include "../runtime_state_internal.h"
@@ -440,11 +441,11 @@ struct Cache {
   // overwrites; the state stream already waits for copies up to pf_waited.
   int64_t predict_k = 0;
   int64_t predict_node = -1;
-  int64_t predict_top_k = 0;
+  int64_t predict_route_k = 0;
   std::vector<int32_t> predicted;
-  std::vector<int32_t> guess_count, guess_first, guess_order;
-  std::vector<int64_t> pf_owners;
-  std::vector<uint8_t> pf_unused;
+  std::optional<hipdnn_ep::QMoEPrefetchPlanner> planner;
+  std::vector<hipdnn_ep::QMoEPrefetchPlanner::Copy> pf_copies;
+  std::vector<int32_t> pf_busy;
   std::array<hipEvent_t, kPrefetchEvents> pf_events{};
   uint64_t pf_last = 0;
   uint64_t pf_waited = 0;
@@ -760,6 +761,7 @@ Cache *createCache(RuntimeState *state, const int64_t constants[kSegments],
   if (!c->resident) {
     c->key_slot.assign(all, -1);
     c->eviction.emplace(num_nodes, num_experts, kMaxPoolSlots);
+    c->planner.emplace(num_experts);
     c->demand.reserve(num_experts);
     c->demanded.resize(num_experts);
     c->victims.reserve(num_experts);
@@ -1126,7 +1128,7 @@ int prepareSlots(PrepareCtx *ctx, void *d_expert_indices, void *d_order_ids,
   if (guesses > 0 && node + 1 < c->num_nodes) {
     c->predicted.assign(c->host_idx + routes, c->host_idx + routes + guesses);
     c->predict_node = node + 1;
-    c->predict_top_k = k;
+    c->predict_route_k = k;
   }
 
   const int64_t E = c->num_experts;
@@ -1241,14 +1243,13 @@ int prepare(void *ctx_ptr, void *d_expert_indices, void *d_order_ids,
 
 // Copies the guessed experts of node predict_node that the cache lacks, and
 // whose rows its pinned copy already holds, into slots of the node's pool on
-// the copy stream, after the current call's kernels are queued. The most often
-// guessed go first, then by rank, so that the next call, which waits only up
-// to the last copy it reads, rarely waits behind a wrong guess. Free slots go
-// first, then the eviction policy's victims for the guessed node, never the
-// current call's experts, the only slots that queued kernels still read (the
-// call's readback drained the state stream), nor guessed experts already
-// cached. A guess is only a hint, so failures fall back to loading on demand.
-void prefetchNext(Cache *c, int64_t current) {
+// the copy stream, after the current call's kernels are queued, in the
+// planner's order: the next call waits only up to the last copy it reads, so
+// it rarely waits behind a wrong guess. The current call's experts are the
+// only slots that queued kernels still read: the call's readback drained the
+// state stream. A guess is not a use, so the eviction policy does not observe
+// it. A guess is only a hint, so failures fall back to loading on demand.
+void prefetchNext(Cache *c) {
   const int64_t node = c->predict_node;
   c->predict_node = -1;
   uint8_t *host = node >= 0 ? hostTables(c, node) : nullptr;
@@ -1265,68 +1266,31 @@ void prefetchNext(Cache *c, int64_t current) {
   Pool &pool = c->pools[c->node_pool[node]];
   const HostTables *h = c->host;
   const int64_t E = c->num_experts;
+  const int64_t base = node * E;
 
-  auto &count = c->guess_count;
-  auto &first = c->guess_first;
-  auto &order = c->guess_order;
-  count.assign(E, 0);
-  first.assign(E, 0);
-  order.clear();
-  for (size_t i = 0; i < c->predicted.size(); ++i) {
-    const int32_t e = c->predicted[i];
-    if (e < 0 || e >= E) {
-      continue;
-    }
-    if (count[e]++ == 0) {
-      first[e] = static_cast<int32_t>(i);
-      order.push_back(e);
+  c->pf_busy.clear();
+  if (c->node_pool[node - 1] == c->node_pool[node]) {
+    for (const int32_t e : c->demand) {
+      const int32_t s = c->key_slot[(node - 1) * E + e];
+      if (s >= 0) {
+        c->pf_busy.push_back(s);
+      }
     }
   }
-  std::stable_sort(order.begin(), order.end(),
-                   [&](int32_t a, int32_t b) { return count[a] > count[b]; });
+  const size_t vacant = c->planner->plan(
+      *c->eviction, node, c->predict_route_k, c->predicted,
+      [&](int32_t e) {
+        return c->key_slot[base + e] < 0 && h->filled[base + e];
+      },
+      pool.owner, pool.free_slots, c->pf_busy, c->pf_copies);
 
-  // Guessed experts to copy, in copy order, and the slots no copy may take.
-  size_t wanted = 0;
-  auto &owners = c->pf_owners;
-  owners = pool.owner;
-  for (const int32_t e : order) {
-    const int64_t key = node * E + e;
-    if (c->key_slot[key] >= 0) {
-      owners[c->key_slot[key]] = -1;
-    } else if (h->filled[key]) {
-      order[wanted++] = e;
-    }
-  }
-  order.resize(wanted);
-  if (c->node_pool[current] == c->node_pool[node]) {
-    for (int32_t e : c->demand) {
-      owners[c->key_slot[current * E + e]] = -1;
-    }
-  }
-  const size_t free_count = std::min(wanted, pool.free_slots.size());
-  size_t evictable = 0;
-  for (int64_t key : owners) {
-    evictable += key >= 0;
-  }
-  c->pf_unused.assign(E, 0);
-  if (!c->eviction->selectVictims(node, c->predict_top_k, owners, c->pf_unused,
-                                  std::min(wanted - free_count, evictable),
-                                  c->victims)) {
-    return;
-  }
-
-  size_t victim = 0;
-  for (const int32_t e : order) {
-    const int64_t key = node * E + e;
-    int32_t s;
-    if (!pool.free_slots.empty()) {
-      s = pool.free_slots.back();
+  for (size_t i = 0; i < c->pf_copies.size(); ++i) {
+    const auto [e, s] = c->pf_copies[i];
+    const int64_t key = base + e;
+    if (i < vacant) {
       pool.free_slots.pop_back();
-    } else if (victim < c->victims.size()) {
-      s = c->victims[victim++];
-      c->key_slot[pool.owner[s]] = -1;
     } else {
-      break;
+      c->key_slot[pool.owner[s]] = -1;
     }
     pool.owner[s] = key;
     c->key_slot[key] = s;
@@ -1445,7 +1409,7 @@ int qmoe_expert_cache_run(RuntimeState *state,
       rc = run(ctx, tables, hook);
     }
     if (rc == 0 && hook) {
-      prefetchNext(c, offload->node);
+      prefetchNext(c);
     }
     hipdnn_ep_state_set_qmoe_expert_cache_busy(state, false);
     const size_t unmet = state->workspace_unmet;

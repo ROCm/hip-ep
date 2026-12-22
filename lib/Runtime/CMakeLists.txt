@@ -245,6 +245,7 @@ macro(compile_to_bitcode SOURCE_FILE OUTPUT_BC)
             ${CMAKE_CURRENT_SOURCE_DIR}/real/zp_unpack_cache.h
             ${CMAKE_CURRENT_SOURCE_DIR}/real/qmoe_expert_cache.h
             ${CMAKE_CURRENT_SOURCE_DIR}/real/qmoe_lcnu.h
+            ${CMAKE_CURRENT_SOURCE_DIR}/real/qmoe_prefetch.h
             ${CMAKE_CURRENT_SOURCE_DIR}/real/kquant_contract.h
             ${HIP_EP_RUNTIME_COMPONENT_DEPENDS}
             ${CMAKE_SOURCE_DIR}/include/hip/kquant_abi.h
