@@ -212,7 +212,9 @@ also specializes every dynamic dimension. The signature (argument tree,
 non-tensor values, tensor devices, dtypes and shapes) keys a cache of
 executables. Tracing runs on the device that holds the program's state:
 torch-mlir imports the weights as constants, and hip-ep uploads them when it
-loads the graph. There is no PyTorch fallback.
+loads the graph. There is no PyTorch fallback. A call under autocast is
+refused: the exported graph fixes its dtypes, and retracing it under autocast
+would change them with state the cache key does not hold.
 
 `hip-torch-runner` (`pytorch_hip.runner`) loads a `.pt2` program or exports
 a Python model file and compiles it with `compile_exported`. It runs the model

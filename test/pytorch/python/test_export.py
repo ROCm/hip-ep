@@ -108,6 +108,17 @@ def test_scalar_values_are_keyed_by_type_and_exact_value(fake_native, monkeypatc
     assert len(calls) == 8
 
 
+def test_rejects_autocast(fake_native):
+    compiled = _export.CompiledProgram(_program(), torch.device("cpu"))
+    (x, scale), kwargs = _inputs()
+    with torch.autocast("cpu", dtype=torch.bfloat16):
+        with pytest.raises(HipepUnsupportedError, match="autocast"):
+            compiled(x, scale, **kwargs)
+    assert not fake_native
+    compiled.prepare(x, scale, **kwargs)
+    assert len(fake_native) == 1
+
+
 def test_rejects_unsupported_inputs(fake_native):
     compiled = _export.CompiledProgram(_program(), torch.device("cpu"))
     (x, _), kwargs = _inputs()

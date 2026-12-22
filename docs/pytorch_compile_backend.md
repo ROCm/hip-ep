@@ -70,6 +70,8 @@ outputs = compiled(*args, **kwargs)
 - There is no PyTorch fallback: a graph hip-ep cannot lower raises
   `HipepUnsupportedError`. Programs that update their buffers in place are
   refused. Outputs do not record autograd history.
+- Calls under autocast are refused: the program's dtypes are fixed when it is
+  exported, so export it with the dtypes it should run in.
 
 ### hip-torch-runner
 

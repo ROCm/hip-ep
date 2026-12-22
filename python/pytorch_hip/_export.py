@@ -113,6 +113,14 @@ class CompiledProgram:
         signature = input_signature(tensors)
         if any(device != self.device for device, _, _ in signature):
             raise HipepUnsupportedError(f"hip-ep requires inputs on {self.device}")
+        # The exported graph already fixes its dtypes. Retracing it under
+        # autocast would change them with the ambient state, which the cache
+        # key does not hold.
+        if torch.is_autocast_enabled(self.device.type):
+            raise HipepUnsupportedError(
+                "compile_exported does not support autocast; "
+                "export the program with the dtypes it should run in"
+            )
         constants = tuple(
             _constant_key(leaf)
             for slot, leaf in enumerate(leaves)
