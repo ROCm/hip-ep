@@ -26,6 +26,10 @@
 namespace hipep_backend {
 namespace {
 
+bool isBF16Type(int32_t type) {
+  return hip::ggml::typeName(type).value_or("") == "bf16";
+}
+
 bool isDenseType(int32_t type) {
   const std::string name = hip::ggml::typeName(type).value_or("");
   return name == "f32" || name == "f16" || name == "i32" || name == "i64";
@@ -243,7 +247,7 @@ bool supports(const hipep_backend_split_desc &desc,
   if (op == "MUL_MAT" && node.src[0] >= 0 &&
       static_cast<size_t>(node.src[0]) < desc.n_tensors) {
     const int32_t type = tensorAt(desc, static_cast<size_t>(node.src[0])).type;
-    if (!isDenseType(type) && !isKQuantType(type)) {
+    if (!isDenseType(type) && !isKQuantType(type) && !isBF16Type(type)) {
       if (std::optional<llvm::StringRef> reason =
               packedMatmulRefusal(desc, node, packedEncodings)) {
         logRefusal(node, *reason);
@@ -351,8 +355,7 @@ bool supports(const hipep_backend_split_desc &desc,
       continue;
     }
     // A bf16 weight (a multi-token prediction layer's gates) is widened.
-    const bool bf16Weight = i == 0 && op == "MUL_MAT" &&
-                            hip::ggml::typeName(type).value_or("") == "bf16";
+    const bool bf16Weight = i == 0 && op == "MUL_MAT" && isBF16Type(type);
     // A packed weight MUL_MAT multiplies by, and a packed table's rows
     // (GET_ROWS) are decoded from: the kernels read its blocks where
     // llama.cpp loaded them.
