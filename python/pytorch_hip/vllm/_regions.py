@@ -262,6 +262,19 @@ def _compile_sized(graph, example_inputs, inputs, size, executables):
     return lambda *args: compiled(*(args[position] for position in inputs.tensors))
 
 
+def _read_weights_directly(graph):
+    """Replace ``weight.data`` with ``weight``, the same tensor in inference.
+
+    ``torch.export`` does not trace the ``.data`` getter: its result would turn
+    into a constant without contents instead of the weight input.
+    """
+    for node in list(graph.graph.nodes):
+        if node.target is torch._C._autograd._get_data_attr:
+            node.replace_all_uses_with(node.args[0])
+            graph.graph.erase_node(node)
+    graph.recompile()
+
+
 def compile_subgraph(graph, example_inputs, compile_range, executables=None):
     """Compile one vLLM subgraph for ``compile_range`` token counts.
 
@@ -271,6 +284,7 @@ def compile_subgraph(graph, example_inputs, compile_range, executables=None):
     """
     if executables is None:
         executables = ExecutableCache()
+    _read_weights_directly(graph)
     inputs = _inspect(example_inputs)
     # A single size, or a graph with nothing symbolic: the size is known.
     if compile_range.is_single_size() or inputs.carrier is None:

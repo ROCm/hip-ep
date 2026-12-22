@@ -346,6 +346,48 @@ def test_a_single_size_compiles_statically_with_the_size_as_a_constant(
     torch.testing.assert_close(run(*args), graph(*args))
 
 
+def _capture_inputs(model, *inputs):
+    """``_capture`` for a model with other inputs."""
+    captured = []
+
+    def backend(graph_module, example_inputs):
+        captured.append(graph_module)
+        return graph_module.forward
+
+    torch._dynamo.reset()
+    with torch.no_grad():
+        torch.compile(model.eval(), backend=backend, dynamic=True)(*inputs)
+    graph = captured[0]
+    placeholders = [n for n in graph.graph.nodes if n.op == "placeholder"]
+    return graph, [n.meta["example_value"] for n in placeholders]
+
+
+class _DataScale(torch.nn.Module):
+    """Reads its weight through ``.data``, as vLLM's RMSNorm does."""
+
+    def __init__(self):
+        super().__init__()
+        self.weight = torch.nn.Parameter(torch.randn(16))
+
+    def forward(self, x):
+        return x * self.weight.data
+
+
+def test_a_weight_read_through_data_stays_an_input(compiler):
+    graph, fakes = _capture_inputs(_DataScale(), torch.randn(5, 16))
+    getter = torch._C._autograd._get_data_attr
+    assert any(node.target is getter for node in graph.graph.nodes)
+    run = _regions.compile_subgraph(graph, fakes, _Range(2, 64))
+    compiled_graph = compiler.calls[0][0]
+    assert not any(node.target is getter for node in compiled_graph.graph.nodes)
+    weight, x = torch.randn(16), torch.randn(4, 16)
+    args = [
+        4 if isinstance(f, torch.SymInt) else weight if f.dim() == 1 else x
+        for f in fakes
+    ]
+    torch.testing.assert_close(run(*args)[0], x * weight)
+
+
 def test_the_static_wrapper_exports_to_static_torch_mlir(subgraph):
     pytest.importorskip("torch_mlir")
     graph, fakes = subgraph
