@@ -5618,12 +5618,6 @@ HIP_KERNEL_API int hip_skip_rms_norm_q8_1(void *stream, const float *lhs,
  * each below row_count) of `table`, width values each in format_id's blocks,
  * decoded to F32 [index_count, width]. An index out of range writes NaNs and
  * sets *error_flag (device memory) to -1. */
-/* Reads `bytes` of `data` (its whole 16-byte words) on `workgroups`
- * workgroups and drops them: they are then in the last-level cache for
- * whatever reads them next. */
-HIP_KERNEL_API int hip_prefetch_bytes(void *stream, const void *data,
-                                      size_t bytes, int workgroups);
-
 HIP_KERNEL_API int hip_kquant_get_rows(void *stream, const void *table,
                                        const int32_t *indices, float *output,
                                        int64_t index_count, int64_t row_count,

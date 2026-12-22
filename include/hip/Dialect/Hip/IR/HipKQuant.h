@@ -12,6 +12,8 @@
 #include "hip/kquant_abi.h"
 #include "hip/token_major_gqa_abi.h"
 
+#define HIP_HAS_GGML_DENSE_MATMUL 1
+
 #include "llvm/ADT/StringRef.h"
 #include "llvm/Support/MathExtras.h"
 

@@ -412,12 +412,6 @@ int hipdnn_ep_state_ensure_qlpnormalization_scratch(RuntimeState *state,
 // Per-session scratch for wrap_qsigmoid: one f32 workspace plus device
 // scalars for the Q/DQ kernels. Same grow-on-demand, never-shrink policy
 // as conv_scratch; lazily allocated on first call, freed in cleanup.
-// Reads `bytes` of `data` on a side stream after the work the state's stream
-// has so far, nothing waiting on it: weights a later projection reads land in
-// the last-level cache while the work in between leaves the memory idle.
-int hipdnn_ep_state_prefetch(RuntimeState *state, const void *data,
-                             size_t bytes);
-
 void *hipdnn_ep_state_get_qsigmoid_scratch(RuntimeState *state);
 int hipdnn_ep_state_ensure_qsigmoid_scratch(RuntimeState *state,
                                             size_t needed_size);
@@ -2563,13 +2557,6 @@ int wrap_gated_delta_net_ggml_cache(
 // A strided read made dense (hip_custom_kernels.h, hip_strided_gather):
 // output [n0, n1, n2, n3], element i of it source element
 // offset + sum(i_d * s_d).
-// hip.prefetch: `bytes` of `data` (at most `limit`) read on a side stream
-// into the last-level cache (hipdnn_ep_state_prefetch), unless the work it
-// overlaps streams `competing_bytes` more than the cache holds or the
-// projection's activation has more than a decode step's few `rows`.
-int wrap_prefetch(RuntimeState *state, const void *data, int64_t bytes,
-                  int64_t limit, int64_t competing_bytes, int64_t rows);
-
 // hip.ggml_dense_matmul: `rows` F32 rows of K by `weight` [N, K] (data type
 // `weight_type`: HIPDNN_EP_DATATYPE_FLOAT, _HALF or _BFLOAT16) into output
 // [rows, N]; a few

@@ -12,7 +12,6 @@ add_library(GgmlToHip STATIC
   HyperConnectionConversion.cpp
   KQuantMoeFusion.cpp
   KQuantSwiGluFusion.cpp
-  WeightPrefetch.cpp
   LayoutConversion.cpp
   MatmulConversion.cpp
   MoeRoutingFusion.cpp
@@ -33,7 +32,6 @@ target_link_libraries(GgmlToHip PUBLIC
   MLIRBufferizationDialect
   MLIRFuncDialect
   MLIRIR
-  MLIRMemRefDialect
   MLIRPass
   MLIRSCFDialect
   MLIRSupport

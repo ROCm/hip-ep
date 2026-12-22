@@ -1119,13 +1119,6 @@ int wrap_gated_delta_net_ggml_cache(
   return 0;
 }
 
-int wrap_prefetch(RuntimeState *state, const void *data, int64_t bytes,
-                  int64_t limit, int64_t competing_bytes, int64_t rows) {
-  (void)state, (void)data, (void)bytes, (void)limit, (void)competing_bytes,
-      (void)rows;
-  return 0;
-}
-
 int wrap_ggml_dense_matmul(RuntimeState *state, const float *input,
                            const void *weight, float *output, float *widened,
                            int64_t rows, int64_t N, int64_t K,

@@ -758,16 +758,6 @@ LogicalResult GatedDeltaNetGgmlCacheOp::verify() {
   return success();
 }
 
-void PrefetchOp::getEffects(
-    SmallVectorImpl<SideEffects::EffectInstance<MemoryEffects::Effect>>
-        &effects) {
-  effects.emplace_back(MemoryEffects::Read::get(), &getSourceMutable(),
-                       SideEffects::DefaultResource::get());
-  // The side stream's work: not to be dropped or moved as a pure read.
-  effects.emplace_back(MemoryEffects::Write::get(),
-                       SideEffects::DefaultResource::get());
-}
-
 LogicalResult GgmlDenseMatmulOp::verify() {
   if (failed(verifyDpsMode(*this)))
     return failure();

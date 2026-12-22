@@ -276,6 +276,7 @@ populateLoweringPatterns(LLVMTypeConverter &typeConverter,
   populateGatedDeltaNetLoweringPatterns(typeConverter, patterns);
 #ifdef HIPDNN_EP_BUILD_GGML
   populateKQuantLoweringPatterns(typeConverter, patterns);
+  populateGgmlDenseLoweringPatterns(typeConverter, patterns);
 #endif
   populateDynamicSparseAttentionLoweringPatterns(typeConverter, patterns);
   populateSparseAttentionIndexerLoweringPatterns(typeConverter, patterns);

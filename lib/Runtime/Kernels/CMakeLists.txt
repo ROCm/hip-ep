@@ -166,7 +166,6 @@ set(_winograd_include_dirs ${CMAKE_CURRENT_SOURCE_DIR}/include)
 set(_ggml_kernel_sources
     hip/hyper_connection/hyper_connection_q8_1_kernel.hip
     hip/ggml_gemv/ggml_gemv_kernel.hip
-    hip/prefetch/prefetch_kernel.hip
     hip/kquant/kquant_get_rows_kernel.hip
     hip/kquant/kquant_matmul_kernel.hip
     hip/kquant/kquant_mmq_iquant.hip
