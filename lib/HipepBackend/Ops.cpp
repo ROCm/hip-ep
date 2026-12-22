@@ -8,8 +8,8 @@
 #include "Graph.h"
 
 #include "hip/Conversion/GgmlToHip/PackedMatmulAdmission.h"
+#include "hip/Dialect/Hip/IR/HipKQuant.h"
 #include "hip/Dialect/Hip/Transforms/Pipelines.h"
-#include "hip/Dialect/IR/HipKQuant.h"
 #include "hip/Frontend/Ggml/GgmlTensor.h"
 
 #include "llvm/ADT/STLExtras.h"
@@ -164,6 +164,8 @@ const std::set<std::string> &supportedOps() {
         "SQRT",
         "LOG",
         "POOL_1D",
+        // A Mamba-2 layer's scan.
+        "SSM_SCAN",
     };
     const char *filter = std::getenv("HIPEP_BACKEND_OPS");
     if (filter == nullptr || *filter == 0)
@@ -317,6 +319,14 @@ bool supports(const hipep_backend_split_desc &desc,
         (std::string(table.op ? table.op : "") != "NONE" ||
          table.view_src >= 0 || table.ne[2] != 1 || table.ne[3] != 1 ||
          indices.ne[1] != 1 || indices.ne[2] != 1 || indices.ne[3] != 1))
+      return false;
+  }
+  // One decay a head (Mamba-2), one state snapshot, and a state row the
+  // kernel's wave carries (at most 8 floats a lane).
+  if (op == "SSM_SCAN" && node.src[0] >= 0 && node.src[3] >= 0) {
+    if (tensorAt(desc, static_cast<size_t>(node.src[3])).ne[0] != 1 ||
+        node.op_params[0] != 1 ||
+        tensorAt(desc, static_cast<size_t>(node.src[0])).ne[0] > 256)
       return false;
   }
   // A gate per value head, not per channel (KDA), and the kernel's widths.

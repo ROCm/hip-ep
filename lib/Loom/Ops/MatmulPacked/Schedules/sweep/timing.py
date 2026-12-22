@@ -56,6 +56,7 @@ from pathlib import Path
 
 import numpy as np
 
+from builds import identity_of
 from config import (
     COLD_BYTES,
     MEASUREMENT_PROTOCOL,
@@ -170,12 +171,25 @@ def run(settings, encodings=None, shapes=None, points=None, samples=5, repeat=0)
     if shapes:
         keep = {tuple(map(int, x.split("x"))) for x in shapes}
         selected_shapes = [s for s in selected_shapes if s in keep]
+    identities = {}
+
+    def identity(build):
+        """The packaged identity of |build|, checked against the plan."""
+        if build not in identities:
+            identities[build] = identity_of(settings, plan, build)
+        return identities[build]
+
+    # Refuse a build packaged for another table before timing anything.
+    for entry in plan["builds"]:
+        if (settings.work / "builds" / str(entry["build"])).exists():
+            identity(entry["build"])
+
     for encoding in sorted(plan["runs"]):
         if encodings and encoding not in encodings:
             continue
         out = settings.work / "runs" / encoding
         out.mkdir(parents=True, exist_ok=True)
-        done = _finished_units(out / "units.jsonl")
+        done = _finished_units(out / "units.jsonl", identity)
         for n, k in selected_shapes:
             _time_shape(
                 settings,
@@ -192,13 +206,16 @@ def run(settings, encodings=None, shapes=None, points=None, samples=5, repeat=0)
                 k,
                 samples,
                 repeat,
+                identity,
             )
 
 
-def _finished_units(path):
+def _finished_units(path, identity):
     """The units a restart skips. Exits when one was timed under another
     measurement protocol (or before units carried one): its records would
-    claim a warm-up their runner did not apply."""
+    claim a warm-up their runner did not apply. Exits too when one was timed
+    with another table than its build's (units without a table hash predate
+    the check; the plan stage keeps their work directory on one plan)."""
     done = set()
     if not path.exists():
         return done
@@ -212,6 +229,13 @@ def _finished_units(path):
                 f"protocol {entry.get('protocol')}, this sweep uses "
                 f"{MEASUREMENT_PROTOCOL}; time into a new work directory or move "
                 f"{path.parent} aside"
+            )
+        table = entry.get("table_sha256")
+        build = entry["unit"][2]
+        if table is not None and table != identity(build)["table_sha256"]:
+            raise SystemExit(
+                f"{path}: unit {entry['unit']} was timed with another table than "
+                f"build {build}'s; time into a new work directory"
             )
         done.add(tuple(entry["unit"]))
     return done
@@ -250,6 +274,7 @@ def _time_shape(
     k,
     samples,
     repeat,
+    identity,
 ):
     key = f"{n}x{k}"
     units = []
@@ -356,6 +381,7 @@ def _time_shape(
                     samples,
                     repeat,
                     stops,
+                    identity(build),
                 )
                 if record:
                     results.write(json.dumps(record) + "\n")
@@ -377,10 +403,13 @@ def _time_shape(
             raise SystemExit(3)
         with (out / "units.jsonl").open("a") as stream:
             unit = [encoding, storage, build, n, k, repeat]
-            stream.write(
-                json.dumps({"unit": unit, "ms": ms, "protocol": MEASUREMENT_PROTOCOL})
-                + "\n"
-            )
+            entry = {
+                "unit": unit,
+                "ms": ms,
+                "protocol": MEASUREMENT_PROTOCOL,
+                "table_sha256": identity(build)["table_sha256"],
+            }
+            stream.write(json.dumps(entry) + "\n")
         shutil.rmtree(trace, ignore_errors=True)
         print(
             f"{encoding} {key} build {build} {storage} Ms={len(ms)} {t2 - t1:.1f}s",
@@ -473,6 +502,7 @@ def _record(
     samples,
     repeat,
     stops,
+    build_identity,
 ):
     encoding, storage, build = base["format"], base["storage"], base["build"]
     n, k = base["n"], base["k"]
@@ -509,13 +539,17 @@ def _record(
     element = 2 if storage == "f16" else 4
     copies = event.get("weight_copies") or 0
     identity = launch_identity(segment[-1])
+    # A benchmark plan's build 0 runs the shipped table, not the built-in
+    # schedule alone.
+    schedule = plan.get("schedule", "built-in")
     record = {
         "target": plan["target"],
         **base,
         "m": m,
         "policy": builds[build]["policy"],
         "config": builds[build]["config"],
-        "default": build == 0,
+        "default": build == 0 and schedule == "built-in",
+        "schedule": schedule if build == 0 else "forced",
         "repeat": repeat,
         "median_us": statistics.median(times),
         "samples_us": times,
@@ -550,6 +584,10 @@ def _record(
         "timing": "rocprofv3-kernel",
         "launch_event_median_us": event.get("median_us"),
         "runner": "time-sampled",
+        "pci_bus_id": (event.get("pci_bus_id") or "").lower() or None,
+        "table_sha256": build_identity["table_sha256"],
+        "rules_sha256": build_identity["rules_sha256"],
+        "package_sha256": build_identity["package_sha256"],
         "provenance": prov,
     }
     if p.get("dispatcher_override"):

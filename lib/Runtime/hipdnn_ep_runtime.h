@@ -2555,15 +2555,34 @@ int wrap_moe_route(RuntimeState *state, const float *logits, float *weights,
                    float denominator_floor, int64_t delayed_softmax,
                    float scale, int64_t additive_floor, const float *bias);
 
-// query and output [B, S, H, D] f32; caches [B, C, G, D] f16; mask
-// [1|B, 1, S, C] f16. written_rows (nullable) holds written_row_count i64
-// cache rows; sinks (nullable) one f32 logit per query head.
+// GGML's selective state-space scan (hip_custom_kernels.h,
+// hip_ssm_scan_strided_f32): output [B, T, H, D] of outputs and then the final
+// states [B, H, D, S] (in final_states when it is not null); x, b and c at
+// their sequence and token strides (elements); skip[h] * x added when skip is
+// not null, dt_bias[h] to dt when dt_bias is not null.
+int wrap_ssm_scan(RuntimeState *state, const float *states, const float *dt,
+                  const float *a, const int32_t *ids, float *output,
+                  int64_t state_rows, int64_t sequence_count,
+                  int64_t token_count, int64_t head_count, int64_t head_width,
+                  int64_t group_count, int64_t state_width, const float *x,
+                  int64_t x_sequence_stride, int64_t x_token_stride,
+                  const float *b, int64_t b_sequence_stride,
+                  int64_t b_token_stride, const float *c,
+                  int64_t c_sequence_stride, int64_t c_token_stride,
+                  const float *skip, const float *dt_bias, float *final_states);
+
+// query [B, S, H, D] and output [B, S, H, Dv] f32; key cache [B, C, G, D]
+// and value cache [B, C, G, value_width] f16, the values its first Dv
+// (value_dimension) columns; mask [1|B, 1, S, C] f16. written_rows (nullable)
+// holds written_row_count i64 cache rows; sinks (nullable) one f32 logit per
+// query head.
 int wrap_token_major_gqa(RuntimeState *state, const float *query,
                          const void *key_cache, const void *value_cache,
                          const void *mask, float *output, int64_t batch_count,
                          int64_t query_tokens, int64_t query_heads,
                          int64_t kv_heads, int64_t cache_capacity,
-                         int64_t head_dimension, int64_t mask_batch_count,
+                         int64_t head_dimension, int64_t value_dimension,
+                         int64_t value_width, int64_t mask_batch_count,
                          int64_t mask_query_tokens, int64_t output_query_tokens,
                          float scale, const void *written_rows,
                          int64_t written_row_count, const void *sinks);
