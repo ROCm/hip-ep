@@ -285,8 +285,9 @@ def generate_build_tree(args, build_dir, prefix_paths, hip_arch, mock):
     ]
     # The wheels need the real runtime. Linux has only the PyTorch wheel, which
     # python/CMakeLists.txt skips when the PyTorch frontend is not built.
-    if not mock and not args.skip_wheel:
-        cmd.append("-DBUILD_PYTHON_WHEEL=ON")
+    # Always set explicitly: an omitted flag would keep a cached ON value.
+    build_wheel = not mock and not args.skip_wheel
+    cmd.append(f"-DBUILD_PYTHON_WHEEL={'ON' if build_wheel else 'OFF'}")
     if prefix_paths:
         # CMAKE_PREFIX_PATH always uses ';' as the list separator.
         cmd.append("-DCMAKE_PREFIX_PATH=" + ";".join(prefix_paths))

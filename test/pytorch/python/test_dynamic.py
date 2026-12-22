@@ -10,14 +10,14 @@ import pytest
 import torch
 
 import pytorch_hip
-from pytorch_hip import HipepUnsupportedError
+from pytorch_hip import HipepError
 from pytorch_hip._backend import compile_region
 from pytorch_hip._native import library_path
 
 try:
     library_path()
     _HAVE_LIBRARY = True
-except HipepUnsupportedError:
+except HipepError:
     _HAVE_LIBRARY = False
 
 pytestmark = pytest.mark.skipif(

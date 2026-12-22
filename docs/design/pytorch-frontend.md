@@ -291,7 +291,19 @@ non-tensor values, tensor devices, dtypes and static shapes) keys a cache of
 executables. A call outside the exported range, or a graph that does not
 compile with symbolic sizes, falls back to a compile at the concrete shapes. Tracing runs on the device that holds the program's state:
 torch-mlir imports the weights as constants, and hip-ep uploads them when it
-loads the graph. There is no PyTorch fallback.
+loads the graph. There is no PyTorch fallback. A call under autocast is
+refused: the exported graph fixes its dtypes, and retracing it under autocast
+would change them with state the cache key does not hold.
+Every compilation freezes the weights, so a call checks the version counters
+of the program's state against those taken at construction and refuses an
+in-place update, rather than let signatures compiled before and after it
+differ in their weights. Writes through `.data` bypass the counter.
+A compilation runs under a lock of its own signature, so threads that call with
+the same new signature share one compilation instead of each building an
+executable.
+The cache is unbounded by default; `max_cache_size` makes it a least-recently-used
+cache. An evicted executable is released by its finalizer when the last call
+that holds it returns.
 
 `hip-torch-runner` (`pytorch_hip.runner`) loads a `.pt2` program or exports
 a Python model file and compiles it with `compile_exported`. It runs the model

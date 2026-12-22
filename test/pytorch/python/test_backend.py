@@ -10,7 +10,8 @@ from importlib.metadata import PackageNotFoundError, distribution, entry_points
 import pytest
 import torch
 
-from pytorch_hip import HipepUnsupportedError
+from pytorch_hip import HipepError, HipepUnsupportedError
+from pytorch_hip import _backend, _native
 from pytorch_hip._backend import (
     compile_region,
     import_mlir,
@@ -60,6 +61,23 @@ def test_strict_mode_rejects_cpu_graph():
         torch._dynamo.exc.BackendCompilerFailed, match="Full compilation is unavailable"
     ):
         compiled(torch.ones(8), torch.ones(8))
+
+
+def test_missing_library_raises_instead_of_falling_back(monkeypatch, tmp_path):
+    # Reach the library lookup on a host without ROCm: the graph is accepted as
+    # a ROCm graph up to that point.
+    device = torch.device("cuda", 0)
+    monkeypatch.setattr(torch.version, "hip", "7.0")
+    monkeypatch.setattr(
+        _backend, "input_signature", lambda *_: ((device, torch.float32, (2,)),)
+    )
+    monkeypatch.setenv(_native.LIBRARY_ENV, str(tmp_path / "missing.dll"))
+    with torch.inference_mode():
+        with pytest.raises(HipepError, match="library is missing") as raised:
+            compile_region(
+                torch.fx.symbolic_trace(torch.nn.Identity()), (torch.ones(2),)
+            )
+    assert not isinstance(raised.value, HipepUnsupportedError)
 
 
 @pytest.mark.parametrize(
