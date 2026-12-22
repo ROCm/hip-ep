@@ -1,0 +1,122 @@
+/*
+ * Copyright (C) 2026 Advanced Micro Devices, Inc. All rights reserved.
+ * Licensed under the MIT License.
+ */
+
+const assert = require('node:assert/strict');
+const test = require('node:test');
+const { report } = require('../transform-review.js');
+
+const pass = 'lib/Dialect/Hip/Transforms/Pipelines.cpp';
+const header = 'include/hip/Dialect/Hip/Transforms/Passes.td';
+const frontend = 'lib/Conversion/OnnxToHip/Add.cpp';
+const vote = (login, state = 'APPROVED', commit_id = 'head', type = 'User') =>
+  ({ user: { login, id: login, type }, state, commit_id });
+const lead = vote('Lead');
+const peer = vote('peer');
+
+// Mock the REST boundary, including the SHA and context GitHub will require.
+async function check({
+  files = [{ filename: pass }], changed_files = files.length,
+  reviews = [lead, peer], maintainer = 'lead', author = 'author',
+  body = 'Fixes #42', issue = {}, permissions = {},
+  event = 'pull_request', branch = 'topic', expectedError,
+} = {}) {
+  const sha = event === 'merge_group' ? 'queue' : 'head';
+  const pr = {
+    number: 123, state: 'open', base: { ref: 'main' }, head: { sha: 'head' },
+    user: { id: author, login: author }, changed_files, body, created_at: '2026-02-01',
+  };
+  const statuses = [];
+  const github = {
+    paginate: async (method, params) => method(params),
+    rest: {
+      repos: {
+        listPullRequestsAssociatedWithCommit: () => [pr],
+        getCollaboratorPermissionLevel: ({ username }) =>
+          ({ data: { permission: permissions[username] || 'write' } }),
+        createCommitStatus: status => statuses.push(status),
+      },
+      pulls: {
+        get: ({ pull_number }) => {
+          assert.equal(pull_number, pr.number);
+          return { data: pr };
+        },
+        listFiles: () => files,
+        listReviews: () => reviews,
+      },
+      issues: {
+        get: ({ issue_number }) => {
+          if (issue_number !== 42) throw Object.assign(new Error('missing'), { status: 404 });
+          return { data: { body: 'Reproducer', created_at: '2026-01-01', ...issue } };
+        },
+      },
+    },
+  };
+  const context = {
+    repo: { owner: 'ROCm', repo: 'hip-ep' },
+    payload: {
+      repository: { default_branch: 'main' },
+      workflow_run: { head_sha: sha, head_branch: branch, event },
+    },
+  };
+  const result = report(github, context, { notice() {} }, maintainer);
+  if (expectedError) await assert.rejects(result, expectedError);
+  else await result;
+  assert.equal(statuses.length, 2);
+  assert.equal(statuses[0].state, 'pending');
+  for (const status of statuses) {
+    assert.equal(status.sha, sha);
+    assert.equal(status.context, 'generic-transform-review');
+  }
+  return statuses[1].state;
+}
+
+test('frontend-only and unrelated PRs need no extra approval, issue or configuration', async () => {
+  const files = [frontend, 'lib/Conversion/GgmlToHip/Add.cpp', 'CONTRIBUTING.md']
+    .map(filename => ({ filename }));
+  assert.equal(await check({ files, reviews: [], body: '', maintainer: '' }), 'success');
+});
+
+test('mixed PRs, deletions and renames out of either tree are covered', async () => {
+  for (const file of [
+    { filename: header }, { filename: pass, status: 'removed' },
+    { filename: 'other.cpp', previous_filename: pass },
+  ]) {
+    assert.equal(await check({ files: [{ filename: frontend }, file], maintainer: '' }), 'failure');
+  }
+});
+
+test('require a prior, described repository issue, not a PR or template comment', async () => {
+  for (const body of ['', '<!-- #42 -->', '42', 'other/repo#42', '#99'])
+    assert.equal(await check({ body }), 'failure');
+  for (const issue of [{ pull_request: {} }, { body: '<!-- prompt -->' }, { created_at: '2026-03-01' }])
+    assert.equal(await check({ issue }), 'failure');
+  assert.equal(await check({ body: '#99 and https://github.com/ROCm/hip-ep/issues/42' }), 'success');
+});
+
+test('two current eligible approvals must include the maintainer', async () => {
+  for (const reviews of [
+    [peer, vote('other')], [lead, lead], [lead, vote('author')],
+    [lead, vote('bot', 'APPROVED', 'head', 'Bot')], [lead, vote('peer', 'APPROVED', 'old')],
+    [lead, peer, vote('peer', 'DISMISSED')], [lead, peer, vote('Lead', 'CHANGES_REQUESTED')],
+  ]) {
+    assert.equal(await check({ reviews, event: 'pull_request_review' }), 'failure');
+  }
+  assert.equal(await check({ permissions: { peer: 'read' } }), 'failure');
+  assert.equal(await check({ reviews: [lead, peer, vote('peer', 'COMMENTED')] }), 'success');
+});
+
+test('maintainer authors still need two other reviewers', async () => {
+  assert.equal(await check({ author: 'Lead' }), 'failure');
+  assert.equal(await check({ author: 'Lead', reviews: [peer, vote('other')] }), 'success');
+});
+
+test('queue rechecks the PR and reports on the synthetic SHA; errors fail closed', async () => {
+  const event = 'merge_group';
+  const branch = `gh-readonly-queue/main/pr-123-${'a'.repeat(40)}`;
+  assert.equal(await check({ event, branch }), 'success');
+  assert.equal(await check({ event, branch, reviews: [peer] }), 'failure');
+  assert.equal(await check({ event, expectedError: /Unrecognized/ }), 'error');
+  assert.equal(await check({ changed_files: 3001, expectedError: /Incomplete/ }), 'error');
+});

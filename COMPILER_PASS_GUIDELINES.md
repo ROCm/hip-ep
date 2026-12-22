@@ -9,6 +9,32 @@ Keep compiler passes generic wherever possible. Use explicit IR information
 and shared analyses. Keep frontend-specific assumptions and backend-specific
 policy out of generic pass logic.
 
+## Submitting a generic transform change
+
+The `generic-transform-review` check covers every file under
+`lib/Dialect/Hip/Transforms/` and `include/hip/Dialect/Hip/Transforms/`,
+including pipeline ordering, shared analyses, deletions and renames.
+
+1. **Describe the problem in a [GitHub issue](https://github.com/ROCm/hip-ep/issues)
+   before opening the PR**, including a draft. Use an existing issue if it
+   already covers the problem; otherwise open one. Identify the affected pass,
+   explain the current and expected behavior, and give a small IR example or
+   reproduction where possible. Explain why the change belongs in a generic
+   pass rather than a frontend conversion.
+2. **Link the issue in the PR description** using `#123` or the full
+   `https://github.com/ROCm/hip-ep/issues/123` URL. The check verifies a
+   nonempty issue description and creation date. Reviewers verify that the
+   issue describes the problem this PR addresses.
+3. **Obtain approvals from at least two distinct human reviewers** before
+   entering the merge queue. Both need write access and must approve the
+   current commit, so request review again after pushing changes. One must
+   be the designated compiler maintainer. If the maintainer authors the PR,
+   two other reviewers must approve.
+
+Frontend conversion alone (for example, `OnnxToHip` or `GgmlToHip`) follows
+the [standard review process](CONTRIBUTING.md#review-process). A PR that also
+changes a generic transform must meet all three requirements above.
+
 ## 1. Use IR semantics, not frontend or backend assumptions
 
 A generic pass bases its decisions on the semantics and analyses of the IR it
