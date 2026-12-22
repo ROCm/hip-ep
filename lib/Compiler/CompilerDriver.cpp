@@ -539,6 +539,9 @@ bool CompilerDriver::runMLIRPasses(
     if (overridePipeline)
       llvm::errs() << "WARNING: HIPDNN_EP_PIPELINE is ignored for HIP-dialect "
                       "input.\n";
+    if (rocMlirPipelineRequested(rocMlir))
+      llvm::errs() << "WARNING: HIPDNN_EP_ROCMLIR is ignored for HIP-dialect "
+                      "input.\n";
     mlir::hip::OnnxToHipPipelineOptions hipOpts;
     hipOpts.externalizeMinNumElements =
         mlir::hip::kDefaultExternalizeMinNumElements;
