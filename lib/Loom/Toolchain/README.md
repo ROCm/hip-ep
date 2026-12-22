@@ -16,6 +16,8 @@ python3 lib/Loom/Toolchain/build_toolchain.py \
   -DCMAKE_C_COMPILER=<clang> -DCMAKE_CXX_COMPILER=<clang++> -DIREE_ROCM_PATH=<rocm>
 ```
 
+hrx-system's code generators need Python 3.12 or newer on every platform.
+
 On Windows, run it from an x64 Native Tools prompt with MSVC as the compiler,
 TheRock's Windows SDK as `IREE_ROCM_PATH`, and CMake 4.2 or newer, which
 hrx-system requires there (`pip install cmake==4.4.4` gives the version its
