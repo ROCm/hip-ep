@@ -23,7 +23,6 @@ from ._native import (
     Executable,
     ShapeMismatchError,
     configured_library,
-    keep_whole_ops,
 )
 
 # Cached in place of a dynamic compile that failed, so it is not retried.
@@ -216,7 +215,6 @@ class CompiledProgram:
                 wrapper,
                 trace_inputs,
                 dynamic_shapes,
-                keep_whole=keep_whole_ops(self._library),
             )
         if self._trace_device.type == "cpu":
             assembly = _retarget_cpu_devices(assembly, self.device)

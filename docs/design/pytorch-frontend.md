@@ -145,12 +145,14 @@ from the registered patterns, so it cannot drift from the code:
 | `operators` | `torch.operator` names the decompositions accept. |
 | `structural` | Constants, lists and `vtensor.literal`. |
 | `dynamic` | `true` when the shaped run calls accept symbolic sizes. Additive: `schema` is unchanged. |
-| `keep_whole` | Ops the importer must not decompose: `aten.scaled_dot_product_attention`, which lowers as one HIP attention op, and `aten.native_layer_norm` and `aten.native_group_norm`, whose decompositions need FP64 sums and divisions that hip-ep has no kernel for. |
+| `keep_whole` | Ops the importer must not decompose. The Python backend no longer reads it: it decomposes nothing (see below), so the key is only kept for schema stability. |
 
 A listed op may support only a subset of its dtypes, shapes or attributes.
-The Python backend reads `keep_whole` from this document and passes it to
-torch-mlir as `backend_legal_ops` and to the decomposition table, so the list is
-owned by the native library and not repeated in Python.
+The Python backend runs no decomposition of its own: `import_mlir` only
+functionalizes the exported program (`run_decompositions({})`), so every ATen
+op reaches the native lowering as exported. An op the lowering does not handle
+is refused with `failed to legalize operation`; decomposing it is the native
+frontend's job.
 Print the document from a build with:
 
 ```sh
@@ -256,8 +258,7 @@ committed. Every call restores the caller's current device.
   sharing memory with its source. `as_strided` over an input is refused too:
   it addresses the input's storage, but the graph runs on a contiguous copy of
   its inputs, and the decompositions would turn it into a gather that hides
-  the difference, so the check runs before them. The `keep_whole` ops are passed as
-  `backend_legal_ops`.
+  the difference, so the check runs before them.
 - **Execution.** Outputs are allocated on the device from the compiled
   descriptors (for a dynamic graph, from `output_shapes`), inputs are made
   contiguous, and `run_graph` or `run_graph_shaped` runs on the device's
