@@ -26,6 +26,7 @@ import pytest
 from onnx import TensorProto, helper, numpy_helper
 
 from framework.comparator import compare_outputs
+from framework.conv_layout_params import layout_set
 from framework.onnx_utils import make_model_from_nodes
 
 pytestmark = pytest.mark.skipif(
@@ -149,6 +150,18 @@ def _concat_conv_model(cin, ca, cb, cout, h, w, kernel, upsample):
     return model, feeds
 
 
+def _whole_conv_is_winograd(params, c, k, h, w):
+    """Whether a 3x3 conv of c -> k channels at h x w that could read channels-last runs as a Winograd conv with
+    the layout on and Winograd unset: the gate of the GPU's parameter set (framework.conv_layout_params), for
+    the shapes of this file. None: no set, so no Winograd by default."""
+    if params is None:
+        return False
+    if params == "gfx120x":
+        tiles = ((h + 1) // 2) * ((w + 1) // 2)
+        return not (tiles <= 64 and c * k <= (1 << 18))
+    return True
+
+
 class TestConcatSplit:
     """The concat split: conv(concat(a, b)) runs as conv(a) + conv(b), the second conv taking the first as a
     residual. The partial sum is rounded to fp16 once more, so the result is close to, not equal to, the single
@@ -201,8 +214,15 @@ class TestConcatSplit:
         upsample,
     ):
         model, feeds = _concat_conv_model(cin, ca, cb, cout, h, w, kernel, upsample)
+        params = None
         if winograd is not None:
             monkeypatch.setenv("HIPDNN_EP_WINOGRAD", winograd)
+        else:
+            # Winograd unset: whether the whole conv is a Winograd conv is the verdict of the GPU's parameter
+            # set. The probes set the IR dump variables; this test does not use them.
+            params = layout_set(model_runner, monkeypatch, tmp_path)
+            monkeypatch.delenv("HIPDNN_EP_IR_DUMP_PATH", raising=False)
+            monkeypatch.delenv("HIPDNN_EP_IR_DUMP_AFTER_ONLY", raising=False)
         outputs = {}
         for switch in ("0", "1"):
             report = tmp_path / f"fusion_split_{switch}.jsonl"
@@ -220,11 +240,17 @@ class TestConcatSplit:
             print(
                 f"concat ops in main_graph: layout off {_concat_ops(off[1])}, on {_concat_ops(on[1])}"
             )
-            if winograd is None and kernel == 3 and not upsample:
-                # Both pieces read channel slices of one merged sibling conv,
-                # and a Winograd conv does not read a slice: split, the
-                # Winograd conv would become two direct convs, so it stays
-                # whole as a Winograd conv.
+            if (
+                kernel == 3
+                and not upsample
+                and _whole_conv_is_winograd(params, ca + cb, cout, h, w)
+            ):
+                # The whole conv is a Winograd conv on this GPU. Both pieces
+                # read channel slices of one merged sibling conv, and a
+                # Winograd conv does not read a slice: split, the Winograd
+                # conv would become two direct convs, so it stays whole as a
+                # Winograd conv. Where the set's gate runs the whole conv
+                # direct (or the GPU has no Winograd by default), it is split.
                 assert _concat_ops(on[1]) > 0, (
                     "the conv was split although a piece loses Winograd"
                 )
