@@ -446,6 +446,8 @@ jobs:
           $PSNativeCommandUseErrorActionPreference = $false
           $pkgBin = Join-Path $PWD "gpu-test-package\bin"
           $env:PATH = "$pkgBin;$env:PATH"
+          $env:OGA_STRIX_DEVICE_SELECTION = '1'
+          $env:OGA_STRIX_SAMPLING_DIAGNOSTICS = '1'
 
           # amdgpu-oga-models holds AMDGPU-profile genai_config copies; it was
           # generated once on the GPU runner and persists across runs, so just
@@ -521,6 +523,13 @@ jobs:
             Remove-Item $tmpOut, $tmpErr -ErrorAction SilentlyContinue
             $ec = $proc.ExitCode
             if ($null -ne $ec -and $ec -ne 0) { $failed = 1 }
+          }
+          $activated = Get-ChildItem 'oga-results' -Filter '*.txt' |
+            Select-String -Pattern '^STRIX_GPU_SAMPLING committed=[1-9]\d* ' |
+            Select-Object -First 1
+          if (-not $activated) {
+            Write-Host '[ERROR] No text case reported GPU token selection'
+            $failed = 1
           }
           exit $failed
 
@@ -958,6 +967,8 @@ jobs:
         run: |
           $ErrorActionPreference = 'Continue'
           $PSNativeCommandUseErrorActionPreference = $false
+          $env:OGA_STRIX_DEVICE_SELECTION = '1'
+          $env:OGA_STRIX_SAMPLING_DIAGNOSTICS = '1'
 
           $vlmRoot = "${{ runner.workspace }}\amdgpu-vlm-models"
           $vlmImage = "${{ runner.workspace }}\amdgpu-vlm-images\dog.jpg"
@@ -1014,6 +1025,13 @@ jobs:
               --max_tokens 128 --max_length 4096 -n 2 -w 1 -v `
               2>&1 | Tee-Object -FilePath $outFile
             if ($LASTEXITCODE -ne 0) { $failed = 1 }
+          }
+          $activated = Get-ChildItem 'vlm-results' -Filter '*.txt' |
+            Select-String -Pattern '^STRIX_GPU_SAMPLING committed=[1-9]\d* ' |
+            Select-Object -First 1
+          if (-not $activated) {
+            Write-Host '[ERROR] No image case reported GPU token selection'
+            $failed = 1
           }
           exit $failed
 
