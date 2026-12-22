@@ -41,6 +41,7 @@
 // LOG: [conv-add] site 16+16->16 @16x16: merged
 // LOG: [conv-add] site 16+16->16 @16x16: kept (an input would be copied)
 // LOG: [conv-add] site 16+16->16 @16x16: kept (constants not readable)
+// LOG: [conv-add] site 16+16->16 @16x16: kept (the summed bias is out of the element type's range)
 
 // CHECK-LABEL: func.func @in_place
 // CHECK: %[[A:.*]] = hip.leaky_relu(%{{.*}}) ins(%arg1 :
@@ -360,6 +361,29 @@ func.func @unreadable_weights(%ctx: !hip.context, %a: tensor<1x16x16x16xf16>, %b
   %c1 = hip.conv(%ctx) ins(%x, %w : tensor<1x16x16x16xf16>, tensor<16x16x1x1xf16>) outs(%e_c1 : tensor<1x16x16x16xf16>) {kernel_shape = [1, 1], strides = [1, 1], pads = [0, 0, 0, 0], dilations = [1, 1], group = 1 : i64} : tensor<1x16x16x16xf16>
   %e_c2 = tensor.empty() : tensor<1x16x16x16xf16>
   %c2 = hip.conv(%ctx) ins(%y, %w : tensor<1x16x16x16xf16>, tensor<16x16x1x1xf16>) outs(%e_c2 : tensor<1x16x16x16xf16>) {kernel_shape = [1, 1], strides = [1, 1], pads = [0, 0, 0, 0], dilations = [1, 1], group = 1 : i64} : tensor<1x16x16x16xf16>
+  %e_s1 = tensor.empty() : tensor<1x16x16x16xf16>
+  %s1 = hip.add(%ctx) ins(%c1, %c2 : tensor<1x16x16x16xf16>, tensor<1x16x16x16xf16>) outs(%e_s1 : tensor<1x16x16x16xf16>) -> tensor<1x16x16x16xf16>
+  return %s1 : tensor<1x16x16x16xf16>
+}
+
+// -----
+
+// Two biases of 40000 are in the fp16 range, their sum is not: the merged
+// conv would add inf to every output, so the site is left alone.
+// CHECK-LABEL: func.func @bias_overflow
+// CHECK: hip.add
+// CHECK-NOT: hip.fusion_derived
+func.func @bias_overflow(%ctx: !hip.context, %a: tensor<1x16x16x16xf16>, %b: tensor<1x16x16x16xf16>, %c: tensor<1x16x16x16xf16>) -> tensor<1x16x16x16xf16> {
+  %w = hip.constant {value = dense<0.5> : tensor<16x16x1x1xf16>} : tensor<16x16x1x1xf16>
+  %bi = hip.constant {value = dense<40000.0> : tensor<16xf16>} : tensor<16xf16>
+  %e_x = tensor.empty() : tensor<1x16x16x16xf16>
+  %x = hip.leaky_relu(%ctx) ins(%a : tensor<1x16x16x16xf16>) outs(%e_x : tensor<1x16x16x16xf16>) {alpha = 0.1 : f64} : tensor<1x16x16x16xf16>
+  %e_y = tensor.empty() : tensor<1x16x16x16xf16>
+  %y = hip.leaky_relu(%ctx) ins(%b : tensor<1x16x16x16xf16>) outs(%e_y : tensor<1x16x16x16xf16>) {alpha = 0.1 : f64} : tensor<1x16x16x16xf16>
+  %e_c1 = tensor.empty() : tensor<1x16x16x16xf16>
+  %c1 = hip.conv(%ctx) ins(%x, %w, %bi : tensor<1x16x16x16xf16>, tensor<16x16x1x1xf16>, tensor<16xf16>) outs(%e_c1 : tensor<1x16x16x16xf16>) {kernel_shape = [1, 1], strides = [1, 1], pads = [0, 0, 0, 0], dilations = [1, 1], group = 1 : i64} : tensor<1x16x16x16xf16>
+  %e_c2 = tensor.empty() : tensor<1x16x16x16xf16>
+  %c2 = hip.conv(%ctx) ins(%y, %w, %bi : tensor<1x16x16x16xf16>, tensor<16x16x1x1xf16>, tensor<16xf16>) outs(%e_c2 : tensor<1x16x16x16xf16>) {kernel_shape = [1, 1], strides = [1, 1], pads = [0, 0, 0, 0], dilations = [1, 1], group = 1 : i64} : tensor<1x16x16x16xf16>
   %e_s1 = tensor.empty() : tensor<1x16x16x16xf16>
   %s1 = hip.add(%ctx) ins(%c1, %c2 : tensor<1x16x16x16xf16>, tensor<1x16x16x16xf16>) outs(%e_s1 : tensor<1x16x16x16xf16>) -> tensor<1x16x16x16xf16>
   return %s1 : tensor<1x16x16x16xf16>

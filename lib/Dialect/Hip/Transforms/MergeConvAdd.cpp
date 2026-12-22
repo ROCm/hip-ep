@@ -220,9 +220,11 @@ struct MergeConvAddPass : public impl::MergeConvAddPassBase<MergeConvAddPass> {
     return site;
   }
 
-  /// The filters side by side and the summed bias, as new constants.
+  /// The filters side by side and the summed bias, as new constants. False,
+  /// with \p why, when the site has to stay as it is.
   bool mergedConstants(Site site, IRRewriter &rewriter, Value &weights,
-                       Value &bias) {
+                       Value &bias, const char *&why) {
+    why = "constants not readable";
     FailureOr<SmallVector<char>> wa = readBytes(site.first.weights);
     FailureOr<SmallVector<char>> wb = readBytes(site.second.weights);
     if (failed(wa) || failed(wb))
@@ -251,6 +253,12 @@ struct MergeConvAddPass : public impl::MergeConvAddPassBase<MergeConvAddPass> {
         y.convert(APFloat::IEEEdouble(), APFloat::rmNearestTiesToEven, &lossy);
         APFloat sum(x.convertToDouble() + y.convertToDouble());
         sum.convert(semantics, APFloat::rmNearestTiesToEven, &lossy);
+        // Two biases in range whose sum is not: the merged conv would give
+        // inf where each conv and their sum can be finite.
+        if (!sum.isFinite() && (*itA).isFinite() && (*itB).isFinite()) {
+          why = "the summed bias is out of the element type's range";
+          return false;
+        }
         const APInt bits = sum.bitcastToAPInt();
         const uint64_t raw = bits.getZExtValue();
         biasBytes.append(reinterpret_cast<const char *>(&raw),
@@ -278,15 +286,15 @@ struct MergeConvAddPass : public impl::MergeConvAddPassBase<MergeConvAddPass> {
     return true;
   }
 
-  /// Returns false, with the IR unchanged, when the constants of the site
-  /// cannot be read.
-  bool rewrite(Site site, IRRewriter &rewriter) {
+  /// Returns false with \p why, and the IR unchanged, when the constants of
+  /// the site cannot be merged.
+  bool rewrite(Site site, IRRewriter &rewriter, const char *&why) {
     AddOp add = site.add;
     Location loc = add.getLoc();
     auto resultType = cast<RankedTensorType>(add->getResult(0).getType());
     rewriter.setInsertionPoint(add);
     Value weights, bias;
-    if (!mergedConstants(site, rewriter, weights, bias))
+    if (!mergedConstants(site, rewriter, weights, bias, why))
       return false;
     Type element = resultType.getElementType();
     const int64_t outH = resultType.getDimSize(2);
@@ -389,9 +397,7 @@ struct MergeConvAddPass : public impl::MergeConvAddPassBase<MergeConvAddPass> {
       }
       const bool sampled =
           site && (site->first.sampled || site->second.sampled);
-      if (site && !rewrite(*site, rewriter))
-        refusal = "constants not readable";
-      else if (site)
+      if (site && rewrite(*site, rewriter, refusal))
         refusal = nullptr;
       if (!verbose)
         continue;
