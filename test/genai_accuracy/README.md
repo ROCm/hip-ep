@@ -26,9 +26,11 @@ runner's GPU memory:
 allocation, which fails on `Strix`. `Qwen3.8-27B-fp16-ve-fp16-int4-k_quant-gs128-text-dml-onnx`
 fails on `Strix` with a GPU fault (hip error 719) while uploading its weights.
 
-Each runner is gated and reported on its own. To add a runner, add a matrix
-entry with its label, a unique artifact name, and its space-separated model
-list; the legs run in parallel.
+Each runner is gated and reported on its own. If the [runner check](../../CONTRIBUTING.md#strix-runner-availability)
+confirms that `Strix` is not registered, the matrix contains only `GptHalo`.
+No Strix results or baseline are required in that run. To add a runner, update
+the `Select GenAI accuracy runners` step with its label, a unique artifact name,
+and its space-separated model list; the legs run in parallel.
 
 A leg can set `merge_queue_runner` to a runner label that merge-queue runs use
 instead of `runner`, so a merge-queue run does not wait behind queued

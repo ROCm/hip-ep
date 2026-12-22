@@ -160,6 +160,12 @@ Workflows that report a required status check must trigger on the `merge_group` 
 
 The required check `gpu_test / test` stands for the whole GPU test workflow: it passes only when `gpu_suites`, `vlm_benchmark`, `perf_summary` and `genai_accuracy_gate` all passed, so a TTFT / TPS regression against main or a failed VLM benchmark also removes the PR from the queue.
 
+## Strix runner availability
+
+`Windows Build` checks registered runner labels before scheduling Strix tests. If no runner has the exact `Strix` label (case-insensitive), the GenAI matrix omits that leg and RMT skips performance and reporting. Neither gate requires a missing Strix result. `GptHalo` accuracy and the other GPU checks still run as usual.
+
+Listing repository runners requires **Administration: read**. Configure the Actions secret `HIP_EP_RUNNERS_READ_TOKEN` with a read-only token scoped to this repository. The hosted check does not check out PR code or pass the token to the test jobs. If the secret is unavailable (for example on fork PRs), the check tries `GITHUB_TOKEN`. A failed lookup warns and keeps the tests enabled. Busy or offline runners still count as registered.
+
 ## Priority GPU runner
 
 GPU jobs on the shared `StrixHalo` runners queue in arrival order, and GitHub has no job priority for self-hosted runners. A maintainer can label an urgent PR `ci-priority` so that its `StrixHalo` jobs (`gpu_test / gpu_suites`, `vlm_benchmark` and `kernel_ut / run`) run on the reserved `StrixHalo-PQ` runner instead. Merge-queue runs already use the reserved `StrixHalo-MQ` runner in the same way.

@@ -46,6 +46,10 @@ on:
           change the build output.
         type: boolean
         default: false
+      skip_strix:
+        description: Omit the Strix accuracy leg when no runner has that label.
+        type: boolean
+        default: false
       priority:
         description: >-
           Run the StrixHalo jobs (gpu_suites and vlm_benchmark) on the StrixHalo-PQ
@@ -73,7 +77,42 @@ jobs:
     runs-on: ubuntu-latest
     outputs:
       runs: ${{ steps.find.outputs.runs }}
+      genai_legs: ${{ steps.matrix.outputs.legs }}
     steps:
+      # Job-level if runs before matrix expansion. Omit unavailable legs here
+      # so neither the scheduler nor the accuracy gate waits for their results.
+      - name: Select GenAI accuracy runners
+        id: matrix
+        shell: python
+        env:
+          SKIP_STRIX: ${{ inputs.skip_strix }}
+        run: |
+          import json, os
+
+          legs = []
+          if os.environ["SKIP_STRIX"] != "true":
+              legs.append({
+                  "runner": "Strix",
+                  "artifact_name": "genai-accuracy-results-strix",
+                  "models": (
+                      "gpt-oss-20b-webgpu-int4-rtn-block-32 "
+                      "Llama-3.1-8B-awq-g128-int4-asym-fp16-onnx-dml "
+                      "gemma-4-E4B-it-fp16-int4-kquant-prune-logits"
+                  ),
+              })
+          # Flash-Next needs a ~66 GiB allocation and Qwen3.8-27B faults
+          # loading weights on Strix. Always keep these models on GptHalo.
+          legs.append({
+              "runner": "GptHalo",
+              "artifact_name": "genai-accuracy-results-gpthalo",
+              "models": (
+                  "Qwen3.8-Flash-Next "
+                  "Qwen3.8-27B-fp16-ve-fp16-int4-k_quant-gs128-text-dml-onnx"
+              ),
+          })
+          with open(os.environ["GITHUB_OUTPUT"], "a") as output:
+              print("legs=" + json.dumps(legs), file=output)
+
       - name: Find main baseline runs
         id: find
         shell: bash
@@ -1391,10 +1430,8 @@ jobs:
           }
 
   # GenAI accuracy on each self-hosted GPU runner in parallel, gated per runner
-  # against that runner's latest main results. To add a runner, add a matrix
-  # entry with its label, a unique artifact name, and the models (space
-  # separated) that fit in its GPU memory. merge_queue_runner, when set, is the
-  # label used instead of runner for merge-queue runs.
+  # against that runner's latest main results. main_baselines selects the
+  # legs before scheduling. merge_queue_runner can override a leg's label.
   # See test/genai_accuracy/README.md.
   genai_accuracy:
     needs: main_baselines
@@ -1402,22 +1439,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        include:
-          - runner: Strix
-            artifact_name: genai-accuracy-results-strix
-            models: >-
-              gpt-oss-20b-webgpu-int4-rtn-block-32
-              Llama-3.1-8B-awq-g128-int4-asym-fp16-onnx-dml
-              gemma-4-E4B-it-fp16-int4-kquant-prune-logits
-          # The large models run on GptHalo: Qwen3.8-Flash-Next's text
-          # weights (~66 GiB, one allocation) do not fit on Strix, and
-          # Qwen3.8-27B fails there with a GPU fault (hip error 719) while
-          # loading its weights.
-          - runner: GptHalo
-            artifact_name: genai-accuracy-results-gpthalo
-            models: >-
-              Qwen3.8-Flash-Next
-              Qwen3.8-27B-fp16-ve-fp16-int4-k_quant-gs128-text-dml-onnx
+        include: ${{ fromJSON(needs.main_baselines.outputs.genai_legs) }}
     runs-on: ${{ github.event_name == 'merge_group' && matrix.merge_queue_runner || matrix.runner }}
     # Queue newer runs of the same ref on the same runner behind an
     # in-progress accuracy run. A superseded pull-request run is cancelled as

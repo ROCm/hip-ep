@@ -17,7 +17,7 @@ name: Windows RMT Test
 # is the stable key for comparing results on the hosted report runner.
 #
 # Keep the existing gate check name, but surface issues as warnings only.
-# Merge groups and documentation-only changes still skip the measurements.
+# Merge groups, docs-only changes and a missing Strix label skip measurements.
 on:
   workflow_call:
     inputs:
@@ -27,6 +27,10 @@ on:
           change the build output.
         type: boolean
         default: false
+      skip_strix:
+        description: Skip performance when no registered runner has the Strix label.
+        type: boolean
+        default: false
 
 permissions:
   contents: read
@@ -34,7 +38,7 @@ permissions:
 
 jobs:
   performance:
-    if: ${{ !inputs.docs_only && github.event_name != 'merge_group' }}
+    if: ${{ !inputs.docs_only && !inputs.skip_strix && github.event_name != 'merge_group' }}
     runs-on: Strix
     timeout-minutes: 120
     outputs:
@@ -388,6 +392,7 @@ jobs:
       - name: Check RMT performance results
         env:
           DOCS_ONLY: ${{ inputs.docs_only }}
+          SKIP_STRIX: ${{ inputs.skip_strix }}
           EVENT: ${{ github.event_name }}
           PERF: ${{ needs.performance.result }}
           REPORT: ${{ needs.report.result }}
@@ -400,6 +405,10 @@ jobs:
           fi
           if [ "$EVENT" = "merge_group" ]; then
             echo "Merge queue: RMT performance is not re-measured here."
+            exit 0
+          fi
+          if [ "$SKIP_STRIX" = "true" ]; then
+            echo "No Strix label registered: RMT performance skipped."
             exit 0
           fi
           if [ "$PERF" != "success" ] || [ "$REPORT" != "success" ] || [ "$COMPLETE" != "true" ] || [ "$WARNINGS" != "false" ]; then

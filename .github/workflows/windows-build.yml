@@ -62,6 +62,35 @@ jobs:
     if: needs.build_required.outputs.run == 'true'
     uses: ./.github/workflows/windows-deps.yml
 
+  # A job assigned to a missing label cannot start even to skip itself.
+  # Check once on a hosted runner, without checking out PR code.
+  strix_label:
+    needs: build_required
+    if: needs.build_required.outputs.run == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      actions: read
+    outputs:
+      missing: ${{ steps.check.outputs.missing }}
+    steps:
+      - name: Check for a registered Strix runner
+        id: check
+        uses: actions/github-script@ed597411d8f924073f98dfc5c65a23a2325f34cd # v8
+        with:
+          github-token: ${{ secrets.HIP_EP_RUNNERS_READ_TOKEN || github.token }}
+          script: |
+            try {
+              const runners = await github.paginate(github.rest.actions.listSelfHostedRunnersForRepo,
+                { ...context.repo, per_page: 100 });
+              const present = runners.some(r => r.labels.some(l => l.name.toLowerCase() === 'strix'));
+              core.setOutput('missing', !present);
+              if (!present) core.notice('No Strix label registered; skipping Strix GenAI accuracy and RMT performance.');
+            } catch (error) {
+              // A permissions or API failure is not evidence that Strix is absent.
+              core.warning(`Cannot list runners (${error.status ?? 'API error'}); keeping Strix tests enabled. Check HIP_EP_RUNNERS_READ_TOKEN.`);
+            }
+
   build_real:
     needs: prebuild
     uses: ./.github/workflows/windows-build-real.yml
@@ -109,7 +138,7 @@ jobs:
   # A documentation-only diff still runs the callee, which records success
   # without the GPU suites.
   gpu_test:
-    needs: [build_required, build_real, queue_tested]
+    needs: [build_required, build_real, queue_tested, strix_label]
     if: >-
       !cancelled() &&
       needs.queue_tested.outputs.tested != 'true' &&
@@ -119,6 +148,7 @@ jobs:
     uses: ./.github/workflows/windows-gpu-test.yml
     with:
       docs_only: ${{ needs.build_required.outputs.run == 'false' }}
+      skip_strix: ${{ needs.strix_label.outputs.missing == 'true' }}
       priority: ${{ github.event_name == 'pull_request' && contains(github.event.pull_request.labels.*.name, 'ci-priority') }}
     # A callee's GITHUB_TOKEN is capped by the caller job, and the GPU job
     # posts perf / GenAI accuracy results as PR comments.
@@ -158,11 +188,12 @@ jobs:
   # documentation-only diff and in the merge queue (where RMT performance is
   # not re-measured), so the gate always reports.
   rmt_test:
-    needs: [build_required, build_rmt]
+    needs: [build_required, build_rmt, strix_label]
     if: ${{ !cancelled() && needs.build_required.result == 'success' }}
     uses: ./.github/workflows/windows-rmt-test.yml
     with:
       docs_only: ${{ needs.build_required.outputs.run == 'false' }}
+      skip_strix: ${{ needs.strix_label.outputs.missing == 'true' }}
     # The RMT perf job posts its results as a PR comment.
     permissions:
       contents: read
