@@ -287,7 +287,6 @@ DEFINE_DPS_METHODS(LightningIndexerOp, getOutputMutable)
 DEFINE_DPS_METHODS(SelectTopKOp, getOutputMutable)
 DEFINE_DPS_METHODS(TopKMaskOp, getOutputMutable)
 
-
 #undef DEFINE_DPS_METHODS
 
 LogicalResult QuantizeQ8_1Op::verify() {

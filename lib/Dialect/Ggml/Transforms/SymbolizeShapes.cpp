@@ -1444,7 +1444,8 @@ std::optional<Shape> Symbolizer::redraw(Operation *op, const Shape &source,
   if (!result) {
     arithmetic.clearFailure();
     if (expandMergedProducts(op, source))
-      result = relayout(source, observed, unmatchedExtents, /*byMatching=*/true);
+      result =
+          relayout(source, observed, unmatchedExtents, /*byMatching=*/true);
   }
   // A run of whole source extents merged into one is their product, which
   // the request makes. Any other is a size of its own (one too: blocks of
@@ -2047,10 +2048,10 @@ std::optional<Shape> Symbolizer::permutedDenseStrides(BlockArgument argument,
   return strides;
 }
 
-std::optional<Shape> Symbolizer::relayout(const Shape &source,
-                                          ArrayRef<int64_t> observed,
-                                          SmallVectorImpl<unsigned> &unmatchedExtents,
-                                          bool byMatching) {
+std::optional<Shape>
+Symbolizer::relayout(const Shape &source, ArrayRef<int64_t> observed,
+                     SmallVectorImpl<unsigned> &unmatchedExtents,
+                     bool byMatching) {
   unmatchedExtents.clear();
   // Boundaries that are products of the graph's own unknowns, which no
   // declared product makes (a fitted grid's columns times its rows): the
