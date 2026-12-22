@@ -293,8 +293,12 @@ signature, a wrapper module closes over the non-tensor arguments and calls
 (each shape symbol with its range from `program.range_constraints`), so one
 compile serves every size in the exported range. The signature (argument tree,
 non-tensor values, tensor devices, dtypes and static shapes) keys a cache of
-executables. A call outside the exported range, or a graph that does not
-compile with symbolic sizes, falls back to a compile at the concrete shapes. Tracing runs on the device that holds the program's state:
+executables. A non-tensor value is keyed by its type and exact value, because
+`1`, `1.0` and `True` (and `0.0` and `-0.0`) compare equal but trace to
+different graphs; a float is keyed by its hex form so that a NaN matches
+itself. A call outside the exported range, or a graph that does not compile
+with symbolic sizes, falls back to a compile at the concrete shapes. Tracing
+runs on the device that holds the program's state:
 torch-mlir imports the weights as constants, and hip-ep uploads them when it
 loads the graph. There is no PyTorch fallback. A call under autocast is
 refused: the exported graph fixes its dtypes, and retracing it under autocast
@@ -326,7 +330,7 @@ installation, the wheel's packaging contract and the Python tests.
 | Conversion lit tests | `test/lit/Frontend/PyTorch/` | `HIPDNN_EP_BUILD_PYTORCH` (the `hip_pytorch` lit feature); no GPU, so they also run in mock builds | Each lowering's HIP IR with FileCheck, and the diagnostics for refused cases. |
 | C ABI test (`PyTorchCAbiTest`, `PyTorchCAbiDynamicStrict`) | `test/lit/Frontend/PyTorch/test_c_abi.cpp` | GPU | Descriptors, results against references, ordering on a caller stream and the default stream, a kernel launch on the default stream, aliased and multiple outputs, invalid arguments, that a rejected device does not lock the process, and one dynamic executable run at several sizes with its symbol ranges, output shapes and constraint violations. |
 | Python unit tests (`PyTorchPythonUnit`) | `test/pytorch/python/` | PyTorch and pytest in the build's Python | Backend options and fallback, the ctypes binding, library lookup and the HIP-version check. |
-| torch.export tests (part of `PyTorchPythonUnit`) | `test/pytorch/python/test_export.py` | As above. GPU cases also need ROCm PyTorch, torch-mlir and the native library, and skip otherwise | Signature caching and argument handling with a fake native layer, plus runner loading and comparison. On a GPU: `compile_exported` at two batch sizes of a dynamic program, and `hip-torch-runner --verify` on a `.pt2`. |
+| torch.export tests (part of `PyTorchPythonUnit`) | `test/pytorch/python/test_export.py` | As above. GPU cases also need ROCm PyTorch, torch-mlir and the native library, and skip otherwise | Signature caching (scalar keys, autocast and state-update refusal, concurrent compiles, the bounded cache) and argument handling with a fake native layer, plus runner loading and comparison. On a GPU: `compile_exported` at two batch sizes of a dynamic program, and `hip-torch-runner --verify` on a `.pt2`. |
 | Dynamic shape tests | `test/pytorch/python/test_dynamic.py` | ROCm PyTorch, torch-mlir, GPU and the native library | `compile_exported` and `torch.compile(dynamic=True)` compile once and match PyTorch at several batch sizes under strict mode. |
 | GPU dispatch test | `test/pytorch/python/test_conv2d.py` | Installed wheel, ROCm PyTorch, torch-mlir, GPU | `torch.compile(backend="hipep")` runs in hip-ep under strict mode. |
 

@@ -69,8 +69,8 @@ outputs = compiled(*args, **kwargs)
   Every tensor argument must be on the compiled device; non-tensor arguments
   are fixed into the graph.
 - Each input signature (static shapes, dtypes, argument structure and
-  non-tensor values) compiles once, on first use or through
-  `compiled.prepare(...)`. A dimension the program exported as dynamic is not
+  non-tensor values, each keyed by its type and exact value) compiles once, on
+  first use or through `compiled.prepare(...)`. A dimension the program exported as dynamic is not
   part of the signature: one compile serves every size in its exported range.
   A call outside the range, or a graph that cannot compile with symbolic sizes,
   compiles at its concrete shapes.
