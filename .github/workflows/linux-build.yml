@@ -70,7 +70,9 @@ jobs:
     # No draft-PR gate: cache priming needs every code change, including
     # drafts. build-required.yml skips this job for a documentation or
     # Jekyll diff on a pull request or merge group. Pushes always build.
-    runs-on: ubuntu-latest
+    # Pinned to 24.04 (hip-ep#2164): the package must load on Ubuntu 24.04 and
+    # Debian 13, so it cannot link against the newer glibc/libstdc++ of 26.04.
+    runs-on: ubuntu-24.04
     steps:
       # MorphiZen is vendored in-tree as a git subtree under morphizen,
       # so no deploy key or submodule initialization is needed.
@@ -105,7 +107,7 @@ jobs:
           [ "$fail" = 0 ] || { echo "HIPDNN_EP_DISABLE_VENDOR_BLAS wiring is broken"; exit 1; }
           echo "HIPDNN_EP_DISABLE_VENDOR_BLAS wiring OK"
 
-      # ubuntu-latest ships ~14 GB usable SSD; the from-source LLVM build + ORT
+      # ubuntu-24.04 ships ~14 GB usable SSD; the from-source LLVM build + ORT
       # need much more. Reclaim ~30 GB by pruning preinstalled toolchains.
       # Keep swap. Deleting it makes the rmt-core LLVM link OOM the runner,
       # which GitHub reports as "lost communication" and drops the log.
@@ -163,7 +165,7 @@ jobs:
         uses: actions/cache/restore@9255dc7a253b0ccc959486e2bca901246202afeb # v5.0.1
         with:
           path: ${{ runner.workspace }}/ort-install
-          key: linux-ort-${{ env.ONNXRUNTIME_VERSION }}-ortpr-${{ env.ONNXRUNTIME_PR_PATCHES }}-whl
+          key: linux-ort-${{ env.ONNXRUNTIME_VERSION }}-ortpr-${{ env.ONNXRUNTIME_PR_PATCHES }}-whl-ubuntu-24.04
 
       - name: Checkout ONNX Runtime v${{ env.ONNXRUNTIME_VERSION }}
         if: steps.cache-ort.outputs.cache-hit != 'true'
@@ -254,7 +256,7 @@ jobs:
         uses: actions/cache/save@9255dc7a253b0ccc959486e2bca901246202afeb
         with:
           path: ${{ runner.workspace }}/ort-install
-          key: linux-ort-${{ env.ONNXRUNTIME_VERSION }}-ortpr-${{ env.ONNXRUNTIME_PR_PATCHES }}-whl
+          key: linux-ort-${{ env.ONNXRUNTIME_VERSION }}-ortpr-${{ env.ONNXRUNTIME_PR_PATCHES }}-whl-ubuntu-24.04
 
       - name: Pack ORT install prefix
         run: tar -C "$(dirname "$GITHUB_WORKSPACE")" -czf "$RUNNER_TEMP/ort-install.tar.gz" ort-install
@@ -272,7 +274,8 @@ jobs:
     # No draft-PR gate: cache priming needs every code change, including
     # drafts. build-required.yml skips this job for a documentation or
     # Jekyll diff on a pull request or merge group. Pushes always build.
-    runs-on: ubuntu-latest
+    # Pinned to 24.04 (hip-ep#2164), see the ort job.
+    runs-on: ubuntu-24.04
     steps:
       # MorphiZen is vendored in-tree as a git subtree under morphizen,
       # so no deploy key or submodule initialization is needed.
@@ -307,7 +310,7 @@ jobs:
           [ "$fail" = 0 ] || { echo "HIPDNN_EP_DISABLE_VENDOR_BLAS wiring is broken"; exit 1; }
           echo "HIPDNN_EP_DISABLE_VENDOR_BLAS wiring OK"
 
-      # ubuntu-latest ships ~14 GB usable SSD; the from-source LLVM build + ORT
+      # ubuntu-24.04 ships ~14 GB usable SSD; the from-source LLVM build + ORT
       # need much more. Reclaim ~30 GB by pruning preinstalled toolchains.
       # Keep swap. Deleting it makes the rmt-core LLVM link OOM the runner,
       # which GitHub reports as "lost communication" and drops the log.
@@ -354,10 +357,10 @@ jobs:
         uses: actions/cache/restore@9255dc7a253b0ccc959486e2bca901246202afeb # v5.0.1
         with:
           path: ${{ runner.workspace }}/sccache-dir
-          key: sccache-standard-linux-v2-${{ env.SCCACHE_KEY_DATE }}
+          key: sccache-standard-linux-ubuntu-24.04-v2-${{ env.SCCACHE_KEY_DATE }}
           # Keep this prefix distinct from RMT because restore-keys uses prefix matching.
           restore-keys: |
-            sccache-standard-linux-v2-
+            sccache-standard-linux-ubuntu-24.04-v2-
 
       - name: Setup sccache
         uses: mozilla-actions/sccache-action@v0.0.9
@@ -423,7 +426,7 @@ jobs:
         uses: actions/cache/restore@9255dc7a253b0ccc959486e2bca901246202afeb # v5.0.1
         with:
           path: ${{ runner.workspace }}/oga-artifacts
-          key: linux-oga-${{ env.OGA_VERSION }}-engbench-pr${{ env.OGA_PR_PATCHES }}-ort${{ env.ONNXRUNTIME_VERSION }}-ortpr${{ env.ONNXRUNTIME_PR_PATCHES }}
+          key: linux-oga-${{ env.OGA_VERSION }}-engbench-pr${{ env.OGA_PR_PATCHES }}-ort${{ env.ONNXRUNTIME_VERSION }}-ortpr${{ env.ONNXRUNTIME_PR_PATCHES }}-ubuntu-24.04
 
       # Checkout + build are skipped on an OGA cache hit (step-level gate); the
       # install-copy below always runs so the
@@ -542,7 +545,7 @@ jobs:
         uses: actions/cache/save@9255dc7a253b0ccc959486e2bca901246202afeb
         with:
           path: ${{ runner.workspace }}/oga-artifacts
-          key: linux-oga-${{ env.OGA_VERSION }}-engbench-pr${{ env.OGA_PR_PATCHES }}-ort${{ env.ONNXRUNTIME_VERSION }}-ortpr${{ env.ONNXRUNTIME_PR_PATCHES }}
+          key: linux-oga-${{ env.OGA_VERSION }}-engbench-pr${{ env.OGA_PR_PATCHES }}-ort${{ env.ONNXRUNTIME_VERSION }}-ortpr${{ env.ONNXRUNTIME_PR_PATCHES }}-ubuntu-24.04
 
       - name: Install OGA artifacts into install/
         run: |
@@ -748,6 +751,12 @@ jobs:
           echo "=== Staged package size ==="
           du -sh staging/
 
+      # Fail when a staged ELF needs a glibc or libstdc++ newer than Ubuntu
+      # 24.04 provides (hip-ep#2164). Scans the staged package, which is what
+      # users download, not the build tree.
+      - name: Check Linux ABI floor
+        run: python3 scripts/check_linux_abi_floor.py staging/bin staging/lib
+
       - name: Upload Linux GPU test package
         uses: actions/upload-artifact@v4
         with:
@@ -761,7 +770,7 @@ jobs:
         uses: actions/cache/save@9255dc7a253b0ccc959486e2bca901246202afeb # v5.0.1
         with:
           path: ${{ runner.workspace }}/sccache-dir
-          key: sccache-standard-linux-v2-${{ env.SCCACHE_KEY_DATE }}
+          key: sccache-standard-linux-ubuntu-24.04-v2-${{ env.SCCACHE_KEY_DATE }}
 
   # Loom compiler backend (lib/Loom), off by default: a tree with
   # HIP_EP_ENABLE_LOOM and the GGML frontend, built beside build-linux so it
@@ -772,7 +781,7 @@ jobs:
   build-linux-loom:
     needs: [build_required, llvm, ort]
     if: needs.build_required.outputs.loom == 'true'
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     steps:
       - name: Checkout
         uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
@@ -817,9 +826,9 @@ jobs:
         uses: actions/cache/restore@9255dc7a253b0ccc959486e2bca901246202afeb # v5.0.1
         with:
           path: ${{ runner.workspace }}/sccache-dir
-          key: sccache-standard-linux-v2-${{ env.SCCACHE_KEY_DATE }}
+          key: sccache-standard-linux-ubuntu-24.04-v2-${{ env.SCCACHE_KEY_DATE }}
           restore-keys: |
-            sccache-standard-linux-v2-
+            sccache-standard-linux-ubuntu-24.04-v2-
 
       - name: Setup sccache
         uses: mozilla-actions/sccache-action@v0.0.9

@@ -8,7 +8,9 @@
 # The Python schedule and registry checks need neither the toolchain package
 # nor a GPU; the GPU tests exit 77 (skipped) without a GPU the package targets.
 find_package(Python3 REQUIRED COMPONENTS Interpreter)
-set(_loom_schedules "${PROJECT_SOURCE_DIR}/lib/Loom/Schedules")
+# Packed matmul's schedule folder: tables, rules, sources, sweep and generator.
+set(_matmul_schedules "${PROJECT_SOURCE_DIR}/lib/Loom/Ops/MatmulPacked/Schedules")
+set(_matmul_schedule_generator "${_matmul_schedules}/generator")
 
 # The format registry matches hip.matmul_packed's encodings and the recipes'
 # decoder capabilities.
@@ -23,62 +25,77 @@ add_test(NAME Loom.Codebooks
           "${PROJECT_SOURCE_DIR}/lib/Loom/Formats/extract_codebooks.py" --verify)
 
 # Kernels, schedules and tables never name a format; they query the decoder
-# capabilities in Formats/Recipes/quantization/ggml/capabilities.loom.
+# capabilities in Formats/Recipes/quantization/ggml/capabilities.loom. Every
+# schedule folder an operator registers (HIP_LOOM_SCHEDULE_FOLDERS) must hold
+# tables.
+get_property(_loom_schedule_folders GLOBAL PROPERTY HIP_LOOM_SCHEDULE_FOLDERS)
+set(_loom_schedule_folder_args "")
+foreach(_folder IN LISTS _loom_schedule_folders)
+  list(APPEND _loom_schedule_folder_args --schedules "${_folder}")
+endforeach()
 add_test(NAME Loom.FormatBlindRecipes
   COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/format_blind_recipes.py"
-          "${PROJECT_SOURCE_DIR}")
+          "${PROJECT_SOURCE_DIR}" ${_loom_schedule_folder_args})
 
 add_test(NAME Loom.ScheduleInputs
   COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/schedule_inputs.py"
-          "${_loom_schedules}/schedule_library.py")
+          "${_matmul_schedule_generator}/schedule_library.py")
 
-# The shipped tables are what Ops/MatmulPacked/Tuning/regenerate.py builds from its sources.
+# The shipped tables are what Ops/MatmulPacked/Schedules/regenerate.py builds from its sources.
 add_test(NAME Loom.ScheduleTablesUpToDate
   COMMAND "${Python3_EXECUTABLE}" -B
-          "${PROJECT_SOURCE_DIR}/lib/Loom/Ops/MatmulPacked/Tuning/regenerate.py" --check)
+          "${_matmul_schedules}/regenerate.py" --check)
 
 add_test(NAME Loom.ScheduleInterpolate
   COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/schedule_interpolate_test.py"
-          "${_loom_schedules}")
+          "${_matmul_schedule_generator}")
 
-# The shipped interpolation rule is the one leave-one-shape-out on the T40
-# measurements selects.
+# The shipped interpolation rule is the one leave-one-shape-out on the gfx1151
+# measurements of the five training encodings selects.
 add_test(NAME Loom.ScheduleInterpolationChoice
-  COMMAND "${Python3_EXECUTABLE}" -B "${_loom_schedules}/schedule_interpolate.py"
-          "${PROJECT_SOURCE_DIR}/lib/Loom/Ops/MatmulPacked/Tuning/sources/gfx1151-q4_K-f32-t40.jsonl.gz"
-          --epsilon 0.0332 0.05 --band-edges 16
-          --agreement "${PROJECT_SOURCE_DIR}/lib/Loom/Ops/MatmulPacked/Tuning/gfx1201.lut.json"
-          --midpoint-margin 0.15 --forward-margin 0.4
-          --check-table "${PROJECT_SOURCE_DIR}/lib/Loom/Ops/MatmulPacked/Tuning/gfx1151.lut.json"
+  COMMAND "${Python3_EXECUTABLE}" -B "${_matmul_schedule_generator}/schedule_interpolate.py"
+          "${_matmul_schedules}/sources/gfx1151-q4_K-f32-2026-12.jsonl.gz"
+          "${_matmul_schedules}/sources/gfx1151-iq2_xxs-f32-2026-12.jsonl.gz"
+          "${_matmul_schedules}/sources/gfx1151-q1_0-f32-2026-12.jsonl.gz"
+          "${_matmul_schedules}/sources/gfx1151-iq1_s-f32-2026-12.jsonl.gz"
+          "${_matmul_schedules}/sources/gfx1151-q6_K-f32-2026-12.jsonl.gz"
+          --encoding q4_K iq2_xxs q1_0 iq1_s q6_K
+          --previous "${_matmul_schedules}/sources/gfx1151-f32-previous.lut.json"
+          --keep "${_matmul_schedules}/sources/gfx1151-f32-keep.jsonl"
+          --epsilon 0.0373 0.0362 --band-edges 16
+          --agreement "${_matmul_schedules}/gfx1201.lut.json"
+          --midpoint-margin 0.15 --forward-margin 0.4 --forward-every
+          --previous-below 9
+          --check-table "${_matmul_schedules}/gfx1151.lut.json"
           --expect nearest midpoint)
 
 # The gfx1201 FP32 table's rule is the one the same selection picks on its own
 # timings (regenerate.py).
 add_test(NAME Loom.ScheduleInterpolationChoiceGfx1201
-  COMMAND "${Python3_EXECUTABLE}" -B "${_loom_schedules}/schedule_interpolate.py"
-          "${PROJECT_SOURCE_DIR}/lib/Loom/Ops/MatmulPacked/Tuning/sources/gfx1201-q4_K-f32-t48.jsonl.gz"
-          "${PROJECT_SOURCE_DIR}/lib/Loom/Ops/MatmulPacked/Tuning/sources/gfx1201-iq2_xxs-f32-t48.jsonl.gz"
-          "${PROJECT_SOURCE_DIR}/lib/Loom/Ops/MatmulPacked/Tuning/sources/gfx1201-q1_0-f32-t48.jsonl.gz"
-          "${PROJECT_SOURCE_DIR}/lib/Loom/Ops/MatmulPacked/Tuning/sources/gfx1201-iq1_s-f32-t48.jsonl.gz"
-          "${PROJECT_SOURCE_DIR}/lib/Loom/Ops/MatmulPacked/Tuning/sources/gfx1201-q6_K-f32-t48.jsonl.gz"
+  COMMAND "${Python3_EXECUTABLE}" -B "${_matmul_schedule_generator}/schedule_interpolate.py"
+          "${_matmul_schedules}/sources/gfx1201-q4_K-f32-2026-12.jsonl.gz"
+          "${_matmul_schedules}/sources/gfx1201-iq2_xxs-f32-2026-12.jsonl.gz"
+          "${_matmul_schedules}/sources/gfx1201-q1_0-f32-2026-12.jsonl.gz"
+          "${_matmul_schedules}/sources/gfx1201-iq1_s-f32-2026-12.jsonl.gz"
+          "${_matmul_schedules}/sources/gfx1201-q6_K-f32-2026-12.jsonl.gz"
           --encoding q4_K iq2_xxs q1_0 iq1_s q6_K
-          --previous "${PROJECT_SOURCE_DIR}/lib/Loom/Ops/MatmulPacked/Tuning/sources/gfx1201-f32-t41.lut.json"
-          --keep "${PROJECT_SOURCE_DIR}/lib/Loom/Ops/MatmulPacked/Tuning/sources/gfx1201-f32-t48-keep.jsonl"
+          --previous "${_matmul_schedules}/sources/gfx1201-f32-previous.lut.json"
+          --keep "${_matmul_schedules}/sources/gfx1201-f32-keep.jsonl"
           --epsilon 0.0440 0.0377 --band-edges 16 --midpoint-margin 0.15 --forward-margin 0.4
           --measured-reach 0.15
-          --check-table "${PROJECT_SOURCE_DIR}/lib/Loom/Ops/MatmulPacked/Tuning/gfx1201.lut.json"
+          --check-table "${_matmul_schedules}/gfx1201.lut.json"
           --expect nearest midpoint)
 
 add_test(NAME Loom.ScheduleGenerator
   COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/schedule_generate_test.py"
-          "${_loom_schedules}/schedule_generate.py")
+          "${_matmul_schedule_generator}/schedule_generate.py")
 
-# The tuning sweep's CPU stages (Ops/MatmulPacked/Tuning/sweep): the plan of a
+# The tuning sweep's CPU stages (Ops/MatmulPacked/Schedules/sweep): the plan of a
 # small spec, the sampled indices, and the resample, repeats, noise and sources
 # stages on synthetic records. No build or GPU.
 add_test(NAME Loom.TuningSweep
   COMMAND "${Python3_EXECUTABLE}" -B "${CMAKE_CURRENT_SOURCE_DIR}/tuning_sweep_test.py"
-          "${PROJECT_SOURCE_DIR}/lib/Loom/Ops/MatmulPacked/Tuning/sweep")
+          "${_matmul_schedules}/sweep")
 
 # The decoder block layouts in the C++ registry.
 add_executable(test-loom-decoder-layouts test_loom_decoder_layouts.cpp)
@@ -134,8 +151,8 @@ add_test(NAME Loom.ScheduleForwarding
   COMMAND "${Python3_EXECUTABLE}" -B
           "${CMAKE_CURRENT_SOURCE_DIR}/loom_schedule_forwarding.py"
           --tool $<TARGET_FILE:test-loom-schedule-forwarding>
-          --schedules "${_loom_schedules}"
-          --tuning "${HIP_EP_LOOM_SCHEDULE_DIR}"
+          --generator "${_matmul_schedule_generator}"
+          --schedule-dir "${HIP_EP_LOOM_SCHEDULE_DIR}"
           --driver $<TARGET_FILE:test-loom-packed-compiler>
           --package "${PROJECT_BINARY_DIR}/share/hip-ep/loom")
 

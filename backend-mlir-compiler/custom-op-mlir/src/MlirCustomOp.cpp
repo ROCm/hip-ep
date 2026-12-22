@@ -319,8 +319,8 @@ void check_rocmlir_arch(const morphizen::PassContext &context,
              << ", but this session requests " << describe(current)
              << " (provider options rocmlir / rocmlir_autotune, "
                 "HIPDNN_EP_ROCMLIR / HIPDNN_EP_ROCMLIR_AUTOTUNE / "
-                "HIPDNN_EP_ROCMLIR_SPLITK / ROCK_ARCH / active "
-                "GPU). Delete the model cache or EPContext model and "
+                "HIPDNN_EP_ROCMLIR_SPLITK / HIPDNN_EP_DEMOTE_F64 / ROCK_ARCH / "
+                "active GPU). Delete the model cache or EPContext model and "
                 "recompile.";
 }
 } // anonymous namespace

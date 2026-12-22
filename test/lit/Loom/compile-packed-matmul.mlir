@@ -7,8 +7,10 @@
 // wrap_packed_matmul.
 
 // REQUIRES: hip_loom
+// RUN: hip-mlir-opt %s --loom-compile="processor=%loom_processor compute-units=40" | FileCheck %s
+// loom-compile-packed-matmul is the pass's earlier name.
 // RUN: hip-mlir-opt %s --loom-compile-packed-matmul="processor=%loom_processor compute-units=40" | FileCheck %s
-// RUN: hip-mlir-opt %s --loom-compile-packed-matmul="processor=%loom_processor compute-units=40" --assign-op-state-slots --convert-hip-to-llvm | FileCheck %s --check-prefix=LLVM
+// RUN: hip-mlir-opt %s --loom-compile="processor=%loom_processor compute-units=40" --assign-op-state-slots --convert-hip-to-llvm | FileCheck %s --check-prefix=LLVM
 
 // CHECK-DAG: llvm.mlir.global internal constant @__hip_packed_0_image({{.*}}) {addr_space = 0 : i32, alignment = 16 : i64}
 // CHECK-DAG: llvm.func internal @__hip_packed_0_grid(

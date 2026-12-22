@@ -34,7 +34,9 @@ permissions:
 
 jobs:
   performance:
-    if: ${{ !inputs.docs_only && github.event_name != 'merge_group' }}
+    # Temporary Strix pause: skip before allocating a runner or downloading
+    # the package. The hosted gate below must still report.
+    if: ${{ false }}
     runs-on: Strix
     timeout-minutes: 120
     outputs:
@@ -400,6 +402,10 @@ jobs:
           fi
           if [ "$EVENT" = "merge_group" ]; then
             echo "Merge queue: RMT performance is not re-measured here."
+            exit 0
+          fi
+          if [ "$PERF" = "skipped" ]; then
+            echo "Strix tests temporarily paused: RMT performance skipped."
             exit 0
           fi
           if [ "$PERF" != "success" ] || [ "$REPORT" != "success" ] || [ "$COMPLETE" != "true" ] || [ "$WARNINGS" != "false" ]; then
