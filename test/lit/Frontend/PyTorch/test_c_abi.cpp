@@ -146,8 +146,8 @@ module {
 
 static hipep_pytorch_executable *compile(const char *text, int32_t expected) {
   hipep_pytorch_executable *executable = nullptr;
-  const int32_t status =
-      hipep_pytorch_compile_mlir(text, std::strlen(text), 0, &executable);
+  const int32_t status = hipep_pytorch_compile_mlir(text, std::strlen(text), 0,
+                                                    nullptr, &executable);
   EXPECT(status == expected);
   return executable;
 }
@@ -172,9 +172,11 @@ static std::vector<float> readBack(void *device, size_t count) {
 static void testRejectedDeviceDoesNotLock(int devices) {
   hipep_pytorch_executable *none = nullptr;
   EXPECT(hipep_pytorch_compile_mlir(kIdentity, std::strlen(kIdentity), devices,
+                                    nullptr,
                                     &none) == HIPEP_PYTORCH_INVALID_ARGUMENT);
   if (devices > 1) {
     EXPECT(hipep_pytorch_compile_mlir(kIdentity, std::strlen(kIdentity), 1,
+                                      nullptr,
                                       &none) == HIPEP_PYTORCH_UNSUPPORTED);
     EXPECT(none == nullptr);
   }
@@ -185,6 +187,10 @@ static void testDescriptors() {
   hipep_pytorch_executable *executable = compile(kIdentity, HIPEP_PYTORCH_OK);
   if (!executable)
     return;
+  EXPECT(hipep_pytorch_input_count(executable) == 1);
+  EXPECT(hipep_pytorch_output_count(executable) == 1);
+  EXPECT(hipep_pytorch_input_count(nullptr) == 0);
+  EXPECT(hipep_pytorch_output_count(nullptr) == 0);
   hipep_pytorch_tensor_desc desc{};
   EXPECT(hipep_pytorch_get_input_desc(executable, 0, &desc) ==
          HIPEP_PYTORCH_OK);
@@ -308,6 +314,8 @@ static void testTwoOutputs() {
   void *b = deviceBuffer(std::vector<float>(6, 0.f));
   void *const inputs[] = {in};
   void *const outputs[] = {a, b};
+  EXPECT(hipep_pytorch_input_count(executable) == 1);
+  EXPECT(hipep_pytorch_output_count(executable) == 2);
   EXPECT(hipep_pytorch_run_graph(executable, inputs, 1, outputs, 2, nullptr) ==
          HIPEP_PYTORCH_OK);
   EXPECT(readBack(a, 6) == input);
@@ -320,6 +328,27 @@ static void testTwoOutputs() {
   (void)hipFree(a);
   (void)hipFree(b);
   hipep_pytorch_release_graph(executable);
+}
+
+static void testCompileOptions() {
+  // Rejected before the device is selected, so no graph is compiled.
+  for (const char *options :
+       {"{", "{\"unknown\": 1}", "{\"skip_constant_data\": true}",
+        "{\"output_mode\": \"NATIVE\"}", "{\"opt_level\": 4}"}) {
+    hipep_pytorch_executable *none = nullptr;
+    EXPECT(hipep_pytorch_compile_mlir(kIdentity, std::strlen(kIdentity), 0,
+                                      options,
+                                      &none) == HIPEP_PYTORCH_INVALID_ARGUMENT);
+    EXPECT(none == nullptr);
+  }
+  for (const char *options :
+       {"", "{}", "{\"opt_level\": 0, \"verbose\": false}"}) {
+    hipep_pytorch_executable *executable = nullptr;
+    EXPECT(hipep_pytorch_compile_mlir(kIdentity, std::strlen(kIdentity), 0,
+                                      options,
+                                      &executable) == HIPEP_PYTORCH_OK);
+    hipep_pytorch_release_graph(executable);
+  }
 }
 
 static void testInvalidArguments() {
@@ -346,12 +375,14 @@ static void testInvalidArguments() {
   hipep_pytorch_release_graph(executable);
 
   hipep_pytorch_executable *none = nullptr;
-  EXPECT(hipep_pytorch_compile_mlir(nullptr, 0, 0, &none) ==
+  EXPECT(hipep_pytorch_compile_mlir(nullptr, 0, 0, nullptr, &none) ==
          HIPEP_PYTORCH_INVALID_ARGUMENT);
   EXPECT(hipep_pytorch_compile_mlir(kIdentity, std::strlen(kIdentity), -1,
+                                    nullptr,
                                     &none) == HIPEP_PYTORCH_INVALID_ARGUMENT);
   const std::string malformed = "module { func.func @main(";
   EXPECT(hipep_pytorch_compile_mlir(malformed.data(), malformed.size(), 0,
+                                    nullptr,
                                     &none) == HIPEP_PYTORCH_INVALID_ARGUMENT);
   EXPECT(none == nullptr);
   compile(kUnsupported, HIPEP_PYTORCH_UNSUPPORTED);
@@ -531,6 +562,7 @@ int main() {
   testAliasedOutput();
   testTwoOutputs();
   testInvalidArguments();
+  testCompileOptions();
   testDynamicShapes();
   testUndeterminedSymbols();
   testOversizedOutput();
