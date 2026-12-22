@@ -1065,10 +1065,10 @@ struct TokenMajorGqaOpLowering
 
 void populateKQuantLoweringPatterns(const LLVMTypeConverter &converter,
                                     RewritePatternSet &patterns) {
-  patterns.add<GatedDeltaNetGgmlPackedOpLowering,
-               LightningIndexerOpLowering, SelectTopKOpLowering,
-               TopKMaskOpLowering, SsmConvGgmlCacheOpLowering,
-               SetRowsOpLowering, HeadNormRopeOpLowering>(converter);
+  patterns
+      .add<GatedDeltaNetGgmlPackedOpLowering, LightningIndexerOpLowering,
+           SelectTopKOpLowering, TopKMaskOpLowering, SsmConvGgmlCacheOpLowering,
+           SetRowsOpLowering, HeadNormRopeOpLowering>(converter);
   patterns
       .add<QuantizeQ8_1OpLowering, SkipRmsNormQ8_1OpLowering,
            KQuantMatmulOpLowering, KQuantMatmulQ8_1OpLowering,
