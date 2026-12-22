@@ -242,9 +242,42 @@ class ConvolutionLowering
   }
 };
 
+/// aten.conv1d / aten.conv2d are aten.convolution with transposed = false and
+/// no output padding. Rewriting to that op keeps every shape and dtype check in
+/// ConvolutionLowering, so the conversion is rolled back if it rejects them.
+template <typename TorchOp>
+class PlainConvolutionLowering : public OpConversionPattern<TorchOp> {
+  using OpConversionPattern<TorchOp>::OpConversionPattern;
+
+  LogicalResult
+  matchAndRewrite(TorchOp op,
+                  typename OpConversionPattern<TorchOp>::OneToNOpAdaptor,
+                  ConversionPatternRewriter &rewriter) const override {
+    Location loc = op.getLoc();
+    int64_t spatialRank = std::is_same_v<TorchOp, Torch::AtenConv1dOp> ? 1 : 2;
+    Value transposed = Torch::ConstantBoolOp::create(
+        rewriter, loc, rewriter.getBoolAttr(false));
+    SmallVector<Value> zeros(spatialRank,
+                             Torch::ConstantIntOp::create(
+                                 rewriter, loc, rewriter.getI64IntegerAttr(0)));
+    Value outputPadding = Torch::PrimListConstructOp::create(
+        rewriter, loc,
+        Torch::ListType::get(Torch::IntType::get(rewriter.getContext())),
+        zeros);
+    rewriter.replaceOpWithNewOp<Torch::AtenConvolutionOp>(
+        op, op.getType(), op.getInput(), op.getWeight(), op.getBias(),
+        op.getStride(), op.getPadding(), op.getDilation(), transposed,
+        outputPadding, op.getGroups());
+    return success();
+  }
+};
+
 } // namespace
 
 void hip::pytorch::populateConvolutionPatterns(RewritePatternSet &patterns,
                                                const TypeConverter &converter) {
-  patterns.add<ConvolutionLowering>(converter, patterns.getContext());
+  patterns
+      .add<ConvolutionLowering, PlainConvolutionLowering<Torch::AtenConv1dOp>,
+           PlainConvolutionLowering<Torch::AtenConv2dOp>>(
+          converter, patterns.getContext());
 }
