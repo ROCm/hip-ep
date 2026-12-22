@@ -1,2 +1,0 @@
-[vllm.platform_plugins]
-hipep_windows = hipep_windows:register_platform

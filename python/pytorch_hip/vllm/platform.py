@@ -28,10 +28,6 @@ class HipepPlatform(RocmPlatform):
     memory accounting, sampling and device handling.
     """
 
-    # Only used for CustomOp.maybe_compile of ops vLLM hides from the model
-    # compilation, and those must not need Triton, which Windows lacks.
-    simple_compile_backend = "eager"
-
     @classmethod
     def get_compile_backend(cls) -> str:
         # vLLM instantiates this qualname as its CompilerInterface.
