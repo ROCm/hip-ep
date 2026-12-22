@@ -285,6 +285,14 @@ def compile_subgraph(graph, example_inputs, compile_range, executables=None):
     if executables is None:
         executables = ExecutableCache()
     _read_weights_directly(graph)
+    # vLLM compiles inside its own fake tensor mode and Dynamo trace. Export
+    # would create constants without contents in the first, and take guards on
+    # the outer graph's inputs from the second.
+    with unset_fake_temporarily(), torch._guards.tracing(None):
+        return _compile_range(graph, example_inputs, compile_range, executables)
+
+
+def _compile_range(graph, example_inputs, compile_range, executables):
     inputs = _inspect(example_inputs)
     # A single size, or a graph with nothing symbolic: the size is known.
     if compile_range.is_single_size() or inputs.carrier is None:
