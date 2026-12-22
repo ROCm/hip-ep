@@ -63,6 +63,7 @@ revisions:
   "2250c708": "https://github.com/ROCm/hip-ep/commit/2250c708ca402176bb28420afa48a69ea6c562aa"
   "4820eef0": "https://github.com/ROCm/hip-ep/commit/4820eef0cdfad0885fe2c4ed151b74c1e886aea8"
   "6f39032c": "https://github.com/ROCm/hip-ep/commit/6f39032ced820e706d2438f4ebe2c4a6f0512f99"
+  "ed25a6bd": "https://github.com/ROCm/hip-ep/commit/ed25a6bd7e60f0bbdfaaf2df8e9c08f77353ea24"
 
 lm:
   - id: gpt-oss-120b
@@ -140,6 +141,11 @@ lm:
     ttft: ["0.59", "1.36", "9.60"]
     tps: ["61.77", "53.87", "43.11"]
     prompt_tokens: [392, 2283, 16379]
+  - id: mistral-small-4-119b-2603
+    commit: "ed25a6bd"
+    ttft: ["2.55", "3.62", "14.25"]
+    tps: ["32.78", "27.54", "13.14"]
+    prompt_tokens: [3076, 5049, 19724]
   - id: minicpm-v-4.7-1b
     commit: "6f39032c"
     ttft: ["0.02", "0.17", null]

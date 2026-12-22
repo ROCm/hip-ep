@@ -381,6 +381,7 @@ vlm:
     family: mistral
     name: Mistral Small 4 119B
     hf: mistralai/Mistral-Small-4-119B-2603
+    public_onnx: amd/Mistral-Small-4-119B-2603_gpuep_1.0_gpu_128
     params: 119B total, 6.5B active
     arch: Sparse mixture of experts + vision encoder
     task: Image understanding, text generation
