@@ -37,6 +37,8 @@ class HipepAttentionMetadataBuilder(AttentionMetadataBuilder[HipepAttentionMetad
     def build(self, common_prefix_len, common_attn_metadata, fast_build=False):
         # A step whose last layer never ran (an exception, a partial forward)
         # has not read its status back yet; this is the next chance.
+        # vLLM has already overwritten that step's slot mapping, so a write
+        # conflict cannot be excused as a dummy batch here.
         if self._previous is not None and self._previous.layers_run:
             self._previous.check()
         common = common_attn_metadata
@@ -45,6 +47,7 @@ class HipepAttentionMetadataBuilder(AttentionMetadataBuilder[HipepAttentionMetad
             common.query_start_loc,
             common.seq_lens,
             common.block_table_tensor,
+            common.slot_mapping,
             common.num_reqs,
             len(self.layer_names),
             metadata_cls=HipepAttentionMetadata,
