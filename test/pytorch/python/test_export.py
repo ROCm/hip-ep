@@ -8,6 +8,7 @@ import importlib.util
 import subprocess
 import sys
 import textwrap
+import threading
 
 import pytest
 import torch
@@ -126,6 +127,56 @@ def test_rejects_state_updated_after_compilation(fake_native):
     # A program compiled after the update sees the new weights.
     _export.CompiledProgram(program, torch.device("cpu")).prepare(x, scale, **kwargs)
     assert len(fake_native) == 2
+
+
+def test_concurrent_calls_compile_a_signature_once(fake_native, monkeypatch):
+    compiled = _export.CompiledProgram(_program(), torch.device("cpu"))
+    (x, scale), kwargs = _inputs()
+    started = threading.Event()
+    release = threading.Event()
+    real_compile = compiled._compile
+
+    def slow_compile(*args):
+        started.set()
+        assert release.wait(timeout=30)
+        return real_compile(*args)
+
+    monkeypatch.setattr(compiled, "_compile", slow_compile)
+    errors = []
+
+    def call():
+        try:
+            compiled.prepare(x, scale, **kwargs)
+        except BaseException as error:  # reported on the main thread
+            errors.append(error)
+
+    threads = [threading.Thread(target=call) for _ in range(4)]
+    threads[0].start()
+    assert started.wait(timeout=30)
+    for thread in threads[1:]:
+        thread.start()
+    release.set()
+    for thread in threads:
+        thread.join(timeout=30)
+    assert not errors
+    assert len(fake_native) == 1
+
+
+def test_failed_compilation_is_not_cached(fake_native, monkeypatch):
+    compiled = _export.CompiledProgram(_program(), torch.device("cpu"))
+    (x, scale), kwargs = _inputs()
+    real_compile = compiled._compile
+    monkeypatch.setattr(
+        compiled,
+        "_compile",
+        lambda *args: (_ for _ in ()).throw(HipepUnsupportedError("no")),
+    )
+    for _ in range(2):
+        with pytest.raises(HipepUnsupportedError, match="no"):
+            compiled.prepare(x, scale, **kwargs)
+    monkeypatch.setattr(compiled, "_compile", real_compile)
+    compiled.prepare(x, scale, **kwargs)
+    assert len(fake_native) == 1
 
 
 def test_rejects_autocast(fake_native):

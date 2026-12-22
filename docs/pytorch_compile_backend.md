@@ -74,6 +74,9 @@ outputs = compiled(*args, **kwargs)
   program's state as immutable. An in-place update of a weight after
   `compile_exported` (detected through its version counter) makes later calls
   raise `HipepUnsupportedError`; compile the program again.
+- A compiled program may be called from several threads. Calls with a
+  signature that is not compiled yet wait for one shared compilation, while
+  other signatures stay usable.
 - Calls under autocast are refused: the program's dtypes are fixed when it is
   exported, so export it with the dtypes it should run in.
 

@@ -4,6 +4,8 @@
 #
 """Compile a ``torch.export`` program with torch-mlir and hip-ep."""
 
+import threading
+
 import torch
 from torch.utils._pytree import tree_flatten, tree_unflatten
 
@@ -87,6 +89,9 @@ class CompiledProgram:
     program's state must not change after construction. An in-place update of
     a weight is detected by its version counter and refused, instead of
     leaving different signatures with different weights.
+
+    A compiled program may be called from several threads. Calls with a
+    signature that is not compiled yet wait for one shared compilation.
     """
 
     def __init__(self, program, device):
@@ -97,6 +102,10 @@ class CompiledProgram:
         self._state_versions = _versions(self._state)
         self._library = configured_library()
         self._compiled = {}
+        # Guards _compiled and _building. A compilation runs outside it, under
+        # the lock of its own key, so other signatures stay usable meanwhile.
+        self._lock = threading.Lock()
+        self._building = {}
 
     def _compile(self, leaves, spec, tensor_slots):
         tensors = [leaves[slot] for slot in tensor_slots]
@@ -155,15 +164,33 @@ class CompiledProgram:
         )
         key = (spec, tensor_slots, constants, signature)
         try:
-            entry = self._compiled.get(key)
+            hash(key)
         except TypeError as error:
             raise HipepUnsupportedError(
                 "hip-ep requires hashable non-tensor inputs"
             ) from error
-        if entry is None:
-            entry = self._compile(leaves, spec, tensor_slots)
-            self._compiled[key] = entry
+        entry = self._cached(key, lambda: self._compile(leaves, spec, tensor_slots))
         return entry, tensors
+
+    def _cached(self, key, build):
+        """The entry for ``key``; concurrent callers build it only once."""
+        with self._lock:
+            entry = self._compiled.get(key)
+            if entry is not None:
+                return entry
+            building = self._building.setdefault(key, threading.Lock())
+        with building:
+            with self._lock:
+                entry = self._compiled.get(key)
+            if entry is None:
+                try:
+                    entry = build()
+                    with self._lock:
+                        self._compiled[key] = entry
+                finally:
+                    with self._lock:
+                        self._building.pop(key, None)
+            return entry
 
 
 def compile_exported(program, *, device=None):
