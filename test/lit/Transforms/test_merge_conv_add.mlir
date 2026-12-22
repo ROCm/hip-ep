@@ -38,6 +38,9 @@
 // LOG: [conv-add] site 8+8->16 @4x4: merged
 // LOG: [conv-add] site 32768+32768->16 @256x256: kept (above the kernel offset range)
 // LOG: [conv-add] site 48+9->16 @4x4: kept (an input's channels do not fill whole vector loads)
+// LOG: [conv-add] site 16+16->16 @16x16: merged
+// LOG: [conv-add] site 16+16->16 @16x16: kept (an input would be copied)
+// LOG: [conv-add] site 16+16->16 @16x16: kept (constants not readable)
 
 // CHECK-LABEL: func.func @in_place
 // CHECK: %[[A:.*]] = hip.leaky_relu(%{{.*}}) ins(%arg1 :
@@ -305,4 +308,59 @@ func.func @odd_channels(%ctx: !hip.context, %x: tensor<1x48x4x4xf16>,
   %e2 = tensor.empty() : tensor<1x16x4x4xf16>
   %y = hip.add(%ctx) ins(%m, %s : tensor<1x16x4x4xf16>, tensor<1x16x4x4xf16>) outs(%e2 : tensor<1x16x4x4xf16>) -> tensor<1x16x4x4xf16>
   return %y : tensor<1x16x4x4xf16>
+}
+
+// -----
+
+// Two sites read the same input. The first merge puts it into its concat;
+// the second site is decided after that, and its copy guard then refuses:
+// a tensor is written in place into one concat only.
+// CHECK-LABEL: func.func @shared_input
+// ANY-LABEL: func.func @shared_input
+// CHECK: hip.conv(%{{.*}}) ins(%{{.*}} : tensor<1x32x16x16xf16>, tensor<16x32x1x1xf16>)
+// CHECK-NOT: tensor<1x32x16x16xf16>, tensor<16x32x1x1xf16>
+// CHECK: hip.add
+func.func @shared_input(%ctx: !hip.context, %a: tensor<1x16x16x16xf16>, %b: tensor<1x16x16x16xf16>, %c: tensor<1x16x16x16xf16>) -> (tensor<1x16x16x16xf16>, tensor<1x16x16x16xf16>) {
+  %w = hip.constant {value = dense<0.5> : tensor<16x16x1x1xf16>} : tensor<16x16x1x1xf16>
+  %e_x = tensor.empty() : tensor<1x16x16x16xf16>
+  %x = hip.leaky_relu(%ctx) ins(%a : tensor<1x16x16x16xf16>) outs(%e_x : tensor<1x16x16x16xf16>) {alpha = 0.1 : f64} : tensor<1x16x16x16xf16>
+  %e_y = tensor.empty() : tensor<1x16x16x16xf16>
+  %y = hip.leaky_relu(%ctx) ins(%b : tensor<1x16x16x16xf16>) outs(%e_y : tensor<1x16x16x16xf16>) {alpha = 0.1 : f64} : tensor<1x16x16x16xf16>
+  %e_z = tensor.empty() : tensor<1x16x16x16xf16>
+  %z = hip.leaky_relu(%ctx) ins(%c : tensor<1x16x16x16xf16>) outs(%e_z : tensor<1x16x16x16xf16>) {alpha = 0.1 : f64} : tensor<1x16x16x16xf16>
+  %e_c1 = tensor.empty() : tensor<1x16x16x16xf16>
+  %c1 = hip.conv(%ctx) ins(%x, %w : tensor<1x16x16x16xf16>, tensor<16x16x1x1xf16>) outs(%e_c1 : tensor<1x16x16x16xf16>) {kernel_shape = [1, 1], strides = [1, 1], pads = [0, 0, 0, 0], dilations = [1, 1], group = 1 : i64} : tensor<1x16x16x16xf16>
+  %e_c2 = tensor.empty() : tensor<1x16x16x16xf16>
+  %c2 = hip.conv(%ctx) ins(%y, %w : tensor<1x16x16x16xf16>, tensor<16x16x1x1xf16>) outs(%e_c2 : tensor<1x16x16x16xf16>) {kernel_shape = [1, 1], strides = [1, 1], pads = [0, 0, 0, 0], dilations = [1, 1], group = 1 : i64} : tensor<1x16x16x16xf16>
+  %e_s1 = tensor.empty() : tensor<1x16x16x16xf16>
+  %s1 = hip.add(%ctx) ins(%c1, %c2 : tensor<1x16x16x16xf16>, tensor<1x16x16x16xf16>) outs(%e_s1 : tensor<1x16x16x16xf16>) -> tensor<1x16x16x16xf16>
+  %e_c3 = tensor.empty() : tensor<1x16x16x16xf16>
+  %c3 = hip.conv(%ctx) ins(%x, %w : tensor<1x16x16x16xf16>, tensor<16x16x1x1xf16>) outs(%e_c3 : tensor<1x16x16x16xf16>) {kernel_shape = [1, 1], strides = [1, 1], pads = [0, 0, 0, 0], dilations = [1, 1], group = 1 : i64} : tensor<1x16x16x16xf16>
+  %e_c4 = tensor.empty() : tensor<1x16x16x16xf16>
+  %c4 = hip.conv(%ctx) ins(%z, %w : tensor<1x16x16x16xf16>, tensor<16x16x1x1xf16>) outs(%e_c4 : tensor<1x16x16x16xf16>) {kernel_shape = [1, 1], strides = [1, 1], pads = [0, 0, 0, 0], dilations = [1, 1], group = 1 : i64} : tensor<1x16x16x16xf16>
+  %e_s2 = tensor.empty() : tensor<1x16x16x16xf16>
+  %s2 = hip.add(%ctx) ins(%c3, %c4 : tensor<1x16x16x16xf16>, tensor<1x16x16x16xf16>) outs(%e_s2 : tensor<1x16x16x16xf16>) -> tensor<1x16x16x16xf16>
+  return %s1, %s2 : tensor<1x16x16x16xf16>, tensor<1x16x16x16xf16>
+}
+
+// -----
+
+// Weights the pass cannot read (a memory address): the site is left alone,
+// and the log says so.
+// CHECK-LABEL: func.func @unreadable_weights
+// CHECK: hip.add
+// CHECK-NOT: hip.fusion_derived
+func.func @unreadable_weights(%ctx: !hip.context, %a: tensor<1x16x16x16xf16>, %b: tensor<1x16x16x16xf16>) -> tensor<1x16x16x16xf16> {
+  %w = hip.constant {memory_address = 4096 : i64, size = 512 : i64} : tensor<16x16x1x1xf16>
+  %e_x = tensor.empty() : tensor<1x16x16x16xf16>
+  %x = hip.leaky_relu(%ctx) ins(%a : tensor<1x16x16x16xf16>) outs(%e_x : tensor<1x16x16x16xf16>) {alpha = 0.1 : f64} : tensor<1x16x16x16xf16>
+  %e_y = tensor.empty() : tensor<1x16x16x16xf16>
+  %y = hip.leaky_relu(%ctx) ins(%b : tensor<1x16x16x16xf16>) outs(%e_y : tensor<1x16x16x16xf16>) {alpha = 0.1 : f64} : tensor<1x16x16x16xf16>
+  %e_c1 = tensor.empty() : tensor<1x16x16x16xf16>
+  %c1 = hip.conv(%ctx) ins(%x, %w : tensor<1x16x16x16xf16>, tensor<16x16x1x1xf16>) outs(%e_c1 : tensor<1x16x16x16xf16>) {kernel_shape = [1, 1], strides = [1, 1], pads = [0, 0, 0, 0], dilations = [1, 1], group = 1 : i64} : tensor<1x16x16x16xf16>
+  %e_c2 = tensor.empty() : tensor<1x16x16x16xf16>
+  %c2 = hip.conv(%ctx) ins(%y, %w : tensor<1x16x16x16xf16>, tensor<16x16x1x1xf16>) outs(%e_c2 : tensor<1x16x16x16xf16>) {kernel_shape = [1, 1], strides = [1, 1], pads = [0, 0, 0, 0], dilations = [1, 1], group = 1 : i64} : tensor<1x16x16x16xf16>
+  %e_s1 = tensor.empty() : tensor<1x16x16x16xf16>
+  %s1 = hip.add(%ctx) ins(%c1, %c2 : tensor<1x16x16x16xf16>, tensor<1x16x16x16xf16>) outs(%e_s1 : tensor<1x16x16x16xf16>) -> tensor<1x16x16x16xf16>
+  return %s1 : tensor<1x16x16x16xf16>
 }

@@ -278,14 +278,16 @@ struct MergeConvAddPass : public impl::MergeConvAddPassBase<MergeConvAddPass> {
     return true;
   }
 
-  void rewrite(Site site, IRRewriter &rewriter) {
+  /// Returns false, with the IR unchanged, when the constants of the site
+  /// cannot be read.
+  bool rewrite(Site site, IRRewriter &rewriter) {
     AddOp add = site.add;
     Location loc = add.getLoc();
     auto resultType = cast<RankedTensorType>(add->getResult(0).getType());
     rewriter.setInsertionPoint(add);
     Value weights, bias;
     if (!mergedConstants(site, rewriter, weights, bias))
-      return;
+      return false;
     Type element = resultType.getElementType();
     const int64_t outH = resultType.getDimSize(2);
     const int64_t outW = resultType.getDimSize(3);
@@ -354,41 +356,52 @@ struct MergeConvAddPass : public impl::MergeConvAddPassBase<MergeConvAddPass> {
         if (value.use_empty())
           rewriter.eraseOp(value.getDefiningOp());
     }
+    return true;
   }
 
   void runOnOperation() override {
-    SmallVector<Site, 0> sites;
-    getOperation().walk([&](AddOp add) {
+    SmallVector<AddOp, 0> adds;
+    getOperation().walk([&](AddOp add) { adds.push_back(add); });
+    IRRewriter rewriter(&getContext());
+    // Each site is decided when it is rewritten, on the IR as the sites
+    // before it left it: a merge puts its inputs into a new concat, which
+    // changes the answer of the copy guard for a later site that reads one
+    // of them. Each conv has the add as its one reader, so no two sites
+    // share an op and no collected add is erased by another site.
+    for (AddOp add : adds) {
       const char *refusal = nullptr;
       std::optional<Site> site = match(add, refusal);
-      if (verbose && (site || refusal)) {
+      if (!site && !refusal)
+        continue;
+      std::string where;
+      if (verbose) {
         auto channels = [](Value value) {
           return cast<RankedTensorType>(value.getType()).getDimSize(1);
         };
         auto type = cast<RankedTensorType>(add->getResult(0).getType());
-        llvm::errs()
-            << "[conv-add] site "
-            << channels(add->getOperand(1).getDefiningOp<ConvOp>().getInput())
-            << "+"
-            << channels(add->getOperand(2).getDefiningOp<ConvOp>().getInput())
-            << "->" << type.getDimSize(1) << " @" << type.getDimSize(2) << "x"
-            << type.getDimSize(3) << ": ";
-        if (site)
-          llvm::errs() << "merged"
-                       << (site->first.sampled || site->second.sampled
-                               ? " (one input through a step view)"
-                               : "")
-                       << "\n";
-        else
-          llvm::errs() << "kept (" << refusal << ")\n";
+        llvm::raw_string_ostream os(where);
+        os << "[conv-add] site "
+           << channels(add->getOperand(1).getDefiningOp<ConvOp>().getInput())
+           << "+"
+           << channels(add->getOperand(2).getDefiningOp<ConvOp>().getInput())
+           << "->" << type.getDimSize(1) << " @" << type.getDimSize(2) << "x"
+           << type.getDimSize(3) << ": ";
       }
-      if (site)
-        sites.push_back(*site);
-    });
-    IRRewriter rewriter(&getContext());
-    // Each conv has the add as its one reader, so no two sites share an op.
-    for (const Site &site : sites)
-      rewrite(site, rewriter);
+      const bool sampled =
+          site && (site->first.sampled || site->second.sampled);
+      if (site && !rewrite(*site, rewriter))
+        refusal = "constants not readable";
+      else if (site)
+        refusal = nullptr;
+      if (!verbose)
+        continue;
+      if (refusal)
+        llvm::errs() << where << "kept (" << refusal << ")\n";
+      else
+        llvm::errs() << where << "merged"
+                     << (sampled ? " (one input through a step view)" : "")
+                     << "\n";
+    }
   }
 };
 
