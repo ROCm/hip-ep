@@ -1435,16 +1435,34 @@ class UnfoldLowering : public OpConversionPattern<Torch::AtenUnfoldOp> {
   }
 };
 
+/// The piece sizes of a split along `axis`. split.Tensor cuts pieces of one
+/// size and leaves the remainder in a smaller last piece.
+bool readSplitSizes(Torch::AtenSplitWithSizesOp op, int64_t,
+                    SmallVectorImpl<int64_t> &sizes) {
+  return matchPattern(op.getSplitSizes(),
+                      Torch::m_TorchListOfConstantInts(sizes));
+}
+
+bool readSplitSizes(Torch::AtenSplitTensorOp op, int64_t extent,
+                    SmallVectorImpl<int64_t> &sizes) {
+  int64_t piece;
+  if (!matchPattern(op.getSplitSize(), Torch::m_TorchConstantInt(&piece)) ||
+      piece <= 0)
+    return false;
+  for (int64_t start = 0; start < extent; start += piece)
+    sizes.push_back(std::min(piece, extent - start));
+  return true;
+}
+
+template <typename SplitOp>
 FailureOr<SmallVector<RankedTensorType>>
-getSplitTypes(Torch::AtenSplitWithSizesOp op, RankedTensorType source) {
+getSplitTypes(SplitOp op, RankedTensorType source) {
   if (!source)
     return failure();
   auto axis = getAxis(op.getDim(), source.getRank());
   SmallVector<int64_t> sizes;
   if (failed(axis) || source.isDynamicDim(*axis) ||
-      !matchPattern(op.getSplitSizes(),
-                    Torch::m_TorchListOfConstantInts(sizes)) ||
-      sizes.empty())
+      !readSplitSizes(op, source.getDimSize(*axis), sizes) || sizes.empty())
     return failure();
   SmallVector<RankedTensorType> types;
   int64_t remaining = source.getDimSize(*axis);
@@ -1461,10 +1479,12 @@ getSplitTypes(Torch::AtenSplitWithSizesOp op, RankedTensorType source) {
   return types;
 }
 
-class SplitLowering : public OpConversionPattern<Torch::AtenSplitWithSizesOp> {
-  using OpConversionPattern::OpConversionPattern;
+template <typename SplitOp>
+class SplitLowering : public OpConversionPattern<SplitOp> {
+  using Base = OpConversionPattern<SplitOp>;
+  using Base::Base;
   LogicalResult
-  matchAndRewrite(Torch::AtenSplitWithSizesOp op, OpAdaptor adaptor,
+  matchAndRewrite(SplitOp op, typename Base::OpAdaptor adaptor,
                   ConversionPatternRewriter &rewriter) const override {
     Value input = adaptor.getSelf();
     auto source = dyn_cast<RankedTensorType>(input.getType());
@@ -1539,19 +1559,23 @@ class UniqueConsecutiveLowering
 } // namespace
 
 void hip::pytorch::addStaticLayoutTypeConversions(TypeConverter &converter) {
-  converter.addConversion(
-      [&converter](Value value, SmallVectorImpl<Type> &types)
-          -> std::optional<LogicalResult> {
-        auto split = value.getDefiningOp<Torch::AtenSplitWithSizesOp>();
-        if (!split)
-          return std::nullopt;
-        auto source = converter.convertType<RankedTensorType>(split.getSelf());
-        auto splitTypes = getSplitTypes(split, source);
-        if (failed(splitTypes))
-          return failure();
-        llvm::append_range(types, *splitTypes);
-        return success();
-      });
+  converter.addConversion([&converter](Value value,
+                                       SmallVectorImpl<Type> &types)
+                              -> std::optional<LogicalResult> {
+    auto convert = [&](auto split) -> std::optional<LogicalResult> {
+      auto source = converter.convertType<RankedTensorType>(split.getSelf());
+      auto splitTypes = getSplitTypes(split, source);
+      if (failed(splitTypes))
+        return failure();
+      llvm::append_range(types, *splitTypes);
+      return success();
+    };
+    if (auto split = value.getDefiningOp<Torch::AtenSplitWithSizesOp>())
+      return convert(split);
+    if (auto split = value.getDefiningOp<Torch::AtenSplitTensorOp>())
+      return convert(split);
+    return std::nullopt;
+  });
 }
 
 void hip::pytorch::refineStaticSliceShapes(ModuleOp module) {
@@ -1604,6 +1628,8 @@ void hip::pytorch::populateLayoutPatterns(RewritePatternSet &patterns,
            UnfoldLowering, PrimsShapeLowering<Torch::PrimsCollapseOp>,
            PrimsShapeLowering<Torch::PrimsSqueezeOp>,
            PrimsShapeLowering<Torch::PrimsSplitDimOp>, PixelShuffleLowering,
-           SplitLowering, StaticListUnpack, UniqueConsecutiveLowering,
-           EmptyLowering>(converter, patterns.getContext());
+           SplitLowering<Torch::AtenSplitWithSizesOp>,
+           SplitLowering<Torch::AtenSplitTensorOp>, StaticListUnpack,
+           UniqueConsecutiveLowering, EmptyLowering>(converter,
+                                                     patterns.getContext());
 }
