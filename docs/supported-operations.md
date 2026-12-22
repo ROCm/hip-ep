@@ -19,8 +19,8 @@ The conversion registrations in `lib/Conversion/OnnxToHip/OnnxToHip.cpp` and the
 | Einsum | Static shapes. A binary contraction is Transpose + MatMul (hipBLASLt); a missing M or N is a unit axis (matrix-vector, dot product). An equation with no contracted index, such as `bc,d->bcd`, is a reshape plus `hip.mul` when the rank is at most 4. One operand, three or more (contracted left to right), implicit outputs, ellipsis (a unit axis broadcasts), repeated letters (a diagonal: a strided slice) and letters that only one operand has (`hip.reduce_sum`) are brought to that form first |
 | Gemm | hipBLASLt |
 | Transpose | Custom HIP kernel |
-| Mul | Custom HIP kernel |
-| Add | Custom HIP kernel |
+| Mul | Custom HIP kernel. ONNX broadcasting for ranks 0–8; f16, bf16, f32, i16, i32, and i64 |
+| Add | Custom HIP kernel. ONNX broadcasting for ranks 0–8; f16, bf16, f32, i16, i32, and i64 |
 | ImageScaler | Decomposed to `hip.mul`, or `hip.add` then `hip.mul` when the per-channel bias is non-zero. NCHW only; bias broadcasts as `1xCx1x1`. |
 | Sum | Decomposed to Add. Variadic elementwise sum with NumPy broadcast; same rank and dtype limits as Add |
 | Softmax | Custom HIP kernel. Any axis from opset 13; before opset 13 only the last axis, since `axis` there starts a flattened suffix. A missing `axis` is the last axis. The kernel also takes bf16, but the MorphiZen importer maps ONNX BFLOAT16 to f32 today. Over the last axis, between a per-tensor DequantizeLinear (to f32) and a per-tensor saturating QuantizeLinear of one 8- or 16-bit storage type, the three run as one kernel that reads and writes the codes (`hip-fusion-transform`, see "Quantized I/O of a float kernel" below) |
@@ -44,7 +44,7 @@ The conversion registrations in `lib/Conversion/OnnxToHip/OnnxToHip.cpp` and the
 | Exp | Custom HIP kernel |
 | Log | Custom HIP kernel |
 | Pow | Decomposed to Mul / Sqrt / Reciprocal for supported constant scalar exponents. Other constant scalar exponents use a custom HIP kernel. An exponent that is a DequantizeLinear of scalar constants counts as the constant it dequantizes to |
-| Sub | Custom HIP kernel |
+| Sub | Custom HIP kernel. f16, f32, i32, and i64; NumPy broadcast rank 0–8. Ranks above 4 use the N-D elementwise kernel. |
 | Cast | Custom HIP kernel |
 | CastLike | Simplified to Cast |
 | Ceil | Custom HIP kernel |
@@ -66,7 +66,7 @@ The conversion registrations in `lib/Conversion/OnnxToHip/OnnxToHip.cpp` and the
 | Erf | Custom HIP kernel |
 | Sin | Custom HIP kernel |
 | Atan | Custom HIP kernel |
-| Div | Custom HIP kernel; rank 0–4 with NumPy broadcast. f16 and bf16 divide in f32 and round once. Broadcast bf16/f32 Div lowers to `Reciprocal` + `Mul`, which rounds twice; broadcast f16 Div does so only for a scalar constant divisor with a normal f16 reciprocal, because the f16 reciprocal of a divisor below 2^-16 overflows to inf (0 / eps would become NaN). Other broadcast float Div runs in the native broadcasting kernel. Inside a rocMLIR-fused kernel, float Div becomes `tosa.reciprocal` + `tosa.mul`, widened to f32 for f16 operands; f64 is not a rocMLIR kernel type, so an f64 Div stays a HIP kernel. Integers truncate toward zero and broadcast through `hip_expand` |
+| Div | Custom HIP kernel. f16, bf16, f32, f64, i32, and i64; NumPy broadcast rank 0–8. Direct Div above rank 4 uses the N-D elementwise kernel. At ranks 0–4, direct broadcast float Div uses the native broadcasting kernel when possible, while integer Div expands operands with `hip_expand`. Direct f16/bf16 division computes in f32 and rounds once; integer division truncates toward zero. Broadcast bf16/f32 Div may lower to `Reciprocal` + `Mul`, which rounds twice. Broadcast f16 Div is decomposed only for a scalar constant divisor with a normal f16 reciprocal, avoiding overflow of the intermediate reciprocal for tiny divisors. In a rocMLIR-fused kernel, float Div becomes `tosa.reciprocal` + `tosa.mul`, widened to f32 for f16 operands; f64 is not a rocMLIR kernel type, so an f64 Div stays a HIP kernel. |
 | Mod | Custom HIP kernel |
 | Sign | Custom HIP kernel |
 | Where | Custom HIP kernel |
