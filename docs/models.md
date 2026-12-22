@@ -6,7 +6,7 @@ Licensed under the MIT License.
 
 ## Public ONNX downloads
 
-Each link below opens an AMD ONNX export on Hugging Face that you can download without signing in. See the [HIP EP benchmarks](https://rocm.github.io/hip-ep/docs/benchmarks/) for measured prompt lengths and build revisions.
+These AMD ONNX models are available on Hugging Face without signing in. See the [HIP EP benchmarks](https://rocm.github.io/hip-ep/docs/benchmarks/) for performance results and the HIP EP revisions used to collect them.
 
 <table>
   <thead>
@@ -115,7 +115,7 @@ Each link below opens an AMD ONNX export on Hugging Face that you can download w
 
 [`models.json`](models.json) contains structured metadata for AMD GPU EP exports on Hugging Face, including the files needed to run each export. Every entry uses the same fields.
 
-An export is listed once its Hugging Face repo is public, that is, once anyone can download it without logging in. The entries follow the order of the hip-ep model matrix, `site/_data/models.yml`: text models first, then vision-language models, each grouped by family. Within a family, older versions come first; within a version, smaller models come first, and a base model comes before a specialization of it.
+See the table above for the complete list of public downloads.
 
 ## Example
 
