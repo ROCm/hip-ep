@@ -318,16 +318,7 @@ jobs:
           cp "${{ runner.workspace }}/oga-artifacts/benchmark_multimodal.py" staging/bin/
           curl -fsSL --retry 3 -o staging/bin/vlm_benchmark.py \
             "https://raw.githubusercontent.com/amd/RyzenAI-SW/$VLM_BENCHMARK_REF/LLM-examples/VLM/vlm_benchmark.py"
-<<<<<<< HEAD
-<<<<<<< HEAD
           cp "${{ runner.workspace }}/oga-artifacts/engine_benchmark.exe" staging/bin/
-=======
-          cp tools/strix-token-selection/compare.ps1 staging/
-          cp tools/strix-token-selection/compare_generation.py staging/
-          cp tools/strix-token-selection/README.md staging/STRIX-TOKEN-SELECTION.md
->>>>>>> 654480ec4 (Build the integrated Strix Halo token-selection test package)
-=======
->>>>>>> 1316ed88a (Use the standard benchmarks for the integrated Strix Halo test)
 
           # ---------------------------------------------------------------
           # Python wheels (ORT + OGA cp314) bundled into the artifact under

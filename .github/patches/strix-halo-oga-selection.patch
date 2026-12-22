@@ -128,7 +128,7 @@ index 0d2aa197..4ec57ae2 100644
                                kTopKTopP };
    SamplingMethod sampling_method_{SamplingMethod::kGreedy};
    std::mt19937 rng_;
-+  bool device_token_selection_{};
++  bool device_token_selection_{true};
    void InitializeSamplingMethod(const GeneratorParams& params);
    void InitializePhi3RopeThreshold(const GeneratorParams& params);
  
