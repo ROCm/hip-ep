@@ -14,7 +14,7 @@ from torch.fx.experimental.symbolic_shapes import ConstraintViolationError
 from torch.utils._pytree import tree_unflatten
 
 from . import HipepUnsupportedError
-from ._native import Executable, configured_library, keep_whole_ops
+from ._native import Executable, configured_library
 
 
 def input_signature(inputs, dynamic_axes=None):
@@ -224,11 +224,13 @@ def _expose_non_persistent_buffers(program):
             program.state_dict[spec.target] = program.constants[spec.target]
 
 
-def import_mlir(module, example_inputs, dynamic_shapes=None, *, keep_whole):
+def import_mlir(module, example_inputs, dynamic_shapes=None):
     """Export ``module`` at ``example_inputs`` and import it as Torch MLIR.
 
-    ``keep_whole`` names the ops the native library lowers as one op, which the
-    importer must not decompose (see ``_native.keep_whole_ops``).
+    No op is decomposed: torch-mlir imports the functionalized ATen graph as it
+    is ("raw" output skips its lowering to the backend contract, which would
+    decompose ops and reject any ATen op it has no Torch dialect op for), and
+    the native lowering owns every decomposition.
     ``module`` takes its inputs as ``*tensors``. ``dynamic_shapes`` holds one
     entry per input, as the ``torch.export.export`` argument of that name does;
     the imported graph then carries the shape symbols and their ranges instead
@@ -237,19 +239,12 @@ def import_mlir(module, example_inputs, dynamic_shapes=None, *, keep_whole):
     try:
         from torch_mlir import fx
         from torch_mlir.compiler_utils import TorchMlirCompilerError
-        from torch_mlir.extras.fx_decomp_util import get_decomposition_table
     except ImportError as error:
         raise HipepUnsupportedError(
             "Install torch-mlir in the PyTorch environment"
         ) from error
 
     # Export supplies the calling convention. torch-mlir owns graph conversion.
-    # Decomposing here, not inside torch-mlir, exposes the in-place state
-    # updates that functionalization turns into extra graph results.
-    # Ops hip-ep lowers whole. Left undecomposed they reach its lowerings as one
-    # op; decomposed, a norm turns into FP64 sums and divisions that hip-ep has
-    # no kernel for.
-    legal_ops = list(keep_whole)
     try:
         program = torch.export.export(
             module,
@@ -265,7 +260,9 @@ def import_mlir(module, example_inputs, dynamic_shapes=None, *, keep_whole):
             f"The graph does not hold for symbolic sizes: {error}"
         ) from error
     reject_input_as_strided(program)
-    program = program.run_decompositions(get_decomposition_table(legal_ops))
+    # An empty table functionalizes without decomposing, so the in-place state
+    # updates still surface as extra graph results to reject below.
+    program = program.run_decompositions({})
     _route_state_in_lists_through_nodes(program)
     _expose_non_persistent_buffers(program)
     if any(
@@ -277,9 +274,8 @@ def import_mlir(module, example_inputs, dynamic_shapes=None, *, keep_whole):
     try:
         mlir = fx.export_and_import(
             program,
-            output_type="torch",
+            output_type="raw",
             func_name="main",
-            backend_legal_ops=legal_ops,
             decomposition_table={},
             import_symbolic_shape_expressions=dynamic_shapes is not None,
         )
@@ -449,7 +445,6 @@ def compile_region(graph_module, example_inputs, *, options=None, mode=None):
                     module,
                     contiguous_inputs,
                     dynamic_shapes,
-                    keep_whole=keep_whole_ops(library),
                 )
             executable = Executable(
                 library, device.index, assembly, output_tree.num_leaves
