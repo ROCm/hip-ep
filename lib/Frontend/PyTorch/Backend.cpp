@@ -20,6 +20,7 @@
 #include "hip/InitAllPasses.h"
 #include "hip/artifact_abi.h"
 #include "hip/flatbuffers_json.h"
+#include "hip_custom_kernels.h"
 #include "hipdnn_ep_runtime.h"
 #include "morphizen-foundation/file_io.hpp"
 
@@ -34,16 +35,20 @@
 #include "llvm/ADT/ScopeExit.h"
 #include "llvm/ADT/SmallVector.h"
 #include "llvm/Support/CheckedArithmetic.h"
+#include "llvm/Support/DynamicLibrary.h"
 #include "llvm/Support/raw_ostream.h"
 #include "llvm/Support/thread.h"
 
 #include <algorithm>
+#include <cmath>
+#include <cstddef>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <exception>
 #include <limits>
+#include <map>
 #include <memory>
 #include <mutex>
 #include <optional>
@@ -889,6 +894,153 @@ void runBound(hipep_pytorch_executable *executable, void *const *inputs,
   drained = true;
 }
 
+// ---- Paged attention -------------------------------------------------------
+
+// The per-arch custom kernel library is a sibling of this library and is not
+// linked in: the JIT loads it by path for the graphs, and so does this call.
+// It is resolved the same way (LlvmIrJit's candidate list for the current
+// device's architecture), once per architecture.
+struct PagedAttentionKernels {
+  size_t (*scratchBytes)(int64_t, int64_t, int64_t, int64_t, int64_t, int64_t,
+                         int64_t) = nullptr;
+  int (*run)(void *, const hip_paged_attention_f16_desc *, void *, size_t,
+             hip_paged_attention_runtime_info *,
+             hip_paged_attention_runtime_info *, int32_t *, const void *,
+             const void *) = nullptr;
+};
+
+const PagedAttentionKernels &pagedAttentionKernels() {
+  int device = 0;
+  checkHip(hipGetDevice(&device), "get the current HIP device");
+  hipDeviceProp_t properties{};
+  checkHip(hipGetDeviceProperties(&properties, device),
+           "query the current HIP device");
+  std::string arch = properties.gcnArchName;
+  arch.resize(std::min(arch.find(':'), arch.size())); // drop ":sramecc+..."
+
+  static std::mutex mutex;
+  static std::map<std::string, PagedAttentionKernels> loaded;
+  const std::lock_guard<std::mutex> lock(mutex);
+  const auto found = loaded.find(arch);
+  if (found != loaded.end())
+    return found->second;
+
+  std::string tried;
+  for (const std::string &path :
+       mlir_compilation::customop::customKernelLibraryCandidates(arch)) {
+    std::string error;
+    auto library =
+        llvm::sys::DynamicLibrary::getPermanentLibrary(path.c_str(), &error);
+    if (!library.isValid()) {
+      tried += (tried.empty() ? "" : "; ") + path + " (" + error + ")";
+      continue;
+    }
+    PagedAttentionKernels kernels;
+    kernels.scratchBytes = reinterpret_cast<decltype(kernels.scratchBytes)>(
+        library.getAddressOfSymbol("hip_paged_attention_scratch_bytes"));
+    kernels.run = reinterpret_cast<decltype(kernels.run)>(
+        library.getAddressOfSymbol("hip_paged_attention_f16_runtime"));
+    if (!kernels.scratchBytes || !kernels.run) {
+      tried += (tried.empty() ? "" : "; ") + path +
+               " (no paged attention entry points)";
+      continue;
+    }
+    return loaded.emplace(arch, kernels).first->second;
+  }
+  throw UnsupportedGraph("no custom kernel library with paged attention for " +
+                         arch + " was found beside hipep_pytorch; tried " +
+                         (tried.empty() ? "nothing" : tried));
+}
+
+// The part of the first version of the descriptor: later fields are read only
+// when struct_size covers them.
+constexpr size_t kPagedAttentionDescSize =
+    offsetof(hipep_pytorch_paged_attention_desc, scale) + sizeof(float);
+
+bool aligned(const void *pointer, uintptr_t alignment) {
+  return reinterpret_cast<uintptr_t>(pointer) % alignment == 0;
+}
+
+// Host-side checks of everything the descriptor states. What lives in device
+// memory (metadata values, block ids) is validated on the device instead.
+void validatePagedAttention(const hipep_pytorch_paged_attention_desc *desc) {
+  if (!desc)
+    throw std::invalid_argument("a paged attention descriptor is required");
+  if (desc->struct_size < kPagedAttentionDescSize)
+    throw std::invalid_argument("paged attention descriptor struct_size " +
+                                std::to_string(desc->struct_size) +
+                                " is smaller than " +
+                                std::to_string(kPagedAttentionDescSize));
+  if (desc->dtype != HIPEP_PYTORCH_FLOAT16)
+    throw UnsupportedGraph("paged attention supports only float16 tensors");
+  struct Dimension {
+    const char *name;
+    int64_t value, minimum;
+  };
+  const int64_t maxDim = std::numeric_limits<int32_t>::max();
+  const Dimension dimensions[] = {{"num_tokens", desc->num_tokens, 0},
+                                  {"batch", desc->batch, 1},
+                                  {"num_heads", desc->num_heads, 1},
+                                  {"num_kv_heads", desc->num_kv_heads, 1},
+                                  {"head_size", desc->head_size, 1},
+                                  {"num_blocks", desc->num_blocks, 1},
+                                  {"block_size", desc->block_size, 1},
+                                  {"max_blocks", desc->max_blocks, 1}};
+  for (const Dimension &dimension : dimensions)
+    if (dimension.value < dimension.minimum || dimension.value > maxDim)
+      throw std::invalid_argument(
+          std::string("paged attention ") + dimension.name + " " +
+          std::to_string(dimension.value) + " is outside [" +
+          std::to_string(dimension.minimum) + ", " + std::to_string(maxDim) +
+          "]");
+  if (desc->num_heads % desc->num_kv_heads != 0)
+    throw std::invalid_argument(
+        "paged attention num_heads must be a multiple of num_kv_heads");
+  // Zero selects 1/sqrt(head_size) in the kernel.
+  if (!std::isfinite(desc->scale) || desc->scale < 0)
+    throw std::invalid_argument(
+        "paged attention scale must be finite and not negative");
+  if (desc->num_tokens == 0)
+    return;
+  struct Operand {
+    const char *name;
+    const void *pointer;
+    uintptr_t alignment;
+  };
+  const Operand operands[] = {{"query", desc->query, 16},
+                              {"key", desc->key, 16},
+                              {"value", desc->value, 16},
+                              {"key_cache", desc->key_cache, 16},
+                              {"value_cache", desc->value_cache, 16},
+                              {"output", desc->output, 16},
+                              {"query_start", desc->query_start, 4},
+                              {"past_lengths", desc->past_lengths, 4},
+                              {"block_table", desc->block_table, 4}};
+  for (const Operand &operand : operands) {
+    if (!operand.pointer)
+      throw std::invalid_argument(std::string("paged attention ") +
+                                  operand.name + " is null");
+    if (!aligned(operand.pointer, operand.alignment))
+      throw std::invalid_argument(
+          std::string("paged attention ") + operand.name + " must be " +
+          std::to_string(operand.alignment) + "-byte aligned");
+  }
+}
+
+size_t
+pagedAttentionWorkspaceSize(const hipep_pytorch_paged_attention_desc &desc) {
+  if (desc.num_tokens == 0)
+    return 0;
+  const size_t bytes = pagedAttentionKernels().scratchBytes(
+      desc.num_heads, desc.num_kv_heads, desc.num_tokens, desc.head_size,
+      desc.batch, desc.block_size, desc.max_blocks);
+  if (!bytes)
+    throw UnsupportedGraph(
+        "paged attention does not support this head count, head size or "
+        "block size");
+  return bytes;
+}
+
 } // namespace
 
 extern "C" {
@@ -1204,6 +1356,105 @@ int32_t hipep_pytorch_run_graph_shaped(hipep_pytorch_executable *executable,
     concreteDescriptors(*executable, inputSizes, inputDescs, outputDescs);
     runBound(executable, inputs, inputDescs, outputs, outputDescs, stream);
     return HIPEP_PYTORCH_OK;
+  } catch (const std::invalid_argument &error) {
+    lastError = error.what();
+    return HIPEP_PYTORCH_INVALID_ARGUMENT;
+  } catch (const std::exception &error) {
+    lastError = error.what();
+    return HIPEP_PYTORCH_ERROR;
+  }
+}
+
+int32_t hipep_pytorch_paged_attention_workspace_size(
+    const hipep_pytorch_paged_attention_desc *desc, size_t *bytes) {
+  try {
+    lastError.clear();
+    if (!bytes)
+      throw std::invalid_argument("an output pointer is required");
+    *bytes = 0;
+    validatePagedAttention(desc);
+    *bytes = pagedAttentionWorkspaceSize(*desc);
+    return HIPEP_PYTORCH_OK;
+  } catch (const UnsupportedGraph &error) {
+    lastError = error.what();
+    return HIPEP_PYTORCH_UNSUPPORTED;
+  } catch (const std::invalid_argument &error) {
+    lastError = error.what();
+    return HIPEP_PYTORCH_INVALID_ARGUMENT;
+  } catch (const std::exception &error) {
+    lastError = error.what();
+    return HIPEP_PYTORCH_ERROR;
+  }
+}
+
+int32_t
+hipep_pytorch_paged_attention(const hipep_pytorch_paged_attention_desc *desc,
+                              void *workspace, size_t workspaceBytes,
+                              int32_t *deviceStatus, void *stream) {
+  try {
+    lastError.clear();
+    validatePagedAttention(desc);
+    if (desc->num_tokens == 0)
+      return HIPEP_PYTORCH_OK;
+    if (!deviceStatus || !aligned(deviceStatus, alignof(int32_t)))
+      throw std::invalid_argument("an aligned device status word is required");
+    const size_t required = pagedAttentionWorkspaceSize(*desc);
+    if (!workspace || !aligned(workspace, 256))
+      throw std::invalid_argument(
+          "the workspace must be a 256-byte aligned device allocation");
+    if (workspaceBytes < required)
+      throw std::invalid_argument(
+          "the workspace holds " + std::to_string(workspaceBytes) +
+          " bytes but paged attention needs " + std::to_string(required));
+
+    // The caches are updated in place: the source of each cache is the cache
+    // itself, so the kernel copies nothing. The sticky status word is the
+    // caller's, and a null host/device info pair selects the kernel's own
+    // readback of the launch summary.
+    hip_paged_attention_f16_desc kernel{};
+    kernel.q = desc->query;
+    kernel.k_new = desc->key;
+    kernel.v_new = desc->value;
+    kernel.k_pool = desc->key_cache;
+    kernel.v_pool = desc->value_cache;
+    kernel.o = desc->output;
+    kernel.cum = desc->query_start;
+    kernel.past_seqlens = desc->past_lengths;
+    kernel.block_table = desc->block_table;
+    kernel.batch = static_cast<int32_t>(desc->batch);
+    kernel.tokens = static_cast<int32_t>(desc->num_tokens);
+    kernel.num_heads = static_cast<int32_t>(desc->num_heads);
+    kernel.kv_num_heads = static_cast<int32_t>(desc->num_kv_heads);
+    kernel.head_dim = static_cast<int32_t>(desc->head_size);
+    kernel.num_pages = static_cast<int32_t>(desc->num_blocks);
+    kernel.page_size = static_cast<int32_t>(desc->block_size);
+    kernel.table_columns = static_cast<int32_t>(desc->max_blocks);
+    kernel.local_window_size = -1;
+    kernel.scale = desc->scale;
+    const int code = pagedAttentionKernels().run(
+        stream, &kernel, workspace, workspaceBytes, nullptr, nullptr,
+        deviceStatus, desc->key_cache, desc->value_cache);
+    if (code == 0)
+      return HIPEP_PYTORCH_OK;
+    const std::string detail =
+        "paged attention failed with kernel status " + std::to_string(code);
+    switch (code) {
+    case HIP_PAGED_ATTENTION_UNSUPPORTED:
+      throw UnsupportedGraph(detail + " (unsupported geometry or options)");
+    case HIP_PAGED_ATTENTION_INVALID_ARGUMENT:
+    case HIP_PAGED_ATTENTION_WORKSPACE_TOO_SMALL:
+      throw std::invalid_argument(detail +
+                                  " (rejected the descriptor or buffers)");
+    default:
+      // Includes a positive code: the first launch of a geometry reads the
+      // device validation back and reports a metadata error immediately.
+      throw std::runtime_error(
+          detail + (code > 0 ? " (device validation of the metadata failed)"
+                             : " (HIP error)"));
+    }
+  } catch (const UnsupportedGraph &error) {
+    lastError = error.what();
+    return HIPEP_PYTORCH_UNSUPPORTED;
   } catch (const std::invalid_argument &error) {
     lastError = error.what();
     return HIPEP_PYTORCH_INVALID_ARGUMENT;

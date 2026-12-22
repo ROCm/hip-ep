@@ -153,6 +153,86 @@ HIPEP_PYTORCH_API int32_t hipep_pytorch_run_graph_shaped(
     uint32_t input_count, const int64_t *input_sizes, size_t input_size_count,
     void *const *outputs, uint32_t output_count, void *stream);
 
+/*
+ * FP16 paged causal self-attention, outside any compiled graph. The new keys
+ * and values are appended to the caches in place and every query token
+ * attends to its request's history. A call is additive within ABI 3.
+ *
+ * Shapes (T = num_tokens, B = batch; row-major, contiguous, all on the
+ * current HIP device):
+ *   query, output       [T, num_heads, head_size]
+ *   key, value          [T, num_kv_heads, head_size]
+ *   key_cache, value_cache [num_blocks, block_size, num_kv_heads, head_size]
+ *   query_start         int32 [B + 1], cumulative, starts at 0 and ends at T
+ *   past_lengths        int32 [B], the cached length before this call
+ *   block_table         int32 [B, max_blocks], physical block of each page
+ * query, key, value, caches and output need 16-byte alignment, the metadata
+ * 4 bytes. The caches, output and workspace must not overlap each other or
+ * the inputs. The caller owns page allocation: a block that receives new
+ * tokens has one writer, and no token reads a block another request writes.
+ *
+ * num_heads must be a multiple of num_kv_heads. The kernel decides which
+ * head sizes and head ratios it supports; workspace_size reports one it does
+ * not as UNSUPPORTED.
+ * scale 0 selects 1 / sqrt(head_size); a positive finite scale is used
+ * as given. T = 0 is a no-op that needs no storage.
+ *
+ * struct_size is sizeof the structure as the caller compiled it. A larger
+ * structure from a newer caller is accepted and its extra fields ignored.
+ */
+typedef struct hipep_pytorch_paged_attention_desc {
+  uint32_t struct_size;
+  uint32_t dtype; /* HIPEP_PYTORCH_FLOAT16 only. */
+  const void *query;
+  const void *key;
+  const void *value;
+  void *key_cache;
+  void *value_cache;
+  const int32_t *query_start;
+  const int32_t *past_lengths;
+  const int32_t *block_table;
+  void *output;
+  int64_t num_tokens;
+  int64_t batch;
+  int64_t num_heads;
+  int64_t num_kv_heads;
+  int64_t head_size;
+  int64_t num_blocks;
+  int64_t block_size;
+  int64_t max_blocks;
+  float scale;
+} hipep_pytorch_paged_attention_desc;
+
+/*
+ * Device workspace bytes the call needs for desc. It depends only on the
+ * shapes, never on pointers or metadata values, and loads the per-arch kernel
+ * library of the current device. Returns HIPEP_PYTORCH_UNSUPPORTED for a
+ * geometry the kernel does not support, or when that library is not found
+ * beside hipep_pytorch.
+ */
+HIPEP_PYTORCH_API int32_t hipep_pytorch_paged_attention_workspace_size(
+    const hipep_pytorch_paged_attention_desc *desc, size_t *bytes);
+
+/*
+ * Submit the attention on stream (null selects the default stream) and return
+ * without waiting for the GPU. workspace is device memory of at least
+ * workspace_size bytes, 256-byte aligned, and stays untouched until the
+ * stream has finished the call. device_status is a caller-owned device int32
+ * that must start at zero. The kernel checks the metadata on the device
+ * before it writes anything: on a bad cumulative length, past length, block
+ * id or table size it writes no cache or output element and latches a nonzero
+ * code (hip_paged_attention_device_status_t in hip_custom_kernels.h) into
+ * device_status. The word is sticky: once nonzero, later calls that share it
+ * write nothing, so read it after the stream has completed. The first call
+ * of a geometry may synchronize the stream once; a metadata error found
+ * then is also reported as HIPEP_PYTORCH_ERROR.
+ * Arguments that can be checked on the host return INVALID_ARGUMENT or
+ * UNSUPPORTED and leave all memory untouched.
+ */
+HIPEP_PYTORCH_API int32_t hipep_pytorch_paged_attention(
+    const hipep_pytorch_paged_attention_desc *desc, void *workspace,
+    size_t workspace_bytes, int32_t *device_status, void *stream);
+
 /* Release the executable after all active host calls have returned. */
 HIPEP_PYTORCH_API void
 hipep_pytorch_release_graph(hipep_pytorch_executable *executable);
