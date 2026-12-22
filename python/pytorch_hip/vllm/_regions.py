@@ -350,6 +350,13 @@ def _check_token_counts(compiled, merged):
     return run
 
 
+def _plain(value):
+    """A weight without vLLM's ``Parameter`` subclass; the same storage."""
+    if isinstance(value, torch.nn.Parameter) and type(value) is not torch.nn.Parameter:
+        return value.as_subclass(torch.Tensor)
+    return value
+
+
 def compile_subgraph(graph, example_inputs, compile_range, executables=None):
     """Compile one vLLM subgraph for ``compile_range`` token counts.
 
@@ -366,9 +373,15 @@ def compile_subgraph(graph, example_inputs, compile_range, executables=None):
     # the outer graph's inputs from the second.
     with unset_fake_temporarily(), torch._guards.tracing(None):
         compiled = _compile_range(graph, example_inputs, compile_range, executables)
+    if compiled is graph:
+        return graph
     if merged:
         compiled = _check_token_counts(compiled, merged)
-    return compiled
+
+    def run(*args):
+        return compiled(*map(_plain, args))
+
+    return run
 
 
 def _compile_range(graph, example_inputs, compile_range, executables):
