@@ -126,13 +126,56 @@ struct MatmulAlgoTable {
 // shared_ptr to it.
 struct MatmulState : OpStateT<MatmulState> {
   std::shared_ptr<MatmulAlgoTable> table;
+  // A constant f32 weight read as bf16 (hipdnn_ep_matmul_narrowed_weight):
+  // made once from `narrowedFrom`, it lives as long as the session's code. A
+  // derived copy of a model constant, not a transient: allocated directly.
+  const void *narrowedFrom = nullptr;
+  void *narrowed = nullptr;
+  int64_t narrowedElements = 0;
   MatmulState() {
     int dev = 0;
     hipGetDevice(&dev);
     table = WeakStore<int, MatmulAlgoTable>::get_or_create(
         dev, [] { return std::make_shared<MatmulAlgoTable>(); });
   }
+  ~MatmulState() {
+    if (narrowed)
+      (void)hipFree(narrowed);
+  }
 };
+
+extern "C" const void *hipdnn_ep_matmul_narrowed_weight(RuntimeState *state,
+                                                        int32_t slot,
+                                                        const float *weight,
+                                                        int64_t elements) {
+  MatmulState *op = MatmulState::get_op_state(state, slot);
+  if (!op || !weight || elements <= 0)
+    return nullptr;
+  if (op->narrowed && op->narrowedFrom == weight &&
+      op->narrowedElements == elements)
+    return op->narrowed;
+  if (op->narrowedElements != elements) {
+    if (op->narrowed)
+      (void)hipFree(op->narrowed);
+    op->narrowed = nullptr;
+    op->narrowedElements = 0;
+    if (hipMalloc(&op->narrowed, static_cast<size_t>(elements) * 2) !=
+        hipSuccess) {
+      (void)hipGetLastError();
+      op->narrowed = nullptr;
+      return nullptr;
+    }
+    op->narrowedElements = elements;
+  }
+  // In stream order: the runs after this one read it once it is written.
+  if (wrap_cast(state, const_cast<float *>(weight), op->narrowed, elements,
+                HIPDNN_EP_DATATYPE_FLOAT, HIPDNN_EP_DATATYPE_BFLOAT16) != 0) {
+    op->narrowedFrom = nullptr;
+    return nullptr;
+  }
+  op->narrowedFrom = weight;
+  return op->narrowed;
+}
 
 extern "C" int8_t hipdnn_ep_op_state_construct_matmul(RuntimeState *state,
                                                       int32_t slot) {

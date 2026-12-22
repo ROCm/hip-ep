@@ -287,6 +287,10 @@ Built with `HIPDNN_EP_BUILD_GGML`, where hip-ep keeps the like of it:
 
 ## The hip operations it lowers to
 
+For decode GEMVs, `hip.ggml_dense_matmul` can read a constant f32 weight
+from a bf16 copy (`narrow_weight`). The op caches the copy for the session
+and refreshes it if the weight moves. Larger products keep the f32 weight.
+
 `convert-ggml-to-hip` emits `hip` IR only. Besides hip-ep's element-wise,
 `rms_norm`, `rope`, `gather`, `cast`, `swiglu`, `matmul`, `top_k` and
 `scatter_nd` (a cache's new rows), the ggml splits use these, defined with the

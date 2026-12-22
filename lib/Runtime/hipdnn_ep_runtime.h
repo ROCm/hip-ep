@@ -2561,11 +2561,21 @@ int wrap_gated_delta_net_ggml_cache(
 // `weight_type`: HIPDNN_EP_DATATYPE_FLOAT, _HALF or _BFLOAT16) into output
 // [rows, N]; a few
 // rows, or a weight of few outputs, read the weight as it is, more widen it
-// into `widened` (null for an f32 weight) for hipBLASLt.
+// into `widened` (null for an f32 weight) for hipBLASLt. `narrow_weight`
+// (an f32 weight that is a model constant): a few rows read it as bf16, made
+// once per session (hipdnn_ep_matmul_narrowed_weight).
 int wrap_ggml_dense_matmul(RuntimeState *state, const float *input,
                            const void *weight, float *output, float *widened,
                            int64_t rows, int64_t N, int64_t K,
-                           int64_t weight_type, int32_t op_state_slot);
+                           int64_t weight_type, int64_t narrow_weight,
+                           int32_t op_state_slot);
+
+// The f32 `weight` of `elements` values as bf16, cast once into the state of
+// the hip.ggml_dense_matmul at `slot` and kept for the session; made again
+// only when the weight moves. Null when it cannot be made. Runtime-internal.
+const void *hipdnn_ep_matmul_narrowed_weight(RuntimeState *state, int32_t slot,
+                                             const float *weight,
+                                             int64_t elements);
 
 int wrap_strided_gather(RuntimeState *state, const void *source, void *output,
                         int64_t element_bytes, int64_t n0, int64_t n1,
