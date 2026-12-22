@@ -44,7 +44,8 @@ struct Args {
   int lda, ldb, ldy;
   int64_t sa, sb, sc, sy;  // batch strides in elements
   float alpha;
-  int bias;                // 1: Y += C[col], C a row-broadcast vector
+  int bias;                // 1: Y += C[col], C a row-broadcast vector;
+                           // 2: Y += C[row], C a column-broadcast vector (F16 only)
   int group_m;             // M tiles per raster band
   int stagger_mod;         // > 1: rotate each workgroup's first K tile
   int stagger_tiles;       // K tiles between rotated starts
@@ -295,18 +296,33 @@ gemm_gen_wmma_kernel(Args p) {
   constexpr int WR = TM * 16, WC = TN * 16, WCP = WC + 8;
   T *stage = lds + wave * WR * WCP;
   const T *bias = p.bias ? static_cast<const T *>(p.c) + batch * p.sc : nullptr;
-#pragma unroll
-  for (int j = 0; j < TN; ++j) {
-    const int lc = j * 16 + lane;
-    const int gc = col0 + (j * WGN + wx) * 16 + lane;
-    const float bv = bias && gc < p.n ? (float)bias[gc] : 0.f;
+  if (p.bias == 2) {
+    // One value per output row: read it once per accumulator row.
 #pragma unroll
     for (int i = 0; i < TM; ++i)
 #pragma unroll
       for (int e = 0; e < 8; ++e) {
         const int lr = i * 16 + hipdnn_wmma_acc_row(sub, e);
-        stage[lr * WCP + lc] = (T)(acc[i][j][e] * p.alpha + bv);
+        const int gr = row0 + (i * WGM + wy) * 16 + hipdnn_wmma_acc_row(sub, e);
+        const float b = gr < p.m ? (float)bias[gr] : 0.f;
+#pragma unroll
+        for (int j = 0; j < TN; ++j)
+          stage[lr * WCP + j * 16 + lane] = (T)(acc[i][j][e] * p.alpha + b);
       }
+  } else {
+#pragma unroll
+    for (int j = 0; j < TN; ++j) {
+      const int lc = j * 16 + lane;
+      const int gc = col0 + (j * WGN + wx) * 16 + lane;
+      const float bv = bias && gc < p.n ? (float)bias[gc] : 0.f;
+#pragma unroll
+      for (int i = 0; i < TM; ++i)
+#pragma unroll
+        for (int e = 0; e < 8; ++e) {
+          const int lr = i * 16 + hipdnn_wmma_acc_row(sub, e);
+          stage[lr * WCP + lc] = (T)(acc[i][j][e] * p.alpha + bv);
+        }
+    }
   }
   HIPDNN_LDS_BARRIER();
   T *Y = static_cast<T *>(p.y) + batch * p.sy;
@@ -592,18 +608,33 @@ gemm_gen_wmma2_kernel(Args p) {
   constexpr int WR = TM * 16, WC = TN * 16, WCP = WC + 8;
   T *stage = lds + wave * WR * WCP;
   const T *bias = p.bias ? static_cast<const T *>(p.c) + batch * p.sc : nullptr;
-#pragma unroll
-  for (int j = 0; j < TN; ++j) {
-    const int lc = j * 16 + lane;
-    const int gc = col0 + (j * WGN + wx) * 16 + lane;
-    const float bv = bias && gc < p.n ? (float)bias[gc] : 0.f;
+  if (p.bias == 2) {
+    // One value per output row: read it once per accumulator row.
 #pragma unroll
     for (int i = 0; i < TM; ++i)
 #pragma unroll
       for (int e = 0; e < 8; ++e) {
         const int lr = i * 16 + hipdnn_wmma_acc_row(sub, e);
-        stage[lr * WCP + lc] = (T)(acc[i][j][e] * p.alpha + bv);
+        const int gr = row0 + (i * WGM + wy) * 16 + hipdnn_wmma_acc_row(sub, e);
+        const float b = gr < p.m ? (float)bias[gr] : 0.f;
+#pragma unroll
+        for (int j = 0; j < TN; ++j)
+          stage[lr * WCP + j * 16 + lane] = (T)(acc[i][j][e] * p.alpha + b);
       }
+  } else {
+#pragma unroll
+    for (int j = 0; j < TN; ++j) {
+      const int lc = j * 16 + lane;
+      const int gc = col0 + (j * WGN + wx) * 16 + lane;
+      const float bv = bias && gc < p.n ? (float)bias[gc] : 0.f;
+#pragma unroll
+      for (int i = 0; i < TM; ++i)
+#pragma unroll
+        for (int e = 0; e < 8; ++e) {
+          const int lr = i * 16 + hipdnn_wmma_acc_row(sub, e);
+          stage[lr * WCP + lc] = (T)(acc[i][j][e] * p.alpha + bv);
+        }
+    }
   }
   HIPDNN_LDS_BARRIER();
   T *Y = static_cast<T *>(p.y) + batch * p.sy;
@@ -726,7 +757,7 @@ __global__ void __launch_bounds__(THREADS) gemm_gen_gemvs_kernel(Args p) {
     } else {
       const T *bias = p.bias ? static_cast<const T *>(p.c) + batch * p.sc : nullptr;
       s *= p.alpha;
-      if (bias) s += (float)bias[gc];
+      if (bias) s += (float)bias[p.bias == 2 ? 0 : gc];
       static_cast<T *>(p.y)[batch * p.sy + gc] = (T)s;
     }
   }
@@ -763,7 +794,7 @@ __global__ void __launch_bounds__(256) gemm_gen_reduce_kernel(Args p) {
     const int64_t idx = q + e;
     const int r = (int)(idx / p.n), c = (int)(idx % p.n);
     float x = v[e] * p.alpha;
-    if (bias) x += GemmElem<T>::tof(bias[c]);
+    if (bias) x += GemmElem<T>::tof(bias[p.bias == 2 ? r : c]);
     Y[(int64_t)r * p.ldy + c] = GemmElem<T>::fromf(x);
   }
 }
@@ -846,7 +877,7 @@ __global__ void __launch_bounds__(THREADS) gemm_gen_gemv_kernel(Args p) {
     float s = 0.f;
     for (int w = 0; w < NW; ++w) s += red[w * COLS + c];
     s *= p.alpha;
-    if (bias) s += (float)bias[gc];
+    if (bias) s += (float)bias[p.bias == 2 ? 0 : gc];
     Y[gc] = (T)s;
   }
 #else
@@ -1491,7 +1522,8 @@ gemm_gen_nnl_kernel(Args p) {
   const _Float16 *bias = p.bias ? static_cast<const _Float16 *>(p.c) + batch * p.sc : nullptr;
   _Float16 *Y = static_cast<_Float16 *>(p.y) + batch * p.sy;
   GemmNnLargeNaturalImpl<BM, BN, WM, WN, _Float16, BK, false, 2, true, true>(
-      A, B, bias, Y, p.m, p.n, p.k, p.alpha, 0.f, 1, p.n, p.group_m, p.n, p.k, 0);
+      A, B, bias, Y, p.m, p.n, p.k, p.alpha, 0.f, p.bias == 2 ? p.m : 1,
+      p.bias == 2 ? 1 : p.n, p.group_m, p.n, p.k, 0);
 }
 
 template <int BM, int BN, int WM, int WN, int BK>

@@ -7381,9 +7381,11 @@ GemmNnLargeNaturalImpl(const T *__restrict__ A, const T *__restrict__ B,
         int c=col0+(wcol*WT_N+j)*16+lane;
         if constexpr(GEN) {
           /* General-family use (gemm_general_impl.h): alpha and an optional
-           * row-broadcast bias C[c]; the exact NN2048 route keeps GEN=false. */
+           * bias vector, C[c] (row-broadcast, [1][N]) or C[r]
+           * (column-broadcast, [M][1]); the exact NN2048 route keeps
+           * GEN=false. */
           if(r<M && c<N)Y[static_cast<size_t>(r)*N+c]=GemmElem<T>::fromf(
-              acc[i][j][e]*alpha+(C?GemmElem<T>::tof(C[c]):0.f));
+              acc[i][j][e]*alpha+(C?GemmElem<T>::tof(C[cDim0==M&&cDim1==1?r:c]):0.f));
         } else {
           if(r<M && c<N)Y[static_cast<size_t>(r)*N+c]=GemmElem<T>::fromf(acc[i][j][e]);
         }

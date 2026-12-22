@@ -5352,6 +5352,12 @@ HIP_KERNEL_API int hip_gemm_strided_batched(
     int input_code, int output_code, int cDim0, int cDim1, int batches,
     int64_t strideA, int64_t strideB, int64_t strideC, int64_t strideY,
     int a_group, int b_group, void *workspace, size_t workspace_bytes);
+/* 1 when hip_gemm_strided_batched would run this uniform-dtype request
+ * (a_group = b_group = 1, 16-byte aligned operands) on an exact general-family
+ * LUT point; row_bias adds an [M][1] C with beta 1. Performs no GPU work. */
+HIP_KERNEL_API int hip_gemm_general_selected(int M, int N, int K, int transA,
+                                             int transB, int input_code,
+                                             int batches, int row_bias);
 /* ==================================================================
  * KV-Pareto KV-cache codecs (hip/kv_pareto/). Experimental: compiled by
  * default (HIP_EP_ENABLE_KV_PARETO=ON), inference opt-in through
