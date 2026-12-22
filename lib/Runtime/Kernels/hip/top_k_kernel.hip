@@ -1287,7 +1287,7 @@ namespace {
 __global__ void MergeAndPickToken(const float *keys, const int *ids, int length,
                                   int candidates, int k, Exclusions eos,
                                   float p, float temperature, double draw,
-                                  int32_t *result) {
+                                  int32_t *result, int32_t *reason) {
   __shared__ __half values[max_candidates];
   __shared__ int64_t indices[max_candidates];
   topk_block_select(
@@ -1301,15 +1301,20 @@ __global__ void MergeAndPickToken(const float *keys, const int *ids, int length,
         indices[j] = id;
       });
   // topk_block_select calls store only on thread zero.
-  if (threadIdx.x == 0)
+  if (threadIdx.x == 0) {
+    int local_reason = fallback_none;
     pick_sorted(values, indices, candidates, k, eos, p, temperature, draw,
-                result);
+                result, &local_reason);
+    *reason = *result < 0 ? (local_reason ? local_reason : fallback_invalid)
+                          : fallback_none;
+  }
 }
 } // namespace
 
 int launch_fused(const __half *logits, int64_t vocab, int candidates, int k,
                  Exclusions eos, float p, float temperature, double draw,
-                 Scratch *scratch) {
+                 Scratch *scratch, hipStream_t stream, int32_t *out,
+                 int32_t *reason) {
   TopKGeom geom{};
   geom.rank = 1;
   geom.num_rows = 1;
@@ -1322,10 +1327,10 @@ int launch_fused(const __half *logits, int64_t vocab, int candidates, int k,
   auto *keys = reinterpret_cast<float *>(scratch + 1);
   auto *ids = reinterpret_cast<int *>(keys + pairs);
   topk_chunk_pass_kernel<__half>
-      <<<chunks, kTopKSmallBlock>>>(logits, keys, ids, vocab, candidates, 1);
-  MergeAndPickToken<<<1, kTopKSmallBlock>>>(keys, ids, pairs, candidates, k,
-                                            eos, p, temperature, draw,
-                                            &scratch->result);
+      <<<chunks, kTopKSmallBlock, 0, stream>>>(logits, keys, ids, vocab,
+                                               candidates, 1);
+  MergeAndPickToken<<<1, kTopKSmallBlock, 0, stream>>>(
+      keys, ids, pairs, candidates, k, eos, p, temperature, draw, out, reason);
   return 0;
 }
 } // namespace token_selection

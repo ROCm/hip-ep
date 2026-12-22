@@ -1,5 +1,5 @@
 diff --git a/src/decoding/standard_decoding_strategy.cpp b/src/decoding/standard_decoding_strategy.cpp
-index 1ec4c5e8..30c90186 100644
+index 1ec4c5e8..b548eaa8 100644
 --- a/src/decoding/standard_decoding_strategy.cpp
 +++ b/src/decoding/standard_decoding_strategy.cpp
 @@ -5,6 +5,9 @@
@@ -12,7 +12,7 @@ index 1ec4c5e8..30c90186 100644
  #include "constrained_logits_processor.h"
  
  namespace Generators {
-@@ -15,6 +18,30 @@ void RunStandardDecodingStep(Generator& g) {
+@@ -15,6 +18,36 @@ void RunStandardDecodingStep(Generator& g) {
          "GenerateNextToken called with no prior state. Please call AppendTokens, SetLogits, or "
          "SetInputs before calling GenerateNextToken.");
  
@@ -20,12 +20,15 @@ index 1ec4c5e8..30c90186 100644
 +  const int length = g.search_->GetSequenceLength();
 +  const bool rope_replay = g.rope_context_threshold_ != 0 && g.rope_cache_length_ > 0 &&
 +                           (g.rope_cache_length_ >= g.rope_context_threshold_) != (length >= g.rope_context_threshold_);
-+  if (g.device_token_selection_ && !g.computed_logits_ && !g.guidance_logits_processor_ &&
-+      !rope_replay &&
-+      g.sampling_method_ != Generator::SamplingMethod::kTopP &&
++  const bool device_selection_candidate =
++      g.device_token_selection_ && !g.computed_logits_ && !g.guidance_logits_processor_ &&
++      !rope_replay && g.sampling_method_ != Generator::SamplingMethod::kTopP &&
 +      !g_log.enabled && g.last_action_ == Generator::Action::generated &&
 +      policy.batch_size == 1 && policy.num_beams == 1 && policy.repetition_penalty == 1.0f &&
-+      policy.no_repeat_ngram_size == 0) {
++      policy.no_repeat_ngram_size == 0;
++  if (g.device_token_selection_)
++    ++g.device_selection_steps_;
++  if (device_selection_candidate) {
 +    const int k = g.sampling_method_ == Generator::SamplingMethod::kGreedy ? 1 : policy.top_k;
 +    auto* logits = g.state_->GetCompactSamplingLogits();
 +    const bool supported_temperature = k == 1 || (policy.temperature > 0 && std::isfinite(policy.temperature));
@@ -39,15 +42,18 @@ index 1ec4c5e8..30c90186 100644
 +      g.search_->CommitToken(logits->SelectCompact(k,policy.top_p,policy.temperature,g.rng_,excluded));
 +      return;
 +    }
++    ++g.device_selection_skipped_;
++  } else if (g.device_token_selection_) {
++    ++g.device_selection_skipped_;
 +  }
    if (!g.computed_logits_) {
      auto next_tokens = g.search_->GetNextTokens();
      if (g.last_action_ == Generator::Action::rewound)
 diff --git a/src/ep/amdgpu/interface.cpp b/src/ep/amdgpu/interface.cpp
-index 25d3e782..50d08a03 100644
+index 25d3e782..6072b9a8 100644
 --- a/src/ep/amdgpu/interface.cpp
 +++ b/src/ep/amdgpu/interface.cpp
-@@ -18,8 +18,38 @@
+@@ -18,8 +18,39 @@
  #include "session_options.h"  // AMDGPUExecutionProvider::ReleaseOwnedUmbrellaEp (teardown ownership gate)
  
  #include <stdexcept>
@@ -75,7 +81,8 @@ index 25d3e782..50d08a03 100644
 +      auto supported = reinterpret_cast<int (*)()>(GetProcAddress(module, "hip_token_selection_supported_v1"));
 +      DeviceTokenSelection api{
 +          reinterpret_cast<decltype(DeviceTokenSelection::scratch)>(GetProcAddress(module, "hip_token_selection_scratch_v1")),
-+          reinterpret_cast<decltype(DeviceTokenSelection::pick)>(GetProcAddress(module, "hip_token_selection_pick_v1"))};
++          reinterpret_cast<decltype(DeviceTokenSelection::pick)>(GetProcAddress(module, "hip_token_selection_pick_v1")),
++          reinterpret_cast<decltype(DeviceTokenSelection::pick_v2)>(GetProcAddress(module, "hip_token_selection_pick_v2"))};
 +      if (supported && api.scratch && api.pick && supported()) return api;
 +    }
 +  }
@@ -87,18 +94,25 @@ index 25d3e782..50d08a03 100644
  
  const char* device_label = "amdgpu";
 diff --git a/src/generator/generators.cpp b/src/generator/generators.cpp
-index 5d0d553a..46f1b027 100644
+index 5d0d553a..262a4e98 100644
 --- a/src/generator/generators.cpp
 +++ b/src/generator/generators.cpp
-@@ -7,6 +7,7 @@
+@@ -1,4 +1,4 @@
+-﻿// Copyright (c) Microsoft Corporation. All rights reserved.
++// Copyright (c) Microsoft Corporation. All rights reserved.
+ // Licensed under the MIT License.
+ //
+ // Modifications Copyright(C) 2026 Advanced Micro Devices, Inc. All rights reserved.
+@@ -7,6 +7,8 @@
  #include "token_outputs.h"
  #include <algorithm>
  #include <cctype>
++#include <cstdio>
 +#include <cstdlib>
  #include <cstring>
  #include "config_utils.h"
  #include "models/preprocessing/genai_tokenizer.h"
-@@ -622,6 +623,8 @@ Generator::Generator(const Model& model, const GeneratorParams& params)
+@@ -622,6 +624,8 @@ Generator::Generator(const Model& model, const GeneratorParams& params)
      : model_{model.shared_from_this()},
        generation_telemetry_{model.telemetry_session_id_, ModelType::IsTransducer(model.config_->model.type)},
        rng_{CreateRandomGenerator(params.search.random_seed)} {
@@ -107,7 +121,21 @@ index 5d0d553a..46f1b027 100644
    if (params.speculative.ngram_chained_lookup && params.speculative.ngram_size == 0)
      throw std::runtime_error(
          "speculative.ngram_chained_lookup requires speculative.ngram_size to enable "
-@@ -1009,6 +1012,12 @@ DeviceSpan<float> Generator::RunWithRopeCache(DeviceSpan<int32_t> next_tokens) {
+@@ -742,7 +746,12 @@ void Generator::InitializeSamplingMethod(const GeneratorParams& params) {
+   }
+ }
+ 
+-Generator::~Generator() = default;
++Generator::~Generator() {
++  if (const auto* enabled = std::getenv("OGA_STRIX_SAMPLING_DIAGNOSTICS");
++      enabled && enabled[0] == '1')
++    std::fprintf(stderr, "STRIX_GPU_SAMPLING_STEPS steps=%zu skipped=%zu\n",
++                 device_selection_steps_, device_selection_skipped_);
++}
+ 
+ // With slide_inputs, input ids are padded to whole windows for the model, and the sequence keeps the padding.
+ size_t Generator::PaddedInputIdsSize(size_t input_ids_count) const {
+@@ -1009,6 +1018,12 @@ DeviceSpan<float> Generator::RunWithRopeCache(DeviceSpan<int32_t> next_tokens) {
  }
  
  void Generator::SetRuntimeOption(const char* key, const char* value) {
@@ -121,14 +149,22 @@ index 5d0d553a..46f1b027 100644
    // a single loaded model can serve generators in different languages.
    if (ModelType::IsRNNT(model_->config_->model.type) && key != nullptr && std::strcmp(key, "lang_id") == 0) {
 diff --git a/src/generator/generators.h b/src/generator/generators.h
-index 0d2aa197..4ec57ae2 100644
+index 0d2aa197..29fcc4c2 100644
 --- a/src/generator/generators.h
 +++ b/src/generator/generators.h
-@@ -208,6 +208,7 @@ struct Generator : LeakChecked<Generator> {
+@@ -1,4 +1,4 @@
+-﻿// Copyright (c) Microsoft Corporation. All rights reserved.
++// Copyright (c) Microsoft Corporation. All rights reserved.
+ // Licensed under the MIT License.
+ #pragma once
+ 
+@@ -208,6 +208,9 @@ struct Generator : LeakChecked<Generator> {
                                kTopKTopP };
    SamplingMethod sampling_method_{SamplingMethod::kGreedy};
    std::mt19937 rng_;
 +  bool device_token_selection_{true};
++  size_t device_selection_steps_{};
++  size_t device_selection_skipped_{};
    void InitializeSamplingMethod(const GeneratorParams& params);
    void InitializePhi3RopeThreshold(const GeneratorParams& params);
  
@@ -146,34 +182,47 @@ index 1da1f05b..7323cf1c 100644
    DeviceSpan<float> Run(int total_length, DeviceSpan<int32_t>& next_tokens, DeviceSpan<int32_t> next_indices,
                          bool all_tokens_valid);
 diff --git a/src/models/io/logits.cpp b/src/models/io/logits.cpp
-index 4ce61e03..45617ba3 100644
+index 4ce61e03..5161a6a2 100644
 --- a/src/models/io/logits.cpp
 +++ b/src/models/io/logits.cpp
-@@ -6,6 +6,9 @@
+@@ -6,6 +6,11 @@
  #include "models/model.h"
  #include "models/io/logits.h"
  #include "ep/openvino/interface.h"
 +#include "sampling_distribution.h"
++#include <chrono>
 +#include <cstdio>
 +#include <cstdlib>
++#include <cstring>
  
  namespace Generators {
  
-@@ -30,7 +33,75 @@ Logits::Logits(State& state)
+@@ -30,7 +35,167 @@ Logits::Logits(State& state)
    }
  }
  
 +Logits::~Logits() {
-+  if (compact_commits_ || compact_fallbacks_) {
++  if (compact_token_allocator_ && compact_token_slot_)
++    compact_token_allocator_->Free(compact_token_slot_);
++  if (compact_eligible_ || compact_commits_ || compact_fallbacks_ ||
++      compact_handoff_fallbacks_ || compact_unsupported_) {
 +    if (const auto* enabled = std::getenv("OGA_STRIX_SAMPLING_DIAGNOSTICS"); enabled && enabled[0] == '1')
-+      std::fprintf(stderr, "STRIX_GPU_SAMPLING committed=%zu full_row_fallbacks=%zu\n",
-+                   compact_commits_, compact_fallbacks_);
++      std::fprintf(stderr,
++                   "STRIX_GPU_SAMPLING committed=%zu full_row_fallbacks=%zu eligible=%zu topk_ties=%zu nucleus_ties=%zu nonfinite=%zu invalid=%zu handoff_fallbacks=%zu unsupported=%zu\n",
++                   compact_commits_, compact_fallbacks_, compact_eligible_,
++                   compact_topk_ties_, compact_nucleus_ties_, compact_nonfinite_,
++                   compact_invalid_, compact_handoff_fallbacks_, compact_unsupported_);
++    if (compact_selector_us_ > 0.0)
++      std::fprintf(stderr, "STRIX_GPU_SAMPLING_SELECTOR us=%.1f radix=%zu\n",
++                   compact_selector_us_, compact_radix_used_);
 +  }
 +}
 +
 +bool Logits::BeginCompact(int k, int masked_count) {
-+  if (shape_[0] != 1 || type_ != Ort::TypeToTensorType<Ort::Float16_t>)
++  if (shape_[0] != 1 || type_ != Ort::TypeToTensorType<Ort::Float16_t>) {
++    ++compact_unsupported_;
 +    return false;
++  }
 +  if (!selector_checked_) {
 +    const auto& decoder = model_.config_->model.decoder;
 +    // The provider consumes the row after a synchronous ORT run.
@@ -184,18 +233,49 @@ index 4ce61e03..45617ba3 100644
 +    if (!asynchronous) selector_ = model_.p_device_->GetTokenSelection(decoder.session_options);
 +    selector_checked_ = true;
 +  }
-+  if (!selector_) return false;
++  if (!selector_) {
++    ++compact_unsupported_;
++    return false;
++  }
 +  const size_t bytes = selector_->scratch(shape_[2], k, masked_count);
-+  if (!bytes) return false;
++  if (!bytes) {
++    ++compact_unsupported_;
++    return false;
++  }
 +  if (!compact_raw_) {
 +    compact_raw_ = std::make_unique<Tensor>(model_.p_device_, type_);
 +    compact_raw_->CreateTensor(std::array<int64_t, 3>{1, 1, shape_[2]});
++    compact_device_span_ = compact_raw_->GetDeviceSpan<uint16_t>();
 +  }
 +  if (bytes > compact_workspace_size_) {
 +    compact_workspace_ = std::make_unique<Tensor>(model_.p_device_, Ort::TypeToTensorType<uint8_t>);
 +    compact_workspace_->CreateTensor(std::array<int64_t,1>{static_cast<int64_t>(bytes)});
 +    compact_workspace_size_ = bytes;
 +  }
++  if (!compact_handoff_checked_ && selector_->pick_v2) {
++    compact_handoff_checked_ = true;
++    int mode = 2;
++    if (const auto* handoff = std::getenv("OGA_STRIX_SELECTION_HANDOFF")) {
++      if (std::strcmp(handoff, "legacy") == 0)
++        mode = 0;
++      else if (std::strcmp(handoff, "stream") == 0)
++        mode = 1;
++    }
++    if (mode != 0) {
++      auto* allocator = model_.p_device_->GetHostAccessibleAllocator();
++      if (allocator) {
++        if (!compact_token_slot_)
++          compact_token_slot_ = static_cast<int32_t*>(allocator->Alloc(2 * sizeof(int32_t)));
++        if (compact_token_slot_) {
++          compact_token_allocator_ = allocator;
++          compact_handoff_mode_ = mode;
++        }
++      }
++    }
++    if (const auto* topk = std::getenv("OGA_STRIX_SELECTION_TOPK"))
++      compact_radix_ = std::strcmp(topk, "legacy") != 0;
++  }
++  ++compact_eligible_;
 +  state_.device_logits_bound_ = true;
 +  return true;
 +}
@@ -205,29 +285,79 @@ index 4ce61e03..45617ba3 100644
 +}
 +
 +int32_t Logits::SelectCompact(int k, float top_p, float temperature, std::mt19937& rng, std::span<const int32_t> excluded) {
-+  int32_t token;
-+  auto trial_rng = rng;
-+  double draw = k == 1 ? 0.0 : std::generate_canonical<double,53>(trial_rng);
-+  if (selector_->pick(compact_raw_->GetOrtTensor()->GetTensorMutableRawData(), shape_[2], k,
-+                     top_p, temperature, draw, excluded.data(), static_cast<int>(excluded.size()), compact_workspace_->GetOrtTensor()->GetTensorMutableRawData(),
-+                     compact_workspace_size_, &token) != 0)
-+    throw std::runtime_error("AMDGPU compact token selection failed");
-+  if (token < 0) {
-+    ++compact_fallbacks_;
-+    // Preserve the CPU sampler's tied cutoff membership.
-+    auto values = compact_raw_->GetDeviceSpan<uint16_t>();
-+    auto cpu = values.CopyDeviceToCpu();
-+    std::vector<float> scores(cpu.size());
-+    ConvertFloat16ToFloat32(cpu.data(),scores.data(),scores.size());
-+    ApplyMinLengthToLogits(scores, 0, 1, excluded);
-+    if (k == 1) return static_cast<int32_t>(std::max_element(scores.begin(), scores.end()) - scores.begin());
-+    SampledCategorical dist;
-+    ComputeSampledCategorical(scores,k,top_p,temperature,dist);
-+    return SampleCategoricalToken(dist.indices,dist.probs,rng);
++  int32_t token = -1;
++  std::mt19937 trial_rng;
++  double draw = 0.0;
++  if (k > 1) {
++    trial_rng = rng;
++    draw = std::generate_canonical<double, 53>(trial_rng);
 +  }
-+  ++compact_commits_;
-+  rng = trial_rng;
-+  return token;
++  bool handoff_failed = false;
++  if (compact_handoff_mode_ != 0 && selector_->pick_v2) {
++    const int mapped = compact_handoff_mode_ == 2 ? 1 : 0;
++    const auto selector_start = std::chrono::steady_clock::now();
++    const int pick_rc = selector_->pick_v2(
++            compact_raw_->GetOrtTensor()->GetTensorMutableRawData(), shape_[2], k,
++            top_p, temperature, draw, excluded.data(), static_cast<int>(excluded.size()),
++            compact_workspace_->GetOrtTensor()->GetTensorMutableRawData(),
++            compact_workspace_size_, compact_token_slot_, compact_token_slot_ + 1,
++            mapped, compact_radix_);
++    compact_selector_us_ += std::chrono::duration<double, std::micro>(
++        std::chrono::steady_clock::now() - selector_start).count();
++    if (compact_radix_)
++      ++compact_radix_used_;
++    if (pick_rc == 0) {
++      token = compact_token_slot_[0];
++      const int32_t reason = compact_token_slot_[1];
++      if (token < 0) {
++        ++compact_fallbacks_;
++        switch (reason) {
++          case 2: ++compact_topk_ties_; break;
++          case 3: ++compact_nucleus_ties_; break;
++          case 4: ++compact_nonfinite_; break;
++          default: ++compact_invalid_; break;
++        }
++      } else {
++        ++compact_commits_;
++        if (k > 1)
++          rng = trial_rng;
++        return token;
++      }
++    } else {
++      ++compact_handoff_fallbacks_;
++      handoff_failed = true;
++    }
++  }
++  if (handoff_failed || compact_handoff_mode_ == 0) {
++    // The v2 handoff failed before producing a token, or the caller selected
++    // the compatibility path. Use the original synchronous implementation.
++    if (selector_->pick(
++            compact_raw_->GetOrtTensor()->GetTensorMutableRawData(), shape_[2], k,
++            top_p, temperature, draw, excluded.data(), static_cast<int>(excluded.size()),
++            compact_workspace_->GetOrtTensor()->GetTensorMutableRawData(),
++            compact_workspace_size_, &token) != 0)
++      throw std::runtime_error("AMDGPU compact token selection failed");
++    if (token < 0) {
++      ++compact_fallbacks_;
++      ++compact_invalid_;
++    } else {
++      ++compact_commits_;
++      if (k > 1)
++        rng = trial_rng;
++      return token;
++    }
++  }
++  // Preserve the CPU sampler's tied cutoff membership and non-finite rows.
++  if (compact_device_span_.empty())
++    compact_device_span_ = compact_raw_->GetDeviceSpan<uint16_t>();
++  auto cpu = compact_device_span_.CopyDeviceToCpu();
++  compact_scores_.resize(cpu.size());
++  ConvertFloat16ToFloat32(cpu.data(), compact_scores_.data(), compact_scores_.size());
++  ApplyMinLengthToLogits(compact_scores_, 0, 1, excluded);
++  if (k == 1)
++    return static_cast<int32_t>(std::max_element(compact_scores_.begin(), compact_scores_.end()) - compact_scores_.begin());
++  ComputeSampledCategorical(compact_scores_, k, top_p, temperature, compact_dist_);
++  return SampleCategoricalToken(compact_dist_.indices, compact_dist_.probs, rng);
 +}
 +
  DeviceSpan<float> Logits::Get(bool all_tokens_valid) {
@@ -235,7 +365,7 @@ index 4ce61e03..45617ba3 100644
    size_t element_count = shape_[0] * shape_[1] * shape_[2];
  
    // The model's output logits are {batch_size*num_beams, input_seq_len, vocab_size}
-@@ -82,6 +153,12 @@ DeviceSpan<float> Logits::Get(bool all_tokens_valid) {
+@@ -82,6 +247,12 @@ DeviceSpan<float> Logits::Get(bool all_tokens_valid) {
  }
  
  void Logits::Update(const DeviceSpan<int32_t>& next_tokens, size_t new_kv_length) {
@@ -249,10 +379,16 @@ index 4ce61e03..45617ba3 100644
      new_kv_length = 1;
    }
 diff --git a/src/models/io/logits.h b/src/models/io/logits.h
-index e9df4007..07abf3a1 100644
+index e9df4007..500545c7 100644
 --- a/src/models/io/logits.h
 +++ b/src/models/io/logits.h
-@@ -6,6 +6,18 @@ namespace Generators {
+@@ -1,11 +1,41 @@
+ // Copyright (c) Microsoft Corporation. All rights reserved.
+ // Licensed under the MIT License.
+ #pragma once
++#include "sampling_distribution.h"
+ 
+ namespace Generators {
  
  struct Logits {
    Logits(State& state);
@@ -266,8 +402,25 @@ index e9df4007..07abf3a1 100644
 +  std::unique_ptr<Tensor> compact_raw_;
 +  std::unique_ptr<Tensor> compact_workspace_;
 +  size_t compact_workspace_size_{};
++  int compact_handoff_mode_{};
++  bool compact_handoff_checked_{};
++  int compact_radix_{1};
++  Ort::Allocator* compact_token_allocator_{};
++  int32_t* compact_token_slot_{};
++  DeviceSpan<uint16_t> compact_device_span_;
++  std::vector<float> compact_scores_;
++  SampledCategorical compact_dist_;
++  size_t compact_eligible_{};
 +  size_t compact_commits_{};
 +  size_t compact_fallbacks_{};
++  size_t compact_topk_ties_{};
++  size_t compact_nucleus_ties_{};
++  size_t compact_nonfinite_{};
++  size_t compact_invalid_{};
++  size_t compact_handoff_fallbacks_{};
++  size_t compact_unsupported_{};
++  double compact_selector_us_{};
++  size_t compact_radix_used_{};
  
    // Register input_ids as ORT session input.
    void Add();
@@ -314,7 +467,7 @@ index 6faadc2e..49f32693 100644
                            const GeneratorParams& params);
    MultiModalPipelineState(const MultiModalPipelineState&) = delete;
 diff --git a/src/smartptrs.h b/src/smartptrs.h
-index 227c2193..9aa2c430 100644
+index 227c2193..7cc224bd 100644
 --- a/src/smartptrs.h
 +++ b/src/smartptrs.h
 @@ -8,6 +8,7 @@
@@ -325,7 +478,7 @@ index 227c2193..9aa2c430 100644
  #include <string>
  #include <thread>
  #include <type_traits>  // for std::remove_const_t
-@@ -30,6 +31,15 @@ struct KeyValueCache;
+@@ -30,6 +31,17 @@ struct KeyValueCache;
  struct PositionInputs;
  struct DeviceInterface;
  
@@ -335,13 +488,15 @@ index 227c2193..9aa2c430 100644
 +  size_t (*scratch)(int64_t vocab, int k, int masked_count);
 +  int (*pick)(const void*, int64_t, int, float, float, double, const int32_t*, int,
 +              void*, size_t, int32_t*);
++  int (*pick_v2)(const void*, int64_t, int, float, float, double, const int32_t*, int,
++                 void*, size_t, int32_t*, int32_t*, int mapped, int radix);
 +};
 +
 +
  // A DeviceBuffer is an abstract interface to a block of device memory (can be cuda/dml/cpu memory)
  // Note: For a CPU DeviceBuffer, there's only one block of memory on CPU, the copy methods are no-ops
  // Do not use DeviceBuffer directly, use a DeviceSpan (the Allocate/WrapMemory methods return DeviceSpans)
-@@ -255,6 +265,8 @@ struct DeviceInterface {
+@@ -255,6 +267,8 @@ struct DeviceInterface {
    virtual ~DeviceInterface() {}
  
    virtual DeviceType GetType() const = 0;

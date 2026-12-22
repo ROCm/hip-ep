@@ -2073,6 +2073,10 @@ HIP_KERNEL_API size_t hip_token_selection_scratch_v1(int64_t vocab, int k, int e
 HIP_KERNEL_API int hip_token_selection_pick_v1(
     const void* logits, int64_t vocab, int k, float p, float temperature, double uniform,
     const int32_t* masked, int nmask, void* storage, size_t capacity, int32_t* host_id);
+HIP_KERNEL_API int hip_token_selection_pick_v2(
+    const void* logits, int64_t vocab, int k, float p, float temperature, double uniform,
+    const int32_t* masked, int nmask, void* storage, size_t capacity, int32_t* host_id,
+    int32_t* reason, int mapped, int radix);
 
 // Fill `output` with Normal(mean, scale) samples. `shape` has `rank` dims
 // (rank 0 is one element). `seed` selects the counter-hash generator.
