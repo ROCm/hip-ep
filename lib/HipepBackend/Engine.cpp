@@ -1120,11 +1120,9 @@ public:
 
   void start() {
     std::lock_guard<std::mutex> lock(mutex_);
-    if (thread_.joinable() || done_)
+    if (started_ || done_)
       return;
-    // Its libraries here: their loading runs constructors that call HIP,
-    // which must not race this thread's HIP calls under the loader's lock.
-    if (!LlvmIrJit::loadSharedRuntimeLibraries()) {
+    if (!librariesLoaded_) {
       std::fprintf(stderr, "hipep_backend: the runtime's libraries could not "
                            "be loaded\n");
       done_ = true;
@@ -1132,6 +1130,7 @@ public:
     }
     std::fprintf(
         stderr, "hipep_backend: compiling the runtime in the background ...\n");
+    started_ = true;
     thread_ = std::thread([this] {
       const auto start = std::chrono::steady_clock::now();
       const bool ready = LlvmIrJit::prepareSharedRuntime();
@@ -1151,7 +1150,7 @@ public:
 
   void wait() {
     std::unique_lock<std::mutex> lock(mutex_);
-    if (!thread_.joinable() || done_)
+    if (!started_ || done_)
       return;
     const auto start = std::chrono::steady_clock::now();
     finished_.wait(lock, [this] { return done_; });
@@ -1163,23 +1162,58 @@ public:
             .count());
   }
 
+  /// Waits for the compile, if under way.
+  void join() {
+    std::thread thread;
+    {
+      std::lock_guard<std::mutex> lock(mutex_);
+      thread = std::move(thread_);
+    }
+    if (thread.joinable())
+      thread.join();
+  }
+
   ~RuntimePreparation() {
     // Before LLVM's own statics go: a process that exits while it compiles
     // waits for it.
-    if (thread_.joinable())
-      thread_.join();
+    join();
   }
 
 private:
+  // Its libraries as it is made, on the thread that asks: their loading runs
+  // constructors that call HIP, which must not race the compile's HIP calls
+  // under the loader's lock. And what is made later is destroyed first at
+  // exit: the wait for the compile comes before LLVM closes the libraries
+  // (its handles are a static their loading makes), which the compile looks
+  // its symbols up in.
+  RuntimePreparation()
+      : librariesLoaded_(LlvmIrJit::loadSharedRuntimeLibraries()) {}
+
+  const bool librariesLoaded_;
   std::mutex mutex_;
   std::condition_variable finished_;
   std::thread thread_;
+  bool started_ = false;
   bool done_ = false;
+};
+
+/// Waits for the runtime's compile as its thread ends.
+struct RuntimeWaitAtExit {
+  ~RuntimeWaitAtExit() { RuntimePreparation::get().join(); }
 };
 
 } // namespace
 
-void prepareRuntime() { RuntimePreparation::get().start(); }
+void prepareRuntime() {
+  RuntimePreparation::get().start();
+  // A process that exits while the runtime compiles: exit() runs its
+  // thread's thread-locals' destructors before any static's, and this one
+  // waits for the compile - which also uses statics LLVM makes as it goes
+  // (SelectionDAG's value types), made after RuntimePreparation and so
+  // destroyed before it.
+  static thread_local RuntimeWaitAtExit wait;
+  (void)wait;
+}
 
 void waitForRuntime() { RuntimePreparation::get().wait(); }
 
