@@ -270,15 +270,21 @@ class IsFiniteLowering : public OpConversionPattern<Torch::AtenIsfiniteOp> {
   }
 };
 
-class SignLowering : public OpConversionPattern<Torch::AtenSignOp> {
-  using OpConversionPattern::OpConversionPattern;
+// aten.sgn is aten.sign for the real dtypes hip-ep has; complex tensors are
+// not representable.
+template <typename TorchOp>
+class SignLowering : public OpConversionPattern<TorchOp> {
+  using Base = OpConversionPattern<TorchOp>;
+  using Base::Base;
+  using typename Base::OpAdaptor;
   LogicalResult
-  matchAndRewrite(Torch::AtenSignOp op, OpAdaptor adaptor,
+  matchAndRewrite(TorchOp op, OpAdaptor adaptor,
                   ConversionPatternRewriter &rewriter) const override {
     FailureOr<Value> ctxOrFailure = hip::getContextArg(op, rewriter);
     auto input = dyn_cast<RankedTensorType>(adaptor.getSelf().getType());
     auto output =
-        getTypeConverter()->convertType<RankedTensorType>(op.getResult());
+        this->getTypeConverter()->template convertType<RankedTensorType>(
+            op.getResult());
     if (failed(ctxOrFailure) || !input || input != output ||
         input.getRank() > 4)
       return rewriter.notifyMatchFailure(
@@ -317,6 +323,44 @@ class SignLowering : public OpConversionPattern<Torch::AtenSignOp> {
                    ->getResult(0);
     }
     rewriter.replaceOp(op, result);
+    return success();
+  }
+};
+
+// tril and triu keep one triangle of the last two dimensions and zero the rest,
+// which is hip.trilu (ONNX Trilu) with k the constant diagonal offset.
+template <typename TorchOp, bool Upper>
+class TriluLowering : public OpConversionPattern<TorchOp> {
+  using Base = OpConversionPattern<TorchOp>;
+  using Base::Base;
+  using typename Base::OpAdaptor;
+  LogicalResult
+  matchAndRewrite(TorchOp op, OpAdaptor adaptor,
+                  ConversionPatternRewriter &rewriter) const override {
+    FailureOr<Value> ctxOrFailure = hip::getContextArg(op, rewriter);
+    auto input = dyn_cast<RankedTensorType>(adaptor.getSelf().getType());
+    auto output =
+        this->getTypeConverter()->template convertType<RankedTensorType>(
+            op.getResult());
+    if (failed(ctxOrFailure) || !input || input != output ||
+        input.getRank() < 2)
+      return rewriter.notifyMatchFailure(
+          op, "requires matching tensors of rank at least two");
+    Type element = input.getElementType();
+    if (!element.isF16() && !element.isBF16() && !element.isF32())
+      return rewriter.notifyMatchFailure(op, "requires FP16, BF16 or FP32");
+    int64_t diagonal;
+    if (!matchPattern(op.getDiagonal(), Torch::m_TorchConstantInt(&diagonal)))
+      return rewriter.notifyMatchFailure(op, "requires a constant diagonal");
+    Location loc = op.getLoc();
+    // SI64Attr is signed; a signless attribute fails the op's constraint.
+    auto si64 = rewriter.getIntegerType(64, /*isSigned=*/true);
+    auto result = hip::TriluOp::create(
+        rewriter, loc, output, *ctxOrFailure, adaptor.getSelf(),
+        emptyOf(rewriter, loc, adaptor.getSelf(), element),
+        rewriter.getIntegerAttr(si64, diagonal),
+        rewriter.getIntegerAttr(si64, Upper ? 1 : 0));
+    rewriter.replaceOp(op, result->getResult(0));
     return success();
   }
 };
@@ -499,7 +543,9 @@ namespace mlir::hip::pytorch {
 void populateElementwisePatterns(RewritePatternSet &patterns,
                                  const TypeConverter &converter) {
   patterns.add<
-      IsFiniteLowering, SignLowering,
+      IsFiniteLowering, SignLowering<Torch::AtenSignOp>,
+      SignLowering<Torch::AtenSgnOp>, TriluLowering<Torch::AtenTriuOp, true>,
+      TriluLowering<Torch::AtenTrilOp, false>,
       IntegerExtremumLowering<Torch::AtenMaximumOp, true>,
       IntegerExtremumLowering<Torch::AtenMinimumOp, false>,
       BooleanNotLowering<Torch::AtenBitwiseNotOp>,

@@ -54,6 +54,28 @@ getReductionAxes(Torch::AtenSumDimIntListOp op) {
 FailureOr<SmallVector<int64_t>> getReductionAxes(Torch::AtenMeanDimOp op) {
   return getListReductionAxes(op);
 }
+// aten.sum, aten.mean and aten.prod without a dim reduce every axis and drop
+// them.
+template <typename TorchOp>
+FailureOr<SmallVector<int64_t>> getAllReductionAxes(TorchOp op) {
+  auto input = dyn_cast<Torch::ValueTensorType>(op.getSelf().getType());
+  if (!input || !input.hasSizes() || input.getSizes().empty())
+    return failure();
+  SmallVector<int64_t> axes;
+  for (int64_t axis = 0; axis < static_cast<int64_t>(input.getSizes().size());
+       ++axis)
+    axes.push_back(axis);
+  return axes;
+}
+FailureOr<SmallVector<int64_t>> getReductionAxes(Torch::AtenSumOp op) {
+  return getAllReductionAxes(op);
+}
+FailureOr<SmallVector<int64_t>> getReductionAxes(Torch::AtenMeanOp op) {
+  return getAllReductionAxes(op);
+}
+FailureOr<SmallVector<int64_t>> getReductionAxes(Torch::AtenProdOp op) {
+  return getAllReductionAxes(op);
+}
 FailureOr<SmallVector<int64_t>> getReductionAxes(Torch::AtenProdDimIntOp op) {
   int64_t axis;
   if (!matchPattern(op.getDim(), Torch::m_TorchConstantInt(&axis)))
@@ -122,9 +144,16 @@ class StaticReductionLowering : public OpConversionPattern<TorchOp> {
       return rewriter.notifyMatchFailure(op, "unsupported reduction dtype");
 
     auto constantAxes = getReductionAxes(op);
-    bool keepDims;
-    if (failed(constantAxes) ||
-        !matchPattern(op.getKeepdim(), Torch::m_TorchConstantBool(&keepDims)))
+    // The reductions over every axis have no keepdim operand: they drop them.
+    constexpr bool reducesAll = std::is_same_v<TorchOp, Torch::AtenSumOp> ||
+                                std::is_same_v<TorchOp, Torch::AtenMeanOp> ||
+                                std::is_same_v<TorchOp, Torch::AtenProdOp>;
+    bool keepDims = false;
+    bool constantKeepDims = true;
+    if constexpr (!reducesAll)
+      constantKeepDims =
+          matchPattern(op.getKeepdim(), Torch::m_TorchConstantBool(&keepDims));
+    if (failed(constantAxes) || !constantKeepDims)
       return rewriter.notifyMatchFailure(op,
                                          "requires constant axes and keepdim");
     SmallVector<int64_t> &axes = *constantAxes;
@@ -1028,6 +1057,9 @@ void populateReductionPatterns(RewritePatternSet &patterns,
       StaticReductionLowering<Torch::AtenMeanDimOp, hip::ReduceMeanOp>,
       StaticReductionLowering<Torch::AtenSumDimIntListOp, hip::ReduceSumOp>,
       StaticReductionLowering<Torch::AtenProdDimIntOp, hip::ReduceProdOp>,
+      StaticReductionLowering<Torch::AtenSumOp, hip::ReduceSumOp>,
+      StaticReductionLowering<Torch::AtenMeanOp, hip::ReduceMeanOp>,
+      StaticReductionLowering<Torch::AtenProdOp, hip::ReduceProdOp>,
       MaxAllLowering<Torch::AtenMaxOp, hip::ReduceMaxOp>,
       MaxAllLowering<Torch::AtenMinOp, hip::ReduceMinOp>,
       MaxDimLowering<Torch::AtenMaxDimOp, false>,
