@@ -927,7 +927,9 @@ __device__ void winograd_conv_f23_wmma(F f, Output output, Input x, Weights u,
   // channel of its half-wave in a block; the OOB offset for a row outside H
   // or an inactive lane. It is never negative for a row that is loaded (the
   // guard covers column -1; row -1 is outside H), as the descriptor's range
-  // check needs.
+  // check needs. A load of a channel past C adds that channel's plane, which
+  // can lie past the end of the buffer, to the OOB offset; the range check
+  // covers the sum of both offsets, without wrap-around, so it returns 0.
   array<int32_t, 4> x_row_off{};
   if constexpr (IN_VIEW == 0 and not IN_NHWC)
     repeat_c<4>([&](auto i) {
@@ -1219,7 +1221,7 @@ __device__ void winograd_conv_f23_wmma(F f, Output output, Input x, Weights u,
             // adjacent in memory, the planes are far apart. Without the
             // empty statement the compiler groups the loads by lane offset,
             // that is by row across the channels, which is slower on large
-            // planes.
+            // planes (timed on gfx1151).
             asm volatile("");
           });
         });

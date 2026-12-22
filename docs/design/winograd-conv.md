@@ -15,8 +15,10 @@ gfx12 WMMA format, takes the `layout-only` set: the gfx120x rules measured
 slower there than the channels-last layout alone, so Winograd is opt-in
 (`HIPDNN_EP_WINOGRAD=1`, with the values of the set `none`) until a gfx117x
 fit exists. The other gfx12 parts (gfx125x) run it only with
-`HIPDNN_EP_WINOGRAD=1`, and that path is untested. No CI slice ships gfx12: the gfx120x set was fitted on gfx1201 and
-validated by hand on gfx1200 and gfx1201. `HIPDNN_EP_WINOGRAD=0` turns it off.
+`HIPDNN_EP_WINOGRAD=1`, and that path is untested. The gfx120x set was fitted
+on gfx1201 and validated by hand on gfx1200 and gfx1201. CI runs the kernel
+unit test on gfx1151 only; on gfx1170, gfx1200 and gfx1201 it is run by hand.
+`HIPDNN_EP_WINOGRAD=0` turns it off.
 
 ## Pipeline
 
