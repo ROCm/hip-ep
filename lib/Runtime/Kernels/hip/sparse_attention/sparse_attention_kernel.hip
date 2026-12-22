@@ -362,12 +362,42 @@ bool wmmaDevice() {
 }
 
 template <typename K, typename M>
+__global__ void indexerGeneralKernel(const float *queries, const K *keysData,
+                                     const float *weights, const M *mask,
+                                     float *output, int64_t tokens,
+                                     int64_t heads, int64_t width,
+                                     int64_t keys, int64_t maskRows) {
+  for (int64_t token = blockIdx.y; token < tokens; token += gridDim.y) {
+    for (int64_t key = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+         key < keys; key += static_cast<int64_t>(gridDim.x) * blockDim.x) {
+      float score = 0;
+      for (int64_t head = 0; head < heads; ++head) {
+        const int64_t row = token * heads + head;
+        float dot = 0;
+        for (int64_t col = 0; col < width; ++col)
+          dot += queries[row * width + col] * toFloat(keysData[key * width + col]);
+        score += weights[row] * fmaxf(dot, 0.f);
+      }
+      output[token * keys + key] = score + toFloat(mask[(maskRows == 1 ? 0 : token) * keys + key]);
+    }
+  }
+}
+
+template <typename K, typename M>
 void launchIndexer(hipStream_t stream, const float *q, const void *k,
                    const float *weights, const void *mask, float *output,
-                   int64_t tokens, int heads, int width, int64_t keys,
-                   int maskRows) {
+                   int64_t tokens, int64_t heads, int64_t width, int64_t keys,
+                   int64_t maskRows) {
   const auto *kk = static_cast<const K *>(k);
   const auto *mm = static_cast<const M *>(mask);
+  if (width > kMaxWidth || heads > 12288 / (width + 1) || tokens > 65535) {
+    const dim3 grid(keys > 128 * 65535 ? 65535 : (keys + 127) / 128,
+                    tokens > 65535 ? 65535 : tokens);
+    hipLaunchKernelGGL((indexerGeneralKernel<K, M>), grid, dim3(128), 0,
+                       stream, q, kk, weights, mm, output, tokens, heads,
+                       width, keys, maskRows);
+    return;
+  }
   if constexpr (std::is_same_v<K, __half>) {
     const auto wmma = [&](auto kernel, int tileTokens) {
       const dim3 grid(
@@ -418,8 +448,7 @@ extern "C" int hip_lightning_indexer(void *stream, const float *q,
                                      int64_t mask_rows, int k_bytes,
                                      int mask_bytes) {
   if (!q || !k || !weights || !mask || !output || tokens < 0 || keys < 0 ||
-      heads <= 0 || width <= 0 || width > kMaxWidth ||
-      heads * (width + 1) * 4 > 48 * 1024 || tokens > 65535 ||
+      heads <= 0 || width <= 0 ||
       (k_bytes != 2 && k_bytes != 4) ||
       (mask_bytes != 2 && mask_bytes != 4) ||
       (mask_rows != 1 && mask_rows != tokens)) {
@@ -430,9 +459,7 @@ extern "C" int hip_lightning_indexer(void *stream, const float *q,
   if (tokens == 0 || keys == 0)
     return 0;
   hipStream_t s = static_cast<hipStream_t>(stream);
-  const int h = static_cast<int>(heads);
-  const int d = static_cast<int>(width);
-  const int r = static_cast<int>(mask_rows);
+  const int64_t h = heads, d = width, r = mask_rows;
   (void)hipGetLastError();
   if (k_bytes == 2 && mask_bytes == 2)
     launchIndexer<__half, __half>(s, q, k, weights, mask, output, tokens, h, d,

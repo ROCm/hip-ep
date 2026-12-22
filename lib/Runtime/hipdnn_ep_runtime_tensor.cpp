@@ -725,7 +725,8 @@ void hipdnn_ep_graph_host_free(void *ptr) {
 void hipdnn_ep_graph_host_cleanup(RuntimeState *state, void **head) {
   if (!*head)
     return;
-  (void)hipdnn_ep_stream_sync(state);
+  if (state && hipStreamSynchronize(state->stream) != hipSuccess)
+    return;
   while (auto *node = static_cast<GraphHostAllocation *>(*head)) {
     *head = node->next;
     std::free(node);

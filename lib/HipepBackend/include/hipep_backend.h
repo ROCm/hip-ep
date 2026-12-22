@@ -163,11 +163,14 @@ hipep_backend_compile(hipep_backend_ctx *ctx,
    numbered as described. The code reads its inputs and writes its outputs and
    the caches it updates where they are. With a `stream` (a hipStream_t) the
    run is ordered after the stream's work, and the stream's later work after
-   the run, by events: the call returns without waiting, and an error a
-   kernel reports surfaces at a later run. With NULL it returns when the run
-   is done, its outputs and caches written. 0, or nonzero (last_error). */
+   the run, by events. The call may wait for an earlier run sharing the code;
+   check asynchronous kernel errors with hipep_backend_synchronize. With NULL it
+   returns when the run is done, its outputs and caches written. 0, or nonzero
+   (last_error). */
 HIPEP_BACKEND_API int hipep_backend_run(hipep_backend_code *code,
                                         void *const *tensor_data, void *stream);
+
+HIPEP_BACKEND_API int hipep_backend_synchronize(hipep_backend_code *code);
 
 /* Waits for a compile under way, and frees the context and its code. */
 HIPEP_BACKEND_API void hipep_backend_close(hipep_backend_ctx *ctx);

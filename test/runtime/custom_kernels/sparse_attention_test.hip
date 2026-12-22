@@ -264,6 +264,12 @@ int main() {
     return 1;
   std::printf("%s:\n", kTestName);
   bool passed = true;
+  passed &= runIndexer(stream, 2, 4, 256, 17, false, false, false,
+                       "indexer: wide rows");
+  passed &= runIndexer(stream, 2, 96, 128, 17, true, true, true,
+                       "indexer: large head count");
+  passed &= runIndexer(stream, 65536, 1, 4, 1, false, false, true,
+                       "indexer: more tokens than grid rows");
   passed &= runIndexer(stream, 2, 8, 64, 300, true, false, false,
                        "indexer: decode, f32 key and mask");
   passed &= runIndexer(stream, 37, 4, 128, 200, false, false, true,

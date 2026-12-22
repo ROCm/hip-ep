@@ -1746,6 +1746,30 @@ struct SetRowsToHip final : OpRewritePattern<ggml::SetRowsOp> {
       placedSizes.push_back(batch);
     if (placedType.isDynamicDim(1))
       placedSizes.push_back(rows);
+    const auto emptyList = [&](Type element) {
+      SmallVector<Value> sizes;
+      if (listsType.isDynamicDim(0))
+        sizes.push_back(lists);
+      if (listsType.isDynamicDim(1))
+        sizes.push_back(rows);
+      return tensor::EmptyOp::create(rewriter, loc, listsType.getShape(),
+                                     element, sizes);
+    };
+    Value negative = hip::LessOp::create(rewriter, loc, context, indices,
+                                         scalar(rewriter.getIndexAttr(0)),
+                                         emptyList(rewriter.getI1Type()))
+                         ->getResult(0);
+    Value belowCapacity =
+        hip::LessOp::create(rewriter, loc, context, indices, scalar(capacity),
+                            emptyList(rewriter.getI1Type()))
+            ->getResult(0);
+    Value invalid = scalar(tableRows);
+    indices = hip::WhereOp::create(rewriter, loc, context, negative, invalid,
+                                   indices, emptyList(i64))
+                  ->getResult(0);
+    indices = hip::WhereOp::create(rewriter, loc, context, belowCapacity,
+                                   indices, invalid, emptyList(i64))
+                  ->getResult(0);
     Value placed = hip::AddOp::create(rewriter, loc, context, firsts, indices,
                                       tensor::EmptyOp::create(
                                           rewriter, loc, placedType.getShape(),

@@ -37,6 +37,8 @@ inline constexpr const char *kRuntimeFlushOpProfile =
 // (libhipep_backend's asynchronous runs).
 inline constexpr const char *kStateDeferCompletion =
     "hipdnn_ep_state_defer_completion";
+inline constexpr const char *kStateFinishCompletion =
+    "hipdnn_ep_state_finish_completion";
 inline constexpr const char *kStateGetStream = "hipdnn_ep_state_get_stream";
 
 // Per-op-state-slots C-ABI symbol names (see

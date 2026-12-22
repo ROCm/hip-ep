@@ -63,6 +63,7 @@ struct hipep_backend_code {
   std::string signature;
   /// The description's tensors of no elements made one row (Graph::padded).
   std::vector<int32_t> padded;
+  mutable int asyncError = 0;
 };
 
 namespace hipep_backend {
@@ -95,6 +96,7 @@ public:
   /// for on the host; without, returning when the run is done.
   bool run(const hipep_backend_code &code, void *const *data, void *stream,
            std::string &error);
+  bool synchronize(const hipep_backend_code &code, std::string &error);
 
 private:
   /// The inputs and output targets of a run of `code` over `data`, into its

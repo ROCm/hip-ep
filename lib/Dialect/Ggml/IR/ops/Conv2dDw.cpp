@@ -15,6 +15,10 @@ using namespace mlir;
 using namespace mlir::ggml;
 using namespace mlir::ggml::shared;
 
+void Conv2dDwOp::constrainOperands(ShapeConstraints &constraints) {
+  equateCaptured(getKernel(), 0, 3, getInput(), 1, 2, constraints);
+}
+
 /// [W, H, C, N] by [KW, KH, 1, C] is [OW, OH, C, N].
 LogicalResult Conv2dDwOp::deriveResultShape(ShapeDerivation &derivation) {
   if (!derivation.hasOperand(0) || !derivation.hasOperand(1))

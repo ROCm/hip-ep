@@ -285,7 +285,9 @@ buildSafeReshapeShape(Operation *op, Value input, RankedTensorType inputType,
     resultDynamicExtent = arith::DivUIOp::create(
         rewriter, op->getLoc(), extent,
         arith::ConstantIndexOp::create(rewriter, op->getLoc(), *factor));
-  } else if (resultDynamic.empty() || !stateVarying()) {
+  } else if (resultDynamic.empty() ||
+             (inputDynamic.size() == 1 && resultDynamic.size() == 1) ||
+             !stateVarying()) {
     return failure();
   }
 

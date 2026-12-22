@@ -142,7 +142,9 @@ part).
 | `hipep_backend_supports(ctx, node)` | whether it compiles an operation, its sources and what it views |
 | `hipep_backend_find(ctx, split, status)` | code compiled already, here or in the cache, for the split's sizes or with dynamic shapes that fit it; null otherwise, `status` saying why: being compiled (`HIPEP_BACKEND_STATUS_COMPILING`), not compiled (`_NOT_COMPILED`), never from this context (`_REFUSED`), or a description it does not read (`_INVALID`) |
 | `hipep_backend_compile(ctx, split, wait, status)` | the split compiled on this thread (`wait`) or in the background; a split the compiler refused is not tried again, here or in a later process; one whose code could not be made or loaded (the disk, the device's memory) not in this process; find and compile say so (`status`) |
-| `hipep_backend_run(code, data, stream)` | the code on the split's tensors' memory, `data[i]` tensor `i`'s: with a stream, ordered after its work and before its later work by events, the call returning without waiting (a kernel's error surfacing at a later run); with NULL, returning when done |
+| `hipep_backend_prepare()` | optionally start compiling the shared runtime on a background thread; the first code needing it waits for it |
+| `hipep_backend_run(code, data, stream)` | execute on the split's buffers; NULL waits for completion and reports this run's errors |
+| `hipep_backend_synchronize(code)` | wait for this handle's outstanding run and consume its first unreported asynchronous kernel error |
 | `hipep_backend_close(ctx)` | waits for a compile under way |
 | `hipep_backend_last_error(ctx)` | why the last call on this thread returned nothing |
 
@@ -166,6 +168,19 @@ what it views, depth first), then the node -, and the library checks it;
 `data` is indexed the same.
 
 ## A split in the library
+
+With a non-NULL HIP stream, the backend orders the split after previously
+queued work and subsequent caller work after the split. Submission can wait
+for a previous use of the same compiled state. A nonzero return reports an
+immediate failure; the backend drains submitted work before returning an
+error. A successful submission is not a kernel status. Call
+`hipep_backend_synchronize(code)` after each submission for per-run status,
+including the last. Otherwise the first asynchronous error stays on that
+handle until checked; it is not charged to a later synchronous run.
+
+Each device directory contains `build-<hash>/` for the compiler build.
+Static and dynamic signature directories and refusal markers live under
+that build, not directly under the device directory.
 
 The split key ignores ggml input flags so a scheduler copy and its original
 input share compiled code. It distinguishes attention over multiple sequence

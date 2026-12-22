@@ -256,14 +256,21 @@ struct Compiled {
   /// Optional runtime hooks of asynchronous runs: completion left to the
   /// caller, and the code's stream.
   int (*deferCompletion)(void *) = nullptr;
+  int (*finishCompletion)(void *) = nullptr;
   void *(*getStream)(void *) = nullptr;
   /// Asynchronous runs (on a caller's stream): the code's stream waits for
   /// `before`, recorded on the caller's, and the caller's for `after`.
   mutable hipEvent_t before = nullptr;
   mutable hipEvent_t after = nullptr;
-  mutable bool deferred = false;
-  /// `after` recorded for a run not waited for yet.
-  mutable bool inFlight = false;
+  mutable const hipep_backend_code *inFlight = nullptr;
+  void finishRun() const {
+    if (!inFlight)
+      return;
+    int status = finishCompletion(state);
+    if (status && !inFlight->asyncError)
+      inFlight->asyncError = status;
+    inFlight = nullptr;
+  }
   /// The inputs' shapes (-1 where the code is symbolic) and element sizes,
   /// from the artifact's metadata.
   std::vector<std::vector<int64_t>> inputShapes;
@@ -313,7 +320,7 @@ struct Compiled {
   Compiled &operator=(const Compiled &) = delete;
   ~Compiled() {
     // Runs the caller did not wait for finish before their state goes.
-    if (deferred && state && getStream)
+    if (inFlight && state && getStream)
       (void)hipStreamSynchronize(static_cast<hipStream_t>(getStream(state)));
     if (before)
       (void)hipEventDestroy(before);
@@ -1258,6 +1265,8 @@ std::shared_ptr<Compiled> Engine::load(const std::string &directory,
           abi::kSetOutputAllocator);
   code->deferCompletion =
       code->jit->get_method<int, void *>(abi::kStateDeferCompletion);
+  code->finishCompletion =
+      code->jit->get_method<int, void *>(abi::kStateFinishCompletion);
   code->getStream = code->jit->get_method<void *, void *>(abi::kStateGetStream);
   if (!init || !metadataJson || !code->compute || !code->cleanup ||
       !code->setOutputAllocator) {
@@ -1529,6 +1538,22 @@ bool Engine::planRun(const hipep_backend_code &handle, void *const *data,
   return true;
 }
 
+bool Engine::synchronize(const hipep_backend_code &handle, std::string &error) {
+  const Compiled &code = *handle.compiled;
+  std::lock_guard<std::mutex> lock(code.runMutex);
+  if (hipSetDevice(device_) != hipSuccess) {
+    error = "cannot select HIP device " + std::to_string(device_);
+    return false;
+  }
+  if (code.inFlight == &handle)
+    code.finishRun();
+  if (!handle.asyncError)
+    return true;
+  error = "asynchronous inference failed: " + std::to_string(handle.asyncError);
+  handle.asyncError = 0;
+  return false;
+}
+
 bool Engine::run(const hipep_backend_code &handle, void *const *data,
                  void *stream, std::string &error) {
   const Compiled &code = *handle.compiled;
@@ -1540,13 +1565,7 @@ bool Engine::run(const hipep_backend_code &handle, void *const *data,
   // The host's side of a run (the shapes it hands the code, its staging) is
   // the code's one: a run waits for the code's last before it. Done already
   // whenever the caller has waited for its stream since.
-  if (code.deferred && code.inFlight) {
-    if (hipEventSynchronize(code.after) != hipSuccess) {
-      error = "the code's last run did not finish";
-      return false;
-    }
-    code.inFlight = false;
-  }
+  code.finishRun();
   // A decode step runs the code over the tensors where the last one had
   // them: what it hands the code is worked out again only when one moved.
   Compiled::RunPlan &plan = code.plan;
@@ -1559,26 +1578,38 @@ bool Engine::run(const hipep_backend_code &handle, void *const *data,
   }
   // On a caller's stream the run is ordered after its work and its later
   // work after the run, by events: nothing waits on the host.
-  const bool async = stream && code.deferCompletion && code.getStream;
-  if (async && !code.deferred) {
-    if (hipEventCreateWithFlags(&code.before, hipEventDisableTiming) !=
-            hipSuccess ||
-        hipEventCreateWithFlags(&code.after, hipEventDisableTiming) !=
-            hipSuccess ||
-        code.deferCompletion(code.state) != 0) {
+  const bool async = stream != nullptr;
+  if (async) {
+    if (!code.deferCompletion || !code.finishCompletion || !code.getStream ||
+        (!code.before &&
+         hipEventCreateWithFlags(&code.before, hipEventDisableTiming) !=
+             hipSuccess) ||
+        (!code.after &&
+         hipEventCreateWithFlags(&code.after, hipEventDisableTiming) !=
+             hipSuccess)) {
       error = "cannot run the code asynchronously";
       return false;
     }
-    code.deferred = true;
   }
   const auto codeStream = static_cast<hipStream_t>(
-      code.deferred ? code.getStream(code.state) : nullptr);
+      code.getStream ? code.getStream(code.state) : nullptr);
   if (async && (hipEventRecord(code.before, static_cast<hipStream_t>(stream)) !=
                     hipSuccess ||
                 hipStreamWaitEvent(codeStream, code.before, 0) != hipSuccess)) {
     error = "cannot order the run after the caller's stream";
     return false;
   }
+  if (async && code.deferCompletion(code.state) != 0) {
+    error = "cannot defer completion";
+    return false;
+  }
+  const auto drainFailure = [&]() {
+    if (async)
+      (void)code.finishCompletion(code.state);
+    else
+      (void)hipStreamSynchronize(codeStream);
+    return false;
+  };
   std::vector<tensor_t> &inputs = plan.inputs;
   const std::vector<size_t> &bytes = plan.bytes;
   const std::vector<void *> &targets = plan.targets;
@@ -1598,7 +1629,7 @@ bool Engine::run(const hipep_backend_code &handle, void *const *data,
         "inference_compute failed: " + std::to_string(status) +
         (tensorOutputs.mismatch.empty() ? ""
                                         : " (" + tensorOutputs.mismatch + ")");
-    return false;
+    return drainFailure();
   }
   // inference_compute returns with its stream synchronized, unless the code
   // leaves completion to its caller: then the copies follow on its stream.
@@ -1606,16 +1637,16 @@ bool Engine::run(const hipep_backend_code &handle, void *const *data,
     if (hipMemcpyAsync(data[code.outputs[o]], targets[o], bytes[o],
                        hipMemcpyDeviceToDevice, codeStream) != hipSuccess) {
       error = "cannot copy output " + std::to_string(o);
-      return false;
+      return drainFailure();
     }
   if (async) {
     if (hipEventRecord(code.after, codeStream) != hipSuccess ||
         hipStreamWaitEvent(static_cast<hipStream_t>(stream), code.after, 0) !=
             hipSuccess) {
       error = "cannot order the caller's stream after the run";
-      return false;
+      return drainFailure();
     }
-    code.inFlight = true;
+    code.inFlight = &handle;
   } else if (hipStreamSynchronize(codeStream) != hipSuccess) {
     // The caller's next work may be on a stream that does not wait for this
     // one: the run is done when it is.

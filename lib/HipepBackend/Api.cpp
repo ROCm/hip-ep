@@ -116,6 +116,15 @@ HIPEP_BACKEND_API int hipep_backend_run(hipep_backend_code *code,
   return 0;
 }
 
+HIPEP_BACKEND_API int hipep_backend_synchronize(hipep_backend_code *code) {
+  lastError.clear();
+  if (!code) {
+    lastError = "no code";
+    return 1;
+  }
+  return code->engine->synchronize(*code, lastError) ? 0 : 1;
+}
+
 HIPEP_BACKEND_API void hipep_backend_close(hipep_backend_ctx *ctx) {
   delete ctx;
 }

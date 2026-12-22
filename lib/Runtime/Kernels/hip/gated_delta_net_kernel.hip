@@ -1137,9 +1137,8 @@ bool chunkedDevice() {
     if (hipGetDeviceProperties(&p, d) != hipSuccess) {
       return false;
     }
-    return (std::strncmp(p.gcnArchName, "gfx11", 5) == 0 &&
-            std::strncmp(p.gcnArchName, "gfx117", 6) != 0) ||
-           std::strncmp(p.gcnArchName, "gfx12", 5) == 0;
+    return std::strncmp(p.gcnArchName, "gfx11", 5) == 0 &&
+           std::strncmp(p.gcnArchName, "gfx117", 6) != 0;
   };
   int dev = 0;
   if (hipGetDevice(&dev) != hipSuccess || dev < 0) {

@@ -14,6 +14,8 @@
 
 // CHECK-LABEL: func.func @shared_indices(
 // CHECK: hip.range({{.*}} : tensor<3xi64>
+// CHECK-COUNT-2: hip.less
+// CHECK-COUNT-2: hip.where
 // CHECK: hip.add({{.*}} : tensor<3x1xi64>, tensor<1x4xi64>) {{.*}} -> tensor<3x4xi64>
 // CHECK: hip.set_rows({{.*}} : tensor<12x1xf32>, tensor<12xi64>, tensor<30x1xf32>)
 // CHECK-NOT: ggml.

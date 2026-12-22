@@ -652,6 +652,9 @@ def Ggml_Conv2dDwOp : Ggml_Op<"conv_2d_dw", [Pure]> {
   let results = (outs AnyRankedTensor:$result);
 
   let ggmlOperation = "CONV_2D_DW";
+  let extraClassDeclaration = [{
+    void constrainOperands(::mlir::ggml::ShapeConstraints &constraints);
+  }];
   let ggmlParameters = "Conv2dDwParameters";
   let ggmlSources = [
     FromI32<"stride_w", 0>,

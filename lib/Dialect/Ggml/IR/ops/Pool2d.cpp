@@ -28,6 +28,8 @@ static shape_expr::Expr windows(ShapeDerivation &derivation,
   const shape_expr::Expr reach = arithmetic.add(
       extent,
       derivation.constant(2 * padding - dilation * (kernel - 1) - 1 + stride));
+  if (stride > 0 && shape_expr::isConstant(reach) && reach.offset >= 0)
+    return derivation.constant(reach.offset / stride);
   return arithmetic.divide(reach, stride);
 }
 
