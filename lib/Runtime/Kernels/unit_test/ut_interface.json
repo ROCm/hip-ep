@@ -2420,7 +2420,7 @@
         {"name": "sd15_unet_8x8", "values": {"n": 2, "cin": 1280, "cout": 1280, "h": 8, "w": 8}},
         {"name": "yolov5lu_40x40", "values": {"n": 1, "cin": 512, "cout": 64, "h": 40, "w": 40}}
       ],
-      "devices": ["gfx1151"],
+      "devices": ["gfx1150", "gfx1151"],
       "gaps": []
     },
     {

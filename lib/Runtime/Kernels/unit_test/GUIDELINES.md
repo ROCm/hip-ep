@@ -240,7 +240,7 @@ COVERAGE=N` (any leaf, or the top-level aggregator) builds and runs it.
   fp16 dispatch -- every 3x3 window tile, full and ragged, its split-K, and
   each shape its gate turns away -- crossed with bias `{on,off}`, plus
   misaligned tensors and a run without a workspace for the 3x3 window
-  shapes; COVERAGE thins it (tier1 = 12
+  shapes; COVERAGE thins it (tier1 = 18
   shapes, tier2 = 29, tier3 = 35 with SD and yolov5lu layers). Every case
   checks the kernel `hip_conv` reports it picked, guard regions and
   bitwise-identical output over two launches; the run fails unless the 3x3

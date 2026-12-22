@@ -67,15 +67,16 @@ leaf cannot see the diagnostic; the pick is then not checked and the row's
 Every tier runs all categorical cases of each selected shape: bias on and off,
 plus misaligned tensors and a run without a workspace for the 3x3 window
 shapes. `COVERAGE` only thins the
-shape list: tier1 covers one shape per 3x3 window tile (the 8x8 tile with two
-images, with one image, and stacked down a 20-row map, and the 8x24, 16x8,
-16x16, 8x32 and 8x40 tiles, and the 8x24 and 16x8 tiles with prefetch), one
-split-K grid and one gate reject; tier2 adds a
+shape list: tier1 covers one shape per launch configuration of the 3x3 window
+kernel on a 40-CU gfx1151 (the 8x8 tile with two images, with one image, and
+stacked down a 20-row map, and the 8x24, 16x8, 16x16, 8x32 and 8x40 tiles; with
+prefetch, the 8x8 tile with two images and a short last split-K slice and with
+one image, the 8x24 and 16x8 tiles, the 16x16 tile with two fragment rows per
+wave, split, and 128-row 8x24, 8x32 and 16x16 blocks), one split-K grid of a
+single block and one gate reject; tier2 adds a
 single image down a 24-row map, a short map, an odd batch with a ragged
-output-channel block, one whole 16x16 tile, split-K with two
-images and a short last slice and on a 16x16 tile with two fragment rows per
-wave, one image on an 8x8 tile with prefetch, 128-row 8x24, 8x32 and 16x16
-blocks, a 16x16 tile with a ragged channel block, and the width,
+output-channel block, one whole 16x16 tile, a 16x16 tile with a ragged channel
+block, and the width,
 input-channel, output-channel, group and stride rejects; tier3 (default) adds model layers (SD1.5 UNet 8x8,
 sd-turbo 8x8 and 32x32, SD at 768 48x48, yolov5lu 40x40 and 80x80). A successful run
 prints one `PASS relL2=...` line per case, `PASS path window3x3 ran` and

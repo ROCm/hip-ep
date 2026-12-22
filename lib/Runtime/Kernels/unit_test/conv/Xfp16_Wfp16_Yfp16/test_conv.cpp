@@ -88,17 +88,17 @@ constexpr Shape kShapes[] = {
     {1, 512, 136, 24, 24, 3, 1, 1, 1, "window3x3", 1}, // 8x24 strips with prefetch, one fragment row
     {1, 512, 128, 20, 56, 3, 1, 1, 1, "window3x3", 1}, // 16x8 tiles with prefetch
     {1, 512, 64, 8, 8, 3, 1, 1, 1, "window3x3", 1},   // one block: splits on any device
+    {2, 592, 128, 8, 8, 3, 1, 1, 1, "window3x3", 1},   // split, two images, 37 x 16 channels: short last slice
+    {1, 512, 128, 8, 8, 3, 1, 1, 1, "window3x3", 1},   // one image on an 8x8 tile, with prefetch
+    {1, 512, 128, 16, 16, 3, 1, 1, 1, "window3x3", 1}, // split, one 16x16 tile, two fragment rows
+    {1, 128, 256, 64, 48, 3, 1, 1, 1, "window3x3", 1}, // 128-row 16x16 tiles
+    {1, 128, 256, 96, 32, 3, 1, 1, 1, "window3x3", 1}, // 128-row 8x32 strips
+    {1, 128, 256, 96, 24, 3, 1, 1, 1, "window3x3", 1}, // 128-row 8x24 strips
     {1, 64, 64, 16, 16, 3, 1, 1, 1, "window", 1},      // too few input channels
     {1, 128, 96, 24, 8, 3, 1, 1, 1, "window3x3", 2},   // one image, three 8x8 tiles down the map
     {2, 128, 64, 4, 8, 3, 1, 1, 1, "window3x3", 2},    // map shorter than the 8x8 tile
     {3, 256, 200, 8, 8, 3, 1, 1, 1, "window3x3", 2},   // odd batch, ragged channel block
     {2, 256, 128, 16, 16, 3, 1, 1, 1, "window3x3", 2}, // one 16x16 tile
-    {2, 592, 128, 8, 8, 3, 1, 1, 1, "window3x3", 2},   // split, two images, 37 x 16 channels: short last slice
-    {1, 512, 128, 16, 16, 3, 1, 1, 1, "window3x3", 2}, // split, one 16x16 tile, two fragment rows
-    {1, 512, 128, 8, 8, 3, 1, 1, 1, "window3x3", 2},   // one image on an 8x8 tile, with prefetch
-    {1, 128, 256, 96, 24, 3, 1, 1, 1, "window3x3", 2}, // 128-row 8x24 strips
-    {1, 128, 256, 96, 32, 3, 1, 1, 1, "window3x3", 2}, // 128-row 8x32 strips
-    {1, 128, 256, 64, 48, 3, 1, 1, 1, "window3x3", 2}, // 128-row 16x16 tiles
     {1, 128, 200, 16, 16, 3, 1, 1, 1, "window3x3", 2}, // 16x16, ragged channel block: too few blocks for prefetch
     {1, 128, 128, 12, 12, 3, 1, 1, 1, "window", 2},    // width not a multiple of 8
     {1, 136, 128, 16, 16, 3, 1, 1, 1, "window", 2},    // input channels not a multiple of 16
