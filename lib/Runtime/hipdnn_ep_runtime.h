@@ -6,6 +6,7 @@
 #define HIP_EP_RUNTIME_H
 
 #include "hip/datatype_abi.h"
+#include "hip/elementwise_abi.h"
 #include "hip/qmoe_abi.h"
 #include "hipdnn_ep_errors.h"
 #include <stdbool.h>
@@ -1210,7 +1211,15 @@ int wrap_elementwise(RuntimeState *state, int op_state_slot, void *lhs,
                      int64_t out_h, int64_t out_w, int64_t data_type,
                      int64_t tensor_op);
 
-// Element-wise subtraction with 4D ONNX broadcast (rank <= 4).
+// N-D elementwise Add/Mul/Sub/Div with per-axis ONNX broadcasting. The op
+// argument uses HIP_ELEMENTWISE_BINARY_* from hip/elementwise_abi.h.
+int wrap_elementwise_nd(RuntimeState *state, int op_state_slot, void *lhs,
+                        void *rhs, void *output, const int64_t *lhs_shape,
+                        const int64_t *rhs_shape, const int64_t *out_shape,
+                        int64_t rank, int64_t data_type, int64_t tensor_op);
+
+// Element-wise subtraction with 4D ONNX broadcast (rank <= 4). Higher ranks
+// use wrap_elementwise_nd with HIP_ELEMENTWISE_BINARY_SUB.
 // Computes output = lhs - rhs; materialises broadcast via hip_expand when
 // an operand shape differs from the output shape. Sub is not commutative --
 // operands are never swapped.
@@ -2546,6 +2555,22 @@ int wrap_moe_route(RuntimeState *state, const float *logits, float *weights,
                    float denominator_floor, int64_t delayed_softmax,
                    float scale, int64_t additive_floor, const float *bias);
 
+// GGML's selective state-space scan (hip_custom_kernels.h,
+// hip_ssm_scan_strided_f32): output [B, T, H, D] of outputs and then the final
+// states [B, H, D, S] (in final_states when it is not null); x, b and c at
+// their sequence and token strides (elements); skip[h] * x added when skip is
+// not null, dt_bias[h] to dt when dt_bias is not null.
+int wrap_ssm_scan(RuntimeState *state, const float *states, const float *dt,
+                  const float *a, const int32_t *ids, float *output,
+                  int64_t state_rows, int64_t sequence_count,
+                  int64_t token_count, int64_t head_count, int64_t head_width,
+                  int64_t group_count, int64_t state_width, const float *x,
+                  int64_t x_sequence_stride, int64_t x_token_stride,
+                  const float *b, int64_t b_sequence_stride,
+                  int64_t b_token_stride, const float *c,
+                  int64_t c_sequence_stride, int64_t c_token_stride,
+                  const float *skip, const float *dt_bias, float *final_states);
+
 // query and output [B, S, H, D] f32; caches [B, C, G, D] f16; mask
 // [1|B, 1, S, C] f16. written_rows (nullable) holds written_row_count i64
 // cache rows; sinks (nullable) one f32 logit per query head.
@@ -2831,6 +2856,7 @@ int wrap_log(RuntimeState *state, void *input, void *output,
              int64_t num_elements, int64_t data_type);
 
 // Element-wise division with 4D ONNX broadcast (rank <= 4, left-padded).
+// Higher ranks use wrap_elementwise_nd with HIP_ELEMENTWISE_BINARY_DIV.
 // Computes output = lhs / rhs; materialises broadcast via hip_expand when
 // an operand shape differs from the output shape.
 int wrap_div(RuntimeState *state, void *lhs, void *rhs, void *output,

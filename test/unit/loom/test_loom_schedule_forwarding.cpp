@@ -7,7 +7,7 @@
 // "N K listed-or-none" or "N K -> N' K'", followed by " partial" when that
 // group marks some ranges not forwarded and the forwarded schedule calls its
 // forward_choice function. Compared with
-// schedules/schedule_interpolate.py by loom_schedule_forwarding.py.
+// Schedules/generator/schedule_interpolate.py by loom_schedule_forwarding.py.
 // Usage: test-loom-schedule-forwarding <table.json> <storage>
 
 #include "PackedSchedules.h"

@@ -73,6 +73,12 @@ struct OnnxToHipPipelineOptions
   /// carriers. Deliberately not a textual option: only an in-process caller
   /// that owns the importer's storage may set it.
   bool allowMemoryShapeConstants = false;
+  Option<bool> demoteF64{
+      *this, "demote-f64",
+      llvm::cl::desc(
+          "Demote f64 tensors to f32 inside functions with no f64 boundary "
+          "(default: true)"),
+      llvm::cl::init(true)};
 };
 
 /// Pipeline options for the HIP-to-LLVM lowering pipeline.
@@ -122,7 +128,7 @@ void buildGgmlToHipPipeline(OpPassManager &pm,
 /// work between the two -- the rocMLIR path outlines kernels and compiles them
 /// there, which has to happen on tensor-level HIP IR before the tail
 /// bufferizes.
-void buildOnnxToHipPipelineHead(OpPassManager &pm);
+void buildOnnxToHipPipelineHead(OpPassManager &pm, bool demoteF64 = true);
 
 /// Build the ONNX-to-HIP compilation pipeline.
 ///
@@ -165,6 +171,12 @@ struct HipdnnPipelineOptions
       llvm::cl::desc(
           "Minimum number of tensor elements to externalize (0 = disabled)"),
       llvm::cl::init(0)};
+  Option<bool> demoteF64{
+      *this, "demote-f64",
+      llvm::cl::desc(
+          "Demote f64 tensors to f32 inside functions with no f64 boundary "
+          "(default: true)"),
+      llvm::cl::init(true)};
 };
 
 /// Build the complete HIPDNN pipeline: ONNX→HIP→LLVM→Interface.

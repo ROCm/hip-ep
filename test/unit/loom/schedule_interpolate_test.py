@@ -17,7 +17,9 @@ A, B, C = {"layout": "square32"}, {"layout": "square64"}, {"layout": "row"}
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("schedules", type=Path, help="lib/Loom/Schedules")
+    parser.add_argument(
+        "schedules", type=Path, help="lib/Loom/Ops/MatmulPacked/Schedules/generator"
+    )
     args = parser.parse_args()
     sys.path.insert(0, str(args.schedules))
     from schedule_interpolate import (

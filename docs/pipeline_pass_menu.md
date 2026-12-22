@@ -207,7 +207,7 @@ the selected perfConfig string are printed only with `--verbose`.
 
 | Name | Anchor | One-liner |
 |---|---|---|
-| `simplify-onnx` | module | Pre-lowering ONNX cleanups (`CastLike`→`Cast`, drop dead type-donor args). |
+| `simplify-onnx` | module | Pre-lowering ONNX cleanups (`CastLike`→`Cast`, drop dead type-donor args, f64→f32 demotion inside functions with no f64 boundary; opt out with `demote-f64=false`). |
 | `hip-add-context-arg` | module | Inject the `!hip.context` argument into functions. |
 | `onnx-loop-outline` | module | Outline `onnx.Loop` bodies into separate `func.func` ops. |
 | `onnx-scan-outline` | module | Outline supported forward, axis-0 `onnx.Scan` bodies and materialize their state and stacked outputs. |
