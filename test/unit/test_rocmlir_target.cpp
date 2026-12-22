@@ -255,8 +255,10 @@ void testLayoutParamsTarget() {
   setEnv("ROCK_ARCH", "gfx1151");
   setEnv("HIPDNN_EP_ROCMLIR_CHANNELS_LAST", "0");
   const std::string off = rocMlirArtifactTargetFor(&noCU);
-  check(has(off, "+winograd") && !has(off, "+lp=") && !has(off, "+cl="),
-        "layout off: no layout suffix");
+  // The Winograd gate and the instance choice read the set without the
+  // layout too, so the set names the module whenever Winograd is on.
+  check(has(off, "+winograd") && has(off, "+lp=gfx1151.") && !has(off, "+cl="),
+        "layout off, Winograd on: +lp=<key>.<fit>, no +cl=");
 
   // Unset on an arch whose set has the layout on by default = the value 1.
   setEnv("HIPDNN_EP_ROCMLIR_CHANNELS_LAST", nullptr);
@@ -285,9 +287,9 @@ void testLayoutParamsTarget() {
         "no set: layout and Winograd off by default");
   setEnv("HIPDNN_EP_WINOGRAD", "1");
   target = rocMlirArtifactTargetFor(&noCU);
-  check(has(target, "+winograd") && !has(target, "+lp=") &&
+  check(has(target, "+winograd") && has(target, "+lp=none.") &&
             !has(target, "+cl="),
-        "no set, Winograd opted in: the layout stays off");
+        "no set, Winograd opted in: +lp=none.<fit>, the layout stays off");
   setEnv("HIPDNN_EP_ROCMLIR_CHANNELS_LAST", "1");
   target = rocMlirArtifactTargetFor(&noCU);
   check(has(target, "+cl=force:") && has(target, "+lp=none."),

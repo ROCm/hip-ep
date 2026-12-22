@@ -242,6 +242,9 @@ struct LayoutFeatures {
   // hip-rocmlir-channels-last's winograd-load option: "params" (the load
   // list of the parameter set) or "off".
   std::string winogradLoad = "off";
+  // Winograd is on: its gate and its instance choice read the parameter set,
+  // with and without the layout.
+  bool winograd = false;
   // The layout and Winograd are both on: the Winograd-or-direct gate reads
   // the lists of the parameter set for the channels-last layout.
   bool winogradLayout = false;
@@ -270,9 +273,11 @@ struct LayoutFeatures {
     return kinds;
   }
   // The artifact target suffix: the parameter set decides the gate, the
-  // forms and the load, so its key and fit name the module.
+  // instances, the forms and the load of every Winograd conv, so its key and
+  // fit name the module whenever Winograd is on. The layout alone reads no
+  // value of the set.
   std::string tag() const {
-    return winogradLayout ? "+lp=" + layoutParams + "." + layoutParamsFit : "";
+    return winograd ? "+lp=" + layoutParams + "." + layoutParamsFit : "";
   }
 };
 
@@ -283,6 +288,7 @@ LayoutFeatures layoutFeatures(bool layout, bool winograd,
   LayoutFeatures features;
   features.layoutParams = params.key;
   features.layoutParamsFit = params.fit;
+  features.winograd = winograd;
   features.winogradLayout = layout && winograd;
   const unsigned forms = features.winogradLayout ? params.winogradForms : 0;
   features.winogradStore = forms & mlir::hip::kWinogradFormStore;

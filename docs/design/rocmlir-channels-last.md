@@ -58,9 +58,10 @@ arch. An arch without a set (`none`) lists no form: when the layout and
 Winograd are both turned on there by hand, the Winograd convs keep the
 general channels-first instance and the channels-first gate.
 
-The artifact target records the setting and the parameter set
-(`+cl=<mode>:<n>+lp=<key>.<fit>`). `+lp=` names the set and its fit, so a
-changed value is a new artifact.
+The artifact target records the setting (`+cl=force:<n>`, with the layout
+on) and the parameter set (`+lp=<key>.<fit>`, whenever Winograd is on: its
+gate and its instance choice read the set with and without the layout).
+`+lp=` names the set and its fit, so a changed value is a new artifact.
 
 ## Convs around a concat and an add
 
