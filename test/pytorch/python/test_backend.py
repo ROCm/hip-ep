@@ -80,6 +80,26 @@ def test_missing_library_raises_instead_of_falling_back(monkeypatch, tmp_path):
     assert not isinstance(raised.value, HipepUnsupportedError)
 
 
+def test_import_rejects_as_strided_over_an_input():
+    class OverInput(torch.nn.Module):
+        def forward(self, x):
+            return torch.as_strided(x, (2, 2), (1, 2)) * 2
+
+    class OverView(torch.nn.Module):
+        def forward(self, x):
+            return torch.as_strided(x.t(), (2, 2), (1, 2)) * 2
+
+    class OverIntermediate(torch.nn.Module):
+        def forward(self, x):
+            return torch.as_strided(x * 2, (2, 2), (1, 2))
+
+    for module in (OverInput, OverView):
+        with pytest.raises(HipepUnsupportedError, match="as_strided"):
+            import_mlir(module(), (torch.randn(4, 4),))
+    # A value the graph computes has a known layout.
+    import_mlir(OverIntermediate(), (torch.randn(4, 4),))
+
+
 def test_import_reports_a_dtype_torch_mlir_cannot_import():
     pytest.importorskip("torch_mlir")
 

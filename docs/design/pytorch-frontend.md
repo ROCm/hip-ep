@@ -251,7 +251,10 @@ committed. Every call restores the caller's current device.
   an in-place state update as a mutation output, which is refused. Outputs
   that alias an input or one another (a returned view, a repeated value) are
   refused too, because every native output is fresh storage and would stop
-  sharing memory with its source. The `keep_whole` ops are passed as
+  sharing memory with its source. `as_strided` over an input is refused too:
+  it addresses the input's storage, but the graph runs on a contiguous copy of
+  its inputs, and the decompositions would turn it into a gather that hides
+  the difference, so the check runs before them. The `keep_whole` ops are passed as
   `backend_legal_ops`.
 - **Execution.** Outputs are allocated on the device from the compiled
   descriptors (for a dynamic graph, from `output_shapes`), inputs are made

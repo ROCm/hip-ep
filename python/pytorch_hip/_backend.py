@@ -136,6 +136,32 @@ def reject_aliased_outputs(program):
         )
 
 
+def reject_input_as_strided(program):
+    """Reject ``as_strided`` over a user input.
+
+    ``as_strided`` addresses the input's storage, but the graph is traced and
+    run on a contiguous copy, so a non-contiguous argument would give a
+    different result than in eager PyTorch. The decompositions turn the op into
+    an index gather over the logical tensor, so this runs before them.
+    """
+    user_inputs = {
+        spec.arg.name
+        for spec in program.graph_signature.input_specs
+        if spec.kind == InputKind.USER_INPUT and isinstance(spec.arg, TensorArgument)
+    }
+    for node in program.graph.nodes:
+        if (
+            node.op == "call_function"
+            and isinstance(node.target, torch._ops.OpOverload)
+            and node.target._schema.name.startswith("aten::as_strided")
+            and _storage_root(node).name in user_inputs
+        ):
+            raise HipepUnsupportedError(
+                "hip-ep cannot run as_strided over an input: the graph runs on "
+                "a contiguous copy of its inputs"
+            )
+
+
 def _route_state_in_lists_through_nodes(program):
     """Give every weight inside a list argument a node of its own.
 
@@ -240,6 +266,7 @@ def import_mlir(module, example_inputs, dynamic_shapes=None):
         raise HipepUnsupportedError(
             f"The graph does not hold for symbolic sizes: {error}"
         ) from error
+    reject_input_as_strided(program)
     program = program.run_decompositions(get_decomposition_table(legal_ops))
     _route_state_in_lists_through_nodes(program)
     _expose_non_persistent_buffers(program)
