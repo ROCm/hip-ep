@@ -17,6 +17,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <memory>
+#include <mutex>
 #include <optional>
 #include <vector>
 
@@ -274,6 +275,10 @@ struct Cache {
   std::optional<hipdnn_ep::QMoELayerCycleNextUse> eviction;
   std::vector<int32_t> demand, victims;
   std::vector<uint8_t> demanded;
+  // Held by a slot-cache wrap_qmoe call from bind to release. Reclaim
+  // try-locks it, so a nested allocation on the calling thread gets in and
+  // skips locked_pool.
+  std::recursive_mutex mutex;
   // Pool of the wrap_qmoe call between bind and release; reclaim skips it.
   int locked_pool = -1;
 
@@ -316,6 +321,7 @@ void destroyCache(RuntimeState *state) {
   if (!c) {
     return;
   }
+  hipdnn_ep_residency_unregister_reclaimer(state);
   c->pin_stop.store(true, std::memory_order_relaxed);
 #ifdef _WIN32
   if (c->pin_thread) {
@@ -350,7 +356,6 @@ void destroyCache(RuntimeState *state) {
   delete c;
   state->qmoe_expert_cache = nullptr;
   state->qmoe_expert_cache_destroy = nullptr;
-  state->qmoe_expert_cache_reclaim = nullptr;
 }
 
 bool allocPool(Cache *c, Pool &pool, int64_t slots) {
@@ -388,9 +393,14 @@ void setHookSlots(Cache *c, int p) {
 // Frees the largest pool not in use by the current call, dropping its experts
 // from the cache. The next bind of one of its nodes rebuilds it, smaller by
 // the slots `bytes` takes, so the pools only shrink.
-size_t reclaim(RuntimeState *state, size_t bytes) {
+size_t reclaim(void *ctx, size_t bytes) {
+  auto *state = static_cast<RuntimeState *>(ctx);
   auto *c = static_cast<Cache *>(state->qmoe_expert_cache);
   if (!c) {
+    return 0;
+  }
+  std::unique_lock<std::recursive_mutex> lock(c->mutex, std::try_to_lock);
+  if (!lock.owns_lock()) {
     return 0;
   }
   int victim = -1;
@@ -735,7 +745,6 @@ Cache *createCache(RuntimeState *state, const int64_t constants[kSegments],
 
   state->qmoe_expert_cache = c;
   state->qmoe_expert_cache_destroy = destroyCache;
-  state->qmoe_expert_cache_reclaim = c->resident ? nullptr : reclaim;
   return c;
 }
 
@@ -1101,7 +1110,11 @@ int qmoe_expert_cache_bind(RuntimeState *state,
         c->node_hook[n] = {c->pools[c->node_pool[n]].slots, prepare,
                            &c->node_ctx[n]};
       }
+      hipdnn_ep_residency_register_reclaimer(state, reclaim);
     }
+  }
+  if (!c->resident) {
+    c->mutex.lock();
   }
   if (c->num_nodes != num_nodes || c->num_experts != num_experts ||
       registerNode(state, c, node, offload->constants) != 0) {
@@ -1109,11 +1122,15 @@ int qmoe_expert_cache_bind(RuntimeState *state,
             "wrap_qmoe: node %lld does not match the expert cache layout\n",
             (long long)node);
     state->qmoe_expert_cache_failed = true;
+    if (!c->resident) {
+      c->mutex.unlock();
+    }
     return -1;
   }
   if (!c->resident) {
     if (!c->pools[c->node_pool[node]].base &&
         !rebuildPool(c, c->node_pool[node])) {
+      c->mutex.unlock();
       return -1;
     }
     c->locked_pool = c->node_pool[node];
@@ -1126,7 +1143,9 @@ int qmoe_expert_cache_bind(RuntimeState *state,
 }
 
 void qmoe_expert_cache_release(RuntimeState *state) {
-  if (auto *c = static_cast<Cache *>(state->qmoe_expert_cache)) {
+  auto *c = static_cast<Cache *>(state->qmoe_expert_cache);
+  if (c && !c->resident) {
     c->locked_pool = -1;
+    c->mutex.unlock();
   }
 }

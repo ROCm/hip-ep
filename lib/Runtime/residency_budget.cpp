@@ -4,8 +4,11 @@
  */
 #include "residency_budget.h"
 
+#include <algorithm>
 #include <cstdio>
 #include <mutex>
+#include <utility>
+#include <vector>
 
 namespace {
 
@@ -23,6 +26,17 @@ struct Ledger {
 // unload path cannot control (the same reason tls_stream's slot is native).
 Ledger &ledger() {
   static Ledger *instance = new Ledger();
+  return *instance;
+}
+
+struct Reclaimers {
+  // Held for a whole reclaim so that unregister waits for it.
+  std::mutex mutex;
+  std::vector<std::pair<void *, hipdnn_ep_residency_reclaimer_t>> entries;
+};
+
+Reclaimers &reclaimers() {
+  static Reclaimers *instance = new Reclaimers();
   return *instance;
 }
 
@@ -90,4 +104,34 @@ extern "C" void hipdnn_ep_residency_budget_stats(size_t *budget,
   if (rejects) {
     *rejects = l.rejects;
   }
+}
+
+extern "C" void
+hipdnn_ep_residency_register_reclaimer(void *ctx,
+                                       hipdnn_ep_residency_reclaimer_t fn) {
+  Reclaimers &r = reclaimers();
+  std::lock_guard<std::mutex> lock(r.mutex);
+  r.entries.emplace_back(ctx, fn);
+}
+
+extern "C" void hipdnn_ep_residency_unregister_reclaimer(void *ctx) {
+  Reclaimers &r = reclaimers();
+  std::lock_guard<std::mutex> lock(r.mutex);
+  r.entries.erase(
+      std::remove_if(r.entries.begin(), r.entries.end(),
+                     [ctx](const auto &e) { return e.first == ctx; }),
+      r.entries.end());
+}
+
+extern "C" size_t hipdnn_ep_residency_reclaim(size_t bytes) {
+  Reclaimers &r = reclaimers();
+  std::lock_guard<std::mutex> lock(r.mutex);
+  size_t freed = 0;
+  for (const auto &[ctx, fn] : r.entries) {
+    freed += fn(ctx, bytes > freed ? bytes - freed : 0);
+    if (freed > 0 && freed >= bytes) {
+      break;
+    }
+  }
+  return freed;
 }

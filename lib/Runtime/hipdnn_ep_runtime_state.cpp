@@ -219,13 +219,9 @@ void destroy_transient_arena(RuntimeState *state) {
 
 // `freed` accumulates what earlier reclaims for the same request gave back, so
 // each reclaim only asks for the bytes still missing.
-static bool reclaim_device_bytes(RuntimeState *state, size_t bytes,
-                                 size_t *freed) {
-  if (!state || !state->qmoe_expert_cache_reclaim) {
-    return false;
-  }
-  const size_t got = state->qmoe_expert_cache_reclaim(
-      state, bytes > *freed ? bytes - *freed : 0);
+static bool reclaim_device_bytes(size_t bytes, size_t *freed) {
+  const size_t got =
+      hipdnn_ep_residency_reclaim(bytes > *freed ? bytes - *freed : 0);
   *freed += got;
   return got > 0;
 }
@@ -239,7 +235,7 @@ static bool reserve_device_bytes(RuntimeState *state, size_t bytes,
     if (hipdnn_ep_residency_budget_reserve(bytes) == 0) {
       return true;
     }
-  } while (reclaim_device_bytes(state, bytes, freed));
+  } while (reclaim_device_bytes(bytes, freed));
   size_t budget = 0;
   size_t reserved = 0;
   size_t peak = 0;
@@ -313,7 +309,7 @@ hipError_t hipdnn_ep_state_device_alloc(RuntimeState *state, void **ptr,
       break;
     }
     hipdnn_ep_state_release_device_bytes(size);
-    if (!reclaim_device_bytes(state, size, &freed)) {
+    if (err != hipErrorOutOfMemory || !reclaim_device_bytes(size, &freed)) {
       return err;
     }
     (void)hipGetLastError();
@@ -737,7 +733,6 @@ static int initialize_state_handles(RuntimeState **out_state) {
   state->qmoe_expert_cache = nullptr;
   state->qmoe_expert_cache_destroy = nullptr;
   state->qmoe_expert_cache_failed = false;
-  state->qmoe_expert_cache_reclaim = nullptr;
   state->qmoe_host_scratch = nullptr;
   state->qmoe_host_scratch_size = 0;
   state->qmoe_amd_scratch = nullptr;
