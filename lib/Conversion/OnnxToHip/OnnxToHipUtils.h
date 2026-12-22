@@ -585,6 +585,10 @@ void populateDynamicSparseAttentionConversionPatterns(
     RewritePatternSet &patterns, MLIRContext *ctx);
 void populateSparseAttentionIndexerConversionPatterns(
     RewritePatternSet &patterns, MLIRContext *ctx);
+void populatePackedSparseAttentionIndexerConversionPatterns(
+    RewritePatternSet &patterns, MLIRContext *ctx);
+void populateSparsePagedAttentionConversionPatterns(RewritePatternSet &patterns,
+                                                    MLIRContext *ctx);
 void populateRangeConversionPatterns(RewritePatternSet &patterns,
                                      MLIRContext *ctx);
 void populateEqualConversionPatterns(RewritePatternSet &patterns,
@@ -603,6 +607,8 @@ void populateIsNaNConversionPatterns(RewritePatternSet &patterns,
                                      MLIRContext *ctx);
 void populateNotConversionPatterns(RewritePatternSet &patterns,
                                    MLIRContext *ctx);
+void populateBitwiseConversionPatterns(RewritePatternSet &patterns,
+                                       MLIRContext *ctx);
 void populateCosConversionPatterns(RewritePatternSet &patterns,
                                    MLIRContext *ctx);
 void populateErfConversionPatterns(RewritePatternSet &patterns,
@@ -961,6 +967,13 @@ void populateHardSigmoidConversionPatterns(RewritePatternSet &patterns,
 void populateLogSoftmaxConversionPatterns(RewritePatternSet &patterns,
                                           MLIRContext *ctx);
 
+/// Pre-lowering pattern set: decompose `onnx.HardSwish` into
+/// `x * onnx.HardSigmoid(x, alpha=1/6, beta=0.5)`. The inner HardSigmoid is
+/// picked up by populateHardSigmoidConversionPatterns in the same loop. See
+/// HardSwishConversion.cpp.
+void populateHardSwishConversionPatterns(RewritePatternSet &patterns,
+                                         MLIRContext *ctx);
+
 /// Pre-lowering pattern set: decompose `onnx.LpNormalization` into a small
 /// chain of already-supported ONNX primitives (Mul / Sqrt / ReduceSum /
 /// Div). Lives in the pre-lowering loop next to FastGeluFusion /
@@ -982,6 +995,12 @@ void populateReduceSumSquareConversionPatterns(RewritePatternSet &patterns,
 /// maximum subtracted first). See ReduceL1LogSumConversion.cpp.
 void populateReduceL1LogSumConversionPatterns(RewritePatternSet &patterns,
                                               MLIRContext *ctx);
+/// Pre-lowering pattern set: unroll `onnx.LSTM` over its static sequence
+/// length into onnx.Gemm, onnx.Sigmoid, onnx.Tanh, onnx.Mul and onnx.Add,
+/// joined by Split / Unsqueeze / Concat views. Lives in the pre-lowering loop
+/// for the same reason as HardSigmoid. See LstmConversion.cpp.
+void populateLstmDecompositionPatterns(RewritePatternSet &patterns,
+                                       MLIRContext *ctx);
 
 } // namespace hip
 } // namespace mlir

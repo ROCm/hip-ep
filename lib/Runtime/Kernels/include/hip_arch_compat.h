@@ -85,12 +85,13 @@
 #define HIPDNN_WMMA_FRAG_ELEMS (HIPDNN_WMMA_GFX12 ? 8 : 16)
 
 /* Wave32 VGPRs per SIMD on the arch this device pass compiles for: 1536 on
- * gfx1100, gfx1101 and gfx1151, 1024 on the other gfx11 parts, on gfx1170, and
- * on gfx11-generic, which must fit its smallest member. amdgpu_waves_per_eu(N)
- * is a budget of HIPDNN_VGPRS_PER_SIMD / N registers, so a register tile sized
- * for one file can spill on the other. Unlisted archs get 1024, the smaller
- * budget. */
-#if defined(__gfx1100__) || defined(__gfx1101__) || defined(__gfx1151__)
+ * gfx1100, gfx1101, gfx1151, gfx1200 and gfx1201, 1024 on the other gfx11
+ * parts, on gfx1170, and on gfx11-generic, which must fit its smallest member.
+ * amdgpu_waves_per_eu(N) is a budget of HIPDNN_VGPRS_PER_SIMD / N registers,
+ * so a register tile sized for one file can spill on the other. Unlisted archs
+ * get 1024, the smaller budget. */
+#if defined(__gfx1100__) || defined(__gfx1101__) || defined(__gfx1151__) ||    \
+    defined(__gfx1200__) || defined(__gfx1201__)
 #  define HIPDNN_VGPRS_PER_SIMD 1536
 #else
 #  define HIPDNN_VGPRS_PER_SIMD 1024
@@ -128,15 +129,23 @@
  *
  * The standalone s_barrier instruction is provided by the gfx9, gfx10 and
  * gfx11 families. gfx12 replaced it with the s_barrier_signal/s_barrier_wait
- * pair, and later architectures likewise lack it, so the inline asm fails to
- * assemble there. Emit the asm only on the families that provide it and let
- * every other target -- current or future -- fall back to __syncthreads(),
- * which is always correct (a strictly stronger full-workgroup fence); it only
- * reintroduces the redundant drain and L0 flush the raw asm skips. */
+ * pair and split the wait counters, so it gets its own sequence: drain only
+ * the LDS counter (dscnt) and signal/wait on the workgroup barrier (-1).
+ * __syncthreads() there waits on loadcnt as well, which drains every
+ * in-flight global prefetch at each barrier, and adds a global_inv. Later
+ * architectures fall back to __syncthreads(), which is always correct (a
+ * strictly stronger full-workgroup fence); it only reintroduces the redundant
+ * drain and L0 flush the raw asm skips. */
 #if defined(__HIP_DEVICE_COMPILE__) && defined(__AMDGCN__) &&                   \
     (defined(__GFX9__) || defined(__GFX10__) || defined(__GFX11__))
 #define HIPDNN_LDS_BARRIER()                                                    \
     __asm__ __volatile__("s_waitcnt lgkmcnt(0)\n\ts_barrier" ::: "memory")
+#elif defined(__HIP_DEVICE_COMPILE__) && defined(__AMDGCN__) &&                 \
+    defined(__GFX12__)
+#define HIPDNN_LDS_BARRIER()                                                    \
+    __asm__ __volatile__(                                                       \
+        "s_wait_dscnt 0x0\n\ts_barrier_signal -1\n\ts_barrier_wait -1" :::      \
+            "memory")
 #else
 #define HIPDNN_LDS_BARRIER() __syncthreads()
 #endif

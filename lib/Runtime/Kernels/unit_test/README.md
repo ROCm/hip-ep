@@ -87,7 +87,9 @@ prefix gets one `kernel-tests/<arch>/`, named exactly like that entry's
     hipdnn-kernel-ut-gather-block-quantized-xi64-wu8-yfp16.exe
     hipdnn-kernel-ut-gather-block-quantized-xi64-wfp8-yfp16.exe
     hipdnn-kernel-ut-cast-xany-yany-bf16.exe
+    hipdnn-kernel-ut-cast-xfp32-yfp64.exe
     hipdnn-kernel-ut-div-xbf16-wbf16-ybf16.exe
+    hipdnn-kernel-ut-elementwise-binary-xfp64-wfp64-yfp64.exe
 ```
 
 ### Run (on a machine with a supported AMD GPU)
@@ -215,7 +217,9 @@ unit_test/
   qmoe_ragged_mm/Xfp16_Wu4_Yfp16/
   gather_block_quantized/Xi64_W{u4,u8,fp8}_Yfp16/
   cast/Xany_Yany_bf16/
+  cast/Xfp32_Yfp64/
   div/Xbf16_Wbf16_Ybf16/
+  elementwise_binary/Xfp64_Wfp64_Yfp64/
   group_norm/X{fp16,bf16,fp32,fp64}_W<same>_Y<same>/
   winograd_conv/Xfp16_Wfp16_Yfp16/
 ```
@@ -548,7 +552,9 @@ block size, indices shape) with `_compact`, `_zp` and `_signed` when set, or
 the fp8 scale granularity `_tensor` / `_row` / `_block`; its `config` is always
 `fixed:elementwise` and its `time_ms` 0.
 group_norm writes `N2_C40_HW1000_G8` (batch, channels, spatial, groups); its
-`config` is `fixed:<dtype>:<layout>:<workspace>:<inputs>:silu<0|1>`.
+`config` is `fixed:<dtype>:<layout>:<workspace>:<inputs>:silu<0|1>`, or
+`fixed:<dtype>:<layout>:<workspace>:<inputs>:ex:<activation>:<residual>` for a
+case through `hip_group_norm_ex`.
 winograd_conv writes `N1_C64_H64_W64_K64` (batch, input channels, height,
 width, output channels); its `config` is
 `fixed:nw<waves>:fe1:ft0:<instance>:<inputs>:bias<0|1>:<act>[:res*<scale>:<post act>]`,

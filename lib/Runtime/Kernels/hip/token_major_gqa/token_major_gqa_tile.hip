@@ -15,9 +15,10 @@
 // The port keeps llama.cpp's arithmetic so results match its HIP backend: the
 // scaled query and the running weighted-V sum are F16, scores and softmax
 // statistics F32, with the same tile configurations for RDNA and other AMD
-// GPUs. It covers what hip.token_major_gqa uses - an additive mask - and leaves
-// out llama.cpp's NVIDIA and FP32 paths, attention sinks, logit softcapping,
-// ALiBi and asymmetric K/V widths.
+// GPUs. It covers what hip.token_major_gqa uses - an additive mask, attention
+// sinks, and latent attention's values read from the keys' first columns
+// (320-wide keys, 256-wide values) - and leaves out llama.cpp's NVIDIA and FP32
+// paths, logit softcapping, ALiBi and its other asymmetric K/V widths.
 //
 // llama.cpp sizes each launch from the KV length it knows on the host. A
 // compiled decoder's cache is a fixed capacity and its live length is only
@@ -107,6 +108,11 @@ __host__ __device__ constexpr TileConfig tileConfig(bool rdna, int d,
     CASE(256,  2,  64, 8,  32,  64) CASE(256,  4, 128, 6,  32, 256)
     CASE(256,  8, 128, 6,  32, 256) CASE(256, 16, 256, 5,  32, 256)
     CASE(256, 32, 256, 3,  64, 128)
+    CASE(512,  2,  64, 2,  64,  64) CASE(512,  4, 128, 2,  64,  64)
+    CASE(512,  8, 256, 2,  64,  64) CASE(512, 16, 256, 4,  64,  64)
+    CASE(512, 32, 256, 2, 128,  64)
+    // 320-wide keys, 256-wide values: only 32 query heads a block.
+    CASE(320, 32, 256, 2, 128,  64)
   } else {
     CASE( 64,  2,  64, 3,  32,  64) CASE( 64,  4, 128, 3,  64,  64)
     CASE( 64,  8, 128, 2,  32,  64) CASE( 64, 16, 256, 2, 128,  64)
@@ -117,6 +123,10 @@ __host__ __device__ constexpr TileConfig tileConfig(bool rdna, int d,
     CASE(256,  2, 256, 2, 128,  64) CASE(256,  4, 256, 2,  64, 128)
     CASE(256,  8, 256, 2,  64, 128) CASE(256, 16, 256, 2,  32, 128)
     CASE(256, 32, 256, 2,  32, 128)
+    CASE(512,  2,  64, 2,  64,  64) CASE(512,  4, 128, 2,  64,  64)
+    CASE(512,  8, 256, 2,  64,  64) CASE(512, 16, 256, 2,  64,  64)
+    CASE(512, 32, 512, 1, 128,  64)
+    CASE(320, 32, 512, 1, 128,  64)
   }
   // 40, 72, 80, 96 and 112 use the same table on every AMD GPU.
   CASE( 40,  2,  64, 2,  32,  40) CASE( 40,  4, 128, 2,  32,  40)
@@ -800,11 +810,15 @@ __global__ void __launch_bounds__(kExtentThreads)
 // llama.cpp's flash_attn_combine_results, except that it reads only the
 // parallel blocks that had keys to process (block y covers key tiles y,
 // y + parallelBlocks, ...), a row with no visible key (every partial sum
-// zero) is written as zeros instead of 0/0.
+// zero) is written as zeros instead of 0/0, and a head's attention sink
+// (null: none) joins the softmax here, a block of one score and no value:
+// llama.cpp adds it to the first parallel block's, at a cost in the attention
+// kernel's registers.
 template <int D>
 __global__ void __launch_bounds__(D)
     tileCombineKernel(const float *__restrict__ parts,
-                      const float2 *__restrict__ meta, float *__restrict__ dst,
+                      const float2 *__restrict__ meta,
+                      const float *__restrict__ sinks, float *__restrict__ dst,
                       const KeyExtent keyExtent, int parallelBlocks, int ncols1,
                       int nbatchFa) {
   // Grid (H, T, B); rows are [B][T][H] like the output.
@@ -825,11 +839,12 @@ __global__ void __launch_bounds__(D)
     sharedMeta[l] = meta[l];
   __syncthreads();
 
-  float maximum = -FLT_MAX;
+  const float sink = sinks ? sinks[blockIdx.x] : -FLT_MAX;
+  float maximum = sink;
   for (int l = 0; l < active; ++l)
     maximum = fmaxf(maximum, sharedMeta[l].x);
   float numerator = 0.0f;
-  float denominator = 0.0f;
+  float denominator = sinks ? expf(sink - maximum) : 0.0f;
   for (int l = 0; l < active; ++l) {
     const float weight = expf(sharedMeta[l].x - maximum);
     numerator += weight * parts[l * D + threadIdx.x];
@@ -976,8 +991,9 @@ int planTile(const TileAttentionArgs &a, const DeviceInfo &device,
 
   constexpr int64_t kInt32Max = std::numeric_limits<int32_t>::max();
   const int64_t nb01 = a.queryHeads * DKQ * sizeof(float);
-  const int64_t cacheBytes =
-      a.cacheCapacity * a.kvHeads * DKQ * sizeof(__half);
+  const int64_t cacheBytes = a.cacheCapacity * a.kvHeads *
+                             std::max<int64_t>(DKQ, a.valueWidth) *
+                             sizeof(__half);
   if (a.cacheCapacity > kInt32Max || a.queryTokens > kInt32Max ||
       a.writtenRowCount > kInt32Max || a.queryTokens * nb01 > kInt32Max ||
       cacheBytes > kInt32Max ||
@@ -1014,7 +1030,9 @@ int launchTile(const TileAttentionArgs &a, const DeviceInfo &device) {
   const int64_t width = DKQ * sizeof(__half);
   const Strides key{a.kvHeads * width, width,
                     a.cacheCapacity * a.kvHeads * width};
-  const Strides value = key;
+  const int64_t valueWidth = a.valueWidth * sizeof(__half);
+  const Strides value{a.kvHeads * valueWidth, valueWidth,
+                      a.cacheCapacity * a.kvHeads * valueWidth};
   const int64_t queryTokenStride = a.queryHeads * DKQ * sizeof(float);
   const int64_t maskRowStride = a.cacheCapacity * sizeof(__half);
 
@@ -1061,7 +1079,8 @@ int launchTile(const TileAttentionArgs &a, const DeviceInfo &device) {
       reinterpret_cast<const char *>(a.query),
       reinterpret_cast<const char *>(a.keyCache),
       reinterpret_cast<const char *>(a.valueCache),
-      reinterpret_cast<const char *>(a.mask), keyExtent, parts, meta, a.scale,
+      reinterpret_cast<const char *>(a.mask), keyExtent, parts, meta,
+      a.scale,
       fastdivValues(static_cast<uint32_t>(a.queryTokens)),
       static_cast<int32_t>(a.queryHeads),
       static_cast<int32_t>(queryTokenStride),
@@ -1077,7 +1096,7 @@ int launchTile(const TileAttentionArgs &a, const DeviceInfo &device) {
                      dim3(static_cast<unsigned>(a.queryHeads),
                           static_cast<unsigned>(a.queryTokens),
                           static_cast<unsigned>(a.batchCount)),
-                     dim3(DV), 0, a.stream, parts, meta, a.output,
+                     dim3(DV), 0, a.stream, parts, meta, a.sinks, a.output,
                      keyExtent, parallelBlocks, ncols1, plan.nbatchFa);
   return static_cast<int>(hipGetLastError());
 }
@@ -1136,9 +1155,18 @@ int visitShape(const TileAttentionArgs &a, Visitor &&visit) {
   return kTileUnsupported;
 }
 
-// Keep in step with hip_token_major_gqa_head_dimension_valid.
+// Keep in step with hip_token_major_gqa_dimensions_valid.
 template <typename Visitor>
 int visitTile(const TileAttentionArgs &a, Visitor &&visit) {
+  if (a.valueDimension != a.headDimension) {
+    // Latent attention (Mistral Small 4's): 320-wide keys and 256-wide
+    // values, 32 query heads a key head grouped into a block as llama.cpp
+    // groups them - it has no other instance either.
+    if (a.headDimension == 320 && a.valueDimension == 256 && a.mask &&
+        a.cacheCapacity % kKqStride == 0 && (a.queryHeads / a.kvHeads) % 32 == 0)
+      return visit(TileShape<320, 256, 1, 32>{});
+    return kTileUnsupported;
+  }
   switch (a.headDimension) {
   case 40:
     return visitShape<40>(a, visit);
@@ -1156,6 +1184,10 @@ int visitTile(const TileAttentionArgs &a, Visitor &&visit) {
     return visitShape<128>(a, visit);
   case 256:
     return visitShape<256>(a, visit);
+  // Only with query heads grouped over a key head (a mask, whole tiles):
+  // llama.cpp has no one-column 512 instance either.
+  case 512:
+    return visitShape<512>(a, visit);
   default:
     return kTileUnsupported;
   }

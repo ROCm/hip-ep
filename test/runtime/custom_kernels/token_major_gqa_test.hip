@@ -55,9 +55,10 @@ std::vector<float> referenceAttention(
     const std::vector<uint16_t> &value, const std::vector<uint16_t> &mask,
     int64_t batchCount, int64_t queryTokens, int64_t queryHeads,
     int64_t kvHeads, int64_t cacheCapacity, int64_t headDimension,
-    int64_t maskBatchCount, float scale) {
+    int64_t valueDimension, int64_t valueWidth, int64_t maskBatchCount,
+    float scale, const std::vector<float> &sinks) {
   std::vector<float> output(static_cast<size_t>(batchCount * queryTokens *
-                                                queryHeads * headDimension));
+                                                queryHeads * valueDimension));
   const int64_t headsPerGroup = queryHeads / kvHeads;
   std::vector<float> scores(static_cast<size_t>(cacheCapacity));
 
@@ -68,7 +69,7 @@ std::vector<float> referenceAttention(
         const int64_t kvHead = head / headsPerGroup;
         const size_t outputBase = static_cast<size_t>(
             ((batch * queryTokens + token) * queryHeads + head) *
-            headDimension);
+            valueDimension);
         float maximum = -std::numeric_limits<float>::infinity();
         bool hasScore = false;
         for (int64_t cacheToken = 0; cacheToken < cacheCapacity; ++cacheToken) {
@@ -97,12 +98,17 @@ std::vector<float> referenceAttention(
 
         if (!hasScore) {
           std::fill_n(output.data() + outputBase,
-                      static_cast<size_t>(headDimension), 0.0F);
+                      static_cast<size_t>(valueDimension), 0.0F);
           continue;
         }
 
-        float denominator = 0.0F;
-        std::vector<float> accumulator(static_cast<size_t>(headDimension),
+        // A sink joins the softmax and attends to nothing.
+        const float sink =
+            sinks.empty() ? -std::numeric_limits<float>::infinity()
+                          : sinks[static_cast<size_t>(head)];
+        maximum = std::max(maximum, sink);
+        float denominator = sinks.empty() ? 0.0F : std::exp(sink - maximum);
+        std::vector<float> accumulator(static_cast<size_t>(valueDimension),
                                        0.0F);
         for (int64_t cacheToken = 0; cacheToken < cacheCapacity; ++cacheToken) {
           const float score = scores[static_cast<size_t>(cacheToken)];
@@ -110,16 +116,16 @@ std::vector<float> referenceAttention(
             continue;
           const float probability = std::exp(score - maximum);
           denominator += probability;
-          for (int64_t channel = 0; channel < headDimension; ++channel) {
+          for (int64_t channel = 0; channel < valueDimension; ++channel) {
             const size_t valueIndex =
                 cacheOffset(batch, cacheToken, kvHead, channel,
-                            cacheCapacity, kvHeads, headDimension);
+                            cacheCapacity, kvHeads, valueWidth);
             accumulator[static_cast<size_t>(channel)] =
                 std::fma(probability, halfBitsToFloat(value[valueIndex]),
                          accumulator[static_cast<size_t>(channel)]);
           }
         }
-        for (int64_t channel = 0; channel < headDimension; ++channel) {
+        for (int64_t channel = 0; channel < valueDimension; ++channel) {
           output[outputBase + static_cast<size_t>(channel)] =
               accumulator[static_cast<size_t>(channel)] / denominator;
         }
@@ -140,14 +146,19 @@ bool closeEnough(float actual, float expected) {
 bool runCase(int64_t batchCount, int64_t queryTokens, int64_t queryHeads,
              int64_t kvHeads, int64_t cacheCapacity, int64_t headDimension,
              int64_t maskBatchCount, bool includeFullyMaskedRow,
-             const char *name, std::vector<int64_t> writtenRows = {}) {
+             const char *name, std::vector<int64_t> writtenRows = {},
+             bool withSinks = false, int64_t latentValueDimension = 0) {
+  // A latent attention reads its values from the keys' first columns.
+  const bool latent = latentValueDimension > 0;
+  const int64_t valueDimension = latent ? latentValueDimension : headDimension;
   const size_t queryElements = static_cast<size_t>(batchCount * queryTokens *
                                                    queryHeads * headDimension);
   const size_t cacheElements =
       static_cast<size_t>(batchCount * cacheCapacity * kvHeads * headDimension);
   const size_t maskElements =
       static_cast<size_t>(maskBatchCount * queryTokens * cacheCapacity);
-  const size_t outputElements = queryElements;
+  const size_t outputElements = static_cast<size_t>(
+      batchCount * queryTokens * queryHeads * valueDimension);
 
   std::vector<float> query(queryElements);
   for (size_t index = 0; index < query.size(); ++index) {
@@ -157,7 +168,22 @@ bool runCase(int64_t batchCount, int64_t queryTokens, int64_t queryHeads,
 
   std::vector<uint16_t> key(cacheElements);
   std::vector<uint16_t> value(cacheElements);
-  for (int64_t batch = 0; batch < batchCount; ++batch) {
+  if (latent) {
+    // The keys' cache, its values on the scale of the others'.
+    for (int64_t batch = 0; batch < batchCount; ++batch)
+      for (int64_t token = 0; token < cacheCapacity; ++token)
+        for (int64_t head = 0; head < kvHeads; ++head)
+          for (int64_t channel = 0; channel < headDimension; ++channel) {
+            const size_t index =
+                cacheOffset(batch, token, head, channel, cacheCapacity,
+                            kvHeads, headDimension);
+            const float phase = static_cast<float>(13 * batch + 17 * token +
+                                                   23 * head + 3 * channel);
+            key[index] = floatToHalfBits(0.2F * std::sin(phase * 0.011F) +
+                                         0.01F * (channel % 5));
+          }
+  }
+  for (int64_t batch = 0; batch < batchCount && !latent; ++batch) {
     for (int64_t token = 0; token < cacheCapacity; ++token) {
       for (int64_t head = 0; head < kvHeads; ++head) {
         for (int64_t channel = 0; channel < headDimension; ++channel) {
@@ -193,17 +219,24 @@ bool runCase(int64_t batchCount, int64_t queryTokens, int64_t queryHeads,
     }
   }
 
+  std::vector<float> sinks;
+  if (withSinks) {
+    sinks.resize(static_cast<size_t>(queryHeads));
+    for (size_t head = 0; head < sinks.size(); ++head)
+      sinks[head] = 1.5F * std::sin(static_cast<float>(head) * 0.7F);
+  }
   const float scale = 1.0F / std::sqrt(static_cast<float>(headDimension));
   const std::vector<float> expected = referenceAttention(
-      query, key, value, mask, batchCount, queryTokens, queryHeads, kvHeads,
-      cacheCapacity, headDimension, maskBatchCount, scale);
+      query, key, latent ? key : value, mask, batchCount, queryTokens,
+      queryHeads, kvHeads, cacheCapacity, headDimension, valueDimension,
+      headDimension, maskBatchCount, scale, sinks);
   constexpr size_t guardElements = 11;
   std::vector<float> actual(outputElements + guardElements, kGuard);
 
   const size_t scratchBytes = std::max<size_t>(
       1, hip_token_major_gqa_scratch_size(
              batchCount, queryTokens, queryHeads, kvHeads, cacheCapacity,
-             headDimension));
+             headDimension, valueDimension));
   DeviceBuffer queryDevice(query.size() * sizeof(float));
   DeviceBuffer keyDevice(key.size() * sizeof(uint16_t));
   DeviceBuffer valueDevice(value.size() * sizeof(uint16_t));
@@ -213,9 +246,10 @@ bool runCase(int64_t batchCount, int64_t queryTokens, int64_t queryHeads,
   DeviceBuffer writtenRowsDevice(writtenRows.empty()
                                      ? sizeof(int64_t)
                                      : writtenRows.size() * sizeof(int64_t));
+  DeviceBuffer sinksDevice(std::max<size_t>(1, sinks.size()) * sizeof(float));
   if (!queryDevice.get() || !keyDevice.get() || !valueDevice.get() ||
       !maskDevice.get() || !outputDevice.get() || !scratchDevice.get() ||
-      !writtenRowsDevice.get()) {
+      !writtenRowsDevice.get() || !sinksDevice.get()) {
     std::fprintf(stderr, "ggml_flash_attention_test: %s allocation failed\n",
                  name);
     return false;
@@ -239,6 +273,11 @@ bool runCase(int64_t batchCount, int64_t queryTokens, int64_t queryHeads,
                 "output H2D")) {
     return false;
   }
+  if (!sinks.empty() &&
+      !checkHip(hipMemcpy(sinksDevice.get(), sinks.data(),
+                          sinks.size() * sizeof(float), hipMemcpyHostToDevice),
+                "sinks H2D"))
+    return false;
   if (!writtenRows.empty() &&
       !checkHip(hipMemcpy(writtenRowsDevice.get(), writtenRows.data(),
                           writtenRows.size() * sizeof(int64_t),
@@ -249,14 +288,16 @@ bool runCase(int64_t batchCount, int64_t queryTokens, int64_t queryHeads,
 
   const int status = hip_token_major_gqa(
       nullptr, static_cast<const float *>(queryDevice.get()), keyDevice.get(),
-      valueDevice.get(), maskDevice.get(),
+      latent ? keyDevice.get() : valueDevice.get(), maskDevice.get(),
       static_cast<float *>(outputDevice.get()), batchCount, queryTokens,
       queryHeads, kvHeads, cacheCapacity,
       writtenRows.empty()
           ? nullptr
           : static_cast<const int64_t *>(writtenRowsDevice.get()),
-      static_cast<int64_t>(writtenRows.size()), headDimension, maskBatchCount,
-      scale, scratchDevice.get(), scratchBytes);
+      static_cast<int64_t>(writtenRows.size()), headDimension, valueDimension,
+      headDimension, maskBatchCount, scale,
+      sinks.empty() ? nullptr : static_cast<const float *>(sinksDevice.get()),
+      scratchDevice.get(), scratchBytes);
   if (status != hipSuccess ||
       !checkHip(hipMemcpy(actual.data(), outputDevice.get(),
                           actual.size() * sizeof(float), hipMemcpyDeviceToHost),
@@ -307,8 +348,9 @@ bool testRejectedArguments() {
     return hip_token_major_gqa(
         nullptr, f32, buffer.get(), buffer.get(), mask,
         static_cast<float *>(buffer.get()), /*B=*/1, /*T=*/1, heads, kvHeads,
-        /*C=*/8, writtenRows, writtenRowCount, headDimension, /*maskB=*/1,
-        scale, buffer.get(), scratchBytes);
+        /*C=*/8, writtenRows, writtenRowCount, headDimension, headDimension,
+        headDimension, /*maskB=*/1, scale, /*sinks=*/nullptr, buffer.get(),
+        scratchBytes);
   };
   const void *mask = buffer.get();
   return invoke(/*H=*/7, /*G=*/2, /*D=*/64, 1.0F, 1 << 16, mask, nullptr, 0) !=
@@ -323,7 +365,15 @@ bool testRejectedArguments() {
                 0) != 0 &&
          invoke(/*H=*/8, /*G=*/2, /*D=*/64, 1.0F, 1 << 16, mask, nullptr, 1) !=
              0 &&
-         invoke(/*H=*/8, /*G=*/2, /*D=*/64, 1.0F, 1 << 16, mask, &row, 0) != 0;
+         invoke(/*H=*/8, /*G=*/2, /*D=*/64, 1.0F, 1 << 16, mask, &row, 0) != 0 &&
+         // Latent attention's widths with fewer than 32 query heads a key
+         // head.
+         hip_token_major_gqa(nullptr, f32, buffer.get(), buffer.get(), mask,
+                             static_cast<float *>(buffer.get()), /*B=*/1,
+                             /*T=*/1, /*H=*/8, /*G=*/2, /*C=*/256, nullptr, 0,
+                             /*D=*/320, /*Dv=*/256, /*W=*/320, /*maskB=*/1,
+                             1.0F, /*sinks=*/nullptr, buffer.get(),
+                             1 << 16) != 0;
 }
 
 } // namespace
@@ -366,6 +416,14 @@ int main() {
   const bool wideDecode =
       runCase(/*B=*/1, /*T=*/1, /*H=*/16, /*G=*/2, /*C=*/33, /*D=*/256,
               /*maskB=*/1, /*fullyMasked=*/false, "D=256 decode");
+  // Gemma 4's 512-wide global heads, grouped over their key head (no
+  // one-column 512 instance): a decode step and a prompt.
+  const bool widestDecode =
+      runCase(/*B=*/1, /*T=*/1, /*H=*/16, /*G=*/8, /*C=*/512, /*D=*/512,
+              /*maskB=*/1, /*fullyMasked=*/false, "D=512 decode");
+  const bool widestPrefill =
+      runCase(/*B=*/1, /*T=*/21, /*H=*/16, /*G=*/8, /*C=*/256, /*D=*/512,
+              /*maskB=*/1, /*fullyMasked=*/false, "D=512 prefill");
   // The rows a cache update just wrote bound the keys the kernel reads; the
   // mask lets the single decode token see through row 3, and the last prefill
   // token through row 7.
@@ -377,11 +435,33 @@ int main() {
       runCase(/*B=*/1, /*T=*/3, /*H=*/4, /*G=*/2, /*C=*/64, /*D=*/64,
               /*maskB=*/1, /*fullyMasked=*/false, "written-rows prefill",
               /*writtenRows=*/{5, 6, 7});
+  // gpt-oss's attention: a sink per query head, eight query heads a KV head.
+  const bool sinksDecode =
+      runCase(/*B=*/1, /*T=*/1, /*H=*/64, /*G=*/8, /*C=*/256, /*D=*/64,
+              /*maskB=*/1, /*fullyMasked=*/false, "sinks decode",
+              /*writtenRows=*/{}, /*withSinks=*/true);
+  const bool sinksPrefill =
+      runCase(/*B=*/1, /*T=*/40, /*H=*/64, /*G=*/8, /*C=*/256, /*D=*/64,
+              /*maskB=*/1, /*fullyMasked=*/true, "sinks prefill",
+              /*writtenRows=*/{}, /*withSinks=*/true);
+  // Mistral Small 4's latent attention: 320-wide keys, the first 256
+  // columns of each its values, 32 query heads a key head.
+  const bool latentDecode =
+      runCase(/*B=*/1, /*T=*/1, /*H=*/32, /*G=*/1, /*C=*/512, /*D=*/320,
+              /*maskB=*/1, /*fullyMasked=*/false, "latent decode",
+              /*writtenRows=*/{}, /*withSinks=*/false,
+              /*latentValueDimension=*/256);
+  const bool latentPrefill =
+      runCase(/*B=*/1, /*T=*/7, /*H=*/32, /*G=*/1, /*C=*/256, /*D=*/320,
+              /*maskB=*/1, /*fullyMasked=*/true, "latent prefill",
+              /*writtenRows=*/{}, /*withSinks=*/false,
+              /*latentValueDimension=*/256);
   const bool rejected = testRejectedArguments();
   return decode && fullyMaskedDecode && prefill && tiledHeads && llamaDecode &&
                  llamaPrefill && paddedGroupDecode && paddedWideGroupDecode &&
-                 wideDecode && writtenRowsDecode &&
-                 writtenRowsPrefill && rejected
+                 wideDecode && widestDecode && widestPrefill &&
+                 writtenRowsDecode && writtenRowsPrefill && sinksDecode &&
+                 sinksPrefill && latentDecode && latentPrefill && rejected
              ? 0
              : 1;
 }

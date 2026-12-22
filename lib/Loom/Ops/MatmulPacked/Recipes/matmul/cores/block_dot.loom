@@ -1,0 +1,513 @@
+// Copyright (C) 2026 Advanced Micro Devices, Inc. All rights reserved.
+// Licensed under the MIT License.
+
+// A wave distributes complete native blocks over groups of four/eight lanes.
+// This core defines traversal, tail checks and reduction. Format-specific block
+// contractions define decoding and cache lifetimes. F32 policies preserve
+// separate product rounding. Explicit F16 operands use ordered F32 FMA.
+// Products of finite F16 values are exact in F32.
+// The format is a compile-time argument; inline expansion and specialization
+// leave only the selected block contraction in the generated kernel.
+// The caller supplies complete native blocks and valid row/column indices.
+// be counts weights per block; bs and ps count bytes. K and activation offsets count elements.
+// These helpers allocate no shared storage and perform no collective operations.
+// The kernel completes the cross-lane reduction and owns all output stores.
+func.decl pure @hip_matmul_f32_row_packet_decode() -> (i1)
+// Block-scope decoder entries (Formats/Recipes/quantization/ggml/packet.loom).
+func.decl @hip_block_open(%format: index, %s: index, %b: view<[%s]xi8>,
+    %within: index, %reuse_codes: i1, %valid: i1) -> (vector<4xi32>, i32, f32)
+func.decl @hip_block_advance(%format: index, %s: index, %b: view<[%s]xi8>,
+    %words: vector<4xi32>, %word: i32, %scale: f32, %stage: index, %within: index,
+    %valid: i1) -> (vector<4xi32>, i32, f32)
+func.decl pure @hip_block_packets(%format: index, %half_storage: i1,
+    %whole_row: i1, %reuse_codes: i1, %within: index, %stride: index)
+    -> (index, index, i1, i1, i1, i1)
+func.decl @hip_block_decode(%format: index, %s: index, %b: view<[%s]xi8>,
+    %words: vector<4xi32>, %word: i32, %scale: f32, %stage: index, %within: index,
+    %e0: index, %e1: index, %p: index, %ts: index, %t: view<[%ts]xi8>, %half_storage: i1,
+    %half_operands: i1, %packed_coefficients: i1, %row_packet_decode: i1,
+    %single_column: i1, %adjacent: i1, %reuse_codes: i1) -> (vector<4xf32>)
+
+// Expose individual F16 components to mixed-source FMA selection.
+// The caller must already have selected F16 storage and arithmetic.
+// as is the accessible row length; row_origin counts F16 elements from the buffer base.
+// The caller proves that all four elements at i fit the row.
+func.def public inline @hip_load_f16_components4(%as: index,
+    %row_origin: index, %i: index, %a: buffer) -> (vector<4xf32>) {
+  %half_bytes = index.constant 2 : offset
+  %row_offset = index.scale %row_origin, %half_bytes : index, offset -> offset
+  %row = buffer.view %a[%row_offset] : buffer -> view<[%as]xf16>
+  %half = vector.load %row[%i] : view<[%as]xf16> -> vector<4xf16>
+  %h0 = vector.extract %half[0] : vector<4xf16> -> f16
+  %h1 = vector.extract %half[1] : vector<4xf16> -> f16
+  %h2 = vector.extract %half[2] : vector<4xf16> -> f16
+  %h3 = vector.extract %half[3] : vector<4xf16> -> f16
+  %a0 = scalar.extf %h0 : f16 to f32
+  %a1 = scalar.extf %h1 : f16 to f32
+  %a2 = scalar.extf %h2 : f16 to f32
+  %a3 = scalar.extf %h3 : f16 to f32
+  %values = vector.from_elements %a0, %a1, %a2, %a3 : vector<4xf32>
+  func.return %values : vector<4xf32>
+}
+
+// Values must represent F16 operands; finite products are exact in F32.
+// Each component addition still rounds before its next packet update.
+func.def public inline @hip_f16_scalar_fma4(%a: vector<4xf32>,
+    %w: vector<4xf32>, %acc: vector<4xf32>) -> (vector<4xf32>) {
+  %a0 = vector.extract %a[0] : vector<4xf32> -> f32
+  %a1 = vector.extract %a[1] : vector<4xf32> -> f32
+  %a2 = vector.extract %a[2] : vector<4xf32> -> f32
+  %a3 = vector.extract %a[3] : vector<4xf32> -> f32
+  %w0 = vector.extract %w[0] : vector<4xf32> -> f32
+  %w1 = vector.extract %w[1] : vector<4xf32> -> f32
+  %w2 = vector.extract %w[2] : vector<4xf32> -> f32
+  %w3 = vector.extract %w[3] : vector<4xf32> -> f32
+  %c0 = vector.extract %acc[0] : vector<4xf32> -> f32
+  %c1 = vector.extract %acc[1] : vector<4xf32> -> f32
+  %c2 = vector.extract %acc[2] : vector<4xf32> -> f32
+  %c3 = vector.extract %acc[3] : vector<4xf32> -> f32
+  %r0 = scalar.fmaf %a0, %w0, %c0 : f32
+  %r1 = scalar.fmaf %a1, %w1, %c1 : f32
+  %r2 = scalar.fmaf %a2, %w2, %c2 : f32
+  %r3 = scalar.fmaf %a3, %w3, %c3 : f32
+  %result = vector.from_elements %r0, %r1, %r2, %r3 : vector<4xf32>
+  func.return %result : vector<4xf32>
+}
+
+// Storage selection specializes away. F16 storage is widened exactly; it does
+// not authorize rounding decoded weights or changing F32 multiply/add semantics.
+// For F16 storage, as is the row-view length; for F32 storage, it is the root-view length.
+// row_origin and i count elements, not bytes. Neither branch masks a partial packet.
+func.def public inline @hip_load_activation4(%half_storage: i1, %as: index,
+    %row_origin: index, %i: index, %a: buffer) -> (vector<4xf32>) {
+  %values = scf.if %half_storage -> (vector<4xf32>) {
+    %half_bytes = index.constant 2 : offset
+    %row_offset = index.scale %row_origin, %half_bytes : index, offset -> offset
+    %row = buffer.view %a[%row_offset] : buffer -> view<[%as]xf16>
+    %half = vector.load %row[%i] : view<[%as]xf16> -> vector<4xf16>
+    %wide = vector.extf %half : vector<4xf16> to vector<4xf32>
+    scf.yield %wide : vector<4xf32>
+  } else {
+    // Preserve the complete static F32 projection so native command preparation
+    // can prove the required root extent, including when only one row is read.
+    %origin = index.constant 0 : offset
+    %input = buffer.view %a[%origin] : buffer -> view<[%as]xf32>
+    %element = index.add %row_origin, %i : index
+    %wide = vector.load %input[%element] : view<[%as]xf32> -> vector<4xf32>
+    scf.yield %wide : vector<4xf32>
+  }
+  func.return %values : vector<4xf32>
+}
+
+// The row offset and row extent are separate contracts. Dynamic M selects a
+// row through launch geometry; the per-row vector load is bounded by static K.
+// Unlike hip_load_activation4, both storage paths form a row_size-element view of one row.
+// Runtime-row callers supply static K as row_size and the current row's element offset.
+func.def public inline @hip_load_activation_row4(%half_storage: i1, %row_size: index,
+    %row_origin: index, %i: index, %a: buffer) -> (vector<4xf32>) {
+  %values = scf.if %half_storage -> (vector<4xf32>) {
+    // Scalar widening exposes the stored halves to mixed-source FMA selection.
+    %half = func.call @hip_load_f16_components4(%row_size, %row_origin, %i, %a) : (index, index, index, buffer) -> (vector<4xf32>)
+    scf.yield %half : vector<4xf32>
+  } else {
+    %element_bytes = index.constant 4 : offset
+    %row_offset = index.scale %row_origin, %element_bytes : index, offset -> offset
+    %row = buffer.view %a[%row_offset] : buffer -> view<[%row_size]xf32>
+    %wide = vector.load %row[%i] : view<[%row_size]xf32> -> vector<4xf32>
+    scf.yield %wide : vector<4xf32>
+  }
+  func.return %values : vector<4xf32>
+}
+
+// Arithmetic is independent of activation storage. F16 operands round before
+// the F32 product; false preserves the existing separately rounded F32 path.
+func.def public inline @hip_product4(%half_operands: i1, %activation: vector<4xf32>,
+    %weight: vector<4xf32>) -> (vector<4xf32>) {
+  %product = scf.if %half_operands -> (vector<4xf32>) {
+    %a_half = vector.fptrunc %activation : vector<4xf32> to vector<4xf16>
+    %w_half = vector.fptrunc %weight : vector<4xf32> to vector<4xf16>
+    %a = vector.extf %a_half : vector<4xf16> to vector<4xf32>
+    %w = vector.extf %w_half : vector<4xf16> to vector<4xf32>
+    %value = vector.mulf %a, %w : vector<4xf32>
+    scf.yield %value : vector<4xf32>
+  } else {
+    %value = vector.mulf %activation, %weight : vector<4xf32>
+    scf.yield %value : vector<4xf32>
+  }
+  func.return %product : vector<4xf32>
+}
+
+// Keep each rounded half visible to mixed-source FMA selection. Scalar
+// conversion avoids packing the halves into a temporary vector and widening
+// them again before the scalar updates.
+func.def public inline @hip_round_f16_components4(%values: vector<4xf32>) -> (vector<4xf32>) {
+  %a0 = vector.extract %values[0] : vector<4xf32> -> f32
+  %a1 = vector.extract %values[1] : vector<4xf32> -> f32
+  %a2 = vector.extract %values[2] : vector<4xf32> -> f32
+  %a3 = vector.extract %values[3] : vector<4xf32> -> f32
+  %h0 = scalar.fptrunc %a0 : f32 to f16
+  %h1 = scalar.fptrunc %a1 : f32 to f16
+  %h2 = scalar.fptrunc %a2 : f32 to f16
+  %h3 = scalar.fptrunc %a3 : f32 to f16
+  %v0 = scalar.extf %h0 : f16 to f32
+  %v1 = scalar.extf %h1 : f16 to f32
+  %v2 = scalar.extf %h2 : f16 to f32
+  %v3 = scalar.extf %h3 : f16 to f32
+  %rounded = vector.from_elements %v0, %v1, %v2, %v3 : vector<4xf32>
+  func.return %rounded : vector<4xf32>
+}
+
+// A finite F16 product is exact in F32. FMA therefore preserves the separate
+// product/add result while avoiding a materialized product. Keep each component
+// update in order; the F32 operand policy still rounds its product separately.
+func.def public inline @hip_accumulate4(%half_operands: i1,
+    %activation: vector<4xf32>, %weight: vector<4xf32>,
+    %accumulator: vector<4xf32>) -> (vector<4xf32>) {
+  %sum = scf.if %half_operands -> (vector<4xf32>) {
+    %a = func.call @hip_round_f16_components4(%activation) : (vector<4xf32>) -> (vector<4xf32>)
+    %w = func.call @hip_round_f16_components4(%weight) : (vector<4xf32>) -> (vector<4xf32>)
+    %value = func.call @hip_f16_scalar_fma4(%a, %w, %accumulator) : (vector<4xf32>, vector<4xf32>, vector<4xf32>) -> (vector<4xf32>)
+    scf.yield %value : vector<4xf32>
+  } else {
+    %product = vector.mulf %activation, %weight : vector<4xf32>
+    %value = vector.addf %accumulator, %product : vector<4xf32>
+    scf.yield %value : vector<4xf32>
+  }
+  func.return %sum : vector<4xf32>
+}
+
+func.def public inline @hip_dot_native_block(%format: index, %large_grid: i1, %full_column_group: i1, %k: index, %row: index, %col: index,
+    %lane: index, %wave_width: index, %as: index, %ps: index, %bs: index, %ts: index, %be: index,
+    %outer_unroll: index, %half_storage: i1, %half_operands: i1,
+    %a: buffer, %b: view<[%ps]xi8>, %t: view<[%ts]xi8>) -> (f32) {
+  %eight = index.constant 8 : index
+  %sum = func.call @hip_dot_native_block_scheduled(%format, %large_grid, %full_column_group, %k, %row, %col, %lane,
+      %wave_width, %as, %ps, %bs, %ts, %be, %outer_unroll, %eight, %half_storage,
+      %half_operands, %a, %b, %t) : (index, i1, i1, index, index, index, index, index, index,
+      index, index, index, index, index, index, i1, i1, buffer, view<[%ps]xi8>, view<[%ts]xi8>) -> (f32)
+  func.return %sum : f32
+}
+
+// K32 blocks use four lanes. The caller selects the lane count for larger blocks.
+// The lane count must divide the wave; two four-value packets must fit at each stride.
+// Q4_K, Q5_K and Q6_K have a fixed lane layout and must retain eight lanes.
+// Lane groups advance through blocks in ascending tiles, skipping absent blocks in the last tile.
+// Each lane accumulates four component chains. Return (c0+c1)+(c2+c3) before the kernel's subgroup reduction.
+// outer_unroll is a static schedule choice; it does not change accumulator order.
+func.def public inline @hip_dot_native_block_scheduled(%format: index, %large_grid: i1, %full_column_group: i1, %k: index, %row: index, %col: index,
+    %lane: index, %wave_width: index, %as: index, %ps: index, %bs: index, %ts: index, %be: index,
+    %outer_unroll: index, %large_block_lanes: index, %half_storage: i1, %half_operands: i1,
+    %a: buffer, %b: view<[%ps]xi8>, %t: view<[%ts]xi8>) -> (f32) {
+  %c0 = index.constant 0 : index
+  %c1 = index.constant 1 : index
+  %c4 = index.constant 4 : index
+  %c32 = index.constant 32 : index
+  %small = index.cmp eq, %be, %c32 : index
+  %lanes_per_block = scf.select %small, %c4, %large_block_lanes : index
+  %blocks_per_wave = index.div %wave_width, %lanes_per_block : index
+  %round = index.sub %blocks_per_wave, %c1 : index
+  %stride = index.mul %lanes_per_block, %c4 : index
+  %lane_block = index.div %lane, %lanes_per_block : index
+  %lane_packet = index.rem %lane, %lanes_per_block : index
+  %within = index.mul %lane_packet, %c4 : index
+  %blocks = index.div %k, %be : index
+  %rounded = index.add %blocks, %round : index
+  %tiles = index.div %rounded, %blocks_per_wave : index
+  %row_origin = index.mul %row, %k : index
+  // A short reduction or a narrow column grid favors individual packet
+  // reads. Longer traversals on a full grid can amortize a whole-block load.
+  %multiple_tiles = index.cmp ugt, %tiles, %c1 : index
+  %single_column = scalar.constant true : i1
+  %reuse_row_block = scalar.andi %large_grid, %multiple_tiles : i1
+  // This traversal must carry a lane-validity mask when its last wave is
+  // incomplete. The decoder can select compact packets for these reductions.
+  %residual = index.rem %blocks, %blocks_per_wave : index
+  %partial = index.cmp ne, %residual, %c0 : index
+  %mixed_tiles = scalar.andi %multiple_tiles, %partial : i1
+  %packed_coefficients = scalar.andi %half_operands, %mixed_tiles : i1
+  %zero = vector.splatf 0.0 : vector<4xf32>
+  %sum = scf.for %tile = [%c0 to %tiles step %c1](%acc = %zero : vector<4xf32>) -> (vector<4xf32>) unroll(%outer_unroll) {
+    %packet = index.madd %tile, %blocks_per_wave, %lane_block : index
+    %valid = index.cmp ult, %packet, %blocks : index
+    %next = scf.if %valid -> (vector<4xf32>) {
+      %block_index = index.madd %col, %blocks, %packet : index
+      %offset = index.mul %block_index, %bs : index
+      %packed = view.subview %b[%offset] : view<[%ps]xi8> -> view<[%bs]xi8>
+      %block_sum = func.call @hip_dot_block(%format, %k, %bs, %ts, %be, %packet, %within, %stride, %half_storage, %half_operands, %full_column_group, %single_column, %reuse_row_block, %packed_coefficients, %row_origin, %packed, %t, %a, %acc) : (index, index, index, index, index, index, index, index, i1, i1, i1, i1, i1, i1, index, view<[%bs]xi8>, view<[%ts]xi8>, buffer, vector<4xf32>) -> (vector<4xf32>)
+      scf.yield %block_sum : vector<4xf32>
+    } else { scf.yield %acc : vector<4xf32> }
+    scf.yield %next : vector<4xf32>
+  }
+  %v0 = vector.extract %sum[0] : vector<4xf32> -> f32
+  %v1 = vector.extract %sum[1] : vector<4xf32> -> f32
+  %v2 = vector.extract %sum[2] : vector<4xf32> -> f32
+  %v3 = vector.extract %sum[3] : vector<4xf32> -> f32
+  %s01 = scalar.addf %v0, %v1 : f32
+  %s23 = scalar.addf %v2, %v3 : f32
+  %result = scalar.addf %s01, %s23 : f32
+  func.return %result : f32
+}
+
+// tile_rows (2, 4 or 8, static) activation rows share one traversal of a
+// column's packed blocks. Each row keeps the exact lane mapping, packet order
+// and accumulator chains of hip_dot_native_block_scheduled, so every row's
+// result is bitwise identical to the single-row core with the same operand
+// policy. Each row contracts the same packed view. Inlining exposes these
+// common weight loads and decoder expressions for reuse across rows. Slots at
+// or past tile_rows specialize away and return zero. live_rows (1..tile_rows,
+// the same for the whole wave) counts the tile's rows that exist; slots at or
+// past it skip their contraction and return zero, so a partial last tile does
+// no work for missing rows. The caller supplies valid (clamped) row indices
+// for those slots and masks their stores.
+func.def public inline @hip_dot_native_block_rows(%format: index, %k: index, %tile_rows: index, %live_rows: index,
+    %row0: index, %row1: index, %row2: index, %row3: index, %row4: index, %row5: index, %row6: index, %row7: index, %col: index,
+    %lane: index, %wave_width: index, %ps: index, %bs: index, %ts: index, %be: index,
+    %outer_unroll: index, %large_block_lanes: index, %half_storage: i1, %half_operands: i1,
+    %a: buffer, %b: view<[%ps]xi8>, %t: view<[%ts]xi8>) -> (f32, f32, f32, f32, f32, f32, f32, f32) {
+  %c0 = index.constant 0 : index
+  %c1 = index.constant 1 : index
+  %c4 = index.constant 4 : index
+  %c32 = index.constant 32 : index
+  %single_column = scalar.constant true : i1
+  %single_row = index.cmp eq, %tile_rows, %c1 : index
+  %packed_coefficients = scalar.constant false : i1
+  %index1 = index.constant 1 : index
+  %slot1_static = index.cmp ult, %index1, %tile_rows : index
+  %slot1_live = index.cmp ult, %index1, %live_rows : index
+  %slot1 = scalar.andi %slot1_static, %slot1_live : i1
+  %index2 = index.constant 2 : index
+  %slot2_static = index.cmp ult, %index2, %tile_rows : index
+  %slot2_live = index.cmp ult, %index2, %live_rows : index
+  %slot2 = scalar.andi %slot2_static, %slot2_live : i1
+  %index3 = index.constant 3 : index
+  %slot3_static = index.cmp ult, %index3, %tile_rows : index
+  %slot3_live = index.cmp ult, %index3, %live_rows : index
+  %slot3 = scalar.andi %slot3_static, %slot3_live : i1
+  %index4 = index.constant 4 : index
+  %slot4_static = index.cmp ult, %index4, %tile_rows : index
+  %slot4_live = index.cmp ult, %index4, %live_rows : index
+  %slot4 = scalar.andi %slot4_static, %slot4_live : i1
+  %index5 = index.constant 5 : index
+  %slot5_static = index.cmp ult, %index5, %tile_rows : index
+  %slot5_live = index.cmp ult, %index5, %live_rows : index
+  %slot5 = scalar.andi %slot5_static, %slot5_live : i1
+  %index6 = index.constant 6 : index
+  %slot6_static = index.cmp ult, %index6, %tile_rows : index
+  %slot6_live = index.cmp ult, %index6, %live_rows : index
+  %slot6 = scalar.andi %slot6_static, %slot6_live : i1
+  %index7 = index.constant 7 : index
+  %slot7_static = index.cmp ult, %index7, %tile_rows : index
+  %slot7_live = index.cmp ult, %index7, %live_rows : index
+  %slot7 = scalar.andi %slot7_static, %slot7_live : i1
+  %small = index.cmp eq, %be, %c32 : index
+  %lanes_per_block = scf.select %small, %c4, %large_block_lanes : index
+  %blocks_per_wave = index.div %wave_width, %lanes_per_block : index
+  %round = index.sub %blocks_per_wave, %c1 : index
+  %stride = index.mul %lanes_per_block, %c4 : index
+  %lane_block = index.div %lane, %lanes_per_block : index
+  %lane_packet = index.rem %lane, %lanes_per_block : index
+  %within = index.mul %lane_packet, %c4 : index
+  %blocks = index.div %k, %be : index
+  %rounded = index.add %blocks, %round : index
+  %tiles = index.div %rounded, %blocks_per_wave : index
+  %origin0 = index.mul %row0, %k : index
+  %origin1 = index.mul %row1, %k : index
+  %origin2 = index.mul %row2, %k : index
+  %origin3 = index.mul %row3, %k : index
+  %origin4 = index.mul %row4, %k : index
+  %origin5 = index.mul %row5, %k : index
+  %origin6 = index.mul %row6, %k : index
+  %origin7 = index.mul %row7, %k : index
+  %zero = vector.splatf 0.0 : vector<4xf32>
+  %sum0, %sum1, %sum2, %sum3, %sum4, %sum5, %sum6, %sum7 = scf.for %tile = [%c0 to %tiles step %c1](%acc0 = %zero : vector<4xf32>, %acc1 = %zero : vector<4xf32>, %acc2 = %zero : vector<4xf32>, %acc3 = %zero : vector<4xf32>, %acc4 = %zero : vector<4xf32>, %acc5 = %zero : vector<4xf32>, %acc6 = %zero : vector<4xf32>, %acc7 = %zero : vector<4xf32>) -> (vector<4xf32>, vector<4xf32>, vector<4xf32>, vector<4xf32>, vector<4xf32>, vector<4xf32>, vector<4xf32>, vector<4xf32>) unroll(%outer_unroll) {
+    %packet = index.madd %tile, %blocks_per_wave, %lane_block : index
+    %valid = index.cmp ult, %packet, %blocks : index
+    %next0, %next1, %next2, %next3, %next4, %next5, %next6, %next7 = scf.if %valid -> (vector<4xf32>, vector<4xf32>, vector<4xf32>, vector<4xf32>, vector<4xf32>, vector<4xf32>, vector<4xf32>, vector<4xf32>) {
+      %block_index = index.madd %col, %blocks, %packet : index
+      %offset = index.mul %block_index, %bs : index
+      %packed = view.subview %b[%offset] : view<[%ps]xi8> -> view<[%bs]xi8>
+      %block0 = func.call @hip_dot_block(%format, %k, %bs, %ts, %be, %packet, %within, %stride, %half_storage, %half_operands, %single_row, %single_column, %single_row, %packed_coefficients, %origin0, %packed, %t, %a, %acc0) : (index, index, index, index, index, index, index, index, i1, i1, i1, i1, i1, i1, index, view<[%bs]xi8>, view<[%ts]xi8>, buffer, vector<4xf32>) -> (vector<4xf32>)
+      %block1 = scf.if %slot1 -> (vector<4xf32>) {
+        %value = func.call @hip_dot_block(%format, %k, %bs, %ts, %be, %packet, %within, %stride, %half_storage, %half_operands, %single_row, %single_column, %single_row, %packed_coefficients, %origin1, %packed, %t, %a, %acc1) : (index, index, index, index, index, index, index, index, i1, i1, i1, i1, i1, i1, index, view<[%bs]xi8>, view<[%ts]xi8>, buffer, vector<4xf32>) -> (vector<4xf32>)
+        scf.yield %value : vector<4xf32>
+      } else {
+        scf.yield %acc1 : vector<4xf32>
+      }
+      %block2 = scf.if %slot2 -> (vector<4xf32>) {
+        %value = func.call @hip_dot_block(%format, %k, %bs, %ts, %be, %packet, %within, %stride, %half_storage, %half_operands, %single_row, %single_column, %single_row, %packed_coefficients, %origin2, %packed, %t, %a, %acc2) : (index, index, index, index, index, index, index, index, i1, i1, i1, i1, i1, i1, index, view<[%bs]xi8>, view<[%ts]xi8>, buffer, vector<4xf32>) -> (vector<4xf32>)
+        scf.yield %value : vector<4xf32>
+      } else {
+        scf.yield %acc2 : vector<4xf32>
+      }
+      %block3 = scf.if %slot3 -> (vector<4xf32>) {
+        %value = func.call @hip_dot_block(%format, %k, %bs, %ts, %be, %packet, %within, %stride, %half_storage, %half_operands, %single_row, %single_column, %single_row, %packed_coefficients, %origin3, %packed, %t, %a, %acc3) : (index, index, index, index, index, index, index, index, i1, i1, i1, i1, i1, i1, index, view<[%bs]xi8>, view<[%ts]xi8>, buffer, vector<4xf32>) -> (vector<4xf32>)
+        scf.yield %value : vector<4xf32>
+      } else {
+        scf.yield %acc3 : vector<4xf32>
+      }
+      %block4 = scf.if %slot4 -> (vector<4xf32>) {
+        %value = func.call @hip_dot_block(%format, %k, %bs, %ts, %be, %packet, %within, %stride, %half_storage, %half_operands, %single_row, %single_column, %single_row, %packed_coefficients, %origin4, %packed, %t, %a, %acc4) : (index, index, index, index, index, index, index, index, i1, i1, i1, i1, i1, i1, index, view<[%bs]xi8>, view<[%ts]xi8>, buffer, vector<4xf32>) -> (vector<4xf32>)
+        scf.yield %value : vector<4xf32>
+      } else {
+        scf.yield %acc4 : vector<4xf32>
+      }
+      %block5 = scf.if %slot5 -> (vector<4xf32>) {
+        %value = func.call @hip_dot_block(%format, %k, %bs, %ts, %be, %packet, %within, %stride, %half_storage, %half_operands, %single_row, %single_column, %single_row, %packed_coefficients, %origin5, %packed, %t, %a, %acc5) : (index, index, index, index, index, index, index, index, i1, i1, i1, i1, i1, i1, index, view<[%bs]xi8>, view<[%ts]xi8>, buffer, vector<4xf32>) -> (vector<4xf32>)
+        scf.yield %value : vector<4xf32>
+      } else {
+        scf.yield %acc5 : vector<4xf32>
+      }
+      %block6 = scf.if %slot6 -> (vector<4xf32>) {
+        %value = func.call @hip_dot_block(%format, %k, %bs, %ts, %be, %packet, %within, %stride, %half_storage, %half_operands, %single_row, %single_column, %single_row, %packed_coefficients, %origin6, %packed, %t, %a, %acc6) : (index, index, index, index, index, index, index, index, i1, i1, i1, i1, i1, i1, index, view<[%bs]xi8>, view<[%ts]xi8>, buffer, vector<4xf32>) -> (vector<4xf32>)
+        scf.yield %value : vector<4xf32>
+      } else {
+        scf.yield %acc6 : vector<4xf32>
+      }
+      %block7 = scf.if %slot7 -> (vector<4xf32>) {
+        %value = func.call @hip_dot_block(%format, %k, %bs, %ts, %be, %packet, %within, %stride, %half_storage, %half_operands, %single_row, %single_column, %single_row, %packed_coefficients, %origin7, %packed, %t, %a, %acc7) : (index, index, index, index, index, index, index, index, i1, i1, i1, i1, i1, i1, index, view<[%bs]xi8>, view<[%ts]xi8>, buffer, vector<4xf32>) -> (vector<4xf32>)
+        scf.yield %value : vector<4xf32>
+      } else {
+        scf.yield %acc7 : vector<4xf32>
+      }
+      scf.yield %block0, %block1, %block2, %block3, %block4, %block5, %block6, %block7 : vector<4xf32>, vector<4xf32>, vector<4xf32>, vector<4xf32>, vector<4xf32>, vector<4xf32>, vector<4xf32>, vector<4xf32>
+    } else {
+      scf.yield %acc0, %acc1, %acc2, %acc3, %acc4, %acc5, %acc6, %acc7 : vector<4xf32>, vector<4xf32>, vector<4xf32>, vector<4xf32>, vector<4xf32>, vector<4xf32>, vector<4xf32>, vector<4xf32>
+    }
+    scf.yield %next0, %next1, %next2, %next3, %next4, %next5, %next6, %next7 : vector<4xf32>, vector<4xf32>, vector<4xf32>, vector<4xf32>, vector<4xf32>, vector<4xf32>, vector<4xf32>, vector<4xf32>
+  }
+  %result0 = func.call @hip_reduce_lane4(%sum0) : (vector<4xf32>) -> (f32)
+  %result1 = func.call @hip_reduce_lane4(%sum1) : (vector<4xf32>) -> (f32)
+  %result2 = func.call @hip_reduce_lane4(%sum2) : (vector<4xf32>) -> (f32)
+  %result3 = func.call @hip_reduce_lane4(%sum3) : (vector<4xf32>) -> (f32)
+  %result4 = func.call @hip_reduce_lane4(%sum4) : (vector<4xf32>) -> (f32)
+  %result5 = func.call @hip_reduce_lane4(%sum5) : (vector<4xf32>) -> (f32)
+  %result6 = func.call @hip_reduce_lane4(%sum6) : (vector<4xf32>) -> (f32)
+  %result7 = func.call @hip_reduce_lane4(%sum7) : (vector<4xf32>) -> (f32)
+  func.return %result0, %result1, %result2, %result3, %result4, %result5, %result6, %result7 : f32, f32, f32, f32, f32, f32, f32, f32
+}
+
+// (c0 + c1) + (c2 + c3), the lane partial order of the native-block cores.
+func.def inline @hip_reduce_lane4(%sum: vector<4xf32>) -> (f32) {
+  %v0 = vector.extract %sum[0] : vector<4xf32> -> f32
+  %v1 = vector.extract %sum[1] : vector<4xf32> -> f32
+  %v2 = vector.extract %sum[2] : vector<4xf32> -> f32
+  %v3 = vector.extract %sum[3] : vector<4xf32> -> f32
+  %s01 = scalar.addf %v0, %v1 : f32
+  %s23 = scalar.addf %v2, %v3 : f32
+  %result = scalar.addf %s01, %s23 : f32
+  func.return %result : f32
+}
+
+// Update one lane's four accumulator chains from one complete packed block.
+// within is four-aligned; stride is four times the number of lanes assigned to that block.
+// The caller proves every packet fits and guards the block before this helper reads it.
+// Q4_K/Q5_K and Q6_K use eight lanes with within in 0..28.
+// The decoder keeps its block state (hip_block_open, hip_block_advance) local
+// to this call; no state persists between blocks. Each stage covers two
+// packets and updates the accumulator with the first, then the second; the
+// decoder's packet schedule (hip_block_packets) orders the loads around them.
+func.def public inline @hip_dot_block(%format: index, %as: index, %bs: index, %ts: index,
+    %be: index, %packet: index, %within: index, %stride: index,
+    %half_storage: i1, %half_operands: i1, %use_row_packets: i1, %single_column: i1, %reuse_row_block: i1, %packed_coefficients: i1, %row_origin: index,
+    %packed: view<[%bs]xi8>, %t: view<[%ts]xi8>,
+    %a: buffer, %accumulator: vector<4xf32>) -> (vector<4xf32>) {
+  %c0 = index.constant 0 : index
+  %c1 = index.constant 1 : index
+  %c2 = index.constant 2 : index
+  // Adjacent packets apply only to rows traversing several tiles on a large
+  // column grid. Narrow grids also run independent rows for M > 1, and they
+  // keep the four-value packets.
+  %whole_row_traversal = scalar.andi %use_row_packets, %reuse_row_block : i1
+  // Code words read once per block when the traversal reuses them.
+  %cache_storage = scalar.ori %half_storage, %reuse_row_block : i1
+  %reuse_codes = scalar.andi %cache_storage, %half_operands : i1
+  %packet_within, %packet_stride, %adjacent, %early, %single_packets, %f16_weights = func.call pure @hip_block_packets(%format, %half_storage, %whole_row_traversal, %reuse_codes, %within, %stride) : (index, i1, i1, i1, index, index) -> (index, index, i1, i1, i1, i1)
+  // The target chooses whether an independent row uses a decoder's
+  // single-output packet decode. Adjacent packets are decided above.
+  %packet_decode = func.call pure @hip_matmul_f32_row_packet_decode() : () -> (i1)
+  %row_packet_decode = scalar.andi %use_row_packets, %packet_decode : i1
+  // With F16 operands, read the first activation pair before the weight
+  // decode where the decoder allows it. Keep products and accumulator updates
+  // in their existing order. This fence orders compiler scheduling; it does
+  // not wait on the GPU.
+  %prefetch = scalar.andi %half_operands, %early : i1
+  %first_a0, %first_a1 = scf.if %prefetch -> (vector<4xf32>, vector<4xf32>) {
+    %first_at = index.madd %packet, %be, %packet_within : index
+    %first_high = index.add %first_at, %packet_stride : index
+    %a0 = func.call @hip_load_activation_row4(%half_storage, %as, %row_origin, %first_at, %a) : (i1, index, index, index, buffer) -> (vector<4xf32>)
+    %a1 = func.call @hip_load_activation_row4(%half_storage, %as, %row_origin, %first_high, %a) : (i1, index, index, index, buffer) -> (vector<4xf32>)
+    scf.schedule.fence
+    scf.yield %a0, %a1 : vector<4xf32>, vector<4xf32>
+  } else {
+    scf.yield %accumulator, %accumulator : vector<4xf32>, vector<4xf32>
+  }
+  %present = scalar.constant true : i1
+  %words, %word, %scale = func.call @hip_block_open(%format, %bs, %packed, %within, %reuse_codes, %present) : (index, index, view<[%bs]xi8>, index, i1, i1) -> (vector<4xi32>, i32, f32)
+  %pair_stride = index.mul %stride, %c2 : index
+  %block_sum, %last_words, %last_word, %last_scale = scf.for %stage = [%c0 to %be step %pair_stride](%partial = %accumulator : vector<4xf32>, %state_words = %words : vector<4xi32>, %state_word = %word : i32, %state_scale = %scale : f32) -> (vector<4xf32>, vector<4xi32>, i32, f32) unroll {
+    %stage_words, %stage_word, %stage_scale = func.call @hip_block_advance(%format, %bs, %packed, %state_words, %state_word, %state_scale, %stage, %within, %present) : (index, index, view<[%bs]xi8>, vector<4xi32>, i32, f32, index, index, i1) -> (vector<4xi32>, i32, f32)
+    %e = index.add %packet_within, %stage : index
+    %e1 = index.add %e, %packet_stride : index
+    %i = index.madd %packet, %be, %e : index
+    %i1 = index.add %i, %packet_stride : index
+    %first_stage = index.cmp eq, %stage, %c0 : index
+    %reuse_first = scalar.andi %prefetch, %first_stage : i1
+    %next_partial = scf.if %single_packets -> (vector<4xf32>) {
+      // Decode, load and update one packet, then the other. Each packet's
+      // activation offset is its 32-value group's start within the stage's
+      // 128-value half of the block, plus the lane's offset.
+      %c32 = index.constant 32 : index
+      %c128 = index.constant 128 : index
+      %half = index.div %stage, %c128 : index
+      %in_half = index.rem %stage, %c128 : index
+      %group0 = index.div %in_half, %c32 : index
+      %group1 = index.add %group0, %c1 : index
+      %block_start = index.mul %packet, %be : index
+      %half_start = index.madd %half, %c128, %block_start : index
+      %group_start0 = index.madd %group0, %c32, %half_start : index
+      %single_i = index.add %group_start0, %packet_within : index
+      %group_start1 = index.madd %group1, %c32, %half_start : index
+      %single_i1 = index.add %group_start1, %packet_within : index
+      %w = func.call @hip_block_decode(%format, %bs, %packed, %stage_words, %stage_word, %stage_scale, %stage, %within, %e, %e1, %c0, %ts, %t, %half_storage, %half_operands, %packed_coefficients, %row_packet_decode, %single_column, %adjacent, %reuse_codes) : (index, index, view<[%bs]xi8>, vector<4xi32>, i32, f32, index, index, index, index, index, index, view<[%ts]xi8>, i1, i1, i1, i1, i1, i1, i1) -> (vector<4xf32>)
+      %a0 = func.call @hip_load_activation_row4(%half_storage, %as, %row_origin, %single_i, %a) : (i1, index, index, index, buffer) -> (vector<4xf32>)
+      %sum0 = func.call @hip_accumulate4(%half_operands, %a0, %w, %partial) : (i1, vector<4xf32>, vector<4xf32>, vector<4xf32>) -> (vector<4xf32>)
+      %w1 = func.call @hip_block_decode(%format, %bs, %packed, %stage_words, %stage_word, %stage_scale, %stage, %within, %e, %e1, %c1, %ts, %t, %half_storage, %half_operands, %packed_coefficients, %row_packet_decode, %single_column, %adjacent, %reuse_codes) : (index, index, view<[%bs]xi8>, vector<4xi32>, i32, f32, index, index, index, index, index, index, view<[%ts]xi8>, i1, i1, i1, i1, i1, i1, i1) -> (vector<4xf32>)
+      %a1 = func.call @hip_load_activation_row4(%half_storage, %as, %row_origin, %single_i1, %a) : (i1, index, index, index, buffer) -> (vector<4xf32>)
+      %sum = func.call @hip_accumulate4(%half_operands, %a1, %w1, %sum0) : (i1, vector<4xf32>, vector<4xf32>, vector<4xf32>) -> (vector<4xf32>)
+      scf.yield %sum : vector<4xf32>
+    } else {
+      %w = func.call @hip_block_decode(%format, %bs, %packed, %stage_words, %stage_word, %stage_scale, %stage, %within, %e, %e1, %c0, %ts, %t, %half_storage, %half_operands, %packed_coefficients, %row_packet_decode, %single_column, %adjacent, %reuse_codes) : (index, index, view<[%bs]xi8>, vector<4xi32>, i32, f32, index, index, index, index, index, index, view<[%ts]xi8>, i1, i1, i1, i1, i1, i1, i1) -> (vector<4xf32>)
+      %w1 = func.call @hip_block_decode(%format, %bs, %packed, %stage_words, %stage_word, %stage_scale, %stage, %within, %e, %e1, %c1, %ts, %t, %half_storage, %half_operands, %packed_coefficients, %row_packet_decode, %single_column, %adjacent, %reuse_codes) : (index, index, view<[%bs]xi8>, vector<4xi32>, i32, f32, index, index, index, index, index, index, view<[%ts]xi8>, i1, i1, i1, i1, i1, i1, i1) -> (vector<4xf32>)
+      %a_values, %a_values1 = scf.if %reuse_first -> (vector<4xf32>, vector<4xf32>) {
+        scf.yield %first_a0, %first_a1 : vector<4xf32>, vector<4xf32>
+      } else {
+        // F16 weights round only their activations, each right after its load.
+        %a0 = func.call @hip_load_activation_row4(%half_storage, %as, %row_origin, %i, %a) : (i1, index, index, index, buffer) -> (vector<4xf32>)
+        %r0 = scf.if %f16_weights -> (vector<4xf32>) {
+          %r = func.call @hip_round_f16_components4(%a0) : (vector<4xf32>) -> (vector<4xf32>)
+          scf.yield %r : vector<4xf32>
+        } else { scf.yield %a0 : vector<4xf32> }
+        %a1 = func.call @hip_load_activation_row4(%half_storage, %as, %row_origin, %i1, %a) : (i1, index, index, index, buffer) -> (vector<4xf32>)
+        %r1 = scf.if %f16_weights -> (vector<4xf32>) {
+          %r = func.call @hip_round_f16_components4(%a1) : (vector<4xf32>) -> (vector<4xf32>)
+          scf.yield %r : vector<4xf32>
+        } else { scf.yield %a1 : vector<4xf32> }
+        scf.yield %r0, %r1 : vector<4xf32>, vector<4xf32>
+      }
+      %sum = scf.if %f16_weights -> (vector<4xf32>) {
+        // Each finite F16 product is exact in F32. Keep both successive
+        // accumulator roundings; never combine the packet products first.
+        %sum0 = func.call @hip_f16_scalar_fma4(%a_values, %w, %partial) : (vector<4xf32>, vector<4xf32>, vector<4xf32>) -> (vector<4xf32>)
+        %sum1 = func.call @hip_f16_scalar_fma4(%a_values1, %w1, %sum0) : (vector<4xf32>, vector<4xf32>, vector<4xf32>) -> (vector<4xf32>)
+        scf.yield %sum1 : vector<4xf32>
+      } else {
+        %sum0 = func.call @hip_accumulate4(%half_operands, %a_values, %w, %partial) : (i1, vector<4xf32>, vector<4xf32>, vector<4xf32>) -> (vector<4xf32>)
+        %sum1 = func.call @hip_accumulate4(%half_operands, %a_values1, %w1, %sum0) : (i1, vector<4xf32>, vector<4xf32>, vector<4xf32>) -> (vector<4xf32>)
+        scf.yield %sum1 : vector<4xf32>
+      }
+      scf.yield %sum : vector<4xf32>
+    }
+    scf.yield %next_partial, %stage_words, %stage_word, %stage_scale : vector<4xf32>, vector<4xi32>, i32, f32
+  }
+  func.return %block_sum : vector<4xf32>
+}

@@ -4,6 +4,7 @@
  */
 
 #include "hip/Dialect/Hip/IR/HipDialect.h"
+#include "hip/Dialect/Hip/IR/HipQdqIo.h"
 
 #include "mlir/Dialect/Arith/IR/Arith.h"
 #include "mlir/IR/BuiltinAttributes.h"
@@ -230,9 +231,12 @@ private:
            });
   }
 
+  // A pool with quantized I/O requantizes its result, so it is not the
+  // maximum of its input codes and does not merge with a neighbour.
   static bool isPlainMaxPool(PoolOp op) {
     return static_cast<int64_t>(op.getPoolMode()) == kPoolMax &&
-           op->getNumResults() == 1 && op.getOutputs().size() == 1 &&
+           !getQdqIo(op.getOperation()) && op->getNumResults() == 1 &&
+           op.getOutputs().size() == 1 &&
            llvm::all_of(op.getDilations(), [](Attribute a) {
              return cast<IntegerAttr>(a).getInt() == 1;
            });

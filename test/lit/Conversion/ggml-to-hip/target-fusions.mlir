@@ -4,7 +4,17 @@
 // RUN: split-file %s %t
 // RUN: hip-mlir-opt %t/add-rms-q8.mlir --convert-ggml-to-hip | FileCheck %s --check-prefix=ADD-RMS
 // RUN: hip-mlir-opt %t/packed-swiglu.mlir --convert-ggml-to-hip | FileCheck %s --check-prefix=PACKED-SWIGLU
+// RUN: hip-mlir-opt %t/packed-swiglu-q8.mlir --convert-ggml-to-hip | FileCheck %s --check-prefix=SWIGLU-Q8
+// RUN: hip-mlir-opt %t/packed-swiglu-mixed.mlir --convert-ggml-to-hip | FileCheck %s --check-prefix=SWIGLU-MIXED
+// RUN: hip-mlir-opt %t/packed-geglu.mlir --convert-ggml-to-hip | FileCheck %s --check-prefix=GEGLU
+// RUN: hip-mlir-opt %t/fused-projections.mlir --convert-ggml-to-hip | FileCheck %s --check-prefix=PARTS
+// RUN: hip-mlir-opt %t/scaled-slices.mlir --convert-ggml-to-hip | FileCheck %s --check-prefix=SCALED-SLICES
 // RUN: hip-mlir-opt %t/flash.mlir --hip-add-context-arg --convert-ggml-to-hip | FileCheck %s --check-prefix=FLASH
+// RUN: hip-mlir-opt %t/flash-sinks.mlir --hip-add-context-arg --convert-ggml-to-hip | FileCheck %s --check-prefix=FLASH-SINKS
+// RUN: not hip-mlir-opt %t/flash-sinks-f16.mlir --hip-add-context-arg --convert-ggml-to-hip 2>&1 | FileCheck %s --check-prefix=FLASH-SINKS-F16
+// RUN: hip-mlir-opt %t/flash-wide.mlir --hip-add-context-arg --convert-ggml-to-hip | FileCheck %s --check-prefix=FLASH-WIDE
+// RUN: not hip-mlir-opt %t/flash-wide-ungrouped.mlir --hip-add-context-arg --convert-ggml-to-hip 2>&1 | FileCheck %s --check-prefix=FLASH-WIDE-UNGROUPED
+// RUN: hip-mlir-opt %t/flash-latent.mlir --hip-add-context-arg --convert-ggml-to-hip | FileCheck %s --check-prefix=FLASH-LATENT
 // RUN: hip-mlir-opt %t/flash-cache-update.mlir --hip-add-context-arg --convert-ggml-to-hip | FileCheck %s --check-prefix=FLASH-UPDATE
 
 // ADD-RMS-LABEL: func.func @add_rms_q8(
@@ -69,6 +79,189 @@ func.func @packed_swiglu(
   return %result : tensor<1x1x1x3xf32>
 }
 
+// Gate and up of one format fuse whatever the format.
+// SWIGLU-Q8-LABEL: func.func @packed_swiglu_q8(
+// SWIGLU-Q8: hip.kquant_swiglu_q8_1
+// SWIGLU-Q8-SAME: gate_format = "q8_0"
+// SWIGLU-Q8-SAME: up_format = "q8_0"
+// SWIGLU-Q8-NOT: hip.swiglu
+
+//--- packed-swiglu-q8.mlir
+
+
+func.func @packed_swiglu_q8(
+    %ctx: !hip.context, %q8: tensor<1x1x1x72xui8>,
+    %gate_weight: tensor<204xui8>, %up_weight: tensor<204xui8>,
+    %gate_init: tensor<1x1x1x3xf32>, %up_init: tensor<1x1x1x3xf32>,
+    %output_init: tensor<1x1x1x3xf32>) -> tensor<1x1x1x3xf32> {
+  %gate = hip.kquant_matmul_q8_1(%ctx)
+    ins(%q8, %gate_weight : tensor<1x1x1x72xui8>, tensor<204xui8>)
+    outs(%gate_init : tensor<1x1x1x3xf32>)
+    {K = 64 : i64, N = 3 : i64, format = "q8_0"}
+      : tensor<1x1x1x3xf32>
+  %up = hip.kquant_matmul_q8_1(%ctx)
+    ins(%q8, %up_weight : tensor<1x1x1x72xui8>, tensor<204xui8>)
+    outs(%up_init : tensor<1x1x1x3xf32>)
+    {K = 64 : i64, N = 3 : i64, format = "q8_0"}
+      : tensor<1x1x1x3xf32>
+  %result = hip.swiglu(%ctx)
+    ins(%gate, %up : tensor<1x1x1x3xf32>, tensor<1x1x1x3xf32>)
+    outs(%output_init : tensor<1x1x1x3xf32>) : tensor<1x1x1x3xf32>
+  return %result : tensor<1x1x1x3xf32>
+}
+
+// Of two formats only Q4_K with Q6_K has a fused kernel; others stay apart.
+// SWIGLU-MIXED-LABEL: func.func @packed_swiglu_mixed(
+// SWIGLU-MIXED-NOT: hip.kquant_swiglu_q8_1
+// SWIGLU-MIXED-COUNT-2: hip.kquant_matmul_q8_1
+// SWIGLU-MIXED: hip.swiglu
+
+//--- packed-swiglu-mixed.mlir
+
+
+func.func @packed_swiglu_mixed(
+    %ctx: !hip.context, %q8: tensor<1x1x1x576xui8>,
+    %gate_weight: tensor<1056xui8>, %up_weight: tensor<1260xui8>,
+    %gate_init: tensor<1x1x1x3xf32>, %up_init: tensor<1x1x1x3xf32>,
+    %output_init: tensor<1x1x1x3xf32>) -> tensor<1x1x1x3xf32> {
+  %gate = hip.kquant_matmul_q8_1(%ctx)
+    ins(%q8, %gate_weight : tensor<1x1x1x576xui8>, tensor<1056xui8>)
+    outs(%gate_init : tensor<1x1x1x3xf32>)
+    {K = 512 : i64, N = 3 : i64, format = "q5_k"}
+      : tensor<1x1x1x3xf32>
+  %up = hip.kquant_matmul_q8_1(%ctx)
+    ins(%q8, %up_weight : tensor<1x1x1x576xui8>, tensor<1260xui8>)
+    outs(%up_init : tensor<1x1x1x3xf32>)
+    {K = 512 : i64, N = 3 : i64, format = "q6_k"}
+      : tensor<1x1x1x3xf32>
+  %result = hip.swiglu(%ctx)
+    ins(%gate, %up : tensor<1x1x1x3xf32>, tensor<1x1x1x3xf32>)
+    outs(%output_init : tensor<1x1x1x3xf32>) : tensor<1x1x1x3xf32>
+  return %result : tensor<1x1x1x3xf32>
+}
+
+
+// GEGLU, the gate's tanh GELU times up, fuses as SwiGLU does; the exact GELU
+// has no fused kernel.
+// GEGLU-LABEL: func.func @packed_geglu(
+// GEGLU: hip.kquant_swiglu_q8_1
+// GEGLU-SAME: activation = "gelu_tanh"
+// GEGLU-NOT: hip.gelu
+// GEGLU-NOT: hip.mul
+// GEGLU-LABEL: func.func @packed_geglu_erf(
+// GEGLU-NOT: hip.kquant_swiglu_q8_1
+// GEGLU: hip.gelu
+// GEGLU: hip.mul
+
+//--- packed-geglu.mlir
+
+
+func.func @packed_geglu(
+    %ctx: !hip.context, %q8: tensor<1x1x1x576xui8>,
+    %gate_weight: tensor<864xui8>, %up_weight: tensor<1260xui8>,
+    %gate_init: tensor<1x1x1x3xf32>, %up_init: tensor<1x1x1x3xf32>,
+    %gelu_init: tensor<1x1x1x3xf32>,
+    %output_init: tensor<1x1x1x3xf32>) -> tensor<1x1x1x3xf32> {
+  %gate = hip.kquant_matmul_q8_1(%ctx)
+    ins(%q8, %gate_weight : tensor<1x1x1x576xui8>, tensor<864xui8>)
+    outs(%gate_init : tensor<1x1x1x3xf32>)
+    {K = 512 : i64, N = 3 : i64, format = "q4_k"}
+      : tensor<1x1x1x3xf32>
+  %up = hip.kquant_matmul_q8_1(%ctx)
+    ins(%q8, %up_weight : tensor<1x1x1x576xui8>, tensor<1260xui8>)
+    outs(%up_init : tensor<1x1x1x3xf32>)
+    {K = 512 : i64, N = 3 : i64, format = "q6_k"}
+      : tensor<1x1x1x3xf32>
+  %activated = hip.gelu(%ctx) ins(%gate : tensor<1x1x1x3xf32>)
+    outs(%gelu_init : tensor<1x1x1x3xf32>) {approximate = "tanh"}
+      : tensor<1x1x1x3xf32>
+  %result = hip.mul(%ctx)
+    ins(%activated, %up : tensor<1x1x1x3xf32>, tensor<1x1x1x3xf32>)
+    outs(%output_init : tensor<1x1x1x3xf32>) -> tensor<1x1x1x3xf32>
+  return %result : tensor<1x1x1x3xf32>
+}
+
+func.func @packed_geglu_erf(
+    %ctx: !hip.context, %q8: tensor<1x1x1x576xui8>,
+    %gate_weight: tensor<864xui8>, %up_weight: tensor<864xui8>,
+    %gate_init: tensor<1x1x1x3xf32>, %up_init: tensor<1x1x1x3xf32>,
+    %gelu_init: tensor<1x1x1x3xf32>,
+    %output_init: tensor<1x1x1x3xf32>) -> tensor<1x1x1x3xf32> {
+  %gate = hip.kquant_matmul_q8_1(%ctx)
+    ins(%q8, %gate_weight : tensor<1x1x1x576xui8>, tensor<864xui8>)
+    outs(%gate_init : tensor<1x1x1x3xf32>)
+    {K = 512 : i64, N = 3 : i64, format = "q4_k"}
+      : tensor<1x1x1x3xf32>
+  %up = hip.kquant_matmul_q8_1(%ctx)
+    ins(%q8, %up_weight : tensor<1x1x1x576xui8>, tensor<864xui8>)
+    outs(%up_init : tensor<1x1x1x3xf32>)
+    {K = 512 : i64, N = 3 : i64, format = "q4_k"}
+      : tensor<1x1x1x3xf32>
+  %activated = hip.gelu(%ctx) ins(%gate : tensor<1x1x1x3xf32>)
+    outs(%gelu_init : tensor<1x1x1x3xf32>)
+      : tensor<1x1x1x3xf32>
+  %result = hip.mul(%ctx)
+    ins(%activated, %up : tensor<1x1x1x3xf32>, tensor<1x1x1x3xf32>)
+    outs(%output_init : tensor<1x1x1x3xf32>) -> tensor<1x1x1x3xf32>
+  return %result : tensor<1x1x1x3xf32>
+}
+
+// A projection read in column ranges (a fused gate-up or QKV weight) is a
+// projection of each range's rows of the weight, read in place: the halves
+// of a gate-up product then fuse with their SwiGLU, and the F32 activation is
+// put in Q8_1 once for the parts.
+// PARTS-LABEL: func.func @gate_up(
+// PARTS: hip.quantize_q8_1
+// PARTS: hip.kquant_swiglu_q8_1
+// PARTS-SAME: up_row_offset = 3
+// PARTS-NOT: hip.kquant_matmul
+// PARTS-NOT: tensor.extract_slice
+// PARTS-NOT: hip.swiglu
+// PARTS-LABEL: func.func @qkv(
+// PARTS: hip.kquant_matmul_q8_1
+// PARTS-SAME: N = 2 : i64
+// PARTS-NOT: row_offset
+// PARTS: %[[K:.*]] = hip.kquant_matmul_q8_1
+// PARTS-SAME: N = 1 : i64
+// PARTS-SAME: row_offset = 2 : i64
+// PARTS: tensor.collapse_shape %[[K]]
+// PARTS-NOT: tensor.extract_slice
+
+//--- fused-projections.mlir
+
+
+func.func @gate_up(
+    %ctx: !hip.context, %x: tensor<1x1x1x512xf32>, %weight: tensor<1728xui8>,
+    %init: tensor<1x1x1x6xf32>, %output_init: tensor<1x1x1x3xf32>)
+    -> tensor<1x1x1x3xf32> {
+  %product = hip.kquant_matmul(%ctx)
+    ins(%x, %weight : tensor<1x1x1x512xf32>, tensor<1728xui8>)
+    outs(%init : tensor<1x1x1x6xf32>)
+    {K = 512 : i64, N = 6 : i64, format = "q4_k"} : tensor<1x1x1x6xf32>
+  %gate = tensor.extract_slice %product[0, 0, 0, 0] [1, 1, 1, 3] [1, 1, 1, 1]
+      : tensor<1x1x1x6xf32> to tensor<1x1x1x3xf32>
+  %up = tensor.extract_slice %product[0, 0, 0, 3] [1, 1, 1, 3] [1, 1, 1, 1]
+      : tensor<1x1x1x6xf32> to tensor<1x1x1x3xf32>
+  %result = hip.swiglu(%ctx)
+    ins(%gate, %up : tensor<1x1x1x3xf32>, tensor<1x1x1x3xf32>)
+    outs(%output_init : tensor<1x1x1x3xf32>) : tensor<1x1x1x3xf32>
+  return %result : tensor<1x1x1x3xf32>
+}
+
+func.func @qkv(
+    %ctx: !hip.context, %q8: tensor<1x1x4x576xui8>, %weight: tensor<1728xui8>,
+    %init: tensor<1x1x4x6xf32>)
+    -> (tensor<1x1x4x2xf32>, tensor<4x1xf32>) {
+  %product = hip.kquant_matmul_q8_1(%ctx)
+    ins(%q8, %weight : tensor<1x1x4x576xui8>, tensor<1728xui8>)
+    outs(%init : tensor<1x1x4x6xf32>)
+    {K = 512 : i64, N = 6 : i64, format = "q4_k"} : tensor<1x1x4x6xf32>
+  %q = tensor.extract_slice %product[0, 0, 0, 0] [1, 1, 4, 2] [1, 1, 1, 1]
+      : tensor<1x1x4x6xf32> to tensor<1x1x4x2xf32>
+  %k = tensor.extract_slice %product[0, 0, 0, 2] [1, 1, 4, 1] [1, 1, 1, 1]
+      : tensor<1x1x4x6xf32> to tensor<4x1xf32>
+  return %q, %k : tensor<1x1x4x2xf32>, tensor<4x1xf32>
+}
 
 // FLASH-LABEL: func.func @flash(
 // FLASH: hip.token_major_gqa
@@ -84,6 +277,89 @@ func.func @packed_swiglu(
 // FLASH-UPDATE-NOT: rows(
 // FLASH-UPDATE-SAME: outs(
 // FLASH-UPDATE-NOT: = ggml.
+
+// 512-wide heads (Gemma 4's global attention) are taken grouped over their
+// key head - two query heads a key head here; one each is refused, as the
+// tile kernel has no one-column 512 instance.
+// FLASH-WIDE-LABEL: func.func @flash_wide(
+// FLASH-WIDE: hip.token_major_gqa
+// FLASH-WIDE-NOT: = ggml.
+// FLASH-WIDE-UNGROUPED: error: failed to legalize operation 'ggml.
+
+//--- flash-wide.mlir
+#flash-wide_q = #ggml.layout<ne = [512, 4, 3, 1], nb = [4, 2048, 8192, 24576], offset = 0>
+#flash-wide_k = #ggml.layout<ne = [512, 2, 16, 1], nb = [2, 1024, 2048, 32768], offset = 0>
+#flash-wide_qh = #ggml.layout<ne = [512, 3, 4, 1], nb = [4, 8192, 2048, 24576], offset = 0>
+#flash-wide_kh = #ggml.layout<ne = [512, 16, 2, 1], nb = [2, 2048, 1024, 32768], offset = 0>
+
+func.func @flash_wide(%query: tensor<1x3x4x512xf32, #flash-wide_q>, %key: tensor<1x16x2x512xf16, #flash-wide_k>, %value: tensor<1x16x2x512xf16, #flash-wide_k>,
+    %mask: tensor<1x1x3x16xf16>) -> tensor<1x3x4x512xf32, #flash-wide_q> {
+  %query_h = "ggml.permute"(%query) <{axes = [0, 2, 1, 3]}> : (tensor<1x3x4x512xf32, #flash-wide_q>) -> tensor<1x4x3x512xf32, #flash-wide_qh>
+  %key_h = "ggml.permute"(%key) <{axes = [0, 2, 1, 3]}> : (tensor<1x16x2x512xf16, #flash-wide_k>) -> tensor<1x2x16x512xf16, #flash-wide_kh>
+  %value_h = "ggml.permute"(%value) <{axes = [0, 2, 1, 3]}> : (tensor<1x16x2x512xf16, #flash-wide_k>) -> tensor<1x2x16x512xf16, #flash-wide_kh>
+  %result = "ggml.flash_attention_ext"(%query_h, %key_h, %value_h, %mask) <{
+    operandSegmentSizes = array<i32: 1, 1, 1, 1, 0>,
+    scale = 0.0441941738 : f32, max_bias = 0.0 : f32,
+    logit_softcap = 0.0 : f32,
+    precision = #ggml.compute_precision<f32>
+  }> : (tensor<1x4x3x512xf32, #flash-wide_qh>, tensor<1x2x16x512xf16, #flash-wide_kh>, tensor<1x2x16x512xf16, #flash-wide_kh>, tensor<1x1x3x16xf16>) -> tensor<1x3x4x512xf32, #flash-wide_q>
+  return %result : tensor<1x3x4x512xf32, #flash-wide_q>
+}
+
+//--- flash-wide-ungrouped.mlir
+#flash-wide-ungrouped_q = #ggml.layout<ne = [512, 2, 3, 1], nb = [4, 2048, 4096, 12288], offset = 0>
+#flash-wide-ungrouped_k = #ggml.layout<ne = [512, 2, 16, 1], nb = [2, 1024, 2048, 32768], offset = 0>
+#flash-wide-ungrouped_qh = #ggml.layout<ne = [512, 3, 2, 1], nb = [4, 4096, 2048, 12288], offset = 0>
+#flash-wide-ungrouped_kh = #ggml.layout<ne = [512, 16, 2, 1], nb = [2, 2048, 1024, 32768], offset = 0>
+
+func.func @flash_wide_ungrouped(%query: tensor<1x3x2x512xf32, #flash-wide-ungrouped_q>, %key: tensor<1x16x2x512xf16, #flash-wide-ungrouped_k>, %value: tensor<1x16x2x512xf16, #flash-wide-ungrouped_k>,
+    %mask: tensor<1x1x3x16xf16>) -> tensor<1x3x2x512xf32, #flash-wide-ungrouped_q> {
+  %query_h = "ggml.permute"(%query) <{axes = [0, 2, 1, 3]}> : (tensor<1x3x2x512xf32, #flash-wide-ungrouped_q>) -> tensor<1x2x3x512xf32, #flash-wide-ungrouped_qh>
+  %key_h = "ggml.permute"(%key) <{axes = [0, 2, 1, 3]}> : (tensor<1x16x2x512xf16, #flash-wide-ungrouped_k>) -> tensor<1x2x16x512xf16, #flash-wide-ungrouped_kh>
+  %value_h = "ggml.permute"(%value) <{axes = [0, 2, 1, 3]}> : (tensor<1x16x2x512xf16, #flash-wide-ungrouped_k>) -> tensor<1x2x16x512xf16, #flash-wide-ungrouped_kh>
+  %result = "ggml.flash_attention_ext"(%query_h, %key_h, %value_h, %mask) <{
+    operandSegmentSizes = array<i32: 1, 1, 1, 1, 0>,
+    scale = 0.0441941738 : f32, max_bias = 0.0 : f32,
+    logit_softcap = 0.0 : f32,
+    precision = #ggml.compute_precision<f32>
+  }> : (tensor<1x2x3x512xf32, #flash-wide-ungrouped_qh>, tensor<1x2x16x512xf16, #flash-wide-ungrouped_kh>, tensor<1x2x16x512xf16, #flash-wide-ungrouped_kh>, tensor<1x1x3x16xf16>) -> tensor<1x3x2x512xf32, #flash-wide-ungrouped_q>
+  return %result : tensor<1x3x2x512xf32, #flash-wide-ungrouped_q>
+}
+
+// A latent attention (Mistral Small 4's): 320-wide keys, whose first 256
+// columns are the values - a view of the keys' cache the kernel reads in
+// place, the cache handed over as both.
+// FLASH-LATENT-LABEL: func.func @flash_latent(
+// FLASH-LATENT-SAME: %[[CTX:[^:]+]]: !hip.context
+// FLASH-LATENT-SAME: %[[QUERY:[^:]+]]: tensor<1x3x32x320xf32>
+// FLASH-LATENT-SAME: %[[CACHE:[^:]+]]: tensor<1x256x1x320xf16>
+// FLASH-LATENT: hip.token_major_gqa(%[[CTX]]) ins(%[[QUERY]], %[[CACHE]], %[[CACHE]],
+// FLASH-LATENT-SAME: outs({{.*}} : tensor<1x3x32x256xf32>)
+// FLASH-LATENT-NOT: = ggml.
+
+//--- flash-latent.mlir
+#latent_q = #ggml.layout<ne = [320, 32, 3, 1], nb = [4, 1280, 40960, 122880], offset = 0>
+#latent_qh = #ggml.layout<ne = [320, 3, 32, 1], nb = [4, 40960, 1280, 122880], offset = 0>
+#latent_k = #ggml.layout<ne = [320, 1, 256, 1], nb = [2, 640, 640, 163840], offset = 0>
+#latent_kh = #ggml.layout<ne = [320, 256, 1, 1], nb = [2, 640, 640, 163840], offset = 0>
+#latent_v = #ggml.layout<ne = [256, 1, 256, 1], nb = [2, 640, 640, 163840], offset = 0>
+#latent_vh = #ggml.layout<ne = [256, 256, 1, 1], nb = [2, 640, 640, 163840], offset = 0>
+#latent_o = #ggml.layout<ne = [256, 32, 3, 1], nb = [4, 1024, 32768, 98304], offset = 0>
+
+func.func @flash_latent(%query: tensor<1x3x32x320xf32, #latent_q>, %cache: tensor<1x256x1x320xf16, #latent_k>,
+    %mask: tensor<1x1x3x256xf16>) -> tensor<1x3x32x256xf32, #latent_o> {
+  %query_h = "ggml.permute"(%query) <{axes = [0, 2, 1, 3]}> : (tensor<1x3x32x320xf32, #latent_q>) -> tensor<1x32x3x320xf32, #latent_qh>
+  %key_h = "ggml.permute"(%cache) <{axes = [0, 2, 1, 3]}> : (tensor<1x256x1x320xf16, #latent_k>) -> tensor<1x1x256x320xf16, #latent_kh>
+  %values = "ggml.view"(%cache) : (tensor<1x256x1x320xf16, #latent_k>) -> tensor<1x256x1x256xf16, #latent_v>
+  %value_h = "ggml.permute"(%values) <{axes = [0, 2, 1, 3]}> : (tensor<1x256x1x256xf16, #latent_v>) -> tensor<1x1x256x256xf16, #latent_vh>
+  %result = "ggml.flash_attention_ext"(%query_h, %key_h, %value_h, %mask) <{
+    operandSegmentSizes = array<i32: 1, 1, 1, 1, 0>,
+    scale = 0.0559016994 : f32, max_bias = 0.0 : f32,
+    logit_softcap = 0.0 : f32,
+    precision = #ggml.compute_precision<f32>
+  }> : (tensor<1x32x3x320xf32, #latent_qh>, tensor<1x1x256x320xf16, #latent_kh>, tensor<1x1x256x256xf16, #latent_vh>, tensor<1x1x3x256xf16>) -> tensor<1x3x32x256xf32, #latent_o>
+  return %result : tensor<1x3x32x256xf32, #latent_o>
+}
 
 //--- flash.mlir
 // The heads are permuted rather than copied, so the operands the fusion sees
@@ -109,6 +385,69 @@ func.func @flash(
     precision = #ggml.compute_precision<f32>
   }>  :
     (tensor<1x4x3x64xf32, #query_h>, tensor<1x2x16x64xf16, #key_h>, tensor<1x2x16x64xf16, #key_h>, tensor<1x1x3x16xf16>)
+      -> tensor<1x3x4x64xf32, #query>
+  return %result : tensor<1x3x4x64xf32, #query>
+}
+
+// Attention sinks (one f32 logit per query head) go to the kernel.
+// FLASH-SINKS-LABEL: func.func @flash_sinks(
+// FLASH-SINKS: hip.token_major_gqa
+// FLASH-SINKS-SAME: sinks(%{{.*}} : tensor<1x1x1x4xf32>)
+// FLASH-SINKS-NOT: = ggml.
+
+//--- flash-sinks.mlir
+#query = #ggml.layout<ne = [64, 4, 3, 1], nb = [4, 256, 1024, 3072], offset = 0>
+#key = #ggml.layout<ne = [64, 2, 16, 1], nb = [2, 128, 256, 4096], offset = 0>
+#query_h = #ggml.layout<ne = [64, 3, 4, 1], nb = [4, 1024, 256, 3072], offset = 0>
+#key_h = #ggml.layout<ne = [64, 16, 2, 1], nb = [2, 256, 128, 4096], offset = 0>
+
+func.func @flash_sinks(
+    %query: tensor<1x3x4x64xf32, #query> ,
+    %key: tensor<1x16x2x64xf16, #key> ,
+    %value: tensor<1x16x2x64xf16, #key> ,
+    %mask: tensor<1x1x3x16xf16>,
+    %sinks: tensor<1x1x1x4xf32>) -> tensor<1x3x4x64xf32, #query> {
+  %query_h = "ggml.permute"(%query) <{axes = [0, 2, 1, 3]}>  : (tensor<1x3x4x64xf32, #query>) -> tensor<1x4x3x64xf32, #query_h>
+  %key_h = "ggml.permute"(%key) <{axes = [0, 2, 1, 3]}>  : (tensor<1x16x2x64xf16, #key>) -> tensor<1x2x16x64xf16, #key_h>
+  %value_h = "ggml.permute"(%value) <{axes = [0, 2, 1, 3]}>  : (tensor<1x16x2x64xf16, #key>) -> tensor<1x2x16x64xf16, #key_h>
+  %result = "ggml.flash_attention_ext"(%query_h, %key_h, %value_h, %mask, %sinks) <{
+    operandSegmentSizes = array<i32: 1, 1, 1, 1, 1>,
+    scale = 0.125 : f32, max_bias = 0.0 : f32,
+    logit_softcap = 0.0 : f32,
+    precision = #ggml.compute_precision<f32>
+  }>  :
+    (tensor<1x4x3x64xf32, #query_h>, tensor<1x2x16x64xf16, #key_h>, tensor<1x2x16x64xf16, #key_h>, tensor<1x1x3x16xf16>, tensor<1x1x1x4xf32>)
+      -> tensor<1x3x4x64xf32, #query>
+  return %result : tensor<1x3x4x64xf32, #query>
+}
+
+// Sinks the kernel cannot read leave the attention unfused, and the fusion
+// that refused them added nothing to the IR: the conversion reports what it
+// cannot lower instead of the greedy driver failing, silently, to converge.
+// FLASH-SINKS-F16: failed to legalize operation 'ggml.
+
+//--- flash-sinks-f16.mlir
+#query = #ggml.layout<ne = [64, 4, 3, 1], nb = [4, 256, 1024, 3072], offset = 0>
+#key = #ggml.layout<ne = [64, 2, 16, 1], nb = [2, 128, 256, 4096], offset = 0>
+#query_h = #ggml.layout<ne = [64, 3, 4, 1], nb = [4, 1024, 256, 3072], offset = 0>
+#key_h = #ggml.layout<ne = [64, 16, 2, 1], nb = [2, 256, 128, 4096], offset = 0>
+
+func.func @flash_sinks_f16(
+    %query: tensor<1x3x4x64xf32, #query> ,
+    %key: tensor<1x16x2x64xf16, #key> ,
+    %value: tensor<1x16x2x64xf16, #key> ,
+    %mask: tensor<1x1x3x16xf16>,
+    %sinks: tensor<1x1x1x4xf16>) -> tensor<1x3x4x64xf32, #query> {
+  %query_h = "ggml.permute"(%query) <{axes = [0, 2, 1, 3]}>  : (tensor<1x3x4x64xf32, #query>) -> tensor<1x4x3x64xf32, #query_h>
+  %key_h = "ggml.permute"(%key) <{axes = [0, 2, 1, 3]}>  : (tensor<1x16x2x64xf16, #key>) -> tensor<1x2x16x64xf16, #key_h>
+  %value_h = "ggml.permute"(%value) <{axes = [0, 2, 1, 3]}>  : (tensor<1x16x2x64xf16, #key>) -> tensor<1x2x16x64xf16, #key_h>
+  %result = "ggml.flash_attention_ext"(%query_h, %key_h, %value_h, %mask, %sinks) <{
+    operandSegmentSizes = array<i32: 1, 1, 1, 1, 1>,
+    scale = 0.125 : f32, max_bias = 0.0 : f32,
+    logit_softcap = 0.0 : f32,
+    precision = #ggml.compute_precision<f32>
+  }>  :
+    (tensor<1x4x3x64xf32, #query_h>, tensor<1x2x16x64xf16, #key_h>, tensor<1x2x16x64xf16, #key_h>, tensor<1x1x3x16xf16>, tensor<1x1x1x4xf16>)
       -> tensor<1x3x4x64xf32, #query>
   return %result : tensor<1x3x4x64xf32, #query>
 }
@@ -151,4 +490,37 @@ func.func @flash_cache_update(
      tensor<1x2x16x64xf16>, tensor<1x1x3x16xf16>)
       -> tensor<1x3x4x64xf32>
   return %result : tensor<1x3x4x64xf32>
+}
+
+// A product scaled by a constant and read in column ranges (a hyper-
+// connection's down-and-inject projection): each range scaled is the range of
+// the product, scaled; the product is then read only in ranges, which become
+// projections of the weight's rows, read in place.
+// SCALED-SLICES-LABEL: func.func @scaled_slices(
+// SCALED-SLICES: %[[LO:.*]] = hip.kquant_matmul_q8_1
+// SCALED-SLICES-SAME: N = 32 : i64
+// SCALED-SLICES-NOT: row_offset
+// SCALED-SLICES: %[[SCALED:.*]] = hip.mul(%{{.*}}) ins(%[[LO]], %{{.*}} : tensor<1x1x4x32xf32>, tensor<1x1x1x1xf32>)
+// SCALED-SLICES: %[[HI:.*]] = hip.kquant_matmul_q8_1
+// SCALED-SLICES-SAME: N = 4 : i64
+// SCALED-SLICES-SAME: row_offset = 32 : i64
+// SCALED-SLICES-NOT: tensor.extract_slice
+// SCALED-SLICES: return %[[SCALED]], %[[HI]]
+
+//--- scaled-slices.mlir
+func.func @scaled_slices(%ctx: !hip.context, %q8: tensor<1x1x4x288xui8>,
+                         %w: tensor<9792xui8>)
+    -> (tensor<1x1x4x32xf32>, tensor<1x1x4x4xf32>) {
+  %e0 = tensor.empty() : tensor<1x1x4x36xf32>
+  %p = hip.kquant_matmul_q8_1(%ctx) ins(%q8, %w : tensor<1x1x4x288xui8>, tensor<9792xui8>)
+    outs(%e0 : tensor<1x1x4x36xf32>) {K = 256 : i64, N = 36 : i64, format = "q8_0"} : tensor<1x1x4x36xf32>
+  %c = hip.constant {value = dense<2.500000e-01> : tensor<1x1x1x1xf32>} : tensor<1x1x1x1xf32>
+  %e1 = tensor.empty() : tensor<1x1x4x36xf32>
+  %m = hip.mul(%ctx) ins(%p, %c : tensor<1x1x4x36xf32>, tensor<1x1x1x1xf32>)
+    outs(%e1 : tensor<1x1x4x36xf32>) -> tensor<1x1x4x36xf32>
+  %lo = tensor.extract_slice %m[0, 0, 0, 0] [1, 1, 4, 32] [1, 1, 1, 1]
+    : tensor<1x1x4x36xf32> to tensor<1x1x4x32xf32>
+  %inject = tensor.extract_slice %p[0, 0, 0, 32] [1, 1, 4, 4] [1, 1, 1, 1]
+    : tensor<1x1x4x36xf32> to tensor<1x1x4x4xf32>
+  return %lo, %inject : tensor<1x1x4x32xf32>, tensor<1x1x4x4xf32>
 }

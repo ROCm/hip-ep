@@ -19,7 +19,7 @@ The sections below describe the project-specific workflow.
 - For a bug, include a minimal reproduction, relevant logs, platform details, and expected versus actual behavior.
 - Coordinate substantial work in a GitHub issue or discussion before implementation. This helps contributors avoid duplicate work and gives maintainers a chance to provide early design feedback.
 - Changes to public compiler/runtime ABIs, dialect semantics, artifact formats, or pipeline architecture should have a documented design discussion before implementation begins.
-- For compiler changes, read the [compiler pass guidelines](COMPILER_PASS_GUIDELINES.md).
+- For compiler changes, read the [compiler pass guidelines](COMPILER_PASS_GUIDELINES.md). For any [generic transform change](COMPILER_PASS_GUIDELINES.md#submitting-a-generic-transform-change), describe the problem in a GitHub issue before opening even a draft PR.
 - For kernel unit tests, read the [kernel unit-test leaf guidelines](lib/Runtime/Kernels/unit_test/GUIDELINES.md).
 - Use the [Windows quick start](docs/quick_start.md) or [Linux quick start](docs/quick_start_linux.md) to prepare a development environment.
 
@@ -82,6 +82,7 @@ The [pull-request template](.github/pull_request_template.md) asks for:
 | Section | What to include |
 |---|---|
 | Summary | Always: what changed and its user- or developer-visible effect |
+| Related issue or design | Generic transform changes must link the prior GitHub issue. For other changes, link the issue or discussion if applicable. |
 | Why | The problem and design rationale when the choice is not obvious |
 | What | Concrete implementation details for non-trivial changes |
 | Test plan | What was run and the result, or why testing was not needed |
@@ -107,7 +108,26 @@ When using AI tools:
 - disclose substantial AI assistance in the PR description, including what was assisted and how it was validated;
 - use the commit trailers below for AI-assisted commits.
 
-Automated review tools may be used privately, but comments or verdicts must be reviewed and approved by a human before they are posted.
+Automated review output is advisory. Two kinds are in scope:
+
+- **Repository-enabled first-round review.** GitHub Copilot code review may comment on pull requests, and a workflow may post one comment of script-computed merge-state facts. Both are described in [Automated first-round review](#automated-first-round-review). Neither approves, requests changes, or blocks merging, and neither replaces human review.
+- **Review tools run privately by a reviewer.** Comments or verdicts from these tools must be reviewed and approved by a human before they are posted under that person's name. Do not send repository code to an external model service other than GitHub Copilot for review without maintainer approval.
+
+## Automated first-round review
+
+Every pull request that is ready for review gets a first-round review from GitHub Copilot code review, using the repository's [Copilot instructions](.github/copilot-instructions.md), which are the only copy of the PR review checklist. A workflow also posts one comment of merge-state facts.
+
+Copilot reviews a pull request once, when it is opened as ready for review or marked ready. New pushes, including rebases and merges of `main`, do not trigger another review. When you want Copilot to look at the updated diff, re-request a review from Copilot in the pull request's **Reviewers** list. Re-request after a substantive change, not after a rebase or a `main` merge that does not change the PR's own diff.
+
+For stacked pull requests, keep the PRs above the one under review as drafts. Drafts are not reviewed, so a rebase of the stack does not produce a review per PR. Mark each PR ready when it is next to be reviewed.
+
+
+- Copilot's comments are a first pass for the author and human reviewers. Copilot may comment, but it must not approve. Only a human reviewer approves a pull request. Copilot's comments are not a change request or a required check, and they cannot merge or block a PR.
+- Copilot can be wrong. Verify each comment against the code before acting on it.
+- Merge-state facts (behind-main, merge conflicts, CI on the PR head) are computed by a script, not by a model.
+- The facts workflow reads the diff as data and never builds or runs PR code. It uses only the job token and no model API key.
+- Which branch Copilot reads its instructions from (the PR head or the base) is not confirmed yet, so do not assume that a PR changing them is reviewed under the changed version.
+- Disagree with a comment by replying in the thread. Human reviewers decide.
 
 ## Commit message trailers
 
@@ -124,6 +144,10 @@ If a pushed commit is missing attribution, do not rewrite reviewed history solel
 
 ## Review process
 
+The standard minimum is **one human approval**, including for frontend-only conversion changes. Existing [CODEOWNERS](.github/CODEOWNERS) requirements still apply.
+
+PRs that include a [generic transform change](COMPILER_PASS_GUIDELINES.md#submitting-a-generic-transform-change) require **at least two distinct human reviewers to approve**, including the designated compiler maintainer. If the maintainer authors the PR, two other reviewers must approve. Before adding the PR to the merge queue, verify the linked issue and approvals.
+
 Work with reviewers to resolve correctness, design, testing, documentation, and maintainability concerns. Address each review thread or explain why no change is needed.
 
 Maintainers may request additional tests, documentation, a smaller scope, or a design discussion before approving a change. Keep the conversation focused on the code, its behavior, and the evidence needed to merge it safely.
@@ -134,9 +158,11 @@ The default branch is protected by a merge queue. Once a PR is approved and its 
 
 Workflows that report a required status check must trigger on the `merge_group` event as well as `pull_request`; otherwise the queue waits on a check that never runs.
 
+The required check `gpu_test / test` stands for the whole GPU test workflow: it passes only when `gpu_suites`, `vlm_benchmark`, `perf_summary` and `genai_accuracy_gate` all passed, so a TTFT / TPS regression against main or a failed VLM benchmark also removes the PR from the queue.
+
 ## Priority GPU runner
 
-GPU jobs on the shared `StrixHalo` runners queue in arrival order, and GitHub has no job priority for self-hosted runners. A maintainer can label an urgent PR `ci-priority` so that its `StrixHalo` jobs (`gpu_test / test`, `vlm_benchmark` and `kernel_ut / run`) run on the reserved `StrixHalo-PQ` runner instead. Merge-queue runs already use the reserved `StrixHalo-MQ` runner in the same way.
+GPU jobs on the shared `StrixHalo` runners queue in arrival order, and GitHub has no job priority for self-hosted runners. A maintainer can label an urgent PR `ci-priority` so that its `StrixHalo` jobs (`gpu_test / gpu_suites`, `vlm_benchmark` and `kernel_ut / run`) run on the reserved `StrixHalo-PQ` runner instead. Merge-queue runs already use the reserved `StrixHalo-MQ` runner in the same way.
 
 - Adding the label starts a new `Windows Build` run and cancels the PR's older one, so a PR stuck in the shared queue moves to the reserved runner. Any other label shows a `Windows Build` run with every job skipped; it builds nothing and cancels nothing.
 - Removing the label does not cancel or move the current run. The next run, started by a new commit, goes back to `StrixHalo`.

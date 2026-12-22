@@ -19,8 +19,12 @@ runner's GPU memory:
 
 | Runner label | Results artifact | Models |
 |--------------|------------------|--------|
-| `Strix` | `genai-accuracy-results-strix` | every model below except the two Qwen3.8 models |
+| `Strix` (temporarily paused) | not produced during the pause | every model below except the two Qwen3.8 models |
 | `GptHalo` | `genai-accuracy-results-gpthalo` | `Qwen3.8-Flash-Next`, `Qwen3.8-27B-fp16-ve-fp16-int4-k_quant-gs128-text-dml-onnx` |
+
+While Strix package downloads are slow, Windows CI omits the `Strix` leg
+and pauses RMT performance. The accuracy gate checks only `GptHalo`; the
+three Strix models are not reassigned. `StrixHalo` tests are unaffected.
 
 `Qwen3.8-Flash-Next` loads about 66 GiB of text-model weights in one GPU
 allocation, which fails on `Strix`. `Qwen3.8-27B-fp16-ve-fp16-int4-k_quant-gs128-text-dml-onnx`
@@ -33,7 +37,7 @@ list; the legs run in parallel.
 A leg can set `merge_queue_runner` to a runner label that merge-queue runs use
 instead of `runner`, so a merge-queue run does not wait behind queued
 pull-request jobs. No leg sets it today. The jobs that run on `StrixHalo`
-(`test`, `vlm_benchmark` and `kernel_ut / run`) send merge-queue runs to the
+(`gpu_suites`, `vlm_benchmark` and `kernel_ut / run`) send merge-queue runs to the
 `StrixHalo-MQ` runner label in the same way.
 
 A pull request labelled `ci-priority` sends the `StrixHalo` jobs to the

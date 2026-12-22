@@ -47,7 +47,8 @@ jobs:
       # Node.js 24 releases yet; allow Node.js 20 until they are updated.
       ACTIONS_ALLOW_USE_UNSECURE_NODE_VERSION: "true"
       HIP_ARCHITECTURES: "gfx11-generic;gfx11-7-generic;gfx12-generic"
-      SCCACHE_CACHE_SIZE: "200M"
+      SCCACHE_CACHE_SIZE: "512M"
+      SCCACHE_PREFIX: sccache-windows-real-v2
       VLM_BENCHMARK_REF: f02a82c8312224ef3e2f673c4c6569d487d47e64
 
     steps:
@@ -122,26 +123,30 @@ jobs:
 
       - name: Prepare sccache local cache
         shell: bash
+        env:
+          HEADER_HASH: ${{ hashFiles('lib/Runtime/Kernels/include/hip_custom_kernels.h') }}
         run: |
-          echo "SCCACHE_DIR=${{ runner.workspace }}/sccache-dir" >> $GITHUB_ENV
-          # A cache key can be saved only once, so the key decides how often the
-          # cache is refreshed. Use a 6-hour UTC slot (4 per day) instead of a
-          # whole day: after a change that invalidates many objects, builds
-          # stop missing them once the next slot's cache is saved.
-          echo "SCCACHE_KEY_SLOT=$(date -u +'%Y%m%d')-$(( 10#$(date -u +'%H') / 6 ))" >> $GITHUB_ENV
+          # Snapshots are immutable. Refresh on shared header changes and daily
+          # for other inputs. Freeze the key here even if the build crosses UTC midnight.
+          prefix="$SCCACHE_PREFIX-${HEADER_HASH:?Missing hip_custom_kernels.h}"
+          echo "SCCACHE_DIR=${{ runner.workspace }}/sccache-dir" >> "$GITHUB_ENV"
+          echo "SCCACHE_HEADER_PREFIX=$prefix" >> "$GITHUB_ENV"
+          echo "SCCACHE_KEY=$prefix-$(date -u +%Y%m%d)" >> "$GITHUB_ENV"
 
       - name: Restore sccache directory
         uses: actions/cache/restore@9255dc7a253b0ccc959486e2bca901246202afeb # v5.0.1
         with:
           path: ${{ runner.workspace }}/sccache-dir
-          key: sccache-windows-real-v2-${{ env.SCCACHE_KEY_SLOT }}
+          key: ${{ env.SCCACHE_KEY }}
           restore-keys: |
-            sccache-windows-real-v2-
+            ${{ env.SCCACHE_HEADER_PREFIX }}-
+            ${{ env.SCCACHE_PREFIX }}-
 
       - name: Setup sccache
         uses: mozilla-actions/sccache-action@v0.0.9
 
       - name: Build hip-ep
+        id: build
         shell: bash
         run: |
           python build.py \
@@ -261,8 +266,9 @@ jobs:
           done
 
           # ---------------------------------------------------------------
-          # OGA artifacts: model_benchmark.exe + onnxruntime-genai.dll, plus
-          # model_mm.exe + benchmark_multimodal.py for the VL model tests.
+          # OGA artifacts: model_benchmark.exe, engine_benchmark.exe and
+          # onnxruntime-genai.dll, plus model_mm.exe + benchmark_multimodal.py
+          # for the VL model tests.
           # ---------------------------------------------------------------
           cp "${{ runner.workspace }}/oga-artifacts/model_benchmark.exe" staging/bin/
           cp "${{ runner.workspace }}/oga-artifacts/onnxruntime-genai.dll" staging/bin/
@@ -270,6 +276,7 @@ jobs:
           cp "${{ runner.workspace }}/oga-artifacts/benchmark_multimodal.py" staging/bin/
           curl -fsSL --retry 3 -o staging/bin/vlm_benchmark.py \
             "https://raw.githubusercontent.com/amd/RyzenAI-SW/$VLM_BENCHMARK_REF/LLM-examples/VLM/vlm_benchmark.py"
+          cp "${{ runner.workspace }}/oga-artifacts/engine_benchmark.exe" staging/bin/
 
           # ---------------------------------------------------------------
           # Python wheels (ORT + OGA cp314) bundled into the artifact under
@@ -338,8 +345,9 @@ jobs:
 
       # -----------------------------------------------------------------------
       # Stage the slim runtime package (amdgpu-<version>/): only what an
-      # application needs to run the AMD GPU EP. Unlike gpu-test-package it
-      # omits developer tools, import libraries, the DirectML/MIGraphX
+      # application needs to run the AMD GPU EP on gfx11. Unlike
+      # gpu-test-package it omits developer tools, kernel unit tests, gfx12
+      # kernels and hipBLASLt data, import libraries, the DirectML/MIGraphX
       # backends, wheels and the MorphiZen config. Selected from staging/bin
       # with an explicit allowlist so new test tools do not leak into it.
       # -----------------------------------------------------------------------
@@ -361,7 +369,8 @@ jobs:
           shopt -s nullglob
           # Each pattern must match at least one file in staging/bin.
           for pat in amdgpu-ep.dll hip-backend.dll amdmlss.dll hipgpu.dll \
-                     'custom_kernels_*.dll' onnxruntime.dll onnxruntime-genai.dll \
+                     custom_kernels_gfx11-generic.dll custom_kernels_gfx11-7-generic.dll \
+                     onnxruntime.dll onnxruntime-genai.dll \
                      'amdhip64*.dll' 'amd_comgr*.dll' 'hiprtc*.dll' \
                      hipblaslt.dll tensilelite-host.dll; do
             files=(staging/bin/$pat)
@@ -371,13 +380,12 @@ jobs:
             fi
             cp "${files[@]}" "$DEST/"
           done
-          for dir in hipblaslt kernel-tests; do
-            if [ ! -d "staging/bin/$dir" ]; then
-              echo "ERROR: runtime package directory '$dir' missing from staging/bin/"
-              exit 1
-            fi
-            cp -a "staging/bin/$dir" "$DEST/"
-          done
+          if [ ! -d staging/bin/hipblaslt ]; then
+            echo "ERROR: runtime package directory 'hipblaslt' missing from staging/bin/"
+            exit 1
+          fi
+          cp -a staging/bin/hipblaslt "$DEST/"
+          rm -rf "$DEST"/hipblaslt/library/gfx12*
 
           echo "=== Runtime package contents ==="
           find "$DEST" -maxdepth 1 | sort
@@ -431,9 +439,11 @@ jobs:
           retention-days: ${{ (github.ref == 'refs/heads/main' || contains(github.ref, 'release')) && 90 || 3 }}
 
       - name: Save sccache directory
-        if: always() && github.event_name == 'push' && github.ref == 'refs/heads/main'
+        if: >-
+          !cancelled() && steps.build.outcome == 'success' &&
+          github.event_name == 'push' && github.ref == 'refs/heads/main'
         continue-on-error: true
         uses: actions/cache/save@9255dc7a253b0ccc959486e2bca901246202afeb # v5.0.1
         with:
           path: ${{ runner.workspace }}/sccache-dir
-          key: sccache-windows-real-v2-${{ env.SCCACHE_KEY_SLOT }}
+          key: ${{ env.SCCACHE_KEY }}

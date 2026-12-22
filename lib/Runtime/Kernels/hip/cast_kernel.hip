@@ -58,6 +58,7 @@ int dispatch_dtype(int dtype, F&& f) {
   case HIP_DTYPE_INT16:    return f(TypeTag<int16_t>{});
   case HIP_DTYPE_INT8:     return f(TypeTag<int8_t>{});
   case HIP_DTYPE_UINT8:    return f(TypeTag<uint8_t>{});
+  case HIP_DTYPE_BOOL:     return f(TypeTag<uint8_t>{});
   default:                 return -1;
   }
 }
@@ -213,6 +214,20 @@ __global__ void cast_via_float_kernel(
   }
 }
 
+template <typename Src>
+__global__ void cast_to_bool_kernel(
+    const Src* __restrict__ input,
+    uint8_t* __restrict__ output,
+    int64_t num_elements) {
+  int64_t idx = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+  if (idx < num_elements) {
+    if constexpr (std::is_same_v<Src, double>)
+      output[idx] = input[idx] != 0.0;
+    else
+      output[idx] = CastIO<Src>::load(input[idx]) != 0.0f;
+  }
+}
+
 __global__ void cast_ui8_to_f16_kernel(
     const uint8_t* __restrict__ input,
     __half* __restrict__ output,
@@ -332,6 +347,34 @@ static int launch_cast_int(hipStream_t stream, const void* input, void* output,
   });
 }
 
+// Launches a cast from a dtype that float holds exactly (i8, u8, i16; u8 is
+// also how a bool source arrives) to f32, f16 or f64. Returns -1 without
+// launching otherwise.
+static int launch_cast_small_int_to_float(hipStream_t stream, const void* input,
+                                          void* output, int64_t num_elements,
+                                          int input_dtype, int output_dtype,
+                                          int grid_size, int block_size) {
+  return dispatch_dtype(input_dtype, [&](auto src) {
+    using Src = typename decltype(src)::type;
+    if constexpr (!(std::is_same_v<Src, uint8_t> ||
+                    std::is_same_v<Src, int8_t> ||
+                    std::is_same_v<Src, int16_t>)) {
+      return -1;
+    } else {
+      return dispatch_dtype(output_dtype, [&](auto dst) {
+        using Dst = typename decltype(dst)::type;
+        if constexpr (!(std::is_floating_point_v<Dst> ||
+                        std::is_same_v<Dst, __half>)) {
+          return -1;
+        } else {
+          return launch_cast_via_float<Src, Dst>(
+              stream, input, output, num_elements, grid_size, block_size);
+        }
+      });
+    }
+  });
+}
+
 extern "C" int hip_cast(
     void* stream,
     const void* input,
@@ -366,6 +409,16 @@ extern "C" int hip_cast(
                        static_cast<const float*>(input),
                        static_cast<__half*>(output),
                        num_elements);
+  } else if (input_dtype == HIP_DTYPE_FLOAT32 && output_dtype == HIP_DTYPE_FLOAT64) {
+    CUSTOM_KERNELS_DEBUG_LOG("[custom_kernels] hip_cast: FLOAT32->FLOAT64, "
+            "num_elements=%lld\n", (long long)num_elements);
+    launch_cast_via_float<float, double>(hip_stream, input, output,
+                                         num_elements, grid_size, kBlockSize);
+  } else if (input_dtype == HIP_DTYPE_FLOAT64 && output_dtype == HIP_DTYPE_FLOAT32) {
+    CUSTOM_KERNELS_DEBUG_LOG("[custom_kernels] hip_cast: FLOAT64->FLOAT32, "
+            "num_elements=%lld\n", (long long)num_elements);
+    launch_cast_via_float<double, float>(hip_stream, input, output,
+                                         num_elements, grid_size, kBlockSize);
   } else if (input_dtype == HIP_DTYPE_FLOAT16 && output_dtype == HIP_DTYPE_FLOAT32) {
     CUSTOM_KERNELS_DEBUG_LOG("[custom_kernels] hip_cast: FLOAT16->FLOAT32, "
             "num_elements=%lld, grid=%d, block=%d\n",
@@ -421,6 +474,17 @@ extern "C" int hip_cast(
                        dim3(grid_size), dim3(kBlockSize), 0, hip_stream,
                        static_cast<const __half*>(input),
                        static_cast<int32_t*>(output), num_elements);
+  } else if (input_dtype == HIP_DTYPE_UINT8 && output_dtype == HIP_DTYPE_UINT8) {
+    // A bool source reaches here as uint8 for `Cast(to=UINT8)`.
+    hipLaunchKernelGGL(HIP_KERNEL_NAME(cast_int_to_int_kernel<uint8_t, uint8_t>),
+                       dim3(grid_size), dim3(kBlockSize), 0, hip_stream,
+                       static_cast<const uint8_t*>(input),
+                       static_cast<uint8_t*>(output), num_elements);
+  } else if (input_dtype == HIP_DTYPE_UINT8 && output_dtype == HIP_DTYPE_INT8) {
+    hipLaunchKernelGGL(HIP_KERNEL_NAME(cast_int_to_int_kernel<uint8_t, int8_t>),
+                       dim3(grid_size), dim3(kBlockSize), 0, hip_stream,
+                       static_cast<const uint8_t*>(input),
+                       static_cast<int8_t*>(output), num_elements);
   } else if (input_dtype == HIP_DTYPE_INT64 && output_dtype == HIP_DTYPE_UINT8) {
     hipLaunchKernelGGL(HIP_KERNEL_NAME(cast_int_to_int_kernel<int64_t, uint8_t>),
                        dim3(grid_size), dim3(kBlockSize), 0, hip_stream,
@@ -487,6 +551,26 @@ extern "C" int hip_cast(
                        dim3(grid_size), dim3(kBlockSize), 0, hip_stream,
                        static_cast<const __half*>(input),
                        static_cast<uint8_t*>(output), num_elements);
+  } else if (output_dtype == HIP_DTYPE_BOOL) {
+    auto launch_to_bool = [&](auto src) {
+      using Src = typename decltype(src)::type;
+      hipLaunchKernelGGL(HIP_KERNEL_NAME(cast_to_bool_kernel<Src>),
+                         dim3(grid_size), dim3(kBlockSize), 0, hip_stream,
+                         static_cast<const Src*>(input),
+                         static_cast<uint8_t*>(output), num_elements);
+      return 0;
+    };
+    // uint16 is a bool source only: dispatch_dtype also serves the bf16 path,
+    // which has no uint16 conversion.
+    int status = input_dtype == HIP_DTYPE_UINT16
+                     ? launch_to_bool(TypeTag<uint16_t>{})
+                     : dispatch_dtype(input_dtype, launch_to_bool);
+    if (status < 0) {
+      fprintf(stderr,
+              "[custom_kernels] hip_cast: unsupported bool source dtype=%d\n",
+              input_dtype);
+      return -1;
+    }
   } else if (input_dtype == HIP_DTYPE_INT8 && output_dtype == HIP_DTYPE_INT16) {
     hipLaunchKernelGGL(HIP_KERNEL_NAME(cast_int_to_int_kernel<int8_t, int16_t>),
                        dim3(grid_size), dim3(kBlockSize), 0, hip_stream,
@@ -505,6 +589,11 @@ extern "C" int hip_cast(
                              input_dtype, output_dtype, grid_size,
                              kBlockSize) == 0) {
     // {i64, i32, i16, i8, u8} <-> {i64, i32, i16, i8, u8} launched.
+  } else if (launch_cast_small_int_to_float(hip_stream, input, output,
+                                            num_elements, input_dtype,
+                                            output_dtype, grid_size,
+                                            kBlockSize) == 0) {
+    // {i16, i8, u8} -> {f32, f16, f64} launched.
   } else {
     fprintf(stderr,
             "[custom_kernels] hip_cast: unsupported conversion "

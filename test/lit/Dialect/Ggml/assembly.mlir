@@ -133,6 +133,35 @@ func.func @routing(%logits: tensor<1x1x4x8xf32>, %bias: tensor<1x1x1x8xf32>) {
   return
 }
 
+// Sparse attention: the mask's optional operands say which they are by
+// keyword.
+
+// CUSTOM-LABEL: func.func @sparse_attention
+// CUSTOM: ggml.lightning_indexer
+// CUSTOM: ggml.top_k_mask %{{.*}}, %{{.*}} score %{{.*}} extra %{{.*}} :
+// CUSTOM: ggml.top_k_mask %{{.*}}, %{{.*}} blocks %{{.*}} :
+// GENERIC: "ggml.top_k_mask"
+// GENERIC-SAME: operandSegmentSizes = array<i32: 1, 1, 1, 0, 1>
+func.func @sparse_attention(%q: tensor<1x3x2x4xf32>, %k: tensor<1x5x1x4xf32>,
+                            %w: tensor<1x1x3x2xf32>,
+                            %mask: tensor<1x1x3x5xf16>,
+                            %cells: tensor<1x1x1x8xf16>,
+                            %picks: tensor<1x1x2x3xi32>,
+                            %score: tensor<1x1x2x3xf32>,
+                            %blocks: tensor<1x1x4x2xi32>,
+                            %extra: tensor<1x1x2x1xi32>) {
+  %scores = ggml.lightning_indexer %q, %k, %w, %mask
+    : (tensor<1x3x2x4xf32>, tensor<1x5x1x4xf32>, tensor<1x1x3x2xf32>,
+       tensor<1x1x3x5xf16>) -> tensor<1x1x3x5xf32>
+  %kept = ggml.top_k_mask %cells, %picks score %score extra %extra
+    : (tensor<1x1x1x8xf16>, tensor<1x1x2x3xi32>, tensor<1x1x2x3xf32>,
+       tensor<1x1x2x1xi32>) -> tensor<1x1x2x8xf16>
+  %blocked = ggml.top_k_mask %cells, %picks blocks %blocks
+    : (tensor<1x1x1x8xf16>, tensor<1x1x2x3xi32>, tensor<1x1x4x2xi32>)
+      -> tensor<1x1x2x8xf16>
+  return
+}
+
 // Hyper-connections: the mix, an optional operand, says itself by keyword.
 
 // CUSTOM-LABEL: func.func @hyper_connections
@@ -151,5 +180,48 @@ func.func @hyper_connections(%streams: tensor<1x2x4x8xf32>,
   %kept = ggml.dsv4_hc_post %mixed, %streams, %post
     : (tensor<1x1x2x8xf32>, tensor<1x2x4x8xf32>, tensor<1x1x2x4xf32>)
       -> tensor<1x2x4x8xf32>
+  return
+}
+
+// A recurrent layer's ops survive both spellings: the unary function, the
+// copy that makes its own destination and the in-place fill among them.
+// CUSTOM-LABEL: func.func @recurrent
+// CUSTOM: ggml.unary %{{.*}} {unary_kind = #ggml.unary_kind<silu>}
+// CUSTOM: ggml.cont
+// CUSTOM: ggml.repeat
+// CUSTOM: ggml.cpy %{{[^ ]+}} {implicit_destination = true}
+// CUSTOM: ggml.fill %{{.*}} {in_place = true, value = 0.000000e+00 : f32}
+// CUSTOM: ggml.store
+// CUSTOM: ggml.ssm_conv
+// CUSTOM: ggml.gated_delta_net
+// CUSTOM-SAME: state_snapshot_count = 2 : i64
+// CUSTOM: ggml.arange
+// GENERIC: "ggml.unary"
+// GENERIC: "ggml.gated_delta_net"
+func.func @recurrent(%x: tensor<1x1x2x8xf32>, %state: tensor<1x1x4x8xf32>,
+                     %conv: tensor<1x1x8x5xf32>, %kernel: tensor<1x1x8x4xf32>,
+                     %q: tensor<1x2x1x32xf32>, %g: tensor<1x2x1x1xf32>,
+                     %s: tensor<1x1x32x32xf32>) {
+  %silu = ggml.unary %x {unary_kind = #ggml.unary_kind<silu>}
+    : (tensor<1x1x2x8xf32>) -> tensor<1x1x2x8xf32>
+  %dense = ggml.cont %silu : (tensor<1x1x2x8xf32>) -> tensor<1x1x1x16xf32>
+  %tiled = ggml.repeat %x : (tensor<1x1x2x8xf32>) -> tensor<1x1x4x8xf32>
+  %ids = ggml.cpy %x {implicit_destination = true}
+    : (tensor<1x1x2x8xf32>) -> tensor<1x1x2x8xi32>
+  %row = ggml.view %state {byte_offset = 0 : i64, byte_strides = [4, 32, 32, 32]}
+    : (tensor<1x1x4x8xf32>) -> tensor<1x1x1x8xf32>
+  %zeros = ggml.fill %row {in_place = true, value = 0.0 : f32}
+    : (tensor<1x1x1x8xf32>) -> tensor<1x1x1x8xf32>
+  %cleared = ggml.store %state, %zeros
+    : (tensor<1x1x4x8xf32>, tensor<1x1x1x8xf32>) -> tensor<1x1x4x8xf32>
+  %convolved = ggml.ssm_conv %conv, %kernel
+    : (tensor<1x1x8x5xf32>, tensor<1x1x8x4xf32>) -> tensor<1x1x2x8xf32>
+  %attention = ggml.gated_delta_net %q, %q, %q, %g, %g, %s
+    {state_snapshot_count = 2 : i64}
+    : (tensor<1x2x1x32xf32>, tensor<1x2x1x32xf32>, tensor<1x2x1x32xf32>,
+       tensor<1x2x1x1xf32>, tensor<1x2x1x1xf32>, tensor<1x1x32x32xf32>)
+      -> tensor<1x1x66x32xf32>
+  %slots = ggml.arange {start = 0.0 : f32, stop = 4.0 : f32, step = 1.0 : f32}
+    : () -> tensor<1x1x1x4xf32>
   return
 }

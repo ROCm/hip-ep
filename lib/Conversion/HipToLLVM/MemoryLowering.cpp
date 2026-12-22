@@ -289,9 +289,7 @@ struct AllocOutputOpLowering : public ConvertOpToLLVMPattern<AllocOutputOp> {
     Type elemType = memRefType.getElementType();
     if (!elemType.isIntOrFloat())
       return rewriter.notifyMatchFailure(op, "unsupported element type");
-    // Round bits up to whole bytes so sub-byte types report >= 1 byte: a
-    // bool (`i1`) output must be 1 byte, not 1/8 == 0.
-    int64_t elemSizeBytes = (elemType.getIntOrFloatBitWidth() + 7) / 8;
+    int64_t elemSizeBytes = getElementSizeBytes(elemType);
     if (elemSizeBytes <= 0)
       return rewriter.notifyMatchFailure(op, "unsupported element bit width");
 
@@ -688,9 +686,11 @@ static FailureOr<int64_t> tryElemSizeBytes(Type elemTy) {
   if (!elemTy.isIntOrFloat())
     return failure();
   unsigned bits = elemTy.getIntOrFloatBitWidth();
-  if (bits % 8 != 0)
+  // i1 is stored as one byte; other sub-byte types are packed and not copyable
+  // as whole bytes.
+  if (bits != 1 && bits % 8 != 0)
     return failure();
-  return static_cast<int64_t>(bits / 8);
+  return getElementSizeBytes(elemTy);
 }
 
 /// Lowers memref.copy on GPU memrefs to wrap_hipMemcpyAsync /

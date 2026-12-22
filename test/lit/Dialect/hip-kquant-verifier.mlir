@@ -3,8 +3,8 @@
 
 // hip.quantize_q8_1, hip.skip_rms_norm_q8_1, hip.kquant_matmul,
 // hip.kquant_matmul_q8_1, hip.kquant_swiglu_q8_1, the routed
-// hip.kquant_mul_mat_id_* and hip.token_major_gqa: their printed forms parse
-// back, and their verifiers.
+// hip.kquant_mul_mat_id_*, hip.moe_route, hip.token_major_gqa and
+// hip.ssm_scan: their printed forms parse back, and their verifiers.
 //
 // RUN: hip-mlir-opt --split-input-file --verify-diagnostics %s | FileCheck %s
 
@@ -85,9 +85,9 @@ func.func @wrong_weight_bytes(%ctx: !hip.context, %x: tensor<1x4x512xf32>,
 
 func.func @unknown_format(%ctx: !hip.context, %x: tensor<1x4x512xf32>,
                           %w: tensor<864xui8>, %y: tensor<1x4x3xf32>) {
-  // expected-error @+1 {{requires packed_weights format q4_k, q5_k or q6_k}}
+  // expected-error @+1 {{requires a known packed_weights format, not 'q9_0'}}
   %r = hip.kquant_matmul(%ctx) ins(%x, %w : tensor<1x4x512xf32>, tensor<864xui8>)
-    outs(%y : tensor<1x4x3xf32>) {K = 512 : i64, N = 3 : i64, format = "q8_0"}
+    outs(%y : tensor<1x4x3xf32>) {K = 512 : i64, N = 3 : i64, format = "q9_0"}
       : tensor<1x4x3xf32>
   return
 }
@@ -104,13 +104,58 @@ func.func @q8_row_bytes(%ctx: !hip.context, %x: tensor<1x4x512xf32>,
 
 // -----
 
-func.func @swiglu_q5(%ctx: !hip.context, %q: tensor<1x1x4x576xui8>,
-                     %w: tensor<1056xui8>, %y: tensor<1x1x4x3xf32>) {
-  // expected-error @+1 {{requires q4_k or q6_k gate and up formats}}
+func.func @swiglu_q5_q6(%ctx: !hip.context, %q: tensor<1x1x4x576xui8>,
+                        %g: tensor<1056xui8>, %u: tensor<1260xui8>,
+                        %y: tensor<1x1x4x3xf32>) {
+  // expected-error @+1 {{has no fused kernel for gate format 'q5_k' with up format 'q6_k'}}
   %r = hip.kquant_swiglu_q8_1(%ctx)
-    ins(%q, %w, %w : tensor<1x1x4x576xui8>, tensor<1056xui8>, tensor<1056xui8>)
+    ins(%q, %g, %u : tensor<1x1x4x576xui8>, tensor<1056xui8>, tensor<1260xui8>)
     outs(%y : tensor<1x1x4x3xf32>)
-    {K = 512 : i64, N = 3 : i64, gate_format = "q5_k", up_format = "q5_k"}
+    {K = 512 : i64, N = 3 : i64, gate_format = "q5_k", up_format = "q6_k"}
+      : tensor<1x1x4x3xf32>
+  return
+}
+
+// -----
+
+// A part of a fused projection reads its rows of a weight of whole rows.
+// CHECK-LABEL: func.func @weight_rows
+// CHECK: hip.kquant_matmul_q8_1
+// CHECK-SAME: row_offset = 3
+func.func @weight_rows(%ctx: !hip.context, %q: tensor<1x1x4x576xui8>,
+                       %w: tensor<1728xui8>, %y: tensor<1x1x4x3xf32>) {
+  %r = hip.kquant_matmul_q8_1(%ctx)
+    ins(%q, %w : tensor<1x1x4x576xui8>, tensor<1728xui8>)
+    outs(%y : tensor<1x1x4x3xf32>)
+    {K = 512 : i64, N = 3 : i64, format = "q4_k", row_offset = 3 : i64}
+      : tensor<1x1x4x3xf32>
+  return
+}
+
+// -----
+
+func.func @weight_rows_past_end(%ctx: !hip.context, %q: tensor<1x1x4x576xui8>,
+                                %w: tensor<1728xui8>, %y: tensor<1x1x4x3xf32>) {
+  // expected-error @+1 {{packed_weights has 1728 bytes, not rows 4 to 7 of q4_k [3, 512] (864 bytes)}}
+  %r = hip.kquant_matmul_q8_1(%ctx)
+    ins(%q, %w : tensor<1x1x4x576xui8>, tensor<1728xui8>)
+    outs(%y : tensor<1x1x4x3xf32>)
+    {K = 512 : i64, N = 3 : i64, format = "q4_k", row_offset = 4 : i64}
+      : tensor<1x1x4x3xf32>
+  return
+}
+
+// -----
+
+func.func @swiglu_activation(%ctx: !hip.context, %q: tensor<1x1x4x576xui8>,
+                             %g: tensor<864xui8>, %u: tensor<864xui8>,
+                             %y: tensor<1x1x4x3xf32>) {
+  // expected-error @+1 {{requires activation "silu" or "gelu_tanh", got "relu"}}
+  %r = hip.kquant_swiglu_q8_1(%ctx)
+    ins(%q, %g, %u : tensor<1x1x4x576xui8>, tensor<864xui8>, tensor<864xui8>)
+    outs(%y : tensor<1x1x4x3xf32>)
+    {K = 512 : i64, N = 3 : i64, gate_format = "q4_k", up_format = "q4_k",
+     activation = "relu"}
       : tensor<1x1x4x3xf32>
   return
 }
@@ -120,12 +165,45 @@ func.func @swiglu_q5(%ctx: !hip.context, %q: tensor<1x1x4x576xui8>,
 func.func @head_dimension(%ctx: !hip.context, %q: tensor<1x4x8x48xf32>,
                           %k: tensor<1x16x2x48xf16>, %mask: tensor<1x1x4x16xf16>,
                           %o: tensor<1x4x8x48xf32>) {
-  // expected-error @+1 {{requires D to be 40, 64, 72, 80, 96, 112, 128 or 256}}
+  // expected-error @+1 {{requires D to be 40, 64, 72, 80, 96, 112, 128, 256 or 512 and the output's alike, or D 320 and the output's 256}}
   %r = hip.token_major_gqa(%ctx)
     ins(%q, %k, %k, %mask : tensor<1x4x8x48xf32>, tensor<1x16x2x48xf16>,
         tensor<1x16x2x48xf16>, tensor<1x1x4x16xf16>)
     outs(%o : tensor<1x4x8x48xf32>) {scale = 0.125 : f32}
       : tensor<1x4x8x48xf32>
+  return
+}
+
+// -----
+
+// A latent attention's values: the first 256 columns of its 320-wide keys.
+// CHECK-LABEL: func.func @latent_values
+// CHECK: hip.token_major_gqa
+func.func @latent_values(%ctx: !hip.context, %q: tensor<1x4x32x320xf32>,
+                         %k: tensor<1x256x1x320xf16>,
+                         %mask: tensor<1x1x4x256xf16>,
+                         %o: tensor<1x4x32x256xf32>) {
+  %r = hip.token_major_gqa(%ctx)
+    ins(%q, %k, %k, %mask : tensor<1x4x32x320xf32>, tensor<1x256x1x320xf16>,
+        tensor<1x256x1x320xf16>, tensor<1x1x4x256xf16>)
+    outs(%o : tensor<1x4x32x256xf32>) {scale = 0.125 : f32}
+      : tensor<1x4x32x256xf32>
+  return
+}
+
+// -----
+
+func.func @value_width(%ctx: !hip.context, %q: tensor<1x4x32x320xf32>,
+                       %k: tensor<1x256x1x320xf16>,
+                       %v: tensor<1x256x1x128xf16>,
+                       %mask: tensor<1x1x4x256xf16>,
+                       %o: tensor<1x4x32x256xf32>) {
+  // expected-error @+1 {{requires the output's D to be at most value_cache's}}
+  %r = hip.token_major_gqa(%ctx)
+    ins(%q, %k, %v, %mask : tensor<1x4x32x320xf32>, tensor<1x256x1x320xf16>,
+        tensor<1x256x1x128xf16>, tensor<1x1x4x256xf16>)
+    outs(%o : tensor<1x4x32x256xf32>) {scale = 0.125 : f32}
+      : tensor<1x4x32x256xf32>
   return
 }
 
@@ -208,4 +286,294 @@ func.func @routed_routes(
     {K = 512 : i64, N = 3 : i64, expert_count = 2 : i64, format = "q4_k"}
       : tensor<1x4x3x3xf32>
   return %a : tensor<1x4x3x3xf32>
+}
+
+// -----
+
+// CHECK-LABEL: func.func @routing
+// CHECK: hip.moe_route
+// CHECK-SAME: gate = "softmax"
+// CHECK: hip.moe_route
+// CHECK-SAME: delayed_softmax = true
+func.func @routing(%ctx: !hip.context, %logits: tensor<1x1x?x128xf32>,
+                   %w: tensor<1x1x?x8xf32>, %ids: tensor<1x1x?x8xi32>,
+                   %gpt: tensor<1x1x?x32xf32>, %w4: tensor<1x1x?x4xf32>,
+                   %ids4: tensor<1x1x?x4xi32>)
+    -> (tensor<1x1x?x8xf32>, tensor<1x1x?x8xi32>, tensor<1x1x?x4xf32>,
+        tensor<1x1x?x4xi32>) {
+  %r:2 = hip.moe_route(%ctx) ins(%logits : tensor<1x1x?x128xf32>)
+    outs(%w, %ids : tensor<1x1x?x8xf32>, tensor<1x1x?x8xi32>)
+    {k = 8 : i64, gate = "softmax", denominator_floor = 6.1e-05 : f32}
+      : tensor<1x1x?x8xf32>, tensor<1x1x?x8xi32>
+  %s:2 = hip.moe_route(%ctx) ins(%gpt : tensor<1x1x?x32xf32>)
+    outs(%w4, %ids4 : tensor<1x1x?x4xf32>, tensor<1x1x?x4xi32>)
+    {k = 4 : i64, gate = "none", denominator_floor = 0.0 : f32,
+     delayed_softmax = true} : tensor<1x1x?x4xf32>, tensor<1x1x?x4xi32>
+  return %r#0, %r#1, %s#0, %s#1 : tensor<1x1x?x8xf32>, tensor<1x1x?x8xi32>,
+                                  tensor<1x1x?x4xf32>, tensor<1x1x?x4xi32>
+}
+
+// -----
+
+// CHECK-LABEL: func.func @sigmoid_routing
+// CHECK: hip.moe_route
+// CHECK-SAME: bias(
+// CHECK-SAME: gate = "sigmoid"
+func.func @sigmoid_routing(%ctx: !hip.context, %logits: tensor<1x1x?x256xf32>,
+                           %bias: tensor<1x1x1x256xf32>,
+                           %w: tensor<1x1x?x8xf32>, %ids: tensor<1x1x?x8xi32>)
+    -> (tensor<1x1x?x8xf32>, tensor<1x1x?x8xi32>) {
+  %r:2 = hip.moe_route(%ctx) ins(%logits : tensor<1x1x?x256xf32>)
+    bias(%bias : tensor<1x1x1x256xf32>)
+    outs(%w, %ids : tensor<1x1x?x8xf32>, tensor<1x1x?x8xi32>)
+    {k = 8 : i64, gate = "sigmoid", denominator_floor = 6.1e-05 : f32,
+     scale = 2.5 : f32} : tensor<1x1x?x8xf32>, tensor<1x1x?x8xi32>
+  return %r#0, %r#1 : tensor<1x1x?x8xf32>, tensor<1x1x?x8xi32>
+}
+
+// -----
+
+func.func @sigmoid_without_bias(%ctx: !hip.context, %l: tensor<4x32xf32>,
+                                %w: tensor<4x4xf32>, %ids: tensor<4x4xi32>) {
+  // expected-error @+1 {{requires a bias exactly with gate "sigmoid"}}
+  %r:2 = hip.moe_route(%ctx) ins(%l : tensor<4x32xf32>)
+    outs(%w, %ids : tensor<4x4xf32>, tensor<4x4xi32>)
+    {k = 4 : i64, gate = "sigmoid", denominator_floor = 0.0 : f32}
+      : tensor<4x4xf32>, tensor<4x4xi32>
+  return
+}
+
+// -----
+
+func.func @bias_extent(%ctx: !hip.context, %l: tensor<4x32xf32>,
+                       %b: tensor<16xf32>, %w: tensor<4x4xf32>,
+                       %ids: tensor<4x4xi32>) {
+  // expected-error @+1 {{requires an F32 bias of one value an expert}}
+  %r:2 = hip.moe_route(%ctx) ins(%l : tensor<4x32xf32>) bias(%b : tensor<16xf32>)
+    outs(%w, %ids : tensor<4x4xf32>, tensor<4x4xi32>)
+    {k = 4 : i64, gate = "sigmoid", denominator_floor = 0.0 : f32}
+      : tensor<4x4xf32>, tensor<4x4xi32>
+  return
+}
+
+// -----
+
+func.func @too_many_experts(%ctx: !hip.context, %l: tensor<4x513xf32>,
+                            %w: tensor<4x8xf32>, %ids: tensor<4x8xi32>) {
+  // expected-error @+1 {{requires a static count of at most 512 experts}}
+  %r:2 = hip.moe_route(%ctx) ins(%l : tensor<4x513xf32>)
+    outs(%w, %ids : tensor<4x8xf32>, tensor<4x8xi32>)
+    {k = 8 : i64, gate = "softmax", denominator_floor = 0.0 : f32}
+      : tensor<4x8xf32>, tensor<4x8xi32>
+  return
+}
+
+// -----
+
+func.func @too_many_selected(%ctx: !hip.context, %l: tensor<4x8xf32>,
+                             %w: tensor<4x9xf32>, %ids: tensor<4x9xi32>) {
+  // expected-error @+1 {{requires k in [1, min(32, experts)]}}
+  %r:2 = hip.moe_route(%ctx) ins(%l : tensor<4x8xf32>)
+    outs(%w, %ids : tensor<4x9xf32>, tensor<4x9xi32>)
+    {k = 9 : i64, gate = "softmax", denominator_floor = 0.0 : f32}
+      : tensor<4x9xf32>, tensor<4x9xi32>
+  return
+}
+
+// -----
+
+func.func @selection_extent(%ctx: !hip.context, %l: tensor<4x32xf32>,
+                            %w: tensor<4x8xf32>, %ids: tensor<4x8xi32>) {
+  // expected-error @+1 {{requires k weights and expert ids per row}}
+  %r:2 = hip.moe_route(%ctx) ins(%l : tensor<4x32xf32>)
+    outs(%w, %ids : tensor<4x8xf32>, tensor<4x8xi32>)
+    {k = 4 : i64, gate = "softmax", denominator_floor = 0.0 : f32}
+      : tensor<4x8xf32>, tensor<4x8xi32>
+  return
+}
+
+// -----
+
+func.func @rows(%ctx: !hip.context, %l: tensor<4x32xf32>, %w: tensor<5x4xf32>,
+                %ids: tensor<4x4xi32>) {
+  // expected-error @+1 {{requires the outputs' rows to be the logits'}}
+  %r:2 = hip.moe_route(%ctx) ins(%l : tensor<4x32xf32>)
+    outs(%w, %ids : tensor<5x4xf32>, tensor<4x4xi32>)
+    {k = 4 : i64, gate = "softmax", denominator_floor = 0.0 : f32}
+      : tensor<5x4xf32>, tensor<4x4xi32>
+  return
+}
+
+// -----
+
+func.func @id_type(%ctx: !hip.context, %l: tensor<4x32xf32>, %w: tensor<4x4xf32>,
+                   %ids: tensor<4x4xi64>) {
+  // expected-error @+1 {{requires f32 logits and weights and i32 expert ids}}
+  %r:2 = hip.moe_route(%ctx) ins(%l : tensor<4x32xf32>)
+    outs(%w, %ids : tensor<4x4xf32>, tensor<4x4xi64>)
+    {k = 4 : i64, gate = "softmax", denominator_floor = 0.0 : f32}
+      : tensor<4x4xf32>, tensor<4x4xi64>
+  return
+}
+
+// -----
+
+func.func @gate(%ctx: !hip.context, %l: tensor<4x32xf32>, %w: tensor<4x4xf32>,
+                %ids: tensor<4x4xi32>) {
+  // expected-error @+1 {{requires gate "softmax", "sigmoid" or "none"}}
+  %r:2 = hip.moe_route(%ctx) ins(%l : tensor<4x32xf32>)
+    outs(%w, %ids : tensor<4x4xf32>, tensor<4x4xi32>)
+    {k = 4 : i64, gate = "relu", denominator_floor = 0.0 : f32}
+      : tensor<4x4xf32>, tensor<4x4xi32>
+  return
+}
+
+// -----
+
+func.func @negative_floor(%ctx: !hip.context, %l: tensor<4x32xf32>,
+                          %w: tensor<4x4xf32>, %ids: tensor<4x4xi32>) {
+  // expected-error @+1 {{requires a finite non-negative floor and a finite scale}}
+  %r:2 = hip.moe_route(%ctx) ins(%l : tensor<4x32xf32>)
+    outs(%w, %ids : tensor<4x4xf32>, tensor<4x4xi32>)
+    {k = 4 : i64, gate = "softmax", denominator_floor = -1.0 : f32}
+      : tensor<4x4xf32>, tensor<4x4xi32>
+  return
+}
+
+// -----
+
+func.func @delayed_softmax(%ctx: !hip.context, %l: tensor<4x32xf32>,
+                           %w: tensor<4x4xf32>, %ids: tensor<4x4xi32>) {
+  // expected-error @+1 {{requires gate "none" and no floor for a softmax over the selection}}
+  %r:2 = hip.moe_route(%ctx) ins(%l : tensor<4x32xf32>)
+    outs(%w, %ids : tensor<4x4xf32>, tensor<4x4xi32>)
+    {k = 4 : i64, gate = "softmax", denominator_floor = 0.0 : f32,
+     delayed_softmax = true} : tensor<4x4xf32>, tensor<4x4xi32>
+  return
+}
+
+// -----
+
+func.func @one_output(%ctx: !hip.context, %l: tensor<4x32xf32>,
+                      %w: tensor<4x4xf32>) {
+  // expected-error @+1 {{requires two outputs: the weights and the expert ids}}
+  %r = hip.moe_route(%ctx) ins(%l : tensor<4x32xf32>)
+    outs(%w : tensor<4x4xf32>)
+    {k = 4 : i64, gate = "softmax", denominator_floor = 0.0 : f32}
+      : tensor<4x4xf32>
+  return
+}
+
+// -----
+
+// B=1, T=5, H=4, D=8, G=2, S=16: the packed output holds B*H*D*(T+S) = 672
+// values.
+// CHECK-LABEL: func.func @scan
+// CHECK: hip.ssm_scan
+// CHECK-SAME: skip(
+// CHECK-SAME: dt_bias(
+func.func @scan(
+    %ctx: !hip.context, %s: tensor<3x4x8x16xf32>, %x: tensor<1x5x4x8xf32>,
+    %dt: tensor<1x1x5x4xf32>, %a: tensor<1x1x4x1xf32>,
+    %b: tensor<1x5x2x16xf32>, %c: tensor<1x5x2x16xf32>,
+    %ids: tensor<1x1x1x1xi32>, %d: tensor<4xf32>, %bias: tensor<4xf32>,
+    %out: tensor<1x1x1x672xf32>, %final: tensor<1x4x8x16xf32>)
+    -> (tensor<1x1x1x672xf32>, tensor<1x4x8x16xf32>) {
+  %r:2 = hip.ssm_scan(%ctx) ins(%s, %x, %dt, %a, %b, %c, %ids
+      : tensor<3x4x8x16xf32>, tensor<1x5x4x8xf32>, tensor<1x1x5x4xf32>,
+        tensor<1x1x4x1xf32>, tensor<1x5x2x16xf32>, tensor<1x5x2x16xf32>,
+        tensor<1x1x1x1xi32>)
+    skip(%d : tensor<4xf32>) dt_bias(%bias : tensor<4xf32>)
+    outs(%out, %final : tensor<1x1x1x672xf32>, tensor<1x4x8x16xf32>)
+      : tensor<1x1x1x672xf32>, tensor<1x4x8x16xf32>
+  return %r#0, %r#1 : tensor<1x1x1x672xf32>, tensor<1x4x8x16xf32>
+}
+
+// -----
+
+func.func @scan_short_output(
+    %ctx: !hip.context, %s: tensor<3x4x8x16xf32>, %x: tensor<1x5x4x8xf32>,
+    %dt: tensor<1x1x5x4xf32>, %a: tensor<1x1x4x1xf32>,
+    %b: tensor<1x5x2x16xf32>, %c: tensor<1x5x2x16xf32>,
+    %ids: tensor<1x1x1x1xi32>, %out: tensor<1x1x1x671xf32>)
+    -> tensor<1x1x1x671xf32> {
+  // expected-error @+1 {{requires a packed output of B*T*H*D + B*H*D*S values}}
+  %r = hip.ssm_scan(%ctx) ins(%s, %x, %dt, %a, %b, %c, %ids
+      : tensor<3x4x8x16xf32>, tensor<1x5x4x8xf32>, tensor<1x1x5x4xf32>,
+        tensor<1x1x4x1xf32>, tensor<1x5x2x16xf32>, tensor<1x5x2x16xf32>,
+        tensor<1x1x1x1xi32>)
+    outs(%out : tensor<1x1x1x671xf32>) : tensor<1x1x1x671xf32>
+  return %r : tensor<1x1x1x671xf32>
+}
+
+// -----
+
+// Four heads cannot share three groups.
+func.func @scan_groups(
+    %ctx: !hip.context, %s: tensor<3x4x8x16xf32>, %x: tensor<1x5x4x8xf32>,
+    %dt: tensor<1x1x5x4xf32>, %a: tensor<1x1x4x1xf32>,
+    %b: tensor<1x5x3x16xf32>, %c: tensor<1x5x3x16xf32>,
+    %ids: tensor<1x1x1x1xi32>, %out: tensor<1x1x1x672xf32>)
+    -> tensor<1x1x1x672xf32> {
+  // expected-error @+1 {{requires static heads, widths and groups, heads a multiple of groups}}
+  %r = hip.ssm_scan(%ctx) ins(%s, %x, %dt, %a, %b, %c, %ids
+      : tensor<3x4x8x16xf32>, tensor<1x5x4x8xf32>, tensor<1x1x5x4xf32>,
+        tensor<1x1x4x1xf32>, tensor<1x5x3x16xf32>, tensor<1x5x3x16xf32>,
+        tensor<1x1x1x1xi32>)
+    outs(%out : tensor<1x1x1x672xf32>) : tensor<1x1x1x672xf32>
+  return %r : tensor<1x1x1x672xf32>
+}
+
+// -----
+
+func.func @scan_dt_heads(
+    %ctx: !hip.context, %s: tensor<3x4x8x16xf32>, %x: tensor<1x5x4x8xf32>,
+    %dt: tensor<1x1x5x2xf32>, %a: tensor<1x1x4x1xf32>,
+    %b: tensor<1x5x2x16xf32>, %c: tensor<1x5x2x16xf32>,
+    %ids: tensor<1x1x1x1xi32>, %out: tensor<1x1x1x672xf32>)
+    -> tensor<1x1x1x672xf32> {
+  // expected-error @+1 {{requires dt [1, B, T, H] and one decay a head}}
+  %r = hip.ssm_scan(%ctx) ins(%s, %x, %dt, %a, %b, %c, %ids
+      : tensor<3x4x8x16xf32>, tensor<1x5x4x8xf32>, tensor<1x1x5x2xf32>,
+        tensor<1x1x4x1xf32>, tensor<1x5x2x16xf32>, tensor<1x5x2x16xf32>,
+        tensor<1x1x1x1xi32>)
+    outs(%out : tensor<1x1x1x672xf32>) : tensor<1x1x1x672xf32>
+  return %r : tensor<1x1x1x672xf32>
+}
+
+// -----
+
+func.func @scan_final_states(
+    %ctx: !hip.context, %s: tensor<3x4x8x16xf32>, %x: tensor<1x5x4x8xf32>,
+    %dt: tensor<1x1x5x4xf32>, %a: tensor<1x1x4x1xf32>,
+    %b: tensor<1x5x2x16xf32>, %c: tensor<1x5x2x16xf32>,
+    %ids: tensor<1x1x1x1xi32>, %out: tensor<1x1x1x672xf32>,
+    %final: tensor<1x4x8x8xf32>)
+    -> (tensor<1x1x1x672xf32>, tensor<1x4x8x8xf32>) {
+  // expected-error @+1 {{requires F32 final states of B * H * D * S values}}
+  %r:2 = hip.ssm_scan(%ctx) ins(%s, %x, %dt, %a, %b, %c, %ids
+      : tensor<3x4x8x16xf32>, tensor<1x5x4x8xf32>, tensor<1x1x5x4xf32>,
+        tensor<1x1x4x1xf32>, tensor<1x5x2x16xf32>, tensor<1x5x2x16xf32>,
+        tensor<1x1x1x1xi32>)
+    outs(%out, %final : tensor<1x1x1x672xf32>, tensor<1x4x8x8xf32>)
+      : tensor<1x1x1x672xf32>, tensor<1x4x8x8xf32>
+  return %r#0, %r#1 : tensor<1x1x1x672xf32>, tensor<1x4x8x8xf32>
+}
+
+// -----
+
+func.func @scan_skip(
+    %ctx: !hip.context, %s: tensor<3x4x8x16xf32>, %x: tensor<1x5x4x8xf32>,
+    %dt: tensor<1x1x5x4xf32>, %a: tensor<1x1x4x1xf32>,
+    %b: tensor<1x5x2x16xf32>, %c: tensor<1x5x2x16xf32>,
+    %ids: tensor<1x1x1x1xi32>, %d: tensor<3xf32>,
+    %out: tensor<1x1x1x672xf32>) -> tensor<1x1x1x672xf32> {
+  // expected-error @+1 {{requires an F32 skip of one value a head}}
+  %r = hip.ssm_scan(%ctx) ins(%s, %x, %dt, %a, %b, %c, %ids
+      : tensor<3x4x8x16xf32>, tensor<1x5x4x8xf32>, tensor<1x1x5x4xf32>,
+        tensor<1x1x4x1xf32>, tensor<1x5x2x16xf32>, tensor<1x5x2x16xf32>,
+        tensor<1x1x1x1xi32>)
+    skip(%d : tensor<3xf32>)
+    outs(%out : tensor<1x1x1x672xf32>) : tensor<1x1x1x672xf32>
+  return %r : tensor<1x1x1x672xf32>
 }

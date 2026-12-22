@@ -394,7 +394,8 @@ static void shareConstants(ModuleOp module) {
 /// multiplies by it sees them behind a cast to its type (MatmulConversion).
 /// Runs before anything reads layouts. Any other input stored as blocks (a
 /// quantized KV cache) is refused.
-static LogicalResult lowerPackedRuntimeWeights(ModuleOp module) {
+static LogicalResult lowerPackedRuntimeWeights(ModuleOp module,
+                                               bool keepPackedLayouts) {
   auto function = module.lookupSymbol<func::FuncOp>("main_graph");
   if (!function || function.getBody().empty())
     return success();
@@ -416,6 +417,8 @@ static LogicalResult lowerPackedRuntimeWeights(ModuleOp module) {
           if (auto product = dyn_cast<ggml::MulMatOp>(user))
             return product.getWeight() == argument &&
                    product.getInput() != argument;
+          if (auto rows = dyn_cast<ggml::GetRowsOp>(user))
+            return rows.getData() == argument && rows.getIndices() != argument;
           auto routed = dyn_cast<ggml::MulMatIdOp>(user);
           return routed && routed.getWeights() == argument &&
                  routed.getActivations() != argument;
@@ -423,7 +426,7 @@ static LogicalResult lowerPackedRuntimeWeights(ModuleOp module) {
       return function.emitError()
              << "input " << argument.getArgNumber() << " is stored as "
              << layout.getStorage().getValue()
-             << " and read other than as a matmul weight";
+             << " and read other than as a matmul weight or a table's rows";
     if (type.getRank() != 4 || !type.hasStaticShape() ||
         type.getDimSize(3) % blocks->blockElements != 0)
       return function.emitError()
@@ -441,6 +444,10 @@ static LogicalResult lowerPackedRuntimeWeights(ModuleOp module) {
                                                    TypeRange{type}, argument);
     // Its format, past the layouts' removal.
     cast->setAttr("ggml.source_encoding", layout.getStorage());
+    // hip.matmul_packed verifies the original row strides, before the
+    // argument is retyped as a dense byte tensor (PackedMatmulConversion).
+    if (keepPackedLayouts)
+      cast->setAttr("ggml.packed_source_layout", layout);
     argument.replaceAllUsesExcept(cast.getResult(0), cast);
     changed = true;
   }
@@ -462,7 +469,9 @@ struct ConvertGgmlToHipPass
     ModuleOp module = getOperation();
     MLIRContext &context = getContext();
 
-    if (failed(lowerPackedRuntimeWeights(module)) ||
+    llvm::StringSet<> encodings;
+    encodings.insert(packedEncodings.begin(), packedEncodings.end());
+    if (failed(lowerPackedRuntimeWeights(module, !encodings.empty())) ||
         failed(verifySupportedStorage(module)) ||
         failed(verifyRowMajorInputs(module)) ||
         failed(generateModuleMetadata(module))) {
@@ -473,6 +482,15 @@ struct ConvertGgmlToHipPass
     // Preserve layout evidence before any fusion rewrites the GGML graph: the
     // tensor encodings' layouts become the operations' attributes.
     materializeGgmlLayouts(module);
+
+    // A router's whole subgraph first: the sort it reads a prefix of is part
+    // of it, which the argsort-prefix fusion below would otherwise take.
+    RewritePatternSet routingPatterns(&context);
+    populateGgmlMoeRoutingFusionPatterns(routingPatterns);
+    if (failed(applyPatternsGreedily(module, std::move(routingPatterns)))) {
+      signalPassFailure();
+      return;
+    }
 
     RewritePatternSet fusionPatterns(&context);
     populateGgmlFusionPatterns(fusionPatterns);
@@ -503,8 +521,11 @@ struct ConvertGgmlToHipPass
     populateGgmlBasicConversionPatterns(patterns);
     populateGgmlLayoutConversionPatterns(patterns);
     populateGgmlComputeConversionPatterns(patterns);
-    populateGgmlMatmulConversionPatterns(patterns);
+    populateGgmlMatmulConversionPatterns(patterns, encodings);
+    populateGgmlSparseAttentionConversionPatterns(patterns);
     populateGgmlHyperConnectionConversionPatterns(patterns);
+    populateGgmlRecurrentConversionPatterns(patterns);
+    populateGgmlRmsNormConversionPatterns(patterns);
 
     if (failed(applyFullConversion(module, target, std::move(patterns)))) {
       signalPassFailure();

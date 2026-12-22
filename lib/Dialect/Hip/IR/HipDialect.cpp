@@ -4,6 +4,7 @@
  */
 
 #include "hip/Dialect/Hip/IR/HipDialect.h"
+#include "hip/Dialect/Hip/IR/HipQdqIo.h"
 #include "hip/Dialect/Hip/IR/QMoEUtils.h"
 #include "hip/qmoe_abi.h"
 
@@ -15,6 +16,7 @@
 #include "mlir/Dialect/Func/IR/FuncOps.h"
 #include "mlir/Dialect/MemRef/IR/MemRef.h"
 #include "mlir/Dialect/Tensor/IR/Tensor.h"
+#include "mlir/Dialect/Traits.h"
 #include "mlir/IR/Builders.h"
 #include "mlir/IR/DialectImplementation.h"
 #include "mlir/IR/Matchers.h"
@@ -31,11 +33,19 @@ using namespace mlir;
 using namespace mlir::hip;
 
 #include "hip/Dialect/Hip/IR/HipDialect.cpp.inc"
+#include "hip/Dialect/Hip/IR/HipEnums.cpp.inc"
+
+#define GET_ATTRDEF_CLASSES
+#include "hip/Dialect/Hip/IR/HipAttrs.cpp.inc"
 
 void HipDialect::initialize() {
   addTypes<
 #define GET_TYPEDEF_LIST
 #include "hip/Dialect/Hip/IR/HipTypes.cpp.inc"
+      >();
+  addAttributes<
+#define GET_ATTRDEF_LIST
+#include "hip/Dialect/Hip/IR/HipAttrs.cpp.inc"
       >();
   addOperations<
 #define GET_OP_LIST
@@ -220,6 +230,41 @@ LogicalResult RocMlirElementwiseOp::verify() {
                     isStaticSlice(op));
     if (!allowed)
       return op.emitOpError("is not allowed in a hip.rocmlir_elementwise body");
+  }
+  return success();
+}
+
+//===----------------------------------------------------------------------===//
+// RocMlirAttentionOp
+//===----------------------------------------------------------------------===//
+
+// The verifier checks the frame only. Whether the body is one attention is
+// the answer of describeAttention (AttentionDesc.h), which the passes ask.
+LogicalResult RocMlirAttentionOp::verify() {
+  Block &body = getBody().front();
+  if (body.getNumArguments() != getInputs().size() + 1 ||
+      !isa<ContextType>(body.getArgument(0).getType()))
+    return emitOpError("expects a !hip.context block argument followed by "
+                       "one block argument per input");
+  for (auto [input, arg] :
+       llvm::zip(getInputs(), body.getArguments().drop_front()))
+    if (input.getType() != arg.getType())
+      return emitOpError("block argument type ")
+             << arg.getType() << " does not match input type "
+             << input.getType();
+  auto yield = cast<YieldOp>(body.getTerminator());
+  if (yield.getValues().size() != 1 ||
+      yield.getValues()[0].getType() != getResult().getType())
+    return emitOpError("yields a value that does not match the result");
+  for (Operation &op : body.without_terminator()) {
+    StringRef dialect = op.getDialect() ? op.getDialect()->getNamespace() : "";
+    bool allowed =
+        op.getNumRegions() == 0 &&
+        (dialect == HipDialect::getDialectNamespace() ||
+         isa<tensor::EmptyOp, tensor::ExpandShapeOp, tensor::CollapseShapeOp>(
+             op));
+    if (!allowed)
+      return op.emitOpError("is not allowed in a hip.rocmlir_attention body");
   }
   return success();
 }
@@ -759,10 +804,12 @@ static ParseResult parseSingleInitDpsOp(OpAsmParser &parser,
   return success();
 }
 
-/// Print a single-init DPS compute op.
+/// Print a single-init DPS compute op. `elidedAttrs` are left out of the
+/// attribute dictionary, for attributes at their default value.
 static void printSingleInitDpsOp(OpAsmPrinter &p, Operation *op, Value ctx,
                                  ValueRange scalarArgs, ValueRange ins,
-                                 ValueRange outs) {
+                                 ValueRange outs,
+                                 ArrayRef<StringRef> elidedAttrs = {}) {
   p << "(";
   p.printOperand(ctx);
   for (Value s : scalarArgs) {
@@ -773,7 +820,7 @@ static void printSingleInitDpsOp(OpAsmPrinter &p, Operation *op, Value ctx,
   printOperandListWithTypes(p, ins);
   p << " outs";
   printOperandListWithTypes(p, outs);
-  p.printOptionalAttrDict(op->getAttrs());
+  p.printOptionalAttrDict(op->getAttrs(), elidedAttrs);
   if (op->getNumResults() > 0) {
     p << " -> ";
     llvm::interleaveComma(op->getResultTypes(), p);
@@ -991,6 +1038,21 @@ void ConvTransposeOp::getEffects(
 }
 
 //===----------------------------------------------------------------------===//
+// ReduceProductOp: ins(lhs, rhs), outs(output)
+// Sum or mean of lhs * rhs along one run of axes
+//===----------------------------------------------------------------------===//
+
+MutableOperandRange ReduceProductOp::getDpsInitsMutable() {
+  return getOutputMutable();
+}
+
+void ReduceProductOp::getEffects(
+    SmallVectorImpl<SideEffects::EffectInstance<MemoryEffects::Effect>>
+        &effects) {
+  emitDpsMemoryEffects(getDpsInputOperands(), getDpsInitsMutable(), effects);
+}
+
+//===----------------------------------------------------------------------===//
 // WinogradConvOp: ins(input, weights, bias, residual), outs(output)
 //===----------------------------------------------------------------------===//
 
@@ -1002,6 +1064,64 @@ void WinogradConvOp::getEffects(
     SmallVectorImpl<SideEffects::EffectInstance<MemoryEffects::Effect>>
         &effects) {
   emitDpsMemoryEffects(getDpsInputOperands(), getDpsInitsMutable(), effects);
+}
+
+LogicalResult ReduceProductOp::verify() {
+  if (failed(verifyDpsComputeOp(*this, {getLhs(), getRhs(), getOutput()},
+                                /*numInits=*/1)))
+    return failure();
+  auto lhsType = cast<ShapedType>(getLhs().getType());
+  auto rhsType = cast<ShapedType>(getRhs().getType());
+  auto outputType = cast<ShapedType>(getOutput().getType());
+  Type elementType = lhsType.getElementType();
+  if ((!elementType.isF16() && !elementType.isF32()) ||
+      rhsType.getElementType() != elementType ||
+      outputType.getElementType() != elementType)
+    return emitOpError("expected lhs, rhs and output of one element type, "
+                       "f16 or f32");
+  if (!lhsType.hasStaticShape() || !rhsType.hasStaticShape() ||
+      !outputType.hasStaticShape())
+    return emitOpError("expected static shapes");
+  if (getMean() != 0 && getMean() != 1)
+    return emitOpError("mean must be 0 (sum) or 1 (mean)");
+
+  SmallVector<int64_t> shape;
+  if (!OpTrait::util::getBroadcastedShape(lhsType.getShape(),
+                                          rhsType.getShape(), shape))
+    return emitOpError("lhs and rhs do not broadcast");
+  int64_t rank = static_cast<int64_t>(shape.size());
+  ArrayRef<int64_t> axes = getReducedAxes();
+  if (axes.empty())
+    return emitOpError("reduced_axes must not be empty");
+  for (auto [index, axis] : llvm::enumerate(axes))
+    if (axis < 0 || axis >= rank ||
+        axis != axes.front() + static_cast<int64_t>(index))
+      return emitOpError("reduced_axes must be ascending, adjacent axes of "
+                         "the broadcast shape");
+  // Along the reduced run an operand is either the broadcast shape or 1s.
+  for (ShapedType type : {lhsType, rhsType}) {
+    int64_t lead = rank - type.getRank();
+    bool full = true, unit = true;
+    for (int64_t axis : axes) {
+      int64_t extent = axis < lead ? 1 : type.getDimSize(axis - lead);
+      full &= extent == shape[axis];
+      unit &= extent == 1;
+    }
+    if (!full && !unit)
+      return emitOpError("along reduced_axes an operand has the broadcast "
+                         "extents or extent 1 throughout");
+  }
+  SmallVector<int64_t> expected;
+  for (int64_t axis = 0; axis < rank; ++axis) {
+    if (!llvm::is_contained(axes, axis))
+      expected.push_back(shape[axis]);
+    else if (getKeepdims() != 0)
+      expected.push_back(1);
+  }
+  if (outputType.getShape() != ArrayRef<int64_t>(expected))
+    return emitOpError("output shape does not match the reduced broadcast "
+                       "shape");
+  return success();
 }
 
 //===----------------------------------------------------------------------===//
@@ -1297,18 +1417,25 @@ LogicalResult QLinearMatMulOp::verify() {
       !yType.hasRank() || aType.getRank() != 2 || bType.getRank() != 2 ||
       yType.getRank() != 2)
     return emitOpError("a, b, and output must be rank 2");
-  if (!aType.hasStaticShape() || !bType.hasStaticShape() ||
-      !yType.hasStaticShape())
-    return emitOpError("a, b, and output must have static shapes");
+  // b is the weight and must be static: N and K come from it. a's M and K and
+  // the output's M may be dynamic; the runtime reads them from the memref.
+  if (!bType.hasStaticShape())
+    return emitOpError("b must have a static shape");
 
-  int64_t m = aType.getDimSize(0);
-  int64_t k = aType.getDimSize(1);
+  int64_t k = bType.getDimSize(0);
   int64_t n = bType.getDimSize(1);
-  if (m < 1 || k < 1 || n < 1)
-    return emitOpError("M, K, and N must be positive");
-  if (bType.getDimSize(0) != k)
+  if (k < 1 || n < 1)
+    return emitOpError("K and N must be positive");
+  if (!aType.isDynamicDim(0) && aType.getDimSize(0) < 1)
+    return emitOpError("M must be positive");
+  if (!aType.isDynamicDim(1) && aType.getDimSize(1) != k)
     return emitOpError("b rows must equal a columns");
-  if (yType.getDimSize(0) != m || yType.getDimSize(1) != n)
+  if (yType.getDimSize(1) != n)
+    return emitOpError("output shape must be [M, N]");
+  // A dynamic M of a with a static output M cannot be checked at run time.
+  if (aType.isDynamicDim(0) ? !yType.isDynamicDim(0)
+                            : (!yType.isDynamicDim(0) &&
+                               aType.getDimSize(0) != yType.getDimSize(0)))
     return emitOpError("output shape must be [M, N]");
 
   if (!isEightBitInt(aType.getElementType()) ||
@@ -1744,15 +1871,29 @@ LogicalResult SkipLayerNormOp::verify() {
     dataOperands.push_back(out);
 
   // The runtime reads every operand as the input's element type, f16 or f32,
-  // and takes gamma's element count as the row length.
+  // and takes gamma's element count as the row length. With quantized I/O
+  // the two inputs and the one output hold codes of one integer type and
+  // gamma, beta and bias are fp32.
   auto inputType = cast<ShapedType>(getInput().getType());
   Type elemType = inputType.getElementType();
-  if (!elemType.isF16() && !elemType.isF32())
-    return emitOpError("expected f16 or f32 elements, got ") << elemType;
-  for (Value v : dataOperands)
-    if (cast<ShapedType>(v.getType()).getElementType() != elemType)
-      return emitOpError("expected all operands to have element type ")
-             << elemType;
+  if (getQdqIo(getOperation())) {
+    if (numOutputs != 1)
+      return emitOpError("with qdq_* attributes has one output");
+    for (Value v : {getGamma(), getBeta(), getBias()})
+      if (v && !cast<ShapedType>(v.getType()).getElementType().isF32())
+        return emitOpError(
+            "with qdq_* attributes takes fp32 gamma, beta and bias");
+  } else {
+    if (!elemType.isF16() && !elemType.isF32())
+      return emitOpError("expected f16 or f32 elements, got ") << elemType;
+    for (Value v : dataOperands)
+      if (cast<ShapedType>(v.getType()).getElementType() != elemType)
+        return emitOpError("expected all operands to have element type ")
+               << elemType;
+  }
+  if (failed(verifyQdqIo(getOperation(), getInput(), getOutputs().front())) ||
+      failed(verifyQdqSecondInput(getOperation(), getInput(), getSkip())))
+    return failure();
   // The kernel writes each output with the input's element count.
   if (inputType.hasRank()) {
     for (Value out : getOutputs()) {
@@ -1808,7 +1949,12 @@ LogicalResult LayerNormOp::verify() {
     dataOperands.push_back(b);
   for (Value out : getOutputs())
     dataOperands.push_back(out);
-  return verifyDpsComputeOp(*this, dataOperands, /*numInits=*/numOutputs);
+  if (failed(verifyDpsComputeOp(*this, dataOperands, /*numInits=*/numOutputs)))
+    return failure();
+  // Quantized I/O covers the normalized rows: no quantized mean / inv_std.
+  if (getQdqIo(getOperation()) && numOutputs != 1)
+    return emitOpError("with qdq_* attributes has one output");
+  return verifyQdqIo(getOperation(), getInput(), getOutputs().front());
 }
 
 //===----------------------------------------------------------------------===//
@@ -1829,6 +1975,13 @@ LogicalResult InstanceNormOp::verify() {
   SmallVector<Value> dataOperands{getInput(), getScale(), getBias(),
                                   getOutput()};
   if (failed(verifyDpsComputeOp(*this, dataOperands, /*numInits=*/1)))
+    return failure();
+  // With quantized I/O the tensor holds codes; scale and bias stay fp32.
+  if (getQdqIo(getOperation()))
+    for (Value v : {getScale(), getBias()})
+      if (!cast<ShapedType>(v.getType()).getElementType().isF32())
+        return emitOpError("with qdq_* attributes takes fp32 scale and bias");
+  if (failed(verifyQdqIo(getOperation(), getInput(), getOutput())))
     return failure();
 
   auto rankedShape = [](Type t) -> std::optional<int64_t> {
@@ -1875,6 +2028,15 @@ LogicalResult BatchNormOp::verify() {
                                   getMean(),  getVariance(), getOutput()};
   if (failed(verifyDpsComputeOp(*this, dataOperands, /*numInits=*/1)))
     return failure();
+  // With quantized I/O the tensor holds codes; the per-channel vectors stay
+  // fp32.
+  if (getQdqIo(getOperation()))
+    for (Value v : {getScale(), getBias(), getMean(), getVariance()})
+      if (!cast<ShapedType>(v.getType()).getElementType().isF32())
+        return emitOpError("with qdq_* attributes takes fp32 scale, bias, "
+                           "mean and variance");
+  if (failed(verifyQdqIo(getOperation(), getInput(), getOutput())))
+    return failure();
 
   auto rankedShape = [](Type t) -> std::optional<int64_t> {
     if (auto tensor = dyn_cast<RankedTensorType>(t))
@@ -1907,7 +2069,7 @@ LogicalResult BatchNormOp::verify() {
 }
 
 //===----------------------------------------------------------------------===//
-// GroupNormOp: ins(input, scale, bias), outs(output)
+// GroupNormOp: ins(input, scale, bias), residual(r)?, outs(output)
 //===----------------------------------------------------------------------===//
 
 MutableOperandRange GroupNormOp::getDpsInitsMutable() {
@@ -1920,11 +2082,52 @@ void GroupNormOp::getEffects(
   emitDpsMemoryEffects(getDpsInputOperands(), getDpsInitsMutable(), effects);
 }
 
+std::optional<float> GroupNormOp::leakyReluAlpha(Type elementType,
+                                                 double slope) {
+  APFloat alpha(slope);
+  bool losesInfo = false;
+  alpha.convert(APFloat::IEEEsingle(), APFloat::rmNearestTiesToEven,
+                &losesInfo);
+  // hip.leaky_relu narrows its slope to f32 for every element type but f64,
+  // whose kernel multiplies by the f64 slope.
+  if (losesInfo && elementType.isF64())
+    return std::nullopt;
+  return alpha.convertToFloat();
+}
+
 LogicalResult GroupNormOp::verify() {
-  SmallVector<Value> dataOperands{getInput(), getScale(), getBias(),
-                                  getOutput()};
+  SmallVector<Value> dataOperands{getInput(), getScale(), getBias()};
+  if (getResidual())
+    dataOperands.push_back(getResidual());
+  dataOperands.push_back(getOutput());
   if (failed(verifyDpsComputeOp(*this, dataOperands, /*numInits=*/1)))
     return failure();
+  // With quantized I/O the tensor holds codes; scale and bias stay fp32.
+  if (getQdqIo(getOperation()))
+    for (Value v : {getScale(), getBias()})
+      if (!cast<ShapedType>(v.getType()).getElementType().isF32())
+        return emitOpError("with qdq_* attributes takes fp32 scale and bias");
+  if (failed(verifyQdqIo(getOperation(), getInput(), getOutput())))
+    return failure();
+  // The quantized kernel has the norm's own activations and no residual: a
+  // residual would be a second quantized input with its own parameters.
+  if (getQdqIo(getOperation()) && (getResidual() || getActivation() > 1))
+    return emitOpError("with qdq_* attributes takes no residual and no "
+                       "activation other than SiLU");
+  // The kernel reads the residual with the output's offsets, so the residual
+  // has the input's runtime shape. The two types may still differ in which
+  // extents are static: the residual is matched against the norm's result,
+  // whose type can be refined past the input's.
+  if (getResidual()) {
+    auto residualType = cast<ShapedType>(getResidual().getType());
+    auto inputType = cast<ShapedType>(getInput().getType());
+    if (residualType.getElementType() != inputType.getElementType() ||
+        failed(verifyCompatibleShape(residualType.getShape(),
+                                     inputType.getShape())))
+      return emitOpError("residual type ")
+             << residualType << " must have the element type of the input type "
+             << inputType << " and a shape compatible with it";
+  }
 
   auto rankedShape = [](Type t) -> std::optional<int64_t> {
     if (auto tensor = dyn_cast<RankedTensorType>(t))
@@ -1947,8 +2150,9 @@ LogicalResult GroupNormOp::verify() {
            << (inputRank ? *inputRank : -1);
   if (getGroups() <= 0)
     return emitOpError("groups must be positive");
-  if (getActivation() != 0 && getActivation() != 1)
-    return emitOpError("activation must be 0 (none) or 1 (SiLU)");
+  if (getActivation() < 0 || getActivation() > 3)
+    return emitOpError("activation must be 0 (none), 1 (SiLU), 2 (ReLU) or "
+                       "3 (LeakyReLU)");
   if (getChannelsLast() != 0 && getChannelsLast() != 1)
     return emitOpError("channels_last must be 0 (NCHW) or 1 (NHWC)");
 
@@ -2628,7 +2832,34 @@ void MiopenSoftmaxOp::getEffects(
 }
 
 LogicalResult MiopenSoftmaxOp::verify() {
-  return verifyDpsComputeOp(*this, {getInput(), getOutput()}, /*numInits=*/1);
+  if (failed(
+          verifyDpsComputeOp(*this, {getInput(), getOutput()}, /*numInits=*/1)))
+    return failure();
+  if (getLogOutput() && getQdqIo(getOperation()))
+    return emitOpError("has no log softmax with qdq_* attributes");
+  if (failed(verifyQdqIo(getOperation(), getInput(), getOutput())))
+    return failure();
+
+  // -1 names the last axis and needs no rank; any other value must be a
+  // dimension of the input.
+  const int64_t axis = getAxis();
+  bool isLastAxis = axis == -1;
+  if (axis != -1) {
+    if (axis < 0)
+      return emitOpError("axis must be -1 (last) or a non-negative dimension, "
+                         "got ")
+             << axis;
+    if (auto shaped = dyn_cast<ShapedType>(getInput().getType());
+        shaped && shaped.hasRank()) {
+      if (axis >= shaped.getRank())
+        return emitOpError("axis ")
+               << axis << " is out of range for rank " << shaped.getRank();
+      isLastAxis = axis == shaped.getRank() - 1;
+    }
+  }
+  if (!isLastAxis && (getLogOutput() || getQdqIo(getOperation())))
+    return emitOpError("log_output and qdq_* require the last axis");
+  return success();
 }
 
 ParseResult MiopenSoftmaxOp::parse(OpAsmParser &parser,
@@ -2637,8 +2868,13 @@ ParseResult MiopenSoftmaxOp::parse(OpAsmParser &parser,
 }
 
 void MiopenSoftmaxOp::print(OpAsmPrinter &p) {
+  SmallVector<StringRef, 2> elided;
+  if (getAxis() == -1)
+    elided.push_back(getAxisAttrName());
+  if (!getLogOutput())
+    elided.push_back(getLogOutputAttrName());
   printSingleInitDpsOp(p, *this, getCtx(), /*scalarArgs=*/{}, {getInput()},
-                       {getOutput()});
+                       {getOutput()}, elided);
 }
 
 //===----------------------------------------------------------------------===//
@@ -3258,6 +3494,16 @@ LogicalResult GegluOp::verify() {
 
 MutableOperandRange PoolOp::getDpsInitsMutable() { return getOutputsMutable(); }
 
+LogicalResult PoolOp::verify() {
+  // Quantized I/O covers the pooled values; there is no quantized form of
+  // the argmax indices.
+  if (getQdqIo(getOperation()) && getOutputs().size() != 1)
+    return emitOpError("with qdq_* attributes has one output");
+  if (getOutputs().empty())
+    return success();
+  return verifyQdqIo(getOperation(), getInput(), getOutputs().front());
+}
+
 void PoolOp::getEffects(
     SmallVectorImpl<SideEffects::EffectInstance<MemoryEffects::Effect>>
         &effects) {
@@ -3529,6 +3775,18 @@ void ReduceSumOp::getEffects(
 }
 
 //===----------------------------------------------------------------------===//
+// ReduceSumOp / ReduceMeanOp: the quantized I/O attributes
+//===----------------------------------------------------------------------===//
+
+LogicalResult ReduceSumOp::verify() {
+  return verifyQdqIo(getOperation(), getData(), getOutput());
+}
+
+LogicalResult ReduceMeanOp::verify() {
+  return verifyQdqIo(getOperation(), getData(), getOutput());
+}
+
+//===----------------------------------------------------------------------===//
 // ReduceMeanOp: ins(data, axes), outs(output)
 //===----------------------------------------------------------------------===//
 
@@ -3581,6 +3839,19 @@ MutableOperandRange ReduceMinOp::getDpsInitsMutable() {
 void ReduceMinOp::getEffects(
     SmallVectorImpl<SideEffects::EffectInstance<MemoryEffects::Effect>>
         &effects) {
+  emitDpsMemoryEffects(getDpsInputOperands(), getDpsInitsMutable(), effects);
+}
+
+//===----------------------------------------------------------------------===//
+// PackedMatmulOp
+//===----------------------------------------------------------------------===//
+
+MutableOperandRange PackedMatmulOp::getDpsInitsMutable() {
+  return getOutputMutable();
+}
+
+void PackedMatmulOp::getEffects(
+    SmallVectorImpl<MemoryEffects::EffectInstance> &effects) {
   emitDpsMemoryEffects(getDpsInputOperands(), getDpsInitsMutable(), effects);
 }
 
@@ -4476,11 +4747,17 @@ LogicalResult GatedDeltaNetOp::verify() {
   }
   gateShape.append({seq, numHeadsV});
   outputShape.append({seq, numHeadsV, headSizeV});
+  // decay and beta: f32 or f16 alike.
+  Type gateElem = cast<ShapedType>(getDecay().getType()).getElementType();
+  if (!gateElem.isF32() && !gateElem.isF16()) {
+    return emitOpError("decay must have element type f32 or f16, got ")
+           << gateElem;
+  }
 
   if (failed(check(getInitialState(), "initial_state", f32,
                    {batch, numHeadsV, headSizeV, headSizeQk})) ||
-      failed(check(getDecay(), "decay", f32, gateShape)) ||
-      failed(check(getBeta(), "beta", f32, gateShape)) ||
+      failed(check(getDecay(), "decay", gateElem, gateShape)) ||
+      failed(check(getBeta(), "beta", gateElem, gateShape)) ||
       failed(check(getALog(), "a_log", f32, {numHeadsV})) ||
       failed(check(getDtBias(), "dt_bias", f32, {numHeadsV})) ||
       failed(check(getOutput(), "output", elem, outputShape)) ||
@@ -4876,6 +5153,171 @@ LogicalResult SparseAttentionIndexerOp::verify() {
 }
 
 //===----------------------------------------------------------------------===//
+// PackedSparseAttentionIndexerOp:
+//   ins(query, [key], query_norm_weight, key_norm_weight, cos_cache,
+//       sin_cache, cumulative_sequence_lengths, past_sequence_lengths,
+//       past_key_state, past_kv_buffer, past_state_lengths)
+//   outs(selected_indices, selected_counts, present_key_state,
+//        present_kv_buffer, present_state_lengths)
+//===----------------------------------------------------------------------===//
+
+MutableOperandRange PackedSparseAttentionIndexerOp::getDpsInitsMutable() {
+  return MutableOperandRange(
+      *this, /*start=*/getSelectedIndicesMutable().getOperandNumber(),
+      /*length=*/5);
+}
+
+void PackedSparseAttentionIndexerOp::getEffects(
+    SmallVectorImpl<SideEffects::EffectInstance<MemoryEffects::Effect>>
+        &effects) {
+  emitDpsMemoryEffects(getDpsInputOperands(), getDpsInitsMutable(), effects);
+}
+
+LogicalResult PackedSparseAttentionIndexerOp::verify() {
+  SmallVector<Value> data = {getQuery()};
+  if (getKey()) {
+    data.push_back(getKey());
+  }
+  data.append({getQueryNormWeight(), getKeyNormWeight(), getCosCache(),
+               getSinCache(), getCumulativeSequenceLengths(),
+               getPastSequenceLengths(), getPastKeyState(), getPastKvBuffer(),
+               getPastStateLengths(), getSelectedIndices(), getSelectedCounts(),
+               getPresentKeyState(), getPresentKvBuffer(),
+               getPresentStateLengths()});
+  if (failed(verifyDpsComputeOp(*this, data, /*numInits=*/5))) {
+    return failure();
+  }
+
+  constexpr int64_t kMaxBlockTopK = 512;
+  constexpr int64_t kMaxRatio = 32;
+  const int64_t ratio = getCompressRatio();
+  const int64_t budget = getTokenBudget();
+  if (ratio <= 0 || ratio > kMaxRatio || budget <= 0 || budget % ratio != 0) {
+    return emitOpError("compress_ratio (")
+           << ratio << ") must be in [1, " << kMaxRatio
+           << "] and token_budget (" << budget << ") a positive multiple of it";
+  }
+  if (budget / ratio > kMaxBlockTopK) {
+    return emitOpError("token_budget / compress_ratio must be at most ")
+           << kMaxBlockTopK << ", got " << budget / ratio;
+  }
+  const float epsilon = getEpsilon().convertToFloat();
+  if (!std::isfinite(epsilon) || epsilon < 0.0f) {
+    return emitOpError("epsilon must be finite and non-negative");
+  }
+
+  constexpr int64_t kAny = ShapedType::kDynamic;
+  constexpr int64_t kHeadSize = 128;
+  constexpr int64_t kMaxHeads = 8;
+  auto queryType = cast<ShapedType>(getQuery().getType());
+  Type elem = queryType.getElementType();
+  if (!elem.isF16() && !elem.isF32()) {
+    return emitOpError("query element type must be f16 or f32, got ") << elem;
+  }
+  if (queryType.getRank() != 2 || queryType.isDynamicDim(1)) {
+    return emitOpError("query must be rank 2 with a static width");
+  }
+  const int64_t width = queryType.getDimSize(1);
+  const bool packedKey = !getKey();
+  const int64_t numHeads =
+      packedKey ? width / kHeadSize - 1 : width / kHeadSize;
+  if (width % kHeadSize != 0 || numHeads < 1 || numHeads > kMaxHeads) {
+    return emitOpError("query width must be ")
+           << (packedKey ? "(N + 1)" : "N")
+           << " * 128 with 1 <= N <= " << kMaxHeads << ", got " << width;
+  }
+  const int64_t tokens = queryType.getDimSize(0);
+
+  auto cosType = cast<ShapedType>(getCosCache().getType());
+  const int64_t cosRank = cosType.getRank();
+  if ((cosRank != 2 && cosRank != 3) || cosType.isDynamicDim(cosRank - 1)) {
+    return emitOpError("cos_cache must be rank 2 or 3 with a static width");
+  }
+  const int64_t rotary = cosType.getDimSize(cosRank - 1);
+  if (rotary <= 0 || rotary % 2 != 0 || rotary > kHeadSize) {
+    return emitOpError("rotary width must be even and in (0, 128], got ")
+           << rotary;
+  }
+
+  auto stateType = cast<ShapedType>(getPastKeyState().getType());
+  if (stateType.getRank() != 3 || stateType.isDynamicDim(1) ||
+      stateType.isDynamicDim(2)) {
+    return emitOpError("past_key_state must be rank 3 with a static "
+                       "capacity and head size");
+  }
+  const int64_t batch = stateType.getDimSize(0);
+  const int64_t capacity = stateType.getDimSize(1);
+  const int64_t pending = 2 * ratio - 1;
+  if (capacity <= 0 || capacity > INT32_MAX) {
+    return emitOpError("state capacity must be in (0, INT32_MAX], got ")
+           << capacity;
+  }
+
+  Type i32 = IntegerType::get(getContext(), 32);
+  auto check = [&](Value v, StringRef name, Type expectedElem,
+                   ArrayRef<int64_t> expected) -> LogicalResult {
+    auto type = cast<ShapedType>(v.getType());
+    if (type.getElementType() != expectedElem) {
+      return emitOpError() << name << " must have element type " << expectedElem
+                           << ", got " << type.getElementType();
+    }
+    if (type.getRank() != static_cast<int64_t>(expected.size())) {
+      return emitOpError() << name << " must be rank " << expected.size()
+                           << ", got rank " << type.getRank();
+    }
+    for (auto [i, want] : llvm::enumerate(expected)) {
+      int64_t got = type.getDimSize(i);
+      if (want != kAny && got != ShapedType::kDynamic && got != want) {
+        return emitOpError() << name << " dim " << i << " must be " << want
+                             << ", got " << got;
+      }
+    }
+    return success();
+  };
+
+  SmallVector<int64_t> cacheShape = {kAny, rotary};
+  if (cosRank == 3) {
+    cacheShape.insert(cacheShape.begin(), batch);
+  }
+  const int64_t batchPlusOne = ShapedType::isDynamic(batch) ? kAny : batch + 1;
+  if (failed(check(getQueryNormWeight(), "query_norm_weight", elem,
+                   {kHeadSize})) ||
+      failed(check(getKeyNormWeight(), "key_norm_weight", elem, {kHeadSize})) ||
+      failed(check(getCosCache(), "cos_cache", elem, cacheShape)) ||
+      failed(check(getSinCache(), "sin_cache", elem, cacheShape)) ||
+      (getKey() && failed(check(getKey(), "key", elem, {tokens, kHeadSize}))) ||
+      failed(check(getCumulativeSequenceLengths(),
+                   "cumulative_sequence_lengths", i32, {batchPlusOne})) ||
+      failed(check(getPastSequenceLengths(), "past_sequence_lengths", i32,
+                   {batch})) ||
+      failed(check(getPastKeyState(), "past_key_state", elem,
+                   {batch, capacity, kHeadSize})) ||
+      failed(check(getPastKvBuffer(), "past_kv_buffer", elem,
+                   {batch, pending, kHeadSize})) ||
+      failed(check(getPastStateLengths(), "past_state_lengths", i32,
+                   {batch, 2})) ||
+      failed(check(getSelectedIndices(), "selected_indices", i32,
+                   {tokens, budget + ratio - 1})) ||
+      failed(check(getSelectedCounts(), "selected_counts", i32, {tokens})) ||
+      failed(check(getPresentKeyState(), "present_key_state", elem,
+                   {batch, capacity, kHeadSize})) ||
+      failed(check(getPresentKvBuffer(), "present_kv_buffer", elem,
+                   {batch, pending, kHeadSize})) ||
+      failed(check(getPresentStateLengths(), "present_state_lengths", i32,
+                   {batch, 2}))) {
+    return failure();
+  }
+  auto sinType = cast<ShapedType>(getSinCache().getType());
+  for (int64_t i = 0; i < cosRank; ++i) {
+    if (!cosType.isDynamicDim(i) && !sinType.isDynamicDim(i) &&
+        cosType.getDimSize(i) != sinType.getDimSize(i)) {
+      return emitOpError("sin_cache must have the shape of cos_cache");
+    }
+  }
+  return success();
+}
+
+//===----------------------------------------------------------------------===//
 // MultiHeadAttentionOp:
 //   ins(query, [key, value, bias, key_padding_mask, attention_bias,
 //                past_key, past_value, past_sequence_length,
@@ -5256,6 +5698,225 @@ LogicalResult PagedAttentionOp::verify() {
 }
 
 //===----------------------------------------------------------------------===//
+// MlaAttentionOp: ins(query, cache, k_b, v_b, [k_b_scales, v_b_scales,
+//                     kv_seqlen])
+//                 outs(output)
+//===----------------------------------------------------------------------===//
+
+MutableOperandRange MlaAttentionOp::getDpsInitsMutable() {
+  return getOutputMutable();
+}
+
+void MlaAttentionOp::getEffects(
+    SmallVectorImpl<SideEffects::EffectInstance<MemoryEffects::Effect>>
+        &effects) {
+  emitDpsMemoryEffects(getDpsInputOperands(), getDpsInitsMutable(), effects);
+}
+
+LogicalResult MlaAttentionOp::verify() {
+  const int64_t heads = getNumHeads();
+  const int64_t lat = getKvLoraRank();
+  const int64_t nope = getQkNopeDim();
+  const int64_t rope = getQkRopeDim();
+  const int64_t dv = getVDim();
+  const int64_t block = getBlockSize();
+  if (heads <= 0 || lat <= 0 || nope <= 0 || rope <= 0 || dv <= 0)
+    return emitOpError("num_heads and every head dim must be positive");
+  if (dv != nope + rope)
+    return emitOpError("v_dim must equal qk_nope_dim + qk_rope_dim (prefill "
+                       "attends with one head dim)");
+  const double scale = getScaleAttr().getValueAsDouble();
+  if (!(scale > 0.0) || !std::isfinite(scale))
+    return emitOpError("scale must be positive");
+  if (block < 0 ||
+      (block > 0 &&
+       (block < 16 || !llvm::isPowerOf2_64(static_cast<uint64_t>(block)) ||
+        lat % block != 0)))
+    return emitOpError("block_size must be 0 or a power of two >= 16 that "
+                       "divides kv_lora_rank");
+
+  auto lastDimIs = [](Value v, int64_t rank, int64_t want) {
+    auto t = cast<ShapedType>(v.getType());
+    return t.getRank() == rank &&
+           (t.isDynamicDim(rank - 1) || t.getDimSize(rank - 1) == want);
+  };
+  if (!lastDimIs(getQuery(), 3, heads * (nope + rope)))
+    return emitOpError("query must be [B, S, num_heads * (qk_nope_dim + "
+                       "qk_rope_dim)]");
+  auto cacheType = cast<ShapedType>(getCache().getType());
+  if (!lastDimIs(getCache(), 4, lat + rope) || cacheType.isDynamicDim(1) ||
+      cacheType.getDimSize(1) != 1)
+    return emitOpError("cache must be [B, 1, T, kv_lora_rank + qk_rope_dim]");
+  if (!lastDimIs(getOutput(), 3, heads * dv))
+    return emitOpError("output must be [B, S, num_heads * v_dim]");
+  auto q = cast<ShapedType>(getQuery().getType());
+  auto out = cast<ShapedType>(getOutput().getType());
+  if (!staticDimsAgree({q, cacheType, out}, 0))
+    return emitOpError("query, cache and output must have the same batch");
+  if (!staticDimsAgree({q, out}, 1))
+    return emitOpError("query and output must have the same sequence length");
+  auto isF16 = [](Value v) {
+    return !v || cast<ShapedType>(v.getType()).getElementType().isF16();
+  };
+  if (!isF16(getQuery()) || !isF16(getCache()) || !isF16(getOutput()) ||
+      !isF16(getKBScales()) || !isF16(getVBScales()))
+    return emitOpError("query, cache, output and scales must be fp16");
+  if (Value lengths = getKvSeqlen()) {
+    auto t = cast<ShapedType>(lengths.getType());
+    if (t.getRank() != 1 || !t.getElementType().isInteger(64) ||
+        !staticDimsAgree({t, q, cacheType, out}, 0))
+      return emitOpError("kv_seqlen must be [B] int64");
+  }
+
+  const bool quantized = block > 0;
+  if (quantized != (getKBScales() != nullptr) ||
+      quantized != (getVBScales() != nullptr))
+    return emitOpError("k_b_scales and v_b_scales are required exactly when "
+                       "block_size > 0");
+  auto weightOk = [&](Value w, int64_t n) {
+    auto t = cast<ShapedType>(w.getType());
+    if (!t.hasStaticShape())
+      return false;
+    if (!quantized)
+      return t.getRank() == 2 && t.getDimSize(0) == lat &&
+             t.getDimSize(1) == heads * n && t.getElementType().isF16();
+    return t.getRank() == 3 && t.getDimSize(0) == heads * n &&
+           t.getDimSize(1) == lat / block && t.getDimSize(2) == block / 2 &&
+           t.getElementType().isInteger(8);
+  };
+  if (!weightOk(getKB(), nope) || !weightOk(getVB(), dv))
+    return emitOpError("k_b/v_b must be fp16 [kv_lora_rank, num_heads * dim] "
+                       "or int4-packed [num_heads * dim, kv_lora_rank / "
+                       "block_size, block_size / 2]");
+  auto scalesOk = [&](Value s, int64_t n) {
+    auto t = cast<ShapedType>(s.getType());
+    return t.hasStaticShape() &&
+           t.getNumElements() == heads * n * (lat / block);
+  };
+  if (quantized &&
+      (!scalesOk(getKBScales(), nope) || !scalesOk(getVBScales(), dv)))
+    return emitOpError("k_b_scales/v_b_scales must hold num_heads * dim * "
+                       "(kv_lora_rank / block_size) elements");
+  return success();
+}
+
+//===----------------------------------------------------------------------===//
+// SparsePagedAttentionOp: ins(query, key, value, key_cache, value_cache,
+//                             cumulative_sequence_length, past_seqlens,
+//                             block_table, selected_indices, selected_counts,
+//                             [attention_metadata])
+//                         outs(output, key_cache_out, value_cache_out)
+//===----------------------------------------------------------------------===//
+
+MutableOperandRange SparsePagedAttentionOp::getDpsInitsMutable() {
+  return MutableOperandRange(
+      *this, /*start=*/getOutputMutable().getOperandNumber(), /*length=*/3);
+}
+
+void SparsePagedAttentionOp::getEffects(
+    SmallVectorImpl<SideEffects::EffectInstance<MemoryEffects::Effect>>
+        &effects) {
+  emitDpsMemoryEffects(getDpsInputOperands(), getDpsInitsMutable(), effects);
+}
+
+LogicalResult SparsePagedAttentionOp::verify() {
+  // attention_metadata is a host-side hint, not a device compute operand.
+  if (failed(verifyDpsComputeOp(
+          *this,
+          {getQuery(), getKey(), getValue(), getKeyCache(), getValueCache(),
+           getCumulativeSequenceLength(), getPastSeqlens(), getBlockTable(),
+           getSelectedIndices(), getSelectedCounts(), getOutput(),
+           getKeyCacheOut(), getValueCacheOut()},
+          /*numInits=*/3))) {
+    return failure();
+  }
+
+  const int64_t numHeads = getNumHeads();
+  const int64_t kvNumHeads = getKvNumHeads();
+  if (numHeads <= 0 || kvNumHeads <= 0 || numHeads % kvNumHeads != 0 ||
+      numHeads / kvNumHeads > 16) {
+    return emitOpError("num_heads (")
+           << numHeads << ") must be a positive multiple of kv_num_heads ("
+           << kvNumHeads << ") with at most 16 query heads per KV head";
+  }
+  const float scale = getScale().convertToFloat();
+  if (!std::isfinite(scale) || scale < 0.0f) {
+    return emitOpError("scale must be finite and non-negative");
+  }
+
+  constexpr int64_t kAny = ShapedType::kDynamic;
+  auto queryType = cast<ShapedType>(getQuery().getType());
+  Type elem = queryType.getElementType();
+  if (!elem.isF16()) {
+    return emitOpError("query must be f16, got ") << elem;
+  }
+  if (queryType.getRank() != 2 || queryType.isDynamicDim(1) ||
+      queryType.getDimSize(1) % numHeads != 0) {
+    return emitOpError("query must be rank 2 with a static dim 1 that is a "
+                       "multiple of num_heads");
+  }
+  const int64_t headSize = queryType.getDimSize(1) / numHeads;
+  if (headSize != 128 && headSize != 256) {
+    return emitOpError("head size must be 128 or 256, got ") << headSize;
+  }
+  const int64_t tokens = queryType.getDimSize(0);
+
+  auto check = [&](Value v, StringRef name, Type expectedElem,
+                   ArrayRef<int64_t> expected) -> LogicalResult {
+    auto type = cast<ShapedType>(v.getType());
+    if (type.getElementType() != expectedElem) {
+      return emitOpError() << name << " must have element type " << expectedElem
+                           << ", got " << type.getElementType();
+    }
+    if (type.getRank() != static_cast<int64_t>(expected.size())) {
+      return emitOpError() << name << " must be rank " << expected.size()
+                           << ", got rank " << type.getRank();
+    }
+    for (auto [i, want] : llvm::enumerate(expected)) {
+      int64_t got = type.getDimSize(i);
+      if (want != kAny && got != ShapedType::kDynamic && got != want) {
+        return emitOpError() << name << " dim " << i << " must be " << want
+                             << ", got " << got;
+      }
+    }
+    return success();
+  };
+
+  Type i32 = IntegerType::get(getContext(), 32);
+  if (failed(check(getKeyCache(), "key_cache", elem,
+                   {kAny, kAny, kvNumHeads, headSize}))) {
+    return failure();
+  }
+  auto keyCacheType = cast<ShapedType>(getKeyCache().getType());
+  const SmallVector<int64_t> cacheShape = {keyCacheType.getDimSize(0),
+                                           keyCacheType.getDimSize(1),
+                                           kvNumHeads, headSize};
+  if (failed(check(getPastSeqlens(), "past_seqlens", i32, {kAny}))) {
+    return failure();
+  }
+  const int64_t batch =
+      cast<ShapedType>(getPastSeqlens().getType()).getDimSize(0);
+  const int64_t cuLen = ShapedType::isDynamic(batch) ? kAny : batch + 1;
+  if (failed(check(getValueCache(), "value_cache", elem, cacheShape)) ||
+      failed(check(getCumulativeSequenceLength(), "cumulative_sequence_length",
+                   i32, {cuLen})) ||
+      failed(check(getBlockTable(), "block_table", i32, {batch, kAny})) ||
+      failed(check(getSelectedIndices(), "selected_indices", i32,
+                   {tokens, kAny})) ||
+      failed(check(getSelectedCounts(), "selected_counts", i32, {tokens})) ||
+      failed(check(getKey(), "key", elem, {tokens, kvNumHeads * headSize})) ||
+      failed(
+          check(getValue(), "value", elem, {tokens, kvNumHeads * headSize})) ||
+      failed(
+          check(getOutput(), "output", elem, {tokens, numHeads * headSize})) ||
+      failed(check(getKeyCacheOut(), "key_cache_out", elem, cacheShape)) ||
+      failed(check(getValueCacheOut(), "value_cache_out", elem, cacheShape))) {
+    return failure();
+  }
+  return success();
+}
+
+//===----------------------------------------------------------------------===//
 // GqaCachedOp: ins(query, key, value, [kv_seqlen]) outs(output)
 //===----------------------------------------------------------------------===//
 
@@ -5417,6 +6078,35 @@ MutableOperandRange NotOp::getDpsInitsMutable() { return getYMutable(); }
 void NotOp::getEffects(
     SmallVectorImpl<SideEffects::EffectInstance<MemoryEffects::Effect>>
         &effects) {
+  emitDpsMemoryEffects(getDpsInputOperands(), getDpsInitsMutable(), effects);
+}
+
+//===----------------------------------------------------------------------===//
+// Bitwise ops
+//===----------------------------------------------------------------------===//
+
+MutableOperandRange BitwiseAndOp::getDpsInitsMutable() { return getCMutable(); }
+MutableOperandRange BitwiseOrOp::getDpsInitsMutable() { return getCMutable(); }
+MutableOperandRange BitwiseXorOp::getDpsInitsMutable() { return getCMutable(); }
+MutableOperandRange BitwiseNotOp::getDpsInitsMutable() { return getYMutable(); }
+
+void BitwiseAndOp::getEffects(
+    SmallVectorImpl<MemoryEffects::EffectInstance> &effects) {
+  emitDpsMemoryEffects(getDpsInputOperands(), getDpsInitsMutable(), effects);
+}
+
+void BitwiseOrOp::getEffects(
+    SmallVectorImpl<MemoryEffects::EffectInstance> &effects) {
+  emitDpsMemoryEffects(getDpsInputOperands(), getDpsInitsMutable(), effects);
+}
+
+void BitwiseXorOp::getEffects(
+    SmallVectorImpl<MemoryEffects::EffectInstance> &effects) {
+  emitDpsMemoryEffects(getDpsInputOperands(), getDpsInitsMutable(), effects);
+}
+
+void BitwiseNotOp::getEffects(
+    SmallVectorImpl<MemoryEffects::EffectInstance> &effects) {
   emitDpsMemoryEffects(getDpsInputOperands(), getDpsInitsMutable(), effects);
 }
 

@@ -24,7 +24,21 @@ module {
   }
 
   // CHECK-LABEL: func.func @tile_dynamic
-  // CHECK: hip.tile({{.*}}) ins({{.*}}, {{.*}} : tensor<?x?xf32>, tensor<2xi64>) outs({{.*}} : tensor<?x?xf32>)
+  // CHECK-SAME: (%[[CTX:.*]]: !hip.context, %[[IN:.*]]: tensor<?x?xf32>, %[[R:.*]]: tensor<2xi64>)
+  // CHECK-DAG: %[[C1:.*]] = arith.constant 1 : index
+  // CHECK-DAG: %[[C0:.*]] = arith.constant 0 : index
+  // CHECK: tensor.extract_slice %[[R]][0] [1] [1] : tensor<2xi64> to tensor<1xi64>
+  // CHECK: %[[R0:.*]] = hip.readback_scalar(%[[CTX]], %{{.*}} : tensor<i64>) -> i64
+  // CHECK: %[[R0I:.*]] = arith.index_cast %[[R0]] : i64 to index
+  // CHECK: %[[D0:.*]] = tensor.dim %[[IN]], %[[C0]] : tensor<?x?xf32>
+  // CHECK: %[[E0:.*]] = arith.muli %[[D0]], %[[R0I]] : index
+  // CHECK: tensor.extract_slice %[[R]][1] [1] [1] : tensor<2xi64> to tensor<1xi64>
+  // CHECK: %[[R1:.*]] = hip.readback_scalar(%[[CTX]], %{{.*}} : tensor<i64>) -> i64
+  // CHECK: %[[R1I:.*]] = arith.index_cast %[[R1]] : i64 to index
+  // CHECK: %[[D1:.*]] = tensor.dim %[[IN]], %[[C1]] : tensor<?x?xf32>
+  // CHECK: %[[E1:.*]] = arith.muli %[[D1]], %[[R1I]] : index
+  // CHECK: %[[INIT:.*]] = tensor.empty(%[[E0]], %[[E1]]) : tensor<?x?xf32>
+  // CHECK: hip.tile(%[[CTX]]) ins(%[[IN]], %[[R]] : tensor<?x?xf32>, tensor<2xi64>) outs(%[[INIT]] : tensor<?x?xf32>)
 
   // Constant repeats of unit extents only: a plain broadcast, no reshapes.
   func.func @tile_unit_dims(%input: tensor<1x4x1x8xf32>) -> tensor<1x4x3x8xf32> {
@@ -84,9 +98,11 @@ module {
   // CHECK-LABEL: func.func @tile_dynamic_const_repeats
   // CHECK-SAME: (%[[CTX:.*]]: !hip.context, %[[IN:.*]]: tensor<?x3xf32>)
   // CHECK-NEXT: %[[C0:.*]] = arith.constant 0 : index
+  // CHECK-NEXT: %[[C2:.*]] = arith.constant 2 : index
   // CHECK-NEXT: %[[R:.*]] = hip.constant {{.*}}value = dense<2> : tensor<2xi64>} : tensor<2xi64>
   // CHECK-NEXT: %[[DIM:.*]] = tensor.dim %[[IN]], %[[C0]] : tensor<?x3xf32>
-  // CHECK-NEXT: %[[INIT:.*]] = tensor.empty(%[[DIM]]) : tensor<?x6xf32>
+  // CHECK-NEXT: %[[EXT:.*]] = arith.muli %[[DIM]], %[[C2]] : index
+  // CHECK-NEXT: %[[INIT:.*]] = tensor.empty(%[[EXT]]) : tensor<?x6xf32>
   // CHECK-NEXT: %[[Y:.*]] = hip.tile(%[[CTX]]) ins(%[[IN]], %[[R]] : tensor<?x3xf32>, tensor<2xi64>) outs(%[[INIT]] : tensor<?x6xf32>) : tensor<?x6xf32>
   // CHECK-NEXT: return %[[Y]] : tensor<?x6xf32>
   // CHECK-NEXT: }

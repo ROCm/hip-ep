@@ -591,8 +591,6 @@ static int initialize_state_handles(RuntimeState **out_state) {
   state->qmoe_expert_cache = nullptr;
   state->qmoe_expert_cache_destroy = nullptr;
   state->qmoe_expert_cache_failed = false;
-  state->qmoe_scratch = nullptr;
-  state->qmoe_scratch_size = 0;
   state->qmoe_host_scratch = nullptr;
   state->qmoe_host_scratch_size = 0;
   state->qmoe_amd_scratch = nullptr;
@@ -609,6 +607,8 @@ static int initialize_state_handles(RuntimeState **out_state) {
   state->matmul_dp4a_scratch_size = 0;
   state->matmul_group_scratch = nullptr;
   state->matmul_group_scratch_size = 0;
+  state->reduce_scratch = nullptr;
+  state->reduce_scratch_size = 0;
   state->la_scratch = nullptr;
   state->la_scratch_size = 0;
   state->paged_attention_scratch = nullptr;
@@ -619,6 +619,8 @@ static int initialize_state_handles(RuntimeState **out_state) {
   state->hc_gate_scratch_size = 0;
   state->gqa_fp32_adapter_scratch = nullptr;
   state->gqa_fp32_adapter_scratch_size = 0;
+  state->mla_scratch = nullptr;
+  state->mla_scratch_size = 0;
   state->kv_seqlens = nullptr;
   state->kv_seqlens_cap = 0;
   state->zp_unpack_cache = nullptr;
@@ -920,6 +922,7 @@ struct ConstantsFileReaderCache {
       reader; // default-init: null pointer, deleter unused
   const uint8_t *mmap_base = nullptr; // non-null when reader->mmap() succeeded
   size_t total_size = 0;
+  uint64_t pos = 0; // read position of `reader` on the non-mmap path
   bool tried_open = false;
 };
 
@@ -944,6 +947,8 @@ static bool constants_file_cache_open(ConstantsFileReaderCache *c,
   }
   c->total_size = c->reader->size();
   c->mmap_base = static_cast<const uint8_t *>(c->reader->mmap());
+  if (!c->mmap_base)
+    c->reader->rewind();
   return true;
 }
 
@@ -963,14 +968,17 @@ static int constants_file_fetch(ConstantsFileReaderCache *c, int64_t offset,
     std::memcpy(staging, c->mmap_base + offset, size);
     return 0;
   }
-  // Non-mmap reader: rewind + skip + fread. morphizen::FileReader does
-  // not expose a seek primitive, so we read-and-discard up to offset.
-  // The constants file is touched once per entry in entry order, so this
-  // still streams linearly through the file.
-  c->reader->rewind();
+  // Non-mmap reader: morphizen::FileReader has no seek primitive, so we
+  // read-and-discard up to offset. Entries arrive in offset order; skipping
+  // from the current position (rewinding only to go backwards) keeps the
+  // whole load one linear pass instead of re-reading the prefix per entry.
+  if ((uint64_t)offset < c->pos) {
+    c->reader->rewind();
+    c->pos = 0;
+  }
   static constexpr size_t kSkipChunk = 64 * 1024;
   uint8_t skip_buf[kSkipChunk];
-  uint64_t remaining_skip = (uint64_t)offset;
+  uint64_t remaining_skip = (uint64_t)offset - c->pos;
   while (remaining_skip > 0) {
     size_t toRead = (size_t)std::min<uint64_t>(remaining_skip, kSkipChunk);
     size_t got = c->reader->fread(skip_buf, toRead);
@@ -989,6 +997,7 @@ static int constants_file_fetch(ConstantsFileReaderCache *c, int64_t offset,
             got, size);
     return 1;
   }
+  c->pos = (uint64_t)offset + size;
   return 0;
 }
 
@@ -1212,10 +1221,7 @@ int hipdnn_ep_state_cleanup(RuntimeState *state) {
     HIP_CLEANUP(hipdnn_ep_state_device_free(state, state->workspace));
   }
 
-  // Free qmoe device scratch + pinned host mirror (if allocated)
-  if (state->qmoe_scratch) {
-    HIP_CLEANUP(hipdnn_ep_state_device_free(state, state->qmoe_scratch));
-  }
+  // Free the QMoE pinned host mirror (if allocated).
   if (state->qmoe_host_scratch) {
     HIP_CLEANUP(hipHostFree(state->qmoe_host_scratch));
   }
@@ -1252,6 +1258,9 @@ int hipdnn_ep_state_cleanup(RuntimeState *state) {
     HIP_CLEANUP(
         hipdnn_ep_state_device_free(state, state->matmul_group_scratch));
   }
+  if (state->reduce_scratch) {
+    HIP_CLEANUP(hipdnn_ep_state_device_free(state, state->reduce_scratch));
+  }
 
   // Free the linear-attention chunk-parallel prefill scratch (if allocated).
   // The stream sync above has drained any in-flight prefill still reading it.
@@ -1276,6 +1285,9 @@ int hipdnn_ep_state_cleanup(RuntimeState *state) {
         hipdnn_ep_state_device_free(state, state->gqa_fp32_adapter_scratch));
   }
 
+  if (state->mla_scratch) {
+    HIP_CLEANUP(hipdnn_ep_state_device_free(state, state->mla_scratch));
+  }
   if (state->kv_seqlens) {
     HIP_CLEANUP(hipdnn_ep_state_device_free(state, state->kv_seqlens));
   }
@@ -1713,10 +1725,10 @@ void hipdnn_ep_log_device_memory(RuntimeState *state) {
       sum_live_pools(state->scan_pool_base, state->scan_pool_size,
                      state->num_scan_pool_domains);
   const size_t caches =
-      state->workspace_size + state->qmoe_scratch_size +
-      state->qmoe_amd_scratch_size + state->conv_scratch_size +
-      state->qlpnormalization_scratch_size + state->qsigmoid_scratch_size +
-      state->matmul_dp4a_scratch_size + state->matmul_group_scratch_size +
+      state->workspace_size + state->qmoe_amd_scratch_size +
+      state->conv_scratch_size + state->qlpnormalization_scratch_size +
+      state->qsigmoid_scratch_size + state->matmul_dp4a_scratch_size +
+      state->matmul_group_scratch_size + state->reduce_scratch_size +
       state->la_scratch_size + state->paged_attention_scratch_size +
       state->gqa_fp32_adapter_scratch_size;
   const size_t disk = sum_disk_constant_bytes(state);
@@ -1993,64 +2005,6 @@ int hipdnn_ep_state_ensure_workspace(RuntimeState *state, size_t needed_size) {
   return 0;
 }
 
-//===----------------------------------------------------------------------===//
-// QMoE scratch helpers (device + pinned-host)
-//===----------------------------------------------------------------------===//
-//
-// Per-session grow-on-demand scratch shared by all qmoe instances. Single-
-// buffer reuse is safe because the HIP stream is serialised: the next qmoe
-// launches only after the previous one's kernels have consumed the buffer.
-// Both grow paths sync the stream BEFORE freeing the old buffer (hipFree on a
-// buffer with in-flight kernel reads is undefined behavior) and never shrink.
-//===----------------------------------------------------------------------===//
-
-// qmoe device scratch (single contiguous buffer, sub-buffer offsets computed
-// per-call by wrap_qmoe). Same grow-on-demand policy as workspace; never
-// shrinks. Caller is responsible for ensuring no in-flight kernel still reads
-// the old buffer when growing -- we sync the stream before hipFree+hipMalloc.
-void *hipdnn_ep_state_get_qmoe_scratch(RuntimeState *state) {
-  return state ? state->qmoe_scratch : nullptr;
-}
-
-int hipdnn_ep_state_ensure_qmoe_scratch(RuntimeState *state,
-                                        size_t needed_size) {
-  if (!state)
-    return -1;
-  if (needed_size == 0)
-    return 0;
-  if (state->qmoe_scratch_size >= needed_size)
-    return 0;
-
-  // Same 1.5x growth amortization as the shared workspace -- prefill->decode
-  // shape transitions and any future autotune retries grow monotonically.
-  size_t alloc_size = needed_size;
-  if (state->qmoe_scratch_size > 0) {
-    size_t grown = state->qmoe_scratch_size + state->qmoe_scratch_size / 2;
-    if (grown > alloc_size)
-      alloc_size = grown;
-  }
-
-  if (state->qmoe_scratch) {
-    if (state->stream) {
-      HIP_CLEANUP(hipStreamSynchronize(state->stream));
-    }
-    HIP_CLEANUP(hipdnn_ep_state_device_free(state, state->qmoe_scratch));
-    state->qmoe_scratch = nullptr;
-    state->qmoe_scratch_size = 0;
-  }
-
-  if (hipdnn_ep_state_device_alloc(state, &state->qmoe_scratch, alloc_size) !=
-      hipSuccess) {
-    fprintf(stderr,
-            "hipdnn_ep_state_ensure_qmoe_scratch: hipMalloc failed for %zu "
-            "bytes\n",
-            alloc_size);
-    return -1;
-  }
-  state->qmoe_scratch_size = alloc_size;
-  return 0;
-}
-
 // Pinned host mirror used for the small (k * sizeof(int32_t) + k * elem_size)
 // readback of expert routing decisions per qmoe call. hipHostMalloc'd once,
 // reused; no sync on grow because grow only fires when a larger num_tokens*k
@@ -2100,9 +2054,7 @@ int hipdnn_ep_state_ensure_qmoe_host_scratch(RuntimeState *state,
 }
 
 //===----------------------------------------------------------------------===//
-// com.amd QMoE (LatentMoE) scratch -- independent from qmoe_scratch
-// above (see runtime_state_internal.h for the rationale). Same grow-on-
-// demand, never-shrink policy and same sync-before-free-on-grow discipline.
+// com.amd QMoE (LatentMoE) scratch -- independent of the shared workspace.
 //===----------------------------------------------------------------------===//
 
 void *hipdnn_ep_state_get_qmoe_amd_scratch(RuntimeState *state) {
@@ -2190,7 +2142,7 @@ int hipdnn_ep_state_ensure_qmoe_amd_host_scratch(RuntimeState *state,
 }
 
 // Convolution workspace pool: the split-K partial sums of hip_conv (see
-// real/conv.cpp). Same grow-on-demand policy as qmoe_scratch above.
+// real/conv.cpp). Same grow-on-demand policy as the shared workspace.
 // Single-buffer reuse is safe because the stream is serialised.
 void *hipdnn_ep_state_get_conv_scratch(RuntimeState *state) {
   return state ? state->conv_scratch : nullptr;
@@ -2205,7 +2157,7 @@ int hipdnn_ep_state_ensure_conv_scratch(RuntimeState *state,
   if (state->conv_scratch_size >= needed_size)
     return 0;
 
-  // 1.5x growth amortisation mirrors workspace / qmoe_scratch.
+  // 1.5x growth amortisation mirrors the shared workspace.
   size_t alloc_size = needed_size;
   if (state->conv_scratch_size > 0) {
     size_t grown = state->conv_scratch_size + state->conv_scratch_size / 2;
@@ -2335,7 +2287,7 @@ int hipdnn_ep_state_ensure_matmul_dp4a_scratch(RuntimeState *state,
   if (state->matmul_dp4a_scratch_size >= needed_size)
     return 0;
 
-  // 1.5x growth amortisation mirrors conv_scratch / qmoe_scratch.
+  // 1.5x growth amortisation mirrors conv_scratch.
   size_t alloc_size = needed_size;
   if (state->matmul_dp4a_scratch_size > 0) {
     size_t grown =
@@ -2408,8 +2360,48 @@ int hipdnn_ep_state_ensure_matmul_group_scratch(RuntimeState *state,
   return 0;
 }
 
+void *hipdnn_ep_state_get_reduce_scratch(RuntimeState *state) {
+  return state ? state->reduce_scratch : nullptr;
+}
+
+int hipdnn_ep_state_ensure_reduce_scratch(RuntimeState *state,
+                                          size_t needed_size) {
+  if (!state)
+    return -1;
+  if (needed_size == 0 || state->reduce_scratch_size >= needed_size)
+    return 0;
+
+  size_t alloc_size = needed_size;
+  if (state->reduce_scratch_size > 0) {
+    size_t grown = state->reduce_scratch_size + state->reduce_scratch_size / 2;
+    if (grown > alloc_size)
+      alloc_size = grown;
+  }
+
+  if (state->reduce_scratch) {
+    // An earlier reduce may still be reading the old buffer.
+    if (state->stream) {
+      hipStreamSynchronize(state->stream);
+    }
+    HIP_CLEANUP(hipdnn_ep_state_device_free(state, state->reduce_scratch));
+    state->reduce_scratch = nullptr;
+    state->reduce_scratch_size = 0;
+  }
+
+  if (hipdnn_ep_state_device_alloc(state, &state->reduce_scratch, alloc_size) !=
+      hipSuccess) {
+    fprintf(stderr,
+            "hipdnn_ep_state_ensure_reduce_scratch: device alloc failed for "
+            "%zu bytes\n",
+            alloc_size);
+    return -1;
+  }
+  state->reduce_scratch_size = alloc_size;
+  return 0;
+}
+
 // Linear-attention chunk-parallel prefill scratch pool. Same grow-on-demand /
-// never-shrink policy as conv_scratch / qmoe_scratch, freed in cleanup. Holds
+// never-shrink policy as conv_scratch, freed in cleanup. Holds
 // the per-(head,chunk) Uloc/W/rlast/alast tiles + chunk-start states for one
 // window of the prefill, plus the cross-window state carry; the prefill reuses
 // it window by window. Single-buffer reuse across LA layers is safe because the
@@ -2427,7 +2419,7 @@ int hipdnn_ep_state_ensure_la_scratch(RuntimeState *state, size_t needed_size) {
   if (state->la_scratch_size >= needed_size)
     return 0;
 
-  // 1.5x growth amortisation mirrors conv_scratch / qmoe_scratch.
+  // 1.5x growth amortisation mirrors conv_scratch.
   size_t alloc_size = needed_size;
   if (state->la_scratch_size > 0) {
     size_t grown = state->la_scratch_size + state->la_scratch_size / 2;

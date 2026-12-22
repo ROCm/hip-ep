@@ -5,17 +5,19 @@
 
 // hip.quantize_q8_1, hip.skip_rms_norm_q8_1, hip.kquant_matmul,
 // hip.kquant_matmul_q8_1, hip.kquant_swiglu_q8_1, the routed
-// hip.kquant_mul_mat_id_* and hip.token_major_gqa: their destinations, memory
-// effects and verifiers.
+// hip.kquant_mul_mat_id_*, hip.moe_route and hip.token_major_gqa: their
+// destinations, memory effects and verifiers.
 
 #include "hip/Dialect/Hip/IR/HipDialect.h"
 #include "hip/Dialect/Hip/IR/HipKQuant.h"
+#include "hip/moe_route_abi.h"
 
 #include "llvm/ADT/STLExtras.h"
 #include "llvm/ADT/Sequence.h"
 #include "llvm/Support/MathExtras.h"
 
 #include <array>
+#include <cmath>
 #include <cstdint>
 #include <optional>
 
@@ -100,26 +102,37 @@ FailureOr<int64_t> getQ8RowBytes(Operation *operation, int64_t k) {
   return byteCount;
 }
 
+/// Gate and up formats a fused SwiGLU kernel reads
+/// (kquant::isSwiGluFormatPair).
+LogicalResult verifySwiGluFormatPair(Operation *operation, StringRef gate,
+                                     StringRef up) {
+  std::optional<kquant::Format> gateFormat = kquant::parseFormat(gate);
+  std::optional<kquant::Format> upFormat = kquant::parseFormat(up);
+  if (!gateFormat || !upFormat ||
+      !kquant::isSwiGluFormatPair(*gateFormat, *upFormat))
+    return operation->emitOpError()
+           << "has no fused kernel for gate format '" << gate
+           << "' with up format '" << up << "'";
+  return success();
+}
+
 FailureOr<int64_t> getPackedByteCount(Operation *operation, int64_t rows,
                                       int64_t k, StringRef format,
                                       StringRef operandName) {
   std::optional<kquant::Format> packedFormat = kquant::parseFormat(format);
   if (!packedFormat) {
-    operation->emitOpError()
-        << "requires " << operandName << " format q4_k, q5_k or q6_k";
+    operation->emitOpError() << "requires a known " << operandName
+                             << " format, not '" << format << "'";
     return failure();
   }
-  int64_t blockCount = 0;
-  int64_t byteCount = 0;
-  if (k <= 0 || k % kquant::kBlockElements != 0 ||
-      llvm::MulOverflow(rows, k / kquant::kBlockElements, blockCount) ||
-      llvm::MulOverflow(blockCount, kquant::getBlockBytes(*packedFormat),
-                        byteCount)) {
+  std::optional<int64_t> bytes = kquant::getPackedBytes(*packedFormat, rows, k);
+  if (!bytes) {
     operation->emitOpError()
-        << operandName << " byte cardinality overflows int64";
+        << "requires K to be a whole number of " << format << " blocks and "
+        << operandName << " byte cardinality to fit in int64";
     return failure();
   }
-  return byteCount;
+  return *bytes;
 }
 
 /// The activation's leading dimensions are the output's, and static ones are
@@ -157,7 +170,8 @@ LogicalResult verifyQ8Activation(Operation *operation, ShapedType type,
 
 LogicalResult verifyPackedWeights(Operation *operation, ShapedType type,
                                   int64_t n, int64_t k, StringRef format,
-                                  StringRef name) {
+                                  StringRef name,
+                                  std::optional<int64_t> rowOffset = {}) {
   if (!type.getElementType().isUnsignedInteger(8) || type.getRank() != 1 ||
       !type.hasStaticShape()) {
     return operation->emitOpError()
@@ -167,10 +181,25 @@ LogicalResult verifyPackedWeights(Operation *operation, ShapedType type,
       getPackedByteCount(operation, n, k, format, name);
   if (failed(expectedBytes))
     return failure();
-  if (type.getNumElements() != *expectedBytes) {
+  if (!rowOffset) {
+    if (type.getNumElements() != *expectedBytes) {
+      return operation->emitOpError()
+             << name << " has " << type.getNumElements() << " bytes but "
+             << format << " [" << n << ", " << k << "] has " << *expectedBytes;
+    }
+    return success();
+  }
+  // Rows from rowOffset of a weight of whole rows, more of them for a part
+  // of a fused projection's weight.
+  const int64_t rowBytes = *expectedBytes / n;
+  int64_t rows = 0;
+  if (*rowOffset < 0 || type.getNumElements() % rowBytes != 0 ||
+      llvm::AddOverflow(*rowOffset, n, rows) ||
+      type.getNumElements() / rowBytes < rows) {
     return operation->emitOpError()
-           << name << " has " << type.getNumElements() << " bytes but "
-           << format << " [" << n << ", " << k << "] has " << *expectedBytes;
+           << name << " has " << type.getNumElements() << " bytes, not rows "
+           << *rowOffset << " to " << rows << " of " << format << " [" << n
+           << ", " << k << "] (" << *expectedBytes << " bytes)";
   }
   return success();
 }
@@ -243,7 +272,10 @@ DEFINE_DPS_METHODS(KQuantMulMatIdSwigluQ8_1Op, getOutputMutable)
 DEFINE_DPS_METHODS(KQuantMulMatIdWeightedSumQ8_1Op, getOutputMutable)
 DEFINE_DPS_METHODS(GatedDeltaNetGgmlOp, getOutputMutable)
 DEFINE_DPS_METHODS(GatedDeltaNetGgmlCacheOp, getOutputsMutable)
+DEFINE_DPS_METHODS(MoeRouteOp, getOutputsMutable)
 DEFINE_DPS_METHODS(TokenMajorGqaOp, getOutputMutable)
+DEFINE_DPS_METHODS(SsmScanOp, getOutputsMutable)
+DEFINE_DPS_METHODS(KQuantGetRowsOp, getOutputMutable)
 DEFINE_DPS_METHODS(StridedGatherOp, getOutputMutable)
 
 #undef DEFINE_DPS_METHODS
@@ -370,9 +402,9 @@ LogicalResult KQuantMatmulQ8_1Op::verify() {
     return emitOpError("requires N to be positive");
   if (outputType.getShape().back() != n)
     return emitOpError("requires the output's innermost dimension to be N");
-  if (failed(verifyPackedWeights(*this,
-                                 cast<ShapedType>(getPackedWeights().getType()),
-                                 n, k, getFormat(), "packed_weights")) ||
+  if (failed(verifyPackedWeights(
+          *this, cast<ShapedType>(getPackedWeights().getType()), n, k,
+          getFormat(), "packed_weights", getRowOffset())) ||
       failed(verifyQ8Activation(*this, activationType, k)) ||
       failed(verifyRowPrefix(*this, activationType, outputType)))
     return failure();
@@ -392,22 +424,23 @@ LogicalResult KQuantSwigluQ8_1Op::verify() {
     return emitOpError("requires a ui8 Q8_1 activation and an f32 output");
   if (activationType.getRank() != 4 || outputType.getRank() != 4)
     return emitOpError("requires a rank-4 activation and output");
-  for (StringRef format : {getGateFormat(), getUpFormat()}) {
-    if (format != "q4_k" && format != "q6_k")
-      return emitOpError("requires q4_k or q6_k gate and up formats");
-  }
+  if (failed(verifySwiGluFormatPair(*this, getGateFormat(), getUpFormat())))
+    return failure();
+  if (!kquant::getGluActivationId(getActivation()))
+    return emitOpError("requires activation \"silu\" or \"gelu_tanh\", got \"")
+           << getActivation() << "\"";
   const int64_t k = getK();
   const int64_t n = getN();
   if (n <= 0)
     return emitOpError("requires N to be positive");
   if (outputType.getShape().back() != n)
     return emitOpError("requires the output's innermost dimension to be N");
-  if (failed(verifyPackedWeights(*this,
-                                 cast<ShapedType>(getGateWeights().getType()),
-                                 n, k, getGateFormat(), "gate_weights")) ||
-      failed(verifyPackedWeights(*this,
-                                 cast<ShapedType>(getUpWeights().getType()), n,
-                                 k, getUpFormat(), "up_weights")) ||
+  if (failed(verifyPackedWeights(
+          *this, cast<ShapedType>(getGateWeights().getType()), n, k,
+          getGateFormat(), "gate_weights", getGateRowOffset())) ||
+      failed(verifyPackedWeights(
+          *this, cast<ShapedType>(getUpWeights().getType()), n, k,
+          getUpFormat(), "up_weights", getUpRowOffset())) ||
       failed(verifyQ8Activation(*this, activationType, k)) ||
       failed(verifyRowPrefix(*this, activationType, outputType)))
     return failure();
@@ -451,21 +484,35 @@ LogicalResult TokenMajorGqaOp::verify() {
   const int64_t batch = queryShape[0];
   const int64_t sequence = queryShape[1];
   const int64_t cacheCapacity = keyShape[1];
-  if (valueType.getShape() != keyShape)
-    return emitOpError("requires identical key_cache and value_cache shapes");
+  ArrayRef<int64_t> valueShape = valueType.getShape();
+  if (valueShape.drop_back() != keyShape.drop_back())
+    return emitOpError("requires the key_cache's B, C and G in value_cache");
   if (keyShape[0] != batch || keyShape[3] != queryShape[3])
     return emitOpError("requires the caches' B and D to be the query's");
-  if (!isTokenMajorGqaHeadDimension(queryShape[3]))
-    return emitOpError("requires D to be 40, 64, 72, 80, 96, 112, 128 or 256");
+  ArrayRef<int64_t> outputShape = outputType.getShape();
+  if (outputShape.drop_back() != queryShape.drop_back())
+    return emitOpError("requires the output's B, S and H to be the query's");
+  const int64_t valueDimension = outputShape[3];
+  if (ShapedType::isDynamic(valueShape[3]) ||
+      ShapedType::isDynamic(valueDimension) || valueShape[3] < valueDimension)
+    return emitOpError("requires the output's D to be at most value_cache's");
+  if (!isTokenMajorGqaDimensions(queryShape[3], valueDimension))
+    return emitOpError("requires D to be 40, 64, 72, 80, 96, 112, 128, 256 or "
+                       "512 and the output's alike, or D 320 and the output's "
+                       "256");
   if (queryShape[2] % keyShape[2] != 0)
     return emitOpError("requires query H to be a multiple of the caches' G");
-  if (outputType.getShape() != queryShape)
-    return emitOpError("requires the output shape to be the query's");
   if (ShapedType::isDynamic(maskShape[0]) ||
       (maskShape[0] != 1 && maskShape[0] != batch) || maskShape[1] != 1 ||
       maskShape[2] != sequence || maskShape[3] != cacheCapacity)
     return emitOpError("requires a [1|B, 1, S, C] mask");
 
+  if (Value sinks = getSinks()) {
+    auto sinksType = cast<ShapedType>(sinks.getType());
+    if (!sinksType.getElementType().isF32() || !sinksType.hasStaticShape() ||
+        sinksType.getNumElements() != queryShape[2])
+      return emitOpError("requires f32 sinks, one per query head");
+  }
   if (Value writtenRows = getWrittenRows()) {
     auto rowsType = cast<ShapedType>(writtenRows.getType());
     if (!rowsType.getElementType().isSignlessInteger(64) ||
@@ -477,6 +524,19 @@ LogicalResult TokenMajorGqaOp::verify() {
   const llvm::APFloat &scale = getScaleAttr().getValue();
   if (!scale.isFinite() || !(scale.convertToDouble() > 0.0))
     return emitOpError("requires a finite positive scale");
+  return success();
+}
+
+/// An optional bias of the routed products: F32 with a row of N per expert.
+LogicalResult verifyExpertBias(Operation *operation, Value bias, int64_t rows,
+                               StringRef name) {
+  if (!bias)
+    return success();
+  auto type = cast<ShapedType>(bias.getType());
+  if (!type.getElementType().isF32() || !type.hasStaticShape() ||
+      type.getNumElements() != rows)
+    return operation->emitOpError()
+           << "requires an f32 " << name << " of expert_count * N elements";
   return success();
 }
 
@@ -492,9 +552,10 @@ LogicalResult KQuantMulMatIdQ8_1Op::verify() {
   if (failed(verifyRoutedOperands(*this, getQuantizedActivation(),
                                   getExpertIds(), getOutput(), getK(), getN(),
                                   getExpertCount(), /*weightedSum=*/false)) ||
-      failed(verifyPackedWeights(*this,
-                                 cast<ShapedType>(getPackedWeights().getType()),
-                                 rows, getK(), getFormat(), "packed_weights")))
+      failed(verifyPackedWeights(
+          *this, cast<ShapedType>(getPackedWeights().getType()), rows, getK(),
+          getFormat(), "packed_weights")) ||
+      failed(verifyExpertBias(*this, getBias(), rows, "bias")))
     return failure();
   return success();
 }
@@ -504,10 +565,8 @@ LogicalResult KQuantMulMatIdSwigluQ8_1Op::verify() {
     return failure();
   if (!hasIdentityMemRefLayout(getOutput()))
     return emitOpError("requires an identity-layout output memref");
-  for (StringRef format : {getGateFormat(), getUpFormat()}) {
-    if (format != "q4_k" && format != "q6_k")
-      return emitOpError("requires q4_k or q6_k gate and up formats");
-  }
+  if (failed(verifySwiGluFormatPair(*this, getGateFormat(), getUpFormat())))
+    return failure();
   int64_t rows = 0;
   if (llvm::MulOverflow(static_cast<int64_t>(getExpertCount()),
                         static_cast<int64_t>(getN()), rows))
@@ -520,8 +579,17 @@ LogicalResult KQuantMulMatIdSwigluQ8_1Op::verify() {
           getGateFormat(), "gate_weights")) ||
       failed(verifyPackedWeights(*this,
                                  cast<ShapedType>(getUpWeights().getType()),
-                                 rows, getK(), getUpFormat(), "up_weights")))
+                                 rows, getK(), getUpFormat(), "up_weights")) ||
+      failed(verifyExpertBias(*this, getGateBias(), rows, "gate_bias")) ||
+      failed(verifyExpertBias(*this, getUpBias(), rows, "up_bias")))
     return failure();
+  const float alpha = getActivationAlpha().convertToFloat();
+  const float beta = getActivationBeta().convertToFloat();
+  const float limit = getSwigluLimit().convertToFloat();
+  if (!std::isfinite(alpha) || !std::isfinite(beta) || !std::isfinite(limit) ||
+      limit < 0.0f)
+    return emitOpError("requires finite activation_alpha and activation_beta "
+                       "and a finite non-negative swiglu_limit");
   return success();
 }
 
@@ -542,9 +610,10 @@ LogicalResult KQuantMulMatIdWeightedSumQ8_1Op::verify() {
   if (failed(verifyRoutedOperands(*this, getQuantizedActivation(),
                                   getExpertIds(), getOutput(), getK(), getN(),
                                   getExpertCount(), /*weightedSum=*/true)) ||
-      failed(verifyPackedWeights(*this,
-                                 cast<ShapedType>(getPackedWeights().getType()),
-                                 rows, getK(), getFormat(), "packed_weights")))
+      failed(verifyPackedWeights(
+          *this, cast<ShapedType>(getPackedWeights().getType()), rows, getK(),
+          getFormat(), "packed_weights")) ||
+      failed(verifyExpertBias(*this, getBias(), rows, "bias")))
     return failure();
   return success();
 }
@@ -676,6 +745,25 @@ LogicalResult GatedDeltaNetGgmlCacheOp::verify() {
   return success();
 }
 
+LogicalResult KQuantGetRowsOp::verify() {
+  if (failed(verifyDpsMode(*this)))
+    return failure();
+  if (!hasIdentityMemRefLayout(getOutput()))
+    return emitOpError("requires an identity-layout output memref");
+  auto indicesType = cast<ShapedType>(getIndices().getType());
+  auto outputType = cast<ShapedType>(getOutput().getType());
+  if (!indicesType.getElementType().isInteger(32) ||
+      !outputType.getElementType().isF32() || outputType.getRank() < 1)
+    return emitOpError("requires i32 indices and an f32 output of rows");
+  if (outputType.getShape().back() != getK())
+    return emitOpError("requires the output's innermost dimension to be K");
+  if (indicesType.hasStaticShape() && outputType.hasStaticShape() &&
+      indicesType.getNumElements() * getK() != outputType.getNumElements())
+    return emitOpError("requires a row of the output per index");
+  return verifyPackedWeights(*this, cast<ShapedType>(getTable().getType()),
+                             getN(), getK(), getFormat(), "table");
+}
+
 LogicalResult StridedGatherOp::verify() {
   if (failed(verifyDpsMode(*this)))
     return failure();
@@ -693,5 +781,148 @@ LogicalResult StridedGatherOp::verify() {
       element.isIntOrFloat() ? element.getIntOrFloatBitWidth() : 0;
   if (bits != 8 && bits != 16 && bits != 32 && bits != 64)
     return emitOpError("requires elements of 1, 2, 4 or 8 bytes");
+  return success();
+}
+
+LogicalResult MoeRouteOp::verify() {
+  if (getOutputs().size() != 2)
+    return emitOpError("requires two outputs: the weights and the expert ids");
+  if (failed(verifyDpsMode(*this)))
+    return failure();
+  for (Value output : getOutputs())
+    if (!hasIdentityMemRefLayout(output))
+      return emitOpError("requires identity-layout output memrefs");
+  auto logitsType = cast<ShapedType>(getLogits().getType());
+  auto weightsType = cast<ShapedType>(getOutputs()[0].getType());
+  auto idsType = cast<ShapedType>(getOutputs()[1].getType());
+  if (!logitsType.getElementType().isF32() ||
+      !weightsType.getElementType().isF32() ||
+      !idsType.getElementType().isInteger(32))
+    return emitOpError("requires f32 logits and weights and i32 expert ids");
+  const int64_t rank = logitsType.getRank();
+  if (rank < 1 || weightsType.getRank() != rank || idsType.getRank() != rank)
+    return emitOpError("requires equal-rank logits and outputs");
+  const int64_t experts = logitsType.getDimSize(rank - 1);
+  const int64_t k = getK();
+  if (ShapedType::isDynamic(experts) || experts <= 0 ||
+      experts > HIP_MOE_ROUTE_MAX_EXPERTS)
+    return emitOpError("requires a static count of at most ")
+           << HIP_MOE_ROUTE_MAX_EXPERTS << " experts";
+  if (k <= 0 || k > HIP_MOE_ROUTE_MAX_SELECTED || k > experts)
+    return emitOpError("requires k in [1, min(")
+           << HIP_MOE_ROUTE_MAX_SELECTED << ", experts)]";
+  if (weightsType.getDimSize(rank - 1) != k ||
+      idsType.getDimSize(rank - 1) != k)
+    return emitOpError("requires k weights and expert ids per row");
+  for (int64_t dimension : llvm::seq<int64_t>(rank - 1)) {
+    const int64_t rows = logitsType.getDimSize(dimension);
+    if (!areCompatibleDimensions(rows, weightsType.getDimSize(dimension)) ||
+        !areCompatibleDimensions(rows, idsType.getDimSize(dimension)))
+      return emitOpError("requires the outputs' rows to be the logits'");
+  }
+  if (getGate() != "softmax" && getGate() != "sigmoid" && getGate() != "none")
+    return emitOpError("requires gate \"softmax\", \"sigmoid\" or \"none\"");
+  if ((getGate() == "sigmoid") != static_cast<bool>(getBias()))
+    return emitOpError("requires a bias exactly with gate \"sigmoid\"");
+  if (Value bias = getBias()) {
+    auto biasType = cast<ShapedType>(bias.getType());
+    if (!biasType.getElementType().isF32() || !biasType.hasStaticShape() ||
+        biasType.getNumElements() != experts)
+      return emitOpError("requires an F32 bias of one value an expert");
+  }
+  const llvm::APFloat &floor = getDenominatorFloorAttr().getValue();
+  if (!floor.isFinite() || floor.isNegative() ||
+      !getScaleAttr().getValue().isFinite())
+    return emitOpError(
+        "requires a finite non-negative floor and a finite scale");
+  if (getDelayedSoftmax() && (getGate() != "none" || !floor.isZero()))
+    return emitOpError(
+        "requires gate \"none\" and no floor for a softmax over the selection");
+  return success();
+}
+
+LogicalResult SsmScanOp::verify() {
+  if (getOutputs().empty() || getOutputs().size() > 2)
+    return emitOpError("requires the packed output, and optionally the final "
+                       "states");
+  if (failed(verifyDpsMode(*this)))
+    return failure();
+  for (Value output : getOutputs())
+    if (!hasIdentityMemRefLayout(output))
+      return emitOpError("requires identity-layout output memrefs");
+  const std::array<ShapedType, 7> types = {
+      cast<ShapedType>(getStates().getType()),
+      cast<ShapedType>(getX().getType()),
+      cast<ShapedType>(getDt().getType()),
+      cast<ShapedType>(getA().getType()),
+      cast<ShapedType>(getB().getType()),
+      cast<ShapedType>(getC().getType()),
+      cast<ShapedType>(getOutputs()[0].getType())};
+  for (ShapedType type : types)
+    if (type.getRank() != 4 || !type.getElementType().isF32())
+      return emitOpError("requires rank-4 f32 data and output");
+  auto idsType = cast<ShapedType>(getIds().getType());
+  if (idsType.getRank() != 4 || !idsType.getElementType().isInteger(32))
+    return emitOpError("requires rank-4 i32 ids");
+  const auto &[statesType, xType, dtType, aType, bType, cType, outputType] =
+      types;
+  const int64_t heads = xType.getDimSize(2);
+  const int64_t width = xType.getDimSize(3);
+  const int64_t stateWidth = statesType.getDimSize(3);
+  const int64_t groups = bType.getDimSize(2);
+  if (ShapedType::isDynamic(heads) || ShapedType::isDynamic(width) ||
+      ShapedType::isDynamic(stateWidth) || ShapedType::isDynamic(groups) ||
+      groups <= 0 || heads % groups != 0)
+    return emitOpError(
+        "requires static heads, widths and groups, heads a multiple of groups");
+  if (statesType.getDimSize(1) != heads || statesType.getDimSize(2) != width)
+    return emitOpError("requires states [rows, H, D, S]");
+  for (int64_t dimension = 0; dimension < 2; ++dimension)
+    if (!areCompatibleDimensions(bType.getDimSize(dimension),
+                                 xType.getDimSize(dimension)) ||
+        !areCompatibleDimensions(dtType.getDimSize(dimension + 1),
+                                 xType.getDimSize(dimension)))
+      return emitOpError("requires the sequences and tokens of every operand "
+                         "alike");
+  if (bType.getShape() != cType.getShape() || bType.getDimSize(3) != stateWidth)
+    return emitOpError("requires B and C [B, T, G, S]");
+  if (dtType.getDimSize(0) != 1 || dtType.getDimSize(3) != heads ||
+      aType.getDimSize(0) != 1 || aType.getDimSize(1) != 1 ||
+      aType.getDimSize(2) != heads || aType.getDimSize(3) != 1)
+    return emitOpError("requires dt [1, B, T, H] and one decay a head");
+  if (idsType.getDimSize(0) != 1 || idsType.getDimSize(1) != 1 ||
+      idsType.getDimSize(2) != 1 ||
+      !areCompatibleDimensions(idsType.getDimSize(3), xType.getDimSize(0)))
+    return emitOpError("requires one id a sequence");
+  if (outputType.getDimSize(0) != 1 || outputType.getDimSize(1) != 1 ||
+      outputType.getDimSize(2) != 1)
+    return emitOpError("requires a packed output [1, 1, 1, N]");
+  const int64_t sequences = xType.getDimSize(0);
+  const int64_t tokens = xType.getDimSize(1);
+  if (!ShapedType::isDynamic(sequences) && !ShapedType::isDynamic(tokens) &&
+      !outputType.isDynamicDim(3) &&
+      outputType.getDimSize(3) !=
+          sequences * heads * width * (tokens + stateWidth))
+    return emitOpError("requires a packed output of B*T*H*D + B*H*D*S values");
+  if (getOutputs().size() == 2) {
+    auto finalType = cast<ShapedType>(getOutputs()[1].getType());
+    if (!finalType.getElementType().isF32() || !finalType.hasStaticShape() ||
+        ShapedType::isDynamic(xType.getDimSize(0)) ||
+        finalType.getNumElements() !=
+            xType.getDimSize(0) * heads * width * stateWidth)
+      return emitOpError("requires F32 final states of B * H * D * S values");
+  }
+  if (Value skip = getSkip()) {
+    auto skipType = cast<ShapedType>(skip.getType());
+    if (!skipType.getElementType().isF32() || !skipType.hasStaticShape() ||
+        skipType.getNumElements() != heads)
+      return emitOpError("requires an F32 skip of one value a head");
+  }
+  if (Value bias = getDtBias()) {
+    auto biasType = cast<ShapedType>(bias.getType());
+    if (!biasType.getElementType().isF32() || !biasType.hasStaticShape() ||
+        biasType.getNumElements() != heads)
+      return emitOpError("requires an F32 dt bias of one value a head");
+  }
   return success();
 }

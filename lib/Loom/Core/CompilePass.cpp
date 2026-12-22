@@ -1,0 +1,132 @@
+/*
+ * Copyright (C) 2026 Advanced Micro Devices, Inc. All rights reserved.
+ * Licensed under the MIT License.
+ */
+
+// The Loom backend's compile pass and the entry points
+// include/hip/Loom/Loom.h declares. The pass hands every operation a
+// registered operator provider owns to that provider: rejected operations
+// stop compilation, declined ones stay for hip-ep's own lowering, and the
+// selected ones are compiled ahead of time before the HIP-to-LLVM lowering.
+
+#include "hip/Loom/Loom.h"
+
+#include "DeviceTarget.h"
+#include "OperatorProvider.h"
+#include "PackedToolchain.h"
+#include "mlir/Dialect/LLVMIR/LLVMDialect.h"
+#include "mlir/IR/BuiltinOps.h"
+#include "llvm/ADT/MapVector.h"
+
+namespace mlir::hip::loom {
+#define GEN_PASS_DECL_LOOMCOMPILE
+#define GEN_PASS_DEF_LOOMCOMPILE
+#define GEN_PASS_DECL_LOOMCOMPILEPACKEDMATMUL
+#define GEN_PASS_DEF_LOOMCOMPILEPACKEDMATMUL
+#include "LoomPasses.h.inc"
+} // namespace mlir::hip::loom
+
+namespace mlir::hip::loom {
+namespace {
+
+/// The target to compile for: |processor| and |computeUnits| from the pass
+/// options, or the current HIP device. Diagnoses at |module|, prefixed with
+/// the pass argument |pass|.
+FailureOr<DeviceTarget> resolveTarget(ModuleOp module, StringRef pass,
+                                      StringRef processor,
+                                      int64_t computeUnits) {
+  if (!processor.empty()) {
+    if (computeUnits <= 0)
+      return module.emitError(pass) << ": processor " << processor
+                                    << " needs a positive compute-units";
+    return DeviceTarget{processor.str(), computeUnits};
+  }
+  auto device = queryCurrentDevice();
+  if (!device)
+    return module.emitError(pass) << ": " << llvm::toString(device.takeError());
+  return *device;
+}
+
+/// Compiles every operation of |module| that a registered provider owns and
+/// selects. A module without such operations needs no device.
+LogicalResult compileOperations(ModuleOp module, StringRef pass,
+                                StringRef processor, int64_t computeUnits) {
+  const OperatorRegistry &registry = getOperatorRegistry();
+  // Each provider's operations in program order; providers in the order the
+  // module first uses them.
+  llvm::MapVector<const OperatorProvider *, SmallVector<Operation *>> owned;
+  module.walk([&](Operation *op) {
+    if (const OperatorProvider *provider = registry.getOwner(op))
+      owned[provider].push_back(op);
+  });
+  if (owned.empty())
+    return success();
+
+  FailureOr<DeviceTarget> target =
+      resolveTarget(module, pass, processor, computeUnits);
+  if (failed(target))
+    return failure();
+  CompileSession session(module, *target);
+  for (auto &[provider, ops] : owned) {
+    if (llvm::Error error = provider->checkTarget(session.getTarget()))
+      return module.emitError(pass) << ": " << llvm::toString(std::move(error));
+    SmallVector<Operation *> selected;
+    for (Operation *op : ops) {
+      Probe probe = provider->probe(op, session);
+      switch (probe.disposition) {
+      case Disposition::Selected:
+        selected.push_back(op);
+        break;
+      case Disposition::Declined:
+        break;
+      case Disposition::Rejected:
+        return op->emitOpError(probe.reason);
+      }
+    }
+    if (failed(provider->compile(selected, session)))
+      return failure();
+  }
+  return success();
+}
+
+struct CompilePass : impl::LoomCompileBase<CompilePass> {
+  using LoomCompileBase::LoomCompileBase;
+
+  void runOnOperation() override {
+    if (failed(compileOperations(getOperation(), getArgument(), processor,
+                                 computeUnits)))
+      signalPassFailure();
+  }
+};
+
+/// loom-compile under its earlier name, kept while scripts and tests move.
+struct CompilePackedMatmulPass
+    : impl::LoomCompilePackedMatmulBase<CompilePackedMatmulPass> {
+  using LoomCompilePackedMatmulBase::LoomCompilePackedMatmulBase;
+
+  void runOnOperation() override {
+    if (failed(compileOperations(getOperation(), getArgument(), processor,
+                                 computeUnits)))
+      signalPassFailure();
+  }
+};
+
+} // namespace
+
+std::unique_ptr<Pass> createCompilePass() {
+  return std::make_unique<CompilePass>();
+}
+
+std::unique_ptr<Pass> createCompilePackedMatmulPass() {
+  return std::make_unique<CompilePackedMatmulPass>();
+}
+
+void populateLoweringPatterns(const LLVMTypeConverter &converter,
+                              RewritePatternSet &patterns) {
+  for (const auto &provider : getOperatorRegistry().getProviders())
+    provider->populateLoweringPatterns(converter, patterns);
+}
+
+std::string getPackageIdentity() { return HIP_LOOM_PACKAGE_ID; }
+
+} // namespace mlir::hip::loom

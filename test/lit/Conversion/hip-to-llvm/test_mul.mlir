@@ -3,11 +3,10 @@
 
 // ============================================================================
 // TEST PURPOSE:
-// Verify HIP mul operation is correctly lowered to LLVM call
-// to wrap_elementwise runtime function with 4D per-operand shapes
-// and tensor_op = 0 (MUL).
+// Verify HIP mul operation lowers through the legacy rank<=4 ABI and the
+// rank-generic Add/Mul ABI for higher-rank broadcasts.
 //
-// This test validates:
+// The rank<=4 cases validate:
 // - hip.mul → llvm.call @wrap_elementwise
 // - Per-operand 4D shapes passed for per-axis broadcasting
 // - Shapes left-padded with 1 for rank < 4
@@ -15,6 +14,7 @@
 // - Dynamic shapes: dims extracted from memref descriptor at runtime
 // - 18-param signature: state, lhs, rhs, out, lhs_nchw(4), rhs_nchw(4),
 //                        out_nchw(4), data_type, tensor_op
+// Higher-rank Add/Mul cases validate calls to wrap_elementwise_nd.
 //
 // Expected: wrap_elementwise(state, lhs_ptr, rhs_ptr, output_ptr,
 //             lhs_n, lhs_c, lhs_h, lhs_w,
@@ -105,6 +105,38 @@ module {
 
     // CHECK: llvm.extractvalue
     // CHECK: llvm.call @wrap_elementwise({{.*}}) : (!llvm.ptr, i32, !llvm.ptr, !llvm.ptr, !llvm.ptr, i64, i64, i64, i64, i64, i64, i64, i64, i64, i64, i64, i64, i64, i64) -> i32
+
+    return
+  }
+
+  // Test 6: Rank-5 multiplication with broadcasting on the second axis.
+  func.func @mul_5d_broadcast_test(
+      %ctx: !hip.context,
+      %a: memref<?x?x64x32x1xf32, 1>,
+      %b: memref<1x?x1x32x1xf32, 1>,
+      %c: memref<?x?x64x32x1xf32, 1>) {
+    // CHECK-LABEL: llvm.func @mul_5d_broadcast_test
+    // CHECK: llvm.call @wrap_elementwise_nd
+    // CHECK-SAME: (!llvm.ptr, i32, !llvm.ptr, !llvm.ptr, !llvm.ptr, !llvm.ptr, !llvm.ptr, !llvm.ptr, i64, i64, i64) -> i32
+    hip.mul(%ctx) ins(%a, %b : memref<?x?x64x32x1xf32, 1>,
+                               memref<1x?x1x32x1xf32, 1>)
+                         outs(%c : memref<?x?x64x32x1xf32, 1>)
+
+    return
+  }
+
+  // Test 7: Rank-8 add uses the same rank-generic broadcast ABI.
+  func.func @add_8d_broadcast_test(
+      %ctx: !hip.context,
+      %a: memref<1x?x1x?x1x?x1x32xf32, 1>,
+      %b: memref<1x?x1x?x1x1x1x32xf32, 1>,
+      %c: memref<1x?x1x?x1x?x1x32xf32, 1>) {
+    // CHECK-LABEL: llvm.func @add_8d_broadcast_test
+    // CHECK: llvm.call @wrap_elementwise_nd
+    // CHECK-SAME: (!llvm.ptr, i32, !llvm.ptr, !llvm.ptr, !llvm.ptr, !llvm.ptr, !llvm.ptr, !llvm.ptr, i64, i64, i64) -> i32
+    hip.add(%ctx) ins(%a, %b : memref<1x?x1x?x1x?x1x32xf32, 1>,
+                               memref<1x?x1x?x1x1x1x32xf32, 1>)
+                         outs(%c : memref<1x?x1x?x1x?x1x32xf32, 1>)
 
     return
   }
