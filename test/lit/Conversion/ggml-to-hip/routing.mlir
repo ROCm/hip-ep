@@ -16,6 +16,7 @@
 // RUN: not hip-mlir-opt %t/top-k-varying-k.mlir --hip-add-context-arg --convert-ggml-to-hip 2>&1 | FileCheck %s --check-prefix=TOP-K-VARYING-K
 // RUN: hip-mlir-opt %t/sub.mlir --hip-add-context-arg --convert-ggml-to-hip | FileCheck %s --check-prefix=SUB
 // RUN: hip-mlir-opt %t/gate.mlir --hip-add-context-arg --convert-ggml-to-hip | FileCheck %s --check-prefix=GATE
+// RUN: hip-mlir-opt %t/gate-constant.mlir --hip-add-context-arg --convert-ggml-to-hip | FileCheck %s --check-prefix=GATE-CONSTANT
 // RUN: not hip-mlir-opt %t/partial-repeat.mlir --hip-add-context-arg --convert-ggml-to-hip 2>&1 | FileCheck %s --check-prefix=PARTIAL-REPEAT
 // RUN: not hip-mlir-opt %t/masked.mlir --hip-add-context-arg --convert-ggml-to-hip 2>&1 | FileCheck %s --check-prefix=MASKED
 
@@ -454,6 +455,35 @@ func.func @gate(%x: tensor<1x1x4x16xf32>, %w32: tensor<1x1x8x16xf32>,
   }> {
     ggml.contiguous = true, ggml.nb = [4, 32, 128, 128], ggml.ne = [8, 4, 1, 1]
   } : (tensor<1x1x8x16xf16>, tensor<1x1x4x16xf32>) -> tensor<1x1x4x8xf32>
+  return %a, %b : tensor<1x1x4x8xf32>, tensor<1x1x4x8xf32>
+}
+
+// An f32 gate the split marks a constant of the model may be read as bf16 by
+// a decode step's product (narrow_weight); one that is not stays f32.
+
+// GATE-CONSTANT-LABEL: func.func @gate_constant(
+// GATE-CONSTANT: hip.ggml_dense_matmul
+// GATE-CONSTANT-SAME: tensor<1x1x8x16xf32>
+// GATE-CONSTANT-SAME: narrow_weight
+// GATE-CONSTANT: hip.ggml_dense_matmul
+// GATE-CONSTANT-NOT: narrow_weight
+// GATE-CONSTANT: return
+
+//--- gate-constant.mlir
+func.func @gate_constant(%x: tensor<1x1x4x16xf32>,
+                         %w: tensor<1x1x8x16xf32> {ggml.source_kind = "constant"},
+                         %v: tensor<1x1x8x16xf32> {ggml.source_kind = "state"})
+    -> (tensor<1x1x4x8xf32>, tensor<1x1x4x8xf32>) {
+  %a = "ggml.mul_mat"(%w, %x) <{
+    precision = #ggml.compute_precision<default>, hint = 0 : i64
+  }> {
+    ggml.contiguous = true, ggml.nb = [4, 32, 128, 128], ggml.ne = [8, 4, 1, 1]
+  } : (tensor<1x1x8x16xf32>, tensor<1x1x4x16xf32>) -> tensor<1x1x4x8xf32>
+  %b = "ggml.mul_mat"(%v, %x) <{
+    precision = #ggml.compute_precision<default>, hint = 0 : i64
+  }> {
+    ggml.contiguous = true, ggml.nb = [4, 32, 128, 128], ggml.ne = [8, 4, 1, 1]
+  } : (tensor<1x1x8x16xf32>, tensor<1x1x4x16xf32>) -> tensor<1x1x4x8xf32>
   return %a, %b : tensor<1x1x4x8xf32>, tensor<1x1x4x8xf32>
 }
 

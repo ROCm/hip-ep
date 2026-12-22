@@ -1407,8 +1407,9 @@ int wrap_moe_route(RuntimeState *state, const float *logits, float *weights,
 int wrap_ggml_dense_matmul(RuntimeState *state, const float *input,
                            const void *weight, float *output, float *widened,
                            int64_t rows, int64_t N, int64_t K,
-                           int64_t weight_type, int32_t op_state_slot) {
-  (void)widened, (void)op_state_slot;
+                           int64_t weight_type, int64_t narrow_weight,
+                           int32_t op_state_slot) {
+  (void)widened, (void)narrow_weight, (void)op_state_slot;
   if (!state || !input || !weight || !output)
     return -1;
   MOCK_PRINT("[MOCK] wrap_ggml_dense_matmul(rows=%lld, N=%lld, K=%lld, "

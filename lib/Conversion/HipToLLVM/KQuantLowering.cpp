@@ -1045,6 +1045,10 @@ struct GgmlDenseMatmulOpLowering
         {rows, createI64(rewriter, loc, weightType.getDimSize(2)),
          createI64(rewriter, loc, weightType.getDimSize(3)),
          createI64(rewriter, loc, dataType),
+         createI64(rewriter, loc,
+                   op.getNarrowWeight() && weightType.getElementType().isF32()
+                       ? 1
+                       : 0),
          getOpStateSlotValue(op, rewriter, loc)},
         rewriter);
   }
