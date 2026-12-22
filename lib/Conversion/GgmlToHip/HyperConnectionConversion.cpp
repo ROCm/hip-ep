@@ -203,7 +203,8 @@ struct FuseHcPostNorm final : OpRewritePattern<ggml::MulOp> {
     // them may come before it.
     DominanceInfo dominance(mul->getParentOfType<func::FuncOp>());
     for (Operation *user : post.getResult().getUsers())
-      if (user != norm && !dominance.properlyDominates(mul, user))
+      if (user != norm &&
+          !dominance.properlyDominates(mul.getOperation(), user))
         return failure();
 
     const Location loc = mul.getLoc();
