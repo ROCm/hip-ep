@@ -4,6 +4,10 @@ Licensed under the MIT License.
 -->
 # Packed matmul and Loom as a compiler backend
 
+This note covers packed matmul, the backend's first operator. The backend's
+architecture, the rules every change keeps, schedules, validation and the
+plan for further operators are in [loom-backend.md](loom-backend.md).
+
 ## Motivation
 
 GGUF models store most projection weights in one of 27 block-quantized
@@ -43,7 +47,7 @@ main plus that PR, published as a tag of a public fork.
 flowchart LR
   GGML[GGML frontend] -->|hip.matmul_packed| HIR[HIP IR pipeline]
   ONNX[ONNX frontend, later] -.->|hip.matmul_packed| HIR
-  HIR -->|loom-compile-packed-matmul pass| Loom[Loom backend<br/>lib/Loom]
+  HIR -->|loom-compile pass| Loom[Loom backend<br/>lib/Loom]
   Loom -->|code-object image + grid function| HIR
   HIR -->|wrap_packed_matmul| RT[HIP runtime: load and launch code objects<br/>on the session stream]
 ```
@@ -58,10 +62,12 @@ flowchart LR
    launches that one dispatch with `hipModuleLaunchKernel` on the session's
    stream, loading its code object with `hipModuleLoadData` the first time. The launcher consumes the image ABI; it does not run the
    Loom compiler.
-3. **Loom fills in the image.** The Loom backend is one pass,
-   `loom-compile-packed-matmul`, that compiles each `hip.matmul_packed` with Loom
-   recipes and attaches the image and grid function. It lives entirely under
-   `lib/Loom/` (packed matmul in `lib/Loom/Ops/MatmulPacked/`).
+3. **Loom fills in the image.** The backend's compile pass, `loom-compile`
+   (earlier name: `loom-compile-packed-matmul`), hands each `hip.matmul_packed`
+   to packed matmul's operator provider, which compiles it with Loom recipes
+   and attaches the image and grid function. It lives entirely under
+   `lib/Loom/` (packed matmul in `lib/Loom/Ops/MatmulPacked/`; the provider
+   layer in [loom-backend.md](loom-backend.md#operator-providers)).
 4. **A few compiler-backend hooks.** With hip-ep built with
    `HIP_EP_ENABLE_LOOM=ON` (default `OFF`), the backend fills four hooks:
    `buildHipToLLVMPipeline` (`lib/Dialect/Hip/Transforms/Pipelines.cpp`,
@@ -140,8 +146,7 @@ touches only its own layer:
 | `lib/Loom/Runtime` | HPM1 image schema, image checks and the HIP stream launcher |
 | `lib/Loom/Formats` | the format registry (`Formats.def`), decoder recipes and codebooks |
 | `lib/Loom/Targets` | processor recipes: wave sizes, hardware facts, grid limits, target flags |
-| `lib/Loom/Schedules` | table schema, generator, interpolation and preference-library generation |
-| `lib/Loom/Ops/MatmulPacked` | the packed-matmul compile pass, packed compiler, lowering to `wrap_packed_matmul`, its recipes, and its schedule tables and tuning sources |
+| `lib/Loom/Ops/MatmulPacked` | the packed-matmul compile pass, packed compiler, lowering to `wrap_packed_matmul`, its recipes, and its schedules (`Schedules/`: tables, target rules, tuning sources, table generator and sweep) |
 | `lib/Loom/Toolchain`, `lib/Loom/Tools/prepare` | the pinned toolchain and the command preparation tool |
 
 The recipes of Formats, Targets and Ops/MatmulPacked install into one package
@@ -214,4 +219,7 @@ FP16 and FP32 output use separate kernel families today.
   `hip.matmul_packed`; the op and the execution path are frontend-neutral.
 - Fused epilogues and Loom for other operators (attention, MoE); the image
   and launcher are designed so they can follow without changing this series.
-- Windows: Loom-compiled images are Linux-only at first.
+  [loom-backend.md](loom-backend.md#scaling-the-backend) describes the
+  operator providers, the general image and the order of the work.
+- Windows: Loom-compiled images are Linux-only at first; the remaining work is
+  listed in [loom-backend.md](loom-backend.md#windows).

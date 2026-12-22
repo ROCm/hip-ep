@@ -15,12 +15,12 @@ The conversion registrations in `lib/Conversion/OnnxToHip/OnnxToHip.cpp` and the
 | Conv | Custom HIP kernel. Rank-3 (NCL) is rewritten to a unit-height 2D conv; rank-4 (NCHW) and rank-5 (NCDHW) lower directly. With `HIPDNN_EP_ROCMLIR=1` on gfx1151 (on by default) or gfx12 (with `HIPDNN_EP_WINOGRAD=1`), a gated fp16 3x3 stride-1 pad-1 conv runs as a fused Winograd F(2x2, 3x3) kernel compiled ahead of time ([winograd-conv.md](design/winograd-conv.md)). With `HIPDNN_EP_ROCMLIR=1`, a 2D conv of a per-tensor dequantized 8-bit input and dequantized i8 weights with a zero weight zero point runs as a rocMLIR i8 conv scaled by `x_scale * w_scale`, with the bias, activation, and quantize after it in the same kernel |
 | NhwcConv (`com.microsoft`) | Rank-4 NHWC activations and `[M, kH, kW, C/group]` weights are transposed into `hip.conv` and the result is transposed back. Static weights are permuted while lowering |
 | ConvTranspose | One that only copies (one group per channel, `stride == kernel`, no padding, a readable filter of ones) is a nearest Resize. Otherwise, rank 4 with readable f16 / bf16 / f32 weights: stride-1 convolutions, one per stride residue (grouped ones for a grouped or depthwise ConvTranspose), see `hip-decompose-conv-transpose`. Otherwise custom HIP kernel |
-| MatMul | hipBLASLt. One f16 activation row against a row-major `[K, N]` B with K ≤ 8192, N ≤ 16384 and N a multiple of 8 runs a custom GEMV instead; up to 4 rows against a B with N ≤ 512 run it once per row. Sibling f16 MatMuls of one activation with constant weights are merged into one wider MatMul first (`hip-merge-sibling-matmuls`), so a single row launches one GEMV for all of them |
+| MatMul | hipBLASLt |
 | Einsum | Static shapes. A binary contraction is Transpose + MatMul (hipBLASLt); a missing M or N is a unit axis (matrix-vector, dot product). An equation with no contracted index, such as `bc,d->bcd`, is a reshape plus `hip.mul` when the element type is f16 or f32 and the rank is at most 4. One operand, three or more (contracted left to right), implicit outputs, ellipsis (a unit axis broadcasts), repeated letters (a diagonal: a strided slice) and letters that only one operand has (`hip.reduce_sum`, f16 or f32) are brought to that form first |
 | Gemm | hipBLASLt |
 | Transpose | Custom HIP kernel |
-| Mul | Custom HIP kernel |
-| Add | Custom HIP kernel |
+| Mul | Custom HIP kernel. ONNX broadcasting for ranks 0–8; f16, bf16, f32, i16, i32, and i64 |
+| Add | Custom HIP kernel. ONNX broadcasting for ranks 0–8; f16, bf16, f32, i16, i32, and i64 |
 | ImageScaler | Decomposed to `hip.mul`, or `hip.add` then `hip.mul` when the per-channel bias is non-zero. NCHW only; bias broadcasts as `1xCx1x1`. |
 | Sum | Decomposed to Add. Variadic elementwise sum with NumPy broadcast; same rank and dtype limits as Add |
 | Softmax | Custom HIP kernel. Any axis from opset 13; before opset 13 only the last axis, since `axis` there starts a flattened suffix. A missing `axis` is the last axis. f16/f32; the kernel also takes bf16, but the MorphiZen importer maps ONNX BFLOAT16 to f32 today. Over the last axis, between a per-tensor DequantizeLinear (to f32) and a per-tensor saturating QuantizeLinear of one 8- or 16-bit storage type, the three run as one kernel that reads and writes the codes (`hip-fusion-transform`, see "Quantized I/O of a float kernel" below) |
@@ -44,7 +44,7 @@ The conversion registrations in `lib/Conversion/OnnxToHip/OnnxToHip.cpp` and the
 | Exp | Custom HIP kernel |
 | Log | Custom HIP kernel |
 | Pow | Decomposed to Mul / Sqrt / Reciprocal for supported constant scalar exponents. Other constant scalar exponents use a custom HIP kernel. An exponent that is a DequantizeLinear of scalar constants counts as the constant it dequantizes to |
-| Sub | Custom HIP kernel |
+| Sub | Custom HIP kernel. f16, f32, i32, and i64; NumPy broadcast rank 0–8. Ranks above 4 use the N-D elementwise kernel. |
 | Cast | Custom HIP kernel |
 | CastLike | Simplified to Cast |
 | Ceil | Custom HIP kernel |
@@ -66,7 +66,7 @@ The conversion registrations in `lib/Conversion/OnnxToHip/OnnxToHip.cpp` and the
 | Erf | Custom HIP kernel |
 | Sin | Custom HIP kernel |
 | Atan | Custom HIP kernel |
-| Div | Custom HIP kernel. f16, bf16, f32, i32, and i64; rank 0–4 with NumPy broadcast. f16 and bf16 divide in f32 and round once. Broadcast bf16/f32 Div lowers to `Reciprocal` + `Mul`, which rounds twice; broadcast f16 Div does so only for a scalar constant divisor with a normal f16 reciprocal, because the f16 reciprocal of a divisor below 2^-16 overflows to inf (0 / eps would become NaN). Other broadcast float Div runs in the native broadcasting elementwise kernel. Inside a rocMLIR-fused kernel, float Div becomes `tosa.reciprocal` + `tosa.mul`, widened to f32 for f16 operands. Integer broadcast Div expands the operands via `hip_expand` in `wrap_div`; integers truncate toward zero |
+| Div | Custom HIP kernel. f16, bf16, f32, i32, and i64; NumPy broadcast rank 0–8. Direct Div above rank 4 uses the N-D elementwise kernel. At ranks 0–4, direct broadcast float Div uses the native broadcasting kernel when possible, while integer Div expands operands with `hip_expand`. Direct f16/bf16 division computes in f32 and rounds once; integer division truncates toward zero. Broadcast bf16/f32 Div may lower to `Reciprocal` + `Mul`, which rounds twice. Broadcast f16 Div is decomposed only for a scalar constant divisor with a normal f16 reciprocal, avoiding overflow of the intermediate reciprocal for tiny divisors. In a rocMLIR-fused kernel, float Div becomes `tosa.reciprocal` + `tosa.mul`, widened to f32 for f16 operands. |
 | Mod | Custom HIP kernel |
 | Sign | Custom HIP kernel |
 | Where | Custom HIP kernel |
@@ -111,7 +111,7 @@ The conversion registrations in `lib/Conversion/OnnxToHip/OnnxToHip.cpp` and the
 | SkipLayerNormalization (`com.microsoft`) | Custom HIP kernel, add and norm fused, including the optional input bias. A skip of whole trailing rows (`[S, H]` or `[1, S, H]` against `[B, S, H]`) is fused too; any other broadcasting skip is decomposed to Add + LayerNormalization |
 | EmbedLayerNormalization (`com.microsoft`) | Decomposed to Gather + Add + LayerNormalization. f16/f32 tables, i32 indices. A missing position-id input uses `0 .. sequence-1` when the sequence length is static. `mask_index` is the count of ones along the sequence; with no mask it is zeros |
 | RMSNormalization | Custom HIP kernel |
-| SimplifiedLayerNormalization | Custom HIP kernel. A primitive RMS or L2 norm chain (Mul, ReduceMean or ReduceSum, Add, Sqrt or Reciprocal) over the last axis folds into it, a same-shape residual Add in front folds into SkipSimplifiedLayerNormalization's kernel, and a following Mul by a plain SiLU folds into GatedRMSNorm's kernel; the f16↔f32 Casts around an fp32 norm fold into the kernel |
+| SimplifiedLayerNormalization | Custom HIP kernel |
 | SkipSimplifiedLayerNormalization (`com.microsoft`) | Custom HIP kernel, add and norm fused. Feeding a grouped MatMulNBits (see below), one f16 row with a width that is a multiple of 32 also writes the int8 copy the group reads |
 | BranchwiseRMSNorm (`com.microsoft`) | Lowered to RMSNormalization over the branch axis. f16/f32; the scale input is required |
 | GatedRMSNorm (`com.microsoft`) | Custom HIP kernel; silu, swish or sigmoid gate. f16/f32 |
@@ -149,7 +149,7 @@ The conversion registrations in `lib/Conversion/OnnxToHip/OnnxToHip.cpp` and the
 | QLinearLeakyRelu (`com.microsoft`) | Decomposed to DequantizeLinear + LeakyRelu + QuantizeLinear. int8 or uint8. `alpha` defaults to 0.01. `Y_zero_point` may be omitted |
 | QLinearSigmoid (`com.microsoft`) | Decomposed to DequantizeLinear + Sigmoid + QuantizeLinear. int8 or uint8. `Y_zero_point` may be omitted |
 | QLinearMatMul | Custom HIP kernel. Rank-2 8-bit. A and Y scales and zero points are per-tensor. B's scale and zero point are per-tensor or one value per column. Separate from the `hip.qmatmul` QDQ fusion. With `HIPDNN_EP_ROCMLIR=1`, constant parameters move it to a rocMLIR i8 matmul with a fused requantize; ui8 B or a non-zero B zero point add a second i8 matmul over the zero point |
-| LinearAttention (`com.microsoft`) | Custom HIP kernel. f32, f16 or bf16 per-token tensors with a matching or f32 state; the f16↔f32 Casts of an fp16 model with an fp32 recurrence fold into the op, and a gated delta rule's `A * softplus(a + dt_bias)` decay and `sigmoid(beta)` prologue folds into the kernel |
+| LinearAttention (`com.microsoft`) | Custom HIP kernel |
 | GatedDeltaNet (`com.microsoft`) | Custom HIP kernel. Packed QKV, `gate_activation=qwen`, `beta_activation=sigmoid`, `qk_l2_norm=1`, f16/f32; optional `cu_seqlens` (ragged `[T, ...]` packing); no state capture |
 | CausalConvWithState (`com.microsoft`) | Custom HIP kernel |
 | VarlenCausalConvWithState (`com.microsoft`) | Custom HIP kernel. Packed token-major input, `activation` none/silu/swish, any `dilation`, f16/f32; `state_update_capacity=0` only (no `capture_count` or `state_update`) |

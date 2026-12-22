@@ -35,8 +35,8 @@ using namespace mlir;
 
 //===----------------------------------------------------------------------===//
 // Compiler backends. The only place the HIP pipeline reaches a backend built
-// into hip-ep: Loom with HIP_EP_ENABLE_LOOM (docs/design/
-// packed-matmul-loom-backend.md). Without one, every hook is empty.
+// into hip-ep: Loom with HIP_EP_ENABLE_LOOM (docs/design/loom-backend.md).
+// Without one, every hook is empty.
 //===----------------------------------------------------------------------===//
 
 #ifdef HIP_EP_ENABLE_LOOM
@@ -54,18 +54,19 @@ std::vector<std::string> packedMatmulEncodings() {
 /// Identity of everything that can change Loom's output.
 std::string identity() { return "loom:" + loom::getPackageIdentity(); }
 
-/// convert-hip-to-llvm lowers Loom's compiled hip.matmul_packed.
+/// convert-hip-to-llvm lowers every operation Loom compiled.
 SmallVector<mlir::hip::HipToLLVMPatternPopulator> loweringPatterns() {
-  return {loom::populatePackedMatmulLoweringPatterns};
+  return {loom::populateLoweringPatterns};
 }
 
-/// Compiles each hip.matmul_packed ahead of time, after bufferization and
-/// before op-state slots are assigned.
+/// Compiles the operations Loom's operator providers own ahead of time,
+/// after bufferization and before op-state slots are assigned.
 void addCompilePasses(OpPassManager &pm) {
-  pm.addPass(loom::createCompilePackedMatmulPass());
+  pm.addPass(loom::createCompilePass());
 }
 
 void registerPasses() {
+  registerPass([] { return loom::createCompilePass(); });
   registerPass([] { return loom::createCompilePackedMatmulPass(); });
 }
 
@@ -205,20 +206,6 @@ void mlir::hip::buildOnnxToHipPipelineTail(
 
   // 1b*. HIP-to-HIP pattern rewriting, Such as Q/DQ fusion
   pm.addPass(mlir::hip::createHipFusionTransformPass());
-
-  // 1b**. Sibling fp16 hip.matmul projections of one activation with exclusive
-  //      constant weights become one wider matmul plus slices, so a single-row
-  //      decode step reads the activation once and launches one GEMV. Runs
-  //      after hip-fusion-transform so matmul-matching patterns see the
-  //      unsliced ops, and before externalization, which hides weights behind
-  //      carriers this pass cannot read.
-  {
-    mlir::hip::MergeSiblingMatmulsPassOptions mergeOptions;
-    mergeOptions.requireKernelReaders = false;
-    mergeOptions.decodeGemvOnly = true;
-    pm.addNestedPass<func::FuncOp>(
-        mlir::hip::createMergeSiblingMatmulsPass(mergeOptions));
-  }
 
   // Fold the hip.batch_norm ops that hip-fusion-transform recovered from
   // elementwise chains. It must precede externalization, which turns the
