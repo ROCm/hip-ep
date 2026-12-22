@@ -4029,6 +4029,27 @@ HIP_KERNEL_API int hip_qmoe_topk_routing(
     int64_t normalize,
     int64_t element_size_bytes);
 
+/* hip_qmoe_topk_routing of router_probs, and of guess_probs (the same tokens
+ * and experts) to guess_k experts without router weights or normalization
+ * into guess_indices / guess_weights, as two such calls would; in one launch
+ * when num_experts <= 512 and neither k exceeds it.
+ */
+HIP_KERNEL_API int hip_qmoe_topk_routing_with_guess(
+    void* stream,
+    const void* router_probs,
+    const void* router_weights,
+    void* expert_indices,
+    void* expert_weights,
+    int64_t num_tokens,
+    int64_t num_experts,
+    int64_t k,
+    int64_t normalize,
+    const void* guess_probs,
+    void* guess_indices,
+    void* guess_weights,
+    int64_t guess_k,
+    int64_t element_size_bytes);
+
 /* Sigmoid + correction-bias top-k routing.
  *   logits          - GPU [num_tokens, num_experts] fp32 router logits
  *   correction_bias - GPU [num_experts] fp32; selection only

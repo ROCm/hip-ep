@@ -386,21 +386,20 @@ static int hipdnn_ep_qmoe_run(
         d_expert_weights, num_tokens, routing_experts, k,
         normalize_routing_weights, routed_scaling_factor, routing_norm_eps,
         elem_size));
+  } else if (predict_k > 0) {
+    OP_ROCTX_MARK("hip_ep.op.qmoe.route.topk_predict");
+    HIP_CHECK(hip_qmoe_topk_routing_with_guess(
+        stream, router_probs, router_weights, d_expert_indices,
+        d_expert_weights, num_tokens, routing_experts, k,
+        normalize_routing_weights, hook->next_router_probs,
+        static_cast<int32_t *>(d_expert_indices) + num_tokens * k,
+        scratch_base + off_predict_weights, predict_k, elem_size));
   } else {
     OP_ROCTX_MARK("hip_ep.op.qmoe.route.topk");
     HIP_CHECK(hip_qmoe_topk_routing(stream, router_probs, router_weights,
                                     d_expert_indices, d_expert_weights,
                                     num_tokens, routing_experts, k,
                                     normalize_routing_weights, elem_size));
-  }
-
-  if (predict_k > 0) {
-    OP_ROCTX_MARK("hip_ep.op.qmoe.route.predict");
-    HIP_CHECK(hip_qmoe_topk_routing(
-        stream, hook->next_router_probs, nullptr,
-        static_cast<int32_t *>(d_expert_indices) + num_tokens * k,
-        scratch_base + off_predict_weights, num_tokens, routing_experts,
-        predict_k, 0, elem_size));
   }
 
   if (hook) {
