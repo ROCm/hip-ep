@@ -124,13 +124,14 @@ follows (`Conversion/TorchToHip/TorchShape.{h,cpp}`, `Symbols.cpp`):
   `max.dim`/`argmax`/`all`/L2 norm/`cumsum`/softmax, scaled dot product attention
   (static head size), slice, select, split, cat, flip, roll and constant padding
   (slice and select also along the dynamic axis, with constant bounds),
-  `gather` and tensor indexing, `empty`/`empty_like`/`full_like`/`fill`/`copy_` and
-  `empty` sized by run-time dims, `arange` with a run-time end, `embedding`, a
+  `gather`, tensor indexing, `index_select` (static FP16, FP32 or BF16 data and
+  a rank-one index of dynamic length),
+  `empty`/`empty_like`/`full_like`/`fill`/`copy_` and `empty` sized by run-time dims, `arange` with a run-time end, `embedding`, a
   scalar `pow`, and convolution, average pooling and nearest/bilinear resizing
   with a dynamic batch only (window geometry and channel/spatial extents stay
   static). Everything else refuses a dynamic dim and the graph falls back
   (torch.compile) or raises (torch.export, strict). Ops with a static-only
-  lowering today (for example `index_select`, LayerNorm through FP64 sums,
+  lowering today (for example LayerNorm through FP64 sums,
   `sort`/`topk`, variance) behave the same with and without symbols.
 
 ### Capability document
