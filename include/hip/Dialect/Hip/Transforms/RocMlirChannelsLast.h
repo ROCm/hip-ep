@@ -33,12 +33,12 @@ struct RocMlirChannelsLastOptions {
   // The width of one vector load in bytes. The channel count of a candidate
   // must fill whole loads: channels * element bytes % vectorBytes == 0.
   int64_t vectorBytes = 16;
-  // Winograd convs start chains: a hip.winograd_conv in the shape class of
-  // the channels-last store instances (a bias, an even H and W, K a multiple
-  // of 8, no residual) whose result only convolution kernels read stores it
-  // [N, H, W, K] (output_nhwc), at the cost of its channels-first store. Its
-  // edge's producer is named "hip.winograd_conv@<n>". Off: a Winograd conv
-  // ends every chain.
+  // Winograd convs start chains: a hip.winograd_conv in the class of the
+  // channels-last store instances (a bias and K a multiple of 8, no view
+  // read; with a fused residual, a residual that is stored channels-last
+  // too) whose result only convolution kernels read stores it [N, H, W, K]
+  // (output_nhwc), at the cost of its channels-first store. Off: a Winograd
+  // conv ends every chain.
   bool winogradStore = false;
   // The parameter set that picks the instance of a Winograd conv. A conv
   // takes the store or the load form only when that leaves it on the

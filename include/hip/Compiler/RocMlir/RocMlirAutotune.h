@@ -247,8 +247,8 @@ bool rocMlirNearestConfigFromEnv();
 //
 // rocMLIR's tuning problem string does not describe the output layout, so a
 // conv with and without a fused output transpose share one problem-cache row
-// although their best tiles differ (thm-v2 vs thf-v4 heads on gfx1151: one
-// tile halves one and slows the other by ~70%). The autotuner appends
+// although their best tiles differ (the best tile of one store order can be
+// much slower than the default for the other). The autotuner appends
 // " -outputOrder=<this>" to the problem string when it is not empty.
 std::string rocMlirOutputOrder(ModuleOp module);
 

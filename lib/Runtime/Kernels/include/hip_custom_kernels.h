@@ -1525,13 +1525,13 @@ HIP_KERNEL_API int hip_winograd_f23_weight_transform_f16(void* stream, const voi
  * which must be readable. shape_class allows the shape-class instance of the
  * configuration (bias, even H and W, K % 8 == 0; the C16 one for
  * C % 16 == 0 where the configuration has it). It is a set of flags: bit 0
- * allows that instance; bit 1 (shape class, no residual) stores y [N, H, W, K];
+ * allows that instance; bit 1 (bias, K % 8 == 0) stores y [N, H, W, K];
  * bit 2 (the same, C % 8 == 0) reads x as [N, H, W, C]. Bits 3 and 4 (shape class, no residual, no other layout bit):
  * x is the packed source of a 2x view of the input, read in place; 8: a DepthToSpace (blocksize 2, DCR), x [N, 4 C, H / 2, W / 2];
  * 16: a nearest 2x upsample, x [N, C, H / 2, W / 2]. N, C, H, W stay the conv input's. Bit 2 with bit 3 (C % 8 == 0): the
  * DepthToSpace source is stored [N, H / 2, W / 2, 4 C].
- * Bits 1 and 2 also hold with a residual (bit 1: the residual is stored [N, H, W, K] like y) and, without one, for an
- * odd H or W (the odd class: bias, K % 8 == 0). Bit 5 allows the odd-class instance for an odd H or W when neither
+ * Bits 1 and 2 hold for the shape class, with a residual (bit 1: the residual is stored [N, H, W, K] like y) and, without
+ * one, for an odd H or W (the odd class). Bit 5 allows the odd-class instance for an odd H or W when neither
  * bit 1 nor bit 2 is set (otherwise such a conv runs the general instance).
  *
  * With a residual [N, K, H, W] (4-byte aligned, not y; [N, H, W, K] with bit 1):
@@ -2309,15 +2309,6 @@ HIP_KERNEL_API int hip_reduce_l2(
  * HIP_DTYPE_UINT8 are MaxPool only (integer compare, no float cast).
  * Returns: 0 on success, non-zero on failure.
  */
-/*
- * Channels-last tiling pool: AVERAGE or MAX (the `mode` values of hip_pool) over K x K windows with stride K, no padding and no
- * dilation, K 2 or 4, on input [N, H, W, C] (H and W multiples of K) into output [N, H / K, W / K, C]. The values are those of
- * hip_pool on the channels-first tensor. Supported hip_dtypes: HIP_DTYPE_FLOAT32, HIP_DTYPE_FLOAT16, HIP_DTYPE_BFLOAT16.
- * Returns: 0 on success, non-zero on failure.
- */
-HIP_KERNEL_API int hip_pool_tile_nhwc(void* stream, const void* input, void* output, int hip_dtype, int mode,
-                                      int64_t N, int64_t H, int64_t W, int64_t C, int64_t K);
-
 HIP_KERNEL_API int hip_pool(
     void* stream,
     const void* input,
@@ -2335,6 +2326,15 @@ HIP_KERNEL_API int hip_pool(
     int64_t dil0, int64_t dil1, int64_t dil2,
     int count_include_pad,
     int p);
+
+/*
+ * Channels-last tiling pool: AVERAGE or MAX (the `mode` values of hip_pool) over K x K windows with stride K, no padding and no
+ * dilation, K 2 or 4, on input [N, H, W, C] (H and W multiples of K) into output [N, H / K, W / K, C]. The values are those of
+ * hip_pool on the channels-first tensor. Supported hip_dtypes: HIP_DTYPE_FLOAT32, HIP_DTYPE_FLOAT16, HIP_DTYPE_BFLOAT16.
+ * Returns: 0 on success, non-zero on failure.
+ */
+HIP_KERNEL_API int hip_pool_tile_nhwc(void* stream, const void* input, void* output, int hip_dtype, int mode,
+                                      int64_t N, int64_t H, int64_t W, int64_t C, int64_t K);
 
 /* hip_pool with quantized I/O: `input` and `output` hold codes of hip_dtype
  * (HIP_DTYPE_INT8, HIP_DTYPE_UINT8, HIP_DTYPE_INT16 or HIP_DTYPE_UINT16),

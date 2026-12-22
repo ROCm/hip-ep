@@ -255,7 +255,13 @@ half can read its producer directly, in the layout that producer stores: the
 channels of each piece fill whole vector loads, the type condition of a
 channels-last tensor. The concat itself is one buffer that exists
 channels-first only, so without the split the conv and every other reader of
-the pieces read channels-first. Two more forms follow from the same split:
+the pieces read channels-first. The channel count is the whole test: the
+producer of a piece is not examined, so a piece that can never be stored
+channels-last (a graph input, a slice of another tensor) is split as well,
+for one more kernel and no layout gain. The partial result is stored as
+fp16, so a partial sum beyond the fp16 range overflows where the single conv,
+which rounds the whole sum once, does not. Two more forms follow from the
+same split:
 
 - a half whose piece is a nearest-neighbour upsample reads the small source
   through a view, and the upsampled tensor is never written;

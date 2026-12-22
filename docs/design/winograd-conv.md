@@ -90,7 +90,7 @@ layout, so each is bit-identical to the general instance it replaces also
 where a scaled input is subnormal; the shape-class and residual instances keep
 the form of the shape class.
 
-That is 8 kernels. The template also supports the raw filter store
+That is 47 instances (`winograd_conv_nw4.hip`, `winograd_conv_nw8.hip`). The template also supports the raw filter store
 (`full_transform`, `G g` applied while loading); it is not instantiated
 because it lost on every timed gfx1151 shape, and can be instantiated again if
 gfx12 measurements show it winning.
@@ -307,7 +307,7 @@ of `+inf` is `+inf` and ReLU of `-inf` is 0.
 | `HIPDNN_EP_WINOGRAD` | unset: on where the arch's parameter set says so (gfx1151, gfx1200, gfx1201); `0`: off; otherwise on wherever the kernels exist (gfx1170-gfx1172 and the other gfx12 parts: opt-in) |
 | `HIPDNN_EP_ROCMLIR_CHANNELS_LAST` | the channels-last layout, which adds the channels-last forms, the view reads and the odd class of the Winograd kernel and its gate lists ([rocmlir-channels-last.md](rocmlir-channels-last.md)); `0` keeps the channels-first gate and the general instances |
 
-On an arch without a parameter set (gfx1200 today) Winograd is
+On an arch without a fitted parameter set (gfx117x and gfx125x today) Winograd is
 opt-in and runs the general channels-first instances with the channels-first
 gate, also when the layout is turned on by hand: no other form is used on an
 arch before its numeric suites passed there. No variable overrides the gate
