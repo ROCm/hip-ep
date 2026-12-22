@@ -175,6 +175,11 @@ def cases(gguf, ggml, golden=None, production=False):
         # both sides of that boundary, whose launches check() asserts.
         for encoding, n in sorted(STAGED_GRID_CASES):
             result.append((encoding, "f32", n, STAGED_GRID_K, [1, 3], "gguf"))
+        # gfx1151 pairs a single grouped-scale row's output columns
+        # (hip.packed.f32.grouped_scale_pair): rows on both sides of the
+        # 40-CU boundary, whose M = 1 launches check() asserts.
+        for encoding, n in sorted(PAIR_CASES):
+            result.append((encoding, "f32", n, PAIR_K, [1, 3], "gguf"))
     return [
         {
             "encoding": e,
@@ -310,6 +315,19 @@ STAGED_GRID_K = 768
 STAGED_GRID_COLUMNS = 256
 STAGED_GRID_BYTES = 4096
 
+# gfx1151 computes two output columns per wave for a single IQ1_S or IQ1_M row
+# (rows_f32_iq_pair) when the paired grid, one workgroup per eight columns,
+# gives at least 12 workgroups per CU and K is at least 2048
+# (hip.packed.f32.grouped_scale_pair in gfx1151.rules.loom). On 40 CUs the
+# boundary falls between N = 3832 and 3840, and check() asserts which kernel
+# each case launches at M = 1.
+PAIR_CASES = {("iq1_s", 3832), ("iq1_s", 3840), ("iq1_m", 3832), ("iq1_m", 3840)}
+PAIR_K = 2048
+PAIR_COLUMNS_PER_GROUP = 8
+PAIR_GROUPS_PER_CU = 12
+PAIR_KERNEL = "packed_matmul_rows_f32_iq_pair"
+ROW_KERNEL = "packed_matmul_rows_f32_f16"
+
 
 def fnv1a(data):
     """The FNV-1a hash the runner's predict mode reports as code_hash."""
@@ -430,6 +448,19 @@ def check(args, work, device):
                     )
             sizes = sorted({size for _, size in launches.values()})
             print(f"{label} staged grid: {staged} (workgroup bytes {sizes})")
+        pair_case = (case["encoding"], case["n"]) in PAIR_CASES
+        if pair_case and case["k"] == PAIR_K:
+            processor, units = device.split()
+            groups = -(-case["n"] // PAIR_COLUMNS_PER_GROUP)
+            enough_groups = groups >= PAIR_GROUPS_PER_CU * int(units)
+            paired = processor == "gfx1151" and enough_groups
+            launches = launched_workgroup_bytes(args.runner, image, grid, case["rows"])
+            entry, _ = launches[1]
+            expected = PAIR_KERNEL if paired else ROW_KERNEL
+            label = f"{case['encoding']} {case['n']}x{case['k']}"
+            if entry != expected:
+                raise SystemExit(f"{label} M=1 launched {entry}; expected {expected}")
+            print(f"{label} paired at M = 1: {paired}")
         if args.production:
             # Which kernel each row count launched (the runner's grid mode).
             lines = run([args.runner, "grid", image, grid, *case["rows"]]).split("\n")
