@@ -28,8 +28,9 @@ class _FakeLibrary:
         self._sizes = (ctypes.c_int64 * 2)(2, 3)
         self._strides = (ctypes.c_int64 * 2)(3, 1)
 
-    def hipep_pytorch_compile_mlir(self, data, size, device, out):
+    def hipep_pytorch_compile_mlir(self, data, size, device, options_json, out):
         assert size == len(data)
+        assert options_json is None
         out._obj.value = self.HANDLE
         return self.compile_status
 

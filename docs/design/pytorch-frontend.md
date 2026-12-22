@@ -166,7 +166,8 @@ dependency. A C client can compile and run a graph on its own (see
 | Call | Behavior |
 | --- | --- |
 | `hipep_pytorch_abi_version` | Returns `HIPEP_PYTORCH_ABI_VERSION`. Clients refuse a mismatch. |
-| `hipep_pytorch_compile_mlir` | Parses UTF-8 MLIR, lowers it, compiles it to bitcode and JIT-loads it for one device. Accepts a Torch module whose entry is `main` or a tensor-mode HIP module whose entry is `main_graph`, but not both. Malformed MLIR returns `INVALID_ARGUMENT`; a graph that cannot be lowered or compiled returns `UNSUPPORTED`. |
+| `hipep_pytorch_compile_mlir` | Parses UTF-8 MLIR, lowers it, compiles it to bitcode and JIT-loads it for one device. Accepts a Torch module whose entry is `main` or a tensor-mode HIP module whose entry is `main_graph`, but not both. Malformed MLIR returns `INVALID_ARGUMENT`; a graph that cannot be lowered or compiled returns `UNSUPPORTED`. `options_json` may set `opt_level` and `verbose`; any other setting is refused. |
+| `hipep_pytorch_input_count`, `_output_count` | The number of entry arguments and results. |
 | `hipep_pytorch_get_input_desc`, `_get_output_desc` | Dtype, rank, sizes and element strides for each entry argument and result. A dynamic size is -1, and so is a stride that depends on one. The arrays live with the executable. |
 | `hipep_pytorch_run_graph` | Binds caller-owned device buffers in entry order and runs on the caller's stream. Refuses an executable with dynamic sizes. |
 | `hipep_pytorch_is_dynamic`, `_symbol_count`, `_get_symbol` | Whether any size is dynamic, and each shape symbol's name and inclusive range. |
