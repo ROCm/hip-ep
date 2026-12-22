@@ -453,11 +453,10 @@ HostTables *ensureHost(RuntimeState *state, const Cache *c,
   }
   destroyHost(state);
   const int64_t planned =
-      table_bytes > 0
-          ? std::min<int64_t>(c->num_nodes,
-                              ddrBudget(state) /
-                                  static_cast<int64_t>(table_bytes))
-          : 0;
+      table_bytes > 0 ? std::min<int64_t>(c->num_nodes,
+                                          ddrBudget(state) /
+                                              static_cast<int64_t>(table_bytes))
+                      : 0;
   if (planned <= 0) {
     return nullptr;
   }
@@ -537,8 +536,8 @@ Cache *createCache(RuntimeState *state, const int64_t constants[kSegments],
     size_t total_bytes = 0;
     if (hipMemGetInfo(&free_bytes, &total_bytes) == hipSuccess &&
         free_bytes > 0) {
-      budget = std::min<int64_t>(
-          budget, static_cast<int64_t>(free_bytes) - kReserveBytes);
+      budget = std::min<int64_t>(budget, static_cast<int64_t>(free_bytes) -
+                                             kReserveBytes);
     }
   }
   if (configured <= 0) {
@@ -860,8 +859,7 @@ int loadFromHost(RuntimeState *state, Cache *c, int64_t node, Pool &pool,
       }
       if (hipMemcpyAsync(
               pool.seg[j] + static_cast<size_t>(misses[m].first) * sb,
-              host + h->seg_off[j] +
-                  static_cast<size_t>(misses[m].second) * sb,
+              host + h->seg_off[j] + static_cast<size_t>(misses[m].second) * sb,
               run * sb, hipMemcpyHostToDevice, stream) != hipSuccess) {
         fprintf(stderr, "[QMoE offload] expert upload failed\n");
         return -1;
@@ -1098,8 +1096,7 @@ int qmoe_expert_cache_run(RuntimeState *state,
       break;
     }
     if (attempt > 0) {
-      fprintf(stderr,
-              "wrap_qmoe: workspace of %zu bytes cannot be allocated\n",
+      fprintf(stderr, "wrap_qmoe: workspace of %zu bytes cannot be allocated\n",
               unmet);
       break;
     }
