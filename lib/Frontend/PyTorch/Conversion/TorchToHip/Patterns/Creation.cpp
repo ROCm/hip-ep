@@ -172,6 +172,13 @@ class ValueIdentity : public OpConversionPattern<TorchOp> {
 };
 
 template <typename TorchOp>
+constexpr bool isZerosOrOnes =
+    std::is_same_v<TorchOp, Torch::AtenZerosOp> ||
+    std::is_same_v<TorchOp, Torch::AtenOnesOp> ||
+    std::is_same_v<TorchOp, Torch::AtenZerosLikeOp> ||
+    std::is_same_v<TorchOp, Torch::AtenOnesLikeOp>;
+
+template <typename TorchOp>
 class AllocateTensor : public OpConversionPattern<TorchOp> {
   using Base = OpConversionPattern<TorchOp>;
   using Base::Base;
@@ -180,7 +187,9 @@ class AllocateTensor : public OpConversionPattern<TorchOp> {
   matchAndRewrite(TorchOp op, typename Base::OneToNOpAdaptor adaptor,
                   ConversionPatternRewriter &rewriter) const override {
     constexpr bool like = std::is_same_v<TorchOp, Torch::AtenEmptyLikeOp> ||
-                          std::is_same_v<TorchOp, Torch::AtenFullLikeOp>;
+                          std::is_same_v<TorchOp, Torch::AtenFullLikeOp> ||
+                          std::is_same_v<TorchOp, Torch::AtenZerosLikeOp> ||
+                          std::is_same_v<TorchOp, Torch::AtenOnesLikeOp>;
     constexpr bool fill = std::is_same_v<TorchOp, Torch::AtenFillScalarOp>;
     auto type =
         this->getTypeConverter()->template convertType<RankedTensorType>(
@@ -194,6 +203,15 @@ class AllocateTensor : public OpConversionPattern<TorchOp> {
       if (!allocationOptions(op, type, like))
         return rewriter.notifyMatchFailure(op,
                                            "unsupported allocation options");
+    }
+    if constexpr (std::is_same_v<TorchOp, Torch::AtenZerosOp> ||
+                  std::is_same_v<TorchOp, Torch::AtenOnesOp> ||
+                  std::is_same_v<TorchOp, Torch::AtenFullOp>) {
+      SmallVector<int64_t> shape;
+      if (!matchPattern(op.getSize(),
+                        Torch::m_TorchListOfConstantInts(shape)) ||
+          shape != type.getShape())
+        return rewriter.notifyMatchFailure(op, "requires a constant size");
     }
     if constexpr (like || fill) {
       auto inputs = adaptor.getSelf();
@@ -233,20 +251,36 @@ class AllocateTensor : public OpConversionPattern<TorchOp> {
       }
     }
 
-    if constexpr (fill || std::is_same_v<TorchOp, Torch::AtenFullLikeOp> ||
+    if constexpr (fill || isZerosOrOnes<TorchOp> ||
+                  std::is_same_v<TorchOp, Torch::AtenFullOp> ||
+                  std::is_same_v<TorchOp, Torch::AtenFullLikeOp> ||
                   std::is_same_v<TorchOp, Torch::AtenScalarTensorOp>) {
       Value value;
-      if constexpr (fill)
+      Attribute scalar;
+      if constexpr (isZerosOrOnes<TorchOp>) {
+        // The element type is supported, so a literal of it always exists.
+        constexpr bool one = std::is_same_v<TorchOp, Torch::AtenOnesOp> ||
+                             std::is_same_v<TorchOp, Torch::AtenOnesLikeOp>;
+        Type element = type.getElementType();
+        if (isa<FloatType>(element))
+          scalar = rewriter.getFloatAttr(element, one ? 1.0 : 0.0);
+        else if (element.isSignlessInteger(1))
+          scalar = rewriter.getBoolAttr(one);
+        else
+          scalar = rewriter.getIntegerAttr(element, one ? 1 : 0);
+      } else if constexpr (fill) {
         value = op.getValue();
-      else if constexpr (std::is_same_v<TorchOp, Torch::AtenFullLikeOp>)
+      } else if constexpr (std::is_same_v<TorchOp, Torch::AtenFullLikeOp> ||
+                           std::is_same_v<TorchOp, Torch::AtenFullOp>) {
         value = op.getFillValue();
-      else {
+      } else {
         if (type.getRank() != 0)
           return rewriter.notifyMatchFailure(
               op, "scalar_tensor must produce rank zero");
         value = op.getS();
       }
-      auto scalar = scalarLiteral(value, type.getElementType(), rewriter);
+      if (value)
+        scalar = scalarLiteral(value, type.getElementType(), rewriter);
       if (!scalar)
         return rewriter.notifyMatchFailure(
             op, "requires a representable constant fill");
@@ -320,15 +354,17 @@ class EyeLowering : public OpConversionPattern<TorchOp> {
 
 void hip::pytorch::populateCreationPatterns(RewritePatternSet &patterns,
                                             const TypeConverter &converter) {
-  patterns
-      .add<ValueIdentity<Torch::AtenAliasOp>, ValueIdentity<Torch::AtenCloneOp>,
-           ValueIdentity<Torch::AtenContiguousOp>,
-           ValueIdentity<Torch::AtenDropoutOp>,
-           AllocateTensor<Torch::AtenEmptyLikeOp>,
-           AllocateTensor<Torch::AtenEmptyStridedOp>,
-           AllocateTensor<Torch::AtenFillScalarOp>,
-           AllocateTensor<Torch::AtenFullLikeOp>,
-           AllocateTensor<Torch::AtenScalarTensorOp>,
-           EyeLowering<Torch::AtenEyeOp>, EyeLowering<Torch::AtenEyeMOp>>(
-          converter, patterns.getContext());
+  patterns.add<
+      ValueIdentity<Torch::AtenAliasOp>, ValueIdentity<Torch::AtenCloneOp>,
+      ValueIdentity<Torch::AtenContiguousOp>,
+      ValueIdentity<Torch::AtenDropoutOp>,
+      AllocateTensor<Torch::AtenEmptyLikeOp>,
+      AllocateTensor<Torch::AtenEmptyStridedOp>,
+      AllocateTensor<Torch::AtenFillScalarOp>,
+      AllocateTensor<Torch::AtenFullLikeOp>, AllocateTensor<Torch::AtenFullOp>,
+      AllocateTensor<Torch::AtenZerosOp>, AllocateTensor<Torch::AtenOnesOp>,
+      AllocateTensor<Torch::AtenZerosLikeOp>,
+      AllocateTensor<Torch::AtenOnesLikeOp>,
+      AllocateTensor<Torch::AtenScalarTensorOp>, EyeLowering<Torch::AtenEyeOp>,
+      EyeLowering<Torch::AtenEyeMOp>>(converter, patterns.getContext());
 }
