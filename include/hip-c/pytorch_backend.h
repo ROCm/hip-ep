@@ -69,6 +69,12 @@ HIPEP_PYTORCH_API int32_t
 hipep_pytorch_compile_mlir(const char *data, size_t size, int32_t device,
                            hipep_pytorch_executable **out);
 
+/* Return the number of graph inputs or outputs, 0 for a NULL executable. */
+HIPEP_PYTORCH_API uint32_t
+hipep_pytorch_input_count(const hipep_pytorch_executable *executable);
+HIPEP_PYTORCH_API uint32_t
+hipep_pytorch_output_count(const hipep_pytorch_executable *executable);
+
 /*
  * Return the compiled input or output descriptor. Indices follow the entry
  * function's arguments and results; its arrays live with the executable.

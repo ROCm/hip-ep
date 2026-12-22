@@ -513,6 +513,15 @@ int32_t hipep_pytorch_compile_mlir(const char *data, size_t size,
   }
 }
 
+uint32_t hipep_pytorch_input_count(const hipep_pytorch_executable *executable) {
+  return executable ? static_cast<uint32_t>(executable->inputs.size()) : 0;
+}
+
+uint32_t
+hipep_pytorch_output_count(const hipep_pytorch_executable *executable) {
+  return executable ? static_cast<uint32_t>(executable->outputs.size()) : 0;
+}
+
 int32_t hipep_pytorch_get_input_desc(const hipep_pytorch_executable *executable,
                                      uint32_t index,
                                      hipep_pytorch_tensor_desc *out) {

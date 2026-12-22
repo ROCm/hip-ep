@@ -105,6 +105,10 @@ static void testDescriptors() {
   hipep_pytorch_executable *executable = compile(kIdentity, HIPEP_PYTORCH_OK);
   if (!executable)
     return;
+  EXPECT(hipep_pytorch_input_count(executable) == 1);
+  EXPECT(hipep_pytorch_output_count(executable) == 1);
+  EXPECT(hipep_pytorch_input_count(nullptr) == 0);
+  EXPECT(hipep_pytorch_output_count(nullptr) == 0);
   hipep_pytorch_tensor_desc desc{};
   EXPECT(hipep_pytorch_get_input_desc(executable, 0, &desc) ==
          HIPEP_PYTORCH_OK);
@@ -228,6 +232,8 @@ static void testTwoOutputs() {
   void *b = deviceBuffer(std::vector<float>(6, 0.f));
   void *const inputs[] = {in};
   void *const outputs[] = {a, b};
+  EXPECT(hipep_pytorch_input_count(executable) == 1);
+  EXPECT(hipep_pytorch_output_count(executable) == 2);
   EXPECT(hipep_pytorch_run_graph(executable, inputs, 1, outputs, 2, nullptr) ==
          HIPEP_PYTORCH_OK);
   EXPECT(readBack(a, 6) == input);
