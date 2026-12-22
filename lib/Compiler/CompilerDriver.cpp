@@ -539,11 +539,15 @@ bool CompilerDriver::runMLIRPasses(
     if (overridePipeline)
       llvm::errs() << "WARNING: HIPDNN_EP_PIPELINE is ignored for HIP-dialect "
                       "input.\n";
+    if (rocMlirPipelineRequested(rocMlir))
+      llvm::errs() << "WARNING: HIPDNN_EP_ROCMLIR is ignored for HIP-dialect "
+                      "input.\n";
     mlir::hip::OnnxToHipPipelineOptions hipOpts;
     hipOpts.externalizeMinNumElements =
         mlir::hip::kDefaultExternalizeMinNumElements;
     hipOpts.skipConstantData = options.skip_constant_data;
-    mlir::hip::buildOnnxToHipPipelineTail(pm, hipOpts, fileSystem_);
+    hipOpts.qmoeExpertOffload = options.qmoe_expert_offload;
+    mlir::hip::buildHipInputPipeline(pm, hipOpts, fileSystem_);
 
     mlir::hip::HipToLLVMPipelineOptions llvmOpts;
     llvmOpts.constantsFile = options.constants_file;
