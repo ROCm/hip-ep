@@ -691,16 +691,15 @@ struct TokenMajorGqaOpLowering
 
 void populateKQuantLoweringPatterns(const LLVMTypeConverter &converter,
                                     RewritePatternSet &patterns) {
-  patterns
-      .add<QuantizeQ8_1OpLowering, SkipRmsNormQ8_1OpLowering,
-           KQuantMatmulOpLowering, KQuantMatmulQ8_1OpLowering,
-           PrefetchOpLowering, GgmlDenseMatmulOpLowering,
-           KQuantSwigluQ8_1OpLowering, MoeRouteOpLowering,
-           KQuantMulMatIdQ8_1OpLowering, KQuantMulMatIdSwigluQ8_1OpLowering,
-           KQuantMulMatIdWeightedSumQ8_1OpLowering, KQuantGetRowsOpLowering,
-           GatedDeltaNetGgmlOpLowering, GatedDeltaNetGgmlCacheOpLowering,
-           StridedGatherOpLowering, SsmScanOpLowering, TokenMajorGqaOpLowering>(
-          converter);
+  patterns.add<
+      QuantizeQ8_1OpLowering, SkipRmsNormQ8_1OpLowering, KQuantMatmulOpLowering,
+      KQuantMatmulQ8_1OpLowering, PrefetchOpLowering, GgmlDenseMatmulOpLowering,
+      KQuantSwigluQ8_1OpLowering, MoeRouteOpLowering,
+      KQuantMulMatIdQ8_1OpLowering, KQuantMulMatIdSwigluQ8_1OpLowering,
+      KQuantMulMatIdWeightedSumQ8_1OpLowering, KQuantGetRowsOpLowering,
+      GatedDeltaNetGgmlOpLowering, GatedDeltaNetGgmlCacheOpLowering,
+      StridedGatherOpLowering, SsmScanOpLowering, TokenMajorGqaOpLowering>(
+      converter);
 }
 
 } // namespace hip
