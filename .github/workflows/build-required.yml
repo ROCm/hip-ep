@@ -20,12 +20,13 @@ name: Build required
 #
 # Mixed diffs and any compare the API cannot fully return still build.
 #
-# loom gates linux-build.yml's Loom backend job. The backend is off by
-# default, so a pull request or merge group runs that job only when it
-# changes a Loom input (is_loom_input below): the backend, the GGML frontend
-# and packed matmul it compiles, or a build file the job uses. push and
-# workflow_dispatch run it, so a change elsewhere that breaks the Loom build
-# still shows on main. Every fallback that builds also sets loom.
+# loom gates the Loom backend jobs: linux-build.yml's build-linux-loom and
+# windows-build.yml's build_loom. The backend is off by default, so a pull
+# request or merge group runs them only when it changes a Loom input
+# (is_loom_input below): the backend, the GGML frontend and packed matmul it
+# compiles, or a build file the jobs use. push and workflow_dispatch run
+# them, so a change elsewhere that breaks the Loom build still shows on main.
+# Every fallback that builds also sets loom.
 on:
   workflow_call:
     outputs:
@@ -85,7 +86,11 @@ jobs:
               test/lit/Conversion/ggml-to-hip/*) ;;
               test/lit/Pipeline/ggml/* | tools/ggml-tblgen/*) ;;
               CMakeLists.txt | build.py | cmake/*) ;;
+              .gitattributes | test/unit/CMakeLists.txt) ;;
+              lib/Runtime/Kernels/cmake/hip_utils.cmake) ;;
               .github/workflows/linux-build.yml) ;;
+              .github/workflows/windows-build.yml) ;;
+              .github/workflows/windows-build-loom.yml) ;;
               .github/workflows/build-required.yml) ;;
               *) return 1 ;;
             esac
