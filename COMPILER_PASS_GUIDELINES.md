@@ -35,6 +35,12 @@ Frontend conversion alone (for example, `OnnxToHip` or `GgmlToHip`) follows
 the [standard review process](CONTRIBUTING.md#review-process). A PR that also
 changes a generic transform must meet all three requirements above.
 
+**Example:** [Issue #2216](https://github.com/ROCm/hip-ep/issues/2216)
+uses a small IR example to show how an outlined branch can overwrite a
+buffer its caller still needs. [PR #2234](https://github.com/ROCm/hip-ep/pull/2234)
+links back to the issue and shows the IR before and after the transform:
+assigning the branch a different pool ID preserves the caller's value.
+
 ## 1. Use IR semantics, not frontend or backend assumptions
 
 A generic pass bases its decisions on the semantics and analyses of the IR it
