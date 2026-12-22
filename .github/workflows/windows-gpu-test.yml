@@ -25,18 +25,9 @@ name: Windows GPU Test
 # A skipped caller never reports these inner names, so a documentation diff
 # has to record success here.
 #
-# Merge-queue runs use the StrixHalo-MQ runner label instead of StrixHalo.
-# GitHub has no job priority for self-hosted runners, so without a reserved
-# runner a merge-queue job waits behind every queued pull-request job and can
-# hit the merge queue's check timeout before it starts. A StrixHalo-MQ runner
-# must have the same models staged as the StrixHalo runners.
-#
-# A pull request labelled ci-priority (input priority) uses the StrixHalo-PQ
-# runner label instead, so an urgent pull request does not wait behind the
-# whole StrixHalo queue. A StrixHalo-PQ runner must have the same models
-# staged as the StrixHalo runners. Register it with only the StrixHalo-PQ
-# label, as for StrixHalo-MQ, or ordinary jobs will fill it. Without a
-# StrixHalo-PQ runner online, a labelled pull request's GPU jobs never start.
+# GitHub has no job priority for self-hosted runners. Reserve separate Strix
+# and StrixHalo runners for merge groups (-MQ) and ci-priority PRs (-PQ) so
+# a backlog of ordinary PRs cannot delay them. See CONTRIBUTING.md for setup.
 on:
   workflow_call:
     inputs:
@@ -48,9 +39,8 @@ on:
         default: false
       priority:
         description: >-
-          Run the StrixHalo jobs (gpu_suites and vlm_benchmark) on the StrixHalo-PQ
-          runner label. Set for a pull request labelled ci-priority. The
-          GenAI accuracy legs keep their own runners.
+          Use StrixHalo-PQ for gpu_suites and vlm_benchmark and Strix-PQ for
+          the Strix GenAI accuracy leg on a pull request labelled ci-priority.
         type: boolean
         default: false
 
@@ -1393,8 +1383,8 @@ jobs:
   # GenAI accuracy on each self-hosted GPU runner in parallel, gated per runner
   # against that runner's latest main results. To add a runner, add a matrix
   # entry with its label, a unique artifact name, and the models (space
-  # separated) that fit in its GPU memory. merge_queue_runner, when set, is the
-  # label used instead of runner for merge-queue runs.
+  # separated) that fit in its GPU memory. Optional merge_queue_runner and
+  # priority_runner labels change scheduling, not the baseline artifact.
   # See test/genai_accuracy/README.md.
   genai_accuracy:
     needs: main_baselines
@@ -1404,6 +1394,8 @@ jobs:
       matrix:
         include:
           - runner: Strix
+            merge_queue_runner: Strix-MQ
+            priority_runner: Strix-PQ
             artifact_name: genai-accuracy-results-strix
             models: >-
               gpt-oss-20b-webgpu-int4-rtn-block-32
@@ -1418,7 +1410,10 @@ jobs:
             models: >-
               Qwen3.8-Flash-Next
               Qwen3.8-27B-fp16-ve-fp16-int4-k_quant-gs128-text-dml-onnx
-    runs-on: ${{ github.event_name == 'merge_group' && matrix.merge_queue_runner || matrix.runner }}
+    runs-on: &genai_runner >-
+      ${{ github.event_name == 'merge_group' && matrix.merge_queue_runner
+          || inputs.priority && matrix.priority_runner
+          || matrix.runner }}
     # Queue newer runs of the same ref on the same runner behind an
     # in-progress accuracy run. A superseded pull-request run is cancelled as
     # a whole by the Windows Build workflow's concurrency group; an
@@ -1435,6 +1430,7 @@ jobs:
 
     env:
       ACTIONS_ALLOW_USE_UNSECURE_NODE_VERSION: "true"
+      GENAI_RUNNER_LABEL: *genai_runner
 
     steps:
       - name: Clean workspace
@@ -1605,7 +1601,7 @@ jobs:
           $sha = "${{ github.event.pull_request.head.sha || github.sha }}"
           $commitUrl = "${{ github.server_url }}/$repo/commit/$sha"
           $runUrl = "${{ github.server_url }}/$repo/actions/runs/${{ github.run_id }}/attempts/${{ github.run_attempt }}"
-          $header = "**Runner:** ``${{ matrix.runner }}`` - **Commit:** [``$($sha.Substring(0, 7))``]($commitUrl) - **Run:** [${{ github.run_id }}]($runUrl)"
+          $header = "**Runner:** ``$env:GENAI_RUNNER_LABEL`` - **Commit:** [``$($sha.Substring(0, 7))``]($commitUrl) - **Run:** [${{ github.run_id }}]($runUrl)"
           $summary = $header + "`n`n" + (Get-Content -LiteralPath "genai-accuracy-report.md" -Raw)
           Set-Content -LiteralPath "genai-accuracy-summary.md" -Value $summary -Encoding utf8
           Add-Content -Path $env:GITHUB_STEP_SUMMARY -Value $summary

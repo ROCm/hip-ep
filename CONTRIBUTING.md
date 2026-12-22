@@ -162,9 +162,14 @@ The required check `gpu_test / test` stands for the whole GPU test workflow: it 
 
 ## Priority GPU runner
 
-GPU jobs on the shared `StrixHalo` runners queue in arrival order, and GitHub has no job priority for self-hosted runners. A maintainer can label an urgent PR `ci-priority` so that its `StrixHalo` jobs (`gpu_test / gpu_suites`, `vlm_benchmark` and `kernel_ut / run`) run on the reserved `StrixHalo-PQ` runner instead. Merge-queue runs already use the reserved `StrixHalo-MQ` runner in the same way.
+GitHub has no job priority for self-hosted runners. A maintainer can label an urgent PR `ci-priority` to use reserved runners:
+
+- `gpu_suites`, `vlm_benchmark` and `kernel_ut / run` use `StrixHalo-PQ` for priority PRs and `StrixHalo-MQ` for merge groups.
+- The `Strix` leg of `genai_accuracy` uses `Strix-PQ` for priority PRs and `Strix-MQ` for merge groups. The `GptHalo` leg stays on `GptHalo`.
+- `rmt_test / performance` uses `Strix-PQ` for priority PRs and still skips merge groups.
+
+Register each reserved runner with its dedicated label instead of the shared one so ordinary jobs cannot occupy it. Stage the same models as on the corresponding shared runners, including RMT models on `Strix-PQ`. Jobs wait if no runner with the requested label is online.
 
 - Adding the label starts a new `Windows Build` run and cancels the PR's older one, so a PR stuck in the shared queue moves to the reserved runner. Any other label shows a `Windows Build` run with every job skipped; it builds nothing and cancels nothing.
-- Removing the label does not cancel or move the current run. The next run, started by a new commit, goes back to `StrixHalo`.
-- Use the label only for work that cannot wait. The reserved runner serves one job at a time, so a PR with the label queues behind other labelled PRs.
-- A `StrixHalo-PQ` runner must be online and have the same models staged as the `StrixHalo` runners. With none online, a labelled PR's GPU jobs never start; remove the label and push a new commit to return it to the shared queue.
+- Removing the label does not cancel or move the current run. Push a new commit after removing it to return to the shared `Strix` and `StrixHalo` queues.
+- Use the label only for work that cannot wait. Each reserved runner serves one job at a time, so a PR with the label queues behind other labelled PRs.

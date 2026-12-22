@@ -30,14 +30,10 @@ Each runner is gated and reported on its own. To add a runner, add a matrix
 entry with its label, a unique artifact name, and its space-separated model
 list; the legs run in parallel.
 
-A leg can set `merge_queue_runner` to a runner label that merge-queue runs use
-instead of `runner`, so a merge-queue run does not wait behind queued
-pull-request jobs. No leg sets it today. The jobs that run on `StrixHalo`
-(`gpu_suites`, `vlm_benchmark` and `kernel_ut / run`) send merge-queue runs to the
-`StrixHalo-MQ` runner label in the same way.
-
-A pull request labelled `ci-priority` sends the `StrixHalo` jobs to the
-`StrixHalo-PQ` runner label. The legs here keep their own runners. See
+The `Strix` leg uses `Strix-MQ` (`merge_queue_runner`) for merge groups and
+`Strix-PQ` (`priority_runner`) for PRs labelled `ci-priority`. All three
+labels use the same models and `genai-accuracy-results-strix` baseline.
+The `GptHalo` leg has no overrides and always uses `GptHalo`. See
 [CONTRIBUTING.md](../../CONTRIBUTING.md#priority-gpu-runner).
 
 ## What runs
