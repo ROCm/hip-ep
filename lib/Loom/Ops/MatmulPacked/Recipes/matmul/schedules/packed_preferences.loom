@@ -96,6 +96,15 @@ func.def public pure inline @hip_matmul_f32_row_tiles_over_square32(%format: ind
   func.return %zero : index
 }
 
+// No square64 table choice moves to the 128x64 rectangle on this target:
+// returns the row range [first, last] where it would (first > last: none).
+func.def public pure inline @hip_matmul_f32_rectangle_over_square64(%format: index, %n: index, %k: index,
+    %block_elements: index, %block_bytes: index) -> (index, index) {
+  %one = index.constant 1 : index
+  %zero = index.constant 0 : index
+  func.return %one, %zero : index, index
+}
+
 func.def public pure inline @hip_matmul_f32_rectangle(%format: index, %n: index, %k: index, %block_elements: index, %block_bytes: index) -> (i1) {
   %no = scalar.constant false : i1
   func.return %no : i1
