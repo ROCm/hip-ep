@@ -640,7 +640,11 @@ static Value throughReshapes(Value value) {
 
 /// Whether `value` is all of `cache`'s elements, in order, from its start: the
 /// cache itself, reshaped, or a dense view of it at offset zero.
+static Value wholeBlockArgument(Value value);
+
 static bool isWholeOf(Value value, Value cache) {
+  if (isa<BlockArgument>(cache) && wholeBlockArgument(value) == cache)
+    return true;
   auto cacheType = cast<RankedTensorType>(cache.getType());
   while (true) {
     value = throughReshapes(value);
@@ -815,10 +819,56 @@ struct GatedDeltaNetStateInPlace final
   }
 };
 
+static bool isSingleRowSelfMove(ggml::CpyOp copy);
+
+/// The block argument `value` is all of, through reshapes, dense views of all
+/// of it at offset zero, and moves of its one row onto itself.
+static Value wholeBlockArgument(Value value) {
+  while (true) {
+    value = throughReshapes(value);
+    if (isa<BlockArgument>(value))
+      return value;
+    if (auto copy = value.getDefiningOp<ggml::CpyOp>();
+        copy && isSingleRowSelfMove(copy)) {
+      value = copy.getDestination();
+      continue;
+    }
+    auto view = value.getDefiningOp<ggml::ViewOp>();
+    if (!view)
+      return {};
+    auto type = dyn_cast<RankedTensorType>(value.getType());
+    auto inputType = dyn_cast<RankedTensorType>(view.getInput().getType());
+    Attribute offset = getConvertedGgmlOffset(view.getResult());
+    if (!type || !inputType || !type.hasStaticShape() ||
+        !inputType.hasStaticShape() ||
+        type.getNumElements() != inputType.getNumElements() || !offset ||
+        constantShapeExpr(offset) != 0 ||
+        deriveConvertedContiguity(view.getResult()) != ggml::Contiguity::Dense)
+      return {};
+    value = view.getInput();
+  }
+}
+
+/// Whether `cache` is a dense f32 block argument of `elements` values from its
+/// buffer's start.
+static bool isSingleSlotCache(Value cache, int64_t elements) {
+  auto cacheType = dyn_cast<RankedTensorType>(cache.getType());
+  Attribute cacheOffset = getConvertedGgmlOffset(cache);
+  return isa<BlockArgument>(cache) && cacheType && cacheType.hasStaticShape() &&
+         cacheType.getElementType().isF32() &&
+         cacheType.getNumElements() == elements && cacheOffset &&
+         constantShapeExpr(cacheOffset) == 0 &&
+         deriveConvertedContiguity(cache) == ggml::Contiguity::Dense;
+}
+
 /// The cache block argument a one-row GET_ROWS of it is read from, through
 /// reshapes and a view of its first row: llama.cpp's read of a recurrent
-/// state of one sequence (the only row, so whatever the ids, row 0).
+/// state of one sequence (the only row, so whatever the ids, row 0). Or the
+/// cache read whole, where the state was moved into it first (see
+/// SingleRowCacheSelfMove).
 static Value singleSlotCacheRead(Value value, int64_t elements) {
+  if (Value cache = wholeBlockArgument(value))
+    return isSingleSlotCache(cache, elements) ? cache : Value();
   auto view = throughReshapes(value).getDefiningOp<ggml::ViewOp>();
   auto rows = view ? view.getInput().getDefiningOp<ggml::GetRowsOp>()
                    : ggml::GetRowsOp{};
@@ -837,6 +887,51 @@ static Value singleSlotCacheRead(Value value, int64_t elements) {
     return {};
   return cache;
 }
+
+/// Whether `copy` is llama.cpp's move of a gathered recurrent state into its
+/// cell, when the cache has one row:
+///
+///   %g = get_rows(%cache, %ids)          (%ids can only be 0)
+///   %w = cpy(view %g [its first row], view %cache [all of it])
+///
+/// It copies the cache onto itself: %w is the cache as it was.
+static bool isSingleRowSelfMove(ggml::CpyOp copy) {
+  if (copy.getImplicitDestination() || !copy.getDestination() ||
+      copy.getResult().getType() != copy.getDestination().getType())
+    return false;
+  auto view = copy.getSource().getDefiningOp<ggml::ViewOp>();
+  auto rows = view ? view.getInput().getDefiningOp<ggml::GetRowsOp>()
+                   : ggml::GetRowsOp{};
+  if (!rows)
+    return false;
+  auto viewType = dyn_cast<RankedTensorType>(view.getResult().getType());
+  auto dataType = dyn_cast<RankedTensorType>(rows.getData().getType());
+  Attribute viewOffset = getConvertedGgmlOffset(view.getResult());
+  if (!viewType || !viewType.hasStaticShape() || !dataType ||
+      !dataType.hasStaticShape() ||
+      dataType.getNumElements() != dataType.getShape().back() ||
+      viewType.getNumElements() != dataType.getNumElements() || !viewOffset ||
+      constantShapeExpr(viewOffset) != 0 ||
+      deriveConvertedContiguity(view.getResult()) != ggml::Contiguity::Dense)
+    return false;
+  Value cache = wholeBlockArgument(rows.getData());
+  return cache && isSingleSlotCache(cache, dataType.getNumElements()) &&
+         wholeBlockArgument(copy.getDestination()) == cache;
+}
+
+/// Drops the move isSingleRowSelfMove describes: its readers read the cache.
+struct SingleRowCacheSelfMove final : OpRewritePattern<ggml::CpyOp> {
+  SingleRowCacheSelfMove(MLIRContext *context)
+      : OpRewritePattern(context, /*benefit=*/5) {}
+
+  LogicalResult matchAndRewrite(ggml::CpyOp copy,
+                                PatternRewriter &rewriter) const override {
+    if (!isSingleRowSelfMove(copy))
+      return failure();
+    rewriter.replaceOp(copy, copy.getDestination());
+    return success();
+  }
+};
 
 /// Erases `op` and what made its input, while nothing else reads them.
 static void eraseUnusedChain(PatternRewriter &rewriter, Operation *op) {
@@ -1277,7 +1372,9 @@ void populateGgmlRecurrentConversionPatterns(RewritePatternSet &patterns) {
 }
 
 void populateGgmlRecurrentFusionPatterns(RewritePatternSet &patterns) {
-  patterns.add<SsmConvStateInPlace, GatedDeltaNetPacked>(patterns.getContext());
+  patterns
+      .add<SingleRowCacheSelfMove, SsmConvStateInPlace, GatedDeltaNetPacked>(
+          patterns.getContext());
 }
 
 } // namespace mlir::hip

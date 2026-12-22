@@ -238,7 +238,9 @@ what it views, depth first), then the node -, and the library checks it;
    keeps one per token it may roll back), are written there by the rule
    itself (`hip.gated_delta_net_ggml_cache`) rather than after its attention
    and then copied; a one-slot cache's (one sequence, no rollback) is read
-   and written in place, and one sequence's rule over the packed rows of
+   and written in place - also where llama.cpp first moves the gathered
+   row back into the cache, a copy of the cache onto itself that is dropped
+   (as for a convolution's one-row state) -, and one sequence's rule over the packed rows of
    its convolution (q, k and v heads of one row, the gate and beta of their
    projections' columns) is `hip.gated_delta_net_ggml_packed`. A
    convolution of one sequence (`SSM_CONV`) with its state carried in a
