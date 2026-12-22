@@ -37,7 +37,8 @@ set_tests_properties(HipepBackend.PackedMatmulRouting PROPERTIES
 # skips without a GPU or on a GPU Loom does not target, and fails when a GPU
 # Loom targets rejects one of the encodings.
 # (lib/HipepBackend is added after the tests; the link resolves at generate time.)
-if(NOT BUILD_MOCK_RUNTIME AND HIP_EP_ENABLE_LOOM)
+# Not on Windows yet: the build links the kernel libraries with symlinks.
+if(NOT BUILD_MOCK_RUNTIME AND HIP_EP_ENABLE_LOOM AND NOT WIN32)
   find_package(hip CONFIG REQUIRED)
   add_executable(test-hipep-backend-gpu test_hipep_backend_gpu.cpp
     "${PROJECT_SOURCE_DIR}/lib/Frontend/Ggml/GgmlTensor.cpp")

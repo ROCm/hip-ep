@@ -157,8 +157,9 @@ add_test(NAME Loom.ScheduleForwarding
           --package "${PROJECT_BINARY_DIR}/share/hip-ep/loom")
 
 # Loom-compiled images on the GPU through the core launcher, compared with
-# a float64 reference. Real runtime; needs a supported GPU.
-if(NOT BUILD_MOCK_RUNTIME AND THEROCK_DIST)
+# a float64 reference. Real runtime; needs a supported GPU. The test host is
+# not ported to Windows yet.
+if(NOT BUILD_MOCK_RUNTIME AND THEROCK_DIST AND NOT WIN32)
   find_package(hip CONFIG REQUIRED)
   find_package(hsa-runtime64 CONFIG REQUIRED)
   find_program(HIP_LOOM_TEST_MLIR_TRANSLATE mlir-translate
