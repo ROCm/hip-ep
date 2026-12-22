@@ -61,18 +61,40 @@ def _constant_key(leaf):
     return type(leaf), leaf
 
 
+def _state_tensors(program):
+    return tuple(
+        value
+        for value in (*program.state_dict.values(), *program.constants.values())
+        if isinstance(value, torch.Tensor)
+    )
+
+
+def _versions(tensors):
+    # An inference tensor has no version counter; it cannot be updated in place.
+    return tuple(
+        None if tensor.is_inference() else tensor._version for tensor in tensors
+    )
+
+
 class CompiledProgram:
     """An exported program that runs in hip-ep.
 
     Calls take the program's own arguments as tensors on ``device``. Each new
     combination of input shapes, dtypes, tree structure and non-tensor values
     compiles once.
+
+    Each compilation freezes the program's weights into its graph, so the
+    program's state must not change after construction. An in-place update of
+    a weight is detected by its version counter and refused, instead of
+    leaving different signatures with different weights.
     """
 
     def __init__(self, program, device):
         self.program = program
         self.device = device
         self._trace_device = _trace_device(program)
+        self._state = _state_tensors(program)
+        self._state_versions = _versions(self._state)
         self._library = configured_library()
         self._compiled = {}
 
@@ -113,6 +135,11 @@ class CompiledProgram:
         signature = input_signature(tensors)
         if any(device != self.device for device, _, _ in signature):
             raise HipepUnsupportedError(f"hip-ep requires inputs on {self.device}")
+        if _versions(self._state) != self._state_versions:
+            raise HipepUnsupportedError(
+                "The exported program's state changed after compile_exported; "
+                "compile it again"
+            )
         # The exported graph already fixes its dtypes. Retracing it under
         # autocast would change them with the ambient state, which the cache
         # key does not hold.

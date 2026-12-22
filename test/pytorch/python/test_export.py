@@ -108,6 +108,26 @@ def test_scalar_values_are_keyed_by_type_and_exact_value(fake_native, monkeypatc
     assert len(calls) == 8
 
 
+def test_rejects_state_updated_after_compilation(fake_native):
+    program = _program()
+    compiled = _export.CompiledProgram(program, torch.device("cpu"))
+    (x, scale), kwargs = _inputs()
+    compiled.prepare(x, scale, **kwargs)
+
+    with torch.no_grad():
+        program.state_dict["linear.weight"].add_(1)
+    with pytest.raises(HipepUnsupportedError, match="state changed"):
+        compiled.prepare(x, scale, **kwargs)
+    (wide, _), _ = _inputs(batch=5)
+    with pytest.raises(HipepUnsupportedError, match="state changed"):
+        compiled(wide, scale, **kwargs)
+    assert len(fake_native) == 1
+
+    # A program compiled after the update sees the new weights.
+    _export.CompiledProgram(program, torch.device("cpu")).prepare(x, scale, **kwargs)
+    assert len(fake_native) == 2
+
+
 def test_rejects_autocast(fake_native):
     compiled = _export.CompiledProgram(_program(), torch.device("cpu"))
     (x, scale), kwargs = _inputs()

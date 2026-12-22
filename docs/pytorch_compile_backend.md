@@ -70,6 +70,10 @@ outputs = compiled(*args, **kwargs)
 - There is no PyTorch fallback: a graph hip-ep cannot lower raises
   `HipepUnsupportedError`. Programs that update their buffers in place are
   refused. Outputs do not record autograd history.
+- Each compilation freezes the program's weights into its graph, so treat the
+  program's state as immutable. An in-place update of a weight after
+  `compile_exported` (detected through its version counter) makes later calls
+  raise `HipepUnsupportedError`; compile the program again.
 - Calls under autocast are refused: the program's dtypes are fixed when it is
   exported, so export it with the dtypes it should run in.
 

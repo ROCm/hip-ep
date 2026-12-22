@@ -215,6 +215,10 @@ torch-mlir imports the weights as constants, and hip-ep uploads them when it
 loads the graph. There is no PyTorch fallback. A call under autocast is
 refused: the exported graph fixes its dtypes, and retracing it under autocast
 would change them with state the cache key does not hold.
+Every compilation freezes the weights, so a call checks the version counters
+of the program's state against those taken at construction and refuses an
+in-place update, rather than let signatures compiled before and after it
+differ in their weights. Writes through `.data` bypass the counter.
 
 `hip-torch-runner` (`pytorch_hip.runner`) loads a `.pt2` program or exports
 a Python model file and compiles it with `compile_exported`. It runs the model
