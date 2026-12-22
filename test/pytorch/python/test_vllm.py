@@ -459,6 +459,27 @@ def test_ids_and_positions_share_one_token_count(compiler):
         run(*arguments(ids, torch.arange(4)))
 
 
+class _VllmParameter(torch.nn.Parameter):
+    pass
+
+
+def test_parameter_subclasses_reach_the_executable_as_tensors(subgraph, monkeypatch):
+    graph, fakes = subgraph
+    received = []
+
+    def compile_region(graph, args, **kwargs):
+        return lambda *args: received.append(args) or graph(*args)
+
+    monkeypatch.setattr(_backend, "compile_region", compile_region)
+    run = _regions.compile_subgraph(graph, fakes, _Range(2, 64))
+    weight, bias, tokens, x = _arguments(fakes, 3)
+    weight = _VllmParameter(weight)
+    run(weight, bias, tokens, x)
+    # compile_region's executables take only plain tensors and parameters.
+    assert type(received[0][0]) is torch.Tensor
+    assert received[0][0].data_ptr() == weight.data_ptr()
+
+
 def test_the_static_wrapper_exports_to_static_torch_mlir(subgraph):
     pytest.importorskip("torch_mlir")
     graph, fakes = subgraph
