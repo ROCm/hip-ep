@@ -47,11 +47,15 @@ from the command line with `hip-torch-runner` (see [torch.export](#torchexport))
 ```python
 import torch
 import pytorch_hip
+from torch.utils._pytree import tree_map
 
 program = torch.export.load("model.pt2")
 compiled = pytorch_hip.compile_exported(program)  # device="cuda" by default
-args, kwargs = program.example_inputs
-outputs = compiled(*(a.to("cuda") for a in args), **{k: v.to("cuda") for k, v in kwargs.items()})
+args, kwargs = tree_map(
+    lambda v: v.to("cuda") if isinstance(v, torch.Tensor) else v,
+    program.example_inputs,
+)
+outputs = compiled(*args, **kwargs)
 ```
 
 - Calls take the program's own arguments and return its output structure.
