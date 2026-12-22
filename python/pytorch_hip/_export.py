@@ -152,11 +152,11 @@ class CompiledProgram:
             tensor.to(self._trace_device).contiguous() for tensor in tensors
         )
         with torch.no_grad():
-            assembly, output_tree = import_mlir(wrapper, trace_inputs, dynamic_shapes)
+            graph, output_tree = import_mlir(wrapper, trace_inputs, dynamic_shapes)
         if self._trace_device.type == "cpu":
-            assembly = _retarget_cpu_devices(assembly, self.device)
+            graph = graph._replace(text=_retarget_cpu_devices(graph.text, self.device))
         executable = Executable(
-            self._library, self.device.index, assembly, output_tree.num_leaves
+            self._library, self.device.index, graph, output_tree.num_leaves
         )
         return executable, output_tree
 

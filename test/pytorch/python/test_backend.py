@@ -120,8 +120,8 @@ def test_import_rejects_input_mutation():
 def test_import_keeps_norms_whole(module, example, op):
     # A decomposed norm needs FP64 sums that hip-ep cannot run, so the importer
     # leaves the op for hip-ep to lower.
-    assembly, _ = import_mlir(module.eval(), (example,))
-    text = assembly.decode()
+    graph, _ = import_mlir(module.eval(), (example,))
+    text = graph.text.decode()
     assert op in text
     assert "var_mean" not in text and "f64" not in text
 
@@ -141,8 +141,41 @@ def test_import_accepts_a_list_of_weights():
             return x + torch.cat((self.q, self.k))
 
     # torch-mlir asserts on a list that holds only imported weights.
-    assembly, _ = import_mlir(FusedBias().eval(), (torch.ones(6),))
-    assert "torch.aten.cat" in assembly.decode()
+    graph, _ = import_mlir(FusedBias().eval(), (torch.ones(6),))
+    assert "torch.aten.cat" in graph.text.decode()
+
+
+@pytest.mark.skipif(
+    importlib.util.find_spec("torch_mlir") is None, reason="requires torch-mlir"
+)
+def test_import_passes_weights_beside_the_text():
+    linear = torch.nn.Linear(4, 3).eval()
+    graph, _ = import_mlir(linear, (torch.ones(2, 4),))
+    text = graph.text.decode()
+    # The text names each weight and carries none of its bytes.
+    assert "dense_resource<hipep_blob_0>" in text
+    assert "dense_resource<hipep_blob_1>" in text
+    assert "torch_tensor" not in text and "dialect_resources" not in text
+    assert len(graph.blobs) == 2
+    by_size = {blob.numel(): blob for blob in graph.blobs}
+    assert torch.equal(by_size[12], linear.weight.detach())
+    assert torch.equal(by_size[3], linear.bias.detach())
+
+
+@pytest.mark.skipif(
+    importlib.util.find_spec("torch_mlir") is None, reason="requires torch-mlir"
+)
+def test_import_shares_a_weight_used_twice():
+    class Tied(torch.nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.w = torch.nn.Parameter(torch.arange(6.0))
+
+        def forward(self, x):
+            return x * self.w + self.w
+
+    graph, _ = import_mlir(Tied().eval(), (torch.ones(6),))
+    assert len(graph.blobs) == 1
 
 
 @pytest.mark.skipif(
@@ -158,8 +191,8 @@ def test_import_accepts_a_non_persistent_buffer():
             return x + self.table
 
     # torch-mlir looks buffers up in the state dict, which omits this one.
-    assembly, _ = import_mlir(Positions().eval(), (torch.ones(4),))
-    assert "torch.aten.add.Tensor" in assembly.decode()
+    graph, _ = import_mlir(Positions().eval(), (torch.ones(4),))
+    assert "torch.aten.add.Tensor" in graph.text.decode()
 
 
 def _exported(module):

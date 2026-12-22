@@ -14,7 +14,7 @@ from torch.fx.experimental.symbolic_shapes import ConstraintViolationError
 from torch.utils._pytree import tree_unflatten
 
 from . import HipepUnsupportedError
-from ._native import Executable, configured_library
+from ._native import ImportedGraph, Executable, configured_library
 
 
 def input_signature(inputs, dynamic_axes=None):
@@ -198,8 +198,71 @@ def _expose_non_persistent_buffers(program):
             program.state_dict[spec.target] = program.constants[spec.target]
 
 
+def _blob_hooks():
+    """Importer hooks that keep weights out of the printed module.
+
+    The default import prints every weight as hex text that the compiler would
+    parse again, and copies it first. These hooks leave the weight as a resource
+    with no data and hand its tensor to the native compiler beside the text
+    (``hipep_blob_N`` in ``pytorch_backend.h``).
+    """
+    from torch_mlir.extras.fx_importer import (
+        FxImporterHooks,
+        create_mlir_tensor_type,
+    )
+    from torch_mlir.ir import Attribute, Operation
+
+    class BlobHooks(FxImporterHooks):
+        def __init__(self):
+            self.blobs = []
+            self._index = {}
+            # A temporary literal (a Boolean widened to uint8) may be freed and
+            # its address reused by another tensor, which would alias their
+            # keys. Holding every literal keeps each address unique.
+            self._literals = []
+
+        def resolve_literal(self, gni, literal, info):
+            # Anything this declines takes the default path, which is correct,
+            # only slower.
+            if (
+                not isinstance(literal, torch.Tensor)
+                or literal.numel() < 2
+                or literal.layout != torch.strided
+                or literal.is_meta
+                or any(type(dim) is not int for dim in literal.shape)
+            ):
+                return None
+            try:
+                tensor_type = create_mlir_tensor_type(literal)
+            except TypeError:
+                return None
+            key = (literal.data_ptr(), literal.dtype, tuple(literal.shape))
+            index = self._index.get(key)
+            if index is None:
+                index = self._index[key] = len(self.blobs)
+                self._literals.append(literal)
+                # Contiguous host memory that outlives the call, because the
+                # native side reads it through a pointer.
+                self.blobs.append(literal.detach().cpu().contiguous())
+            # A resource with no data is opaque to the folders that run on the
+            # module, as a real weight is. A splat placeholder would be folded
+            # as if it held the weight.
+            placeholder = Attribute.parse(
+                f"dense_resource<hipep_blob_{index}> : {tensor_type}"
+            )
+            return Operation.create(
+                "torch.vtensor.literal",
+                results=[gni._cc.tensor_to_vtensor_type(literal)],
+                attributes={"value": placeholder},
+            ).result
+
+    return BlobHooks()
+
+
 def import_mlir(module, example_inputs, dynamic_shapes=None):
     """Export ``module`` at ``example_inputs`` and import it as Torch MLIR.
+
+    Returns an ``ImportedGraph`` and the output tree.
 
     ``module`` takes its inputs as ``*tensors``. ``dynamic_shapes`` holds one
     entry per input, as the ``torch.export.export`` argument of that name does;
@@ -249,6 +312,7 @@ def import_mlir(module, example_inputs, dynamic_shapes=None):
     ):
         raise HipepUnsupportedError("hip-ep requires tensor outputs without mutations")
     reject_aliased_outputs(program)
+    hooks = _blob_hooks()
     try:
         mlir = fx.export_and_import(
             program,
@@ -257,12 +321,14 @@ def import_mlir(module, example_inputs, dynamic_shapes=None):
             backend_legal_ops=legal_ops,
             decomposition_table={},
             import_symbolic_shape_expressions=dynamic_shapes is not None,
+            hooks=hooks,
         )
     except (NotImplementedError, TorchMlirCompilerError) as error:
         raise HipepUnsupportedError(
             f"torch-mlir could not import the graph: {error}"
         ) from error
-    return str(mlir).encode("utf-8"), program.call_spec.out_spec
+    graph = ImportedGraph(str(mlir).encode("utf-8"), tuple(hooks.blobs))
+    return graph, program.call_spec.out_spec
 
 
 def run_executable(executable, device, inputs, output_tree):
@@ -418,11 +484,11 @@ def compile_region(graph_module, example_inputs, *, options=None, mode=None):
             # the shape guards Dynamo's own tracing context owns, so the
             # export runs outside it.
             with torch._guards.tracing(None) if dynamic_shapes else nullcontext():
-                assembly, output_tree = import_mlir(
+                graph, output_tree = import_mlir(
                     module, contiguous_inputs, dynamic_shapes
                 )
             executable = Executable(
-                library, device.index, assembly, output_tree.num_leaves
+                library, device.index, graph, output_tree.num_leaves
             )
     except HipepUnsupportedError as error:
         if strict:

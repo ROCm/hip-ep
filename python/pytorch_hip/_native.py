@@ -9,6 +9,7 @@ import os
 import weakref
 from functools import lru_cache
 from pathlib import Path
+from typing import NamedTuple
 
 import torch
 
@@ -35,6 +36,17 @@ _PTR = ctypes.POINTER
 LIBRARY_ENV = "PYTORCH_HIP_LIBRARY"
 _LIBRARY_NAME = "hipep_pytorch.dll" if os.name == "nt" else "libhipep_pytorch.so"
 _BUNDLED_LIBRARY = Path(__file__).resolve().parent / "_libs" / _LIBRARY_NAME
+
+
+class ImportedGraph(NamedTuple):
+    """Torch MLIR text and the weight tensors it refers to by blob index."""
+
+    text: bytes
+    blobs: tuple = ()
+
+
+class _Blob(ctypes.Structure):
+    _fields_ = [("data", _POINTER), ("size", ctypes.c_size_t)]
 
 
 class _TensorDesc(ctypes.Structure):
@@ -66,6 +78,8 @@ def _load_library(path):
 
         library.hipep_pytorch_compile_mlir.argtypes = [
             ctypes.c_char_p,
+            ctypes.c_size_t,
+            _PTR(_Blob),
             ctypes.c_size_t,
             ctypes.c_int32,
             _PTR(_POINTER),
@@ -179,10 +193,20 @@ class Executable:
     concrete inputs and ``run_shaped`` runs on them.
     """
 
-    def __init__(self, library, device, assembly, output_count):
+    def __init__(self, library, device, graph, output_count):
         handle = _POINTER()
+        # The native side reads the weights during this call only. The tensors
+        # are contiguous CPU tensors that ``graph`` keeps alive.
+        blobs = (_Blob * len(graph.blobs))(
+            *(_Blob(t.data_ptr(), t.numel() * t.element_size()) for t in graph.blobs)
+        )
         status = library.hipep_pytorch_compile_mlir(
-            assembly, len(assembly), device, ctypes.byref(handle)
+            graph.text,
+            len(graph.text),
+            blobs,
+            len(graph.blobs),
+            device,
+            ctypes.byref(handle),
         )
         _check_status(library, status, "hip-ep compilation failed", compiling=True)
         if not handle:
