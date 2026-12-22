@@ -152,6 +152,8 @@ public:
     if (!decoderFormat(op.getEncoding()))
       return reject(
           ("no Loom recipe decodes encoding " + op.getEncoding()).str());
+    if (llvm::Error error = checkPackedDimensions(op.getN(), op.getK()))
+      return reject(llvm::toString(std::move(error)));
     return {};
   }
 

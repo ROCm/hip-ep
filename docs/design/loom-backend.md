@@ -381,8 +381,20 @@ public:
 Packed matmul is the first provider
 (`Ops/MatmulPacked/Compiler/PackedMatmulProvider.cpp`). Its probe holds the
 checks the pass used to make (dense rows, an entry function, the arithmetic,
-a decoder for the encoding), and its compile keeps one product per encoding,
-N, K and storage, as before.
+a decoder for the encoding) and the packed compiler's 32-bit K and N limit
+(`checkPackedDimensions`, which the compiler asks too), so a selected
+operation compiles unless a tool fails. Its compile keeps one product per
+encoding, N, K and storage, as before.
+
+Two limits to lift before an operator other than packed matmul:
+
+- **Target refusal.** `checkTarget` failing stops the module. That is right
+  for packed matmul, which hip-ep cannot run another way, but an operator
+  with a hip-ep fallback must decline its operations on an unsupported
+  target instead.
+- **Region ownership.** Providers own single operations; a fusion provider
+  needs to claim a group of operations as one unit
+  ([Fusion](#fusion)).
 
 The next steps, each behavior-preserving and checked with the identity gate
 (every image and grid function byte-identical to the base):

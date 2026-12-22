@@ -12,6 +12,20 @@
 // PROCESSOR: no Loom packed-matmul recipes for processor gfx90a
 // UNITS: processor {{gfx[0-9a-z]+}} needs a positive compute-units
 
+// The packed compiler takes K and N as 32-bit indices; the provider's probe
+// refuses a larger one, so a selected operation always compiles.
+func.func @wide_k(%ctx: !hip.context, %a: memref<?x2147483648xf32>,
+                  %b: memref<8x1207959552xi8>, %y: memref<?x8xf32>) {
+  // expected-error @+1 {{Loom packed K and N must fit a positive 32-bit index}}
+  hip.matmul_packed(%ctx) ins(%a, %b : memref<?x2147483648xf32>, memref<8x1207959552xi8>)
+      outs(%y : memref<?x8xf32>) {K = 2147483648 : i64, N = 8 : i64,
+      encoding = "q4_0", encoding_version = 1 : i64, group_size = 32 : i64,
+      arithmetic = #hip.arithmetic<f16_operands_f32_accumulate_reassoc>}
+  return
+}
+
+// -----
+
 // Storage alone does not permit F16 operands or reassociation.
 func.func @exact(%ctx: !hip.context, %a: memref<?x256xf32>,
                  %b: memref<65x144xi8>, %y: memref<?x65xf32>) {
