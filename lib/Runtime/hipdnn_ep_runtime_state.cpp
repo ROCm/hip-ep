@@ -183,9 +183,10 @@ void destroy_transient_arena(RuntimeState *state) {
   state->transient_arena = nullptr;
 }
 
-hipError_t device_malloc(RuntimeState *state, void **ptr, size_t size) {
+hipError_t device_malloc(RuntimeState *state, void **ptr, size_t size,
+                         bool may_release) {
   hipError_t err = hipMalloc(ptr, size);
-  while (err == hipErrorOutOfMemory &&
+  while (err == hipErrorOutOfMemory && may_release &&
          hipdnn_ep_state_release_qmoe_expert_cache(state, size))
     err = hipMalloc(ptr, size);
   return err;
@@ -210,27 +211,35 @@ bool hipdnn_ep_state_release_qmoe_expert_cache(RuntimeState *state,
 
 void hipdnn_ep_state_set_qmoe_expert_cache_busy(RuntimeState *state,
                                                 bool busy) {
-  state->qmoe_expert_cache_busy = busy;
+  // Marking busy waits for a release of this cache that is in progress.
   hipdnn_ep_qmoe_cache_set_busy(state, busy ? 1 : 0);
+  state->qmoe_expert_cache_busy = busy;
 }
 
-hipError_t hipdnn_ep_state_device_alloc(RuntimeState *state, void **ptr,
-                                        size_t size) {
+// Without `may_release`, an out-of-memory allocation fails without releasing
+// an expert cache.
+static hipError_t state_device_alloc(RuntimeState *state, void **ptr,
+                                     size_t size, bool may_release) {
   auto *a =
       state ? static_cast<TransientArena *>(state->transient_arena) : nullptr;
   if (!a)
-    return device_malloc(state, ptr, size);
+    return device_malloc(state, ptr, size, may_release);
   if (std::optional<size_t> offset = a->blocks.allocate(size)) {
     *ptr = a->base + *offset;
     a->track(state, a->blocks.blockBytes(*offset), true);
     return hipSuccess;
   }
-  const hipError_t err = device_malloc(state, ptr, size);
+  const hipError_t err = device_malloc(state, ptr, size, may_release);
   if (err == hipSuccess) {
     a->direct_live[*ptr] = size;
     a->track(state, size, false);
   }
   return err;
+}
+
+hipError_t hipdnn_ep_state_device_alloc(RuntimeState *state, void **ptr,
+                                        size_t size) {
+  return state_device_alloc(state, ptr, size, true);
 }
 
 hipError_t hipdnn_ep_state_device_free(RuntimeState *state, void *ptr) {
@@ -469,9 +478,10 @@ int hipdnn_ep_state_init_with_fs(RuntimeState **out_state, void *fs,
   // No policy object to hold: MatMulNBits latches its mode process-wide.
   hip_matmul_nbits_autotune_set_mode(hipdnn_ep_runtime_get_provider_option(
       *out_state, "matmul_autotune_mode"));
-  // The registry is native and process-wide, so its address outlives the
-  // session (runtime.bc's own functions would not).
-  hip_custom_kernels_set_oom_release(&hipdnn_ep_qmoe_cache_release_one);
+  // The registry is native, so its address outlives the session (runtime.bc's
+  // own functions would not); a native model's copy is removed at cleanup.
+  hip_custom_kernels_add_oom_release(*out_state,
+                                     &hipdnn_ep_qmoe_cache_release_one);
 #endif
 
   if (!metadata_blob || blob_size == 0) {
@@ -625,6 +635,7 @@ static int initialize_state_handles(RuntimeState **out_state) {
   state->qmoe_expert_cache = nullptr;
   state->qmoe_expert_cache_destroy = nullptr;
   state->qmoe_expert_cache_failed = false;
+  state->qmoe_expert_cache_released = false;
   state->qmoe_expert_host = nullptr;
   state->qmoe_expert_host_destroy = nullptr;
   state->qmoe_expert_cache_busy = false;
@@ -1246,6 +1257,7 @@ int hipdnn_ep_state_cleanup(RuntimeState *state) {
 #if defined(HIPDNN_EP_REAL_RUNTIME)
   hip_gqa_autotune_destroy(state->gqa_autotune_policy);
   state->gqa_autotune_policy = nullptr;
+  hip_custom_kernels_remove_oom_release(state);
 #endif
 
   // Synchronize stream to ensure all GPU operations complete
@@ -2031,9 +2043,12 @@ int hipdnn_ep_state_ensure_workspace(RuntimeState *state, size_t needed_size) {
     state->workspace_size = 0;
   }
 
-  hipError_t err =
-      hipdnn_ep_state_device_alloc(state, &state->workspace, alloc_size);
+  // The growth headroom is optional, so only the exact size may release an
+  // expert cache.
+  hipError_t err = state_device_alloc(state, &state->workspace, alloc_size,
+                                      alloc_size == needed_size);
   if (err != hipSuccess && alloc_size > needed_size) {
+    (void)hipGetLastError();
     alloc_size = needed_size;
     err = hipdnn_ep_state_device_alloc(state, &state->workspace, alloc_size);
   }
