@@ -238,10 +238,12 @@ struct MatMulNBitsGroupOpLowering
                  createI64Const(op.getEpilogue())});
     // a_quant, a_scale
     paramTypes.append(2, ptrType);
-    args.push_back(
-        extractOptionalMemRefPtr(adaptor.getAQuant(), rewriter, loc));
-    args.push_back(
-        extractOptionalMemRefPtr(adaptor.getAScale(), rewriter, loc));
+    args.push_back(extractOptionalMemRefPtr(
+        kUseProducerQuantizedCopy ? adaptor.getAQuant() : Value(), rewriter,
+        loc));
+    args.push_back(extractOptionalMemRefPtr(
+        kUseProducerQuantizedCopy ? adaptor.getAScale() : Value(), rewriter,
+        loc));
 
     FailureOr<LLVM::LLVMFuncOp> funcOp = LLVM::lookupOrCreateFn(
         rewriter, module, kWrapMatMulNBitsGroup, paramTypes, i32Type);
@@ -309,7 +311,8 @@ struct MatMulNBitsHcPreMixOpLowering
         i64Const(op.getHidden()),
         LLVM::ConstantOp::create(rewriter, loc, f32Type,
                                  op.getReductionScaleAttr())};
-    ValueRange quant = adaptor.getQuantOutputs();
+    ValueRange quant =
+        kUseProducerQuantizedCopy ? adaptor.getQuantOutputs() : ValueRange();
     args.push_back(extractOptionalMemRefPtr(quant.empty() ? Value() : quant[0],
                                             rewriter, loc));
     args.push_back(extractOptionalMemRefPtr(quant.empty() ? Value() : quant[1],

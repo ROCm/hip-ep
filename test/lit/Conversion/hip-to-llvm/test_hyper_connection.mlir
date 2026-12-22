@@ -19,9 +19,12 @@ func.func @pre_mix(%ctx: !hip.context, %x: memref<1x4x10240xf16, 1>,
   return
 }
 
+// The producers' quantized copies are not handed to the kernel: the pointers
+// stay null even when the op carries quant_outs.
 // CHECK-LABEL: llvm.func @pre_mix_quant(
-// CHECK-NOT: llvm.mlir.zero
-// CHECK: llvm.call @wrap_hyper_connection_pre_mix({{.*}}) : (!llvm.ptr, !llvm.ptr, !llvm.ptr, !llvm.ptr, i64, i64, i64, i64, i64, i64, f32, !llvm.ptr, !llvm.ptr) -> i32
+// CHECK: %[[N0:.*]] = llvm.mlir.zero : !llvm.ptr
+// CHECK-NEXT: %[[N1:.*]] = llvm.mlir.zero : !llvm.ptr
+// CHECK-NEXT: llvm.call @wrap_hyper_connection_pre_mix({{.*}}, %[[N0]], %[[N1]]) : (!llvm.ptr, !llvm.ptr, !llvm.ptr, !llvm.ptr, i64, i64, i64, i64, i64, i64, f32, !llvm.ptr, !llvm.ptr) -> i32
 func.func @pre_mix_quant(%ctx: !hip.context, %x: memref<1x1x10240xf16, 1>,
                          %g: memref<1x1x10240xf16, 1>,
                          %y: memref<1x1x2560xf16, 1>,

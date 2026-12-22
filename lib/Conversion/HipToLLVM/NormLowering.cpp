@@ -234,7 +234,8 @@ struct SkipRmsNormOpLowering : public ConvertOpToLLVMPattern<SkipRmsNormOp> {
       return success();
     }
 
-    auto quantOutputs = adaptor.getQuantOutputs();
+    ValueRange quantOutputs =
+        kUseProducerQuantizedCopy ? adaptor.getQuantOutputs() : ValueRange();
     Value aQuantPtr =
         quantOutputs.empty()
             ? nullPtr
@@ -977,7 +978,8 @@ struct HyperConnectionPreMixOpLowering
                                paramTypes, rewriter.getI32Type());
     if (failed(funcOp))
       return failure();
-    ValueRange quant = adaptor.getQuantOutputs();
+    ValueRange quant =
+        kUseProducerQuantizedCopy ? adaptor.getQuantOutputs() : ValueRange();
     SmallVector<Value> args = {
         adaptor.getCtx(),
         extractContiguousMemRefPtr(adaptor.getStreams(), rewriter, loc),
@@ -1046,7 +1048,8 @@ struct HyperConnectionUpPreMixOpLowering
         rewriter, module, kWrapHyperConnectionUpPreMix, paramTypes, i32Type);
     if (failed(funcOp))
       return failure();
-    ValueRange quant = adaptor.getQuantOutputs();
+    ValueRange quant =
+        kUseProducerQuantizedCopy ? adaptor.getQuantOutputs() : ValueRange();
     SmallVector<Value> args = {
         adaptor.getCtx(),
         getOpStateSlotValue(op, rewriter, loc),
@@ -1157,7 +1160,8 @@ struct HyperConnectionPostMixNormOpLowering
         rewriter.getI32Type());
     if (failed(funcOp))
       return failure();
-    ValueRange quant = adaptor.getQuantOutputs();
+    ValueRange quant =
+        kUseProducerQuantizedCopy ? adaptor.getQuantOutputs() : ValueRange();
     Value epsilon =
         LLVM::ConstantOp::create(rewriter, loc, f32Type, op.getEpsilonAttr());
     SmallVector<Value> args = {

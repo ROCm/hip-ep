@@ -58,6 +58,11 @@ inline constexpr const char *kHipGetHostScratch =
     "hipdnn_ep_get_host_scratch_base";
 inline constexpr const char *kHipAllocOutput = "hipdnn_ep_alloc_output";
 
+// Whether a producer's quantized copy of its output is written and the
+// group reading it takes it. When false the producer kernels get null
+// pointers and the group quantizes its own activation.
+inline constexpr bool kUseProducerQuantizedCopy = false;
+
 inline constexpr const char *kWrapHipMemcpyAsync = "wrap_hipMemcpyAsync";
 inline constexpr const char *kWrapHipMemcpy2DAsync = "wrap_hipMemcpy2DAsync";
 inline constexpr const char *kWrapStridedCopy = "wrap_strided_copy";
