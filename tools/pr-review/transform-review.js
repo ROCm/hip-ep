@@ -83,7 +83,6 @@ async function report(github, context, core, maintainer) {
     ...repo, sha, state, description, context: 'generic-transform-review',
     target_url: `${context.serverUrl}/${repo.owner}/${repo.repo}/actions/runs/${context.runId}`,
   });
-  await status('pending', 'Checking transform issue and reviews');
   try {
     const queued = run.event === 'merge_group';
     let numbers;
@@ -102,10 +101,14 @@ async function report(github, context, core, maintainer) {
       const associated = await github.paginate(github.rest.repos.listPullRequestsAssociatedWithCommit, {
         ...repo, commit_sha: sha, per_page: 100,
       });
-      numbers = associated.filter(pr =>
-        pr.state === 'open' && pr.base.ref === base && pr.head.sha === sha).map(pr => pr.number);
-      if (!numbers.length) throw new Error('No current pull request for this head');
+      const current = associated.filter(pr => pr.state === 'open' && pr.head.sha === sha);
+      if (!current.length) throw new Error('No current pull request for this head');
+      numbers = current.filter(pr => pr.base.ref === base).map(pr => pr.number);
+      // A stacked PR may later target the default branch with this same SHA.
+      // Leave it unmarked until the retargeting event triggers review.
+      if (!numbers.length) return;
     }
+    await status('pending', 'Checking transform issue and reviews');
     for (const number of numbers) {
       const reason = await evaluate(github, repo, number, maintainer, base, queued ? null : sha);
       if (reason) {

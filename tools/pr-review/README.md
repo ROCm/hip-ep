@@ -49,8 +49,18 @@ node --test tools/pr-review/tests/transform-review.test.js
 merge queue entries without a write token. `transform-review.yml` runs on
 the default branch, reads current GitHub metadata and posts the status on
 the PR head or the queue commit. It never reads artifacts or runs PR code.
+If all open PRs at that head target other branches, it posts no status.
+Retargeting a stacked PR to `main` triggers a fresh evaluation, even when
+the head commit stays the same.
+
 The queue lookup assumes the current single-PR merge group limit; revisit
 it before increasing that limit. If a lookup fails, the status cannot pass.
+
+**Trust boundary:** CODEOWNERS covers both workflows and the policy script.
+The ruleset identifies GitHub Actions as the status source, not a specific
+workflow. It therefore trusts other workflows with permission to write
+commit statuses. If the policy must be independent of those workflows,
+require a check from a dedicated GitHub App instead.
 
 ## Compute merge-state facts locally
 

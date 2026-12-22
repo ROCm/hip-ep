@@ -21,10 +21,11 @@ async function check({
   reviews = [lead, peer], maintainer = 'lead', author = 'author',
   body = 'Fixes #42', issue = {}, permissions = {},
   event = 'pull_request', branch = 'topic', expectedError,
+  base = 'main', extraPRs = [],
 } = {}) {
   const sha = event === 'merge_group' ? 'queue' : 'head';
   const pr = {
-    number: 123, state: 'open', base: { ref: 'main' }, head: { sha: 'head' },
+    number: 123, state: 'open', base: { ref: base }, head: { sha: 'head' },
     user: { id: author, login: author }, changed_files, body, created_at: '2026-02-01',
   };
   const statuses = [];
@@ -32,7 +33,7 @@ async function check({
     paginate: async (method, params) => method(params),
     rest: {
       repos: {
-        listPullRequestsAssociatedWithCommit: () => [pr],
+        listPullRequestsAssociatedWithCommit: () => [...extraPRs, pr],
         getCollaboratorPermissionLevel: ({ username }) =>
           ({ data: { permission: permissions[username] || 'write' } }),
         createCommitStatus: status => statuses.push(status),
@@ -63,14 +64,33 @@ async function check({
   const result = report(github, context, { notice() {} }, maintainer);
   if (expectedError) await assert.rejects(result, expectedError);
   else await result;
-  assert.equal(statuses.length, 2);
-  assert.equal(statuses[0].state, 'pending');
+  if (!statuses.length) return 'skipped';
+  if (statuses.length === 1) {
+    // Invalid queue refs fail before a PR is selected for evaluation.
+    assert.equal(statuses[0].state, 'error');
+  } else {
+    assert.equal(statuses.length, 2);
+    assert.equal(statuses[0].state, 'pending');
+  }
   for (const status of statuses) {
     assert.equal(status.sha, sha);
     assert.equal(status.context, 'generic-transform-review');
   }
-  return statuses[1].state;
+  return statuses.at(-1).state;
 }
+
+test('stacked PRs post no status until retargeted to the default branch', async () => {
+  for (const event of ['pull_request', 'pull_request_review']) {
+    assert.equal(await check({ base: 'feature', event }), 'skipped');
+  }
+  // Retargeting can leave the head commit unchanged. It still needs review.
+  assert.equal(await check({ base: 'main', reviews: [peer] }), 'failure');
+});
+
+test('a stacked PR sharing a head with a default-branch PR does not suppress review', async () => {
+  const stacked = { number: 456, state: 'open', base: { ref: 'feature' }, head: { sha: 'head' } };
+  assert.equal(await check({ extraPRs: [stacked], reviews: [peer] }), 'failure');
+});
 
 test('frontend-only and unrelated PRs need no extra approval, issue or configuration', async () => {
   const files = [frontend, 'lib/Conversion/GgmlToHip/Add.cpp', 'CONTRIBUTING.md']
