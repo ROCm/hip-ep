@@ -88,6 +88,7 @@ class TestHighRankQdq:
             ((1,) + (2,) * 8, 0, 0),
             ((2,) * 9, -2, 0),
             ((2,) * 4 + (7,) + (2,) * 4, 4, 3),
+            ((1,) * 8 + (8,), -1, 8),
         ],
     )
     def test_parameter_index(self, model_runner, shape, axis, block_size):
