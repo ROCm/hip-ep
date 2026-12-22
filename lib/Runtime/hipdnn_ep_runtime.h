@@ -223,8 +223,9 @@ typedef struct RuntimeState RuntimeState;
 // ABI: this struct crosses the model.dll <-> EP boundary. Its layout is a fixed
 // contract, locked by static_asserts and mirrored by an identical EP-side copy
 // -- same convention as tensor_t below. There is intentionally no size/version
-// field: a layout change is an ABI break, handled by rebuilding the model.dll
-// (deleting the stale cached DLLs), the same as any other runtime change.
+// field: a layout change is an ABI break. The EP-side copy's layout is part of
+// the artifact ABI fingerprint (hip/Compiler/ArtifactAbiFingerprint.h), so the
+// EP refuses an artifact compiled before the change and it must be recompiled.
 // A model.dll built before this contract simply lacks the exported setter, so
 // the EP's GetProcAddress returns null and it no-ops.
 typedef struct {
@@ -612,7 +613,10 @@ typedef struct {
 // / add / remove a field in one copy and forget to mirror it in the others,
 // at least one of them fails to build. Per-field offsets (not raw sizeof)
 // because trailing padding after `memory_type` is compiler-defined and not
-// part of what the JITted per-model code actually reads.
+// part of what the JITted per-model code actually reads. A change that keeps
+// the copies in step still breaks every artifact compiled before it; the EP
+// copy's layout is part of the artifact ABI fingerprint
+// (hip/Compiler/ArtifactAbiFingerprint.h), so those are refused, not run.
 static_assert(offsetof(tensor_t, data) == 0,
               "tensor_t.data must remain the first field");
 static_assert(offsetof(tensor_t, shape) == sizeof(void *),

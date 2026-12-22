@@ -17,6 +17,7 @@
 // Component headers
 #include "HipDevice.h"
 #include "InferenceState.h"
+#include "hip/Compiler/ArtifactAbiFingerprint.h"
 #include "hip/Compiler/RocMlir/RocMlirArtifactTarget.h"
 #include "hip/env.h" // shared cross-platform env reader (single Win32 call)
 #include "hip/init_config_abi.h"
@@ -321,6 +322,23 @@ void check_rocmlir_arch(const morphizen::PassContext &context,
                 "HIPDNN_EP_ROCMLIR / HIPDNN_EP_ROCMLIR_AUTOTUNE / "
                 "HIPDNN_EP_ROCMLIR_SPLITK / HIPDNN_EP_DEMOTE_F64 / ROCK_ARCH / "
                 "active GPU). Delete the model cache or EPContext model and "
+                "recompile.";
+}
+
+// Nor does that identity cover the EP build. An LLVM IR artifact is linked
+// against this EP's runtime.bc (and plugin runtime bitcode) by symbol name
+// alone, so one compiled against another runtime interface would bind to
+// functions whose signatures changed. Refuse it before it is read or loaded.
+void check_abi_fingerprint(const std::string &recorded) {
+  const std::string current = hip::compiler::artifactAbiFingerprint();
+  const auto mismatch = hip::compiler::describeAbiMismatch(recorded, current);
+  if (!mismatch)
+    return;
+  LOG(FATAL) << "Cached MLIR artifact was compiled against a different "
+                "runtime ABI: "
+             << *mismatch << " (artifact '" << recorded << "', this EP '"
+             << current
+             << "'). Delete the model cache or EPContext model and "
                 "recompile.";
 }
 } // anonymous namespace
@@ -693,6 +711,7 @@ MlirCustomOp::MlirCustomOp(
   // Parse metadata from JSON
   metadata_ = parse_metadata_from_metadef(context, meta_def);
   check_rocmlir_arch(*context, metadata_.rocmlir_arch());
+  check_abi_fingerprint(metadata_.abi_fingerprint());
   // Precompute index mappings (compiler order -> ORT kernel context order)
   input_index_map_ = build_input_index_map(*meta_def);
   output_index_map_ = build_output_index_map(metadata_.outputs(), *meta_def);

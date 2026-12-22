@@ -275,6 +275,24 @@ set_target_properties(test-adaptive-benchmark PROPERTIES
   FOLDER "mlir/Test/Compiler"
 )
 
+# The artifact ABI fingerprint: which runtime changes move it, and how the
+# custom op compares the recorded fingerprint with its own. Needs only the
+# fingerprint core and the LLVM IR parser, no GPU.
+add_executable(test-artifact-abi-fingerprint test_artifact_abi_fingerprint.cpp)
+target_compile_features(test-artifact-abi-fingerprint PRIVATE cxx_std_17)
+llvm_map_components_to_libnames(_abi_fingerprint_test_llvm_libs
+  AsmParser
+  BitWriter
+)
+target_link_libraries(test-artifact-abi-fingerprint PRIVATE
+  HipAbiFingerprintCore
+  ${_abi_fingerprint_test_llvm_libs}
+)
+add_test(NAME ArtifactAbiFingerprintUnit COMMAND test-artifact-abi-fingerprint)
+set_target_properties(test-artifact-abi-fingerprint PROPERTIES
+  FOLDER "mlir/Test/Compiler"
+)
+
 add_executable(test-hip-device-selection
   test_hip_device_selection.cpp
   ${CMAKE_SOURCE_DIR}/backend-mlir-compiler/custom-op-mlir/src/HipDeviceSelection.cpp

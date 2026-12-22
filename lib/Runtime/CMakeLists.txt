@@ -705,6 +705,22 @@ if(TARGET RuntimeBitcode)
         COMMENT "Embedding runtime.bc (shared) via runtime_ir_data.cpp"
         VERBATIM
     )
+    # The `rt` part of the artifact ABI fingerprint, from this runtime.bc and
+    # the metadata schema it reads (hip/Compiler/ArtifactAbiFingerprint.h).
+    # hip-abi-fingerprint is defined later, under tools/; a target named in
+    # COMMAND / DEPENDS resolves at generate time.
+    add_custom_command(
+        OUTPUT ${CMAKE_CURRENT_BINARY_DIR}/runtime_abi_fingerprint.cpp
+        COMMAND hip-abi-fingerprint
+                ${CMAKE_CURRENT_BINARY_DIR}/runtime.bc
+                --schema ${CMAKE_SOURCE_DIR}/schemas/model_metadata.fbs
+                -o ${CMAKE_CURRENT_BINARY_DIR}/runtime_abi_fingerprint.cpp
+        DEPENDS ${CMAKE_CURRENT_BINARY_DIR}/runtime.bc RuntimeBitcode
+                ${CMAKE_SOURCE_DIR}/schemas/model_metadata.fbs
+                hip-abi-fingerprint
+        COMMENT "Fingerprinting the runtime ABI via runtime_abi_fingerprint.cpp"
+        VERBATIM
+    )
 else()
     # No clang at configure time -> empty bytes; consumers treat size 0 as a
     # degraded/fatal mode but unrelated targets still build.
@@ -713,9 +729,14 @@ else()
         "extern \"C\" const unsigned char runtime_bc_data[] = {0};\n"
         "extern \"C\" const size_t runtime_bc_data_size = 0;\n"
     )
+    file(WRITE ${CMAKE_CURRENT_BINARY_DIR}/runtime_abi_fingerprint.cpp
+        "extern \"C\" const char runtime_abi_fingerprint[] = \"none\";\n"
+    )
 endif()
 
-add_library(runtime-bc-embed STATIC ${CMAKE_CURRENT_BINARY_DIR}/runtime_ir_data.cpp)
+add_library(runtime-bc-embed STATIC
+    ${CMAKE_CURRENT_BINARY_DIR}/runtime_ir_data.cpp
+    ${CMAKE_CURRENT_BINARY_DIR}/runtime_abi_fingerprint.cpp)
 set_target_properties(runtime-bc-embed PROPERTIES POSITION_INDEPENDENT_CODE ON)
 if(TARGET RuntimeBitcode)
     add_dependencies(runtime-bc-embed RuntimeBitcode)
