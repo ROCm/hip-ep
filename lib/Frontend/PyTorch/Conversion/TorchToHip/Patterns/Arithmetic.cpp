@@ -680,6 +680,76 @@ class WhereLowering : public OpConversionPattern<Torch::AtenWhereSelfOp> {
   }
 };
 
+/// masked_fill(self, mask, value) = where(mask, value, self): one select kernel
+/// over a rank-0 constant that the kernel broadcasts, with no fill tensor.
+class MaskedFillScalarLowering
+    : public OpConversionPattern<Torch::AtenMaskedFillScalarOp> {
+  using OpConversionPattern::OpConversionPattern;
+
+  LogicalResult
+  matchAndRewrite(Torch::AtenMaskedFillScalarOp op, OpAdaptor adaptor,
+                  ConversionPatternRewriter &rewriter) const override {
+    Value self = adaptor.getSelf();
+    Value mask = adaptor.getMask();
+    auto selfType = dyn_cast<RankedTensorType>(self.getType());
+    auto maskType = dyn_cast<RankedTensorType>(mask.getType());
+    auto resultType =
+        getTypeConverter()->convertType<RankedTensorType>(op.getResult());
+    if (!selfType || !maskType || selfType != resultType ||
+        selfType.getRank() > 8 ||
+        !maskType.getElementType().isSignlessInteger(1))
+      return rewriter.notifyMatchFailure(
+          op, "requires a Boolean mask and a result of the input's type");
+    Type element = selfType.getElementType();
+    // A mask that broadcasts the input up would change the result shape.
+    if (!hip::isResultTypeCompatibleWithInferredShape(resultType,
+                                                      selfType.getShape()) ||
+        maskType.getRank() > selfType.getRank())
+      return rewriter.notifyMatchFailure(op,
+                                         "requires a mask no larger than self");
+
+    auto scalarType = RankedTensorType::get({}, element);
+    Attribute value;
+    if (auto integer = op.getValue().getDefiningOp<Torch::ConstantIntOp>()) {
+      int64_t v = integer.getValueAttr().getValue().getSExtValue();
+      if (element.isSignlessInteger(32) || element.isSignlessInteger(64))
+        value = rewriter.getIntegerAttr(element, v);
+      else if (isa<FloatType>(element))
+        value = rewriter.getFloatAttr(element, static_cast<double>(v));
+    } else if (auto fp =
+                   op.getValue().getDefiningOp<Torch::ConstantFloatOp>()) {
+      if (isa<FloatType>(element)) {
+        // Round through the element type, as ATen casts the scalar to it.
+        APFloat f = fp.getValueAttr().getValue();
+        bool lost;
+        f.convert(cast<FloatType>(element).getFloatSemantics(),
+                  APFloat::rmNearestTiesToEven, &lost);
+        value = rewriter.getFloatAttr(element, f);
+      }
+    }
+    if (!value ||
+        (!element.isF16() && !element.isF32() && !element.isBF16() &&
+         !element.isSignlessInteger(32) && !element.isSignlessInteger(64)))
+      return rewriter.notifyMatchFailure(
+          op, "requires a constant scalar of the input's FP16, FP32, BF16, I32 "
+              "or I64 type");
+
+    FailureOr<Value> ctxOrFailure = hip::getContextArg(op, rewriter);
+    if (failed(ctxOrFailure))
+      return failure();
+    Location loc = op.getLoc();
+    Value fill =
+        hip::ConstantOp::create(rewriter, loc, scalarType,
+                                DenseElementsAttr::get(scalarType, value))
+            ->getResult(0);
+    Value init = hip::pytorch::emptyLike(rewriter, loc, self, element);
+    auto selected = hip::WhereOp::create(rewriter, loc, *ctxOrFailure, mask,
+                                         fill, self, init);
+    rewriter.replaceOp(op, selected->getResult(0));
+    return success();
+  }
+};
+
 class DivFloorLowering
     : public OpConversionPattern<Torch::AtenDivTensorModeOp> {
   using OpConversionPattern::OpConversionPattern;
@@ -1127,8 +1197,8 @@ void hip::pytorch::populateArithmeticPatterns(RewritePatternSet &patterns,
                UnaryLowering<Torch::AtenTanhOp, hip::TanhOp>,
                UnaryLowering<Torch::AtenErfOp, hip::ErfOp>,
                UnaryLowering<Torch::AtenNegOp, hip::NegOp>, GeluLowering,
-               RsqrtLowering, WhereLowering, DivFloorLowering,
-               ScalarBasePowLowering<Torch::AtenPowScalarOp>,
+               RsqrtLowering, WhereLowering, MaskedFillScalarLowering,
+               DivFloorLowering, ScalarBasePowLowering<Torch::AtenPowScalarOp>,
                ScalarBasePowLowering<Torch::AtenPowTensorTensorOp>>(
       converter, patterns.getContext());
 }
