@@ -133,14 +133,19 @@ after that, because it changes which ops run as rocMLIR kernels
 the same reason, and `HIPDNN_EP_ROCMLIR_FORCE_ATTENTION` (without the former)
 a `+force-attention` suffix. Which attentions in pieces the fusion declines
 otherwise follows from the arch and the `+cu=<n>` count, which the value
-already holds.
+already holds. `HIPDNN_EP_DEMOTE_F64=0` disables `simplify-onnx`'s f64-to-f32
+demotion and adds a `+no-demote-f64` suffix (whether rocMLIR is on or off). A
+`HIPDNN_EP_PIPELINE` override bypasses the built-in builders and records a
+`+pipeline=<hash>` fingerprint of the full pipeline string instead.
 
 The model cache / EPContext identity is derived from the graph alone, so the EP
 refuses to load an artifact whose recorded value differs from the current one;
 delete the cache and recompile after changing GPUs, or toggling either
 `HIPDNN_EP_ROCMLIR`,
 `HIP_ROCMLIR_SKIP_BENCHMARKING`,
-`HIPDNN_EP_ROCMLIR_AUTOTUNE`, or `HIPDNN_EP_ROCMLIR_SPLITK`. Compilation fails outright
+`HIPDNN_EP_ROCMLIR_AUTOTUNE`, `HIPDNN_EP_ROCMLIR_SPLITK`, or
+`HIPDNN_EP_DEMOTE_F64`, or `HIPDNN_EP_PIPELINE`.
+Compilation fails outright
 if autotune is on but no HIP device could be reached, so the suffix never
 claims tuning that did not happen.
 
