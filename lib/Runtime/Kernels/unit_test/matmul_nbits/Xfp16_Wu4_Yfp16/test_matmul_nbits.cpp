@@ -2165,8 +2165,10 @@ static double worstRatio(const std::vector<__half>& got, const std::vector<doubl
   double peak = 0, worst = 0;
   for (double r : ref) peak = std::max(peak, std::fabs(r));
   for (size_t i = 0; i < ref.size(); ++i) {
+    const double g = __half2float(got[i]);
+    if (!std::isfinite(g)) return std::numeric_limits<double>::infinity();
     const double bound = std::ldexp(std::fabs(ref[i]), -10) + std::ldexp(peak, -14);
-    worst = std::max(worst, std::fabs(__half2float(got[i]) - ref[i]) / bound);
+    worst = std::max(worst, std::fabs(g - ref[i]) / bound);
   }
   return worst;
 }
