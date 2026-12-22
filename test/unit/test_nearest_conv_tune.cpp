@@ -2155,6 +2155,30 @@ int main() {
         mlir::hip::findNearestConvTune(smallNhwc, nhwcOnly, {}, 1, 1, 1, true);
     expect(borrowed && !borrowed->exact && borrowed->solution == tileNhwc,
            "nearest lookup borrows within the same output order");
+
+    // Across tables in lookup order: a row of the key's own order in a later
+    // table wins over the plain row of an earlier one; the plain row is the
+    // fallback only when no table names the order, and never for a tuning
+    // run.
+    mlir::hip::ProblemCacheLut first, second, empty;
+    first.entries = nchwOnly;
+    second.entries = nhwcOnly;
+    auto own = mlir::hip::findConvTuneForStoreOrder(
+        headNhwc, {&first, &second}, {}, false, /*plainFallback=*/true);
+    expect(own && own->solution == tileNhwc,
+           "the order row of the second table wins over the plain row of the "
+           "first");
+    auto plainRow = mlir::hip::findConvTuneForStoreOrder(
+        headNhwc, {&first, &empty}, {}, false, /*plainFallback=*/true);
+    expect(plainRow && plainRow->solution == tileNchw,
+           "no order row in any table: the plain row is the fallback");
+    expect(!mlir::hip::findConvTuneForStoreOrder(
+               headNhwc, {&first, &empty}, {}, false, /*plainFallback=*/false),
+           "a tuning run takes no plain row for a key with an order");
+    auto rowMajor = mlir::hip::findConvTuneForStoreOrder(
+        head, {&second, &first}, {}, false, /*plainFallback=*/true);
+    expect(rowMajor && rowMajor->solution == tileNchw,
+           "a row-major key never takes an order row");
   }
 
   if (gFailures != 0) {

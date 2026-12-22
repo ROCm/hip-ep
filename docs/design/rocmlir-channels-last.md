@@ -27,6 +27,12 @@ only variable it has.
 | anything else (`1`, `on`, `true`, ...) | on, as for every switch of the EP: every tensor the rules below qualify is stored channels-last; a kernel without a tuned row is searched at session creation like any other kernel |
 | `<n>`, `force:<n>` (n >= 2) | on, with the smallest height x width `<n>` |
 
+A kernel that stores its result transposed has its store order in its
+problem key. A lookup takes a row of that order from any table (the shipped
+table, then the user's problem-cache file) first; only when no table names
+the order does it take a row of the plain problem, whose tile was tuned for
+the row-major store. A key without either row is searched.
+
 With the switch on, every part below is on. No part has a variable of its
 own; a test reaches a single part through the pass options
 (`hip-rocmlir-channels-last`, `hip-winograd-conv`,

@@ -2253,17 +2253,21 @@ std::string_view withoutOutputOrder(std::string_view problemKey) {
 
 std::optional<NearestConvTuneHit>
 findConvTuneForStoreOrder(std::string_view problemKey,
-                          const std::vector<ProblemCacheConvEntry> &entries,
+                          const std::vector<const ProblemCacheLut *> &tables,
                           const std::vector<std::string> &rejectedSolutions,
-                          double weightM, double weightN, double weightK,
                           bool allowNearest, bool plainFallback) {
-  std::optional<NearestConvTuneHit> hit =
-      findNearestConvTune(problemKey, entries, rejectedSolutions, weightM,
-                          weightN, weightK, allowNearest);
+  auto search = [&](std::string_view key) -> std::optional<NearestConvTuneHit> {
+    for (const ProblemCacheLut *lut : tables)
+      if (std::optional<NearestConvTuneHit> hit = findNearestConvTune(
+              key, lut->entries, rejectedSolutions, lut->weightM, lut->weightN,
+              lut->weightK, allowNearest))
+        return hit;
+    return std::nullopt;
+  };
+  std::optional<NearestConvTuneHit> hit = search(problemKey);
   const std::string_view plain = withoutOutputOrder(problemKey);
   if (!hit && plainFallback && plain.size() != problemKey.size())
-    hit = findNearestConvTune(plain, entries, rejectedSolutions, weightM,
-                              weightN, weightK, allowNearest);
+    hit = search(plain);
   return hit;
 }
 

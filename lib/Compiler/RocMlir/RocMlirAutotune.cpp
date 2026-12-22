@@ -775,13 +775,7 @@ struct RocMlirAutotuner::Impl {
   bool checkProblemCacheFile(std::string &error);
   bool problemCacheActive() const;
   std::optional<std::string>
-  searchLut(const ProblemCacheLut &lut, StringRef problem,
-            const std::vector<std::string> &rejected);
-  std::optional<std::string>
-  lookupShippedLut(StringRef problem, const std::vector<std::string> &rejected);
-  std::optional<std::string>
-  lookupExternalCache(StringRef problem,
-                      const std::vector<std::string> &rejected);
+  lookupTables(StringRef problem, const std::vector<std::string> &rejected);
   bool updateProblemCacheFile() const;
   // A kernel whose search or compile fails is reported and left without a
   // binary in `byKernel`. The other kernels still compile: the embed decides
@@ -1147,22 +1141,42 @@ bool RocMlirAutotuner::Impl::problemCacheActive() const {
          kRocmlirProblemCacheBlobCount != 0;
 }
 
+// The tables a lookup reads, in order: the shipped FlatBuffer LUTs, then the
+// external JSON file. Tables for another device are left out.
 std::optional<std::string>
-RocMlirAutotuner::Impl::searchLut(const ProblemCacheLut &lut, StringRef problem,
-                                  const std::vector<std::string> &rejected) {
-  if ((!lut.gpuArch.empty() && lut.gpuArch != deviceGfx) || lut.entries.empty())
+RocMlirAutotuner::Impl::lookupTables(StringRef problem,
+                                     const std::vector<std::string> &rejected) {
+  // A tuning type asks for a fresh search: no table answers.
+  if (options.tuningTypeProvided)
     return std::nullopt;
+  std::vector<const ProblemCacheLut *> tables;
+  auto forDevice = [&](const ProblemCacheLut &lut) {
+    return (lut.gpuArch.empty() || lut.gpuArch == deviceGfx) &&
+           !lut.entries.empty();
+  };
+  if (kRocmlirProblemCacheBlobCount != 0)
+    for (const ProblemCacheLut &lut : shippedProblemCaches())
+      if (forDevice(lut))
+        tables.push_back(&lut);
+  if (!options.problemCachePath.empty()) {
+    const ProblemCacheLut &lut = loadedProblemCache();
+    if (forDevice(lut)) {
+      tables.push_back(&lut);
+    } else if (!lut.gpuArch.empty() && lut.gpuArch != deviceGfx &&
+               !fileCacheArchWarned) {
+      llvm::errs() << "warning: problem cache is for " << lut.gpuArch
+                   << ", device is " << deviceGfx << "; ignoring it\n";
+      fileCacheArchWarned = true;
+    }
+  }
   // A kernel with a fused output transpose keys as "<problem>
-  // -outputOrder=...". Rows written before that suffix existed hold the plain
-  // problem, whose tile was measured for the row-major store. A lookup that
-  // only consumes tables takes such a row when no row names the order. A
-  // tuning run (a tuning type was given) does not: the order is searched and
-  // its winner is written under its own key, so a channels-last store gets a
-  // tile tuned for it.
+  // -outputOrder=...". A row of that order, in any table, is its tile. Rows
+  // written before that suffix existed hold the plain problem, whose tile was
+  // measured for the row-major store; such a row is taken only when no table
+  // names the order.
   std::optional<NearestConvTuneHit> hit = findConvTuneForStoreOrder(
-      std::string_view(problem.data(), problem.size()), lut.entries, rejected,
-      lut.weightM, lut.weightN, lut.weightK, options.nearestConfig,
-      /*plainFallback=*/!options.tuningTypeProvided);
+      std::string_view(problem.data(), problem.size()), tables, rejected,
+      options.nearestConfig, /*plainFallback=*/true);
   if (!hit)
     return std::nullopt;
   if (log())
@@ -1171,35 +1185,6 @@ RocMlirAutotuner::Impl::searchLut(const ProblemCacheLut &lut, StringRef problem,
            << " d=" << llvm::format("%.3f", hit->distance) << " matched "
            << hit->matchedProblem << " -> " << hit->solution << "\n";
   return std::move(hit->solution);
-}
-
-// The shipped FlatBuffer LUTs. A tuning type does not read them.
-std::optional<std::string> RocMlirAutotuner::Impl::lookupShippedLut(
-    StringRef problem, const std::vector<std::string> &rejected) {
-  if (options.tuningTypeProvided || kRocmlirProblemCacheBlobCount == 0)
-    return std::nullopt;
-  for (const ProblemCacheLut &lut : shippedProblemCaches()) {
-    if (std::optional<std::string> solution = searchLut(lut, problem, rejected))
-      return solution;
-  }
-  return std::nullopt;
-}
-
-// The external JSON table; that file is checked before the search.
-std::optional<std::string> RocMlirAutotuner::Impl::lookupExternalCache(
-    StringRef problem, const std::vector<std::string> &rejected) {
-  if (options.problemCachePath.empty())
-    return std::nullopt;
-  const ProblemCacheLut &lut = loadedProblemCache();
-  if (!lut.gpuArch.empty() && lut.gpuArch != deviceGfx) {
-    if (!fileCacheArchWarned) {
-      llvm::errs() << "warning: problem cache is for " << lut.gpuArch
-                   << ", device is " << deviceGfx << "; ignoring it\n";
-      fileCacheArchWarned = true;
-    }
-    return std::nullopt;
-  }
-  return searchLut(lut, problem, rejected);
 }
 
 bool RocMlirAutotuner::Impl::autotuneKernel(ModuleOp module,
@@ -1229,9 +1214,11 @@ bool RocMlirAutotuner::Impl::autotuneKernel(ModuleOp module,
     return ok;
   }
 
-  // Lookup order: the shipped FlatBuffer LUT, this compile's winner cache, the
-  // external JSON file, then the selected tuning space. A tuning type skips the
-  // shipped LUT and the file, so the search runs and its winner replaces the
+  // Lookup order: this compile's winner cache, then the tables (the shipped
+  // FlatBuffer LUT, the external JSON file), then the selected tuning space.
+  // The winner cache holds what an earlier lookup or search of this compile
+  // gave for the same key, so asking it first changes no answer. A tuning
+  // type skips the tables, so the search runs and its winner replaces the
   // file's row for that problem.
   // A known winner is compiled in the second pool. A problem already queued
   // waits for that pool once the search has been benchmarked. A cached
@@ -1246,17 +1233,13 @@ bool RocMlirAutotuner::Impl::autotuneKernel(ModuleOp module,
       retryNearest = false;
       std::string chosen;
       const std::vector<std::string> &rejected = rejectedSolutions[cacheKey];
-      if (std::optional<std::string> fromShipped =
-              lookupShippedLut(problem, rejected)) {
-        chosen = std::move(*fromShipped);
-        winnerCache[cacheKey] = chosen;
-      } else if (auto cached = winnerCache.find(cacheKey);
-                 cached != winnerCache.end()) {
+      if (auto cached = winnerCache.find(cacheKey);
+          cached != winnerCache.end()) {
         chosen = cached->getValue();
-      } else if (std::optional<std::string> fromFile =
-                     cacheActive ? lookupExternalCache(problem, rejected)
+      } else if (std::optional<std::string> fromTable =
+                     cacheActive ? lookupTables(problem, rejected)
                                  : std::nullopt) {
-        chosen = std::move(*fromFile);
+        chosen = std::move(*fromTable);
         winnerCache[cacheKey] = chosen;
       }
       if (chosen.empty())
