@@ -281,3 +281,27 @@ looks up an Fp16 key, including INT8 input; choose exactly one complete-call
 prefill policy with `--prefill-kv fp16|int8`. Mixing those records at one schema
 key is rejected. Native past/window fields map to effective KV length; sink and
 smooth affect the measured entry but are not separate schema categories.
+
+## Additive versioned selections
+
+The schema default and legacy points remain version 9. A version-10 payload
+may additionally store exact measured `v2_points` with a normalized window
+(0 means global, positive values match exactly). This vector is read only by
+the versioned resolvers. Existing points, config indices, weights and nearest
+fallback remain unchanged. Old version-9 payloads stay readable. The explicit
+`DecodeStream` and `PrefillSliced` config kinds preserve the legacy WMMA flag.
+
+Use `update_lut.py rank-build --versioned --base <table.json> --rank-log
+<native.log> --out <private.json>` to import accepted native rank evidence.
+`rank-seed --versioned` and `rank-report --versioned` select the additive
+vector; without that flag they retain the legacy view. Duplicate logical
+keys must be reconciled from the native records before import, especially
+windowed decode where multiple histories have the same effective length.
+
+The production wrapper chooses the versioned route only for its supported
+FP16 feature class. An exact additive hit selects its explicit backend. If
+there is no additive hit, the existing legacy resolver/table still applies;
+a true absent/incompatible table falls back to online tuning. INT8, sinks,
+smooth softmax and bias retain their existing paths. Dense BHSD and Page
+accessors share attention arithmetic, while each caller retains its own
+layout/capacity/append work.

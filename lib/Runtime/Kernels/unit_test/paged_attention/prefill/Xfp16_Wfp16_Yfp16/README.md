@@ -105,8 +105,9 @@ make build RANK=1 HIP_SDK=<sdk> FLATC=<matching-flatc> FLATBUFFERS_INC=<include>
 python ../../../../hip/autotune/paged_attention/scripts/update_lut.py rank-catalog --candidates seed.csv --leaf-root <unit_test> --build-dir out_rank --out catalog.log
 python ../../../../hip/autotune/paged_attention/scripts/update_lut.py rank-candidates --candidates seed.csv --catalog catalog.log --out candidates.csv
 python ../../../../hip/autotune/paged_attention/scripts/update_lut.py rank-measure --candidates candidates.csv --leaf-root <unit_test> --build-dir out_rank --out rank.log
-# Empty JSON is the reproducible base for a new table; copy it privately and
-# set gpu_arch to the actual measured chip. Only representative points qualify.
+# A new chip starts from a private schema-2 base without points (the header
+# of lut/gfx1151.json with gpu_arch set to the measured chip); a refresh starts
+# from the shipped lut/<arch>.json. Only representative points qualify.
 python ../../../../hip/autotune/paged_attention/scripts/update_lut.py rank-build --base private-base.json --rank-log rank.log --out private.json
 python ../../../../hip/autotune/paged_attention/scripts/update_lut.py rank-report --from-lut private.json --rank-log rank.log --out report.csv --md report.md
 python ../../../../hip/autotune/paged_attention/scripts/update_lut.py compile --out private.json --fb-out private.fb --flatc <matching-flatc>
@@ -203,8 +204,8 @@ remain outside complete-call event intervals.
 launching GPU work. Every tier retains the explicit RoPE/window categorical
 matrix: full context (-1 and 0), window one, a window crossing physical pages,
 and a window larger than the context. FP16 covers RoPE off/on; the MRoPE leaf
-crosses both layouts and partial/full rotation. D256 positive-window prefill
-remains a rejection case; decode D256 positive windows are normal cases.
+crosses both layouts and partial/full rotation. D256 positive windows are
+covered numerically in both prefill and decode.
 The native descriptor's reserved SOFTCAP field is a legacy ABI check only;
 the HIP op and compiled runtime wrappers have no softcap parameter.
 
@@ -240,8 +241,8 @@ keys and legacy runtime aliases keep their original formats and config meaning.
 Every call gathers current metadata on the same stream. GPU validation selects
 phase from the actual maximum per-request Q before any append or output write.
 T=1 guarantees decode; T>B guarantees prefill. For 1<T<=B both legal attention
-families are submitted, and only the GPU-selected phase writes. D256 window
-prefill rejects before writes; legal D256 window decode remains supported.
+families are submitted, and only the GPU-selected phase writes. D256 positive
+windows are supported in both prefill and decode.
 
 A private coherent mapped snapshot has one completion event. The host reads it
 only after a successful event query, copies it, and only then permits a new GPU
@@ -292,6 +293,12 @@ path. This optional field preserves older schema-2 FB compatibility. Scale=0 and
 the equivalent explicit scale share a runtime key. Distinct native recipes that
 map to one runtime key may share one config; conflicting winners fail explicitly.
 Unrelated points, config indices and default lossless refresh remain unchanged.
+`--capacity-aliases <file>` (with `--runtime-aliases`) lists measured native
+recipes whose alias is the capacity key (`qupper`/`kvlimit`) instead of the
+exact one. The runtime queries that key first for every length of the table,
+so list a recipe only after the same winner was ranked at the first, middle and
+last lengths it must serve. Every point of one capacity family must hold that
+winner, otherwise rank-build fails; unlisted points keep their exact keys.
 Embedded FP16 RoPE and a native prefill recipe whose runtime phase is decode are
 reported as ineligible aliases; tune the actual supported runtime class instead.
 
@@ -301,6 +308,15 @@ deployment with a `RANK=0 MODE=lookup LUT_FB=<private.fb>` build and expect
 entry retains production online preparation and caches the selected geometry.
 Online mode deliberately bypasses the offline table. No default table is installed
 by the refresh command.
+
+The shipped `lut/gfx1151.json`/`.fb` holds measured native recipes for a fixed
+set of model-derived Page classes (B1, page size 256, H24/G4/D256 with full
+context and H16/G8/D256 with window 1024, three pool/table sizes), with
+runtime aliases: exact keys for the measured prefill chunks (including the
+first chunk of each KV-length class, where the runtime looks up), and one
+capacity key per decode table after the first, middle, last and class-boundary
+lengths selected the same winner. Other keys, D512/generic geometry and other
+chips keep online selection. Build with `LUT_ARCH=gfx1151` to embed it here.
 
 ### Upstream generic compatibility
 
@@ -342,3 +358,49 @@ figures do not qualify the final default mode after runtime changes.
 
 Requests with Q <= 1 are classified as decode by the runtime regardless of the
 native leaf name.
+
+## Cooperative validation and streaming coverage
+
+Every coverage tier includes B=256/257. Prefill additionally checks the
+1024/1025 written-page boundary using page size one. The fused append path
+uses a conservative host bound and retains separate validation/append when
+the cooperative validator would otherwise require serial fallback.
+
+When built against a source supporting shared streaming decode, the original
+Flash comparison catalog also includes explicit `route=stream;` decode tuples.
+The native pin retains that prefix and validates the full geometry. These
+complete calls still include original append/RoPE and use BHSD cache capacity
+strides. Page uses PSHD strides, so matching math and geometry alone does not
+isolate page-table addressing. Prefill streaming pins are rejected.
+
+For two complete entries in one native ranking use
+`HIPDNN_UT_COMPARE_RANK=paired` and
+`HIPDNN_UT_COMPARE_PAIRED_CONFIGS=<CSV>`. The exact header is `side,config`;
+provide exactly two rows with side `page` or `dense` and full native config
+strings. Dense streaming uses `route=stream;wmma=0;splits=...;bkv=0;hb=...;qw=0;mt=0;nd=0`.
+The current linked streaming kernel is used independently of `FLASH_SOURCE`;
+legacy dense arithmetic, append and rotary use the supplied original source.
+This mode retains native correctness, rotation, group totals and priority
+confirmation. Pins/public preparation conflict with ranking as usual.
+
+A dense paired row `route=online;wmma=0;splits=0;bkv=0;hb=0;qw=0;mt=0;nd=0`
+uses the additive production shared online selection. Set
+`HIPDNN_GQA_AUTOTUNE_MODE=online`; preparation and cache fill happen during
+untimed validation, and the actual selected route is logged by the adapter.
+The original source supplies the comparison's legacy paths.
+
+Fixed decode configurations accept legal positive split counts through 64,
+including counts outside the autotune ladder. Scalar decode uses bkv=0,
+mt=0 and hb=0 (or existing D256 grouped hb=1/2/3); streaming uses mt=1 and
+bkv=256/(D/8) with a supported head-group divisor. Candidate enumeration and
+old knob meanings remain unchanged. This permits an exact mapped GQA LUT
+configuration without silently replacing its split count.
+
+Shared-GQA experiments may put two to four complete entries in the paired
+CSV. Dense prefill `route=shared;wmma=0;...` uses the current versioned
+configured entry; `splits=1` selects key-range slicing and `splits=0` is
+unsliced. Dense decode retains `route=stream;...`. The legacy dense route
+still uses the exact `FLASH_SOURCE`. Partial storage is allocated before
+timing. Each entry includes the same rotary and KV-append work; attention-only
+rank measurements are a separate boundary. Unsupported legacy D256 windowed
+prefill has no old fused baseline, and must be reported as N/A.

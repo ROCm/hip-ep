@@ -82,7 +82,9 @@ enum GqaKvDtype : ubyte {
 enum GqaConfigKind : ubyte {
   None = 0,
   Decode = 1,     // use_wmma + bkv (+ the point's per-shape split count)
-  Prefill = 2     // the v6x / v8x knob tuple
+  Prefill = 2,    // the v6x / v8x knob tuple
+  DecodeStream = 3, // explicit streaming route, hb; use_wmma/bkv remain zero
+  PrefillSliced = 4 // v8x with the shared bounded key-range slicing policy
 }
 
 // A launch config, de-duplicated into `configs` and referenced by a 1-byte index
@@ -146,6 +148,21 @@ struct GqaTunePoint {
   seq_kv: uint32;
 }
 
+// Exact measured extension; the original point layout and old vectors stay intact.
+struct GqaTunePointV2 {
+  phase: GqaPhase;
+  head_dim: GqaHeadDim;
+  kv_dtype: GqaKvDtype;
+  config: ubyte;
+  splits: ubyte;
+  num_heads: ubyte;
+  kv_num_heads: ubyte;
+  batch: ubyte;
+  seq_q: uint16;
+  seq_kv: uint32;
+  local_window: int32; // 0 global; positive window size
+}
+
 // Last resort for a (phase, head_dim), used when its group has no usable point.
 struct GqaTuneFallback {
   phase: GqaPhase;
@@ -181,6 +198,10 @@ table GqaAutotuneLut {
   configs: [GqaTuneConfig];
   points: [GqaTunePoint];
   fallbacks: [GqaTuneFallback];
+  // Additive exact measured selections consumed by the versioned resolver.
+  // Legacy points, indices, nearest matching and fallback records are retained.
+  // Decode uses splits as before; sliced prefill stores the explicit mode 1.
+  v2_points: [GqaTunePointV2];
 }
 
 root_type GqaAutotuneLut;

@@ -107,7 +107,8 @@ SCALE   ?=
 ND      ?=
 HB      ?=
 BKV     ?=
-CASE_ARGS = $(if $(MAX_SEQ),--max-seq $(MAX_SEQ)) $(if $(SCALE),--scale $(SCALE)) $(if $(ND),--nd $(ND) --hb $(HB) --bkv $(BKV))
+SLICE   ?=
+CASE_ARGS = $(if $(SLICE),--slice $(SLICE)) $(if $(MAX_SEQ),--max-seq $(MAX_SEQ)) $(if $(SCALE),--scale $(SCALE)) $(if $(ND),--nd $(ND) --hb $(HB) --bkv $(BKV))
 
 # ---- OS-specific: run command + clean ----
 

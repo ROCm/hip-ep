@@ -6,6 +6,7 @@
 #define HIPDNN_EP_GQA_AUTOTUNE_H
 
 #include <cstdint>
+#include "../../../include/gqa_decode_config.h"
 
 // HIP_KERNEL_API: dllexport when building custom_kernels_<arch>, empty for the
 // bitcode caller. The resolver and its table live in that DLL now (they used to
@@ -91,6 +92,13 @@ struct GqaDecodeResult {
   float distance;
 };
 
+// Additive result: the legacy bool and POD keep their original ABI/meaning.
+struct GqaDecodeResultV2 {
+  hip_gqa_decode_config_v2 config;
+  GqaTuneSource source;
+  float distance;
+};
+
 // Split count of the 320-wide decode (gqa_flash_decode_wide_kernel, H == 32 *
 // G at head_dim 320). The table has no rows for it, so the resolver returns
 // this, and the kernel starts its online tuning from it. A wide block holds all
@@ -149,6 +157,13 @@ struct GqaPrefillResult {
   float distance;
 };
 
+struct GqaPrefillResultV2 {
+  GqaPrefillConfig config;
+  int sliced; // 0 unsliced, 1 shared bounded key-range slicing
+  GqaTuneSource source;
+  float distance;
+};
+
 // Inline so both the DLL and the bitcode caller get it without a cross-boundary
 // call -- it is only a label for a debug log.
 inline const char *gqa_tune_source_name(GqaTuneSource source) {
@@ -196,6 +211,12 @@ HIP_KERNEL_API void
 hip_gqa_autotune_resolve_prefill(void *policy,
                                  const hipdnn_ep::GqaPrefillRequest *req,
                                  hipdnn_ep::GqaPrefillResult *out);
+HIP_KERNEL_API void hip_gqa_autotune_resolve_decode_v2(
+    void *policy, const hipdnn_ep::GqaDecodeRequest *req,
+    hipdnn_ep::GqaDecodeResultV2 *out);
+HIP_KERNEL_API void hip_gqa_autotune_resolve_prefill_v2(
+    void *policy, const hipdnn_ep::GqaPrefillRequest *req,
+    hipdnn_ep::GqaPrefillResultV2 *out);
 
 // The heuristic prefill config on its own, for the caller's recovery path after
 // the kernel rejected a resolved config: asking resolve again would hand back a
