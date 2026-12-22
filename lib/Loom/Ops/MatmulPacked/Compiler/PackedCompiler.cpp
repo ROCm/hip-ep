@@ -156,14 +156,20 @@ scheduleTable(const fs::path &path) {
   return parsed;
 }
 
+/// The packaged schedules of every processor: its table, its preference
+/// library per output storage and its rules (Schedules/schedules.cmake).
+fs::path packedScheduleDirectory(const fs::path &recipes) {
+  return recipes / "matmul" / "schedules" / "targets";
+}
+
 /// For a shape the processor's table does not list, writes a library that
 /// serves its schedules from the nearest listed shape (ScheduleForwarding.h)
 /// and returns its path; returns an empty path when none is needed.
 Expected<fs::path> writeScheduleForwarding(const fs::path &recipes,
                                            const fs::path &scratch,
                                            const ProjectionSpec &spec) {
-  auto table =
-      scheduleTable(recipes / "targets" / (spec.processor + ".lut.json"));
+  auto table = scheduleTable(packedScheduleDirectory(recipes) /
+                             (spec.processor + ".lut.json"));
   if (!table)
     return table.takeError();
   // Every entry must run this encoding, whichever one the shape selects.
@@ -230,12 +236,17 @@ Expected<fs::path> verifiedCompilerPackage() {
   return root;
 }
 
-Expected<CompiledProjection>
-compilePackedProjection(const fs::path &package, const ProjectionSpec &spec) {
-  if (spec.k <= 0 || spec.n <= 0 || !llvm::isUInt<31>(spec.k) ||
-      !llvm::isUInt<31>(spec.n))
+Error checkPackedDimensions(int64_t n, int64_t k) {
+  if (k <= 0 || n <= 0 || !llvm::isUInt<31>(k) || !llvm::isUInt<31>(n))
     return createStringError(
         "Loom packed K and N must fit a positive 32-bit index");
+  return Error::success();
+}
+
+Expected<CompiledProjection>
+compilePackedProjection(const fs::path &package, const ProjectionSpec &spec) {
+  if (auto err = checkPackedDimensions(spec.n, spec.k))
+    return std::move(err);
   if (spec.blockElements <= 0 || spec.blockBytes <= 0 ||
       spec.k % spec.blockElements != 0 ||
       spec.packedBytes !=
@@ -297,10 +308,11 @@ compilePackedProjection(const fs::path &package, const ProjectionSpec &spec) {
   if (!hasDecoder(spec.format))
     return createStringError("no Loom decoder for GGUF type %lld",
                              static_cast<long long>(spec.format));
+  const auto schedules = packedScheduleDirectory(recipes);
   const auto preferences =
-      recipes / "targets" / (spec.processor + "_" + spec.storage + ".loom");
+      schedules / (spec.processor + "_" + spec.storage + ".loom");
   args.push_back("--library=" + preferences.string());
-  const auto rules = recipes / "targets" / (spec.processor + "_rules.loom");
+  const auto rules = schedules / (spec.processor + "_rules.loom");
   args.push_back("--library=" + rules.string());
   auto forwarding = writeScheduleForwarding(recipes, scratch, spec);
   if (!forwarding)

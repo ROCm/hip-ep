@@ -4,15 +4,15 @@
  */
 
 // Schedules for shapes a processor's table does not list, for any operator.
-// A schedule table (Schedules/schedule_table.py) holds, per policy, groups
-// keyed by (N, K); the generated preference libraries give each group one
-// function per schedule family (Schedules/schedule_library.py). A shape
-// without a group uses the nearest group's functions: nearest in
-// (log N, log K), ties to the smaller (N, K), the rule
-// Schedules/schedule_interpolate.py selected and froze ("nearest"). The
+// An operator's schedule table holds, per policy, groups keyed by (N, K); the
+// preference libraries generated from it give each group one function per
+// schedule family. A shape without a group uses the nearest group's
+// functions: nearest in (log N, log K), ties to the smaller (N, K), the rule
+// packed matmul's schedule_interpolate.py selected and froze ("nearest"). The
 // functions read the actual N and K, so legality still holds for the shape.
-// The operator supplies the policy and its families (for packed matmul,
-// Ops/MatmulPacked/Compiler/PackedSchedules.h).
+// The operator supplies the policy and its families. Packed matmul's are in
+// Ops/MatmulPacked/Compiler/PackedSchedules.h; its table generator is in
+// Ops/MatmulPacked/Schedules/generator.
 
 #pragma once
 

@@ -247,6 +247,8 @@ static void printUsage(llvm::raw_ostream &os, const char *prog) {
      << "  --verbose            Print per-config compile/benchmark lines "
         "and the\n"
      << "                       selected perfConfig.\n"
+     << "  --no-demote-f64      Disable simplify-onnx's f64 -> f32 demotion\n"
+     << "                       (same as HIPDNN_EP_DEMOTE_F64=0).\n"
      << "  --dump-hip <file>    Write the hip MLIR after the ONNX->HIP head "
         "passes\n"
      << "                       and the rocMLIR fusion, then keep going.\n"
@@ -289,6 +291,8 @@ int main(int argc, char **argv) {
   // On unless HIP_ROCMLIR_SKIP_BENCHMARKING says otherwise: benchmarking is
   // the reason this tool exists, unlike the EP, which opts in.
   bool autotuneEnabled = true;
+  std::string demoteEnv = hip_get_env("HIPDNN_EP_DEMOTE_F64");
+  bool demoteF64 = demoteEnv.empty() || hip_value_is_on(demoteEnv);
   // The problem-cache switch (see RocMlirProblemCache.h): the environment's
   // value, which --enable-problem-cache-rw[=value] overrides. Not set is on,
   // with a generated file.
@@ -326,6 +330,8 @@ int main(int argc, char **argv) {
       dumpHighLevel = true;
     } else if (arg == "--verbose") {
       autotune.verbose = true;
+    } else if (arg == "--no-demote-f64") {
+      demoteF64 = false;
     } else if (arg == "--autotune") {
       autotuneFlagSeen = true;
       autotuneEnabled = true;
@@ -471,7 +477,9 @@ int main(int argc, char **argv) {
                << (isOnnxInput ? "onnx" : "hip") << "\n";
   mlir::PassManager pm(module->getContext());
   if (isOnnxInput) {
-    pm.addPass(mlir::hip::createSimplifyOnnxPass());
+    mlir::hip::SimplifyOnnxPassOptions simplifyOpts;
+    simplifyOpts.demoteF64 = demoteF64;
+    pm.addPass(mlir::hip::createSimplifyOnnxPass(simplifyOpts));
     pm.addPass(mlir::hip::createHipAddContextArgPass());
     pm.addPass(mlir::hip::createOnnxLoopOutlinePass());
     pm.addPass(mlir::hip::createOnnxScanOutlinePass());

@@ -917,6 +917,23 @@ HIP_KERNEL_API int hip_elementwise_binary_bcast(
     int op,
     int hip_dtype);
 
+/* N-D broadcast Add/Mul/Sub/Div. Shape arrays contain `rank` row-major
+ * dimensions; supported rank is bounded by
+ * HIP_ELEMENTWISE_MAX_BROADCAST_RANK. Op values come from
+ * hip/elementwise_abi.h. */
+HIP_KERNEL_API int hip_elementwise_binary_bcast_nd(
+    void* stream,
+    const void* lhs,
+    const void* rhs,
+    void* output,
+    const int64_t* lhs_shape,
+    const int64_t* rhs_shape,
+    const int64_t* out_shape,
+    int64_t rank,
+    int64_t out_num_elements,
+    int op,
+    int hip_dtype);
+
 /*
  * Element-wise Equal with optional scalar broadcast.
  *
@@ -5778,9 +5795,35 @@ HIP_KERNEL_API int hip_kquant_mmq_f32(void *stream, const float *activation,
                                       int64_t K, int64_t batch_count,
                                       int format_id);
 
+// GGML's SSM_SCAN with one decay per head (Mamba-2), one state snapshot:
+//   states [rows, H, D, S] fp32, sequence b continuing row ids[b]
+//   x [B, T, H, D], dt [B, T, H], a [H], b and c [B, T, G, S] fp32, x, B and
+//     C read at `strides` (elements: x's sequence and token strides, then
+//     B's, then C's - dense, or Mamba-2's xBC columns of one packed row), the
+//     heads (groups) and their values dense within a token
+//   output [B, T, H, D] of outputs, then the final states [B, H, D, S]
+//     (in `final_states` when it is not null - which may be `states` only
+//     when ids[b] == b for every b, as for a cache of one row read and
+//     written in place)
+// `skip` (one value a head, or null) adds skip[h] * x to each output
+// (Mamba-2's D); `dt_bias` (one value a head, or null) is added to dt before
+// its softplus. H a multiple of G, S at most 8 times the wave size. An id out
+// of range sets the device error flag.
+HIP_KERNEL_API int hip_ssm_scan_strided_f32(
+    void *stream, const float *states, const float *x, const float *dt,
+    const float *a, const float *b, const float *c, const int32_t *ids,
+    const float *skip, const float *dt_bias, float *output,
+    float *final_states, const int64_t *strides, int64_t state_rows,
+    int64_t sequence_count, int64_t token_count, int64_t head_count,
+    int64_t head_width, int64_t group_count, int64_t state_width,
+    void *device_error_flag);
+
 /* Attention of F32 `query` [B, T, H, D] over a token-major F16 cache
  * [B, capacity, G, D] under an additive F16 `mask` [1|B, T, capacity], into
- * F32 `output` [B, T, H, D], on llama.cpp's tile kernel. `written_rows`, when
+ * F32 `output` [B, T, H, Dv], on llama.cpp's tile kernel. The values are the
+ * first Dv (`value_dim`) columns of `value_cache` [B, capacity, G,
+ * `value_width`]: D itself, or a latent attention's narrower values read from
+ * its keys' cache. `written_rows`, when
  * not null, are the `written_row_count` cache rows just written: rows past
  * the largest are not read. `sinks`, when not null, are a logit per query
  * head [H] that joins each query's softmax and attends to nothing. `scratch`
@@ -5792,20 +5835,31 @@ HIP_KERNEL_API int hip_token_major_gqa(
     const void *value_cache, const void *mask, float *output,
     int64_t batch_count, int64_t query_tokens, int64_t query_heads,
     int64_t kv_heads, int64_t cache_capacity, const int64_t *written_rows,
-    int64_t written_row_count, int64_t head_dim, int64_t mask_batch_count,
-    float scale, const float *sinks, void *scratch, size_t scratch_size);
+    int64_t written_row_count, int64_t head_dim, int64_t value_dim,
+    int64_t value_width, int64_t mask_batch_count, float scale,
+    const float *sinks, void *scratch, size_t scratch_size);
 
 /* Head dimensions hip_token_major_gqa has a tile kernel for. */
 static inline int hip_token_major_gqa_head_dimension_valid(int64_t head_dim) {
   return head_dim == 40 || head_dim == 64 || head_dim == 72 || head_dim == 80 ||
          head_dim == 96 || head_dim == 112 || head_dim == 128 ||
-         head_dim == 256;
+         head_dim == 256 || head_dim == 512;
+}
+
+/* Key and value widths it has one for: alike, or 320 and 256 (32 query heads
+ * a key head). */
+static inline int hip_token_major_gqa_dimensions_valid(int64_t head_dim,
+                                                       int64_t value_dim) {
+  return value_dim == head_dim
+             ? hip_token_major_gqa_head_dimension_valid(head_dim)
+             : head_dim == 320 && value_dim == 256;
 }
 
 /* 0 when hip_token_major_gqa takes no call of this shape. */
 HIP_KERNEL_API size_t hip_token_major_gqa_scratch_size(
     int64_t batch_count, int64_t query_tokens, int64_t query_heads,
-    int64_t kv_heads, int64_t cache_capacity, int64_t head_dim);
+    int64_t kv_heads, int64_t cache_capacity, int64_t head_dim,
+    int64_t value_dim);
 
 /* fp16 causal paged attention. Metadata pointers may be host or device memory.
  * scratch is device memory of at least hip_paged_attention_scratch_bytes()
