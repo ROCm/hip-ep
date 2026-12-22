@@ -1,40 +1,34 @@
 ---
 title: Run models with the binary package
-description: Download the HIP EP v0.5.3 Windows test package, select AMDGPU in an existing model directory, and run its text or vision-language benchmark.
+description: Download the HIP EP v0.5.7 Windows binary package, select AMDGPU in an existing model directory, and run its text or vision-language benchmark.
 ---
 
-The Windows GPU test package is a portable HIP EP installation. It contains the
-EP and OGA/ONNX Runtime binaries, the user-mode ROCm runtime, and the MSVC/UCRT
-import libraries needed by the JIT linker. Extracting the archive is the only
-installation step; it does not register system components.
-
-This guide covers release **v0.5.3** on Strix Halo, Strix Point, Krackan Point,
-and GPT2. It assumes that Windows and the graphics driver are already installed.
-The v0.5.3 procedure uses `GPT2` as its fourth target label. Because that is not
-a retail adapter name, confirm the matching product with the release owner
-before using that target.
+The **v0.5.7** Windows binary package is a portable HIP EP distribution. It
+includes ONNX Runtime, ONNX Runtime GenAI, the user-mode ROCm runtime, and the
+MSVC and UCRT import libraries. Extract the archive on a system with a compatible
+AMD graphics driver installed.
 
 Before starting, obtain an OGA-ready ONNX model directory. It must contain
 `genai_config.json` and the model and tokenizer files referenced by that
 configuration. A base-model repository by itself is not enough. The
 [Model Matrix]({{ '/docs/models/' | relative_url }}) identifies validated model
-names and configurations, but it does not distribute the ready-to-run directories.
+names and configurations and links to available downloads.
 
 ## 1. Prerequisites
 
 | Item | Requirement |
 |---|---|
 | OS | Windows (amd64) |
-| Shell | Windows PowerShell. The commands below use PowerShell syntax; HIP EP itself does not require a particular shell |
-| GPU | Strix Halo, Strix Point, Krackan Point, or GPT2, with a current graphics driver. The archive supplies the user-mode HIP runtime DLLs; the installed driver supplies the kernel-mode GPU support |
+| Shell | Windows PowerShell |
+| GPU | A compatible AMD GPU with a current graphics driver |
 | Python | 3.14 (`cp314`) for the VLM benchmark only. The wheels in `wheels/` use this ABI; `model_benchmark.exe` does not use Python |
 | Model | An existing OGA-ready ONNX directory containing `genai_config.json` and the files it references |
 | Network | Required to download the package and model. The VLM dependency install also uses pip's configured package index unless those packages are already cached |
 
-## 2. Download and extract the test package
+## 2. Download and extract the binary package
 
 Download
-[`hipep_0.5.3_windows.zip`](https://github.com/ROCm/hip-ep/releases/download/v0.5.3/hipep_0.5.3_windows.zip).
+[`hipep_0.5.7_windows.zip`](https://github.com/ROCm/hip-ep/releases/download/v0.5.7/hipep_0.5.7_windows.zip).
 The archive contains the portable `bin/`, `lib/`, and `wheels/` directories.
 Models are distributed separately.
 
@@ -42,7 +36,7 @@ Models are distributed separately.
 
 ```powershell
 mkdir gpu-test-package
-tar -xf hipep_0.5.3_windows.zip -C gpu-test-package
+tar -xf hipep_0.5.7_windows.zip -C gpu-test-package
 ```
 
 Use an existing model directory and edit only its `genai_config.json` before
@@ -51,7 +45,7 @@ running. Text models use `model_benchmark.exe`. Vision-language models use
 
 ```text
 <working-directory>\
-  hipep_0.5.3_windows.zip
+  hipep_0.5.7_windows.zip
   gpu-test-package\
     bin\
     lib\
@@ -83,8 +77,12 @@ the benchmark command does not independently override the model's provider.
 
 ## 4. Run
 
-The commands below assume section 3 is complete. Replace `<model-directory>`
-with the directory already present in your working folder.
+Run the examples from the working directory after configuring AMDGPU. Set the
+model path to your local directory.
+
+```powershell
+$modelPath = '.\model-directory'
+```
 
 ### LLM benchmark
 
@@ -92,7 +90,7 @@ Run `model_benchmark.exe` by its full path so it remains next to the DLLs in
 `bin`.
 
 ```powershell
-.\gpu-test-package\bin\model_benchmark.exe -i <model-directory> -l 128 -g 128 -r 5 -w 1 -b 1 -v
+.\gpu-test-package\bin\model_benchmark.exe -i $modelPath -l 128 -g 128 -r 5 -w 1 -b 1 -v
 ```
 
 | Flag | Purpose |
@@ -118,24 +116,36 @@ Batch size: 1, prompt tokens: 128, tokens to generate: 128
 ### VLM Benchmark (multimodal models)
 
 `bin/vlm_benchmark.py` reports image-preprocessing time, time to first token,
-and token-generation rate. The commands below create a Python 3.14 environment
-and run the benchmark. Replace `<model-directory>` and `<image>` with local
-paths.
+and token-generation rate. The commands below install the bundled wheels and
+load ONNX Runtime and the AMDGPU DLLs from the extracted package. Set
+`$imagePath` to your local image.
 
 ```powershell
-py -3.14 --version
 py -3.14 -m venv .venv
-.venv\Scripts\activate
-pip install (Get-Item gpu-test-package\wheels\*.whl)   # bash: pip install gpu-test-package/wheels/*.whl
-pip install psutil pillow numpy
+$python = '.\.venv\Scripts\python.exe'
+$wheels = (Get-ChildItem .\gpu-test-package\wheels\*.whl).FullName
+& $python -m pip install $wheels psutil pillow numpy
 
-cd gpu-test-package\bin
-python vlm_benchmark.py `
-  --model_path ..\..\<model-directory> `
-  --image_path ..\..\<image> `
-  --max_tokens 128 --max_length 4096 `
-  --num_iterations 5 --warmup_iterations 1 `
-  --output_json ..\..\vlm-results.json --verbose
+$bin = (Resolve-Path .\gpu-test-package\bin).Path
+$imagePath = '.\image.jpg'
+
+@'
+import ctypes
+import os
+from pathlib import Path
+import runpy
+import sys
+
+bin_dir = Path(sys.argv[1])
+with os.add_dll_directory(str(bin_dir)):
+    os.environ["PATH"] = str(bin_dir) + os.pathsep + os.environ.get("PATH", "")
+    runtime = ctypes.WinDLL(str(bin_dir / "onnxruntime.dll"))
+    script = str(bin_dir / "vlm_benchmark.py")
+    sys.argv = [script, *sys.argv[2:]]
+    runpy.run_path(script, run_name="__main__")
+'@ | & $python - $bin --model_path $modelPath --image_path $imagePath `
+  --max_tokens 128 --max_length 4096 --num_iterations 5 --warmup_iterations 1 `
+  --output_json .\vlm-results.json --verbose
 ```
 
 | Flag | Purpose |
