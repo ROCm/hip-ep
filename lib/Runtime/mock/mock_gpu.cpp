@@ -48,6 +48,12 @@ extern "C" hipError_t hipSetDevice(int device) {
   return hipSuccess;
 }
 
+extern "C" hipError_t hipGetDevice(int *device) {
+  MOCK_PRINT("[MOCK] hipGetDevice\n");
+  *device = 0;
+  return hipSuccess;
+}
+
 extern "C" hipError_t hipGetDeviceProperties(hipDeviceProp_t *prop,
                                              int device) {
   MOCK_PRINT("[MOCK] hipGetDeviceProperties(device=%d)\n", device);
