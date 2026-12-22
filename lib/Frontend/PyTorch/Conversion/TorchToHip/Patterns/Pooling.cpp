@@ -151,6 +151,67 @@ Value elementScalar(OpBuilder &builder, Location loc, Type element,
       .getResult();
 }
 
+/// Adaptive average pooling over bins of equal size is an ordinary average
+/// pool whose kernel and stride are the bin; a 1x1 output is the global
+/// average, which has its own single kernel. Uneven bins overlap and are left
+/// unlowered.
+class AdaptiveAvgPoolLowering
+    : public OpConversionPattern<Torch::AtenAdaptiveAvgPool2dOp> {
+  using OpConversionPattern::OpConversionPattern;
+  LogicalResult
+  matchAndRewrite(Torch::AtenAdaptiveAvgPool2dOp op, OneToNOpAdaptor adaptor,
+                  ConversionPatternRewriter &rewriter) const override {
+    if (adaptor.getSelf().size() != 1)
+      return failure();
+    Value input = adaptor.getSelf().front();
+    auto type = dyn_cast<RankedTensorType>(input.getType());
+    auto result =
+        getTypeConverter()->convertType<RankedTensorType>(op->getResult(0));
+    SmallVector<int64_t> sizes;
+    if (!isStaticPoolingTensor(type, 2, true) ||
+        !isStaticPoolingTensor(result, 2, true) ||
+        type.isDynamicDim(0) != result.isDynamicDim(0) ||
+        (!type.getElementType().isF16() && !type.getElementType().isF32()) ||
+        result.getElementType() != type.getElementType() ||
+        !readWindow(op.getOutputSize(), sizes, 2, 1) ||
+        type.getShape().take_front(2) != result.getShape().take_front(2) ||
+        result.getDimSize(2) != sizes[0] || result.getDimSize(3) != sizes[1] ||
+        type.getDimSize(2) % sizes[0] || type.getDimSize(3) % sizes[1])
+      return rewriter.notifyMatchFailure(
+          op, "requires static FP16 or FP32 equal-sized pooling bins");
+    FailureOr<Value> ctxOrFailure = hip::getContextArg(op, rewriter);
+    if (failed(ctxOrFailure))
+      return failure();
+    Location loc = op.getLoc();
+    Value init = makeEmpty(rewriter, loc, result, input);
+    if (sizes[0] == 1 && sizes[1] == 1) {
+      rewriter.replaceOp(
+          op, hip::GlobalPoolOp::create(
+                  rewriter, loc, TypeRange{result}, *ctxOrFailure, input, init,
+                  rewriter.getI64IntegerAttr(0), rewriter.getI64IntegerAttr(2))
+                  .getResult(0));
+      return success();
+    }
+    SmallVector<int64_t> kernel{type.getDimSize(2) / sizes[0],
+                                type.getDimSize(3) / sizes[1]};
+    SmallVector<NamedAttribute> attrs{
+        rewriter.getNamedAttr("pool_mode", rewriter.getI64IntegerAttr(0)),
+        rewriter.getNamedAttr("kernel_shape", rewriter.getI64ArrayAttr(kernel)),
+        rewriter.getNamedAttr("strides", rewriter.getI64ArrayAttr(kernel)),
+        rewriter.getNamedAttr("pads", rewriter.getI64ArrayAttr({0, 0, 0, 0})),
+        rewriter.getNamedAttr("dilations", rewriter.getI64ArrayAttr({1, 1})),
+        rewriter.getNamedAttr("ceil_mode", rewriter.getI64IntegerAttr(0)),
+        rewriter.getNamedAttr("storage_order", rewriter.getI64IntegerAttr(0)),
+        rewriter.getNamedAttr("count_include_pad",
+                              rewriter.getI64IntegerAttr(0))};
+    rewriter.replaceOp(
+        op, hip::PoolOp::create(rewriter, loc, TypeRange{result},
+                                ValueRange{*ctxOrFailure, input, init}, attrs)
+                .getResult(0));
+    return success();
+  }
+};
+
 template <typename TorchOp, unsigned Dimensions, bool Max>
 class PoolLowering : public OpConversionPattern<TorchOp> {
   using Base = OpConversionPattern<TorchOp>;
@@ -320,7 +381,7 @@ class PoolLowering : public OpConversionPattern<TorchOp> {
 
 void hip::pytorch::populatePoolingPatterns(RewritePatternSet &patterns,
                                            const TypeConverter &converter) {
-  patterns.add<AdaptiveMaxPoolLowering,
+  patterns.add<AdaptiveMaxPoolLowering, AdaptiveAvgPoolLowering,
                PoolLowering<Torch::AtenMaxPool2dWithIndicesOp, 2, true>,
                PoolLowering<Torch::AtenMaxPool1dOp, 1, true>,
                PoolLowering<Torch::AtenMaxPool2dOp, 2, true>,
