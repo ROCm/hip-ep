@@ -645,7 +645,8 @@ std::unique_ptr<SplitCapture> captureSplit(const SplitNodes &split,
   std::reverse(nodes.begin(), nodes.end());
   std::reverse(exported.begin(), exported.end());
   std::unordered_map<const hip::ggml::Tensor *, int64_t> ids;
-  CapturedGraph graph = observeSplit(nodes, exported, "split", &ids);
+  CapturedGraph graph =
+      observeSplit(nodes, exported, tensors.weights, "split", &ids);
   if (!graph.untypedNodes.empty())
     fail("the split holds an operation the capture has no semantics for: ",
          graph.untypedNodes.front().operation);
