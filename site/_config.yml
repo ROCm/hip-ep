@@ -32,36 +32,12 @@ description: >-
   graphs through an MLIR pipeline and executes them with hipBLASLt and custom
   HIP kernels.
 
-# Version currently documented. Referenced by the download blocks and by the
-# benchmark pages' environment block, so it is defined once here.
-#
-# DO NOT BUMP THIS ALONE. Bumping it is the smallest part of moving a release.
-#
-# 1. Two pages build a release-asset filename out of it, and the naming scheme
-#    is not stable across releases. It already changed once:
-#
-#      v0.4.0  gpu-test-package-windows-v0.4.0.zip
-#              hip-python-package-windows-v0.4.0.zip
-#      v0.5.1  hipep_0.5.1_windows.zip
-#              hipep_0.5.1_windows_python.zip
-#              hipep_0.5.1_linux.zip
-#
-#    Note the tag keeps its `v` and the asset names drop it, which is why both
-#    pages write `{{ site.hip_ep_version | remove_first: "v" }}` for the
-#    filename and the bare value for the tag. Check the actual asset names on
-#    the release page before assuming the next one follows this scheme too.
-#
-# 2. The benchmark numbers in _data/benchmarks.yml are tied to this version.
-#    They move in the same change, or the site documents one release and
-#    measures another.
-#
-# 3. The package CONTENTS change between releases, and the Get Started pages
-#    describe them file by file. v0.5.1 restructured the Python package --
-#    four wheels instead of three, a different install order, a different set
-#    of environment variables -- far enough that patching the previous
-#    release's prose is not a repair. Download and inspect the release archives
-#    before updating either package page.
-hip_ep_version: "v0.5.3"
+# Check the published asset filenames and package contents before changing this
+# version. Benchmark provenance is tracked separately in _data/benchmarks.yml.
+hip_ep_version: "v0.5.7"
+release_assets:
+  windows: "hipep_0.5.7_windows.zip"
+  windows_python: "hipep_0.5.7_windows_python.zip"
 
 markdown: kramdown
 highlighter: rouge

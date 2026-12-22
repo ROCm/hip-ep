@@ -2,7 +2,6 @@
 layout: page
 permalink: /
 title: null
-download_version: "v0.5.7"
 description: >-
   HIP EP is an ONNX Runtime Execution Provider for AMD GPUs. It compiles ONNX
   graphs through an MLIR pipeline and runs them with hipBLASLt and custom HIP
@@ -79,7 +78,7 @@ small caps was the first thing between the header and the words that matter.
       <a class="btn btn--primary" href="{{ '/docs/get-started/' | relative_url }}">Get started</a>
       <a class="btn btn--ghost" href="{{ '/docs/models/' | relative_url }}">Models</a>
       <a class="btn btn--ghost" href="{{ '/docs/benchmarks/' | relative_url }}">Benchmarks</a>
-      <a class="btn btn--ghost" href="{{ site.repo_url }}/releases/tag/{{ page.download_version }}">Download {{ page.download_version }}</a>
+      <a class="btn btn--ghost" href="{{ site.repo_url }}/releases/tag/{{ site.hip_ep_version }}">Download {{ site.hip_ep_version }}</a>
     </div>
 
     {%- comment -%}

@@ -145,15 +145,14 @@ Placeholder mode supports builds where benchmark figures are not published.
 Keep both branches so those builds do not render zeroes as measurements.
 {% endcomment %}
 {% if site.data.benchmarks.snapshot.placeholder -%}
-The release snapshot exists, but those figures are not cleared for publication
-yet, so the family pages carry what a model *is* rather than how fast it ran.
-The [Benchmarks]({{ '/docs/benchmarks/' | relative_url }}) page explains the
-withholding in one place rather than repeating it on each card.
+Benchmark results are unavailable for this snapshot. See the
+[Benchmarks]({{ '/docs/benchmarks/' | relative_url }}) page for the measurement
+conditions.
 {%- else -%}
 Family pages show a representative prompt length for each model. The
 [Benchmarks]({{ '/docs/benchmarks/' | relative_url }}) page contains the full
 benchmark snapshot, including all three prompt lengths and the test conditions.
 
-The benchmark data represents a single release snapshot and is intended for
-comparison within the conditions documented on that page.
+Compare results under the documented conditions and check the HIP EP revision
+listed for each model.
 {%- endif %}

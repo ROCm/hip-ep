@@ -1,9 +1,9 @@
 ---
 title: Run models with the binary package
-description: Download the HIP EP v0.5.7 Windows binary package, select AMDGPU in an existing model directory, and run its text or vision-language benchmark.
+description: Download the HIP EP %VERSION% Windows binary package, select AMDGPU in an existing model directory, and run its text or vision-language benchmark.
 ---
 
-The **v0.5.7** Windows binary package is a portable HIP EP distribution. It
+The **{{ site.hip_ep_version }}** Windows binary package is a portable HIP EP distribution. It
 includes ONNX Runtime, ONNX Runtime GenAI, the user-mode ROCm runtime, and the
 MSVC and UCRT import libraries. Extract the archive on a system with a compatible
 AMD graphics driver installed.
@@ -28,7 +28,7 @@ names and configurations and links to available downloads.
 ## 2. Download and extract the binary package
 
 Download
-[`hipep_0.5.7_windows.zip`](https://github.com/ROCm/hip-ep/releases/download/v0.5.7/hipep_0.5.7_windows.zip).
+[`{{ site.release_assets.windows }}`]({{ site.repo_url }}/releases/download/{{ site.hip_ep_version }}/{{ site.release_assets.windows }}).
 The archive contains the portable `bin/`, `lib/`, and `wheels/` directories.
 Models are distributed separately.
 
@@ -36,7 +36,7 @@ Models are distributed separately.
 
 ```powershell
 mkdir gpu-test-package
-tar -xf hipep_0.5.7_windows.zip -C gpu-test-package
+tar -xf {{ site.release_assets.windows }} -C gpu-test-package
 ```
 
 Use an existing model directory and edit only its `genai_config.json` before
@@ -45,7 +45,7 @@ running. Text models use `model_benchmark.exe`. Vision-language models use
 
 ```text
 <working-directory>\
-  hipep_0.5.7_windows.zip
+  {{ site.release_assets.windows }}
   gpu-test-package\
     bin\
     lib\
