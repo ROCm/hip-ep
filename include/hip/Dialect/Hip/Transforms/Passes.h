@@ -42,6 +42,14 @@ std::unique_ptr<mlir::Pass> createExternalizeConstantsPass(
     morphizen::FileSystem *fs, int64_t minNumElements,
     bool skipConstantData = false, bool qmoeExpertOffload = true);
 
+/// hip-fold-qdq-to-quant-types that may also read Q/DQ parameters held in
+/// memory-address hip.constants. Only for an in-process compile that knows the
+/// addresses are live (the one that injects a FileSystem into
+/// hip-externalize-constants); textual invocations never resolve them.
+std::unique_ptr<mlir::Pass>
+createFoldQdqToGraphDialectPass(const FoldQdqToGraphDialectPassOptions &options,
+                                bool resolveMemorySources);
+
 /// convert-hip-to-llvm with the lowerings of the compiler backends this build
 /// includes (lib/Dialect/Hip/Transforms/Pipelines.cpp); the registered pass.
 std::unique_ptr<mlir::Pass> createConvertHipToLLVMWithBackendsPass();

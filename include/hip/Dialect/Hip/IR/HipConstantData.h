@@ -27,14 +27,19 @@ namespace hip {
 /// reaches the compiler as a file-backed byte range or a memory-address range
 /// rather than an inline attribute.
 ///
-/// Memory-address carriers are never resolved. That address is process-local
-/// and valid only while the producer that recorded it is live, which a pass
-/// cannot establish; textual pass invocation would dereference it blind.
+/// Memory-address carriers are not resolved unless `resolveMemorySources` is
+/// set. That address is process-local and valid only while the producer that
+/// recorded it is live, which a pass cannot establish on its own; textual pass
+/// invocation would dereference it blind. Only a caller that knows the
+/// addresses are live -- the in-process compile, which also hands
+/// hip-externalize-constants a FileSystem to copy them -- may set it, and
+/// never from a textual pass option.
 ///
 /// Fails (without diagnostics) when the payload does not match `type` or the
 /// source cannot be read.
-FailureOr<DenseElementsAttr> readConstantData(ConstantOp constant,
-                                              RankedTensorType type);
+FailureOr<DenseElementsAttr>
+readConstantData(ConstantOp constant, RankedTensorType type,
+                 bool resolveMemorySources = false);
 
 /// The factor of a scale by a scalar constant. An imported division by a
 /// constant arrives as a multiplication by the hip.reciprocal of the constant;

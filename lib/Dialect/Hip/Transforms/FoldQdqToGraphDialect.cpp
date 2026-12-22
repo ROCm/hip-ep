@@ -44,6 +44,7 @@ namespace mlir::hip {
 namespace {
 
 using ::hip::fusion_transform::HipQdqGranularity;
+using ::hip::fusion_transform::HipQdqTypeOptions;
 
 /// Quant types of the Q/DQ ops read so far in one pass run. The greedy driver
 /// revisits an op several times, and every visit would otherwise re-read the
@@ -52,19 +53,17 @@ using ::hip::fusion_transform::HipQdqGranularity;
 /// is never a recycled address of an erased one.
 class QdqTypeCache {
 public:
-  explicit QdqTypeCache(HipQdqGranularity granularity)
-      : granularity(granularity) {}
+  explicit QdqTypeCache(HipQdqTypeOptions options) : options(options) {}
 
   quant::QuantizedType get(Operation *qdq) {
     auto [it, inserted] = types.try_emplace(qdq);
     if (inserted)
-      it->second =
-          ::hip::fusion_transform::getHipQdqQuantType(qdq, granularity);
+      it->second = ::hip::fusion_transform::getHipQdqQuantType(qdq, options);
     return it->second;
   }
 
 private:
-  HipQdqGranularity granularity;
+  HipQdqTypeOptions options;
   DenseMap<Operation *, quant::QuantizedType> types;
 };
 
@@ -181,15 +180,36 @@ struct FoldQdqToGraphDialectPass
     : public impl::FoldQdqToGraphDialectPassBase<FoldQdqToGraphDialectPass> {
   using Base::Base;
 
+  FoldQdqToGraphDialectPass(const FoldQdqToGraphDialectPassOptions &options,
+                            bool resolveMemorySources)
+      : Base(options), resolveMemorySources(resolveMemorySources) {}
+
   void runOnOperation() override {
-    QdqTypeCache cache(foldPerAxisAndBlocked ? HipQdqGranularity::Any
-                                             : HipQdqGranularity::PerTensor);
+    HipQdqTypeOptions options;
+    options.granularity = foldPerAxisAndBlocked ? HipQdqGranularity::Any
+                                                : HipQdqGranularity::PerTensor;
+    options.resolveMemorySources = resolveMemorySources;
+    QdqTypeCache cache(options);
     RewritePatternSet patterns(&getContext());
     patterns.add<FoldQdqIntoQuantCapableOp>(&getContext(), cache);
     if (failed(applyPatternsGreedily(getOperation(), std::move(patterns))))
       signalPassFailure();
   }
+
+private:
+  // Not a pass option: only a programmatic caller can vouch that the
+  // memory addresses are live (see readConstantData). Copied with the pass
+  // when the pass manager clones it for parallel functions.
+  bool resolveMemorySources = false;
 };
 
 } // namespace
+
+std::unique_ptr<Pass>
+createFoldQdqToGraphDialectPass(const FoldQdqToGraphDialectPassOptions &options,
+                                bool resolveMemorySources) {
+  return std::make_unique<FoldQdqToGraphDialectPass>(options,
+                                                     resolveMemorySources);
+}
+
 } // namespace mlir::hip

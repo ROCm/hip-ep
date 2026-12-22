@@ -79,9 +79,12 @@ only kernels (none yet beyond per-tensor) care which one they get.
   from its ceil(n/2) packed bytes in a file. An inline multi-element zero point
   holds a byte per element and is not packed data, so it does not fold.
 - Scales and zero points are read from inline or file-backed `hip.constant`s
-  (`readConstantData`); the fold runs before `hip-externalize-constants`. A
-  runtime scale, or a memory-address constant, does not fold: memory addresses
-  are process-local and never resolved by the compiler (see "Known gaps").
+  (`readConstantData`); the fold runs before `hip-externalize-constants`. In
+  the production pipeline, which also hands externalization a `FileSystem`,
+  the fold reads memory-address constants too (the ORT bridge's path for
+  initializers over its 127-byte threshold and for all 4-bit ones). A direct
+  `hip-mlir-opt` run never resolves memory addresses, and a runtime scale never
+  folds.
 - A per-axis or sub-channel type carries all its scales and zero points, so
   it is as large as they are, is kept by the MLIRContext for the whole
   compilation, and is printed in full in IR dumps (attribute eliding does not
@@ -244,14 +247,5 @@ cases that hit it today:
   would replace working `hip.qmatmul` / `hip.qgemm` / `hip.qconv` paths with ops
   that fail here. Flip the option once kernels (table entries in
   `QuantKernels.cpp`) take these types.
-
-**Per-axis and blocked parameters behind memory addresses do not fold.** The
-ORT bridge passes every initializer larger than its external-data threshold
-(127 bytes by default), and every 4-bit one, as a memory-address
-`hip.constant`, which the compiler does not dereference. Through ORT, per-axis
-scales of more than 31 f32 channels, nearly all blocked scales and all packed
-zero points of more than one element are therefore not readable when the fold
-runs, and those Q/DQ stay unfolded even with `fold-per-axis-and-blocked=true`.
-File-backed and inline parameters (the hip-compile and LIT paths) fold.
 
 Revisit once the missing kernels exist or the fallback policy is decided.

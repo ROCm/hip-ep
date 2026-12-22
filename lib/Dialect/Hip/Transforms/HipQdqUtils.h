@@ -119,6 +119,14 @@ enum class HipQdqGranularity {
   Any,
 };
 
+/// What getHipQdqQuantType may return and read.
+struct HipQdqTypeOptions {
+  HipQdqGranularity granularity = HipQdqGranularity::PerTensor;
+  /// Also read parameters from memory-address hip.constants; only for a
+  /// caller that knows the addresses are live (readConstantData).
+  bool resolveMemorySources = false;
+};
+
 namespace detail {
 
 /// Logical storage of the quantized side of a Q/DQ.
@@ -128,16 +136,17 @@ struct HipQdqStorage {
   int64_t min, max;
 };
 
-/// The payload of the hip.constant behind `value` as `type`: inline, or read
-/// from its file. Memory-address constants are not resolved
+/// The payload of the hip.constant behind `value` as `type`: inline, read from
+/// its file, or, with `resolveMemorySources`, from its memory address
 /// (readConstantData).
 inline mlir::DenseElementsAttr readHipQdqConstant(mlir::Value value,
-                                                  mlir::RankedTensorType type) {
+                                                  mlir::RankedTensorType type,
+                                                  bool resolveMemorySources) {
   auto constant = value.getDefiningOp<mlir::hip::ConstantOp>();
   if (!constant || !type)
     return {};
   mlir::FailureOr<mlir::DenseElementsAttr> data =
-      mlir::hip::readConstantData(constant, type);
+      mlir::hip::readConstantData(constant, type, resolveMemorySources);
   return mlir::succeeded(data) ? *data : mlir::DenseElementsAttr();
 }
 
@@ -145,18 +154,19 @@ inline mlir::DenseElementsAttr readHipQdqConstant(mlir::Value value,
 /// row-major order; `packed` reads ONNX 4-bit packing (two per byte, low
 /// nibble first) and returns each nibble zero-extended. A packed operand of
 /// one element is one byte whichever way it was imported; a larger one must
-/// be backed by exactly ceil(n/2) bytes, so an inline (full-width) payload
-/// is not read as packed.
+/// be backed by exactly ceil(n/2) bytes (a file or memory source), so an
+/// inline (full-width) payload is not read as packed.
 inline std::optional<llvm::SmallVector<llvm::APInt>>
-readHipQdqZeroPointBits(mlir::Value zeroPoint, int64_t numElements,
-                        bool packed) {
+readHipQdqZeroPointBits(mlir::Value zeroPoint, int64_t numElements, bool packed,
+                        bool resolveMemorySources) {
   auto type = mlir::dyn_cast<mlir::RankedTensorType>(zeroPoint.getType());
   if (!type || !type.hasStaticShape() ||
       !mlir::isa<mlir::IntegerType>(type.getElementType()))
     return std::nullopt;
   llvm::SmallVector<llvm::APInt> bits;
   if (!packed || numElements == 1) {
-    mlir::DenseElementsAttr data = readHipQdqConstant(zeroPoint, type);
+    mlir::DenseElementsAttr data =
+        readHipQdqConstant(zeroPoint, type, resolveMemorySources);
     if (!data)
       return std::nullopt;
     if (data.isSplat()) {
@@ -173,9 +183,10 @@ readHipQdqZeroPointBits(mlir::Value zeroPoint, int64_t numElements,
                                                type.getElementType());
   auto constant = zeroPoint.getDefiningOp<mlir::hip::ConstantOp>();
   if (!constant ||
-      constant.getSourceKind() != mlir::hip::ConstantOp::SourceKind::File)
+      constant.getSourceKind() == mlir::hip::ConstantOp::SourceKind::Inline)
     return std::nullopt;
-  mlir::DenseElementsAttr bytes = readHipQdqConstant(zeroPoint, bytesType);
+  mlir::DenseElementsAttr bytes =
+      readHipQdqConstant(zeroPoint, bytesType, resolveMemorySources);
   if (!bytes)
     return std::nullopt;
   auto byteValues = llvm::to_vector(bytes.getValues<llvm::APInt>());
@@ -193,7 +204,7 @@ readHipQdqZeroPointBits(mlir::Value zeroPoint, int64_t numElements,
 /// of the storage range.
 inline std::optional<llvm::SmallVector<int64_t>>
 readHipQdqZeroPoints(mlir::Operation *op, int64_t count, bool packed,
-                     const HipQdqStorage &storage) {
+                     const HipQdqStorage &storage, bool resolveMemorySources) {
   llvm::SmallVector<int64_t> result;
   mlir::Value zeroPoint = getQdqZeroPoint(op);
   if (!zeroPoint) {
@@ -208,9 +219,11 @@ readHipQdqZeroPoints(mlir::Operation *op, int64_t count, bool packed,
   // looks through a splat of another shape.
   std::optional<llvm::SmallVector<llvm::APInt>> bits;
   if (numElements == count) {
-    bits = readHipQdqZeroPointBits(zeroPoint, numElements, packed);
+    bits = readHipQdqZeroPointBits(zeroPoint, numElements, packed,
+                                   resolveMemorySources);
   } else if (count == 1 && !packed) {
-    mlir::DenseElementsAttr data = readHipQdqConstant(zeroPoint, type);
+    mlir::DenseElementsAttr data =
+        readHipQdqConstant(zeroPoint, type, resolveMemorySources);
     if (data && data.isSplat())
       bits = llvm::SmallVector<llvm::APInt>{data.getSplatValue<llvm::APInt>()};
   }
@@ -235,15 +248,16 @@ readHipQdqZeroPoints(mlir::Operation *op, int64_t count, bool packed,
 
 } // namespace detail
 
-/// quant type of a Q/DQ with constant scale and zero point (inline or
-/// file-backed), in its ONNX granularity: per-tensor (one scale and zero
-/// point), per-axis (1-D scale along `axis`) or blocked (`block_size` > 0,
-/// scale of the input's rank, last block possibly partial). packed_int4
-/// storage becomes 4-bit storage. Null if not representable or not within
-/// `granularity`.
+/// quant type of a Q/DQ with constant scale and zero point (inline,
+/// file-backed, or memory-backed with `resolveMemorySources`), in its ONNX
+/// granularity: per-tensor (one scale and zero point), per-axis (1-D scale
+/// along `axis`) or blocked (`block_size` > 0, scale of the input's rank, last
+/// block possibly partial). packed_int4 storage becomes 4-bit storage. Null if
+/// not representable or not within `options.granularity`.
 inline mlir::quant::QuantizedType
-getHipQdqQuantType(mlir::Operation *op, HipQdqGranularity granularity) {
+getHipQdqQuantType(mlir::Operation *op, const HipQdqTypeOptions &options) {
   using namespace mlir;
+  bool resolveMemorySources = options.resolveMemorySources;
   Value scale, floatSide;
   int64_t axis = 0, blockSize = 0;
   if (auto q = dyn_cast_or_null<mlir::hip::QuantizeLinearOp>(op)) {
@@ -259,7 +273,7 @@ getHipQdqQuantType(mlir::Operation *op, HipQdqGranularity granularity) {
   } else {
     return {};
   }
-  bool any = granularity == HipQdqGranularity::Any;
+  bool any = options.granularity == HipQdqGranularity::Any;
   // packed_int4: two 4-bit values per byte of an 8-bit tensor. Only a DQ of a
   // packed constant folds: a packed Q result would be a packed transient,
   // which nothing downstream allocates or reads as such.
@@ -284,7 +298,8 @@ getHipQdqQuantType(mlir::Operation *op, HipQdqGranularity granularity) {
     if (!payload || !payload.isSplat())
       return {};
   }
-  DenseElementsAttr scales = detail::readHipQdqConstant(scale, scaleType);
+  DenseElementsAttr scales =
+      detail::readHipQdqConstant(scale, scaleType, resolveMemorySources);
   if (!scales)
     return {};
   // The quant types require each scale within the expressed type's range,
@@ -320,7 +335,8 @@ getHipQdqQuantType(mlir::Operation *op, HipQdqGranularity granularity) {
   // One scale (any shape) with one zero point is per-tensor whatever axis and
   // block_size say.
   if (scaleValues.size() == 1)
-    if (auto zeroPoints = detail::readHipQdqZeroPoints(op, 1, packed, storage))
+    if (auto zeroPoints = detail::readHipQdqZeroPoints(op, 1, packed, storage,
+                                                       resolveMemorySources))
       return quant::UniformQuantizedType::get(
           flags, storageType, expressed, scaleValues[0], zeroPoints->front(),
           storage.min, storage.max);
@@ -332,8 +348,8 @@ getHipQdqQuantType(mlir::Operation *op, HipQdqGranularity granularity) {
     axis += rank;
   if (axis < 0 || axis >= rank)
     return {};
-  std::optional<SmallVector<int64_t>> zeroPoints =
-      detail::readHipQdqZeroPoints(op, numScales, packed, storage);
+  std::optional<SmallVector<int64_t>> zeroPoints = detail::readHipQdqZeroPoints(
+      op, numScales, packed, storage, resolveMemorySources);
   if (!zeroPoints)
     return {};
   if (scales.isSplat())

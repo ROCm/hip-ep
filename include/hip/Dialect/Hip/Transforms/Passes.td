@@ -638,9 +638,11 @@ def FoldQdqToGraphDialectPass
     are left alone. Kernel availability is not checked here;
     hip-legalize-quant-types does that.
 
-    Every ONNX granularity with constant scales and zero points (inline or
-    file-backed) folds: a per-tensor Q/DQ into `!quant.uniform`, a per-axis
-    one into its per-axis form (`UniformQuantizedPerAxisType`), a blocked one
+    Every ONNX granularity with constant scales and zero points folds. The
+    parameters are read from inline and file-backed constants, and from
+    memory-address ones only when the pass is created with
+    `resolveMemorySources` (the production pipeline). A per-tensor Q/DQ folds
+    into `!quant.uniform`, a per-axis one into its per-axis form (`UniformQuantizedPerAxisType`), a blocked one
     (`block_size` > 0, last block possibly partial) into the sub-channel form
     (`UniformQuantizedSubChannelType`), and a `packed_int4` DQ into 4-bit
     storage types, its packed zero points decoded. With

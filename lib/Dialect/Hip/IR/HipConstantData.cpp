@@ -20,7 +20,8 @@ using namespace mlir;
 using namespace mlir::hip;
 
 FailureOr<DenseElementsAttr>
-mlir::hip::readConstantData(ConstantOp constant, RankedTensorType type) {
+mlir::hip::readConstantData(ConstantOp constant, RankedTensorType type,
+                            bool resolveMemorySources) {
   switch (constant.getSourceKind()) {
   case ConstantOp::SourceKind::Inline: {
     // The verifier ties an inline value to the carrier's result type, but a
@@ -31,7 +32,6 @@ mlir::hip::readConstantData(ConstantOp constant, RankedTensorType type) {
     return value;
   }
   case ConstantOp::SourceKind::Memory:
-    return failure();
   case ConstantOp::SourceKind::File:
     break;
   }
@@ -40,6 +40,19 @@ mlir::hip::readConstantData(ConstantOp constant, RankedTensorType type) {
   const int64_t elementBytes = (type.getElementTypeBitWidth() + 7) / 8;
   if (!type.hasStaticShape() || size != type.getNumElements() * elementBytes)
     return failure();
+
+  if (constant.getSourceKind() == ConstantOp::SourceKind::Memory) {
+    if (!resolveMemorySources)
+      return failure();
+    // The verifier rejects a null address; the caller vouches for the rest.
+    const auto *start = reinterpret_cast<const char *>(
+        static_cast<uintptr_t>(constant.getMemoryAddressAttr().getInt()));
+    ArrayRef<char> raw(start, static_cast<size_t>(size));
+    if (!DenseElementsAttr::isValidRawBuffer(type, raw))
+      return failure();
+    // getFromRawBuffer copies, so the result outlives the producer's buffer.
+    return DenseElementsAttr::getFromRawBuffer(type, raw);
+  }
 
   StringRef path = constant.getLocationAttr().getValue();
   const int64_t offset = constant.getOffsetAttr().getInt();

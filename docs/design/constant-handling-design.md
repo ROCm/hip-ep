@@ -224,6 +224,14 @@ inline threshold (raise `XLNX_ABI_2_0_CLONE_EXTERNAL_DATA_THRESHOLD` to bring
 all initializers inline). A fold emits its result as a new inline carrier, so
 only the rewritten weights are copied.
 
+`readConstantData` resolves memory-address carriers only when its caller passes
+`resolveMemorySources`, i.e. when it knows the storage is live on the same
+grounds as `hip-externalize-constants`. The only such caller is
+`hip-fold-qdq-to-quant-types` in the production pipeline, created
+programmatically with `fs != nullptr`; it copies the Q/DQ scales and zero
+points it reads into quant types. That flag has no textual pass option, so a
+direct `hip-mlir-opt` run still declines memory-address carriers.
+
 For externalized constants, the pass writes raw bytes to the configured
 constants file via `fs`, and emits the existing module attributes:
 
