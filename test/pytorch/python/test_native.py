@@ -77,11 +77,38 @@ def test_executable_maps_native_failures(kwargs, error, message):
     assert library.released == ([] if "compile_status" in kwargs else [library.HANDLE])
 
 
+def test_keep_whole_ops_come_from_the_library_capabilities():
+    class Library:
+        def __init__(self, document):
+            self.hipep_pytorch_capabilities_json = lambda: document
+
+    ops = _native.keep_whole_ops(
+        Library(b'{"schema": 3, "keep_whole": ["aten.a", "aten.b"]}')
+    )
+    assert ops == ("aten.a", "aten.b")
+    for document in (b'{"schema": 3}', b"not json", b"[]"):
+        with pytest.raises(HipepError, match="keep_whole"):
+            _native.keep_whole_ops(Library(document))
+
+
+def test_built_library_keeps_attention_and_norms_whole():
+    try:
+        library = _native.configured_library()
+    except HipepError as error:
+        pytest.skip(str(error))
+    assert {
+        "aten.scaled_dot_product_attention",
+        "aten.native_layer_norm",
+        "aten.native_group_norm",
+    } <= set(_native.keep_whole_ops(library))
+
+
 def test_override_library_must_exist(monkeypatch, tmp_path):
     missing = tmp_path / "missing" / "hipep_pytorch.dll"
     monkeypatch.setenv(_native.LIBRARY_ENV, str(missing))
-    with pytest.raises(HipepUnsupportedError, match=_native.LIBRARY_ENV):
+    with pytest.raises(HipepError, match=_native.LIBRARY_ENV) as raised:
         _native.library_path()
+    assert not isinstance(raised.value, HipepUnsupportedError)
 
     missing.parent.mkdir()
     missing.write_bytes(b"")
@@ -92,8 +119,9 @@ def test_bundled_library_is_used_without_override(monkeypatch, tmp_path):
     bundled = tmp_path / "_libs" / "hipep_pytorch.dll"
     monkeypatch.delenv(_native.LIBRARY_ENV, raising=False)
     monkeypatch.setattr(_native, "_BUNDLED_LIBRARY", bundled)
-    with pytest.raises(HipepUnsupportedError, match="installed package"):
+    with pytest.raises(HipepError, match="installed package") as raised:
         _native.library_path()
+    assert not isinstance(raised.value, HipepUnsupportedError)
 
 
 @pytest.mark.parametrize(

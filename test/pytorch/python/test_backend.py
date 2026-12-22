@@ -10,13 +10,22 @@ from importlib.metadata import PackageNotFoundError, distribution, entry_points
 import pytest
 import torch
 
-from pytorch_hip import HipepUnsupportedError
+from pytorch_hip import HipepError, HipepUnsupportedError
+from pytorch_hip import _backend, _native
 from pytorch_hip._backend import (
     compile_region,
     import_mlir,
     input_signature,
     reject_aliased_outputs,
     symbolic_dimensions,
+)
+
+
+# What hipep_pytorch_capabilities_json() lists as keep_whole.
+KEEP_WHOLE = (
+    "aten.scaled_dot_product_attention",
+    "aten.native_layer_norm",
+    "aten.native_group_norm",
 )
 
 
@@ -62,6 +71,54 @@ def test_strict_mode_rejects_cpu_graph():
         compiled(torch.ones(8), torch.ones(8))
 
 
+def test_missing_library_raises_instead_of_falling_back(monkeypatch, tmp_path):
+    # Reach the library lookup on a host without ROCm: the graph is accepted as
+    # a ROCm graph up to that point.
+    device = torch.device("cuda", 0)
+    monkeypatch.setattr(torch.version, "hip", "7.0")
+    monkeypatch.setattr(
+        _backend, "input_signature", lambda *_: ((device, torch.float32, (2,)),)
+    )
+    monkeypatch.setenv(_native.LIBRARY_ENV, str(tmp_path / "missing.dll"))
+    with torch.inference_mode():
+        with pytest.raises(HipepError, match="library is missing") as raised:
+            compile_region(
+                torch.fx.symbolic_trace(torch.nn.Identity()), (torch.ones(2),)
+            )
+    assert not isinstance(raised.value, HipepUnsupportedError)
+
+
+def test_import_rejects_as_strided_over_an_input():
+    class OverInput(torch.nn.Module):
+        def forward(self, x):
+            return torch.as_strided(x, (2, 2), (1, 2)) * 2
+
+    class OverView(torch.nn.Module):
+        def forward(self, x):
+            return torch.as_strided(x.t(), (2, 2), (1, 2)) * 2
+
+    class OverIntermediate(torch.nn.Module):
+        def forward(self, x):
+            return torch.as_strided(x * 2, (2, 2), (1, 2))
+
+    for module in (OverInput, OverView):
+        with pytest.raises(HipepUnsupportedError, match="as_strided"):
+            import_mlir(module(), (torch.randn(4, 4),), keep_whole=KEEP_WHOLE)
+    # A value the graph computes has a known layout.
+    import_mlir(OverIntermediate(), (torch.randn(4, 4),), keep_whole=KEEP_WHOLE)
+
+
+def test_import_reports_a_dtype_torch_mlir_cannot_import():
+    pytest.importorskip("torch_mlir")
+
+    class Unsigned(torch.nn.Module):
+        def forward(self, x):
+            return (x.to(torch.uint16) + 1).to(torch.float32)
+
+    with pytest.raises(HipepUnsupportedError, match="could not import"):
+        import_mlir(Unsigned(), (torch.randn(4),), keep_whole=KEEP_WHOLE)
+
+
 @pytest.mark.parametrize(
     "kwargs, message",
     [
@@ -90,7 +147,7 @@ def test_import_rejects_state_mutation():
 
     # Export records the in-place update only once it is decomposed.
     with pytest.raises(HipepUnsupportedError, match="without mutations"):
-        import_mlir(Counter(), (torch.ones(3),))
+        import_mlir(Counter(), (torch.ones(3),), keep_whole=KEEP_WHOLE)
 
 
 @pytest.mark.skipif(
@@ -104,7 +161,7 @@ def test_import_rejects_input_mutation():
 
     # Functionalization turns the in-place update into an extra graph result.
     with pytest.raises(HipepUnsupportedError, match="without mutations"):
-        import_mlir(Mutate(), (torch.ones(3),))
+        import_mlir(Mutate(), (torch.ones(3),), keep_whole=KEEP_WHOLE)
 
 
 @pytest.mark.skipif(
@@ -120,7 +177,7 @@ def test_import_rejects_input_mutation():
 def test_import_keeps_norms_whole(module, example, op):
     # A decomposed norm needs FP64 sums that hip-ep cannot run, so the importer
     # leaves the op for hip-ep to lower.
-    assembly, _ = import_mlir(module.eval(), (example,))
+    assembly, _ = import_mlir(module.eval(), (example,), keep_whole=KEEP_WHOLE)
     text = assembly.decode()
     assert op in text
     assert "var_mean" not in text and "f64" not in text
@@ -141,7 +198,9 @@ def test_import_accepts_a_list_of_weights():
             return x + torch.cat((self.q, self.k))
 
     # torch-mlir asserts on a list that holds only imported weights.
-    assembly, _ = import_mlir(FusedBias().eval(), (torch.ones(6),))
+    assembly, _ = import_mlir(
+        FusedBias().eval(), (torch.ones(6),), keep_whole=KEEP_WHOLE
+    )
     assert "torch.aten.cat" in assembly.decode()
 
 
@@ -158,7 +217,9 @@ def test_import_accepts_a_non_persistent_buffer():
             return x + self.table
 
     # torch-mlir looks buffers up in the state dict, which omits this one.
-    assembly, _ = import_mlir(Positions().eval(), (torch.ones(4),))
+    assembly, _ = import_mlir(
+        Positions().eval(), (torch.ones(4),), keep_whole=KEEP_WHOLE
+    )
     assert "torch.aten.add.Tensor" in assembly.decode()
 
 

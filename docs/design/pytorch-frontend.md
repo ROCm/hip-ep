@@ -145,10 +145,12 @@ from the registered patterns, so it cannot drift from the code:
 | `operators` | `torch.operator` names the decompositions accept. |
 | `structural` | Constants, lists and `vtensor.literal`. |
 | `dynamic` | `true` when the shaped run calls accept symbolic sizes. Additive: `schema` is unchanged. |
-| `keep_whole` | Ops the importer must not decompose. It holds `aten.scaled_dot_product_attention`, which lowers as one HIP attention op. |
+| `keep_whole` | Ops the importer must not decompose: `aten.scaled_dot_product_attention`, which lowers as one HIP attention op, and `aten.native_layer_norm` and `aten.native_group_norm`, whose decompositions need FP64 sums and divisions that hip-ep has no kernel for. |
 
 A listed op may support only a subset of its dtypes, shapes or attributes.
-The Python backend passes `keep_whole` to torch-mlir as `backend_legal_ops`.
+The Python backend reads `keep_whole` from this document and passes it to
+torch-mlir as `backend_legal_ops` and to the decomposition table, so the list is
+owned by the native library and not repeated in Python.
 Print the document from a build with:
 
 ```sh
@@ -251,7 +253,10 @@ committed. Every call restores the caller's current device.
   an in-place state update as a mutation output, which is refused. Outputs
   that alias an input or one another (a returned view, a repeated value) are
   refused too, because every native output is fresh storage and would stop
-  sharing memory with its source. The `keep_whole` ops are passed as
+  sharing memory with its source. `as_strided` over an input is refused too:
+  it addresses the input's storage, but the graph runs on a contiguous copy of
+  its inputs, and the decompositions would turn it into a gather that hides
+  the difference, so the check runs before them. The `keep_whole` ops are passed as
   `backend_legal_ops`.
 - **Execution.** Outputs are allocated on the device from the compiled
   descriptors (for a dynamic graph, from `output_shapes`), inputs are made
@@ -288,10 +293,26 @@ signature, a wrapper module closes over the non-tensor arguments and calls
 (each shape symbol with its range from `program.range_constraints`), so one
 compile serves every size in the exported range. The signature (argument tree,
 non-tensor values, tensor devices, dtypes and static shapes) keys a cache of
-executables. A call outside the exported range, or a graph that does not
-compile with symbolic sizes, falls back to a compile at the concrete shapes. Tracing runs on the device that holds the program's state:
+executables. A non-tensor value is keyed by its type and exact value, because
+`1`, `1.0` and `True` (and `0.0` and `-0.0`) compare equal but trace to
+different graphs; a float is keyed by its hex form so that a NaN matches
+itself. A call outside the exported range, or a graph that does not compile
+with symbolic sizes, falls back to a compile at the concrete shapes. Tracing
+runs on the device that holds the program's state:
 torch-mlir imports the weights as constants, and hip-ep uploads them when it
-loads the graph. There is no PyTorch fallback.
+loads the graph. There is no PyTorch fallback. A call under autocast is
+refused: the exported graph fixes its dtypes, and retracing it under autocast
+would change them with state the cache key does not hold.
+Every compilation freezes the weights, so a call checks the version counters
+of the program's state against those taken at construction and refuses an
+in-place update, rather than let signatures compiled before and after it
+differ in their weights. Writes through `.data` bypass the counter.
+A compilation runs under a lock of its own signature, so threads that call with
+the same new signature share one compilation instead of each building an
+executable.
+The cache is unbounded by default; `max_cache_size` makes it a least-recently-used
+cache. An evicted executable is released by its finalizer when the last call
+that holds it returns.
 
 `hip-torch-runner` (`pytorch_hip.runner`) loads a `.pt2` program or exports
 a Python model file and compiles it with `compile_exported`. It runs the model
@@ -309,7 +330,7 @@ installation, the wheel's packaging contract and the Python tests.
 | Conversion lit tests | `test/lit/Frontend/PyTorch/` | `HIPDNN_EP_BUILD_PYTORCH` (the `hip_pytorch` lit feature); no GPU, so they also run in mock builds | Each lowering's HIP IR with FileCheck, and the diagnostics for refused cases. |
 | C ABI test (`PyTorchCAbiTest`, `PyTorchCAbiDynamicStrict`) | `test/lit/Frontend/PyTorch/test_c_abi.cpp` | GPU | Descriptors, results against references, ordering on a caller stream and the default stream, a kernel launch on the default stream, aliased and multiple outputs, invalid arguments, that a rejected device does not lock the process, and one dynamic executable run at several sizes with its symbol ranges, output shapes and constraint violations. |
 | Python unit tests (`PyTorchPythonUnit`) | `test/pytorch/python/` | PyTorch and pytest in the build's Python | Backend options and fallback, the ctypes binding, library lookup and the HIP-version check. |
-| torch.export tests (part of `PyTorchPythonUnit`) | `test/pytorch/python/test_export.py` | As above. GPU cases also need ROCm PyTorch, torch-mlir and the native library, and skip otherwise | Signature caching and argument handling with a fake native layer, plus runner loading and comparison. On a GPU: `compile_exported` at two batch sizes of a dynamic program, and `hip-torch-runner --verify` on a `.pt2`. |
+| torch.export tests (part of `PyTorchPythonUnit`) | `test/pytorch/python/test_export.py` | As above. GPU cases also need ROCm PyTorch, torch-mlir and the native library, and skip otherwise | Signature caching (scalar keys, autocast and state-update refusal, concurrent compiles, the bounded cache) and argument handling with a fake native layer, plus runner loading and comparison. On a GPU: `compile_exported` at two batch sizes of a dynamic program, and `hip-torch-runner --verify` on a `.pt2`. |
 | Dynamic shape tests | `test/pytorch/python/test_dynamic.py` | ROCm PyTorch, torch-mlir, GPU and the native library | `compile_exported` and `torch.compile(dynamic=True)` compile once and match PyTorch at several batch sizes under strict mode. |
 | GPU dispatch test | `test/pytorch/python/test_conv2d.py` | Installed wheel, ROCm PyTorch, torch-mlir, GPU | `torch.compile(backend="hipep")` runs in hip-ep under strict mode. |
 

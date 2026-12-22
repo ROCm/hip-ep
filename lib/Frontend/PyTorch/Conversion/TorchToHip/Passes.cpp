@@ -267,9 +267,14 @@ std::string hip::pytorch::buildTorchCapabilityDocument() {
   for (llvm::StringRef name : hip::pytorch::getLoweredTorchOperators())
     operators.push_back(name);
   llvm::json::Array keepWhole;
-  // SDPA stays whole so the importer does not decompose it into ops this
-  // frontend would then need to lower one by one.
-  keepWhole.push_back("aten.scaled_dot_product_attention");
+  // These stay whole so the importer does not decompose them into ops this
+  // frontend would then need to lower one by one: attention, and the norms
+  // whose decomposition needs FP64 sums and divisions with no kernel here. The
+  // norms are the native forms, which the lowering patterns match.
+  for (llvm::StringRef name :
+       {"aten.scaled_dot_product_attention", "aten.native_layer_norm",
+        "aten.native_group_norm"})
+    keepWhole.push_back(name);
   // "dynamic" is additive: it says the shaped run calls accept graphs with
   // symbolic sizes, so the schema version is unchanged.
   llvm::json::Object document{{"schema", 3},

@@ -556,6 +556,13 @@ int main() {
   const char *capabilities = hipep_pytorch_capabilities_json();
   for (const char *name : {"aten.sort.stable", "aten.argsort.stable"})
     EXPECT(capabilities && std::strstr(capabilities, name) != nullptr);
+  // The Python importer keeps exactly these ops whole; see keep_whole_ops.
+  const char *keepWhole =
+      capabilities ? std::strstr(capabilities, "\"keep_whole\"") : nullptr;
+  EXPECT(keepWhole != nullptr);
+  for (const char *name : {"aten.scaled_dot_product_attention",
+                           "aten.native_layer_norm", "aten.native_group_norm"})
+    EXPECT(keepWhole && std::strstr(keepWhole, name) != nullptr);
   testDescriptors();
   testRunOnCallerStream();
   testKernelOnDefaultStream();
