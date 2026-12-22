@@ -74,6 +74,11 @@ outputs = compiled(*args, **kwargs)
   program's state as immutable. An in-place update of a weight after
   `compile_exported` (detected through its version counter) makes later calls
   raise `HipepUnsupportedError`; compile the program again.
+- Compilations are kept for the life of the compiled program. A program called
+  with many distinct shapes (variable-length sequences) should pass
+  `compile_exported(program, max_cache_size=N)`: the least recently used
+  signature is then dropped and its native executable released once no call is
+  still running it.
 - A compiled program may be called from several threads. Calls with a
   signature that is not compiled yet wait for one shared compilation, while
   other signatures stay usable.

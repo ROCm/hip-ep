@@ -222,6 +222,9 @@ differ in their weights. Writes through `.data` bypass the counter.
 A compilation runs under a lock of its own signature, so threads that call with
 the same new signature share one compilation instead of each building an
 executable.
+The cache is unbounded by default; `max_cache_size` makes it a least-recently-used
+cache. An evicted executable is released by its finalizer when the last call
+that holds it returns.
 
 `hip-torch-runner` (`pytorch_hip.runner`) loads a `.pt2` program or exports
 a Python model file and compiles it with `compile_exported`. It runs the model

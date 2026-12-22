@@ -5,6 +5,7 @@
 """Compile a ``torch.export`` program with torch-mlir and hip-ep."""
 
 import threading
+from collections import OrderedDict
 
 import torch
 from torch.utils._pytree import tree_flatten, tree_unflatten
@@ -90,18 +91,28 @@ class CompiledProgram:
     a weight is detected by its version counter and refused, instead of
     leaving different signatures with different weights.
 
+    Compilations are kept for the life of the object unless ``max_cache_size``
+    bounds them: the least recently used one is then dropped, which releases its
+    native executable once no call is still running it. A program called with
+    many distinct shapes (variable-length sequences) should set it.
+
     A compiled program may be called from several threads. Calls with a
     signature that is not compiled yet wait for one shared compilation.
     """
 
-    def __init__(self, program, device):
+    def __init__(self, program, device, max_cache_size=None):
+        if max_cache_size is not None and (
+            type(max_cache_size) is not int or max_cache_size < 1
+        ):
+            raise ValueError("max_cache_size must be a positive int or None")
         self.program = program
         self.device = device
         self._trace_device = _trace_device(program)
         self._state = _state_tensors(program)
         self._state_versions = _versions(self._state)
         self._library = configured_library()
-        self._compiled = {}
+        self._max_cache_size = max_cache_size
+        self._compiled = OrderedDict()
         # Guards _compiled and _building. A compilation runs outside it, under
         # the lock of its own key, so other signatures stay usable meanwhile.
         self._lock = threading.Lock()
@@ -177,6 +188,7 @@ class CompiledProgram:
         with self._lock:
             entry = self._compiled.get(key)
             if entry is not None:
+                self._compiled.move_to_end(key)
                 return entry
             building = self._building.setdefault(key, threading.Lock())
         with building:
@@ -187,13 +199,18 @@ class CompiledProgram:
                     entry = build()
                     with self._lock:
                         self._compiled[key] = entry
+                        while (
+                            self._max_cache_size is not None
+                            and len(self._compiled) > self._max_cache_size
+                        ):
+                            self._compiled.popitem(last=False)
                 finally:
                     with self._lock:
                         self._building.pop(key, None)
             return entry
 
 
-def compile_exported(program, *, device=None):
+def compile_exported(program, *, device=None, max_cache_size=None):
     """Compile a ``torch.export.ExportedProgram`` for a ROCm device.
 
     The program may come from ``torch.export.export`` or ``torch.export.load``
@@ -203,6 +220,8 @@ def compile_exported(program, *, device=None):
     the program's output structure. The graph must lower completely: hip-ep
     raises ``HipepUnsupportedError`` instead of falling back to PyTorch.
     Compilation happens on the first call for each input signature.
+    ``max_cache_size`` bounds how many signatures stay compiled (least recently
+    used first); by default none is dropped.
     """
     if not isinstance(program, torch.export.ExportedProgram):
         raise TypeError("compile_exported expects a torch.export.ExportedProgram")
@@ -213,4 +232,4 @@ def compile_exported(program, *, device=None):
         raise HipepUnsupportedError("hip-ep runs only on a ROCm device")
     if device.index is None:
         device = torch.device("cuda", torch.cuda.current_device())
-    return CompiledProgram(program, device)
+    return CompiledProgram(program, device, max_cache_size)

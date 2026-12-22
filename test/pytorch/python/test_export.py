@@ -179,6 +179,32 @@ def test_failed_compilation_is_not_cached(fake_native, monkeypatch):
     assert len(fake_native) == 1
 
 
+def test_cache_drops_the_least_recently_used_signature(fake_native):
+    compiled = _export.CompiledProgram(
+        _program(), torch.device("cpu"), max_cache_size=2
+    )
+    (_, scale), kwargs = _inputs()
+
+    def call(batch):
+        (x, _), _ = _inputs(batch=batch)
+        compiled.prepare(x, scale, **kwargs)
+
+    for batch in (2, 3, 2, 4):  # 3 is the least recently used when 4 arrives
+        call(batch)
+    assert len(fake_native) == 3
+    call(2)
+    assert len(fake_native) == 3
+    call(3)
+    assert len(fake_native) == 4
+    assert len(compiled._compiled) == 2
+
+
+@pytest.mark.parametrize("size", [0, -1, 1.5, True])
+def test_cache_size_must_be_a_positive_int(size):
+    with pytest.raises(ValueError, match="max_cache_size"):
+        _export.CompiledProgram(_program(), torch.device("cpu"), max_cache_size=size)
+
+
 def test_rejects_autocast(fake_native):
     compiled = _export.CompiledProgram(_program(), torch.device("cpu"))
     (x, scale), kwargs = _inputs()
