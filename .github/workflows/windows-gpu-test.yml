@@ -108,7 +108,7 @@ jobs:
     needs: main_baselines
     # Run even if main_baselines somehow failed: the gates then just have no
     # baseline, while gpu_test / test must still report.
-    if: ${{ !cancelled() }}
+    if: ${{ false }}  # check-strix181: only the Strix jobs run on this branch
     runs-on: ${{ inputs.docs_only && 'ubuntu-latest' || (github.event_name == 'merge_group' && 'StrixHalo-MQ' || (inputs.priority && 'StrixHalo-PQ' || 'StrixHalo')) }}
     # Queue newer runs of the same ref behind an in-progress GPU run instead
     # of cancelling it from here. A superseded pull-request run is cancelled
@@ -896,7 +896,7 @@ jobs:
   # Runs every model directory under amdgpu-vlm-models; perf_summary reports
   # each model in its VLM_MODELS without a directory as missing.
   vlm_benchmark:
-    if: ${{ !inputs.docs_only }}
+    if: ${{ false }}  # check-strix181
     runs-on: ${{ github.event_name == 'merge_group' && 'StrixHalo-MQ' || (inputs.priority && 'StrixHalo-PQ' || 'StrixHalo') }}
     # Per-ref group for pull requests only; see the gpu_suites job.
     concurrency:
@@ -1025,7 +1025,7 @@ jobs:
   # name are still reported.
   perf_summary:
     needs: [main_baselines, gpu_suites, vlm_benchmark]
-    if: ${{ !inputs.docs_only && !cancelled() }}
+    if: ${{ false }}  # check-strix181
     runs-on: ubuntu-latest
 
     permissions:
@@ -1403,21 +1403,12 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - runner: Strix
+          - runner: check-strix181
             artifact_name: genai-accuracy-results-strix
             models: >-
               gpt-oss-20b-webgpu-int4-rtn-block-32
               Llama-3.1-8B-awq-g128-int4-asym-fp16-onnx-dml
               gemma-4-E4B-it-fp16-int4-kquant-prune-logits
-          # The large models run on GptHalo: Qwen3.8-Flash-Next's text
-          # weights (~66 GiB, one allocation) do not fit on Strix, and
-          # Qwen3.8-27B fails there with a GPU fault (hip error 719) while
-          # loading its weights.
-          - runner: GptHalo
-            artifact_name: genai-accuracy-results-gpthalo
-            models: >-
-              Qwen3.8-Flash-Next
-              Qwen3.8-27B-fp16-ve-fp16-int4-k_quant-gs128-text-dml-onnx
     runs-on: ${{ github.event_name == 'merge_group' && matrix.merge_queue_runner || matrix.runner }}
     # Queue newer runs of the same ref on the same runner behind an
     # in-progress accuracy run. A superseded pull-request run is cancelled as

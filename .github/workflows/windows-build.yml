@@ -130,7 +130,7 @@ jobs:
   kernel_ut:
     needs: [build_real, queue_tested]
     if: >-
-      !cancelled() &&
+      false &&
       needs.build_real.result == 'success' &&
       needs.queue_tested.outputs.tested != 'true'
     uses: ./.github/workflows/windows-kernel-ut.yml

@@ -35,7 +35,7 @@ permissions:
 jobs:
   performance:
     if: ${{ !inputs.docs_only && github.event_name != 'merge_group' }}
-    runs-on: Strix
+    runs-on: check-strix181
     timeout-minutes: 120
     outputs:
       complete: ${{ steps.perf.outputs.complete == 'true' && !contains(steps.*.outcome, 'failure') }}
