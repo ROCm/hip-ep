@@ -302,7 +302,9 @@ image's are not - takes it for that product; a merged product the graph
 equates with a declared product symbol times a number takes the declared
 factors, each times the part of the number the capture saw; an `UPSCALE`'s
 channels and batch the capture kept are its input's. Which of the graph's own
-unknowns of one a unit extent is never matters. With the module's
+unknowns of one a unit extent is never matters. A reshape that keeps every
+varying extent whole and its numbers alike puts in an axis of one (rows read
+as one stream, to repeat into several): that axis is the number one. With the module's
 symbols, a product of internal unknowns none of them makes (three of an
 image's sizes) is fixed at what the capture saw, and an extent or stride
 written back must be stated in the symbols. Each

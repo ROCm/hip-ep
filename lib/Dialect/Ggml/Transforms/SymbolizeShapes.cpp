@@ -2140,6 +2140,29 @@ std::optional<Shape> Symbolizer::relayout(const Shape &source,
     running *= extent;
   }
 
+  // Every varying source extent survived whole and the numbers multiply alike:
+  // an extent of one the reshape put between them (a unit axis to repeat
+  // along) is the number one, not a size of its own.
+  if (!unmatched.empty() && llvm::all_of(unmatched, [&](unsigned dimension) {
+        return observed[dimension] == 1;
+      })) {
+    int64_t sourceNumbers = 1, resultNumbers = 1;
+    bool allKept = true;
+    for (const Expr &extent : source) {
+      if (isConstant(extent))
+        sourceNumbers *= at(extent);
+      else
+        allKept &= llvm::any_of(result, [&](const Expr &kept) {
+          return kept.hasSameTerms(extent) && kept.offset == extent.offset;
+        });
+    }
+    for (const Expr &extent : result)
+      if (isConstant(extent))
+        resultNumbers *= at(extent);
+    if (allKept && sourceNumbers == resultNumbers && !arithmetic.hasFailure())
+      unmatched.clear();
+  }
+
   // Totals of two unknown extents multiplied are no affine expression yet:
   // the elements' equation (redraw) holds the rest until they are.
   const Expr sourceTotal = arithmetic.product(source);
