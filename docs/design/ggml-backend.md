@@ -173,8 +173,9 @@ what it views, depth first), then the node -, and the library checks it;
    the cache (`<signature>/`), else code compiled with dynamic shapes for its
    *dynamic signature* - the signature without extents, strides and view
    offsets but for the weights' and the written caches', with whether a top-k
-   takes its whole row, nor a flash attention's bound on the cells a sparse
-   attention keeps - in
+   takes its whole row and whether an attention spans the caches of several
+   sequences (a cache per sequence), nor a flash attention's bound on the
+   cells a sparse attention keeps - in
    `d<dynamic signature>-<n>/`, its `n`th generation, when its shapes
    (`shapes`, below) fit and it hands out every node the split does. A dynamic
    signature keeps a code for each assignment of symbols it was compiled
