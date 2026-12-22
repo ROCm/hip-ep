@@ -567,6 +567,28 @@ void testCastIsItsOwnDestination() {
         "a cast makes its own destination");
 }
 
+/// An input carries ggml's input flag, the scheduler's copy of it none: one
+/// split all the same, whose one constant is the weight.
+void testInputFlagIsNoSignature() {
+  Context c;
+  Tensor *w = c.named(c.tensor(kF32, {64, 32}), "blk.0.ffn.weight");
+  Tensor *input = c.named(c.tensor(kF32, {64, 7}), "inp_embd");
+  input->flags = 1; // GGML_TENSOR_FLAG_INPUT
+  Tensor *copy = c.named(c.tensor(kF32, {64, 7}), "ROCm0#inp_embd#0");
+  const SplitDescBuilder flagged({c.mulMat(w, input)}, {"blk.0.ffn.weight"});
+  const SplitDescBuilder unflagged({c.mulMat(w, copy)}, {"blk.0.ffn.weight"});
+  const hipep_backend::Graph a(flagged.desc());
+  const hipep_backend::Graph b(unflagged.desc());
+  check(capture::signature(a.description) == capture::signature(b.description),
+        "an input and the scheduler's copy of it are one split");
+  for (const SplitDescBuilder *split : {&flagged, &unflagged}) {
+    const Emitted module = emit(*split);
+    check(module.count("ggml.source_kind = \"constant\"") == 1 &&
+              module.count("ggml.source_kind = \"input\"") == 1,
+          "the weight is the one constant");
+  }
+}
+
 void testDescriptionOrder() {
   const AttentionLayer layer(6, 256);
   SplitDescBuilder split = layer.splitDesc();
@@ -998,6 +1020,7 @@ int main(int argc, char **argv) {
   testEqualExtentsAreSeparateSymbols();
   testSingleTokenIsStatic();
   testSchedulerCopyInput();
+  testInputFlagIsNoSignature();
   testReshapeFixesWidth();
   testMergedViewFixesHeads();
   testRoutingSymbols();
