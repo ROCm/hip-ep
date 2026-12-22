@@ -70,17 +70,20 @@ layer sets and no layer clears. The last layer of the group reads it back and
 raises `HipepError`: one readback per model step. If a step stops before its
 last layer, the next step's metadata build reads it back instead.
 
-### Sharing executables between layers
+### Sharing compiled code between layers
 
-The weights are inputs of vLLM's graphs, so the layers of a model import to the
-same Torch MLIR. The compiler keeps the native executables it has built, keyed
-by the whole imported module (after renaming its shape symbols in order of
-appearance), the device and the number of outputs, and reuses one for an
-identical module. Every layer is still exported and imported; only the native
-compile is skipped. A module that differs in anything else, such as a constant
-or a lifted tensor with other contents, compiles again. `compile_stats()`
-reports `native_compiles` and `reused` separately. The cache lives as long as
-the compiler, so a new start compiles again.
+The weights are inputs of vLLM's graphs, so most layers of a model are the same
+subgraph. The compiler shares at two levels, for as long as it lives:
+
+1. A subgraph equal to an earlier one in every operation, argument, input shape
+   and dtype reuses its compiled callable without being exported. Only names
+   are ignored. A graph that holds tensors of its own is never matched here.
+2. Otherwise the subgraph is exported and imported, and an imported module that
+   is byte for byte identical (after renaming its shape symbols in order of
+   appearance) reuses the native executable.
+
+`compile_stats()` reports `native_compiles` and `reused` separately. Nothing is
+kept on disk, so a new start compiles again.
 
 ### Unsupported subgraphs
 
