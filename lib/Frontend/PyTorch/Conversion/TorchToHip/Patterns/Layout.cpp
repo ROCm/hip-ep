@@ -846,17 +846,26 @@ Value padDestination(ConversionPatternRewriter &rewriter, Location loc,
   return tensor::EmptyOp::create(rewriter, loc, sizes, result.getElementType());
 }
 
-class ConstantPadLowering
-    : public OpConversionPattern<Torch::AtenConstantPadNdOp> {
-  using OpConversionPattern::OpConversionPattern;
+// aten.constant_pad_nd and aten.pad. aten.pad adds a mode: reflect, replicate
+// and circular are the edge cases hip.pad has as "reflect", "edge" and "wrap",
+// which pad without a fill value and never crop.
+template <typename TorchOp>
+class ConstantPadLowering : public OpConversionPattern<TorchOp> {
+  using Base = OpConversionPattern<TorchOp>;
+  using Base::Base;
+  using typename Base::OneToNOpAdaptor;
 
   LogicalResult
-  matchAndRewrite(Torch::AtenConstantPadNdOp op, OpAdaptor adaptor,
+  matchAndRewrite(TorchOp op, OneToNOpAdaptor adaptor,
                   ConversionPatternRewriter &rewriter) const override {
-    Value input = adaptor.getSelf();
+    // The mode string and an absent fill convert to no value at all.
+    if (adaptor.getSelf().size() != 1)
+      return rewriter.notifyMatchFailure(op, "requires one tensor operand");
+    Value input = adaptor.getSelf().front();
     auto source = dyn_cast<RankedTensorType>(input.getType());
     auto result =
-        getTypeConverter()->convertType<RankedTensorType>(op.getResult());
+        this->getTypeConverter()->template convertType<RankedTensorType>(
+            op.getResult());
     SmallVector<int64_t> torchPads;
     if (!source || !result || source.getRank() != result.getRank() ||
         source.getElementType() != result.getElementType() ||
@@ -866,27 +875,68 @@ class ConstantPadLowering
       return rewriter.notifyMatchFailure(op,
                                          "requires consistent static padding");
 
+    StringRef mode = "constant";
+    if constexpr (std::is_same_v<TorchOp, Torch::AtenPadOp>) {
+      std::string name;
+      if (!matchPattern(op.getMode(), Torch::m_TorchConstantStr(name)))
+        return rewriter.notifyMatchFailure(op, "requires a constant mode");
+      if (name == "reflect")
+        mode = "reflect";
+      else if (name == "replicate")
+        mode = "edge";
+      else if (name == "circular")
+        mode = "wrap";
+      else if (name != "constant")
+        return rewriter.notifyMatchFailure(op, "unknown padding mode");
+      if (mode != "constant" &&
+          llvm::any_of(torchPads, [](int64_t pad) { return pad < 0; }))
+        return rewriter.notifyMatchFailure(
+            op, "only a constant pad can crop with a negative width");
+    }
+
+    // The fill value of the constant mode: aten.pad takes an optional float,
+    // none meaning zero.
+    auto fillValue = [&](double &value, bool &isInteger,
+                         int64_t &integer) -> bool {
+      isInteger = false;
+      if constexpr (std::is_same_v<TorchOp, Torch::AtenPadOp>) {
+        if (isa<Torch::NoneType>(op.getValue().getType())) {
+          value = 0.0;
+          return true;
+        }
+      }
+      if (matchPattern(op.getValue(), Torch::m_TorchConstantFloat(&value)))
+        return true;
+      if (!matchPattern(op.getValue(), Torch::m_TorchConstantInt(&integer)))
+        return false;
+      isInteger = true;
+      value = static_cast<double>(integer);
+      return true;
+    };
     Type element = source.getElementType();
     Attribute fill;
-    if (auto floating = dyn_cast<FloatType>(element);
-        floating && (floating.isF16() || floating.isF32())) {
+    if (mode != "constant") {
+      if (!(element.isF16() || element.isF32() ||
+            element.isSignlessInteger(64) || element.isSignlessInteger(32)))
+        return rewriter.notifyMatchFailure(op, "unsupported pad type");
+    } else if (auto floating = dyn_cast<FloatType>(element);
+               floating && (floating.isF16() || floating.isF32())) {
       const llvm::fltSemantics &semantics = floating.getFloatSemantics();
       APFloat value(semantics);
       double real;
-      int64_t integer;
-      if (matchPattern(op.getValue(), Torch::m_TorchConstantFloat(&real))) {
-        value = APFloat(real);
-        bool lossy;
-        value.convert(semantics, APFloat::rmNearestTiesToEven, &lossy);
-      } else if (matchPattern(op.getValue(),
-                              Torch::m_TorchConstantInt(&integer))) {
+      bool isInteger;
+      int64_t integer = 0;
+      if (!fillValue(real, isInteger, integer))
+        return rewriter.notifyMatchFailure(op,
+                                           "requires a constant fill value");
+      if (isInteger) {
         // Rounds once, as PyTorch converts an integer scalar.
-        real = static_cast<double>(integer);
         value.convertFromAPInt(APInt(64, integer, /*isSigned=*/true),
                                /*IsSigned=*/true, APFloat::rmNearestTiesToEven);
       } else {
-        return rewriter.notifyMatchFailure(op,
-                                           "requires a constant fill value");
+        value = APFloat(real);
+        bool lossy;
+        value.convert(semantics, APFloat::rmNearestTiesToEven, &lossy);
       }
       // PyTorch rejects a finite fill beyond the element type's range instead
       // of padding with infinity.
@@ -896,12 +946,15 @@ class ConstantPadLowering
             op, "fill value overflows the element type");
       fill = rewriter.getFloatAttr(floating, value);
     } else if (element.isSignlessInteger(64) || element.isSignlessInteger(32)) {
-      int64_t value;
-      if (!matchPattern(op.getValue(), Torch::m_TorchConstantInt(&value)) ||
-          !APInt(64, value).isSignedIntN(element.getIntOrFloatBitWidth()))
+      double value;
+      bool isInteger;
+      int64_t integer = 0;
+      if (!fillValue(value, isInteger, integer) ||
+          (!isInteger && value != 0.0) ||
+          !APInt(64, integer).isSignedIntN(element.getIntOrFloatBitWidth()))
         return rewriter.notifyMatchFailure(
             op, "requires a representable integer fill");
-      fill = rewriter.getIntegerAttr(element, value);
+      fill = rewriter.getIntegerAttr(element, integer);
     } else {
       return rewriter.notifyMatchFailure(op, "unsupported pad type");
     }
@@ -944,7 +997,7 @@ class ConstantPadLowering
     auto pad = hip::PadOp::create(
         rewriter, loc, context, input, makeIntVector(rewriter, loc, pads),
         Value{}, Value{}, padDestination(rewriter, loc, input, result, pads),
-        rewriter.getStringAttr("constant"),
+        rewriter.getStringAttr(mode),
         rewriter.getDenseI64ArrayAttr(ArrayRef(pads).take_front(rank)), fill);
     rewriter.replaceOp(op, pad->getResults());
     return success();
@@ -1572,17 +1625,19 @@ void hip::pytorch::refineStaticSliceShapes(ModuleOp module) {
 
 void hip::pytorch::populateLayoutPatterns(RewritePatternSet &patterns,
                                           const TypeConverter &converter) {
-  patterns.add<SingletonDimLowering<Torch::AtenUnsqueezeOp, true>,
-               SingletonDimLowering<Torch::AtenSqueezeDimOp, false>,
-               StaticSliceLowering, SliceScatterLowering, SelectLowering,
-               BroadcastLowering<Torch::AtenBroadcastToOp>,
-               BroadcastLowering<Torch::AtenExpandOp>,
-               RepeatLowering<Torch::AtenRepeatOp>,
-               RepeatLowering<Torch::AtenTileOp>, CatLowering, StackLowering,
-               ConstantPadLowering, FlipLowering, RollLowering, UnfoldLowering,
-               PrimsShapeLowering<Torch::PrimsCollapseOp>,
-               PrimsShapeLowering<Torch::PrimsSqueezeOp>,
-               PrimsShapeLowering<Torch::PrimsSplitDimOp>, PixelShuffleLowering,
-               SplitLowering, StaticListUnpack, UniqueConsecutiveLowering,
-               EmptyLowering>(converter, patterns.getContext());
+  patterns
+      .add<SingletonDimLowering<Torch::AtenUnsqueezeOp, true>,
+           SingletonDimLowering<Torch::AtenSqueezeDimOp, false>,
+           StaticSliceLowering, SliceScatterLowering, SelectLowering,
+           BroadcastLowering<Torch::AtenBroadcastToOp>,
+           BroadcastLowering<Torch::AtenExpandOp>,
+           RepeatLowering<Torch::AtenRepeatOp>,
+           RepeatLowering<Torch::AtenTileOp>, CatLowering, StackLowering,
+           ConstantPadLowering<Torch::AtenConstantPadNdOp>,
+           ConstantPadLowering<Torch::AtenPadOp>, FlipLowering, RollLowering,
+           UnfoldLowering, PrimsShapeLowering<Torch::PrimsCollapseOp>,
+           PrimsShapeLowering<Torch::PrimsSqueezeOp>,
+           PrimsShapeLowering<Torch::PrimsSplitDimOp>, PixelShuffleLowering,
+           SplitLowering, StaticListUnpack, UniqueConsecutiveLowering,
+           EmptyLowering>(converter, patterns.getContext());
 }
