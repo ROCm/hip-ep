@@ -16,6 +16,18 @@ python3 lib/Loom/Toolchain/build_toolchain.py \
   -DCMAKE_C_COMPILER=<clang> -DCMAKE_CXX_COMPILER=<clang++> -DIREE_ROCM_PATH=<rocm>
 ```
 
+On Windows, run it from an x64 Native Tools prompt with MSVC as the compiler,
+TheRock's Windows SDK as `IREE_ROCM_PATH`, and CMake 4.2 or newer, which
+hrx-system requires there (`pip install cmake==4.4.4` gives the version its
+Windows CI uses). The tools are installed as `.exe` files. PowerShell splits
+an unquoted `-D` argument at `.` and `:`, so quote each one:
+
+```powershell
+python lib/Loom/Toolchain/build_toolchain.py `
+  --work C:\path\to\new\build-dir --prefix C:\path\to\toolchain --jobs 8 -- `
+  '-DCMAKE_C_COMPILER=cl.exe' '-DCMAKE_CXX_COMPILER=cl.exe' '-DIREE_ROCM_PATH=C:/path/to/therock'
+```
+
 `--depth 1` fetches only the pinned commit; without it, Git also fetches the
 commit's whole history. `build.py` runs that command itself for a Loom build
 (`--cmake_extra_defines HIP_EP_ENABLE_LOOM=ON`) when the submodule is not
