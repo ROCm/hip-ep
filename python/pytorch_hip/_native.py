@@ -67,6 +67,7 @@ def _load_library(path):
             ctypes.c_char_p,
             ctypes.c_size_t,
             ctypes.c_int32,
+            ctypes.c_char_p,
             _PTR(_POINTER),
         ]
         library.hipep_pytorch_compile_mlir.restype = ctypes.c_int32
@@ -145,7 +146,7 @@ class Executable:
     def __init__(self, library, device, assembly, output_count):
         handle = _POINTER()
         status = library.hipep_pytorch_compile_mlir(
-            assembly, len(assembly), device, ctypes.byref(handle)
+            assembly, len(assembly), device, None, ctypes.byref(handle)
         )
         _check_status(library, status, "hip-ep compilation failed", compiling=True)
         if not handle:
