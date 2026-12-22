@@ -922,6 +922,7 @@ struct ConstantsFileReaderCache {
       reader; // default-init: null pointer, deleter unused
   const uint8_t *mmap_base = nullptr; // non-null when reader->mmap() succeeded
   size_t total_size = 0;
+  uint64_t pos = 0; // read position of `reader` on the non-mmap path
   bool tried_open = false;
 };
 
@@ -946,6 +947,8 @@ static bool constants_file_cache_open(ConstantsFileReaderCache *c,
   }
   c->total_size = c->reader->size();
   c->mmap_base = static_cast<const uint8_t *>(c->reader->mmap());
+  if (!c->mmap_base)
+    c->reader->rewind();
   return true;
 }
 
@@ -965,14 +968,17 @@ static int constants_file_fetch(ConstantsFileReaderCache *c, int64_t offset,
     std::memcpy(staging, c->mmap_base + offset, size);
     return 0;
   }
-  // Non-mmap reader: rewind + skip + fread. morphizen::FileReader does
-  // not expose a seek primitive, so we read-and-discard up to offset.
-  // The constants file is touched once per entry in entry order, so this
-  // still streams linearly through the file.
-  c->reader->rewind();
+  // Non-mmap reader: morphizen::FileReader has no seek primitive, so we
+  // read-and-discard up to offset. Entries arrive in offset order; skipping
+  // from the current position (rewinding only to go backwards) keeps the
+  // whole load one linear pass instead of re-reading the prefix per entry.
+  if ((uint64_t)offset < c->pos) {
+    c->reader->rewind();
+    c->pos = 0;
+  }
   static constexpr size_t kSkipChunk = 64 * 1024;
   uint8_t skip_buf[kSkipChunk];
-  uint64_t remaining_skip = (uint64_t)offset;
+  uint64_t remaining_skip = (uint64_t)offset - c->pos;
   while (remaining_skip > 0) {
     size_t toRead = (size_t)std::min<uint64_t>(remaining_skip, kSkipChunk);
     size_t got = c->reader->fread(skip_buf, toRead);
@@ -991,6 +997,7 @@ static int constants_file_fetch(ConstantsFileReaderCache *c, int64_t offset,
             got, size);
     return 1;
   }
+  c->pos = (uint64_t)offset + size;
   return 0;
 }
 

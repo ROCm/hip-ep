@@ -2,6 +2,7 @@
  * Copyright (C) 2026 Advanced Micro Devices, Inc. All rights reserved.
  * Licensed under the MIT License.
  */
+#include "hip/elementwise_abi.h"
 #include "hipdnn_ep_runtime.h"
 #include "runtime_types.h"
 
@@ -1181,15 +1182,42 @@ int wrap_moe_route(RuntimeState *state, const float *logits, float *weights,
   return 0;
 }
 
+int wrap_ssm_scan(RuntimeState *state, const float *states, const float *dt,
+                  const float *a, const int32_t *ids, float *output,
+                  int64_t state_rows, int64_t sequence_count,
+                  int64_t token_count, int64_t head_count, int64_t head_width,
+                  int64_t group_count, int64_t state_width, const float *x,
+                  int64_t x_sequence_stride, int64_t x_token_stride,
+                  const float *b, int64_t b_sequence_stride,
+                  int64_t b_token_stride, const float *c,
+                  int64_t c_sequence_stride, int64_t c_token_stride,
+                  const float *skip, const float *dt_bias,
+                  float *final_states) {
+  (void)x_sequence_stride, (void)x_token_stride, (void)b_sequence_stride,
+      (void)b_token_stride, (void)c_sequence_stride, (void)c_token_stride,
+      (void)skip, (void)dt_bias, (void)final_states;
+  if (!state || !states || !x || !dt || !a || !b || !c || !ids || !output)
+    return -1;
+  MOCK_PRINT("[MOCK] wrap_ssm_scan(rows=%lld, B=%lld, T=%lld, H=%lld, D=%lld, "
+             "G=%lld, S=%lld)\n",
+             (long long)state_rows, (long long)sequence_count,
+             (long long)token_count, (long long)head_count,
+             (long long)head_width, (long long)group_count,
+             (long long)state_width);
+  return 0;
+}
+
 int wrap_token_major_gqa(RuntimeState *state, const float *query,
                          const void *key_cache, const void *value_cache,
                          const void *mask, float *output, int64_t batch_count,
                          int64_t query_tokens, int64_t query_heads,
                          int64_t kv_heads, int64_t cache_capacity,
-                         int64_t head_dimension, int64_t mask_batch_count,
+                         int64_t head_dimension, int64_t value_dimension,
+                         int64_t value_width, int64_t mask_batch_count,
                          int64_t mask_query_tokens, int64_t output_query_tokens,
                          float scale, const void *written_rows,
                          int64_t written_row_count, const void *sinks) {
+  (void)value_dimension, (void)value_width;
   (void)mask_batch_count, (void)mask_query_tokens, (void)output_query_tokens;
   (void)scale, (void)written_rows, (void)written_row_count, (void)sinks;
   if (!state || !query || !key_cache || !value_cache || !mask || !output)
@@ -1444,6 +1472,30 @@ int wrap_elementwise(RuntimeState *state, int op_state_slot, void *lhs,
              (long long)out_h, (long long)out_w,
              hipdnn_ep_datatype_name(data_type), (long long)data_type);
 
+  return 0;
+}
+
+int wrap_elementwise_nd(RuntimeState *state, int op_state_slot, void *lhs,
+                        void *rhs, void *output, const int64_t *lhs_shape,
+                        const int64_t *rhs_shape, const int64_t *out_shape,
+                        int64_t rank, int64_t data_type, int64_t tensor_op) {
+  (void)op_state_slot;
+  (void)lhs;
+  (void)rhs;
+  (void)output;
+  (void)lhs_shape;
+  (void)rhs_shape;
+  if (!state)
+    return -1;
+  const char *op_name = tensor_op == HIP_ELEMENTWISE_BINARY_ADD   ? "add"
+                        : tensor_op == HIP_ELEMENTWISE_BINARY_MUL ? "mul"
+                        : tensor_op == HIP_ELEMENTWISE_BINARY_SUB ? "sub"
+                        : tensor_op == HIP_ELEMENTWISE_BINARY_DIV ? "div"
+                                                                  : "unknown";
+  MOCK_PRINT("[MOCK] wrap_elementwise_nd(op=%s, rank=%lld, dtype=%s(%lld))\n",
+             op_name, (long long)rank, hipdnn_ep_datatype_name(data_type),
+             (long long)data_type);
+  (void)out_shape;
   return 0;
 }
 

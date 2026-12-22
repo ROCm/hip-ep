@@ -274,6 +274,7 @@ DEFINE_DPS_METHODS(GatedDeltaNetGgmlOp, getOutputMutable)
 DEFINE_DPS_METHODS(GatedDeltaNetGgmlCacheOp, getOutputsMutable)
 DEFINE_DPS_METHODS(MoeRouteOp, getOutputsMutable)
 DEFINE_DPS_METHODS(TokenMajorGqaOp, getOutputMutable)
+DEFINE_DPS_METHODS(SsmScanOp, getOutputsMutable)
 DEFINE_DPS_METHODS(KQuantGetRowsOp, getOutputMutable)
 DEFINE_DPS_METHODS(StridedGatherOp, getOutputMutable)
 
@@ -483,16 +484,24 @@ LogicalResult TokenMajorGqaOp::verify() {
   const int64_t batch = queryShape[0];
   const int64_t sequence = queryShape[1];
   const int64_t cacheCapacity = keyShape[1];
-  if (valueType.getShape() != keyShape)
-    return emitOpError("requires identical key_cache and value_cache shapes");
+  ArrayRef<int64_t> valueShape = valueType.getShape();
+  if (valueShape.drop_back() != keyShape.drop_back())
+    return emitOpError("requires the key_cache's B, C and G in value_cache");
   if (keyShape[0] != batch || keyShape[3] != queryShape[3])
     return emitOpError("requires the caches' B and D to be the query's");
-  if (!isTokenMajorGqaHeadDimension(queryShape[3]))
-    return emitOpError("requires D to be 40, 64, 72, 80, 96, 112, 128 or 256");
+  ArrayRef<int64_t> outputShape = outputType.getShape();
+  if (outputShape.drop_back() != queryShape.drop_back())
+    return emitOpError("requires the output's B, S and H to be the query's");
+  const int64_t valueDimension = outputShape[3];
+  if (ShapedType::isDynamic(valueShape[3]) ||
+      ShapedType::isDynamic(valueDimension) || valueShape[3] < valueDimension)
+    return emitOpError("requires the output's D to be at most value_cache's");
+  if (!isTokenMajorGqaDimensions(queryShape[3], valueDimension))
+    return emitOpError("requires D to be 40, 64, 72, 80, 96, 112, 128, 256 or "
+                       "512 and the output's alike, or D 320 and the output's "
+                       "256");
   if (queryShape[2] % keyShape[2] != 0)
     return emitOpError("requires query H to be a multiple of the caches' G");
-  if (outputType.getShape() != queryShape)
-    return emitOpError("requires the output shape to be the query's");
   if (ShapedType::isDynamic(maskShape[0]) ||
       (maskShape[0] != 1 && maskShape[0] != batch) || maskShape[1] != 1 ||
       maskShape[2] != sequence || maskShape[3] != cacheCapacity)
@@ -829,5 +838,91 @@ LogicalResult MoeRouteOp::verify() {
   if (getDelayedSoftmax() && (getGate() != "none" || !floor.isZero()))
     return emitOpError(
         "requires gate \"none\" and no floor for a softmax over the selection");
+  return success();
+}
+
+LogicalResult SsmScanOp::verify() {
+  if (getOutputs().empty() || getOutputs().size() > 2)
+    return emitOpError("requires the packed output, and optionally the final "
+                       "states");
+  if (failed(verifyDpsMode(*this)))
+    return failure();
+  for (Value output : getOutputs())
+    if (!hasIdentityMemRefLayout(output))
+      return emitOpError("requires identity-layout output memrefs");
+  const std::array<ShapedType, 7> types = {
+      cast<ShapedType>(getStates().getType()),
+      cast<ShapedType>(getX().getType()),
+      cast<ShapedType>(getDt().getType()),
+      cast<ShapedType>(getA().getType()),
+      cast<ShapedType>(getB().getType()),
+      cast<ShapedType>(getC().getType()),
+      cast<ShapedType>(getOutputs()[0].getType())};
+  for (ShapedType type : types)
+    if (type.getRank() != 4 || !type.getElementType().isF32())
+      return emitOpError("requires rank-4 f32 data and output");
+  auto idsType = cast<ShapedType>(getIds().getType());
+  if (idsType.getRank() != 4 || !idsType.getElementType().isInteger(32))
+    return emitOpError("requires rank-4 i32 ids");
+  const auto &[statesType, xType, dtType, aType, bType, cType, outputType] =
+      types;
+  const int64_t heads = xType.getDimSize(2);
+  const int64_t width = xType.getDimSize(3);
+  const int64_t stateWidth = statesType.getDimSize(3);
+  const int64_t groups = bType.getDimSize(2);
+  if (ShapedType::isDynamic(heads) || ShapedType::isDynamic(width) ||
+      ShapedType::isDynamic(stateWidth) || ShapedType::isDynamic(groups) ||
+      groups <= 0 || heads % groups != 0)
+    return emitOpError(
+        "requires static heads, widths and groups, heads a multiple of groups");
+  if (statesType.getDimSize(1) != heads || statesType.getDimSize(2) != width)
+    return emitOpError("requires states [rows, H, D, S]");
+  for (int64_t dimension = 0; dimension < 2; ++dimension)
+    if (!areCompatibleDimensions(bType.getDimSize(dimension),
+                                 xType.getDimSize(dimension)) ||
+        !areCompatibleDimensions(dtType.getDimSize(dimension + 1),
+                                 xType.getDimSize(dimension)))
+      return emitOpError("requires the sequences and tokens of every operand "
+                         "alike");
+  if (bType.getShape() != cType.getShape() || bType.getDimSize(3) != stateWidth)
+    return emitOpError("requires B and C [B, T, G, S]");
+  if (dtType.getDimSize(0) != 1 || dtType.getDimSize(3) != heads ||
+      aType.getDimSize(0) != 1 || aType.getDimSize(1) != 1 ||
+      aType.getDimSize(2) != heads || aType.getDimSize(3) != 1)
+    return emitOpError("requires dt [1, B, T, H] and one decay a head");
+  if (idsType.getDimSize(0) != 1 || idsType.getDimSize(1) != 1 ||
+      idsType.getDimSize(2) != 1 ||
+      !areCompatibleDimensions(idsType.getDimSize(3), xType.getDimSize(0)))
+    return emitOpError("requires one id a sequence");
+  if (outputType.getDimSize(0) != 1 || outputType.getDimSize(1) != 1 ||
+      outputType.getDimSize(2) != 1)
+    return emitOpError("requires a packed output [1, 1, 1, N]");
+  const int64_t sequences = xType.getDimSize(0);
+  const int64_t tokens = xType.getDimSize(1);
+  if (!ShapedType::isDynamic(sequences) && !ShapedType::isDynamic(tokens) &&
+      !outputType.isDynamicDim(3) &&
+      outputType.getDimSize(3) !=
+          sequences * heads * width * (tokens + stateWidth))
+    return emitOpError("requires a packed output of B*T*H*D + B*H*D*S values");
+  if (getOutputs().size() == 2) {
+    auto finalType = cast<ShapedType>(getOutputs()[1].getType());
+    if (!finalType.getElementType().isF32() || !finalType.hasStaticShape() ||
+        ShapedType::isDynamic(xType.getDimSize(0)) ||
+        finalType.getNumElements() !=
+            xType.getDimSize(0) * heads * width * stateWidth)
+      return emitOpError("requires F32 final states of B * H * D * S values");
+  }
+  if (Value skip = getSkip()) {
+    auto skipType = cast<ShapedType>(skip.getType());
+    if (!skipType.getElementType().isF32() || !skipType.hasStaticShape() ||
+        skipType.getNumElements() != heads)
+      return emitOpError("requires an F32 skip of one value a head");
+  }
+  if (Value bias = getDtBias()) {
+    auto biasType = cast<ShapedType>(bias.getType());
+    if (!biasType.getElementType().isF32() || !biasType.hasStaticShape() ||
+        biasType.getNumElements() != heads)
+      return emitOpError("requires an F32 dt bias of one value a head");
+  }
   return success();
 }

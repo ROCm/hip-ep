@@ -75,12 +75,16 @@ weights in any of GGML's block formats but the ternary ones
 the I-quants IQ1_S to IQ4_XS, and Q4_0, Q4_1, Q5_0, Q5_1, Q8_0, IQ4_NL and
 MXFP4) or dense F32/F16 (experts: block formats only), F16 KV caches, and the
 operations `lib/HipepBackend/Ops.cpp` lists - `ADD`, `MUL`, `RMS_NORM`,
-`MUL_MAT` (by packed, F32, F16 or BF16 weights), `ROPE` (normal, NEOX and
+`MUL_MAT` (by packed, F32, F16 or BF16 weights; a packed weight of a matrix
+per head, a latent attention's, decoded each run for a dense batched
+product), `ROPE` (normal, NEOX and
 multi-section, with YaRN), `GLU` (SwiGLU, SWIGLU_OAI, GEGLU and GEGLU_ERF, of
 two operands or the halves of one), `GET_ROWS` (F32 or I32, F16 by one vector
 of indices, or the rows of one packed table, decoded), `SET_ROWS` (F32 rows
 into an F16 cache, or an F32 state), `FLASH_ATTN_EXT` (masked, with or without
-attention sinks, head widths 40 to 128 and 256, on llama.cpp's tile kernel),
+attention sinks, head widths 40 to 128, 256 and, grouped, 512, and a latent
+attention's 320-wide keys whose first 256 columns are its values, 32 query
+heads a key head, on llama.cpp's tile kernel),
 the views (`VIEW`, `RESHAPE`,
 `PERMUTE`, `TRANSPOSE`), a router's `SOFT_MAX`, `ARGSORT`, `TOP_K`, `SUM_ROWS`,
 `SUB`, `DIV`, `SCALE` and `CLAMP`, `PAD` (zeros; llama.cpp's backend sampling
@@ -91,7 +95,8 @@ the picked blocks' cells, a scatter of the picks into each row), and
 hyper-connections' `DSV4_HC_PRE` and `DSV4_HC_POST` (the streams mixed into a
 block's input and its output back into them, as `hip.hyper_connection_pre_mix`
 and `hip.hyper_connection_post_mix`); and hybrid models' recurrent layers
-(Qwen3.5/3.6): `SSM_CONV`, `GATED_DELTA_NET` (a gate per value head), `UNARY`
+(Qwen3.5/3.6, Mamba-2): `SSM_CONV`, `GATED_DELTA_NET` (a gate per value head),
+`SSM_SCAN` (one decay a head, states of up to 256), `UNARY`
 (SiLU, sigmoid, softplus, exp, neg, tanh, abs, sign, ReLU, GELU, floor,
 ceil), `CONT`, `CPY`, `FILL` (F32 or F16), `CONCAT` and `ARANGE`, their states
 updated in place; and `SQR`, `SQRT`, `LOG` and `POOL_1D` (windows that tile a
@@ -287,9 +292,10 @@ Built with `HIPDNN_EP_BUILD_GGML`, where hip-ep keeps the like of it:
 `scatter_nd` (a cache's new rows), the ggml splits use these, defined with the
 rest of the dialect (`include/hip/Dialect/Hip/IR/HipOps.td`, `HipKQuantOps.cpp`)
 and lowered to the runtime (`lib/Runtime/real/kquant.cpp`, `moe_route.cpp`,
-`token_major_gqa.cpp`, `gated_delta_net_ggml.cpp`) and its kernels
-(`lib/Runtime/Kernels/hip/kquant`, `token_major_gqa`,
-`gated_delta_net_kernel.hip`, and QMoE's routing in `qmoe_kernel.hip`):
+`token_major_gqa.cpp`, `gated_delta_net_ggml.cpp`, `ssm_scan.cpp`) and its
+kernels (`lib/Runtime/Kernels/hip/kquant`, `token_major_gqa`,
+`gated_delta_net_kernel.hip`, `ssm_scan`, and QMoE's routing in
+`qmoe_kernel.hip`):
 
 | op | |
 |---|---|
@@ -302,10 +308,11 @@ and lowered to the runtime (`lib/Runtime/real/kquant.cpp`, `moe_route.cpp`,
 | `hip.kquant_mul_mat_id_q8_1` | each route by its expert's matrix (MUL_MAT_ID; MMQ over expert-sorted rows for a prompt), with the expert's bias (ADD_ID) |
 | `hip.kquant_mul_mat_id_swiglu_q8_1` | the experts' gate and up projections, their biases and their SwiGLU or SWIGLU_OAI |
 | `hip.kquant_mul_mat_id_weighted_sum_q8_1` | the experts' down projections and biases summed by the routes' weights |
-| `hip.token_major_gqa` | grouped-query attention over a token-major F16 KV cache under an additive mask, with attention sinks (llama.cpp's tile kernel) |
+| `hip.token_major_gqa` | grouped-query attention over a token-major F16 KV cache under an additive mask, with attention sinks, its values the cache's or the keys' first columns (llama.cpp's tile kernel) |
 | `hip.strided_gather` | a strided read of a buffer made dense, offset and strides at run time: a view no slice of its storage is |
 | `hip.gated_delta_net_ggml` | GGML's GATED_DELTA_NET with one gate per value head: the attention, then the states after the step's last `snapshots` tokens |
 | `hip.gated_delta_net_ggml_cache` | the same, with those states written directly into slots of a recurrent cache instead of after the attention |
+| `hip.ssm_scan` | a Mamba-2 layer's selective state-space scan (GGML's SSM_SCAN, one decay a head): the outputs, then each sequence's final state |
 
 The packed-weight kernels read the K-quants Q4_K, Q5_K and Q6_K with products
 of their own and every other format through one decoder of 32 values
@@ -338,7 +345,7 @@ off the input that carries its symbol.
 |---|---|
 | `MorphizenMLIRLitTests` (lit feature `hip_ggml`) | the `ggml` dialect, `convert-ggml-to-hip` and the `ggml-to-hip-pipeline` |
 | `HipepBackendUnitTest` | `hipep-backend-test`: descriptions of CPU-built graphs, the sizes their operations make one, dynamic signatures and fits |
-| `ctest -L custom-kernels-gpu` (`test/runtime/custom_kernels`) | the packed-weight, Q8_1, routing, token-major GQA and gated delta rule kernels on a gfx1151 GPU (built with hip-ep, without `HIPDNN_EP_BUILD_GGML`) |
+| `ctest -L custom-kernels-gpu` (`test/runtime/custom_kernels`) | the packed-weight, Q8_1, routing, token-major GQA, gated delta rule and selective scan kernels on a gfx1151 GPU (built with hip-ep, without `HIPDNN_EP_BUILD_GGML`) |
 | `test-backend-ops -b ROCm0 -o MUL_MAT` (llama.cpp, `HIPEP_BACKEND_WAIT=1`) | an operation against ggml's CPU backend, every case compiled |
 
 End to end, against ggml-hip in the same llama.cpp build: the same greedy
