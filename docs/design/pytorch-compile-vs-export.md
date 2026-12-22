@@ -8,7 +8,9 @@ Behavioral differences between the two Python entry points of the PyTorch
 frontend, as implemented at commit `4a8e672003dd0d67cb4ad2047dcecc673bf2711f`.
 Line numbers refer to that commit. See [pytorch-frontend.md](pytorch-frontend.md)
 for the shared architecture and [../pytorch_compile_backend.md](../pytorch_compile_backend.md)
-for usage.
+for usage. Rows about the cache key, autocast, state updates and the missing
+library describe the code after the review follow-ups of #2212 and carry no
+line references.
 
 - **`torch.compile`**: `backend="hipep"` calls `compile_region`
   (`python/pytorch_hip/_backend.py:383`) once per Dynamo-captured region.
@@ -24,7 +26,12 @@ Both call `import_mlir` (`_backend.py:201`) and `run_executable`
   `output_type="torch"`; the `keep_whole` ops (`scaled_dot_product_attention`,
   `native_layer_norm`, `native_group_norm`) stay undecomposed.
 - Mutation outputs, non-tensor outputs, and outputs that alias an input or one
-  another are refused (`_backend.py:246-252`).
+  another are refused (`_backend.py:246-252`), and so is `as_strided` over an
+  input, because the graph runs on a contiguous copy of its inputs.
+- The `keep_whole` list comes from the native library's capabilities document,
+  and a dtype torch-mlir cannot import is reported as unsupported.
+- A missing native library raises `HipepError`; it is an installation fault, so
+  `torch.compile` does not fall back to PyTorch for it.
 - Inputs are made contiguous; outputs are allocated by PyTorch on the current
   stream; stream capture is refused (`_backend.py:268-296`).
 - A `UserError`/`ConstraintViolationError` from the static (non-symbolic) export
@@ -40,10 +47,11 @@ Both call `import_mlir` (`_backend.py:201`) and `run_executable`
 | Options | `mode` must be `None`/`"default"`; the only option is `require_full_compilation` (must be `bool`); anything else is `ValueError` (`_backend.py:385-393`) | Only a `device=` keyword; no options or modes (`_export.py:229`) |
 | Argument validation | Checked when Dynamo compiles | `TypeError` if not an `ExportedProgram` (`_export.py:240-241`) |
 | When it compiles | Eagerly, inside Dynamo's compile of the region; one `Executable` per region (`_backend.py:424-426`) | Lazily on the first call for each key, or via `prepare(...)`; one `Executable` per key, kept in `_compiled` (`_export.py:163,198-226`) |
-| Cache key | None of its own; Dynamo guards pick the compile. The signature is device, dtype, shape and autocast state (`_backend.py:407,412`) | `(tree spec, tensor slots, non-tensor values, input signature)` (`_export.py:212`) |
+| Cache key | None of its own; Dynamo guards pick the compile. The signature is device, dtype, shape and autocast state (`_backend.py:407,412`) | `(tree spec, tensor slots, non-tensor values, input signature)`. A non-tensor value is keyed by type and exact value (`1`, `1.0` and `True` differ; a float by its hex form). Compilations are kept unless `max_cache_size` bounds them (LRU), and calls with a new signature share one compilation across threads |
 | New input signature | Dynamo recompiles; a call that bypasses the guards raises `HipepUnsupportedError("Runtime inputs do not match the compiled graph")` (`_backend.py:434-445`) | Compiles another executable for the new key |
 | Grad mode | Required off at compile (`:396`) and re-checked on every call; raises if it changed (`:438`) | Compiles under `torch.no_grad()` (`_export.py:154`); not checked on calls. Outputs carry no autograd history |
-| Autocast | State recorded at compile and compared on every call; mismatch raises (`_backend.py:412,439`). Ambient autocast is active during import (`:414`) | Not recorded, not part of the key |
+| Autocast | State recorded at compile and compared on every call; mismatch raises (`_backend.py:412,439`). Ambient autocast is active during import (`:414`) | Refused: a call under autocast raises, because the exported graph already fixes its dtypes |
+| Program state | Dynamo owns the module and its guards | Weights are frozen into each compilation; an in-place update after `compile_exported` (seen through the version counters) makes later calls raise |
 | Device | Taken from the input tensors; all must be on one `cuda` device, otherwise fallback (`_backend.py:408-410`). Defers to `torch.version.hip` check inside the fallback path (`:396`) | `device=` argument, default the current ROCm device. ROCm/GPU availability is checked up front and raises (`_export.py:242-248`). Every tensor argument must be on that device or the call raises (`_export.py:207-208`) |
 | Where tracing runs | On the input device (`torch.cuda.device(device)`, `_backend.py:415`) | On the device that holds the program's state (`_trace_device`, `_export.py:48,151-153`); the program may live on any device. Mixed-device state raises |
 | CPU-traced programs | CPU tensors are not supported; fallback | `torch.constant.device "cpu"` in the imported graph is rewritten to the target ROCm device (`_export.py:61-73,156-157`) |
@@ -68,5 +76,5 @@ Both call `import_mlir` (`_backend.py:201`) and `run_executable`
 - A dynamic graph that the frontend cannot compile with symbols still works under
   `compile_exported` (per concrete shape), but falls back or fails under
   `torch.compile`.
-- Only `torch.compile` is sensitive to grad mode and autocast changes between
-  calls.
+- Only `torch.compile` is sensitive to grad mode changes between calls.
+  Autocast is tracked by `torch.compile` and refused by `compile_exported`.
