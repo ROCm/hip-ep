@@ -59,6 +59,7 @@ set(_kernel_sources
     hip/elementwise_where_kernel.hip
     hip/elementwise_bitwise_kernel.hip
     hip/qelementwise_kernel.hip
+    hip/reduce_product_kernel.hip
     hip/qmatmul_kernel.hip
     hip/qgemm_kernel.hip
     hip/qconv_kernel.hip
@@ -170,6 +171,7 @@ set(_ggml_kernel_sources
     hip/kquant/kquant_mmq_kernel.hip
     hip/kquant/kquant_mmq_small_block.hip
     hip/strided_gather/strided_gather_kernel.hip
+    hip/ssm_scan/ssm_scan_kernel.hip
     hip/token_major_gqa/token_major_gqa_kernel.hip
     hip/token_major_gqa/token_major_gqa_tile.hip
 )

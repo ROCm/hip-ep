@@ -133,6 +133,12 @@ bool rocMlirSplitKTuningEnabled();
 std::vector<std::string> getRocMlirGemmAccelTypes(MLIRContext &context,
                                                   StringRef arch);
 
+// The bytes of the last-level cache of the GPU `arch` names, from rocMLIR's
+// chip table (the largest configuration the chip ships in), for the rocMLIR
+// fusion's cache-bytes option. It is a fact of the arch, so the artifact
+// target, which names the arch, covers it.
+int64_t getRocMlirLastLevelCacheBytes(StringRef arch);
+
 // Register rock/migraphx/triton into `context` alongside the hip dialects, so
 // the rock pipelines run on our own ModuleOp with no serialization boundary.
 // Safe to call more than once on the same context.

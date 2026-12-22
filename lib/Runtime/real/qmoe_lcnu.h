@@ -13,14 +13,14 @@
 
 namespace hipdnn_ep {
 
-// Prefill-aware Layer-Cycle Next-Use from the MoE-Infinity cache simulator.
+// Layer-Cycle Next-Use (LCNU) as described in the MoE-Infinity study.
 // The caller owns the slots and passes one pool at a time. Expert keys are
 // layer * experts_per_layer + expert.
 class QMoELayerCycleNextUse {
   struct History {
     uint64_t first_visit = 0;
     uint64_t last_visit = 0;
-    uint64_t decode_hits = 0;
+    uint64_t routed_visits = 0;
     double ema = 0.0;
   };
 
@@ -64,7 +64,7 @@ class QMoELayerCycleNextUse {
     const uint64_t visit = visits_[layer];
     const double recent = h.ema * decay(visit - h.last_visit);
     const double frequency =
-        (h.decode_hits + 4.0 * initial) / (visit - h.first_visit + 4.0);
+        (h.routed_visits + 4.0 * initial) / (visit - h.first_visit + 4.0);
     return 0.5 * (recent + frequency);
   }
 
@@ -75,12 +75,11 @@ public:
     candidates_.reserve(pool_slots);
   }
 
-  // Demand contains unique, valid expert IDs from this layer. Prefill
-  // advances the clock but contributes zero positive routing evidence.
-  void observe(int64_t layer, int64_t top_k, bool decode,
+  // One callback is one layer visit. The caller deduplicates expert IDs
+  // across rows, including those in a speculative verification pass.
+  void observe(int64_t layer, int64_t top_k,
                const std::vector<int32_t> &demand) {
     const uint64_t visit = ++visits_[layer];
-    const double weight = decode ? 1.0 : 0.0;
     for (int32_t expert : demand) {
       History &h = history_[layer * experts_ + expert];
       if (h.last_visit == 0) {
@@ -89,8 +88,8 @@ public:
       } else {
         h.ema *= decay(visit - h.last_visit);
       }
-      h.ema += kAlpha * weight;
-      h.decode_hits += decode;
+      h.ema += kAlpha;
+      ++h.routed_visits;
       h.last_visit = visit;
     }
   }

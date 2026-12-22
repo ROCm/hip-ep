@@ -455,6 +455,266 @@ def Ggml_ConcatOp : Ggml_Op<"concat", [Pure]> {
   ];
 }
 
+def Ggml_UnaryOp : Ggml_Op<"unary", [Pure]> {
+  let summary = "One elementwise function of one tensor";
+  let description = [{
+    GGML's UNARY (`ggml_unary` and its named forms: `ggml_silu`,
+    `ggml_sigmoid`, `ggml_softplus`, ...): `unary_kind` applied to every
+    element.
+  }];
+  let arguments = (ins AnyRankedTensor:$input, Ggml_UnaryKindAttr:$unary_kind);
+  let results = (outs AnyRankedTensor:$result);
+
+  let ggmlOperation = "UNARY";
+  let ggmlParameters = "UnaryParameters";
+  let ggmlSources = [
+    FromI32Enum<"unary_kind", 0, "unary_kind_name", "kind">
+  ];
+}
+
+/// One elementwise function GGML spells as an operation of its own.
+class Ggml_ElementwiseFunctionOp<string mnemonic, string operation,
+                                 string what>
+    : Ggml_Op<mnemonic, [Pure]> {
+  let summary = what;
+  let arguments = (ins AnyRankedTensor:$input);
+  let results = (outs AnyRankedTensor:$result);
+
+  let ggmlOperation = operation;
+}
+
+def Ggml_SqrOp : Ggml_ElementwiseFunctionOp<"sqr", "SQR",
+                                            "The square of every element">;
+def Ggml_SqrtOp : Ggml_ElementwiseFunctionOp<"sqrt", "SQRT",
+                                             "The square root of every element">;
+def Ggml_LogOp : Ggml_ElementwiseFunctionOp<"log", "LOG",
+                                            "The natural logarithm of every element">;
+
+def Ggml_Pool1dOp : Ggml_Op<"pool_1d", [Pure]> {
+  let summary = "A reduction of windows along GGML dimension zero";
+  let description = [{
+    GGML's POOL_1D (`ggml_pool_1d`): windows of `kernel` elements, `stride`
+    apart, of dimension zero padded by `padding` on both sides, each reduced
+    to its maximum or its average; the other dimensions are carried through.
+    The result's dimension zero is GGML's `(extent + 2 * padding - kernel) /
+    stride + 1`.
+  }];
+  let arguments = (ins
+    AnyRankedTensor:$input,
+    Ggml_PoolKindAttr:$pool_kind,
+    I64Attr:$kernel,
+    I64Attr:$stride,
+    I64Attr:$padding
+  );
+  let results = (outs AnyRankedTensor:$result);
+
+  let ggmlOperation = "POOL_1D";
+  let ggmlParameters = "Pool1dParameters";
+  let ggmlSources = [
+    FromI32Enum<"pool_kind", 0, "pool_kind_name", "poolKind">,
+    FromI32<"kernel", 1>,
+    FromI32<"stride", 2>,
+    FromI32<"padding", 3>
+  ];
+}
+
+def Ggml_RepeatOp : Ggml_Op<"repeat", [Pure]> {
+  let summary = "The input tiled to the result's extents";
+  let description = [{
+    GGML's REPEAT (`ggml_repeat`, `ggml_repeat_4d`): the input repeated
+    along each dimension as many times as the result's extent is the
+    input's, which it divides.
+  }];
+  let arguments = (ins AnyRankedTensor:$input);
+  let results = (outs AnyRankedTensor:$result);
+
+  let ggmlOperation = "REPEAT";
+}
+
+def Ggml_ContOp : Ggml_Op<"cont", [Pure]> {
+  let summary = "The input's elements, in their logical order, densely";
+  let description = [{
+    GGML's CONT (`ggml_cont` and `ggml_cont_1d` to `ggml_cont_4d`): the
+    input's elements in GGML's logical order, in fresh dense storage of the
+    result's extents, which hold as many elements.
+  }];
+  let arguments = (ins AnyRankedTensor:$input);
+  let results = (outs AnyRankedTensor:$result);
+
+  let ggmlOperation = "CONT";
+}
+
+def Ggml_CpyOp : Ggml_Op<"cpy",
+    [Pure, DeclareOpInterfaceMethods<ViewLikeOpInterface>]> {
+  let summary = "The source's elements, written into a destination";
+  let description = [{
+    GGML's CPY (`ggml_cpy`, `ggml_cast`): the source's elements in GGML's
+    logical order, converted to the destination's element type and written
+    into it, which the result is. `ggml_cast` makes the destination itself
+    (`implicit_destination`): the result then owns its bytes.
+  }];
+  let arguments = (ins
+    AnyRankedTensor:$source,
+    Optional<AnyRankedTensor>:$destination,
+    DefaultValuedAttr<BoolAttr, "false">:$implicit_destination
+  );
+  let results = (outs AnyRankedTensor:$result);
+  let extraClassDeclaration = [{
+    void constrainOperands(::mlir::ggml::ShapeConstraints &constraints);
+  }];
+  let extraClassDefinition = [{
+    ::mlir::Value $cppClass::getViewSource() {
+      return getImplicitDestination() ? ::mlir::Value() : getDestination();
+    }
+  }];
+
+  let ggmlOperation = "CPY";
+  let ggmlAliasedOperand = 1;
+  let ggmlParameters = "CopyParameters";
+  let ggmlSources = [
+    FromTensor<"implicit_destination", "bool", "src[1] == &tensor">
+  ];
+}
+
+def Ggml_FillOp : Ggml_Op<"fill",
+    [Pure, DeclareOpInterfaceMethods<ViewLikeOpInterface>]> {
+  let summary = "One value everywhere, shaped like the input";
+  let description = [{
+    GGML's FILL (`ggml_fill`, `ggml_fill_inplace`): the input's shape and
+    element type, `value` in every element. The in-place form writes the
+    input's own bytes (llama.cpp zeroes a recurrent state with it).
+  }];
+  let arguments = (ins
+    AnyRankedTensor:$input,
+    F32Attr:$value,
+    DefaultValuedAttr<BoolAttr, "false">:$in_place
+  );
+  let results = (outs AnyRankedTensor:$result);
+  let extraClassDefinition = [{
+    ::mlir::Value $cppClass::getViewSource() {
+      return getInPlace() ? getInput() : ::mlir::Value();
+    }
+  }];
+
+  let ggmlOperation = "FILL";
+  let ggmlParameters = "FillParameters";
+  let ggmlSources = [
+    FromF32<"value", 0>,
+    FromTensor<"in_place", "bool", "viewSrc != nullptr">
+  ];
+}
+
+def Ggml_SsmConvOp : Ggml_Op<"ssm_conv", [Pure]> {
+  let summary = "A state-space model's depthwise causal convolution";
+  let description = [{
+    GGML's SSM_CONV (`ggml_ssm_conv`): over an input of the carried state's
+    columns and the step's, [kernel - 1 + tokens, channels, sequences, 1], a
+    unit-stride valid depthwise convolution by a kernel [kernel, channels, 1,
+    1], to [channels, tokens, sequences, 1].
+  }];
+  let arguments = (ins AnyRankedTensor:$input, AnyRankedTensor:$kernel);
+  let results = (outs AnyRankedTensor:$result);
+
+  let ggmlOperation = "SSM_CONV";
+}
+
+def Ggml_SsmScanOp : Ggml_Op<"ssm_scan", [Pure]> {
+  let summary = "A selective state-space scan (Mamba)";
+  let description = [{
+    GGML's SSM_SCAN (`ggml_ssm_scan`): each sequence continues the state row
+    `ids` names; one row of the per-token outputs, then
+    `state_snapshot_count` snapshots of each sequence's state. `a` is one
+    decay a head (Mamba-2) or one a state channel and head (Mamba-1).
+  }];
+  let arguments = (ins
+    AnyRankedTensor:$state,
+    AnyRankedTensor:$x,
+    AnyRankedTensor:$dt,
+    AnyRankedTensor:$a,
+    AnyRankedTensor:$b,
+    AnyRankedTensor:$c,
+    AnyRankedTensor:$ids,
+    I64Attr:$state_snapshot_count
+  );
+  let results = (outs AnyRankedTensor:$result);
+
+  let ggmlOperation = "SSM_SCAN";
+  let ggmlParameters = "SsmScanParameters";
+  let ggmlSources = [
+    FromI32<"state_snapshot_count", 0, "stateSnapshotCount">
+  ];
+}
+
+def Ggml_GatedDeltaNetOp : Ggml_Op<"gated_delta_net", [Pure]> {
+  let summary = "Gated delta rule recurrent attention";
+  let description = [{
+    GGML's GATED_DELTA_NET (`ggml_gated_delta_net`). Per value head h of a
+    state S (S[v][k], each row a value channel), for each token:
+    S = exp(g) S; S += k (x) beta (v - S k); out = S q / sqrt(Sv). Query
+    and key heads repeat over the value heads (head h reads h mod their
+    count).
+    The result is packed: [Sv * H, tokens * sequences] of attention rows,
+    then `state_snapshot_count` states of every sequence, the newest first
+    (slot i the state i tokens back; slots past the step's tokens are not
+    written).
+  }];
+  let arguments = (ins
+    AnyRankedTensor:$query,
+    AnyRankedTensor:$key,
+    AnyRankedTensor:$value,
+    AnyRankedTensor:$decay,
+    AnyRankedTensor:$beta,
+    AnyRankedTensor:$state,
+    I64Attr:$state_snapshot_count
+  );
+  let results = (outs AnyRankedTensor:$result);
+  let extraClassDeclaration = [{
+    void constrainOperands(::mlir::ggml::ShapeConstraints &constraints);
+  }];
+
+  let ggmlOperation = "GATED_DELTA_NET";
+  let ggmlParameters = "GatedDeltaNetParameters";
+  let ggmlSources = [
+    FromI32<"state_snapshot_count", 0, "stateSnapshotCount">
+  ];
+}
+
+def Ggml_ArangeOp : Ggml_Op<"arange", [Pure]> {
+  let summary = "Evenly spaced values";
+  let description = [{
+    GGML's ARANGE (`ggml_arange`): `start`, `start + step`, ... below
+    `stop`, ceil((stop - start) / step) F32 values.
+  }];
+  let arguments = (ins F32Attr:$start, F32Attr:$stop, F32Attr:$step);
+  let results = (outs AnyRankedTensor:$result);
+
+  let ggmlOperation = "ARANGE";
+  let ggmlParameters = "ArangeParameters";
+  let ggmlSources = [
+    FromF32<"start", 0>,
+    FromF32<"stop", 1>,
+    FromF32<"step", 2>
+  ];
+}
+
+def Ggml_StoreOp : Ggml_Op<"store", [Pure, DestinationStyleOpInterface]> {
+  let summary = "A state with some of its rows replaced";
+  let description = [{
+    No GGML operation: what a GGML write through a view of whole rows of a
+    state (a FILL or CPY into a view of it, as llama.cpp zeroes a recurrent
+    state's cell or keeps a step's last states) leaves the state holding.
+    `value` is the write's result, its layout the rows it covers in the
+    state's bytes; `storage` the state before.
+  }];
+  let arguments = (ins AnyRankedTensor:$storage, AnyRankedTensor:$value);
+  let results = (outs AnyRankedTensor:$result);
+  let extraClassDeclaration = [{
+    ::mlir::MutableOperandRange getDpsInitsMutable() {
+      return getStorageMutable();
+    }
+  }];
+}
+
 def Ggml_FlashAttentionExtOp : Ggml_Op<"flash_attention_ext", [Pure, AttrSizedOperandSegments]> {
   let arguments = (ins
     AnyRankedTensor:$query,

@@ -12,8 +12,10 @@
 // CHECK: convert-onnx-to-hip
 // CHECK-NEXT: func.func(
 // CHECK-NEXT: hip-normalize
+// CHECK: hip-recognize-nearest-upsample
 // CHECK: hip-fold-batchnorm
 // CHECK: hip-fold-layer-norm
+// CHECK: hip-fuse-reduce-of-product
 // CHECK: hip-fusion-transform
 // CHECK-NOT: hip-normalize
 // ROCMLIR-NOT: hip-normalize

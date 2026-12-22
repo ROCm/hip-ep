@@ -37,6 +37,21 @@ Human reviewers and GitHub Copilot code review both read this file.
   asserting it.
 - Do not state an approval or merge verdict.
 
+### Follow-up reviews
+
+A review after the first one was requested on purpose, usually after the author
+addressed earlier comments. Keep it focused on what changed.
+
+- Comment on lines the pull request's own diff changed since the previous review.
+  A rebase or a merge of `main` is not a change by the author; do not review code
+  that arrived only through it.
+- Do not repeat a finding from an earlier review thread that is resolved or that
+  the author answered, unless the new code reintroduces the problem. Then cite the
+  earlier thread and the new line.
+- Do not add new hypothetical edge cases to code that did not change since the
+  previous review. Raise a missed problem in unchanged code only when it is a
+  concrete defect from the list above.
+
 ## Functional risk
 
 Say whether live results, control flow, fallback behavior, or the compiled body

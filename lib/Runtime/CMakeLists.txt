@@ -248,6 +248,7 @@ macro(compile_to_bitcode SOURCE_FILE OUTPUT_BC)
             ${CMAKE_CURRENT_SOURCE_DIR}/real/kquant_contract.h
             ${HIP_EP_RUNTIME_COMPONENT_DEPENDS}
             ${CMAKE_SOURCE_DIR}/include/hip/kquant_abi.h
+            ${CMAKE_SOURCE_DIR}/include/hip/moe_route_abi.h
             ${CMAKE_SOURCE_DIR}/lib/Runtime/Kernels/include/hip_custom_kernels.h)
     else()
         list(APPEND COMPILE_FLAGS "-I" "${CMAKE_CURRENT_SOURCE_DIR}/mock")
@@ -287,6 +288,7 @@ macro(compile_to_bitcode SOURCE_FILE OUTPUT_BC)
                 ${CMAKE_SOURCE_DIR}/include/hip/datatype_abi.h
                 ${CMAKE_SOURCE_DIR}/include/hip/qmoe_abi.h
                 ${CMAKE_SOURCE_DIR}/include/hip/bitwise_abi.h
+                ${CMAKE_SOURCE_DIR}/include/hip/elementwise_abi.h
                 ${CMAKE_SOURCE_DIR}/include/hip/init_config_abi.h
                 ${CMAKE_CURRENT_SOURCE_DIR}/runtime_state_internal.h
                 ${CMAKE_CURRENT_SOURCE_DIR}/transient_arena.h
@@ -365,6 +367,7 @@ if(NOT BUILD_MOCK_RUNTIME)
     compile_to_bitcode(real/ngram_hash_mapping.cpp runtime_ngram_hash_mapping.bc)
     compile_to_bitcode(real/reduce_sum.cpp runtime_reduce_sum.bc)
     compile_to_bitcode(real/reduce_mean.cpp runtime_reduce_mean.bc)
+    compile_to_bitcode(real/reduce_qdq.cpp runtime_reduce_qdq.bc)
     compile_to_bitcode(real/reduce_l2.cpp runtime_reduce_l2.bc)
     compile_to_bitcode(real/reduce_max.cpp runtime_reduce_max.bc)
     compile_to_bitcode(real/reduce_min.cpp runtime_reduce_min.bc)
@@ -435,6 +438,7 @@ if(NOT BUILD_MOCK_RUNTIME)
     compile_to_bitcode(real/roi_align.cpp runtime_roi_align.bc)
     compile_to_bitcode(real/global_pool.cpp runtime_global_pool.bc)
     compile_to_bitcode(real/qelementwise.cpp runtime_qelementwise.bc)
+    compile_to_bitcode(real/reduce_product.cpp runtime_reduce_product.bc)
     compile_to_bitcode(real/qmatmul.cpp runtime_qmatmul.bc)
     compile_to_bitcode(real/qgemm.cpp runtime_qgemm.bc)
     compile_to_bitcode(real/qconv.cpp runtime_qconv.bc)
@@ -487,6 +491,7 @@ if(NOT BUILD_MOCK_RUNTIME)
         ${CMAKE_CURRENT_BINARY_DIR}/runtime_ngram_hash_mapping.bc
         ${CMAKE_CURRENT_BINARY_DIR}/runtime_reduce_sum.bc
         ${CMAKE_CURRENT_BINARY_DIR}/runtime_reduce_mean.bc
+        ${CMAKE_CURRENT_BINARY_DIR}/runtime_reduce_qdq.bc
         ${CMAKE_CURRENT_BINARY_DIR}/runtime_reduce_l2.bc
         ${CMAKE_CURRENT_BINARY_DIR}/runtime_reduce_max.bc
         ${CMAKE_CURRENT_BINARY_DIR}/runtime_reduce_min.bc
@@ -553,6 +558,7 @@ if(NOT BUILD_MOCK_RUNTIME)
         ${CMAKE_CURRENT_BINARY_DIR}/runtime_gather_block_quantized.bc
         ${CMAKE_CURRENT_BINARY_DIR}/runtime_qdq.bc
         ${CMAKE_CURRENT_BINARY_DIR}/runtime_qelementwise.bc
+        ${CMAKE_CURRENT_BINARY_DIR}/runtime_reduce_product.bc
         ${CMAKE_CURRENT_BINARY_DIR}/runtime_qmatmul.bc
         ${CMAKE_CURRENT_BINARY_DIR}/runtime_qgemm.bc
         ${CMAKE_CURRENT_BINARY_DIR}/runtime_qconv.bc
@@ -568,11 +574,15 @@ if(NOT BUILD_MOCK_RUNTIME)
         compile_to_bitcode(real/gated_delta_net_ggml.cpp
                            runtime_gated_delta_net_ggml.bc)
         compile_to_bitcode(real/strided_gather.cpp runtime_strided_gather.bc)
+        compile_to_bitcode(real/moe_route.cpp runtime_moe_route.bc)
+        compile_to_bitcode(real/ssm_scan.cpp runtime_ssm_scan.bc)
         list(APPEND RUNTIME_BC_MODULES
             ${CMAKE_CURRENT_BINARY_DIR}/runtime_kquant.bc
             ${CMAKE_CURRENT_BINARY_DIR}/runtime_token_major_gqa.bc
             ${CMAKE_CURRENT_BINARY_DIR}/runtime_gated_delta_net_ggml.bc
-            ${CMAKE_CURRENT_BINARY_DIR}/runtime_strided_gather.bc)
+            ${CMAKE_CURRENT_BINARY_DIR}/runtime_strided_gather.bc
+            ${CMAKE_CURRENT_BINARY_DIR}/runtime_moe_route.bc
+            ${CMAKE_CURRENT_BINARY_DIR}/runtime_ssm_scan.bc)
     endif()
     # Vendor-symbol stubs (see the compile_to_bitcode above) join runtime.bc only
     # when the vendor BLAS/DNN backends are disabled.
