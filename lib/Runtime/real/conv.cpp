@@ -6,9 +6,12 @@
 #include "../hipdnn_ep_runtime.h"
 #include "../op_profile.h"
 #include "../op_state.h"
+#include "dense_gemm.h"
 #include "hip_custom_kernels.h"
-#include "runtime_types.h"
+#include <runtime_types.h>
 
+#include <climits>
+#include <cstdint>
 #include <cstdio>
 
 //===----------------------------------------------------------------------===//
@@ -45,10 +48,77 @@
 namespace {
 
 // Slot payload shared by Conv and ConvTranspose: both ops emit a construct call
-// for their slot, so the symbol has to exist, but neither kernel caches
-// anything. This used to be the MIOpen descriptor/solution table (ConvState in
-// real/miopen.cpp) and outlived it only as an ABI obligation.
-struct ConvState : OpStateT<ConvState> {};
+// for their slot. This used to be the MIOpen descriptor/solution table
+// (ConvState in real/miopen.cpp). Conv keeps whether its 1x1 GEMM route has an
+// exact GEMM LUT point, for the batch it was last asked about.
+struct ConvState : OpStateT<ConvState> {
+  int64_t gemmBatch = -1;
+  bool gemmSelected = false;
+};
+
+// A unit-stride, unpadded, ungrouped fp16 1x1 convolution is, per image, the
+// GEMM Y[Cout][P] = W[Cout][Cin] * X[Cin][P] + bias[Cout] over the P spatial
+// positions, with NCHW as it lies. It runs on the custom dense GEMM (W shared
+// through a zero batch stride, bias as an [Cout][1] C) when that request has an
+// exact general-family LUT point, which only gfx1151's table carries, and the
+// general kernels' 16-byte operand alignment holds. Returns 1 when the caller
+// should keep hip_conv.
+static int conv1x1AsGemm(RuntimeState *state, int32_t op_state_slot,
+                         const void *input, const void *weights,
+                         const void *bias, void *output, int64_t data_type,
+                         int64_t N, int64_t Cin, int64_t Cout, int64_t in0,
+                         int64_t in1, int64_t in2, int64_t out0, int64_t out1,
+                         int64_t out2, int64_t k0, int64_t k1, int64_t k2,
+                         int64_t s0, int64_t s1, int64_t s2, int64_t p0,
+                         int64_t p1, int64_t p2, int64_t dil0, int64_t dil1,
+                         int64_t dil2, int64_t group) {
+  using namespace hipdnn_ep::dense_gemm;
+  if (data_type != HIPDNN_EP_DATATYPE_HALF || group != 1 || k0 != 1 ||
+      k1 != 1 || k2 != 1 || s0 != 1 || s1 != 1 || s2 != 1 || p0 || p1 || p2 ||
+      dil0 != 1 || dil1 != 1 || dil2 != 1 || out0 != in0 || out1 != in1 ||
+      out2 != in2 || !hipdnn_ep_conv1x1_gemm_enabled())
+    return 1;
+  int64_t plane, inBatch, outBatch;
+  if (!multiply(in0, in1, plane) || !multiply(plane, in2, plane) ||
+      !multiply(Cin, plane, inBatch) || !multiply(Cout, plane, outBatch) ||
+      N < 1 || N > 65535 || plane > INT_MAX || Cin > INT_MAX ||
+      Cout > INT_MAX || inBatch % 8 ||
+      ((reinterpret_cast<uintptr_t>(input) |
+        reinterpret_cast<uintptr_t>(weights)) &
+       15))
+    return 1;
+
+  ConvState *cs = ConvState::get_op_state(state, op_state_slot);
+  bool selected;
+  if (cs && cs->gemmBatch == N) {
+    selected = cs->gemmSelected;
+  } else {
+    selected = hip_gemm_general_selected(
+        static_cast<int>(Cout), static_cast<int>(plane), static_cast<int>(Cin),
+        0, 0, 0, static_cast<int>(N), bias != nullptr);
+    if (cs) {
+      cs->gemmBatch = N;
+      cs->gemmSelected = selected;
+    }
+  }
+  if (!selected)
+    return 1;
+
+  size_t bytes;
+  if (!workspaceSize(Cout, plane, Cin, 0, 0, 0, 0, N, bytes) ||
+      (bytes && hipdnn_ep_state_ensure_workspace(state, bytes)))
+    return 1;
+  int rc = launchBatched(
+      hipdnn_ep_state_get_stream(state), weights, input, bias, output, Cout,
+      plane, Cin, 1.0f, bias ? 1.0f : 0.0f, 0, 0, 0, 0, N, 0, inBatch, 0,
+      outBatch, bytes ? hipdnn_ep_state_get_workspace(state) : nullptr, bytes,
+      bias ? Cout : 1, 1);
+  RUNTIME_DEBUG_LOG("[REAL] wrap_conv: 1x1 as GEMM M=%lld N=%lld K=%lld B=%lld "
+                    "rc=%d\n",
+                    (long long)Cout, (long long)plane, (long long)Cin,
+                    (long long)N, rc);
+  return rc ? 1 : 0;
+}
 
 } // namespace
 
@@ -132,11 +202,15 @@ int wrap_conv(RuntimeState *state, int32_t op_state_slot, const void *input,
     return -1;
   }
 
-  // No op state: this kernel caches no solution. Its split-K plans take their
-  // partial-sum workspace from the session's conv scratch, through the callback
-  // below, only when a shape wants one.
-  (void)op_state_slot;
+  if (conv1x1AsGemm(state, op_state_slot, input, weights, bias, output,
+                    data_type, N, Cin, Cout, in0, in1, in2, out0, out1, out2,
+                    k0, k1, k2, s0, s1, s2, p0, p1, p2, dil0, dil1, dil2,
+                    group) == 0)
+    return 0;
 
+  // hip_conv caches no solution. Its split-K plans take their partial-sum
+  // workspace from the session's conv scratch, through the callback below,
+  // only when a shape wants one.
   void *stream = hipdnn_ep_state_get_stream(state);
 
   RUNTIME_DEBUG_LOG(

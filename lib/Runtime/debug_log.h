@@ -158,6 +158,15 @@ inline bool hipdnn_ep_matmul_fold_batch_rows_enabled() {
   return enabled;
 }
 
+// Run an fp16 1x1 convolution as a custom dense GEMM when the GEMM LUT has an
+// exact general-family point for it (see wrap_conv). Default on;
+// HIPDNN_EP_CONV1X1_GEMM=0 keeps hip_conv, which is the A/B control.
+inline bool hipdnn_ep_conv1x1_gemm_enabled() {
+  static const bool enabled =
+      hipdnn_ep::env_enabled_default_on("HIPDNN_EP_CONV1X1_GEMM");
+  return enabled;
+}
+
 // Largest ratio between a Gemm's M and the M an algo was benchmarked at for
 // which wrap_gemm takes that algo over instead of benchmarking again (same N,
 // K, transposes, type and bias epilogue; see reuseFamilyAlgo in gemm.cpp).
