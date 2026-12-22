@@ -56,6 +56,8 @@ bool hipdnn_ep_read_past_sequence_length(RuntimeState *state, void *stream,
 // Internal runtime state structure
 // This struct is opaque to generated code (passed as void*)
 struct RuntimeState {
+  // Borrowed from the GGML backend; shared across compiled graph states.
+  hipdnn_ggml_q40_runner ggml_q40_runner;
   hipStream_t stream;
   hipblasLtHandle_t hipblas_handle;
 

@@ -9,6 +9,7 @@
 #include "PackedMatmulConversion.h"
 #include "hip/Dialect/Ggml/IR/GgmlShapeExpr.h"
 #include "hip/Dialect/Ggml/IR/GgmlSymbols.h"
+#include "hip/ggml_q40_runtime_abi.h"
 #include "mlir/Dialect/Arith/IR/Arith.h"
 #include "mlir/Dialect/Arith/Utils/Utils.h"
 #include "mlir/Dialect/Bufferization/IR/Bufferization.h"
@@ -153,6 +154,23 @@ static LogicalResult packedMatmul(ggml::MulMatOp op, PatternRewriter &rewriter,
                                   const GgmlKQuantFormatInfo &format, int64_t k,
                                   int64_t n) {
   auto resultType = cast<RankedTensorType>(op.getResult().getType());
+  auto module = op->getParentOfType<ModuleOp>();
+  if (format.format == kquant::Format::Q4_0 && module &&
+      module->hasAttr(HIP_GGML_Q40_MATMUL_NBITS_ATTR) &&
+      op.getPrecision() == ggml::ComputePrecision::Default &&
+      op.getHint() == 0) {
+    Value init =
+        createGgmlEmptyTensor(rewriter, op.getLoc(), resultType, input);
+    if (!init)
+      return failure();
+    auto matmul = KQuantMatmulOp::create(
+        rewriter, op.getLoc(), context, input, packed, init,
+        rewriter.getI64IntegerAttr(k), rewriter.getI64IntegerAttr(n),
+        rewriter.getStringAttr("q4_0"));
+    matmul->setAttr(HIP_GGML_Q40_MATMUL_NBITS_ATTR, rewriter.getUnitAttr());
+    rewriter.replaceOp(op, matmul.getResultTensors());
+    return success();
+  }
   Value quantizedActivation = findQ8Activation(input, k, context, op);
   if (quantizedActivation || hasMultipleNativeKQuantConsumers(input, k)) {
     if (!quantizedActivation) {
@@ -535,8 +553,15 @@ struct MulMatToHip final : OpRewritePattern<ggml::MulMatOp> {
         bytesType && bytesType.hasStaticShape() &&
         weightType.getDimSize(0) == 1 && weightType.getDimSize(1) == 1 &&
         !ShapedType::isDynamic(n) && !ShapedType::isDynamic(k);
-    if (staticMatrix && succeeded(tryLowerPackedMatmul(
-                            op, rewriter, *context, cast, packedEncodings))) {
+    auto module = op->getParentOfType<ModuleOp>();
+    const bool preparedQ40 =
+        packedFormat && packedFormat->format == kquant::Format::Q4_0 &&
+        module && module->hasAttr(HIP_GGML_Q40_MATMUL_NBITS_ATTR) &&
+        op.getPrecision() == ggml::ComputePrecision::Default &&
+        op.getHint() == 0;
+    if (staticMatrix && !preparedQ40 &&
+        succeeded(tryLowerPackedMatmul(op, rewriter, *context, cast,
+                                       packedEncodings))) {
       if (cast->use_empty())
         rewriter.eraseOp(cast);
       return success();

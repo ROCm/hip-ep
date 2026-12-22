@@ -18,6 +18,7 @@
 //===----------------------------------------------------------------------===//
 
 #include "hip/Frontend/Ggml/SplitCompiler.h"
+#include "hip/ggml_q40_runtime_abi.h"
 
 #include "hip/Dialect/Ggml/IR/GgmlDialect.h"
 #include "hip/Dialect/Ggml/IR/GgmlLayout.h"
@@ -670,7 +671,8 @@ std::unique_ptr<SplitCapture> captureSplit(const SplitNodes &split,
 }
 
 void compileSplit(const SplitCapture &captured,
-                  const std::string &directoryName, bool dump) {
+                  const std::string &directoryName, bool dump,
+                  bool q40MatmulNbits) {
   const fs::path directory(directoryName);
   fs::create_directories(directory);
 
@@ -699,6 +701,13 @@ void compileSplit(const SplitCapture &captured,
     manager.addPass(mlir::ggml::createGgmlSymbolizeShapesPass());
     if (mlir::failed(manager.run(*module)))
       fail("the compiler cannot derive the split's extents");
+    llvm::raw_string_ostream stream(text);
+    module->print(stream);
+  }
+  if (q40MatmulNbits) {
+    (*module)->setAttr(HIP_GGML_Q40_MATMUL_NBITS_ATTR,
+                       mlir::UnitAttr::get(&context));
+    text.clear();
     llvm::raw_string_ostream stream(text);
     module->print(stream);
   }

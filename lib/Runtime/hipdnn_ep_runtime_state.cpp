@@ -631,6 +631,7 @@ static int initialize_state_handles(RuntimeState **out_state) {
   state->la_mixed_scratch_size = 0;
   state->la_gate_scratch = nullptr;
   state->la_gate_scratch_size = 0;
+  state->ggml_q40_runner = {};
   state->kv_seqlens = nullptr;
   state->kv_seqlens_cap = 0;
   state->zp_unpack_cache = nullptr;
@@ -1573,6 +1574,18 @@ int hipdnn_ep_disk_constant_gather_rows(RuntimeState *state,
     fprintf(stderr, "disk-resident gather: row upload failed\n");
     return -1;
   }
+  return 0;
+}
+
+extern "C"
+#ifdef _WIN32
+    __declspec(dllexport)
+#endif
+        int hipdnn_ep_set_ggml_q40_runner(
+            RuntimeState *state, const hipdnn_ggml_q40_runner *runner) {
+  if (!state)
+    return -1;
+  state->ggml_q40_runner = runner ? *runner : hipdnn_ggml_q40_runner{};
   return 0;
 }
 

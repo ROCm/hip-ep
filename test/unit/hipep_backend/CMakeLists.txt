@@ -66,3 +66,22 @@ if(NOT BUILD_MOCK_RUNTIME AND HIP_EP_ENABLE_LOOM)
   set_tests_properties(HipepBackend.GpuGraph PROPERTIES
     LABELS "gpu" SKIP_RETURN_CODE 77)
 endif()
+# Cache ownership and ordering are checked without a HIP device.
+set(_q40_tests "${PROJECT_SOURCE_DIR}/lib/HipepBackend/q40/tests")
+find_package(Threads REQUIRED)
+add_executable(test-q40-cache
+  "${_q40_tests}/cpu_cache_test.cpp"
+  "${PROJECT_SOURCE_DIR}/lib/HipepBackend/Q40Cache.cpp")
+target_compile_features(test-q40-cache PRIVATE cxx_std_17)
+target_include_directories(test-q40-cache PRIVATE
+  "${_q40_tests}/mock"
+  "${PROJECT_SOURCE_DIR}/lib/HipepBackend"
+  "${PROJECT_SOURCE_DIR}/include"
+  "${PROJECT_SOURCE_DIR}/lib/Runtime/Kernels/include")
+target_link_libraries(test-q40-cache PRIVATE Threads::Threads)
+if(MSVC)
+  target_compile_options(test-q40-cache PRIVATE /UNDEBUG)
+else()
+  target_compile_options(test-q40-cache PRIVATE -UNDEBUG)
+endif()
+add_test(NAME Q40CacheState COMMAND test-q40-cache)

@@ -11,6 +11,10 @@
 
 #include "Graph.h"
 #include "Ops.h"
+#ifdef HIPDNN_EP_GGML_Q40_SEPARATED
+#include "Q40Cache.h"
+#endif
+#include "hip/ggml_q40_runtime_abi.h"
 
 #include "LlvmIrJit.h"
 #include "custom_op_mlir.hpp"
@@ -245,6 +249,8 @@ size_t bytesOf(const SplitDescription::Tensor &t) {
 /// One split's code: the JIT-loaded artifact, its state, and which described
 /// tensor each of its inputs and outputs is.
 struct Compiled {
+  // Kept until this artifact has drained and cleaned up its runtime state.
+  std::shared_ptr<Q40Cache> q40Cache;
   std::unique_ptr<LlvmIrJit> jit;
   /// What it reads its constants through (constants.bin beside the code).
   std::unique_ptr<mlir::hip::DiskFileSystem> files;
@@ -499,6 +505,13 @@ Engine::Engine(int device, const char *cacheDir) : device_(device) {
   const fs::path build =
       board / ("build-" + hashed(compilerIdentity(boardIdentity)));
   cacheDir_ = build.string();
+#ifdef HIPDNN_EP_GGML_Q40_SEPARATED
+  hipDeviceProp_t properties;
+  if (hipGetDeviceProperties(&properties, device_) == hipSuccess &&
+      std::strncmp(properties.gcnArchName, "gfx1151", 7) == 0 &&
+      (properties.gcnArchName[7] == '\0' || properties.gcnArchName[7] == ':'))
+    q40Cache_ = std::make_shared<Q40Cache>(device_);
+#endif
   std::error_code ec;
   fs::create_directories(build, ec);
   pruneBuilds(board, build);
@@ -1065,7 +1078,8 @@ std::shared_ptr<Compiled> Engine::build(const Job &job,
   bool ok = true;
   try {
     CurrentDevice current(device_);
-    capture::compileSplit(captured, work.string(), dumping());
+    capture::compileSplit(captured, work.string(), dumping(),
+                          q40Cache_ != nullptr);
   } catch (const hip::ggml::Error &e) {
     ok = false;
     refused = true;
@@ -1272,6 +1286,24 @@ std::shared_ptr<Compiled> Engine::load(const std::string &directory,
     error = "inference_init failed: " + std::to_string(status);
     return nullptr;
   }
+
+#ifdef HIPDNN_EP_GGML_Q40_SEPARATED
+  if (q40Cache_) {
+    auto attach =
+        code->jit->get_method<int, void *, const hipdnn_ggml_q40_runner *>(
+            abi::kSetGgmlQ40Runner);
+    if (!attach) {
+      error = "the runtime lacks the GGML Q4_0 preparation hook";
+      return nullptr;
+    }
+    code->q40Cache = q40Cache_;
+    const auto runner = q40Cache_->runner();
+    if (attach(code->state, &runner) != 0) {
+      error = "cannot attach the GGML Q4_0 weight cache";
+      return nullptr;
+    }
+  }
+#endif
 
   llvm::Expected<llvm::json::Value> metadataDocument =
       llvm::json::parse(metadataJson());
