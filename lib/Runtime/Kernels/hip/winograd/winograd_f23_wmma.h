@@ -558,8 +558,12 @@ __device__ inline bool winograd_full_tiles_k_in(bool k_whole, Ki ki,
 // past the grid's y size (t_block = y + grid_y * z); the work groups that the
 // z rounding adds return at once.
 //
-// FT: the filter store is the raw g [3, 3, K, C] and the kernel applies G g;
-// otherwise it is T = G g [4, 3, K, C]. U is staged in LDS per channel block.
+// FT: the filter store is the raw g (3 x 3 per (k, c)) and the kernel applies
+// G g; otherwise it is T = G g (4 x 3). The store is blocked by 16 K x 16 C
+// (winograd_weight_kernel.hip), so a work group's step over one channel block
+// reads one contiguous run; the loads of the C-innermost layout touched one
+// 32-byte piece per (row, column, k), which cost more than the WMMAs at a
+// large C. U is staged in LDS per channel block.
 //
 // FULL_TILES and C16 promise a shape class so that the bounds tests fold away
 // (the caller checks the shape): FULL_TILES, a packed NCHW output with an even
@@ -576,10 +580,7 @@ __device__ inline bool winograd_full_tiles_k_in(bool k_whole, Ki ki,
 //
 // The input descriptor is widened by HIP_WINOGRAD_X_GUARD_BYTES on both sides
 // (the first and last tiles' row loads reach 2 bytes before and 4 bytes after
-// the input); the filter descriptor by HIP_WINOGRAD_FILTER_SLACK_BYTES at the
-// end (with an odd C the b128 loads of the last k end past the store, and the
-// per-word range check would drop its last weight). The caller keeps that
-// memory readable, the filter slack zero.
+// the input). The caller keeps that memory readable.
 //
 // CB (channels per WMMA K step), KW (output blocks per group) and SK (waves
 // that split the channel sum) are fixed at the compiled configuration; the
@@ -722,13 +723,14 @@ __device__ void winograd_conv_f23_wmma(F f, Output output, Input x, Weights u,
       2 * x_guard;
   auto x_rsrc = make_oob_buffer_rsrc(x_data, x_byte_count);
 
+  // U layout: [Kp/16, Cp/16, rows * 3, 16 k, 16 c], rows the 4 or 3 of u's
+  // first dimension.
   const auto *u_data = u.data();
-  const uint32_t u_byte_count =
-      static_cast<uint32_t>(u.get_shape().element_space()) * sizeof(half) +
-      HIP_WINOGRAD_FILTER_SLACK_BYTES;
+  const index_int u_rows3 = u.get_shape().lens[0] * 3;
+  const index_int u_cbn = (in_c + 15) / 16;
+  const uint32_t u_byte_count = static_cast<uint32_t>(
+      u_rows3 * ((out_c + 15) / 16) * u_cbn * 256 * sizeof(half));
   auto u_rsrc = make_oob_buffer_rsrc(u_data, u_byte_count);
-  // U layout: [4 or 3, 3, K, C] -- strides for byte offset computation.
-  const auto u_sh = u.get_shape().strides;
 
   const auto cblocks = (in_c + CB - 1) / CB;
 
@@ -808,6 +810,25 @@ __device__ void winograd_conv_f23_wmma(F f, Output output, Input x, Weights u,
       (FULL_TILES or v_wok2) ? 0x05040100u : 0x0c0c0c0cu,
       v_wok3 ? 0x07060302u : 0x0c0c0c0cu};
 
+  // With C16 and four waves or fewer, the row loads of the input take a
+  // per-lane row offset from the channel block's base (the lane's first
+  // channel, tile and row; out of H or an inactive tile far past any
+  // extent) and the wave-uniform channel step in soffset, the channel block
+  // base in the descriptor: no per-load address math in the channel loop.
+  // Measured on gfx1151, the eight-wave instances are faster without it.
+  constexpr bool x_rows_hoisted = C16 and NW <= 4;
+  constexpr int32_t x_row_oob = 0x7ff00000;
+  array<int32_t, 4> x_row_v{};
+  if constexpr (x_rows_hoisted) {
+    const int32_t lane_off =
+        n_off + static_cast<int32_t>(c_off * x_sh[1]) * 2 + hw_off;
+    repeat_c<4>([&](auto i) {
+      x_row_v[i] = (nt_active and hi[i])
+                       ? lane_off + static_cast<int>(i) * sh_b
+                       : x_row_oob;
+    });
+  }
+
   for (index_int cb = cb_start; cb < cb_end; ++cb) {
     const index_int c_base = cb * CB;
 
@@ -845,6 +866,24 @@ __device__ void winograd_conv_f23_wmma(F f, Output output, Input x, Weights u,
         // operands as the single-channel transform (bit-identical),
         // and its outputs are the B operand words.
         array<array<array<vec<uint32_t, 2>, 4>, 8>, v_chunks> raw;
+        if constexpr (x_rows_hoisted) {
+          const int32_t cb_byte =
+              static_cast<int32_t>(c_base * x_sh[1]) * sizeof(half);
+          const auto xc_rsrc = make_oob_buffer_rsrc(
+              reinterpret_cast<const char *>(x_data) + cb_byte,
+              x_byte_count - static_cast<uint32_t>(cb_byte));
+          repeat_c<v_chunks>([&](auto vc_val) {
+            constexpr index_int vc = vc_val;
+            repeat_c<8>([&](auto ci_val) {
+              const int32_t soff = static_cast<int32_t>(
+                  (vc * 16 + index_int{ci_val}) * x_sh[1] * sizeof(half));
+              repeat_c<4>([&](auto i) {
+                raw[vc][ci_val][i] = __builtin_amdgcn_raw_buffer_load_b64(
+                    xc_rsrc, x_row_v[i], soff, 0);
+              });
+            });
+          });
+        } else
         repeat_c<v_chunks>([&](auto vc_val) {
           constexpr index_int vc = vc_val;
           repeat_c<8>([&](auto ci_val) {
@@ -916,10 +955,10 @@ __device__ void winograd_conv_f23_wmma(F f, Output output, Input x, Weights u,
     }
 
     // ---- weight loader (dual mode) ----
-    // FT (full transform): the weight is the raw filter g [3, 3, K, C] (9
-    // halves per (k, c)); load_trows loads it and applies the row transform
-    // T = G*g on the fly. !FT: the weight is the half-transformed T
-    // [4, 3, K, C] (12 halves) and load_trows just loads the 4 T rows. In
+    // FT (full transform): the weight is the raw filter g (9 halves per
+    // (k, c)); load_trows loads it and applies the row transform T = G*g on
+    // the fly. !FT: the weight is the half-transformed T (12 halves) and
+    // load_trows just loads the 4 T rows. In
     // both cases apply_gt then finishes the column transform U = T*G^T at
     // the WMMA dispatch.
     //   T[0,j]=g0; T[1,j]=.5(g0+g1+g2); T[2,j]=.5(g0-g1+g2); T[3,j]=g2  (FT)
@@ -927,13 +966,14 @@ __device__ void winograd_conv_f23_wmma(F f, Output output, Input x, Weights u,
     // Both stores are scaled by HIP_WINOGRAD_FILTER_SCALE, and the T store
     // holds its middle column halved (.5 T1), so that no partial sum here is
     // larger than a weight (the value range note at the input transform).
-    // u_sh strides are [3*K*C, K*C, C, 1] for either first-dim size (3 or
-    // 4). t_off computes a byte offset, load_t does one b128 (8 fp16) load.
+    // t_off computes the byte offset of (row i_g, column j_g, k, c_abs) in
+    // the blocked store, load_t does one b128 (8 fp16) load.
     static_assert(CB % 8 == 0, "CB must be a multiple of 8 for b128 U loads");
     auto t_off = [&](index_int i_g, index_int j_g, index_int k,
                      index_int c_abs) {
       return static_cast<int32_t>(
-          (i_g * u_sh[0] + j_g * u_sh[1] + k * u_sh[2] + c_abs * u_sh[3]) *
+          ((((k / 16) * u_cbn + c_abs / 16) * u_rows3 + i_g * 3 + j_g) * 256 +
+           (k % 16) * 16 + c_abs % 16) *
           sizeof(half));
     };
     auto load_t = [&](int32_t off) {

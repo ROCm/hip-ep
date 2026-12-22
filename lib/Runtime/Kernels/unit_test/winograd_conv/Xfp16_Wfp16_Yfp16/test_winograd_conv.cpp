@@ -718,8 +718,9 @@ Verdict run_case(const Problem &p, const Epilogue &e, int waves, bool supported,
   const size_t in_guard = HIP_WINOGRAD_INPUT_GUARD_BYTES;
   const size_t x_bytes = p.x.size() * sizeof(__half);
   const size_t y_bytes = want.size() * sizeof(__half);
-  const size_t store_bytes = 12 * s.k * s.c * sizeof(__half);
   const size_t slack = HIP_WINOGRAD_FILTER_SLACK_BYTES;
+  const size_t store_bytes =
+      static_cast<size_t>(hip_winograd_f23_store_bytes(s.k, s.c, 0)) - slack;
   const size_t bias_bytes = s.k * sizeof(__half);
   DeviceBytes d_x(x_bytes + 2 * in_guard);
   DeviceBytes d_w(p.w.size() * sizeof(__half));
