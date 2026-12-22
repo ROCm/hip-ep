@@ -40,6 +40,14 @@ HIPEP_BACKEND_API int hipep_backend_abi_version(void) {
   return HIPEP_BACKEND_ABI_VERSION;
 }
 
+HIPEP_BACKEND_API void hipep_backend_prepare(void) {
+  try {
+    hipep_backend::prepareRuntime();
+  } catch (const std::exception &e) {
+    lastError = e.what();
+  }
+}
+
 HIPEP_BACKEND_API hipep_backend_ctx *hipep_backend_open(int device,
                                                         const char *cache_dir) {
   try {

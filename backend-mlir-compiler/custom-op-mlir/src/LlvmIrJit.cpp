@@ -9,9 +9,11 @@
 #include <llvm/ADT/SmallString.h>
 #include <llvm/ADT/StringSwitch.h>
 #include <llvm/Bitcode/BitcodeReader.h>
+#include <llvm/Bitcode/BitcodeWriter.h>
 #include <llvm/ExecutionEngine/JITLink/JITLinkMemoryManager.h>
 #include <llvm/ExecutionEngine/JITSymbol.h>
 #include <llvm/ExecutionEngine/Orc/AbsoluteSymbols.h>
+#include <llvm/ExecutionEngine/Orc/CompileUtils.h>
 #include <llvm/ExecutionEngine/Orc/ExecutionUtils.h>
 #include <llvm/ExecutionEngine/Orc/LLJIT.h>
 #include <llvm/ExecutionEngine/Orc/RTDyldObjectLinkingLayer.h>
@@ -24,7 +26,9 @@
 #include <llvm/Support/MemoryBuffer.h>
 #include <llvm/Support/Path.h>
 #include <llvm/Support/TargetSelect.h>
+#include <llvm/Support/raw_ostream.h>
 #include <llvm/TargetParser/Triple.h>
+#include <llvm/Transforms/Utils/SplitModule.h>
 
 // Plugin-registry accessors (pluginBitcodeBuffers / pluginLibraries /
 // pluginLibraryPaths). Provided by LibHipCompiler, which every host linking
@@ -39,10 +43,12 @@
 extern "C" const unsigned char runtime_bc_data[];
 extern "C" const std::size_t runtime_bc_data_size;
 
+#include <algorithm>
 #include <cstdint>
 #include <mutex>
 #include <new>
 #include <string>
+#include <thread>
 #include <type_traits>
 #include <typeinfo>
 #include <vector>
@@ -615,11 +621,98 @@ std::unique_ptr<llvm::Module> parseAndStamp(llvm::orc::LLJIT &jit,
   return mod;
 }
 
-// The shared JIT, made on first use; null when it cannot be.
-SharedRuntimeJit *sharedRuntimeJit() {
-  static SharedRuntimeJit *shared = []() -> SharedRuntimeJit * {
+// The parts the shared runtime is compiled in, each on a thread: as many as
+// the host has cores, at most eight.
+unsigned runtimeParts() {
+  return std::clamp(std::thread::hardware_concurrency(), 1u, 8u);
+}
+
+// What createSharingRuntime's modules are named with: their compiler tells
+// them from the runtime's by it.
+constexpr llvm::StringLiteral kModelModulePrefix = "model.";
+
+// Compiles the shared JIT's modules, each on the thread that materializes
+// it. A model's module (createSharingRuntime) is host code that hands its
+// tensors to kernels and runtime calls, which run no faster for an
+// optimizing code generator, and compiles in a fraction of the time without
+// one; the runtime's is compiled as it always is.
+class ByModuleCompiler final : public llvm::orc::IRCompileLayer::IRCompiler {
+public:
+  explicit ByModuleCompiler(llvm::orc::JITTargetMachineBuilder jtmb)
+      : IRCompiler(
+            llvm::orc::irManglingOptionsFromTargetOptions(jtmb.getOptions())),
+        runtime_(jtmb), model_(withoutOptimization(jtmb)) {}
+
+  llvm::Expected<std::unique_ptr<llvm::MemoryBuffer>>
+  operator()(llvm::Module &module) override {
+    if (llvm::StringRef(module.getModuleIdentifier())
+            .starts_with(kModelModulePrefix))
+      return model_(module);
+    return runtime_(module);
+  }
+
+private:
+  static llvm::orc::JITTargetMachineBuilder
+  withoutOptimization(llvm::orc::JITTargetMachineBuilder jtmb) {
+    jtmb.setCodeGenOptLevel(llvm::CodeGenOptLevel::None);
+    return jtmb;
+  }
+
+  llvm::orc::ConcurrentIRCompiler runtime_;
+  llvm::orc::ConcurrentIRCompiler model_;
+};
+
+// `module` (in a context of its own) as `parts` modules of a few functions
+// each, each in a context of its own, so that they compile at once. Its
+// local symbols are made hidden external ones, which its other parts link
+// against.
+std::vector<llvm::orc::ThreadSafeModule>
+splitForThreads(llvm::orc::LLJIT &jit, std::unique_ptr<llvm::Module> module,
+                unsigned parts) {
+  std::vector<llvm::orc::ThreadSafeModule> result;
+  const std::string name = module->getModuleIdentifier();
+  unsigned index = 0;
+  llvm::SplitModule(
+      *module, parts,
+      [&](std::unique_ptr<llvm::Module> part) {
+        // Through bitcode: a module cannot leave its context otherwise.
+        llvm::SmallVector<char, 0> bytes;
+        {
+          llvm::raw_svector_ostream out(bytes);
+          llvm::WriteBitcodeToFile(*part, out);
+        }
+        auto context = std::make_unique<llvm::LLVMContext>();
+        auto reparsed = parseAndStamp(
+            jit, *context, llvm::StringRef(bytes.data(), bytes.size()),
+            name + "#" + std::to_string(index++));
+        if (reparsed)
+          result.emplace_back(std::move(reparsed), std::move(context));
+      },
+      /*PreserveLocals=*/false);
+  if (result.size() != index)
+    result.clear();
+  return result;
+}
+
+// The shared JIT and the libraries its modules link against, made on first
+// use; null when it cannot be. Loading a library may run its constructors - a
+// kernel library's registering its code with HIP, under the loader's lock -
+// which must not race the HIP calls of the thread that asks: that thread
+// loads them, and only the runtime's compile goes elsewhere.
+llvm::orc::LLJIT *sharedJitWithLibraries() {
+  static llvm::orc::LLJIT *shared = []() -> llvm::orc::LLJIT * {
     ensureLLVMNativeTargetInitialized();
-    auto jit_or_err = makeLLJITBuilder().create();
+    llvm::orc::LLJITBuilder builder = makeLLJITBuilder();
+    // The runtime in parts compiled on threads of their own; and each
+    // module made by createSharingRuntime by its compiler.
+    builder.setNumCompileThreads(runtimeParts());
+    builder.setCompileFunctionCreator(
+        [](llvm::orc::JITTargetMachineBuilder jtmb)
+            -> llvm::Expected<
+                std::unique_ptr<llvm::orc::IRCompileLayer::IRCompiler>> {
+          return std::make_unique<ByModuleCompiler>(std::move(jtmb));
+        });
+    auto jit_or_err = builder.create();
     if (!jit_or_err) {
       LOG(ERROR) << "LlvmIrJit: LLJITBuilder failed: "
                  << llvm::toString(jit_or_err.takeError());
@@ -639,31 +732,54 @@ SharedRuntimeJit *sharedRuntimeJit() {
     }
     if (!installSearchGenerators(*jit))
       return nullptr;
+    return jit.release();
+  }();
+  return shared;
+}
+
+// The shared JIT with the runtime compiled and initialized, made on first
+// use; null when it cannot be.
+SharedRuntimeJit *sharedRuntimeJit() {
+  static SharedRuntimeJit *shared = []() -> SharedRuntimeJit * {
+    llvm::orc::LLJIT *jit = sharedJitWithLibraries();
+    if (jit == nullptr)
+      return nullptr;
     if (runtime_bc_data_size == 0) {
       LOG(ERROR) << "LlvmIrJit: embedded runtime.bc is empty";
       return nullptr;
     }
 
-    // runtime.bc and plugin bitcode share one LLVMContext, as create() has it.
-    auto context = std::make_unique<llvm::LLVMContext>();
-    std::vector<std::unique_ptr<llvm::Module>> modules;
-    modules.push_back(parseAndStamp(
-        *jit, *context,
-        llvm::StringRef(reinterpret_cast<const char *>(runtime_bc_data),
-                        runtime_bc_data_size),
-        "runtime.bc"));
+    // runtime.bc in parts, and plugin bitcode, each in a context of its own:
+    // modules of one context compile one at a time.
+    std::vector<llvm::orc::ThreadSafeModule> modules;
+    {
+      auto context = std::make_unique<llvm::LLVMContext>();
+      auto runtime = parseAndStamp(
+          *jit, *context,
+          llvm::StringRef(reinterpret_cast<const char *>(runtime_bc_data),
+                          runtime_bc_data_size),
+          "runtime.bc");
+      if (!runtime)
+        return nullptr;
+      modules = splitForThreads(*jit, std::move(runtime), runtimeParts());
+      if (modules.empty()) {
+        LOG(ERROR) << "LlvmIrJit: runtime.bc cannot be split";
+        return nullptr;
+      }
+    }
     unsigned idx = 0;
-    for (const auto &buf : ::hip::compiler::pluginBitcodeBuffers())
-      modules.push_back(parseAndStamp(
+    for (const auto &buf : ::hip::compiler::pluginBitcodeBuffers()) {
+      auto context = std::make_unique<llvm::LLVMContext>();
+      auto plugin = parseAndStamp(
           *jit, *context,
           llvm::StringRef(static_cast<const char *>(buf.data), buf.sizeBytes),
-          "plugin." + std::to_string(idx++) + ".bc"));
-    auto tsc = llvm::orc::ThreadSafeContext(std::move(context));
-    for (auto &module : modules) {
-      if (!module)
+          "plugin." + std::to_string(idx++) + ".bc");
+      if (!plugin)
         return nullptr;
-      if (auto err = jit->addIRModule(
-              llvm::orc::ThreadSafeModule(std::move(module), tsc))) {
+      modules.emplace_back(std::move(plugin), std::move(context));
+    }
+    for (auto &module : modules) {
+      if (auto err = jit->addIRModule(std::move(module))) {
         LOG(ERROR) << "LlvmIrJit: addIRModule(runtime) failed: "
                    << llvm::toString(std::move(err));
         return nullptr;
@@ -681,7 +797,7 @@ SharedRuntimeJit *sharedRuntimeJit() {
       delete result;
       return nullptr;
     }
-    result->jit = std::move(jit);
+    result->jit.reset(jit);
     return result;
   }();
   return shared;
@@ -920,6 +1036,12 @@ LlvmIrJit::create(const std::vector<uint8_t> &bitcode,
   return result;
 }
 
+bool LlvmIrJit::loadSharedRuntimeLibraries() {
+  return sharedJitWithLibraries() != nullptr;
+}
+
+bool LlvmIrJit::prepareSharedRuntime() { return sharedRuntimeJit() != nullptr; }
+
 std::unique_ptr<LlvmIrJit>
 LlvmIrJit::createSharingRuntime(const std::vector<uint8_t> &bitcode,
                                 const std::string &module_name) {
@@ -934,7 +1056,7 @@ LlvmIrJit::createSharingRuntime(const std::vector<uint8_t> &bitcode,
       jit, *context,
       llvm::StringRef(reinterpret_cast<const char *>(bitcode.data()),
                       bitcode.size()),
-      module_name);
+      (kModelModulePrefix + module_name).str());
   if (!module)
     return nullptr;
 

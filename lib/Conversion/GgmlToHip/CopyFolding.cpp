@@ -138,7 +138,10 @@ struct GatherRowsBeforeSlice final : OpRewritePattern<GatherOp> {
           gather, "the slice does not keep the gathered dimension whole");
 
     Location loc = gather.getLoc();
-    Value rows = tensor::DimOp::create(rewriter, loc, gather.getIndices(), 0);
+    // A static count stays an attribute: the gather and the slice keep the
+    // static extent the original result has.
+    OpFoldResult rows =
+        tensor::getMixedSize(rewriter, loc, gather.getIndices(), 0);
     SmallVector<OpFoldResult> wholeSizes =
         tensor::getMixedSizes(rewriter, loc, slice.getSource());
     wholeSizes[axis] = rows;
