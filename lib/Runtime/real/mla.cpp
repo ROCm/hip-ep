@@ -285,10 +285,11 @@ int valid_rows(RuntimeState *state, hipStream_t stream, const void *kv_seqlen,
   return 0;
 }
 
-int prepare_weights(MlaState *ms, hipStream_t stream, const void *k_b,
-                    const void *v_b, const void *k_s, const void *v_s,
-                    const void *k_z, const void *v_z, int64_t H, int64_t L,
-                    int64_t dn, int64_t R, int64_t dv, int64_t block) {
+int prepare_weights(RuntimeState *state, MlaState *ms, hipStream_t stream,
+                    const void *k_b, const void *v_b, const void *k_s,
+                    const void *v_s, const void *k_z, const void *v_z,
+                    int64_t H, int64_t L, int64_t dn, int64_t R, int64_t dv,
+                    int64_t block) {
   if (ms->k_src == k_b && ms->v_src == v_b && ms->ks_src == k_s &&
       ms->vs_src == v_s && ms->kz_src == k_z && ms->vz_src == v_z)
     return 0;
@@ -309,11 +310,13 @@ int prepare_weights(MlaState *ms, hipStream_t stream, const void *k_b,
       // fp16 ones, which are only needed here.
       void *zp_fp16 = nullptr;
       if (hipMalloc(dst, static_cast<size_t>(H * n * L) * 2) != hipSuccess ||
-          (zp && (hipMalloc(zdst, static_cast<size_t>(H * n * blocks)) !=
-                      hipSuccess ||
-                  hipMalloc(&zp_fp16, static_cast<size_t>(H * n * blocks) *
-                                          2) != hipSuccess))) {
-        (void)hipFree(zp_fp16);
+          (zp &&
+           (hipMalloc(zdst, static_cast<size_t>(H * n * blocks)) !=
+                hipSuccess ||
+            hipdnn_ep_state_device_alloc(
+                state, &zp_fp16, static_cast<size_t>(H * n * blocks) * 2) !=
+                hipSuccess))) {
+        (void)hipdnn_ep_state_device_free(state, zp_fp16);
         return -1;
       }
       (void)hipGetLastError();
@@ -327,8 +330,8 @@ int prepare_weights(MlaState *ms, hipStream_t stream, const void *k_b,
                                       static_cast<int>(L),
                                       static_cast<int>(block));
       const hipError_t err = hipGetLastError();
-      if (zp_fp16 && (hipStreamSynchronize(stream) != hipSuccess ||
-                      hipFree(zp_fp16) != hipSuccess))
+      // The free synchronizes the device, so the dequantization is done.
+      if (zp_fp16 && hipdnn_ep_state_device_free(state, zp_fp16) != hipSuccess)
         return -1;
       if (err != hipSuccess) {
         fprintf(stderr, "mla_attention: weight dequantization failed: %s\n",
@@ -396,7 +399,7 @@ static int mla_attention(RuntimeState *state, int op_state_slot, void *query,
   if (!stream)
     return -1;
   std::lock_guard<std::mutex> lock(ms->mu);
-  if (prepare_weights(ms, stream, k_b, v_b, k_b_scales, v_b_scales,
+  if (prepare_weights(state, ms, stream, k_b, v_b, k_b_scales, v_b_scales,
                       k_b_zero_points, v_b_zero_points, H, L, dn, R, dv,
                       block_size) != 0) {
     fprintf(stderr, "wrap_mla_attention: weight preparation failed\n");
