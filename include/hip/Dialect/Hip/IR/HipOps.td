@@ -708,6 +708,11 @@ def Hip_ConvOp : Hip_DpsOp_AutoReifyInfer<
     - pads: Array of padding values [top, left, bottom, right]
     - dilations: Array of dilation values [H, W]
     - group: Number of groups for grouped convolution
+    - input_channels_last: the input is laid out [N, D_1, ..., D_k, C]
+      instead of [N, C, D_1, ..., D_k]; weights and output keep their layout.
+      Only `hip-fusion-transform` sets it, on an ungrouped 1x1 convolution with
+      unit stride and no padding or dilation whose input was a channels-last
+      tensor transposed to channels-first.
 
     Example:
     ```mlir
@@ -731,7 +736,8 @@ def Hip_ConvOp : Hip_DpsOp_AutoReifyInfer<
     I64ArrayAttr:$strides,
     I64ArrayAttr:$pads,
     I64ArrayAttr:$dilations,
-    I64Attr:$group
+    I64Attr:$group,
+    UnitAttr:$input_channels_last
   );
 
   let assemblyFormat = [{
@@ -740,6 +746,8 @@ def Hip_ConvOp : Hip_DpsOp_AutoReifyInfer<
     `outs` `(` $output `:` type($output) `)`
     attr-dict (`:` type($result_tensors)^ )?
   }];
+
+  let hasVerifier = 1;
 
   let extraClassDeclaration = [{
     ::mlir::Value generateOpStateInit(::mlir::OpBuilder &builder,

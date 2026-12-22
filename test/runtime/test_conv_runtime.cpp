@@ -35,9 +35,12 @@ struct Gemm {
   void *y = nullptr;
 };
 struct Capture {
-  int convs = 0, queries = 0, launches = 0;
-  int selected = 1, launchStatus = 0;
-  int queryM = 0, queryN = 0, queryK = 0, queryBatches = 0, queryRowBias = -1;
+  int convs = 0, queries = 0, launches = 0, tiled = 0, generic = 0;
+  int selected = 1, launchStatus = 0, tiledStatus = 0;
+  int queryM = 0, queryN = 0, queryK = 0, queryTb = -1, queryBatches = 0,
+      queryRowBias = -1;
+  int64_t tiledBatch = 0, tiledRows = 0, tiledCols = 0;
+  const void *convInput = nullptr;
   Gemm gemm;
 } cap;
 int stateToken = 0, streamToken = 0;
@@ -61,6 +64,14 @@ int conv(int64_t dtype = HIPDNN_EP_DATATYPE_HALF, int64_t k = 1, int64_t s = 1,
   return wrap_conv(state(), 0, in, w.data(), b, y.data(), dtype, 2, N, 16, 8, 4,
                    2, 1, out0, out1, 1, k, k, 1, s, s, 1, p, p, 0, 1, 1, 1,
                    group);
+}
+
+// The same convolution with its input laid out [N, 4, 2, 16].
+int convChannelsLast() {
+  return wrap_conv_channels_last_input(
+      state(), 0, x.data(), w.data(), bias.data(), y.data(),
+      HIPDNN_EP_DATATYPE_HALF, 2, 2, 16, 8, 4, 2, 1, 4, 2, 1, 1, 1, 1, 1, 1, 1,
+      0, 0, 0, 1, 1, 1, 1);
 }
 } // namespace
 
@@ -109,18 +120,34 @@ void op_profile_add_pending(OpProfileState *, const std::string &,
                             const std::string &, int, double, int64_t, double) {
 }
 
-extern "C" int hip_conv(void *, const void *, const void *, const void *,
+extern "C" int hip_conv(void *, const void *input, const void *, const void *,
                         void *, int, int, int64_t, int64_t, int64_t, int64_t,
                         int64_t, int64_t, int64_t, int64_t, int64_t, int64_t,
                         int64_t, int64_t, int64_t, int64_t, int64_t, int64_t,
                         int64_t, int64_t, int64_t, int64_t, int64_t, int64_t,
                         hip_conv_workspace_fn, void *) {
   ++cap.convs;
+  cap.convInput = input;
   return 0;
 }
-extern "C" int hip_gemm_general_selected(int m, int n, int k, int, int, int,
+extern "C" int hip_transpose_2d_tiled(void *, const void *, void *,
+                                      int64_t batch, int64_t rows, int64_t cols,
+                                      int) {
+  ++cap.tiled;
+  cap.tiledBatch = batch;
+  cap.tiledRows = rows;
+  cap.tiledCols = cols;
+  return cap.tiledStatus;
+}
+extern "C" int hip_transpose(void *, const void *, void *, int64_t,
+                             const int64_t *, const int64_t *, int64_t, int) {
+  ++cap.generic;
+  return 0;
+}
+extern "C" int hip_gemm_general_selected(int m, int n, int k, int, int tb, int,
                                          int batches, int row_bias) {
   ++cap.queries;
+  cap.queryTb = tb;
   cap.queryM = m;
   cap.queryN = n;
   cap.queryK = k;
@@ -208,12 +235,51 @@ static void testGemmFailureFallsBackToHipConv() {
   CHECK(cap.launches == 1 && cap.convs == 1);
 }
 
+static void testChannelsLastInput() {
+  hipdnn_ep_op_state_construct_conv(state(), 0);
+  reset();
+  CHECK(convChannelsLast() == 0);
+  CHECK(cap.launches == 1 && cap.convs == 0 && cap.tiled == 0);
+  CHECK(cap.queryM == 8 && cap.queryN == 8 && cap.queryK == 16 &&
+        cap.queryTb == 1);
+  // Y[n] = W * X[n]^T with X[n] stored [P][Cin].
+  const Gemm &g = cap.gemm;
+  CHECK(g.m == 8 && g.n == 8 && g.k == 16 && g.ta == 0 && g.tb == 1);
+  CHECK(g.sa == 0 && g.sb == 16 * 8 && g.sy == 8 * 8 && g.crows == 8 &&
+        g.ccols == 1 && g.batches == 2);
+
+  // No LUT point: transpose to channels-first in the workspace, then hip_conv.
+  cap.selected = 0;
+  hipdnn_ep_op_state_construct_conv(state(), 0);
+  reset();
+  CHECK(convChannelsLast() == 0);
+  CHECK(cap.launches == 0 && cap.tiled == 1 && cap.generic == 0 &&
+        cap.convs == 1);
+  CHECK(cap.tiledBatch == 2 && cap.tiledRows == 8 && cap.tiledCols == 16);
+  CHECK(cap.convInput == scratch.data());
+  reset();
+  cap.tiledStatus = 1;
+  CHECK(convChannelsLast() == 0);
+  CHECK(cap.tiled == 1 && cap.generic == 1 && cap.convs == 1);
+  cap.selected = 1;
+  hipdnn_ep_op_state_construct_conv(state(), 0);
+
+  // Anything but a plain 1x1 is rejected.
+  reset();
+  CHECK(wrap_conv_channels_last_input(
+            state(), 0, x.data(), w.data(), bias.data(), y.data(),
+            HIPDNN_EP_DATATYPE_HALF, 2, 2, 16, 8, 4, 2, 1, 4, 2, 1, 3, 3, 1, 1,
+            1, 1, 1, 1, 0, 1, 1, 1, 1) == -1);
+  CHECK(cap.launches == 0 && cap.convs == 0);
+}
+
 int main() {
   hipdnn_ep_op_state_construct_conv(state(), 0);
   testEligibleRunsAsGemm();
   testQueryIsCachedPerBatch();
   testKeepsHipConv();
   testGemmFailureFallsBackToHipConv();
+  testChannelsLastInput();
   if (failures)
     return 1;
   std::printf("conv runtime tests passed\n");

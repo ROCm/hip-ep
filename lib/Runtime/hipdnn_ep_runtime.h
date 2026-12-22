@@ -844,6 +844,18 @@ int wrap_conv(RuntimeState *state, int32_t op_state_slot, const void *input,
               int64_t p2, int64_t dil0, int64_t dil1, int64_t dil2,
               int64_t group);
 
+// wrap_conv for a hip.conv with input_channels_last: the same arguments, with
+// the input laid out [N, in0, in1, in2, Cin]. Only an ungrouped 1x1
+// convolution with unit stride and no padding or dilation is accepted.
+int wrap_conv_channels_last_input(
+    RuntimeState *state, int32_t op_state_slot, const void *input,
+    const void *weights, const void *bias, void *output, int64_t data_type,
+    int64_t spatial_rank, int64_t N, int64_t Cin, int64_t Cout, int64_t in0,
+    int64_t in1, int64_t in2, int64_t out0, int64_t out1, int64_t out2,
+    int64_t k0, int64_t k1, int64_t k2, int64_t s0, int64_t s1, int64_t s2,
+    int64_t p0, int64_t p1, int64_t p2, int64_t dil0, int64_t dil1,
+    int64_t dil2, int64_t group);
+
 // Transposed convolution (deconvolution) wrapper. Runs on the in-tree
 // hip_conv_transpose kernel, so neither convolution direction calls MIOpen.
 // Follows the opaque RuntimeState pattern - extracts the stream internally.

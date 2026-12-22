@@ -828,6 +828,34 @@ static bool isContiguousAtBase(MemRefType type) {
   return true;
 }
 
+LogicalResult ConvOp::verify() {
+  if (!getInputChannelsLast())
+    return success();
+  auto input = cast<ShapedType>(getInput().getType());
+  auto weights = cast<ShapedType>(getWeights().getType());
+  if (!input.hasRank() || !weights.hasRank() ||
+      input.getRank() != weights.getRank())
+    return emitOpError("input_channels_last requires ranked input and "
+                       "weights of the same rank");
+  auto allEqual = [](ArrayAttr attr, int64_t value) {
+    return llvm::all_of(attr, [&](Attribute a) {
+      return cast<IntegerAttr>(a).getInt() == value;
+    });
+  };
+  if (getGroup() != 1 || !allEqual(getKernelShape(), 1) ||
+      !allEqual(getStrides(), 1) || !allEqual(getPads(), 0) ||
+      !allEqual(getDilations(), 1))
+    return emitOpError("input_channels_last requires an ungrouped 1x1 "
+                       "convolution with unit stride and no padding or "
+                       "dilation");
+  int64_t c = input.getDimSize(input.getRank() - 1);
+  int64_t wc = weights.getDimSize(1);
+  if (!ShapedType::isDynamic(c) && !ShapedType::isDynamic(wc) && c != wc)
+    return emitOpError("input_channels_last requires the input's last "
+                       "dimension to be the weights' input channels");
+  return success();
+}
+
 LogicalResult WinogradConvOp::verify() {
   auto shaped = [](Value v) { return cast<ShapedType>(v.getType()); };
   ShapedType input = shaped(getInput()), weights = shaped(getWeights()),

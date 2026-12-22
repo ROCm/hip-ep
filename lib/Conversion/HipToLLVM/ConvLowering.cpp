@@ -45,6 +45,10 @@ namespace {
 // four buffers. That is guaranteed by the host-side typing rule in
 // OnnxToHip::ConvConversion, which allocates the output with
 // `resultType.getElementType()` and requires the operands to match.
+//
+// With `input_channels_last` the input is [N, D_1..D_k, C]: Cin is its last
+// extent, the input extents are its middle ones, and the call goes to
+// wrap_conv_channels_last_input, which takes the same arguments.
 struct ConvOpLowering : public ConvertOpToLLVMPattern<ConvOp> {
   using ConvertOpToLLVMPattern::ConvertOpToLLVMPattern;
 
@@ -91,11 +95,14 @@ struct ConvOpLowering : public ConvertOpToLLVMPattern<ConvOp> {
              << rank << ", " << weightsType.getRank() << ", "
              << outputType.getRank() << ")";
     const int64_t spatialRank = rank - 2;
+    const bool channelsLast = op.getInputChannelsLast();
+    const int64_t inputCAxis = channelsLast ? rank - 1 : 1;
+    const int64_t inputSpatialAxis = channelsLast ? 1 : 2;
 
     Value inputN =
         getMemRefDimSize(inputType, 0, adaptor.getInput(), rewriter, loc);
-    Value inputC =
-        getMemRefDimSize(inputType, 1, adaptor.getInput(), rewriter, loc);
+    Value inputC = getMemRefDimSize(inputType, inputCAxis, adaptor.getInput(),
+                                    rewriter, loc);
     // Output channels are the weight tensor's first dim.
     Value weightsK =
         getMemRefDimSize(weightsType, 0, adaptor.getWeights(), rewriter, loc);
@@ -104,8 +111,8 @@ struct ConvOpLowering : public ConvertOpToLLVMPattern<ConvOp> {
     SmallVector<Value, 3> inDims, outDims;
     for (int64_t i : llvm::seq<int64_t>(0, 3)) {
       if (i < spatialRank) {
-        inDims.push_back(getMemRefDimSize(inputType, 2 + i, adaptor.getInput(),
-                                          rewriter, loc));
+        inDims.push_back(getMemRefDimSize(inputType, inputSpatialAxis + i,
+                                          adaptor.getInput(), rewriter, loc));
         outDims.push_back(getMemRefDimSize(outputType, 2 + i,
                                            adaptor.getOutput(), rewriter, loc));
       } else {
@@ -169,7 +176,8 @@ struct ConvOpLowering : public ConvertOpToLLVMPattern<ConvOp> {
     paramTypes.append(19, i64Type);
 
     FailureOr<LLVM::LLVMFuncOp> funcOp = LLVM::lookupOrCreateFn(
-        rewriter, module, kWrapConv, paramTypes, i32Type);
+        rewriter, module, channelsLast ? kWrapConvChannelsLastInput : kWrapConv,
+        paramTypes, i32Type);
     if (failed(funcOp))
       return failure();
 

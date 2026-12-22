@@ -61,17 +61,19 @@ struct ConvState : OpStateT<ConvState> {
 // positions, with NCHW as it lies. It runs on the custom dense GEMM (W shared
 // through a zero batch stride, bias as an [Cout][1] C) when that request has an
 // exact general-family LUT point, which only gfx1151's table carries, and the
-// general kernels' 16-byte operand alignment holds. Returns 1 when the caller
+// general kernels' 16-byte operand alignment holds. A channels-last input,
+// X[P][Cin] per image, is read transposed (transB). Returns 1 when the caller
 // should keep hip_conv.
 static int conv1x1AsGemm(RuntimeState *state, int32_t op_state_slot,
-                         const void *input, const void *weights,
-                         const void *bias, void *output, int64_t data_type,
-                         int64_t N, int64_t Cin, int64_t Cout, int64_t in0,
-                         int64_t in1, int64_t in2, int64_t out0, int64_t out1,
-                         int64_t out2, int64_t k0, int64_t k1, int64_t k2,
-                         int64_t s0, int64_t s1, int64_t s2, int64_t p0,
-                         int64_t p1, int64_t p2, int64_t dil0, int64_t dil1,
-                         int64_t dil2, int64_t group) {
+                         bool channelsLast, const void *input,
+                         const void *weights, const void *bias, void *output,
+                         int64_t data_type, int64_t N, int64_t Cin,
+                         int64_t Cout, int64_t in0, int64_t in1, int64_t in2,
+                         int64_t out0, int64_t out1, int64_t out2, int64_t k0,
+                         int64_t k1, int64_t k2, int64_t s0, int64_t s1,
+                         int64_t s2, int64_t p0, int64_t p1, int64_t p2,
+                         int64_t dil0, int64_t dil1, int64_t dil2,
+                         int64_t group) {
   using namespace hipdnn_ep::dense_gemm;
   if (data_type != HIPDNN_EP_DATATYPE_HALF || group != 1 || k0 != 1 ||
       k1 != 1 || k2 != 1 || s0 != 1 || s1 != 1 || s2 != 1 || p0 || p1 || p2 ||
@@ -95,7 +97,7 @@ static int conv1x1AsGemm(RuntimeState *state, int32_t op_state_slot,
   } else {
     selected = hip_gemm_general_selected(
         static_cast<int>(Cout), static_cast<int>(plane), static_cast<int>(Cin),
-        0, 0, 0, static_cast<int>(N), bias != nullptr);
+        0, channelsLast, 0, static_cast<int>(N), bias != nullptr);
     if (cs) {
       cs->gemmBatch = N;
       cs->gemmSelected = selected;
@@ -105,18 +107,19 @@ static int conv1x1AsGemm(RuntimeState *state, int32_t op_state_slot,
     return 1;
 
   size_t bytes;
-  if (!workspaceSize(Cout, plane, Cin, 0, 0, 0, 0, N, bytes) ||
+  const int64_t tb = channelsLast ? 1 : 0;
+  if (!workspaceSize(Cout, plane, Cin, 0, tb, 0, 0, N, bytes) ||
       (bytes && hipdnn_ep_state_ensure_workspace(state, bytes)))
     return 1;
   int rc = launchBatched(
       hipdnn_ep_state_get_stream(state), weights, input, bias, output, Cout,
-      plane, Cin, 1.0f, bias ? 1.0f : 0.0f, 0, 0, 0, 0, N, 0, inBatch, 0,
+      plane, Cin, 1.0f, bias ? 1.0f : 0.0f, 0, tb, 0, 0, N, 0, inBatch, 0,
       outBatch, bytes ? hipdnn_ep_state_get_workspace(state) : nullptr, bytes,
       bias ? Cout : 1, 1);
   RUNTIME_DEBUG_LOG("[REAL] wrap_conv: 1x1 as GEMM M=%lld N=%lld K=%lld B=%lld "
-                    "rc=%d\n",
+                    "tb=%lld rc=%d\n",
                     (long long)Cout, (long long)plane, (long long)Cin,
-                    (long long)N, rc);
+                    (long long)N, (long long)tb, rc);
   return rc ? 1 : 0;
 }
 
@@ -202,7 +205,7 @@ int wrap_conv(RuntimeState *state, int32_t op_state_slot, const void *input,
     return -1;
   }
 
-  if (conv1x1AsGemm(state, op_state_slot, input, weights, bias, output,
+  if (conv1x1AsGemm(state, op_state_slot, false, input, weights, bias, output,
                     data_type, N, Cin, Cout, in0, in1, in2, out0, out1, out2,
                     k0, k1, k2, s0, s1, s2, p0, p1, p2, dil0, dil1, dil2,
                     group) == 0)
@@ -236,5 +239,86 @@ int wrap_conv(RuntimeState *state, int32_t op_state_slot, const void *input,
   }
 
   RUNTIME_DEBUG_LOG("[REAL] wrap_conv: completed successfully\n");
+  return 0;
+}
+
+// wrap_conv's arguments for a hip.conv with input_channels_last: the input is
+// [N, in0, in1, in2, Cin], and the compiler emits it only for an ungrouped 1x1
+// convolution with unit stride and no padding or dilation. The GEMM route reads
+// that layout directly. Otherwise the input is transposed to [N, Cin, in...] in
+// the session workspace and hip_conv runs as wrap_conv would; hip_conv's own
+// scratch is the separate conv scratch.
+int wrap_conv_channels_last_input(
+    RuntimeState *state, int32_t op_state_slot, const void *input,
+    const void *weights, const void *bias, void *output, int64_t data_type,
+    int64_t spatial_rank, int64_t N, int64_t Cin, int64_t Cout, int64_t in0,
+    int64_t in1, int64_t in2, int64_t out0, int64_t out1, int64_t out2,
+    int64_t k0, int64_t k1, int64_t k2, int64_t s0, int64_t s1, int64_t s2,
+    int64_t p0, int64_t p1, int64_t p2, int64_t dil0, int64_t dil1,
+    int64_t dil2, int64_t group) {
+  OP_PROFILE(
+      "conv",
+      [&] {
+        char b[128];
+        snprintf(b, sizeof(b),
+                 "%lldx[%lld,%lld,%lld]x%lld,k=%lldx[1,1,1],g=1,%s,"
+                 "channels_last",
+                 (long long)N, (long long)in0, (long long)in1, (long long)in2,
+                 (long long)Cin, (long long)Cout,
+                 hipdnn_ep_datatype_name(data_type));
+        return std::string(b);
+      },
+      state);
+
+  using namespace hipdnn_ep::dense_gemm;
+  int hip_dtype = hipdnn_ep_to_hip_dtype(data_type);
+  int64_t plane, count;
+  if (!state || !input || !weights || !output || spatial_rank < 1 ||
+      spatial_rank > 3 || hip_dtype < 0 || group != 1 || k0 != 1 || k1 != 1 ||
+      k2 != 1 || s0 != 1 || s1 != 1 || s2 != 1 || p0 || p1 || p2 || dil0 != 1 ||
+      dil1 != 1 || dil2 != 1 || out0 != in0 || out1 != in1 || out2 != in2 ||
+      !multiply(in0, in1, plane) || !multiply(plane, in2, plane) ||
+      !multiply(N, plane, count) || !multiply(count, Cin, count)) {
+    fprintf(stderr, "error: [REAL] wrap_conv_channels_last_input: invalid "
+                    "arguments or not a plain 1x1 convolution\n");
+    return -1;
+  }
+
+  if (conv1x1AsGemm(state, op_state_slot, true, input, weights, bias, output,
+                    data_type, N, Cin, Cout, in0, in1, in2, out0, out1, out2,
+                    k0, k1, k2, s0, s1, s2, p0, p1, p2, dil0, dil1, dil2,
+                    group) == 0)
+    return 0;
+
+  const int elem =
+      hip_dtype == HIP_DTYPE_FLOAT32 || hip_dtype == HIP_DTYPE_INT32 ? 4 : 2;
+  size_t bytes;
+  if (!byteSize(count, elem, bytes) ||
+      hipdnn_ep_state_ensure_workspace(state, bytes)) {
+    fprintf(stderr, "error: [REAL] wrap_conv_channels_last_input: no "
+                    "workspace for the channels-first input\n");
+    return -1;
+  }
+  void *stream = hipdnn_ep_state_get_stream(state);
+  void *channelsFirst = hipdnn_ep_state_get_workspace(state);
+  // [N][P][Cin] -> [N][Cin][P].
+  int rc =
+      hip_transpose_2d_tiled(stream, input, channelsFirst, N, plane, Cin, elem);
+  if (rc == 1) {
+    const int64_t shape[3] = {N, plane, Cin}, perm[3] = {0, 2, 1};
+    rc = hip_transpose(stream, input, channelsFirst, 3, shape, perm, count,
+                       elem);
+  }
+  if (rc == 0)
+    rc = hip_conv(stream, channelsFirst, weights, bias, output, hip_dtype,
+                  static_cast<int>(spatial_rank), N, Cin, Cout, in0, in1, in2,
+                  out0, out1, out2, 1, 1, 1, 1, 1, 1, 0, 0, 0, 1, 1, 1, 1,
+                  conv_workspace, state);
+  if (rc != 0) {
+    fprintf(stderr,
+            "error: [REAL] wrap_conv_channels_last_input: launch failed (%d)\n",
+            rc);
+    return -1;
+  }
   return 0;
 }
