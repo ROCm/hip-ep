@@ -172,6 +172,7 @@ foreach(_path IN LISTS _loom_inputs)
 endforeach()
 # The compiler's own sources also shape its output.
 set(_loom_sources Core/CompilePass.cpp Core/OperatorProvider.cpp
+    Core/CompileCache.cpp Core/CompileCache.h
     Core/CompileScheduler.cpp Core/CompileScheduler.h Core/ToolRunner.cpp Core/ToolRunner.h
     Core/RecipeInvocation.cpp Core/RecipeInvocation.h
     Core/RecipeCompiler.cpp Core/RecipeCompiler.h
@@ -206,6 +207,7 @@ add_library(HipLoom STATIC
   Core/CompileScheduler.cpp
   Core/RecipeInvocation.cpp
   Core/RecipeCompiler.cpp
+  Core/CompileCache.cpp
   Core/ToolRunner.cpp
   Core/DeviceTarget.cpp
   Core/HostLaunchLowering.cpp
@@ -223,6 +225,7 @@ target_include_directories(HipLoom
           ${CMAKE_CURRENT_SOURCE_DIR}/Formats ${CMAKE_CURRENT_SOURCE_DIR}/Ops
           ${CMAKE_CURRENT_SOURCE_DIR}/Ops/MatmulPacked/Compiler
           ${CMAKE_CURRENT_SOURCE_DIR}/Ops/MatmulPacked/Conversion
+          ${CMAKE_CURRENT_SOURCE_DIR}/Runtime
           # The lowering uses HIP-to-LLVM's memref and op-state helpers.
           ${PROJECT_SOURCE_DIR}/lib/Conversion/HipToLLVM)
 add_dependencies(HipLoom HipLoomPassesIncGen)

@@ -17,6 +17,7 @@
 #ifndef HIP_COMPILER_LOOM_OPERATORPROVIDER_H
 #define HIP_COMPILER_LOOM_OPERATORPROVIDER_H
 
+#include "CompileCache.h"
 #include "CompileScheduler.h"
 #include "DeviceTarget.h"
 #include "RecipeCompiler.h"
@@ -28,6 +29,7 @@
 #include "llvm/Support/Error.h"
 
 #include <memory>
+#include <set>
 #include <string>
 #include <vector>
 
@@ -59,8 +61,10 @@ struct Probe {
 /// compiles for.
 class CompileSession {
 public:
-  CompileSession(ModuleOp module, DeviceTarget target, unsigned jobs)
-      : module(module), target(std::move(target)), scheduler(jobs) {}
+  CompileSession(ModuleOp module, DeviceTarget target, unsigned jobs,
+                 StringRef boardDirectory = {})
+      : module(module), target(std::move(target)), scheduler(jobs),
+        cache(CompileCache::open(boardDirectory)) {}
 
   ModuleOp getModule() const { return module; }
   const DeviceTarget &getTarget() const { return target; }
@@ -73,10 +77,31 @@ public:
     auto digest =
         invocation.digest(packageIdentity, targetIdentity, environment);
     auto [it, inserted] = recipes.try_emplace(std::move(digest));
-    if (inserted)
+    if (inserted) {
       it->second = std::make_unique<RecipeCompiler>(
           package, std::move(invocation), environment);
+      if (cache)
+        cacheKeys.emplace(it->second.get(), it->first);
+    }
     return {it->second.get(), inserted};
+  }
+
+  bool lookup(RecipeCompiler *recipe,
+              llvm::function_ref<bool(RecipeOutputs &&)> assemble) const {
+    return cache && cache->lookup(cacheKeys.at(recipe), assemble);
+  }
+  bool schedule(RecipeCompiler *recipe) {
+    return scheduled.insert(recipe).second;
+  }
+  void stage(RecipeCompiler *recipe, RecipeOutputs outputs,
+             std::function<bool(const RecipeOutputs &)> validate) {
+    if (cache && staged.insert(recipe).second)
+      publications.push_back({cacheKeys.at(recipe).str(), std::move(outputs),
+                              std::move(validate)});
+  }
+  void publish() const {
+    if (cache)
+      cache->publish(publications);
   }
 
 private:
@@ -85,6 +110,10 @@ private:
   CompileScheduler scheduler;
   std::vector<std::string> environment = recipeEnvironment();
   std::map<std::string, std::unique_ptr<RecipeCompiler>> recipes;
+  std::optional<CompileCache> cache;
+  std::map<RecipeCompiler *, StringRef> cacheKeys;
+  std::set<RecipeCompiler *> scheduled, staged;
+  std::vector<CompileCache::Publication> publications;
 };
 
 struct PlannedProduct {
