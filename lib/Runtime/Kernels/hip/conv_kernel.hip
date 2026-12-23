@@ -2284,17 +2284,21 @@ static void launchWindow3x3Tile(hipStream_t stream, const void *x,
 // Whether conv_window3x3_kernel can run this shape: a 3x3 "same" convolution
 // whose channel slices and window rows line up with its 16-byte loads. The
 // Cin and MPerGroup floors are profitability bounds, not correctness ones.
-static bool window3x3Eligible(const ConvParams &pr, const void *x,
-                              const void *w) {
+static bool window3x3Common(const ConvParams &pr, const void *x,
+                            const void *w) {
   const uintptr_t align = reinterpret_cast<uintptr_t>(x) |
                           reinterpret_cast<uintptr_t>(w);
   return pr.innerAxis == 1 && pr.group == 1 && pr.k0 == 3 && pr.k1 == 3 &&
-         pr.k2 == 1 && pr.in2 == 1 && pr.out2 == 1 && pr.s0 == 1 &&
-         pr.s1 == 1 &&
-         pr.d0 == 1 && pr.d1 == 1 && pr.p0 == 1 && pr.p1 == 1 &&
-         pr.out0 == pr.in0 && pr.out1 == pr.in1 && pr.in1 % 8 == 0 &&
+         pr.k2 == 1 && pr.in2 == 1 && pr.out2 == 1 && pr.d0 == 1 &&
+         pr.d1 == 1 && pr.p0 == 1 && pr.p1 == 1 && pr.in1 % 8 == 0 &&
          pr.Cin % kWmma == 0 && pr.Cin >= 128 && pr.MPerGroup >= 64 &&
          align % 16 == 0;
+}
+
+static bool window3x3Eligible(const ConvParams &pr, const void *x,
+                              const void *w) {
+  return window3x3Common(pr, x, w) && pr.s0 == 1 && pr.s1 == 1 &&
+         pr.out0 == pr.in0 && pr.out1 == pr.in1;
 }
 
 // The same for the stride-2 instance: the 3x3, pad-1, stride-2 downsampling
@@ -2302,14 +2306,8 @@ static bool window3x3Eligible(const ConvParams &pr, const void *x,
 // or column, so the end pad (0 or 1 give this output extent) does not matter.
 static bool window3x3s2Eligible(const ConvParams &pr, const void *x,
                                 const void *w) {
-  const uintptr_t align = reinterpret_cast<uintptr_t>(x) |
-                          reinterpret_cast<uintptr_t>(w);
-  return pr.innerAxis == 1 && pr.group == 1 && pr.k0 == 3 && pr.k1 == 3 &&
-         pr.k2 == 1 && pr.in2 == 1 && pr.out2 == 1 && pr.s0 == 2 &&
-         pr.s1 == 2 && pr.d0 == 1 && pr.d1 == 1 && pr.p0 == 1 && pr.p1 == 1 &&
-         pr.in0 % 2 == 0 && pr.out0 == pr.in0 / 2 && pr.out1 == pr.in1 / 2 &&
-         pr.in1 % 8 == 0 && pr.Cin % kWmma == 0 && pr.Cin >= 128 &&
-         pr.MPerGroup >= 64 && align % 16 == 0;
+  return window3x3Common(pr, x, w) && pr.s0 == 2 && pr.s1 == 2 &&
+         pr.in0 % 2 == 0 && pr.out0 == pr.in0 / 2 && pr.out1 == pr.in1 / 2;
 }
 
 // Whether the window kernel can run this shape at all. Everything here is a

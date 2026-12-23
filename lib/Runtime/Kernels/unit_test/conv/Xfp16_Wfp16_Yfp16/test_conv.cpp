@@ -100,6 +100,8 @@ constexpr Shape kShapes[] = {
     {1, 512, 128, 32, 32, 3, 2, 1, 1, "window3x3s2", 1},  // stride 2, one image, with prefetch
     {2, 512, 128, 16, 16, 3, 2, 1, 1, "window3x3s2", 1},  // stride 2, two images, with prefetch
     {1, 512, 64, 16, 16, 3, 2, 1, 1, "window3x3s2", 1},   // stride 2, one block: splits on any device
+    {1, 128, 64, 40, 24, 3, 2, 1, 1, "window3x3s2", 1},   // stride 2, ragged output rows and columns
+    {3, 256, 200, 16, 16, 3, 2, 1, 1, "window3x3s2", 1},  // stride 2, odd batch, ragged channel block
     {1, 64, 64, 16, 16, 3, 1, 1, 1, "window", 1},      // too few input channels
     {1, 128, 96, 24, 8, 3, 1, 1, 1, "window3x3", 2},   // one image, three 8x8 tiles down the map
     {2, 128, 64, 4, 8, 3, 1, 1, 1, "window3x3", 2},    // map shorter than the 8x8 tile
@@ -111,9 +113,13 @@ constexpr Shape kShapes[] = {
     {1, 128, 48, 16, 16, 3, 1, 1, 1, "window", 2},     // fewer than 64 output channels
     {1, 320, 4, 64, 64, 3, 1, 1, 1, "wmma", 2},        // SD UNet output conv, 320 -> 4
     {1, 256, 256, 16, 16, 3, 1, 1, 2, "window", 2},    // group 2
-    {1, 128, 64, 40, 24, 3, 2, 1, 1, "window3x3s2", 2},   // stride 2, ragged output rows and columns
-    {3, 256, 200, 16, 16, 3, 2, 1, 1, "window3x3s2", 2},  // stride 2, odd batch, ragged channel block
-    {1, 128, 128, 12, 12, 3, 2, 1, 1, "", 2},          // stride 2, width not a multiple of 8
+    {1, 128, 128, 12, 12, 3, 2, 1, 1, "wmma", 2},      // stride 2, width not a multiple of 8
+    {1, 128, 128, 15, 16, 3, 2, 1, 1, "wmma", 2},      // stride 2, odd map height
+    {1, 128, 128, 16, 16, 3, 2, 0, 1, "wmma", 2},      // stride 2, no padding
+    {1, 64, 64, 16, 16, 3, 2, 1, 1, "wmma", 2},        // stride 2, too few input channels
+    {1, 136, 128, 16, 16, 3, 2, 1, 1, "wmma", 2},      // stride 2, input channels not a multiple of 16
+    {1, 128, 48, 16, 16, 3, 2, 1, 1, "wmma", 2},       // stride 2, fewer than 64 output channels
+    {1, 256, 256, 16, 16, 3, 2, 1, 2, "wmma", 2},      // stride 2, group 2
     {2, 1280, 1280, 8, 8, 3, 1, 1, 1, "window3x3", 3}, // SD1.5 UNet 8x8
     {1, 1280, 1280, 8, 8, 3, 1, 1, 1, "window3x3", 3}, // sd-turbo UNet 8x8
     {1, 640, 640, 32, 32, 3, 1, 1, 1, "window3x3", 3}, // sd-turbo UNet 32x32

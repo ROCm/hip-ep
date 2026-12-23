@@ -73,7 +73,8 @@ the fp16 ladder chose.
 ## 3x3 window kernel (fp16)
 
 `conv_window3x3_kernel` splits over input channels too, through `sliceSplit`,
-but with its own target:
+but with its own target. Its stride-2 instance (pick `window3x3s2`) shares the
+same split and reduce:
 
 - It applies when the grid is at most one block per CU, as `planFp16Split`.
 - The target is the number of blocks the device holds at once (`held`: CUs / 2

@@ -44,9 +44,10 @@ within an absolute plus relative tolerance of 2e-3 each:
   shape gets no workspace, so it keeps its pick whatever the device;
 - the shapes that kernel's gate turns away -- fewer than 128 input channels,
   input channels not a multiple of 16, fewer than 64 output channels (among
-  them SD's 320 -> 4 UNet output conv), a width that is not a multiple of 8,
-  group 2 and a stride-2 width that is not a multiple of 8 -- on the kernels
-  they fall to;
+  them SD's 320 -> 4 UNet output conv), a width that is not a multiple of 8
+  and group 2, each at stride 1 and 2, and at stride 2 an odd map height and
+  no padding -- on the kernels they fall to (`conv_window_kernel` at stride 1,
+  `wmma` at stride 2);
 - bias on and off;
 - input and weights one element off a 16-byte boundary for every 3x3 window
   shape: the kernel's vector loads cannot take them, so the case must run on
@@ -79,12 +80,13 @@ stacked down a 20-row map, and the 8x24, 16x8, 16x16, 8x32 and 8x40 tiles; with
 prefetch, the 8x8 tile with two images and a short last split-K slice and with
 one image, the 8x24 and 16x8 tiles, the 16x16 tile with two fragment rows per
 wave, split, and 128-row 8x24, 8x32 and 16x16 blocks), the stride-2 8x8 tile
-with one and two images, each with and without prefetch, one split-K grid of a
-single block at each stride and one gate reject; tier2 adds a
+with one and two images, each with and without prefetch, a ragged and an
+odd-batch stride-2 map, one split-K grid of a single block at each stride and
+one gate reject; tier2 adds a
 single image down a 24-row map, a short map, an odd batch with a ragged
 output-channel block, one whole 16x16 tile, a 16x16 tile with a ragged channel
-block, a ragged and an odd-batch stride-2 map, and the width,
-input-channel, output-channel, group and stride-2 width rejects; tier3 (default) adds model layers (SD1.5 UNet 8x8,
+block, the width, input-channel, output-channel and group rejects at each
+stride, and the stride-2 odd-height and no-padding rejects; tier3 (default) adds model layers (SD1.5 UNet 8x8,
 sd-turbo 8x8 and 32x32, SD at 768 48x48, yolov5lu 40x40 and 80x80, SD1.5's three
 stride-2 downsampling layers). A successful run prints one `PASS relL2=...` line
 per case, a `PASS path ... ran` line for each of `window3x3`,
