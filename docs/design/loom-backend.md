@@ -300,11 +300,12 @@ commands and how each shipped table is generated.
 
 On a gfx1151 or gfx1201, `ctest -R '^(Loom\.|PackedMatmul|HipepBackend)'` in a
 build with Loom, the GGML frontend (`HIPDNN_EP_BUILD_GGML=ON`) and TheRock
-(`build.py --therock_dist`, without which the GPU tests aren't registered)
-runs the CPU tests and the GPU tests: numerics, launches, routing and a GGML
-graph. On Windows that build also copies TheRock's HIP runtime next to the
-tests. `Loom.DeviceNumericsProduction` is allowed up to an hour;
-`-E Production` leaves it out.
+(`build.py --therock_dist`; without it, the Loom device tests and
+`PackedMatmulLaunch` aren't registered) runs the CPU tests and the GPU tests:
+numerics, launches, routing and a GGML graph. On Windows that build also
+copies TheRock's HIP runtime next to the tests.
+`Loom.DeviceNumericsProduction` is allowed up to an hour; `-E Production`
+leaves it out.
 
 Comparisons with llama.cpp's Vulkan backend report decode (M = 1) and prefill
 (M = 128 to 512) separately, use both Vulkan builds (with and without integer
