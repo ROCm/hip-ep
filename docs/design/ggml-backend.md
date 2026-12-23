@@ -287,13 +287,25 @@ Built with `HIPDNN_EP_BUILD_GGML`, where hip-ep keeps the like of it:
 
 ## The hip operations it lowers to
 
-For decode GEMVs, `hip.ggml_dense_matmul` can read a model's f32 weight
-from a bf16 copy (`narrow_weight`). `HIPDNN_EP_GGML_NARROW_WEIGHT_MB` is the
-memory all copies may take together (default 512; 0 turns them off), and a
-weight that does not fit stays f32. The op caches the copy for the session and
-refreshes it if the weight is in another allocation, but stops when code runs
-on several weights in turn. A weight rewritten in place is not noticed: turn
-the copies off for that. Larger products keep the f32 weight.
+GGML's product by a dense f32, f16 or bf16 weight is `hip.matmul` by the
+weight as stored - an f16 or bf16 one widened by the product - marked
+`constant_b` when the split marks the weight a weight of the model
+(`ggml.model_weight`). Such a product, and any of a half-precision B by f32
+rows, takes `wrap_dense_weight_matmul`; every other `hip.matmul` takes
+hipBLASLt as before. A decode step's few rows read each matrix as stored
+(`hip_ggml_gemv`, a matrix a batch), a prompt's rows by a matrix of at most 8
+outputs one kernel that reads the rows in order (`hip_ggml_narrow_matmul`),
+many rows by an f16 weight hipBLASLt's f16 product of rows scaled into f16's
+range, and the rest hipBLASLt, a half-precision weight widened into the
+runtime's scratch first. A constant f32 weight is read by the GEMV as a bf16
+copy only when every value of it is a bf16 value (`hip_ggml_narrow_exact`
+checks once), so that the copy holds the same values: GGUF's f32 matrices
+converted from bf16 checkpoints are, a weight that needs f32 is read as f32.
+`HIPDNN_EP_GGML_NARROW_WEIGHT_MB` is the memory all copies may take together
+(default 512; 0 turns them off). A copy is made again when the weight is in
+another allocation, and an operation whose code runs on several weights in
+turn stops making them. A weight rewritten in place is not noticed: turn the
+copies off for that.
 
 `convert-ggml-to-hip` emits `hip` IR only. Besides hip-ep's element-wise,
 `rms_norm`, `rope`, `gather`, `cast`, `swiglu`, `matmul`, `top_k` and

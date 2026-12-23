@@ -202,17 +202,17 @@ static bool isModelConstant(Value value) {
 }
 
 /// `op` by a dense f32, f16 or bf16 weight (a router's gate, a model kept in
-/// f16, a multi-token prediction layer's gates kept in bf16): one static
-/// matrix as hip.ggml_dense_matmul, which reads it as it is stored for a
-/// decode step's few rows; otherwise hip.matmul against the weight's rows,
-/// the weight widened to the activation's f32 first as GGML's f32 product
-/// computes it. hip.matmul pairs the weight's matrices with the input's
-/// batches one to one, or repeats a single matrix across all of them; GGML's
-/// repeat along one batch dimension but not the other is neither.
+/// f16, a multi-token prediction layer's gates kept in bf16) as hip.matmul
+/// against the weight's rows, the weight as it is stored: a half-precision
+/// one is widened to the activation's f32 by the product, as GGML's f32
+/// product computes it. A weight of the model (ggml.model_weight) is marked
+/// `constant_b`, so the runtime may keep what it derives from it. hip.matmul
+/// pairs the weight's matrices with the input's batches one to one, or
+/// repeats a single matrix across all of them; GGML's repeat along one batch
+/// dimension but not the other is neither.
 static LogicalResult denseMatmul(ggml::MulMatOp op, PatternRewriter &rewriter,
                                  Value context, Value input,
                                  Value weightOperand) {
-  auto inputType = cast<RankedTensorType>(input.getType());
   auto weightType = cast<RankedTensorType>(weightOperand.getType());
   auto resultType = cast<RankedTensorType>(op.getResult().getType());
   if (!weightType.getElementType().isF16() &&
@@ -229,39 +229,15 @@ static LogicalResult denseMatmul(ggml::MulMatOp op, PatternRewriter &rewriter,
              << dimension << " to HIP broadcasting";
     }
   }
-  if (oneMatrix && weightType.hasStaticShape() &&
-      inputType.getElementType().isF32()) {
-    Value init =
-        createGgmlEmptyTensor(rewriter, op.getLoc(), resultType, input);
-    if (!init)
-      return failure();
-    SmallVector<Value> outputs{init};
-    if (!weightType.getElementType().isF32())
-      outputs.push_back(tensor::EmptyOp::create(
-          rewriter, op.getLoc(), weightType.getShape(), rewriter.getF32Type()));
-    SmallVector<Type> resultTypes;
-    for (Value output : outputs)
-      resultTypes.push_back(output.getType());
-    auto matmul =
-        hip::GgmlDenseMatmulOp::create(rewriter, op.getLoc(), resultTypes,
-                                       context, input, weightOperand, outputs);
-    // A constant f32 weight may be read as bf16 by a decode step's product.
-    if (weightType.getElementType().isF32() && isModelConstant(weightOperand))
-      matmul.setNarrowWeight(true);
-    rewriter.replaceOp(op, matmul.getResultTensors().front());
-    return success();
-  }
-  Value weight = castTensor(rewriter, op.getLoc(), context, weightOperand,
-                            inputType.getElementType());
-  if (!weight)
-    return op.emitOpError("cannot cast weight to activation type");
   Value init = createGgmlMatmulEmptyTensor(rewriter, op.getLoc(), resultType,
-                                           input, weight);
+                                           input, weightOperand);
   if (!init)
     return failure();
   auto matmul = hip::MatmulOp::create(rewriter, op.getLoc(), context, input,
-                                      weight, init, /*transA=*/0,
+                                      weightOperand, init, /*transA=*/0,
                                       /*transB=*/1);
+  if (isModelConstant(weightOperand))
+    matmul.setConstantB(true);
   rewriter.replaceOp(op, matmul.getResultTensors());
   return success();
 }

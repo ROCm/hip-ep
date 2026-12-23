@@ -1119,18 +1119,20 @@ int wrap_gated_delta_net_ggml_cache(
   return 0;
 }
 
-int wrap_ggml_dense_matmul(RuntimeState *state, const float *input,
-                           const void *weight, float *output, float *widened,
-                           int64_t rows, int64_t N, int64_t K,
-                           int64_t weight_type, int64_t narrow_weight,
-                           int32_t op_state_slot) {
-  (void)widened, (void)narrow_weight, (void)op_state_slot;
-  if (!state || !input || !weight || !output)
+int wrap_dense_weight_matmul(RuntimeState *state, int32_t op_state_slot,
+                             const void *A, const void *B, void *output,
+                             int64_t M, int64_t N, int64_t K,
+                             int64_t batch_count, int64_t b_batch_stride,
+                             int64_t transA, int64_t transB, int64_t a_type,
+                             int64_t b_type, int64_t constant_b) {
+  (void)op_state_slot, (void)b_batch_stride, (void)transA, (void)transB,
+      (void)a_type;
+  if (!state || !A || !B || !output)
     return -1;
-  MOCK_PRINT("[MOCK] wrap_ggml_dense_matmul(rows=%lld, N=%lld, K=%lld, "
-             "type=%lld)\n",
-             (long long)rows, (long long)N, (long long)K,
-             (long long)weight_type);
+  MOCK_PRINT("[MOCK] wrap_dense_weight_matmul(M=%lld, N=%lld, K=%lld, "
+             "batch=%lld, type=%lld, constant=%lld)\n",
+             (long long)M, (long long)N, (long long)K, (long long)batch_count,
+             (long long)b_type, (long long)constant_b);
   return 0;
 }
 

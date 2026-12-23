@@ -121,47 +121,6 @@ LogicalResult callWrapper(Operation *op, StringRef name, Value ctx,
   return success();
 }
 
-/// The rows are the input's leading extents folded; the weight's element
-/// type by its runtime data type (hip.cast's).
-struct GgmlDenseMatmulOpLowering
-    : public ConvertOpToLLVMPattern<GgmlDenseMatmulOp> {
-  using ConvertOpToLLVMPattern::ConvertOpToLLVMPattern;
-
-  LogicalResult
-  matchAndRewrite(GgmlDenseMatmulOp op, OpAdaptor adaptor,
-                  ConversionPatternRewriter &rewriter) const override {
-    Location loc = op.getLoc();
-    auto inputType = cast<MemRefType>(op.getInput().getType());
-    auto weightType = cast<MemRefType>(op.getWeight().getType());
-    Value rows = createI64(rewriter, loc, 1);
-    for (int64_t dimension : llvm::seq<int64_t>(inputType.getRank() - 1))
-      rows = LLVM::MulOp::create(rewriter, loc, rows,
-                                 getMemRefDimSize(inputType, dimension,
-                                                  adaptor.getInput(), rewriter,
-                                                  loc));
-    const int64_t dataType = getHipdnnDataType(weightType.getElementType());
-    ValueRange outputs = adaptor.getOutputs();
-    return callWrapper(
-        op, kWrapGgmlDenseMatmul, adaptor.getCtx(),
-        {adaptor.getInput(), adaptor.getWeight(), outputs[0],
-         outputs.size() > 1
-             ? extractContiguousMemRefPtr(outputs[1], rewriter, loc)
-             : LLVM::ZeroOp::create(
-                   rewriter, loc,
-                   LLVM::LLVMPointerType::get(rewriter.getContext()))
-                   .getResult()},
-        {rows, createI64(rewriter, loc, weightType.getDimSize(2)),
-         createI64(rewriter, loc, weightType.getDimSize(3)),
-         createI64(rewriter, loc, dataType),
-         createI64(rewriter, loc,
-                   op.getNarrowWeight() && weightType.getElementType().isF32()
-                       ? 1
-                       : 0),
-         getOpStateSlotValue(op, rewriter, loc)},
-        rewriter);
-  }
-};
-
 struct QuantizeQ8_1OpLowering : public ConvertOpToLLVMPattern<QuantizeQ8_1Op> {
   using ConvertOpToLLVMPattern::ConvertOpToLLVMPattern;
 
@@ -661,11 +620,6 @@ struct TokenMajorGqaOpLowering
 };
 
 } // namespace
-
-void populateGgmlDenseLoweringPatterns(const LLVMTypeConverter &converter,
-                                       RewritePatternSet &patterns) {
-  patterns.add<GgmlDenseMatmulOpLowering>(converter);
-}
 
 void populateKQuantLoweringPatterns(const LLVMTypeConverter &converter,
                                     RewritePatternSet &patterns) {

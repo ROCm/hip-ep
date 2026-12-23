@@ -1547,6 +1547,11 @@ LogicalResult MatmulOp::verify() {
                                 /*numInits=*/1)))
     return failure();
 
+  // A half-precision B by f32 A is widened to f32: the product is f32.
+  if (hasWidenedB() &&
+      !cast<ShapedType>(getOutput().getType()).getElementType().isF32())
+    return emitOpError("an f16 or bf16 B by an f32 A requires an f32 output");
+
   return mlir::hip::verifyHipOpShape(*this, [&] {
     return mlir::hip::inferMatmulShape(
         detail::getShapeOf(getA()), detail::getShapeOf(getB()),

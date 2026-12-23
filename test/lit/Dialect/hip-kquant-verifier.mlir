@@ -162,28 +162,31 @@ func.func @swiglu_activation(%ctx: !hip.context, %q: tensor<1x1x4x576xui8>,
 
 // -----
 
-// CHECK-LABEL: func.func @dense_matmul
-// CHECK: hip.ggml_dense_matmul
-func.func @dense_matmul(%ctx: !hip.context, %x: tensor<1x1x?x64xf32>,
-                        %w: tensor<1x1x8x64xbf16>, %y: tensor<1x1x?x8xf32>,
-                        %s: tensor<1x1x8x64xf32>) -> tensor<1x1x?x8xf32> {
-  %r:2 = hip.ggml_dense_matmul(%ctx)
+// An f32 A by a bf16 B (a weight kept in bf16, widened by the product), its
+// B a weight of the model.
+// CHECK-LABEL: func.func @dense_weight_matmul
+// CHECK: hip.matmul
+// CHECK-SAME: constant_b
+func.func @dense_weight_matmul(%ctx: !hip.context, %x: tensor<1x1x?x64xf32>,
+                               %w: tensor<1x1x8x64xbf16>,
+                               %y: tensor<1x1x?x8xf32>) -> tensor<1x1x?x8xf32> {
+  %r = hip.matmul(%ctx)
     ins(%x, %w : tensor<1x1x?x64xf32>, tensor<1x1x8x64xbf16>)
-    outs(%y, %s : tensor<1x1x?x8xf32>, tensor<1x1x8x64xf32>)
-      : tensor<1x1x?x8xf32>, tensor<1x1x8x64xf32>
-  return %r#0 : tensor<1x1x?x8xf32>
+    outs(%y : tensor<1x1x?x8xf32>) {transB = 1 : i64, constant_b}
+      : tensor<1x1x?x8xf32>
+  return %r : tensor<1x1x?x8xf32>
 }
 
 // -----
 
-func.func @dense_matmul_bf16_without_scratch(
+func.func @dense_weight_matmul_half_output(
     %ctx: !hip.context, %x: tensor<1x1x2x64xf32>, %w: tensor<1x1x8x64xbf16>,
-    %y: tensor<1x1x2x8xf32>) -> tensor<1x1x2x8xf32> {
-  // expected-error @+1 {{requires the output, and the widened weight exactly when the weight is not f32}}
-  %r = hip.ggml_dense_matmul(%ctx)
+    %y: tensor<1x1x2x8xbf16>) -> tensor<1x1x2x8xbf16> {
+  // expected-error @+1 {{an f16 or bf16 B by an f32 A requires an f32 output}}
+  %r = hip.matmul(%ctx)
     ins(%x, %w : tensor<1x1x2x64xf32>, tensor<1x1x8x64xbf16>)
-    outs(%y : tensor<1x1x2x8xf32>) : tensor<1x1x2x8xf32>
-  return %r : tensor<1x1x2x8xf32>
+    outs(%y : tensor<1x1x2x8xbf16>) {transB = 1 : i64} : tensor<1x1x2x8xbf16>
+  return %r : tensor<1x1x2x8xbf16>
 }
 
 func.func @head_dimension(%ctx: !hip.context, %q: tensor<1x4x8x48xf32>,

@@ -851,93 +851,115 @@ int wrap_hyper_connection_post_mix_norm_q8_1(
   }());
 }
 
-int wrap_ggml_dense_matmul(RuntimeState *state, const float *input,
-                           const void *weight, float *output, float *widened,
-                           int64_t rows, int64_t N, int64_t K,
-                           int64_t weight_type, int64_t narrow_weight,
-                           int32_t op_state_slot) {
+int wrap_dense_weight_matmul(RuntimeState *state, int32_t op_state_slot,
+                             const void *A, const void *B, void *output,
+                             int64_t M, int64_t N, int64_t K,
+                             int64_t batch_count, int64_t b_batch_stride,
+                             int64_t transA, int64_t transB, int64_t a_type,
+                             int64_t b_type, int64_t constant_b) {
   return flagFailure(state, [&]() -> int {
-    const bool f32 = weight_type == HIPDNN_EP_DATATYPE_FLOAT;
-    if (!state || !input || !weight || !output || (!f32 && !widened) ||
-        rows < 0 || N <= 0 || K <= 0 ||
-        (!f32 && weight_type != HIPDNN_EP_DATATYPE_HALF &&
-         weight_type != HIPDNN_EP_DATATYPE_BFLOAT16)) {
+    const bool f32 = b_type == HIPDNN_EP_DATATYPE_FLOAT;
+    if (!state || !A || !B || !output || M < 0 || N <= 0 || K <= 0 ||
+        batch_count < 0 || a_type != HIPDNN_EP_DATATYPE_FLOAT ||
+        (!f32 && b_type != HIPDNN_EP_DATATYPE_HALF &&
+         b_type != HIPDNN_EP_DATATYPE_BFLOAT16)) {
       std::fprintf(stderr,
-                   "error: wrap_ggml_dense_matmul: invalid arguments\n");
+                   "error: wrap_dense_weight_matmul: invalid arguments\n");
       return -1;
     }
-    if (rows == 0)
+    if (M == 0 || batch_count == 0)
       return 0;
     void *stream = hipdnn_ep_state_get_stream(state);
     if (!stream)
       return -1;
-    // A few rows (decode) read the weight once, as it is.
-    const int format = f32 ? HIP_GGML_GEMV_F32
-                       : weight_type == HIPDNN_EP_DATATYPE_HALF
-                           ? HIP_GGML_GEMV_F16
-                           : HIP_GGML_GEMV_BF16;
-    // A constant f32 weight read at half the bytes: a decode step's product
-    // is bound by reading it. The products of more rows keep it as it is.
-    if (f32 && narrow_weight &&
-        hip_ggml_gemv_supported(input, weight, rows, N, K, HIP_GGML_GEMV_BF16))
-      if (const void *narrowed = hipdnn_ep_matmul_narrowed_weight(
-              state, op_state_slot, static_cast<const float *>(weight), N * K))
-        return hip_ggml_gemv(stream, input, narrowed, output, rows, N, K,
-                             HIP_GGML_GEMV_BF16);
-    // The GEMV reads the weight once a row. An f32 weight too large for the
-    // last-level cache (32 MiB on gfx1151) costs hipBLASLt less from three
-    // rows on.
-    const bool rereadsMemory =
-        f32 && rows > 2 && N * K * 4 > (int64_t{32} << 20);
-    if (!rereadsMemory &&
-        hip_ggml_gemv_supported(input, weight, rows, N, K, format))
-      return hip_ggml_gemv(stream, input, weight, output, rows, N, K, format);
-    // More rows by a weight of a few outputs: the rows read in order, the
-    // weight as it is.
-    if (hip_ggml_narrow_matmul_supported(input, weight, rows, N, K, format))
-      return hip_ggml_narrow_matmul(stream, input, weight, output, rows, N, K,
-                                    format);
-    // Many rows by an f16 weight (a vision encoder's projections): the rows
-    // rounded to f16 and hipBLASLt's f16 product, as ggml-hip computes it,
-    // rather than an f32 product by the weight widened. Each row is scaled so
-    // that its product stays in f16's range.
-    constexpr int64_t kHalfProductRows = 64;
-    if (weight_type == HIPDNN_EP_DATATYPE_HALF && rows >= kHalfProductRows) {
-      const size_t inputBytes = static_cast<size_t>(rows * K) * 2;
-      const size_t productBytes = static_cast<size_t>(rows * N) * 2;
-      // The product's start aligned for hipBLASLt.
-      const size_t productOffset = (inputBytes + 255) & ~size_t{255};
-      const size_t scalesOffset =
-          (productOffset + productBytes + 3) & ~size_t{3};
-      if (hipdnn_ep_state_ensure_matmul_dp4a_scratch(
-              state, scalesOffset + static_cast<size_t>(rows) * 4) != 0)
-        return -1;
-      auto *scratch =
-          static_cast<char *>(hipdnn_ep_state_get_matmul_dp4a_scratch(state));
-      if (!scratch)
-        return -1;
-      void *halfInput = scratch;
-      void *halfProduct = scratch + productOffset;
-      auto *scales = reinterpret_cast<float *>(scratch + scalesOffset);
-      if (hip_ggml_half_rows(stream, input, halfInput, scales, rows, K) != 0 ||
-          wrap_hipblasLtMatmul(state, op_state_slot, halfInput, weight,
-                               halfProduct, rows, N, K, /*batch_count=*/1,
-                               /*elem_size=*/2, /*b_batch_stride=*/0,
-                               /*transA=*/0, /*transB=*/1) != 0)
-        return -1;
-      return hip_ggml_scale_rows(stream, halfProduct, scales, output, rows, N);
+    const auto *input = static_cast<const float *>(A);
+    auto *product = static_cast<float *>(output);
+    const int format = f32                                 ? HIP_GGML_GEMV_F32
+                       : b_type == HIPDNN_EP_DATATYPE_HALF ? HIP_GGML_GEMV_F16
+                                                           : HIP_GGML_GEMV_BF16;
+    // One matrix for every batch: the batches' rows are one run of rows.
+    const bool oneMatrix = b_batch_stride == 0;
+    // Rows of K by the matrix's rows [N, K], what the kernels below read.
+    if (transA == 0 && transB != 0) {
+      const int64_t rows = oneMatrix ? batch_count * M : M;
+      const int64_t batches = oneMatrix ? 1 : batch_count;
+      // A few rows (decode) read the weight once, as it is - a constant f32
+      // one as its bf16 copy when that holds the same values, at half the
+      // bytes.
+      if (f32 && constant_b && oneMatrix &&
+          hip_ggml_gemv_supported(input, B, rows, N, K, 1, HIP_GGML_GEMV_BF16))
+        if (const void *narrowed = hipdnn_ep_matmul_narrowed_weight(
+                state, op_state_slot, static_cast<const float *>(B), N * K,
+                hip_ggml_narrow_exact))
+          return hip_ggml_gemv(stream, input, narrowed, product, rows, N, K, 1,
+                               HIP_GGML_GEMV_BF16);
+      // The GEMV reads the weight once a row. An f32 weight too large for the
+      // last-level cache (32 MiB on gfx1151) costs hipBLASLt less from three
+      // rows on.
+      const bool rereadsMemory =
+          f32 && rows > 2 && N * K * 4 > (int64_t{32} << 20);
+      if (!rereadsMemory &&
+          hip_ggml_gemv_supported(input, B, rows, N, K, batches, format))
+        return hip_ggml_gemv(stream, input, B, product, rows, N, K, batches,
+                             format);
+      // More rows by a weight of a few outputs: the rows read in order, the
+      // weight as it is.
+      if (oneMatrix &&
+          hip_ggml_narrow_matmul_supported(input, B, rows, N, K, format))
+        return hip_ggml_narrow_matmul(stream, input, B, product, rows, N, K,
+                                      format);
+      // Many rows by an f16 weight (a vision encoder's projections): the rows
+      // rounded to f16 and hipBLASLt's f16 product, as ggml-hip computes it,
+      // rather than an f32 product by the weight widened. Each row is scaled
+      // so that its product stays in f16's range.
+      constexpr int64_t kHalfProductRows = 64;
+      if (b_type == HIPDNN_EP_DATATYPE_HALF && oneMatrix &&
+          rows >= kHalfProductRows) {
+        const size_t inputBytes = static_cast<size_t>(rows * K) * 2;
+        const size_t productBytes = static_cast<size_t>(rows * N) * 2;
+        // The product's start aligned for hipBLASLt.
+        const size_t productOffset = (inputBytes + 255) & ~size_t{255};
+        const size_t scalesOffset =
+            (productOffset + productBytes + 3) & ~size_t{3};
+        if (hipdnn_ep_state_ensure_matmul_dp4a_scratch(
+                state, scalesOffset + static_cast<size_t>(rows) * 4) != 0)
+          return -1;
+        auto *scratch =
+            static_cast<char *>(hipdnn_ep_state_get_matmul_dp4a_scratch(state));
+        if (!scratch)
+          return -1;
+        void *halfInput = scratch;
+        void *halfProduct = scratch + productOffset;
+        auto *scales = reinterpret_cast<float *>(scratch + scalesOffset);
+        if (hip_ggml_half_rows(stream, input, halfInput, scales, rows, K) !=
+                0 ||
+            wrap_hipblasLtMatmul(state, op_state_slot, halfInput, B,
+                                 halfProduct, rows, N, K, /*batch_count=*/1,
+                                 /*elem_size=*/2, /*b_batch_stride=*/0,
+                                 /*transA=*/0, /*transB=*/1) != 0)
+          return -1;
+        return hip_ggml_scale_rows(stream, halfProduct, scales, product, rows,
+                                   N);
+      }
     }
-    const void *matrix = weight;
+    // hipBLASLt's f32 product, as hip.matmul's own call makes it; a
+    // half-precision weight - its matrices, one or one a batch - widened to
+    // f32 into the scratch first.
+    const void *matrix = B;
     if (!f32) {
-      if (wrap_cast(state, const_cast<void *>(weight), widened, N * K,
-                    weight_type, HIPDNN_EP_DATATYPE_FLOAT) != 0)
+      const int64_t elements = (oneMatrix ? 1 : batch_count) * N * K;
+      if (hipdnn_ep_state_ensure_matmul_dp4a_scratch(
+              state, static_cast<size_t>(elements) * sizeof(float)) != 0)
+        return -1;
+      void *widened = hipdnn_ep_state_get_matmul_dp4a_scratch(state);
+      if (!widened || wrap_cast(state, const_cast<void *>(B), widened, elements,
+                                b_type, HIPDNN_EP_DATATYPE_FLOAT) != 0)
         return -1;
       matrix = widened;
     }
-    return wrap_hipblasLtMatmul(state, op_state_slot, input, matrix, output,
-                                rows, N, K, /*batch_count=*/1,
-                                /*elem_size=*/4, /*b_batch_stride=*/0,
-                                /*transA=*/0, /*transB=*/1);
+    return wrap_hipblasLtMatmul(state, op_state_slot, A, matrix, output, M, N,
+                                K, batch_count, /*elem_size=*/4, b_batch_stride,
+                                transA, transB);
   }());
 }
 

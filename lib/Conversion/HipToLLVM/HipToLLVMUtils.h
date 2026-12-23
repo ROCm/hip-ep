@@ -101,7 +101,8 @@ inline constexpr const char *kWrapGroupNormQdq = "wrap_group_norm_qdq";
 inline constexpr const char *kWrapBatchNormalizationQdq =
     "wrap_batch_normalization_qdq";
 inline constexpr const char *kWrapGatedRmsNorm = "wrap_gated_rms_norm";
-inline constexpr const char *kWrapGgmlDenseMatmul = "wrap_ggml_dense_matmul";
+inline constexpr const char *kWrapDenseWeightMatmul =
+    "wrap_dense_weight_matmul";
 inline constexpr const char *kWrapEngramGate = "wrap_engram_gate";
 inline constexpr const char *kWrapHyperConnectionPreMixQ8_1 =
     "wrap_hyper_connection_pre_mix_q8_1";
@@ -805,8 +806,6 @@ void populateLinearAttentionLoweringPatterns(const LLVMTypeConverter &converter,
                                              RewritePatternSet &patterns);
 void populateGatedDeltaNetLoweringPatterns(const LLVMTypeConverter &converter,
                                            RewritePatternSet &patterns);
-void populateGgmlDenseLoweringPatterns(const LLVMTypeConverter &converter,
-                                       RewritePatternSet &patterns);
 void populateKQuantLoweringPatterns(const LLVMTypeConverter &converter,
                                     RewritePatternSet &patterns);
 void populateDynamicSparseAttentionLoweringPatterns(

@@ -2557,25 +2557,39 @@ int wrap_gated_delta_net_ggml_cache(
 // A strided read made dense (hip_custom_kernels.h, hip_strided_gather):
 // output [n0, n1, n2, n3], element i of it source element
 // offset + sum(i_d * s_d).
-// hip.ggml_dense_matmul: `rows` F32 rows of K by `weight` [N, K] (data type
-// `weight_type`: HIPDNN_EP_DATATYPE_FLOAT, _HALF or _BFLOAT16) into output
-// [rows, N]; a few
-// rows, or a weight of few outputs, read the weight as it is, more widen it
-// into `widened` (null for an f32 weight) for hipBLASLt. `narrow_weight`
-// (an f32 weight that is a model constant): a few rows read it as bf16, made
-// once per session (hipdnn_ep_matmul_narrowed_weight).
-int wrap_ggml_dense_matmul(RuntimeState *state, const float *input,
-                           const void *weight, float *output, float *widened,
-                           int64_t rows, int64_t N, int64_t K,
-                           int64_t weight_type, int64_t narrow_weight,
-                           int32_t op_state_slot);
+// hip.matmul by a dense weight (MatmulOp::isDenseWeightProduct: a constant
+// B, or an f16 or bf16 B by f32 A): A, B, output, M through transB as for
+// wrap_hipblasLtMatmul, and the operands' data types (HIPDNN_EP_DATATYPE_*).
+// A few rows by a matrix [N, K] read it as it is stored (a constant f32
+// one, `constant_b`, as an exact bf16 copy when it has one), a prompt's rows
+// by a matrix of a few outputs in one kernel, others take hipBLASLt (a
+// half-precision B widened to f32 first, or an f16 one's product in f16 for
+// many rows). Built with the ggml path (HIPDNN_EP_BUILD_GGML).
+int wrap_dense_weight_matmul(RuntimeState *state, int32_t op_state_slot,
+                             const void *A, const void *B, void *output,
+                             int64_t M, int64_t N, int64_t K,
+                             int64_t batch_count, int64_t b_batch_stride,
+                             int64_t transA, int64_t transB, int64_t a_type,
+                             int64_t b_type, int64_t constant_b);
 
-// The f32 `weight` of `elements` values as bf16, cast once into the state of
-// the hip.ggml_dense_matmul at `slot` and kept for the session; made again
-// only when the weight moves. Null when it cannot be made. Runtime-internal.
+// Narrows `count` f32 values into a bf16 copy and sets the device int when
+// any value is not a bf16 value (hip_ggml_narrow_exact's signature).
+typedef int (*hipdnn_ep_narrow_exact_fn)(void *stream, const float *source,
+                                         void *narrowed, int64_t count,
+                                         int *inexact);
+
+// The constant f32 `weight` of `elements` values as a bf16 copy holding the
+// same values, made by `narrow` once into the state of the hip.matmul at
+// `slot` and kept for the session, within HIPDNN_EP_GGML_NARROW_WEIGHT_MB for
+// all copies together (default 512; 0 makes none); made again when the
+// weight is another allocation. Null when a value has no bf16 equal (then
+// remembered for the weight), when the op's code runs on several weights in
+// turn (it stops narrowing), or when the copy cannot be made.
+// Runtime-internal.
 const void *hipdnn_ep_matmul_narrowed_weight(RuntimeState *state, int32_t slot,
                                              const float *weight,
-                                             int64_t elements);
+                                             int64_t elements,
+                                             hipdnn_ep_narrow_exact_fn narrow);
 
 int wrap_strided_gather(RuntimeState *state, const void *source, void *output,
                         int64_t element_bytes, int64_t n0, int64_t n1,

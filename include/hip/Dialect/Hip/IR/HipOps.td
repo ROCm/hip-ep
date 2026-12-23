@@ -1027,6 +1027,22 @@ def Hip_MatmulOp : Hip_DpsOp_WithInfer<"matmul", "Output", [OpStateOpInterface]>
                                   memref<4096x1024xf16, 1>)
                      outs(%output : memref<1x128x1024xf16, 1>)
     ```
+
+    A, B and output share one element type, except that an f32 A and
+    output may take an f16 or bf16 B: B's elements are widened to f32, as a
+    weight kept in half precision multiplies f32 activations.
+
+    `constant_b`: B is the same data for the whole session (a model's
+    weight), so the runtime may keep what it derives from B (a narrower copy
+    that holds the same values) with the op's state. Such a product, and one
+    of mixed element types, takes `wrap_dense_weight_matmul`, which reads a
+    weight as stored for a few rows and otherwise makes hipBLASLt's call.
+
+    ```mlir
+    hip.matmul(%ctx) ins(%x, %w : memref<1x1x?x2048xf32>,
+                                  memref<1x1x512x2048xbf16>)
+                     outs(%y : memref<1x1x?x512xf32>) {transB = 1, constant_b}
+    ```
   }];
 
   let arguments = (ins
@@ -1035,7 +1051,8 @@ def Hip_MatmulOp : Hip_DpsOp_WithInfer<"matmul", "Output", [OpStateOpInterface]>
     Hip_TensorOrMemRef:$B,
     Hip_TensorOrMemRef:$output,
     DefaultValuedAttr<I64Attr, "0">:$transA,
-    DefaultValuedAttr<I64Attr, "0">:$transB
+    DefaultValuedAttr<I64Attr, "0">:$transB,
+    UnitAttr:$constant_b
   );
 
   let assemblyFormat = [{
@@ -1049,6 +1066,17 @@ def Hip_MatmulOp : Hip_DpsOp_WithInfer<"matmul", "Output", [OpStateOpInterface]>
   // table. No compile-time params — the table fills lazily per call. The
   // construct fn stores the state into op_states[slot] itself.
   let extraClassDeclaration = [{
+    /// An f32 A by an f16 or bf16 B, whose elements are widened to f32.
+    bool hasWidenedB() {
+      ::mlir::Type a =
+          ::llvm::cast<::mlir::ShapedType>(getA().getType()).getElementType();
+      ::mlir::Type b =
+          ::llvm::cast<::mlir::ShapedType>(getB().getType()).getElementType();
+      return a.isF32() && (b.isF16() || b.isBF16());
+    }
+    /// A product by a dense weight (wrap_dense_weight_matmul): a constant B,
+    /// or one of half precision by f32 rows.
+    bool isDenseWeightProduct() { return getConstantB() || hasWidenedB(); }
     ::mlir::Value generateOpStateInit(::mlir::OpBuilder &builder,
                                       ::mlir::Location loc,
                                       ::mlir::Value statePtr, int32_t slot) {
@@ -8574,56 +8602,6 @@ def Hip_QSigmoidOp : Hip_DpsOp_AutoReifyInfer<"qsigmoid"> {
 // or, when the activation is a single row, the exact signed `sum(quants)`
 // integer bits (hip/kquant_abi.h). Only Q4_K and Q5_K read the sum.
 //===----------------------------------------------------------------------===//
-
-def Hip_GgmlDenseMatmulOp : Hip_DpsOp_AutoReify<"ggml_dense_matmul",
-                                                [OpStateOpInterface]> {
-  let summary = "GGML's MUL_MAT by one dense f32, f16 or bf16 matrix";
-  let description = [{
-    F32 `input` rows (`[..., K]`, every leading index a row) by `weight`
-    `[1, 1, N, K]` (f32, f16 or bf16, K contiguous): `outputs[0]` `[..., N]`
-    F32, row r's element n the sum over k of `input[r, k] * weight[n, k]`,
-    accumulated in F32. A call of a few rows (a decode step's) reads the
-    weight as it is; more rows widen it to F32 into `outputs[1]`, scratch the
-    shape of `weight` (present exactly when the weight is not F32), and take
-    hipBLASLt. GGML's product by a weight kept in f32, f16 or bf16 (a router,
-    a shared expert's gate, an indexer's projections).
-
-    `narrow_weight`: the f32 weight is a constant of the model, so a call of
-    a few rows may read it as bf16, made from it once and kept with the op's
-    state; a product of more rows reads it as it is.
-
-    ```mlir
-    hip.ggml_dense_matmul(%ctx)
-        ins(%x, %w : tensor<1x1x?x2560xf32>, tensor<1x1x512x2560xbf16>)
-        outs(%y, %widened : tensor<1x1x?x512xf32>, tensor<1x1x512x2560xf32>)
-    ```
-  }];
-  let arguments = (ins
-    Hip_ContextType:$ctx,
-    Hip_TensorOrMemRef:$input,
-    Hip_TensorOrMemRef:$weight,
-    Variadic<Hip_TensorOrMemRef>:$outputs,
-    UnitAttr:$narrow_weight
-  );
-  let assemblyFormat = [{
-    `(` $ctx `)` `ins` `(` $input `,` $weight `:` type($input) `,`
-    type($weight) `)`
-    `outs` `(` $outputs `:` type($outputs) `)`
-    attr-dict (`:` type($result_tensors)^)?
-  }];
-  // OpStateOpInterface: hip.matmul's per-session state, for the hipBLASLt
-  // calls of many rows (and a narrowed weight's bf16 copy).
-  let extraClassDeclaration = [{
-    ::mlir::Value generateOpStateInit(::mlir::OpBuilder &builder,
-                                      ::mlir::Location loc,
-                                      ::mlir::Value statePtr, int32_t slot) {
-      return ::mlir::hip::emitOpStateConstruct(
-          builder, loc, statePtr, slot, "hipdnn_ep_op_state_construct_matmul",
-          {});
-    }
-  }];
-  let hasVerifier = 1;
-}
 
 def Hip_QuantizeQ8_1Op : Hip_DpsOp_AutoReifyInfer<"quantize_q8_1"> {
   let summary = "Quantize an F32 activation into Q8_1 blocks";

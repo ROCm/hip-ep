@@ -139,14 +139,19 @@ static std::atomic<size_t> narrowedBytes{0};
 // shared_ptr to it.
 struct MatmulState : OpStateT<MatmulState> {
   std::shared_ptr<MatmulAlgoTable> table;
-  // A constant f32 weight read as bf16 (hipdnn_ep_matmul_narrowed_weight):
-  // made once from `narrowedFrom`, it lives as long as the session's code. A
-  // derived copy of a model constant, not a transient: allocated directly.
+  // A constant f32 weight's bf16 copy (hipdnn_ep_matmul_narrowed_weight):
+  // made once from `narrowedFrom` when every value of it is a bf16 value, so
+  // that the copy holds the same values; it lives as long as the session's
+  // code. A derived copy of a model constant, not a transient: allocated
+  // directly, with the int its check sets after the values.
   const void *narrowedFrom = nullptr;
   unsigned long long narrowedBuffer = 0; // HIP's id of its allocation
   void *narrowed = nullptr;
   int64_t narrowedElements = 0;
   int64_t narrowedReads = 0; // of this copy; -1 when no more are made
+  // The weight (and its allocation) found to hold a value bf16 does not.
+  const void *inexactFrom = nullptr;
+  unsigned long long inexactBuffer = 0;
   MatmulState() {
     int dev = 0;
     hipGetDevice(&dev);
@@ -164,13 +169,14 @@ struct MatmulState : OpStateT<MatmulState> {
   }
 };
 
-extern "C" const void *hipdnn_ep_matmul_narrowed_weight(RuntimeState *state,
-                                                        int32_t slot,
-                                                        const float *weight,
-                                                        int64_t elements) {
+extern "C" const void *
+hipdnn_ep_matmul_narrowed_weight(RuntimeState *state, int32_t slot,
+                                 const float *weight, int64_t elements,
+                                 hipdnn_ep_narrow_exact_fn narrow) {
   MatmulState *op = MatmulState::get_op_state(state, slot);
   const size_t budget = narrowWeightBudgetBytes();
-  if (!op || !weight || elements <= 0 || budget == 0 || op->narrowedReads < 0)
+  if (!op || !weight || elements <= 0 || !narrow || budget == 0 ||
+      op->narrowedReads < 0)
     return nullptr;
   // Another weight may be loaded at a freed one's address: only the id of its
   // allocation tells them apart.
@@ -185,6 +191,8 @@ extern "C" const void *hipdnn_ep_matmul_narrowed_weight(RuntimeState *state,
     ++op->narrowedReads;
     return op->narrowed;
   }
+  if (op->inexactFrom == weight && op->inexactBuffer == buffer)
+    return nullptr;
   // Equal splits share their code: one that runs on several weights in turn
   // would make a copy a run, which costs more than reading the f32 weight.
   constexpr int64_t kReadsToPayOff = 8;
@@ -193,11 +201,15 @@ extern "C" const void *hipdnn_ep_matmul_narrowed_weight(RuntimeState *state,
     op->narrowedReads = -1;
     return nullptr;
   }
+  // The copy's bytes, then the int the check sets, aligned for it.
+  const size_t flagOffset =
+      (static_cast<size_t>(elements) * 2 + alignof(int) - 1) &
+      ~(alignof(int) - 1);
   if (op->narrowedElements != elements) {
     op->freeNarrowed();
     const size_t bytes = static_cast<size_t>(elements) * 2;
     if ((narrowedBytes += bytes) > budget ||
-        hipMalloc(&op->narrowed, bytes) != hipSuccess) {
+        hipMalloc(&op->narrowed, flagOffset + sizeof(int)) != hipSuccess) {
       (void)hipGetLastError();
       narrowedBytes -= bytes;
       op->narrowed = nullptr;
@@ -205,10 +217,25 @@ extern "C" const void *hipdnn_ep_matmul_narrowed_weight(RuntimeState *state,
     }
     op->narrowedElements = elements;
   }
-  // In stream order: the runs after this one read it once it is written.
-  if (wrap_cast(state, const_cast<float *>(weight), op->narrowed, elements,
-                HIPDNN_EP_DATATYPE_FLOAT, HIPDNN_EP_DATATYPE_BFLOAT16) != 0) {
-    op->narrowedFrom = nullptr;
+  op->narrowedFrom = nullptr;
+  auto stream = static_cast<hipStream_t>(hipdnn_ep_state_get_stream(state));
+  int *flag =
+      reinterpret_cast<int *>(static_cast<char *>(op->narrowed) + flagOffset);
+  // Once per weight: the check's answer is read back before the copy is used.
+  int inexact = 1;
+  if (hipMemsetAsync(flag, 0, sizeof(int), stream) != hipSuccess ||
+      narrow(stream, weight, op->narrowed, elements, flag) != 0 ||
+      hipMemcpyAsync(&inexact, flag, sizeof(int), hipMemcpyDeviceToHost,
+                     stream) != hipSuccess ||
+      hipStreamSynchronize(stream) != hipSuccess) {
+    (void)hipGetLastError();
+    return nullptr;
+  }
+  if (inexact) {
+    // Its values need f32: the copy is no use, to this weight or another.
+    op->freeNarrowed();
+    op->inexactFrom = weight;
+    op->inexactBuffer = buffer;
     return nullptr;
   }
   op->narrowedFrom = weight;

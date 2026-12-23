@@ -14,6 +14,7 @@
 #include <hip/hip_bf16.h>
 #include <hip/hip_fp16.h>
 #include <hip/hip_runtime.h>
+#include <algorithm>
 #include <cstdint>
 #include <cstdio>
 
@@ -66,6 +67,12 @@ __global__ void __launch_bounds__(Threads)
   using Bits = typename C::Bits;
   const int64_t n = blockIdx.x;
   const int64_t row = blockIdx.y;
+  // blockIdx.z picks a batch: its rows and its matrix.
+  const int64_t batch = blockIdx.z;
+  const int64_t rows = gridDim.y;
+  input += batch * rows * K;
+  weight += batch * N * K;
+  output += batch * rows * N;
   const Bits *weightRow = reinterpret_cast<const Bits *>(weight + n * K);
   const float *inputRow = input + row * K;
   const int chunks = static_cast<int>(K / C::kValues);
@@ -113,10 +120,15 @@ constexpr int64_t kMaxRows = 4;
 
 int bytesOf(int format) { return format == HIP_GGML_GEMV_F32 ? 4 : 2; }
 
+// The grid's z extent: a batch a slice.
+constexpr int64_t kMaxBatches = 65535;
+
 template <typename W>
 int launch(hipStream_t stream, const float *input, const void *weight,
-           float *output, int64_t rows, int64_t N, int64_t K) {
-  const dim3 grid(static_cast<unsigned>(N), static_cast<unsigned>(rows));
+           float *output, int64_t rows, int64_t N, int64_t K,
+           int64_t batches) {
+  const dim3 grid(static_cast<unsigned>(N), static_cast<unsigned>(rows),
+                  static_cast<unsigned>(batches));
   const auto *w = static_cast<const W *>(weight);
   // Few outputs leave few blocks: wider blocks keep more loads in flight.
   if (N <= 64) {
@@ -259,7 +271,50 @@ __global__ void __launch_bounds__(kRowThreads)
     output[blockIdx.x * N + n] = __half2float(input[blockIdx.x * N + n]) * scale;
 }
 
+// f32 values as bf16 by dropping their low 16 bits, and whether any of
+// those bits was set: the copy holds the same values exactly when none was.
+constexpr int kExactThreads = 256;
+
+__global__ void __launch_bounds__(kExactThreads)
+    ggmlNarrowExactKernel(const uint32_t *__restrict__ source,
+                          uint16_t *__restrict__ narrowed, int64_t count,
+                          int *__restrict__ inexact) {
+  bool lost = false;
+  for (int64_t i = static_cast<int64_t>(blockIdx.x) * kExactThreads +
+                   threadIdx.x;
+       i < count; i += static_cast<int64_t>(gridDim.x) * kExactThreads) {
+    const uint32_t bits = source[i];
+    narrowed[i] = static_cast<uint16_t>(bits >> 16);
+    lost |= (bits & 0xffffu) != 0;
+  }
+  if (lost)
+    atomicOr(inexact, 1);
+}
+
 } // namespace
+
+extern "C" int hip_ggml_narrow_exact(void *stream, const float *source,
+                                     void *narrowed, int64_t count,
+                                     int *inexact) {
+  if (!source || !narrowed || !inexact || count <= 0) {
+    fprintf(stderr, "[custom_kernels] hip_ggml_narrow_exact: bad arguments\n");
+    return -1;
+  }
+  hipStream_t s = static_cast<hipStream_t>(stream);
+  (void)hipGetLastError();
+  constexpr int64_t kMaxBlocks = 4096;
+  const int64_t blocks =
+      std::min<int64_t>((count + kExactThreads - 1) / kExactThreads, kMaxBlocks);
+  hipLaunchKernelGGL(ggmlNarrowExactKernel, dim3(static_cast<unsigned>(blocks)),
+                     dim3(kExactThreads), 0, s,
+                     reinterpret_cast<const uint32_t *>(source),
+                     static_cast<uint16_t *>(narrowed), count, inexact);
+  const hipError_t error = hipGetLastError();
+  if (error != hipSuccess)
+    fprintf(stderr, "[custom_kernels] hip_ggml_narrow_exact failed: %s\n",
+            hipGetErrorString(error));
+  return static_cast<int>(error);
+}
 
 extern "C" int hip_ggml_half_rows(void *stream, const float *input,
                                   void *output, float *scales, int64_t rows,
@@ -289,13 +344,14 @@ extern "C" int hip_ggml_scale_rows(void *stream, const void *input,
 
 extern "C" int hip_ggml_gemv_supported(const void *input, const void *weight,
                                        int64_t rows, int64_t N, int64_t K,
-                                       int format) {
+                                       int64_t batches, int format) {
   if (format != HIP_GGML_GEMV_F32 && format != HIP_GGML_GEMV_F16 &&
       format != HIP_GGML_GEMV_BF16)
     return 0;
   const int64_t values = 16 / bytesOf(format);
   return rows > 0 && rows <= kMaxRows && N > 0 && N <= 0x7fffffff && K > 0 &&
-         K <= 0x7fffffff && K % values == 0 &&
+         K <= 0x7fffffff && K % values == 0 && batches > 0 &&
+         batches <= kMaxBatches &&
          ((reinterpret_cast<uintptr_t>(input) |
            reinterpret_cast<uintptr_t>(weight)) %
           16) == 0;
@@ -303,9 +359,10 @@ extern "C" int hip_ggml_gemv_supported(const void *input, const void *weight,
 
 extern "C" int hip_ggml_gemv(void *stream, const float *input,
                              const void *weight, float *output, int64_t rows,
-                             int64_t N, int64_t K, int format) {
+                             int64_t N, int64_t K, int64_t batches,
+                             int format) {
   if (!input || !weight || !output ||
-      !hip_ggml_gemv_supported(input, weight, rows, N, K, format)) {
+      !hip_ggml_gemv_supported(input, weight, rows, N, K, batches, format)) {
     fprintf(stderr, "[custom_kernels] hip_ggml_gemv: unsupported call\n");
     return -1;
   }
@@ -313,13 +370,13 @@ extern "C" int hip_ggml_gemv(void *stream, const float *input,
   (void)hipGetLastError();
   switch (format) {
   case HIP_GGML_GEMV_F32:
-    launch<float>(s, input, weight, output, rows, N, K);
+    launch<float>(s, input, weight, output, rows, N, K, batches);
     break;
   case HIP_GGML_GEMV_F16:
-    launch<__half>(s, input, weight, output, rows, N, K);
+    launch<__half>(s, input, weight, output, rows, N, K, batches);
     break;
   default:
-    launch<__hip_bfloat16>(s, input, weight, output, rows, N, K);
+    launch<__hip_bfloat16>(s, input, weight, output, rows, N, K, batches);
     break;
   }
   const hipError_t error = hipGetLastError();

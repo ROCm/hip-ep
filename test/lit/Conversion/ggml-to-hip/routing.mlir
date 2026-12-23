@@ -368,22 +368,29 @@ func.func @masked(%scores: tensor<1x1x4x8xf32>, %mask: tensor<1x1x4x8xf16>)
   return %probs : tensor<1x1x4x8xf32>
 }
 
-// A router's gate is a dense f32 weight, and some models keep theirs in f16:
-// only the f16 weight needs scratch for widening to f32.
+// A router's gate is a dense f32 weight, and some models keep theirs in f16
+// or bf16, one matrix or one a batch: hip.matmul by the weight as stored
+// (a half-precision one widened by the product), with no cast before it.
 
 // GATE-LABEL: func.func @gate(
-// GATE: hip.ggml_dense_matmul
+// GATE: hip.matmul
 // GATE-SAME: ins(%{{.*}}, %{{.*}} : tensor<1x1x4x16xf32>, tensor<1x1x8x16xf32>)
 // GATE-SAME: outs(%{{.*}} : tensor<1x1x4x8xf32>)
-// GATE: hip.ggml_dense_matmul
-// GATE-SAME: tensor<1x1x8x16xf16>
-// GATE-SAME: outs(%{{.*}}, %{{.*}} : tensor<1x1x4x8xf32>, tensor<1x1x8x16xf32>)
+// GATE-SAME: transB = 1
+// GATE: hip.matmul
+// GATE-SAME: ins(%{{.*}}, %{{.*}} : tensor<1x1x4x16xf32>, tensor<1x1x8x16xf16>)
+// GATE-SAME: outs(%{{.*}} : tensor<1x1x4x8xf32>)
+// GATE: hip.matmul
+// GATE-SAME: ins(%{{.*}}, %{{.*}} : tensor<1x2x4x16xf32>, tensor<1x2x8x16xbf16>)
+// GATE-SAME: outs(%{{.*}} : tensor<1x2x4x8xf32>)
+// GATE-NOT: hip.cast
 // GATE-NOT: ggml.
 
 //--- gate.mlir
 func.func @gate(%x: tensor<1x1x4x16xf32>, %w32: tensor<1x1x8x16xf32>,
-                %w16: tensor<1x1x8x16xf16>)
-    -> (tensor<1x1x4x8xf32>, tensor<1x1x4x8xf32>) {
+                %w16: tensor<1x1x8x16xf16>, %xs: tensor<1x2x4x16xf32>,
+                %ws: tensor<1x2x8x16xbf16>)
+    -> (tensor<1x1x4x8xf32>, tensor<1x1x4x8xf32>, tensor<1x2x4x8xf32>) {
   %a = "ggml.mul_mat"(%w32, %x) <{
     precision = #ggml.compute_precision<default>, hint = 0 : i64
   }> {
@@ -394,18 +401,25 @@ func.func @gate(%x: tensor<1x1x4x16xf32>, %w32: tensor<1x1x8x16xf32>,
   }> {
     ggml.contiguous = true, ggml.nb = [4, 32, 128, 128], ggml.ne = [8, 4, 1, 1]
   } : (tensor<1x1x8x16xf16>, tensor<1x1x4x16xf32>) -> tensor<1x1x4x8xf32>
-  return %a, %b : tensor<1x1x4x8xf32>, tensor<1x1x4x8xf32>
+  %c = "ggml.mul_mat"(%ws, %xs) <{
+    precision = #ggml.compute_precision<default>, hint = 0 : i64
+  }> {
+    ggml.contiguous = true, ggml.nb = [4, 32, 128, 256], ggml.ne = [8, 4, 2, 1]
+  } : (tensor<1x2x8x16xbf16>, tensor<1x2x4x16xf32>) -> tensor<1x2x4x8xf32>
+  return %a, %b, %c : tensor<1x1x4x8xf32>, tensor<1x1x4x8xf32>,
+                      tensor<1x2x4x8xf32>
 }
 
-// An f32 gate the split marks a weight of the model may be read as bf16 by a
-// decode step's product (narrow_weight); another "constant" stays f32.
+// A gate the split marks a weight of the model is the product's constant_b,
+// which lets the runtime keep what it derives from it; another "constant"
+// is not.
 
 // GATE-CONSTANT-LABEL: func.func @gate_constant(
-// GATE-CONSTANT: hip.ggml_dense_matmul
+// GATE-CONSTANT: hip.matmul
 // GATE-CONSTANT-SAME: tensor<1x1x8x16xf32>
-// GATE-CONSTANT-SAME: narrow_weight
-// GATE-CONSTANT: hip.ggml_dense_matmul
-// GATE-CONSTANT-NOT: narrow_weight
+// GATE-CONSTANT-SAME: constant_b
+// GATE-CONSTANT: hip.matmul
+// GATE-CONSTANT-NOT: constant_b
 // GATE-CONSTANT: return
 
 //--- gate-constant.mlir

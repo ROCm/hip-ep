@@ -5635,21 +5635,32 @@ HIP_KERNEL_API int hip_strided_gather(void *stream, void *dst, const void *src,
 
 /* Two to eight rows run llama.cpp's MMVQ over several columns, whose
  * Q4_K/Q5_K minimums take the quants' integer sums as llama.cpp's do. */
-/* A few F32 rows [rows, K] by a dense matrix [N, K] (K contiguous) of f32,
- * f16 or bf16 weights (format), into output [rows, N], accumulated in F32:
- * llama.cpp's ggml path's decode step by a weight kept dense.
- * hip_ggml_gemv_supported says whether the call fits (at most 4 rows, rows
- * of whole 16-byte chunks, 16-byte aligned input and weight). */
+/* A few F32 rows [batches, rows, K] by dense matrices [batches, N, K] (K
+ * contiguous) of f32, f16 or bf16 weights (format), into output
+ * [batches, rows, N], accumulated in F32: llama.cpp's ggml path's decode
+ * step by a weight kept dense, batch b's rows by matrix b.
+ * hip_ggml_gemv_supported says whether the call fits (at most 4 rows a
+ * batch, at most 65535 batches, rows of whole 16-byte chunks, 16-byte aligned
+ * input and weight). */
 #define HIP_GGML_GEMV_F32 0
 #define HIP_GGML_GEMV_F16 1
 #define HIP_GGML_GEMV_BF16 2
 HIP_KERNEL_API int hip_ggml_gemv_supported(const void *input,
                                            const void *weight, int64_t rows,
-                                           int64_t N, int64_t K, int format);
+                                           int64_t N, int64_t K,
+                                           int64_t batches, int format);
 HIP_KERNEL_API int hip_ggml_gemv(void *stream, const float *input,
                                  const void *weight, float *output,
                                  int64_t rows, int64_t N, int64_t K,
-                                 int format);
+                                 int64_t batches, int format);
+
+/* `count` f32 values as bf16 by dropping their low 16 bits, into
+ * `narrowed`; sets *inexact (device memory, zeroed by the caller) when any
+ * value had one of those bits set, so the bf16 copy holds the same values
+ * exactly when it stays zero. */
+HIP_KERNEL_API int hip_ggml_narrow_exact(void *stream, const float *source,
+                                         void *narrowed, int64_t count,
+                                         int *inexact);
 
 /* Any number of F32 rows [rows, K] by a narrow dense matrix [N, K] (N at
  * most 8; K contiguous, format as hip_ggml_gemv's) into output [rows, N],

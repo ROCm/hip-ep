@@ -5,11 +5,13 @@
 
 //===- ggml_dense_test.hip - F32 rows by a dense f32/f16/bf16 weight -----===//
 //
-// hip_ggml_gemv (a few rows) and hip_ggml_narrow_matmul (a prompt's rows by
-// a weight of at most 8 outputs) against a double-precision host product of
-// the widened weight: one, four, five and eight outputs (a block's columns
-// whole and in part), a row count no block's rows divide, K shorter than a
-// block's stride, each weight format; and the calls they refuse.
+// hip_ggml_gemv (a few rows, a matrix a batch) and hip_ggml_narrow_matmul
+// (a prompt's rows by a weight of at most 8 outputs) against a
+// double-precision host product of the widened weight: one, four, five and
+// eight outputs (a block's columns whole and in part), a row count no block's
+// rows divide, K shorter than a block's stride, several batches, each weight
+// format; the calls they refuse; and hip_ggml_narrow_exact's bf16 copy and
+// its check of whether the copy holds the same values.
 //
 //===----------------------------------------------------------------------===//
 
@@ -57,12 +59,12 @@ float widened(uint16_t bits, int format) {
 }
 
 bool run(int64_t rows, int64_t N, int64_t K, int format, bool narrow,
-         const char *name) {
-  std::vector<float> input(static_cast<size_t>(rows * K));
+         const char *name, int64_t batches = 1) {
+  std::vector<float> input(static_cast<size_t>(batches * rows * K));
   for (size_t i = 0; i < input.size(); ++i)
     input[i] = std::sin(0.013f * static_cast<float>(i)) +
                0.1f * static_cast<float>(static_cast<int>(i % 7) - 3);
-  std::vector<float> weight(static_cast<size_t>(N * K));
+  std::vector<float> weight(static_cast<size_t>(batches * N * K));
   std::vector<uint16_t> weightBits(weight.size());
   for (size_t i = 0; i < weight.size(); ++i) {
     const float value = 0.05f * std::cos(0.007f * static_cast<float>(i) + 0.3f);
@@ -73,17 +75,19 @@ bool run(int64_t rows, int64_t N, int64_t K, int format, bool narrow,
       weight[i] = widened(weightBits[i], format);
     }
   }
-  std::vector<double> expected(static_cast<size_t>(rows * N));
+  std::vector<double> expected(static_cast<size_t>(batches * rows * N));
   double largest = 0.0;
-  for (int64_t r = 0; r < rows; ++r)
-    for (int64_t n = 0; n < N; ++n) {
-      double sum = 0.0;
-      for (int64_t k = 0; k < K; ++k)
-        sum += static_cast<double>(input[static_cast<size_t>(r * K + k)]) *
-               weight[static_cast<size_t>(n * K + k)];
-      expected[static_cast<size_t>(r * N + n)] = sum;
-      largest = std::fmax(largest, std::fabs(sum));
-    }
+  for (int64_t b = 0; b < batches; ++b)
+    for (int64_t r = 0; r < rows; ++r)
+      for (int64_t n = 0; n < N; ++n) {
+        double sum = 0.0;
+        for (int64_t k = 0; k < K; ++k)
+          sum += static_cast<double>(
+                     input[static_cast<size_t>((b * rows + r) * K + k)]) *
+                 weight[static_cast<size_t>((b * N + n) * K + k)];
+        expected[static_cast<size_t>((b * rows + r) * N + n)] = sum;
+        largest = std::fmax(largest, std::fabs(sum));
+      }
 
   const size_t weightBytes =
       weight.size() * (format == HIP_GGML_GEMV_F32 ? 4 : 2);
@@ -105,7 +109,8 @@ bool run(int64_t rows, int64_t N, int64_t K, int format, bool narrow,
   const bool supported =
       narrow ? hip_ggml_narrow_matmul_supported(in, dWeight.get(), rows, N, K,
                                                 format)
-             : hip_ggml_gemv_supported(in, dWeight.get(), rows, N, K, format);
+             : hip_ggml_gemv_supported(in, dWeight.get(), rows, N, K, batches,
+                                       format);
   if (!supported) {
     std::printf("  %-48s FAILED (not supported)\n", name);
     return false;
@@ -114,7 +119,7 @@ bool run(int64_t rows, int64_t N, int64_t K, int format, bool narrow,
       narrow ? hip_ggml_narrow_matmul(nullptr, in, dWeight.get(), out, rows, N,
                                       K, format)
              : hip_ggml_gemv(nullptr, in, dWeight.get(), out, rows, N, K,
-                             format);
+                             batches, format);
   if (status != 0 ||
       !checkHip(hipDeviceSynchronize(), "hipDeviceSynchronize", kTestName))
     return false;
@@ -181,6 +186,51 @@ bool runHalfRows() {
   return passed;
 }
 
+/// hip_ggml_narrow_exact over `count` values that are all bf16 values, or
+/// with one that is not (`inexact`): the copy is each value's high half, and
+/// the flag says whether one had low bits set.
+bool runNarrowExact(int64_t count, bool inexact, const char *name) {
+  std::vector<float> values(static_cast<size_t>(count));
+  for (size_t i = 0; i < values.size(); ++i) {
+    const float value = 0.05f * std::cos(0.011f * static_cast<float>(i));
+    values[i] = widened(halfBits(value, HIP_GGML_GEMV_BF16), HIP_GGML_GEMV_BF16);
+  }
+  if (inexact)
+    values[values.size() / 2] += 1e-6f * values[values.size() / 2] + 1e-9f;
+  DeviceBuffer dValues(values.size() * 4), dNarrowed(values.size() * 2),
+      dFlag(sizeof(int));
+  if (!dValues.get() || !dNarrowed.get() || !dFlag.get() ||
+      !checkHip(hipMemcpy(dValues.get(), values.data(), values.size() * 4,
+                          hipMemcpyHostToDevice),
+                "hipMemcpy", kTestName) ||
+      !checkHip(hipMemset(dFlag.get(), 0, sizeof(int)), "hipMemset",
+                kTestName))
+    return false;
+  if (hip_ggml_narrow_exact(nullptr, static_cast<const float *>(dValues.get()),
+                            dNarrowed.get(), count,
+                            static_cast<int *>(dFlag.get())) != 0 ||
+      !checkHip(hipDeviceSynchronize(), "hipDeviceSynchronize", kTestName))
+    return false;
+  std::vector<uint16_t> narrowed(values.size());
+  int flag = -1;
+  if (!checkHip(hipMemcpy(narrowed.data(), dNarrowed.get(),
+                          narrowed.size() * 2, hipMemcpyDeviceToHost),
+                "hipMemcpy", kTestName) ||
+      !checkHip(hipMemcpy(&flag, dFlag.get(), sizeof(int),
+                          hipMemcpyDeviceToHost),
+                "hipMemcpy", kTestName))
+    return false;
+  bool copied = true;
+  for (size_t i = 0; i < values.size(); ++i) {
+    uint32_t bits;
+    std::memcpy(&bits, &values[i], sizeof(bits));
+    copied &= narrowed[i] == static_cast<uint16_t>(bits >> 16);
+  }
+  const bool passed = copied && flag == (inexact ? 1 : 0);
+  std::printf("  %-48s %s\n", name, passed ? "passed" : "FAILED");
+  return passed;
+}
+
 } // namespace
 
 int main() {
@@ -196,6 +246,10 @@ int main() {
   bool passed = true;
   passed &= run(3, 40, 2048, HIP_GGML_GEMV_F32, false, "gemv: three rows");
   passed &= run(1, 7, 1024, HIP_GGML_GEMV_BF16, false, "gemv: bf16 weight");
+  passed &= run(2, 33, 512, HIP_GGML_GEMV_F16, false,
+                "gemv: f16 weight, a matrix a batch", /*batches=*/6);
+  passed &= runNarrowExact(100003, false, "narrow exact: bf16 values kept");
+  passed &= runNarrowExact(4096, true, "narrow exact: an f32 value flagged");
   passed &= run(512, 1, 2560, HIP_GGML_GEMV_F32, true, "narrow: one output");
   passed &= run(130, 4, 10240, HIP_GGML_GEMV_F32, true,
                 "narrow: four outputs, long rows");
