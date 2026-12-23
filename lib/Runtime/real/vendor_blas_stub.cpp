@@ -8,10 +8,15 @@
 // each referenced entry point as an error-returning stub keeps the model link
 // resolvable on any arch; a vendor GEMM that actually runs fails at runtime,
 // not at link. Compiled into runtime.bc only when the flag is set. The vendor
-// headers still declare these symbols, so the stubs match the exact ABI.
+// headers still declare these symbols, so the stubs match the exact ABI. Keep
+// this list in step with every hipblasLt* and hipblaslt_ext:: function the
+// runtime sources call.
 #ifdef HIPDNN_EP_DISABLE_VENDOR_BLAS
 
-#include <hipblaslt/hipblaslt.h>
+#include <hipblaslt/hipblaslt-ext.hpp>
+
+#include <string>
+#include <vector>
 
 extern "C" {
 
@@ -138,5 +143,71 @@ hipblasLtMatrixLayoutSetAttribute(hipblasLtMatrixLayout_t matLayout,
 }
 
 } // extern "C"
+
+// The C++ extension API the runtime calls (gemm.cpp, matmul_nbits.cpp). Output
+// arguments are cleared so a caller that ignores the status sees no algorithm;
+// getKernelNameFromAlgo names no kernel.
+namespace hipblaslt_ext {
+
+hipblasStatus_t
+getAllAlgos(hipblasLtHandle_t handle, GemmType typeGemm, hipblasOperation_t opA,
+            hipblasOperation_t opB, hipDataType typeA, hipDataType typeB,
+            hipDataType typeC, hipDataType typeD,
+            hipblasComputeType_t typeCompute,
+            std::vector<hipblasLtMatmulHeuristicResult_t> &heuristicResults) {
+  (void)handle;
+  (void)typeGemm;
+  (void)opA;
+  (void)opB;
+  (void)typeA;
+  (void)typeB;
+  (void)typeC;
+  (void)typeD;
+  (void)typeCompute;
+  heuristicResults.clear();
+  return HIPBLAS_STATUS_NOT_SUPPORTED;
+}
+
+hipblasStatus_t getAlgosFromIndex(
+    hipblasLtHandle_t handle, std::vector<int> &algoIndex,
+    std::vector<hipblasLtMatmulHeuristicResult_t> &heuristicResults) {
+  (void)handle;
+  (void)algoIndex;
+  heuristicResults.clear();
+  return HIPBLAS_STATUS_NOT_SUPPORTED;
+}
+
+int getIndexFromAlgo(hipblasLtMatmulAlgo_t &algo) {
+  (void)algo;
+  return -1;
+}
+
+std::string getKernelNameFromAlgo(hipblasLtHandle_t handle,
+                                  hipblasLtMatmulAlgo_t &algo) {
+  (void)handle;
+  (void)algo;
+  return {};
+}
+
+hipblasStatus_t matmulIsAlgoSupported(
+    hipblasLtHandle_t handle, hipblasLtMatmulDesc_t matmulDesc,
+    const void *alpha, hipblasLtMatrixLayout_t Adesc,
+    hipblasLtMatrixLayout_t Bdesc, const void *beta,
+    hipblasLtMatrixLayout_t Cdesc, hipblasLtMatrixLayout_t Ddesc,
+    hipblasLtMatmulAlgo_t &algo, size_t &workspaceSizeInBytes) {
+  (void)handle;
+  (void)matmulDesc;
+  (void)alpha;
+  (void)Adesc;
+  (void)Bdesc;
+  (void)beta;
+  (void)Cdesc;
+  (void)Ddesc;
+  (void)algo;
+  workspaceSizeInBytes = 0;
+  return HIPBLAS_STATUS_NOT_SUPPORTED;
+}
+
+} // namespace hipblaslt_ext
 
 #endif // HIPDNN_EP_DISABLE_VENDOR_BLAS
