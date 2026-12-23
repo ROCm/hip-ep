@@ -35,7 +35,8 @@ static Value buildShapeArray(MemRefType type, Value memref, Location loc,
 // hip.top_k(ctx, x, k, values, indices, axis, largest, sorted, k_value)
 //   -> wrap_top_k_kvalue(state, x, k, k_value, values, indices, axis, largest,
 //                        sorted, rank, x_shape_ptr, num_elements, data_type)
-// `k_value` is the op's compile-time K, or -1 when the runtime must read `k`.
+// `k_value` is the op's compile-time K, the dynamic output extent when that
+// extent was resolved on the host, or -1 when the runtime must read `k`.
 // The symbol is not `wrap_top_k`: that name keeps the previous signature so
 // bitcode compiled before `k_value` existed still links.
 struct TopKOpLowering : public ConvertOpToLLVMPattern<TopKOp> {
@@ -77,11 +78,26 @@ struct TopKOpLowering : public ConvertOpToLLVMPattern<TopKOp> {
       axisAttr += rank;
 
     // A compile-time K lets the runtime launch without reading the K tensor
-    // back, which would synchronize the stream. -1 asks the runtime to read it.
+    // back, which would synchronize the stream. For a dynamic result extent,
+    // its descriptor already contains the host-resolved K used to allocate the
+    // output, so reuse it instead of reading the same device scalar again.
     int64_t kStatic = -1;
     if (auto kAttr = op.getKValue())
       kStatic = static_cast<int64_t>(*kAttr);
-    Value kValue = createI64Const(kStatic);
+    Value kValue;
+    if (kStatic >= 0) {
+      kValue = createI64Const(kStatic);
+    } else {
+      auto valuesType = cast<MemRefType>(op.getValues().getType());
+      if (valuesType.isDynamicDim(axisAttr)) {
+        kValue = getMemRefDimSize(valuesType, axisAttr, adaptor.getValues(),
+                                   rewriter, loc);
+      } else {
+        // Preserve the runtime check for statically-shaped results whose K
+        // operand is not a compile-time constant.
+        kValue = createI64Const(-1);
+      }
+    }
     Value axisVal = createI64Const(axisAttr);
     Value rankVal = createI64Const(rank);
     Value largestVal = createI64Const(op.getLargest() ? 1 : 0);

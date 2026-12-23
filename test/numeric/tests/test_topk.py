@@ -5,10 +5,9 @@
 
 """Tests for the ONNX TopK op (values + indices outputs).
 
-K is supplied as a constant initializer so the ONNX shape-inference resolves
-the output extent (k) statically -- the runtime still reads k from the K
-buffer at run time (real/top_k.cpp does a D2H copy of k), so the GPU kernel is
-exercised. `largest` and `sorted` are both covered.
+Constant K and runtime-input K are both covered. Dynamic output extents exercise
+the runtime path that reuses the already-resolved output dimension instead of
+reading K from device memory a second time. `largest` and `sorted` are covered.
 
 Outputs are compared bit-exact against the ORT CPU reference (atol=0).
 K above 256 runs on the GPU for full contiguous last-axis sorts and on the host
@@ -53,6 +52,32 @@ def _make_topk_model(
     return make_model_from_nodes([node], [X], [values, indices], initializers=[k_init])
 
 
+def _make_dynamic_topk_model(
+    x_shape: list[int],
+    axis: int,
+    dtype=np.float16,
+):
+    out_shape = list(x_shape)
+    out_shape[axis] = None
+    X = helper.make_tensor_value_info("x", np_to_onnx_type(dtype), list(x_shape))
+    k = helper.make_tensor_value_info("k", np_to_onnx_type(np.int64), [1])
+    values = helper.make_tensor_value_info(
+        "values", np_to_onnx_type(dtype), out_shape
+    )
+    indices = helper.make_tensor_value_info(
+        "indices", np_to_onnx_type(np.int64), out_shape
+    )
+    node = helper.make_node(
+        "TopK",
+        ["x", "k"],
+        ["values", "indices"],
+        axis=axis,
+        largest=1,
+        sorted=1,
+    )
+    return make_model_from_nodes([node], [X, k], [values, indices])
+
+
 def _distinct_rows(rng, rows: int, cols: int) -> np.ndarray:
     """Each row is a shuffled arange -> globally distinct within a row, so
     TopK has no ties to break."""
@@ -65,6 +90,19 @@ def _distinct_rows(rng, rows: int, cols: int) -> np.ndarray:
 
 
 class TestTopK:
+    def test_topk_dynamic_k_reuses_dynamic_output_extent(self, model_runner):
+        x_shape = [2, 3, 257]
+        model = _make_dynamic_topk_model(x_shape, axis=2)
+        x = (
+            np.random.default_rng(607)
+            .permutation(np.prod(x_shape))
+            .astype(np.float16)
+            .reshape(x_shape)
+        )
+        k = np.array([17], dtype=np.int64)
+        actual, expected = model_runner.run_sample(model, [x, k])
+        compare_outputs(actual, expected, atol=0)
+
     @pytest.mark.parametrize("largest", [1, 0])
     @pytest.mark.parametrize("sorted_", [1])
     def test_topk_axis1(self, model_runner, largest, sorted_):

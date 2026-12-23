@@ -107,7 +107,9 @@ module {
     return
   }
 
-  // K is a 1-element device tensor with dynamic extents and no k_value.
+  // K is a 1-element device tensor with a dynamic output extent. The output
+  // descriptor already carries the host-resolved K, so pass that value instead
+  // of reading K from device memory a second time.
   func.func @topk_unknown_k_vector_dynamic_2d_f16(
       %ctx: !hip.context,
       %x: memref<?x?xf16, 1>,
@@ -124,7 +126,8 @@ module {
     // CHECK: llvm.extractvalue %{{.*}}[3, 0]
     // CHECK: llvm.extractvalue %{{.*}}[3, 1]
     // CHECK: llvm.mul
-    // CHECK: [[KV:%[0-9]+]] = llvm.mlir.constant(-1 : i64) : i64
+    // CHECK: llvm.mul
+    // CHECK: [[KV:%[0-9]+]] = llvm.extractvalue %{{.*}}[3, 1]
     // CHECK: llvm.call @wrap_top_k_kvalue({{[^,]*}}, {{[^,]*}}, {{[^,]*}}, [[KV]], {{.*}}) : (!llvm.ptr, !llvm.ptr, !llvm.ptr, i64, !llvm.ptr, !llvm.ptr, i64, i64, i64, i64, !llvm.ptr, i64, i64) -> i32
     return
   }

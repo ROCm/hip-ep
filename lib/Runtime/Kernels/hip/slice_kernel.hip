@@ -194,10 +194,11 @@ extern "C" int hip_slice(void *stream, const void *input, void *output,
 namespace {
 
 struct SliceDynamicK1Layout {
-  int64_t input_shape[4];
-  int64_t output_shape[4];
-  int64_t input_strides[4];
-  int64_t output_strides[4];
+  int64_t input_shape[kSliceMaxRank];
+  int64_t output_shape[kSliceMaxRank];
+  int64_t input_strides[kSliceMaxRank];
+  int64_t output_strides[kSliceMaxRank];
+  int rank;
   int axes_count;
   int steps_count;
 };
@@ -215,11 +216,20 @@ __device__ __forceinline__ int64_t slice_dynamic_k1_load(const IndexT *data) {
   return static_cast<int64_t>(data[0]);
 }
 
-template <typename IndexT>
+template <typename T> __device__ __forceinline__ T slice_dynamic_zero() {
+  return T(0);
+}
+
+template <>
+__device__ __forceinline__ __half slice_dynamic_zero<__half>() {
+  return __float2half(0.0f);
+}
+
+template <typename T, typename IndexT>
 __global__ void hip_slice_dynamic_k1_kernel(
-    const __half *__restrict__ input, const IndexT *__restrict__ starts,
+    const T *__restrict__ input, const IndexT *__restrict__ starts,
     const IndexT *__restrict__ ends, const IndexT *__restrict__ axes,
-    const IndexT *__restrict__ steps, __half *__restrict__ output,
+    const IndexT *__restrict__ steps, T *__restrict__ output,
     SliceDynamicK1Layout layout, int64_t num_output_elements) {
   __shared__ SliceDynamicK1Resolved resolved;
 
@@ -232,8 +242,8 @@ __global__ void hip_slice_dynamic_k1_kernel(
 
     int64_t axis = layout.axes_count == 0 ? 0 : slice_dynamic_k1_load(axes);
     if (axis < 0)
-      axis += 4;
-    if (axis >= 0 && axis < 4) {
+      axis += layout.rank;
+    if (axis >= 0 && axis < layout.rank) {
       const int64_t dim = layout.input_shape[axis];
       int64_t start = slice_dynamic_k1_load(starts);
       int64_t end = slice_dynamic_k1_load(ends);
@@ -282,30 +292,28 @@ __global__ void hip_slice_dynamic_k1_kernel(
   if (linear >= num_output_elements)
     return;
   if (!resolved.valid) {
-    output[linear] = __float2half(0.0f);
+    output[linear] = slice_dynamic_zero<T>();
     return;
   }
 
   int64_t remaining = linear;
-  int64_t coordinates[4];
-#pragma unroll
-  for (int d = 0; d < 4; ++d) {
+  int64_t coordinates[kSliceMaxRank];
+  for (int d = 0; d < layout.rank; ++d) {
     coordinates[d] = remaining / layout.output_strides[d];
     remaining -= coordinates[d] * layout.output_strides[d];
   }
   if (coordinates[resolved.axis] >= resolved.logical_extent) {
-    output[linear] = __float2half(0.0f);
+    output[linear] = slice_dynamic_zero<T>();
     return;
   }
 
   int64_t input_offset = 0;
-#pragma unroll
-  for (int d = 0; d < 4; ++d) {
+  for (int d = 0; d < layout.rank; ++d) {
     int64_t coordinate = coordinates[d];
     if (d == resolved.axis)
       coordinate = resolved.start + coordinate * resolved.step;
     if (coordinate < 0 || coordinate >= layout.input_shape[d]) {
-      output[linear] = __float2half(0.0f);
+      output[linear] = slice_dynamic_zero<T>();
       return;
     }
     input_offset += coordinate * layout.input_strides[d];
@@ -315,12 +323,16 @@ __global__ void hip_slice_dynamic_k1_kernel(
 
 bool fill_slice_dynamic_k1_layout(const int64_t *input_shape,
                                   const int64_t *output_shape,
+                                  int rank,
                                   SliceDynamicK1Layout &layout,
                                   int64_t &num_output_elements) {
+  if (rank <= 0 || rank > kSliceMaxRank)
+    return false;
+  layout.rank = rank;
   int64_t input_suffix = 1;
   int64_t output_suffix = 1;
   num_output_elements = 1;
-  for (int d = 3; d >= 0; --d) {
+  for (int d = rank - 1; d >= 0; --d) {
     if (input_shape[d] < 0 || output_shape[d] < 0)
       return false;
     layout.input_shape[d] = input_shape[d];
@@ -342,18 +354,38 @@ bool fill_slice_dynamic_k1_layout(const int64_t *input_shape,
   return true;
 }
 
+template <typename T, typename IndexT>
+static void launch_slice_dynamic_k1_typed(
+    hipStream_t stream, const void *input, const void *starts,
+    const void *ends, const void *axes, const void *steps, void *output,
+    const SliceDynamicK1Layout &layout, int64_t num_output_elements,
+    int grid_size) {
+  hipLaunchKernelGGL(
+      HIP_KERNEL_NAME(hip_slice_dynamic_k1_kernel<T, IndexT>),
+      dim3(static_cast<unsigned>(grid_size)), dim3(256), 0, stream,
+      static_cast<const T *>(input), static_cast<const IndexT *>(starts),
+      static_cast<const IndexT *>(ends), static_cast<const IndexT *>(axes),
+      static_cast<const IndexT *>(steps), static_cast<T *>(output), layout,
+      num_output_elements);
+}
+
 } // namespace
 
 extern "C" int hip_slice_dynamic_k1(
     void *stream, const void *input, const void *starts, const void *ends,
     const void *axes, const void *steps, void *output,
     const int64_t *input_shape_host, const int64_t *output_shape_host,
-    int axes_num_elements, int steps_num_elements, int index_hip_dtype) {
+    int rank, int axes_num_elements, int steps_num_elements,
+    int data_hip_dtype, int index_hip_dtype) {
   if (axes_num_elements < 0 || axes_num_elements > 1 ||
       steps_num_elements < 0 || steps_num_elements > 1 || !starts || !ends ||
       !input_shape_host || !output_shape_host ||
       (axes_num_elements != 0 && !axes) ||
       (steps_num_elements != 0 && !steps) ||
+      (data_hip_dtype != HIP_DTYPE_FLOAT16 &&
+       data_hip_dtype != HIP_DTYPE_FLOAT32 &&
+       data_hip_dtype != HIP_DTYPE_INT32 &&
+       data_hip_dtype != HIP_DTYPE_INT64) ||
       (index_hip_dtype != HIP_DTYPE_INT32 &&
        index_hip_dtype != HIP_DTYPE_INT64)) {
     fprintf(stderr, "[custom_kernels] hip_slice_dynamic_k1: invalid argument\n");
@@ -364,7 +396,7 @@ extern "C" int hip_slice_dynamic_k1(
   layout.axes_count = axes_num_elements;
   layout.steps_count = steps_num_elements;
   int64_t num_output_elements = 0;
-  if (!fill_slice_dynamic_k1_layout(input_shape_host, output_shape_host,
+  if (!fill_slice_dynamic_k1_layout(input_shape_host, output_shape_host, rank,
                                     layout, num_output_elements)) {
     fprintf(stderr,
             "[custom_kernels] hip_slice_dynamic_k1: invalid or overflowing "
@@ -376,30 +408,48 @@ extern "C" int hip_slice_dynamic_k1(
   if (!input || !output)
     return -1;
 
-  constexpr int kBlockSize = 256;
-  const int64_t grid_size =
-      (num_output_elements + kBlockSize - 1) / kBlockSize;
+  const int64_t grid_size = (num_output_elements - 1) / 256 + 1;
   if (grid_size > std::numeric_limits<int>::max())
     return -1;
   const hipStream_t hip_stream = static_cast<hipStream_t>(stream);
   (void)hipGetLastError();
 
-  if (index_hip_dtype == HIP_DTYPE_INT32) {
-    hipLaunchKernelGGL(
-        HIP_KERNEL_NAME(hip_slice_dynamic_k1_kernel<int32_t>),
-        dim3(static_cast<unsigned>(grid_size)), dim3(kBlockSize), 0,
-        hip_stream, static_cast<const __half *>(input),
-        static_cast<const int32_t *>(starts), static_cast<const int32_t *>(ends),
-        static_cast<const int32_t *>(axes), static_cast<const int32_t *>(steps),
-        static_cast<__half *>(output), layout, num_output_elements);
+  const int grid = static_cast<int>(grid_size);
+  if (data_hip_dtype == HIP_DTYPE_FLOAT16) {
+    if (index_hip_dtype == HIP_DTYPE_INT32)
+      launch_slice_dynamic_k1_typed<__half, int32_t>(
+          hip_stream, input, starts, ends, axes, steps, output, layout,
+          num_output_elements, grid);
+    else
+      launch_slice_dynamic_k1_typed<__half, int64_t>(
+          hip_stream, input, starts, ends, axes, steps, output, layout,
+          num_output_elements, grid);
+  } else if (data_hip_dtype == HIP_DTYPE_FLOAT32) {
+    if (index_hip_dtype == HIP_DTYPE_INT32)
+      launch_slice_dynamic_k1_typed<float, int32_t>(
+          hip_stream, input, starts, ends, axes, steps, output, layout,
+          num_output_elements, grid);
+    else
+      launch_slice_dynamic_k1_typed<float, int64_t>(
+          hip_stream, input, starts, ends, axes, steps, output, layout,
+          num_output_elements, grid);
+  } else if (data_hip_dtype == HIP_DTYPE_INT32) {
+    if (index_hip_dtype == HIP_DTYPE_INT32)
+      launch_slice_dynamic_k1_typed<int32_t, int32_t>(
+          hip_stream, input, starts, ends, axes, steps, output, layout,
+          num_output_elements, grid);
+    else
+      launch_slice_dynamic_k1_typed<int32_t, int64_t>(
+          hip_stream, input, starts, ends, axes, steps, output, layout,
+          num_output_elements, grid);
+  } else if (index_hip_dtype == HIP_DTYPE_INT32) {
+    launch_slice_dynamic_k1_typed<int64_t, int32_t>(
+        hip_stream, input, starts, ends, axes, steps, output, layout,
+        num_output_elements, grid);
   } else {
-    hipLaunchKernelGGL(
-        HIP_KERNEL_NAME(hip_slice_dynamic_k1_kernel<int64_t>),
-        dim3(static_cast<unsigned>(grid_size)), dim3(kBlockSize), 0,
-        hip_stream, static_cast<const __half *>(input),
-        static_cast<const int64_t *>(starts), static_cast<const int64_t *>(ends),
-        static_cast<const int64_t *>(axes), static_cast<const int64_t *>(steps),
-        static_cast<__half *>(output), layout, num_output_elements);
+    launch_slice_dynamic_k1_typed<int64_t, int64_t>(
+        hip_stream, input, starts, ends, axes, steps, output, layout,
+        num_output_elements, grid);
   }
 
   const hipError_t error = hipGetLastError();

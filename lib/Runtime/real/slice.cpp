@@ -186,12 +186,11 @@ int wrap_slice_typed(RuntimeState *state, void *data, void *starts, void *ends,
   hipStream_t hip_stream =
       static_cast<hipStream_t>(hipdnn_ep_state_get_stream(state));
 
-  // The measured DeepSeek decode hotspot uses one runtime index on rank-4
-  // FP16 tensors. Keep its indices on the device: the specialized kernel
-  // resolves ONNX bounds and writes the over-allocated tail itself, avoiding
-  // pageable D2H copies and a stream synchronization for each Slice.
-  if (data_rank == 4 && output_rank == 4 &&
-      data_type == HIPDNN_EP_DATATYPE_HALF && starts_num_elements == 1 &&
+  // Keep a single dynamic index on the device for supported ranks and data
+  // types. The kernel resolves ONNX bounds and writes the over-allocated tail
+  // itself, avoiding pageable D2H copies and a stream synchronization.
+  if (data_rank <= kSliceRuntimeMaxRank && data_rank == output_rank &&
+      starts_num_elements == 1 &&
       (axes_num_elements == 0 || axes_num_elements == 1) &&
       (steps_num_elements == 0 || steps_num_elements == 1) &&
       (axes_num_elements == 0 || axes) &&
@@ -200,8 +199,9 @@ int wrap_slice_typed(RuntimeState *state, void *data, void *starts, void *ends,
         narrow ? HIP_DTYPE_INT32 : HIP_DTYPE_INT64;
     return hip_slice_dynamic_k1(
         hip_stream, data, starts, ends, axes, steps, output, data_shape,
-        output_shape, static_cast<int>(axes_num_elements),
-        static_cast<int>(steps_num_elements), hip_index_type);
+        output_shape, static_cast<int>(data_rank),
+        static_cast<int>(axes_num_elements),
+        static_cast<int>(steps_num_elements), hip_dtype, hip_index_type);
   }
 
   // D2H the (typically tiny) index tensors. INT32 is copied into a side

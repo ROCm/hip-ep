@@ -156,7 +156,46 @@ def _ranked_dynamic_empty_slice_shape_model():
     )
 
 
+def _dynamic_k1_slice_model(shape, dtype, index_dtype):
+    x = helper.make_tensor_value_info("x", dtype, shape)
+    starts = helper.make_tensor_value_info("starts", index_dtype, [1])
+    ends = helper.make_tensor_value_info("ends", index_dtype, [1])
+    axes = helper.make_tensor_value_info("axes", index_dtype, [1])
+    steps = helper.make_tensor_value_info("steps", index_dtype, [1])
+    output = helper.make_tensor_value_info("y", dtype, [None] * len(shape))
+    node = helper.make_node(
+        "Slice", ["x", "starts", "ends", "axes", "steps"], ["y"]
+    )
+    return make_model_from_nodes(
+        [node], [x, starts, ends, axes, steps], [output]
+    )
+
+
 class TestSliceRuntimeBounds:
+    def test_rank3_fp16_dynamic_single_index(self, model_runner):
+        model = _dynamic_k1_slice_model([2, 3, 4], TensorProto.FLOAT16, _I32)
+        x = np.arange(24, dtype=np.float16).reshape(2, 3, 4)
+        starts = np.array([-3], dtype=np.int32)
+        ends = np.array([5], dtype=np.int32)
+        axes = np.array([1], dtype=np.int32)
+        steps = np.array([2], dtype=np.int32)
+        actual, expected = model_runner.run_sample(
+            model, [x, starts, ends, axes, steps]
+        )
+        compare_outputs(actual, expected, atol=0)
+
+    def test_rank2_int64_dynamic_single_index(self, model_runner):
+        model = _dynamic_k1_slice_model([3, 4], TensorProto.INT64, _I64)
+        x = np.arange(12, dtype=np.int64).reshape(3, 4)
+        starts = np.array([-2], dtype=np.int64)
+        ends = np.array([np.iinfo(np.int64).max], dtype=np.int64)
+        axes = np.array([-1], dtype=np.int64)
+        steps = np.array([2], dtype=np.int64)
+        actual, expected = model_runner.run_sample(
+            model, [x, starts, ends, axes, steps]
+        )
+        compare_outputs(actual, expected, atol=0)
+
     def test_ranked_dynamic_empty_slice_shape(self, model_runner):
         model = _ranked_dynamic_empty_slice_shape_model()
         x = np.ones((1, 1, 1, 512), dtype=np.float32)
