@@ -146,7 +146,7 @@ merge) chooses the largest set of tensors of `main_graph` in which
 
 - each tensor is rank 4 and static, of an element type the arch runs on matrix
   cores, with channels that fill whole vector loads (C a multiple of 8 for
-  fp16) and at least the smallest height x width;
+  fp16, of 16 for i8) and at least the smallest height x width;
 - each tensor is produced by a **producer**: a convolution kernel that
   computes it, a Winograd conv in the class of the channels-last store
   (a bias, K a multiple of 8, no view read; an odd H or W runs the odd-class
@@ -160,6 +160,11 @@ merge) chooses the largest set of tensors of `main_graph` in which
 - a carrier in the set reads a tensor of the set.
 
 The set is found by removing tensors that break a rule until none does.
+
+8-bit convolutions (`hip.quant_conv`) take part by the same rules on the archs
+that run i8 on matrix cores. The layout only moves their integer data, so an
+int8 result is bitwise equal with the layout on and off. An i8 `hip.pool` is
+not a carrier: the channels-last pool kernel takes float types only.
 
 ### Carriers
 

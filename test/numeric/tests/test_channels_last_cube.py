@@ -157,6 +157,132 @@ class TestChannelsLastCube:
         )
 
 
+def _int8_chain_model(channels, h, w, between):
+    """Three QDQ convs -> `between` -> three QDQ convs with int8 activations and weights; `between` is None, "Resize"
+    (nearest 2x) or "MaxPool" (2 x 2)."""
+    rng = np.random.default_rng(31)
+
+    def scalar(name, value, dtype):
+        return numpy_helper.from_array(np.array(value, dtype=dtype), name)
+
+    inits = [
+        # Powers of two: the requantize is exact, so a tie rounds the same way on every EP. With other scales a
+        # float error decides a tie, and the convs behind it amplify the difference.
+        scalar("s", 2.0**-6, np.float32),
+        scalar("ws", 2.0**-8, np.float32),
+        scalar("bs", 2.0**-14, np.float32),
+        scalar("z", 0, np.int8),
+        scalar("bz", 0, np.int32),
+        numpy_helper.from_array(np.array([1, 1, 2, 2], dtype=np.float32), "scales"),
+    ]
+    nodes = []
+
+    def conv(x, i):
+        inits.extend(
+            [
+                numpy_helper.from_array(
+                    rng.integers(-127, 128, (channels, channels, 3, 3), dtype=np.int8),
+                    f"w{i}",
+                ),
+                numpy_helper.from_array(
+                    rng.integers(-2000, 2000, (channels,), dtype=np.int32), f"b{i}"
+                ),
+            ]
+        )
+        nodes.extend(
+            [
+                helper.make_node("DequantizeLinear", [x, "s", "z"], [f"xf{i}"]),
+                helper.make_node("DequantizeLinear", [f"w{i}", "ws", "z"], [f"wf{i}"]),
+                helper.make_node("DequantizeLinear", [f"b{i}", "bs", "bz"], [f"bf{i}"]),
+                helper.make_node(
+                    "Conv",
+                    [f"xf{i}", f"wf{i}", f"bf{i}"],
+                    [f"c{i}"],
+                    kernel_shape=[3, 3],
+                    pads=[1, 1, 1, 1],
+                ),
+                helper.make_node("Relu", [f"c{i}"], [f"r{i}"]),
+                helper.make_node("QuantizeLinear", [f"r{i}", "s", "z"], [f"q{i}"]),
+            ]
+        )
+        return f"q{i}"
+
+    t, oh, ow = conv(conv(conv("x", 0), 1), 2), h, w
+    if between:
+        nodes.append(helper.make_node("DequantizeLinear", [t, "s", "z"], ["mf"]))
+        if between == "Resize":
+            nodes.append(
+                helper.make_node(
+                    "Resize",
+                    ["mf", "", "scales"],
+                    ["m"],
+                    mode="nearest",
+                    coordinate_transformation_mode="asymmetric",
+                    nearest_mode="floor",
+                )
+            )
+            oh, ow = 2 * h, 2 * w
+        else:
+            nodes.append(
+                helper.make_node(
+                    between, ["mf"], ["m"], kernel_shape=[2, 2], strides=[2, 2]
+                )
+            )
+            oh, ow = h // 2, w // 2
+        nodes.append(helper.make_node("QuantizeLinear", ["m", "s", "z"], ["mq"]))
+        t = "mq"
+    out = conv(conv(conv(t, 3), 4), 5)
+    model = make_model_from_nodes(
+        nodes,
+        [helper.make_tensor_value_info("x", TensorProto.INT8, [1, channels, h, w])],
+        [helper.make_tensor_value_info(out, TensorProto.INT8, [1, channels, oh, ow])],
+        initializers=inits,
+        opset=13,
+    )
+    feeds = [rng.integers(-128, 128, (1, channels, h, w), dtype=np.int8)]
+    return model, feeds
+
+
+class TestChannelsLastInt8:
+    """The i8 tensors between quantized convs. Integer sums have no rounding order, so the layout may not change a
+    single value."""
+
+    @pytest.mark.parametrize("between", [None, "Resize", "MaxPool"])
+    @pytest.mark.parametrize(
+        "channels,h,w",
+        [
+            (32, 32, 32),  # NHWC type == NCHW type
+            (32, 32, 48),
+            (48, 24, 40),
+            (24, 32, 48),  # not whole vector loads: stays NCHW
+        ],
+    )
+    def test_int8_edge_is_bitwise_equal(
+        self, model_runner, monkeypatch, tmp_path, channels, h, w, between
+    ):
+        model, feeds = _int8_chain_model(channels, h, w, between)
+        name = f"cl_int8_{between}_{channels}_{h}x{w}"
+        off, on = _run_off_on(
+            model_runner, monkeypatch, tmp_path, model, feeds, name, "16"
+        )
+        assert len(np.unique(off[0])) > 8, "the output is nearly constant"
+        if on[1] is not None and off[1] is not None:
+            print(
+                f"kernel transposes: off {_kernel_transposes(off[1])}, on {_kernel_transposes(on[1])}"
+            )
+            assert _kernel_transposes(off[1]) == 0, (
+                "the layout is not off with the switch at 0"
+            )
+            if channels == 24:
+                assert _kernel_transposes(on[1]) == 0
+            elif between is None:
+                # Five edges, each with the store view, the load view and the KYXC filter view.
+                assert _kernel_transposes(on[1]) == 15
+            else:
+                assert _kernel_transposes(on[1]) > 0, "no int8 edge is stored NHWC"
+        assert bitwise_equal(on[0], off[0]), "the layout changed an int8 result"
+
+
 def _winograd_chain_model(cin, mid, cout, h, w):
     """A 3x3 conv the Winograd gate takes (with LeakyRelu), read by a 1x1 conv that stays on rocMLIR."""
     rng = np.random.default_rng(29)
