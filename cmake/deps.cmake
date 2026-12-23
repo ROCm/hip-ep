@@ -35,7 +35,9 @@ endif()
 # Download <url> to <dest> through a temporary file, so an interrupted download
 # never leaves a truncated file where a later configure would take it as done.
 # The lock keeps configures that share a download cache off the same temporary
-# file. ERROR_HINT is appended to the message of a failed download.
+# file. A rate limit (HTTP 429 or 403), a server error or a network error is
+# retried after a growing pause; any other HTTP error, such as a wrong URL,
+# fails at once. ERROR_HINT is appended to the message of a failed download.
 function(_hipdnn_download url dest)
   cmake_parse_arguments(PARSE_ARGV 2 _dl "SHOW_PROGRESS" "ERROR_HINT" "HTTPHEADER")
   get_filename_component(_dir "${dest}" DIRECTORY)
@@ -53,13 +55,31 @@ function(_hipdnn_download url dest)
   if(_dl_SHOW_PROGRESS)
     set(_progress SHOW_PROGRESS)
   endif()
-  file(DOWNLOAD "${url}" "${_tmp}" ${_headers} ${_progress} STATUS _status)
-  list(GET _status 0 _code)
-  if(NOT _code EQUAL 0)
+  # The pause in seconds after each failed attempt; the last one gives up.
+  foreach(_pause IN ITEMS 10 30 60 0)
+    # Never print _log: it holds the request headers, and so the token.
+    file(DOWNLOAD "${url}" "${_tmp}" ${_headers} ${_progress}
+         STATUS _status LOG _log)
+    list(GET _status 0 _code)
+    if(_code EQUAL 0)
+      file(RENAME "${_tmp}" "${dest}")
+      return()
+    endif()
     file(REMOVE "${_tmp}")
-    message(FATAL_ERROR "Download of ${url} failed: ${_status}. ${_dl_ERROR_HINT}")
-  endif()
-  file(RENAME "${_tmp}" "${dest}")
+    list(GET _status 1 _reason)
+    # STATUS reports every HTTP error alike; only the log has the HTTP code.
+    set(_http "")
+    if(_log MATCHES "returned error: ([0-9]+)")
+      set(_http "${CMAKE_MATCH_1}")
+      set(_reason "HTTP ${_http}")
+    endif()
+    if(_pause EQUAL 0 OR (_http AND NOT _http MATCHES "^(403|408|429|5[0-9][0-9])$"))
+      break()
+    endif()
+    message(STATUS "Download of ${url} failed (${_reason}); retrying in ${_pause} s")
+    execute_process(COMMAND "${CMAKE_COMMAND}" -E sleep ${_pause})
+  endforeach()
+  message(FATAL_ERROR "Download of ${url} failed: ${_reason}. ${_dl_ERROR_HINT}")
 endfunction()
 
 # Sets <out_var> to a repository base URL such that
