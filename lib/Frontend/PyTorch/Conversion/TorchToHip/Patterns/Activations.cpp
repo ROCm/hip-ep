@@ -365,6 +365,197 @@ Value torchFloat(ConversionPatternRewriter &rewriter, Location loc,
                                         rewriter.getF64FloatAttr(value));
 }
 
+Value torchInt(ConversionPatternRewriter &rewriter, Location loc,
+               int64_t value) {
+  return Torch::ConstantIntOp::create(rewriter, loc,
+                                      rewriter.getI64IntegerAttr(value));
+}
+
+bool constantNumber(Value value, double &out) {
+  int64_t integer;
+  if (matchPattern(value, Torch::m_TorchConstantInt(&integer))) {
+    out = static_cast<double>(integer);
+    return true;
+  }
+  return matchPattern(value, Torch::m_TorchConstantFloat(&out));
+}
+
+Torch::ValueTensorType withDtype(Torch::ValueTensorType type, Type dtype) {
+  return Torch::ValueTensorType::get(type.getContext(), type.getOptionalSizes(),
+                                     dtype);
+}
+
+// hardsigmoid(x) = relu6(x + 3) / 6 and hardswish(x) = x * relu6(x + 3) / 6,
+// the form PyTorch evaluates them in.
+template <typename TorchOp>
+class HardSigmoidFamilyLowering : public OpConversionPattern<TorchOp> {
+  using Base = OpConversionPattern<TorchOp>;
+  using Base::Base;
+  LogicalResult
+  matchAndRewrite(TorchOp op, typename Base::OpAdaptor,
+                  ConversionPatternRewriter &rewriter) const override {
+    Location loc = op.getLoc();
+    auto type = cast<Torch::ValueTensorType>(op.getType());
+    Value shifted = Torch::AtenAddScalarOp::create(
+        rewriter, loc, type, op.getSelf(), torchFloat(rewriter, loc, 3.0),
+        torchInt(rewriter, loc, 1));
+    Value bounded = Torch::AtenHardtanhOp::create(
+        rewriter, loc, type, shifted, torchFloat(rewriter, loc, 0.0),
+        torchFloat(rewriter, loc, 6.0));
+    if constexpr (std::is_same_v<TorchOp, Torch::AtenHardswishOp>)
+      bounded = Torch::AtenMulTensorOp::create(rewriter, loc, type,
+                                               op.getSelf(), bounded);
+    rewriter.template replaceOpWithNewOp<Torch::AtenDivScalarOp>(
+        op, type, bounded, torchFloat(rewriter, loc, 6.0));
+    return success();
+  }
+};
+
+// elu(x) = scale * x for x > 0, else scale * alpha * (exp(x * input_scale) -
+// 1). Both branches are computed and one selected, so no value is read from a
+// branch the other one rules out; exp overflow in the unselected branch is
+// harmless. exp(v) - 1 stands in for expm1, which has no HIP op.
+class EluLowering : public OpConversionPattern<Torch::AtenEluOp> {
+  using OpConversionPattern::OpConversionPattern;
+  LogicalResult
+  matchAndRewrite(Torch::AtenEluOp op, OpAdaptor,
+                  ConversionPatternRewriter &rewriter) const override {
+    double alpha, scale, inputScale;
+    if (!constantNumber(op.getAlpha(), alpha) ||
+        !constantNumber(op.getScale(), scale) ||
+        !constantNumber(op.getInputScale(), inputScale))
+      return rewriter.notifyMatchFailure(op, "requires constant elu scalars");
+    Location loc = op.getLoc();
+    auto type = cast<Torch::ValueTensorType>(op.getType());
+    Value x = op.getSelf();
+    Value positive = x;
+    if (scale != 1.0)
+      positive = Torch::AtenMulScalarOp::create(
+          rewriter, loc, type, x, torchFloat(rewriter, loc, scale));
+    Value exponent = x;
+    if (inputScale != 1.0)
+      exponent = Torch::AtenMulScalarOp::create(
+          rewriter, loc, type, x, torchFloat(rewriter, loc, inputScale));
+    Value grown = Torch::AtenExpOp::create(rewriter, loc, type, exponent);
+    Value shifted = Torch::AtenSubScalarOp::create(
+        rewriter, loc, type, grown, torchFloat(rewriter, loc, 1.0),
+        torchInt(rewriter, loc, 1));
+    Value negative = Torch::AtenMulScalarOp::create(
+        rewriter, loc, type, shifted, torchFloat(rewriter, loc, alpha * scale));
+    Value isPositive = Torch::AtenGtScalarOp::create(
+        rewriter, loc, withDtype(type, rewriter.getI1Type()), x,
+        torchInt(rewriter, loc, 0));
+    rewriter.replaceOpWithNewOp<Torch::AtenWhereSelfOp>(op, type, isPositive,
+                                                        positive, negative);
+    return success();
+  }
+};
+
+// selu is elu with the fixed constants of the self-normalizing network paper.
+class SeluLowering : public OpConversionPattern<Torch::AtenSeluOp> {
+  using OpConversionPattern::OpConversionPattern;
+  LogicalResult
+  matchAndRewrite(Torch::AtenSeluOp op, OpAdaptor,
+                  ConversionPatternRewriter &rewriter) const override {
+    Location loc = op.getLoc();
+    rewriter.replaceOpWithNewOp<Torch::AtenEluOp>(
+        op, op.getType(), op.getSelf(),
+        torchFloat(rewriter, loc, 1.6732632423543772848170429916717),
+        torchFloat(rewriter, loc, 1.0507009873554804934193349852946),
+        torchFloat(rewriter, loc, 1.0));
+    return success();
+  }
+};
+
+// mish(x) = x * tanh(softplus(x)).
+class MishLowering : public OpConversionPattern<Torch::AtenMishOp> {
+  using OpConversionPattern::OpConversionPattern;
+  LogicalResult
+  matchAndRewrite(Torch::AtenMishOp op, OpAdaptor,
+                  ConversionPatternRewriter &rewriter) const override {
+    Location loc = op.getLoc();
+    auto type = cast<Torch::ValueTensorType>(op.getType());
+    Value softplus = Torch::AtenSoftplusOp::create(
+        rewriter, loc, type, op.getSelf(), torchFloat(rewriter, loc, 1.0),
+        torchFloat(rewriter, loc, 20.0));
+    Value gate = Torch::AtenTanhOp::create(rewriter, loc, type, softplus);
+    rewriter.replaceOpWithNewOp<Torch::AtenMulTensorOp>(op, type, op.getSelf(),
+                                                        gate);
+    return success();
+  }
+};
+
+// log_sigmoid(x) = -softplus(-x), which stays finite for large |x|.
+class LogSigmoidLowering : public OpConversionPattern<Torch::AtenLogSigmoidOp> {
+  using OpConversionPattern::OpConversionPattern;
+  LogicalResult
+  matchAndRewrite(Torch::AtenLogSigmoidOp op, OpAdaptor,
+                  ConversionPatternRewriter &rewriter) const override {
+    Location loc = op.getLoc();
+    auto type = cast<Torch::ValueTensorType>(op.getType());
+    Value negated = Torch::AtenNegOp::create(rewriter, loc, type, op.getSelf());
+    Value softplus = Torch::AtenSoftplusOp::create(
+        rewriter, loc, type, negated, torchFloat(rewriter, loc, 1.0),
+        torchFloat(rewriter, loc, 20.0));
+    rewriter.replaceOpWithNewOp<Torch::AtenNegOp>(op, type, softplus);
+    return success();
+  }
+};
+
+// glu(x, dim) = a * sigmoid(b) for the two halves a and b of dim. The halves
+// are slice views, so only the sigmoid and the product launch kernels.
+class GluLowering : public OpConversionPattern<Torch::AtenGluOp> {
+  using OpConversionPattern::OpConversionPattern;
+  LogicalResult
+  matchAndRewrite(Torch::AtenGluOp op, OpAdaptor,
+                  ConversionPatternRewriter &rewriter) const override {
+    auto inputType = dyn_cast<Torch::ValueTensorType>(op.getSelf().getType());
+    auto type = cast<Torch::ValueTensorType>(op.getType());
+    int64_t dim;
+    if (!inputType || !inputType.hasSizes() ||
+        !matchPattern(op.getDim(), Torch::m_TorchConstantInt(&dim)))
+      return rewriter.notifyMatchFailure(op, "requires a constant dim");
+    int64_t rank = inputType.getSizes().size();
+    if (dim < 0)
+      dim += rank;
+    if (dim < 0 || dim >= rank ||
+        inputType.getSizes()[dim] == Torch::kUnknownSize ||
+        inputType.getSizes()[dim] % 2 != 0)
+      return rewriter.notifyMatchFailure(op, "requires an even static extent");
+    int64_t half = inputType.getSizes()[dim] / 2;
+    Location loc = op.getLoc();
+    auto slice = [&](int64_t begin, int64_t end) -> Value {
+      return Torch::AtenSliceTensorOp::create(
+          rewriter, loc, type, op.getSelf(), torchInt(rewriter, loc, dim),
+          torchInt(rewriter, loc, begin), torchInt(rewriter, loc, end),
+          torchInt(rewriter, loc, 1));
+    };
+    Value gate = Torch::AtenSigmoidOp::create(rewriter, loc, type,
+                                              slice(half, 2 * half));
+    rewriter.replaceOpWithNewOp<Torch::AtenMulTensorOp>(op, type,
+                                                        slice(0, half), gate);
+    return success();
+  }
+};
+
+// threshold(x, t, v) keeps x where x > t and is v elsewhere, which is a masked
+// fill. A NaN is not <= t, so it passes through as it does in PyTorch.
+class ThresholdLowering : public OpConversionPattern<Torch::AtenThresholdOp> {
+  using OpConversionPattern::OpConversionPattern;
+  LogicalResult
+  matchAndRewrite(Torch::AtenThresholdOp op, OpAdaptor,
+                  ConversionPatternRewriter &rewriter) const override {
+    Location loc = op.getLoc();
+    auto type = cast<Torch::ValueTensorType>(op.getType());
+    Value below = Torch::AtenLeScalarOp::create(
+        rewriter, loc, withDtype(type, rewriter.getI1Type()), op.getSelf(),
+        op.getThreshold());
+    rewriter.replaceOpWithNewOp<Torch::AtenMaskedFillScalarOp>(
+        op, type, op.getSelf(), below, op.getValue());
+    return success();
+  }
+};
+
 // relu6(x) = hardtanh(x, 0, 6).
 class Relu6Lowering : public OpConversionPattern<Torch::AtenRelu6Op> {
   using OpConversionPattern::OpConversionPattern;
@@ -514,7 +705,10 @@ void hip::pytorch::populateActivationPatterns(RewritePatternSet &patterns,
       ActivationLowering<Torch::AtenRoundOp, hip::RoundOp>,
       ActivationLowering<Torch::AtenReciprocalOp, hip::ReciprocalOp>,
       ActivationLowering<Torch::AtenLogOp, hip::LogOp>, ClampLowering,
-      Relu6Lowering, SquareLowering, PreluLowering,
+      Relu6Lowering, SquareLowering, PreluLowering, EluLowering, SeluLowering,
+      MishLowering, LogSigmoidLowering, GluLowering, ThresholdLowering,
+      HardSigmoidFamilyLowering<Torch::AtenHardsigmoidOp>,
+      HardSigmoidFamilyLowering<Torch::AtenHardswishOp>,
       AngleScaleLowering<Torch::AtenRad2degOp>,
       AngleScaleLowering<Torch::AtenDeg2radOp>, RoundDecimalsLowering,
       OneSidedClampLowering<Torch::AtenClampMinOp, true>,
