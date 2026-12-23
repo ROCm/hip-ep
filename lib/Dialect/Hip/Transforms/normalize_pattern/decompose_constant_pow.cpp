@@ -196,10 +196,10 @@ struct DecomposeConstantPow : public OpRewritePattern<PowOp> {
     if (packed) {
       sizes = tensor::getMixedSizes(rewriter, loc, dest);
       all = {llvm::to_vector(llvm::seq<int64_t>(resultType.getRank()))};
-      workType = RankedTensorType::get(
-          {resultType.hasStaticShape() ? resultType.getNumElements()
-                                       : ShapedType::kDynamic},
-          resultType.getElementType());
+      workType = RankedTensorType::get({resultType.hasStaticShape()
+                                            ? resultType.getNumElements()
+                                            : ShapedType::kDynamic},
+                                       resultType.getElementType());
       x = tensor::CollapseShapeOp::create(rewriter, loc, workType, x, all);
       dest =
           tensor::CollapseShapeOp::create(rewriter, loc, workType, dest, all);
@@ -222,9 +222,9 @@ struct DecomposeConstantPow : public OpRewritePattern<PowOp> {
 
     Value base = x;
     if (plan->sqrt)
-      base = SqrtOp::create(rewriter, loc, TypeRange{workType}, ctx, x,
-                            initFor())
-                 ->getResult(0);
+      base =
+          SqrtOp::create(rewriter, loc, TypeRange{workType}, ctx, x, initFor())
+              ->getResult(0);
     // Left-to-right binary exponentiation: below the leading bit, square,
     // then multiply by the base where the bit is set.
     Value acc = base;
