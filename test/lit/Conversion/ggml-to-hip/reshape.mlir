@@ -123,8 +123,10 @@ module attributes {ggml.symbols = [{inputs = [{dimension = 2 : i64, input = "x",
 // CHECK-SAME: %[[X:[^:]+]]: tensor<1x?x?x1xf32>
 // CHECK-DAG: %[[B:.*]] = tensor.dim %[[X]], %c1
 // CHECK-DAG: %[[N:.*]] = tensor.dim %[[X]], %c2
-// CHECK: tensor.reshape %[[X]]
-// CHECK-SAME: -> tensor<1x1x?x?xf32>
+// CHECK: %[[FLAT:.*]] = tensor.collapse_shape %[[X]] {{\[}}[0, 1, 2, 3]]
+// CHECK: tensor.expand_shape %[[FLAT]] {{\[}}[0, 1, 2, 3]] output_shape [1, 1, %[[B]], %[[N]]]
+// CHECK-SAME: into tensor<1x1x?x?xf32>
+// CHECK-NOT: tensor.reshape
 // CHECK-NOT: ggml.
 func.func @varying_inward(%x: tensor<1x?x?x1xf32, #columns> {ggml.source_name = "x"})
     -> tensor<1x1x?x?xf32, #rows> {
@@ -145,9 +147,11 @@ func.func @varying_inward(%x: tensor<1x?x?x1xf32, #columns> {ggml.source_name = 
 module attributes {ggml.symbols = [{inputs = [{dimension = 1 : i64, input = "x", scale = 1 : i64}], maximum = 64 : i64, minimum = 1 : i64, name = "s0", type = "index"}, {inputs = [{dimension = 2 : i64, input = "x", scale = 1 : i64}], maximum = 64 : i64, minimum = 1 : i64, name = "s1", type = "index"}, {maximum = 4096 : i64, minimum = 1 : i64, name = "s0_s1", product = ["s0", "s1"], type = "index"}]} {
 // CHECK-LABEL: func.func @image_tokens(
 // CHECK-SAME: %[[X:[^:]+]]: tensor<1x?x?x8xf32>
-// CHECK: arith.muli
-// CHECK: tensor.reshape %[[X]]
-// CHECK-SAME: -> tensor<1x1x?x8xf32>
+// CHECK: %[[TOKENS:.*]] = arith.muli
+// CHECK: %[[FLAT:.*]] = tensor.collapse_shape %[[X]] {{\[}}[0, 1, 2, 3]]
+// CHECK: tensor.expand_shape %[[FLAT]] {{\[}}[0, 1, 2, 3]] output_shape [1, 1, %[[TOKENS]], 8]
+// CHECK-SAME: into tensor<1x1x?x8xf32>
+// CHECK-NOT: tensor.reshape
 // CHECK-NOT: ggml.
 func.func @image_tokens(%x: tensor<1x?x?x8xf32, #image> {ggml.source_name = "x"})
     -> tensor<1x1x?x8xf32, #tokens> {
