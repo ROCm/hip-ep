@@ -176,7 +176,17 @@ constexpr bool isZerosOrOnes =
     std::is_same_v<TorchOp, Torch::AtenZerosOp> ||
     std::is_same_v<TorchOp, Torch::AtenOnesOp> ||
     std::is_same_v<TorchOp, Torch::AtenZerosLikeOp> ||
-    std::is_same_v<TorchOp, Torch::AtenOnesLikeOp>;
+    std::is_same_v<TorchOp, Torch::AtenOnesLikeOp> ||
+    std::is_same_v<TorchOp, Torch::AtenNewZerosOp> ||
+    std::is_same_v<TorchOp, Torch::AtenNewOnesOp>;
+
+// new_empty, new_zeros, new_ones and new_full: a result of a constant size that
+// takes its dtype and device from `self` unless overridden.
+template <typename TorchOp>
+constexpr bool isNewTensor = std::is_same_v<TorchOp, Torch::AtenNewEmptyOp> ||
+                             std::is_same_v<TorchOp, Torch::AtenNewZerosOp> ||
+                             std::is_same_v<TorchOp, Torch::AtenNewOnesOp> ||
+                             std::is_same_v<TorchOp, Torch::AtenNewFullOp>;
 
 template <typename TorchOp>
 class AllocateTensor : public OpConversionPattern<TorchOp> {
@@ -200,13 +210,14 @@ class AllocateTensor : public OpConversionPattern<TorchOp> {
       return rewriter.notifyMatchFailure(
           op, "requires a supported result with static sizes");
     if constexpr (!fill) {
-      if (!allocationOptions(op, type, like))
+      if (!allocationOptions(op, type, like || isNewTensor<TorchOp>))
         return rewriter.notifyMatchFailure(op,
                                            "unsupported allocation options");
     }
     if constexpr (std::is_same_v<TorchOp, Torch::AtenZerosOp> ||
                   std::is_same_v<TorchOp, Torch::AtenOnesOp> ||
-                  std::is_same_v<TorchOp, Torch::AtenFullOp>) {
+                  std::is_same_v<TorchOp, Torch::AtenFullOp> ||
+                  isNewTensor<TorchOp>) {
       SmallVector<int64_t> shape;
       if (!matchPattern(op.getSize(),
                         Torch::m_TorchListOfConstantInts(shape)) ||
@@ -253,6 +264,7 @@ class AllocateTensor : public OpConversionPattern<TorchOp> {
 
     if constexpr (fill || isZerosOrOnes<TorchOp> ||
                   std::is_same_v<TorchOp, Torch::AtenFullOp> ||
+                  std::is_same_v<TorchOp, Torch::AtenNewFullOp> ||
                   std::is_same_v<TorchOp, Torch::AtenFullLikeOp> ||
                   std::is_same_v<TorchOp, Torch::AtenScalarTensorOp>) {
       Value value;
@@ -260,6 +272,7 @@ class AllocateTensor : public OpConversionPattern<TorchOp> {
       if constexpr (isZerosOrOnes<TorchOp>) {
         // The element type is supported, so a literal of it always exists.
         constexpr bool one = std::is_same_v<TorchOp, Torch::AtenOnesOp> ||
+                             std::is_same_v<TorchOp, Torch::AtenNewOnesOp> ||
                              std::is_same_v<TorchOp, Torch::AtenOnesLikeOp>;
         Type element = type.getElementType();
         if (isa<FloatType>(element))
@@ -271,6 +284,7 @@ class AllocateTensor : public OpConversionPattern<TorchOp> {
       } else if constexpr (fill) {
         value = op.getValue();
       } else if constexpr (std::is_same_v<TorchOp, Torch::AtenFullLikeOp> ||
+                           std::is_same_v<TorchOp, Torch::AtenNewFullOp> ||
                            std::is_same_v<TorchOp, Torch::AtenFullOp>) {
         value = op.getFillValue();
       } else {
@@ -365,6 +379,10 @@ void hip::pytorch::populateCreationPatterns(RewritePatternSet &patterns,
       AllocateTensor<Torch::AtenZerosOp>, AllocateTensor<Torch::AtenOnesOp>,
       AllocateTensor<Torch::AtenZerosLikeOp>,
       AllocateTensor<Torch::AtenOnesLikeOp>,
+      AllocateTensor<Torch::AtenNewEmptyOp>,
+      AllocateTensor<Torch::AtenNewZerosOp>,
+      AllocateTensor<Torch::AtenNewOnesOp>,
+      AllocateTensor<Torch::AtenNewFullOp>,
       AllocateTensor<Torch::AtenScalarTensorOp>, EyeLowering<Torch::AtenEyeOp>,
       EyeLowering<Torch::AtenEyeMOp>>(converter, patterns.getContext());
 }
