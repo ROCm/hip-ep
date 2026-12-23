@@ -101,7 +101,7 @@ set(_kernel_sources
     hip/roi_align_kernel.hip
     hip/global_pool_kernel.hip
     hip/matmul_nbits_kernel.hip
-    hip/gemv_f16_kernel.hip
+    hip/gemv_kn_kernel.hip
     hip/gemv_f32_kernel.hip
     hip/dequant_bnb4_kernel.hip
     hip/qmoe_kernel.hip
@@ -172,6 +172,9 @@ set(_ggml_kernel_sources
     hip/kquant/kquant_mmq_kernel.hip
     hip/kquant/kquant_mmq_plan.hip
     hip/kquant/kquant_mmq_small_block.hip
+    hip/ssm_conv/ssm_conv_ggml_kernel.hip
+    hip/set_rows/set_rows_kernel.hip
+    hip/sparse_attention/sparse_attention_kernel.hip
     hip/strided_gather/strided_gather_kernel.hip
     hip/ssm_scan/ssm_scan_kernel.hip
     hip/token_major_gqa/token_major_gqa_kernel.hip

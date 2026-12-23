@@ -21,14 +21,16 @@ func.func @unary(%x: tensor<1x1x2x8xf32, #x>) -> tensor<1x1x2x8xf32, #x> {
 
 // -----
 
-// A copy into dense storage, of the result's extents.
+// A copy into dense storage, of the result's extents: the permutation's
+// transpose made the value dense, so no copy of it is left.
 
 #rows = #ggml.layout<ne = [2, 4, 1, 1], nb = [4, 8, 32, 32], offset = 0>
 #columns = #ggml.layout<ne = [4, 2, 1, 1], nb = [8, 4, 32, 32], offset = 0>
 #dense = #ggml.layout<ne = [8, 1, 1, 1], nb = [4, 32, 32, 32], offset = 0>
 
 // CHECK-LABEL: func.func @cont(
-// CHECK: hip.transpose{{.*}}perm = [0, 1, 2, 3]
+// CHECK: hip.transpose{{.*}}perm = [0, 1, 3, 2]
+// CHECK-NOT: hip.transpose
 // CHECK: tensor.reshape
 // CHECK-SAME: -> tensor<1x1x1x8xf32>
 func.func @cont(%x: tensor<1x1x4x2xf32, #rows>) -> tensor<1x1x1x8xf32, #dense> {
@@ -119,17 +121,17 @@ func.func @store_rows(%state: tensor<1x1x16x8xf32, #state>,
 
 // -----
 
-// I32 row indices (the slots a convolution's states are written to), cast
-// to the scatter's I64.
+// I32 row indices (the slots a convolution's states are written to), as
+// they are.
 
 #state = #ggml.layout<ne = [8, 4, 1, 1], nb = [4, 32, 128, 128], offset = 0>
 #rows = #ggml.layout<ne = [8, 2, 1, 1], nb = [4, 32, 64, 64], offset = 0>
 #ids = #ggml.layout<ne = [2, 1, 1, 1], nb = [4, 8, 8, 8], offset = 0>
 
 // CHECK-LABEL: func.func @set_rows_i32(
-// CHECK: hip.cast
-// CHECK: hip.scatter_nd
-// CHECK-SAME: tensor<2x1xi64>
+// CHECK-NOT: hip.cast
+// CHECK: hip.set_rows
+// CHECK-SAME: tensor<2xi32>
 func.func @set_rows_i32(%state: tensor<1x1x4x8xf32, #state>,
                         %rows: tensor<1x1x2x8xf32, #rows>,
                         %ids: tensor<1x1x1x2xi32, #ids>)
