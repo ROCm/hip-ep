@@ -111,67 +111,98 @@ std::string withGemmTile(const std::string &perfConfig, const GemmTile &tile) {
   return out;
 }
 
-int64_t gemmAccumulatorsPerThread(const GemmTile &tile) {
-  return tile.mPerBlock * tile.nPerBlock / (tile.numWaves * 32);
+int64_t gemmAccumulatorsPerThread(const GemmTile &tile, int64_t waveSize) {
+  return tile.mPerBlock * tile.nPerBlock / (tile.numWaves * waveSize);
 }
 
 namespace {
 
-// Tiles per thread outside this range are slow whatever the problem: fewer than
-// 8 accumulators leave the FMA units idle (3 to 300 times the best tile on the
-// P0 gemms), more than 128 spill.
-constexpr int64_t kMinAccumulators = 8;
-constexpr int64_t kMaxAccumulators = 128;
-// A kPerBlock of 1 pays a barrier per FMA once K is long; 4 still wins some
-// small split-K gemms, so only the 1s go.
-constexpr int64_t kMinKPerBlock = 4;
-constexpr int64_t kWideKPerBlock = 16;
-constexpr int64_t kWideNumStages = 2;
-// Tiles fitted to the gemm size that join the pool.
-constexpr size_t kFittedTiles = 8;
-// The most candidates one gemm compiles and benchmarks. Every candidate that
-// is not hopeless costs a compile and about 25 ms of benchmark, so an f32 model
-// with dozens of gemms pays for each one. rocMLIR's lists have 16 and 26; at 20
-// the search is shorter than the longer one and still keeps 89% of the
-// winners that quick tuning found for the 340 f32 gemms of the P0 models (69%
-// at 16).
-constexpr size_t kMaxCandidates = 20;
-// Workgroups one CU keeps resident that the tail estimate assumes.
-constexpr int64_t kResidentWorkgroups = 2;
-// A tile rocMLIR's own list carries has already been picked for some gemm, so
-// the ranking takes its estimate down by this factor.
-constexpr double kQuickBonus = 0.8;
-// Split-K adds a reduction pass that the estimate does not otherwise see.
-constexpr double kSplitKCost = 1.1;
+struct ArchParamsEntry {
+  std::string_view arch;
+  F32GemmCandidateParams params;
+};
 
-// Relative cost of running `tile` on `size`, from what the exhaustive search
-// showed on the P0 gemms: the gemm rounded up to whole tiles, the last
-// partial round of workgroups over the CUs, and the measured preference for
-// more accumulators per thread (up to 128), kPerBlock 16 over 8 over less, and
-// two stages over three over one.
-double estimateTileCost(const F32GemmSize &size, const GemmTile &tile) {
+// Per-arch hardware facts and fitted parameters. Only archs with measured data
+// are listed here; archs without an entry keep rocMLIR's quick list unchanged.
+//
+// gfx1151 notes:
+//   - waveSize=32; tiles below 8 accumulators/thread leave FMA units idle (3 to
+//     300x slower on P0 gemms), tiles above 128 spill.
+//   - kPerBlock=1 pays a barrier per FMA once K is long; 4 still wins some
+//     small split-K gemms, so minKPerBlock=4.
+//   - maxCandidates=20 keeps search shorter than rocMLIR's 26-entry quick list
+//     while retaining 89% of quick winners across the 340 P0 f32 gemms (69% at
+//     16).
+//   - quickBonus=0.8 favors tiles rocMLIR's set cover already selected;
+//     splitKCost=1.1 accounts for the split-K reduction pass.
+constexpr ArchParamsEntry kArchParams[] = {
+    {"gfx1151",
+     {
+         /*waveSize=*/32,
+         /*minAccumulators=*/8,
+         /*minGeneratedAccumulators=*/16,
+         /*maxAccumulators=*/128,
+         /*minKPerBlock=*/4,
+         /*wideKPerBlock=*/16,
+         /*wideNumStages=*/2,
+         /*fittedTiles=*/8,
+         /*maxCandidates=*/20,
+         /*residentWorkgroups=*/2,
+         /*quickBonus=*/0.8,
+         /*splitKCost=*/1.1,
+         /*accCost128=*/1.0,
+         /*accCost64=*/1.02,
+         /*accCost32=*/1.19,
+         /*accCostLow=*/1.3,
+         /*kCost16=*/1.0,
+         /*kCost8=*/1.1,
+         /*kCostLow=*/1.4,
+         /*stageCost2=*/1.0,
+         /*stageCost3=*/1.07,
+         /*stageCostOther=*/1.4,
+     }},
+};
+
+std::string_view bareArch(std::string_view arch) {
+  if (size_t gfx = arch.find("gfx"); gfx != std::string_view::npos)
+    arch.remove_prefix(gfx);
+  if (size_t colon = arch.find(':'); colon != std::string_view::npos)
+    arch = arch.substr(0, colon);
+  return arch;
+}
+
+// Relative cost of running `tile` on `size`: the gemm rounded up to whole
+// tiles, the last partial round of workgroups over the CUs, and the arch's
+// weights for accumulators per thread, kPerBlock, numStages, and split-K.
+double estimateTileCost(const F32GemmSize &size, const GemmTile &tile,
+                        const F32GemmCandidateParams &params) {
   int64_t tilesM = ceilDiv(size.m, tile.mPerBlock);
   int64_t tilesN = ceilDiv(size.n, tile.nPerBlock);
   double padded = static_cast<double>(tilesM * tile.mPerBlock) *
                   static_cast<double>(tilesN * tile.nPerBlock) /
                   (static_cast<double>(size.m) * static_cast<double>(size.n));
   int64_t workgroups = size.g * tilesM * tilesN * tile.splitKFactor;
-  int64_t slots = std::max<int64_t>(size.numCU, 1) * kResidentWorkgroups;
+  int64_t slots = std::max<int64_t>(size.numCU, 1) * params.residentWorkgroups;
   double rounds = static_cast<double>(ceilDiv(workgroups, slots) * slots) /
                   static_cast<double>(workgroups);
-  int64_t acc = gemmAccumulatorsPerThread(tile);
-  double accumulators = acc >= 128  ? 1.0
-                        : acc >= 64 ? 1.02
-                        : acc >= 32 ? 1.19
-                                    : 1.3;
-  double depth = tile.kPerBlock >= 16 ? 1.0 : tile.kPerBlock >= 8 ? 1.1 : 1.4;
-  double stages = tile.numStages == 2 ? 1.0 : tile.numStages == 3 ? 1.07 : 1.4;
-  double splitK = tile.splitKFactor > 1 ? kSplitKCost : 1.0;
+  int64_t acc = gemmAccumulatorsPerThread(tile, params.waveSize);
+  double accumulators = acc >= 128  ? params.accCost128
+                        : acc >= 64 ? params.accCost64
+                        : acc >= 32 ? params.accCost32
+                                    : params.accCostLow;
+  double depth = tile.kPerBlock >= 16  ? params.kCost16
+                 : tile.kPerBlock >= 8 ? params.kCost8
+                                       : params.kCostLow;
+  double stages = tile.numStages == 2   ? params.stageCost2
+                  : tile.numStages == 3 ? params.stageCost3
+                                        : params.stageCostOther;
+  double splitK = tile.splitKFactor > 1 ? params.splitKCost : 1.0;
   return padded * rounds * accumulators * depth * stages * splitK;
 }
 
-// The kFittedTiles best-fitting kPerBlock=16, two-stage tiles for `size`.
-std::vector<GemmTile> generateTiles(const F32GemmSize &size) {
+// The `params.fittedTiles` best-fitting wide-K tiles for `size`.
+std::vector<GemmTile> generateTiles(const F32GemmSize &size,
+                                    const F32GemmCandidateParams &params) {
   std::vector<std::pair<double, GemmTile>> scored;
   for (int64_t mPerBlock : {16, 32, 64, 128, 256})
     for (int64_t nPerBlock : {16, 32, 64, 128, 256})
@@ -179,23 +210,24 @@ std::vector<GemmTile> generateTiles(const F32GemmSize &size) {
         GemmTile tile;
         tile.mPerBlock = mPerBlock;
         tile.nPerBlock = nPerBlock;
-        tile.kPerBlock = kWideKPerBlock;
+        tile.kPerBlock = params.wideKPerBlock;
         tile.numWaves = numWaves;
-        tile.numStages = kWideNumStages;
-        int64_t acc = gemmAccumulatorsPerThread(tile);
-        if (acc != 16 && acc != 32 && acc != 64 && acc != 128)
+        tile.numStages = params.wideNumStages;
+        int64_t acc = gemmAccumulatorsPerThread(tile, params.waveSize);
+        if (acc < params.minGeneratedAccumulators ||
+            acc > params.maxAccumulators)
           continue;
         // A tile more than twice the gemm is mostly padding.
         if (mPerBlock > 2 * size.m || nPerBlock > 2 * size.n)
           continue;
-        scored.emplace_back(estimateTileCost(size, tile), tile);
+        scored.emplace_back(estimateTileCost(size, tile, params), tile);
       }
   std::stable_sort(
       scored.begin(), scored.end(),
       [](const auto &lhs, const auto &rhs) { return lhs.first < rhs.first; });
   std::vector<GemmTile> out;
   for (const auto &entry : scored) {
-    if (out.size() == kFittedTiles)
+    if (out.size() == params.fittedTiles)
       break;
     out.push_back(entry.second);
   }
@@ -204,16 +236,26 @@ std::vector<GemmTile> generateTiles(const F32GemmSize &size) {
 
 } // namespace
 
+const F32GemmCandidateParams *
+findF32GemmCandidateParams(std::string_view arch) {
+  std::string_view chip = bareArch(arch);
+  for (const ArchParamsEntry &entry : kArchParams)
+    if (entry.arch == chip)
+      return &entry.params;
+  return nullptr;
+}
+
 std::vector<std::string>
 refineF32GemmCandidates(const F32GemmSize &size,
-                        const std::vector<std::string> &quick) {
+                        const std::vector<std::string> &quick,
+                        const F32GemmCandidateParams &params) {
   // A gemm with a row or column under 16 is what the tiny tiles are for: its
   // useful tiles hold few accumulators, so nothing is pruned or generated.
   if (size.m < 16 || size.n < 16)
     return quick;
 
-  // The pool: every quick tile in the accumulator range, a kPerBlock=16
-  // two-stage version of each, and the tiles fitted to the size.
+  // The pool: every quick tile in the accumulator range, a wide-K version of
+  // each, and the tiles fitted to the size.
   std::vector<std::string> pool;
   std::vector<std::pair<GemmTile, const std::string *>> inRange;
   std::set<Key> seen;
@@ -223,29 +265,29 @@ refineF32GemmCandidates(const F32GemmSize &size,
       pool.push_back(config);
       continue;
     }
-    int64_t acc = gemmAccumulatorsPerThread(tile);
-    if (acc < kMinAccumulators || acc > kMaxAccumulators)
+    int64_t acc = gemmAccumulatorsPerThread(tile, params.waveSize);
+    if (acc < params.minAccumulators || acc > params.maxAccumulators)
       continue;
     if (!seen.insert(keyOf(tile)).second)
       continue;
     inRange.emplace_back(tile, &config);
-    if (size.k < kWideKPerBlock || tile.kPerBlock >= kMinKPerBlock)
+    if (size.k < params.wideKPerBlock || tile.kPerBlock >= params.minKPerBlock)
       pool.push_back(config);
   }
   if (inRange.empty())
     return quick;
-  // Below one kPerBlock=16 step of K there is nothing to widen or rank.
-  if (size.k < kWideKPerBlock)
+  // Below one wideKPerBlock step of K there is nothing to widen or rank.
+  if (size.k < params.wideKPerBlock)
     return pool;
   for (const auto &[tile, config] : inRange) {
     GemmTile wide = tile;
-    wide.kPerBlock = kWideKPerBlock;
-    wide.numStages = kWideNumStages;
+    wide.kPerBlock = params.wideKPerBlock;
+    wide.numStages = params.wideNumStages;
     if (seen.insert(keyOf(wide)).second)
       pool.push_back(withGemmTile(*config, wide));
   }
   const std::string &base = *inRange.front().second;
-  for (const GemmTile &tile : generateTiles(size))
+  for (const GemmTile &tile : generateTiles(size, params))
     if (seen.insert(keyOf(tile)).second)
       pool.push_back(withGemmTile(base, tile));
 
@@ -256,20 +298,29 @@ refineF32GemmCandidates(const F32GemmSize &size,
     GemmTile tile;
     double cost = 0.0;
     if (parseGemmTile(pool[i], tile)) {
-      cost = estimateTileCost(size, tile);
+      cost = estimateTileCost(size, tile, params);
       if (std::find(quick.begin(), quick.end(), pool[i]) != quick.end())
-        cost *= kQuickBonus;
+        cost *= params.quickBonus;
     }
     ranked.emplace_back(cost, i);
   }
   std::stable_sort(ranked.begin(), ranked.end());
   std::vector<std::string> out;
   for (const auto &entry : ranked) {
-    if (out.size() == kMaxCandidates)
+    if (out.size() == params.maxCandidates)
       break;
     out.push_back(pool[entry.second]);
   }
   return out;
+}
+
+std::vector<std::string>
+refineF32GemmCandidates(std::string_view arch, const F32GemmSize &size,
+                        const std::vector<std::string> &quick) {
+  const F32GemmCandidateParams *params = findF32GemmCandidateParams(arch);
+  if (!params)
+    return quick;
+  return refineF32GemmCandidates(size, quick, *params);
 }
 
 } // namespace hip

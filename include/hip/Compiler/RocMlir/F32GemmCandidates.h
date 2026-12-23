@@ -39,8 +39,10 @@
 #ifndef HIP_COMPILER_F32GEMMCANDIDATES_H
 #define HIP_COMPILER_F32GEMMCANDIDATES_H
 
+#include <cstddef>
 #include <cstdint>
 #include <string>
+#include <string_view>
 #include <vector>
 
 namespace mlir {
@@ -68,8 +70,8 @@ bool parseGemmTile(const std::string &perfConfig, GemmTile &tile);
 std::string withGemmTile(const std::string &perfConfig, const GemmTile &tile);
 
 // Accumulators one thread of the FMA kernel holds: the output tile spread over
-// numWaves waves of 32 lanes (gfx11 wave size).
-int64_t gemmAccumulatorsPerThread(const GemmTile &tile);
+// numWaves waves of `waveSize` lanes.
+int64_t gemmAccumulatorsPerThread(const GemmTile &tile, int64_t waveSize);
 
 struct F32GemmSize {
   int64_t g = 1; // batch
@@ -81,12 +83,52 @@ struct F32GemmSize {
   int64_t numCU = 20;
 };
 
+// Per-arch hardware facts and fitted ranking parameters for f32 gemm quick
+// tuning without matrix instructions.
+struct F32GemmCandidateParams {
+  int64_t waveSize = 32;
+  int64_t minAccumulators = 8;
+  int64_t minGeneratedAccumulators = 16;
+  int64_t maxAccumulators = 128;
+  int64_t minKPerBlock = 4;
+  int64_t wideKPerBlock = 16;
+  int64_t wideNumStages = 2;
+  size_t fittedTiles = 8;
+  size_t maxCandidates = 20;
+  int64_t residentWorkgroups = 2;
+  double quickBonus = 0.8;
+  double splitKCost = 1.1;
+  // Cost weights by accumulators per thread (>=128, >=64, >=32, <32),
+  // kPerBlock (>=16, >=8, <8), and numStages (2, 3, other).
+  double accCost128 = 1.0;
+  double accCost64 = 1.02;
+  double accCost32 = 1.19;
+  double accCostLow = 1.3;
+  double kCost16 = 1.0;
+  double kCost8 = 1.1;
+  double kCostLow = 1.4;
+  double stageCost2 = 1.0;
+  double stageCost3 = 1.07;
+  double stageCostOther = 1.4;
+};
+
+// Fitted parameters for `arch` (bare chip such as "gfx1151" or a target/feature
+// string such as "gfx1151:xnack-"), or nullptr when `arch` has no entry.
+const F32GemmCandidateParams *findF32GemmCandidateParams(std::string_view arch);
+
 // rocMLIR's quick list for an f32 gemm in, the list to compile and benchmark
-// out: at most 20, the best predicted first, none duplicated. A string that
-// does not parse ranks first. A gemm under 16 rows or columns, or a list with
-// no tile in range, comes back as it is.
+// out: at most `params.maxCandidates`, the best predicted first, none
+// duplicated. A string that does not parse ranks first. A gemm under 16 rows
+// or columns, or a list with no tile in range, comes back as it is.
 std::vector<std::string>
 refineF32GemmCandidates(const F32GemmSize &size,
+                        const std::vector<std::string> &quick,
+                        const F32GemmCandidateParams &params);
+
+// Same as above using the table entry for `arch`; returns `quick` unchanged
+// when `arch` has no entry.
+std::vector<std::string>
+refineF32GemmCandidates(std::string_view arch, const F32GemmSize &size,
                         const std::vector<std::string> &quick);
 
 } // namespace hip
