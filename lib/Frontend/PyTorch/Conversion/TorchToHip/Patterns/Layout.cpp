@@ -1565,6 +1565,56 @@ class SplitLowering : public OpConversionPattern<SplitOp> {
   }
 };
 
+/// unbind(x, dim) is one select per index of dim.
+FailureOr<SmallVector<RankedTensorType>>
+getUnbindTypes(Torch::AtenUnbindIntOp op, RankedTensorType source) {
+  constexpr int64_t kMaxPieces = 4096;
+  if (!source)
+    return failure();
+  auto axis = getAxis(op.getDim(), source.getRank());
+  if (failed(axis) || source.isDynamicDim(*axis) ||
+      source.getDimSize(*axis) <= 0 || source.getDimSize(*axis) > kMaxPieces)
+    return failure();
+  SmallVector<int64_t> shape(source.getShape());
+  shape.erase(shape.begin() + *axis);
+  return SmallVector<RankedTensorType>(
+      source.getDimSize(*axis),
+      RankedTensorType::get(shape, source.getElementType()));
+}
+
+class UnbindLowering : public OpConversionPattern<Torch::AtenUnbindIntOp> {
+  using OpConversionPattern::OpConversionPattern;
+  LogicalResult
+  matchAndRewrite(Torch::AtenUnbindIntOp op, OpAdaptor adaptor,
+                  ConversionPatternRewriter &rewriter) const override {
+    Value input = adaptor.getSelf();
+    auto source = dyn_cast<RankedTensorType>(input.getType());
+    auto types = getUnbindTypes(op, source);
+    if (failed(types))
+      return rewriter.notifyMatchFailure(op, "requires a static unbound axis");
+    int64_t axis = *getAxis(op.getDim(), source.getRank());
+    SmallVector<int64_t> sliceShape(source.getShape());
+    sliceShape[axis] = 1;
+    auto sliceType = RankedTensorType::get(sliceShape, source.getElementType());
+    SmallVector<int64_t> offsets(source.getRank(), 0);
+    SmallVector<int64_t> strides(source.getRank(), 1);
+    auto groups = singletonReassociation((*types)[0].getRank(), axis);
+    SmallVector<Value> pieces;
+    for (auto [index, type] : llvm::enumerate(*types)) {
+      offsets[axis] = index;
+      Value slice = tensor::ExtractSliceOp::create(
+          rewriter, op.getLoc(), sliceType, input,
+          asIndexAttrs(rewriter, offsets),
+          slicedSizes(rewriter, op.getLoc(), input, axis, 1),
+          asIndexAttrs(rewriter, strides));
+      pieces.push_back(tensor::CollapseShapeOp::create(rewriter, op.getLoc(),
+                                                       type, slice, groups));
+    }
+    rewriter.replaceOpWithMultiple(op, {ValueRange(pieces)});
+    return success();
+  }
+};
+
 class StaticListUnpack : public OpConversionPattern<Torch::PrimListUnpackOp> {
   using OpConversionPattern::OpConversionPattern;
   LogicalResult
@@ -1630,6 +1680,14 @@ void hip::pytorch::addStaticLayoutTypeConversions(TypeConverter &converter) {
       return convert(split);
     if (auto split = value.getDefiningOp<Torch::AtenSplitTensorOp>())
       return convert(split);
+    if (auto unbind = value.getDefiningOp<Torch::AtenUnbindIntOp>()) {
+      auto source = converter.convertType<RankedTensorType>(unbind.getSelf());
+      auto pieces = getUnbindTypes(unbind, source);
+      if (failed(pieces))
+        return failure();
+      llvm::append_range(types, *pieces);
+      return success();
+    }
     return std::nullopt;
   });
 }
@@ -1687,7 +1745,7 @@ void hip::pytorch::populateLayoutPatterns(RewritePatternSet &patterns,
       PrimsShapeLowering<Torch::PrimsSqueezeOp>,
       PrimsShapeLowering<Torch::PrimsSplitDimOp>, PixelShuffleLowering,
       SplitLowering<Torch::AtenSplitWithSizesOp>,
-      SplitLowering<Torch::AtenSplitTensorOp>, StaticListUnpack,
+      SplitLowering<Torch::AtenSplitTensorOp>, UnbindLowering, StaticListUnpack,
       UniqueConsecutiveLowering, EmptyLowering>(converter,
                                                 patterns.getContext());
 }

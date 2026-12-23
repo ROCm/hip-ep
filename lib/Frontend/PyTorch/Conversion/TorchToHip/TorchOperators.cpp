@@ -26,8 +26,10 @@ constexpr llvm::StringLiteral loweredTorchOperators[] = {
     "aten.index_add",
     "aten.index_copy",
     "aten.sort.stable",
+    "aten.squeeze.dims",
     "aten.upsample_linear1d",
-    "aten.upsample_linear1d.vec"};
+    "aten.upsample_linear1d.vec",
+    "aten.vstack"};
 
 } // namespace
 
