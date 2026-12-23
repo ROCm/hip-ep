@@ -716,7 +716,9 @@ class ArgmaxLowering : public OpConversionPattern<Torch::AtenArgmaxOp> {
     if (axis < 0)
       axis += rank;
     Type element = inputType.getElementType();
-    if (axis < 0 || axis >= rank || (!element.isF16() && !element.isF32()) ||
+    if (axis < 0 || axis >= rank ||
+        (!element.isF16() && !element.isF32() &&
+         !element.isSignlessInteger(32) && !element.isSignlessInteger(64)) ||
         !resultType.getElementType().isSignlessInteger(64))
       return rewriter.notifyMatchFailure(op, "unsupported axis or dtype");
     SmallVector<int64_t> shape(inputType.getShape());
