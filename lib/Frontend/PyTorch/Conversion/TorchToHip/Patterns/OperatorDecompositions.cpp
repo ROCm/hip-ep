@@ -28,6 +28,7 @@
 #include "llvm/ADT/STLExtras.h"
 
 #include <algorithm>
+#include <functional>
 
 using namespace mlir;
 namespace Torch = mlir::torch::Torch;
@@ -384,6 +385,161 @@ class IndexAlongDimOperatorLowering
   }
 };
 
+// _unsafe_view differs from view only in how autograd treats it.
+class UnsafeViewLowering
+    : public OpConversionPattern<Torch::Aten_UnsafeViewOp> {
+  using OpConversionPattern::OpConversionPattern;
+  LogicalResult
+  matchAndRewrite(Torch::Aten_UnsafeViewOp op, OneToNOpAdaptor,
+                  ConversionPatternRewriter &rewriter) const override {
+    rewriter.replaceOpWithNewOp<Torch::AtenViewOp>(op, op.getType(),
+                                                   op.getSelf(), op.getSize());
+    return success();
+  }
+};
+
+// squeeze(x, dims) drops each listed dim whose extent is one and leaves the
+// others, so it is a chain of squeeze.dim from the highest dim down.
+class SqueezeDimsOperatorLowering
+    : public OpConversionPattern<Torch::OperatorOp> {
+  using OpConversionPattern::OpConversionPattern;
+  LogicalResult
+  matchAndRewrite(Torch::OperatorOp op, OneToNOpAdaptor adaptor,
+                  ConversionPatternRewriter &rewriter) const override {
+    if (!hip::pytorch::matchAtenOperator(op, "aten.squeeze.dims", 2, 1))
+      return failure();
+    auto type = staticTorchTensor(op->getOperand(0));
+    SmallVector<int64_t> dims;
+    if (!type || !matchPattern(op->getOperand(1),
+                               Torch::m_TorchListOfConstantInts(dims)))
+      return rewriter.notifyMatchFailure(
+          op, "requires a static input and constant dims");
+    int64_t rank = type.getSizes().size();
+    for (int64_t &dim : dims) {
+      dim = Torch::toPositiveDim(dim, rank);
+      if (!Torch::isValidDim(dim, rank))
+        return rewriter.notifyMatchFailure(op, "dim is out of range");
+    }
+    llvm::sort(dims, std::greater<int64_t>());
+    dims.erase(std::unique(dims.begin(), dims.end()), dims.end());
+
+    Location loc = op.getLoc();
+    Value current = op->getOperand(0);
+    SmallVector<int64_t> sizes(type.getSizes());
+    for (int64_t dim : dims) {
+      if (sizes[dim] != 1)
+        continue;
+      sizes.erase(sizes.begin() + dim);
+      current = Torch::AtenSqueezeDimOp::create(rewriter, loc,
+                                                withSizes(type, sizes), current,
+                                                torchInt(rewriter, loc, dim));
+    }
+    rewriter.replaceOp(op, current);
+    return success();
+  }
+};
+
+// vstack stacks inputs of rank two or more along dim 0, which is cat; a rank-1
+// input is a row and would first need a leading axis.
+class VstackOperatorLowering : public OpConversionPattern<Torch::OperatorOp> {
+  using OpConversionPattern::OpConversionPattern;
+  LogicalResult
+  matchAndRewrite(Torch::OperatorOp op, OneToNOpAdaptor adaptor,
+                  ConversionPatternRewriter &rewriter) const override {
+    if (!hip::pytorch::matchAtenOperator(op, "aten.vstack", 1, 1))
+      return failure();
+    auto list = op->getOperand(0).getDefiningOp<Torch::PrimListConstructOp>();
+    if (!list || list.getElements().empty() ||
+        llvm::any_of(list.getElements(), [](Value element) {
+          auto type = staticTorchTensor(element);
+          return !type || type.getSizes().size() < 2;
+        }))
+      return rewriter.notifyMatchFailure(
+          op, "requires static inputs of rank two or more");
+    rewriter.replaceOpWithNewOp<Torch::AtenCatOp>(
+        op, op->getResult(0).getType(), op->getOperand(0),
+        torchInt(rewriter, op.getLoc(), 0));
+    return success();
+  }
+};
+
+// hstack joins along dim 1, or dim 0 for rank-1 inputs.
+class HstackLowering : public OpConversionPattern<Torch::AtenHstackOp> {
+  using OpConversionPattern::OpConversionPattern;
+  LogicalResult
+  matchAndRewrite(Torch::AtenHstackOp op, OneToNOpAdaptor,
+                  ConversionPatternRewriter &rewriter) const override {
+    auto list = op.getTensors().getDefiningOp<Torch::PrimListConstructOp>();
+    if (!list || list.getElements().empty())
+      return rewriter.notifyMatchFailure(op, "requires a literal tensor list");
+    auto first = staticTorchTensor(list.getElements().front());
+    if (!first || first.getSizes().empty())
+      return rewriter.notifyMatchFailure(op, "requires static inputs");
+    rewriter.replaceOpWithNewOp<Torch::AtenCatOp>(
+        op, op.getType(), op.getTensors(),
+        torchInt(rewriter, op.getLoc(), first.getSizes().size() == 1 ? 0 : 1));
+    return success();
+  }
+};
+
+// repeat_interleave(x, r, dim) repeats every slice of dim r times in a row:
+// the slice axis gets a new axis after it, which is expanded to r and merged
+// back. The expand is the only kernel; the views before and after are free.
+class RepeatInterleaveLowering
+    : public OpConversionPattern<Torch::AtenRepeatInterleaveSelfIntOp> {
+  using OpConversionPattern::OpConversionPattern;
+  LogicalResult
+  matchAndRewrite(Torch::AtenRepeatInterleaveSelfIntOp op,
+                  OneToNOpAdaptor adaptor,
+                  ConversionPatternRewriter &rewriter) const override {
+    Value self = op.getSelf();
+    auto type = staticTorchTensor(self);
+    auto resultType = staticTorchTensor(op.getResult());
+    int64_t repeats, dim = 0;
+    bool flatten = isa<Torch::NoneType>(op.getDim().getType());
+    if (!type || !resultType ||
+        !matchPattern(op.getRepeats(), Torch::m_TorchConstantInt(&repeats)) ||
+        repeats < 1 ||
+        (!flatten &&
+         !matchPattern(op.getDim(), Torch::m_TorchConstantInt(&dim))))
+      return rewriter.notifyMatchFailure(
+          op, "requires a static input and a constant repeat count and dim");
+    Location loc = op.getLoc();
+    auto sizeList = [&](ArrayRef<int64_t> sizes) -> Value {
+      SmallVector<Value> values;
+      for (int64_t size : sizes)
+        values.push_back(torchInt(rewriter, loc, size));
+      return Torch::PrimListConstructOp::create(
+          rewriter, loc, intListType(rewriter.getContext()), values);
+    };
+    SmallVector<int64_t> sizes(type.getSizes());
+    if (flatten) {
+      int64_t count = 1;
+      for (int64_t size : sizes)
+        count *= size;
+      sizes = {count};
+      self = Torch::AtenViewOp::create(rewriter, loc, withSizes(type, sizes),
+                                       self, sizeList(sizes));
+    } else {
+      dim = Torch::toPositiveDim(dim, sizes.size());
+      if (!Torch::isValidDim(dim, sizes.size()))
+        return rewriter.notifyMatchFailure(op, "dim is out of range");
+    }
+    SmallVector<int64_t> withAxis(sizes);
+    withAxis.insert(withAxis.begin() + dim + 1, 1);
+    Value inserted =
+        Torch::AtenUnsqueezeOp::create(rewriter, loc, withSizes(type, withAxis),
+                                       self, torchInt(rewriter, loc, dim + 1));
+    withAxis[dim + 1] = repeats;
+    Value expanded = Torch::AtenExpandOp::create(
+        rewriter, loc, withSizes(type, withAxis), inserted, sizeList(withAxis),
+        torchBool(rewriter, loc, false));
+    rewriter.replaceOpWithNewOp<Torch::AtenViewOp>(
+        op, op.getType(), expanded, sizeList(resultType.getSizes()));
+    return success();
+  }
+};
+
 } // namespace
 
 void mlir::hip::pytorch::populateOperatorDecompositionPatterns(
@@ -391,6 +547,8 @@ void mlir::hip::pytorch::populateOperatorDecompositionPatterns(
   patterns.add<ConcatOperatorLowering, WeightNormOperatorLowering,
                DiffOperatorLowering, BatchNormNoTrainingOperatorLowering,
                IndexAlongDimOperatorLowering<true>,
-               IndexAlongDimOperatorLowering<false>>(converter,
-                                                     patterns.getContext());
+               IndexAlongDimOperatorLowering<false>, UnsafeViewLowering,
+               SqueezeDimsOperatorLowering, VstackOperatorLowering,
+               HstackLowering, RepeatInterleaveLowering>(converter,
+                                                         patterns.getContext());
 }
