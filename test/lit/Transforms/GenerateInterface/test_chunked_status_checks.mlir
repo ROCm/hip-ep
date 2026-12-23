@@ -11,6 +11,7 @@ module attributes {hipdnn.input_count = 0 : i64, hipdnn.input_shapes = [],
   llvm.func @wrap_op(!llvm.ptr) -> i32
   llvm.func @consume_ptr(!llvm.ptr)
   llvm.func @consume_i32(i32)
+  llvm.func @get_live_i32(!llvm.ptr) -> i32
   llvm.func @get_dyn_size(!llvm.ptr) -> i64
   llvm.func @hipdnn_ep_run_if(!llvm.ptr, !llvm.ptr) -> i32
 
@@ -30,7 +31,7 @@ module attributes {hipdnn.input_count = 0 : i64, hipdnn.input_shapes = [],
     %c1 = llvm.mlir.constant(1 : i64) : i64
     %const_slot = llvm.alloca %c1 x i32 : (i64) -> !llvm.ptr
     llvm.call @consume_ptr(%const_slot) : (!llvm.ptr) -> ()
-    %live = llvm.mlir.constant(42 : i32) : i32
+    %live = llvm.call @get_live_i32(%state) : (!llvm.ptr) -> i32
     %a1 = llvm.call @wrap_op(%state) : (!llvm.ptr) -> i32
     %a2 = llvm.call @wrap_op(%state) : (!llvm.ptr) -> i32
     %a3 = llvm.call @wrap_op(%state) : (!llvm.ptr) -> i32
