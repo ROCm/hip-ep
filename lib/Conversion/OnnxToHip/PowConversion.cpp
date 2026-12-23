@@ -65,7 +65,9 @@ static std::optional<double> readScalarConstant(mlir::Value v) {
     dense = mlir::dyn_cast<mlir::DenseElementsAttr>(cst.getValue());
   else if (auto attr = def->getAttr("value"))
     dense = mlir::dyn_cast<mlir::DenseElementsAttr>(attr);
-  if (!dense || dense.getNumElements() != 1)
+  // A splat of any shape is a scalar: the result shape equals the base shape
+  // (checked by the caller), so the broadcast leaves the base unchanged.
+  if (!dense || !dense.isSplat())
     return std::nullopt;
 
   mlir::Type et = dense.getElementType();

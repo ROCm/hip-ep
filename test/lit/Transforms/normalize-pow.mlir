@@ -438,13 +438,14 @@ func.func @pow_memref(%ctx: !hip.context, %X: memref<4x8xf32>, %Y: memref<4x8xf3
 
 // -----
 
-// hip.mul takes rank <= 4, so a multiply at rank 5 keeps hip.pow.
+// hip.mul takes rank <= 4, so a multiply at rank 5 packs to rank 1.
 
 // CHECK-LABEL: func.func @pow_2_rank5
-// CHECK: hip.pow
-// CHECK-SAME: {exponent = 2.000000e+00 : f64}
-// CHECK-NOT: hip.mul
-// CHECK-NOT: hip.reciprocal
+// CHECK-NOT: hip.pow
+// CHECK: %[[XF:.*]] = tensor.collapse_shape %{{.*}} {{\[\[}}0, 1, 2, 3, 4{{\]\]}} : tensor<1x2x3x4x5xf32> into tensor<120xf32>
+// CHECK: %[[DF:.*]] = tensor.collapse_shape %{{.*}} {{\[\[}}0, 1, 2, 3, 4{{\]\]}} : tensor<1x2x3x4x5xf32> into tensor<120xf32>
+// CHECK: %[[M:.*]] = hip.mul({{.*}}) ins(%[[XF]], %[[XF]] : tensor<120xf32>, tensor<120xf32>) outs(%[[DF]] : tensor<120xf32>)
+// CHECK: tensor.expand_shape %[[M]] {{\[\[}}0, 1, 2, 3, 4{{\]\]}} output_shape [1, 2, 3, 4, 5] : tensor<120xf32> into tensor<1x2x3x4x5xf32>
 func.func @pow_2_rank5(%ctx: !hip.context, %X: tensor<1x2x3x4x5xf32>) -> tensor<1x2x3x4x5xf32> {
   %E = tensor.empty() : tensor<1x2x3x4x5xf32>
   %Y = hip.pow(%ctx) ins(%X : tensor<1x2x3x4x5xf32>) outs(%E : tensor<1x2x3x4x5xf32>) {exponent = 2.0 : f64} : tensor<1x2x3x4x5xf32>
@@ -453,11 +454,28 @@ func.func @pow_2_rank5(%ctx: !hip.context, %X: tensor<1x2x3x4x5xf32>) -> tensor<
 
 // -----
 
+// An integer power at rank 5 keeps working, as the ONNX-level decomposition
+// did, since hip.pow has no integer kernel.
+
+// CHECK-LABEL: func.func @pow_7_i32_rank5
+// CHECK-NOT: hip.pow
+// CHECK: hip.mul
+// CHECK-SAME: tensor<120xi32>
+// CHECK: tensor.expand_shape {{.*}} into tensor<1x2x3x4x5xi32>
+func.func @pow_7_i32_rank5(%ctx: !hip.context, %X: tensor<1x2x3x4x5xi32>) -> tensor<1x2x3x4x5xi32> {
+  %E = tensor.empty() : tensor<1x2x3x4x5xi32>
+  %Y = hip.pow(%ctx) ins(%X : tensor<1x2x3x4x5xi32>) outs(%E : tensor<1x2x3x4x5xi32>) {exponent = 7.0 : f64} : tensor<1x2x3x4x5xi32>
+  return %Y : tensor<1x2x3x4x5xi32>
+}
+
+// -----
+
 // CHECK-LABEL: func.func @pow_neg_2_rank5
-// CHECK: hip.pow
-// CHECK-SAME: {exponent = -2.000000e+00 : f64}
-// CHECK-NOT: hip.mul
-// CHECK-NOT: hip.reciprocal
+// CHECK-NOT: hip.pow
+// CHECK: hip.mul
+// CHECK: hip.reciprocal
+// CHECK-SAME: tensor<120xf32>
+// CHECK: tensor.expand_shape {{.*}} into tensor<1x2x3x4x5xf32>
 func.func @pow_neg_2_rank5(%ctx: !hip.context, %X: tensor<1x2x3x4x5xf32>) -> tensor<1x2x3x4x5xf32> {
   %E = tensor.empty() : tensor<1x2x3x4x5xf32>
   %Y = hip.pow(%ctx) ins(%X : tensor<1x2x3x4x5xf32>) outs(%E : tensor<1x2x3x4x5xf32>) {exponent = -2.0 : f64} : tensor<1x2x3x4x5xf32>

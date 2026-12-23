@@ -116,7 +116,19 @@ module {
   // CHECK: hip.pow
   // CHECK-SAME: exponent = 2.500000e-01 : f64
 
-  // Test 7: a runtime exponent is not a compile-time scalar.
+  // Test 7: a splat exponent of any shape counts as a scalar when the base
+  // shape is preserved.
+  func.func @test_pow_splat_exp(%arg0: tensor<4x8xf32>) -> tensor<4x8xf32> {
+    %exp = arith.constant dense<2.000000e+00> : tensor<8xf32>
+    %0 = "onnx.Pow"(%arg0, %exp) : (tensor<4x8xf32>, tensor<8xf32>) -> tensor<4x8xf32>
+    return %0 : tensor<4x8xf32>
+  }
+  // CHECK-LABEL: func.func @test_pow_splat_exp
+  // CHECK-NOT: onnx.Pow
+  // CHECK: hip.pow
+  // CHECK-SAME: exponent = 2.000000e+00 : f64
+
+  // Test 7b: a runtime exponent is not a compile-time scalar.
   func.func @test_pow_runtime_exp(%arg0: tensor<4x8xf32>, %arg1: tensor<f32>) -> tensor<4x8xf32> {
     %0 = "onnx.Pow"(%arg0, %arg1) : (tensor<4x8xf32>, tensor<f32>) -> tensor<4x8xf32>
     return %0 : tensor<4x8xf32>

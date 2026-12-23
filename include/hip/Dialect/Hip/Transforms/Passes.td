@@ -607,7 +607,7 @@ def NormalizePass : Pass<"hip-normalize", "mlir::func::FuncOp"> {
     non-finite exponents, the memref form, a pow that changes the type, an
     element type without a kernel for the replacement (hip.sqrt and
     hip.reciprocal take f16/f32/bf16; hip.mul also takes i16/i32/i64; f64
-    keeps hip.pow), and a rank above 4 when a hip.mul would be needed
+    keeps hip.pow), and a rank above 4 packs to rank 1 around the multiplies
     (hip.mul takes rank <= 4; hip.sqrt and hip.reciprocal take any rank).
 
     The LayerNorm, GELU and batch-norm matchers that run later accept the

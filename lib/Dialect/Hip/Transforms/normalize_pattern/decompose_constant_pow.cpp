@@ -35,7 +35,8 @@ constexpr uint64_t kMaxDecomposedPower = 16;
 
 /// hip.mul lowers through the 4-D shape-passing elementwise ABI
 /// (ElementwiseOpLowering); hip.pow, hip.sqrt and hip.reciprocal pass an
-/// element count and take any rank, so a higher rank keeps hip.pow.
+/// element count and take any rank, so a higher rank packs to rank 1 around
+/// the multiplies.
 constexpr int64_t kMaxMulRank = 4;
 
 /// x^e as reciprocal(base^power) with base = sqrt(x) or x. The reciprocal and
@@ -171,9 +172,6 @@ struct DecomposeConstantPow : public OpRewritePattern<PowOp> {
     if (!hasRuntimeKernels(*plan, resultType.getElementType()))
       return rewriter.notifyMatchFailure(
           op, "no runtime kernel for the replacement ops on this type");
-    if (plan->numMuls() > 0 && resultType.getRank() > kMaxMulRank)
-      return rewriter.notifyMatchFailure(
-          op, "hip.mul takes rank <= 4; hip.pow keeps the higher rank");
 
     Value x = op.getInput();
     if (plan->isIdentity()) {
@@ -188,25 +186,43 @@ struct DecomposeConstantPow : public OpRewritePattern<PowOp> {
       return success();
     }
 
+    // A rank above the hip.mul limit packs to rank 1 around the whole chain,
+    // the way the elementwise ops do.
+    RankedTensorType workType = resultType;
+    Value dest = op.getOutput();
+    SmallVector<OpFoldResult> sizes;
+    SmallVector<ReassociationIndices> all;
+    bool packed = plan->numMuls() > 0 && resultType.getRank() > kMaxMulRank;
+    if (packed) {
+      sizes = tensor::getMixedSizes(rewriter, loc, dest);
+      all = {llvm::to_vector(llvm::seq<int64_t>(resultType.getRank()))};
+      workType = RankedTensorType::get(
+          {resultType.hasStaticShape() ? resultType.getNumElements()
+                                       : ShapedType::kDynamic},
+          resultType.getElementType());
+      x = tensor::CollapseShapeOp::create(rewriter, loc, workType, x, all);
+      dest =
+          tensor::CollapseShapeOp::create(rewriter, loc, workType, dest, all);
+    }
+
     // Every op but the last writes a fresh buffer; the last one takes over
     // the pow's own destination.
     unsigned numOps =
         (plan->sqrt ? 1 : 0) + plan->numMuls() + (plan->reciprocal ? 1 : 0);
     unsigned emitted = 0;
     auto initFor = [&]() -> Value {
-      return ++emitted == numOps
-                 ? op.getOutput()
-                 : createEmptyLike(rewriter, loc, resultType, x);
+      return ++emitted == numOps ? dest
+                                 : createEmptyLike(rewriter, loc, workType, x);
     };
     auto mul = [&](Value lhs, Value rhs) -> Value {
-      return MulOp::create(rewriter, loc, TypeRange{resultType}, ctx, lhs, rhs,
+      return MulOp::create(rewriter, loc, TypeRange{workType}, ctx, lhs, rhs,
                            initFor())
           ->getResult(0);
     };
 
     Value base = x;
     if (plan->sqrt)
-      base = SqrtOp::create(rewriter, loc, TypeRange{resultType}, ctx, x,
+      base = SqrtOp::create(rewriter, loc, TypeRange{workType}, ctx, x,
                             initFor())
                  ->getResult(0);
     // Left-to-right binary exponentiation: below the leading bit, square,
@@ -219,9 +235,13 @@ struct DecomposeConstantPow : public OpRewritePattern<PowOp> {
         acc = mul(acc, base);
     }
     if (plan->reciprocal)
-      acc = ReciprocalOp::create(rewriter, loc, TypeRange{resultType}, ctx, acc,
+      acc = ReciprocalOp::create(rewriter, loc, TypeRange{workType}, ctx, acc,
                                  initFor())
                 ->getResult(0);
+    if (packed)
+      acc = tensor::ExpandShapeOp::create(rewriter, loc, resultType, acc, all,
+                                          sizes)
+                .getResult();
     rewriter.replaceOp(op, acc);
     return success();
   }
