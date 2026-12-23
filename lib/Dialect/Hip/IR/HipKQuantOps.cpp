@@ -405,8 +405,8 @@ LogicalResult RowProgramOp::verify() {
   if (failed(verifyDpsMode(*this)))
     return failure();
   const int64_t k = getK();
-  if (k <= 0 || k % kquant::kQ8_1BlockElements != 0)
-    return emitOpError("requires K a positive multiple of 32");
+  if (k <= 0)
+    return emitOpError("requires a positive K");
   if (getRows().size() > HIP_ROW_PROGRAM_MAX_ROWS ||
       getVectors().size() > HIP_ROW_PROGRAM_MAX_VECTORS ||
       getOutputs().empty() || getOutputs().size() > HIP_ROW_PROGRAM_MAX_OUTPUTS)
@@ -420,9 +420,9 @@ LogicalResult RowProgramOp::verify() {
     return emitOpError("requires 1 to 64 instructions of 4 values");
   for (Value row : getRows()) {
     auto type = cast<ShapedType>(row.getType());
-    if (!type.getElementType().isF32() || type.getRank() < 1 ||
-        type.getShape().back() != k)
-      return emitOpError("requires F32 rows of K values");
+    if (!(type.getElementType().isF32() || type.getElementType().isF16()) ||
+        type.getRank() < 1 || type.getShape().back() != k)
+      return emitOpError("requires F32 or F16 rows of K values");
   }
   for (Value vector : getVectors()) {
     auto type = cast<ShapedType>(vector.getType());
@@ -430,19 +430,24 @@ LogicalResult RowProgramOp::verify() {
         (type.getNumElements() != k && type.getNumElements() != 1))
       return emitOpError("requires F32 vectors of K values or one");
   }
-  SmallVector<bool> quantized;
+  // The store each output takes.
+  SmallVector<int> stores;
   for (Value output : getOutputs()) {
     auto type = cast<ShapedType>(output.getType());
     if (!hasIdentityMemRefLayout(output) || type.getRank() < 1)
       return emitOpError("requires identity-layout outputs");
     if (type.getElementType().isF32() && type.getShape().back() == k)
-      quantized.push_back(false);
-    else if (type.getElementType().isUnsignedInteger(8) &&
+      stores.push_back(HIP_ROW_STORE);
+    else if (type.getElementType().isF16() && type.getShape().back() == k)
+      stores.push_back(HIP_ROW_STORE_F16);
+    else if (k % kquant::kQ8_1BlockElements == 0 &&
+             type.getElementType().isUnsignedInteger(8) &&
              type.getShape().back() ==
                  k / kquant::kQ8_1BlockElements * kquant::kQ8_1BlockBytes)
-      quantized.push_back(true);
+      stores.push_back(HIP_ROW_STORE_Q8);
     else
-      return emitOpError("requires F32 rows or their Q8_1 blocks as outputs");
+      return emitOpError("requires F32 or F16 rows, or their Q8_1 blocks (K a "
+                         "multiple of 32), as outputs");
   }
   const int64_t registers = getRegisters();
   for (size_t at = 0; at < code.size(); at += 4) {
@@ -456,6 +461,12 @@ LogicalResult RowProgramOp::verify() {
       break;
     case HIP_ROW_RMS:
       ok = dst >= 0 && dst < HIP_ROW_PROGRAM_MAX_SCALARS && reg(a);
+      break;
+    case HIP_ROW_CENTER:
+      ok = reg(dst) && reg(a);
+      break;
+    case HIP_ROW_GELU:
+      ok = reg(dst) && reg(a) && (b == 0 || b == 1);
       break;
     case HIP_ROW_SCALE:
       ok = reg(dst) && reg(a) && b >= 0 && b < HIP_ROW_PROGRAM_MAX_SCALARS;
@@ -471,9 +482,10 @@ LogicalResult RowProgramOp::verify() {
       ok = reg(dst) && reg(a) && reg(b);
       break;
     case HIP_ROW_STORE:
+    case HIP_ROW_STORE_F16:
     case HIP_ROW_STORE_Q8:
-      ok = dst >= 0 && dst < static_cast<int>(quantized.size()) && reg(a) &&
-           quantized[dst] == (op == HIP_ROW_STORE_Q8);
+      ok = dst >= 0 && dst < static_cast<int>(stores.size()) && reg(a) &&
+           stores[dst] == op;
       break;
     default:
       break;
@@ -885,10 +897,20 @@ LogicalResult TokenMajorGqaOp::verify() {
   if (ShapedType::isDynamic(valueShape[3]) ||
       ShapedType::isDynamic(valueDimension) || valueShape[3] < valueDimension)
     return emitOpError("requires the output's D to be at most value_cache's");
-  if (!isTokenMajorGqaDimensions(queryShape[3], valueDimension))
-    return emitOpError("requires D to be 40, 64, 72, 80, 96, 112, 128, 256 or "
-                       "512 and the output's alike, or D 320 and the output's "
-                       "256");
+  if (!isTokenMajorGqaDimensions(queryShape[3], valueDimension)) {
+    InFlightDiagnostic diagnostic = emitOpError(
+        "requires D and the output's D to be a pair the kernel has, one of");
+#define HIP_TOKEN_MAJOR_GQA_WIDTHS_PRINT(KEY, VALUE, GROUP)                    \
+  diagnostic << " " #KEY "/" #VALUE;
+    HIP_TOKEN_MAJOR_GQA_WIDTHS(HIP_TOKEN_MAJOR_GQA_WIDTHS_PRINT)
+#undef HIP_TOKEN_MAJOR_GQA_WIDTHS_PRINT
+    return diagnostic;
+  }
+  if (!ShapedType::isDynamic(cacheCapacity) &&
+      !isTokenMajorGqaCapacity(queryShape[3], cacheCapacity))
+    return emitOpError("requires a cache of whole ")
+           << HIP_TOKEN_MAJOR_GQA_KEY_TILE << "-row tiles for " << queryShape[3]
+           << "-wide keys";
   if (queryShape[2] % keyShape[2] != 0)
     return emitOpError("requires query H to be a multiple of the caches' G");
   if (ShapedType::isDynamic(maskShape[0]) ||

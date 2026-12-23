@@ -186,17 +186,65 @@ static LogicalResult packedMatmul(ggml::MulMatOp op, PatternRewriter &rewriter,
   return success();
 }
 
+/// Whether `value` is, through casts of its type, an argument of its function
+/// that the split marks a weight of the model (ggml.model_weight): the same
+/// values on every run.
+static bool isModelConstant(Value value) {
+  while (auto cast = value.getDefiningOp<UnrealizedConversionCastOp>()) {
+    if (cast->getNumOperands() != 1)
+      return false;
+    value = cast->getOperand(0);
+  }
+  auto argument = dyn_cast<BlockArgument>(value);
+  if (!argument)
+    return false;
+  auto function = dyn_cast<func::FuncOp>(argument.getOwner()->getParentOp());
+  if (!function || argument.getOwner() != &function.getBody().front())
+    return false;
+  return function.getArgAttr(argument.getArgNumber(), "ggml.model_weight") !=
+         nullptr;
+}
+
+/// Whether `op` is an encoder's product: its function carries no state from
+/// run to run (an image's or an audio clip's encoder, not a decoder with a
+/// cache), so its rows are a whole input's, never a decode step's few, and
+/// its rows are not known at compile time to be fewer than a prompt's
+/// (dynamic, or many).
+static bool isEncoderProduct(ggml::MulMatOp op, Value input) {
+  auto function = op->getParentOfType<func::FuncOp>();
+  if (!function)
+    return false;
+  for (unsigned index : llvm::seq<unsigned>(function.getNumArguments())) {
+    auto kind =
+        function.getArgAttrOfType<StringAttr>(index, "ggml.source_kind");
+    if (kind && kind.getValue() == "state")
+      return false;
+  }
+  // A product of few rows (a pooled token, a class row) reads its weight
+  // once in f32 (the GEMV); hipBLASLt's f16 product pays from many rows.
+  constexpr int64_t kHalfProductRows = 64;
+  auto inputType = cast<RankedTensorType>(input.getType());
+  int64_t rows = 1;
+  for (int64_t extent : inputType.getShape().drop_back()) {
+    if (ShapedType::isDynamic(extent))
+      return true;
+    rows *= extent;
+  }
+  return rows >= kHalfProductRows;
+}
+
 /// `op` by a dense f32, f16 or bf16 weight (a router's gate, a model kept in
-/// f16, a multi-token prediction layer's gates kept in bf16): hip.matmul
-/// against the weight's rows, the weight widened to the activation's f32 first
-/// as GGML's f32 product computes it. hip.matmul pairs the weight's matrices
-/// with the input's batches one to one, or repeats a single matrix across all
-/// of them; GGML's repeat along one batch dimension but not the other is
-/// neither.
+/// f16, a multi-token prediction layer's gates kept in bf16) as hip.matmul
+/// against the weight's rows, the weight as it is stored: a half-precision
+/// one is widened to the activation's f32 by the product, as GGML's f32
+/// product computes it. A weight of the model (ggml.model_weight) is marked
+/// `constant_b`, so the runtime may keep what it derives from it. hip.matmul
+/// pairs the weight's matrices with the input's batches one to one, or
+/// repeats a single matrix across all of them; GGML's repeat along one batch
+/// dimension but not the other is neither.
 static LogicalResult denseMatmul(ggml::MulMatOp op, PatternRewriter &rewriter,
                                  Value context, Value input,
                                  Value weightOperand) {
-  auto inputType = cast<RankedTensorType>(input.getType());
   auto weightType = cast<RankedTensorType>(weightOperand.getType());
   auto resultType = cast<RankedTensorType>(op.getResult().getType());
   if (!weightType.getElementType().isF16() &&
@@ -213,18 +261,39 @@ static LogicalResult denseMatmul(ggml::MulMatOp op, PatternRewriter &rewriter,
              << dimension << " to HIP broadcasting";
     }
   }
-  Value weight = castTensor(rewriter, op.getLoc(), context, weightOperand,
-                            inputType.getElementType());
-  if (!weight)
-    return op.emitOpError("cannot cast weight to activation type");
-  Value init = createGgmlMatmulEmptyTensor(rewriter, op.getLoc(), resultType,
-                                           input, weight);
+  // An encoder's product by an f16 weight: in f16, its rows rounded to f16
+  // and its output f16, explicit so that the ops around it read and write
+  // f16 rows themselves (convert-ggml-to-hip's row programs take the casts).
+  const bool halfProduct = weightType.getElementType().isF16() &&
+                           isModelConstant(weightOperand) &&
+                           isEncoderProduct(op, input);
+  Value lhs = input;
+  RankedTensorType productType = resultType;
+  if (halfProduct) {
+    lhs = castTensor(rewriter, op.getLoc(), context, input,
+                     rewriter.getF16Type());
+    if (!lhs)
+      return failure();
+    productType =
+        RankedTensorType::get(resultType.getShape(), rewriter.getF16Type());
+  }
+  Value init = createGgmlMatmulEmptyTensor(rewriter, op.getLoc(), productType,
+                                           lhs, weightOperand);
   if (!init)
     return failure();
-  auto matmul = hip::MatmulOp::create(rewriter, op.getLoc(), context, input,
-                                      weight, init, /*transA=*/0,
+  auto matmul = hip::MatmulOp::create(rewriter, op.getLoc(), context, lhs,
+                                      weightOperand, init, /*transA=*/0,
                                       /*transB=*/1);
-  rewriter.replaceOp(op, matmul.getResultTensors());
+  if (isModelConstant(weightOperand))
+    matmul.setConstantB(true);
+  Value result = matmul.getResultTensors().front();
+  if (halfProduct) {
+    result = castTensor(rewriter, op.getLoc(), context, result,
+                        rewriter.getF32Type());
+    if (!result)
+      return failure();
+  }
+  rewriter.replaceOp(op, result);
   return success();
 }
 
