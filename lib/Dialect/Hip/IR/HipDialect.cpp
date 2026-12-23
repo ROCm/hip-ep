@@ -4193,7 +4193,7 @@ LogicalResult MatMulNBitsGroupOp::verify() {
       return emitOpError("member ")
              << i << " reads zero-point rows [" << offset << ", " << end
              << ") of an operand with " << rows << " rows of " << zpRowElems
-             << " elements";
+             << (zpElemSize == 2 ? " elements" : " bytes");
   }
 
   SmallVector<Value> dataOperands;
