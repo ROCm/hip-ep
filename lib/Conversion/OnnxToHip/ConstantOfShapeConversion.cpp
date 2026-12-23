@@ -44,7 +44,7 @@ namespace {
 //
 //   3. ConstantOfShapeDynamic (benefit=1): fallback for non-constant shape
 //      input OR a result type with at least one dynamic dim. Each dynamic
-//      dim is materialised from the shape input via `tensor.extract` +
+//      dim is materialised from the shape input via synchronized readback +
 //      `arith.index_cast` and the fill value is built as a scalar
 //      `arith.constant`. A dynamic-shaped result is filled on the device by
 //      `hip.expand` of a rank-0 fill value; a static result (or an element
@@ -394,13 +394,20 @@ struct ConstantOfShapeDynamic : public mlir::RewritePattern {
     // equal the result rank; we trust shape inference and only emit an
     // extract per dynamic dim (static dims are encoded directly in the
     // result type).
+    if (!shapeTensorType.isDynamicDim(0) &&
+        shapeTensorType.getDimSize(0) != resultType.getRank())
+      return rewriter.notifyMatchFailure(op, "shape length must match result rank");
+    auto ctxOrFailure = getContextArg(op, rewriter);
+    if (mlir::failed(ctxOrFailure))
+      return mlir::failure();
     llvm::SmallVector<mlir::Value> dynSizes;
     for (int64_t i = 0; i < resultType.getRank(); ++i) {
       if (!resultType.isDynamicDim(i))
         continue;
-      mlir::Value idx = mlir::arith::ConstantIndexOp::create(rewriter, loc, i);
-      mlir::Value extracted = mlir::tensor::ExtractOp::create(
-          rewriter, loc, shapeInput, mlir::ValueRange{idx});
+      // Shape values can reside in device memory. Never emit a host load
+      // from that buffer; reuse the synchronized readback used by Expand.
+      mlir::Value extracted = readbackShapeEntryToHost(
+          rewriter, loc, *ctxOrFailure, shapeInput, i);
       mlir::Value asIndex = mlir::arith::IndexCastOp::create(
           rewriter, loc, rewriter.getIndexType(), extracted);
       dynSizes.push_back(asIndex);
@@ -419,8 +426,7 @@ struct ConstantOfShapeDynamic : public mlir::RewritePattern {
       return u->getName().getStringRef() == "onnx.Trilu";
     });
     if (!resultType.hasStaticShape() && !(onlyTriluUsers && !op->use_empty())) {
-      auto ctxOrFailure = getContextArg(op, rewriter);
-      if (mlir::succeeded(ctxOrFailure)) {
+      {
         auto scalarTensorTy = mlir::RankedTensorType::get({}, elemType);
         mlir::Value empty =
             mlir::tensor::EmptyOp::create(rewriter, loc, scalarTensorTy,
