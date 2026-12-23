@@ -69,6 +69,12 @@ struct OnnxToHipPipelineOptions
       llvm::cl::desc("With skip-constant-data, serve eligible hip.qmoe expert "
                      "tables from disk through the runtime expert cache"),
       llvm::cl::init(true)};
+  Option<bool> demoteF64{
+      *this, "demote-f64",
+      llvm::cl::desc(
+          "Demote f64 tensors to f32 inside functions with no f64 boundary "
+          "(default: true)"),
+      llvm::cl::init(true)};
 };
 
 /// Pipeline options for the HIP-to-LLVM lowering pipeline.
@@ -118,7 +124,7 @@ void buildGgmlToHipPipeline(OpPassManager &pm,
 /// work between the two -- the rocMLIR path outlines kernels and compiles them
 /// there, which has to happen on tensor-level HIP IR before the tail
 /// bufferizes.
-void buildOnnxToHipPipelineHead(OpPassManager &pm);
+void buildOnnxToHipPipelineHead(OpPassManager &pm, bool demoteF64 = true);
 
 /// Build the pipeline for HIP-dialect tensor IR whose functions already take
 /// the context argument: the folds the ONNX head runs after its conversion,
@@ -168,6 +174,12 @@ struct HipdnnPipelineOptions
       llvm::cl::desc(
           "Minimum number of tensor elements to externalize (0 = disabled)"),
       llvm::cl::init(0)};
+  Option<bool> demoteF64{
+      *this, "demote-f64",
+      llvm::cl::desc(
+          "Demote f64 tensors to f32 inside functions with no f64 boundary "
+          "(default: true)"),
+      llvm::cl::init(true)};
 };
 
 /// Build the complete HIPDNN pipeline: ONNX→HIP→LLVM→Interface.

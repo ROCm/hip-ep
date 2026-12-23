@@ -645,7 +645,11 @@ class L2NormLowering : public OpConversionPattern<TorchOp> {
           op, "requires distinct contiguous in-range axes");
     SmallVector<int64_t> &shape = *reducedShape;
     if constexpr (linalg) {
-      if ((two && axes.size() != 1) || (noneOrd && axes.size() > 2))
+      // Without ord and dim, linalg.norm is the 2-norm of the flattened
+      // input at any rank.
+      bool flattened = noneOrd && isa<Torch::NoneType>(op.getDim().getType());
+      if ((two && axes.size() != 1) ||
+          (noneOrd && !flattened && axes.size() > 2))
         return rewriter.notifyMatchFailure(
             op,
             "matrix spectral norm or higher-rank linalg norm is unsupported");
@@ -717,6 +721,11 @@ class AllLowering : public OpConversionPattern<TorchOp> {
     if (!hip::isResultTypeCompatibleWithInferredShape(result, shape))
       return rewriter.notifyMatchFailure(
           op, "result shape does not match reduction");
+    // A rank above the comparison kernel's flattens the result, which needs
+    // its element count.
+    if (shape.size() > 4 && !result.hasStaticShape())
+      return rewriter.notifyMatchFailure(
+          op, "a dynamic reduction result needs rank 4 or less");
     FailureOr<Value> ctxOrFailure = hip::getContextArg(op, rewriter);
     if (failed(ctxOrFailure))
       return failure();
@@ -752,9 +761,28 @@ class AllLowering : public OpConversionPattern<TorchOp> {
                                  rewriter.getI64IntegerAttr(0),
                                  rewriter.getDenseI64ArrayAttr(axes))
             ->getResult(0);
-    Value init = *initOrFailure;
+    // The comparison kernel broadcasts up to rank 4. The reduced sum and the
+    // scalar zero need no broadcast, so a higher rank compares flat.
+    constexpr int64_t maxEqualRank = 4;
+    SmallVector<ReassociationIndices> flat;
+    SmallVector<int64_t> compareShape = shape;
+    if (static_cast<int64_t>(shape.size()) > maxEqualRank) {
+      flat.push_back(llvm::to_vector(llvm::seq<int64_t>(0, shape.size())));
+      compareShape = {result.getNumElements()};
+      sum = tensor::CollapseShapeOp::create(
+          rewriter, loc,
+          RankedTensorType::get(compareShape, rewriter.getI64Type()), sum,
+          flat);
+    }
+    Value init = flat.empty()
+                     ? *initOrFailure
+                     : tensor::EmptyOp::create(rewriter, loc, compareShape,
+                                               rewriter.getI1Type())
+                           .getResult();
     Value all = hip::EqualOp::create(rewriter, loc, context, sum, zero, init)
                     ->getResult(0);
+    if (!flat.empty())
+      all = tensor::ExpandShapeOp::create(rewriter, loc, result, all, flat);
     rewriter.replaceOp(op, all);
     return success();
   }
@@ -781,7 +809,9 @@ class ArgmaxLowering : public OpConversionPattern<Torch::AtenArgmaxOp> {
     if (axis < 0)
       axis += rank;
     Type element = inputType.getElementType();
-    if (axis < 0 || axis >= rank || (!element.isF16() && !element.isF32()) ||
+    if (axis < 0 || axis >= rank ||
+        (!element.isF16() && !element.isF32() &&
+         !element.isSignlessInteger(32) && !element.isSignlessInteger(64)) ||
         !resultType.getElementType().isSignlessInteger(64))
       return rewriter.notifyMatchFailure(op, "unsupported axis or dtype");
     SmallVector<int64_t> shape(inputType.getShape());

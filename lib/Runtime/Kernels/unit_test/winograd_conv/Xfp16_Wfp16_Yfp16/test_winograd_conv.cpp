@@ -671,7 +671,7 @@ enum class Verdict { kPass, kFail, kSkip };
 
 // Whether the GPU has Winograd instances: gfx1151 in the gfx11 series (the
 // instances of a gfx1151 or gfx11-generic build are compiled for gfx1151
-// alone) and gfx12.
+// alone), gfx1170-gfx1172 (built with the gfx12 WMMA format) and gfx12.
 bool device_supported(std::string *arch) {
   int device = 0;
   HIP_CHECK(hipGetDevice(&device));
@@ -681,7 +681,8 @@ bool device_supported(std::string *arch) {
   const size_t colon = arch->find(':');
   if (colon != std::string::npos)
     arch->resize(colon);
-  return *arch == "gfx1151" || arch->rfind("gfx12", 0) == 0;
+  return *arch == "gfx1151" || *arch == "gfx1170" || *arch == "gfx1171" ||
+         *arch == "gfx1172" || arch->rfind("gfx12", 0) == 0;
 }
 
 // Whether the linked kernels have Winograd instances (a slice for another

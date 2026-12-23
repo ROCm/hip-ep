@@ -1,0 +1,45 @@
+##
+## Copyright (C) 2026 Advanced Micro Devices, Inc. All rights reserved.
+## Licensed under the MIT License.
+##
+
+name: Transform review policy
+
+on:
+  workflow_run:
+    workflows: ["Transform review event"]
+    types: [completed]
+
+permissions: {}
+
+# Serialize updates to the same commit. Each run reads the current reviews
+# rather than relying on the order in which GitHub delivered the events.
+concurrency:
+  group: transform-review-${{ github.event.workflow_run.head_sha }}
+  cancel-in-progress: false
+
+jobs:
+  evaluate:
+    if: contains(fromJSON('["pull_request","pull_request_review","merge_group"]'), github.event.workflow_run.event)
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: read
+      pull-requests: read
+      issues: read
+      statuses: write
+    steps:
+      # github.sha for workflow_run is on the default branch. Never check
+      # out the triggering branch in this job.
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+          sparse-checkout: tools/pr-review
+      - uses: actions/github-script@ed597411d8f924073f98dfc5c65a23a2325f34cd # v8
+        env:
+          COMPILER_MAINTAINER: ${{ vars.HIP_EP_COMPILER_MAINTAINER }}
+        with:
+          script: |
+            const { report } = require('./tools/pr-review/transform-review.js');
+            await report(github, context, core, process.env.COMPILER_MAINTAINER);
