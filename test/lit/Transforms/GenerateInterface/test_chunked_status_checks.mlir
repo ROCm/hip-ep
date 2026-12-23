@@ -11,6 +11,7 @@ module attributes {hipdnn.input_count = 0 : i64, hipdnn.input_shapes = [],
 
   // CHECK-LABEL: llvm.func private @main_graph_internal__status_chunk_0(
   // CHECK-SAME: -> i32
+  // CHECK-SAME: no_inline
   // CHECK: llvm.call @wrap_op
   // CHECK: llvm.cond_br
   // CHECK-LABEL: llvm.func private @main_graph_internal__status_chunk_1(

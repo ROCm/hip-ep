@@ -417,28 +417,36 @@ outlineStatusCheckChunk(ModuleOp module, LLVM::LLVMFuncOp graph,
     rangeSet.insert(&*it);
   }
 
-  // Hoist any alloca in the chunk whose pointer escapes the chunk into the
-  // caller's entry block so the stack slot remains valid after the helper
-  // returns.
-  Block &callerEntry = graph.getBody().front();
+  // Keep every alloca out of the outlined helper so no stack slot can dangle
+  // after the helper returns (even if exported indirectly via GEP/descriptor).
+  // Move each alloca (and its constant size, if defined inside the chunk) in
+  // the caller immediately before firstOp so its size still dominates it.
   SmallVector<Operation *> keptOps;
   keptOps.reserve(rangeOps.size());
   for (Operation *op : rangeOps) {
     if (auto alloca = dyn_cast<LLVM::AllocaOp>(op)) {
-      bool escapes = llvm::any_of(alloca->getUsers(), [&](Operation *user) {
-        return !rangeSet.contains(user);
-      });
       Operation *sizeDef = alloca.getArraySize().getDefiningOp();
       bool sizeInRange = sizeDef && rangeSet.contains(sizeDef);
-      if (escapes && !sizeInRange) {
-        alloca->moveBefore(&callerEntry, callerEntry.begin());
+      if (!sizeInRange) {
+        alloca->moveBefore(firstOp);
+        rangeSet.erase(alloca);
+        continue;
+      }
+      if (isa<LLVM::ConstantOp, LLVM::ZeroOp>(sizeDef)) {
+        sizeDef->moveBefore(firstOp);
+        rangeSet.erase(sizeDef);
+        alloca->moveBefore(firstOp);
         rangeSet.erase(alloca);
         continue;
       }
     }
     keptOps.push_back(op);
   }
-  rangeOps = std::move(keptOps);
+  rangeOps.clear();
+  for (Operation *op : keptOps) {
+    if (rangeSet.contains(op))
+      rangeOps.push_back(op);
+  }
 
   // Collect live-in values (used in rangeOps, defined outside) and live-out
   // values (defined in rangeOps, used outside).
@@ -460,6 +468,7 @@ outlineStatusCheckChunk(ModuleOp module, LLVM::LLVMFuncOp graph,
   }
 
   // Allocate stack slots in the caller's entry block for live-out values.
+  Block &callerEntry = graph.getBody().front();
   SmallVector<Value> outPtrs;
   outPtrs.reserve(liveOuts.size());
   if (!liveOuts.empty()) {
@@ -490,6 +499,7 @@ outlineStatusCheckChunk(ModuleOp module, LLVM::LLVMFuncOp graph,
     helper = LLVM::LLVMFuncOp::create(
         builder, loc, helperName, LLVM::LLVMFunctionType::get(i32, paramTypes),
         LLVM::Linkage::Private);
+    helper.setNoInline(true);
     SymbolTable::setSymbolVisibility(helper, SymbolTable::Visibility::Private);
   }
 
