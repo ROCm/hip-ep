@@ -7,7 +7,7 @@ name: Windows GPU Test
 # Runs the perf / smoke / OGA suites (job gpu_suites, on StrixHalo), the VLM
 # benchmark (job vlm_benchmark, in parallel with gpu_suites on its own runner)
 # and the GenAI accuracy suite (job genai_accuracy, on the runners in its
-# matrix, currently Strix and GptHalo) on the self-hosted AMD GPU boxes
+# matrix, currently GptHalo only) on the self-hosted AMD GPU boxes
 # against the gpu-test-package and hip-python-package artifacts of the same
 # run. perf_summary then combines the OGA and VLM results into one TTFT / TPS
 # vs main report and gates on it.
@@ -40,7 +40,7 @@ on:
       priority:
         description: >-
           Use StrixHalo-PQ for gpu_suites and vlm_benchmark and Strix-PQ for
-          the Strix GenAI accuracy leg on a pull request labelled ci-priority.
+          the Strix accuracy leg when enabled. Set on PRs labelled ci-priority.
         type: boolean
         default: false
 
@@ -1383,8 +1383,8 @@ jobs:
   # GenAI accuracy on each self-hosted GPU runner in parallel, gated per runner
   # against that runner's latest main results. To add a runner, add a matrix
   # entry with its label, a unique artifact name, and the models (space
-  # separated) that fit in its GPU memory. Optional merge_queue_runner and
-  # priority_runner labels change scheduling, not the baseline artifact.
+  # separated) that fit in its GPU memory. An optional merge_queue_runner
+  # overrides the default label for merge groups.
   # See test/genai_accuracy/README.md.
   genai_accuracy:
     needs: main_baselines
@@ -1393,14 +1393,8 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - runner: Strix
-            merge_queue_runner: Strix-MQ
-            priority_runner: Strix-PQ
-            artifact_name: genai-accuracy-results-strix
-            models: >-
-              gpt-oss-20b-webgpu-int4-rtn-block-32
-              Llama-3.1-8B-awq-g128-int4-asym-fp16-onnx-dml
-              gemma-4-E4B-it-fp16-int4-kquant-prune-logits
+          # Temporarily omit Strix while package downloads tie up its runners.
+          # The accuracy gate still requires the GptHalo results.
           # The large models run on GptHalo: Qwen3.8-Flash-Next's text
           # weights (~66 GiB, one allocation) do not fit on Strix, and
           # Qwen3.8-27B fails there with a GPU fault (hip error 719) while
@@ -1410,9 +1404,12 @@ jobs:
             models: >-
               Qwen3.8-Flash-Next
               Qwen3.8-27B-fp16-ve-fp16-int4-k_quant-gs128-text-dml-onnx
+    # Restoring the Strix leg picks up reserved labels without changing its
+    # baseline artifact or scheduling the GptHalo models on Strix.
     runs-on: &genai_runner >-
       ${{ github.event_name == 'merge_group' && matrix.merge_queue_runner
-          || inputs.priority && matrix.priority_runner
+          || matrix.runner == 'Strix' && github.event_name == 'merge_group' && 'Strix-MQ'
+          || matrix.runner == 'Strix' && inputs.priority && 'Strix-PQ'
           || matrix.runner }}
     # Queue newer runs of the same ref on the same runner behind an
     # in-progress accuracy run. A superseded pull-request run is cancelled as

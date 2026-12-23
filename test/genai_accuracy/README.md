@@ -19,8 +19,12 @@ runner's GPU memory:
 
 | Runner label | Results artifact | Models |
 |--------------|------------------|--------|
-| `Strix` | `genai-accuracy-results-strix` | every model below except the two Qwen3.8 models |
+| `Strix` (temporarily paused) | not produced during the pause | every model below except the two Qwen3.8 models |
 | `GptHalo` | `genai-accuracy-results-gpthalo` | `Qwen3.8-Flash-Next`, `Qwen3.8-27B-fp16-ve-fp16-int4-k_quant-gs128-text-dml-onnx` |
+
+While Strix package downloads are slow, Windows CI omits the `Strix` leg.
+The accuracy gate checks only `GptHalo`; the three Strix models are not
+reassigned. `StrixHalo` tests are unaffected.
 
 `Qwen3.8-Flash-Next` loads about 66 GiB of text-model weights in one GPU
 allocation, which fails on `Strix`. `Qwen3.8-27B-fp16-ve-fp16-int4-k_quant-gs128-text-dml-onnx`
@@ -30,10 +34,11 @@ Each runner is gated and reported on its own. To add a runner, add a matrix
 entry with its label, a unique artifact name, and its space-separated model
 list; the legs run in parallel.
 
-The `Strix` leg uses `Strix-MQ` (`merge_queue_runner`) for merge groups and
-`Strix-PQ` (`priority_runner`) for PRs labelled `ci-priority`. All three
-labels use the same models and `genai-accuracy-results-strix` baseline.
-The `GptHalo` leg has no overrides and always uses `GptHalo`. See
+When restored, the `Strix` leg will use `Strix-MQ` for merge groups and
+`Strix-PQ` for PRs labelled `ci-priority`. All three Strix labels share the
+same models and `genai-accuracy-results-strix` baseline. Other legs can set
+`merge_queue_runner` to override their label for merge groups. The `GptHalo`
+leg has no overrides and always uses `GptHalo`. See
 [CONTRIBUTING.md](../../CONTRIBUTING.md#priority-gpu-runner).
 
 ## What runs

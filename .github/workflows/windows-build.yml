@@ -77,6 +77,16 @@ jobs:
       llvm_cache_key: ${{ needs.prebuild.outputs.llvm_cache_key }}
       ort_cache_key: ${{ needs.prebuild.outputs.ort_cache_key }}
 
+  # Loom compiler backend (lib/Loom), off by default: build-required.yml's
+  # loom output runs it, as it runs linux-build.yml's build-linux-loom.
+  build_loom:
+    needs: [build_required, prebuild]
+    if: needs.build_required.outputs.loom == 'true'
+    uses: ./.github/workflows/windows-build-loom.yml
+    with:
+      llvm_cache_key: ${{ needs.prebuild.outputs.llvm_cache_key }}
+      ort_cache_key: ${{ needs.prebuild.outputs.ort_cache_key }}
+
   # A push of a commit that the merge queue already tested skips the GPU
   # suites: the queue fast-forwards main to the exact commit its merge_group
   # run tested, and that run's artifacts serve as the main baselines (see
@@ -155,13 +165,15 @@ jobs:
   # The check to require is the inner name rmt_test /
   # windows_rmt_performance_gate. Like gpu_test, this caller also runs on a
   # documentation-only diff and in the merge queue (where RMT performance is
-  # not re-measured), so the gate always reports.
+  # not re-measured), so the gate always reports. A pull request measures only
+  # when it changes an RMT input; see build-required.yml.
   rmt_test:
     needs: [build_required, build_rmt]
     if: ${{ !cancelled() && needs.build_required.result == 'success' }}
     uses: ./.github/workflows/windows-rmt-test.yml
     with:
       docs_only: ${{ needs.build_required.outputs.run == 'false' }}
+      rmt_changed: ${{ needs.build_required.outputs.rmt != 'false' }}
       priority: ${{ github.event_name == 'pull_request' && contains(github.event.pull_request.labels.*.name, 'ci-priority') }}
     # The RMT perf job posts its results as a PR comment.
     permissions:

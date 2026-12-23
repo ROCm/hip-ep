@@ -165,8 +165,8 @@ The required check `gpu_test / test` stands for the whole GPU test workflow: it 
 GitHub has no job priority for self-hosted runners. A maintainer can label an urgent PR `ci-priority` to use reserved runners:
 
 - `gpu_suites`, `vlm_benchmark` and `kernel_ut / run` use `StrixHalo-PQ` for priority PRs and `StrixHalo-MQ` for merge groups.
-- The `Strix` leg of `genai_accuracy` uses `Strix-PQ` for priority PRs and `Strix-MQ` for merge groups. The `GptHalo` leg stays on `GptHalo`.
-- `rmt_test / performance` uses `Strix-PQ` for priority PRs and still skips merge groups.
+- The `Strix` leg of `genai_accuracy` is temporarily paused. When restored, it will use `Strix-PQ` for priority PRs and `Strix-MQ` for merge groups. The `GptHalo` leg stays on `GptHalo`.
+- `rmt_test / performance` uses `Strix-PQ` for priority PRs that change RMT inputs. The label does not override the RMT change filter or enable measurements in merge groups.
 
 Register each reserved runner with its dedicated label instead of the shared one so ordinary jobs cannot occupy it. Stage the same models as on the corresponding shared runners, including RMT models on `Strix-PQ`. Jobs wait if no runner with the requested label is online.
 
