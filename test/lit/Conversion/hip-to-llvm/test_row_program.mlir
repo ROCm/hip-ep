@@ -1,6 +1,7 @@
 // Copyright (C) 2026 Advanced Micro Devices, Inc. All rights reserved.
 // Licensed under the MIT License.
 
+// REQUIRES: hip_ggml
 // RUN: hip-mlir-opt --convert-hip-to-llvm %s | FileCheck %s
 
 // A row program's last argument is the mask of its f16 rows: the kernel
