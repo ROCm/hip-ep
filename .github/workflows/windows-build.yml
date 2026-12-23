@@ -166,13 +166,15 @@ jobs:
   # The check to require is the inner name rmt_test /
   # windows_rmt_performance_gate. Like gpu_test, this caller also runs on a
   # documentation-only diff and in the merge queue (where RMT performance is
-  # not re-measured), so the gate always reports.
+  # not re-measured), so the gate always reports. A pull request measures only
+  # when it changes an RMT input; see build-required.yml.
   rmt_test:
     needs: [build_required, build_rmt]
     if: ${{ !cancelled() && needs.build_required.result == 'success' }}
     uses: ./.github/workflows/windows-rmt-test.yml
     with:
       docs_only: ${{ needs.build_required.outputs.run == 'false' }}
+      rmt_changed: ${{ needs.build_required.outputs.rmt != 'false' }}
     # The RMT perf job posts its results as a PR comment.
     permissions:
       contents: read
