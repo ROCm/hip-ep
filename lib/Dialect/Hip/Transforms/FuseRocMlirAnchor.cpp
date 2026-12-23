@@ -66,9 +66,10 @@ bool isDepthwiseInputView(Operation *anchor, Operation *view) {
   if (!inputType || inputType.getRank() != 4 ||
       inputType.getDimSize(1) != conv.getGroup())
     return false;
-  return llvm::any_of(view->getOperands(), [&](Value operand) {
-    return operand == conv.getInput();
-  }) || view->getResult(0) == conv.getInput();
+  return llvm::any_of(
+             view->getOperands(),
+             [&](Value operand) { return operand == conv.getInput(); }) ||
+         view->getResult(0) == conv.getInput();
 }
 
 bool allEqual(ArrayAttr values, int64_t expected) {
