@@ -151,67 +151,24 @@ class BinaryLowering : public OpConversionPattern<TorchOp> {
         !rhsType.hasStaticShape() || !resultType.hasStaticShape())
       return rewriter.notifyMatchFailure(op, "requires static tensors");
     Type element = resultType.getElementType();
-    // INT32 has no multiplication kernel. The product wraps modulo 2^32, which
-    // is what the low half of the INT64 product is, so it runs widened.
-    // Position ids are masked this way: positions * mask.
-    if constexpr (std::is_same_v<TorchOp, Torch::AtenMulTensorOp>) {
-      if (element.isSignlessInteger(32) && lhsType == rhsType &&
-          lhsType == resultType) {
-        Location loc = op.getLoc();
-        Value context = *ctxOrFailure;
-        Type wide = rewriter.getI64Type();
-        auto widen = [&](Value value) -> Value {
-          return hip::CastOp::create(
-                     rewriter, loc, context, value,
-                     tensor::EmptyOp::create(
-                         rewriter, loc,
-                         cast<RankedTensorType>(value.getType()).getShape(),
-                         wide),
-                     rewriter.getI64IntegerAttr(hip::pytorch::kCastInt64))
-              ->getResult(0);
-        };
-        Value lhsWide = widen(lhs);
-        Value rhsWide = widen(rhs);
-        Value product =
-            hip::MulOp::create(
-                rewriter, loc, context, lhsWide, rhsWide,
-                tensor::EmptyOp::create(
-                    rewriter, loc,
-                    cast<RankedTensorType>(lhsWide.getType()).getShape(), wide))
-                ->getResult(0);
-        rewriter.replaceOp(
-            op, hip::CastOp::create(
-                    rewriter, loc, context, product,
-                    tensor::EmptyOp::create(
-                        rewriter, loc,
-                        cast<RankedTensorType>(product.getType()).getShape(),
-                        element),
-                    rewriter.getI64IntegerAttr(hip::pytorch::kCastInt32))
-                    ->getResult(0));
-        return success();
-      }
-    }
     auto canPromote = [element](Type source) {
       return source == element ||
              (element.isF32() &&
               (source.isF16() || source.isSignlessInteger(64) ||
                source.isSignlessInteger(1)));
     };
-    const bool isIntegerMul = std::is_same_v<TorchOp, Torch::AtenMulTensorOp> &&
-                              element.isSignlessInteger(64);
-    const bool isIntegerSub = std::is_same_v<TorchOp, Torch::AtenSubTensorOp> &&
-                              element.isSignlessInteger(64);
-    // INT64 has multiplication and subtraction kernels but no addition one, so
-    // x + y runs as x - (y * -1), which is exact in two's complement.
-    const bool isIntegerAdd = std::is_same_v<TorchOp, Torch::AtenAddTensorOp> &&
-                              element.isSignlessInteger(64);
+    // INT64 adds, subtracts and multiplies. INT32 only multiplies, which masks
+    // position ids: positions * mask.
+    constexpr bool isMul = std::is_same_v<TorchOp, Torch::AtenMulTensorOp>;
+    constexpr bool isDiv = std::is_same_v<TorchOp, Torch::AtenDivTensorOp>;
+    const bool isIntegerArithmetic =
+        !isDiv && (element.isSignlessInteger(64) ||
+                   (isMul && element.isSignlessInteger(32)));
     const bool isHalfDivInteger =
-        std::is_same_v<TorchOp, Torch::AtenDivTensorOp> && element.isF16() &&
-        lhsType.getElementType().isF16() &&
+        isDiv && element.isF16() && lhsType.getElementType().isF16() &&
         rhsType.getElementType().isSignlessInteger(64);
-    const bool isBFloatBinary = element.isBF16();
-    if ((!element.isF32() && !element.isF16() && !isIntegerMul &&
-         !isIntegerSub && !isIntegerAdd && !isBFloatBinary) ||
+    if ((!element.isF32() && !element.isF16() && !element.isBF16() &&
+         !isIntegerArithmetic) ||
         !canPromote(lhsType.getElementType()) ||
         (!canPromote(rhsType.getElementType()) && !isHalfDivInteger))
       return rewriter.notifyMatchFailure(
@@ -274,27 +231,8 @@ class BinaryLowering : public OpConversionPattern<TorchOp> {
     rhs = packing->pack(rewriter, loc, rhs);
     Value init =
         tensor::EmptyOp::create(rewriter, loc, packing->shape, element);
-    Value result;
-    if (isIntegerAdd) {
-      auto scalarType = RankedTensorType::get({}, element);
-      Value minusOne = hip::ConstantOp::create(
-                           rewriter, loc, scalarType,
-                           DenseElementsAttr::get(
-                               scalarType, APInt(64, -1, /*isSigned=*/true)))
-                           .getResult();
-      Value negated =
-          hip::MulOp::create(
-              rewriter, loc, context, rhs, minusOne,
-              tensor::EmptyOp::create(
-                  rewriter, loc,
-                  cast<RankedTensorType>(rhs.getType()).getShape(), element))
-              ->getResult(0);
-      result = hip::SubOp::create(rewriter, loc, context, lhs, negated, init)
-                   ->getResult(0);
-    } else {
-      result =
-          HipOp::create(rewriter, loc, context, lhs, rhs, init)->getResult(0);
-    }
+    Value result =
+        HipOp::create(rewriter, loc, context, lhs, rhs, init)->getResult(0);
     rewriter.replaceOp(op, packing->restore(rewriter, loc, result, resultType));
     return success();
   }
