@@ -50,6 +50,7 @@ extern "C" const std::size_t runtime_bc_data_size;
 #ifdef _WIN32
 #define WIN32_LEAN_AND_MEAN
 #include <windows.h>
+#include <filesystem>
 #else
 #include <dlfcn.h>
 #endif
@@ -333,19 +334,22 @@ void installAtexitShims(llvm::orc::LLJIT &jit) {
 std::string thisModuleDirectory() {
 #ifdef _WIN32
   HMODULE mod = nullptr;
-  if (!::GetModuleHandleExA(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS |
+  if (!::GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS |
                                 GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
-                            reinterpret_cast<LPCSTR>(&installAtexitShims),
+                            reinterpret_cast<LPCWSTR>(&installAtexitShims),
                             &mod)) {
     return {};
   }
-  char buf[MAX_PATH] = {};
-  DWORD n = ::GetModuleFileNameA(mod, buf, sizeof(buf));
-  if (n == 0 || n >= sizeof(buf))
+  // LLVM's Windows library loader expects UTF-8. Do not lose non-ASCII
+  // characters in a user's venv path or truncate it at MAX_PATH.
+  std::vector<wchar_t> buf(32768);
+  DWORD n = ::GetModuleFileNameW(mod, buf.data(),
+                                 static_cast<DWORD>(buf.size()));
+  if (n == 0 || n >= buf.size())
     return {};
-  std::string path(buf, n);
-  auto slash = path.find_last_of("\\/");
-  return (slash == std::string::npos) ? std::string{} : path.substr(0, slash);
+  return std::filesystem::path(std::wstring(buf.data(), n))
+      .parent_path()
+      .u8string();
 #else
   ::Dl_info info{};
   if (!::dladdr(reinterpret_cast<void *>(&installAtexitShims), &info) ||
@@ -414,6 +418,33 @@ bool isSharedLibraryFile(llvm::StringRef path) {
 #endif
 }
 
+#ifdef _WIN32
+// Load a packaged DLL with its own directory in the dependency search scope.
+// LLVM's ordinary Load() does not supply these flags; Python's
+// os.add_dll_directory alone is insufficient for that native loading path.
+llvm::Expected<std::unique_ptr<llvm::orc::DynamicLibrarySearchGenerator>>
+loadBundledLibrary(const std::string &path, char global_prefix) {
+  const auto wide_path = std::filesystem::u8path(path);
+  HMODULE module = ::LoadLibraryExW(
+      wide_path.c_str(), nullptr,
+      LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR | LOAD_LIBRARY_SEARCH_DEFAULT_DIRS);
+  if (!module) {
+    const DWORD code = ::GetLastError();
+    return llvm::make_error<llvm::StringError>(
+        "LoadLibraryExW(" + path + ") failed (Win32 error " +
+            std::to_string(code) + ")",
+        llvm::inconvertibleErrorCode());
+  }
+
+  // Register this already mapped absolute path with ORC. LLVM owns the
+  // permanent loader reference; balance our temporary preload reference.
+  auto gen = llvm::orc::DynamicLibrarySearchGenerator::Load(
+      path.c_str(), global_prefix);
+  ::FreeLibrary(module);
+  return gen;
+}
+#endif
+
 // Install symbol search generators on the JIT's main JITDylib, in priority
 // order: per-OS ROCm libs, the per-arch kernel DLL/SO, plugin-contributed
 // libraries, then the process image.
@@ -464,6 +495,45 @@ bool installSearchGenerators(llvm::orc::LLJIT &jit) {
 #endif
   };
   for (const std::vector<const char *> &names : rocm_libs) {
+#ifdef _WIN32
+    // The installed wheel ships hipBLASLt (and Origami/TensileLite)
+    // alongside hipgpu.dll. Prefer that matched set to any SDK on PATH.
+    // hip-test and other split SDK builds can still use the legacy search
+    // when neither DLL is present next to the executable.
+    const std::string module_dir = thisModuleDirectory();
+    bool bundled = false;
+    bool loaded = false;
+    std::string errors;
+    if (!module_dir.empty()) {
+      for (const char *name : names) {
+        llvm::SmallString<256> candidate(module_dir);
+        llvm::sys::path::append(candidate, name);
+        if (!llvm::sys::fs::exists(candidate))
+          continue;
+        bundled = true;
+        const std::string path(candidate.data(), candidate.size());
+        auto gen = loadBundledLibrary(path, global_prefix);
+        if (!gen) {
+          if (!errors.empty())
+            errors += "; ";
+          errors += path + ": " + llvm::toString(gen.takeError());
+          continue;
+        }
+        jd.addGenerator(std::move(*gen));
+        loaded = true;
+        if (hipdnn_ep::env_enabled("HIPDNN_EP_DEBUG"))
+          LOG(INFO) << "LlvmIrJit: using bundled ROCm library " << path;
+        break;
+      }
+    }
+    if (loaded)
+      continue;
+    if (bundled) {
+      // A broken wheel must not silently bind to an incompatible SDK.
+      LOG(ERROR) << "LlvmIrJit: bundled ROCm library load failed: " << errors;
+      return false;
+    }
+#endif
     if (loadFirst(names))
       continue;
     std::string tried;
