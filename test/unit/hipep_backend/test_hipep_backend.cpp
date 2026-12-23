@@ -983,15 +983,14 @@ void testTypeTable() {
         "Q8_1's blocks are the kernels'");
 }
 
-/// Which of a split's inputs are the model's weights. What another split
-/// computed is a "constant" of this one too, with other values each step.
+/// Which of a split's inputs are the model's weights: what another split
+/// computed is read from outside too, with other values each step.
 void testModelWeights() {
   Context c;
   Tensor *up = Context::named(c.tensor(kF32, {32, 64}), "up.weight");
   Tensor *down = Context::named(c.tensor(kF32, {8, 16}), "down.weight");
   Tensor *computed = Context::named(c.tensor(kF32, {64, 8}), "node_7");
   Tensor *x = Context::named(c.tensor(kF32, {32, 1}), "inp");
-  x->flags = hip::ggml::kFlagInput;
   const SplitDescBuilder desc(
       Context::forward({c.mulMat(down, c.mulMat(computed, c.mulMat(up, x)))}),
       {"up.weight", "down.weight"});
