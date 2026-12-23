@@ -28,9 +28,10 @@ including pipeline ordering, shared analyses, deletions and renames.
 3. **Obtain approvals from at least two distinct human reviewers** before
    entering the merge queue. Both need write access and must approve the
    current commit, so request review again after pushing changes. At least
-   one must be a [configured compiler maintainer](tools/pr-review/README.md#enable-the-generic-transform-merge-check)
-   unless the author is a maintainer. In that case, two other reviewers
-   must still approve, but neither needs to be a maintainer.
+   one reviewer must be a compiler maintainer listed for the two generic
+   transform directories in [CODEOWNERS](.github/CODEOWNERS) on `main`.
+   If you are a maintainer, another maintainer must approve. GitHub applies
+   any more specific file ownership rules separately.
 
 Frontend conversion alone (for example, `OnnxToHip` or `GgmlToHip`) follows
 the [standard review process](CONTRIBUTING.md#review-process). A PR that also

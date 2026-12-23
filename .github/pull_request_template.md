@@ -17,9 +17,9 @@ the full workflow and AI-assistance disclosure requirements.
 
 <!--
 Generic transform changes: link the GitHub issue describing the problem.
-The issue must exist before you open even a draft PR. Request review from
-a compiler maintainer and another reviewer. If you are a compiler
-maintainer, request two other reviewers.
+The issue must exist before you open even a draft PR. Request two reviewers,
+including a generic transform maintainer from CODEOWNERS. If you are a
+maintainer, another maintainer must approve.
 Other changes, including frontend conversion alone: link the relevant
 issue or design discussion if applicable, or write "None".
 -->

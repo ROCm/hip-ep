@@ -3,7 +3,34 @@
  * Licensed under the MIT License.
  */
 
+const { readFileSync } = require('node:fs');
+const { join } = require('node:path');
+const { isDeepStrictEqual } = require('node:util');
+
 const transformRoots = ['lib/Dialect/Hip/Transforms/', 'include/hip/Dialect/Hip/Transforms/'];
+const ownersPath = join(__dirname, '../../.github/CODEOWNERS');
+
+// Only the exact directory entries define generic maintainers. GitHub
+// independently enforces more specific CODEOWNERS rules such as *RocMlir*.
+function transformMaintainers(codeowners = readFileSync(ownersPath, 'utf8')) {
+  const entries = new Map();
+  for (const line of codeowners.split('\n')) {
+    const [pattern, ...owners] = line.replace(/#.*/, '').trim().split(/\s+/);
+    entries.set(pattern, owners);
+  }
+
+  let maintainers;
+  for (const root of transformRoots) {
+    const owners = entries.get(`/${root}`);
+    if (!owners?.length || owners.some(owner => !/^@[a-z0-9-]+$/i.test(owner)))
+      throw new Error(`Expected individual GitHub logins for /${root} in CODEOWNERS`);
+    const logins = new Set(owners.map(owner => owner.slice(1).toLowerCase()));
+    if (maintainers && !isDeepStrictEqual(maintainers, logins))
+      throw new Error('Generic transform directories must have the same maintainers in CODEOWNERS');
+    maintainers = logins;
+  }
+  return maintainers;
+}
 
 function touchesTransforms(files) {
   return files.some(file => transformRoots.some(root =>
@@ -41,7 +68,7 @@ async function hasPriorIssue(github, repo, pr) {
   return false;
 }
 
-async function evaluate(github, repo, number, maintainers, base, expectedHead) {
+async function evaluate(github, repo, number, codeowners, base, expectedHead) {
   const params = { ...repo, pull_number: number };
   const { data: pr } = await github.rest.pulls.get(params);
   if (pr.state !== 'open' || pr.base.ref !== base || (expectedHead && pr.head.sha !== expectedHead))
@@ -52,13 +79,12 @@ async function evaluate(github, repo, number, maintainers, base, expectedHead) {
   if (files.length !== pr.changed_files)
     throw new Error('Incomplete pull request file list');
   if (!touchesTransforms(files)) return;
-  if (!maintainers.size) return 'Configure HIP_EP_COMPILER_MAINTAINERS in repository variables';
+  const maintainers = transformMaintainers(codeowners);
   if (!await hasPriorIssue(github, repo, pr))
     return 'Link a hip-ep issue with a description created before the PR';
 
   const reviews = await github.paginate(github.rest.pulls.listReviews, pages);
-  // A maintainer author satisfies the role requirement, never an approval.
-  let maintainerInvolved = maintainers.has(pr.user.login.toLowerCase());
+  let maintainerApproved = false;
   let eligible = 0;
   for (const username of currentApprovers(pr, reviews)) {
     const { data } = await github.rest.repos.getCollaboratorPermissionLevel({
@@ -66,16 +92,15 @@ async function evaluate(github, repo, number, maintainers, base, expectedHead) {
     });
     if (!['write', 'maintain', 'admin'].includes(data.permission)) continue;
     eligible++;
-    if (maintainers.has(username)) maintainerInvolved = true;
-    if (eligible >= 2 && maintainerInvolved) return;
+    if (maintainers.has(username)) maintainerApproved = true;
+    if (eligible >= 2 && maintainerApproved) return;
   }
-  if (!maintainerInvolved)
+  if (!maintainerApproved)
     return 'Waiting for compiler maintainer approval on the current head';
   return 'Two distinct reviewers with write access must approve the current head';
 }
 
-async function report(github, context, core, maintainerList = '') {
-  const maintainers = new Set(maintainerList.toLowerCase().split(',').map(s => s.trim()).filter(Boolean));
+async function report(github, context, core, codeowners) {
   const { workflow_run: run, repository } = context.payload;
   const repo = context.repo;
   const base = repository.default_branch;
@@ -111,7 +136,7 @@ async function report(github, context, core, maintainerList = '') {
     }
     await status('pending', 'Checking transform issue and reviews');
     for (const number of numbers) {
-      const reason = await evaluate(github, repo, number, maintainers, base, queued ? null : sha);
+      const reason = await evaluate(github, repo, number, codeowners, base, queued ? null : sha);
       if (reason) {
         core.notice(`PR ${number}: ${reason}`);
         await status('failure', reason);
@@ -125,4 +150,4 @@ async function report(github, context, core, maintainerList = '') {
   }
 }
 
-module.exports = { report };
+module.exports = { report, transformMaintainers };

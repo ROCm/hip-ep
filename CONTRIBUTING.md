@@ -146,7 +146,7 @@ If a pushed commit is missing attribution, do not rewrite reviewed history solel
 
 The standard minimum is **one human approval**, including for frontend-only conversion changes. Existing [CODEOWNERS](.github/CODEOWNERS) requirements still apply.
 
-PRs that include a [generic transform change](COMPILER_PASS_GUIDELINES.md#submitting-a-generic-transform-change) require **at least two distinct human reviewers to approve**. At least one reviewer must be a compiler maintainer unless the author is one. Maintainer authors still need two other reviewers. Before adding the PR to the merge queue, verify the linked issue and approvals.
+PRs that include a [generic transform change](COMPILER_PASS_GUIDELINES.md#submitting-a-generic-transform-change) require **at least two distinct human reviewers to approve**, including a compiler maintainer from the generic transform directory entries in [CODEOWNERS](.github/CODEOWNERS). This applies even when the author is a maintainer. Before adding the PR to the merge queue, verify the linked issue and approvals.
 
 Work with reviewers to resolve correctness, design, testing, documentation, and maintainability concerns. Address each review thread or explain why no change is needed.
 

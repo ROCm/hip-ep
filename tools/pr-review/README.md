@@ -33,15 +33,18 @@ node --test tools/pr-review/tests/transform-review.test.js
 
 ## Enable the generic transform merge check
 
-1. Set the Actions repository variable `HIP_EP_COMPILER_MAINTAINERS` to a
-   comma-separated list of GitHub logins without `@`. Matching ignores case
-   and surrounding whitespace. Keep the list in sync with the generic
-   transform owners in [CODEOWNERS](../../.github/CODEOWNERS). An empty
-   list blocks transform changes only.
+1. List the same individual `@login` owners on the `/lib/Dialect/Hip/Transforms/`
+   and `/include/hip/Dialect/Hip/Transforms/` lines in
+   [CODEOWNERS](../../.github/CODEOWNERS). Keep at least two maintainers so
+   another can approve a maintainer's PR. The check reads these exact entries
+   from the default branch, not the PR. Missing, empty, inconsistent or
+   unsupported entries block transform changes only. More specific patterns
+   such as `*RocMlir*` affect GitHub's native code-owner review separately;
+   they do not add generic maintainers.
 2. After the workflows land on `main`, verify the status on a transform PR,
    a frontend-only PR and a merge group. Refresh existing PRs by editing
-   their descriptions. A change to an issue or repository variable alone
-   does not trigger a new evaluation.
+   their descriptions. Updating an issue or merging a CODEOWNERS change
+   does not by itself reevaluate existing PRs.
 3. In the default branch ruleset, **add** `generic-transform-review` from
    GitHub Actions to required status checks alongside `gpu_test / test`.
    Keep the one-review and CODEOWNERS requirements. Until this step, the

@@ -35,11 +35,12 @@ jobs:
         with:
           ref: ${{ github.sha }}
           persist-credentials: false
-          sparse-checkout: tools/pr-review
+          sparse-checkout-cone-mode: false
+          sparse-checkout: |
+            /tools/pr-review/
+            /.github/CODEOWNERS
       - uses: actions/github-script@ed597411d8f924073f98dfc5c65a23a2325f34cd # v8
-        env:
-          COMPILER_MAINTAINERS: ${{ vars.HIP_EP_COMPILER_MAINTAINERS }}
         with:
           script: |
             const { report } = require('./tools/pr-review/transform-review.js');
-            await report(github, context, core, process.env.COMPILER_MAINTAINERS);
+            await report(github, context, core);
