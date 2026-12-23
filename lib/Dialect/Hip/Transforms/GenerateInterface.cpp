@@ -402,7 +402,7 @@ static void emitStatusCheckBranches(OpBuilder &builder, Type i32,
 static LLVM::CallOp
 outlineStatusCheckChunk(ModuleOp module, LLVM::LLVMFuncOp graph,
                         OpBuilder &builder, Type i32, Type i64, Type ptr,
-                        ArrayRef<LLVM::CallOp> chunkCalls, size_t chunkIdx) {
+                        ArrayRef<LLVM::CallOp> chunkCalls, size_t &chunkIdx) {
   LLVM::CallOp firstCall = chunkCalls.front();
   LLVM::CallOp lastCall = chunkCalls.back();
   Operation *firstOp = firstCall.getOperation();
@@ -490,8 +490,12 @@ outlineStatusCheckChunk(ModuleOp module, LLVM::LLVMFuncOp graph,
   for (size_t i = 0; i < liveOuts.size(); ++i)
     paramTypes.push_back(ptr);
 
-  std::string helperName =
-      (graph.getName() + "__status_chunk_" + std::to_string(chunkIdx)).str();
+  std::string helperName;
+  do {
+    helperName =
+        (graph.getName() + "__status_chunk_" + std::to_string(chunkIdx++))
+            .str();
+  } while (module.lookupSymbol(helperName));
   LLVM::LLVMFuncOp helper;
   {
     OpBuilder::InsertionGuard guard(builder);
@@ -700,26 +704,52 @@ static LogicalResult propagateGraphErrors(ModuleOp module) {
     }
     LLVM::ReturnOp::create(builder, loc, status);
 
-    // Group checked calls by block; outline large blocks into bounded chunks so
-    // no single function accumulates thousands of chained basic blocks.
+    // Outline large graphs into bounded chunks using a function-wide budget so
+    // no single function accumulates thousands of chained basic blocks (even
+    // across multiple original blocks). Split chunks around any non-constant
+    // llvm.alloca so dynamic stack allocations stay in the caller and only run
+    // after preceding checks succeed.
+    if (checked.size() <= kMaxInlineStatusChecks) {
+      emitStatusCheckBranches(builder, i32, failBlock, checked);
+      continue;
+    }
+
     llvm::MapVector<Block *, SmallVector<LLVM::CallOp>> byBlock;
     for (LLVM::CallOp call : checked)
       byBlock[call->getBlock()].push_back(call);
 
+    auto hasDynamicAllocaBetween = [](LLVM::CallOp prev, LLVM::CallOp next) {
+      for (auto it = std::next(prev->getIterator()), end = next->getIterator();
+           it != end; ++it) {
+        if (auto alloca = dyn_cast<LLVM::AllocaOp>(&*it)) {
+          Operation *sizeDef = alloca.getArraySize().getDefiningOp();
+          if (!sizeDef || !isa<LLVM::ConstantOp, LLVM::ZeroOp>(sizeDef))
+            return true;
+        }
+      }
+      return false;
+    };
+
     SmallVector<LLVM::CallOp> finalChecked;
     size_t chunkIdx = 0;
     for (auto &[blk, blkCalls] : byBlock) {
-      if (blkCalls.size() <= kMaxInlineStatusChecks) {
-        finalChecked.append(blkCalls.begin(), blkCalls.end());
-        continue;
-      }
-      for (size_t start = 0; start < blkCalls.size();
-           start += kMaxInlineStatusChecks) {
-        size_t count =
-            std::min(kMaxInlineStatusChecks, blkCalls.size() - start);
-        ArrayRef<LLVM::CallOp> slice(blkCalls.data() + start, count);
-        finalChecked.push_back(outlineStatusCheckChunk(
-            module, graph, builder, i32, i64, ptr, slice, chunkIdx++));
+      size_t start = 0;
+      while (start < blkCalls.size()) {
+        size_t end = start + 1;
+        while (end < blkCalls.size() &&
+               (end - start) < kMaxInlineStatusChecks &&
+               !hasDynamicAllocaBetween(blkCalls[end - 1], blkCalls[end])) {
+          ++end;
+        }
+        size_t count = end - start;
+        if (count == 1) {
+          finalChecked.push_back(blkCalls[start]);
+        } else {
+          ArrayRef<LLVM::CallOp> slice(blkCalls.data() + start, count);
+          finalChecked.push_back(outlineStatusCheckChunk(
+              module, graph, builder, i32, i64, ptr, slice, chunkIdx));
+        }
+        start = end;
       }
     }
 
