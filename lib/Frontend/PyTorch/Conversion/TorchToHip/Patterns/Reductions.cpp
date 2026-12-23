@@ -802,15 +802,18 @@ class AllLowering : public OpConversionPattern<TorchOp> {
     return success();
   }
 };
-class ArgmaxLowering : public OpConversionPattern<Torch::AtenArgmaxOp> {
-  using OpConversionPattern::OpConversionPattern;
+template <typename TorchOp, bool Minimum>
+class ArgExtremumLowering : public OpConversionPattern<TorchOp> {
+  using Base = OpConversionPattern<TorchOp>;
+  using Base::Base;
   LogicalResult
-  matchAndRewrite(Torch::AtenArgmaxOp op, OpAdaptor adaptor,
+  matchAndRewrite(TorchOp op, typename Base::OpAdaptor adaptor,
                   ConversionPatternRewriter &rewriter) const override {
     Value input = adaptor.getSelf();
     auto inputType = dyn_cast<RankedTensorType>(input.getType());
     auto resultType =
-        getTypeConverter()->convertType<RankedTensorType>(op.getResult());
+        this->getTypeConverter()->template convertType<RankedTensorType>(
+            op.getResult());
     int64_t axis;
     bool keepDim;
     if (!inputType || !resultType || !inputType.hasStaticShape() ||
@@ -842,6 +845,13 @@ class ArgmaxLowering : public OpConversionPattern<Torch::AtenArgmaxOp> {
     Location loc = op.getLoc();
     Value init =
         tensor::EmptyOp::create(rewriter, loc, shape, rewriter.getI64Type());
+    // The minimum is the maximum of the negation; ArgMax keeps the first of
+    // equal values and propagates the first NaN, as torch does for both.
+    if constexpr (Minimum)
+      input = hip::NegOp::create(
+                  rewriter, loc, context, input,
+                  hip::pytorch::emptyLike(rewriter, loc, input, element))
+                  ->getResult(0);
     Value result = hip::ArgMaxOp::create(rewriter, loc, context, input, init,
                                          rewriter.getI64IntegerAttr(axis),
                                          rewriter.getI64IntegerAttr(keepDim),
@@ -1088,8 +1098,10 @@ void populateReductionPatterns(RewritePatternSet &patterns,
       MaxAllLowering<Torch::AtenMaxOp, hip::ReduceMaxOp>,
       MaxAllLowering<Torch::AtenMinOp, hip::ReduceMinOp>,
       MaxDimLowering<Torch::AtenMaxDimOp, false>,
-      MaxDimLowering<Torch::AtenMinDimOp, true>, ArgmaxLowering,
-      SoftmaxLowering, SoftmaxIntLowering<Torch::AtenSoftmaxIntOp, false>,
+      MaxDimLowering<Torch::AtenMinDimOp, true>,
+      ArgExtremumLowering<Torch::AtenArgmaxOp, false>,
+      ArgExtremumLowering<Torch::AtenArgminOp, true>, SoftmaxLowering,
+      SoftmaxIntLowering<Torch::AtenSoftmaxIntOp, false>,
       SoftmaxIntLowering<Torch::AtenLogSoftmaxIntOp, true>, CumsumLowering>(
       converter, patterns.getContext());
 }
