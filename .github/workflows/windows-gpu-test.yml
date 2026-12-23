@@ -22,8 +22,9 @@ name: Windows GPU Test
 # vlm_benchmark, perf_summary and genai_accuracy are skipped, and test
 # records success.
 # The required checks are gpu_test / test and gpu_test / genai_accuracy_gate.
-# A skipped caller never reports these inner names, so a documentation diff
-# has to record success here.
+# A skipped caller never reports these inner names, so a diff that does not
+# need the suites (documentation, or a path that build-required.yml's
+# is_gpu_neutral lists) has to record success here.
 #
 # GitHub has no job priority for self-hosted runners. Reserve separate Strix
 # and StrixHalo runners for merge groups (-MQ) and ci-priority PRs (-PQ) so
@@ -34,7 +35,8 @@ on:
       docs_only:
         description: >-
           Record success without the GPU suites. Set when the diff cannot
-          change the build output.
+          change what they run: documentation only, or build-required.yml's
+          gpu output is false.
         type: boolean
         default: false
       priority:
@@ -122,11 +124,11 @@ jobs:
       ACTIONS_ALLOW_USE_UNSECURE_NODE_VERSION: "true"
 
     steps:
-      - name: Documentation-only diff
+      - name: Diff does not need the GPU suites
         if: ${{ inputs.docs_only }}
         shell: bash
         run: |
-          echo "Documentation and site changes only."
+          echo "No change to what the GPU suites run; see build_required / detect."
           echo "gpu_test / gpu_suites succeeded without the GPU suites."
 
       - name: Clean workspace
@@ -1650,7 +1652,7 @@ jobs:
           RESULT: ${{ needs.genai_accuracy.result }}
         run: |
           if [ "$DOCS_ONLY" = "true" ]; then
-            echo "Documentation-only change: GenAI accuracy skipped."
+            echo "No change to what the GPU suites run: GenAI accuracy skipped."
             exit 0
           fi
           if [ "$RESULT" = "success" ]; then
@@ -1693,7 +1695,7 @@ jobs:
           }
           check gpu_suites "$GPU_SUITES"
           if [ "$DOCS_ONLY" = "true" ]; then
-            echo "Documentation-only change: the GPU suites were skipped."
+            echo "No change to what the GPU suites run: they were skipped."
             exit "$failed"
           fi
           check vlm_benchmark "$VLM_BENCHMARK"
