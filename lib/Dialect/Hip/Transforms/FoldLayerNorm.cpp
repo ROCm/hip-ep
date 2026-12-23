@@ -48,7 +48,7 @@
 //
 // This form is matched without packs, so on tensors of rank 4 or less.
 //
-// The pass runs in the shared ONNX->HIP head, after hip-fold-batchnorm, so
+// The pass runs in the shared ONNX->HIP head, after hip-fold-into-conv, so
 // every frontend that lowers to these HIP ops gets the fold, and on the
 // rocMLIR path it runs before the fusion outlines the chain's elementwise
 // ops into kernels or the residual add into the producing GEMM.
