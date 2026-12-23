@@ -21,6 +21,7 @@
 
 #include <stddef.h>
 #include <stdint.h>
+#include "sparse_paged_attention_config.h"
 
 // Exports each launcher from the per-arch kernel shared library
 // (custom_kernels_<arch>.{dll,so}), which the model artifact resolves at load
@@ -5285,6 +5286,25 @@ HIP_KERNEL_API int hip_sparse_paged_attention(
     int64_t max_blocks,
     int64_t max_selected,
     float scale);
+
+/* Explicit, validated launch tuple for native UT ranking and callers that
+ * already selected a configuration. The original entry and wrapper ABI stay
+ * unchanged. Workspace remains bounded by the original workspace-size API. */
+HIP_KERNEL_API int hip_sparse_paged_attention_configured(
+void *stream, const void *query, const void *key, const void *value,
+    const void *key_cache, const void *value_cache,
+    const int32_t *cumulative_sequence_length, const int32_t *past_seqlens,
+    const int32_t *block_table, const int32_t *selected_indices,
+    const int32_t *selected_counts, void *output, void *key_cache_out,
+    void *value_cache_out, void *workspace, size_t workspace_bytes,
+    int64_t tokens, int64_t batch, int64_t num_heads, int64_t kv_num_heads,
+    int64_t head_size, int64_t num_blocks, int64_t block_size,
+    int64_t max_blocks, int64_t max_selected, float scale,
+    const hip_sparse_paged_attention_config* config);
+HIP_KERNEL_API int hip_sparse_paged_attention_last_config(
+    hip_sparse_paged_attention_config* config);
+HIP_KERNEL_API const char* hip_sparse_paged_attention_last_source();
+
 
 // com.microsoft SparseAttentionIndexer, policy_mode=qsa, packed QK.
 // T = fp16 (element_size_bytes 2) or fp32 (4).
