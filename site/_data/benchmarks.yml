@@ -35,6 +35,26 @@ snapshot:
     Single machine, runs executed serially. Numbers from a different GPU,
     driver or thermal envelope are not comparable to these.
 
+
+# Selected speculative decoding results for the homepage. Each row describes
+# its own platform and workload. README figures are linked to their source.
+speculative_decode:
+  qwen4-35b-a3b:
+    - tps: "155"
+      platform: "Strix Halo · Windows"
+      source: "https://github.com/ROCm/hip-ep/blob/416d4137cc579fc1ae25a8e8dbc1d4faab53087d/README.md#2026-12-22"
+    - tps: "231"
+      platform: "Radeon AI PRO R9700 · Ubuntu 24.04 · 32K input"
+      source: "https://github.com/ROCm/hip-ep/blob/416d4137cc579fc1ae25a8e8dbc1d4faab53087d/README.md#2026-12-22"
+  qwen3.8-flash-next:
+    - tps: "92.5"
+      platform: "Radeon AI PRO R9700 · Ubuntu 24.04 · 32K input"
+      source: "https://github.com/ROCm/hip-ep/blob/416d4137cc579fc1ae25a8e8dbc1d4faab53087d/README.md#2026-12-22"
+  qwen3.8-27b:
+    - tps: "36.05"
+      platform: "Strix Halo · Windows · Spec-Bench"
+      speedup: "2.30×"
+
 # Prompt lengths, in tokens, used as the column groups of the LM table. These
 # are the NOMINAL lengths -- the name of each case, not what was fed to the
 # model. See `prompt_tokens` below.

@@ -155,4 +155,18 @@ dead anchor.
       {%- endif %}
     </div>
   </dl>
+  {% assign spd_results = site.data.benchmarks.speculative_decode[include.m.id] -%}
+  {% if spd_results.size > 0 -%}
+  <div class="model-card__spd">
+    <p class="model-card__spd-label">Decode <abbr title="Speculative decoding">SPD</abbr></p>
+    <ul class="model-card__spd-results">
+      {% for result in spd_results -%}
+      <li class="model-card__spd-result">
+        <span>{{ result.platform }}{% if result.speedup %} · {{ result.speedup }}{% endif %}</span>
+        <strong>{% if result.source %}<a href="{{ result.source }}" aria-label="{{ result.tps }} tokens per second, release README">{{ result.tps }}</a>{% else %}{{ result.tps }}{% endif %} <small>tok/s</small></strong>
+      </li>
+      {% endfor -%}
+    </ul>
+  </div>
+  {% endif -%}
 </article>
