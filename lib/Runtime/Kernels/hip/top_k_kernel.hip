@@ -107,63 +107,6 @@ topk_pair_before(float a_key, int32_t a_index, float b_key, int32_t b_index,
   return largest ? a_key > b_key : a_key < b_key;
 }
 
-// Full sort of a short contiguous row. Keeping the bitonic network within one
-// block avoids the many kernel launches and global-memory round trips of the
-// general full-sort path.
-constexpr int kTopKSmallFullSortBlock = 256;
-
-template <typename T>
-__global__ void __launch_bounds__(kTopKSmallFullSortBlock)
-    topk_small_full_sort_kernel(const T *__restrict__ data,
-                                T *__restrict__ values,
-                                int64_t *__restrict__ indices,
-                                int64_t axis_size, int padded_width,
-                                int largest) {
-  __shared__ float s_key[kTopKSmallFullSortBlock];
-  __shared__ int32_t s_idx[kTopKSmallFullSortBlock];
-
-  const int tid = threadIdx.x;
-  const int64_t row_offset =
-      static_cast<int64_t>(blockIdx.x) * axis_size;
-  if (tid < padded_width) {
-    if (tid < axis_size) {
-      s_key[tid] = topk_elem_to_float(data[row_offset + tid]);
-      s_idx[tid] = tid;
-    } else {
-      s_key[tid] = 0.0f;
-      s_idx[tid] = INT32_MAX;
-    }
-  }
-  __syncthreads();
-
-  for (int stage = 2; stage <= padded_width; stage <<= 1) {
-    for (int stride = stage >> 1; stride > 0; stride >>= 1) {
-      if (tid < padded_width) {
-        const int partner = tid ^ stride;
-        if (partner > tid) {
-          const bool ascending_half = (tid & stage) == 0;
-          const bool before = topk_pair_before(
-              s_key[tid], s_idx[tid], s_key[partner], s_idx[partner], largest);
-          if ((ascending_half && !before) || (!ascending_half && before)) {
-            const float key = s_key[tid];
-            const int32_t index = s_idx[tid];
-            s_key[tid] = s_key[partner];
-            s_idx[tid] = s_idx[partner];
-            s_key[partner] = key;
-            s_idx[partner] = index;
-          }
-        }
-      }
-      __syncthreads();
-    }
-  }
-
-  if (tid < axis_size) {
-    values[row_offset + tid] = data[row_offset + s_idx[tid]];
-    indices[row_offset + tid] = s_idx[tid];
-  }
-}
-
 // 2 <= K <= 32 over the contiguous last axis (draft candidate lists over a
 // vocab row): one block per row. Each thread keeps the sorted top-K of its
 // strided slice in registers, then K rounds of a block-wide (key, index) max
@@ -357,12 +300,6 @@ __global__ void __launch_bounds__(kTopKSmallBlock)
 static bool topk_small_last_axis_ok(const TopKGeom &geom) {
   return geom.k >= 2 && geom.k <= kTopKSmallMax && geom.k <= geom.axis_size &&
          geom.axis == geom.rank - 1 && geom.axis_size < INT32_MAX;
-}
-
-static bool topk_small_full_sort_ok(const TopKGeom &geom) {
-  return geom.k == geom.axis_size && geom.k > kTopKSmallMax &&
-         geom.k <= kTopKSmallFullSortBlock &&
-         geom.axis == geom.rank - 1;
 }
 
 // K above the per-thread list size kTopKSmallMax stays exact in the two-pass
@@ -1114,25 +1051,6 @@ static int launch_top_k(void *stream, const void *data, void *values,
                    (long long)geom.axis_size, (long long)geom.k);
   };
   hipStream_t hip_stream = static_cast<hipStream_t>(stream);
-  if (topk_small_full_sort_ok(geom)) {
-    trace_path("small_full_sort");
-    (void)hipGetLastError();
-    hipLaunchKernelGGL(
-        HIP_KERNEL_NAME(topk_small_full_sort_kernel<T>),
-        dim3(static_cast<unsigned>(geom.num_rows)),
-        dim3(kTopKSmallFullSortBlock), 0, hip_stream,
-        static_cast<const T *>(data), static_cast<T *>(values),
-        static_cast<int64_t *>(indices), geom.axis_size,
-        static_cast<int>(topk_full_sort_width(geom.axis_size)), largest);
-    hipError_t err = hipGetLastError();
-    if (err != hipSuccess) {
-      fprintf(stderr,
-              "[custom_kernels] small full-sort top_k launch failed: %s\n",
-              hipGetErrorString(err));
-      return static_cast<int>(err);
-    }
-    return 0;
-  }
   if (topk_full_sort_ok(geom)) {
     const size_t needed = topk_full_sort_bytes(geom);
     if (!workspace || needed == 0 || workspace_bytes < needed) {
