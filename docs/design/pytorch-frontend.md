@@ -124,13 +124,14 @@ follows (`Conversion/TorchToHip/TorchShape.{h,cpp}`, `Symbols.cpp`):
   `max.dim`/`argmax`/`all`/L2 norm/`cumsum`/softmax, scaled dot product attention
   (static head size), slice, select, split, cat, flip, roll and constant padding
   (slice and select also along the dynamic axis, with constant bounds),
-  `gather` and tensor indexing, `empty`/`empty_like`/`full_like`/`fill`/`copy_` and
-  `empty` sized by run-time dims, `arange` with a run-time end, `embedding`, a
+  `gather`, tensor indexing, `index_select` (static FP16, FP32 or BF16 data and
+  a rank-one index of dynamic length),
+  `empty`/`empty_like`/`full_like`/`fill`/`copy_` and `empty` sized by run-time dims, `arange` with a run-time end, `embedding`, a
   scalar `pow`, and convolution, average pooling and nearest/bilinear resizing
   with a dynamic batch only (window geometry and channel/spatial extents stay
   static). Everything else refuses a dynamic dim and the graph falls back
   (torch.compile) or raises (torch.export, strict). Ops with a static-only
-  lowering today (for example `index_select`, LayerNorm through FP64 sums,
+  lowering today (for example LayerNorm through FP64 sums,
   `sort`/`topk`, variance) behave the same with and without symbols.
 
 ### Capability document
@@ -175,6 +176,7 @@ dependency. A C client can compile and run a graph on its own (see
 | `hipep_pytorch_is_dynamic`, `_symbol_count`, `_get_symbol` | Whether any size is dynamic, and each shape symbol's name and inclusive range. |
 | `hipep_pytorch_output_shapes` | Output sizes for concrete input sizes. Checks static sizes, repeated symbols, ranges and the exported constraints; a violation returns `INVALID_ARGUMENT`. Works for static graphs too. |
 | `hipep_pytorch_run_graph_shaped` | `run_graph` for concrete input sizes, with the same checks. |
+| `hipep_pytorch_paged_attention_workspace_size`, `hipep_pytorch_paged_attention` | FP16 paged causal attention that appends the new keys and values to the KV caches in place, called directly and not through a graph. See [Paged attention](#paged-attention). |
 | `hipep_pytorch_release_graph` | Frees the executable after all host calls on it have returned. |
 | `hipep_pytorch_last_error` | Thread-local diagnostic for the last failed call. |
 
@@ -241,6 +243,47 @@ committed. Every call restores the caller's current device.
   after the graph returns. If even that scratch buffer cannot be allocated,
   the process aborts with a message, as the ONNX Runtime allocator callback
   does: the callback has no way to report failure to the generated code.
+
+### Paged attention
+
+`hipep_pytorch_paged_attention` exposes the existing FP16 paged-attention
+kernel (`hip_paged_attention_f16_runtime`, the one behind the `PagedAttention`
+operator) so a serving engine can call it outside a compiled graph. The call is
+additive within ABI 3: it takes a `hipep_pytorch_paged_attention_desc` whose
+first field is `struct_size` (a larger structure from a newer caller is
+accepted, a smaller one than the first version is `INVALID_ARGUMENT`), a
+workspace of `hipep_pytorch_paged_attention_workspace_size` bytes, a device
+status word and a stream.
+
+- The kernel is not linked into `hipep_pytorch`. The per-arch
+  `custom_kernels_<arch>` library beside it is loaded by path for the current
+  HIP device's architecture, through the same candidate list the JIT uses
+  (`customKernelLibraryCandidates`), once per architecture. The wheel already
+  ships that library in `pytorch_hip/_libs/`. A missing library returns
+  `UNSUPPORTED`.
+- The caches are updated in place: each cache is passed as both the pool and its
+  own copy source, so the kernel copies nothing. Caches, output and workspace
+  must not overlap each other or the inputs.
+- Everything the descriptor states is checked on the host and reported through
+  the status enum and `hipep_pytorch_last_error` before any work is queued:
+  dtype (FP16 only, else `UNSUPPORTED`), positive int32 dimensions, a
+  head count that is a multiple of the KV head count, a finite non-negative scale
+  (0 selects `1/sqrt(head_size)`), null or misaligned pointers, and a workspace
+  or status word that is missing, misaligned or too small. A geometry the kernel
+  has no tile for returns `UNSUPPORTED`. `num_tokens == 0` is a successful
+  no-op that needs no storage.
+- Values in device memory (`query_start`, `past_lengths`, the block table) are
+  validated by the kernel on the device before it appends. An error latches a
+  code into the caller's int32 status word and suppresses every write to the
+  caches and output. The word is sticky, so it must start at zero and be read
+  after the stream completes. The first call of a geometry may synchronize the
+  stream once to read the launch summary, and a metadata error found then is also
+  returned as `ERROR`. `pytorch_hip._attention.paged_attention` does not raise for
+  an `ERROR` whose code is in the status word: `check_status` reports it, as for
+  later calls.
+- The call only submits work. It uses the caller's stream (null selects the
+  default stream) and the current HIP device, and it does not synchronize
+  otherwise. The workspace must stay untouched until the stream has finished.
 
 ## Python package
 
@@ -322,15 +365,20 @@ exit codes follow the torch-hip-plugin runner of the same name.
 
 [pytorch_compile_backend.md](../pytorch_compile_backend.md) covers usage,
 installation, the wheel's packaging contract and the Python tests.
+[pytorch_vllm.md](../pytorch_vllm.md) covers the vLLM plugin, which compiles
+vLLM's piecewise subgraphs through the `torch.compile` backend's
+`compile_region`.
 
 ## Testing
 
 | Suite | Location | Requirements | Proves |
 | --- | --- | --- | --- |
 | Conversion lit tests | `test/lit/Frontend/PyTorch/` | `HIPDNN_EP_BUILD_PYTORCH` (the `hip_pytorch` lit feature); no GPU, so they also run in mock builds | Each lowering's HIP IR with FileCheck, and the diagnostics for refused cases. |
+| Paged attention C ABI test (`PyTorchPagedAttentionAbiTest`) | `test/lit/Frontend/PyTorch/test_paged_attention_abi.cpp` | None beyond building `hipep_pytorch` | Host-side argument validation: structure size, dtype, dimensions, scale, null and misaligned pointers, and the zero-token no-op. Every case is decided before a HIP device or the kernel library is used. |
 | C ABI test (`PyTorchCAbiTest`, `PyTorchCAbiDynamicStrict`) | `test/lit/Frontend/PyTorch/test_c_abi.cpp` | GPU | Descriptors, results against references, ordering on a caller stream and the default stream, a kernel launch on the default stream, aliased and multiple outputs, invalid arguments, that a rejected device does not lock the process, and one dynamic executable run at several sizes with its symbol ranges, output shapes and constraint violations. |
 | Python unit tests (`PyTorchPythonUnit`) | `test/pytorch/python/` | PyTorch and pytest in the build's Python | Backend options and fallback, the ctypes binding, library lookup and the HIP-version check. |
 | torch.export tests (part of `PyTorchPythonUnit`) | `test/pytorch/python/test_export.py` | As above. GPU cases also need ROCm PyTorch, torch-mlir and the native library, and skip otherwise | Signature caching (scalar keys, autocast and state-update refusal, concurrent compiles, the bounded cache) and argument handling with a fake native layer, plus runner loading and comparison. On a GPU: `compile_exported` at two batch sizes of a dynamic program, and `hip-torch-runner --verify` on a `.pt2`. |
+| Paged attention tests (part of `PyTorchPythonUnit`) | `test/pytorch/python/test_attention.py` | Validation cases need only PyTorch; the numeric cases need ROCm PyTorch, a GPU and the native library, and skip otherwise | `pytorch_hip._attention.paged_attention` on a batch of requests with scattered blocks, prefill then single-token decodes, GQA and MHA, against an eager float32 attention. The caches must change in exactly the new tokens' slots, and a bad block id must make `check_status` raise. |
 | Dynamic shape tests | `test/pytorch/python/test_dynamic.py` | ROCm PyTorch, torch-mlir, GPU and the native library | `compile_exported` and `torch.compile(dynamic=True)` compile once and match PyTorch at several batch sizes under strict mode. |
 | GPU dispatch test | `test/pytorch/python/test_conv2d.py` | Installed wheel, ROCm PyTorch, torch-mlir, GPU | `torch.compile(backend="hipep")` runs in hip-ep under strict mode. |
 

@@ -460,8 +460,21 @@ class IndexLowering : public OpConversionPattern<TorchOp> {
   }
 };
 
-// Gather's out-of-range behavior differs from index_select, so only accept
-// literal, nonnegative indices whose bounds can be checked here.
+// A static data table indexed along `dim` by a rank-one index tensor whose
+// length may be dynamic.
+//
+// Before:
+//   %r = torch.aten.index_select %table, %dim, %idx
+//   // %table: [16,8] bf16, %idx: [?] si64, %r: [?,8] bf16
+// After:
+//   %len = tensor.dim %idx, 0
+//   %e = tensor.empty(%len) : tensor<?x8xbf16>
+//   %r = hip.gather ... ins(%table, %idx) outs(%e) {axis = 0}
+//
+// Gather's out-of-range behavior differs from index_select, so a literal index
+// is bounds-checked here. A runtime index tensor has no compile-time bound and
+// keeps the gather kernel's behavior, the same as an embedding lookup. The
+// kernel moves rows as bytes, so any floating-point width works.
 class IndexSelectLowering
     : public OpConversionPattern<Torch::AtenIndexSelectOp> {
   using OpConversionPattern::OpConversionPattern;
@@ -479,21 +492,20 @@ class IndexSelectLowering
                           : DenseIntElementsAttr{};
     int64_t axis;
     if (!isPositiveStatic(dataType) || dataType.getRank() == 0 ||
-        !isPositiveStatic(indexType) || indexType.getRank() != 1 ||
+        !isPositiveOrDynamic(indexType) || indexType.getRank() != 1 ||
         !resultType ||
         (!indexType.getElementType().isSignlessInteger(32) &&
          !indexType.getElementType().isSignlessInteger(64)) ||
         (!dataType.getElementType().isF16() &&
-         !dataType.getElementType().isF32()) ||
+         !dataType.getElementType().isF32() &&
+         !dataType.getElementType().isBF16()) ||
         !matchPattern(op.getDim(), Torch::m_TorchConstantInt(&axis)))
       return rewriter.notifyMatchFailure(
-          op, "requires static data and rank-one indices");
+          op, "requires static FP16, FP32 or BF16 data and rank-one i32 or "
+              "i64 indices");
     axis = Torch::toPositiveDim(axis, dataType.getRank());
     if (!Torch::isValidDim(axis, dataType.getRank()))
       return rewriter.notifyMatchFailure(op, "axis out of range");
-    // Literal indices are checked here. Runtime ones, such as position ids
-    // computed from a token mask, keep the gather kernel's behavior, the same
-    // as an embedding lookup.
     if (values)
       for (const APInt &value : values.getValues<APInt>())
         if (value.isNegative() ||
@@ -509,13 +521,19 @@ class IndexSelectLowering
     if (failed(ctxOrFailure))
       return failure();
     Value context = *ctxOrFailure;
-    Value init = tensor::EmptyOp::create(rewriter, op.getLoc(), shape,
-                                         dataType.getElementType());
-    rewriter.replaceOp(op,
-                       hip::GatherOp::create(rewriter, op.getLoc(), context,
-                                             data, adaptor.getIndex(), init,
-                                             rewriter.getI64IntegerAttr(axis))
-                           ->getResults());
+    // Only the selected dim can be dynamic, and it takes the index length.
+    Location loc = op.getLoc();
+    SmallVector<OpFoldResult> sizes =
+        tensor::getMixedSizes(rewriter, loc, data);
+    sizes[axis] = tensor::getMixedSize(rewriter, loc, adaptor.getIndex(), 0);
+    FailureOr<Value> init =
+        hip::pytorch::createEmpty(rewriter, op, resultType, sizes);
+    if (failed(init))
+      return failure();
+    rewriter.replaceOp(op, hip::GatherOp::create(
+                               rewriter, loc, context, data, adaptor.getIndex(),
+                               *init, rewriter.getI64IntegerAttr(axis))
+                               ->getResults());
     return success();
   }
 };

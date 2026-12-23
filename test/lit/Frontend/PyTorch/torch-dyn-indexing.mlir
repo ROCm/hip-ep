@@ -42,3 +42,39 @@ module {
     return %1 : !torch.vtensor<[?,4,16,16],f32>
   }
 }
+
+// -----
+
+// index_select over a static table with a run-time index length: the result
+// takes its selected extent from the index tensor.
+
+// CHECK-LABEL: func.func @index_select_dim0(
+// CHECK: [[LEN:%.+]] = tensor.dim %arg2, %c0
+// CHECK: [[EMPTY:%.+]] = tensor.empty([[LEN]]) : tensor<?x8xbf16>
+// CHECK: hip.gather({{.*}}) ins({{.*}}, %arg2 : tensor<16x8xbf16>, tensor<?xi64>) outs([[EMPTY]] : tensor<?x8xbf16>) {axis = 0 : i64} : tensor<?x8xbf16>
+// CHECK-NOT: torch.
+module {
+  func.func @index_select_dim0(%table: !torch.vtensor<[16,8],bf16>, %index: !torch.vtensor<[?],si64>) -> !torch.vtensor<[?,8],bf16> {
+    %dim = torch.constant.int 0
+    %r = torch.aten.index_select %table, %dim, %index : !torch.vtensor<[16,8],bf16>, !torch.int, !torch.vtensor<[?],si64> -> !torch.vtensor<[?,8],bf16>
+    return %r : !torch.vtensor<[?,8],bf16>
+  }
+}
+
+// -----
+
+// A non-zero dim keeps the static extents around the dynamic one; i32 indices
+// are accepted.
+
+// CHECK-LABEL: func.func @index_select_dim1(
+// CHECK: [[LEN:%.+]] = tensor.dim %arg2, %c0
+// CHECK: [[EMPTY:%.+]] = tensor.empty([[LEN]]) : tensor<4x?x2xf16>
+// CHECK: hip.gather({{.*}}) ins({{.*}}, %arg2 : tensor<4x6x2xf16>, tensor<?xi32>) outs([[EMPTY]] : tensor<4x?x2xf16>) {axis = 1 : i64} : tensor<4x?x2xf16>
+// CHECK-NOT: torch.
+module {
+  func.func @index_select_dim1(%data: !torch.vtensor<[4,6,2],f16>, %index: !torch.vtensor<[?],si32>) -> !torch.vtensor<[4,?,2],f16> {
+    %dim = torch.constant.int 1
+    %r = torch.aten.index_select %data, %dim, %index : !torch.vtensor<[4,6,2],f16>, !torch.int, !torch.vtensor<[?],si32> -> !torch.vtensor<[4,?,2],f16>
+    return %r : !torch.vtensor<[4,?,2],f16>
+  }
+}

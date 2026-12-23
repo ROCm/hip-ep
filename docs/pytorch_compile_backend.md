@@ -20,7 +20,8 @@ with torch.inference_mode():
 ```
 
 It also compiles a `torch.export` program, in Python with `compile_exported` or
-from the command line with `hip-torch-runner` (see [torch.export](#torchexport)).
+from the command line with `hip-torch-runner` (see [torch.export](#torchexport)),
+and serves LLMs through vLLM (see [pytorch_vllm.md](pytorch_vllm.md)).
 
 ## Behavior
 
@@ -129,6 +130,49 @@ The plugin runner's other sources (Hugging Face models, checkpoints, `.mlir`),
 input files, random inputs, dumps, reports and its compiled-model cache are
 not part of this runner.
 
+## Paged attention
+
+`pytorch_hip._attention.paged_attention` calls hip-ep's FP16 paged-attention kernel
+directly, outside any compiled graph, for example from an inference engine's
+attention backend. It appends the new keys and values to the paged KV caches in
+place and computes causal attention for the new query tokens.
+
+```python
+from pytorch_hip._attention import check_status, paged_attention
+
+status = torch.zeros(1, dtype=torch.int32, device="cuda")
+paged_attention(
+    query, key, value,           # [T, heads, head_size], [T, kv_heads, head_size]
+    key_cache, value_cache,      # [num_blocks, block_size, kv_heads, head_size]
+    query_start,                 # int32 [B + 1], cumulative, query_start[B] == T
+    past_lengths,                # int32 [B], cached length before this call
+    block_table,                 # int32 [B, max_blocks]
+    output,                      # [T, heads * head_size] or [T, heads, head_size]
+    scale=None,                  # default 1 / sqrt(head_size)
+    status=status,
+)
+check_status(status)             # after the stream has finished
+```
+
+- Every tensor is contiguous and on the same ROCm device. Float tensors are
+  FP16; the metadata and `status` are int32. A dtype or a
+  geometry the kernel does not support raises
+  `HipepUnsupportedError`; a wrong shape, layout, device or scale raises
+  `ValueError`.
+- The call runs on `torch.cuda.current_stream()` and returns without waiting.
+  Its workspace comes from `torch.empty` on that stream.
+- The device validates `query_start`, `past_lengths` and the block table before
+  it writes. On an error it writes nothing to the caches or output and latches a
+  nonzero code into `status`. The word is sticky: use a fresh zeroed tensor to
+  start over. `check_status` reads it back (which waits for the stream) and
+  raises `HipepError` naming the code. The first call of a geometry may also
+  raise `HipepError` itself for such an error.
+- The caller owns page allocation: a block that receives new tokens has one
+  writer and is not read by another request's history.
+- The kernel comes from the `custom_kernels_<arch>` library beside
+  `hipep_pytorch`; the wheel bundles it, and `PYTORCH_HIP_LIBRARY` selects the
+  one in a build tree.
+
 ## Build and install
 
 `build.py` builds the PyTorch frontend by default; configure with
@@ -172,8 +216,11 @@ console script.
 | Test | Requirements | Coverage |
 | --- | --- | --- |
 | `PyTorchCAbiTest` (CTest) | GPU | The C ABI without Python. |
+| `PyTorchPagedAttentionAbiTest` (CTest) | None | Host-side argument validation of the paged attention C calls. |
 | `PyTorchPythonUnit` (CTest, run by `build.py`) | PyTorch and pytest in the build's Python; registered only when importable | Option validation, fallback, the ctypes binding against a fake library, library lookup and the HIP-version guard. |
 | `PyTorchPythonUnit`: `test_export.py` | As above; its GPU cases also need ROCm PyTorch, torch-mlir and the native library (installed wheel or `PYTORCH_HIP_LIBRARY`) and skip otherwise | `compile_exported` argument handling and per-signature compilation, `hip-torch-runner` model loading and comparison; on a GPU, a dynamic `.pt2` verified through the runner and run at two batch sizes. |
+| `PyTorchPythonUnit`: `test_attention.py` | As `test_export.py` for the GPU cases | `paged_attention` against an eager float32 reference over prefill and decode, GQA and MHA, with the caches checked slot by slot, and the device status for a bad block id. |
+| `PyTorchPythonUnit`: `test_vllm.py` | As above; the vLLM bindings need an importable vLLM and skip without it | The vLLM plugin; see [pytorch_vllm.md](pytorch_vllm.md#tests). |
 | `test/pytorch/python/test_conv2d.py` | Installed wheel, ROCm PyTorch, torch-mlir, GPU | `torch.compile(backend="hipep")` runs a convolution in hip-ep under strict mode, proven by the native `wrap_conv` diagnostic. |
 
 Run the GPU test from the environment where the wheel is installed:

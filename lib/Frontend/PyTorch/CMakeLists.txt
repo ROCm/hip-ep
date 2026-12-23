@@ -31,6 +31,7 @@ target_compile_definitions(hipep_pytorch PRIVATE HIPEP_PYTORCH_BUILD
   HIPDNN_EP_RT_NO_EXPORT)
 target_include_directories(hipep_pytorch PRIVATE
   "${PROJECT_SOURCE_DIR}/include"
+  "${PROJECT_SOURCE_DIR}/lib/Runtime/Kernels/include"
   "${PROJECT_SOURCE_DIR}/backend-mlir-compiler/custom-op-mlir/src"
   "${CMAKE_BINARY_DIR}/include"
   ${LLVM_INCLUDE_DIRS}
