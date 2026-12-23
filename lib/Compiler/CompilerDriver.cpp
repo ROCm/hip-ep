@@ -786,11 +786,14 @@ bool CompilerDriver::runMLIRPasses(
       // KYXC filters: the constant filter of each conv that reads an NHWC
       // tensor is passed OHWI, so rocMLIR loads it in the NHWC input's K order
       // (y, x, c). On with the layout.
-      // The weights are ORT initializers still live during this compile.
+      // Weights held as memory addresses are read only with an injected
+      // FileSystem (the EP: ORT initializers live during this compile), the
+      // rule of ExternalizeConstants. Without one the module can come from
+      // text, whose addresses mean nothing here.
       mlir::hip::RocMlirChannelsLastPassOptions channelsLastPass;
       channelsLastPass.minSpatial = channelsLast.minSpatial;
       channelsLastPass.kyxc = features.structural;
-      channelsLastPass.memorySources = true;
+      channelsLastPass.memorySources = fileSystem_ != nullptr;
       channelsLastPass.accelTypes.assign(accelTypes.begin(), accelTypes.end());
       channelsLastPass.winogradStore = features.winogradStore;
       channelsLastPass.padCarrier = features.structural;
