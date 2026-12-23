@@ -1619,6 +1619,74 @@ class DiagonalLowering : public OpConversionPattern<Torch::AtenDiagonalOp> {
   }
 };
 
+// matmul of two tensors of rank 4 or more with identical batch dimensions
+// folds those into one and uses bmm: [.., M, K] x [.., K, N] becomes
+// [B, M, K] x [B, K, N]. Attention scores over [batch, heads, ...] are this.
+class BatchedMatmulLowering : public OpConversionPattern<Torch::AtenMatmulOp> {
+  using OpConversionPattern::OpConversionPattern;
+  LogicalResult
+  matchAndRewrite(Torch::AtenMatmulOp op, OneToNOpAdaptor,
+                  ConversionPatternRewriter &rewriter) const override {
+    auto a = staticTorchTensor(op.getSelf());
+    auto b = staticTorchTensor(op.getOther());
+    auto resultType = staticTorchTensor(op.getResult());
+    if (!a || !b || !resultType || a.getSizes().size() < 4 ||
+        a.getSizes().size() != b.getSizes().size() ||
+        a.getDtype() != b.getDtype())
+      return rewriter.notifyMatchFailure(
+          op, "requires static operands of equal rank above three");
+    int64_t rank = a.getSizes().size();
+    int64_t batch = 1;
+    for (int64_t axis : llvm::seq<int64_t>(0, rank - 2)) {
+      if (a.getSizes()[axis] != b.getSizes()[axis])
+        return rewriter.notifyMatchFailure(op,
+                                           "batch dimensions must be equal");
+      batch *= a.getSizes()[axis];
+    }
+    int64_t m = a.getSizes()[rank - 2], k = a.getSizes()[rank - 1];
+    int64_t n = b.getSizes()[rank - 1];
+    if (b.getSizes()[rank - 2] != k)
+      return rewriter.notifyMatchFailure(op, "inner dimensions differ");
+    Location loc = op.getLoc();
+    Value left = Torch::AtenViewOp::create(
+        rewriter, loc, withSizes(a, {batch, m, k}), op.getSelf(),
+        intList(rewriter, loc, {batch, m, k}));
+    Value right = Torch::AtenViewOp::create(
+        rewriter, loc, withSizes(b, {batch, k, n}), op.getOther(),
+        intList(rewriter, loc, {batch, k, n}));
+    Value product = Torch::AtenBmmOp::create(
+        rewriter, loc, withSizes(a, {batch, m, n}), left, right);
+    rewriter.replaceOpWithNewOp<Torch::AtenViewOp>(
+        op, op.getType(), product,
+        intList(rewriter, loc, resultType.getSizes()));
+    return success();
+  }
+};
+
+// masked_fill whose mask broadcasts the input to a larger result: broadcast
+// the input first, then fill.
+class MaskedFillBroadcastLowering
+    : public OpConversionPattern<Torch::AtenMaskedFillScalarOp> {
+  using OpConversionPattern::OpConversionPattern;
+  LogicalResult
+  matchAndRewrite(Torch::AtenMaskedFillScalarOp op, OneToNOpAdaptor,
+                  ConversionPatternRewriter &rewriter) const override {
+    auto type = staticTorchTensor(op.getSelf());
+    auto resultType = staticTorchTensor(op.getResult());
+    if (!type || !resultType ||
+        llvm::equal(type.getSizes(), resultType.getSizes()))
+      return rewriter.notifyMatchFailure(op, "the input is not broadcast");
+    Location loc = op.getLoc();
+    Value expanded = Torch::AtenExpandOp::create(
+        rewriter, loc, withSizes(type, resultType.getSizes()), op.getSelf(),
+        intList(rewriter, loc, resultType.getSizes()),
+        torchBool(rewriter, loc, false));
+    rewriter.replaceOpWithNewOp<Torch::AtenMaskedFillScalarOp>(
+        op, op.getType(), expanded, op.getMask(), op.getValue());
+    return success();
+  }
+};
+
 } // namespace
 
 void mlir::hip::pytorch::populateOperatorDecompositionPatterns(
@@ -1643,7 +1711,8 @@ void mlir::hip::pytorch::populateOperatorDecompositionPatterns(
       CosineSimilarityLowering, TakeAlongDimOperatorLowering, DiagonalLowering>(
       converter, patterns.getContext());
   // Lower benefit: the dedicated lowerings for the same ops go first.
-  patterns.add<LogSoftmaxAxisLowering,
+  patterns.add<LogSoftmaxAxisLowering, BatchedMatmulLowering,
+               MaskedFillBroadcastLowering,
                IndexPutVectorLowering<Torch::AtenIndexPutOp>,
                IndexPutVectorLowering<Torch::AtenIndexPutHackedTwinOp>,
                AdaptivePoolLowering<Torch::AtenAdaptiveAvgPool1dOp, 1, false>,
