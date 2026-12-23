@@ -728,6 +728,89 @@ def DecomposeConvTransposePass
   ];
 }
 
+def SplitConvOverConcatPass
+    : Pass<"hip-split-conv-over-concat", "mlir::func::FuncOp"> {
+  let summary = "Run a conv of a two-input channel concat as one conv per input";
+  let description = [{
+    A convolution is linear in its input channels:
+    `conv(concat(a, b), W, bias) = conv(a, W[:, :Ca]) + conv(b, W[:, Ca:], bias)`.
+    The pass rewrites an ungrouped fp16 `hip.conv` with a constant filter whose
+    input is the channel concat of two static rank-4 tensors (a `hip.concat`
+    on axis 1, or the `tensor.insert_slice` chain into `tensor.empty` the
+    importer writes) and is the concat's only reader into two convs, each
+    with its slice of the filter, and a `hip.add` of their results. The
+    concat is never stored; the fusion takes the add, and the activation
+    after it, into the second conv's kernel as a residual. The first conv
+    (the partial one) is the one that reads the first piece, or the piece
+    behind a `hip.resize` when exactly one piece is such an upsample, which
+    that conv can then read as a view.
+
+    The partial result is rounded to the element type once more than in the
+    single conv, so the result is not bit-identical.
+
+    The split is not priced; its condition is structural. A concat is one
+    buffer, which exists channels-first only, so the conv and every other
+    reader of the pieces read channels-first. The pass takes a two-piece
+    concat of the model when each half can read its producer directly, in
+    the layout that producer stores: every piece's channels fill whole
+    `vector-bytes` loads, the type condition of a channels-last tensor. Two
+    more forms follow from the same split: a half whose piece is an upsample
+    reads the source through a view, so the upsampled tensor is never
+    written, and a 3x3 half can run as a Winograd conv. With `winograd` (the
+    pipeline runs `hip-winograd-conv` after this pass), the partial conv of a
+    3x3, stride-1, pad-1 conv that the Winograd gate admits, as a whole or
+    for a half, gets a zero bias, so that both halves stay in the Winograd
+    shape class.
+
+    With `winograd`, a conv that `hip-winograd-conv` (with the same
+    `layout-params`, `channels-last-gate`, `view-read` and
+    `view-min-spatial`) would run as a Winograd conv is split only when both
+    halves would run as Winograd convs too: a half that the pass refuses (its
+    gate, or a piece it does not read, such as a linear resize) would run as
+    a direct conv in place of the Winograd conv of the whole. The pass asks
+    that pass's own eligibility (winogradConvEligible) about the halves as
+    they are after the split.
+
+    A conv that carries the derived mark (`hip.fusion_derived`: a conv the
+    sibling merge wrote, or a half of an earlier split) is left alone, and
+    both halves of a split get the mark. With `strip-derived` the pass removes
+    every mark of the function when it is done.
+
+    The pass runs after `hip-merge-sibling-matmuls` and before `hip-winograd-conv` in the rocMLIR fusion passes, only on
+    request.
+  }];
+  let options = [
+    Option<"vectorBytes", "vector-bytes", "int64_t", /*default=*/"16",
+           "Each piece's channels must fill whole loads of this many bytes; "
+           "0: any channel count">,
+    Option<"winograd", "winograd", "bool", /*default=*/"false",
+           "hip-winograd-conv runs after this pass: the partial conv of a "
+           "conv its gate admits gets a zero bias">,
+    Option<"layoutParams", "layout-params", "std::string",
+           /*default=*/"\"none\"",
+           "The parameter set of the Winograd gate (hip-winograd-conv's "
+           "layout-params)">,
+    Option<"channelsLastGate", "channels-last-gate", "bool",
+           /*default=*/"false",
+           "The channels-last layout is on (hip-winograd-conv's "
+           "channels-last-gate)">,
+    Option<"viewRead", "view-read", "std::string", /*default=*/"\"\"",
+           "hip-winograd-conv's view-read: which views a Winograd half can "
+           "read in place">,
+    Option<"viewMinSpatial", "view-min-spatial", "int64_t", /*default=*/"0",
+           "hip-winograd-conv's view-min-spatial">,
+    Option<"split", "split", "bool", /*default=*/"true",
+           "Split; false: the pass only removes the derived marks "
+           "(strip-derived)">,
+    Option<"stripDerived", "strip-derived", "bool", /*default=*/"false",
+           "Remove the derived marks of the function at the end">,
+    Option<"verbose", "verbose", "bool", /*default=*/"false",
+           "Print each split, and the number of convs split per function">
+  ];
+  let dependentDialects = ["mlir::hip::HipDialect",
+                           "mlir::tensor::TensorDialect"];
+}
+
 def WinogradConvPass : Pass<"hip-winograd-conv", "mlir::func::FuncOp"> {
   let summary = "Run eligible fp16 3x3 convs as fused Winograd F(2x2, 3x3) kernels";
   let description = [{
@@ -1869,6 +1952,11 @@ def MergeSiblingMatmulsPass
     fusion then reads the slice in place. Any other reader, a graph output
     included, would copy it.
 
+    A conv with the derived mark (`hip.fusion_derived`) of
+    `hip-split-conv-over-concat` is no sibling. With `mark-derived` a merged
+    conv gets the mark, so that `hip-split-conv-over-concat`, which runs
+    after this pass and removes the marks, does not split it.
+
     Ops with a transposed A, dynamic K or N, non-constant weights, or siblings
     in another block are left unchanged.
   }];
@@ -1877,7 +1965,9 @@ def MergeSiblingMatmulsPass
            "Smallest number of sibling matmuls to merge">,
     Option<"requireKernelReaders", "require-kernel-readers", "bool", "true",
            "Merge only siblings whose one reader is an anchor, through "
-           "fusable views and pointwise ops">
+           "fusable views and pointwise ops">,
+    Option<"markDerived", "mark-derived", "bool", /*default=*/"false",
+           "Put the derived mark on a merged conv">
   ];
   let dependentDialects = ["mlir::tensor::TensorDialect"];
 }

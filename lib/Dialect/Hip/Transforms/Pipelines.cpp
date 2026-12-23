@@ -742,7 +742,26 @@ void mlir::hip::addRocMlirFusionPasses(
   // Before the quantize preparation, which splits hip.matmul_nbits into the
   // chain the anchor fusion outlines: the merged op is split the same way.
   // Before Winograd too, so a merged sibling conv group stays one rocMLIR conv.
-  pm.addNestedPass<func::FuncOp>(createMergeSiblingMatmulsPass());
+  MergeSiblingMatmulsPassOptions siblingOptions;
+  // The split pass below then leaves a merged conv alone and removes the
+  // mark.
+  siblingOptions.markDerived = extra.concatSplit;
+  pm.addNestedPass<func::FuncOp>(createMergeSiblingMatmulsPass(siblingOptions));
+  // After the sibling merge, so the two convs of a split are not merged with
+  // other readers of their inputs into a sliced group; before Winograd, whose
+  // gate then sees each half. It leaves the convs of the sibling merge alone
+  // (the derived mark) and removes the marks.
+  if (extra.concatSplit) {
+    SplitConvOverConcatPassOptions splitOptions;
+    splitOptions.stripDerived = true;
+    splitOptions.winograd = winograd;
+    splitOptions.layoutParams = extra.layoutParams;
+    splitOptions.channelsLastGate = extra.winogradChannelsLastGate;
+    splitOptions.viewRead = extra.winogradViewRead;
+    splitOptions.viewMinSpatial = extra.winogradViewMinSpatial;
+    splitOptions.verbose = extra.verbose;
+    pm.addNestedPass<func::FuncOp>(createSplitConvOverConcatPass(splitOptions));
+  }
   if (winograd) {
     WinogradConvPassOptions winogradOptions;
     winogradOptions.viewRead = extra.winogradViewRead;

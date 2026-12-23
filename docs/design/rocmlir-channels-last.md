@@ -35,12 +35,14 @@ the row-major store. A key without either row is searched.
 
 With the switch on, every part below is on. No part has a variable of its
 own; a test reaches a single part through the pass options
-(`hip-rocmlir-channels-last`, `hip-winograd-conv`).
+(`hip-rocmlir-channels-last`, `hip-winograd-conv`,
+`hip-split-conv-over-concat`).
 
 | Part | Needs | What it does |
 |---|---|---|
 | KYXC filters | - | a reader of a channels-last tensor takes its constant filter OHWI |
 | carriers | - | pad, resize, tiling pool and the absorbed nearest view keep a chain going |
+| concat split | - | a conv of a two-input concat runs as one conv per input, each reading its producer directly |
 | Winograd gate | Winograd | Winograd or rocMLIR conv is decided by the parameter set's gate lists for this layout |
 | Winograd store | Winograd, form `store` | a Winograd conv that only convolutions read stores channels-last |
 | Winograd load | Winograd, form `load` | a Winograd conv loads a channels-last input when the parameter set's load list admits its shape |
@@ -154,6 +156,38 @@ the same bytes as before and adds no copy.
   in place when that source will be stored channels-last, where the channels
   of one position are contiguous.
 
+### The concat split
+
+A concat ends every chain: its inputs are stored into slots of one buffer,
+which only exists channels-first. `hip-split-conv-over-concat` (before the
+Winograd pass) removes the concat in front of a conv:
+`conv(concat(a, b)) = conv(a) + conv(b)`, each conv with its slice of the
+filter; the fusion takes the add and the activation into the second conv as a
+residual. Then `a` and `b` (a U-Net skip and the upsampled decoder tensor) are
+ordinary chain members: the skip can be stored channels-last, the pool that
+also reads it becomes a carrier, and the upsampled half is read through a
+view instead of being copied into the concat. The partial sum is rounded to
+the element type once more than in the single conv.
+The split is structural; nothing is priced. It takes a two-input concat of
+the model (not one that a rewrite wrote: the sibling merge marks its convs with
+`hip.fusion_derived`) that the conv alone reads, when each
+half can read its producer directly, in the layout that producer stores: the
+channels of each piece fill whole vector loads, the type condition of a
+channels-last tensor. The concat itself is one buffer that exists
+channels-first only, so without the split the conv and every other reader of
+the pieces read channels-first. The channel count is the whole test: the
+producer of a piece is not examined, so a piece that can never be stored
+channels-last (a graph input, a slice of another tensor) is split as well,
+for one more kernel and no layout gain. The partial result is stored as
+fp16, so a partial sum beyond the fp16 range overflows where the single conv,
+which rounds the whole sum once, does not. Two more forms follow from the
+same split:
+
+- a half whose piece is a nearest-neighbour upsample reads the small source
+  through a view, and the upsampled tensor is never written;
+- a 3x3 half can run as a Winograd conv; the Winograd gate (the kernel
+  choice of the arch) decides that after the split.
+
 ## Where a chain ends
 
 With `HIPDNN_EP_ROCMLIR_VERBOSE=1` the pass prints, for the tensors a
@@ -172,6 +206,7 @@ reader that does not take the tensor.
 ## Tests
 
 - LIT (`test/lit/Dialect/hip-rocmlir-channels-last*.mlir`,
+  `test/lit/Transforms/test_split_conv_over_concat.mlir`,
   `test/lit/Transforms/test_winograd_view_read.mlir`,
   `test/lit/Conversion/hip-to-llvm/test_pool_channels_last.mlir`): each rule
   and each carrier, with the part's pass option; `test_winograd_conv_gate.mlir`:
@@ -179,6 +214,6 @@ reader that does not take the tensor.
 - Unit (`test/unit/test_rocmlir_channels_last*.cpp`): the setting parser, the
   rewrite and its KYXC filters.
 - Numeric (`test/numeric/tests/test_channels_last_cube.py`,
-  `test_conv_winograd.py`): the layout on against the layout off
+  `test_concat_split_rocmlir.py`, `test_conv_winograd.py`): the layout on against the layout off
   (`HIPDNN_EP_ROCMLIR_CHANNELS_LAST=0`) and against the CPU EP, on graphs
   whose shapes make the rules choose each form.

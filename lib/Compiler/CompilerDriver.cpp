@@ -260,7 +260,7 @@ struct LayoutFeatures {
   bool viewUp2 = false;
   // The structural parts, on with the layout on every arch: KYXC filters,
   // the ops that carry a channels-last tensor (pad, resize, tiling pool, the
-  // absorbed nearest-upsample view of a reader).
+  // absorbed nearest-upsample view of a reader) and the concat split.
   bool structural = false;
 
   // hip-winograd-conv's view-read option.
@@ -790,8 +790,10 @@ bool CompilerDriver::runMLIRPasses(
       mlir::hip::RocMlirFusionExtraOptions extraOpts;
       extraOpts.winogradViewRead = features.viewReadKinds();
       extraOpts.winogradViewMinSpatial = channelsLast.minSpatial;
+      extraOpts.concatSplit = features.structural;
       extraOpts.layoutParams = features.layoutParams;
       extraOpts.winogradChannelsLastGate = features.winogradLayout;
+      extraOpts.verbose = hip_env_is_on("HIPDNN_EP_ROCMLIR_VERBOSE");
       // KYXC filters: the constant filter of each conv that reads an NHWC
       // tensor is passed OHWI, so rocMLIR loads it in the NHWC input's K order
       // (y, x, c). On with the layout.
@@ -812,7 +814,7 @@ bool CompilerDriver::runMLIRPasses(
       channelsLastPass.resizeCarrier = features.structural;
       channelsLastPass.poolCarrier = features.structural;
       channelsLastPass.commuteViews = features.structural;
-      channelsLastPass.verbose = hip_env_is_on("HIPDNN_EP_ROCMLIR_VERBOSE");
+      channelsLastPass.verbose = extraOpts.verbose;
       mlir::hip::addRocMlirFusionPasses(fusePm, fuseOpts, fusionReportPath,
                                         winograd, attentionOpts,
                                         channelsLastPass, extraOpts);

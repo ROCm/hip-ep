@@ -68,6 +68,7 @@
 // repeated reshapes of one tensor). A group needs at least min-siblings
 // members.
 
+#include "ConvFusion.h"
 #include "KernelOutline.h"
 #include "RocMlirFusionPredicates.h"
 
@@ -131,6 +132,8 @@ struct Group {
   Value activation;
   bool hasBias;
   SmallVector<Sibling> members;
+  // The merged op gets the derived mark of the conv rewrites (ConvFusion.h).
+  bool markDerived = false;
 };
 
 bool isByteSizedFloat(Type type) {
@@ -222,7 +225,8 @@ std::optional<Sibling> asSibling(Operation *op) {
     attrs.erase("N");
     s.sharedAttrs = attrs.getDictionary(op->getContext());
   } else if (auto conv = dyn_cast<ConvOp>(op)) {
-    if (conv.getGroup() != 1)
+    // A conv that the concat split wrote has its form.
+    if (conv.getGroup() != 1 || convfusion::isDerived(op))
       return std::nullopt;
     s.kind = Kind::Conv;
     s.ctx = conv.getCtx();
@@ -970,6 +974,8 @@ bool mergeGroup(const Group &group, IRRewriter &rewriter,
   Operation *merged =
       rewriter.create(loc, first.op->getName().getIdentifier(), operands,
                       TypeRange{mergedResultType}, attrs.getAttrs());
+  if (group.markDerived)
+    convfusion::markDerived(merged);
 
   // The folded scales are in the weights now. Without them the members may
   // share more ops (a member's scale before a Relu that every member applies),
@@ -1216,7 +1222,8 @@ struct MergeSiblingMatmulsPass
                              sibling->ctx,
                              sibling->activation,
                              static_cast<bool>(sibling->bias),
-                             {*sibling}});
+                             {*sibling},
+                             markDerived && sibling->kind == Kind::Conv});
     };
     func::FuncOp funcOp = getOperation();
     if (requireKernelReaders) {

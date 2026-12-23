@@ -171,6 +171,22 @@ inline bool isSplitKEpilogueOp(Operation &op,
   return false;
 }
 
+// Whether hip-winograd-conv's gate admits an fp16 3x3 stride-1 pad-1 conv of
+// this [N, inC, height, width] input and outC filters (WinogradConv.cpp), by
+// the parameter set \p layoutParams names (ConvLayoutParams.h), with the
+// channels-last layout on when \p layoutOn. The other eligibility checks of
+// that pass are not part of the answer.
+bool winogradGateAdmits(StringRef layoutParams, int64_t inC, int64_t outC,
+                        int64_t height, int64_t width, bool layoutOn);
+
+// Whether hip-winograd-conv, with these options, rewrites \p conv: the whole
+// eligibility of that pass (layout checks, view reads, gate), not the gate
+// alone. \p leaving: ops the caller is about to erase, which are then not
+// counted as readers of the conv input.
+bool winogradConvEligible(ConvOp conv, StringRef viewRead,
+                          int64_t viewMinSpatial, StringRef layoutParams,
+                          bool layoutOn, ArrayRef<Operation *> leaving = {});
+
 // A static integer nearest upsample is a repeated read of the input: with
 // asymmetric coordinates and floor rounding, output o copies input o / scale.
 // round_prefer_floor matches that repeat only for scales 1 and 2, because a
