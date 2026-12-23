@@ -38,9 +38,7 @@ node --test tools/pr-review/tests/transform-review.test.js
    [CODEOWNERS](../../.github/CODEOWNERS). Keep at least two maintainers so
    another can approve a maintainer's PR. The check reads these exact entries
    from the default branch, not the PR. Missing, empty, inconsistent or
-   unsupported entries block transform changes only. More specific patterns
-   such as `*RocMlir*` affect GitHub's native code-owner review separately;
-   they do not add generic maintainers.
+   unsupported entries block transform changes only.
 2. After the workflows land on `main`, verify the status on a transform PR,
    a frontend-only PR and a merge group. Refresh existing PRs by editing
    their descriptions. Updating an issue or merging a CODEOWNERS change
