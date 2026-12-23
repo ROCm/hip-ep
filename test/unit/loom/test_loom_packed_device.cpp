@@ -50,13 +50,18 @@
 //   test-loom-packed-device protocol
 //     Without a GPU: prints {"protocol": <version>}, the version of the time
 //     modes' measurement protocol. The tuning sweep refuses a runner that
-//     reports another version than its own (Tuning/sweep/config.py).
+//     reports another version than its own (Schedules/sweep/config.py).
+//   test-loom-packed-device pci
+//     Prints the PCI bus id of the device the run and time modes use (HIP
+//     device 0), so a comparison can time the same GPU through another API;
+//     exits 77 when there is no HIP device. The time modes also report it
+//     with each M.
 //   test-loom-packed-device predict <image.bin> <grid.so> <m>...
 //     Without a GPU, as grid: one JSON line per M with the selected entry,
 //     its dispatch index, grid (workgroups), workgroup size and a hash of
 //     its code object (FNV-1a 64), or an error (more or fewer than one
 //     dispatch, or a grid over the launch limits; exits 1). The tuning sweep
-//     (lib/Loom/Ops/MatmulPacked/Tuning/sweep) predicts every timed launch
+//     (lib/Loom/Ops/MatmulPacked/Schedules/sweep) predicts every timed launch
 //     with it.
 //   test-loom-packed-device time-sampled <image.bin> <grid.so> <storage> <n>
 //                           <k> <directory> <tag> <warmups> <samples>
@@ -74,7 +79,15 @@
 
 #include <hip/hip_runtime.h>
 
+#ifdef _WIN32
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#define WIN32_LEAN_AND_MEAN
+#include <windows.h>
+#else
 #include <dlfcn.h>
+#endif
 
 #include <algorithm>
 #include <cerrno>
@@ -237,10 +250,23 @@ bool loadCompiled(const char *imagePath, const char *gridPath,
   compiled.image.resize((raw.size() + 7) / 8);
   std::memcpy(compiled.image.data(), raw.data(), raw.size());
   compiled.bytes = static_cast<int64_t>(raw.size());
+  // The grid library stays loaded until the process exits.
+#ifdef _WIN32
+  // The host's manifest makes argv UTF-8 (utf8-code-page.manifest).
+  std::wstring widePath(
+      MultiByteToWideChar(CP_UTF8, 0, gridPath, -1, nullptr, 0), L'\0');
+  MultiByteToWideChar(CP_UTF8, 0, gridPath, -1, widePath.data(),
+                      static_cast<int>(widePath.size()));
+  HMODULE library = LoadLibraryW(widePath.c_str());
+  compiled.grid = library ? reinterpret_cast<GridFunction *>(
+                                GetProcAddress(library, "packed_grid"))
+                          : nullptr;
+#else
   void *library = dlopen(gridPath, RTLD_NOW | RTLD_LOCAL);
   compiled.grid =
       library ? reinterpret_cast<GridFunction *>(dlsym(library, "packed_grid"))
               : nullptr;
+#endif
   return !raw.empty() && compiled.grid;
 }
 
@@ -350,7 +376,7 @@ struct WarmUp {
 
 /// The version of the time modes' measurement protocol. `protocol` prints it
 /// and every timed M reports it, so the tuning sweep can refuse a runner built
-/// from other sources (Tuning/sweep/config.py, MEASUREMENT_PROTOCOL).
+/// from other sources (Schedules/sweep/config.py, MEASUREMENT_PROTOCOL).
 /// Version 2: the warm-up runs until its measured time reaches the floor of
 /// <count>:<seconds>, and each M reports the launches and seconds it ran.
 constexpr int measurementProtocol = 2;
@@ -394,7 +420,7 @@ struct WarmUpRun {
 /// measured so far. While the clocks ramp, that estimate runs long and a
 /// batch falls short of the floor, so the loop measures again rather than
 /// trusting it. maximumLaunches caps the warm-up (the sweep's
-/// WARMUP_LAUNCH_CAP, Tuning/sweep/config.py).
+/// WARMUP_LAUNCH_CAP, Schedules/sweep/config.py).
 template <typename Launch>
 WarmUpRun warmUpLaunches(const WarmUp &warmUp, Launch &&launch, int32_t &status,
                          hipEvent_t start, hipEvent_t stop) {
@@ -424,6 +450,15 @@ WarmUpRun warmUpLaunches(const WarmUp &warmUp, Launch &&launch, int32_t &status,
     batch = static_cast<int>(
         std::min<double>(needed, maximumLaunches - done.launches));
   }
+}
+
+/// The PCI bus id of HIP device 0 (domain:bus:device.function), or an empty
+/// string when the runtime does not report one.
+std::string pciBusId() {
+  char id[32] = {};
+  if (hipDeviceGetPCIBusId(id, sizeof(id), 0) != hipSuccess)
+    return "";
+  return id;
 }
 
 template <typename T> std::vector<T> readValues(const std::string &path) {
@@ -560,6 +595,7 @@ int timeFiles(char **argv, int argc) {
   }
 
   HIP_OK(hipSetDevice(0));
+  const std::string pciBus = pciBusId();
   HIP_OK(hipStreamCreate(&packed_test::stream));
   auto *state = static_cast<RuntimeState *>(calloc(1, sizeof(RuntimeState)));
   // Copies of the weights, so consecutive launches read different memory.
@@ -646,13 +682,14 @@ int timeFiles(char **argv, int argc) {
                 "\"weight_copies\": %lld, "
                 "\"first_copy\": %lld, \"weight_bytes\": %lld, "
                 "\"activation_bytes\": %lld, \"output_bytes\": %lld, "
+                "\"pci_bus_id\": \"%s\", "
                 "\"timing\": \"hip-events-including-host-launch\"}\n",
                 measurementProtocol, warmups, warmUpRun.seconds, warmUp.seconds,
                 samples, static_cast<long long>(copies),
                 static_cast<long long>(firstCopy),
                 static_cast<long long>(weights.size()),
                 static_cast<long long>(a.size()),
-                static_cast<long long>(m * n * element));
+                static_cast<long long>(m * n * element), pciBus.c_str());
   }
   for (void *copy : deviceWeights)
     HIP_OK(hipFree(copy));
@@ -701,6 +738,7 @@ int timeSampled(char **argv, int argc) {
     return 2;
   }
   HIP_OK(hipSetDevice(0));
+  const std::string pciBus = pciBusId();
   HIP_OK(hipStreamCreate(&packed_test::stream));
   auto *state = static_cast<RuntimeState *>(calloc(1, sizeof(RuntimeState)));
   const int64_t copies = std::max<int64_t>(
@@ -810,9 +848,11 @@ int timeSampled(char **argv, int argc) {
       std::printf("%s%.3f", i ? ", " : "", times[i]);
     std::printf("], \"protocol\": %d, \"warmups\": %d, \"warmup_seconds\": "
                 "%.4f, \"warmup_floor_seconds\": %.4f, \"samples\": %d, "
-                "\"weight_copies\": %lld, \"kept\": %zu, \"nonfinite\": 0}\n",
+                "\"weight_copies\": %lld, \"kept\": %zu, \"nonfinite\": 0, "
+                "\"pci_bus_id\": \"%s\"}\n",
                 measurementProtocol, warmups, warmUpRun.seconds, warmUp.seconds,
-                samples, static_cast<long long>(copies), kept.size());
+                samples, static_cast<long long>(copies), kept.size(),
+                pciBus.c_str());
     std::fflush(stdout);
   }
   for (void *copy : deviceWeights)
@@ -979,6 +1019,17 @@ int main(int argc, char **argv) {
     hipDeviceProp_t props{};
     HIP_OK(hipGetDeviceProperties(&props, 0));
     auto profile = hip::runtime::queryPackedDeviceProfile(0);
+#ifdef _WIN32
+    // An older HIP runtime (the display driver's) loaded instead of TheRock's
+    // is a skip; any other failed query fails the test.
+    if (profile.error == hip::runtime::kNoComputeUnitQuery) {
+      int version = 0;
+      (void)hipRuntimeGetVersion(&version);
+      std::fprintf(stderr, "skipped: HIP runtime %d: %s\n", version,
+                   profile.error);
+      return 77;
+    }
+#endif
     if (profile.error) {
       profile.reportError(0);
       return 2;
@@ -986,6 +1037,22 @@ int main(int argc, char **argv) {
     std::printf("%.*s %u\n",
                 static_cast<int>(std::strcspn(props.gcnArchName, ":")),
                 props.gcnArchName, profile.computeUnits);
+    return 0;
+  }
+  if (argc == 2 && std::string(argv[1]) == "pci") {
+    int devices = 0;
+    const hipError_t counted = hipGetDeviceCount(&devices);
+    if (counted == hipErrorNoDevice ||
+        (counted == hipSuccess && devices == 0)) {
+      std::fprintf(stderr, "skipped: no HIP device\n");
+      return 77;
+    }
+    const std::string id = counted == hipSuccess ? pciBusId() : "";
+    if (id.empty()) {
+      std::fprintf(stderr, "no PCI bus id for HIP device 0\n");
+      return 2;
+    }
+    std::printf("%s\n", id.c_str());
     return 0;
   }
   if (argc >= 9 && std::string(argv[1]) == "run")

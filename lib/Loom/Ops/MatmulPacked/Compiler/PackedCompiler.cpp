@@ -7,6 +7,7 @@
 #include "PackedToolchain.h"
 #include "PreparedProjection.h"
 #include "ScheduleForwarding.h"
+#include "Utf8Path.h"
 #include "llvm/ADT/STLExtras.h"
 #include "llvm/ADT/ScopeExit.h"
 #include "llvm/ADT/SmallString.h"
@@ -18,7 +19,13 @@
 #include "llvm/Support/SHA256.h"
 #include "llvm/Support/raw_ostream.h"
 
+#ifdef _WIN32
+#define NOMINMAX
+#define WIN32_LEAN_AND_MEAN
+#include <windows.h>
+#else
 #include <dlfcn.h>
+#endif
 
 #include <map>
 #include <memory>
@@ -29,14 +36,40 @@ using namespace llvm;
 namespace fs = std::filesystem;
 namespace mlir::hip::loom {
 namespace {
-// The compiler may live in the optimizer or in HIP-EP's shared library.
-// HIP_EP_ENABLE_LOOM builds are Linux-only (top-level CMakeLists.txt).
-fs::path compilerPackage() {
+/// The file of the module that holds the compiler: the optimizer or HIP-EP's
+/// shared library.
+fs::path compilerModule() {
+#ifdef _WIN32
+  HMODULE module = nullptr;
+  if (!GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS |
+                              GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+                          reinterpret_cast<LPCWSTR>(&compilerModule), &module))
+    return {};
+  std::wstring name(MAX_PATH, L'\0');
+  for (;;) {
+    DWORD length = GetModuleFileNameW(module, name.data(),
+                                      static_cast<DWORD>(name.size()));
+    if (length == 0)
+      return {};
+    if (length < name.size()) {
+      name.resize(length);
+      return fs::path(name);
+    }
+    name.resize(name.size() * 2);
+  }
+#else
   Dl_info info{};
-  if (!dladdr(reinterpret_cast<const void *>(&compilerPackage), &info) ||
+  if (!dladdr(reinterpret_cast<const void *>(&compilerModule), &info) ||
       !info.dli_fname)
     return {};
-  fs::path binary(info.dli_fname);
+  return fs::path(info.dli_fname);
+#endif
+}
+
+fs::path compilerPackage() {
+  fs::path binary = compilerModule();
+  if (binary.empty())
+    return {};
   std::error_code ec;
   auto dir = fs::weakly_canonical(binary, ec).parent_path();
   for (unsigned i = 0; !ec && i < 4 && dir.has_parent_path();
@@ -49,9 +82,9 @@ fs::path compilerPackage() {
   return {};
 }
 Expected<std::unique_ptr<MemoryBuffer>> readFile(const fs::path &path) {
-  auto buffer = MemoryBuffer::getFile(path.string(), false, false);
+  auto buffer = MemoryBuffer::getFile(utf8(path), false, false);
   if (!buffer)
-    return createFileError(path.string(), buffer.getError());
+    return createFileError(utf8(path), buffer.getError());
   return std::move(*buffer);
 }
 
@@ -65,14 +98,36 @@ constexpr unsigned kToolTimeoutSeconds = 600;
 
 Error runTool(const fs::path &package, const fs::path &scratch, StringRef name,
               std::vector<std::string> args) {
+#ifdef _WIN32
+  fs::path executable = package / "bin" / (name.str() + ".exe");
+#else
   fs::path executable = package / "bin" / name.str();
-  args.insert(args.begin(), executable.string());
+#endif
+  args.insert(args.begin(), utf8(executable));
   SmallVector<StringRef> argv(args.begin(), args.end());
   auto log = scratch / "tool.stderr";
-  std::string logName = log.string(), error;
+  std::string logName = utf8(log), error;
   std::optional<StringRef> redirects[] = {StringRef(), StringRef(), logName};
+#ifdef _WIN32
+  // A Windows child inherits every inheritable handle open when it is
+  // created, including another compile's redirected log, which then stays
+  // open after that compile's tool exits and blocks its next tool from
+  // reopening the log. Create one tool at a time, so no other thread holds an
+  // open redirect while a child is created; the tools still run in parallel.
+  static std::mutex creation;
+  sys::ProcessInfo process;
+  {
+    std::lock_guard<std::mutex> lock(creation);
+    process = sys::ExecuteNoWait(argv.front(), argv, std::nullopt, redirects, 0,
+                                 &error);
+  }
+  int status = -1;
+  if (process.Pid != sys::ProcessInfo::InvalidPid)
+    status = sys::Wait(process, kToolTimeoutSeconds, &error).ReturnCode;
+#else
   int status = sys::ExecuteAndWait(argv.front(), argv, std::nullopt, redirects,
                                    kToolTimeoutSeconds, 0, &error);
+#endif
   if (status == 0)
     return Error::success();
   auto diagnostics = MemoryBuffer::getFile(logName);
@@ -101,7 +156,7 @@ Error addRecipeFlags(const fs::path &recipes, StringRef filename,
       args.push_back(line.str());
     } else if ((option == "--library" || option == "--config-file") &&
                !value.empty()) {
-      args.push_back(option.str() + "=" + (recipes / value.str()).string());
+      args.push_back(option.str() + "=" + utf8(recipes / value.str()));
     } else {
       return createStringError("unsupported flag in %s: %s",
                                filename.str().c_str(), line.str().c_str());
@@ -142,7 +197,7 @@ scheduleTable(const fs::path &path) {
   static std::mutex mutex;
   static std::map<std::string, std::shared_ptr<const json::Value>> tables;
   std::lock_guard<std::mutex> lock(mutex);
-  auto it = tables.find(path.string());
+  auto it = tables.find(utf8(path));
   if (it != tables.end())
     return it->second;
   auto raw = readFile(path);
@@ -152,8 +207,14 @@ scheduleTable(const fs::path &path) {
   if (!table)
     return table.takeError();
   auto parsed = std::make_shared<const json::Value>(std::move(*table));
-  tables.emplace(path.string(), parsed);
+  tables.emplace(utf8(path), parsed);
   return parsed;
+}
+
+/// The packaged schedules of every processor: its table, its preference
+/// library per output storage and its rules (Schedules/schedules.cmake).
+fs::path packedScheduleDirectory(const fs::path &recipes) {
+  return recipes / "matmul" / "schedules" / "targets";
 }
 
 /// For a shape the processor's table does not list, writes a library that
@@ -162,8 +223,8 @@ scheduleTable(const fs::path &path) {
 Expected<fs::path> writeScheduleForwarding(const fs::path &recipes,
                                            const fs::path &scratch,
                                            const ProjectionSpec &spec) {
-  auto table =
-      scheduleTable(recipes / "targets" / (spec.processor + ".lut.json"));
+  auto table = scheduleTable(packedScheduleDirectory(recipes) /
+                             (spec.processor + ".lut.json"));
   if (!table)
     return table.takeError();
   // Every entry must run this encoding, whichever one the shape selects.
@@ -180,16 +241,16 @@ Expected<fs::path> writeScheduleForwarding(const fs::path &recipes,
     return fs::path();
   auto path = scratch / "schedule_forwarding.loom";
   std::error_code ec;
-  raw_fd_ostream out(path.string(), ec);
+  raw_fd_ostream out(utf8(path), ec);
   if (ec)
-    return createFileError(path.string(), ec);
+    return createFileError(utf8(path), ec);
   out << scheduleForwarding(spec.storage, spec.n, spec.k, **group,
                             packedScheduleFamilies(spec.storage, **group));
   out.close();
   if (out.has_error()) {
     auto err = out.error();
     out.clear_error();
-    return createFileError(path.string(), err);
+    return createFileError(utf8(path), err);
   }
   return path;
 }
@@ -230,12 +291,17 @@ Expected<fs::path> verifiedCompilerPackage() {
   return root;
 }
 
-Expected<CompiledProjection>
-compilePackedProjection(const fs::path &package, const ProjectionSpec &spec) {
-  if (spec.k <= 0 || spec.n <= 0 || !llvm::isUInt<31>(spec.k) ||
-      !llvm::isUInt<31>(spec.n))
+Error checkPackedDimensions(int64_t n, int64_t k) {
+  if (k <= 0 || n <= 0 || !llvm::isUInt<31>(k) || !llvm::isUInt<31>(n))
     return createStringError(
         "Loom packed K and N must fit a positive 32-bit index");
+  return Error::success();
+}
+
+Expected<CompiledProjection>
+compilePackedProjection(const fs::path &package, const ProjectionSpec &spec) {
+  if (auto err = checkPackedDimensions(spec.n, spec.k))
+    return std::move(err);
   if (spec.blockElements <= 0 || spec.blockBytes <= 0 ||
       spec.k % spec.blockElements != 0 ||
       spec.packedBytes !=
@@ -257,16 +323,16 @@ compilePackedProjection(const fs::path &package, const ProjectionSpec &spec) {
   if (auto ec = sys::fs::createUniqueDirectory("hip-packed-projection", name))
     return createFileError("creating compiler scratch", ec);
   auto cleanup = scope_exit([&] { sys::fs::remove_directories(name); });
-  fs::path scratch(name.str().str()), recipes = package / "recipes";
+  fs::path scratch = pathFromUtf8(name), recipes = package / "recipes";
   auto codebooks = readFile(recipes / "data/codebooks.bin");
   if (!codebooks)
     return codebooks.takeError();
   auto config = scratch / "config.json";
   {
     std::error_code ec;
-    raw_fd_ostream out(config.string(), ec);
+    raw_fd_ostream out(utf8(config), ec);
     if (ec)
-      return createFileError(config.string(), ec);
+      return createFileError(utf8(config), ec);
     out << json::Value(json::Object{
         // Schedules read the physical CU count that the image records and the
         // runtime verifies before its first launch.
@@ -281,12 +347,12 @@ compilePackedProjection(const fs::path &package, const ProjectionSpec &spec) {
     if (out.has_error()) {
       auto err = out.error();
       out.clear_error();
-      return createFileError(config.string(), err);
+      return createFileError(utf8(config), err);
     }
   }
   auto root = "packed_" + spec.storage;
   auto linked = scratch / "linked.loom", bundle = scratch / "bundle";
-  std::vector<std::string> args{(recipes / "projection.loom").string(),
+  std::vector<std::string> args{utf8(recipes / "projection.loom"),
                                 "--mode=link", "--root=" + root};
   for (const auto &file :
        {std::string("libraries.flags"), spec.storage + ".flags", *family})
@@ -297,33 +363,34 @@ compilePackedProjection(const fs::path &package, const ProjectionSpec &spec) {
   if (!hasDecoder(spec.format))
     return createStringError("no Loom decoder for GGUF type %lld",
                              static_cast<long long>(spec.format));
+  const auto schedules = packedScheduleDirectory(recipes);
   const auto preferences =
-      recipes / "targets" / (spec.processor + "_" + spec.storage + ".loom");
-  args.push_back("--library=" + preferences.string());
-  const auto rules = recipes / "targets" / (spec.processor + "_rules.loom");
-  args.push_back("--library=" + rules.string());
+      schedules / (spec.processor + "_" + spec.storage + ".loom");
+  args.push_back("--library=" + utf8(preferences));
+  const auto rules = schedules / (spec.processor + "_rules.loom");
+  args.push_back("--library=" + utf8(rules));
   auto forwarding = writeScheduleForwarding(recipes, scratch, spec);
   if (!forwarding)
     return forwarding.takeError();
   if (!forwarding->empty())
-    args.push_back("--library=" + forwarding->string());
-  args.push_back("--config-file=" + config.string());
-  args.push_back("--output=" + linked.string());
+    args.push_back("--library=" + utf8(*forwarding));
+  args.push_back("--config-file=" + utf8(config));
+  args.push_back("--output=" + utf8(linked));
   if (auto err = runTool(package, scratch, "loom-link", std::move(args)))
     return err;
-  if (auto err = runTool(package, scratch, "hip-loom-prepare",
-                         {linked.string(), root, bundle.string(),
-                          "--target=" + spec.processor}))
+  if (auto err = runTool(
+          package, scratch, "hip-loom-prepare",
+          {utf8(linked), root, utf8(bundle), "--target=" + spec.processor}))
     return err;
   return readPreparedProjection(
       bundle, spec, (*codebooks)->getBuffer(),
       [&](const fs::path &source, const fs::path &hsaco,
           const fs::path &manifest) {
         return runTool(package, scratch, "loom-compile",
-                       {source.string(), "--target=amdgpu:" + spec.processor,
-                        "--format=amdgpu-hsaco", "--output=" + hsaco.string(),
+                       {utf8(source), "--target=amdgpu:" + spec.processor,
+                        "--format=amdgpu-hsaco", "--output=" + utf8(hsaco),
                         "--artifact-manifest=details",
-                        "--emit-artifact-manifest=" + manifest.string()});
+                        "--emit-artifact-manifest=" + utf8(manifest)});
       });
 }
 } // namespace mlir::hip::loom
