@@ -82,6 +82,31 @@ module {
     %r = torch.aten.unfold %a, %dim, %size, %step : !torch.vtensor<[1,1,1,1,1,1,5,3],f32>, !torch.int, !torch.int, !torch.int -> !torch.vtensor<[1,1,1,1,1,1,2,3,2],f32>
     return %r : !torch.vtensor<[1,1,1,1,1,1,2,3,2],f32>
   }
+  // Abutting windows that tile the axis split it with a reshape instead of a
+  // gather; only a non-last axis still needs the transpose.
+  // CHECK-LABEL: func.func @unfold_tiled(
+  // CHECK-SAME: [[CTX:%[a-z0-9_]+]]: !hip.context, [[IN:%[a-z0-9_]+]]: tensor<6x3xf32>) -> tensor<3x3x2xf32>
+  // CHECK-NOT: hip.gather
+  // CHECK: [[SPLIT:%.*]] = tensor.expand_shape [[IN]] {{\[\[}}0, 1], [2{{\]\]}} output_shape [3, 2, 3] : tensor<6x3xf32> into tensor<3x2x3xf32>
+  // CHECK-NEXT: [[EMPTY:%.*]] = tensor.empty() : tensor<3x3x2xf32>
+  // CHECK-NEXT: [[OUT:%.*]] = hip.transpose([[CTX]]) ins([[SPLIT]] : tensor<3x2x3xf32>) outs([[EMPTY]] : tensor<3x3x2xf32>) {perm = [0, 2, 1]} : tensor<3x3x2xf32>
+  // CHECK-NEXT: return [[OUT]] : tensor<3x3x2xf32>
+  func.func @unfold_tiled(%a: !torch.vtensor<[6,3],f32>) -> !torch.vtensor<[3,3,2],f32> {
+    %dim = torch.constant.int 0
+    %size = torch.constant.int 2
+    %r = torch.aten.unfold %a, %dim, %size, %size : !torch.vtensor<[6,3],f32>, !torch.int, !torch.int, !torch.int -> !torch.vtensor<[3,3,2],f32>
+    return %r : !torch.vtensor<[3,3,2],f32>
+  }
+  // CHECK-LABEL: func.func @unfold_tiled_last(
+  // CHECK-SAME: [[CTX:%[a-z0-9_]+]]: !hip.context, [[IN:%[a-z0-9_]+]]: tensor<2x6xf32>) -> tensor<2x2x3xf32>
+  // CHECK: [[OUT:%.*]] = tensor.expand_shape [[IN]] {{\[\[}}0], [1, 2{{\]\]}} output_shape [2, 2, 3] : tensor<2x6xf32> into tensor<2x2x3xf32>
+  // CHECK-NEXT: return [[OUT]] : tensor<2x2x3xf32>
+  func.func @unfold_tiled_last(%a: !torch.vtensor<[2,6],f32>) -> !torch.vtensor<[2,2,3],f32> {
+    %dim = torch.constant.int -1
+    %size = torch.constant.int 3
+    %r = torch.aten.unfold %a, %dim, %size, %size : !torch.vtensor<[2,6],f32>, !torch.int, !torch.int, !torch.int -> !torch.vtensor<[2,2,3],f32>
+    return %r : !torch.vtensor<[2,2,3],f32>
+  }
   // prims.squeeze of two singleton axes is one collapse_shape that folds each
   // singleton into its neighbor.
   // CHECK-LABEL: func.func @squeeze(
