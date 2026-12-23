@@ -15,7 +15,11 @@
   kernels reach decoders through capability-named entry points.
 - No schedule table entry names a format: the policies hold configurations
   and (N, K) groups only. A table's provenance may record the weights its
-  timings were measured with.
+  timings were measured with. Every operator keeps its tables in
+  lib/Loom/Ops/<Name>/Schedules. Each schedule folder the build registers
+  (--schedules, one per operator) must hold tables, so moving or emptying one
+  operator's folder fails even while another operator still has tables; run
+  by hand, every Ops/<Name>/Schedules folder must.
 - No recipe outside the decoder layer queries a decoder's block state or
   codebook structure directly (the capabilities N17 retired): cores and
   schedules use the block-scope entries hip_block_open, hip_block_advance,
@@ -23,13 +27,13 @@
   workgroup-scope entries hip_decoder_traversal, hip_decoder_workgroup_table,
   hip_grouped_scale_group, hip_grouped_scale_octet,
   hip_staged_codebook_group_header and hip_staged_codebook_group_values8.
-Usage: format_blind_recipes.py SOURCE_DIR
+Usage: format_blind_recipes.py SOURCE_DIR [--schedules FOLDER]...
 """
 
+import argparse
 import json
 from pathlib import Path
 import re
-import sys
 
 FORMAT_TEST = re.compile(
     r"(?:index\.cmp \w+, [^,\n]*%format\b|index\.cmp \w+, %format\b|"
@@ -41,6 +45,9 @@ FORMAT_SYMBOL = re.compile(
     re.I,
 )
 CHECKED = ("lib/Loom/Ops", "lib/Loom/Targets")
+# Each operator's schedule folder and its shipped tables.
+SCHEDULE_FOLDERS = "lib/Loom/Ops/*/Schedules"
+SCHEDULE_TABLES = f"{SCHEDULE_FOLDERS}/*.lut.json"
 RETIRED = re.compile(
     r"@hip_decoder_(?:scale_min_header|split_halves|one_bit_codes|"
     r"cached_two_bit_scales|f16_rounded_weights|block_caches|"
@@ -50,8 +57,26 @@ RETIRED = re.compile(
 )
 
 
+def shown(path, root):
+    """|path| relative to |root| when it is inside it."""
+    try:
+        return path.relative_to(root)
+    except ValueError:
+        return path
+
+
 def main():
-    root = Path(sys.argv[1])
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("root", type=Path, help="the hip-ep source directory")
+    parser.add_argument(
+        "--schedules",
+        type=Path,
+        action="append",
+        default=[],
+        help="an operator's schedule folder that must hold tables (repeatable)",
+    )
+    args = parser.parse_args()
+    root = args.root.resolve()
     errors = []
     recipes = 0
     for top in CHECKED:
@@ -79,14 +104,22 @@ def main():
             (root / "lib/Loom/Formats/Formats.def").read_text(),
         )
     }
-    tables = sorted((root / "lib/Loom/Ops/MatmulPacked/Tuning").glob("*.lut.json"))
+    folders = [folder.resolve() for folder in args.schedules]
+    folders = folders or sorted(root.glob(SCHEDULE_FOLDERS))
+    if not folders:
+        errors.append(f"no schedule folders match {SCHEDULE_FOLDERS}")
+    tables = set(root.glob(SCHEDULE_TABLES))
+    for folder in folders:
+        found = set(folder.glob("*.lut.json"))
+        if not found:
+            errors.append(f"{folder}: no schedule tables")
+        tables |= found
+    tables = sorted(tables)
     for path in tables:
         policies = json.dumps(json.loads(path.read_text())["policies"])
         for name in sorted(names):
             if re.search(rf'"{re.escape(name)}"', policies):
-                errors.append(
-                    f"{path.relative_to(root)}: a schedule entry names {name}"
-                )
+                errors.append(f"{shown(path, root)}: a schedule entry names {name}")
     if errors:
         raise SystemExit("\n".join(errors))
     print(f"format-blind: {recipes} recipes, {len(tables)} tables; ok")

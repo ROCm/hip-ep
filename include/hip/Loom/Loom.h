@@ -7,8 +7,9 @@
 //
 // The only Loom declarations the rest of hip-ep sees. The HIP pipeline calls
 // them when hip-ep is built with HIP_EP_ENABLE_LOOM
-// (lib/Dialect/Hip/Transforms/Pipelines.cpp). See
-// docs/design/packed-matmul-loom-backend.md.
+// (lib/Dialect/Hip/Transforms/Pipelines.cpp). Each operator the backend
+// compiles is a provider behind these entry points (lib/Loom/Core/
+// OperatorProvider.h). See docs/design/loom-backend.md.
 //
 //===----------------------------------------------------------------------===//
 
@@ -31,15 +32,19 @@ namespace mlir::hip::loom {
 /// Block encodings (GGUF names) whose hip.matmul_packed this backend compiles.
 std::vector<std::string> getAcceptedEncodings();
 
-/// Compiles each hip.matmul_packed in the module into a packed-matmul image
-/// and host grid function (hip.packed.image, hip.packed.grid).
+/// loom-compile: compiles every operation a Loom operator provider owns and
+/// selects into an image and a host grid function, after bufferization and
+/// before the HIP-to-LLVM lowering.
+std::unique_ptr<Pass> createCompilePass();
+
+/// loom-compile-packed-matmul, the earlier name of loom-compile, kept while
+/// scripts and tests move to the new name.
 std::unique_ptr<Pass> createCompilePackedMatmulPass();
 
-/// Lowers each compiled hip.matmul_packed to a wrap_packed_matmul call
-/// (lib/Loom/Ops/MatmulPacked/Conversion/PackedMatmulLowering.cpp), for
+/// Lowers every compiled Loom operation to its launcher call, for
 /// convert-hip-to-llvm.
-void populatePackedMatmulLoweringPatterns(const LLVMTypeConverter &converter,
-                                          RewritePatternSet &patterns);
+void populateLoweringPatterns(const LLVMTypeConverter &converter,
+                              RewritePatternSet &patterns);
 
 /// Identity of everything that can change Loom's output: the pinned
 /// toolchain, recipes and schedule tables. Part of the compiler identity.

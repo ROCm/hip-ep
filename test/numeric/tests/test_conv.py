@@ -148,6 +148,40 @@ class TestConv:
         actual, expected = model_runner.run_sample(model, [x])
         compare_outputs(actual, expected, atol=1e-2, rtol=1e-2, cos_threshold=0.999)
 
+    @pytest.mark.parametrize(
+        "batch,in_c,out_c,height,width",
+        [
+            (2, 128, 128, 8, 8),  # two images per 8x8 tile
+            (1, 128, 128, 8, 8),  # one image, an 8x8 tile of its own
+            (1, 128, 1280, 8, 8),  # one image, SD-turbo's 8x8 channel count
+            (2, 128, 64, 20, 8),  # 8x8 tiles down the map, ragged last row
+            (1, 128, 96, 24, 8),  # one image, three 8x8 tiles down the map
+            (2, 128, 64, 4, 8),  # map shorter than the 8x8 tile
+            (3, 256, 200, 8, 8),  # odd batch, ragged output-channel block
+            (2, 256, 128, 16, 16),  # one 16x16 tile
+            (1, 128, 136, 24, 24),  # 8x24 strips, ragged channel block
+            (2, 160, 96, 40, 40),  # 8x40 strips
+            (1, 128, 64, 20, 56),  # 16x8 tiles, ragged rows
+            (1, 128, 256, 96, 24),  # 128-row 8x24 strips
+            (1, 128, 200, 16, 16),  # 16x16, two fragment rows, ragged channel block
+            (1, 256, 256, 64, 64),  # 128-row 8x32 blocks
+            (2, 128, 64, 8, 48),  # 16x16 tile taller than the map
+            (1, 128, 64, 20, 64),  # ragged 8x32 strips
+            (1, 512, 64, 8, 8),  # one block: splits on any device
+            (2, 592, 128, 8, 8),  # split, 2 images, 37 x 16 channels: short last slice
+            (1, 512, 128, 16, 16),  # split, one 16x16 tile
+        ],
+    )
+    def test_conv3x3_window(self, model_runner, batch, in_c, out_c, height, width):
+        """3x3 same-size convs on the specialised window kernel's tile shapes."""
+        model = _make_conv_model(in_c, out_c, 1, spatial=(height, width), n=batch)
+
+        rng = np.random.default_rng(123)
+        x = rng.uniform(-1.0, 1.0, [batch, in_c, height, width]).astype(np.float16)
+
+        actual, expected = model_runner.run_sample(model, [x])
+        compare_outputs(actual, expected, atol=1e-2, rtol=1e-2, cos_threshold=0.999)
+
     def test_conv3d_temporal(self, model_runner):
         """Rank-5 NCDHW conv: depth kernel 3, spatial kernel 1x1, pad 1 on D.
 
@@ -187,6 +221,45 @@ class TestConv:
         x = rng.uniform(-1.0, 1.0, [1, channels, depth, height, width]).astype(
             np.float16
         )
+        actual, expected = model_runner.run_sample(model, [x])
+        compare_outputs(actual, expected, atol=1e-2, rtol=1e-2, cos_threshold=0.999)
+
+    def test_conv3d_3x3_padded_unit_axis(self, model_runner):
+        """Rank-5 conv that is 3x3 "same" on D and H but not a 2-D conv.
+
+        The last axis has extent 1 in the input, the kernel and the output, but
+        it is padded (begin 1, end 0) at stride 2, so its one output position
+        samples the padding and every output is the bias alone. The 3x3 window
+        kernels handle rank 2 only and must not take it.
+        """
+        cin, cout, d, h = 128, 64, 8, 8
+        inp = helper.make_tensor_value_info(
+            "input", TensorProto.FLOAT16, [1, cin, d, h, 1]
+        )
+        out = helper.make_tensor_value_info(
+            "output", TensorProto.FLOAT16, [1, cout, d, h, 1]
+        )
+        rng = np.random.default_rng(7)
+        w = rng.uniform(-0.1, 0.1, [cout, cin, 3, 3, 1]).astype(np.float16)
+        b = rng.uniform(-0.1, 0.1, [cout]).astype(np.float16)
+        node = helper.make_node(
+            "Conv",
+            ["input", "weight", "bias"],
+            ["output"],
+            kernel_shape=[3, 3, 1],
+            strides=[1, 1, 2],
+            pads=[1, 1, 1, 1, 1, 0],
+        )
+        model = make_model_from_nodes(
+            [node],
+            [inp],
+            [out],
+            initializers=[
+                numpy_helper.from_array(w, name="weight"),
+                numpy_helper.from_array(b, name="bias"),
+            ],
+        )
+        x = rng.uniform(-1.0, 1.0, [1, cin, d, h, 1]).astype(np.float16)
         actual, expected = model_runner.run_sample(model, [x])
         compare_outputs(actual, expected, atol=1e-2, rtol=1e-2, cos_threshold=0.999)
 

@@ -15,11 +15,13 @@
 #include <llvm/Bitcode/BitcodeWriter.h>
 #include <llvm/IR/DataLayout.h>
 #include <llvm/IR/Module.h>
+#include <llvm/IR/PassInstrumentation.h>
 #include <llvm/IR/Verifier.h>
 #include <llvm/Passes/PassBuilder.h>
 #include <llvm/Support/FileSystem.h>
 #include <llvm/Support/raw_ostream.h>
 #include <llvm/TargetParser/Triple.h>
+#include <llvm/Transforms/IPO/CalledValuePropagation.h>
 
 #if HIPDNN_EP_ENABLE_NATIVE_ARTIFACTS
 #include <llvm/Bitcode/BitcodeReader.h>
@@ -85,7 +87,8 @@ LLVMBackend::translateMLIRtoLLVMIR(mlir::ModuleOp mlirModule,
   return llvmModule;
 }
 
-void LLVMBackend::optimizeLLVMIR(llvm::Module *module, int optLevel) {
+void LLVMBackend::optimizeLLVMIR(llvm::Module *module, int optLevel,
+                                 bool skipCalledValuePropagation) {
   if (!module || optLevel < 0 || optLevel > 3) {
     llvm::errs() << "Invalid arguments to optimizeLLVMIR\n";
     return;
@@ -96,8 +99,19 @@ void LLVMBackend::optimizeLLVMIR(llvm::Module *module, int optLevel) {
     return;
   }
 
+  // PassBuilder has no switch for CalledValuePropagation. It is an optional
+  // pass (not isRequired), so a should-run callback leaves it out. The
+  // callbacks must outlive the analysis managers that reference them.
+  llvm::PassInstrumentationCallbacks callbacks;
+  if (skipCalledValuePropagation)
+    callbacks.registerShouldRunOptionalPassCallback(
+        [](llvm::StringRef pass, llvm::IRUnitRef) {
+          return pass != llvm::CalledValuePropagationPass::name();
+        });
+
   // Create pass builder with optimization level
-  llvm::PassBuilder PB;
+  llvm::PassBuilder PB(nullptr, llvm::PipelineTuningOptions(), std::nullopt,
+                       &callbacks);
 
   // Create analysis managers
   llvm::LoopAnalysisManager LAM;
