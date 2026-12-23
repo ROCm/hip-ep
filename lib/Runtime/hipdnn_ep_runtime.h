@@ -514,6 +514,9 @@ int hipdnn_ep_state_read_and_clear_error_flag(RuntimeState *state);
 // hipdnn_ep_runtime_begin_compute" -- greppable across logs and code.
 void hipdnn_ep_runtime_begin_compute(RuntimeState *state);
 
+int hipdnn_ep_state_defer_completion(RuntimeState *state);
+int hipdnn_ep_state_finish_completion(RuntimeState *state);
+
 // Resolve and print the per-op profile table (HIPDNN_EP_PERF).
 //
 // Contract: the EP must invoke this AFTER the Compute() wall-clock window
@@ -920,7 +923,7 @@ int wrap_hipblasLtMatmul(
     int64_t N,              // Columns of B
     int64_t K,              // Columns of A / Rows of B
     int64_t batch_count,    // Number of batches
-    int64_t elem_size,      // Element size in bytes (2=f16, 4=f32)
+    int64_t data_type,      // HIPDNN_EP_DATATYPE_* of A, B and output
     int64_t b_batch_stride, // 0 = broadcast (any rank); K*N = per-batch
     int64_t transA,         // 1 = swap A's last two dims before multiply
     int64_t transB);        // 1 = swap B's last two dims before multiply
@@ -2603,6 +2606,27 @@ int wrap_gated_delta_net_ggml(RuntimeState *state, const float *query,
 // first_element + n * slot_stride, for n below `snapshots`; the rest of
 // cache_out is `cache`'s cache_elements (nullable: as it is), copied unless
 // it is cache_out.
+// hip.set_rows: F32 rows [tokens, width] into rows indices[t] (index_bytes 4:
+// i32, 8: i64) of the state [capacity, width] (state_bytes 2: f16, 4: f32),
+// `output` `destination` with them written; each made ready first as
+// hip.head_norm_rope makes it (cos, sin and norm null when not asked for).
+int wrap_set_rows(RuntimeState *state, const float *rows, const void *indices,
+                  const void *destination, void *output, int64_t tokens,
+                  int64_t width, int64_t capacity, int64_t state_bytes,
+                  int64_t index_bytes, const float *cos, const float *sin,
+                  const float *norm, int64_t norm_width, float epsilon,
+                  int64_t interleaved, int64_t rope_heads, int64_t rotary_dim);
+
+// hip.head_norm_rope: F32 rows [tokens, width] head by head: RMS-normalized
+// by `norm` [norm_width] (epsilon) when not null, rotated by cos and sin
+// [tokens, rotary_dim / 2] (rope_heads heads, adjacent pairs when
+// interleaved) when not null, times `scale`, into `output`.
+int wrap_head_norm_rope(RuntimeState *state, const float *rows, float *output,
+                        int64_t tokens, int64_t width, const float *cos,
+                        const float *sin, const float *norm, int64_t norm_width,
+                        float epsilon, float scale, int64_t interleaved,
+                        int64_t rope_heads, int64_t rotary_dim);
+
 int wrap_gated_delta_net_ggml_cache(
     RuntimeState *state, const float *query, const float *key,
     const float *value, const float *gate, const float *beta,
@@ -2611,6 +2635,52 @@ int wrap_gated_delta_net_ggml_cache(
     int64_t num_heads_v, int64_t head_size, int64_t snapshots,
     int64_t first_element, int64_t slot_stride, int64_t cache_elements);
 
+// GGML's gated delta rule of one sequence over packed convolution rows
+// (hip_custom_kernels.h, hip_gated_delta_net_ggml_packed); conv_state and
+// new_state may be one buffer.
+int wrap_gated_delta_net_ggml_packed(RuntimeState *state, const float *qkv,
+                                     const float *alpha, const float *beta,
+                                     const float *dt_bias, const float *a,
+                                     const float *rule_state, float *output,
+                                     float *new_state, int64_t tokens,
+                                     int64_t heads_qk, int64_t heads_v,
+                                     int64_t head_size, float norm_epsilon);
+
+// hip.lightning_indexer: scores [tokens, keys] of q [tokens, heads, width]
+// against k [keys, width] (k_bytes 2: f16, 4: f32), weighted by weights
+// [tokens, heads], plus mask [mask_rows (1 or tokens), keys] (mask_bytes).
+int wrap_lightning_indexer(RuntimeState *state, const float *q, const void *k,
+                           const float *weights, const void *mask,
+                           float *output, int64_t tokens, int64_t heads,
+                           int64_t width, int64_t keys, int64_t mask_rows,
+                           int64_t k_bytes, int64_t mask_bytes);
+
+// hip.select_top_k: per row of `rows` F32 rows of n, the I32 indices of its
+// k largest, in no order.
+int wrap_select_top_k(RuntimeState *state, const float *input, int32_t *output,
+                      int64_t rows, int64_t n, int64_t k);
+
+// GGML's TOP_K_MASK (hip_custom_kernels.h, hip_top_k_mask): output [rows,
+// cells] of element_bytes 2 (f16) or 4 (f32), mask [mask_rows, cells], picks
+// [rows, picks]; score [rows, score_width], blocks [block_count, members] and
+// extra [rows, extra_width] optional (null).
+int wrap_top_k_mask(RuntimeState *state, const void *mask, const int32_t *top_k,
+                    void *output, int64_t rows, int64_t cells,
+                    int64_t mask_rows, int64_t picks, const float *score,
+                    int64_t score_width, const int32_t *blocks,
+                    int64_t block_count, int64_t members, const int32_t *extra,
+                    int64_t extra_width, int64_t element_bytes);
+
+// GGML's SSM_CONV of one sequence (hip_custom_kernels.h,
+// hip_ssm_conv_ggml_cache_f32): x [tokens, channels], weights [channels,
+// kernel], state and new_state [channels, kernel - 1] (may be one buffer),
+// output [tokens, channels]; activation 1 is SiLU.
+int wrap_ssm_conv_ggml_cache(RuntimeState *state, const float *x,
+                             const float *weights, const float *conv_state,
+                             float *output, float *new_state, int64_t tokens,
+                             int64_t channels, int64_t kernel,
+                             int64_t activation, const float *bias);
+
 // A strided read made dense (hip_custom_kernels.h, hip_strided_gather):
 // output [n0, n1, n2, n3], element i of it source element
 // offset + sum(i_d * s_d).
@@ -2618,6 +2688,7 @@ int wrap_strided_gather(RuntimeState *state, const void *source, void *output,
                         int64_t element_bytes, int64_t n0, int64_t n1,
                         int64_t n2, int64_t n3, int64_t offset, int64_t s0,
                         int64_t s1, int64_t s2, int64_t s3);
+
 // A mixture of experts' routing (hip/Kernels/include/hip_custom_kernels.h,
 // hip_moe_route): logits [rows, expert_count] into weights and expert_ids
 // [rows, selected_count]. `bias` [expert_count] is the sigmoid gate's
