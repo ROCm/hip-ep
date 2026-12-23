@@ -18,6 +18,7 @@
 #include "llvm/ADT/STLExtras.h"
 
 #include <algorithm>
+#include <cmath>
 #include <set>
 
 using namespace mlir;
@@ -951,16 +952,24 @@ class GatherElementsLowering : public OpConversionPattern<Torch::AtenGatherOp> {
 
 // Applies PyTorch's legacy nearest rule to the two spatial axes of `input`
 // and returns the rewritten value. Both interpolation entry points share it so
-// a fix to the index rule lands in one place.
+// a fix to the index rule lands in one place. `scales` are the optional
+// per-axis scale factors; torch samples with their reciprocal when given.
+// `exact` selects nearest-exact, which samples at the pixel centre.
 LogicalResult lowerNearest(Operation *op, Value input, Value size,
+                           ArrayRef<double> scales, bool exact,
                            RankedTensorType resultType,
                            ConversionPatternRewriter &rewriter) {
   auto inputType = dyn_cast<RankedTensorType>(input.getType());
   SmallVector<int64_t> sizes;
+  const int64_t rank = inputType ? inputType.getRank() : 0;
+  const int64_t spatial = rank - 2;
+  const bool sizeGiven = !isa<Torch::NoneType>(size.getType());
   // Only the batch may be dynamic; the sampled extents are compile-time.
-  if (!isPositiveOrDynamic(inputType) || inputType.getRank() != 4 ||
-      !isPositiveOrDynamic(resultType) || resultType.getRank() != 4 ||
-      llvm::any_of(llvm::seq<int64_t>(1, 4),
+  if (!isPositiveOrDynamic(inputType) || (rank != 3 && rank != 4) ||
+      !isPositiveOrDynamic(resultType) || resultType.getRank() != rank ||
+      (!scales.empty() && static_cast<int64_t>(scales.size()) != spatial) ||
+      (!sizeGiven && scales.empty()) ||
+      llvm::any_of(llvm::seq<int64_t>(1, rank),
                    [&](int64_t dim) {
                      return inputType.isDynamicDim(dim) ||
                             resultType.isDynamicDim(dim);
@@ -969,17 +978,24 @@ LogicalResult lowerNearest(Operation *op, Value input, Value size,
       inputType.getElementType() != resultType.getElementType() ||
       (!inputType.getElementType().isF16() &&
        !inputType.getElementType().isF32()) ||
-      !matchPattern(size, Torch::m_TorchListOfConstantInts(sizes)) ||
-      ArrayRef<int64_t>(sizes) != resultType.getShape().drop_front(2) ||
+      (sizeGiven &&
+       !matchPattern(size, Torch::m_TorchListOfConstantInts(sizes))) ||
       inputType.getShape().take_front(2) != resultType.getShape().take_front(2))
     return rewriter.notifyMatchFailure(
-        op, "requires matching static FP16 or FP32 NCHW tensors and constant "
-            "height and width");
+        op, "requires matching static FP16 or FP32 tensors and constant "
+            "spatial sizes");
+  if (!sizeGiven)
+    for (auto [axis, scale] : llvm::enumerate(scales))
+      sizes.push_back(static_cast<int64_t>(std::floor(
+          static_cast<double>(inputType.getDimSize(axis + 2)) * scale)));
+  if (ArrayRef<int64_t>(sizes) != resultType.getShape().drop_front(2))
+    return rewriter.notifyMatchFailure(op,
+                                       "spatial sizes do not match the result");
 
   // Like HIP Resize, limit sampled dimensions to the range in which FP32
   // can address every integer coordinate.
   constexpr int64_t maxSampledExtent = 1 << 24;
-  for (int64_t axis : {2, 3}) {
+  for (int64_t axis : llvm::seq<int64_t>(2, rank)) {
     if (inputType.getDimSize(axis) > maxSampledExtent ||
         resultType.getDimSize(axis) > maxSampledExtent)
       return rewriter.notifyMatchFailure(
@@ -993,19 +1009,20 @@ LogicalResult lowerNearest(Operation *op, Value input, Value size,
 
   Location loc = op->getLoc();
   SmallVector<int64_t> shape(inputType.getShape());
-  for (int64_t axis : {2, 3}) {
+  for (int64_t axis : llvm::seq<int64_t>(2, rank)) {
     int64_t inputExtent = shape[axis];
     int64_t outputExtent = resultType.getDimSize(axis);
-    if (inputExtent == outputExtent)
+    if (inputExtent == outputExtent && scales.empty() && !exact)
       continue;
     // PyTorch's legacy nearest mode multiplies in FP32 before rounding
     // down. Dividing by the reciprocal scale can select a different pixel.
-    float scale =
-        static_cast<float>(inputExtent) / static_cast<float>(outputExtent);
+    float scale = scales.empty() ? static_cast<float>(inputExtent) /
+                                       static_cast<float>(outputExtent)
+                                 : static_cast<float>(1.0 / scales[axis - 2]);
     SmallVector<int64_t> indices;
     indices.reserve(outputExtent);
     for (int64_t i = 0; i < outputExtent; ++i) {
-      float coord = static_cast<float>(i) * scale;
+      float coord = (static_cast<float>(i) + (exact ? 0.5f : 0.0f)) * scale;
       indices.push_back(std::min(static_cast<int64_t>(coord), inputExtent - 1));
     }
     auto indexType =
@@ -1047,26 +1064,73 @@ class NearestResizeLowering
               "default options");
     auto resultType =
         getTypeConverter()->convertType<RankedTensorType>(op.getResult());
-    return lowerNearest(op, adaptor.getInput().front(), op.getSize(),
-                        resultType, rewriter);
+    return lowerNearest(op, adaptor.getInput().front(), op.getSize(), {},
+                        /*exact=*/false, resultType, rewriter);
   }
 };
 
-class NearestResizeVecLowering
-    : public OpConversionPattern<Torch::AtenUpsampleNearest2dVecOp> {
+// The `.vec` entry points carry an output size or scale factors, not both.
+LogicalResult lowerNearestVec(Operation *op, Value input, Value size,
+                              Value scaleFactors, bool exact,
+                              RankedTensorType resultType,
+                              ConversionPatternRewriter &rewriter) {
+  SmallVector<double> scales;
+  if (!isa<Torch::NoneType>(scaleFactors.getType())) {
+    auto list = scaleFactors.getDefiningOp<Torch::PrimListConstructOp>();
+    if (!list)
+      return rewriter.notifyMatchFailure(op, "requires constant scale factors");
+    for (Value element : list.getElements()) {
+      double scale;
+      if (!matchPattern(element, Torch::m_TorchConstantFloat(&scale)) ||
+          !(scale > 0))
+        return rewriter.notifyMatchFailure(
+            op, "requires positive constant scale factors");
+      scales.push_back(scale);
+    }
+  }
+  return lowerNearest(op, input, size, scales, exact, resultType, rewriter);
+}
+
+template <typename TorchOp>
+class NearestResizeVecLowering : public OpConversionPattern<TorchOp> {
+  using Base = OpConversionPattern<TorchOp>;
+  using Base::Base;
+
+  LogicalResult
+  matchAndRewrite(TorchOp op, typename Base::OneToNOpAdaptor adaptor,
+                  ConversionPatternRewriter &rewriter) const override {
+    if (adaptor.getInput().size() != 1)
+      return rewriter.notifyMatchFailure(op, "requires one input");
+    auto resultType =
+        this->getTypeConverter()->template convertType<RankedTensorType>(
+            op.getResult());
+    return lowerNearestVec(op, adaptor.getInput().front(), op.getOutputSize(),
+                           op.getScaleFactors(), /*exact=*/false, resultType,
+                           rewriter);
+  }
+};
+
+// `_upsample_nearest_exact{1,2}d.vec` are unregistered, so they arrive as
+// `torch.operator`.
+class NearestExactOperatorLowering
+    : public OpConversionPattern<Torch::OperatorOp> {
   using OpConversionPattern::OpConversionPattern;
 
   LogicalResult
-  matchAndRewrite(Torch::AtenUpsampleNearest2dVecOp op, OneToNOpAdaptor adaptor,
+  matchAndRewrite(Torch::OperatorOp op, OneToNOpAdaptor adaptor,
                   ConversionPatternRewriter &rewriter) const override {
-    if (!isa<Torch::NoneType>(op.getScaleFactors().getType()) ||
-        adaptor.getInput().size() != 1)
-      return rewriter.notifyMatchFailure(
-          op, "requires explicit output size and no scales");
+    if (!hip::pytorch::matchAtenOperator(
+            op, "aten._upsample_nearest_exact2d.vec", 3, 1) &&
+        !hip::pytorch::matchAtenOperator(
+            op, "aten._upsample_nearest_exact1d.vec", 3, 1))
+      return failure();
+    if (adaptor.getOperands().empty() || adaptor.getOperands()[0].size() != 1)
+      return rewriter.notifyMatchFailure(op, "requires one input");
     auto resultType =
-        getTypeConverter()->convertType<RankedTensorType>(op.getResult());
-    return lowerNearest(op, adaptor.getInput().front(), op.getOutputSize(),
-                        resultType, rewriter);
+        getTypeConverter()->convertType<RankedTensorType>(op->getResult(0));
+    return lowerNearestVec(op, adaptor.getOperands()[0].front(),
+                           op->getOperand(1), op->getOperand(2),
+                           /*exact=*/true, resultType, rewriter);
   }
 };
 
@@ -1104,8 +1168,10 @@ void populateIndexingPatterns(RewritePatternSet &patterns,
                IndexPutLowering<Torch::AtenIndexPutHackedTwinOp>,
                ScatterLowering<Torch::AtenScatterSrcOp, false>,
                ScatterLowering<Torch::AtenScatterAddOp, true>,
-               NearestResizeLowering, NearestResizeVecLowering>(
-      converter, patterns.getContext());
+               NearestResizeLowering,
+               NearestResizeVecLowering<Torch::AtenUpsampleNearest2dVecOp>,
+               NearestResizeVecLowering<Torch::AtenUpsampleNearest1dVecOp>,
+               NearestExactOperatorLowering>(converter, patterns.getContext());
 }
 
 } // namespace mlir::hip::pytorch
