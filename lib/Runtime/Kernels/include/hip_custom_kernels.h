@@ -2661,6 +2661,17 @@ HIP_KERNEL_API int hip_slice(
     int rank,
     int hip_dtype);
 
+/* Rank-4 FP16 specialization for a single dynamic Slice index. The kernel
+ * reads starts/ends and optional axes/steps directly from device memory,
+ * resolves ONNX clamping and logical output extent on device, and zero-fills
+ * any over-allocated output tail. index_hip_dtype is HIP_DTYPE_INT32 or
+ * HIP_DTYPE_INT64. */
+HIP_KERNEL_API int hip_slice_dynamic_k1(
+    void* stream, const void* input, const void* starts, const void* ends,
+    const void* axes, const void* steps, void* output,
+    const int64_t* input_shape_host, const int64_t* output_shape_host,
+    int axes_num_elements, int steps_num_elements, int index_hip_dtype);
+
 /* =========================================================================
  * ScatterND (ONNX-13+ with optional `reduction`)
  * =========================================================================
