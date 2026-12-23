@@ -509,3 +509,46 @@ set(HIP_CUSTOM_KERNELS_INCLUDE_DIR "${CMAKE_CURRENT_SOURCE_DIR}/include" PARENT_
 if(BUILD_HIP_KERNEL_UNIT_TESTS)
     add_subdirectory(unit_test)
 endif()
+
+# Opt-in static-LDS device-only ET_REL code-object target for descriptor-driven
+# backends (e.g. DirectX 12 cross-compilation). Off by default so standard ORT
+# builds compile each kernel TU only once into custom_kernels_<arch>.
+option(HIP_EP_BUILD_ET_REL_KERNELS
+    "Build static-LDS device-only ET_REL kernel objects for HIP_ARCHITECTURES"
+    OFF)
+if(HIP_EP_BUILD_ET_REL_KERNELS)
+    set(_et_rel_ops
+        rms_norm skip_rms_norm swiglu cast slice gather rope matmul_nbits gqa)
+    set(_et_rel_headers
+        ${CMAKE_CURRENT_SOURCE_DIR}/include/hip_custom_kernels.h
+        ${CMAKE_CURRENT_SOURCE_DIR}/include/hip_arch_compat.h
+        ${CMAKE_CURRENT_SOURCE_DIR}/include/hip_descriptor_plan.h
+        ${CMAKE_CURRENT_SOURCE_DIR}/include/debug_log.h)
+    foreach(_arch IN LISTS HIP_ARCHITECTURES)
+        set(_et_rel_objs "")
+        set(_et_rel_dir "${CMAKE_CURRENT_BINARY_DIR}/et_rel/${_arch}")
+        foreach(_op IN LISTS _et_rel_ops)
+            set(_src "${CMAKE_CURRENT_SOURCE_DIR}/hip/${_op}_kernel.hip")
+            set(_obj "${_et_rel_dir}/${_op}_kernel.o")
+            add_custom_command(
+                OUTPUT "${_obj}"
+                COMMAND ${CMAKE_COMMAND} -E make_directory "${_et_rel_dir}"
+                COMMAND ${CMAKE_COMMAND} -E env ${HIPCC_ENV}
+                    "${HIPCC_EXECUTABLE}"
+                    "--offload-arch=${_arch}" "--cuda-device-only"
+                    "--no-gpu-bundle-output"
+                    "-DHIP_EP_DEVICE_ONLY=1" "-DHIP_EP_STATIC_LDS=1"
+                    "-std=c++17" "-O3"
+                    "-I${CMAKE_CURRENT_SOURCE_DIR}/include"
+                    "-c" "${_src}" "-o" "${_obj}"
+                DEPENDS "${_src}" ${_et_rel_headers}
+                COMMENT "Building static-LDS ET_REL kernel ${_op}_kernel.hip (${_arch})"
+                VERBATIM)
+            list(APPEND _et_rel_objs "${_obj}")
+        endforeach()
+        add_custom_target(custom_kernels_et_rel_${_arch} ALL
+            DEPENDS ${_et_rel_objs})
+        set_target_properties(custom_kernels_et_rel_${_arch} PROPERTIES
+            FOLDER "custom_kernels")
+    endforeach()
+endif()
