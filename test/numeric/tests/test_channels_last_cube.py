@@ -28,8 +28,13 @@ import numpy as np
 import pytest
 from onnx import TensorProto, helper, numpy_helper
 
-from framework.comparator import compare_outputs
-from framework.conv_layout_params import has_view_reads, layout_set, loads_nhwc
+from framework.comparator import bitwise_equal, compare_outputs
+from framework.conv_layout_params import (
+    has_layout_forms,
+    has_view_reads,
+    layout_set,
+    loads_nhwc,
+)
 from framework.onnx_utils import make_model_from_nodes
 
 
@@ -145,7 +150,7 @@ class TestChannelsLastCube:
             )
         rel = _rel_l2(on[0], off[0])
         print(
-            f"channels-last vs NCHW: rel_l2 {rel:.3e}, bitwise {np.array_equal(on[0], off[0])}"
+            f"channels-last vs NCHW: rel_l2 {rel:.3e}, bitwise {bitwise_equal(on[0], off[0])}"
         )
         assert rel <= 1e-3, (
             f"the layout moved the output beyond split-K jitter: rel_l2 {rel:.3e}"
@@ -211,7 +216,9 @@ class TestWinogradNhwcStore:
         self, model_runner, monkeypatch, tmp_path, cin, mid, cout, h, w
     ):
         # The 3x3 conv reads the graph input, so it is a Winograd conv with the layout on and off; with the layout
-        # on it stores channels-last for the 1x1 reader (an odd side: the odd-class instance).
+        # on it stores channels-last for the 1x1 reader (an odd side: the odd-class instance), unless the parameter
+        # set of the arch lists no form of the layout.
+        params = layout_set(model_runner, monkeypatch, tmp_path)
         model, feeds = _winograd_chain_model(cin, mid, cout, h, w)
         name = f"wnhwc_{cin}_{mid}_{h}x{w}"
         off, on = _run_off_on(
@@ -224,12 +231,17 @@ class TestWinogradNhwcStore:
             assert _kernel_transposes(off[1]) == 0, (
                 "the layout is not off with the switch at 0"
             )
-            assert _kernel_transposes(on[1]) >= 1, (
-                "the 1x1 reader does not view a channels-last input back"
-            )
+            if has_layout_forms(params):
+                assert _kernel_transposes(on[1]) >= 1, (
+                    "the 1x1 reader does not view a channels-last input back"
+                )
+            else:
+                assert _kernel_transposes(on[1]) == 0, (
+                    "a Winograd conv stores channels-last without the form"
+                )
         rel = _rel_l2(on[0], off[0])
         print(
-            f"Winograd NHWC store vs NCHW: rel_l2 {rel:.3e}, bitwise {np.array_equal(on[0], off[0])}"
+            f"Winograd NHWC store vs NCHW: rel_l2 {rel:.3e}, bitwise {bitwise_equal(on[0], off[0])}"
         )
         assert rel <= 1e-3, f"the NHWC store moved the output: rel_l2 {rel:.3e}"
 
@@ -302,7 +314,7 @@ class TestChannelsLastPadCarrier:
             )
             # Producer store view + reader load view; the reader's KYXC filter view adds one.
             assert _kernel_transposes(on[1]) >= 2, "the pad did not carry the chain"
-        bitwise = np.array_equal(on[0], off[0])
+        bitwise = bitwise_equal(on[0], off[0])
         assert bitwise or _rel_l2(on[0], off[0]) <= 1e-3
         print(f"pad carrier vs NCHW: bitwise {bitwise}")
 
@@ -410,7 +422,7 @@ class TestChannelsLastNearestView:
             )
         rel = _rel_l2(on[0], off[0])
         print(
-            f"channels-last through the view vs NCHW: rel_l2 {rel:.3e}, bitwise {np.array_equal(on[0], off[0])}"
+            f"channels-last through the view vs NCHW: rel_l2 {rel:.3e}, bitwise {bitwise_equal(on[0], off[0])}"
         )
         assert rel <= 1e-3, (
             f"the layout through the view moved the output: rel_l2 {rel:.3e}"
@@ -447,7 +459,7 @@ class TestChannelsLastResizeCarrier:
             assert _kernel_transposes(on[1]) >= 2, "the resize did not carry the chain"
         rel = _rel_l2(on[0], off[0])
         print(
-            f"resize carrier vs NCHW ({mode}): rel_l2 {rel:.3e}, bitwise {np.array_equal(on[0], off[0])}"
+            f"resize carrier vs NCHW ({mode}): rel_l2 {rel:.3e}, bitwise {bitwise_equal(on[0], off[0])}"
         )
         assert rel <= 1e-3, f"the resize carrier moved the output: rel_l2 {rel:.3e}"
 
@@ -583,7 +595,7 @@ class TestChannelsLastPoolCarrier:
             assert _kernel_transposes(on[1]) >= 2, "the pool did not carry the chain"
         rel = _rel_l2(on[0], off[0])
         print(
-            f"pool carrier vs NCHW ({pool} {k}): rel_l2 {rel:.3e}, bitwise {np.array_equal(on[0], off[0])}"
+            f"pool carrier vs NCHW ({pool} {k}): rel_l2 {rel:.3e}, bitwise {bitwise_equal(on[0], off[0])}"
         )
         assert rel <= 1e-3, f"the pool carrier moved the output: rel_l2 {rel:.3e}"
 
@@ -688,7 +700,7 @@ class TestWinogradNhwcLoad:
                     "the 1x1 conv does not store channels-last"
                 )
         rel = _rel_l2(on[0], off[0])
-        bitwise = np.array_equal(on[0], off[0])
+        bitwise = bitwise_equal(on[0], off[0])
         print(
             f"Winograd NHWC load vs NCHW ({kind}): rel_l2 {rel:.3e}, bitwise {bitwise}"
         )

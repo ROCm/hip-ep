@@ -61,10 +61,11 @@ def _probe(model_runner, monkeypatch, tmp_path, c, k, h, w, name):
 
 
 def layout_set(model_runner, monkeypatch, tmp_path):
-    """ "gfx1151", "gfx120x", or None (no set, no Winograd kernels, or not the rocMLIR path). Read once per run:
-    an odd-sided conv runs the odd class only with a set, and a 256 -> 256 conv at 16x16 (64 output tiles) is a
-    Winograd conv with the gfx1151 set and a direct conv with the gfx120x set. The probes change the layout
-    switch and the IR dump path of the calling test: set them again after the call."""
+    """ "gfx1151", "gfx120x", "no-forms" (Winograd convs, but a set that lists none of the layout and view forms:
+    gfx117x and gfx125x with HIPDNN_EP_WINOGRAD=1), or None (no Winograd convs, or not the rocMLIR path). Read once
+    per run: an odd-sided conv runs the odd class only with a set that lists it, and a 256 -> 256 conv at 16x16 (64
+    output tiles) is a Winograd conv with the gfx1151 set and a direct conv with the gfx120x set. The probes change
+    the layout switch and the IR dump path of the calling test: set them again after the call."""
     if not _SET:
         params = None
         if os.environ.get("HIPDNN_EP_ROCMLIR") == "1":
@@ -76,13 +77,18 @@ def layout_set(model_runner, monkeypatch, tmp_path):
                     model_runner, monkeypatch, tmp_path, 256, 256, 16, 16, "probe_tiles"
                 )
                 params = "gfx1151" if small else "gfx120x"
+            elif odd:
+                params = "no-forms"
         _SET.append(params)
     return _SET[0]
 
 
 def loads_nhwc(c, k, h, w, params="gfx1151"):
     """The Winograd load rule of a set (its wLoad list). gfx1151, and the cases written without a set: up to 48
-    input channels, or a small image with a small filter. gfx120x: up to 48 input channels, or up to 28x28."""
+    input channels, or a small image with a small filter. gfx120x: up to 48 input channels, or up to 28x28. A set
+    without forms: never."""
+    if params == "no-forms":
+        return False
     if params == "gfx120x":
         return c <= 48 or h * w <= 28 * 28
     return c <= 48 or (h * w <= 52 * 52 and c * k < (1 << 18))
@@ -91,9 +97,15 @@ def loads_nhwc(c, k, h, w, params="gfx1151"):
 def loads_behind_winograd(params):
     """Whether a Winograd conv takes the channels-last load behind another Winograd conv (loadBehindWinograd);
     behind a conv kernel the load rule alone decides."""
-    return params != "gfx120x"
+    return params not in ("gfx120x", "no-forms")
 
 
 def has_view_reads(params):
     """Whether the set lists the view reads (d2s, up2) among its Winograd forms."""
-    return params != "gfx120x"
+    return params not in ("gfx120x", "no-forms")
+
+
+def has_layout_forms(params):
+    """Whether the set lists any form of the channels-last layout (store, load, odd class). Without one every
+    Winograd conv runs the general channels-first instance, with the layout on or off."""
+    return params != "no-forms"

@@ -51,8 +51,9 @@ import numpy as np
 import pytest
 from onnx import TensorProto, helper, numpy_helper
 
-from framework.comparator import compare_outputs
+from framework.comparator import bitwise_equal, compare_outputs
 from framework.conv_layout_params import (
+    has_layout_forms,
     has_view_reads,
     layout_set,
     loads_behind_winograd,
@@ -1425,7 +1426,7 @@ class TestConvWinogradViewRead:
             model_runner, monkeypatch, tmp_path, stored_model, view, stored_attrs
         )
         assert "input_view" not in stored_attrs, stored_attrs
-        assert np.array_equal(actual[0], stored[0]), (
+        assert bitwise_equal(actual[0], stored[0]), (
             f"view read differs from the conv on the stored view: max abs "
             f"{np.abs(actual[0].astype(np.float64) - stored[0].astype(np.float64)).max():.3e}"
         )
@@ -1824,7 +1825,7 @@ def _keeps_instance(n, c, k):
 
 
 def _assert_bitwise(got, ref, what):
-    assert np.array_equal(got, ref), (
+    assert bitwise_equal(got, ref), (
         f"{what}: not bitwise equal, max abs "
         f"{np.abs(got.astype(np.float64) - ref.astype(np.float64)).max():.3e}"
     )
@@ -2054,7 +2055,11 @@ class TestConvWinogradResidualNhwc:
             assert not (f[1] or f[2]) or f[0] or _keeps_instance(n, c, k), forms
         assert [f[4] for f in forms] == [f[4] for f in ref_forms], (forms, ref_forms)
         assert max(f[4] for f in forms) == waves, forms
-        if _keeps_instance(n, ca, cb) and _winograd_required():
+        if (
+            _keeps_instance(n, ca, cb)
+            and _winograd_required()
+            and has_layout_forms(params)
+        ):
             assert any(f[1] or f[2] for f in forms), forms
         assert np.count_nonzero(ref) > ref.size // 2, "the chain's output is zero"
         _assert_bitwise(got, ref, "chain with subnormal scaled inputs")
@@ -2200,6 +2205,12 @@ class TestConvWinogradOddNhwc:
             model_runner, monkeypatch, tmp_path, model, x, f"oddcls_{tag}", "1"
         )
         if len(forms) != 1 or not forms[0][3]:
+            if not has_layout_forms(params):
+                # The set lists no odd class: the conv stays on the general instance.
+                assert len(forms) == 1 and forms == ref_forms, (forms, ref_forms)
+                assert not any(forms[0][1:4]), forms
+                _assert_bitwise(got, ref, "general instance, layout on against off")
+                return
             if _chain_forms_off(params):
                 # The gate of the arch's set runs the conv as a direct conv with the layout on: the values only.
                 assert not forms, forms
