@@ -7,13 +7,17 @@
 // matrix cores (WMMA): flash attention whose score and value products are
 // 16x16x16 F16 tiles accumulated in F32, computed transposed (S^T = K Q^T,
 // O^T = V^T P^T) so that a lane holds one query row's scores. A block takes
-// 32 or 64 query rows - (token, head) pairs of one KV head's group, head
+// 16, 32 or 64 query rows - (token, head) pairs of one KV head's group, head
 // fastest - of one sequence, 16 a wave (or a group of waves splitting a wide
 // head's columns), and walks the keys a tile at a time, reading
 // each tile's keys, values and mask entries a tile ahead. A tile the mask
 // removes for every token of the block takes no products (a sparse
 // attention's mask keeps only picked cells; a causal one, the keys up to the
-// block's last token).
+// block's last token). Keys may be wider than values (latent attention, whose
+// values are the keys' first columns). When the rows are too few to fill the
+// device (a decode step), the keys are split over blocks, each block taking
+// every keySplits-th tile, and the blocks' partial results are merged as the
+// tile kernel merges its parallel blocks'.
 
 #include "hip_arch_compat.h"
 #include "token_major_gqa_tile.h"
@@ -23,6 +27,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <type_traits>
 #include <cstdint>
 #include <cstring>
 
@@ -87,7 +92,7 @@ __device__ __forceinline__ uint32_t packHalves(float a, float b) {
 /// the odd ones.
 __device__ __forceinline__ int keySlot(int k) { return (k & 1) * 8 + (k >> 1); }
 
-template <int D, int KeyTile, int Waves, int Split>
+template <int D, int DV, int KeyTile, int Waves, int Split>
 __global__ void __launch_bounds__(Waves *kWarp)
     transposedAttentionKernel(const float *__restrict__ query,
                               const __half *__restrict__ keys,
@@ -95,10 +100,13 @@ __global__ void __launch_bounds__(Waves *kWarp)
                               const __half *__restrict__ mask,
                               const float *__restrict__ sinks,
                               const int64_t *__restrict__ writtenRows,
-                              float *__restrict__ output, int queryTokens,
-                              int queryHeads, int kvHeads, int groupRatio,
-                              int capacity, int liveKeys, int writtenRowCount,
-                              int valueWidth, int maskBatches, float scale) {
+                              float *__restrict__ output,
+                              float *__restrict__ partial,
+                              float2 *__restrict__ partialMeta, int keySplits,
+                              int queryTokens, int queryHeads, int kvHeads,
+                              int groupRatio, int capacity, int liveKeys,
+                              int writtenRowCount, int valueWidth,
+                              int maskBatches, float scale) {
 #if defined(HIP_TOKEN_MAJOR_GQA_WMMA)
   constexpr int kThreads = Waves * kWarp;
   // `Split` waves share 16 rows, each taking a 1 / Split part of the head's
@@ -108,8 +116,13 @@ __global__ void __launch_bounds__(Waves *kWarp)
   constexpr int kRowGroups = Waves / Split;
   constexpr int kBlockRows = kRowGroups * 16;
   constexpr int kSubTiles = KeyTile / 16;
+  // A part's steps of 16 key columns (the scores) and of 16 value columns
+  // (the output).
   constexpr int kSteps = D / 16 / Split;
-  static_assert(Waves % Split == 0 && D / 16 % Split == 0, "bad split");
+  constexpr int vSteps = DV / 16 / Split;
+  static_assert(Waves % Split == 0 && D / 16 % Split == 0 &&
+                    DV / 16 % Split == 0 && DV <= D,
+                "bad split");
   constexpr int kStride = D + kPad;
   constexpr int vStride = KeyTile + kPad;
   constexpr int kChunks = KeyTile * (D / 8) / kThreads;
@@ -117,13 +130,13 @@ __global__ void __launch_bounds__(Waves *kWarp)
   constexpr int kMaskChunkRow = KeyTile / 8;
   constexpr int kMaskChunks =
       (kBlockRows * kMaskChunkRow + kThreads - 1) / kThreads;
-  static_assert(KeyTile * (D / 8) % (2 * kThreads) == 0 &&
+  static_assert(KeyTile * (D / 8) % kThreads == 0 &&
                     kThreads % kMaskChunkRow == 0,
                 "bad tile");
   static_assert(D / Split <= 128,
                 "a part's queries and outputs are a wave's registers");
   __shared__ __align__(16) _Float16 kTile[KeyTile * kStride];
-  __shared__ __align__(16) _Float16 vTile[D * vStride];
+  __shared__ __align__(16) _Float16 vTile[DV * vStride];
   __shared__ uint16_t maskTile[kBlockRows * KeyTile];
   __shared__ float partials[Split > 1 ? Waves * kSubTiles * 8 * kWarp : 1];
   __shared__ int keyEndShared;
@@ -134,11 +147,14 @@ __global__ void __launch_bounds__(Waves *kWarp)
   const int wave = thread / kWarp;
   const int rowGroup = wave % kRowGroups;
   const int part = wave / kRowGroups;
-  // The part's first column.
+  // The part's first key column and first value column.
   const int column0 = part * (D / Split);
+  const int vColumn0 = part * (DV / Split);
   const int64_t sequence = blockIdx.z;
   const int kvHead = blockIdx.y;
-  const int row0 = blockIdx.x * kBlockRows;
+  // Block x: rows x / keySplits, the key tiles split x % keySplits takes.
+  const int split = blockIdx.x % keySplits;
+  const int row0 = blockIdx.x / keySplits * kBlockRows;
   const int groupRows = queryTokens * groupRatio;
 
   if (thread == 0)
@@ -197,24 +213,37 @@ __global__ void __launch_bounds__(Waves *kWarp)
       firstToken + 1;
 
   float rowMax = -INFINITY, rowSum = 0.f;
-  Float8 out[kSteps];
+  Float8 out[vSteps];
 #pragma unroll
-  for (int d = 0; d < kSteps; ++d)
+  for (int d = 0; d < vSteps; ++d)
     out[d] = Float8{};
 
-  // Chunk i of this thread: 8 values of key k, columns c. A thread's chunks
-  // pair keys k and k + 2, whose value slots are adjacent.
+  // Chunk i of this thread: 8 values of key k, columns c. Where the threads
+  // divide a tile's rows evenly into pairs of chunks, a thread's chunks pair
+  // keys k and k + 2, whose value slots are adjacent; otherwise chunk i is
+  // the tile's (thread + i * kThreads)-th in row order.
   constexpr int rowChunks = D / 8;
+  constexpr bool kPairedChunks =
+      kThreads % rowChunks == 0 && KeyTile * rowChunks % (2 * kThreads) == 0;
   constexpr int keyGroups = kThreads / rowChunks;
   const int keyStride = kvHeads * D;
   const int valueStride = kvHeads * valueWidth;
   const int group = thread / rowChunks;
   const auto chunkKey = [&](int i) {
-    const int pair = i / 2, second = i % 2;
-    const int g = group + pair * keyGroups;
-    return (g / 2) * 4 + g % 2 + 2 * second;
+    if constexpr (kPairedChunks) {
+      const int pair = i / 2, second = i % 2;
+      const int g = group + pair * keyGroups;
+      return (g / 2) * 4 + g % 2 + 2 * second;
+    } else {
+      return (thread + i * kThreads) / rowChunks;
+    }
   };
-  const int chunkColumn = (thread % rowChunks) * 8;
+  const auto chunkColumnOf = [&](int i) {
+    if constexpr (kPairedChunks)
+      return (thread % rowChunks) * 8;
+    else
+      return (thread + i * kThreads) % rowChunks * 8;
+  };
   // A tile below keyEnd (all but the last) reads without bounds.
   const auto loadRows = [&](const __half *base, int rowStride, int key0,
                             bool whole, uint4 (&chunks)[kChunks]) {
@@ -222,7 +251,7 @@ __global__ void __launch_bounds__(Waves *kWarp)
     for (int i = 0; i < kChunks; ++i) {
       const int k = chunkKey(i);
       const uint4 *p = reinterpret_cast<const uint4 *>(
-          base + ((key0 + k) * rowStride + chunkColumn));
+          base + ((key0 + k) * rowStride + chunkColumnOf(i)));
       if (whole)
         chunks[i] = *p;
       else
@@ -268,10 +297,10 @@ __global__ void __launch_bounds__(Waves *kWarp)
   // group g = (s, p, h), columns 8 c - their value slots are adjacent, so the
   // unit transposes into 2 U-byte rows of the value tile. Four keys a unit
   // where the threads have that many units, else two.
-  constexpr int U = (KeyTile / 4) * (D / 8) % kThreads == 0 ? 4 : 2;
+  constexpr int U = (KeyTile / 4) * (DV / 8) % kThreads == 0 ? 4 : 2;
   constexpr int valueGroups = KeyTile / U;
-  constexpr int kUnits = valueGroups * (D / 8) / kThreads;
-  static_assert(valueGroups * (D / 8) % kThreads == 0, "bad value tile");
+  constexpr int kUnits = valueGroups * (DV / 8) / kThreads;
+  static_assert(valueGroups * (DV / 8) % kThreads == 0, "bad value tile");
   const auto unitKey = [&](int i, int m) {
     const int g = (thread + i * kThreads) % valueGroups;
     const int q = g % (16 / U);
@@ -308,9 +337,10 @@ __global__ void __launch_bounds__(Waves *kWarp)
       loadMask(key0, false, maskEntries);
     }
   };
-  loadTile(0);
-  for (int key0 = 0; key0 < keyEnd; key0 += KeyTile) {
-    const int next = key0 + KeyTile;
+  const int firstKey = split * KeyTile;
+  loadTile(firstKey);
+  for (int key0 = firstKey; key0 < keyEnd; key0 += keySplits * KeyTile) {
+    const int next = key0 + keySplits * KeyTile;
     // Whether any entry keeps a key (bit 0) and whether any is not zero (bit
     // 1, the scores need the mask added).
     bool seen = false, masked = false;
@@ -335,8 +365,8 @@ __global__ void __launch_bounds__(Waves *kWarp)
             maskEntries[i];
 #pragma unroll
     for (int i = 0; i < kChunks; ++i)
-      *reinterpret_cast<uint4 *>(kTile + chunkKey(i) * kStride + chunkColumn) =
-          keyChunks[i];
+      *reinterpret_cast<uint4 *>(kTile + chunkKey(i) * kStride +
+                                 chunkColumnOf(i)) = keyChunks[i];
 #pragma unroll
     for (int i = 0; i < kUnits; ++i) {
       const int k = unitKey(i, 0);
@@ -450,7 +480,7 @@ __global__ void __launch_bounds__(Waves *kWarp)
       rowSum = rowSum * rescale + tileSum;
       if (__any(newMax != rowMax)) {
 #pragma unroll
-        for (int d = 0; d < kSteps; ++d)
+        for (int d = 0; d < vSteps; ++d)
           out[d] *= rescale;
       }
       rowMax = newMax;
@@ -470,9 +500,9 @@ __global__ void __launch_bounds__(Waves *kWarp)
         }
         const Half16 b = __builtin_bit_cast(Half16, p);
 #pragma unroll
-        for (int d = 0; d < kSteps; ++d)
+        for (int d = 0; d < vSteps; ++d)
           out[d] = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(
-              loadFragment(vTile + (column0 + d * 16 + lane % 16) * vStride +
+              loadFragment(vTile + (vColumn0 + d * 16 + lane % 16) * vStride +
                            s * 16),
               b, out[d]);
       }
@@ -483,6 +513,23 @@ __global__ void __launch_bounds__(Waves *kWarp)
   if (rowToken < 0)
     return;
   const int head = kvHead * groupRatio + flat % groupRatio;
+  if (keySplits > 1) {
+    // This split's unnormalized sum and its (max, sum), the max in natural
+    // log units, as the tile kernel's parallel blocks leave theirs; a split
+    // with no visible key leaves zeros and (-inf, 0).
+    const int64_t row =
+        ((sequence * queryTokens + rowToken) * queryHeads + head) * keySplits +
+        split;
+    float *dst = partial + row * DV + vColumn0 + lane / 16;
+#pragma unroll
+    for (int d = 0; d < vSteps; ++d)
+#pragma unroll
+      for (int e = 0; e < 8; ++e)
+        dst[d * 16 + 2 * e] = out[d][e];
+    if (part == 0 && lane < 16)
+      partialMeta[row] = make_float2(rowMax / kLog2e, rowSum);
+    return;
+  }
   float l = rowSum;
   float factor = 1.f;
   if (sinks) {
@@ -493,36 +540,155 @@ __global__ void __launch_bounds__(Waves *kWarp)
   }
   const float inverse = l > 0.f ? factor / l : 0.f;
   float *dst = output +
-               ((sequence * queryTokens + rowToken) * queryHeads + head) * D +
-               column0 + lane / 16;
+               ((sequence * queryTokens + rowToken) * queryHeads + head) * DV +
+               vColumn0 + lane / 16;
 #pragma unroll
-  for (int d = 0; d < kSteps; ++d)
+  for (int d = 0; d < vSteps; ++d)
 #pragma unroll
     for (int e = 0; e < 8; ++e)
       dst[d * 16 + 2 * e] = out[d][e] * inverse;
 #endif
 }
 
-template <int D, int KeyTile, int Waves, int Split>
-int launchTransposed(const TileAttentionArgs &a) {
-  constexpr int kBlockRows = Waves / Split * kTileRows;
+// A key split's minimum tiles: fewer leave its block mostly the work of
+// starting and of its share of the merge.
+constexpr int kMinTilesPerSplit = 2;
+// Blocks a multiprocessor should have for a launch to fill the device.
+constexpr int kBlocksPerMultiprocessor = 4;
+
+int multiprocessorCount() {
+  static int cached = -1;
+  if (cached < 0) {
+    int device = 0, count = 0;
+    cached = hipGetDevice(&device) == hipSuccess &&
+                     hipDeviceGetAttribute(&count,
+                                           hipDeviceAttributeMultiprocessorCount,
+                                           device) == hipSuccess
+                 ? count
+                 : 0;
+  }
+  return cached;
+}
+
+/// The instantiation's shape: key tile, rows a block, and the key splits a
+/// call's blocks take - one, unless its row blocks are too few to fill the
+/// device, then as many as fill it, of whole tiles of the capacity, up to the
+/// most the merge reads. A function of the call's static shape, so that a
+/// replayed step keeps its grid.
+struct WmmaShape {
+  int keyTile = 0;
+  int blockRows = 0;
+  int keySplits = 1;
+};
+
+template <int KeyTile, int Waves, int Split>
+WmmaShape wmmaShapeOf(const TileAttentionArgs &a) {
+  WmmaShape shape;
+  shape.keyTile = KeyTile;
+  shape.blockRows = Waves / Split * kTileRows;
+  const int64_t rows = a.queryTokens * (a.queryHeads / a.kvHeads);
+  const int64_t blocks = (rows + shape.blockRows - 1) / shape.blockRows *
+                         a.kvHeads * a.batchCount;
+  const int64_t target =
+      static_cast<int64_t>(multiprocessorCount()) * kBlocksPerMultiprocessor;
+  if (blocks >= target)
+    return shape;
+  const int64_t tiles = (a.cacheCapacity + KeyTile - 1) / KeyTile;
+  const int64_t splits =
+      std::min<int64_t>({(target + blocks - 1) / blocks,
+                         tiles / kMinTilesPerSplit, kMaxCombinedSplits});
+  shape.keySplits = static_cast<int>(std::max<int64_t>(1, splits));
+  return shape;
+}
+
+/// Calls `visit` with the instantiation (D, DV, KeyTile, Waves, Split) that
+/// takes the call's widths.
+template <typename Visitor>
+int visitWmma(const TileAttentionArgs &a, Visitor &&visit) {
+  if (a.headDimension == 320)
+    return visit(std::integral_constant<int, 320>{},
+                 std::integral_constant<int, 256>{},
+                 std::integral_constant<int, 32>{},
+                 std::integral_constant<int, 8>{},
+                 std::integral_constant<int, 4>{});
+  switch (a.headDimension) {
+  case 64:
+    return visit(std::integral_constant<int, 64>{},
+                 std::integral_constant<int, 64>{},
+                 std::integral_constant<int, 32>{},
+                 std::integral_constant<int, 4>{},
+                 std::integral_constant<int, 1>{});
+  case 128:
+    return visit(std::integral_constant<int, 128>{},
+                 std::integral_constant<int, 128>{},
+                 std::integral_constant<int, 32>{},
+                 std::integral_constant<int, 4>{},
+                 std::integral_constant<int, 1>{});
+  case 256:
+    return visit(std::integral_constant<int, 256>{},
+                 std::integral_constant<int, 256>{},
+                 std::integral_constant<int, 32>{},
+                 std::integral_constant<int, 8>{},
+                 std::integral_constant<int, 2>{});
+  default:
+    return visit(std::integral_constant<int, 512>{},
+                 std::integral_constant<int, 512>{},
+                 std::integral_constant<int, 16>{},
+                 std::integral_constant<int, 8>{},
+                 std::integral_constant<int, 4>{});
+  }
+}
+
+WmmaShape wmmaShape(const TileAttentionArgs &a) {
+  WmmaShape shape;
+  visitWmma(a, [&](auto, auto, auto keyTile, auto waves, auto split) {
+    shape = wmmaShapeOf<decltype(keyTile)::value, decltype(waves)::value,
+                        decltype(split)::value>(a);
+    return 0;
+  });
+  return shape;
+}
+
+size_t splitBytes(const TileAttentionArgs &a, const WmmaShape &shape) {
+  if (shape.keySplits <= 1)
+    return 0;
+  const int64_t rows = a.batchCount * a.queryTokens * a.queryHeads;
+  return static_cast<size_t>(rows) * shape.keySplits *
+         (a.valueDimension * sizeof(float) + sizeof(float2));
+}
+
+template <int D, int DV, int KeyTile, int Waves, int Split>
+int launchTransposed(const TileAttentionArgs &a, const WmmaShape &shape) {
   const int64_t ratio = a.queryHeads / a.kvHeads;
   const int64_t rows = a.queryTokens * ratio;
-  const dim3 grid(static_cast<unsigned>((rows + kBlockRows - 1) / kBlockRows),
+  const int64_t rowBlocks = (rows + shape.blockRows - 1) / shape.blockRows;
+  float *parts = nullptr;
+  float2 *meta = nullptr;
+  if (shape.keySplits > 1) {
+    parts = static_cast<float *>(a.scratch);
+    meta = reinterpret_cast<float2 *>(
+        parts + a.batchCount * a.queryTokens * a.queryHeads * shape.keySplits *
+                    DV);
+  }
+  const dim3 grid(static_cast<unsigned>(rowBlocks * shape.keySplits),
                   static_cast<unsigned>(a.kvHeads),
                   static_cast<unsigned>(a.batchCount));
   (void)hipGetLastError();
   hipLaunchKernelGGL(
-      (transposedAttentionKernel<D, KeyTile, Waves, Split>), grid,
-      dim3(Waves * kWarp), 0, a.stream, a.query, a.keyCache,
-      a.valueCache, a.mask, a.sinks, a.writtenRows, a.output,
+      (transposedAttentionKernel<D, DV, KeyTile, Waves, Split>), grid,
+      dim3(Waves * kWarp), 0, a.stream, a.query, a.keyCache, a.valueCache,
+      a.mask, a.sinks, a.writtenRows, a.output, parts, meta, shape.keySplits,
       static_cast<int>(a.queryTokens), static_cast<int>(a.queryHeads),
       static_cast<int>(a.kvHeads), static_cast<int>(ratio),
       static_cast<int>(a.cacheCapacity),
       static_cast<int>(std::min<int64_t>(a.liveKeys, a.cacheCapacity)),
       static_cast<int>(a.writtenRowCount), static_cast<int>(a.valueWidth),
       static_cast<int>(std::max<int64_t>(a.maskBatchCount, 1)), a.scale);
-  return static_cast<int>(hipGetLastError());
+  if (hipError_t status = hipGetLastError())
+    return static_cast<int>(status);
+  if (shape.keySplits <= 1)
+    return 0;
+  return launchSplitCombine(a, parts, meta, shape.keySplits, KeyTile);
 }
 
 bool wmmaDevice() {
@@ -540,9 +706,7 @@ bool wmmaDevice() {
 }
 
 bool wmmaTakes(const TileAttentionArgs &a) {
-  return a.mask && a.headDimension == a.valueDimension &&
-         (a.headDimension == 64 || a.headDimension == 128 ||
-          a.headDimension == 256 || a.headDimension == 512) &&
+  return a.mask && wmmaWidths(a.headDimension, a.valueDimension) &&
          a.valueWidth % 8 == 0 &&
          a.queryTokens * (a.queryHeads / a.kvHeads) <= INT32_MAX &&
          a.cacheCapacity * a.kvHeads *
@@ -554,21 +718,33 @@ bool wmmaTakes(const TileAttentionArgs &a) {
 
 } // namespace
 
+bool wmmaWidths(int64_t keyWidth, int64_t valueWidth) {
+  return (keyWidth == valueWidth &&
+          (keyWidth == 64 || keyWidth == 128 || keyWidth == 256 ||
+           keyWidth == 512)) ||
+         (keyWidth == 320 && valueWidth == 256);
+}
+
 bool wmmaAttentionTakes(const TileAttentionArgs &a) { return wmmaTakes(a); }
+
+size_t wmmaAttentionScratchBytes(const TileAttentionArgs &a) {
+  return wmmaTakes(a) ? splitBytes(a, wmmaShape(a)) : 0;
+}
 
 int launchWmmaAttention(const TileAttentionArgs &a) {
   if (!wmmaAttentionTakes(a))
     return kTileUnsupported;
-  switch (a.headDimension) {
-  case 64:
-    return launchTransposed<64, 32, 4, 1>(a);
-  case 128:
-    return launchTransposed<128, 32, 4, 1>(a);
-  case 256:
-    return launchTransposed<256, 32, 8, 2>(a);
-  default:
-    return launchTransposed<512, 16, 8, 4>(a);
-  }
+  const WmmaShape shape = wmmaShape(a);
+  // A caller's scratch too small for the splits: the tile kernel takes it.
+  if (shape.keySplits > 1 &&
+      (!a.scratch || a.scratchBytes < splitBytes(a, shape)))
+    return kTileUnsupported;
+  return visitWmma(a, [&](auto d, auto dv, auto keyTile, auto waves,
+                          auto split) {
+    return launchTransposed<decltype(d)::value, decltype(dv)::value,
+                            decltype(keyTile)::value, decltype(waves)::value,
+                            decltype(split)::value>(a, shape);
+  });
 }
 
 } // namespace token_major_gqa
