@@ -51,6 +51,18 @@ func.func @l2norm_rank5(%x: !torch.vtensor<[1,2,3,4,5],f32>) -> !torch.vtensor<[
   return %r : !torch.vtensor<[1,2,3,4],f32>
 }
 
+// Without ord and dim, linalg.norm is the 2-norm of the flattened input.
+// CHECK-LABEL: func.func @linalg_norm_rank5_flat
+// CHECK: hip.reduce_l2
+// CHECK-SAME: reduced_axes = array<i64: 0, 1, 2, 3, 4>
+// CHECK-NOT: torch.
+func.func @linalg_norm_rank5_flat(%x: !torch.vtensor<[1,2,3,4,5],f32>) -> !torch.vtensor<[],f32> {
+  %none = torch.constant.none
+  %false = torch.constant.bool false
+  %r = torch.aten.linalg_norm %x, %none, %none, %false, %none : !torch.vtensor<[1,2,3,4,5],f32>, !torch.none, !torch.none, !torch.bool, !torch.none -> !torch.vtensor<[],f32>
+  return %r : !torch.vtensor<[],f32>
+}
+
 // CHECK-LABEL: func.func @all_rank5
 // CHECK: hip.reduce_sum
 // CHECK-NOT: torch.

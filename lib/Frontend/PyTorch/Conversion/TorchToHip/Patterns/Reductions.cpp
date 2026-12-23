@@ -576,7 +576,11 @@ class L2NormLowering : public OpConversionPattern<TorchOp> {
           op, "requires distinct contiguous in-range axes");
     SmallVector<int64_t> &shape = *reducedShape;
     if constexpr (linalg) {
-      if ((two && axes.size() != 1) || (noneOrd && axes.size() > 2))
+      // Without ord and dim, linalg.norm is the 2-norm of the flattened
+      // input at any rank.
+      bool flattened = noneOrd && isa<Torch::NoneType>(op.getDim().getType());
+      if ((two && axes.size() != 1) ||
+          (noneOrd && !flattened && axes.size() > 2))
         return rewriter.notifyMatchFailure(
             op,
             "matrix spectral norm or higher-rank linalg norm is unsupported");
