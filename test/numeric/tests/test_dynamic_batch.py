@@ -419,3 +419,49 @@ def test_epcontext_reload_then_batch_above_max(request, model_runner, tmp_path):
     assert compiled == [6]
     assert "asks for buckets 1,8 but the compiled model holds 1,4" in log[0]
     assert max(diffs) <= 0.05 + 1e-6, diffs
+
+
+@pytest.mark.usefixtures("rocmlir_flow")
+def test_epcontext_external_archive_uncached_batch(request, model_runner, tmp_path):
+    """Exporting with ep.context_embed_mode=0 keeps the external archive intact
+    and allows compiling uncached batches both before and after reloading the
+    EPContext against a read-only archive."""
+    import hashlib
+
+    ctx = tmp_path / "model_ext_ctx.onnx"
+    diffs_before, compiled_before = _run(
+        request,
+        model_runner,
+        _qdq_conv(),
+        [[1, 8, 16, 16], [6, 8, 16, 16]],
+        {"HIPDNN_EP_COMPILE_BATCHES": "1,4"},
+        config={
+            "ep.context_enable": "1",
+            "ep.context_embed_mode": "0",
+            "ep.context_file_path": str(ctx),
+        },
+    )
+    assert compiled_before == [1, 4, 6]
+    assert max(diffs_before) <= 0.05 + 1e-6, diffs_before
+
+    archives = [p for p in tmp_path.iterdir() if p != ctx and p.is_file()]
+    assert archives, f"expected external archive next to {ctx}"
+    before_hashes = {p: hashlib.sha256(p.read_bytes()).hexdigest() for p in archives}
+    for p in archives:
+        p.chmod(0o444)
+    try:
+        diffs_after, compiled_after = _run(
+            request,
+            model_runner,
+            _qdq_conv(),
+            [[6, 8, 16, 16]],
+            {"HIPDNN_EP_COMPILE_BATCHES": "1,4"},
+            session_model=ctx,
+        )
+        assert compiled_after == [6]
+        assert max(diffs_after) <= 0.05 + 1e-6, diffs_after
+        for p, digest in before_hashes.items():
+            assert hashlib.sha256(p.read_bytes()).hexdigest() == digest
+    finally:
+        for p in archives:
+            p.chmod(0o644)

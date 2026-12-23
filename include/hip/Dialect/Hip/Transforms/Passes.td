@@ -1907,8 +1907,9 @@ def ReportResidualDynamicPass
     rocMLIR fusion away from it. This pass counts the hip conv, gemm, matmul
     and quantized conv / matmul ops in `@main_graph` with an operand or
     result that is not statically shaped, records the count as the module
-    attribute `hip.residual_dynamic`, and prints it with the locations of
-    the first three to stderr.
+    attribute `hip.residual_dynamic`, and (when `HIPDNN_EP_TIMING` or
+    `HIPDNN_EP_DEBUG` is enabled) prints it with the locations of the first
+    three to stderr.
   }];
 }
 

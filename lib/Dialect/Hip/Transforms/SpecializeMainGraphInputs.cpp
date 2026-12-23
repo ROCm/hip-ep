@@ -171,6 +171,17 @@ std::optional<SmallVector<int64_t>> constantShape(Value shape) {
   return dims;
 }
 
+// Before:
+//   %c = arith.constant dense<[4, 2048]> : tensor<2xi64>
+//   %r = tensor.reshape %src(%c) : (tensor<4x32x64xf32>, tensor<2xi64>)
+//                                  -> tensor<?x2048xf32>
+//   use(%r)
+// After:
+//   %c = arith.constant dense<[4, 2048]> : tensor<2xi64>
+//   %r = tensor.reshape %src(%c) : (tensor<4x32x64xf32>, tensor<2xi64>)
+//                                  -> tensor<4x2048xf32>
+//   %cast = tensor.cast %r : tensor<4x2048xf32> to tensor<?x2048xf32>
+//   use(%cast)
 struct RefineStaticReshapesPass
     : impl::RefineStaticReshapesPassBase<RefineStaticReshapesPass> {
   void runOnOperation() override {
