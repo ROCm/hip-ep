@@ -151,19 +151,31 @@ class TestConvToGemm:
         model = _conv_model(np.float32, x_shape, [8, 3, 4, 4], 2, True)
         _check(rocmlir_session, np.float32, model, x_shape, expect_gemm=False)
 
+    @pytest.mark.parametrize(
+        "channels,spatial",
+        [
+            pytest.param(5, 3, id="small_inline"),
+            pytest.param(256, 6, id="large"),
+        ],
+    )
     @pytest.mark.parametrize("stride", [1, 2])
     @pytest.mark.parametrize("bias,relu", [(True, False), (False, False), (True, True)])
     @pytest.mark.parametrize("n", [1, 2])
-    def test_pointwise_f32(self, rocmlir_session, stride, bias, relu, n):
-        x_shape = [n, 256, 6, 6]
-        w_shape = [256, 256, 1, 1]
+    def test_pointwise_f32(
+        self, rocmlir_session, channels, spatial, stride, bias, relu, n
+    ):
+        x_shape = [n, channels, spatial, spatial]
+        w_shape = [channels, channels, 1, 1]
         model = _conv_model(np.float32, x_shape, w_shape, stride, bias, relu)
         # The 1x1 rewrite pre-transposes the filter, so it must read the
         # constant at compile time. The importer moves anything larger than the
         # inline threshold (127 bytes by default, overridden by the
         # XLNX_model_clone_external_data_threshold EP option or
-        # XLNX_ABI_2_0_CLONE_EXTERNAL_DATA_THRESHOLD env var) out of reach;
-        # without a large enough threshold the 1x1 convs stay convolutions.
+        # XLNX_ABI_2_0_CLONE_EXTERNAL_DATA_THRESHOLD env var) out of reach.
+        # The 5x5 f32 filter (100 bytes) stays inline at the default threshold
+        # (and satisfies P * (C + M) <= 4 * M * C for both stride 1 and 2), so
+        # the default run exercises the pointwise rewrite; the 256x256 filter
+        # (262144 bytes) covers large filters and threshold-gated runs.
         _check(
             rocmlir_session,
             np.float32,

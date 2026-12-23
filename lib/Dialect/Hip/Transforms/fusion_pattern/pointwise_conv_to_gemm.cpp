@@ -5,7 +5,7 @@
 //===- pointwise_conv_to_gemm.cpp - 1x1 hip.conv as a GEMM ----------------===//
 //
 // Why and when: pointwise_conv_to_gemm.hpp. The IR for N == 1, a stride of 2,
-// 1024 -> 2048 channels over 14x14 (the resnet50 layer4.0 downsample):
+// 1024 -> 2048 channels over 14x14:
 //
 //   Before:
 //     %y = hip.conv(%ctx) ins(%x, %w, %b) outs(%init : tensor<1x2048x7x7>)
@@ -147,15 +147,10 @@ struct PointwiseConvToGemm : public mlir::OpRewritePattern<mlir::hip::ConvOp> {
     // A single position is the patch-embed pattern's single-patch case.
     if (P == 1)
       return rewriter.notifyMatchFailure(conv, "conv.single_position");
-    // The GEMM form pays for the filter read and costs a transpose of the
-    // result, so it wins only where the filter is not dwarfed by the
-    // activations. Measured on halo06 (f32, avg ms; opt4 -> this pass with the
-    // cutoff at 4 / with no cutoff): resnet50 3.23 -> 2.62 / 2.67, effnetv2_s
-    // 4.40 -> 4.00 / 4.14, yolo12n 2.53 -> 2.52 / 2.61, deeplabv3_resnet50
-    // 40.0 -> 40.3 / 38.4, hrnetv2_w48 51.6 -> 51.8 / 52.3, centerpoint_dense
-    // 43.5 -> 43.7 / 44.4. The cutoff keeps the 1x1 convs of yolo12n (160x160
-    // to 20x20 positions, filters under 400 KiB) off the GEMM path, which no
-    // cutoff-free run could without losing 3%.
+    // The GEMM form saves on reading the pre-transposed filter [C, M] but adds
+    // a transpose of the [H2, W2, 1, M] result back to NCHW, so apply it only
+    // when activation volume P * (C + M) does not dwarf filter size M * C
+    // beyond kMaxActivationToFilterRatio.
     if (static_cast<double>(P) * static_cast<double>(C + M) >
         kMaxActivationToFilterRatio * static_cast<double>(M) * C)
       return rewriter.notifyMatchFailure(conv, "conv.activation_bound");
