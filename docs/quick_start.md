@@ -168,6 +168,10 @@ does not cover the in-tree LLVM build
 (`--cmake_extra_defines ENABLE_ROCMLIRTRITON=ON`), which needs a single-config
 generator.
 
+Set `HIPDNN_EP_BUILD_PYTORCH=ON` to configure the native Torch dialect targets.
+Set `HIPDNN_EP_TORCH_MLIR_ARCHIVE` to use a local copy of the pinned source
+archive. CMake verifies the archive SHA-256.
+
 Run from the project root:
 
 ```bash
