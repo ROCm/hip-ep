@@ -15,19 +15,19 @@ module attributes {hipdnn.input_count = 0 : i64, hipdnn.input_shapes = [],
   llvm.func @get_dyn_size(!llvm.ptr) -> i64
   llvm.func @hipdnn_ep_run_if(!llvm.ptr, !llvm.ptr) -> i32
 
-  // Case 1: Fixed-size alloca barrier, non-constant live-out, and literal
-  // live-in/live-out cloning in >256 calls.
+  // Case 1: Local fixed-size alloca (stays in helper after preceding check),
+  // non-constant live-out, and literal live-in/live-out cloning in >256 calls.
   // CHECK-LABEL: llvm.func private @branch_allocas__status_chunk_0(
   // CHECK-SAME: %{{.*}}: !llvm.ptr, %{{.*}}: !llvm.ptr) -> i32
   // CHECK-SAME: no_inline
   // CHECK: llvm.mlir.constant(42 : i32) : i32
+  // CHECK: llvm.call @wrap_op
+  // CHECK: llvm.cond_br
+  // CHECK: llvm.alloca
   // CHECK: llvm.store
   // CHECK-LABEL: llvm.func private @branch_allocas(
   // CHECK-SAME: -> i32
   // CHECK: llvm.mlir.constant(99 : i32) : i32
-  // CHECK: llvm.call @wrap_op
-  // CHECK: llvm.cond_br
-  // CHECK: llvm.alloca
   // CHECK: llvm.call @branch_allocas__status_chunk_0
   // CHECK: llvm.load
   // CHECK: llvm.call @consume_i32

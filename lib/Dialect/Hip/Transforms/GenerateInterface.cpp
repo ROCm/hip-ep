@@ -417,11 +417,9 @@ outlineStatusCheckChunk(ModuleOp module, LLVM::LLVMFuncOp graph,
     rangeSet.insert(&*it);
   }
 
-  // Chunks are split around every llvm.alloca in propagateGraphErrors, so no
-  // stack allocation is ever moved ahead of an earlier status check or
-  // outlined into a helper where its lifetime would end on return.
-  assert(llvm::none_of(
-      rangeOps, [](Operation *op) { return isa<LLVM::AllocaOp>(op); }));
+  // Non-escaping allocas stay in-place inside the helper so their execution
+  // order relative to earlier status checks is preserved; escaping allocas
+  // split chunks in propagateGraphErrors so their storage outlives the helper.
 
   auto isCloneableLiteral = [](Operation *op) {
     return isa<LLVM::ConstantOp, LLVM::ZeroOp, LLVM::UndefOp, LLVM::PoisonOp>(
@@ -728,11 +726,48 @@ static LogicalResult propagateGraphErrors(ModuleOp module) {
     for (LLVM::CallOp call : checked)
       byBlock[call->getBlock()].push_back(call);
 
-    auto hasAllocaBetween = [](LLVM::CallOp prev, LLVM::CallOp next) {
+    // An alloca between prev and next is a chunk barrier only if its pointer
+    // can escape [firstOp .. next] (used outside the range, stored as a value,
+    // or passed to an unrecognized op). Non-escaping local allocas (such as
+    // per-op shape metadata slots) stay in-place inside the helper, preserving
+    // both execution order and stack lifetimes.
+    auto allocaEscapesRange = [](LLVM::AllocaOp alloca, Operation *firstOp,
+                                 Operation *lastOp) {
+      Block *blk = firstOp->getBlock();
+      SmallVector<Value> worklist{alloca.getResult()};
+      while (!worklist.empty()) {
+        Value ptrVal = worklist.pop_back_val();
+        for (OpOperand &use : ptrVal.getUses()) {
+          Operation *user = use.getOwner();
+          if (user->getBlock() != blk || user->isBeforeInBlock(firstOp) ||
+              lastOp->isBeforeInBlock(user))
+            return true;
+          if (isa<LLVM::GEPOp, LLVM::BitcastOp, LLVM::AddrSpaceCastOp>(user)) {
+            worklist.push_back(user->getResult(0));
+          } else if (auto store = dyn_cast<LLVM::StoreOp>(user)) {
+            // Safe when writing into the local slot; escapes if the pointer
+            // itself is stored as the value operand.
+            if (use.getOperandNumber() == 0)
+              return true;
+          } else if (isa<LLVM::LoadOp, LLVM::CallOp>(user)) {
+            // Reading from the local slot or passing it to an in-chunk call.
+            continue;
+          } else {
+            return true;
+          }
+        }
+      }
+      return false;
+    };
+
+    auto hasEscapingAllocaBetween = [&](Operation *firstOp, LLVM::CallOp prev,
+                                        LLVM::CallOp next) {
       for (auto it = std::next(prev->getIterator()), end = next->getIterator();
            it != end; ++it) {
-        if (isa<LLVM::AllocaOp>(&*it))
-          return true;
+        if (auto alloca = dyn_cast<LLVM::AllocaOp>(&*it)) {
+          if (allocaEscapesRange(alloca, firstOp, next.getOperation()))
+            return true;
+        }
       }
       return false;
     };
@@ -745,7 +780,8 @@ static LogicalResult propagateGraphErrors(ModuleOp module) {
         size_t end = start + 1;
         while (end < blkCalls.size() &&
                (end - start) < kMaxInlineStatusChecks &&
-               !hasAllocaBetween(blkCalls[end - 1], blkCalls[end])) {
+               !hasEscapingAllocaBetween(blkCalls[start].getOperation(),
+                                         blkCalls[end - 1], blkCalls[end])) {
           ++end;
         }
         size_t count = end - start;
