@@ -4,11 +4,609 @@
 // RUN: hip-mlir-opt --hip-to-llvm-pipeline %s | FileCheck %s
 
 // Verify graphs with >256 runtime status checks outline chunks into private
-// helpers so no single function has an unbounded chain of cond_br blocks.
+// no_inline helpers, preserve live-outs and allocas, and enforce the cutoff
+// function-wide across multiple blocks.
 module attributes {hipdnn.input_count = 0 : i64, hipdnn.input_shapes = [],
                    hipdnn.output_count = 0 : i64, hipdnn.output_shapes = []} {
   llvm.func @wrap_op(!llvm.ptr) -> i32
+  llvm.func @consume_ptr(!llvm.ptr)
+  llvm.func @consume_i32(i32)
+  llvm.func @get_dyn_size(!llvm.ptr) -> i64
+  llvm.func @hipdnn_ep_run_if(!llvm.ptr, !llvm.ptr) -> i32
 
+  // Case 1: Live-out value, constant alloca, and dynamic alloca in >256 calls.
+  // CHECK-LABEL: llvm.func private @branch_allocas__status_chunk_0(
+  // CHECK-SAME: -> i32
+  // CHECK-SAME: no_inline
+  // CHECK: llvm.store
+  // CHECK-LABEL: llvm.func private @branch_allocas(
+  // CHECK-SAME: -> i32
+  // CHECK: llvm.call @branch_allocas__status_chunk_0
+  // CHECK: llvm.load
+  // CHECK: llvm.alloca
+  // CHECK: llvm.call @consume_i32
+  llvm.func private @branch_allocas(%state: !llvm.ptr) {
+    %r0 = llvm.call @wrap_op(%state) : (!llvm.ptr) -> i32
+    %c1 = llvm.mlir.constant(1 : i64) : i64
+    %const_slot = llvm.alloca %c1 x i32 : (i64) -> !llvm.ptr
+    llvm.call @consume_ptr(%const_slot) : (!llvm.ptr) -> ()
+    %live = llvm.mlir.constant(42 : i32) : i32
+    %a1 = llvm.call @wrap_op(%state) : (!llvm.ptr) -> i32
+    %a2 = llvm.call @wrap_op(%state) : (!llvm.ptr) -> i32
+    %a3 = llvm.call @wrap_op(%state) : (!llvm.ptr) -> i32
+    %a4 = llvm.call @wrap_op(%state) : (!llvm.ptr) -> i32
+    %a5 = llvm.call @wrap_op(%state) : (!llvm.ptr) -> i32
+    %a6 = llvm.call @wrap_op(%state) : (!llvm.ptr) -> i32
+    %a7 = llvm.call @wrap_op(%state) : (!llvm.ptr) -> i32
+    %a8 = llvm.call @wrap_op(%state) : (!llvm.ptr) -> i32
+    %a9 = llvm.call @wrap_op(%state) : (!llvm.ptr) -> i32
+    %a10 = llvm.call @wrap_op(%state) : (!llvm.ptr) -> i32
+    %a11 = llvm.call @wrap_op(%state) : (!llvm.ptr) -> i32
+    %a12 = llvm.call @wrap_op(%state) : (!llvm.ptr) -> i32
+    %a13 = llvm.call @wrap_op(%state) : (!llvm.ptr) -> i32
+    %a14 = llvm.call @wrap_op(%state) : (!llvm.ptr) -> i32
+    %a15 = llvm.call @wrap_op(%state) : (!llvm.ptr) -> i32
+    %a16 = llvm.call @wrap_op(%state) : (!llvm.ptr) -> i32
+    %a17 = llvm.call @wrap_op(%state) : (!llvm.ptr) -> i32
+    %a18 = llvm.call @wrap_op(%state) : (!llvm.ptr) -> i32
+    %a19 = llvm.call @wrap_op(%state) : (!llvm.ptr) -> i32
+    %a20 = llvm.call @wrap_op(%state) : (!llvm.ptr) -> i32
+    %a21 = llvm.call @wrap_op(%state) : (!llvm.ptr) -> i32
+    %a22 = llvm.call @wrap_op(%state) : (!llvm.ptr) -> i32
+    %a23 = llvm.call @wrap_op(%state) : (!llvm.ptr) -> i32
+    %a24 = llvm.call @wrap_op(%state) : (!llvm.ptr) -> i32
+    %a25 = llvm.call @wrap_op(%state) : (!llvm.ptr) -> i32
+    %a26 = llvm.call @wrap_op(%state) : (!llvm.ptr) -> i32
+    %a27 = llvm.call @wrap_op(%state) : (!llvm.ptr) -> i32
+    %a28 = llvm.call @wrap_op(%state) : (!llvm.ptr) -> i32
+    %a29 = llvm.call @wrap_op(%state) : (!llvm.ptr) -> i32
+    %a30 = llvm.call @wrap_op(%state) : (!llvm.ptr) -> i32
+    %a31 = llvm.call @wrap_op(%state) : (!llvm.ptr) -> i32
+    %a32 = llvm.call @wrap_op(%state) : (!llvm.ptr) -> i32
+    %a33 = llvm.call @wrap_op(%state) : (!llvm.ptr) -> i32
+    %a34 = llvm.call @wrap_op(%state) : (!llvm.ptr) -> i32
+    %a35 = llvm.call @wrap_op(%state) : (!llvm.ptr) -> i32
+    %a36 = llvm.call @wrap_op(%state) : (!llvm.ptr) -> i32
+    %a37 = llvm.call @wrap_op(%state) : (!llvm.ptr) -> i32
+    %a38 = llvm.call @wrap_op(%state) : (!llvm.ptr) -> i32
+    %a39 = llvm.call @wrap_op(%state) : (!llvm.ptr) -> i32
+    %a40 = llvm.call @wrap_op(%state) : (!llvm.ptr) -> i32
+    %a41 = llvm.call @wrap_op(%state) : (!llvm.ptr) -> i32
+    %a42 = llvm.call @wrap_op(%state) : (!llvm.ptr) -> i32
+    %a43 = llvm.call @wrap_op(%state) : (!llvm.ptr) -> i32
+    %a44 = llvm.call @wrap_op(%state) : (!llvm.ptr) -> i32
+    %a45 = llvm.call @wrap_op(%state) : (!llvm.ptr) -> i32
+    %a46 = llvm.call @wrap_op(%state) : (!llvm.ptr) -> i32
+    %a47 = llvm.call @wrap_op(%state) : (!llvm.ptr) -> i32
+    %a48 = llvm.call @wrap_op(%state) : (!llvm.ptr) -> i32
+    %a49 = llvm.call @wrap_op(%state) : (!llvm.ptr) -> i32
+    %a50 = llvm.call @wrap_op(%state) : (!llvm.ptr) -> i32
+    %a51 = llvm.call @wrap_op(%state) : (!llvm.ptr) -> i32
+    %a52 = llvm.call @wrap_op(%state) : (!llvm.ptr) -> i32
+    %a53 = llvm.call @wrap_op(%state) : (!llvm.ptr) -> i32
+    %a54 = llvm.call @wrap_op(%state) : (!llvm.ptr) -> i32
+    %a55 = llvm.call @wrap_op(%state) : (!llvm.ptr) -> i32
+    %a56 = llvm.call @wrap_op(%state) : (!llvm.ptr) -> i32
+    %a57 = llvm.call @wrap_op(%state) : (!llvm.ptr) -> i32
+    %a58 = llvm.call @wrap_op(%state) : (!llvm.ptr) -> i32
+    %a59 = llvm.call @wrap_op(%state) : (!llvm.ptr) -> i32
+    %a60 = llvm.call @wrap_op(%state) : (!llvm.ptr) -> i32
+    %a61 = llvm.call @wrap_op(%state) : (!llvm.ptr) -> i32
+    %a62 = llvm.call @wrap_op(%state) : (!llvm.ptr) -> i32
+    %a63 = llvm.call @wrap_op(%state) : (!llvm.ptr) -> i32
+    %a64 = llvm.call @wrap_op(%state) : (!llvm.ptr) -> i32
+    %a65 = llvm.call @wrap_op(%state) : (!llvm.ptr) -> i32
+    %a66 = llvm.call @wrap_op(%state) : (!llvm.ptr) -> i32
+    %a67 = llvm.call @wrap_op(%state) : (!llvm.ptr) -> i32
+    %a68 = llvm.call @wrap_op(%state) : (!llvm.ptr) -> i32
+    %a69 = llvm.call @wrap_op(%state) : (!llvm.ptr) -> i32
+    %a70 = llvm.call @wrap_op(%state) : (!llvm.ptr) -> i32
+    %a71 = llvm.call @wrap_op(%state) : (!llvm.ptr) -> i32
+    %a72 = llvm.call @wrap_op(%state) : (!llvm.ptr) -> i32
+    %a73 = llvm.call @wrap_op(%state) : (!llvm.ptr) -> i32
+    %a74 = llvm.call @wrap_op(%state) : (!llvm.ptr) -> i32
+    %a75 = llvm.call @wrap_op(%state) : (!llvm.ptr) -> i32
+    %a76 = llvm.call @wrap_op(%state) : (!llvm.ptr) -> i32
+    %a77 = llvm.call @wrap_op(%state) : (!llvm.ptr) -> i32
+    %a78 = llvm.call @wrap_op(%state) : (!llvm.ptr) -> i32
+    %a79 = llvm.call @wrap_op(%state) : (!llvm.ptr) -> i32
+    %a80 = llvm.call @wrap_op(%state) : (!llvm.ptr) -> i32
+    %a81 = llvm.call @wrap_op(%state) : (!llvm.ptr) -> i32
+    %a82 = llvm.call @wrap_op(%state) : (!llvm.ptr) -> i32
+    %a83 = llvm.call @wrap_op(%state) : (!llvm.ptr) -> i32
+    %a84 = llvm.call @wrap_op(%state) : (!llvm.ptr) -> i32
+    %a85 = llvm.call @wrap_op(%state) : (!llvm.ptr) -> i32
+    %a86 = llvm.call @wrap_op(%state) : (!llvm.ptr) -> i32
+    %a87 = llvm.call @wrap_op(%state) : (!llvm.ptr) -> i32
+    %a88 = llvm.call @wrap_op(%state) : (!llvm.ptr) -> i32
+    %a89 = llvm.call @wrap_op(%state) : (!llvm.ptr) -> i32
+    %a90 = llvm.call @wrap_op(%state) : (!llvm.ptr) -> i32
+    %a91 = llvm.call @wrap_op(%state) : (!llvm.ptr) -> i32
+    %a92 = llvm.call @wrap_op(%state) : (!llvm.ptr) -> i32
+    %a93 = llvm.call @wrap_op(%state) : (!llvm.ptr) -> i32
+    %a94 = llvm.call @wrap_op(%state) : (!llvm.ptr) -> i32
+    %a95 = llvm.call @wrap_op(%state) : (!llvm.ptr) -> i32
+    %a96 = llvm.call @wrap_op(%state) : (!llvm.ptr) -> i32
+    %a97 = llvm.call @wrap_op(%state) : (!llvm.ptr) -> i32
+    %a98 = llvm.call @wrap_op(%state) : (!llvm.ptr) -> i32
+    %a99 = llvm.call @wrap_op(%state) : (!llvm.ptr) -> i32
+    %a100 = llvm.call @wrap_op(%state) : (!llvm.ptr) -> i32
+    %a101 = llvm.call @wrap_op(%state) : (!llvm.ptr) -> i32
+    %a102 = llvm.call @wrap_op(%state) : (!llvm.ptr) -> i32
+    %a103 = llvm.call @wrap_op(%state) : (!llvm.ptr) -> i32
+    %a104 = llvm.call @wrap_op(%state) : (!llvm.ptr) -> i32
+    %a105 = llvm.call @wrap_op(%state) : (!llvm.ptr) -> i32
+    %a106 = llvm.call @wrap_op(%state) : (!llvm.ptr) -> i32
+    %a107 = llvm.call @wrap_op(%state) : (!llvm.ptr) -> i32
+    %a108 = llvm.call @wrap_op(%state) : (!llvm.ptr) -> i32
+    %a109 = llvm.call @wrap_op(%state) : (!llvm.ptr) -> i32
+    %a110 = llvm.call @wrap_op(%state) : (!llvm.ptr) -> i32
+    %a111 = llvm.call @wrap_op(%state) : (!llvm.ptr) -> i32
+    %a112 = llvm.call @wrap_op(%state) : (!llvm.ptr) -> i32
+    %a113 = llvm.call @wrap_op(%state) : (!llvm.ptr) -> i32
+    %a114 = llvm.call @wrap_op(%state) : (!llvm.ptr) -> i32
+    %a115 = llvm.call @wrap_op(%state) : (!llvm.ptr) -> i32
+    %a116 = llvm.call @wrap_op(%state) : (!llvm.ptr) -> i32
+    %a117 = llvm.call @wrap_op(%state) : (!llvm.ptr) -> i32
+    %a118 = llvm.call @wrap_op(%state) : (!llvm.ptr) -> i32
+    %a119 = llvm.call @wrap_op(%state) : (!llvm.ptr) -> i32
+    %a120 = llvm.call @wrap_op(%state) : (!llvm.ptr) -> i32
+    %a121 = llvm.call @wrap_op(%state) : (!llvm.ptr) -> i32
+    %a122 = llvm.call @wrap_op(%state) : (!llvm.ptr) -> i32
+    %a123 = llvm.call @wrap_op(%state) : (!llvm.ptr) -> i32
+    %a124 = llvm.call @wrap_op(%state) : (!llvm.ptr) -> i32
+    %a125 = llvm.call @wrap_op(%state) : (!llvm.ptr) -> i32
+    %a126 = llvm.call @wrap_op(%state) : (!llvm.ptr) -> i32
+    %a127 = llvm.call @wrap_op(%state) : (!llvm.ptr) -> i32
+    %a128 = llvm.call @wrap_op(%state) : (!llvm.ptr) -> i32
+    %a129 = llvm.call @wrap_op(%state) : (!llvm.ptr) -> i32
+    %dyn_n = llvm.call @get_dyn_size(%state) : (!llvm.ptr) -> i64
+    %dyn_slot = llvm.alloca %dyn_n x i32 : (i64) -> !llvm.ptr
+    llvm.call @consume_ptr(%dyn_slot) : (!llvm.ptr) -> ()
+    %a130 = llvm.call @wrap_op(%state) : (!llvm.ptr) -> i32
+    %a131 = llvm.call @wrap_op(%state) : (!llvm.ptr) -> i32
+    %a132 = llvm.call @wrap_op(%state) : (!llvm.ptr) -> i32
+    %a133 = llvm.call @wrap_op(%state) : (!llvm.ptr) -> i32
+    %a134 = llvm.call @wrap_op(%state) : (!llvm.ptr) -> i32
+    %a135 = llvm.call @wrap_op(%state) : (!llvm.ptr) -> i32
+    %a136 = llvm.call @wrap_op(%state) : (!llvm.ptr) -> i32
+    %a137 = llvm.call @wrap_op(%state) : (!llvm.ptr) -> i32
+    %a138 = llvm.call @wrap_op(%state) : (!llvm.ptr) -> i32
+    %a139 = llvm.call @wrap_op(%state) : (!llvm.ptr) -> i32
+    %a140 = llvm.call @wrap_op(%state) : (!llvm.ptr) -> i32
+    %a141 = llvm.call @wrap_op(%state) : (!llvm.ptr) -> i32
+    %a142 = llvm.call @wrap_op(%state) : (!llvm.ptr) -> i32
+    %a143 = llvm.call @wrap_op(%state) : (!llvm.ptr) -> i32
+    %a144 = llvm.call @wrap_op(%state) : (!llvm.ptr) -> i32
+    %a145 = llvm.call @wrap_op(%state) : (!llvm.ptr) -> i32
+    %a146 = llvm.call @wrap_op(%state) : (!llvm.ptr) -> i32
+    %a147 = llvm.call @wrap_op(%state) : (!llvm.ptr) -> i32
+    %a148 = llvm.call @wrap_op(%state) : (!llvm.ptr) -> i32
+    %a149 = llvm.call @wrap_op(%state) : (!llvm.ptr) -> i32
+    %a150 = llvm.call @wrap_op(%state) : (!llvm.ptr) -> i32
+    %a151 = llvm.call @wrap_op(%state) : (!llvm.ptr) -> i32
+    %a152 = llvm.call @wrap_op(%state) : (!llvm.ptr) -> i32
+    %a153 = llvm.call @wrap_op(%state) : (!llvm.ptr) -> i32
+    %a154 = llvm.call @wrap_op(%state) : (!llvm.ptr) -> i32
+    %a155 = llvm.call @wrap_op(%state) : (!llvm.ptr) -> i32
+    %a156 = llvm.call @wrap_op(%state) : (!llvm.ptr) -> i32
+    %a157 = llvm.call @wrap_op(%state) : (!llvm.ptr) -> i32
+    %a158 = llvm.call @wrap_op(%state) : (!llvm.ptr) -> i32
+    %a159 = llvm.call @wrap_op(%state) : (!llvm.ptr) -> i32
+    %a160 = llvm.call @wrap_op(%state) : (!llvm.ptr) -> i32
+    %a161 = llvm.call @wrap_op(%state) : (!llvm.ptr) -> i32
+    %a162 = llvm.call @wrap_op(%state) : (!llvm.ptr) -> i32
+    %a163 = llvm.call @wrap_op(%state) : (!llvm.ptr) -> i32
+    %a164 = llvm.call @wrap_op(%state) : (!llvm.ptr) -> i32
+    %a165 = llvm.call @wrap_op(%state) : (!llvm.ptr) -> i32
+    %a166 = llvm.call @wrap_op(%state) : (!llvm.ptr) -> i32
+    %a167 = llvm.call @wrap_op(%state) : (!llvm.ptr) -> i32
+    %a168 = llvm.call @wrap_op(%state) : (!llvm.ptr) -> i32
+    %a169 = llvm.call @wrap_op(%state) : (!llvm.ptr) -> i32
+    %a170 = llvm.call @wrap_op(%state) : (!llvm.ptr) -> i32
+    %a171 = llvm.call @wrap_op(%state) : (!llvm.ptr) -> i32
+    %a172 = llvm.call @wrap_op(%state) : (!llvm.ptr) -> i32
+    %a173 = llvm.call @wrap_op(%state) : (!llvm.ptr) -> i32
+    %a174 = llvm.call @wrap_op(%state) : (!llvm.ptr) -> i32
+    %a175 = llvm.call @wrap_op(%state) : (!llvm.ptr) -> i32
+    %a176 = llvm.call @wrap_op(%state) : (!llvm.ptr) -> i32
+    %a177 = llvm.call @wrap_op(%state) : (!llvm.ptr) -> i32
+    %a178 = llvm.call @wrap_op(%state) : (!llvm.ptr) -> i32
+    %a179 = llvm.call @wrap_op(%state) : (!llvm.ptr) -> i32
+    %a180 = llvm.call @wrap_op(%state) : (!llvm.ptr) -> i32
+    %a181 = llvm.call @wrap_op(%state) : (!llvm.ptr) -> i32
+    %a182 = llvm.call @wrap_op(%state) : (!llvm.ptr) -> i32
+    %a183 = llvm.call @wrap_op(%state) : (!llvm.ptr) -> i32
+    %a184 = llvm.call @wrap_op(%state) : (!llvm.ptr) -> i32
+    %a185 = llvm.call @wrap_op(%state) : (!llvm.ptr) -> i32
+    %a186 = llvm.call @wrap_op(%state) : (!llvm.ptr) -> i32
+    %a187 = llvm.call @wrap_op(%state) : (!llvm.ptr) -> i32
+    %a188 = llvm.call @wrap_op(%state) : (!llvm.ptr) -> i32
+    %a189 = llvm.call @wrap_op(%state) : (!llvm.ptr) -> i32
+    %a190 = llvm.call @wrap_op(%state) : (!llvm.ptr) -> i32
+    %a191 = llvm.call @wrap_op(%state) : (!llvm.ptr) -> i32
+    %a192 = llvm.call @wrap_op(%state) : (!llvm.ptr) -> i32
+    %a193 = llvm.call @wrap_op(%state) : (!llvm.ptr) -> i32
+    %a194 = llvm.call @wrap_op(%state) : (!llvm.ptr) -> i32
+    %a195 = llvm.call @wrap_op(%state) : (!llvm.ptr) -> i32
+    %a196 = llvm.call @wrap_op(%state) : (!llvm.ptr) -> i32
+    %a197 = llvm.call @wrap_op(%state) : (!llvm.ptr) -> i32
+    %a198 = llvm.call @wrap_op(%state) : (!llvm.ptr) -> i32
+    %a199 = llvm.call @wrap_op(%state) : (!llvm.ptr) -> i32
+    %a200 = llvm.call @wrap_op(%state) : (!llvm.ptr) -> i32
+    %a201 = llvm.call @wrap_op(%state) : (!llvm.ptr) -> i32
+    %a202 = llvm.call @wrap_op(%state) : (!llvm.ptr) -> i32
+    %a203 = llvm.call @wrap_op(%state) : (!llvm.ptr) -> i32
+    %a204 = llvm.call @wrap_op(%state) : (!llvm.ptr) -> i32
+    %a205 = llvm.call @wrap_op(%state) : (!llvm.ptr) -> i32
+    %a206 = llvm.call @wrap_op(%state) : (!llvm.ptr) -> i32
+    %a207 = llvm.call @wrap_op(%state) : (!llvm.ptr) -> i32
+    %a208 = llvm.call @wrap_op(%state) : (!llvm.ptr) -> i32
+    %a209 = llvm.call @wrap_op(%state) : (!llvm.ptr) -> i32
+    %a210 = llvm.call @wrap_op(%state) : (!llvm.ptr) -> i32
+    %a211 = llvm.call @wrap_op(%state) : (!llvm.ptr) -> i32
+    %a212 = llvm.call @wrap_op(%state) : (!llvm.ptr) -> i32
+    %a213 = llvm.call @wrap_op(%state) : (!llvm.ptr) -> i32
+    %a214 = llvm.call @wrap_op(%state) : (!llvm.ptr) -> i32
+    %a215 = llvm.call @wrap_op(%state) : (!llvm.ptr) -> i32
+    %a216 = llvm.call @wrap_op(%state) : (!llvm.ptr) -> i32
+    %a217 = llvm.call @wrap_op(%state) : (!llvm.ptr) -> i32
+    %a218 = llvm.call @wrap_op(%state) : (!llvm.ptr) -> i32
+    %a219 = llvm.call @wrap_op(%state) : (!llvm.ptr) -> i32
+    %a220 = llvm.call @wrap_op(%state) : (!llvm.ptr) -> i32
+    %a221 = llvm.call @wrap_op(%state) : (!llvm.ptr) -> i32
+    %a222 = llvm.call @wrap_op(%state) : (!llvm.ptr) -> i32
+    %a223 = llvm.call @wrap_op(%state) : (!llvm.ptr) -> i32
+    %a224 = llvm.call @wrap_op(%state) : (!llvm.ptr) -> i32
+    %a225 = llvm.call @wrap_op(%state) : (!llvm.ptr) -> i32
+    %a226 = llvm.call @wrap_op(%state) : (!llvm.ptr) -> i32
+    %a227 = llvm.call @wrap_op(%state) : (!llvm.ptr) -> i32
+    %a228 = llvm.call @wrap_op(%state) : (!llvm.ptr) -> i32
+    %a229 = llvm.call @wrap_op(%state) : (!llvm.ptr) -> i32
+    %a230 = llvm.call @wrap_op(%state) : (!llvm.ptr) -> i32
+    %a231 = llvm.call @wrap_op(%state) : (!llvm.ptr) -> i32
+    %a232 = llvm.call @wrap_op(%state) : (!llvm.ptr) -> i32
+    %a233 = llvm.call @wrap_op(%state) : (!llvm.ptr) -> i32
+    %a234 = llvm.call @wrap_op(%state) : (!llvm.ptr) -> i32
+    %a235 = llvm.call @wrap_op(%state) : (!llvm.ptr) -> i32
+    %a236 = llvm.call @wrap_op(%state) : (!llvm.ptr) -> i32
+    %a237 = llvm.call @wrap_op(%state) : (!llvm.ptr) -> i32
+    %a238 = llvm.call @wrap_op(%state) : (!llvm.ptr) -> i32
+    %a239 = llvm.call @wrap_op(%state) : (!llvm.ptr) -> i32
+    %a240 = llvm.call @wrap_op(%state) : (!llvm.ptr) -> i32
+    %a241 = llvm.call @wrap_op(%state) : (!llvm.ptr) -> i32
+    %a242 = llvm.call @wrap_op(%state) : (!llvm.ptr) -> i32
+    %a243 = llvm.call @wrap_op(%state) : (!llvm.ptr) -> i32
+    %a244 = llvm.call @wrap_op(%state) : (!llvm.ptr) -> i32
+    %a245 = llvm.call @wrap_op(%state) : (!llvm.ptr) -> i32
+    %a246 = llvm.call @wrap_op(%state) : (!llvm.ptr) -> i32
+    %a247 = llvm.call @wrap_op(%state) : (!llvm.ptr) -> i32
+    %a248 = llvm.call @wrap_op(%state) : (!llvm.ptr) -> i32
+    %a249 = llvm.call @wrap_op(%state) : (!llvm.ptr) -> i32
+    %a250 = llvm.call @wrap_op(%state) : (!llvm.ptr) -> i32
+    %a251 = llvm.call @wrap_op(%state) : (!llvm.ptr) -> i32
+    %a252 = llvm.call @wrap_op(%state) : (!llvm.ptr) -> i32
+    %a253 = llvm.call @wrap_op(%state) : (!llvm.ptr) -> i32
+    %a254 = llvm.call @wrap_op(%state) : (!llvm.ptr) -> i32
+    %a255 = llvm.call @wrap_op(%state) : (!llvm.ptr) -> i32
+    %a256 = llvm.call @wrap_op(%state) : (!llvm.ptr) -> i32
+    %a257 = llvm.call @wrap_op(%state) : (!llvm.ptr) -> i32
+    %a258 = llvm.call @wrap_op(%state) : (!llvm.ptr) -> i32
+    %a259 = llvm.call @wrap_op(%state) : (!llvm.ptr) -> i32
+    llvm.call @consume_i32(%live) : (i32) -> ()
+    llvm.return
+  }
+
+  llvm.func private @branch_allocas_trampoline(%state: !llvm.ptr) -> i32 {
+    llvm.call @branch_allocas(%state) {hip.forward_graph_status} : (!llvm.ptr) -> ()
+    %zero = llvm.mlir.constant(0 : i32) : i32
+    llvm.return %zero : i32
+  }
+
+  // Case 2: Multi-block function-wide budget (140 + 140 = 280 > 256).
+  // CHECK-LABEL: llvm.func private @branch_multiblock__status_chunk_0(
+  // CHECK-SAME: -> i32
+  // CHECK-SAME: no_inline
+  // CHECK-LABEL: llvm.func private @branch_multiblock__status_chunk_1(
+  // CHECK-SAME: -> i32
+  // CHECK-SAME: no_inline
+  // CHECK-LABEL: llvm.func private @branch_multiblock(
+  // CHECK-SAME: -> i32
+  // CHECK: llvm.call @branch_multiblock__status_chunk_0
+  // CHECK: llvm.call @branch_multiblock__status_chunk_1
+  llvm.func private @branch_multiblock(%state: !llvm.ptr) {
+    %m0_0 = llvm.call @wrap_op(%state) : (!llvm.ptr) -> i32
+    %m0_1 = llvm.call @wrap_op(%state) : (!llvm.ptr) -> i32
+    %m0_2 = llvm.call @wrap_op(%state) : (!llvm.ptr) -> i32
+    %m0_3 = llvm.call @wrap_op(%state) : (!llvm.ptr) -> i32
+    %m0_4 = llvm.call @wrap_op(%state) : (!llvm.ptr) -> i32
+    %m0_5 = llvm.call @wrap_op(%state) : (!llvm.ptr) -> i32
+    %m0_6 = llvm.call @wrap_op(%state) : (!llvm.ptr) -> i32
+    %m0_7 = llvm.call @wrap_op(%state) : (!llvm.ptr) -> i32
+    %m0_8 = llvm.call @wrap_op(%state) : (!llvm.ptr) -> i32
+    %m0_9 = llvm.call @wrap_op(%state) : (!llvm.ptr) -> i32
+    %m0_10 = llvm.call @wrap_op(%state) : (!llvm.ptr) -> i32
+    %m0_11 = llvm.call @wrap_op(%state) : (!llvm.ptr) -> i32
+    %m0_12 = llvm.call @wrap_op(%state) : (!llvm.ptr) -> i32
+    %m0_13 = llvm.call @wrap_op(%state) : (!llvm.ptr) -> i32
+    %m0_14 = llvm.call @wrap_op(%state) : (!llvm.ptr) -> i32
+    %m0_15 = llvm.call @wrap_op(%state) : (!llvm.ptr) -> i32
+    %m0_16 = llvm.call @wrap_op(%state) : (!llvm.ptr) -> i32
+    %m0_17 = llvm.call @wrap_op(%state) : (!llvm.ptr) -> i32
+    %m0_18 = llvm.call @wrap_op(%state) : (!llvm.ptr) -> i32
+    %m0_19 = llvm.call @wrap_op(%state) : (!llvm.ptr) -> i32
+    %m0_20 = llvm.call @wrap_op(%state) : (!llvm.ptr) -> i32
+    %m0_21 = llvm.call @wrap_op(%state) : (!llvm.ptr) -> i32
+    %m0_22 = llvm.call @wrap_op(%state) : (!llvm.ptr) -> i32
+    %m0_23 = llvm.call @wrap_op(%state) : (!llvm.ptr) -> i32
+    %m0_24 = llvm.call @wrap_op(%state) : (!llvm.ptr) -> i32
+    %m0_25 = llvm.call @wrap_op(%state) : (!llvm.ptr) -> i32
+    %m0_26 = llvm.call @wrap_op(%state) : (!llvm.ptr) -> i32
+    %m0_27 = llvm.call @wrap_op(%state) : (!llvm.ptr) -> i32
+    %m0_28 = llvm.call @wrap_op(%state) : (!llvm.ptr) -> i32
+    %m0_29 = llvm.call @wrap_op(%state) : (!llvm.ptr) -> i32
+    %m0_30 = llvm.call @wrap_op(%state) : (!llvm.ptr) -> i32
+    %m0_31 = llvm.call @wrap_op(%state) : (!llvm.ptr) -> i32
+    %m0_32 = llvm.call @wrap_op(%state) : (!llvm.ptr) -> i32
+    %m0_33 = llvm.call @wrap_op(%state) : (!llvm.ptr) -> i32
+    %m0_34 = llvm.call @wrap_op(%state) : (!llvm.ptr) -> i32
+    %m0_35 = llvm.call @wrap_op(%state) : (!llvm.ptr) -> i32
+    %m0_36 = llvm.call @wrap_op(%state) : (!llvm.ptr) -> i32
+    %m0_37 = llvm.call @wrap_op(%state) : (!llvm.ptr) -> i32
+    %m0_38 = llvm.call @wrap_op(%state) : (!llvm.ptr) -> i32
+    %m0_39 = llvm.call @wrap_op(%state) : (!llvm.ptr) -> i32
+    %m0_40 = llvm.call @wrap_op(%state) : (!llvm.ptr) -> i32
+    %m0_41 = llvm.call @wrap_op(%state) : (!llvm.ptr) -> i32
+    %m0_42 = llvm.call @wrap_op(%state) : (!llvm.ptr) -> i32
+    %m0_43 = llvm.call @wrap_op(%state) : (!llvm.ptr) -> i32
+    %m0_44 = llvm.call @wrap_op(%state) : (!llvm.ptr) -> i32
+    %m0_45 = llvm.call @wrap_op(%state) : (!llvm.ptr) -> i32
+    %m0_46 = llvm.call @wrap_op(%state) : (!llvm.ptr) -> i32
+    %m0_47 = llvm.call @wrap_op(%state) : (!llvm.ptr) -> i32
+    %m0_48 = llvm.call @wrap_op(%state) : (!llvm.ptr) -> i32
+    %m0_49 = llvm.call @wrap_op(%state) : (!llvm.ptr) -> i32
+    %m0_50 = llvm.call @wrap_op(%state) : (!llvm.ptr) -> i32
+    %m0_51 = llvm.call @wrap_op(%state) : (!llvm.ptr) -> i32
+    %m0_52 = llvm.call @wrap_op(%state) : (!llvm.ptr) -> i32
+    %m0_53 = llvm.call @wrap_op(%state) : (!llvm.ptr) -> i32
+    %m0_54 = llvm.call @wrap_op(%state) : (!llvm.ptr) -> i32
+    %m0_55 = llvm.call @wrap_op(%state) : (!llvm.ptr) -> i32
+    %m0_56 = llvm.call @wrap_op(%state) : (!llvm.ptr) -> i32
+    %m0_57 = llvm.call @wrap_op(%state) : (!llvm.ptr) -> i32
+    %m0_58 = llvm.call @wrap_op(%state) : (!llvm.ptr) -> i32
+    %m0_59 = llvm.call @wrap_op(%state) : (!llvm.ptr) -> i32
+    %m0_60 = llvm.call @wrap_op(%state) : (!llvm.ptr) -> i32
+    %m0_61 = llvm.call @wrap_op(%state) : (!llvm.ptr) -> i32
+    %m0_62 = llvm.call @wrap_op(%state) : (!llvm.ptr) -> i32
+    %m0_63 = llvm.call @wrap_op(%state) : (!llvm.ptr) -> i32
+    %m0_64 = llvm.call @wrap_op(%state) : (!llvm.ptr) -> i32
+    %m0_65 = llvm.call @wrap_op(%state) : (!llvm.ptr) -> i32
+    %m0_66 = llvm.call @wrap_op(%state) : (!llvm.ptr) -> i32
+    %m0_67 = llvm.call @wrap_op(%state) : (!llvm.ptr) -> i32
+    %m0_68 = llvm.call @wrap_op(%state) : (!llvm.ptr) -> i32
+    %m0_69 = llvm.call @wrap_op(%state) : (!llvm.ptr) -> i32
+    %m0_70 = llvm.call @wrap_op(%state) : (!llvm.ptr) -> i32
+    %m0_71 = llvm.call @wrap_op(%state) : (!llvm.ptr) -> i32
+    %m0_72 = llvm.call @wrap_op(%state) : (!llvm.ptr) -> i32
+    %m0_73 = llvm.call @wrap_op(%state) : (!llvm.ptr) -> i32
+    %m0_74 = llvm.call @wrap_op(%state) : (!llvm.ptr) -> i32
+    %m0_75 = llvm.call @wrap_op(%state) : (!llvm.ptr) -> i32
+    %m0_76 = llvm.call @wrap_op(%state) : (!llvm.ptr) -> i32
+    %m0_77 = llvm.call @wrap_op(%state) : (!llvm.ptr) -> i32
+    %m0_78 = llvm.call @wrap_op(%state) : (!llvm.ptr) -> i32
+    %m0_79 = llvm.call @wrap_op(%state) : (!llvm.ptr) -> i32
+    %m0_80 = llvm.call @wrap_op(%state) : (!llvm.ptr) -> i32
+    %m0_81 = llvm.call @wrap_op(%state) : (!llvm.ptr) -> i32
+    %m0_82 = llvm.call @wrap_op(%state) : (!llvm.ptr) -> i32
+    %m0_83 = llvm.call @wrap_op(%state) : (!llvm.ptr) -> i32
+    %m0_84 = llvm.call @wrap_op(%state) : (!llvm.ptr) -> i32
+    %m0_85 = llvm.call @wrap_op(%state) : (!llvm.ptr) -> i32
+    %m0_86 = llvm.call @wrap_op(%state) : (!llvm.ptr) -> i32
+    %m0_87 = llvm.call @wrap_op(%state) : (!llvm.ptr) -> i32
+    %m0_88 = llvm.call @wrap_op(%state) : (!llvm.ptr) -> i32
+    %m0_89 = llvm.call @wrap_op(%state) : (!llvm.ptr) -> i32
+    %m0_90 = llvm.call @wrap_op(%state) : (!llvm.ptr) -> i32
+    %m0_91 = llvm.call @wrap_op(%state) : (!llvm.ptr) -> i32
+    %m0_92 = llvm.call @wrap_op(%state) : (!llvm.ptr) -> i32
+    %m0_93 = llvm.call @wrap_op(%state) : (!llvm.ptr) -> i32
+    %m0_94 = llvm.call @wrap_op(%state) : (!llvm.ptr) -> i32
+    %m0_95 = llvm.call @wrap_op(%state) : (!llvm.ptr) -> i32
+    %m0_96 = llvm.call @wrap_op(%state) : (!llvm.ptr) -> i32
+    %m0_97 = llvm.call @wrap_op(%state) : (!llvm.ptr) -> i32
+    %m0_98 = llvm.call @wrap_op(%state) : (!llvm.ptr) -> i32
+    %m0_99 = llvm.call @wrap_op(%state) : (!llvm.ptr) -> i32
+    %m0_100 = llvm.call @wrap_op(%state) : (!llvm.ptr) -> i32
+    %m0_101 = llvm.call @wrap_op(%state) : (!llvm.ptr) -> i32
+    %m0_102 = llvm.call @wrap_op(%state) : (!llvm.ptr) -> i32
+    %m0_103 = llvm.call @wrap_op(%state) : (!llvm.ptr) -> i32
+    %m0_104 = llvm.call @wrap_op(%state) : (!llvm.ptr) -> i32
+    %m0_105 = llvm.call @wrap_op(%state) : (!llvm.ptr) -> i32
+    %m0_106 = llvm.call @wrap_op(%state) : (!llvm.ptr) -> i32
+    %m0_107 = llvm.call @wrap_op(%state) : (!llvm.ptr) -> i32
+    %m0_108 = llvm.call @wrap_op(%state) : (!llvm.ptr) -> i32
+    %m0_109 = llvm.call @wrap_op(%state) : (!llvm.ptr) -> i32
+    %m0_110 = llvm.call @wrap_op(%state) : (!llvm.ptr) -> i32
+    %m0_111 = llvm.call @wrap_op(%state) : (!llvm.ptr) -> i32
+    %m0_112 = llvm.call @wrap_op(%state) : (!llvm.ptr) -> i32
+    %m0_113 = llvm.call @wrap_op(%state) : (!llvm.ptr) -> i32
+    %m0_114 = llvm.call @wrap_op(%state) : (!llvm.ptr) -> i32
+    %m0_115 = llvm.call @wrap_op(%state) : (!llvm.ptr) -> i32
+    %m0_116 = llvm.call @wrap_op(%state) : (!llvm.ptr) -> i32
+    %m0_117 = llvm.call @wrap_op(%state) : (!llvm.ptr) -> i32
+    %m0_118 = llvm.call @wrap_op(%state) : (!llvm.ptr) -> i32
+    %m0_119 = llvm.call @wrap_op(%state) : (!llvm.ptr) -> i32
+    %m0_120 = llvm.call @wrap_op(%state) : (!llvm.ptr) -> i32
+    %m0_121 = llvm.call @wrap_op(%state) : (!llvm.ptr) -> i32
+    %m0_122 = llvm.call @wrap_op(%state) : (!llvm.ptr) -> i32
+    %m0_123 = llvm.call @wrap_op(%state) : (!llvm.ptr) -> i32
+    %m0_124 = llvm.call @wrap_op(%state) : (!llvm.ptr) -> i32
+    %m0_125 = llvm.call @wrap_op(%state) : (!llvm.ptr) -> i32
+    %m0_126 = llvm.call @wrap_op(%state) : (!llvm.ptr) -> i32
+    %m0_127 = llvm.call @wrap_op(%state) : (!llvm.ptr) -> i32
+    %m0_128 = llvm.call @wrap_op(%state) : (!llvm.ptr) -> i32
+    %m0_129 = llvm.call @wrap_op(%state) : (!llvm.ptr) -> i32
+    %m0_130 = llvm.call @wrap_op(%state) : (!llvm.ptr) -> i32
+    %m0_131 = llvm.call @wrap_op(%state) : (!llvm.ptr) -> i32
+    %m0_132 = llvm.call @wrap_op(%state) : (!llvm.ptr) -> i32
+    %m0_133 = llvm.call @wrap_op(%state) : (!llvm.ptr) -> i32
+    %m0_134 = llvm.call @wrap_op(%state) : (!llvm.ptr) -> i32
+    %m0_135 = llvm.call @wrap_op(%state) : (!llvm.ptr) -> i32
+    %m0_136 = llvm.call @wrap_op(%state) : (!llvm.ptr) -> i32
+    %m0_137 = llvm.call @wrap_op(%state) : (!llvm.ptr) -> i32
+    %m0_138 = llvm.call @wrap_op(%state) : (!llvm.ptr) -> i32
+    %m0_139 = llvm.call @wrap_op(%state) : (!llvm.ptr) -> i32
+    llvm.br ^bb1
+  ^bb1:
+    %m1_0 = llvm.call @wrap_op(%state) : (!llvm.ptr) -> i32
+    %m1_1 = llvm.call @wrap_op(%state) : (!llvm.ptr) -> i32
+    %m1_2 = llvm.call @wrap_op(%state) : (!llvm.ptr) -> i32
+    %m1_3 = llvm.call @wrap_op(%state) : (!llvm.ptr) -> i32
+    %m1_4 = llvm.call @wrap_op(%state) : (!llvm.ptr) -> i32
+    %m1_5 = llvm.call @wrap_op(%state) : (!llvm.ptr) -> i32
+    %m1_6 = llvm.call @wrap_op(%state) : (!llvm.ptr) -> i32
+    %m1_7 = llvm.call @wrap_op(%state) : (!llvm.ptr) -> i32
+    %m1_8 = llvm.call @wrap_op(%state) : (!llvm.ptr) -> i32
+    %m1_9 = llvm.call @wrap_op(%state) : (!llvm.ptr) -> i32
+    %m1_10 = llvm.call @wrap_op(%state) : (!llvm.ptr) -> i32
+    %m1_11 = llvm.call @wrap_op(%state) : (!llvm.ptr) -> i32
+    %m1_12 = llvm.call @wrap_op(%state) : (!llvm.ptr) -> i32
+    %m1_13 = llvm.call @wrap_op(%state) : (!llvm.ptr) -> i32
+    %m1_14 = llvm.call @wrap_op(%state) : (!llvm.ptr) -> i32
+    %m1_15 = llvm.call @wrap_op(%state) : (!llvm.ptr) -> i32
+    %m1_16 = llvm.call @wrap_op(%state) : (!llvm.ptr) -> i32
+    %m1_17 = llvm.call @wrap_op(%state) : (!llvm.ptr) -> i32
+    %m1_18 = llvm.call @wrap_op(%state) : (!llvm.ptr) -> i32
+    %m1_19 = llvm.call @wrap_op(%state) : (!llvm.ptr) -> i32
+    %m1_20 = llvm.call @wrap_op(%state) : (!llvm.ptr) -> i32
+    %m1_21 = llvm.call @wrap_op(%state) : (!llvm.ptr) -> i32
+    %m1_22 = llvm.call @wrap_op(%state) : (!llvm.ptr) -> i32
+    %m1_23 = llvm.call @wrap_op(%state) : (!llvm.ptr) -> i32
+    %m1_24 = llvm.call @wrap_op(%state) : (!llvm.ptr) -> i32
+    %m1_25 = llvm.call @wrap_op(%state) : (!llvm.ptr) -> i32
+    %m1_26 = llvm.call @wrap_op(%state) : (!llvm.ptr) -> i32
+    %m1_27 = llvm.call @wrap_op(%state) : (!llvm.ptr) -> i32
+    %m1_28 = llvm.call @wrap_op(%state) : (!llvm.ptr) -> i32
+    %m1_29 = llvm.call @wrap_op(%state) : (!llvm.ptr) -> i32
+    %m1_30 = llvm.call @wrap_op(%state) : (!llvm.ptr) -> i32
+    %m1_31 = llvm.call @wrap_op(%state) : (!llvm.ptr) -> i32
+    %m1_32 = llvm.call @wrap_op(%state) : (!llvm.ptr) -> i32
+    %m1_33 = llvm.call @wrap_op(%state) : (!llvm.ptr) -> i32
+    %m1_34 = llvm.call @wrap_op(%state) : (!llvm.ptr) -> i32
+    %m1_35 = llvm.call @wrap_op(%state) : (!llvm.ptr) -> i32
+    %m1_36 = llvm.call @wrap_op(%state) : (!llvm.ptr) -> i32
+    %m1_37 = llvm.call @wrap_op(%state) : (!llvm.ptr) -> i32
+    %m1_38 = llvm.call @wrap_op(%state) : (!llvm.ptr) -> i32
+    %m1_39 = llvm.call @wrap_op(%state) : (!llvm.ptr) -> i32
+    %m1_40 = llvm.call @wrap_op(%state) : (!llvm.ptr) -> i32
+    %m1_41 = llvm.call @wrap_op(%state) : (!llvm.ptr) -> i32
+    %m1_42 = llvm.call @wrap_op(%state) : (!llvm.ptr) -> i32
+    %m1_43 = llvm.call @wrap_op(%state) : (!llvm.ptr) -> i32
+    %m1_44 = llvm.call @wrap_op(%state) : (!llvm.ptr) -> i32
+    %m1_45 = llvm.call @wrap_op(%state) : (!llvm.ptr) -> i32
+    %m1_46 = llvm.call @wrap_op(%state) : (!llvm.ptr) -> i32
+    %m1_47 = llvm.call @wrap_op(%state) : (!llvm.ptr) -> i32
+    %m1_48 = llvm.call @wrap_op(%state) : (!llvm.ptr) -> i32
+    %m1_49 = llvm.call @wrap_op(%state) : (!llvm.ptr) -> i32
+    %m1_50 = llvm.call @wrap_op(%state) : (!llvm.ptr) -> i32
+    %m1_51 = llvm.call @wrap_op(%state) : (!llvm.ptr) -> i32
+    %m1_52 = llvm.call @wrap_op(%state) : (!llvm.ptr) -> i32
+    %m1_53 = llvm.call @wrap_op(%state) : (!llvm.ptr) -> i32
+    %m1_54 = llvm.call @wrap_op(%state) : (!llvm.ptr) -> i32
+    %m1_55 = llvm.call @wrap_op(%state) : (!llvm.ptr) -> i32
+    %m1_56 = llvm.call @wrap_op(%state) : (!llvm.ptr) -> i32
+    %m1_57 = llvm.call @wrap_op(%state) : (!llvm.ptr) -> i32
+    %m1_58 = llvm.call @wrap_op(%state) : (!llvm.ptr) -> i32
+    %m1_59 = llvm.call @wrap_op(%state) : (!llvm.ptr) -> i32
+    %m1_60 = llvm.call @wrap_op(%state) : (!llvm.ptr) -> i32
+    %m1_61 = llvm.call @wrap_op(%state) : (!llvm.ptr) -> i32
+    %m1_62 = llvm.call @wrap_op(%state) : (!llvm.ptr) -> i32
+    %m1_63 = llvm.call @wrap_op(%state) : (!llvm.ptr) -> i32
+    %m1_64 = llvm.call @wrap_op(%state) : (!llvm.ptr) -> i32
+    %m1_65 = llvm.call @wrap_op(%state) : (!llvm.ptr) -> i32
+    %m1_66 = llvm.call @wrap_op(%state) : (!llvm.ptr) -> i32
+    %m1_67 = llvm.call @wrap_op(%state) : (!llvm.ptr) -> i32
+    %m1_68 = llvm.call @wrap_op(%state) : (!llvm.ptr) -> i32
+    %m1_69 = llvm.call @wrap_op(%state) : (!llvm.ptr) -> i32
+    %m1_70 = llvm.call @wrap_op(%state) : (!llvm.ptr) -> i32
+    %m1_71 = llvm.call @wrap_op(%state) : (!llvm.ptr) -> i32
+    %m1_72 = llvm.call @wrap_op(%state) : (!llvm.ptr) -> i32
+    %m1_73 = llvm.call @wrap_op(%state) : (!llvm.ptr) -> i32
+    %m1_74 = llvm.call @wrap_op(%state) : (!llvm.ptr) -> i32
+    %m1_75 = llvm.call @wrap_op(%state) : (!llvm.ptr) -> i32
+    %m1_76 = llvm.call @wrap_op(%state) : (!llvm.ptr) -> i32
+    %m1_77 = llvm.call @wrap_op(%state) : (!llvm.ptr) -> i32
+    %m1_78 = llvm.call @wrap_op(%state) : (!llvm.ptr) -> i32
+    %m1_79 = llvm.call @wrap_op(%state) : (!llvm.ptr) -> i32
+    %m1_80 = llvm.call @wrap_op(%state) : (!llvm.ptr) -> i32
+    %m1_81 = llvm.call @wrap_op(%state) : (!llvm.ptr) -> i32
+    %m1_82 = llvm.call @wrap_op(%state) : (!llvm.ptr) -> i32
+    %m1_83 = llvm.call @wrap_op(%state) : (!llvm.ptr) -> i32
+    %m1_84 = llvm.call @wrap_op(%state) : (!llvm.ptr) -> i32
+    %m1_85 = llvm.call @wrap_op(%state) : (!llvm.ptr) -> i32
+    %m1_86 = llvm.call @wrap_op(%state) : (!llvm.ptr) -> i32
+    %m1_87 = llvm.call @wrap_op(%state) : (!llvm.ptr) -> i32
+    %m1_88 = llvm.call @wrap_op(%state) : (!llvm.ptr) -> i32
+    %m1_89 = llvm.call @wrap_op(%state) : (!llvm.ptr) -> i32
+    %m1_90 = llvm.call @wrap_op(%state) : (!llvm.ptr) -> i32
+    %m1_91 = llvm.call @wrap_op(%state) : (!llvm.ptr) -> i32
+    %m1_92 = llvm.call @wrap_op(%state) : (!llvm.ptr) -> i32
+    %m1_93 = llvm.call @wrap_op(%state) : (!llvm.ptr) -> i32
+    %m1_94 = llvm.call @wrap_op(%state) : (!llvm.ptr) -> i32
+    %m1_95 = llvm.call @wrap_op(%state) : (!llvm.ptr) -> i32
+    %m1_96 = llvm.call @wrap_op(%state) : (!llvm.ptr) -> i32
+    %m1_97 = llvm.call @wrap_op(%state) : (!llvm.ptr) -> i32
+    %m1_98 = llvm.call @wrap_op(%state) : (!llvm.ptr) -> i32
+    %m1_99 = llvm.call @wrap_op(%state) : (!llvm.ptr) -> i32
+    %m1_100 = llvm.call @wrap_op(%state) : (!llvm.ptr) -> i32
+    %m1_101 = llvm.call @wrap_op(%state) : (!llvm.ptr) -> i32
+    %m1_102 = llvm.call @wrap_op(%state) : (!llvm.ptr) -> i32
+    %m1_103 = llvm.call @wrap_op(%state) : (!llvm.ptr) -> i32
+    %m1_104 = llvm.call @wrap_op(%state) : (!llvm.ptr) -> i32
+    %m1_105 = llvm.call @wrap_op(%state) : (!llvm.ptr) -> i32
+    %m1_106 = llvm.call @wrap_op(%state) : (!llvm.ptr) -> i32
+    %m1_107 = llvm.call @wrap_op(%state) : (!llvm.ptr) -> i32
+    %m1_108 = llvm.call @wrap_op(%state) : (!llvm.ptr) -> i32
+    %m1_109 = llvm.call @wrap_op(%state) : (!llvm.ptr) -> i32
+    %m1_110 = llvm.call @wrap_op(%state) : (!llvm.ptr) -> i32
+    %m1_111 = llvm.call @wrap_op(%state) : (!llvm.ptr) -> i32
+    %m1_112 = llvm.call @wrap_op(%state) : (!llvm.ptr) -> i32
+    %m1_113 = llvm.call @wrap_op(%state) : (!llvm.ptr) -> i32
+    %m1_114 = llvm.call @wrap_op(%state) : (!llvm.ptr) -> i32
+    %m1_115 = llvm.call @wrap_op(%state) : (!llvm.ptr) -> i32
+    %m1_116 = llvm.call @wrap_op(%state) : (!llvm.ptr) -> i32
+    %m1_117 = llvm.call @wrap_op(%state) : (!llvm.ptr) -> i32
+    %m1_118 = llvm.call @wrap_op(%state) : (!llvm.ptr) -> i32
+    %m1_119 = llvm.call @wrap_op(%state) : (!llvm.ptr) -> i32
+    %m1_120 = llvm.call @wrap_op(%state) : (!llvm.ptr) -> i32
+    %m1_121 = llvm.call @wrap_op(%state) : (!llvm.ptr) -> i32
+    %m1_122 = llvm.call @wrap_op(%state) : (!llvm.ptr) -> i32
+    %m1_123 = llvm.call @wrap_op(%state) : (!llvm.ptr) -> i32
+    %m1_124 = llvm.call @wrap_op(%state) : (!llvm.ptr) -> i32
+    %m1_125 = llvm.call @wrap_op(%state) : (!llvm.ptr) -> i32
+    %m1_126 = llvm.call @wrap_op(%state) : (!llvm.ptr) -> i32
+    %m1_127 = llvm.call @wrap_op(%state) : (!llvm.ptr) -> i32
+    %m1_128 = llvm.call @wrap_op(%state) : (!llvm.ptr) -> i32
+    %m1_129 = llvm.call @wrap_op(%state) : (!llvm.ptr) -> i32
+    %m1_130 = llvm.call @wrap_op(%state) : (!llvm.ptr) -> i32
+    %m1_131 = llvm.call @wrap_op(%state) : (!llvm.ptr) -> i32
+    %m1_132 = llvm.call @wrap_op(%state) : (!llvm.ptr) -> i32
+    %m1_133 = llvm.call @wrap_op(%state) : (!llvm.ptr) -> i32
+    %m1_134 = llvm.call @wrap_op(%state) : (!llvm.ptr) -> i32
+    %m1_135 = llvm.call @wrap_op(%state) : (!llvm.ptr) -> i32
+    %m1_136 = llvm.call @wrap_op(%state) : (!llvm.ptr) -> i32
+    %m1_137 = llvm.call @wrap_op(%state) : (!llvm.ptr) -> i32
+    %m1_138 = llvm.call @wrap_op(%state) : (!llvm.ptr) -> i32
+    %m1_139 = llvm.call @wrap_op(%state) : (!llvm.ptr) -> i32
+    llvm.return
+  }
+
+  llvm.func private @branch_multiblock_trampoline(%state: !llvm.ptr) -> i32 {
+    llvm.call @branch_multiblock(%state) {hip.forward_graph_status} : (!llvm.ptr) -> ()
+    %zero = llvm.mlir.constant(0 : i32) : i32
+    llvm.return %zero : i32
+  }
+
+  // Case 3: Flat main_graph with 260 checked calls in one block.
   // CHECK-LABEL: llvm.func private @main_graph_internal__status_chunk_0(
   // CHECK-SAME: -> i32
   // CHECK-SAME: no_inline
@@ -16,6 +614,7 @@ module attributes {hipdnn.input_count = 0 : i64, hipdnn.input_shapes = [],
   // CHECK: llvm.cond_br
   // CHECK-LABEL: llvm.func private @main_graph_internal__status_chunk_1(
   // CHECK-SAME: -> i32
+  // CHECK-SAME: no_inline
   // CHECK: llvm.call @wrap_op
   // CHECK: llvm.cond_br
   // CHECK-LABEL: llvm.func private @main_graph_internal(
@@ -25,6 +624,10 @@ module attributes {hipdnn.input_count = 0 : i64, hipdnn.input_shapes = [],
   // CHECK: %[[C1:.*]] = llvm.call @main_graph_internal__status_chunk_1
   // CHECK: llvm.cond_br {{.*}}, ^[[ERR]](%[[C1]] : i32),
   llvm.func @main_graph(%state: !llvm.ptr) {
+    %cb0 = llvm.mlir.addressof @branch_allocas_trampoline : !llvm.ptr
+    %cb1 = llvm.mlir.addressof @branch_multiblock_trampoline : !llvm.ptr
+    %if0 = llvm.call @hipdnn_ep_run_if(%state, %cb0) : (!llvm.ptr, !llvm.ptr) -> i32
+    %if1 = llvm.call @hipdnn_ep_run_if(%state, %cb1) : (!llvm.ptr, !llvm.ptr) -> i32
     %r0 = llvm.call @wrap_op(%state) : (!llvm.ptr) -> i32
     %r1 = llvm.call @wrap_op(%state) : (!llvm.ptr) -> i32
     %r2 = llvm.call @wrap_op(%state) : (!llvm.ptr) -> i32
