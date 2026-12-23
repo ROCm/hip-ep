@@ -21,6 +21,7 @@
 
 #include <string>
 #include <unordered_map>
+#include <unordered_set>
 #include <vector>
 
 namespace hip::ggml::capture {
@@ -29,12 +30,12 @@ namespace hip::ggml::capture {
 /// computed `nodes` in order, and which of them are read outside
 /// (`exported`; SplitGraph.h's splitNodes says both). What they read from
 /// outside is not walked past: a cache they write is a state, anything else
-/// an input of the split (a weight a constant); a view of an outside tensor
-/// is a view the split takes. `ids`, when given, gets each value's id.
-CapturedGraph
-observeSplit(const std::vector<const Tensor *> &nodes,
-             const std::vector<bool> &exported, const std::string &name,
-             std::unordered_map<const Tensor *, int64_t> *ids = nullptr);
+/// an input of the split (one of `weights` a constant); a view of an outside
+/// tensor is a view the split takes. `ids`, when given, gets each value's id.
+CapturedGraph observeSplit(
+    const std::vector<const Tensor *> &nodes, const std::vector<bool> &exported,
+    const std::unordered_set<const Tensor *> &weights, const std::string &name,
+    std::unordered_map<const Tensor *, int64_t> *ids = nullptr);
 
 } // namespace hip::ggml::capture
 

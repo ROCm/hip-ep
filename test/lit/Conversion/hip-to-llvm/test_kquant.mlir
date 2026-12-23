@@ -11,6 +11,25 @@
 // REQUIRES: hip_ggml
 // RUN: hip-mlir-opt --convert-hip-to-llvm %s | FileCheck %s
 
+// CHECK-LABEL: llvm.func @row_updates
+// CHECK: llvm.call @wrap_set_rows(
+// CHECK: llvm.call @wrap_head_norm_rope(
+// CHECK: llvm.call @wrap_ssm_conv_ggml_cache(
+func.func @row_updates(%ctx: !hip.context, %rows: memref<2x16xf32, 1>,
+    %ids: memref<2xi64, 1>, %table: memref<64x16xf16, 1>,
+    %out: memref<64x16xf16, 1>, %normalized: memref<2x16xf32, 1>,
+    %norm: memref<16xf32, 1>, %x: memref<1x1x2x16xf32, 1>,
+    %weights: memref<16x4xf32, 1>, %state: memref<48xf32, 1>,
+    %y: memref<1x1x2x16xf32, 1>, %next: memref<48xf32, 1>) {
+  hip.set_rows(%ctx) ins(%rows, %ids, %table : memref<2x16xf32, 1>, memref<2xi64, 1>, memref<64x16xf16, 1>)
+      outs(%out : memref<64x16xf16, 1>)
+  hip.head_norm_rope(%ctx) ins(%rows : memref<2x16xf32, 1>) norm(%norm : memref<16xf32, 1>)
+      outs(%normalized : memref<2x16xf32, 1>) {epsilon = 1.0e-5 : f32}
+  hip.ssm_conv_ggml_cache(%ctx) ins(%x, %weights, %state : memref<1x1x2x16xf32, 1>, memref<16x4xf32, 1>, memref<48xf32, 1>)
+      outs(%y, %next : memref<1x1x2x16xf32, 1>, memref<48xf32, 1>) {kernel_size = 4 : i64}
+  return
+}
+
 // CHECK-LABEL: llvm.func @projections
 // CHECK: llvm.call @wrap_quantize_q8_1({{.*}}) : (!llvm.ptr, !llvm.ptr, !llvm.ptr, i64, i64, i64, f32, i64, !llvm.ptr, i64) -> i32
 // CHECK: llvm.call @wrap_skip_rms_norm_q8_1({{.*}}) : (!llvm.ptr, !llvm.ptr, !llvm.ptr, !llvm.ptr, !llvm.ptr, !llvm.ptr, i64, i64, i64, i64, i64, i64, i64, i64, i64, i64, i64, i64, i64, i64, f32, !llvm.ptr, !llvm.ptr, f32) -> i32

@@ -212,14 +212,22 @@ inline constexpr const char *kWrapKQuantMulMatIdSwigluQ8_1 =
     "wrap_kquant_mul_mat_id_swiglu_q8_1";
 inline constexpr const char *kWrapKQuantMulMatIdWeightedSumQ8_1 =
     "wrap_kquant_mul_mat_id_weighted_sum_q8_1";
-inline constexpr const char *kWrapKQuantGetRows = "wrap_kquant_get_rows";
+inline constexpr const char *kWrapTopKMask = "wrap_top_k_mask";
+inline constexpr const char *kWrapLightningIndexer = "wrap_lightning_indexer";
+inline constexpr const char *kWrapSelectTopK = "wrap_select_top_k";
 inline constexpr const char *kWrapGatedDeltaNetGgml =
     "wrap_gated_delta_net_ggml";
 inline constexpr const char *kWrapGatedDeltaNetGgmlCache =
     "wrap_gated_delta_net_ggml_cache";
-inline constexpr const char *kWrapStridedGather = "wrap_strided_gather";
-inline constexpr const char *kWrapMoeRoute = "wrap_moe_route";
+inline constexpr const char *kWrapKQuantGetRows = "wrap_kquant_get_rows";
 inline constexpr const char *kWrapSsmScan = "wrap_ssm_scan";
+inline constexpr const char *kWrapSetRows = "wrap_set_rows";
+inline constexpr const char *kWrapHeadNormRope = "wrap_head_norm_rope";
+inline constexpr const char *kWrapGatedDeltaNetGgmlPacked =
+    "wrap_gated_delta_net_ggml_packed";
+inline constexpr const char *kWrapSsmConvGgmlCache = "wrap_ssm_conv_ggml_cache";
+inline constexpr const char *kWrapMoeRoute = "wrap_moe_route";
+inline constexpr const char *kWrapStridedGather = "wrap_strided_gather";
 inline constexpr const char *kWrapTokenMajorGqa = "wrap_token_major_gqa";
 inline constexpr const char *kWrapDynamicSparseAttention =
     "wrap_dynamic_sparse_attention";

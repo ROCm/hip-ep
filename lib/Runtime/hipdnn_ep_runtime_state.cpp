@@ -654,6 +654,7 @@ static int initialize_state_handles(RuntimeState **out_state,
   state->gqa_autotune_policy = nullptr;
   state->provider_options = nullptr;
   state->device_error_flag = nullptr;
+  state->defer_completion = false;
   state->host_error_flag = nullptr;
   state->pending_sync = false;
   state->seqlens_k_cached_valid = false;
@@ -1381,7 +1382,6 @@ int hipdnn_ep_state_cleanup(RuntimeState *state) {
   } else if (state->device_error_flag) {
     HIP_CLEANUP(hipFree(state->device_error_flag));
   }
-
   // Free host-mapped scratch buffer (if allocated)
   if (state->host_scratch_base) {
     HIP_CLEANUP(hipHostFree(state->host_scratch_base));
@@ -1635,6 +1635,33 @@ extern "C"
   // Publish the session stream for ABI-fixed helpers (memrefCopy) that run
   // before/within main_graph and otherwise default to stream 0.
   hipdnn_ep_set_current_stream(static_cast<void *>(state->stream));
+}
+
+extern "C"
+#ifdef _WIN32
+    __declspec(dllexport)
+#endif
+        int hipdnn_ep_state_defer_completion(RuntimeState *state) {
+  if (!state || state->defer_completion)
+    return -1;
+  state->defer_completion = true;
+  return 0;
+}
+
+extern "C"
+#ifdef _WIN32
+    __declspec(dllexport)
+#endif
+        int hipdnn_ep_state_finish_completion(RuntimeState *state) {
+  if (!state || !state->defer_completion)
+    return -1;
+  state->defer_completion = false;
+  if (hipStreamSynchronize(state->stream) != hipSuccess)
+    return -1;
+  state->pending_sync = false;
+  if (state->host_error_flag)
+    return *static_cast<volatile int *>(state->host_error_flag);
+  return hipdnn_ep_state_read_and_clear_error_flag(state);
 }
 
 // Per-op profile flush hook. Moved out of hipdnn_ep_stream_sync (which is on
@@ -2711,6 +2738,8 @@ int hipdnn_ep_state_read_and_clear_error_flag(RuntimeState *state) {
             "hipdnn_ep_state_read_and_clear_error_flag: invalid state\n");
     return -1;
   }
+  if (state->defer_completion)
+    return 0;
 
   int host_error = 0;
   if (state->host_error_flag) {

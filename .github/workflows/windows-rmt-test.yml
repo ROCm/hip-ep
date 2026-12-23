@@ -36,6 +36,10 @@ on:
           success without running the models.
         type: boolean
         default: true
+      priority:
+        description: Use Strix-PQ for a pull request labelled ci-priority.
+        type: boolean
+        default: false
 
 permissions:
   contents: read
@@ -44,7 +48,7 @@ permissions:
 jobs:
   performance:
     if: ${{ !inputs.docs_only && inputs.rmt_changed && github.event_name != 'merge_group' }}
-    runs-on: Strix
+    runs-on: &rmt_runner ${{ inputs.priority && 'Strix-PQ' || 'Strix' }}
     timeout-minutes: 120
     outputs:
       complete: ${{ steps.perf.outputs.complete == 'true' && !contains(steps.*.outcome, 'failure') }}
@@ -273,6 +277,7 @@ jobs:
         shell: pwsh
         env:
           GH_TOKEN: ${{ github.token }}
+          RMT_RUNNER_LABEL: *rmt_runner
         run: |
           $ErrorActionPreference = "Continue"
           $threshold = [double]"${{ env.RMT_AVG_TIME_THRESHOLD }}"
@@ -342,7 +347,7 @@ jobs:
 
           $pct = "{0:F0}" -f ($threshold * 100)
           $summary = "## MorphiZen EP RMT Performance Results`n`n" +
-                     "**Runner:** ``Strix`` - rocMLIR path (``rocmlir|1``, ``HIPDNN_EP_ROCMLIR=1``)`n`n" +
+                     "**Runner:** ``$env:RMT_RUNNER_LABEL`` - rocMLIR path (``rocmlir|1``, ``HIPDNN_EP_ROCMLIR=1``)`n`n" +
                      "| Model | Avg Infer (ms) | main | Delta | Session (s) | 1st Infer (ms) | CPU% | Mem (MB) |`n" +
                      "|-------|----:|-----:|------:|----:|----:|----:|----:|`n" +
                      $rows +
