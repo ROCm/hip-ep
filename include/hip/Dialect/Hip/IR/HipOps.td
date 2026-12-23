@@ -9274,9 +9274,8 @@ def Hip_PrefetchOp : Hip_Op<"prefetch",
     more than the cache holds and the prefetch is dropped, as the stream
     would evict it. `rows`, when given, is the projection's activation rows:
     more than a decode step's few and the prefetch is dropped (a prompt's
-    work in between is not latency-bound). A ggml graph's decode step's
-    (`hip-ggml-weight-prefetch`);
-    memref form only. Its effects keep it in place: it reads `source` and
+    work in between is not latency-bound). GGML conversion supplies a
+    read-only buffer. Its effects keep it in place: it reads `source` and
     writes nothing a result shows.
 
     Example:

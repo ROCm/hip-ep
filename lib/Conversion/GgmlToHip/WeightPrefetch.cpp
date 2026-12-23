@@ -17,21 +17,11 @@
 //
 //===----------------------------------------------------------------------===//
 
-#include "hip/Conversion/GgmlToHip/Passes.h"
-#include "hip/Dialect/Hip/IR/HipDialect.h"
-#include "hip/Dialect/Hip/IR/HipKQuant.h"
-
-#include "mlir/Dialect/Arith/IR/Arith.h"
-#include "mlir/Dialect/Func/IR/FuncOps.h"
-#include "mlir/Dialect/MemRef/IR/MemRef.h"
-#include "mlir/IR/Dominance.h"
+#include "GgmlToHipUtils.h"
 #include "mlir/Interfaces/DestinationStyleOpInterface.h"
 
 namespace mlir {
 namespace hip {
-
-#define GEN_PASS_DEF_HIPGGMLWEIGHTPREFETCHPASS
-#include "hip/Conversion/GgmlToHip/Passes.h.inc"
 
 namespace {
 
@@ -53,17 +43,18 @@ struct WeightRead {
 /// a function argument, for a weight.
 Value throughReshapes(Value value) {
   while (Operation *definer = value.getDefiningOp()) {
-    if (!isa<memref::CollapseShapeOp, memref::ExpandShapeOp, memref::CastOp,
-             memref::ReshapeOp>(definer))
+    if (!isa<tensor::CollapseShapeOp, tensor::ExpandShapeOp, tensor::CastOp,
+             tensor::ReshapeOp>(definer))
       break;
     value = definer->getOperand(0);
   }
   return value;
 }
 
-int64_t memrefBytes(Value value) {
-  auto type = dyn_cast<MemRefType>(value.getType());
-  if (!type || !type.hasStaticShape() || !type.getElementType().isIntOrFloat())
+int64_t tensorBytes(Value value) {
+  auto type = dyn_cast<RankedTensorType>(value.getType());
+  if (!type || type.getEncoding() || !type.hasStaticShape() ||
+      !type.getElementType().isIntOrFloat() || type.getElementTypeBitWidth() % 8)
     return 0;
   return type.getNumElements() * type.getElementTypeBitWidth() / 8;
 }
@@ -77,7 +68,7 @@ std::optional<WeightRead> packedRows(Value weights, StringRef format, int64_t k,
       rowOffset == 0 ? std::optional<int64_t>(0)
                      : kquant::getPackedBytes(*parsed, rowOffset, k);
   std::optional<int64_t> bytes = kquant::getPackedBytes(*parsed, rows, k);
-  if (!offset || !bytes || *offset + *bytes > memrefBytes(weights))
+  if (!offset || !bytes || *offset + *bytes > tensorBytes(weights))
     return std::nullopt;
   return WeightRead{weights, *offset, *bytes};
 }
@@ -112,9 +103,9 @@ SmallVector<WeightRead> weightReads(Operation *op) {
       reads.clear();
   }
 #ifdef HIP_HAS_GGML_DENSE_MATMUL
-  else if (auto dense = dyn_cast<GgmlDenseMatmulOp>(op)) {
-    if (int64_t bytes = memrefBytes(dense.getWeight()))
-      reads.push_back({dense.getWeight(), 0, bytes});
+  else if (auto dense = dyn_cast<MatmulOp>(op)) {
+    if (int64_t bytes = tensorBytes(dense.getB()))
+      reads.push_back({dense.getB(), 0, bytes});
   }
 #endif
   return reads;
@@ -124,8 +115,8 @@ SmallVector<WeightRead> weightReads(Operation *op) {
 /// not. (An attention's stream depends on its cache: counted apart.)
 bool streams(Operation *op) {
 #ifdef HIP_HAS_GGML_DENSE_MATMUL
-  if (isa<GgmlDenseMatmulOp>(op))
-    return true;
+  if (auto dense = dyn_cast<MatmulOp>(op))
+    return dense.getConstantB() && !dense.getTransA() && dense.getTransB();
 #endif
   return isa<KQuantMatmulQ8_1Op, KQuantMatmulOp,
 #ifdef HIP_KQUANT_MAX_PARTS
@@ -148,10 +139,49 @@ Value activationOf(Operation *op) {
   if (auto glu = dyn_cast<KQuantSwigluQ8_1Op>(op))
     return glu.getQuantizedActivation();
 #ifdef HIP_HAS_GGML_DENSE_MATMUL
-  if (auto dense = dyn_cast<GgmlDenseMatmulOp>(op))
-    return dense.getInput();
+  if (auto dense = dyn_cast<MatmulOp>(op))
+    return dense.getA();
 #endif
   return {};
+}
+
+Value extentAtStart(OpBuilder &builder, Value size, Operation *start) {
+  auto available = [&](Value value) {
+    Operation *def = value.getDefiningOp();
+    return !def || def->getBlock() != start->getBlock() || def == start ||
+           def->isBeforeInBlock(start);
+  };
+  while (!available(size)) {
+    auto dim = size.getDefiningOp<tensor::DimOp>();
+    if (!dim || !dim.getConstantIndex())
+      return {};
+    int64_t axis = *dim.getConstantIndex();
+    Value source = dim.getSource();
+    while (!available(source)) {
+      auto result = cast<OpResult>(source);
+      auto dps = dyn_cast<DestinationStyleOpInterface>(result.getOwner());
+      if (!dps || result.getResultNumber() >= dps.getNumDpsInits())
+        break;
+      source = dps.getDpsInitOperand(result.getResultNumber())->get();
+    }
+    auto type = dyn_cast<RankedTensorType>(source.getType());
+    if (!type || axis < 0 || axis >= type.getRank())
+      return {};
+    if (!type.isDynamicDim(axis))
+      return arith::ConstantIndexOp::create(builder, dim.getLoc(),
+                                             type.getDimSize(axis));
+    if (available(source))
+      return tensor::DimOp::create(builder, dim.getLoc(), source, axis);
+    if (auto expand = source.getDefiningOp<tensor::ExpandShapeOp>()) {
+      size = expand.getOutputShape()[type.getDynamicDimIndex(axis)];
+      continue;
+    }
+    auto empty = source.getDefiningOp<tensor::EmptyOp>();
+    if (!empty)
+      return {};
+    size = empty.getDynamicSize(axis);
+  }
+  return size;
 }
 
 /// The rows of `projection`'s activation as an i64 at `start`: its values
@@ -161,16 +191,24 @@ Value activationRows(OpBuilder &builder, Operation *projection,
                      Operation *start, Location loc) {
   Value activation = activationOf(projection);
   auto type =
-      activation ? dyn_cast<MemRefType>(activation.getType()) : MemRefType{};
+      activation ? dyn_cast<RankedTensorType>(activation.getType()) : RankedTensorType{};
   if (!type || type.getRank() < 1 || type.isDynamicDim(type.getRank() - 1))
     return {};
   const int64_t width = type.getShape().back();
+  if (width <= 0)
+    return {};
   if (type.hasStaticShape())
     return arith::ConstantIntOp::create(builder, loc, builder.getI64Type(),
                                         type.getNumElements() / width);
   Value root = throughReshapes(activation);
-  auto view = root.getDefiningOp<memref::ViewOp>();
-  auto rootType = dyn_cast<MemRefType>(root.getType());
+  while (auto result = dyn_cast<OpResult>(root)) {
+    auto dps = dyn_cast<DestinationStyleOpInterface>(result.getOwner());
+    if (!dps || result.getResultNumber() >= dps.getNumDpsInits())
+      break;
+    root = throughReshapes(dps.getDpsInitOperand(result.getResultNumber())->get());
+  }
+  auto view = root.getDefiningOp<tensor::EmptyOp>();
+  auto rootType = dyn_cast<RankedTensorType>(root.getType());
   if (!view || !rootType)
     return {};
   int64_t staticValues = 1;
@@ -178,10 +216,9 @@ Value activationRows(OpBuilder &builder, Operation *projection,
     if (!ShapedType::isDynamic(extent))
       staticValues *= extent;
   Value values;
-  for (Value size : view.getSizes()) {
-    Operation *definer = size.getDefiningOp();
-    if (definer && definer->getBlock() == start->getBlock() &&
-        definer != start && !definer->isBeforeInBlock(start))
+  for (Value size : view.getDynamicSizes()) {
+    size = extentAtStart(builder, size, start);
+    if (!size)
       return {};
     Value cast =
         arith::IndexCastOp::create(builder, loc, builder.getI64Type(), size);
@@ -189,7 +226,8 @@ Value activationRows(OpBuilder &builder, Operation *projection,
                  ? arith::MulIOp::create(builder, loc, values, cast).getResult()
                  : cast;
   }
-  if (!values || staticValues % width != 0 && width % staticValues != 0)
+  if (!values || staticValues <= 0 ||
+      (staticValues % width != 0 && width % staticValues != 0))
     return {};
   Value rows = arith::MulIOp::create(
       builder, loc, values,
@@ -205,20 +243,20 @@ Value activationRows(OpBuilder &builder, Operation *projection,
 /// extent is not known there.
 Value attentionBytes(OpBuilder &builder, TokenMajorGqaOp attention,
                      Location loc) {
-  auto keyType = dyn_cast<MemRefType>(attention.getKeyCache().getType());
-  auto valueType = dyn_cast<MemRefType>(attention.getValueCache().getType());
-  auto maskType = dyn_cast<MemRefType>(attention.getMask().getType());
+  auto keyType = dyn_cast<RankedTensorType>(attention.getKeyCache().getType());
+  auto valueType = dyn_cast<RankedTensorType>(attention.getValueCache().getType());
+  auto maskType = dyn_cast<RankedTensorType>(attention.getMask().getType());
   if (!keyType || !valueType || !maskType || keyType.getRank() != 4 ||
       valueType.getRank() != 4 || maskType.getRank() < 1)
     return {};
   // The key extent from the mask's argument, there before the window.
   Value mask = throughReshapes(attention.getMask());
-  auto argumentType = dyn_cast<MemRefType>(mask.getType());
+  auto argumentType = dyn_cast<RankedTensorType>(mask.getType());
   if (!isa<BlockArgument>(mask) || !argumentType ||
       argumentType.getRank() < 1 ||
       argumentType.getShape().back() != maskType.getShape().back())
     return {};
-  auto rowBytes = [](MemRefType type) -> int64_t {
+  auto rowBytes = [](RankedTensorType type) -> int64_t {
     if (type.isDynamicDim(2) || type.isDynamicDim(3) ||
         !type.getElementType().isIntOrFloat())
       return 0;
@@ -229,7 +267,7 @@ Value attentionBytes(OpBuilder &builder, TokenMajorGqaOp attention,
   if (perKey == 0)
     return {};
   Value keys =
-      memref::DimOp::create(builder, loc, mask, argumentType.getRank() - 1);
+      tensor::DimOp::create(builder, loc, mask, argumentType.getRank() - 1);
   Value count =
       arith::IndexCastOp::create(builder, loc, builder.getI64Type(), keys);
   return arith::MulIOp::create(
@@ -237,10 +275,8 @@ Value attentionBytes(OpBuilder &builder, TokenMajorGqaOp attention,
       arith::ConstantIntOp::create(builder, loc, builder.getI64Type(), perKey));
 }
 
-struct WeightPrefetchPass final
-    : impl::HipGgmlWeightPrefetchPassBase<WeightPrefetchPass> {
-  void runOnOperation() override {
-    func::FuncOp function = getOperation();
+struct WeightPrefetch {
+  void run(func::FuncOp function) {
     if (function.isExternal() || function.getNumArguments() == 0 ||
         !isa<ContextType>(function.getArgument(0).getType()))
       return;
@@ -301,9 +337,13 @@ struct WeightPrefetchPass final
       // window starts, unlike the views the projection reads it through.
       Value source = throughReshapes(read.source);
       if (!isa<BlockArgument>(source) ||
-          memrefBytes(source) != memrefBytes(read.source))
+          tensorBytes(source) != tensorBytes(read.source))
         continue;
-      PrefetchOp::create(builder, loc, context, source, competing, rows,
+      auto type = cast<RankedTensorType>(source.getType());
+      auto bufferType = MemRefType::get(type.getShape(), type.getElementType());
+      Value buffer = bufferization::ToBufferOp::create(builder, loc, bufferType,
+                                                       source, true);
+      PrefetchOp::create(builder, loc, context, buffer, competing, rows,
                          builder.getI64IntegerAttr(std::min(share, read.bytes)),
                          builder.getI64IntegerAttr(read.offset));
     }
@@ -311,5 +351,11 @@ struct WeightPrefetchPass final
 };
 
 } // namespace
+
+void scheduleGgmlWeightPrefetch(ModuleOp module) {
+  for (auto function : module.getOps<func::FuncOp>())
+    WeightPrefetch().run(function);
+}
+
 } // namespace hip
 } // namespace mlir

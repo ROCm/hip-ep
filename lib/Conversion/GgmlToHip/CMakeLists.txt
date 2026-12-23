@@ -36,7 +36,6 @@ target_link_libraries(GgmlToHip PUBLIC
   MLIRBufferizationDialect
   MLIRFuncDialect
   MLIRIR
-  MLIRMemRefDialect
   MLIRPass
   MLIRSCFDialect
   MLIRSupport
