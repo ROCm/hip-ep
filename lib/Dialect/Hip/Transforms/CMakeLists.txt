@@ -96,6 +96,7 @@ add_library(HipDialectTransforms STATIC
   RocMlirPrepareQuant.cpp
   ResolveExternConstants.cpp
   ResolveMemRefDims.cpp
+  ReshapeByExtents.cpp
   ResolveTensorDims.cpp
   RecognizePermutation.cpp
   SinkQuantize.cpp
