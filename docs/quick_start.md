@@ -261,9 +261,20 @@ git submodule update --init --recursive
 > `OGA_VERSION` and `OGA_PR_PATCHES` in
 > [`.github/workflows/windows-deps.yml`](../.github/workflows/windows-deps.yml);
 > match those for byte-for-byte reproducibility. `OGA_PR_PATCHES` currently
-> lists the open OGA pull requests 3031, 3032 and 3033, which add the paged
-> Engine on the AMDGPU provider, `engine_benchmark` decode scenarios and packed
-> vision for the paged Engine. They are applied in order on top of the tag.
+> lists these OGA pull requests, applied in order on top of the tag:
+>
+> | PR | What it adds |
+> |---|---|
+> | 3109 | The paged Engine on the AMDGPU provider and `engine_benchmark` on Windows (backport of 3031 to `rel-0.20.0`) |
+> | 3032 | `engine_benchmark` decode scenarios for long generations |
+> | 3098 | Packed vision for the paged Engine (backport of 3033 to `rel-0.20.0`) |
+> | 3118 | The `muse_glimmer` model type with rank-2 `pixel_values`, on `rel-0.20.0` |
+> | 3097 | The `nemotron_h_omni` model type, on `rel-0.20.0` (the same change as 3058 on `main`) |
+> | 3085 | OGA's onnxruntime-extensions pin in `cmake/deps.txt`, moved to a commit whose chat-template engine supports `str.replace`, `str.join` and substring `in` |
+>
+> A pull request against OGA `main` is listed through its `rel-0.20.0`
+> backport when its diff no longer applies to the tag. hip-ep does not pin
+> onnxruntime-extensions itself; it follows OGA's `cmake/deps.txt`.
 
 #### 3c. Build OGA
 

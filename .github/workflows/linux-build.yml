@@ -46,7 +46,7 @@ env:
   # Space-separated microsoft/onnxruntime-genai PR numbers fetched from
   # pull/<n>.diff and applied on top of v<OGA_VERSION>. Part of the OGA cache
   # key. Remove a PR once it lands in the pinned OGA release.
-  OGA_PR_PATCHES: "3109 3032 3098 3118"
+  OGA_PR_PATCHES: "3109 3032 3098 3118 3097 3085"
   # The GPU archs the artifact targets. CI runners have no GPU, so they are passed
   # explicitly (build.py auto-detects from /sys on a real GPU host).
   HIP_ARCHITECTURES: "gfx11-generic;gfx12-generic"
