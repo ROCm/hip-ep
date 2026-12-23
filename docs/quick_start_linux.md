@@ -60,6 +60,9 @@ cd hip-ep
 checks the toolchain, auto-detects the GPU arch (from `/sys/class/kfd`), then
 runs the cmake configure/build/install into `<workspace>/install/`. All
 dependencies (incl. from-source LLVM) are resolved by `cmake/deps.cmake`.
+To keep downloaded archives across build trees, or to avoid GitHub rate limits
+on a shared network, set `HIPDNN_EP_DOWNLOAD_CACHE` and `GITHUB_TOKEN`; see
+[Download cache and GitHub rate limits](quick_start.md#download-cache-and-github-rate-limits).
 
 ```bash
 python3 build.py
