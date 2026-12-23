@@ -58,7 +58,7 @@ func.func @matmul_bias_elem_type(%ctx: !hip.context, %a: memref<4x8xf16>, %b: me
 
 func.func @matmul_bias_b_elem_type(%ctx: !hip.context, %a: memref<4x8xf16>, %b: memref<8x6xf32>,
                                    %bias: memref<6xf16>, %out: memref<4x6xf16>) {
-  // expected-error @+1 {{bias element type 'f16' must match the element type of A, B and the output}}
+  // expected-error @+1 {{does not support mixed element types}}
   hip.matmul(%ctx) ins(%a, %b, %bias : memref<4x8xf16>, memref<8x6xf32>, memref<6xf16>)
       outs(%out : memref<4x6xf16>)
   return
