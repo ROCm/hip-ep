@@ -103,6 +103,8 @@ static const Leaf kLeaves[] = {
     {"conv", "Xfp16_Wfp16_Yfp16", "hipdnn-kernel-ut-conv-xfp16-wfp16-yfp16.exe"},
     {"winograd_conv", "Xfp16_Wfp16_Yfp16",
      "hipdnn-kernel-ut-winograd-conv-xfp16-wfp16-yfp16.exe"},
+    {"elementwise_bcast", "Xany_Wany_Yany",
+     "hipdnn-kernel-ut-elementwise-bcast-xany-wany-yany.exe"},
 };
 
 static std::string executableDirectory() {
