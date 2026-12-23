@@ -786,6 +786,7 @@ __device__ __forceinline__ float warp_reduce_sum(float val) {
   return val;
 }
 
+#if !defined(HIP_EP_DEVICE_ONLY)
 // Column-wise Softmax in-place
 // One threadblock per (head, query) pair.
 // Uses warp shuffles for intra-wave reductions and LDS only for cross-wave.
@@ -1622,6 +1623,7 @@ extern "C" int hip_gqa_softmax_inplace(
       static_cast<const __half*>(head_sink), num_heads, use_smooth_softmax);
   GQA_RETURN_LAUNCH_STATUS();
 }
+#endif // !defined(HIP_EP_DEVICE_ONLY)
 
 //===----------------------------------------------------------------------===//
 // WMMA types for fused kernels (RDNA 3 / 3.5 / 4, wave32)
@@ -1767,8 +1769,7 @@ struct FlashDecodeCopyArgs {
 
 template <int D, int HPG, KvDtype FMT = KvDtype::kF16, bool HAS_KB = false,
           bool COPY = false, bool PAGED = false>
-__global__ void __launch_bounds__(HPG * WAVE_SIZE)
-gqa_flash_decode_kernel(
+static __device__ __forceinline__ void gqa_flash_decode_device(
     const __half* __restrict__ Q_roped,    // [B, 1, H, D] (BSHD with sq=1)
     const std::conditional_t<FMT == KvDtype::kI8, int8_t, __half>* __restrict__ Kcache,  // [B, G, max_seq, D]
     const std::conditional_t<FMT == KvDtype::kI8, int8_t, __half>* __restrict__ Vcache,  // [B, G, max_seq, D]
@@ -2201,6 +2202,30 @@ gqa_flash_decode_kernel(
   }
 }
 
+template <int D, int HPG, KvDtype FMT = KvDtype::kF16, bool HAS_KB = false,
+          bool COPY = false, bool PAGED = false>
+__global__ void __launch_bounds__(HPG * WAVE_SIZE)
+gqa_flash_decode_kernel(
+    const __half* __restrict__ Q_roped,
+    const std::conditional_t<FMT == KvDtype::kI8, int8_t, __half>* __restrict__ Kcache,
+    const std::conditional_t<FMT == KvDtype::kI8, int8_t, __half>* __restrict__ Vcache,
+    const float* __restrict__ k_scale,
+    const float* __restrict__ v_scale,
+    float* __restrict__ partials,
+    int H, int G, int max_seq,
+    float scale,
+    const int* __restrict__ seqlens_k,
+    int local_window_size,
+    int K_SPLITS,
+    const __half* __restrict__ key_bias,
+    int key_bias_stride,
+    std::conditional_t<PAGED, GqaPagedArgs, FlashDecodeCopyArgs> args) {
+  gqa_flash_decode_device<D, HPG, FMT, HAS_KB, COPY, PAGED>(
+      Q_roped, Kcache, Vcache, k_scale, v_scale, partials, H, G, max_seq,
+      scale, seqlens_k, local_window_size, K_SPLITS, key_bias, key_bias_stride,
+      args);
+}
+
 
 //===----------------------------------------------------------------------===//
 // D=96 Split-K Decode Kernel (scalar, fp16 KV)
@@ -2254,8 +2279,7 @@ __device__ __forceinline__ float d96_swap_halves(float v) {
 // HAS_KB is compile-time for the same reason as in gqa_flash_decode_kernel:
 // a runtime bias check in the key loop slows the no-bias decode.
 template <int HPG, bool HAS_KB = false>
-__global__ void __launch_bounds__(HPG * WAVE_SIZE)
-gqa_flash_decode_d96_kernel(
+static __device__ __forceinline__ void gqa_flash_decode_d96_device(
     const __half* __restrict__ Q_roped,  // [B, 1, H, 96]
     const __half* __restrict__ Kcache,   // [B, G, max_seq, 96]
     const __half* __restrict__ Vcache,   // [B, G, max_seq, 96]
@@ -2427,6 +2451,26 @@ gqa_flash_decode_d96_kernel(
   }
 }
 
+template <int HPG, bool HAS_KB = false>
+__global__ void __launch_bounds__(HPG * WAVE_SIZE)
+gqa_flash_decode_d96_kernel(
+    const __half* __restrict__ Q_roped,
+    const __half* __restrict__ Kcache,
+    const __half* __restrict__ Vcache,
+    float* __restrict__ partials,
+    int H, int G, int max_seq,
+    float scale,
+    const int* __restrict__ seqlens_k,
+    int local_window_size,
+    int K_SPLITS,
+    const __half* __restrict__ key_bias,
+    int key_bias_stride) {
+  gqa_flash_decode_d96_device<HPG, HAS_KB>(
+      Q_roped, Kcache, Vcache, partials, H, G, max_seq, scale, seqlens_k,
+      local_window_size, K_SPLITS, key_bias, key_bias_stride);
+}
+
+#if !defined(HIP_EP_DEVICE_ONLY)
 //===----------------------------------------------------------------------===//
 // WMMA Split-K Decode Kernel (sq == 1) -- optimized TPS path
 //===----------------------------------------------------------------------===//
@@ -2805,6 +2849,7 @@ gqa_flash_decode_wmma_kernel(
     pd[1] = ml[lane * 3 + 1];
   }
 }
+#endif // !defined(HIP_EP_DEVICE_ONLY)
 
 // FA-2 Split-K Reduction
 //===----------------------------------------------------------------------===//
@@ -2913,6 +2958,137 @@ gqa_flash_decode_reduce_kernel(
   gqa_flash_decode_reduce_body<D>(partials, O, H, head_sink, num_heads,
                                   use_smooth_softmax, K_SPLITS);
 }
+
+#if defined(HIP_EP_DEVICE_ONLY)
+// Unified static-LDS KV cache update (`present == past` appends `sq` tokens
+// in-place; `present != past` copies `[0, past_len)` + appends `sq` tokens).
+extern "C" __global__ __launch_bounds__(256) void hipep_native_kv_update_f16(
+    const __half* __restrict__ past, const __half* __restrict__ fresh,
+    const int* __restrict__ seqlens_k, __half* __restrict__ present, int sq,
+    int G, int d, int past_seq, int present_seq) {
+  const int batch_idx = __builtin_amdgcn_readfirstlane(blockIdx.y);
+  const int past_len  = seqlens_k[batch_idx] + 1 - sq;
+  if (past_len < 0 || past_len + sq > present_seq)
+    return;
+
+  if (present == past && past_seq == present_seq) {
+    const int total_new = sq * G * d;
+    for (int idx = blockIdx.x * blockDim.x + threadIdx.x; idx < total_new;
+         idx += gridDim.x * blockDim.x) {
+      int di      = idx % d;
+      int rem     = idx / d;
+      int g       = rem % G;
+      int s       = rem / G;
+      int src_idx = ((batch_idx * sq + s) * G + g) * d + di;
+      int dst_idx =
+          ((batch_idx * G + g) * present_seq + (past_len + s)) * d + di;
+      present[dst_idx] = fresh[src_idx];
+    }
+    return;
+  }
+
+  const int total_seq   = past_len + sq;
+  const int total_elems = total_seq * G * d;
+  for (int idx = blockIdx.x * blockDim.x + threadIdx.x; idx < total_elems;
+       idx += gridDim.x * blockDim.x) {
+    int di      = idx % d;
+    int rem     = idx / d;
+    int g       = rem % G;
+    int s       = rem / G;
+    int dst_idx = ((batch_idx * G + g) * present_seq + s) * d + di;
+    if (s < past_len) {
+      int src_idx      = ((batch_idx * G + g) * past_seq + s) * d + di;
+      present[dst_idx] = past[src_idx];
+    } else {
+      int cs           = s - past_len;
+      int src_idx      = ((batch_idx * sq + cs) * G + g) * d + di;
+      present[dst_idx] = fresh[src_idx];
+    }
+  }
+}
+
+#define HIPEP_NATIVE_GQA_DECODE_ENTRY(D_VAL, HPG_VAL)                          \
+  extern "C" __global__ __launch_bounds__((HPG_VAL) * WAVE_SIZE) void          \
+      hipep_native_gqa_flash_decode_d##D_VAL##_hpg##HPG_VAL##_f16(             \
+          const __half* __restrict__ Q_roped,                                  \
+          const __half* __restrict__ Kcache,                                   \
+          const __half* __restrict__ Vcache,                                   \
+          const int* __restrict__ seqlens_k, float* __restrict__ partials,     \
+          int H, int G, int max_seq, float scale, int local_window_size,       \
+          int K_SPLITS) {                                                      \
+    gqa_flash_decode_device<D_VAL, HPG_VAL, KvDtype::kF16, false, false,       \
+                            false>(Q_roped, Kcache, Vcache, nullptr, nullptr,  \
+                                   partials, H, G, max_seq, scale, seqlens_k,  \
+                                   local_window_size, K_SPLITS, nullptr, 0,    \
+                                   FlashDecodeCopyArgs{});                     \
+  }
+
+#define HIPEP_NATIVE_GQA_DECODE_D96_ENTRY(HPG_VAL)                             \
+  extern "C" __global__ __launch_bounds__((HPG_VAL) * WAVE_SIZE) void          \
+      hipep_native_gqa_flash_decode_d96_hpg##HPG_VAL##_f16(                    \
+          const __half* __restrict__ Q_roped,                                  \
+          const __half* __restrict__ Kcache,                                   \
+          const __half* __restrict__ Vcache,                                   \
+          const int* __restrict__ seqlens_k, float* __restrict__ partials,     \
+          int H, int G, int max_seq, float scale, int local_window_size,       \
+          int K_SPLITS) {                                                      \
+    gqa_flash_decode_d96_device<HPG_VAL, false>(                               \
+        Q_roped, Kcache, Vcache, partials, H, G, max_seq, scale, seqlens_k,    \
+        local_window_size, K_SPLITS, nullptr, 0);                              \
+  }
+
+#define HIPEP_NATIVE_GQA_ALL_HPG(D_VAL)                                        \
+  HIPEP_NATIVE_GQA_DECODE_ENTRY(D_VAL, 1)                                      \
+  HIPEP_NATIVE_GQA_DECODE_ENTRY(D_VAL, 2)                                      \
+  HIPEP_NATIVE_GQA_DECODE_ENTRY(D_VAL, 3)                                      \
+  HIPEP_NATIVE_GQA_DECODE_ENTRY(D_VAL, 4)                                      \
+  HIPEP_NATIVE_GQA_DECODE_ENTRY(D_VAL, 5)                                      \
+  HIPEP_NATIVE_GQA_DECODE_ENTRY(D_VAL, 6)                                      \
+  HIPEP_NATIVE_GQA_DECODE_ENTRY(D_VAL, 7)                                      \
+  HIPEP_NATIVE_GQA_DECODE_ENTRY(D_VAL, 8)                                      \
+  HIPEP_NATIVE_GQA_DECODE_ENTRY(D_VAL, 16)
+
+HIPEP_NATIVE_GQA_ALL_HPG(64)
+HIPEP_NATIVE_GQA_ALL_HPG(128)
+HIPEP_NATIVE_GQA_ALL_HPG(256)
+
+HIPEP_NATIVE_GQA_DECODE_D96_ENTRY(1)
+HIPEP_NATIVE_GQA_DECODE_D96_ENTRY(2)
+HIPEP_NATIVE_GQA_DECODE_D96_ENTRY(3)
+HIPEP_NATIVE_GQA_DECODE_D96_ENTRY(4)
+HIPEP_NATIVE_GQA_DECODE_D96_ENTRY(5)
+HIPEP_NATIVE_GQA_DECODE_D96_ENTRY(6)
+HIPEP_NATIVE_GQA_DECODE_D96_ENTRY(7)
+HIPEP_NATIVE_GQA_DECODE_D96_ENTRY(8)
+HIPEP_NATIVE_GQA_DECODE_D96_ENTRY(16)
+
+#undef HIPEP_NATIVE_GQA_ALL_HPG
+#undef HIPEP_NATIVE_GQA_DECODE_D96_ENTRY
+#undef HIPEP_NATIVE_GQA_DECODE_ENTRY
+
+#define HIPEP_NATIVE_GQA_REDUCE_ENTRY(D_VAL)                                   \
+  extern "C" __global__ __launch_bounds__(D_VAL) void                          \
+      hipep_native_gqa_flash_decode_reduce_d##D_VAL##_f16(                     \
+          const float* __restrict__ partials, __half* __restrict__ O, int H,   \
+          int num_heads, int use_smooth_softmax, int K_SPLITS) {               \
+    gqa_flash_decode_reduce_body<D_VAL>(partials, O, H, nullptr, num_heads,    \
+                                        use_smooth_softmax, K_SPLITS);         \
+  }                                                                            \
+  extern "C" __global__ __launch_bounds__(D_VAL) void                          \
+      hipep_native_gqa_flash_decode_reduce_sink_d##D_VAL##_f16(                \
+          const __half* __restrict__ head_sink,                                \
+          const float* __restrict__ partials, __half* __restrict__ O, int H,   \
+          int num_heads, int use_smooth_softmax, int K_SPLITS) {               \
+    gqa_flash_decode_reduce_body<D_VAL>(partials, O, H, head_sink, num_heads,  \
+                                        use_smooth_softmax, K_SPLITS);         \
+  }
+
+HIPEP_NATIVE_GQA_REDUCE_ENTRY(64)
+HIPEP_NATIVE_GQA_REDUCE_ENTRY(96)
+HIPEP_NATIVE_GQA_REDUCE_ENTRY(128)
+HIPEP_NATIVE_GQA_REDUCE_ENTRY(256)
+#undef HIPEP_NATIVE_GQA_REDUCE_ENTRY
+#else // !defined(HIP_EP_DEVICE_ONLY)
 
 //===----------------------------------------------------------------------===//
 // Wide-head WMMA split-K decode (multi-query latent attention)
@@ -7384,3 +7560,4 @@ int gqa_paged_attention_f16_tune(void* stream_ptr,const hip_paged_attention_f16_
   *selected=candidate(id);
   return HIP_PAGED_ATTENTION_SUCCESS;
 }
+#endif // !defined(HIP_EP_DEVICE_ONLY)

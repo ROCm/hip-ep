@@ -3,7 +3,8 @@
 # Copyright (C) 2026 Advanced Micro Devices, Inc. All rights reserved.
 # Licensed under the MIT License.
 #
-"""Measure packed-matmul schedules and write the schedule generator's sources.
+"""Measure packed-matmul schedules: write the schedule generator's sources, or
+benchmark the shipped schedule against llama.cpp's Vulkan backend.
 
 The stages run in this order; each reads the previous stages' output from the
 work directory, and each is resumable:
@@ -19,8 +20,16 @@ work directory, and each is resumable:
   sources   <target>-<encoding>-f32-<tag>.jsonl.gz and the provenance, under
             Schedules/sources, for regenerate.py
 
-Only time needs the GPU, and it needs it to itself. The other stages run on
-the CPU and must not run while time does on the same machine.
+A benchmark plan ("schedule": "shipped" in the spec) runs plan, inputs,
+build, predict and time, then:
+
+  vulkan    the same points on llama.cpp's Vulkan backend (once per Vulkan
+            build, each with its own --label)
+  compare   Vulkan time / Loom time per encoding and row-count band
+
+Only time and vulkan need the GPU, and they need it to themselves. The other
+stages run on the CPU and must not run while time or vulkan does on the same
+machine.
 
 Requirements: a hip-ep build configured with -DHIP_EP_ENABLE_LOOM=ON and the
 Loom tests (its CMakeCache.txt supplies the mlir-translate, clang, gguf-py and
@@ -39,7 +48,8 @@ Settings file (JSON; paths relative to the file):
    "mlir_translate": ..., "clang": ..., "gguf_py": ...,
    "ggml_reference": ..., "rocprofv3": ..., "jobs": 8}  # optional
 
-See Schedules/README.md, "How to retune", for a whole retune."""
+See Schedules/README.md, "How to retune", for a whole retune, and
+docs/design/packed-matmul-benchmarking.md for a benchmark."""
 
 import argparse
 import ast
@@ -150,7 +160,7 @@ def main():
         description=_doc("sources"),
         formatter_class=argparse.RawDescriptionHelpFormatter,
     )
-    p.add_argument("tag", help="source tag, for example t48")
+    p.add_argument("tag", help="source tag, for example the month measured: 2027-01")
     p.add_argument(
         "--out",
         type=Path,
@@ -158,6 +168,50 @@ def main():
         help="output directory (default: Schedules/sources)",
     )
     p.add_argument("--encodings", help="comma-separated subset (default: all)")
+
+    p = stages.add_parser(
+        "vulkan",
+        help="the plan's FP32 points on llama.cpp's Vulkan backend",
+        description=_doc("vulkan"),
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+    )
+    p.add_argument(
+        "--adapter",
+        required=True,
+        help="libloom_ggml_vulkan.so built against the llama.cpp to measure",
+    )
+    p.add_argument(
+        "--label",
+        required=True,
+        help="the Vulkan build's name in the records, for example integer-dot",
+    )
+    p.add_argument(
+        "--samples",
+        type=int,
+        default=RESAMPLES,
+        help=f"timed computes per run (default {RESAMPLES})",
+    )
+    p.add_argument("--encodings", help="comma-separated subset")
+    p.add_argument("--shapes", help="comma-separated NxK subset")
+
+    p = stages.add_parser(
+        "compare",
+        help="Vulkan time / Loom time of a benchmark plan (CPU)",
+        description=_doc("compare"),
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+    )
+    p.add_argument(
+        "--bands",
+        default="1,128-512",
+        help="comma-separated row counts or M ranges (default 1,128-512)",
+    )
+    p.add_argument(
+        "--vocabulary",
+        type=int,
+        default=32768,
+        help="shapes with at least this many columns get their own table",
+    )
+    p.add_argument("--labels", help="comma-separated Vulkan labels (default: all)")
 
     args = parser.parse_args()
     settings = Settings(args.settings)
@@ -184,6 +238,17 @@ def main():
         getattr(_stage("selection"), args.stage)(settings, encodings)
     elif args.stage == "sources":
         _stage("sources").run(settings, args.tag, args.out, _list(args.encodings))
+    elif args.stage == "vulkan":
+        _stage("vulkan").run(
+            settings,
+            args.adapter,
+            args.label,
+            args.samples,
+            encodings=_list(args.encodings),
+            shapes=_list(args.shapes),
+        )
+    elif args.stage == "compare":
+        _stage("compare").run(settings, args.bands, args.vocabulary, _list(args.labels))
 
 
 if __name__ == "__main__":

@@ -12,6 +12,7 @@
 #include <cstddef>
 #include <cstdlib>
 #include <glog/logging.h>
+#include <mutex>
 #include <utility>
 
 // Environment parameters (global scope, before namespace)
@@ -62,6 +63,10 @@ void InferenceState::resolveEntryPoints(const LoadedArtifact &artifact) {
   add_cpu_profile_fn_ =
       artifact.get_method<void, void *, const char *, double, double>(
           "hipdnn_ep_runtime_add_cpu_profile");
+  kv_mirror_begin_fn_ = artifact.get_method<int, void *, const void *>(
+      "hipdnn_ep_runtime_kv_mirror_begin");
+  kv_mirror_finish_fn_ =
+      artifact.get_method<int, void *>("hipdnn_ep_runtime_kv_mirror_finish");
 }
 
 InferenceState::InferenceState(PrivateTag, void *state,
@@ -69,7 +74,8 @@ InferenceState::InferenceState(PrivateTag, void *state,
     : state_(state), artifact_(std::move(artifact)), compute_fn_(nullptr),
       cleanup_fn_(nullptr), begin_compute_fn_(nullptr),
       set_output_allocator_fn_(nullptr), flush_op_profile_fn_(nullptr),
-      add_cpu_profile_fn_(nullptr) {
+      add_cpu_profile_fn_(nullptr), kv_mirror_begin_fn_(nullptr),
+      kv_mirror_finish_fn_(nullptr) {
   resolveEntryPoints(*artifact_);
 
   MY_LOG(2) << "begin_compute symbol "
@@ -211,6 +217,27 @@ void InferenceState::add_cpu_profile(const char *name, double cpu_start_us,
   if (add_cpu_profile_fn_ && state_) {
     add_cpu_profile_fn_(state_, name, cpu_start_us, cpu_ms);
   }
+}
+
+int InferenceState::kv_mirror_begin(const void *table) const {
+  if (!kv_mirror_begin_fn_ || !kv_mirror_finish_fn_ || !state_) {
+    if (table) {
+      static std::once_flag warned;
+      std::call_once(warned, [] {
+        LOG(WARNING) << "The loaded model lacks the KV mirror begin/finish "
+                        "hooks. Rebuild the artifact to enable mirroring.";
+      });
+    }
+    return 0;
+  }
+  return kv_mirror_begin_fn_(state_, table);
+}
+
+int InferenceState::kv_mirror_finish() const {
+  if (!kv_mirror_finish_fn_ || !state_) {
+    return 0;
+  }
+  return kv_mirror_finish_fn_(state_);
 }
 
 // First-field cast onto RuntimeState (see runtime_state_internal.h).

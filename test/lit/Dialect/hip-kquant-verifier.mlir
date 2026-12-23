@@ -2,6 +2,8 @@
 // Licensed under the MIT License.
 
 // hip.quantize_q8_1, hip.skip_rms_norm_q8_1, hip.kquant_matmul,
+// hip.kquant_matmul_q8_1, hip.kquant_swiglu_q8_1, hip.moe_route and
+// hip.token_major_gqa: their printed forms parse back, and their verifiers.
 // hip.kquant_matmul_q8_1, hip.kquant_swiglu_q8_1, the routed
 // hip.kquant_mul_mat_id_*, hip.moe_route, hip.token_major_gqa and
 // hip.ssm_scan: their printed forms parse back, and their verifiers.
@@ -165,12 +167,45 @@ func.func @swiglu_activation(%ctx: !hip.context, %q: tensor<1x1x4x576xui8>,
 func.func @head_dimension(%ctx: !hip.context, %q: tensor<1x4x8x48xf32>,
                           %k: tensor<1x16x2x48xf16>, %mask: tensor<1x1x4x16xf16>,
                           %o: tensor<1x4x8x48xf32>) {
-  // expected-error @+1 {{requires D to be 40, 64, 72, 80, 96, 112, 128, 256 or 512}}
+  // expected-error @+1 {{requires D to be 40, 64, 72, 80, 96, 112, 128, 256 or 512 and the output's alike, or D 320 and the output's 256}}
   %r = hip.token_major_gqa(%ctx)
     ins(%q, %k, %k, %mask : tensor<1x4x8x48xf32>, tensor<1x16x2x48xf16>,
         tensor<1x16x2x48xf16>, tensor<1x1x4x16xf16>)
     outs(%o : tensor<1x4x8x48xf32>) {scale = 0.125 : f32}
       : tensor<1x4x8x48xf32>
+  return
+}
+
+// -----
+
+// A latent attention's values: the first 256 columns of its 320-wide keys.
+// CHECK-LABEL: func.func @latent_values
+// CHECK: hip.token_major_gqa
+func.func @latent_values(%ctx: !hip.context, %q: tensor<1x4x32x320xf32>,
+                         %k: tensor<1x256x1x320xf16>,
+                         %mask: tensor<1x1x4x256xf16>,
+                         %o: tensor<1x4x32x256xf32>) {
+  %r = hip.token_major_gqa(%ctx)
+    ins(%q, %k, %k, %mask : tensor<1x4x32x320xf32>, tensor<1x256x1x320xf16>,
+        tensor<1x256x1x320xf16>, tensor<1x1x4x256xf16>)
+    outs(%o : tensor<1x4x32x256xf32>) {scale = 0.125 : f32}
+      : tensor<1x4x32x256xf32>
+  return
+}
+
+// -----
+
+func.func @value_width(%ctx: !hip.context, %q: tensor<1x4x32x320xf32>,
+                       %k: tensor<1x256x1x320xf16>,
+                       %v: tensor<1x256x1x128xf16>,
+                       %mask: tensor<1x1x4x256xf16>,
+                       %o: tensor<1x4x32x256xf32>) {
+  // expected-error @+1 {{requires the output's D to be at most value_cache's}}
+  %r = hip.token_major_gqa(%ctx)
+    ins(%q, %k, %v, %mask : tensor<1x4x32x320xf32>, tensor<1x256x1x320xf16>,
+        tensor<1x256x1x128xf16>, tensor<1x1x4x256xf16>)
+    outs(%o : tensor<1x4x32x256xf32>) {scale = 0.125 : f32}
+      : tensor<1x4x32x256xf32>
   return
 }
 
@@ -191,15 +226,55 @@ func.func @mask_shape(%ctx: !hip.context, %q: tensor<1x4x8x64xf32>,
 // -----
 
 // The routed products: E matrices [N, K] in one buffer, chosen by expert ids.
+func.func @quantize_unknown_activation(%ctx: !hip.context,
+                                       %x: tensor<1x4x64xf32>,
+                                       %q: tensor<1x4x72xui8>) {
+  // expected-error @+1 {{requires input_activation "none", "silu" or "relu_sqr"}}
+  %r = hip.quantize_q8_1(%ctx) ins(%x : tensor<1x4x64xf32>)
+      outs(%q : tensor<1x4x72xui8>) {K = 64 : i64, input_activation = "gelu"}
+      : tensor<1x4x72xui8>
+  return
+}
+
+// -----
+
+func.func @quantize_gate_shape(%ctx: !hip.context, %x: tensor<1x4x64xf32>,
+                               %g: tensor<1x2x64xf32>,
+                               %q: tensor<1x4x72xui8>) {
+  // expected-error @+1 {{requires an identity-layout f32 gate of the activation's shape}}
+  %r = hip.quantize_q8_1(%ctx) ins(%x : tensor<1x4x64xf32>)
+      gate(%g : tensor<1x2x64xf32>) outs(%q : tensor<1x4x72xui8>)
+      {K = 64 : i64} : tensor<1x4x72xui8>
+  return
+}
+
+// -----
+
+func.func @rms_norm_q8_1_group(%ctx: !hip.context, %x: tensor<1x4x256xf32>,
+                               %w: tensor<100xf32>,
+                               %q: tensor<1x4x288xui8>) {
+  // expected-error @+1 {{requires a group width of whole Q8_1 blocks that}}
+  %r = hip.rms_norm_q8_1(%ctx) ins(%x, %w : tensor<1x4x256xf32>, tensor<100xf32>)
+      outs(%q : tensor<1x4x288xui8>)
+      {K = 256 : i64, group_width = 100 : i64, epsilon = 1.0e-05 : f32}
+      : tensor<1x4x288xui8>
+  return
+}
+
+// -----
+
 // CHECK-LABEL: func.func @routed
 // CHECK: hip.kquant_mul_mat_id_q8_1
 // CHECK-SAME: expert_count = 2 : i64
 // CHECK: hip.kquant_mul_mat_id_swiglu_q8_1
 // CHECK: hip.kquant_mul_mat_id_weighted_sum_q8_1
+// CHECK: hip.kquant_mul_mat_id_weighted_sum_q8_1
+// CHECK-SAME: addend(%{{.*}} : tensor<1x1x4x3xf32>) addend_gate(%{{.*}} : tensor<1x1x4x1xf32>)
 func.func @routed(
     %ctx: !hip.context, %q: tensor<1x4x1x576xui8>, %qr: tensor<1x4x2x576xui8>,
     %q4: tensor<1728xui8>, %q6: tensor<2520xui8>, %ids: tensor<1x1x4x2xi32>,
-    %w: tensor<1x1x4x2xf32>, %y: tensor<1x4x2x3xf32>, %z: tensor<1x1x4x3xf32>)
+    %w: tensor<1x1x4x2xf32>, %y: tensor<1x4x2x3xf32>, %z: tensor<1x1x4x3xf32>,
+    %g: tensor<1x1x4x1xf32>)
     -> (tensor<1x4x2x3xf32>, tensor<1x4x2x3xf32>, tensor<1x1x4x3xf32>) {
   %a = hip.kquant_mul_mat_id_q8_1(%ctx)
     ins(%q, %q4, %ids : tensor<1x4x1x576xui8>, tensor<1728xui8>,
@@ -219,8 +294,50 @@ func.func @routed(
     outs(%z : tensor<1x1x4x3xf32>)
     {K = 512 : i64, N = 3 : i64, expert_count = 2 : i64, format = "q6_k"}
       : tensor<1x1x4x3xf32>
-  return %a, %b, %c : tensor<1x4x2x3xf32>, tensor<1x4x2x3xf32>,
+  %d = hip.kquant_mul_mat_id_weighted_sum_q8_1(%ctx)
+    ins(%qr, %q6, %ids, %w : tensor<1x4x2x576xui8>, tensor<2520xui8>,
+        tensor<1x1x4x2xi32>, tensor<1x1x4x2xf32>)
+    addend(%c : tensor<1x1x4x3xf32>) addend_gate(%g : tensor<1x1x4x1xf32>)
+    outs(%z : tensor<1x1x4x3xf32>)
+    {K = 512 : i64, N = 3 : i64, expert_count = 2 : i64, format = "q6_k"}
+      : tensor<1x1x4x3xf32>
+  return %a, %b, %d : tensor<1x4x2x3xf32>, tensor<1x4x2x3xf32>,
       tensor<1x1x4x3xf32>
+}
+
+// -----
+
+func.func @gate_without_addend(
+    %ctx: !hip.context, %qr: tensor<1x4x2x576xui8>, %q6: tensor<2520xui8>,
+    %ids: tensor<1x1x4x2xi32>, %w: tensor<1x1x4x2xf32>,
+    %g: tensor<1x1x4x1xf32>, %z: tensor<1x1x4x3xf32>) -> tensor<1x1x4x3xf32> {
+  // expected-error @+1 {{requires an addend for an addend_gate}}
+  %c = hip.kquant_mul_mat_id_weighted_sum_q8_1(%ctx)
+    ins(%qr, %q6, %ids, %w : tensor<1x4x2x576xui8>, tensor<2520xui8>,
+        tensor<1x1x4x2xi32>, tensor<1x1x4x2xf32>)
+    addend_gate(%g : tensor<1x1x4x1xf32>)
+    outs(%z : tensor<1x1x4x3xf32>)
+    {K = 512 : i64, N = 3 : i64, expert_count = 2 : i64, format = "q6_k"}
+      : tensor<1x1x4x3xf32>
+  return %c : tensor<1x1x4x3xf32>
+}
+
+// -----
+
+func.func @addend_gate_per_value(
+    %ctx: !hip.context, %qr: tensor<1x4x2x576xui8>, %q6: tensor<2520xui8>,
+    %ids: tensor<1x1x4x2xi32>, %w: tensor<1x1x4x2xf32>,
+    %s: tensor<1x1x4x3xf32>, %g: tensor<1x1x4x3xf32>,
+    %z: tensor<1x1x4x3xf32>) -> tensor<1x1x4x3xf32> {
+  // expected-error @+1 {{requires an f32 addend_gate of one value a token}}
+  %c = hip.kquant_mul_mat_id_weighted_sum_q8_1(%ctx)
+    ins(%qr, %q6, %ids, %w : tensor<1x4x2x576xui8>, tensor<2520xui8>,
+        tensor<1x1x4x2xi32>, tensor<1x1x4x2xf32>)
+    addend(%s : tensor<1x1x4x3xf32>) addend_gate(%g : tensor<1x1x4x3xf32>)
+    outs(%z : tensor<1x1x4x3xf32>)
+    {K = 512 : i64, N = 3 : i64, expert_count = 2 : i64, format = "q6_k"}
+      : tensor<1x1x4x3xf32>
+  return %c : tensor<1x1x4x3xf32>
 }
 
 // -----

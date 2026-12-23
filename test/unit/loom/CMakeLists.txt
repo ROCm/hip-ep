@@ -50,18 +50,18 @@ add_test(NAME Loom.ScheduleInterpolate
   COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/schedule_interpolate_test.py"
           "${_matmul_schedule_generator}")
 
-# The shipped interpolation rule is the one leave-one-shape-out on the T48
-# gfx1151 measurements of the five training encodings selects.
+# The shipped interpolation rule is the one leave-one-shape-out on the gfx1151
+# measurements of the five training encodings selects.
 add_test(NAME Loom.ScheduleInterpolationChoice
   COMMAND "${Python3_EXECUTABLE}" -B "${_matmul_schedule_generator}/schedule_interpolate.py"
-          "${_matmul_schedules}/sources/gfx1151-q4_K-f32-t48.jsonl.gz"
-          "${_matmul_schedules}/sources/gfx1151-iq2_xxs-f32-t48.jsonl.gz"
-          "${_matmul_schedules}/sources/gfx1151-q1_0-f32-t48.jsonl.gz"
-          "${_matmul_schedules}/sources/gfx1151-iq1_s-f32-t48.jsonl.gz"
-          "${_matmul_schedules}/sources/gfx1151-q6_K-f32-t48.jsonl.gz"
+          "${_matmul_schedules}/sources/gfx1151-q4_K-f32-2026-12.jsonl.gz"
+          "${_matmul_schedules}/sources/gfx1151-iq2_xxs-f32-2026-12.jsonl.gz"
+          "${_matmul_schedules}/sources/gfx1151-q1_0-f32-2026-12.jsonl.gz"
+          "${_matmul_schedules}/sources/gfx1151-iq1_s-f32-2026-12.jsonl.gz"
+          "${_matmul_schedules}/sources/gfx1151-q6_K-f32-2026-12.jsonl.gz"
           --encoding q4_K iq2_xxs q1_0 iq1_s q6_K
-          --previous "${_matmul_schedules}/sources/gfx1151-f32-t40.lut.json"
-          --keep "${_matmul_schedules}/sources/gfx1151-f32-t48-keep.jsonl"
+          --previous "${_matmul_schedules}/sources/gfx1151-f32-previous.lut.json"
+          --keep "${_matmul_schedules}/sources/gfx1151-f32-keep.jsonl"
           --epsilon 0.0373 0.0362 --band-edges 16
           --agreement "${_matmul_schedules}/gfx1201.lut.json"
           --midpoint-margin 0.15 --forward-margin 0.4 --forward-every
@@ -73,14 +73,14 @@ add_test(NAME Loom.ScheduleInterpolationChoice
 # timings (regenerate.py).
 add_test(NAME Loom.ScheduleInterpolationChoiceGfx1201
   COMMAND "${Python3_EXECUTABLE}" -B "${_matmul_schedule_generator}/schedule_interpolate.py"
-          "${_matmul_schedules}/sources/gfx1201-q4_K-f32-t48.jsonl.gz"
-          "${_matmul_schedules}/sources/gfx1201-iq2_xxs-f32-t48.jsonl.gz"
-          "${_matmul_schedules}/sources/gfx1201-q1_0-f32-t48.jsonl.gz"
-          "${_matmul_schedules}/sources/gfx1201-iq1_s-f32-t48.jsonl.gz"
-          "${_matmul_schedules}/sources/gfx1201-q6_K-f32-t48.jsonl.gz"
+          "${_matmul_schedules}/sources/gfx1201-q4_K-f32-2026-12.jsonl.gz"
+          "${_matmul_schedules}/sources/gfx1201-iq2_xxs-f32-2026-12.jsonl.gz"
+          "${_matmul_schedules}/sources/gfx1201-q1_0-f32-2026-12.jsonl.gz"
+          "${_matmul_schedules}/sources/gfx1201-iq1_s-f32-2026-12.jsonl.gz"
+          "${_matmul_schedules}/sources/gfx1201-q6_K-f32-2026-12.jsonl.gz"
           --encoding q4_K iq2_xxs q1_0 iq1_s q6_K
-          --previous "${_matmul_schedules}/sources/gfx1201-f32-t41.lut.json"
-          --keep "${_matmul_schedules}/sources/gfx1201-f32-t48-keep.jsonl"
+          --previous "${_matmul_schedules}/sources/gfx1201-f32-previous.lut.json"
+          --keep "${_matmul_schedules}/sources/gfx1201-f32-keep.jsonl"
           --epsilon 0.0440 0.0377 --band-edges 16 --midpoint-margin 0.15 --forward-margin 0.4
           --measured-reach 0.15
           --check-table "${_matmul_schedules}/gfx1201.lut.json"
@@ -135,6 +135,10 @@ target_include_directories(test-loom-packed-compiler PRIVATE
   "${PROJECT_SOURCE_DIR}/lib/Loom/Runtime")
 target_link_libraries(test-loom-packed-compiler PRIVATE HipLoom HipSchemasLib
   MLIRLLVMDialect flatbuffers::flatbuffers)
+if(HIP_LOOM_UTF8_MANIFEST)
+  # The driver takes the output directory through narrow argv.
+  target_sources(test-loom-packed-compiler PRIVATE "${HIP_LOOM_UTF8_MANIFEST}")
+endif()
 add_test(NAME Loom.CompilerPackage
   COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/loom_compiler_package.py"
           --driver $<TARGET_FILE:test-loom-packed-compiler>
@@ -160,30 +164,61 @@ add_test(NAME Loom.ScheduleForwarding
 # a float64 reference. Real runtime; needs a supported GPU.
 if(NOT BUILD_MOCK_RUNTIME AND THEROCK_DIST)
   find_package(hip CONFIG REQUIRED)
-  find_package(hsa-runtime64 CONFIG REQUIRED)
+  # The launcher reads the GPU through ROCr on Linux and through HIP on Windows.
+  set(_loom_device_rocr "")
+  if(NOT WIN32)
+    find_package(hsa-runtime64 CONFIG REQUIRED)
+    set(_loom_device_rocr hsa-runtime64::hsa-runtime64)
+  endif()
   find_program(HIP_LOOM_TEST_MLIR_TRANSLATE mlir-translate
                HINTS "${LLVM_TOOLS_BINARY_DIR}" REQUIRED)
-  add_executable(test-loom-packed-device test_loom_packed_device.cpp
-    "${PROJECT_SOURCE_DIR}/lib/Loom/Runtime/packed_matmul.cpp")
-  target_compile_features(test-loom-packed-device PRIVATE cxx_std_17)
-  target_compile_definitions(test-loom-packed-device PRIVATE
-    HIPDNN_EP_REAL_RUNTIME=1)
   # The project's flatbuffers first: ROCm's include directory (via
   # hip::host) carries an older copy.
   get_target_property(_loom_fb_includes flatbuffers::flatbuffers
                       INTERFACE_INCLUDE_DIRECTORIES)
-  target_include_directories(test-loom-packed-device BEFORE PRIVATE
-    ${_loom_fb_includes})
-  target_include_directories(test-loom-packed-device PRIVATE
+  set(_loom_device_includes
     "${PROJECT_SOURCE_DIR}/lib/Loom/Runtime"
     "${PROJECT_SOURCE_DIR}/lib/Runtime/real"
     "${PROJECT_SOURCE_DIR}/lib/Runtime"
     "${PROJECT_SOURCE_DIR}/include"
     "${PROJECT_BINARY_DIR}/schemas")
-  target_link_libraries(test-loom-packed-device PRIVATE
-    hip::host hsa-runtime64::hsa-runtime64 flatbuffers::flatbuffers
-    ${CMAKE_DL_LIBS})
-  add_dependencies(test-loom-packed-device HipSchemas)
+  if(WIN32)
+    # The host and the launcher use clang extensions MSVC lacks (_Float16,
+    # __atomic builtins), so HIP's clang compiles them (hip_add_executable),
+    # linked with clang_rt.builtins (HIP_LOOM_TEST_CLANG_RT, test/unit) for
+    # the half conversions. Include directories go to clang as plain paths.
+    set(_loom_fb_paths "")
+    foreach(_dir IN LISTS _loom_fb_includes)
+      if(_dir MATCHES "^\\$<BUILD_INTERFACE:(.*)>$")
+        list(APPEND _loom_fb_paths "${CMAKE_MATCH_1}")
+      elseif(NOT _dir MATCHES "^\\$<")
+        list(APPEND _loom_fb_paths "${_dir}")
+      endif()
+    endforeach()
+    hip_add_executable(test-loom-packed-device test_loom_packed_device.cpp
+      "${PROJECT_SOURCE_DIR}/lib/Loom/Runtime/packed_matmul.cpp"
+      INCLUDE_DIRECTORIES ${_loom_fb_paths} ${_loom_device_includes}
+      COMPILE_OPTIONS -std=c++17 -DHIPDNN_EP_REAL_RUNTIME=1
+      LINK_LIBRARIES flatbuffers::flatbuffers "${HIP_LOOM_TEST_CLANG_RT}"
+      DEPENDS HipSchemas hip-loom-test-runtime)
+    # The compile commands read the generated image schema header.
+    add_dependencies(test-loom-packed-device_hip_compile HipSchemas)
+    target_sources(test-loom-packed-device PRIVATE "${HIP_LOOM_UTF8_MANIFEST}")
+  else()
+    add_executable(test-loom-packed-device test_loom_packed_device.cpp
+      "${PROJECT_SOURCE_DIR}/lib/Loom/Runtime/packed_matmul.cpp")
+    target_compile_features(test-loom-packed-device PRIVATE cxx_std_17)
+    target_compile_definitions(test-loom-packed-device PRIVATE
+      HIPDNN_EP_REAL_RUNTIME=1)
+    target_include_directories(test-loom-packed-device BEFORE PRIVATE
+      ${_loom_fb_includes})
+    target_include_directories(test-loom-packed-device PRIVATE
+      ${_loom_device_includes})
+    target_link_libraries(test-loom-packed-device PRIVATE
+      hip::host ${_loom_device_rocr} flatbuffers::flatbuffers
+      ${CMAKE_DL_LIBS})
+    add_dependencies(test-loom-packed-device HipSchemas)
+  endif()
   add_test(NAME Loom.DeviceNumerics
     COMMAND "${Python3_EXECUTABLE}"
             "${CMAKE_CURRENT_SOURCE_DIR}/loom_device_numerics.py"
