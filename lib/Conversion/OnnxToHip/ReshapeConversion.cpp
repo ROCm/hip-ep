@@ -335,6 +335,61 @@ shapeOperandProvesCollapseGroup(mlir::Value data, mlir::Value shapeOperand,
   return dimIdx && *dimIdx == dynDims.front();
 }
 
+/// Whether a Reshape whose input and result types are equal is provably the
+/// identity.
+///
+/// Equal types only prove it for a fully static shape. A dynamic dim carries no
+/// value, so `[1, 8, ?, ?]` reshaped to `[1, 8, ?, ?]` may still move extents
+/// between positions, for example `[1, 8, T, 2T]` to `[1, 8, 2T, T]`. Dropping
+/// that Reshape makes every consumer read the wrong extents.
+///
+/// A dynamic dim is proven only by a host-visible shape entry that is the
+/// source's own `tensor.dim` at the same axis. One `-1` entry is accepted
+/// because the element count then forces it to the remaining extent, which is
+/// the source dim whenever all other entries are proven.
+///
+/// Kept:    Reshape(x : [1,8,?,?], [1, 8, -1, dim(x, 2)]) -> [1,8,?,?]
+/// Dropped: Reshape(x : [?,?,64], [dim(x, 0), dim(x, 1), 64]) -> [?,?,64]
+static bool reshapeProvablyKeepsShape(mlir::Value data,
+                                      mlir::Value shapeOperand, bool allowzero,
+                                      mlir::RankedTensorType type) {
+  if (type.hasStaticShape())
+    return true;
+  if (!shapeOperand)
+    return false;
+  int64_t rank = type.getRank();
+  int64_t numInferred = 0;
+  for (int64_t i : llvm::seq<int64_t>(rank)) {
+    std::optional<mlir::OpFoldResult> entry =
+        findHostShapeEntry(shapeOperand, i);
+    if (!entry)
+      return false;
+    if (std::optional<int64_t> known = mlir::getConstantIntValue(*entry)) {
+      if (*known == -1) {
+        ++numInferred;
+        continue;
+      }
+      if (type.isDynamicDim(i))
+        return false;
+      if (*known == type.getDimSize(i) || (*known == 0 && !allowzero))
+        continue;
+      return false;
+    }
+    auto value = llvm::dyn_cast<mlir::Value>(*entry);
+    if (!value)
+      return false;
+    if (auto castOp = value.getDefiningOp<mlir::arith::IndexCastOp>())
+      value = castOp.getIn();
+    auto dimOp = value.getDefiningOp<mlir::tensor::DimOp>();
+    if (!dimOp || dimOp.getSource() != data)
+      return false;
+    std::optional<int64_t> dimIdx = mlir::getConstantIntValue(dimOp.getIndex());
+    if (!dimIdx || *dimIdx != i)
+      return false;
+  }
+  return numInferred <= 1;
+}
+
 /// Resolve output dim \p outDim's extent from a Reshape's `shape` operand.
 ///
 /// Only a host-visible shape vector is honoured, i.e. the
@@ -471,10 +526,19 @@ struct ReshapeToStdTensor : public mlir::RewritePattern {
     int64_t inputRank = inputType.getRank();
     int64_t outputRank = outputType.getRank();
 
-    // No-op: same type
+    // No-op: same type. Equal dynamic types do not prove equal extents, so a
+    // dynamic reshape stays unless its shape operand shows it keeps the shape.
     if (inputType == outputType) {
-      rewriter.replaceOp(op, data);
-      return mlir::success();
+      bool allowzero = false;
+      if (auto allowzeroAttr =
+              op->getAttrOfType<mlir::IntegerAttr>("allowzero"))
+        allowzero = allowzeroAttr.getValue().getSExtValue() != 0;
+      mlir::Value shapeOperand =
+          op->getNumOperands() >= 2 ? op->getOperand(1) : mlir::Value();
+      if (reshapeProvablyKeepsShape(data, shapeOperand, allowzero, inputType)) {
+        rewriter.replaceOp(op, data);
+        return mlir::success();
+      }
     }
 
     // Rank-0 → rank-N where every output dim is static and the total element
