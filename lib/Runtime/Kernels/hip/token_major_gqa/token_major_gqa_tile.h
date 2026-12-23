@@ -10,6 +10,8 @@
 #ifndef HIP_TOKEN_MAJOR_GQA_TILE_H
 #define HIP_TOKEN_MAJOR_GQA_TILE_H
 
+#include "../autotune/token_major_gqa/token_major_gqa_autotune.h"
+
 #include <hip/hip_fp16.h>
 #include <hip/hip_runtime.h>
 
@@ -41,6 +43,9 @@ struct TileAttentionArgs {
   int64_t maskBatchCount;
   float scale;
   const float *sinks; // [H], or null
+  // The most keys any query's mask row leaves visible (finite), or 0 when
+  // unknown: a bound well under the capacity reads only the visible rows.
+  int64_t maxVisible;
   void *scratch;
   size_t scratchBytes;
 };
@@ -50,6 +55,26 @@ struct TileAttentionArgs {
 // instantiation for the shape.
 constexpr int kTileUnsupported = -2;
 int launchTileAttention(const TileAttentionArgs &args);
+
+// The matrix-core (WMMA, RDNA3) kernel's instantiations
+
+// Whether the WMMA kernel takes the call in `config`, and runs it there:
+// kTileUnsupported when it does not. It needs no scratch.
+bool wmmaAttentionTakes(const TileAttentionArgs &args);
+int launchWmmaAttention(const TileAttentionArgs &args);
+
+// Which kernel runs a call (token_major_gqa_plan.hip): the autotune
+// resolver's choice (autotune/token_major_gqa), from the measured table for
+// the device or its heuristic - the WMMA kernel for steps of 16 tokens or
+// more it takes, llama.cpp's tile kernel otherwise.
+enum class AttentionKernel { Tile, Wmma };
+struct AttentionPlan {
+  AttentionKernel kernel = AttentionKernel::Tile;
+};
+AttentionPlan planAttention(const TileAttentionArgs &args);
+// The call's autotune request, and the plan of an autotune config.
+hipdnn_ep::TokenMajorGqaRequest autotuneRequest(const TileAttentionArgs &args);
+AttentionPlan planOf(const hipdnn_ep::TokenMajorGqaConfig &config);
 
 // The scratch launchTileAttention wants for the call (it runs with less, down
 // to two parallel blocks), or 0 when it does not take the call.

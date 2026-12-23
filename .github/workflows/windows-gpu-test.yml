@@ -45,6 +45,13 @@ on:
           the Strix accuracy leg when enabled. Set on PRs labelled ci-priority.
         type: boolean
         default: false
+      package_url:
+        description: >-
+          Artifactory URL of the gpu-test-package zip, set when the build ran
+          on the self-hosted Windows-Build runner. Empty downloads the
+          gpu-test-package artifact of the run.
+        type: string
+        default: ""
 
 permissions:
   contents: read
@@ -158,6 +165,7 @@ jobs:
         uses: ./hip-ep-ci/.github/actions/download-gpu-test-package
         with:
           path: gpu-test-package
+          url: ${{ inputs.package_url }}
 
       - name: Download Python wheel package
         if: ${{ !inputs.docs_only && success() }}
@@ -922,6 +930,7 @@ jobs:
         uses: ./hip-ep-ci/.github/actions/download-gpu-test-package
         with:
           path: gpu-test-package
+          url: ${{ inputs.package_url }}
 
       # The venv needs Python 3.14 (the package wheels are cp314).
       - name: Setup Python 3.14
@@ -1464,6 +1473,7 @@ jobs:
         uses: ./hip-ep-src/.github/actions/download-gpu-test-package
         with:
           path: gpu-test-package
+          url: ${{ inputs.package_url }}
 
       # -----------------------------------------------------------------------
       # GenAI accuracy: hipdnn-accuracy-test on each model in matrix.models

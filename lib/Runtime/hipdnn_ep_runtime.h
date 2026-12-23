@@ -2021,6 +2021,22 @@ int wrap_hyper_connection_post_mix_norm(
     int64_t feature_gate, int64_t gate_activation, int64_t element_size_bytes,
     float epsilon, void *a_quant, void *a_scale);
 
+// hip.hyper_connection_pre_mix and hip.hyper_connection_post_mix_norm (F32)
+// with a Q8_1 copy of `output` / `normed` in `quantized`, quantized per row
+// of `hidden` / `branches * hidden` values (hip_custom_kernels.h,
+// hip_hyper_connection_pre_mix_q8_1, hip_hyper_connection_post_mix_norm_q8_1).
+int wrap_hyper_connection_pre_mix_q8_1(
+    RuntimeState *state, const float *streams, const float *pre_mix,
+    float *output, void *quantized, int64_t stream_num_elements,
+    int64_t branches, int64_t hidden, int64_t feature_gate,
+    int64_t gate_sigmoid, float reduction_scale);
+int wrap_hyper_connection_post_mix_norm_q8_1(
+    RuntimeState *state, const float *streams, const float *block_output,
+    const float *gate, const float *stream_mix, const float *norm_scale,
+    float *residual, float *normed, void *quantized,
+    int64_t stream_num_elements, int64_t branches, int64_t hidden,
+    int64_t feature_gate, int64_t gate_activation, float epsilon);
+
 // SkipSimplifiedLayerNormalization operation wrapper (Full MS spec)
 // Computes: input_skip_bias_sum = input + skip [+ bias]
 //           output = RMSNorm(input_skip_bias_sum) * gamma
@@ -2454,13 +2470,14 @@ int wrap_quantize_q8_1(RuntimeState *state, const float *activation,
 
 // hip.row_program (hip_custom_kernels.h, hip_row_program): the rows', the
 // vectors' and the outputs' pointers as arrays, `instructions` instructions
-// of 4 int32 at `code`, on `rows_count` rows of K values.
-int wrap_row_program(RuntimeState *state, const float *const *rows,
+// of 4 int32 at `code`, on `rows_count` rows of K values; bit i of
+// `half_rows` set when rows[i] holds F16 values.
+int wrap_row_program(RuntimeState *state, const void *const *rows,
                      const float *const *vectors, void *const *outputs,
                      const int32_t *code, int64_t row_inputs,
                      int64_t vector_count, int64_t output_count,
                      int64_t instructions, int64_t registers,
-                     int64_t rows_count, int64_t K);
+                     int64_t rows_count, int64_t K, int64_t half_rows);
 
 // hip.quantize_q8_1_row_scaled: `rows` rows [K], each divided by its divisor
 // (hip_custom_kernels.h, hip_quantize_q8_1_row_scaled) into Q8_1, and the
@@ -2684,6 +2701,40 @@ int wrap_ssm_conv_ggml_cache(RuntimeState *state, const float *x,
 // A strided read made dense (hip_custom_kernels.h, hip_strided_gather):
 // output [n0, n1, n2, n3], element i of it source element
 // offset + sum(i_d * s_d).
+// hip.matmul by a dense weight (MatmulOp::isDenseWeightProduct: a constant
+// B, or an f16 or bf16 B by f32 A): A, B, output, M through transB as for
+// wrap_hipblasLtMatmul, and the operands' data types (HIPDNN_EP_DATATYPE_*).
+// A few rows by a matrix [N, K] read it as it is stored (a constant f32
+// one, `constant_b`, as an exact bf16 copy when it has one), a prompt's rows
+// by a matrix of a few outputs in one kernel, others take hipBLASLt (a
+// half-precision B widened to f32 first, or an f16 one's product in f16 for
+// many rows). Built with the ggml path (HIPDNN_EP_BUILD_GGML).
+int wrap_dense_weight_matmul(RuntimeState *state, int32_t op_state_slot,
+                             const void *A, const void *B, void *output,
+                             int64_t M, int64_t N, int64_t K,
+                             int64_t batch_count, int64_t b_batch_stride,
+                             int64_t transA, int64_t transB, int64_t a_type,
+                             int64_t b_type, int64_t constant_b);
+
+// Narrows `count` f32 values into a bf16 copy and sets the device int when
+// any value is not a bf16 value (hip_ggml_narrow_exact's signature).
+typedef int (*hipdnn_ep_narrow_exact_fn)(void *stream, const float *source,
+                                         void *narrowed, int64_t count,
+                                         int *inexact);
+
+// The constant f32 `weight` of `elements` values as a bf16 copy holding the
+// same values, made by `narrow` once into the state of the hip.matmul at
+// `slot` and kept for the session, within HIPDNN_EP_GGML_NARROW_WEIGHT_MB for
+// all copies together (default 512; 0 makes none); made again when the
+// weight is another allocation. Null when a value has no bf16 equal (then
+// remembered for the weight), when the op's code runs on several weights in
+// turn (it stops narrowing), or when the copy cannot be made.
+// Runtime-internal.
+const void *hipdnn_ep_matmul_narrowed_weight(RuntimeState *state, int32_t slot,
+                                             const float *weight,
+                                             int64_t elements,
+                                             hipdnn_ep_narrow_exact_fn narrow);
+
 int wrap_strided_gather(RuntimeState *state, const void *source, void *output,
                         int64_t element_bytes, int64_t n0, int64_t n1,
                         int64_t n2, int64_t n3, int64_t offset, int64_t s0,
@@ -2719,7 +2770,8 @@ int wrap_ssm_scan(RuntimeState *state, const float *states, const float *dt,
 // and value cache [B, C, G, value_width] f16, the values its first Dv
 // (value_dimension) columns; mask [1|B, 1, S, C] f16. written_rows (nullable)
 // holds written_row_count i64 cache rows; sinks (nullable) one f32 logit per
-// query head.
+// query head. max_visible, when not 0, bounds the finite entries of every
+// mask row (hip.token_major_gqa's max_visible).
 int wrap_token_major_gqa(RuntimeState *state, const float *query,
                          const void *key_cache, const void *value_cache,
                          const void *mask, float *output, int64_t batch_count,
@@ -2729,7 +2781,8 @@ int wrap_token_major_gqa(RuntimeState *state, const float *query,
                          int64_t value_width, int64_t mask_batch_count,
                          int64_t mask_query_tokens, int64_t output_query_tokens,
                          float scale, const void *written_rows,
-                         int64_t written_row_count, const void *sinks);
+                         int64_t written_row_count, const void *sinks,
+                         int64_t max_visible);
 
 // fp16 only. past_* may alias present_*. head_size is query width / num_heads
 // (/ (num_heads + 2 * kv_num_heads) for a packed query, when key and value
