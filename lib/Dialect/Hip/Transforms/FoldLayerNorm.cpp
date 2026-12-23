@@ -835,7 +835,9 @@ struct LayerNormMulFusion : public mlir::OpRewritePattern<mlir::hip::MulOp> {
 ///   x / sqrt(sum(x^2) + eps) = x / sqrt(mean(x^2) + eps / D) / sqrt(D)
 /// so both become hip.rms_norm, the sum with a constant scale of 1/sqrt(D).
 /// The kernel accumulates in f32, which also removes the intermediate
-/// roundings of a decomposed f16 chain. Unlike fuseLayerNorm there is no
+/// roundings of a decomposed f16 chain. An f32 mean chain already computes in
+/// f32, so its norm gets round_steps and keeps the chain's bits; a width that
+/// round_steps does not cover stays unfused. Unlike fuseLayerNorm there is no
 /// rank>4 pack handling and no affine tail.
 struct RmsNormFusion : public mlir::OpRewritePattern<mlir::hip::MulOp> {
   using OpRewritePattern::OpRewritePattern;
@@ -903,6 +905,9 @@ struct RmsNormFusion : public mlir::OpRewritePattern<mlir::hip::MulOp> {
             pow.getInput() == x && pow.getExponent().convertToDouble() == 2.0;
       if (!isSquare || !sameContext(sqOp, ctx))
         continue;
+      bool roundSteps = !isSum && xType.getElementType().isF32();
+      if (roundSteps && (dim <= 32 || dim >= 8192))
+        continue;
       keep(chain, seen, epsAdd);
       keep(chain, seen, reduceOp);
       keep(chain, seen, sqOp);
@@ -935,7 +940,8 @@ struct RmsNormFusion : public mlir::OpRewritePattern<mlir::hip::MulOp> {
           rewriter, mul.getLoc(), ctx, x, scaleValue, outInit,
           rewriter.getI64IntegerAttr(-1),
           rewriter.getF32FloatAttr(static_cast<float>(rmsEps)),
-          rewriter.getI64IntegerAttr(1));
+          rewriter.getI64IntegerAttr(1),
+          roundSteps ? rewriter.getUnitAttr() : mlir::UnitAttr());
 
       for (Operation *op : chain)
         if (op->getNumResults() == 1)
@@ -995,7 +1001,7 @@ struct RmsNormCastFold : public mlir::OpRewritePattern<mlir::hip::RmsNormOp> {
       auto folded = mlir::hip::RmsNormOp::create(
           rewriter, rms.getLoc(), ctx, rms.getInput(), rms.getScale(),
           cast.getOutput(), rms.getAxisAttr(), rms.getEpsilonAttr(),
-          rms.getStashTypeAttr());
+          rms.getStashTypeAttr(), rms.getRoundStepsAttr());
       rewriter.replaceOp(cast, folded->getResult(0));
       rewriter.eraseOp(rms);
       if (oldInit && mlir::isOpTriviallyDead(oldInit))
@@ -1031,6 +1037,9 @@ struct GatedRmsNormFusion : public mlir::OpRewritePattern<mlir::hip::MulOp> {
     }
     if (!rms || !act || !sameContext(rms, ctx) || !sameContext(act, ctx))
       return rewriter.notifyMatchFailure(mul, "not rms_norm * swish");
+    if (rms.getRoundSteps())
+      return rewriter.notifyMatchFailure(mul, "the gated kernel has no "
+                                              "round_steps form");
     Value normed = rms->getResult(0);
     Value gated = act->getResult(0);
     if (normed.getType() != type || gated.getType() != type ||
@@ -1253,6 +1262,9 @@ struct ResidualRmsNormFusion
     int64_t axis = rms.getAxis();
     if (axis != -1 && axis != resultType.getRank() - 1)
       return rewriter.notifyMatchFailure(rms, "not the last axis");
+    if (rms.getRoundSteps())
+      return rewriter.notifyMatchFailure(rms, "hip.skip_rms_norm has no "
+                                              "round_steps form");
     Value sumValue = rms.getInput();
     auto add = sumValue.getDefiningOp<mlir::hip::AddOp>();
     if (!add || !sameContext(add, rms.getCtx()))

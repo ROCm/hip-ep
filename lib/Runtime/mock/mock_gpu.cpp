@@ -2724,6 +2724,27 @@ int wrap_rms_norm(RuntimeState *state, void *input, void *scale, void *output,
   return 0;
 }
 
+int wrap_rms_norm_steps(RuntimeState *state, void *input, void *scale,
+                        void *output, int64_t input_num_elements,
+                        int64_t scale_num_elements, int64_t norm_num_elements,
+                        int64_t input_dtype, int64_t scale_dtype,
+                        int64_t output_dtype, int64_t axis, float epsilon,
+                        int64_t stash_type) {
+  if (!state) {
+    fprintf(stderr, "Invalid state in wrap_rms_norm_steps\n");
+    return -1;
+  }
+  MOCK_PRINT("[MOCK] wrap_rms_norm_steps(input_num_elements=%lld, "
+             "scale_num_elements=%lld, norm_num_elements=%lld, "
+             "dtype in/scale/out=%lld/%lld/%lld, axis=%lld, epsilon=%f, "
+             "stash_type=%lld)\n",
+             (long long)input_num_elements, (long long)scale_num_elements,
+             (long long)norm_num_elements, (long long)input_dtype,
+             (long long)scale_dtype, (long long)output_dtype, (long long)axis,
+             (double)epsilon, (long long)stash_type);
+  return 0;
+}
+
 int wrap_gated_rms_norm(RuntimeState *state, void *input, void *scale,
                         void *gate, void *output, int64_t input_num_elements,
                         int64_t norm_size, int64_t input_dtype,

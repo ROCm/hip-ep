@@ -465,7 +465,9 @@ def FoldLayerNormPass
     Without the mean subtraction, x * rsqrt(ReduceMean(x * x) + eps) becomes
     hip.rms_norm with a scale of ones, and the L2 form
     x * rsqrt(ReduceSum(x * x) + eps) becomes hip.rms_norm with a scale of
-    1/sqrt(D) and epsilon eps/D, D being the last dimension. A same-shape
+    1/sqrt(D) and epsilon eps/D, D being the last dimension. An f32 mean
+    chain gets round_steps, which keeps the bits of the separate ops; it
+    folds for 32 < D < 8192, and no residual or gate folds into it. A same-shape
     hip.add feeding a hip.rms_norm folds into hip.skip_rms_norm {round_sum},
     which normalizes the sum rounded to its element type as the separate add
     did; rms_norm(x) * swish(z) with a plain f32 SiLU becomes

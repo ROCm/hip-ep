@@ -31,6 +31,7 @@
  */
 
 #include "hip_custom_kernels.h"
+#include "reduce_rows.h"
 #include "debug_log.h"
 
 #include <hip/hip_fp16.h>
@@ -164,6 +165,56 @@ __global__ void hip_rms_norm_kernel(const TI *__restrict__ input,
                                     float epsilon) {
   hip_rms_norm_device<TI, TS, TO, VEC2>(input, scale, output, outer, norm_size,
                                         scale_rows, epsilon);
+}
+
+// The norm of a chain of fp32 ops: x * x, hip.reduce_mean, + epsilon, hip.sqrt,
+// hip.reciprocal, x * inv. Every step rounds to fp32 as the separate op did and
+// the squares add in reduce_float_rows_kernel's order, so the result has the
+// chain's bits. VEC is the vector width that kernel picks for the row.
+template <typename TI, typename TS, typename TO, int VEC>
+__global__ void hip_rms_norm_steps_kernel(const TI *__restrict__ input,
+                                          const TS *__restrict__ scale,
+                                          TO *__restrict__ output,
+                                          int64_t outer, int64_t norm_size,
+                                          int64_t scale_rows, float epsilon) {
+#pragma clang fp contract(off)
+  const int64_t row = blockIdx.x;
+  if (row >= outer)
+    return;
+  const TI *x_row = input + row * norm_size;
+  const TS *g_row = scale + (row % scale_rows) * norm_size;
+  TO *y_row = output + row * norm_size;
+  __shared__ float lds[32];
+  __shared__ float s_inv_rms;
+
+  const int64_t first = static_cast<int64_t>(threadIdx.x) * VEC;
+  const int64_t step = static_cast<int64_t>(blockDim.x) * VEC;
+  float sumsq = 0.0f;
+  for (int64_t i = first; i < norm_size; i += step) {
+#pragma unroll
+    for (int v = 0; v < VEC; ++v) {
+      const float x = rms_load(x_row + i + v);
+      const float sq = x * x;
+      sumsq += sq;
+    }
+  }
+  sumsq = reduce_block_sum(sumsq, lds);
+  if (threadIdx.x == 0) {
+    const float mean = sumsq / static_cast<float>(norm_size);
+    const float shifted = mean + epsilon;
+    const float rms = sqrtf(shifted);
+    s_inv_rms = 1.0f / rms;
+  }
+  __syncthreads();
+  const float inv_rms = s_inv_rms;
+
+  for (int64_t i = first; i < norm_size; i += step) {
+#pragma unroll
+    for (int v = 0; v < VEC; ++v) {
+      const float y = rms_load(x_row + i + v) * inv_rms;
+      rms_store(y_row + i + v, y * rms_load(g_row + i + v));
+    }
+  }
 }
 
 // One logical wave per narrow row, eight rows per block. The shuffle tree
@@ -682,6 +733,76 @@ static int hip_rms_norm_mixed(void *stream, const void *input,
   hipError_t err = hipGetLastError();
   if (err != hipSuccess)
     fprintf(stderr, "[custom_kernels] hip_rms_norm_mixed launch failed: %s\n",
+            hipGetErrorString(err));
+  return static_cast<int>(err);
+}
+
+extern "C" int hip_rms_norm_steps(void *stream, const void *input,
+                                  const void *scale, void *output,
+                                  int64_t outer, int64_t norm_size,
+                                  int64_t scale_rows, float epsilon,
+                                  int input_dtype, int scale_dtype,
+                                  int output_dtype) {
+  if (outer <= 0 || norm_size <= 0)
+    return 0;
+  // Outside this range hip.reduce_mean sums in another order: serially for a
+  // shorter row, split across blocks for a longer one.
+  if (norm_size <= HIP_RMS_NORM_STEPS_MIN_EXCLUSIVE ||
+      norm_size >= HIP_RMS_NORM_STEPS_MAX_EXCLUSIVE || scale_rows <= 0) {
+    fprintf(stderr,
+            "[custom_kernels] hip_rms_norm_steps: unsupported norm_size=%lld "
+            "scale_rows=%lld\n",
+            (long long)norm_size, (long long)scale_rows);
+    return -1;
+  }
+  const int vec = norm_size % 4 == 0 ? 4 : norm_size % 2 == 0 ? 2 : 1;
+  const dim3 grid(static_cast<unsigned int>(outer));
+  const dim3 block(reduce_row_block_size(norm_size, vec));
+  hipStream_t hip_stream = static_cast<hipStream_t>(stream);
+  CUSTOM_KERNELS_DEBUG_LOG(
+      "[custom_kernels] hip_rms_norm_steps: dtype in/scale/out=%d/%d/%d, "
+      "outer=%lld, norm_size=%lld, vec=%d, block=%u\n",
+      input_dtype, scale_dtype, output_dtype, (long long)outer,
+      (long long)norm_size, vec, block.x);
+  (void)hipGetLastError();
+  bool supported = false;
+  rms_with_elem(input_dtype, [&](auto ti) {
+    rms_with_elem(scale_dtype, [&](auto ts) {
+      supported = rms_with_elem(output_dtype, [&](auto to) {
+        using TI = typename decltype(ti)::type;
+        using TS = typename decltype(ts)::type;
+        using TO = typename decltype(to)::type;
+        auto *x = static_cast<const TI *>(input);
+        auto *g = static_cast<const TS *>(scale);
+        auto *y = static_cast<TO *>(output);
+        if (vec == 4)
+          hipLaunchKernelGGL(
+              HIP_KERNEL_NAME(hip_rms_norm_steps_kernel<TI, TS, TO, 4>), grid,
+              block, 0, hip_stream, x, g, y, outer, norm_size, scale_rows,
+              epsilon);
+        else if (vec == 2)
+          hipLaunchKernelGGL(
+              HIP_KERNEL_NAME(hip_rms_norm_steps_kernel<TI, TS, TO, 2>), grid,
+              block, 0, hip_stream, x, g, y, outer, norm_size, scale_rows,
+              epsilon);
+        else
+          hipLaunchKernelGGL(
+              HIP_KERNEL_NAME(hip_rms_norm_steps_kernel<TI, TS, TO, 1>), grid,
+              block, 0, hip_stream, x, g, y, outer, norm_size, scale_rows,
+              epsilon);
+      });
+    });
+  });
+  if (!supported) {
+    fprintf(stderr,
+            "[custom_kernels] hip_rms_norm_steps: unsupported dtypes "
+            "in/scale/out=%d/%d/%d\n",
+            input_dtype, scale_dtype, output_dtype);
+    return -1;
+  }
+  hipError_t err = hipGetLastError();
+  if (err != hipSuccess)
+    fprintf(stderr, "[custom_kernels] hip_rms_norm_steps launch failed: %s\n",
             hipGetErrorString(err));
   return static_cast<int>(err);
 }
