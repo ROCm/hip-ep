@@ -164,7 +164,7 @@ transpose, reshape or slice (which the rocMLIR conv reads as a view), or when
 every reader of its result is a `tensor.extract_slice` (a sibling group merged
 by `hip-merge-sibling-matmuls`, whose slices rocMLIR reads in place).
 
-The gate (`isProfitable` in `lib/Dialect/Hip/Transforms/WinogradConv.cpp`)
+The gate (`isProfitable` in `lib/RocMlir/Transforms/WinogradConv.cpp`)
 decides whether Winograd beats the tuned rocMLIR conv: a channel/spatial-size
 heuristic for NCHW fp16, minus the band of both channel counts at least 511
 with a spatial side of at most 32. There is no accuracy gate: on real inputs

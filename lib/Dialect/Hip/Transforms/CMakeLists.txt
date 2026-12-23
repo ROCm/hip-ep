@@ -47,7 +47,6 @@ add_library(HipDialectTransforms STATIC
   BufferUtils.cpp
   CollectPoolMetadata.cpp
   DecomposeConvTranspose.cpp
-  DecomposeMatMulNBits.cpp
   ExternalizeConstants.cpp
   FixLoopAccumulatorOffset.cpp
   FoldBatchNorm.cpp
@@ -61,26 +60,17 @@ add_library(HipDialectTransforms STATIC
   FoldConstantExtracts.cpp
   FoldExtractSlices.cpp
   ForwardConcatSlots.cpp
-  FuseRocMlirAnchor.cpp
-  FuseRocMlirAttention.cpp
-  RocMlirAttentionProfit.cpp
-  FuseROCMlirReport.cpp
-  FuseRocMlirElementwise.cpp
   FusionAnchor.cpp
-  GemmGemm.cpp
   GenerateInterface.cpp
   GenerateOpStateInit.cpp
   HipFusionTransform.cpp
   HoistAllocSizeArith.cpp
   InferLoopBodyShapesPass.cpp
   InferShapesPass.cpp
-  KernelOutline.cpp
   LoopBodyToOutParams.cpp
   LowerAllocs.cpp
   HoistPointwiseOverUpsample.cpp
   MergeSiblingMatmuls.cpp
-  HoistPointwiseOverViews.cpp
-  WinogradConv.cpp
   WinogradGuardInputs.cpp
   MaterializeHostScalars.cpp
   OptimizeMemRefs.cpp
@@ -88,20 +78,13 @@ add_library(HipDialectTransforms STATIC
   PoolAllocs.cpp
   PoolLifetimeAnalysis.cpp
   PromoteStridedHipOperands.cpp
-  QLinearPlan.cpp
-  QuantizedEpilogue.cpp
-  RebiasUnsignedQuantize.cpp
   RecognizeNearestUpsample.cpp
   RelaxMultiDynExpandShape.cpp
-  RocMlirMaxPoolAsViews.cpp
-  RocMlirPreFusion.cpp
-  RocMlirPrepareQuant.cpp
   ResolveExternConstants.cpp
   ResolveMemRefDims.cpp
   ResolvePoolDomainConflicts.cpp
   ResolveTensorDims.cpp
   RecognizePermutation.cpp
-  SinkQuantize.cpp
   SplitDuplicateDpsInits.cpp
   UseOutputAllocator.cpp
 )

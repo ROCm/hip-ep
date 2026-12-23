@@ -17,7 +17,8 @@ through the `HIPDNN_EP_PIPELINE` override or when deciding which
 > release and re-check this table when you upgrade. The single source of truth
 > for *which* names are registered is
 > `include/hip/InitAllPasses.h::registerAllPasses()`; the order is
-> `lib/Dialect/Hip/Transforms/Pipelines.cpp`.
+> `lib/Dialect/Hip/Transforms/Pipelines.cpp`, and for the rocMLIR passes
+> `lib/RocMlir/Transforms/Pipelines.cpp`.
 
 ---
 

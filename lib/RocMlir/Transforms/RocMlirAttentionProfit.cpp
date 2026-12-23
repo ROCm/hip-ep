@@ -3,7 +3,7 @@
  * Licensed under the MIT License.
  */
 
-#include "hip/Dialect/Hip/Transforms/RocMlirAttentionProfit.h"
+#include "hip/RocMlir/Transforms/RocMlirAttentionProfit.h"
 
 #include "llvm/Support/MathExtras.h"
 

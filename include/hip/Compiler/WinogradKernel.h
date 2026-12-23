@@ -38,7 +38,7 @@ struct WinogradConfig {
 
 /// The shape rule: the compiled instance that runs an [N, C, H, W] ->
 /// [N, K, H, W] conv that the gate (isProfitable in
-/// lib/Dialect/Hip/Transforms/WinogradConv.cpp) admitted. 4,1,0 (four waves,
+/// lib/RocMlir/Transforms/WinogradConv.cpp) admitted. 4,1,0 (four waves,
 /// fold-at-end, T store) by default; 8,1,0 when N * C * K >= 1.5M. Always
 /// one of the compiled instances. Kept as one function so it can be refit
 /// from new timings.

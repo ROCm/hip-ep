@@ -12,8 +12,8 @@
 
 #include "hip/Dialect/Hip/IR/HipDialect.h"
 #include "hip/Dialect/Hip/Transforms/FunctionRoles.h"
-#include "hip/Dialect/Hip/Transforms/Passes.h"
-#include "hip/Dialect/Hip/Transforms/RocMlirAttentionRegion.h"
+#include "hip/RocMlir/Transforms/Passes.h"
+#include "hip/RocMlir/Transforms/RocMlirAttentionRegion.h"
 
 #include <llvm/ADT/STLExtras.h>
 #include <llvm/ADT/SmallVectorExtras.h>
@@ -34,7 +34,7 @@
 
 namespace mlir::hip {
 #define GEN_PASS_DEF_FUSEROCMLIRANCHORPASS
-#include "hip/Dialect/Hip/Transforms/Passes.h.inc"
+#include "hip/RocMlir/Transforms/Passes.h.inc"
 
 #define DEBUG_TYPE "fuse-rocmlir-anchor"
 

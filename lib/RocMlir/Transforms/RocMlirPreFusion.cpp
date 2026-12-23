@@ -15,7 +15,7 @@
 #include "RocMlirFusionPredicates.h"
 
 #include "hip/Dialect/Hip/IR/HipDialect.h"
-#include "hip/Dialect/Hip/Transforms/Passes.h"
+#include "hip/RocMlir/Transforms/Passes.h"
 
 #include <mlir/Dialect/Func/IR/FuncOps.h>
 #include <mlir/Dialect/Tensor/IR/Tensor.h>
@@ -27,7 +27,7 @@
 
 namespace mlir::hip {
 #define GEN_PASS_DEF_ROCMLIRPREFUSIONPASS
-#include "hip/Dialect/Hip/Transforms/Passes.h.inc"
+#include "hip/RocMlir/Transforms/Passes.h.inc"
 
 namespace {
 

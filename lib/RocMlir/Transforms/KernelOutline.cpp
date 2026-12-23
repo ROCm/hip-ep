@@ -8,7 +8,7 @@
 #include "RocMlirFusionPredicates.h"
 
 #include "hip/Conversion/HipToTosa/HipToTosaLegality.h"
-#include "hip/Dialect/Hip/Transforms/RocMlirAttentionRegion.h"
+#include "hip/RocMlir/Transforms/RocMlirAttentionRegion.h"
 
 #include <llvm/ADT/STLExtras.h>
 #include <mlir/Dialect/Arith/IR/Arith.h>

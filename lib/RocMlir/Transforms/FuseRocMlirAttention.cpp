@@ -34,9 +34,9 @@
 #include "hip/Conversion/HipToTosa/HipToTosaLegality.h"
 #include "hip/Dialect/Hip/IR/HipConstantData.h"
 #include "hip/Dialect/Hip/IR/HipDialect.h"
-#include "hip/Dialect/Hip/Transforms/Passes.h"
-#include "hip/Dialect/Hip/Transforms/RocMlirAttentionProfit.h"
-#include "hip/Dialect/Hip/Transforms/RocMlirAttentionRegion.h"
+#include "hip/RocMlir/Transforms/Passes.h"
+#include "hip/RocMlir/Transforms/RocMlirAttentionProfit.h"
+#include "hip/RocMlir/Transforms/RocMlirAttentionRegion.h"
 
 #include <llvm/ADT/SetVector.h>
 #include <llvm/Support/FileSystem.h>
@@ -53,7 +53,7 @@ namespace mlir::hip {
 
 #define GEN_PASS_DEF_FUSEROCMLIRATTENTIONPASS
 #define GEN_PASS_DEF_INLINEROCMLIRATTENTIONPASS
-#include "hip/Dialect/Hip/Transforms/Passes.h.inc"
+#include "hip/RocMlir/Transforms/Passes.h.inc"
 
 void inlineRocMlirAttention(RocMlirAttentionOp op, RewriterBase &rewriter) {
   Block &body = op.getBody().front();

@@ -24,7 +24,7 @@
 #include "hip/Dialect/Hip/IR/HipConstantData.h"
 #include "hip/Dialect/Hip/IR/HipDialect.h"
 #include "hip/Dialect/Hip/Transforms/FusionPredicates.h"
-#include "hip/Dialect/Hip/Transforms/Passes.h"
+#include "hip/RocMlir/Transforms/Passes.h"
 #include "hip/artifact_abi.h"
 
 #include <mlir/Dialect/Func/IR/FuncOps.h>
@@ -36,7 +36,7 @@
 
 namespace mlir::hip {
 #define GEN_PASS_DEF_WINOGRADCONVPASS
-#include "hip/Dialect/Hip/Transforms/Passes.h.inc"
+#include "hip/RocMlir/Transforms/Passes.h.inc"
 
 namespace {
 

@@ -10,11 +10,13 @@ add_dependencies(hip-mlir-opt
   HipTypesIncGen
   HipOpsIncGen
   HipPassesIncGen
+  HipRocMlirPassesIncGen
 )
 target_link_libraries(hip-mlir-opt PRIVATE
   HipSupport
   LibHipCompiler
   HipDialectIR
+  HipRocMlirTransforms
   HipDialectTransforms
   HipToLLVM
   OnnxToHip
