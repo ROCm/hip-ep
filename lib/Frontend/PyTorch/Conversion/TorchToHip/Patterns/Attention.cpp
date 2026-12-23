@@ -112,7 +112,7 @@ class ScaledDotProductAttentionLowering
       // PyTorch aligns the causal mask to the top-left corner, so query row i
       // sees keys 0..i even when the query and key lengths differ.
       maskType = RankedTensorType::get({scoreShape[2], scoreShape[3]},
-                                       rewriter.getI1Type());
+                                       rewriter.getF32Type());
     } else if (!adaptor.getAttnMask().empty()) {
       mask = adaptor.getAttnMask().front();
       maskType = dyn_cast<RankedTensorType>(mask.getType());
@@ -173,75 +173,56 @@ class ScaledDotProductAttentionLowering
           ->getResult(0);
     };
 
-    // The causal mask is generated on the device from row and column indices
-    // rather than expanded into a host constant, whose size is quadratic in
-    // the sequence length. `mask` is true where the key is masked out.
-    bool maskTrueMasksOut = false;
+    Value negativeInfinity = scalar(-std::numeric_limits<float>::infinity());
+    // The causal mask is generated on the device rather than expanded into a
+    // host constant, whose size is quadratic in the sequence length. The trilu
+    // broadcasts a single -inf over the keys after each query and zeroes the
+    // rest, giving the additive mask without comparing broadcast index
+    // ranges, which the runtime would first expand to the full mask shape.
     if (causal) {
-      auto index = [&](int64_t count, bool column) -> Value {
-        auto indexType = RankedTensorType::get({}, rewriter.getI64Type());
-        auto constant = [&](int64_t data) -> Value {
-          return hip::ConstantOp::create(
-                     rewriter, loc, indexType,
-                     DenseElementsAttr::get(indexType,
-                                            rewriter.getI64IntegerAttr(data)))
-              ->getResult(0);
-        };
-        Value range = hip::RangeOp::create(
-                          rewriter, loc, context, constant(0), constant(count),
-                          constant(1), empty({count}, rewriter.getI64Type()))
-                          ->getResult(0);
-        SmallVector<int64_t> shape = column ? SmallVector<int64_t>{1, count}
-                                            : SmallVector<int64_t>{count, 1};
-        return tensor::ExpandShapeOp::create(
-            rewriter, loc, RankedTensorType::get(shape, rewriter.getI64Type()),
-            range, ArrayRef<ReassociationIndices>{{0, 1}});
-      };
-      Value rows = index(scoreShape[2], /*column=*/false);
-      Value columns = index(scoreShape[3], /*column=*/true);
-      mask = hip::LessOp::create(rewriter, loc, context, rows, columns,
-                                 empty(maskType.getShape(), i1))
+      auto si64 = rewriter.getIntegerType(64, /*isSigned=*/true);
+      mask = hip::TriluOp::create(rewriter, loc, maskType, context,
+                                  negativeInfinity,
+                                  empty(maskType.getShape(), f32),
+                                  rewriter.getIntegerAttr(si64, 1),
+                                  rewriter.getIntegerAttr(si64, 1))
                  ->getResult(0);
-      maskTrueMasksOut = true;
     }
     // Compute logits, softmax and the value product in FP32 for both input
     // types.
     // Separate statements fix the cast emission order.
     Value queryFloat = asFloat(query);
     Value keyFloat = asFloat(key);
-    // Split the scale magnitude across Q and K to reduce intermediate overflow.
     double scaleValue = explicitScale.value_or(
         1.0 / std::sqrt(static_cast<double>(queryShape[3])));
-    double scaleMagnitude = std::sqrt(std::abs(scaleValue));
-    Value queryScale = scalar(std::copysign(scaleMagnitude, scaleValue));
-    Value keyScale = scalar(scaleMagnitude);
-    queryFloat = hip::MulOp::create(rewriter, loc, context, queryFloat,
-                                    queryScale, empty(queryShape, f32))
+    if (scaleValue != 1.0) {
+      // Split the scale magnitude across Q and K to reduce intermediate
+      // overflow.
+      double scaleMagnitude = std::sqrt(std::abs(scaleValue));
+      Value queryScale = scalar(std::copysign(scaleMagnitude, scaleValue));
+      Value keyScale = scalar(scaleMagnitude);
+      queryFloat = hip::MulOp::create(rewriter, loc, context, queryFloat,
+                                      queryScale, empty(queryShape, f32))
+                       ->getResult(0);
+      keyFloat = hip::MulOp::create(rewriter, loc, context, keyFloat, keyScale,
+                                    empty(keyShape, f32))
                      ->getResult(0);
-    keyFloat = hip::MulOp::create(rewriter, loc, context, keyFloat, keyScale,
-                                  empty(keyShape, f32))
-                   ->getResult(0);
+    }
     Value scores = matmul(queryFloat, keyFloat, scoreShape, true);
     Value zero = scalar(0.0f);
-    Value negativeInfinity = scalar(-std::numeric_limits<float>::infinity());
     if (mask) {
       Value bias =
-          !maskType.getElementType().isSignlessInteger(1) ? asFloat(mask)
-          : maskTrueMasksOut
-              ? select(mask, negativeInfinity, zero, maskType.getShape())
-              : select(mask, zero, negativeInfinity, maskType.getShape());
+          maskType.getElementType().isSignlessInteger(1)
+              ? select(mask, zero, negativeInfinity, maskType.getShape())
+              : asFloat(mask);
       scores = hip::AddOp::create(rewriter, loc, context, scores, bias,
                                   empty(scoreShape, f32))
                    ->getResult(0);
     }
 
-    // PyTorch's safe softmax replaces an entire row of -inf with zeros. Test
-    // each score before reducing so an unrelated NaN stays observable.
-    Value isNegativeInf =
-        hip::EqualOp::create(rewriter, loc, context, scores, negativeInfinity,
-                             empty(scoreShape, i1))
-            ->getResult(0);
-    Value isUnmasked = select(isNegativeInf, zero, scalar(1.0f), scoreShape);
+    // PyTorch's safe softmax replaces an entire row of -inf with zeros. Such
+    // a row is the one whose maximum is -inf: the maximum propagates NaN, so a
+    // row holding an unrelated NaN is not treated as masked.
     SmallVector<int64_t> rowShape{queryShape[0], queryShape[1], queryShape[2],
                                   1};
     constexpr int64_t keyAxis = 3;
@@ -249,15 +230,16 @@ class ScaledDotProductAttentionLowering
     auto axesAttr =
         DenseIntElementsAttr::get(axesType, ArrayRef<int64_t>{keyAxis});
     Value axes = arith::ConstantOp::create(rewriter, loc, axesType, axesAttr);
-    Value hasUnmasked =
+    Value rowMax =
         hip::ReduceMaxOp::create(
-            rewriter, loc, context, isUnmasked, axes, empty(rowShape, f32),
+            rewriter, loc, context, scores, axes, empty(rowShape, f32),
             rewriter.getI64IntegerAttr(1), rewriter.getI64IntegerAttr(0),
             rewriter.getDenseI64ArrayAttr({keyAxis}))
             ->getResult(0);
-    Value allMasked = hip::EqualOp::create(rewriter, loc, context, hasUnmasked,
-                                           zero, empty(rowShape, i1))
-                          ->getResult(0);
+    Value allMasked =
+        hip::EqualOp::create(rewriter, loc, context, rowMax, negativeInfinity,
+                             empty(rowShape, i1))
+            ->getResult(0);
     Value probabilities =
         hip::MiopenSoftmaxOp::create(rewriter, loc, context, scores,
                                      empty(scoreShape, f32))
