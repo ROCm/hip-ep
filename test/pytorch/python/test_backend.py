@@ -89,6 +89,8 @@ def test_missing_library_raises_instead_of_falling_back(monkeypatch, tmp_path):
 
 
 def test_import_rejects_as_strided_over_an_input():
+    pytest.importorskip("torch_mlir")
+
     class OverInput(torch.nn.Module):
         def forward(self, x):
             return torch.as_strided(x, (2, 2), (1, 2)) * 2

@@ -750,6 +750,9 @@ void concreteDescriptors(const hipep_pytorch_executable &executable,
   for (auto &desc : inputs) {
     std::copy(inputSizes, inputSizes + desc.sizes.size(), desc.sizes.begin());
     inputSizes += desc.sizes.size();
+    if (!fitsInBytes(desc))
+      throw std::invalid_argument(
+          "a PyTorch input is too large for these input sizes");
     setContiguousStrides(desc);
   }
   outputs = executable.outputs;
