@@ -37,12 +37,15 @@ struct hipDeviceProp_t {
 // op_profile.cpp). The mock hipEventCreateWithFlags ignores flags, so the
 // value is irrelevant -- it only needs to be a declared identifier.
 #define hipEventDisableSystemFence 0
+#define hipStreamNonBlocking 0x01
 
 // Forward declarations for mock GPU functions (defined in mock_gpu.cpp)
 extern "C" hipError_t hipGetDeviceCount(int *count);
 extern "C" hipError_t hipSetDevice(int device);
 extern "C" hipError_t hipGetDeviceProperties(hipDeviceProp_t *prop, int device);
 extern "C" hipError_t hipStreamCreate(hipStream_t *stream);
+extern "C" hipError_t hipStreamCreateWithFlags(hipStream_t *stream,
+                                               unsigned int flags);
 extern "C" hipError_t hipStreamDestroy(hipStream_t stream);
 extern "C" hipError_t hipStreamSynchronize(hipStream_t stream);
 extern "C" hipError_t hipDeviceSynchronize();

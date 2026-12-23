@@ -377,7 +377,8 @@ void gather_rows(const std::vector<const uint8_t *> &rows, size_t row_bytes,
 } // namespace
 
 // Forward decl of static helpers defined later in this file.
-static int initialize_state_handles(RuntimeState **out_state);
+static int initialize_state_handles(RuntimeState **out_state,
+                                    bool kv_mirror_stream);
 static int prepare_constants_array(RuntimeState *state,
                                    const mlir::hip::HipModelMetaInfo *meta);
 static size_t
@@ -392,6 +393,23 @@ static int per_entry_load_constants(RuntimeState *state,
                                     morphizen::FileSystem *fs,
                                     const char *constants_filename);
 
+// The provider option kv_mirror=1 asks for the KV mirror's copy stream
+// (real/kv_mirror.cpp), which has to be created right after the compute stream.
+static bool kv_mirror_requested(const void *config) {
+  const auto *c = static_cast<const hipdnn_ep_init_config *>(config);
+  if (!c || !c->provider_option_count || !c->provider_option_at)
+    return false;
+  for (size_t i = 0, n = c->provider_option_count(c->self); i < n; ++i) {
+    const char *key = nullptr;
+    const char *value = nullptr;
+    c->provider_option_at(c->self, i, &key, &value);
+    if (key && value && !std::strcmp(key, "kv_mirror") &&
+        !std::strcmp(value, "1"))
+      return true;
+  }
+  return false;
+}
+
 int hipdnn_ep_state_init_with_fs(RuntimeState **out_state, void *fs,
                                  const void *metadata_blob, size_t blob_size,
                                  const void *config) {
@@ -402,7 +420,8 @@ int hipdnn_ep_state_init_with_fs(RuntimeState **out_state, void *fs,
     return 1;
   }
 
-  if (int rc = initialize_state_handles(out_state); rc != 0) {
+  if (int rc = initialize_state_handles(out_state, kv_mirror_requested(config));
+      rc != 0) {
     return rc;
   }
 
@@ -550,7 +569,8 @@ static bool allocate_host_mapped_error_flag(RuntimeState *state) {
   return true;
 }
 
-static int initialize_state_handles(RuntimeState **out_state) {
+static int initialize_state_handles(RuntimeState **out_state,
+                                    bool kv_mirror_stream) {
   auto t_prev = timing_now();
 
   RuntimeState *state = (RuntimeState *)malloc(sizeof(RuntimeState));
@@ -591,6 +611,10 @@ static int initialize_state_handles(RuntimeState **out_state) {
   state->qmoe_expert_cache = nullptr;
   state->qmoe_expert_cache_destroy = nullptr;
   state->qmoe_expert_cache_failed = false;
+  state->kv_mirror_table = nullptr;
+  state->kv_mirror = nullptr;
+  state->kv_mirror_destroy = nullptr;
+  state->kv_mirror_stream = nullptr;
   state->qmoe_host_scratch = nullptr;
   state->qmoe_host_scratch_size = 0;
   state->qmoe_amd_scratch = nullptr;
@@ -603,6 +627,8 @@ static int initialize_state_handles(RuntimeState **out_state) {
   state->qlpnormalization_scratch_size = 0;
   state->qsigmoid_scratch = nullptr;
   state->qsigmoid_scratch_size = 0;
+  state->q8_block_counters = nullptr;
+  state->q8_block_counters_size = 0;
   state->matmul_dp4a_scratch = nullptr;
   state->matmul_dp4a_scratch_size = 0;
   state->matmul_group_scratch = nullptr;
@@ -664,6 +690,13 @@ static int initialize_state_handles(RuntimeState **out_state) {
 
   TIMING_LOG("[Session] hipStreamCreate: %.3fs\n", record_elapsed(t_prev));
 
+  if (kv_mirror_stream &&
+      hipStreamCreateWithFlags(&state->kv_mirror_stream,
+                               hipStreamNonBlocking) != hipSuccess) {
+    fprintf(stderr, "Failed to create the KV mirror copy stream\n");
+    state->kv_mirror_stream = nullptr;
+  }
+
   // Skip vendor-handle creation when hipBLASLt is disabled: the stubbed
   // hipblasLtCreate would fail and abort session creation even for a model
   // that never dispatches a vendor GEMM. Handle stays null; cleanup is
@@ -673,6 +706,8 @@ static int initialize_state_handles(RuntimeState **out_state) {
     fprintf(stderr, "Failed to create hipBLASLt handle\n");
     if (state->stream)
       HIP_CLEANUP(hipStreamDestroy(state->stream));
+    if (state->kv_mirror_stream)
+      HIP_CLEANUP(hipStreamDestroy(state->kv_mirror_stream));
     free(state);
     return 9;
   }
@@ -695,6 +730,8 @@ static int initialize_state_handles(RuntimeState **out_state) {
       hipblasLtDestroy(state->hipblas_handle);
     if (state->stream)
       HIP_CLEANUP(hipStreamDestroy(state->stream));
+    if (state->kv_mirror_stream)
+      HIP_CLEANUP(hipStreamDestroy(state->kv_mirror_stream));
     free(state);
     return 10;
   }
@@ -707,6 +744,8 @@ static int initialize_state_handles(RuntimeState **out_state) {
       hipblasLtDestroy(state->hipblas_handle);
     if (state->stream)
       HIP_CLEANUP(hipStreamDestroy(state->stream));
+    if (state->kv_mirror_stream)
+      HIP_CLEANUP(hipStreamDestroy(state->kv_mirror_stream));
     free(state);
     return 11;
   }
@@ -1216,6 +1255,16 @@ int hipdnn_ep_state_cleanup(RuntimeState *state) {
     HIP_CLEANUP(hipStreamSynchronize(state->stream));
   }
 
+  // The copy stream is non-blocking: the compute fence above does not cover
+  // deferred mirror reads. Stop the worker before freeing any session buffers.
+  if (state->kv_mirror_destroy) {
+    state->kv_mirror_destroy(state);
+  }
+  if (state->kv_mirror_stream) {
+    HIP_CLEANUP(hipStreamDestroy(state->kv_mirror_stream));
+    state->kv_mirror_stream = nullptr;
+  }
+
   // Free shared workspace (if allocated)
   if (state->workspace) {
     HIP_CLEANUP(hipdnn_ep_state_device_free(state, state->workspace));
@@ -1248,6 +1297,10 @@ int hipdnn_ep_state_cleanup(RuntimeState *state) {
 
   if (state->qsigmoid_scratch) {
     HIP_CLEANUP(hipdnn_ep_state_device_free(state, state->qsigmoid_scratch));
+  }
+
+  if (state->q8_block_counters) {
+    HIP_CLEANUP(hipdnn_ep_state_device_free(state, state->q8_block_counters));
   }
 
   // Free the W4A8 dp4a matmul_nbits scratch (if allocated).
@@ -2272,6 +2325,44 @@ int hipdnn_ep_state_ensure_qsigmoid_scratch(RuntimeState *state,
   }
   state->qsigmoid_scratch_size = alloc_size;
   return 0;
+}
+
+unsigned *hipdnn_ep_state_get_q8_block_counters(RuntimeState *state,
+                                                size_t count) {
+  if (!state || count == 0)
+    return nullptr;
+  const size_t needed = count * sizeof(unsigned);
+  if (state->q8_block_counters_size < needed) {
+    size_t alloc_size = needed;
+    const size_t grown =
+        state->q8_block_counters_size + state->q8_block_counters_size / 2;
+    if (grown > alloc_size)
+      alloc_size = grown;
+    if (state->q8_block_counters) {
+      if (state->stream)
+        hipStreamSynchronize(state->stream);
+      HIP_CLEANUP(hipdnn_ep_state_device_free(state, state->q8_block_counters));
+      state->q8_block_counters = nullptr;
+      state->q8_block_counters_size = 0;
+    }
+    if (hipdnn_ep_state_device_alloc(state, &state->q8_block_counters,
+                                     alloc_size) != hipSuccess) {
+      fprintf(stderr,
+              "hipdnn_ep_state_get_q8_block_counters: hipMalloc "
+              "failed for %zu bytes\n",
+              alloc_size);
+      return nullptr;
+    }
+    // Zero on the stream, ahead of the kernels that count in them.
+    if (hipMemsetAsync(state->q8_block_counters, 0, alloc_size,
+                       state->stream) != hipSuccess) {
+      HIP_CLEANUP(hipdnn_ep_state_device_free(state, state->q8_block_counters));
+      state->q8_block_counters = nullptr;
+      return nullptr;
+    }
+    state->q8_block_counters_size = alloc_size;
+  }
+  return static_cast<unsigned *>(state->q8_block_counters);
 }
 
 void *hipdnn_ep_state_get_matmul_dp4a_scratch(RuntimeState *state) {

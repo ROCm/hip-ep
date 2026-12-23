@@ -2565,7 +2565,7 @@
       "devices": [
         "gfx1151"
       ],
-      "devices_note": "The instances are compiled for gfx1151 (and, opt-in, gfx12); every case prints SKIP on another GPU or with kernels built without instances.",
+      "devices_note": "The instances are compiled for gfx1151 (and, opt-in, gfx1170-gfx1172 and gfx12); every case prints SKIP on another GPU or with kernels built without instances.",
       "gaps": []
     },
     {

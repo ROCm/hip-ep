@@ -64,10 +64,11 @@ func.func @f16_weight_k_major(%ctx: !hip.context, %x: memref<1x1x3x64xf32, 1>,
   return
 }
 
-// A matrix a batch: B's batch stride is K * N, computed from the sizes.
+// A matrix a batch: B's batch stride is K * N, computed from the extents.
 // CHECK-LABEL: llvm.func @batched_weight(
-// CHECK: llvm.mlir.constant(4 : i64) : i64
-// CHECK-NEXT: %[[KN:.*]] = llvm.mul %{{.*}}, %{{.*}} : i64
+// CHECK: %[[K:.*]] = llvm.extractvalue %{{.*}}[3, 3]
+// CHECK: %[[N:.*]] = llvm.extractvalue %{{.*}}[3, 2]
+// CHECK: %[[KN:.*]] = llvm.mul %[[K]], %[[N]] : i64
 // CHECK: llvm.call @wrap_dense_weight_matmul(%{{.*}}, %{{.*}}, %{{.*}}, %{{.*}}, %{{.*}}, %{{.*}}, %{{.*}}, %{{.*}}, %{{.*}}, %[[KN]],
 func.func @batched_weight(%ctx: !hip.context, %x: memref<1x2x3x64xf32, 1>,
                           %w: memref<1x2x8x64xbf16, 1>,

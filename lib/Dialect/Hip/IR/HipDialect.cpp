@@ -1548,9 +1548,15 @@ LogicalResult MatmulOp::verify() {
     return failure();
 
   // A half-precision B by f32 A is widened to f32: the product is f32.
-  if (hasWidenedB() &&
-      !cast<ShapedType>(getOutput().getType()).getElementType().isF32())
-    return emitOpError("an f16 or bf16 B by an f32 A requires an f32 output");
+  // Otherwise A, B and the output share their element type.
+  Type elemType = getElementTypeOrSelf(getA());
+  if (hasWidenedB()) {
+    if (!getElementTypeOrSelf(getOutput()).isF32())
+      return emitOpError("an f16 or bf16 B by an f32 A requires an f32 output");
+  } else if (getElementTypeOrSelf(getB()) != elemType ||
+             getElementTypeOrSelf(getOutput()) != elemType) {
+    return emitOpError("does not support mixed element types");
+  }
 
   return mlir::hip::verifyHipOpShape(*this, [&] {
     return mlir::hip::inferMatmulShape(

@@ -533,12 +533,57 @@ struct ConvertGgmlToHipPass
       return;
     }
 
+    // A rescaled row's quantization takes its rescaling before the fusions
+    // below fold the rescaling's divisors into the routing weights.
+    RewritePatternSet rowScalePatterns(&context);
+    populateHipRowScaledQuantizeFusionPatterns(rowScalePatterns);
+    if (failed(applyPatternsGreedily(module, std::move(rowScalePatterns)))) {
+      signalPassFailure();
+      return;
+    }
+
+    // Rows quantized more than once are quantized once before the fusions
+    // below take a quantization into what produces its rows.
+    RewritePatternSet sharingPatterns(&context);
+    populateHipShareQuantizedRowsPatterns(sharingPatterns);
+    if (failed(applyPatternsGreedily(module, std::move(sharingPatterns)))) {
+      signalPassFailure();
+      return;
+    }
+
     RewritePatternSet hipFusionPatterns(&context);
     populateHipAddRmsNormQ8FusionPatterns(hipFusionPatterns);
     populateHipKQuantSwiGluFusionPatterns(hipFusionPatterns);
     populateHipHyperConnectionQ8Patterns(hipFusionPatterns);
     populateHipKQuantMoeFusionPatterns(hipFusionPatterns);
+    populateHipQuantizePrologueFusionPatterns(hipFusionPatterns);
     if (failed(applyPatternsGreedily(module, std::move(hipFusionPatterns)))) {
+      signalPassFailure();
+      return;
+    }
+    // The products the fusions above left, of one input, in one launch.
+    RewritePatternSet mergingPatterns(&context);
+    populateHipProjectionMergingPatterns(mergingPatterns);
+    populateHipSharedExpertFoldPatterns(mergingPatterns);
+    if (failed(applyPatternsGreedily(module, std::move(mergingPatterns)))) {
+      signalPassFailure();
+      return;
+    }
+    // The quantizations left of products' outputs, done by the products.
+    RewritePatternSet quantizedOutputPatterns(&context);
+    populateHipQuantizedOutputPatterns(quantizedOutputPatterns);
+    if (failed(applyPatternsGreedily(module,
+                                     std::move(quantizedOutputPatterns)))) {
+      signalPassFailure();
+      return;
+    }
+    fuseHipRowPrograms(module);
+    // Extents read from what the fusions left dead, read from where they come
+    // from (a destination-style op's init, a reshape's shape) instead, so that
+    // nothing keeps those ops and they go.
+    RewritePatternSet shapePatterns(&context);
+    tensor::DimOp::getCanonicalizationPatterns(shapePatterns, &context);
+    if (failed(applyPatternsGreedily(module, std::move(shapePatterns)))) {
       signalPassFailure();
       return;
     }

@@ -210,6 +210,24 @@ endforeach()
 add_test(NAME PagedAttentionRuntimeUnitTest COMMAND test-paged-attention-runtime)
 add_test(NAME FloorRuntimeUnitTest COMMAND test-floor-runtime)
 
+# The KV mirror (lib/Runtime/real/kv_mirror.cpp) against CPU stand-ins for the
+# HIP calls it makes, defined by the test; kv_mirror_hip/ stands in for
+# <hip/hip_runtime.h> and <hipblaslt/hipblaslt.h>.
+find_package(Threads REQUIRED)
+add_executable(test-kv-mirror
+    test_kv_mirror.cpp
+    ${CMAKE_SOURCE_DIR}/lib/Runtime/real/kv_mirror.cpp)
+target_compile_features(test-kv-mirror PRIVATE cxx_std_17)
+target_include_directories(test-kv-mirror BEFORE PRIVATE
+    ${CMAKE_CURRENT_SOURCE_DIR}/kv_mirror_hip
+    ${CMAKE_SOURCE_DIR}/lib/Runtime/mock
+    ${CMAKE_SOURCE_DIR}/lib/Runtime
+    ${CMAKE_SOURCE_DIR}/lib/Runtime/Kernels/include
+    ${CMAKE_SOURCE_DIR}/include)
+target_link_libraries(test-kv-mirror PRIVATE Threads::Threads)
+add_test(NAME KvMirrorRuntimeUnitTest COMMAND test-kv-mirror)
+set_target_properties(test-kv-mirror PROPERTIES FOLDER "runtime-tests")
+
 # The K-quant, Q8_1 and token-major GQA custom kernels, on a GPU.
 if(HIPDNN_EP_BUILD_GGML AND NOT BUILD_MOCK_RUNTIME)
   add_subdirectory(custom_kernels)
