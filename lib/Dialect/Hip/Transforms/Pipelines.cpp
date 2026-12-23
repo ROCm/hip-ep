@@ -271,12 +271,6 @@ void mlir::hip::buildOnnxToHipPipelineTail(
   //     a failure -- on graphs with per-layer same-rank dynamic
   //     `onnx.Reshape` (typical: norm / projection chains).  See
   //     `ResolveTensorDims.cpp`.
-  //     Before it, a dynamic reshape sized by SSA extents becomes a collapse
-  //     and an expansion: views sized by those values rather than a shape
-  //     buffer the host writes and the reshape's lowering reads back, a read
-  //     that waits for the stream once GPU work uses the buffer (see
-  //     ReshapeByExtents.cpp).
-  pm.addNestedPass<func::FuncOp>(mlir::hip::createReshapeByExtentsPass());
   pm.addNestedPass<func::FuncOp>(mlir::hip::createResolveTensorDimsPass());
 
   // Plugin slot: BeforeBufferization. Vendors often want to lower or

@@ -40,7 +40,6 @@ The default domain ID is zero and is omitted from textual IR. Additional domains
 ... hip-infer-shapes
 → canonicalize → CSE
 → hip-split-duplicate-dps-inits
-→ hip-reshape-by-extents
 → hip-resolve-tensor-dims
 → one-shot-bufferize
 → hip-loop-body-to-out-params

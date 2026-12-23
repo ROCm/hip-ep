@@ -243,8 +243,6 @@ The synchronization copies each loop init type to the corresponding loop result,
 
 `hip-resolve-tensor-dims` runs after shape refinement and the following canonicalize/CSE. It folds `tensor.dim` through reification interfaces and reshape/view chains, including standard `tensor.expand_shape`, `tensor.collapse_shape`, and `tensor.pad`, so allocation-size arithmetic sees root tensor dimensions rather than opaque descriptor edits.
 
-`hip-reshape-by-extents` runs just before it. A `tensor.reshape` to a dynamic shape whose shape operand is a `tensor.from_elements` becomes a `tensor.collapse_shape` to one dimension and a `tensor.expand_shape` whose `output_shape` is those elements. Bufferized, the reshape would be a `memref.reshape` of a shape buffer that the host writes and the lowering reads back, a read `hip-materialize-host-scalars` must synchronize when queued GPU work uses the buffer; the collapse and expansion are views sized by SSA values, and their `tensor.dim` queries resolve to those values here.
-
 This pass is complementary to `hip-infer-shapes`: shape inference narrows result types; tensor-dim resolution simplifies queries that remain in SSA.
 
 Do not confuse the two dim-resolution surfaces:

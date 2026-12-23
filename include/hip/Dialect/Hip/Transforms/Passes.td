@@ -1245,36 +1245,6 @@ def ResolveTensorDimsPass
   ];
 }
 
-def ReshapeByExtentsPass
-    : Pass<"hip-reshape-by-extents", "mlir::func::FuncOp"> {
-  let summary = "Size a dynamic `tensor.reshape` by its SSA extents instead "
-                "of a shape buffer";
-  let description = [{
-    Rewrites a `tensor.reshape` to a dynamic result shape whose shape operand
-    is a `tensor.from_elements` into a `tensor.collapse_shape` to one
-    dimension and a `tensor.expand_shape` whose `output_shape` is those
-    elements. Both order the elements row-major, as the reshape does.
-
-    Bufferized, the reshape is a `memref.reshape` of a shape buffer that the
-    host writes and its lowering reads back. That buffer is host-mapped
-    scratch, so `--hip-materialize-host-scalars` makes the read wait for the
-    stream when queued GPU work uses the buffer; a graph whose layers share
-    one shape vector then waits once per layer. The collapse and expansion
-    bufferize to views sized by SSA values, with no buffer to read.
-
-    A reshape to a static shape is left alone: its lowering reads no extent.
-    So is one whose shape vector is built any other way.
-
-    Pipeline placement: before `--hip-resolve-tensor-dims`, whose tensor
-    canonicalizers merge the collapse and the expansion where their groups
-    allow, and which resolves `tensor.dim` of the expansion to its extents.
-    Idempotent.
-  }];
-  let dependentDialects = [
-    "mlir::arith::ArithDialect"
-  ];
-}
-
 def ResolveMemRefDimsPass
     : Pass<"hip-resolve-memref-dims", "mlir::func::FuncOp"> {
   let summary = "Fold `memref.dim` of view ops to root-buffer dims "
