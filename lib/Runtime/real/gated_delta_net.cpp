@@ -69,23 +69,25 @@ int wrap_gated_delta_net(
                     (double)scale, (long long)element_size_bytes,
                     cumulative_sequence_length != nullptr);
 
-  // f16 gates: a prefill may need f32 copies for the chunked kernel, staged
-  // in the shared workspace.
-  void *gate_scratch = nullptr;
-  if (gate_f16) {
-    const size_t bytes =
-        static_cast<size_t>(2 * total_tokens * num_heads_v) * sizeof(float);
-    if (total_tokens > 1 &&
-        hipdnn_ep_state_ensure_workspace(state, bytes) == 0) {
-      gate_scratch = hipdnn_ep_state_get_workspace(state);
-    }
+  // A prefill prepares its chunks in the shared workspace; without one the
+  // kernel library falls back to a form that needs none.
+  void *workspace = nullptr;
+  size_t workspace_bytes = hip_gated_delta_net_workspace_bytes(
+      total_tokens, batch, num_heads_v, head_size_qk, head_size_v,
+      static_cast<int>(element_size_bytes), gate_f16 ? 1 : 0,
+      cumulative_sequence_length ? 1 : 0);
+  if (workspace_bytes > 0 &&
+      hipdnn_ep_state_ensure_workspace(state, workspace_bytes) == 0) {
+    workspace = hipdnn_ep_state_get_workspace(state);
+  } else {
+    workspace_bytes = 0;
   }
   int rc = hip_gated_delta_net(
       stream, qkv, decay, beta, cumulative_sequence_length, initial_state,
       a_log, dt_bias, output, final_state, total_tokens, batch, num_heads_qk,
       num_heads_v, head_size_qk, head_size_v, scale,
       static_cast<int>(element_size_bytes), gate_f16 ? 1 : 0, gate_stride,
-      gate_scratch);
+      workspace, workspace_bytes);
   if (rc != 0) {
     fprintf(stderr,
             "error: wrap_gated_delta_net: hip_gated_delta_net failed (%d)\n",

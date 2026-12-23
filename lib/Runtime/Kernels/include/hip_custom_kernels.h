@@ -5028,11 +5028,22 @@ HIP_KERNEL_API int hip_varlen_causal_conv(
 // request whose range is empty or out of bounds leaves its state unchanged.
 // When it is null every request has T / batch tokens.
 // dk must be 32, 64, 128 or 256 and Hv a multiple of Hqk.
-// gate_f16 = 0: decay and beta are fp32 [T, Hv] (gate_stride and
-// gate_scratch are unused). gate_f16 = 1: they are fp16 with token stride
-// gate_stride >= Hv, e.g. the two halves of one [T, 2 * Hv] projection; when
-// the chunked prefill kernel runs, gate_scratch (2 * T * Hv fp32, or null to
-// use the recurrent kernel instead) receives fp32 copies.
+// gate_f16 = 0: decay and beta are fp32 [T, Hv] (gate_stride is unused).
+// gate_f16 = 1: they are fp16 with token stride gate_stride >= Hv, e.g. the
+// two halves of one [T, 2 * Hv] projection.
+// workspace holds workspace_bytes bytes the call may overwrite. With at least
+// hip_gated_delta_net_workspace_bytes of them the fastest form runs; with
+// fewer, or null, a slower one that fits, with the same result up to rounding.
+HIP_KERNEL_API size_t hip_gated_delta_net_workspace_bytes(
+    int64_t total_tokens,
+    int64_t batch,
+    int64_t num_heads_v,
+    int64_t head_size_qk,
+    int64_t head_size_v,
+    int element_size_bytes,
+    int gate_f16,
+    int ragged);
+
 HIP_KERNEL_API int hip_gated_delta_net(
     void* stream,
     const void* qkv,
@@ -5054,7 +5065,8 @@ HIP_KERNEL_API int hip_gated_delta_net(
     int element_size_bytes,
     int gate_f16,
     int64_t gate_stride,
-    void* gate_scratch);
+    void* workspace,
+    size_t workspace_bytes);
 
 // GGML's GATED_DELTA_NET (llama.cpp's graphs), on the same recurrence: q and
 // k as given, the gate exp(gate), beta as given, scale 1/sqrt(head_size).
