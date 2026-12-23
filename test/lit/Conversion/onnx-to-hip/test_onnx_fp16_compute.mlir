@@ -283,7 +283,8 @@ module {
 
 // -----
 
-// A quantized model (any Quant/QLinear/Integer op) is left exactly as it is.
+// A Conv reading a DequantizeLinear result is pinned in f32 (see
+// test_onnx_fp16_compute_qdq.mlir for full QDQ region and non-QDQ quant tests).
 // CHECK-LABEL: func.func @quantized
 // CHECK-NOT: f16
 // CHECK-NOT: onnx.Cast
@@ -294,5 +295,24 @@ module {
     %w = "onnx.Constant"() {value = dense<0.5> : tensor<4x3x1x1xf32>} : () -> tensor<4x3x1x1xf32>
     %c = "onnx.Conv"(%dq, %w) {kernel_shape = [1, 1], strides = [1, 1], pads = [0, 0, 0, 0], dilations = [1, 1], group = 1 : i64} : (tensor<1x3x8x8xf32>, tensor<4x3x1x1xf32>) -> tensor<1x4x8x8xf32>
     return %c : tensor<1x4x8x8xf32>
+  }
+}
+
+// -----
+
+// When f64 survives into onnx-fp16-compute (e.g. demote-f64=false), f64 ops
+// stay f64 islands: an f16 Conv result casts back to f32 before the f64 Cast,
+// never emitting an f16 -> f64 cast.
+// CHECK-LABEL: func.func @f64_island
+// CHECK: %[[C:.*]] = "onnx.Conv"({{.*}}) {{.*}} -> tensor<1x4x8x8xf16>
+// CHECK: %[[CF:.*]] = "onnx.Cast"(%[[C]]) {to = f32} : (tensor<1x4x8x8xf16>) -> tensor<1x4x8x8xf32>
+// CHECK: %[[D:.*]] = "onnx.Cast"(%[[CF]]) {to = f64} : (tensor<1x4x8x8xf32>) -> tensor<1x4x8x8xf64>
+// CHECK: return %[[D]]
+module {
+  func.func @f64_island(%x: tensor<1x3x8x8xf32>) -> tensor<1x4x8x8xf64> {
+    %w = "onnx.Constant"() {value = dense<0.5> : tensor<4x3x1x1xf32>} : () -> tensor<4x3x1x1xf32>
+    %c = "onnx.Conv"(%x, %w) {kernel_shape = [1, 1], strides = [1, 1], pads = [0, 0, 0, 0], dilations = [1, 1], group = 1 : i64} : (tensor<1x3x8x8xf32>, tensor<4x3x1x1xf32>) -> tensor<1x4x8x8xf32>
+    %d = "onnx.Cast"(%c) {to = f64} : (tensor<1x4x8x8xf32>) -> tensor<1x4x8x8xf64>
+    return %d : tensor<1x4x8x8xf64>
   }
 }

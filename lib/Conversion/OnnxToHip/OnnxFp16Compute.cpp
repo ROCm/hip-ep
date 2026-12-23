@@ -18,11 +18,27 @@
 //     operands is already f16, so a chain of such ops keeps its activations in
 //     f16 and no cast pair is ever emitted between them;
 //   * every other op (Softmax, norms, reductions, Erf, unknown ops, control
-//   flow,
-//     the function return) is an island: an f16 operand is cast back to f32
-//     in front of it, once per value.
+//     flow, the function return) is an island: an f16 operand is cast back to
+//     f32 in front of it, once per value.
 // A value is therefore cast down at most once and back up at most once, and
 // graph inputs and outputs stay f32.
+//
+// Example rewrite:
+//   Before:
+//     %w = "onnx.Constant"() {value = dense<0.5> : tensor<4x3x1x1xf32>} : () ->
+//     tensor<4x3x1x1xf32> %c = "onnx.Conv"(%x, %w) {...} :
+//     (tensor<1x3x8x8xf32>, tensor<4x3x1x1xf32>) -> tensor<1x4x8x8xf32> %r =
+//     "onnx.Relu"(%c) : (tensor<1x4x8x8xf32>) -> tensor<1x4x8x8xf32> return %r
+//     : tensor<1x4x8x8xf32>
+//   After:
+//     %xh = "onnx.Cast"(%x) {to = f16} : (tensor<1x3x8x8xf32>) ->
+//     tensor<1x3x8x8xf16> %wh = "onnx.Constant"() {value = dense<5.000000e-01>
+//     : tensor<4x3x1x1xf16>} : () -> tensor<4x3x1x1xf16> %c  = "onnx.Conv"(%xh,
+//     %wh) {...} : (tensor<1x3x8x8xf16>, tensor<4x3x1x1xf16>) ->
+//     tensor<1x4x8x8xf16> %r  = "onnx.Relu"(%c) : (tensor<1x4x8x8xf16>) ->
+//     tensor<1x4x8x8xf16> %y  = "onnx.Cast"(%r) {to = f32} :
+//     (tensor<1x4x8x8xf16>) -> tensor<1x4x8x8xf32> return %y :
+//     tensor<1x4x8x8xf32>
 //
 // A module with QuantizeLinear / DequantizeLinear (QDQ) ops is converted
 // conservatively, so that the int8 path is untouched:
@@ -446,7 +462,8 @@ private:
   // Whether \p op, a pointwise op with an f16 operand, may follow it into f16.
   bool canJoin(Operation *op, llvm::StringRef name) {
     if (name == "onnx.Div")
-      return foldConstant(op->getOperand(1)).has_value();
+      return op->getNumOperands() >= 2 &&
+             foldConstant(op->getOperand(1)).has_value();
     if (name == "onnx.BatchNormalization") {
       if (op->getNumOperands() != 5 || op->getNumResults() != 1)
         return false;
@@ -645,6 +662,8 @@ private:
 
   // Multiply-adds of an anchor, times 2.
   static double anchorFlops(Operation *op) {
+    if (op->getNumOperands() < 2 || op->getNumResults() == 0)
+      return 0.0;
     llvm::StringRef name = op->getName().getStringRef();
     Type x = op->getOperand(0).getType(), w = op->getOperand(1).getType();
     double out = numElems(op->getResult(0).getType());

@@ -256,6 +256,14 @@ void testArtifactTargetFromOptions() {
                                                            std::string("fp16")),
                                     &twentyCU),
            "", "fp16 precision with rocMLIR off keeps the empty target");
+  setEnv("HIPDNN_EP_DEMOTE_F64", "0");
+  expectEq(rocMlirArtifactTargetFor(resolveRocMlirSettings(std::string("1"),
+                                                           std::nullopt,
+                                                           std::string("fp16")),
+                                    &twentyCU),
+           "gfx9999+autotune=quick+cu=20+fp16+no-demote-f64",
+           "rocmlir_precision=fp16 composes with HIPDNN_EP_DEMOTE_F64=0");
+  setEnv("HIPDNN_EP_DEMOTE_F64", nullptr);
 }
 
 } // namespace
