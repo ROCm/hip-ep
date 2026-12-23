@@ -28,6 +28,9 @@ def LoomCompile : Pass<"loom-compile", "::mlir::ModuleOp"> {
            "device; requires compute-units)">,
     Option<"computeUnits", "compute-units", "int64_t", /*default=*/"0",
            "Physical compute units of the target device">,
+    Option<"jobs", "jobs", "int64_t", /*default=*/"0",
+           "Maximum concurrent tools (0: HIP_EP_LOOM_COMPILE_JOBS or "
+           "physical cores, or hardware threads if unknown; 1: serial)">,
   ];
 }
 
@@ -45,6 +48,9 @@ def LoomCompilePackedMatmul
            "device; requires compute-units)">,
     Option<"computeUnits", "compute-units", "int64_t", /*default=*/"0",
            "Physical compute units of the target device">,
+    Option<"jobs", "jobs", "int64_t", /*default=*/"0",
+           "Maximum concurrent tools (0: HIP_EP_LOOM_COMPILE_JOBS or "
+           "physical cores, or hardware threads if unknown; 1: serial)">,
   ];
 }
 

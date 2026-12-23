@@ -3,6 +3,7 @@
  * Licensed under the MIT License.
  */
 #pragma once
+#include "RecipeInvocation.h"
 #include "llvm/ADT/ArrayRef.h"
 #include "llvm/ADT/StringRef.h"
 #include "llvm/Support/Error.h"
@@ -47,4 +48,12 @@ llvm::Expected<std::filesystem::path> verifiedCompilerPackage();
 llvm::Expected<CompiledProjection>
 compilePackedProjection(const std::filesystem::path &package,
                         const ProjectionSpec &spec);
+llvm::Expected<RecipeInvocation>
+makePackedInvocation(const std::filesystem::path &package,
+                     const ProjectionSpec &spec);
+llvm::Expected<CompiledProjection>
+assemblePackedProjection(const std::filesystem::path &package,
+                         const ProjectionSpec &spec,
+                         const RecipeOutputs &outputs);
+
 } // namespace mlir::hip::loom

@@ -7,7 +7,7 @@
 //
 // Each operator the backend compiles is one OperatorProvider: it names the
 // operations it owns, says per operation whether it compiles it on the
-// current target, compiles the ones it selected, and lowers them to its
+// current target, plans work for the ones it selected, and lowers them to its
 // launcher. The shared compile pass (CompilePass.cpp) and the HIP-to-LLVM
 // hook reach operators only through the registry, so nothing shared switches
 // on an operator. See docs/design/loom-backend.md, "Operator providers".
@@ -17,7 +17,9 @@
 #ifndef HIP_COMPILER_LOOM_OPERATORPROVIDER_H
 #define HIP_COMPILER_LOOM_OPERATORPROVIDER_H
 
+#include "CompileScheduler.h"
 #include "DeviceTarget.h"
+#include "RecipeCompiler.h"
 
 #include "mlir/IR/BuiltinOps.h"
 #include "mlir/Support/LLVM.h"
@@ -57,15 +59,47 @@ struct Probe {
 /// compiles for.
 class CompileSession {
 public:
-  CompileSession(ModuleOp module, DeviceTarget target)
-      : module(module), target(std::move(target)) {}
+  CompileSession(ModuleOp module, DeviceTarget target, unsigned jobs)
+      : module(module), target(std::move(target)), scheduler(jobs) {}
 
   ModuleOp getModule() const { return module; }
   const DeviceTarget &getTarget() const { return target; }
+  CompileScheduler &getScheduler() { return scheduler; }
+  std::pair<RecipeCompiler *, bool>
+  internRecipe(const std::filesystem::path &package, StringRef packageIdentity,
+               RecipeInvocation invocation) {
+    auto targetIdentity =
+        target.processor + ":" + std::to_string(target.computeUnits);
+    auto digest =
+        invocation.digest(packageIdentity, targetIdentity, environment);
+    auto [it, inserted] = recipes.try_emplace(std::move(digest));
+    if (inserted)
+      it->second = std::make_unique<RecipeCompiler>(
+          package, std::move(invocation), environment);
+    return {it->second.get(), inserted};
+  }
 
 private:
   ModuleOp module;
   DeviceTarget target;
+  CompileScheduler scheduler;
+  std::vector<std::string> environment = recipeEnvironment();
+  std::map<std::string, std::unique_ptr<RecipeCompiler>> recipes;
+};
+
+struct PlannedProduct {
+  CompileProduct *work;
+  Operation *anchor;
+};
+
+/// Provider-owned work and state for this session. Products never touch MLIR.
+/// The pass uses the anchors for diagnostics and materializes on the pass
+/// thread in plan order, only after every product of every plan succeeds.
+class CompilePlan {
+public:
+  virtual ~CompilePlan() = default;
+  virtual ArrayRef<PlannedProduct> getProducts() const = 0;
+  virtual LogicalResult materialize(CompileSession &session) = 0;
 };
 
 /// One operator of the Loom backend.
@@ -85,15 +119,14 @@ public:
   virtual llvm::Error checkTarget(const DeviceTarget &target) const = 0;
 
   /// Whether the provider compiles |op| in |session|'s module for its
-  /// target. Pure: no diagnostics and no IR changes, and compile() succeeds
-  /// on every Selected operation unless a tool fails.
+  /// target. Pure: no diagnostics or IR changes. Selected operations can be
+  /// planned and compiled unless a tool fails.
   virtual Probe probe(Operation *op, const CompileSession &session) const = 0;
 
-  /// Compiles the operations this run selected, in program order: adds their
-  /// images and grid functions to the module and attaches them to the
-  /// operations. Emits a diagnostic at the failing operation.
-  virtual LogicalResult compile(ArrayRef<Operation *> ops,
-                                CompileSession &session) const = 0;
+  /// Plans selected operations in program order without changing IR or
+  /// emitting diagnostics. The plan owns worker state until materialization.
+  virtual llvm::Expected<std::unique_ptr<CompilePlan>>
+  plan(ArrayRef<Operation *> ops, CompileSession &session) const = 0;
 
   /// Lowers the provider's compiled operations to their launcher calls, for
   /// convert-hip-to-llvm.
