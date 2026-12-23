@@ -35,6 +35,7 @@ Callers may pass `NULL` for `options_json` to accept all defaults when using the
 | `constants_file` | `string` | `"constants.bin"` | Filename (relative to the `FileSystem` root) where constant weight data is written during compilation and read back at `inference_init` time. See [constant-handling-design.md](constant-handling-design.md). |
 | `rocmlir` | `RocMlirSelection` table | absent | The session's resolved rocMLIR selection (`enabled`, `autotune`, `autotune_from_option`). Absent: resolved from `HIPDNN_EP_ROCMLIR` / `HIPDNN_EP_ROCMLIR_AUTOTUNE`. See [rocMLIR selection](#rocmlir-selection). |
 | `qmoe_expert_offload` | `bool` | `true` | With `skip_constant_data`, the fc1 / fc2 expert tables of every eligible QMoE stay on disk and the runtime serves them through the expert cache: all resident on the GPU when they fit in free memory, otherwise from a GPU slot cache. The EP sets it from the provider option `qmoe_expert_offload` (default on; `0`, `false`, `off`, `no` turn it off, which keeps the expert tables in the GPU constants like any other weight). At run time the provider option `qmoe_expert_gpu_budget_mb` replaces the free device memory budget. With the slot cache, each node whose expert tables fit in the DDR budget keeps a pinned host copy of them: an expert is read from the file on its first miss and later misses are copied from that copy. The copies are pinned by a background thread, node by node, so the first calls do not wait for them (nodes not pinned yet read the file). The provider option `qmoe_expert_ddr_budget_mb` sets the DDR budget and `0` turns the copy off; by default it is the available physical memory after the slot pools are allocated, minus the larger of 4 GiB and a quarter of physical memory. Neither budget limits the OS file cache. |
+| `input_shapes` | `[string]` | empty | Compile for these static input shapes, each `"<name>:<d0>x<d1>x..."`. See [Input-shape specialization](#input-shape-specialization). |
 | `output_mode` | `OutputMode` enum | `LLVM_IR` | Per-model artifact format. `LLVM_IR` (default) emits OS-portable LLVM IR (serialized as `.bc`), JIT-loaded in-process by `LlvmIrJit`. `NATIVE` emits a per-OS native `.dll`/`.so` (runtime merged at producer time, linked via `DLLLinker`) loaded via `morphizen::Plugin` (`LoadLibrary`/`dlopen`). `NATIVE` requires the CMake option `HIPDNN_EP_ENABLE_NATIVE_ARTIFACTS` (default `OFF`). See [native-vs-ir-comparison.md](../native-vs-ir-comparison.md). |
 
 The QMoE slot cache uses Layer-Cycle Next-Use (LCNU). It estimates an
@@ -115,6 +116,131 @@ onnxruntime_perf_test --plugin_ep_libs "hipgpu|<install>/lib/libhipgpu.so" \
   -I -m times -r 100 model.onnx
 ```
 
+### Input-shape specialization
+
+`input_shapes` compiles a model whose inputs have dynamic dims for one static
+shape, for example a dynamic-batch model for one batch size. Each entry names a
+`@main_graph` argument by its `onnx.name` (the ONNX input name) and gives every
+dimension, for example `"images:4x3x640x640"`. Before any pipeline runs,
+`hip-specialize-main-graph-inputs` gives the argument that static type and
+feeds its readers through a `tensor.cast` back to the old type; conversion and
+canonicalization then carry the sizes through the graph. A wrong rank, a size
+that contradicts a static dim, or an unknown name fails the compile. The module
+is named `model_<shape>` so the constant files of several specializations
+compiled into one `FileSystem` stay apart.
+
+On the rocMLIR path two more passes run after the ONNX-to-HIP head, only for a
+specialized compile: after a canonicalization folds the converted shape
+arithmetic, `hip-refine-static-reshapes` gives a `tensor.reshape` with
+a constant shape its static result (an ONNX Reshape that keeps the batch as
+`-1` is converted with the model's dynamic result type), and
+`hip-report-residual-dynamic` sets the module attribute `hip.residual_dynamic`
+and, with `HIPDNN_EP_TIMING=1` or `HIPDNN_EP_DEBUG=1`, prints
+`[hip-specialize] residual_dynamic=<n>` to stderr: the number of convolutions
+and matrix products still left with a dynamic operand, which the rocMLIR
+fusion skips. A complete specialization prints 0.
+
+The `hip-compiler` and `hip-rocmlir-compiler` CLIs take
+`--input-shape <name>:<d0>x<d1>x...` (repeatable).
+
+### Dynamic batch
+
+A model whose batch dimension is dynamic compiles, by default, once with the
+batch unknown. The rocMLIR fusion takes static shapes only, so that artifact
+runs every convolution on the generic kernels. Two provider options, with the
+names and meaning of the AMD GPU EP's MIGraphX backend, make the EP also
+compile static copies ("specializations") for chosen batch sizes. Off by
+default.
+
+| Provider option | Env var | Meaning |
+|-----------------|---------|---------|
+| `max_dynamic_batch` | `HIPDNN_EP_MAX_DYNAMIC_BATCH` | `N` > 0: buckets 1, 2, 4, ... up to the first power of two at or above `N`. `0` (default): off. |
+| `compile_batches` | `HIPDNN_EP_COMPILE_BATCHES` | Comma-separated buckets. With `max_dynamic_batch`, entries above it are dropped and the max is added; alone, its largest entry is the max. |
+
+Both are read in one place, `readDynamicBatchRequest`
+(`backend-mlir-compiler/common/dynamic_batch.hpp`), by the EP and by the
+level-1 pass alike, with the rule provider option (even empty) > env var read
+at the time of the call. Values are integers from 0 to 65536 (a bucket from 1
+to 65536). A malformed or larger value (`abc`, `-4`, `4x`, `2^62`) is ignored
+with a warning, exactly like `0`: it neither compiles buckets nor copies
+weights.
+
+Session creation (level-1 pass, `compile_batch_specializations` in
+`pass_main.cpp`) compiles the generic artifact as before and then, if the
+options are set, one artifact per bucket (`model_compiled_b<N>`) through
+`input_shapes`, fixing dim 0 of every input whose dim 0 is dynamic. It keeps
+the ONNX bytecode (`model_onnx.mlirbc`) in the session file system and lists
+the buckets in `Metadata.specializations`, with `Metadata.source_bytecode`,
+`Metadata.batch_independent` and the rocMLIR settings the buckets were built
+with (`specialization_rocmlir`, `specialization_autotune`).
+
+The options apply only to a model that qualifies
+(`dynamicBatchRefusal`): rocMLIR is on and every input's only dynamic dim is
+dim 0, so a model with a symbolic sequence length or image size (an LLM)
+compiles exactly as without them. `GetCapability` applies the same rule before
+it copies any weight: only a model that qualifies gets every initializer copied
+into the serialized IR (the effect of a maximal
+`XLNX_ABI_2_0_CLONE_EXTERNAL_DATA_THRESHOLD`). An initializer referenced by
+address is released once the session is compiled, so bytecode that pointed at
+one would compile garbage weights later. INT4/UINT4 initializers are always
+referenced by address, whatever the threshold: bytecode that holds any
+(`_ORT_MEM_ADDR_` location) is not kept, a log warning says so, and the model
+has its buckets but no compiles at run time.
+
+At run time `MlirCustomOp` serves batch `B` (dim 0 of the batch inputs):
+
+1. a specialization compiled for `B` runs as is;
+2. otherwise, when `Metadata.batch_independent` is set, the smallest bucket
+   above `B` runs with the inputs padded by zero rows, and ORT gets the first
+   `B` rows of each output;
+3. otherwise (above the largest bucket, or a model whose ops mix samples) an
+   exact specialization for `B` is compiled on that call, holding the
+   session's compute lock, with the rocMLIR settings recorded in the metadata
+   (not the loading session's), and kept for the session. At most 4 batches
+   are compiled this way per session, since each keeps a copy of the weights
+   and stalls the session for seconds; a compile that fails (or cannot load)
+   is logged and not retried;
+4. batch 0 has nothing to compute (the generic kernels reject an empty
+   buffer): when `batch_independent` is set and every output's other dims are
+   static, the outputs are written empty without running anything. Batch inputs
+   that disagree on the batch, a batch 0 whose outputs are not known, a batch
+   past the limit in 3 and a failed compile run the generic artifact, with a
+   one-time warning per reason (for disagreeing inputs it lists each input's
+   batch).
+
+`batch_independent` comes from `hip::compiler::isBatchIndependent` (pass
+`hip-check-batch-independence`), which follows the batch axis through an
+allow-list of ONNX ops and rejects anything else that reads a batched value.
+Flatten keeps the batch only for `axis=1`; Resize/Upsample only with a constant
+scale of 1 on axis 0 (a constant `sizes` never matches a dynamic batch);
+BatchNormalization only outside training mode. If the batch axis nevertheless
+does not reach an output of a padded run, the call fails with an error rather
+than aborting the process.
+
+An EPContext model carries the buckets it was built with. A session that sets
+the options for other buckets than the model holds gets a warning and uses the
+model's: ORT's compiled-model compatibility check cannot report it, because
+MorphiZen validates only through backend plugins and this backend has none.
+
+Each compile logs `dynamic batch: compiled batch <N> in <s> s` and, with
+`HIPDNN_EP_TIMING=1`, prints `[dynamic-batch] compiled batch <N>: <s>s`.
+
+Concurrency: every `Run` of a session is serialized, whatever the model. The
+compiled subgraph has one runtime state (output-allocator slot, memory pools,
+stream) that two concurrent runs would corrupt, so `MlirCustomOp::Compute`
+holds a per-session mutex for its whole duration, including a run-time
+compile. This applies to all sessions of the EP, LLMs included, not only to
+dynamic batch; throughput of concurrent threads on one session is therefore
+that of one thread. Use one session per thread for parallel streams. The EP
+does not set `OrtEp::IsConcurrentRunSupported`: the AMD GPU EP that wraps this
+EP does not forward it, so the mutex is the guard that works for every host.
+
+Differences from the MIGraphX backend: it pads every batch without an
+independence check and repeats the last row; hip-ep pads only when the check
+passes, with zero rows, and compiles under the session's compute lock. The
+bucket compiles reuse autotune results only through the rocMLIR problem cache
+(`HIPDNN_EP_ROCMLIR_PROBLEM_CACHE_RW`), so each bucket tunes its own kernels.
+
 ---
 
 ## Usage
@@ -131,6 +257,7 @@ hip-compiler --constants-file weights.bin --constants-dir ./out -O 2 model.mlir 
 | `-O <level>` | `opt_level` |
 | `-v / --verbose` | `verbose` |
 | `--mode {LLVM_IR,NATIVE}` | `output_mode` |
+| `--input-shape <name>:<dims>` | `input_shapes` (repeatable) |
 
 `--constants-dir` is CLI-only — it sets the `DiskFileSystem` root directory and
 is never embedded in compilation options or the bitcode metadata.

@@ -53,13 +53,17 @@ public:
   // EPContext tar. `artifact_bytes` is the raw `.bc` (Bitcode) or native
   // `.dll`/`.so` (Native) blob; `kind` selects the loader. `fs` is the
   // morphizen FileSystem that resolves model constants and is forwarded
-  // to `inference_init`. Logs FATAL and terminates on failure.
+  // to `inference_init`. Logs FATAL and terminates on failure, unless `error`
+  // is given: then a failure to load the artifact or a non-zero
+  // `inference_init` returns null with the reason in `*error` (a failure
+  // inside the runtime, such as an allocation that aborts, still terminates).
   // `config` carries the session's provider options and may be null; it is
   // borrowed for the duration of `inference_init`.
   static std::unique_ptr<InferenceState>
   create(const std::vector<uint8_t> &artifact_bytes, morphizen::FileSystem *fs,
          const hipdnn_ep_init_config *config,
-         ArtifactKind kind = ArtifactKind::LLVM_IR);
+         ArtifactKind kind = ArtifactKind::LLVM_IR,
+         std::string *error = nullptr);
 
   ~InferenceState();
 
@@ -101,6 +105,13 @@ public:
   // nullptr discards unsubmitted rows and drains any deferred copies.
   int kv_mirror_begin(const void *table) const;
   int kv_mirror_finish() const;
+
+  // Allocate / free device memory through this state's transient arena
+  // (hipdnn_ep_state_device_alloc / hipdnn_ep_state_device_free). Falls back
+  // to hipMalloc / hipFree for artifacts predating those exports. Returns a
+  // hipError_t code (0 == hipSuccess).
+  int device_alloc(void **ptr, size_t size) const;
+  int device_free(void *ptr) const;
 
   // Diagnostic-only accessor: returns the hipStream_t used by
   // inference_compute, as a void*.  Relies on RuntimeState
@@ -169,6 +180,13 @@ private:
   using KvMirrorFinishFn = int (*)(void *);
   KvMirrorBeginFn kv_mirror_begin_fn_;
   KvMirrorFinishFn kv_mirror_finish_fn_;
+
+  // Cached hipdnn_ep_state_device_alloc / hipdnn_ep_state_device_free for
+  // routing EP-side device transients through this state's transient arena.
+  using DeviceAllocFn = int (*)(void *, void **, size_t);
+  using DeviceFreeFn = int (*)(void *, void *);
+  DeviceAllocFn device_alloc_fn_;
+  DeviceFreeFn device_free_fn_;
 };
 
 } // namespace mlir_compilation::customop

@@ -15,12 +15,15 @@ int main(int argc, char **argv) {
   std::string inputFilename;
   std::string outputPath;
   std::string mode = "LLVM_IR"; // LLVM_IR (default) | NATIVE
+  std::vector<std::string> inputShapes;
 
   for (int i = 1; i < argc; ++i) {
     if (std::string(argv[i]) == "-o" && i + 1 < argc) {
       outputPath = argv[++i];
     } else if (std::string(argv[i]) == "--mode" && i + 1 < argc) {
       mode = argv[++i];
+    } else if (std::string(argv[i]) == "--input-shape" && i + 1 < argc) {
+      inputShapes.push_back(argv[++i]);
     } else if (argv[i][0] != '-') {
       inputFilename = argv[i];
     }
@@ -29,7 +32,8 @@ int main(int argc, char **argv) {
   if (inputFilename.empty() || outputPath.empty()) {
     llvm::errs() << "Usage: " << argv[0]
                  << " <input.mlir> -o <output.{bc,dll,so}> "
-                    "[--mode LLVM_IR|NATIVE]\n";
+                    "[--mode LLVM_IR|NATIVE] "
+                    "[--input-shape <name>:<d0>x<d1>x...]...\n";
     return 1;
   }
 
@@ -48,6 +52,7 @@ int main(int argc, char **argv) {
   mlir::hip::CompilationOptionsT options;
   options.output_mode = (mode == "NATIVE") ? mlir::hip::OutputMode::NATIVE
                                            : mlir::hip::OutputMode::LLVM_IR;
+  options.input_shapes = inputShapes;
   std::string errorMessage;
   hip::compiler::CompilerDriver driver;
 

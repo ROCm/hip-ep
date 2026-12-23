@@ -9,10 +9,14 @@
 #include "hip/timing.h"
 #include "morphizen/env_config.hpp"
 #include "morphizen/morphizen.hpp"
+#ifdef HIPDNN_EP_LINK_HIP_HOST
+#include <hip/hip_runtime_api.h>
+#endif
 #include <cstddef>
 #include <cstdlib>
 #include <glog/logging.h>
 #include <mutex>
+#include <string>
 #include <utility>
 
 // Environment parameters (global scope, before namespace)
@@ -24,18 +28,42 @@ namespace mlir_compilation::customop {
 
 namespace {
 // Resolve inference_init from the loaded artifact, call it with the session's
-// init config, and return the opaque state. FATALs (like the rest of create())
-// on a missing symbol or non-zero return.
+// init config, and return the opaque state. On a missing symbol or non-zero
+// return it FATALs (like the rest of create()), or with `error` set returns
+// null and describes the failure there.
 void *runInit(const LoadedArtifact &artifact, morphizen::FileSystem *fs,
-              const hipdnn_ep_init_config *config) {
+              const hipdnn_ep_init_config *config, std::string *error) {
   auto init_fn = artifact.get_method<int, void **, void *, const void *>(
       hipdnn::abi::kInferenceInit);
   if (!init_fn) {
+    if (error) {
+      *error = "inference_init not found in artifact.";
+      return nullptr;
+    }
     LOG(FATAL) << "inference_init not found in artifact.";
   }
   void *state = nullptr;
   int ret = init_fn(&state, static_cast<void *>(fs), config);
   if (ret != 0) {
+    if (error) {
+      if (state) {
+        auto cleanup_fn =
+            artifact.get_method<int, void *>(hipdnn::abi::kInferenceCleanup);
+        if (cleanup_fn) {
+          int cleanup_ret = cleanup_fn(state);
+          if (cleanup_ret != 0) {
+            LOG(WARNING) << "inference_cleanup() after failed inference_init "
+                            "failed with code: "
+                         << cleanup_ret;
+          }
+        } else {
+          LOG(WARNING) << "inference_cleanup not found in artifact; cannot "
+                          "release partially initialized state.";
+        }
+      }
+      *error = "inference_init() failed with code: " + std::to_string(ret);
+      return nullptr;
+    }
     LOG(FATAL) << "inference_init() failed with code: " << ret;
   }
   return state;
@@ -67,6 +95,10 @@ void InferenceState::resolveEntryPoints(const LoadedArtifact &artifact) {
       "hipdnn_ep_runtime_kv_mirror_begin");
   kv_mirror_finish_fn_ =
       artifact.get_method<int, void *>("hipdnn_ep_runtime_kv_mirror_finish");
+  device_alloc_fn_ = artifact.get_method<int, void *, void **, size_t>(
+      hipdnn::abi::kStateDeviceAlloc);
+  device_free_fn_ =
+      artifact.get_method<int, void *, void *>(hipdnn::abi::kStateDeviceFree);
 }
 
 InferenceState::InferenceState(PrivateTag, void *state,
@@ -75,7 +107,8 @@ InferenceState::InferenceState(PrivateTag, void *state,
       cleanup_fn_(nullptr), begin_compute_fn_(nullptr),
       set_output_allocator_fn_(nullptr), flush_op_profile_fn_(nullptr),
       add_cpu_profile_fn_(nullptr), kv_mirror_begin_fn_(nullptr),
-      kv_mirror_finish_fn_(nullptr) {
+      kv_mirror_finish_fn_(nullptr), device_alloc_fn_(nullptr),
+      device_free_fn_(nullptr) {
   resolveEntryPoints(*artifact_);
 
   MY_LOG(2) << "begin_compute symbol "
@@ -111,7 +144,8 @@ InferenceState::InferenceState(PrivateTag, void *state,
 std::unique_ptr<InferenceState>
 InferenceState::create(const std::vector<uint8_t> &artifact_bytes,
                        morphizen::FileSystem *fs,
-                       const hipdnn_ep_init_config *config, ArtifactKind kind) {
+                       const hipdnn_ep_init_config *config, ArtifactKind kind,
+                       std::string *error) {
   auto t0 = timing_now();
   auto t_prev = t0;
 
@@ -126,11 +160,17 @@ InferenceState::create(const std::vector<uint8_t> &artifact_bytes,
   auto artifact = LoadedArtifact::createInMemory(artifact_bytes, kind,
                                                  "model_compiled", &load_err);
   if (!artifact) {
-    LOG(FATAL) << "InferenceState::create: failed to load " << kind_name
-               << " artifact: " << load_err
-               << " (per-model artifact malformed, or required external "
-                  "symbols -- kernels / HIP runtime / CRT -- could not be "
-                  "resolved in the EP DLL process).";
+    const std::string message =
+        std::string("InferenceState::create: failed to load ") + kind_name +
+        " artifact: " + load_err +
+        " (per-model artifact malformed, or required external symbols -- "
+        "kernels / HIP runtime / CRT -- could not be resolved in the EP DLL "
+        "process).";
+    if (error) {
+      *error = message;
+      return nullptr;
+    }
+    LOG(FATAL) << message;
   }
 
   TIMING_LOG("[Session] LoadedArtifact::createInMemory (parse + JIT-init / "
@@ -139,7 +179,9 @@ InferenceState::create(const std::vector<uint8_t> &artifact_bytes,
 
   // The inference_init lookup also triggers ORC's lazy codegen for the host
   // wrappers (LLVM IR), so this also covers first-symbol materialization.
-  void *state = runInit(*artifact, fs, config);
+  void *state = runInit(*artifact, fs, config, error);
+  if (!state && error)
+    return nullptr;
 
   TIMING_LOG("[Session] inference_init (lookup + lazy codegen): %.3fs\n",
              record_elapsed(t_prev));
@@ -238,6 +280,33 @@ int InferenceState::kv_mirror_finish() const {
     return 0;
   }
   return kv_mirror_finish_fn_(state_);
+}
+
+int InferenceState::device_alloc(void **ptr, size_t size) const {
+  if (device_alloc_fn_ && device_free_fn_ && state_) {
+    return device_alloc_fn_(state_, ptr, size);
+  }
+#ifdef HIPDNN_EP_LINK_HIP_HOST
+  return static_cast<int>(hipMalloc(ptr, size));
+#else
+  (void)ptr;
+  (void)size;
+  return -1;
+#endif
+}
+
+int InferenceState::device_free(void *ptr) const {
+  if (!ptr) {
+    return 0;
+  }
+  if (device_alloc_fn_ && device_free_fn_ && state_) {
+    return device_free_fn_(state_, ptr);
+  }
+#ifdef HIPDNN_EP_LINK_HIP_HOST
+  return static_cast<int>(hipFree(ptr));
+#else
+  return -1;
+#endif
 }
 
 // First-field cast onto RuntimeState (see runtime_state_internal.h).

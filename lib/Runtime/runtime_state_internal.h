@@ -437,8 +437,9 @@ struct RuntimeState {
 // hipMalloc/hipFree semantics, including the device synchronization on free.
 // The QMoE expert slot pools and resident tables live for the whole session
 // and are hipMalloc'd directly, not through these.
-hipError_t hipdnn_ep_state_device_alloc(RuntimeState *state, void **ptr,
-                                        size_t size);
-hipError_t hipdnn_ep_state_device_free(RuntimeState *state, void *ptr);
+extern "C" HIPDNN_EP_RT_EXPORT hipError_t
+hipdnn_ep_state_device_alloc(RuntimeState *state, void **ptr, size_t size);
+extern "C" HIPDNN_EP_RT_EXPORT hipError_t
+hipdnn_ep_state_device_free(RuntimeState *state, void *ptr);
 
 #endif // HIPDNN_EP_RUNTIME_STATE_INTERNAL_H

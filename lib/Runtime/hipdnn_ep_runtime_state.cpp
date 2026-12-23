@@ -184,8 +184,11 @@ void destroy_transient_arena(RuntimeState *state) {
 }
 } // namespace
 
-hipError_t hipdnn_ep_state_device_alloc(RuntimeState *state, void **ptr,
-                                        size_t size) {
+static_assert(sizeof(hipError_t) == sizeof(int),
+              "hipError_t must be ABI-compatible with int for EP lookup");
+
+extern "C" HIPDNN_EP_RT_EXPORT hipError_t
+hipdnn_ep_state_device_alloc(RuntimeState *state, void **ptr, size_t size) {
   auto *a =
       state ? static_cast<TransientArena *>(state->transient_arena) : nullptr;
   if (!a)
@@ -203,7 +206,8 @@ hipError_t hipdnn_ep_state_device_alloc(RuntimeState *state, void **ptr,
   return err;
 }
 
-hipError_t hipdnn_ep_state_device_free(RuntimeState *state, void *ptr) {
+extern "C" HIPDNN_EP_RT_EXPORT hipError_t
+hipdnn_ep_state_device_free(RuntimeState *state, void *ptr) {
   if (!ptr)
     return hipSuccess;
   auto *a =
