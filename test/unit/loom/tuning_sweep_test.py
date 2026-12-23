@@ -692,7 +692,9 @@ def main():
     args = parser.parse_args()
     tool = args.sweep / "sweep.py"
     with tempfile.TemporaryDirectory() as tmp:
-        work = Path(tmp)
+        # Resolved like the sweep's settings resolve their paths, so the
+        # stand-in runner's path matches (Windows temp paths may be 8.3 names).
+        work = Path(tmp).resolve()
         check_plan(tool, work)
         check_indices(args.sweep)
         check_selection(tool, work)
