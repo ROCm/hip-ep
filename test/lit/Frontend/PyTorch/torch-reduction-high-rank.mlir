@@ -59,6 +59,22 @@ func.func @all_rank5(%x: !torch.vtensor<[1,2,3,4,5],i1>) -> !torch.vtensor<[],i1
   return %r : !torch.vtensor<[],i1>
 }
 
+// The rank-five count of false elements compares flat, since the comparison
+// kernel broadcasts only up to rank four.
+// CHECK-LABEL: func.func @all_dim_rank5_keepdim
+// CHECK: [[SUM:%.+]] = hip.reduce_sum
+// CHECK-SAME: outs({{.*}} : tensor<1x1x3x4x5xi64>)
+// CHECK: [[FLAT:%.+]] = tensor.collapse_shape [[SUM]] {{\[}}[0, 1, 2, 3, 4]] : tensor<1x1x3x4x5xi64> into tensor<60xi64>
+// CHECK: [[EQ:%.+]] = hip.equal({{.*}}) ins([[FLAT]], {{.*}} : tensor<60xi64>, tensor<i64>) outs({{.*}} : tensor<60xi1>)
+// CHECK: tensor.expand_shape [[EQ]] {{\[}}[0, 1, 2, 3, 4]] output_shape [1, 1, 3, 4, 5] : tensor<60xi1> into tensor<1x1x3x4x5xi1>
+// CHECK-NOT: torch.
+func.func @all_dim_rank5_keepdim(%x: !torch.vtensor<[1,2,3,4,5],i1>) -> !torch.vtensor<[1,1,3,4,5],i1> {
+  %dim = torch.constant.int 1
+  %keep = torch.constant.bool true
+  %r = torch.aten.all.dim %x, %dim, %keep : !torch.vtensor<[1,2,3,4,5],i1>, !torch.int, !torch.bool -> !torch.vtensor<[1,1,3,4,5],i1>
+  return %r : !torch.vtensor<[1,1,3,4,5],i1>
+}
+
 // CHECK-LABEL: func.func @cumsum_rank5
 // CHECK: hip.cumsum
 // CHECK-NOT: torch.
