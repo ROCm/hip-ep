@@ -34,8 +34,10 @@ endif()
 
 # Download <url> to <dest> through a temporary file, so an interrupted download
 # never leaves a truncated file where a later configure would take it as done.
+# The lock keeps configures that share a download cache off the same temporary
+# file. ERROR_HINT is appended to the message of a failed download.
 function(_hipdnn_download url dest)
-  cmake_parse_arguments(PARSE_ARGV 2 _dl "" "" "HTTPHEADER")
+  cmake_parse_arguments(PARSE_ARGV 2 _dl "SHOW_PROGRESS" "ERROR_HINT" "HTTPHEADER")
   get_filename_component(_dir "${dest}" DIRECTORY)
   file(MAKE_DIRECTORY "${_dir}")
   file(LOCK "${dest}.lock" GUARD FUNCTION)
@@ -47,11 +49,15 @@ function(_hipdnn_download url dest)
   foreach(_h IN LISTS _dl_HTTPHEADER)
     list(APPEND _headers HTTPHEADER "${_h}")
   endforeach()
-  file(DOWNLOAD "${url}" "${_tmp}" ${_headers} STATUS _status)
+  set(_progress "")
+  if(_dl_SHOW_PROGRESS)
+    set(_progress SHOW_PROGRESS)
+  endif()
+  file(DOWNLOAD "${url}" "${_tmp}" ${_headers} ${_progress} STATUS _status)
   list(GET _status 0 _code)
   if(NOT _code EQUAL 0)
     file(REMOVE "${_tmp}")
-    message(FATAL_ERROR "Download of ${url} failed: ${_status}")
+    message(FATAL_ERROR "Download of ${url} failed: ${_status}. ${_dl_ERROR_HINT}")
   endif()
   file(RENAME "${_tmp}" "${dest}")
 endfunction()
@@ -61,9 +67,10 @@ endfunction()
 # the archive-based FetchContent_Declare calls (ours and rocmlirTriton's) build.
 # When a cache or a token is available the archive is downloaded here, through
 # the authenticated REST tarball endpoint when GITHUB_TOKEN is set, and
-# <out_var> becomes a file:// base pointing at it. Only a full commit hash is
-# kept in HIPDNN_EP_DOWNLOAD_CACHE: a branch or tag can move, so it is
-# downloaded into the build tree instead.
+# <out_var> becomes the local directory that holds it. That is a plain path, not
+# a file:// URL: CMake strips "file://" and would look for "/C:/..." on Windows.
+# Only a full commit hash is kept in HIPDNN_EP_DOWNLOAD_CACHE: a branch or tag can
+# move, so it is downloaded into the build tree instead.
 function(hipdnn_github_archive_base repo_url ref out_var)
   string(REGEX REPLACE "\\.git$" "" _repo "${repo_url}")
   set(_token "$ENV{GITHUB_TOKEN}")
@@ -98,11 +105,7 @@ function(hipdnn_github_archive_base repo_url ref out_var)
     message(STATUS "Using cached ${_archive}")
   endif()
   file(TO_CMAKE_PATH "${_base}" _base)
-  if(_base MATCHES "^/")
-    set(${out_var} "file://${_base}" PARENT_SCOPE)
-  else()
-    set(${out_var} "file:///${_base}" PARENT_SCOPE)
-  endif()
+  set(${out_var} "${_base}" PARENT_SCOPE)
 endfunction()
 
 # hip-ep uses none of the ROCm runner, and leaving it on breaks the configure:
@@ -277,15 +280,8 @@ if(NOT BUILD_MOCK_RUNTIME)
       set(_therock_tgz "${_therock_tgz_dir}/${_therock_base}.tar.gz")
       if(NOT EXISTS "${_therock_tgz}")
         message(STATUS "THEROCK_DIST not provided; downloading ${_therock_url}")
-        file(MAKE_DIRECTORY "${_therock_tgz_dir}")
-        file(DOWNLOAD "${_therock_url}" "${_therock_tgz}.part" SHOW_PROGRESS STATUS _therock_dl)
-        list(GET _therock_dl 0 _therock_dl_code)
-        if(NOT _therock_dl_code EQUAL 0)
-          file(REMOVE "${_therock_tgz}.part")
-          message(FATAL_ERROR "TheRock download failed (${_therock_dl}). "
-            "Set -DTHEROCK_DIST=/path/to/therock to use a local SDK instead.")
-        endif()
-        file(RENAME "${_therock_tgz}.part" "${_therock_tgz}")
+        _hipdnn_download("${_therock_url}" "${_therock_tgz}" SHOW_PROGRESS
+          ERROR_HINT "Set -DTHEROCK_DIST=/path/to/therock to use a local SDK instead.")
       else()
         message(STATUS "Using cached ${_therock_tgz}")
       endif()
@@ -583,7 +579,7 @@ if(ENABLE_ROCMLIRTRITON)
   # triton_amd_codegen, and defaults both to branch tips. FORCE so an existing
   # cache picks up a bump.
   # Both are fetched as "<repository>/archive/<commit>.tar.gz"; the base may be
-  # a file:// copy prefetched by hipdnn_github_archive_base.
+  # a local copy prefetched by hipdnn_github_archive_base.
   hipdnn_github_archive_base("${DEP_URL_triton}" "${DEP_HASH_triton}"
                              _triton_archive_base)
   hipdnn_github_archive_base("${DEP_URL_amd_codegen_llvm}"
