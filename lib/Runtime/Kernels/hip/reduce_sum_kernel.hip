@@ -4,6 +4,7 @@
  */
 
 #include "hip_custom_kernels.h"
+#include "reduce_rows.h"
 #include "debug_log.h"
 
 #include <hip/hip_runtime.h>
@@ -320,25 +321,6 @@ __global__ void reduce_float_strided_kernel(const T* __restrict__ x,
   }
 }
 
-// Block-wide sum via warp shuffles; the result is valid in thread 0. `lds`
-// must hold one float per warp (at most 32 for a 1024-thread block).
-__device__ __forceinline__ float reduce_block_sum(float v, float* lds) {
-  for (int off = warpSize / 2; off > 0; off >>= 1)
-    v += __shfl_down(v, off);
-  const int lane = threadIdx.x % warpSize;
-  const int wid = threadIdx.x / warpSize;
-  if (lane == 0)
-    lds[wid] = v;
-  __syncthreads();
-  const int nw = (blockDim.x + warpSize - 1) / warpSize;
-  v = (threadIdx.x < nw) ? lds[threadIdx.x] : 0.f;
-  if (wid == 0) {
-    for (int off = warpSize / 2; off > 0; off >>= 1)
-      v += __shfl_down(v, off);
-  }
-  return v;
-}
-
 // Rows reduce: x is [outer, R]. Block (row = blockIdx.x, chunk = blockIdx.y)
 // sums elements [chunk * chunkLen, min(R, (chunk + 1) * chunkLen)) of its row.
 // With one chunk per row the result is written directly; otherwise the fp32
@@ -541,13 +523,7 @@ int launch_reduce_rows(hipStream_t stream, const T* x, T* y, float* scratch,
     chunks = 1;
     chunk_len = R;
   }
-  // The shuffle reductions use warpSize (32 or 64 depending on the device), so a
-  // block must span at least one full 64-lane wave; fewer threads would make
-  // the offset-32 step read lanes that do not exist on wave64 devices.
-  const int block =
-      chunks > 1 ? 256
-                 : std::max(64, std::min<int>(256, reduce_pow2_ceil((R + VEC - 1) /
-                                                                  VEC)));
+  const int block = chunks > 1 ? 256 : reduce_row_block_size(R, VEC);
   CUSTOM_KERNELS_DEBUG_LOG("[custom_kernels] reduce: rows vec=%d "
                            "block=%d chunks=%lld outer=%lld\n",
                            VEC, block, (long long)chunks, (long long)outer);

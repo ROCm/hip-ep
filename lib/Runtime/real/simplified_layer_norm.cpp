@@ -78,11 +78,14 @@ static bool rmsNormShapeOk(const char *who, int64_t input_num_elements,
   return true;
 }
 
-int wrap_rms_norm(RuntimeState *state, void *input, void *scale, void *output,
-                  int64_t input_num_elements, int64_t scale_num_elements,
-                  int64_t norm_num_elements, int64_t input_dtype,
-                  int64_t scale_dtype, int64_t output_dtype, int64_t axis,
-                  float epsilon, int64_t stash_type) {
+using RmsNormKernel = decltype(&hip_rms_norm);
+
+static int runRmsNorm(const char *who, RmsNormKernel kernel,
+                      RuntimeState *state, void *input, void *scale,
+                      void *output, int64_t input_num_elements,
+                      int64_t scale_num_elements, int64_t norm_num_elements,
+                      int64_t input_dtype, int64_t scale_dtype,
+                      int64_t output_dtype, float epsilon) {
   OP_PROFILE(
       "layernorm",
       [&] {
@@ -96,17 +99,11 @@ int wrap_rms_norm(RuntimeState *state, void *input, void *scale, void *output,
       },
       state);
 
-  // `axis` arrives already resolved as norm_num_elements (the lowering has the
-  // input shape and folds the two together). stash_type needs no handling: the
-  // kernel always accumulates in FP32, which is what stash_type = 1 asks for.
-  (void)axis;
-  (void)stash_type;
-
   if (!state || !input || !scale || !output) {
-    fprintf(stderr, "error: Invalid arguments to wrap_rms_norm\n");
+    fprintf(stderr, "error: Invalid arguments to %s\n", who);
     return -1;
   }
-  if (!rmsNormShapeOk("wrap_rms_norm", input_num_elements, scale_num_elements,
+  if (!rmsNormShapeOk(who, input_num_elements, scale_num_elements,
                       norm_num_elements))
     return -1;
 
@@ -115,9 +112,9 @@ int wrap_rms_norm(RuntimeState *state, void *input, void *scale, void *output,
   const int out_dt = floatDtypeForDatatype(output_dtype);
   if (in_dt < 0 || scale_dt < 0 || out_dt < 0) {
     fprintf(stderr,
-            "error: wrap_rms_norm: unsupported dtype in/scale/out="
+            "error: %s: unsupported dtype in/scale/out="
             "%lld/%lld/%lld (supported: fp16, fp32)\n",
-            (long long)input_dtype, (long long)scale_dtype,
+            who, (long long)input_dtype, (long long)scale_dtype,
             (long long)output_dtype);
     return -1;
   }
@@ -126,17 +123,46 @@ int wrap_rms_norm(RuntimeState *state, void *input, void *scale, void *output,
   const int64_t num_rows = input_num_elements / norm_size;
   const int64_t scale_rows = scale_num_elements / norm_size;
 
-  RUNTIME_DEBUG_LOG("[REAL] wrap_rms_norm: num_rows=%lld, norm_size=%lld, "
+  RUNTIME_DEBUG_LOG("[REAL] %s: num_rows=%lld, norm_size=%lld, "
                     "scale_rows=%lld, dtype in/scale/out=%lld/%lld/%lld, "
                     "epsilon=%e\n",
-                    (long long)num_rows, (long long)norm_size,
+                    who, (long long)num_rows, (long long)norm_size,
                     (long long)scale_rows, (long long)input_dtype,
                     (long long)scale_dtype, (long long)output_dtype,
                     (double)epsilon);
 
-  return hip_rms_norm(hipdnn_ep_state_get_stream(state), input, scale, output,
-                      num_rows, norm_size, scale_rows, epsilon, in_dt, scale_dt,
-                      out_dt);
+  return kernel(hipdnn_ep_state_get_stream(state), input, scale, output,
+                num_rows, norm_size, scale_rows, epsilon, in_dt, scale_dt,
+                out_dt);
+}
+
+// `axis` arrives already resolved as norm_num_elements (the lowering has the
+// input shape and folds the two together). stash_type needs no handling: the
+// kernels always accumulate in FP32, which is what stash_type = 1 asks for.
+int wrap_rms_norm(RuntimeState *state, void *input, void *scale, void *output,
+                  int64_t input_num_elements, int64_t scale_num_elements,
+                  int64_t norm_num_elements, int64_t input_dtype,
+                  int64_t scale_dtype, int64_t output_dtype, int64_t axis,
+                  float epsilon, int64_t stash_type) {
+  (void)axis;
+  (void)stash_type;
+  return runRmsNorm("wrap_rms_norm", hip_rms_norm, state, input, scale, output,
+                    input_num_elements, scale_num_elements, norm_num_elements,
+                    input_dtype, scale_dtype, output_dtype, epsilon);
+}
+
+int wrap_rms_norm_steps(RuntimeState *state, void *input, void *scale,
+                        void *output, int64_t input_num_elements,
+                        int64_t scale_num_elements, int64_t norm_num_elements,
+                        int64_t input_dtype, int64_t scale_dtype,
+                        int64_t output_dtype, int64_t axis, float epsilon,
+                        int64_t stash_type) {
+  (void)axis;
+  (void)stash_type;
+  return runRmsNorm("wrap_rms_norm_steps", hip_rms_norm_steps, state, input,
+                    scale, output, input_num_elements, scale_num_elements,
+                    norm_num_elements, input_dtype, scale_dtype, output_dtype,
+                    epsilon);
 }
 
 int wrap_gated_rms_norm(RuntimeState *state, void *input, void *scale,
