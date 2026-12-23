@@ -403,8 +403,10 @@ static LLVM::CallOp
 outlineStatusCheckChunk(ModuleOp module, LLVM::LLVMFuncOp graph,
                         OpBuilder &builder, Type i32, Type i64, Type ptr,
                         ArrayRef<LLVM::CallOp> chunkCalls, size_t chunkIdx) {
-  Operation *firstOp = chunkCalls.front().getOperation();
-  Operation *lastOp = chunkCalls.back().getOperation();
+  LLVM::CallOp firstCall = chunkCalls.front();
+  LLVM::CallOp lastCall = chunkCalls.back();
+  Operation *firstOp = firstCall.getOperation();
+  Operation *lastOp = lastCall.getOperation();
   Location loc = firstOp->getLoc();
 
   SmallVector<Operation *> rangeOps;
@@ -515,7 +517,8 @@ outlineStatusCheckChunk(ModuleOp module, LLVM::LLVMFuncOp graph,
 
   // Replace outside uses of live-outs with the reloaded values.
   for (size_t i = 0; i < liveOuts.size(); ++i) {
-    liveOuts[i].replaceUsesWithIf(reloadedOuts[i], [&](OpOperand &use) {
+    Value outVal = liveOuts[i];
+    outVal.replaceUsesWithIf(reloadedOuts[i], [&](OpOperand &use) {
       return !rangeSet.contains(use.getOwner());
     });
   }
@@ -525,8 +528,9 @@ outlineStatusCheckChunk(ModuleOp module, LLVM::LLVMFuncOp graph,
     op->moveBefore(helperEntry, helperEntry->end());
 
   for (size_t i = 0; i < liveIns.size(); ++i) {
+    Value inVal = liveIns[i];
     Value arg = helperEntry->getArgument(i);
-    liveIns[i].replaceUsesWithIf(
+    inVal.replaceUsesWithIf(
         arg, [&](OpOperand &use) { return rangeSet.contains(use.getOwner()); });
   }
 
