@@ -28,6 +28,8 @@
 #include "llvm/ADT/STLExtras.h"
 
 #include <algorithm>
+#include <cctype>
+#include <cmath>
 #include <functional>
 
 using namespace mlir;
@@ -818,20 +820,373 @@ class FlattenedArgExtremumLowering : public OpConversionPattern<TorchOp> {
   }
 };
 
+// Per-channel statistics over the spatial extent are group_norm with one
+// group per channel. Running statistics would be updated in place, so only the
+// form without them is rewritten.
+class InstanceNormLowering
+    : public OpConversionPattern<Torch::AtenInstanceNormOp> {
+  using OpConversionPattern::OpConversionPattern;
+  LogicalResult
+  matchAndRewrite(Torch::AtenInstanceNormOp op, OneToNOpAdaptor,
+                  ConversionPatternRewriter &rewriter) const override {
+    auto type = staticTorchTensor(op.getInput());
+    bool useInputStats;
+    if (!type || type.getSizes().size() < 3 ||
+        !isa<Torch::NoneType>(op.getRunningMean().getType()) ||
+        !isa<Torch::NoneType>(op.getRunningVar().getType()) ||
+        !matchPattern(op.getUseInputStats(),
+                      Torch::m_TorchConstantBool(&useInputStats)) ||
+        !useInputStats)
+      return rewriter.notifyMatchFailure(
+          op, "requires a static input normalized by its own statistics");
+    Location loc = op.getLoc();
+    rewriter.replaceOpWithNewOp<Torch::AtenGroupNormOp>(
+        op, op.getType(), op.getInput(),
+        torchInt(rewriter, loc, type.getSizes()[1]), op.getWeight(),
+        op.getBias(), op.getEps(), op.getCudnnEnabled());
+    return success();
+  }
+};
+
+bool constantScalar(Value value, double &result) {
+  int64_t integer;
+  if (matchPattern(value, Torch::m_TorchConstantInt(&integer)))
+    result = static_cast<double>(integer);
+  else if (!matchPattern(value, Torch::m_TorchConstantFloat(&result)))
+    return false;
+  return std::isfinite(result);
+}
+
+// baddbmm(self, a, b, beta, alpha) = beta * self + alpha * bmm(a, b). A zero
+// beta drops self, as torch does even for non-finite values in it.
+class BaddbmmLowering : public OpConversionPattern<Torch::AtenBaddbmmOp> {
+  using OpConversionPattern::OpConversionPattern;
+  LogicalResult
+  matchAndRewrite(Torch::AtenBaddbmmOp op, OneToNOpAdaptor,
+                  ConversionPatternRewriter &rewriter) const override {
+    auto resultType = staticTorchTensor(op.getResult());
+    auto selfType = staticTorchTensor(op.getSelf());
+    double beta, alpha;
+    if (!resultType || !selfType || !constantScalar(op.getBeta(), beta) ||
+        !constantScalar(op.getAlpha(), alpha))
+      return rewriter.notifyMatchFailure(
+          op, "requires static shapes and constant alpha and beta");
+    Location loc = op.getLoc();
+    auto scale = [&](Value tensor, Torch::ValueTensorType type,
+                     double factor) -> Value {
+      if (factor == 1.0)
+        return tensor;
+      return Torch::AtenMulScalarOp::create(
+          rewriter, loc, type, tensor,
+          Torch::ConstantFloatOp::create(rewriter, loc,
+                                         rewriter.getF64FloatAttr(factor)));
+    };
+    Value product = Torch::AtenBmmOp::create(rewriter, loc, resultType,
+                                             op.getBatch1(), op.getBatch2());
+    product = scale(product, resultType, alpha);
+    if (beta == 0.0) {
+      rewriter.replaceOp(op, product);
+      return success();
+    }
+    Value addend = scale(op.getSelf(), selfType, beta);
+    rewriter.replaceOpWithNewOp<Torch::AtenAddTensorOp>(
+        op, resultType, product, addend, torchInt(rewriter, loc, 1));
+    return success();
+  }
+};
+
+// Contraction of two tensors whose dimensions carry integer labels, as
+// permute + view to [batch, M, K] x [batch, K, N], one matmul, then view and
+// permute to `out`. A label in both operands and not in `out` is contracted;
+// a label in only one operand must appear in `out`.
+FailureOr<Value> contractLabeled(ConversionPatternRewriter &rewriter,
+                                 Location loc, Value a,
+                                 ArrayRef<int64_t> labelsA, Value b,
+                                 ArrayRef<int64_t> labelsB,
+                                 ArrayRef<int64_t> out) {
+  auto typeA = staticTorchTensor(a), typeB = staticTorchTensor(b);
+  if (!typeA || !typeB || typeA.getDtype() != typeB.getDtype() ||
+      typeA.getSizes().size() != labelsA.size() ||
+      typeB.getSizes().size() != labelsB.size())
+    return failure();
+  auto has = [](ArrayRef<int64_t> labels, int64_t label) {
+    return llvm::is_contained(labels, label);
+  };
+  auto distinct = [](ArrayRef<int64_t> labels) {
+    SmallVector<int64_t> sorted(labels);
+    llvm::sort(sorted);
+    return llvm::adjacent_find(sorted) == sorted.end();
+  };
+  // A rank-0 result is declined: the 1x1 product collapsed to rank 0 fails the
+  // runtime output-shape check.
+  if (out.empty() || !distinct(labelsA) || !distinct(labelsB) || !distinct(out))
+    return failure();
+  auto sizeOf = [&](int64_t label) -> int64_t {
+    for (auto [l, s] : llvm::zip(labelsA, typeA.getSizes()))
+      if (l == label)
+        return s;
+    for (auto [l, s] : llvm::zip(labelsB, typeB.getSizes()))
+      if (l == label)
+        return s;
+    return -1;
+  };
+  SmallVector<int64_t> batch, contracted, onlyA, onlyB;
+  for (int64_t label : labelsA) {
+    if (has(labelsB, label)) {
+      if (typeA.getSizes()[llvm::find(labelsA, label) - labelsA.begin()] !=
+          typeB.getSizes()[llvm::find(labelsB, label) - labelsB.begin()])
+        return failure();
+      (has(out, label) ? batch : contracted).push_back(label);
+    } else {
+      if (!has(out, label))
+        return failure();
+      onlyA.push_back(label);
+    }
+  }
+  for (int64_t label : labelsB)
+    if (!has(labelsA, label)) {
+      if (!has(out, label))
+        return failure();
+      onlyB.push_back(label);
+    }
+  if (batch.size() + onlyA.size() + onlyB.size() != out.size())
+    return failure();
+
+  auto product = [&](ArrayRef<int64_t> labels) {
+    int64_t count = 1;
+    for (int64_t label : labels)
+      count *= sizeOf(label);
+    return count;
+  };
+  auto sizesOf = [&](ArrayRef<int64_t> labels) {
+    SmallVector<int64_t> sizes;
+    for (int64_t label : labels)
+      sizes.push_back(sizeOf(label));
+    return sizes;
+  };
+  // Permutes `value` (labelled `labels`) into `order`, skipping the identity.
+  auto arrange = [&](Value value, Torch::ValueTensorType type,
+                     ArrayRef<int64_t> labels,
+                     ArrayRef<int64_t> order) -> Value {
+    SmallVector<int64_t> permutation;
+    for (int64_t label : order)
+      permutation.push_back(llvm::find(labels, label) - labels.begin());
+    if (llvm::equal(permutation, llvm::seq<int64_t>(0, permutation.size())))
+      return value;
+    return Torch::AtenPermuteOp::create(rewriter, loc,
+                                        withSizes(type, sizesOf(order)), value,
+                                        intList(rewriter, loc, permutation));
+  };
+  auto reshape = [&](Value value, Torch::ValueTensorType type,
+                     ArrayRef<int64_t> sizes) -> Value {
+    if (llvm::equal(cast<Torch::ValueTensorType>(value.getType()).getSizes(),
+                    sizes))
+      return value;
+    return Torch::AtenViewOp::create(rewriter, loc, withSizes(type, sizes),
+                                     value, intList(rewriter, loc, sizes));
+  };
+
+  SmallVector<int64_t> orderA = batch, orderB = batch;
+  orderA.append(onlyA);
+  orderA.append(contracted);
+  orderB.append(contracted);
+  orderB.append(onlyB);
+  const int64_t B = product(batch), M = product(onlyA), K = product(contracted),
+                N = product(onlyB);
+  const bool batched = !batch.empty();
+  Value left = reshape(arrange(a, typeA, labelsA, orderA), typeA,
+                       batched ? SmallVector<int64_t>{B, M, K}
+                               : SmallVector<int64_t>{M, K});
+  Value right = reshape(arrange(b, typeA, labelsB, orderB), typeA,
+                        batched ? SmallVector<int64_t>{B, K, N}
+                                : SmallVector<int64_t>{K, N});
+  SmallVector<int64_t> matrixSizes =
+      batched ? SmallVector<int64_t>{B, M, N} : SmallVector<int64_t>{M, N};
+  Value matrix;
+  if (batched)
+    matrix = Torch::AtenBmmOp::create(
+        rewriter, loc, withSizes(typeA, matrixSizes), left, right);
+  else
+    matrix = Torch::AtenMmOp::create(
+        rewriter, loc, withSizes(typeA, matrixSizes), left, right);
+  SmallVector<int64_t> natural = batch;
+  natural.append(onlyA);
+  natural.append(onlyB);
+  Value unflattened = reshape(matrix, typeA, sizesOf(natural));
+  return arrange(unflattened, typeA, natural, out);
+}
+
+// einsum over one or two operands with an explicit constant equation, no
+// ellipsis and no repeated label within an operand.
+class EinsumLowering : public OpConversionPattern<Torch::AtenEinsumOp> {
+  using OpConversionPattern::OpConversionPattern;
+  LogicalResult
+  matchAndRewrite(Torch::AtenEinsumOp op, OneToNOpAdaptor,
+                  ConversionPatternRewriter &rewriter) const override {
+    std::string equation;
+    SmallVector<Value> operands;
+    auto list = op.getTensors().getDefiningOp<Torch::PrimListConstructOp>();
+    auto resultType = staticTorchTensor(op.getResult());
+    if (!matchPattern(op.getEquation(), Torch::m_TorchConstantStr(equation)) ||
+        !list || !resultType || list.getElements().empty() ||
+        list.getElements().size() > 2 ||
+        equation.find('.') != std::string::npos)
+      return rewriter.notifyMatchFailure(
+          op, "requires a constant equation over one or two operands");
+    llvm::append_range(operands, list.getElements());
+    equation.erase(std::remove(equation.begin(), equation.end(), ' '),
+                   equation.end());
+    size_t arrow = equation.find("->");
+    std::string inputs = equation.substr(0, arrow);
+    SmallVector<SmallVector<int64_t>> labels(1);
+    for (char c : inputs) {
+      if (c == ',')
+        labels.emplace_back();
+      else if (std::isalpha(static_cast<unsigned char>(c)))
+        labels.back().push_back(c);
+      else
+        return rewriter.notifyMatchFailure(op, "unsupported equation");
+    }
+    if (labels.size() != operands.size())
+      return rewriter.notifyMatchFailure(op, "operand count mismatch");
+    SmallVector<int64_t> out;
+    if (arrow == std::string::npos) {
+      // Implicit output: labels used once, in alphabetical order.
+      SmallVector<int64_t> all;
+      for (auto &operandLabels : labels)
+        llvm::append_range(all, operandLabels);
+      llvm::sort(all);
+      for (int64_t label : all)
+        if (llvm::count(all, label) == 1)
+          out.push_back(label);
+    } else {
+      for (char c : equation.substr(arrow + 2))
+        out.push_back(c);
+    }
+    Location loc = op.getLoc();
+    Value result;
+    if (operands.size() == 2) {
+      auto contracted = contractLabeled(rewriter, loc, operands[0], labels[0],
+                                        operands[1], labels[1], out);
+      if (failed(contracted))
+        return rewriter.notifyMatchFailure(op, "unsupported contraction");
+      result = *contracted;
+    } else {
+      auto type = staticTorchTensor(operands[0]);
+      SmallVector<int64_t> sorted(labels[0]);
+      llvm::sort(sorted);
+      if (!type || llvm::adjacent_find(sorted) != sorted.end() ||
+          type.getSizes().size() != labels[0].size())
+        return rewriter.notifyMatchFailure(op, "unsupported single operand");
+      SmallVector<int64_t> dropped, kept;
+      for (auto [axis, label] : llvm::enumerate(labels[0]))
+        (llvm::is_contained(out, label) ? kept : dropped).push_back(axis);
+      result = operands[0];
+      SmallVector<int64_t> keptLabels;
+      for (int64_t axis : kept)
+        keptLabels.push_back(labels[0][axis]);
+      if (!dropped.empty()) {
+        SmallVector<int64_t> sizes;
+        for (int64_t axis : kept)
+          sizes.push_back(type.getSizes()[axis]);
+        result = Torch::AtenSumDimIntListOp::create(
+            rewriter, loc, withSizes(type, sizes), result,
+            intList(rewriter, loc, dropped), torchBool(rewriter, loc, false),
+            torchNone(rewriter, loc));
+      }
+      if (keptLabels.size() != out.size())
+        return rewriter.notifyMatchFailure(op, "output label not in input");
+      SmallVector<int64_t> permutation;
+      for (int64_t label : out) {
+        auto it = llvm::find(keptLabels, label);
+        if (it == keptLabels.end())
+          return rewriter.notifyMatchFailure(op, "output label not in input");
+        permutation.push_back(it - keptLabels.begin());
+      }
+      if (!llvm::equal(permutation, llvm::seq<int64_t>(0, permutation.size())))
+        result =
+            Torch::AtenPermuteOp::create(rewriter, loc, resultType, result,
+                                         intList(rewriter, loc, permutation));
+    }
+    if (!llvm::equal(cast<Torch::ValueTensorType>(result.getType()).getSizes(),
+                     resultType.getSizes()))
+      return rewriter.notifyMatchFailure(op, "result shape mismatch");
+    rewriter.replaceOp(op, result);
+    return success();
+  }
+};
+
+// tensordot(a, b, dims_a, dims_b): contract the listed dimensions; the result
+// is the free dimensions of a followed by those of b.
+class TensordotOperatorLowering
+    : public OpConversionPattern<Torch::OperatorOp> {
+  using OpConversionPattern::OpConversionPattern;
+  LogicalResult
+  matchAndRewrite(Torch::OperatorOp op, OneToNOpAdaptor,
+                  ConversionPatternRewriter &rewriter) const override {
+    if (!hip::pytorch::matchAtenOperator(op, "aten.tensordot", 4, 1))
+      return failure();
+    Value a = op->getOperand(0), b = op->getOperand(1);
+    auto typeA = staticTorchTensor(a), typeB = staticTorchTensor(b);
+    auto resultType = staticTorchTensor(op->getResult(0));
+    SmallVector<int64_t> dimsA, dimsB;
+    if (!typeA || !typeB || !resultType ||
+        !matchPattern(op->getOperand(2),
+                      Torch::m_TorchListOfConstantInts(dimsA)) ||
+        !matchPattern(op->getOperand(3),
+                      Torch::m_TorchListOfConstantInts(dimsB)) ||
+        dimsA.size() != dimsB.size())
+      return rewriter.notifyMatchFailure(op, "requires constant dims lists");
+    int64_t rankA = typeA.getSizes().size(), rankB = typeB.getSizes().size();
+    for (int64_t &d : dimsA)
+      d = Torch::toPositiveDim(d, rankA);
+    for (int64_t &d : dimsB)
+      d = Torch::toPositiveDim(d, rankB);
+    if (llvm::any_of(dimsA,
+                     [&](int64_t d) { return !Torch::isValidDim(d, rankA); }) ||
+        llvm::any_of(dimsB,
+                     [&](int64_t d) { return !Torch::isValidDim(d, rankB); }))
+      return rewriter.notifyMatchFailure(op, "dim out of range");
+    SmallVector<int64_t> labelsA(rankA), labelsB(rankB), out;
+    int64_t next = 0;
+    for (int64_t axis : llvm::seq<int64_t>(0, rankA))
+      labelsA[axis] = next++;
+    for (int64_t axis : llvm::seq<int64_t>(0, rankB))
+      labelsB[axis] = next++;
+    for (auto [da, db] : llvm::zip(dimsA, dimsB))
+      labelsB[db] = labelsA[da];
+    for (int64_t axis : llvm::seq<int64_t>(0, rankA))
+      if (!llvm::is_contained(dimsA, axis))
+        out.push_back(labelsA[axis]);
+    for (int64_t axis : llvm::seq<int64_t>(0, rankB))
+      if (!llvm::is_contained(dimsB, axis))
+        out.push_back(labelsB[axis]);
+    auto result =
+        contractLabeled(rewriter, op.getLoc(), a, labelsA, b, labelsB, out);
+    if (failed(result) ||
+        !llvm::equal(cast<Torch::ValueTensorType>(result->getType()).getSizes(),
+                     resultType.getSizes()))
+      return rewriter.notifyMatchFailure(op, "unsupported contraction");
+    rewriter.replaceOp(op, *result);
+    return success();
+  }
+};
+
 } // namespace
 
 void mlir::hip::pytorch::populateOperatorDecompositionPatterns(
     RewritePatternSet &patterns, const TypeConverter &converter) {
-  patterns.add<ConcatOperatorLowering, WeightNormOperatorLowering,
-               DiffOperatorLowering, BatchNormNoTrainingOperatorLowering,
-               IndexAlongDimOperatorLowering<true>,
-               IndexAlongDimOperatorLowering<false>, UnsafeViewLowering,
-               SqueezeDimsOperatorLowering, VstackOperatorLowering,
-               HstackLowering, RepeatInterleaveLowering, LogsumexpLowering,
-               AnyLowering<Torch::AtenAnyOp, false>,
-               AnyLowering<Torch::AtenAnyDimOp, true>,
-               FlattenedArgExtremumLowering<Torch::AtenArgmaxOp>,
-               FlattenedArgExtremumLowering<Torch::AtenArgminOp>>(
+  patterns.add<
+      ConcatOperatorLowering, WeightNormOperatorLowering, DiffOperatorLowering,
+      BatchNormNoTrainingOperatorLowering, IndexAlongDimOperatorLowering<true>,
+      IndexAlongDimOperatorLowering<false>, UnsafeViewLowering,
+      SqueezeDimsOperatorLowering, VstackOperatorLowering, HstackLowering,
+      RepeatInterleaveLowering, LogsumexpLowering,
+      AnyLowering<Torch::AtenAnyOp, false>,
+      AnyLowering<Torch::AtenAnyDimOp, true>,
+      FlattenedArgExtremumLowering<Torch::AtenArgmaxOp>,
+      FlattenedArgExtremumLowering<Torch::AtenArgminOp>, InstanceNormLowering,
+      BaddbmmLowering, EinsumLowering, TensordotOperatorLowering>(
       converter, patterns.getContext());
   // Lower benefit: the literal-input variance folds in Reductions.cpp go first.
   patterns.add<
