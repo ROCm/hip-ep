@@ -11,6 +11,8 @@
 
 #include "PoolLifetimeAnalysis.h"
 
+#include "FunctionRoles.h"
+
 #include "mlir/Dialect/Arith/IR/Arith.h"
 #include "mlir/Dialect/Bufferization/IR/BufferViewFlowOpInterface.h"
 #include "mlir/Dialect/Bufferization/Transforms/BufferViewFlowAnalysis.h"
@@ -77,7 +79,7 @@ static LogicalResult checkSymbolUses(func::FuncOp fn,
     Operation *target =
         symbols.lookupNearestSymbolFrom(user, use.getSymbolRef());
     if (isa_and_nonnull<CallableOpInterface>(target) &&
-        !target->hasAttr("rock.kernel"))
+        !target->hasAttr(kRockKernelAttrName))
       return user->emitError("unmodeled function reference ")
              << use.getSymbolRef()
              << "; expected HipOutlinedCallOpInterface or CallOpInterface";
@@ -89,8 +91,7 @@ LogicalResult PoolLifetimeAnalysis::collectFunctions(ModuleOp module) {
   SymbolTableCollection symbols;
   DenseMap<Operation *, unsigned> indices;
   for (auto fn : module.getOps<func::FuncOp>()) {
-    // Device kernels are symbols for dispatch, not host pool owners.
-    if (fn.isExternal() || fn->hasAttr("rock.kernel"))
+    if (fn.isExternal() || fn->hasAttr(kRockKernelAttrName))
       continue;
     indices.try_emplace(fn, functions.size());
     functions.emplace_back().op = fn;
@@ -105,8 +106,9 @@ LogicalResult PoolLifetimeAnalysis::collectFunctions(ModuleOp module) {
                    "cannot analyze pool use of external or unresolved callee ")
                << name;
       Function &callee = functions[index->second];
-      if (callee.op.getSymName() == "main_graph")
-        return site->emitError("main_graph must be a pool planning root");
+      if (callee.op.getSymName() == kMainGraphName)
+        return site->emitError()
+               << kMainGraphName << " must be a pool planning root";
       fn.calls.push_back({site, index->second, isolated, unconditional, {}});
       ++callee.incoming;
       return success();

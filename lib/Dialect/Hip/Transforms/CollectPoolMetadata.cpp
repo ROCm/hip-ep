@@ -26,6 +26,7 @@
 //
 //===----------------------------------------------------------------------===//
 
+#include "FunctionRoles.h"
 #include "PoolMetadata.h"
 #include "hip/Dialect/Hip/IR/HipDialect.h"
 #include "hip/Dialect/Hip/Transforms/Passes.h"
@@ -47,7 +48,7 @@ struct CollectPoolMetadataPass
     : public impl::CollectPoolMetadataPassBase<CollectPoolMetadataPass> {
   void runOnOperation() override {
     ModuleOp module = getOperation();
-    auto entry = module.lookupSymbol<func::FuncOp>("main_graph");
+    auto entry = module.lookupSymbol<func::FuncOp>(kMainGraphName);
 
     // The module mirrors the entry function: copy what it has, drop the rest.
     for (llvm::StringRef name : kPoolMetadataAttrs) {
