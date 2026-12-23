@@ -121,7 +121,8 @@ def _projection_block(cin, mid, hw, stride):
     y = g.op("Relu", [g.op("Add", [main, shortcut])])
     t = g.conv(g.conv(y, 4 * mid, mid), mid, 4 * mid, relu=False)
     out = g.op("Relu", [g.op("Add", [t, y])])
-    return g.model(out, cin, hw, 4 * mid, hw // stride)
+    # A 1x1 conv of that stride without padding gives ceil(hw / stride) pixels.
+    return g.model(out, cin, hw, 4 * mid, -(-hw // stride))
 
 
 def _branch_module(cin, hw, concat_bound, two_readers):
