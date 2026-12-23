@@ -6,7 +6,9 @@ name: Build required
 
 # Tells the compile workflows whether this diff can change build output.
 # pull_request and merge_group set run=false only when every path is under
-# docs/, under site/, or a Markdown file. Callers then skip compile jobs.
+# docs/, under site/, or a Markdown file, or is the root CMakeLists.txt with
+# nothing changed but the version in project(). Callers then skip compile
+# jobs. The push to main still builds a version bump and uploads its artifacts.
 # The caller workflow still runs: a path filter on the workflow itself
 # would leave a required status check pending, and a skipped reusable
 # caller does not report its inner job name.
@@ -261,13 +263,25 @@ jobs:
             exit 0
           fi
 
+          # A bump of the project version is listed as @version-bump: exactly
+          # that one line of the root CMakeLists.txt, read from the patch. Any
+          # other edit of the file, or a missing patch, keeps the file name.
           if ! list=$(jq -r '
+            def version_bump:
+              .filename == "CMakeLists.txt" and .status == "modified"
+              and .additions == 1 and .deletions == 1
+              and ((.patch // "") | test(
+                "\n project[(]\n   onnx-hipdnn-ep\n"
+                + "-  VERSION [0-9]+[.][0-9]+[.][0-9]+\n"
+                + "[+]  VERSION [0-9]+[.][0-9]+[.][0-9]+\n"));
             if (.files | type) != "array" then
               "@invalid"
             elif (.files | length) >= 300 then
               "@truncated"
             else
-              .files[] | .filename, (.previous_filename // empty)
+              .files[]
+              | if version_bump then "@version-bump"
+                else .filename, (.previous_filename // empty) end
             end
           ' <<< "$json"); then
             echo "::warning::could not read compare payload; building"
@@ -310,7 +324,7 @@ jobs:
           while IFS= read -r f; do
             [ -z "$f" ] && continue
             case "$f" in
-              docs/*|site/*|*.md) ;;
+              docs/*|site/*|*.md|@version-bump) ;;
               *)
                 code+="$f"$'\n'
                 if is_loom_input "$f"; then
@@ -339,7 +353,7 @@ jobs:
             echo "RMT inputs changed: $rmt"
             build "$loom" "$rmt" "$gpu"
           else
-            echo "Documentation and site changes only; skipping compile"
+            echo "Documentation, site or project version only; skipping compile"
             printf '%s\n' "$list"
             skip
           fi
