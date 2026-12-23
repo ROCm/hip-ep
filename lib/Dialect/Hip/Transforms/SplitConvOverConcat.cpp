@@ -161,8 +161,8 @@ struct SplitConvOverConcatPass
         !isStaticRank4(weights) || !isStaticRank4(output) ||
         conv.getGroup() != 1 || conv->getNumResults() != 1)
       return std::nullopt;
-    // A conv the sibling merge wrote, or a half of an earlier split: its form
-    // is decided.
+    // A conv the add merge wrote over a concat it built, or a half of an
+    // earlier split: its form is decided.
     if (isDerived(conv))
       return std::nullopt;
     // The extra rounding is that of the element type the kernels compute

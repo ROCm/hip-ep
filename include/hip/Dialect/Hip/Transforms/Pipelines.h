@@ -223,6 +223,11 @@ struct RocMlirFusionExtraOptions {
   /// Their channels-last-gate: the channels-last layout is on, so the gate
   /// reads the set's lists for that layout.
   bool winogradChannelsLastGate = false;
+  /// The structural conv merges of ConvFusion.h: hip-merge-conv-add, and
+  /// the shared-reader members of hip-merge-sibling-matmuls.
+  /// hip-split-conv-over-concat then runs last whatever `concatSplit` says,
+  /// to remove the derived marks.
+  bool convFusion = false;
   /// The passes that can report what they did print it.
   bool verbose = false;
 };

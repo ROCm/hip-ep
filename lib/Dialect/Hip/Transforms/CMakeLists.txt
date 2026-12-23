@@ -80,6 +80,7 @@ add_library(HipDialectTransforms STATIC
   MergeSiblingMatmuls.cpp
   HoistPointwiseOverViews.cpp
   SplitConvOverConcat.cpp
+  MergeConvAdd.cpp
   ConvLayoutParams.cpp
   WinogradConv.cpp
   WinogradGuardInputs.cpp

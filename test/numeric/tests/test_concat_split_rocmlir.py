@@ -242,14 +242,15 @@ class TestConcatSplit:
             )
             if (
                 kernel == 3
-                and upsample
                 and _whole_conv_is_winograd(params, ca + cb, cout, h, w)
-                and not has_view_reads(params)
+                and (not upsample or not has_view_reads(params))
             ):
                 # The whole conv is a Winograd conv on this GPU, and split, a
-                # half would not be one: the upsampled piece is a view, which
-                # a Winograd conv reads only where the set lists the view
-                # reads. So it stays whole as a Winograd conv. Where the
+                # half would not be one: without the upsample both pieces read
+                # channel slices of one merged sibling conv, which a Winograd
+                # conv does not read; with it, the upsampled piece is a view,
+                # which a Winograd conv reads only where the set lists the
+                # view reads. So it stays whole as a Winograd conv. Where the
                 # set's gate runs the whole conv direct (or the GPU has no
                 # Winograd by default), it is split.
                 assert _concat_ops(on[1]) > 0, (

@@ -260,7 +260,8 @@ struct LayoutFeatures {
   bool viewUp2 = false;
   // The structural parts, on with the layout on every arch: KYXC filters,
   // the ops that carry a channels-last tensor (pad, resize, tiling pool, the
-  // absorbed nearest-upsample view of a reader) and the concat split.
+  // absorbed nearest-upsample view of a reader), the concat split and the
+  // conv merges around an add and a concat.
   bool structural = false;
 
   // hip-winograd-conv's view-read option.
@@ -791,6 +792,7 @@ bool CompilerDriver::runMLIRPasses(
       extraOpts.winogradViewRead = features.viewReadKinds();
       extraOpts.winogradViewMinSpatial = channelsLast.minSpatial;
       extraOpts.concatSplit = features.structural;
+      extraOpts.convFusion = features.structural;
       extraOpts.layoutParams = features.layoutParams;
       extraOpts.winogradChannelsLastGate = features.winogradLayout;
       extraOpts.verbose = hip_env_is_on("HIPDNN_EP_ROCMLIR_VERBOSE");

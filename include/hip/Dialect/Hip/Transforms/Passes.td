@@ -728,6 +728,55 @@ def DecomposeConvTransposePass
   ];
 }
 
+def MergeConvAddPass
+    : Pass<"hip-merge-conv-add", "mlir::func::FuncOp"> {
+  let summary = "Run the sum of two convs as one conv of the channel concat of their inputs";
+  let description = [{
+    A convolution is linear in its input channels:
+    `conv(a, Wa, ba) + conv(b, Wb, bb) = conv(concat(a, b), [Wa | Wb], ba + bb)`.
+    The pass rewrites a `hip.add` of two ungrouped `hip.conv` results, each
+    read by the add alone, with constant filters and biases, a batch of 1 and
+    equal kernel shape, pads, dilations and result type, into one conv over
+    the channel concat of the two inputs (the `tensor.insert_slice` chain the
+    importer writes). Equal strides are kept. Two 1x1 convs without padding
+    whose strides differ (the projection shortcut of a residual block) run
+    with stride 1 over the inputs sampled at their strides
+    (`tensor.extract_slice` with that step).
+
+    The sum is accumulated once, and the bias `ba + bb` is rounded once, so
+    the result is not bit-identical to the two convs.
+
+    The pass rewrites every site of that form; nothing is priced. Its guards
+    are structural. The concat copies no whole tensor: an input read at
+    stride 1 must be one that its producer writes into the concat in place
+    (a kernel result of a batch of 1 that no other concat owns). A view, a
+    function argument or a constant would be copied, and such a site is left
+    alone. An input read through a step view is stored as sampled. The
+    channels of each input fill whole `vector-bytes` loads, the type condition
+    of a channels-last tensor and of a piece of the concat split: a concat of
+    another width could never be stored channels-last and would take an input
+    that can out of that layout. The concat and the merged filter stay below
+    2^31 bytes, the range of the kernels' 32-bit offsets.
+
+    The pass is the inverse of `hip-split-conv-over-concat`. The conv it
+    writes carries the derived mark (`hip.fusion_derived`), which keeps that
+    pass from splitting it again, and a conv with the mark is not merged.
+
+    The pass runs first in the rocMLIR fusion passes, before
+    `hip-merge-sibling-matmuls`, so that it sees the convs of the model and
+    not the slices of a merged group.
+  }];
+  let options = [
+    Option<"vectorBytes", "vector-bytes", "int64_t", /*default=*/"16",
+           "Each input's channels must fill whole loads of this many bytes; "
+           "0: any channel count">,
+    Option<"verbose", "verbose", "bool", /*default=*/"false",
+           "Print each site: merged, or the guard that keeps it">
+  ];
+  let dependentDialects = ["mlir::hip::HipDialect",
+                           "mlir::tensor::TensorDialect"];
+}
+
 def SplitConvOverConcatPass
     : Pass<"hip-split-conv-over-concat", "mlir::func::FuncOp"> {
   let summary = "Run a conv of a two-input channel concat as one conv per input";
@@ -771,12 +820,14 @@ def SplitConvOverConcatPass
     that pass's own eligibility (winogradConvEligible) about the halves as
     they are after the split.
 
-    A conv that carries the derived mark (`hip.fusion_derived`: a conv the
-    sibling merge wrote, or a half of an earlier split) is left alone, and
-    both halves of a split get the mark. With `strip-derived` the pass removes
+    The pass is the inverse of `hip-merge-conv-add`. A conv that carries the
+    derived mark (`hip.fusion_derived`: written by that pass, or a half of an
+    earlier split) is left alone, and both halves of a split get the mark, so
+    a site never goes back and forth. With `strip-derived` the pass removes
     every mark of the function when it is done.
 
-    The pass runs after `hip-merge-sibling-matmuls` and before `hip-winograd-conv` in the rocMLIR fusion passes, only on
+    The pass runs after `hip-merge-conv-add` and `hip-merge-sibling-matmuls`
+    and before `hip-winograd-conv` in the rocMLIR fusion passes, only on
     request.
   }];
   let options = [
@@ -803,7 +854,8 @@ def SplitConvOverConcatPass
            "Split; false: the pass only removes the derived marks "
            "(strip-derived)">,
     Option<"stripDerived", "strip-derived", "bool", /*default=*/"false",
-           "Remove the derived marks of the function at the end">,
+           "Remove the derived marks of the function at the end: this is the "
+           "last pass of the conv rewrites around a concat and an add">,
     Option<"verbose", "verbose", "bool", /*default=*/"false",
            "Print each split, and the number of convs split per function">
   ];
@@ -1952,8 +2004,18 @@ def MergeSiblingMatmulsPass
     fusion then reads the slice in place. Any other reader, a graph output
     included, would copy it.
 
-    A conv with the derived mark (`hip.fusion_derived`) of
-    `hip-split-conv-over-concat` is no sibling. With `mark-derived` a merged
+    With `shared-readers` a conv also joins when the value its slice
+    replaces is read only by anchors, each directly and as data (the anchor
+    fusion reads the slice in place in every one of them), and by channel
+    concats (`tensor.insert_slice` of the whole tensor as a channel block, or
+    `hip.concat` on axis 1) of a batch of 1, which copy the slice: one
+    contiguous span. The pointwise ops between such a conv and those readers
+    must all move onto the merged result; otherwise the conv stays out, and
+    so does a conv with any other kind of reader. Nothing is priced. The
+    merged result and filter stay below 2^31 bytes.
+
+    A conv with the derived mark (`hip.fusion_derived`) of the conv rewrites
+    around a concat and an add is no sibling. With `mark-derived` a merged
     conv gets the mark, so that `hip-split-conv-over-concat`, which runs
     after this pass and removes the marks, does not split it.
 
@@ -1967,7 +2029,12 @@ def MergeSiblingMatmulsPass
            "Merge only siblings whose one reader is an anchor, through "
            "fusable views and pointwise ops">,
     Option<"markDerived", "mark-derived", "bool", /*default=*/"false",
-           "Put the derived mark on a merged conv">
+           "Put the derived mark on a merged conv">,
+    Option<"sharedReaders", "shared-readers", "bool", /*default=*/"false",
+           "With require-kernel-readers, a conv also joins that several "
+           "anchors read or that a channel concat copies">,
+    Option<"verbose", "verbose", "bool", /*default=*/"false",
+           "Print each merged conv group that has such a member">
   ];
   let dependentDialects = ["mlir::tensor::TensorDialect"];
 }

@@ -13,9 +13,9 @@ NHWC (HIPDNN_EP_ROCMLIR_CHANNELS_LAST=<min-spatial>); the cube
 case and a non-cube control must both match the CPU EP.
 
 HIPDNN_EP_ROCMLIR_CHANNELS_LAST is the one switch: with the layout on, every
-part of it is on (KYXC filters, the carriers, the concat split and, with
-Winograd, the channels-last store and load, the view reads and the odd
-class). Each class below builds a graph in which one part does
+part of it is on (KYXC filters, the carriers, the concat split, the conv
+merges and, with Winograd, the channels-last store and load, the view reads
+and the odd class). Each class below builds a graph in which one part does
 its work and compares the layout on with the layout off
 (HIPDNN_EP_ROCMLIR_CHANNELS_LAST=0): the values must agree, and the fusion
 report shows the edge.
