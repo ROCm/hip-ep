@@ -3,6 +3,8 @@
 
 func.decl pure @hip_decoder_traversal(%format: index) -> (index)
 func.decl pure @hip_decoder_workgroup_table(%format: index) -> (index, index, index)
+func.decl pure @hip_decoder_grouped_scale_grid(%format: index) -> (index, index)
+template.decl @hip.packed.f32.row_grouped_scale_grid(%n: index) -> (i1)
 func.decl pure @hip_iq_row_groups(%n: index, %paired: i1) -> (index)
 func.decl pure @hip_iq_row_first_column(%group: index, %wave: index, %paired: i1) -> (index)
 func.decl pure @hip_iq_row_waves() -> (index)
@@ -15,8 +17,10 @@ func.decl pure @hip_grouped_scale_row_partners(%n: index, %k: index, %blocks: in
 // Format, N, K, storage and arithmetic policy specialize before execution. Row count can be static or runtime.
 // Four wave64 groups cover four columns of one row. Stage the decoder's workgroup table
 // (hip_decoder_workgroup_table) before the column-tail guard: a group grid through the
-// 2048-byte view, or a sign-column grid of the table's size. Grouped-scale codebooks read
-// their global table and F32 row view. The command selects the separate scaled core when permitted.
+// 2048-byte view, or a sign-column grid of the table's size. Grouped-scale codebooks stage
+// their packed grid (hip_decoder_grouped_scale_grid) there too where the target prefers it
+// (hip.packed.f32.row_grouped_scale_grid) and read the F32 row view. The command selects
+// the separate scaled core when permitted.
 // Each live wave reduces its lane partials in F32, then lane zero stores the result without output narrowing.
 // HIP owns activations, weights and outputs. The selected shared contraction owns block tails and operand rounding.
 target.decl @hip_wave64
@@ -50,7 +54,8 @@ func.decl @hip_dot_sign_codebook_grid(%half_storage: i1, %small: i1, %grid_size:
 func.decl @hip_dot_grouped_scale(%partners: index, %transposed: i1, %half_storage: i1, %format: index, %k: index, %row: index, %col: index,
     %lane: index, %wave_width: index, %ps: index, %bs: index, %ts: index,
     %half_operands: i1, %a: buffer, %b: view<[%ps]xi8>,
-    %t: view<[%ts]xi8>) -> (f32)
+    %t: view<[%ts]xi8>, %staged_grid: i1, %grid_size: index,
+    %grid: view<[%grid_size]xi8>) -> (f32)
 func.decl @hip_dot_sign_codebook_grid_rows(%half_storage: i1, %small: i1, %grid_size: index, %k: index,
     %tile_rows: index, %live_rows: index, %row0: index, %col: index, %tile_begin: index, %tile_step: index,
     %lane: index, %wave_width: index, %ps: index, %bs: index, %ts: index,
@@ -116,6 +121,25 @@ func.def inline @hip_rows_f32(%half_storage: i1, %format: index, %n: index, %k: 
     %threads = index.mul %waves, %width : index
     func.call @hip_stage_sign_codebook_grid(%table_start, %table_bytes, %thread, %threads, %table_size, %tables, %sign_grid) : (index, index, index, index, index, view<[%table_size]xi8>, view<[%table_bytes]xi8>)
   }
+  // Where the target prefers it (hip.packed.f32.row_grouped_scale_grid),
+  // grouped-scale decoders read their packed grid (hip_decoder_grouped_scale_grid)
+  // from workgroup memory. Stage it, like the sign grid, before the column guard.
+  // Elsewhere the grid takes no workgroup memory and the lookups read the global codebook.
+  %grouped_grid_start, %grouped_grid_capacity = func.call pure @hip_decoder_grouped_scale_grid(%format) : (index) -> (index, index)
+  %grouped_grid_preferred = template.apply<@hip.packed.f32.row_grouped_scale_grid>(%n) : (index) -> (i1)
+  %no_grid = index.constant 0 : index
+  %grouped_grid_size = scf.select %grouped_grid_preferred, %grouped_grid_capacity, %no_grid : index
+  %grouped_grid_bytes = index.scale %grouped_grid_size, %byte : index, offset -> offset
+  %grouped_grid_buffer = buffer.alloca<workgroup> align(16) %grouped_grid_bytes : buffer
+  %grouped_grid = buffer.view %grouped_grid_buffer[%origin] : buffer -> view<[%grouped_grid_size]xi8>
+  %grouped_grid_traversal = index.constant 1 : index
+  %grouped_scale_format = index.cmp eq, %traversal, %grouped_grid_traversal : index
+  %stage_grouped_grid = scalar.andi %grouped_scale_format, %grouped_grid_preferred : i1
+  scf.if %stage_grouped_grid {
+    %thread = index.madd %wave, %width, %lane : index
+    %threads = index.mul %waves, %width : index
+    func.call @hip_stage_sign_codebook_grid(%grouped_grid_start, %grouped_grid_size, %thread, %threads, %table_size, %tables, %grouped_grid) : (index, index, index, index, index, view<[%table_size]xi8>, view<[%grouped_grid_size]xi8>)
+  }
   %paired = scalar.constant false : i1
   %col = func.call pure @hip_iq_row_first_column(%column_group, %wave, %paired) : (index, index, i1) -> (index)
   %valid = index.cmp ult, %col, %n : index
@@ -128,14 +152,15 @@ func.def inline @hip_rows_f32(%half_storage: i1, %format: index, %n: index, %k: 
       %grouped_scale = index.cmp eq, %traversal, %grouped_traversal : index
       %cached_group = scalar.ori %sign_group, %grouped_scale : i1
       %value = scf.if %cached_group -> (f32) {
-        // Grouped scales read the global grid; sign columns use the grid staged above.
+        // Sign columns read the grid staged above. Grouped scales read theirs
+        // where the target staged it, else the global codebook.
         %cached = scf.if %grouped_scale -> (f32) {
           // Only the reassociated F16-operand row may change its reduction tree.
           %blocks = index.div %k, %block_elements : index
           %scheduled = func.call pure @hip_grouped_scale_row_partners(%n, %k, %blocks, %width, %half_storage) : (index, index, index, index, i1) -> (index)
           %partners = scf.select %half_operands, %scheduled, %one : index
           %ordinary_layout = scalar.constant false : i1
-          %dot = func.call @hip_dot_grouped_scale(%partners, %ordinary_layout, %half_storage, %format, %k, %row, %col, %lane, %width, %packed_size, %block_bytes, %table_size, %half_operands, %a, %b, %tables) : (index, i1, i1, index, index, index, index, index, index, index, index, index, i1, buffer, view<[%packed_size]xi8>, view<[%table_size]xi8>) -> (f32)
+          %dot = func.call @hip_dot_grouped_scale(%partners, %ordinary_layout, %half_storage, %format, %k, %row, %col, %lane, %width, %packed_size, %block_bytes, %table_size, %half_operands, %a, %b, %tables, %grouped_grid_preferred, %grouped_grid_size, %grouped_grid) : (index, i1, i1, index, index, index, index, index, index, index, index, index, i1, buffer, view<[%packed_size]xi8>, view<[%table_size]xi8>, i1, index, view<[%grouped_grid_size]xi8>) -> (f32)
           scf.yield %dot : f32
         } else {
           %dot = func.call @hip_dot_sign_codebook_grid(%half_storage, %wide_signs, %table_bytes, %k, %row, %col, %lane, %width, %packed_size, %block_bytes, %table_size, %half_operands, %a, %b, %tables, %sign_grid) : (i1, i1, index, index, index, index, index, index, index, index, index, i1, buffer, view<[%packed_size]xi8>, view<[%table_size]xi8>, view<[%table_bytes]xi8>) -> (f32)
@@ -844,8 +869,10 @@ kernel.def target(@hip_wave64) @packed_matmul_rows_f32_codebook_columns(%m: inde
   %safe = index.min %column, %last : index
   %partial = scf.if %grouped_scale -> (f32) {
     %rounded_half = scalar.constant true : i1
+    // This kernel reads the global grid in its transposed half layout.
+    %global_grid = scalar.constant false : i1
     // Workgroup memory holds only the current row at offset zero.
-    %value = func.call @hip_dot_grouped_scale(%one, %rounded_half, %rounded_half, %format, %k, %zero, %safe, %local_lane, %lanes_per_col, %packed_size, %bs, %table_size, %rounded_half, %shared_a, %b, %tables) : (index, i1, i1, index, index, index, index, index, index, index, index, index, i1, buffer, view<[%packed_size]xi8>, view<[%table_size]xi8>) -> (f32)
+    %value = func.call @hip_dot_grouped_scale(%one, %rounded_half, %rounded_half, %format, %k, %zero, %safe, %local_lane, %lanes_per_col, %packed_size, %bs, %table_size, %rounded_half, %shared_a, %b, %tables, %global_grid, %table_size, %tables) : (index, i1, i1, index, index, index, index, index, index, index, index, index, i1, buffer, view<[%packed_size]xi8>, view<[%table_size]xi8>, i1, index, view<[%table_size]xi8>) -> (f32)
     scf.yield %value : f32
   } else {
     %value = func.call @hip_dot_codebook_subwave(%format, %k, %safe, %local_lane, %packed_size, %bs, %table_size, %shared_a, %b, %tables) : (index, index, index, index, index, index, index, buffer, view<[%packed_size]xi8>, view<[%table_size]xi8>) -> (f32)

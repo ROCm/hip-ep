@@ -552,6 +552,25 @@ single source of truth for LLVM/MLIR/LLD, protobuf, flatbuffers, ONNX Runtime
 and TheRock. To move to a newer version, edit the relevant line there; the next
 configure picks it up (rebuilding from source, or re-resolving from your prefix).
 
+### Download cache and GitHub rate limits
+
+Configure downloads the TheRock SDK and, when needed, the GitHub source archives
+of LLVM, Triton and the AMD code-generation LLVM. Two optional environment
+variables change how:
+
+| Variable | Effect |
+|---|---|
+| `HIPDNN_EP_DOWNLOAD_CACHE` | Directory that keeps these archives across build trees. A pinned archive is downloaded once and reused by every later configure, including after `--clean`. Archives pinned to a full commit hash and the TheRock SDK are kept; an archive named by a branch or tag is not, because it can move. |
+| `GITHUB_TOKEN` | Downloads the GitHub source archives through the authenticated REST tarball endpoint. Anonymous downloads from an address that many machines share can fail with HTTP 429; authenticated ones use the token's own quota. Any token that can read public repositories works. |
+
+With neither set, configure downloads into the build tree as before. The
+Windows CI build jobs set both, with the cache under the runner's tool cache;
+the Linux RMT build sets only `GITHUB_TOKEN`.
+
+With either set, a GitHub source-archive download that hits a rate limit, a
+server error or a network error is retried up to three times, over about two
+minutes. The TheRock SDK download always retries this way.
+
 ## Troubleshooting
 
 ### CMake builds LLVM from source unexpectedly (slow cold configure)
