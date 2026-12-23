@@ -10,7 +10,10 @@
 
 //--- rows-in-blocks.mlir
 // A run of rows, four a block, split into the blocks (a sparse attention's
-// keys pooled): the blocks are the rows over four.
+// keys pooled): the blocks are the rows over four. The result is sized by that
+// value, not a shape tensor: a collapse and an expansion, which bufferize to
+// views rather than a memref.reshape whose extents the host reads back from a
+// buffer.
 
 #rows = #ggml.layout<ne = [8, 4*s0, 1, 1], nb = [4, 32, 128*s0, 128*s0], offset = 0>
 #blocks = #ggml.layout<ne = [8, 4, 1*s0, 1], nb = [4, 32, 128, 128*s0], offset = 0>
@@ -21,9 +24,12 @@ module attributes {ggml.symbols = [{inputs = [{dimension = 1 : i64, input = "row
 // ROWS-IN-BLOCKS-DAG: %[[C2:.*]] = arith.constant 2 : index
 // ROWS-IN-BLOCKS-DAG: %[[C4:.*]] = arith.constant 4 : index
 // ROWS-IN-BLOCKS: %[[EXTENT:.*]] = tensor.dim %[[ROWS]], %[[C2]]
-// ROWS-IN-BLOCKS: arith.divui %[[EXTENT]], %[[C4]]
-// ROWS-IN-BLOCKS: tensor.reshape %[[ROWS]]
-// ROWS-IN-BLOCKS-SAME: -> tensor<1x?x4x8xf32>
+// ROWS-IN-BLOCKS: %[[BLOCKS:.*]] = arith.divui %[[EXTENT]], %[[C4]]
+// ROWS-IN-BLOCKS: %[[FLAT:.*]] = tensor.collapse_shape %[[ROWS]] {{\[}}[0, 1, 2, 3]]
+// ROWS-IN-BLOCKS-SAME: tensor<1x1x?x8xf32> into tensor<?xf32>
+// ROWS-IN-BLOCKS: tensor.expand_shape %[[FLAT]] {{\[}}[0, 1, 2, 3]] output_shape [1, %[[BLOCKS]], 4, 8]
+// ROWS-IN-BLOCKS-SAME: tensor<?xf32> into tensor<1x?x4x8xf32>
+// ROWS-IN-BLOCKS-NOT: tensor.reshape
 // ROWS-IN-BLOCKS-NOT: ggml.
 func.func @rows_in_blocks(%rows: tensor<1x1x?x8xf32, #rows> {ggml.source_name = "rows"})
     -> tensor<1x?x4x8xf32, #blocks> {

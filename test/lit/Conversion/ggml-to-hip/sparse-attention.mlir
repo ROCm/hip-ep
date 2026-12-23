@@ -108,7 +108,8 @@ func.func @blocks(%mask: tensor<1x1x1x8xf16, #mask>,
 
 // As many rows as the step has, and blocks of as many members as they have:
 // the members, gathered a pick a row, are reshaped to a row's cells though
-// both types read `?x?`.
+// both types read `?x?`, as a collapse and an expansion sized by those
+// extents.
 
 #mask = #ggml.layout<ne = [8, 1, 1, 1], nb = [2, 16, 16, 16], offset = 0>
 #picks = #ggml.layout<ne = [3, 1*s0, 1, 1], nb = [4, 12, 12*s0, 12*s0], offset = 0>
@@ -119,8 +120,10 @@ module attributes {ggml.symbols = [{inputs = [{dimension = 1 : i64, input = "pic
 // CHECK-LABEL: func.func @dynamic_rows(
 // CHECK: %[[MEMBERS:.*]] = hip.gather
 // CHECK-SAME: : tensor<?x?xi32>
-// CHECK: tensor.reshape %[[MEMBERS]]
-// CHECK-SAME: (tensor<?x?xi32>, tensor<2xi64>) -> tensor<?x?xi32>
+// CHECK: %[[FLAT:.*]] = tensor.collapse_shape %[[MEMBERS]] {{\[}}[0, 1]]
+// CHECK-SAME: tensor<?x?xi32> into tensor<?xi32>
+// CHECK: tensor.expand_shape %[[FLAT]] {{\[}}[0, 1]]
+// CHECK-SAME: tensor<?xi32> into tensor<?x?xi32>
 // CHECK: hip.scatter_elements
 func.func @dynamic_rows(%mask: tensor<1x1x1x8xf16, #mask>,
                         %picks: tensor<1x1x?x3xi32, #picks> {ggml.source_name = "picks"},
