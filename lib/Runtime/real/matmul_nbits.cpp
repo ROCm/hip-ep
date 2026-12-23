@@ -22,6 +22,7 @@
 #include <cstdio>
 #include <cstring>
 #include <mutex>
+#include <string>
 #include <unordered_map>
 #include <utility>
 #include <vector>
@@ -241,11 +242,19 @@ struct MatmulNbitsState : OpStateT<MatmulNbitsState> {
   std::mutex scale_mu;
   std::unordered_map<const void *, std::pair<void *, size_t>> scale_fp16;
 
+  // Shared scratch buffer for dynamic u4 -> fp16 dequant on RDNA prefill
+  // (bounded to one matrix at a time instead of caching every weight in fp16).
+  std::mutex dq_mu;
+  void *dq_scratch = nullptr;
+  size_t dq_scratch_bytes = 0;
+
   ~MatmulNbitsState() {
     for (auto &[k, v] : b_fp16)
       hipFree(v.first);
     for (auto &[k, v] : scale_fp16)
       hipFree(v.first);
+    if (dq_scratch)
+      hipFree(dq_scratch);
   }
 };
 
@@ -400,6 +409,110 @@ uint64_t prefill_shape_key(int64_t M, int64_t N, int64_t K) {
          (static_cast<uint64_t>(K) & 0x3FFFFF);
 }
 
+// HIPDNN_RDNA_PREFILL_FIXED_ALGO=0 turns off the per-shape algo table and the
+// narrow-tail merge below, leaving hipBLASLt's default algo everywhere.
+bool rdna_prefill_fixed_algo_enabled() {
+  static const bool enabled = []() {
+    const char *env = std::getenv("HIPDNN_RDNA_PREFILL_FIXED_ALGO");
+    return !env || env[0] != '0';
+  }();
+  return enabled;
+}
+
+// hipBLASLt's default algo is up to 4-7x slower than the best one for some
+// small-N or small-K prefill shapes on gfx1151. Each entry names the solution
+// that measured fastest with cold caches over the listed M range. The choice
+// depends only on the shape, so the output stays reproducible. Solutions are
+// matched by name because their indices change between library versions; the
+// ISA token keeps the table off every other device.
+struct FixedAlgoRule {
+  int64_t n_min, n_max, k, m_min;
+  const char *tokens[6];
+};
+constexpr FixedAlgoRule kFixedAlgoRules[] = {
+    {2048, 2048, 512, 256,
+     {"_MT256x64x32_", "_LDSB0_", "_MIWT4_4_", "_PGR0_PLR0_", "_SIA1_",
+      "_WG64_2_1_"}},
+    {256, 272, 8192, 256,
+     {"_MT64x32x64_", "_LDSB0_", "_MIWT2_1_", "_PGR2_PLR1_", "_SIA1_",
+      "_WG32_4_1_"}},
+    {256, 272, 2048, 1024,
+     {"_MT64x32x64_", "_LDSB0_", "_MIWT2_1_", "_PGR2_PLR1_", "_SIA1_",
+      "_WG32_4_1_"}},
+    {512, 656, 2048, 1024,
+     {"_MT128x64x64_", "_LDSB1_", "_MIWT4_2_", "_PGR2_PLR1_", "_SIA3_",
+      "_WG32_4_1_"}},
+};
+
+// Finds the table's algo for this shape. Returns false (use the default algo)
+// when no rule applies or the library has no supported match.
+bool find_fixed_prefill_algo(hipblasLtHandle_t handle,
+                             hipblasLtMatmulDesc_t desc,
+                             hipblasLtMatrixLayout_t matA,
+                             hipblasLtMatrixLayout_t matB,
+                             hipblasLtMatrixLayout_t matD, int64_t M, int64_t N,
+                             int64_t K, MatmulNbitsState::PrefillAlgo &out) {
+  if (!rdna_prefill_fixed_algo_enabled())
+    return false;
+  constexpr size_t kRules = sizeof(kFixedAlgoRules) / sizeof(FixedAlgoRule);
+  size_t rule = 0;
+  for (; rule < kRules; ++rule) {
+    const FixedAlgoRule &r = kFixedAlgoRules[rule];
+    if (N >= r.n_min && N <= r.n_max && K == r.k && M >= r.m_min)
+      break;
+  }
+  if (rule == kRules)
+    return false;
+
+  // The enumeration does not depend on the shape: do it once per process.
+  static std::mutex mu;
+  static bool listed = false;
+  static std::vector<hipblasLtMatmulAlgo_t> matches[kRules];
+  std::lock_guard<std::mutex> lock(mu);
+  if (!listed) {
+    listed = true;
+    std::vector<hipblasLtMatmulHeuristicResult_t> all;
+    if (hipblaslt_ext::getAllAlgos(
+            handle, hipblaslt_ext::GemmType::HIPBLASLT_GEMM, HIPBLAS_OP_T,
+            HIPBLAS_OP_N, HIP_R_16F, HIP_R_16F, HIP_R_16F, HIP_R_16F,
+            HIPBLAS_COMPUTE_32F, all) == HIPBLAS_STATUS_SUCCESS) {
+      for (auto &a : all) {
+        const std::string name =
+            hipblaslt_ext::getSolutionNameFromAlgo(handle, a.algo);
+        // strstr, not std::string::find: the JIT that loads this runtime cannot
+        // resolve the MSVC STL's vectorized search helpers.
+        if (!std::strstr(name.c_str(), "_ISA1151_") ||
+            !std::strstr(name.c_str(), "_Bias_HA_S_SAV_"))
+          continue;
+        for (size_t i = 0; i < kRules; ++i) {
+          bool ok = true;
+          for (const char *t : kFixedAlgoRules[i].tokens)
+            ok = ok && std::strstr(name.c_str(), t) != nullptr;
+          if (ok)
+            matches[i].push_back(a.algo);
+        }
+      }
+    }
+  }
+
+  const float alpha = 1.0f, beta = 0.0f;
+  int best = -1;
+  for (auto &algo : matches[rule]) {
+    size_t need = 0;
+    const int index = hipblaslt_ext::getIndexFromAlgo(algo);
+    if ((best >= 0 && index >= best) ||
+        hipblaslt_ext::matmulIsAlgoSupported(handle, desc, &alpha, matA, matB,
+                                             &beta, matD, matD, algo,
+                                             need) != HIPBLAS_STATUS_SUCCESS)
+      continue;
+    best = index;
+    out.algo = algo;
+    out.ws = need;
+    out.has_algo = true;
+  }
+  return best >= 0;
+}
+
 // Y[M,N] (row-major, fp16) = A[M,K] @ Bfp16[N,K]^T + (bias[N]).
 //
 // hipBLASLt is column-major, so we compute D = Y^T = [N,M] col-major:
@@ -409,10 +522,15 @@ uint64_t prefill_shape_key(int64_t M, int64_t N, int64_t K) {
 //   D           : col-major [N,M] ld=N == row-major Y[M,N]
 // clang-format on
 // A per-output-channel bias[N] is the per-row vector of D -> BIAS epilogue.
+// deterministic_default_algo: skip timing-based algo selection and use the fixed
+// per-shape table, or hipBLASLt's default algo for shapes not in it. Timed selection can pick a candidate whose fp16
+// output differs enough to flip greedy decode tokens run-to-run, so the RDNA
+// path opts into the fixed choice for reproducible output.
 int matmul_nbits_prefill_hipblaslt(MatmulNbitsState *mst, RuntimeState *state,
                                    const void *A, const void *Bfp16,
                                    const void *bias, void *Y, int64_t M,
-                                   int64_t N, int64_t K) {
+                                   int64_t N, int64_t K,
+                                   bool deterministic_default_algo = false) {
   hipblasLtHandle_t handle =
       static_cast<hipblasLtHandle_t>(hipdnn_ep_state_get_hipblas_handle(state));
   hipStream_t stream =
@@ -465,6 +583,12 @@ int matmul_nbits_prefill_hipblaslt(MatmulNbitsState *mst, RuntimeState *state,
     if (it != mst->prefill_algos.end()) {
       chosen = it->second;
       have_algo = chosen.has_algo;
+    } else if (deterministic_default_algo) {
+      // Fixed choice, no timing-based selection (see signature note).
+      chosen = MatmulNbitsState::PrefillAlgo{};
+      have_algo = find_fixed_prefill_algo(handle, desc, matA, matB, matD, M, N,
+                                          K, chosen);
+      mst->prefill_algos.emplace(key, chosen);
     } else {
       // Cold miss: collect candidates (perf-ranked heuristic first, then the
       // full enumeration as a fallback) and benchmark them into a scratch
@@ -720,6 +844,31 @@ int wrap_matmul_nbits(RuntimeState *state, int op_state_slot, const void *A,
 
 namespace {
 
+bool rdna_prefill_blaslt_enabled() {
+  static const bool enabled = []() {
+    const char *env = std::getenv("HIPDNN_RDNA_PREFILL_BLASLT");
+    return !env || env[0] != '0';
+  }();
+  return enabled;
+}
+
+// Grows the instance's u4 -> fp16 dequant scratch. nullptr if it can't.
+void *ensure_dq_scratch(MatmulNbitsState *mst, size_t need) {
+  std::lock_guard<std::mutex> lk(mst->dq_mu);
+  if (mst->dq_scratch_bytes < need) {
+    if (mst->dq_scratch) {
+      hipFree(mst->dq_scratch);
+      mst->dq_scratch = nullptr;
+      mst->dq_scratch_bytes = 0;
+    }
+    if (hipMalloc(&mst->dq_scratch, need) == hipSuccess)
+      mst->dq_scratch_bytes = need;
+    else
+      mst->dq_scratch = nullptr;
+  }
+  return mst->dq_scratch;
+}
+
 int run_matmul_nbits(RuntimeState *state, int op_state_slot, const void *A,
                      const void *B, const void *scales, const void *zero_points,
                      const void *g_idx, const void *bias, void *output,
@@ -940,6 +1089,45 @@ int run_matmul_nbits(RuntimeState *state, int op_state_slot, const void *A,
     }
     // Any miss (no op-state, alloc failure, unsupported zp) falls through to
     // the general kernel dispatch below.
+  }
+
+  // RDNA large-M prefill fast path (on by default; HIPDNN_RDNA_PREFILL_BLASLT=0
+  // disables): dynamically dequantize B -> fp16 into a single shared scratch
+  // buffer and run hipBLASLt fp16 GEMM with the fixed default algo (~30-34 TF
+  // vs ~18-22 TF for fused int4 WMMA on gfx1151). Only enabled for large M/N
+  // where the O(N*K) dequant cost is amortized by the O(M*N*K) GEMM.
+  if (rdna_prefill_blaslt_enabled() && !hipdnn_device_is_wave64() && bits == 4 &&
+      batch_count == 1 && (K % 32 == 0) && M >= 256 && N >= 256 &&
+      elem_size == 2 && block_size > 0 && (K % block_size == 0)) {
+    const size_t need = static_cast<size_t>(N) * static_cast<size_t>(K) * 2;
+    if (need <= 128ULL * 1024 * 1024) {
+      const void *zeros_fp16 = nullptr;
+      bool zeros_ok = true;
+      if (zero_points) {
+        if (zp_elem_size == 2)
+          zeros_fp16 = zero_points;
+        else if (pre_zp_fp16)
+          zeros_fp16 = pre_zp_fp16;
+        else
+          zeros_ok = false;
+      }
+      if (zeros_ok) {
+        MatmulNbitsState *mst =
+            MatmulNbitsState::get_op_state(state, op_state_slot);
+        if (mst) {
+          void *dst = ensure_dq_scratch(mst, need);
+          if (dst) {
+            hip_matmul_nbits_dequant_b_fp16(
+                stream, B, scales, zeros_fp16, dst, static_cast<int>(N),
+                static_cast<int>(K), static_cast<int>(block_size));
+            result = matmul_nbits_prefill_hipblaslt(
+                mst, state, A, dst, bias, output, M, N, K,
+                /*deterministic_default_algo=*/true);
+            goto cleanup;
+          }
+        }
+      }
+    }
   }
 
   // RDNA int4 WMMA prefill against a row-padded B, for the K values where the

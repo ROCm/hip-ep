@@ -34,6 +34,7 @@
 
 #include "hip/Dialect/Hip/IR/HipDialect.h"
 
+#include "mlir/Dialect/Arith/IR/Arith.h"
 #include "mlir/Dialect/Tensor/IR/Tensor.h"
 #include "mlir/IR/BuiltinTypes.h"
 #include "mlir/IR/PatternMatch.h"
@@ -170,11 +171,157 @@ struct ScaledMaskedSoftmaxFusion
   }
 };
 
+/// True when `op` has exactly the permutation `perm`.
+bool hasPerm(mlir::hip::TransposeOp op, llvm::ArrayRef<int64_t> perm) {
+  auto attr = op.getPerm();
+  if (attr.size() != perm.size())
+    return false;
+  for (size_t i = 0; i < perm.size(); ++i)
+    if (mlir::cast<mlir::IntegerAttr>(attr[i]).getInt() != perm[i])
+      return false;
+  return true;
+}
+
+/// hip.transpose of `input` with `perm`, shape-inferred from `input`.
+mlir::Value emitTranspose(mlir::PatternRewriter &rewriter, mlir::Location loc,
+                          mlir::Value ctx, mlir::Value input,
+                          llvm::ArrayRef<int64_t> perm) {
+  auto inType = mlir::cast<mlir::RankedTensorType>(input.getType());
+  llvm::SmallVector<int64_t> shape;
+  llvm::SmallVector<mlir::Value> dyn;
+  for (int64_t p : perm)
+    shape.push_back(inType.getDimSize(p));
+  for (size_t i = 0; i < perm.size(); ++i)
+    if (mlir::ShapedType::isDynamic(shape[i]))
+      dyn.push_back(mlir::tensor::DimOp::create(rewriter, loc, input, perm[i]));
+  mlir::Value init = mlir::tensor::EmptyOp::create(
+      rewriter, loc, shape, inType.getElementType(), dyn);
+  auto transposed = mlir::hip::TransposeOp::create(
+      rewriter, loc, ctx, input, init, rewriter.getI64ArrayAttr(perm));
+  return transposed.getResult(0);
+}
+
+/// Collapse Q @ K_t -> hip.scaled_masked_softmax -> @ V into one
+/// hip.scaled_masked_attention (FlashAttention-2 WMMA) without materializing
+/// the [H, R, C] score/probability tensors.
+///
+/// The fused kernel takes K as [H, C, D] and V as [H, D, C]. Those are the
+/// orders WMMA reads without a scatter, and they are exactly the transposes
+/// that already exist in the graph (K: perm [1,2,0] of [S,H,D], V: perm
+/// [1,0,2]) with their permutations swapped, so no extra pass is added.
+struct ScaledMaskedAttentionFusion
+    : public mlir::OpRewritePattern<mlir::hip::MatmulOp> {
+  using OpRewritePattern::OpRewritePattern;
+
+  mlir::LogicalResult
+  matchAndRewrite(mlir::hip::MatmulOp pv,
+                  mlir::PatternRewriter &rewriter) const override {
+    if (pv.getTransA() || pv.getTransB())
+      return rewriter.notifyMatchFailure(pv, "pv matmul must be non-transposed");
+    auto sm = pv.getA().getDefiningOp<mlir::hip::ScaledMaskedSoftmaxOp>();
+    if (!sm)
+      return rewriter.notifyMatchFailure(pv, "lhs is not scaled_masked_softmax");
+    auto qk = sm.getInput().getDefiningOp<mlir::hip::MatmulOp>();
+    if (!qk || qk.getTransA() || qk.getTransB())
+      return rewriter.notifyMatchFailure(
+          pv, "softmax input is not non-transposed hip.matmul");
+
+    mlir::Value ctx = pv.getCtx();
+    if (!ctx || sm.getCtx() != ctx || qk.getCtx() != ctx)
+      return rewriter.notifyMatchFailure(pv, "ops must share a context");
+    if (!hasSingleValueUse(sm->getResult(0), pv) ||
+        !hasSingleValueUse(qk->getResult(0), sm))
+      return rewriter.notifyMatchFailure(
+          pv, "scores and probabilities must have one value use");
+    if (sm.getFill().convertToFloat() > -1e4f)
+      return rewriter.notifyMatchFailure(pv, "fill must represent -inf mask");
+
+    mlir::Value q = qk.getA();
+    mlir::Value kt = qk.getB();
+    mlir::Value v = pv.getB();
+    auto qType = mlir::dyn_cast<mlir::RankedTensorType>(q.getType());
+    auto ktType = mlir::dyn_cast<mlir::RankedTensorType>(kt.getType());
+    auto vType = mlir::dyn_cast<mlir::RankedTensorType>(v.getType());
+    auto oType =
+        mlir::dyn_cast<mlir::RankedTensorType>(pv->getResult(0).getType());
+    if (!qType || !ktType || !vType || !oType || qType.getRank() != 3 ||
+        ktType.getRank() != 3 || vType.getRank() != 3 || oType.getRank() != 3)
+      return rewriter.notifyMatchFailure(pv, "requires rank-3 [H, S, D]");
+    if (!qType.getElementType().isF16() || !ktType.getElementType().isF16() ||
+        !vType.getElementType().isF16() || !oType.getElementType().isF16())
+      return rewriter.notifyMatchFailure(pv, "requires f16");
+
+    int64_t d = qType.getDimSize(2);
+    if (mlir::ShapedType::isDynamic(d) || d <= 0 || d > 128 ||
+        ktType.getDimSize(1) != d || vType.getDimSize(2) != d ||
+        oType.getDimSize(2) != d)
+      return rewriter.notifyMatchFailure(pv, "requires static head_dim <= 128");
+
+    auto ktTr = kt.getDefiningOp<mlir::hip::TransposeOp>();
+    auto vTr = v.getDefiningOp<mlir::hip::TransposeOp>();
+    if (!ktTr || !hasPerm(ktTr, {1, 2, 0}) || !vTr || !hasPerm(vTr, {1, 0, 2}))
+      return rewriter.notifyMatchFailure(
+          pv, "K must be hip.transpose perm [1,2,0] and V perm [1,0,2]");
+    // K as [H,S,D] goes right after its transpose, which precedes every op
+    // that can query qk or sm. V as [H,D,S] feeds only the fused op.
+    rewriter.setInsertionPointAfter(ktTr);
+    mlir::Value kNat = emitTranspose(rewriter, ktTr.getLoc(), ctx,
+                                     ktTr.getInput(), {1, 0, 2});
+    rewriter.setInsertionPoint(pv);
+    mlir::Value vT =
+        emitTranspose(rewriter, pv.getLoc(), ctx, vTr.getInput(), {1, 2, 0});
+
+    // Retarget any tensor.dim queries on sm or qk so both become dead.
+    auto retarget3d = [&](mlir::Value oldVal) {
+      for (mlir::OpOperand &use :
+           llvm::make_early_inc_range(oldVal.getUses())) {
+        auto dimOp = mlir::dyn_cast<mlir::tensor::DimOp>(use.getOwner());
+        if (!dimOp || dimOp.getSource() != oldVal)
+          continue;
+        auto idx = dimOp.getConstantIndex();
+        if (!idx)
+          continue;
+        if (*idx == 0) {
+          rewriter.modifyOpInPlace(dimOp, [&] { dimOp.getSourceMutable().assign(q); });
+        } else if (*idx == 1) {
+          rewriter.modifyOpInPlace(dimOp, [&] { dimOp.getSourceMutable().assign(q); });
+        } else if (*idx == 2) {
+          rewriter.setInsertionPoint(dimOp);
+          auto c1 = mlir::arith::ConstantIndexOp::create(
+              rewriter, dimOp.getLoc(), 1);
+          rewriter.modifyOpInPlace(dimOp, [&] {
+            dimOp.getSourceMutable().assign(kNat);
+            dimOp.getIndexMutable().assign(c1);
+          });
+        }
+      }
+    };
+    retarget3d(sm->getResult(0));
+    retarget3d(qk->getResult(0));
+
+    rewriter.setInsertionPoint(pv);
+    auto fused = mlir::hip::ScaledMaskedAttentionOp::create(
+        rewriter, pv.getLoc(), oType, ctx, q, kNat, vT, sm.getRowIds(),
+        sm.getColIds(), pv.getOutput(), sm.getScaleAttr());
+    rewriter.replaceOp(pv, fused.getResult(0));
+    if (sm->use_empty())
+      rewriter.eraseOp(sm);
+    if (qk->use_empty())
+      rewriter.eraseOp(qk);
+    if (ktTr->use_empty())
+      rewriter.eraseOp(ktTr);
+    if (vTr->use_empty())
+      rewriter.eraseOp(vTr);
+    return mlir::success();
+  }
+};
+
 } // namespace
 
 void populateScaledMaskedSoftmaxFusionPattern(mlir::RewritePatternSet &patterns,
                                               mlir::PatternBenefit benefit) {
-  patterns.add<ScaledMaskedSoftmaxFusion>(patterns.getContext(), benefit);
+  patterns.add<ScaledMaskedSoftmaxFusion, ScaledMaskedAttentionFusion>(
+      patterns.getContext(), benefit);
 }
 
 } // namespace fusion_transform

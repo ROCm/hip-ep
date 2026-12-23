@@ -146,17 +146,29 @@ static int hipdnn_ep_qmoe_run(
   // experts whose fc1 weights are under kGroupedSmallExpertBytes only above
   // kGroupedTallMinAvgRowsSmall; otherwise those experts stay in the 32-row
   // class.
+  // The 64-row direct-B class alone (no LDS-staged tile) already pays off for
+  // small experts above kGroupedWideMinAvgRowsSmall, with its tiles split:
+  // an expert runs as full 64-row tiles plus one 16-, 32- or 64-row tile for
+  // the rest, so it reads its weights once per 64 rows with no more Matrix
+  // Core work than the 32-row tiles (1977-token natural-text
+  // prefill: fc1 8% and fc2 4% faster; unsplit 64-row tiles waste rows on
+  // experts just past a multiple of 64 and gain only 2.5% on fc1).
   constexpr int64_t kGroupedTallMinAvgRows = 16;
   constexpr int64_t kGroupedTallMinAvgRowsSmall = 64;
+  constexpr int64_t kGroupedWideMinAvgRowsSmall = 32;
   constexpr int64_t kGroupedSmallExpertBytes = int64_t{3} << 19;
   const int64_t fc1_expert_bytes =
       fusion_inter * hidden_size * expert_weight_bits / 8;
-  const int64_t min_avg_rows = fc1_expert_bytes < kGroupedSmallExpertBytes
-                                   ? kGroupedTallMinAvgRowsSmall
-                                   : kGroupedTallMinAvgRows;
+  const bool small_experts = fc1_expert_bytes < kGroupedSmallExpertBytes;
+  const int64_t min_avg_rows =
+      small_experts ? kGroupedTallMinAvgRowsSmall : kGroupedTallMinAvgRows;
   // Rows per routed expert: under offload num_experts counts slot rows, most
   // of which a call leaves empty.
   const bool many_rows = routed_rows > min_avg_rows * routing_experts;
+  const bool wide_rows =
+      many_rows ||
+      (small_experts &&
+       routed_rows > kGroupedWideMinAvgRowsSmall * routing_experts);
   auto grouped_fits = [&](int64_t tile_rows) {
     return hip_matmul_nbits_wmma_smallm_grouped_supported(
                -1, tile_rows, fusion_inter, hidden_size, expert_weight_bits,
@@ -169,7 +181,7 @@ static int hipdnn_ep_qmoe_run(
   const bool grouped =
       num_tokens > 1 && grouped_fits(16) && grouped_fits(32) &&
       (HIP_QMOE_MAX_ROW_TILE_CLASSES + 1) * num_experts * 4 <= 65536;
-  const bool wide = grouped && many_rows && grouped_fits(64);
+  const bool wide = grouped && wide_rows && grouped_fits(64);
   const bool tall =
       grouped && many_rows && !fc1_zero_points && !fc2_zero_points &&
       hip_matmul_nbits_wmma_tiled_grouped_supported(fusion_inter, hidden_size,
@@ -195,7 +207,9 @@ static int hipdnn_ep_qmoe_run(
       tile_classes[num_tile_classes++] = {
           kGroupedTallRows, -1, HIP_MATMUL_NBITS_TILED_GROUPED_ROWS, true};
   }
-  // List capacities (see hip_qmoe_build_row_tile_classes).
+  // The small-expert 64-row class splits its experts' tiles (see above).
+  const bool split_tiles = wide && !many_rows;
+  // List capacities (see hip_qmoe_build_row_tile_classes and its _split).
   int64_t max_class_tiles[HIP_QMOE_MAX_ROW_TILE_CLASSES] = {};
   for (int c = 0; c < num_tile_classes; c++) {
     const TileClass &tc = tile_classes[c];
@@ -607,7 +621,8 @@ static int hipdnn_ep_qmoe_run(
           hi[c] = tile_classes[c].hi;
           rows[c] = tile_classes[c].rows;
         }
-        HIP_CHECK(hip_qmoe_build_row_tile_classes(
+        HIP_CHECK((split_tiles ? hip_qmoe_build_row_tile_classes_split
+                               : hip_qmoe_build_row_tile_classes)(
             stream, d_expert_counts, num_experts, num_tile_classes, lo, hi,
             rows, d_tile_lists, d_num_tiles));
       }
@@ -618,6 +633,10 @@ static int hipdnn_ep_qmoe_run(
                             void *out, int64_t n, int64_t kdim) -> int {
         for (int c = 0; c < num_tile_classes; c++) {
           const TileClass &tc = tile_classes[c];
+          const bool use_gbm =
+              !tc.tiled && tc.rows == 64 && !zp &&
+              hip_matmul_nbits_wmma_grouped64_supported(
+                  n, kdim, expert_weight_bits, block_size, elem_size);
           const int rc =
               tc.tiled
                   ? hip_matmul_nbits_wmma_tiled_grouped(
@@ -625,11 +644,18 @@ static int hipdnn_ep_qmoe_run(
                         d_tile_lists[c], d_num_tiles + c, out,
                         max_class_tiles[c], n, kdim, expert_weight_bits,
                         block_size, elem_size)
-                  : hip_matmul_nbits_wmma_smallm_grouped(
-                        stream, -1, a, a_row_ids, w, s, zp, /*zp_packed_u4=*/1,
-                        b, d_expert_offsets, d_tile_lists[c], d_num_tiles + c,
-                        out, max_class_tiles[c], tc.rows, n, kdim,
-                        expert_weight_bits, block_size, elem_size);
+                  : use_gbm
+                        ? hip_matmul_nbits_wmma_grouped_bm(
+                              stream, tc.rows, a, a_row_ids, w, s, b,
+                              d_expert_offsets, d_tile_lists[c],
+                              d_num_tiles + c, out, max_class_tiles[c], n, kdim,
+                              expert_weight_bits, block_size, elem_size)
+                        : hip_matmul_nbits_wmma_smallm_grouped(
+                              stream, -1, a, a_row_ids, w, s, zp,
+                              /*zp_packed_u4=*/1, b, d_expert_offsets,
+                              d_tile_lists[c], d_num_tiles + c, out,
+                              max_class_tiles[c], tc.rows, n, kdim,
+                              expert_weight_bits, block_size, elem_size);
           if (rc != 0)
             return rc;
         }

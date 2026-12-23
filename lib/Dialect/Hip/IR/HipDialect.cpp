@@ -3453,6 +3453,47 @@ LogicalResult ScaledMaskedSoftmaxOp::verify() {
 }
 
 //===----------------------------------------------------------------------===//
+// ScaledMaskedAttentionOp: ins(q, kt, v, row_ids, col_ids), outs(output)
+//===----------------------------------------------------------------------===//
+
+MutableOperandRange ScaledMaskedAttentionOp::getDpsInitsMutable() {
+  return getOutputMutable();
+}
+
+void ScaledMaskedAttentionOp::getEffects(
+    SmallVectorImpl<SideEffects::EffectInstance<MemoryEffects::Effect>>
+        &effects) {
+  emitDpsMemoryEffects(getDpsInputOperands(), getDpsInitsMutable(), effects);
+}
+
+LogicalResult ScaledMaskedAttentionOp::verify() {
+  if (failed(verifyDpsComputeOp(
+          *this,
+          {getQ(), getKt(), getV(), getRowIds(), getColIds(), getOutput()},
+          /*numInits=*/1)))
+    return failure();
+  auto qType = dyn_cast<ShapedType>(getQ().getType());
+  auto ktType = dyn_cast<ShapedType>(getKt().getType());
+  auto vType = dyn_cast<ShapedType>(getV().getType());
+  auto oType = dyn_cast<ShapedType>(getOutput().getType());
+  if (!qType || !ktType || !vType || !oType || !qType.hasRank() ||
+      !ktType.hasRank() || !vType.hasRank() || !oType.hasRank() ||
+      qType.getRank() != 3 || ktType.getRank() != 3 || vType.getRank() != 3 ||
+      oType.getRank() != 3)
+    return emitOpError("q, kt, v, output must all be rank-3 tensors/memrefs");
+  if (!qType.getElementType().isF16() || !ktType.getElementType().isF16() ||
+      !vType.getElementType().isF16() || !oType.getElementType().isF16())
+    return emitOpError("q, kt, v, output must be f16");
+  for (mlir::Value ids : {getRowIds(), getColIds()}) {
+    auto idsType = dyn_cast<ShapedType>(ids.getType());
+    if (!idsType || !idsType.hasRank() || idsType.getRank() != 1 ||
+        !idsType.getElementType().isInteger(64))
+      return emitOpError("row_ids and col_ids must be rank-1 i64");
+  }
+  return success();
+}
+
+//===----------------------------------------------------------------------===//
 // GegluOp: ins(input [.., 2F]), outs(output [.., F])
 //===----------------------------------------------------------------------===//
 
