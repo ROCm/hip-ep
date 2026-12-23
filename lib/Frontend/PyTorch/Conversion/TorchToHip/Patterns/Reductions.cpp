@@ -671,10 +671,25 @@ class AllLowering : public OpConversionPattern<TorchOp> {
                                  rewriter.getI64IntegerAttr(0),
                                  rewriter.getDenseI64ArrayAttr(axes))
             ->getResult(0);
-    Value init =
-        tensor::EmptyOp::create(rewriter, loc, shape, rewriter.getI1Type());
+    // The comparison kernel broadcasts up to rank 4. The reduced sum and the
+    // scalar zero need no broadcast, so a higher rank compares flat.
+    constexpr int64_t maxEqualRank = 4;
+    SmallVector<ReassociationIndices> flat;
+    SmallVector<int64_t> compareShape = shape;
+    if (static_cast<int64_t>(shape.size()) > maxEqualRank) {
+      flat.push_back(llvm::to_vector(llvm::seq<int64_t>(0, shape.size())));
+      compareShape = {result.getNumElements()};
+      sum = tensor::CollapseShapeOp::create(
+          rewriter, loc,
+          RankedTensorType::get(compareShape, rewriter.getI64Type()), sum,
+          flat);
+    }
+    Value init = tensor::EmptyOp::create(rewriter, loc, compareShape,
+                                         rewriter.getI1Type());
     Value all = hip::EqualOp::create(rewriter, loc, context, sum, zero, init)
                     ->getResult(0);
+    if (!flat.empty())
+      all = tensor::ExpandShapeOp::create(rewriter, loc, result, all, flat);
     rewriter.replaceOp(op, all);
     return success();
   }
