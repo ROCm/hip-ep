@@ -4,6 +4,9 @@
 #
 """Compile a ``torch.export`` program with torch-mlir and hip-ep."""
 
+import threading
+from collections import OrderedDict
+
 import torch
 from torch.export.graph_signature import InputKind, TensorArgument
 from torch.utils._pytree import tree_flatten, tree_unflatten
@@ -16,7 +19,12 @@ from ._backend import (
     run_executable,
     symbolic_dimensions,
 )
-from ._native import Executable, ShapeMismatchError, configured_library
+from ._native import (
+    Executable,
+    ShapeMismatchError,
+    configured_library,
+    keep_whole_ops,
+)
 
 # Cached in place of a dynamic compile that failed, so it is not retried.
 _NO_DYNAMIC = object()
@@ -73,6 +81,34 @@ def _retarget_cpu_devices(assembly, device):
     )
 
 
+def _constant_key(leaf):
+    """A cache key element that tells apart non-tensor values the graph does.
+
+    ``1``, ``1.0`` and ``True`` compare equal yet trace to different graphs, so
+    the type is part of the key. A float is keyed by its hex form: ``nan`` then
+    matches itself instead of missing the cache on every call, and ``0.0``
+    stays distinct from ``-0.0``.
+    """
+    if type(leaf) is float:
+        return float, leaf.hex()
+    return type(leaf), leaf
+
+
+def _state_tensors(program):
+    return tuple(
+        value
+        for value in (*program.state_dict.values(), *program.constants.values())
+        if isinstance(value, torch.Tensor)
+    )
+
+
+def _versions(tensors):
+    # An inference tensor has no version counter; it cannot be updated in place.
+    return tuple(
+        None if tensor.is_inference() else tensor._version for tensor in tensors
+    )
+
+
 class CompiledProgram:
     """An exported program that runs in hip-ep.
 
@@ -82,14 +118,38 @@ class CompiledProgram:
     as part of the shape: one compilation serves every size in the exported
     range. A call outside that range, or a graph that cannot be compiled with
     symbolic sizes, compiles for its own concrete shapes instead.
+
+    Each compilation freezes the program's weights into its graph, so the
+    program's state must not change after construction. An in-place update of
+    a weight is detected by its version counter and refused, instead of
+    leaving different signatures with different weights.
+
+    Compilations are kept for the life of the object unless ``max_cache_size``
+    bounds them: the least recently used one is then dropped, which releases its
+    native executable once no call is still running it. A program called with
+    many distinct shapes (variable-length sequences) should set it.
+
+    A compiled program may be called from several threads. Calls with a
+    signature that is not compiled yet wait for one shared compilation.
     """
 
-    def __init__(self, program, device):
+    def __init__(self, program, device, max_cache_size=None):
+        if max_cache_size is not None and (
+            type(max_cache_size) is not int or max_cache_size < 1
+        ):
+            raise ValueError("max_cache_size must be a positive int or None")
         self.program = program
         self.device = device
         self._trace_device = _trace_device(program)
+        self._state = _state_tensors(program)
+        self._state_versions = _versions(self._state)
         self._library = configured_library()
-        self._compiled = {}
+        self._max_cache_size = max_cache_size
+        self._compiled = OrderedDict()
+        # Guards _compiled and _building. A compilation runs outside it, under
+        # the lock of its own key, so other signatures stay usable meanwhile.
+        self._lock = threading.Lock()
+        self._building = {}
 
     def _symbolic_shapes(self, leaves, spec, tensor_slots):
         """The program's input shapes by tensor slot, ``SymInt`` where dynamic.
@@ -152,7 +212,12 @@ class CompiledProgram:
             tensor.to(self._trace_device).contiguous() for tensor in tensors
         )
         with torch.no_grad():
-            graph, output_tree = import_mlir(wrapper, trace_inputs, dynamic_shapes)
+            graph, output_tree = import_mlir(
+                wrapper,
+                trace_inputs,
+                dynamic_shapes,
+                keep_whole=keep_whole_ops(self._library),
+            )
         if self._trace_device.type == "cpu":
             graph = graph._replace(text=_retarget_cpu_devices(graph.text, self.device))
         executable = Executable(
@@ -180,13 +245,14 @@ class CompiledProgram:
             return None
         dynamic_shapes, axes = plan
         key = (spec, tensor_slots, constants, input_signature(tensors, axes))
-        entry = self._compiled.get(key)
-        if entry is None:
+
+        def build():
             try:
-                entry = self._compile(leaves, spec, tensor_slots, dynamic_shapes)
+                return self._compile(leaves, spec, tensor_slots, dynamic_shapes)
             except HipepUnsupportedError:
-                entry = _NO_DYNAMIC
-            self._compiled[key] = entry
+                return _NO_DYNAMIC
+
+        entry = self._cached(key, build)
         if entry is _NO_DYNAMIC:
             return None
         try:
@@ -206,27 +272,81 @@ class CompiledProgram:
         signature = input_signature(tensors)
         if any(device != self.device for device, _, _ in signature):
             raise HipepUnsupportedError(f"hip-ep requires inputs on {self.device}")
+        if _versions(self._state) != self._state_versions:
+            raise HipepUnsupportedError(
+                "The exported program's state changed after compile_exported; "
+                "compile it again"
+            )
+        # The exported graph already fixes its dtypes. Retracing it under
+        # autocast would change them with the ambient state, which the cache
+        # key does not hold.
+        if torch.is_autocast_enabled(self.device.type):
+            raise HipepUnsupportedError(
+                "compile_exported does not support autocast; "
+                "export the program with the dtypes it should run in"
+            )
         constants = tuple(
-            leaf for slot, leaf in enumerate(leaves) if slot not in tensor_slots
+            _constant_key(leaf)
+            for slot, leaf in enumerate(leaves)
+            if slot not in tensor_slots
         )
         key = (spec, tensor_slots, constants, signature)
         try:
-            entry = self._compiled.get(key)
-            if entry is None:
-                entry = self._dynamic_entry(
-                    leaves, spec, tensor_slots, tensors, constants
-                )
+            hash(key)
         except TypeError as error:
             raise HipepUnsupportedError(
                 "hip-ep requires hashable non-tensor inputs"
             ) from error
+        entry = self._lookup(key)
         if entry is None:
-            entry = self._compile(leaves, spec, tensor_slots)
-            self._compiled[key] = entry
+            entry = self._dynamic_entry(leaves, spec, tensor_slots, tensors, constants)
+        if entry is None:
+            entry = self._cached(key, lambda: self._compile(leaves, spec, tensor_slots))
         return entry, tensors
 
+    def _lookup(self, key):
+        with self._lock:
+            entry = self._compiled.get(key)
+            if entry is not None:
+                self._compiled.move_to_end(key)
+            return entry
 
-def compile_exported(program, *, device=None):
+    def _cached(self, key, build):
+        """The entry for ``key``; concurrent callers build it only once."""
+        while True:
+            with self._lock:
+                entry = self._compiled.get(key)
+                if entry is not None:
+                    self._compiled.move_to_end(key)
+                    return entry
+                building = self._building.setdefault(key, threading.Lock())
+            with building:
+                with self._lock:
+                    entry = self._compiled.get(key)
+                    if entry is not None:
+                        return entry
+                    if self._building.get(key) is not building:
+                        # The builder we waited on finished without caching
+                        # (it failed or was evicted) and dropped this lock;
+                        # building under it would race a newer lock.
+                        continue
+                try:
+                    entry = build()
+                    with self._lock:
+                        self._compiled[key] = entry
+                        while (
+                            self._max_cache_size is not None
+                            and len(self._compiled) > self._max_cache_size
+                        ):
+                            self._compiled.popitem(last=False)
+                finally:
+                    with self._lock:
+                        if self._building.get(key) is building:
+                            del self._building[key]
+                return entry
+
+
+def compile_exported(program, *, device=None, max_cache_size=None):
     """Compile a ``torch.export.ExportedProgram`` for a ROCm device.
 
     The program may come from ``torch.export.export`` or ``torch.export.load``
@@ -236,6 +356,8 @@ def compile_exported(program, *, device=None):
     the program's output structure. The graph must lower completely: hip-ep
     raises ``HipepUnsupportedError`` instead of falling back to PyTorch.
     Compilation happens on the first call for each input signature.
+    ``max_cache_size`` bounds how many signatures stay compiled (least recently
+    used first); by default none is dropped.
     """
     if not isinstance(program, torch.export.ExportedProgram):
         raise TypeError("compile_exported expects a torch.export.ExportedProgram")
@@ -246,4 +368,4 @@ def compile_exported(program, *, device=None):
         raise HipepUnsupportedError("hip-ep runs only on a ROCm device")
     if device.index is None:
         device = torch.device("cuda", torch.cuda.current_device())
-    return CompiledProgram(program, device)
+    return CompiledProgram(program, device, max_cache_size)

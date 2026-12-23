@@ -25,6 +25,11 @@
  * side, of one axis, of the last axis and of several axes on both sides at
  * once (the 4-D broadcast kernel).
  *
+ * Three small hip_expand cases with f64 elements follow the elementwise ones:
+ * wrap_div expands an f64 operand through it when the broadcast output exceeds
+ * the native kernel's 32-bit index range, a size too large to run here. Each
+ * output element must be bit-identical to the broadcast input.
+ *
  * Each case runs twice with two different fill bytes in the output buffer,
  * which has guard elements on both sides: an element the kernel did not write
  * or a write outside the output fails at least one of the two runs. A case
@@ -53,6 +58,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <initializer_list>
+#include <iterator>
 #include <iostream>
 #include <stdexcept>
 #include <string>
@@ -617,6 +623,71 @@ bool run_unsupported_case(hipStream_t stream) {
   return pass;
 }
 
+// hip_expand with f64 elements. wrap_div expands an f64 operand through it when
+// the broadcast output exceeds the 32-bit index range of the native kernel, a
+// size no unit test can allocate, so the same call is checked here on small
+// shapes. The kernel only copies, so every element must be bit-identical to the
+// broadcast input, NaN payloads and signed zeros included. Each output has
+// more than 256 elements and is not a multiple of 256, so the launch spans
+// several blocks with a partial last one.
+bool run_expand_case(const Shape4& in, const Shape4& out, hipStream_t stream) {
+  const std::string name = "f64_expand_" + in.text() + "_to_" + out.text();
+  hipdnn_ep_test::timing::CaseScope timing_case(
+      "elementwise_binary/Xfp64_Wfp64_Yfp64", name, "hip_expand");
+  ResultRow result(name);
+  const std::vector<double> input =
+      make_operands(in, in, static_cast<uint64_t>(out.volume())).lhs;
+  const size_t in_bytes = input.size() * sizeof(double);
+  const int64_t n = out.volume();
+  DeviceBytes d_in(in_bytes);
+  upload(d_in.get(), input.data(), in_bytes);
+  const size_t guard_bytes = kGuardElements * sizeof(double);
+  const size_t data_bytes = static_cast<size_t>(n) * sizeof(double);
+  const size_t out_bytes = data_bytes + 2 * guard_bytes;
+  DeviceBytes d_out(out_bytes);
+
+  bool pass = true;
+  for (uint8_t fill : kFillBytes) {
+    const std::vector<uint8_t> filled(out_bytes, fill);
+    upload(d_out.get(), filled.data(), out_bytes);
+    const int status = hip_expand(reinterpret_cast<void*>(stream), d_in.get(),
+                                  d_out.get() + guard_bytes, in.d, 4, out.d, 4,
+                                  HIP_DTYPE_FLOAT64);
+    if (status != 0) {
+      std::cout << "FAIL " << name << " hip_expand returned " << status << '\n';
+      return false;
+    }
+    HIP_CHECK(hipStreamSynchronize(stream));
+    const std::vector<uint8_t> got_bytes = download(d_out.get(), out_bytes);
+
+    bool guards_ok = true;
+    for (size_t b = 0; b < guard_bytes; ++b) {
+      guards_ok = guards_ok && got_bytes[b] == fill &&
+                  got_bytes[out_bytes - guard_bytes + b] == fill;
+    }
+    int64_t mismatches = 0;
+    for (int64_t i = 0; i < n; ++i) {
+      double got;
+      std::memcpy(&got, got_bytes.data() + guard_bytes + i * sizeof(double),
+                  sizeof(got));
+      mismatches += double_bits(got) !=
+                    double_bits(input[operand_offset(in, out, i)]);
+    }
+    const bool ok = guards_ok && mismatches == 0;
+    if (!ok) {
+      std::printf("FAIL %s fill=0x%02x mismatches=%lld guards=%s\n",
+                  name.c_str(), fill, static_cast<long long>(mismatches),
+                  guards_ok ? "PASS" : "FAIL");
+    }
+    pass = pass && ok;
+  }
+  if (pass) {
+    std::printf("PASS %s\n", name.c_str());
+  }
+  result.finish(pass, 0.0);
+  return pass;
+}
+
 struct ShapeCase {
   Shape4 lhs, rhs;
   int min_coverage;
@@ -639,6 +710,14 @@ const ShapeCase kShapes[] = {
     {{{1, 1, 1, 256}}, {{1, 1, 1, 256}}, 2},
     {{{1, 1, 1, 1048579}}, {{1, 1, 1, 1048579}}, 3},
     {{{4, 64, 64, 64}}, {{1, 64, 1, 64}}, 3},
+};
+
+// {input, output} of the hip_expand cases: a scalar, a per-channel vector and
+// two broadcast axes.
+const Shape4 kExpandShapes[][2] = {
+    {{{1, 1, 1, 1}}, {{1, 1, 1, 257}}},
+    {{{1, 3, 1, 1}}, {{2, 3, 11, 13}}},
+    {{{2, 1, 6, 1}}, {{2, 5, 6, 7}}},
 };
 
 struct Options {
@@ -759,8 +838,10 @@ int run(int argc, char** argv) {
     }
     std::cout << "elementwise_binary coverage=" << options.coverage
               << " -> running " << shape_count << " shape(s) x " << kOpCount
-              << " op(s) (add, mul, min, max, div) + 1 unsupported case = "
-              << shape_count * kOpCount + 1 << " elementwise_binary cases\n";
+              << " op(s) (add, mul, min, max, div) + "
+              << std::size(kExpandShapes) << " hip_expand + 1 unsupported = "
+              << shape_count * kOpCount + std::size(kExpandShapes) + 1
+              << " elementwise_binary cases\n";
     for (const ShapeCase& s : kShapes) {
       if (s.min_coverage > options.coverage) {
         continue;
@@ -770,6 +851,9 @@ int run(int argc, char** argv) {
       for (int op = 0; op < kOpCount; ++op) {
         all_pass = run_case(op, s.lhs, s.rhs, seed, true, stream) && all_pass;
       }
+    }
+    for (const auto& shapes : kExpandShapes) {
+      all_pass = run_expand_case(shapes[0], shapes[1], stream) && all_pass;
     }
     all_pass = run_unsupported_case(stream) && all_pass;
   }

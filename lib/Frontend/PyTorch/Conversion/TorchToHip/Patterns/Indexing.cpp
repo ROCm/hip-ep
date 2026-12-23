@@ -3,7 +3,6 @@
  * Licensed under the MIT License.
  */
 
-#include "Conversion/TorchToHip/CastCodes.h"
 #include "Conversion/TorchToHip/Patterns.h"
 #include "Conversion/TorchToHip/TorchShape.h"
 
@@ -802,35 +801,21 @@ class GatherElementsLowering : public OpConversionPattern<Torch::AtenGatherOp> {
     auto resultType =
         getTypeConverter()->convertType<RankedTensorType>(op.getResult());
     constexpr int64_t maxGatherElementsRank = 8;
-    // The kernel gathers FP16 and FP32 data. A literal integer table, such as
-    // a position-id buffer, gathers as FP32 when every entry is exact there.
-    DenseIntElementsAttr table;
-    if (dataType && dataType.hasStaticShape() &&
-        dataType.getElementType().isSignlessInteger() &&
-        dataType.getElementType() ==
-            (resultType ? resultType.getElementType() : Type())) {
-      table = getLiteralIntegers(op.getSelf());
-      constexpr int64_t exactLimit = int64_t(1) << 24;
-      if (table &&
-          !llvm::all_of(table.getValues<APInt>(), [&](const APInt &value) {
-            return value.getSignificantBits() <= 64 &&
-                   value.getSExtValue() >= -exactLimit &&
-                   value.getSExtValue() <= exactLimit;
-          }))
-        table = {};
-    }
+    // The kernel copies 2-, 4- or 8-byte elements without interpreting them,
+    // so integer data, such as a position-id table, gathers directly.
+    Type element = dataType ? dataType.getElementType() : Type();
     if (!isPositiveOrDynamic(dataType) || !isPositiveOrDynamic(indexType) ||
         dataType.getRank() != indexType.getRank() || dataType.getRank() == 0 ||
         dataType.getRank() > maxGatherElementsRank || !resultType ||
         indexType.getShape() != resultType.getShape() ||
         (!indexType.getElementType().isSignlessInteger(32) &&
          !indexType.getElementType().isSignlessInteger(64)) ||
-        dataType.getElementType() != resultType.getElementType() ||
-        (!dataType.getElementType().isF16() &&
-         !dataType.getElementType().isF32() && !table))
+        element != resultType.getElementType() ||
+        (!element.isF16() && !element.isF32() &&
+         !element.isSignlessInteger(32) && !element.isSignlessInteger(64)))
       return rewriter.notifyMatchFailure(
-          op,
-          "requires matching static FP16 or FP32 data and i32 or i64 indices");
+          op, "requires matching static FP16, FP32, INT32 or INT64 data and "
+              "i32 or i64 indices");
 
     int64_t axis;
     bool sparse;
@@ -875,32 +860,12 @@ class GatherElementsLowering : public OpConversionPattern<Torch::AtenGatherOp> {
       return failure();
     Value context = *ctxOrFailure;
     Location loc = op.getLoc();
-    Type gathered =
-        table ? Type(rewriter.getF32Type()) : Type(resultType.getElementType());
-    if (table) {
-      SmallVector<float> values;
-      for (const APInt &value : table.getValues<APInt>())
-        values.push_back(static_cast<float>(value.getSExtValue()));
-      auto floatType = RankedTensorType::get(dataType.getShape(), gathered);
-      data = hip::ConstantOp::create(
-                 rewriter, loc, floatType,
-                 DenseFPElementsAttr::get(floatType, ArrayRef<float>(values)))
-                 .getResult();
-    }
     Value init =
-        emptyWithDimsOf(rewriter, loc, resultType.getShape(), gathered, index);
+        emptyWithDimsOf(rewriter, loc, resultType.getShape(), element, index);
     Value result =
         hip::GatherElementsOp::create(rewriter, loc, context, data, index, init,
                                       rewriter.getI64IntegerAttr(axis))
             ->getResult(0);
-    if (table)
-      result = hip::CastOp::create(
-                   rewriter, loc, context, result,
-                   hip::pytorch::emptyLike(rewriter, loc, result,
-                                           resultType.getElementType()),
-                   rewriter.getI64IntegerAttr(
-                       *hip::pytorch::getCastCode(resultType.getElementType())))
-                   ->getResult(0);
     rewriter.replaceOp(op, result);
     return success();
   }

@@ -79,10 +79,22 @@ HIPEP_PYTORCH_API const char *hipep_pytorch_capabilities_json(void);
  * match the literal's type returns HIPEP_PYTORCH_INVALID_ARGUMENT. The blobs
  * are read during this call and need not outlive it. blobs may be NULL when
  * blob_count is 0.
+ *
+ * options_json is NULL, empty or a JSON object with fields of
+ * schemas/compilation_options.fbs. Only opt_level (0 to 3, default 2) and
+ * verbose are supported. Malformed JSON, an unknown field, another setting or
+ * a value out of range returns HIPEP_PYTORCH_INVALID_ARGUMENT.
  */
 HIPEP_PYTORCH_API int32_t hipep_pytorch_compile_mlir(
     const char *data, size_t size, const hipep_pytorch_blob *blobs,
-    size_t blob_count, int32_t device, hipep_pytorch_executable **out);
+    size_t blob_count, int32_t device, const char *options_json,
+    hipep_pytorch_executable **out);
+
+/* Return the number of graph inputs or outputs, 0 for a NULL executable. */
+HIPEP_PYTORCH_API uint32_t
+hipep_pytorch_input_count(const hipep_pytorch_executable *executable);
+HIPEP_PYTORCH_API uint32_t
+hipep_pytorch_output_count(const hipep_pytorch_executable *executable);
 
 /*
  * Return the compiled input or output descriptor. Indices follow the entry

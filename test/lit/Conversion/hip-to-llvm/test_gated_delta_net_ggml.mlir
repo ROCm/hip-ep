@@ -49,3 +49,28 @@ func.func @into_cache(%ctx: !hip.context, %q: memref<1x?x16x128xf32, 1>,
      slot_stride = 524288 : i64}
   return
 }
+
+// One sequence over packed convolution rows: the rows, alpha, beta, the
+// gate's bias and coefficients, the state and both outputs as bare pointers,
+// then the tokens (the rows' third extent), the heads, the width and the
+// norm's epsilon.
+// CHECK-LABEL: llvm.func @packed_rows
+// CHECK: %[[EPSILON:.*]] = llvm.mlir.constant(9.99999997E-7 : f32) : f32
+// CHECK: llvm.call @wrap_gated_delta_net_ggml_packed({{.*}}, %[[EPSILON]]) : (!llvm.ptr, !llvm.ptr, !llvm.ptr, !llvm.ptr, !llvm.ptr, !llvm.ptr, !llvm.ptr, !llvm.ptr, !llvm.ptr, i64, i64, i64, i64, f32) -> i32
+func.func @packed_rows(%ctx: !hip.context, %qkv: memref<1x1x?x8192xf32, 1>,
+                       %alpha: memref<1x1x?x32xf32, 1>,
+                       %beta: memref<1x1x?x32xf32, 1>,
+                       %bias: memref<32xf32, 1>, %a: memref<32xf32, 1>,
+                       %state: memref<1x1x1x524288xf32, 1>,
+                       %out: memref<1x1x?x4096xf32, 1>,
+                       %new: memref<1x1x1x524288xf32, 1>) {
+  hip.gated_delta_net_ggml_packed(%ctx)
+    ins(%qkv, %alpha, %beta, %bias, %a, %state : memref<1x1x?x8192xf32, 1>,
+        memref<1x1x?x32xf32, 1>, memref<1x1x?x32xf32, 1>, memref<32xf32, 1>,
+        memref<32xf32, 1>, memref<1x1x1x524288xf32, 1>)
+    outs(%out, %new : memref<1x1x?x4096xf32, 1>,
+         memref<1x1x1x524288xf32, 1>)
+    {heads_qk = 16 : i64, heads_v = 32 : i64, head_size = 128 : i64,
+     norm_epsilon = 1.0e-06 : f32}
+  return
+}

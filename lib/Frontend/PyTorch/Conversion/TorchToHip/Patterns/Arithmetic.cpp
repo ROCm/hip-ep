@@ -10,6 +10,7 @@
 
 #include "hip/Conversion/HipConversionUtils.h"
 #include "hip/Dialect/Hip/IR/HipDialect.h"
+#include "hip/elementwise_abi.h"
 #include "mlir/Dialect/Func/IR/FuncOps.h"
 #include "mlir/Dialect/Tensor/IR/Tensor.h"
 #include "mlir/Dialect/Utils/ReshapeOpsUtils.h"
@@ -157,59 +158,25 @@ class BinaryLowering : public OpConversionPattern<TorchOp> {
       return rewriter.notifyMatchFailure(
           op, "a dynamic elementwise result needs rank 4 or less");
     Type element = resultType.getElementType();
-    // INT32 has no multiplication kernel. The product wraps modulo 2^32, which
-    // is what the low half of the INT64 product is, so it runs widened.
-    // Position ids are masked this way: positions * mask.
-    if constexpr (std::is_same_v<TorchOp, Torch::AtenMulTensorOp>) {
-      if (element.isSignlessInteger(32) && lhsType == rhsType &&
-          lhsType == resultType && isStatic) {
-        Location loc = op.getLoc();
-        Value context = *ctxOrFailure;
-        Type wide = rewriter.getI64Type();
-        auto widen = [&](Value value) -> Value {
-          return hip::CastOp::create(
-                     rewriter, loc, context, value,
-                     hip::pytorch::emptyLike(rewriter, loc, value, wide),
-                     rewriter.getI64IntegerAttr(hip::pytorch::kCastInt64))
-              ->getResult(0);
-        };
-        Value lhsWide = widen(lhs);
-        Value rhsWide = widen(rhs);
-        Value product =
-            hip::MulOp::create(
-                rewriter, loc, context, lhsWide, rhsWide,
-                hip::pytorch::emptyLike(rewriter, loc, lhsWide, wide))
-                ->getResult(0);
-        rewriter.replaceOp(
-            op, hip::CastOp::create(
-                    rewriter, loc, context, product,
-                    hip::pytorch::emptyLike(rewriter, loc, product, element),
-                    rewriter.getI64IntegerAttr(hip::pytorch::kCastInt32))
-                    ->getResult(0));
-        return success();
-      }
-    }
     auto canPromote = [element](Type source) {
       return source == element ||
              (element.isF32() &&
               (source.isF16() || source.isSignlessInteger(64) ||
                source.isSignlessInteger(1)));
     };
-    const bool isIntegerMul = std::is_same_v<TorchOp, Torch::AtenMulTensorOp> &&
-                              element.isSignlessInteger(64);
-    const bool isIntegerSub = std::is_same_v<TorchOp, Torch::AtenSubTensorOp> &&
-                              element.isSignlessInteger(64);
-    // INT64 has multiplication and subtraction kernels but no addition one, so
-    // x + y runs as x - (y * -1), which is exact in two's complement.
-    const bool isIntegerAdd = std::is_same_v<TorchOp, Torch::AtenAddTensorOp> &&
-                              element.isSignlessInteger(64);
+    // INT64 adds, subtracts and multiplies. INT32 only multiplies, which masks
+    // position ids: positions * mask.
+    constexpr bool isMul = std::is_same_v<TorchOp, Torch::AtenMulTensorOp>;
+    constexpr bool isSub = std::is_same_v<TorchOp, Torch::AtenSubTensorOp>;
+    constexpr bool isDiv = std::is_same_v<TorchOp, Torch::AtenDivTensorOp>;
+    const bool isIntegerArithmetic =
+        !isDiv && (element.isSignlessInteger(64) ||
+                   (isMul && element.isSignlessInteger(32)));
     const bool isHalfDivInteger =
-        std::is_same_v<TorchOp, Torch::AtenDivTensorOp> && element.isF16() &&
-        lhsType.getElementType().isF16() &&
+        isDiv && element.isF16() && lhsType.getElementType().isF16() &&
         rhsType.getElementType().isSignlessInteger(64);
-    const bool isBFloatBinary = element.isBF16();
-    if ((!element.isF32() && !element.isF16() && !isIntegerMul &&
-         !isIntegerSub && !isIntegerAdd && !isBFloatBinary) ||
+    if ((!element.isF32() && !element.isF16() && !element.isBF16() &&
+         !isIntegerArithmetic) ||
         !canPromote(lhsType.getElementType()) ||
         (!canPromote(rhsType.getElementType()) && !isHalfDivInteger))
       return rewriter.notifyMatchFailure(
@@ -244,6 +211,19 @@ class BinaryLowering : public OpConversionPattern<TorchOp> {
     };
     lhs = promote(lhs, lhsType);
     rhs = promote(rhs, rhsType);
+    // Past four packed groups, the rank-generic broadcast kernel reads both
+    // operands in place. It has no BF16 subtraction, and beyond its rank limit
+    // the operands are materialized at full shape and flattened instead.
+    if (failed(packing) &&
+        shape.size() <=
+            static_cast<size_t>(HIP_ELEMENTWISE_MAX_BROADCAST_RANK) &&
+        !(isSub && element.isBF16())) {
+      Value init = tensor::EmptyOp::create(rewriter, loc, shape, element);
+      rewriter.replaceOp(
+          op,
+          HipOp::create(rewriter, loc, context, lhs, rhs, init)->getResult(0));
+      return success();
+    }
     if (failed(packing)) {
       auto shapeType = RankedTensorType::get(
           {static_cast<int64_t>(shape.size())}, rewriter.getI64Type());
@@ -286,24 +266,8 @@ class BinaryLowering : public OpConversionPattern<TorchOp> {
             op, "cannot size the dynamic broadcast result");
       init = *empty;
     }
-    Value result;
-    if (isIntegerAdd) {
-      auto scalarType = RankedTensorType::get({}, element);
-      Value minusOne = hip::ConstantOp::create(
-                           rewriter, loc, scalarType,
-                           DenseElementsAttr::get(
-                               scalarType, APInt(64, -1, /*isSigned=*/true)))
-                           .getResult();
-      Value negated = hip::MulOp::create(
-                          rewriter, loc, context, rhs, minusOne,
-                          hip::pytorch::emptyLike(rewriter, loc, rhs, element))
-                          ->getResult(0);
-      result = hip::SubOp::create(rewriter, loc, context, lhs, negated, init)
-                   ->getResult(0);
-    } else {
-      result =
-          HipOp::create(rewriter, loc, context, lhs, rhs, init)->getResult(0);
-    }
+    Value result =
+        HipOp::create(rewriter, loc, context, lhs, rhs, init)->getResult(0);
     rewriter.replaceOp(op, packing->restore(rewriter, loc, result, resultType));
     return success();
   }
@@ -868,10 +832,12 @@ class ScalarBasePowLowering : public OpConversionPattern<TorchOp> {
     // exponent's range. For other bases the rounded product can push a finite
     // result past the FP32 exp overflow threshold (10 ** 38.53 becomes inf), so
     // they take b ** x == (exp(x * log(b) / 2)) ** 2 instead: the root is
-    // finite whenever the result is, and only the final product can overflow,
-    // as the result itself does. A base of one is folded to ones instead
-    // because pow(1, NaN) is 1 in PyTorch while exp(NaN * log(1)) is NaN; the
-    // fold is exact for every exponent.
+    // finite whenever the result is. The rounding of x * log(b) still carries
+    // into the square, so a result within about 1e-5 (relative) of the FP32
+    // maximum can still become inf (10 ** 38.531837 does). Exactness there
+    // needs a pow kernel with a tensor exponent. A base of one is folded to
+    // ones instead because pow(1, NaN) is 1 in PyTorch while
+    // exp(NaN * log(1)) is NaN; the fold is exact for every exponent.
     int baseExponent;
     const bool powerOfTwo = std::frexp(floatBase, &baseExponent) == 0.5f;
     if (floatBase == 1.0f) {

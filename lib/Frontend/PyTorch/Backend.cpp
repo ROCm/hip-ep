@@ -12,12 +12,14 @@
 #include "HipDevice.h"
 #include "HipDeviceSelection.h"
 #include "LlvmIrJit.h"
+#include "compilation_options_schema.h"
 #include "custom_op_mlir.hpp"
 #include "hip-c/pytorch_backend.h"
 #include "hip/Compiler/CompilerDriver.h"
 #include "hip/Dialect/Hip/IR/HipDialect.h"
 #include "hip/InitAllPasses.h"
 #include "hip/artifact_abi.h"
+#include "hip/flatbuffers_json.h"
 #include "hipdnn_ep_runtime.h"
 #include "morphizen-foundation/file_io.hpp"
 
@@ -752,6 +754,9 @@ void concreteDescriptors(const hipep_pytorch_executable &executable,
   for (auto &desc : inputs) {
     std::copy(inputSizes, inputSizes + desc.sizes.size(), desc.sizes.begin());
     inputSizes += desc.sizes.size();
+    if (!fitsInBytes(desc))
+      throw std::invalid_argument(
+          "a PyTorch input is too large for these input sizes");
     setContiguousStrides(desc);
   }
   outputs = executable.outputs;
@@ -856,7 +861,12 @@ void runBound(hipep_pytorch_executable *executable, void *const *inputs,
       stream ? static_cast<hipStream_t>(stream) : hipStreamLegacy;
   void *threadStream = hipdnn_ep_get_current_stream();
   void *ownedStream = executable->exchangeStream(executable->state, hipStream);
+  // A failed run may leave work in flight that reads the staging buffers or
+  // writes caller outputs, so every exit drains the caller's stream.
+  bool drained = false;
   llvm::scope_exit restore([&] {
+    if (!drained)
+      (void)hipStreamSynchronize(hipStream);
     executable->setOutputAllocator(executable->state, nullptr);
     executable->exchangeStream(executable->state, ownedStream);
     hipdnn_ep_set_current_stream(threadStream);
@@ -866,16 +876,11 @@ void runBound(hipep_pytorch_executable *executable, void *const *inputs,
   const output_allocator_t allocator{&binding, &OutputBinding::allocate};
   executable->setOutputAllocator(executable->state, &allocator);
   mlir_compilation::span_t boundInputs{tensors.data(), tensors.size()};
-  if (const int status = executable->compute(executable->state, &boundInputs)) {
-    // The generated error path may skip the final synchronization.
-    (void)hipStreamSynchronize(hipStream);
+  if (const int status = executable->compute(executable->state, &boundInputs))
     throw std::runtime_error("inference_compute failed: " +
                              std::to_string(status));
-  }
-  if (!binding.error.empty()) {
-    (void)hipStreamSynchronize(hipStream);
+  if (!binding.error.empty())
     throw std::runtime_error(binding.error);
-  }
   // The runtime may enqueue work after its last synchronization, and the
   // header promises the caller's stream is complete on return.
   for (uint32_t index = 0; index < outputCount; ++index)
@@ -885,6 +890,7 @@ void runBound(hipep_pytorch_executable *executable, void *const *inputs,
                               hipMemcpyDeviceToDevice, hipStream),
                "copy a staged output back");
   checkHip(hipStreamSynchronize(hipStream), "synchronize the caller's stream");
+  drained = true;
 }
 
 } // namespace
@@ -905,6 +911,12 @@ const char *hipep_pytorch_capabilities_json(void) {
 
 uint32_t hipep_pytorch_abi_version(void) { return HIPEP_PYTORCH_ABI_VERSION; }
 
+} // extern "C"
+
+// The helpers below throw. They must have C++ linkage: MSVC's /EHsc assumes a
+// function with C linkage never throws, so an exception escaping one would
+// terminate the process instead of reaching the catch blocks of the exported
+// functions.
 namespace {
 
 // The compiler passes and the JIT code generation recurse once per link of a
@@ -979,8 +991,48 @@ void bindBlobs(mlir::ModuleOp module,
   });
 }
 
+std::string packOptions(const mlir::hip::CompilationOptionsT &options) {
+  flatbuffers::FlatBufferBuilder builder;
+  builder.Finish(mlir::hip::CompilationOptions::Pack(builder, &options));
+  return std::string(reinterpret_cast<const char *>(builder.GetBufferPointer()),
+                     builder.GetSize());
+}
+
+// Only the settings a PyTorch compile can honor are accepted, so that no other
+// one is ignored or yields an unusable executable.
+mlir::hip::CompilationOptionsT parseOptions(const char *json) {
+  mlir::hip::CompilationOptionsT result;
+  if (!json || !*json)
+    return result;
+  auto parse = [](const char *text) {
+    mlir::hip::CompilationOptionsT options;
+    std::string error;
+    if (!mlir::hip::fromJson(text, mlir::hip::k_compilation_options_schema(),
+                             options, error))
+      throw std::invalid_argument("invalid compile options: " + error);
+    return options;
+  };
+  const auto requested = parse(json);
+  result.opt_level = requested.opt_level;
+  result.verbose = requested.verbose;
+
+  // An unset field parses to its schema default, which can differ from the
+  // struct's, so compare with a parsed empty object. Comparing serialized forms
+  // also rejects settings added to the schema later.
+  auto supported = parse("{}");
+  supported.opt_level = requested.opt_level;
+  supported.verbose = requested.verbose;
+  if (packOptions(requested) != packOptions(supported))
+    throw std::invalid_argument(
+        "PyTorch compile options support only opt_level and verbose");
+  if (result.opt_level < 0 || result.opt_level > 3)
+    throw std::invalid_argument("opt_level must be between 0 and 3");
+  return result;
+}
+
 void compileToBitcode(llvm::StringRef text,
                       llvm::ArrayRef<hipep_pytorch_blob> blobs,
+                      const mlir::hip::CompilationOptionsT &options,
                       hipep_pytorch_executable &executable,
                       llvm::SmallVectorImpl<char> &bitcode) {
   hip::compiler::dispatchPluginRegistrationsOnce();
@@ -1008,7 +1060,6 @@ void compileToBitcode(llvm::StringRef text,
   llvm::raw_svector_ostream bitcodeOutput(bitcode);
   hip::compiler::CompilerDriver compiler;
   compiler.setFileSystem(&executable.files);
-  mlir::hip::CompilationOptionsT options;
   std::string error;
   if (!compiler.compileHipModuleToBitcode(*source, bitcodeOutput, options,
                                           error))
@@ -1031,9 +1082,12 @@ void runOnLargeStack(llvm::function_ref<void()> function) {
 
 } // namespace
 
+extern "C" {
+
 int32_t hipep_pytorch_compile_mlir(const char *data, size_t size,
                                    const hipep_pytorch_blob *blobs,
                                    size_t blobCount, int32_t device,
+                                   const char *options_json,
                                    hipep_pytorch_executable **out) {
   if (out)
     *out = nullptr;
@@ -1042,6 +1096,7 @@ int32_t hipep_pytorch_compile_mlir(const char *data, size_t size,
     if (!data || !size || !out || device < 0 || (blobCount != 0 && !blobs))
       throw std::invalid_argument(
           "MLIR text, device ordinal and output handle are required");
+    const auto options = parseOptions(options_json);
 
     // Reject devices that do not exist or are unsupported before
     // requireHipDevice: a successful request commits the process-wide
@@ -1075,7 +1130,7 @@ int32_t hipep_pytorch_compile_mlir(const char *data, size_t size,
       llvm::SmallVector<char, 0> bitcode;
       compileToBitcode(llvm::StringRef(data, size),
                        llvm::ArrayRef<hipep_pytorch_blob>(blobs, blobCount),
-                       *executable, bitcode);
+                       options, *executable, bitcode);
       loadExecutable(*executable,
                      llvm::StringRef(bitcode.data(), bitcode.size()));
     });
@@ -1091,6 +1146,15 @@ int32_t hipep_pytorch_compile_mlir(const char *data, size_t size,
     lastError = error.what();
     return HIPEP_PYTORCH_ERROR;
   }
+}
+
+uint32_t hipep_pytorch_input_count(const hipep_pytorch_executable *executable) {
+  return executable ? static_cast<uint32_t>(executable->inputs.size()) : 0;
+}
+
+uint32_t
+hipep_pytorch_output_count(const hipep_pytorch_executable *executable) {
+  return executable ? static_cast<uint32_t>(executable->outputs.size()) : 0;
 }
 
 int32_t hipep_pytorch_get_input_desc(const hipep_pytorch_executable *executable,

@@ -40,8 +40,9 @@ from the command line with `hip-torch-runner` (see [torch.export](#torchexport))
   failure, an operation hip-ep does not lower) runs through PyTorch.
   `options={"require_full_compilation": True}` turns that fallback into
   `HipepUnsupportedError`; PyTorch may wrap it in `BackendCompilerFailed`.
-- `HipepError` reports installation, compilation and execution faults. A
-  native failure is never replayed in PyTorch.
+- `HipepError` reports installation, compilation and execution faults, a
+  missing native library included. A native failure is never replayed in
+  PyTorch.
 - Outputs are allocated by PyTorch on the current stream. The native run uses
   that stream and synchronizes it before returning.
 
@@ -53,19 +54,23 @@ from the command line with `hip-torch-runner` (see [torch.export](#torchexport))
 ```python
 import torch
 import pytorch_hip
+from torch.utils._pytree import tree_map
 
 program = torch.export.load("model.pt2")
 compiled = pytorch_hip.compile_exported(program)  # device="cuda" by default
-args, kwargs = program.example_inputs
-outputs = compiled(*(a.to("cuda") for a in args), **{k: v.to("cuda") for k, v in kwargs.items()})
+args, kwargs = tree_map(
+    lambda v: v.to("cuda") if isinstance(v, torch.Tensor) else v,
+    program.example_inputs,
+)
+outputs = compiled(*args, **kwargs)
 ```
 
 - Calls take the program's own arguments and return its output structure.
   Every tensor argument must be on the compiled device; non-tensor arguments
   are fixed into the graph.
 - Each input signature (static shapes, dtypes, argument structure and
-  non-tensor values) compiles once, on first use or through
-  `compiled.prepare(...)`. A dimension the program exported as dynamic is not
+  non-tensor values, each keyed by its type and exact value) compiles once, on
+  first use or through `compiled.prepare(...)`. A dimension the program exported as dynamic is not
   part of the signature: one compile serves every size in its exported range.
   A call outside the range, or a graph that cannot compile with symbolic sizes,
   compiles at its concrete shapes.
@@ -74,6 +79,20 @@ outputs = compiled(*(a.to("cuda") for a in args), **{k: v.to("cuda") for k, v in
 - There is no PyTorch fallback: a graph hip-ep cannot lower raises
   `HipepUnsupportedError`. Programs that update their buffers in place are
   refused. Outputs do not record autograd history.
+- Each compilation freezes the program's weights into its graph, so treat the
+  program's state as immutable. An in-place update of a weight after
+  `compile_exported` (detected through its version counter) makes later calls
+  raise `HipepUnsupportedError`; compile the program again.
+- Compilations are kept for the life of the compiled program. A program called
+  with many distinct shapes (variable-length sequences) should pass
+  `compile_exported(program, max_cache_size=N)`: the least recently used
+  signature is then dropped and its native executable released once no call is
+  still running it.
+- A compiled program may be called from several threads. Calls with a
+  signature that is not compiled yet wait for one shared compilation, while
+  other signatures stay usable.
+- Calls under autocast are refused: the program's dtypes are fixed when it is
+  exported, so export it with the dtypes it should run in.
 
 ### hip-torch-runner
 

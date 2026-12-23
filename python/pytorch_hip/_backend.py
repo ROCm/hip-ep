@@ -4,7 +4,11 @@
 #
 """TorchDynamo binding to torch-mlir and the hip-ep runtime."""
 
+import contextlib
 import operator
+import os
+import sys
+import threading
 from contextlib import nullcontext
 
 import torch
@@ -14,7 +18,41 @@ from torch.fx.experimental.symbolic_shapes import ConstraintViolationError
 from torch.utils._pytree import tree_unflatten
 
 from . import HipepUnsupportedError
-from ._native import ImportedGraph, Executable, configured_library
+from ._native import ImportedGraph, Executable, configured_library, keep_whole_ops
+
+
+# sys.setdlopenflags is process-global: overlapping imports would otherwise
+# save each other's modified flags as "previous" and leak them.
+_dlopen_flags_lock = threading.Lock()
+
+
+@contextlib.contextmanager
+def _private_symbols():
+    """Load native extensions without publishing their symbols process-wide.
+
+    The PyPI torch-mlir wheel statically links its own LLVM. On Linux, a
+    library loaded ``RTLD_GLOBAL`` puts that LLVM in the lookup scope of every
+    library loaded later, so two LLVM copies (torch-mlir's and PyTorch's) can
+    share one ``llvm::cl`` registry and abort in ``ParseCommandLineOptions``.
+    ``RTLD_LOCAL`` stops torch-mlir publishing its symbols, but its own
+    references still resolve through the global scope first, which can reach
+    PyTorch's LLVM. ``RTLD_DEEPBIND`` (glibc only) makes it search its own
+    libraries first. Windows DLLs already have private symbol namespaces, and
+    it has neither ``sys.setdlopenflags`` nor ``os.RTLD_LOCAL``, so there this
+    does nothing.
+    """
+    if not (hasattr(sys, "setdlopenflags") and hasattr(os, "RTLD_LOCAL")):
+        yield
+        return
+    with _dlopen_flags_lock:
+        previous = sys.getdlopenflags()
+        flags = (previous & ~os.RTLD_GLOBAL) | os.RTLD_LOCAL
+        flags |= getattr(os, "RTLD_DEEPBIND", 0)
+        sys.setdlopenflags(flags)
+        try:
+            yield
+        finally:
+            sys.setdlopenflags(previous)
 
 
 def input_signature(inputs, dynamic_axes=None):
@@ -134,6 +172,32 @@ def reject_aliased_outputs(program):
         raise HipepUnsupportedError(
             "hip-ep cannot preserve outputs that alias an input or each other"
         )
+
+
+def reject_input_as_strided(program):
+    """Reject ``as_strided`` over a user input.
+
+    ``as_strided`` addresses the input's storage, but the graph is traced and
+    run on a contiguous copy, so a non-contiguous argument would give a
+    different result than in eager PyTorch. The decompositions turn the op into
+    an index gather over the logical tensor, so this runs before them.
+    """
+    user_inputs = {
+        spec.arg.name
+        for spec in program.graph_signature.input_specs
+        if spec.kind == InputKind.USER_INPUT and isinstance(spec.arg, TensorArgument)
+    }
+    for node in program.graph.nodes:
+        if (
+            node.op == "call_function"
+            and isinstance(node.target, torch._ops.OpOverload)
+            and node.target._schema.name.startswith("aten::as_strided")
+            and _storage_root(node).name in user_inputs
+        ):
+            raise HipepUnsupportedError(
+                "hip-ep cannot run as_strided over an input: the graph runs on "
+                "a contiguous copy of its inputs"
+            )
 
 
 def _route_state_in_lists_through_nodes(program):
@@ -264,10 +328,12 @@ def _blob_hooks():
     return BlobHooks()
 
 
-def import_mlir(module, example_inputs, dynamic_shapes=None):
+def import_mlir(module, example_inputs, dynamic_shapes=None, *, keep_whole):
     """Export ``module`` at ``example_inputs`` and import it as Torch MLIR.
 
-    Returns an ``ImportedGraph`` and the output tree.
+    ``keep_whole`` names the ops the native library lowers as one op, which the
+    importer must not decompose (see ``_native.keep_whole_ops``). Returns an
+    ``ImportedGraph`` and the output tree.
 
     ``module`` takes its inputs as ``*tensors``. ``dynamic_shapes`` holds one
     entry per input, as the ``torch.export.export`` argument of that name does;
@@ -275,9 +341,10 @@ def import_mlir(module, example_inputs, dynamic_shapes=None):
     of the sizes of ``example_inputs``.
     """
     try:
-        from torch_mlir import fx
-        from torch_mlir.compiler_utils import TorchMlirCompilerError
-        from torch_mlir.extras.fx_decomp_util import get_decomposition_table
+        with _private_symbols():
+            from torch_mlir import fx
+            from torch_mlir.compiler_utils import TorchMlirCompilerError
+            from torch_mlir.extras.fx_decomp_util import get_decomposition_table
     except ImportError as error:
         raise HipepUnsupportedError(
             "Install torch-mlir in the PyTorch environment"
@@ -289,11 +356,7 @@ def import_mlir(module, example_inputs, dynamic_shapes=None):
     # Ops hip-ep lowers whole. Left undecomposed they reach its lowerings as one
     # op; decomposed, a norm turns into FP64 sums and divisions that hip-ep has
     # no kernel for.
-    legal_ops = [
-        "aten.scaled_dot_product_attention",
-        "aten.native_layer_norm",
-        "aten.native_group_norm",
-    ]
+    legal_ops = list(keep_whole)
     try:
         program = torch.export.export(
             module,
@@ -308,6 +371,7 @@ def import_mlir(module, example_inputs, dynamic_shapes=None):
         raise HipepUnsupportedError(
             f"The graph does not hold for symbolic sizes: {error}"
         ) from error
+    reject_input_as_strided(program)
     program = program.run_decompositions(get_decomposition_table(legal_ops))
     _route_state_in_lists_through_nodes(program)
     _expose_non_persistent_buffers(program)
@@ -328,9 +392,11 @@ def import_mlir(module, example_inputs, dynamic_shapes=None):
             import_symbolic_shape_expressions=dynamic_shapes is not None,
             hooks=hooks,
         )
-    except (NotImplementedError, TorchMlirCompilerError) as error:
+    except (NotImplementedError, TorchMlirCompilerError, KeyError) as error:
+        # A KeyError is the importer's lookup of a dtype it has no MLIR type for
+        # (torch.uint16), so it is as unsupported as a NotImplementedError.
         raise HipepUnsupportedError(
-            f"torch-mlir could not import the graph: {error}"
+            f"torch-mlir could not import the graph: {error!r}"
         ) from error
     graph = ImportedGraph(str(mlir).encode("utf-8"), tuple(hooks.blobs))
     return graph, program.call_spec.out_spec
@@ -490,7 +556,10 @@ def compile_region(graph_module, example_inputs, *, options=None, mode=None):
             # export runs outside it.
             with torch._guards.tracing(None) if dynamic_shapes else nullcontext():
                 graph, output_tree = import_mlir(
-                    module, contiguous_inputs, dynamic_shapes
+                    module,
+                    contiguous_inputs,
+                    dynamic_shapes,
+                    keep_whole=keep_whole_ops(library),
                 )
             executable = Executable(
                 library, device.index, graph, output_tree.num_leaves

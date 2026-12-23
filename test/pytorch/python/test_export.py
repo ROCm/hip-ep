@@ -8,6 +8,9 @@ import importlib.util
 import subprocess
 import sys
 import textwrap
+import threading
+import time
+import types
 
 import pytest
 import torch
@@ -53,7 +56,7 @@ def fake_native(monkeypatch):
         def output_shapes(self, shapes):
             return shapes
 
-    def fake_import(module, inputs, dynamic_shapes=None):
+    def fake_import(module, inputs, dynamic_shapes=None, *, keep_whole):
         compiled.append(tuple(tensor.shape for tensor in inputs))
         program = torch.export.export(module, inputs, strict=False)
         return ImportedGraph(b""), program.call_spec.out_spec
@@ -62,6 +65,7 @@ def fake_native(monkeypatch):
         return [tensor.clone() for tensor in inputs]
 
     monkeypatch.setattr(_export, "configured_library", object)
+    monkeypatch.setattr(_export, "keep_whole_ops", lambda library: ())
     monkeypatch.setattr(_export, "import_mlir", fake_import)
     monkeypatch.setattr(_export, "Executable", FakeExecutable)
     monkeypatch.setattr(_export, "run_executable", fake_run)
@@ -119,9 +123,9 @@ def test_a_cpu_trace_is_retargeted_to_the_compile_device(fake_native, monkeypatc
     monkeypatch.setattr(
         _export,
         "import_mlir",
-        lambda module, inputs, shapes=None: (
+        lambda module, inputs, shapes=None, **_: (
             ImportedGraph(cpu_graph),
-            fake_import(module, inputs)[1],
+            fake_import(module, inputs, keep_whole=())[1],
         ),
     )
     compiled = _export.CompiledProgram(_program(), torch.device("cuda", 0))
@@ -132,10 +136,10 @@ def test_a_cpu_trace_is_retargeted_to_the_compile_device(fake_native, monkeypatc
 
 def test_falls_back_to_a_static_compile(fake_native, monkeypatch):
     # A graph that cannot be compiled with symbolic sizes compiles per shape.
-    def refuse(module, inputs, dynamic_shapes=None):
+    def refuse(module, inputs, dynamic_shapes=None, **kwargs):
         if dynamic_shapes is not None:
             raise HipepUnsupportedError("no symbolic sizes")
-        return fake_import(module, inputs)
+        return fake_import(module, inputs, **kwargs)
 
     fake_import = _export.import_mlir
     monkeypatch.setattr(_export, "import_mlir", refuse)
@@ -165,6 +169,193 @@ def test_derived_size_compiles_for_the_concrete_shape(fake_native):
     (wide, _), _ = _inputs(batch=8)
     compiled(wide, scale, **kwargs)
     assert fake_native == [((4, 4), (3,)), ((8, 4), (3,))]
+
+
+def test_scalar_values_are_keyed_by_type_and_exact_value(fake_native, monkeypatch):
+    compiled = _export.CompiledProgram(_program(), torch.device("cpu"))
+    calls = []
+    # A scalar the program was not exported with fails its guard, so count the
+    # compilations without running them.
+    monkeypatch.setattr(
+        compiled,
+        "_compile",
+        lambda *args: calls.append(args)
+        or (types.SimpleNamespace(output_shapes=tuple), None),
+    )
+    (x, _), kwargs = _inputs()
+
+    # Equal as Python values, different as graph inputs.
+    for scale in (1.0, 1.0, 1, True, 0.0, -0.0, 0, False):
+        compiled.prepare(x, scale, **kwargs)
+    assert len(calls) == 7
+    # A NaN misses a plain ``==`` lookup every time; it must hit the cache.
+    for _ in range(3):
+        compiled.prepare(x, float("nan"), **kwargs)
+    assert len(calls) == 8
+
+
+def test_rejects_state_updated_after_compilation(fake_native):
+    program = _program()
+    compiled = _export.CompiledProgram(program, torch.device("cpu"))
+    (x, scale), kwargs = _inputs()
+    compiled.prepare(x, scale, **kwargs)
+
+    with torch.no_grad():
+        program.state_dict["linear.weight"].add_(1)
+    with pytest.raises(HipepUnsupportedError, match="state changed"):
+        compiled.prepare(x, scale, **kwargs)
+    (wide, _), _ = _inputs(batch=5)
+    with pytest.raises(HipepUnsupportedError, match="state changed"):
+        compiled(wide, scale, **kwargs)
+    assert len(fake_native) == 1
+
+    # A program compiled after the update sees the new weights.
+    _export.CompiledProgram(program, torch.device("cpu")).prepare(x, scale, **kwargs)
+    assert len(fake_native) == 2
+
+
+def test_concurrent_calls_compile_a_signature_once(fake_native, monkeypatch):
+    compiled = _export.CompiledProgram(_program(), torch.device("cpu"))
+    (x, scale), kwargs = _inputs()
+    started = threading.Event()
+    release = threading.Event()
+    real_compile = compiled._compile
+
+    def slow_compile(*args):
+        started.set()
+        assert release.wait(timeout=30)
+        return real_compile(*args)
+
+    monkeypatch.setattr(compiled, "_compile", slow_compile)
+    errors = []
+
+    def call():
+        try:
+            compiled.prepare(x, scale, **kwargs)
+        except BaseException as error:  # reported on the main thread
+            errors.append(error)
+
+    threads = [threading.Thread(target=call) for _ in range(4)]
+    threads[0].start()
+    assert started.wait(timeout=30)
+    for thread in threads[1:]:
+        thread.start()
+    release.set()
+    for thread in threads:
+        thread.join(timeout=30)
+    assert not errors
+    assert len(fake_native) == 1
+
+
+def test_failed_compilation_is_not_cached(fake_native, monkeypatch):
+    compiled = _export.CompiledProgram(_program(), torch.device("cpu"))
+    (x, scale), kwargs = _inputs()
+    real_compile = compiled._compile
+    monkeypatch.setattr(
+        compiled,
+        "_compile",
+        lambda *args: (_ for _ in ()).throw(HipepUnsupportedError("no")),
+    )
+    for _ in range(2):
+        with pytest.raises(HipepUnsupportedError, match="no"):
+            compiled.prepare(x, scale, **kwargs)
+    monkeypatch.setattr(compiled, "_compile", real_compile)
+    compiled.prepare(x, scale, **kwargs)
+    assert len(fake_native) == 1
+
+
+def test_waiter_of_a_failed_build_does_not_race_a_newer_builder(
+    fake_native, monkeypatch
+):
+    compiled = _export.CompiledProgram(_program(), torch.device("cpu"))
+    (x, scale), kwargs = _inputs()
+    real_compile = compiled._compile
+    first_started = threading.Event()
+    fail_first = threading.Event()
+    second_started = threading.Event()
+    release_rest = threading.Event()
+    guard = threading.Lock()
+    state = {"calls": 0, "active": 0, "max_active": 0}
+
+    def compile_(*args):
+        with guard:
+            state["calls"] += 1
+            call = state["calls"]
+            state["active"] += 1
+            state["max_active"] = max(state["max_active"], state["active"])
+        try:
+            if call == 1:
+                first_started.set()
+                assert fail_first.wait(timeout=30)
+                raise HipepUnsupportedError("first build fails")
+            second_started.set()
+            assert release_rest.wait(timeout=30)
+            return real_compile(*args)
+        finally:
+            with guard:
+                state["active"] -= 1
+
+    monkeypatch.setattr(compiled, "_compile", compile_)
+
+    def call():
+        try:
+            compiled.prepare(x, scale, **kwargs)
+        except HipepUnsupportedError:
+            pass
+
+    first = threading.Thread(target=call)
+    waiter = threading.Thread(target=call)
+    first.start()
+    assert first_started.wait(timeout=30)
+    waiter.start()
+    time.sleep(0.3)  # let the waiter block on the first build's lock
+    fail_first.set()
+    first.join(timeout=30)
+    assert second_started.wait(timeout=30)
+    newcomer = threading.Thread(target=call)
+    newcomer.start()
+    time.sleep(0.3)  # a racing newcomer would start a concurrent build now
+    release_rest.set()
+    for thread in (waiter, newcomer):
+        thread.join(timeout=30)
+    assert state["max_active"] == 1
+    assert not compiled._building
+
+
+def test_cache_drops_the_least_recently_used_signature(fake_native):
+    compiled = _export.CompiledProgram(
+        _program(), torch.device("cpu"), max_cache_size=2
+    )
+    built = []
+
+    def get(key):
+        return compiled._cached(key, lambda: built.append(key) or key)
+
+    for key in ("a", "b", "a", "c"):  # "b" is the least recently used at "c"
+        get(key)
+    assert built == ["a", "b", "c"]
+    get("a")
+    assert built == ["a", "b", "c"]
+    get("b")
+    assert built == ["a", "b", "c", "b"]
+    assert len(compiled._compiled) == 2
+
+
+@pytest.mark.parametrize("size", [0, -1, 1.5, True])
+def test_cache_size_must_be_a_positive_int(size):
+    with pytest.raises(ValueError, match="max_cache_size"):
+        _export.CompiledProgram(_program(), torch.device("cpu"), max_cache_size=size)
+
+
+def test_rejects_autocast(fake_native):
+    compiled = _export.CompiledProgram(_program(), torch.device("cpu"))
+    (x, scale), kwargs = _inputs()
+    with torch.autocast("cpu", dtype=torch.bfloat16):
+        with pytest.raises(HipepUnsupportedError, match="autocast"):
+            compiled(x, scale, **kwargs)
+    assert not fake_native
+    compiled.prepare(x, scale, **kwargs)
+    assert len(fake_native) == 1
 
 
 def test_rejects_unsupported_inputs(fake_native):
@@ -213,6 +404,35 @@ def test_load_model_sources(tmp_path):
     assert runner.run(["-m", str(tmp_path / "missing.pt2")]) == runner.EXIT_ERROR
 
 
+def test_load_model_supports_postponed_dataclass_annotations(tmp_path):
+    source = tmp_path / "model.py"
+    source.write_text(
+        textwrap.dedent(
+            """
+            from __future__ import annotations
+
+            import dataclasses
+
+            import torch
+
+            @dataclasses.dataclass
+            class Config:
+                width: int = 2
+
+            model = torch.nn.Linear(4, Config().width)
+            example_inputs = (torch.randn(3, 4),)
+            """
+        )
+    )
+    program, _, _ = runner.load_model(source)
+    assert isinstance(program, torch.export.ExportedProgram)
+
+    (tmp_path / "broken.py").write_text("raise RuntimeError('boom')\n")
+    with pytest.raises(RuntimeError, match="boom"):
+        runner.load_model(tmp_path / "broken.py")
+    assert "hip_torch_runner_model" not in sys.modules
+
+
 @pytest.mark.parametrize(
     "actual, expected, passed",
     [
@@ -221,6 +441,10 @@ def test_load_model_sources(tmp_path):
         (torch.tensor([2.0, 4.0]), torch.tensor([1.0, 2.0]), False),
         (torch.tensor([1.0, float("inf")]), torch.tensor([1.0, float("inf")]), True),
         (torch.tensor([1.0, float("nan")]), torch.tensor([1.0, 2.0]), False),
+        (torch.tensor([1.0, float("nan")]), torch.tensor([1.0, float("nan")]), True),
+        (torch.tensor([float("nan"), 1.0]), torch.tensor([1.0, float("nan")]), False),
+        (torch.tensor([float("inf")]), torch.tensor([float("-inf")]), False),
+        (torch.tensor([float("nan")]), torch.tensor([float("inf")]), False),
         (torch.tensor([1, 2]), torch.tensor([1, 2]), True),
         (torch.tensor([1, 2]), torch.tensor([1, 3]), False),
         (torch.zeros(2), torch.zeros(2), True),

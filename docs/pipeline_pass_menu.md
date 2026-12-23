@@ -90,6 +90,7 @@ see [below](#passes-that-are-not-individually-nameable)). Prefer, in order:
 | Name | Options | What it builds |
 |---|---|---|
 | `onnx-to-hip-pipeline` | `externalize-output-dir`, `externalize-min-num-elements`, `skip-constant-data` | ONNX dialect → fully bufferized, pooled HIP memref IR with resolved extern constants. |
+| `hip-input-pipeline` | as `onnx-to-hip-pipeline` | HIP tensor IR with its context argument → bufferized, pooled HIP memref IR (see [HIP-dialect input](#hip-dialect-input)). |
 | `ggml-to-hip-pipeline` | as `onnx-to-hip-pipeline` | `ggml` dialect → bufferized, pooled HIP memref IR (`hip-add-context-arg`, `convert-ggml-to-hip`, then the tail `onnx-to-hip-pipeline` runs after `convert-onnx-to-hip`). Built with `HIPDNN_EP_BUILD_GGML`; the compiler selects it for a module with `ggml.schema` ([ggml-backend.md](design/ggml-backend.md)). |
 | `hip-to-llvm-pipeline` | `constants-file` | HIP memref IR → LLVM dialect + the C-ABI interface (`inference_init/compute/cleanup`, metadata). |
 | `hipdnn-pipeline` | `constants-file`, `constants-dir`, `externalize-min-num-elements` | The full ONNX→HIP→LLVM→interface flow (chains the two above). |
@@ -207,7 +208,7 @@ the selected perfConfig string are printed only with `--verbose`.
 
 | Name | Anchor | One-liner |
 |---|---|---|
-| `simplify-onnx` | module | Pre-lowering ONNX cleanups (`CastLike`→`Cast`, drop dead type-donor args). |
+| `simplify-onnx` | module | Pre-lowering ONNX cleanups (`CastLike`→`Cast`, drop dead type-donor args, f64→f32 demotion inside functions with no f64 boundary; opt out with `demote-f64=false`). |
 | `hip-add-context-arg` | module | Inject the `!hip.context` argument into functions. |
 | `onnx-loop-outline` | module | Outline `onnx.Loop` bodies into separate `func.func` ops. |
 | `onnx-scan-outline` | module | Outline supported forward, axis-0 `onnx.Scan` bodies and materialize their state and stacked outputs. |
@@ -455,6 +456,25 @@ HIP → LLVM  (buildHipToLLVMPipeline)
   generate-interface
   «slot: AfterGenerateInterface»
 ```
+
+### HIP-dialect input
+
+A frontend that delivers HIP-dialect IR (the PyTorch frontend, through
+`CompilerDriver::compileHipModuleToBitcode`) is compiled with
+`buildHipInputPipeline` and then `buildHipToLLVMPipeline`:
+
+```
+HIP → HIP  (buildHipInputPipeline)
+  the shared-head folds listed above, from hip-recognize-nearest-upsample
+    to hip-fold-space-to-depth-into-conv
+  func.func(hip-hoist-pointwise-over-upsample)
+  the tail listed above, from hip-fold-norm-epilogue on
+```
+
+`HIPDNN_EP_PIPELINE` and `HIPDNN_EP_ROCMLIR` do not apply to this input; the
+compiler warns when either is set. The `AfterSimplifyOnnx`,
+`AfterOnnxLoopOutline` and `AfterConvertOnnxToHip` plugin slots belong to the
+ONNX head and do not run.
 
 ---
 

@@ -293,7 +293,9 @@ void eraseDeadCondition(Value condition) {
              Torch::AtenNeIntOp, Torch::Aten__And__BoolOp, Torch::AtenIntBoolOp,
              Torch::AtenBoolIntOp>(op))
       continue;
-    llvm::append_range(worklist, op->getOperands());
+    for (Value operand : op->getOperands())
+      if (!llvm::is_contained(worklist, operand))
+        worklist.push_back(operand);
     op->erase();
   }
 }

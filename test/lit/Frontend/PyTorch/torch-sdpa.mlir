@@ -3,9 +3,11 @@
 
 // RUN: hip-mlir-opt %s --hip-add-context-arg --convert-torch-to-hip | FileCheck %s
 
-// Lowering check: sdpa.
+// Lowering check: sdpa. A row is fully masked exactly when its maximum score is
+// -inf; the NaN-propagating reduce_max keeps a row with a NaN unmasked.
 // CHECK-LABEL: func.func @main(
 // CHECK-SAME: [[CTX:%[a-z0-9_]+]]: !hip.context
+// CHECK: [[NEGINF:%.*]] = hip.constant {value = dense<0xFF800000> : tensor<f32>} : tensor<f32>
 // CHECK: hip.cast([[CTX]]) ins({{.*}} : tensor<1x12x11x64xf16>) outs({{.*}} : tensor<1x12x11x64xf32>) {to = 1 : i64} : tensor<1x12x11x64xf32>
 // CHECK: hip.cast([[CTX]]) ins({{.*}} : tensor<1x12x11x64xf16>) outs({{.*}} : tensor<1x12x11x64xf32>) {to = 1 : i64} : tensor<1x12x11x64xf32>
 // CHECK: hip.constant {value = dense<0.353553385> : tensor<f32>} : tensor<f32>
@@ -13,17 +15,15 @@
 // CHECK: hip.mul([[CTX]]) ins({{.*}}, {{.*}} : tensor<1x12x11x64xf32>, tensor<f32>) outs({{.*}} : tensor<1x12x11x64xf32>) -> tensor<1x12x11x64xf32>
 // CHECK: hip.mul([[CTX]]) ins({{.*}}, {{.*}} : tensor<1x12x11x64xf32>, tensor<f32>) outs({{.*}} : tensor<1x12x11x64xf32>) -> tensor<1x12x11x64xf32>
 // CHECK: hip.matmul([[CTX]]) ins({{.*}}, {{.*}} : tensor<1x12x11x64xf32>, tensor<1x12x11x64xf32>) outs({{.*}} : tensor<1x12x11x11xf32>) {transB = 1 : i64} : tensor<1x12x11x11xf32>
-// CHECK: hip.constant {value = dense<0.000000e+00> : tensor<f32>} : tensor<f32>
-// CHECK: hip.constant {value = dense<0xFF800000> : tensor<f32>} : tensor<f32>
+// CHECK: [[ZERO:%.*]] = hip.constant {value = dense<0.000000e+00> : tensor<f32>} : tensor<f32>
 // CHECK: hip.cast([[CTX]]) ins({{.*}} : tensor<1x1x11x11xf16>) outs({{.*}} : tensor<1x1x11x11xf32>) {to = 1 : i64} : tensor<1x1x11x11xf32>
-// CHECK: hip.add([[CTX]]) ins({{.*}}, {{.*}} : tensor<1x12x11x11xf32>, tensor<1x1x11x11xf32>) outs({{.*}} : tensor<1x12x11x11xf32>) -> tensor<1x12x11x11xf32>
-// CHECK: hip.equal([[CTX]]) ins({{.*}}, {{.*}} : tensor<1x12x11x11xf32>, tensor<f32>) outs({{.*}} : tensor<1x12x11x11xi1>) : tensor<1x12x11x11xi1>
-// CHECK: hip.constant {value = dense<1.000000e+00> : tensor<f32>} : tensor<f32>
-// CHECK: hip.where([[CTX]]) ins({{.*}}, {{.*}}, {{.*}} : tensor<1x12x11x11xi1>, tensor<f32>, tensor<f32>) outs({{.*}} : tensor<1x12x11x11xf32>) : tensor<1x12x11x11xf32>
-// CHECK: hip.reduce_max([[CTX]]) ins({{.*}}, {{.*}} : tensor<1x12x11x11xf32>, tensor<1xi64>) outs({{.*}} : tensor<1x12x11x1xf32>) {reduced_axes = array<i64: 3>} : tensor<1x12x11x1xf32>
-// CHECK: hip.equal([[CTX]]) ins({{.*}}, {{.*}} : tensor<1x12x11x1xf32>, tensor<f32>) outs({{.*}} : tensor<1x12x11x1xi1>) : tensor<1x12x11x1xi1>
-// CHECK: hip.miopen.softmax([[CTX]]) ins({{.*}} : tensor<1x12x11x11xf32>) outs({{.*}} : tensor<1x12x11x11xf32>) -> tensor<1x12x11x11xf32>
-// CHECK: hip.where([[CTX]]) ins({{.*}}, {{.*}}, {{.*}} : tensor<1x12x11x1xi1>, tensor<f32>, tensor<1x12x11x11xf32>) outs({{.*}} : tensor<1x12x11x11xf32>) : tensor<1x12x11x11xf32>
+// CHECK: [[SCORES:%.*]] = hip.add([[CTX]]) ins({{.*}}, {{.*}} : tensor<1x12x11x11xf32>, tensor<1x1x11x11xf32>) outs({{.*}} : tensor<1x12x11x11xf32>) -> tensor<1x12x11x11xf32>
+// CHECK-NOT: hip.equal
+// CHECK-NOT: hip.where
+// CHECK: [[ROWMAX:%.*]] = hip.reduce_max([[CTX]]) ins([[SCORES]], {{.*}} : tensor<1x12x11x11xf32>, tensor<1xi64>) outs({{.*}} : tensor<1x12x11x1xf32>) {reduced_axes = array<i64: 3>} : tensor<1x12x11x1xf32>
+// CHECK: [[MASKED:%.*]] = hip.equal([[CTX]]) ins([[ROWMAX]], [[NEGINF]] : tensor<1x12x11x1xf32>, tensor<f32>) outs({{.*}} : tensor<1x12x11x1xi1>) : tensor<1x12x11x1xi1>
+// CHECK: [[PROBS:%.*]] = hip.miopen.softmax([[CTX]]) ins([[SCORES]] : tensor<1x12x11x11xf32>) outs({{.*}} : tensor<1x12x11x11xf32>) -> tensor<1x12x11x11xf32>
+// CHECK: hip.where([[CTX]]) ins([[MASKED]], [[ZERO]], [[PROBS]] : tensor<1x12x11x1xi1>, tensor<f32>, tensor<1x12x11x11xf32>) outs({{.*}} : tensor<1x12x11x11xf32>) : tensor<1x12x11x11xf32>
 // CHECK: hip.cast([[CTX]]) ins({{.*}} : tensor<1x12x11x64xf16>) outs({{.*}} : tensor<1x12x11x64xf32>) {to = 1 : i64} : tensor<1x12x11x64xf32>
 // CHECK: hip.matmul([[CTX]]) ins({{.*}}, {{.*}} : tensor<1x12x11x11xf32>, tensor<1x12x11x64xf32>) outs({{.*}} : tensor<1x12x11x64xf32>) : tensor<1x12x11x64xf32>
 // CHECK: hip.cast([[CTX]]) ins({{.*}} : tensor<1x12x11x64xf32>) outs({{.*}} : tensor<1x12x11x64xf16>) {to = 10 : i64} : tensor<1x12x11x64xf16>
@@ -31,22 +31,21 @@
 // CHECK-NOT: torch.
 // CHECK-LABEL: func.func @boolean_mask(
 // CHECK-SAME: [[CTX:%[a-z0-9_]+]]: !hip.context
+// CHECK: [[NEGINF:%.*]] = hip.constant {value = dense<0xFF800000> : tensor<f32>} : tensor<f32>
 // CHECK: hip.constant {value = dense<0.707106769> : tensor<f32>} : tensor<f32>
 // CHECK: hip.constant {value = dense<0.707106769> : tensor<f32>} : tensor<f32>
 // CHECK: hip.mul([[CTX]]) ins({{.*}}, {{.*}} : tensor<1x2x3x4xf32>, tensor<f32>) outs({{.*}} : tensor<1x2x3x4xf32>) -> tensor<1x2x3x4xf32>
 // CHECK: hip.mul([[CTX]]) ins({{.*}}, {{.*}} : tensor<1x2x5x4xf32>, tensor<f32>) outs({{.*}} : tensor<1x2x5x4xf32>) -> tensor<1x2x5x4xf32>
 // CHECK: hip.matmul([[CTX]]) ins({{.*}}, {{.*}} : tensor<1x2x3x4xf32>, tensor<1x2x5x4xf32>) outs({{.*}} : tensor<1x2x3x5xf32>) {transB = 1 : i64} : tensor<1x2x3x5xf32>
-// CHECK: hip.constant {value = dense<0.000000e+00> : tensor<f32>} : tensor<f32>
-// CHECK: hip.constant {value = dense<0xFF800000> : tensor<f32>} : tensor<f32>
-// CHECK: hip.where([[CTX]]) ins({{.*}}, {{.*}}, {{.*}} : tensor<3x5xi1>, tensor<f32>, tensor<f32>) outs({{.*}} : tensor<3x5xf32>) : tensor<3x5xf32>
-// CHECK: hip.add([[CTX]]) ins({{.*}}, {{.*}} : tensor<1x2x3x5xf32>, tensor<3x5xf32>) outs({{.*}} : tensor<1x2x3x5xf32>) -> tensor<1x2x3x5xf32>
-// CHECK: hip.equal([[CTX]]) ins({{.*}}, {{.*}} : tensor<1x2x3x5xf32>, tensor<f32>) outs({{.*}} : tensor<1x2x3x5xi1>) : tensor<1x2x3x5xi1>
-// CHECK: hip.constant {value = dense<1.000000e+00> : tensor<f32>} : tensor<f32>
-// CHECK: hip.where([[CTX]]) ins({{.*}}, {{.*}}, {{.*}} : tensor<1x2x3x5xi1>, tensor<f32>, tensor<f32>) outs({{.*}} : tensor<1x2x3x5xf32>) : tensor<1x2x3x5xf32>
-// CHECK: hip.reduce_max([[CTX]]) ins({{.*}}, {{.*}} : tensor<1x2x3x5xf32>, tensor<1xi64>) outs({{.*}} : tensor<1x2x3x1xf32>) {reduced_axes = array<i64: 3>} : tensor<1x2x3x1xf32>
-// CHECK: hip.equal([[CTX]]) ins({{.*}}, {{.*}} : tensor<1x2x3x1xf32>, tensor<f32>) outs({{.*}} : tensor<1x2x3x1xi1>) : tensor<1x2x3x1xi1>
-// CHECK: hip.miopen.softmax([[CTX]]) ins({{.*}} : tensor<1x2x3x5xf32>) outs({{.*}} : tensor<1x2x3x5xf32>) -> tensor<1x2x3x5xf32>
-// CHECK: hip.where([[CTX]]) ins({{.*}}, {{.*}}, {{.*}} : tensor<1x2x3x1xi1>, tensor<f32>, tensor<1x2x3x5xf32>) outs({{.*}} : tensor<1x2x3x5xf32>) : tensor<1x2x3x5xf32>
+// CHECK: [[ZERO:%.*]] = hip.constant {value = dense<0.000000e+00> : tensor<f32>} : tensor<f32>
+// CHECK: [[BIAS:%.*]] = hip.where([[CTX]]) ins({{.*}}, [[ZERO]], [[NEGINF]] : tensor<3x5xi1>, tensor<f32>, tensor<f32>) outs({{.*}} : tensor<3x5xf32>) : tensor<3x5xf32>
+// CHECK: [[SCORES:%.*]] = hip.add([[CTX]]) ins({{.*}}, [[BIAS]] : tensor<1x2x3x5xf32>, tensor<3x5xf32>) outs({{.*}} : tensor<1x2x3x5xf32>) -> tensor<1x2x3x5xf32>
+// CHECK-NOT: hip.equal
+// CHECK-NOT: hip.where
+// CHECK: [[ROWMAX:%.*]] = hip.reduce_max([[CTX]]) ins([[SCORES]], {{.*}} : tensor<1x2x3x5xf32>, tensor<1xi64>) outs({{.*}} : tensor<1x2x3x1xf32>) {reduced_axes = array<i64: 3>} : tensor<1x2x3x1xf32>
+// CHECK: [[MASKED:%.*]] = hip.equal([[CTX]]) ins([[ROWMAX]], [[NEGINF]] : tensor<1x2x3x1xf32>, tensor<f32>) outs({{.*}} : tensor<1x2x3x1xi1>) : tensor<1x2x3x1xi1>
+// CHECK: [[PROBS:%.*]] = hip.miopen.softmax([[CTX]]) ins([[SCORES]] : tensor<1x2x3x5xf32>) outs({{.*}} : tensor<1x2x3x5xf32>) -> tensor<1x2x3x5xf32>
+// CHECK: hip.where([[CTX]]) ins([[MASKED]], [[ZERO]], [[PROBS]] : tensor<1x2x3x1xi1>, tensor<f32>, tensor<1x2x3x5xf32>) outs({{.*}} : tensor<1x2x3x5xf32>) : tensor<1x2x3x5xf32>
 // CHECK: hip.matmul([[CTX]]) ins({{.*}}, {{.*}} : tensor<1x2x3x5xf32>, tensor<1x2x5x6xf32>) outs({{.*}} : tensor<1x2x3x6xf32>) : tensor<1x2x3x6xf32>
 // CHECK: return {{.*}} : tensor<1x2x3x6xf32>
 // CHECK-NOT: torch.
