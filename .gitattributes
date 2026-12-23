@@ -14,7 +14,13 @@
 # does not rewrite line endings on every CI run.
 .cursor/** text eol=lf working-tree-encoding=UTF-8
 
-# Loom schedule tables and tuning sources: regenerate.py hashes the sources
-# and compares the tables byte for byte, so keep LF on every checkout.
-lib/Loom/Ops/MatmulPacked/Tuning/**/*.json text eol=lf
-lib/Loom/Ops/MatmulPacked/Tuning/**/*.jsonl text eol=lf
+# Loom: build_toolchain.py and lib/Loom/CMakeLists.txt hash its sources,
+# recipes and schedules, regenerate.py compares the schedule tables byte for
+# byte, and the tests read committed data. Keep every text file LF on every
+# checkout, whatever core.autocrlf says, and the data files binary.
+lib/Loom/** text eol=lf
+test/unit/loom/** text eol=lf
+test/lit/Loom/** text eol=lf
+lib/Loom/**/*.bin binary
+lib/Loom/**/*.gz binary
+test/unit/loom/**/*.npz binary

@@ -68,9 +68,11 @@
 #include "hip_custom_kernels.h"
 #include "hip_arch_compat.h"
 #include "debug_log.h"
+#if !defined(HIP_EP_DEVICE_ONLY)
 // Offline autotune table. Only the lightweight lookup API is pulled in here;
 // the flatbuffers dependency lives entirely in matmul_nbits_autotune.cpp.
 #include "autotune/matmul_nbits/matmul_nbits_autotune.h"
+#endif
 
 #include <hip/hip_runtime.h>
 #include <hip/hip_fp16.h>
@@ -106,6 +108,7 @@
  * Section 1: Naive fallback kernel (row-major, any alignment, batched)
  * ======================================================================= */
 
+#if !defined(HIP_EP_DEVICE_ONLY)
 static constexpr int kBlockDim = 16;
 
 __global__ void matmul_nbits_kernel(
@@ -230,6 +233,7 @@ __global__ void matmul_nbits_kernel_i8(
   if (bias) acc += static_cast<float>(bias[n]);
   output[batch * M * N + m * N + n] = static_cast<__half>(acc);
 }
+#endif // !defined(HIP_EP_DEVICE_ONLY)
 
 /* =======================================================================
  * Section 1a-gemv: GEMV-style kernel for int8 weights (autotuned)
@@ -714,11 +718,9 @@ void matmul_nbits_gemv_kernel_i8(
 #define GEMV4_KEEP_OLD_A_TM8(TN, TM)                                           \
   ((TM) == 8 && (TN) == 2 && HIPDNN_VGPRS_PER_SIMD >= 1536)
 
-template <int BLOCK_SIZE, int TILE_N, bool COL_MAJOR = false, int TILE_M = 1>
-__global__ __launch_bounds__(BLOCK_SIZE)
-__attribute__((amdgpu_waves_per_eu(GEMV4_WAVES_MIN(TILE_N, TILE_M),
-                                   GEMV4_WAVES_MAX(TILE_N, TILE_M))))
-void matmul_nbits_gemv_kernel(
+template <int BLOCK_SIZE, int TILE_N, bool COL_MAJOR = false, int TILE_M = 1,
+          bool PACKED_ZP = false>
+static __device__ __forceinline__ void matmul_nbits_gemv_device(
     const __half* __restrict__ A,
     const uint8_t* __restrict__ B,
     const __half* __restrict__ scales,
@@ -822,11 +824,15 @@ void matmul_nbits_gemv_kernel(
 
     const bool has_zp = (zp != nullptr);
 
-    // Helper: read zero-point for (n_idx, grp) — FP16 when COL_MAJOR
+    // Helper: read zero-point for (n_idx, grp) — FP16 when COL_MAJOR, packed
+    // 4-bit nibble when PACKED_ZP, or unpacked uint8 byte otherwise.
     auto read_zp = [&](int64_t nidx, int64_t grp) __attribute__((always_inline)) -> float {
         if constexpr (COL_MAJOR)
             return static_cast<float>(zp_fp16[nidx * k_blocks + grp]);
-        else
+        else if constexpr (PACKED_ZP) {
+            const int64_t flat = nidx * k_blocks + grp;
+            return static_cast<float>((zp[flat >> 1] >> ((flat & 1) * 4)) & 0xF);
+        } else
             return static_cast<float>(zp[nidx * k_blocks + grp]);
     };
 
@@ -1254,6 +1260,56 @@ void matmul_nbits_gemv_kernel(
         }
     }
 }
+
+template <int BLOCK_SIZE, int TILE_N, bool COL_MAJOR = false, int TILE_M = 1>
+__global__ __launch_bounds__(BLOCK_SIZE)
+__attribute__((amdgpu_waves_per_eu(GEMV4_WAVES_MIN(TILE_N, TILE_M),
+                                   GEMV4_WAVES_MAX(TILE_N, TILE_M))))
+void matmul_nbits_gemv_kernel(
+    const __half* __restrict__ A,
+    const uint8_t* __restrict__ B,
+    const __half* __restrict__ scales,
+    const uint8_t* __restrict__ zp,
+    const __half* __restrict__ bias,
+    __half* __restrict__ output,
+    int64_t M, int64_t N, int64_t K,
+    int64_t block_size)
+{
+    matmul_nbits_gemv_device<BLOCK_SIZE, TILE_N, COL_MAJOR, TILE_M, false>(
+        A, B, scales, zp, bias, output, M, N, K, block_size);
+}
+
+#if defined(HIP_EP_DEVICE_ONLY)
+#define HIPEP_NATIVE_MATMUL_NBITS_GEMV_U4_PAIR(BS, TN)                         \
+  extern "C" __global__ __launch_bounds__(BS)                                  \
+      __attribute__((amdgpu_waves_per_eu(GEMV4_WAVES_MIN(TN, 1),               \
+                                         GEMV4_WAVES_MAX(TN, 1)))) void        \
+      hipep_native_matmul_nbits_gemv_u4_f16_bs##BS##_tn##TN(                   \
+          const __half* __restrict__ A, const uint8_t* __restrict__ B,         \
+          const __half* __restrict__ scales, const uint8_t* __restrict__ zp,   \
+          __half* __restrict__ output, int64_t M, int64_t N, int64_t K,        \
+          int64_t block_size) {                                                \
+    matmul_nbits_gemv_device<BS, TN, false, 1, true>(                          \
+        A, B, scales, zp, nullptr, output, M, N, K, block_size);               \
+  }                                                                            \
+  extern "C" __global__ __launch_bounds__(BS)                                  \
+      __attribute__((amdgpu_waves_per_eu(GEMV4_WAVES_MIN(TN, 1),               \
+                                         GEMV4_WAVES_MAX(TN, 1)))) void        \
+      hipep_native_matmul_nbits_gemv_u4_f16_bs##BS##_tn##TN##_bias(            \
+          const __half* __restrict__ A, const uint8_t* __restrict__ B,         \
+          const __half* __restrict__ scales, const uint8_t* __restrict__ zp,   \
+          const __half* __restrict__ bias, __half* __restrict__ output,        \
+          int64_t M, int64_t N, int64_t K, int64_t block_size) {               \
+    matmul_nbits_gemv_device<BS, TN, false, 1, true>(                          \
+        A, B, scales, zp, bias, output, M, N, K, block_size);                  \
+  }
+
+HIPEP_NATIVE_MATMUL_NBITS_GEMV_U4_PAIR(64, 4)
+HIPEP_NATIVE_MATMUL_NBITS_GEMV_U4_PAIR(128, 4)
+HIPEP_NATIVE_MATMUL_NBITS_GEMV_U4_PAIR(256, 4)
+HIPEP_NATIVE_MATMUL_NBITS_GEMV_U4_PAIR(128, 8)
+#undef HIPEP_NATIVE_MATMUL_NBITS_GEMV_U4_PAIR
+#else // !defined(HIP_EP_DEVICE_ONLY)
 
 /* =======================================================================
  * Section 1c: W4A8 integer-dot-product (dp4a) GEMV path  [decode + verify]
@@ -11449,3 +11505,4 @@ extern "C" int hip_matmul_nbits(
   }
   return static_cast<int>(err);
 }
+#endif // !defined(HIP_EP_DEVICE_ONLY)

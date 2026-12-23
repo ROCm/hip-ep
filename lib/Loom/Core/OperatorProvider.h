@@ -1,0 +1,126 @@
+/*
+ * Copyright (C) 2026 Advanced Micro Devices, Inc. All rights reserved.
+ * Licensed under the MIT License.
+ */
+
+//===- OperatorProvider.h - How an operator joins the Loom backend --------===//
+//
+// Each operator the backend compiles is one OperatorProvider: it names the
+// operations it owns, says per operation whether it compiles it on the
+// current target, compiles the ones it selected, and lowers them to its
+// launcher. The shared compile pass (CompilePass.cpp) and the HIP-to-LLVM
+// hook reach operators only through the registry, so nothing shared switches
+// on an operator. See docs/design/loom-backend.md, "Operator providers".
+//
+//===----------------------------------------------------------------------===//
+
+#ifndef HIP_COMPILER_LOOM_OPERATORPROVIDER_H
+#define HIP_COMPILER_LOOM_OPERATORPROVIDER_H
+
+#include "DeviceTarget.h"
+
+#include "mlir/IR/BuiltinOps.h"
+#include "mlir/Support/LLVM.h"
+#include "llvm/ADT/ArrayRef.h"
+#include "llvm/ADT/StringRef.h"
+#include "llvm/Support/Error.h"
+
+#include <memory>
+#include <string>
+#include <vector>
+
+namespace mlir {
+class LLVMTypeConverter;
+class RewritePatternSet;
+} // namespace mlir
+
+namespace mlir::hip::loom {
+
+/// What a provider does with an operation it owns, on the current target.
+enum class Disposition {
+  /// The provider compiles the operation.
+  Selected,
+  /// The provider leaves the operation to hip-ep's own lowering.
+  Declined,
+  /// The provider cannot compile the operation and nothing else may: an
+  /// error at the operation.
+  Rejected,
+};
+
+/// A provider's answer for one operation. |reason| explains a rejection.
+struct Probe {
+  Disposition disposition = Disposition::Selected;
+  std::string reason;
+};
+
+/// One run of the compile pass: the module and the target every provider
+/// compiles for.
+class CompileSession {
+public:
+  CompileSession(ModuleOp module, DeviceTarget target)
+      : module(module), target(std::move(target)) {}
+
+  ModuleOp getModule() const { return module; }
+  const DeviceTarget &getTarget() const { return target; }
+
+private:
+  ModuleOp module;
+  DeviceTarget target;
+};
+
+/// One operator of the Loom backend.
+class OperatorProvider {
+public:
+  virtual ~OperatorProvider();
+
+  /// The operator's name in diagnostics, for example "packed matmul".
+  virtual StringRef getName() const = 0;
+
+  /// The operations this provider owns, by full name (for example
+  /// "hip.matmul_packed"). Exactly one provider owns an operation name.
+  virtual ArrayRef<StringRef> getOperationNames() const = 0;
+
+  /// Whether the provider compiles anything for |target| (recipes for its
+  /// family, a toolchain target). Checked once per run, before any probe.
+  virtual llvm::Error checkTarget(const DeviceTarget &target) const = 0;
+
+  /// Whether the provider compiles |op| in |session|'s module for its
+  /// target. Pure: no diagnostics and no IR changes, and compile() succeeds
+  /// on every Selected operation unless a tool fails.
+  virtual Probe probe(Operation *op, const CompileSession &session) const = 0;
+
+  /// Compiles the operations this run selected, in program order: adds their
+  /// images and grid functions to the module and attaches them to the
+  /// operations. Emits a diagnostic at the failing operation.
+  virtual LogicalResult compile(ArrayRef<Operation *> ops,
+                                CompileSession &session) const = 0;
+
+  /// Lowers the provider's compiled operations to their launcher calls, for
+  /// convert-hip-to-llvm.
+  virtual void populateLoweringPatterns(const LLVMTypeConverter &converter,
+                                        RewritePatternSet &patterns) const = 0;
+};
+
+/// The operator providers of one build.
+class OperatorRegistry {
+public:
+  /// Adds |provider|. Its operation names must not be owned yet.
+  void add(std::unique_ptr<OperatorProvider> provider);
+
+  ArrayRef<std::unique_ptr<OperatorProvider>> getProviders() const {
+    return providers;
+  }
+
+  /// The provider that owns |op|, or nullptr.
+  const OperatorProvider *getOwner(Operation *op) const;
+
+private:
+  std::vector<std::unique_ptr<OperatorProvider>> providers;
+};
+
+/// Every provider this build includes (lib/Loom/Ops/Registry.cpp).
+const OperatorRegistry &getOperatorRegistry();
+
+} // namespace mlir::hip::loom
+
+#endif // HIP_COMPILER_LOOM_OPERATORPROVIDER_H

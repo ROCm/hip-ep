@@ -7,9 +7,22 @@
 
 #if defined(HIP_LOOM_HIP_RUNTIME_LIB) && defined(HIP_LOOM_HSA_RUNTIME_LIB) &&  \
     !defined(_WIN32)
+#define HIP_LOOM_DEVICE_QUERY_ROCR
+#elif defined(HIP_LOOM_HIP_RUNTIME_LIB) && defined(_WIN32)
+#define HIP_LOOM_DEVICE_QUERY_HIP
+#endif
+
+#if defined(HIP_LOOM_DEVICE_QUERY_ROCR)
 #include <hsa/hsa.h>
 #include <hsa/hsa_ext_amd.h>
+#elif defined(HIP_LOOM_DEVICE_QUERY_HIP)
+#include "PackedComputeUnits.h"
 
+#include <cstring>
+#include <vector>
+#endif
+
+#if defined(HIP_LOOM_DEVICE_QUERY_ROCR) || defined(HIP_LOOM_DEVICE_QUERY_HIP)
 #include "llvm/Support/DynamicLibrary.h"
 
 #include <cstdio>
@@ -20,8 +33,7 @@
 
 namespace mlir::hip::loom {
 
-#if defined(HIP_LOOM_HIP_RUNTIME_LIB) && defined(HIP_LOOM_HSA_RUNTIME_LIB) &&  \
-    !defined(_WIN32)
+#if defined(HIP_LOOM_DEVICE_QUERY_ROCR) || defined(HIP_LOOM_DEVICE_QUERY_HIP)
 namespace {
 
 /// Looks up |symbol| in |library|, reusing an already loaded copy.
@@ -38,6 +50,7 @@ Function *load(const char *library, const char *symbol) {
 
 // HIP entry points used here return hipError_t; zero is hipSuccess.
 using HipGetDevice = int(int *);
+#if defined(HIP_LOOM_DEVICE_QUERY_ROCR)
 using HipDeviceGetPciBusId = int(char *, int, int);
 
 struct Hsa {
@@ -124,6 +137,42 @@ llvm::Expected<DeviceTarget> queryDevice(int device) {
     return llvm::createStringError("ROCr reported no processor or CU count");
   return search.found;
 }
+#else
+using HipGetProcAddress = int(const char *, void **, int, uint64_t, void *);
+using HipDeviceGetAttribute = int(int *, int, int);
+using HipGetDeviceProperties = int(void *, int);
+
+/// Reads the processor from HIP's device properties (gcnArchName) and the
+/// physical CU count with the launcher's own query (PackedComputeUnits.h),
+/// through the HIP runtime the process has loaded.
+llvm::Expected<DeviceTarget> queryDevice(int device) {
+  namespace hip_abi = ::hip::runtime::hip_abi;
+  auto getProperties = load<HipGetDeviceProperties>(
+      HIP_LOOM_HIP_RUNTIME_LIB, "hipGetDevicePropertiesR0600");
+  auto getProcAddress =
+      load<HipGetProcAddress>(HIP_LOOM_HIP_RUNTIME_LIB, "hipGetProcAddress");
+  auto getAttribute = load<HipDeviceGetAttribute>(HIP_LOOM_HIP_RUNTIME_LIB,
+                                                  "hipDeviceGetAttribute");
+  if (!getProperties || !getProcAddress || !getAttribute)
+    return llvm::createStringError("HIP runtime unavailable");
+  // A buffer larger than hipDeviceProp_t in case a later HIP grows it.
+  std::vector<char> properties(4 * hip_abi::kPropertiesSize);
+  if (getProperties(properties.data(), device) != hip_abi::kSuccess)
+    return llvm::createStringError("HIP device properties unavailable");
+  const char *archName =
+      properties.data() + hip_abi::kPropertiesGcnArchNameOffset;
+  std::string processor(archName,
+                        strnlen(archName, hip_abi::kPropertiesGcnArchNameSize));
+  processor = processor.substr(0, processor.find(':'));
+  uint32_t computeUnits = 0;
+  if (const char *error = ::hip::runtime::readWindowsComputeUnits(
+          {getProcAddress, getAttribute}, device, computeUnits))
+    return llvm::createStringError(error);
+  if (processor.empty())
+    return llvm::createStringError("HIP reported no processor");
+  return DeviceTarget{processor, computeUnits};
+}
+#endif
 
 } // namespace
 
@@ -159,7 +208,8 @@ llvm::Expected<DeviceTarget> queryCurrentDevice() {
 
 llvm::Expected<DeviceTarget> queryCurrentDevice() {
   return llvm::createStringError(
-      "this build cannot query the GPU for Loom (needs HIP and ROCr on Linux)");
+      "this build cannot query the GPU for Loom (needs HIP and ROCr on Linux, "
+      "or HIP on Windows)");
 }
 
 #endif

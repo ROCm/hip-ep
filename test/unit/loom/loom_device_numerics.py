@@ -29,11 +29,19 @@ and the build tools are in different environments; prepare then needs
 
 import argparse
 import json
+import os
 from pathlib import Path
 import re
 import shutil
 import subprocess
 import tempfile
+
+from grid_library import GRID_LIBRARY, grid_library_command
+
+# On Windows the work directory and the compiler's temporary files get a name
+# the ANSI code page cannot represent, so every stage (compiler, tools, clang,
+# test host and grid library) also runs on UTF-8 paths.
+WORK_PREFIX = "hip loom device \u4e2d\u00e9 " if os.name == "nt" else "hip loom device "
 
 SKIP = 77
 DECODERS = Path(__file__).resolve().parents[3] / "lib/Loom/Formats/Formats.def"
@@ -153,6 +161,14 @@ def cases(gguf, ggml, golden=None, production=False):
         # so the narrow row kernel sees both full and partial final row tiles.
         for encoding in codebook_encodings:
             result.append((encoding, "f32", 513, 768, list(range(2, 16)), "gguf"))
+        # Grouped-scale and sign-column decoders take the group row tiles from
+        # 256 output columns (hip.packed.f32.group_tile_min_columns): every
+        # small M with a partial last column pair, and a 68-block row, past
+        # the sign-column eight-row tile's limit (M = 5-8 take the row kernel
+        # there) where the grouped-scale tiles may split the row.
+        for encoding in ("iq1_s", "iq1_m", "iq2_xs", "iq2_s"):
+            result.append((encoding, "f32", 513, 768, list(range(2, 16)), "gguf"))
+            result.append((encoding, "f32", 257, 17408, [2, 4, 5, 8], "gguf"))
     return [
         {
             "encoding": e,
@@ -273,10 +289,7 @@ def prepare(args, work, references, processor, units):
             [args.translate, "--mlir-to-llvmir", directory / "grid.mlir"]
             + ["-o", directory / "grid.ll"]
         )
-        run(
-            [args.clang, "-shared", "-fPIC", "-O2", directory / "grid.ll"]
-            + ["-o", directory / "grid.so"]
-        )
+        run(grid_library_command(args.clang, directory))
     (work / "cases.json").write_text(json.dumps(selected, indent=1))
 
 
@@ -326,7 +339,7 @@ def check(args, work, device):
     reached = set()
     for case in json.loads((work / "cases.json").read_text()):
         directory = work / case["directory"]
-        image, grid = directory / "image.bin", directory / "grid.so"
+        image, grid = directory / "image.bin", directory / GRID_LIBRARY
         shape = [case["n"], case["k"]]
         if case["oracle"] == "builtin":
             mode = ["run", image, grid, case["encoding"], case["storage"], *shape]
@@ -391,8 +404,12 @@ def main():
     args = parser.parse_args()
     if args.stage != "all" and not args.work:
         parser.error("--stage prepare/run needs --work")
-    with tempfile.TemporaryDirectory(prefix="hip loom device ") as scratch:
+    with tempfile.TemporaryDirectory(prefix=WORK_PREFIX) as scratch:
         work = (args.work or Path(scratch)).resolve()
+        if os.name == "nt" and not args.work:
+            temporary = work / "temp"
+            temporary.mkdir()
+            os.environ["TMP"] = os.environ["TEMP"] = str(temporary)
         if args.stage in ("all", "prepare"):
             # Optional dependencies first, then the GPU: either missing skips.
             references = load_references(args)
