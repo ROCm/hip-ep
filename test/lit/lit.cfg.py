@@ -22,6 +22,7 @@
 #   config.hip_build_mode  — "Debug" or "Release" (resolved at runtime for VS)
 
 import os
+import shutil
 import sys
 import lit.formats
 import lit.llvm
@@ -80,6 +81,17 @@ if not hip_tools_dirs:
     hip_tools_dirs = [os.path.join(config.hip_build_dir, "bin")]
 
 llvm_config.with_environment("PATH", hip_tools_dirs, append_path=True)
+
+# The CPU probe compiles the actual LLVM lowering and executes it on the host.
+# Keep the IR checks available in builds without the host tools.
+probe_path = os.pathsep.join([config.llvm_tools_dir, config.environment["PATH"]])
+if sys.platform.startswith("linux") and all(
+    shutil.which(tool, path=probe_path) for tool in ("mlir-translate", "clang")
+):
+    config.available_features.add("pool-domain-probe")
+    config.substitutions.append(("%{pool_probe_path}", probe_path))
+elif lit_config.params.get("require_pool_domain_probe") == "1":
+    lit_config.fatal("pool-domain-probe requires Linux, mlir-translate and clang")
 
 tools = [
     "hip-mlir-opt",

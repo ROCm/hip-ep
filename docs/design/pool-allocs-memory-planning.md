@@ -55,10 +55,72 @@ The default domain ID is zero and is omitted from textual IR. Additional domains
 → CSE → canonicalize
 → hip-hoist-alloc-size-arith
 → hip-pool-allocs
+→ hip-resolve-pool-domain-conflicts
+→ hip-collect-pool-metadata
 → convert-bufferization-to-memref
 → CSE → canonicalize
 → hip-lower-allocs
 ```
+
+### Pool domains across outlined calls
+
+`hip-pool-allocs` numbers domains independently in each function. An outlined
+If or Loop body uses the caller's runtime pool array. Acquiring the same ID
+can overwrite a live capture or invalidate an earlier view if the pool grows.
+Scan switches to a separate array for its body and descendants.
+
+`PoolLifetimeAnalysis` tracks the caller's base and aliases at each call.
+Local packing and both domain passes follow `memref.distinct_objects`
+operand/result pairs independently: each result still aliases its input.
+The domain passes reject stored memref descriptors (including in helpers)
+because a later reload has no SSA edge to the original descriptor. They
+also reject unmodeled memref-producing uses of a pool or its aliases.
+
+New outlined operations implement `HipOutlinedCallOpInterface`: return every
+possible body from `getOutlinedCallees()` and report whether the driver switches
+pool arrays in `usesIsolatedPool()`. Ordinary direct calls use MLIR's
+`CallOpInterface` and inherit the active array. Indirect calls, unresolved
+callees, unmodeled function references and nested pool isolation are rejected.
+
+`hip-resolve-pool-domain-conflicts` preserves safe IDs and the entry's pool
+summary. For a conflict it chooses an ID legal at every call site and verifies
+the complete assignment before rewriting. Sizes and view offsets do not change.
+The first placement prefers capacity common to incoming paths, including
+fixed requests from earlier unconditional calls. To break ties, a second
+pass over the conflicts estimates retained capacity if all reachable bodies
+run. It sums the largest static request per ID separately for each entry
+point and runtime array. This lets alternating arms and sequential loops
+reuse an ID without assuming that an untaken arm or zero-trip loop paid
+for it. This is a greedy estimate, not a bound on dynamic sizes or peak
+GPU memory.
+Even one live view protects a whole domain, which can increase retained memory.
+Splitting a partially live caller domain is not implemented: it could also
+prevent reuse within the caller.
+
+Conflict resolution runs by default in the EP and compiler pipelines.
+For diagnosis only, set the EP provider option `resolve_pool_domain_conflicts=0`
+or pass `resolve-pool-domain-conflicts=false` to `--onnx-to-hip-pipeline` or
+`--hipdnn-pipeline`. This restores independent local planning and can produce
+incorrect results. The EP records the setting explicitly, including when
+resolution is enabled. It rejects cached artifacts and EPContext models if
+the setting is missing or differs from the session. Recompile legacy artifacts
+before loading them. A custom `HIPDNN_EP_PIPELINE` still controls its own pass
+list.
+
+`hip-verify-pool-domains` checks a plan without changing it. Base addresses
+used only in equality or inequality checks by allocation lowering remain live
+through those comparisons. Other pointer uses are treated as potential escapes.
+
+```sh
+hip-mlir-opt test/lit/Pipeline/if-pool-lifetime.mlir \
+  --onnx-to-hip-pipeline --hip-verify-pool-domains
+```
+
+On Linux, lit runs the CPU probe when `mlir-translate` and `clang` are
+available. Linux CI requires them via `--param=require_pool_domain_probe=1`.
+To run it directly, put those tools and `hip-mlir-opt` on `PATH`
+and run `python3 test/lit/Inputs/run_pool_domains.py`. The driver checks both the
+original overwrite and the corrected results using host-backed pools.
 
 ### Correctness and ABI preparation
 
@@ -233,7 +295,7 @@ A domain with no dynamic groups and a zero-byte static prefix emits no `hip.get_
 ## Compiler/runtime contract
 
 PoolAllocs records these attributes on each function it plans. It is a per-function pass, which MLIR runs in parallel, so it must
-not write the module that sibling threads share. `hip-collect-pool-metadata` runs right after it, copies `@main_graph`'s attributes
+not write the module that sibling threads share. After conflict resolution, `hip-collect-pool-metadata` copies `@main_graph`'s attributes
 onto the module (dropping any that `@main_graph` lacks), and removes the per-function copies, so only the module copy reaches
 `generate-interface`:
 

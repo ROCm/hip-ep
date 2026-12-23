@@ -10,6 +10,7 @@ include "hip/Dialect/Hip/IR/HipDialect.td"
 include "hip/Dialect/Hip/IR/HipEnums.td"
 include "hip/Dialect/Hip/IR/HipDpsOpInterface.td"
 include "hip/Dialect/Hip/IR/HipOpStateInterface.td"
+include "hip/Dialect/Hip/IR/HipOutlinedCallOpInterface.td"
 include "hip/Dialect/Hip/IR/HipElementMoveInterface.td"
 include "hip/Dialect/Hip/IR/HipTypes.td"
 include "mlir/Interfaces/DestinationStyleOpInterface.td"
@@ -384,6 +385,7 @@ def Hip_AllocOutputOp : Hip_Op<"alloc_output",
 
 def Hip_LoopOp : Hip_Op<"loop",
     [AttrSizedOperandSegments,
+     DeclareOpInterfaceMethods<HipOutlinedCallOpInterface>,
      DeclareOpInterfaceMethods<MemoryEffectsOpInterface>,
      DeclareOpInterfaceMethods<DestinationStyleOpInterface,
                                ["getDpsInitsMutable"]>,
@@ -459,6 +461,7 @@ def Hip_LoopOp : Hip_Op<"loop",
 
 def Hip_ScanOp : Hip_Op<"scan",
     [AttrSizedOperandSegments,
+     DeclareOpInterfaceMethods<HipOutlinedCallOpInterface>,
      DeclareOpInterfaceMethods<MemoryEffectsOpInterface>,
      DeclareOpInterfaceMethods<DestinationStyleOpInterface,
                                ["getDpsInitsMutable"]>,
@@ -509,6 +512,7 @@ def Hip_ScanOp : Hip_Op<"scan",
 
 def Hip_IfOp : Hip_Op<"if",
     [AttrSizedOperandSegments,
+     DeclareOpInterfaceMethods<HipOutlinedCallOpInterface>,
      DeclareOpInterfaceMethods<MemoryEffectsOpInterface>,
      DeclareOpInterfaceMethods<DestinationStyleOpInterface,
                                ["getDpsInitsMutable"]>,
