@@ -24,7 +24,7 @@ AUTOTUNE = HERE.parents[1] / 'hip/autotune'
 def synthetic(point, singleton=False):
     old = point['old_config']
     values = table.config_values(old)
-    field = 'swizzle' if 'route' in values else 'bkv'
+    field = 'waves' if 'waves' in values else 'swizzle' if 'route' in values else 'bkv'
     values[field] += 1
     default = old if singleton else table.config_text(values)
     configs = [default] if singleton else [default, old]
@@ -72,6 +72,56 @@ class TableTests(unittest.TestCase):
         else:
             self.assertNotEqual(result.returncode, 0)
         return result
+
+    def test_sparse_page_capacity_alias_roundtrip_and_guards(self):
+        import ut_sparse_paged_attention_lut as sparse
+        shape = ('B1_H16_G2_D256_P36_S256_M32_q1_past8191_k2051_countsfull'
+                 '_indicesrandom_mappermuted_alias1_scale0.0625_seed1223_errornone_syncoff')
+        doc = dict(schema_version=1, kernel_abi='sparse_paged_fp16_pshd_v1',
+                   gpu_arch='gfx1151', op='sparse_paged_attention', layout='PSHD',
+                   dtype='Fp16', configs=[dict(waves=4, splits=0)], points=[])
+        point = dict(shape=shape, phase='Decode', runtime_shape=sparse.runtime_key(shape), config=0)
+        doc['points'].append(point)
+        parsed, skipped = table.inventory(sparse.OP, doc)
+        self.assertFalse(skipped)
+        self.assertEqual(parsed[0]['old_config'], 'waves=4;splits=65')
+        self.assertEqual(point['runtime_shape'], 'b1_t1_h16_g2_d256_s256_k2051_z0_c8192')
+        self.assertEqual(sparse.runtime_key(shape.replace('countsfull', 'countshalf')), point['runtime_shape'])
+        original = copy.deepcopy(doc)
+        record = synthetic(parsed[0], singleton=True)
+        table.update_points(sparse.OP, doc, [record])
+        self.assertEqual(doc, original)
+        for bad in ('waves=3;splits=1', 'waves=4;splits=66', 'waves=4;waves=4;splits=1'):
+            with self.assertRaises(ValueError):
+                sparse.parse_config(shape, bad)
+        conflicting = copy.deepcopy(point)
+        conflicting['shape'] = shape.replace('countsfull', 'countshalf')
+        conflicting['config'] = 1
+        doc['configs'].append(dict(waves=4, splits=32))
+        doc['points'].append(conflicting)
+        with self.assertRaisesRegex(ValueError, 'capacity alias'):
+            table.inventory(sparse.OP, doc)
+
+    def test_sparse_page_rank_import_uses_native_decision(self):
+        import ut_sparse_paged_attention_lut as sparse
+        shape = ('B1_H16_G2_D256_P36_S256_M32_q1_past8191_k2051_countsfull'
+                 '_indicesrandom_mappermuted_alias1_scale0.0625_seed1223_errornone_syncoff')
+        doc = dict(schema_version=1, kernel_abi='sparse_paged_fp16_pshd_v1', gpu_arch='gfx1151',
+                   op='sparse_paged_attention', layout='PSHD', dtype='Fp16',
+                   configs=[dict(waves=4, splits=65)], points=[])
+        record = dict(leaf=sparse.LEAF, shape=shape, winner=1, insert_nondefault=False,
+                      candidates=[dict(config='waves=4;splits=65'), dict(config='waves=4;splits=32')])
+        table.update_points(sparse.OP, doc, [record])
+        self.assertEqual(doc['points'][0]['config'], 0)
+        record['insert_nondefault'] = True
+        table.update_points(sparse.OP, doc, [record])
+        self.assertEqual(doc['points'][0]['config'], 1)
+        self.assertEqual(len(doc['configs']), 2)
+        self.assertEqual(table.record_point(sparse.OP, record)['runtime_shape'], sparse.runtime_key(shape))
+        with self.assertRaises(ValueError):
+            sparse.shape(shape.replace('_q1_', '_q1+1_'))
+        with self.assertRaises(ValueError):
+            sparse.shape(shape.replace('countsfull', 'counts1+2'))
 
     def test_gqa_versioned_stream_preserves_legacy_and_window_keys(self):
         doc = dict(schema_version=9, configs=[dict(kind='Decode', use_wmma=0,

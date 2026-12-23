@@ -76,7 +76,8 @@
       "HIPDNN_KERNEL_UT_MODE",
       "HIPDNN_MATMUL_AUTOTUNE_MODE",
       "HIPDNN_GQA_AUTOTUNE_MODE",
-      "HIPDNN_KERNEL_UT_STDERR"
+      "HIPDNN_KERNEL_UT_STDERR",
+      "HIPDNN_SPARSE_PAGED_ATTENTION_AUTOTUNE_MODE"
     ],
     "exit_codes": {
       "0": "Every leaf passed.",
@@ -4969,6 +4970,343 @@
         "FLATBUFFERS_INC": "matching FlatBuffers include directory",
         "COMPARE": "0|1; enables complete MRoPE + Cast + Page comparison, no external source required",
         "RUNTIME": "0|1; 1 links the real production runtime wrapper and context adapter; can build with RANK=1 but cannot execute runtime and ranking together"
+      }
+    },
+    {
+      "leaf": "dynamic_sparse_attention/paged/Xfp16_Wfp16_Yfp16",
+      "package_executable": "hipdnn-kernel-ut-dynamic-sparse-attention-paged-xfp16-wfp16-yfp16.exe",
+      "source": "test_dynamic_sparse_attention.cpp",
+      "capabilities": {
+        "coverage": true,
+        "timing": "shared",
+        "mode": "lookup",
+        "rank": true
+      },
+      "suite": {
+        "args": [
+          "--coverage"
+        ],
+        "coverage_default": "HIPDNN_UT_COVERAGE, else 3"
+      },
+      "custom": {
+        "selected_by": "any custom flag",
+        "params": [
+          {
+            "name": "batch",
+            "flag": "--b",
+            "make": "B",
+            "type": "int",
+            "required": false,
+            "exe_default": 1,
+            "make_default": 1,
+            "description": "Positive packed request count."
+          },
+          {
+            "name": "num_heads",
+            "flag": "--h",
+            "make": "H",
+            "type": "int",
+            "required": false,
+            "exe_default": 16,
+            "make_default": 16,
+            "description": "Query heads; H/G is an integer from 1 through 16."
+          },
+          {
+            "name": "kv_num_heads",
+            "flag": "--g",
+            "make": "G",
+            "type": "int",
+            "required": false,
+            "exe_default": 2,
+            "make_default": 2,
+            "description": "Positive KV heads."
+          },
+          {
+            "name": "head_dim",
+            "flag": "--d",
+            "make": "D",
+            "type": "int",
+            "required": false,
+            "exe_default": 256,
+            "make_default": 256,
+            "description": "Compiled FP16 dimension: 128 or 256.",
+            "choices": [
+              128,
+              256
+            ]
+          },
+          {
+            "name": "num_pages",
+            "flag": "--pages",
+            "make": "P",
+            "type": "int",
+            "required": false,
+            "exe_default": 0,
+            "make_default": 0,
+            "description": "0 derives disjoint request pages plus four guards."
+          },
+          {
+            "name": "page_size",
+            "flag": "--page-size",
+            "make": "S",
+            "type": "int",
+            "required": false,
+            "exe_default": 256,
+            "make_default": 256,
+            "description": "Positive physical page size, including non-powers of two."
+          },
+          {
+            "name": "table_columns",
+            "flag": "--table-columns",
+            "make": "M",
+            "type": "int",
+            "required": false,
+            "exe_default": 0,
+            "make_default": 0,
+            "description": "0 derives ceil(max(post)/S); explicit M must hold every request."
+          },
+          {
+            "name": "max_selected",
+            "flag": "--max-selected",
+            "make": "MAX_SELECTED",
+            "type": "int",
+            "required": false,
+            "exe_default": 2048,
+            "make_default": 2048,
+            "description": "Index row stride/capacity, not the GPU actual selected count."
+          },
+          {
+            "name": "alias",
+            "flag": "--alias",
+            "make": "ALIAS",
+            "type": "int",
+            "required": false,
+            "exe_default": 1,
+            "make_default": 1,
+            "description": "1 aliases KV outputs; 0 tests distinct initialized output pools.",
+            "choices": [
+              0,
+              1
+            ]
+          },
+          {
+            "name": "seed",
+            "flag": "--seed",
+            "make": "SEED",
+            "type": "int",
+            "required": false,
+            "exe_default": 1223,
+            "make_default": 1223,
+            "description": "Deterministic uint32 seed."
+          },
+          {
+            "name": "q_lens",
+            "flag": "--q-lens",
+            "make": "QLENS",
+            "type": "string",
+            "required": false,
+            "exe_default": "1",
+            "make_default": "1",
+            "description": "B nonnegative packed lengths, separated by + or comma."
+          },
+          {
+            "name": "past",
+            "flag": "--past",
+            "make": "PAST",
+            "type": "string",
+            "required": false,
+            "exe_default": "8191",
+            "make_default": "8191",
+            "description": "B nonnegative history lengths, separated by + or comma."
+          },
+          {
+            "name": "counts",
+            "flag": "--counts",
+            "make": "COUNTS",
+            "type": "string",
+            "required": false,
+            "exe_default": "",
+            "make_default": "",
+            "description": "Optional T signed int32 counts; GPU clamps each to [0,K]."
+          },
+          {
+            "name": "count_pattern",
+            "flag": "--count-pattern",
+            "make": "COUNT_PATTERN",
+            "type": "string",
+            "required": false,
+            "exe_default": "full",
+            "make_default": "full",
+            "description": "Used when explicit counts are omitted.",
+            "choices": [
+              "full",
+              "half",
+              "one",
+              "zero",
+              "ragged",
+              "causal"
+            ]
+          },
+          {
+            "name": "indices",
+            "flag": "--indices",
+            "make": "INDICES",
+            "type": "string",
+            "required": false,
+            "exe_default": "random",
+            "make_default": "random",
+            "description": "Invalid/future/unmapped indices are filtered; duplicates count repeatedly. shuffled selects unique, distributed valid logical keys in random order.",
+            "choices": [
+              "ordered",
+              "random",
+              "duplicates",
+              "invalid",
+              "shuffled"
+            ]
+          },
+          {
+            "name": "mapping",
+            "flag": "--map",
+            "make": "MAP",
+            "type": "string",
+            "required": false,
+            "exe_default": "permuted",
+            "make_default": "permuted",
+            "description": "Unmapped pages affect readonly history only.",
+            "choices": [
+              "identity",
+              "permuted",
+              "unmapped"
+            ]
+          },
+          {
+            "name": "config",
+            "flag": "--config",
+            "make": "CONFIG",
+            "type": "string",
+            "required": false,
+            "exe_default": "",
+            "make_default": "",
+            "description": "Optional default or waves=N;splits=N. Pinning conflicts with ranking."
+          },
+          {
+            "name": "sync_diagnostic",
+            "flag": "--sync-diagnostic",
+            "make": "SYNC_DIAGNOSTIC",
+            "type": "string",
+            "required": false,
+            "exe_default": "off",
+            "make_default": "off",
+            "description": "Operator-only readback cost diagnostic; compare the same pinned config on both sides.",
+            "choices": [
+              "off",
+              "control",
+              "readback"
+            ]
+          },
+          {
+            "name": "error",
+            "flag": "--error",
+            "make": "ERROR",
+            "type": "string",
+            "required": false,
+            "exe_default": "none",
+            "make_default": "none",
+            "description": "Expected rejection before cache mutation; workspace requires split workspace.",
+            "choices": [
+              "none",
+              "config",
+              "workspace",
+              "scale",
+              "alignment"
+            ]
+          },
+          {
+            "name": "scale",
+            "flag": "--scale",
+            "make": "SCALE",
+            "type": "float",
+            "required": false,
+            "exe_default": 0.0625,
+            "make_default": 0.0625,
+            "description": "Finite nonnegative literal attention scale; zero yields uniform scores, preserving the native entry semantics."
+          }
+        ],
+        "constraints": [
+          "H/G is integral and at most 16; D is 128 or 256. Products and address bounds are checked before allocation.",
+          "q_lens and past have B nonnegative int32 entries. Explicit counts has T signed int32 entries.",
+          "P/M hold disjoint request pages. P*S and M*S fit int32; a cache pool fits 32-bit byte addressing.",
+          "waves is 2 at D128 or 4 at D256. splits=0 keeps the legacy heuristic; explicit splits may not exceed its workspace bound.",
+          "The LUT uses CPU-known B/T/H/G/D/S/K/zero-scale/M*S. Every invocation still consumes current GPU counts and indices.",
+          "control/readback run without a hold gate; readback adds a counts copy and stream synchronization. Pin the same config; this is not an upstream indexer/model benchmark.",
+          "Malformed normal cases fail. error probes require an otherwise valid positive-token case."
+        ],
+        "checks": [
+          "batch > 0 and num_heads > 0 and kv_num_heads > 0 and num_heads % kv_num_heads == 0",
+          "num_heads // kv_num_heads <= 16 and (head_dim == 128 or head_dim == 256)",
+          "num_pages >= 0 and page_size > 0 and table_columns >= 0 and max_selected >= 0",
+          "seed >= 0 and seed <= 4294967295"
+        ]
+      },
+      "examples": [
+        {
+          "name": "sparse_decode_capacity2051",
+          "values": {
+            "max_selected": 2051,
+            "config": "waves=4;splits=16"
+          }
+        },
+        {
+          "name": "ragged_counts_distinct_cache",
+          "values": {
+            "batch": 3,
+            "q_lens": "1+0+2",
+            "past": "125+17+253",
+            "max_selected": 65,
+            "counts": "-1+66+1",
+            "alias": 0,
+            "page_size": 31,
+            "indices": "invalid",
+            "mapping": "unmapped"
+          }
+        },
+        {
+          "name": "empty_selection",
+          "values": {
+            "max_selected": 0,
+            "q_lens": "3",
+            "past": "17"
+          }
+        }
+      ],
+      "diagnostic_flags": [
+        {
+          "flag": "--list-cases",
+          "description": "0|1; list exact suite/custom keys without GPU allocation or execution."
+        }
+      ],
+      "gaps": [],
+      "env": [
+        {
+          "name": "HIPDNN_UT_RANK",
+          "description": "Four-column native candidate CSV; RANK=1 and default per shape are required."
+        },
+        {
+          "name": "HIPDNN_UT_RANK_CATALOG",
+          "description": "1 emits compiled candidates without GPU work."
+        },
+        {
+          "name": "HIPDNN_UT_RANK_REFERENCE",
+          "description": "1 uses existing independent sequential confirm."
+        }
+      ],
+      "build_inputs": {
+        "RANK": "0|1; forces autotune mode and private empty registry when 1.",
+        "LUT_ARCH": "Actual GPU chip, detected for generic code targets.",
+        "LUT_FB": "Optional explicit measured Sparse Page FB. A missing default table or table miss uses the production tuner.",
+        "FLATC": "Registered FlatBuffers compiler.",
+        "FLATBUFFERS_INC": "Matching headers.",
+        "BASELINE_SOURCE": "Exact old production TU for development positive unconfigured comparisons only."
       }
     }
   ]

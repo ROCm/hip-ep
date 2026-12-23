@@ -11,6 +11,13 @@ from pathlib import Path
 
 import ut_rank_tools as rank
 import matmul_nbits_lut_format as nbits_format
+SPARSE_OP = 'dynamic_sparse_attention'
+
+
+def sparse_adapter():
+    # Existing operators do not acquire a new optional adapter dependency.
+    import ut_sparse_paged_attention_lut
+    return ut_sparse_paged_attention_lut
 
 NBITS_KEY = ('phase', 'bits', 'group_size', 'zero_point', 'row_stride', 'm', 'n', 'k')
 GQA_KEY = ('phase', 'head_dim', 'kv_dtype', 'num_heads', 'kv_num_heads', 'batch', 'seq_q', 'seq_kv')
@@ -106,7 +113,7 @@ def add_paged_runtime_aliases(doc, records, capacity=()):
 
 
 def key_fields(op):
-    return ('shape',) if op == 'paged_attention' else NBITS_KEY if op == 'matmul_nbits' else GQA_KEY
+    return ('shape',) if op in ('paged_attention', SPARSE_OP) else NBITS_KEY if op == 'matmul_nbits' else GQA_KEY
 
 
 def table_key(op, point):
@@ -272,6 +279,8 @@ def migrate_paged_v1(doc):
 
 
 def native_config(op, doc, point):
+    if op == SPARSE_OP:
+        return sparse_adapter().native_config(doc, point)
     c = (paged_pool(doc) if op=='paged_attention' else doc['configs'])[point['config']]
     if op == 'paged_attention':
         return config_text({k:c[k] for k in (('splits','bkv','hb','qw','mt','nd') if doc['schema_version']==2 else ('splits','bkv'))})
@@ -292,6 +301,8 @@ def native_config(op, doc, point):
 
 def point_input(op, doc, point, activation='fp16', prefill_kv='fp16'):
     """Lossless schema key mapping. Unsupported semantic classes are explicit."""
+    if op == SPARSE_OP:
+        return sparse_adapter().point_input(doc, point)
     if op == 'paged_attention':
         paged_header(doc)
         d=paged_shape(point['shape'])
@@ -365,6 +376,9 @@ def point_input(op, doc, point, activation='fp16', prefill_kv='fp16'):
 
 
 def inventory(op, doc, activation='fp16', prefill_kv='fp16', versioned=False):
+    if op == SPARSE_OP:
+        if versioned: raise ValueError('versioned input is GQA-only')
+        return sparse_adapter().inventory(doc)
     if op=='paged_attention': paged_header(doc); validate_paged_runtime_aliases(doc)
     if op == 'matmul_nbits':
         doc = nbits_format.normalize(doc)
@@ -460,6 +474,8 @@ def seed(args, installed):
 
 
 def record_point(op, record):
+    if op == SPARSE_OP:
+        return sparse_adapter().record_point(record)
     if op=='paged_attention':
         d=paged_shape(record['shape'])
         if record['leaf']!=paged_leaf(d):raise ValueError('Page phase/source-variant/leaf mismatch')
@@ -481,6 +497,9 @@ def record_point(op, record):
 
 def update_points(op, doc, records, versioned=False):
     """Preserve original point order, fields and duplicate config indices."""
+    if op == SPARSE_OP:
+        if versioned: raise ValueError('versioned points are GQA-only')
+        return sparse_adapter().update_points(doc, records)
     if op == 'matmul_nbits':
         logical = nbits_format.normalize(doc)
         doc.clear()

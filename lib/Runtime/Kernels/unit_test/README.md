@@ -647,3 +647,10 @@ rotation. `COMPARE=1` measures the complete standalone MRoPE + Cast + Page
 chain with the same selected attention configuration. Custom parameters,
 coverage, timing presets and LUT ranking follow `ut_interface.json` and the
 corresponding decode/prefill leaf READMEs.
+
+### SparsePagedAttention
+
+The dynamic_sparse_attention/paged/Xfp16_Wfp16_Yfp16 leaf covers selected-KV
+attention, paged append, ragged/empty requests, distinct/aliased caches and
+count/index boundaries. Its README documents custom inputs, shared timing,
+ranking and its independent Sparse LUT. The existing native ABI is preserved.

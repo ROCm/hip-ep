@@ -175,6 +175,14 @@ endforeach()
 add_test(NAME PagedAttentionRuntimeUnitTest COMMAND test-paged-attention-runtime)
 add_test(NAME FloorRuntimeUnitTest COMMAND test-floor-runtime)
 
+# Header-only Sparse Page capacity/config contracts need no GPU or HIP SDK.
+add_executable(test-sparse-paged-attention-config test_sparse_paged_attention_config.cpp)
+target_compile_features(test-sparse-paged-attention-config PRIVATE cxx_std_17)
+target_include_directories(test-sparse-paged-attention-config PRIVATE
+    ${CMAKE_SOURCE_DIR}/lib/Runtime/Kernels/include)
+add_test(NAME SparsePagedAttentionConfigUnitTest COMMAND test-sparse-paged-attention-config)
+set_target_properties(test-sparse-paged-attention-config PROPERTIES FOLDER "runtime-tests")
+
 # The K-quant, Q8_1 and token-major GQA custom kernels, on a GPU.
 if(HIPDNN_EP_BUILD_GGML AND NOT BUILD_MOCK_RUNTIME)
   add_subdirectory(custom_kernels)
