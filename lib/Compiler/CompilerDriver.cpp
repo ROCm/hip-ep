@@ -697,6 +697,10 @@ bool CompilerDriver::runMLIRPasses(
       channelsLastPass.kyxc = layout;
       channelsLastPass.memorySources = fileSystem_ != nullptr;
       channelsLastPass.accelTypes.assign(accelTypes.begin(), accelTypes.end());
+      channelsLastPass.padCarrier = layout;
+      channelsLastPass.resizeCarrier = layout;
+      channelsLastPass.poolCarrier = layout;
+      channelsLastPass.commuteViews = layout;
       channelsLastPass.verbose = hip_env_is_on("HIPDNN_EP_ROCMLIR_VERBOSE");
       mlir::hip::addRocMlirFusionPasses(
           fusePm, fuseOpts, hip_get_env("HIPDNN_EP_ROCMLIR_FUSION_REPORT"),

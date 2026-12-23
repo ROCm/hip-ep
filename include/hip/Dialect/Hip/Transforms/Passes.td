@@ -585,7 +585,20 @@ def RocMlirChannelsLastPass
     Option<"vectorBytes", "vector-bytes", "int64_t", /*default=*/"16",
            "Bytes of one vector load; channels must fill whole loads">,
     Option<"verbose", "verbose", "bool", /*default=*/"false",
-           "Print the conv inputs that stay channels-first, by reason">
+           "Print the conv inputs that stay channels-first, by reason">,
+    Option<"padCarrier", "pad-carrier", "bool", /*default=*/"false",
+           "A hip.pad with compile-time pads between chain members reads "
+           "and writes channels-last">,
+    Option<"poolCarrier", "pool-carrier", "bool", /*default=*/"false",
+           "A K x K stride-K average or max hip.pool without padding (K 2 "
+           "or 4) between chain members reads and writes channels-last "
+           "(channels_last = 1)">,
+    Option<"resizeCarrier", "resize-carrier", "bool", /*default=*/"false",
+           "A static hip.resize of H and W between chain members reads and "
+           "writes channels-last">,
+    Option<"commuteViews", "commute-views", "bool", /*default=*/"false",
+           "A reader's absorbed nearest-upsample view is rebuilt on the "
+           "channels-last argument, in front of the NCHW transpose">
   ];
   let dependentDialects = [
     "mlir::arith::ArithDialect",

@@ -41,8 +41,11 @@ struct WholeInputAvgPoolToReduceMean : OpRewritePattern<PoolOp> {
 
   LogicalResult matchAndRewrite(PoolOp op,
                                 PatternRewriter &rewriter) const override {
+    // The patterns read (N, C, spatial...); a channels-last pool is in the
+    // tiling class, which neither pattern is for.
     if (static_cast<int64_t>(op.getPoolMode()) != kPoolAverage ||
-        op->getNumResults() != 1 || op.getOutputs().size() != 1)
+        op->getNumResults() != 1 || op.getOutputs().size() != 1 ||
+        op.getChannelsLast() != 0)
       return rewriter.notifyMatchFailure(op, "not a tensor average pool");
     auto inputType = dyn_cast<RankedTensorType>(op.getInput().getType());
     auto resultType = dyn_cast<RankedTensorType>(op->getResult(0).getType());
@@ -235,8 +238,8 @@ private:
   // maximum of its input codes and does not merge with a neighbour.
   static bool isPlainMaxPool(PoolOp op) {
     return static_cast<int64_t>(op.getPoolMode()) == kPoolMax &&
-           !getQdqIo(op.getOperation()) && op->getNumResults() == 1 &&
-           op.getOutputs().size() == 1 &&
+           op.getChannelsLast() == 0 && !getQdqIo(op.getOperation()) &&
+           op->getNumResults() == 1 && op.getOutputs().size() == 1 &&
            llvm::all_of(op.getDilations(), [](Attribute a) {
              return cast<IntegerAttr>(a).getInt() == 1;
            });

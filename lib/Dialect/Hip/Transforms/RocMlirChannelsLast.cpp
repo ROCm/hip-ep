@@ -167,9 +167,89 @@ bool isChannelsLastType(Type valueType, int64_t minSpatial,
          type.getDimSize(2) * type.getDimSize(3) >= minSpatial;
 }
 
+// The pads constant of a pad that can carry a channels-last tensor: a pad
+// with compile-time pads for all four axes (no `axes`, no runtime fill
+// value), which pads the same elements whatever order the tensor is stored
+// in, so only its pads are permuted. Null otherwise.
+ConstantOp carrierPads(PadOp pad) {
+  if (pad.getAxes() || pad.getConstantValue() || pad->getNumResults() != 1)
+    return nullptr;
+  auto pads = pad.getPads().getDefiningOp<ConstantOp>();
+  auto padsType = dyn_cast<RankedTensorType>(pad.getPads().getType());
+  if (!pads || !padsType || !padsType.hasStaticShape() ||
+      padsType.getRank() != 1 || padsType.getDimSize(0) != 8 ||
+      !padsType.getElementType().isInteger(64))
+    return nullptr;
+  if (auto lower = pad.getStaticLowerPads(); lower && lower->size() != 4)
+    return nullptr;
+  if (failed(readConstantData(pads, padsType)))
+    return nullptr;
+  return pads;
+}
+
+// Whether `resize` can carry a channels-last tensor: a static rank-4 resize
+// that keeps N and C and changes both H and W, with compile-time scales. The
+// runtime kernel reads the layout from the extents that change
+// (planHipResizeLaunch): on [N, H, W, C] it copies the prefix N and resamples
+// the window (H, W, C), whose unchanged C axis it copies with vector loads,
+// so the carrier is a retype. An unchanged H or W would move the boundary
+// between prefix and window, so such a resize is not a carrier.
+bool isCarrierResize(ResizeOp resize) {
+  if (!resize.getRuntimeScales().empty() || resize->getNumResults() != 1)
+    return false;
+  // A saved launch (prefix_count / spatial_rank) names the channels-first
+  // axes, and the lowering uses it as it is: such a resize is not retyped.
+  if (resize->hasAttr("prefix_count") || resize->hasAttr("spatial_rank"))
+    return false;
+  auto in = dyn_cast<RankedTensorType>(resize.getInput().getType());
+  auto out = dyn_cast<RankedTensorType>(resize->getResult(0).getType());
+  if (!in || !out || in.getRank() != 4 || out.getRank() != 4 ||
+      !in.hasStaticShape() || !out.hasStaticShape())
+    return false;
+  if (in.getDimSize(0) != out.getDimSize(0) ||
+      in.getDimSize(1) != out.getDimSize(1) ||
+      in.getDimSize(2) == out.getDimSize(2) ||
+      in.getDimSize(3) == out.getDimSize(3))
+    return false;
+  if (ArrayAttr scales = resize.getScalesAttr()) {
+    if (scales.size() != 4)
+      return false;
+    for (int64_t axis : {0, 1})
+      if (cast<FloatAttr>(scales[axis]).getValueAsDouble() != 1.0)
+        return false;
+  }
+  return true;
+}
+
+// Whether `pool` can carry a channels-last tensor: a channels-first pool in
+// the class that has a channels-last kernel (a static K x K stride-K AVERAGE
+// or MAX pool without padding, PoolOp::getChannelsLastClassKernel). The
+// kernel reduces the same K * K elements per channel in the same order, so
+// the carrier changes no value.
+bool isCarrierPool(PoolOp pool) {
+  return pool->getNumResults() == 1 && pool.getChannelsLast() == 0 &&
+         pool.getChannelsLastClassKernel() != 0;
+}
+
+// The tensor a carrier reads and keeps the layout of, null when `op` is not
+// a carrier op. It is operand 1 of the op (after the context).
+Value carrierInput(Operation *op) {
+  if (auto pad = dyn_cast<PadOp>(op))
+    return pad.getData();
+  if (auto resize = dyn_cast<ResizeOp>(op))
+    return resize.getInput();
+  if (auto pool = dyn_cast<PoolOp>(op))
+    return pool.getInput();
+  return nullptr;
+}
+
 // Whether `op` may produce a channels-last tensor as its result `index`: a
-// convolution kernel that computes that result.
-bool isProducer(Operation *op, unsigned index, const KernelIndex &kernels) {
+// convolution kernel that computes that result, or a carrier (a pad, a
+// resize) -- an op that keeps the layout of its input, so it produces
+// channels-last only when it reads channels-last (qualifyingResults checks
+// that).
+bool isProducer(Operation *op, unsigned index, const KernelIndex &kernels,
+                const RocMlirChannelsLastOptions &options) {
   if (auto dispatch = dyn_cast<RocMlirOp>(op)) {
     if (!isConvKernelOf(dispatch, kernels))
       return false;
@@ -178,16 +258,25 @@ bool isProducer(Operation *op, unsigned index, const KernelIndex &kernels) {
     // The kernel must compute the value it returns, not forward an argument.
     return !isa<BlockArgument>(ret.getOperand(index));
   }
+  if (auto pad = dyn_cast<PadOp>(op))
+    return options.padCarrier && carrierPads(pad);
+  if (auto resize = dyn_cast<ResizeOp>(op))
+    return options.resizeCarrier && isCarrierResize(resize);
+  if (auto pool = dyn_cast<PoolOp>(op))
+    return options.poolCarrier && isCarrierPool(pool);
   return false;
 }
 
-// An edge's producer: a convolution kernel dispatch, and the result it stores.
+// An edge's producer: a convolution kernel dispatch or a carrier, and the
+// result it stores.
 using Producer = std::pair<Operation *, unsigned>;
 
 // The tensors of main_graph to store channels-last, in block order: the
 // largest set of candidates (isProducer, isChannelsLastType) in
-// which every tensor is read only by inputs of convolution kernels. Found by
-// removing tensors that break the rule until none does.
+// which every tensor is read only by inputs of convolution kernels and by
+// carriers whose result is in the set, and every carrier in the set reads a
+// tensor of the set. Found by removing tensors that break the rule until none
+// does.
 SmallVector<Producer, 0>
 qualifyingResults(ModuleOp module, int64_t minSpatial,
                   const RocMlirChannelsLastOptions &options,
@@ -203,7 +292,7 @@ qualifyingResults(ModuleOp module, int64_t minSpatial,
   for (Operation &op : mainGraph.getBody().front())
     for (OpResult result : op.getResults())
       if (isChannelsLastType(result.getType(), minSpatial, options) &&
-          isProducer(&op, result.getResultNumber(), kernels))
+          isProducer(&op, result.getResultNumber(), kernels, options))
         set.insert(result);
 
   // Why `result` cannot stay in the set, and the op that says so; no reason
@@ -216,8 +305,17 @@ qualifyingResults(ModuleOp module, int64_t minSpatial,
     Operation *producer = result.getOwner();
     if (result.use_empty())
       return {"no reader", producer};
+    if (Value carried = carrierInput(producer);
+        carried && !set.contains(carried))
+      return {"carrier of a channels-first tensor", producer};
     for (OpOperand &use : result.getUses()) {
       Operation *owner = use.getOwner();
+      if (carrierInput(owner)) {
+        if (use.getOperandNumber() == 1 /*ctx, carried tensor*/ &&
+            set.contains(owner->getResult(0)))
+          continue;
+        return {"reader does not carry it", owner};
+      }
       auto reader = dyn_cast<RocMlirOp>(owner);
       if (!reader || owner == producer || !isConvKernelOf(reader, kernels))
         return {"reader is not a convolution kernel", owner};
@@ -284,7 +382,7 @@ qualifyingResults(ModuleOp module, int64_t minSpatial,
       std::string reason;
       if (!isChannelsLastType(result.getType(), minSpatial, options))
         reason = "type (element type, channels or size): " + nameOf(&op);
-      else if (!isProducer(&op, result.getResultNumber(), kernels))
+      else if (!isProducer(&op, result.getResultNumber(), kernels, options))
         reason = "producer " + nameOf(&op);
       else if (Blocker b = blocker(result); b.why)
         reason = std::string(b.why) + ": " + nameOf(b.op);
@@ -305,16 +403,133 @@ qualifyingResults(ModuleOp module, int64_t minSpatial,
   return chosen;
 }
 
+// The pads of a carrier pad for its channels-last tensor: begin and end pads
+// of [N, C, H, W] reordered to [N, H, W, C]. One copy per original constant.
+ConstantOp permutedPads(ConstantOp pads,
+                        llvm::DenseMap<Operation *, ConstantOp> &copies) {
+  ConstantOp &copy = copies[pads.getOperation()];
+  if (copy)
+    return copy;
+  auto type = cast<RankedTensorType>(pads.getResult().getType());
+  FailureOr<DenseElementsAttr> data = readConstantData(pads, type);
+  if (failed(data))
+    return nullptr;
+  auto range = data->getValues<int64_t>();
+  SmallVector<int64_t, 8> values(range.begin(), range.end());
+  SmallVector<int64_t, 8> permutedValues;
+  for (int64_t half : {0, 4})
+    for (int64_t axis : kToNhwc)
+      permutedValues.push_back(values[half + axis]);
+  OpBuilder builder(pads);
+  copy = ConstantOp::create(
+      builder, pads.getLoc(), type,
+      DenseElementsAttr::get(type, ArrayRef<int64_t>(permutedValues)));
+  return copy;
+}
+
 // A reader argument the rewrite stored NHWC, and the NCHW view of it that
-// the reader's body uses: the transpose of the argument.
+// the reader's body uses: the transpose of the argument, or of the nearest
+// upsample of the argument (commuteNearestView).
 struct NhwcArgument {
   RocMlirOp reader;
   BlockArgument argument;
   Value nchwView;
 };
 
-void rewrite(Operation *producer, unsigned index,
-             SmallVectorImpl<NhwcArgument> &nhwcArguments) {
+// A kernel that absorbed a nearest integer upsample reads its argument
+// through the repeat view FuseRocMlirAnchor builds:
+//   expand_shape [[0], [1], [2, 3], [4, 5]] -> hip.expand -> collapse_shape
+// (a spatial axis with scale 1 keeps a single-index group). `back` is the
+// NCHW transpose of an NHWC argument and that view is its only user: rebuild
+// the view on the NHWC argument ([[0], [1, 2], [3, 4], [5]]) and transpose
+// its result instead, so the convolution's input is again the transpose of
+// an NHWC tensor (and can take a KYXC filter), and the view repeats whole
+// channel vectors. The view moves no element between channels, so the two
+// orders give the same tensor. Returns the new transpose, or null when
+// `back` is not read that way.
+Value commuteNearestView(OpBuilder &builder, TransposeOp back) {
+  Value nchw = back.getResult(0);
+  if (!nchw.hasOneUse())
+    return nullptr;
+  auto split = dyn_cast<tensor::ExpandShapeOp>(*nchw.user_begin());
+  if (!split || !split.getResult().hasOneUse() ||
+      !split.getResultType().hasStaticShape())
+    return nullptr;
+  auto expand = dyn_cast<ExpandOp>(*split.getResult().user_begin());
+  if (!expand || expand.getInput() != split.getResult() ||
+      expand->getNumResults() != 1 || !expand->getResult(0).hasOneUse())
+    return nullptr;
+  auto collapse =
+      dyn_cast<tensor::CollapseShapeOp>(*expand->getResult(0).user_begin());
+  auto wide = dyn_cast<RankedTensorType>(expand->getResult(0).getType());
+  if (!collapse || !wide || !wide.hasStaticShape() ||
+      collapse.getResultType().getRank() != 4)
+    return nullptr;
+  SmallVector<ReassociationIndices, 4> groups = split.getReassociationIndices();
+  // Only H and W are repeated: N and C keep one index each.
+  if (groups.size() != 4 || groups[0].size() != 1 || groups[1].size() != 1 ||
+      collapse.getReassociationIndices() != groups)
+    return nullptr;
+
+  // The split axes in NHWC order, and the groups renumbered to match.
+  SmallVector<int64_t, 6> order;
+  SmallVector<ReassociationIndices, 4> nhwcGroups;
+  for (int64_t axis : kToNhwc) {
+    ReassociationIndices group;
+    for (int64_t index : groups[axis]) {
+      group.push_back(order.size());
+      order.push_back(index);
+    }
+    nhwcGroups.push_back(std::move(group));
+  }
+  RankedTensorType splitType = permuted(split.getResultType(), order);
+  RankedTensorType wideType = permuted(wide, order);
+  RankedTensorType outType = permuted(collapse.getResultType(), kToNhwc);
+
+  Location loc = split.getLoc();
+  builder.setInsertionPoint(split);
+  SmallVector<OpFoldResult> splitDims;
+  for (int64_t dim : splitType.getShape())
+    splitDims.push_back(builder.getIndexAttr(dim));
+  Value nhwcSplit = tensor::ExpandShapeOp::create(
+      builder, loc, splitType, back.getInput(), nhwcGroups, splitDims);
+  auto shapeType = RankedTensorType::get({static_cast<int64_t>(order.size())},
+                                         builder.getI64Type());
+  Value shape = arith::ConstantOp::create(
+      builder, loc, shapeType,
+      DenseIntElementsAttr::get(shapeType, wideType.getShape()));
+  Value init = tensor::EmptyOp::create(builder, loc, wideType.getShape(),
+                                       wideType.getElementType());
+  Value nhwcWide =
+      ExpandOp::create(builder, loc, expand.getCtx(), nhwcSplit, shape, init)
+          ->getResult(0);
+  Value nhwcOut = tensor::CollapseShapeOp::create(builder, loc, outType,
+                                                  nhwcWide, nhwcGroups);
+  Value view = createTranspose(builder, loc, expand.getCtx(), nhwcOut, kToNchw);
+  collapse.getResult().replaceAllUsesWith(view);
+
+  // The old view, and what only it used.
+  SmallVector<Value, 3> leftovers;
+  for (Value operand : expand->getOperands())
+    if (operand != split.getResult() && operand != expand.getCtx())
+      leftovers.push_back(operand);
+  leftovers.push_back(back.getOutput());
+  leftovers.push_back(back.getCtx());
+  collapse->erase();
+  expand->erase();
+  split->erase();
+  back->erase();
+  for (Value leftover : leftovers)
+    if (Operation *def = leftover.getDefiningOp();
+        def && leftover.use_empty() &&
+        isa<arith::ConstantOp, tensor::EmptyOp, ub::PoisonOp>(def))
+      def->erase();
+  return view;
+}
+
+void rewrite(Operation *producer, unsigned index, bool commuteViews,
+             SmallVectorImpl<NhwcArgument> &nhwcArguments,
+             llvm::DenseMap<Operation *, ConstantOp> &padCopies) {
   OpResult result = producer->getResult(index);
   auto nchw = cast<RankedTensorType>(result.getType());
   RankedTensorType nhwc = permuted(nchw, kToNhwc);
@@ -322,19 +537,55 @@ void rewrite(Operation *producer, unsigned index,
   Value init = tensor::EmptyOp::create(builder, producer->getLoc(),
                                        nhwc.getShape(), nhwc.getElementType());
 
-  // Producer kernel: return the NHWC transpose, into a fresh NHWC
-  // destination.
-  auto dispatch = cast<RocMlirOp>(producer);
-  func::FuncOp kernel = getKernel(dispatch);
-  auto ret = cast<func::ReturnOp>(kernel.getBody().front().getTerminator());
-  builder.setInsertionPoint(ret);
-  Value transposed =
-      createTranspose(builder, ret.getLoc(), kernelContext(kernel, builder),
-                      ret.getOperand(index), kToNhwc);
-  ret->setOperand(index, transposed);
-  kernel.setType(builder.getFunctionType(kernel.getArgumentTypes(),
-                                         ret.getOperandTypes()));
-  dispatch.getOutputsMutable()[index].set(init);
+  if (auto pad = dyn_cast<PadOp>(producer)) {
+    // A carrier pads the tensor in the order it is stored: only the pads
+    // move. Its input is a tensor of the set, retyped as that edge.
+    ConstantOp oldPads = carrierPads(pad);
+    ConstantOp pads = permutedPads(oldPads, padCopies);
+    assert(pads && "carrier pads were readable when the edge was chosen");
+    pad.getPadsMutable().assign(pads.getResult());
+    if (oldPads->use_empty()) {
+      padCopies.erase(oldPads.getOperation());
+      oldPads->erase();
+    }
+    if (auto lower = pad.getStaticLowerPads()) {
+      SmallVector<int64_t, 4> permutedLower;
+      for (int64_t axis : kToNhwc)
+        permutedLower.push_back((*lower)[axis]);
+      pad.setStaticLowerPadsAttr(builder.getDenseI64ArrayAttr(permutedLower));
+    }
+    pad.getOutputMutable().assign(init);
+  } else if (auto resize = dyn_cast<ResizeOp>(producer)) {
+    // A carrier resize resamples the tensor in the order it is stored: the
+    // kernel finds H and W as the extents that change. Only the per-axis
+    // scales follow the axes.
+    if (ArrayAttr scales = resize.getScalesAttr()) {
+      SmallVector<Attribute, 4> permutedScales;
+      for (int64_t axis : kToNhwc)
+        permutedScales.push_back(scales[axis]);
+      resize.setScalesAttr(builder.getArrayAttr(permutedScales));
+    }
+    resize.getOutputMutable().assign(init);
+  } else if (auto pool = dyn_cast<PoolOp>(producer)) {
+    // A carrier pool reduces the same windows on the tensor as it is stored:
+    // the channels-last kernel. Its window attributes are spatial and stay.
+    pool.setChannelsLastAttr(builder.getI64IntegerAttr(1));
+    pool.getOutputsMutable().assign(init);
+  } else {
+    // Producer kernel: return the NHWC transpose, into a fresh NHWC
+    // destination.
+    auto dispatch = cast<RocMlirOp>(producer);
+    func::FuncOp kernel = getKernel(dispatch);
+    auto ret = cast<func::ReturnOp>(kernel.getBody().front().getTerminator());
+    builder.setInsertionPoint(ret);
+    Value transposed =
+        createTranspose(builder, ret.getLoc(), kernelContext(kernel, builder),
+                        ret.getOperand(index), kToNhwc);
+    ret->setOperand(index, transposed);
+    kernel.setType(builder.getFunctionType(kernel.getArgumentTypes(),
+                                           ret.getOperandTypes()));
+    dispatch.getOutputsMutable()[index].set(init);
+  }
   result.setType(nhwc);
 
   // Readers: take the NHWC tensor and view it back as NCHW first thing.
@@ -342,7 +593,9 @@ void rewrite(Operation *producer, unsigned index,
   // when C == H == W the NHWC type equals the NCHW one.
   llvm::SmallDenseSet<Value, 4> rewritten;
   for (OpOperand &use : llvm::make_early_inc_range(result.getUses())) {
-    auto reader = cast<RocMlirOp>(use.getOwner());
+    auto reader = dyn_cast<RocMlirOp>(use.getOwner());
+    if (!reader)
+      continue; // a carrier reads the tensor as it is stored
     unsigned arg =
         use.getOperandNumber() - reader.getInputs().getBeginOperandIndex();
     func::FuncOp readerKernel = getKernel(reader);
@@ -360,6 +613,10 @@ void rewrite(Operation *producer, unsigned index,
     argument.replaceAllUsesExcept(back, back.getDefiningOp());
     readerKernel.setType(builder.getFunctionType(
         body.getArgumentTypes(), readerKernel.getResultTypes()));
+    if (commuteViews)
+      if (Value view = commuteNearestView(
+              builder, cast<TransposeOp>(back.getDefiningOp())))
+        back = view;
     nhwcArguments.push_back({reader, argument, back});
   }
 }
@@ -438,7 +695,11 @@ public:
     options.memorySources = memorySources;
     options.accelTypes.assign(accelTypes.begin(), accelTypes.end());
     options.vectorBytes = vectorBytes;
+    options.padCarrier = padCarrier;
+    options.resizeCarrier = resizeCarrier;
+    options.poolCarrier = poolCarrier;
     options.verbose = verbose;
+    options.commuteViews = commuteViews;
     applyRocMlirChannelsLast(getOperation(), minSpatial, options);
   }
 };
@@ -451,8 +712,9 @@ applyRocMlirChannelsLast(ModuleOp module, int64_t minSpatial,
   SmallVector<Producer, 0> chosen = qualifyingResults(
       module, minSpatial, options, options.verbose ? &llvm::errs() : nullptr);
   SmallVector<NhwcArgument, 0> nhwcArguments;
+  llvm::DenseMap<Operation *, ConstantOp> padCopies;
   for (auto [producer, index] : chosen)
-    rewrite(producer, index, nhwcArguments);
+    rewrite(producer, index, options.commuteViews, nhwcArguments, padCopies);
 
   SmallVector<std::string> kyxcKernels;
   if (!options.kyxcFilters)

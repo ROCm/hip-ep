@@ -175,7 +175,8 @@ struct MaxPoolAsViews : OpRewritePattern<TransposeOp> {
     if (!toNchw || !isPerm(toNchw, {0, 3, 1, 2}))
       return rewriter.notifyMatchFailure(toNhwc, "pool input not NHWC -> NCHW");
 
-    if (pool.getPoolMode() != kPoolMax || pool.getStorageOrder() != 0)
+    if (pool.getPoolMode() != kPoolMax || pool.getStorageOrder() != 0 ||
+        pool.getChannelsLast() != 0)
       return rewriter.notifyMatchFailure(pool, "not a row-major max pool");
     SmallVector<int64_t> kernel = getI64Values(pool.getKernelShape());
     if (kernel.size() != 2 || getI64Values(pool.getStrides()) != kernel ||

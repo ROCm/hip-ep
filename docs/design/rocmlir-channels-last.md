@@ -38,9 +38,9 @@ own; a test reaches a single part through the pass options
 | Part | What it does |
 |---|---|
 | KYXC filters | a reader of a channels-last tensor takes its constant filter OHWI |
+| carriers | pad, resize, tiling pool and the absorbed nearest view keep a chain going |
 
-Every other op between two convolution kernels (a pad, a resize, a pool, a
-Winograd conv) reads and stores channels-first, so it ends a chain.
+A Winograd conv reads and stores channels-first, so it ends a chain.
 
 The artifact target records the setting (`+cl=force:<n>`, with the layout
 on).
@@ -54,11 +54,24 @@ merge) chooses the largest set of tensors of `main_graph` in which
   cores, with channels that fill whole vector loads (C a multiple of 8 for
   fp16) and at least the smallest height x width;
 - each tensor is produced by a **producer**: a convolution kernel that
-  computes it;
+  computes it, or a carrier;
 - each tensor is read only by **readers that take it channels-last**: inputs
-  of convolution kernels.
+  of convolution kernels, and carriers whose result is in the set;
+- a carrier in the set reads a tensor of the set.
 
 The set is found by removing tensors that break a rule until none does.
+
+### Carriers
+
+A carrier reads and writes the tensor in the order it is stored, so it moves
+the same bytes as before and adds no copy.
+
+| Carrier | Rule | How |
+|---|---|---|
+| `hip.pad` | compile-time pads for all four axes | the pads are reordered |
+| `hip.resize` | static, keeps N and C, changes H and W | retyped; the kernel resamples the window (H, W, C) |
+| `hip.pool` | K x K stride-K average or max, K 2 or 4, no padding | `channels_last = 1`: a kernel with one 16-byte load per window position and 8 channels (`wrap_pool_tile_nhwc`) |
+| absorbed nearest view | the reader absorbed a nearest integer upsample | the repeat view is rebuilt on the channels-last argument, so the reader also gets a KYXC filter |
 
 ## Where a chain ends
 
@@ -76,7 +89,9 @@ reader that does not take the tensor.
 
 ## Tests
 
-- LIT (`test/lit/Dialect/hip-rocmlir-channels-last*.mlir`): each rule.
+- LIT (`test/lit/Dialect/hip-rocmlir-channels-last*.mlir`,
+  `test/lit/Conversion/hip-to-llvm/test_pool_channels_last.mlir`): each rule
+  and each carrier, with the part's pass option.
 - Unit (`test/unit/test_rocmlir_channels_last*.cpp`): the setting parser, the
   rewrite and its KYXC filters.
 - Numeric (`test/numeric/tests/test_channels_last_cube.py`): the layout on against the layout off
