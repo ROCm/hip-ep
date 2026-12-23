@@ -472,6 +472,52 @@ def Ggml_UnaryOp : Ggml_Op<"unary", [Pure]> {
   ];
 }
 
+/// One elementwise function GGML spells as an operation of its own.
+class Ggml_ElementwiseFunctionOp<string mnemonic, string operation,
+                                 string what>
+    : Ggml_Op<mnemonic, [Pure]> {
+  let summary = what;
+  let arguments = (ins AnyRankedTensor:$input);
+  let results = (outs AnyRankedTensor:$result);
+
+  let ggmlOperation = operation;
+}
+
+def Ggml_SqrOp : Ggml_ElementwiseFunctionOp<"sqr", "SQR",
+                                            "The square of every element">;
+def Ggml_SqrtOp : Ggml_ElementwiseFunctionOp<"sqrt", "SQRT",
+                                             "The square root of every element">;
+def Ggml_LogOp : Ggml_ElementwiseFunctionOp<"log", "LOG",
+                                            "The natural logarithm of every element">;
+
+def Ggml_Pool1dOp : Ggml_Op<"pool_1d", [Pure]> {
+  let summary = "A reduction of windows along GGML dimension zero";
+  let description = [{
+    GGML's POOL_1D (`ggml_pool_1d`): windows of `kernel` elements, `stride`
+    apart, of dimension zero padded by `padding` on both sides, each reduced
+    to its maximum or its average; the other dimensions are carried through.
+    The result's dimension zero is GGML's `(extent + 2 * padding - kernel) /
+    stride + 1`.
+  }];
+  let arguments = (ins
+    AnyRankedTensor:$input,
+    Ggml_PoolKindAttr:$pool_kind,
+    I64Attr:$kernel,
+    I64Attr:$stride,
+    I64Attr:$padding
+  );
+  let results = (outs AnyRankedTensor:$result);
+
+  let ggmlOperation = "POOL_1D";
+  let ggmlParameters = "Pool1dParameters";
+  let ggmlSources = [
+    FromI32Enum<"pool_kind", 0, "pool_kind_name", "poolKind">,
+    FromI32<"kernel", 1>,
+    FromI32<"stride", 2>,
+    FromI32<"padding", 3>
+  ];
+}
+
 def Ggml_RepeatOp : Ggml_Op<"repeat", [Pure]> {
   let summary = "The input tiled to the result's extents";
   let description = [{
@@ -570,6 +616,33 @@ def Ggml_SsmConvOp : Ggml_Op<"ssm_conv", [Pure]> {
   let results = (outs AnyRankedTensor:$result);
 
   let ggmlOperation = "SSM_CONV";
+}
+
+def Ggml_SsmScanOp : Ggml_Op<"ssm_scan", [Pure]> {
+  let summary = "A selective state-space scan (Mamba)";
+  let description = [{
+    GGML's SSM_SCAN (`ggml_ssm_scan`): each sequence continues the state row
+    `ids` names; one row of the per-token outputs, then
+    `state_snapshot_count` snapshots of each sequence's state. `a` is one
+    decay a head (Mamba-2) or one a state channel and head (Mamba-1).
+  }];
+  let arguments = (ins
+    AnyRankedTensor:$state,
+    AnyRankedTensor:$x,
+    AnyRankedTensor:$dt,
+    AnyRankedTensor:$a,
+    AnyRankedTensor:$b,
+    AnyRankedTensor:$c,
+    AnyRankedTensor:$ids,
+    I64Attr:$state_snapshot_count
+  );
+  let results = (outs AnyRankedTensor:$result);
+
+  let ggmlOperation = "SSM_SCAN";
+  let ggmlParameters = "SsmScanParameters";
+  let ggmlSources = [
+    FromI32<"state_snapshot_count", 0, "stateSnapshotCount">
+  ];
 }
 
 def Ggml_GatedDeltaNetOp : Ggml_Op<"gated_delta_net", [Pure]> {

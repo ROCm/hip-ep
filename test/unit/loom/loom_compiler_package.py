@@ -15,10 +15,17 @@ including one the toolchain targets but no recipe covers."""
 
 import argparse
 import json
+import os
 from pathlib import Path
 import shutil
 import subprocess
 import tempfile
+
+EXECUTABLE_SUFFIX = ".exe" if os.name == "nt" else ""
+# On Windows the relocated package and the compiler's temporary files get a
+# name the ANSI code page cannot represent, so the compile also checks that
+# Loom passes paths as UTF-8 from the compiler through its tools.
+WORK_PREFIX = "hip loom \u4e2d\u00e9 " if os.name == "nt" else "hip loom "
 
 # storage, GGUF type, N, K, block elements, block bytes; each compiled for
 # every target the package was built for (its toolchain.json).
@@ -45,8 +52,12 @@ def main():
     parser.add_argument("--driver", type=Path, required=True)
     parser.add_argument("--package", type=Path, required=True)
     args = parser.parse_args()
-    with tempfile.TemporaryDirectory(prefix="hip loom ") as directory:
+    with tempfile.TemporaryDirectory(prefix=WORK_PREFIX) as directory:
         prefix = Path(directory)
+        if os.name == "nt":
+            temporary = prefix / "temp"
+            temporary.mkdir()
+            os.environ["TMP"] = os.environ["TEMP"] = str(temporary)
         (prefix / "bin").mkdir()
         driver = Path(shutil.copy2(args.driver, prefix / "bin" / args.driver.name))
         package = prefix / "share/hip-ep/loom"
@@ -82,11 +93,11 @@ def main():
         )
         run(("check-processor", absent), f"not built for processor {absent}")
         for relative in (
-            "bin/loom-link",
-            "bin/loom-compile",
-            "bin/hip-loom-prepare",
+            "bin/loom-link" + EXECUTABLE_SUFFIX,
+            "bin/loom-compile" + EXECUTABLE_SUFFIX,
+            "bin/hip-loom-prepare" + EXECUTABLE_SUFFIX,
             "recipes/projection.loom",
-            f"recipes/targets/{first}_f32.loom",
+            f"recipes/matmul/schedules/targets/{first}_f32.loom",
         ):
             path = package / relative
             original = path.read_bytes()

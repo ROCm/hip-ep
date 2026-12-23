@@ -35,8 +35,8 @@ using namespace mlir;
 
 //===----------------------------------------------------------------------===//
 // Compiler backends. The only place the HIP pipeline reaches a backend built
-// into hip-ep: Loom with HIP_EP_ENABLE_LOOM (docs/design/
-// packed-matmul-loom-backend.md). Without one, every hook is empty.
+// into hip-ep: Loom with HIP_EP_ENABLE_LOOM (docs/design/loom-backend.md).
+// Without one, every hook is empty.
 //===----------------------------------------------------------------------===//
 
 #ifdef HIP_EP_ENABLE_LOOM
@@ -54,18 +54,19 @@ std::vector<std::string> packedMatmulEncodings() {
 /// Identity of everything that can change Loom's output.
 std::string identity() { return "loom:" + loom::getPackageIdentity(); }
 
-/// convert-hip-to-llvm lowers Loom's compiled hip.matmul_packed.
+/// convert-hip-to-llvm lowers every operation Loom compiled.
 SmallVector<mlir::hip::HipToLLVMPatternPopulator> loweringPatterns() {
-  return {loom::populatePackedMatmulLoweringPatterns};
+  return {loom::populateLoweringPatterns};
 }
 
-/// Compiles each hip.matmul_packed ahead of time, after bufferization and
-/// before op-state slots are assigned.
+/// Compiles the operations Loom's operator providers own ahead of time,
+/// after bufferization and before op-state slots are assigned.
 void addCompilePasses(OpPassManager &pm) {
-  pm.addPass(loom::createCompilePackedMatmulPass());
+  pm.addPass(loom::createCompilePass());
 }
 
 void registerPasses() {
+  registerPass([] { return loom::createCompilePass(); });
   registerPass([] { return loom::createCompilePackedMatmulPass(); });
 }
 
@@ -205,20 +206,6 @@ void mlir::hip::buildOnnxToHipPipelineTail(
 
   // 1b*. HIP-to-HIP pattern rewriting, Such as Q/DQ fusion
   pm.addPass(mlir::hip::createHipFusionTransformPass());
-
-  // 1b**. Sibling fp16 hip.matmul projections of one activation with exclusive
-  //      constant weights become one wider matmul plus slices, so a single-row
-  //      decode step reads the activation once and launches one GEMV. Runs
-  //      after hip-fusion-transform so matmul-matching patterns see the
-  //      unsliced ops, and before externalization, which hides weights behind
-  //      carriers this pass cannot read.
-  {
-    mlir::hip::MergeSiblingMatmulsPassOptions mergeOptions;
-    mergeOptions.requireKernelReaders = false;
-    mergeOptions.decodeGemvOnly = true;
-    pm.addNestedPass<func::FuncOp>(
-        mlir::hip::createMergeSiblingMatmulsPass(mergeOptions));
-  }
 
   // Fold the hip.batch_norm ops that hip-fusion-transform recovered from
   // elementwise chains. It must precede externalization, which turns the
@@ -496,12 +483,14 @@ void mlir::hip::buildGgmlToHipPipeline(OpPassManager &pm,
 }
 #endif
 
-void mlir::hip::buildOnnxToHipPipelineHead(OpPassManager &pm) {
+void mlir::hip::buildOnnxToHipPipelineHead(OpPassManager &pm, bool demoteF64) {
   // Pre-lowering ONNX-dialect simplifications (currently: CastLike -> Cast
-  // + drop dead type-donor function arguments). Pure ONNX dialect; runs
-  // BEFORE hip-add-context-arg so it operates in the original ONNX
-  // function index space and has no HIP-dialect dependency.
-  pm.addPass(createSimplifyOnnxPass());
+  // + drop dead type-donor function arguments + f64 -> f32 demotion). Pure
+  // ONNX dialect; runs BEFORE hip-add-context-arg so it operates in the
+  // original ONNX function index space and has no HIP-dialect dependency.
+  SimplifyOnnxPassOptions simplifyOpts;
+  simplifyOpts.demoteF64 = demoteF64;
+  pm.addPass(createSimplifyOnnxPass(simplifyOpts));
 
   // Plugin slot: AfterSimplifyOnnx. Vendor passes here see canonical
   // ONNX dialect IR with no HIP context arg yet.
@@ -622,7 +611,7 @@ void mlir::hip::buildOnnxToHipPipelineHead(OpPassManager &pm) {
 void mlir::hip::buildOnnxToHipPipeline(OpPassManager &pm,
                                        const OnnxToHipPipelineOptions &options,
                                        morphizen::FileSystem *fs) {
-  buildOnnxToHipPipelineHead(pm);
+  buildOnnxToHipPipelineHead(pm, options.demoteF64);
   // Without rocMLIR kernels a broadcast is a copy, so a pointwise op runs in
   // front of it.
   pm.addNestedPass<func::FuncOp>(createHoistPointwiseOverUpsamplePass());
@@ -707,6 +696,7 @@ void mlir::hip::buildHipdnnPipeline(OpPassManager &pm,
   OnnxToHipPipelineOptions onnxOpts;
   onnxOpts.externalizeOutputDir = options.constantsDir;
   onnxOpts.externalizeMinNumElements = options.externalizeMinNumElements;
+  onnxOpts.demoteF64 = options.demoteF64;
   buildOnnxToHipPipeline(pm, onnxOpts);
 
   HipToLLVMPipelineOptions llvmOpts;

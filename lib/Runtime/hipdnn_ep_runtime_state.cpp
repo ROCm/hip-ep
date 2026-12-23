@@ -377,7 +377,8 @@ void gather_rows(const std::vector<const uint8_t *> &rows, size_t row_bytes,
 } // namespace
 
 // Forward decl of static helpers defined later in this file.
-static int initialize_state_handles(RuntimeState **out_state);
+static int initialize_state_handles(RuntimeState **out_state,
+                                    bool kv_mirror_stream);
 static int prepare_constants_array(RuntimeState *state,
                                    const mlir::hip::HipModelMetaInfo *meta);
 static size_t
@@ -392,6 +393,23 @@ static int per_entry_load_constants(RuntimeState *state,
                                     morphizen::FileSystem *fs,
                                     const char *constants_filename);
 
+// The provider option kv_mirror=1 asks for the KV mirror's copy stream
+// (real/kv_mirror.cpp), which has to be created right after the compute stream.
+static bool kv_mirror_requested(const void *config) {
+  const auto *c = static_cast<const hipdnn_ep_init_config *>(config);
+  if (!c || !c->provider_option_count || !c->provider_option_at)
+    return false;
+  for (size_t i = 0, n = c->provider_option_count(c->self); i < n; ++i) {
+    const char *key = nullptr;
+    const char *value = nullptr;
+    c->provider_option_at(c->self, i, &key, &value);
+    if (key && value && !std::strcmp(key, "kv_mirror") &&
+        !std::strcmp(value, "1"))
+      return true;
+  }
+  return false;
+}
+
 int hipdnn_ep_state_init_with_fs(RuntimeState **out_state, void *fs,
                                  const void *metadata_blob, size_t blob_size,
                                  const void *config) {
@@ -402,7 +420,8 @@ int hipdnn_ep_state_init_with_fs(RuntimeState **out_state, void *fs,
     return 1;
   }
 
-  if (int rc = initialize_state_handles(out_state); rc != 0) {
+  if (int rc = initialize_state_handles(out_state, kv_mirror_requested(config));
+      rc != 0) {
     return rc;
   }
 
@@ -550,7 +569,8 @@ static bool allocate_host_mapped_error_flag(RuntimeState *state) {
   return true;
 }
 
-static int initialize_state_handles(RuntimeState **out_state) {
+static int initialize_state_handles(RuntimeState **out_state,
+                                    bool kv_mirror_stream) {
   auto t_prev = timing_now();
 
   RuntimeState *state = (RuntimeState *)malloc(sizeof(RuntimeState));
@@ -591,6 +611,10 @@ static int initialize_state_handles(RuntimeState **out_state) {
   state->qmoe_expert_cache = nullptr;
   state->qmoe_expert_cache_destroy = nullptr;
   state->qmoe_expert_cache_failed = false;
+  state->kv_mirror_table = nullptr;
+  state->kv_mirror = nullptr;
+  state->kv_mirror_destroy = nullptr;
+  state->kv_mirror_stream = nullptr;
   state->qmoe_host_scratch = nullptr;
   state->qmoe_host_scratch_size = 0;
   state->qmoe_amd_scratch = nullptr;
@@ -603,6 +627,8 @@ static int initialize_state_handles(RuntimeState **out_state) {
   state->qlpnormalization_scratch_size = 0;
   state->qsigmoid_scratch = nullptr;
   state->qsigmoid_scratch_size = 0;
+  state->q8_block_counters = nullptr;
+  state->q8_block_counters_size = 0;
   state->matmul_dp4a_scratch = nullptr;
   state->matmul_dp4a_scratch_size = 0;
   state->matmul_group_scratch = nullptr;
@@ -621,10 +647,6 @@ static int initialize_state_handles(RuntimeState **out_state) {
   state->gqa_fp32_adapter_scratch_size = 0;
   state->mla_scratch = nullptr;
   state->mla_scratch_size = 0;
-  state->la_mixed_scratch = nullptr;
-  state->la_mixed_scratch_size = 0;
-  state->la_gate_scratch = nullptr;
-  state->la_gate_scratch_size = 0;
   state->kv_seqlens = nullptr;
   state->kv_seqlens_cap = 0;
   state->zp_unpack_cache = nullptr;
@@ -637,9 +659,6 @@ static int initialize_state_handles(RuntimeState **out_state) {
   state->seqlens_k_cached_valid = false;
   state->seqlens_k_cached_val = 0;
   state->seqlens_k_cached_ptr = nullptr;
-  state->seqlens_k_hint_valid = false;
-  state->seqlens_k_hint_advanced = false;
-  state->seqlens_k_hint = 0;
   state->sai_past_len_cached_valid = false;
   state->sai_past_len_cached_val = 0;
   state->sai_past_len_cached_ptr = nullptr;
@@ -671,6 +690,13 @@ static int initialize_state_handles(RuntimeState **out_state) {
 
   TIMING_LOG("[Session] hipStreamCreate: %.3fs\n", record_elapsed(t_prev));
 
+  if (kv_mirror_stream &&
+      hipStreamCreateWithFlags(&state->kv_mirror_stream,
+                               hipStreamNonBlocking) != hipSuccess) {
+    fprintf(stderr, "Failed to create the KV mirror copy stream\n");
+    state->kv_mirror_stream = nullptr;
+  }
+
   // Skip vendor-handle creation when hipBLASLt is disabled: the stubbed
   // hipblasLtCreate would fail and abort session creation even for a model
   // that never dispatches a vendor GEMM. Handle stays null; cleanup is
@@ -680,6 +706,8 @@ static int initialize_state_handles(RuntimeState **out_state) {
     fprintf(stderr, "Failed to create hipBLASLt handle\n");
     if (state->stream)
       HIP_CLEANUP(hipStreamDestroy(state->stream));
+    if (state->kv_mirror_stream)
+      HIP_CLEANUP(hipStreamDestroy(state->kv_mirror_stream));
     free(state);
     return 9;
   }
@@ -702,6 +730,8 @@ static int initialize_state_handles(RuntimeState **out_state) {
       hipblasLtDestroy(state->hipblas_handle);
     if (state->stream)
       HIP_CLEANUP(hipStreamDestroy(state->stream));
+    if (state->kv_mirror_stream)
+      HIP_CLEANUP(hipStreamDestroy(state->kv_mirror_stream));
     free(state);
     return 10;
   }
@@ -714,6 +744,8 @@ static int initialize_state_handles(RuntimeState **out_state) {
       hipblasLtDestroy(state->hipblas_handle);
     if (state->stream)
       HIP_CLEANUP(hipStreamDestroy(state->stream));
+    if (state->kv_mirror_stream)
+      HIP_CLEANUP(hipStreamDestroy(state->kv_mirror_stream));
     free(state);
     return 11;
   }
@@ -929,6 +961,7 @@ struct ConstantsFileReaderCache {
       reader; // default-init: null pointer, deleter unused
   const uint8_t *mmap_base = nullptr; // non-null when reader->mmap() succeeded
   size_t total_size = 0;
+  uint64_t pos = 0; // read position of `reader` on the non-mmap path
   bool tried_open = false;
 };
 
@@ -953,6 +986,8 @@ static bool constants_file_cache_open(ConstantsFileReaderCache *c,
   }
   c->total_size = c->reader->size();
   c->mmap_base = static_cast<const uint8_t *>(c->reader->mmap());
+  if (!c->mmap_base)
+    c->reader->rewind();
   return true;
 }
 
@@ -972,14 +1007,17 @@ static int constants_file_fetch(ConstantsFileReaderCache *c, int64_t offset,
     std::memcpy(staging, c->mmap_base + offset, size);
     return 0;
   }
-  // Non-mmap reader: rewind + skip + fread. morphizen::FileReader does
-  // not expose a seek primitive, so we read-and-discard up to offset.
-  // The constants file is touched once per entry in entry order, so this
-  // still streams linearly through the file.
-  c->reader->rewind();
+  // Non-mmap reader: morphizen::FileReader has no seek primitive, so we
+  // read-and-discard up to offset. Entries arrive in offset order; skipping
+  // from the current position (rewinding only to go backwards) keeps the
+  // whole load one linear pass instead of re-reading the prefix per entry.
+  if ((uint64_t)offset < c->pos) {
+    c->reader->rewind();
+    c->pos = 0;
+  }
   static constexpr size_t kSkipChunk = 64 * 1024;
   uint8_t skip_buf[kSkipChunk];
-  uint64_t remaining_skip = (uint64_t)offset;
+  uint64_t remaining_skip = (uint64_t)offset - c->pos;
   while (remaining_skip > 0) {
     size_t toRead = (size_t)std::min<uint64_t>(remaining_skip, kSkipChunk);
     size_t got = c->reader->fread(skip_buf, toRead);
@@ -998,6 +1036,7 @@ static int constants_file_fetch(ConstantsFileReaderCache *c, int64_t offset,
             got, size);
     return 1;
   }
+  c->pos = (uint64_t)offset + size;
   return 0;
 }
 
@@ -1216,6 +1255,16 @@ int hipdnn_ep_state_cleanup(RuntimeState *state) {
     HIP_CLEANUP(hipStreamSynchronize(state->stream));
   }
 
+  // The copy stream is non-blocking: the compute fence above does not cover
+  // deferred mirror reads. Stop the worker before freeing any session buffers.
+  if (state->kv_mirror_destroy) {
+    state->kv_mirror_destroy(state);
+  }
+  if (state->kv_mirror_stream) {
+    HIP_CLEANUP(hipStreamDestroy(state->kv_mirror_stream));
+    state->kv_mirror_stream = nullptr;
+  }
+
   // Free shared workspace (if allocated)
   if (state->workspace) {
     HIP_CLEANUP(hipdnn_ep_state_device_free(state, state->workspace));
@@ -1248,6 +1297,10 @@ int hipdnn_ep_state_cleanup(RuntimeState *state) {
 
   if (state->qsigmoid_scratch) {
     HIP_CLEANUP(hipdnn_ep_state_device_free(state, state->qsigmoid_scratch));
+  }
+
+  if (state->q8_block_counters) {
+    HIP_CLEANUP(hipdnn_ep_state_device_free(state, state->q8_block_counters));
   }
 
   // Free the W4A8 dp4a matmul_nbits scratch (if allocated).
@@ -1290,14 +1343,6 @@ int hipdnn_ep_state_cleanup(RuntimeState *state) {
   }
   if (state->kv_seqlens) {
     HIP_CLEANUP(hipdnn_ep_state_device_free(state, state->kv_seqlens));
-  }
-
-  if (state->la_mixed_scratch) {
-    HIP_CLEANUP(hipdnn_ep_state_device_free(state, state->la_mixed_scratch));
-  }
-
-  if (state->la_gate_scratch) {
-    HIP_CLEANUP(hipdnn_ep_state_device_free(state, state->la_gate_scratch));
   }
 
   // Tear down per-op state slots. Each entry's deletor destroys its concrete
@@ -1585,7 +1630,6 @@ extern "C"
   }
   state->seqlens_k_cached_valid = false;
   state->seqlens_k_cached_ptr = nullptr;
-  state->seqlens_k_hint_advanced = false;
   state->sai_past_len_cached_valid = false;
   state->sai_past_len_cached_ptr = nullptr;
   // Publish the session stream for ABI-fixed helpers (memrefCopy) that run
@@ -2281,6 +2325,44 @@ int hipdnn_ep_state_ensure_qsigmoid_scratch(RuntimeState *state,
   }
   state->qsigmoid_scratch_size = alloc_size;
   return 0;
+}
+
+unsigned *hipdnn_ep_state_get_q8_block_counters(RuntimeState *state,
+                                                size_t count) {
+  if (!state || count == 0)
+    return nullptr;
+  const size_t needed = count * sizeof(unsigned);
+  if (state->q8_block_counters_size < needed) {
+    size_t alloc_size = needed;
+    const size_t grown =
+        state->q8_block_counters_size + state->q8_block_counters_size / 2;
+    if (grown > alloc_size)
+      alloc_size = grown;
+    if (state->q8_block_counters) {
+      if (state->stream)
+        hipStreamSynchronize(state->stream);
+      HIP_CLEANUP(hipdnn_ep_state_device_free(state, state->q8_block_counters));
+      state->q8_block_counters = nullptr;
+      state->q8_block_counters_size = 0;
+    }
+    if (hipdnn_ep_state_device_alloc(state, &state->q8_block_counters,
+                                     alloc_size) != hipSuccess) {
+      fprintf(stderr,
+              "hipdnn_ep_state_get_q8_block_counters: hipMalloc "
+              "failed for %zu bytes\n",
+              alloc_size);
+      return nullptr;
+    }
+    // Zero on the stream, ahead of the kernels that count in them.
+    if (hipMemsetAsync(state->q8_block_counters, 0, alloc_size,
+                       state->stream) != hipSuccess) {
+      HIP_CLEANUP(hipdnn_ep_state_device_free(state, state->q8_block_counters));
+      state->q8_block_counters = nullptr;
+      return nullptr;
+    }
+    state->q8_block_counters_size = alloc_size;
+  }
+  return static_cast<unsigned *>(state->q8_block_counters);
 }
 
 void *hipdnn_ep_state_get_matmul_dp4a_scratch(RuntimeState *state) {

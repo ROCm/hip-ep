@@ -230,8 +230,11 @@ private:
                      unsigned *free = nullptr);
 
   /// Recovers the symbols in a reinterpreted shape from the element layout.
-  std::optional<Shape> relayout(const Shape &source,
-                                ArrayRef<int64_t> observed);
+  /// `unmatchedExtents` receives dimensions drawn at their captured extents
+  /// when the source's elements could not be totalled (e.g., a product of two
+  /// unknowns): sizes of their own, not numbers.
+  std::optional<Shape> relayout(const Shape &source, ArrayRef<int64_t> observed,
+                                SmallVectorImpl<unsigned> &unmatchedExtents);
 
   /// The same for a graph of declared products (an image's), where a
   /// boundary may also fall inside a source extent - splitting an image's
@@ -756,7 +759,12 @@ LogicalResult Symbolizer::deriveNode(Operation *op) {
     void equateElements(int64_t slot, int64_t otherSlot) override {
       elements.push_back({slot, otherSlot});
     }
+    void repeatInto(int64_t slot, unsigned dimension, int64_t otherSlot,
+                    unsigned otherDimension) override {
+      repeats.push_back({slot, dimension, otherSlot, otherDimension});
+    }
     SmallVector<std::tuple<int64_t, unsigned, int64_t, unsigned>> pairs;
+    SmallVector<std::tuple<int64_t, unsigned, int64_t, unsigned>> repeats;
     SmallVector<std::pair<int64_t, int64_t>> elements;
   } requirements;
   rule.constrainOperands(requirements);
@@ -776,6 +784,21 @@ LogicalResult Symbolizer::deriveNode(Operation *op) {
       continue;
     if (failed(equate(op, {Product{a->second->shape[dimension]}},
                       {Product{b->second->shape[otherDimension]}})))
+      return reportContradiction();
+  }
+
+  // What is repeated into one element is one element.
+  for (auto [slot, dimension, otherSlot, otherDimension] :
+       requirements.repeats) {
+    auto a = operands.find(slot), b = operands.find(otherSlot);
+    if (a == operands.end() || b == operands.end() || dimension >= kGgmlRank ||
+        otherDimension >= kGgmlRank)
+      continue;
+    const Expr into = solver->resolve(b->second->shape[otherDimension]);
+    if (!into.isConstant() || into.offset != 1)
+      continue;
+    if (failed(equate(op, {Product{a->second->shape[dimension]}},
+                      {Product{constant(1)}})))
       return reportContradiction();
   }
 
@@ -868,8 +891,20 @@ LogicalResult Symbolizer::deriveNode(Operation *op) {
     strides = std::optional<Shape>();
   else if (derivation.strides)
     strides = std::move(derivation.strides);
-  return record(result, std::move(derivation.shape), std::move(strides),
-                std::move(offset));
+  if (failed(record(result, std::move(derivation.shape), std::move(strides),
+                    std::move(offset))))
+    return failure();
+  // A permutation's strides are its operand's, relabelled: one its operand's
+  // dense layout leaves free stays free where it lands.
+  if (auto permute = dyn_cast<PermuteOp>(op)) {
+    const unsigned operandFree = operands.find(0)->second->freeStrides;
+    unsigned free = 0;
+    for (auto [source, destination] : llvm::enumerate(permute.getAxes()))
+      if (operandFree & (1u << source))
+        free |= 1u << cast<IntegerAttr>(destination).getInt();
+    derived[result].freeStrides |= free;
+  }
+  return success();
 }
 
 ShapeSolver::Expr Symbolizer::unknown(Operation *op, char role, unsigned index,
@@ -950,7 +985,14 @@ bool Symbolizer::fixInputsOf(Operation *op) {
 
 std::optional<Shape> Symbolizer::redraw(Operation *op, const Shape &source,
                                         ArrayRef<int64_t> observed) {
-  std::optional<Shape> result = relayout(source, observed);
+  SmallVector<unsigned, kGgmlRank> unmatchedExtents;
+  std::optional<Shape> result = relayout(source, observed, unmatchedExtents);
+  // (One too: blocks of rows a step of few tokens has only one of are as
+  // many as another step has.)
+  if (result)
+    for (unsigned dimension : unmatchedExtents)
+      (*result)[dimension] =
+          unknown(op, 'r', dimension, observed[dimension], Origin::Extent);
   if (!result) {
     // No source extent survives where it is clear which: each is a size of
     // its own, which what else the graph requires decides.
@@ -1511,8 +1553,10 @@ std::optional<Shape> Symbolizer::permutedDenseStrides(BlockArgument argument,
   return strides;
 }
 
-std::optional<Shape> Symbolizer::relayout(const Shape &source,
-                                          ArrayRef<int64_t> observed) {
+std::optional<Shape>
+Symbolizer::relayout(const Shape &source, ArrayRef<int64_t> observed,
+                     SmallVectorImpl<unsigned> &unmatchedExtents) {
+  unmatchedExtents.clear();
   if (arithmetic.hasProducts())
     return relayoutByBoundaries(source, observed);
   // RESHAPE and a zero-offset VIEW keep every element at the same linear index
@@ -1529,6 +1573,7 @@ std::optional<Shape> Symbolizer::relayout(const Shape &source,
     return std::nullopt;
 
   Shape result;
+  SmallVector<unsigned, kGgmlRank> unmatched;
   running = 1;
   for (unsigned dimension : llvm::seq<unsigned>(kGgmlRank)) {
     const int64_t extent = observed[dimension];
@@ -1561,6 +1606,8 @@ std::optional<Shape> Symbolizer::relayout(const Shape &source,
       result.push_back(*matches.front());
     } else {
       result.push_back(constant(extent));
+      if (extent > 0)
+        unmatched.push_back(dimension);
     }
     running *= extent;
   }
@@ -1571,6 +1618,7 @@ std::optional<Shape> Symbolizer::relayout(const Shape &source,
   const Expr resultTotal = arithmetic.product(result);
   if (arithmetic.getFailureKind() == Arithmetic::FailureKind::NonAffine) {
     arithmetic.clearFailure();
+    unmatchedExtents.assign(unmatched.begin(), unmatched.end());
     return result;
   }
   const int64_t recovered = at(resultTotal);
@@ -1618,6 +1666,10 @@ std::optional<Shape> Symbolizer::relayout(const Shape &source,
     if (std::optional<Shape> merged = relayoutByBoundaries(source, observed))
       return merged;
     arithmetic.clearFailure();
+    // What the source's varying extents became, its numbers do not say (a
+    // run of rows split into blocks of them): the result's other extents
+    // are sizes of their own.
+    unmatchedExtents.assign(unmatched.begin(), unmatched.end());
   }
   if (recovered != expected) {
     arithmetic.nonAffine("reinterpreted shape holds " + Twine(recovered) +

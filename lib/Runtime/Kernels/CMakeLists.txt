@@ -166,12 +166,15 @@ set(_winograd_include_dirs ${CMAKE_CURRENT_SOURCE_DIR}/include)
 # The kernels of llama.cpp's ggml path, built with it (HIPDNN_EP_BUILD_GGML).
 set(_ggml_kernel_sources
     hip/kquant/kquant_get_rows_kernel.hip
+    hip/row_program/row_program_kernel.hip
     hip/kquant/kquant_matmul_kernel.hip
     hip/kquant/kquant_mmq_iquant.hip
     hip/kquant/kquant_mmq_k_quant.hip
     hip/kquant/kquant_mmq_kernel.hip
+    hip/kquant/kquant_mmq_plan.hip
     hip/kquant/kquant_mmq_small_block.hip
     hip/strided_gather/strided_gather_kernel.hip
+    hip/ssm_scan/ssm_scan_kernel.hip
     hip/token_major_gqa/token_major_gqa_kernel.hip
     hip/token_major_gqa/token_major_gqa_tile.hip
 )
@@ -304,6 +307,32 @@ function(_gqa_lut_data_source arch out_var)
     set(${out_var} ${_gen} PARENT_SCOPE)
 endfunction()
 
+# The ggml path's kernel tables + resolvers (HIPDNN_EP_BUILD_GGML), built as
+# GQA's: hip_token_major_gqa's kernel choice (autotune/token_major_gqa) and
+# K-quant MMQ's tile width (autotune/kquant_mmq) and MMVQ's launch
+# (autotune/kquant_mmvq), each lut/<arch>.fb embedded
+# by _emit_lut_registry; an arch without one gets an empty registry and the
+# resolvers' heuristics.
+set(_token_major_gqa_autotune_dir
+    ${CMAKE_CURRENT_SOURCE_DIR}/hip/autotune/token_major_gqa)
+set(_kquant_mmq_autotune_dir ${CMAKE_CURRENT_SOURCE_DIR}/hip/autotune/kquant_mmq)
+set(_kquant_mmvq_autotune_dir
+    ${CMAKE_CURRENT_SOURCE_DIR}/hip/autotune/kquant_mmvq)
+
+function(_ggml_autotune_sources arch out_var)
+    set(_sources "")
+    foreach(_pair IN ITEMS "token_major_gqa;kTokenMajorGqaLut" "kquant_mmq;kKquantMmqLut" "kquant_mmvq;kKquantMmvqLut")
+        list(GET _pair 0 _name)
+        list(GET _pair 1 _symbol)
+        set(_dir ${_${_name}_autotune_dir})
+        if(EXISTS "${_dir}/${_name}_autotune.cpp")
+            _emit_lut_registry(${arch} ${_dir} ${_symbol} _registry)
+            list(APPEND _sources ${_dir}/${_name}_autotune.cpp ${_registry})
+        endif()
+    endforeach()
+    set(${out_var} ${_sources} PARENT_SCOPE)
+endfunction()
+
 # One SHARED target per arch. Each builds a fatbin with that single slice;
 # OFFLOAD_ARCHS narrows the global list to one element so the resulting
 # DLL/SO is not bloated with code for archs the consumer won't load.
@@ -401,20 +430,25 @@ foreach(_arch IN LISTS HIP_ARCHITECTURES)
     set(_target custom_kernels_${_arch})
     _matmul_nbits_lut_data_source(${_arch} _matmul_lut_src)
     _gqa_lut_data_source(${_arch} _gqa_lut_src)
+    set(_ggml_autotune_src "")
+    if(HIPDNN_EP_BUILD_GGML)
+        _ggml_autotune_sources(${_arch} _ggml_autotune_src)
+    endif()
     _emit_lut_registry(${_arch} ${_paged_attention_autotune_dir} kPagedAttentionLut _paged_lut_src)
     hip_add_library(${_target} SHARED ${_arch_kernel_sources}
             ${_matmul_nbits_autotune_dir}/matmul_nbits_autotune.cpp
             ${_matmul_lut_src}
             ${_gqa_autotune_dir}/gqa_autotune.cpp
             ${_gqa_lut_src}
+            ${_ggml_autotune_src}
             ${_paged_attention_autotune_dir}/paged_attention_autotune.cpp
             ${_paged_lut_src}
         INCLUDE_DIRECTORIES
             ${CMAKE_CURRENT_SOURCE_DIR}/include
             # hip/kquant_abi.h, shared with the compiler.
             ${PROJECT_SOURCE_DIR}/include
-            # matmul_nbits_autotune_generated.h and gqa_autotune_generated.h;
-            # flatbuffers is header-only for reading, so no link library needed.
+            # The autotune tables' *_autotune_generated.h; flatbuffers is
+            # header-only for reading, so no link library needed.
             ${CMAKE_BINARY_DIR}/schemas
             $<TARGET_PROPERTY:flatbuffers::flatbuffers,INTERFACE_INCLUDE_DIRECTORIES>
         COMPILE_OPTIONS ${_compile_options} ${_kv_pareto_compile_options}

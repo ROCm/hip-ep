@@ -739,7 +739,7 @@ splitHalves(ggml::GluOp op, PatternRewriter &rewriter, bool swapped) {
     return rewriter.notifyMatchFailure(
         op, "requires a one-operand GLU of a static width twice the result's");
   }
-  for (int64_t dimension = 0; dimension < 3; ++dimension) {
+  for (int64_t dimension : llvm::seq<int64_t>(3)) {
     if (!haveEquivalentGgmlDimensionExtent(input, dimension, op.getResult(),
                                            dimension)) {
       return op.emitOpError()
@@ -749,7 +749,7 @@ splitHalves(ggml::GluOp op, PatternRewriter &rewriter, bool swapped) {
   }
   const int64_t width = resultType.getDimSize(3);
   SmallVector<OpFoldResult> sizes;
-  for (int64_t dimension = 0; dimension < 3; ++dimension) {
+  for (int64_t dimension : llvm::seq<int64_t>(3)) {
     sizes.push_back(
         inputType.isDynamicDim(dimension)
             ? OpFoldResult(
@@ -793,9 +793,28 @@ struct RepeatToHip final : OpRewritePattern<ggml::RepeatOp> {
     bool broadcast = true;
     SmallVector<int64_t> repeats;
     SmallVector<Value> dynamicSizes, shape;
+    std::optional<SymbolValues> symbols;
     for (int64_t dimension : llvm::seq<int64_t>(4)) {
       const int64_t from = inputType.getDimSize(dimension);
       const int64_t to = resultType.getDimSize(dimension);
+      if (ShapedType::isDynamic(to) && from == 1) {
+        // One broadcast as many times as the request has: the result's
+        // extent, read off the symbols its layout names.
+        std::optional<mlir::ggml::ShapeExprView> extent =
+            mlir::ggml::getShapeExprView(
+                getGgmlDimensionExpression(op.getResult(), dimension, 4));
+        if (!symbols)
+          symbols.emplace(op, rewriter);
+        Value size = extent ? symbols->materialize(*extent) : Value();
+        if (!size)
+          return op.emitOpError(
+              "HIP lowering cannot read the extent a value is repeated to");
+        dynamicSizes.push_back(size);
+        shape.push_back(arith::IndexCastOp::create(
+            rewriter, loc, rewriter.getI64Type(), size));
+        repeats.push_back(1);
+        continue;
+      }
       if (ShapedType::isDynamic(to)) {
         if (!haveEquivalentGgmlDimensionExtent(op.getInput(), dimension,
                                                op.getResult(), dimension))
@@ -905,11 +924,179 @@ struct UnaryToHip final : OpRewritePattern<ggml::UnaryOp> {
     case ggml::UnaryKind::Abs:
       lowered = hip::AbsOp::create(rewriter, loc, *context, input, init);
       break;
+    case ggml::UnaryKind::Sign:
+      // GGML's sign is one, zero or minus one, as hip.sign's.
+      lowered = hip::SignOp::create(rewriter, loc, TypeRange{resultType},
+                                    *context, input, init);
+      break;
+    case ggml::UnaryKind::Relu:
+      lowered = hip::LeakyReluOp::create(rewriter, loc, TypeRange{resultType},
+                                         *context, input, init,
+                                         rewriter.getF64FloatAttr(0.0));
+      break;
+    case ggml::UnaryKind::Gelu:
+      // GGML's GELU is the tanh approximation (coefficient 0.044715).
+      lowered =
+          hip::GeluOp::create(rewriter, loc, TypeRange{resultType}, *context,
+                              input, init, rewriter.getStringAttr("tanh"));
+      break;
+    case ggml::UnaryKind::GeluErf:
+      lowered =
+          hip::GeluOp::create(rewriter, loc, TypeRange{resultType}, *context,
+                              input, init, rewriter.getStringAttr("none"));
+      break;
+    case ggml::UnaryKind::Floor:
+      lowered = hip::FloorOp::create(rewriter, loc, TypeRange{resultType},
+                                     *context, input, init);
+      break;
+    case ggml::UnaryKind::Ceil:
+      lowered = hip::CeilOp::create(rewriter, loc, TypeRange{resultType},
+                                    *context, input, init);
+      break;
     default:
       return op.emitOpError("HIP lowering has no ")
              << ggml::stringifyUnaryKind(op.getUnaryKind());
     }
     rewriter.replaceOp(op, lowered->getResult(0));
+    return success();
+  }
+};
+
+/// GGML's SQR, SQRT and LOG: x * x, and hip-ep's square root and natural
+/// logarithm.
+template <typename GgmlOp>
+static LogicalResult lowerElementwiseFunction(
+    GgmlOp op, PatternRewriter &rewriter,
+    function_ref<Operation *(Location, Value, Value, Value)> build) {
+  auto resultType = dyn_cast<RankedTensorType>(op.getResult().getType());
+  if (!resultType || !resultType.getElementType().isF32() ||
+      op.getInput().getType() != resultType)
+    return op.emitOpError("HIP lowering requires one f32 tensor type");
+  if (failed(verifyShapePreservingExtents(op, op.getInput(), op.getResult())))
+    return failure();
+  FailureOr<Value> context = getHipContext(op, rewriter);
+  if (failed(context))
+    return failure();
+  Value init =
+      createGgmlEmptyTensor(rewriter, op.getLoc(), resultType, op.getInput());
+  if (!init)
+    return failure();
+  rewriter.replaceOp(
+      op, build(op.getLoc(), *context, op.getInput(), init)->getResult(0));
+  return success();
+}
+
+struct SqrToHip final : OpRewritePattern<ggml::SqrOp> {
+  using OpRewritePattern::OpRewritePattern;
+
+  LogicalResult matchAndRewrite(ggml::SqrOp op,
+                                PatternRewriter &rewriter) const override {
+    return lowerElementwiseFunction(
+        op, rewriter, [&](Location loc, Value context, Value x, Value init) {
+          return hip::MulOp::create(rewriter, loc, context, x, x, init)
+              .getOperation();
+        });
+  }
+};
+
+struct SqrtToHip final : OpRewritePattern<ggml::SqrtOp> {
+  using OpRewritePattern::OpRewritePattern;
+
+  LogicalResult matchAndRewrite(ggml::SqrtOp op,
+                                PatternRewriter &rewriter) const override {
+    return lowerElementwiseFunction(
+        op, rewriter, [&](Location loc, Value context, Value x, Value init) {
+          return hip::SqrtOp::create(rewriter, loc, TypeRange{init.getType()},
+                                     context, x, init)
+              .getOperation();
+        });
+  }
+};
+
+struct LogToHip final : OpRewritePattern<ggml::LogOp> {
+  using OpRewritePattern::OpRewritePattern;
+
+  LogicalResult matchAndRewrite(ggml::LogOp op,
+                                PatternRewriter &rewriter) const override {
+    return lowerElementwiseFunction(
+        op, rewriter, [&](Location loc, Value context, Value x, Value init) {
+          return hip::LogOp::create(rewriter, loc, TypeRange{init.getType()},
+                                    context, x, init)
+              .getOperation();
+        });
+  }
+};
+
+/// GGML's POOL_1D of unpadded windows that tile dimension zero (llama.cpp
+/// pools whole rows): the windows as a trailing axis, reduced to their maximum
+/// or their mean - GGML's average divides by the whole window, which unpadded
+/// windows are.
+struct Pool1dToHip final : OpRewritePattern<ggml::Pool1dOp> {
+  using OpRewritePattern::OpRewritePattern;
+
+  LogicalResult matchAndRewrite(ggml::Pool1dOp op,
+                                PatternRewriter &rewriter) const override {
+    auto inputType = dyn_cast<RankedTensorType>(op.getInput().getType());
+    auto resultType = dyn_cast<RankedTensorType>(op.getResult().getType());
+    if (!inputType || !resultType || inputType.getRank() != ggml::kGgmlRank ||
+        resultType.getRank() != ggml::kGgmlRank ||
+        !inputType.getElementType().isF32() ||
+        resultType.getElementType() != inputType.getElementType())
+      return op.emitOpError("HIP lowering requires rank-4 f32 tensors");
+    const auto kernel = static_cast<int64_t>(op.getKernel());
+    const int64_t extent = inputType.getDimSize(ggml::kGgmlRank - 1);
+    if (op.getPadding() != 0 || op.getStride() != op.getKernel() ||
+        ShapedType::isDynamic(extent) || extent % kernel != 0 ||
+        resultType.getDimSize(ggml::kGgmlRank - 1) != extent / kernel)
+      return op.emitOpError("HIP lowering requires unpadded windows that tile "
+                            "a static GGML dimension zero");
+    for (int64_t dimension = 0; dimension + 1 < ggml::kGgmlRank; ++dimension)
+      if (!haveEquivalentGgmlDimensionExtent(op.getInput(), dimension,
+                                             op.getResult(), dimension))
+        return op.emitOpError()
+               << "cannot prove GGML dimension "
+               << ggml::kGgmlRank - 1 - dimension << " carried through";
+    FailureOr<Value> context = getHipContext(op, rewriter);
+    if (failed(context))
+      return failure();
+
+    const Location loc = op.getLoc();
+    SmallVector<int64_t> windowedShape(inputType.getShape());
+    windowedShape.back() = extent / kernel;
+    windowedShape.push_back(kernel);
+    SmallVector<OpFoldResult> windowedSizes;
+    for (int64_t dimension = 0; dimension + 1 < ggml::kGgmlRank; ++dimension)
+      windowedSizes.push_back(
+          tensor::getMixedSize(rewriter, loc, op.getInput(), dimension));
+    windowedSizes.push_back(rewriter.getIndexAttr(extent / kernel));
+    windowedSizes.push_back(rewriter.getIndexAttr(kernel));
+    Value windows = tensor::ExpandShapeOp::create(
+        rewriter, loc,
+        RankedTensorType::get(windowedShape, inputType.getElementType()),
+        op.getInput(), SmallVector<ReassociationIndices>{{0}, {1}, {2}, {3, 4}},
+        windowedSizes);
+    auto axesType = RankedTensorType::get({1}, rewriter.getI64Type());
+    Value axes = arith::ConstantOp::create(
+        rewriter, loc, axesType,
+        DenseIntElementsAttr::get(
+            axesType,
+            ArrayRef<int64_t>{static_cast<int64_t>(ggml::kGgmlRank)}));
+    Value init =
+        createGgmlEmptyTensor(rewriter, loc, resultType, op.getInput());
+    if (!init)
+      return failure();
+    Operation *reduced = nullptr;
+    if (op.getPoolKind() == ggml::PoolKind::Maximum)
+      reduced = hip::ReduceMaxOp::create(
+          rewriter, loc, *context, windows, axes, init,
+          /*keepdims=*/rewriter.getI64IntegerAttr(0),
+          rewriter.getI64IntegerAttr(0), DenseI64ArrayAttr());
+    else
+      reduced = hip::ReduceMeanOp::create(
+          rewriter, loc, *context, windows, axes, init,
+          /*keepdims=*/rewriter.getI64IntegerAttr(0),
+          rewriter.getI64IntegerAttr(0), DenseI64ArrayAttr());
+    rewriter.replaceOp(op, reduced->getResults());
     return success();
   }
 };
@@ -1486,9 +1673,13 @@ static FailureOr<RotationConstants> rotationConstants(ggml::RopeOp rotation) {
   Value given = rotation.getFrequencyFactors();
   if (!given)
     return constants;
+  // One f32 a rotary pair - or more, one a pair of the whole head, of which a
+  // rotation of only its first dimensions reads the first (ggml's rope reads
+  // freq_factors[i0 / 2] for i0 below n_dims).
   auto type = dyn_cast<RankedTensorType>(given.getType());
   if (!type || !type.hasStaticShape() || !type.getElementType().isF32() ||
-      type.getNumElements() != pairs)
+      type.getNumElements() != type.getShape().back() ||
+      type.getNumElements() < pairs)
     return rotation.emitOpError(
         "frequency factors are not one f32 a rotary pair");
   constants.frequencyFactors = given;
@@ -1559,13 +1750,30 @@ rotationAngles(PatternRewriter &rewriter, ggml::RopeOp op, Value context,
   // theta_base = pos * powf(theta_scale, i); theta_extrap = theta_base / ff.
   Value unscaled = mul(rowPositions, perPair(constants->powers, "powers"));
   if (constants->frequencyFactors) {
-    auto type = RankedTensorType::get({1, 1, pairs}, rewriter.getF32Type());
+    const int64_t given =
+        cast<RankedTensorType>(constants->frequencyFactors.getType())
+            .getNumElements();
+    auto givenType =
+        RankedTensorType::get({1, 1, given}, rewriter.getF32Type());
     Value factors =
-        reshapeTensor(rewriter, loc, constants->frequencyFactors, type,
+        reshapeTensor(rewriter, loc, constants->frequencyFactors, givenType,
                       {rewriter.getIndexAttr(1), rewriter.getIndexAttr(1),
-                       rewriter.getIndexAttr(pairs)});
+                       rewriter.getIndexAttr(given)});
     if (!factors)
       return op.emitOpError("cannot read its frequency factors as one a pair");
+    if (given != pairs)
+      factors = tensor::ExtractSliceOp::create(
+          rewriter, loc,
+          RankedTensorType::get({1, 1, pairs}, rewriter.getF32Type()), factors,
+          ArrayRef<OpFoldResult>{rewriter.getIndexAttr(0),
+                                 rewriter.getIndexAttr(0),
+                                 rewriter.getIndexAttr(0)},
+          ArrayRef<OpFoldResult>{rewriter.getIndexAttr(1),
+                                 rewriter.getIndexAttr(1),
+                                 rewriter.getIndexAttr(pairs)},
+          ArrayRef<OpFoldResult>{rewriter.getIndexAttr(1),
+                                 rewriter.getIndexAttr(1),
+                                 rewriter.getIndexAttr(1)});
     unscaled =
         hip::DivOp::create(rewriter, loc, context, unscaled, factors, empty())
             .getResultTensors()
@@ -1880,11 +2088,11 @@ void populateGgmlArgsortPrefixFusionPatterns(RewritePatternSet &patterns) {
 }
 
 void populateGgmlComputeConversionPatterns(RewritePatternSet &patterns) {
-  patterns
-      .add<SumRowsToHip, ClampToHip, ScaleToHip, SoftMaxToHip, ArgsortToHip,
-           TopKToHip, GluToHip, PadToHip, UnaryToHip, ContToHip, ArangeToHip,
-           FillToHip, SetRowsToHip, StoreToHip, RopeToHip, RepeatToHip>(
-          patterns.getContext());
+  patterns.add<SumRowsToHip, ClampToHip, ScaleToHip, SoftMaxToHip, ArgsortToHip,
+               TopKToHip, GluToHip, PadToHip, UnaryToHip, SqrToHip, SqrtToHip,
+               LogToHip, Pool1dToHip, ContToHip, ArangeToHip, FillToHip,
+               SetRowsToHip, StoreToHip, RopeToHip, RepeatToHip>(
+      patterns.getContext());
 }
 
 } // namespace hip

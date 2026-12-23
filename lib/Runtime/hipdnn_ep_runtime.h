@@ -413,6 +413,12 @@ int hipdnn_ep_state_ensure_qlpnormalization_scratch(RuntimeState *state,
 // scalars for the Q/DQ kernels. Same grow-on-demand, never-shrink policy
 // as conv_scratch; lazily allocated on first call, freed in cleanup.
 void *hipdnn_ep_state_get_qsigmoid_scratch(RuntimeState *state);
+
+// At least `count` zero counters for the K-quant products that quantize
+// their own outputs (hip_kquant_*_q8out), which leave them zero; null on
+// failure. Grows, never shrinks; freed in cleanup.
+unsigned *hipdnn_ep_state_get_q8_block_counters(RuntimeState *state,
+                                                size_t count);
 int hipdnn_ep_state_ensure_qsigmoid_scratch(RuntimeState *state,
                                             size_t needed_size);
 
@@ -914,7 +920,7 @@ int wrap_hipblasLtMatmul(
     int64_t N,              // Columns of B
     int64_t K,              // Columns of A / Rows of B
     int64_t batch_count,    // Number of batches
-    int64_t elem_size,      // Element size in bytes (2=f16, 4=f32)
+    int64_t data_type,      // HIPDNN_EP_DATATYPE_* of A, B and output
     int64_t b_batch_stride, // 0 = broadcast (any rank); K*N = per-batch
     int64_t transA,         // 1 = swap A's last two dims before multiply
     int64_t transB);        // 1 = swap B's last two dims before multiply
@@ -1858,14 +1864,10 @@ int wrap_mrotary_embedding(RuntimeState *state, void *input, void *position_ids,
 // norm_num_elements is the reduction width the lowering derived from `axis`
 // (the product of the input dims from `axis` on). It is independent of
 // scale_num_elements, which may cover several rows for a grouped norm.
-// Each tensor has its own HIPDNN_EP_DATATYPE_* (FLOAT or HALF), e.g. an fp16
-// input normalized with an fp32 scale into an fp16 output. Equal dtypes run
-// the packed and narrow fast paths.
 int wrap_rms_norm(RuntimeState *state, void *input, void *scale, void *output,
                   int64_t input_num_elements, int64_t scale_num_elements,
-                  int64_t norm_num_elements, int64_t input_dtype,
-                  int64_t scale_dtype, int64_t output_dtype, int64_t axis,
-                  float epsilon, int64_t stash_type);
+                  int64_t norm_num_elements, int64_t element_size_bytes,
+                  int64_t axis, float epsilon, int64_t stash_type);
 
 // LayerNormalization operation wrapper (standard ONNX opset 17+)
 // bias, mean, inv_std may be nullptr when optional inputs/outputs are absent
@@ -1968,10 +1970,8 @@ int wrap_group_norm_qdq(RuntimeState *state, void *input, void *scale,
 // length. activation 0 is sigmoid, 1 is SiLU.
 int wrap_gated_rms_norm(RuntimeState *state, void *input, void *scale,
                         void *gate, void *output, int64_t input_num_elements,
-                        int64_t norm_size, int64_t input_dtype,
-                        int64_t scale_dtype, int64_t gate_dtype,
-                        int64_t output_dtype, int64_t activation,
-                        float epsilon);
+                        int64_t norm_size, int64_t element_size_bytes,
+                        int64_t activation, float epsilon);
 
 // com.microsoft EngramGate. key / query / output / normed are
 // (B, S, hc, hidden), value is (B, S, hidden), scales are (hc, hidden).
@@ -2039,17 +2039,15 @@ int wrap_skip_simplified_layer_norm(
     int64_t gamma_num_elements, int64_t element_size_bytes, float epsilon,
     void *a_quant, void *a_scale, int64_t quant_block_size);
 
-// Same op with an element size per tensor (bias shares skip's); emitted when
-// they differ, e.g. an fp32 residual with fp16 skip/gamma/output, or when
-// round_sum is set. A sum_element_size is ignored when input_skip_bias_sum is
-// nullptr. round_sum rounds the sum to its storage type before normalizing.
+// Same op with an element size per tensor (bias shares skip's); emitted only
+// when they differ, e.g. an fp32 residual with fp16 skip/gamma/output. A
+// sum_element_size is ignored when input_skip_bias_sum is nullptr.
 int wrap_skip_simplified_layer_norm_mixed(
     RuntimeState *state, void *input, void *skip, void *gamma, void *bias,
     void *output, void *input_skip_bias_sum, int64_t input_num_elements,
     int64_t gamma_num_elements, int64_t input_element_size,
     int64_t skip_element_size, int64_t gamma_element_size,
-    int64_t output_element_size, int64_t sum_element_size, float epsilon,
-    int32_t round_sum);
+    int64_t output_element_size, int64_t sum_element_size, float epsilon);
 
 // MatMulNBits operation wrapper (quantized N-bit matrix multiplication)
 // Dequantizes packed int4 weights and computes Y = A @ dequant(B)^T + bias
@@ -2400,17 +2398,8 @@ int wrap_varlen_causal_conv_with_state(
 // (Hq < Hkv, Hkv % Hq == 0).  The output tensor's last dim is max(Hq, Hkv)*d_v,
 // packed in Q-head order for standard GQA and KV-head order for inverse GQA.
 // Optional pointer args: pass nullptr if the corresponding input is absent.
-// io_type types query/key/value/beta/output and state_type types
-// past_state/decay/present_state; each is HIPDNN_EP_DATATYPE_FLOAT (0),
-// HIPDNN_EP_DATATYPE_HALF (1) or HIPDNN_EP_DATATYPE_BFLOAT16 (2). They are
-// equal for an ordinary op; a mixed pair is an fp32 recurrence fed by
-// fp16/bf16 activations.
-// Optional gate prologue, applied on the fly: when decay_bias/decay_scale
-// ([Hkv] fp32) are non-null, decay is the raw per-head projection
-// [B, seq_len, Hkv] typed io_type and the log-decay is
-// decay_scale[h] * softplus(decay + decay_bias[h]) (state_type must be fp32);
-// beta_sigmoid != 0 reads beta as sigmoid(beta) rounded to io_type. Pass
-// nullptr / 0 when there is no gate prologue.
+// Last arg `type` is HIPDNN_EP_DATATYPE_FLOAT (0), HIPDNN_EP_DATATYPE_HALF (1),
+// or HIPDNN_EP_DATATYPE_BFLOAT16 (2).
 //
 // decay_per_key_dim / beta_per_head describe the layout of the optional
 // decay / beta tensors so the runtime can pick the correct stride. Values
@@ -2434,9 +2423,7 @@ int wrap_linear_attention(
     int64_t Hq, int64_t Hkv, int64_t Nk, int64_t decay_per_key_dim,
     int64_t beta_per_head, float scale, int64_t chunk_size,
     int64_t update_rule, // 0=linear, 1=gated, 2=delta, 3=gated_delta
-    int64_t B, int64_t seq_len, int64_t dk, int64_t dv, int64_t io_type,
-    int64_t state_type, const float *decay_bias, const float *decay_scale,
-    int64_t beta_sigmoid);
+    int64_t B, int64_t seq_len, int64_t dk, int64_t dv, int64_t type);
 
 // scale == 0 means 1 / sqrt(head_size_qk). qkv, decay, beta and output are
 // packed over total_tokens. With cumulative_sequence_length, request b owns
@@ -2461,11 +2448,49 @@ int wrap_gated_delta_net(
 // [batch_count, M, K]; packed weights [N, K].
 // Each returns non-zero, before any launch, when the extents disagree.
 
+// The value quantized is act(activation * input_scale) (input_activation a
+// hip_kquant_quantize_input_t) times gate_act(gate) when `gate` is not null
+// (gate_activation a hip_kquant_quantize_gate_t).
 int wrap_quantize_q8_1(RuntimeState *state, const float *activation,
                        void *quantized_activation, int64_t M, int64_t K,
-                       int64_t batch_count);
+                       int64_t batch_count, float input_scale,
+                       int64_t input_activation, const float *gate,
+                       int64_t gate_activation);
 
-// The leading three extents of each operand, which must agree.
+// hip.row_program (hip_custom_kernels.h, hip_row_program): the rows', the
+// vectors' and the outputs' pointers as arrays, `instructions` instructions
+// of 4 int32 at `code`, on `rows_count` rows of K values.
+int wrap_row_program(RuntimeState *state, const float *const *rows,
+                     const float *const *vectors, void *const *outputs,
+                     const int32_t *code, int64_t row_inputs,
+                     int64_t vector_count, int64_t output_count,
+                     int64_t instructions, int64_t registers,
+                     int64_t rows_count, int64_t K);
+
+// hip.quantize_q8_1_row_scaled: `rows` rows [K], each divided by its divisor
+// (hip_custom_kernels.h, hip_quantize_q8_1_row_scaled) into Q8_1, and the
+// divisors [rows].
+int wrap_quantize_q8_1_row_scaled(RuntimeState *state, const float *activation,
+                                  void *quantized_activation, float *scales,
+                                  int64_t rows, int64_t K, float amax_scale,
+                                  float log_scale, float exponent_min,
+                                  float exponent_max, float exp_scale,
+                                  const float *multipliers);
+
+// hip.rms_norm_q8_1 (hip_custom_kernels.h, hip_rms_norm_q8_1): rows of K
+// values (M a batch), each group of group_width values RMS-normalized and
+// multiplied by gamma (group_width or K values), into Q8_1. `gate`, when not
+// null, multiplies the input by its SiLU first. input_elements must be the
+// rows' values.
+int wrap_rms_norm_q8_1(RuntimeState *state, const float *input,
+                       const float *gamma, void *quantized_activation,
+                       int64_t M, int64_t batch_count, int64_t K,
+                       int64_t group_width, int64_t gamma_elements,
+                       int64_t input_elements, float epsilon,
+                       const float *gate);
+
+// The leading three extents of each operand, which must agree. `normalized`,
+// optional, receives the normalized value (the input's shape) as well.
 int wrap_skip_rms_norm_q8_1(RuntimeState *state, const float *input,
                             const float *skip, const float *gamma, float *sum,
                             void *quantized_activation, int64_t input_dim0,
@@ -2475,64 +2500,97 @@ int wrap_skip_rms_norm_q8_1(RuntimeState *state, const float *input,
                             int64_t sum_dim0, int64_t sum_dim1,
                             int64_t sum_dim2, int64_t quantized_dim0,
                             int64_t quantized_dim1, int64_t quantized_dim2,
-                            int64_t K, float epsilon);
+                            int64_t K, float epsilon, float *normalized,
+                            const float *skip_gamma, float skip_epsilon);
 
 int wrap_kquant_matmul(RuntimeState *state, const float *activation,
                        const void *packed_weights, float *output, int64_t M,
                        int64_t N, int64_t K, int64_t batch_count,
                        int64_t format_id);
 
+// hip.kquant_matmul_q8_1_parts: wrap_kquant_matmul_q8_1 of one activation by
+// `parts` weights (rows from their offsets) into their outputs, N0.. rows
+// each; one launch for a single row.
+int wrap_kquant_matmul_q8_1_parts(
+    RuntimeState *state, const void *quantized_activation, const void *weights0,
+    const void *weights1, const void *weights2, const void *weights3,
+    float *output0, float *output1, float *output2, float *output3, int64_t M,
+    int64_t K, int64_t batch_count, int64_t format_id, int64_t parts,
+    int64_t N0, int64_t N1, int64_t N2, int64_t N3);
+
 int wrap_kquant_matmul_q8_1(RuntimeState *state,
                             const void *quantized_activation,
                             const void *packed_weights, float *output,
                             int64_t M, int64_t N, int64_t K,
-                            int64_t batch_count, int64_t format_id);
+                            int64_t batch_count, int64_t format_id,
+                            void *quantized_output, int64_t output_activation,
+                            int64_t quantized_rows, const float *values,
+                            int64_t values_rows);
 
 // activation(gate) * up of two packed projections; activation is a
 // hip_kquant_glu_t (SiLU or GELU's tanh approximation).
-int wrap_kquant_swiglu_q8_1(RuntimeState *state,
-                            const void *quantized_activation,
-                            const void *gate_weights, const void *up_weights,
-                            float *output, int64_t q8_dim0, int64_t q8_dim1,
-                            int64_t q8_dim2, int64_t gate_weight_bytes,
-                            int64_t up_weight_bytes, int64_t output_dim0,
-                            int64_t output_dim1, int64_t output_dim2, int64_t K,
-                            int64_t N, int64_t gate_format_id,
-                            int64_t up_format_id, int64_t activation);
+int wrap_kquant_swiglu_q8_1(
+    RuntimeState *state, const void *quantized_activation,
+    const void *gate_weights, const void *up_weights, float *output,
+    int64_t q8_dim0, int64_t q8_dim1, int64_t q8_dim2,
+    int64_t gate_weight_bytes, int64_t up_weight_bytes, int64_t output_dim0,
+    int64_t output_dim1, int64_t output_dim2, int64_t K, int64_t N,
+    int64_t gate_format_id, int64_t up_format_id, int64_t activation,
+    void *quantized_output, int64_t output_activation, int64_t quantized_rows);
+
+// Each product below with a non-null quantized_output also writes its output
+// there in Q8_1, as hip.quantize_q8_1 of it with input_activation
+// output_activation (hipdnn_ep::kquant's quantize activation id) would.
 
 // A mixture of experts' products. Packed weights are [expert_count, N, K];
 // expert_ids [T, S] i32 choose an expert per route; route s of token t reads
 // Q8_1 activation row (t, s % R) of [T, R, K]. bias (nullable) holds an f32
 // row [expert_count, N] per expert added to its products.
-int wrap_kquant_mul_mat_id_q8_1(RuntimeState *state,
-                                const void *quantized_activations,
-                                const void *packed_weights,
-                                const int32_t *expert_ids, float *output,
-                                int64_t token_count, int64_t activation_routes,
-                                int64_t selected_experts, int64_t expert_count,
-                                int64_t N, int64_t K, int64_t format_id,
-                                const void *bias);
+int wrap_kquant_mul_mat_id_q8_1(
+    RuntimeState *state, const void *quantized_activations,
+    const void *packed_weights, const int32_t *expert_ids, float *output,
+    int64_t token_count, int64_t activation_routes, int64_t selected_experts,
+    int64_t expert_count, int64_t N, int64_t K, int64_t format_id,
+    const void *bias, void *quantized_output, int64_t output_activation,
+    int64_t quantized_rows);
 
 // The GLU of each route's gate and up projections, [T, S, N], each with its
-// expert's bias row when not null: SiLU(gate) * up at alpha 1, beta 0 and
-// limit 0, otherwise hip.swiglu's clamped form (limit 0: no clamp).
+// expert's bias row when not null: SiLU(gate) * up, or with a positive limit
+// hip.swiglu's clamped form (alpha, beta, limit), or with `gelu` GEGLU; with
+// expert_rows the weights are one fused gate-up weight (hip_custom_kernels.h,
+// hip_kquant_mul_mat_id_glu_q8_1).
 int wrap_kquant_mul_mat_id_swiglu_q8_1(
     RuntimeState *state, const void *quantized_activations,
     const void *gate_weights, const void *up_weights, const int32_t *expert_ids,
     float *output, int64_t token_count, int64_t activation_routes,
     int64_t selected_experts, int64_t expert_count, int64_t N, int64_t K,
     int64_t gate_format_id, int64_t up_format_id, const void *gate_bias,
-    const void *up_bias, float alpha, float beta, float limit);
+    const void *up_bias, float alpha, float beta, float limit,
+    void *quantized_output, int64_t output_activation, int64_t quantized_rows,
+    int64_t gelu, int64_t expert_rows, int64_t gate_row_offset,
+    int64_t up_row_offset);
 
 // Activations [T, S, K] by their routes' experts, plus the expert's bias row
-// when not null, times route_weights [T, S], added in route order: [T, N].
+// when not null, times route_weights [T, S], added in route order: [T, N];
+// plus addend [T, N] when not null - or, with shared_activation, the shared
+// expert's down projection: Q8_1 shared_activation [T, shared_K] by
+// shared_weights [N, shared_K] in shared_format_id - times
+// sigmoid(addend_gate [T]) when that is not null; each route weight times its
+// expert's expert_scale [E] when that is not null.
 int wrap_kquant_mul_mat_id_weighted_sum_q8_1(
     RuntimeState *state, const void *quantized_activations,
     const void *packed_weights, const int32_t *expert_ids,
     const float *route_weights, float *output, int64_t token_count,
     int64_t selected_experts, int64_t expert_count, int64_t N, int64_t K,
-    int64_t format_id, const void *bias);
+    int64_t format_id, const void *bias, const float *addend,
+    const float *addend_gate, const void *shared_activation,
+    const void *shared_weights, int64_t shared_K, int64_t shared_format_id,
+    const float *expert_scale);
 
+// GGML's gated delta rule (hip_custom_kernels.h, hip_gated_delta_net_ggml):
+// query and key [B, T, Hk, D], value [B, T, Hv, D], gate and beta
+// [B, T, Hv], initial_state [B, Hv, D, D]; output the attention [B, T, Hv, D]
+// and then `snapshots` states.
 // GGML's GET_ROWS of a packed table (hip_custom_kernels.h,
 // hip_kquant_get_rows): index_count rows of `width` values decoded into
 // `output`.
@@ -2541,10 +2599,6 @@ int wrap_kquant_get_rows(RuntimeState *state, const void *table,
                          int64_t index_count, int64_t row_count, int64_t width,
                          int64_t format_id);
 
-// GGML's gated delta rule (hip_custom_kernels.h, hip_gated_delta_net_ggml):
-// query and key [B, T, Hk, D], value [B, T, Hv, D], gate and beta
-// [B, T, Hv], initial_state [B, Hv, D, D]; output the attention [B, T, Hv, D]
-// and then `snapshots` states.
 int wrap_gated_delta_net_ggml(RuntimeState *state, const float *query,
                               const float *key, const float *value,
                               const float *gate, const float *beta,
@@ -2572,16 +2626,44 @@ int wrap_strided_gather(RuntimeState *state, const void *source, void *output,
                         int64_t element_bytes, int64_t n0, int64_t n1,
                         int64_t n2, int64_t n3, int64_t offset, int64_t s0,
                         int64_t s1, int64_t s2, int64_t s3);
+// A mixture of experts' routing (hip/Kernels/include/hip_custom_kernels.h,
+// hip_moe_route): logits [rows, expert_count] into weights and expert_ids
+// [rows, selected_count]. `bias` [expert_count] is the sigmoid gate's
+// selection bias, null for the other gates.
+int wrap_moe_route(RuntimeState *state, const float *logits, float *weights,
+                   int32_t *expert_ids, int64_t row_count, int64_t expert_count,
+                   int64_t selected_count, int64_t gate,
+                   float denominator_floor, int64_t delayed_softmax,
+                   float scale, int64_t additive_floor, const float *bias);
 
-// query and output [B, S, H, D] f32; caches [B, C, G, D] f16; mask
-// [1|B, 1, S, C] f16. written_rows (nullable) holds written_row_count i64
-// cache rows; sinks (nullable) one f32 logit per query head.
+// GGML's selective state-space scan (hip_custom_kernels.h,
+// hip_ssm_scan_strided_f32): output [B, T, H, D] of outputs and then the final
+// states [B, H, D, S] (in final_states when it is not null); x, b and c at
+// their sequence and token strides (elements); skip[h] * x added when skip is
+// not null, dt_bias[h] to dt when dt_bias is not null.
+int wrap_ssm_scan(RuntimeState *state, const float *states, const float *dt,
+                  const float *a, const int32_t *ids, float *output,
+                  int64_t state_rows, int64_t sequence_count,
+                  int64_t token_count, int64_t head_count, int64_t head_width,
+                  int64_t group_count, int64_t state_width, const float *x,
+                  int64_t x_sequence_stride, int64_t x_token_stride,
+                  const float *b, int64_t b_sequence_stride,
+                  int64_t b_token_stride, const float *c,
+                  int64_t c_sequence_stride, int64_t c_token_stride,
+                  const float *skip, const float *dt_bias, float *final_states);
+
+// query [B, S, H, D] and output [B, S, H, Dv] f32; key cache [B, C, G, D]
+// and value cache [B, C, G, value_width] f16, the values its first Dv
+// (value_dimension) columns; mask [1|B, 1, S, C] f16. written_rows (nullable)
+// holds written_row_count i64 cache rows; sinks (nullable) one f32 logit per
+// query head.
 int wrap_token_major_gqa(RuntimeState *state, const float *query,
                          const void *key_cache, const void *value_cache,
                          const void *mask, float *output, int64_t batch_count,
                          int64_t query_tokens, int64_t query_heads,
                          int64_t kv_heads, int64_t cache_capacity,
-                         int64_t head_dimension, int64_t mask_batch_count,
+                         int64_t head_dimension, int64_t value_dimension,
+                         int64_t value_width, int64_t mask_batch_count,
                          int64_t mask_query_tokens, int64_t output_query_tokens,
                          float scale, const void *written_rows,
                          int64_t written_row_count, const void *sinks);

@@ -60,6 +60,7 @@
 #include "gqa_fused.h"
 #include "hip_arch_compat.h"
 #include "hip_custom_kernels.h"
+#include "kv_mirror.h"
 #include "runtime_types.h"
 
 #include <hip/hip_runtime.h>
@@ -172,30 +173,8 @@ static int32_t read_seqlens_k_for_dispatch(hipStream_t stream,
     state->seqlens_k_cached_val = seqlens_k_val;
     state->seqlens_k_cached_ptr = seqlens_k_ptr;
     state->seqlens_k_cached_valid = true;
-    state->seqlens_k_hint = seqlens_k_val;
-    state->seqlens_k_hint_valid = true;
-    state->seqlens_k_hint_advanced = true;
   }
   return seqlens_k_val;
-}
-
-// seqlens_k for a B == 1 decode whose only host consumer is the tuned-config
-// lookup: the kernels read the device value, so an estimate is safe and
-// avoids draining the stream every token. Falls back to the exact read until
-// one has seeded the estimate.
-static int32_t seqlens_k_decode_hint(hipStream_t stream,
-                                     const void *seqlens_k_ptr, int64_t B,
-                                     RuntimeState *state,
-                                     std::optional<int32_t> host_length) {
-  if (host_length || B != 1 || !seqlens_k_ptr || !state ||
-      !gqa_cache_seqlens_enabled() || !state->seqlens_k_hint_valid)
-    return read_seqlens_k_for_dispatch(stream, seqlens_k_ptr, B, state,
-                                       host_length);
-  if (!state->seqlens_k_hint_advanced) {
-    ++state->seqlens_k_hint;
-    state->seqlens_k_hint_advanced = true;
-  }
-  return state->seqlens_k_hint;
 }
 
 // FA-2 split-K decode workspace capacity, in splits (matches gqa_kernel.hip).
@@ -543,15 +522,9 @@ static int gqa_forward_fused(
   const bool need_rope = do_rotary && cos_cache && sin_cache;
   const bool packed_qkv = (!key && !value) && !reuse_past_kv;
 
-  // B==1 pre-read (cached per Compute) feeds host past_len where needed. An
-  // in-place decode needs it only for the config lookup.
-  const bool decode_in_place =
-      sq == 1 && !(seqlens_k_ptr && past_key && past_key != present_key);
+  // B==1 pre-read (cached per Compute) feeds host past_len where needed.
   const int32_t seqlens_k_pre =
-      decode_in_place
-          ? seqlens_k_decode_hint(stream, seqlens_k_ptr, B, state, host_length)
-          : read_seqlens_k_for_dispatch(stream, seqlens_k_ptr, B, state,
-                                        host_length);
+      read_seqlens_k_for_dispatch(stream, seqlens_k_ptr, B, state, host_length);
 
   const size_t Q_full_bytes = static_cast<size_t>(B) * sq * H * d * elem_sz;
   const size_t K_full_bytes = static_cast<size_t>(B) * sq * G * d * elem_sz;
@@ -3403,7 +3376,8 @@ int wrap_group_query_attention_host_length(
               "wrap_group_query_attention: fp32 adapter / gqa_forward_fused "
               "failed (rc=%d)\n",
               arc);
-    return arc;
+    return hipdnn_ep_kv_mirror_after_layer(state, arc, present_key,
+                                           present_value);
   }
 
   if (!fused_supported) {
@@ -3444,7 +3418,8 @@ int wrap_group_query_attention_host_length(
               "wrap_group_query_attention: legacy decomposed pipeline failed "
               "(rc=%d)\n",
               lrc);
-    return lrc;
+    return hipdnn_ep_kv_mirror_after_layer(state, lrc, present_key,
+                                           present_value);
   }
 
   RUNTIME_DEBUG_LOG(
@@ -3467,7 +3442,7 @@ int wrap_group_query_attention_host_length(
             "wrap_group_query_attention: gqa_forward_fused failed "
             "(rc=%d)\n",
             rc);
-  return rc;
+  return hipdnn_ep_kv_mirror_after_layer(state, rc, present_key, present_value);
 }
 
 GqaGemmCache *gqa_gemm_cache_create() { return new GqaGemmCache(); }
@@ -3750,8 +3725,10 @@ int wrap_group_query_attention_ring_f16(
                                 past_value, seqlens_k, output, present_key,
                                 present_value, seq_len_q, seq_len_kv,
                                 past_buf_seq, host_length);
+      // The fallback below runs the ordinary GQA mirror hook.
       if (rc != 1)
-        return rc;
+        return hipdnn_ep_kv_mirror_after_layer(state, rc, present_key,
+                                               present_value);
     }
   }
 #endif

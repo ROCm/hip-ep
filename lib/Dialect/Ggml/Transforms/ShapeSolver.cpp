@@ -41,10 +41,10 @@ ShapeSolver::Expr ShapeSolver::declare(StringRef name, int64_t value,
 }
 
 void ShapeSolver::declareProduct(StringRef product, StringRef a, StringRef b) {
-  products.push_back({saver.save(product), saver.save(a), saver.save(b)});
+  StringRef name = saver.save(product), x = saver.save(a), y = saver.save(b);
+  products.try_emplace(name, x, y);
   for (shape_expr::Arithmetic *into : {&arithmetic, &resolving, &multiplying})
-    into->declareProduct(products.back()[0], products.back()[1],
-                         products.back()[2]);
+    into->declareProduct(name, x, y);
 }
 
 std::optional<int64_t> ShapeSolver::valueOf(StringRef name) const {
@@ -85,15 +85,13 @@ ShapeSolver::Expr ShapeSolver::resolve(const Expr &expression) const {
       value = found->second;
     } else if (isProductName(name)) {
       // A declared product of factors since solved is what they make.
-      for (const auto &[product, a, b] : products) {
-        if (product != name || (!solved.count(a) && !solved.count(b)))
-          continue;
+      const auto &[a, b] = products.find(name)->second;
+      if (solved.count(a) || solved.count(b)) {
         shape_expr::Arithmetic multiply = arithmetic;
         multiply.clearFailure();
         Expr made = multiply.multiply(resolve(symbol(a)), resolve(symbol(b)));
         if (!multiply.hasFailure())
           value = made;
-        break;
       }
     }
     for (auto [term, factor] : value.terms) {
@@ -111,8 +109,7 @@ ShapeSolver::Expr ShapeSolver::resolve(const Expr &expression) const {
 }
 
 bool ShapeSolver::isProductName(StringRef name) const {
-  return llvm::any_of(products,
-                      [&](const auto &entry) { return entry[0] == name; });
+  return products.count(name) != 0;
 }
 
 std::optional<ShapeSolver::Expr>
@@ -128,6 +125,68 @@ ShapeSolver::linearize(ArrayRef<Product> sum) const {
   if (multiplying.hasFailure())
     return std::nullopt;
   return total;
+}
+
+/// `lhs` and `rhs` without the products both have, factor for factor in the
+/// unknowns still free (a reshape that keeps two varying extents as they
+/// were): true at any sizes, those say nothing.
+static std::pair<SmallVector<ShapeSolver::Product, 2>,
+                 SmallVector<ShapeSolver::Product, 2>>
+withoutCommonProducts(
+    ArrayRef<ShapeSolver::Product> lhs, ArrayRef<ShapeSolver::Product> rhs,
+    llvm::function_ref<ShapeSolver::Expr(const ShapeSolver::Expr &)> resolve) {
+  using Expr = ShapeSolver::Expr;
+  struct NormalizedProduct {
+    int64_t constantFactor = 1;
+    SmallVector<Expr, 2> dynamicFactors;
+  };
+  const auto factors = [&](const ShapeSolver::Product &product) {
+    NormalizedProduct made;
+    for (const Expr &factor : product) {
+      Expr resolved = resolve(factor);
+      if (resolved.isConstant()) {
+        int64_t combined = 0;
+        if (!llvm::MulOverflow(made.constantFactor, resolved.offset,
+                               combined)) {
+          made.constantFactor = combined;
+          continue;
+        }
+      }
+      made.dynamicFactors.push_back(std::move(resolved));
+    }
+    return made;
+  };
+  const auto same = [&](const NormalizedProduct &a,
+                        const NormalizedProduct &b) {
+    if (a.constantFactor != b.constantFactor ||
+        a.dynamicFactors.size() != b.dynamicFactors.size())
+      return false;
+    SmallVector<bool, 2> used(b.dynamicFactors.size(), false);
+    for (const Expr &x : a.dynamicFactors) {
+      bool found = false;
+      for (size_t i = 0; i < b.dynamicFactors.size() && !found; ++i)
+        if (!used[i] && x.hasSameTerms(b.dynamicFactors[i]) &&
+            x.offset == b.dynamicFactors[i].offset)
+          used[i] = found = true;
+      if (!found)
+        return false;
+    }
+    return true;
+  };
+  SmallVector<ShapeSolver::Product, 2> left(lhs.begin(), lhs.end());
+  SmallVector<ShapeSolver::Product, 2> right(rhs.begin(), rhs.end());
+  for (size_t i = 0; i < left.size();) {
+    auto match = llvm::find_if(right, [&](const ShapeSolver::Product &other) {
+      return same(factors(left[i]), factors(other));
+    });
+    if (match == right.end()) {
+      ++i;
+      continue;
+    }
+    right.erase(match);
+    left.erase(left.begin() + i);
+  }
+  return {std::move(left), std::move(right)};
 }
 
 LogicalResult ShapeSolver::equate(const Expr &lhs, const Expr &rhs,
@@ -168,6 +227,10 @@ LogicalResult ShapeSolver::equate(ArrayRef<Product> lhs, ArrayRef<Product> rhs,
                    SmallVector<Product, 2>(rhs.begin(), rhs.end())};
   std::optional<Expr> l = linearize(lhs), r = linearize(rhs);
   if (!l || !r) {
+    auto [left, right] = withoutCommonProducts(
+        lhs, rhs, [&](const Expr &factor) { return resolve(factor); });
+    if (left.empty() && right.empty())
+      return success();
     pending.push_back(std::move(equation));
     return success();
   }
@@ -255,17 +318,24 @@ void ShapeSolver::substitute(StringRef name, const Expr &value) {
   }
   solved[name] = value;
   changed = true;
+  ++substitutions;
 }
 
 void ShapeSolver::retryPending() {
+  if (retriedAt == substitutions)
+    return;
   bool progress = true;
   while (progress) {
     progress = false;
-    for (size_t i : llvm::seq<size_t>(pending.size())) {
+    // One pass over them all, again while one became linear (what it
+    // solved may make an earlier one linear too).
+    for (size_t i = 0; i < pending.size();) {
       std::optional<Expr> l = linearize(pending[i].lhs),
                           r = linearize(pending[i].rhs);
-      if (!l || !r)
+      if (!l || !r) {
+        ++i;
         continue;
+      }
       pending.erase(pending.begin() + i);
       shape_expr::Arithmetic local = arithmetic;
       local.clearFailure();
@@ -273,9 +343,9 @@ void ShapeSolver::retryPending() {
       if (!local.hasFailure())
         (void)eliminate(difference);
       progress = true;
-      break;
     }
   }
+  retriedAt = substitutions;
 }
 
 bool ShapeSolver::fix(StringRef name) {
@@ -314,7 +384,13 @@ bool ShapeSolver::pin(Origin origin, bool zeroOnly, bool undecidedOnly) {
 
 bool ShapeSolver::fixInputProducts() {
   SmallVector<StringRef> inputs;
-  for (const Pending &equation : pending) {
+  for (const Pending &pendingEquation : pending) {
+    // Products both sides have (the same varying extents, kept) say nothing
+    // of the others.
+    auto [left, right] = withoutCommonProducts(
+        pendingEquation.lhs, pendingEquation.rhs,
+        [&](const Expr &factor) { return resolve(factor); });
+    const Pending equation{std::move(left), std::move(right)};
     // The equation's linear part, which must be a number, and the free
     // inputs its other products multiply.
     shape_expr::Arithmetic local = arithmetic;

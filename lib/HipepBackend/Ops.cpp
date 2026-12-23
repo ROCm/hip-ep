@@ -8,8 +8,8 @@
 #include "Graph.h"
 
 #include "hip/Conversion/GgmlToHip/PackedMatmulAdmission.h"
+#include "hip/Dialect/Hip/IR/HipKQuant.h"
 #include "hip/Dialect/Hip/Transforms/Pipelines.h"
-#include "hip/Dialect/IR/HipKQuant.h"
 #include "hip/Frontend/Ggml/GgmlTensor.h"
 
 #include "llvm/ADT/STLExtras.h"
@@ -25,6 +25,10 @@
 
 namespace hipep_backend {
 namespace {
+
+bool isBF16Type(int32_t type) {
+  return hip::ggml::typeName(type).value_or("") == "bf16";
+}
 
 bool isDenseType(int32_t type) {
   const std::string name = hip::ggml::typeName(type).value_or("");
@@ -153,6 +157,15 @@ const std::set<std::string> &supportedOps() {
         "GATED_DELTA_NET",
         // A recurrent state's snapshot slots, in order (speculative decoding).
         "ARANGE",
+        // Elementwise functions GGML spells as operations of their own, and
+        // the pooling of whole rows (attention temperature tuning, a Mamba
+        // block's squared ReLU).
+        "SQR",
+        "SQRT",
+        "LOG",
+        "POOL_1D",
+        // A Mamba-2 layer's scan.
+        "SSM_SCAN",
     };
     const char *filter = std::getenv("HIPEP_BACKEND_OPS");
     if (filter == nullptr || *filter == 0)
@@ -234,7 +247,7 @@ bool supports(const hipep_backend_split_desc &desc,
   if (op == "MUL_MAT" && node.src[0] >= 0 &&
       static_cast<size_t>(node.src[0]) < desc.n_tensors) {
     const int32_t type = tensorAt(desc, static_cast<size_t>(node.src[0])).type;
-    if (!isDenseType(type) && !isKQuantType(type)) {
+    if (!isDenseType(type) && !isKQuantType(type) && !isBF16Type(type)) {
       if (std::optional<llvm::StringRef> reason =
               packedMatmulRefusal(desc, node, packedEncodings)) {
         logRefusal(node, *reason);
@@ -260,18 +273,28 @@ bool supports(const hipep_backend_split_desc &desc,
       }
     }
   }
-  // The functions hip-ep has: GGML_UNARY_OP_NEG, TANH, SIGMOID, SILU, EXP,
-  // SOFTPLUS and ABS.
   // F32 only, as the lowerings take them (FILL F16 too: an attention mask).
   const std::string nodeType = hip::ggml::typeName(node.type).value_or("");
-  if (op == "UNARY" && nodeType != "f32")
+  if ((op == "UNARY" || op == "SQR" || op == "SQRT" || op == "LOG" ||
+       op == "POOL_1D") &&
+      nodeType != "f32")
     return false;
   if (op == "FILL" && nodeType != "f32" && nodeType != "f16")
     return false;
+  // The functions hip-ep has: GGML_UNARY_OP_ABS, SGN, NEG, TANH, RELU,
+  // SIGMOID, GELU, SILU, EXP, SOFTPLUS, GELU_ERF, FLOOR and CEIL.
   if (op == "UNARY") {
-    const int32_t kind = node.op_params[0];
-    if (kind != 0 && kind != 2 && kind != 4 && kind != 7 && kind != 10 &&
-        kind != 13 && kind != 15)
+    static const std::set<int32_t> kinds = {0,  1,  2,  4,  6,  7, 8,
+                                            10, 13, 15, 16, 18, 19};
+    if (kinds.count(node.op_params[0]) == 0)
+      return false;
+  }
+  // Unpadded windows that tile dimension zero (GGML_OP_POOL_MAX or _AVG,
+  // kernel, stride, padding).
+  if (op == "POOL_1D" && node.src[0] >= 0) {
+    const int32_t kernel = node.op_params[1];
+    if (kernel <= 0 || node.op_params[2] != kernel || node.op_params[3] != 0 ||
+        tensorAt(desc, static_cast<size_t>(node.src[0])).ne[0] % kernel != 0)
       return false;
   }
   // F32 and F16 copies between them, and F32 to I32 and back (ggml_cast).
@@ -296,6 +319,14 @@ bool supports(const hipep_backend_split_desc &desc,
         (std::string(table.op ? table.op : "") != "NONE" ||
          table.view_src >= 0 || table.ne[2] != 1 || table.ne[3] != 1 ||
          indices.ne[1] != 1 || indices.ne[2] != 1 || indices.ne[3] != 1))
+      return false;
+  }
+  // One decay a head (Mamba-2), one state snapshot, and a state row the
+  // kernel's wave carries (at most 8 floats a lane).
+  if (op == "SSM_SCAN" && node.src[0] >= 0 && node.src[3] >= 0) {
+    if (tensorAt(desc, static_cast<size_t>(node.src[3])).ne[0] != 1 ||
+        node.op_params[0] != 1 ||
+        tensorAt(desc, static_cast<size_t>(node.src[0])).ne[0] > 256)
       return false;
   }
   // A gate per value head, not per channel (KDA), and the kernel's widths.
@@ -324,8 +355,7 @@ bool supports(const hipep_backend_split_desc &desc,
       continue;
     }
     // A bf16 weight (a multi-token prediction layer's gates) is widened.
-    const bool bf16Weight = i == 0 && op == "MUL_MAT" &&
-                            hip::ggml::typeName(type).value_or("") == "bf16";
+    const bool bf16Weight = i == 0 && op == "MUL_MAT" && isBF16Type(type);
     // A packed weight MUL_MAT multiplies by, and a packed table's rows
     // (GET_ROWS) are decoded from: the kernels read its blocks where
     // llama.cpp loaded them.

@@ -21,9 +21,11 @@ add_library(GgmlDialectIR STATIC
   ops/Glu.cpp
   ops/HyperConnection.cpp
   ops/MulMat.cpp
+  ops/Math.cpp
   ops/MulMatId.cpp
   ops/Pad.cpp
   ops/Permute.cpp
+  ops/Pool1d.cpp
   ops/Repeat.cpp
   ops/Reshape.cpp
   ops/Rope.cpp
@@ -31,6 +33,7 @@ add_library(GgmlDialectIR STATIC
   ops/SoftMax.cpp
   ops/SparseAttention.cpp
   ops/SsmConv.cpp
+  ops/SsmScan.cpp
   ops/Store.cpp
   ops/SumRows.cpp
   ops/TopK.cpp

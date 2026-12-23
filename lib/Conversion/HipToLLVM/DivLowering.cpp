@@ -46,11 +46,10 @@ struct DivOpLowering : public ConvertOpToLLVMPattern<DivOp> {
     const bool hasBroadcast = !sameStaticShape(lhsType, outputType) ||
                               !sameStaticShape(rhsType, outputType);
 
-    // Keep broadcast operands intact for the stride-aware kernel, which
-    // divides in fp32 before rounding. Same-shape static Divs retain the
-    // legacy ABI.
-    if (outputType.getRank() > 4 || hasBroadcast) {
-      Type elemType = outputType.getElementType();
+    // Keep supported broadcast operands intact for the stride-aware kernel.
+    // f64 remains on the legacy ABI, whose broadcast kernel supports it.
+    Type elemType = outputType.getElementType();
+    if (outputType.getRank() > 4 || (hasBroadcast && !elemType.isF64())) {
       if (!elemType.isF16() && !elemType.isBF16() && !elemType.isF32() &&
           !elemType.isInteger(32) && !elemType.isInteger(64))
         return rewriter.notifyMatchFailure(

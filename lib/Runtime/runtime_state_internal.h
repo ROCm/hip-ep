@@ -165,6 +165,13 @@ struct RuntimeState {
   void *qsigmoid_scratch;
   size_t qsigmoid_scratch_size;
 
+  // Per-session counters the K-quant decode products quantizing their own
+  // outputs keep, one a Q8_1 block (hipdnn_ep_state_get_q8_block_counters):
+  // zeroed when allocated, left zero by every kernel that uses them. Grows,
+  // never shrinks; freed in hipdnn_ep_state_cleanup.
+  void *q8_block_counters;
+  size_t q8_block_counters_size;
+
   // Per-session scratch for the W4A8 dp4a matmul_nbits decode path
   // (hip_matmul_nbits_dp4a). One contiguous device buffer holding the
   // per-token quantized activation (int8, K bytes, nibble-deinterleaved) plus
@@ -305,15 +312,6 @@ struct RuntimeState {
   int32_t seqlens_k_cached_val;
   const void *seqlens_k_cached_ptr;
 
-  // Host estimate of seqlens_k for B == 1 in-place decode, where the value
-  // only selects a tuned kernel config (kernels read the device value). Set
-  // by every exact read and advanced once per Compute() otherwise, so steady
-  // decode never drains the stream for it. Drift (e.g. a rewind) affects
-  // config choice only.
-  bool seqlens_k_hint_valid;
-  bool seqlens_k_hint_advanced;
-  int32_t seqlens_k_hint;
-
   // SparseAttentionIndexer past_sequence_length, same lifetime as above.
   bool sai_past_len_cached_valid;
   int32_t sai_past_len_cached_val;
@@ -418,19 +416,19 @@ struct RuntimeState {
   void (*qmoe_expert_cache_destroy)(RuntimeState *state);
   bool qmoe_expert_cache_failed;
 
-  // Per-session scratch for wrap_linear_attention mixed-type paths that widen
-  // the per-token tensors to the state type (prefill). The widened copies cover
-  // one block of tokens at a time, so the size is bounded whatever the prompt
-  // length. Grow-on-demand, never shrinks, freed in cleanup; one stream
-  // serialises every user.
-  void *la_mixed_scratch;
-  size_t la_mixed_scratch_size;
-
-  // Per-session scratch holding the materialized gate prologue (decay, beta)
-  // for wrap_linear_attention gate-prologue paths that cannot apply it on the
-  // fly. Same growth and lifetime policy as la_mixed_scratch.
-  void *la_gate_scratch;
-  size_t la_gate_scratch_size;
+  // KV mirror (real/kv_mirror.cpp). The table is borrowed from the caller and
+  // set only for the duration of one inference_compute; the events and the
+  // copy worker thread are created on first use and freed by the destroy hook.
+  const void *kv_mirror_table;
+  void *kv_mirror;
+  void (*kv_mirror_destroy)(RuntimeState *state);
+  // The mirror's copy stream, created right after `stream` when the session
+  // has the provider option kv_mirror=1, so that HIP's round-robin assignment
+  // puts it on a different hardware queue (a copy stream created later can
+  // share the compute stream's queue, and then its event-wait barriers delay
+  // kernel dispatch). Null otherwise, and the mirror stays off. Destroyed with
+  // the state, after the mirror.
+  hipStream_t kv_mirror_stream;
 };
 
 // Every session-owned device transient (pools, workspace, op scratch) must be

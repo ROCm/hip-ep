@@ -1651,6 +1651,8 @@ extern "C" int hip_elementwise_div(void *stream, const void *lhs,
   int grid_size =
       static_cast<int>((num_elements + kBlockSize - 1) / kBlockSize);
 
+  (void)hipGetLastError();
+
   switch (hip_dtype) {
   case HIP_DTYPE_FLOAT16:
     CUSTOM_KERNELS_DEBUG_LOG(
@@ -1681,6 +1683,16 @@ extern "C" int hip_elementwise_div(void *stream, const void *lhs,
                        static_cast<const __hip_bfloat16 *>(lhs),
                        static_cast<const __hip_bfloat16 *>(rhs),
                        static_cast<__hip_bfloat16 *>(output), num_elements);
+    break;
+  case HIP_DTYPE_FLOAT64:
+    CUSTOM_KERNELS_DEBUG_LOG(
+        "[custom_kernels] hip_elementwise_div: f64, num=%lld\n",
+        (long long)num_elements);
+    hipLaunchKernelGGL(elementwise_div_kernel<double>, dim3(grid_size),
+                       dim3(kBlockSize), 0, hip_stream,
+                       static_cast<const double *>(lhs),
+                       static_cast<const double *>(rhs),
+                       static_cast<double *>(output), num_elements);
     break;
   case HIP_DTYPE_INT32:
     CUSTOM_KERNELS_DEBUG_LOG(
