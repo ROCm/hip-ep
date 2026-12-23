@@ -28,18 +28,17 @@ permissions:
 # their after-failure steps with !cancelled() rather than always() so that a
 # cancelled run stops instead of going on to the next GPU suite.
 #
-# A pull request labelled ci-priority runs its StrixHalo GPU jobs on the
-# StrixHalo-PQ runner; see windows-gpu-test.yml. Adding that label starts a new
-# run, which cancels the older one, so a pull request stuck in the StrixHalo
-# queue can jump to the reserved runner. Its real, mock and RMT builds also run
-# on the self-hosted Windows-Build runner rather than a hosted one, and the
-# real and RMT GPU test packages go to the GPU jobs as Artifactory URLs (see
-# .github/actions/publish-test-package). A pull request from a fork keeps the
-# hosted build runners even with the label: Windows-Build holds the Artifactory
-# upload credentials, which code from outside the repository must not reach.
-# Any other label also fires the
-# labeled event. Such a run gets a group of its own, so it cancels nothing, and
-# build_required below skips it, so it builds nothing.
+# A pull request labelled ci-priority runs its StrixHalo and Strix jobs on
+# StrixHalo-PQ and Strix-PQ, respectively. Adding that label starts a new run
+# and cancels the older one so a queued PR can use the reserved runners.
+# Its real, mock and RMT builds also run on the self-hosted Windows-Build
+# runner rather than a hosted one, and the real and RMT GPU test packages go
+# to the GPU jobs as Artifactory URLs (see .github/actions/publish-test-package).
+# A pull request from a fork keeps the hosted build runners even with the
+# label: Windows-Build holds the Artifactory upload credentials, which code
+# from outside the repository must not reach.
+# Other labels also fire the labeled event, but their runs get separate
+# groups and are skipped by build_required, so they cancel and build nothing.
 concurrency:
   group: >-
     ${{ github.event_name == 'merge_group'
@@ -124,8 +123,9 @@ jobs:
 
   # The required check is the inner name gpu_test / test, the aggregate of
   # the callee's GPU jobs. Skipping this caller leaves that name unreported.
-  # A documentation-only diff still runs the callee, which records success
-  # without the GPU suites.
+  # A diff that cannot change what the GPU suites run (documentation, or
+  # build-required.yml's gpu output is false) still runs the callee, which
+  # records success without them.
   gpu_test:
     needs: [build_required, build_real, queue_tested]
     if: >-
@@ -136,7 +136,7 @@ jobs:
         needs.build_required.outputs.run == 'false'))
     uses: ./.github/workflows/windows-gpu-test.yml
     with:
-      docs_only: ${{ needs.build_required.outputs.run == 'false' }}
+      docs_only: ${{ needs.build_required.outputs.run == 'false' || needs.build_required.outputs.gpu == 'false' }}
       priority: ${{ github.event_name == 'pull_request' && contains(github.event.pull_request.labels.*.name, 'ci-priority') }}
       package_url: ${{ needs.build_real.outputs.package_url }}
     # A callee's GITHUB_TOKEN is capped by the caller job, and the GPU job
@@ -186,6 +186,7 @@ jobs:
     with:
       docs_only: ${{ needs.build_required.outputs.run == 'false' }}
       rmt_changed: ${{ needs.build_required.outputs.rmt != 'false' }}
+      priority: ${{ github.event_name == 'pull_request' && contains(github.event.pull_request.labels.*.name, 'ci-priority') }}
       package_url: ${{ needs.build_rmt.outputs.package_url }}
     # The RMT perf job posts its results as a PR comment.
     permissions:

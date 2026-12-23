@@ -63,3 +63,27 @@ func.func @concat_planes(%lhs: tensor<1x1x2x2xf32, #plane>,
       -> tensor<2x1x2x2xf32, #planes>
   return %joined : tensor<2x1x2x2xf32, #planes>
 }
+
+// -----
+
+// A window's past rows and the step's new ones, both varying, joined: the
+// joined extent is the two counts' sum, an offset included.
+
+#past = #ggml.layout<ne = [4, 1*s0, 1, 1], nb = [4, 16, 16*s0, 16*s0], offset = 0>
+#new = #ggml.layout<ne = [4, 2*s1 + -1, 1, 1], nb = [4, 16, 32*s1 + -16, 32*s1 + -16], offset = 0>
+#window = #ggml.layout<ne = [4, 1*s0 + 2*s1 + -1, 1, 1], nb = [4, 16, 16*s0 + 32*s1 + -16, 16*s0 + 32*s1 + -16], offset = 0>
+
+module attributes {ggml.symbols = [{inputs = [{dimension = 1 : i64, input = "past", scale = 1 : i64}], maximum = 64 : i64, minimum = 1 : i64, name = "s0", type = "index"}, {maximum = 64 : i64, minimum = 1 : i64, name = "s1", type = "index"}]} {
+// CHECK-LABEL: func.func @concat_varying_rows(
+// CHECK: tensor.concat dim(2)
+// CHECK-SAME: (tensor<1x1x?x4xf32>, tensor<1x1x?x4xf32>) -> tensor<1x1x?x4xf32>
+// CHECK-NOT: ggml.
+func.func @concat_varying_rows(%past: tensor<1x1x?x4xf32, #past> {ggml.source_name = "past"},
+                               %new: tensor<1x1x?x4xf32, #new>)
+    -> tensor<1x1x?x4xf32, #window> {
+  %joined = ggml.concat %past, %new {dimension = 1 : i64}
+    : (tensor<1x1x?x4xf32, #past>, tensor<1x1x?x4xf32, #new>)
+      -> tensor<1x1x?x4xf32, #window>
+  return %joined : tensor<1x1x?x4xf32, #window>
+}
+}
