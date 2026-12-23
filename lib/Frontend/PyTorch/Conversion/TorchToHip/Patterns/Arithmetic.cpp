@@ -811,10 +811,12 @@ class ScalarBasePowLowering : public OpConversionPattern<TorchOp> {
     // exponent's range. For other bases the rounded product can push a finite
     // result past the FP32 exp overflow threshold (10 ** 38.53 becomes inf), so
     // they take b ** x == (exp(x * log(b) / 2)) ** 2 instead: the root is
-    // finite whenever the result is, and only the final product can overflow,
-    // as the result itself does. A base of one is folded to ones instead
-    // because pow(1, NaN) is 1 in PyTorch while exp(NaN * log(1)) is NaN; the
-    // fold is exact for every exponent.
+    // finite whenever the result is. The rounding of x * log(b) still carries
+    // into the square, so a result within about 1e-5 (relative) of the FP32
+    // maximum can still become inf (10 ** 38.531837 does). Exactness there
+    // needs a pow kernel with a tensor exponent. A base of one is folded to
+    // ones instead because pow(1, NaN) is 1 in PyTorch while
+    // exp(NaN * log(1)) is NaN; the fold is exact for every exponent.
     int baseExponent;
     const bool powerOfTwo = std::frexp(floatBase, &baseExponent) == 0.5f;
     if (floatBase == 1.0f) {
