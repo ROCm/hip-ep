@@ -1072,7 +1072,7 @@ std::shared_ptr<Compiled> Engine::build(const Job &job,
   bool ok = true;
   try {
     CurrentDevice current(device_);
-    capture::compileSplit(captured, work.string(), dumping());
+    capture::compileSplit(captured, work.string(), dumping(), cacheDir_);
   } catch (const hip::ggml::Error &e) {
     ok = false;
     refused = true;

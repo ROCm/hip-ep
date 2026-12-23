@@ -670,7 +670,8 @@ std::unique_ptr<SplitCapture> captureSplit(const SplitNodes &split,
 }
 
 void compileSplit(const SplitCapture &captured,
-                  const std::string &directoryName, bool dump) {
+                  const std::string &directoryName, bool dump,
+                  const std::string &boardCacheDirectory) {
   const fs::path directory(directoryName);
   fs::create_directories(directory);
 
@@ -717,7 +718,7 @@ void compileSplit(const SplitCapture &captured,
   driver.setFileSystem(&files);
   std::string compileError;
   if (!driver.compile(text, (directory / "model.bc").string(), options,
-                      compileError)) {
+                      compileError, boardCacheDirectory)) {
     // The compiler fails alike where it cannot write model.bc or
     // constants.bin: a disk that no longer takes the module again failed it.
     if (!writeText(source, text))

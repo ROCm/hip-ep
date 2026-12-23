@@ -123,16 +123,30 @@ public:
       auto invocation = makePackedInvocation(package, spec);
       if (!invocation)
         return invocation.takeError();
-      auto [work, firstInSession] = session.internRecipe(
-          package, HIP_LOOM_PACKAGE_ID, std::move(*invocation));
+      auto *work = session
+                       .internRecipe(package, HIP_LOOM_PACKAGE_ID,
+                                     std::move(*invocation))
+                       .first;
       auto [it, inserted] = indices.try_emplace(work, specs.size());
       if (inserted) {
         firstUse.push_back(op);
         specs.push_back(std::move(spec));
         workItems.push_back(work);
+        auto &image = cachedImages.emplace_back();
+        if (!session.lookup(work,
+                            [&](RecipeOutputs &&outputs) {
+                              auto assembled = assemblePackedProjection(
+                                  package, specs.back(), outputs);
+                              if (!assembled) {
+                                llvm::consumeError(assembled.takeError());
+                                return false;
+                              }
+                              image.emplace(std::move(*assembled));
+                              return true;
+                            }) &&
+            session.schedule(work))
+          planned.push_back({work, operation});
       }
-      if (firstInSession)
-        planned.push_back({work, operation});
       ops.push_back(operation);
       operationProducts.push_back(it->second);
     }
@@ -144,14 +158,29 @@ public:
   LogicalResult materialize(CompileSession &session) override {
     SmallVector<CompiledSymbols> products;
     for (auto [index, work] : llvm::enumerate(workItems)) {
-      auto outputs = work->collect();
-      if (!outputs)
-        return firstUse[index].emitOpError("Loom compilation failed: ")
-               << llvm::toString(outputs.takeError());
-      auto product = assemblePackedProjection(package, specs[index], *outputs);
-      if (!product)
-        return firstUse[index].emitOpError("Loom compilation failed: ")
-               << llvm::toString(product.takeError());
+      auto &product = cachedImages[index];
+      if (!product) {
+        auto outputs = work->collect();
+        if (!outputs)
+          return firstUse[index].emitOpError("Loom compilation failed: ")
+                 << llvm::toString(outputs.takeError());
+        auto assembled =
+            assemblePackedProjection(package, specs[index], *outputs);
+        if (!assembled)
+          return firstUse[index].emitOpError("Loom compilation failed: ")
+                 << llvm::toString(assembled.takeError());
+        product.emplace(std::move(*assembled));
+        session.stage(work, std::move(*outputs),
+                      [package = package,
+                       spec = specs[index]](const RecipeOutputs &existing) {
+                        auto image =
+                            assemblePackedProjection(package, spec, existing);
+                        if (image)
+                          return true;
+                        llvm::consumeError(image.takeError());
+                        return false;
+                      });
+      }
       auto symbols = addCompiledProjection(firstUse[index], session.getModule(),
                                            *product, index);
       if (failed(symbols))
@@ -176,6 +205,7 @@ private:
   SmallVector<ProjectionSpec> specs;
   SmallVector<size_t> operationProducts;
   SmallVector<RecipeCompiler *> workItems;
+  SmallVector<std::optional<CompiledProjection>> cachedImages;
   SmallVector<PlannedProduct> planned;
 };
 

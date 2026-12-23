@@ -61,8 +61,8 @@ SmallVector<mlir::hip::HipToLLVMPatternPopulator> loweringPatterns() {
 
 /// Compiles the operations Loom's operator providers own ahead of time,
 /// after bufferization and before op-state slots are assigned.
-void addCompilePasses(OpPassManager &pm) {
-  pm.addPass(loom::createCompilePass());
+void addCompilePasses(OpPassManager &pm, StringRef boardCacheDirectory) {
+  pm.addPass(loom::createCompilePass(boardCacheDirectory));
 }
 
 void registerPasses() {
@@ -80,7 +80,7 @@ std::string identity() { return {}; }
 SmallVector<mlir::hip::HipToLLVMPatternPopulator> loweringPatterns() {
   return {};
 }
-void addCompilePasses(OpPassManager &) {}
+void addCompilePasses(OpPassManager &, StringRef) {}
 void registerPasses() {}
 } // namespace
 } // namespace compiler_backends
@@ -661,7 +661,7 @@ void mlir::hip::buildHipToLLVMPipeline(
   // no-ops on modules with no stateful ops.
   // Compile backend operations (Loom: each hip.matmul_packed) ahead of time;
   // they then lower to runtime calls. Runs before op-state slots are assigned.
-  compiler_backends::addCompilePasses(pm);
+  compiler_backends::addCompilePasses(pm, options.loomCompileCache);
   pm.addPass(createAssignOpStateSlotsPass());
   pm.addPass(createGenerateOpStateInitPass());
 

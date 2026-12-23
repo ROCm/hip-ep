@@ -86,6 +86,8 @@ struct HipToLLVMPipelineOptions
       llvm::cl::desc(
           "Constants filename embedded in metadata (default: constants.bin)"),
       llvm::cl::init("constants.bin")};
+  // Only the frontend that resolved a compiled-model cache supplies this.
+  std::string loomCompileCache;
 };
 
 /// Build the common tail of the ONNX-to-HIP pipeline: everything after the
