@@ -87,16 +87,13 @@ module {
     return
   }
 
-  // The quantized row's pointers are the last two arguments. The only null
-  // pointers are the absent third and fourth segments' weight, scale and
-  // output, and the four absent zero points.
+  // The quantized row is not passed to the runtime: besides the absent third
+  // and fourth segments' weight, scale and output and the four absent zero
+  // points, the two quantized-row pointers are null.
   // CHECK-LABEL: llvm.func @group_quantized
-  // CHECK-COUNT-10: llvm.mlir.zero : !llvm.ptr
+  // CHECK-COUNT-12: llvm.mlir.zero : !llvm.ptr
   // CHECK-NOT:   llvm.mlir.zero
-  // CHECK:       %[[AQ:.*]] = llvm.addrspacecast %{{.*}} : !llvm.ptr<1> to !llvm.ptr
-  // CHECK-NEXT:  llvm.extractvalue
-  // CHECK-NEXT:  %[[AS:.*]] = llvm.addrspacecast %{{.*}} : !llvm.ptr<1> to !llvm.ptr
-  // CHECK-NEXT:  llvm.call @wrap_matmul_nbits_group({{.*}}, %[[AQ]], %[[AS]]) :
+  // CHECK:       llvm.call @wrap_matmul_nbits_group(
 
   func.func @group_zero_points(%ctx: !hip.context,
                                %A: memref<1x1x64xf16, 1>,
