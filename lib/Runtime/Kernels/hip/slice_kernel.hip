@@ -64,9 +64,9 @@ struct SliceParams {
 };
 
 template <typename T>
-__global__ void hip_slice_kernel(const T *__restrict__ input,
-                                 T *__restrict__ output, SliceParams p,
-                                 int64_t num_output_elements) {
+static __device__ __forceinline__ void hip_slice_device(
+    const T *__restrict__ input, T *__restrict__ output, const SliceParams &p,
+    int64_t num_output_elements) {
   int64_t out_idx =
       static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
   if (out_idx >= num_output_elements)
@@ -102,6 +102,72 @@ __global__ void hip_slice_kernel(const T *__restrict__ input,
 
   output[out_idx] = input[in_offset];
 }
+
+template <typename T>
+__global__ void hip_slice_kernel(const T *__restrict__ input,
+                                 T *__restrict__ output, SliceParams p,
+                                 int64_t num_output_elements) {
+  hip_slice_device<T>(input, output, p, num_output_elements);
+}
+
+#if defined(HIP_EP_DEVICE_ONLY)
+#define HIPEP_NATIVE_SLICE_ENTRY(suffix, UIntT)                                \
+  extern "C" __global__ __launch_bounds__(256) void                            \
+      hipep_native_slice_##suffix(                                             \
+          const UIntT *__restrict__ input, UIntT *__restrict__ output,         \
+          int64_t rank, int64_t is0, int64_t is1, int64_t is2, int64_t is3,    \
+          int64_t is4, int64_t is5, int64_t is6, int64_t is7, int64_t os0,     \
+          int64_t os1, int64_t os2, int64_t os3, int64_t os4, int64_t os5,     \
+          int64_t os6, int64_t os7, int64_t st0, int64_t st1, int64_t st2,     \
+          int64_t st3, int64_t st4, int64_t st5, int64_t st6, int64_t st7,     \
+          int64_t sp0, int64_t sp1, int64_t sp2, int64_t sp3, int64_t sp4,     \
+          int64_t sp5, int64_t sp6, int64_t sp7,                               \
+          int64_t num_output_elements) {                                       \
+    SliceParams p;                                                             \
+    p.rank              = static_cast<int>(rank);                              \
+    p.input_strides[0]  = is0;                                                 \
+    p.input_strides[1]  = is1;                                                 \
+    p.input_strides[2]  = is2;                                                 \
+    p.input_strides[3]  = is3;                                                 \
+    p.input_strides[4]  = is4;                                                 \
+    p.input_strides[5]  = is5;                                                 \
+    p.input_strides[6]  = is6;                                                 \
+    p.input_strides[7]  = is7;                                                 \
+    p.output_strides[0] = os0;                                                 \
+    p.output_strides[1] = os1;                                                 \
+    p.output_strides[2] = os2;                                                 \
+    p.output_strides[3] = os3;                                                 \
+    p.output_strides[4] = os4;                                                 \
+    p.output_strides[5] = os5;                                                 \
+    p.output_strides[6] = os6;                                                 \
+    p.output_strides[7] = os7;                                                 \
+    p.start_per_axis[0] = st0;                                                 \
+    p.start_per_axis[1] = st1;                                                 \
+    p.start_per_axis[2] = st2;                                                 \
+    p.start_per_axis[3] = st3;                                                 \
+    p.start_per_axis[4] = st4;                                                 \
+    p.start_per_axis[5] = st5;                                                 \
+    p.start_per_axis[6] = st6;                                                 \
+    p.start_per_axis[7] = st7;                                                 \
+    p.step_per_axis[0]  = sp0;                                                 \
+    p.step_per_axis[1]  = sp1;                                                 \
+    p.step_per_axis[2]  = sp2;                                                 \
+    p.step_per_axis[3]  = sp3;                                                 \
+    p.step_per_axis[4]  = sp4;                                                 \
+    p.step_per_axis[5]  = sp5;                                                 \
+    p.step_per_axis[6]  = sp6;                                                 \
+    p.step_per_axis[7]  = sp7;                                                 \
+    for (int d = 0; d < kSliceMaxRank; ++d)                                    \
+      p.logical_extent[d] = num_output_elements;                               \
+    hip_slice_device<UIntT>(input, output, p, num_output_elements);            \
+  }
+
+HIPEP_NATIVE_SLICE_ENTRY(b1, uint8_t)
+HIPEP_NATIVE_SLICE_ENTRY(b2, uint16_t)
+HIPEP_NATIVE_SLICE_ENTRY(b4, uint32_t)
+HIPEP_NATIVE_SLICE_ENTRY(b8, uint64_t)
+#undef HIPEP_NATIVE_SLICE_ENTRY
+#else // !defined(HIP_EP_DEVICE_ONLY)
 
 static void compute_row_major_strides(const int64_t *shape, int rank,
                                       int64_t *strides_out) {
@@ -460,3 +526,4 @@ extern "C" int hip_slice_dynamic_k1(
   }
   return 0;
 }
+#endif // !defined(HIP_EP_DEVICE_ONLY)
