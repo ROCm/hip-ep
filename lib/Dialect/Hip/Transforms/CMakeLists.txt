@@ -66,6 +66,7 @@ add_library(HipDialectTransforms STATIC
   RocMlirAttentionProfit.cpp
   FuseROCMlirReport.cpp
   FuseRocMlirElementwise.cpp
+  FusionAnchor.cpp
   GemmGemm.cpp
   GenerateInterface.cpp
   GenerateOpStateInit.cpp

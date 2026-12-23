@@ -170,7 +170,7 @@ LogicalResult AllocOutputOp::verify() {
 // rock.blockwise_load and rock.blockwise_store take integers of at most 32
 // bits, so a wider integer tensor cannot cross a kernel boundary, and of the
 // float types only f16, bf16 and f32 can. This is the rule of
-// isKernelIOType in lib/Dialect/Hip/Transforms/KernelOutline.cpp; keep the two
+// isKernelIOType in lib/Dialect/Hip/Transforms/FusionAnchor.cpp; keep the two
 // in step.
 static bool isRocMlirKernelIOType(RankedTensorType type) {
   if (!type.hasStaticShape())

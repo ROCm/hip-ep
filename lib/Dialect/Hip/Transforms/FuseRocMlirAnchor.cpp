@@ -3,7 +3,6 @@
  * Licensed under the MIT License.
  */
 
-#include "FunctionRoles.h"
 #include "GemmGemm.h"
 #include "KernelOutline.h"
 #include "QLinearPlan.h"
@@ -12,6 +11,7 @@
 #include "RocMlirFusionPredicates.h"
 
 #include "hip/Dialect/Hip/IR/HipDialect.h"
+#include "hip/Dialect/Hip/Transforms/FunctionRoles.h"
 #include "hip/Dialect/Hip/Transforms/Passes.h"
 #include "hip/Dialect/Hip/Transforms/RocMlirAttentionRegion.h"
 
