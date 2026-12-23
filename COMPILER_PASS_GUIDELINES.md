@@ -3,24 +3,28 @@ Copyright (C) 2026 Advanced Micro Devices, Inc. All rights reserved.
 Licensed under the MIT License.
 -->
 
-# Guidelines for generic compiler passes
+# Guidelines for generic compiler analyses and transformation passes
 
-Keep compiler passes generic wherever possible. Use explicit IR information
-and shared analyses. Keep frontend-specific assumptions and backend-specific
-policy out of generic pass logic.
+Generic compiler analyses and transformation passes are frontend- and
+backend-agnostic. They rely on IR semantics, explicit contracts, and shared
+analyses rather than assumptions about a particular frontend, backend, or
+hardware target. Analyses compute facts about the IR without changing it.
+Transformation passes use those facts to rewrite the IR.
 
-## Submitting a generic transform change
+## Submitting a generic compiler pass change
 
-The `generic-transform-review` check covers every file under
+The `generic-transform-review` check is path-based. It covers every file under
 `lib/Dialect/Hip/Transforms/` and `include/hip/Dialect/Hip/Transforms/`,
-including pipeline ordering, shared analyses, deletions and renames.
+including shared analyses, pipeline ordering, and backend-specific passes
+in those directories. Deletions and renames also count.
 
 1. **Describe the problem in a [GitHub issue](https://github.com/ROCm/hip-ep/issues)
    before opening the PR**, including a draft. Use an existing issue if it
-   already covers the problem; otherwise open one. Identify the affected pass,
-   explain the current and expected behavior, and give a small IR example or
-   reproduction where possible. Explain why the change belongs in a generic
-   pass rather than a frontend conversion.
+   already covers the problem; otherwise open one. Identify the affected
+   analysis or pass, explain the current and expected behavior, and give a
+   small IR example or reproduction where possible. For a generic compiler
+   pass change, explain why the fix belongs there rather than in a frontend
+   conversion or backend-specific pass.
 
    Opening an issue gives compiler maintainers early visibility into the
    problem and a chance to assess its broader impact.
@@ -37,27 +41,25 @@ including pipeline ordering, shared analyses, deletions and renames.
 3. **Obtain approvals from at least two distinct human reviewers** before
    entering the merge queue. Both need write access and must approve the
    current commit, so request review again after pushing changes. At least
-   one reviewer must be a compiler maintainer listed for the two generic
-   transform directories in [CODEOWNERS](.github/CODEOWNERS) on `main`.
+   one reviewer must be a compiler maintainer listed for both directories
+   in [CODEOWNERS](.github/CODEOWNERS) on `main`.
    If you are a maintainer, another maintainer must approve. GitHub applies
    any more specific file ownership rules separately.
 
 Frontend conversion alone (for example, `OnnxToHip` or `GgmlToHip`) follows
 the [standard review process](CONTRIBUTING.md#review-process). A PR that also
-changes a generic transform must meet all three requirements above.
+changes either directory must meet all three requirements above.
 
 **Example:** [Issue #2216](https://github.com/ROCm/hip-ep/issues/2216)
 uses a small IR example to show how an outlined branch can overwrite a
 buffer its caller still needs. [PR #2234](https://github.com/ROCm/hip-ep/pull/2234)
-links back to the issue and shows the IR before and after the transform:
+links back to the issue and shows the IR before and after the pass:
 assigning the branch a different pool ID preserves the caller's value.
 
 ## 1. Use IR semantics, not frontend or backend assumptions
 
-A generic pass bases its decisions on the semantics and analyses of the IR it
-operates on, not on frontend-specific assumptions or backend-specific policy.
-
-Use operation semantics, types, attributes, interfaces, and analysis results.
+Base decisions on operation semantics, types, attributes, interfaces, and
+analysis results.
 
 Do not assume that:
 
@@ -75,18 +77,19 @@ Check the required facts through an explicit contract or analysis.
 Keep each pass focused on one job. Reuse existing passes, analyses, and
 interfaces. Prefer standard MLIR support before adding project-specific logic.
 
-Generic passes should reason from IR semantics and contracts expressed through
-types, attributes, interfaces, and analyses. Do not introduce frontend- or
-backend-specific decisions into generic passes merely by putting them behind
-an interface.
+Generic compiler passes should reason from IR semantics and contracts
+expressed through types, attributes, interfaces, and analyses. Hiding a
+frontend- or backend-specific decision behind an interface does not make
+it generic.
 
 Frontend conversion must express the required source semantics in the IR.
-Generic passes should not need to know which framework or exporter produced it.
+Generic compiler passes should not need to know which framework or exporter
+produced it.
 
 A backend pass makes decisions about target execution, memory placement, or
 runtime behavior and may use backend contracts. Any constraints needed by
-later generic passes must be represented in the IR. A pass's name or source
-directory does not determine whether it is generic.
+later generic compiler passes must be represented in the IR. A pass's name
+or source directory does not determine whether it is generic.
 
 For example, a buffer-reuse pass should reason about aliasing, lifetimes, and
 execution dependencies represented in the IR. Backend passes must preserve
@@ -97,10 +100,11 @@ synchronization.
 
 - Keep shape rules in the operation's inference or reification implementation.
 - Describe aliasing and memory effects through interfaces.
-- Let generic passes query these interfaces instead of repeating operation rules.
+- Let generic compiler passes query these interfaces instead of repeating
+  operation rules.
 
 Operation-specific canonicalization and lowering patterns are valid. Their
-rules should not be copied into generic passes.
+rules should not be copied into generic compiler passes.
 
 ## 4. Fix the issue at the layer that owns it
 

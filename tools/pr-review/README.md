@@ -12,7 +12,7 @@ Tooling around the automated first-round pull request review. The rubric lives i
 | `preflight.py` | Computes the facts that have exact answers (behind-main count, merge simulation, layers touched, CI state) for the facts comment and for human reviewers. |
 | `collect_copilot.py` | Reads the Copilot reviewer's inline comments on PRs through `gh` (read-only) and writes them in the format `score.py` reads. Runs no model. |
 | `score.py` | Scores collected reviews against human labels in `calibration/labels/` (recall, precision). |
-| `transform-review.js` | Reports the `generic-transform-review` commit status for the [generic transform policy](../../COMPILER_PASS_GUIDELINES.md#submitting-a-generic-transform-change). |
+| `transform-review.js` | Reports the `generic-transform-review` commit status for the [generic compiler pass review policy](../../COMPILER_PASS_GUIDELINES.md#submitting-a-generic-compiler-pass-change). |
 | `tests/` | GPU-free, network-free pytest tests, including guardrails for the workflow's security properties and a check that the Copilot instructions hold the checklist. |
 
 The workflow that runs the facts is `.github/workflows/pr-merge-facts.yml`,
@@ -31,16 +31,16 @@ python -m pytest tools/pr-review/tests -v
 node --test tools/pr-review/tests/transform-review.test.js
 ```
 
-## Enable the generic transform merge check
+## Enable the generic compiler pass merge check
 
 1. List the same individual `@login` owners on the `/lib/Dialect/Hip/Transforms/`
    and `/include/hip/Dialect/Hip/Transforms/` lines in
    [CODEOWNERS](../../.github/CODEOWNERS). Keep at least two maintainers so
    another can approve a maintainer's PR. The check reads these exact entries
    from the default branch, not the PR. Missing, empty, inconsistent or
-   unsupported entries block transform changes only.
-2. After the workflows land on `main`, verify the status on a transform PR,
-   a frontend-only PR and a merge group. Refresh existing PRs by editing
+   unsupported entries block only PRs that touch either directory.
+2. After the workflows land on `main`, verify the status on a generic compiler
+   pass PR, a frontend-only PR and a merge group. Refresh existing PRs by editing
    their descriptions. Updating an issue or merging a CODEOWNERS change
    does not by itself reevaluate existing PRs.
 3. In the default branch ruleset, **add** `generic-transform-review` from

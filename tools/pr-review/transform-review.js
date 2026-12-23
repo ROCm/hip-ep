@@ -10,8 +10,8 @@ const { isDeepStrictEqual } = require('node:util');
 const transformRoots = ['lib/Dialect/Hip/Transforms/', 'include/hip/Dialect/Hip/Transforms/'];
 const ownersPath = join(__dirname, '../../.github/CODEOWNERS');
 
-// Only the exact directory entries define generic maintainers. GitHub
-// independently enforces more specific CODEOWNERS rules such as *RocMlir*.
+// Only the exact directory entries define compiler maintainers. GitHub
+// independently enforces more specific CODEOWNERS rules.
 function transformMaintainers(codeowners = readFileSync(ownersPath, 'utf8')) {
   const entries = new Map();
   for (const line of codeowners.split('\n')) {
@@ -26,7 +26,7 @@ function transformMaintainers(codeowners = readFileSync(ownersPath, 'utf8')) {
       throw new Error(`Expected individual GitHub logins for /${root} in CODEOWNERS`);
     const logins = new Set(owners.map(owner => owner.slice(1).toLowerCase()));
     if (maintainers && !isDeepStrictEqual(maintainers, logins))
-      throw new Error('Generic transform directories must have the same maintainers in CODEOWNERS');
+      throw new Error('Both HIP Transforms/ directories must list the same compiler maintainers in CODEOWNERS');
     maintainers = logins;
   }
   return maintainers;
@@ -134,7 +134,7 @@ async function report(github, context, core, codeowners) {
       // Leave it unmarked until the retargeting event triggers review.
       if (!numbers.length) return;
     }
-    await status('pending', 'Checking transform issue and reviews');
+    await status('pending', 'Checking the issue and approvals for generic compiler pass changes');
     for (const number of numbers) {
       const reason = await evaluate(github, repo, number, codeowners, base, queued ? null : sha);
       if (reason) {
@@ -143,9 +143,9 @@ async function report(github, context, core, codeowners) {
         return;
       }
     }
-    await status('success', 'Transform review requirements satisfied or not applicable');
+    await status('success', 'Generic compiler pass review requirements satisfied or not applicable');
   } catch (error) {
-    await status('error', 'Could not verify transform reviews; see workflow log');
+    await status('error', 'Could not verify generic compiler pass reviews; see workflow log');
     throw error;
   }
 }

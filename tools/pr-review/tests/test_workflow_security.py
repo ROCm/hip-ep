@@ -2,7 +2,7 @@
 # Copyright (C) 2026 Advanced Micro Devices, Inc. All rights reserved.
 # Licensed under the MIT License.
 #
-"""Guardrails for the pull request comment and transform review workflows.
+"""Guardrails for the pull request comment and generic compiler pass review workflows.
 
 pr-merge-facts.yml and pr-policy-reminder.yml run from the default branch with a
 write-scoped job token, triggered through `workflow_run` by pr-event.yml, which runs

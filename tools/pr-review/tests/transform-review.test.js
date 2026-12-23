@@ -121,7 +121,7 @@ test('require a prior, described repository issue, not a PR or template comment'
   assert.equal(await check({ body: '#99 and https://github.com/ROCm/hip-ep/issues/42' }), 'success');
 });
 
-test('the repository CODEOWNERS defines a shared generic maintainer list', () => {
+test('the repository CODEOWNERS defines a shared compiler maintainer list', () => {
   assert.ok(transformMaintainers().size >= 2, 'maintainer authors need another maintainer');
 });
 
@@ -136,14 +136,14 @@ test('missing, empty, unsupported or inconsistent directory owners fail closed',
   }
 });
 
-test('specialized file owners do not become generic maintainers', async () => {
+test('specialized file ownership alone does not confer compiler maintainer status', async () => {
   assert.deepEqual(transformMaintainers(owners), new Set(['lead', 'backup']));
   const files = [{ filename: 'lib/Dialect/Hip/Transforms/FuseRocMlirAnchor.cpp' }];
   assert.equal(await check({ files, reviews: [vote('specialist'), peer] }), 'failure');
   assert.equal(await check({ files, reviews: [vote('specialist'), lead] }), 'success');
 });
 
-test('any generic maintainer can approve, but only with write access', async () => {
+test('any compiler maintainer can approve, but only with write access', async () => {
   const reviews = [peer, vote('other'), vote('Backup')];
   assert.equal(await check({ reviews }), 'success');
   assert.equal(await check({ reviews, permissions: { backup: 'read' } }), 'failure');
