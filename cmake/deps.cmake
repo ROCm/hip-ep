@@ -27,6 +27,10 @@ endforeach()
 # their own quota. With neither set, downloads behave as before.
 set(HIPDNN_EP_DOWNLOAD_CACHE "$ENV{HIPDNN_EP_DOWNLOAD_CACHE}" CACHE PATH
     "Directory that keeps downloaded dependency archives across build trees")
+if(HIPDNN_EP_DOWNLOAD_CACHE)
+  get_filename_component(HIPDNN_EP_DOWNLOAD_CACHE
+    "${HIPDNN_EP_DOWNLOAD_CACHE}" ABSOLUTE)
+endif()
 
 # Download <url> to <dest> through a temporary file, so an interrupted download
 # never leaves a truncated file where a later configure would take it as done.
