@@ -260,6 +260,37 @@ def test_a_weight_resolved_twice_keeps_one_resource_key():
 @pytest.mark.skipif(
     importlib.util.find_spec("torch_mlir") is None, reason="requires torch-mlir"
 )
+def test_views_of_one_storage_keep_their_own_blobs():
+    from torch_mlir.ir import Context, InsertionPoint, Location, Module, Type
+    from torch_mlir.dialects import torch as torch_dialect
+
+    class FakeContext:
+        def tensor_to_vtensor_type(self, tensor):
+            return Type.parse(f"!torch.vtensor<{list(tensor.shape)},f32>")
+
+    class FakeImporter:
+        _cc = FakeContext()
+
+    weight = torch.arange(9.0).reshape(3, 3)
+    # A transpose shares the pointer, dtype and shape; a lazy negation shares
+    # the storage and holds the unnegated values until it is resolved.
+    views = [weight, weight.t(), torch._neg_view(weight)]
+    with Context() as context, Location.unknown():
+        torch_dialect.register_dialect(context)
+        module = Module.create()
+        hooks = _blob_hooks()
+        with InsertionPoint(module.body):
+            for view in views:
+                hooks.resolve_literal(FakeImporter(), view, None)
+    assert len(hooks.blobs) == 3
+    for blob, view in zip(hooks.blobs, views):
+        assert torch.equal(blob, torch.resolve_neg(view))
+        assert blob.is_contiguous() and not blob.is_neg()
+
+
+@pytest.mark.skipif(
+    importlib.util.find_spec("torch_mlir") is None, reason="requires torch-mlir"
+)
 def test_import_accepts_a_non_persistent_buffer():
     class Positions(torch.nn.Module):
         def __init__(self):
