@@ -207,7 +207,6 @@ void mlir::hip::buildOnnxToHipPipelineTail(
   // This tail also carries what the rocMLIR flow leaves as HIP ops, never its
   // head, which keeps the transpose for rocMLIR to fuse. It precedes fusion so
   // the Q/DQ matmul fusion sees the transA / transB flags.
-  pm.addNestedPass<func::FuncOp>(mlir::hip::createResolveTensorDimsPass());
   pm.addNestedPass<func::FuncOp>(
       mlir::hip::createFoldTransposeIntoMatmulPass());
 

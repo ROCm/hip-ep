@@ -107,6 +107,29 @@ func.func @multi_use_kept(%ctx: !hip.context, %a: tensor<4x8xf32>,
 
 // -----
 
+// A tensor.dim of the transpose is a shape query, not a reader: the fold
+// applies and the query moves to the transpose's destination. Resolving shape
+// queries before the fold would change what the fusions after it match.
+// CHECK-LABEL: func.func @dim_reader_folded
+// CHECK-NOT:     hip.transpose
+// CHECK:         hip.matmul
+// CHECK-SAME:    transB = 1
+func.func @dim_reader_folded(%ctx: !hip.context, %a: tensor<4x8xf32>,
+                             %b: tensor<16x8xf32>) -> (tensor<4x16xf32>, index) {
+  %c0 = arith.constant 0 : index
+  %e = tensor.empty() : tensor<8x16xf32>
+  %bt = hip.transpose(%ctx) ins(%b : tensor<16x8xf32>)
+                            outs(%e : tensor<8x16xf32>)
+                            {perm = [1, 0]} : tensor<8x16xf32>
+  %d = tensor.dim %bt, %c0 : tensor<8x16xf32>
+  %o = tensor.empty() : tensor<4x16xf32>
+  %r = hip.matmul(%ctx) ins(%a, %bt : tensor<4x8xf32>, tensor<8x16xf32>)
+                        outs(%o : tensor<4x16xf32>) : tensor<4x16xf32>
+  return %r, %d : tensor<4x16xf32>, index
+}
+
+// -----
+
 // A permutation that moves a batch dim is not a last-two swap.
 // CHECK-LABEL: func.func @batch_perm_kept
 // CHECK:         hip.transpose

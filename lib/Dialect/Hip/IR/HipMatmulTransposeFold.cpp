@@ -26,7 +26,9 @@
 #include "HipTransposeUtilsInternal.h"
 #include "hip/Dialect/Hip/IR/HipDialect.h"
 
+#include "mlir/Dialect/Tensor/IR/Tensor.h"
 #include "mlir/IR/PatternMatch.h"
+#include "mlir/Interfaces/DestinationStyleOpInterface.h"
 
 #include "llvm/ADT/SmallVector.h"
 
@@ -37,12 +39,28 @@ using namespace mlir::hip;
 
 namespace {
 
-/// The source of `operand` when it is a single-reader Transpose that swaps
-/// exactly the last two dims. Null otherwise.
-Value getLastTwoSwapSource(Value operand) {
+/// True when `consumer` is the only reader of `value` that is not a
+/// tensor.dim. A tensor.dim reads only the type, which the fold keeps, so it
+/// must not block the fold: the shape queries are still unresolved here, and
+/// resolving them first would change what the fusions after this pass match.
+bool isOnlyReadBy(Value value, Operation *consumer) {
+  Operation *reader = nullptr;
+  for (OpOperand &use : value.getUses()) {
+    if (isa<tensor::DimOp>(use.getOwner()))
+      continue;
+    if (reader)
+      return false;
+    reader = use.getOwner();
+  }
+  return reader == consumer;
+}
+
+/// The source of `operand` when it is a Transpose read only by `consumer`
+/// that swaps exactly the last two dims. Null otherwise.
+Value getLastTwoSwapSource(Value operand, Operation *consumer) {
   auto transpose = operand.getDefiningOp<TransposeOp>();
   if (!transpose || transpose->getNumResults() != 1 ||
-      !transpose->getResult(0).hasOneUse())
+      !isOnlyReadBy(transpose->getResult(0), consumer))
     return nullptr;
 
   SmallVector<int64_t> perm;
@@ -80,8 +98,8 @@ struct FoldTransposeIntoOperands : public OpRewritePattern<OpT> {
 
     Value a = GetA::get(op);
     Value b = GetB::get(op);
-    Value newA = getLastTwoSwapSource(a);
-    Value newB = getLastTwoSwapSource(b);
+    Value newA = getLastTwoSwapSource(a, op);
+    Value newB = getLastTwoSwapSource(b, op);
     if (!newA && !newB)
       return rewriter.notifyMatchFailure(op, "no foldable transpose");
 
@@ -97,10 +115,17 @@ struct FoldTransposeIntoOperands : public OpRewritePattern<OpT> {
         op.setTransB(op.getTransB() ? 0 : 1);
       }
     });
-    // The Transpose's only reader was this op, so it is dead now.
-    for (Operation *dead : {oldA, oldB})
-      if (dead && dead->use_empty())
-        rewriter.eraseOp(dead);
+    // The Transpose's only reader was this op, so it is dead now. Its shape
+    // queries move to its destination, which has the result's type.
+    for (Operation *dead : {oldA, oldB}) {
+      if (!dead)
+        continue;
+      Value init = cast<DestinationStyleOpInterface>(dead).getDpsInits()[0];
+      rewriter.replaceUsesWithIf(dead->getResult(0), init, [](OpOperand &use) {
+        return isa<tensor::DimOp>(use.getOwner());
+      });
+      rewriter.eraseOp(dead);
+    }
     return success();
   }
 };
