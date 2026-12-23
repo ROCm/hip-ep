@@ -356,21 +356,170 @@ class LeakyReluLowering : public OpConversionPattern<Torch::AtenLeakyReluOp> {
   }
 };
 
+// Ops that are another op with constant operands. Each is rewritten to that op
+// and the dialect conversion legalizes it with its own lowering, so the dtype
+// and shape checks live in one place and a rejected rewrite is rolled back.
+Value torchFloat(ConversionPatternRewriter &rewriter, Location loc,
+                 double value) {
+  return Torch::ConstantFloatOp::create(rewriter, loc,
+                                        rewriter.getF64FloatAttr(value));
+}
+
+// relu6(x) = hardtanh(x, 0, 6).
+class Relu6Lowering : public OpConversionPattern<Torch::AtenRelu6Op> {
+  using OpConversionPattern::OpConversionPattern;
+  LogicalResult
+  matchAndRewrite(Torch::AtenRelu6Op op, OpAdaptor,
+                  ConversionPatternRewriter &rewriter) const override {
+    rewriter.replaceOpWithNewOp<Torch::AtenHardtanhOp>(
+        op, op.getType(), op.getSelf(), torchFloat(rewriter, op.getLoc(), 0.0),
+        torchFloat(rewriter, op.getLoc(), 6.0));
+    return success();
+  }
+};
+
+// square(x) = x * x.
+class SquareLowering : public OpConversionPattern<Torch::AtenSquareOp> {
+  using OpConversionPattern::OpConversionPattern;
+  LogicalResult
+  matchAndRewrite(Torch::AtenSquareOp op, OpAdaptor,
+                  ConversionPatternRewriter &rewriter) const override {
+    rewriter.replaceOpWithNewOp<Torch::AtenMulTensorOp>(
+        op, op.getType(), op.getSelf(), op.getSelf());
+    return success();
+  }
+};
+
+// rad2deg and deg2rad scale by a constant.
+template <typename TorchOp>
+class AngleScaleLowering : public OpConversionPattern<TorchOp> {
+  using Base = OpConversionPattern<TorchOp>;
+  using Base::Base;
+  LogicalResult
+  matchAndRewrite(TorchOp op, typename Base::OpAdaptor,
+                  ConversionPatternRewriter &rewriter) const override {
+    constexpr double kPi = 3.14159265358979323846;
+    constexpr double scale = std::is_same_v<TorchOp, Torch::AtenRad2degOp>
+                                 ? 180.0 / kPi
+                                 : kPi / 180.0;
+    rewriter.template replaceOpWithNewOp<Torch::AtenMulScalarOp>(
+        op, op.getType(), op.getSelf(),
+        torchFloat(rewriter, op.getLoc(), scale));
+    return success();
+  }
+};
+
+// round with zero decimals is round.
+class RoundDecimalsLowering
+    : public OpConversionPattern<Torch::AtenRoundDecimalsOp> {
+  using OpConversionPattern::OpConversionPattern;
+  LogicalResult
+  matchAndRewrite(Torch::AtenRoundDecimalsOp op, OpAdaptor,
+                  ConversionPatternRewriter &rewriter) const override {
+    int64_t decimals;
+    if (!matchPattern(op.getDecimals(), Torch::m_TorchConstantInt(&decimals)) ||
+        decimals != 0)
+      return rewriter.notifyMatchFailure(op, "requires zero decimals");
+    rewriter.replaceOpWithNewOp<Torch::AtenRoundOp>(op, op.getType(),
+                                                    op.getSelf());
+    return success();
+  }
+};
+
+// clamp_min(x, lo) and clamp_max(x, hi) are clamp with one bound.
+template <typename TorchOp, bool Lower>
+class OneSidedClampLowering : public OpConversionPattern<TorchOp> {
+  using Base = OpConversionPattern<TorchOp>;
+  using Base::Base;
+  LogicalResult
+  matchAndRewrite(TorchOp op, typename Base::OpAdaptor,
+                  ConversionPatternRewriter &rewriter) const override {
+    Value none = Torch::ConstantNoneOp::create(rewriter, op.getLoc());
+    Value bound;
+    if constexpr (Lower)
+      bound = op.getMin();
+    else
+      bound = op.getMax();
+    rewriter.template replaceOpWithNewOp<Torch::AtenClampOp>(
+        op, op.getType(), op.getSelf(), Lower ? bound : none,
+        Lower ? none : bound);
+    return success();
+  }
+};
+
+// prelu(x, w) = x >= 0 ? x : w * x, with one slope per channel (dim 1) or a
+// single shared slope. A per-channel slope is viewed as [1, C, 1, ...] so the
+// kernel broadcasts it; that is a reshape, not a kernel.
+class PreluLowering : public OpConversionPattern<Torch::AtenPreluOp> {
+  using OpConversionPattern::OpConversionPattern;
+  LogicalResult
+  matchAndRewrite(Torch::AtenPreluOp op, OpAdaptor adaptor,
+                  ConversionPatternRewriter &rewriter) const override {
+    Value input = adaptor.getSelf();
+    Value slope = adaptor.getWeight();
+    auto type = dyn_cast<RankedTensorType>(input.getType());
+    auto slopeType = dyn_cast<RankedTensorType>(slope.getType());
+    auto result =
+        getTypeConverter()->convertType<RankedTensorType>(op.getResult());
+    if (!type || !slopeType || type != result || !type.hasStaticShape() ||
+        type.getRank() > 4 || type.getRank() < 1 ||
+        (!type.getElementType().isF16() && !type.getElementType().isF32()) ||
+        slopeType.getElementType() != type.getElementType() ||
+        !slopeType.hasStaticShape() || slopeType.getRank() > 1)
+      return rewriter.notifyMatchFailure(
+          op, "requires a static FP16/FP32 input and a vector or scalar slope");
+    const int64_t slopes =
+        slopeType.getRank() == 0 ? 1 : slopeType.getDimSize(0);
+    const int64_t channels = type.getRank() > 1 ? type.getDimSize(1) : 1;
+    if (slopes != 1 && slopes != channels)
+      return rewriter.notifyMatchFailure(
+          op, "slope count is neither one nor the channel count");
+    FailureOr<Value> ctxOrFailure = hip::getContextArg(op, rewriter);
+    if (failed(ctxOrFailure))
+      return failure();
+    Location loc = op.getLoc();
+    if (slopes != 1 && type.getRank() > 1) {
+      SmallVector<int64_t> shape(type.getRank(), 1);
+      shape[1] = slopes;
+      // Dim 0 and the trailing dims are unit axes around the channel axis.
+      SmallVector<ReassociationIndices> groups;
+      ReassociationIndices all;
+      for (int64_t axis = 0; axis < type.getRank(); ++axis)
+        all.push_back(axis);
+      groups.push_back(all);
+      slope = tensor::ExpandShapeOp::create(
+          rewriter, loc, RankedTensorType::get(shape, type.getElementType()),
+          slope, groups);
+    }
+    Value init =
+        hip::pytorch::emptyLike(rewriter, loc, input, type.getElementType());
+    rewriter.replaceOp(op,
+                       hip::PReluOp::create(rewriter, loc, type, *ctxOrFailure,
+                                            input, slope, init)
+                           ->getResults());
+    return success();
+  }
+};
+
 } // namespace
 
 void hip::pytorch::populateActivationPatterns(RewritePatternSet &patterns,
                                               const TypeConverter &converter) {
   patterns.add<ActivationLowering<Torch::AtenReluOp>>(converter,
                                                       patterns.getContext());
-  patterns.add<SiluLowering,
-               ActivationLowering<Torch::AtenSigmoidOp, hip::SigmoidOp>,
-               ActivationLowering<Torch::AtenFloorOp, hip::FloorOp>,
-               ActivationLowering<Torch::AtenCeilOp, hip::CeilOp>,
-               ActivationLowering<Torch::AtenRoundOp, hip::RoundOp>,
-               ActivationLowering<Torch::AtenReciprocalOp, hip::ReciprocalOp>,
-               ActivationLowering<Torch::AtenLogOp, hip::LogOp>, ClampLowering,
-               HardtanhLowering, LeakyReluLowering,
-               ConstantExtremumLowering<Torch::AtenMaximumOp, true>,
-               ConstantExtremumLowering<Torch::AtenMinimumOp, false>>(
+  patterns.add<
+      SiluLowering, ActivationLowering<Torch::AtenSigmoidOp, hip::SigmoidOp>,
+      ActivationLowering<Torch::AtenFloorOp, hip::FloorOp>,
+      ActivationLowering<Torch::AtenCeilOp, hip::CeilOp>,
+      ActivationLowering<Torch::AtenRoundOp, hip::RoundOp>,
+      ActivationLowering<Torch::AtenReciprocalOp, hip::ReciprocalOp>,
+      ActivationLowering<Torch::AtenLogOp, hip::LogOp>, ClampLowering,
+      Relu6Lowering, SquareLowering, PreluLowering,
+      AngleScaleLowering<Torch::AtenRad2degOp>,
+      AngleScaleLowering<Torch::AtenDeg2radOp>, RoundDecimalsLowering,
+      OneSidedClampLowering<Torch::AtenClampMinOp, true>,
+      OneSidedClampLowering<Torch::AtenClampMaxOp, false>, HardtanhLowering,
+      LeakyReluLowering, ConstantExtremumLowering<Torch::AtenMaximumOp, true>,
+      ConstantExtremumLowering<Torch::AtenMinimumOp, false>>(
       converter, patterns.getContext());
 }
