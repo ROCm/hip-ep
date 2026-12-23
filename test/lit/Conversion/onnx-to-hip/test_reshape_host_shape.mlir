@@ -314,3 +314,23 @@ func.func @same_type_keeps_extents(%data: tensor<1x8x?x?xf16>) -> tensor<1x8x?x?
   %result = "onnx.Reshape"(%data, %shape) {allowzero = 1 : si64} : (tensor<1x8x?x?xf16>, tensor<4xi64>) -> tensor<1x8x?x?xf16>
   return %result : tensor<1x8x?x?xf16>
 }
+
+// An index cast that narrows the index can truncate the extent, so a shape
+// entry read through one does not prove that the dim is unchanged.
+// CHECK-LABEL: func.func @same_type_narrowed_extents
+// CHECK: tensor.reshape
+// CHECK-SAME: -> tensor<1x8x?x?xf16>
+// CHECK: return
+func.func @same_type_narrowed_extents(%data: tensor<1x8x?x?xf16>) -> tensor<1x8x?x?xf16> {
+  %c2 = arith.constant 2 : index
+  %c3 = arith.constant 3 : index
+  %d2 = tensor.dim %data, %c2 : tensor<1x8x?x?xf16>
+  %d3 = tensor.dim %data, %c3 : tensor<1x8x?x?xf16>
+  %a = arith.index_cast %d2 : index to i32
+  %b = arith.index_cast %d3 : index to i32
+  %one = arith.constant 1 : i32
+  %eight = arith.constant 8 : i32
+  %shape = tensor.from_elements %one, %eight, %a, %b : tensor<4xi32>
+  %result = "onnx.Reshape"(%data, %shape) {allowzero = 1 : si64} : (tensor<1x8x?x?xf16>, tensor<4xi32>) -> tensor<1x8x?x?xf16>
+  return %result : tensor<1x8x?x?xf16>
+}

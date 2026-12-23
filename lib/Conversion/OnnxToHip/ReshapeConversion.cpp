@@ -109,6 +109,15 @@ std::optional<OpFoldResult> findHostShapeEntry(Value shape, int64_t index) {
 
 namespace {
 
+/// Whether \p cast turns an index into an integer at least as wide as the
+/// index, so the value it produces is the value it was given.
+static bool isNonNarrowingIndexCast(arith::IndexCastOp cast) {
+  auto integerType = dyn_cast<IntegerType>(cast.getType());
+  return integerType && isa<IndexType>(cast.getIn().getType()) &&
+         integerType.getWidth() >= DataLayout::closest(cast).getTypeSizeInBits(
+                                       cast.getIn().getType());
+}
+
 /// A tensor dimension cannot be the ONNX Reshape sentinel -1.
 /// Preserve this fact through non-narrowing index casts and selections only.
 static bool isNonnegativeShapeEntry(Value value) {
@@ -123,10 +132,7 @@ static bool isNonnegativeShapeEntry(Value value) {
     if (current.getDefiningOp<tensor::DimOp>())
       continue;
     if (auto cast = current.getDefiningOp<arith::IndexCastOp>()) {
-      auto integerType = dyn_cast<IntegerType>(cast.getType());
-      if (!integerType || !isa<IndexType>(cast.getIn().getType()) ||
-          integerType.getWidth() < DataLayout::closest(cast).getTypeSizeInBits(
-                                       cast.getIn().getType()))
+      if (!isNonNarrowingIndexCast(cast))
         return false;
       worklist.push_back(cast.getIn());
       continue;
@@ -344,9 +350,10 @@ shapeOperandProvesCollapseGroup(mlir::Value data, mlir::Value shapeOperand,
 /// that Reshape makes every consumer read the wrong extents.
 ///
 /// A dynamic dim is proven only by a host-visible shape entry that is the
-/// source's own `tensor.dim` at the same axis. One `-1` entry is accepted
-/// because the element count then forces it to the remaining extent, which is
-/// the source dim whenever all other entries are proven.
+/// source's own `tensor.dim` at the same axis, read directly or through an
+/// index cast that does not narrow it. One `-1` entry is accepted because the
+/// element count then forces it to the remaining extent, which is the source
+/// dim whenever all other entries are proven.
 ///
 /// Kept:    Reshape(x : [1,8,?,?], [1, 8, -1, dim(x, 2)]) -> [1,8,?,?]
 /// Dropped: Reshape(x : [?,?,64], [dim(x, 0), dim(x, 1), 64]) -> [?,?,64]
@@ -378,8 +385,13 @@ static bool reshapeProvablyKeepsShape(mlir::Value data,
     auto value = llvm::dyn_cast<mlir::Value>(*entry);
     if (!value)
       return false;
-    if (auto castOp = value.getDefiningOp<mlir::arith::IndexCastOp>())
+    // A narrowing cast can truncate the extent, and the entry is then not the
+    // source dim.
+    if (auto castOp = value.getDefiningOp<mlir::arith::IndexCastOp>()) {
+      if (!isNonNarrowingIndexCast(castOp))
+        return false;
       value = castOp.getIn();
+    }
     auto dimOp = value.getDefiningOp<mlir::tensor::DimOp>();
     if (!dimOp || dimOp.getSource() != data)
       return false;
