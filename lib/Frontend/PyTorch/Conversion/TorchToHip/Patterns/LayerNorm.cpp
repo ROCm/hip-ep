@@ -13,6 +13,7 @@
 #include "torch-mlir/Dialect/Torch/IR/TorchOps.h"
 
 #include <cmath>
+#include <limits>
 #include <optional>
 #include <type_traits>
 
@@ -187,11 +188,14 @@ class RmsNormLowering : public OpConversionPattern<Torch::AtenRmsNormOp> {
     auto type = dyn_cast<RankedTensorType>(input.getType());
     auto result =
         getTypeConverter()->convertType<RankedTensorType>(op.getResult());
+    // The kernel accumulates in FP32 for both types. It tells them apart by
+    // element width, so BF16 would be read as FP16.
     if (!type || !type.hasStaticShape() || type != result ||
-        type.getRank() == 0 || !type.getElementType().isF32() ||
+        type.getRank() == 0 ||
+        !(type.getElementType().isF32() || type.getElementType().isF16()) ||
         llvm::any_of(type.getShape(), [](int64_t dim) { return dim <= 0; }))
-      return rewriter.notifyMatchFailure(op,
-                                         "requires positive static FP32 input");
+      return rewriter.notifyMatchFailure(
+          op, "requires positive static FP32 or FP16 input");
     auto shape =
         op.getNormalizedShape().getDefiningOp<Torch::PrimListConstructOp>();
     if (!shape || shape.getElements().empty() ||
@@ -209,11 +213,15 @@ class RmsNormLowering : public OpConversionPattern<Torch::AtenRmsNormOp> {
     if (weight.getType() != RankedTensorType::get(tail, type.getElementType()))
       return rewriter.notifyMatchFailure(op,
                                          "weight must match normalized shape");
-    auto eps = op.getEps().getDefiningOp<Torch::ConstantFloatOp>();
-    if (!eps)
-      return rewriter.notifyMatchFailure(op,
-                                         "requires explicit constant epsilon");
-    float epsilon = static_cast<float>(eps.getValueAttr().getValueAsDouble());
+    // eps=None is the machine epsilon of PyTorch's computation type, which is
+    // FP32 for FP16 inputs too.
+    float epsilon = std::numeric_limits<float>::epsilon();
+    if (!isa<Torch::NoneType>(op.getEps().getType())) {
+      auto eps = op.getEps().getDefiningOp<Torch::ConstantFloatOp>();
+      if (!eps)
+        return rewriter.notifyMatchFailure(op, "requires constant epsilon");
+      epsilon = static_cast<float>(eps.getValueAttr().getValueAsDouble());
+    }
     if (!std::isfinite(epsilon) || epsilon < 0)
       return rewriter.notifyMatchFailure(op,
                                          "requires finite nonnegative epsilon");
