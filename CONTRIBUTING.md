@@ -162,9 +162,15 @@ The required check `gpu_test / test` stands for the whole GPU test workflow: it 
 
 ## Priority GPU runner
 
-GPU jobs on the shared `StrixHalo` runners queue in arrival order, and GitHub has no job priority for self-hosted runners. A maintainer can label an urgent PR `ci-priority` so that its `StrixHalo` jobs (`gpu_test / gpu_suites`, `vlm_benchmark` and `kernel_ut / run`) run on the reserved `StrixHalo-PQ` runner instead. Merge-queue runs already use the reserved `StrixHalo-MQ` runner in the same way.
+GitHub has no job priority for self-hosted runners. A maintainer can label an urgent PR `ci-priority` to use reserved runners:
+
+- `gpu_suites`, `vlm_benchmark` and `kernel_ut / run` use `StrixHalo-PQ` for priority PRs and `StrixHalo-MQ` for merge groups.
+- The `Strix` leg of `genai_accuracy` is temporarily paused. When restored, it will use `Strix-PQ` for priority PRs and `Strix-MQ` for merge groups. The `GptHalo` leg stays on `GptHalo`.
+- `rmt_test / performance` uses `Strix-PQ` for priority PRs that change RMT inputs. The label does not override the RMT change filter or enable measurements in merge groups.
+
+Register each reserved runner with its dedicated label instead of the shared one so ordinary jobs cannot occupy it. Stage the same models as on the corresponding shared runners, including RMT models on `Strix-PQ`. Jobs wait if no runner with the requested label is online.
 
 - Adding the label starts a new `Windows Build` run and cancels the PR's older one, so a PR stuck in the shared queue moves to the reserved runner. Any other label shows a `Windows Build` run with every job skipped; it builds nothing and cancels nothing.
-- Removing the label does not cancel or move the current run. The next run, started by a new commit, goes back to `StrixHalo`.
-- Use the label only for work that cannot wait. The reserved runner serves one job at a time, so a PR with the label queues behind other labelled PRs.
-- A `StrixHalo-PQ` runner must be online and have the same models staged as the `StrixHalo` runners. With none online, a labelled PR's GPU jobs never start; remove the label and push a new commit to return it to the shared queue.
+- Removing the label does not cancel or move the current run. Push a new commit after removing it to return to the shared `Strix` and `StrixHalo` queues.
+- Use the label only for work that cannot wait. Each reserved runner serves one job at a time, so a PR with the label queues behind other labelled PRs.
+- The labelled PR's Windows real, mock and RMT builds run on the self-hosted `Windows-Build` runner instead of a GitHub-hosted one. The real and RMT builds publish `gpu-test-package` / `gpu-test-package-rmt` as a zip to Artifactory (`PHX_test_case_package/hip-ep/<run id>/<attempt>/` on `xcoartifact06.amd.com`) instead of uploading a GitHub artifact, and the GPU jobs download it from that URL (shown in the build job's summary). The `Windows-Build` runner needs `jf` on `PATH` with a server configured for that Artifactory (the default one, or the one named by the repository variable `HIPEP_JF_SERVER_ID`). The build fails when the uploaded zip cannot be downloaded anonymously. A PR from a fork still builds on the GitHub-hosted runners and uploads GitHub artifacts, because `Windows-Build` holds the Artifactory upload credentials; only its GPU jobs move to the reserved runners.
