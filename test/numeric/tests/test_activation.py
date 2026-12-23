@@ -334,6 +334,21 @@ class TestElu:
         actual, expected = model_runner.run_sample(model_large_alpha, [large_alpha_x])
         compare_outputs(actual, expected, atol=1e-1, rtol=2e-3)
 
+    @pytest.mark.parametrize("alpha", [1.0, 1e8], ids=["alpha1", "alpha1e8"])
+    def test_elu_f32_near_zero_expm1_reference(self, model_runner, alpha):
+        """f32 near-zero negative inputs must not suffer exp(x) - 1 cancellation
+        (e.g. exp(-1e-8) rounding to 1 and giving 0 with alpha = 1e8). Compare
+        against an independent float64 expm1 reference."""
+        x = np.array(
+            [[-1e-20, -1e-12, -1e-8, -2e-8, -1e-7, -1e-5, -0.5, 0.0, 1e-8, 12.0]],
+            dtype=np.float32,
+        )
+        model = _make_unary_model("Elu", np.float32, list(x.shape), alpha=alpha)
+        actual, _ = model_runner.run_sample(model, [x])
+        x64 = x.astype(np.float64)
+        expected = np.where(x64 < 0.0, alpha * np.expm1(x64), x64).astype(np.float32)
+        compare_outputs(actual, [expected], atol=0.0, rtol=1e-5)
+
 
 def _make_quick_gelu_model(dtype, shape: list[int], alpha=None):
     """com.microsoft.QuickGelu: y = x * sigmoid(alpha * x), alpha default 1.702."""

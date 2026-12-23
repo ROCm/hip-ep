@@ -204,3 +204,40 @@ class TestGridSample:
             atol=tol,
             rtol=tol,
         )
+
+    @pytest.mark.parametrize("mode", ["bilinear", "nearest"])
+    @pytest.mark.parametrize("padding_mode", ["border", "reflection"])
+    def test_grid_sample_scaling_overflow(self, model_runner, mode, padding_mode):
+        """Finite f32 grid values that overflow pixel scaling (e.g. +-FLT_MAX
+        with width 4, align_corners=1) must pick the right/left border by sign
+        in border mode and reduce modulo 4 before scaling in reflection mode."""
+        input_shape = [1, 1, 4, 4]
+        grid_shape = [1, 1, 4, 2]
+        model = _make_grid_sample_model(
+            input_shape,
+            grid_shape,
+            np.float32,
+            mode=mode,
+            padding_mode=padding_mode,
+            align_corners=1,
+        )
+        x = np.arange(16, dtype=np.float32).reshape(input_shape)
+        fmax = np.finfo(np.float32).max
+        overflow_grid = np.array(
+            [[[[fmax, 0.0], [-fmax, 0.0], [0.0, fmax], [0.0, -fmax]]]],
+            dtype=np.float32,
+        )
+        if padding_mode == "border":
+            vals = (
+                [9.0, 6.0, 13.5, 1.5] if mode == "bilinear" else [11.0, 8.0, 14.0, 2.0]
+            )
+        else:
+            # +-FLT_MAX is an exact multiple of 4 in IEEE 754 binary32, so all
+            # four grid points reflect to (0.0, 0.0) -> pixel (1.5, 1.5).
+            vals = (
+                [7.5, 7.5, 7.5, 7.5] if mode == "bilinear" else [10.0, 10.0, 10.0, 10.0]
+            )
+        expected = np.array(vals, dtype=np.float32).reshape(1, 1, 1, 4)
+
+        actual, _ = model_runner.run_sample(model, [x, overflow_grid])
+        compare_outputs(actual, [expected], atol=1e-5, rtol=1e-5)

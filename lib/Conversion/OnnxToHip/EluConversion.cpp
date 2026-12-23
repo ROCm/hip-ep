@@ -9,14 +9,19 @@
 // one-shot-bufferize aborts with "op was not bufferized".
 //
 // Decomposed into ONNX primitives, like HardSigmoidConversion.cpp, from the
-// pre-lowering loop so Cast/Exp/Sub/Mul/Less/Where reach their own converters.
-// exp(x) overflows to +inf for large x, but Where only selects it for x < 0.
-// f16 and f32 only: see HardSigmoidConversion.cpp for why. For f16, the
-// negative branch is computed in f32 (including alpha) and cast back after
-// multiplication so small negative inputs do not round exp(x) to 1 and an f32
-// alpha outside f16 range does not round to inf before multiplying.
+// pre-lowering loop so Cast/Tanh/Mul/Sub/Div/Less/Where reach their own
+// converters. Computes exp(x) - 1 in f32 via the identity
+//   exp(x) - 1 = 2 * tanh(x / 2) / (1 - tanh(x / 2)),
+// avoiding catastrophic cancellation near zero (for x < 0, tanh(x / 2) lies in
+// [-1, 0], so 1 - tanh(x / 2) lies in [1, 2]). For f16, widening the negative
+// branch (including alpha) to f32 also keeps small negative inputs and f32
+// alphas outside f16 range accurate before casting back. For x > 0 the
+// denominator may reach 0 (+inf), which Where never selects.
+// Supports f16 and f32 only; other element types are left unconverted.
 //
-//   f32: %e = onnx.Exp(%x); %m = onnx.Sub(%e, 1); %n = onnx.Mul(%m, alpha)
+//   f32: %h = onnx.Mul(%x, 0.5); %t = onnx.Tanh(%h)
+//        %m = onnx.Div(onnx.Mul(%t, 2), onnx.Sub(1, %t))
+//        %n = onnx.Mul(%m, alpha)
 //        %c = onnx.Less(%x, 0); %y = onnx.Where(%c, %n, %x)
 //   f16: %x32 = onnx.Cast(%x) : f32; ... in f32 ...; %n = onnx.Cast(%n32) : f16
 //        %c = onnx.Less(%x, 0); %y = onnx.Where(%c, %n, %x)
@@ -34,7 +39,7 @@
 #define DEBUG_TYPE "convert-onnx-to-hip"
 
 STATISTIC(NumEluRewrites,
-          "Number of onnx.Elu ops decomposed into Exp/Sub/Mul/Less/Where");
+          "Number of onnx.Elu ops decomposed into Tanh/Mul/Sub/Div/Less/Where");
 
 namespace mlir {
 namespace hip {
@@ -89,24 +94,23 @@ struct EluDecompose : public mlir::RewritePattern {
       return rewriter.create(state)->getResult(0);
     };
 
-    mlir::Value neg;
-    if (elemType.isF16()) {
-      mlir::FloatType f32Type = rewriter.getF32Type();
-      auto f32TensorType =
-          mlir::RankedTensorType::get(resultType.getShape(), f32Type);
-      mlir::Value x32 = onnxOp("onnx.Cast", f32TensorType, {x});
-      mlir::Value e = onnxOp("onnx.Exp", f32TensorType, {x32});
-      mlir::Value m =
-          onnxOp("onnx.Sub", f32TensorType, {e, scalar(1.0, f32Type)});
-      mlir::Value n32 =
-          onnxOp("onnx.Mul", f32TensorType, {m, scalar(alpha, f32Type)});
-      neg = onnxOp("onnx.Cast", resultType, {n32});
-    } else {
-      mlir::Value e = onnxOp("onnx.Exp", resultType, {x});
-      mlir::Value m =
-          onnxOp("onnx.Sub", resultType, {e, scalar(1.0, elemType)});
-      neg = onnxOp("onnx.Mul", resultType, {m, scalar(alpha, elemType)});
-    }
+    mlir::FloatType f32Type = rewriter.getF32Type();
+    auto f32TensorType =
+        mlir::RankedTensorType::get(resultType.getShape(), f32Type);
+    mlir::Value x32 =
+        elemType.isF16() ? onnxOp("onnx.Cast", f32TensorType, {x}) : x;
+    mlir::Value halfX =
+        onnxOp("onnx.Mul", f32TensorType, {x32, scalar(0.5, f32Type)});
+    mlir::Value t = onnxOp("onnx.Tanh", f32TensorType, {halfX});
+    mlir::Value twoT =
+        onnxOp("onnx.Mul", f32TensorType, {t, scalar(2.0, f32Type)});
+    mlir::Value denom =
+        onnxOp("onnx.Sub", f32TensorType, {scalar(1.0, f32Type), t});
+    mlir::Value expm1 = onnxOp("onnx.Div", f32TensorType, {twoT, denom});
+    mlir::Value n32 =
+        onnxOp("onnx.Mul", f32TensorType, {expm1, scalar(alpha, f32Type)});
+    mlir::Value neg =
+        elemType.isF16() ? onnxOp("onnx.Cast", resultType, {n32}) : n32;
     auto condType = mlir::RankedTensorType::get(resultType.getShape(),
                                                 rewriter.getI1Type());
     mlir::Value lt = onnxOp("onnx.Less", condType, {x, scalar(0.0, elemType)});

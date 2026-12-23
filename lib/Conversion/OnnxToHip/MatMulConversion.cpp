@@ -20,28 +20,34 @@ namespace {
 // Only static shapes are handled; dynamic batch dims keep the old lowering.
 // Returns the ops it created, in creation order, so a declined rewrite can
 // erase them; leaves `a` and `b` untouched when no broadcast is needed.
-llvm::SmallVector<mlir::Operation *>
+// Declines (returning failure, with IR untouched) when a data-copying
+// broadcast would exceed hip_expand's kExpandMaxRank (8) limit.
+static constexpr int64_t kMaxHipExpandRank = 8;
+
+FailureOr<llvm::SmallVector<mlir::Operation *>>
 broadcastMatmulBatch(mlir::PatternRewriter &rewriter, mlir::Location loc,
                      mlir::Value context, mlir::Value &a, mlir::Value &b) {
   auto aType = mlir::dyn_cast<mlir::RankedTensorType>(a.getType());
   auto bType = mlir::dyn_cast<mlir::RankedTensorType>(b.getType());
   if (!aType || !bType || !aType.hasStaticShape() || !bType.hasStaticShape() ||
       aType.getRank() < 2 || bType.getRank() < 2)
-    return {};
+    return llvm::SmallVector<mlir::Operation *>{};
   llvm::ArrayRef<int64_t> aBatch = aType.getShape().drop_back(2);
   llvm::ArrayRef<int64_t> bBatch = bType.getShape().drop_back(2);
   if (llvm::all_of(bBatch, [](int64_t dim) { return dim == 1; }))
-    return {};
+    return llvm::SmallVector<mlir::Operation *>{};
   llvm::SmallVector<int64_t> batch;
   if (!mlir::OpTrait::util::getBroadcastedShape(aBatch, bBatch, batch))
-    return {}; // inferMatmulShape reports the incompatible pair.
+    return llvm::SmallVector<mlir::Operation *>{}; // inferMatmulShape reports
+                                                   // the incompatible pair.
 
   llvm::SmallVector<mlir::Operation *> created;
-  auto broadcast = [&](mlir::Value &value, mlir::RankedTensorType type) {
+  auto broadcast = [&](mlir::Value &value,
+                       mlir::RankedTensorType type) -> mlir::LogicalResult {
     llvm::ArrayRef<int64_t> shape = type.getShape();
     llvm::ArrayRef<int64_t> valBatch = shape.drop_back(2);
     if (valBatch == llvm::ArrayRef<int64_t>(batch))
-      return;
+      return mlir::success();
     llvm::SmallVector<int64_t> target(batch);
     target.append(shape.end() - 2, shape.end());
     const int64_t rankDiff = static_cast<int64_t>(batch.size()) -
@@ -64,8 +70,10 @@ broadcastMatmulBatch(mlir::PatternRewriter &rewriter, mlir::Location loc,
           reassociation);
       created.push_back(expandShape);
       value = expandShape.getResult();
-      return;
+      return mlir::success();
     }
+    if (static_cast<int64_t>(target.size()) > kMaxHipExpandRank)
+      return mlir::failure();
     auto shapeType = mlir::RankedTensorType::get(
         {static_cast<int64_t>(target.size())}, rewriter.getI64Type());
     auto shapeOp = mlir::arith::ConstantOp::create(
@@ -77,9 +85,13 @@ broadcastMatmulBatch(mlir::PatternRewriter &rewriter, mlir::Location loc,
         rewriter, loc, context, value, shapeOp.getResult(), init.getResult());
     created.append({shapeOp, init, expand});
     value = expand->getResult(0);
+    return mlir::success();
   };
-  broadcast(a, aType);
-  broadcast(b, bType);
+  if (failed(broadcast(a, aType)) || failed(broadcast(b, bType))) {
+    for (mlir::Operation *createdOp : llvm::reverse(created))
+      rewriter.eraseOp(createdOp);
+    return mlir::failure();
+  }
   return created;
 }
 
@@ -180,7 +192,15 @@ mlir::LogicalResult MatMulToHip::rewriteVectorOperand(
     a = expand(a, aShape, aType.getElementType());
   if (promoteB)
     b = expand(b, bShape, bType.getElementType());
-  expanded.append(broadcastMatmulBatch(rewriter, loc, context, a, b));
+  FailureOr<llvm::SmallVector<mlir::Operation *>> broadcastOps =
+      broadcastMatmulBatch(rewriter, loc, context, a, b);
+  if (failed(broadcastOps)) {
+    for (mlir::Operation *created : llvm::reverse(expanded))
+      rewriter.eraseOp(created);
+    return rewriter.notifyMatchFailure(
+        op, "matmul batch broadcast requires hip.expand rank > 8");
+  }
+  expanded.append(*broadcastOps);
 
   auto promotedType = mlir::RankedTensorType::get(
       *promotedShape, resultType.getElementType(), resultType.getEncoding());
@@ -254,13 +274,16 @@ MatMulToHip::matchAndRewrite(mlir::Operation *op,
   // takes its extents from the same rule as hip.matmul's result-shape
   // reification: a batch dim comes from the operand that carries it, which is
   // B's when A has no such dim or it is 1.
-  llvm::SmallVector<mlir::Operation *> broadcastOps =
+  FailureOr<llvm::SmallVector<mlir::Operation *>> broadcastOps =
       broadcastMatmulBatch(rewriter, loc, context, a, b);
+  if (failed(broadcastOps))
+    return rewriter.notifyMatchFailure(
+        op, "matmul batch broadcast requires hip.expand rank > 8");
   FailureOr<mlir::Value> init =
       createMatmulEmptyTensor(rewriter, loc, resultType, a, b, transA, transB);
   if (failed(init)) {
     // A declined rewrite must leave the IR as it was.
-    for (mlir::Operation *created : llvm::reverse(broadcastOps))
+    for (mlir::Operation *created : llvm::reverse(*broadcastOps))
       rewriter.eraseOp(created);
     return rewriter.notifyMatchFailure(
         op, "matmul destination does not match the operand shapes");

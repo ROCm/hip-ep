@@ -88,6 +88,26 @@ __device__ inline int64_t reflect_index(int64_t i, int64_t size, float lo,
   return r < 0 ? 0 : (r >= size ? size - 1 : r);
 }
 
+template <int PAD>
+__device__ inline float prepare_coord(float g, int64_t size, int align_corners,
+                                      float lo) {
+  float x = unnormalize(g, size, align_corners);
+  if (!isfinite(x)) {
+    if (PAD == 1 && !isnan(g))
+      return g > 0.0f ? static_cast<float>(size) + 1.0f : -2.0f;
+    if (PAD == 2 && isfinite(g))
+      x = unnormalize(fmodf(g, 4.0f), size, align_corners);
+    else
+      x = -2.0f;
+  }
+  if (PAD == 2)
+    x = reflect_coord(x, lo, static_cast<float>(size - 1) - lo);
+  // Every coordinate more than one pixel outside the input samples the same
+  // padding, and keeping extents/indices 64-bit ensures even near-32-bit
+  // extents cannot overflow the conversion or bilinear neighbor increment.
+  return fminf(fmaxf(x, -2.0f), static_cast<float>(size) + 1.0f);
+}
+
 // Offset of source pixel (h, w) within a plane after padding, or -1 when zero
 // padding puts it outside.
 // `lo` is the reflection bound below 0 (0 or -0.5); the upper bound is
@@ -144,25 +164,9 @@ grid_sample_kernel(const T *__restrict__ input, const T *__restrict__ grid,
   const T *g = grid + tid * 2;
   float gx = to_float<T>(g[0]);
   float gy = to_float<T>(g[1]);
-  float x = unnormalize(gx, inW, align_corners);
-  float y = unnormalize(gy, inH, align_corners);
-  // Map non-finite coordinates to padding before reflection so neither
-  // reflection nor the integer conversions below ever see Inf/NaN.
-  if (!isfinite(x))
-    x = -2.0f;
-  if (!isfinite(y))
-    y = -2.0f;
   const float lo = align_corners ? 0.0f : -0.5f;
-  if (PAD == 2) {
-    x = reflect_coord(x, lo, static_cast<float>(inW - 1) - lo);
-    y = reflect_coord(y, lo, static_cast<float>(inH - 1) - lo);
-  }
-  // Bound finite coordinates before converting to 64-bit pixel indices. Every
-  // coordinate more than one pixel outside the input samples the same padding,
-  // and keeping extents/indices 64-bit ensures even near-32-bit extents cannot
-  // overflow the conversion or bilinear neighbor increment.
-  x = fminf(fmaxf(x, -2.0f), static_cast<float>(inW) + 1.0f);
-  y = fminf(fmaxf(y, -2.0f), static_cast<float>(inH) + 1.0f);
+  float x = prepare_coord<PAD>(gx, inW, align_corners, lo);
+  float y = prepare_coord<PAD>(gy, inH, align_corners, lo);
 
   int64_t in_plane = inH * inW;
   const T *img = input + (n * C + c_begin) * in_plane;

@@ -106,4 +106,24 @@ module {
     %y = "onnx.MatMul"(%a, %b) : (tensor<2x8x16xf32>, tensor<1x1x1x1x1x1x2x16x4xf32>) -> tensor<1x1x1x1x1x1x2x8x4xf32>
     return %y : tensor<1x1x1x1x1x1x2x8x4xf32>
   }
+
+  // A data-copying broadcast at rank > 8 exceeds hip_expand's rank-8 limit:
+  // leave onnx.MatMul unconverted with no partial IR emitted.
+  // CHECK-LABEL: func.func @data_copy_broadcast_rank9_declined(%arg0: !hip.context, %arg1: tensor<2x2x8x16xf32>, %arg2: tensor<1x1x1x1x1x2x1x16x4xf32>) -> tensor<1x1x1x1x1x2x2x8x4xf32> {
+  // CHECK-NEXT: %[[Y:.*]] = "onnx.MatMul"(%arg1, %arg2) : (tensor<2x2x8x16xf32>, tensor<1x1x1x1x1x2x1x16x4xf32>) -> tensor<1x1x1x1x1x2x2x8x4xf32>
+  // CHECK-NEXT: return %[[Y]] : tensor<1x1x1x1x1x2x2x8x4xf32>
+  func.func @data_copy_broadcast_rank9_declined(%a: tensor<2x2x8x16xf32>, %b: tensor<1x1x1x1x1x2x1x16x4xf32>) -> tensor<1x1x1x1x1x2x2x8x4xf32> {
+    %y = "onnx.MatMul"(%a, %b) : (tensor<2x2x8x16xf32>, tensor<1x1x1x1x1x2x1x16x4xf32>) -> tensor<1x1x1x1x1x2x2x8x4xf32>
+    return %y : tensor<1x1x1x1x1x2x2x8x4xf32>
+  }
+
+  // Vector A against a rank-9 batched B also needs a rank-9 hip.expand:
+  // decline cleanly and roll back the vector promotion.
+  // CHECK-LABEL: func.func @vector_a_rank9_broadcast_declined(%arg0: !hip.context, %arg1: tensor<16xf32>, %arg2: tensor<2x1x1x1x1x1x1x16x4xf32>) -> tensor<2x1x1x1x1x1x1x4xf32> {
+  // CHECK-NEXT: %[[Y:.*]] = "onnx.MatMul"(%arg1, %arg2) : (tensor<16xf32>, tensor<2x1x1x1x1x1x1x16x4xf32>) -> tensor<2x1x1x1x1x1x1x4xf32>
+  // CHECK-NEXT: return %[[Y]] : tensor<2x1x1x1x1x1x1x4xf32>
+  func.func @vector_a_rank9_broadcast_declined(%a: tensor<16xf32>, %b: tensor<2x1x1x1x1x1x1x16x4xf32>) -> tensor<2x1x1x1x1x1x1x4xf32> {
+    %y = "onnx.MatMul"(%a, %b) : (tensor<16xf32>, tensor<2x1x1x1x1x1x1x16x4xf32>) -> tensor<2x1x1x1x1x1x1x4xf32>
+    return %y : tensor<2x1x1x1x1x1x1x4xf32>
+  }
 }

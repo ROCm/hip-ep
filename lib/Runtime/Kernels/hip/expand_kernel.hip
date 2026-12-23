@@ -29,7 +29,6 @@
 #include <hip/hip_runtime.h>
 #include <cstdint>
 #include <cstdio>
-#include <vector>
 
 static constexpr int kExpandMaxRank = 8;
 static constexpr int kBlockSize = 256;
@@ -133,85 +132,16 @@ __global__ void hip_expand_kernel64(const T *__restrict__ input,
   output[out_idx] = input[in_idx];
 }
 
-// Arbitrary-rank fallback when even the collapsed broadcast has more than
-// kExpandMaxRank alternating broadcast/copy axes.
-template <typename T>
-__global__ void hip_expand_kernel64_nd(const T *__restrict__ input,
-                                       T *__restrict__ output,
-                                       const int64_t *__restrict__ output_shape,
-                                       const int64_t *__restrict__ in_strides,
-                                       int rank,
-                                       int64_t num_output_elements) {
-  int64_t out_idx =
-      static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
-  if (out_idx >= num_output_elements)
-    return;
-
-  int64_t remaining = out_idx;
-  int64_t in_idx = 0;
-  for (int d = rank - 1; d >= 0; --d) {
-    int64_t out_dim = output_shape[d];
-    in_idx += (remaining % out_dim) * in_strides[d];
-    remaining /= out_dim;
-  }
-  output[out_idx] = input[in_idx];
-}
-
 static bool isAligned(const void *ptr, size_t bytes) {
   return reinterpret_cast<uintptr_t>(ptr) % bytes == 0;
 }
 
 template <typename T>
-static int launchExpand(hipStream_t stream, const T *input, T *output,
-                        const int64_t *dims, const bool *broadcast,
-                        const int64_t *in_strides, int rank,
-                        int64_t num_output_elements,
-                        int64_t num_input_elements) {
-  if (rank > kExpandMaxRank) {
-    std::vector<int64_t> h_meta(static_cast<size_t>(rank) * 2);
-    for (int d = 0; d < rank; ++d) {
-      h_meta[d] = dims[d];
-      h_meta[rank + d] = in_strides[d];
-    }
-    const size_t bytes = h_meta.size() * sizeof(int64_t);
-    int64_t *d_meta = nullptr;
-    hipError_t err = hipMalloc(&d_meta, bytes);
-    if (err != hipSuccess) {
-      fprintf(stderr,
-              "[custom_kernels] hip_expand: hipMalloc(%zu) failed: %s\n", bytes,
-              hipGetErrorString(err));
-      return static_cast<int>(err);
-    }
-    err = hipMemcpyAsync(d_meta, h_meta.data(), bytes, hipMemcpyHostToDevice,
-                         stream);
-    if (err != hipSuccess) {
-      fprintf(stderr,
-              "[custom_kernels] hip_expand: hipMemcpyAsync failed: %s\n",
-              hipGetErrorString(err));
-      (void)hipFree(d_meta);
-      return static_cast<int>(err);
-    }
-    int64_t grid = (num_output_elements + kBlockSize - 1) / kBlockSize;
-    CUSTOM_KERNELS_DEBUG_LOG(
-        "[custom_kernels] hip_expand: 64-bit nd path, collapsed_rank=%d, "
-        "num_out=%lld, grid=%lld\n",
-        rank, (long long)num_output_elements, (long long)grid);
-    (void)hipGetLastError();
-    hipLaunchKernelGGL(HIP_KERNEL_NAME(hip_expand_kernel64_nd<T>),
-                       dim3(static_cast<unsigned>(grid)), dim3(kBlockSize), 0,
-                       stream, input, output, d_meta, d_meta + rank, rank,
-                       num_output_elements);
-    err = hipGetLastError();
-    if (err == hipSuccess)
-      err = hipStreamSynchronize(stream);
-    if (err != hipSuccess) {
-      fprintf(stderr, "[custom_kernels] hip_expand nd launch failed: %s\n",
-              hipGetErrorString(err));
-    }
-    (void)hipFree(d_meta);
-    return static_cast<int>(err);
-  }
-
+static void launchExpand(hipStream_t stream, const T *input, T *output,
+                         const int64_t *dims, const bool *broadcast,
+                         const int64_t *in_strides, int rank,
+                         int64_t num_output_elements,
+                         int64_t num_input_elements) {
   constexpr int kVec = kVectorBytes / sizeof(T);
   int64_t inner = dims[rank - 1];
   bool inner_broadcast = broadcast[rank - 1];
@@ -247,7 +177,7 @@ static int launchExpand(hipStream_t stream, const T *input, T *output,
       hipLaunchKernelGGL(HIP_KERNEL_NAME(hip_expand_kernel32<T, 1>),
                          dim3(grid), dim3(kBlockSize), 0, stream, input,
                          output, p, num_vectors);
-    return 0;
+    return;
   }
 
   ExpandShape shape{};
@@ -265,7 +195,6 @@ static int launchExpand(hipStream_t stream, const T *input, T *output,
                      dim3(static_cast<unsigned>(grid)), dim3(kBlockSize), 0,
                      stream, input, output, shape, strides, rank,
                      num_output_elements);
-  return 0;
 }
 
 extern "C" int hip_expand(void *stream, const void *input, void *output,
@@ -274,27 +203,32 @@ extern "C" int hip_expand(void *stream, const void *input, void *output,
                           int hip_dtype) {
   if (output_rank <= 0)
     return 0;
-  if (input_rank < 0 || input_rank > output_rank) {
+  if (output_rank > kExpandMaxRank) {
     fprintf(stderr,
-            "[custom_kernels] hip_expand: invalid input_rank(%d) for "
-            "output_rank(%d)\n",
+            "[custom_kernels] hip_expand: output_rank=%d exceeds "
+            "kExpandMaxRank=%d\n",
+            output_rank, kExpandMaxRank);
+    return -1;
+  }
+  if (input_rank > output_rank) {
+    fprintf(stderr,
+            "[custom_kernels] hip_expand: input_rank(%d) > output_rank(%d)\n",
             input_rank, output_rank);
     return -1;
   }
 
   // Right-align the input against the output, drop size-1 output dims, and
   // merge neighbours with the same broadcast state.
-  std::vector<int64_t> dims;
-  std::vector<uint8_t> broadcast_u8;
-  dims.reserve(output_rank);
-  broadcast_u8.reserve(output_rank);
+  int64_t dims[kExpandMaxRank];
+  bool broadcast[kExpandMaxRank];
+  int rank = 0;
   int rank_diff = output_rank - input_rank;
   int64_t num_output_elements = 1;
   int64_t num_input_elements = 1;
   for (int d = 0; d < output_rank; ++d) {
     int64_t out_dim = output_shape_host[d];
     int64_t in_dim = (d < rank_diff) ? 1 : input_shape_host[d - rank_diff];
-    if (out_dim < 0 || in_dim < 0 || (in_dim != 1 && in_dim != out_dim)) {
+    if (in_dim != 1 && in_dim != out_dim) {
       fprintf(stderr,
               "[custom_kernels] hip_expand: input dim %lld does not "
               "broadcast to output dim %lld\n",
@@ -305,31 +239,28 @@ extern "C" int hip_expand(void *stream, const void *input, void *output,
     num_input_elements *= in_dim;
     if (out_dim == 1)
       continue;
-    uint8_t is_broadcast = static_cast<uint8_t>(in_dim == 1);
-    if (!dims.empty() && broadcast_u8.back() == is_broadcast) {
-      dims.back() *= out_dim;
+    bool is_broadcast = in_dim == 1;
+    if (rank > 0 && broadcast[rank - 1] == is_broadcast) {
+      dims[rank - 1] *= out_dim;
     } else {
-      dims.push_back(out_dim);
-      broadcast_u8.push_back(is_broadcast);
+      dims[rank] = out_dim;
+      broadcast[rank] = is_broadcast;
+      ++rank;
     }
   }
   if (num_output_elements == 0)
     return 0;
-  if (dims.empty()) {
-    dims.push_back(1);
-    broadcast_u8.push_back(0);
+  if (rank == 0) {
+    dims[0] = 1;
+    broadcast[0] = false;
+    rank = 1;
   }
 
-  const int rank = static_cast<int>(dims.size());
-  bool broadcast_stack[kExpandMaxRank];
-  std::vector<int64_t> in_strides(rank);
+  int64_t in_strides[kExpandMaxRank];
   int64_t stride = 1;
   for (int d = rank - 1; d >= 0; --d) {
-    bool is_bcast = broadcast_u8[d] != 0;
-    if (d < kExpandMaxRank)
-      broadcast_stack[d] = is_bcast;
-    in_strides[d] = is_bcast ? 0 : stride;
-    if (!is_bcast)
+    in_strides[d] = broadcast[d] ? 0 : stride;
+    if (!broadcast[d])
       stride *= dims[d];
   }
 
@@ -340,43 +271,37 @@ extern "C" int hip_expand(void *stream, const void *input, void *output,
 
   hipStream_t hip_stream = static_cast<hipStream_t>(stream);
   (void)hipGetLastError();
-  int rc = 0;
   switch (hip_dtype) {
   case HIP_DTYPE_FLOAT16:
-    rc = launchExpand(hip_stream, static_cast<const __half *>(input),
-                      static_cast<__half *>(output), dims.data(),
-                      broadcast_stack, in_strides.data(), rank,
-                      num_output_elements, num_input_elements);
+    launchExpand(hip_stream, static_cast<const __half *>(input),
+                 static_cast<__half *>(output), dims, broadcast, in_strides,
+                 rank, num_output_elements, num_input_elements);
     break;
   case HIP_DTYPE_FLOAT32:
-    rc = launchExpand(hip_stream, static_cast<const float *>(input),
-                      static_cast<float *>(output), dims.data(),
-                      broadcast_stack, in_strides.data(), rank,
-                      num_output_elements, num_input_elements);
+    launchExpand(hip_stream, static_cast<const float *>(input),
+                 static_cast<float *>(output), dims, broadcast, in_strides,
+                 rank, num_output_elements, num_input_elements);
     break;
   case HIP_DTYPE_INT32:
-    rc = launchExpand(hip_stream, static_cast<const int32_t *>(input),
-                      static_cast<int32_t *>(output), dims.data(),
-                      broadcast_stack, in_strides.data(), rank,
-                      num_output_elements, num_input_elements);
+    launchExpand(hip_stream, static_cast<const int32_t *>(input),
+                 static_cast<int32_t *>(output), dims, broadcast, in_strides,
+                 rank, num_output_elements, num_input_elements);
     break;
   // f64 reuses the int64 instantiation: the kernel only copies elements.
   case HIP_DTYPE_FLOAT64:
   case HIP_DTYPE_INT64:
-    rc = launchExpand(hip_stream, static_cast<const int64_t *>(input),
-                      static_cast<int64_t *>(output), dims.data(),
-                      broadcast_stack, in_strides.data(), rank,
-                      num_output_elements, num_input_elements);
+    launchExpand(hip_stream, static_cast<const int64_t *>(input),
+                 static_cast<int64_t *>(output), dims, broadcast, in_strides,
+                 rank, num_output_elements, num_input_elements);
     break;
   // Bitwise broadcast for 1-byte payloads (Equal/Mask outputs are uint8 or
   // bool / int8). int8 instantiation covers both since the kernel only
   // reads + writes 1-byte slots and never does arithmetic.
   case HIP_DTYPE_INT8:
   case HIP_DTYPE_UINT8:
-    rc = launchExpand(hip_stream, static_cast<const int8_t *>(input),
-                      static_cast<int8_t *>(output), dims.data(),
-                      broadcast_stack, in_strides.data(), rank,
-                      num_output_elements, num_input_elements);
+    launchExpand(hip_stream, static_cast<const int8_t *>(input),
+                 static_cast<int8_t *>(output), dims, broadcast, in_strides,
+                 rank, num_output_elements, num_input_elements);
     break;
   // 2-byte payloads. uint16 and bf16 reuse the int16 instantiation: the
   // kernel only copies elements and never does arithmetic. wrap_equal
@@ -384,18 +309,15 @@ extern "C" int hip_expand(void *stream, const void *input, void *output,
   case HIP_DTYPE_INT16:
   case HIP_DTYPE_UINT16:
   case HIP_DTYPE_BFLOAT16:
-    rc = launchExpand(hip_stream, static_cast<const int16_t *>(input),
-                      static_cast<int16_t *>(output), dims.data(),
-                      broadcast_stack, in_strides.data(), rank,
-                      num_output_elements, num_input_elements);
+    launchExpand(hip_stream, static_cast<const int16_t *>(input),
+                 static_cast<int16_t *>(output), dims, broadcast, in_strides,
+                 rank, num_output_elements, num_input_elements);
     break;
   default:
     fprintf(stderr, "[custom_kernels] hip_expand: unsupported dtype=%d\n",
             hip_dtype);
     return -1;
   }
-  if (rc != 0)
-    return rc;
 
   hipError_t err = hipGetLastError();
   if (err != hipSuccess) {
