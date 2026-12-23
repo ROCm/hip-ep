@@ -29,11 +29,19 @@ and the build tools are in different environments; prepare then needs
 
 import argparse
 import json
+import os
 from pathlib import Path
 import re
 import shutil
 import subprocess
 import tempfile
+
+from grid_library import GRID_LIBRARY, grid_library_command
+
+# On Windows the work directory and the compiler's temporary files get a name
+# the ANSI code page cannot represent, so every stage (compiler, tools, clang,
+# test host and grid library) also runs on UTF-8 paths.
+WORK_PREFIX = "hip loom device \u4e2d\u00e9 " if os.name == "nt" else "hip loom device "
 
 SKIP = 77
 DECODERS = Path(__file__).resolve().parents[3] / "lib/Loom/Formats/Formats.def"
@@ -281,10 +289,7 @@ def prepare(args, work, references, processor, units):
             [args.translate, "--mlir-to-llvmir", directory / "grid.mlir"]
             + ["-o", directory / "grid.ll"]
         )
-        run(
-            [args.clang, "-shared", "-fPIC", "-O2", directory / "grid.ll"]
-            + ["-o", directory / "grid.so"]
-        )
+        run(grid_library_command(args.clang, directory))
     (work / "cases.json").write_text(json.dumps(selected, indent=1))
 
 
@@ -334,7 +339,7 @@ def check(args, work, device):
     reached = set()
     for case in json.loads((work / "cases.json").read_text()):
         directory = work / case["directory"]
-        image, grid = directory / "image.bin", directory / "grid.so"
+        image, grid = directory / "image.bin", directory / GRID_LIBRARY
         shape = [case["n"], case["k"]]
         if case["oracle"] == "builtin":
             mode = ["run", image, grid, case["encoding"], case["storage"], *shape]
@@ -399,8 +404,12 @@ def main():
     args = parser.parse_args()
     if args.stage != "all" and not args.work:
         parser.error("--stage prepare/run needs --work")
-    with tempfile.TemporaryDirectory(prefix="hip loom device ") as scratch:
+    with tempfile.TemporaryDirectory(prefix=WORK_PREFIX) as scratch:
         work = (args.work or Path(scratch)).resolve()
+        if os.name == "nt" and not args.work:
+            temporary = work / "temp"
+            temporary.mkdir()
+            os.environ["TMP"] = os.environ["TEMP"] = str(temporary)
         if args.stage in ("all", "prepare"):
             # Optional dependencies first, then the GPU: either missing skips.
             references = load_references(args)
