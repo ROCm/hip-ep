@@ -3,34 +3,27 @@
 
 // RUN: hip-mlir-opt %s --split-input-file --hip-add-context-arg --convert-torch-to-hip --verify-diagnostics
 
-// The scatter kernel does not check its indices, so an index that is not
-// provably in bounds, or that may reach one element twice, must not lower.
-
-// An argmax over a longer axis than the scattered one can exceed it.
+// A literal index is checked at compile time, so one outside the axis, or two
+// that reach the same element of an overwriting scatter, must not lower.
 
 module {
-  func.func @argmax_axis_too_long(%scores: !torch.vtensor<[6,16],f32>, %zeros: !torch.vtensor<[6,8],f32>, %ones: !torch.vtensor<[6,1],f32>) -> !torch.vtensor<[6,8],f32> {
-    %minus_one = torch.constant.int -1
+  func.func @literal_out_of_bounds(%zeros: !torch.vtensor<[2,4],f32>, %src: !torch.vtensor<[2,1],f32>) -> !torch.vtensor<[2,4],f32> {
     %one = torch.constant.int 1
-    %false = torch.constant.bool false
-    %values, %indices = torch.aten.max.dim %scores, %minus_one, %false : !torch.vtensor<[6,16],f32>, !torch.int, !torch.bool -> !torch.vtensor<[6],f32>, !torch.vtensor<[6],si64>
-    %shape = torch.prim.ListConstruct %minus_one, %one : (!torch.int, !torch.int) -> !torch.list<int>
-    %column = torch.aten.view %indices, %shape : !torch.vtensor<[6],si64>, !torch.list<int> -> !torch.vtensor<[6,1],si64>
+    %index = torch.vtensor.literal(dense<[[1], [4]]> : tensor<2x1xsi64>) : !torch.vtensor<[2,1],si64>
     // expected-error@+1 {{failed to legalize operation 'torch.aten.scatter.src'}}
-    %r = torch.aten.scatter.src %zeros, %minus_one, %column, %ones : !torch.vtensor<[6,8],f32>, !torch.int, !torch.vtensor<[6,1],si64>, !torch.vtensor<[6,1],f32> -> !torch.vtensor<[6,8],f32>
-    return %r : !torch.vtensor<[6,8],f32>
+    %r = torch.aten.scatter.src %zeros, %one, %index, %src : !torch.vtensor<[2,4],f32>, !torch.int, !torch.vtensor<[2,1],si64>, !torch.vtensor<[2,1],f32> -> !torch.vtensor<[2,4],f32>
+    return %r : !torch.vtensor<[2,4],f32>
   }
 }
 
 // -----
 
-// An index that is a graph input has no bound at all.
-
 module {
-  func.func @unbounded_index(%column: !torch.vtensor<[6,1],si64>, %zeros: !torch.vtensor<[6,8],f32>, %ones: !torch.vtensor<[6,1],f32>) -> !torch.vtensor<[6,8],f32> {
-    %minus_one = torch.constant.int -1
+  func.func @literal_duplicate_destination(%zeros: !torch.vtensor<[2,4],f32>, %src: !torch.vtensor<[2,2],f32>) -> !torch.vtensor<[2,4],f32> {
+    %one = torch.constant.int 1
+    %index = torch.vtensor.literal(dense<[[2, 2], [0, 1]]> : tensor<2x2xsi64>) : !torch.vtensor<[2,2],si64>
     // expected-error@+1 {{failed to legalize operation 'torch.aten.scatter.src'}}
-    %r = torch.aten.scatter.src %zeros, %minus_one, %column, %ones : !torch.vtensor<[6,8],f32>, !torch.int, !torch.vtensor<[6,1],si64>, !torch.vtensor<[6,1],f32> -> !torch.vtensor<[6,8],f32>
-    return %r : !torch.vtensor<[6,8],f32>
+    %r = torch.aten.scatter.src %zeros, %one, %index, %src : !torch.vtensor<[2,4],f32>, !torch.int, !torch.vtensor<[2,2],si64>, !torch.vtensor<[2,2],f32> -> !torch.vtensor<[2,4],f32>
+    return %r : !torch.vtensor<[2,4],f32>
   }
 }

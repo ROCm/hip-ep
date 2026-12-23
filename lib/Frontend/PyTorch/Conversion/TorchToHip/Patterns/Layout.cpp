@@ -380,6 +380,50 @@ class SliceScatterLowering
   }
 };
 
+// select_scatter(x, src, dim, index) writes src into the slab of x at a
+// constant index of dim, which is a rank-reducing insert_slice.
+class SelectScatterLowering
+    : public OpConversionPattern<Torch::AtenSelectScatterOp> {
+  using OpConversionPattern::OpConversionPattern;
+
+  LogicalResult
+  matchAndRewrite(Torch::AtenSelectScatterOp op, OneToNOpAdaptor adaptor,
+                  ConversionPatternRewriter &rewriter) const override {
+    if (adaptor.getSelf().size() != 1 || adaptor.getSrc().size() != 1)
+      return failure();
+    Value input = adaptor.getSelf().front();
+    Value update = adaptor.getSrc().front();
+    auto source = staticTensor(input);
+    auto patch = staticTensor(update);
+    auto result =
+        getTypeConverter()->convertType<RankedTensorType>(op.getResult());
+    if (!source || !patch || source != result ||
+        source.getElementType() != patch.getElementType())
+      return rewriter.notifyMatchFailure(op, "requires static tensor types");
+    auto axis = getAxis(op.getDim(), source.getRank());
+    int64_t index;
+    if (failed(axis) ||
+        !matchPattern(op.getIndex(), Torch::m_TorchConstantInt(&index)))
+      return rewriter.notifyMatchFailure(op,
+                                         "requires an axis and constant index");
+    index = Torch::toPositiveDim(index, source.getDimSize(*axis));
+    SmallVector<int64_t> slabShape(source.getShape());
+    slabShape.erase(slabShape.begin() + *axis);
+    if (!Torch::isValidDim(index, source.getDimSize(*axis)) ||
+        slabShape != patch.getShape())
+      return rewriter.notifyMatchFailure(op, "invalid static scatter slab");
+    SmallVector<int64_t> sizes(source.getShape());
+    SmallVector<int64_t> offsets(source.getRank(), 0);
+    SmallVector<int64_t> strides(source.getRank(), 1);
+    sizes[*axis] = 1;
+    offsets[*axis] = index;
+    rewriter.replaceOpWithNewOp<tensor::InsertSliceOp>(
+        op, update, input, asIndexAttrs(rewriter, offsets),
+        asIndexAttrs(rewriter, sizes), asIndexAttrs(rewriter, strides));
+    return success();
+  }
+};
+
 class SelectLowering : public OpConversionPattern<Torch::AtenSelectIntOp> {
   using OpConversionPattern::OpConversionPattern;
 
@@ -1630,7 +1674,7 @@ void hip::pytorch::populateLayoutPatterns(RewritePatternSet &patterns,
   patterns.add<
       SingletonDimLowering<Torch::AtenUnsqueezeOp, true>,
       SingletonDimLowering<Torch::AtenSqueezeDimOp, false>, StaticSliceLowering,
-      SliceScatterLowering, SelectLowering,
+      SliceScatterLowering, SelectScatterLowering, SelectLowering,
       BroadcastLowering<Torch::AtenBroadcastToOp>,
       BroadcastLowering<Torch::AtenExpandOp>,
       BroadcastLowering<Torch::AtenExpandCopyOp>,

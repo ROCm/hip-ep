@@ -320,11 +320,77 @@ class BatchNormNoTrainingOperatorLowering
   }
 };
 
+// index_add(x, dim, index, source, alpha) and index_copy(x, dim, index, source)
+// with a vector index are scatter_add and scatter with that index viewed along
+// dim and expanded to the shape of source, the same-rank form scatter takes.
+template <bool Add>
+class IndexAlongDimOperatorLowering
+    : public OpConversionPattern<Torch::OperatorOp> {
+  using OpConversionPattern::OpConversionPattern;
+  LogicalResult
+  matchAndRewrite(Torch::OperatorOp op, OneToNOpAdaptor adaptor,
+                  ConversionPatternRewriter &rewriter) const override {
+    if (!hip::pytorch::matchAtenOperator(
+            op, Add ? "aten.index_add" : "aten.index_copy", Add ? 5 : 4, 1))
+      return failure();
+    Value self = op->getOperand(0), index = op->getOperand(2);
+    Value source = op->getOperand(3);
+    auto sourceType = staticTorchTensor(source);
+    auto indexType = staticTorchTensor(index);
+    int64_t dim;
+    if (!sourceType || !indexType || sourceType.getSizes().empty() ||
+        indexType.getSizes().size() != 1 ||
+        !matchPattern(op->getOperand(1), Torch::m_TorchConstantInt(&dim)))
+      return rewriter.notifyMatchFailure(
+          op, "requires a static vector index, source and constant dim");
+    int64_t rank = sourceType.getSizes().size();
+    dim = Torch::toPositiveDim(dim, rank);
+    if (!Torch::isValidDim(dim, rank) ||
+        indexType.getSizes()[0] != sourceType.getSizes()[dim])
+      return rewriter.notifyMatchFailure(
+          op, "index length must match the source along dim");
+
+    Location loc = op.getLoc();
+    auto sizeList = [&](ArrayRef<int64_t> sizes) -> Value {
+      SmallVector<Value> values;
+      for (int64_t size : sizes)
+        values.push_back(torchInt(rewriter, loc, size));
+      return Torch::PrimListConstructOp::create(
+          rewriter, loc, intListType(rewriter.getContext()), values);
+    };
+    SmallVector<int64_t> viewSizes(rank, 1);
+    viewSizes[dim] = indexType.getSizes()[0];
+    Value viewed = Torch::AtenViewOp::create(rewriter, loc,
+                                             withSizes(indexType, viewSizes),
+                                             index, sizeList(viewSizes));
+    Value expanded = Torch::AtenExpandOp::create(
+        rewriter, loc, withSizes(indexType, sourceType.getSizes()), viewed,
+        sizeList(sourceType.getSizes()), torchBool(rewriter, loc, false));
+    Type resultType = op->getResult(0).getType();
+    Value dimValue = torchInt(rewriter, loc, dim);
+    if constexpr (Add) {
+      int64_t unit;
+      Value alpha = op->getOperand(4);
+      if (!matchPattern(alpha, Torch::m_TorchConstantInt(&unit)) || unit != 1)
+        source = Torch::AtenMulScalarOp::create(rewriter, loc, sourceType,
+                                                source, alpha);
+      rewriter.replaceOpWithNewOp<Torch::AtenScatterAddOp>(
+          op, resultType, self, dimValue, expanded, source);
+    } else {
+      rewriter.replaceOpWithNewOp<Torch::AtenScatterSrcOp>(
+          op, resultType, self, dimValue, expanded, source);
+    }
+    return success();
+  }
+};
+
 } // namespace
 
 void mlir::hip::pytorch::populateOperatorDecompositionPatterns(
     RewritePatternSet &patterns, const TypeConverter &converter) {
   patterns.add<ConcatOperatorLowering, WeightNormOperatorLowering,
-               DiffOperatorLowering, BatchNormNoTrainingOperatorLowering>(
-      converter, patterns.getContext());
+               DiffOperatorLowering, BatchNormNoTrainingOperatorLowering,
+               IndexAlongDimOperatorLowering<true>,
+               IndexAlongDimOperatorLowering<false>>(converter,
+                                                     patterns.getContext());
 }

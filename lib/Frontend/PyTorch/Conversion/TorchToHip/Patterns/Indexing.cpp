@@ -523,6 +523,48 @@ class IndexSelectLowering
 // Literal indices make both Torch's bounds checks and inferred depth provable.
 class OneHotLowering : public OpConversionPattern<Torch::AtenOneHotOp> {
   using OpConversionPattern::OpConversionPattern;
+  // Indices known only at run time: one kernel writes the hot value at each
+  // index, and an index outside [0, depth) leaves a row of zeros where PyTorch
+  // raises, which a compiled graph cannot do. The depth must be given, as
+  // PyTorch infers it from the data otherwise.
+  LogicalResult lowerRuntime(Torch::AtenOneHotOp op, OpAdaptor adaptor,
+                             RankedTensorType indexType,
+                             RankedTensorType resultType,
+                             ConversionPatternRewriter &rewriter) const {
+    int64_t depth;
+    if (!isPositiveStatic(indexType) ||
+        !indexType.getElementType().isSignlessInteger(64) || !resultType ||
+        !resultType.hasStaticShape() ||
+        !resultType.getElementType().isSignlessInteger(64) ||
+        !matchPattern(op.getNumClasses(), Torch::m_TorchConstantInt(&depth)) ||
+        depth <= 0 || resultType.getRank() != indexType.getRank() + 1 ||
+        resultType.getShape().drop_back() != indexType.getShape() ||
+        resultType.getShape().back() != depth)
+      return rewriter.notifyMatchFailure(
+          op, "requires static i64 indices and a constant depth");
+    FailureOr<Value> ctxOrFailure = hip::getContextArg(op, rewriter);
+    if (failed(ctxOrFailure))
+      return failure();
+    Location loc = op.getLoc();
+    Type i64 = rewriter.getIntegerType(64);
+    auto depthType = RankedTensorType::get({}, i64);
+    auto valuesType = RankedTensorType::get({2}, i64);
+    Value depthValue = hip::ConstantOp::create(
+        rewriter, loc, depthType,
+        DenseIntElementsAttr::get(depthType, ArrayRef<int64_t>{depth}));
+    Value values = hip::ConstantOp::create(
+        rewriter, loc, valuesType,
+        DenseIntElementsAttr::get(valuesType, ArrayRef<int64_t>{0, 1}));
+    Value init =
+        tensor::EmptyOp::create(rewriter, loc, resultType.getShape(), i64);
+    rewriter.replaceOp(op, hip::OneHotOp::create(rewriter, loc, *ctxOrFailure,
+                                                 adaptor.getSelf(), depthValue,
+                                                 values, init,
+                                                 rewriter.getI64IntegerAttr(-1))
+                               ->getResults());
+    return success();
+  }
+
   LogicalResult
   matchAndRewrite(Torch::AtenOneHotOp op, OpAdaptor adaptor,
                   ConversionPatternRewriter &rewriter) const override {
@@ -532,8 +574,10 @@ class OneHotLowering : public OpConversionPattern<Torch::AtenOneHotOp> {
     auto literal = op.getSelf().getDefiningOp<Torch::ValueTensorLiteralOp>();
     auto indices = literal ? dyn_cast<DenseIntElementsAttr>(literal.getValue())
                            : DenseIntElementsAttr{};
+    if (!indices)
+      return lowerRuntime(op, adaptor, indexType, resultType, rewriter);
     int64_t depth;
-    if (!isPositiveStatic(indexType) || !indices ||
+    if (!isPositiveStatic(indexType) ||
         !indexType.getElementType().isSignlessInteger(64) || !resultType ||
         !resultType.hasStaticShape() ||
         !resultType.getElementType().isSignlessInteger(64) ||
@@ -699,11 +743,19 @@ std::optional<int64_t> argmaxExtent(Value index) {
   return std::nullopt;
 }
 
-class ScatterSrcLowering : public OpConversionPattern<Torch::AtenScatterSrcOp> {
-  using OpConversionPattern::OpConversionPattern;
+// scatter.src overwrites and scatter.add accumulates. The kernel wraps a
+// negative index and skips one outside the axis, so an index that is only known
+// at run time cannot write out of bounds. PyTorch raises for such an index,
+// which a compiled graph cannot do. Literal indices are still checked here, and
+// two writes to one element are only refused for the overwriting form: the
+// accumulating one adds atomically.
+template <typename TorchOp, bool Accumulate>
+class ScatterLowering : public OpConversionPattern<TorchOp> {
+  using Base = OpConversionPattern<TorchOp>;
+  using Base::Base;
 
   LogicalResult
-  matchAndRewrite(Torch::AtenScatterSrcOp op, OpAdaptor adaptor,
+  matchAndRewrite(TorchOp op, typename Base::OpAdaptor adaptor,
                   ConversionPatternRewriter &rewriter) const override {
     Value data = adaptor.getSelf(), index = adaptor.getIndex(),
           src = adaptor.getSrc();
@@ -711,8 +763,10 @@ class ScatterSrcLowering : public OpConversionPattern<Torch::AtenScatterSrcOp> {
     auto indexType = dyn_cast<RankedTensorType>(index.getType());
     auto srcType = dyn_cast<RankedTensorType>(src.getType());
     auto resultType =
-        getTypeConverter()->convertType<RankedTensorType>(op.getResult());
-    auto literal = op.getIndex().getDefiningOp<Torch::ValueTensorLiteralOp>();
+        this->getTypeConverter()->template convertType<RankedTensorType>(
+            op.getResult());
+    auto literal =
+        op.getIndex().template getDefiningOp<Torch::ValueTensorLiteralOp>();
     auto values = literal ? dyn_cast<DenseIntElementsAttr>(literal.getValue())
                           : DenseIntElementsAttr{};
     int64_t axis;
@@ -731,18 +785,6 @@ class ScatterSrcLowering : public OpConversionPattern<Torch::AtenScatterSrcOp> {
     axis = Torch::toPositiveDim(axis, dataType.getRank());
     if (!Torch::isValidDim(axis, dataType.getRank()))
       return rewriter.notifyMatchFailure(op, "axis out of range");
-    if (!values) {
-      // Without literal indices the scatter kernel's unchecked writes need
-      // another proof. Indices from an argmax over an axis no longer than the
-      // scattered one are in bounds, and with one index per scattered row no
-      // two writes can reach the same element.
-      std::optional<int64_t> bound = argmaxExtent(op.getIndex());
-      if (!bound || *bound > dataType.getDimSize(axis) ||
-          indexType.getDimSize(axis) != 1)
-        return rewriter.notifyMatchFailure(
-            op, "requires literal indices, or one argmax index per row "
-                "within the scattered axis");
-    }
     for (int64_t d = 0; d < dataType.getRank(); ++d)
       if (d != axis && indexType.getDimSize(d) > dataType.getDimSize(d))
         return rewriter.notifyMatchFailure(op, "index shape exceeds data");
@@ -770,7 +812,7 @@ class ScatterSrcLowering : public OpConversionPattern<Torch::AtenScatterSrcOp> {
           position /= indexType.getDimSize(d);
         }
         coordinate[axis] = value.getSExtValue();
-        if (!destinations.insert(coordinate).second)
+        if (!Accumulate && !destinations.insert(coordinate).second)
           return rewriter.notifyMatchFailure(op,
                                              "duplicate scatter destination");
       }
@@ -781,11 +823,12 @@ class ScatterSrcLowering : public OpConversionPattern<Torch::AtenScatterSrcOp> {
     Value context = *ctxOrFailure;
     Value init = tensor::EmptyOp::create(
         rewriter, op.getLoc(), dataType.getShape(), dataType.getElementType());
-    rewriter.replaceOp(op, hip::ScatterElementsOp::create(
-                               rewriter, op.getLoc(), context, data, index, src,
-                               init, rewriter.getI64IntegerAttr(axis),
-                               rewriter.getStringAttr("none"))
-                               ->getResults());
+    rewriter.replaceOp(op,
+                       hip::ScatterElementsOp::create(
+                           rewriter, op.getLoc(), context, data, index, src,
+                           init, rewriter.getI64IntegerAttr(axis),
+                           rewriter.getStringAttr(Accumulate ? "add" : "none"))
+                           ->getResults());
     return success();
   }
 };
@@ -1054,14 +1097,15 @@ void addIndexingTypeConversions(TypeConverter &converter) {
 
 void populateIndexingPatterns(RewritePatternSet &patterns,
                               const TypeConverter &converter) {
-  patterns
-      .add<TensorListLowering, IndexLowering<Torch::AtenIndexTensorOp>,
-           IndexLowering<Torch::AtenIndexTensorHackedTwinOp>,
-           GatherElementsLowering, IndexSelectLowering, OneHotLowering,
-           IndexPutLowering<Torch::AtenIndexPutOp>,
-           IndexPutLowering<Torch::AtenIndexPutHackedTwinOp>,
-           ScatterSrcLowering, NearestResizeLowering, NearestResizeVecLowering>(
-          converter, patterns.getContext());
+  patterns.add<TensorListLowering, IndexLowering<Torch::AtenIndexTensorOp>,
+               IndexLowering<Torch::AtenIndexTensorHackedTwinOp>,
+               GatherElementsLowering, IndexSelectLowering, OneHotLowering,
+               IndexPutLowering<Torch::AtenIndexPutOp>,
+               IndexPutLowering<Torch::AtenIndexPutHackedTwinOp>,
+               ScatterLowering<Torch::AtenScatterSrcOp, false>,
+               ScatterLowering<Torch::AtenScatterAddOp, true>,
+               NearestResizeLowering, NearestResizeVecLowering>(
+      converter, patterns.getContext());
 }
 
 } // namespace mlir::hip::pytorch

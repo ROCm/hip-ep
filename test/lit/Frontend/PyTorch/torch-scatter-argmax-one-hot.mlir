@@ -3,10 +3,8 @@
 
 // RUN: hip-mlir-opt %s --hip-add-context-arg --convert-torch-to-hip | FileCheck %s
 
-// A one-hot encoding scatters ones at the argmax of each row. The argmax of a
-// row is in bounds of an axis as long as the one it reduced, and a single index
-// per row cannot write the same element twice, so the scatter lowers without a
-// literal index.
+// A one-hot encoding scatters ones at the argmax of each row. The index is only
+// known at run time, which the bounds-checked scatter kernel accepts.
 
 // CHECK-LABEL: func.func @one_hot(
 // CHECK: hip.scatter_elements({{.*}}) ins({{.*}}, {{.*}}, {{.*}} : tensor<6x8xf32>, tensor<6x1xi64>, tensor<6x1xf32>) outs({{.*}} : tensor<6x8xf32>) {axis = 1 : i64} : tensor<6x8xf32>

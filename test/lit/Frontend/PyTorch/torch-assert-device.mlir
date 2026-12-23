@@ -16,3 +16,17 @@ func.func @cast_on_device(%x: !torch.vtensor<[2,3],f32>) -> !torch.vtensor<[2,3]
   "torch.aten._assert_tensor_metadata"(%x, %none, %none, %dtype, %device, %layout) : (!torch.vtensor<[2,3],f32>, !torch.none, !torch.none, !torch.int, !torch.Device, !torch.int) -> ()
   return %x : !torch.vtensor<[2,3],f32>
 }
+
+// The strided layout holds for a computed value as well.
+
+// CHECK-LABEL: func.func @cast_result_on_device(
+// CHECK-NOT: torch.aten._assert_tensor_metadata
+func.func @cast_result_on_device(%x: !torch.vtensor<[2,3],f32>) -> !torch.vtensor<[2,3],f32> {
+  %none = torch.constant.none
+  %dtype = torch.constant.int 6
+  %layout = torch.constant.int 0
+  %device = torch.constant.device "cuda:0"
+  %y = torch.aten.neg %x : !torch.vtensor<[2,3],f32> -> !torch.vtensor<[2,3],f32>
+  "torch.aten._assert_tensor_metadata"(%y, %none, %none, %dtype, %device, %layout) : (!torch.vtensor<[2,3],f32>, !torch.none, !torch.none, !torch.int, !torch.Device, !torch.int) -> ()
+  return %y : !torch.vtensor<[2,3],f32>
+}
