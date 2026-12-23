@@ -75,6 +75,12 @@ inferBroadcastShape(ArrayRef<ArrayRef<int64_t>> shapes,
 OpFoldResult reifyDimOrConstant(OpBuilder &b, Location loc, int64_t staticDim,
                                 Value source, int64_t sourceDim);
 
+/// tensor.empty for a DPS init of type `type`, taking any dynamic extent from
+/// `source`. The caller guarantees `source` has the same shape as `type`, so
+/// extents align positionally. The result keeps the encoding of `type`.
+Value createEmptyLike(OpBuilder &builder, Location loc, RankedTensorType type,
+                      Value source);
+
 /// Return the shape of the designated input for a shape-preserving operation.
 /// Keep static extents as attributes. Query dynamic extents with tensor.dim.
 /// FailureOr distinguishes failure from a valid rank-zero shape.

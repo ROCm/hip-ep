@@ -479,6 +479,7 @@ void mlir::hip::buildGgmlToHipPipeline(OpPassManager &pm,
   ConvertGgmlToHipPassOptions ggmlOptions;
   llvm::append_range(ggmlOptions.packedEncodings, getPackedMatmulEncodings());
   pm.addPass(createConvertGgmlToHipPass(ggmlOptions));
+  pm.addNestedPass<func::FuncOp>(createNormalizePass());
   buildOnnxToHipPipelineTail(pm, options, fs);
 }
 #endif
@@ -541,6 +542,10 @@ void mlir::hip::buildOnnxToHipPipelineHead(OpPassManager &pm, bool demoteF64) {
                          ::hip::compiler::PipelineSlot::AfterOnnxLoopOutline);
 
   pm.addPass(createConvertOnnxToHipPass());
+  // Frontend-neutral rewrites, right after conversion: a plugin frontend
+  // converts at the AfterOnnxLoopOutline slot above, so its hip IR gets them
+  // here too.
+  pm.addNestedPass<func::FuncOp>(createNormalizePass());
   // Turn a nearest upsample written as reshapes, broadcasts and transposes
   // into one hip.resize, before either flow fuses around its parts.
   pm.addNestedPass<func::FuncOp>(createRecognizeNearestUpsamplePass());

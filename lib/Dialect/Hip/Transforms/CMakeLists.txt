@@ -82,6 +82,8 @@ add_library(HipDialectTransforms STATIC
   WinogradConv.cpp
   WinogradGuardInputs.cpp
   MaterializeHostScalars.cpp
+  Normalize.cpp
+  normalize_pattern/decompose_constant_pow.cpp
   OptimizeMemRefs.cpp
   Pipelines.cpp
   PoolAllocs.cpp
