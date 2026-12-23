@@ -54,7 +54,8 @@ Value throughReshapes(Value value) {
 int64_t tensorBytes(Value value) {
   auto type = dyn_cast<RankedTensorType>(value.getType());
   if (!type || type.getEncoding() || !type.hasStaticShape() ||
-      !type.getElementType().isIntOrFloat() || type.getElementTypeBitWidth() % 8)
+      !type.getElementType().isIntOrFloat() ||
+      type.getElementTypeBitWidth() % 8)
     return 0;
   return type.getNumElements() * type.getElementTypeBitWidth() / 8;
 }
@@ -169,7 +170,7 @@ Value extentAtStart(OpBuilder &builder, Value size, Operation *start) {
       return {};
     if (!type.isDynamicDim(axis))
       return arith::ConstantIndexOp::create(builder, dim.getLoc(),
-                                             type.getDimSize(axis));
+                                            type.getDimSize(axis));
     if (available(source))
       return tensor::DimOp::create(builder, dim.getLoc(), source, axis);
     if (auto expand = source.getDefiningOp<tensor::ExpandShapeOp>()) {
@@ -190,8 +191,8 @@ Value extentAtStart(OpBuilder &builder, Value size, Operation *start) {
 Value activationRows(OpBuilder &builder, Operation *projection,
                      Operation *start, Location loc) {
   Value activation = activationOf(projection);
-  auto type =
-      activation ? dyn_cast<RankedTensorType>(activation.getType()) : RankedTensorType{};
+  auto type = activation ? dyn_cast<RankedTensorType>(activation.getType())
+                         : RankedTensorType{};
   if (!type || type.getRank() < 1 || type.isDynamicDim(type.getRank() - 1))
     return {};
   const int64_t width = type.getShape().back();
@@ -205,7 +206,8 @@ Value activationRows(OpBuilder &builder, Operation *projection,
     auto dps = dyn_cast<DestinationStyleOpInterface>(result.getOwner());
     if (!dps || result.getResultNumber() >= dps.getNumDpsInits())
       break;
-    root = throughReshapes(dps.getDpsInitOperand(result.getResultNumber())->get());
+    root =
+        throughReshapes(dps.getDpsInitOperand(result.getResultNumber())->get());
   }
   auto view = root.getDefiningOp<tensor::EmptyOp>();
   auto rootType = dyn_cast<RankedTensorType>(root.getType());
@@ -244,7 +246,8 @@ Value activationRows(OpBuilder &builder, Operation *projection,
 Value attentionBytes(OpBuilder &builder, TokenMajorGqaOp attention,
                      Location loc) {
   auto keyType = dyn_cast<RankedTensorType>(attention.getKeyCache().getType());
-  auto valueType = dyn_cast<RankedTensorType>(attention.getValueCache().getType());
+  auto valueType =
+      dyn_cast<RankedTensorType>(attention.getValueCache().getType());
   auto maskType = dyn_cast<RankedTensorType>(attention.getMask().getType());
   if (!keyType || !valueType || !maskType || keyType.getRank() != 4 ||
       valueType.getRank() != 4 || maskType.getRank() < 1)
