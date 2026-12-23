@@ -745,7 +745,10 @@ void mlir::hip::addRocMlirFusionPasses(
   pm.addNestedPass<func::FuncOp>(createMergeSiblingMatmulsPass());
   if (winograd) {
     WinogradConvPassOptions winogradOptions;
+    winogradOptions.viewRead = extra.winogradViewRead;
+    winogradOptions.viewMinSpatial = extra.winogradViewMinSpatial;
     winogradOptions.layoutParams = extra.layoutParams;
+    winogradOptions.channelsLastGate = extra.winogradChannelsLastGate;
     pm.addNestedPass<func::FuncOp>(createWinogradConvPass(winogradOptions));
   }
   pm.addNestedPass<func::FuncOp>(createRocMlirMaxPoolAsViewsPass());
@@ -798,7 +801,11 @@ void mlir::hip::buildRocMlirFusionPipeline(
   RocMlirChannelsLastPassOptions channelsLast;
   channelsLast.minSpatial = options.channelsLastMinSpatial;
   channelsLast.kyxc = options.channelsLastKyxc;
+  channelsLast.winogradStore = options.channelsLastWinogradStore;
   channelsLast.padCarrier = options.channelsLastPadCarrier;
+  channelsLast.layoutParams = options.channelsLastLayoutParams;
+  channelsLast.winogradLoad = options.channelsLastWinogradLoad;
+  channelsLast.winogradViewLoad = options.channelsLastWinogradViewLoad;
   channelsLast.resizeCarrier = options.channelsLastResizeCarrier;
   channelsLast.poolCarrier = options.channelsLastPoolCarrier;
   channelsLast.commuteViews = options.channelsLastCommuteViews;

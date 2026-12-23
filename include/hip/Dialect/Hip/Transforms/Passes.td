@@ -584,8 +584,28 @@ def RocMlirChannelsLastPass
                "only these are stored channels-last">,
     Option<"vectorBytes", "vector-bytes", "int64_t", /*default=*/"16",
            "Bytes of one vector load; channels must fill whole loads">,
+    Option<"winogradStore", "winograd-store", "bool", /*default=*/"false",
+           "A hip.winograd_conv with a bias and K % 8 == 0, read only by "
+           "convolution kernels, stores its result channels-last "
+           "(output_nhwc); with a residual, when the residual is "
+           "channels-last too">,
+    Option<"layoutParams", "layout-params", "std::string",
+           /*default=*/"\"none\"",
+           "The parameter set winograd-load=params reads: an arch name or a "
+           "key of the table in ConvLayoutParams.cpp">,
+    Option<"winogradLoad", "winograd-load", "std::string",
+           /*default=*/"\"off\"",
+           "The shape-class hip.winograd_conv ops that read a channels-last "
+           "tensor channels-last (input_nhwc): off; params, the load list "
+           "of layout-params; <channels>[:all], at most that many channels "
+           "behind a producer that is not a Winograd conv, with :all behind "
+           "any">,
     Option<"verbose", "verbose", "bool", /*default=*/"false",
            "Print the conv inputs that stay channels-first, by reason">,
+    Option<"winogradViewLoad", "winograd-view-load", "bool",
+           /*default=*/"false",
+           "A hip.winograd_conv with input_view d2s reads its source "
+           "channels-last (input_nhwc)">,
     Option<"padCarrier", "pad-carrier", "bool", /*default=*/"false",
            "A hip.pad with compile-time pads between chain members reads "
            "and writes channels-last">,
@@ -717,8 +737,14 @@ def WinogradConvPass : Pass<"hip-winograd-conv", "mlir::func::FuncOp"> {
     (isProfitable) says the Winograd kernel is faster: a channel/spatial-size
     heuristic without the band of large channel counts at small spatial
     sizes, where the tuned rocMLIR conv wins. The gate is data: the clause
-    list of the parameter set that `layout-params` names
-    (`ConvLayoutParams.h`). A conv that reads an upsample,
+    lists of the parameter set that `layout-params` names
+    (`ConvLayoutParams.h`). With `channels-last-gate` the set's lists for
+    the channels-last layout are read, where the rocMLIR conv reads
+    channels-last and the Winograd kernel has channels-last forms; a set
+    without them keeps its channels-first gate. A conv whose input is known
+    to stay channels-first (a graph input, a concat result, a tensor a concat
+    copies or the function returns, a tensor below `view-min-spatial`) is
+    judged by the set's channels-first list. A conv that reads an upsample,
     transpose, reshape or slice is left alone: a rocMLIR conv reads those as
     views.
 
@@ -739,6 +765,16 @@ def WinogradConvPass : Pass<"hip-winograd-conv", "mlir::func::FuncOp"> {
     A conv whose every reader is a `tensor.extract_slice` (a merged sibling
     group) stays on rocMLIR.
 
+    With `view-read`, a conv in the shape class whose input is the
+    DepthToSpace (blocksize 2, DCR) or the nearest 2x upsample of a tensor S,
+    directly or through one `hip.leaky_relu`, becomes a `hip.winograd_conv`
+    with `input_view` that reads S (the LeakyRelu then runs on S); it takes no
+    residual. The view's ops go away when nothing else reads them. A
+    DepthToSpace is read in place only when `hip-rocmlir-channels-last` will
+    store S channels-last (S is the single-reader result of a conv, C a
+    multiple of 8, at least `view-min-spatial` large; a Winograd producer in
+    the shape class): from a packed S the read costs twice the loads.
+
     The op leaves this pass without a configuration (`waves` 0): the
     compiler later picks the compiled instance by the shape rule
     (pickWinogradInstance). The pass runs first in the rocMLIR fusion passes
@@ -748,11 +784,24 @@ def WinogradConvPass : Pass<"hip-winograd-conv", "mlir::func::FuncOp"> {
     Option<"fuseResidual", "fuse-residual", "bool", /*default=*/"true",
            "Take a residual add (with an optional scale before it and an "
            "activation after it) into the op">,
+    Option<"viewRead", "view-read", "std::string", /*default=*/"\"\"",
+           "Comma-separated kinds of conv inputs the kernel reads in place "
+           "from the source of a view: d2s (DepthToSpace, blocksize 2, DCR), "
+           "up2 (nearest 2x upsample), and linear (a resize that is not a "
+           "repeat view counts as a producer, not a view); 1 or all: every "
+           "kind. Empty: a conv behind any of these stays a rocMLIR conv">,
+    Option<"viewMinSpatial", "view-min-spatial", "int64_t", /*default=*/"0",
+           "The smallest height x width of a d2s source (the channels-last "
+           "layout's min-spatial)">,
     Option<"layoutParams", "layout-params", "std::string",
            /*default=*/"\"none\"",
            "The parameter set of the gate: an arch name or a key of the "
            "table in ConvLayoutParams.cpp; none: the set of an arch without "
-           "a fit">
+           "a fit">,
+    Option<"channelsLastGate", "channels-last-gate", "bool",
+           /*default=*/"false",
+           "The channels-last layout is on: the gate reads the set's lists "
+           "for that layout">
   ];
   let dependentDialects = ["mlir::hip::HipDialect"];
 }

@@ -9,6 +9,8 @@
 #ifndef HIP_DIALECT_TRANSFORMS_ROCMLIRCHANNELSLAST_H
 #define HIP_DIALECT_TRANSFORMS_ROCMLIRCHANNELSLAST_H
 
+#include "hip/Dialect/Hip/Transforms/ConvLayoutParams.h"
+
 #include "mlir/IR/BuiltinOps.h"
 #include "mlir/Support/LLVM.h"
 
@@ -31,6 +33,35 @@ struct RocMlirChannelsLastOptions {
   // The width of one vector load in bytes. The channel count of a candidate
   // must fill whole loads: channels * element bytes % vectorBytes == 0.
   int64_t vectorBytes = 16;
+  // Winograd convs start chains: a hip.winograd_conv in the class of the
+  // channels-last store instances (a bias and K a multiple of 8, no view
+  // read; with a fused residual, a residual that is stored channels-last
+  // too) whose result only convolution kernels read stores it [N, H, W, K]
+  // (output_nhwc), at the cost of its channels-first store. Off: a Winograd
+  // conv ends every chain.
+  bool winogradStore = false;
+  // The parameter set that picks the instance of a Winograd conv. A conv
+  // takes the store or the load form only when that leaves it on the
+  // instance of its channels-first form (winogradFormKeepsInstance).
+  const ConvLayoutParams *instanceParams = &convLayoutParamsNone();
+  // Winograd convs continue chains: a hip.winograd_conv in the same shape
+  // class that reads a channels-last candidate as its input, with C a
+  // multiple of 8 and a shape the rule's clause list admits, loads it
+  // [N, H, W, C] (input_nhwc) instead of ending the chain. A conv the rule
+  // does not admit refuses the tensor and it stays channels-first, as
+  // without a list (off). The list is per arch (ConvLayoutParams.h): the
+  // 8-channel vector load wins for few channels and on small images and
+  // loses for many channels on large ones. Unless the rule says
+  // behindWinograd, the load is offered only behind a producer that is not
+  // a Winograd conv (a convolution kernel, directly or through carriers).
+  WinogradLoadRule winogradLoad;
+  // A hip.winograd_conv that reads a DepthToSpace source in place
+  // (input_view "d2s", C % 8 == 0) takes the source channels-last: the conv
+  // input's channels of one position are then contiguous in the source, one
+  // vector load instead of loads from four planes per channel. Neither the
+  // channel limit nor the producer rule above applies: the alternative here
+  // is the packed view read, not a row load. Off: such a conv ends the chain.
+  bool winogradViewLoad = false;
   // Print where the chains end: the tensors a convolution reads that stay
   // channels-first, counted by reason (stderr, "[channels-last] ...").
   bool verbose = false;

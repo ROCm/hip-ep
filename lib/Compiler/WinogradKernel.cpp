@@ -29,7 +29,8 @@ namespace mlir::hip {
 bool winogradKernelSupportsArch(llvm::StringRef arch) {
   // The gfx11 archs whose slices have the instances
   // (lib/Runtime/Kernels/CMakeLists.txt): gfx1151 with the gfx11 WMMA format,
-  // gfx117x with the gfx12 one.
+  // gfx117x with the gfx12 one (Winograd opt-in there: the layout-only
+  // parameter set, ConvLayoutParams.cpp).
   static constexpr llvm::StringLiteral kGfx11[] = {"gfx1151", "gfx1170",
                                                    "gfx1171", "gfx1172"};
   return llvm::is_contained(kGfx11, arch) || arch.starts_with("gfx12");
@@ -42,8 +43,9 @@ WinogradConfig pickWinogradInstance(const ConvLayoutParams &params, int64_t n,
   // shapes that the gate admits: four waves with fold-at-end and the T store
   // win on nearly every shape, including small C over a large image. Eight
   // waves with fold-at-end win when the work per output tile times the tile
-  // count is large (N * C * K from the arch's eightWaveWork up). The raw filter
-  // store (8 waves, full transform) lost to fold-at-end on every timed gfx1151
+  // count is large (N * C * K from the arch's eightWaveWork up). The raw
+  // filter store
+  // (8 waves, full transform) lost to fold-at-end on every timed gfx1151
   // shape, so it is not instantiated; the kernel keeps its code path, and it
   // can be instantiated again if gfx12 timings show it winning. Every
   // configuration returned here must be one of the instances compiled in
@@ -61,13 +63,15 @@ namespace {
 // 4,1,0 for any C, 8,1,0 for C a multiple of 16 (the residual shape class is
 // WinogradConvOp::isResidualClass).
 bool hasResidualInstance(const WinogradConfig &c, int64_t channels) {
-  if (!c.foldAtEnd || c.fullTransform)
-    return false;
-  return c.waves == 4 || (c.waves == 8 && channels % 16 == 0);
+  return hasResidualClassInstance(c.waves, c.foldAtEnd, c.fullTransform,
+                                  channels);
 }
 
 // A residual conv's configuration: `c` when it has a residual instance, else
-// 4,1,0, the one the runtime falls back to for the T store.
+// 4,1,0, the one the runtime falls back to for the T store. Only a residual
+// conv and the odd class reach the fallback: a conv takes a layout or view
+// form only with a residual instance for its own configuration
+// (winogradFormKeepsInstance, where the form is decided).
 WinogradConfig residualConfig(const WinogradConfig &c, int64_t channels) {
   return hasResidualInstance(c, channels) ? c : WinogradConfig{};
 }
@@ -75,12 +79,18 @@ WinogradConfig residualConfig(const WinogradConfig &c, int64_t channels) {
 } // namespace
 
 void assignWinogradConfigs(ModuleOp module, const ConvLayoutParams &params,
-                           llvm::raw_ostream *log) {
+                           bool oddClass, llvm::raw_ostream *log) {
   MLIRContext *ctx = module.getContext();
   Type i64 = IntegerType::get(ctx, 64);
   llvm::StringSet<> logged;
+  unsigned convs = 0, inputNhwc = 0, outputNhwc = 0, inputView = 0;
   module.walk([&](WinogradConvOp op) {
-    auto x = cast<ShapedType>(op.getInput().getType()).getShape();
+    ++convs;
+    inputNhwc += op.getInputNhwc() ? 1 : 0;
+    outputNhwc += op.getOutputNhwc() ? 1 : 0;
+    // [N, C, H, W] of the input, however it is stored.
+    SmallVector<int64_t, 4> x = op.getConvInputShape();
+    inputView += op.getInputView() != "none" ? 1 : 0;
     const int64_t k = cast<ShapedType>(op.getWeights().getType()).getDimSize(0);
     // A configuration already on the op (waves != 0) stays; the rest take
     // the rule's.
@@ -92,9 +102,17 @@ void assignWinogradConfigs(ModuleOp module, const ConvLayoutParams &params,
     } else {
       config = pickWinogradInstance(params, x[0], x[1], k, x[2], x[3]);
     }
-    // A residual conv runs a residual instance.
-    if (op.getResidual())
+    // A residual conv runs a residual instance. The channels-last store and
+    // load and the odd class have instances for the same configurations.
+    const bool odd = x[2] % 2 != 0 || x[3] % 2 != 0;
+    const bool oddInstance =
+        oddClass && odd && !op.getResidual() &&
+        WinogradConvOp::isLayoutClass(static_cast<bool>(op.getBias()), k);
+    if (op.getResidual() || op.getOutputNhwc() || op.getInputNhwc() ||
+        op.getInputView() != "none" || oddInstance)
       config = residualConfig(config, x[1]);
+    if (oddInstance)
+      op.setOddClassAttr(BoolAttr::get(ctx, true));
     op.setShapeClassAttr(BoolAttr::get(ctx, true));
     op.setWavesAttr(IntegerAttr::get(i64, config.waves));
     op.setFoldAtEndAttr(BoolAttr::get(ctx, config.foldAtEnd));
@@ -112,6 +130,10 @@ void assignWinogradConfigs(ModuleOp module, const ConvLayoutParams &params,
     if (logged.insert(line).second)
       *log << line << "\n";
   });
+  if (log && convs)
+    *log << llvm::formatv("[winograd] layout: {0} convs, {1} input_nhwc, {2} "
+                          "output_nhwc, {3} input_view\n",
+                          convs, inputNhwc, outputNhwc, inputView);
 }
 
 } // namespace mlir::hip
