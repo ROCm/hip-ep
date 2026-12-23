@@ -302,11 +302,10 @@ hipdnn_ep_op_state_construct_packed_matmul(RuntimeState *state, int32_t slot) {
   hipdnn_ep_op_state_set(state, slot, PackedState::create().release());
   return 0;
 }
-extern "C" int32_t wrap_packed_matmul(RuntimeState *state, int32_t slot,
-                                      const void *image, int64_t size,
-                                      GridFunction grid, void *activation,
-                                      void *weights, void *output, int64_t rows,
-                                      int64_t destRows) {
+extern "C" HIPDNN_EP_RT_EXPORT int32_t wrap_packed_matmul(
+    RuntimeState *state, int32_t slot, const void *image, int64_t size,
+    GridFunction grid, void *activation, void *weights, void *output,
+    int64_t rows, int64_t destRows) {
   auto *packed = PackedState::get_op_state(state, slot);
   bool launched = false;
   if (!packed)

@@ -354,19 +354,23 @@ class ViewLowering : public OpConversionPattern<TorchOp> {
       return rewriter.notifyMatchFailure(op, "requires a constant size list");
 
     bool inferred = false;
+    int64_t specifiedCount = 1;
     for (auto [size, extent] : llvm::zip_equal(sizes, resultType.getShape())) {
-      if (size == -1 && !inferred)
+      if (size == -1 && !inferred) {
         inferred = true;
-      else if (size != extent)
+        continue;
+      }
+      if (size != extent)
         return rewriter.notifyMatchFailure(
             op, "size list disagrees with the result shape");
+      specifiedCount *= size;
     }
 
-    // With no elements, any extent satisfies a -1 entry, so the result shape
-    // cannot be inferred from the size list.
-    if (inferred && *elementCount == 0)
+    // A -1 entry is the element count divided by the other extents. When they
+    // multiply to zero, any extent satisfies it, so PyTorch rejects it too.
+    if (inferred && specifiedCount == 0)
       return rewriter.notifyMatchFailure(
-          op, "cannot infer a -1 extent of an empty tensor");
+          op, "cannot infer a -1 extent next to a zero extent");
 
     if (inputType == resultType) {
       rewriter.replaceOp(op, input);

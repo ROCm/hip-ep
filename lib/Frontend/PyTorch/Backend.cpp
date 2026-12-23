@@ -750,6 +750,9 @@ void concreteDescriptors(const hipep_pytorch_executable &executable,
   for (auto &desc : inputs) {
     std::copy(inputSizes, inputSizes + desc.sizes.size(), desc.sizes.begin());
     inputSizes += desc.sizes.size();
+    if (!fitsInBytes(desc))
+      throw std::invalid_argument(
+          "a PyTorch input is too large for these input sizes");
     setContiguousStrides(desc);
   }
   outputs = executable.outputs;
@@ -904,6 +907,12 @@ const char *hipep_pytorch_capabilities_json(void) {
 
 uint32_t hipep_pytorch_abi_version(void) { return HIPEP_PYTORCH_ABI_VERSION; }
 
+} // extern "C"
+
+// The helpers below throw. They must have C++ linkage: MSVC's /EHsc assumes a
+// function with C linkage never throws, so an exception escaping one would
+// terminate the process instead of reaching the catch blocks of the exported
+// functions.
 namespace {
 
 // The compiler passes and the JIT code generation recurse once per link of a
@@ -1001,6 +1010,8 @@ void runOnLargeStack(llvm::function_ref<void()> function) {
 }
 
 } // namespace
+
+extern "C" {
 
 int32_t hipep_pytorch_compile_mlir(const char *data, size_t size,
                                    int32_t device, const char *options_json,

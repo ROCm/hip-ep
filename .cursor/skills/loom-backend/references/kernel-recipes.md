@@ -13,7 +13,7 @@ Licensed under the MIT License.
 | `.../matmul/kernels/` | launchable kernels: row kernels (`rows_f32*.loom`, `rows_f16*.loom`) and WMMA tiles (`wmma_rows_f32*.loom`, `wmma_f16*.loom`) |
 | `.../matmul/cores/` | shared contractions: block dots, IQ dots (`iq_dot`, `iq_group_dot`, `iq2_codebook`), WMMA cores |
 | `.../matmul/schedules/` | templates with neutral defaults (`packed_rdna.loom`, `packed_preferences.loom`) and decode preferences |
-| `Ops/MatmulPacked/Tuning/<target>.rules.loom` | the target's measured overrides of those templates |
+| `Ops/MatmulPacked/Schedules/<target>.rules.loom` | the target's measured overrides of those templates |
 | `Formats/Formats.def`, `Formats/Recipes/quantization/ggml/` | format registry, decoders (`packet.loom`, `iq.loom`, `k_blocks.loom`, ...) and capability declarations (`capabilities.loom`) |
 | `Targets/Recipes/targets/` | wave size, hardware facts, grid limits per processor |
 
@@ -28,7 +28,7 @@ away, so each compiled kernel contains only its selected path.
    path for decoders that don't declare the capability.
 2. Gate it with a template declared in `packed_rdna.loom` whose default keeps
    today's behavior, and enable it in the target's rules file (for example
-   `template.def<...> priority(2)` in `Tuning/gfx1151.rules.loom`). Other
+   `template.def<...> priority(2)` in `Schedules/gfx1151.rules.loom`). Other
    targets then compile exactly what they did before; RDNA4's owner enables it
    for gfx1201 after timing it there.
 3. Prove scope with a census (see performance-validation.md): only the
