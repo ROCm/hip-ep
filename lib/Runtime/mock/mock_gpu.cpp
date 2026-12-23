@@ -116,6 +116,11 @@ extern "C" hipError_t hipEventSynchronize(hipEvent_t event) {
   return hipSuccess;
 }
 
+extern "C" hipError_t hipEventQuery(hipEvent_t event) {
+  (void)event;
+  return hipSuccess;
+}
+
 extern "C" hipError_t hipEventElapsedTime(float *ms, hipEvent_t start,
                                           hipEvent_t stop) {
   (void)start;
@@ -474,7 +479,7 @@ int wrap_hipblasLtGemm(void *handle, void *stream, int64_t m, int64_t n,
 
 int wrap_hipblasLtMatmul(RuntimeState *state, int op_state_slot, const void *A,
                          const void *B, void *output, int64_t M, int64_t N,
-                         int64_t K, int64_t batch_count, int64_t elem_size,
+                         int64_t K, int64_t batch_count, int64_t data_type,
                          int64_t b_batch_stride, int64_t transA,
                          int64_t transB) {
   (void)b_batch_stride;
@@ -485,11 +490,20 @@ int wrap_hipblasLtMatmul(RuntimeState *state, int op_state_slot, const void *A,
     fprintf(stderr, "Invalid state in wrap_hipblasLtMatmul\n");
     return -1;
   }
+  // Same types as the real runtime, so a mock run cannot pass one it rejects.
+  if (data_type != HIPDNN_EP_DATATYPE_FLOAT &&
+      data_type != HIPDNN_EP_DATATYPE_HALF &&
+      data_type != HIPDNN_EP_DATATYPE_BFLOAT16) {
+    fprintf(stderr, "wrap_hipblasLtMatmul: unsupported data_type %s (%lld)\n",
+            hipdnn_ep_datatype_name(data_type), (long long)data_type);
+    return -1;
+  }
 
   MOCK_PRINT("[MOCK] wrap_hipblasLtMatmul(M=%lld, N=%lld, K=%lld, "
-             "batch=%lld, elem_size=%lld, transA=%lld, transB=%lld)\n",
+             "batch=%lld, data_type=%s, transA=%lld, transB=%lld)\n",
              (long long)M, (long long)N, (long long)K, (long long)batch_count,
-             (long long)elem_size, (long long)transA, (long long)transB);
+             hipdnn_ep_datatype_name(data_type), (long long)transA,
+             (long long)transB);
 
   return 0;
 }
@@ -1169,6 +1183,36 @@ int wrap_kquant_mul_mat_id_weighted_sum_q8_1(
   return 0;
 }
 
+int wrap_set_rows(RuntimeState *state, const float *rows, const void *indices,
+                  const void *destination, void *output, int64_t tokens,
+                  int64_t width, int64_t capacity, int64_t state_bytes,
+                  int64_t index_bytes, const float *cos, const float *sin,
+                  const float *norm, int64_t norm_width, float epsilon,
+                  int64_t interleaved, int64_t rope_heads, int64_t rotary_dim) {
+  (void)state_bytes, (void)index_bytes, (void)cos, (void)sin, (void)norm,
+      (void)norm_width, (void)epsilon, (void)interleaved, (void)rope_heads,
+      (void)rotary_dim;
+  if (!state || !rows || !indices || !destination || !output)
+    return -1;
+  MOCK_PRINT("[MOCK] wrap_set_rows(tokens=%lld, width=%lld, capacity=%lld)\n",
+             (long long)tokens, (long long)width, (long long)capacity);
+  return 0;
+}
+
+int wrap_head_norm_rope(RuntimeState *state, const float *rows, float *output,
+                        int64_t tokens, int64_t width, const float *cos,
+                        const float *sin, const float *norm, int64_t norm_width,
+                        float epsilon, float scale, int64_t interleaved,
+                        int64_t rope_heads, int64_t rotary_dim) {
+  (void)cos, (void)sin, (void)norm, (void)norm_width, (void)epsilon,
+      (void)scale, (void)interleaved, (void)rope_heads, (void)rotary_dim;
+  if (!state || !rows || !output)
+    return -1;
+  MOCK_PRINT("[MOCK] wrap_head_norm_rope(tokens=%lld, width=%lld)\n",
+             (long long)tokens, (long long)width);
+  return 0;
+}
+
 int wrap_gated_delta_net_ggml(RuntimeState *state, const float *query,
                               const float *key, const float *value,
                               const float *gate, const float *beta,
@@ -1255,6 +1299,75 @@ int wrap_kquant_swiglu_q8_1(
     return -1;
   MOCK_PRINT("[MOCK] wrap_kquant_swiglu_q8_1(M=%lld, N=%lld, K=%lld)\n",
              (long long)q8_dim2, (long long)N, (long long)K);
+  return 0;
+}
+
+int wrap_ssm_conv_ggml_cache(RuntimeState *state, const float *x,
+                             const float *weights, const float *conv_state,
+                             float *output, float *new_state, int64_t tokens,
+                             int64_t channels, int64_t kernel,
+                             int64_t activation, const float *bias) {
+  (void)activation, (void)bias;
+  if (!state || !x || !weights || !conv_state || !output || !new_state)
+    return -1;
+  MOCK_PRINT("[MOCK] wrap_ssm_conv_ggml_cache(tokens=%lld, channels=%lld, "
+             "kernel=%lld)\n",
+             (long long)tokens, (long long)channels, (long long)kernel);
+  return 0;
+}
+
+int wrap_gated_delta_net_ggml_packed(RuntimeState *state, const float *qkv,
+                                     const float *alpha, const float *beta,
+                                     const float *dt_bias, const float *a,
+                                     const float *rule_state, float *output,
+                                     float *new_state, int64_t tokens,
+                                     int64_t heads_qk, int64_t heads_v,
+                                     int64_t head_size, float norm_epsilon) {
+  (void)heads_qk, (void)head_size, (void)norm_epsilon;
+  if (!state || !qkv || !alpha || !beta || !dt_bias || !a || !rule_state ||
+      !output || !new_state)
+    return -1;
+  MOCK_PRINT("[MOCK] wrap_gated_delta_net_ggml_packed(tokens=%lld, Hv=%lld)\n",
+             (long long)tokens, (long long)heads_v);
+  return 0;
+}
+int wrap_lightning_indexer(RuntimeState *state, const float *q, const void *k,
+                           const float *weights, const void *mask,
+                           float *output, int64_t tokens, int64_t heads,
+                           int64_t width, int64_t keys, int64_t mask_rows,
+                           int64_t k_bytes, int64_t mask_bytes) {
+  (void)mask_rows, (void)k_bytes, (void)mask_bytes;
+  if (!state || !q || !k || !weights || !mask || !output)
+    return -1;
+  MOCK_PRINT("[MOCK] wrap_lightning_indexer(tokens=%lld, heads=%lld, "
+             "width=%lld, keys=%lld)\n",
+             (long long)tokens, (long long)heads, (long long)width,
+             (long long)keys);
+  return 0;
+}
+
+int wrap_select_top_k(RuntimeState *state, const float *input, int32_t *output,
+                      int64_t rows, int64_t n, int64_t k) {
+  if (!state || !input || !output)
+    return -1;
+  MOCK_PRINT("[MOCK] wrap_select_top_k(rows=%lld, n=%lld, k=%lld)\n",
+             (long long)rows, (long long)n, (long long)k);
+  return 0;
+}
+
+int wrap_top_k_mask(RuntimeState *state, const void *mask, const int32_t *top_k,
+                    void *output, int64_t rows, int64_t cells,
+                    int64_t mask_rows, int64_t picks, const float *score,
+                    int64_t score_width, const int32_t *blocks,
+                    int64_t block_count, int64_t members, const int32_t *extra,
+                    int64_t extra_width, int64_t element_bytes) {
+  (void)mask_rows, (void)picks, (void)score, (void)score_width, (void)blocks;
+  (void)block_count, (void)members, (void)extra, (void)extra_width;
+  (void)element_bytes;
+  if (!state || !mask || !top_k || !output)
+    return -1;
+  MOCK_PRINT("[MOCK] wrap_top_k_mask(rows=%lld, cells=%lld)\n", (long long)rows,
+             (long long)cells);
   return 0;
 }
 

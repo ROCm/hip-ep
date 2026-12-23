@@ -292,6 +292,8 @@ struct RuntimeState {
   // its kernels may still write the flag; that reset drains the stream first.
   bool pending_sync;
 
+  bool defer_completion;
+
   // Per-Compute() cache for seqlens_k_val (decode hot path).
   //
   // Decode runs 32 GQA layers per token, all reading the same seqlens_k

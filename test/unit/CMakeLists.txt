@@ -370,6 +370,18 @@ set_target_properties(test-hip-device-selection PROPERTIES
   FOLDER "mlir/Test/Compiler"
 )
 
+# GPU-free check of the compile-time descriptor launch planners in
+# lib/Runtime/Kernels/include/hip_descriptor_plan.h.
+add_executable(test-descriptor-plan test_descriptor_plan.cpp)
+target_compile_features(test-descriptor-plan PRIVATE cxx_std_17)
+target_include_directories(test-descriptor-plan PRIVATE
+  ${CMAKE_SOURCE_DIR}/lib/Runtime/Kernels/include
+)
+add_test(NAME DescriptorPlanUnit COMMAND test-descriptor-plan)
+set_target_properties(test-descriptor-plan PROPERTIES
+  FOLDER "mlir/Test/Unit"
+)
+
 # GPU-free rocMLIR checks: elementwise pipeline selection, the lowering of
 # hip.multi_head_attention to rock.attention, the attention kernel from the
 # fusion to its binary or back to the hip op, how the target

@@ -101,7 +101,7 @@ set(_kernel_sources
     hip/roi_align_kernel.hip
     hip/global_pool_kernel.hip
     hip/matmul_nbits_kernel.hip
-    hip/gemv_f16_kernel.hip
+    hip/gemv_kn_kernel.hip
     hip/gemv_f32_kernel.hip
     hip/dequant_bnb4_kernel.hip
     hip/qmoe_kernel.hip
@@ -172,6 +172,9 @@ set(_ggml_kernel_sources
     hip/kquant/kquant_mmq_kernel.hip
     hip/kquant/kquant_mmq_plan.hip
     hip/kquant/kquant_mmq_small_block.hip
+    hip/ssm_conv/ssm_conv_ggml_kernel.hip
+    hip/set_rows/set_rows_kernel.hip
+    hip/sparse_attention/sparse_attention_kernel.hip
     hip/strided_gather/strided_gather_kernel.hip
     hip/ssm_scan/ssm_scan_kernel.hip
     hip/token_major_gqa/token_major_gqa_kernel.hip
@@ -374,20 +377,28 @@ foreach(_arch IN LISTS HIP_ARCHITECTURES)
             -DHIP_EP_KV_PARETO_DEVICE_ENABLED=${_kv_pareto_device_enabled})
     endif()
     set(_compile_options ${_ring_compile_options})
-    # Winograd conv instances. In the gfx11 series the compiler emits Winograd
-    # for gfx1151 only (winogradKernelSupportsArch), so the slices a gfx1151
-    # loads (gfx1151, gfx11-generic) link the instances compiled for gfx1151
-    # alone (custom_kernels_winograd_gfx1151 below): what was measured, with no
-    # gfx11-generic spills. The other kernels of the slice keep its arch; the
-    # HIP runtime picks the code object per translation unit. gfx12 slices
-    # build the instances for their own arch (opt-in). Every other slice builds
-    # the entry point without instances (it returns -2), and the compiler
-    # never emits Winograd for it.
+    # Winograd conv instances. The kernel has two WMMA operand formats, and
+    # the slice selects one by the WMMA generation of its arch, not by the
+    # gfx11/gfx12 name (winograd_f23_wmma.h checks that the two agree):
+    # - gfx11 format: in the gfx11 series the compiler emits Winograd for
+    #   gfx1151 only of this format (winogradKernelSupportsArch), so the
+    #   slices a gfx1151 loads (gfx1151, gfx11-generic) link the instances
+    #   compiled for gfx1151 alone (custom_kernels_winograd_gfx1151 below):
+    #   what was measured, with no gfx11-generic spills. The other kernels of
+    #   the slice keep its arch; the HIP runtime picks the code object per
+    #   translation unit.
+    # - gfx12 format (gfx1170-gfx1172, which are gfx11 parts, and gfx12): the
+    #   slice builds the instances for its own arch. gfx11-7-generic and
+    #   gfx12-generic compile to the same code as their members.
+    # Winograd is on by default on gfx1151; the other archs with instances
+    # (gfx117x, gfx12) need HIPDNN_EP_WINOGRAD=1. Every other slice builds the
+    # entry point without instances (it returns -2), and the compiler never
+    # emits Winograd for it.
     set(_winograd_link_gfx1151 OFF)
     set(_arch_kernel_sources ${_kernel_sources})
     if(_arch STREQUAL "gfx1151" OR _arch STREQUAL "gfx11-generic")
         set(_winograd_link_gfx1151 ON)
-    elseif(_arch MATCHES "^gfx12-generic$|^gfx120[01]$")
+    elseif(_arch MATCHES "^gfx117[0-2]$|^gfx11-7-generic$|^gfx12-generic$|^gfx120[01]$")
         list(APPEND _arch_kernel_sources ${_winograd_instance_sources})
         list(APPEND _compile_options
             -DHIP_WINOGRAD_DEVICE_ENABLED=1
@@ -500,4 +511,47 @@ set(HIP_CUSTOM_KERNELS_INCLUDE_DIR "${CMAKE_CURRENT_SOURCE_DIR}/include" PARENT_
 # a sibling directory of this one cannot see them.
 if(BUILD_HIP_KERNEL_UNIT_TESTS)
     add_subdirectory(unit_test)
+endif()
+
+# Opt-in static-LDS device-only ET_REL code-object target for descriptor-driven
+# backends (e.g. DirectX 12 cross-compilation). Off by default so standard ORT
+# builds compile each kernel TU only once into custom_kernels_<arch>.
+option(HIP_EP_BUILD_ET_REL_KERNELS
+    "Build static-LDS device-only ET_REL kernel objects for HIP_ARCHITECTURES"
+    OFF)
+if(HIP_EP_BUILD_ET_REL_KERNELS)
+    set(_et_rel_ops
+        rms_norm skip_rms_norm swiglu cast slice gather rope matmul_nbits gqa)
+    set(_et_rel_headers
+        ${CMAKE_CURRENT_SOURCE_DIR}/include/hip_custom_kernels.h
+        ${CMAKE_CURRENT_SOURCE_DIR}/include/hip_arch_compat.h
+        ${CMAKE_CURRENT_SOURCE_DIR}/include/hip_descriptor_plan.h
+        ${CMAKE_CURRENT_SOURCE_DIR}/include/debug_log.h)
+    foreach(_arch IN LISTS HIP_ARCHITECTURES)
+        set(_et_rel_objs "")
+        set(_et_rel_dir "${CMAKE_CURRENT_BINARY_DIR}/et_rel/${_arch}")
+        foreach(_op IN LISTS _et_rel_ops)
+            set(_src "${CMAKE_CURRENT_SOURCE_DIR}/hip/${_op}_kernel.hip")
+            set(_obj "${_et_rel_dir}/${_op}_kernel.o")
+            add_custom_command(
+                OUTPUT "${_obj}"
+                COMMAND ${CMAKE_COMMAND} -E make_directory "${_et_rel_dir}"
+                COMMAND ${CMAKE_COMMAND} -E env ${HIPCC_ENV}
+                    "${HIPCC_EXECUTABLE}"
+                    "--offload-arch=${_arch}" "--cuda-device-only"
+                    "--no-gpu-bundle-output"
+                    "-DHIP_EP_DEVICE_ONLY=1" "-DHIP_EP_STATIC_LDS=1"
+                    "-std=c++17" "-O3"
+                    "-I${CMAKE_CURRENT_SOURCE_DIR}/include"
+                    "-c" "${_src}" "-o" "${_obj}"
+                DEPENDS "${_src}" ${_et_rel_headers}
+                COMMENT "Building static-LDS ET_REL kernel ${_op}_kernel.hip (${_arch})"
+                VERBATIM)
+            list(APPEND _et_rel_objs "${_obj}")
+        endforeach()
+        add_custom_target(custom_kernels_et_rel_${_arch} ALL
+            DEPENDS ${_et_rel_objs})
+        set_target_properties(custom_kernels_et_rel_${_arch} PROPERTIES
+            FOLDER "custom_kernels")
+    endforeach()
 endif()
