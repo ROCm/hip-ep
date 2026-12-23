@@ -482,21 +482,6 @@ static size_t topk_two_pass_bytes(const TopKGeom &geom) {
          (sizeof(float) + sizeof(int));
 }
 
-static bool topk_trace_enabled() {
-  static const bool enabled = [] {
-#ifdef _WIN32
-    char value[2] = {};
-    return GetEnvironmentVariableA("HIPDNN_EP_TOPK_TRACE", value,
-                                   sizeof(value)) == 1 &&
-           value[0] == '1';
-#else
-    const char *value = std::getenv("HIPDNN_EP_TOPK_TRACE");
-    return value && value[0] == '1' && value[1] == '\0';
-#endif
-  }();
-  return enabled;
-}
-
 template <typename T>
 static int launch_top_k_two_pass(hipStream_t stream, const T *data, T *values,
                                  int64_t *indices, const TopKGeom &geom,
@@ -1043,13 +1028,6 @@ static int launch_top_k(void *stream, const void *data, void *values,
   if (geom.num_rows <= 0)
     return 0;
 
-  auto trace_path = [&](const char *path) {
-    if (geom.rank == 3 && topk_trace_enabled())
-      std::fprintf(stderr,
-                   "[TOPK TRACE] path=%s rows=%lld axis=%lld width=%lld k=%lld\n",
-                   path, (long long)geom.num_rows, (long long)geom.axis,
-                   (long long)geom.axis_size, (long long)geom.k);
-  };
   hipStream_t hip_stream = static_cast<hipStream_t>(stream);
   if (topk_full_sort_ok(geom)) {
     const size_t needed = topk_full_sort_bytes(geom);
@@ -1060,7 +1038,6 @@ static int launch_top_k(void *stream, const void *data, void *values,
               needed, workspace_bytes);
       return -1;
     }
-    trace_path("full_sort");
     return launch_top_k_full_sort(
         hip_stream, static_cast<const T *>(data), static_cast<T *>(values),
         static_cast<int64_t *>(indices), geom, largest, workspace);
@@ -1092,14 +1069,12 @@ static int launch_top_k(void *stream, const void *data, void *values,
   // Without enough workspace a long row still takes the one-pass kernel.
   if (topk_two_pass_ok(geom) && workspace &&
       workspace_bytes >= topk_two_pass_bytes(geom)) {
-    trace_path("two_pass");
     return launch_top_k_two_pass(hip_stream, static_cast<const T *>(data),
                                  static_cast<T *>(values),
                                  static_cast<int64_t *>(indices), geom,
                                  largest, workspace);
   }
   if (topk_small_last_axis_ok(geom)) {
-    trace_path("small_last_axis");
     (void)hipGetLastError();
     hipLaunchKernelGGL(HIP_KERNEL_NAME(topk_small_last_axis_kernel<T>),
                        dim3(static_cast<unsigned>(geom.num_rows)),
@@ -1117,7 +1092,6 @@ static int launch_top_k(void *stream, const void *data, void *values,
     return 0;
   }
   if (geom.k == 1 && geom.axis == geom.rank - 1 && geom.axis_size > 0) {
-    trace_path("top1_last_axis");
     (void)hipGetLastError();
     hipLaunchKernelGGL(HIP_KERNEL_NAME(top1_last_axis_kernel<T>),
                        dim3(static_cast<unsigned>(geom.num_rows)),
@@ -1134,7 +1108,6 @@ static int launch_top_k(void *stream, const void *data, void *values,
     return 0;
   }
   if (topk_thread_per_row_ok(geom)) {
-    trace_path("thread_per_row");
     (void)hipGetLastError();
     constexpr unsigned kThreadsPerBlock = 256;
     hipLaunchKernelGGL(
@@ -1152,7 +1125,6 @@ static int launch_top_k(void *stream, const void *data, void *values,
     }
     return 0;
   }
-  trace_path("block");
   (void)hipGetLastError();
   hipLaunchKernelGGL(HIP_KERNEL_NAME(top_k_block_kernel<T>),
                      dim3(static_cast<unsigned>(geom.num_rows)),

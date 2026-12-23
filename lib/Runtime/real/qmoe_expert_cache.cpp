@@ -10,7 +10,6 @@
 
 #include <algorithm>
 #include <array>
-#include <chrono>
 #include <atomic>
 #include <climits>
 #include <cstdio>
@@ -227,38 +226,6 @@ struct Pool {
 
 struct Cache;
 
-using CacheClock = std::chrono::steady_clock;
-
-struct CachePerf {
-  int64_t readback_ns = 0;
-  int64_t lookup_ns = 0;
-  int64_t file_read_ns = 0;
-  int64_t staging_ns = 0;
-  int64_t upload_submit_ns = 0;
-  int64_t upload_wait_ns = 0;
-  int64_t slot_submit_ns = 0;
-  int64_t hits = 0;
-  int64_t evictions = 0;
-  size_t read_bytes = 0;
-};
-
-int64_t elapsedNs(CacheClock::time_point start) {
-  return std::chrono::duration_cast<std::chrono::nanoseconds>(
-             CacheClock::now() - start)
-      .count();
-}
-
-template <typename F>
-auto timed(CachePerf *perf, int64_t CachePerf::*field, F &&fn) {
-  if (!perf) {
-    return fn();
-  }
-  const auto start = CacheClock::now();
-  const auto rc = fn();
-  perf->*field += elapsedNs(start);
-  return rc;
-}
-
 struct PrepareCtx {
   RuntimeState *state;
   Cache *cache;
@@ -277,7 +244,6 @@ struct Cache {
   std::vector<int32_t> key_slot;
   std::vector<PrepareCtx> node_ctx;
   std::vector<QMoEExpertHook> node_hook;
-  bool profile = false;
   std::optional<hipdnn_ep::QMoELayerCycleNextUse> eviction;
   std::vector<int32_t> demand, victims;
   std::vector<uint8_t> demanded;
@@ -554,15 +520,6 @@ int readTable(Cache *c, const DiskConstant &dc, int64_t offset, void *dst,
 Cache *createCache(RuntimeState *state, const int64_t constants[kSegments],
                    int64_t num_nodes, int64_t num_experts) {
   auto *c = new Cache();
-#ifdef _WIN32
-  char profile[2] = {};
-  c->profile = GetEnvironmentVariableA("HIPDNN_EP_QMOE_CACHE_PERF", profile,
-                                      sizeof(profile)) == 1 &&
-               profile[0] == '1';
-#else
-  const char *profile = std::getenv("HIPDNN_EP_QMOE_CACHE_PERF");
-  c->profile = profile && std::strcmp(profile, "1") == 0;
-#endif
   c->num_nodes = num_nodes;
   c->num_experts = num_experts;
   for (int j = 0; j < kSegments; ++j) {
@@ -850,15 +807,13 @@ int ensureRing(Cache *c) {
 // Reads misses [first, first + n) of segment j into the next ring chunk and
 // queues their uploads to the slots on the copy stream.
 int uploadPiece(RuntimeState *state, Cache *c, int64_t node, Pool &pool, int j,
-                size_t first, size_t n, CachePerf *perf) {
+                size_t first, size_t n) {
   const size_t sb = static_cast<size_t>(c->seg_bytes[j]);
   const std::pair<int32_t, int32_t> *misses = c->misses.data() + first;
   Cache::RingChunk &chunk = c->ring[c->ring_next];
   c->ring_next = (c->ring_next + 1) % kRingChunks;
   // The chunk's previous upload may still read it.
-  if (chunk.pending &&
-      timed(perf, &CachePerf::upload_wait_ns,
-            [&] { return hipEventSynchronize(chunk.uploaded); }) != hipSuccess) {
+  if (chunk.pending && hipEventSynchronize(chunk.uploaded) != hipSuccess) {
     fprintf(stderr, "[QMoE offload] expert upload failed\n");
     return -1;
   }
@@ -870,14 +825,9 @@ int uploadPiece(RuntimeState *state, Cache *c, int64_t node, Pool &pool, int j,
                               misses[m].second + static_cast<int32_t>(run)) {
       ++run;
     }
-    if (timed(perf, &CachePerf::file_read_ns, [&] {
-          return readTable(c, dc, static_cast<int64_t>(misses[m].second) * sb,
-                           chunk.buf + m * sb, run * sb);
-        }) != 0) {
+    if (readTable(c, dc, static_cast<int64_t>(misses[m].second) * sb,
+                  chunk.buf + m * sb, run * sb) != 0) {
       return -1;
-    }
-    if (perf) {
-      perf->read_bytes += run * sb;
     }
     m += run;
   }
@@ -887,12 +837,9 @@ int uploadPiece(RuntimeState *state, Cache *c, int64_t node, Pool &pool, int j,
                               misses[m].first + static_cast<int32_t>(run)) {
       ++run;
     }
-    if (timed(perf, &CachePerf::upload_submit_ns, [&] {
-          return hipMemcpyAsync(
-              pool.seg[j] + static_cast<size_t>(misses[m].first) * sb,
-              chunk.buf + m * sb, run * sb, hipMemcpyHostToDevice,
-              c->copy_stream);
-        }) != hipSuccess) {
+    if (hipMemcpyAsync(pool.seg[j] + static_cast<size_t>(misses[m].first) * sb,
+                       chunk.buf + m * sb, run * sb, hipMemcpyHostToDevice,
+                       c->copy_stream) != hipSuccess) {
       fprintf(stderr, "[QMoE offload] expert upload failed\n");
       return -1;
     }
@@ -909,7 +856,7 @@ int uploadPiece(RuntimeState *state, Cache *c, int64_t node, Pool &pool, int j,
 // Pinned rows are written once, before their first copy, and never reused for
 // another expert, so in-flight copies need no synchronization.
 int loadFromHost(RuntimeState *state, Cache *c, int64_t node, Pool &pool,
-                 hipStream_t stream, uint8_t *host, CachePerf *perf) {
+                 hipStream_t stream, uint8_t *host) {
   const int64_t base = node * c->num_experts;
   const auto &misses = c->misses;
   const size_t nm = misses.size();
@@ -932,14 +879,9 @@ int loadFromHost(RuntimeState *state, Cache *c, int64_t node, Pool &pool,
              !c->host_filled[base + e + static_cast<int64_t>(run)]) {
         ++run;
       }
-      if (timed(perf, &CachePerf::file_read_ns, [&] {
-            return readTable(c, dc, static_cast<int64_t>(e) * sb,
-                             table + e * sb, run * sb);
-          }) != 0) {
+      if (readTable(c, dc, static_cast<int64_t>(e) * sb, table + e * sb,
+                    run * sb) != 0) {
         return -1;
-      }
-      if (perf) {
-        perf->read_bytes += run * sb;
       }
       m += run;
     }
@@ -961,13 +903,11 @@ int loadFromHost(RuntimeState *state, Cache *c, int64_t node, Pool &pool,
       if (sb == 0) {
         continue;
       }
-      if (!timed(perf, &CachePerf::upload_submit_ns, [&] {
-            return copyFromHost(
-                pool.seg[j] + static_cast<size_t>(misses[m].first) * sb, host,
-                c->host_seg_off[j] +
-                    static_cast<size_t>(misses[m].second) * sb,
-                run * sb, stream);
-          })) {
+      if (!copyFromHost(
+              pool.seg[j] + static_cast<size_t>(misses[m].first) * sb, host,
+              c->host_seg_off[j] +
+                  static_cast<size_t>(misses[m].second) * sb,
+              run * sb, stream)) {
         fprintf(stderr, "[QMoE offload] expert upload failed\n");
         return -1;
       }
@@ -980,7 +920,7 @@ int loadFromHost(RuntimeState *state, Cache *c, int64_t node, Pool &pool,
 // Uploads the misses to their slots and makes `stream` wait for them. The host
 // waits only to reuse a ring chunk, never for the last uploads.
 int loadMisses(RuntimeState *state, Cache *c, int64_t node, Pool &pool,
-               hipStream_t stream, CachePerf *perf) {
+               hipStream_t stream) {
   // Expert order makes adjacent misses one contiguous read per segment.
   std::sort(c->misses.begin(), c->misses.end(),
             [](const auto &a, const auto &b) { return a.second < b.second; });
@@ -988,9 +928,9 @@ int loadMisses(RuntimeState *state, Cache *c, int64_t node, Pool &pool,
                       ? c->node_host[node].load(std::memory_order_acquire)
                       : nullptr;
   if (host) {
-    return loadFromHost(state, c, node, pool, stream, host, perf);
+    return loadFromHost(state, c, node, pool, stream, host);
   }
-  if (timed(perf, &CachePerf::staging_ns, [&] { return ensureRing(c); }) != 0) {
+  if (ensureRing(c) != 0) {
     return -1;
   }
   const size_t nm = c->misses.size();
@@ -1004,7 +944,7 @@ int loadMisses(RuntimeState *state, Cache *c, int64_t node, Pool &pool,
     for (size_t first = 0; first < nm; first += per_chunk) {
       last = &c->ring[c->ring_next];
       if (uploadPiece(state, c, node, pool, j, first,
-                      std::min(per_chunk, nm - first), perf) != 0) {
+                      std::min(per_chunk, nm - first)) != 0) {
         return -1;
       }
     }
@@ -1018,8 +958,7 @@ int loadMisses(RuntimeState *state, Cache *c, int64_t node, Pool &pool,
 }
 
 int prepareSlots(PrepareCtx *ctx, void *d_expert_indices, void *d_order_ids,
-                 int64_t num_tokens, int64_t k, const void *pools_out[6],
-                 CachePerf *perf) {
+                 int64_t num_tokens, int64_t k, const void *pools_out[6]) {
   RuntimeState *state = ctx->state;
   Cache *c = ctx->cache;
   const int64_t node = ctx->node;
@@ -1031,21 +970,18 @@ int prepareSlots(PrepareCtx *ctx, void *d_expert_indices, void *d_order_ids,
   c->misses.clear();
   // The previous call's slot-id upload may still read host_idx, so it is
   // only replaced after the stream drains.
-  if (timed(perf, &CachePerf::readback_ns, [&] {
-        return (idx_bytes > c->host_idx_cap &&
-                (hipStreamSynchronize(stream) != hipSuccess ||
-                 growPinned(reinterpret_cast<void **>(&c->host_idx),
-                            &c->host_idx_cap, idx_bytes) != 0)) ||
-               hipMemcpyAsync(c->host_idx, d_expert_indices, idx_bytes,
-                              hipMemcpyDeviceToHost, stream) != hipSuccess ||
-               hipStreamSynchronize(stream) != hipSuccess;
-      })) {
+  if ((idx_bytes > c->host_idx_cap &&
+       (hipStreamSynchronize(stream) != hipSuccess ||
+        growPinned(reinterpret_cast<void **>(&c->host_idx), &c->host_idx_cap,
+                   idx_bytes) != 0)) ||
+      hipMemcpyAsync(c->host_idx, d_expert_indices, idx_bytes,
+                     hipMemcpyDeviceToHost, stream) != hipSuccess ||
+      hipStreamSynchronize(stream) != hipSuccess) {
     fprintf(stderr, "[QMoE offload] expert index readback failed\n");
     return -1;
   }
 
   const int64_t E = c->num_experts;
-  const auto lookup_start = perf ? CacheClock::now() : CacheClock::time_point{};
   const int64_t base = node * E;
   c->demand.clear();
   std::fill(c->demanded.begin(), c->demanded.end(), 0);
@@ -1059,9 +995,6 @@ int prepareSlots(PrepareCtx *ctx, void *d_expert_indices, void *d_order_ids,
     c->demand.push_back(e);
     const bool hit = c->key_slot[base + e] >= 0;
     missing += !hit;
-    if (perf && hit) {
-      ++perf->hits;
-    }
   }
 
   c->eviction->observe(node, k, c->demand);
@@ -1072,10 +1005,6 @@ int prepareSlots(PrepareCtx *ctx, void *d_expert_indices, void *d_order_ids,
             (long long)node);
     return -1;
   }
-  if (perf) {
-    perf->evictions += static_cast<int64_t>(evictions);
-  }
-
   size_t victim = 0;
   for (int32_t e : c->demand) {
     const int64_t key = base + e;
@@ -1098,21 +1027,16 @@ int prepareSlots(PrepareCtx *ctx, void *d_expert_indices, void *d_order_ids,
     const int32_t e = c->host_idx[r];
     c->host_idx[r] = (e >= 0 && e < E) ? c->key_slot[base + e] : INT32_MAX;
   }
-  if (perf)
-    perf->lookup_ns = elapsedNs(lookup_start);
-
   if (!c->misses.empty() &&
-      loadMisses(state, c, node, pool, stream, perf) != 0) {
+      loadMisses(state, c, node, pool, stream) != 0) {
     return -1;
   }
 
-  if (timed(perf, &CachePerf::slot_submit_ns, [&] {
-        return (d_order_ids &&
-                hipMemcpyAsync(d_order_ids, d_expert_indices, idx_bytes,
-                               hipMemcpyDeviceToDevice, stream) != hipSuccess) ||
-               hipMemcpyAsync(d_expert_indices, c->host_idx, idx_bytes,
-                              hipMemcpyHostToDevice, stream) != hipSuccess;
-      })) {
+  if ((d_order_ids &&
+       hipMemcpyAsync(d_order_ids, d_expert_indices, idx_bytes,
+                      hipMemcpyDeviceToDevice, stream) != hipSuccess) ||
+      hipMemcpyAsync(d_expert_indices, c->host_idx, idx_bytes,
+                     hipMemcpyHostToDevice, stream) != hipSuccess) {
     fprintf(stderr, "[QMoE offload] slot index upload failed\n");
     return -1;
   }
@@ -1132,27 +1056,8 @@ int prepare(void *ctx_ptr, void *d_expert_indices, void *d_order_ids,
   if (c->upload_failed) {
     return -1;
   }
-  CachePerf stats;
-  CachePerf *perf = c->profile ? &stats : nullptr;
-  const auto start = perf ? CacheClock::now() : CacheClock::time_point{};
   const int rc = prepareSlots(ctx, d_expert_indices, d_order_ids, num_tokens, k,
-                              pools_out, perf);
-  if (perf) {
-    // Host wall time only. Readback can wait for preceding kernels; submit
-    // measures enqueue, not completion of the last asynchronous upload.
-    fprintf(stderr,
-            "[QMoE CACHE PERF] node=%lld tokens=%lld rc=%d hits=%lld misses=%zu "
-            "evictions=%lld read_bytes=%zu total_ns=%lld readback_ns=%lld "
-            "lookup_ns=%lld file_read_ns=%lld staging_ns=%lld "
-            "upload_submit_ns=%lld upload_wait_ns=%lld slot_submit_ns=%lld\n",
-            (long long)ctx->node, (long long)num_tokens, rc,
-            (long long)stats.hits, ctx->cache->misses.size(),
-            (long long)stats.evictions, stats.read_bytes,
-            (long long)elapsedNs(start), (long long)stats.readback_ns,
-            (long long)stats.lookup_ns, (long long)stats.file_read_ns,
-            (long long)stats.staging_ns, (long long)stats.upload_submit_ns,
-            (long long)stats.upload_wait_ns, (long long)stats.slot_submit_ns);
-  }
+                              pools_out);
   if (rc != 0) {
     if (c->copy_stream && hipStreamSynchronize(c->copy_stream) != hipSuccess) {
       fprintf(stderr, "[QMoE offload] expert uploads could not be drained; "
