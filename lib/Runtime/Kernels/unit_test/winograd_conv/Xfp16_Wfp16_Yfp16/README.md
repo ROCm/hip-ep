@@ -82,13 +82,15 @@ gives 8 waves, and a 64-channel 180x320 frame. A successful run prints one
 
 ## Devices
 
-The Winograd instances exist for gfx1151 (and, opt-in, gfx12). A gfx1151 or
-gfx11-generic `OFFLOAD` (the default) compiles the instance units for gfx1151
-alone, as the production build does; `--offload-arch=gfx1170` or `gfx1171`
-builds the entry point without instances. On a GPU without instances, or with
-kernels built without them (`hip_winograd_f23_conv_f16_last_config` returns
--2), every case prints `SKIP` and the run passes. With instances on a
-supported GPU a -2 from the launcher is a failure.
+The Winograd instances exist for gfx1151 (and, opt-in, gfx1170-gfx1172 and
+gfx12). A gfx1151 or gfx11-generic `OFFLOAD` (the default) compiles the
+instance units for gfx1151 alone, as the production build does; a
+gfx1170-gfx1172, gfx11-7-generic or gfx12 `OFFLOAD` compiles them for its own
+arch, and any other (e.g. `--offload-arch=gfx1150`) builds the entry point
+without instances. On a GPU without instances, or with kernels built without
+them (`hip_winograd_f23_conv_f16_last_config` returns -2), every case prints
+`SKIP` and the run passes. With instances on a supported GPU a -2 from the
+launcher is a failure.
 
 ## `MODE` and `out/results.csv`
 

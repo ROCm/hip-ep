@@ -65,7 +65,7 @@ jobs:
       # Node.js 24 releases yet; allow Node.js 20 until they are updated.
       ACTIONS_ALLOW_USE_UNSECURE_NODE_VERSION: "true"
       HIP_ARCHITECTURES: "gfx11-generic;gfx11-7-generic;gfx12-generic"
-      SCCACHE_CACHE_SIZE: "200M"
+      SCCACHE_CACHE_SIZE: "512M"
       SCCACHE_PREFIX: sccache-windows-real-v2
       VLM_BENCHMARK_REF: f02a82c8312224ef3e2f673c4c6569d487d47e64
 
