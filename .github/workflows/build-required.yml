@@ -115,7 +115,9 @@ jobs:
               include/hip-c/pytorch_backend.h) ;;
               lib/Conversion/HipToLLVM/* | lib/Dialect/Hip/*) ;;
               include/hip/Dialect/Hip/* | include/hip/Conversion/HipToLLVM/*) ;;
-              lib/Runtime/*) ;;
+              lib/Conversion/HipConversionUtils.cpp | include/hip/Conversion/HipConversionUtils.h) ;;
+              lib/Compiler/* | include/hip/Compiler/*) ;;
+              backend-mlir-compiler/custom-op-mlir/* | lib/Runtime/*) ;;
               CMakeLists.txt | build.py | cmake/*) ;;
               .github/workflows/linux-build.yml) ;;
               .github/workflows/windows-build.yml) ;;
