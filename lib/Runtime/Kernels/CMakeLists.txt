@@ -101,7 +101,7 @@ set(_kernel_sources
     hip/roi_align_kernel.hip
     hip/global_pool_kernel.hip
     hip/matmul_nbits_kernel.hip
-    hip/gemv_f16_kernel.hip
+    hip/gemv_kn_kernel.hip
     hip/gemv_f32_kernel.hip
     hip/dequant_bnb4_kernel.hip
     hip/qmoe_kernel.hip
