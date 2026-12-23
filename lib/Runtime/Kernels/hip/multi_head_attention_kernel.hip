@@ -1094,3 +1094,407 @@ extern "C" int hip_mha_key_padding_mask_f32(void *stream, void *S,
       mask_rank, heads, N, sq, skv, fill);
   return (hipGetLastError() == hipSuccess) ? 0 : -1;
 }
+
+namespace {
+
+typedef _Float16 vfaHalf16 __attribute__((ext_vector_type(HIPDNN_WMMA_FRAG_ELEMS)));
+typedef float vfaFloat8 __attribute__((ext_vector_type(8)));
+typedef uint32_t vfaU32x4 __attribute__((ext_vector_type(4)));
+
+__device__ __forceinline__ vfaHalf16 vfaLoadFrag(const _Float16 *p) {
+  vfaHalf16 f;
+  vfaU32x4 *d = reinterpret_cast<vfaU32x4 *>(&f);
+#pragma unroll
+  for (int i = 0; i < HIPDNN_WMMA_FRAG_ELEMS / 8; ++i)
+    d[i] = *reinterpret_cast<const vfaU32x4 *>(p + 8 * i);
+  return f;
+}
+
+// Value held by the same lane of the other 16-lane half of the wave.
+__device__ __forceinline__ uint32_t vfaXHalf(uint32_t v) {
+  return __builtin_amdgcn_permlanex16(v, v, 0x76543210u, 0xfedcba98u, true,
+                                      false);
+}
+__device__ __forceinline__ float vfaXHalfF(float v) {
+  return __builtin_bit_cast(float, vfaXHalf(__builtin_bit_cast(uint32_t, v)));
+}
+
+__device__ __forceinline__ void vfaWaveMinMax(int64_t &mn, int64_t &mx) {
+#pragma unroll
+  for (int off = 16; off > 0; off >>= 1) {
+    const int64_t a = __shfl_xor(mn, off, 32);
+    const int64_t b = __shfl_xor(mx, off, 32);
+    if (a < mn) mn = a;
+    if (b > mx) mx = b;
+  }
+}
+
+// K is laid out [H, C, D] and V as [H, D, C] (the fusion re-permutes the
+// producing transposes so both are free). Those are the orders WMMA wants,
+// so the LDS fill is a 16-byte copy instead of a 2-byte scatter.
+//
+// Both products are computed transposed: S^T = K Q^T and O^T = V^T P^T. The
+// accumulator of the first then holds, per lane, the kv entries of one query
+// row, which is the operand order the second needs: P stays in registers
+// instead of making a round trip through LDS, and the softmax max/sum are one
+// value per lane instead of eight.
+template <int NW, int BKV, int D_PAD, int WPE>
+__global__ __attribute__((amdgpu_flat_work_group_size(NW * 32, NW * 32)))
+__attribute__((amdgpu_waves_per_eu(WPE)))
+void scaled_masked_flash_attention_kernel(
+    const _Float16 *__restrict__ Q, const _Float16 *__restrict__ K,
+    const _Float16 *__restrict__ V, const int64_t *__restrict__ row_ids,
+    int row_ids_len, const int64_t *__restrict__ col_ids, int col_ids_len,
+    _Float16 *__restrict__ O, int R, int C, int D, float scale) {
+#if !defined(__AMDGCN_WAVEFRONT_SIZE) || __AMDGCN_WAVEFRONT_SIZE == 32
+  constexpr int BM = NW * 16;
+  constexpr int D_TILES = D_PAD / 16;
+  constexpr int N_TILES = BKV / 16;
+  constexpr int THR = NW * 32;
+  constexpr int K_STR = D_PAD + 8;
+  constexpr int V_STR = BKV + 8;
+  constexpr int DU = D_PAD / 8;
+  constexpr int KU = BKV / 8;
+  constexpr int CHUNK = 64;  // KV tiles whose id range is computed at once
+
+  const int head = static_cast<int>(blockIdx.y);
+  const int row0 = static_cast<int>(blockIdx.x) * BM;
+  if (row0 >= R) return;
+
+  const int tid = static_cast<int>(threadIdx.x);
+  const int wid = tid >> 5;
+  const int lid = tid & 31;
+  const int lane = lid & 15;
+  const int pair = lid >> 4;
+  const int k_off = hipdnn_wmma_k_off(pair);
+
+  __shared__ __align__(16) _Float16 K_lds[BKV][K_STR];
+  __shared__ __align__(16) _Float16 V_lds[D_PAD][V_STR];
+  __shared__ int64_t s_col_id[BKV];
+  __shared__ int64_t s_kmin[CHUNK], s_kmax[CHUNK];
+  __shared__ int64_t s_wmin[NW], s_wmax[NW];
+
+  // exp(x * scale) == exp2(x * es). The row max is taken over unscaled scores,
+  // so the scale must be positive: a negative one moves its sign into Q.
+  const float es = fabsf(scale) * 1.44269504f;
+  const _Float16 q_sign = static_cast<_Float16>(scale < 0.0f ? -1.0f : 1.0f);
+
+  const _Float16 *Q_h = Q + static_cast<size_t>(head) * R * D;
+  const _Float16 *K_h = K + static_cast<size_t>(head) * C * D;
+  const _Float16 *V_h = V + static_cast<size_t>(head) * D * C;
+  _Float16 *O_h = O + static_cast<size_t>(head) * R * D;
+
+  // Every lane owns one query row; lanes l and l + 16 share it.
+  const int qr = row0 + wid * 16 + lane;
+  const int64_t rid =
+      (qr < R) ? row_ids[row_ids_len == 1 ? 0 : qr] : INT64_MIN;
+  vfaHalf16 Q_reg[D_TILES];
+  {
+    const _Float16 *q_row = Q_h + static_cast<size_t>(qr < R ? qr : 0) * D;
+#pragma unroll
+    for (int dt = 0; dt < D_TILES; ++dt) {
+#pragma unroll
+      for (int i = 0; i < HIPDNN_WMMA_FRAG_ELEMS; ++i) {
+        const int d = dt * 16 + k_off + i;
+        Q_reg[dt][i] =
+            (qr < R && d < D) ? q_row[d] * q_sign : static_cast<_Float16>(0);
+      }
+    }
+  }
+
+  int64_t q_min_id = (qr < R) ? rid : INT64_MAX;
+  int64_t q_max_id = (qr < R) ? rid : INT64_MIN;
+  vfaWaveMinMax(q_min_id, q_max_id);
+  if (lid == 0) {
+    s_wmin[wid] = q_min_id;
+    s_wmax[wid] = q_max_id;
+  }
+
+  // Fast K/V fill for D == D_PAD - 8 with a full, 8-aligned KV tile. The
+  // padding is constant, so it is zeroed once here and not rewritten.
+  constexpr bool kFastShape = D_PAD == 80 && BKV == 64;
+  constexpr int DF = D_PAD - 8;
+  const bool fast_ok = kFastShape && D == DF && (C & 7) == 0;
+  const bool vec_ok = ((C & 7) == 0) && ((D & 7) == 0);
+  if (fast_ok) {
+    const vfaU32x4 z = {0u, 0u, 0u, 0u};
+    for (int i = tid * 8; i < BKV * K_STR; i += THR * 8)
+      *reinterpret_cast<vfaU32x4 *>(&K_lds[0][0] + i) = z;
+    for (int i = tid * 8; i < D_PAD * V_STR; i += THR * 8)
+      *reinterpret_cast<vfaU32x4 *>(&V_lds[0][0] + i) = z;
+  }
+  __syncthreads();
+#pragma unroll
+  for (int w = 0; w < NW; ++w) {
+    if (s_wmin[w] < q_min_id) q_min_id = s_wmin[w];
+    if (s_wmax[w] > q_max_id) q_max_id = s_wmax[w];
+  }
+
+  float m_reg = -1e30f, l_reg = 0.0f;
+  vfaFloat8 O_acc[D_TILES];
+#pragma unroll
+  for (int dt = 0; dt < D_TILES; ++dt)
+    O_acc[dt] = {0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
+
+  const int n_kv = (C + BKV - 1) / BKV;
+  for (int kt = 0; kt < n_kv; ++kt) {
+    const int kv0 = kt * BKV;
+    const int slot = kt % CHUNK;
+    if (slot == 0) {
+      // Id ranges of the next CHUNK tiles, one wave per tile. Doing this per
+      // tile costs a global round trip and a barrier in front of every tile.
+      __syncthreads();
+      for (int t = wid; t < CHUNK && kt + t < n_kv; t += NW) {
+        int64_t mn = INT64_MAX, mx = INT64_MIN;
+#pragma unroll
+        for (int i = lid; i < BKV; i += 32) {
+          const int c = (kt + t) * BKV + i;
+          if (c < C) {
+            const int64_t v = col_ids[col_ids_len == 1 ? 0 : c];
+            if (v < mn) mn = v;
+            if (v > mx) mx = v;
+          }
+        }
+        vfaWaveMinMax(mn, mx);
+        if (lid == 0) {
+          s_kmin[t] = mn;
+          s_kmax[t] = mx;
+        }
+      }
+      __syncthreads();
+    }
+    const int64_t k_min_id = s_kmin[slot];
+    const int64_t k_max_id = s_kmax[slot];
+    if (k_max_id < q_min_id || k_min_id > q_max_id) continue;
+
+    const bool full_kv = (kv0 + BKV <= C);
+    // No masking needed. Uniform over the workgroup, so branch on a scalar.
+    const bool plain =
+        __builtin_amdgcn_readfirstlane(static_cast<int>(
+            full_kv && q_min_id == q_max_id && k_min_id == k_max_id &&
+            q_min_id == k_min_id)) != 0;
+
+    // Opaque copy of tid: LICM would otherwise keep every fill address in
+    // registers across the whole loop, which is enough to spill.
+    int ft = tid;
+    __asm__ __volatile__("" : "+v"(ft));
+    if (fast_ok && full_kv) {
+      // Eight lanes cover 128 contiguous bytes; a pass covers GR rows and
+      // passes differ by a constant offset (centred for the signed immediate).
+      constexpr int GR = THR / 8;
+      constexpr int KP = BKV / GR;
+      constexpr int VP = (D_PAD + GR - 1) / GR;
+      constexpr int KC = KP * GR / 2;
+      const int fr = ft >> 3, fl = ft & 7;
+      const _Float16 *kb = K_h + static_cast<size_t>(kv0) * D;
+      const _Float16 *ka = kb + static_cast<uint32_t>((fr + KC) * DF + fl * 8);
+      const _Float16 *va = V_h + kv0 + static_cast<uint32_t>(fr * C + fl * 8);
+      const bool rest = ft < BKV;  // K columns 64..71
+      vfaU32x4 kq[KP], vq[VP], kr;
+#pragma unroll
+      for (int i = 0; i < KP; ++i)
+        kq[i] = *reinterpret_cast<const vfaU32x4 *>(ka + (i * GR - KC) * DF);
+#pragma unroll
+      for (int i = 0; i < VP; ++i)
+        if (fr + i * GR < D)
+          vq[i] = *reinterpret_cast<const vfaU32x4 *>(
+              va + static_cast<size_t>(i * GR) * C);
+      if (rest)
+        kr = *reinterpret_cast<const vfaU32x4 *>(
+            kb + static_cast<uint32_t>(ft * DF + 64));
+#pragma unroll
+      for (int i = 0; i < KP; ++i)
+        *reinterpret_cast<vfaU32x4 *>(&K_lds[fr + i * GR][fl * 8]) = kq[i];
+#pragma unroll
+      for (int i = 0; i < VP; ++i)
+        if (fr + i * GR < D)
+          *reinterpret_cast<vfaU32x4 *>(&V_lds[fr + i * GR][fl * 8]) = vq[i];
+      if (rest) *reinterpret_cast<vfaU32x4 *>(&K_lds[ft][DF - 8]) = kr;
+    } else if (vec_ok) {
+      for (int idx = ft; idx < BKV * DU; idx += THR) {
+        const int kv = idx / DU, du = idx % DU, gc = kv0 + kv;
+        vfaU32x4 v4 = {0u, 0u, 0u, 0u};
+        if (gc < C && du < (D >> 3))
+          v4 = *reinterpret_cast<const vfaU32x4 *>(
+              K_h + static_cast<size_t>(gc) * D + du * 8);
+        *reinterpret_cast<vfaU32x4 *>(&K_lds[kv][du * 8]) = v4;
+      }
+      for (int idx = ft; idx < D_PAD * KU; idx += THR) {
+        const int d = idx / KU, ku = idx % KU, gc = kv0 + ku * 8;
+        vfaU32x4 v4 = {0u, 0u, 0u, 0u};
+        if (gc < C && d < D)
+          v4 = *reinterpret_cast<const vfaU32x4 *>(
+              V_h + static_cast<size_t>(d) * C + gc);
+        *reinterpret_cast<vfaU32x4 *>(&V_lds[d][ku * 8]) = v4;
+      }
+    } else {
+      // Generic path for shapes that are not multiples of 8.
+      for (int idx = ft; idx < D_PAD * BKV; idx += THR) {
+        const int d = idx / BKV, kv = idx % BKV, gc = kv0 + kv;
+        const bool ok = d < D && gc < C;
+        K_lds[kv][d] = ok ? K_h[static_cast<size_t>(gc) * D + d]
+                          : static_cast<_Float16>(0);
+        V_lds[d][kv] = ok ? V_h[static_cast<size_t>(d) * C + gc]
+                          : static_cast<_Float16>(0);
+      }
+    }
+    if (!plain && ft < BKV)
+      s_col_id[ft] = (kv0 + ft < C)
+                         ? col_ids[col_ids_len == 1 ? 0 : kv0 + ft]
+                         : INT64_MAX;
+    __syncthreads();
+
+    // S^T = K Q^T: S_acc[nt][e] is the score of this lane's query row against
+    // kv nt * 16 + hipdnn_wmma_acc_row(pair, e).
+    vfaFloat8 S_acc[N_TILES];
+#pragma unroll
+    for (int nt = 0; nt < N_TILES; ++nt)
+      S_acc[nt] = {0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
+#pragma unroll
+    for (int dt = 0; dt < D_TILES; ++dt) {
+#pragma unroll
+      for (int nt = 0; nt < N_TILES; ++nt) {
+        const vfaHalf16 kf =
+            vfaLoadFrag(&K_lds[nt * 16 + lane][dt * 16 + k_off]);
+        S_acc[nt] = HIPDNN_WMMA_F32_16X16X16_F16(kf, Q_reg[dt], S_acc[nt]);
+      }
+    }
+
+    if (!plain) {
+#pragma unroll
+      for (int nt = 0; nt < N_TILES; ++nt) {
+#pragma unroll
+        for (int e = 0; e < 8; ++e) {
+          const int col = nt * 16 + hipdnn_wmma_acc_row(pair, e);
+          const int64_t cid = s_col_id[col];
+          // Keeps the 32 id loads from being hoisted into 64 live registers.
+          __asm__ __volatile__("" ::: "memory");
+          if (kv0 + col >= C || cid != rid) S_acc[nt][e] = -1e30f;
+        }
+      }
+    }
+
+    float row_max = m_reg;
+#pragma unroll
+    for (int nt = 0; nt < N_TILES; ++nt)
+#pragma unroll
+      for (int e = 0; e < 8; ++e) row_max = fmaxf(row_max, S_acc[nt][e]);
+    row_max = fmaxf(row_max, vfaXHalfF(row_max));
+
+    const float alpha = __builtin_amdgcn_exp2f((m_reg - row_max) * es);
+    m_reg = row_max;
+#pragma unroll
+    for (int dt = 0; dt < D_TILES; ++dt) O_acc[dt] *= alpha;
+
+    float row_sum = 0.0f;
+    vfaHalf16 P[N_TILES];
+#pragma unroll
+    for (int nt = 0; nt < N_TILES; ++nt) {
+#pragma unroll
+      for (int e = 0; e < 8; e += 2) {
+        // Subtract before scaling: for a fully masked row both terms are
+        // -1e30, and a fused multiply-add would leave its rounding residue
+        // (~1e22) in the exponent.
+        const float p0 =
+            __builtin_amdgcn_exp2f((S_acc[nt][e] - row_max) * es);
+        const float p1 =
+            __builtin_amdgcn_exp2f((S_acc[nt][e + 1] - row_max) * es);
+        row_sum += p0;
+        row_sum += p1;
+#if HIPDNN_WMMA_GFX12
+        // Blocked accumulator rows: this half already owns its 8 kv entries.
+        P[nt][e] = static_cast<_Float16>(p0);
+        P[nt][e + 1] = static_cast<_Float16>(p1);
+#else
+        // Interleaved accumulator rows: this half owns kv 2e + pair, the other
+        // half the rest. Swap packed pairs and interleave.
+        typedef _Float16 vfaHalf2 __attribute__((ext_vector_type(2)));
+        const vfaHalf2 own = {static_cast<_Float16>(p0),
+                              static_cast<_Float16>(p1)};
+        const uint32_t mine = __builtin_bit_cast(uint32_t, own);
+        const uint32_t other = vfaXHalf(mine);
+        uint32_t *dw = reinterpret_cast<uint32_t *>(&P[nt]);
+        dw[e] = __builtin_amdgcn_perm(other, mine,
+                                      pair ? 0x01000504u : 0x05040100u);
+        dw[e + 1] = __builtin_amdgcn_perm(other, mine,
+                                          pair ? 0x03020706u : 0x07060302u);
+#endif
+      }
+    }
+    l_reg = l_reg * alpha + (row_sum + vfaXHalfF(row_sum));
+
+    // O^T += V^T P^T
+#pragma unroll
+    for (int nt = 0; nt < N_TILES; ++nt) {
+#pragma unroll
+      for (int dt = 0; dt < D_TILES; ++dt) {
+        const vfaHalf16 vf =
+            vfaLoadFrag(&V_lds[dt * 16 + lane][nt * 16 + k_off]);
+        O_acc[dt] = HIPDNN_WMMA_F32_16X16X16_F16(vf, P[nt], O_acc[dt]);
+      }
+    }
+    __syncthreads();
+  }
+
+  if (qr < R) {
+    const float inv_l = 1.0f / fmaxf(l_reg, 1e-6f);
+    _Float16 *o_row = O_h + static_cast<size_t>(qr) * D;
+#pragma unroll
+    for (int dt = 0; dt < D_TILES; ++dt) {
+#pragma unroll
+      for (int e = 0; e < 8; ++e) {
+        const int d = dt * 16 + hipdnn_wmma_acc_row(pair, e);
+        if (d < D) o_row[d] = static_cast<_Float16>(O_acc[dt][e] * inv_l);
+      }
+    }
+  }
+#endif
+}
+template <int D_PAD>
+static inline int launch_scaled_masked_fa(
+    hipStream_t s, const _Float16 *Q, const _Float16 *Kt, const _Float16 *V,
+    const int64_t *row_ids, int row_ids_len, const int64_t *col_ids,
+    int col_ids_len, _Float16 *O, int H, int R, int C, int D, float scale) {
+  constexpr int kNW = 8;
+  constexpr int kBKV = 64;
+  constexpr int kBM = kNW * 16;
+  dim3 grid(static_cast<unsigned>((R + kBM - 1) / kBM),
+            static_cast<unsigned>(H));
+  (void)hipGetLastError();
+  scaled_masked_flash_attention_kernel<kNW, kBKV, D_PAD, 2>
+      <<<grid, kNW * 32, 0, s>>>(Q, Kt, V, row_ids, row_ids_len, col_ids,
+                                 col_ids_len, O, R, C, D, scale);
+  return (hipGetLastError() == hipSuccess) ? 0 : -1;
+}
+
+}  // namespace
+
+extern "C" int hip_scaled_masked_flash_attention(
+    void *stream, const void *Q, const void *Kt, const void *V,
+    const int64_t *row_ids, int64_t row_ids_len, const int64_t *col_ids,
+    int64_t col_ids_len, void *O, int64_t H, int64_t R, int64_t C, int64_t D,
+    float scale) {
+  if (!Q || !Kt || !V || !row_ids || !col_ids || !O) return -1;
+  if (H <= 0 || R <= 0 || C <= 0 || D <= 0 || D > 128) return -1;
+  if (scale == 0.0f) return -1;  // the mask needs a non-zero scale
+  if ((row_ids_len != 1 && row_ids_len != R) ||
+      (col_ids_len != 1 && col_ids_len != C))
+    return -1;
+  hipStream_t s = reinterpret_cast<hipStream_t>(stream);
+  const _Float16 *q = reinterpret_cast<const _Float16 *>(Q);
+  const _Float16 *kt = reinterpret_cast<const _Float16 *>(Kt);
+  const _Float16 *v = reinterpret_cast<const _Float16 *>(V);
+  _Float16 *o = reinterpret_cast<_Float16 *>(O);
+  const int d_pad = ((static_cast<int>(D) + 15) / 16) * 16;
+  switch (d_pad) {
+  case 16:  return launch_scaled_masked_fa<16>(s, q, kt, v, row_ids, (int)row_ids_len, col_ids, (int)col_ids_len, o, (int)H, (int)R, (int)C, (int)D, scale);
+  case 32:  return launch_scaled_masked_fa<32>(s, q, kt, v, row_ids, (int)row_ids_len, col_ids, (int)col_ids_len, o, (int)H, (int)R, (int)C, (int)D, scale);
+  case 48:  return launch_scaled_masked_fa<48>(s, q, kt, v, row_ids, (int)row_ids_len, col_ids, (int)col_ids_len, o, (int)H, (int)R, (int)C, (int)D, scale);
+  case 64:  return launch_scaled_masked_fa<64>(s, q, kt, v, row_ids, (int)row_ids_len, col_ids, (int)col_ids_len, o, (int)H, (int)R, (int)C, (int)D, scale);
+  case 80:  return launch_scaled_masked_fa<80>(s, q, kt, v, row_ids, (int)row_ids_len, col_ids, (int)col_ids_len, o, (int)H, (int)R, (int)C, (int)D, scale);
+  case 96:  return launch_scaled_masked_fa<96>(s, q, kt, v, row_ids, (int)row_ids_len, col_ids, (int)col_ids_len, o, (int)H, (int)R, (int)C, (int)D, scale);
+  case 112: return launch_scaled_masked_fa<112>(s, q, kt, v, row_ids, (int)row_ids_len, col_ids, (int)col_ids_len, o, (int)H, (int)R, (int)C, (int)D, scale);
+  case 128: return launch_scaled_masked_fa<128>(s, q, kt, v, row_ids, (int)row_ids_len, col_ids, (int)col_ids_len, o, (int)H, (int)R, (int)C, (int)D, scale);
+  default:  return -1;
+  }
+}

@@ -119,6 +119,8 @@ inline constexpr const char *kLogSoftmaxTyped = "hip_log_softmax_typed";
 // the four of appendQdqIoArgs.
 inline constexpr const char *kSoftmaxTypedQdq = "hip_softmax_typed_qdq";
 inline constexpr const char *kScaledMaskedSoftmax = "hip_scaled_masked_softmax";
+inline constexpr const char *kScaledMaskedAttention =
+    "hip_scaled_masked_attention";
 inline constexpr const char *kWrapTranspose = "wrap_transpose";
 inline constexpr const char *kWrapGather = "wrap_gather";
 inline constexpr const char *kWrapGatherFromFile = "wrap_gather_from_file";
