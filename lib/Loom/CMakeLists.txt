@@ -249,7 +249,21 @@ function(_loom_runtime_soname target out)
   set(${out} "${_name}" PARENT_SCOPE)
 endfunction()
 
-if(NOT WIN32)
+if(WIN32)
+  # HIP on Windows has no ROCr: DeviceTarget.cpp reads the GPU with the
+  # launcher's HIP query (Runtime/PackedComputeUnits.h), which needs only
+  # hip_version.h from HIP's headers.
+  find_package(hip CONFIG QUIET)
+  _loom_runtime_soname(hip::amdhip64 _loom_hip_runtime)
+  if(NOT _loom_hip_runtime)
+    message(FATAL_ERROR "HIP_EP_ENABLE_LOOM requires the HIP CMake package")
+  endif()
+  target_compile_definitions(HipLoom PRIVATE
+    "HIP_LOOM_HIP_RUNTIME_LIB=\"${_loom_hip_runtime}\"")
+  set_property(SOURCE Core/DeviceTarget.cpp APPEND PROPERTY INCLUDE_DIRECTORIES
+    "${CMAKE_CURRENT_SOURCE_DIR}/Runtime"
+    $<TARGET_PROPERTY:hip::host,INTERFACE_INCLUDE_DIRECTORIES>)
+else()
   find_package(hip CONFIG QUIET)
   find_package(hsa-runtime64 CONFIG QUIET)
   _loom_runtime_soname(hip::amdhip64 _loom_hip_runtime)

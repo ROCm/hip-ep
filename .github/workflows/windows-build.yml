@@ -78,6 +78,16 @@ jobs:
       llvm_cache_key: ${{ needs.prebuild.outputs.llvm_cache_key }}
       ort_cache_key: ${{ needs.prebuild.outputs.ort_cache_key }}
 
+  # Loom compiler backend (lib/Loom), off by default: build-required.yml's
+  # loom output runs it, as it runs linux-build.yml's build-linux-loom.
+  build_loom:
+    needs: [build_required, prebuild]
+    if: needs.build_required.outputs.loom == 'true'
+    uses: ./.github/workflows/windows-build-loom.yml
+    with:
+      llvm_cache_key: ${{ needs.prebuild.outputs.llvm_cache_key }}
+      ort_cache_key: ${{ needs.prebuild.outputs.ort_cache_key }}
+
   # A push of a commit that the merge queue already tested skips the GPU
   # suites: the queue fast-forwards main to the exact commit its merge_group
   # run tested, and that run's artifacts serve as the main baselines (see
