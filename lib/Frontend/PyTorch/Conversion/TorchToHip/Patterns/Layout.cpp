@@ -20,6 +20,7 @@
 #include "llvm/Support/CheckedArithmetic.h"
 
 #include <algorithm>
+#include <cmath>
 #include <type_traits>
 
 using namespace mlir;
@@ -549,14 +550,30 @@ class ConstantPadLowering
     Attribute fill;
     if (auto floating = dyn_cast<FloatType>(element);
         floating && (floating.isF16() || floating.isF32())) {
-      double value;
+      const llvm::fltSemantics &semantics = floating.getFloatSemantics();
+      APFloat value(semantics);
+      double real;
       int64_t integer;
-      if (!matchPattern(op.getValue(), Torch::m_TorchConstantFloat(&value))) {
-        if (!matchPattern(op.getValue(), Torch::m_TorchConstantInt(&integer)))
-          return rewriter.notifyMatchFailure(op,
-                                             "requires a constant fill value");
-        value = static_cast<double>(integer);
+      if (matchPattern(op.getValue(), Torch::m_TorchConstantFloat(&real))) {
+        value = APFloat(real);
+        bool lossy;
+        value.convert(semantics, APFloat::rmNearestTiesToEven, &lossy);
+      } else if (matchPattern(op.getValue(),
+                              Torch::m_TorchConstantInt(&integer))) {
+        // Rounds once, as PyTorch converts an integer scalar.
+        real = static_cast<double>(integer);
+        value.convertFromAPInt(APInt(64, integer, /*isSigned=*/true),
+                               /*IsSigned=*/true, APFloat::rmNearestTiesToEven);
+      } else {
+        return rewriter.notifyMatchFailure(op,
+                                           "requires a constant fill value");
       }
+      // PyTorch rejects a finite fill beyond the element type's range instead
+      // of padding with infinity.
+      if (std::isfinite(real) &&
+          std::abs(real) > APFloat::getLargest(semantics).convertToDouble())
+        return rewriter.notifyMatchFailure(
+            op, "fill value overflows the element type");
       fill = rewriter.getFloatAttr(floating, value);
     } else if (element.isSignlessInteger(64) || element.isSignlessInteger(32)) {
       int64_t value;
