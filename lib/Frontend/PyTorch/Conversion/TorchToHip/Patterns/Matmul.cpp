@@ -12,6 +12,7 @@
 #include "mlir/Dialect/Tensor/IR/Tensor.h"
 #include "mlir/Transforms/DialectConversion.h"
 #include "torch-mlir/Dialect/Torch/IR/TorchOps.h"
+#include <cmath>
 #include <type_traits>
 
 using namespace mlir;
@@ -237,29 +238,37 @@ class LinearLowering : public OpConversionPattern<Torch::AtenLinearOp> {
 /// leading dimensions of a rank-3-or-more left operand fold into its rows when
 /// the right one is a plain matrix. Every reshape is a view of contiguous
 /// memory: the only kernel is the product.
-class MatmulMixedRankLowering
-    : public OpConversionPattern<Torch::AtenMatmulOp> {
-  using OpConversionPattern::OpConversionPattern;
+///
+/// aten.dot (two vectors) and aten.mv (a matrix and a vector) are the same
+/// products; only the name of the second operand differs.
+template <typename TorchOp>
+class MatmulMixedRankLowering : public OpConversionPattern<TorchOp> {
+  using Base = OpConversionPattern<TorchOp>;
+  using Base::Base;
 
   LogicalResult
-  matchAndRewrite(Torch::AtenMatmulOp op, OpAdaptor adaptor,
+  matchAndRewrite(TorchOp op, typename Base::OpAdaptor adaptor,
                   ConversionPatternRewriter &rewriter) const override {
     Value lhs = adaptor.getSelf();
-    Value rhs = adaptor.getOther();
+    Value rhs;
+    if constexpr (std::is_same_v<TorchOp, Torch::AtenMatmulOp>)
+      rhs = adaptor.getOther();
+    else
+      rhs = adaptor.getVec();
     auto lhsType = dyn_cast<RankedTensorType>(lhs.getType());
     auto rhsType = dyn_cast<RankedTensorType>(rhs.getType());
     auto resultType =
-        getTypeConverter()->convertType<RankedTensorType>(op.getResult());
+        this->getTypeConverter()->template convertType<RankedTensorType>(
+            op.getResult());
     if (!lhsType || !rhsType || !resultType || !lhsType.hasStaticShape() ||
         !rhsType.hasStaticShape() || !resultType.hasStaticShape() ||
-        (lhsType.getRank() == rhsType.getRank() && lhsType.getRank() != 1) ||
-        lhsType.getRank() < 1 || rhsType.getRank() < 1 ||
-        rhsType.getRank() > 2 ||
+        lhsType.getRank() == rhsType.getRank() || lhsType.getRank() < 1 ||
+        rhsType.getRank() < 1 || rhsType.getRank() > 2 ||
         llvm::any_of(lhsType.getShape(), [](int64_t d) { return d <= 0; }) ||
         llvm::any_of(rhsType.getShape(), [](int64_t d) { return d <= 0; }))
       return rewriter.notifyMatchFailure(op,
                                          "requires static, nonempty operands "
-                                         "of different ranks, or two vectors");
+                                         "of different ranks");
     Type element = lhsType.getElementType();
     if ((!element.isF16() && !element.isF32()) ||
         rhsType.getElementType() != element ||
@@ -271,8 +280,6 @@ class MatmulMixedRankLowering
     const int64_t k = lhsType.getDimSize(lhsRank - 1);
     if (k != rhsType.getDimSize(0))
       return rewriter.notifyMatchFailure(op, "contraction extents differ");
-    if (lhsRank == 1 && rhsRank == 1 && resultType.getRank() != 0)
-      return rewriter.notifyMatchFailure(op, "dot product result is a scalar");
 
     Location loc = op.getLoc();
     Value left = lhs;
@@ -348,11 +355,116 @@ class MatmulMixedRankLowering
   }
 };
 
+/// The dot product of two vectors, as the sum of their product: a rank-0
+/// result cannot be a view of a [1, 1] matrix product, because a graph output
+/// returned through a collapse to rank zero has no output-allocator plan.
+template <typename TorchOp>
+class DotLowering : public OpConversionPattern<TorchOp> {
+  using Base = OpConversionPattern<TorchOp>;
+  using Base::Base;
+
+  LogicalResult
+  matchAndRewrite(TorchOp op, typename Base::OpAdaptor,
+                  ConversionPatternRewriter &rewriter) const override {
+    Value lhs = op->getOperand(0);
+    Value rhs = op->getOperand(1);
+    auto lhsType = dyn_cast<Torch::ValueTensorType>(lhs.getType());
+    auto rhsType = dyn_cast<Torch::ValueTensorType>(rhs.getType());
+    auto resultType = dyn_cast<Torch::ValueTensorType>(op.getType());
+    if (!lhsType || !rhsType || !resultType || !lhsType.hasSizes() ||
+        !rhsType.hasSizes() || lhsType.getSizes().size() != 1 ||
+        rhsType.getSizes().size() != 1 || !resultType.hasSizes() ||
+        !resultType.getSizes().empty() || !lhsType.hasDtype() ||
+        lhsType.getDtype() != rhsType.getDtype() ||
+        lhsType.getSizes() != rhsType.getSizes())
+      return rewriter.notifyMatchFailure(
+          op, "requires two vectors of one length and dtype");
+    Location loc = op.getLoc();
+    Value product =
+        Torch::AtenMulTensorOp::create(rewriter, loc, lhsType, lhs, rhs);
+    Value none = Torch::ConstantNoneOp::create(rewriter, loc);
+    rewriter.replaceOpWithNewOp<Torch::AtenSumOp>(op, resultType, product,
+                                                  none);
+    return success();
+  }
+};
+
+/// aten.addmm: alpha * (mat1 @ mat2) + beta * self as one GEMM, with self as
+/// the beta term, so no separate bias add runs.
+class AddmmLowering : public OpConversionPattern<Torch::AtenAddmmOp> {
+  using OpConversionPattern::OpConversionPattern;
+
+  static bool readScalar(Value value, float &result) {
+    double real;
+    int64_t integer;
+    if (matchPattern(value, Torch::m_TorchConstantFloat(&real)))
+      result = static_cast<float>(real);
+    else if (matchPattern(value, Torch::m_TorchConstantInt(&integer)))
+      result = static_cast<float>(integer);
+    else
+      return false;
+    return std::isfinite(result);
+  }
+
+  LogicalResult
+  matchAndRewrite(Torch::AtenAddmmOp op, OpAdaptor adaptor,
+                  ConversionPatternRewriter &rewriter) const override {
+    auto aType = dyn_cast<RankedTensorType>(adaptor.getMat1().getType());
+    auto bType = dyn_cast<RankedTensorType>(adaptor.getMat2().getType());
+    auto cType = dyn_cast<RankedTensorType>(adaptor.getSelf().getType());
+    auto resultType =
+        getTypeConverter()->convertType<RankedTensorType>(op.getResult());
+    float alpha, beta;
+    if (!aType || !bType || !cType || !resultType || !aType.hasStaticShape() ||
+        !bType.hasStaticShape() || !cType.hasStaticShape() ||
+        !resultType.hasStaticShape() || aType.getRank() != 2 ||
+        bType.getRank() != 2 || resultType.getRank() != 2 ||
+        !readScalar(op.getAlpha(), alpha) || !readScalar(op.getBeta(), beta))
+      return rewriter.notifyMatchFailure(
+          op, "requires static matrices and constant alpha and beta");
+    Type element = aType.getElementType();
+    const int64_t m = aType.getDimSize(0), k = aType.getDimSize(1),
+                  n = bType.getDimSize(1);
+    // The addend is a full matrix or a row of per-column terms, the two shapes
+    // the GEMM's C operand takes.
+    const bool fullAddend = cType.getRank() == 2 && cType.getDimSize(0) == m &&
+                            cType.getDimSize(1) == n;
+    const bool rowAddend = cType.getRank() == 1 && cType.getDimSize(0) == n;
+    if ((!element.isF16() && !element.isF32()) ||
+        bType.getElementType() != element ||
+        cType.getElementType() != element ||
+        resultType.getElementType() != element || bType.getDimSize(0) != k ||
+        resultType.getDimSize(0) != m || resultType.getDimSize(1) != n ||
+        m <= 0 || k <= 0 || n <= 0 || (!fullAddend && !rowAddend))
+      return rewriter.notifyMatchFailure(op,
+                                         "incompatible addmm shapes or dtype");
+    FailureOr<Value> ctxOrFailure = hip::getContextArg(op, rewriter);
+    if (failed(ctxOrFailure))
+      return failure();
+    Location loc = op.getLoc();
+    Value init =
+        tensor::EmptyOp::create(rewriter, loc, resultType.getShape(), element);
+    SmallVector<Value> operands{*ctxOrFailure, adaptor.getMat1(),
+                                adaptor.getMat2(), adaptor.getSelf(), init};
+    SmallVector<NamedAttribute> attrs{
+        rewriter.getNamedAttr("alpha", rewriter.getF32FloatAttr(alpha)),
+        rewriter.getNamedAttr("beta", rewriter.getF32FloatAttr(beta)),
+        rewriter.getNamedAttr("transA", rewriter.getI64IntegerAttr(0)),
+        rewriter.getNamedAttr("transB", rewriter.getI64IntegerAttr(0))};
+    rewriter.replaceOp(
+        op, hip::GemmOp::create(rewriter, loc, operands, attrs).getResult(0));
+    return success();
+  }
+};
+
 } // namespace
 
 void hip::pytorch::populateMatmulPatterns(RewritePatternSet &patterns,
                                           const TypeConverter &converter) {
-  patterns.add<LinearLowering, MatmulMixedRankLowering,
+  patterns.add<LinearLowering, AddmmLowering,
+               MatmulMixedRankLowering<Torch::AtenMatmulOp>,
+               DotLowering<Torch::AtenDotOp>, DotLowering<Torch::AtenMatmulOp>,
+               MatmulMixedRankLowering<Torch::AtenMvOp>,
                MatmulLowering<Torch::AtenMmOp, 2>,
                MatmulLowering<Torch::AtenBmmOp, 3>,
                MatmulLowering<Torch::AtenMatmulOp, 2>,
