@@ -10,7 +10,8 @@ using namespace llvm;
 namespace mlir::hip::loom {
 namespace {
 
-// Template names and signatures as Schedules/schedule_library.py emits them.
+// Template names and signatures as Schedules/generator/schedule_library.py
+// emits them.
 constexpr ScheduleFamily kRows{"rows", "@hip.packed.f16.row_preference", "%m",
                                "i1, i1, index"};
 constexpr ScheduleFamily kMatrixChoice{

@@ -4,8 +4,8 @@
 ##
 
 # The fp32 GEMV, packed-weight (products and rows), Q8_1, routing, token-major
-# GQA and gated delta rule kernels of custom_kernels_<arch> against host
-# references, on a gfx1151 GPU (exit 77: no such GPU, skipped).
+# GQA, gated delta rule and selective scan kernels of custom_kernels_<arch>
+# against host references, on a gfx1151 GPU (exit 77: no such GPU, skipped).
 # Each slice a gfx1151 loads is tested: its own and the gfx11-generic one
 # release builds ship.
 
@@ -44,10 +44,15 @@ foreach(arch IN ITEMS gfx1151 gfx11-generic)
       kquant_get_rows_test.hip
       kquant_matmul_test.hip
       kquant_mul_mat_id_test.hip
+      kquant_q8_output_test.hip
       kquant_small_block_test.hip
       kquant_swiglu_test.hip
+      quantize_q8_1_row_scaled_test.hip
+      quantize_q8_1_prologue_test.hip
+      row_program_test.hip
       moe_route_test.hip
       skip_rms_norm_q8_1_test.hip
+      ssm_scan_test.hip
       strided_gather_test.hip
       token_major_gqa_test.hip)
     get_filename_component(name "${source}" NAME_WE)

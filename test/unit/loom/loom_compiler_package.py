@@ -86,7 +86,7 @@ def main():
             "bin/loom-compile",
             "bin/hip-loom-prepare",
             "recipes/projection.loom",
-            f"recipes/targets/{first}_f32.loom",
+            f"recipes/matmul/schedules/targets/{first}_f32.loom",
         ):
             path = package / relative
             original = path.read_bytes()

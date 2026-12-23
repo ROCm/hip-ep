@@ -13,9 +13,12 @@ Licensed under the MIT License.
    `lib/HipepBackend/Ops.cpp`). The op computes
    `Y[M,N] = A[M,K] · decode(B)ᵀ`; K and N are static, M may be dynamic.
 2. `buildHipToLLVMPipeline` (`lib/Dialect/Hip/Transforms/Pipelines.cpp`) runs
-   `loom-compile-packed-matmul` after bufferization and before op-state slot
-   assignment. The pass (`Ops/MatmulPacked/Compiler/Loom.cpp`) hands each op to
-   the packed compiler (`PackedCompiler.cpp`, `PreparedProjection.cpp`,
+   `loom-compile` (earlier name: `loom-compile-packed-matmul`) after
+   bufferization and before op-state slot assignment. The pass
+   (`Core/CompilePass.cpp`) hands each op to the operator provider that owns
+   it (`Core/OperatorProvider.h`, registered in `Ops/Registry.cpp`); packed
+   matmul's provider (`Ops/MatmulPacked/Compiler/PackedMatmulProvider.cpp`)
+   uses the packed compiler (`PackedCompiler.cpp`, `PreparedProjection.cpp`,
    `PackedSchedules.cpp`), which runs the pinned Loom tools and
    `hip-loom-prepare` as subprocesses (about 1 s per distinct projection on
    Strix Halo, 600 s limit per run) and attaches the image and grid function.

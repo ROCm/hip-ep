@@ -8,8 +8,8 @@
 #include "Graph.h"
 
 #include "hip/Conversion/GgmlToHip/PackedMatmulAdmission.h"
+#include "hip/Dialect/Hip/IR/HipKQuant.h"
 #include "hip/Dialect/Hip/Transforms/Pipelines.h"
-#include "hip/Dialect/IR/HipKQuant.h"
 #include "hip/Frontend/Ggml/GgmlTensor.h"
 
 #include "llvm/ADT/STLExtras.h"
@@ -25,6 +25,10 @@
 
 namespace hipep_backend {
 namespace {
+
+bool isBF16Type(int32_t type) {
+  return hip::ggml::typeName(type).value_or("") == "bf16";
+}
 
 bool isDenseType(int32_t type) {
   const std::string name = hip::ggml::typeName(type).value_or("");
@@ -160,6 +164,8 @@ const std::set<std::string> &supportedOps() {
         "SQRT",
         "LOG",
         "POOL_1D",
+        // A Mamba-2 layer's scan.
+        "SSM_SCAN",
     };
     const char *filter = std::getenv("HIPEP_BACKEND_OPS");
     if (filter == nullptr || *filter == 0)
@@ -241,7 +247,7 @@ bool supports(const hipep_backend_split_desc &desc,
   if (op == "MUL_MAT" && node.src[0] >= 0 &&
       static_cast<size_t>(node.src[0]) < desc.n_tensors) {
     const int32_t type = tensorAt(desc, static_cast<size_t>(node.src[0])).type;
-    if (!isDenseType(type) && !isKQuantType(type)) {
+    if (!isDenseType(type) && !isKQuantType(type) && !isBF16Type(type)) {
       if (std::optional<llvm::StringRef> reason =
               packedMatmulRefusal(desc, node, packedEncodings)) {
         logRefusal(node, *reason);
@@ -315,6 +321,14 @@ bool supports(const hipep_backend_split_desc &desc,
          indices.ne[1] != 1 || indices.ne[2] != 1 || indices.ne[3] != 1))
       return false;
   }
+  // One decay a head (Mamba-2), one state snapshot, and a state row the
+  // kernel's wave carries (at most 8 floats a lane).
+  if (op == "SSM_SCAN" && node.src[0] >= 0 && node.src[3] >= 0) {
+    if (tensorAt(desc, static_cast<size_t>(node.src[3])).ne[0] != 1 ||
+        node.op_params[0] != 1 ||
+        tensorAt(desc, static_cast<size_t>(node.src[0])).ne[0] > 256)
+      return false;
+  }
   // A gate per value head, not per channel (KDA), and the kernel's widths.
   if (op == "GATED_DELTA_NET" && node.src[3] >= 0 && node.src[2] >= 0) {
     const hipep_backend_tensor_desc &value =
@@ -341,8 +355,7 @@ bool supports(const hipep_backend_split_desc &desc,
       continue;
     }
     // A bf16 weight (a multi-token prediction layer's gates) is widened.
-    const bool bf16Weight = i == 0 && op == "MUL_MAT" &&
-                            hip::ggml::typeName(type).value_or("") == "bf16";
+    const bool bf16Weight = i == 0 && op == "MUL_MAT" && isBF16Type(type);
     // A packed weight MUL_MAT multiplies by, and a packed table's rows
     // (GET_ROWS) are decoded from: the kernels read its blocks where
     // llama.cpp loaded them.

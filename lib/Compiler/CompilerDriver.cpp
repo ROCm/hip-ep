@@ -50,6 +50,7 @@
 #include "llvm/Support/Path.h"
 #include "llvm/Support/SourceMgr.h"
 #include "llvm/Support/raw_ostream.h"
+#include "llvm/Support/xxhash.h"
 
 #include "hip/debug_log.h"
 
@@ -236,13 +237,26 @@ resolveRocMlirSettings(const std::optional<std::string> &rocmlirOption,
   return settings;
 }
 
+// Built-in pipeline only: HIPDNN_EP_DEMOTE_F64 feeds the head and tail
+// builders.
+static bool demoteF64Enabled() {
+  std::string v = hip_get_env("HIPDNN_EP_DEMOTE_F64");
+  return v.empty() || hip_value_is_on(v);
+}
+
 std::string rocMlirArtifactTargetFor(const RocMlirSettings &settings,
                                      int64_t (*numCU)()) {
-#ifdef ENABLE_ROCMLIRTRITON
   // Mirror the dispatch order in compileImpl: HIPDNN_EP_PIPELINE takes
-  // precedence, so the rocMLIR arm (and its HSACO) is not reached under it.
-  if (hip_get_env("HIPDNN_EP_PIPELINE").empty() &&
-      rocMlirPipelineRequested(settings)) {
+  // precedence and bypasses the built-in builders (and HIPDNN_EP_DEMOTE_F64).
+  // Fingerprint the full override string so any custom pipeline or option
+  // combination gets its own cache identity.
+  std::string customPipeline = hip_get_env("HIPDNN_EP_PIPELINE");
+  if (!customPipeline.empty()) {
+    return "+pipeline=" + llvm::utohexstr(llvm::xxh3_64bits(customPipeline),
+                                          /*LowerCase=*/true, /*Width=*/16);
+  }
+#ifdef ENABLE_ROCMLIRTRITON
+  if (rocMlirPipelineRequested(settings)) {
     std::string target = mlir::hip::resolveRocMlirArch();
     // Which perfConfig each kernel was tuned to is baked into the embedded
     // HSACO. Autotune runs unless HIP_ROCMLIR_SKIP_BENCHMARKING is set, so
@@ -283,12 +297,16 @@ std::string rocMlirArtifactTargetFor(const RocMlirSettings &settings,
     // different artifact.
     if (!target.empty() && winogradRequested(mlir::hip::resolveRocMlirArch()))
       target += "+winograd";
+    if (!target.empty() && !demoteF64Enabled())
+      target += "+no-demote-f64";
     return target;
   }
 #else
   (void)settings;
   (void)numCU;
 #endif
+  if (!demoteF64Enabled())
+    return "+no-demote-f64";
   return "";
 }
 
@@ -428,7 +446,8 @@ bool CompilerDriver::compileImpl(mlir::ModuleOp module,
     logPhase("linkRuntime");
   }
 
-  optimizeLLVMIR(llvmModule.get(), options.opt_level);
+  optimizeLLVMIR(llvmModule.get(), options.opt_level,
+                 options.skip_called_value_propagation);
   logPhase("optimizeLLVMIR");
 
   if (!native) {
@@ -618,7 +637,7 @@ bool CompilerDriver::runMLIRPasses(
 
     {
       mlir::PassManager headPm(module.getContext());
-      mlir::hip::buildOnnxToHipPipelineHead(headPm);
+      mlir::hip::buildOnnxToHipPipelineHead(headPm, demoteF64Enabled());
       // rocMLIR convolutions run in proportion to their outputs, so here a
       // slice that steps over output positions also becomes the stride of
       // the convolution it reads (the shared head leaves the step).
@@ -881,6 +900,7 @@ bool CompilerDriver::runMLIRPasses(
         mlir::hip::kDefaultExternalizeMinNumElements;
     onnxToHipOpts.skipConstantData = options.skip_constant_data;
     onnxToHipOpts.qmoeExpertOffload = options.qmoe_expert_offload;
+    onnxToHipOpts.demoteF64 = demoteF64Enabled();
 
     mlir::hip::buildOnnxToHipPipeline(pm, onnxToHipOpts, fileSystem_);
 
@@ -1019,9 +1039,10 @@ CompilerDriver::translateToLLVMIR(mlir::ModuleOp module,
   return llvmModule;
 }
 
-void CompilerDriver::optimizeLLVMIR(llvm::Module *llvmModule, int optLevel) {
+void CompilerDriver::optimizeLLVMIR(llvm::Module *llvmModule, int optLevel,
+                                    bool skipCalledValuePropagation) {
   hipdnn::LLVMBackend backend;
-  backend.optimizeLLVMIR(llvmModule, optLevel);
+  backend.optimizeLLVMIR(llvmModule, optLevel, skipCalledValuePropagation);
 }
 
 bool CompilerDriver::emitLlvmIr(llvm::Module *llvmModule,

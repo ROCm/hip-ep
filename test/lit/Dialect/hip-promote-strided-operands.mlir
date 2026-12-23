@@ -648,3 +648,50 @@ func.func @gated_delta_net_static_alloc_runtime_size_promoted(
   memref.dealloc %gates : memref<1x4x96xf16>
   return
 }
+
+// ----------------------------------------------------------------------------
+// hip.ssm_scan reads x, B and C at their sequence and token strides: the
+// columns of one packed row ([x | B | C] a token, 96 values) are read in
+// place. dt, a column of a wider row, is still copied.
+// ----------------------------------------------------------------------------
+// CHECK-LABEL: func.func @ssm_scan_packed_columns_in_place
+// CHECK:         memref.copy {{.*}} : memref<1x1x5x4xf32, strided<[100, 100, 20, 1], offset: 16>> to memref<1x1x5x4xf32>
+// CHECK-NOT:     memref.copy
+// CHECK:         hip.ssm_scan
+func.func @ssm_scan_packed_columns_in_place(
+    %ctx: !hip.context, %s: memref<1x4x8x16xf32>,
+    %x: memref<1x5x4x8xf32, strided<[480, 96, 8, 1]>>,
+    %dt: memref<1x1x5x4xf32, strided<[100, 100, 20, 1], offset: 16>>,
+    %a: memref<1x1x4x1xf32>,
+    %b: memref<1x5x2x16xf32, strided<[480, 96, 16, 1], offset: 32>>,
+    %c: memref<1x5x2x16xf32, strided<[480, 96, 16, 1], offset: 64>>,
+    %ids: memref<1x1x1x1xi32>, %out: memref<1x1x1x672xf32>) {
+  hip.ssm_scan(%ctx) ins(%s, %x, %dt, %a, %b, %c, %ids
+      : memref<1x4x8x16xf32>, memref<1x5x4x8xf32, strided<[480, 96, 8, 1]>>,
+        memref<1x1x5x4xf32, strided<[100, 100, 20, 1], offset: 16>>,
+        memref<1x1x4x1xf32>,
+        memref<1x5x2x16xf32, strided<[480, 96, 16, 1], offset: 32>>,
+        memref<1x5x2x16xf32, strided<[480, 96, 16, 1], offset: 64>>,
+        memref<1x1x1x1xi32>)
+    outs(%out : memref<1x1x1x672xf32>)
+  return
+}
+
+// x whose values are strided within a token is copied.
+// CHECK-LABEL: func.func @ssm_scan_strided_values_promoted
+// CHECK:         memref.copy {{.*}} : memref<1x5x4x8xf32, strided<[960, 192, 16, 2]>> to memref<1x5x4x8xf32>
+// CHECK-NOT:     memref.copy
+// CHECK:         hip.ssm_scan
+func.func @ssm_scan_strided_values_promoted(
+    %ctx: !hip.context, %s: memref<1x4x8x16xf32>,
+    %x: memref<1x5x4x8xf32, strided<[960, 192, 16, 2]>>,
+    %dt: memref<1x1x5x4xf32>, %a: memref<1x1x4x1xf32>,
+    %b: memref<1x5x2x16xf32>, %c: memref<1x5x2x16xf32>,
+    %ids: memref<1x1x1x1xi32>, %out: memref<1x1x1x672xf32>) {
+  hip.ssm_scan(%ctx) ins(%s, %x, %dt, %a, %b, %c, %ids
+      : memref<1x4x8x16xf32>, memref<1x5x4x8xf32, strided<[960, 192, 16, 2]>>,
+        memref<1x1x5x4xf32>, memref<1x1x4x1xf32>, memref<1x5x2x16xf32>,
+        memref<1x5x2x16xf32>, memref<1x1x1x1xi32>)
+    outs(%out : memref<1x1x1x672xf32>)
+  return
+}
