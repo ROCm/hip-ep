@@ -153,3 +153,105 @@ class TestArgMax:
         empty = np.zeros((2, 0), dtype=np.float32)
         with pytest.raises(ort.OrtException):
             model_runner.run_sample(model, [empty], name="argmax_empty_axis")
+
+
+# The kernel takes a block-per-row path for reduction axes of at least 64
+# elements (see arg_max_kernel.hip). These layouts cover contiguous and strided
+# reads, plus the thread-per-row path for many short rows, so each dispatch
+# branch is exercised.
+_BLOCK_LAYOUTS = {
+    # (rows, axis_size, axis): contiguous reads, few rows.
+    "last": (8, 100, -1),
+    # Strided reads (axis 0), rows under the strided row cutoff.
+    "strided": (102, 100, 0),
+    # Contiguous, wide axis: block path even with many rows.
+    "wide_last": (16, 512, -1),
+    # Contiguous, many rows, short axis: thread-per-row path.
+    "thread_last": (2048, 64, -1),
+}
+
+
+def _layout_array(layout: str, dtype, base2d: np.ndarray) -> tuple[np.ndarray, int]:
+    _, _, axis = _BLOCK_LAYOUTS[layout]
+    x = base2d if axis == -1 else base2d.T
+    return np.ascontiguousarray(x).astype(dtype), axis
+
+
+def _numpy_argmax(x: np.ndarray, axis: int, select_last: int) -> np.ndarray:
+    """Expected indices under the kernel's documented NaN rule.
+
+    The kernel follows numpy.argmax: NaN outranks every finite value, the
+    first NaN wins, and the last NaN wins when select_last is set. The
+    harness's ORT CPU reference does not follow this rule for NaNs after the
+    first element, so NaN cases compare against this instead. Inputs contain no
+    infinities, so mapping NaN to +inf preserves the ordering.
+    """
+    v = x.astype(np.float64)
+    v = np.where(np.isnan(v), np.inf, v)
+    if not select_last:
+        return np.argmax(v, axis=axis).astype(np.int64)
+    n = v.shape[axis]
+    return (n - 1 - np.argmax(np.flip(v, axis=axis), axis=axis)).astype(np.int64)
+
+
+class TestArgMaxBlockPath:
+    # bfloat16, int16 and uint16 are left out: the harness cannot map bfloat16
+    # to an ONNX type, and ORT's CPU reference has no int16/uint16 ArgMax.
+    @pytest.mark.parametrize(
+        "dtype",
+        [
+            np.float16,
+            np.float32,
+            np.float64,
+            np.int8,
+            np.int32,
+            np.int64,
+            np.uint8,
+        ],
+    )
+    @pytest.mark.parametrize("layout", list(_BLOCK_LAYOUTS))
+    def test_unique_max(self, model_runner, dtype, layout):
+        rows, n, _ = _BLOCK_LAYOUTS[layout]
+        rng = np.random.default_rng(11)
+        # Distinct values along each reduced slice; n stays within int8 range.
+        base = np.stack([rng.permutation(n) for _ in range(rows)])
+        x, axis = _layout_array(layout, dtype, base)
+        model = _make_argmax_model(list(x.shape), axis, 0, 0, dtype)
+        actual, expected = model_runner.run_sample(model, [x])
+        compare_outputs(actual, expected, atol=0)
+
+    @pytest.mark.parametrize("dtype", [np.float16, np.float32, np.float64, np.int32])
+    @pytest.mark.parametrize("layout", list(_BLOCK_LAYOUTS))
+    @pytest.mark.parametrize("select_last_index", [0, 1])
+    def test_ties(self, model_runner, dtype, layout, select_last_index):
+        rows, n, _ = _BLOCK_LAYOUTS[layout]
+        rng = np.random.default_rng(13)
+        base = rng.integers(-5, 5, size=(rows, n)).astype(np.float64)
+        # Two maxima per slice, placed at random positions so they can fall in
+        # different thread lanes of the block reduction.
+        for r in range(rows):
+            a, b = sorted(rng.choice(n, 2, replace=False))
+            base[r, a] = 5
+            base[r, b] = 5
+        x, axis = _layout_array(layout, dtype, base)
+        model = _make_argmax_model(list(x.shape), axis, 0, select_last_index, dtype)
+        actual, expected = model_runner.run_sample(model, [x])
+        compare_outputs(actual, expected, atol=0)
+
+    @pytest.mark.parametrize("dtype", [np.float16, np.float32, np.float64])
+    @pytest.mark.parametrize("layout", list(_BLOCK_LAYOUTS))
+    @pytest.mark.parametrize("select_last_index", [0, 1])
+    def test_nan(self, model_runner, dtype, layout, select_last_index):
+        rows, n, _ = _BLOCK_LAYOUTS[layout]
+        rng = np.random.default_rng(17)
+        base = rng.uniform(-4, 4, size=(rows, n))
+        # Every other slice holds two NaNs, which outrank the finite maximum.
+        for r in range(0, rows, 2):
+            a, b = sorted(rng.choice(n, 2, replace=False))
+            base[r, a] = np.nan
+            base[r, b] = np.nan
+        x, axis = _layout_array(layout, dtype, base)
+        model = _make_argmax_model(list(x.shape), axis, 0, select_last_index, dtype)
+        actual, _ = model_runner.run_sample(model, [x])
+        expected = _numpy_argmax(x, axis, select_last_index)
+        compare_outputs(actual, [expected], atol=0)
