@@ -490,6 +490,24 @@ endforeach()
 # Export include directory for Runtime bitcode compilation
 set(HIP_CUSTOM_KERNELS_INCLUDE_DIR "${CMAKE_CURRENT_SOURCE_DIR}/include" PARENT_SCOPE)
 
+# Export resolved HIP device-compiler handles for GPU-free compile-time guards
+# under test/kernel_guards/ (which run in a sibling CMake directory scope).
+if(WIN32)
+    set(HIP_EP_KERNEL_GUARD_CLANG "${HIP_CLANG_EXECUTABLE}"
+        CACHE INTERNAL "HIP clang executable for test/kernel_guards")
+    set(HIP_EP_KERNEL_GUARD_DEVICE_LIB_DIR "${HIP_DEVICE_LIB_DIR}"
+        CACHE INTERNAL "ROCm amdgcn bitcode directory for test/kernel_guards")
+else()
+    set(HIP_EP_KERNEL_GUARD_CLANG "${CMAKE_HIP_COMPILER}"
+        CACHE INTERNAL "HIP clang executable for test/kernel_guards")
+    set(HIP_EP_KERNEL_GUARD_DEVICE_LIB_DIR ""
+        CACHE INTERNAL "ROCm amdgcn bitcode directory for test/kernel_guards")
+endif()
+set(HIP_EP_KERNEL_GUARD_ROCM_PATH "${HIP_PATH}"
+    CACHE INTERNAL "ROCm root path for test/kernel_guards")
+set(HIP_EP_KERNEL_GUARD_INCLUDE_DIRS "${HIP_INCLUDE_DIR}"
+    CACHE INTERNAL "HIP runtime include directories for test/kernel_guards")
+
 # The GQA offline-autotune LUT is embedded per-arch into custom_kernels_<arch>
 # above (pure-CMake file(READ ... HEX) of lut/<arch>.fb), alongside its resolver
 # gqa_autotune.cpp. No loose file is installed and no per-model/per-compile step
@@ -524,23 +542,48 @@ if(HIP_EP_BUILD_ET_REL_KERNELS)
         ${CMAKE_CURRENT_SOURCE_DIR}/include/hip_arch_compat.h
         ${CMAKE_CURRENT_SOURCE_DIR}/include/hip_descriptor_plan.h
         ${CMAKE_CURRENT_SOURCE_DIR}/include/debug_log.h)
+    set(_et_rel_cc "")
+    set(_et_rel_platform_flags "-x" "hip")
+    if(WIN32)
+        set(_et_rel_cc "${HIP_CLANG_EXECUTABLE}")
+        list(APPEND _et_rel_platform_flags
+            "--hip-device-lib-path=${HIP_DEVICE_LIB_DIR}")
+        if(NOT MSVC_VERSION OR MSVC_VERSION GREATER_EQUAL 1950)
+            list(APPEND _et_rel_platform_flags
+                "-Xclang" "-fno-cuda-host-device-constexpr")
+        endif()
+        if(EXISTS "${_MSVC_HIP_CMATH_WORKAROUND_HEADER}")
+            list(APPEND _et_rel_platform_flags
+                "-include" "${_MSVC_HIP_CMATH_WORKAROUND_HEADER}")
+        endif()
+    else()
+        set(_et_rel_cc "${CMAKE_HIP_COMPILER}")
+        list(APPEND _et_rel_platform_flags "--rocm-path=${HIP_PATH}")
+    endif()
+    foreach(_inc IN LISTS HIP_INCLUDE_DIR)
+        list(APPEND _et_rel_platform_flags "-I" "${_inc}")
+    endforeach()
     foreach(_arch IN LISTS HIP_ARCHITECTURES)
         set(_et_rel_objs "")
         set(_et_rel_dir "${CMAKE_CURRENT_BINARY_DIR}/et_rel/${_arch}")
         foreach(_op IN LISTS _et_rel_ops)
             set(_src "${CMAKE_CURRENT_SOURCE_DIR}/hip/${_op}_kernel.hip")
+            set(_scratch "${_et_rel_dir}/scratch_${_op}")
+            set(_raw_obj "${_scratch}/${_op}_kernel-hip-amdgcn-amd-amdhsa-${_arch}.o")
             set(_obj "${_et_rel_dir}/${_op}_kernel.o")
             add_custom_command(
                 OUTPUT "${_obj}"
-                COMMAND ${CMAKE_COMMAND} -E make_directory "${_et_rel_dir}"
-                COMMAND ${CMAKE_COMMAND} -E env ${HIPCC_ENV}
-                    "${HIPCC_EXECUTABLE}"
+                COMMAND ${CMAKE_COMMAND} -E make_directory "${_scratch}"
+                COMMAND "${_et_rel_cc}"
+                    ${_et_rel_platform_flags}
                     "--offload-arch=${_arch}" "--cuda-device-only"
-                    "--no-gpu-bundle-output"
+                    "--save-temps"
                     "-DHIP_EP_DEVICE_ONLY=1" "-DHIP_EP_STATIC_LDS=1"
-                    "-std=c++17" "-O3"
-                    "-I${CMAKE_CURRENT_SOURCE_DIR}/include"
-                    "-c" "${_src}" "-o" "${_obj}"
+                    "-std=c++17" "-O3" "-Wno-ignored-attributes"
+                    "-I" "${CMAKE_CURRENT_SOURCE_DIR}/include"
+                    "-c" "${_src}" "-o" "${_scratch}/bundled.o"
+                COMMAND ${CMAKE_COMMAND} -E copy_if_different "${_raw_obj}" "${_obj}"
+                WORKING_DIRECTORY "${_scratch}"
                 DEPENDS "${_src}" ${_et_rel_headers}
                 COMMENT "Building static-LDS ET_REL kernel ${_op}_kernel.hip (${_arch})"
                 VERBATIM)
