@@ -18,7 +18,7 @@ make clean
 | Target | Meaning |
 |---|---|
 | `test` | Coverage-tiered sweep -- see "Shape coverage" below. |
-| `test_custom` | Runs one given case through the same check and timer: `--n --c --h --w --k` are required. `--bias` (default 1), `--act` (default `none`) and `--alpha` (LeakyRelu slope, default 0.1) set the fused epilogue; `--residual 1` adds the residual tail with `--scale` (default 1), `--post-act` (default `none`) and `--post-alpha` (default 0.1), and needs the shape class (a bias, even H and W, K a multiple of 8). `--waves` picks the 4- or 8-wave configuration (default 0: the compiler's rule, 8 when N * C * K >= 1.5M); `--shape-class 0` forces the general instance. Unknown, repeated, incomplete or unsupported arguments exit 2. |
+| `test_custom` | Runs one given case through the same check and timer: `--n --c --h --w --k` are required. `--bias` (default 1), `--act` (default `none`) and `--alpha` (LeakyRelu slope, default 0.1) set the fused epilogue; `--residual 1` adds the residual tail with `--scale` (default 1), `--post-act` (default `none`) and `--post-alpha` (default 0.1), and needs the shape class (a bias, even H and W, K a multiple of 8). `--waves` picks the 4- or 8-wave configuration (default 0: the compiler's rule, 8 when N * C * K >= 1.5M over at least 128 output tiles of 2x2); `--shape-class 0` forces the general instance. Unknown, repeated, incomplete or unsupported arguments exit 2. |
 | `clean` | Removes `out/`. |
 
 ## What it checks
@@ -47,7 +47,7 @@ where the reference is finite.
   the largest finite fp16 in the guard, and the two outputs must be bitwise
   identical;
 - the filter store: it starts as NaN, so the transform must write every half,
-  the zero padding to 16 K and 16 C included, and must not write past it;
+  must write +0 to the padding to 16 K and 16 C, and must not write past it;
 - NaN after the bias and after the residual, guard regions around the output
   and a fill pattern that fails any output left unwritten.
 
@@ -72,8 +72,9 @@ Further cases, at every tier:
 Every tier runs all 9 epilogues x 2 wave configurations on each selected shape
 (the three residual epilogues only on a shape of the class). `COVERAGE` only
 thins the shape list (N x C x H x W -> K): tier1 covers whole blocks, a first
-conv with C = 3, odd C above 16 with K % 16 == 8, and odd H and W with
-C % 16 != 0 and K % 8 != 0 at N = 2; tier2 adds an odd K, N = 3, H = W = 1, a
+conv with C = 3, odd C above 16 with K % 16 == 8, odd H and W with
+C % 16 != 0 and K % 8 != 0 at N = 2, and 2 C blocks with 3 K blocks (the
+filter store's block order); tier2 adds an odd K, N = 3, H = W = 1, a
 single tile row and a 64-channel 64x64 trunk; tier3 (default) adds the ResNet
 128 x 56x56 and 256 x 28x28 stages, the 1280-channel 8x8 shape (large
 C * K over few tiles, 4 waves by the rule), and a 64-channel 180x320 frame. A successful run prints one

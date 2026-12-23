@@ -223,9 +223,9 @@ bool winogradRequested(llvm::StringRef arch) {
 #endif
 
 // The default flow has no compile-time device query, so its Winograd is
-// opt-in: HIPDNN_EP_WINOGRAD set and on. The kernels exist for gfx1151 only
-// (the gfx12 family is untested); set it on another GPU and the first
-// Winograd launch fails. See "Default flow" in docs/design/winograd-conv.md.
+// opt-in: HIPDNN_EP_WINOGRAD set and on. The kernels exist for gfx1151 and
+// the gfx12 family (untested); set it on another GPU and the first Winograd
+// launch fails. See "Default flow" in docs/design/winograd-conv.md.
 bool defaultFlowWinogradRequested() {
   return !hip_get_env("HIPDNN_EP_WINOGRAD").empty() &&
          hip_env_is_on("HIPDNN_EP_WINOGRAD");

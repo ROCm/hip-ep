@@ -812,12 +812,12 @@ __device__ void winograd_conv_f23_wmma(F f, Output output, Input x, Weights u,
 
   // With C16 and four waves or fewer, the row loads of the input take a
   // per-lane row offset from the channel block's base (the lane's first
-  // channel, tile and row; out of H or an inactive tile far past any
-  // extent) and the wave-uniform channel step in soffset, the channel block
-  // base in the descriptor: no per-load address math in the channel loop.
+  // channel, tile and row; out of H or an inactive tile, x_byte_count, at
+  // or past every channel block's extent x_byte_count - cb_byte) and the
+  // wave-uniform channel step in soffset, the channel block base in the
+  // descriptor: no per-load address math in the channel loop.
   // Measured on gfx1151, the eight-wave instances are faster without it.
   constexpr bool x_rows_hoisted = C16 and NW <= 4;
-  constexpr int32_t x_row_oob = 0x7ff00000;
   array<int32_t, 4> x_row_v{};
   if constexpr (x_rows_hoisted) {
     const int32_t lane_off =
@@ -825,7 +825,7 @@ __device__ void winograd_conv_f23_wmma(F f, Output output, Input x, Weights u,
     repeat_c<4>([&](auto i) {
       x_row_v[i] = (nt_active and hi[i])
                        ? lane_off + static_cast<int>(i) * sh_b
-                       : x_row_oob;
+                       : oob_byte;
     });
   }
 

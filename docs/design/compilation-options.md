@@ -93,6 +93,14 @@ is not reused.
 | `HIPDNN_EP_ROCMLIR_NO_ATTENTION=1` | No rocMLIR attention kernel: every `hip.multi_head_attention` runs on the HIP runtime kernel, and an attention that arrives as separate ops keeps its two matmul kernels and its softmax. | `+no-attention` |
 | `HIPDNN_EP_ROCMLIR_FORCE_ATTENTION=1` | A rocMLIR attention kernel for every attention in pieces a kernel can take, also where the fusion would decline it because the kernel does not pay on the device (see [rocmlir-fusion.md](rocmlir-fusion.md#when-an-attention-kernel-pays)). A `hip.multi_head_attention` that a kernel supports is taken without it. For measurements. `HIPDNN_EP_ROCMLIR_NO_ATTENTION` wins over it. | `+force-attention` |
 
+The ahead-of-time Winograd conv kernels ([winograd-conv.md](winograd-conv.md))
+have two env vars and no provider option. `HIPDNN_EP_WINOGRAD`: with rocMLIR,
+unset is on for gfx1151, `0` / `off` is off and any other value is on wherever
+the kernels exist (suffix `+winograd`); without rocMLIR, the default flow runs
+them only when it is set and on. `HIPDNN_EP_WINOGRAD_GATE` picks the default
+flow's gate, `default` (unset), `rocmlir` or `none`; the default flow's
+target is then `hip+winograd=<gate>`.
+
 The level-1 pass resolves both provider options once per session
 (`hip::compiler::resolveRocMlirSettings`) and sends the result to the compiler
 as the `rocmlir` table of `CompilationOptions` (`enabled`, `autotune`,

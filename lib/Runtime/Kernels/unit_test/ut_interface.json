@@ -2505,7 +2505,7 @@
               8
             ],
             "exe_default": 0,
-            "description": "Waves per work group of the instance; 0 applies the compiler's rule (8 when n * c * k >= 1500000, else 4)."
+            "description": "Waves per work group of the instance; 0 applies the compiler's rule (8 when n * c * k >= 1500000 and n * ceil(h / 2) * ceil(w / 2) >= 128 tiles, else 4)."
           },
           {
             "name": "shape_class",
@@ -2529,7 +2529,7 @@
           "n >= 1 and c >= 1 and h >= 1 and w >= 1 and k >= 1",
           "residual == 0 or (bias == 1 and h % 2 == 0 and w % 2 == 0 and k % 8 == 0)",
           "alpha <= 1 and post_alpha <= 1",
-          "2 * n * c * h * w + 32 <= 2147483647 and n * k * h * w <= 2147483647 and 12 * k * c <= 2147483647"
+          "2 * n * c * h * w + 32 <= 2147483647 and n * k * h * w <= 2147483647 and 24 * ((k + 15) // 16 * 16) * ((c + 15) // 16 * 16) <= 2147483647"
         ]
       },
       "examples": [

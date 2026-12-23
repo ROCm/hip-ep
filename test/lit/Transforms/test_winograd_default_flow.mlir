@@ -23,6 +23,7 @@
 // 5. vae_512_128  - 512 -> 512 channels at 128x128: gate=default rewrites it,
 //    rocmlir does not
 // 6. eight_waves  - 1280 -> 1280 channels at 16x16 (128 tiles) picks 8 waves
+// 7. tiles_127    - the same channels at 254x2 (127 tiles) pick 4 waves
 // ============================================================================
 
 // RUN: hip-mlir-opt %s --split-input-file --hip-winograd-conv | FileCheck %s --check-prefix=ROCMLIR
@@ -202,4 +203,24 @@ func.func @eight_waves(%ctx: !hip.context, %x: tensor<2x1280x16x16xf16>)
       {kernel_shape = [3, 3], strides = [1, 1], pads = [1, 1, 1, 1],
        dilations = [1, 1], group = 1 : i64} : tensor<2x1280x16x16xf16>
   return %c : tensor<2x1280x16x16xf16>
+}
+
+// -----
+
+// One tile short: 127 * 1 = 127 output tiles at 254x2 run 4 waves.
+// NONE-LABEL: func.func @tiles_127
+// NONE-NOT: hip.conv
+// NONE: hip.winograd_conv
+// NONE-DAG: waves = 4 : i64
+// NONE: return
+func.func @tiles_127(%ctx: !hip.context, %x: tensor<1x1280x254x2xf16>)
+    -> tensor<1x1280x254x2xf16> {
+  %w = hip.constant {memory_address = 4096 : i64, size = 29491200 : i64} : tensor<1280x1280x3x3xf16>
+  %b = hip.constant {value = dense<0.0> : tensor<1280xf16>} : tensor<1280xf16>
+  %i0 = tensor.empty() : tensor<1x1280x254x2xf16>
+  %c = hip.conv(%ctx) ins(%x, %w, %b : tensor<1x1280x254x2xf16>,
+      tensor<1280x1280x3x3xf16>, tensor<1280xf16>) outs(%i0 : tensor<1x1280x254x2xf16>)
+      {kernel_shape = [3, 3], strides = [1, 1], pads = [1, 1, 1, 1],
+       dilations = [1, 1], group = 1 : i64} : tensor<1x1280x254x2xf16>
+  return %c : tensor<1x1280x254x2xf16>
 }

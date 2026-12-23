@@ -24,7 +24,8 @@
 // compiler records which instance (configuration) each op uses. This entry
 // prepares the filter and launches that instance.
 //
-// The kernel reads the filter as a [rows, 3, K, C] Winograd store, not as the
+// The kernel reads the filter as a Winograd store blocked by 16 K x 16 C
+// ([Kp/16, Cp/16, rows * 3, 16, 16], hip_custom_kernels.h), not as the
 // [K, C, 3, 3] model weight. The weight is a model constant, so the store is
 // built on the first call and kept in the op state for the session. The kernel
 // reads HIP_WINOGRAD_INPUT_GUARD_BYTES (16) around the input; the compiler

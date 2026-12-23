@@ -409,6 +409,9 @@ ONNX → HIP  (buildOnnxToHipPipeline)
                                       read hip.constant payloads)
   func.func(hip-fold-batchnorm)      (folds the batch norms recovered above;
                                       must precede externalization)
+  func.func(hip-winograd-conv)       (default flow with HIPDNN_EP_WINOGRAD=1
+                                      only; after the batch-norm fold, before
+                                      externalization)
   hip-externalize-constants
   canonicalize ; cse                 (first canonicalize of the tail; also
                                       rewrites a whole-input average hip.pool

@@ -251,7 +251,7 @@ of `+inf` is `+inf` and ReLU of `-inf` is 0.
 
 | Variable | Effect |
 |---|---|
-| `HIPDNN_EP_WINOGRAD` | rocMLIR flow: unset: on for gfx1151; `0`: off; otherwise on wherever the kernels exist (gfx12 opt-in). Default flow: on only when set and on (gfx1151 only) |
+| `HIPDNN_EP_WINOGRAD` | rocMLIR flow: unset: on for gfx1151; `0`: off; otherwise on wherever the kernels exist (gfx12 opt-in). Default flow: on only when set and on (measured on gfx1151; gfx12 untested) |
 | `HIPDNN_EP_WINOGRAD_GATE` | Default flow: the gate, `default` (default), `rocmlir` or `none` |
 | `HIPDNN_EP_WINOGRAD_VERBOSE` | Default flow: print one `[winograd] config` line per distinct conv to stderr |
 

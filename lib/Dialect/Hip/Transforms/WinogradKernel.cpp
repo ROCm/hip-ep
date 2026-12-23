@@ -41,7 +41,8 @@ WinogradConfig pickWinogradInstance(int64_t n, int64_t c, int64_t k, int64_t h,
   // fast. The raw filter store (8 waves, full transform) lost to fold-at-end
   // on every timed gfx1151 shape, so it is not instantiated; the kernel keeps
   // its code path, and it can be instantiated again if gfx12 timings show it
-  // winning. Every configuration returned here must be one of the instances
+  // winning. gfx12 takes the same rule, untimed. Every configuration
+  // returned here must be one of the instances
   // compiled in lib/Runtime/Kernels/hip/winograd/winograd_conv_nw<waves>.hip.
   WinogradConfig config;
   constexpr int64_t kEightWaveWork = 1500000;

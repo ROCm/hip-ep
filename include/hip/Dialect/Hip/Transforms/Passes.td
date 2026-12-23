@@ -689,7 +689,7 @@ def WinogradConvPass : Pass<"hip-winograd-conv", "mlir::func::FuncOp"> {
     Winograd, and no later step assigns the configuration. `gate` picks the
     shape gate: `rocmlir` (isProfitable, measured against the tuned rocMLIR
     conv), `default` (measured against the default flow's conv kernels; all
-    but both channel counts >= 512 at a side >= 256) or `none` (every
+    but both channel counts >= 512 with both sides >= 256) or `none` (every
     eligible conv).
   }];
   let options = [

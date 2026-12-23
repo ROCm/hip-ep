@@ -93,6 +93,7 @@ constexpr Shape kShapes[] = {
     {1, 17, 10, 12, 24, 1},   // odd C > 16 (C padding), K % 16 == 8
     {2, 24, 7, 9, 20, 1},     // odd H and W, C % 16 != 0, K % 8 != 0, N = 2
     {1, 32, 16, 16, 32, 1},   // whole blocks, more than one tile group
+    {1, 32, 8, 8, 48, 1},     // 2 C blocks, 3 K blocks: the store's order
     {1, 40, 5, 5, 13, 2},     // odd K, odd square
     {3, 64, 14, 14, 64, 2},   // N = 3
     {1, 48, 1, 1, 16, 2},     // H = W = 1: one partial tile
@@ -768,8 +769,16 @@ Verdict run_case(const Problem &p, const Epilogue &e, int waves, bool supported,
     std::vector<unsigned char> bytes(store_bytes + kGuardBytes);
     HIP_CHECK(hipMemcpy(bytes.data(), d_store.get(), bytes.size(),
                         hipMemcpyDeviceToHost));
-    for (size_t i = 0; i < store_bytes; i += 2)
+    // [Kp/16, Cp/16, 12, 16, 16]: the halves past K or C are +0.
+    const size_t cblocks = static_cast<size_t>((s.c + 15) / 16);
+    for (size_t i = 0; i < store_bytes; i += 2) {
       store_ok = store_ok && !(bytes[i] == 0xff && bytes[i + 1] == 0xff);
+      const size_t h = i / 2, block = h / (12 * 256);
+      const auto k = static_cast<int64_t>(block / cblocks * 16 + h % 256 / 16);
+      const auto c = static_cast<int64_t>(block % cblocks * 16 + h % 16);
+      if (k >= s.k || c >= s.c)
+        store_ok = store_ok && bytes[i] == 0 && bytes[i + 1] == 0;
+    }
     for (size_t i = store_bytes; i < bytes.size(); ++i)
       store_ok = store_ok && bytes[i] == kFillByte;
   }
@@ -1118,7 +1127,8 @@ bool parse_options(int argc, char **argv, Options *o) {
   // The launcher's 32-bit ranges (it returns -3 past them).
   constexpr int64_t kMax = INT64_C(0x7fffffff);
   if (s.n * s.c * s.h * s.w * 2 + 2 * HIP_WINOGRAD_INPUT_GUARD_BYTES > kMax ||
-      s.n * s.k * s.h * s.w > kMax || 12 * s.k * s.c > kMax)
+      s.n * s.k * s.h * s.w > kMax ||
+      hip_winograd_f23_store_bytes(s.k, s.c, 0) > kMax)
     return false;
   // The residual instances are shape-class kernels.
   return !e.residual || shape_class(s, e.bias);
