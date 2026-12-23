@@ -2516,6 +2516,56 @@
       "gaps": []
     },
     {
+      "leaf": "conv/Xfp16_Wfp16_Yfp16",
+      "package_executable": "hipdnn-kernel-ut-conv-xfp16-wfp16-yfp16.exe",
+      "source": "test_conv.cpp",
+      "capabilities": {
+        "coverage": true,
+        "timing": "shared",
+        "mode": "label_only",
+        "rank": false
+      },
+      "suite": {
+        "args": ["--coverage"],
+        "coverage_default": "3"
+      },
+      "custom": {
+        "selected_by": "any of --n --cin --cout --h --w --k --stride --pad --group --bias --align; the five geometry flags --n --cin --cout --h --w are then required",
+        "make_args": "ARGS",
+        "params": [
+          {"name": "n", "flag": "--n", "type": "int", "required": true, "description": "Batch, >= 1."},
+          {"name": "cin", "flag": "--cin", "type": "int", "required": true, "description": "Input channels, >= 1 and a multiple of group."},
+          {"name": "cout", "flag": "--cout", "type": "int", "required": true, "description": "Output channels, >= 1 and a multiple of group."},
+          {"name": "h", "flag": "--h", "type": "int", "required": true, "description": "Input height, >= 1."},
+          {"name": "w", "flag": "--w", "type": "int", "required": true, "description": "Input width, >= 1."},
+          {"name": "k", "flag": "--k", "type": "int", "exe_default": 3, "description": "Square kernel extent, >= 1."},
+          {"name": "stride", "flag": "--stride", "type": "int", "exe_default": 1, "description": "Stride on both axes, >= 1."},
+          {"name": "pad", "flag": "--pad", "type": "int", "exe_default": 1, "description": "Padding on both sides of both axes, >= 0."},
+          {"name": "group", "flag": "--group", "type": "int", "exe_default": 1, "description": "Groups, >= 1; divides cin and cout."},
+          {"name": "bias", "flag": "--bias", "type": "int", "choices": [0, 1], "exe_default": 1, "description": "Per-channel bias."},
+          {"name": "align", "flag": "--align", "type": "enum", "choices": ["aligned", "misaligned"], "exe_default": "aligned", "description": "misaligned: input and weights one element off a 256-byte boundary."}
+        ],
+        "constraints": [
+          "cin and cout are multiples of group",
+          "the padded input is at least the kernel extent on both axes",
+          "unknown, duplicate, incomplete or unsupported arguments exit 2"
+        ],
+        "checks": [
+          "n >= 1 and cin >= 1 and cout >= 1 and h >= 1 and w >= 1",
+          "k >= 1 and stride >= 1 and pad >= 0 and group >= 1",
+          "cin % group == 0 and cout % group == 0",
+          "h + 2 * pad >= k and w + 2 * pad >= k"
+        ]
+      },
+      "examples": [
+        {"name": "suite_tier1", "coverage": 1},
+        {"name": "sd15_unet_8x8", "values": {"n": 2, "cin": 1280, "cout": 1280, "h": 8, "w": 8}},
+        {"name": "yolov5lu_40x40", "values": {"n": 1, "cin": 512, "cout": 64, "h": 40, "w": 40}}
+      ],
+      "devices": ["gfx1150", "gfx1151"],
+      "gaps": []
+    },
+    {
       "leaf": "winograd_conv/Xfp16_Wfp16_Yfp16",
       "package_executable": "hipdnn-kernel-ut-winograd-conv-xfp16-wfp16-yfp16.exe",
       "source": "test_winograd_conv.cpp",
