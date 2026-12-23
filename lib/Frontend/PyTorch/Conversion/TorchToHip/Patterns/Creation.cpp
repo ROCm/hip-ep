@@ -364,6 +364,48 @@ class EyeLowering : public OpConversionPattern<TorchOp> {
   }
 };
 
+// linspace with constant bounds and count is a constant vector. The values use
+// PyTorch's two-sided formula (the second half counts back from the end) in
+// FP32, so the endpoints are exact and the result matches eager.
+class LinspaceLowering : public OpConversionPattern<Torch::AtenLinspaceOp> {
+  using OpConversionPattern::OpConversionPattern;
+
+  static bool number(Value value, double &out) {
+    int64_t integer;
+    if (matchPattern(value, Torch::m_TorchConstantInt(&integer))) {
+      out = static_cast<double>(integer);
+      return true;
+    }
+    return matchPattern(value, Torch::m_TorchConstantFloat(&out));
+  }
+
+  LogicalResult
+  matchAndRewrite(Torch::AtenLinspaceOp op, OneToNOpAdaptor,
+                  ConversionPatternRewriter &rewriter) const override {
+    auto type =
+        getTypeConverter()->convertType<RankedTensorType>(op.getResult());
+    int64_t steps;
+    double first, last;
+    if (!type || type.getRank() != 1 || !type.hasStaticShape() ||
+        !type.getElementType().isF32() || !allocationOptions(op, type, false) ||
+        !matchPattern(op.getSteps(), Torch::m_TorchConstantInt(&steps)) ||
+        steps != type.getDimSize(0) || steps < 1 || steps > (1 << 20) ||
+        !number(op.getStart(), first) || !number(op.getEnd(), last))
+      return rewriter.notifyMatchFailure(
+          op, "requires an FP32 linspace with constant bounds and count");
+    float begin = static_cast<float>(first), end = static_cast<float>(last);
+    float step = steps > 1 ? (end - begin) / static_cast<float>(steps - 1) : 0;
+    SmallVector<float> values;
+    for (int64_t i : llvm::seq<int64_t>(0, steps))
+      values.push_back(i < steps / 2
+                           ? begin + step * static_cast<float>(i)
+                           : end - step * static_cast<float>(steps - i - 1));
+    rewriter.replaceOpWithNewOp<hip::ConstantOp>(
+        op, type, DenseElementsAttr::get(type, ArrayRef<float>(values)));
+    return success();
+  }
+};
+
 } // namespace
 
 void hip::pytorch::populateCreationPatterns(RewritePatternSet &patterns,
@@ -384,5 +426,6 @@ void hip::pytorch::populateCreationPatterns(RewritePatternSet &patterns,
       AllocateTensor<Torch::AtenNewOnesOp>,
       AllocateTensor<Torch::AtenNewFullOp>,
       AllocateTensor<Torch::AtenScalarTensorOp>, EyeLowering<Torch::AtenEyeOp>,
-      EyeLowering<Torch::AtenEyeMOp>>(converter, patterns.getContext());
+      EyeLowering<Torch::AtenEyeMOp>, LinspaceLowering>(converter,
+                                                        patterns.getContext());
 }

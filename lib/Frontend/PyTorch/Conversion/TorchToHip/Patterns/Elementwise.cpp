@@ -375,6 +375,33 @@ class SignLowering : public OpConversionPattern<TorchOp> {
   }
 };
 
+// The triangle of a constant, such as the causal mask ones(t, t).triu(1), is
+// itself a constant: folding it needs no kernel and works for every element
+// type, including the boolean masks hip.trilu does not take.
+DenseElementsAttr foldConstantTriangle(Value input, RankedTensorType type,
+                                       int64_t diagonal, bool upper) {
+  auto constant = input.getDefiningOp<hip::ConstantOp>();
+  auto value =
+      constant ? dyn_cast_or_null<DenseElementsAttr>(constant.getValueAttr())
+               : DenseElementsAttr();
+  if (!value || !type.hasStaticShape() || type.getNumElements() > (1 << 20))
+    return {};
+  int64_t rows = type.getDimSize(type.getRank() - 2);
+  int64_t cols = type.getDimSize(type.getRank() - 1);
+  Type element = type.getElementType();
+  Attribute zero = isa<FloatType>(element)
+                       ? Attribute(FloatAttr::get(element, 0.0))
+                       : Attribute(IntegerAttr::get(element, 0));
+  SmallVector<Attribute> data(value.getValues<Attribute>());
+  for (auto [index, entry] : llvm::enumerate(data)) {
+    int64_t col = static_cast<int64_t>(index) % cols;
+    int64_t row = (static_cast<int64_t>(index) / cols) % rows;
+    if (upper ? col - row < diagonal : col - row > diagonal)
+      entry = zero;
+  }
+  return DenseElementsAttr::get(type, data);
+}
+
 // tril and triu keep one triangle of the last two dimensions and zero the rest,
 // which is hip.trilu (ONNX Trilu) with k the constant diagonal offset.
 template <typename TorchOp, bool Upper>
@@ -394,12 +421,17 @@ class TriluLowering : public OpConversionPattern<TorchOp> {
         input.getRank() < 2)
       return rewriter.notifyMatchFailure(
           op, "requires matching tensors of rank at least two");
-    Type element = input.getElementType();
-    if (!element.isF16() && !element.isBF16() && !element.isF32())
-      return rewriter.notifyMatchFailure(op, "requires FP16, BF16 or FP32");
     int64_t diagonal;
     if (!matchPattern(op.getDiagonal(), Torch::m_TorchConstantInt(&diagonal)))
       return rewriter.notifyMatchFailure(op, "requires a constant diagonal");
+    if (DenseElementsAttr folded =
+            foldConstantTriangle(adaptor.getSelf(), input, diagonal, Upper)) {
+      rewriter.replaceOpWithNewOp<hip::ConstantOp>(op, input, folded);
+      return success();
+    }
+    Type element = input.getElementType();
+    if (!element.isF16() && !element.isBF16() && !element.isF32())
+      return rewriter.notifyMatchFailure(op, "requires FP16, BF16 or FP32");
     Location loc = op.getLoc();
     // SI64Attr is signed; a signless attribute fails the op's constraint.
     auto si64 = rewriter.getIntegerType(64, /*isSigned=*/true);
