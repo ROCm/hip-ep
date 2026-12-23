@@ -3425,6 +3425,12 @@ def Hip_TopKOp : Hip_DpsOp<"top_k"> {
     Implements the ONNX TopK operator: along `axis`, select the top `K`
     elements from the input and return their values and indices.
 
+    Order: NaN compares greater than every number, so `largest = true` returns
+    NaNs first and `largest = false` returns them after every number. Equal
+    elements come by lower index; NaNs of any sign or payload are equal to each
+    other, and -0.0 equals +0.0. `values` holds the input elements at
+    `indices`. The result has this order also for `sorted = false`.
+
     Inputs:
       x - data tensor
       k - scalar or 1-element int64 tensor giving K

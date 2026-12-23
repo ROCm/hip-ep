@@ -12,8 +12,9 @@ exercised. `largest` and `sorted` are both covered.
 
 Outputs are compared bit-exact against the ORT CPU reference (atol=0).
 K above 256 runs on the GPU for full contiguous last-axis sorts and on the host
-otherwise; both are covered. The GPU full-sort NaN case checks the documented
-GPU policy directly because ONNX does not define NaN ordering.
+otherwise; both are covered. ONNX leaves the order of NaN undefined, so the NaN
+cases check the order of hip.top_k directly: NaN greater than every number,
+ties (NaNs included, -0.0 equal to +0.0) by lower index, as PyTorch and NumPy.
 """
 
 from __future__ import annotations
@@ -64,6 +65,129 @@ def _distinct_rows(rng, rows: int, cols: int) -> np.ndarray:
     return out
 
 
+_UINT_VIEW = {
+    np.dtype(np.float16): np.uint16,
+    np.dtype(np.float32): np.uint32,
+    np.dtype(np.float64): np.uint64,
+}
+
+# NaN bit patterns of either sign, with and without payload, quiet and
+# signaling.
+_NAN_BITS = {
+    np.dtype(np.float16): [0x7E00, 0xFE00, 0x7E5A, 0x7C01],
+    np.dtype(np.float32): [0x7FC00000, 0xFFC00000, 0x7FC2A5A5, 0x7F800001],
+    np.dtype(np.float64): [
+        0x7FF8000000000000,
+        0xFFF8000000000000,
+        0x7FF80000DEADBEEF,
+        0x7FF0000000000001,
+    ],
+}
+
+
+def _nan_topk_order(lines: np.ndarray, largest: int) -> np.ndarray:
+    """Indices of every line (last axis) in the order of hip.top_k: sorted by
+    (NaN class, value, index), where largest puts NaN first and negates the
+    value, smallest puts NaN last. NaNs share one value key, and -0.0 folds to
+    +0.0, so both kinds of tie fall back to the index."""
+    nan = np.isnan(lines)
+    with np.errstate(invalid="ignore"):  # signaling NaN payloads
+        value = lines.astype(np.float64)
+    value_key = np.where(nan, 0.0, -value if largest else value) + 0.0
+    nan_class = (~nan if largest else nan).astype(np.int8)
+    index = np.broadcast_to(np.arange(lines.shape[-1]), lines.shape)
+    return np.lexsort((index, value_key, nan_class), axis=-1)
+
+
+def _assert_nan_topk(actual, x: np.ndarray, k: int, axis: int, largest: int):
+    """Indices are the first k of _nan_topk_order on every line along axis,
+    and values are bit-equal to the input at those indices."""
+    lines = np.moveaxis(x, axis, -1)
+    expected = _nan_topk_order(lines, largest)
+    if k == lines.shape[-1] and not largest:
+        np.testing.assert_array_equal(
+            expected, np.argsort(lines, axis=-1, kind="stable")
+        )
+    expected = expected[..., :k]
+    np.testing.assert_array_equal(np.moveaxis(actual[1], axis, -1), expected)
+    view = _UINT_VIEW[x.dtype]
+    np.testing.assert_array_equal(
+        np.moveaxis(actual[0], axis, -1).view(view),
+        np.take_along_axis(lines, expected, axis=-1).view(view),
+    )
+
+
+def _nan_input(rng, shape, axis: int, dtype, layout: str, values: str):
+    """Numbers drawn by `values`, then NaN placed by `layout`.
+
+    ints: integers in [-8, 8) (many ties) with about 3% +inf, 3% -inf and 9%
+    -0.0. near (float32 only): +-1.0 and the 7 floats above it, whose order
+    keys differ only in their low bits, so a key held in a float would merge
+    them. one: a quiet NaN at index 1 of every line; many: each element NaN
+    with probability 0.3; all: every element NaN. many and all cycle the bit
+    patterns of _NAN_BITS."""
+    dtype = np.dtype(dtype)
+    if values == "ints":
+        x = rng.integers(-8, 8, size=shape).astype(dtype)
+        r = rng.random(shape)
+        x[r < 0.03] = np.inf
+        x[(r >= 0.03) & (r < 0.06)] = -np.inf
+        x[(r >= 0.06) & (r < 0.15)] = -0.0
+    elif values == "near":
+        assert dtype == np.float32
+        near = [np.float32(1.0)]
+        for _ in range(7):
+            near.append(np.nextafter(near[-1], np.float32(np.inf)))
+        x = rng.choice(np.asarray(near, dtype=np.float32), size=shape)
+        x = x * rng.choice(np.asarray([-1.0, 1.0], dtype=np.float32), size=shape)
+        x = x.astype(np.float32)
+    else:
+        raise ValueError(values)
+
+    if layout == "one":
+        np.moveaxis(x, axis, -1)[..., 1] = np.nan
+        return x
+    if layout == "many":
+        mask = rng.random(shape) < 0.3
+    elif layout == "all":
+        mask = np.ones(shape, dtype=bool)
+    else:
+        raise ValueError(layout)
+    bits = np.asarray(_NAN_BITS[dtype], dtype=_UINT_VIEW[dtype])
+    x.view(_UINT_VIEW[dtype])[mask] = bits[np.arange(int(mask.sum())) % len(bits)]
+    return x
+
+
+# (shape, axis, k) per execution path of the GPU kernel (launch_top_k) and the
+# host fallback.
+_NAN_ORDER_CASES = [
+    pytest.param([2, 1000], -1, 1, id="top1"),
+    pytest.param([2, 100], -1, 4, id="small-k4"),
+    pytest.param([2, 16], -1, 16, id="small-sort16"),
+    pytest.param([1, 8192], -1, 32, id="small-k32"),
+    pytest.param([2, 10000], -1, 8, id="two-pass-k8"),
+    pytest.param([1, 248320], -1, 32, id="two-pass-k32"),
+    pytest.param([1, 12289], -1, 32, id="two-pass-short-chunk"),
+    pytest.param([1, 40000], -1, 128, id="two-pass-k128"),
+    pytest.param([2, 64], -1, 64, id="rank-sort64"),
+    pytest.param([1, 200], -1, 120, id="rank-k120"),
+    pytest.param([1, 6000], -1, 150, id="rank-two-pass"),
+    pytest.param([2, 512], -1, 512, id="full-sort"),
+    pytest.param([2000, 3], 0, 5, id="block"),
+    pytest.param([16, 2], 0, 16, id="block-sort16"),
+    pytest.param([12, 500], 0, 8, id="thread"),
+    pytest.param([16, 400], 0, 16, id="thread-sort16"),
+    pytest.param([300, 3], 0, 257, id="host-k257"),
+    pytest.param([257, 3], 0, 257, id="host-sort257"),
+]
+
+_NAN_F64_CASES = [
+    p
+    for p in _NAN_ORDER_CASES
+    if p.id in ("top1", "small-sort16", "host-k257", "host-sort257")
+]
+
+
 class TestTopK:
     @pytest.mark.parametrize("largest", [1, 0])
     @pytest.mark.parametrize("sorted_", [1])
@@ -77,7 +201,7 @@ class TestTopK:
         compare_outputs(actual, expected, atol=0)
 
     def test_topk_large_full_sort_f16(self, model_runner):
-        """f16 values are represented exactly by the f32 workspace keys."""
+        """f16 values are represented exactly by the 32-bit workspace keys."""
         cols = 1024
         model = _make_topk_model(
             [1, cols], cols, axis=1, largest=0, sorted_=1, dtype=np.float16
@@ -176,29 +300,14 @@ class TestTopK:
 
     @pytest.mark.parametrize("largest", [1, 0])
     def test_topk_large_full_sort_nan_policy(self, model_runner, largest):
-        """Finite values precede NaNs; ties, including NaNs, use lower indices."""
+        """NaN is greater than every number: first for largest, after every
+        number for smallest; ties, including NaNs, use lower indices."""
         cols = 512
         model = _make_topk_model([1, cols], cols, axis=1, largest=largest, sorted_=1)
         x = (np.arange(cols, dtype=np.float32) % 17)[np.newaxis, :]
         x[0, [3, 100, 400]] = np.nan
         actual, _ = model_runner.run_sample(model, [x])
-
-        expected_indices = sorted(
-            range(cols),
-            key=lambda i: (
-                bool(np.isnan(x[0, i])),
-                0.0
-                if np.isnan(x[0, i])
-                else (-float(x[0, i]) if largest else float(x[0, i])),
-                i,
-            ),
-        )
-        np.testing.assert_array_equal(
-            actual[1][0], np.asarray(expected_indices, dtype=np.int64)
-        )
-        finite_count = cols - 3
-        assert not np.isnan(actual[0][0, :finite_count]).any()
-        assert np.isnan(actual[0][0, finite_count:]).all()
+        _assert_nan_topk(actual, x, cols, 1, largest)
 
     @pytest.mark.parametrize("largest", [1, 0])
     @pytest.mark.parametrize(
@@ -238,28 +347,15 @@ class TestTopK:
 
     @pytest.mark.parametrize("largest", [1, 0])
     def test_topk_short_row_nan_policy_rank_kernel(self, model_runner, largest):
-        """Same policy as the full sort: finite values first, then NaNs, with
-        ties (NaNs included) by lower index. Half the row is NaN and k exceeds
-        the finite count, so NaNs are selected."""
+        """Same order as the full sort: NaN greater than every number, ties
+        (NaNs included) by lower index. Half the row is NaN and k exceeds
+        half the row, so NaNs and numbers are both selected."""
         cols, k = 200, 120
         model = _make_topk_model([1, cols], k, axis=1, largest=largest, sorted_=1)
         x = (np.arange(cols, dtype=np.float32) % 17)[np.newaxis, :]
         x[0, 0::2] = np.nan
         actual, _ = model_runner.run_sample(model, [x])
-
-        def rank_key(i):
-            value = x[0, i]
-            if np.isnan(value):
-                return (1, 0.0, i)
-            return (0, -float(value) if largest else float(value), i)
-
-        expected_indices = sorted(range(cols), key=rank_key)[:k]
-        np.testing.assert_array_equal(
-            actual[1][0], np.asarray(expected_indices, dtype=np.int64)
-        )
-        finite_count = cols // 2
-        assert not np.isnan(actual[0][0, :finite_count]).any()
-        assert np.isnan(actual[0][0, finite_count:]).all()
+        _assert_nan_topk(actual, x, k, 1, largest)
 
     @pytest.mark.parametrize("largest", [1, 0])
     @pytest.mark.parametrize(
@@ -315,8 +411,9 @@ class TestTopK:
 
     @pytest.mark.parametrize("largest", [1, 0])
     def test_topk_rank_two_pass_nan_policy(self, model_runner, largest):
-        """Finite values first, then NaNs by lower index, as in the full sort.
-        Only 100 finite values exist, so k=150 selects 50 NaNs across chunks."""
+        """NaN greater than every number, NaNs by lower index, as in the full
+        sort. Only 100 numbers exist, so k=150 selects NaNs across chunks in
+        both directions."""
         cols, k, finite = 6000, 150, 100
         model = _make_topk_model([1, cols], k, axis=1, largest=largest, sorted_=1)
         rng = np.random.default_rng(610)
@@ -324,19 +421,7 @@ class TestTopK:
         positions = np.sort(rng.choice(cols, size=finite, replace=False))
         x[0, positions] = (np.arange(finite) % 17).astype(np.float32)
         actual, _ = model_runner.run_sample(model, [x])
-
-        def rank_key(i):
-            value = x[0, i]
-            if np.isnan(value):
-                return (1, 0.0, i)
-            return (0, -float(value) if largest else float(value), i)
-
-        expected_indices = sorted(range(cols), key=rank_key)[:k]
-        np.testing.assert_array_equal(
-            actual[1][0], np.asarray(expected_indices, dtype=np.int64)
-        )
-        assert not np.isnan(actual[0][0, :finite]).any()
-        assert np.isnan(actual[0][0, finite:]).all()
+        _assert_nan_topk(actual, x, k, 1, largest)
 
     @pytest.mark.parametrize("largest", [1, 0])
     def test_topk_rank_non_last_axis(self, model_runner, largest):
@@ -423,7 +508,8 @@ class TestTopK:
 
     @pytest.mark.parametrize("largest", [1, 0])
     def test_topk_narrow_axis_nan_policy(self, model_runner, largest):
-        """Finite values first, then NaNs, ties by lower index."""
+        """NaN greater than every number, ties (NaNs included) by lower
+        index."""
         axis_size, lines, k = 12, 500, 8
         model = _make_topk_model(
             [axis_size, lines], k, axis=0, largest=largest, sorted_=1
@@ -432,20 +518,7 @@ class TestTopK:
         x = rng.integers(0, 4, size=(axis_size, lines)).astype(np.float32)
         x[rng.random(x.shape) < 0.5] = np.nan
         actual, _ = model_runner.run_sample(model, [x])
-
-        expected_indices = np.empty((k, lines), dtype=np.int64)
-        for col in range(lines):
-
-            def rank_key(i):
-                value = x[i, col]
-                if np.isnan(value):
-                    return (1, 0.0, i)
-                return (0, -float(value) if largest else float(value), i)
-
-            expected_indices[:, col] = sorted(range(axis_size), key=rank_key)[:k]
-        np.testing.assert_array_equal(actual[1], expected_indices)
-        expected_values = np.take_along_axis(x, expected_indices, axis=0)
-        np.testing.assert_array_equal(actual[0], expected_values)
+        _assert_nan_topk(actual, x, k, 0, largest)
 
     @pytest.mark.parametrize("largest", [1, 0])
     def test_topk_narrow_axis_f16(self, model_runner, largest):
@@ -508,6 +581,77 @@ class TestTopK:
         x = _distinct_rows(rng, rows, axis_size)
         actual, expected = model_runner.run_sample(model, [x])
         compare_outputs(actual, expected, atol=0, rtol=0)
+
+    @pytest.mark.parametrize(
+        "dtype,values",
+        [
+            pytest.param(np.float32, "ints", id="f32-ints"),
+            pytest.param(np.float32, "near", id="f32-near"),
+            pytest.param(np.float16, "ints", id="f16-ints"),
+        ],
+    )
+    @pytest.mark.parametrize("layout", ["one", "many", "all"])
+    @pytest.mark.parametrize("largest", [1, 0])
+    @pytest.mark.parametrize("shape,axis,k", _NAN_ORDER_CASES)
+    def test_topk_nan_order(
+        self, model_runner, shape, axis, k, largest, layout, dtype, values
+    ):
+        """Every execution path returns hip.top_k's order with NaN input: NaN
+        greater than every number, ties (NaNs of any sign or payload, -0.0
+        and +0.0) by lower index, values bit-equal to the input."""
+        model = _make_topk_model(
+            shape, k, axis=axis, largest=largest, sorted_=1, dtype=dtype
+        )
+        x = _nan_input(np.random.default_rng(620), shape, axis, dtype, layout, values)
+        actual, _ = model_runner.run_sample(model, [x], reference="cpu")
+        _assert_nan_topk(actual, x, k, axis, largest)
+
+    @pytest.mark.parametrize("layout", ["one", "many", "all"])
+    @pytest.mark.parametrize("largest", [1, 0])
+    @pytest.mark.parametrize("shape,axis,k", _NAN_F64_CASES)
+    def test_topk_nan_order_f64_host(
+        self, model_runner, shape, axis, k, largest, layout
+    ):
+        """f64 always runs on the host, with the same order as the GPU."""
+        model = _make_topk_model(
+            shape, k, axis=axis, largest=largest, sorted_=1, dtype=np.float64
+        )
+        x = _nan_input(
+            np.random.default_rng(621), shape, axis, np.float64, layout, "ints"
+        )
+        actual, _ = model_runner.run_sample(model, [x], reference="cpu")
+        _assert_nan_topk(actual, x, k, axis, largest)
+
+    @pytest.mark.parametrize(
+        "n,k,nan_at,largest,expected",
+        [
+            pytest.param(1000, 1, 1, 1, [1], id="top1"),
+            pytest.param(
+                16,
+                16,
+                2,
+                1,
+                [2, 15, 14, 13, 12, 11, 10, 9, 8, 7, 6, 5, 4, 3, 1, 0],
+                id="small-sort16",
+            ),
+            pytest.param(10000, 8, 1, 0, [0, 2, 3, 4, 5, 6, 7, 8], id="two-pass"),
+        ],
+    )
+    def test_topk_nan_repro(self, model_runner, n, k, nan_at, largest, expected):
+        """0..n-1 with one NaN: a NaN no longer drops or duplicates the
+        candidates merged with it."""
+        model = _make_topk_model([1, n], k, axis=1, largest=largest, sorted_=1)
+        x = np.arange(n, dtype=np.float32)[np.newaxis, :]
+        x[0, nan_at] = np.nan
+        actual, _ = model_runner.run_sample(model, [x], reference="cpu")
+        np.testing.assert_array_equal(
+            actual[1][0], np.asarray(expected, dtype=np.int64)
+        )
+        if largest:
+            assert np.isnan(actual[0][0, 0])
+        np.testing.assert_array_equal(
+            actual[0][0].view(np.uint32), x[0, expected].view(np.uint32)
+        )
 
 
 def _assert_exact(actual, expected):
