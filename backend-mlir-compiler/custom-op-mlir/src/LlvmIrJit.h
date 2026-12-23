@@ -53,6 +53,17 @@ public:
   static std::unique_ptr<LlvmIrJit>
   createSharingRuntime(llvm::StringRef bitcode, const std::string &module_name);
 
+  // Loads the libraries the shared JIT's modules link against (the kernel
+  // library, hipBLASLt), if they are not yet. Loading runs their
+  // constructors, which call HIP: call it on a thread that may, before
+  // prepareSharedRuntime runs on another. Whether they could be.
+  static bool loadSharedRuntimeLibraries();
+
+  // Compiles and initializes the runtime createSharingRuntime's modules
+  // share, if it is not yet: what the first of them would otherwise wait
+  // for. Whether it could be.
+  static bool prepareSharedRuntime();
+
   // Returns nullptr when the symbol is absent (callers use this to probe
   // optional hooks like `hipdnn_ep_runtime_begin_compute`).
   void *lookup_raw(const char *name) const;

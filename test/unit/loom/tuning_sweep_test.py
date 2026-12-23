@@ -3,11 +3,12 @@
 # Copyright (C) 2026 Advanced Micro Devices, Inc. All rights reserved.
 # Licensed under the MIT License.
 #
-"""Check the tuning sweep's CPU stages (Tuning/sweep/sweep.py) without a build
+"""Check the tuning sweep's CPU stages (Schedules/sweep/sweep.py) without a build
 or a GPU: the plan of a small spec, the sampled indices, the resample,
 repeats and noise selections and the source files on synthetic records, the
-time stage's runner checks with a stand-in runner, and the refusal of records
-from another measurement protocol."""
+time stage's runner checks with a stand-in runner, the refusal of records
+from another measurement protocol, and a benchmark plan with the Vulkan log
+reader and the compare stage."""
 
 import argparse
 import gzip
@@ -19,7 +20,7 @@ import sys
 import tempfile
 
 F32 = "packed_matmul.f32_io.f16_operands.accum_f32.tree"
-# The sweep's measurement protocol (Tuning/sweep/config.py), which every record
+# The sweep's measurement protocol (Schedules/sweep/config.py), which every record
 # the time stage writes carries.
 PROTOCOL = 2
 
@@ -206,8 +207,9 @@ def check_time_stage(sweep_dir, work):
     """The time stage's checks before it reads a trace, with subprocess.run
     replaced by a stand-in runner: a non-finite M among finite ones writes its
     stop to stops.jsonl (the runner reports it without a warm-up count), a
-    timed M of another measurement protocol stops its unit, and a runner or
-    finished units of another protocol are refused."""
+    timed M of another measurement protocol stops its unit, a runner or
+    finished units of another protocol are refused, and so are a finished unit
+    timed with another table and a build packaged with another one."""
     try:
         import numpy  # noqa: F401
     except ImportError:
@@ -225,6 +227,14 @@ def check_time_stage(sweep_dir, work):
     (root / "inputs" / "q1_0" / "2048x512").mkdir(parents=True)
     plan = json.loads((work / "work" / "plan.json").read_text())
     (root / "plan.json").write_text(json.dumps(plan))
+    identity = {
+        "target": "gfx1151",
+        "table_sha256": plan["builds"][0]["table_sha256"],
+        "rules_sha256": plan["builds"][0]["rules_sha256"],
+        "package_sha256": "0" * 64,
+    }
+    (root / "builds" / "0").mkdir(parents=True)
+    (root / "builds/0/identity.json").write_text(json.dumps(identity))
     with (root / "predictions.jsonl").open("w") as stream:
         for build, _ in plan["runs"]["q1_0"]:
             for m in plan["builds"][build]["points"].get("2048x512", []):
@@ -331,6 +341,17 @@ def check_time_stage(sweep_dir, work):
         (root / "runs/q1_0/units.jsonl").write_text(json.dumps(unit) + "\n")
         code = time_stage()
         assert "timed under measurement protocol None" in str(code), code
+        # A finished unit timed with another table is refused on restart.
+        unit = {**unit, "protocol": 2, "table_sha256": "f" * 64}
+        (root / "runs/q1_0/units.jsonl").write_text(json.dumps(unit) + "\n")
+        code = time_stage()
+        assert "timed with another table" in str(code), code
+        (root / "runs/q1_0/units.jsonl").unlink()
+        # A build packaged with another table is refused before any timing.
+        other = {**identity, "table_sha256": "e" * 64}
+        (root / "builds/0/identity.json").write_text(json.dumps(other))
+        code = time_stage()
+        assert "was packaged with" in str(code), code
     finally:
         subprocess.run = real_run
 
@@ -363,21 +384,324 @@ def check_protocol_refusals(tool, work):
     assert not out.exists() or not any(out.iterdir()), sorted(out.iterdir())
 
 
+def check_benchmark(tool, sweep_dir, work):
+    """A benchmark plan times the shipped table alone, a work directory keeps
+    one plan, and the sources stage refuses a benchmark. The vulkan stage
+    keeps the faster of two runs, records a format both runs call unsupported,
+    and stops on any other failure or on another GPU without writing the
+    shape. The compare stage keeps each point's lowest Loom median, reports
+    the geometric mean of Vulkan time / Loom time per encoding and band
+    (output projections apart), and refuses records of another table or GPU,
+    missing points and a Vulkan build without a time."""
+    spec = {
+        "target": "gfx1151",
+        "encodings": ["q4_K", "q1_0"],
+        "shapes": [[4096, 4096], [131072, 5120]],
+        "shape_ms": {"4096x4096": [1, 128, 256], "131072x5120": [1, 128]},
+        "schedule": "shipped",
+    }
+    (work / "bench-spec.json").write_text(json.dumps(spec))
+    settings = work / "settings-bench.json"
+    settings.write_text(
+        json.dumps({"work": "bench-work", "build": "no-build", "compute_units": 40})
+    )
+    command = [sys.executable, "-B", str(tool), "--settings", str(settings)]
+    for _ in range(2):  # planning the same spec again is allowed
+        subprocess.run(
+            command + ["plan", str(work / "bench-spec.json")],
+            check=True,
+            capture_output=True,
+        )
+    bench = work / "bench-work"
+    plan = json.loads((bench / "plan.json").read_text())
+    assert plan["schedule"] == "shipped" and len(plan["builds"]) == 1, plan["builds"]
+    assert plan["runs"]["q4_K"] == [[0, "f32"]], plan["runs"]
+    shipped = (sweep_dir.parent / "gfx1151.lut.json").read_text()
+    assert (bench / "tables/build0/gfx1151.lut.json").read_text() == shipped
+    assert (bench / "tables/build0/gfx1151.rules.loom").exists()
+    build = plan["builds"][0]
+    assert build["table_sha256"] == hashlib.sha256(shipped.encode()).hexdigest()
+
+    # A sweep's work directory refuses a benchmark plan, and the other way round.
+    (work / "settings-mixed.json").write_text(
+        json.dumps({"work": "mixed-work", "build": "no-build", "compute_units": 40})
+    )
+    mixed = [
+        sys.executable,
+        "-B",
+        str(tool),
+        "--settings",
+        str(work / "settings-mixed.json"),
+    ]
+    subprocess.run(
+        mixed + ["plan", str(work / "spec.json")], check=True, capture_output=True
+    )
+    result = subprocess.run(
+        mixed + ["plan", str(work / "bench-spec.json")], capture_output=True, text=True
+    )
+    assert result.returncode and "plan into a new work directory" in result.stderr, (
+        result.stderr
+    )
+
+    result = subprocess.run(
+        command + ["sources", "t99", "--out", str(work / "bench-sources")],
+        capture_output=True,
+        text=True,
+    )
+    assert result.returncode and "benchmark plan" in result.stderr, result.stderr
+
+    sys.dont_write_bytecode = True
+    sys.path.insert(0, str(sweep_dir))
+    import vulkan
+    from vulkan import case_report, sampled_times
+
+    log = (
+        "ggml_vulkan: device 0\nTotal time: 99.0 us.\nBEGIN\n"
+        "----------------\nVulkan Timings:\nMUL_MAT q4_K m=1: 1 x 10.5 us = 10.5 us\n"
+        "Total time: 10.5 us.\n----------------\nVulkan Timings:\n"
+        "MUL_MAT q4_K m=1: 1 x 11 us = 11 us\nTotal time: 11 us.\nEND\n"
+        '{"device": "gfx1151", "finite": true}\n'
+    )
+    assert sampled_times(log, 2) == [10.5, 11.0], sampled_times(log, 2)
+    assert sampled_times(log, 3) is None
+    assert case_report(log) == {"device": "gfx1151", "finite": True}
+
+    # A stand-in for vulkan_case.py plays one scripted outcome per run: a time
+    # ("time <base us> [<PCI it ran on>]"), "unsupported" or "fail".
+    gpu = "0000:c4:00.0"
+    stand_in = work / "stand_in_case.py"
+    stand_in.write_text(
+        "import json, os, sys\n"
+        "assert os.environ['GGML_VK_PERF_LOGGER'] == '1'\n"
+        "assert os.environ['GGML_VK_PERF_LOGGER_FREQUENCY'] == '1'\n"
+        "pci, inputs, samples = sys.argv[2], sys.argv[3], int(sys.argv[8])\n"
+        "state = json.load(open(inputs + '/state.json'))\n"
+        "mode = state['modes'][state['calls']].split()\n"
+        "state['calls'] += 1\n"
+        "json.dump(state, open(inputs + '/state.json', 'w'))\n"
+        "if mode[0] == 'unsupported':\n"
+        "    print(json.dumps({'unsupported': 'no kernel'}), flush=True)\n"
+        "    sys.exit(4)\n"
+        "if mode[0] == 'fail':\n"
+        "    print('vk::DeviceLostError', flush=True)\n"
+        "    sys.exit(1)\n"
+        "print('BEGIN', flush=True)\n"
+        "for i in range(samples):\n"
+        "    print(f'Total time: {float(mode[1]) + i} us.', file=sys.stderr, flush=True)\n"
+        "print('END', flush=True)\n"
+        "ran_on = mode[2] if len(mode) > 2 else pci\n"
+        "report = {'device': 'stand-in', 'pci_bus_id': ran_on, 'finite': True}\n"
+        "print(json.dumps(report), flush=True)\n"
+    )
+    case_inputs = work / "case-inputs"
+    case_inputs.mkdir()
+
+    def point(modes):
+        (case_inputs / "state.json").write_text(
+            json.dumps({"modes": modes, "calls": 0})
+        )
+        return vulkan.time_point("adapter.so", gpu, case_inputs, 12, 8, 256, 1, 3)
+
+    real_case, vulkan.CASE = vulkan.CASE, stand_in
+    try:
+        fields, failure = point(["time 20", "time 10"])
+        assert failure is None, failure
+        assert fields["median_us"] == 11.0 and fields["samples_us"] == [
+            10.0,
+            11.0,
+            12.0,
+        ]
+        assert fields["other_run_median_us"] == [21.0] and fields["runs"] == 2, fields
+        assert point(["unsupported", "unsupported"]) == (
+            {"unsupported": "no kernel"},
+            None,
+        )
+        fields, failure = point(["time 10", "fail"])
+        assert fields is None and failure[0].startswith("exit 1"), failure
+        fields, failure = point(["time 10", "unsupported"])
+        assert fields is None and failure[0] == "unsupported in one run only", failure
+        fields, failure = point(["time 10 0000:03:00.0", "time 10"])
+        assert fields is None and "ran on PCI 0000:03:00.0" in failure[0], failure
+        # A failure stops the stage before the shape's records are written.
+        stage = work / "stage-work"
+        shape_inputs = stage / "inputs" / "q4_K" / "4096x4096"
+        shape_inputs.mkdir(parents=True)
+        modes = ["time 10", "time 10", "fail", "fail"]
+        (shape_inputs / "state.json").write_text(
+            json.dumps({"modes": modes, "calls": 0})
+        )
+        (stage / "runs" / "q4_K").mkdir(parents=True)
+        holder = type("Settings", (), {"work": stage})
+        try:
+            vulkan.time_shape(
+                holder,
+                {"target": "gfx1151"},
+                "adapter.so",
+                gpu,
+                "dot",
+                "q4_K",
+                12,
+                (4096, 4096, [1, 128]),
+                3,
+            )
+            raise AssertionError("a failed point did not stop the stage")
+        except SystemExit as stop:
+            assert stop.code == 3, stop.code
+        stops = (stage / "runs/q4_K/vulkan-dot-stops.jsonl").read_text()
+        assert '"m": 128' in stops and "exit 1" in stops, stops
+        assert not (stage / "runs/q4_K/vulkan-dot.jsonl").exists()
+    finally:
+        vulkan.CASE = real_case
+
+    identity = {
+        "schedule": "shipped",
+        "target": "gfx1151",
+        "table_sha256": build["table_sha256"],
+        "rules_sha256": build["rules_sha256"],
+        "pci_bus_id": gpu,
+    }
+    loom = {
+        "q4_K": [
+            record(0, 4096, 4096, 1, 10.0, **identity),
+            record(0, 4096, 4096, 1, 8.0, repeat=1, **identity),
+            record(0, 4096, 4096, 128, 100.0, **identity),
+            record(0, 4096, 4096, 256, 200.0, **identity),
+            record(0, 131072, 5120, 1, 100.0, **identity),
+            record(0, 131072, 5120, 128, 1000.0, **identity),
+        ],
+        "q1_0": [
+            record(0, 4096, 4096, 1, 10.0, **identity),
+            record(0, 4096, 4096, 128, 100.0, **identity),
+            record(0, 4096, 4096, 256, 100.0, **identity),
+            record(0, 131072, 5120, 1, 50.0, **identity),
+            record(0, 131072, 5120, 128, 10.0, **identity),
+        ],
+    }
+    vulkan_times = {
+        "q4_K": {
+            (4096, 1): 12.0,
+            (4096, 128): 50.0,
+            (4096, 256): 200.0,
+            (131072, 1): 120.0,
+            (131072, 128): 500.0,
+        },
+        "q1_0": {
+            (4096, 1): "no kernel",
+            (4096, 128): 100.0,
+            (4096, 256): 400.0,
+            (131072, 1): 50.0,
+            (131072, 128): 20.0,
+        },
+    }
+
+    def vulkan_lines(times, pci=gpu):
+        lines = []
+        for (n, m), value in times.items():
+            row = {"n": n, "k": 4096 if n == 4096 else 5120, "m": m}
+            if isinstance(value, float):
+                row.update(median_us=value, pci_bus_id=pci)
+            else:
+                row["unsupported"] = value
+            lines.append(json.dumps(row) + "\n")
+        return "".join(lines)
+
+    for encoding, rows in loom.items():
+        runs = bench / "runs" / encoding
+        runs.mkdir(parents=True)
+        (runs / "results.jsonl").write_text("".join(json.dumps(r) + "\n" for r in rows))
+        (runs / "vulkan-integer-dot.jsonl").write_text(
+            vulkan_lines(vulkan_times[encoding])
+        )
+        (runs / "vulkan-integer-dot-units.jsonl").write_text('{"unit": [4096, 4096]}\n')
+
+    result = subprocess.run(command + ["compare"], capture_output=True, text=True)
+    assert result.returncode == 0, result.stderr
+    assert "| Q4_K | 1.50 | 0.71 |" in result.stdout, result.stdout
+    compared = json.loads((bench / "compare.json").read_text())
+    assert compared["labels"] == ["integer-dot"] and compared["pci_bus_id"] == gpu
+    tables = compared["tables"]["integer-dot"]
+    layers, heads = tables["layers"], tables["vocabulary"]
+
+    def near(value, expected):
+        return abs(value - expected) < 1e-9
+
+    # Loom's lower median (8 us) counts at q4_K M = 1: 12 / 8.
+    assert near(layers["q4_K"]["M = 1"], 1.5), layers
+    assert near(layers["q4_K"]["M = 128-512"], 0.5**0.5), layers
+    # Vulkan has no kernel for q1_0 at M = 1: no decode mean, listed.
+    assert layers["q1_0"]["M = 1"] is None, layers
+    assert near(layers["q1_0"]["M = 128-512"], 2.0), layers
+    assert near(layers["All"]["M = 1"], 1.5), layers
+    assert near(layers["All"]["M = 128-512"], 2.0**0.25), layers
+    assert near(heads["q4_K"]["M = 1"], 1.2) and near(heads["q1_0"]["M = 128-512"], 2.0)
+    expected = [["q1_0", 4096, 4096, 1, "integer-dot", "no kernel"]]
+    assert compared["unsupported"] == expected, compared["unsupported"]
+
+    def refused(change, restore, message, labels=None):
+        change()
+        try:
+            extra = ["--labels", labels] if labels else []
+            result = subprocess.run(
+                command + ["compare"] + extra, capture_output=True, text=True
+            )
+            assert result.returncode and message in result.stderr, (
+                message,
+                result.stderr,
+            )
+        finally:
+            restore()
+
+    q4k = bench / "runs" / "q4_K"
+    loom_text = (q4k / "results.jsonl").read_text()
+    vulkan_text = (q4k / "vulkan-integer-dot.jsonl").read_text()
+    other_table = {**identity, "table_sha256": "e" * 64}
+    refused(
+        lambda: (q4k / "results.jsonl").write_text(
+            loom_text + json.dumps(record(0, 4096, 4096, 1, 1.0, **other_table)) + "\n"
+        ),
+        lambda: (q4k / "results.jsonl").write_text(loom_text),
+        "was timed with",
+    )
+    refused(
+        lambda: (q4k / "vulkan-integer-dot.jsonl").write_text(
+            vulkan_lines(vulkan_times["q4_K"], pci="0000:03:00.0")
+        ),
+        lambda: (q4k / "vulkan-integer-dot.jsonl").write_text(vulkan_text),
+        "not the same GPU",
+    )
+    refused(
+        lambda: (q4k / "vulkan-integer-dot.jsonl").write_text(
+            "".join(vulkan_text.splitlines(keepends=True)[1:])
+        ),
+        lambda: (q4k / "vulkan-integer-dot.jsonl").write_text(vulkan_text),
+        "have no record on one side",
+    )
+    unsupported = {key: "no kernel" for key in vulkan_times["q4_K"]}
+    for encoding in ("q4_K", "q1_0"):
+        (bench / "runs" / encoding / "vulkan-plain.jsonl").write_text(
+            vulkan_lines(unsupported)
+        )
+    refused(lambda: None, lambda: None, "no Vulkan time for plain", labels="plain")
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument(
-        "sweep", type=Path, help="lib/Loom/Ops/MatmulPacked/Tuning/sweep"
+        "sweep", type=Path, help="lib/Loom/Ops/MatmulPacked/Schedules/sweep"
     )
     args = parser.parse_args()
     tool = args.sweep / "sweep.py"
     with tempfile.TemporaryDirectory() as tmp:
-        work = Path(tmp)
+        # Resolved like the sweep's settings resolve their paths, so the
+        # stand-in runner's path matches (Windows temp paths may be 8.3 names).
+        work = Path(tmp).resolve()
         check_plan(tool, work)
         check_indices(args.sweep)
         check_selection(tool, work)
         check_sources(tool, work)
         check_time_stage(args.sweep, work)
         check_protocol_refusals(tool, work)
+        check_benchmark(tool, args.sweep, work)
     print("tuning sweep: ok")
 
 

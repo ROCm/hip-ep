@@ -13,9 +13,12 @@ Licensed under the MIT License.
    `lib/HipepBackend/Ops.cpp`). The op computes
    `Y[M,N] = A[M,K] · decode(B)ᵀ`; K and N are static, M may be dynamic.
 2. `buildHipToLLVMPipeline` (`lib/Dialect/Hip/Transforms/Pipelines.cpp`) runs
-   `loom-compile-packed-matmul` after bufferization and before op-state slot
-   assignment. The pass (`Ops/MatmulPacked/Compiler/Loom.cpp`) hands each op to
-   the packed compiler (`PackedCompiler.cpp`, `PreparedProjection.cpp`,
+   `loom-compile` (earlier name: `loom-compile-packed-matmul`) after
+   bufferization and before op-state slot assignment. The pass
+   (`Core/CompilePass.cpp`) hands each op to the operator provider that owns
+   it (`Core/OperatorProvider.h`, registered in `Ops/Registry.cpp`); packed
+   matmul's provider (`Ops/MatmulPacked/Compiler/PackedMatmulProvider.cpp`)
+   uses the packed compiler (`PackedCompiler.cpp`, `PreparedProjection.cpp`,
    `PackedSchedules.cpp`), which runs the pinned Loom tools and
    `hip-loom-prepare` as subprocesses (about 1 s per distinct projection on
    Strix Halo, 600 s limit per run) and attaches the image and grid function.
@@ -43,8 +46,10 @@ Licensed under the MIT License.
   additive format.
 - **Device target** (`Core/DeviceTarget.cpp`, `Runtime/PackedDeviceProfile.h`).
   The compiler, cache identity and launcher must use the same processor and
-  CU count (ROCr's physical CU count). HIP's `multiProcessorCount` can differ,
-  for example under WSL.
+  physical CU count: ROCr's on Linux, and on Windows the SM count of HIP's
+  `hipDeviceGetDevResource` (`Runtime/PackedComputeUnits.h`). HIP's
+  `multiProcessorCount` can differ, for example under WSL, or on Windows,
+  where it counts WGPs by default.
 - **Admission** bounds: default `MUL_MAT` precision with zero hint, at most
   2^22 output columns, 2^20 rows and 2^35 outputs, weights up to 2^31 − 1
   bytes. `Loom.LaunchGridLimits` checks launches against HIP's work-item
