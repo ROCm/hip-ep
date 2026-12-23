@@ -36,8 +36,8 @@ set(CMAKE_CXX_EXTENSIONS OFF)
 # lib/Loom/Toolchain/build_toolchain.py. Builds without Loom never read the
 # submodule.
 option(HIP_EP_ENABLE_LOOM "Compile packed matmuls with the Loom backend" OFF)
-if(HIP_EP_ENABLE_LOOM AND NOT CMAKE_SYSTEM_NAME STREQUAL "Linux")
-  message(FATAL_ERROR "HIP_EP_ENABLE_LOOM requires Linux (ROCr)")
+if(HIP_EP_ENABLE_LOOM AND NOT CMAKE_SYSTEM_NAME MATCHES "^(Linux|Windows)$")
+  message(FATAL_ERROR "HIP_EP_ENABLE_LOOM requires Linux or Windows")
 endif()
 if(HIP_EP_ENABLE_LOOM AND
    NOT EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/third_party/hrx-system/CMakeLists.txt")

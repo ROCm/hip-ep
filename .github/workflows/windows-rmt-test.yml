@@ -17,7 +17,10 @@ name: Windows RMT Test
 # is the stable key for comparing results on the hosted report runner.
 #
 # Keep the existing gate check name, but surface issues as warnings only.
-# Merge groups and documentation-only changes still skip the measurements.
+# Merge groups and documentation-only changes still skip the measurements, and
+# so does a pull request that changes no RMT input (rmt_changed, from
+# is_rmt_input in build-required.yml). Pushes and manual runs always measure:
+# the main pushes are the baselines.
 on:
   workflow_call:
     inputs:
@@ -27,6 +30,12 @@ on:
           change the build output.
         type: boolean
         default: false
+      rmt_changed:
+        description: >-
+          The diff changes an input of the rocMLIR path. When false, record
+          success without running the models.
+        type: boolean
+        default: true
 
 permissions:
   contents: read
@@ -34,9 +43,7 @@ permissions:
 
 jobs:
   performance:
-    # Temporary Strix pause: skip before allocating a runner or downloading
-    # the package. The hosted gate below must still report.
-    if: ${{ false }}
+    if: ${{ !inputs.docs_only && inputs.rmt_changed && github.event_name != 'merge_group' }}
     runs-on: Strix
     timeout-minutes: 120
     outputs:
@@ -390,6 +397,7 @@ jobs:
       - name: Check RMT performance results
         env:
           DOCS_ONLY: ${{ inputs.docs_only }}
+          RMT_CHANGED: ${{ inputs.rmt_changed }}
           EVENT: ${{ github.event_name }}
           PERF: ${{ needs.performance.result }}
           REPORT: ${{ needs.report.result }}
@@ -404,8 +412,8 @@ jobs:
             echo "Merge queue: RMT performance is not re-measured here."
             exit 0
           fi
-          if [ "$PERF" = "skipped" ]; then
-            echo "Strix tests temporarily paused: RMT performance skipped."
+          if [ "$RMT_CHANGED" = "false" ]; then
+            echo "No RMT input changed: RMT performance skipped."
             exit 0
           fi
           if [ "$PERF" != "success" ] || [ "$REPORT" != "success" ] || [ "$COMPLETE" != "true" ] || [ "$WARNINGS" != "false" ]; then

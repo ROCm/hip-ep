@@ -111,6 +111,15 @@ LogicalResult ClampOp::verify() {
 }
 
 GGML_SAME_SHAPE_AS(RmsNormOp, 0)
+GGML_SAME_SHAPE_AS(NormOp, 0)
+
+LogicalResult NormOp::verify() {
+  if (failed(verifyElementwiseUnary(*this, getInput(), getResult())))
+    return failure();
+  if (!getInput().getType().getElementType().isF32())
+    return emitOpError("requires f32 input and result tensors");
+  return verifyFiniteNonNegativeFloat(*this, getEpsilonAttr(), "epsilon");
+}
 
 LogicalResult RmsNormOp::verify() {
   if (failed(verifyElementwiseUnary(*this, getInput(), getResult()))) {
