@@ -35,7 +35,7 @@
 /tools/hip-inspect/             @fhanuman @amd-mingw @edelaye @qianglin-amd @amd-bqiao @asparkhi @pschlan-amd @mingyueliuh
 
 # ---------------------------------------------------------------------------
-# Generic compiler passes: HIP dialect transforms and pipelines.
+# Generic compiler analyses and transformation passes: keep both owner lists identical.
 # ---------------------------------------------------------------------------
 /lib/Dialect/Hip/Transforms/            @fhanuman @amd-mingw @edelaye @qianglin-amd @amd-bqiao @asparkhi @pschlan-amd @mingyueliuh @akj10
 /include/hip/Dialect/Hip/Transforms/    @fhanuman @amd-mingw @edelaye @qianglin-amd @amd-bqiao @asparkhi @pschlan-amd @mingyueliuh @akj10
@@ -119,7 +119,7 @@
 /.github/workflows/windows-pytorch.yml  @akj10 @jandre-amd @noors-amd @guwacAMD @fhanuman @edelaye @qianglin-amd @amd-bqiao @mingyueliuh
 
 # ---------------------------------------------------------------------------
-# Automated PR review: merge-state facts, transform review workflows and
+# Automated PR review: merge-state facts, compiler pass review workflows and
 # scripts, Copilot instructions, and the rubric.
 # ---------------------------------------------------------------------------
 /.github/workflows/pr-merge-facts.yml      @amd-mingw @amd-huizhan1 @fhanuman @edelaye @qianglin-amd @amd-bqiao @mingyueliuh
