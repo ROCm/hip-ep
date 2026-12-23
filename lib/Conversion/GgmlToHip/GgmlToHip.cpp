@@ -495,6 +495,7 @@ struct ConvertGgmlToHipPass
     RewritePatternSet fusionPatterns(&context);
     populateGgmlFusionPatterns(fusionPatterns);
     populateGgmlArgsortPrefixFusionPatterns(fusionPatterns);
+    populateGgmlRecurrentFusionPatterns(fusionPatterns);
     populateGgmlRmsNormScaleFusionPatterns(fusionPatterns);
     if (failed(applyPatternsGreedily(module, std::move(fusionPatterns)))) {
       signalPassFailure();
@@ -552,6 +553,8 @@ struct ConvertGgmlToHipPass
 
     RewritePatternSet hipFusionPatterns(&context);
     populateHipAddRmsNormQ8FusionPatterns(hipFusionPatterns);
+    populateHipHeadRowsFusionPatterns(hipFusionPatterns);
+    populateHipCopyFoldingPatterns(hipFusionPatterns);
     populateHipKQuantSwiGluFusionPatterns(hipFusionPatterns);
     populateHipKQuantMoeFusionPatterns(hipFusionPatterns);
     populateHipQuantizePrologueFusionPatterns(hipFusionPatterns);

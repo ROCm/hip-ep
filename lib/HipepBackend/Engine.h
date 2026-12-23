@@ -63,9 +63,17 @@ struct hipep_backend_code {
   std::string signature;
   /// The description's tensors of no elements made one row (Graph::padded).
   std::vector<int32_t> padded;
+  mutable int asyncError = 0;
 };
 
 namespace hipep_backend {
+
+/// The runtime every code links against, compiled on a thread of its own
+/// (hipep_backend_prepare): started once, waited for by the first code that
+/// needs it, and joined before the process tears LLVM down.
+void prepareRuntime();
+/// Waits for a preparation under way; nothing when none was started.
+void waitForRuntime();
 
 class Engine {
 public:
@@ -83,10 +91,19 @@ public:
                            hipep_backend_status &status, std::string &error);
   hipep_backend_code *compile(const hipep_backend_split_desc &desc, bool wait,
                               hipep_backend_status &status, std::string &error);
-  bool run(const hipep_backend_code &code, void *const *data,
+  /// Runs the code on the tensors `data`. With `stream`, ordered after the
+  /// stream's work and the stream's later work after the run, nothing waited
+  /// for on the host; without, returning when the run is done.
+  bool run(const hipep_backend_code &code, void *const *data, void *stream,
            std::string &error);
+  bool synchronize(const hipep_backend_code &code, std::string &error);
 
 private:
+  /// The inputs and output targets of a run of `code` over `data`, into its
+  /// Compiled::RunPlan.
+  bool planRun(const hipep_backend_code &code, void *const *data,
+               std::string &error);
+
   /// By signature: the code that runs splits of it (its static-shape code, or
   /// dynamic-shape code that fits), or why there is none.
   struct SignatureEntry;
@@ -141,9 +158,8 @@ private:
   int device_;
   /// The block encodings the compiler backends lower on device_, asked once.
   llvm::StringSet<> packedEncodings_;
-  /// Which compiler and board cached results are of (Engine.cpp).
-  std::string compilerIdentity_;
-  /// The cache root's directory for device_'s board.
+  /// The cache root's directory for device_'s board and this library's
+  /// build: what is in it, this build compiled or refused.
   std::string cacheDir_;
   mutable std::mutex mutex_;
   std::condition_variable wake_;

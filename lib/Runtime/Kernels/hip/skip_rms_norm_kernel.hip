@@ -87,8 +87,8 @@ __device__ inline float skip_block_sum(float partial, float *s_reduce) {
 // requires norm_size % 32 == 0 so a group's lanes are active together.
 template <typename TIn, typename TSkip, typename TG, typename TOut,
           typename TSum, bool VEC2, bool QUANT = false>
-__global__ void
-hip_skip_rms_norm_kernel(const TIn *__restrict__ input,
+__device__ __forceinline__ void
+hip_skip_rms_norm_device(const TIn *__restrict__ input,
                          const TSkip *__restrict__ skip,
                          const TG *__restrict__ gamma,
                          const TSkip *__restrict__ bias,
@@ -220,6 +220,22 @@ hip_skip_rms_norm_kernel(const TIn *__restrict__ input,
   }
 }
 
+template <typename TIn, typename TSkip, typename TG, typename TOut,
+          typename TSum, bool VEC2, bool QUANT = false>
+__global__ void
+hip_skip_rms_norm_kernel(const TIn *__restrict__ input,
+                         const TSkip *__restrict__ skip,
+                         const TG *__restrict__ gamma,
+                         const TSkip *__restrict__ bias,
+                         TOut *__restrict__ output, TSum *__restrict__ sum_out,
+                         int64_t outer, int64_t norm_size, float epsilon,
+                         int8_t *__restrict__ a_quant = nullptr,
+                         float *__restrict__ a_scale = nullptr) {
+  hip_skip_rms_norm_device<TIn, TSkip, TG, TOut, TSum, VEC2, QUANT>(
+      input, skip, gamma, bias, output, sum_out, outer, norm_size, epsilon,
+      a_quant, a_scale);
+}
+
 //===----------------------------------------------------------------------===//
 // Register-resident row kernel
 //===----------------------------------------------------------------------===//
@@ -284,8 +300,8 @@ __device__ inline float4 row_round(const __half *, float4 v) {
 // are active together.
 template <typename TIn, typename TSkip, typename TG, typename TOut,
           typename TSum, int MAXV, int BS, bool QUANT = false>
-__global__ __launch_bounds__(BS) void
-hip_skip_rms_norm_row_kernel(const TIn *__restrict__ input,
+__device__ __forceinline__ void
+hip_skip_rms_norm_row_device(const TIn *__restrict__ input,
                              const TSkip *__restrict__ skip,
                              const TG *__restrict__ gamma,
                              const TSkip *__restrict__ bias,
@@ -381,6 +397,27 @@ hip_skip_rms_norm_row_kernel(const TIn *__restrict__ input,
     }
   }
 }
+
+template <typename TIn, typename TSkip, typename TG, typename TOut,
+          typename TSum, int MAXV, int BS, bool QUANT = false>
+__global__ __launch_bounds__(BS) void
+hip_skip_rms_norm_row_kernel(const TIn *__restrict__ input,
+                             const TSkip *__restrict__ skip,
+                             const TG *__restrict__ gamma,
+                             const TSkip *__restrict__ bias,
+                             TOut *__restrict__ output,
+                             TSum *__restrict__ sum_out, int64_t norm_size,
+                             float epsilon, int8_t *__restrict__ a_quant,
+                             float *__restrict__ a_scale) {
+  hip_skip_rms_norm_row_device<TIn, TSkip, TG, TOut, TSum, MAXV, BS, QUANT>(
+      input, skip, gamma, bias, output, sum_out, norm_size, epsilon, a_quant,
+      a_scale);
+}
+
+} // namespace
+
+#if !defined(HIP_EP_DEVICE_ONLY)
+namespace {
 
 template <typename TIn, typename TSkip, typename TG, typename TOut,
           typename TSum>
@@ -635,3 +672,76 @@ extern "C" int hip_skip_rms_norm_quant(void *stream, const void *input,
   }
   return static_cast<int>(err);
 }
+
+#else // defined(HIP_EP_DEVICE_ONLY)
+
+#define DEFINE_HIPEP_NATIVE_SKIP_ROW(V, BS, SYM, INPLACE_SYM)                  \
+  extern "C" __global__ __launch_bounds__(BS) void SYM(                        \
+      const __half *__restrict__ input, const __half *__restrict__ skip,       \
+      const __half *__restrict__ gamma, __half *__restrict__ output,           \
+      int64_t norm_size, float epsilon) {                                      \
+    hip_skip_rms_norm_row_device<__half, __half, __half, __half, __half, V,    \
+                                 BS, false>(input, skip, gamma, nullptr,       \
+                                            output, nullptr, norm_size,        \
+                                            epsilon, nullptr, nullptr);        \
+  }                                                                            \
+  extern "C" __global__ __launch_bounds__(BS) void INPLACE_SYM(                \
+      const __half *__restrict__ input, __half *skip_inout,                    \
+      const __half *__restrict__ gamma, __half *__restrict__ output,           \
+      int64_t norm_size, float epsilon) {                                      \
+    hip_skip_rms_norm_row_device<__half, __half, __half, __half, __half, V,    \
+                                 BS, false>(input, skip_inout, gamma, nullptr, \
+                                            output, skip_inout, norm_size,     \
+                                            epsilon, nullptr, nullptr);        \
+  }
+
+DEFINE_HIPEP_NATIVE_SKIP_ROW(
+    1, 256, hipep_native_skip_rms_norm_row_f16_v1_b256,
+    hipep_native_skip_rms_norm_row_inplace_f16_v1_b256)
+DEFINE_HIPEP_NATIVE_SKIP_ROW(
+    1, 512, hipep_native_skip_rms_norm_row_f16_v1_b512,
+    hipep_native_skip_rms_norm_row_inplace_f16_v1_b512)
+DEFINE_HIPEP_NATIVE_SKIP_ROW(
+    2, 512, hipep_native_skip_rms_norm_row_f16_v2_b512,
+    hipep_native_skip_rms_norm_row_inplace_f16_v2_b512)
+DEFINE_HIPEP_NATIVE_SKIP_ROW(
+    3, 512, hipep_native_skip_rms_norm_row_f16_v3_b512,
+    hipep_native_skip_rms_norm_row_inplace_f16_v3_b512)
+DEFINE_HIPEP_NATIVE_SKIP_ROW(
+    4, 512, hipep_native_skip_rms_norm_row_f16_v4_b512,
+    hipep_native_skip_rms_norm_row_inplace_f16_v4_b512)
+#undef DEFINE_HIPEP_NATIVE_SKIP_ROW
+
+extern "C" __global__ __launch_bounds__(kSkipRmsNormMaxBlockSize) void
+hipep_native_skip_rms_norm_vec2_f16(const __half *__restrict__ input,
+                                    const __half *__restrict__ skip,
+                                    const __half *__restrict__ gamma,
+                                    __half *__restrict__ output, int64_t outer,
+                                    int64_t norm_size, float epsilon) {
+  hip_skip_rms_norm_device<__half, __half, __half, __half, __half, true, false>(
+      input, skip, gamma, nullptr, output, nullptr, outer, norm_size, epsilon,
+      nullptr, nullptr);
+}
+
+extern "C" __global__ __launch_bounds__(kSkipRmsNormMaxBlockSize) void
+hipep_native_skip_rms_norm_f16(const __half *__restrict__ input,
+                               const __half *__restrict__ skip,
+                               const __half *__restrict__ gamma,
+                               __half *__restrict__ output, int64_t outer,
+                               int64_t norm_size, float epsilon) {
+  hip_skip_rms_norm_device<__half, __half, __half, __half, __half, false,
+                           false>(input, skip, gamma, nullptr, output, nullptr,
+                                  outer, norm_size, epsilon, nullptr, nullptr);
+}
+
+extern "C" __global__ __launch_bounds__(kSkipRmsNormMaxBlockSize) void
+hipep_native_skip_rms_norm_f32(const float *__restrict__ input,
+                               const float *__restrict__ skip,
+                               const float *__restrict__ gamma,
+                               float *__restrict__ output, int64_t outer,
+                               int64_t norm_size, float epsilon) {
+  hip_skip_rms_norm_device<float, float, float, float, float, false, false>(
+      input, skip, gamma, nullptr, output, nullptr, outer, norm_size, epsilon,
+      nullptr, nullptr);
+}
+#endif // defined(HIP_EP_DEVICE_ONLY)
