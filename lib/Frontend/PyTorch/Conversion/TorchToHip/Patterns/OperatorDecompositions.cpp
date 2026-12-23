@@ -1172,22 +1172,131 @@ class TensordotOperatorLowering
   }
 };
 
+// Adaptive pooling over bins of equal size is an ordinary pool whose kernel and
+// stride are the bin. Uneven bins overlap and are left unlowered. This covers
+// the 1-D forms and the max form for dtypes the dedicated 2-D lowering skips.
+template <typename TorchOp, unsigned Dimensions, bool Max>
+class AdaptivePoolLowering : public OpConversionPattern<TorchOp> {
+  using Base = OpConversionPattern<TorchOp>;
+  using Base::Base;
+  LogicalResult
+  matchAndRewrite(TorchOp op, typename Base::OneToNOpAdaptor,
+                  ConversionPatternRewriter &rewriter) const override {
+    auto type = staticTorchTensor(op.getSelf());
+    auto resultType = staticTorchTensor(op->getResult(0));
+    SmallVector<int64_t> bins;
+    if (!type || !resultType || type.getSizes().size() != Dimensions + 2 ||
+        !matchPattern(op.getOutputSize(),
+                      Torch::m_TorchListOfConstantInts(bins)) ||
+        bins.size() != Dimensions)
+      return rewriter.notifyMatchFailure(
+          op, "requires a static input and constant output size");
+    SmallVector<int64_t> kernel;
+    for (auto [axis, bin] : llvm::enumerate(bins)) {
+      int64_t extent = type.getSizes()[axis + 2];
+      if (bin < 1 || extent % bin)
+        return rewriter.notifyMatchFailure(op, "bins are not of equal size");
+      kernel.push_back(extent / bin);
+    }
+    Location loc = op.getLoc();
+    Value window = intList(rewriter, loc, kernel);
+    Value padding = intList(rewriter, loc, SmallVector<int64_t>(Dimensions, 0));
+    Value no = torchBool(rewriter, loc, false);
+    Value pooled;
+    if constexpr (Max) {
+      if (!op->getResult(1).use_empty())
+        return rewriter.notifyMatchFailure(op, "requires unused indices");
+      Value dilation =
+          intList(rewriter, loc, SmallVector<int64_t>(Dimensions, 1));
+      if constexpr (Dimensions == 1)
+        pooled = Torch::AtenMaxPool1dOp::create(rewriter, loc, resultType,
+                                                op.getSelf(), window, window,
+                                                padding, dilation, no);
+      else
+        pooled = Torch::AtenMaxPool2dOp::create(rewriter, loc, resultType,
+                                                op.getSelf(), window, window,
+                                                padding, dilation, no);
+      rewriter.replaceOpWithMultiple(op, {ValueRange{pooled}, ValueRange{}});
+    } else {
+      pooled = Torch::AtenAvgPool1dOp::create(
+          rewriter, loc, resultType, op.getSelf(), window, window, padding, no,
+          torchBool(rewriter, loc, true));
+      rewriter.replaceOp(op, pooled);
+    }
+    return success();
+  }
+};
+
+// pixel_unshuffle(x, r) folds r x r blocks of each plane into channels:
+// [.., C, H*r, W*r] -> [.., C, H, r, W, r] -> permute -> [.., C*r*r, H, W].
+class PixelUnshuffleLowering
+    : public OpConversionPattern<Torch::AtenPixelUnshuffleOp> {
+  using OpConversionPattern::OpConversionPattern;
+  LogicalResult
+  matchAndRewrite(Torch::AtenPixelUnshuffleOp op, OneToNOpAdaptor,
+                  ConversionPatternRewriter &rewriter) const override {
+    auto type = staticTorchTensor(op.getSelf());
+    auto resultType = staticTorchTensor(op.getResult());
+    int64_t r;
+    if (!type || !resultType || type.getSizes().size() < 3 ||
+        !matchPattern(op.getDownscaleFactor(), Torch::m_TorchConstantInt(&r)) ||
+        r < 1)
+      return rewriter.notifyMatchFailure(
+          op, "requires a static rank 3 or higher input and constant factor");
+    int64_t lead = type.getSizes().size() - 3;
+    int64_t channels = type.getSizes()[lead];
+    int64_t height = type.getSizes()[lead + 1] / r;
+    int64_t width = type.getSizes()[lead + 2] / r;
+    if (type.getSizes()[lead + 1] % r || type.getSizes()[lead + 2] % r)
+      return rewriter.notifyMatchFailure(op, "extents must divide by factor");
+    if (r == 1) {
+      rewriter.replaceOp(op, op.getSelf());
+      return success();
+    }
+    Location loc = op.getLoc();
+    SmallVector<int64_t> split(type.getSizes().take_front(lead));
+    split.append({channels, height, r, width, r});
+    Value blocks =
+        Torch::AtenViewOp::create(rewriter, loc, withSizes(type, split),
+                                  op.getSelf(), intList(rewriter, loc, split));
+    // (.., C, H, r, W, r) -> (.., C, r, r, H, W)
+    SmallVector<int64_t> order, permuted(type.getSizes().take_front(lead));
+    for (int64_t axis : llvm::seq<int64_t>(0, lead))
+      order.push_back(axis);
+    for (int64_t axis : {0, 2, 4, 1, 3})
+      order.push_back(lead + axis);
+    permuted.append({channels, r, r, height, width});
+    Value moved =
+        Torch::AtenPermuteOp::create(rewriter, loc, withSizes(type, permuted),
+                                     blocks, intList(rewriter, loc, order));
+    rewriter.replaceOpWithNewOp<Torch::AtenViewOp>(
+        op, op.getType(), moved, intList(rewriter, loc, resultType.getSizes()));
+    return success();
+  }
+};
+
 } // namespace
 
 void mlir::hip::pytorch::populateOperatorDecompositionPatterns(
     RewritePatternSet &patterns, const TypeConverter &converter) {
-  patterns.add<
-      ConcatOperatorLowering, WeightNormOperatorLowering, DiffOperatorLowering,
-      BatchNormNoTrainingOperatorLowering, IndexAlongDimOperatorLowering<true>,
-      IndexAlongDimOperatorLowering<false>, UnsafeViewLowering,
-      SqueezeDimsOperatorLowering, VstackOperatorLowering, HstackLowering,
-      RepeatInterleaveLowering, LogsumexpLowering,
-      AnyLowering<Torch::AtenAnyOp, false>,
-      AnyLowering<Torch::AtenAnyDimOp, true>,
-      FlattenedArgExtremumLowering<Torch::AtenArgmaxOp>,
-      FlattenedArgExtremumLowering<Torch::AtenArgminOp>, InstanceNormLowering,
-      BaddbmmLowering, EinsumLowering, TensordotOperatorLowering>(
+  patterns.add<ConcatOperatorLowering, WeightNormOperatorLowering,
+               DiffOperatorLowering, BatchNormNoTrainingOperatorLowering,
+               IndexAlongDimOperatorLowering<true>,
+               IndexAlongDimOperatorLowering<false>, UnsafeViewLowering,
+               SqueezeDimsOperatorLowering, VstackOperatorLowering,
+               HstackLowering, RepeatInterleaveLowering, LogsumexpLowering,
+               AnyLowering<Torch::AtenAnyOp, false>,
+               AnyLowering<Torch::AtenAnyDimOp, true>,
+               FlattenedArgExtremumLowering<Torch::AtenArgmaxOp>,
+               FlattenedArgExtremumLowering<Torch::AtenArgminOp>,
+               InstanceNormLowering, BaddbmmLowering, EinsumLowering,
+               TensordotOperatorLowering, PixelUnshuffleLowering>(
       converter, patterns.getContext());
+  // Lower benefit: the dedicated 2-D adaptive max pool for FP16 goes first.
+  patterns.add<AdaptivePoolLowering<Torch::AtenAdaptiveAvgPool1dOp, 1, false>,
+               AdaptivePoolLowering<Torch::AtenAdaptiveMaxPool1dOp, 1, true>,
+               AdaptivePoolLowering<Torch::AtenAdaptiveMaxPool2dOp, 2, true>>(
+      converter, patterns.getContext(), PatternBenefit(0));
   // Lower benefit: the literal-input variance folds in Reductions.cpp go first.
   patterns.add<
       SpreadLowering<Torch::AtenVarDimOp, Spread::Var, false>,
