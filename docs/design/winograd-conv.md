@@ -167,13 +167,16 @@ by `hip-merge-sibling-matmuls`, whose slices rocMLIR reads in place).
 The gate (`isProfitable` in `lib/Dialect/Hip/Transforms/WinogradConv.cpp`)
 decides whether Winograd beats the tuned rocMLIR conv: a channel/spatial-size
 heuristic for NCHW fp16, minus the band of both channel counts at least 511
-with a spatial side of at most 32. There is no accuracy gate: on real inputs
+with a spatial side of at most 32. The rule is data: the clause list of the
+arch's parameter set (`ConvLayoutParams.cpp`, evaluated by `WinogradGate.h`,
+named by the pass option `layout-params`). `WinogradGateUnit` checks the list
+and the lookup. There is no accuracy gate: on real inputs
 Winograd moves model outputs by about as much as any other exact fp16 conv
 path.
 
 The rule (`pickWinogradInstance` in `lib/Compiler/WinogradKernel.cpp`) then
 picks the instance of each admitted conv by shape alone: `4,1,0` by default,
-`8,1,0` when N * C * K is 1.5M or more. `WinogradRuleUnit`
+`8,1,0` when N * C * K reaches the parameter set's `eightWaveWork` (1.5M). `WinogradRuleUnit`
 (`test/unit/test_winograd_rule.cpp`) pins its picks.
 
 ## Value range
@@ -216,7 +219,7 @@ of `+inf` is `+inf` and ReLU of `-inf` is 0.
 
 | Variable | Effect |
 |---|---|
-| `HIPDNN_EP_WINOGRAD` | unset: on for gfx1151; `0`: off; otherwise on wherever the kernels exist (gfx117x and gfx12: opt-in) |
+| `HIPDNN_EP_WINOGRAD` | unset: on where the arch's parameter set says so (gfx1151); empty or `0`: off; otherwise on wherever the kernels exist (gfx117x and gfx12: opt-in) |
 
 Winograd changes which convolutions run as rocMLIR kernels, so the artifact
 target gets a `+winograd` suffix.

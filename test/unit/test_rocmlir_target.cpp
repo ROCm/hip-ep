@@ -262,6 +262,17 @@ void testChannelsLastTarget() {
   setEnv("HIPDNN_EP_ROCMLIR_CHANNELS_LAST", "1");
   check(has(rocMlirArtifactTargetFor(&noCU), "+cl=force:"),
         "layout on: +cl=force:<n>");
+  // Winograd: unset is the arch's default, empty is off.
+  setEnv("HIPDNN_EP_ROCMLIR_CHANNELS_LAST", nullptr);
+  setEnv("HIPDNN_EP_WINOGRAD", nullptr);
+  check(has(rocMlirArtifactTargetFor(&noCU), "+winograd"),
+        "gfx1151, unset: Winograd on");
+  for (const char *value : {"", "0"}) {
+    setEnv("HIPDNN_EP_WINOGRAD", value);
+    check(!has(rocMlirArtifactTargetFor(&noCU), "+winograd"),
+          std::string("HIPDNN_EP_WINOGRAD='") + value + "': off");
+  }
+  setEnv("HIPDNN_EP_WINOGRAD", nullptr);
   setEnv("HIPDNN_EP_ROCMLIR_CHANNELS_LAST", nullptr);
 }
 

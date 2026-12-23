@@ -205,11 +205,19 @@ void buildHipdnnPipeline(OpPassManager &pm,
 /// A positive `channelsLast.minSpatial` adds hip-rocmlir-channels-last after
 /// the anchor fusion, before the merge of duplicate kernels; the default (0)
 /// builds the module without it.
+/// Options of the fusion passes that have no slot in the pass options above.
+struct RocMlirFusionExtraOptions {
+  /// hip-winograd-conv's layout-params: the parameter set of the Winograd
+  /// gate (ConvLayoutParams.h).
+  std::string layoutParams = "none";
+};
+
 void addRocMlirFusionPasses(
     OpPassManager &pm, const FuseRocMlirAnchorPassOptions &fuseOptions,
     llvm::StringRef reportPath = "", bool winograd = false,
     const FuseRocMlirAttentionPassOptions &attentionOptions = {},
-    const RocMlirChannelsLastPassOptions &channelsLast = {});
+    const RocMlirChannelsLastPassOptions &channelsLast = {},
+    const RocMlirFusionExtraOptions &extra = {});
 
 /// The default min-spatial of the channels-last layout. The pass's rules
 /// decide which tensors go NHWC, not a size floor.

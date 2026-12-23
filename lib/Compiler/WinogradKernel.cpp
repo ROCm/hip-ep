@@ -35,14 +35,15 @@ bool winogradKernelSupportsArch(llvm::StringRef arch) {
   return llvm::is_contained(kGfx11, arch) || arch.starts_with("gfx12");
 }
 
-WinogradConfig pickWinogradInstance(int64_t n, int64_t c, int64_t k, int64_t h,
+WinogradConfig pickWinogradInstance(const ConvLayoutParams &params, int64_t n,
+                                    int64_t c, int64_t k, int64_t h,
                                     int64_t w) {
   // From per-shape timings of the compiled instances on gfx1151 over the
   // shapes that the gate admits: four waves with fold-at-end and the T store
   // win on nearly every shape, including small C over a large image. Eight
   // waves with fold-at-end win when the work per output tile times the tile
-  // count is large (N * C * K about 1.5M and up). The raw filter store
-  // (8 waves, full transform) lost to fold-at-end on every timed gfx1151
+  // count is large (N * C * K from the arch's eightWaveWork up). The raw filter
+  // store (8 waves, full transform) lost to fold-at-end on every timed gfx1151
   // shape, so it is not instantiated; the kernel keeps its code path, and it
   // can be instantiated again if gfx12 timings show it winning. Every
   // configuration returned here must be one of the instances compiled in
@@ -50,9 +51,7 @@ WinogradConfig pickWinogradInstance(int64_t n, int64_t c, int64_t k, int64_t h,
   (void)h;
   (void)w;
   WinogradConfig config;
-  constexpr int64_t kEightWaveWork = 1500000;
-  if (n * c * k >= kEightWaveWork)
-    config.waves = 8;
+  config.waves = winogradWaves(params, n, c, k);
   return config;
 }
 
@@ -75,7 +74,8 @@ WinogradConfig residualConfig(const WinogradConfig &c, int64_t channels) {
 
 } // namespace
 
-void assignWinogradConfigs(ModuleOp module, llvm::raw_ostream *log) {
+void assignWinogradConfigs(ModuleOp module, const ConvLayoutParams &params,
+                           llvm::raw_ostream *log) {
   MLIRContext *ctx = module.getContext();
   Type i64 = IntegerType::get(ctx, 64);
   llvm::StringSet<> logged;
@@ -90,7 +90,7 @@ void assignWinogradConfigs(ModuleOp module, llvm::raw_ostream *log) {
       config.foldAtEnd = op.getFoldAtEnd();
       config.fullTransform = op.getFullTransform();
     } else {
-      config = pickWinogradInstance(x[0], x[1], k, x[2], x[3]);
+      config = pickWinogradInstance(params, x[0], x[1], k, x[2], x[3]);
     }
     // A residual conv runs a residual instance.
     if (op.getResidual())

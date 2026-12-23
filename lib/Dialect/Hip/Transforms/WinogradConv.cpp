@@ -27,6 +27,7 @@
 #include "hip/artifact_abi.h"
 
 #include "RocMlirFusionPredicates.h"
+#include "hip/Dialect/Hip/Transforms/ConvLayoutParams.h"
 
 #include <mlir/Dialect/Func/IR/FuncOps.h>
 #include <mlir/Dialect/Tensor/IR/Tensor.h>
@@ -53,27 +54,12 @@ bool isI64Array(ArrayAttr attr, ArrayRef<int64_t> want) {
 }
 
 // The gate: whether the Winograd kernel beats the rocMLIR conv for this NCHW
-// fp16 shape. A channel/spatial-size heuristic, minus the band where hip-ep's
-// tuned rocMLIR convs are faster: large channel counts at small spatial sizes
-// (both channel counts >= 511, side <= 32). Which instance runs an admitted
-// conv is the rule's choice (pickWinogradInstance, lib/Compiler).
-bool isProfitable(int64_t inC, int64_t outC, int64_t height, int64_t width) {
-  const int64_t spatial = std::min(height, width);
-  const int64_t minC = std::min(inC, outC), maxC = std::max(inC, outC);
-  if (minC >= 511 && spatial <= 32)
-    return false;
-  if (inC < 16 && (maxC > 16 || inC < 8))
-    return false;
-  if (inC * outC >= 700000)
-    return false;
-  if (minC >= 224) {
-    if (spatial <= 32)
-      return true;
-    return spatial >= 48 && outC >= 288 && outC <= 384;
-  }
-  if (minC >= 128 && spatial >= 128)
-    return false;
-  return true;
+// fp16 shape, by the clause list of the arch's parameter set
+// (ConvLayoutParams.h). Which instance runs an admitted conv is the rule's
+// choice (pickWinogradInstance, lib/Compiler).
+bool isProfitable(const ConvLayoutParams &params, int64_t inC, int64_t outC,
+                  int64_t height, int64_t width) {
+  return winogradGate(params, {inC, outC, height, width});
 }
 
 // A producer that the rocMLIR conv would read as a view (an upsample, a
@@ -247,7 +233,7 @@ bool isSlicedGroup(ConvOp conv) {
 // layout checks here, then the gate (isProfitable); the compiler chooses the
 // configuration (the rule). See "Eligibility and gate" in
 // docs/design/winograd-conv.md.
-bool isEligible(ConvOp conv) {
+bool isEligible(ConvOp conv, const ConvLayoutParams &params) {
   auto input = dyn_cast<RankedTensorType>(conv.getInput().getType());
   auto weights = dyn_cast<RankedTensorType>(conv.getWeights().getType());
   auto output = dyn_cast<RankedTensorType>(conv.getOutput().getType());
@@ -291,16 +277,17 @@ bool isEligible(ConvOp conv) {
       12 * weights.getDimSize(0) * input.getDimSize(1) >= (int64_t{1} << 31))
     return false;
   ArrayRef<int64_t> x = input.getShape(), w = weights.getShape();
-  return isProfitable(x[1], w[0], x[2], x[3]);
+  return isProfitable(params, x[1], w[0], x[2], x[3]);
 }
 
 struct WinogradConvPass : public impl::WinogradConvPassBase<WinogradConvPass> {
   using impl::WinogradConvPassBase<WinogradConvPass>::WinogradConvPassBase;
 
   void runOnOperation() override {
+    const ConvLayoutParams &params = findConvLayoutParams(layoutParams);
     SmallVector<ConvOp> convs;
     getOperation().walk([&](ConvOp op) {
-      if (isEligible(op))
+      if (isEligible(op, params))
         convs.push_back(op);
     });
     IRRewriter rewriter(&getContext());

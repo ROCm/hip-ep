@@ -7,6 +7,7 @@
 #include "hip/Compiler/PluginRegistry.h"
 #include "hip/Compiler/RocMlir/RocMlirArtifactTarget.h"
 #include "hip/Dialect/Hip/IR/HipDialect.h"
+#include "hip/Dialect/Hip/Transforms/ConvLayoutParams.h"
 #include "hip/Dialect/Hip/Transforms/Passes.h"
 #include "hip/Dialect/Hip/Transforms/Pipelines.h"
 #include "hip/InitAllPasses.h"
@@ -215,7 +216,8 @@ mlir::hip::RocMlirChannelsLastSetting channelsLastSetting() {
 
 // The Winograd kernels exist for gfx1151, gfx117x and the gfx12 family only
 // (winogradKernelSupportsArch).
-// HIPDNN_EP_WINOGRAD unset: on for gfx1151; 0 / off: off; anything else: on
+// HIPDNN_EP_WINOGRAD unset: on where the arch's parameter set says so
+// (winogradDefaultOn, ConvLayoutParams.h); 0 / off: off; anything else: on
 // wherever the kernels exist.
 bool winogradRequested(llvm::StringRef arch) {
   // Compare the processor only: ROCK_ARCH may carry target features
@@ -223,9 +225,11 @@ bool winogradRequested(llvm::StringRef arch) {
   arch = arch.split(':').first;
   if (!mlir::hip::winogradKernelSupportsArch(arch))
     return false;
-  if (hip_get_env("HIPDNN_EP_WINOGRAD").empty())
-    return arch == "gfx1151";
-  return hip_env_is_on("HIPDNN_EP_WINOGRAD");
+  // Set but empty is off (hip_value_is_on), as for the layout switch.
+  std::string value;
+  if (!hip_env_lookup("HIPDNN_EP_WINOGRAD", value))
+    return mlir::hip::findConvLayoutParams(arch).winogradDefaultOn;
+  return hip_value_is_on(value);
 }
 
 #endif
@@ -674,9 +678,13 @@ bool CompilerDriver::runMLIRPasses(
       // kernel, to compare the kernels of two fusion pipelines.
       // The gated fp16 3x3 convs run with the ahead-of-time Winograd
       // F(2x2, 3x3) kernels where the shape rule says they win
-      // (HIPDNN_EP_WINOGRAD: unset = on for gfx1151, 0 = off); see
+      // (HIPDNN_EP_WINOGRAD: unset = the arch's default, 0 = off); see
       // docs/design/winograd-conv.md.
       const bool winograd = winogradRequested(fuseOpts.arch);
+      const mlir::hip::ConvLayoutParams &layoutParams =
+          mlir::hip::findConvLayoutParams(fuseOpts.arch);
+      mlir::hip::RocMlirFusionExtraOptions extraOpts;
+      extraOpts.layoutParams = layoutParams.key;
       // HIPDNN_EP_ROCMLIR_CHANNELS_LAST (unset or 0: off; see
       // parseRocMlirChannelsLastSetting) stores the tensors passed between
       // convolution kernels NHWC, for the element types the arch runs on
@@ -704,7 +712,7 @@ bool CompilerDriver::runMLIRPasses(
       channelsLastPass.verbose = hip_env_is_on("HIPDNN_EP_ROCMLIR_VERBOSE");
       mlir::hip::addRocMlirFusionPasses(
           fusePm, fuseOpts, hip_get_env("HIPDNN_EP_ROCMLIR_FUSION_REPORT"),
-          winograd, attentionOpts, channelsLastPass);
+          winograd, attentionOpts, channelsLastPass, extraOpts);
       if (mlir::failed(fusePm.run(module))) {
         error_message = "rocMLIR fusion passes failed";
         return false;
@@ -713,8 +721,9 @@ bool CompilerDriver::runMLIRPasses(
       // artifact (its key carries +winograd).
       if (winograd)
         mlir::hip::assignWinogradConfigs(
-            module, hip_env_is_on("HIPDNN_EP_ROCMLIR_VERBOSE") ? &llvm::errs()
-                                                               : nullptr);
+            module, layoutParams,
+            hip_env_is_on("HIPDNN_EP_ROCMLIR_VERBOSE") ? &llvm::errs()
+                                                       : nullptr);
       // HIPDNN_EP_ROCMLIR_DUMP_IR=hip: the hip MLIR after the ONNX->HIP head
       // and the rocMLIR fusion, as --dump-hip writes it.
       if (dump.kind == RocMlirDump::Kind::Hip)

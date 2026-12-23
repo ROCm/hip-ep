@@ -728,7 +728,8 @@ void mlir::hip::addRocMlirFusionPasses(
     OpPassManager &pm, const FuseRocMlirAnchorPassOptions &fuseOptions,
     llvm::StringRef reportPath, bool winograd,
     const FuseRocMlirAttentionPassOptions &attentionOptions,
-    const RocMlirChannelsLastPassOptions &channelsLast) {
+    const RocMlirChannelsLastPassOptions &channelsLast,
+    const RocMlirFusionExtraOptions &extra) {
   // First, on the ops as the importer left them: an attention that arrives
   // as separate ops becomes one region before any pass regroups its ops. The
   // pass chooses the attention anchors, which every pass below reads from
@@ -742,8 +743,11 @@ void mlir::hip::addRocMlirFusionPasses(
   // chain the anchor fusion outlines: the merged op is split the same way.
   // Before Winograd too, so a merged sibling conv group stays one rocMLIR conv.
   pm.addNestedPass<func::FuncOp>(createMergeSiblingMatmulsPass());
-  if (winograd)
-    pm.addNestedPass<func::FuncOp>(createWinogradConvPass());
+  if (winograd) {
+    WinogradConvPassOptions winogradOptions;
+    winogradOptions.layoutParams = extra.layoutParams;
+    pm.addNestedPass<func::FuncOp>(createWinogradConvPass(winogradOptions));
+  }
   pm.addNestedPass<func::FuncOp>(createRocMlirMaxPoolAsViewsPass());
   pm.addNestedPass<func::FuncOp>(createHoistPointwiseOverViewsPass());
   pm.addNestedPass<func::FuncOp>(createRocMlirPrepareQuantPass());

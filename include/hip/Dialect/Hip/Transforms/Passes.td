@@ -716,7 +716,9 @@ def WinogradConvPass : Pass<"hip-winograd-conv", "mlir::func::FuncOp"> {
     1, dilation 1, padding 1 on every side and group 1, and when the gate
     (isProfitable) says the Winograd kernel is faster: a channel/spatial-size
     heuristic without the band of large channel counts at small spatial
-    sizes, where the tuned rocMLIR conv wins. A conv that reads an upsample,
+    sizes, where the tuned rocMLIR conv wins. The gate is data: the clause
+    list of the parameter set that `layout-params` names
+    (`ConvLayoutParams.h`). A conv that reads an upsample,
     transpose, reshape or slice is left alone: a rocMLIR conv reads those as
     views.
 
@@ -745,7 +747,12 @@ def WinogradConvPass : Pass<"hip-winograd-conv", "mlir::func::FuncOp"> {
   let options = [
     Option<"fuseResidual", "fuse-residual", "bool", /*default=*/"true",
            "Take a residual add (with an optional scale before it and an "
-           "activation after it) into the op">
+           "activation after it) into the op">,
+    Option<"layoutParams", "layout-params", "std::string",
+           /*default=*/"\"none\"",
+           "The parameter set of the gate: an arch name or a key of the "
+           "table in ConvLayoutParams.cpp; none: the set of an arch without "
+           "a fit">
   ];
   let dependentDialects = ["mlir::hip::HipDialect"];
 }

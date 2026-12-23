@@ -406,10 +406,11 @@ def run_tests(args, build_dir):
             "StaticPlugins|OutputAllocator|LdsBarrierArchGate|AdaptiveBenchmark"
             "|RuntimeLoweringContractsUnit|MatMulNBitsAutotune|HipLegacyTableGen"
             "|HipDeviceSelectionUnit|KvMirrorRuntimeUnitTest|PoolDomainPolicyUnit"
-            # The channels-last layout: the pass, the artifact target and the
+            # The rocMLIR conv rules: the Winograd gate lists and instance
+            # pick, the channels-last pass, the artifact target and the
             # problem key (registered only with ENABLE_ROCMLIRTRITON), and the
             # tuning-table lookup.
-            "|^RocMlirTargetUnit$"
+            "|^WinogradGateUnit$|^WinogradRuleUnit$|^RocMlirTargetUnit$"
             "|^RocMlirProblemKeyUnit$|^RocMlirChannelsLastUnit$"
             "|^NearestConvTuneUnit$"
             # The Loom backend's and the packed-matmul path's tests; those
