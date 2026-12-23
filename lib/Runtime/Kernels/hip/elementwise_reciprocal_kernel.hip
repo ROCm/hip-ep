@@ -21,6 +21,15 @@ __global__ void elementwise_reciprocal_f32_kernel(const float *__restrict__ inpu
     output[idx] = 1.0f / input[idx];
 }
 
+__global__ void elementwise_reciprocal_f64_kernel(const double *__restrict__ input,
+                                                  double *__restrict__ output,
+                                                  int64_t num_elements) {
+  int64_t idx =
+      static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+  if (idx < num_elements)
+    output[idx] = 1.0 / input[idx];
+}
+
 __global__ void elementwise_reciprocal_f16_kernel(const __half *__restrict__ input,
                                                   __half *__restrict__ output,
                                                   int64_t num_elements) {
@@ -54,6 +63,8 @@ extern "C" int hip_elementwise_reciprocal(void *stream, const void *input,
   int grid_size =
       static_cast<int>((num_elements + kBlockSize - 1) / kBlockSize);
 
+  (void)hipGetLastError();
+
   switch (hip_dtype) {
   case HIP_DTYPE_FLOAT32:
     CUSTOM_KERNELS_DEBUG_LOG(
@@ -84,6 +95,16 @@ extern "C" int hip_elementwise_reciprocal(void *stream, const void *input,
                          dim3(grid_size), dim3(kBlockSize), 0, hip_stream,
                          static_cast<const __hip_bfloat16 *>(input),
                          static_cast<__hip_bfloat16 *>(output), num_elements);
+    break;
+  case HIP_DTYPE_FLOAT64:
+    CUSTOM_KERNELS_DEBUG_LOG(
+        "[custom_kernels] hip_elementwise_reciprocal: f64, "
+        "num_elements=%lld, grid=%d, block=%d\n",
+        (long long)num_elements, grid_size, kBlockSize);
+    hipLaunchKernelGGL(elementwise_reciprocal_f64_kernel,
+                         dim3(grid_size), dim3(kBlockSize), 0, hip_stream,
+                         static_cast<const double *>(input),
+                         static_cast<double *>(output), num_elements);
     break;
   default:
     fprintf(stderr,

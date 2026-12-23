@@ -3,6 +3,9 @@
 
 // RUN: split-file %s %t
 // RUN: hip-mlir-opt %t/add-rms-q8.mlir --convert-ggml-to-hip | FileCheck %s --check-prefix=ADD-RMS
+// RUN: hip-mlir-opt %t/post-norm-add-rms-q8.mlir --convert-ggml-to-hip | FileCheck %s --check-prefix=POST-NORM
+// RUN: hip-mlir-opt %t/projection-parts.mlir --convert-ggml-to-hip | FileCheck %s --check-prefix=PARTS-MERGED
+// RUN: hip-mlir-opt %t/row-program.mlir --convert-ggml-to-hip | FileCheck %s --check-prefix=ROW-PROGRAM
 // RUN: hip-mlir-opt %t/packed-swiglu.mlir --convert-ggml-to-hip | FileCheck %s --check-prefix=PACKED-SWIGLU
 // RUN: hip-mlir-opt %t/packed-swiglu-q8.mlir --convert-ggml-to-hip | FileCheck %s --check-prefix=SWIGLU-Q8
 // RUN: hip-mlir-opt %t/packed-swiglu-mixed.mlir --convert-ggml-to-hip | FileCheck %s --check-prefix=SWIGLU-MIXED
@@ -14,6 +17,7 @@
 // RUN: not hip-mlir-opt %t/flash-sinks-f16.mlir --hip-add-context-arg --convert-ggml-to-hip 2>&1 | FileCheck %s --check-prefix=FLASH-SINKS-F16
 // RUN: hip-mlir-opt %t/flash-wide.mlir --hip-add-context-arg --convert-ggml-to-hip | FileCheck %s --check-prefix=FLASH-WIDE
 // RUN: not hip-mlir-opt %t/flash-wide-ungrouped.mlir --hip-add-context-arg --convert-ggml-to-hip 2>&1 | FileCheck %s --check-prefix=FLASH-WIDE-UNGROUPED
+// RUN: hip-mlir-opt %t/flash-latent.mlir --hip-add-context-arg --convert-ggml-to-hip | FileCheck %s --check-prefix=FLASH-LATENT
 // RUN: hip-mlir-opt %t/flash-cache-update.mlir --hip-add-context-arg --convert-ggml-to-hip | FileCheck %s --check-prefix=FLASH-UPDATE
 
 // ADD-RMS-LABEL: func.func @add_rms_q8(
@@ -46,6 +50,113 @@ func.func @add_rms_q8(
     outs(%q8_init : tensor<1x1x4x576xui8>)
     {K = 512 : i64} : tensor<1x1x4x576xui8>
   return %residual, %q8 : tensor<1x1x4x512xf32>, tensor<1x1x4x576xui8>
+}
+
+// A block's output RMS-normalized by its own weight (a sandwich norm's
+// post-norm) before the residual add: the fused add-norm-quantize
+// normalizes it.
+// POST-NORM-LABEL: func.func @post_norm_add_rms_q8(
+// POST-NORM: hip.skip_rms_norm_q8_1(%{{.*}}) ins(%{{.*}}, %{{.*}}, %{{.*}} : tensor<1x1x4x512xf32>, tensor<1x1x4x512xf32>, tensor<512xf32>) skip_norm(%{{.*}} : tensor<512xf32>)
+// POST-NORM-SAME: skip_epsilon = 9.99999997E-7 : f32
+// POST-NORM-NOT: hip.rms_norm
+// POST-NORM-NOT: hip.add
+
+//--- post-norm-add-rms-q8.mlir
+func.func @post_norm_add_rms_q8(
+    %ctx: !hip.context, %block: tensor<1x1x4x512xf32>,
+    %stream: tensor<1x1x4x512xf32>, %post: tensor<512xf32>,
+    %scale: tensor<512xf32>, %post_init: tensor<1x1x4x512xf32>,
+    %residual_init: tensor<1x1x4x512xf32>,
+    %normalized_init: tensor<1x1x4x512xf32>,
+    %q8_init: tensor<1x1x4x576xui8>)
+    -> (tensor<1x1x4x512xf32>, tensor<1x1x4x576xui8>) {
+  %posted = hip.rms_norm(%ctx)
+    ins(%block, %post : tensor<1x1x4x512xf32>, tensor<512xf32>)
+    outs(%post_init : tensor<1x1x4x512xf32>)
+    {axis = -1 : i64, epsilon = 0.000001 : f32, stash_type = 1 : i64}
+      : tensor<1x1x4x512xf32>
+  %residual = hip.add(%ctx)
+    ins(%posted, %stream : tensor<1x1x4x512xf32>, tensor<1x1x4x512xf32>)
+    outs(%residual_init : tensor<1x1x4x512xf32>)
+      -> tensor<1x1x4x512xf32>
+  %normalized = hip.rms_norm(%ctx)
+    ins(%residual, %scale : tensor<1x1x4x512xf32>, tensor<512xf32>)
+    outs(%normalized_init : tensor<1x1x4x512xf32>)
+    {axis = -1 : i64, epsilon = 0.00001 : f32, stash_type = 1 : i64}
+      : tensor<1x1x4x512xf32>
+  %q8 = hip.quantize_q8_1(%ctx)
+    ins(%normalized : tensor<1x1x4x512xf32>)
+    outs(%q8_init : tensor<1x1x4x576xui8>)
+    {K = 512 : i64} : tensor<1x1x4x576xui8>
+  return %residual, %q8 : tensor<1x1x4x512xf32>, tensor<1x1x4x576xui8>
+}
+
+// Three projections of one Q8_1 activation - two weights of one format, one
+// of them read in two row ranges - and one of another format: the three of
+// one format are one product of parts.
+// PARTS-MERGED-LABEL: func.func @projection_parts(
+// PARTS-MERGED: hip.kquant_matmul_q8_1_parts
+// PARTS-MERGED-SAME: Ns = array<i64: 256, 128, 128>
+// PARTS-MERGED-SAME: row_offsets = array<i64: 0, 0, 128>
+// PARTS-MERGED: hip.kquant_matmul_q8_1(
+// PARTS-MERGED-SAME: format = "q6_k"
+// PARTS-MERGED-NOT: hip.kquant_matmul_q8_1
+
+//--- projection-parts.mlir
+func.func @projection_parts(
+    %ctx: !hip.context, %q8: tensor<1x1x4x288xui8>,
+    %wq: tensor<36864xui8>, %wkv: tensor<36864xui8>, %wo: tensor<26880xui8>)
+    -> (tensor<1x1x4x256xf32>, tensor<1x1x4x128xf32>, tensor<1x1x4x128xf32>,
+        tensor<1x1x4x128xf32>) {
+  %e0 = tensor.empty() : tensor<1x1x4x256xf32>
+  %q = hip.kquant_matmul_q8_1(%ctx) ins(%q8, %wq : tensor<1x1x4x288xui8>, tensor<36864xui8>)
+    outs(%e0 : tensor<1x1x4x256xf32>) {K = 256 : i64, N = 256 : i64, format = "q4_k"} : tensor<1x1x4x256xf32>
+  %e1 = tensor.empty() : tensor<1x1x4x128xf32>
+  %k = hip.kquant_matmul_q8_1(%ctx) ins(%q8, %wkv : tensor<1x1x4x288xui8>, tensor<36864xui8>)
+    outs(%e1 : tensor<1x1x4x128xf32>) {K = 256 : i64, N = 128 : i64, format = "q4_k"} : tensor<1x1x4x128xf32>
+  %e2 = tensor.empty() : tensor<1x1x4x128xf32>
+  %v = hip.kquant_matmul_q8_1(%ctx) ins(%q8, %wkv : tensor<1x1x4x288xui8>, tensor<36864xui8>)
+    outs(%e2 : tensor<1x1x4x128xf32>) {K = 256 : i64, N = 128 : i64, format = "q4_k", row_offset = 128 : i64} : tensor<1x1x4x128xf32>
+  %e3 = tensor.empty() : tensor<1x1x4x128xf32>
+  %o = hip.kquant_matmul_q8_1(%ctx) ins(%q8, %wo : tensor<1x1x4x288xui8>, tensor<26880xui8>)
+    outs(%e3 : tensor<1x1x4x128xf32>) {K = 256 : i64, N = 128 : i64, format = "q6_k"} : tensor<1x1x4x128xf32>
+  return %q, %k, %v, %o : tensor<1x1x4x256xf32>, tensor<1x1x4x128xf32>, tensor<1x1x4x128xf32>, tensor<1x1x4x128xf32>
+}
+
+// A sandwich norm's chain between projections - two post-norms, their sum,
+// its norm, the residual add, a layer scale and the next norm's Q8_1 - one
+// row program: the scaled residual and the Q8_1 rows its outputs.
+// ROW-PROGRAM-LABEL: func.func @row_program(
+// ROW-PROGRAM: %[[P:.*]]:2 = hip.row_program(%{{.*}}) ins(%arg1, %arg2, %arg6
+// ROW-PROGRAM-SAME: vectors(
+// ROW-PROGRAM-SAME: outs(
+// ROW-PROGRAM-SAME: K = 256 : i64
+// ROW-PROGRAM-NOT: hip.rms_norm
+// ROW-PROGRAM-NOT: hip.add
+// ROW-PROGRAM-NOT: hip.mul
+// ROW-PROGRAM: return %[[P]]#{{[01]}}, %[[P]]#{{[01]}}
+
+//--- row-program.mlir
+func.func @row_program(
+    %ctx: !hip.context, %a: tensor<1x1x2x256xf32>, %b: tensor<1x1x2x256xf32>,
+    %w1: tensor<256xf32>, %w2: tensor<256xf32>, %w3: tensor<256xf32>,
+    %resid: tensor<1x1x2x256xf32>, %scale: tensor<1x1x1x1xf32>,
+    %w4: tensor<256xf32>) -> (tensor<1x1x2x256xf32>, tensor<1x1x2x288xui8>) {
+  %e0 = tensor.empty() : tensor<1x1x2x256xf32>
+  %n0 = hip.rms_norm(%ctx) ins(%a, %w1 : tensor<1x1x2x256xf32>, tensor<256xf32>) outs(%e0 : tensor<1x1x2x256xf32>) {axis = -1 : i64, epsilon = 1.0e-06 : f32, stash_type = 1 : i64} : tensor<1x1x2x256xf32>
+  %e1 = tensor.empty() : tensor<1x1x2x256xf32>
+  %n1 = hip.rms_norm(%ctx) ins(%b, %w2 : tensor<1x1x2x256xf32>, tensor<256xf32>) outs(%e1 : tensor<1x1x2x256xf32>) {axis = -1 : i64, epsilon = 1.0e-06 : f32, stash_type = 1 : i64} : tensor<1x1x2x256xf32>
+  %e2 = tensor.empty() : tensor<1x1x2x256xf32>
+  %s = hip.add(%ctx) ins(%n0, %n1 : tensor<1x1x2x256xf32>, tensor<1x1x2x256xf32>) outs(%e2 : tensor<1x1x2x256xf32>) -> tensor<1x1x2x256xf32>
+  %e3 = tensor.empty() : tensor<1x1x2x256xf32>
+  %n2 = hip.rms_norm(%ctx) ins(%s, %w3 : tensor<1x1x2x256xf32>, tensor<256xf32>) outs(%e3 : tensor<1x1x2x256xf32>) {axis = -1 : i64, epsilon = 1.0e-06 : f32, stash_type = 1 : i64} : tensor<1x1x2x256xf32>
+  %e4 = tensor.empty() : tensor<1x1x2x256xf32>
+  %r = hip.add(%ctx) ins(%n2, %resid : tensor<1x1x2x256xf32>, tensor<1x1x2x256xf32>) outs(%e4 : tensor<1x1x2x256xf32>) -> tensor<1x1x2x256xf32>
+  %e5 = tensor.empty() : tensor<1x1x2x256xf32>
+  %m = hip.mul(%ctx) ins(%r, %scale : tensor<1x1x2x256xf32>, tensor<1x1x1x1xf32>) outs(%e5 : tensor<1x1x2x256xf32>) -> tensor<1x1x2x256xf32>
+  %e6 = tensor.empty() : tensor<1x1x2x288xui8>
+  %q = hip.rms_norm_q8_1(%ctx) ins(%m, %w4 : tensor<1x1x2x256xf32>, tensor<256xf32>) outs(%e6 : tensor<1x1x2x288xui8>) {K = 256 : i64, epsilon = 1.0e-06 : f32, group_width = 256 : i64} : tensor<1x1x2x288xui8>
+  return %m, %q : tensor<1x1x2x256xf32>, tensor<1x1x2x288xui8>
 }
 
 // PACKED-SWIGLU-LABEL: func.func @packed_swiglu(
@@ -216,14 +327,12 @@ func.func @packed_geglu_erf(
 // PARTS-NOT: hip.kquant_matmul
 // PARTS-NOT: tensor.extract_slice
 // PARTS-NOT: hip.swiglu
+// The ranges' products, of one activation, are then one product of parts.
 // PARTS-LABEL: func.func @qkv(
-// PARTS: hip.kquant_matmul_q8_1
-// PARTS-SAME: N = 2 : i64
-// PARTS-NOT: row_offset
-// PARTS: %[[K:.*]] = hip.kquant_matmul_q8_1
-// PARTS-SAME: N = 1 : i64
-// PARTS-SAME: row_offset = 2 : i64
-// PARTS: tensor.collapse_shape %[[K]]
+// PARTS: %[[QK:.*]]:2 = hip.kquant_matmul_q8_1_parts
+// PARTS-SAME: Ns = array<i64: 2, 1>
+// PARTS-SAME: row_offsets = array<i64: 0, 2>
+// PARTS: tensor.collapse_shape %[[QK]]#1
 // PARTS-NOT: tensor.extract_slice
 
 //--- fused-projections.mlir
@@ -323,6 +432,41 @@ func.func @flash_wide_ungrouped(%query: tensor<1x3x2x512xf32, #flash-wide-ungrou
     precision = #ggml.compute_precision<f32>
   }> : (tensor<1x2x3x512xf32, #flash-wide-ungrouped_qh>, tensor<1x2x16x512xf16, #flash-wide-ungrouped_kh>, tensor<1x2x16x512xf16, #flash-wide-ungrouped_kh>, tensor<1x1x3x16xf16>) -> tensor<1x3x2x512xf32, #flash-wide-ungrouped_q>
   return %result : tensor<1x3x2x512xf32, #flash-wide-ungrouped_q>
+}
+
+// A latent attention (Mistral Small 4's): 320-wide keys, whose first 256
+// columns are the values - a view of the keys' cache the kernel reads in
+// place, the cache handed over as both.
+// FLASH-LATENT-LABEL: func.func @flash_latent(
+// FLASH-LATENT-SAME: %[[CTX:[^:]+]]: !hip.context
+// FLASH-LATENT-SAME: %[[QUERY:[^:]+]]: tensor<1x3x32x320xf32>
+// FLASH-LATENT-SAME: %[[CACHE:[^:]+]]: tensor<1x256x1x320xf16>
+// FLASH-LATENT: hip.token_major_gqa(%[[CTX]]) ins(%[[QUERY]], %[[CACHE]], %[[CACHE]],
+// FLASH-LATENT-SAME: outs({{.*}} : tensor<1x3x32x256xf32>)
+// FLASH-LATENT-NOT: = ggml.
+
+//--- flash-latent.mlir
+#latent_q = #ggml.layout<ne = [320, 32, 3, 1], nb = [4, 1280, 40960, 122880], offset = 0>
+#latent_qh = #ggml.layout<ne = [320, 3, 32, 1], nb = [4, 40960, 1280, 122880], offset = 0>
+#latent_k = #ggml.layout<ne = [320, 1, 256, 1], nb = [2, 640, 640, 163840], offset = 0>
+#latent_kh = #ggml.layout<ne = [320, 256, 1, 1], nb = [2, 640, 640, 163840], offset = 0>
+#latent_v = #ggml.layout<ne = [256, 1, 256, 1], nb = [2, 640, 640, 163840], offset = 0>
+#latent_vh = #ggml.layout<ne = [256, 256, 1, 1], nb = [2, 640, 640, 163840], offset = 0>
+#latent_o = #ggml.layout<ne = [256, 32, 3, 1], nb = [4, 1024, 32768, 98304], offset = 0>
+
+func.func @flash_latent(%query: tensor<1x3x32x320xf32, #latent_q>, %cache: tensor<1x256x1x320xf16, #latent_k>,
+    %mask: tensor<1x1x3x256xf16>) -> tensor<1x3x32x256xf32, #latent_o> {
+  %query_h = "ggml.permute"(%query) <{axes = [0, 2, 1, 3]}> : (tensor<1x3x32x320xf32, #latent_q>) -> tensor<1x32x3x320xf32, #latent_qh>
+  %key_h = "ggml.permute"(%cache) <{axes = [0, 2, 1, 3]}> : (tensor<1x256x1x320xf16, #latent_k>) -> tensor<1x1x256x320xf16, #latent_kh>
+  %values = "ggml.view"(%cache) : (tensor<1x256x1x320xf16, #latent_k>) -> tensor<1x256x1x256xf16, #latent_v>
+  %value_h = "ggml.permute"(%values) <{axes = [0, 2, 1, 3]}> : (tensor<1x256x1x256xf16, #latent_v>) -> tensor<1x1x256x256xf16, #latent_vh>
+  %result = "ggml.flash_attention_ext"(%query_h, %key_h, %value_h, %mask) <{
+    operandSegmentSizes = array<i32: 1, 1, 1, 1, 0>,
+    scale = 0.0559016994 : f32, max_bias = 0.0 : f32,
+    logit_softcap = 0.0 : f32,
+    precision = #ggml.compute_precision<f32>
+  }> : (tensor<1x32x3x320xf32, #latent_qh>, tensor<1x1x256x320xf16, #latent_kh>, tensor<1x1x256x256xf16, #latent_vh>, tensor<1x1x3x256xf16>) -> tensor<1x3x32x256xf32, #latent_o>
+  return %result : tensor<1x3x32x256xf32, #latent_o>
 }
 
 //--- flash.mlir
@@ -459,17 +603,15 @@ func.func @flash_cache_update(
 // A product scaled by a constant and read in column ranges (a hyper-
 // connection's down-and-inject projection): each range scaled is the range of
 // the product, scaled; the product is then read only in ranges, which become
-// projections of the weight's rows, read in place.
+// projections of the weight's rows, read in place - parts of one launch, as
+// they read one activation.
 // SCALED-SLICES-LABEL: func.func @scaled_slices(
-// SCALED-SLICES: %[[LO:.*]] = hip.kquant_matmul_q8_1
-// SCALED-SLICES-SAME: N = 32 : i64
-// SCALED-SLICES-NOT: row_offset
-// SCALED-SLICES: %[[SCALED:.*]] = hip.mul(%{{.*}}) ins(%[[LO]], %{{.*}} : tensor<1x1x4x32xf32>, tensor<1x1x1x1xf32>)
-// SCALED-SLICES: %[[HI:.*]] = hip.kquant_matmul_q8_1
-// SCALED-SLICES-SAME: N = 4 : i64
-// SCALED-SLICES-SAME: row_offset = 32 : i64
+// SCALED-SLICES: %[[SPLIT:.*]]:2 = hip.kquant_matmul_q8_1_parts
+// SCALED-SLICES-SAME: Ns = array<i64: 32, 4>
+// SCALED-SLICES-SAME: row_offsets = array<i64: 0, 32>
+// SCALED-SLICES: %[[SCALED:.*]] = hip.mul(%{{.*}}) ins(%[[SPLIT]]#0, %{{.*}} : tensor<1x1x4x32xf32>, tensor<1x1x1x1xf32>)
 // SCALED-SLICES-NOT: tensor.extract_slice
-// SCALED-SLICES: return %[[SCALED]], %[[HI]]
+// SCALED-SLICES: return %[[SCALED]], %[[SPLIT]]#1
 
 //--- scaled-slices.mlir
 func.func @scaled_slices(%ctx: !hip.context, %q8: tensor<1x1x4x288xui8>,

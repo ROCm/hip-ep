@@ -19,8 +19,12 @@ runner's GPU memory:
 
 | Runner label | Results artifact | Models |
 |--------------|------------------|--------|
-| `Strix` | `genai-accuracy-results-strix` | every model below except the two Qwen3.8 models |
+| `Strix` (temporarily paused) | not produced during the pause | every model below except the two Qwen3.8 models |
 | `GptHalo` | `genai-accuracy-results-gpthalo` | `Qwen3.8-Flash-Next`, `Qwen3.8-27B-fp16-ve-fp16-int4-k_quant-gs128-text-dml-onnx` |
+
+While Strix package downloads are slow, Windows CI omits the `Strix` leg
+and pauses RMT performance. The accuracy gate checks only `GptHalo`; the
+three Strix models are not reassigned. `StrixHalo` tests are unaffected.
 
 `Qwen3.8-Flash-Next` loads about 66 GiB of text-model weights in one GPU
 allocation, which fails on `Strix`. `Qwen3.8-27B-fp16-ve-fp16-int4-k_quant-gs128-text-dml-onnx`

@@ -15,7 +15,14 @@ the full workflow and AI-assistance disclosure requirements.
 
 ## Related issue or design
 
-<!-- Link the issue/design discussion, use "Fixes #123", or write "None". -->
+<!--
+Generic transform changes: link the GitHub issue describing the problem.
+The issue must exist before you open even a draft PR. Request review from
+the designated compiler maintainer and another reviewer. If the maintainer
+is the author, request two other reviewers.
+Other changes, including frontend conversion alone: link the relevant
+issue or design discussion if applicable, or write "None".
+-->
 
 ## Why
 

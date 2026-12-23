@@ -405,7 +405,7 @@ def run_tests(args, build_dir):
             "MlirGraphInputs|"
             "StaticPlugins|OutputAllocator|LdsBarrierArchGate|AdaptiveBenchmark"
             "|RuntimeLoweringContractsUnit|MatMulNBitsAutotune|HipLegacyTableGen"
-            "|HipDeviceSelectionUnit"
+            "|HipDeviceSelectionUnit|KvMirrorRuntimeUnitTest"
             # The rocMLIR conv rules: the Winograd gate lists and instance
             # pick, the channels-last pass, the artifact target and the
             # problem key (registered only with ENABLE_ROCMLIRTRITON), and the
