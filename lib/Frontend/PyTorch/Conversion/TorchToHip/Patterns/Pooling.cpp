@@ -260,7 +260,8 @@ class PoolLowering : public OpConversionPattern<TorchOp> {
         return rewriter.notifyMatchFailure(
             op, "requires constant pooling dilation");
     } else {
-      if constexpr (std::is_same_v<TorchOp, Torch::AtenAvgPool2dOp>)
+      if constexpr (std::is_same_v<TorchOp, Torch::AtenAvgPool2dOp> ||
+                    std::is_same_v<TorchOp, Torch::AtenAvgPool3dOp>)
         if (!isa<Torch::NoneType>(op.getDivisorOverride().getType()))
           return rewriter.notifyMatchFailure(op,
                                              "divisor_override is unsupported");
@@ -386,6 +387,7 @@ void hip::pytorch::populatePoolingPatterns(RewritePatternSet &patterns,
                PoolLowering<Torch::AtenMaxPool1dOp, 1, true>,
                PoolLowering<Torch::AtenMaxPool2dOp, 2, true>,
                PoolLowering<Torch::AtenAvgPool1dOp, 1, false>,
-               PoolLowering<Torch::AtenAvgPool2dOp, 2, false>>(
+               PoolLowering<Torch::AtenAvgPool2dOp, 2, false>,
+               PoolLowering<Torch::AtenAvgPool3dOp, 3, false>>(
       converter, patterns.getContext());
 }

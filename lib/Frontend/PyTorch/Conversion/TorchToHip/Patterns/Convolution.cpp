@@ -46,8 +46,8 @@ FailureOr<SmallVector<int64_t>> readWindow(Value value, int64_t minimum,
 /// A rank-4 tensor with positive int32 extents. Only the batch dim may be
 /// dynamic, and only when `allowDynamicBatch`: every other extent feeds
 /// compile-time kernel selection.
-bool isNchw(RankedTensorType type, bool allowDynamicBatch) {
-  if (!type || type.getRank() != 4)
+bool isNchw(RankedTensorType type, bool allowDynamicBatch, int64_t rank = 4) {
+  if (!type || type.getRank() != rank)
     return false;
   if (!allowDynamicBatch && !type.hasStaticShape())
     return false;
@@ -103,12 +103,15 @@ class ConvolutionLowering
       weightType = withUnitHeight(weightType);
       resultType = withUnitHeight(resultType);
     }
-    if (!isNchw(inputType, true) || !isNchw(weightType, false) ||
-        !isNchw(resultType, true) ||
+    // A 3D convolution (NCDHW) is carried by the kernel directly.
+    const bool is3d = inputType && inputType.getRank() == 5;
+    const int64_t rank = is3d ? 5 : 4;
+    if (!isNchw(inputType, true, rank) || !isNchw(weightType, false, rank) ||
+        !isNchw(resultType, true, rank) ||
         inputType.isDynamicDim(0) != resultType.isDynamicDim(0))
       return rewriter.notifyMatchFailure(
-          op, "requires positive NCHW or NCL tensors with at most a dynamic "
-              "batch");
+          op, "requires positive NCHW, NCDHW or NCL tensors with at most a "
+              "dynamic batch");
 
     Type element = inputType.getElementType();
     auto transposed = op.getTransposed().getDefiningOp<Torch::ConstantBoolOp>();
@@ -116,6 +119,9 @@ class ConvolutionLowering
       return rewriter.notifyMatchFailure(op,
                                          "requires a constant transposed flag");
     const bool isTransposed = transposed.getValue();
+    if (is3d && isTransposed)
+      return rewriter.notifyMatchFailure(
+          op, "3D transposed convolution has no kernel");
     if ((!element.isF32() && !element.isF16() && !element.isBF16()) ||
         weightType.getElementType() != element ||
         resultType.getElementType() != element)
@@ -134,7 +140,7 @@ class ConvolutionLowering
       return rewriter.notifyMatchFailure(
           op, "has incompatible convolution groups or channels");
 
-    const int64_t spatialRank = is1d ? 1 : 2;
+    const int64_t spatialRank = is1d ? 1 : is3d ? 3 : 2;
     auto strides = readWindow(op.getStride(), 1, spatialRank);
     auto padding = readWindow(op.getPadding(), 0, spatialRank);
     auto dilations = readWindow(op.getDilation(), 1, spatialRank);
@@ -172,7 +178,7 @@ class ConvolutionLowering
     if (resultType.getDimSize(0) != inputType.getDimSize(0) ||
         resultType.getDimSize(1) != outputChannels)
       return op.emitOpError("has an inconsistent convolution result shape");
-    for (int64_t axis = 0; axis < 2; ++axis) {
+    for (int64_t axis = 0; axis < spatialRank + (is1d ? 1 : 0); ++axis) {
       int64_t effectiveKernel = 1 + (kernel[axis] - 1) * (*dilations)[axis];
       int64_t paddedExtent =
           inputType.getDimSize(axis + 2) + 2 * (*padding)[axis];
@@ -206,7 +212,7 @@ class ConvolutionLowering
 
     // The batch is the only dim that can be dynamic; it is the input's.
     SmallVector<OpFoldResult> sizes;
-    for (int64_t dim : llvm::seq<int64_t>(0, 4))
+    for (int64_t dim : llvm::seq<int64_t>(0, rank))
       sizes.push_back(
           resultType.isDynamicDim(dim)
               ? tensor::getMixedSize(rewriter, op.getLoc(), input, dim)
@@ -214,8 +220,9 @@ class ConvolutionLowering
                     rewriter.getIndexAttr(resultType.getDimSize(dim))));
     Value init = tensor::EmptyOp::create(rewriter, op.getLoc(), sizes, element);
     operands.push_back(init);
-    SmallVector<int64_t> pads{(*padding)[0], (*padding)[1], (*padding)[0],
-                              (*padding)[1]};
+    // Begin padding of every axis, then the end padding, which is symmetric.
+    SmallVector<int64_t> pads(*padding);
+    pads.append(*padding);
     SmallVector<NamedAttribute> attrs{
         rewriter.getNamedAttr("kernel_shape", rewriter.getI64ArrayAttr(kernel)),
         rewriter.getNamedAttr("strides", rewriter.getI64ArrayAttr(*strides)),
@@ -254,7 +261,9 @@ class PlainConvolutionLowering : public OpConversionPattern<TorchOp> {
                   typename OpConversionPattern<TorchOp>::OneToNOpAdaptor,
                   ConversionPatternRewriter &rewriter) const override {
     Location loc = op.getLoc();
-    int64_t spatialRank = std::is_same_v<TorchOp, Torch::AtenConv1dOp> ? 1 : 2;
+    int64_t spatialRank = std::is_same_v<TorchOp, Torch::AtenConv1dOp>   ? 1
+                          : std::is_same_v<TorchOp, Torch::AtenConv3dOp> ? 3
+                                                                         : 2;
     Value transposed = Torch::ConstantBoolOp::create(
         rewriter, loc, rewriter.getBoolAttr(false));
     SmallVector<Value> zeros(spatialRank,
@@ -300,6 +309,7 @@ void hip::pytorch::populateConvolutionPatterns(RewritePatternSet &patterns,
   patterns
       .add<ConvolutionLowering, PlainConvolutionLowering<Torch::AtenConv1dOp>,
            PlainConvolutionLowering<Torch::AtenConv2dOp>,
+           PlainConvolutionLowering<Torch::AtenConv3dOp>,
            TransposedConvolutionLowering<Torch::AtenConvTranspose1dOp>,
            TransposedConvolutionLowering<Torch::AtenConvTranspose2dInputOp>>(
           converter, patterns.getContext());
