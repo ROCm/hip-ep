@@ -379,7 +379,7 @@ void checkLookup() {
              !none.loadBehindWinograd && none.eightWaveWork == 1500000,
          "the set without a fit");
   const ConvLayoutParams &gfx1151 = findConvLayoutParams("gfx1151");
-  expect(gfx1151.winogradDefaultOn && !gfx1151.layoutDefaultOn &&
+  expect(gfx1151.winogradDefaultOn && gfx1151.layoutDefaultOn &&
              gfx1151.winogradForms ==
                  (kWinogradFormStore | kWinogradFormLoad |
                   kWinogradFormViewD2s | kWinogradFormViewUp2 |
@@ -389,11 +389,11 @@ void checkLookup() {
              gfx1151.eightWaveWork == 1500000 && !gfx1151.fit.empty(),
          "the gfx1151 set");
   // gfx1150, gfx1152, gfx1153 and gfx117x take the layout-only set by
-  // alias: the values of "none".
+  // alias: "none" with the layout on by default.
   for (const char *arch : {"gfx1150", "gfx1152", "gfx1153", "gfx1152:xnack-",
                            "gfx1170", "gfx1171", "gfx1172", "gfx1170:xnack-"}) {
     const ConvLayoutParams &params = findConvLayoutParams(arch);
-    expect(params.key == "layout-only" && !params.layoutDefaultOn &&
+    expect(params.key == "layout-only" && params.layoutDefaultOn &&
                !params.winogradDefaultOn && params.winogradForms == 0 &&
                !params.wLoad && !params.gateCL && !params.gateCFFit &&
                params.gateTable.empty() && !params.loadBehindWinograd &&
@@ -402,8 +402,8 @@ void checkLookup() {
            std::string("'") + arch + "' takes the layout-only set");
   }
   const ConvLayoutParams &gfx1201 = findConvLayoutParams("gfx1201");
-  expect(gfx1201.key == "gfx120x" && !gfx1201.winogradDefaultOn &&
-             !gfx1201.layoutDefaultOn &&
+  expect(gfx1201.key == "gfx120x" && gfx1201.winogradDefaultOn &&
+             gfx1201.layoutDefaultOn &&
              gfx1201.winogradForms == (kWinogradFormStore | kWinogradFormLoad |
                                        kWinogradFormOddClass) &&
              gfx1201.gateCL && gfx1201.gateCFFit && gfx1201.gateTable.empty() &&
