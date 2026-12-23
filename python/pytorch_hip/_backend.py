@@ -303,14 +303,29 @@ def _blob_hooks():
                 tensor_type = create_mlir_tensor_type(literal)
             except TypeError:
                 return None
-            key = (literal.data_ptr(), literal.dtype, tuple(literal.shape))
+            # Views of one storage (a square weight and its transpose) share a
+            # pointer, dtype and shape but not their values, so the layout and
+            # the lazy conjugate/negate bits belong to the identity.
+            key = (
+                literal.data_ptr(),
+                literal.dtype,
+                tuple(literal.shape),
+                tuple(literal.stride()),
+                literal.is_conj(),
+                literal.is_neg(),
+            )
             index = self._index.get(key)
             if index is None:
                 index = self._index[key] = len(self.blobs)
                 self._literals.append(literal)
                 # Contiguous host memory that outlives the call, because the
-                # native side reads it through a pointer.
-                self.blobs.append(literal.detach().cpu().contiguous())
+                # native side reads it through a pointer. A lazy conjugate or
+                # negation leaves the storage untouched, so resolve both first.
+                self.blobs.append(
+                    torch.resolve_neg(
+                        torch.resolve_conj(literal.detach().cpu())
+                    ).contiguous()
+                )
             # A resource with no data is opaque to the folders that run on the
             # module, as a real weight is. A splat placeholder would be folded
             # as if it held the weight.
