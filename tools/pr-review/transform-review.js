@@ -41,7 +41,7 @@ async function hasPriorIssue(github, repo, pr) {
   return false;
 }
 
-async function evaluate(github, repo, number, maintainer, base, expectedHead) {
+async function evaluate(github, repo, number, maintainers, base, expectedHead) {
   const params = { ...repo, pull_number: number };
   const { data: pr } = await github.rest.pulls.get(params);
   if (pr.state !== 'open' || pr.base.ref !== base || (expectedHead && pr.head.sha !== expectedHead))
@@ -52,29 +52,30 @@ async function evaluate(github, repo, number, maintainer, base, expectedHead) {
   if (files.length !== pr.changed_files)
     throw new Error('Incomplete pull request file list');
   if (!touchesTransforms(files)) return;
-  if (!maintainer) return 'Configure HIP_EP_COMPILER_MAINTAINER in repository variables';
+  if (!maintainers.size) return 'Configure HIP_EP_COMPILER_MAINTAINERS in repository variables';
   if (!await hasPriorIssue(github, repo, pr))
     return 'Link a hip-ep issue with a description created before the PR';
 
   const reviews = await github.paginate(github.rest.pulls.listReviews, pages);
-  const required = maintainer.toLowerCase();
-  const authorIsMaintainer = pr.user.login.toLowerCase() === required;
-  const approvals = currentApprovers(pr, reviews);
-  if (!authorIsMaintainer && !approvals.has(required))
-    return 'Waiting for compiler maintainer approval on the current head';
-
-  const eligible = new Set();
-  for (const username of approvals) {
+  // A maintainer author satisfies the role requirement, never an approval.
+  let maintainerInvolved = maintainers.has(pr.user.login.toLowerCase());
+  let eligible = 0;
+  for (const username of currentApprovers(pr, reviews)) {
     const { data } = await github.rest.repos.getCollaboratorPermissionLevel({
       ...repo, username,
     });
-    if (['write', 'maintain', 'admin'].includes(data.permission)) eligible.add(username);
-    if (eligible.size >= 2 && (authorIsMaintainer || eligible.has(required))) return;
+    if (!['write', 'maintain', 'admin'].includes(data.permission)) continue;
+    eligible++;
+    if (maintainers.has(username)) maintainerInvolved = true;
+    if (eligible >= 2 && maintainerInvolved) return;
   }
+  if (!maintainerInvolved)
+    return 'Waiting for compiler maintainer approval on the current head';
   return 'Two distinct reviewers with write access must approve the current head';
 }
 
-async function report(github, context, core, maintainer) {
+async function report(github, context, core, maintainerList = '') {
+  const maintainers = new Set(maintainerList.toLowerCase().split(',').map(s => s.trim()).filter(Boolean));
   const { workflow_run: run, repository } = context.payload;
   const repo = context.repo;
   const base = repository.default_branch;
@@ -110,7 +111,7 @@ async function report(github, context, core, maintainer) {
     }
     await status('pending', 'Checking transform issue and reviews');
     for (const number of numbers) {
-      const reason = await evaluate(github, repo, number, maintainer, base, queued ? null : sha);
+      const reason = await evaluate(github, repo, number, maintainers, base, queued ? null : sha);
       if (reason) {
         core.notice(`PR ${number}: ${reason}`);
         await status('failure', reason);

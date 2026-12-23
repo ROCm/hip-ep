@@ -18,7 +18,7 @@ const peer = vote('peer');
 // Mock the REST boundary, including the SHA and context GitHub will require.
 async function check({
   files = [{ filename: pass }], changed_files = files.length,
-  reviews = [lead, peer], maintainer = 'lead', author = 'author',
+  reviews = [lead, peer], maintainers = 'lead,backup', author = 'author',
   body = 'Fixes #42', issue = {}, permissions = {},
   event = 'pull_request', branch = 'topic', expectedError,
   base = 'main', extraPRs = [],
@@ -61,7 +61,7 @@ async function check({
       workflow_run: { head_sha: sha, head_branch: branch, event },
     },
   };
-  const result = report(github, context, { notice() {} }, maintainer);
+  const result = report(github, context, { notice() {} }, maintainers);
   if (expectedError) await assert.rejects(result, expectedError);
   else await result;
   if (!statuses.length) return 'skipped';
@@ -95,7 +95,7 @@ test('a stacked PR sharing a head with a default-branch PR does not suppress rev
 test('frontend-only and unrelated PRs need no extra approval, issue or configuration', async () => {
   const files = [frontend, 'lib/Conversion/GgmlToHip/Add.cpp', 'CONTRIBUTING.md']
     .map(filename => ({ filename }));
-  assert.equal(await check({ files, reviews: [], body: '', maintainer: '' }), 'success');
+  assert.equal(await check({ files, reviews: [], body: '', maintainers: '' }), 'success');
 });
 
 test('mixed PRs, deletions and renames out of either tree are covered', async () => {
@@ -103,7 +103,7 @@ test('mixed PRs, deletions and renames out of either tree are covered', async ()
     { filename: header }, { filename: pass, status: 'removed' },
     { filename: 'other.cpp', previous_filename: pass },
   ]) {
-    assert.equal(await check({ files: [{ filename: frontend }, file], maintainer: '' }), 'failure');
+    assert.equal(await check({ files: [{ filename: frontend }, file], maintainers: '' }), 'failure');
   }
 });
 
@@ -115,7 +115,17 @@ test('require a prior, described repository issue, not a PR or template comment'
   assert.equal(await check({ body: '#99 and https://github.com/ROCm/hip-ep/issues/42' }), 'success');
 });
 
-test('two current eligible approvals must include the maintainer', async () => {
+test('any configured maintainer can approve, but only with write access', async () => {
+  const maintainers = 'lead, , BACKUP ,backup,';
+  const reviews = [peer, vote('other'), vote('Backup')];
+  assert.equal(await check({ maintainers, reviews }), 'success');
+  assert.equal(await check({ maintainers, reviews, permissions: { backup: 'read' } }), 'failure');
+  assert.equal(await check({ maintainers, reviews: [vote('backup'), vote('BACKUP')] }), 'failure');
+  assert.equal(await check({ maintainers: 'lead' }), 'success');
+  assert.equal(await check({ maintainers: ' , , ' }), 'failure');
+});
+
+test('two current eligible approvals must include a maintainer', async () => {
   for (const reviews of [
     [peer, vote('other')], [lead, lead], [lead, vote('author')],
     [lead, vote('bot', 'APPROVED', 'head', 'Bot')], [lead, vote('peer', 'APPROVED', 'old')],
@@ -128,14 +138,16 @@ test('two current eligible approvals must include the maintainer', async () => {
 });
 
 test('maintainer authors still need two other reviewers', async () => {
-  assert.equal(await check({ author: 'Lead' }), 'failure');
-  assert.equal(await check({ author: 'Lead', reviews: [peer, vote('other')] }), 'success');
+  for (const author of ['Lead', 'Backup']) {
+    assert.equal(await check({ author, reviews: [vote(author), peer] }), 'failure');
+    assert.equal(await check({ author, reviews: [peer, vote('other')] }), 'success');
+  }
 });
 
 test('queue rechecks the PR and reports on the synthetic SHA; errors fail closed', async () => {
   const event = 'merge_group';
   const branch = `gh-readonly-queue/main/pr-123-${'a'.repeat(40)}`;
-  assert.equal(await check({ event, branch }), 'success');
+  assert.equal(await check({ event, branch, reviews: [vote('backup'), peer] }), 'success');
   assert.equal(await check({ event, branch, reviews: [peer] }), 'failure');
   assert.equal(await check({ event, expectedError: /Unrecognized/ }), 'error');
   assert.equal(await check({ changed_files: 3001, expectedError: /Incomplete/ }), 'error');

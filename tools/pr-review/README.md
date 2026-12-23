@@ -33,9 +33,11 @@ node --test tools/pr-review/tests/transform-review.test.js
 
 ## Enable the generic transform merge check
 
-1. Set the Actions repository variable `HIP_EP_COMPILER_MAINTAINER` to the
-   designated reviewer's GitHub login without `@`. Without it, transform
-   changes fail the check; other changes still pass it.
+1. Set the Actions repository variable `HIP_EP_COMPILER_MAINTAINERS` to a
+   comma-separated list of GitHub logins without `@`. Matching ignores case
+   and surrounding whitespace. Keep the list in sync with the generic
+   transform owners in [CODEOWNERS](../../.github/CODEOWNERS). An empty
+   list blocks transform changes only.
 2. After the workflows land on `main`, verify the status on a transform PR,
    a frontend-only PR and a merge group. Refresh existing PRs by editing
    their descriptions. A change to an issue or repository variable alone

@@ -27,9 +27,10 @@ including pipeline ordering, shared analyses, deletions and renames.
    issue describes the problem this PR addresses.
 3. **Obtain approvals from at least two distinct human reviewers** before
    entering the merge queue. Both need write access and must approve the
-   current commit, so request review again after pushing changes. One must
-   be the designated compiler maintainer. If the maintainer authors the PR,
-   two other reviewers must approve.
+   current commit, so request review again after pushing changes. At least
+   one must be a [configured compiler maintainer](tools/pr-review/README.md#enable-the-generic-transform-merge-check)
+   unless the author is a maintainer. In that case, two other reviewers
+   must still approve, but neither needs to be a maintainer.
 
 Frontend conversion alone (for example, `OnnxToHip` or `GgmlToHip`) follows
 the [standard review process](CONTRIBUTING.md#review-process). A PR that also

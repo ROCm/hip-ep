@@ -221,8 +221,13 @@ def test_transform_writer_only_runs_default_branch_code_with_status_write():
     assert checkout["with"]["ref"] == "${{ github.sha }}"
     assert checkout["with"]["persist-credentials"] is False
     assert re.fullmatch(r"actions/github-script@[0-9a-f]{40}", writer["uses"])
+    assert (
+        writer["env"]["COMPILER_MAINTAINERS"]
+        == "${{ vars.HIP_EP_COMPILER_MAINTAINERS }}"
+    )
     script = writer["with"]["script"]
     assert "require('./tools/pr-review/transform-review.js')" in script
+    assert "report(github, context, core, process.env.COMPILER_MAINTAINERS)" in script
     assert "${{" not in script
     text = TRANSFORM_WRITER.read_text(encoding="utf-8")
     assert "secrets." not in text and "download-artifact" not in text
