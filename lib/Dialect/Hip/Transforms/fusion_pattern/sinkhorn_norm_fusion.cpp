@@ -15,6 +15,8 @@
 #include <llvm/ADT/SmallPtrSet.h>
 #include <llvm/ADT/SmallVector.h>
 
+#include <cstdint>
+
 namespace hip {
 namespace fusion_transform {
 namespace {
@@ -52,12 +54,23 @@ getConstantI64Vector(mlir::Value value) {
   return values;
 }
 
-std::optional<llvm::APFloat> getF16Splat(mlir::Value value) {
+std::optional<uint16_t> getF16SplatBits(mlir::Value value) {
   auto type = mlir::dyn_cast<mlir::ShapedType>(value.getType());
   if (!type || !type.hasRank() || !type.hasStaticShape() ||
       type.getNumElements() != 1 || !type.getElementType().isF16())
     return std::nullopt;
-  return getScalarFloatConstantValue(value);
+  std::optional<llvm::APFloat> constant = getScalarFloatConstantValue(value);
+  if (!constant)
+    return std::nullopt;
+  uint64_t bits = constant->bitcastToAPInt().getZExtValue();
+  if (bits > 0xffffu)
+    return std::nullopt;
+  return static_cast<uint16_t>(bits);
+}
+
+bool isFinitePositiveF16(uint16_t bits) {
+  return (bits & 0x8000u) == 0 && (bits & 0x7fffu) != 0 &&
+         (bits & 0x7c00u) != 0x7c00u;
 }
 
 bool isMatrixType(mlir::Type type) {
@@ -167,7 +180,7 @@ void retargetReducedDimUsers(mlir::PatternRewriter &rewriter,
 }
 
 bool matchStep(mlir::hip::DivOp div, SinkhornStep &step,
-               llvm::APFloat &epsilon) {
+               uint16_t &epsilonBits) {
   auto add = div.getRhs().getDefiningOp<mlir::hip::AddOp>();
   if (!add || add.getCtx() != div.getCtx())
     return false;
@@ -185,13 +198,18 @@ bool matchStep(mlir::hip::DivOp div, SinkhornStep &step,
   if (axis != 2 && axis != 3)
     return false;
   auto axesValue = getConstantI64Vector(reduce.getAxes());
-  if (!axesValue || axesValue->size() != 1 || axesValue->front() != axis)
+  if (!axesValue || axesValue->size() != 1)
+    return false;
+  // The HIP op attribute is normalized to a non-negative axis, while its
+  // tensor operand preserves the ONNX spelling (-2/-1 in this model).
+  int64_t operandAxis = axesValue->front();
+  if (operandAxis < 0)
+    operandAxis += 4;
+  if (operandAxis != axis)
     return false;
 
-  std::optional<llvm::APFloat> epsilonValue =
-      getF16Splat(add.getRhs());
-  if (!epsilonValue || !epsilonValue->isFinite() ||
-      epsilonValue->isNegative() || epsilonValue->isZero())
+  std::optional<uint16_t> epsilonValue = getF16SplatBits(add.getRhs());
+  if (!epsilonValue || !isFinitePositiveF16(*epsilonValue))
     return false;
 
   auto matrixType =
@@ -209,25 +227,25 @@ bool matchStep(mlir::hip::DivOp div, SinkhornStep &step,
     return false;
 
   step = {div, add, reduce, axis};
-  epsilon = *epsilonValue;
+  epsilonBits = *epsilonValue;
   return true;
 }
 
 bool matchSinkhornChain(mlir::hip::DivOp root,
                         llvm::SmallVectorImpl<SinkhornStep> &steps,
-                        mlir::Value &input, llvm::APFloat &epsilon) {
+                        mlir::hip::AddOp &initialAdd, mlir::Value &input,
+                        uint16_t &epsilonBits) {
   mlir::hip::DivOp current = root;
   llvm::SmallVector<SinkhornStep, kSinkhornIterations> reverseSteps;
-  std::optional<llvm::APFloat> sharedEpsilon;
+  std::optional<uint16_t> sharedEpsilon;
 
   for (int64_t index = 0; index < kSinkhornIterations; ++index) {
     SinkhornStep step;
-    llvm::APFloat stepEpsilon(llvm::APFloat::IEEEhalf());
+    uint16_t stepEpsilon = 0;
     if (!matchStep(current, step, stepEpsilon))
       return false;
 
-    if (sharedEpsilon &&
-        !sharedEpsilon->bitwiseIsEqual(stepEpsilon))
+    if (sharedEpsilon && *sharedEpsilon != stepEpsilon)
       return false;
     if (!sharedEpsilon)
       sharedEpsilon = stepEpsilon;
@@ -265,18 +283,31 @@ bool matchSinkhornChain(mlir::hip::DivOp root,
       return false;
   }
 
-  if (!isMatrixType(input.getType()) ||
-      steps.front().div.getLhs().getType() != input.getType())
+  initialAdd =
+      input.getDefiningOp<mlir::hip::AddOp>();
+  if (!initialAdd || initialAdd.getCtx() != root.getCtx() ||
+      !isMatrixType(initialAdd.getLhs().getType()) ||
+      initialAdd.getResult(0).getType() != input.getType())
+    return false;
+  std::optional<uint16_t> initialEpsilon =
+      getF16SplatBits(initialAdd.getRhs());
+  if (!initialEpsilon || *sharedEpsilon != *initialEpsilon ||
+      !hasTwoValueUsers(initialAdd.getResult(0),
+                        steps.front().div.getOperation(),
+                        steps.front().reduce.getOperation()))
     return false;
 
-  for (const SinkhornStep &step : steps) {
+  for (SinkhornStep &step : steps) {
     if (!canRetargetDimUsers(step.div.getResult(0)) ||
         !canRetargetDimUsers(step.reduce.getResult(0)) ||
         !canRetargetDimUsers(step.add.getResult(0)))
       return false;
   }
 
-  epsilon = *sharedEpsilon;
+  if (!canRetargetDimUsers(initialAdd.getResult(0)))
+    return false;
+  input = initialAdd.getLhs();
+  epsilonBits = *sharedEpsilon;
   return true;
 }
 
@@ -287,9 +318,10 @@ struct SinkhornNormFusion : public mlir::OpRewritePattern<mlir::hip::DivOp> {
   matchAndRewrite(mlir::hip::DivOp root,
                   mlir::PatternRewriter &rewriter) const override {
     llvm::SmallVector<SinkhornStep, kSinkhornIterations> steps;
+    mlir::hip::AddOp initialAdd;
     mlir::Value input;
-    llvm::APFloat epsilon(llvm::APFloat::IEEEhalf());
-    if (!matchSinkhornChain(root, steps, input, epsilon))
+    uint16_t epsilonBits = 0;
+    if (!matchSinkhornChain(root, steps, initialAdd, input, epsilonBits))
       return rewriter.notifyMatchFailure(
           root, "not a complete alternating 4x4 FP16 normalization chain");
 
@@ -299,7 +331,7 @@ struct SinkhornNormFusion : public mlir::OpRewritePattern<mlir::hip::DivOp> {
       return rewriter.notifyMatchFailure(root, "matrix shapes differ");
 
     llvm::SmallPtrSet<mlir::Operation *, 16> deadInits;
-    for (const SinkhornStep &step : steps) {
+    for (SinkhornStep &step : steps) {
       for (mlir::Operation *op :
            {step.div.getOperation(), step.add.getOperation(),
             step.reduce.getOperation()}) {
@@ -310,33 +342,37 @@ struct SinkhornNormFusion : public mlir::OpRewritePattern<mlir::hip::DivOp> {
             deadInits.insert(empty);
       }
     }
+    if (mlir::Operation *empty =
+            initialAdd.getOutput().getDefiningOp<mlir::tensor::EmptyOp>())
+      deadInits.insert(empty);
 
     mlir::Location loc = root.getLoc();
     auto fused = mlir::hip::SinkhornNormOp::create(
         rewriter, loc, mlir::TypeRange{matrixType}, root.getCtx(), input,
-        root.getOutput(),
-        rewriter.getF32FloatAttr(static_cast<float>(epsilon.convertToDouble())),
+        root.getOutput(), rewriter.getI64IntegerAttr(epsilonBits),
         rewriter.getI64IntegerAttr(kSinkhornIterations),
         rewriter.getDenseI64ArrayAttr({2, 3}));
 
-    for (const SinkhornStep &step : steps) {
+    for (SinkhornStep &step : steps) {
       retargetMatrixDimUsers(rewriter, step.div.getResult(0), input);
       retargetReducedDimUsers(rewriter, step.reduce.getResult(0), input,
                               step.axis);
       retargetReducedDimUsers(rewriter, step.add.getResult(0), input,
                               step.axis);
     }
+    retargetMatrixDimUsers(rewriter, initialAdd.getResult(0), input);
 
     mlir::Operation *rootOperation = root.getOperation();
     rewriter.replaceOp(root, fused->getResults());
 
     for (size_t index = steps.size(); index-- > 0;) {
-      const SinkhornStep &step = steps[index];
+      SinkhornStep &step = steps[index];
       if (step.div.getOperation() != rootOperation)
         rewriter.eraseOp(step.div);
       rewriter.eraseOp(step.add);
       rewriter.eraseOp(step.reduce);
     }
+    rewriter.eraseOp(initialAdd);
     for (mlir::Operation *empty : deadInits)
       if (empty->use_empty())
         rewriter.eraseOp(empty);

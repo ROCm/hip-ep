@@ -8602,10 +8602,13 @@ def Hip_ReduceProductOp : Hip_DpsOp_AutoReifyInfer<"reduce_product"> {
 def Hip_SinkhornNormOp : Hip_DpsOp_AutoReifyInfer<"sinkhorn_norm"> {
   let summary = "Alternating normalization of a 4x4 matrix";
   let description = [{
-    Repeatedly normalizes a rank-4 FP16 tensor over two alternating axes:
+    Adds `epsilon` to the input, then repeatedly normalizes a rank-4 FP16
+    tensor over two alternating axes:
 
+      x = input + epsilon
       x_next = x / (ReduceSum(x, axis) + epsilon)
 
+    `epsilon_bits` stores the exact IEEE-754 binary16 bit pattern.
     The leading dimensions are dynamic batch and sequence dimensions. The
     trailing dimensions are 4x4. `axes` contains the two normalized axes in
     iteration order, and `iterations` is a compile-time trip count.
@@ -8615,7 +8618,7 @@ def Hip_SinkhornNormOp : Hip_DpsOp_AutoReifyInfer<"sinkhorn_norm"> {
     Hip_ContextType:$ctx,
     Hip_TensorOrMemRef:$input,
     Hip_TensorOrMemRef:$output,
-    F32Attr:$epsilon,
+    I64Attr:$epsilon_bits,
     I64Attr:$iterations,
     DenseI64ArrayAttr:$axes
   );

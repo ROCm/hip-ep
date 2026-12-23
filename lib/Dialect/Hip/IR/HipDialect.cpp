@@ -27,6 +27,7 @@
 #include "hip/Dialect/Hip/IR/HipShapeUtils.h"
 
 #include <cmath>
+#include <cstdint>
 #include <limits>
 
 using namespace mlir;
@@ -1103,9 +1104,13 @@ LogicalResult SinkhornNormOp::verify() {
   ArrayRef<int64_t> axisValues = axes.asArrayRef();
   if (axisValues.size() != 2 || axisValues[0] != 2 || axisValues[1] != 3)
     return emitOpError("axes must be the alternating pair [2, 3]");
-  const float epsilon = getEpsilon().convertToFloat();
-  if (!std::isfinite(epsilon) || epsilon <= 0.0f)
-    return emitOpError("epsilon must be finite and positive");
+  const int64_t epsilonBits = getEpsilonBits();
+  if (epsilonBits < 0 || epsilonBits > 0xffff)
+    return emitOpError("epsilon_bits must fit in a binary16 value");
+  const uint16_t epsilon = static_cast<uint16_t>(epsilonBits);
+  if ((epsilon & 0x8000u) != 0 || (epsilon & 0x7fffu) == 0 ||
+      (epsilon & 0x7c00u) == 0x7c00u)
+    return emitOpError("epsilon_bits must encode a finite positive value");
   return success();
 }
 
