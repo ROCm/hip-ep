@@ -30,6 +30,8 @@
 // 11. chained        - the result of one split conv is a piece of the next
 //                     one's concat: both are split, and the second reads the
 //                     sum that replaced the first
+// 12. empty_piece   - a piece with zero channels: no split
+// 13. no_output_channels - a conv with zero output channels: no split
 // ============================================================================
 
 // RUN: hip-mlir-opt %s --split-input-file --hip-split-conv-over-concat | FileCheck %s --check-prefixes=CHECK,PLAIN
@@ -313,4 +315,40 @@ func.func @chained(%ctx: !hip.context, %a: tensor<1x16x24x32xf16>,
       {kernel_shape = [1, 1], strides = [1, 1], pads = [0, 0, 0, 0],
        dilations = [1, 1], group = 1 : i64} : tensor<1x16x24x32xf16>
   return %y2 : tensor<1x16x24x32xf16>
+}
+
+// -----
+
+// A piece without channels: the conv is left alone, not split into itself and
+// a conv that reads nothing.
+// CHECK-LABEL: func.func @empty_piece
+// CHECK: hip.concat
+// CHECK: hip.conv
+// CHECK-NOT: hip.conv
+// CHECK-NOT: hip.add
+// CHECK: return
+func.func @empty_piece(%ctx: !hip.context, %a: tensor<1x16x16x16xf16>, %b: tensor<1x0x16x16xf16>) -> tensor<1x16x16x16xf16> {
+  %w = hip.constant {value = dense<0.5> : tensor<16x16x1x1xf16>} : tensor<16x16x1x1xf16>
+  %e_k = tensor.empty() : tensor<1x16x16x16xf16>
+  %k = hip.concat(%ctx) ins(%a, %b : tensor<1x16x16x16xf16>, tensor<1x0x16x16xf16>) outs(%e_k : tensor<1x16x16x16xf16>) {axis = 1 : i64} : tensor<1x16x16x16xf16>
+  %e_c = tensor.empty() : tensor<1x16x16x16xf16>
+  %c = hip.conv(%ctx) ins(%k, %w : tensor<1x16x16x16xf16>, tensor<16x16x1x1xf16>) outs(%e_c : tensor<1x16x16x16xf16>) {kernel_shape = [1, 1], strides = [1, 1], pads = [0, 0, 0, 0], dilations = [1, 1], group = 1 : i64} : tensor<1x16x16x16xf16>
+  return %c : tensor<1x16x16x16xf16>
+}
+
+// -----
+
+// A conv without output channels over a concat is left alone too.
+// CHECK-LABEL: func.func @no_output_channels
+// CHECK: hip.concat
+// CHECK: hip.conv
+// CHECK-NOT: hip.conv
+// CHECK: return
+func.func @no_output_channels(%ctx: !hip.context, %a: tensor<1x16x16x16xf16>, %b: tensor<1x16x16x16xf16>) -> tensor<1x0x16x16xf16> {
+  %w = hip.constant {value = dense<> : tensor<0x32x1x1xf16>} : tensor<0x32x1x1xf16>
+  %e_k = tensor.empty() : tensor<1x32x16x16xf16>
+  %k = hip.concat(%ctx) ins(%a, %b : tensor<1x16x16x16xf16>, tensor<1x16x16x16xf16>) outs(%e_k : tensor<1x32x16x16xf16>) {axis = 1 : i64} : tensor<1x32x16x16xf16>
+  %e_c = tensor.empty() : tensor<1x0x16x16xf16>
+  %c = hip.conv(%ctx) ins(%k, %w : tensor<1x32x16x16xf16>, tensor<0x32x1x1xf16>) outs(%e_c : tensor<1x0x16x16xf16>) {kernel_shape = [1, 1], strides = [1, 1], pads = [0, 0, 0, 0], dilations = [1, 1], group = 1 : i64} : tensor<1x0x16x16xf16>
+  return %c : tensor<1x0x16x16xf16>
 }

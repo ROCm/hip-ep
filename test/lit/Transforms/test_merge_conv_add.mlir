@@ -24,6 +24,7 @@
 // 10. offset_range   - a concat of 2^32 bytes: kept
 // 11. odd_channels   - an input of 9 channels does not fill whole vector
 //                      loads: kept (merged with vector-bytes=0)
+// 12. no_output_channels - convs with zero output channels: kept
 // ============================================================================
 
 // RUN: hip-mlir-opt %s --split-input-file --hip-merge-conv-add | FileCheck %s
@@ -387,4 +388,27 @@ func.func @bias_overflow(%ctx: !hip.context, %a: tensor<1x16x16x16xf16>, %b: ten
   %e_s1 = tensor.empty() : tensor<1x16x16x16xf16>
   %s1 = hip.add(%ctx) ins(%c1, %c2 : tensor<1x16x16x16xf16>, tensor<1x16x16x16xf16>) outs(%e_s1 : tensor<1x16x16x16xf16>) -> tensor<1x16x16x16xf16>
   return %s1 : tensor<1x16x16x16xf16>
+}
+
+// -----
+
+// Two convs without output channels: nothing to merge, and the filters have
+// no rows to put side by side. The site is left alone.
+// CHECK-LABEL: func.func @no_output_channels
+// CHECK-COUNT-2: hip.conv
+// CHECK: hip.add
+// CHECK-NOT: hip.fusion_derived
+func.func @no_output_channels(%ctx: !hip.context, %a: tensor<1x16x16x16xf16>, %b: tensor<1x16x16x16xf16>) -> tensor<1x0x16x16xf16> {
+  %w = hip.constant {value = dense<> : tensor<0x16x1x1xf16>} : tensor<0x16x1x1xf16>
+  %e_x = tensor.empty() : tensor<1x16x16x16xf16>
+  %x = hip.leaky_relu(%ctx) ins(%a : tensor<1x16x16x16xf16>) outs(%e_x : tensor<1x16x16x16xf16>) {alpha = 0.1 : f64} : tensor<1x16x16x16xf16>
+  %e_y = tensor.empty() : tensor<1x16x16x16xf16>
+  %y = hip.leaky_relu(%ctx) ins(%b : tensor<1x16x16x16xf16>) outs(%e_y : tensor<1x16x16x16xf16>) {alpha = 0.1 : f64} : tensor<1x16x16x16xf16>
+  %e_c1 = tensor.empty() : tensor<1x0x16x16xf16>
+  %c1 = hip.conv(%ctx) ins(%x, %w : tensor<1x16x16x16xf16>, tensor<0x16x1x1xf16>) outs(%e_c1 : tensor<1x0x16x16xf16>) {kernel_shape = [1, 1], strides = [1, 1], pads = [0, 0, 0, 0], dilations = [1, 1], group = 1 : i64} : tensor<1x0x16x16xf16>
+  %e_c2 = tensor.empty() : tensor<1x0x16x16xf16>
+  %c2 = hip.conv(%ctx) ins(%y, %w : tensor<1x16x16x16xf16>, tensor<0x16x1x1xf16>) outs(%e_c2 : tensor<1x0x16x16xf16>) {kernel_shape = [1, 1], strides = [1, 1], pads = [0, 0, 0, 0], dilations = [1, 1], group = 1 : i64} : tensor<1x0x16x16xf16>
+  %e_s1 = tensor.empty() : tensor<1x0x16x16xf16>
+  %s1 = hip.add(%ctx) ins(%c1, %c2 : tensor<1x0x16x16xf16>, tensor<1x0x16x16xf16>) outs(%e_s1 : tensor<1x0x16x16xf16>) -> tensor<1x0x16x16xf16>
+  return %s1 : tensor<1x0x16x16xf16>
 }

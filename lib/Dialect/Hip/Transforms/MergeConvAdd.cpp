@@ -124,6 +124,10 @@ std::optional<Term> asTerm(Value value, RankedTensorType resultType) {
   if (!input || !weights || !isStaticRank4(input) || !isStaticRank4(weights) ||
       input.getDimSize(0) != 1 || weights.getDimSize(1) != input.getDimSize(1))
     return std::nullopt;
+  // An empty conv (no output or no input channels, no pixels) has nothing to
+  // merge, and its filter has no rows to put side by side.
+  if (input.getNumElements() == 0 || weights.getNumElements() == 0)
+    return std::nullopt;
   Type element = resultType.getElementType();
   if (input.getElementType() != element || weights.getElementType() != element)
     return std::nullopt;

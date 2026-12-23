@@ -177,6 +177,10 @@ struct SplitConvOverConcatPass
     std::optional<ChannelConcat> concat = matchChannelConcat(conv.getInput());
     if (!concat)
       return std::nullopt;
+    // Nothing to split: an empty conv, or a piece without channels.
+    if (input.getNumElements() == 0 || weights.getNumElements() == 0 ||
+        cast<RankedTensorType>(concat->second.getType()).getDimSize(1) == 0)
+      return std::nullopt;
     const int64_t c0 =
         cast<RankedTensorType>(concat->first.getType()).getDimSize(1);
     const int64_t c1 =
