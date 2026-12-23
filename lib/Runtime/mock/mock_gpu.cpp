@@ -2504,6 +2504,29 @@ extern "C" int hip_scaled_masked_softmax(
   return 0;
 }
 
+extern "C" int hip_scaled_masked_attention(
+    RuntimeState *state, const void *q, const void *kt, const void *v,
+    const void *row_ids, const void *col_ids, void *output, int64_t heads,
+    int64_t rows, int64_t cols, int64_t head_dim, int64_t row_ids_len,
+    int64_t col_ids_len, float scale) {
+  if (!state) {
+    fprintf(stderr, "Invalid state in hip_scaled_masked_attention\n");
+    return -1;
+  }
+  (void)q;
+  (void)kt;
+  (void)v;
+  (void)row_ids;
+  (void)col_ids;
+  (void)output;
+  MOCK_PRINT("[MOCK] hip_scaled_masked_attention(H=%lld, R=%lld, C=%lld, "
+             "D=%lld, row_ids=%lld, col_ids=%lld, scale=%g)\n",
+             (long long)heads, (long long)rows, (long long)cols,
+             (long long)head_dim, (long long)row_ids_len,
+             (long long)col_ids_len, (double)scale);
+  return 0;
+}
+
 int wrap_rotary_embedding(RuntimeState *state, void *input, void *position_ids,
                           void *cos_cache, void *sin_cache, void *output,
                           int64_t interleaved, int64_t batch_size,

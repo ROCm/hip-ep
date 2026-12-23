@@ -4025,6 +4025,39 @@ def Hip_ScaledMaskedSoftmaxOp : Hip_DpsOp_AutoReify<"scaled_masked_softmax"> {
   let hasVerifier = 1;
 }
 
+def Hip_ScaledMaskedAttentionOp : Hip_DpsOp_AutoReify<"scaled_masked_attention"> {
+  let summary = "Fused FlashAttention-2 for Q @ K_t -> scaled_masked_softmax -> @ V";
+  let description = [{
+    Fuses:
+      scores = Q @ K^T                             ([H, R, D] @ [H, D, C])
+      p      = scaled_masked_softmax(scores, row_ids, col_ids, scale, -inf)
+      output = p @ V                               ([H, R, C] @ [H, C, D])
+    into one FlashAttention-2 WMMA kernel without materializing [H, R, C].
+    The operands arrive in the layout the kernel reads directly: `kt` is K
+    as [H, C, D] and `v` is V as [H, D, C].
+  }];
+
+  let arguments = (ins
+    Hip_ContextType:$ctx,
+    Hip_TensorOrMemRef:$q,
+    Hip_TensorOrMemRef:$kt,
+    Hip_TensorOrMemRef:$v,
+    Hip_TensorOrMemRef:$row_ids,
+    Hip_TensorOrMemRef:$col_ids,
+    Hip_TensorOrMemRef:$output,
+    F32Attr:$scale
+  );
+
+  let assemblyFormat = [{
+    `(` $ctx `)` `ins` `(` $q `,` $kt `,` $v `,` $row_ids `,` $col_ids `:`
+    type($q) `,` type($kt) `,` type($v) `,` type($row_ids) `,` type($col_ids) `)`
+    `outs` `(` $output `:` type($output) `)`
+    attr-dict (`:` type($result_tensors)^)?
+  }];
+
+  let hasVerifier = 1;
+}
+
 def Hip_GegluOp : Hip_DpsOp_AutoReifyInfer<"geglu"> {
   let summary = "GELU-gated linear unit over the two halves of the last axis";
   let description = [{

@@ -860,6 +860,68 @@ struct ScaledMaskedSoftmaxOpLowering
   }
 };
 
+// hip.scaled_masked_attention(ctx, q, kt, v, row_ids, col_ids, output)
+//   -> hip_scaled_masked_attention(state, q, kt, v, row_ids, col_ids, output,
+//                                  H, R, C, D, row_ids_len, col_ids_len, scale)
+struct ScaledMaskedAttentionOpLowering
+    : public ConvertOpToLLVMPattern<ScaledMaskedAttentionOp> {
+  using ConvertOpToLLVMPattern::ConvertOpToLLVMPattern;
+
+  LogicalResult
+  matchAndRewrite(ScaledMaskedAttentionOp op, OpAdaptor adaptor,
+                  ConversionPatternRewriter &rewriter) const override {
+    Location loc = op.getLoc();
+    ModuleOp module = op->getParentOfType<ModuleOp>();
+    Type ptrType = getPtrType();
+    Type indexType = getIndexType();
+    Type f32Type = rewriter.getF32Type();
+
+    SmallVector<Type> paramTypes = {ptrType,   ptrType,   ptrType,   ptrType,
+                                    ptrType,   ptrType,   ptrType,   indexType,
+                                    indexType, indexType, indexType, indexType,
+                                    indexType, f32Type};
+    FailureOr<LLVM::LLVMFuncOp> funcOp = LLVM::lookupOrCreateFn(
+        rewriter, module, kScaledMaskedAttention, paramTypes, getVoidType());
+    if (failed(funcOp))
+      return failure();
+
+    MemRefDescriptor qDesc(adaptor.getQ());
+    MemRefDescriptor vDesc(adaptor.getV());
+    Value heads = qDesc.size(rewriter, loc, 0);
+    Value rows = qDesc.size(rewriter, loc, 1);
+    Value headDim = qDesc.size(rewriter, loc, 2);
+    // V is [H, D, C] now, so the column count is its last dimension.
+    Value cols = vDesc.size(rewriter, loc, 2);
+    Value rowIdsLen =
+        MemRefDescriptor(adaptor.getRowIds()).size(rewriter, loc, 0);
+    Value colIdsLen =
+        MemRefDescriptor(adaptor.getColIds()).size(rewriter, loc, 0);
+    Value scaleConst = LLVM::ConstantOp::create(
+        rewriter, loc, f32Type,
+        rewriter.getF32FloatAttr(op.getScale().convertToFloat()));
+
+    SmallVector<Value> args = {
+        adaptor.getCtx(),
+        extractContiguousMemRefPtr(adaptor.getQ(), rewriter, loc),
+        extractContiguousMemRefPtr(adaptor.getKt(), rewriter, loc),
+        extractContiguousMemRefPtr(adaptor.getV(), rewriter, loc),
+        extractContiguousMemRefPtr(adaptor.getRowIds(), rewriter, loc),
+        extractContiguousMemRefPtr(adaptor.getColIds(), rewriter, loc),
+        extractContiguousMemRefPtr(adaptor.getOutput(), rewriter, loc),
+        heads,
+        rows,
+        cols,
+        headDim,
+        rowIdsLen,
+        colIdsLen,
+        scaleConst};
+
+    LLVM::CallOp::create(rewriter, loc, *funcOp, args);
+    rewriter.eraseOp(op);
+    return success();
+  }
+};
+
 // hip.prelu(ctx, x, slope, output)
 //   -> wrap_prelu(state, x, slope, output, x_shape, x_rank, slope_shape,
 //                 slope_rank, out_shape, out_rank, data_type)
@@ -957,8 +1019,8 @@ void populateActivationLoweringPatterns(const LLVMTypeConverter &converter,
   patterns.add<SoftplusOpLowering, GeluOpLowering, LeakyReluOpLowering,
                PReluOpLowering, LRNOpLowering, SwishOpLowering, PowOpLowering,
                SwigluOpLowering, GegluOpLowering, SiluOpLowering,
-               MiopenSoftmaxOpLowering, ScaledMaskedSoftmaxOpLowering>(
-      converter);
+               MiopenSoftmaxOpLowering, ScaledMaskedSoftmaxOpLowering,
+               ScaledMaskedAttentionOpLowering>(converter);
 }
 
 } // namespace hip

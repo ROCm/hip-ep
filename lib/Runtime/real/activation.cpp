@@ -281,6 +281,33 @@ hip_scaled_masked_softmax(void *state, const void *input, const void *row_ids,
   return rc;
 }
 
+extern "C" int hip_scaled_masked_attention(
+    void *state, const void *q, const void *kt, const void *v,
+    const void *row_ids, const void *col_ids, void *output, int64_t heads,
+    int64_t rows, int64_t cols, int64_t head_dim, int64_t row_ids_len,
+    int64_t col_ids_len, float scale) {
+  RuntimeState *st = static_cast<RuntimeState *>(state);
+  OP_PROFILE(
+      "scaled_masked_attention",
+      [&] {
+        char b[64];
+        snprintf(b, sizeof(b), "%lldx%lldx%lldx%lld", (long long)heads,
+                 (long long)rows, (long long)cols, (long long)head_dim);
+        return std::string(b);
+      },
+      st);
+  if (!state || !q || !kt || !v || !row_ids || !col_ids || !output) {
+    fprintf(stderr, "[REAL] hip_scaled_masked_attention: null argument\n");
+    return -1;
+  }
+  int rc = hip_scaled_masked_flash_attention(
+      hipdnn_ep_state_get_stream(st), q, kt, v,
+      static_cast<const int64_t *>(row_ids), row_ids_len,
+      static_cast<const int64_t *>(col_ids), col_ids_len, output, heads, rows,
+      cols, head_dim, scale);
+  return rc;
+}
+
 //===----------------------------------------------------------------------===//
 // GELU Activation (Custom HIP Kernel)
 //===----------------------------------------------------------------------===//
