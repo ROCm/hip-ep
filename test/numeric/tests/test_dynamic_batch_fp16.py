@@ -66,7 +66,9 @@ _COMPILED = re.compile(r"\[dynamic-batch\] compiled batch (\d+):")
 def _pure_float_conv():
     """Plain f32 Conv without Q/DQ, as the fp16 pass converts it."""
     rng = np.random.default_rng(3)
-    w = numpy_helper.from_array(rng.integers(-8, 8, [8, 8, 3, 3]).astype(np.float32), "w")
+    w = numpy_helper.from_array(
+        rng.integers(-8, 8, [8, 8, 3, 3]).astype(np.float32), "w"
+    )
     nodes = [
         helper.make_node("Conv", ["x", "w"], ["c"], pads=[1, 1, 1, 1]),
         helper.make_node("Relu", ["c"], ["y"]),
@@ -118,7 +120,10 @@ def test_fp16_run_time_compile_of_unseen_batch(request, model_runner):
     shapes = [[b, 8, 16, 16] for b in (1, 4, 3, 6, 6)]
     # With the env set at session creation AND compile time.
     diffs, compiled = _run(
-        request, model_runner, _pure_float_conv(), shapes,
+        request,
+        model_runner,
+        _pure_float_conv(),
+        shapes,
         {"HIPDNN_EP_COMPILE_BATCHES": "1,4", "HIPDNN_EP_ROCMLIR_PRECISION": "fp16"},
     )
     assert compiled == [1, 4, 6]
