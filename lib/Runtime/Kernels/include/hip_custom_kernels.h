@@ -3079,6 +3079,26 @@ HIP_KERNEL_API int hip_rms_norm(
     int scale_dtype,
     int output_dtype);
 
+/* hip_rms_norm with the bits of the fp32 op chain it replaces (x * x,
+ * hip.reduce_mean, + epsilon, sqrt, reciprocal, x * inv): each step rounds to
+ * FP32 and the squares add in hip_reduce_mean's order. norm_size must lie
+ * strictly between the two bounds, where that order does not depend on
+ * `outer`; anything else returns -1. */
+#define HIP_RMS_NORM_STEPS_MIN_EXCLUSIVE 32
+#define HIP_RMS_NORM_STEPS_MAX_EXCLUSIVE 8192
+HIP_KERNEL_API int hip_rms_norm_steps(
+    void* stream,
+    const void* input,
+    const void* scale,
+    void* output,
+    int64_t outer,
+    int64_t norm_size,
+    int64_t scale_rows,
+    float epsilon,
+    int input_dtype,
+    int scale_dtype,
+    int output_dtype);
+
 /* =========================================================================
  * Gated RMS Normalization (com.microsoft GatedRMSNorm)
  * =========================================================================

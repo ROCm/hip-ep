@@ -267,3 +267,29 @@ func.func @residual_zero_extent_kept(%ctx: !hip.context,
        : tensor<?x1024xf16>
   return %n : tensor<?x1024xf16>
 }
+
+// -----
+
+// Neither fused kernel has a round_steps form, so both neighbours stay.
+// CHECK-LABEL: func.func @round_steps_kept
+// CHECK: hip.add
+// CHECK: hip.rms_norm
+// CHECK-SAME: round_steps
+// CHECK: hip.swish
+// CHECK: hip.mul
+func.func @round_steps_kept(%ctx: !hip.context, %a: tensor<16x128xf32>,
+                            %b: tensor<16x128xf32>, %z: tensor<16x128xf32>,
+                            %s: tensor<128xf32>) -> tensor<16x128xf32> {
+  %e = tensor.empty() : tensor<16x128xf32>
+  %sum = hip.add(%ctx) ins(%a, %b : tensor<16x128xf32>, tensor<16x128xf32>)
+         outs(%e : tensor<16x128xf32>) -> tensor<16x128xf32>
+  %n = hip.rms_norm(%ctx) ins(%sum, %s : tensor<16x128xf32>, tensor<128xf32>)
+       outs(%e : tensor<16x128xf32>)
+       {axis = -1 : i64, epsilon = 1.0e-6 : f32, round_steps, stash_type = 1 : i64}
+       : tensor<16x128xf32>
+  %g = hip.swish(%ctx) ins(%z : tensor<16x128xf32>)
+       outs(%e : tensor<16x128xf32>) : tensor<16x128xf32>
+  %y = hip.mul(%ctx) ins(%n, %g : tensor<16x128xf32>, tensor<16x128xf32>)
+       outs(%e : tensor<16x128xf32>) -> tensor<16x128xf32>
+  return %y : tensor<16x128xf32>
+}

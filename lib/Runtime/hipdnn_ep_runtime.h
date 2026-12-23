@@ -1887,6 +1887,14 @@ int wrap_rms_norm(RuntimeState *state, void *input, void *scale, void *output,
                   int64_t norm_num_elements, int64_t input_dtype,
                   int64_t scale_dtype, int64_t output_dtype, int64_t axis,
                   float epsilon, int64_t stash_type);
+// hip.rms_norm {round_steps}: wrap_rms_norm with the bits of the separate fp32
+// ops (hip_custom_kernels.h, hip_rms_norm_steps).
+int wrap_rms_norm_steps(RuntimeState *state, void *input, void *scale,
+                        void *output, int64_t input_num_elements,
+                        int64_t scale_num_elements, int64_t norm_num_elements,
+                        int64_t input_dtype, int64_t scale_dtype,
+                        int64_t output_dtype, int64_t axis, float epsilon,
+                        int64_t stash_type);
 
 // LayerNormalization operation wrapper (standard ONNX opset 17+)
 // bias, mean, inv_std may be nullptr when optional inputs/outputs are absent

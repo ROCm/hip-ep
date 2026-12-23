@@ -39,7 +39,28 @@ module {
   // CHECK-NOT: hip.reciprocal
   // CHECK: return %[[Y]]
 
-  func.func @rms_mean_div_one(%x: tensor<2x8xf32>) -> tensor<2x8xf32> {
+  func.func @rms_mean_div_one(%x: tensor<2x64xf32>) -> tensor<2x64xf32> {
+    %eps = "onnx.Constant"() {value = dense<1.0E-5> : tensor<f32>} : () -> tensor<f32>
+    %one = "onnx.Constant"() {value = dense<1.0> : tensor<f32>} : () -> tensor<f32>
+    %sq = "onnx.Mul"(%x, %x) : (tensor<2x64xf32>, tensor<2x64xf32>) -> tensor<2x64xf32>
+    %mean = "onnx.ReduceMean"(%sq) {axes = [1], keepdims = 1 : si64} : (tensor<2x64xf32>) -> tensor<2x1xf32>
+    %a = "onnx.Add"(%eps, %mean) : (tensor<f32>, tensor<2x1xf32>) -> tensor<2x1xf32>
+    %s = "onnx.Sqrt"(%a) : (tensor<2x1xf32>) -> tensor<2x1xf32>
+    %r = "onnx.Div"(%one, %s) : (tensor<f32>, tensor<2x1xf32>) -> tensor<2x1xf32>
+    %y = "onnx.Mul"(%r, %x) : (tensor<2x1xf32>, tensor<2x64xf32>) -> tensor<2x64xf32>
+    return %y : tensor<2x64xf32>
+  }
+
+  // CHECK-LABEL: func.func @rms_mean_div_one
+  // CHECK-SAME: (%[[CTX:.*]]: !hip.context, %[[X:.*]]: tensor<2x64xf32>)
+  // CHECK: %[[S:.*]] = hip.constant {{.*}}dense<1.000000e+00> : tensor<64xf32>
+  // CHECK-NOT: hip.reduce_mean
+  // CHECK: %[[Y:.*]] = hip.rms_norm(%[[CTX]]) ins(%[[X]], %[[S]] :
+  // An f32 chain keeps the bits of its separate ops.
+  // CHECK-SAME: epsilon = 9.99999974E-6 : f32, round_steps
+  // CHECK: return %[[Y]]
+
+  func.func @rms_mean_f32_narrow_kept(%x: tensor<2x8xf32>) -> tensor<2x8xf32> {
     %eps = "onnx.Constant"() {value = dense<1.0E-5> : tensor<f32>} : () -> tensor<f32>
     %one = "onnx.Constant"() {value = dense<1.0> : tensor<f32>} : () -> tensor<f32>
     %sq = "onnx.Mul"(%x, %x) : (tensor<2x8xf32>, tensor<2x8xf32>) -> tensor<2x8xf32>
@@ -51,13 +72,11 @@ module {
     return %y : tensor<2x8xf32>
   }
 
-  // CHECK-LABEL: func.func @rms_mean_div_one
-  // CHECK-SAME: (%[[CTX:.*]]: !hip.context, %[[X:.*]]: tensor<2x8xf32>)
-  // CHECK: %[[S:.*]] = hip.constant {{.*}}dense<1.000000e+00> : tensor<8xf32>
-  // CHECK-NOT: hip.reduce_mean
-  // CHECK: %[[Y:.*]] = hip.rms_norm(%[[CTX]]) ins(%[[X]], %[[S]] :
-  // CHECK-SAME: epsilon = 9.99999974E-6 : f32
-  // CHECK: return %[[Y]]
+  // round_steps does not cover a width of 32 or less, so the ops stay.
+  // CHECK-LABEL: func.func @rms_mean_f32_narrow_kept
+  // CHECK-NOT: hip.rms_norm
+  // CHECK: hip.reduce_mean
+  // CHECK: return
 
   func.func @not_last_axis(%x: tensor<8x2xf32>) -> tensor<8x2xf32> {
     %axes = "onnx.Constant"() {value = dense<0> : tensor<1xi64>} : () -> tensor<1xi64>

@@ -105,3 +105,27 @@ func.func @gated_casts(%ctx: !hip.context, %x: tensor<16x128xf16>,
        outs(%e16 : tensor<16x128xf16>) {to = 10 : i64} : tensor<16x128xf16>
   return %y : tensor<16x128xf16>
 }
+
+// -----
+
+// Folding the casts keeps round_steps.
+// CHECK-LABEL: func.func @rms_round_steps_casts
+// CHECK-NOT: hip.cast
+// CHECK: hip.rms_norm
+// CHECK-SAME: outs(%{{.*}} : tensor<8x256xf16>)
+// CHECK-SAME: round_steps
+// CHECK-NOT: hip.cast
+func.func @rms_round_steps_casts(%ctx: !hip.context, %x: tensor<8x256xf16>,
+                                 %s: tensor<256xf32>) -> tensor<8x256xf16> {
+  %e32 = tensor.empty() : tensor<8x256xf32>
+  %x32 = hip.cast(%ctx) ins(%x : tensor<8x256xf16>)
+         outs(%e32 : tensor<8x256xf32>) {to = 1 : i64} : tensor<8x256xf32>
+  %n = hip.rms_norm(%ctx) ins(%x32, %s : tensor<8x256xf32>, tensor<256xf32>)
+       outs(%e32 : tensor<8x256xf32>)
+       {axis = -1 : i64, epsilon = 1.0e-6 : f32, round_steps, stash_type = 1 : i64}
+       : tensor<8x256xf32>
+  %e16 = tensor.empty() : tensor<8x256xf16>
+  %y = hip.cast(%ctx) ins(%n : tensor<8x256xf32>)
+       outs(%e16 : tensor<8x256xf16>) {to = 10 : i64} : tensor<8x256xf16>
+  return %y : tensor<8x256xf16>
+}
