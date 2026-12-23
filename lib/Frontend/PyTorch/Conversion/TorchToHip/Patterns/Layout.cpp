@@ -20,6 +20,7 @@
 #include "llvm/Support/CheckedArithmetic.h"
 
 #include <algorithm>
+#include <cmath>
 #include <type_traits>
 
 using namespace mlir;
@@ -549,14 +550,30 @@ class ConstantPadLowering
     Attribute fill;
     if (auto floating = dyn_cast<FloatType>(element);
         floating && (floating.isF16() || floating.isF32())) {
-      double value;
+      const llvm::fltSemantics &semantics = floating.getFloatSemantics();
+      APFloat value(semantics);
+      double real;
       int64_t integer;
-      if (!matchPattern(op.getValue(), Torch::m_TorchConstantFloat(&value))) {
-        if (!matchPattern(op.getValue(), Torch::m_TorchConstantInt(&integer)))
-          return rewriter.notifyMatchFailure(op,
-                                             "requires a constant fill value");
-        value = static_cast<double>(integer);
+      if (matchPattern(op.getValue(), Torch::m_TorchConstantFloat(&real))) {
+        value = APFloat(real);
+        bool lossy;
+        value.convert(semantics, APFloat::rmNearestTiesToEven, &lossy);
+      } else if (matchPattern(op.getValue(),
+                              Torch::m_TorchConstantInt(&integer))) {
+        // Rounds once, as PyTorch converts an integer scalar.
+        real = static_cast<double>(integer);
+        value.convertFromAPInt(APInt(64, integer, /*isSigned=*/true),
+                               /*IsSigned=*/true, APFloat::rmNearestTiesToEven);
+      } else {
+        return rewriter.notifyMatchFailure(op,
+                                           "requires a constant fill value");
       }
+      // PyTorch rejects a finite fill beyond the element type's range instead
+      // of padding with infinity.
+      if (std::isfinite(real) &&
+          std::abs(real) > APFloat::getLargest(semantics).convertToDouble())
+        return rewriter.notifyMatchFailure(
+            op, "fill value overflows the element type");
       fill = rewriter.getFloatAttr(floating, value);
     } else if (element.isSignlessInteger(64) || element.isSignlessInteger(32)) {
       int64_t value;
@@ -970,8 +987,11 @@ class UnfoldLowering : public OpConversionPattern<Torch::AtenUnfoldOp> {
       return rewriter.notifyMatchFailure(
           op, "requires constant in-bounds window geometry");
     int64_t windows = (type.getDimSize(*axis) - size) / step + 1;
+    // Abutting windows that tile the axis are a reshape of it; otherwise the
+    // window elements are gathered through a literal index table.
+    const bool tiled = step == size && type.getDimSize(*axis) % size == 0;
     auto count = llvm::checkedMul(windows, size);
-    if (!count || *count > (1 << 20))
+    if (!tiled && (!count || *count > (1 << 20)))
       return rewriter.notifyMatchFailure(
           op, "unfold index tensor exceeds the materialization limit");
     SmallVector<int64_t> shape(type.getShape());
@@ -986,25 +1006,38 @@ class UnfoldLowering : public OpConversionPattern<Torch::AtenUnfoldOp> {
       return failure();
     Value context = *ctxOrFailure;
     Location loc = op.getLoc();
-    SmallVector<int64_t> indices;
-    indices.reserve(*count);
-    for (int64_t window = 0; window < windows; ++window)
-      for (int64_t offset = 0; offset < size; ++offset)
-        indices.push_back(window * step + offset);
-    auto idxType =
-        RankedTensorType::get({windows, size}, rewriter.getI64Type());
-    Value index =
-        hip::ConstantOp::create(rewriter, loc, idxType,
-                                DenseIntElementsAttr::get(idxType, indices))
-            ->getResult(0);
     shape.pop_back();
     shape.insert(shape.begin() + *axis + 1, size);
     auto gatheredType = RankedTensorType::get(shape, type.getElementType());
-    Value gathered =
-        hip::GatherOp::create(rewriter, loc, context, input, index,
-                              makeEmpty(rewriter, loc, gatheredType),
-                              rewriter.getI64IntegerAttr(*axis))
-            ->getResult(0);
+    Value gathered;
+    if (tiled) {
+      SmallVector<ReassociationIndices> groups;
+      for (int64_t i = 0; i < type.getRank(); ++i) {
+        int64_t first = i > *axis ? i + 1 : i;
+        if (i == *axis)
+          groups.push_back({first, first + 1});
+        else
+          groups.push_back({first});
+      }
+      gathered = tensor::ExpandShapeOp::create(rewriter, loc, gatheredType,
+                                               input, groups);
+    } else {
+      SmallVector<int64_t> indices;
+      indices.reserve(*count);
+      for (int64_t window = 0; window < windows; ++window)
+        for (int64_t offset = 0; offset < size; ++offset)
+          indices.push_back(window * step + offset);
+      auto idxType =
+          RankedTensorType::get({windows, size}, rewriter.getI64Type());
+      Value index =
+          hip::ConstantOp::create(rewriter, loc, idxType,
+                                  DenseIntElementsAttr::get(idxType, indices))
+              ->getResult(0);
+      gathered = hip::GatherOp::create(rewriter, loc, context, input, index,
+                                       makeEmpty(rewriter, loc, gatheredType),
+                                       rewriter.getI64IntegerAttr(*axis))
+                     ->getResult(0);
+    }
     if (*axis == type.getRank() - 1) {
       rewriter.replaceOp(op, gathered);
       return success();
