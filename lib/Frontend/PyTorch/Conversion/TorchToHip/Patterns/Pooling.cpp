@@ -264,8 +264,8 @@ class PoolLowering : public OpConversionPattern<TorchOp> {
       return RankedTensorType::get(type.getShape(), rewriter.getI1Type());
     };
 
-    // The shared pool skips NaNs. Pool a 0/1 validity marker through the
-    // same windows so aten.max_pool2d propagates NaN without a runtime change.
+    // The shared pool skips NaNs. Pool a validity marker through the same
+    // windows so aten.max_pool2d propagates NaN without a runtime change.
     // The marker is FP16 whatever the input type, as the comparison below has
     // a kernel for FP16 only.
     auto markerType =
@@ -278,15 +278,45 @@ class PoolLowering : public OpConversionPattern<TorchOp> {
             .getResult(0);
     Value zero = halfScalar(rewriter, loc, 0);
     Value one = halfScalar(rewriter, loc, 1);
+    // The pool's maximum starts at -FLT_MAX, which an FP16 store rounds to
+    // -inf but an FP32 store keeps, so an FP32 window of -inf alone would not
+    // give PyTorch's -inf. The FP32 marker is 2 for NaN, 0 for -inf and 1
+    // otherwise; a pooled marker below 1 then means a window of -inf alone.
+    Value nanMarker = one, otherMarker = zero, nanThreshold = zero;
+    Value negativeInfinity;
+    if (element.isF32()) {
+      nanMarker = halfScalar(rewriter, loc, 2);
+      nanThreshold = one;
+      negativeInfinity = elementScalar(
+          rewriter, loc, element, -std::numeric_limits<double>::infinity());
+      Value isNegativeInf =
+          hip::EqualOp::create(rewriter, loc, context, input, negativeInfinity,
+                               makeEmpty(rewriter, loc, boolTensor(inputType)))
+              .getResult(0);
+      otherMarker =
+          hip::WhereOp::create(rewriter, loc, context, isNegativeInf, zero, one,
+                               makeEmpty(rewriter, loc, markerType))
+              .getResult(0);
+    }
     Value marked =
-        hip::WhereOp::create(rewriter, loc, context, isNaN, one, zero,
-                             makeEmpty(rewriter, loc, markerType))
+        hip::WhereOp::create(rewriter, loc, context, isNaN, nanMarker,
+                             otherMarker, makeEmpty(rewriter, loc, markerType))
             .getResult(0);
     Value pooledMarker = pool(marked, pooledMarkerType);
     Value anyNaN =
-        hip::LessOp::create(rewriter, loc, context, zero, pooledMarker,
+        hip::LessOp::create(rewriter, loc, context, nanThreshold, pooledMarker,
                             makeEmpty(rewriter, loc, boolTensor(resultType)))
             .getResult(0);
+    if (negativeInfinity) {
+      Value allNegativeInf =
+          hip::LessOp::create(rewriter, loc, context, pooledMarker, one,
+                              makeEmpty(rewriter, loc, boolTensor(resultType)))
+              .getResult(0);
+      pooled = hip::WhereOp::create(rewriter, loc, context, allNegativeInf,
+                                    negativeInfinity, pooled,
+                                    makeEmpty(rewriter, loc, resultType))
+                   ->getResult(0);
+    }
     Value output = hip::WhereOp::create(
                        rewriter, loc, context, anyNaN,
                        elementScalar(rewriter, loc, element,
