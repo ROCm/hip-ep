@@ -9,6 +9,7 @@ import subprocess
 import sys
 import textwrap
 import threading
+import time
 
 import pytest
 import torch
@@ -177,6 +178,64 @@ def test_failed_compilation_is_not_cached(fake_native, monkeypatch):
     monkeypatch.setattr(compiled, "_compile", real_compile)
     compiled.prepare(x, scale, **kwargs)
     assert len(fake_native) == 1
+
+
+def test_waiter_of_a_failed_build_does_not_race_a_newer_builder(
+    fake_native, monkeypatch
+):
+    compiled = _export.CompiledProgram(_program(), torch.device("cpu"))
+    (x, scale), kwargs = _inputs()
+    real_compile = compiled._compile
+    first_started = threading.Event()
+    fail_first = threading.Event()
+    second_started = threading.Event()
+    release_rest = threading.Event()
+    guard = threading.Lock()
+    state = {"calls": 0, "active": 0, "max_active": 0}
+
+    def compile_(*args):
+        with guard:
+            state["calls"] += 1
+            call = state["calls"]
+            state["active"] += 1
+            state["max_active"] = max(state["max_active"], state["active"])
+        try:
+            if call == 1:
+                first_started.set()
+                assert fail_first.wait(timeout=30)
+                raise HipepUnsupportedError("first build fails")
+            second_started.set()
+            assert release_rest.wait(timeout=30)
+            return real_compile(*args)
+        finally:
+            with guard:
+                state["active"] -= 1
+
+    monkeypatch.setattr(compiled, "_compile", compile_)
+
+    def call():
+        try:
+            compiled.prepare(x, scale, **kwargs)
+        except HipepUnsupportedError:
+            pass
+
+    first = threading.Thread(target=call)
+    waiter = threading.Thread(target=call)
+    first.start()
+    assert first_started.wait(timeout=30)
+    waiter.start()
+    time.sleep(0.3)  # let the waiter block on the first build's lock
+    fail_first.set()
+    first.join(timeout=30)
+    assert second_started.wait(timeout=30)
+    newcomer = threading.Thread(target=call)
+    newcomer.start()
+    time.sleep(0.3)  # a racing newcomer would start a concurrent build now
+    release_rest.set()
+    for thread in (waiter, newcomer):
+        thread.join(timeout=30)
+    assert state["max_active"] == 1
+    assert not compiled._building
 
 
 def test_cache_drops_the_least_recently_used_signature(fake_native):

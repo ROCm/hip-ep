@@ -8,6 +8,7 @@ import contextlib
 import operator
 import os
 import sys
+import threading
 
 import torch
 from torch.export.graph_signature import InputKind, OutputKind, TensorArgument
@@ -15,6 +16,11 @@ from torch.utils._pytree import tree_unflatten
 
 from . import HipepUnsupportedError
 from ._native import Executable, configured_library
+
+
+# sys.setdlopenflags is process-global: overlapping imports would otherwise
+# save each other's modified flags as "previous" and leak them.
+_dlopen_flags_lock = threading.Lock()
 
 
 @contextlib.contextmanager
@@ -35,14 +41,15 @@ def _private_symbols():
     if not (hasattr(sys, "setdlopenflags") and hasattr(os, "RTLD_LOCAL")):
         yield
         return
-    previous = sys.getdlopenflags()
-    flags = (previous & ~os.RTLD_GLOBAL) | os.RTLD_LOCAL
-    flags |= getattr(os, "RTLD_DEEPBIND", 0)
-    sys.setdlopenflags(flags)
-    try:
-        yield
-    finally:
-        sys.setdlopenflags(previous)
+    with _dlopen_flags_lock:
+        previous = sys.getdlopenflags()
+        flags = (previous & ~os.RTLD_GLOBAL) | os.RTLD_LOCAL
+        flags |= getattr(os, "RTLD_DEEPBIND", 0)
+        sys.setdlopenflags(flags)
+        try:
+            yield
+        finally:
+            sys.setdlopenflags(previous)
 
 
 def input_signature(inputs):

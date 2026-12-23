@@ -7,6 +7,7 @@
 import importlib.util
 import os
 import sys
+import threading
 from importlib.metadata import PackageNotFoundError, distribution, entry_points
 
 import pytest
@@ -268,3 +269,39 @@ def test_private_symbols_is_a_noop_without_dlopen_flags(monkeypatch):
     monkeypatch.delattr(os, "RTLD_LOCAL", raising=False)
     with _private_symbols():
         pass
+
+
+def test_private_symbols_serializes_overlapping_imports(monkeypatch):
+    flags = {"value": 2 | 8}
+    monkeypatch.setattr(sys, "getdlopenflags", lambda: flags["value"], raising=False)
+    monkeypatch.setattr(
+        sys, "setdlopenflags", lambda v: flags.update(value=v), raising=False
+    )
+    monkeypatch.setattr(os, "RTLD_LOCAL", 4, raising=False)
+    monkeypatch.setattr(os, "RTLD_GLOBAL", 8, raising=False)
+    monkeypatch.setattr(os, "RTLD_DEEPBIND", 16, raising=False)
+
+    inside = threading.Event()
+    release = threading.Event()
+    second_entered = threading.Event()
+
+    def first():
+        with _private_symbols():
+            inside.set()
+            assert release.wait(timeout=30)
+
+    def second():
+        with _private_symbols():
+            second_entered.set()
+
+    threads = [threading.Thread(target=first), threading.Thread(target=second)]
+    threads[0].start()
+    assert inside.wait(timeout=30)
+    threads[1].start()
+    # The second import must not observe the first one's modified flags.
+    assert not second_entered.wait(timeout=0.3)
+    release.set()
+    for thread in threads:
+        thread.join(timeout=30)
+    assert second_entered.is_set()
+    assert flags["value"] == 2 | 8

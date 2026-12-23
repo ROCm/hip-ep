@@ -185,16 +185,23 @@ class CompiledProgram:
 
     def _cached(self, key, build):
         """The entry for ``key``; concurrent callers build it only once."""
-        with self._lock:
-            entry = self._compiled.get(key)
-            if entry is not None:
-                self._compiled.move_to_end(key)
-                return entry
-            building = self._building.setdefault(key, threading.Lock())
-        with building:
+        while True:
             with self._lock:
                 entry = self._compiled.get(key)
-            if entry is None:
+                if entry is not None:
+                    self._compiled.move_to_end(key)
+                    return entry
+                building = self._building.setdefault(key, threading.Lock())
+            with building:
+                with self._lock:
+                    entry = self._compiled.get(key)
+                    if entry is not None:
+                        return entry
+                    if self._building.get(key) is not building:
+                        # The builder we waited on finished without caching
+                        # (it failed or was evicted) and dropped this lock;
+                        # building under it would race a newer lock.
+                        continue
                 try:
                     entry = build()
                     with self._lock:
@@ -206,8 +213,9 @@ class CompiledProgram:
                             self._compiled.popitem(last=False)
                 finally:
                     with self._lock:
-                        self._building.pop(key, None)
-            return entry
+                        if self._building.get(key) is building:
+                            del self._building[key]
+                return entry
 
 
 def compile_exported(program, *, device=None, max_cache_size=None):
