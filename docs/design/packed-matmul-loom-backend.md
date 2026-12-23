@@ -151,11 +151,11 @@ touches only its own layer:
 
 The recipes of Formats, Targets and Ops/MatmulPacked install into one package
 tree. Everything here builds only with `HIP_EP_ENABLE_LOOM`, which requires
-Linux and the real runtime (`BUILD_MOCK_RUNTIME=OFF`): `Pipelines.cpp`
+the real runtime (`BUILD_MOCK_RUNTIME=OFF`): `Pipelines.cpp`
 adds the compile pass and the lowering (`convert-hip-to-llvm` applies the
 lowerings of the backends a build includes), and
 `lib/Loom/RuntimeComponents.cmake` adds the launcher to the model runtime
-bitcode and ROCr to the model link. Turning Loom off removes all of it;
+bitcode and, on Linux, ROCr to the model link. Turning Loom off removes all of it;
 nothing then emits `hip.matmul_packed`.
 
 The GGML frontend and the GGML backend (`hipep_backend`, llama.cpp's
@@ -221,5 +221,3 @@ FP16 and FP32 output use separate kernel families today.
   and launcher are designed so they can follow without changing this series.
   [loom-backend.md](loom-backend.md#scaling-the-backend) describes the
   operator providers, the general image and the order of the work.
-- Windows: Loom-compiled images are Linux-only at first; the remaining work is
-  listed in [loom-backend.md](loom-backend.md#windows).
