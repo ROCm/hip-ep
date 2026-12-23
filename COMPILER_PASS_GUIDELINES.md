@@ -21,6 +21,15 @@ including pipeline ordering, shared analyses, deletions and renames.
    explain the current and expected behavior, and give a small IR example or
    reproduction where possible. Explain why the change belongs in a generic
    pass rather than a frontend conversion.
+
+   Opening an issue gives compiler maintainers early visibility into the
+   problem and a chance to assess its broader impact.
+
+   - For non-trivial changes, assign the issue to a compiler maintainer so
+     they can investigate, propose a solution, or implement the fix.
+   - If the fix is straightforward, you can implement it yourself as soon
+     as the issue exists.
+
 2. **Link the issue in the PR description** using `#123` or the full
    `https://github.com/ROCm/hip-ep/issues/123` URL. The check verifies a
    nonempty issue description and creation date. Reviewers verify that the
