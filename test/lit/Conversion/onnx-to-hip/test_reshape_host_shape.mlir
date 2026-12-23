@@ -275,3 +275,42 @@ func.func @gather_runtime_index(%data: tensor<8xf32>, %d0: i64, %d1: i64, %d2: i
   %result = "onnx.Reshape"(%data, %shape) : (tensor<8xf32>, tensor<1xi64>) -> tensor<?xf32>
   return %result : tensor<?xf32>
 }
+
+// A reshape whose result type equals its source type is not an identity when a
+// dim is dynamic: here the extents trade places ([1,8,T,2T] -> [1,8,2T,T]), so
+// dropping the op would hand every consumer the wrong extents.
+// CHECK-LABEL: func.func @same_type_moves_extents
+// CHECK: tensor.reshape
+// CHECK-SAME: -> tensor<1x8x?x?xf16>
+// CHECK: return
+func.func @same_type_moves_extents(%data: tensor<1x8x?x?xf16>) -> tensor<1x8x?x?xf16> {
+  %c2 = arith.constant 2 : index
+  %t = tensor.dim %data, %c2 : tensor<1x8x?x?xf16>
+  %t64 = arith.index_cast %t : index to i64
+  %one = arith.constant 1 : i64
+  %eight = arith.constant 8 : i64
+  %neg = arith.constant -1 : i64
+  %shape = tensor.from_elements %one, %eight, %neg, %t64 : tensor<4xi64>
+  %result = "onnx.Reshape"(%data, %shape) {allowzero = 1 : si64} : (tensor<1x8x?x?xf16>, tensor<4xi64>) -> tensor<1x8x?x?xf16>
+  return %result : tensor<1x8x?x?xf16>
+}
+
+// The same type with a shape operand that repeats the source's own dims is
+// still a no-op, so the reshape is removed.
+// CHECK-LABEL: func.func @same_type_keeps_extents
+// CHECK-NOT: tensor.reshape
+// CHECK-NOT: tensor.expand_shape
+// CHECK: return
+func.func @same_type_keeps_extents(%data: tensor<1x8x?x?xf16>) -> tensor<1x8x?x?xf16> {
+  %c2 = arith.constant 2 : index
+  %c3 = arith.constant 3 : index
+  %d2 = tensor.dim %data, %c2 : tensor<1x8x?x?xf16>
+  %d3 = tensor.dim %data, %c3 : tensor<1x8x?x?xf16>
+  %a = arith.index_cast %d2 : index to i64
+  %b = arith.index_cast %d3 : index to i64
+  %one = arith.constant 1 : i64
+  %eight = arith.constant 8 : i64
+  %shape = tensor.from_elements %one, %eight, %a, %b : tensor<4xi64>
+  %result = "onnx.Reshape"(%data, %shape) {allowzero = 1 : si64} : (tensor<1x8x?x?xf16>, tensor<4xi64>) -> tensor<1x8x?x?xf16>
+  return %result : tensor<1x8x?x?xf16>
+}
