@@ -3,6 +3,15 @@
  * Licensed under the MIT License.
  */
 
+//===- FusionPredicates.h - Ops and views a kernel fusion can absorb ------===//
+//
+// The part of the rocMLIR fusion rules that generic passes read too:
+// hip-hoist-pointwise-over-upsample and hip-merge-sibling-matmuls. The rules
+// that only the rocMLIR passes read are in
+// lib/RocMlir/Transforms/RocMlirFusionPredicates.h.
+//
+//===----------------------------------------------------------------------===//
+
 #ifndef HIP_DIALECT_TRANSFORMS_FUSIONPREDICATES_H
 #define HIP_DIALECT_TRANSFORMS_FUSIONPREDICATES_H
 

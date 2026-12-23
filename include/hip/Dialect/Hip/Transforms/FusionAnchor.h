@@ -3,6 +3,14 @@
  * Licensed under the MIT License.
  */
 
+//===- FusionAnchor.h - The anchors of a kernel fusion and their operands -===//
+//
+// The part of the rocMLIR kernel outlining that a generic pass reads too:
+// hip-merge-sibling-matmuls asks whether an anchor would read a value in
+// place. The rest is in lib/RocMlir/Transforms/KernelOutline.h.
+//
+//===----------------------------------------------------------------------===//
+
 #ifndef HIP_DIALECT_TRANSFORMS_FUSIONANCHOR_H
 #define HIP_DIALECT_TRANSFORMS_FUSIONANCHOR_H
 

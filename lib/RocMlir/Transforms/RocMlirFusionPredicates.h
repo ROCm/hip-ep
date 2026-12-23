@@ -45,11 +45,12 @@ inline bool dependsOnChain(Value value, Operation *anchor,
 
 // A float convolution whose reduction (input channels of a group times the
 // kernel window) is deep and whose output is small next to it is the conv
-// counterpart of the gemm below: its kernel has few output tiles and usually
-// wins with split-K, which rocMLIR offers only for a linear epilogue. A PRelu
-// in its epilogue would cost it every split-K configuration, so the PRelu of
-// such a convolution stays outside the kernel. The other nonlinear epilogue
-// ops are not held to this: their kernels are tuned as they are fused today.
+// counterpart of the gemm of reliesOnSplitK: its kernel has few output tiles
+// and usually wins with split-K, which rocMLIR offers only for a linear
+// epilogue. A PRelu in its epilogue would cost it every split-K configuration,
+// so the PRelu of such a convolution stays outside the kernel. The other
+// nonlinear epilogue ops are not held to this: their kernels are tuned as they
+// are fused today.
 inline constexpr int64_t kConvSplitKMinDepth = 256;
 inline constexpr int64_t kConvSplitKMaxOutputsPerDepth = 256;
 
@@ -72,6 +73,8 @@ inline bool keepsPReluOutOfEpilogue(Operation *anchor) {
          outputs <= kConvSplitKMaxOutputsPerDepth * depth;
 }
 
+// Whether `anchor` is such a gemm: kSplitKMaxColumns (FusionPredicates.h) says
+// what split-K is and why the epilogue must stay linear.
 inline bool reliesOnSplitK(Operation *anchor) {
   Value a;
   bool transA = false;
