@@ -727,7 +727,8 @@ void mlir::hip::buildRocMlirPipeline(
 void mlir::hip::addRocMlirFusionPasses(
     OpPassManager &pm, const FuseRocMlirAnchorPassOptions &fuseOptions,
     llvm::StringRef reportPath, bool winograd,
-    const FuseRocMlirAttentionPassOptions &attentionOptions) {
+    const FuseRocMlirAttentionPassOptions &attentionOptions,
+    const RocMlirChannelsLastPassOptions &channelsLast) {
   // First, on the ops as the importer left them: an attention that arrives
   // as separate ops becomes one region before any pass regroups its ops. The
   // pass chooses the attention anchors, which every pass below reads from
@@ -749,12 +750,32 @@ void mlir::hip::addRocMlirFusionPasses(
   pm.addNestedPass<func::FuncOp>(createFuseRocMlirElementwisePass());
   pm.addNestedPass<func::FuncOp>(createRocMlirPreFusionPass());
   pm.addNestedPass<func::FuncOp>(createFuseRocMlirAnchorPass(fuseOptions));
+  // Before duplicates merge, while every kernel still has one caller.
+  if (channelsLast.minSpatial > 0)
+    pm.addPass(createRocMlirChannelsLastPass(channelsLast));
   pm.addPass(func::createDuplicateFunctionEliminationPass());
   if (!reportPath.empty()) {
     FuseROCMlirReportPassOptions reportOptions;
     reportOptions.output = reportPath.str();
     pm.addPass(createFuseROCMlirReportPass(reportOptions));
   }
+}
+
+mlir::hip::RocMlirChannelsLastSetting
+mlir::hip::parseRocMlirChannelsLastSetting(llvm::StringRef value) {
+  value = value.trim();
+  RocMlirChannelsLastSetting setting;
+  // The on / off rule of every switch (hip_value_is_on): empty, 0, false,
+  // off and no are off, anything else is on.
+  if (!hip_value_is_on(value.str()))
+    return setting;
+  // On. Only a number, alone or after "force:", sets the smallest size.
+  setting.minSpatial = kRocMlirChannelsLastMinSpatial;
+  value.consume_front("force:");
+  int64_t minSpatial = 0;
+  if (!value.getAsInteger(10, minSpatial) && minSpatial > 1)
+    setting.minSpatial = minSpatial;
+  return setting;
 }
 
 void mlir::hip::buildRocMlirFusionPipeline(
@@ -770,8 +791,13 @@ void mlir::hip::buildRocMlirFusionPipeline(
   attentionOptions.force = options.forceAttention;
   attentionOptions.numCU = options.numCU;
   attentionOptions.cacheBytes = options.cacheBytes;
+  RocMlirChannelsLastPassOptions channelsLast;
+  channelsLast.minSpatial = options.channelsLastMinSpatial;
+  channelsLast.kyxc = options.channelsLastKyxc;
+  channelsLast.accelTypes.assign(options.channelsLastAccelTypes.begin(),
+                                 options.channelsLastAccelTypes.end());
   addRocMlirFusionPasses(pm, fuseOptions, options.report, /*winograd=*/false,
-                         attentionOptions);
+                         attentionOptions, channelsLast);
 }
 
 std::unique_ptr<Pass> mlir::hip::createConvertHipToLLVMWithBackendsPass() {

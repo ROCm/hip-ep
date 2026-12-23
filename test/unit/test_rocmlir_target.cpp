@@ -240,11 +240,37 @@ void testArtifactTargetFromOptions() {
 
 } // namespace
 
+// The channels-last layout is off when its switch is unset or empty, and its
+// setting is part of the target when it is on.
+void testChannelsLastTarget() {
+  auto has = [](const std::string &target, llvm::StringRef text) {
+    return llvm::StringRef(target).contains(text);
+  };
+  for (const char *name :
+       {"HIPDNN_EP_ROCMLIR_CHANNELS_LAST", "HIPDNN_EP_ROCMLIR_AUTOTUNE",
+        "HIPDNN_EP_ROCMLIR_SPLITK"})
+    setEnv(name, nullptr);
+  setEnv("HIPDNN_EP_ROCMLIR", "1");
+  setEnv("ROCK_ARCH", "gfx1151");
+  const std::string off = rocMlirArtifactTargetFor(&noCU);
+  check(!has(off, "+cl="), "unset: the layout is off");
+  for (const char *value : {"", "0"}) {
+    setEnv("HIPDNN_EP_ROCMLIR_CHANNELS_LAST", value);
+    check(rocMlirArtifactTargetFor(&noCU) == off,
+          std::string("'") + value + "' = unset");
+  }
+  setEnv("HIPDNN_EP_ROCMLIR_CHANNELS_LAST", "1");
+  check(has(rocMlirArtifactTargetFor(&noCU), "+cl=force:"),
+        "layout on: +cl=force:<n>");
+  setEnv("HIPDNN_EP_ROCMLIR_CHANNELS_LAST", nullptr);
+}
+
 int main() {
   testSelectNumCU();
   testResolveNumCU();
   testArtifactTarget();
   testArtifactTargetFromOptions();
+  testChannelsLastTarget();
   if (g_failures) {
     llvm::errs() << g_failures << " check(s) failed\n";
     return 1;
