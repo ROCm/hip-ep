@@ -97,12 +97,20 @@ template <typename T> struct ClampedSwiglu {
 };
 
 template <typename T, typename Op>
-__global__ __launch_bounds__(Op::kMaxThreads) void swigluKernel(
-    const T *__restrict__ gate, const T *__restrict__ up,
-    T *__restrict__ output, int64_t numElements, Op op) {
+__device__ __forceinline__ void swigluDevice(const T *__restrict__ gate,
+                                             const T *__restrict__ up,
+                                             T *__restrict__ output,
+                                             int64_t numElements, Op op) {
   int64_t idx = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
   if (idx < numElements)
     output[idx] = op(gate[idx], up[idx]);
+}
+
+template <typename T, typename Op>
+__global__ __launch_bounds__(Op::kMaxThreads) void swigluKernel(
+    const T *__restrict__ gate, const T *__restrict__ up,
+    T *__restrict__ output, int64_t numElements, Op op) {
+  swigluDevice<T, Op>(gate, up, output, numElements, op);
 }
 
 // 16 bytes per thread: 8 halves or 4 floats. Scalar half loads on a decode
@@ -116,9 +124,10 @@ template <typename T, int V> union SwigluVec {
 };
 
 template <typename T, int V, typename Op>
-__global__ __launch_bounds__(Op::kMaxThreads) void swigluVecKernel(
-    const T *__restrict__ gate, const T *__restrict__ up,
-    T *__restrict__ output, int64_t numVectors, Op op) {
+__device__ __forceinline__ void swigluVecDevice(const T *__restrict__ gate,
+                                                const T *__restrict__ up,
+                                                T *__restrict__ output,
+                                                int64_t numVectors, Op op) {
   int64_t vecIdx = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
   if (vecIdx >= numVectors)
     return;
@@ -132,6 +141,73 @@ __global__ __launch_bounds__(Op::kMaxThreads) void swigluVecKernel(
     outVec.elements[i] = op(gateVec.elements[i], upVec.elements[i]);
   *reinterpret_cast<uint4 *>(output + base) = outVec.raw;
 }
+
+template <typename T, int V, typename Op>
+__global__ __launch_bounds__(Op::kMaxThreads) void swigluVecKernel(
+    const T *__restrict__ gate, const T *__restrict__ up,
+    T *__restrict__ output, int64_t numVectors, Op op) {
+  swigluVecDevice<T, V, Op>(gate, up, output, numVectors, op);
+}
+
+#if defined(HIP_EP_DEVICE_ONLY)
+extern "C" __global__ __launch_bounds__(256) void
+hipep_native_swiglu_vec8_f16(const __half *__restrict__ gate,
+                             const __half *__restrict__ up,
+                             __half *__restrict__ output, int64_t numVectors) {
+  swigluVecDevice<__half, 8>(gate, up, output, numVectors,
+                             PlainSwiglu<__half, false>{});
+}
+
+extern "C" __global__ __launch_bounds__(256) void
+hipep_native_swiglu_prom_vec8_f16(const __half *__restrict__ gate,
+                                  const __half *__restrict__ up,
+                                  __half *__restrict__ output,
+                                  int64_t numVectors) {
+  swigluVecDevice<__half, 8>(gate, up, output, numVectors,
+                             PlainSwiglu<__half, true>{});
+}
+
+extern "C" __global__ __launch_bounds__(256) void
+hipep_native_swiglu_f16(const __half *__restrict__ gate,
+                        const __half *__restrict__ up,
+                        __half *__restrict__ output, int64_t numElements) {
+  swigluDevice<__half>(gate, up, output, numElements,
+                       PlainSwiglu<__half, false>{});
+}
+
+extern "C" __global__ __launch_bounds__(256) void
+hipep_native_swiglu_prom_f16(const __half *__restrict__ gate,
+                             const __half *__restrict__ up,
+                             __half *__restrict__ output, int64_t numElements) {
+  swigluDevice<__half>(gate, up, output, numElements,
+                       PlainSwiglu<__half, true>{});
+}
+
+extern "C" __global__ __launch_bounds__(256) void
+hipep_native_swiglu_vec4_f32(const float *__restrict__ gate,
+                             const float *__restrict__ up,
+                             float *__restrict__ output, int64_t numVectors) {
+  swigluVecDevice<float, 4>(gate, up, output, numVectors,
+                            PlainSwiglu<float, false>{});
+}
+
+extern "C" __global__ __launch_bounds__(256) void
+hipep_native_swiglu_f32(const float *__restrict__ gate,
+                        const float *__restrict__ up,
+                        float *__restrict__ output, int64_t numElements) {
+  swigluDevice<float>(gate, up, output, numElements,
+                      PlainSwiglu<float, false>{});
+}
+
+extern "C" __global__ __launch_bounds__(256) void
+hipep_native_swiglu_bf16(const __hip_bfloat16 *__restrict__ gate,
+                         const __hip_bfloat16 *__restrict__ up,
+                         __hip_bfloat16 *__restrict__ output,
+                         int64_t numElements) {
+  swigluDevice<__hip_bfloat16>(gate, up, output, numElements,
+                               PlainSwiglu<__hip_bfloat16, false>{});
+}
+#else // !defined(HIP_EP_DEVICE_ONLY)
 
 static bool swigluAligned16(const void *gate, const void *up,
                             const void *output) {
@@ -259,3 +335,4 @@ extern "C" int hip_swiglu_clamped(void *stream, const void *gate,
             hipGetErrorString(error));
   return static_cast<int>(error);
 }
+#endif // !defined(HIP_EP_DEVICE_ONLY)

@@ -60,6 +60,7 @@
 #include "gqa_fused.h"
 #include "hip_arch_compat.h"
 #include "hip_custom_kernels.h"
+#include "kv_mirror.h"
 #include "runtime_types.h"
 
 #include <hip/hip_runtime.h>
@@ -3375,7 +3376,8 @@ int wrap_group_query_attention_host_length(
               "wrap_group_query_attention: fp32 adapter / gqa_forward_fused "
               "failed (rc=%d)\n",
               arc);
-    return arc;
+    return hipdnn_ep_kv_mirror_after_layer(state, arc, present_key,
+                                           present_value);
   }
 
   if (!fused_supported) {
@@ -3416,7 +3418,8 @@ int wrap_group_query_attention_host_length(
               "wrap_group_query_attention: legacy decomposed pipeline failed "
               "(rc=%d)\n",
               lrc);
-    return lrc;
+    return hipdnn_ep_kv_mirror_after_layer(state, lrc, present_key,
+                                           present_value);
   }
 
   RUNTIME_DEBUG_LOG(
@@ -3439,7 +3442,7 @@ int wrap_group_query_attention_host_length(
             "wrap_group_query_attention: gqa_forward_fused failed "
             "(rc=%d)\n",
             rc);
-  return rc;
+  return hipdnn_ep_kv_mirror_after_layer(state, rc, present_key, present_value);
 }
 
 GqaGemmCache *gqa_gemm_cache_create() { return new GqaGemmCache(); }
@@ -3722,8 +3725,10 @@ int wrap_group_query_attention_ring_f16(
                                 past_value, seqlens_k, output, present_key,
                                 present_value, seq_len_q, seq_len_kv,
                                 past_buf_seq, host_length);
+      // The fallback below runs the ordinary GQA mirror hook.
       if (rc != 1)
-        return rc;
+        return hipdnn_ep_kv_mirror_after_layer(state, rc, present_key,
+                                               present_value);
     }
   }
 #endif

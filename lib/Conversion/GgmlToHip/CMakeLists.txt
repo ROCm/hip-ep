@@ -17,7 +17,10 @@ add_library(GgmlToHip STATIC
   MoeRoutingFusion.cpp
   PackedMatmulConversion.cpp
   RecurrentConversion.cpp
+  ProjectionMerging.cpp
+  QuantizePrologueFusion.cpp
   RmsNormScaleFusion.cpp
+  RowProgramFusion.cpp
   SparseAttentionConversion.cpp)
 add_dependencies(GgmlToHip
   GgmlToHipPassIncGen

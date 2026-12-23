@@ -1550,6 +1550,11 @@ LogicalResult MatmulOp::verify() {
   if (failed(verifyDpsComputeOp(*this, operands, /*numInits=*/1)))
     return failure();
 
+  Type elemType = getElementTypeOrSelf(getA());
+  if (getElementTypeOrSelf(getB()) != elemType ||
+      getElementTypeOrSelf(getOutput()) != elemType)
+    return emitOpError("does not support mixed element types");
+
   if (getBias()) {
     auto aType = cast<ShapedType>(getA().getType());
     auto bType = cast<ShapedType>(getB().getType());
@@ -1561,12 +1566,9 @@ LogicalResult MatmulOp::verify() {
     if (biasType.getRank() != 1)
       return emitOpError("bias must be rank 1");
     // The lowering reads every operand with A's element type.
-    Type elemType = biasType.getElementType();
-    if (elemType != aType.getElementType() ||
-        elemType != bType.getElementType() ||
-        elemType != cast<ShapedType>(getOutput().getType()).getElementType())
+    if (biasType.getElementType() != elemType)
       return emitOpError("bias element type ")
-             << elemType
+             << biasType.getElementType()
              << " must match the element type of A, B and the output";
     int64_t n = bType.getDimSize(getTransB() != 0 ? 0 : 1);
     if (!ShapedType::isDynamic(n) && !biasType.isDynamicDim(0) &&
