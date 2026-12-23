@@ -39,8 +39,7 @@ snapshot:
 # Published speculative decode figure shown on the homepage.
 speculative_decode:
   qwen4-35b-a3b:
-    tps: "155"
-    source: "https://github.com/ROCm/hip-ep/blob/416d4137cc579fc1ae25a8e8dbc1d4faab53087d/README.md#2026-12-22"
+    tps: "155.00"
 
 # Prompt lengths, in tokens, used as the column groups of the LM table. These
 # are the NOMINAL lengths -- the name of each case, not what was fed to the
