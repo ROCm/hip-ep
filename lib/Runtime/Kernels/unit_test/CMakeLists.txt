@@ -230,6 +230,12 @@ foreach(_arch IN LISTS HIP_ARCHITECTURES)
     hipdnn-kernel-ut-cast-xfp32-yfp64
     cast/Xfp32_Yfp64/test_cast.cpp)
   add_kernel_package_ut(${_arch}
+    hipdnn-kernel-ut-gemv-xfp16-wfp16-yfp16
+    gemv/Xfp16_Wfp16_Yfp16/test_gemv.cpp)
+  add_kernel_package_ut(${_arch}
+    hipdnn-kernel-ut-gemv-xfp32-wfp32-yfp32
+    gemv/Xfp32_Wfp32_Yfp32/test_gemv.cpp)
+  add_kernel_package_ut(${_arch}
     hipdnn-kernel-ut-div-xbf16-wbf16-ybf16
     div/Xbf16_Wbf16_Ybf16/test_div.cpp)
   add_kernel_package_ut(${_arch}
