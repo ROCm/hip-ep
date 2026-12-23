@@ -9,6 +9,7 @@
 
 #include "hip/Conversion/HipConversionUtils.h"
 #include "hip/Dialect/Hip/IR/HipDialect.h"
+#include "hip/elementwise_abi.h"
 #include "mlir/Dialect/Func/IR/FuncOps.h"
 #include "mlir/Dialect/Tensor/IR/Tensor.h"
 #include "mlir/Dialect/Utils/ReshapeOpsUtils.h"
@@ -160,6 +161,7 @@ class BinaryLowering : public OpConversionPattern<TorchOp> {
     // INT64 adds, subtracts and multiplies. INT32 only multiplies, which masks
     // position ids: positions * mask.
     constexpr bool isMul = std::is_same_v<TorchOp, Torch::AtenMulTensorOp>;
+    constexpr bool isSub = std::is_same_v<TorchOp, Torch::AtenSubTensorOp>;
     constexpr bool isDiv = std::is_same_v<TorchOp, Torch::AtenDivTensorOp>;
     const bool isIntegerArithmetic =
         !isDiv && (element.isSignlessInteger(64) ||
@@ -201,6 +203,19 @@ class BinaryLowering : public OpConversionPattern<TorchOp> {
     };
     lhs = promote(lhs, lhsType);
     rhs = promote(rhs, rhsType);
+    // Past four packed groups, the rank-generic broadcast kernel reads both
+    // operands in place. It has no BF16 subtraction, and beyond its rank limit
+    // the operands are materialized at full shape and flattened instead.
+    if (failed(packing) &&
+        shape.size() <=
+            static_cast<size_t>(HIP_ELEMENTWISE_MAX_BROADCAST_RANK) &&
+        !(isSub && element.isBF16())) {
+      Value init = tensor::EmptyOp::create(rewriter, loc, shape, element);
+      rewriter.replaceOp(
+          op,
+          HipOp::create(rewriter, loc, context, lhs, rhs, init)->getResult(0));
+      return success();
+    }
     if (failed(packing)) {
       auto shapeType = RankedTensorType::get(
           {static_cast<int64_t>(shape.size())}, rewriter.getI64Type());
