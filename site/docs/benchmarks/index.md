@@ -41,7 +41,8 @@ The results use HIP EP {{ snap.release }} and selected earlier revisions.
 The table identifies the revision for each model. A dash indicates that the
 benchmark did not measure that prompt length.
 
-MiniCPM results cover 128- and 2,048-token text prompts.
+MiniCPM and Hy-Memory results cover 128- and 2,048-token text prompts.
+The Muse-Glimmer and Ornith results include image inputs.
 
 ## Metrics
 

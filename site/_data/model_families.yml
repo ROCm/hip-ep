@@ -59,7 +59,7 @@
   vendor: NVIDIA
   blurb: >-
     Two hybrid MoE text models from the Nemotron 3 line: a 30B Lightning and a
-    120B Super, both with about a tenth of their parameters active per token.
+    120B Super, alongside the 4B looped Dory model.
 
 - slug: mistral
   name: Mistral
@@ -101,3 +101,28 @@
   vendor: OpenBMB
   blurb: >-
     A compact vision-language model with a one-billion-parameter FP16 export.
+
+- slug: aion
+  name: "Aion"
+  vendor: "Microsoft"
+  blurb: "Aion-1.0-Instruct-2.3B is an instruction-tuned text model designed for on-device inference."
+
+- slug: glm
+  name: "GLM"
+  vendor: "Z.ai"
+  blurb: "GLM-4.7-Flash is a text model with 30 billion total parameters and about 3 billion active per token."
+
+- slug: hy-memory
+  name: "Hy-Memory"
+  vendor: "Tencent"
+  blurb: "Hy-Memory-30B-A3B is a text model for writing updates to long-term memory."
+
+- slug: ornith
+  name: "Ornith"
+  vendor: "Ornith AI"
+  blurb: "Ornith-1.5-122B is a vision-language model with a 122-billion-parameter mixture of experts."
+
+- slug: muse-glimmer
+  name: "Muse-Glimmer"
+  vendor: "Meta"
+  blurb: "Muse-Glimmer-1.5-30B combines a 30-billion-parameter language model with a vision encoder."

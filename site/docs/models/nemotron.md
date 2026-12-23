@@ -1,12 +1,11 @@
 ---
 title: Nemotron
-description: Two hybrid MoE text models from NVIDIA's Nemotron 3 line.
+description: NVIDIA Nemotron 3 Lightning and Super, and the looped Nemotron-Labs Dory model.
 family: nemotron
 ---
 
-Nemotron in this matrix is a pair of hybrid text models: Lightning at 30B
-total / 3B active, and Super at 120B total / 12B active. Both interleave
-Mamba-2, MoE, and attention, and both are validated on the same Strix Halo
-snapshot as the dense and vision-language entries.
+Nemotron 3 Lightning and Super combine Mamba-2, mixture-of-experts layers,
+and attention. Nemotron-Labs-Dory1.0-4B is a looped text model that reuses
+a shared block of transformer layers.
 
 {% include model-family.html family=page.family %}

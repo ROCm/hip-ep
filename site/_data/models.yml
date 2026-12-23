@@ -213,6 +213,46 @@ llm:
     tagline: >-
       Added in v0.5.3. A 196B MoE that activates about 11B parameters per token.
 
+  - id: aion-1.0-instruct-2.3b
+    family: "aion"
+    name: "Aion-1.0-Instruct-2.3B"
+    params: "2.3B"
+    arch: "Dense transformer decoder"
+    task: "Instruction following, text generation"
+    precision: "int4 GPTQ weights, group 32"
+    quant: "int4 GPTQ"
+    status: New this release
+
+  - id: glm-4.7-flash
+    family: "glm"
+    name: "GLM-4.7-Flash"
+    params: "30B total, 3B active"
+    arch: "Sparse mixture of experts"
+    task: "Reasoning, text generation"
+    precision: "int4 GPTQ weights, group 32"
+    quant: "int4 GPTQ"
+    status: New this release
+
+  - id: hy-memory-30b-a3b
+    family: "hy-memory"
+    name: "Hy-Memory-30B-A3B"
+    params: "30B total, 3B active"
+    arch: "Sparse mixture of experts"
+    task: "Long-term memory writing"
+    precision: "int4 RTN weights, group 32"
+    quant: "int4 RTN"
+    status: New this release
+
+  - id: nemotron-labs-dory1.0-4b
+    family: "nemotron"
+    name: "Nemotron-Labs-Dory1.0-4B"
+    params: "4B"
+    arch: "Looped transformer decoder"
+    task: "Reasoning, text generation"
+    precision: "int4 GPTQ weights, group 32"
+    quant: "int4 GPTQ"
+    status: New this release
+
 vlm:
   - id: qwen3.5-9b
     family: qwen
@@ -403,3 +443,23 @@ vlm:
     precision: fp16 decoder, embedding and vision encoder
     quant: fp16
     status: Validated
+
+  - id: ornith-1.5-122b
+    family: "ornith"
+    name: "Ornith-1.5-122B"
+    params: "122B"
+    arch: "Sparse mixture of experts + vision encoder"
+    task: "Image understanding, text generation"
+    precision: "int4 text decoder, group 32, and fp16 vision encoder"
+    quant: "int4 + fp16 vision"
+    status: New this release
+
+  - id: muse-glimmer-1.5-30b
+    family: "muse-glimmer"
+    name: "Muse-Glimmer-1.5-30B"
+    params: "30B"
+    arch: "Dense transformer + vision encoder"
+    task: "Image understanding, text generation"
+    precision: "4-bit text decoder and fp16 vision encoder"
+    quant: "4-bit + fp16 vision"
+    status: Benchmarked

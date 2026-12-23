@@ -1,13 +1,13 @@
 ---
 title: Model Matrix
-description: Models validated with HIP EP, with links to model details and benchmark results.
+description: Models benchmarked with HIP EP, with links to model details and performance results.
 ---
 
 {%- assign all_llm = site.data.models.llm -%}
 {%- assign all_vlm = site.data.models.vlm -%}
 {%- assign total = all_llm.size | plus: all_vlm.size -%}
 
-The matrix lists models validated with HIP EP. Model pages link to public ONNX
+The matrix lists models benchmarked with HIP EP. Model pages link to public ONNX
 packages where available. See the [Benchmarks]({{ '/docs/benchmarks/' | relative_url }})
 page for the hardware, prompt lengths and HIP EP revisions used to measure them.
 
@@ -76,10 +76,10 @@ The same models are also listed on the
 |---|---|---|
 | Function | The model compiles and produces output in the release run | Missing operators, unresolved shapes, or crashes on your exact export |
 | Performance | Time-to-first-token and tokens-per-second for the published prompt lengths | Driver version, power profile, and thermal conditions can affect absolute numbers |
-| Accuracy | Perplexity and task scores do not degrade against the reference implementation | Validate with your own prompts, tasks, or reference outputs |
+| Accuracy | Where validated, perplexity or task scores are checked against reference outputs | Validate with your own prompts, tasks, or reference outputs |
 
 Performance and accuracy are separate measurements. A throughput result
-describes the performance of the published quantized export on the reference
+describes the performance of the tested export on the reference
 system; it does not establish whether the model is suitable for a particular
 application.
 
