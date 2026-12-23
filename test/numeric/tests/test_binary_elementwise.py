@@ -119,9 +119,7 @@ class TestDiv:
 
         actual, _ = model_runner.run_sample(model, [a, b])
         rhs = np.broadcast_to(b, lhs_shape)
-        expected = (a.astype(np.float32) / rhs.astype(np.float32)).astype(
-            np.float16
-        )
+        expected = (a.astype(np.float32) / rhs.astype(np.float32)).astype(np.float16)
         assert np.isfinite(actual[0]).all()
         np.testing.assert_allclose(actual[0], expected, atol=1e-3, rtol=1e-3)
 

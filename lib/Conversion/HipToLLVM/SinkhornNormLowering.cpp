@@ -9,8 +9,7 @@ namespace mlir {
 namespace hip {
 namespace {
 
-struct SinkhornNormOpLowering
-    : public ConvertOpToLLVMPattern<SinkhornNormOp> {
+struct SinkhornNormOpLowering : public ConvertOpToLLVMPattern<SinkhornNormOp> {
   using ConvertOpToLLVMPattern::ConvertOpToLLVMPattern;
 
   LogicalResult
@@ -25,17 +24,18 @@ struct SinkhornNormOpLowering
     auto inputType = dyn_cast<MemRefType>(op.getInput().getType());
     auto outputType = dyn_cast<MemRefType>(op.getOutput().getType());
     if (!inputType || !outputType || inputType.getRank() != 4 ||
-        outputType.getRank() != 4 || inputType.getShape() != outputType.getShape() ||
+        outputType.getRank() != 4 ||
+        inputType.getShape() != outputType.getShape() ||
         inputType.getElementType() != rewriter.getF16Type() ||
         outputType.getElementType() != rewriter.getF16Type() ||
         inputType.getDimSize(2) != 4 || inputType.getDimSize(3) != 4)
       return rewriter.notifyMatchFailure(
           op, "expected same-shaped FP16 memrefs with trailing 4x4");
 
-    Value batch = getMemRefDimSize(inputType, 0, adaptor.getInput(), rewriter,
-                                   loc);
-    Value sequence = getMemRefDimSize(inputType, 1, adaptor.getInput(),
-                                      rewriter, loc);
+    Value batch =
+        getMemRefDimSize(inputType, 0, adaptor.getInput(), rewriter, loc);
+    Value sequence =
+        getMemRefDimSize(inputType, 1, adaptor.getInput(), rewriter, loc);
     SmallVector<Type> paramTypes = {ptrType, ptrType, ptrType, i64Type,
                                     i64Type, i64Type, i64Type};
     FailureOr<LLVM::LLVMFuncOp> funcOp = LLVM::lookupOrCreateFn(
@@ -49,9 +49,9 @@ struct SinkhornNormOpLowering
         extractContiguousMemRefPtr(adaptor.getOutput(), rewriter, loc),
         batch,
         sequence,
-        LLVM::ConstantOp::create(rewriter, loc, i64Type,
-                                 rewriter.getI64IntegerAttr(
-                                     op.getEpsilonBits())),
+        LLVM::ConstantOp::create(
+            rewriter, loc, i64Type,
+            rewriter.getI64IntegerAttr(op.getEpsilonBits())),
         LLVM::ConstantOp::create(
             rewriter, loc, i64Type,
             rewriter.getI64IntegerAttr(op.getIterations()))};

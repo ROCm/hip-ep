@@ -883,8 +883,8 @@ void populateGlobalPoolLoweringPatterns(const LLVMTypeConverter &converter,
                                         RewritePatternSet &patterns);
 void populateReduceProductLoweringPatterns(const LLVMTypeConverter &converter,
                                            RewritePatternSet &patterns);
-void populateSinkhornNormLoweringPatterns(
-    const LLVMTypeConverter &converter, RewritePatternSet &patterns);
+void populateSinkhornNormLoweringPatterns(const LLVMTypeConverter &converter,
+                                          RewritePatternSet &patterns);
 void populateQElementwiseLoweringPatterns(const LLVMTypeConverter &converter,
                                           RewritePatternSet &patterns);
 void populateQMatMulLoweringPatterns(const LLVMTypeConverter &converter,

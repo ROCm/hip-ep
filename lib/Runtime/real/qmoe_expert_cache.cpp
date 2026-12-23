@@ -905,8 +905,7 @@ int loadFromHost(RuntimeState *state, Cache *c, int64_t node, Pool &pool,
       }
       if (!copyFromHost(
               pool.seg[j] + static_cast<size_t>(misses[m].first) * sb, host,
-              c->host_seg_off[j] +
-                  static_cast<size_t>(misses[m].second) * sb,
+              c->host_seg_off[j] + static_cast<size_t>(misses[m].second) * sb,
               run * sb, stream)) {
         fprintf(stderr, "[QMoE offload] expert upload failed\n");
         return -1;
@@ -1027,8 +1026,7 @@ int prepareSlots(PrepareCtx *ctx, void *d_expert_indices, void *d_order_ids,
     const int32_t e = c->host_idx[r];
     c->host_idx[r] = (e >= 0 && e < E) ? c->key_slot[base + e] : INT32_MAX;
   }
-  if (!c->misses.empty() &&
-      loadMisses(state, c, node, pool, stream) != 0) {
+  if (!c->misses.empty() && loadMisses(state, c, node, pool, stream) != 0) {
     return -1;
   }
 

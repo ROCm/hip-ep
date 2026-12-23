@@ -1801,9 +1801,8 @@ inline mlir::LogicalResult run(mlir::ModuleOp module,
   populateGeluFusionPattern(patterns, mlir::PatternBenefit(kGeluFusionBenefit));
   populateReduceChainFusionPattern(
       patterns, mlir::PatternBenefit(kReduceChainFusionBenefit));
-  populateSinkhornNormFusionPattern(patterns,
-                                    mlir::PatternBenefit(
-                                        kSinkhornNormFusionBenefit));
+  populateSinkhornNormFusionPattern(
+      patterns, mlir::PatternBenefit(kSinkhornNormFusionBenefit));
   // After GeluFusion so expanded erf/tanh chains become hip.gelu first.
   populateGegluFusionPattern(patterns,
                              mlir::PatternBenefit(kGegluFusionBenefit));

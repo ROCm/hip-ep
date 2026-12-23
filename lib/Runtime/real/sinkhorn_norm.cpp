@@ -8,14 +8,13 @@
 #include "../op_profile.h"
 #include "hip_custom_kernels.h"
 
-#include <cstdio>
 #include <cstdint>
+#include <cstdio>
 #include <limits>
 #include <string>
 
 int wrap_sinkhorn_norm(RuntimeState *state, void *input, void *output,
-                       int64_t batch, int64_t sequence,
-                       int64_t epsilon_bits,
+                       int64_t batch, int64_t sequence, int64_t epsilon_bits,
                        int64_t iterations) {
   OP_PROFILE(
       "sinkhorn_norm",

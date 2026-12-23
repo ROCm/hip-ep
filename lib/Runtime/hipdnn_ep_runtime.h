@@ -1252,8 +1252,7 @@ int wrap_reduce_product(RuntimeState *state, void *lhs, void *rhs, void *output,
 // matrices. The input is the softmax result; the kernel first adds epsilon,
 // then performs `iterations` ReduceSum/Add/Div rounds over axes 2 and 3.
 int wrap_sinkhorn_norm(RuntimeState *state, void *input, void *output,
-                       int64_t batch, int64_t sequence,
-                       int64_t epsilon_bits,
+                       int64_t batch, int64_t sequence, int64_t epsilon_bits,
                        int64_t iterations);
 
 // Quantized element-wise wrapper (NumPy-style multidirectional broadcasting,

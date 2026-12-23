@@ -34,11 +34,9 @@ struct SinkhornStep {
 std::optional<llvm::SmallVector<int64_t>>
 getConstantI64Vector(mlir::Value value) {
   mlir::Attribute payload;
-  if (auto constant =
-          value.getDefiningOp<mlir::hip::ConstantOp>()) {
+  if (auto constant = value.getDefiningOp<mlir::hip::ConstantOp>()) {
     payload = constant.getValueAttr();
-  } else if (auto constant =
-                 value.getDefiningOp<mlir::arith::ConstantOp>()) {
+  } else if (auto constant = value.getDefiningOp<mlir::arith::ConstantOp>()) {
     payload = constant.getValue();
   } else {
     return std::nullopt;
@@ -75,9 +73,9 @@ bool isFinitePositiveF16(uint16_t bits) {
 
 bool isMatrixType(mlir::Type type) {
   auto ranked = mlir::dyn_cast<mlir::RankedTensorType>(type);
-  return ranked && ranked.getRank() == 4 && ranked.getDimSize(2) == kMatrixSize &&
-         ranked.getDimSize(3) == kMatrixSize &&
-         ranked.getElementType().isF16();
+  return ranked && ranked.getRank() == 4 &&
+         ranked.getDimSize(2) == kMatrixSize &&
+         ranked.getDimSize(3) == kMatrixSize && ranked.getElementType().isF16();
 }
 
 bool hasReducedMatrixType(mlir::Type type, mlir::RankedTensorType matrix,
@@ -139,8 +137,8 @@ bool canRetargetDimUsers(mlir::Value value) {
   return true;
 }
 
-void retargetMatrixDimUsers(mlir::PatternRewriter &rewriter,
-                            mlir::Value value, mlir::Value matrix) {
+void retargetMatrixDimUsers(mlir::PatternRewriter &rewriter, mlir::Value value,
+                            mlir::Value matrix) {
   llvm::SmallVector<mlir::tensor::DimOp> dimUsers;
   for (mlir::Operation *user : value.getUsers())
     if (auto dim = mlir::dyn_cast<mlir::tensor::DimOp>(user))
@@ -148,16 +146,14 @@ void retargetMatrixDimUsers(mlir::PatternRewriter &rewriter,
 
   for (mlir::tensor::DimOp dim : dimUsers) {
     rewriter.setInsertionPoint(dim);
-    auto replacement =
-        mlir::tensor::DimOp::create(rewriter, dim.getLoc(), matrix,
-                                    *dim.getConstantIndex());
+    auto replacement = mlir::tensor::DimOp::create(
+        rewriter, dim.getLoc(), matrix, *dim.getConstantIndex());
     rewriter.replaceOp(dim, replacement.getResult());
   }
 }
 
-void retargetReducedDimUsers(mlir::PatternRewriter &rewriter,
-                             mlir::Value value, mlir::Value matrix,
-                             int64_t reducedAxis) {
+void retargetReducedDimUsers(mlir::PatternRewriter &rewriter, mlir::Value value,
+                             mlir::Value matrix, int64_t reducedAxis) {
   llvm::SmallVector<mlir::tensor::DimOp> dimUsers;
   for (mlir::Operation *user : value.getUsers())
     if (auto dim = mlir::dyn_cast<mlir::tensor::DimOp>(user))
@@ -187,8 +183,8 @@ bool matchStep(mlir::hip::DivOp div, SinkhornStep &step,
 
   auto reduce = add.getLhs().getDefiningOp<mlir::hip::ReduceSumOp>();
   if (!reduce || reduce.getCtx() != div.getCtx() ||
-      reduce.getData() != div.getLhs() ||
-      reduce.getKeepdims() != 1 || reduce.getNoopWithEmptyAxes() != 0)
+      reduce.getData() != div.getLhs() || reduce.getKeepdims() != 1 ||
+      reduce.getNoopWithEmptyAxes() != 0)
     return false;
 
   auto axes = reduce.getReducedAxesAttr();
@@ -272,8 +268,7 @@ bool matchSinkhornChain(mlir::hip::DivOp root,
 
     if (!hasSingleValueUser(step.reduce.getResult(0),
                             step.add.getOperation()) ||
-        !hasSingleValueUser(step.add.getResult(0),
-                            step.div.getOperation()))
+        !hasSingleValueUser(step.add.getResult(0), step.div.getOperation()))
       return false;
 
     if (index + 1 < steps.size() &&
@@ -283,14 +278,12 @@ bool matchSinkhornChain(mlir::hip::DivOp root,
       return false;
   }
 
-  initialAdd =
-      input.getDefiningOp<mlir::hip::AddOp>();
+  initialAdd = input.getDefiningOp<mlir::hip::AddOp>();
   if (!initialAdd || initialAdd.getCtx() != root.getCtx() ||
       !isMatrixType(initialAdd.getLhs().getType()) ||
       initialAdd.getResult(0).getType() != input.getType())
     return false;
-  std::optional<uint16_t> initialEpsilon =
-      getF16SplatBits(initialAdd.getRhs());
+  std::optional<uint16_t> initialEpsilon = getF16SplatBits(initialAdd.getRhs());
   if (!initialEpsilon || *sharedEpsilon != *initialEpsilon ||
       !hasTwoValueUsers(initialAdd.getResult(0),
                         steps.front().div.getOperation(),

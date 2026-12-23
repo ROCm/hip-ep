@@ -61,9 +61,7 @@ def _make_dynamic_topk_model(
     out_shape[axis] = None
     X = helper.make_tensor_value_info("x", np_to_onnx_type(dtype), list(x_shape))
     k = helper.make_tensor_value_info("k", np_to_onnx_type(np.int64), [1])
-    values = helper.make_tensor_value_info(
-        "values", np_to_onnx_type(dtype), out_shape
-    )
+    values = helper.make_tensor_value_info("values", np_to_onnx_type(dtype), out_shape)
     indices = helper.make_tensor_value_info(
         "indices", np_to_onnx_type(np.int64), out_shape
     )

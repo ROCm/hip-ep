@@ -143,9 +143,7 @@ def _ranked_dynamic_empty_slice_shape_model():
         numpy_helper.from_array(np.array([2], dtype=np.int64), "steps"),
     ]
     nodes = [
-        helper.make_node(
-            "Slice", ["x", "starts", "ends", "axes", "steps"], ["sliced"]
-        ),
+        helper.make_node("Slice", ["x", "starts", "ends", "axes", "steps"], ["sliced"]),
         helper.make_node("Shape", ["sliced"], ["sliced_shape"]),
     ]
     return make_model_from_nodes(
@@ -163,12 +161,8 @@ def _dynamic_k1_slice_model(shape, dtype, index_dtype):
     axes = helper.make_tensor_value_info("axes", index_dtype, [1])
     steps = helper.make_tensor_value_info("steps", index_dtype, [1])
     output = helper.make_tensor_value_info("y", dtype, [None] * len(shape))
-    node = helper.make_node(
-        "Slice", ["x", "starts", "ends", "axes", "steps"], ["y"]
-    )
-    return make_model_from_nodes(
-        [node], [x, starts, ends, axes, steps], [output]
-    )
+    node = helper.make_node("Slice", ["x", "starts", "ends", "axes", "steps"], ["y"])
+    return make_model_from_nodes([node], [x, starts, ends, axes, steps], [output])
 
 
 class TestSliceRuntimeBounds:
