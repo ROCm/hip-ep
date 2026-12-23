@@ -1051,14 +1051,14 @@ int wrap_skip_rms_norm_q8_1(RuntimeState *state, const float *input,
   return 0;
 }
 
-int wrap_row_program(RuntimeState *state, const float *const *rows,
+int wrap_row_program(RuntimeState *state, const void *const *rows,
                      const float *const *vectors, void *const *outputs,
                      const int32_t *code, int64_t row_inputs,
                      int64_t vector_count, int64_t output_count,
                      int64_t instructions, int64_t registers,
-                     int64_t rows_count, int64_t K) {
+                     int64_t rows_count, int64_t K, int64_t half_rows) {
   (void)rows, (void)vectors, (void)code, (void)row_inputs, (void)vector_count,
-      (void)registers;
+      (void)registers, (void)half_rows;
   if (!state || !outputs)
     return -1;
   MOCK_PRINT("[MOCK] wrap_row_program(rows=%lld, K=%lld, outputs=%lld, "

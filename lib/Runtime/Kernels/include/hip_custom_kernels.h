@@ -5812,22 +5812,26 @@ HIP_KERNEL_API int hip_kquant_moe_glu_fused_f32(
     float alpha, float beta, float limit, void *device_error_flag);
 
 /* A row program (hip.row_program): `rows_count` rows of K values (K a
- * multiple of 32), each run through `instructions` instructions of 4 int32
- * (`code`: opcode, destination, a, b) on `registers` row registers and
- * HIP_ROW_PROGRAM_MAX_SCALARS scalar slots:
- *   LOAD d, i          register d = row of rows[i]
+ * multiple of 32 when the program stores Q8_1), each run through
+ * `instructions` instructions of 4 int32 (`code`: opcode, destination, a, b)
+ * on `registers` row registers and HIP_ROW_PROGRAM_MAX_SCALARS scalar slots:
+ *   LOAD d, i          register d = row of rows[i] (F16 when bit i of
+ *                      `half_rows` is set, F32 otherwise)
  *   RMS s, r, eps      scalar s = 1 / sqrt(mean(r^2) + eps) (eps's F32 bits)
+ *   CENTER d, r        d = r - mean(r)
  *   SCALE d, r, s      d = r * scalar s
  *   MUL_VECTOR d, r, v d = r * vectors[v] (K values)
  *   MUL_SCALAR d, r, v d = r * vectors[v][0]
  *   ADD_VECTOR d, r, v d = r + vectors[v] (K values)
  *   ADD d, r, q / MUL  d = r + q / r * q
+ *   GELU d, r, tanh    d = GELU(r), its tanh form when `tanh` is 1
  *   STORE o, r         outputs[o] (F32 rows) = r
+ *   STORE_F16 o, r     outputs[o] (F16 rows) = r rounded to F16
  *   STORE_Q8 o, r      outputs[o] (Q8_1 rows) = r quantized, as
  *                      hip_quantize_q8_1 quantizes it. */
 /* (hip/row_program_abi.h: the opcodes and limits.) */
-HIP_KERNEL_API int hip_row_program(void *stream, const float *const *rows,
-                                   int row_count_inputs,
+HIP_KERNEL_API int hip_row_program(void *stream, const void *const *rows,
+                                   int row_count_inputs, int half_rows,
                                    const float *const *vectors,
                                    int vector_count, void *const *outputs,
                                    int output_count, const int32_t *code,

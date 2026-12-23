@@ -2467,13 +2467,14 @@ int wrap_quantize_q8_1(RuntimeState *state, const float *activation,
 
 // hip.row_program (hip_custom_kernels.h, hip_row_program): the rows', the
 // vectors' and the outputs' pointers as arrays, `instructions` instructions
-// of 4 int32 at `code`, on `rows_count` rows of K values.
-int wrap_row_program(RuntimeState *state, const float *const *rows,
+// of 4 int32 at `code`, on `rows_count` rows of K values; bit i of
+// `half_rows` set when rows[i] holds F16 values.
+int wrap_row_program(RuntimeState *state, const void *const *rows,
                      const float *const *vectors, void *const *outputs,
                      const int32_t *code, int64_t row_inputs,
                      int64_t vector_count, int64_t output_count,
                      int64_t instructions, int64_t registers,
-                     int64_t rows_count, int64_t K);
+                     int64_t rows_count, int64_t K, int64_t half_rows);
 
 // hip.quantize_q8_1_row_scaled: `rows` rows [K], each divided by its divisor
 // (hip_custom_kernels.h, hip_quantize_q8_1_row_scaled) into Q8_1, and the

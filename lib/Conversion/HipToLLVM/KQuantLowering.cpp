@@ -264,6 +264,15 @@ static Value pointerArray(ConversionPatternRewriter &rewriter, Location loc,
 /// The row pointers, vector pointers and output pointers as stack arrays,
 /// the code as a constant global, the rows (the first output's leading
 /// extents) and K.
+/// Bit i set when the row program's rows[i] holds F16 values.
+int64_t halfRowsMask(RowProgramOp op) {
+  int64_t mask = 0;
+  for (auto [index, row] : llvm::enumerate(op.getRows()))
+    if (cast<ShapedType>(row.getType()).getElementType().isF16())
+      mask |= int64_t{1} << index;
+  return mask;
+}
+
 struct RowProgramOpLowering : public ConvertOpToLLVMPattern<RowProgramOp> {
   using ConvertOpToLLVMPattern::ConvertOpToLLVMPattern;
 
@@ -312,7 +321,8 @@ struct RowProgramOpLowering : public ConvertOpToLLVMPattern<RowProgramOp> {
                         createI64(rewriter, loc, outputs.size()),
                         createI64(rewriter, loc, op.getCode().size() / 4),
                         createI64(rewriter, loc, op.getRegisters()), rowCount,
-                        createI64(rewriter, loc, op.getK())},
+                        createI64(rewriter, loc, op.getK()),
+                        createI64(rewriter, loc, halfRowsMask(op))},
                        rewriter);
   }
 };

@@ -1065,9 +1065,12 @@ def Hip_MatmulOp : Hip_DpsOp_WithInfer<"matmul", "Output", [OpStateOpInterface]>
 
     `constant_b`: B is the same data for the whole session (a model's
     weight), so the runtime may keep what it derives from B (a narrower copy
-    that holds the same values) with the op's state. Such a product, and one
-    of mixed element types, takes `wrap_dense_weight_matmul`, which reads a
-    weight as stored for a few rows and otherwise makes hipBLASLt's call.
+    that holds the same values) with the op's state. Such a product of f32
+    rows, and one of mixed element types, takes `wrap_dense_weight_matmul`,
+    which reads a weight as stored for a few rows and otherwise makes
+    hipBLASLt's call; f16 rows by a constant f16 B (an encoder's product,
+    its rows' neighbours reading and writing f16) take hipBLASLt's f16
+    product as any f16 hip.matmul does.
 
     ```mlir
     hip.matmul(%ctx) ins(%x, %w : memref<1x1x?x2048xf32>,
@@ -1105,9 +1108,15 @@ def Hip_MatmulOp : Hip_DpsOp_WithInfer<"matmul", "Output", [OpStateOpInterface]>
           ::llvm::cast<::mlir::ShapedType>(getB().getType()).getElementType();
       return a.isF32() && (b.isF16() || b.isBF16());
     }
-    /// A product by a dense weight (wrap_dense_weight_matmul): a constant B,
-    /// or one of half precision by f32 rows.
-    bool isDenseWeightProduct() { return getConstantB() || hasWidenedB(); }
+    /// A product by a dense weight (wrap_dense_weight_matmul): f32 rows by a
+    /// constant B, or by one of half precision. (Half-precision rows by a
+    /// half-precision B are hipBLASLt's product as they are.)
+    bool isDenseWeightProduct() {
+      return hasWidenedB() ||
+             (getConstantB() && ::llvm::cast<::mlir::ShapedType>(getA().getType())
+                                    .getElementType()
+                                    .isF32());
+    }
     ::mlir::Value generateOpStateInit(::mlir::OpBuilder &builder,
                                       ::mlir::Location loc,
                                       ::mlir::Value statePtr, int32_t slot) {
@@ -8832,13 +8841,15 @@ def Hip_RowProgramOp : Hip_DpsOp_AutoReify<"row_program",
   let description = [{
     Runs `code` (hip_row_program's instructions, 4 i32 each: an opcode, a
     destination and two operands; hip_custom_kernels.h) on each row of K
-    values: F32 `rows` (each `[..., K]`, the same rows) loaded into
-    `registers` row registers, RMS norms into scalar slots, products and
-    sums with F32 `vectors` (K values, or one), and stores into `outputs` -
-    F32 rows `[..., K]`, or Q8_1 rows `[..., (K / 32) * 36]` (`ui8`). A
-    sandwich norm's chain of norms, adds and scales and the next norm's
-    quantization, which `convert-ggml-to-hip` gathers from the ops that
-    compute them.
+    values: F32 or F16 `rows` (each `[..., K]`, the same rows) loaded into
+    `registers` row registers as F32, RMS norms into scalar slots, centering
+    on the mean, products and sums with F32 `vectors` (K values, or one),
+    GELU, and stores into `outputs` - F32 or F16 rows `[..., K]`, or Q8_1
+    rows `[..., (K / 32) * 36]` (`ui8`, K a multiple of 32). A sandwich
+    norm's chain of norms, adds and scales and the next norm's quantization,
+    or an encoder block's bias, residual, GELU and layer norm around its
+    half-precision products, which `convert-ggml-to-hip` gathers from the ops
+    that compute them.
   }];
   let arguments = (ins
     Hip_ContextType:$ctx,
