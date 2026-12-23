@@ -106,6 +106,23 @@ def Ggml_RmsNormOp : Ggml_Op<"rms_norm", [Pure]> {
   ];
 }
 
+def Ggml_NormOp : Ggml_Op<"norm", [Pure]> {
+  let summary = "Apply unscaled layer normalization along GGML dimension zero";
+  let description = [{
+    GGML's NORM (`ggml_norm`): each row less its mean, over the square root of
+    its variance plus `epsilon`. A model's scale and bias follow as MUL and
+    ADD.
+  }];
+  let arguments = (ins AnyRankedTensor:$input, F32Attr:$epsilon);
+  let results = (outs AnyRankedTensor:$result);
+
+  let ggmlOperation = "NORM";
+  let ggmlParameters = "LayerNormParameters";
+  let ggmlSources = [
+    FromF32<"epsilon", 0>
+  ];
+}
+
 def Ggml_MulMatOp : Ggml_Op<"mul_mat", [Pure]> {
   let summary = "Apply GGML matrix multiplication with repeated batch axes";
   let arguments = (ins
@@ -518,6 +535,137 @@ def Ggml_Pool1dOp : Ggml_Op<"pool_1d", [Pure]> {
   ];
 }
 
+def Ggml_Pool2dOp : Ggml_Op<"pool_2d", [Pure]> {
+  let summary = "A reduction of windows over GGML dimensions zero and one";
+  let description = [{
+    GGML's POOL_2D (`ggml_pool_2d`): windows of `kernel0` by `kernel1`
+    elements, `stride0` and `stride1` apart, of dimensions zero and one padded
+    by `padding0` and `padding1` on both sides, each reduced to its maximum or
+    its average over the whole window; dimensions two and three are carried
+    through. Dimension d of the result is GGML's `(extent + 2 * padding -
+    kernel) / stride + 1`.
+  }];
+  let arguments = (ins
+    AnyRankedTensor:$input,
+    Ggml_PoolKindAttr:$pool_kind,
+    I64Attr:$kernel0,
+    I64Attr:$kernel1,
+    I64Attr:$stride0,
+    I64Attr:$stride1,
+    I64Attr:$padding0,
+    I64Attr:$padding1
+  );
+  let results = (outs AnyRankedTensor:$result);
+
+  let ggmlOperation = "POOL_2D";
+  let ggmlParameters = "Pool2dParameters";
+  let ggmlSources = [
+    FromI32Enum<"pool_kind", 0, "pool_kind_name", "poolKind">,
+    FromI32<"kernel0", 1>,
+    FromI32<"kernel1", 2>,
+    FromI32<"stride0", 3>,
+    FromI32<"stride1", 4>,
+    FromI32<"padding0", 5>,
+    FromI32<"padding1", 6>
+  ];
+}
+
+def Ggml_UpscaleOp : Ggml_Op<"upscale", [Pure]> {
+  let summary = "An interpolation to the result's extents";
+  let description = [{
+    GGML's UPSCALE (`ggml_interpolate`): the input resampled to the result's
+    extents, which whoever built the graph chose. `mode`'s low byte is GGML's
+    scale mode (nearest, bilinear, bicubic), its higher bits its flags (align
+    corners, antialias).
+  }];
+  let arguments = (ins AnyRankedTensor:$input, I64Attr:$mode);
+  let results = (outs AnyRankedTensor:$result);
+
+  let ggmlOperation = "UPSCALE";
+  let ggmlParameters = "UpscaleParameters";
+  let ggmlSources = [
+    FromI32<"mode", 0>
+  ];
+}
+
+def Ggml_Im2colOp : Ggml_Op<"im2col", [Pure]> {
+  let summary = "Each window of an image as a column";
+  let description = [{
+    GGML's IM2COL (`ggml_im2col`): for each window of a convolution of the
+    `image` [width, height, channels, batch] by a kernel of `kernel`'s extents
+    [kernel width, kernel height, channels, outputs] - `stride*`,
+    `padding*` and `dilation*` apart along dimensions zero and one - the
+    window's elements in a row [channels * kernel height * kernel width]. The
+    result is [that row, output width, output height, batch] (`two_d`; a 1-D
+    im2col is not lowered). Only `kernel`'s extents are read.
+  }];
+  let arguments = (ins
+    AnyRankedTensor:$kernel,
+    AnyRankedTensor:$image,
+    I64Attr:$stride0,
+    I64Attr:$stride1,
+    I64Attr:$padding0,
+    I64Attr:$padding1,
+    I64Attr:$dilation0,
+    I64Attr:$dilation1,
+    BoolAttr:$two_d
+  );
+  let results = (outs AnyRankedTensor:$result);
+
+  // The image has the kernel's channels.
+  let extraClassDeclaration = [{
+    void constrainOperands(::mlir::ggml::ShapeConstraints &constraints);
+  }];
+
+  let ggmlOperation = "IM2COL";
+  let ggmlParameters = "Im2colParameters";
+  let ggmlSources = [
+    FromI32<"stride0", 0>,
+    FromI32<"stride1", 1>,
+    FromI32<"padding0", 2>,
+    FromI32<"padding1", 3>,
+    FromI32<"dilation0", 4>,
+    FromI32<"dilation1", 5>,
+    FromI32Flag<"two_d", 6>
+  ];
+}
+
+def Ggml_Conv2dDwOp : Ggml_Op<"conv_2d_dw", [Pure]> {
+  let summary = "A direct depthwise 2-D convolution";
+  let description = [{
+    GGML's CONV_2D_DW (`ggml_conv_2d_dw_direct`): each channel of the input
+    [W, H, C, N] convolved with its own kernel of the kernel [KW, KH, 1, C],
+    with GGML's strides, paddings and dilations, to [OW, OH, C, N] where
+    OW is `(W + 2 * pad_w - dilation_w * (KW - 1) - 1) / stride_w + 1` (OH
+    alike).
+  }];
+  let arguments = (ins
+    AnyRankedTensor:$kernel,
+    AnyRankedTensor:$input,
+    I64Attr:$stride_w,
+    I64Attr:$stride_h,
+    I64Attr:$pad_w,
+    I64Attr:$pad_h,
+    I64Attr:$dilation_w,
+    I64Attr:$dilation_h
+  );
+  let results = (outs AnyRankedTensor:$result);
+
+  let ggmlOperation = "CONV_2D_DW";
+  let extraClassDeclaration = [{
+    void constrainOperands(::mlir::ggml::ShapeConstraints &constraints);
+  }];
+  let ggmlParameters = "Conv2dDwParameters";
+  let ggmlSources = [
+    FromI32<"stride_w", 0>,
+    FromI32<"stride_h", 1>,
+    FromI32<"pad_w", 2>,
+    FromI32<"pad_h", 3>,
+    FromI32<"dilation_w", 4>,
+    FromI32<"dilation_h", 5>
+  ];
+}
+
 def Ggml_RepeatOp : Ggml_Op<"repeat", [Pure]> {
   let summary = "The input tiled to the result's extents";
   let description = [{
@@ -616,6 +764,33 @@ def Ggml_SsmConvOp : Ggml_Op<"ssm_conv", [Pure]> {
   let results = (outs AnyRankedTensor:$result);
 
   let ggmlOperation = "SSM_CONV";
+}
+
+def Ggml_SsmScanOp : Ggml_Op<"ssm_scan", [Pure]> {
+  let summary = "A selective state-space scan (Mamba)";
+  let description = [{
+    GGML's SSM_SCAN (`ggml_ssm_scan`): each sequence continues the state row
+    `ids` names; one row of the per-token outputs, then
+    `state_snapshot_count` snapshots of each sequence's state. `a` is one
+    decay a head (Mamba-2) or one a state channel and head (Mamba-1).
+  }];
+  let arguments = (ins
+    AnyRankedTensor:$state,
+    AnyRankedTensor:$x,
+    AnyRankedTensor:$dt,
+    AnyRankedTensor:$a,
+    AnyRankedTensor:$b,
+    AnyRankedTensor:$c,
+    AnyRankedTensor:$ids,
+    I64Attr:$state_snapshot_count
+  );
+  let results = (outs AnyRankedTensor:$result);
+
+  let ggmlOperation = "SSM_SCAN";
+  let ggmlParameters = "SsmScanParameters";
+  let ggmlSources = [
+    FromI32<"state_snapshot_count", 0, "stateSnapshotCount">
+  ];
 }
 
 def Ggml_GatedDeltaNetOp : Ggml_Op<"gated_delta_net", [Pure]> {

@@ -47,11 +47,29 @@
 #include "hip_custom_kernels.h"
 #include "winograd_conv.h"
 
-// Device pass of a gfx11 instance (HIP_WINOGRAD_DEVICE_GFX11): the gfx11 WMMA
-// operand layout (vec16 fragments, permlanex16). Otherwise gfx12's (also what
-// the host pass parses; it never runs the device functions).
-#if defined(__HIP_DEVICE_COMPILE__) && HIP_WINOGRAD_DEVICE_GFX11
-#define HIP_WINOGRAD_GFX11 1
+// The WMMA operand format of the device target, by the WMMA generation and
+// not by the gfx11/gfx12 name: gfx1170-gfx1172 (gfx11-7-generic) are gfx11
+// parts with the gfx12 WMMA format. HIP_WINOGRAD_GFX11 is 1 in the device pass
+// of a target with the gfx11 format: the gfx11 WMMA operand layout (vec16
+// fragments, permlanex16). Otherwise gfx12's (also what the host pass parses;
+// it never runs the device functions).
+#if defined(__HIP_DEVICE_COMPILE__)
+#if defined(__gfx1170__) || defined(__gfx1171__) || defined(__gfx1172__) ||    \
+    defined(__gfx11_7_generic__)
+#define HIP_WINOGRAD_WMMA_GFX11 0
+#elif defined(__GFX11__)
+#define HIP_WINOGRAD_WMMA_GFX11 1
+#else
+#define HIP_WINOGRAD_WMMA_GFX11 0
+#endif
+// The build selects the same format for the slice (HIP_WINOGRAD_DEVICE_GFX11,
+// lib/Runtime/Kernels/CMakeLists.txt); a mismatch is a build error, not a
+// wrong operand layout at run time.
+#if HIP_WINOGRAD_DEVICE_ENABLED &&                                             \
+    HIP_WINOGRAD_DEVICE_GFX11 != HIP_WINOGRAD_WMMA_GFX11
+#error "HIP_WINOGRAD_DEVICE_GFX11 does not match the WMMA format of the target"
+#endif
+#define HIP_WINOGRAD_GFX11 HIP_WINOGRAD_WMMA_GFX11
 #else
 #define HIP_WINOGRAD_GFX11 0
 #endif
@@ -808,6 +826,24 @@ __device__ void winograd_conv_f23_wmma(F f, Output output, Input x, Weights u,
       (FULL_TILES or v_wok2) ? 0x05040100u : 0x0c0c0c0cu,
       v_wok3 ? 0x07060302u : 0x0c0c0c0cu};
 
+  // The lane's part of the offsets of the channels-first row loads (the
+  // packed path in the loop): its image, tile and tile row i, and the first
+  // channel of its half-wave in a block; the OOB offset for a row outside H
+  // or an inactive lane. It is never negative for a row that is loaded (the
+  // guard covers column -1; row -1 is outside H), as the descriptor's range
+  // check needs. A load of a channel past C adds that channel's plane, which
+  // can lie past the end of the buffer, to the OOB offset; the range check
+  // covers the sum of both offsets, without wrap-around, so it returns 0.
+  array<int32_t, 4> x_row_off;
+  repeat_c<4>([&](auto i) {
+    x_row_off[i] =
+        (nt_active and hi[i])
+            ? n_off + hw_off +
+                  static_cast<int32_t>(c_off * x_sh[1]) * sizeof(half) +
+                  static_cast<int>(i) * sh_b
+            : oob_byte;
+  });
+
   for (index_int cb = cb_start; cb < cb_end; ++cb) {
     const index_int c_base = cb * CB;
 
@@ -844,17 +880,37 @@ __device__ void winograd_conv_f23_wmma(F f, Output output, Input x, Weights u,
         // transform runs on those words: each half sees the same
         // operands as the single-channel transform (bit-identical),
         // and its outputs are the B operand words.
+        //
+        // The offset of a load is the lane's part (its tile, the tile row
+        // and its half-wave's first channel of the block: x_row_off, the
+        // same in every block) plus the channel's plane, which is the same
+        // on every lane and goes in the load's scalar offset: the 32 loads
+        // need no per-lane offset of their own. A row outside H or an
+        // inactive lane has the OOB offset as its lane part; without C16 a
+        // channel past C takes it per load.
         array<array<array<vec<uint32_t, 2>, 4>, 8>, v_chunks> raw;
         repeat_c<v_chunks>([&](auto vc_val) {
           constexpr index_int vc = vc_val;
+          const index_int c0 = c_base + vc * 16;
+          // The channels of the lane's chunk below C: ci < c_left.
+          const int32_t c_left =
+              static_cast<int32_t>(in_c) - static_cast<int32_t>(c0 + c_off);
           repeat_c<8>([&](auto ci_val) {
-            const int32_t off = channel_off(vc, ci_val);
+            constexpr int32_t ci = ci_val;
+            const bool active = C16 or ci < c_left;
+            const int32_t plane_off =
+                static_cast<int32_t>((c0 + index_int{ci_val}) * x_sh[1]) *
+                sizeof(half);
             repeat_c<4>([&](auto i) {
-              const int32_t row_off =
-                  hi[i] ? off + static_cast<int>(i) * sh_b : oob_byte;
-              raw[vc][ci_val][i] =
-                  __builtin_amdgcn_raw_buffer_load_b64(x_rsrc, row_off, 0, 0);
+              raw[vc][ci_val][i] = __builtin_amdgcn_raw_buffer_load_b64(
+                  x_rsrc, active ? x_row_off[i] : oob_byte, plane_off, 0);
             });
+            // Keep the loads in channel order: a channel's 4 rows are
+            // adjacent in memory, the planes are far apart. Without the
+            // empty statement the compiler groups the loads by lane offset,
+            // that is by row across the channels, which is slower on large
+            // planes (timed on gfx1151).
+            asm volatile("");
           });
         });
         repeat_c<v_chunks>([&](auto vc_val) {

@@ -97,6 +97,11 @@ public:
   void add_cpu_profile(const char *name, double cpu_start_us,
                        double cpu_ms) const;
 
+  // Returns 1 for an active mirror, 0 if disabled, -1 on failure. Passing
+  // nullptr discards unsubmitted rows and drains any deferred copies.
+  int kv_mirror_begin(const void *table) const;
+  int kv_mirror_finish() const;
+
   // Diagnostic-only accessor: returns the hipStream_t used by
   // inference_compute, as a void*.  Relies on RuntimeState
   // (lib/Runtime/runtime_state_internal.h) keeping hipStream_t as its first
@@ -158,6 +163,12 @@ private:
   // resolve-once / null-when-absent contract as flush_op_profile_fn_ above.
   using AddCpuProfileFn = void (*)(void *, const char *, double, double);
   AddCpuProfileFn add_cpu_profile_fn_;
+
+  // Optional paired hooks; never submit copies without a finish hook.
+  using KvMirrorBeginFn = int (*)(void *, const void *);
+  using KvMirrorFinishFn = int (*)(void *);
+  KvMirrorBeginFn kv_mirror_begin_fn_;
+  KvMirrorFinishFn kv_mirror_finish_fn_;
 };
 
 } // namespace mlir_compilation::customop

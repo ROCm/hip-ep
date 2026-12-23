@@ -17,4 +17,15 @@ module {
     %out = torch.aten.argmax %input, %axis, %keep : !torch.vtensor<[2,3],f32>, !torch.int, !torch.bool -> !torch.vtensor<[2],si64>
     return %out : !torch.vtensor<[2],si64>
   }
+
+  // Integer data, such as token ids, uses the same kernel.
+  // CHECK-LABEL: func.func @integer(
+  // CHECK: hip.arg_max({{.*}}) ins({{.*}} : tensor<2x3xi32>) outs({{.*}} : tensor<2x1xi64>) {axis = 1 : i64} : tensor<2x1xi64>
+  // CHECK-NOT: torch.
+  func.func @integer(%input: !torch.vtensor<[2,3],si32>) -> !torch.vtensor<[2,1],si64> {
+    %axis = torch.constant.int 1
+    %keep = torch.constant.bool true
+    %out = torch.aten.argmax %input, %axis, %keep : !torch.vtensor<[2,3],si32>, !torch.int, !torch.bool -> !torch.vtensor<[2,1],si64>
+    return %out : !torch.vtensor<[2,1],si64>
+  }
 }
