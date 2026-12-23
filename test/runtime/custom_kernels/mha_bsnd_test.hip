@@ -21,16 +21,25 @@ bool check(hipError_t status, const char *op) {
 
 // The EP owns its output allocation. Exercise the launchers directly so a
 // stray last vector store cannot hide beyond the logical end of the tensor.
-bool checkStores(int d, bool perHead) {
-  constexpr int batch = 2, heads = 3, sq = 129;
+bool checkStores(int sq, int skv, int d, bool perHead) {
+  constexpr int batch = 2, heads = 3;
   constexpr int guard = 32; // halves, preserving 16-byte alignment
   const int hidden = heads * d;
   const int count = batch * sq * hidden;
   const size_t bytes = (count + 2 * guard) * sizeof(uint16_t);
-  std::vector<uint16_t> values(batch * hidden);
-  // One key: every query must reproduce these distinct normal fp16 bit patterns.
-  for (size_t i = 0; i < values.size(); ++i)
-    values[i] = static_cast<uint16_t>(0x3000 + i);
+  // All scores are zero and every key of a head has the same V. With a
+  // power-of-two key count its mean is exact. Distinct batches, heads and
+  // channels expose layout errors without a quadratic host reference.
+  std::vector<uint16_t> values(batch * skv * hidden);
+  for (int b = 0; b < batch; ++b)
+    for (int h = 0; h < heads; ++h)
+      for (int j = 0; j < skv; ++j) {
+        const int row = b * skv * heads +
+                        (perHead ? h * skv + j : j * heads + h);
+        for (int x = 0; x < d; ++x)
+          values[row * d + x] =
+              static_cast<uint16_t>(0x3000 + b * hidden + h * d + x);
+      }
   const size_t kvBytes = values.size() * sizeof(uint16_t);
   DeviceBuffer q(count * sizeof(uint16_t)), k(kvBytes), v(kvBytes), out(bytes);
   if (!check(hipMemset(q.get(), 0, count * sizeof(uint16_t)), "zero Q") ||
@@ -47,22 +56,24 @@ bool checkStores(int d, bool perHead) {
       return false;
     auto *output = static_cast<uint16_t *>(out.get()) + guard + shift;
     const int rc = launch(nullptr, q.get(), k.get(), v.get(), output, batch,
-                          heads, sq, 1, d, 1.0f);
+                          heads, sq, skv, d, 1.0f);
     // A two-byte displacement must decline without touching any output.
     if (rc != (shift ? 1 : 0) ||
         !check(hipMemcpy(result.data(), out.get(), bytes, hipMemcpyDeviceToHost),
                "read guarded output")) {
-      std::fprintf(stderr, "d=%d perHead=%d shift=%d rc=%d\n", d, perHead,
-                   shift, rc);
+      std::fprintf(stderr, "Q=%d K=%d d=%d perHead=%d shift=%d rc=%d\n", sq,
+                   skv, d, perHead, shift, rc);
       return false;
     }
     for (int i = -guard; i < count + guard; ++i) {
       uint16_t expected = 0xffff;
       if (!shift && i >= 0 && i < count)
-        expected = values[(i / (sq * hidden)) * hidden + i % hidden];
+        expected = static_cast<uint16_t>(0x3000 + (i / (sq * hidden)) * hidden +
+                                         i % hidden);
       if (result[i + guard] != expected) {
-        std::fprintf(stderr, "d=%d perHead=%d shift=%d mismatch at half %d\n",
-                     d, perHead, shift, i);
+        std::fprintf(stderr,
+                     "Q=%d K=%d d=%d perHead=%d shift=%d mismatch at half %d\n",
+                     sq, skv, d, perHead, shift, i);
         return false;
       }
     }
@@ -78,9 +89,13 @@ int main() {
     return 77;
   if (device < 0 || !check(hipSetDevice(device), "hipSetDevice"))
     return 1;
-  for (bool perHead : {false, true})
+  for (bool perHead : {false, true}) {
     for (int d = 8; d <= 160; d += 8)
-      if (!checkStores(d, perHead))
+      if (!checkStores(129, 1, d, perHead))
         return 1;
+    if (!checkStores(4097, 4096, 40, perHead) ||
+        !checkStores(512, 512, 128, perHead))
+      return 1;
+  }
   return 0;
 }

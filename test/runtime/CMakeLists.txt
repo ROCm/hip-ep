@@ -66,6 +66,14 @@ target_include_directories(test-residency-budget PRIVATE
 add_test(NAME ResidencyBudgetUnitTest COMMAND test-residency-budget)
 set_target_properties(test-residency-budget PROPERTIES FOLDER "runtime-tests")
 
+# Exercise the production BSND tile selection without a HIP device or SDK.
+add_executable(test-mha-bsnd-dispatch test_mha_bsnd_dispatch.cpp)
+target_compile_features(test-mha-bsnd-dispatch PRIVATE cxx_std_17)
+target_include_directories(test-mha-bsnd-dispatch PRIVATE
+    ${CMAKE_SOURCE_DIR}/lib/Runtime/Kernels/include)
+add_test(NAME MhaBsndDispatchUnitTest COMMAND test-mha-bsnd-dispatch)
+set_target_properties(test-mha-bsnd-dispatch PROPERTIES FOLDER "runtime-tests")
+
 # GQA offline autotune tests are GPU-free: they link the real embedded table
 # (lut/gfx1151.fb) and drive the same resolver that ships in
 # custom_kernels_<arch>, through the exported extern "C" shims. The resolver's
