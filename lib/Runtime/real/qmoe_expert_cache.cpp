@@ -484,8 +484,11 @@ size_t reclaim(RuntimeState *state, size_t bytes) {
   if (victim < 0) {
     return 0;
   }
-  // Earlier calls' kernels and slot uploads may still use the pool.
-  if (state->stream && hipStreamSynchronize(state->stream) != hipSuccess) {
+  // Earlier calls' kernels and slot uploads may still use the pool. Uploads
+  // run on copy_stream, which the state stream does not wait on after a
+  // failed prepare.
+  if ((state->stream && hipStreamSynchronize(state->stream) != hipSuccess) ||
+      (c->copy_stream && hipStreamSynchronize(c->copy_stream) != hipSuccess)) {
     return 0;
   }
   Pool &pool = c->pools[victim];
