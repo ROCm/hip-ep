@@ -8,8 +8,8 @@
 
 module {
   func.func @main(%arg0: !torch.vtensor<[1,3],f32>) -> !torch.vtensor<[1,3],f32> {
-    // expected-error@+1 {{failed to legalize operation 'torch.aten.expm1'}}
-    %0 = torch.aten.expm1 %arg0 : !torch.vtensor<[1,3],f32> -> !torch.vtensor<[1,3],f32>
+    // expected-error@+1 {{failed to legalize operation 'torch.aten.erfinv'}}
+    %0 = torch.aten.erfinv %arg0 : !torch.vtensor<[1,3],f32> -> !torch.vtensor<[1,3],f32>
     return %0 : !torch.vtensor<[1,3],f32>
   }
 }

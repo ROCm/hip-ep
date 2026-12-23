@@ -556,6 +556,283 @@ class ThresholdLowering : public OpConversionPattern<Torch::AtenThresholdOp> {
   }
 };
 
+// Base-2 and base-10 logarithms and the exponential forms scale or shift the
+// natural ones. exp(v) - 1 stands in for expm1 and so loses the digits that
+// expm1 keeps for small |v|.
+enum class MathForm { Log2, Log10, Exp2, Expm1, Tan, Sinh, Cosh };
+
+template <typename TorchOp, MathForm Form>
+class MathFormLowering : public OpConversionPattern<TorchOp> {
+  using Base = OpConversionPattern<TorchOp>;
+  using Base::Base;
+  LogicalResult
+  matchAndRewrite(TorchOp op, typename Base::OpAdaptor,
+                  ConversionPatternRewriter &rewriter) const override {
+    constexpr double kLn2 = 0.69314718055994530942;
+    constexpr double kLn10 = 2.30258509299404568402;
+    Location loc = op.getLoc();
+    auto type = cast<Torch::ValueTensorType>(op.getType());
+    Value x = op.getSelf();
+    auto scale = [&](Value value, double factor) -> Value {
+      return Torch::AtenMulScalarOp::create(rewriter, loc, type, value,
+                                            torchFloat(rewriter, loc, factor));
+    };
+    if constexpr (Form == MathForm::Log2 || Form == MathForm::Log10) {
+      Value natural = Torch::AtenLogOp::create(rewriter, loc, type, x);
+      rewriter.replaceOp(
+          op,
+          scale(natural, Form == MathForm::Log2 ? 1.0 / kLn2 : 1.0 / kLn10));
+    } else if constexpr (Form == MathForm::Exp2) {
+      rewriter.replaceOpWithNewOp<Torch::AtenExpOp>(op, type, scale(x, kLn2));
+    } else if constexpr (Form == MathForm::Expm1) {
+      Value grown = Torch::AtenExpOp::create(rewriter, loc, type, x);
+      rewriter.replaceOpWithNewOp<Torch::AtenSubScalarOp>(
+          op, type, grown, torchFloat(rewriter, loc, 1.0),
+          torchInt(rewriter, loc, 1));
+    } else if constexpr (Form == MathForm::Tan) {
+      Value sine = Torch::AtenSinOp::create(rewriter, loc, type, x);
+      Value cosine = Torch::AtenCosOp::create(rewriter, loc, type, x);
+      rewriter.replaceOpWithNewOp<Torch::AtenDivTensorOp>(op, type, sine,
+                                                          cosine);
+    } else {
+      // sinh and cosh are half the difference and the sum of exp(x), exp(-x).
+      Value up = Torch::AtenExpOp::create(rewriter, loc, type, x);
+      Value down = Torch::AtenExpOp::create(
+          rewriter, loc, type,
+          Torch::AtenNegOp::create(rewriter, loc, type, x));
+      Value combined =
+          Form == MathForm::Sinh
+              ? Value(Torch::AtenSubTensorOp::create(
+                    rewriter, loc, type, up, down, torchInt(rewriter, loc, 1)))
+              : Value(Torch::AtenAddTensorOp::create(
+                    rewriter, loc, type, up, down, torchInt(rewriter, loc, 1)));
+      rewriter.replaceOp(op, scale(combined, 0.5));
+    }
+    return success();
+  }
+};
+
+// isinf(x) is isposinf(x) or isneginf(x).
+class IsInfLowering : public OpConversionPattern<Torch::AtenIsinfOp> {
+  using OpConversionPattern::OpConversionPattern;
+  LogicalResult
+  matchAndRewrite(Torch::AtenIsinfOp op, OpAdaptor,
+                  ConversionPatternRewriter &rewriter) const override {
+    Location loc = op.getLoc();
+    auto type = cast<Torch::ValueTensorType>(op.getType());
+    Value positive =
+        Torch::AtenIsposinfOp::create(rewriter, loc, type, op.getSelf());
+    Value negative =
+        Torch::AtenIsneginfOp::create(rewriter, loc, type, op.getSelf());
+    rewriter.replaceOpWithNewOp<Torch::AtenLogicalOrOp>(op, type, positive,
+                                                        negative);
+    return success();
+  }
+};
+
+// nan_to_num replaces NaN, +inf and -inf, by default with 0 and the largest
+// finite values of the dtype. All three masks come from the input, so a
+// replacement is never mistaken for a value to replace.
+class NanToNumLowering : public OpConversionPattern<Torch::AtenNanToNumOp> {
+  using OpConversionPattern::OpConversionPattern;
+  LogicalResult
+  matchAndRewrite(Torch::AtenNanToNumOp op, OneToNOpAdaptor,
+                  ConversionPatternRewriter &rewriter) const override {
+    auto type = cast<Torch::ValueTensorType>(op.getType());
+    Type element = type.getDtype();
+    double largest = element.isF16()    ? 65504.0
+                     : element.isBF16() ? 3.3895313892515355e+38
+                                        : 3.4028234663852886e+38;
+    if (!isa<FloatType>(element))
+      return rewriter.notifyMatchFailure(op, "requires a floating-point input");
+    auto read = [&](Value operand, double fallback, double &out) {
+      if (isa<Torch::NoneType>(operand.getType())) {
+        out = fallback;
+        return true;
+      }
+      return matchPattern(operand, Torch::m_TorchConstantFloat(&out));
+    };
+    double nan, positive, negative;
+    if (!read(op.getNan(), 0.0, nan) ||
+        !read(op.getPosinf(), largest, positive) ||
+        !read(op.getNeginf(), -largest, negative))
+      return rewriter.notifyMatchFailure(op, "requires constant replacements");
+    Location loc = op.getLoc();
+    Type bool1 = rewriter.getI1Type();
+    Value x = op.getSelf();
+    auto fill = [&](Value value, Value mask, double with) -> Value {
+      return Torch::AtenMaskedFillScalarOp::create(
+          rewriter, loc, type, value, mask, torchFloat(rewriter, loc, with));
+    };
+    Value isNan =
+        Torch::AtenIsnanOp::create(rewriter, loc, withDtype(type, bool1), x);
+    Value isPositive =
+        Torch::AtenIsposinfOp::create(rewriter, loc, withDtype(type, bool1), x);
+    Value isNegative =
+        Torch::AtenIsneginfOp::create(rewriter, loc, withDtype(type, bool1), x);
+    Value result = fill(fill(fill(x, isNan, nan), isPositive, positive),
+                        isNegative, negative);
+    rewriter.replaceOp(op, result);
+    return success();
+  }
+};
+
+// where(c, x, s) and where(c, s, x) with a Python scalar s are masked fills of
+// x, so the scalar is never expanded to a tensor.
+template <typename TorchOp, bool ScalarOther>
+class WhereScalarLowering : public OpConversionPattern<TorchOp> {
+  using Base = OpConversionPattern<TorchOp>;
+  using Base::Base;
+  LogicalResult
+  matchAndRewrite(TorchOp op, typename Base::OneToNOpAdaptor,
+                  ConversionPatternRewriter &rewriter) const override {
+    Location loc = op.getLoc();
+    auto type = cast<Torch::ValueTensorType>(op.getType());
+    Value tensor, scalar;
+    if constexpr (ScalarOther) {
+      tensor = op.getSelf();
+      scalar = op.getOther();
+    } else {
+      tensor = op.getOther();
+      scalar = op.getSelf();
+    }
+    // The mask may only broadcast to the tensor, not the other way round.
+    if (tensor.getType() != Type(type))
+      return rewriter.notifyMatchFailure(
+          op, "requires the tensor operand to have the result shape");
+    Value mask = op.getCondition();
+    if constexpr (ScalarOther)
+      mask = Torch::AtenLogicalNotOp::create(
+          rewriter, loc, cast<Torch::ValueTensorType>(mask.getType()), mask);
+    rewriter.template replaceOpWithNewOp<Torch::AtenMaskedFillScalarOp>(
+        op, type, tensor, mask, scalar);
+    return success();
+  }
+};
+
+// maximum and minimum keep a NaN of either operand, as PyTorch does, which
+// the kernel's compare-and-select does not for the first one. fmax and fmin
+// ignore a NaN instead and return the other operand.
+enum class Extremum { Maximum, Minimum, FMax, FMin };
+
+template <typename TorchOp, Extremum Kind>
+class TensorExtremumLowering : public OpConversionPattern<TorchOp> {
+  using Base = OpConversionPattern<TorchOp>;
+  using Base::Base;
+  LogicalResult
+  matchAndRewrite(TorchOp op, typename Base::OneToNOpAdaptor,
+                  ConversionPatternRewriter &rewriter) const override {
+    Location loc = op.getLoc();
+    auto type = cast<Torch::ValueTensorType>(op.getType());
+    auto operandType = dyn_cast<Torch::ValueTensorType>(op.getSelf().getType());
+    if (!type.hasDtype() || !isa<FloatType>(type.getDtype()) || !operandType ||
+        !operandType.hasDtype())
+      return rewriter.notifyMatchFailure(op, "requires floating-point tensors");
+    Value a = op.getSelf(), b = op.getOther();
+    constexpr bool greater =
+        Kind == Extremum::Maximum || Kind == Extremum::FMax;
+    auto bool1 = withDtype(type, rewriter.getI1Type());
+    Value preferFirst =
+        greater
+            ? Value(Torch::AtenGtTensorOp::create(rewriter, loc, bool1, a, b))
+            : Value(Torch::AtenLtTensorOp::create(rewriter, loc, bool1, a, b));
+    Value chosen =
+        Torch::AtenWhereSelfOp::create(rewriter, loc, type, preferFirst, a, b);
+    // chosen is b when a is NaN. maximum and minimum need that NaN back; fmax
+    // and fmin need the other operand where b is NaN.
+    if constexpr (Kind == Extremum::Maximum || Kind == Extremum::Minimum) {
+      Value aNaN = Torch::AtenIsnanOp::create(
+          rewriter, loc, withDtype(operandType, rewriter.getI1Type()), a);
+      rewriter.replaceOpWithNewOp<Torch::AtenWhereSelfOp>(op, type, aNaN, a,
+                                                          chosen);
+    } else {
+      auto otherType = dyn_cast<Torch::ValueTensorType>(b.getType());
+      if (!otherType || !otherType.hasDtype())
+        return rewriter.notifyMatchFailure(op, "requires typed operands");
+      Value bNaN = Torch::AtenIsnanOp::create(
+          rewriter, loc, withDtype(otherType, rewriter.getI1Type()), b);
+      rewriter.replaceOpWithNewOp<Torch::AtenWhereSelfOp>(op, type, bNaN, a,
+                                                          chosen);
+    }
+    return success();
+  }
+};
+
+// clamp(x, min, max) with tensor bounds is a maximum with min, then a minimum
+// with max.
+class ClampTensorLowering
+    : public OpConversionPattern<Torch::AtenClampTensorOp> {
+  using OpConversionPattern::OpConversionPattern;
+  LogicalResult
+  matchAndRewrite(Torch::AtenClampTensorOp op, OneToNOpAdaptor,
+                  ConversionPatternRewriter &rewriter) const override {
+    auto type = cast<Torch::ValueTensorType>(op.getType());
+    Value result = op.getSelf();
+    if (!isa<Torch::NoneType>(op.getMin().getType()))
+      result = Torch::AtenMaximumOp::create(rewriter, op.getLoc(), type, result,
+                                            op.getMin());
+    if (!isa<Torch::NoneType>(op.getMax().getType()))
+      result = Torch::AtenMinimumOp::create(rewriter, op.getLoc(), type, result,
+                                            op.getMax());
+    if (result == op.getSelf())
+      return rewriter.notifyMatchFailure(op, "requires a bound");
+    rewriter.replaceOp(op, result);
+    return success();
+  }
+};
+
+// lerp(x, end, w) = x + w * (end - x).
+template <typename TorchOp>
+class LerpLowering : public OpConversionPattern<TorchOp> {
+  using Base = OpConversionPattern<TorchOp>;
+  using Base::Base;
+  LogicalResult
+  matchAndRewrite(TorchOp op, typename Base::OpAdaptor,
+                  ConversionPatternRewriter &rewriter) const override {
+    Location loc = op.getLoc();
+    auto type = cast<Torch::ValueTensorType>(op.getType());
+    Value one = torchInt(rewriter, loc, 1);
+    Value difference = Torch::AtenSubTensorOp::create(
+        rewriter, loc, type, op.getEnd(), op.getSelf(), one);
+    Value scaled;
+    if constexpr (std::is_same_v<TorchOp, Torch::AtenLerpScalarOp>)
+      scaled = Torch::AtenMulScalarOp::create(rewriter, loc, type, difference,
+                                              op.getWeight());
+    else
+      scaled = Torch::AtenMulTensorOp::create(rewriter, loc, type, difference,
+                                              op.getWeight());
+    rewriter.template replaceOpWithNewOp<Torch::AtenAddTensorOp>(
+        op, type, op.getSelf(), scaled, one);
+    return success();
+  }
+};
+
+// addcmul(x, a, b, v) = x + v * a * b and addcdiv(x, a, b, v) = x + v * a / b.
+template <typename TorchOp, bool Divide>
+class AddcLowering : public OpConversionPattern<TorchOp> {
+  using Base = OpConversionPattern<TorchOp>;
+  using Base::Base;
+  LogicalResult
+  matchAndRewrite(TorchOp op, typename Base::OpAdaptor,
+                  ConversionPatternRewriter &rewriter) const override {
+    Location loc = op.getLoc();
+    auto type = cast<Torch::ValueTensorType>(op.getType());
+    Value product =
+        Divide ? Value(Torch::AtenDivTensorOp::create(
+                     rewriter, loc, type, op.getTensor1(), op.getTensor2()))
+               : Value(Torch::AtenMulTensorOp::create(
+                     rewriter, loc, type, op.getTensor1(), op.getTensor2()));
+    int64_t unit;
+    if (!matchPattern(op.getValue(), Torch::m_TorchConstantInt(&unit)) ||
+        unit != 1)
+      product = Torch::AtenMulScalarOp::create(rewriter, loc, type, product,
+                                               op.getValue());
+    rewriter.template replaceOpWithNewOp<Torch::AtenAddTensorOp>(
+        op, type, op.getSelf(), product, torchInt(rewriter, loc, 1));
+    return success();
+  }
+};
+
 // relu6(x) = hardtanh(x, 0, 6).
 class Relu6Lowering : public OpConversionPattern<Torch::AtenRelu6Op> {
   using OpConversionPattern::OpConversionPattern;
@@ -707,6 +984,20 @@ void hip::pytorch::populateActivationPatterns(RewritePatternSet &patterns,
       ActivationLowering<Torch::AtenLogOp, hip::LogOp>, ClampLowering,
       Relu6Lowering, SquareLowering, PreluLowering, EluLowering, SeluLowering,
       MishLowering, LogSigmoidLowering, GluLowering, ThresholdLowering,
+      MathFormLowering<Torch::AtenLog2Op, MathForm::Log2>,
+      MathFormLowering<Torch::AtenLog10Op, MathForm::Log10>,
+      MathFormLowering<Torch::AtenExp2Op, MathForm::Exp2>,
+      MathFormLowering<Torch::AtenExpm1Op, MathForm::Expm1>,
+      MathFormLowering<Torch::AtenTanOp, MathForm::Tan>,
+      MathFormLowering<Torch::AtenSinhOp, MathForm::Sinh>,
+      MathFormLowering<Torch::AtenCoshOp, MathForm::Cosh>, IsInfLowering,
+      NanToNumLowering, ClampTensorLowering,
+      WhereScalarLowering<Torch::AtenWhereScalarOtherOp, true>,
+      WhereScalarLowering<Torch::AtenWhereScalarSelfOp, false>,
+      LerpLowering<Torch::AtenLerpScalarOp>,
+      LerpLowering<Torch::AtenLerpTensorOp>,
+      AddcLowering<Torch::AtenAddcmulOp, false>,
+      AddcLowering<Torch::AtenAddcdivOp, true>,
       HardSigmoidFamilyLowering<Torch::AtenHardsigmoidOp>,
       HardSigmoidFamilyLowering<Torch::AtenHardswishOp>,
       AngleScaleLowering<Torch::AtenRad2degOp>,
@@ -716,4 +1007,11 @@ void hip::pytorch::populateActivationPatterns(RewritePatternSet &patterns,
       LeakyReluLowering, ConstantExtremumLowering<Torch::AtenMaximumOp, true>,
       ConstantExtremumLowering<Torch::AtenMinimumOp, false>>(
       converter, patterns.getContext());
+  // Lower benefit so the constant-bound forms above, which take a single
+  // kernel, are tried first.
+  patterns.add<TensorExtremumLowering<Torch::AtenMaximumOp, Extremum::Maximum>,
+               TensorExtremumLowering<Torch::AtenMinimumOp, Extremum::Minimum>,
+               TensorExtremumLowering<Torch::AtenFmaxOp, Extremum::FMax>,
+               TensorExtremumLowering<Torch::AtenFminOp, Extremum::FMin>>(
+      converter, patterns.getContext(), PatternBenefit(0));
 }
