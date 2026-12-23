@@ -417,53 +417,45 @@ outlineStatusCheckChunk(ModuleOp module, LLVM::LLVMFuncOp graph,
     rangeSet.insert(&*it);
   }
 
-  // Keep every alloca out of the outlined helper so no stack slot can dangle
-  // after the helper returns (even if exported indirectly via GEP/descriptor).
-  // Move each alloca (and its constant size, if defined inside the chunk) in
-  // the caller immediately before firstOp so its size still dominates it.
-  SmallVector<Operation *> keptOps;
-  keptOps.reserve(rangeOps.size());
-  for (Operation *op : rangeOps) {
-    if (auto alloca = dyn_cast<LLVM::AllocaOp>(op)) {
-      Operation *sizeDef = alloca.getArraySize().getDefiningOp();
-      bool sizeInRange = sizeDef && rangeSet.contains(sizeDef);
-      if (!sizeInRange) {
-        alloca->moveBefore(firstOp);
-        rangeSet.erase(alloca);
-        continue;
-      }
-      if (isa<LLVM::ConstantOp, LLVM::ZeroOp>(sizeDef)) {
-        sizeDef->moveBefore(firstOp);
-        rangeSet.erase(sizeDef);
-        alloca->moveBefore(firstOp);
-        rangeSet.erase(alloca);
-        continue;
-      }
-    }
-    keptOps.push_back(op);
-  }
-  rangeOps.clear();
-  for (Operation *op : keptOps) {
-    if (rangeSet.contains(op))
-      rangeOps.push_back(op);
-  }
+  // Chunks are split around every llvm.alloca in propagateGraphErrors, so no
+  // stack allocation is ever moved ahead of an earlier status check or
+  // outlined into a helper where its lifetime would end on return.
+  assert(llvm::none_of(
+      rangeOps, [](Operation *op) { return isa<LLVM::AllocaOp>(op); }));
+
+  auto isCloneableLiteral = [](Operation *op) {
+    return isa<LLVM::ConstantOp, LLVM::ZeroOp, LLVM::UndefOp, LLVM::PoisonOp>(
+        op);
+  };
 
   // Collect live-in values (used in rangeOps, defined outside) and live-out
-  // values (defined in rangeOps, used outside).
+  // values (defined in rangeOps, used outside). Clone zero-operand literals in
+  // the receiving function in both directions so immediate-only operands (e.g.
+  // llvm.is.fpclass masks) stay immediate instead of becoming params or loads.
   llvm::SetVector<Value> liveIns;
   llvm::SetVector<Value> liveOuts;
+  llvm::SetVector<Operation *> clonedLiveIns;
+  llvm::SetVector<Operation *> clonedLiveOuts;
   for (Operation *op : rangeOps) {
     for (Value operand : op->getOperands()) {
       Operation *def = operand.getDefiningOp();
-      if (!def || !rangeSet.contains(def))
-        liveIns.insert(operand);
+      if (!def || !rangeSet.contains(def)) {
+        if (def && isCloneableLiteral(def))
+          clonedLiveIns.insert(def);
+        else
+          liveIns.insert(operand);
+      }
     }
     for (Value result : op->getResults()) {
       bool usedOutside = llvm::any_of(result.getUsers(), [&](Operation *user) {
         return !rangeSet.contains(user);
       });
-      if (usedOutside)
-        liveOuts.insert(result);
+      if (usedOutside) {
+        if (isCloneableLiteral(op))
+          clonedLiveOuts.insert(op);
+        else
+          liveOuts.insert(result);
+      }
     }
   }
 
@@ -529,11 +521,29 @@ outlineStatusCheckChunk(ModuleOp module, LLVM::LLVMFuncOp graph,
         LLVM::LoadOp::create(builder, loc, liveOuts[i].getType(), outPtrs[i]));
   }
 
-  // Replace outside uses of live-outs with the reloaded values.
+  // Replace outside uses of live-outs with the reloaded values, and clone
+  // literal live-outs directly in the caller.
   for (size_t i = 0; i < liveOuts.size(); ++i) {
     Value outVal = liveOuts[i];
     outVal.replaceUsesWithIf(reloadedOuts[i], [&](OpOperand &use) {
       return !rangeSet.contains(use.getOwner());
+    });
+  }
+  for (Operation *litOp : clonedLiveOuts) {
+    Operation *cloned = builder.clone(*litOp);
+    Value origVal = litOp->getResult(0);
+    origVal.replaceUsesWithIf(cloned->getResult(0), [&](OpOperand &use) {
+      return !rangeSet.contains(use.getOwner());
+    });
+  }
+
+  // Clone literal live-ins at the start of helperEntry before moving rangeOps.
+  builder.setInsertionPointToStart(helperEntry);
+  for (Operation *litOp : clonedLiveIns) {
+    Operation *cloned = builder.clone(*litOp);
+    Value origVal = litOp->getResult(0);
+    origVal.replaceUsesWithIf(cloned->getResult(0), [&](OpOperand &use) {
+      return rangeSet.contains(use.getOwner());
     });
   }
 
@@ -706,9 +716,9 @@ static LogicalResult propagateGraphErrors(ModuleOp module) {
 
     // Outline large graphs into bounded chunks using a function-wide budget so
     // no single function accumulates thousands of chained basic blocks (even
-    // across multiple original blocks). Split chunks around any non-constant
-    // llvm.alloca so dynamic stack allocations stay in the caller and only run
-    // after preceding checks succeed.
+    // across multiple original blocks). Split chunks around any llvm.alloca
+    // (fixed-size or dynamic) so stack allocations stay in the caller and only
+    // run after preceding status checks succeed.
     if (checked.size() <= kMaxInlineStatusChecks) {
       emitStatusCheckBranches(builder, i32, failBlock, checked);
       continue;
@@ -718,14 +728,11 @@ static LogicalResult propagateGraphErrors(ModuleOp module) {
     for (LLVM::CallOp call : checked)
       byBlock[call->getBlock()].push_back(call);
 
-    auto hasDynamicAllocaBetween = [](LLVM::CallOp prev, LLVM::CallOp next) {
+    auto hasAllocaBetween = [](LLVM::CallOp prev, LLVM::CallOp next) {
       for (auto it = std::next(prev->getIterator()), end = next->getIterator();
            it != end; ++it) {
-        if (auto alloca = dyn_cast<LLVM::AllocaOp>(&*it)) {
-          Operation *sizeDef = alloca.getArraySize().getDefiningOp();
-          if (!sizeDef || !isa<LLVM::ConstantOp, LLVM::ZeroOp>(sizeDef))
-            return true;
-        }
+        if (isa<LLVM::AllocaOp>(&*it))
+          return true;
       }
       return false;
     };
@@ -738,7 +745,7 @@ static LogicalResult propagateGraphErrors(ModuleOp module) {
         size_t end = start + 1;
         while (end < blkCalls.size() &&
                (end - start) < kMaxInlineStatusChecks &&
-               !hasDynamicAllocaBetween(blkCalls[end - 1], blkCalls[end])) {
+               !hasAllocaBetween(blkCalls[end - 1], blkCalls[end])) {
           ++end;
         }
         size_t count = end - start;
@@ -751,6 +758,13 @@ static LogicalResult propagateGraphErrors(ModuleOp module) {
         }
         start = end;
       }
+    }
+
+    if (finalChecked.size() > kMaxInlineStatusChecks) {
+      return graph.emitError()
+             << "cannot bound graph status-check chain to "
+             << kMaxInlineStatusChecks << " checks (" << finalChecked.size()
+             << " remain after splitting at llvm.alloca barriers)";
     }
 
     emitStatusCheckBranches(builder, i32, failBlock, finalChecked);
