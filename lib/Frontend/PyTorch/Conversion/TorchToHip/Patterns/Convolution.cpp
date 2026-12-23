@@ -272,12 +272,35 @@ class PlainConvolutionLowering : public OpConversionPattern<TorchOp> {
   }
 };
 
+/// aten.conv_transpose1d / aten.conv_transpose2d.input are aten.convolution
+/// with transposed = true; their operands differ only in order (dilation is
+/// last).
+template <typename TorchOp>
+class TransposedConvolutionLowering : public OpConversionPattern<TorchOp> {
+  using OpConversionPattern<TorchOp>::OpConversionPattern;
+
+  LogicalResult
+  matchAndRewrite(TorchOp op,
+                  typename OpConversionPattern<TorchOp>::OneToNOpAdaptor,
+                  ConversionPatternRewriter &rewriter) const override {
+    Value transposed = Torch::ConstantBoolOp::create(
+        rewriter, op.getLoc(), rewriter.getBoolAttr(true));
+    rewriter.replaceOpWithNewOp<Torch::AtenConvolutionOp>(
+        op, op.getType(), op.getInput(), op.getWeight(), op.getBias(),
+        op.getStride(), op.getPadding(), op.getDilation(), transposed,
+        op.getOutputPadding(), op.getGroups());
+    return success();
+  }
+};
+
 } // namespace
 
 void hip::pytorch::populateConvolutionPatterns(RewritePatternSet &patterns,
                                                const TypeConverter &converter) {
   patterns
       .add<ConvolutionLowering, PlainConvolutionLowering<Torch::AtenConv1dOp>,
-           PlainConvolutionLowering<Torch::AtenConv2dOp>>(
+           PlainConvolutionLowering<Torch::AtenConv2dOp>,
+           TransposedConvolutionLowering<Torch::AtenConvTranspose1dOp>,
+           TransposedConvolutionLowering<Torch::AtenConvTranspose2dInputOp>>(
           converter, patterns.getContext());
 }

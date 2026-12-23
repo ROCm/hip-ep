@@ -35,11 +35,11 @@ class LayerNormLowering : public OpConversionPattern<TorchOp> {
 
     constexpr bool isNative =
         std::is_same_v<TorchOp, Torch::AtenNativeLayerNormOp>;
-    if constexpr (isNative) {
-      if (!op.getResult1().use_empty() || !op.getResult2().use_empty())
-        return rewriter.notifyMatchFailure(
-            op, "requires unused mean and inverse std results");
-    }
+    // The kernel writes the mean and inverse standard deviation itself when
+    // they are asked for, so a use of those results costs no extra launch.
+    bool wantsStats = false;
+    if constexpr (isNative)
+      wantsStats = !op.getResult1().use_empty() || !op.getResult2().use_empty();
 
     Value input = adaptor.getInput().front();
     auto inputType = dyn_cast<RankedTensorType>(input.getType());
@@ -103,18 +103,48 @@ class LayerNormLowering : public OpConversionPattern<TorchOp> {
                    .getResult();
     Value init = tensor::EmptyOp::create(rewriter, op.getLoc(),
                                          resultType.getShape(), elementType);
+    SmallVector<Type> resultTypes{resultType};
+    SmallVector<Value> outputs{init};
+    if (wantsStats) {
+      if constexpr (isNative) {
+        auto meanType =
+            this->getTypeConverter()->template convertType<RankedTensorType>(
+                op->getResult(1));
+        auto rstdType =
+            this->getTypeConverter()->template convertType<RankedTensorType>(
+                op->getResult(2));
+        if (!meanType || !rstdType || !meanType.hasStaticShape() ||
+            meanType != rstdType || !meanType.getElementType().isF32())
+          return rewriter.notifyMatchFailure(
+              op, "requires static FP32 mean and inverse std results");
+        resultTypes.push_back(meanType);
+        resultTypes.push_back(rstdType);
+        outputs.push_back(tensor::EmptyOp::create(rewriter, op.getLoc(),
+                                                  meanType.getShape(),
+                                                  meanType.getElementType()));
+        outputs.push_back(tensor::EmptyOp::create(rewriter, op.getLoc(),
+                                                  rstdType.getShape(),
+                                                  rstdType.getElementType()));
+      }
+    }
     int64_t axis = inputType.getRank() - trailingShape.size();
     auto norm = hip::LayerNormOp::create(
-        rewriter, op.getLoc(), TypeRange{resultType}, *ctxOrFailure, input,
-        weight, bias, ValueRange{init}, rewriter.getI64IntegerAttr(axis),
+        rewriter, op.getLoc(), resultTypes, *ctxOrFailure, input, weight, bias,
+        outputs, rewriter.getI64IntegerAttr(axis),
         rewriter.getF32FloatAttr(epsilon), rewriter.getI64IntegerAttr(1),
         // No quantized input or output: the float form of the op.
         /*qdq_input_scale=*/FloatAttr{}, /*qdq_input_zp=*/IntegerAttr{},
         /*qdq_output_scale=*/FloatAttr{}, /*qdq_output_zp=*/IntegerAttr{});
-    if constexpr (isNative)
-      rewriter.replaceOpWithMultiple(op, {norm->getResults(), {}, {}});
-    else
+    if constexpr (isNative) {
+      if (wantsStats)
+        rewriter.replaceOpWithMultiple(op, {norm->getResults().take_front(1),
+                                            norm->getResults().slice(1, 1),
+                                            norm->getResults().slice(2, 1)});
+      else
+        rewriter.replaceOpWithMultiple(op, {norm->getResults(), {}, {}});
+    } else {
       rewriter.replaceOpWithMultiple(op, {norm->getResults()});
+    }
     return success();
   }
 };
