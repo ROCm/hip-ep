@@ -273,8 +273,11 @@ class AssertTensorMetadata
     }
     if (!isa<Torch::NoneType>(op.getLayout().getType())) {
       int64_t layout;
+      // Every value tensor of the frontend is strided, so the strided layout
+      // holds for any value, not only a graph input; PyTorch asserts it on the
+      // result of a cast too.
       if (!matchPattern(op.getLayout(), Torch::m_TorchConstantInt(&layout)) ||
-          layout != 0 || !isa<BlockArgument>(op.getA()))
+          layout != 0)
         return rewriter.notifyMatchFailure(
             op, "cannot prove asserted tensor layout");
     }
