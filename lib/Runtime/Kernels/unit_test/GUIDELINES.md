@@ -222,6 +222,14 @@ COVERAGE=N` (any leaf, or the top-level aggregator) builds and runs it.
   values plus seeded random values, and one unsupported dtype, on sizes
   COVERAGE thins (tier1 = 2 sizes, tier2 = 3, tier3 = 4). Outputs are
   compared bit-exactly with an fp32-divide-then-round CPU reference.
+- **gemv** (`hip_gemv_f16_kn` / `hip_gemv_f32_kn`, fp16 and fp32 as separate
+  leaves): one-row products against a row-major `[K, N]` weight on a hand-picked
+  shape list that walks both workgroup layouts (one or two 16-byte vectors of
+  columns), a K ending in a partial step of each, an odd vector count, a K
+  below one step, the dispatch's largest K and N and the MoE router shapes
+  (fp16 tier1 = 3 shapes, tier2 = 6, tier3 = 9; fp32 3 / 7 / 10),
+  plus three rejected-argument cases. Outputs are compared with a double CPU
+  reference by relative L2 error, with guard elements and two fill bytes.
 - **group_norm** (fp16, bf16, fp32 and fp64 as separate leaves): layout
   `{NHWC,NCHW}` x workspace `{split, none, too small, misaligned tensors}` (8
   combos), SiLU alternating by shape, on a shape list COVERAGE thins (tier1 =

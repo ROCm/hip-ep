@@ -216,6 +216,7 @@ unit_test/
   gqa/prefill/Xfp16_Wi8_Yfp16/
   qmoe_ragged_mm/Xfp16_Wu4_Yfp16/
   gather_block_quantized/Xi64_W{u4,u8,fp8}_Yfp16/
+  gemv/X{fp16,fp32}_W<same>_Y<same>/
   cast/Xany_Yany_bf16/
   cast/Xfp32_Yfp64/
   div/Xbf16_Wbf16_Ybf16/
