@@ -46,6 +46,7 @@
 #include "patch_embed_conv_to_gemm.hpp"
 #include "reduce_chain_fusion.hpp"
 #include "scaled_masked_softmax_fusion.hpp"
+#include "sinkhorn_norm_fusion.hpp"
 #include "swiglu_fusion.hpp"
 #include "transpose_removal/transpose_removal.hpp"
 #include "vision_attention_fusion.hpp"
@@ -1771,6 +1772,7 @@ constexpr unsigned kDecomposedAttentionFusionBenefit = 1;
 /// The only pattern rooted at `hip.reduce_sum`, `hip.reduce_mean`,
 /// `hip.reduce_max` and `hip.reduce_min`.
 constexpr unsigned kReduceChainFusionBenefit = 1;
+constexpr unsigned kSinkhornNormFusionBenefit = 1;
 /// The only pattern rooted at `hip.transpose`. It consumes the
 /// `hip.scaled_masked_softmax` the scaled masked softmax fusion produces; the
 /// greedy driver revisits the chain once that exists.
@@ -1804,6 +1806,9 @@ inline mlir::LogicalResult run(mlir::ModuleOp module,
   populateGeluFusionPattern(patterns, mlir::PatternBenefit(kGeluFusionBenefit));
   populateReduceChainFusionPattern(
       patterns, mlir::PatternBenefit(kReduceChainFusionBenefit));
+  populateSinkhornNormFusionPattern(patterns,
+                                    mlir::PatternBenefit(
+                                        kSinkhornNormFusionBenefit));
   // After GeluFusion so expanded erf/tanh chains become hip.gelu first.
   populateGegluFusionPattern(patterns,
                              mlir::PatternBenefit(kGegluFusionBenefit));

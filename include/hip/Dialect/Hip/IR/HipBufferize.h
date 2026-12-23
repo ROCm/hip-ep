@@ -312,6 +312,8 @@ registerHipBufferizableOpInterfaceModels(DialectRegistry &registry) {
     ScanOp::attachInterface<HipDstBufferizableModel<ScanOp>>(*ctx);
     ReduceProductOp::attachInterface<HipDstBufferizableModel<ReduceProductOp>>(
         *ctx);
+    SinkhornNormOp::attachInterface<HipDstBufferizableModel<SinkhornNormOp>>(
+        *ctx);
     QAddOp::attachInterface<HipDstBufferizableModel<QAddOp>>(*ctx);
     QMulOp::attachInterface<HipDstBufferizableModel<QMulOp>>(*ctx);
     QMatMulOp::attachInterface<HipDstBufferizableModel<QMatMulOp>>(*ctx);

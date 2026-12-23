@@ -1068,6 +1068,47 @@ void ConvTransposeOp::getEffects(
 // Sum or mean of lhs * rhs along one run of axes
 //===----------------------------------------------------------------------===//
 
+MutableOperandRange SinkhornNormOp::getDpsInitsMutable() {
+  return getOutputMutable();
+}
+
+void SinkhornNormOp::getEffects(
+    SmallVectorImpl<SideEffects::EffectInstance<MemoryEffects::Effect>>
+        &effects) {
+  emitDpsMemoryEffects(getDpsInputOperands(), getDpsInitsMutable(), effects);
+}
+
+LogicalResult SinkhornNormOp::verify() {
+  if (failed(verifyDpsComputeOp(*this, {getInput(), getOutput()},
+                                /*numInits=*/1)))
+    return failure();
+
+  auto inputType = dyn_cast<ShapedType>(getInput().getType());
+  auto outputType = dyn_cast<ShapedType>(getOutput().getType());
+  if (!inputType || !outputType || !inputType.hasRank() ||
+      !outputType.hasRank() || inputType.getRank() != 4 ||
+      outputType.getRank() != 4)
+    return emitOpError("expected rank-4 input and output");
+  if (inputType.getShape() != outputType.getShape() ||
+      inputType.getElementType() != outputType.getElementType() ||
+      !inputType.getElementType().isF16())
+    return emitOpError("expected same-shaped FP16 input and output");
+  if (inputType.getDimSize(2) != 4 || inputType.getDimSize(3) != 4)
+    return emitOpError("expected trailing dimensions 4x4");
+  if (getIterations() <= 0)
+    return emitOpError("iterations must be positive");
+  auto axes = getAxesAttr();
+  if (!axes)
+    return emitOpError("axes must be the alternating pair [2, 3]");
+  ArrayRef<int64_t> axisValues = axes.asArrayRef();
+  if (axisValues.size() != 2 || axisValues[0] != 2 || axisValues[1] != 3)
+    return emitOpError("axes must be the alternating pair [2, 3]");
+  const float epsilon = getEpsilon().convertToFloat();
+  if (!std::isfinite(epsilon) || epsilon <= 0.0f)
+    return emitOpError("epsilon must be finite and positive");
+  return success();
+}
+
 MutableOperandRange ReduceProductOp::getDpsInitsMutable() {
   return getOutputMutable();
 }
