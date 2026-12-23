@@ -26,9 +26,12 @@ func.func @vec_mat(%a: !torch.vtensor<[10],f32>, %b: !torch.vtensor<[10,5],f32>)
 
 // -----
 
+// A dot product is the sum of the product: a rank-0 graph output cannot be a
+// view of a matrix product.
 // CHECK-LABEL: func.func @dot
-// CHECK: hip.matmul
-// CHECK: tensor.collapse_shape {{.*}} into tensor<f32>
+// CHECK: hip.mul
+// CHECK: hip.reduce_sum
+// CHECK-NOT: hip.matmul
 func.func @dot(%a: !torch.vtensor<[20],f32>, %b: !torch.vtensor<[20],f32>) -> !torch.vtensor<[],f32> {
   %r = torch.aten.matmul %a, %b : !torch.vtensor<[20],f32>, !torch.vtensor<[20],f32> -> !torch.vtensor<[],f32>
   return %r : !torch.vtensor<[],f32>

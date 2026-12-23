@@ -110,9 +110,16 @@ class ToDtypeLowering : public OpConversionPattern<TorchOp> {
   LogicalResult
   matchAndRewrite(TorchOp op, OneToNOpAdaptor adaptor,
                   ConversionPatternRewriter &rewriter) const override {
-    if (adaptor.getSelf().size() != 1 || !adaptor.getMemoryFormat().empty())
-      return rewriter.notifyMatchFailure(op,
-                                         "requires an implicit memory format");
+    // Contiguous (0) and preserve (1) are the dense layout every tensor here
+    // already has; channels-last formats would need a permutation.
+    int64_t format;
+    const bool denseFormat =
+        adaptor.getMemoryFormat().empty() ||
+        (matchPattern(op.getMemoryFormat(),
+                      Torch::m_TorchConstantInt(&format)) &&
+         (format == 0 || format == 1));
+    if (adaptor.getSelf().size() != 1 || !denseFormat)
+      return rewriter.notifyMatchFailure(op, "requires a dense memory format");
 
     Value input = adaptor.getSelf().front();
     auto inputType = dyn_cast<RankedTensorType>(input.getType());

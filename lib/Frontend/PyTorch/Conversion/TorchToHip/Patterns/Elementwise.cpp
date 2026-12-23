@@ -270,6 +270,54 @@ class IsFiniteLowering : public OpConversionPattern<Torch::AtenIsfiniteOp> {
   }
 };
 
+// isnan, isposinf and isneginf: one kernel each. The infinities compare equal
+// to a rank-0 literal, which is exact and false for NaN, as in ATen.
+enum class FloatTest { NaN, PosInf, NegInf };
+
+template <typename TorchOp, FloatTest Test>
+class FloatTestLowering : public OpConversionPattern<TorchOp> {
+  using Base = OpConversionPattern<TorchOp>;
+  using Base::Base;
+  using typename Base::OpAdaptor;
+  LogicalResult
+  matchAndRewrite(TorchOp op, OpAdaptor adaptor,
+                  ConversionPatternRewriter &rewriter) const override {
+    FailureOr<Value> ctxOrFailure = hip::getContextArg(op, rewriter);
+    auto input = dyn_cast<RankedTensorType>(adaptor.getSelf().getType());
+    auto output =
+        this->getTypeConverter()->template convertType<RankedTensorType>(
+            op.getResult());
+    if (failed(ctxOrFailure) || !input || !isBooleanTensor(output) ||
+        input.getShape() != output.getShape() || input.getRank() > 4 ||
+        (!input.getElementType().isF16() && !input.getElementType().isF32()))
+      return rewriter.notifyMatchFailure(
+          op, "requires FP16/FP32 input of rank at most four");
+    Location loc = op.getLoc();
+    Value init =
+        emptyOf(rewriter, loc, adaptor.getSelf(), output.getElementType());
+    Value result;
+    if constexpr (Test == FloatTest::NaN) {
+      result = hip::IsNaNOp::create(rewriter, loc, *ctxOrFailure,
+                                    adaptor.getSelf(), init)
+                   ->getResult(0);
+    } else {
+      auto scalar = RankedTensorType::get({}, input.getElementType());
+      APFloat infinity = APFloat::getInf(
+          cast<FloatType>(input.getElementType()).getFloatSemantics(),
+          /*Negative=*/Test == FloatTest::NegInf);
+      Value bound =
+          hip::ConstantOp::create(rewriter, loc, scalar,
+                                  DenseElementsAttr::get(scalar, infinity))
+              .getResult();
+      result = hip::EqualOp::create(rewriter, loc, *ctxOrFailure,
+                                    adaptor.getSelf(), bound, init)
+                   ->getResult(0);
+    }
+    rewriter.replaceOp(op, result);
+    return success();
+  }
+};
+
 // aten.sgn is aten.sign for the real dtypes hip-ep has; complex tensors are
 // not representable.
 template <typename TorchOp>
@@ -543,8 +591,11 @@ namespace mlir::hip::pytorch {
 void populateElementwisePatterns(RewritePatternSet &patterns,
                                  const TypeConverter &converter) {
   patterns.add<
-      IsFiniteLowering, SignLowering<Torch::AtenSignOp>,
-      SignLowering<Torch::AtenSgnOp>, TriluLowering<Torch::AtenTriuOp, true>,
+      IsFiniteLowering, FloatTestLowering<Torch::AtenIsnanOp, FloatTest::NaN>,
+      FloatTestLowering<Torch::AtenIsposinfOp, FloatTest::PosInf>,
+      FloatTestLowering<Torch::AtenIsneginfOp, FloatTest::NegInf>,
+      SignLowering<Torch::AtenSignOp>, SignLowering<Torch::AtenSgnOp>,
+      TriluLowering<Torch::AtenTriuOp, true>,
       TriluLowering<Torch::AtenTrilOp, false>,
       IntegerExtremumLowering<Torch::AtenMaximumOp, true>,
       IntegerExtremumLowering<Torch::AtenMinimumOp, false>,

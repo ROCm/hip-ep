@@ -455,7 +455,8 @@ class BroadcastLowering : public OpConversionPattern<TorchOp> {
   LogicalResult
   matchAndRewrite(TorchOp op, typename Base::OpAdaptor adaptor,
                   ConversionPatternRewriter &rewriter) const override {
-    if constexpr (std::is_same_v<TorchOp, Torch::AtenExpandOp>) {
+    if constexpr (std::is_same_v<TorchOp, Torch::AtenExpandOp> ||
+                  std::is_same_v<TorchOp, Torch::AtenExpandCopyOp>) {
       bool implicit;
       if (!matchPattern(op.getImplicit(),
                         Torch::m_TorchConstantBool(&implicit)) ||
@@ -1068,18 +1069,29 @@ bool normalizeAxis(int64_t &axis, int64_t rank) {
   return axis >= 0 && axis < rank;
 }
 
-class FlipLowering : public OpConversionPattern<Torch::AtenFlipOp> {
-  using OpConversionPattern::OpConversionPattern;
+/// aten.flip, and fliplr / flipud, which flip a fixed axis (1 and 0).
+template <typename TorchOp>
+class FlipLowering : public OpConversionPattern<TorchOp> {
+  using Base = OpConversionPattern<TorchOp>;
+  using Base::Base;
   LogicalResult
-  matchAndRewrite(Torch::AtenFlipOp op, OpAdaptor adaptor,
+  matchAndRewrite(TorchOp op, typename Base::OpAdaptor adaptor,
                   ConversionPatternRewriter &rewriter) const override {
     Value input = adaptor.getSelf();
     auto type = dyn_cast<RankedTensorType>(input.getType());
     auto result =
-        getTypeConverter()->convertType<RankedTensorType>(op.getResult());
+        this->getTypeConverter()->template convertType<RankedTensorType>(
+            op.getResult());
     SmallVector<int64_t> axes;
-    if (!type || type != result || type.getRank() > 8 ||
-        !matchPattern(op.getDims(), Torch::m_TorchListOfConstantInts(axes)))
+    bool constantAxes = true;
+    if constexpr (std::is_same_v<TorchOp, Torch::AtenFliplrOp>)
+      axes = {1};
+    else if constexpr (std::is_same_v<TorchOp, Torch::AtenFlipudOp>)
+      axes = {0};
+    else
+      constantAxes =
+          matchPattern(op.getDims(), Torch::m_TorchListOfConstantInts(axes));
+    if (!type || type != result || type.getRank() > 8 || !constantAxes)
       return rewriter.notifyMatchFailure(
           op, "requires a ranked tensor and constant axes");
     for (int64_t &axis : axes)
@@ -1615,21 +1627,23 @@ void hip::pytorch::refineStaticSliceShapes(ModuleOp module) {
 
 void hip::pytorch::populateLayoutPatterns(RewritePatternSet &patterns,
                                           const TypeConverter &converter) {
-  patterns
-      .add<SingletonDimLowering<Torch::AtenUnsqueezeOp, true>,
-           SingletonDimLowering<Torch::AtenSqueezeDimOp, false>,
-           StaticSliceLowering, SliceScatterLowering, SelectLowering,
-           BroadcastLowering<Torch::AtenBroadcastToOp>,
-           BroadcastLowering<Torch::AtenExpandOp>,
-           RepeatLowering<Torch::AtenRepeatOp>,
-           RepeatLowering<Torch::AtenTileOp>, CatLowering, StackLowering,
-           ConstantPadLowering<Torch::AtenConstantPadNdOp>,
-           ConstantPadLowering<Torch::AtenPadOp>, FlipLowering, RollLowering,
-           UnfoldLowering, PrimsShapeLowering<Torch::PrimsCollapseOp>,
-           PrimsShapeLowering<Torch::PrimsSqueezeOp>,
-           PrimsShapeLowering<Torch::PrimsSplitDimOp>, PixelShuffleLowering,
-           SplitLowering<Torch::AtenSplitWithSizesOp>,
-           SplitLowering<Torch::AtenSplitTensorOp>, StaticListUnpack,
-           UniqueConsecutiveLowering, EmptyLowering>(converter,
-                                                     patterns.getContext());
+  patterns.add<
+      SingletonDimLowering<Torch::AtenUnsqueezeOp, true>,
+      SingletonDimLowering<Torch::AtenSqueezeDimOp, false>, StaticSliceLowering,
+      SliceScatterLowering, SelectLowering,
+      BroadcastLowering<Torch::AtenBroadcastToOp>,
+      BroadcastLowering<Torch::AtenExpandOp>,
+      BroadcastLowering<Torch::AtenExpandCopyOp>,
+      RepeatLowering<Torch::AtenRepeatOp>, RepeatLowering<Torch::AtenTileOp>,
+      CatLowering, StackLowering,
+      ConstantPadLowering<Torch::AtenConstantPadNdOp>,
+      ConstantPadLowering<Torch::AtenPadOp>, FlipLowering<Torch::AtenFlipOp>,
+      FlipLowering<Torch::AtenFliplrOp>, FlipLowering<Torch::AtenFlipudOp>,
+      RollLowering, UnfoldLowering, PrimsShapeLowering<Torch::PrimsCollapseOp>,
+      PrimsShapeLowering<Torch::PrimsSqueezeOp>,
+      PrimsShapeLowering<Torch::PrimsSplitDimOp>, PixelShuffleLowering,
+      SplitLowering<Torch::AtenSplitWithSizesOp>,
+      SplitLowering<Torch::AtenSplitTensorOp>, StaticListUnpack,
+      UniqueConsecutiveLowering, EmptyLowering>(converter,
+                                                patterns.getContext());
 }
