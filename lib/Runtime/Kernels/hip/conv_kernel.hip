@@ -10,8 +10,10 @@
 #include <hip/hip_runtime.h>
 #include <hip/hip_fp16.h>
 #include <hip/hip_bfloat16.h>
+#include <atomic>
 #include <cstdint>
 #include <cstdio>
+#include <cstdlib>
 #include <type_traits>
 #include <utility>
 
@@ -2310,6 +2312,33 @@ static bool window3x3s2Eligible(const ConvParams &pr, const void *x,
          pr.in0 % 2 == 0 && pr.out0 == pr.in0 / 2 && pr.out1 == pr.in1 / 2;
 }
 
+// EXPERIMENT ONLY (tuning sweep, not for merge). HIPDNN_EP_WIN3S2_CFG unset:
+// the normal dispatch. A number: that candidate for every one-image stride-2
+// shape. "c": each such shape cycles through the candidates call by call, with
+// a counter of its own, so one model run interleaves them.
+constexpr int kWin3s2SweepConfigs = 14;
+static int win3s2SweepConfig(const ConvParams &pr) {
+  static const int mode = [] {
+    char buf[16] = {};
+#ifdef _WIN32
+    const unsigned long n =
+        GetEnvironmentVariableA("HIPDNN_EP_WIN3S2_CFG", buf, sizeof(buf));
+    if (n == 0 || n >= sizeof(buf)) return -1;
+#else
+    const char *v = getenv("HIPDNN_EP_WIN3S2_CFG");
+    if (!v) return -1;
+    snprintf(buf, sizeof(buf), "%s", v);
+#endif
+    if (buf[0] == 'c') return kWin3s2SweepConfigs;
+    const int i = atoi(buf);
+    return i >= 0 && i < kWin3s2SweepConfigs ? i : -1;
+  }();
+  if (mode < kWin3s2SweepConfigs) return mode;
+  static std::atomic<uint32_t> calls[4];
+  const int slot = pr.Cin == 320 ? 0 : pr.Cin == 640 ? 1 : pr.Cin == 1280 ? 2 : 3;
+  return static_cast<int>(calls[slot].fetch_add(1) % kWin3s2SweepConfigs);
+}
+
 // Whether the window kernel can run this shape at all. Everything here is a
 // correctness gate, not a profitability one: the window extent has to be a
 // compile-time constant for it to be an LDS array, which pins stride, dilation
@@ -2444,6 +2473,26 @@ bool launchWmmaIfProfitable<__half>(hipStream_t stream, const void *x,
     const bool heavy =
         pr.MPerGroup >= 128 &&
         (pr.Cin > 256 || windowCovers(pr, 64, 8, 8, cus + 1));
+    const int sweep = win3s2SweepConfig(pr);
+    if (sweep >= 0 && !(pr.out1 <= 8 && pr.N >= 2)) {
+      switch (sweep) {
+      case 0: launchWindow3x3<64, 8, 8, 1, 1, 2, true, 2>(stream, x, w, bias, y, pr, env); break;
+      case 1: launchWindow3x3<64, 8, 8, 1, 1, 2, false, 2>(stream, x, w, bias, y, pr, env); break;
+      case 2: launchWindow3x3<64, 8, 8, 2, 2, 2, true, 2>(stream, x, w, bias, y, pr, env); break;
+      case 3: launchWindow3x3<64, 8, 8, 2, 1, 4, false, 2>(stream, x, w, bias, y, pr, env); break;
+      case 4: launchWindow3x3<128, 8, 8, 1, 2, 2, true, 2>(stream, x, w, bias, y, pr, env); break;
+      case 5: launchWindow3x3<128, 8, 8, 1, 2, 1, true, 2>(stream, x, w, bias, y, pr, env); break;
+      case 6: launchWindow3x3<160, 8, 8, 1, 2, 2, true, 2>(stream, x, w, bias, y, pr, env); break;
+      case 7: launchWindow3x3<64, 8, 16, 1, 1, 4, true, 2>(stream, x, w, bias, y, pr, env); break;
+      case 8: launchWindow3x3<64, 8, 16, 1, 2, 2, true, 2>(stream, x, w, bias, y, pr, env); break;
+      case 9: launchWindow3x3<64, 8, 16, 1, 1, 4, false, 2>(stream, x, w, bias, y, pr, env); break;
+      case 10: launchWindow3x3<64, 8, 16, 1, 2, 4, true, 2>(stream, x, w, bias, y, pr, env); break;
+      case 11: launchWindow3x3<160, 8, 8, 1, 2, 1, true, 2>(stream, x, w, bias, y, pr, env); break;
+      case 12: launchWindow3x3<80, 8, 16, 1, 1, 4, true, 2>(stream, x, w, bias, y, pr, env); break;
+      default: launchWindow3x3<80, 8, 8, 2, 1, 2, true, 2>(stream, x, w, bias, y, pr, env); break;
+      }
+      return true;
+    }
     if (pr.out1 <= 8 && pr.N >= 2) {
       if (heavy)
         launchWindow3x3<64, 8, 8, 2, 2, 2, true, 2>(stream, x, w, bias, y, pr,
