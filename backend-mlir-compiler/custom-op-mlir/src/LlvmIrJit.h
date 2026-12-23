@@ -10,6 +10,10 @@
 #include <string>
 #include <vector>
 
+namespace llvm {
+class StringRef;
+}
+
 namespace mlir_compilation::customop {
 
 // In-process loader for the per-model LLVM bitcode artifact carried in
@@ -46,6 +50,8 @@ public:
   static std::unique_ptr<LlvmIrJit>
   createSharingRuntime(const std::vector<uint8_t> &bitcode,
                        const std::string &module_name);
+  static std::unique_ptr<LlvmIrJit>
+  createSharingRuntime(llvm::StringRef bitcode, const std::string &module_name);
 
   // Loads the libraries the shared JIT's modules link against (the kernel
   // library, hipBLASLt), if they are not yet. Loading runs their

@@ -1061,6 +1061,15 @@ bool LlvmIrJit::prepareSharedRuntime() { return sharedRuntimeJit() != nullptr; }
 std::unique_ptr<LlvmIrJit>
 LlvmIrJit::createSharingRuntime(const std::vector<uint8_t> &bitcode,
                                 const std::string &module_name) {
+  return createSharingRuntime(
+      llvm::StringRef(reinterpret_cast<const char *>(bitcode.data()),
+                      bitcode.size()),
+      module_name);
+}
+
+std::unique_ptr<LlvmIrJit>
+LlvmIrJit::createSharingRuntime(llvm::StringRef bitcode,
+                                const std::string &module_name) {
   SharedRuntimeJit *shared = sharedRuntimeJit();
   if (!shared)
     return nullptr;
@@ -1068,11 +1077,8 @@ LlvmIrJit::createSharingRuntime(const std::vector<uint8_t> &bitcode,
   llvm::orc::LLJIT &jit = *shared->jit;
 
   auto context = std::make_unique<llvm::LLVMContext>();
-  auto module = parseAndStamp(
-      jit, *context,
-      llvm::StringRef(reinterpret_cast<const char *>(bitcode.data()),
-                      bitcode.size()),
-      (kModelModulePrefix + module_name).str());
+  auto module = parseAndStamp(jit, *context, bitcode,
+                              (kModelModulePrefix + module_name).str());
   if (!module)
     return nullptr;
 

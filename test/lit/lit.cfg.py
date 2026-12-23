@@ -126,6 +126,11 @@ if getattr(config, "hip_loom", False):
 
 # What llama.cpp's ggml path builds (HIPDNN_EP_BUILD_GGML): its tests, and the
 # tools they read the compiled code and the ggml analyses with.
+# The native PyTorch frontend (HIPDNN_EP_BUILD_PYTORCH): hip-mlir-opt then
+# carries the Torch dialect and convert-torch-to-hip.
+if getattr(config, "hip_pytorch", False):
+    config.available_features.add("hip_pytorch")
+
 if getattr(config, "hip_ggml", False):
     config.available_features.add("hip_ggml")
     llvm_config.add_tool_substitutions(

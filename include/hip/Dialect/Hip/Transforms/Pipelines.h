@@ -129,6 +129,13 @@ void buildGgmlToHipPipeline(OpPassManager &pm,
 /// bufferizes.
 void buildOnnxToHipPipelineHead(OpPassManager &pm, bool demoteF64 = true);
 
+/// Build the pipeline for HIP-dialect tensor IR whose functions already take
+/// the context argument: the folds the ONNX head runs after its conversion,
+/// then the common tail. The ONNX plugin slots and rocMLIR do not apply.
+void buildHipInputPipeline(OpPassManager &pm,
+                           const OnnxToHipPipelineOptions &options,
+                           morphizen::FileSystem *fs = nullptr);
+
 /// Build the ONNX-to-HIP compilation pipeline.
 ///
 /// Converts ONNX-level tensor IR into fully bufferized HIP memref IR with
