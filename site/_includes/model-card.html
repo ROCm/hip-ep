@@ -136,7 +136,8 @@ dead anchor.
   property of the measurement, so with nothing measured there is nothing to
   name, and printing the unset value there read as a prompt of zero tokens.
   {%- endcomment -%}
-  <dl class="model-card__metrics">
+  {% assign spd = site.data.benchmarks.speculative_decode[include.m.id] -%}
+  <dl class="model-card__metrics{% if spd %} model-card__metrics--spd{% endif %}">
     <div>
       {%- if prefill_rate > 0 %}
       <dt><span class="visually-hidden">Prefill speed, at a prompt of </span>Prefill <span class="model-card__at">{{ prefill_at }}</span></dt>
@@ -154,19 +155,11 @@ dead anchor.
       <dd aria-label="Not published yet">&mdash;</dd>
       {%- endif %}
     </div>
+    {% if spd -%}
+    <div>
+      <dt>Decode <abbr title="Speculative decoding">SPD</abbr></dt>
+      <dd><a href="{{ spd.source }}" aria-label="{{ spd.tps }} tokens per second, release README">{{ spd.tps }}</a> <span>tok/s</span></dd>
+    </div>
+    {% endif -%}
   </dl>
-  {% assign spd_results = site.data.benchmarks.speculative_decode[include.m.id] -%}
-  {% if spd_results.size > 0 -%}
-  <div class="model-card__spd">
-    <p class="model-card__spd-label">Decode <abbr title="Speculative decoding">SPD</abbr></p>
-    <ul class="model-card__spd-results">
-      {% for result in spd_results -%}
-      <li class="model-card__spd-result">
-        <span>{{ result.platform }}{% if result.speedup %} · {{ result.speedup }}{% endif %}</span>
-        <strong>{% if result.source %}<a href="{{ result.source }}" aria-label="{{ result.tps }} tokens per second, release README">{{ result.tps }}</a>{% else %}{{ result.tps }}{% endif %} <small>tok/s</small></strong>
-      </li>
-      {% endfor -%}
-    </ul>
-  </div>
-  {% endif -%}
 </article>

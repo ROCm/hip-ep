@@ -1171,6 +1171,7 @@ a.card--link:hover .card__title::after { color: var(--accent); }
   margin: 0; padding-top: .8rem; border-top: 1px solid var(--border);
 }
 .model-card__metrics--single { grid-template-columns: 1fr; }
+.model-card__metrics--spd { grid-template-columns: repeat(3, minmax(0, 1fr)); }
 .model-card__metrics > div { margin: 0; }
 .model-card__metrics dt {
   font-family: var(--font-mono); font-size: .72rem; letter-spacing: .06em;
@@ -1198,20 +1199,6 @@ a.card--link:hover .card__title::after { color: var(--accent); }
 .model-card__metrics dt, .model-card__metrics dd { overflow-wrap: normal; }
 .model-card__cond { margin: .6rem 0 0; font-size: var(--step--1); color: var(--text-faint); }
 
-
-.model-card__spd { margin-top: .65rem; padding-top: .65rem; border-top: 1px solid var(--border); }
-.model-card__spd-label {
-  margin: 0 0 .3rem; font-family: var(--font-mono); font-size: .72rem;
-  letter-spacing: .06em; text-transform: uppercase; color: var(--text-faint);
-}
-.model-card__spd-results { list-style: none; margin: 0; padding: 0; }
-.model-card__spd-result {
-  display: flex; justify-content: space-between; align-items: baseline; gap: .65rem;
-  font-size: var(--step--1); color: var(--text-muted);
-}
-.model-card__spd-result + .model-card__spd-result { margin-top: .25rem; }
-.model-card__spd-result strong { white-space: nowrap; color: var(--text); font-variant-numeric: tabular-nums; }
-.model-card__spd-result small { font-size: inherit; font-weight: 400; }
 
 /* A caption under a table, not another paragraph of body copy. The table above
    it carries the facts and this line carries only the exceptions to them, so it
