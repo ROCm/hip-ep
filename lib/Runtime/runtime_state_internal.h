@@ -162,6 +162,13 @@ struct RuntimeState {
   // Same grow-on-demand / never-shrink policy as conv_scratch; lazily
   // allocated on first call, freed in hipdnn_ep_state_cleanup. Single-buffer
   // reuse is safe because the HIP stream is serialised.
+  // The side stream weight prefetches run on (wrap_prefetch), each after an
+  // event of the state's stream from a small ring: created on first use,
+  // destroyed in hipdnn_ep_state_cleanup.
+  hipStream_t prefetch_stream;
+  hipEvent_t prefetch_events[4];
+  int prefetch_event_next;
+
   void *qsigmoid_scratch;
   size_t qsigmoid_scratch_size;
 
