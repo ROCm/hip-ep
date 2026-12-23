@@ -39,6 +39,15 @@ void expectPick(int64_t n, int64_t c, int64_t h, int64_t w, int64_t k,
   ++g_failures;
 }
 
+void expect(bool ok, const std::string &what) {
+  if (ok) {
+    llvm::outs() << "[ OK ] " << what << "\n";
+    return;
+  }
+  llvm::errs() << "[FAIL] " << what << "\n";
+  ++g_failures;
+}
+
 } // namespace
 
 int main() {
@@ -64,6 +73,19 @@ int main() {
   expectPick(1, 1280, 8, 8, 1280, "4,1,0");
   expectPick(2, 1280, 8, 8, 1280, "4,1,0");
   expectPick(2, 2560, 8, 8, 1280, "4,1,0");
+  // The archs with instances (lib/Runtime/Kernels/CMakeLists.txt): of the
+  // gfx11 ones gfx1151 (gfx11 WMMA format) and gfx117x (gfx12 WMMA format).
+  using mlir::hip::winogradKernelSupportsArch;
+  for (const char *arch : {"gfx1151", "gfx1170", "gfx1171", "gfx1172",
+                           "gfx1200", "gfx1201", "gfx1250"})
+    expect(winogradKernelSupportsArch(arch),
+           std::string(arch) + " has the Winograd kernels");
+  for (const char *arch :
+       {"gfx1100", "gfx1101", "gfx1102", "gfx1103", "gfx1150", "gfx1152",
+        "gfx1153", "gfx1154", "gfx1173", "gfx11-generic", "gfx11-7-generic",
+        "gfx115x", "gfx117x", "gfx942", "gfx1030", "gfx11", ""})
+    expect(!winogradKernelSupportsArch(arch),
+           std::string("'") + arch + "' has no Winograd kernels");
   if (g_failures) {
     llvm::errs() << g_failures << " check(s) failed\n";
     return 1;

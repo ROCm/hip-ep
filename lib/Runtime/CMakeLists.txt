@@ -248,6 +248,7 @@ macro(compile_to_bitcode SOURCE_FILE OUTPUT_BC)
             ${CMAKE_CURRENT_SOURCE_DIR}/real/kquant_contract.h
             ${HIP_EP_RUNTIME_COMPONENT_DEPENDS}
             ${CMAKE_SOURCE_DIR}/include/hip/kquant_abi.h
+            ${CMAKE_SOURCE_DIR}/include/hip/row_program_abi.h
             ${CMAKE_SOURCE_DIR}/include/hip/moe_route_abi.h
             ${CMAKE_SOURCE_DIR}/lib/Runtime/Kernels/include/hip_custom_kernels.h)
     else()
@@ -375,6 +376,7 @@ if(NOT BUILD_MOCK_RUNTIME)
     compile_to_bitcode(real/dequant_bnb4.cpp runtime_dequant_bnb4.bc)
     compile_to_bitcode(real/qmoe.cpp runtime_qmoe.bc)
     compile_to_bitcode(real/qmoe_expert_cache.cpp runtime_qmoe_expert_cache.bc)
+    compile_to_bitcode(real/kv_mirror.cpp runtime_kv_mirror.bc)
     compile_to_bitcode(real/qmoe_amd.cpp runtime_qmoe_amd.bc)
     compile_to_bitcode(real/gather_block_quantized.cpp runtime_gather_block_quantized.bc)
     compile_to_bitcode(real/qdq.cpp runtime_qdq.bc)
@@ -499,6 +501,7 @@ if(NOT BUILD_MOCK_RUNTIME)
         ${CMAKE_CURRENT_BINARY_DIR}/runtime_dequant_bnb4.bc
         ${CMAKE_CURRENT_BINARY_DIR}/runtime_qmoe.bc
         ${CMAKE_CURRENT_BINARY_DIR}/runtime_qmoe_expert_cache.bc
+        ${CMAKE_CURRENT_BINARY_DIR}/runtime_kv_mirror.bc
         ${CMAKE_CURRENT_BINARY_DIR}/runtime_qmoe_amd.bc
         ${CMAKE_CURRENT_BINARY_DIR}/runtime_causal_conv_with_state.bc
         ${CMAKE_CURRENT_BINARY_DIR}/test_hip_from_dll.bc

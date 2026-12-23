@@ -17,6 +17,7 @@
 #include "hip/Dialect/Hip/IR/HipDialect.h"
 #include "hip/artifact_abi.h"
 
+#include <llvm/ADT/STLExtras.h>
 #include <llvm/ADT/StringSet.h>
 #include <llvm/Support/FormatVariadic.h>
 #include <mlir/IR/BuiltinAttributes.h>
@@ -26,7 +27,12 @@
 namespace mlir::hip {
 
 bool winogradKernelSupportsArch(llvm::StringRef arch) {
-  return arch == "gfx1151" || arch.starts_with("gfx12");
+  // The gfx11 archs whose slices have the instances
+  // (lib/Runtime/Kernels/CMakeLists.txt): gfx1151 with the gfx11 WMMA format,
+  // gfx117x with the gfx12 one.
+  static constexpr llvm::StringLiteral kGfx11[] = {"gfx1151", "gfx1170",
+                                                   "gfx1171", "gfx1172"};
+  return llvm::is_contained(kGfx11, arch) || arch.starts_with("gfx12");
 }
 
 WinogradConfig pickWinogradInstance(int64_t n, int64_t c, int64_t k, int64_t h,
@@ -41,9 +47,9 @@ WinogradConfig pickWinogradInstance(int64_t n, int64_t c, int64_t k, int64_t h,
   // fast. The raw filter store (8 waves, full transform) lost to fold-at-end
   // on every timed gfx1151 shape, so it is not instantiated; the kernel keeps
   // its code path, and it can be instantiated again if gfx12 timings show it
-  // winning. gfx12 takes the same rule, untimed. Every configuration
-  // returned here must be one of the instances
-  // compiled in lib/Runtime/Kernels/hip/winograd/winograd_conv_nw<waves>.hip.
+  // winning. gfx117x and gfx12 take the same rule, untimed. Every
+  // configuration returned here must be one of the instances compiled in
+  // lib/Runtime/Kernels/hip/winograd/winograd_conv_nw<waves>.hip.
   WinogradConfig config;
   constexpr int64_t kEightWaveWork = 1500000;
   constexpr int64_t kEightWaveTiles = 128;
