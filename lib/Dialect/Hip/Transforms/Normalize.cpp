@@ -10,10 +10,12 @@
 // holds only the pass that applies them:
 //
 //   normalize_pattern/decompose_constant_pow.cpp  constant-exponent hip.pow
+//   normalize_pattern/pack_elementwise_rank.cpp   elementwise rank packing
 //
 //===----------------------------------------------------------------------===//
 
 #include "normalize_pattern/decompose_constant_pow.hpp"
+#include "normalize_pattern/pack_elementwise_rank.hpp"
 
 #include "hip/Dialect/Hip/Transforms/Passes.h"
 
@@ -33,6 +35,7 @@ struct NormalizePass : public impl::NormalizePassBase<NormalizePass> {
   void runOnOperation() override {
     RewritePatternSet patterns(&getContext());
     normalize::populateDecomposeConstantPowPattern(patterns);
+    normalize::populatePackElementwiseRankPattern(patterns);
     if (failed(applyPatternsGreedily(getOperation(), std::move(patterns))))
       signalPassFailure();
   }

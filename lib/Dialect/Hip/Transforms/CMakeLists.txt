@@ -84,6 +84,7 @@ add_library(HipDialectTransforms STATIC
   MaterializeHostScalars.cpp
   Normalize.cpp
   normalize_pattern/decompose_constant_pow.cpp
+  normalize_pattern/pack_elementwise_rank.cpp
   OptimizeMemRefs.cpp
   Pipelines.cpp
   PoolAllocs.cpp
