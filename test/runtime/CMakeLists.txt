@@ -228,7 +228,8 @@ target_link_libraries(test-kv-mirror PRIVATE Threads::Threads)
 add_test(NAME KvMirrorRuntimeUnitTest COMMAND test-kv-mirror)
 set_target_properties(test-kv-mirror PROPERTIES FOLDER "runtime-tests")
 
-# The K-quant, Q8_1 and token-major GQA custom kernels, on a GPU.
-if(HIPDNN_EP_BUILD_GGML AND NOT BUILD_MOCK_RUNTIME)
+# The reduce scratch contract and, with the ggml build, the K-quant, Q8_1 and
+# token-major GQA custom kernels, on a GPU.
+if(NOT BUILD_MOCK_RUNTIME)
   add_subdirectory(custom_kernels)
 endif()

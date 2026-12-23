@@ -202,12 +202,13 @@ __global__ void reduce_sum_i32_kernel(
 }
 
 // =============================================================================
-// FP16 / FP32 sum and mean reduction
+// FP16 / FP32 / FP64 sum and mean reduction
 // =============================================================================
 //
-// ReduceSum and ReduceMean share these kernels: both dtypes accumulate in float
-// and divide by `denom` before narrowing (1 for a sum, reduce_size = num_input /
-// num_output for a mean). Keeping the mean division
+// ReduceSum and ReduceMean share these kernels: fp16 and fp32 accumulate in
+// float, fp64 in double (a float accumulator would silently lose the precision
+// the model asked for), and the sum is divided by `denom` before narrowing (1
+// for a sum, reduce_size = num_input / num_output for a mean). Keeping the mean division
 // in-kernel (rather than synthesizing a 1/reduce_size scalar constant and a
 // separate Mul) is what makes hip.reduce_mean tolerant of a dynamic reduce axis:
 // reduce_size is computed at runtime, never baked into the IR. fp32 inputs come
@@ -230,6 +231,11 @@ __global__ void reduce_sum_i32_kernel(
 //  * small (inner == 1, short rows): one thread per output. A block per row
 //    would be a 2-32 thread workgroup, i.e. mostly empty wavefronts.
 
+// Accumulator type of the float reductions over element type T.
+template <typename T> struct ReduceAcc { using type = float; };
+template <> struct ReduceAcc<double> { using type = double; };
+template <typename T> using ReduceAccT = typename ReduceAcc<T>::type;
+
 template <typename T> struct ReduceElem;
 template <> struct ReduceElem<__half> {
   static __device__ __forceinline__ float load(__half v) {
@@ -243,6 +249,10 @@ template <> struct ReduceElem<float> {
   static __device__ __forceinline__ float load(float v) { return v; }
   static __device__ __forceinline__ float store(float v) { return v; }
 };
+template <> struct ReduceElem<double> {
+  static __device__ __forceinline__ double load(double v) { return v; }
+  static __device__ __forceinline__ double store(double v) { return v; }
+};
 
 // Unsigned integer type of the requested byte width, used to issue a single
 // 2/4/8/16-byte load for VEC consecutive elements.
@@ -255,7 +265,8 @@ template <> struct ReduceRaw<16> { using type = uint4; };
 // Loads VEC consecutive elements with one access. `p` must be aligned to
 // sizeof(T) * VEC; the host launcher only selects VEC > 1 when it is.
 template <typename T, int VEC>
-__device__ __forceinline__ void reduce_load_vec(const T* p, float (&out)[VEC]) {
+__device__ __forceinline__ void reduce_load_vec(const T* p,
+                                                ReduceAccT<T> (&out)[VEC]) {
   using Raw = typename ReduceRaw<static_cast<int>(sizeof(T)) * VEC>::type;
   const Raw raw = *reinterpret_cast<const Raw*>(p);
   T tmp[VEC];
@@ -272,22 +283,24 @@ template <typename T, int VEC>
 __global__ void reduce_float_strided_kernel(const T* __restrict__ x,
                                             T* __restrict__ y, int64_t R,
                                             int64_t inner, int colBlocks,
-                                            float denom) {
-  extern __shared__ float reduce_part[];
+                                            ReduceAccT<T> denom) {
+  using Acc = ReduceAccT<T>;
+  extern __shared__ __align__(16) unsigned char reduce_part_raw[];
+  Acc* reduce_part = reinterpret_cast<Acc*>(reduce_part_raw);
   const int TX = blockDim.x;
   const int RS = blockDim.y;
   const int64_t oo = blockIdx.x / colBlocks;
   const int64_t cb = blockIdx.x - oo * colBlocks;
   const int64_t col = (cb * TX + threadIdx.x) * VEC;
 
-  float acc[VEC];
+  Acc acc[VEC];
 #pragma unroll
   for (int v = 0; v < VEC; ++v)
-    acc[v] = 0.f;
+    acc[v] = Acc(0);
   if (col < inner) {
     const T* base = x + oo * R * inner + col;
     for (int64_t r = threadIdx.y; r < R; r += RS) {
-      float f[VEC];
+      Acc f[VEC];
       reduce_load_vec<T, VEC>(base + r * inner, f);
 #pragma unroll
       for (int v = 0; v < VEC; ++v)
@@ -312,7 +325,7 @@ __global__ void reduce_float_strided_kernel(const T* __restrict__ x,
   if (threadIdx.y == 0 && col < inner) {
 #pragma unroll
     for (int v = 0; v < VEC; ++v) {
-      float s = 0.f;
+      Acc s = Acc(0);
       for (int k = 0; k < RS; ++k)
         s += reduce_part[k * (TX * VEC) + threadIdx.x * VEC + v];
       y[oo * inner + col + v] = ReduceElem<T>::store(s / denom);
@@ -321,8 +334,9 @@ __global__ void reduce_float_strided_kernel(const T* __restrict__ x,
 }
 
 // Block-wide sum via warp shuffles; the result is valid in thread 0. `lds`
-// must hold one float per warp (at most 32 for a 1024-thread block).
-__device__ __forceinline__ float reduce_block_sum(float v, float* lds) {
+// must hold one accumulator per warp (at most 32 for a 1024-thread block).
+template <typename Acc>
+__device__ __forceinline__ Acc reduce_block_sum(Acc v, Acc* lds) {
   for (int off = warpSize / 2; off > 0; off >>= 1)
     v += __shfl_down(v, off);
   const int lane = threadIdx.x % warpSize;
@@ -331,7 +345,7 @@ __device__ __forceinline__ float reduce_block_sum(float v, float* lds) {
     lds[wid] = v;
   __syncthreads();
   const int nw = (blockDim.x + warpSize - 1) / warpSize;
-  v = (threadIdx.x < nw) ? lds[threadIdx.x] : 0.f;
+  v = (threadIdx.x < nw) ? lds[threadIdx.x] : Acc(0);
   if (wid == 0) {
     for (int off = warpSize / 2; off > 0; off >>= 1)
       v += __shfl_down(v, off);
@@ -347,19 +361,20 @@ __device__ __forceinline__ float reduce_block_sum(float v, float* lds) {
 template <typename T, int VEC>
 __global__ void reduce_float_rows_kernel(const T* __restrict__ x,
                                          T* __restrict__ y,
-                                         float* __restrict__ partial,
+                                         ReduceAccT<T>* __restrict__ partial,
                                          int64_t R, int64_t chunkLen,
-                                         int chunks, float denom) {
-  __shared__ float lds[32];
+                                         int chunks, ReduceAccT<T> denom) {
+  using Acc = ReduceAccT<T>;
+  __shared__ Acc lds[32];
   const int64_t row = blockIdx.x;
   const int64_t begin = static_cast<int64_t>(blockIdx.y) * chunkLen;
   const int64_t end = begin + chunkLen < R ? begin + chunkLen : R;
   const T* p = x + row * R;
 
-  float s = 0.f;
+  Acc s = Acc(0);
   int64_t i = begin + static_cast<int64_t>(threadIdx.x) * VEC;
   for (; i + VEC <= end; i += static_cast<int64_t>(blockDim.x) * VEC) {
-    float f[VEC];
+    Acc f[VEC];
     reduce_load_vec<T, VEC>(p + i, f);
 #pragma unroll
     for (int v = 0; v < VEC; ++v)
@@ -381,11 +396,12 @@ __global__ void reduce_float_rows_kernel(const T* __restrict__ x,
 
 // Combines the per-chunk partial sums of one row (block).
 template <typename T>
-__global__ void reduce_float_rows_final_kernel(const float* __restrict__ partial,
-                                               T* __restrict__ y, int chunks,
-                                               float denom) {
-  __shared__ float lds[32];
-  float s = 0.f;
+__global__ void reduce_float_rows_final_kernel(
+    const ReduceAccT<T>* __restrict__ partial, T* __restrict__ y, int chunks,
+    ReduceAccT<T> denom) {
+  using Acc = ReduceAccT<T>;
+  __shared__ Acc lds[32];
+  Acc s = Acc(0);
   for (int i = threadIdx.x; i < chunks; i += blockDim.x)
     s += partial[static_cast<int64_t>(blockIdx.x) * chunks + i];
   s = reduce_block_sum(s, lds);
@@ -398,13 +414,14 @@ template <typename T>
 __global__ void reduce_float_small_kernel(const T* __restrict__ x,
                                           T* __restrict__ y, int64_t R,
                                           int64_t num_output_elements,
-                                          float denom) {
+                                          ReduceAccT<T> denom) {
+  using Acc = ReduceAccT<T>;
   const int64_t idx =
       static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
   if (idx >= num_output_elements)
     return;
   const T* p = x + idx * R;
-  float s = 0.f;
+  Acc s = Acc(0);
   for (int64_t r = 0; r < R; ++r)
     s += ReduceElem<T>::load(p[r]);
   y[idx] = ReduceElem<T>::store(s / denom);
@@ -462,7 +479,7 @@ template <typename Pred> int reduce_pick_vec(int max_vec, Pred ok) {
 
 template <typename T, int VEC>
 int launch_reduce_strided(hipStream_t stream, const T* x, T* y, int64_t outer,
-                          int64_t R, int64_t inner, float denom) {
+                          int64_t R, int64_t inner, ReduceAccT<T> denom) {
   // One block spans TX lanes of VEC columns each; narrow inner dims use fewer
   // lanes rather than leaving most of the block idle.
   const int64_t lanes = (inner + VEC - 1) / VEC;
@@ -475,7 +492,7 @@ int launch_reduce_strided(hipStream_t stream, const T* x, T* y, int64_t outer,
   // the shared-memory staging buffer within 32 KiB.
   const int max_threads_y = std::max(1, 1024 / tx);
   const int max_lds_y =
-      std::max<int>(1, static_cast<int>(32768 / (tx * VEC * sizeof(float))));
+      std::max<int>(1, static_cast<int>(32768 / (tx * VEC * sizeof(ReduceAccT<T>))));
   const int max_ry = std::min({max_threads_y, max_lds_y,
                                reduce_pow2_floor(std::max<int64_t>(R, 1))});
   int ry = std::min(max_ry, reduce_pow2_floor(std::max(1, 256 / tx)));
@@ -486,7 +503,7 @@ int launch_reduce_strided(hipStream_t stream, const T* x, T* y, int64_t outer,
   if (blocks > 0x7fffffffLL)
     return -1;
   const size_t shared =
-      ry > 1 ? static_cast<size_t>(ry) * tx * VEC * sizeof(float) : 0;
+      ry > 1 ? static_cast<size_t>(ry) * tx * VEC * sizeof(ReduceAccT<T>) : 0;
   CUSTOM_KERNELS_DEBUG_LOG("[custom_kernels] reduce: strided vec=%d "
                            "tx=%d ry=%d blocks=%lld\n",
                            VEC, tx, ry, (long long)blocks);
@@ -499,7 +516,7 @@ int launch_reduce_strided(hipStream_t stream, const T* x, T* y, int64_t outer,
 
 template <typename T>
 int dispatch_reduce_strided(hipStream_t stream, const T* x, T* y, int64_t outer,
-                            int64_t R, int64_t inner, float denom) {
+                            int64_t R, int64_t inner, ReduceAccT<T> denom) {
   constexpr int kMaxVec = 16 / sizeof(T);
   const auto addr = reinterpret_cast<std::uintptr_t>(x);
   // Widest aligned vector that still leaves a full row of 64 lanes across the
@@ -525,9 +542,9 @@ int dispatch_reduce_strided(hipStream_t stream, const T* x, T* y, int64_t outer,
 }
 
 template <typename T, int VEC>
-int launch_reduce_rows(hipStream_t stream, const T* x, T* y, float* scratch,
-                       size_t scratch_bytes, int64_t outer, int64_t R,
-                       float denom) {
+int launch_reduce_rows(hipStream_t stream, const T* x, T* y,
+                       ReduceAccT<T>* scratch, size_t scratch_bytes,
+                       int64_t outer, int64_t R, ReduceAccT<T> denom) {
   int64_t chunks = reduce_planned_chunks(outer, R);
   int64_t chunk_len = R;
   if (chunks > 1) {
@@ -537,7 +554,8 @@ int launch_reduce_rows(hipStream_t stream, const T* x, T* y, float* scratch,
   // Without room for the partial sums, fall back to one block per row.
   if (chunks > 1 &&
       (scratch == nullptr ||
-       scratch_bytes < static_cast<size_t>(outer * chunks) * sizeof(float))) {
+       scratch_bytes <
+           static_cast<size_t>(outer * chunks) * sizeof(ReduceAccT<T>))) {
     chunks = 1;
     chunk_len = R;
   }
@@ -567,9 +585,9 @@ int launch_reduce_rows(hipStream_t stream, const T* x, T* y, float* scratch,
 }
 
 template <typename T>
-int dispatch_reduce_rows(hipStream_t stream, const T* x, T* y, float* scratch,
-                         size_t scratch_bytes, int64_t outer, int64_t R,
-                         float denom) {
+int dispatch_reduce_rows(hipStream_t stream, const T* x, T* y,
+                         ReduceAccT<T>* scratch, size_t scratch_bytes,
+                         int64_t outer, int64_t R, ReduceAccT<T> denom) {
   constexpr int kMaxVec = 16 / sizeof(T);
   const auto addr = reinterpret_cast<std::uintptr_t>(x);
   // Rows are R elements apart, so every row start is vector aligned iff the
@@ -597,12 +615,12 @@ int dispatch_reduce_rows(hipStream_t stream, const T* x, T* y, float* scratch,
   }
 }
 
-// Sums each reduced slice in float and writes sum / denom (R for a mean, 1 for
-// a sum).
+// Sums each reduced slice (in float, or in double for fp64) and writes
+// sum / denom (R for a mean, 1 for a sum).
 template <typename T>
 int launch_float_reduce(hipStream_t stream, const void* data, void* output,
                         int64_t outer, int64_t R, int64_t inner, void* scratch,
-                        size_t scratch_bytes, float denom) {
+                        size_t scratch_bytes, ReduceAccT<T> denom) {
   const T* x = static_cast<const T*>(data);
   T* y = static_cast<T*>(output);
   if (inner > 1)
@@ -614,15 +632,52 @@ int launch_float_reduce(hipStream_t stream, const void* data, void* output,
                        0, stream, x, y, R, n, denom);
     return 0;
   }
-  return dispatch_reduce_rows<T>(stream, x, y, static_cast<float*>(scratch),
+  return dispatch_reduce_rows<T>(stream, x, y, static_cast<ReduceAccT<T>*>(scratch),
                                  scratch_bytes, outer, R, denom);
+}
+
+bool is_float_reduce_dtype(int hip_dtype) {
+  return hip_dtype == HIP_DTYPE_FLOAT16 || hip_dtype == HIP_DTYPE_FLOAT32 ||
+         hip_dtype == HIP_DTYPE_FLOAT64;
+}
+
+const char* float_reduce_dtype_name(int hip_dtype) {
+  switch (hip_dtype) {
+  case HIP_DTYPE_FLOAT16: return "FLOAT16";
+  case HIP_DTYPE_FLOAT32: return "FLOAT32";
+  case HIP_DTYPE_FLOAT64: return "FLOAT64";
+  default: return "?";
+  }
+}
+
+// launch_float_reduce for a dtype accepted by is_float_reduce_dtype.
+int launch_float_reduce_dtype(int hip_dtype, hipStream_t stream,
+                              const void* data, void* output, int64_t outer,
+                              int64_t R, int64_t inner, void* scratch,
+                              size_t scratch_bytes, int64_t denom) {
+  switch (hip_dtype) {
+  case HIP_DTYPE_FLOAT16:
+    return launch_float_reduce<__half>(stream, data, output, outer, R, inner,
+                                       scratch, scratch_bytes,
+                                       static_cast<float>(denom));
+  case HIP_DTYPE_FLOAT64:
+    return launch_float_reduce<double>(stream, data, output, outer, R, inner,
+                                       scratch, scratch_bytes,
+                                       static_cast<double>(denom));
+  default:
+    return launch_float_reduce<float>(stream, data, output, outer, R, inner,
+                                      scratch, scratch_bytes,
+                                      static_cast<float>(denom));
+  }
 }
 
 } // namespace
 
 // Bytes of scratch hip_reduce_sum / hip_reduce_mean can use for this shape (0 if
 // none). Pass at least this much to get the split-row path; a smaller or null
-// scratch is safe and just selects one block per row.
+// scratch is safe and just selects one block per row. The partial sums are
+// sized for the widest accumulator (double), which is a few KiB at most, so the
+// answer does not depend on the dtype.
 extern "C" size_t hip_reduce_scratch_bytes(int64_t num_input_elements,
                                            int64_t num_output_elements,
                                            int64_t inner_size) {
@@ -635,7 +690,7 @@ extern "C" size_t hip_reduce_scratch_bytes(int64_t num_input_elements,
     return 0;
   const int64_t chunks = reduce_planned_chunks(num_output_elements, R);
   return chunks > 1
-             ? static_cast<size_t>(num_output_elements * chunks) * sizeof(float)
+             ? static_cast<size_t>(num_output_elements * chunks) * sizeof(double)
              : 0;
 }
 
@@ -669,32 +724,28 @@ extern "C" int hip_reduce_mean(
 
   // ONNX ReduceMean is float-domain. fp16 is the common true-fp16 EP path; fp32
   // is required by models that upcast to fp32 before the mean (e.g. an attention
-  // QK-normalization RMSNorm computed in fp32 for stability). Integer dtypes are
-  // rejected so a genuine regression surfaces loudly rather than mis-dividing.
-  if (hip_dtype != HIP_DTYPE_FLOAT16 && hip_dtype != HIP_DTYPE_FLOAT32) {
+  // QK-normalization RMSNorm computed in fp32 for stability), and fp64 by
+  // statistics a frontend keeps in double. Integer dtypes are rejected so a
+  // genuine regression surfaces loudly rather than mis-dividing.
+  if (!is_float_reduce_dtype(hip_dtype)) {
     fprintf(stderr,
             "[custom_kernels] hip_reduce_mean: unsupported dtype=%d "
-            "(only FLOAT16/FLOAT32)\n",
+            "(only FLOAT16/FLOAT32/FLOAT64)\n",
             hip_dtype);
     return -1;
   }
 
   CUSTOM_KERNELS_DEBUG_LOG("[custom_kernels] hip_reduce_mean: dtype=%s, "
           "input=%lld, output=%lld, reduce_size=%lld, inner=%lld\n",
-          hip_dtype == HIP_DTYPE_FLOAT16 ? "FLOAT16" : "FLOAT32",
+          float_reduce_dtype_name(hip_dtype),
           (long long)num_input_elements, (long long)num_output_elements,
           (long long)reduce_size, (long long)inner_size);
 
   // Clear any stale error so the check after the launch reports this launch.
   (void)hipGetLastError();
-  const float denom = static_cast<float>(reduce_size);
-  int rc = hip_dtype == HIP_DTYPE_FLOAT16
-               ? launch_float_reduce<__half>(hip_stream, data, output, outer,
-                                             reduce_size, inner_size, scratch,
-                                             scratch_bytes, denom)
-               : launch_float_reduce<float>(hip_stream, data, output, outer,
-                                            reduce_size, inner_size, scratch,
-                                            scratch_bytes, denom);
+  int rc = launch_float_reduce_dtype(hip_dtype, hip_stream, data, output, outer,
+                                     reduce_size, inner_size, scratch,
+                                     scratch_bytes, reduce_size);
   if (rc != 0) {
     fprintf(stderr,
             "[custom_kernels] hip_reduce_mean: launch grid too large\n");
@@ -742,7 +793,7 @@ extern "C" int hip_reduce_sum(
   // Clear any stale error so the check after the launch reports this launch.
   (void)hipGetLastError();
 
-  if (hip_dtype == HIP_DTYPE_FLOAT16 || hip_dtype == HIP_DTYPE_FLOAT32) {
+  if (is_float_reduce_dtype(hip_dtype)) {
     if (num_output_elements % inner_size != 0) {
       fprintf(stderr,
               "[custom_kernels] hip_reduce_sum: output(%lld) not divisible "
@@ -753,16 +804,12 @@ extern "C" int hip_reduce_sum(
     const int64_t outer = num_output_elements / inner_size;
     CUSTOM_KERNELS_DEBUG_LOG("[custom_kernels] hip_reduce_sum: dtype=%s, "
             "input=%lld, output=%lld, reduce_size=%lld, inner=%lld\n",
-            hip_dtype == HIP_DTYPE_FLOAT16 ? "FLOAT16" : "FLOAT32",
+            float_reduce_dtype_name(hip_dtype),
             (long long)num_input_elements, (long long)num_output_elements,
             (long long)reduce_size, (long long)inner_size);
-    int rc = hip_dtype == HIP_DTYPE_FLOAT16
-                 ? launch_float_reduce<__half>(hip_stream, data, output, outer,
-                                               reduce_size, inner_size, scratch,
-                                               scratch_bytes, 1.0f)
-                 : launch_float_reduce<float>(hip_stream, data, output, outer,
-                                              reduce_size, inner_size, scratch,
-                                              scratch_bytes, 1.0f);
+    int rc = launch_float_reduce_dtype(hip_dtype, hip_stream, data, output,
+                                       outer, reduce_size, inner_size, scratch,
+                                       scratch_bytes, 1);
     if (rc != 0) {
       fprintf(stderr,
               "[custom_kernels] hip_reduce_sum: launch grid too large\n");

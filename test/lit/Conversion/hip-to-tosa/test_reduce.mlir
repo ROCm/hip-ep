@@ -336,6 +336,35 @@ func.func @reduce_prod_f64(%ctx: !hip.context, %data: tensor<2x8xf64>,
   return %r : tensor<2x1xf64>
 }
 
+// reduce_sum and reduce_mean are gated on the element type as well. The runtime
+// has f64 kernels for both, but rocMLIR cannot compile an f64 tosa.reduce_sum,
+// so the ops must stay hip ops rather than become one.
+// CHECK-LABEL: func.func @reduce_sum_f64
+// CHECK: hip.reduce_sum
+// CHECK-NOT: tosa.reduce_sum
+func.func @reduce_sum_f64(%ctx: !hip.context, %data: tensor<2x8xf64>,
+                          %init: tensor<2x1xf64>) -> tensor<2x1xf64>
+    attributes {rock.kernel} {
+  %axes = arith.constant dense<[1]> : tensor<1xi64>
+  %r = hip.reduce_sum(%ctx)
+         ins(%data, %axes : tensor<2x8xf64>, tensor<1xi64>)
+         outs(%init : tensor<2x1xf64>) : tensor<2x1xf64>
+  return %r : tensor<2x1xf64>
+}
+
+// CHECK-LABEL: func.func @reduce_mean_f64
+// CHECK: hip.reduce_mean
+// CHECK-NOT: tosa.reduce_sum
+func.func @reduce_mean_f64(%ctx: !hip.context, %data: tensor<2x8xf64>,
+                           %init: tensor<2x1xf64>) -> tensor<2x1xf64>
+    attributes {rock.kernel} {
+  %axes = arith.constant dense<[1]> : tensor<1xi64>
+  %r = hip.reduce_mean(%ctx)
+         ins(%data, %axes : tensor<2x8xf64>, tensor<1xi64>)
+         outs(%init : tensor<2x1xf64>) : tensor<2x1xf64>
+  return %r : tensor<2x1xf64>
+}
+
 // Unsigned is declined for the sign-agnostic reductions too, and not because
 // the arithmetic would differ -- two's-complement multiply gives the same bits
 // whichever way the sign bit is read. It is that no TOSA lowering accepts an
@@ -353,6 +382,22 @@ func.func @reduce_prod_unsigned(%ctx: !hip.context, %data: tensor<2x8xui32>,
          ins(%data, %axes : tensor<2x8xui32>, tensor<1xi64>)
          outs(%init : tensor<2x1xui32>) : tensor<2x1xui32>
   return %r : tensor<2x1xui32>
+}
+
+// The f64 exemption is exactly f64. An unsigned sum has no runtime kernel
+// either, so it must not stay a hip op: it goes through the converter like any
+// non-f64 type instead of failing in wrap_reduce_sum at run time.
+// CHECK-LABEL: func.func @reduce_sum_unsigned
+// CHECK: tosa.reduce_sum
+// CHECK-NOT: hip.reduce_sum
+func.func @reduce_sum_unsigned(%ctx: !hip.context, %data: tensor<2x8xui8>,
+                               %init: tensor<2x1xui8>) -> tensor<2x1xui8>
+    attributes {rock.kernel} {
+  %axes = arith.constant dense<[1]> : tensor<1xi64>
+  %r = hip.reduce_sum(%ctx)
+         ins(%data, %axes : tensor<2x8xui8>, tensor<1xi64>)
+         outs(%init : tensor<2x1xui8>) : tensor<2x1xui8>
+  return %r : tensor<2x1xui8>
 }
 
 // Structure, not just element type: an f16 reduce_max is a type this pass can
@@ -481,6 +526,22 @@ func.func @integer_mean(%ctx: !hip.context, %data: tensor<2x8xi32>,
          ins(%data, %axes : tensor<2x8xi32>, tensor<1xi64>)
          outs(%init : tensor<2x1xi32>) : tensor<2x1xi32>
   return %r : tensor<2x1xi32>
+}
+
+// -----
+
+// Only f64 is kept as a hip op for sum and mean. An unsigned mean has no TOSA
+// spelling and no runtime kernel, so it must fail here, at compile time, rather
+// than reach wrap_reduce_mean and fail at run time.
+func.func @unsigned_mean(%ctx: !hip.context, %data: tensor<2x8xui8>,
+                         %init: tensor<2x1xui8>) -> tensor<2x1xui8>
+    attributes {rock.kernel} {
+  %axes = arith.constant dense<[1]> : tensor<1xi64>
+  // expected-error @+1 {{failed to legalize operation 'hip.reduce_mean'}}
+  %r = hip.reduce_mean(%ctx)
+         ins(%data, %axes : tensor<2x8xui8>, tensor<1xi64>)
+         outs(%init : tensor<2x1xui8>) : tensor<2x1xui8>
+  return %r : tensor<2x1xui8>
 }
 
 // -----
