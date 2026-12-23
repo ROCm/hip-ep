@@ -267,6 +267,9 @@ void testLayoutParamsTarget() {
         "gfx1151, unset: layout on, +lp=<key>.<fit>");
   setEnv("HIPDNN_EP_ROCMLIR_CHANNELS_LAST", "1");
   check(rocMlirArtifactTargetFor(&noCU) == target, "unset = 1 on gfx1151");
+  // Set but empty is off, not the default of the arch.
+  setEnv("HIPDNN_EP_ROCMLIR_CHANNELS_LAST", "");
+  check(rocMlirArtifactTargetFor(&noCU) == off, "empty = 0 on gfx1151");
 
   // The gfx120x family set: gfx1201 and gfx1200 alike.
   setEnv("HIPDNN_EP_ROCMLIR_CHANNELS_LAST", nullptr);

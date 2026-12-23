@@ -216,9 +216,10 @@ void dumpModuleText(mlir::ModuleOp module, llvm::StringRef label,
 mlir::hip::RocMlirChannelsLastSetting
 channelsLastSetting(llvm::StringRef arch) {
   // Unset: on where the arch's parameter set says so (layoutDefaultOn), as
-  // the value 1; an arch without a fitted set stays channels-first.
-  std::string value = hip_get_env("HIPDNN_EP_ROCMLIR_CHANNELS_LAST");
-  if (value.empty())
+  // the value 1; an arch without a fitted set stays channels-first. A value
+  // that is set but empty is off (hip_value_is_on).
+  std::string value;
+  if (!hip_env_lookup("HIPDNN_EP_ROCMLIR_CHANNELS_LAST", value))
     value = mlir::hip::findConvLayoutParams(arch).layoutDefaultOn ? "1" : "0";
   return mlir::hip::parseRocMlirChannelsLastSetting(value);
 }
