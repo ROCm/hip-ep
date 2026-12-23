@@ -32,21 +32,36 @@
 //                           <m>...
 //     Checks each M as run-files does, then times it: the weights rotate
 //     through device copies totalling at least <cold bytes> (so each launch
-//     reads them from memory), <warmups> launches bring the clocks up, and
+//     reads them from memory), <warmups> launches bring the clocks up
+//     (<count>:<seconds> runs at least <count> launches and keeps launching
+//     in batches until the warm-up's time, measured with HIP events from its
+//     first launch, reaches <seconds>; each M prints the count it ran and
+//     the measured seconds), and
 //     each of <samples> launches is timed with HIP events on the stream.
 //     The rotation continues across the M values, so no M starts on a copy
 //     the previous M left in the cache. Prints one JSON line per M, with
-//     the bytes one launch reads (weights, activations) and writes (output).
+//     the bytes one launch reads (weights, activations) and writes (output)
+//     and the measurement protocol version.
 //     The event time includes the host work of each launch (the grid function,
 //     kernel argument packing and launch latency); for kernel time, trace the
 //     run with rocprofv3: each M idles 250 ms before its launches so its
-//     dispatches form one segment of 1 + <warmups> + <samples> launches.
+//     dispatches form one segment of 1 + <warmups> + <samples> launches,
+//     with the warm-up count printed for that M.
+//   test-loom-packed-device protocol
+//     Without a GPU: prints {"protocol": <version>}, the version of the time
+//     modes' measurement protocol. The tuning sweep refuses a runner that
+//     reports another version than its own (Schedules/sweep/config.py).
+//   test-loom-packed-device pci
+//     Prints the PCI bus id of the device the run and time modes use (HIP
+//     device 0), so a comparison can time the same GPU through another API;
+//     exits 77 when there is no HIP device. The time modes also report it
+//     with each M.
 //   test-loom-packed-device predict <image.bin> <grid.so> <m>...
 //     Without a GPU, as grid: one JSON line per M with the selected entry,
 //     its dispatch index, grid (workgroups), workgroup size and a hash of
 //     its code object (FNV-1a 64), or an error (more or fewer than one
 //     dispatch, or a grid over the launch limits; exits 1). The tuning sweep
-//     (lib/Loom/Ops/MatmulPacked/Tuning/sweep) predicts every timed launch
+//     (lib/Loom/Ops/MatmulPacked/Schedules/sweep) predicts every timed launch
 //     with it.
 //   test-loom-packed-device time-sampled <image.bin> <grid.so> <storage> <n>
 //                           <k> <directory> <tag> <warmups> <samples>
@@ -64,9 +79,18 @@
 
 #include <hip/hip_runtime.h>
 
+#ifdef _WIN32
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#define WIN32_LEAN_AND_MEAN
+#include <windows.h>
+#else
 #include <dlfcn.h>
+#endif
 
 #include <algorithm>
+#include <cerrno>
 #include <chrono>
 #include <cmath>
 #include <cstdio>
@@ -74,6 +98,7 @@
 #include <cstring>
 #include <fstream>
 #include <iterator>
+#include <limits>
 #include <optional>
 #include <random>
 #include <string>
@@ -225,10 +250,23 @@ bool loadCompiled(const char *imagePath, const char *gridPath,
   compiled.image.resize((raw.size() + 7) / 8);
   std::memcpy(compiled.image.data(), raw.data(), raw.size());
   compiled.bytes = static_cast<int64_t>(raw.size());
+  // The grid library stays loaded until the process exits.
+#ifdef _WIN32
+  // The host's manifest makes argv UTF-8 (utf8-code-page.manifest).
+  std::wstring widePath(
+      MultiByteToWideChar(CP_UTF8, 0, gridPath, -1, nullptr, 0), L'\0');
+  MultiByteToWideChar(CP_UTF8, 0, gridPath, -1, widePath.data(),
+                      static_cast<int>(widePath.size()));
+  HMODULE library = LoadLibraryW(widePath.c_str());
+  compiled.grid = library ? reinterpret_cast<GridFunction *>(
+                                GetProcAddress(library, "packed_grid"))
+                          : nullptr;
+#else
   void *library = dlopen(gridPath, RTLD_NOW | RTLD_LOCAL);
   compiled.grid =
       library ? reinterpret_cast<GridFunction *>(dlsym(library, "packed_grid"))
               : nullptr;
+#endif
   return !raw.empty() && compiled.grid;
 }
 
@@ -325,6 +363,102 @@ bool compare(const std::vector<uint8_t> &y,
               static_cast<long long>(n), static_cast<long long>(k),
               static_cast<long long>(m), worst, wrong ? " FAIL" : "");
   return wrong == 0;
+}
+
+/// <warmups> of the time modes: a launch count, optionally followed by
+/// ":<seconds>", the least time the warm-up keeps the GPU busy. A fixed count
+/// of a short kernel lasts a few milliseconds, too short for the card's clocks
+/// to settle, so one process can sample another clock state than the next.
+struct WarmUp {
+  int launches = 0;
+  double seconds = 0;
+};
+
+/// The version of the time modes' measurement protocol. `protocol` prints it
+/// and every timed M reports it, so the tuning sweep can refuse a runner built
+/// from other sources (Schedules/sweep/config.py, MEASUREMENT_PROTOCOL).
+/// Version 2: the warm-up runs until its measured time reaches the floor of
+/// <count>:<seconds>, and each M reports the launches and seconds it ran.
+constexpr int measurementProtocol = 2;
+
+bool parseWarmUp(const std::string &text, WarmUp &warmUp) {
+  // Each field must be a complete number: "200:x", "abc" or "200:" are
+  // rejected rather than read as 200:0 or 0 launches.
+  const size_t colon = text.find(':');
+  const std::string count = text.substr(0, colon);
+  char *end = nullptr;
+  errno = 0;
+  const long launches = std::strtol(count.c_str(), &end, 10);
+  if (count.empty() || *end != '\0' || errno == ERANGE || launches < 0 ||
+      launches > std::numeric_limits<int>::max())
+    return false;
+  double seconds = 0;
+  if (colon != std::string::npos) {
+    const std::string floor = text.substr(colon + 1);
+    errno = 0;
+    seconds = std::strtod(floor.c_str(), &end);
+    if (floor.empty() || *end != '\0' || errno == ERANGE ||
+        !std::isfinite(seconds) || seconds < 0)
+      return false;
+  }
+  warmUp.launches = static_cast<int>(launches);
+  warmUp.seconds = seconds;
+  return true;
+}
+
+/// The warm-up one M ran: its launch count and its time, measured with HIP
+/// events from before the first launch to after the last.
+struct WarmUpRun {
+  int launches = 0;
+  double seconds = 0;
+};
+
+/// Runs the warm-up launches (|launch| takes the launch index): at least
+/// warmUp.launches, and in batches until the time measured with |start| and
+/// |stop| reaches warmUp.seconds. The first batch of a timed warm-up has
+/// probeLaunches launches; each later batch is sized from the time per launch
+/// measured so far. While the clocks ramp, that estimate runs long and a
+/// batch falls short of the floor, so the loop measures again rather than
+/// trusting it. maximumLaunches caps the warm-up (the sweep's
+/// WARMUP_LAUNCH_CAP, Schedules/sweep/config.py).
+template <typename Launch>
+WarmUpRun warmUpLaunches(const WarmUp &warmUp, Launch &&launch, int32_t &status,
+                         hipEvent_t start, hipEvent_t stop) {
+  constexpr int probeLaunches = 20;
+  constexpr int maximumLaunches = 1000000;
+  WarmUpRun done;
+  int batch = warmUp.seconds > 0 ? probeLaunches : warmUp.launches;
+  HIP_OK(hipEventRecord(start, packed_test::stream));
+  while (true) {
+    for (int i = 0; i < batch; ++i)
+      status |= launch(done.launches++);
+    HIP_OK(hipEventRecord(stop, packed_test::stream));
+    HIP_OK(hipEventSynchronize(stop));
+    float ms = 0;
+    HIP_OK(hipEventElapsedTime(&ms, start, stop));
+    done.seconds = ms / 1000.0;
+    const bool countReached = done.launches >= warmUp.launches;
+    if ((countReached && done.seconds >= warmUp.seconds) ||
+        done.launches >= maximumLaunches)
+      return done;
+    const double perLaunch =
+        std::max(done.seconds / std::max(done.launches, 1), 1e-9);
+    const double forTime =
+        std::ceil(std::max(warmUp.seconds - done.seconds, 0.0) / perLaunch);
+    const double forCount = warmUp.launches - done.launches;
+    const double needed = std::max({forTime, forCount, 1.0});
+    batch = static_cast<int>(
+        std::min<double>(needed, maximumLaunches - done.launches));
+  }
+}
+
+/// The PCI bus id of HIP device 0 (domain:bus:device.function), or an empty
+/// string when the runtime does not report one.
+std::string pciBusId() {
+  char id[32] = {};
+  if (hipDeviceGetPCIBusId(id, sizeof(id), 0) != hipSuccess)
+    return "";
+  return id;
 }
 
 template <typename T> std::vector<T> readValues(const std::string &path) {
@@ -449,16 +583,19 @@ int timeFiles(char **argv, int argc) {
   const size_t element = f16 ? 2 : 4;
   const int64_t n = std::atoll(argv[5]), k = std::atoll(argv[6]);
   const std::string directory = argv[7];
-  const int warmups = std::atoi(argv[8]), samples = std::atoi(argv[9]);
+  WarmUp warmUp;
+  const bool warmUpParsed = parseWarmUp(argv[8], warmUp);
+  const int samples = std::atoi(argv[9]);
   const int64_t coldBytes = std::atoll(argv[10]);
   const std::string label = directory.substr(directory.rfind('/') + 1);
   auto weights = readValues<uint8_t>(directory + "/weights.bin");
-  if (weights.empty() || samples <= 0 || warmups < 0) {
+  if (weights.empty() || samples <= 0 || !warmUpParsed) {
     std::fprintf(stderr, "missing weights or bad counts\n");
     return 2;
   }
 
   HIP_OK(hipSetDevice(0));
+  const std::string pciBus = pciBusId();
   HIP_OK(hipStreamCreate(&packed_test::stream));
   auto *state = static_cast<RuntimeState *>(calloc(1, sizeof(RuntimeState)));
   // Copies of the weights, so consecutive launches read different memory.
@@ -509,8 +646,9 @@ int timeFiles(char **argv, int argc) {
           deviceWeights[(nextCopy + i) % copies], dy, m, m);
     };
     int32_t status = 0;
-    for (int i = 0; i < warmups; ++i)
-      status |= run(i);
+    const WarmUpRun warmUpRun =
+        warmUpLaunches(warmUp, run, status, start, stop);
+    const int warmups = warmUpRun.launches;
     std::vector<double> times;
     for (int i = 0; i < samples; ++i) {
       HIP_OK(hipEventRecord(start, packed_test::stream));
@@ -539,15 +677,19 @@ int timeFiles(char **argv, int argc) {
                 sorted[sorted.size() / 2]);
     for (size_t i = 0; i < times.size(); ++i)
       std::printf("%s%.3f", i ? ", " : "", times[i]);
-    std::printf("], \"warmups\": %d, \"samples\": %d, \"weight_copies\": %lld, "
+    std::printf("], \"protocol\": %d, \"warmups\": %d, \"warmup_seconds\": "
+                "%.4f, \"warmup_floor_seconds\": %.4f, \"samples\": %d, "
+                "\"weight_copies\": %lld, "
                 "\"first_copy\": %lld, \"weight_bytes\": %lld, "
                 "\"activation_bytes\": %lld, \"output_bytes\": %lld, "
+                "\"pci_bus_id\": \"%s\", "
                 "\"timing\": \"hip-events-including-host-launch\"}\n",
-                warmups, samples, static_cast<long long>(copies),
+                measurementProtocol, warmups, warmUpRun.seconds, warmUp.seconds,
+                samples, static_cast<long long>(copies),
                 static_cast<long long>(firstCopy),
                 static_cast<long long>(weights.size()),
                 static_cast<long long>(a.size()),
-                static_cast<long long>(m * n * element));
+                static_cast<long long>(m * n * element), pciBus.c_str());
   }
   for (void *copy : deviceWeights)
     HIP_OK(hipFree(copy));
@@ -586,14 +728,17 @@ int timeSampled(char **argv, int argc) {
   const size_t element = f16 ? 2 : 4;
   const int64_t n = std::atoll(argv[5]), k = std::atoll(argv[6]);
   const std::string directory = argv[7], tag = argv[8];
-  const int warmups = std::atoi(argv[9]), samples = std::atoi(argv[10]);
+  WarmUp warmUp;
+  const bool warmUpParsed = parseWarmUp(argv[9], warmUp);
+  const int samples = std::atoi(argv[10]);
   const int64_t coldBytes = std::atoll(argv[11]);
   auto weights = readValues<uint8_t>(directory + "/weights.bin");
-  if (weights.empty() || samples <= 0 || warmups < 0) {
+  if (weights.empty() || samples <= 0 || !warmUpParsed) {
     std::fprintf(stderr, "missing weights or bad counts\n");
     return 2;
   }
   HIP_OK(hipSetDevice(0));
+  const std::string pciBus = pciBusId();
   HIP_OK(hipStreamCreate(&packed_test::stream));
   auto *state = static_cast<RuntimeState *>(calloc(1, sizeof(RuntimeState)));
   const int64_t copies = std::max<int64_t>(
@@ -632,9 +777,10 @@ int timeSampled(char **argv, int argc) {
     }
     const int64_t nonFinite = countNonFinite(*y, element);
     if (nonFinite != 0) {
-      std::printf("{\"m\": %lld, \"nonfinite\": %lld, \"error\": "
-                  "\"non-finite output\"}\n",
-                  static_cast<long long>(m), static_cast<long long>(nonFinite));
+      std::printf("{\"m\": %lld, \"protocol\": %d, \"nonfinite\": %lld, "
+                  "\"error\": \"non-finite output\"}\n",
+                  static_cast<long long>(m), measurementProtocol,
+                  static_cast<long long>(nonFinite));
       std::fflush(stdout);
       ++failures;
       continue;
@@ -673,8 +819,9 @@ int timeSampled(char **argv, int argc) {
                                 deviceWeights[next++ % copies], dy, m, m);
     };
     int32_t status = 0;
-    for (int i = 0; i < warmups; ++i)
-      status |= run();
+    const WarmUpRun warmUpRun = warmUpLaunches(
+        warmUp, [&](int) { return run(); }, status, start, stop);
+    const int warmups = warmUpRun.launches;
     std::vector<double> times;
     for (int i = 0; i < samples; ++i) {
       HIP_OK(hipEventRecord(start, packed_test::stream));
@@ -699,9 +846,13 @@ int timeSampled(char **argv, int argc) {
                 static_cast<long long>(m), sorted[sorted.size() / 2]);
     for (size_t i = 0; i < times.size(); ++i)
       std::printf("%s%.3f", i ? ", " : "", times[i]);
-    std::printf("], \"warmups\": %d, \"samples\": %d, \"weight_copies\": "
-                "%lld, \"kept\": %zu, \"nonfinite\": 0}\n",
-                warmups, samples, static_cast<long long>(copies), kept.size());
+    std::printf("], \"protocol\": %d, \"warmups\": %d, \"warmup_seconds\": "
+                "%.4f, \"warmup_floor_seconds\": %.4f, \"samples\": %d, "
+                "\"weight_copies\": %lld, \"kept\": %zu, \"nonfinite\": 0, "
+                "\"pci_bus_id\": \"%s\"}\n",
+                measurementProtocol, warmups, warmUpRun.seconds, warmUp.seconds,
+                samples, static_cast<long long>(copies), kept.size(),
+                pciBus.c_str());
     std::fflush(stdout);
   }
   for (void *copy : deviceWeights)
@@ -847,6 +998,10 @@ int main(int argc, char **argv) {
     return selectGrids(argv, argc);
   if (argc >= 5 && std::string(argv[1]) == "predict")
     return predictLaunches(argv, argc);
+  if (argc == 2 && std::string(argv[1]) == "protocol") {
+    std::printf("{\"protocol\": %d}\n", measurementProtocol);
+    return 0;
+  }
   if (argc == 2 && std::string(argv[1]) == "device") {
     // No GPU is a skip (exit 77) for the tests that ask; any other error
     // fails them.
@@ -864,6 +1019,17 @@ int main(int argc, char **argv) {
     hipDeviceProp_t props{};
     HIP_OK(hipGetDeviceProperties(&props, 0));
     auto profile = hip::runtime::queryPackedDeviceProfile(0);
+#ifdef _WIN32
+    // An older HIP runtime (the display driver's) loaded instead of TheRock's
+    // is a skip; any other failed query fails the test.
+    if (profile.error == hip::runtime::kNoComputeUnitQuery) {
+      int version = 0;
+      (void)hipRuntimeGetVersion(&version);
+      std::fprintf(stderr, "skipped: HIP runtime %d: %s\n", version,
+                   profile.error);
+      return 77;
+    }
+#endif
     if (profile.error) {
       profile.reportError(0);
       return 2;
@@ -871,6 +1037,22 @@ int main(int argc, char **argv) {
     std::printf("%.*s %u\n",
                 static_cast<int>(std::strcspn(props.gcnArchName, ":")),
                 props.gcnArchName, profile.computeUnits);
+    return 0;
+  }
+  if (argc == 2 && std::string(argv[1]) == "pci") {
+    int devices = 0;
+    const hipError_t counted = hipGetDeviceCount(&devices);
+    if (counted == hipErrorNoDevice ||
+        (counted == hipSuccess && devices == 0)) {
+      std::fprintf(stderr, "skipped: no HIP device\n");
+      return 77;
+    }
+    const std::string id = counted == hipSuccess ? pciBusId() : "";
+    if (id.empty()) {
+      std::fprintf(stderr, "no PCI bus id for HIP device 0\n");
+      return 2;
+    }
+    std::printf("%s\n", id.c_str());
     return 0;
   }
   if (argc >= 9 && std::string(argv[1]) == "run")

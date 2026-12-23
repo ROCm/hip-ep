@@ -33,6 +33,7 @@ add_library(GgmlDialectIR STATIC
   ops/SoftMax.cpp
   ops/SparseAttention.cpp
   ops/SsmConv.cpp
+  ops/SsmScan.cpp
   ops/Store.cpp
   ops/SumRows.cpp
   ops/TopK.cpp
