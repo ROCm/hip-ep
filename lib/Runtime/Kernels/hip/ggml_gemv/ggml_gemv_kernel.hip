@@ -57,26 +57,26 @@ template <> struct Chunk<__half> {
   }
 };
 
-// A block per (output n, row): Threads threads stride over the row's 16-byte
-// chunks, Unroll loads in flight each, then a wave and a block reduction.
-template <typename W, int Threads, int Unroll>
+// A block per output n (and batch, blockIdx.z): Threads threads stride over
+// the weight row's 16-byte chunks, Unroll loads in flight each, and each
+// chunk read once serves all R input rows; then a wave and a block reduction
+// a row. (A block a row read the weight once a row: past the last-level
+// cache, R times the bytes.)
+template <typename W, int Threads, int Unroll, int R>
 __global__ void __launch_bounds__(Threads)
     ggmlGemvKernel(const float *__restrict__ input, const W *__restrict__ weight,
                    float *__restrict__ output, int64_t N, int64_t K) {
   using C = Chunk<W>;
   using Bits = typename C::Bits;
   const int64_t n = blockIdx.x;
-  const int64_t row = blockIdx.y;
   // blockIdx.z picks a batch: its rows and its matrix.
   const int64_t batch = blockIdx.z;
-  const int64_t rows = gridDim.y;
-  input += batch * rows * K;
+  input += batch * R * K;
   weight += batch * N * K;
-  output += batch * rows * N;
+  output += batch * R * N;
   const Bits *weightRow = reinterpret_cast<const Bits *>(weight + n * K);
-  const float *inputRow = input + row * K;
   const int chunks = static_cast<int>(K / C::kValues);
-  float sum = 0.f;
+  float sums[R] = {};
   for (int base = threadIdx.x; base < chunks; base += Threads * Unroll) {
     Bits bits[Unroll];
 #pragma unroll
@@ -89,30 +89,40 @@ __global__ void __launch_bounds__(Threads)
       if (chunk < chunks) {
         float w[C::kValues];
         C::widen(bits[u], w);
-        const float4 *x =
-            reinterpret_cast<const float4 *>(inputRow) + chunk * (C::kValues / 4);
 #pragma unroll
-        for (int v = 0; v < C::kValues / 4; ++v) {
-          const float4 xv = x[v];
-          sum += w[4 * v] * xv.x + w[4 * v + 1] * xv.y + w[4 * v + 2] * xv.z +
-                 w[4 * v + 3] * xv.w;
+        for (int r = 0; r < R; ++r) {
+          const float4 *x = reinterpret_cast<const float4 *>(input + r * K) +
+                            chunk * (C::kValues / 4);
+#pragma unroll
+          for (int v = 0; v < C::kValues / 4; ++v) {
+            const float4 xv = x[v];
+            sums[r] += w[4 * v] * xv.x + w[4 * v + 1] * xv.y +
+                       w[4 * v + 2] * xv.z + w[4 * v + 3] * xv.w;
+          }
         }
       }
     }
   }
-  for (int offset = warpSize / 2; offset > 0; offset >>= 1)
-    sum += __shfl_xor(sum, offset);
-  __shared__ float waveSums[Threads / 32];
-  if (threadIdx.x % warpSize == 0)
-    waveSums[threadIdx.x / warpSize] = sum;
+  __shared__ float waveSums[R][Threads / 32];
+#pragma unroll
+  for (int r = 0; r < R; ++r) {
+    float sum = sums[r];
+    for (int offset = warpSize / 2; offset > 0; offset >>= 1)
+      sum += __shfl_xor(sum, offset);
+    if (threadIdx.x % warpSize == 0)
+      waveSums[r][threadIdx.x / warpSize] = sum;
+  }
   __syncthreads();
   if (threadIdx.x < warpSize) {
     const int waves = Threads / warpSize;
-    float total = threadIdx.x < waves ? waveSums[threadIdx.x] : 0.f;
-    for (int offset = warpSize / 2; offset > 0; offset >>= 1)
-      total += __shfl_xor(total, offset);
-    if (threadIdx.x == 0)
-      output[row * N + n] = total;
+#pragma unroll
+    for (int r = 0; r < R; ++r) {
+      float total = threadIdx.x < waves ? waveSums[r][threadIdx.x] : 0.f;
+      for (int offset = warpSize / 2; offset > 0; offset >>= 1)
+        total += __shfl_xor(total, offset);
+      if (threadIdx.x == 0)
+        output[r * N + n] = total;
+    }
   }
 }
 
@@ -123,21 +133,40 @@ int bytesOf(int format) { return format == HIP_GGML_GEMV_F32 ? 4 : 2; }
 // The grid's z extent: a batch a slice.
 constexpr int64_t kMaxBatches = 65535;
 
+template <typename W, int R>
+void launchRows(hipStream_t stream, const float *input, const W *weight,
+                float *output, int64_t N, int64_t K, int64_t batches) {
+  const dim3 grid(static_cast<unsigned>(N), 1, static_cast<unsigned>(batches));
+  // Few outputs leave few blocks: wider blocks keep more loads in flight.
+  if (N <= 64) {
+    constexpr int unroll = sizeof(W) == 4 ? 2 : 1;
+    hipLaunchKernelGGL((ggmlGemvKernel<W, 1024, unroll, R>), grid, dim3(1024),
+                       0, stream, input, weight, output, N, K);
+  } else {
+    hipLaunchKernelGGL((ggmlGemvKernel<W, 256, 2, R>), grid, dim3(256), 0,
+                       stream, input, weight, output, N, K);
+  }
+}
+
 template <typename W>
 int launch(hipStream_t stream, const float *input, const void *weight,
            float *output, int64_t rows, int64_t N, int64_t K,
            int64_t batches) {
-  const dim3 grid(static_cast<unsigned>(N), static_cast<unsigned>(rows),
-                  static_cast<unsigned>(batches));
   const auto *w = static_cast<const W *>(weight);
-  // Few outputs leave few blocks: wider blocks keep more loads in flight.
-  if (N <= 64) {
-    constexpr int unroll = sizeof(W) == 4 ? 2 : 1;
-    hipLaunchKernelGGL((ggmlGemvKernel<W, 1024, unroll>), grid, dim3(1024), 0,
-                       stream, input, w, output, N, K);
-  } else {
-    hipLaunchKernelGGL((ggmlGemvKernel<W, 256, 2>), grid, dim3(256), 0, stream,
-                       input, w, output, N, K);
+  static_assert(kMaxRows == 4, "a kernel for each row count up to kMaxRows");
+  switch (rows) {
+  case 1:
+    launchRows<W, 1>(stream, input, w, output, N, K, batches);
+    break;
+  case 2:
+    launchRows<W, 2>(stream, input, w, output, N, K, batches);
+    break;
+  case 3:
+    launchRows<W, 3>(stream, input, w, output, N, K, batches);
+    break;
+  default:
+    launchRows<W, 4>(stream, input, w, output, N, K, batches);
+    break;
   }
   return 0;
 }

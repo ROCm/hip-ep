@@ -245,6 +245,8 @@ int main() {
   std::printf("%s:\n", kTestName);
   bool passed = true;
   passed &= run(3, 40, 2048, HIP_GGML_GEMV_F32, false, "gemv: three rows");
+  passed &= run(4, 300, 1024, HIP_GGML_GEMV_F32, false, "gemv: four rows");
+  passed &= run(2, 96, 512, HIP_GGML_GEMV_BF16, false, "gemv: two rows, bf16");
   passed &= run(1, 7, 1024, HIP_GGML_GEMV_BF16, false, "gemv: bf16 weight");
   passed &= run(2, 33, 512, HIP_GGML_GEMV_F16, false,
                 "gemv: f16 weight, a matrix a batch", /*batches=*/6);
