@@ -4,6 +4,9 @@
  */
 #include "qmoe_expert_cache.h"
 #include "qmoe_lcnu.h"
+#ifdef __linux__
+#include "qmoe_expert_io.h"
+#endif
 
 #include "../hipdnn_ep_runtime.h"
 #include "../runtime_state_internal.h"
@@ -282,6 +285,10 @@ struct Cache {
   size_t staging_cap = 0;
   std::vector<std::pair<int32_t, int32_t>> misses; // (slot, expert)
   std::vector<std::pair<const char *, std::FILE *>> files;
+  bool coalesce_prefill = false;
+#ifdef __linux__
+  std::unique_ptr<hipdnn_ep::ExpertReads> reads;
+#endif
 
   // Slot uploads go through a ring of pinned chunks on copy_stream, so the
   // read of one chunk overlaps the upload of the previous one. A chunk's event
@@ -517,6 +524,39 @@ int readTable(Cache *c, const DiskConstant &dc, int64_t offset, void *dst,
   return 0;
 }
 
+void configureIO(RuntimeState *state, Cache *c) {
+  auto is = [&](const char *option, const char *value) {
+    const char *v = hipdnn_ep_runtime_get_provider_option(state, option);
+    return v && std::strcmp(v, value) == 0;
+  };
+  c->coalesce_prefill = is("qmoe_expert_coalesce_prefill", "1");
+#ifdef __linux__
+  const size_t threads = is("qmoe_expert_read_threads", "8")    ? 8
+                         : is("qmoe_expert_read_threads", "4")  ? 4
+                         : is("qmoe_expert_read_threads", "16") ? 16
+                                                                : 1;
+  const bool random = is("qmoe_expert_read_random", "1");
+  const bool debug = is("qmoe_expert_io_debug", "1");
+  if (threads == 1 && !random)
+    return;
+  const size_t stripe = is("qmoe_expert_decode_stripe_kb", "512")   ? 512
+                        : is("qmoe_expert_decode_stripe_kb", "256") ? 256
+                        : is("qmoe_expert_decode_stripe_kb", "128") ? 128
+                                                                    : 0;
+  c->reads = std::make_unique<hipdnn_ep::ExpertReads>(
+      threads, random, is("qmoe_expert_read_direct", "1"), stripe << 10, debug);
+  if (threads > 1 && c->reads->readers() == 1) {
+    c->reads.reset();
+    fprintf(stderr, "[QMoE IO] no helpers; using ordinary reader\n");
+    return;
+  }
+  c->reads->batchDecode =
+      c->reads->readers() > 1 && is("qmoe_expert_batch_decode", "1");
+  c->reads->preferPages(c->host_nodes, c->num_nodes, c->host_table_bytes,
+                        optionBytes(state, "qmoe_expert_page_cache_mb"));
+#endif
+}
+
 Cache *createCache(RuntimeState *state, const int64_t constants[kSegments],
                    int64_t num_nodes, int64_t num_experts) {
   auto *c = new Cache();
@@ -659,6 +699,7 @@ Cache *createCache(RuntimeState *state, const int64_t constants[kSegments],
     c->host_nodes = std::min<int64_t>(
         num_nodes,
         ddrBudget(state) / static_cast<int64_t>(c->host_table_bytes));
+    configureIO(state, c);
     if (c->host_nodes > 0) {
       c->node_host.reset(new std::atomic<uint8_t *>[c->host_nodes]);
       for (int64_t n = 0; n < c->host_nodes; ++n) {
@@ -804,11 +845,37 @@ int ensureRing(Cache *c) {
   return 0;
 }
 
-// Reads misses [first, first + n) of segment j into the next ring chunk and
-// queues their uploads to the slots on the copy stream.
-int uploadPiece(RuntimeState *state, Cache *c, int64_t node, Pool &pool, int j,
-                size_t first, size_t n) {
-  const size_t sb = static_cast<size_t>(c->seg_bytes[j]);
+// A decode batch shares one upload event across all segments. Keep each
+// segment page aligned and fall back if it needs a different descriptor.
+constexpr size_t pageSpan(size_t n) { return (n + 4095) & ~size_t{4095}; }
+
+size_t decodeBatchRows(RuntimeState *state, Cache *c, int64_t node) {
+#ifdef __linux__
+  if (c->reads && c->reads->batchDecode && c->reads->singleToken) {
+    const char *path = nullptr;
+    size_t bytes = 0;
+    for (int j = 0; j < kSegments; ++j) {
+      if (!c->seg_bytes[j])
+        continue;
+      const auto &dc = state->disk_constants[c->node_constants[node][j]];
+      if (path && std::strcmp(path, dc.path) != 0)
+        return 0;
+      path = dc.path;
+      // Rounding each row separately bounds the padding of a whole group.
+      bytes += pageSpan(static_cast<size_t>(c->seg_bytes[j]));
+      if (bytes > c->ring_bytes)
+        return 0;
+    }
+    return bytes ? c->ring_bytes / bytes : 0;
+  }
+#endif
+  return 0;
+}
+
+// Read misses [first, first + n) into one fenced chunk. Ordinarily this is
+// one segment; a decode batch holds the same rows of every present segment.
+int uploadPiece(RuntimeState *state, Cache *c, int64_t node, Pool &pool,
+                int segment, int limit, size_t first, size_t n) {
   const std::pair<int32_t, int32_t> *misses = c->misses.data() + first;
   Cache::RingChunk &chunk = c->ring[c->ring_next];
   c->ring_next = (c->ring_next + 1) % kRingChunks;
@@ -818,32 +885,70 @@ int uploadPiece(RuntimeState *state, Cache *c, int64_t node, Pool &pool, int j,
     return -1;
   }
   chunk.pending = false;
-  const DiskConstant &dc = state->disk_constants[c->node_constants[node][j]];
-  for (size_t m = 0; m < n;) {
-    size_t run = 1;
-    while (m + run < n && misses[m + run].second ==
-                              misses[m].second + static_cast<int32_t>(run)) {
-      ++run;
-    }
-    if (readTable(c, dc, static_cast<int64_t>(misses[m].second) * sb,
-                  chunk.buf + m * sb, run * sb) != 0) {
+#ifdef __linux__
+  auto *reads = c->reads.get();
+  if (reads) {
+    const auto &dc = state->disk_constants[c->node_constants[node][segment]];
+    if (!reads->beginPiece(dc.path, n, c->ring_bytes, node))
       return -1;
-    }
-    m += run;
   }
-  for (size_t m = 0; m < n;) {
-    size_t run = 1;
-    while (m + run < n && misses[m + run].first ==
-                              misses[m].first + static_cast<int32_t>(run)) {
-      ++run;
-    }
-    if (hipMemcpyAsync(pool.seg[j] + static_cast<size_t>(misses[m].first) * sb,
-                       chunk.buf + m * sb, run * sb, hipMemcpyHostToDevice,
-                       c->copy_stream) != hipSuccess) {
-      fprintf(stderr, "[QMoE offload] expert upload failed\n");
+#endif
+  size_t at[kSegments];
+  size_t used = 0;
+  for (int j = segment; j < limit; ++j) {
+    const size_t sb = static_cast<size_t>(c->seg_bytes[j]);
+    if (!sb)
+      continue;
+    at[j] = pageSpan(used);
+    if (at[j] > c->ring_bytes || n > (c->ring_bytes - at[j]) / sb)
       return -1;
+    used = at[j] + n * sb;
+    const auto &dc = state->disk_constants[c->node_constants[node][j]];
+    for (size_t m = 0; m < n;) {
+      size_t run = 1;
+      while (m + run < n && misses[m + run].second ==
+                                misses[m].second + static_cast<int32_t>(run)) {
+        ++run;
+      }
+      const int64_t offset = static_cast<int64_t>(misses[m].second) * sb;
+      uint8_t *dst = chunk.buf + at[j] + m * sb;
+      m += run;
+#ifdef __linux__
+      if (reads) {
+        reads->queue(dc.file_offset + offset, dst, run * sb);
+        continue;
+      }
+#endif
+      if (readTable(c, dc, offset, dst, run * sb) != 0)
+        return -1;
     }
-    m += run;
+  }
+#ifdef __linux__
+  if (reads && !reads->run(limit > segment + 1))
+    return -1;
+#endif
+  for (int j = segment; j < limit; ++j) {
+    const size_t sb = static_cast<size_t>(c->seg_bytes[j]);
+    if (!sb)
+      continue;
+    for (size_t m = 0; m < n;) {
+      size_t run = 1;
+      while (m + run < n && misses[m + run].first ==
+                                misses[m].first + static_cast<int32_t>(run))
+        ++run;
+      if (hipMemcpyAsync(pool.seg[j] +
+                             static_cast<size_t>(misses[m].first) * sb,
+                         chunk.buf + at[j] + m * sb, run * sb,
+                         hipMemcpyHostToDevice, c->copy_stream) != hipSuccess) {
+        fprintf(stderr, "[QMoE offload] expert upload failed\n");
+        return -1;
+      }
+#ifdef __linux__
+      if (reads)
+        reads->recordUpload(run * sb);
+#endif
+      m += run;
+    }
   }
   if (hipEventRecord(chunk.uploaded, c->copy_stream) != hipSuccess) {
     fprintf(stderr, "[QMoE offload] expert upload failed\n");
@@ -934,19 +1039,23 @@ int loadMisses(RuntimeState *state, Cache *c, int64_t node, Pool &pool,
   }
   const size_t nm = c->misses.size();
   const Cache::RingChunk *last = nullptr;
-  for (int j = 0; j < kSegments; ++j) {
+  const size_t batch = decodeBatchRows(state, c, node);
+  for (int j = 0; j < kSegments;) {
     const size_t sb = static_cast<size_t>(c->seg_bytes[j]);
     if (sb == 0) {
+      ++j;
       continue;
     }
-    const size_t per_chunk = c->ring_bytes / sb;
+    const int limit = batch ? kSegments : j + 1;
+    const size_t per_chunk = batch ? batch : c->ring_bytes / sb;
     for (size_t first = 0; first < nm; first += per_chunk) {
       last = &c->ring[c->ring_next];
-      if (uploadPiece(state, c, node, pool, j, first,
+      if (uploadPiece(state, c, node, pool, j, limit, first,
                       std::min(per_chunk, nm - first)) != 0) {
         return -1;
       }
     }
+    j = limit;
   }
   // The copy stream is in order, so its last event covers every upload.
   if (last && hipStreamWaitEvent(stream, last->uploaded, 0) != hipSuccess) {
@@ -966,6 +1075,10 @@ int prepareSlots(PrepareCtx *ctx, void *d_expert_indices, void *d_order_ids,
   const int64_t routes = num_tokens * k;
   const size_t idx_bytes = static_cast<size_t>(routes) * sizeof(int32_t);
 
+#ifdef __linux__
+  if (c->reads)
+    c->reads->singleToken = num_tokens == 1;
+#endif
   c->misses.clear();
   // The previous call's slot-id upload may still read host_idx, so it is
   // only replaced after the stream drains.
@@ -1002,6 +1115,18 @@ int prepareSlots(PrepareCtx *ctx, void *d_expert_indices, void *d_order_ids,
     fprintf(stderr, "[QMoE offload] no free slot for node %lld\n",
             (long long)node);
     return -1;
+  }
+
+  // Pair rows in expert order with consecutive destination slots. LCNU
+  // already chose the victim keys. Only sort the free slots we will pop,
+  // including those returned by rollback. Leave hits and route order alone.
+  if (c->coalesce_prefill && d_order_ids && num_tokens > 1 && missing > 1 &&
+      node >= c->host_nodes) {
+    std::sort(c->demand.begin(), c->demand.end());
+    std::sort(c->victims.begin(), c->victims.end());
+    const size_t take = missing - evictions;
+    auto first = pool.free_slots.rbegin();
+    std::sort(first, first + take);
   }
 
   size_t victim = 0;
