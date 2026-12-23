@@ -63,7 +63,7 @@ SmallVector<Value> getDataOperands(Operation *op) {
 
 // The anchor pass reads the integer operands of these dequantizes directly
 // (planDequantizedConv, planDequantizedMatMul), so they stay outside a module.
-bool feedsPlannedDequantizedConv(Operation *op) {
+bool feedsPlannedDequantizedAnchor(Operation *op) {
   return isa<DequantizeLinearOp>(op) &&
          llvm::any_of(op->getUsers(), [](Operation *user) {
            return isa<ConvOp, MatmulOp, GemmOp>(user) && isPlannedQLinear(user);
@@ -95,7 +95,7 @@ std::optional<Role> getRole(Operation *op) {
   if (isTosaLowerableReshape(op))
     return Role::View;
   if (isa<DequantizeLinearOp, QuantizeLinearOp>(op)) {
-    if (!isTosaLowerableQdq(op) || feedsPlannedDequantizedConv(op))
+    if (!isTosaLowerableQdq(op) || feedsPlannedDequantizedAnchor(op))
       return std::nullopt;
     return isa<DequantizeLinearOp>(op) ? Role::Dequantize : Role::Quantize;
   }

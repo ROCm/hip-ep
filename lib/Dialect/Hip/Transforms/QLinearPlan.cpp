@@ -713,14 +713,18 @@ static constexpr int64_t kMaxDequantizedMatMulDepth = 65535;
 // be inline and the matmul rank 2, and a batched matmul has per-tensor B
 // scales. Anything else keeps the float matmul.
 std::optional<DequantizedMatMulPlan> planDequantizedMatMul(Operation *op) {
+  if (op->getNumResults() != 1)
+    return std::nullopt;
   Value a, b, c;
   bool transB = false;
+  bool isGemm = false;
   if (auto matmul = dyn_cast<MatmulOp>(op)) {
     if (matmul.getTransA() || matmul.getTransB())
       return std::nullopt;
     a = matmul.getA();
     b = matmul.getB();
   } else if (auto gemm = dyn_cast<GemmOp>(op)) {
+    isGemm = true;
     c = gemm.getInputC();
     if (gemm.getTransA() || gemm.getAlpha().convertToFloat() != 1.0f ||
         (c && gemm.getBeta().convertToFloat() != 1.0f))
@@ -735,8 +739,8 @@ std::optional<DequantizedMatMulPlan> planDequantizedMatMul(Operation *op) {
   auto aDq = a.getDefiningOp<DequantizeLinearOp>();
   auto bDq = b.getDefiningOp<DequantizeLinearOp>();
   if (!resultType || !resultType.hasStaticShape() || resultType.getRank() < 2 ||
-      resultType.getRank() > 4 || !resultType.getElementType().isF32() ||
-      !aDq || !bDq)
+      resultType.getRank() > (isGemm ? 2 : 4) ||
+      !resultType.getElementType().isF32() || !aDq || !bDq)
     return std::nullopt;
   int64_t rank = resultType.getRank();
   for (DequantizeLinearOp dequantize : {aDq, bDq})
@@ -841,9 +845,10 @@ std::optional<DequantizedMatMulPlan> planDequantizedMatMul(Operation *op) {
         sum += values[transB ? j * k + i : i * n + j];
       correction[j] = static_cast<int32_t>(-zpShift * sum);
     }
-    plan.correction = DenseElementsAttr::get(
-        RankedTensorType::get({1, n}, IntegerType::get(op->getContext(), 32)),
-        ArrayRef<int32_t>(correction));
+    if (llvm::any_of(correction, [](int32_t v) { return v != 0; }))
+      plan.correction = DenseElementsAttr::get(
+          RankedTensorType::get({1, n}, IntegerType::get(op->getContext(), 32)),
+          ArrayRef<int32_t>(correction));
   }
   auto unitScale = DenseElementsAttr::get(
       RankedTensorType::get({}, Float32Type::get(op->getContext())), 1.0f);

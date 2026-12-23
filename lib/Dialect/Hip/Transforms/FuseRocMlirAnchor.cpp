@@ -1395,6 +1395,17 @@ SmallVector<Operation *> decompose(const KernelPlan &plan,
                        emitRequantizeEpilogue(rewriter, loc, matmul.getCtx(),
                                               acc, qplan, matmul.getOutput()));
   } else if (isa<MatmulOp, GemmOp>(op)) {
+    // Before:
+    //   %da = hip.dequantize_linear ins(%a, %sa) zero_point(%za)
+    //   %db = hip.dequantize_linear ins(%b, %sb) zero_point(%zb) // zb == 0
+    //   %g  = hip.gemm ins(%da, %db, %c) {alpha=1, beta=1, transA=0, transB=1}
+    // After:
+    //   %bt  = hip.transpose ins(%b) {perm = [1, 0]}   // or inline transposedB
+    //   %acc = hip.quant_matmul ins(%a, %bt) -> i32
+    //   %cor = hip.add ins(%acc, %z_corr)              // when a_zp != offset
+    //   %f   = hip.cast ins(%cor) -> f32
+    //   %s   = hip.mul ins(%f, %sa_times_sb)
+    //   %y   = hip.add ins(%s, %bias)                  // when gemm has C
     DequantizedMatMulPlan mplan = *planDequantizedMatMul(op);
     Value ctx = op->getOperand(0);
     auto resultType = cast<RankedTensorType>(op->getResult(0).getType());

@@ -52,14 +52,15 @@ struct DequantizedConvPlan {
   DenseElementsAttr bias;
 };
 
-// A rank-2 hip.matmul or hip.gemm of dequantized operands as an integer
-// matmul: hip.quant_matmul on the quantized operands, the zero-point
-// correction, a multiply by a_scale * b_scale, and the float bias. As for the
-// conv, the result stays f32 and whatever reads it becomes the epilogue.
+// A hip.matmul (rank 2, or rank 3/4 with equal batch dimensions) or rank-2
+// hip.gemm of dequantized operands as an integer matmul: hip.quant_matmul on
+// the quantized operands, the zero-point correction, a multiply by
+// a_scale * b_scale, and the float bias. As for the conv, the result stays f32
+// and whatever reads it becomes the epilogue.
 struct DequantizedMatMulPlan {
   Value a;
-  // The i8 operand B as the op reads it: [K, N], or [N, K] for a gemm with
-  // transB.
+  // The i8 operand B as the op reads it: [..., K, N], or [N, K] for a gemm
+  // with transB.
   Value b;
   // The gemm has transB. hip.quant_matmul has no transB attribute, so B is
   // transposed: at compile time into `transposedB`, i8 [K, N], when B is an

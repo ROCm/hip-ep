@@ -176,7 +176,7 @@ def _assert_quant_matmul(fusion: RocMlirFusion, expected: bool = True) -> None:
 
 class TestQdqMatMul:
     def test_gemm_bias_i8(self, model_runner, quant_matmul_fusion):
-        """The linear layer of a ViT: Gemm transB with an int8 bias."""
+        """Quantized linear layer: Gemm transB with an int8 bias."""
         model = _qdq_linear(np.int8, 0, 0.0041, gemm=True)
         quant_matmul_fusion.start()
         actual, expected = model_runner.run_sample(model, [_input(np.int8)])
