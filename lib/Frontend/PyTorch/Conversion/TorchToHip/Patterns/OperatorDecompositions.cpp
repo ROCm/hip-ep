@@ -540,6 +540,284 @@ class RepeatInterleaveLowering
   }
 };
 
+Value intList(ConversionPatternRewriter &rewriter, Location loc,
+              ArrayRef<int64_t> values) {
+  SmallVector<Value> items;
+  for (int64_t value : values)
+    items.push_back(torchInt(rewriter, loc, value));
+  return Torch::PrimListConstructOp::create(
+      rewriter, loc, intListType(rewriter.getContext()), items);
+}
+
+// Reduction axes of a `dim` operand that is a constant list, or all axes when
+// it is none or empty. Fails on a repeated or out-of-range axis.
+FailureOr<SmallVector<int64_t>> constantReductionAxes(Value dims,
+                                                      int64_t rank) {
+  SmallVector<int64_t> axes;
+  if (!isa<Torch::NoneType>(dims.getType()) &&
+      !matchPattern(dims, Torch::m_TorchListOfConstantInts(axes)))
+    return failure();
+  if (axes.empty())
+    llvm::append_range(axes, llvm::seq<int64_t>(0, rank));
+  for (int64_t &axis : axes) {
+    axis = Torch::toPositiveDim(axis, rank);
+    if (!Torch::isValidDim(axis, rank))
+      return failure();
+  }
+  SmallVector<int64_t> sorted(axes);
+  llvm::sort(sorted);
+  if (llvm::adjacent_find(sorted) != sorted.end())
+    return failure();
+  return axes;
+}
+
+SmallVector<int64_t> reducedSizes(ArrayRef<int64_t> sizes,
+                                  ArrayRef<int64_t> axes, bool keepdim) {
+  SmallVector<int64_t> result;
+  for (auto [axis, size] : llvm::enumerate(sizes)) {
+    if (!llvm::is_contained(axes, static_cast<int64_t>(axis)))
+      result.push_back(size);
+    else if (keepdim)
+      result.push_back(1);
+  }
+  return result;
+}
+
+enum class Spread { Var, Std, VarMean };
+
+// var, std and var_mean as the two-pass form
+//   sum((x - mean(x))^2) / (count - correction)
+// over the reduced axes. The `.dim` spellings carry a boolean `unbiased`
+// (correction 1 or 0); the `.correction` spellings a scalar or none (1).
+template <typename TorchOp, Spread Kind, bool HasCorrection>
+class SpreadLowering : public OpConversionPattern<TorchOp> {
+  using Base = OpConversionPattern<TorchOp>;
+  using Base::Base;
+  LogicalResult
+  matchAndRewrite(TorchOp op, typename Base::OneToNOpAdaptor,
+                  ConversionPatternRewriter &rewriter) const override {
+    Value self = op.getSelf();
+    auto type = staticTorchTensor(self);
+    auto resultType = staticTorchTensor(op->getResult(0));
+    bool keepdim;
+    if (!type || !resultType || !type.getDtype().isF32() ||
+        !matchPattern(op.getKeepdim(), Torch::m_TorchConstantBool(&keepdim)))
+      return rewriter.notifyMatchFailure(
+          op, "requires a static FP32 input and constant keepdim");
+    auto axes = constantReductionAxes(
+        op.getDim(), static_cast<int64_t>(type.getSizes().size()));
+    if (failed(axes))
+      return rewriter.notifyMatchFailure(
+          op, "requires constant distinct in-range dimensions");
+    double correction = 1;
+    if constexpr (HasCorrection) {
+      Value scalar = op.getCorrection();
+      int64_t integer;
+      double real;
+      if (isa<Torch::NoneType>(scalar.getType()))
+        correction = 1;
+      else if (matchPattern(scalar, Torch::m_TorchConstantInt(&integer)))
+        correction = static_cast<double>(integer);
+      else if (matchPattern(scalar, Torch::m_TorchConstantFloat(&real)))
+        correction = real;
+      else
+        return rewriter.notifyMatchFailure(op, "requires constant correction");
+    } else {
+      bool unbiased;
+      if (!matchPattern(op.getUnbiased(),
+                        Torch::m_TorchConstantBool(&unbiased)))
+        return rewriter.notifyMatchFailure(op, "requires constant unbiased");
+      correction = unbiased ? 1 : 0;
+    }
+    int64_t count = 1;
+    for (int64_t axis : *axes)
+      count *= type.getSizes()[axis];
+    double denominator = static_cast<double>(count) - correction;
+    if (denominator <= 0)
+      return rewriter.notifyMatchFailure(
+          op, "correction must be smaller than the reduction count");
+
+    Location loc = op.getLoc();
+    SmallVector<int64_t> keptSizes = reducedSizes(type.getSizes(), *axes, true);
+    SmallVector<int64_t> outSizes =
+        reducedSizes(type.getSizes(), *axes, keepdim);
+    auto kept = withSizes(type, keptSizes);
+    Value dims = intList(rewriter, loc, *axes);
+    Value none = torchNone(rewriter, loc);
+    // The mean reduction takes only adjacent axes; the sum takes any.
+    SmallVector<int64_t> sorted(*axes);
+    llvm::sort(sorted);
+    bool adjacent = sorted.back() - sorted.front() + 1 ==
+                    static_cast<int64_t>(sorted.size());
+    Value mean;
+    if (adjacent) {
+      mean = Torch::AtenMeanDimOp::create(rewriter, loc, kept, self, dims,
+                                          torchBool(rewriter, loc, true), none);
+    } else {
+      Value total = Torch::AtenSumDimIntListOp::create(
+          rewriter, loc, kept, self, dims, torchBool(rewriter, loc, true),
+          none);
+      mean = Torch::AtenDivScalarOp::create(
+          rewriter, loc, kept, total,
+          Torch::ConstantFloatOp::create(
+              rewriter, loc,
+              rewriter.getF64FloatAttr(static_cast<double>(count))));
+    }
+    Value centered = Torch::AtenSubTensorOp::create(
+        rewriter, loc, type, self, mean, torchInt(rewriter, loc, 1));
+    Value squared =
+        Torch::AtenMulTensorOp::create(rewriter, loc, type, centered, centered);
+    Value spread = Torch::AtenSumDimIntListOp::create(
+        rewriter, loc, withSizes(type, outSizes), squared, dims,
+        torchBool(rewriter, loc, keepdim), none);
+    if (denominator != 1.0)
+      spread = Torch::AtenDivScalarOp::create(
+          rewriter, loc, spread.getType(), spread,
+          Torch::ConstantFloatOp::create(
+              rewriter, loc, rewriter.getF64FloatAttr(denominator)));
+    if constexpr (Kind != Spread::Var) {
+      if (Kind == Spread::Std)
+        spread =
+            Torch::AtenSqrtOp::create(rewriter, loc, spread.getType(), spread);
+    }
+    if constexpr (Kind == Spread::VarMean) {
+      Value meanOut = mean;
+      if (!keepdim)
+        meanOut =
+            Torch::AtenViewOp::create(rewriter, loc, withSizes(type, outSizes),
+                                      mean, intList(rewriter, loc, outSizes));
+      rewriter.replaceOp(op, ValueRange{spread, meanOut});
+    } else {
+      rewriter.replaceOp(op, spread);
+    }
+    return success();
+  }
+};
+
+// logsumexp(x) = max + log(sum(exp(x - max))), with the maximum replaced by 0
+// where it is infinite so that infinite inputs give an infinite result instead
+// of NaN.
+class LogsumexpLowering : public OpConversionPattern<Torch::AtenLogsumexpOp> {
+  using OpConversionPattern::OpConversionPattern;
+  LogicalResult
+  matchAndRewrite(Torch::AtenLogsumexpOp op, OneToNOpAdaptor,
+                  ConversionPatternRewriter &rewriter) const override {
+    Value self = op.getSelf();
+    auto type = staticTorchTensor(self);
+    auto resultType = staticTorchTensor(op.getResult());
+    bool keepdim;
+    if (!type || !resultType || !type.getDtype().isF32() ||
+        !matchPattern(op.getKeepdim(), Torch::m_TorchConstantBool(&keepdim)))
+      return rewriter.notifyMatchFailure(
+          op, "requires a static FP32 input and constant keepdim");
+    auto axes = constantReductionAxes(
+        op.getDim(), static_cast<int64_t>(type.getSizes().size()));
+    if (failed(axes))
+      return rewriter.notifyMatchFailure(
+          op, "requires constant distinct in-range dimensions");
+    Location loc = op.getLoc();
+    SmallVector<int64_t> keptSizes = reducedSizes(type.getSizes(), *axes, true);
+    auto kept = withSizes(type, keptSizes);
+    auto mask = Torch::ValueTensorType::get(rewriter.getContext(), keptSizes,
+                                            rewriter.getI1Type());
+    Value dims = intList(rewriter, loc, *axes);
+    Value none = torchNone(rewriter, loc);
+    Value maximum = Torch::AtenAmaxOp::create(rewriter, loc, kept, self, dims,
+                                              torchBool(rewriter, loc, true));
+    Value magnitude = Torch::AtenAbsOp::create(rewriter, loc, kept, maximum);
+    Value infinite = Torch::AtenEqScalarOp::create(
+        rewriter, loc, mask, magnitude,
+        Torch::ConstantFloatOp::create(
+            rewriter, loc,
+            rewriter.getF64FloatAttr(std::numeric_limits<double>::infinity())));
+    Value shift = Torch::AtenMaskedFillScalarOp::create(
+        rewriter, loc, kept, maximum, infinite,
+        Torch::ConstantFloatOp::create(rewriter, loc,
+                                       rewriter.getF64FloatAttr(0.0)));
+    Value shifted = Torch::AtenSubTensorOp::create(
+        rewriter, loc, type, self, shift, torchInt(rewriter, loc, 1));
+    Value exponential = Torch::AtenExpOp::create(rewriter, loc, type, shifted);
+    Value total = Torch::AtenSumDimIntListOp::create(
+        rewriter, loc, kept, exponential, dims, torchBool(rewriter, loc, true),
+        none);
+    Value logarithm = Torch::AtenLogOp::create(rewriter, loc, kept, total);
+    Value result = Torch::AtenAddTensorOp::create(
+        rewriter, loc, kept, logarithm, shift, torchInt(rewriter, loc, 1));
+    if (!keepdim)
+      result = Torch::AtenViewOp::create(
+          rewriter, loc, resultType, result,
+          intList(rewriter, loc, resultType.getSizes()));
+    rewriter.replaceOp(op, result);
+    return success();
+  }
+};
+
+// any(x) is not(all(not x)), reusing the all reduction. A non-boolean input is
+// first compared against zero.
+template <typename TorchOp, bool OverDim>
+class AnyLowering : public OpConversionPattern<TorchOp> {
+  using Base = OpConversionPattern<TorchOp>;
+  using Base::Base;
+  LogicalResult
+  matchAndRewrite(TorchOp op, typename Base::OneToNOpAdaptor,
+                  ConversionPatternRewriter &rewriter) const override {
+    Value self = op.getSelf();
+    auto type = staticTorchTensor(self);
+    auto resultType = staticTorchTensor(op->getResult(0));
+    if (!type || !resultType)
+      return rewriter.notifyMatchFailure(op, "requires static shapes");
+    Location loc = op.getLoc();
+    auto bools = Torch::ValueTensorType::get(
+        rewriter.getContext(), type.getSizes(), rewriter.getI1Type());
+    Value truth = self;
+    if (!type.getDtype().isInteger(1))
+      truth = Torch::AtenNeScalarOp::create(rewriter, loc, bools, self,
+                                            torchInt(rewriter, loc, 0));
+    Value negated =
+        Torch::AtenLogicalNotOp::create(rewriter, loc, bools, truth);
+    Value all;
+    if constexpr (OverDim)
+      all = Torch::AtenAllDimOp::create(rewriter, loc, resultType, negated,
+                                        op.getDim(), op.getKeepdim());
+    else
+      all = Torch::AtenAllOp::create(rewriter, loc, resultType, negated);
+    rewriter.replaceOpWithNewOp<Torch::AtenLogicalNotOp>(op, resultType, all);
+    return success();
+  }
+};
+
+// argmax and argmin without a dimension select over the flattened tensor.
+template <typename TorchOp>
+class FlattenedArgExtremumLowering : public OpConversionPattern<TorchOp> {
+  using Base = OpConversionPattern<TorchOp>;
+  using Base::Base;
+  LogicalResult
+  matchAndRewrite(TorchOp op, typename Base::OneToNOpAdaptor,
+                  ConversionPatternRewriter &rewriter) const override {
+    Value self = op.getSelf();
+    auto type = staticTorchTensor(self);
+    auto resultType = staticTorchTensor(op.getResult());
+    bool keepdim;
+    if (!isa<Torch::NoneType>(op.getDim().getType()) || !type || !resultType ||
+        !resultType.getSizes().empty() ||
+        !matchPattern(op.getKeepdim(), Torch::m_TorchConstantBool(&keepdim)) ||
+        keepdim)
+      return rewriter.notifyMatchFailure(
+          op, "requires a static input and no dim or keepdim");
+    int64_t count = 1;
+    for (int64_t size : type.getSizes())
+      count *= size;
+    Location loc = op.getLoc();
+    Value flat =
+        Torch::AtenViewOp::create(rewriter, loc, withSizes(type, {count}), self,
+                                  intList(rewriter, loc, {count}));
+    rewriter.replaceOpWithNewOp<TorchOp>(op, resultType, flat,
+                                         torchInt(rewriter, loc, 0),
+                                         torchBool(rewriter, loc, false));
+    return success();
+  }
+};
+
 } // namespace
 
 void mlir::hip::pytorch::populateOperatorDecompositionPatterns(
@@ -549,6 +827,19 @@ void mlir::hip::pytorch::populateOperatorDecompositionPatterns(
                IndexAlongDimOperatorLowering<true>,
                IndexAlongDimOperatorLowering<false>, UnsafeViewLowering,
                SqueezeDimsOperatorLowering, VstackOperatorLowering,
-               HstackLowering, RepeatInterleaveLowering>(converter,
-                                                         patterns.getContext());
+               HstackLowering, RepeatInterleaveLowering, LogsumexpLowering,
+               AnyLowering<Torch::AtenAnyOp, false>,
+               AnyLowering<Torch::AtenAnyDimOp, true>,
+               FlattenedArgExtremumLowering<Torch::AtenArgmaxOp>,
+               FlattenedArgExtremumLowering<Torch::AtenArgminOp>>(
+      converter, patterns.getContext());
+  // Lower benefit: the literal-input variance folds in Reductions.cpp go first.
+  patterns.add<
+      SpreadLowering<Torch::AtenVarDimOp, Spread::Var, false>,
+      SpreadLowering<Torch::AtenStdDimOp, Spread::Std, false>,
+      SpreadLowering<Torch::AtenVarMeanDimOp, Spread::VarMean, false>,
+      SpreadLowering<Torch::AtenVarCorrectionOp, Spread::Var, true>,
+      SpreadLowering<Torch::AtenStdCorrectionOp, Spread::Std, true>,
+      SpreadLowering<Torch::AtenVarMeanCorrectionOp, Spread::VarMean, true>>(
+      converter, patterns.getContext(), PatternBenefit(0));
 }
