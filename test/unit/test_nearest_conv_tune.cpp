@@ -2122,6 +2122,65 @@ int main() {
     std::filesystem::remove_all(dir, ignored);
   }
 
+  // " -outputOrder=" (a fused output transpose) is part of the group: an exact
+  // query names its own row, and nearest lookup never borrows across layouts.
+  {
+    const std::string head =
+        key("convfp16 -F 1 -f GNC01 -I NGC01 -O NGC01 -n 1 -c 32 -H 576 "
+            "-W 672 -k 2 -y 3 -x 3 -p 1 -q 1 -u 1 -v 1 -l 1 -j 1 -g 1 "
+            "-outputFusions=addf,tanh,mulf -supportsSplitK false");
+    const std::string headNhwc = head + " -outputOrder=1,3,2";
+    const std::string smallNhwc =
+        key("convfp16 -F 1 -f GNC01 -I NGC01 -O NGC01 -n 1 -c 32 -H 288 "
+            "-W 336 -k 2 -y 3 -x 3 -p 1 -q 1 -u 1 -v 1 -l 1 -j 1 -g 1 "
+            "-outputFusions=addf,tanh,mulf -supportsSplitK false "
+            "-outputOrder=1,3,2");
+    const std::string tileNchw = "gemm:mPerBlock=32,nPerBlock=64,kPerBlock=32";
+    const std::string tileNhwc = "gemm:mPerBlock=2,nPerBlock=128,kPerBlock=32";
+    std::vector<ProblemCacheConvEntry> heads = {{head, tileNchw},
+                                                {headNhwc, tileNhwc}};
+    auto nchw = mlir::hip::findNearestConvTune(head, heads, {}, 1, 1, 1, false);
+    auto nhwc =
+        mlir::hip::findNearestConvTune(headNhwc, heads, {}, 1, 1, 1, false);
+    expect(nchw && nchw->exact && nchw->solution == tileNchw,
+           "row-major head takes its own row");
+    expect(nhwc && nhwc->exact && nhwc->solution == tileNhwc,
+           "channels-last head takes the -outputOrder row");
+    std::vector<ProblemCacheConvEntry> nchwOnly = {{head, tileNchw}};
+    expect(
+        !mlir::hip::findNearestConvTune(smallNhwc, nchwOnly, {}, 1, 1, 1, true),
+        "nearest lookup does not borrow across output orders");
+    std::vector<ProblemCacheConvEntry> nhwcOnly = {{headNhwc, tileNhwc}};
+    auto borrowed =
+        mlir::hip::findNearestConvTune(smallNhwc, nhwcOnly, {}, 1, 1, 1, true);
+    expect(borrowed && !borrowed->exact && borrowed->solution == tileNhwc,
+           "nearest lookup borrows within the same output order");
+
+    // Across tables in lookup order: a row of the key's own order in a later
+    // table wins over the plain row of an earlier one; the plain row is the
+    // fallback only when no table names the order, and never for a tuning
+    // run.
+    mlir::hip::ProblemCacheLut first, second, empty;
+    first.entries = nchwOnly;
+    second.entries = nhwcOnly;
+    auto own = mlir::hip::findConvTuneForStoreOrder(
+        headNhwc, {&first, &second}, {}, false, /*plainFallback=*/true);
+    expect(own && own->solution == tileNhwc,
+           "the order row of the second table wins over the plain row of the "
+           "first");
+    auto plainRow = mlir::hip::findConvTuneForStoreOrder(
+        headNhwc, {&first, &empty}, {}, false, /*plainFallback=*/true);
+    expect(plainRow && plainRow->solution == tileNchw,
+           "no order row in any table: the plain row is the fallback");
+    expect(!mlir::hip::findConvTuneForStoreOrder(
+               headNhwc, {&first, &empty}, {}, false, /*plainFallback=*/false),
+           "a tuning run takes no plain row for a key with an order");
+    auto rowMajor = mlir::hip::findConvTuneForStoreOrder(
+        head, {&second, &first}, {}, false, /*plainFallback=*/true);
+    expect(rowMajor && rowMajor->solution == tileNchw,
+           "a row-major key never takes an order row");
+  }
+
   if (gFailures != 0) {
     std::fprintf(stderr, "%d nearest-conv-tune checks failed\n", gFailures);
     return 1;
