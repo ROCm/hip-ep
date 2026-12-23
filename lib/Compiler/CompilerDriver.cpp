@@ -308,9 +308,11 @@ bool winogradRequested(llvm::StringRef arch) {
   arch = arch.split(':').first;
   if (!mlir::hip::winogradKernelSupportsArch(arch))
     return false;
-  if (hip_get_env("HIPDNN_EP_WINOGRAD").empty())
+  // Set but empty is off (hip_value_is_on), as for the layout switch.
+  std::string value;
+  if (!hip_env_lookup("HIPDNN_EP_WINOGRAD", value))
     return mlir::hip::findConvLayoutParams(arch).winogradDefaultOn;
-  return hip_env_is_on("HIPDNN_EP_WINOGRAD");
+  return hip_value_is_on(value);
 }
 
 #endif

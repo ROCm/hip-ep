@@ -304,7 +304,7 @@ of `+inf` is `+inf` and ReLU of `-inf` is 0.
 
 | Variable | Effect |
 |---|---|
-| `HIPDNN_EP_WINOGRAD` | unset: on where the arch's parameter set says so (gfx1151, gfx1200, gfx1201); `0`: off; otherwise on wherever the kernels exist (gfx1170-gfx1172 and the other gfx12 parts: opt-in) |
+| `HIPDNN_EP_WINOGRAD` | unset: on where the arch's parameter set says so (gfx1151, gfx1200, gfx1201); empty or `0`: off; otherwise on wherever the kernels exist (gfx1170-gfx1172 and the other gfx12 parts: opt-in) |
 | `HIPDNN_EP_ROCMLIR_CHANNELS_LAST` | the channels-last layout, which adds the channels-last forms, the view reads and the odd class of the Winograd kernel and its gate lists ([rocmlir-channels-last.md](rocmlir-channels-last.md)); `0` keeps the channels-first gate and the general instances |
 
 On an arch without a fitted parameter set (gfx117x and gfx125x today) Winograd is

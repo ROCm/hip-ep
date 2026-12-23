@@ -63,10 +63,16 @@ from framework.onnx_utils import make_model_from_nodes
 
 # HIPDNN_EP_WINOGRAD as the compiler reads it (winogradRequested in
 # lib/Compiler/CompilerDriver.cpp): unset is on for gfx1151, gfx1200 and
-# gfx1201, the usual negatives are off, anything else is on wherever the
-# kernels exist.
-_WINOGRAD_ENV = os.environ.get("HIPDNN_EP_WINOGRAD", "").lower()
-_WINOGRAD_OFF = _WINOGRAD_ENV in ("0", "false", "off", "no")
+# gfx1201, empty and the usual negatives are off, anything else is on wherever
+# the kernels exist.
+_WINOGRAD_ENV = os.environ.get("HIPDNN_EP_WINOGRAD")
+_WINOGRAD_OFF = _WINOGRAD_ENV is not None and _WINOGRAD_ENV.lower() in (
+    "",
+    "0",
+    "false",
+    "off",
+    "no",
+)
 
 pytestmark = pytest.mark.skipif(
     os.environ.get("HIPDNN_EP_ROCMLIR") != "1" or _WINOGRAD_OFF,

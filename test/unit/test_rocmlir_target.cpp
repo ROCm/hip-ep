@@ -304,6 +304,10 @@ void testLayoutParamsTarget() {
   check(!has(target, "+winograd") && !has(target, "+lp=") &&
             has(target, "+cl="),
         "Winograd off: no parameter-set suffix");
+  // Set but empty is off, not the default of the arch.
+  setEnv("HIPDNN_EP_WINOGRAD", "");
+  check(rocMlirArtifactTargetFor(&noCU) == target,
+        "HIPDNN_EP_WINOGRAD empty = 0 on gfx1151");
   setEnv("HIPDNN_EP_WINOGRAD", nullptr);
   setEnv("HIPDNN_EP_ROCMLIR_CHANNELS_LAST", nullptr);
 }
