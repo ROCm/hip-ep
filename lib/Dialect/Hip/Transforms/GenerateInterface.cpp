@@ -399,12 +399,10 @@ static void emitStatusCheckBranches(OpBuilder &builder, Type i32,
 /// helper function so no single LLVM function accumulates thousands of chained
 /// status-check basic blocks (which can overflow the 1 MB default Windows stack
 /// in recursive LLVM backend passes such as MachineLateInstrsCleanup).
-static LLVM::CallOp outlineStatusCheckChunk(ModuleOp module,
-                                            LLVM::LLVMFuncOp graph,
-                                            OpBuilder &builder, Type i32,
-                                            Type i64, Type ptr,
-                                            ArrayRef<LLVM::CallOp> chunkCalls,
-                                            size_t chunkIdx) {
+static LLVM::CallOp
+outlineStatusCheckChunk(ModuleOp module, LLVM::LLVMFuncOp graph,
+                        OpBuilder &builder, Type i32, Type i64, Type ptr,
+                        ArrayRef<LLVM::CallOp> chunkCalls, size_t chunkIdx) {
   Operation *firstOp = chunkCalls.front().getOperation();
   Operation *lastOp = chunkCalls.back().getOperation();
   Location loc = firstOp->getLoc();
@@ -488,8 +486,8 @@ static LLVM::CallOp outlineStatusCheckChunk(ModuleOp module,
     OpBuilder::InsertionGuard guard(builder);
     builder.setInsertionPoint(graph);
     helper = LLVM::LLVMFuncOp::create(
-        builder, loc, helperName,
-        LLVM::LLVMFunctionType::get(i32, paramTypes), LLVM::Linkage::Private);
+        builder, loc, helperName, LLVM::LLVMFunctionType::get(i32, paramTypes),
+        LLVM::Linkage::Private);
     SymbolTable::setSymbolVisibility(helper, SymbolTable::Visibility::Private);
   }
 
@@ -528,9 +526,8 @@ static LLVM::CallOp outlineStatusCheckChunk(ModuleOp module,
 
   for (size_t i = 0; i < liveIns.size(); ++i) {
     Value arg = helperEntry->getArgument(i);
-    liveIns[i].replaceUsesWithIf(arg, [&](OpOperand &use) {
-      return rangeSet.contains(use.getOwner());
-    });
+    liveIns[i].replaceUsesWithIf(
+        arg, [&](OpOperand &use) { return rangeSet.contains(use.getOwner()); });
   }
 
   // Store live-outs to out-params and return 0 on the success path.
