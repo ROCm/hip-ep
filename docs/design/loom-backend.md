@@ -66,7 +66,7 @@ compiled into the same kernel for every format and target at once.
 | Operators | Packed matmul (`hip.matmul_packed`): 27 GGUF block formats, F16 or F32 storage | [Operator providers](#operator-providers), then fused epilogues and further operators |
 | Targets | gfx1151 (RDNA 3.5) and gfx1201 (RDNA4), from the RDNA3 and RDNA4 recipe families | More RDNA processors: a target recipe, a toolchain target and optional schedules |
 | Frontends | GGML (`hipep_backend`, the GGML-to-HIP conversion) | ONNX `MatMulNBits` emitting the same operation |
-| Platforms | Linux and [Windows](#windows) | The Loom GPU tests on the Windows CI runners |
+| Platforms | Linux and [Windows](#windows) | gfx1201 on Windows; the Loom GPU tests on the Windows CI runners |
 | Schedules | Built-in rules, per-target rules and generated tables in each operator's `Schedules` folder | Per-operator schedule variables when a second operator brings schedules |
 
 ## Rules every change keeps
@@ -299,8 +299,12 @@ commands and how each shipped table is generated.
 | Held-out set | the gain holds on shapes the change never saw | real-model shapes outside every corpus, plan and earlier set, chosen before the change is frozen, revealed after the freeze and scored once |
 
 On a gfx1151 or gfx1201, `ctest -R '^(Loom\.|PackedMatmul|HipepBackend)'` in a
-build with Loom and the GGML frontend (`HIPDNN_EP_BUILD_GGML=ON`) runs the CPU
-tests and the GPU tests: numerics, launches, routing and a GGML graph.
+build with Loom, the GGML frontend (`HIPDNN_EP_BUILD_GGML=ON`) and TheRock
+(`build.py --therock_dist`, without which the GPU tests aren't registered)
+runs the CPU tests and the GPU tests: numerics, launches, routing and a GGML
+graph. On Windows that build also copies TheRock's HIP runtime next to the
+tests. `Loom.DeviceNumericsProduction` is allowed up to an hour;
+`-E Production` leaves it out.
 
 Comparisons with llama.cpp's Vulkan backend report decode (M = 1) and prefill
 (M = 128 to 512) separately, use both Vulkan builds (with and without integer
@@ -473,17 +477,21 @@ and schedules. Windows differs in a few places:
   paths and runs the tools as `.exe` files, which carry a UTF-8 code-page
   manifest.
 - **Compute units.** The physical compute-unit count comes from HIP's
-  `hipDeviceGetDevResource` instead of ROCr; the compiler and the launcher
-  share the query. It needs TheRock's HIP runtime (7.18 or newer) next to the
-  program. With the display driver's older runtime, models compile without
-  Loom.
+  `hipDeviceGetDevResource` instead of ROCr, checked against
+  `multiProcessorCount`, which counts WGPs there by default; the compiler and
+  the launcher share the query (`Runtime/PackedComputeUnits.h`). It needs a HIP
+  runtime with that function, such as TheRock's 7.18, next to the program:
+  Windows loads the display driver's older runtime from System32 before
+  `PATH`, and with it models compile without Loom.
 - **Line endings.** `.gitattributes` keeps Loom's files LF on every checkout,
   so Windows and Linux checkouts of a commit give the same toolchain and
-  package identities.
-- **Tests and CI.** The Loom CPU and GPU tests run on Windows. CI builds with
-  Loom on Windows and runs the CPU tests; the GPU tests on the Windows runners
-  are next. The tuning sweep and the Vulkan benchmark use rocprofv3 and run on
-  Linux only.
+  package identities. A Windows checkout made before that rule refreshes its
+  Loom files once, as the Toolchain README describes.
+- **Tests and CI.** The Loom CPU and GPU tests run on Windows and pass on a
+  gfx1151; a gfx1201 hasn't run them on Windows yet. CI builds with Loom on
+  Windows (`build_loom` in `windows-build.yml`) and runs the CPU tests; the
+  GPU tests on the Windows runners are next. The tuning sweep and the Vulkan
+  benchmark use rocprofv3 and run on Linux only.
 
 ## Roadmap
 
