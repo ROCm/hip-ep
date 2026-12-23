@@ -5,14 +5,8 @@
 # The model families, in the order they are listed on site/docs/models/index.md
 # and in the docs sidebar. One entry per family page under site/docs/models/.
 #
-# Three things have to agree for a family to appear, and nothing checks them:
-#
-#   1. an entry here,
-#   2. a page at site/docs/models/<slug>.md carrying `family: <slug>`,
-#   3. at least one model in _data/models.yml with that `family`.
-#
-# A family with (1) and (2) but no models renders an empty page. Models with a
-# `family` that has no entry here are simply not linked from anywhere.
+# Add a family here, a page at site/docs/models/<slug>.md, and its models in
+# _data/models.yml. The sidebar and pager read the family order from this file.
 #
 # Order is by how much of the matrix the family covers, largest first, so the
 # list opens with the families worth browsing rather than with the ones that

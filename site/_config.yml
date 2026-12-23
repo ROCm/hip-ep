@@ -115,11 +115,8 @@ cta_links:
     icon: download
 
 # ── Documentation sidebar ───────────────────────────────────────────────────
-# Hand-maintained, and it also drives the previous/next pager in
-# _layouts/docs.html -- so the order here is the reading order of the site.
-# The sidebar is not generated from the file tree: an unlisted page is
-# reachable only by URL, and a listed-but-missing page is a live 404. Add an
-# entry in the same change that adds the page, never before.
+# The sidebar and previous/next pager share this order. The Models section
+# reads its children from _data/model_families.yml.
 #
 # No label or URL may contain "|" -- see _layouts/docs.html.
 docs_nav:
@@ -150,36 +147,9 @@ docs_nav:
       - label: Python package
         url: "/docs/get-started/python-package/"
 
-  # The children are the model families, in the order of
-  # _data/model_families.yml -- that file is the one place the order is
-  # decided, and this list has to be re-sorted by hand when it changes. Adding
-  # a family means three edits: the data file, site/docs/models/<slug>.md, and
-  # here. An entry here with no page is a live 404.
   - label: Models
     url: "/docs/models/"
-    children:
-      - label: Qwen
-        url: "/docs/models/qwen/"
-      - label: Gemma
-        url: "/docs/models/gemma/"
-      - label: GPT-OSS
-        url: "/docs/models/gpt-oss/"
-      - label: Laguna
-        url: "/docs/models/laguna/"
-      - label: Nemotron
-        url: "/docs/models/nemotron/"
-      - label: Mistral
-        url: "/docs/models/mistral/"
-      - label: Llama
-        url: "/docs/models/llama/"
-      - label: DeepSeek
-        url: "/docs/models/deepseek/"
-      - label: Phi
-        url: "/docs/models/phi/"
-      - label: Step
-        url: "/docs/models/step/"
-      - label: MiniCPM
-        url: "/docs/models/minicpm/"
+    model_families: true
 
   - label: Benchmarks
     url: "/docs/benchmarks/"
