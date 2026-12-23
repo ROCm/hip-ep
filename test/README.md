@@ -98,7 +98,7 @@ See [test/genai_accuracy/README.md](genai_accuracy/README.md) for pins, pass cri
 ### Kernel compile-time guards (`test/kernel_guards/`)
 - **GPU-free checks on device-kernel source**:
   - `LdsBarrierArchGate` compiles the `HIPDNN_LDS_BARRIER` gate in `lib/Runtime/Kernels/include/hip_arch_compat.h` for gfx9 to gfx12 and checks the barrier each architecture emits.
-  - `EtRelKernelGate` compiles every `HIP_EP_DEVICE_ONLY` + `HIP_EP_STATIC_LDS` kernel TU to relocatable AMDGPU ELF (`ET_REL`), rejects any unguarded `extern __shared__` dynamic LDS or undefined device symbols, and enforces a 1-to-1 symbol + scalar/buffer ABI bijection with `lib/Runtime/Kernels/include/hip_descriptor_plan.h`.
+  - `EtRelKernelGate` compiles every `HIP_EP_DEVICE_ONLY` + `HIP_EP_STATIC_LDS` kernel TU to relocatable AMDGPU ELF (`ET_REL`), enforces a 1-to-1 symbol + scalar/buffer ABI bijection with `lib/Runtime/Kernels/include/hip_descriptor_plan.h`, and enforces a repo-wide one-way ratchet blocking new unguarded `extern __shared__` dynamic LDS across all kernel files under `lib/Runtime/Kernels/`.
 
 The per-op kernel unit tests, which need a GPU, live in [lib/Runtime/Kernels/unit_test/](../lib/Runtime/Kernels/unit_test/README.md).
 

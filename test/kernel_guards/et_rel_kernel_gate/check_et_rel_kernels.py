@@ -58,6 +58,34 @@ MSVC_CMATH_SHIM = os.path.join(KERNELS_INC_DIR, "msvc_hip_cmath_workaround.h")
 # RDNA 4 (gfx12 split s_barrier_signal / s_barrier_wait path).
 TARGET_ARCHS = ("gfx1151", "gfx1201")
 
+# Frozen ratchet allowlist of pre-existing kernel sources/headers that still use
+# unguarded dynamic shared memory (`extern __shared__` / `HIP_DYNAMIC_SHARED`).
+# - No NEW file (and none of the ~145 already static-LDS files) under
+#   lib/Runtime/Kernels/{hip,include}/ may be added here: new kernels must use
+#   fixed-capacity `__shared__` (or guard host-only dynamic-LDS paths under
+#   `#if !defined(HIP_EP_STATIC_LDS)` / `#if !defined(HIP_EP_DEVICE_ONLY)`).
+# - When a legacy file below is migrated to static LDS (or added to
+#   `_et_rel_ops`), remove it from this set so it cannot regress.
+LEGACY_DYNAMIC_LDS_ALLOWLIST: frozenset[str] = frozenset(
+    {
+        "hip/causal_conv_step_kernel.hip",
+        "hip/global_pool_kernel.hip",
+        "hip/gqa_kernel_back.hip",
+        "hip/hyper_connection_kernel.hip",
+        "hip/kquant/kquant_mmq_device.h",
+        "hip/linear_attention_kernel.hip",
+        "hip/multi_head_attention_kernel.hip",
+        "hip/ngram_hash_mapping_kernel.hip",
+        "hip/paged_attention_generic.h",
+        "hip/qmoe_amd_kernel.hip",
+        "hip/qmoe_kernel.hip",
+        "hip/reduce_sum_kernel.hip",
+        "hip/softmax_kernel.hip",
+        "hip/top_k_kernel.hip",
+        "hip/transpose_kernel.hip",
+    }
+)
+
 ET_REL = 1
 EM_AMDGPU = 224
 SHT_SYMTAB = 2
@@ -162,18 +190,24 @@ def extract_cmake_et_rel_ops(cmake_path: str) -> list[str]:
 def check_all_native_tus_registered(registered_ops: list[str]) -> None:
     registered = set(registered_ops)
     unregistered: list[str] = []
-    for fname in sorted(os.listdir(KERNELS_HIP_DIR)):
-        if not fname.endswith("_kernel.hip"):
-            continue
-        op = fname[: -len("_kernel.hip")]
-        fpath = os.path.join(KERNELS_HIP_DIR, fname)
-        text = open(fpath, encoding="utf-8").read()
-        if re.search(r"\bhipep_native_[A-Za-z0-9_]+\b", text):
-            if op not in registered:
-                unregistered.append(fname)
+    for dirpath, _dirnames, filenames in os.walk(KERNELS_HIP_DIR):
+        for fname in sorted(filenames):
+            if not fname.endswith((".hip", ".h", ".hpp", ".cuh")):
+                continue
+            fpath = os.path.join(dirpath, fname)
+            rel = os.path.relpath(fpath, KERNELS_DIR).replace("\\", "/")
+            text = open(fpath, encoding="utf-8", errors="replace").read()
+            if re.search(r"\bhipep_native_[A-Za-z0-9_]+\b", text):
+                if (
+                    dirpath == KERNELS_HIP_DIR
+                    and fname.endswith("_kernel.hip")
+                    and fname[: -len("_kernel.hip")] in registered
+                ):
+                    continue
+                unregistered.append(rel)
     if unregistered:
         sys.exit(
-            "ERROR: kernel TU(s) define hipep_native_* symbols but are missing "
+            "ERROR: kernel source(s) define hipep_native_* symbols but are missing "
             f"from _et_rel_ops in {KERNELS_CMAKE}: {unregistered}"
         )
 
@@ -233,6 +267,127 @@ def strip_c_comments_and_strings(src: str) -> str:
     return pattern.sub(
         lambda m: " " if not m.group(0).startswith(('"', "'")) else '""', src
     )
+
+
+def strip_guarded_host_dynamic_lds_blocks(cleaned_src: str) -> str:
+    """Drop blocks excluded when HIP_EP_DEVICE_ONLY=1 and HIP_EP_STATIC_LDS=1."""
+    joined = re.sub(r"\\\n", " ", cleaned_src)
+    neg_re = re.compile(
+        r"^\s*#\s*(?:ifndef\s+HIP_EP_(?:DEVICE_ONLY|STATIC_LDS)\b|"
+        r"if\s+!\s*defined\s*\(\s*HIP_EP_(?:DEVICE_ONLY|STATIC_LDS)\s*\)\s*$)"
+    )
+    pos_re = re.compile(
+        r"^\s*#\s*(?:ifdef\s+HIP_EP_(?:DEVICE_ONLY|STATIC_LDS)\b|"
+        r"if\s+defined\s*\(\s*HIP_EP_(?:DEVICE_ONLY|STATIC_LDS)\s*\)\s*$)"
+    )
+    if_re = re.compile(r"^\s*#\s*if(?:def|ndef)?\b")
+    else_re = re.compile(r"^\s*#\s*else\b")
+    elif_re = re.compile(r"^\s*#\s*elif\b")
+    endif_re = re.compile(r"^\s*#\s*endif\b")
+
+    stack: list[tuple[str, bool]] = [("root", False)]
+    kept: list[str] = []
+    for line in joined.splitlines():
+        parent_skip = stack[-1][1]
+        if if_re.match(line):
+            if neg_re.match(line):
+                stack.append(("neg", True))
+            elif pos_re.match(line):
+                stack.append(("pos", parent_skip))
+            else:
+                stack.append(("other", parent_skip))
+            continue
+        if else_re.match(line) and len(stack) > 1:
+            kind, _ = stack.pop()
+            outer_skip = stack[-1][1]
+            if kind == "neg":
+                stack.append(("neg_else", outer_skip))
+            elif kind == "pos":
+                stack.append(("pos_else", True))
+            else:
+                stack.append(("other_else", outer_skip))
+            continue
+        if elif_re.match(line) and len(stack) > 1:
+            kind, _ = stack.pop()
+            outer_skip = stack[-1][1]
+            stack.append(("other_elif", True if kind == "pos" else outer_skip))
+            continue
+        if endif_re.match(line) and len(stack) > 1:
+            stack.pop()
+            continue
+        if not stack[-1][1]:
+            kept.append(line)
+    return "\n".join(kept)
+
+
+def find_unguarded_dynamic_lds_in_source(raw_src: str) -> list[str]:
+    cleaned = strip_c_comments_and_strings(raw_src)
+    active = strip_guarded_host_dynamic_lds_blocks(cleaned)
+    dyn_patterns = (
+        r"\bextern\b[^;{]*\b__shared__\b[^;]*;",
+        r"\bextern\b[^;{]*__attribute__\s*\(\(\s*shared\s*\)\)[^;]*;",
+        r"\bHIP_DYNAMIC_SHARED\s*\([^)]*\)",
+    )
+    hits: list[str] = []
+    for pat in dyn_patterns:
+        for m in re.finditer(pat, active):
+            hits.append(" ".join(m.group(0).split())[:120])
+    return hits
+
+
+def check_repo_wide_dynamic_lds_ratchet(
+    kernels_root: str,
+    registered_ops: list[str],
+    allowlist: frozenset[str] = LEGACY_DYNAMIC_LDS_ALLOWLIST,
+) -> tuple[int, list[str]]:
+    """Scan all kernel sources/headers under hip/ and include/ for dynamic LDS."""
+    errors: list[str] = []
+    et_rel_files = {f"hip/{op}_kernel.hip" for op in registered_ops}
+
+    overlap = sorted(allowlist & et_rel_files)
+    if overlap:
+        errors.append(
+            "LEGACY_DYNAMIC_LDS_ALLOWLIST overlaps _et_rel_ops (remove migrated "
+            f"entries from allowlist): {overlap}"
+        )
+
+    scanned_count = 0
+    observed_legacy: set[str] = set()
+    for sub in ("hip", "include"):
+        sub_dir = os.path.join(kernels_root, sub)
+        if not os.path.isdir(sub_dir):
+            continue
+        for dirpath, _dirnames, filenames in os.walk(sub_dir):
+            for fname in sorted(filenames):
+                if not fname.endswith((".hip", ".h", ".hpp", ".cuh")):
+                    continue
+                fpath = os.path.join(dirpath, fname)
+                rel = os.path.relpath(fpath, kernels_root).replace("\\", "/")
+                if rel in et_rel_files:
+                    # Verified post-preprocessor (.hipi) by compile_and_check_op.
+                    continue
+                scanned_count += 1
+                raw = open(fpath, encoding="utf-8", errors="replace").read()
+                hits = find_unguarded_dynamic_lds_in_source(raw)
+                if hits:
+                    if rel in allowlist:
+                        observed_legacy.add(rel)
+                    else:
+                        errors.append(
+                            f"{rel}: unguarded dynamic shared memory `{hits[0]}` "
+                            "is forbidden in new or static-LDS kernel files; use "
+                            "fixed-capacity `__shared__` (or guard host-only paths "
+                            "under `#if !defined(HIP_EP_STATIC_LDS)`)"
+                        )
+
+    stale = sorted(allowlist - observed_legacy - et_rel_files)
+    if stale:
+        errors.append(
+            "LEGACY_DYNAMIC_LDS_ALLOWLIST contains file(s) that no longer have "
+            f"unguarded dynamic LDS (remove them to lock in the ratchet): {stale}"
+        )
+
+    return scanned_count, errors
 
 
 def check_no_dynamic_lds(hipi_path: str) -> list[str]:
@@ -639,6 +794,44 @@ def run_negative_selftests(
             "selftest(struct_by_value): failed to reject 24-byte by_value arg!"
         )
 
+    # 4. Verify repo-wide ratchet rejects a new .hip file with unguarded
+    #    `extern __shared__`, accepts `#if !defined(HIP_EP_STATIC_LDS)`-guarded
+    #    code, and flags stale allowlist entries.
+    ratchet_root = os.path.join(tmp_root, "neg_ratchet")
+    os.makedirs(os.path.join(ratchet_root, "hip"), exist_ok=True)
+    with open(
+        os.path.join(ratchet_root, "hip", "brand_new_kernel.hip"),
+        "w",
+        encoding="utf-8",
+    ) as f:
+        f.write("__global__ void k() { extern __shared__ float s[]; s[0] = 0.0f; }\n")
+    with open(
+        os.path.join(ratchet_root, "hip", "properly_guarded_kernel.hip"),
+        "w",
+        encoding="utf-8",
+    ) as f:
+        f.write(
+            "__global__ void k() {\n"
+            "#if !defined(HIP_EP_STATIC_LDS)\n"
+            "  extern __shared__ float s[];\n"
+            "#else\n"
+            "  __shared__ float s[256];\n"
+            "#endif\n"
+            "  s[0] = 0.0f;\n"
+            "}\n"
+        )
+    _, r_errs = check_repo_wide_dynamic_lds_ratchet(
+        ratchet_root, [], frozenset({"hip/stale_legacy_kernel.hip"})
+    )
+    if not any("hip/brand_new_kernel.hip" in e for e in r_errs):
+        errors.append("selftest(ratchet): failed to reject new dynamic-LDS .hip file!")
+    if any("hip/properly_guarded_kernel.hip" in e for e in r_errs):
+        errors.append(
+            "selftest(ratchet): falsely rejected HIP_EP_STATIC_LDS-guarded file!"
+        )
+    if not any("hip/stale_legacy_kernel.hip" in e for e in r_errs):
+        errors.append("selftest(ratchet): failed to flag stale allowlist entry!")
+
     return errors
 
 
@@ -656,6 +849,13 @@ def main() -> int:
     )
 
     all_errors: list[str] = []
+    scanned_files, ratchet_errs = check_repo_wide_dynamic_lds_ratchet(KERNELS_DIR, ops)
+    all_errors.extend(ratchet_errs)
+    print(
+        f"[EtRelKernelGate] repo-wide static-LDS ratchet: scanned {scanned_files} "
+        f"non-ET_REL kernel files ({len(LEGACY_DYNAMIC_LDS_ALLOWLIST)} frozen legacy "
+        "dynamic-LDS files, 0 new dynamic-LDS violations)"
+    )
     sample_elf = b""
 
     with tempfile.TemporaryDirectory(prefix="hipep_et_rel_gate_") as tmp_root:
