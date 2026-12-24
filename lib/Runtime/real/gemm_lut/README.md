@@ -211,10 +211,10 @@ parts of its transformer, and FLUX.2's text encoder, VAEs and transformer.
 
 ## Coverage
 
-`shapes/sd_family.csv` holds the 36 problems of the CI models the tables are
-measured for: SD 1.5 at 512 x 512 with batch 2 (collected), SDXL at 1024 x
-1024 with batch 2 (UNet and second text encoder extracted) and FLUX.2-klein at
-1024 x 1024. FLUX.2's transformer has one biased Linear layer; its other
+`shapes/sd_family.csv` holds the 32 problems of the CI models the tables are
+measured for, collected from `HIPDNN_EP_GEMM_LUT_LOG=1` runs: SD 1.5 at 512 x
+512 with batch 2, SDXL at 1024 x 1024 with batch 2 and FLUX.2-klein at 1024 x
+1024. FLUX.2's transformer has one biased Linear layer; its other
 MatMuls go to `wrap_hipblasLtMatmul`, not here. Other models, resolutions and
 batches miss the exact key and fall back to family reuse or the benchmark.
 
