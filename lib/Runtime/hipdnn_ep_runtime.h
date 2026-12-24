@@ -2120,8 +2120,9 @@ int wrap_dequant_bnb4(RuntimeState *state, void *packed, void *absmax,
 // hip.matmul_nbits_group: 1-4 N-bit weights (no bias) that read the same
 // activation A [batch_count x M x K]. Segment s has weight B<s>
 // [N<s> x k_blocks x blob_size], scales<s> [N<s> x k_blocks] and, for
-// asymmetric weights, zero_points<s> (uint8, packed at `bits` bits per
-// value); either every segment has zero points or none does.
+// asymmetric weights, zero_points<s> (zp_elem_size=1: uint8 packed at `bits`
+// bits per value; zp_elem_size=2: fp16 [N<s>, k_blocks]); either every segment
+// has zero points or none does.
 // epilogue HIP_MATMUL_GROUP_EPI_CONCAT writes out<s> = A @ dequant(B<s>)^T;
 // HIP_MATMUL_GROUP_EPI_SILU_MUL (nseg == 2, N0 == N1, fp16) writes
 // out0 = silu(A @ dequant(B0)^T) * (A @ dequant(B1)^T). Unused segments pass
@@ -2136,8 +2137,8 @@ int wrap_matmul_nbits_group(
     const void *zero_points2, const void *zero_points3, void *out0, void *out1,
     void *out2, void *out3, int64_t N0, int64_t N1, int64_t N2, int64_t N3,
     int64_t M, int64_t K, int64_t batch_count, int64_t bits, int64_t block_size,
-    int64_t elem_size, int64_t scale_elem_size, int64_t epilogue,
-    const void *a_quant, const void *a_scale);
+    int64_t elem_size, int64_t zp_elem_size, int64_t scale_elem_size,
+    int64_t epilogue, const void *a_quant, const void *a_scale);
 
 // GatherBlockQuantized operation wrapper (com.microsoft).
 // Gather + block-wise dequantize: gather rows from `data` along

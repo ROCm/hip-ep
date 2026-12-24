@@ -406,6 +406,9 @@ def run_tests(args, build_dir):
             "StaticPlugins|OutputAllocator|LdsBarrierArchGate|AdaptiveBenchmark"
             "|RuntimeLoweringContractsUnit|MatMulNBitsAutotune|HipLegacyTableGen"
             "|HipDeviceSelectionUnit|KvMirrorRuntimeUnitTest|PoolDomainPolicyUnit|GemmLut"
+            # The rocMLIR problem key (registered only with
+            # ENABLE_ROCMLIRTRITON) and the tuning-table lookup.
+            "|^RocMlirProblemKeyUnit$|^NearestConvTuneUnit$"
             # The Loom backend's and the packed-matmul path's tests; those
             # needing a GPU exit 77 (skipped).
             r"|^Loom\.|^PackedMatmulImage$|^PackedMatmulLaunch$|^HipepBackendUnitTest$"

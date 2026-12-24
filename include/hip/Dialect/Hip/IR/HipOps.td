@@ -1442,8 +1442,9 @@ def Hip_MatMulNBitsGroupOp : Hip_DpsOp_AutoReify<"matmul_nbits_group",
     g_idx and no bias, and the same K, bits and block_size. `weights[i]` /
     `scales[i]` are the B / scales operands of the i-th original op and
     `N[i]` its output width. `zero_points` is empty for symmetric weights,
-    or holds one packed uint8 zero_points operand per weight
-    (zp_elem_size = 1) when every original op had one.
+    or holds one zero_points operand per weight when every original op had
+    one (`zp_elem_size = 1` for packed uint8 nibbles, `2` for fp16
+    `[N_i, k_blocks]`).
 
     `epilogue` selects how the projections are written:
       0 (concat):   outputs[i] = A @ dequant(weights[i])^T, one output per
@@ -1488,7 +1489,7 @@ def Hip_MatMulNBitsGroupOp : Hip_DpsOp_AutoReify<"matmul_nbits_group",
     Hip_TensorOrMemRef:$A,                      // activation [..., K]
     Variadic<Hip_TensorOrMemRef>:$weights,      // packed uint8 [N_i, k_blocks, blob_size]
     Variadic<Hip_TensorOrMemRef>:$scales,       // dequant scales [N_i, k_blocks]
-    Variadic<Hip_TensorOrMemRef>:$zero_points,  // packed uint8 zero points (none, or one per weight)
+    Variadic<Hip_TensorOrMemRef>:$zero_points,  // zero points (none, or one per weight: packed uint8 or fp16)
     Optional<Hip_TensorOrMemRef>:$a_quant,      // int8 copy of A (optional)
     Optional<Hip_TensorOrMemRef>:$a_scale,      // its group scales (optional)
     Variadic<Hip_TensorOrMemRef>:$outputs,      // results [..., N_i] (silu_mul: one)
@@ -1497,6 +1498,7 @@ def Hip_MatMulNBitsGroupOp : Hip_DpsOp_AutoReify<"matmul_nbits_group",
     I64Attr:$bits,
     I64Attr:$block_size,
     I64Attr:$accuracy_level,
+    DefaultValuedAttr<I64Attr, "1">:$zp_elem_size,    // 1=packed uint8, 2=fp16
     DefaultValuedAttr<I64Attr, "2">:$scale_elem_size, // 2=fp16, 4=fp32
     DefaultValuedAttr<I64Attr, "0">:$epilogue,         // 0=concat, 1=silu_mul
     OptionalAttr<DenseI64ArrayAttr>:$row_offsets       // first weight row per member
