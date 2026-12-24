@@ -205,6 +205,25 @@ static inline bool flash_decode_geometry_ok(int64_t H, int64_t G, int64_t d) {
          hpg == 8 || hpg == 16;
 }
 
+// Head dims and query heads per KV head the native fp32 kernels are built for.
+// Decode is narrower than the fp16 set: no HpG 9 and no d 320.
+static bool fp32_flash_geometry_ok(int64_t H, int64_t G, int64_t d,
+                                   bool is_decode) {
+  if (d != 64 && d != 96 && d != 128 && d != 256)
+    return false;
+  return !is_decode || (flash_decode_geometry_ok(H, G, d) && H / G != 9);
+}
+
+// HIPDNN_EP_GQA_FP32_DECOMPOSED=1 sends fp32 GQA to the decomposed hipBLASLt
+// pipeline instead of the native fp32 kernels, to compare the two.
+static bool gqa_fp32_decomposed_forced() {
+  static const bool forced = [] {
+    const char *v = std::getenv("HIPDNN_EP_GQA_FP32_DECOMPOSED");
+    return v && std::strcmp(v, "0") != 0;
+  }();
+  return forced;
+}
+
 // Logical storage format of the KV cache the fused path must read/write. This
 // is the single vocabulary the rest of gqa.cpp branches on; adding a new
 // quantized cache (e.g. INT4 per-channel, FP8) means adding an entry here, a
@@ -498,7 +517,8 @@ static int gqa_forward_fused(
     std::optional<int32_t> host_length = std::nullopt,
     // [key_bias_batch, key_bias_len] fp16 per-key additive bias, or null.
     const void *key_bias = nullptr, int64_t key_bias_batch = 0,
-    int64_t key_bias_len = 0, bool reuse_past_kv = false) {
+    int64_t key_bias_len = 0, bool reuse_past_kv = false,
+    int64_t element_size_bytes = 2) {
   // One row per batch entry, or one row shared by all of them.
   const int key_bias_stride =
       key_bias && key_bias_batch > 1 ? static_cast<int>(key_bias_len) : 0;
@@ -518,7 +538,8 @@ static int gqa_forward_fused(
   // path; the specific scheme is carried by kv_format (extensible to INT4/FP8).
   const bool kv_quantized = (kv_format != KvCacheFormat::Fp16);
   const int64_t present_seq = skv; // present_key buffer stride (may be max_seq)
-  const size_t elem_sz = 2;        // fp16 only on the fused path
+  const size_t elem_sz = static_cast<size_t>(element_size_bytes);
+  const bool is_fp32 = (elem_sz == 4);
   const bool need_rope = do_rotary && cos_cache && sin_cache;
   const bool packed_qkv = (!key && !value) && !reuse_past_kv;
 
@@ -663,9 +684,10 @@ static int gqa_forward_fused(
       return (reinterpret_cast<uintptr_t>(p) & 15) == 0;
     };
     const bool fused_copy =
-        !online_tune && !kv_quantized && B == 1 && past_key && past_value &&
-        past_len > 0 && past_key != present_key && local_window_size <= 0 &&
-        d == 128 && (hpg == 4 || hpg == 5 || hpg == 6 || hpg == 8) &&
+        !online_tune && !is_fp32 && !kv_quantized && B == 1 && past_key &&
+        past_value && past_len > 0 && past_key != present_key &&
+        local_window_size <= 0 && d == 128 &&
+        (hpg == 4 || hpg == 5 || hpg == 6 || hpg == 8) &&
         past_len <= past_buf_seq && past_len + 1 <= present_seq &&
         aligned16(past_key) && aligned16(past_value) && aligned16(kSrc) &&
         aligned16(vSrc) && aligned16(present_key) && aligned16(present_value);
@@ -699,7 +721,15 @@ static int gqa_forward_fused(
       const int kv_dtype = kv_dtype_abi(kv_format);
       int drc;
       OP_ROCTX_MARK("hip_ep.op.gqa.attn.flash_decode");
-      if (fused_copy) {
+      if (is_fp32) {
+        drc = hip_gqa_flash_decode_f32(
+            stream, qSrc, present_key, present_value, output, partials,
+            static_cast<int>(B), static_cast<int>(H), static_cast<int>(G),
+            static_cast<int>(d), static_cast<int>(skv),
+            static_cast<int>(present_seq), kFlashDecodeMaxSplits, scale,
+            seqlens_k_ptr, static_cast<int>(local_window_size), head_sink,
+            use_smooth_softmax ? 1 : 0);
+      } else if (fused_copy) {
         drc = hip_gqa_flash_decode_fused_copy(
             stream, qSrc, past_key, past_value, kSrc, vSrc, present_key,
             present_value, output, partials, static_cast<int>(B),
@@ -765,9 +795,10 @@ static int gqa_forward_fused(
       RUNTIME_DEBUG_LOG(
           "[REAL] flash GQA decode (%s): B=%lld skv=%lld H=%lld G=%lld "
           "d=%lld max_splits=%d window=%lld sink=%d smooth=%d\n",
-          kv_quantized ? "quant" : "fp16", (long long)B, (long long)skv,
-          (long long)H, (long long)G, (long long)d, kFlashDecodeMaxSplits,
-          (long long)local_window_size, static_cast<int>(head_sink != nullptr),
+          kv_quantized ? "quant" : (is_fp32 ? "fp32" : "fp16"), (long long)B,
+          (long long)skv, (long long)H, (long long)G, (long long)d,
+          kFlashDecodeMaxSplits, (long long)local_window_size,
+          static_cast<int>(head_sink != nullptr),
           static_cast<int>(use_smooth_softmax));
     }
     return 0;
@@ -943,11 +974,19 @@ static int gqa_forward_fused(
   // or a sink here). hip_gqa_flash_prefill_v2 applies the same split when
   // tuning online.
   const bool v8x_prefill = d == 256;
-  const char *fused_prefill_kernel = v8x_prefill ? "v8x" : "v6x";
+  const char *fused_prefill_kernel =
+      is_fp32 ? "f32" : (v8x_prefill ? "v8x" : "v6x");
   int fp_rc;
   OP_ROCTX_MARK("hip_ep.op.gqa.attn.flash_prefill");
-  if (hip_gqa_autotune_mode(state->gqa_autotune_policy) ==
-      static_cast<int>(hipdnn_ep::GqaAutotuneMode::Online)) {
+  if (is_fp32) {
+    fp_rc = hip_gqa_flash_prefill_f32(
+        stream, qSrc, kAttn, vAttn, output, static_cast<int>(B),
+        static_cast<int>(H), static_cast<int>(G), static_cast<int>(sq),
+        static_cast<int>(total_seq), static_cast<int>(d), attn_max_seq,
+        static_cast<int>(past_len), scale, static_cast<int>(local_window_size),
+        head_sink, static_cast<int>(H), use_smooth_softmax ? 1 : 0);
+  } else if (hip_gqa_autotune_mode(state->gqa_autotune_policy) ==
+             static_cast<int>(hipdnn_ep::GqaAutotuneMode::Online)) {
     fp_rc = hip_gqa_flash_prefill(
         stream, qSrc, kAttn, vAttn, output, static_cast<int>(B),
         static_cast<int>(H), static_cast<int>(G), static_cast<int>(sq),
@@ -1005,9 +1044,10 @@ static int gqa_forward_fused(
       "[REAL] GQA fused prefill (%s d=%lld -> %s): B=%lld sq=%lld "
       "total_seq=%lld H=%lld G=%lld past_len=%lld sink=%d smooth=%d window=%d "
       "rc=%d\n",
-      kv_quantized ? "quant" : "fp16", (long long)d, fused_prefill_kernel,
-      (long long)B, (long long)sq, (long long)total_seq, (long long)H,
-      (long long)G, (long long)past_len, static_cast<int>(head_sink != nullptr),
+      kv_quantized ? "quant" : (is_fp32 ? "fp32" : "fp16"), (long long)d,
+      fused_prefill_kernel, (long long)B, (long long)sq, (long long)total_seq,
+      (long long)H, (long long)G, (long long)past_len,
+      static_cast<int>(head_sink != nullptr),
       static_cast<int>(use_smooth_softmax), local_window_size, fp_rc);
   return fp_rc != 0 ? -1 : 0;
 }
@@ -3259,11 +3299,18 @@ int wrap_group_query_attention_host_length(
   // head_dim in {64,96,128,256} and a templated decode geometry (HpG in
   // {1,2,3,4,5,6,8,16}, plus 9 at d=128). Decode supports sink/window for every
   // templated geometry; prefill v3 supports sinks at head_dim 64 or 96 and
-  // windows at head_dim 64, 96 or 128. Everything else uses the
-  // feature-complete decomposed hipBLASLt fallback.
+  // windows at head_dim 64, 96 or 128. fp32 has its own scalar kernels (see
+  // native_fp32). Everything else uses the feature-complete decomposed
+  // hipBLASLt fallback.
   //===------------------------------------------------------------------===//
 
   const bool is_decode = (seq_len_q == 1);
+  // An fp32 query over an fp32 cache runs the scalar fp32 kernels, which take
+  // the window and the sink at every head dim they are built for.
+  const bool native_fp32 =
+      element_size_bytes == 4 && !kv_quantized && kv_bnsd == 0 &&
+      !gqa_fp32_decomposed_forced() &&
+      fp32_flash_geometry_ok(num_heads, kv_num_heads, head_dim, is_decode);
   const bool decode_geometry_ok =
       !is_decode || flash_decode_geometry_ok(num_heads, kv_num_heads, head_dim);
   // head_dim gate: the fused WMMA prefill (v6x/v8x) and the scalar
@@ -3286,16 +3333,19 @@ int wrap_group_query_attention_host_length(
   // Sink/window are first-class decode features. Prefill (v6x) implements both
   // at D64 and D96 and the window at D128. D128 sinks and all D256 prefill
   // features must fall back rather than silently drop them.
-  const bool sink_ok =
-      !has_smooth_softmax || is_decode || head_dim == 64 || head_dim == 96;
+  const bool sink_ok = !has_smooth_softmax || is_decode || head_dim == 64 ||
+                       head_dim == 96 || native_fp32;
   // Decode handles the window itself (kv_lo clamp), so it is allowed for any
-  // supported geometry; prefill implements it at D64, D96 and D128.
+  // supported geometry; fp16 prefill implements it at D64, D96 and D128.
   const bool window_ok = is_decode || local_window_size <= 0 ||
-                         head_dim == 64 || head_dim == 96 || head_dim == 128;
+                         head_dim == 64 || head_dim == 96 || head_dim == 128 ||
+                         native_fp32;
   // The per-key bias is applied by every decode kernel except the wide one
-  // (D320), and by v6x prefill, which builds it at D128 only.
+  // (D320), and by v6x prefill, which builds it at D128 only. The fp32
+  // kernels do not take it.
   const bool key_bias_ok =
-      key_bias == nullptr || (is_decode && head_dim != 320) || head_dim == 128;
+      key_bias == nullptr ||
+      (!native_fp32 && ((is_decode && head_dim != 320) || head_dim == 128));
   // The whole fused path (gqa_forward_fused, including the sink and windowed
   // prefill kernels above) is built on the RDNA-only WMMA intrinsics, which
   // trap on CDNA (wave64, e.g. MI350). Route wave64 to the decomposed hipBLASLt
@@ -3313,7 +3363,8 @@ int wrap_group_query_attention_host_length(
                               sink_ok && key_bias_ok && head_dim_ok &&
                               decode_geometry_ok && attention_bias == nullptr &&
                               !hipdnn_device_is_wave64();
-  const bool fused_supported = fused_geometry && element_size_bytes == 2;
+  const bool fused_supported =
+      fused_geometry && (element_size_bytes == 2 || native_fp32);
   // fp32 query + INT8 KV cannot use the decomposed fallback (it reads the
   // cache as fp16). Cast QKV/RoPE/output to fp16 and reuse fused. head_sink
   // and key_bias are not threaded through that adapter; leave those
@@ -3436,7 +3487,8 @@ int wrap_group_query_attention_host_length(
       seq_len_q, seq_len_kv, past_buf_seq, num_heads, kv_num_heads, head_dim,
       scale, do_rotary, rotary_dim, k_scale, v_scale, kv_format, head_sink,
       has_smooth_softmax, static_cast<int>(local_window_size), host_length,
-      key_bias, key_bias_batch, key_bias_len);
+      key_bias, key_bias_batch, key_bias_len, /*reuse_past_kv=*/false,
+      element_size_bytes);
   if (rc != 0)
     fprintf(stderr,
             "wrap_group_query_attention: gqa_forward_fused failed "

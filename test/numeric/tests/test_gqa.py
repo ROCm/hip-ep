@@ -416,7 +416,7 @@ class TestGroupQueryAttentionRotary:
       * d=256 / d=128, sq>1      -> fused prefill
       * d=80 (not a fused head)  -> decomposed hipBLASLt pipeline
       * d=128, 7 heads per group -> hipBLASLt pipeline's fused-decode branch
-      * fp32 inputs              -> decomposed hipBLASLt pipeline (fp32)
+      * fp32 inputs              -> fp32 flash decode / prefill
     """
 
     @pytest.mark.parametrize("rotary", ["partial", "full"])

@@ -1,0 +1,301 @@
+#
+# Copyright (C) 2026 Advanced Micro Devices, Inc. All rights reserved.
+# Licensed under the MIT License.
+#
+
+"""fp32 GroupQueryAttention over an fp32 KV cache.
+
+Causal fp32 GQA with head_dim 64, 96, 128 or 256 runs the fp32 kernels. Decode
+also needs 1, 2, 3, 4, 5, 6, 8 or 16 query heads per KV head. Every other shape
+runs the decomposed hipBLASLt pipeline. Set ``HIPDNN_EP_GQA_FP32_DECOMPOSED=1``
+to run this file on that pipeline instead.
+
+The reference is attention computed here in fp64, so the tolerances check the
+kernels against the exact result rather than against another fp32 implementation.
+"""
+
+import numpy as np
+import pytest
+from onnx import TensorProto, helper, numpy_helper
+
+from framework.onnx_utils import make_model_from_nodes
+
+
+def _make_model(
+    batch,
+    seq_len,
+    past_seq,
+    present_seq,
+    num_heads,
+    kv_num_heads,
+    head_dim,
+    window=-1,
+    smooth=False,
+    sink=None,
+):
+    vi = helper.make_tensor_value_info
+    f32 = TensorProto.FLOAT
+    q_hidden, kv_hidden = num_heads * head_dim, kv_num_heads * head_dim
+    past = [batch, kv_num_heads, past_seq, head_dim]
+    present = [batch, kv_num_heads, present_seq, head_dim]
+    names = [
+        "query",
+        "key",
+        "value",
+        "past_key",
+        "past_value",
+        "seqlens_k",
+        "total_seq",
+    ]
+    initializers = []
+    if sink is not None:
+        names += ["", "", "", "", "head_sink"]
+        initializers.append(numpy_helper.from_array(sink, name="head_sink"))
+    attrs = {"local_window_size": window} if window > 0 else {}
+    if smooth:
+        attrs["smooth_softmax"] = 1
+    node = helper.make_node(
+        "GroupQueryAttention",
+        names,
+        ["output", "present_key", "present_value"],
+        domain="com.microsoft",
+        num_heads=num_heads,
+        kv_num_heads=kv_num_heads,
+        scale=float(1.0 / np.sqrt(head_dim)),
+        do_rotary=0,
+        **attrs,
+    )
+    model = make_model_from_nodes(
+        [node],
+        [
+            vi("query", f32, [batch, seq_len, q_hidden]),
+            vi("key", f32, [batch, seq_len, kv_hidden]),
+            vi("value", f32, [batch, seq_len, kv_hidden]),
+            vi("past_key", f32, past),
+            vi("past_value", f32, past),
+            vi("seqlens_k", TensorProto.INT32, [batch]),
+            vi("total_seq", TensorProto.INT32, []),
+        ],
+        [
+            vi("output", f32, [batch, seq_len, q_hidden]),
+            vi("present_key", f32, present),
+            vi("present_value", f32, present),
+        ],
+        initializers=initializers,
+        extra_opsets=[helper.make_opsetid("com.microsoft", 1)],
+    )
+    model.ir_version = 8
+    return model
+
+
+def _reference(query, keys, values, past, window, smooth, sink):
+    """query [B, S, H, d]; keys/values [B, G, past + S, d]."""
+    batch, seq_len, num_heads, head_dim = query.shape
+    groups, total = keys.shape[1:3]
+    q = query.astype(np.float64).transpose(0, 2, 1, 3)
+    k = np.repeat(keys.astype(np.float64), num_heads // groups, axis=1)
+    v = np.repeat(values.astype(np.float64), num_heads // groups, axis=1)
+    scores = q @ k.transpose(0, 1, 3, 2) / np.sqrt(head_dim)
+    last = past + np.arange(seq_len)[:, None]
+    column = np.arange(total)[None, :]
+    visible = column <= last
+    if window > 0:
+        visible &= column > last - window
+    scores = np.where(visible, scores, -np.inf)
+    extra = None
+    if sink is not None:
+        extra = np.broadcast_to(
+            sink.astype(np.float64)[None, :, None, None], scores.shape[:3] + (1,)
+        )
+    elif smooth:
+        extra = np.zeros(scores.shape[:3] + (1,))
+    logits = scores if extra is None else np.concatenate([scores, extra], axis=-1)
+    top = logits.max(axis=-1, keepdims=True)
+    weights = np.exp(scores - top) / np.exp(logits - top).sum(axis=-1, keepdims=True)
+    return (weights @ v).transpose(0, 2, 1, 3).reshape(batch, seq_len, -1)
+
+
+def _check(
+    model_runner,
+    tmp_path,
+    seq_len,
+    past,
+    num_heads,
+    kv_num_heads,
+    head_dim,
+    *,
+    batch=1,
+    capacity=None,
+    window=-1,
+    smooth=False,
+    with_sink=False,
+    value_scale=1.0,
+):
+    """capacity None: past grows into a longer present. Otherwise both hold
+    ``capacity`` rows and seqlens_k gives the valid length."""
+    import onnx
+
+    total = past + seq_len
+    past_seq, present_seq = (past, total) if capacity is None else (capacity, capacity)
+    rng = np.random.default_rng(11)
+    sink = rng.uniform(-3, 5, num_heads).astype(np.float32) if with_sink else None
+    model = _make_model(
+        batch,
+        seq_len,
+        past_seq,
+        present_seq,
+        num_heads,
+        kv_num_heads,
+        head_dim,
+        window,
+        smooth,
+        sink,
+    )
+    path = tmp_path / "gqa_fp32.onnx"
+    onnx.save(model, path)
+
+    def normal(*shape):
+        return rng.standard_normal(shape).astype(np.float32)
+
+    query = normal(batch, seq_len, num_heads * head_dim)
+    key = normal(batch, seq_len, kv_num_heads * head_dim)
+    value = normal(batch, seq_len, kv_num_heads * head_dim) * np.float32(value_scale)
+    past_key = normal(batch, kv_num_heads, past_seq, head_dim)
+    past_value = normal(batch, kv_num_heads, past_seq, head_dim)
+    past_value *= np.float32(value_scale)
+    # Rows past the valid length must not be attended.
+    past_key[:, :, past:] = 50
+    past_value[:, :, past:] = 1e6
+
+    output, present_key, present_value = model_runner.backend.run(
+        str(path),
+        [
+            query,
+            key,
+            value,
+            past_key,
+            past_value,
+            np.full(batch, total - 1, dtype=np.int32),
+            np.array(present_seq, dtype=np.int32),
+        ],
+    )
+
+    def rows(x):
+        return x.reshape(batch, seq_len, kv_num_heads, head_dim).transpose(0, 2, 1, 3)
+
+    keys = np.concatenate([past_key[:, :, :past], rows(key)], axis=2)
+    values = np.concatenate([past_value[:, :, :past], rows(value)], axis=2)
+    expected = _reference(
+        query.reshape(batch, seq_len, num_heads, head_dim),
+        keys,
+        values,
+        past,
+        window,
+        smooth,
+        sink,
+    )
+    # A windowed layer does not copy the rows no later step can read.
+    first = max(0, total - window) if window > 0 else 0
+    np.testing.assert_array_equal(
+        present_key[:, :, first:total], keys[:, :, first:total]
+    )
+    np.testing.assert_array_equal(
+        present_value[:, :, first:total], values[:, :, first:total]
+    )
+    error = np.abs(output.astype(np.float64) - expected)
+    print(
+        f"max_abs={error.max():.3e} "
+        f"rel={np.linalg.norm(error) / np.linalg.norm(expected):.3e}"
+    )
+    np.testing.assert_allclose(output, expected, rtol=1e-4, atol=2e-5 * value_scale)
+
+
+@pytest.mark.parametrize("head_dim", [64, 96, 128, 256])
+@pytest.mark.parametrize("seq_len,past", [(1, 127), (37, 20)])
+@pytest.mark.parametrize("capacity", [None, 192], ids=["growing", "fixed"])
+def test_head_dims(model_runner, tmp_path, head_dim, seq_len, past, capacity):
+    _check(model_runner, tmp_path, seq_len, past, 8, 2, head_dim, capacity=capacity)
+
+
+@pytest.mark.parametrize("heads_per_group", [1, 2, 3, 4, 5, 6, 8, 16])
+@pytest.mark.parametrize("head_dim", [64, 128])
+@pytest.mark.parametrize("seq_len,past", [(1, 100), (9, 40)])
+def test_heads_per_group(
+    model_runner, tmp_path, heads_per_group, head_dim, seq_len, past
+):
+    """HpG 4, 5, 6 and 8 at head_dim 128 with a growing present are the shapes
+    for which the fp16 decode copies the cache inside the attention kernel."""
+    _check(model_runner, tmp_path, seq_len, past, 2 * heads_per_group, 2, head_dim)
+
+
+@pytest.mark.parametrize(
+    "num_heads,kv_num_heads,head_dim", [(18, 2, 128), (14, 2, 64), (8, 2, 80)]
+)
+@pytest.mark.parametrize("seq_len,past", [(1, 63), (17, 20)])
+def test_other_geometries(
+    model_runner, tmp_path, num_heads, kv_num_heads, head_dim, seq_len, past
+):
+    """Shapes at least one fp32 kernel is not built for, such as HpG 9 decode."""
+    _check(model_runner, tmp_path, seq_len, past, num_heads, kv_num_heads, head_dim)
+
+
+@pytest.mark.parametrize("total", [1, 2, 15, 16, 17, 31, 32, 33, 1023, 4097])
+@pytest.mark.parametrize("head_dim", [64, 128])
+def test_decode_lengths(model_runner, tmp_path, total, head_dim):
+    """Partial tiles, and split counts from one to many."""
+    _check(model_runner, tmp_path, 1, total - 1, 8, 2, head_dim, capacity=total + 7)
+
+
+@pytest.mark.parametrize(
+    "seq_len,past",
+    [(2, 0), (31, 0), (32, 0), (33, 0), (300, 0), (1024, 0), (64, 1000), (2, 4095)],
+)
+@pytest.mark.parametrize("head_dim", [64, 128])
+def test_prefill_lengths(model_runner, tmp_path, seq_len, past, head_dim):
+    """Partial query tiles, and key ranges shorter and longer than the splits."""
+    _check(
+        model_runner,
+        tmp_path,
+        seq_len,
+        past,
+        8,
+        2,
+        head_dim,
+        capacity=seq_len + past + 7,
+    )
+
+
+@pytest.mark.parametrize("head_dim", [64, 96, 128, 256])
+@pytest.mark.parametrize("seq_len,past", [(1, 200), (50, 100)])
+@pytest.mark.parametrize("window", [1, 32, 100, 1000])
+def test_local_window(model_runner, tmp_path, head_dim, seq_len, past, window):
+    _check(model_runner, tmp_path, seq_len, past, 8, 2, head_dim, window=window)
+
+
+@pytest.mark.parametrize("head_dim", [64, 96, 128, 256])
+@pytest.mark.parametrize("seq_len,past", [(1, 90), (33, 20)])
+@pytest.mark.parametrize("kind", ["smooth", "sink"])
+def test_smooth_softmax(model_runner, tmp_path, head_dim, seq_len, past, kind):
+    _check(
+        model_runner,
+        tmp_path,
+        seq_len,
+        past,
+        8,
+        2,
+        head_dim,
+        smooth=kind == "smooth",
+        with_sink=kind == "sink",
+    )
+
+
+@pytest.mark.parametrize("seq_len,past", [(1, 90), (33, 20)])
+@pytest.mark.parametrize("capacity", [None, 128], ids=["growing", "fixed"])
+def test_batch(model_runner, tmp_path, seq_len, past, capacity):
+    _check(model_runner, tmp_path, seq_len, past, 8, 2, 64, batch=3, capacity=capacity)
+
+
+@pytest.mark.parametrize("seq_len,past", [(1, 90), (33, 20)])
+def test_values_beyond_fp16(model_runner, tmp_path, seq_len, past):
+    """Values near 1e6 overflow fp16, so any narrowing gives inf."""
+    _check(model_runner, tmp_path, seq_len, past, 8, 2, 64, value_scale=1e6)
