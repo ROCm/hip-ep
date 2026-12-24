@@ -87,6 +87,7 @@ add_library(HipDialectTransforms STATIC
   OptimizeMemRefs.cpp
   Pipelines.cpp
   PoolAllocs.cpp
+  PoolLifetimeAnalysis.cpp
   PromoteStridedHipOperands.cpp
   QLinearPlan.cpp
   QuantizedEpilogue.cpp
@@ -98,6 +99,7 @@ add_library(HipDialectTransforms STATIC
   RocMlirPrepareQuant.cpp
   ResolveExternConstants.cpp
   ResolveMemRefDims.cpp
+  ResolvePoolDomainConflicts.cpp
   ResolveTensorDims.cpp
   RecognizePermutation.cpp
   SinkQuantize.cpp
@@ -128,6 +130,7 @@ target_link_libraries(HipDialectTransforms PUBLIC
   HipSchemasLib
   MLIRPass
   MLIRTransforms
+  MLIRCallInterfaces
   MLIRFuncDialect
   MLIRMemRefDialect
   MLIRArithDialect
