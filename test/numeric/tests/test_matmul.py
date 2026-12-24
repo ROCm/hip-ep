@@ -423,7 +423,7 @@ class TestMatMulBatchBroadcast:
                 [2, 1, 1, 1, 1, 1, 1, 16, 4],
             ),  # rank-9 broadcast squeezed to rank-3 hip.expand
         ],
-        ids=["unbatched_a", "unit_a", "two_way", "two_way_4d"],
+        ids=["unbatched_a", "unit_a", "two_way", "two_way_4d", "rank9_squeezed"],
     )
     def test_batch_broadcast(self, model_runner, a_shape, b_shape, dtype):
         tp = helper.np_dtype_to_tensor_dtype(np.dtype(dtype))
