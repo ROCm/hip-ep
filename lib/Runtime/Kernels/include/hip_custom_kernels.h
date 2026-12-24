@@ -1762,7 +1762,7 @@ HIP_KERNEL_API int hip_mha_id_mask_f32(void* stream, void* S, int heads, int sq,
 /* hip_mha_flash_prefill_bsnd: the same non-causal attention with Q, K, V and
  * O all in the projections' [B, S, N, d] layout, so neither K nor V is
  * transposed first and no workspace is used. Transposed-score FA-2 (S^T = K
- * Q^T) with fp32 O accumulation; K and V^T staged in LDS per block. No id
+ * Q^T) with fp32 O accumulation; V^T and usually K staged in LDS. No id
  * mask. fp16, skv > 0, d <= 160 and a multiple of 8 (past 160 the tile does
  * not fit a wave's 256 VGPRs), scale > 0, all four pointers 16-byte aligned.
  * Returns 0 on success or an empty output (B, N, sq or d <= 0), -1 on a null

@@ -367,6 +367,54 @@ class TestMultiHeadAttention:
         actual, expected = model_runner.run_sample(model, [q, k, v])
         compare_outputs(actual, expected, atol=1e-2, rtol=1e-2, cos_threshold=0.999)
 
+    @pytest.mark.parametrize(
+        "seq_q, seq_kv, head_dim",
+        [
+            (256, 256, 64),  # whole 64-key tiles and query blocks
+            (200, 300, 64),  # partial last key tile, waves without a query
+            (2752, 200, 64),  # 258 query blocks: past the read-ahead
+            (129, 77, 64),  # 32-key tiles
+            (65, 128, 64),  # last short-key length
+            (65, 129, 64),  # one key in the first read-ahead tail
+            (200, 300, 72),  # half of the last WMMA tile is padding
+            (130, 33, 72),  # one key in the last tile
+            (17, 65, 72),  # reuse the first V buffer with two empty query waves
+            (257, 257, 80),
+            (200, 320, 96),
+        ],
+    )
+    def test_flash_prefill_bsnd_stream(self, model_runner, seq_q, seq_kv, head_dim):
+        """Head dims whose tiles read K from memory on Strix Halo.
+
+        Peaked scores and 3 heads make an output row depend on which key, head
+        and tile its K and V came from.
+        """
+        batch, num_heads = 2, 3
+        model = _make_mha_model(batch, seq_q, seq_kv, num_heads, head_dim)
+        q, k, v = _qkv_inputs(batch, seq_q, seq_kv, num_heads, head_dim, scale=2.5)
+        actual, expected = model_runner.run_sample(model, [q, k, v])
+        compare_outputs(actual, expected, atol=1e-2, rtol=1e-2, cos_threshold=0.999)
+
+    def test_flash_prefill_bsnd_padding_is_not_the_next_head(self, model_runner):
+        """K past a padded head dim must be zero, not whatever follows it.
+
+        In [B, S, N, H] that is the next head. Finite values there would go
+        unnoticed, because they meet Q's zero padding; an infinity turns every
+        score of the first head into NaN.
+        """
+        batch, seq, num_heads, head_dim = 1, 100, 2, 72
+        model = _make_mha_model(batch, seq, seq, num_heads, head_dim)
+        q, k, v = _qkv_inputs(batch, seq, seq, num_heads, head_dim)
+        k[..., head_dim : head_dim + 8] = np.inf
+        actual, expected = model_runner.run_sample(model, [q, k, v])
+        compare_outputs(
+            [out[..., :head_dim] for out in actual],
+            [out[..., :head_dim] for out in expected],
+            atol=1e-2,
+            rtol=1e-2,
+            cos_threshold=0.999,
+        )
+
     @pytest.mark.parametrize("head_dim, scale", [(36, 0.0), (64, -0.125)])
     def test_flash_prefill_bsnd_declined(self, model_runner, head_dim, scale):
         """Shapes the BSND kernel declines run the transposing kernel: a head

@@ -96,6 +96,10 @@ int main() {
     if (!checkStores(4097, 4096, 40, perHead) ||
         !checkStores(512, 512, 128, perHead))
       return 1;
+    // Four tiles use each V buffer twice. Only two query waves are live.
+    if (!checkStores(17, 128, 72, perHead) ||
+        !checkStores(17, 256, 64, perHead))
+      return 1;
   }
   return 0;
 }
