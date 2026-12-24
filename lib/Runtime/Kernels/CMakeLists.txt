@@ -101,7 +101,7 @@ set(_kernel_sources
     hip/roi_align_kernel.hip
     hip/global_pool_kernel.hip
     hip/matmul_nbits_kernel.hip
-    hip/gemv_f16_kernel.hip
+    hip/gemv_kn_kernel.hip
     hip/gemv_f32_kernel.hip
     hip/dequant_bnb4_kernel.hip
     hip/qmoe_kernel.hip
@@ -164,16 +164,26 @@ set_source_files_properties(hip/winograd_weight_kernel.hip
 set(_winograd_include_dirs ${CMAKE_CURRENT_SOURCE_DIR}/include)
 # The kernels of llama.cpp's ggml path, built with it (HIPDNN_EP_BUILD_GGML).
 set(_ggml_kernel_sources
+    hip/hyper_connection/hyper_connection_q8_1_kernel.hip
+    hip/ggml_gemv/ggml_gemv_kernel.hip
     hip/kquant/kquant_get_rows_kernel.hip
+    hip/row_program/row_program_kernel.hip
     hip/kquant/kquant_matmul_kernel.hip
     hip/kquant/kquant_mmq_iquant.hip
     hip/kquant/kquant_mmq_k_quant.hip
     hip/kquant/kquant_mmq_kernel.hip
+    hip/kquant/kquant_mmq_plan.hip
     hip/kquant/kquant_mmq_small_block.hip
+    hip/ssm_conv/ssm_conv_ggml_kernel.hip
+    hip/set_rows/set_rows_kernel.hip
+    hip/sparse_attention/sparse_attention_kernel.hip
     hip/strided_gather/strided_gather_kernel.hip
+    hip/prefetch/prefetch_kernel.hip
     hip/ssm_scan/ssm_scan_kernel.hip
     hip/token_major_gqa/token_major_gqa_kernel.hip
+    hip/token_major_gqa/token_major_gqa_plan.hip
     hip/token_major_gqa/token_major_gqa_tile.hip
+    hip/token_major_gqa/token_major_gqa_wmma.hip
 )
 if(HIPDNN_EP_BUILD_GGML)
     list(APPEND _kernel_sources ${_ggml_kernel_sources})
@@ -304,6 +314,32 @@ function(_gqa_lut_data_source arch out_var)
     set(${out_var} ${_gen} PARENT_SCOPE)
 endfunction()
 
+# The ggml path's kernel tables + resolvers (HIPDNN_EP_BUILD_GGML), built as
+# GQA's: hip_token_major_gqa's kernel choice (autotune/token_major_gqa) and
+# K-quant MMQ's tile width (autotune/kquant_mmq) and MMVQ's launch
+# (autotune/kquant_mmvq), each lut/<arch>.fb embedded
+# by _emit_lut_registry; an arch without one gets an empty registry and the
+# resolvers' heuristics.
+set(_token_major_gqa_autotune_dir
+    ${CMAKE_CURRENT_SOURCE_DIR}/hip/autotune/token_major_gqa)
+set(_kquant_mmq_autotune_dir ${CMAKE_CURRENT_SOURCE_DIR}/hip/autotune/kquant_mmq)
+set(_kquant_mmvq_autotune_dir
+    ${CMAKE_CURRENT_SOURCE_DIR}/hip/autotune/kquant_mmvq)
+
+function(_ggml_autotune_sources arch out_var)
+    set(_sources "")
+    foreach(_pair IN ITEMS "token_major_gqa;kTokenMajorGqaLut" "kquant_mmq;kKquantMmqLut" "kquant_mmvq;kKquantMmvqLut")
+        list(GET _pair 0 _name)
+        list(GET _pair 1 _symbol)
+        set(_dir ${_${_name}_autotune_dir})
+        if(EXISTS "${_dir}/${_name}_autotune.cpp")
+            _emit_lut_registry(${arch} ${_dir} ${_symbol} _registry)
+            list(APPEND _sources ${_dir}/${_name}_autotune.cpp ${_registry})
+        endif()
+    endforeach()
+    set(${out_var} ${_sources} PARENT_SCOPE)
+endfunction()
+
 # One SHARED target per arch. Each builds a fatbin with that single slice;
 # OFFLOAD_ARCHS narrows the global list to one element so the resulting
 # DLL/SO is not bloated with code for archs the consumer won't load.
@@ -346,20 +382,28 @@ foreach(_arch IN LISTS HIP_ARCHITECTURES)
             -DHIP_EP_KV_PARETO_DEVICE_ENABLED=${_kv_pareto_device_enabled})
     endif()
     set(_compile_options ${_ring_compile_options})
-    # Winograd conv instances. In the gfx11 series the compiler emits Winograd
-    # for gfx1151 only (winogradKernelSupportsArch), so the slices a gfx1151
-    # loads (gfx1151, gfx11-generic) link the instances compiled for gfx1151
-    # alone (custom_kernels_winograd_gfx1151 below): what was measured, with no
-    # gfx11-generic spills. The other kernels of the slice keep its arch; the
-    # HIP runtime picks the code object per translation unit. gfx12 slices
-    # build the instances for their own arch (opt-in). Every other slice builds
-    # the entry point without instances (it returns -2), and the compiler
-    # never emits Winograd for it.
+    # Winograd conv instances. The kernel has two WMMA operand formats, and
+    # the slice selects one by the WMMA generation of its arch, not by the
+    # gfx11/gfx12 name (winograd_f23_wmma.h checks that the two agree):
+    # - gfx11 format: in the gfx11 series the compiler emits Winograd for
+    #   gfx1151 only of this format (winogradKernelSupportsArch), so the
+    #   slices a gfx1151 loads (gfx1151, gfx11-generic) link the instances
+    #   compiled for gfx1151 alone (custom_kernels_winograd_gfx1151 below):
+    #   what was measured, with no gfx11-generic spills. The other kernels of
+    #   the slice keep its arch; the HIP runtime picks the code object per
+    #   translation unit.
+    # - gfx12 format (gfx1170-gfx1172, which are gfx11 parts, and gfx12): the
+    #   slice builds the instances for its own arch. gfx11-7-generic and
+    #   gfx12-generic compile to the same code as their members.
+    # Winograd is on by default on gfx1151; the other archs with instances
+    # (gfx117x, gfx12) need HIPDNN_EP_WINOGRAD=1. Every other slice builds the
+    # entry point without instances (it returns -2), and the compiler never
+    # emits Winograd for it.
     set(_winograd_link_gfx1151 OFF)
     set(_arch_kernel_sources ${_kernel_sources})
     if(_arch STREQUAL "gfx1151" OR _arch STREQUAL "gfx11-generic")
         set(_winograd_link_gfx1151 ON)
-    elseif(_arch MATCHES "^gfx12-generic$|^gfx120[01]$")
+    elseif(_arch MATCHES "^gfx117[0-2]$|^gfx11-7-generic$|^gfx12-generic$|^gfx120[01]$")
         list(APPEND _arch_kernel_sources ${_winograd_instance_sources})
         list(APPEND _compile_options
             -DHIP_WINOGRAD_DEVICE_ENABLED=1
@@ -401,20 +445,25 @@ foreach(_arch IN LISTS HIP_ARCHITECTURES)
     set(_target custom_kernels_${_arch})
     _matmul_nbits_lut_data_source(${_arch} _matmul_lut_src)
     _gqa_lut_data_source(${_arch} _gqa_lut_src)
+    set(_ggml_autotune_src "")
+    if(HIPDNN_EP_BUILD_GGML)
+        _ggml_autotune_sources(${_arch} _ggml_autotune_src)
+    endif()
     _emit_lut_registry(${_arch} ${_paged_attention_autotune_dir} kPagedAttentionLut _paged_lut_src)
     hip_add_library(${_target} SHARED ${_arch_kernel_sources}
             ${_matmul_nbits_autotune_dir}/matmul_nbits_autotune.cpp
             ${_matmul_lut_src}
             ${_gqa_autotune_dir}/gqa_autotune.cpp
             ${_gqa_lut_src}
+            ${_ggml_autotune_src}
             ${_paged_attention_autotune_dir}/paged_attention_autotune.cpp
             ${_paged_lut_src}
         INCLUDE_DIRECTORIES
             ${CMAKE_CURRENT_SOURCE_DIR}/include
             # hip/kquant_abi.h, shared with the compiler.
             ${PROJECT_SOURCE_DIR}/include
-            # matmul_nbits_autotune_generated.h and gqa_autotune_generated.h;
-            # flatbuffers is header-only for reading, so no link library needed.
+            # The autotune tables' *_autotune_generated.h; flatbuffers is
+            # header-only for reading, so no link library needed.
             ${CMAKE_BINARY_DIR}/schemas
             $<TARGET_PROPERTY:flatbuffers::flatbuffers,INTERFACE_INCLUDE_DIRECTORIES>
         COMPILE_OPTIONS ${_compile_options} ${_kv_pareto_compile_options}
@@ -467,4 +516,47 @@ set(HIP_CUSTOM_KERNELS_INCLUDE_DIR "${CMAKE_CURRENT_SOURCE_DIR}/include" PARENT_
 # a sibling directory of this one cannot see them.
 if(BUILD_HIP_KERNEL_UNIT_TESTS)
     add_subdirectory(unit_test)
+endif()
+
+# Opt-in static-LDS device-only ET_REL code-object target for descriptor-driven
+# backends (e.g. DirectX 12 cross-compilation). Off by default so standard ORT
+# builds compile each kernel TU only once into custom_kernels_<arch>.
+option(HIP_EP_BUILD_ET_REL_KERNELS
+    "Build static-LDS device-only ET_REL kernel objects for HIP_ARCHITECTURES"
+    OFF)
+if(HIP_EP_BUILD_ET_REL_KERNELS)
+    set(_et_rel_ops
+        rms_norm skip_rms_norm swiglu cast slice gather rope matmul_nbits gqa)
+    set(_et_rel_headers
+        ${CMAKE_CURRENT_SOURCE_DIR}/include/hip_custom_kernels.h
+        ${CMAKE_CURRENT_SOURCE_DIR}/include/hip_arch_compat.h
+        ${CMAKE_CURRENT_SOURCE_DIR}/include/hip_descriptor_plan.h
+        ${CMAKE_CURRENT_SOURCE_DIR}/include/debug_log.h)
+    foreach(_arch IN LISTS HIP_ARCHITECTURES)
+        set(_et_rel_objs "")
+        set(_et_rel_dir "${CMAKE_CURRENT_BINARY_DIR}/et_rel/${_arch}")
+        foreach(_op IN LISTS _et_rel_ops)
+            set(_src "${CMAKE_CURRENT_SOURCE_DIR}/hip/${_op}_kernel.hip")
+            set(_obj "${_et_rel_dir}/${_op}_kernel.o")
+            add_custom_command(
+                OUTPUT "${_obj}"
+                COMMAND ${CMAKE_COMMAND} -E make_directory "${_et_rel_dir}"
+                COMMAND ${CMAKE_COMMAND} -E env ${HIPCC_ENV}
+                    "${HIPCC_EXECUTABLE}"
+                    "--offload-arch=${_arch}" "--cuda-device-only"
+                    "--no-gpu-bundle-output"
+                    "-DHIP_EP_DEVICE_ONLY=1" "-DHIP_EP_STATIC_LDS=1"
+                    "-std=c++17" "-O3"
+                    "-I${CMAKE_CURRENT_SOURCE_DIR}/include"
+                    "-c" "${_src}" "-o" "${_obj}"
+                DEPENDS "${_src}" ${_et_rel_headers}
+                COMMENT "Building static-LDS ET_REL kernel ${_op}_kernel.hip (${_arch})"
+                VERBATIM)
+            list(APPEND _et_rel_objs "${_obj}")
+        endforeach()
+        add_custom_target(custom_kernels_et_rel_${_arch} ALL
+            DEPENDS ${_et_rel_objs})
+        set_target_properties(custom_kernels_et_rel_${_arch} PROPERTIES
+            FOLDER "custom_kernels")
+    endforeach()
 endif()
