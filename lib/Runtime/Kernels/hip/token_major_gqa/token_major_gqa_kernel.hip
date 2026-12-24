@@ -17,6 +17,7 @@
 #include <hip/hip_fp16.h>
 #include <hip/hip_runtime.h>
 
+#include <algorithm>
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
@@ -60,7 +61,8 @@ extern "C" size_t hip_token_major_gqa_scratch_size(
   // mask.
   args.mask = reinterpret_cast<const __half *>(&args);
   args.maxVisible = maxVisible;
-  return token_major_gqa::tileAttentionScratchBytes(args);
+  return std::max(token_major_gqa::tileAttentionScratchBytes(args),
+                  token_major_gqa::wmmaAttentionScratchBytes(args));
 }
 
 namespace {

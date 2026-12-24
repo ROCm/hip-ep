@@ -524,6 +524,22 @@ int main() {
               /*maskB=*/1, /*fullyMasked=*/true, "latent prefill",
               /*writtenRows=*/{}, /*withSinks=*/false,
               /*latentValueDimension=*/256);
+  // Latent attention on the matrix cores: a decode step's keys split over
+  // blocks (written rows bounding them, and the whole window), sinks joining
+  // the splits' merge, and a prompt of many tiles.
+  std::vector<int64_t> decodeRow = {3000};
+  const bool latentSplit =
+      runCase(/*B=*/1, /*T=*/1, /*H=*/32, /*G=*/1, /*C=*/4096, /*D=*/320,
+              /*maskB=*/1, /*fullyMasked=*/false, "latent split decode",
+              decodeRow, /*withSinks=*/false, /*latentValueDimension=*/256) &&
+      runCase(/*B=*/2, /*T=*/1, /*H=*/64, /*G=*/2, /*C=*/2048, /*D=*/320,
+              /*maskB=*/2, /*fullyMasked=*/true, "latent split two sequences",
+              /*writtenRows=*/{}, /*withSinks=*/true,
+              /*latentValueDimension=*/256) &&
+      runCase(/*B=*/1, /*T=*/64, /*H=*/32, /*G=*/1, /*C=*/1024, /*D=*/320,
+              /*maskB=*/1, /*fullyMasked=*/true, "latent WMMA prefill",
+              /*writtenRows=*/{}, /*withSinks=*/false,
+              /*latentValueDimension=*/256);
   // Every other latent width pair, with query groups the widest grouping
   // does not divide: 576-wide keys and 512-wide values twenty query heads a
   // key head (groups of four), 192 and 128 three a key head over a cache of
@@ -642,6 +658,7 @@ int main() {
                  wideDecode && widestDecode && widestPrefill &&
                  writtenRowsDecode && writtenRowsPrefill && sinksDecode &&
                  sinksPrefill && latentDecode && latentPrefill && latentWidths &&
+                 latentSplit &&
                  widestPadded && wmmaSparse &&
                  wmmaBatches && wmmaWritten && named && rejected
              ? 0
