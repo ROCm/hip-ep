@@ -25,9 +25,9 @@
 // Coverage spans MHA (HpG==1) and GQA (HpG in {2,4,5,8,16}) x head_dim in
 // {64,96,128,256} x context length in {512..32768}, plus gpt-oss-20b
 // full/sliding (head_sink), Phi-3-mini full/sliding (d=96), a
-// smooth-softmax variant and absorbed multi-head latent attention (HpG 32 at
-// d=320, the wide kernel, with separate and with shared K/V buffers). Pass
-// --md to emit a Markdown table.
+// smooth-softmax variant and absorbed multi-head latent attention (the wide
+// kernel: HpG 32 at d=320 with separate and with shared K/V buffers, HpG 20 at
+// d=576 with shared ones). Pass --md to emit a Markdown table.
 //
 // To benchmark one build against another, add --prod-only (times just the
 // autotuned config, so the fixed-config runs cannot disturb the clock state
@@ -1313,6 +1313,11 @@ int main(int argc, char** argv) try {
       Case shared_case{"mistral-small-4 mla shared", 1, 32, 1, 320, L, L, 0, 0, 0};
       shared_case.shared_kv = 1;
       full_cases.push_back(shared_case);
+      // GLM-4.7-Flash: 512 latent + 64 RoPE dims shared by 20 query heads, so
+      // the second head tile is partial. Only the shared cache fits in LDS.
+      Case glm_case{"glm-4.7-flash mla shared", 1, 20, 1, 576, L, L, 0, 0, 0};
+      glm_case.shared_kv = 1;
+      full_cases.push_back(glm_case);
     }
 
     full_cases.push_back({"scalar-hpg3", 1, 12, 4, 64, 544, 513, 127, 0, 0, 0});

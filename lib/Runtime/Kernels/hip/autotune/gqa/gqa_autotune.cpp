@@ -284,12 +284,12 @@ int d96DecodeSplits(const GqaDecodeRequest &request, int cus) {
   return std::max(1, std::min(splits, usefulSplits(request)));
 }
 
-// head_dim 320 has its own kernel, whose block covers all heads of a KV group,
-// so occupancySplits (one block per head) picks too few splits for it.
+// head_dim 320 and 576 have their own kernel, whose block covers all heads of
+// a KV group, so occupancySplits (one block per head) picks too few splits.
 GqaDecodeConfig decodeHeuristic(const GqaDecodeRequest &request, int cus) {
   const int cap = std::max(1, std::min(request.max_splits, 64));
   int splits;
-  if (request.head_dim == 320)
+  if (request.head_dim == 320 || request.head_dim == 576)
     splits = gqa_wide_decode_default_splits(request.batch, request.kv_num_heads,
                                             decodeEffectiveLen(request), cap);
   else if (request.head_dim == 96)

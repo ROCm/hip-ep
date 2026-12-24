@@ -186,12 +186,14 @@ static constexpr int kFlashDecodeMaxSplits = 64;
 // Qwen3.6/3.8-27B 24:4=6) at d in {64,96,128,256} (d=96 covers Phi-3-mini
 // 32:32, d=256 Qwen3-family 16:4 heads); WMMA is layered on top inside the
 // kernel where it helps (d 64/128 only). Anything outside this set has no
-// decode kernel.
-static inline bool flash_decode_geometry_ok(int64_t H, int64_t G, int64_t d) {
+// decode kernel. v_from_k says the K and V caches are one buffer, which the
+// wide kernel needs at d=576.
+static inline bool flash_decode_geometry_ok(int64_t H, int64_t G, int64_t d,
+                                            bool v_from_k) {
   if (G <= 0)
     return false;
   // Absorbed multi-head latent attention (gqa_flash_decode_wide_kernel).
-  if (d == 320 && H == 32 * G)
+  if ((d == 320 && H == 32 * G) || (d == 576 && H == 20 * G && v_from_k))
     return true;
   if (d != 64 && d != 96 && d != 128 && d != 256)
     return false;
@@ -581,11 +583,12 @@ static int gqa_forward_fused(
     // HpG>=8) vs scalar internally and serves GQA and MHA (HpG==1) alike, by
     // GEOMETRY only -- never by KV depth. There is no legacy fused fallback;
     // geometries the kernel cannot template are rejected here.
-    if (!flash_decode_geometry_ok(H, G, d)) {
+    if (!flash_decode_geometry_ok(H, G, d, present_key == present_value)) {
       fprintf(stderr,
               "gqa_forward_fused (decode): unsupported geometry H=%lld G=%lld "
               "d=%lld (HpG must be 1/2/3/4/5/6/8/16 and d 64/96/128/256, "
-              "HpG 9 at d 128, or HpG 32 at d 320)\n",
+              "HpG 9 at d 128, HpG 32 at d 320, or HpG 20 at d 576 with V "
+              "read from the K cache)\n",
               (long long)H, (long long)G, (long long)d);
       return -1;
     }
@@ -3265,7 +3268,10 @@ int wrap_group_query_attention_host_length(
 
   const bool is_decode = (seq_len_q == 1);
   const bool decode_geometry_ok =
-      !is_decode || flash_decode_geometry_ok(num_heads, kv_num_heads, head_dim);
+      !is_decode ||
+      flash_decode_geometry_ok(num_heads, kv_num_heads, head_dim,
+                               reuse_past_kv ? past_key == past_value
+                                             : present_key == present_value);
   // head_dim gate: the fused WMMA prefill (v6x/v8x) and the scalar
   // flash-decode kernels both cover d in {64,96,128,256} now (d=96 for
   // Phi-3-mini, d=256 for Qwen3-family 16:4). For decode,
@@ -3293,9 +3299,10 @@ int wrap_group_query_attention_host_length(
   const bool window_ok = is_decode || local_window_size <= 0 ||
                          head_dim == 64 || head_dim == 96 || head_dim == 128;
   // The per-key bias is applied by every decode kernel except the wide one
-  // (D320), and by v6x prefill, which builds it at D128 only.
-  const bool key_bias_ok =
-      key_bias == nullptr || (is_decode && head_dim != 320) || head_dim == 128;
+  // (D320, D576), and by v6x prefill, which builds it at D128 only.
+  const bool key_bias_ok = key_bias == nullptr ||
+                           (is_decode && head_dim != 320 && head_dim != 576) ||
+                           head_dim == 128;
   // The whole fused path (gqa_forward_fused, including the sink and windowed
   // prefill kernels above) is built on the RDNA-only WMMA intrinsics, which
   // trap on CDNA (wave64, e.g. MI350). Route wave64 to the decomposed hipBLASLt
@@ -3527,9 +3534,9 @@ int gqa_attend_past(RuntimeState *state, hipStream_t stream, const void *query,
             (long long)sq, (long long)past_buf_seq);
     return -1;
   }
-  const bool geometry_ok = sq == 1
-                               ? flash_decode_geometry_ok(H, G, d)
-                               : (d == 64 || d == 96 || d == 128 || d == 256);
+  const bool geometry_ok =
+      sq == 1 ? flash_decode_geometry_ok(H, G, d, past_key == past_value)
+              : (d == 64 || d == 96 || d == 128 || d == 256);
   const bool fused = geometry_ok && !hipdnn_device_is_wave64() &&
                      !attend_past_decomposed_forced();
 
