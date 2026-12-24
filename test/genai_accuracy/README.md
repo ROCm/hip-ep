@@ -19,8 +19,12 @@ runner's GPU memory:
 
 | Runner label | Results artifact | Models |
 |--------------|------------------|--------|
-| `Strix` | `genai-accuracy-results-strix` | every model below except the two Qwen3.8 models |
+| `Strix` (temporarily paused) | not produced during the pause | every model below except the two Qwen3.8 models |
 | `GptHalo` | `genai-accuracy-results-gpthalo` | `Qwen3.8-Flash-Next`, `Qwen3.8-27B-fp16-ve-fp16-int4-k_quant-gs128-text-dml-onnx` |
+
+While Strix package downloads are slow, Windows CI omits the `Strix` leg.
+The accuracy gate checks only `GptHalo`; the three Strix models are not
+reassigned. `StrixHalo` tests are unaffected.
 
 `Qwen3.8-Flash-Next` loads about 66 GiB of text-model weights in one GPU
 allocation, which fails on `Strix`. `Qwen3.8-27B-fp16-ve-fp16-int4-k_quant-gs128-text-dml-onnx`
@@ -30,14 +34,11 @@ Each runner is gated and reported on its own. To add a runner, add a matrix
 entry with its label, a unique artifact name, and its space-separated model
 list; the legs run in parallel.
 
-A leg can set `merge_queue_runner` to a runner label that merge-queue runs use
-instead of `runner`, so a merge-queue run does not wait behind queued
-pull-request jobs. No leg sets it today. The jobs that run on `StrixHalo`
-(`gpu_suites`, `vlm_benchmark` and `kernel_ut / run`) send merge-queue runs to the
-`StrixHalo-MQ` runner label in the same way.
-
-A pull request labelled `ci-priority` sends the `StrixHalo` jobs to the
-`StrixHalo-PQ` runner label. The legs here keep their own runners. See
+When restored, the `Strix` leg will use `Strix-MQ` for merge groups and
+`Strix-PQ` for PRs labelled `ci-priority`. All three Strix labels share the
+same models and `genai-accuracy-results-strix` baseline. Other legs can set
+`merge_queue_runner` to override their label for merge groups. The `GptHalo`
+leg has no overrides and always uses `GptHalo`. See
 [CONTRIBUTING.md](../../CONTRIBUTING.md#priority-gpu-runner).
 
 ## What runs
@@ -85,7 +86,9 @@ would fall back to the CPU EP. A passing run therefore measured the GPU path.
    artifact of the newest `main` commit's `Windows Build` run that has one:
    the merge-group run that tested the commit, or a successful push run for a
    commit pushed without the merge queue. Push runs of commits the queue
-   already tested skip the GPU suites. Lower perplexity is better. A model's baseline is used only when its
+   already tested skip the GPU suites, and so does any run whose diff cannot
+   change what they run (`gpu` in `.github/workflows/build-required.yml`).
+   Lower perplexity is better. A model's baseline is used only when its
    model revision, framework commit, and test parameters match this run. Pushes
    report the delta without gating. A model with no comparable baseline is not
    gated.

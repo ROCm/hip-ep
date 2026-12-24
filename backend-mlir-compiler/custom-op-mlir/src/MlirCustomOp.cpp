@@ -21,13 +21,16 @@
 #include "hip/env.h" // shared cross-platform env reader (single Win32 call)
 #include "hip/init_config_abi.h"
 #include "hip/native_artifacts.h"
+#include "pool_domain_policy.h"
 
 // HIPDNN_EP_PERF instrumentation dependencies
 #ifdef HIPDNN_EP_LINK_HIP_HOST
 #include <hip/hip_runtime_api.h>
 #endif
 #include <algorithm>
+#include <charconv>
 #include <chrono>
+#include <cstdint>
 #include <cstdio>
 #include <cstdlib>
 #include <mutex>
@@ -319,8 +322,8 @@ void check_rocmlir_arch(const morphizen::PassContext &context,
              << ", but this session requests " << describe(current)
              << " (provider options rocmlir / rocmlir_autotune, "
                 "HIPDNN_EP_ROCMLIR / HIPDNN_EP_ROCMLIR_AUTOTUNE / "
-                "HIPDNN_EP_ROCMLIR_SPLITK / ROCK_ARCH / active "
-                "GPU). Delete the model cache or EPContext model and "
+                "HIPDNN_EP_ROCMLIR_SPLITK / HIPDNN_EP_DEMOTE_F64 / ROCK_ARCH / "
+                "active GPU). Delete the model cache or EPContext model and "
                 "recompile.";
 }
 } // anonymous namespace
@@ -693,6 +696,13 @@ MlirCustomOp::MlirCustomOp(
   // Parse metadata from JSON
   metadata_ = parse_metadata_from_metadef(context, meta_def);
   check_rocmlir_arch(*context, metadata_.rocmlir_arch());
+  const bool resolutionDisabled =
+      context->get_provider_option("resolve_pool_domain_conflicts") == "0";
+  if (!matchesPoolDomainPolicy(metadata_, resolutionDisabled))
+    throw std::runtime_error(
+        "Cached MLIR artifact has a missing or mismatched "
+        "resolve_pool_domain_conflicts setting. Recompile the model cache "
+        "or EPContext with matching options.");
   // Precompute index mappings (compiler order -> ORT kernel context order)
   input_index_map_ = build_input_index_map(*meta_def);
   output_index_map_ = build_output_index_map(metadata_.outputs(), *meta_def);
@@ -884,10 +894,41 @@ void MlirCustomOp::Compute(const OrtApi *api, OrtKernelContext *context) const {
   // leaving it on the fast path costs ~1 ns.
   inference_state_->begin_compute();
 
+  // Pass nullptr for "0" or an absent option too: the runtime must drain any
+  // deferred copies before a non-mirrored compute can overwrite their rows.
+  uintptr_t address = 0;
+  const std::string kv_mirror_option =
+      context_->get_run_option("hipdnn_ep.kv_mirror", "");
+  if (!kv_mirror_option.empty()) {
+    const char *first = kv_mirror_option.data();
+    const char *last = first + kv_mirror_option.size();
+    if (last - first >= 2 && first[0] == '0' &&
+        (first[1] == 'x' || first[1] == 'X'))
+      first += 2;
+    const auto parsed = std::from_chars(first, last, address, 16);
+    if (parsed.ec != std::errc{} || parsed.ptr != last || address % 8 != 0) {
+      (void)inference_state_->kv_mirror_begin(nullptr);
+      throw std::invalid_argument("Invalid hipdnn_ep.kv_mirror table address");
+    }
+  }
+  const int mirroring = inference_state_->kv_mirror_begin(
+      reinterpret_cast<const void *>(address));
+  if (mirroring < 0)
+    throw std::runtime_error("KV mirror: initialization or drain failed");
+
   // Does everything: input marshaling, in-graph output allocation via the
   // callback, post-compute host D2H, and (when HIPDNN_EP_PERF is set) its own
   // timing + per-op profile flush.
-  compute_with_output_allocator(context);
+  try {
+    compute_with_output_allocator(context);
+    if (mirroring && inference_state_->kv_mirror_finish() != 0)
+      throw std::runtime_error("KV mirror: a copy to the host buffer failed");
+  } catch (...) {
+    // Discard unflushed rows and drain even when final submission throws.
+    if (mirroring)
+      (void)inference_state_->kv_mirror_begin(nullptr);
+    throw;
+  }
   MY_LOG(2) << "Compute completed successfully";
 }
 

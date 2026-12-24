@@ -5,6 +5,8 @@
 
 #include "HipToLLVMUtils.h"
 
+#include <type_traits>
+
 namespace mlir {
 namespace hip {
 namespace {
@@ -79,7 +81,9 @@ struct MiopenBinaryOpLowering : public ConvertOpToLLVMPattern<OpTy> {
 //       out_n, out_c, out_h, out_w,
 //       data_type, tensor_op)
 //
-// Full 4D shapes are passed so the runtime can broadcast per-axis.
+// Ranks up to 4 use the legacy fixed-shape ABI. Higher-rank Add/Mul/Sub use
+// `wrap_elementwise_nd`, which receives per-operand shape arrays and supports
+// ranks through HIP_ELEMENTWISE_MAX_BROADCAST_RANK.
 // E.g. Add(memref<1x128x32xf16>, memref<32xf16>) passes:
 //   lhs=[1,1,128,32], rhs=[1,1,1,32], out=[1,1,128,32]
 // dims of 1 broadcast against the corresponding larger dim.
@@ -100,10 +104,78 @@ struct ElementwiseOpLowering : public ConvertOpToLLVMPattern<OpTy> {
     auto rhsType = cast<MemRefType>(op.getRhs().getType());
     auto outputType = cast<MemRefType>(op.getOutput().getType());
 
-    if (lhsType.getRank() > 4 || rhsType.getRank() > 4 ||
-        outputType.getRank() > 4)
+    if (outputType.getRank() > 4) {
+      constexpr bool isAddOrMul =
+          std::is_same_v<OpTy, AddOp> || std::is_same_v<OpTy, MulOp>;
+      if constexpr (isAddOrMul) {
+        int64_t rank = outputType.getRank();
+        if (rank <= HIP_ELEMENTWISE_MAX_BROADCAST_RANK &&
+            lhsType.getRank() <= rank && rhsType.getRank() <= rank) {
+          auto createI64Const = [&](int64_t value) {
+            return LLVM::ConstantOp::create(rewriter, loc, i64Type,
+                                            rewriter.getI64IntegerAttr(value));
+          };
+          auto extractShapeArray = [&](MemRefType type, Value descriptor) {
+            Value one = createI64Const(1);
+            auto arrayType = LLVM::LLVMArrayType::get(i64Type, rank);
+            Value array =
+                LLVM::AllocaOp::create(rewriter, loc, ptrType, arrayType, one,
+                                       /*alignment=*/8);
+            MemRefDescriptor desc(descriptor);
+            int64_t padding = rank - type.getRank();
+            for (int64_t dim = 0; dim < rank; ++dim) {
+              Value size;
+              if (dim < padding) {
+                size = createI64Const(1);
+              } else {
+                int64_t sourceDim = dim - padding;
+                size = type.isDynamicDim(sourceDim)
+                           ? desc.size(rewriter, loc, sourceDim)
+                           : createI64Const(type.getDimSize(sourceDim));
+              }
+              Value index = createI64Const(dim);
+              Value slot = LLVM::GEPOp::create(rewriter, loc, ptrType, i64Type,
+                                               array, ValueRange(index));
+              LLVM::StoreOp::create(rewriter, loc, size, slot);
+            }
+            return array;
+          };
+
+          int64_t dataType = getHipdnnDataType(outputType.getElementType());
+          if (dataType < 0)
+            return rewriter.notifyMatchFailure(op, "unsupported element type");
+
+          SmallVector<Type> paramTypes = {ptrType, i32Type, ptrType, ptrType,
+                                          ptrType, ptrType, ptrType, ptrType,
+                                          i64Type, i64Type, i64Type};
+          FailureOr<LLVM::LLVMFuncOp> funcOp = LLVM::lookupOrCreateFn(
+              rewriter, module, kWrapElementwiseND, paramTypes, i32Type);
+          if (failed(funcOp))
+            return failure();
+
+          SmallVector<Value> args = {
+              adaptor.getCtx(),
+              getOpStateSlotValue(op, rewriter, loc),
+              extractContiguousMemRefPtr(adaptor.getLhs(), rewriter, loc),
+              extractContiguousMemRefPtr(adaptor.getRhs(), rewriter, loc),
+              extractContiguousMemRefPtr(adaptor.getOutput(), rewriter, loc),
+              extractShapeArray(lhsType, adaptor.getLhs()),
+              extractShapeArray(rhsType, adaptor.getRhs()),
+              extractShapeArray(outputType, adaptor.getOutput()),
+              createI64Const(rank),
+              createI64Const(dataType),
+              createI64Const(tensorOpEnum == kTensorOpAdd
+                                 ? HIP_ELEMENTWISE_BINARY_ADD
+                                 : HIP_ELEMENTWISE_BINARY_MUL)};
+
+          LLVM::CallOp::create(rewriter, loc, *funcOp, args);
+          rewriter.eraseOp(op);
+          return success();
+        }
+      }
       return rewriter.notifyMatchFailure(
-          op, "rank > 4 unsupported by the 4D shape-passing ABI");
+          op, "rank exceeds the supported elementwise broadcast limit");
+    }
 
     auto lhsDims =
         extractShape4D(lhsType, adaptor.getLhs(), rewriter, loc, i64Type);
@@ -154,8 +226,8 @@ struct ElementwiseOpLowering : public ConvertOpToLLVMPattern<OpTy> {
 //                           lhs_n..lhs_w, rhs_n..rhs_w, out_n..out_w,
 //                           data_type)
 //
-// Full 4D shapes enable runtime broadcast materialisation via hip_expand
-// before the flat hip_elementwise_sub kernel (rank <= 4, left-padded with 1).
+// Ranks up to 4 use the legacy ABI and materialise broadcasts via hip_expand.
+// Higher ranks use the rank-generic wrap_elementwise_nd broadcast kernel.
 struct SubOpLowering : public ConvertOpToLLVMPattern<SubOp> {
   using ConvertOpToLLVMPattern::ConvertOpToLLVMPattern;
 
@@ -171,6 +243,21 @@ struct SubOpLowering : public ConvertOpToLLVMPattern<SubOp> {
     auto lhsType = cast<MemRefType>(op.getLhs().getType());
     auto rhsType = cast<MemRefType>(op.getRhs().getType());
     auto outputType = cast<MemRefType>(op.getOutput().getType());
+
+    if (outputType.getRank() > 4) {
+      Type elemType = outputType.getElementType();
+      if (!elemType.isF16() && !elemType.isF32() && !elemType.isInteger(32) &&
+          !elemType.isInteger(64))
+        return rewriter.notifyMatchFailure(
+            op, "unsupported element type for N-D subtraction");
+      int64_t dataType = getHipdnnDataType(elemType);
+      if (dataType < 0)
+        return rewriter.notifyMatchFailure(op, "unsupported element type");
+      return lowerElementwiseBroadcastNd(
+          op, adaptor.getCtx(), op.getLhs(), op.getRhs(), op.getOutput(),
+          adaptor.getLhs(), adaptor.getRhs(), adaptor.getOutput(), dataType,
+          HIP_ELEMENTWISE_BINARY_SUB, rewriter);
+    }
 
     if (lhsType.getRank() > 4 || rhsType.getRank() > 4 ||
         outputType.getRank() > 4)

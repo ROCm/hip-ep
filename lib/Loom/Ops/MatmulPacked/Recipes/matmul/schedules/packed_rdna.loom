@@ -2,6 +2,7 @@
 // Licensed under the MIT License.
 
 func.decl pure @hip_matmul_f32_wide_decoder(%format: index) -> (i1)
+func.decl pure @hip_matmul_f32_rectangle_over_wide(%format: index, %n: index, %k: index) -> (i1)
 
 // Shared RDNA schedule. With no measured preference, row and matrix kernels
 // remain selectable from the shape and optional chip information.
@@ -28,6 +29,89 @@ func.def public pure inline @hip_native_row_has_large_grid(%n: index) -> (i1) {
   %last_cu = index.div %last_group, %four : index
   %large_grid = index.cmp uge, %last_cu, %cus : index
   func.return %large_grid : i1
+}
+
+// Row tiles for the grouped-scale and sign-column codebook traversals
+// (hip_decoder_traversal 1 and 2). A target enables them where it measured
+// them faster than one row per workgroup; elsewhere those decoders keep
+// packed_matmul_rows_f32_f16 for every row.
+template.decl @hip.packed.f32.group_row_tiles() -> (i1)
+template.def<@hip.packed.f32.group_row_tiles> priority(1) @hip_default_group_row_tiles() -> (i1) {
+  %no = scalar.constant false : i1
+  template.return %no : i1
+}
+
+// Whether the single-row F32 kernel for a projection with n output columns
+// stages a grouped-scale decoder's packed grid (hip_decoder_grouped_scale_grid:
+// IQ1_S, IQ1_M) in workgroup memory and looks each octet up there. Off by
+// default, where the lookups read the global codebook and the kernel reserves
+// no workgroup memory for the grid. A target enables it where its timing shows
+// the staged lookups are faster.
+template.decl @hip.packed.f32.row_grouped_scale_grid(%n: index) -> (i1)
+template.def<@hip.packed.f32.row_grouped_scale_grid> priority(1) @hip_default_row_grouped_scale_grid(%n: index) -> (i1) {
+  %no = scalar.constant false : i1
+  template.return %no : i1
+}
+
+// Whether a single row of a grouped-scale decoder whose row kernel stages the
+// packed grid (hip.packed.f32.row_grouped_scale_grid) computes two output
+// columns per wave (rows_f32_iq_pair), sharing each activation load and its
+// operand rounding. Each output is bitwise the same as the row kernel's. Off
+// by default: a target enables it where its timing shows the pair is faster.
+template.decl @hip.packed.f32.grouped_scale_pair(%n: index, %k: index) -> (i1)
+template.def<@hip.packed.f32.grouped_scale_pair> priority(1) @hip_default_grouped_scale_pair(%n: index, %k: index) -> (i1) {
+  %no = scalar.constant false : i1
+  template.return %no : i1
+}
+
+// Whether a single row of a sign-column decoder (IQ2_XS, IQ2_S) computes two
+// output columns per wave (rows_f32_iq_pair), sharing each activation load and
+// its operand rounding. Each output is bitwise the same as the row kernel's.
+// Off by default: a target enables it where its timing shows the pair is faster.
+template.decl @hip.packed.f32.sign_column_pair(%n: index, %k: index) -> (i1)
+template.def<@hip.packed.f32.sign_column_pair> priority(1) @hip_default_sign_column_pair(%n: index, %k: index) -> (i1) {
+  %no = scalar.constant false : i1
+  template.return %no : i1
+}
+
+// How many waves of a grouped-scale or sign-column row tile share one output
+// column, each walking 1/split of the row (1, 2 or 4). The default keeps one
+// wave per column.
+template.decl @hip.packed.f32.group_tile_split(%n: index, %k: index, %blocks: index) -> (index)
+template.def<@hip.packed.f32.group_tile_split> priority(1) @hip_default_group_tile_split(%n: index, %k: index, %blocks: index) -> (index) {
+  %one = index.constant 1 : index
+  template.return %one : index
+}
+
+// Fewest output columns for which the grouped-scale and sign-column row tiles
+// replace the row kernel: at N = 1 and 48 the tiles took 1.2-2.7x the row
+// kernel's time on gfx1151 (one wave holds every row of a column, so a narrow
+// projection launches few workgroups), from N = 256 0.36-0.93 (40 corpus
+// shapes, M = 2-8).
+template.decl @hip.packed.f32.group_tile_min_columns() -> (index)
+template.def<@hip.packed.f32.group_tile_min_columns> priority(1) @hip_default_group_tile_min_columns() -> (index) {
+  %columns = index.constant 256 : index
+  template.return %columns : index
+}
+
+// Longest row, in packed blocks, for which a sign-column decoder keeps the
+// eight-row group tile. On gfx1151 it beat the row kernel at M = 5-7 up to 64
+// blocks (0.56-0.99, closest to 1 at 64 blocks and M = 7) and took 1.32x the
+// row kernel's time at 80 blocks and M = 8; grouped-scale decoders were faster
+// at every length measured (0.46-0.85, up to 80 blocks).
+template.decl @hip.packed.f32.sign_tile8_max_blocks() -> (index)
+template.def<@hip.packed.f32.sign_tile8_max_blocks> priority(1) @hip_default_sign_tile8_max_blocks() -> (index) {
+  %blocks = index.constant 64 : index
+  template.return %blocks : index
+}
+
+// How many adjacent output columns one wave of a grouped-scale or sign-column
+// row tile computes (1 or 2). Two columns load each activation once for both;
+// the results are the same either way. The default keeps one column per wave.
+template.decl @hip.packed.f32.group_tile_columns(%n: index, %k: index, %blocks: index) -> (index)
+template.def<@hip.packed.f32.group_tile_columns> priority(1) @hip_default_group_tile_columns(%n: index, %k: index, %blocks: index) -> (index) {
+  %one = index.constant 1 : index
+  template.return %one : index
 }
 
 // Each native row tile reuses a decoded block for two, four or eight rows.
@@ -128,7 +212,12 @@ func.def public pure inline @hip_matmul_f32_wide_schedule(%format: index, %n: in
   %wide_columns = index.cmp uge, %n, %min_columns : index
   %wide_reduction = index.cmp uge, %k, %min_reduction : index
   %wide_shape = scalar.andi %wide_columns, %wide_reduction : i1
-  %block_selected = scalar.andi %wide_decoder, %wide_shape : i1
+  // A target may keep a decoder's projection on the 128x64 rectangle instead.
+  %rectangle = func.call pure @hip_matmul_f32_rectangle_over_wide(%format, %n, %k) : (index, index, index) -> (i1)
+  %yes = scalar.constant true : i1
+  %not_rectangle = scalar.xori %rectangle, %yes : i1
+  %block_shape = scalar.andi %wide_shape, %not_rectangle : i1
+  %block_selected = scalar.andi %wide_decoder, %block_shape : i1
   %selected = scalar.ori %iq_selected, %block_selected : i1
   %tile_m = index.constant 128 : index
   func.return %selected, %tile_m : i1, index

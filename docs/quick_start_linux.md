@@ -60,6 +60,9 @@ cd hip-ep
 checks the toolchain, auto-detects the GPU arch (from `/sys/class/kfd`), then
 runs the cmake configure/build/install into `<workspace>/install/`. All
 dependencies (incl. from-source LLVM) are resolved by `cmake/deps.cmake`.
+To keep downloaded archives across build trees, or to avoid GitHub rate limits
+on a shared network, set `HIPDNN_EP_DOWNLOAD_CACHE` and `GITHUB_TOKEN`; see
+[Download cache and GitHub rate limits](quick_start.md#download-cache-and-github-rate-limits).
 
 ```bash
 python3 build.py
@@ -70,6 +73,11 @@ python3 build.py
 #   --skip_tests              skip the LIT tests (run by default after install)
 #   --clean                   remove build/ and install/
 ```
+
+Set `HIPDNN_EP_BUILD_PYTORCH=ON` to configure the native Torch dialect targets,
+e.g. `python3 build.py --cmake_extra_defines HIPDNN_EP_BUILD_PYTORCH=ON`. Set
+`HIPDNN_EP_TORCH_MLIR_ARCHIVE` to use a local copy of the pinned source archive
+(useful on hosts without network access). CMake verifies the archive SHA-256.
 
 ### Building ONNX Runtime + OGA from source (for Whisper/VLM models, no prebuilt)
 

@@ -90,6 +90,7 @@ see [below](#passes-that-are-not-individually-nameable)). Prefer, in order:
 | Name | Options | What it builds |
 |---|---|---|
 | `onnx-to-hip-pipeline` | `externalize-output-dir`, `externalize-min-num-elements`, `skip-constant-data` | ONNX dialect → fully bufferized, pooled HIP memref IR with resolved extern constants. |
+| `hip-input-pipeline` | as `onnx-to-hip-pipeline` | HIP tensor IR with its context argument → bufferized, pooled HIP memref IR (see [HIP-dialect input](#hip-dialect-input)). |
 | `ggml-to-hip-pipeline` | as `onnx-to-hip-pipeline` | `ggml` dialect → bufferized, pooled HIP memref IR (`hip-add-context-arg`, `convert-ggml-to-hip`, then the tail `onnx-to-hip-pipeline` runs after `convert-onnx-to-hip`). Built with `HIPDNN_EP_BUILD_GGML`; the compiler selects it for a module with `ggml.schema` ([ggml-backend.md](design/ggml-backend.md)). |
 | `hip-to-llvm-pipeline` | `constants-file` | HIP memref IR → LLVM dialect + the C-ABI interface (`inference_init/compute/cleanup`, metadata). |
 | `hipdnn-pipeline` | `constants-file`, `constants-dir`, `externalize-min-num-elements` | The full ONNX→HIP→LLVM→interface flow (chains the two above). |
@@ -207,7 +208,7 @@ the selected perfConfig string are printed only with `--verbose`.
 
 | Name | Anchor | One-liner |
 |---|---|---|
-| `simplify-onnx` | module | Pre-lowering ONNX cleanups (`CastLike`→`Cast`, drop dead type-donor args). |
+| `simplify-onnx` | module | Pre-lowering ONNX cleanups (`CastLike`→`Cast`, drop dead type-donor args, f64→f32 demotion inside functions with no f64 boundary; opt out with `demote-f64=false`). |
 | `hip-add-context-arg` | module | Inject the `!hip.context` argument into functions. |
 | `onnx-loop-outline` | module | Outline `onnx.Loop` bodies into separate `func.func` ops. |
 | `onnx-scan-outline` | module | Outline supported forward, axis-0 `onnx.Scan` bodies and materialize their state and stacked outputs. |
@@ -216,6 +217,7 @@ the selected perfConfig string are printed only with `--verbose`.
 | `convert-onnx-to-hip` | module | Pattern-match ONNX ops by name → HIP dialect; lower both constant sweeps to policy-neutral `hip.constant`; legalize GatherBlockQuantized (INT4 packing, unsigned, quantize_axis). Pre-lowering folds run first on ONNX IR, among them the `onnx.Attention` mask fold (sliding window and key-padding bias, `AttentionWindowFold.cpp`) and the sigmoid + correction-bias QMoE routing fold (`QMoEConversion.cpp`). |
 | `ggml-symbolize-shapes` | module | `ggml` dialect: derive each extent as an expression of the declared symbols (or, with `ggml.infer_symbols`, learn which are one size). Built with `HIPDNN_EP_BUILD_GGML`. |
 | `convert-ggml-to-hip` | module | `ggml` dialect → HIP dialect (K-quant projections, Q8_1 activations, token-major GQA). Built with `HIPDNN_EP_BUILD_GGML`. |
+| `convert-torch-to-hip` | module | `torch` backend-contract IR → tensor-mode HIP IR; any `torch.` op left over is a legalization error. Built with `HIPDNN_EP_BUILD_PYTORCH`. |
 | `hip-recognize-nearest-upsample` | func.func | Replace a nearest upsample written as a chain of static reshapes, `hip.expand` broadcasts (ONNX Tile / Expand) and `hip.transpose`s, each the only reader of the one before, by one `hip.resize` (nearest, asymmetric, floor). The chain is followed element by element at compile time and rewritten when result element (n, c, i, j) copies input element (n, c, i / fi, j / fj) for integer factors; tensors above 2^24 elements are left alone. |
 | `hip-fold-batchnorm` | func.func | Fold an inference `hip.batch_norm` with constant parameters into the filter and bias of the `hip.conv` producing it, directly or through a `hip.add` of two convs (the shift goes into one bias). Every intermediate result must have the batch norm as its only consumer. Reads inline and file-backed constants only; a batch norm over memory-address-backed weights is left in place. |
 | `hip-hoist-pointwise-over-upsample` | func.func | Rebuild a pointwise op on the inputs of the nearest upsamples that feed it and upsample its result once: `OP(Resize(a), Resize(b))` becomes `Resize(OP(a, b))`, and `OP(Resize(a), scalar)` becomes `Resize(OP(a, scalar))`. Every tensor operand must be a single element or the result of the same upsample (same op, attributes and other operands) of an input of one type, read by this op only. The upsample is any `ElementMoveOpInterface` op that moves elements and returns more elements than it reads, today a nearest-mode `hip.resize` to a larger tensor; linear resizes are not taken. With `over-broadcasts` (default true; false in the shared head, true in the run the default flow adds behind it) a `hip.expand` broadcast counts as an upsample (so `OP(Expand(x), scalar)` becomes `Expand(OP(x, scalar))`, and a static Tile is covered as a reshape / broadcast / reshape chain). A chain of element-move ops, each the only reader of the one before, is taken as one: two operands through the same chain leave one chain even when it keeps the element count, so `Add(DepthToSpace(a), DepthToSpace(b))` becomes `DepthToSpace(Add(a, b))`. Static shapes; an integer divide or modulo stays. Runs right after `hip-fold-batchnorm` in the shared head, before the fusion passes of either flow. |
@@ -245,6 +247,8 @@ the selected perfConfig string are printed only with `--verbose`.
 | `hip-resolve-memref-dims` | func.func | Fold post-bufferization `memref.dim` through view/reshape chains before pool planning. |
 | `hip-hoist-alloc-size-arith` | func.func | Hoist pure size producers before the earliest allocation their dependencies permit (PoolAllocs precondition). |
 | `hip-pool-allocs` | func.func | Pack allocations into one or more grow-on-demand GPU pools; record the pool summary on each function. |
+| `hip-resolve-pool-domain-conflicts` | module | Reassign conflicting pool IDs across calls. Enabled by default; `resolve-pool-domain-conflicts=false` disables it for comparisons. |
+| `hip-verify-pool-domains` | module | Check pool IDs against live caller domains without rewriting the module. |
 | `hip-collect-pool-metadata` | module | Copy `@main_graph`'s pool summary onto the module for `generate-interface`; remove the per-function copies. |
 | `hip-lower-allocs` | func.func | Replace `memref.alloc`/`dealloc` with `hip.alloc`/`hip.free`. |
 | `hip-relax-multi-dyn-expand-shape` | func.func | Rewrite multi-dynamic-per-group `memref.expand_shape` → `reinterpret_cast`, and fold constant `output_shape` operands of dynamic dims into a refined result type (with `memref.cast`s), before strided-metadata expansion. |
@@ -433,6 +437,7 @@ ONNX → HIP  (buildOnnxToHipPipeline)
   func.func(canonicalize)
   func.func(hip-hoist-alloc-size-arith)
   func.func(hip-pool-allocs)
+  hip-resolve-pool-domain-conflicts
   hip-collect-pool-metadata
   «slot: AfterPoolAllocs»
   convert-bufferization-to-memref
@@ -454,6 +459,25 @@ HIP → LLVM  (buildHipToLLVMPipeline)
   generate-interface
   «slot: AfterGenerateInterface»
 ```
+
+### HIP-dialect input
+
+A frontend that delivers HIP-dialect IR (the PyTorch frontend, through
+`CompilerDriver::compileHipModuleToBitcode`) is compiled with
+`buildHipInputPipeline` and then `buildHipToLLVMPipeline`:
+
+```
+HIP → HIP  (buildHipInputPipeline)
+  the shared-head folds listed above, from hip-recognize-nearest-upsample
+    to hip-fold-space-to-depth-into-conv
+  func.func(hip-hoist-pointwise-over-upsample)
+  the tail listed above, from hip-fold-norm-epilogue on
+```
+
+`HIPDNN_EP_PIPELINE` and `HIPDNN_EP_ROCMLIR` do not apply to this input; the
+compiler warns when either is set. The `AfterSimplifyOnnx`,
+`AfterOnnxLoopOutline` and `AfterConvertOnnxToHip` plugin slots belong to the
+ONNX head and do not run.
 
 ---
 
