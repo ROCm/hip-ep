@@ -7625,6 +7625,16 @@ def Hip_PoolOp : Hip_DpsOp_AutoReify<"pool"> {
     quantizes the result. (A MAX pool on i8 / ui8 without the attributes
     compares the codes themselves.)
 
+    With `channels_last = 1` the input is `(N, H, W, C)` and the output
+    `(N, H / K, W / K, C)`: the pool reads and writes the tensor
+    channels-last. Only the tiling class has that form (`isChannelsLastClass`):
+    a static rank-4 AVERAGE or MAX pool of a float type with one output, a
+    K x K kernel with stride K (K 2 or 4), no padding, no dilation, H and W
+    multiples of K, and no quantized I/O. The values are those of the pool on
+    the channels-first tensor. `hip-rocmlir-channels-last` sets it on a pool
+    between two members of a channels-last chain (pool-carrier); the
+    canonicalization patterns leave such a pool alone.
+
     Example (2D MaxPool, with indices):
     ```mlir
     hip.pool(%ctx) ins(%x : memref<1x3x32x32xf16, 1>)
@@ -7649,7 +7659,8 @@ def Hip_PoolOp : Hip_DpsOp_AutoReify<"pool"> {
     I64Attr:$ceil_mode,
     I64Attr:$storage_order,
     DefaultValuedAttr<I64Attr, "0">:$count_include_pad,
-    DefaultValuedAttr<I64Attr, "2">:$p
+    DefaultValuedAttr<I64Attr, "2">:$p,
+    DefaultValuedAttr<I64Attr, "0">:$channels_last
   ), Hip_QdqIoAttrs);
 
   let assemblyFormat = [{
@@ -7662,6 +7673,13 @@ def Hip_PoolOp : Hip_DpsOp_AutoReify<"pool"> {
   // See lib/Dialect/Hip/IR/HipPoolCanonicalize.cpp.
   let hasCanonicalizer = 1;
   let hasVerifier = 1;
+
+  let extraClassDeclaration = [{
+    /// Whether the pool, as a channels-first op, is in the class that has a
+    /// channels-last form (see `channels_last`); then the window size K, else
+    /// 0. Does not look at `channels_last`.
+    int64_t getChannelsLastClassKernel();
+  }];
 }
 
 def Hip_ResizeOp : Hip_DpsOp_AutoReify<"resize",

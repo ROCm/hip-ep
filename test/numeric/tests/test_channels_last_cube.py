@@ -13,7 +13,7 @@ NHWC (HIPDNN_EP_ROCMLIR_CHANNELS_LAST=<min-spatial>); the cube
 case and a non-cube control must both match the CPU EP.
 
 HIPDNN_EP_ROCMLIR_CHANNELS_LAST is the one switch: with the layout on, every
-part of it is on. Each class below builds a graph in which one part does
+part of it is on (KYXC filters and the carriers). Each class below builds a graph in which one part does
 its work and compares the layout on with the layout off
 (HIPDNN_EP_ROCMLIR_CHANNELS_LAST=0): the values must agree, and the fusion
 report shows the edge.
@@ -145,3 +145,311 @@ class TestChannelsLastCube:
         assert rel <= 1e-3, (
             f"the layout moved the output beyond split-K jitter: rel_l2 {rel:.3e}"
         )
+
+
+def _pad_chain_model(cin, mid, cout, h, w, mode):
+    """conv -> LeakyRelu -> Pad(1 on H and W) -> conv without pads: the pad sits between two rocMLIR convs."""
+    rng = np.random.default_rng(31)
+
+    def weights(co, ci):
+        return (rng.standard_normal((co, ci, 3, 3)) / np.sqrt(ci * 9)).astype(
+            np.float16
+        )
+
+    inits = [
+        numpy_helper.from_array(weights(mid, cin), "w0"),
+        numpy_helper.from_array(
+            rng.uniform(-0.1, 0.1, (mid,)).astype(np.float16), "b0"
+        ),
+        numpy_helper.from_array(weights(cout, mid), "w1"),
+        numpy_helper.from_array(
+            rng.uniform(-0.1, 0.1, (cout,)).astype(np.float16), "b1"
+        ),
+        numpy_helper.from_array(
+            np.array([0, 0, 1, 1, 0, 0, 1, 1], dtype=np.int64), "pads"
+        ),
+    ]
+    nodes = [
+        helper.make_node(
+            "Conv", ["x", "w0", "b0"], ["c0"], kernel_shape=[3, 3], pads=[1, 1, 1, 1]
+        ),
+        helper.make_node("LeakyRelu", ["c0"], ["a"], alpha=0.1),
+        helper.make_node("Pad", ["a", "pads"], ["p"], mode=mode),
+        helper.make_node("Conv", ["p", "w1", "b1"], ["y"], kernel_shape=[3, 3]),
+    ]
+    model = make_model_from_nodes(
+        nodes,
+        [helper.make_tensor_value_info("x", TensorProto.FLOAT16, [1, cin, h, w])],
+        [helper.make_tensor_value_info("y", TensorProto.FLOAT16, [1, cout, h, w])],
+        initializers=inits,
+    )
+    feeds = [rng.uniform(-1, 1, (1, cin, h, w)).astype(np.float16)]
+    return model, feeds
+
+
+class TestChannelsLastPadCarrier:
+    @pytest.mark.parametrize("mode", ["reflect", "edge", "constant"])
+    @pytest.mark.parametrize(
+        "cin,mid,cout,h,w", [(8, 32, 16, 32, 48), (8, 32, 16, 30, 30)]
+    )
+    def test_pad_carrier_matches_nchw(
+        self, model_runner, monkeypatch, tmp_path, mode, cin, mid, cout, h, w
+    ):
+        model, feeds = _pad_chain_model(cin, mid, cout, h, w, mode)
+        monkeypatch.setenv("HIPDNN_EP_WINOGRAD", "0")
+        off, on = _run_off_on(
+            model_runner,
+            monkeypatch,
+            tmp_path,
+            model,
+            feeds,
+            f"cl_pad_{mode}_{h}x{w}",
+            "256",
+        )
+        if on[1] is not None and off[1] is not None:
+            print(
+                f"kernel transposes: off {_kernel_transposes(off[1])}, on {_kernel_transposes(on[1])}"
+            )
+            assert _kernel_transposes(off[1]) == 0, (
+                "the layout is not off with the switch at 0"
+            )
+            # Producer store view + reader load view; the reader's KYXC filter view adds one.
+            assert _kernel_transposes(on[1]) >= 2, "the pad did not carry the chain"
+        bitwise = bitwise_equal(on[0], off[0])
+        assert bitwise or _rel_l2(on[0], off[0]) <= 1e-3
+        print(f"pad carrier vs NCHW: bitwise {bitwise}")
+
+
+def _resize_chain_model(cin, mid, cout, h, w, mode, pad):
+    """conv -> LeakyRelu -> Resize 2x on H and W [-> reflect Pad] -> conv.
+
+    A nearest resize straight in front of a conv is absorbed into the conv kernel as a repeat view; with a pad
+    between, or a linear resize, hip.resize stays a kernel of its own between the two convs.
+    """
+    rng = np.random.default_rng(37)
+
+    def weights(co, ci):
+        return (rng.standard_normal((co, ci, 3, 3)) / np.sqrt(ci * 9)).astype(
+            np.float16
+        )
+
+    inits = [
+        numpy_helper.from_array(weights(mid, cin), "w0"),
+        numpy_helper.from_array(
+            rng.uniform(-0.1, 0.1, (mid,)).astype(np.float16), "b0"
+        ),
+        numpy_helper.from_array(weights(cout, mid), "w1"),
+        numpy_helper.from_array(
+            rng.uniform(-0.1, 0.1, (cout,)).astype(np.float16), "b1"
+        ),
+        numpy_helper.from_array(np.array([1, 1, 2, 2], dtype=np.float32), "scales"),
+        numpy_helper.from_array(
+            np.array([0, 0, 1, 1, 0, 0, 1, 1], dtype=np.int64), "pads"
+        ),
+    ]
+    resize = (
+        {
+            "mode": "nearest",
+            "coordinate_transformation_mode": "asymmetric",
+            "nearest_mode": "floor",
+        }
+        if mode == "nearest"
+        else {"mode": "linear", "coordinate_transformation_mode": "half_pixel"}
+    )
+    nodes = [
+        helper.make_node(
+            "Conv", ["x", "w0", "b0"], ["c0"], kernel_shape=[3, 3], pads=[1, 1, 1, 1]
+        ),
+        helper.make_node("LeakyRelu", ["c0"], ["a"], alpha=0.1),
+        helper.make_node("Resize", ["a", "", "scales"], ["u"], **resize),
+    ]
+    if pad:
+        nodes.append(helper.make_node("Pad", ["u", "pads"], ["p"], mode="reflect"))
+        nodes.append(
+            helper.make_node("Conv", ["p", "w1", "b1"], ["y"], kernel_shape=[3, 3])
+        )
+    else:
+        nodes.append(
+            helper.make_node(
+                "Conv", ["u", "w1", "b1"], ["y"], kernel_shape=[3, 3], pads=[1, 1, 1, 1]
+            )
+        )
+    model = make_model_from_nodes(
+        nodes,
+        [helper.make_tensor_value_info("x", TensorProto.FLOAT16, [1, cin, h, w])],
+        [
+            helper.make_tensor_value_info(
+                "y", TensorProto.FLOAT16, [1, cout, 2 * h, 2 * w]
+            )
+        ],
+        initializers=inits,
+    )
+    feeds = [rng.uniform(-1, 1, (1, cin, h, w)).astype(np.float16)]
+    return model, feeds
+
+
+class TestChannelsLastNearestView:
+    """A conv that absorbed a nearest 2x upsample of an NHWC edge: the repeat view is built on the NHWC argument
+    and the filter goes KYXC; the values must not change."""
+
+    @pytest.mark.parametrize(
+        "cin,mid,cout,h,w",
+        [(8, 32, 16, 16, 24), (8, 16, 16, 16, 16), (16, 64, 8, 18, 30)],
+    )
+    def test_view_matches_nchw(
+        self, model_runner, monkeypatch, tmp_path, cin, mid, cout, h, w
+    ):
+        model, feeds = _resize_chain_model(cin, mid, cout, h, w, "nearest", pad=False)
+        monkeypatch.setenv("HIPDNN_EP_WINOGRAD", "0")
+        off, on = _run_off_on(
+            model_runner,
+            monkeypatch,
+            tmp_path,
+            model,
+            feeds,
+            f"cl_view_{mid}_{h}x{w}",
+            "256",
+        )
+        if on[1] is not None and off[1] is not None:
+            print(
+                f"kernel transposes: off {_kernel_transposes(off[1])}, on {_kernel_transposes(on[1])}"
+            )
+            assert _kernel_transposes(off[1]) == 0, (
+                "the layout is not off with the switch at 0"
+            )
+            # Producer store + reader load; with the view commuted the reader's filter is KYXC too.
+            assert _kernel_transposes(on[1]) == 3, (
+                "the reader behind the view did not take a KYXC filter"
+            )
+        rel = _rel_l2(on[0], off[0])
+        print(
+            f"channels-last through the view vs NCHW: rel_l2 {rel:.3e}, bitwise {bitwise_equal(on[0], off[0])}"
+        )
+        assert rel <= 1e-3, (
+            f"the layout through the view moved the output: rel_l2 {rel:.3e}"
+        )
+
+
+class TestChannelsLastResizeCarrier:
+    """A standalone hip.resize between two convs carries the NHWC tensor (retype only)."""
+
+    @pytest.mark.parametrize(
+        "mode,pad", [("nearest", True), ("linear", False), ("linear", True)]
+    )
+    @pytest.mark.parametrize(
+        "cin,mid,cout,h,w",
+        [(8, 32, 16, 16, 24), (8, 16, 16, 16, 16), (8, 24, 16, 12, 24)],
+    )
+    def test_resize_carrier_matches_nchw(
+        self, model_runner, monkeypatch, tmp_path, mode, pad, cin, mid, cout, h, w
+    ):
+        model, feeds = _resize_chain_model(cin, mid, cout, h, w, mode, pad)
+        monkeypatch.setenv("HIPDNN_EP_WINOGRAD", "0")
+        name = f"cl_resize_{mode}_{int(pad)}_{mid}_{h}x{w}"
+        off, on = _run_off_on(
+            model_runner, monkeypatch, tmp_path, model, feeds, name, "256"
+        )
+        if on[1] is not None and off[1] is not None:
+            print(
+                f"kernel transposes: off {_kernel_transposes(off[1])}, on {_kernel_transposes(on[1])}"
+            )
+            assert _kernel_transposes(off[1]) == 0, (
+                "the layout is not off with the switch at 0"
+            )
+            # Producer store view + reader load view; the reader's KYXC filter view adds one.
+            assert _kernel_transposes(on[1]) >= 2, "the resize did not carry the chain"
+        rel = _rel_l2(on[0], off[0])
+        print(
+            f"resize carrier vs NCHW ({mode}): rel_l2 {rel:.3e}, bitwise {bitwise_equal(on[0], off[0])}"
+        )
+        assert rel <= 1e-3, f"the resize carrier moved the output: rel_l2 {rel:.3e}"
+
+
+def _pool_chain_model(cin, mid, cout, h, w, pool, k):
+    """conv -> LeakyRelu -> k x k stride-k AveragePool / MaxPool -> conv (an encoder step)."""
+    rng = np.random.default_rng(41)
+
+    def weights(co, ci):
+        return (rng.standard_normal((co, ci, 3, 3)) / np.sqrt(ci * 9)).astype(
+            np.float16
+        )
+
+    inits = [
+        numpy_helper.from_array(weights(mid, cin), "w0"),
+        numpy_helper.from_array(
+            rng.uniform(-0.1, 0.1, (mid,)).astype(np.float16), "b0"
+        ),
+        numpy_helper.from_array(weights(cout, mid), "w1"),
+        numpy_helper.from_array(
+            rng.uniform(-0.1, 0.1, (cout,)).astype(np.float16), "b1"
+        ),
+    ]
+    nodes = [
+        helper.make_node(
+            "Conv", ["x", "w0", "b0"], ["c0"], kernel_shape=[3, 3], pads=[1, 1, 1, 1]
+        ),
+        helper.make_node("LeakyRelu", ["c0"], ["a"], alpha=0.1),
+        helper.make_node(pool, ["a"], ["p"], kernel_shape=[k, k], strides=[k, k]),
+        helper.make_node(
+            "Conv", ["p", "w1", "b1"], ["y"], kernel_shape=[3, 3], pads=[1, 1, 1, 1]
+        ),
+    ]
+    model = make_model_from_nodes(
+        nodes,
+        [helper.make_tensor_value_info("x", TensorProto.FLOAT16, [1, cin, h, w])],
+        [
+            helper.make_tensor_value_info(
+                "y", TensorProto.FLOAT16, [1, cout, h // k, w // k]
+            )
+        ],
+        initializers=inits,
+    )
+    feeds = [rng.uniform(-1, 1, (1, cin, h, w)).astype(np.float16)]
+    return model, feeds
+
+
+class TestChannelsLastPoolCarrier:
+    """A K x K stride-K average or max hip.pool between two convs carries the NHWC tensor (channels_last = 1): the
+    NHWC kernel reduces the same elements in the same order as the NCHW one."""
+
+    @pytest.mark.parametrize(
+        "pool,k",
+        [("AveragePool", 2), ("MaxPool", 2), ("AveragePool", 4), ("MaxPool", 4)],
+    )
+    @pytest.mark.parametrize(
+        "cin,mid,cout,h,w",
+        [
+            (8, 32, 16, 32, 48),
+            (
+                8,
+                16,
+                16,
+                32,
+                32,
+            ),  # K = 2: the pooled 1x16x16x16 tensor has equal NHWC and NCHW types
+            (8, 24, 16, 24, 40),  # C % 16 == 8
+        ],
+    )
+    def test_pool_carrier_matches_nchw(
+        self, model_runner, monkeypatch, tmp_path, pool, k, cin, mid, cout, h, w
+    ):
+        model, feeds = _pool_chain_model(cin, mid, cout, h, w, pool, k)
+        monkeypatch.setenv("HIPDNN_EP_WINOGRAD", "0")
+        name = f"cl_pool_{pool}_{k}_{mid}_{h}x{w}"
+        off, on = _run_off_on(
+            model_runner, monkeypatch, tmp_path, model, feeds, name, "16"
+        )
+        if on[1] is not None and off[1] is not None:
+            print(
+                f"kernel transposes: off {_kernel_transposes(off[1])}, on {_kernel_transposes(on[1])}"
+            )
+            assert _kernel_transposes(off[1]) == 0, (
+                "the layout is not off with the switch at 0"
+            )
+            # Producer store view + reader load view; the reader's KYXC filter view adds one.
+            assert _kernel_transposes(on[1]) >= 2, "the pool did not carry the chain"
+        rel = _rel_l2(on[0], off[0])
+        print(
+            f"pool carrier vs NCHW ({pool} {k}): rel_l2 {rel:.3e}, bitwise {bitwise_equal(on[0], off[0])}"
+        )
+        assert rel <= 1e-3, f"the pool carrier moved the output: rel_l2 {rel:.3e}"

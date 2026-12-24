@@ -106,6 +106,26 @@ struct RocMlirFusionPipelineOptions
       llvm::cl::desc("Element types hip-rocmlir-channels-last stores "
                      "channels-last (the types the arch runs on matrix "
                      "cores)")};
+  Option<bool> channelsLastPadCarrier{
+      *this, "channels-last-pad-carrier",
+      llvm::cl::desc("With channels-last, pads with compile-time pads carry "
+                     "channels-last tensors"),
+      llvm::cl::init(false)};
+  Option<bool> channelsLastPoolCarrier{
+      *this, "channels-last-pool-carrier",
+      llvm::cl::desc("With channels-last, K x K stride-K average and max "
+                     "pools without padding carry channels-last tensors"),
+      llvm::cl::init(false)};
+  Option<bool> channelsLastResizeCarrier{
+      *this, "channels-last-resize-carrier",
+      llvm::cl::desc("With channels-last, static resizes of H and W carry "
+                     "channels-last tensors"),
+      llvm::cl::init(false)};
+  Option<bool> channelsLastCommuteViews{
+      *this, "channels-last-commute-views",
+      llvm::cl::desc("With channels-last, absorbed nearest-upsample views "
+                     "are read channels-last"),
+      llvm::cl::init(false)};
   Option<bool> channelsLastKyxc{
       *this, "channels-last-kyxc",
       llvm::cl::desc("With channels-last, pass constant filters KYXC"),
