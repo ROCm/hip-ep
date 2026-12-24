@@ -64,8 +64,9 @@ another setting is refused rather than reused.
 `HIPDNN_EP_WINOGRAD_GATE` picks the gate:
 
 - `default` (the default): `isProfitableDefaultFlow` keeps a convolution on
-  `hip.conv` when both channel counts are at least 512 and both spatial
-  dimensions are at least 256. It admits the other eligible convolutions.
+  `hip.conv` when both channel counts are at least 1024 and it has fewer than
+  128 output tiles (N x ceil(H/2) x ceil(W/2)). It admits the other eligible
+  convolutions.
 - `rocmlir`: `isProfitable`, measured against the tuned rocMLIR conv. On the
   default flow it keeps most of the convs where Winograd would win.
 - `none`: every eligible conv, to time the kernel against the default

@@ -15,15 +15,17 @@
 //    resize-input is set
 // 2. configs      - assign-configs writes the 4,1,0 configuration, the shape
 //    class and the input guard
-// 3. few_tiles    - 1280 -> 1280 channels at 8x8 is gated out by rocmlir;
-//    gate=default and gate=none rewrite it, and its 32 output tiles pick 4
-//    waves although N * C * K >= 1.5M
-// 4. vae_512_256  - 512 -> 512 channels at 256x256: every gate but none keeps
-//    the hip.conv
+// 3. few_tiles    - 1280 -> 1280 channels at 8x8 (32 output tiles) is gated
+//    out by rocmlir and by gate=default; gate=none rewrites it, and its 32
+//    tiles pick 4 waves although N * C * K >= 1.5M
+// 4. vae_512_256  - 512 -> 512 channels at 256x256: gate=default and
+//    gate=none rewrite it, rocmlir does not
 // 5. vae_512_128  - 512 -> 512 channels at 128x128: gate=default rewrites it,
 //    rocmlir does not
-// 6. eight_waves  - 1280 -> 1280 channels at 16x16 (128 tiles) picks 8 waves
-// 7. tiles_127    - the same channels at 254x2 (127 tiles) pick 4 waves
+// 6. eight_waves  - 1280 -> 1280 channels at 16x16 (128 tiles): gate=default
+//    rewrites it, and it picks 8 waves
+// 7. tiles_127    - the same channels at 254x2 (127 tiles): gate=default
+//    keeps the hip.conv; gate=none rewrites it with 4 waves
 // ============================================================================
 
 // RUN: hip-mlir-opt %s --split-input-file --hip-winograd-conv | FileCheck %s --check-prefix=ROCMLIR
@@ -98,10 +100,11 @@ func.func @configs(%ctx: !hip.context, %x: tensor<1x48x32x32xf16>)
 
 // -----
 
-// Both channel counts >= 511 at a side of at most 32: rocmlir gates it out;
-// the default flow's gate and gate=none take it. N * C * K =
-// 2 * 1280 * 1280 >= 1.5M, but 2 * 4 * 4 = 32 output tiles leave most of an
-// eight-wave group idle, so it runs 4 waves.
+// Both channel counts >= 511 at a side of at most 32: rocmlir gates it out.
+// Both channel counts >= 1024 over 2 * 4 * 4 = 32 output tiles: the default
+// flow's gate keeps it too. gate=none takes it; N * C * K = 2 * 1280 * 1280
+// >= 1.5M, but 32 tiles leave most of an eight-wave group idle, so it runs
+// 4 waves.
 // ROCMLIR-LABEL: func.func @few_tiles
 // ROCMLIR-NOT: hip.winograd_conv
 // ROCMLIR: hip.conv
@@ -109,8 +112,8 @@ func.func @configs(%ctx: !hip.context, %x: tensor<1x48x32x32xf16>)
 // DEFAULT-NOT: hip.winograd_conv
 // DEFAULT: hip.conv
 // DEFGATE-LABEL: func.func @few_tiles
-// DEFGATE-NOT: hip.conv
-// DEFGATE: hip.winograd_conv
+// DEFGATE-NOT: hip.winograd_conv
+// DEFGATE: hip.conv
 // NONE-LABEL: func.func @few_tiles
 // NONE-NOT: hip.conv
 // NONE: hip.winograd_conv
@@ -131,7 +134,7 @@ func.func @few_tiles(%ctx: !hip.context, %x: tensor<2x1280x8x8xf16>)
 // -----
 
 // The VAE decoders' 512-channel convs at 256x256: the default flow's gate
-// leaves them to its conv kernels, and isProfitable rejects them too.
+// takes them; isProfitable rejects them.
 // ROCMLIR-LABEL: func.func @vae_512_256
 // ROCMLIR-NOT: hip.winograd_conv
 // ROCMLIR: hip.conv
@@ -139,8 +142,8 @@ func.func @few_tiles(%ctx: !hip.context, %x: tensor<2x1280x8x8xf16>)
 // DEFAULT-NOT: hip.winograd_conv
 // DEFAULT: hip.conv
 // DEFGATE-LABEL: func.func @vae_512_256
-// DEFGATE-NOT: hip.winograd_conv
-// DEFGATE: hip.conv
+// DEFGATE-NOT: hip.conv
+// DEFGATE: hip.winograd_conv
 // NONE-LABEL: func.func @vae_512_256
 // NONE-NOT: hip.conv
 // NONE: hip.winograd_conv
@@ -183,8 +186,8 @@ func.func @vae_512_128(%ctx: !hip.context, %x: tensor<1x512x128x128xf16>)
 
 // -----
 
-// The same channels at 16x16: 2 * 8 * 8 = 128 output tiles fill an
-// eight-wave group, so it runs 8 waves.
+// The same channels at 16x16: 2 * 8 * 8 = 128 output tiles, enough for the
+// default flow's gate, fill an eight-wave group, so it runs 8 waves.
 // DEFGATE-LABEL: func.func @eight_waves
 // DEFGATE-NOT: hip.conv
 // DEFGATE: hip.winograd_conv
@@ -207,7 +210,11 @@ func.func @eight_waves(%ctx: !hip.context, %x: tensor<2x1280x16x16xf16>)
 
 // -----
 
-// One tile short: 127 * 1 = 127 output tiles at 254x2 run 4 waves.
+// One tile short: 127 * 1 = 127 output tiles at 254x2. The default flow's
+// gate keeps it on hip.conv; gate=none runs it with 4 waves.
+// DEFGATE-LABEL: func.func @tiles_127
+// DEFGATE-NOT: hip.winograd_conv
+// DEFGATE: hip.conv
 // NONE-LABEL: func.func @tiles_127
 // NONE-NOT: hip.conv
 // NONE: hip.winograd_conv

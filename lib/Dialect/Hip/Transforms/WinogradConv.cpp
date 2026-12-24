@@ -250,10 +250,13 @@ bool isSlicedGroup(ConvOp conv) {
          });
 }
 
-// Keep large maps with wide channels on the default flow's direct kernels.
-bool isProfitableDefaultFlow(int64_t inC, int64_t outC, int64_t height,
-                             int64_t width) {
-  return !(std::min(inC, outC) >= 512 && std::min(height, width) >= 256);
+// Against the default flow's direct 3x3 kernels on gfx1151, Winograd wins on
+// every timed shape except wide channels over fewer than 128 output tiles
+// (2x2 each), where it ties or loses.
+bool isProfitableDefaultFlow(int64_t n, int64_t inC, int64_t outC,
+                             int64_t height, int64_t width) {
+  const int64_t tiles = n * ((height + 1) / 2) * ((width + 1) / 2);
+  return !(std::min(inC, outC) >= 1024 && tiles < 128);
 }
 
 enum class Gate { RocMlir, Default, None };
@@ -323,7 +326,7 @@ bool isEligible(ConvOp conv, Gate gate, bool resizeInput) {
   case Gate::RocMlir:
     return isProfitable(x[1], w[0], x[2], x[3]);
   case Gate::Default:
-    return isProfitableDefaultFlow(x[1], w[0], x[2], x[3]);
+    return isProfitableDefaultFlow(x[0], x[1], w[0], x[2], x[3]);
   case Gate::None:
     return true;
   }
