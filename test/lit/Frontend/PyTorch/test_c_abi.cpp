@@ -317,6 +317,11 @@ int main() {
   EXPECT(hipep_pytorch_abi_version() == HIPEP_PYTORCH_ABI_VERSION);
   EXPECT(hipep_pytorch_capabilities_json() != nullptr);
   testRejectedDeviceDoesNotLock(devices);
+  // Every torch.operator the frontend lowers must be published so capability
+  // driven importers route it here.
+  const char *capabilities = hipep_pytorch_capabilities_json();
+  for (const char *name : {"aten.sort.stable", "aten.argsort.stable"})
+    EXPECT(capabilities && std::strstr(capabilities, name) != nullptr);
   testDescriptors();
   testRunOnCallerStream();
   testKernelOnDefaultStream();
