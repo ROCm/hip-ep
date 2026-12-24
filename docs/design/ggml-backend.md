@@ -80,7 +80,7 @@ mixtures of experts (Qwen3-30B-A3B, granite MoE, gpt-oss) need with `-fa on`:
 weights in any of GGML's block formats but the ternary ones
 (`HIP_KQUANT_FORMATS` in `include/hip/kquant_abi.h`: the K-quants Q2_K to Q6_K,
 the I-quants IQ1_S to IQ4_XS, and Q4_0, Q4_1, Q5_0, Q5_1, Q8_0, IQ4_NL and
-MXFP4) or dense F32/F16 (experts: block formats only), F16 KV caches, and the
+MXFP4) or dense F32/F16/BF16 (experts: block formats only), F16 KV caches, and the
 operations `lib/HipepBackend/Ops.cpp` lists - `ADD`, `MUL`, `RMS_NORM`,
 `MUL_MAT` (by packed, F32, F16 or BF16 weights; a packed weight of a matrix
 per head, a latent attention's, decoded each run for a dense batched product;
@@ -177,6 +177,11 @@ error. A successful submission is not a kernel status. Call
 `hipep_backend_synchronize(code)` after each submission for per-run status,
 including the last. Otherwise the first asynchronous error stays on that
 handle until checked; it is not charged to a later synchronous run.
+
+`HipepBackend.GpuRuntime` checks this contract without Loom. It submits
+out-of-range indices to `GET_ROWS` on a Q4_K weight: the packed kernel sets
+the device error flag, whereas a gather from an F32 table does not. The
+separate `HipepBackend.GpuGraph` test needs Loom for Q4_0 and Q8_0.
 
 Each device directory contains `build-<hash>/` for the compiler build.
 Static and dynamic signature directories and refusal markers live under
@@ -373,17 +378,23 @@ Built with `HIPDNN_EP_BUILD_GGML`, where hip-ep keeps the like of it:
 
 ## The hip operations it lowers to
 
+For a dynamic `tensor.reshape` whose shape comes from `tensor.from_elements`,
+`convert-ggml-to-hip` flattens a ranked, non-scalar source and expands it
+using the SSA extents (a cast suffices for a rank-one result). This avoids
+a host read of the shared shape buffer and the associated stream wait.
+Static results keep `tensor.reshape`.
+
 GGML's product by a dense f32, f16 or bf16 weight is `hip.matmul` by the
-weight as stored - an f16 or bf16 one widened by the product - marked
+weight as stored, marked
 `constant_b` when the split marks the weight a weight of the model
 (`ggml.model_weight`). Such a product, and any of a half-precision B by f32
 rows, takes `wrap_dense_weight_matmul`; every other `hip.matmul` takes
-hipBLASLt as before. A decode step's few rows read each matrix as stored
-(`hip_ggml_gemv`, a matrix a batch), a prompt's rows by a matrix of at most 8
-outputs one kernel that reads the rows in order (`hip_ggml_narrow_matmul`),
-many rows by an f16 weight hipBLASLt's f16 product of rows scaled into f16's
-range, and the rest hipBLASLt, a half-precision weight widened into the
-runtime's scratch first. A constant f32 weight is read by the GEMV as a bf16
+hipBLASLt as before. Up to four rows can use `hip_ggml_gemv`. A shared
+matrix with at most eight outputs can use `hip_ggml_narrow_matmul`. If
+neither kernel applies, at least 64 rows sharing one f16 matrix use a
+scaled f16 hipBLASLt product. The remaining cases use f32 hipBLASLt,
+widening half-precision weights into scratch first.
+A constant f32 weight is read by the GEMV as a bf16
 copy only when every value of it is a bf16 value (`hip_ggml_narrow_exact`
 checks once), so that the copy holds the same values: GGUF's f32 matrices
 converted from bf16 checkpoints are, a weight that needs f32 is read as f32.
@@ -462,15 +473,11 @@ rows, and an op joins the earliest program of its rows at which all it reads
 is there, so work only moves earlier; a sandwich-norm block's post-norms,
 residual adds, layer scale and the next norm's quantization become one launch.
 
-An encoder's products by f16 weights - a graph without state, its rows dynamic
-or at least 64 - are f16 products (`MatmulConversion.cpp`): the rows are
-narrowed to f16 and the product, hipBLASLt's f16 GEMM, is widened back. Those
-conversions join the row programs around the product: the norm, bias or GELU
-before it stores f16 rows, and the bias, GELU or residual add after it reads
-the f16 product; an f16 product reshaped and narrowed again (attention's keys
-and values) is the f16 product reshaped. Layer norms and GELU, and widths not a
-multiple of 32, join a program only next to such a conversion, so a decoder's
-row programs are as before.
+Dense products keep f32 activations and results even in stateless splits,
+which can include a decoder's output layer. The runtime uses the actual row
+count, not the presence of a KV cache. For a scaled product it normalizes
+each row by a power of two before narrowing and restores its scale in f32,
+so the final result can exceed 65504.
 
 At the end of `convert-ggml-to-hip`, the scheduler inserts a read-only
 `bufferization.to_buffer` for each eligible weight and a prefetch of the next dense

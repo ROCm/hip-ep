@@ -7,28 +7,13 @@
 // RUN: hip-mlir-opt %t/few-rows.mlir --hip-add-context-arg --convert-ggml-to-hip | FileCheck %s --check-prefix=FEW-ROWS
 // RUN: hip-mlir-opt %t/round-trip.mlir --hip-add-context-arg --convert-ggml-to-hip | FileCheck %s --check-prefix=ROUND-TRIP
 
-// An encoder's products by f16 weights - a graph without state, many rows -
-// are f16 products. The conversions around them are row programs' f16 loads
-// and stores: the norm, its scale and bias store the first product's f16
-// rows; the bias and GELU between the products read and store f16 rows; the
-// last bias and the residual read the f16 product. (The layer norm is
-// hip.layer_norm, as a GGML norm and its scale and bias convert.)
-
 //--- block.mlir
 // BLOCK-LABEL: func.func @encoder(
-// BLOCK: %[[N:.*]] = hip.row_program(%{{.*}}) ins(%arg1 : tensor<1x1x64x64xf32>)
-// BLOCK-SAME: outs(%{{.*}} : tensor<1x1x64x64xf16>)
-// BLOCK: %[[U:.*]] = hip.matmul(%{{.*}}) ins(%[[N]], %arg4 : tensor<1x1x64x64xf16>, tensor<1x1x128x64xf16>)
-// BLOCK-SAME: outs(%{{.*}} : tensor<1x1x64x128xf16>) {constant_b, transB = 1 : i64}
-// BLOCK: %[[A:.*]] = hip.row_program(%{{.*}}) ins(%[[U]] : tensor<1x1x64x128xf16>)
-// BLOCK-SAME: outs(%{{.*}} : tensor<1x1x64x128xf16>)
-// BLOCK: %[[D:.*]] = hip.matmul(%{{.*}}) ins(%[[A]], %arg6 : tensor<1x1x64x128xf16>, tensor<1x1x64x128xf16>)
-// BLOCK: %[[R:.*]] = hip.row_program(%{{.*}}) ins(%[[D]], %arg1 : tensor<1x1x64x64xf16>, tensor<1x1x64x64xf32>)
-// BLOCK-SAME: outs(%{{.*}} : tensor<1x1x64x64xf32>)
-// BLOCK-NOT: hip.cast
-// BLOCK-NOT: hip.layer_norm
-// BLOCK-NOT: hip.gelu
-// BLOCK: return %[[R]]
+// BLOCK: %[[U:.*]] = hip.matmul(%{{.*}}) ins(%{{.*}}, %arg4 : tensor<1x1x64x64xf32>, tensor<1x1x128x64xf16>)
+// BLOCK-SAME: outs(%{{.*}} : tensor<1x1x64x128xf32>) {constant_b, transB = 1 : i64}
+// BLOCK: hip.matmul(%{{.*}}) ins(%{{.*}}, %arg6 : tensor<1x1x64x128xf32>, tensor<1x1x64x128xf16>)
+// BLOCK-SAME: outs(%{{.*}} : tensor<1x1x64x64xf32>) {constant_b, transB = 1 : i64}
+// BLOCK: return %{{.*}} : tensor<1x1x64x64xf32>
 func.func @encoder(%ctx: !hip.context,
                    %x: tensor<1x1x64x64xf32> {ggml.source_kind = "input"},
                    %g: tensor<64xf32> {ggml.source_kind = "constant", ggml.model_weight},
@@ -85,15 +70,13 @@ func.func @few_rows(%x: tensor<1x1x8x64xf32> {ggml.source_kind = "input"},
 #heads16 = #ggml.layout<ne = [64, 2, 64, 1], nb = [2, 128, 256, 16384], offset = 0>
 
 //--- round-trip.mlir
-// An f16 product's rows reshaped into heads and copied to f16 (attention's
-// keys): the f16 rows reshaped, no widening and narrowing again.
 // ROUND-TRIP-LABEL: func.func @round_trip(
 // ROUND-TRIP: %[[U:.*]] = hip.matmul
-// ROUND-TRIP-SAME: outs(%{{.*}} : tensor<1x1x64x128xf16>)
+// ROUND-TRIP-SAME: outs(%{{.*}} : tensor<1x1x64x128xf32>)
 // ROUND-TRIP-NEXT: %[[H:.*]] = tensor.reshape %[[U]]
-// ROUND-TRIP-SAME: -> tensor<1x64x2x64xf16>
-// ROUND-TRIP-NOT: hip.cast
-// ROUND-TRIP: return %[[H]]
+// ROUND-TRIP-SAME: -> tensor<1x64x2x64xf32>
+// ROUND-TRIP: %[[KEYS:.*]] = hip.cast(%{{.*}}) ins(%[[H]] : tensor<1x64x2x64xf32>)
+// ROUND-TRIP: return %[[KEYS]] : tensor<1x64x2x64xf16>
 #prod = #ggml.layout<ne = [128, 64, 1, 1], nb = [4, 512, 32768, 32768], offset = 0>
 #heads = #ggml.layout<ne = [64, 2, 64, 1], nb = [4, 256, 512, 32768], offset = 0>
 #heads16 = #ggml.layout<ne = [64, 2, 64, 1], nb = [2, 128, 256, 16384], offset = 0>

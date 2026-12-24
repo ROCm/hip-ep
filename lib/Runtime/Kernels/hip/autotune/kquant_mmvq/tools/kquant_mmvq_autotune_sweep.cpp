@@ -226,16 +226,16 @@ void sweep(const Shape &s, float targetMs, int waveSize, int defaultThreads,
                                         s.experts, s.rows, s.k, f.id,
                                         flag.pointer);
     case hipdnn_ep::kKquantMmvqRoutedGlu:
-      return hip_kquant_mul_mat_id_swiglu_q8_1(
+      return hip_kquant_mul_mat_id_glu_q8_1(
           stream, activations.pointer, g, u, set, out, 1, 1, s.routes,
           s.experts, s.rows, s.k, f.id, f.id, nullptr, nullptr, 1.0f, 0.0f,
-          0.0f, flag.pointer);
+          0.0f, 0, s.rows, 0, 0, flag.pointer, nullptr, nullptr);
     default:
       return hip_kquant_mul_mat_id_weighted_sum_q8_1(
           stream, activations.pointer, g, set,
           static_cast<const float *>(weights.pointer), nullptr, out, 1,
           s.routes, s.experts, s.rows, s.k, f.id, flag.pointer, nullptr,
-          nullptr);
+          nullptr, nullptr, nullptr, 0, 0, nullptr);
     }
   };
 
