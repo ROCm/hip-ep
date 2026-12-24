@@ -286,7 +286,8 @@ __global__ __launch_bounds__(kRmsNormBlockSize) void hip_add_rms_norm_kernel(
       r.y = v.y * inv_rms * g.y;
       reinterpret_cast<__half2 *>(y_row)[i] = __float22half2_rn(r);
     } else {
-      rms_store(y_row + i, v * inv_rms * g);
+      // The norm this replaces reads the stored sum.
+      rms_store<kRmsFoldedCast<TO, TSum, TS>>(y_row + i, v * inv_rms * g);
     }
   };
   auto inverse_rms = [&](float partial) {
@@ -380,7 +381,8 @@ __global__ void hip_rms_norm_steps_kernel(const TI *__restrict__ input,
 #pragma unroll
     for (int v = 0; v < VEC; ++v) {
       const float y = rms_load(x_row + i + v) * inv_rms;
-      rms_store(y_row + i + v, y * rms_load(g_row + i + v));
+      rms_store</*FOLDED_CAST=*/true>(y_row + i + v,
+                                      y * rms_load(g_row + i + v));
     }
   }
 }

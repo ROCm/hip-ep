@@ -945,6 +945,15 @@ bool isF16OrF32(Value v) {
   return elem.isF16() || elem.isF32();
 }
 
+/// True when every tensor is f16. The all-f16 norm kernels round their result
+/// once where an f32 norm and its Cast round twice, so a Cast must not fold
+/// into a norm it would make all-f16.
+bool allF16(mlir::ValueRange values) {
+  return llvm::all_of(values, [](Value v) {
+    return mlir::getElementTypeOrSelf(v.getType()).isF16();
+  });
+}
+
 /// An fp16 model that normalizes in fp32 wraps each norm as
 ///   cast f16->f32 -> rms_norm f32 -> cast f32->f16.
 /// Both casts fold into the norm, which reads and writes the f16 tensors
@@ -959,13 +968,17 @@ struct RmsNormCastFold : public mlir::OpRewritePattern<mlir::hip::RmsNormOp> {
         !isF16OrF32(rms.getScale()))
       return rewriter.notifyMatchFailure(rms, "not an f16/f32 tensor norm");
     Value ctx = rms.getCtx();
-    if (auto cast = widenedF16Cast(rms.getInput(), ctx)) {
+    // The round_steps kernel rounds twice for every element type.
+    const bool anyTypes = static_cast<bool>(rms.getRoundSteps());
+    if (auto cast = widenedF16Cast(rms.getInput(), ctx);
+        cast && (anyTypes || !allF16({rms.getScale(), rms.getOutput()}))) {
       rewriter.modifyOpInPlace(
           rms, [&] { rms.getInputMutable().assign(cast.getInput()); });
       eraseCastIfOnlyQueried(rewriter, cast);
       return mlir::success();
     }
-    if (auto cast = narrowingF16User(rms->getResult(0), ctx)) {
+    if (auto cast = narrowingF16User(rms->getResult(0), ctx);
+        cast && (anyTypes || !allF16({rms.getInput(), rms.getScale()}))) {
       Operation *oldInit = rms.getOutput().getDefiningOp();
       retargetShapeQueries(rewriter, rms->getResult(0), rms.getInput());
       rewriter.setInsertionPoint(cast);
@@ -1067,14 +1080,18 @@ struct GatedRmsNormCastFold
     Value ctx = norm.getCtx();
     for (mlir::OpOperand *operand :
          {&norm.getInputMutable(), &norm.getGateMutable()}) {
-      if (auto cast = widenedF16Cast(operand->get(), ctx)) {
+      Value other =
+          operand == &norm.getInputMutable() ? norm.getGate() : norm.getInput();
+      if (auto cast = widenedF16Cast(operand->get(), ctx);
+          cast && !allF16({other, norm.getScale(), norm.getOutput()})) {
         rewriter.modifyOpInPlace(norm,
                                  [&] { operand->assign(cast.getInput()); });
         eraseCastIfOnlyQueried(rewriter, cast);
         return mlir::success();
       }
     }
-    if (auto cast = narrowingF16User(norm->getResult(0), ctx)) {
+    if (auto cast = narrowingF16User(norm->getResult(0), ctx);
+        cast && !allF16({norm.getInput(), norm.getGate(), norm.getScale()})) {
       Operation *oldInit = norm.getOutput().getDefiningOp();
       retargetShapeQueries(rewriter, norm->getResult(0), norm.getInput());
       rewriter.setInsertionPoint(cast);

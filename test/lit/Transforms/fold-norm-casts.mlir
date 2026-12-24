@@ -129,3 +129,54 @@ func.func @rms_round_steps_casts(%ctx: !hip.context, %x: tensor<8x256xf16>,
        outs(%e16 : tensor<8x256xf16>) {to = 10 : i64} : tensor<8x256xf16>
   return %y : tensor<8x256xf16>
 }
+
+// -----
+
+// With an f16 scale the last cast would make the norm all-f16, whose kernel
+// rounds its result once instead of twice, so that cast stays.
+// CHECK-LABEL: func.func @rms_f16_scale
+// CHECK: %[[N:.*]] = hip.rms_norm
+// CHECK-SAME: tensor<8x64xf16>, tensor<64xf16>)
+// CHECK-SAME: outs(%{{.*}} : tensor<8x64xf32>)
+// CHECK: hip.cast(%{{.*}}) ins(%[[N]] : tensor<8x64xf32>)
+func.func @rms_f16_scale(%ctx: !hip.context, %x: tensor<8x64xf16>,
+                         %s: tensor<64xf16>) -> tensor<8x64xf16> {
+  %e32 = tensor.empty() : tensor<8x64xf32>
+  %x32 = hip.cast(%ctx) ins(%x : tensor<8x64xf16>)
+         outs(%e32 : tensor<8x64xf32>) {to = 1 : i64} : tensor<8x64xf32>
+  %n = hip.rms_norm(%ctx) ins(%x32, %s : tensor<8x64xf32>, tensor<64xf16>)
+       outs(%e32 : tensor<8x64xf32>)
+       {axis = -1 : i64, epsilon = 1.0e-6 : f32, stash_type = 1 : i64}
+       : tensor<8x64xf32>
+  %e16 = tensor.empty() : tensor<8x64xf16>
+  %y = hip.cast(%ctx) ins(%n : tensor<8x64xf32>)
+       outs(%e16 : tensor<8x64xf16>) {to = 10 : i64} : tensor<8x64xf16>
+  return %y : tensor<8x64xf16>
+}
+
+// -----
+
+// CHECK-LABEL: func.func @gated_f16_scale
+// CHECK: %[[N:.*]] = hip.gated_rms_norm
+// CHECK-SAME: tensor<16x128xf16>, tensor<128xf16>, tensor<16x128xf16>)
+// CHECK-SAME: outs(%{{.*}} : tensor<16x128xf32>)
+// CHECK: hip.cast(%{{.*}}) ins(%[[N]] : tensor<16x128xf32>)
+func.func @gated_f16_scale(%ctx: !hip.context, %x: tensor<16x128xf16>,
+                           %z: tensor<16x128xf16>, %s: tensor<128xf16>)
+    -> tensor<16x128xf16> {
+  %ex = tensor.empty() : tensor<16x128xf32>
+  %x32 = hip.cast(%ctx) ins(%x : tensor<16x128xf16>)
+         outs(%ex : tensor<16x128xf32>) {to = 1 : i64} : tensor<16x128xf32>
+  %ez = tensor.empty() : tensor<16x128xf32>
+  %z32 = hip.cast(%ctx) ins(%z : tensor<16x128xf16>)
+         outs(%ez : tensor<16x128xf32>) {to = 1 : i64} : tensor<16x128xf32>
+  %e = tensor.empty() : tensor<16x128xf32>
+  %n = hip.gated_rms_norm(%ctx)
+       ins(%x32, %s, %z32 : tensor<16x128xf32>, tensor<128xf16>, tensor<16x128xf32>)
+       outs(%e : tensor<16x128xf32>)
+       {activation = "silu", epsilon = 1.0e-6 : f32} : tensor<16x128xf32>
+  %e16 = tensor.empty() : tensor<16x128xf16>
+  %y = hip.cast(%ctx) ins(%n : tensor<16x128xf32>)
+       outs(%e16 : tensor<16x128xf16>) {to = 10 : i64} : tensor<16x128xf16>
+  return %y : tensor<16x128xf16>
+}
