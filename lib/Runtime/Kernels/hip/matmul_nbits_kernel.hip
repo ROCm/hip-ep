@@ -6163,7 +6163,7 @@ struct SmallMWmmaConfig {
 static constexpr SmallMWmmaConfig kSmallMWmmaConfigs[] = {
     {1, 1, 18, 18, 2}, {2, 1, 18, 18, 1}, {4, 1, 10, 10, 1},
     {1, 1, 10, 10, 2}, {2, 1, 10, 10, 1}, {4, 1, 6, 6, 1},
-    {1, 1, 16, 16, 2}, {2, 1, 16, 16, 1},
+    {1, 1, 16, 16, 2}, {2, 1, 16, 16, 1}, {4, 1, 16, 16, 1},
 };
 static constexpr int kNumSmallMWmmaConfigs =
     static_cast<int>(sizeof(kSmallMWmmaConfigs) / sizeof(kSmallMWmmaConfigs[0]));
@@ -6438,14 +6438,18 @@ void MatMulNBitsWMMA_SmallM_Grouped(
 // block 128, 16- and 32-row tiles: 9-14% at K=512, 1024, 2048 and 3072). At
 // the Qwen3.8-Flash-Next expert shapes (block 32, 512 experts, top 10) CPW 16
 // at K=2560 and CPW 10 at K=640 make a 512-token QMoE prefill 25% faster on
-// gfx1151. Every other K keeps the CPW 18 default.
+// gfx1151. Every other K keeps the CPW 18 default. 64-row tiles keep CPW 16 at
+// small-expert MoE shapes (fc1 K=2048, fc2 K=512, 256 experts, top 8):
+// with the same CPW as the 16/32-row tiles every output sums its K chunks in
+// the same order, so the split 64-row tiling of qmoe.cpp gives the same
+// results as the 16/32-row tiles.
 static int smallMWmmaDefaultConfig(int64_t M, int64_t K) {
     const bool cpw16 =
         K == 512 || K == 1024 || K == 2048 || K == 2560 || K == 3072;
     const bool cpw10 = K == 640;
     if (M <= 16) return cpw16 ? 6 : cpw10 ? 3 : 0;
     if (M <= 32) return cpw16 ? 7 : cpw10 ? 4 : 1;
-    return 2;
+    return (K == 512 || K == 2048) ? 8 : 2;
 }
 
 // Launch geometry; false when the shape or config cannot run this kernel.
@@ -6495,7 +6499,7 @@ extern "C" int hip_matmul_nbits_wmma_smallm_grouped_supported(
 #define SMALLM_WMMA_CASES(X)                                                  \
     X(0, 1, 1, 18, 18, 2) X(1, 2, 1, 18, 18, 1) X(2, 4, 1, 10, 10, 1)         \
     X(3, 1, 1, 10, 10, 2) X(4, 2, 1, 10, 10, 1) X(5, 4, 1, 6, 6, 1)          \
-    X(6, 1, 1, 16, 16, 2) X(7, 2, 1, 16, 16, 1)
+    X(6, 1, 1, 16, 16, 2) X(7, 2, 1, 16, 16, 1) X(8, 4, 1, 16, 16, 1)
 
 extern "C" int hip_matmul_nbits_wmma_smallm_grouped(
     void* stream, int cfg, const void* A, const void* a_row_ids,
@@ -6678,6 +6682,305 @@ extern "C" int hip_matmul_nbits_wmma_tiled_grouped(
             "[custom_kernels] hip_matmul_nbits_wmma_tiled_grouped failed: %s\n",
             hipGetErrorString(err));
   return static_cast<int>(err);
+}
+
+// Double-buffered XOR-swizzled LDS 64x64x64 grouped int4->fp16 WMMA kernel
+// (symmetric zp=8, group_size=32, K % 64 == 0). Replaces SmallM_Grouped on the
+// 64-row tile class: cuts VALU/WMMA from ~25:1 to ~2.5:1, eliminates split-K
+// LDS reduction, and hoists A-row gather lookups out of the K loop.
+template <int BM, bool GATHER>
+__global__ __attribute__((amdgpu_flat_work_group_size(128, 128)))
+__attribute__((amdgpu_waves_per_eu(1)))
+void MatMulNBitsWMMA_GroupedBM(
+    int N, int K, const _Float16* __restrict__ A,
+    const int32_t* __restrict__ a_row_ids,
+    const unsigned char* __restrict__ B, int b_row_bytes,
+    const _Float16* __restrict__ scales, const _Float16* __restrict__ bias,
+    const int32_t* __restrict__ expert_row_offsets,
+    const int32_t* __restrict__ row_tiles,
+    const int32_t* __restrict__ num_row_tiles, int num_groups_k,
+    _Float16* __restrict__ C) {
+  constexpr int BN = 64, BK = 64;
+  constexpr int WM = (BM == 16) ? 1 : 2;
+  constexpr int WN = (BM == 16) ? 4 : 2;
+  constexpr int WT_M = (BM == 64) ? 2 : 1;
+  constexpr int WT_N = (BM == 16) ? 1 : 2;
+  constexpr int K_STEPS = BK / 16;  // 4
+  constexpr int XC = BK / 8;        // 8
+  constexpr int A_THREADS_PER_ROW = 128 / BM;
+  constexpr int A_VECS = (BK / 8) / A_THREADS_PER_ROW;
+
+  const int slot = static_cast<int>(blockIdx.y);
+  if (slot >= *num_row_tiles) return;
+
+  const int expert = row_tiles[3 * slot];
+  const int tile_row0 = row_tiles[3 * slot + 1];
+  const int rows = row_tiles[3 * slot + 2];
+  const size_t row0 = static_cast<size_t>(expert_row_offsets[expert]) +
+                      static_cast<size_t>(tile_row0);
+  const int col0 = static_cast<int>(blockIdx.x) * BN;
+
+  const int tid = static_cast<int>(threadIdx.x);
+  const int wid = tid >> 5;
+  const int lid = tid & 31;
+  const int wrow = wid / WN;
+  const int wcol = wid % WN;
+  const int lane = lid & 15;
+  const int sub = lid >> 4;
+  const int k_off = hipdnn_wmma_k_off(sub);
+
+  __shared__ _Float16 smA[2][BM][BK];
+  __shared__ _Float16 smB[2][BN][BK];
+
+  auto swz = [](int r, int k) __attribute__((always_inline)) -> int {
+    return (((k >> 3) ^ (r & (XC - 1))) << 3);
+  };
+
+  // A: BMx64 halfs = (BM*8) u32x4 across 128 threads -> A_THREADS_PER_ROW threads/row, A_VECS u32x4/thread.
+  const int a_r = tid / A_THREADS_PER_ROW;
+  const int a_k0 = (tid % A_THREADS_PER_ROW) * (A_VECS * 8);
+  const bool a_valid = (a_r < rows);
+  const size_t a_src =
+      a_valid ? (GATHER ? static_cast<size_t>(a_row_ids[row0 + a_r])
+                        : (row0 + a_r))
+              : 0;
+  const _Float16* a_ptr = A + a_src * K + a_k0;
+
+  // B: 64 cols x 2 quant-groups (32 nibbles each = 1 u32x4 + 1 half scale) -> 1 chunk/thread.
+  const int b_r = tid >> 1;
+  const int b_k0 = (tid & 1) * 32;
+  const int gcol = col0 + b_r;
+  const bool b_valid = (gcol < N);
+  const size_t e_cols = static_cast<size_t>(expert) * N;
+  const size_t col_off = e_cols + static_cast<size_t>(b_valid ? gcol : 0);
+  const unsigned char* b_ptr = B + col_off * b_row_bytes + (b_k0 >> 1);
+  const _Float16* s_ptr = scales + col_off * num_groups_k + (b_k0 >> 5);
+
+  u32x4 pf_a[A_VECS];
+  u32x4 pf_b;
+  _Float16 pf_s;
+
+  auto issueLoads = [&]() __attribute__((always_inline)) {
+    const u32x4 zero4 = {0, 0, 0, 0};
+#pragma unroll
+    for (int v = 0; v < A_VECS; v++)
+      pf_a[v] = a_valid ? *reinterpret_cast<const u32x4*>(a_ptr + v * 8) : zero4;
+    a_ptr += BK;
+    if (b_valid) {
+      pf_b = *reinterpret_cast<const u32x4*>(b_ptr);
+      pf_s = *s_ptr;
+    } else {
+      pf_b = zero4;
+      pf_s = static_cast<_Float16>(0);
+    }
+    b_ptr += (BK >> 1);
+    s_ptr += 2;
+  };
+
+  auto storeToShared = [&](int buf) __attribute__((always_inline)) {
+    constexpr uint32_t kBiasPk = 0xE408E408u;  // -1032 in fp16 x 2
+#pragma unroll
+    for (int v = 0; v < A_VECS; v++)
+      *reinterpret_cast<u32x4*>(&smA[buf][a_r][swz(a_r, a_k0 + v * 8)]) = pf_a[v];
+    const uint16_t su = __builtin_bit_cast(uint16_t, pf_s);
+    const uint32_t s_pk =
+        static_cast<uint32_t>(su) | (static_cast<uint32_t>(su) << 16);
+#pragma unroll
+    for (int w = 0; w < 4; w++) {
+      u32x4 out;
+      smallmDequant8(pf_b[w], kBiasPk, s_pk, reinterpret_cast<uint32_t*>(&out));
+      *reinterpret_cast<u32x4*>(&smB[buf][b_r][swz(b_r, b_k0 + w * 8)]) = out;
+    }
+  };
+
+  float8 acc[WT_M][WT_N];
+#pragma unroll
+  for (int wm = 0; wm < WT_M; wm++)
+#pragma unroll
+    for (int wn = 0; wn < WT_N; wn++)
+      acc[wm][wn] = {0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
+
+  auto computeWMMA = [&](int buf) __attribute__((always_inline)) {
+#pragma unroll
+    for (int ks = 0; ks < K_STEPS; ks++) {
+      half16 a_frag[WT_M];
+#pragma unroll
+      for (int wm = 0; wm < WT_M; wm++) {
+        const int ar = (wrow * WT_M + wm) * 16 + lane;
+        u32x4* dst = reinterpret_cast<u32x4*>(&a_frag[wm]);
+#pragma unroll
+        for (int i = 0; i < HIPDNN_WMMA_FRAG_ELEMS / 8; i++)
+          dst[i] = *reinterpret_cast<const u32x4*>(
+              &smA[buf][ar][swz(ar, ks * 16 + k_off + 8 * i)]);
+      }
+#pragma unroll
+      for (int wn = 0; wn < WT_N; wn++) {
+        half16 b_frag;
+        const int br = (wcol * WT_N + wn) * 16 + lane;
+        u32x4* dst = reinterpret_cast<u32x4*>(&b_frag);
+#pragma unroll
+        for (int i = 0; i < HIPDNN_WMMA_FRAG_ELEMS / 8; i++)
+          dst[i] = *reinterpret_cast<const u32x4*>(
+              &smB[buf][br][swz(br, ks * 16 + k_off + 8 * i)]);
+#pragma unroll
+        for (int wm = 0; wm < WT_M; wm++)
+          acc[wm][wn] =
+              HIPDNN_WMMA_F32_16X16X16_F16(a_frag[wm], b_frag, acc[wm][wn]);
+      }
+    }
+  };
+
+  auto sched = [&]() __attribute__((always_inline)) {
+    constexpr int NW = K_STEPS * WT_M * WT_N;  // 16
+    constexpr int NDSR = K_STEPS * (WT_M + WT_N) * (HIPDNN_WMMA_FRAG_ELEMS / 8);
+    constexpr int R = (NDSR + NW - 1) / NW;
+    constexpr int VA = (36 + NW - 1) / NW;
+#pragma unroll
+    for (int j = 0; j < NW; j++) {
+      __builtin_amdgcn_sched_group_barrier(0x008, 1, 0);
+      __builtin_amdgcn_sched_group_barrier(0x100, R, 0);
+      __builtin_amdgcn_sched_group_barrier(0x002, VA, 0);
+    }
+  };
+
+  const int n_tiles = K / BK;
+  issueLoads();
+  storeToShared(0);
+  if (n_tiles > 1) issueLoads();
+  HIPDNN_LDS_BARRIER();
+
+  int i = 0;
+  for (; i + 1 <= n_tiles - 3; i += 2) {
+    storeToShared(1);
+    issueLoads();
+    computeWMMA(0);
+    sched();
+    HIPDNN_LDS_BARRIER();
+
+    storeToShared(0);
+    issueLoads();
+    computeWMMA(1);
+    sched();
+    HIPDNN_LDS_BARRIER();
+  }
+  if (i <= n_tiles - 3) {
+    storeToShared(1);
+    issueLoads();
+    computeWMMA(0);
+    sched();
+    HIPDNN_LDS_BARRIER();
+    i++;
+  }
+  if (i == n_tiles - 2) {
+    const int cur = i & 1;
+    storeToShared(1 - cur);
+    computeWMMA(cur);
+    HIPDNN_LDS_BARRIER();
+    computeWMMA(1 - cur);
+  } else {
+    computeWMMA(i & 1);
+  }
+
+  _Float16* C_base = C + row0 * N + col0;
+  const _Float16* bias_e = bias ? (bias + e_cols + col0) : nullptr;
+#pragma unroll
+  for (int wm = 0; wm < WT_M; wm++) {
+    const int mbase = (wrow * WT_M + wm) * 16;
+#pragma unroll
+    for (int wn = 0; wn < WT_N; wn++) {
+      const int nbase = (wcol * WT_N + wn) * 16;
+      if (col0 + nbase + lane < N) {
+        const float bval =
+            bias_e ? static_cast<float>(bias_e[nbase + lane]) : 0.0f;
+        const int r0 = hipdnn_wmma_acc_row(sub, 0);
+        _Float16* crow =
+            C_base + static_cast<size_t>(mbase + r0) * N + nbase + lane;
+#pragma unroll
+        for (int e = 0; e < 8; e++) {
+          const int r = hipdnn_wmma_acc_row(sub, e);
+          if (mbase + r < rows)
+            crow[static_cast<size_t>(r - r0) * N] =
+                static_cast<_Float16>(acc[wm][wn][e] + bval);
+        }
+      }
+    }
+  }
+}
+
+extern "C" int hip_matmul_nbits_wmma_grouped64_supported(
+    int64_t N, int64_t K, int64_t bits, int64_t block_size,
+    int64_t element_size_bytes) {
+  return !hipdnn_device_is_wave64() && bits == 4 && element_size_bytes == 2 &&
+                 N > 0 && K > 0 &&
+                 (K % 64) == 0 && block_size == 32
+             ? 1
+             : 0;
+}
+
+extern "C" int hip_matmul_nbits_wmma_grouped_bm(
+    void* stream, int tile_rows, const void* A, const void* a_row_ids,
+    const void* B, const void* scales, const void* bias,
+    const void* expert_row_offsets, const void* row_tiles,
+    const void* num_row_tiles, void* output, int64_t max_row_tiles, int64_t N,
+    int64_t K, int64_t bits, int64_t block_size, int64_t element_size_bytes) {
+  if (max_row_tiles <= 0 || N <= 0 || K <= 0) return 0;
+  if (!hip_matmul_nbits_wmma_grouped64_supported(N, K, bits, block_size,
+                                                 element_size_bytes))
+    return -1;
+  const int ngk = static_cast<int>(K / 32);
+  const int b_row_bytes = static_cast<int>((K + 1) / 2);
+  const dim3 grid(static_cast<unsigned>((N + 63) / 64),
+                  static_cast<unsigned>(max_row_tiles));
+  auto launch = [&](auto kernel) {
+    hipLaunchKernelGGL(
+        kernel, grid, dim3(128), 0, static_cast<hipStream_t>(stream),
+        static_cast<int>(N), static_cast<int>(K),
+        static_cast<const _Float16*>(A), static_cast<const int32_t*>(a_row_ids),
+        static_cast<const unsigned char*>(B), b_row_bytes,
+        static_cast<const _Float16*>(scales),
+        static_cast<const _Float16*>(bias),
+        static_cast<const int32_t*>(expert_row_offsets),
+        static_cast<const int32_t*>(row_tiles),
+        static_cast<const int32_t*>(num_row_tiles), ngk,
+        static_cast<_Float16*>(output));
+  };
+  (void)hipGetLastError();
+  if (tile_rows == 64) {
+    if (a_row_ids)
+      launch(MatMulNBitsWMMA_GroupedBM<64, true>);
+    else
+      launch(MatMulNBitsWMMA_GroupedBM<64, false>);
+  } else if (tile_rows == 32) {
+    if (a_row_ids)
+      launch(MatMulNBitsWMMA_GroupedBM<32, true>);
+    else
+      launch(MatMulNBitsWMMA_GroupedBM<32, false>);
+  } else if (tile_rows == 16) {
+    if (a_row_ids)
+      launch(MatMulNBitsWMMA_GroupedBM<16, true>);
+    else
+      launch(MatMulNBitsWMMA_GroupedBM<16, false>);
+  } else {
+    return -1;
+  }
+  hipError_t err = hipGetLastError();
+  if (err != hipSuccess)
+    fprintf(stderr,
+            "[custom_kernels] hip_matmul_nbits_wmma_grouped_bm(%d) failed: %s\n",
+            tile_rows, hipGetErrorString(err));
+  return static_cast<int>(err);
+}
+
+extern "C" int hip_matmul_nbits_wmma_grouped64(
+    void* stream, const void* A, const void* a_row_ids, const void* B,
+    const void* scales, const void* bias, const void* expert_row_offsets,
+    const void* row_tiles, const void* num_row_tiles, void* output,
+    int64_t max_row_tiles, int64_t N, int64_t K, int64_t bits,
+    int64_t block_size, int64_t element_size_bytes) {
+  return hip_matmul_nbits_wmma_grouped_bm(
+      stream, 64, A, a_row_ids, B, scales, bias, expert_row_offsets, row_tiles,
+      num_row_tiles, output, max_row_tiles, N, K, bits, block_size,
+      element_size_bytes);
 }
 
 /* fp16 GEMM kernel entry (for pre-dequantized B, FUSED_DQ=false) */

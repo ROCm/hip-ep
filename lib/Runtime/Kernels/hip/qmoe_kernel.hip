@@ -1500,6 +1500,17 @@ __device__ __forceinline__ bool row_tile_class_has(const RowTileClasses& rc,
   return count > rc.lo[cls] && (rc.hi[cls] < 0 || count <= rc.hi[cls]);
 }
 
+// Split mode: the class holding the rows still left takes the next tile, so
+// an expert's rows run as full tiles of the tallest class it reaches plus one
+// shorter tile for the remainder.
+__device__ __forceinline__ int row_tile_split_class(const RowTileClasses& rc,
+                                                    int left) {
+  for (int cls = 0; cls < rc.n; cls++)
+    if (row_tile_class_has(rc, cls, left)) return cls;
+  return -1;
+}
+
+template <bool SPLIT>
 __global__ void qmoe_build_row_tiles_kernel(
     const int32_t* __restrict__ expert_counts, int num_experts,
     RowTileClasses rc) {
@@ -1508,10 +1519,21 @@ __global__ void qmoe_build_row_tiles_kernel(
   for (int e = threadIdx.x; e < num_experts; e += blockDim.x) {
     const int c = expert_counts[e];
     counts[e] = c;
-    for (int cls = 0; cls < rc.n; cls++)
-      tile_base[cls * num_experts + e] =
-          row_tile_class_has(rc, cls, c) ? (c + rc.rows[cls] - 1) / rc.rows[cls]
-                                         : 0;
+    if constexpr (SPLIT) {
+      for (int cls = 0; cls < rc.n; cls++) tile_base[cls * num_experts + e] = 0;
+      for (int left = c; left > 0;) {
+        const int cls = row_tile_split_class(rc, left);
+        if (cls < 0) break;
+        tile_base[cls * num_experts + e]++;
+        left -= min(rc.rows[cls], left);
+      }
+    } else {
+      for (int cls = 0; cls < rc.n; cls++)
+        tile_base[cls * num_experts + e] =
+            row_tile_class_has(rc, cls, c)
+                ? (c + rc.rows[cls] - 1) / rc.rows[cls]
+                : 0;
+    }
   }
   __syncthreads();
   if (static_cast<int>(threadIdx.x) < rc.n) {
@@ -1527,6 +1549,19 @@ __global__ void qmoe_build_row_tiles_kernel(
   __syncthreads();
   for (int e = threadIdx.x; e < num_experts; e += blockDim.x) {
     const int c = counts[e];
+    if constexpr (SPLIT) {
+      for (int r0 = 0; r0 < c;) {
+        const int cls = row_tile_split_class(rc, c - r0);
+        if (cls < 0) break;
+        const int n = min(rc.rows[cls], c - r0);
+        int32_t* out = rc.tiles[cls] + 3 * tile_base[cls * num_experts + e]++;
+        out[0] = e;
+        out[1] = r0;
+        out[2] = n;
+        r0 += n;
+      }
+      continue;
+    }
     for (int cls = 0; cls < rc.n; cls++) {
       if (!row_tile_class_has(rc, cls, c)) continue;
       const int rows = rc.rows[cls];
@@ -1540,10 +1575,11 @@ __global__ void qmoe_build_row_tiles_kernel(
   }
 }
 
-extern "C" int hip_qmoe_build_row_tile_classes(
-    void* stream, const void* expert_counts, int64_t num_experts,
-    int64_t num_classes, const int64_t* lo, const int64_t* hi,
-    const int64_t* rows, void* const* tiles, void* num_tiles) {
+static int build_row_tile_classes(void* stream, const void* expert_counts,
+                                  int64_t num_experts, int64_t num_classes,
+                                  const int64_t* lo, const int64_t* hi,
+                                  const int64_t* rows, void* const* tiles,
+                                  void* num_tiles, bool split) {
   if (num_experts <= 0 || num_classes <= 0 ||
       num_classes > kMaxRowTileClasses || !lo || !hi || !rows || !tiles ||
       !num_tiles)
@@ -1565,15 +1601,39 @@ extern "C" int hip_qmoe_build_row_tile_classes(
       (num_classes + 1) * static_cast<size_t>(num_experts) * sizeof(int32_t);
   if (shmem > 65536) return -1;
   (void)hipGetLastError();
-  hipLaunchKernelGGL(qmoe_build_row_tiles_kernel, dim3(1), dim3(kBlock), shmem,
-                     s, static_cast<const int32_t*>(expert_counts),
-                     static_cast<int>(num_experts), rc);
+  if (split)
+    hipLaunchKernelGGL(qmoe_build_row_tiles_kernel<true>, dim3(1), dim3(kBlock),
+                       shmem, s, static_cast<const int32_t*>(expert_counts),
+                       static_cast<int>(num_experts), rc);
+  else
+    hipLaunchKernelGGL(qmoe_build_row_tiles_kernel<false>, dim3(1),
+                       dim3(kBlock), shmem, s,
+                       static_cast<const int32_t*>(expert_counts),
+                       static_cast<int>(num_experts), rc);
   hipError_t err = hipGetLastError();
   if (err != hipSuccess)
     fprintf(stderr,
             "[custom_kernels] hip_qmoe_build_row_tile_classes failed: %s\n",
             hipGetErrorString(err));
   return static_cast<int>(err);
+}
+
+extern "C" int hip_qmoe_build_row_tile_classes(
+    void* stream, const void* expert_counts, int64_t num_experts,
+    int64_t num_classes, const int64_t* lo, const int64_t* hi,
+    const int64_t* rows, void* const* tiles, void* num_tiles) {
+  return build_row_tile_classes(stream, expert_counts, num_experts,
+                                num_classes, lo, hi, rows, tiles, num_tiles,
+                                false);
+}
+
+extern "C" int hip_qmoe_build_row_tile_classes_split(
+    void* stream, const void* expert_counts, int64_t num_experts,
+    int64_t num_classes, const int64_t* lo, const int64_t* hi,
+    const int64_t* rows, void* const* tiles, void* num_tiles) {
+  return build_row_tile_classes(stream, expert_counts, num_experts,
+                                num_classes, lo, hi, rows, tiles, num_tiles,
+                                true);
 }
 
 // ===========================================================================

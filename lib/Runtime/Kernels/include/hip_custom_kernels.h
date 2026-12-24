@@ -3612,6 +3612,27 @@ HIP_KERNEL_API int hip_matmul_nbits_wmma_tiled_grouped_supported(
     int64_t N, int64_t K, int64_t bits, int64_t block_size,
     int64_t element_size_bytes);
 
+/* Double-buffered LDS 64x64x64 grouped expert GEMM (symmetric int4,
+ * block_size=32, K%64==0, fp16) for the 64-row tile class. */
+HIP_KERNEL_API int hip_matmul_nbits_wmma_grouped64(
+    void* stream, const void* A, const void* a_row_ids, const void* B,
+    const void* scales, const void* bias, const void* expert_row_offsets,
+    const void* row_tiles, const void* num_row_tiles, void* output,
+    int64_t max_row_tiles, int64_t N, int64_t K, int64_t bits,
+    int64_t block_size, int64_t element_size_bytes);
+
+HIP_KERNEL_API int hip_matmul_nbits_wmma_grouped_bm(
+    void* stream, int tile_rows, const void* A, const void* a_row_ids,
+    const void* B, const void* scales, const void* bias,
+    const void* expert_row_offsets, const void* row_tiles,
+    const void* num_row_tiles, void* output, int64_t max_row_tiles, int64_t N,
+    int64_t K, int64_t bits, int64_t block_size, int64_t element_size_bytes);
+
+/* 1 when hip_matmul_nbits_wmma_grouped64 accepts this shape, else 0. */
+HIP_KERNEL_API int hip_matmul_nbits_wmma_grouped64_supported(
+    int64_t N, int64_t K, int64_t bits, int64_t block_size,
+    int64_t element_size_bytes);
+
 /* W4A8 integer-dot-product (dp4a) GEMV for a single decode row (M==1).
  * Dynamically quantizes the fp16 activation row to per-group int8 (into
  * caller-owned scratch) and runs a `v_dot4_i32_iu8` (`__builtin_amdgcn_sudot4`)
@@ -4235,6 +4256,17 @@ HIP_KERNEL_API int hip_qmoe_bucket_tokens_ragged(
  * the class. Returns -1 when (num_classes + 1) * num_experts int32 exceed the
  * 64 KB of LDS the counts are staged in. */
 HIP_KERNEL_API int hip_qmoe_build_row_tile_classes(
+    void* stream, const void* expert_counts, int64_t num_experts,
+    int64_t num_classes, const int64_t* lo, const int64_t* hi,
+    const int64_t* rows, void* const* tiles, void* num_tiles);
+
+/* As hip_qmoe_build_row_tile_classes, but each tile goes to the class whose
+ * (lo, hi] holds the rows of the expert still left, so an expert runs as
+ * full tiles of the tallest class it reaches plus one shorter tile for the
+ * remainder; classes must not overlap and should cover every count. Capacity
+ * of tiles[c]: one tile per expert above lo[c] when hi[c] <= rows[c], else
+ * total_rows / rows[c] plus that number of experts. */
+HIP_KERNEL_API int hip_qmoe_build_row_tile_classes_split(
     void* stream, const void* expert_counts, int64_t num_experts,
     int64_t num_classes, const int64_t* lo, const int64_t* hi,
     const int64_t* rows, void* const* tiles, void* num_tiles);
