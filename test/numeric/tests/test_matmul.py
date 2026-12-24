@@ -113,6 +113,7 @@ class TestMatMul:
             ([1, 520], [520, 8]),
             ([1, 1, 2048], [2048, 256]),
             ([1, 1, 2048], [2048, 512]),
+            ([1, 1000], [1000, 512]),  # 2-lane layout, K ends in a partial step
             ([1, 1, 2048], [2048, 520]),  # above the one-row GEMV N cap
             ([1, 8192], [8192, 128]),
             ([1, 8200], [8200, 128]),  # above the one-row GEMV K cap
@@ -216,6 +217,31 @@ class TestMatMul:
         actual, expected = model_runner.run_sample(model, [x], reference="cpu")
         assert actual[0].shape == (rows, 1, n)
         compare_outputs(actual, expected, atol=1e-3)
+
+    @pytest.mark.parametrize(
+        "input_shape,weight_shape",
+        [
+            ([1, 1, 2048], [2048, 256]),  # Laguna-XS router
+            ([1, 1, 3072], [3072, 256]),  # Laguna-S router
+            ([1, 1, 4096], [4096, 128]),  # Mistral-Small-4 router
+            ([1, 1, 4096], [4096, 288]),  # Step-3.5-Flash router
+            ([1, 1, 2048], [2048, 64]),  # GLM-4.7-Flash router
+            ([1, 520], [520, 4]),
+            ([1, 1000], [1000, 256]),  # 2-lane layout, K ends in a partial step
+            ([1, 1, 2048], [2048, 260]),  # the last workgroup has one vector
+            ([1, 1, 2048], [2048, 516]),  # above the one-row GEMV N cap
+            ([1, 8200], [8200, 128]),  # above the one-row GEMV K cap
+        ],
+    )
+    def test_matmul_one_row_f32(self, model_runner, input_shape, weight_shape):
+        """One-row fp32 MatMul with a narrow weight, an fp32 MoE router's shape."""
+        model = _make_matmul_model(input_shape, weight_shape, np.float32)
+
+        rng = np.random.default_rng(42)
+        x = rng.uniform(-1, 1, input_shape).astype(np.float32)
+
+        actual, expected = model_runner.run_sample(model, [x], reference="cpu")
+        compare_outputs(actual, expected, atol=1e-4)
 
     @pytest.mark.parametrize("seq_len", SEQ_LENS)
     def test_matmul_qo_proj_llama_shape(self, model_runner, seq_len):

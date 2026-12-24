@@ -675,6 +675,8 @@ mlir::ModuleOp emitModule(mlir::MLIRContext &context,
         builder.getStringAttr(input.role == "state" ? "state" : "runtime"));
     function.setArgAttr(index, "ggml.source_kind",
                         builder.getStringAttr(input.role));
+    if (input.weight)
+      function.setArgAttr(index, "ggml.model_weight", builder.getUnitAttr());
   }
   for (size_t index = 0; index < graph.outputs.size(); ++index) {
     const capture::Output &output = graph.outputs[index];

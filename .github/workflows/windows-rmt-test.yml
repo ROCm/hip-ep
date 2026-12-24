@@ -36,6 +36,17 @@ on:
           success without running the models.
         type: boolean
         default: true
+      priority:
+        description: Use Strix-PQ for a pull request labelled ci-priority.
+        type: boolean
+        default: false
+      package_url:
+        description: >-
+          Artifactory URL of the gpu-test-package-rmt zip, set when build_rmt
+          ran on the self-hosted Windows-Build runner. Empty downloads the
+          gpu-test-package-rmt artifact of the run.
+        type: string
+        default: ""
 
 permissions:
   contents: read
@@ -44,7 +55,7 @@ permissions:
 jobs:
   performance:
     if: ${{ !inputs.docs_only && inputs.rmt_changed && github.event_name != 'merge_group' }}
-    runs-on: Strix
+    runs-on: &rmt_runner ${{ inputs.priority && 'Strix-PQ' || 'Strix' }}
     timeout-minutes: 120
     outputs:
       complete: ${{ steps.perf.outputs.complete == 'true' && !contains(steps.*.outcome, 'failure') }}
@@ -75,7 +86,7 @@ jobs:
       # only sign of it.
       - name: Download RMT GPU test package
         id: download
-        if: steps.clean.outcome == 'success'
+        if: steps.clean.outcome == 'success' && inputs.package_url == ''
         continue-on-error: true
         uses: actions/download-artifact@v4
         with:
@@ -83,6 +94,26 @@ jobs:
           pattern: gpu-test-package-rmt
           merge-multiple: true
           path: gpu-test-package-rmt
+
+      # A build on the self-hosted Windows-Build runner publishes the package
+      # to Artifactory instead (anonymous read). Windows' own curl.exe and
+      # tar.exe: bsdtar extracts zip archives, a Git for Windows tar does not.
+      - name: Download RMT GPU test package from Artifactory
+        id: download-url
+        if: steps.clean.outcome == 'success' && inputs.package_url != ''
+        continue-on-error: true
+        shell: pwsh
+        env:
+          PACKAGE_URL: ${{ inputs.package_url }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $zip = Join-Path $env:RUNNER_TEMP 'gpu-test-package-rmt.zip'
+          New-Item -ItemType Directory -Force -Path gpu-test-package-rmt | Out-Null
+          & "$env:SystemRoot\System32\curl.exe" -fSL --retry 3 --retry-delay 5 --connect-timeout 30 -o $zip $env:PACKAGE_URL
+          if ($LASTEXITCODE -ne 0) { throw "curl failed ($LASTEXITCODE) downloading $env:PACKAGE_URL" }
+          & "$env:SystemRoot\System32\tar.exe" -xf $zip -C gpu-test-package-rmt
+          if ($LASTEXITCODE -ne 0) { throw "tar failed ($LASTEXITCODE) extracting $zip" }
+          Remove-Item -LiteralPath $zip -Force
 
       - name: Run onnxruntime_perf_test (RMT, GPU)
         id: perf
@@ -101,7 +132,7 @@ jobs:
           }
           $pkg = Join-Path $PWD "gpu-test-package-rmt"
           $pkgBin = Join-Path $pkg "bin"
-          if ("${{ steps.download.outcome }}" -ne "success" -or
+          if ("${{ inputs.package_url == '' && steps.download.outcome || steps.download-url.outcome }}" -ne "success" -or
               -not (Test-Path -LiteralPath "$pkgBin\hipgpu.dll") -or
               -not (Test-Path -LiteralPath "$pkgBin\onnxruntime_perf_test.exe")) {
             throw "gpu-test-package-rmt is missing or incomplete. Check the build_rmt / build job."
@@ -273,6 +304,7 @@ jobs:
         shell: pwsh
         env:
           GH_TOKEN: ${{ github.token }}
+          RMT_RUNNER_LABEL: *rmt_runner
         run: |
           $ErrorActionPreference = "Continue"
           $threshold = [double]"${{ env.RMT_AVG_TIME_THRESHOLD }}"
@@ -342,7 +374,7 @@ jobs:
 
           $pct = "{0:F0}" -f ($threshold * 100)
           $summary = "## MorphiZen EP RMT Performance Results`n`n" +
-                     "**Runner:** ``Strix`` - rocMLIR path (``rocmlir|1``, ``HIPDNN_EP_ROCMLIR=1``)`n`n" +
+                     "**Runner:** ``$env:RMT_RUNNER_LABEL`` - rocMLIR path (``rocmlir|1``, ``HIPDNN_EP_ROCMLIR=1``)`n`n" +
                      "| Model | Avg Infer (ms) | main | Delta | Session (s) | 1st Infer (ms) | CPU% | Mem (MB) |`n" +
                      "|-------|----:|-----:|------:|----:|----:|----:|----:|`n" +
                      $rows +
