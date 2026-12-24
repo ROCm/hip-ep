@@ -352,7 +352,7 @@ if(HIPDNN_EP_BUILD_PYTORCH)
   add_subdirectory(lib/Frontend/PyTorch)
   # C ABI end-to-end test; needs a GPU, so it is absent in mock builds.
   if(BUILD_HIP_UNIT_TESTS)
-    add_subdirectory(test/pytorch)
+    add_subdirectory(test/lit/Frontend/PyTorch)
   endif()
 endif()
 

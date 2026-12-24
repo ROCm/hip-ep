@@ -104,6 +104,14 @@ void populateFrontendPatterns(RewritePatternSet &patterns,
   auto &context = *patterns.getContext();
   patterns.add<ConstantIntLowering, ConstantBoolLowering, IntListLowering,
                NoneLowering>(converter, &context);
+  hip::pytorch::populateActivationPatterns(patterns, converter);
+  hip::pytorch::populateArithmeticPatterns(patterns, converter);
+  hip::pytorch::populateConstantPatterns(patterns, converter);
+  hip::pytorch::populateCopyPatterns(patterns, converter);
+  hip::pytorch::populateElementwisePatterns(patterns, converter);
+  hip::pytorch::populateStaticScalarPatterns(patterns, converter);
+  hip::pytorch::populateCreationPatterns(patterns, converter);
+  hip::pytorch::populateTensorPatterns(patterns, converter);
 }
 
 class ConvertTorchToHipPass
