@@ -2,8 +2,7 @@
 // Licensed under the MIT License.
 
 // hip-fold-layer-norm folds a same-shape hip.add feeding a hip.rms_norm into
-// hip.skip_rms_norm {round_sum}: the separate add rounded its sum to the
-// element type, so the fused norm must normalize the rounded sum. It also
+// hip.skip_rms_norm {round_sum}, which keeps the bits of the two ops. It also
 // folds rms_norm(x) * swish(z) with a plain f32 SiLU into
 // hip.gated_rms_norm {silu}.
 
