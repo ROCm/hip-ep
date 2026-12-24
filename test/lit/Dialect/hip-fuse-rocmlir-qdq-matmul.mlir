@@ -489,7 +489,7 @@ func.func @main_graph(%ctx: !hip.context, %x: tensor<4x8xi8>)
 
 // The same rank-2 i8 matmul with normal scales converts to hip.quant_matmul.
 
-// CHECK-LABEL: func.func @mlir_{{[a-z0-9_]+}}
+// CHECK-LABEL: func.func @mlir_quant_matmul_{{[a-z0-9_]+}}
 // CHECK: hip.quant_matmul(%{{.*}}) ins(%{{.*}}, %{{.*}} : tensor<4x8xi8>, tensor<8x6xi8>) outs(%{{.*}} : tensor<4x6xi32>)
 // CHECK-LABEL: func.func @main_graph
 // CHECK-NOT: hip.matmul
