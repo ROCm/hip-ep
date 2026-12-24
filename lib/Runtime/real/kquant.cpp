@@ -1310,8 +1310,7 @@ int wrap_dense_weight_matmul(RuntimeState *state, int32_t op_state_slot,
     }
     return wrap_hipblasLtMatmul(state, op_state_slot, A, matrix, output, M, N,
                                 K, batch_count, HIPDNN_EP_DATATYPE_FLOAT,
-                                b_batch_stride,
-                                transA, transB);
+                                b_batch_stride, transA, transB);
   }());
 }
 
