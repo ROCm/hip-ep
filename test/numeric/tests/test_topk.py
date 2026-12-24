@@ -569,3 +569,176 @@ class TestTopK:
         x = _distinct_rows(rng, rows, axis_size)
         actual, expected = model_runner.run_sample(model, [x])
         compare_outputs(actual, expected, atol=0, rtol=0)
+
+
+def _assert_exact(actual, expected):
+    """Integer outputs must match bit for bit. compare_outputs works in float64
+    with a relative tolerance, which cannot tell 2**60 from 2**60 + 1."""
+    assert len(actual) == len(expected)
+    for act, exp in zip(actual, expected):
+        np.testing.assert_array_equal(act, exp)
+
+
+# uint16 is tested separately: ORT CPU has no uint16 TopK kernel.
+_INT_DTYPES = [np.int8, np.uint8, np.int16, np.int32, np.int64]
+
+
+class TestTopKInteger:
+    """Integer TopK has no device kernel: it runs on the host, comparing each
+    value exactly as int64 (a double key would round above 2**53)."""
+
+    @pytest.mark.parametrize("largest", [1, 0])
+    def test_topk_i64_values_differing_above_2_53(self, model_runner, largest):
+        base = 2**60
+        x = np.array(
+            [[base, base + 1, base - 1, base + 1, 0, -base, base + 2]], dtype=np.int64
+        )
+        model = _make_topk_model(
+            [1, x.shape[1]], 5, axis=1, largest=largest, sorted_=1, dtype=np.int64
+        )
+        actual, expected = model_runner.run_sample(model, [x])
+        _assert_exact(actual, expected)
+
+    @pytest.mark.parametrize("largest", [1, 0])
+    @pytest.mark.parametrize("dtype", _INT_DTYPES)
+    def test_topk_ties_keep_lowest_index(self, model_runner, dtype, largest):
+        x = np.array([[3, 1, 3, 2, 3, 1, 2, 3], [5, 5, 5, 5, 0, 0, 0, 0]], dtype=dtype)
+        model = _make_topk_model(
+            list(x.shape), 5, axis=1, largest=largest, sorted_=1, dtype=dtype
+        )
+        actual, expected = model_runner.run_sample(model, [x])
+        _assert_exact(actual, expected)
+
+    @pytest.mark.parametrize("largest", [1, 0])
+    def test_topk_i32_non_last_axis(self, model_runner, largest):
+        tied = (np.arange(10, dtype=np.int32) // 2) - 2
+        x = np.stack((tied, np.roll(tied, 3), -tied), axis=1)
+        model = _make_topk_model(
+            list(x.shape), 6, axis=0, largest=largest, sorted_=1, dtype=np.int32
+        )
+        actual, expected = model_runner.run_sample(model, [x])
+        _assert_exact(actual, expected)
+
+    @pytest.mark.parametrize("largest", [1, 0])
+    def test_topk_i32_extremes(self, model_runner, largest):
+        info = np.iinfo(np.int32)
+        x = np.array([[info.min, -1, 0, info.max, 1, info.min, info.max]], np.int32)
+        model = _make_topk_model(
+            list(x.shape), 4, axis=1, largest=largest, sorted_=1, dtype=np.int32
+        )
+        actual, expected = model_runner.run_sample(model, [x])
+        _assert_exact(actual, expected)
+
+    @pytest.mark.parametrize("largest", [1, 0])
+    def test_topk_negative_i8(self, model_runner, largest):
+        x = np.array([[-128, -1, 0, 127, -100, 100, -1, 5]], dtype=np.int8)
+        model = _make_topk_model(
+            list(x.shape), 5, axis=1, largest=largest, sorted_=1, dtype=np.int8
+        )
+        actual, expected = model_runner.run_sample(model, [x])
+        _assert_exact(actual, expected)
+
+    @pytest.mark.parametrize("largest", [1, 0])
+    def test_topk_u8_above_127(self, model_runner, largest):
+        x = np.array([[0, 127, 128, 200, 255, 129, 128, 1]], dtype=np.uint8)
+        model = _make_topk_model(
+            list(x.shape), 5, axis=1, largest=largest, sorted_=1, dtype=np.uint8
+        )
+        actual, expected = model_runner.run_sample(model, [x])
+        _assert_exact(actual, expected)
+
+    @pytest.mark.parametrize("largest", [1, 0])
+    def test_topk_u16_above_32767(self, model_runner, largest):
+        # The reference casts to int64 around an int64 TopK, so the expected
+        # order is the unsigned one, and a signed 16-bit load would differ.
+        x = np.array(
+            [[0, 32767, 32768, 65535, 40000, 32768, 65535, 1, 40000, 65534]],
+            dtype=np.uint16,
+        )
+        model = _make_topk_model(
+            list(x.shape), 6, axis=1, largest=largest, sorted_=1, dtype=np.uint16
+        )
+        reference = _make_u16_reference_model(list(x.shape), 6, 1, largest)
+        actual, expected = model_runner.run_sample(
+            model, [x], reference_model=reference
+        )
+        _assert_exact(actual, expected)
+
+    @pytest.mark.parametrize("largest", [1, 0])
+    def test_topk_u16_large_row_ties(self, model_runner, largest):
+        rng = np.random.default_rng(2093)
+        x = rng.integers(30000, 36000, size=(3, 700), dtype=np.uint16)
+        model = _make_topk_model(
+            list(x.shape), 300, axis=1, largest=largest, sorted_=1, dtype=np.uint16
+        )
+        reference = _make_u16_reference_model(list(x.shape), 300, 1, largest)
+        actual, expected = model_runner.run_sample(
+            model, [x], reference_model=reference
+        )
+        _assert_exact(actual, expected)
+
+    @pytest.mark.parametrize("largest", [1, 0])
+    @pytest.mark.parametrize("dtype", [np.int32, np.int64])
+    @pytest.mark.parametrize("k", [257, 600])
+    def test_topk_k_above_256(self, model_runner, dtype, k, largest):
+        # Many ties across a 1500-wide row exercise the partial sort.
+        rng = np.random.default_rng(257)
+        x = rng.integers(-400, 400, size=(2, 1500)).astype(dtype)
+        model = _make_topk_model(
+            list(x.shape), k, axis=1, largest=largest, sorted_=1, dtype=dtype
+        )
+        actual, expected = model_runner.run_sample(model, [x])
+        _assert_exact(actual, expected)
+
+    @pytest.mark.parametrize("largest", [1, 0])
+    @pytest.mark.parametrize("axis", [0, 1, 2])
+    def test_topk_i64_rank3_axes(self, model_runner, axis, largest):
+        rng = np.random.default_rng(64 + axis)
+        # Ties and values differing by 1 above 2**53, along every axis.
+        sign = rng.choice(np.array([-1, 1], dtype=np.int64), size=(5, 40, 6))
+        x = sign * (2**60 + rng.integers(0, 4, size=(5, 40, 6), dtype=np.int64))
+        model = _make_topk_model(
+            list(x.shape), 4, axis=axis, largest=largest, sorted_=1, dtype=np.int64
+        )
+        actual, expected = model_runner.run_sample(model, [x])
+        _assert_exact(actual, expected)
+
+    @pytest.mark.parametrize("largest", [1, 0])
+    def test_topk_i64_rank3_non_last_axis_large_k(self, model_runner, largest):
+        rng = np.random.default_rng(300)
+        x = rng.integers(-50, 50, size=(3, 900, 2)).astype(np.int64)
+        model = _make_topk_model(
+            list(x.shape), 300, axis=1, largest=largest, sorted_=1, dtype=np.int64
+        )
+        actual, expected = model_runner.run_sample(model, [x])
+        _assert_exact(actual, expected)
+
+
+def _make_u16_reference_model(x_shape, k, axis, largest):
+    """uint16 TopK through int64, which ORT CPU supports."""
+    out_shape = list(x_shape)
+    out_shape[axis] = k
+    X = helper.make_tensor_value_info("x", np_to_onnx_type(np.uint16), list(x_shape))
+    values = helper.make_tensor_value_info(
+        "values", np_to_onnx_type(np.uint16), out_shape
+    )
+    indices = helper.make_tensor_value_info(
+        "indices", np_to_onnx_type(np.int64), out_shape
+    )
+    k_init = numpy_helper.from_array(np.array([k], dtype=np.int64), name="k")
+    int64 = np_to_onnx_type(np.int64)
+    nodes = [
+        helper.make_node("Cast", ["x"], ["x64"], to=int64),
+        helper.make_node(
+            "TopK",
+            ["x64", "k"],
+            ["values64", "indices"],
+            axis=axis,
+            largest=largest,
+            sorted=1,
+        ),
+        helper.make_node(
+            "Cast", ["values64"], ["values"], to=np_to_onnx_type(np.uint16)
+        ),
+    ]
+    return make_model_from_nodes(nodes, [X], [values, indices], initializers=[k_init])

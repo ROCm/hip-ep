@@ -6,9 +6,9 @@
 // hip.quantize_q8_1, hip.skip_rms_norm_q8_1, hip.kquant_matmul,
 // hip.kquant_matmul_q8_1, hip.kquant_swiglu_q8_1 and the routed
 // hip.kquant_mul_mat_id_* to their runtime wrappers
-// (lib/Runtime/real/kquant.cpp), hip.moe_route to moe_route.cpp's. Row-major
-// operands go as bare pointers; the leading dimensions are folded into a batch
-// count.
+// (lib/Runtime/real/kquant.cpp), hip.moe_route to moe_route.cpp's and
+// hip.token_major_gqa to token_major_gqa.cpp's. Row-major operands go as bare
+// pointers; the leading dimensions are folded into a batch count.
 
 #include "HipToLLVMUtils.h"
 
@@ -264,6 +264,15 @@ static Value pointerArray(ConversionPatternRewriter &rewriter, Location loc,
 /// The row pointers, vector pointers and output pointers as stack arrays,
 /// the code as a constant global, the rows (the first output's leading
 /// extents) and K.
+/// Bit i set when the row program's rows[i] holds F16 values.
+int64_t halfRowsMask(RowProgramOp op) {
+  int64_t mask = 0;
+  for (auto [index, row] : llvm::enumerate(op.getRows()))
+    if (cast<ShapedType>(row.getType()).getElementType().isF16())
+      mask |= int64_t{1} << index;
+  return mask;
+}
+
 struct RowProgramOpLowering : public ConvertOpToLLVMPattern<RowProgramOp> {
   using ConvertOpToLLVMPattern::ConvertOpToLLVMPattern;
 
@@ -312,7 +321,8 @@ struct RowProgramOpLowering : public ConvertOpToLLVMPattern<RowProgramOp> {
                         createI64(rewriter, loc, outputs.size()),
                         createI64(rewriter, loc, op.getCode().size() / 4),
                         createI64(rewriter, loc, op.getRegisters()), rowCount,
-                        createI64(rewriter, loc, op.getK())},
+                        createI64(rewriter, loc, op.getK()),
+                        createI64(rewriter, loc, halfRowsMask(op))},
                        rewriter);
   }
 };
@@ -677,72 +687,6 @@ struct GatedDeltaNetGgmlCacheOpLowering
   }
 };
 
-/// The output's extents, the offset and strides, and the elements' bytes.
-struct StridedGatherOpLowering
-    : public ConvertOpToLLVMPattern<StridedGatherOp> {
-  using ConvertOpToLLVMPattern::ConvertOpToLLVMPattern;
-
-  LogicalResult
-  matchAndRewrite(StridedGatherOp op, OpAdaptor adaptor,
-                  ConversionPatternRewriter &rewriter) const override {
-    Location loc = op.getLoc();
-    auto outputType = cast<MemRefType>(op.getOutput().getType());
-    SmallVector<Value> scalars{
-        createI64(rewriter, loc,
-                  outputType.getElementType().getIntOrFloatBitWidth() / 8)};
-    for (Value extent :
-         getDimensions(outputType, adaptor.getOutput(), rewriter, loc))
-      scalars.push_back(extent);
-    scalars.push_back(adaptor.getOffset());
-    for (Value stride : adaptor.getStrides())
-      scalars.push_back(stride);
-    return callWrapper(op, kWrapStridedGather, adaptor.getCtx(),
-                       {adaptor.getSource(), adaptor.getOutput()}, scalars,
-                       rewriter);
-  }
-};
-
-/// The rows are the logits' leading extents folded; the experts their last.
-struct MoeRouteOpLowering : public ConvertOpToLLVMPattern<MoeRouteOp> {
-  using ConvertOpToLLVMPattern::ConvertOpToLLVMPattern;
-
-  LogicalResult
-  matchAndRewrite(MoeRouteOp op, OpAdaptor adaptor,
-                  ConversionPatternRewriter &rewriter) const override {
-    Location loc = op.getLoc();
-    auto logitsType = cast<MemRefType>(op.getLogits().getType());
-    const int64_t rank = logitsType.getRank();
-    Value rows = createI64(rewriter, loc, 1);
-    for (int64_t dimension : llvm::seq<int64_t>(rank - 1))
-      rows = LLVM::MulOp::create(rewriter, loc, rows,
-                                 getMemRefDimSize(logitsType, dimension,
-                                                  adaptor.getLogits(), rewriter,
-                                                  loc));
-    auto f32 = [&](FloatAttr value) -> Value {
-      return LLVM::ConstantOp::create(rewriter, loc, rewriter.getF32Type(),
-                                      value);
-    };
-    return callWrapper(
-        op, kWrapMoeRoute, adaptor.getCtx(),
-        {adaptor.getLogits(), adaptor.getOutputs()[0], adaptor.getOutputs()[1]},
-        {rows, createI64(rewriter, loc, logitsType.getDimSize(rank - 1)),
-         createI64(rewriter, loc, op.getK()),
-         createI64(rewriter, loc,
-                   op.getGate() == "softmax"   ? HIP_MOE_ROUTE_GATE_SOFTMAX
-                   : op.getGate() == "sigmoid" ? HIP_MOE_ROUTE_GATE_SIGMOID
-                                               : HIP_MOE_ROUTE_GATE_NONE),
-         f32(op.getDenominatorFloorAttr()),
-         createI64(rewriter, loc, op.getDelayedSoftmax() ? 1 : 0),
-         f32(op.getScaleAttr()),
-         createI64(rewriter, loc, op.getAdditiveFloor() ? 1 : 0),
-         // (The bias is the sigmoid gate's only.)
-         op.getBias()
-             ? extractContiguousMemRefPtr(adaptor.getBias(), rewriter, loc)
-             : LLVM::ZeroOp::create(rewriter, loc, getPtrType()).getResult()},
-        rewriter);
-  }
-};
-
 /// The rows of states, the sequences and tokens, the heads and their width,
 /// the groups and the state width.
 struct SsmScanOpLowering : public ConvertOpToLLVMPattern<SsmScanOp> {
@@ -797,9 +741,283 @@ struct SsmScanOpLowering : public ConvertOpToLLVMPattern<SsmScanOp> {
   }
 };
 
+/// The tokens are x's third extent, the channels its fourth.
+struct SsmConvGgmlCacheOpLowering
+    : public ConvertOpToLLVMPattern<SsmConvGgmlCacheOp> {
+  using ConvertOpToLLVMPattern::ConvertOpToLLVMPattern;
+
+  LogicalResult
+  matchAndRewrite(SsmConvGgmlCacheOp op, OpAdaptor adaptor,
+                  ConversionPatternRewriter &rewriter) const override {
+    Location loc = op.getLoc();
+    auto xType = cast<MemRefType>(op.getX().getType());
+    return callWrapper(
+        op, kWrapSsmConvGgmlCache, adaptor.getCtx(),
+        {adaptor.getX(), adaptor.getWeights(), adaptor.getState(),
+         adaptor.getOutputs()[0], adaptor.getOutputs()[1]},
+        {getMemRefDimSize(xType, 2, adaptor.getX(), rewriter, loc),
+         createI64(rewriter, loc, xType.getDimSize(3)),
+         createI64(rewriter, loc, op.getKernelSize()),
+         createI64(rewriter, loc, op.getActivation() == "silu" ? 1 : 0),
+         optionalPointer(op.getBias(), adaptor.getBias(), rewriter, loc)},
+        rewriter);
+  }
+};
+
+/// The norm's width (0 without one), as hip.set_rows and hip.head_norm_rope
+/// hand it on.
+Value normWidth(Value norm, ConversionPatternRewriter &rewriter, Location loc) {
+  return createI64(rewriter, loc,
+                   norm ? cast<MemRefType>(norm.getType()).getNumElements()
+                        : 0);
+}
+
+/// T the rows', W their width, C the state's rows; the state's and the
+/// indices' element sizes, and the head transform's knobs.
+struct SetRowsOpLowering : public ConvertOpToLLVMPattern<SetRowsOp> {
+  using ConvertOpToLLVMPattern::ConvertOpToLLVMPattern;
+
+  LogicalResult
+  matchAndRewrite(SetRowsOp op, OpAdaptor adaptor,
+                  ConversionPatternRewriter &rewriter) const override {
+    Location loc = op.getLoc();
+    auto rowsType = cast<MemRefType>(op.getRows().getType());
+    auto outputType = cast<MemRefType>(op.getOutput().getType());
+    auto indicesType = cast<MemRefType>(op.getIndices().getType());
+    return callWrapper(
+        op, kWrapSetRows, adaptor.getCtx(),
+        {adaptor.getRows(), adaptor.getIndices(), adaptor.getDestination(),
+         adaptor.getOutput()},
+        {getMemRefDimSize(rowsType, 0, adaptor.getRows(), rewriter, loc),
+         createI64(rewriter, loc, rowsType.getDimSize(1)),
+         getMemRefDimSize(outputType, 0, adaptor.getOutput(), rewriter, loc),
+         createI64(rewriter, loc, outputType.getElementType().isF16() ? 2 : 4),
+         createI64(rewriter, loc,
+                   indicesType.getElementType().isInteger(32) ? 4 : 8),
+         optionalPointer(op.getCos(), adaptor.getCos(), rewriter, loc),
+         optionalPointer(op.getSin(), adaptor.getSin(), rewriter, loc),
+         optionalPointer(op.getNorm(), adaptor.getNorm(), rewriter, loc),
+         normWidth(op.getNorm(), rewriter, loc),
+         f32Constant(op.getEpsilonAttr(), rewriter, loc),
+         createI64(rewriter, loc, op.getInterleaved()),
+         createI64(rewriter, loc, op.getRopeHeads()),
+         createI64(rewriter, loc, op.getRotaryDim())},
+        rewriter);
+  }
+};
+
+struct HeadNormRopeOpLowering : public ConvertOpToLLVMPattern<HeadNormRopeOp> {
+  using ConvertOpToLLVMPattern::ConvertOpToLLVMPattern;
+
+  LogicalResult
+  matchAndRewrite(HeadNormRopeOp op, OpAdaptor adaptor,
+                  ConversionPatternRewriter &rewriter) const override {
+    Location loc = op.getLoc();
+    auto rowsType = cast<MemRefType>(op.getRows().getType());
+    return callWrapper(
+        op, kWrapHeadNormRope, adaptor.getCtx(),
+        {adaptor.getRows(), adaptor.getOutput()},
+        {getMemRefDimSize(rowsType, 0, adaptor.getRows(), rewriter, loc),
+         createI64(rewriter, loc, rowsType.getDimSize(1)),
+         optionalPointer(op.getCos(), adaptor.getCos(), rewriter, loc),
+         optionalPointer(op.getSin(), adaptor.getSin(), rewriter, loc),
+         optionalPointer(op.getNorm(), adaptor.getNorm(), rewriter, loc),
+         normWidth(op.getNorm(), rewriter, loc),
+         f32Constant(op.getEpsilonAttr(), rewriter, loc),
+         f32Constant(op.getScaleAttr(), rewriter, loc),
+         createI64(rewriter, loc, op.getInterleaved()),
+         createI64(rewriter, loc, op.getRopeHeads()),
+         createI64(rewriter, loc, op.getRotaryDim())},
+        rewriter);
+  }
+};
+
+/// The tokens are the packed rows' third extent.
+struct GatedDeltaNetGgmlPackedOpLowering
+    : public ConvertOpToLLVMPattern<GatedDeltaNetGgmlPackedOp> {
+  using ConvertOpToLLVMPattern::ConvertOpToLLVMPattern;
+
+  LogicalResult
+  matchAndRewrite(GatedDeltaNetGgmlPackedOp op, OpAdaptor adaptor,
+                  ConversionPatternRewriter &rewriter) const override {
+    Location loc = op.getLoc();
+    auto qkvType = cast<MemRefType>(op.getQkv().getType());
+    return callWrapper(
+        op, kWrapGatedDeltaNetGgmlPacked, adaptor.getCtx(),
+        {adaptor.getQkv(), adaptor.getAlpha(), adaptor.getBeta(),
+         adaptor.getDtBias(), adaptor.getA(), adaptor.getState(),
+         adaptor.getOutputs()[0], adaptor.getOutputs()[1]},
+        {getMemRefDimSize(qkvType, 2, adaptor.getQkv(), rewriter, loc),
+         createI64(rewriter, loc, op.getHeadsQk()),
+         createI64(rewriter, loc, op.getHeadsV()),
+         createI64(rewriter, loc, op.getHeadSize()),
+         LLVM::ConstantOp::create(rewriter, loc, rewriter.getF32Type(),
+                                  op.getNormEpsilonAttr())},
+        rewriter);
+  }
+};
+
+/// Rows, cells, picks, and the scores', blocks' and extra cells' extents (0
+/// for an absent one).
+/// The tokens are q's second extent, the keys k's; the heads and width q's
+/// last two, static.
+struct LightningIndexerOpLowering
+    : public ConvertOpToLLVMPattern<LightningIndexerOp> {
+  using ConvertOpToLLVMPattern::ConvertOpToLLVMPattern;
+
+  LogicalResult
+  matchAndRewrite(LightningIndexerOp op, OpAdaptor adaptor,
+                  ConversionPatternRewriter &rewriter) const override {
+    Location loc = op.getLoc();
+    auto qType = cast<MemRefType>(op.getQ().getType());
+    auto kType = cast<MemRefType>(op.getK().getType());
+    auto maskType = cast<MemRefType>(op.getMask().getType());
+    return callWrapper(
+        op, kWrapLightningIndexer, adaptor.getCtx(),
+        {adaptor.getQ(), adaptor.getK(), adaptor.getWeights(),
+         adaptor.getMask(), adaptor.getOutput()},
+        {getMemRefDimSize(qType, 1, adaptor.getQ(), rewriter, loc),
+         createI64(rewriter, loc, qType.getDimSize(2)),
+         createI64(rewriter, loc, qType.getDimSize(3)),
+         getMemRefDimSize(kType, 1, adaptor.getK(), rewriter, loc),
+         getMemRefDimSize(maskType, 2, adaptor.getMask(), rewriter, loc),
+         createI64(rewriter, loc, kType.getElementType().isF16() ? 2 : 4),
+         createI64(rewriter, loc, maskType.getElementType().isF16() ? 2 : 4)},
+        rewriter);
+  }
+};
+
+/// The rows are the input's leading extents folded; N and k the last of the
+/// input's and the output's.
+struct SelectTopKOpLowering : public ConvertOpToLLVMPattern<SelectTopKOp> {
+  using ConvertOpToLLVMPattern::ConvertOpToLLVMPattern;
+
+  LogicalResult
+  matchAndRewrite(SelectTopKOp op, OpAdaptor adaptor,
+                  ConversionPatternRewriter &rewriter) const override {
+    Location loc = op.getLoc();
+    auto inputType = cast<MemRefType>(op.getInput().getType());
+    auto outputType = cast<MemRefType>(op.getOutput().getType());
+    const int64_t rank = inputType.getRank();
+    Value rows = createI64(rewriter, loc, 1);
+    for (int64_t dimension : llvm::seq<int64_t>(rank - 1))
+      rows = LLVM::MulOp::create(rewriter, loc, rows,
+                                 getMemRefDimSize(inputType, dimension,
+                                                  adaptor.getInput(), rewriter,
+                                                  loc));
+    return callWrapper(op, kWrapSelectTopK, adaptor.getCtx(),
+                       {adaptor.getInput(), adaptor.getOutput()},
+                       {rows,
+                        getMemRefDimSize(inputType, rank - 1,
+                                         adaptor.getInput(), rewriter, loc),
+                        getMemRefDimSize(outputType, rank - 1,
+                                         adaptor.getOutput(), rewriter, loc)},
+                       rewriter);
+  }
+};
+
+struct TopKMaskOpLowering : public ConvertOpToLLVMPattern<TopKMaskOp> {
+  using ConvertOpToLLVMPattern::ConvertOpToLLVMPattern;
+
+  LogicalResult
+  matchAndRewrite(TopKMaskOp op, OpAdaptor adaptor,
+                  ConversionPatternRewriter &rewriter) const override {
+    Location loc = op.getLoc();
+    auto dimension = [&](Value value, Value descriptor, int64_t index) {
+      if (!value)
+        return createI64(rewriter, loc, 0);
+      return getMemRefDimSize(cast<MemRefType>(value.getType()), index,
+                              descriptor, rewriter, loc);
+    };
+    auto outputType = cast<MemRefType>(op.getOutput().getType());
+    return callWrapper(
+        op, kWrapTopKMask, adaptor.getCtx(),
+        {adaptor.getMask(), adaptor.getTopK(), adaptor.getOutput()},
+        {dimension(op.getOutput(), adaptor.getOutput(), 0),
+         dimension(op.getOutput(), adaptor.getOutput(), 1),
+         dimension(op.getMask(), adaptor.getMask(), 0),
+         dimension(op.getTopK(), adaptor.getTopK(), 1),
+         optionalPointer(op.getScore(), adaptor.getScore(), rewriter, loc),
+         dimension(op.getScore(), adaptor.getScore(), 1),
+         optionalPointer(op.getBlocks(), adaptor.getBlocks(), rewriter, loc),
+         dimension(op.getBlocks(), adaptor.getBlocks(), 0),
+         dimension(op.getBlocks(), adaptor.getBlocks(), 1),
+         optionalPointer(op.getExtra(), adaptor.getExtra(), rewriter, loc),
+         dimension(op.getExtra(), adaptor.getExtra(), 1),
+         createI64(rewriter, loc, outputType.getElementType().isF16() ? 2 : 4)},
+        rewriter);
+  }
+};
+
+/// The rows are the logits' leading extents folded; the experts their last.
+struct MoeRouteOpLowering : public ConvertOpToLLVMPattern<MoeRouteOp> {
+  using ConvertOpToLLVMPattern::ConvertOpToLLVMPattern;
+
+  LogicalResult
+  matchAndRewrite(MoeRouteOp op, OpAdaptor adaptor,
+                  ConversionPatternRewriter &rewriter) const override {
+    Location loc = op.getLoc();
+    auto logitsType = cast<MemRefType>(op.getLogits().getType());
+    const int64_t rank = logitsType.getRank();
+    Value rows = createI64(rewriter, loc, 1);
+    for (int64_t dimension : llvm::seq<int64_t>(rank - 1))
+      rows = LLVM::MulOp::create(rewriter, loc, rows,
+                                 getMemRefDimSize(logitsType, dimension,
+                                                  adaptor.getLogits(), rewriter,
+                                                  loc));
+    auto f32 = [&](FloatAttr value) -> Value {
+      return LLVM::ConstantOp::create(rewriter, loc, rewriter.getF32Type(),
+                                      value);
+    };
+    return callWrapper(
+        op, kWrapMoeRoute, adaptor.getCtx(),
+        {adaptor.getLogits(), adaptor.getOutputs()[0], adaptor.getOutputs()[1]},
+        {rows, createI64(rewriter, loc, logitsType.getDimSize(rank - 1)),
+         createI64(rewriter, loc, op.getK()),
+         createI64(rewriter, loc,
+                   op.getGate() == "softmax"   ? HIP_MOE_ROUTE_GATE_SOFTMAX
+                   : op.getGate() == "sigmoid" ? HIP_MOE_ROUTE_GATE_SIGMOID
+                                               : HIP_MOE_ROUTE_GATE_NONE),
+         f32(op.getDenominatorFloorAttr()),
+         createI64(rewriter, loc, op.getDelayedSoftmax() ? 1 : 0),
+         f32(op.getScaleAttr()),
+         createI64(rewriter, loc, op.getAdditiveFloor() ? 1 : 0),
+         // (The bias is the sigmoid gate's only.)
+         op.getBias()
+             ? extractContiguousMemRefPtr(adaptor.getBias(), rewriter, loc)
+             : LLVM::ZeroOp::create(rewriter, loc, getPtrType()).getResult()},
+        rewriter);
+  }
+};
+
+/// The output's extents, the offset and strides, and the elements' bytes.
+struct StridedGatherOpLowering
+    : public ConvertOpToLLVMPattern<StridedGatherOp> {
+  using ConvertOpToLLVMPattern::ConvertOpToLLVMPattern;
+
+  LogicalResult
+  matchAndRewrite(StridedGatherOp op, OpAdaptor adaptor,
+                  ConversionPatternRewriter &rewriter) const override {
+    Location loc = op.getLoc();
+    auto outputType = cast<MemRefType>(op.getOutput().getType());
+    SmallVector<Value> scalars{
+        createI64(rewriter, loc,
+                  outputType.getElementType().getIntOrFloatBitWidth() / 8)};
+    for (Value extent :
+         getDimensions(outputType, adaptor.getOutput(), rewriter, loc))
+      scalars.push_back(extent);
+    scalars.push_back(adaptor.getOffset());
+    for (Value stride : adaptor.getStrides())
+      scalars.push_back(stride);
+    return callWrapper(op, kWrapStridedGather, adaptor.getCtx(),
+                       {adaptor.getSource(), adaptor.getOutput()}, scalars,
+                       rewriter);
+  }
+};
+
 // The cache shape gives C, G and D; the query B, S and H; the mask's batch is
 // 1 or B. The mask's and the output's S go along for the wrapper to check
-// against the query's.
+// against the query's. Without max_visible the bound is 0: none.
 struct TokenMajorGqaOpLowering
     : public ConvertOpToLLVMPattern<TokenMajorGqaOp> {
   using ConvertOpToLLVMPattern::ConvertOpToLLVMPattern;
@@ -848,7 +1066,9 @@ struct TokenMajorGqaOpLowering
          dim(outputType, 1, adaptor.getOutput()),
          LLVM::ConstantOp::create(rewriter, loc, rewriter.getF32Type(),
                                   op.getScaleAttr()),
-         writtenRowsPointer, writtenRowCount, sinksPointer},
+         writtenRowsPointer, writtenRowCount, sinksPointer,
+         op.getMaxVisible() ? adaptor.getMaxVisible()
+                            : createI64(rewriter, loc, 0)},
         rewriter);
   }
 };
@@ -857,6 +1077,10 @@ struct TokenMajorGqaOpLowering
 
 void populateKQuantLoweringPatterns(const LLVMTypeConverter &converter,
                                     RewritePatternSet &patterns) {
+  patterns
+      .add<GatedDeltaNetGgmlPackedOpLowering, LightningIndexerOpLowering,
+           SelectTopKOpLowering, TopKMaskOpLowering, SsmConvGgmlCacheOpLowering,
+           SetRowsOpLowering, HeadNormRopeOpLowering>(converter);
   patterns
       .add<QuantizeQ8_1OpLowering, SkipRmsNormQ8_1OpLowering,
            KQuantMatmulOpLowering, KQuantMatmulQ8_1OpLowering,
