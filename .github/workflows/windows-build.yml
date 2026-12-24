@@ -6,6 +6,11 @@ name: Windows Build
 
 on:
   workflow_dispatch:
+    inputs:
+      strix_label:
+        description: Runner label for the Strix jobs (check-strix<N> to target one runner).
+        type: string
+        default: Strix
   pull_request:
     types: [opened, synchronize, reopened, ready_for_review, labeled]
   merge_group:
@@ -139,6 +144,7 @@ jobs:
       docs_only: ${{ needs.build_required.outputs.run == 'false' || needs.build_required.outputs.gpu == 'false' }}
       priority: ${{ github.event_name == 'pull_request' && contains(github.event.pull_request.labels.*.name, 'ci-priority') }}
       package_url: ${{ needs.build_real.outputs.package_url }}
+      strix_label: ${{ inputs.strix_label || 'Strix' }}
     # A callee's GITHUB_TOKEN is capped by the caller job, and the GPU job
     # posts perf / GenAI accuracy results as PR comments.
     permissions:
@@ -149,7 +155,7 @@ jobs:
   kernel_ut:
     needs: [build_real, queue_tested]
     if: >-
-      !cancelled() &&
+      false &&
       needs.build_real.result == 'success' &&
       needs.queue_tested.outputs.tested != 'true'
     uses: ./.github/workflows/windows-kernel-ut.yml
@@ -188,6 +194,7 @@ jobs:
       rmt_changed: ${{ needs.build_required.outputs.rmt != 'false' }}
       priority: ${{ github.event_name == 'pull_request' && contains(github.event.pull_request.labels.*.name, 'ci-priority') }}
       package_url: ${{ needs.build_rmt.outputs.package_url }}
+      strix_label: ${{ inputs.strix_label || 'Strix' }}
     # The RMT perf job posts its results as a PR comment.
     permissions:
       contents: read

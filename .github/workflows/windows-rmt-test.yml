@@ -24,6 +24,10 @@ name: Windows RMT Test
 on:
   workflow_call:
     inputs:
+      strix_label:
+        description: Runner label for the Strix jobs (check-strix<N> to target one runner).
+        type: string
+        default: Strix
       docs_only:
         description: >-
           Record success without running the models. Set when the diff cannot
@@ -55,7 +59,7 @@ permissions:
 jobs:
   performance:
     if: ${{ !inputs.docs_only && inputs.rmt_changed && github.event_name != 'merge_group' }}
-    runs-on: &rmt_runner ${{ inputs.priority && 'Strix-PQ' || 'Strix' }}
+    runs-on: &rmt_runner ${{ inputs.priority && 'Strix-PQ' || inputs.strix_label }}
     timeout-minutes: 120
     outputs:
       complete: ${{ steps.perf.outputs.complete == 'true' && !contains(steps.*.outcome, 'failure') }}
