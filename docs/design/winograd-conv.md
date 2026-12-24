@@ -162,7 +162,7 @@ group 1, in the function's entry block, with 32-bit addressable input, output
 and filter store. It stays on rocMLIR when its input is an upsample,
 transpose, reshape or slice (which the rocMLIR conv reads as a view), or when
 every reader of its result is a `tensor.extract_slice` (a sibling group merged
-by `hip-merge-sibling-matmuls`, whose slices rocMLIR reads in place).
+by `hip-rocmlir-merge-sibling-anchors`, whose slices rocMLIR reads in place).
 
 The gate (`isProfitable` in `lib/RocMlir/Transforms/WinogradConv.cpp`)
 decides whether Winograd beats the tuned rocMLIR conv: a channel/spatial-size
