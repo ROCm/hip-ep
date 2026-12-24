@@ -630,8 +630,8 @@ int wrap_geglu(RuntimeState *state, void *input, void *output, int64_t rows,
 
 // The same flat shape contract as wrap_swiglu, with FP32 intermediates.
 int wrap_swiglu_promoted(RuntimeState *state, void *gate, void *up,
-                         void *output, int64_t num_elements,
-                         int64_t data_type) {
+                         void *output, int64_t num_elements, int64_t data_type,
+                         int32_t round_before_cast) {
   OP_PROFILE(
       "swiglu_promoted",
       [&] { return std::string("n=") + std::to_string(num_elements); }, state);
@@ -641,7 +641,8 @@ int wrap_swiglu_promoted(RuntimeState *state, void *gate, void *up,
     return -1;
   }
   return hip_swiglu_promoted(hipdnn_ep_state_get_stream(state), gate, up,
-                             output, num_elements, HIP_DTYPE_FLOAT16);
+                             output, num_elements, HIP_DTYPE_FLOAT16,
+                             round_before_cast);
 }
 
 int wrap_swiglu_clamped(RuntimeState *state, void *gate, void *up, void *output,

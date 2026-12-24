@@ -466,6 +466,8 @@ struct PowOpLowering : public ConvertOpToLLVMPattern<PowOp> {
 
 // hip.swiglu(ctx, gate, up, output)
 //   -> wrap_swiglu(state, gate, up, output, num_elements, data_type)
+// promote_activation:
+//   -> wrap_swiglu_promoted(<same>, round_before_cast : i32)
 // The clamped form (activation_alpha / activation_beta / swiglu_limit):
 //   -> wrap_swiglu_clamped(<same>, alpha, beta, limit : f32)
 struct SwigluOpLowering : public ConvertOpToLLVMPattern<SwigluOp> {
@@ -548,8 +550,10 @@ struct SwigluOpLowering : public ConvertOpToLLVMPattern<SwigluOp> {
       rewriter.eraseOp(op);
       return success();
     }
-    SmallVector<Type, 6> paramTypes = {ptrType, ptrType, ptrType,
+    SmallVector<Type, 7> paramTypes = {ptrType, ptrType, ptrType,
                                        ptrType, i64Type, i64Type};
+    if (op.getPromoteActivation())
+      paramTypes.push_back(i32Type);
     FailureOr<LLVM::LLVMFuncOp> funcOp = LLVM::lookupOrCreateFn(
         rewriter, module,
         op.getPromoteActivation() ? kWrapSwigluPromoted : kWrapSwiglu,
@@ -557,8 +561,12 @@ struct SwigluOpLowering : public ConvertOpToLLVMPattern<SwigluOp> {
     if (failed(funcOp))
       return failure();
 
-    SmallVector<Value, 6> args = {statePtr,  gatePtr,     upPtr,
+    SmallVector<Value, 7> args = {statePtr,  gatePtr,     upPtr,
                                   outputPtr, numElements, dataTypeVal};
+    if (op.getPromoteActivation())
+      args.push_back(LLVM::ConstantOp::create(
+          rewriter, loc, i32Type,
+          rewriter.getI32IntegerAttr(op.getRoundBeforeCast() ? 1 : 0)));
     LLVM::CallOp::create(rewriter, loc, *funcOp, args);
     rewriter.eraseOp(op);
     return success();
