@@ -299,3 +299,121 @@ def test_batch(model_runner, tmp_path, seq_len, past, capacity):
 def test_values_beyond_fp16(model_runner, tmp_path, seq_len, past):
     """Values near 1e6 overflow fp16, so any narrowing gives inf."""
     _check(model_runner, tmp_path, seq_len, past, 8, 2, 64, value_scale=1e6)
+
+
+@pytest.mark.parametrize("seq_len", [1, 16])
+@pytest.mark.parametrize("batch", [1, 2])
+def test_seqlens_k_sentinel(model_runner, tmp_path, seq_len, batch):
+    """ORT prefill sentinel seqlens_k=-1 must normalize to past_len=0, total_seq=sq."""
+    import onnx
+
+    num_heads, kv_num_heads, head_dim, capacity = 8, 2, 64, 32
+    model = _make_model(
+        batch,
+        seq_len,
+        capacity,
+        capacity,
+        num_heads,
+        kv_num_heads,
+        head_dim,
+        window=-1,
+        smooth=False,
+        sink=None,
+    )
+    path = tmp_path / "gqa_fp32_sentinel.onnx"
+    onnx.save(model, path)
+
+    rng = np.random.default_rng(19)
+    query = rng.standard_normal((batch, seq_len, num_heads * head_dim)).astype(
+        np.float32
+    )
+    key = rng.standard_normal((batch, seq_len, kv_num_heads * head_dim)).astype(
+        np.float32
+    )
+    value = rng.standard_normal((batch, seq_len, kv_num_heads * head_dim)).astype(
+        np.float32
+    )
+    # Poison the pre-allocated cache so skipped writes are caught immediately.
+    past_key = np.full(
+        (batch, kv_num_heads, capacity, head_dim), 50.0, dtype=np.float32
+    )
+    past_value = np.full(
+        (batch, kv_num_heads, capacity, head_dim), 1e6, dtype=np.float32
+    )
+
+    output, present_key, present_value = model_runner.backend.run(
+        str(path),
+        [
+            query,
+            key,
+            value,
+            past_key,
+            past_value,
+            np.full(batch, -1, dtype=np.int32),
+            np.array(capacity, dtype=np.int32),
+        ],
+    )
+
+    keys = key.reshape(batch, seq_len, kv_num_heads, head_dim).transpose(0, 2, 1, 3)
+    values = value.reshape(batch, seq_len, kv_num_heads, head_dim).transpose(0, 2, 1, 3)
+    expected = _reference(
+        query.reshape(batch, seq_len, num_heads, head_dim),
+        keys,
+        values,
+        past=0,
+        window=-1,
+        smooth=False,
+        sink=None,
+    )
+    np.testing.assert_array_equal(present_key[:, :, :seq_len], keys)
+    np.testing.assert_array_equal(present_value[:, :, :seq_len], values)
+    np.testing.assert_allclose(output, expected, rtol=1e-4, atol=2e-5)
+
+
+@pytest.mark.parametrize("seq_len,past", [(1, 1), (1, 127), (2, 0), (33, 64)])
+def test_overflow_safe_large_values(model_runner, tmp_path, seq_len, past):
+    """Zero logits with 2e38 values must stay finite (2e38), not overflow to inf."""
+    import onnx
+
+    batch, num_heads, kv_num_heads, head_dim = 1, 8, 2, 64
+    total = past + seq_len
+    capacity = total + 7
+    model = _make_model(
+        batch,
+        seq_len,
+        capacity,
+        capacity,
+        num_heads,
+        kv_num_heads,
+        head_dim,
+        window=-1,
+        smooth=False,
+        sink=None,
+    )
+    path = tmp_path / "gqa_fp32_overflow.onnx"
+    onnx.save(model, path)
+
+    val = np.float32(2e38)
+    query = np.zeros((batch, seq_len, num_heads * head_dim), dtype=np.float32)
+    key = np.zeros((batch, seq_len, kv_num_heads * head_dim), dtype=np.float32)
+    value = np.full((batch, seq_len, kv_num_heads * head_dim), val, dtype=np.float32)
+    past_key = np.zeros((batch, kv_num_heads, capacity, head_dim), dtype=np.float32)
+    past_value = np.full(
+        (batch, kv_num_heads, capacity, head_dim), val, dtype=np.float32
+    )
+
+    output, _, _ = model_runner.backend.run(
+        str(path),
+        [
+            query,
+            key,
+            value,
+            past_key,
+            past_value,
+            np.full(batch, total - 1, dtype=np.int32),
+            np.array(capacity, dtype=np.int32),
+        ],
+    )
+    expected = np.full(output.shape, val, dtype=np.float32)
+    assert np.all(np.isfinite(output)), "output overflowed to inf/nan"
+    np.testing.assert_allclose(output, expected, rtol=1e-4, atol=0)

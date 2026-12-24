@@ -417,7 +417,9 @@ __global__ void kv_cache_append_kernel(
     int sq, int G, int d, int present_seq, int past_len,
     const int* __restrict__ seqlens_k) {
   const int batch_idx = __builtin_amdgcn_readfirstlane(blockIdx.y);
-  int eff_past_len = seqlens_k ? (seqlens_k[batch_idx] + 1 - sq) : past_len;
+  const int seq_val = seqlens_k ? seqlens_k[batch_idx] : 0;
+  int eff_past_len =
+      seqlens_k ? (seq_val == -1 ? 0 : seq_val + 1 - sq) : past_len;
   // Skip malformed batches rather than write past this slice.
   if (eff_past_len < 0 || eff_past_len + sq > present_seq) return;
   int idx = blockIdx.x * blockDim.x + threadIdx.x;
@@ -444,7 +446,9 @@ __global__ void kv_cache_append_vec_kernel(
     int sq, int G, int d, int present_seq, int past_len,
     const int* __restrict__ seqlens_k) {
   const int batch_idx = __builtin_amdgcn_readfirstlane(blockIdx.y);
-  int eff_past_len = seqlens_k ? (seqlens_k[batch_idx] + 1 - sq) : past_len;
+  const int seq_val = seqlens_k ? seqlens_k[batch_idx] : 0;
+  int eff_past_len =
+      seqlens_k ? (seq_val == -1 ? 0 : seq_val + 1 - sq) : past_len;
   if (eff_past_len < 0 || eff_past_len + sq > present_seq) return;
   int idx = blockIdx.x * blockDim.x + threadIdx.x;
   const int dv = d / VEC;
@@ -6884,7 +6888,7 @@ gqa_flash_decode_f32_kernel(
     const float* __restrict__ Kcache,    // [B, G, max_seq, D] (BNSD)
     const float* __restrict__ Vcache,    // [B, G, max_seq, D] (BNSD)
     float* __restrict__ partials,        // [B, H, K_SPLITS, D+2]
-    int H, int G, int max_seq,
+    int H, int G, int skv, int max_seq,
     float scale,
     const int* __restrict__ seqlens_k,
     int local_window_size,
@@ -6909,8 +6913,9 @@ gqa_flash_decode_f32_kernel(
   const int head_q    = head_kv * HPG + wave_id;
 
   const int raw_skv = seqlens_k
-      ? __builtin_amdgcn_readfirstlane(seqlens_k[batch] + 1)
-      : max_seq;
+      ? __builtin_amdgcn_readfirstlane(
+            seqlens_k[batch] < 0 ? 1 : seqlens_k[batch] + 1)
+      : skv;
   const int eff_skv = (raw_skv > 0)
       ? (raw_skv < max_seq ? raw_skv : max_seq) : 0;
 
@@ -7003,12 +7008,17 @@ gqa_flash_decode_f32_kernel(
       const float m_new = fmaxf(m_acc, score);
       const float correction = exp2f(m_acc - m_new);
       const float p = exp2f(score - m_new);
-      l_acc = correction * l_acc + p;
+      const float l_old_scaled = correction * l_acc;
+      const float l_new = l_old_scaled + p;
+      const float inv_l_new = 1.0f / l_new;
+      const float alpha = l_old_scaled * inv_l_new;
+      const float beta = p * inv_l_new;
 
       #pragma unroll
       for (int e = 0; e < EPT; ++e)
-        O_acc[e] = correction * O_acc[e] + p * Vt[t * D + lane_id * EPT + e];
+        O_acc[e] = alpha * O_acc[e] + beta * Vt[t * D + lane_id * EPT + e];
 
+      l_acc = l_new;
       m_acc = m_new;
     }
     if constexpr (kStage) __syncthreads();
@@ -7051,13 +7061,11 @@ gqa_flash_decode_reduce_f32_kernel(
   }
 
   float l_sum = 0.0f;
-  float O_sum = 0.0f;
   for (int k = 0; k < K_SPLITS; ++k) {
     const float* p = partials +
         flash_decode_partial_offset(batch, head_q, k, H, K_SPLITS, D);
     const float scale_k = exp2f(p[0] - global_m);
     l_sum += scale_k * p[1];
-    O_sum += scale_k * p[2 + tid];
   }
 
   if (head_sink != nullptr) {
@@ -7069,7 +7077,14 @@ gqa_flash_decode_reduce_f32_kernel(
   }
 
   const float inv_l = 1.0f / fmaxf(l_sum, 1e-6f);
-  O[(batch * H + head_q) * D + tid] = O_sum * inv_l;
+  float O_sum = 0.0f;
+  for (int k = 0; k < K_SPLITS; ++k) {
+    const float* p = partials +
+        flash_decode_partial_offset(batch, head_q, k, H, K_SPLITS, D);
+    const float weight_k = (exp2f(p[0] - global_m) * p[1]) * inv_l;
+    O_sum += weight_k * p[2 + tid];
+  }
+  O[(batch * H + head_q) * D + tid] = O_sum;
 }
 
 extern "C" int hip_gqa_flash_decode_f32(
@@ -7128,8 +7143,8 @@ extern "C" int hip_gqa_flash_decode_f32(
   #define LAUNCH_F32_D(D_, HPG_)                                               \
     gqa_flash_decode_f32_kernel<D_, HPG_>                                      \
         <<<grid_main, (HPG_) * WAVE_SIZE, 0, stream>>>(                        \
-            fQ, fK, fV, fP, H, G, max_seq, scale, iSeq, local_window_size,     \
-            splits)
+            fQ, fK, fV, fP, H, G, eff_skv, max_seq, scale, iSeq,               \
+            local_window_size, splits)
   #define LAUNCH_F32(HPG_)                                                     \
     do {                                                                       \
       if (d == 256)      LAUNCH_F32_D(256, HPG_);                              \
@@ -7323,23 +7338,35 @@ gqa_flash_prefill_f32_kernel(
       // No visible key yet: keep every weight at zero instead of inf - inf.
       const float m_ref = m_new == -INFINITY ? 0.0f : m_new;
       const float correction = exp2f(m_acc - m_ref);
-      l_acc *= correction;
-      #pragma unroll
-      for (int e = 0; e < DW; ++e) O_acc[e] *= correction;
+      const float l_old_scaled = l_acc * correction;
+      float p_tile[kKeys];
+      float l_tile = 0.0f;
       #pragma unroll
       for (int k = 0; k < kKeys; ++k) {
-        const float p = exp2f(score[k] - m_ref);
-        l_acc += p;
-        const int t = tile + k < wave_hi ? tile + k : wave_hi - 1;
-        const float* Vt = V_head + (size_t)t * D;
+        p_tile[k] = exp2f(score[k] - m_ref);
+        l_tile += p_tile[k];
+      }
+      const float l_new = l_old_scaled + l_tile;
+      if (l_new > 0.0f) {
+        const float inv_l_new = 1.0f / l_new;
+        const float alpha = l_old_scaled * inv_l_new;
         #pragma unroll
-        for (int c = 0; c < kChunks; ++c) {
-          const gqa_f32x16 vv = gqa_load_uniform16(Vt + c * 16);
+        for (int e = 0; e < DW; ++e) O_acc[e] *= alpha;
+        #pragma unroll
+        for (int k = 0; k < kKeys; ++k) {
+          const float w = p_tile[k] * inv_l_new;
+          const int t = tile + k < wave_hi ? tile + k : wave_hi - 1;
+          const float* Vt = V_head + (size_t)t * D;
           #pragma unroll
-          for (int e = 0; e < 16; ++e)
-            O_acc[c * 16 + e] = __builtin_fmaf(p, vv[e], O_acc[c * 16 + e]);
+          for (int c = 0; c < kChunks; ++c) {
+            const gqa_f32x16 vv = gqa_load_uniform16(Vt + c * 16);
+            #pragma unroll
+            for (int e = 0; e < 16; ++e)
+              O_acc[c * 16 + e] = __builtin_fmaf(w, vv[e], O_acc[c * 16 + e]);
+          }
         }
       }
+      l_acc = l_new;
       m_acc = m_new;
     }
 
@@ -7357,7 +7384,13 @@ gqa_flash_prefill_f32_kernel(
       const float* st = lds + (p * WAVES + wave) * kSlot + lane;
       l_all += st[WAVE_SIZE] * exp2f(st[0] - m_ref);
     }
-    const float weight = exp2f(m_acc - m_ref);
+    if (head_sink != nullptr) {
+      l_all += exp2f(head_sink[head_q % num_heads] * (float)LOG2E - m_ref);
+    } else if (use_smooth_softmax) {
+      l_all += exp2f(-m_ref);
+    }
+    const float inv_l_all = l_all > 0.0f ? (1.0f / fmaxf(l_all, 1e-6f)) : 0.0f;
+    const float weight = (l_acc * exp2f(m_acc - m_ref)) * inv_l_all;
     __syncthreads();
     #pragma unroll
     for (int c = 0; c < kChunks; ++c) {
@@ -7378,19 +7411,11 @@ gqa_flash_prefill_f32_kernel(
       }
       __syncthreads();
     }
-    m_acc = m_all;
-    l_acc = l_all;
     if (split != 0) return;
 
     if (q_raw >= sq) return;
-    if (head_sink != nullptr) {
-      l_acc += exp2f(head_sink[head_q % num_heads] * (float)LOG2E - m_acc);
-    } else if (use_smooth_softmax) {
-      l_acc += exp2f(-m_acc);
-    }
-    const float inv_l = 1.0f / fmaxf(l_acc, 1e-6f);
     #pragma unroll
-    for (int e = 0; e < DW; ++e) O[q_off + e] = O_acc[e] * inv_l;
+    for (int e = 0; e < DW; ++e) O[q_off + e] = O_acc[e];
   }
 }
 

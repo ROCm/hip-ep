@@ -559,10 +559,15 @@ static int gqa_forward_fused(
     const void *vSrc = value;
 
     // past_len only needed host-side for the concat branch (separate buffers);
-    // in-place caches let the kernels read it from device.
+    // in-place caches let the kernels read it from device. For fp32, also
+    // normalize the ORT prefill sentinel (seqlens_k == -1 -> past_len=0,
+    // total_seq=1) when seqlens_k_pre is already cached.
     int64_t past_len = 0;
+    int64_t decode_skv = skv;
+    const void *decode_seqlens_k = seqlens_k_ptr;
     const bool need_host_past_len =
-        seqlens_k_ptr && past_key && past_key != present_key;
+        seqlens_k_ptr && ((past_key && past_key != present_key) ||
+                          (is_fp32 && seqlens_k_pre != kSeqlensKNotRead));
     if (need_host_past_len) {
       int32_t seqlens_k_val = 0;
       if (seqlens_k_pre != kSeqlensKNotRead) {
@@ -576,6 +581,10 @@ static int gqa_forward_fused(
       }
       if (seqlens_k_val < 0) {
         past_len = 0; // ORT prefill sentinel
+        if (is_fp32) {
+          decode_skv = sq;
+          decode_seqlens_k = nullptr;
+        }
       } else {
         int64_t total_seq = static_cast<int64_t>(seqlens_k_val) + 1;
         int64_t past_len_check = total_seq - sq;
@@ -654,13 +663,13 @@ static int gqa_forward_fused(
       if (hip_gqa_rope(stream, qSrc, d_Qroped, cos_cache, sin_cache,
                        static_cast<int>(B), static_cast<int>(sq),
                        static_cast<int>(H), static_cast<int>(d), half_rot,
-                       static_cast<int>(past_len), seqlens_k_ptr,
+                       static_cast<int>(past_len), decode_seqlens_k,
                        static_cast<int>(elem_sz)) != 0)
         return -1;
       if (hip_gqa_rope(stream, kSrc, d_Kroped, cos_cache, sin_cache,
                        static_cast<int>(B), static_cast<int>(sq),
                        static_cast<int>(G), static_cast<int>(d), half_rot,
-                       static_cast<int>(past_len), seqlens_k_ptr,
+                       static_cast<int>(past_len), decode_seqlens_k,
                        static_cast<int>(elem_sz)) != 0)
         return -1;
       qSrc = d_Qroped;
@@ -703,7 +712,7 @@ static int gqa_forward_fused(
             present_value, static_cast<int>(B), static_cast<int>(past_len),
             static_cast<int>(sq), static_cast<int>(G), static_cast<int>(d),
             static_cast<int>(past_buf_seq), static_cast<int>(present_seq),
-            seqlens_k_ptr, static_cast<int>(elem_sz),
+            decode_seqlens_k, static_cast<int>(elem_sz),
             static_cast<int>(window_copy_lo(past_len, local_window_size)),
             /*no_causal=*/false, /*skv=*/-1, kv_format, k_scale, v_scale) != 0)
       return -1;
@@ -725,9 +734,9 @@ static int gqa_forward_fused(
         drc = hip_gqa_flash_decode_f32(
             stream, qSrc, present_key, present_value, output, partials,
             static_cast<int>(B), static_cast<int>(H), static_cast<int>(G),
-            static_cast<int>(d), static_cast<int>(skv),
+            static_cast<int>(d), static_cast<int>(decode_skv),
             static_cast<int>(present_seq), kFlashDecodeMaxSplits, scale,
-            seqlens_k_ptr, static_cast<int>(local_window_size), head_sink,
+            decode_seqlens_k, static_cast<int>(local_window_size), head_sink,
             use_smooth_softmax ? 1 : 0);
       } else if (fused_copy) {
         drc = hip_gqa_flash_decode_fused_copy(
@@ -809,6 +818,7 @@ static int gqa_forward_fused(
   //===------------------------------------------------------------------===//
   int64_t total_seq = skv;
   int64_t past_len = skv - sq;
+  bool seqlens_k_sentinel = false;
   if (seqlens_k_ptr) {
     int32_t seqlens_k_val = 0;
     if (seqlens_k_pre != kSeqlensKNotRead) {
@@ -841,6 +851,7 @@ static int gqa_forward_fused(
     if (seqlens_k_val < 0) {
       total_seq = sq; // ORT prefill sentinel
       past_len = 0;
+      seqlens_k_sentinel = true;
     } else {
       total_seq = static_cast<int64_t>(seqlens_k_val) + 1;
       past_len = total_seq - sq;
@@ -931,7 +942,8 @@ static int gqa_forward_fused(
             present_value, static_cast<int>(B), static_cast<int>(past_len),
             static_cast<int>(sq), static_cast<int>(G), static_cast<int>(d),
             static_cast<int>(past_buf_seq), static_cast<int>(present_seq),
-            seqlens_k_ptr, static_cast<int>(elem_sz),
+            seqlens_k_sentinel ? nullptr : seqlens_k_ptr,
+            static_cast<int>(elem_sz),
             static_cast<int>(window_copy_lo(past_len, local_window_size)),
             /*no_causal=*/false, /*skv=*/-1, kv_format, k_scale, v_scale) != 0)
       return -1;
