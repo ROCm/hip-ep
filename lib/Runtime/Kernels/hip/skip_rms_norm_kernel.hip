@@ -60,13 +60,19 @@ inline int skip_block_size(int64_t norm_size) {
 __device__ inline float skip_load(const float *p) { return *p; }
 __device__ inline float skip_load(const __half *p) { return __half2float(*p); }
 
-__device__ inline void skip_store(float *p, float v) { *p = v; }
+// FOLDED_CAST rounds v to f32 before it converts, as an f32 norm followed by a
+// Cast does. Without it the compiler may fuse the last multiply with the
+// conversion into a single-rounded v_fma_mixlo_f16; the kernels that replace no
+// Cast store that way.
+template <bool FOLDED_CAST = false>
+__device__ inline void skip_store(float *p, float v) {
+  *p = v;
+}
+template <bool FOLDED_CAST = false>
 __device__ inline void skip_store(__half *p, float v) {
 #ifdef __AMDGCN__
-  // Prevent AMDGPU ISel from fusing the preceding f32 multiply with fptrunc
-  // into single-rounded v_fma_mixlo_f16 so f32->f16 stores match
-  // hip_cast(f32->f16) bit-for-bit on halfway ties.
-  asm("" : "+v"(v));
+  if constexpr (FOLDED_CAST)
+    asm("" : "+v"(v));
 #endif
   *p = __float2half(v);
 }
@@ -238,7 +244,11 @@ hip_skip_rms_norm_device(const TIn *__restrict__ input,
         if (round_sum)
           t = skip_round(sum_out, t);
       }
-      skip_store(y_row + i, t * inv_rms * skip_load(gamma + i));
+      // An f32 gamma over f16 rows comes from folding the norm's Casts.
+      constexpr bool kFoldedCast = std::is_same<TOut, __half>::value &&
+                                   std::is_same<TG, float>::value;
+      skip_store<kFoldedCast>(y_row + i,
+                              t * inv_rms * skip_load(gamma + i));
     }
   }
 }
