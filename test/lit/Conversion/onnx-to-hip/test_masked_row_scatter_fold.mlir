@@ -199,3 +199,72 @@ func.func @no_fold_shared_coordinates(
   %r = "onnx.ScatterND"(%data, %idx, %upd) {reduction = "none"} : (tensor<?x?x8xf16>, tensor<?x3xi64>, tensor<?xf16>) -> tensor<?x?x8xf16>
   return %r, %nz : tensor<?x?x8xf16>, tensor<3x?xi64>
 }
+
+// The element count is also returned.
+// CHECK-LABEL: func.func @no_fold_shared_count(
+// CHECK:           hip.scatter_nd({{.*}} : tensor<?x?x8xf16>, tensor<?x3xi64>, tensor<?xf16>)
+func.func @no_fold_shared_count(
+    %data: tensor<?x?x8xf16>, %mask: tensor<?x?xui8>, %features: tensor<?x8xf16>
+) -> (tensor<?x?x8xf16>, tensor<1xi64>) {
+  %minus1 = "onnx.Constant"() {value = dense<-1> : tensor<1xi64>} : () -> tensor<1xi64>
+  %zero = "onnx.Constant"() {value = dense<0> : tensor<i64>} : () -> tensor<i64>
+  %zero1 = "onnx.Constant"() {value = dense<0> : tensor<1xi64>} : () -> tensor<1xi64>
+  %flat = "onnx.Reshape"(%features, %minus1) {allowzero = 0 : si64} : (tensor<?x8xf16>, tensor<1xi64>) -> tensor<?xf16>
+  %m1 = "onnx.Unsqueeze"(%mask, %minus1) : (tensor<?x?xui8>, tensor<1xi64>) -> tensor<?x?x1xui8>
+  %shape = "onnx.Shape"(%data) {start = 0 : si64} : (tensor<?x?x8xf16>) -> tensor<3xi64>
+  %e0 = "onnx.Expand"(%m1, %shape) : (tensor<?x?x1xui8>, tensor<3xi64>) -> tensor<?x?x?xui8>
+  %nz = "onnx.NonZero"(%e0) : (tensor<?x?x?xui8>) -> tensor<3x?xi64>
+  %idx = "onnx.Transpose"(%nz) {perm = [1, 0]} : (tensor<3x?xi64>) -> tensor<?x3xi64>
+  %idx_shape = "onnx.Shape"(%idx) {start = 0 : si64} : (tensor<?x3xi64>) -> tensor<2xi64>
+  %n = "onnx.Gather"(%idx_shape, %zero) {axis = 0 : si64} : (tensor<2xi64>, tensor<i64>) -> tensor<i64>
+  %n1 = "onnx.Unsqueeze"(%n, %zero1) : (tensor<i64>, tensor<1xi64>) -> tensor<1xi64>
+  %upd = "onnx.Slice"(%flat, %zero1, %n1, %zero1) : (tensor<?xf16>, tensor<1xi64>, tensor<1xi64>, tensor<1xi64>) -> tensor<?xf16>
+  %r = "onnx.ScatterND"(%data, %idx, %upd) {reduction = "none"} : (tensor<?x?x8xf16>, tensor<?x3xi64>, tensor<?xf16>) -> tensor<?x?x8xf16>
+  return %r, %n1 : tensor<?x?x8xf16>, tensor<1xi64>
+}
+
+// The updates are also returned.
+// CHECK-LABEL: func.func @no_fold_shared_updates(
+// CHECK:           hip.scatter_nd({{.*}} : tensor<?x?x8xf16>, tensor<?x3xi64>, tensor<?xf16>)
+func.func @no_fold_shared_updates(
+    %data: tensor<?x?x8xf16>, %mask: tensor<?x?xui8>, %features: tensor<?x8xf16>
+) -> (tensor<?x?x8xf16>, tensor<?xf16>) {
+  %minus1 = "onnx.Constant"() {value = dense<-1> : tensor<1xi64>} : () -> tensor<1xi64>
+  %zero = "onnx.Constant"() {value = dense<0> : tensor<i64>} : () -> tensor<i64>
+  %zero1 = "onnx.Constant"() {value = dense<0> : tensor<1xi64>} : () -> tensor<1xi64>
+  %flat = "onnx.Reshape"(%features, %minus1) {allowzero = 0 : si64} : (tensor<?x8xf16>, tensor<1xi64>) -> tensor<?xf16>
+  %m1 = "onnx.Unsqueeze"(%mask, %minus1) : (tensor<?x?xui8>, tensor<1xi64>) -> tensor<?x?x1xui8>
+  %shape = "onnx.Shape"(%data) {start = 0 : si64} : (tensor<?x?x8xf16>) -> tensor<3xi64>
+  %e0 = "onnx.Expand"(%m1, %shape) : (tensor<?x?x1xui8>, tensor<3xi64>) -> tensor<?x?x?xui8>
+  %nz = "onnx.NonZero"(%e0) : (tensor<?x?x?xui8>) -> tensor<3x?xi64>
+  %idx = "onnx.Transpose"(%nz) {perm = [1, 0]} : (tensor<3x?xi64>) -> tensor<?x3xi64>
+  %idx_shape = "onnx.Shape"(%idx) {start = 0 : si64} : (tensor<?x3xi64>) -> tensor<2xi64>
+  %n = "onnx.Gather"(%idx_shape, %zero) {axis = 0 : si64} : (tensor<2xi64>, tensor<i64>) -> tensor<i64>
+  %n1 = "onnx.Unsqueeze"(%n, %zero1) : (tensor<i64>, tensor<1xi64>) -> tensor<1xi64>
+  %upd = "onnx.Slice"(%flat, %zero1, %n1, %zero1) : (tensor<?xf16>, tensor<1xi64>, tensor<1xi64>, tensor<1xi64>) -> tensor<?xf16>
+  %r = "onnx.ScatterND"(%data, %idx, %upd) {reduction = "none"} : (tensor<?x?x8xf16>, tensor<?x3xi64>, tensor<?xf16>) -> tensor<?x?x8xf16>
+  return %r, %upd : tensor<?x?x8xf16>, tensor<?xf16>
+}
+
+// A row of data takes two rows of features.
+// CHECK-LABEL: func.func @no_fold_other_feature_width(
+// CHECK:           hip.scatter_nd({{.*}} : tensor<?x?x8xf16>, tensor<?x3xi64>, tensor<?xf16>)
+func.func @no_fold_other_feature_width(
+    %data: tensor<?x?x8xf16>, %mask: tensor<?x?xui8>, %features: tensor<?x4xf16>
+) -> tensor<?x?x8xf16> {
+  %minus1 = "onnx.Constant"() {value = dense<-1> : tensor<1xi64>} : () -> tensor<1xi64>
+  %zero = "onnx.Constant"() {value = dense<0> : tensor<i64>} : () -> tensor<i64>
+  %zero1 = "onnx.Constant"() {value = dense<0> : tensor<1xi64>} : () -> tensor<1xi64>
+  %flat = "onnx.Reshape"(%features, %minus1) {allowzero = 0 : si64} : (tensor<?x4xf16>, tensor<1xi64>) -> tensor<?xf16>
+  %m1 = "onnx.Unsqueeze"(%mask, %minus1) : (tensor<?x?xui8>, tensor<1xi64>) -> tensor<?x?x1xui8>
+  %shape = "onnx.Shape"(%data) {start = 0 : si64} : (tensor<?x?x8xf16>) -> tensor<3xi64>
+  %e0 = "onnx.Expand"(%m1, %shape) : (tensor<?x?x1xui8>, tensor<3xi64>) -> tensor<?x?x?xui8>
+  %nz = "onnx.NonZero"(%e0) : (tensor<?x?x?xui8>) -> tensor<3x?xi64>
+  %idx = "onnx.Transpose"(%nz) {perm = [1, 0]} : (tensor<3x?xi64>) -> tensor<?x3xi64>
+  %idx_shape = "onnx.Shape"(%idx) {start = 0 : si64} : (tensor<?x3xi64>) -> tensor<2xi64>
+  %n = "onnx.Gather"(%idx_shape, %zero) {axis = 0 : si64} : (tensor<2xi64>, tensor<i64>) -> tensor<i64>
+  %n1 = "onnx.Unsqueeze"(%n, %zero1) : (tensor<i64>, tensor<1xi64>) -> tensor<1xi64>
+  %upd = "onnx.Slice"(%flat, %zero1, %n1, %zero1) : (tensor<?xf16>, tensor<1xi64>, tensor<1xi64>, tensor<1xi64>) -> tensor<?xf16>
+  %r = "onnx.ScatterND"(%data, %idx, %upd) {reduction = "none"} : (tensor<?x?x8xf16>, tensor<?x3xi64>, tensor<?xf16>) -> tensor<?x?x8xf16>
+  return %r : tensor<?x?x8xf16>
+}

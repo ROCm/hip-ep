@@ -39,17 +39,6 @@ namespace mlir {
 namespace hip {
 namespace {
 
-/// Returns the value of a single-element integer onnx.Constant, or
-/// std::nullopt when `v` has another producer.
-std::optional<int64_t> scalarConstant(Value v) {
-  Operation *op = onnxProducer(v, "onnx.Constant");
-  auto attr = op ? op->getAttrOfType<DenseIntElementsAttr>("value") : nullptr;
-  if (!attr || attr.getNumElements() != 1) {
-    return std::nullopt;
-  }
-  return (*attr.getValues<APInt>().begin()).getSExtValue();
-}
-
 int64_t rankOf(Value v) {
   auto type = dyn_cast<RankedTensorType>(v.getType());
   return type ? type.getRank() : -1;
@@ -63,13 +52,16 @@ bool isFullShapeOf(Value v, Value source) {
          type.getRank() == 1 && type.getDimSize(0) == rankOf(source);
 }
 
-/// Returns true when `v` is the one-element tensor Shape(source)[0].
-bool isLeadingDimOf(Value v, Value source) {
-  if (Operation *unsqueeze = onnxProducer(v, "onnx.Unsqueeze")) {
+/// Returns true when `v` is the one-element tensor Shape(source)[0] and
+/// neither it nor a value it is computed from has another use.
+bool isSingleUseLeadingDimOf(Value v, Value source) {
+  Operation *unsqueeze = onnxProducer(v, "onnx.Unsqueeze");
+  if (unsqueeze && v.hasOneUse()) {
     v = unsqueeze->getOperand(0);
   }
   Operation *gather = onnxProducer(v, "onnx.Gather");
-  return gather && isFullShapeOf(gather->getOperand(0), source) &&
+  return gather && v.hasOneUse() && gather->getOperand(0).hasOneUse() &&
+         isFullShapeOf(gather->getOperand(0), source) &&
          scalarConstant(gather->getOperand(1)) == 0;
 }
 
@@ -163,24 +155,22 @@ struct MaskedRowScatterFold : public RewritePattern {
       return rewriter.notifyMatchFailure(
           scatter, "indices do not come from a mask repeated along H");
     }
-    if (!nonZero->hasOneUse() ||
-        llvm::any_of(transpose->getUsers(), [&](Operation *user) {
-          return user != scatter &&
-                 user->getName().getStringRef() != "onnx.Shape";
-        })) {
-      return rewriter.notifyMatchFailure(
-          scatter, "element coordinates have another reader");
-    }
 
     Operation *slice = onnxProducer(scatter->getOperand(2), "onnx.Slice");
     if (!slice || slice->getNumOperands() < 3 ||
         scalarConstant(slice->getOperand(1)) != 0 ||
-        !isLeadingDimOf(slice->getOperand(2), indices) ||
+        !isSingleUseLeadingDimOf(slice->getOperand(2), indices) ||
         (slice->getNumOperands() == 5 &&
          !onnxProducer(slice->getOperand(4), "onnx.NoValue") &&
          scalarConstant(slice->getOperand(4)) != 1)) {
       return rewriter.notifyMatchFailure(
           scatter, "updates are not the first N flattened features");
+    }
+    // Any other reader would keep the element-wise NonZero alive. The two uses
+    // of `indices` are the scatter and the Shape that N comes from.
+    if (!nonZero->hasOneUse() || !indices.hasNUses(2) || !slice->hasOneUse()) {
+      return rewriter.notifyMatchFailure(
+          scatter, "element coordinates or updates have another reader");
     }
     Value features = matchFlattenedRows(slice->getOperand(0), hidden);
     if (!features) {

@@ -816,6 +816,17 @@ inline Operation *onnxProducer(Value v, StringRef name) {
   return op && op->getName().getStringRef() == name ? op : nullptr;
 }
 
+/// Returns the value of a single-element integer onnx.Constant, or
+/// std::nullopt when `v` has another producer.
+inline std::optional<int64_t> scalarConstant(Value v) {
+  Operation *op = onnxProducer(v, "onnx.Constant");
+  auto attr = op ? op->getAttrOfType<DenseIntElementsAttr>("value") : nullptr;
+  if (!attr || attr.getNumElements() != 1) {
+    return std::nullopt;
+  }
+  return (*attr.getValues<APInt>().begin()).getSExtValue();
+}
+
 /// Returns true when `op` is a com.microsoft `SparseAttentionIndexer`
 /// onnx.Custom with policy_mode = "qsa", the op IndexerRotaryFold and
 /// IndexerCountsFold rewrite.
