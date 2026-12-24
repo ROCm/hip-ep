@@ -294,10 +294,13 @@ macro(compile_to_bitcode SOURCE_FILE OUTPUT_BC)
                 ${CMAKE_SOURCE_DIR}/include/hip/qmoe_abi.h
                 ${CMAKE_SOURCE_DIR}/include/hip/bitwise_abi.h
                 ${CMAKE_SOURCE_DIR}/include/hip/elementwise_abi.h
+                ${CMAKE_SOURCE_DIR}/include/hip/prefill_workspace_abi.h
+                ${CMAKE_SOURCE_DIR}/include/hip/matmul_nbits_workspace.h
+                ${CMAKE_SOURCE_DIR}/include/hip/device_memory_budget.h
+                ${CMAKE_SOURCE_DIR}/include/hip/runtime_status_abi.h
                 ${CMAKE_SOURCE_DIR}/include/hip/init_config_abi.h
                 ${CMAKE_CURRENT_SOURCE_DIR}/runtime_state_internal.h
                 ${CMAKE_CURRENT_SOURCE_DIR}/transient_arena.h
-                ${CMAKE_CURRENT_SOURCE_DIR}/residency_budget.h
                 ${CMAKE_CURRENT_SOURCE_DIR}/op_state.h
                 ${CMAKE_CURRENT_SOURCE_DIR}/op_profile.h
                 ${CMAKE_CURRENT_SOURCE_DIR}/chrome_trace.h
@@ -676,7 +679,7 @@ add_custom_target(RuntimeBitcode DEPENDS HipRuntime)
 # ROCTx only when requested. Keeping both shims in one archive means the
 # existing JIT host and native-model link paths need no additional library.
 add_library(hipdnn-ep-tls STATIC tls_stream.cpp roctx_shim.cpp
-    residency_budget.cpp)
+    device_memory_budget.cpp model_budget.cpp)
 set_target_properties(hipdnn-ep-tls PROPERTIES POSITION_INDEPENDENT_CODE ON)
 target_include_directories(hipdnn-ep-tls PUBLIC
     ${CMAKE_CURRENT_SOURCE_DIR}

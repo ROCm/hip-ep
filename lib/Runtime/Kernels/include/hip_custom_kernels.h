@@ -3417,6 +3417,10 @@ HIP_KERNEL_API int hip_transpose_2d_tiled(
     int64_t cols,
     int element_size_bytes);
 
+// Scope caller-owned scratch to the current host thread. Returns the
+// previous binding so nested dispatches restore it on every exit.
+HIP_KERNEL_API void *hip_matmul_nbits_exchange_workspace(void *workspace);
+
 /* =========================================================================
  * MatMulNBits (Fused Dequant + MatMul)
  * =========================================================================

@@ -205,12 +205,12 @@ int wrap_dynamic_sparse_attention(
       prologue_ptr != nullptr);
   void *workspace = nullptr;
   if (ws_bytes > 0) {
-    if (hipdnn_ep_state_ensure_workspace(state, ws_bytes) != 0) {
+    if (int status = hipdnn_ep_state_ensure_workspace(state, ws_bytes)) {
       fprintf(stderr,
               "error: wrap_dynamic_sparse_attention: workspace of %zu bytes "
               "unavailable\n",
               ws_bytes);
-      return -1;
+      return status;
     }
     workspace = hipdnn_ep_state_get_workspace(state);
   }

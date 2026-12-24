@@ -66,6 +66,7 @@
  */
 
 #include "hip_custom_kernels.h"
+#include "hip/matmul_nbits_workspace.h"
 #include "hip_arch_compat.h"
 #include "debug_log.h"
 #if !defined(HIP_EP_DEVICE_ONLY)
@@ -91,6 +92,16 @@
 #include <unordered_map>
 #include <utility>
 #include <vector>
+
+// This library is loaded separately from the model JIT. Its private pools
+// and cold-cache tuning allocations must never bypass the model account.
+static thread_local hipdnn_ep::nbits::LaunchWorkspace* model_workspace = nullptr;
+
+extern "C" void* hip_matmul_nbits_exchange_workspace(void* workspace) {
+    auto* previous = model_workspace;
+    model_workspace = static_cast<hipdnn_ep::nbits::LaunchWorkspace*>(workspace);
+    return previous;
+}
 
 /* -----------------------------------------------------------------------
  * Autotune config caches are in-process only.
@@ -1807,7 +1818,7 @@ static bool gemvTuneColdEnabled() {
 // allocation's error is cleared: the tuners read hipGetLastError() to reject
 // failed launches.
 static void* gemvEvictAlloc() {
-    if (!gemvTuneColdEnabled()) return nullptr;
+    if (model_workspace || !gemvTuneColdEnabled()) return nullptr;
     void* p = nullptr;
     if (hipMalloc(&p, kGemvEvictBytes) != hipSuccess) {
         (void)hipGetLastError();
@@ -2799,7 +2810,7 @@ public:
         : B_(B), sc_(sc), zp_(zp),
           sc_off_(align(b_bytes)), zp_off_(align(sc_off_ + sc_bytes)),
           slot_(align(zp_off_ + zp_bytes)) {
-        if (!gemvTuneColdEnabled() || slot_ >= kGemvRotationSelfColdBytes)
+        if (model_workspace || !gemvTuneColdEnabled() || slot_ >= kGemvRotationSelfColdBytes)
             return;
         int want = (int)((kGemvRotationBytes + slot_ - 1) / slot_);
         while (want > 1 && hipMalloc(&buf_, want * slot_) != hipSuccess) {
@@ -7526,6 +7537,10 @@ static hipError_t scratchMalloc(T** ptr, size_t bytes) {
 // full; the buffer is then empty, so the next call tries again.
 template <typename T>
 static T* ensureScratch(T*& buf, size_t& elems, size_t need) {
+    if (model_workspace) {
+        if (need > SIZE_MAX / sizeof(T)) return nullptr;
+        return static_cast<T*>(model_workspace->take(&buf, need * sizeof(T)));
+    }
     if (buf && elems >= need) return buf;
     if (buf) hipFree(buf);
     elems = 0;
@@ -11309,8 +11324,14 @@ extern "C" int hip_matmul_nbits(
                                        ldc, has_zp);
     _Float16* dq_buf =
         kWmmaConfigs[wmma_cfg].fused ? nullptr : ensureDqBuffer(iN, K_pad);
-    if (!kWmmaConfigs[wmma_cfg].fused && !dq_buf)
-      return static_cast<int>(hipErrorOutOfMemory);
+    if (!kWmmaConfigs[wmma_cfg].fused && !dq_buf) {
+      // A LUT or process-wide cache may name a dequantizing variant
+      // selected with more storage. Keep that cache intact for other models.
+      if (!model_workspace) return static_cast<int>(hipErrorOutOfMemory);
+      wmma_cfg = wmmaFallbackConfig(iN, K_pad, gs);
+      if (!kWmmaConfigs[wmma_cfg].fused)
+        return static_cast<int>(hipErrorOutOfMemory);
+    }
     launchWmmaConfig(wmma_cfg, hip_stream, iM, iN, K_pad, a_pad, K_pad, b_ptr,
                      s_ptr, z_ptr, gs, ngk, out_ptr, ldc, has_zp, dq_buf);
 
@@ -11367,8 +11388,14 @@ extern "C" int hip_matmul_nbits(
 
     _Float16* dq_buf = kWmmaConfigs[wmma_cfg].fused
                            ? nullptr : ensureDqBuffer(iN, iK);
-    if (!kWmmaConfigs[wmma_cfg].fused && !dq_buf)
-      return static_cast<int>(hipErrorOutOfMemory);
+    if (!kWmmaConfigs[wmma_cfg].fused && !dq_buf) {
+      // A LUT or process-wide cache may name a dequantizing variant
+      // selected with more storage. Keep that cache intact for other models.
+      if (!model_workspace) return static_cast<int>(hipErrorOutOfMemory);
+      wmma_cfg = wmmaFallbackConfig(iN, iK, gs);
+      if (!kWmmaConfigs[wmma_cfg].fused)
+        return static_cast<int>(hipErrorOutOfMemory);
+    }
     launchWmmaConfig(wmma_cfg, hip_stream,
                      iM, iN, iK, a_ptr, lda, b_ptr,
                      s_ptr, z_ptr, gs, ngk, out_ptr, ldc, has_zp, dq_buf);
@@ -11555,6 +11582,12 @@ extern "C" int hip_matmul_nbits(
     // globally used to disable tier tuning and cost 1.54x at M=8 (168 -> 259 ms).
     const bool use_mblocked = (M < kWmmaMinM) && gemvMBlockedEnabled();
     auto run_gemv = [&]() -> int {
+      // Reuse the actual transpose layout. When scratch is tight the
+      // row-major WMMA variant can consume A and write C directly.
+      if (model_workspace &&
+          (!ensureAColBuffer(static_cast<int>(M), static_cast<int>(K)) ||
+           !ensureOutColBuffer(static_cast<int>(M), static_cast<int>(N))))
+        return run_wmma_int4();
       return use_mblocked ? run_gemv_mblocked_int4() : run_gemv_col_int4();
     };
 

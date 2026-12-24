@@ -8,6 +8,7 @@
 #include "../op_state.h"
 #include "cache_utils.h"
 #include "error_check_macros.h"
+#include "hip/device_memory_budget.h"
 #include "hip_custom_kernels.h"
 #include "runtime_types.h"
 
@@ -63,10 +64,12 @@ matmul_hipdnn_to_hip_data_type(int64_t hipdnn_type) {
 
 struct MatmulCacheKey {
   int64_t M, N, K, batch_count, data_type, b_batch_stride, transA, transB;
+  size_t workspace_limit;
   bool operator==(const MatmulCacheKey &o) const {
     return M == o.M && N == o.N && K == o.K && batch_count == o.batch_count &&
            data_type == o.data_type && b_batch_stride == o.b_batch_stride &&
-           transA == o.transA && transB == o.transB;
+           transA == o.transA && transB == o.transB &&
+           workspace_limit == o.workspace_limit;
   }
 };
 
@@ -81,6 +84,7 @@ struct MatmulCacheKeyHash {
     hash_combine_val(h, k.b_batch_stride);
     hash_combine_val(h, k.transA);
     hash_combine_val(h, k.transB);
+    hash_combine_val(h, k.workspace_limit);
     return h;
   }
 };
@@ -409,12 +413,21 @@ static MatmulCacheEntry *queryOrCreateMatmul(MatmulAlgoTable &table,
           handle, entry.desc, entry.layA, entry.layB, entry.layC, entry.layC,
           local_pref, req_count, entry.candidates, &returned);
       hipblasLtMatmulPreferenceDestroy(local_pref);
-      return s == HIPBLAS_STATUS_SUCCESS && returned > 0;
+      if (s != HIPBLAS_STATUS_SUCCESS)
+        return false;
+      auto *end = std::remove_if(
+          entry.candidates, entry.candidates + returned,
+          [&](const hipblasLtMatmulHeuristicResult_t &candidate) {
+            return candidate.workspaceSize > ws_bytes ||
+                   candidate.state != HIPBLAS_STATUS_SUCCESS;
+          });
+      returned = static_cast<int>(end - entry.candidates);
+      return returned > 0;
     };
 
-    bool ok = try_heuristic(kMaxWorkspaceBytes, request_count) ||
+    bool ok = try_heuristic(key.workspace_limit, request_count) ||
               try_heuristic(0, request_count) ||
-              try_heuristic(kMaxWorkspaceBytes, MAX_ALGO_CANDIDATES) ||
+              try_heuristic(key.workspace_limit, MAX_ALGO_CANDIDATES) ||
               try_heuristic(0, MAX_ALGO_CANDIDATES);
 
     if (!ok) {
@@ -683,8 +696,14 @@ int wrap_hipblasLtMatmul(RuntimeState *state, int op_state_slot, const void *A,
     return -1;
   }
 
-  MatmulCacheKey key{M,      N,     K, batch_count, data_type, b_batch_stride,
-                     transA, transB};
+  HipBudgetSnapshot budget{};
+  const bool bounded = hipdnn_ep_budget_snapshot(&budget);
+  // Later operators can grow model-budget scratch during the first run.
+  // A workspace-free algorithm keeps the same math on subsequent runs.
+  const size_t workspaceLimit = bounded ? 0 : kMaxWorkspaceBytes;
+  MatmulCacheKey key{M,           N,         K,
+                     batch_count, data_type, b_batch_stride,
+                     transA,      transB,    workspaceLimit};
   MatmulCacheEntry *cached = nullptr;
   // One-row batches against a shared, untransposed B ([batch, 1, K] @ [K, N])
   // are the dense [batch, K] @ [K, N]: A's batch stride is K and the output's
@@ -718,13 +737,13 @@ int wrap_hipblasLtMatmul(RuntimeState *state, int op_state_slot, const void *A,
   // or the selected algorithm.
   size_t needed_ws =
       cached->tuned ? cached->workspace_size : cached->max_candidate_workspace;
-  if (needed_ws > 0) {
-    if (hipdnn_ep_state_ensure_workspace(state, needed_ws) != 0)
-      return -1;
+  if (needed_ws > 0 && !bounded) {
+    if (int status = hipdnn_ep_state_ensure_workspace(state, needed_ws))
+      return status;
   }
 
-  void *ws_ptr = hipdnn_ep_state_get_workspace(state);
-  size_t ws_size = hipdnn_ep_state_get_workspace_size(state);
+  void *ws_ptr = bounded ? nullptr : hipdnn_ep_state_get_workspace(state);
+  size_t ws_size = bounded ? 0 : hipdnn_ep_state_get_workspace_size(state);
 
   // Auto-tune once per shape across all sessions sharing this entry: the
   // winning algo is device-specific and identical for every session, so the

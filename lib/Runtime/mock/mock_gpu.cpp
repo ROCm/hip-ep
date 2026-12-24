@@ -3,6 +3,7 @@
  * Licensed under the MIT License.
  */
 #include "hip/elementwise_abi.h"
+#include "hip/prefill_workspace_abi.h"
 #include "hipdnn_ep_runtime.h"
 #include "runtime_types.h"
 
@@ -41,6 +42,11 @@
 extern "C" hipError_t hipGetDeviceCount(int *count) {
   MOCK_PRINT("[MOCK] hipGetDeviceCount\n");
   *count = 1; // Pretend we have one device
+  return hipSuccess;
+}
+
+extern "C" hipError_t hipGetDevice(int *device) {
+  *device = 0;
   return hipSuccess;
 }
 
@@ -3189,6 +3195,21 @@ int wrap_dequantize_linear(RuntimeState *state, const void *input,
              zero_point ? "yes" : "null");
   return 0;
 }
+
+extern "C" void hipdnn_ep_plan_graph_pool(RuntimeState *, int64_t, uint64_t) {}
+
+extern "C" void hipdnn_ep_plan_attention_workspace(RuntimeState *, int64_t,
+                                                   int64_t, int64_t, int64_t,
+                                                   int64_t, int64_t, int64_t) {}
+
+extern "C" void hipdnn_ep_plan_indexer_workspace(RuntimeState *, int64_t,
+                                                 int64_t, int64_t, int64_t,
+                                                 int64_t, int64_t, int64_t,
+                                                 int64_t) {}
+
+extern "C" void hipdnn_ep_plan_packed_indexer_workspace(RuntimeState *, int64_t,
+                                                        int64_t, int64_t,
+                                                        int64_t) {}
 
 int wrap_qmoe(RuntimeState *state, const void *input, const void *router_probs,
               const void *router_weights, const void *fc1_weights,

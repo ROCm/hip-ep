@@ -34,6 +34,7 @@
 // pluginLibraryPaths). Provided by LibHipCompiler, which every host linking
 // this lib also links (see this dir's CMakeLists).
 #include "hip/Compiler/PluginRegistry.h"
+#include "hip/device_memory_budget.h"
 #include "hip/env.h" // shared cross-platform env reader (single Win32 call)
 
 #include <glog/logging.h>
@@ -246,8 +247,7 @@ inline llvm::Error installPlatformSymbolShims(llvm::orc::LLJIT & /*jit*/) {
 #endif // _WIN32
 
 // Runtime facilities that require host-native state or dynamic loading are
-// defined outside runtime.bc (lib/Runtime/tls_stream.cpp, roctx_shim.cpp and
-// residency_budget.cpp). Register them as absolute symbols: this guarantees
+// defined outside runtime.bc. Register them as absolute symbols to guarantee
 // resolution without export-table/process-generator quirks, and the references
 // force their archive objects into the host image (EP DLL / hip-test /
 // hip-inspect).
@@ -257,12 +257,6 @@ extern "C" int hipdnn_ep_roctx_range_push(const char *name);
 extern "C" void hipdnn_ep_roctx_range_pop(void);
 extern "C" int hipdnn_ep_roctx_enabled(void);
 extern "C" void hipdnn_ep_roctx_mark(const char *name);
-extern "C" void hipdnn_ep_residency_budget_init(size_t budget_bytes);
-extern "C" int hipdnn_ep_residency_budget_reserve(size_t bytes);
-extern "C" void hipdnn_ep_residency_budget_release(size_t bytes);
-extern "C" void hipdnn_ep_residency_budget_stats(size_t *budget,
-                                                 size_t *reserved, size_t *peak,
-                                                 size_t *rejects);
 
 llvm::Error installRuntimeNativeShims(llvm::orc::LLJIT &jit) {
   llvm::orc::SymbolMap syms;
@@ -282,14 +276,20 @@ llvm::Error installRuntimeNativeShims(llvm::orc::LLJIT &jit) {
   add("hipdnn_ep_roctx_enabled",
       reinterpret_cast<void *>(&hipdnn_ep_roctx_enabled));
   add("hipdnn_ep_roctx_mark", reinterpret_cast<void *>(&hipdnn_ep_roctx_mark));
-  add("hipdnn_ep_residency_budget_init",
-      reinterpret_cast<void *>(&hipdnn_ep_residency_budget_init));
-  add("hipdnn_ep_residency_budget_reserve",
-      reinterpret_cast<void *>(&hipdnn_ep_residency_budget_reserve));
-  add("hipdnn_ep_residency_budget_release",
-      reinterpret_cast<void *>(&hipdnn_ep_residency_budget_release));
-  add("hipdnn_ep_residency_budget_stats",
-      reinterpret_cast<void *>(&hipdnn_ep_residency_budget_stats));
+  add("hipdnn_ep_budget_snapshot",
+      reinterpret_cast<void *>(&hipdnn_ep_budget_snapshot));
+  add("hipdnn_ep_budget_register_cache",
+      reinterpret_cast<void *>(&hipdnn_ep_budget_register_cache));
+  add("hipdnn_ep_budget_unregister_cache",
+      reinterpret_cast<void *>(&hipdnn_ep_budget_unregister_cache));
+  add("hipdnn_ep_budget_category",
+      reinterpret_cast<void *>(&hipdnn_ep_budget_category));
+#ifdef HIPDNN_EP_LINK_HIP_HOST
+  if (hipdnn_ep::device_budget::current().account) {
+    add("hipMalloc", reinterpret_cast<void *>(&allocateDeviceMemory));
+    add("hipFree", reinterpret_cast<void *>(&freeDeviceMemory));
+  }
+#endif
   return jit.getMainJITDylib().define(
       llvm::orc::absoluteSymbols(std::move(syms)));
 }

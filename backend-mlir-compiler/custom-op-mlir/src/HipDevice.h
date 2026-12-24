@@ -29,6 +29,11 @@ int requireHipDevice(int ordinal, int *locked);
 // Makes selectHipDevice() the calling thread's current HIP device.
 void useSelectedHipDevice();
 
+// Host HIP calls for bitcode allocations. Keep HIP headers out of LLVM JIT
+// code.
+int allocateDeviceMemory(void **pointer, size_t bytes);
+int freeDeviceMemory(void *pointer);
+
 // gcnArchName of selectHipDevice() without its ":<feature>" suffix; gfx1151
 // when it cannot be read.
 std::string selectedHipDeviceArch();

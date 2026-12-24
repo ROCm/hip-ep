@@ -4,6 +4,10 @@
  */
 #pragma once
 #include "./api-ptrs.hpp"
+#include <memory>
+namespace hipdnn_ep::device_budget {
+class ModelBudget;
+}
 #include "./ir-converter.hpp"
 #include "morphizen/custom_op.h" // in onnxruntime/core/providers/morphizen/include
 #include "morphizen/morphizen-ort-api-ext.hpp"
@@ -108,6 +112,7 @@ private:
       std::vector<std::unique_ptr<morphizen::ExecutionProvider>>>;
   using my_ep_uptr_t = std::shared_ptr<my_ep_t>;
   // we have to hide the implementation by forward declaration.
+  std::shared_ptr<hipdnn_ep::device_budget::ModelBudget> budget_;
   mutable my_ep_uptr_t execution_providers_;
   std::unordered_map<std::string, std::string> provider_options_;
   std::map<std::string, std::string> session_configs_;

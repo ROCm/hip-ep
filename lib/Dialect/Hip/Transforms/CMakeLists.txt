@@ -84,6 +84,7 @@ add_library(HipDialectTransforms STATIC
   MaterializeHostScalars.cpp
   OptimizeMemRefs.cpp
   Pipelines.cpp
+  PlanPrefillWorkspace.cpp
   PoolAllocs.cpp
   PoolLifetimeAnalysis.cpp
   PromoteStridedHipOperands.cpp

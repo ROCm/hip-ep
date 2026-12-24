@@ -17,7 +17,8 @@
 #ifndef HIPDNN_EP_RUNTIME_STATE_INTERNAL_H
 #define HIPDNN_EP_RUNTIME_STATE_INTERNAL_H
 
-#include "runtime_types.h"
+// The include path selects the real or mock runtime types.
+#include <runtime_types.h>
 // For hipdnn_output_allocator_t (the output_allocator field below). Acyclic:
 // hipdnn_ep_runtime.h only forward-declares RuntimeState; it does not include
 // this internal header.
@@ -419,15 +420,15 @@ struct RuntimeState {
 
   // QMoE expert slot cache (real/qmoe_expert_cache.cpp), created by the first
   // offloaded wrap_qmoe. Cleanup calls the destroy hook it installs, before the
-  // disk-resident views go away. A failed create or node registration is
-  // latched so later calls do not retry it.
+  // disk-resident views go away. Permanent expert-table or layout errors
+  // are latched across invocations.
+  // Registers an idle-pool reclamation callback with the budget account.
+  void *budget_cache_registration;
   void *qmoe_expert_cache;
   void (*qmoe_expert_cache_destroy)(RuntimeState *state);
   bool qmoe_expert_cache_failed;
-  // Installed by a slot cache. Frees expert slots so that a device charge or
-  // allocation of `bytes` can be retried; returns the bytes freed, 0 when
-  // nothing more can be freed. Synchronizes the state stream.
-  size_t (*qmoe_expert_cache_reclaim)(RuntimeState *state, size_t bytes);
+  // An unbudgeted session can reclaim its own idle pools after a driver OOM.
+  uint64_t (*reclaim_idle_experts)(void *state, uint64_t bytes);
 
   // KV mirror (real/kv_mirror.cpp). The table is borrowed from the caller and
   // set only for the duration of one inference_compute; the events and the
@@ -443,32 +444,33 @@ struct RuntimeState {
   // the state, after the mirror.
   hipStream_t kv_mirror_stream;
 
-  // Bytes charged to the device budget per live hipdnn_ep_state_device_alloc
-  // allocation that is not an arena block; null until the first one.
-  void *device_charges;
+  // Forecasts are reset at compute entry. The late pool forecast stays
+  // outstanding until that domain is allocated.
+  size_t prefill_workspace_bytes;
+  size_t pending_prefill_pool_bytes;
+  int prefill_pool_domain;
+  size_t prefill_workspace_reserve_bytes;
+
+  void reset_prefill_forecast() {
+    prefill_workspace_bytes = 0;
+    pending_prefill_pool_bytes = 0;
+    prefill_pool_domain = -1;
+  }
 };
 
-// Every session-owned device transient (pools, workspace, op scratch) must be
-// allocated and freed through these, never with raw hipMalloc/hipFree, so it
-// is served from the transient arena when one exists and has room, and charged
-// to the process-wide device budget otherwise. Both keep hipMalloc/hipFree
-// semantics, including the device synchronization on free; alloc returns
-// hipErrorOutOfMemory without allocating when the budget refuses the charge.
-// Before failing, alloc reclaims QMoE expert slots and retries.
-// The QMoE expert slot pools and resident tables are hipMalloc'd directly and
-// charge the budget themselves; reclaim may free and rebuild the slot pools.
+// Pools and operator scratch use these helpers so an unbudgeted session can
+// reuse its transient arena. For a budgeted session, hipMalloc and hipFree
+// go through the session's account, which can reclaim idle expert pools.
+size_t hipdnn_ep_direct_device_bytes(RuntimeState *state, void *ptr,
+                                     size_t capacity);
+size_t hipdnn_ep_direct_pool_bytes(RuntimeState *state, int domain);
+size_t hipdnn_ep_pending_pool_bytes(RuntimeState *state, size_t domain,
+                                    size_t requested);
+extern "C" int hipdnn_ep_state_reserve_workspace(RuntimeState *state,
+                                                 size_t requested,
+                                                 size_t target);
 hipError_t hipdnn_ep_state_device_alloc(RuntimeState *state, void **ptr,
                                         size_t size);
 hipError_t hipdnn_ep_state_device_free(RuntimeState *state, void *ptr);
-
-// Charge / return device bytes against the process-wide budget
-// (residency_budget.h) for buffers allocated with raw hipMalloc. Reserve BEFORE
-// the allocation and release exactly the bytes that were allocated.
-// reserve_device_bytes returns false when the charge would exceed a configured
-// budget even after reclaiming QMoE expert slots, in which case nothing was
-// charged and the caller must not allocate. With an unlimited budget it only
-// accounts.
-bool hipdnn_ep_state_reserve_device_bytes(RuntimeState *state, size_t bytes);
-void hipdnn_ep_state_release_device_bytes(size_t bytes);
 
 #endif // HIPDNN_EP_RUNTIME_STATE_INTERNAL_H

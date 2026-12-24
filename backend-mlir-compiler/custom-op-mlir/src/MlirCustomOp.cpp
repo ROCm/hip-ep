@@ -3,6 +3,9 @@
  * Licensed under the MIT License.
  */
 #include "MlirCustomOp.h"
+#include "hip/device_memory_budget.h"
+#include "hip/runtime_status_abi.h"
+#include <charconv>
 
 // CRITICAL: morphizen.hpp must be included before other morphizen headers
 #include "morphizen/env_config.hpp"
@@ -589,6 +592,8 @@ struct OutputAllocatorCtx {
   std::vector<PendingD2H> pending_d2h; // filled during compute, consumed after
   // Output-completeness guard: which metadata outputs received an alloc call.
   std::vector<bool> allocated;
+  bool budgeted = false;
+  unsigned char empty_output = 0;
 };
 
 #ifdef HIPDNN_EP_LINK_HIP_HOST
@@ -596,21 +601,19 @@ struct OutputAllocatorCtx {
 // hipFree + hipMalloc (never shrinks). Safe within a Compute(): each output
 // index is allocated exactly once, so a grow here cannot invalidate a pointer
 // the DLL is still about to write this pass (distinct indices = distinct
-// buffers). LOG(FATAL) on failure -- never returns null.
+// buffers). An allocation failure leaves the slot empty for a retry.
 static void *ensure_host_out_slot(std::vector<HostOutputScratch> &scratch,
                                   size_t idx, size_t nbytes) {
   if (idx >= scratch.size())
     scratch.resize(idx + 1);
   HostOutputScratch &slot = scratch[idx];
   if (slot.capacity < nbytes) {
-    if (slot.ptr)
-      (void)hipFree(slot.ptr);
+    if (slot.ptr && customop::freeDeviceMemory(slot.ptr) != hipSuccess)
+      return nullptr;
+    slot = {};
     void *p = nullptr;
-    hipError_t e = hipMalloc(&p, nbytes ? nbytes : 1);
-    if (e != hipSuccess || !p)
-      LOG(FATAL) << "hipMalloc(" << nbytes
-                 << ") for output-allocator host scratch failed: "
-                 << hipGetErrorString(e);
+    if (customop::allocateDeviceMemory(&p, nbytes) != hipSuccess)
+      return nullptr;
     slot.ptr = p;
     slot.capacity = nbytes;
   }
@@ -620,9 +623,7 @@ static void *ensure_host_out_slot(std::vector<HostOutputScratch> &scratch,
 
 // C callback installed on the RuntimeState (output_allocator_t.allocate).
 // noexcept: invoked from C (the model.dll runtime); a C++ exception crossing
-// that boundary is UB. Any failure aborts via LOG(FATAL) with a clear message
-// rather than returning null (a null would be written by the DLL -> segfault
-// with no diagnostic).
+// that boundary is UB. Budgeted artifacts check a null return before use.
 void *output_allocate_cb(void *self, int64_t out_idx, const int64_t *shape,
                          int64_t rank, int64_t elem_size) noexcept {
   auto *octx = static_cast<OutputAllocatorCtx *>(self);
@@ -649,6 +650,9 @@ void *output_allocate_cb(void *self, int64_t out_idx, const int64_t *shape,
 
     octx->allocated[static_cast<size_t>(out_idx)] = true;
 
+    if (std::find(out_shape.begin(), out_shape.end(), 0) != out_shape.end())
+      return ort_ptr ? ort_ptr : &octx->empty_output;
+
     if (mem_type == TENSOR_MEMORY_GPU) {
       // Zero-copy: ORT buffer is already GPU-accessible (e.g. the EP's
       // host-mapped allocator, or caller-provided device memory). The DLL
@@ -666,6 +670,12 @@ void *output_allocate_cb(void *self, int64_t out_idx, const int64_t *shape,
     size_t nbytes = nelem * static_cast<size_t>(elem_size);
     void *gpu = ensure_host_out_slot(*octx->host_out_scratch,
                                      static_cast<size_t>(out_idx), nbytes);
+    if (!gpu) {
+      if (octx->budgeted)
+        return nullptr;
+      LOG(FATAL) << "hipMalloc(" << nbytes
+                 << ") for host output scratch failed";
+    }
     octx->pending_d2h.push_back({gpu, ort_ptr, nbytes});
     return gpu;
 #else
@@ -674,9 +684,13 @@ void *output_allocate_cb(void *self, int64_t out_idx, const int64_t *shape,
     return ort_ptr;
 #endif
   } catch (const std::exception &e) {
+    if (octx->budgeted)
+      return nullptr;
     LOG(FATAL) << "output allocator callback failed for out_idx " << out_idx
                << ": " << e.what();
   } catch (...) {
+    if (octx->budgeted)
+      return nullptr;
     LOG(FATAL) << "output allocator callback failed for out_idx " << out_idx
                << " (unknown exception)";
   }
@@ -713,6 +727,29 @@ MlirCustomOp::MlirCustomOp(
   // The config borrows `options`, so it must outlive the create() call below.
   using ProviderOptionMap = std::map<std::string, std::string>;
   auto options = context->get_all_provider_options();
+  if (const auto it = options.find("hip_internal_model_account");
+      it != options.end()) {
+    const char *end = it->second.data() + it->second.size();
+    const auto parsed =
+        std::from_chars(it->second.data(), end, budget_account_);
+    if (parsed.ec != std::errc() || parsed.ptr != end || !budget_account_)
+      throw std::runtime_error("Invalid HIP model memory budget account");
+    const auto &graph = options.at("hip_internal_model_graph");
+    const auto last = graph.data() + graph.size();
+    const auto result = std::from_chars(graph.data(), last, budget_graph_);
+    if (result.ec != std::errc() || result.ptr != last)
+      throw std::runtime_error("Invalid HIP model graph ID");
+    for (int i = 0; i < meta_def->inputs_size(); ++i) {
+      if (meta_def->inputs(i) == "image_features") {
+        budget_image_features_input_ = i;
+        break;
+      }
+    }
+  }
+  hipdnn_ep::device_budget::ScopedAccount budget(
+      budget_account_, HIP_BUDGET_FIXED, budget_graph_);
+  if (budget_account_ && !budget.entered())
+    throw std::runtime_error("HIP model memory budget account is unavailable");
   hipdnn_ep_init_config config{
       &options,
       [](void *self) -> size_t {
@@ -734,9 +771,12 @@ MlirCustomOp::MlirCustomOp(
   auto artifact_bytes =
       load_artifact_from_epcontext(context, metadata_.artifact_filename());
   auto kind = determine_artifact_kind(metadata_.artifact_format());
+  if (budget_account_ && kind != customop::ArtifactKind::LLVM_IR)
+    throw std::runtime_error(
+        "HIP model memory budgeting requires LLVM IR artifacts");
   customop::useSelectedHipDevice();
-  inference_state_ =
-      customop::InferenceState::create(artifact_bytes, fs.get(), &config, kind);
+  inference_state_ = customop::InferenceState::create(
+      artifact_bytes, fs.get(), &config, kind, budget_account_ != 0);
 }
 
 MlirCustomOp::~MlirCustomOp() {
@@ -745,7 +785,7 @@ MlirCustomOp::~MlirCustomOp() {
   // No-op when every output was GPU-aliased (the vector stays empty).
   for (const HostOutputScratch &slot : host_out_scratch_)
     if (slot.ptr)
-      (void)hipFree(slot.ptr);
+      (void)customop::freeDeviceMemory(slot.ptr);
 
   // Release the lazy-allocated HIPDNN_EP_PERF event pair. Created on first
   // perf-enabled Compute() and reused for the session lifetime; nullptr here
@@ -789,6 +829,12 @@ void MlirCustomOp::compute_with_output_allocator(
 #endif
 
   auto inputs = marshal_input_tensors(context, input_index_map_);
+  if (budget_image_features_input_ >= 0) {
+    const auto &shape = inputs.shapes[budget_image_features_input_];
+    if (shape.size() != 2 || shape.front() != 0)
+      throw std::runtime_error(
+          "HIP model budget requires empty rank-2 image_features");
+  }
 #ifdef HIPDNN_EP_LINK_HIP_HOST
   if (perf)
     t_after_in = EpPerfTimer::clock::now();
@@ -801,6 +847,7 @@ void MlirCustomOp::compute_with_output_allocator(
   octx.output_index_map = &output_index_map_;
   octx.host_out_scratch = &host_out_scratch_;
   octx.allocated.assign(metadata_.outputs().size(), false);
+  octx.budgeted = budget_account_ != 0;
 
   output_allocator_t alloc;
   alloc.self = &octx;
@@ -826,9 +873,22 @@ void MlirCustomOp::compute_with_output_allocator(
   if (ret != 0) {
     // Do not copy or publish outputs after a runtime admission/kernel failure.
     // The EP Compute callback converts this exception to an OrtStatus.
-    throw std::runtime_error(
-        "inference_compute (allocator) failed with code: " +
-        std::to_string(ret));
+    std::string error = "inference_compute (allocator) failed with code: " +
+                        std::to_string(ret);
+    HipBudgetSnapshot budget{};
+    if (ret == HIPDNN_EP_ERR_GPU_ALLOC_FAILED && budget_account_ &&
+        hipdnn_ep_budget_snapshot(&budget)) {
+      error += " (chunk=" + std::to_string(budget.chunk) +
+               ", context=" + std::to_string(budget.context) +
+               ", byte limit=" + std::to_string(budget.limit) +
+               ", planned graph workspace=" +
+               std::to_string(budget.workspace_floor) +
+               ", fixed and application buffers=" +
+               std::to_string(budget.used[HIP_BUDGET_FIXED] +
+                              budget.used[HIP_BUDGET_STATE]) +
+               ")";
+    }
+    throw std::runtime_error(error);
   }
 
   // Output-completeness guard. Every declared output must be produced in-graph
@@ -883,6 +943,10 @@ void MlirCustomOp::compute_with_output_allocator(
 void MlirCustomOp::Compute(const OrtApi *api, OrtKernelContext *context) const {
   MY_LOG(2) << "MlirCustomOp::Compute() called";
   customop::useSelectedHipDevice();
+  hipdnn_ep::device_budget::ScopedAccount budget(
+      budget_account_, HIP_BUDGET_WORKSPACE, budget_graph_);
+  if (budget_account_ && !budget.entered())
+    throw std::runtime_error("HIP model memory budget account is unavailable");
 
   // Tell the runtime that a new forward pass is starting so per-Compute()
   // caches (currently the GQA seqlens_k cache) are invalidated. No-op if
