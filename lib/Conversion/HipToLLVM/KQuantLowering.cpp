@@ -603,6 +603,39 @@ struct KQuantMulMatIdWeightedSumQ8_1OpLowering
   }
 };
 
+/// The first byte (`offset` on), the budget, the bytes to the source's end
+/// and the competing bytes (0 without them).
+struct PrefetchOpLowering : public ConvertOpToLLVMPattern<PrefetchOp> {
+  using ConvertOpToLLVMPattern::ConvertOpToLLVMPattern;
+
+  LogicalResult
+  matchAndRewrite(PrefetchOp op, OpAdaptor adaptor,
+                  ConversionPatternRewriter &rewriter) const override {
+    Location loc = op.getLoc();
+    auto sourceType = cast<MemRefType>(op.getSource().getType());
+    if (!sourceType.hasStaticShape() ||
+        !sourceType.getElementType().isIntOrFloat())
+      return rewriter.notifyMatchFailure(op, "requires a static source");
+    const int64_t total =
+        sourceType.getNumElements() * sourceType.getElementTypeBitWidth() / 8;
+    const int64_t offset = std::min<int64_t>(op.getOffset(), total);
+    Value pointer =
+        extractContiguousMemRefPtr(adaptor.getSource(), rewriter, loc);
+    if (offset > 0)
+      pointer = LLVM::GEPOp::create(rewriter, loc, pointer.getType(),
+                                    rewriter.getI8Type(), pointer,
+                                    ArrayRef<LLVM::GEPArg>{offset});
+    return callWrapper(
+        op, kWrapPrefetch, adaptor.getCtx(), {pointer},
+        {createI64(rewriter, loc, op.getBytes()),
+         createI64(rewriter, loc, total - offset),
+         adaptor.getCompetingBytes() ? adaptor.getCompetingBytes()
+                                     : createI64(rewriter, loc, 0),
+         adaptor.getRows() ? adaptor.getRows() : createI64(rewriter, loc, 1)},
+        rewriter);
+  }
+};
+
 /// The rows the indices hold, as many as their elements.
 struct KQuantGetRowsOpLowering
     : public ConvertOpToLLVMPattern<KQuantGetRowsOp> {
@@ -1084,7 +1117,7 @@ void populateKQuantLoweringPatterns(const LLVMTypeConverter &converter,
   patterns
       .add<QuantizeQ8_1OpLowering, SkipRmsNormQ8_1OpLowering,
            KQuantMatmulOpLowering, KQuantMatmulQ8_1OpLowering,
-           KQuantSwigluQ8_1OpLowering, MoeRouteOpLowering,
+           PrefetchOpLowering, KQuantSwigluQ8_1OpLowering, MoeRouteOpLowering,
            KQuantMulMatIdQ8_1OpLowering, KQuantMulMatIdSwigluQ8_1OpLowering,
            KQuantMulMatIdWeightedSumQ8_1OpLowering, KQuantGetRowsOpLowering,
            GatedDeltaNetGgmlOpLowering, GatedDeltaNetGgmlCacheOpLowering,
