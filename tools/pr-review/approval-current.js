@@ -54,7 +54,10 @@ function codeLines(path, text) {
   let inBlock = false;
   for (const raw of text.split('\n')) {
     const line = raw.trim();
-    if (!line) continue;
+    if (!line) {
+      lines.push(raw);
+      continue;
+    }
     if (slash && inBlock) {
       const end = line.indexOf('*/');
       if (end !== -1) {
