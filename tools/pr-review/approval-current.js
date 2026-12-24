@@ -25,7 +25,7 @@ const slashComments = /\.(c|cc|cpp|cxx|h|hh|hpp|hxx|inc|hip|cu|cuh|js|cjs|mjs|ts
 // A comment that starts with "WORD:" may be a lit RUN/CHECK line, a lint
 // pragma or a type annotation, and a shebang selects the interpreter. Both
 // count as code.
-const directive = /^(\/\/|#)\s*[\w-]+:|^#!/;
+const directive = /^(\/\/|#)\s*(?:[\w-]+:|expected-(?:error|warning|note|remark)(?:-re)?(?:\s|@|$)|expected-no-diagnostics\b|-{5,}\s*$)|^#!/;
 
 function git(repo, args, input) {
   return execFileSync('git', ['-C', repo, ...args], {
