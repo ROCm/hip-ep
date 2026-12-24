@@ -451,6 +451,12 @@ void *hipdnn_ep_state_get_matmul_group_scratch(RuntimeState *state);
 int hipdnn_ep_state_ensure_matmul_group_scratch(RuntimeState *state,
                                                 size_t needed_size);
 
+// Session-shared fp16 copy of the MatMulNBits weight being multiplied by the
+// RDNA prefill GEMM. Same policy as the dp4a scratch above.
+void *hipdnn_ep_state_get_matmul_dequant_scratch(RuntimeState *state);
+int hipdnn_ep_state_ensure_matmul_dequant_scratch(RuntimeState *state,
+                                                  size_t needed_size);
+
 // Per-session scratch for split-row ReduceSum/ReduceMean (fp32 partial sums).
 // Same policy as the scratch buffers above: grown on demand, never shrunk,
 // freed in hipdnn_ep_state_cleanup.

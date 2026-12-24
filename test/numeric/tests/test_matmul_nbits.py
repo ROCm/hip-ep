@@ -287,6 +287,45 @@ class TestMatMulNBits:
         assert np.isfinite(actual[0]).all()
         compare_outputs(actual, expected, atol=1e-2, rtol=1e-2)
 
+    @pytest.mark.parametrize("explicit_zp", [False, True])
+    @pytest.mark.parametrize(
+        "seq_len,K,N,block_size",
+        [
+            (256, 512, 2048, 32),
+            (256, 8192, 256, 32),
+            (1024, 2048, 512, 32),
+            (300, 1024, 1024, 128),
+        ],
+    )
+    def test_matmul_nbits_long_prefill(
+        self, model_runner, seq_len, K, N, block_size, explicit_zp
+    ):
+        """M >= 256 and N >= 256: the dequantize-then-GEMM prefill path.
+
+        The first three shapes have an entry in the runtime's fixed algo
+        table, the last one runs the library's default algo.
+        """
+        zp = None
+        if explicit_zp:
+            zp = (
+                np.random.default_rng(7)
+                .integers(0, 16, [N, K // block_size])
+                .astype(np.float16)
+            )
+        model = _make_matmul_nbits_model(
+            1,
+            seq_len,
+            K,
+            N,
+            scale_range=(-0.02, 0.02),
+            block_size=block_size,
+            zero_points=zp,
+        )
+        x = np.random.default_rng(99).uniform(-1, 1, [1, seq_len, K])
+        actual, expected = model_runner.run_sample(model, [x.astype(np.float16)])
+        assert np.isfinite(actual[0]).all()
+        compare_outputs(actual, expected, atol=5e-2, rtol=1e-2, cos_threshold=0.999)
+
     @pytest.mark.parametrize("seq_len", [1, 8, 64])
     def test_matmul_nbits_fp32_activation_fp32_scale(self, model_runner, seq_len):
         """fp32 activation + fp32 scale (PSU_MF_LORA lm_head shape/dtype).
