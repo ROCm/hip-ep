@@ -125,7 +125,7 @@ __device__ __forceinline__ bool tile_row(const Args &a, int r, int group, int kv
                                          int &token, int &head, int &position) {
   const int local = r / a.hpr;
   const int in_group = group * 16 + r % a.hpr;
-  if (local >= a.tpt || int64_t(tok0) + local >= q_len || in_group >= a.hpg) return false;
+  if (local >= a.tpt || unsigned(tok0) + unsigned(local) >= unsigned(q_len) || in_group >= a.hpg) return false;
   token = q_begin + tok0 + local;
   head = kv * a.hpg + in_group;
   position = past + tok0 + local;
@@ -153,8 +153,9 @@ __global__ void __launch_bounds__(kThreads)
   // Block x enumerates the tiles of each request in order; spare blocks exit.
   int t = int(blockIdx.x), b = 0, tile = -1;
   for (; b < a.batch; ++b) {
-    // 64-bit: accepted lengths reach INT32_MAX, so q + tpt - 1 can overflow.
-    const int n = int((int64_t(a.cum[b + 1]) - a.cum[b] + a.tpt - 1) / a.tpt);
+    // Unsigned: accepted lengths reach INT32_MAX, so q + tpt - 1 can exceed
+    // the signed range but stays below 2^32.
+    const int n = int((unsigned(a.cum[b + 1] - a.cum[b]) + unsigned(a.tpt) - 1u) / unsigned(a.tpt));
     if (t < n) { tile = t; break; }
     t -= n;
   }
@@ -164,12 +165,16 @@ __global__ void __launch_bounds__(kThreads)
   const int tok0 = tile * a.tpt;
   // Key positions are bounded by the validated post length (<= INT32_MAX);
   // range arithmetic that can step past it is done in 64 bits.
-  const int kmax = past + int(min<int64_t>(q_len, int64_t(tok0) + a.tpt)) - 1;  // last causal key
-  int64_t key_begin = 0, key_end = int64_t(kmax) + 1;
+  // Positions are bounded by the validated post length (<= INT32_MAX). Range
+  // arithmetic that can step past it uses unsigned 32 bits: every value below
+  // stays under 2^31 + 64 * kKeys, so it cannot wrap.
+  const int kmax = past + int(min(unsigned(q_len), unsigned(tok0) + unsigned(a.tpt))) - 1;  // last causal key
+  const unsigned key_last = unsigned(kmax);
+  unsigned key_begin = 0, key_end = key_last + 1u;
   if (a.splits > 1) {
-    int64_t chunk = (key_end + a.splits - 1) / a.splits;
-    chunk = (chunk + kKeys - 1) / kKeys * kKeys;
-    key_begin = int64_t(blockIdx.z) * chunk;
+    unsigned chunk = (key_end + unsigned(a.splits) - 1u) / unsigned(a.splits);
+    chunk = (chunk + kKeys - 1u) / kKeys * kKeys;
+    key_begin = blockIdx.z * chunk;
     key_end = min(key_end, key_begin + chunk);
   }
 
@@ -213,11 +218,11 @@ __global__ void __launch_bounds__(kThreads)
   _Float16 *my_values = values[wave];
 
   int it = 0;
-  for (int64_t kb = key_begin; kb < key_end; kb += kKeys, ++it) {
+  for (unsigned kb = key_begin; kb < key_end; kb += kKeys, ++it) {
     acc_t s[2];
 #pragma unroll
     for (int n = 0; n < 2; ++n) {
-      const int key = int(min<int64_t>(kb + n * 16 + col, kmax));
+      const int key = int(min(kb + unsigned(n * 16 + col), key_last));
       const __half *kr = a.k + key_row(key) + wave * kSlice + hipdnn_wmma_k_off(pair);
       acc_t acc = {};
 #pragma unroll
@@ -242,8 +247,9 @@ __global__ void __launch_bounds__(kThreads)
         float sum = 0.f;
 #pragma unroll
         for (int w = 0; w < kWaves; ++w) sum += reduce[buffer][w][n * 8 + e][lane];
-        const int64_t key = kb + n * 16 + col;
-        sc[n][e] = key < key_end && key <= limits[hipdnn_wmma_acc_row(pair, e)] ? sum * a.scale_log2 : -INFINITY;
+        const unsigned key = kb + unsigned(n * 16 + col);
+        // key < key_end <= 2^31 makes the signed view exact.
+        sc[n][e] = key < key_end && int(key) <= limits[hipdnn_wmma_acc_row(pair, e)] ? sum * a.scale_log2 : -INFINITY;
       }
     if constexpr (kLean) HIPDNN_LDS_BARRIER();  // sums read before the next overwrite
 #pragma unroll
@@ -273,8 +279,8 @@ __global__ void __launch_bounds__(kThreads)
           &my_probs[col * kPStride + step * 16 + hipdnn_wmma_k_off(pair)]);
       // Stage V^T for 16 keys x 64 dims at a time: lane (kp, dq) moves two
       // keys x 16 dims; positions past the causal end are clamped (P = 0).
-      const int k0 = int(min<int64_t>(kb + step * 16 + 2 * kp, kmax));
-      const int k1 = int(min<int64_t>(kb + step * 16 + 2 * kp + 1, kmax));
+      const int k0 = int(min(kb + unsigned(step * 16 + 2 * kp), key_last));
+      const int k1 = int(min(kb + unsigned(step * 16 + 2 * kp + 1), key_last));
       const __half *v0 = a.v + key_row(k0) + wave * kSlice + dq * 16;
       const __half *v1 = a.v + key_row(k1) + wave * kSlice + dq * 16;
 #pragma unroll
@@ -308,8 +314,8 @@ __global__ void __launch_bounds__(kThreads)
     for (int step = 0; step < 2; ++step) {
       // Stage V^T for 16 keys of this wave's D slice: lane (kp, dq) moves two
       // keys x 32 dims; positions past the causal end are clamped (P = 0).
-      const int k0 = int(min<int64_t>(kb + step * 16 + 2 * kp, kmax));
-      const int k1 = int(min<int64_t>(kb + step * 16 + 2 * kp + 1, kmax));
+      const int k0 = int(min(kb + unsigned(step * 16 + 2 * kp), key_last));
+      const int k1 = int(min(kb + unsigned(step * 16 + 2 * kp + 1), key_last));
       const __half *v0 = a.v + key_row(k0) + wave * kSlice + dq * 32;
       const __half *v1 = a.v + key_row(k1) + wave * kSlice + dq * 32;
       half8_t r0[4], r1[4];
