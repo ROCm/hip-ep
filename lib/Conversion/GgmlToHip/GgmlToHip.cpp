@@ -461,6 +461,65 @@ static LogicalResult lowerPackedRuntimeWeights(ModuleOp module,
   return success();
 }
 
+/// A reshape to a dynamic shape whose extents are scalars, as a collapse to
+/// one dimension and an expansion sized by them. As a tensor.reshape it
+/// bufferizes to a memref.reshape of a shape buffer that the host writes and
+/// the reshape's lowering reads back; that buffer is host-mapped scratch, and
+/// when a HIP op also uses it (a shape vector CSE shares between layers) the
+/// read waits for the stream, once per layer. The collapse and the expansion
+/// are views sized by SSA values. Both order the elements row-major, as
+/// tensor.reshape does. A static result reads no extent and keeps its reshape.
+struct ReshapeByExtents final : OpRewritePattern<tensor::ReshapeOp> {
+  using OpRewritePattern::OpRewritePattern;
+
+  LogicalResult matchAndRewrite(tensor::ReshapeOp reshape,
+                                PatternRewriter &rewriter) const override {
+    auto resultType = dyn_cast<RankedTensorType>(reshape.getResult().getType());
+    auto sourceType = dyn_cast<RankedTensorType>(reshape.getSource().getType());
+    auto shape = reshape.getShape().getDefiningOp<tensor::FromElementsOp>();
+    if (!resultType || resultType.hasStaticShape() || !sourceType ||
+        sourceType.getRank() == 0 || !shape)
+      return failure();
+
+    Location loc = reshape.getLoc();
+    Value flat = reshape.getSource();
+    if (sourceType.getRank() != 1)
+      flat = tensor::CollapseShapeOp::create(rewriter, loc, flat,
+                                             wholeGroup(sourceType.getRank()));
+    // An expansion to dynamic extents takes a dynamic dimension.
+    auto dynamicFlat = RankedTensorType::get({ShapedType::kDynamic},
+                                             sourceType.getElementType(),
+                                             sourceType.getEncoding());
+    if (flat.getType() != dynamicFlat)
+      flat = tensor::CastOp::create(rewriter, loc, dynamicFlat, flat);
+    if (resultType.getRank() == 1) {
+      rewriter.replaceOpWithNewOp<tensor::CastOp>(reshape, resultType, flat);
+      return success();
+    }
+    SmallVector<OpFoldResult> extents;
+    for (auto [dim, element] : llvm::enumerate(shape.getElements())) {
+      if (!resultType.isDynamicDim(dim)) {
+        extents.push_back(rewriter.getIndexAttr(resultType.getDimSize(dim)));
+        continue;
+      }
+      Value extent = element;
+      if (!extent.getType().isIndex())
+        extent = arith::IndexCastOp::create(rewriter, loc,
+                                            rewriter.getIndexType(), extent);
+      extents.push_back(extent);
+    }
+    rewriter.replaceOpWithNewOp<tensor::ExpandShapeOp>(
+        reshape, resultType, flat, wholeGroup(resultType.getRank()), extents);
+    return success();
+  }
+
+private:
+  /// One reassociation group of all `rank` dimensions.
+  static SmallVector<ReassociationIndices> wholeGroup(int64_t rank) {
+    return {llvm::to_vector(llvm::seq<int64_t>(0, rank))};
+  }
+};
+
 struct ConvertGgmlToHipPass
     : impl::ConvertGgmlToHipPassBase<ConvertGgmlToHipPass> {
   using ConvertGgmlToHipPassBase::ConvertGgmlToHipPassBase;
@@ -495,7 +554,9 @@ struct ConvertGgmlToHipPass
     RewritePatternSet fusionPatterns(&context);
     populateGgmlFusionPatterns(fusionPatterns);
     populateGgmlArgsortPrefixFusionPatterns(fusionPatterns);
+    populateGgmlRecurrentFusionPatterns(fusionPatterns);
     populateGgmlRmsNormScaleFusionPatterns(fusionPatterns);
+    populateGgmlHyperConnectionFusionPatterns(fusionPatterns);
     if (failed(applyPatternsGreedily(module, std::move(fusionPatterns)))) {
       signalPassFailure();
       return;
@@ -552,7 +613,10 @@ struct ConvertGgmlToHipPass
 
     RewritePatternSet hipFusionPatterns(&context);
     populateHipAddRmsNormQ8FusionPatterns(hipFusionPatterns);
+    populateHipHeadRowsFusionPatterns(hipFusionPatterns);
+    populateHipCopyFoldingPatterns(hipFusionPatterns);
     populateHipKQuantSwiGluFusionPatterns(hipFusionPatterns);
+    populateHipHyperConnectionQ8Patterns(hipFusionPatterns);
     populateHipKQuantMoeFusionPatterns(hipFusionPatterns);
     populateHipQuantizePrologueFusionPatterns(hipFusionPatterns);
     if (failed(applyPatternsGreedily(module, std::move(hipFusionPatterns)))) {
@@ -582,6 +646,13 @@ struct ConvertGgmlToHipPass
     RewritePatternSet shapePatterns(&context);
     tensor::DimOp::getCanonicalizationPatterns(shapePatterns, &context);
     if (failed(applyPatternsGreedily(module, std::move(shapePatterns)))) {
+      signalPassFailure();
+      return;
+    }
+    // Then the dynamic reshapes those extents size, by the extents.
+    RewritePatternSet reshapePatterns(&context);
+    reshapePatterns.add<ReshapeByExtents>(&context);
+    if (failed(applyPatternsGreedily(module, std::move(reshapePatterns)))) {
       signalPassFailure();
       return;
     }
