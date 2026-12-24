@@ -69,6 +69,14 @@ bool wmmaAttentionTakes(const TileAttentionArgs &args);
 size_t wmmaAttentionScratchBytes(const TileAttentionArgs &args);
 int launchWmmaAttention(const TileAttentionArgs &args);
 
+// The streaming decode kernel (token_major_gqa_decode.hip): whether it takes
+// the call - a step of few query rows a KV head over a cache of keys and
+// values of one width - the scratch its split results take, and the launch
+// (kTileUnsupported when it does not take the call).
+bool decodeAttentionTakes(const TileAttentionArgs &args);
+size_t decodeAttentionScratchBytes(const TileAttentionArgs &args);
+int launchDecodeAttention(const TileAttentionArgs &args);
+
 // The most key splits (the tile kernel's parallel blocks) the merge reads.
 constexpr int kMaxCombinedSplits = 64;
 // Merges `splits` partial results of each output row - their unnormalized

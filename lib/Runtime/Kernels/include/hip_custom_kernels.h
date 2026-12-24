@@ -6197,10 +6197,11 @@ HIP_KERNEL_API int hip_token_major_gqa(
 
 /* hip_token_major_gqa on the kernel a caller names rather than the one its
  * autotune table resolves (autotune/token_major_gqa): llama.cpp's tile
- * kernel, or the matrix-core one. For the table's sweep and for tests; -1 when
- * the call cannot run there. */
+ * kernel, the matrix-core one, or the streaming decode kernel. For the table's
+ * sweep and for tests; -1 when the call cannot run there. */
 #define HIP_TOKEN_MAJOR_GQA_KERNEL_TILE 0
 #define HIP_TOKEN_MAJOR_GQA_KERNEL_WMMA 1
+#define HIP_TOKEN_MAJOR_GQA_KERNEL_DECODE 2
 HIP_KERNEL_API int hip_token_major_gqa_configured(
     void *stream, const float *query, const void *key_cache,
     const void *value_cache, const void *mask, float *output,
