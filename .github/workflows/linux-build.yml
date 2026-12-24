@@ -405,6 +405,22 @@ jobs:
             --hip_arch "${{ env.HIP_ARCHITECTURES }}" \
             --cmake_prefix_path "${{ runner.workspace }}/llvm-install;${{ runner.workspace }}/ort-install"
 
+      - name: Run memory budget host tests
+        shell: bash
+        run: |
+          set -euo pipefail
+          BUILD="${{ runner.workspace }}/build/$(basename "$PWD")"
+          cmake --build "$BUILD" --config Release --target \
+            test-device-memory-budget test-prefill-workspace-budget \
+            test-matmul-nbits-workspace test-qmoe-workspace-admission \
+            test-output-allocator
+          for test in DeviceMemoryBudgetUnitTest PrefillWorkspaceBudgetUnitTest \
+            MatMulNBitsWorkspaceUnitTest QMoEWorkspaceAdmissionUnitTest \
+            OutputAllocatorUnitTest; do
+            ctest --test-dir "$BUILD" -C Release --no-tests=error \
+              -R "^$test$" --output-on-failure
+          done
+
       # Require DF_1_NODELETE and the plugin entry points. No GPU: constructors
       # must not touch a device.
       - name: Check libhipgpu.so ELF contract

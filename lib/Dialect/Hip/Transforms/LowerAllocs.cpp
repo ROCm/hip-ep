@@ -17,6 +17,7 @@
 #include "hip/Dialect/Hip/IR/HipDialect.h"
 #include "hip/Dialect/Hip/Transforms/BufferUtils.h"
 #include "hip/Dialect/Hip/Transforms/Passes.h"
+#include "hip/device_memory_budget.h"
 
 #include "mlir/Dialect/Arith/IR/Arith.h"
 #include "mlir/Dialect/Func/IR/FuncOps.h"
@@ -353,7 +354,7 @@ struct LowerAllocsPass : public impl::LowerAllocsPassBase<LowerAllocsPass> {
 void LowerAllocsPass::runOnOperation() {
   func::FuncOp funcOp = getOperation();
 
-  if (funcOp.empty())
+  if (funcOp.empty() || funcOp.getName() == HIP_BUDGET_WORKSPACE_SYMBOL)
     return;
   // TODO: Generalize to multi-block functions using MLIR's Liveness analysis.
   if (!funcOp.getBody().hasOneBlock()) {

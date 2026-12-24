@@ -50,7 +50,7 @@
 //===----------------------------------------------------------------------===//
 
 #include "debug_log.h"
-#include "hipdnn_ep_errors.h"
+#include "hip/runtime_status_abi.h"
 #include "hipdnn_ep_runtime.h"
 #include "runtime_state_internal.h"
 #include "runtime_types.h"

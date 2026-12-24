@@ -51,6 +51,9 @@ private:
 
   // Inference state owns the artifact (clear ownership via unique_ptr)
   std::unique_ptr<customop::InferenceState> inference_state_;
+  uint64_t budget_account_ = 0;
+  uint64_t budget_graph_ = 0;
+  int budget_image_features_input_ = -1;
 
   // Metadata from EPContext (contains output shapes)
   mlir_metadata::Metadata metadata_;
