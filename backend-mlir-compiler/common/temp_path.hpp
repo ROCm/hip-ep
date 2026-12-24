@@ -5,9 +5,13 @@
 #pragma once
 
 #include <atomic>
+#include <cerrno>
 #include <chrono>
+#include <cstdlib>
 #include <filesystem>
 #include <string>
+#include <system_error>
+#include <utility>
 
 #ifdef _WIN32
 #include <process.h>
@@ -38,6 +42,32 @@ inline std::string generateTempPath(const std::string &suffix) {
                          std::to_string(counter++) + suffix;
 
   return (std::filesystem::temp_directory_path() / filename).string();
+}
+
+// Create a new temporary directory exclusively with owner-only permissions.
+// On POSIX, mkdtemp creates it atomically with mode 0700 (no race window
+// between creation and chmod, independent of process umask). On Windows, the
+// OS temp directory is per-user, so an exclusive create_directory suffices.
+// Returns an empty path and sets `ec` on failure.
+inline std::filesystem::path createPrivateTempDir(const std::string &suffix,
+                                                  std::error_code &ec) {
+  ec.clear();
+#ifdef _WIN32
+  std::filesystem::path dir = generateTempPath(suffix);
+  if (!std::filesystem::create_directory(dir, ec)) {
+    if (!ec)
+      ec = std::make_error_code(std::errc::file_exists);
+    return {};
+  }
+  return dir;
+#else
+  std::string tmpl = generateTempPath(suffix + "_XXXXXX");
+  if (!::mkdtemp(tmpl.data())) {
+    ec = std::error_code(errno, std::generic_category());
+    return {};
+  }
+  return std::filesystem::path(std::move(tmpl));
+#endif
 }
 
 } // namespace mlir_compiler_utils

@@ -667,6 +667,22 @@ static void *ensure_state_scratch_slot(std::vector<StateDeviceScratch> &scratch,
 }
 #endif // HIPDNN_EP_LINK_HIP_HOST
 
+// Removes a temporary directory on scope exit, including if subsequent setup
+// or compilation steps throw.
+struct ScopedTempDir {
+  std::filesystem::path path;
+
+  explicit ScopedTempDir(std::filesystem::path p) : path(std::move(p)) {}
+  ~ScopedTempDir() {
+    if (!path.empty()) {
+      std::error_code ec;
+      std::filesystem::remove_all(path, ec);
+    }
+  }
+  ScopedTempDir(const ScopedTempDir &) = delete;
+  ScopedTempDir &operator=(const ScopedTempDir &) = delete;
+};
+
 // Session-local writable overlay over the loaded EPContext FileSystem.
 // On-demand batch compilation writes new externalized constants into a
 // temporary directory instead of mutating a read-only/mmap-backed archive,
@@ -674,14 +690,8 @@ static void *ensure_state_scratch_slot(std::vector<StateDeviceScratch> &scratch,
 class OverlayFileSystem : public morphizen::FileSystem {
 public:
   OverlayFileSystem(morphizen::FileSystem *base_fs,
-                    std::filesystem::path temp_dir)
-      : base_fs_(base_fs), temp_dir_(std::move(temp_dir)),
-        writable_fs_(temp_dir_.string().c_str()) {}
-
-  ~OverlayFileSystem() override {
-    std::error_code ec;
-    std::filesystem::remove_all(temp_dir_, ec);
-  }
+                    const std::filesystem::path &temp_dir)
+      : base_fs_(base_fs), writable_fs_(temp_dir.string().c_str()) {}
 
   morphizen::FileReader *create_reader(const char *path) override {
     if (!path)
@@ -719,7 +729,6 @@ public:
 
 private:
   morphizen::FileSystem *base_fs_;
-  std::filesystem::path temp_dir_;
   mlir::hip::DiskFileSystem writable_fs_;
   std::unordered_set<morphizen::FileReader *> base_readers_;
 };
@@ -904,16 +913,47 @@ void MlirCustomOp::warn_if_buckets_differ_from_options() const {
         auto value = context_->get_provider_option(option);
         return value ? *value : hipdnn_ep::env_string(env);
       });
+  if (request.buckets.empty())
+    return;
   std::string compiled, wanted;
   for (const auto &[batch, spec] : specializations_)
     if (spec.bucket)
       compiled += (compiled.empty() ? "" : ",") + std::to_string(batch);
   for (size_t batch : request.buckets)
     wanted += (wanted.empty() ? "" : ",") + std::to_string(batch);
-  if (!wanted.empty() && wanted != compiled)
+  if (wanted == compiled)
+    return;
+  if (compiled.empty()) {
+    // Skip the warning when the model does not qualify in this session (e.g.
+    // rocMLIR off, static shapes, or another dynamic dim), where buckets were
+    // legitimately not built.
+    const bool rocmlir_enabled =
+        hip::compiler::resolveRocMlirSettings(
+            context_->get_provider_option(hip::compiler::kRocMlirOption),
+            context_->get_provider_option(
+                hip::compiler::kRocMlirAutotuneOption))
+            .enabled;
+    std::vector<mlir_compiler_utils::InputShape> shapes;
+    shapes.reserve(metadata_.inputs_size());
+    for (const auto &input : metadata_.inputs()) {
+      mlir_compiler_utils::InputShape in;
+      in.name = input.name();
+      in.known = input.rank() >= 0;
+      if (in.known)
+        in.dims.assign(input.shape().begin(), input.shape().end());
+      shapes.push_back(std::move(in));
+    }
+    if (!mlir_compiler_utils::dynamicBatchRefusal(rocmlir_enabled, shapes)
+             .empty())
+      return;
     LOG(WARNING) << "dynamic batch: this session asks for buckets " << wanted
-                 << " but the compiled model holds " << compiled
-                 << "; the model's buckets are used";
+                 << " but the compiled model holds none; running the generic "
+                    "artifact";
+    return;
+  }
+  LOG(WARNING) << "dynamic batch: this session asks for buckets " << wanted
+               << " but the compiled model holds " << compiled
+               << "; the model's buckets are used";
 }
 
 std::unique_ptr<customop::InferenceState>
@@ -1332,24 +1372,15 @@ MlirCustomOp::compile_batch(int64_t batch) const {
           mlir_compiler_utils::inputShapeSpec(input.name, input.dims, batch));
     auto base_fs =
         const_cast<morphizen::PassContext *>(context_.get())->get_file_system();
-    const std::filesystem::path overlay_dir =
-        mlir_compiler_utils::generateTempPath("_dynbatch");
     std::error_code ec;
-    if (!std::filesystem::create_directory(overlay_dir, ec) || ec) {
-      LOG(WARNING) << "dynamic batch: failed to create scratch directory "
-                   << overlay_dir.string() << ": " << ec.message();
+    ScopedTempDir overlay_dir(
+        mlir_compiler_utils::createPrivateTempDir("_dynbatch", ec));
+    if (overlay_dir.path.empty() || ec) {
+      LOG(WARNING) << "dynamic batch: failed to create scratch directory: "
+                   << ec.message();
       return nullptr;
     }
-    std::filesystem::permissions(overlay_dir, std::filesystem::perms::owner_all,
-                                 std::filesystem::perm_options::replace, ec);
-    if (ec) {
-      LOG(WARNING) << "dynamic batch: failed to restrict scratch directory "
-                   << overlay_dir.string() << ": " << ec.message();
-      std::error_code rm_ec;
-      std::filesystem::remove_all(overlay_dir, rm_ec);
-      return nullptr;
-    }
-    OverlayFileSystem overlay_fs(base_fs.get(), overlay_dir);
+    OverlayFileSystem overlay_fs(base_fs.get(), overlay_dir.path);
     auto artifact = hipdnn::level1pass::MlirCompiler::compileFromBytecode(
         std::string(source.begin(), source.end()), config, &overlay_fs);
     if (!artifact) {

@@ -19,6 +19,7 @@ against ONNX Runtime's CPU EP.
 
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import re
@@ -422,12 +423,51 @@ def test_epcontext_reload_then_batch_above_max(request, model_runner, tmp_path):
 
 
 @pytest.mark.usefixtures("rocmlir_flow")
+def test_epcontext_generic_reloaded_with_buckets_warns(request, model_runner, tmp_path):
+    """An EPContext exported with dynamic batching disabled has no buckets:
+    reloading it with compile_batches warns clearly and runs the generic
+    artifact with correct results."""
+    ctx = tmp_path / "model_generic_ctx.onnx"
+    off = {
+        "HIPDNN_EP_MAX_DYNAMIC_BATCH": "",
+        "HIPDNN_EP_COMPILE_BATCHES": "",
+    }
+    _, compiled = _run(
+        request,
+        model_runner,
+        _qdq_conv(),
+        [[1, 8, 16, 16]],
+        off,
+        config={"ep.context_enable": "1", "ep.context_file_path": str(ctx)},
+    )
+    assert compiled == []
+    assert ctx.exists()
+    log: list[str] = []
+    diffs, compiled = _run(
+        request,
+        model_runner,
+        _qdq_conv(),
+        [[b, 8, 16, 16] for b in (1, 3, 4)],
+        {
+            "HIPDNN_EP_MAX_DYNAMIC_BATCH": "",
+            "HIPDNN_EP_COMPILE_BATCHES": "1,4",
+        },
+        session_model=ctx,
+        log=log,
+    )
+    assert compiled == []
+    assert (
+        "asks for buckets 1,4 but the compiled model holds none; "
+        "running the generic artifact" in log[0]
+    ), log[0][-2000:]
+    assert max(diffs) <= 0.05 + 1e-6, diffs
+
+
+@pytest.mark.usefixtures("rocmlir_flow")
 def test_epcontext_external_archive_uncached_batch(request, model_runner, tmp_path):
     """Exporting with ep.context_embed_mode=0 keeps the external archive intact
     and allows compiling uncached batches both before and after reloading the
     EPContext against a read-only archive."""
-    import hashlib
-
     ctx = tmp_path / "model_ext_ctx.onnx"
     diffs_before, compiled_before = _run(
         request,
@@ -443,6 +483,7 @@ def test_epcontext_external_archive_uncached_batch(request, model_runner, tmp_pa
     )
     assert compiled_before == [1, 4, 6]
     assert max(diffs_before) <= 0.05 + 1e-6, diffs_before
+    assert ctx.exists()
 
     archives = [p for p in tmp_path.iterdir() if p != ctx and p.is_file()]
     assert archives, f"expected external archive next to {ctx}"
