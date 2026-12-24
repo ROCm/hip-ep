@@ -133,9 +133,13 @@ after that, because it changes which ops run as rocMLIR kernels
 the same reason, and `HIPDNN_EP_ROCMLIR_FORCE_ATTENTION` (without the former)
 a `+force-attention` suffix. Which attentions in pieces the fusion declines
 otherwise follows from the arch and the `+cu=<n>` count, which the value
-already holds. The channels-last layout (`HIPDNN_EP_ROCMLIR_CHANNELS_LAST`,
-[rocmlir-channels-last.md](rocmlir-channels-last.md)) adds `+cl=force:<n>`
-(`<n>` is its smallest height x width). `HIPDNN_EP_DEMOTE_F64=0` disables `simplify-onnx`'s f64-to-f32
+already holds. Winograd convolutions add `+winograd` and the parameter set
+their rules read, `+lp=<key>.<fit>`; the channels-last layout adds
+`+cl=force:<n>` (`<n>` is its smallest height x width). Both follow
+`HIPDNN_EP_WINOGRAD` and `HIPDNN_EP_ROCMLIR_CHANNELS_LAST`, and when a
+variable is unset the default of the arch's parameter set
+([rocmlir-channels-last.md](rocmlir-channels-last.md)), so an EP version that
+changes such a default changes the value. `HIPDNN_EP_DEMOTE_F64=0` disables `simplify-onnx`'s f64-to-f32
 demotion and adds a `+no-demote-f64` suffix (whether rocMLIR is on or off). A
 `HIPDNN_EP_PIPELINE` override bypasses the built-in builders and records a
 `+pipeline=<hash>` fingerprint of the full pipeline string instead.
@@ -146,8 +150,10 @@ delete the cache and recompile after changing GPUs, or toggling either
 `HIPDNN_EP_ROCMLIR`,
 `HIP_ROCMLIR_SKIP_BENCHMARKING`,
 `HIPDNN_EP_ROCMLIR_AUTOTUNE`, `HIPDNN_EP_ROCMLIR_SPLITK`,
-`HIPDNN_EP_ROCMLIR_CHANNELS_LAST`, or
-`HIPDNN_EP_DEMOTE_F64`, or `HIPDNN_EP_PIPELINE`.
+`HIPDNN_EP_WINOGRAD`, `HIPDNN_EP_ROCMLIR_CHANNELS_LAST`, or
+`HIPDNN_EP_DEMOTE_F64`, or `HIPDNN_EP_PIPELINE`, and after an EP update that
+changes a default of one of them (an exported EPContext model is then
+exported again).
 Compilation fails outright
 if autotune is on but no HIP device could be reached, so the suffix never
 claims tuning that did not happen.

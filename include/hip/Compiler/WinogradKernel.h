@@ -18,12 +18,15 @@
 
 #include <llvm/Support/raw_ostream.h>
 
+#include "hip/RocMlir/Transforms/ConvLayoutParams.h"
+
 #include <cstdint>
 
 namespace mlir::hip {
 
-/// Whether hip.winograd_conv is used for `arch` (gfx1151; gfx1170-gfx1172
-/// and the gfx12 family are opt-in; CI runs the kernels on gfx1151 only).
+/// Whether hip.winograd_conv is used for `arch` (gfx1151, gfx1170-gfx1172
+/// and the gfx12 parts; on by default where the arch's parameter set says
+/// so: gfx1151; opt-in on the others). CI runs the kernels on gfx1151 only.
 bool winogradKernelSupportsArch(llvm::StringRef arch);
 
 /// A kernel configuration. The kernels have one output block and no channel
@@ -39,18 +42,22 @@ struct WinogradConfig {
 /// The shape rule: the compiled instance that runs an [N, C, H, W] ->
 /// [N, K, H, W] conv that the gate (isProfitable in
 /// lib/RocMlir/Transforms/WinogradConv.cpp) admitted. 4,1,0 (four waves,
-/// fold-at-end, T store) by default; 8,1,0 when N * C * K >= 1.5M. Always
-/// one of the compiled instances. Kept as one function so it can be refit
-/// from new timings.
-WinogradConfig pickWinogradInstance(int64_t n, int64_t c, int64_t k, int64_t h,
-                                    int64_t w);
+/// fold-at-end, T store) by default; 8,1,0 when N * C * K is at least the
+/// eightWaveWork of the arch's parameter set. Always one of the compiled
+/// instances.
+WinogradConfig pickWinogradInstance(const ConvLayoutParams &params, int64_t n,
+                                    int64_t c, int64_t k, int64_t h, int64_t w);
 
 /// Record the configuration and the input guard of every hip.winograd_conv in
 /// `module`: the configuration already on the op (waves != 0), else
-/// pickWinogradInstance; a residual conv takes a residual instance. Every op
-/// may run its shape-class instance (`shape_class`). With `log`, one
-/// "[winograd] config" line per distinct conv (shape and epilogue).
-void assignWinogradConfigs(ModuleOp module, llvm::raw_ostream *log);
+/// pickWinogradInstance with \p params; a residual conv takes a residual
+/// instance. Every op
+/// may run its shape-class instance (`shape_class`); with \p oddClass a
+/// channels-first conv with an odd H or W in the odd class may run the
+/// odd-class instance (`odd_class`). With `log`, one "[winograd] config" line
+/// per distinct conv (shape and epilogue).
+void assignWinogradConfigs(ModuleOp module, const ConvLayoutParams &params,
+                           bool oddClass, llvm::raw_ostream *log);
 
 } // namespace mlir::hip
 
