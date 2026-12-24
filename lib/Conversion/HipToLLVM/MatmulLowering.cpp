@@ -188,9 +188,9 @@ struct MatmulOpLowering : public ConvertOpToLLVMPattern<MatmulOp> {
                bias.getShape().back() == width;
       };
       if (op->hasAttr("hip.single_bias_user") && add && op.getConstantB() &&
-          AType.getElementType().isF32() &&
-          !transA && transB && BType.getElementType().isF16() &&
-          AType.hasStaticShape() && BType.hasStaticShape() && BRank >= 2 &&
+          AType.getElementType().isF32() && !transA && transB &&
+          BType.getElementType().isF16() && AType.hasStaticShape() &&
+          BType.hasStaticShape() && BRank >= 2 &&
           llvm::all_of(BType.getShape().drop_back(2),
                        [](int64_t extent) { return extent == 1; }) &&
           add.getLhs() == op.getOutput() && add.getCtx() == op.getCtx() &&

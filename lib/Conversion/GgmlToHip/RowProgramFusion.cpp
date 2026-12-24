@@ -821,9 +821,8 @@ void fuseHipRowPrograms(ModuleOp module) {
           result != add.getOutput().getType() ||
           !isVector(add.getRhs(), width) ||
           lastExtent(add.getRhs().getType()) != width || weight.getRank() < 2 ||
-          llvm::any_of(
-              weight.getShape().drop_back(2),
-              [](int64_t extent) { return extent != 1; }))
+          llvm::any_of(weight.getShape().drop_back(2),
+                       [](int64_t extent) { return extent != 1; }))
         return;
       product->setAttr("hip.single_bias_user", UnitAttr::get(add.getContext()));
     });
