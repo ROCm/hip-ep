@@ -735,6 +735,8 @@ void populateHipSharedExpertFoldPatterns(RewritePatternSet &patterns);
 /// The row-wise chains between projections (RMS norms, products by vectors,
 /// sums of rows, quantizations) as hip.row_program launches.
 void fuseHipRowPrograms(ModuleOp module);
+
+void scheduleGgmlWeightPrefetch(ModuleOp module);
 /// One quantization of rows that several quantize, reshaped or not.
 void populateHipShareQuantizedRowsPatterns(RewritePatternSet &patterns);
 void populateHipKQuantSwiGluFusionPatterns(RewritePatternSet &patterns);
@@ -758,6 +760,10 @@ void populateGgmlComputeConversionPatterns(RewritePatternSet &patterns);
 void populateGgmlMatmulConversionPatterns(
     RewritePatternSet &patterns, const llvm::StringSet<> &packedEncodings);
 void populateGgmlSparseAttentionConversionPatterns(RewritePatternSet &patterns);
+/// A hyper-connection's post mix and the next mix's normalization in one
+/// (hip.hyper_connection_post_mix_norm).
+void populateHipHyperConnectionQ8Patterns(RewritePatternSet &patterns);
+void populateGgmlHyperConnectionFusionPatterns(RewritePatternSet &patterns);
 void populateGgmlHyperConnectionConversionPatterns(RewritePatternSet &patterns);
 void populateGgmlRecurrentConversionPatterns(RewritePatternSet &patterns);
 /// A recurrent state of one sequence read and written in its cache, before

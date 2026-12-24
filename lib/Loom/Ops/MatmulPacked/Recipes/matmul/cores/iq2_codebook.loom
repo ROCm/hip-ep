@@ -2,9 +2,10 @@
 // Licensed under the MIT License.
 
 // Stage a decoder's sign-column grid (hip_decoder_workgroup_table layouts 2
-// and 3: eight-byte entries addressed by nine- or ten-bit indices) into
-// workgroup memory. start and size are the table's byte offset in the
-// codebook parameter and its byte count.
+// and 3: eight-byte entries addressed by nine- or ten-bit indices) or its
+// packed grouped-scale grid (hip_decoder_grouped_scale_grid) into workgroup
+// memory. start and size are the table's byte offset in the codebook
+// parameter and its byte count.
 // The caller supplies all workgroup threads and calls before output guards.
 // Grid sizes and thread offsets are multiples of 16 bytes.
 // Thread t copies bytes starting at 16*t, then advances by 16*threads.

@@ -167,6 +167,9 @@ option(HIPDNN_EP_BUILD_GGML
   "Build the ggml-to-hip pipeline, its kernels and libhipep_backend for llama.cpp's ggml-hip (GGML_HIP_HIPEP)"
   OFF)
 
+option(HIPDNN_EP_BUILD_PYTORCH
+  "Build the native PyTorch frontend for hip-ep" OFF)
+
 # Build rocMLIR/Triton (rocmlirTriton) in-tree as a subdirectory, reusing the
 # same LLVM/MLIR this project already resolves (see cmake/deps.cmake). When ON,
 # the in-tree LLVM is built as a superset (adds the AMDGPU target and matching
@@ -343,6 +346,14 @@ hipdnn_ep_add_external_plugins()
 if(HIPDNN_EP_BUILD_GGML)
   add_subdirectory(lib/Frontend/Ggml)
   add_subdirectory(lib/HipepBackend)
+endif()
+
+if(HIPDNN_EP_BUILD_PYTORCH)
+  add_subdirectory(lib/Frontend/PyTorch)
+  # C ABI end-to-end test; needs a GPU, so it is absent in mock builds.
+  if(BUILD_HIP_UNIT_TESTS)
+    add_subdirectory(test/pytorch)
+  endif()
 endif()
 
 # Finalize static compiler plugins: generate the registrar include and link

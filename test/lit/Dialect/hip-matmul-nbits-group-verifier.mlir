@@ -168,6 +168,23 @@ func.func @norm_quant_no_block(%ctx: !hip.context, %x: memref<1x1x64xf16, 1>,
 
 // -----
 
+// One quant_output (Q8_1 blocks) is for the operations whose lowering has it:
+// this one's reads a_scale too.
+func.func @norm_one_quant_output(%ctx: !hip.context, %x: memref<1x1x64xf32, 1>,
+                                 %r: memref<1x1x64xf32, 1>, %g: memref<64xf32, 1>,
+                                 %y: memref<1x1x64xf32, 1>,
+                                 %q: memref<1x1x72xui8, 1>) {
+  // expected-error @+1 {{expected 0 or 2 quant_outputs (a_quant, a_scale), got 1}}
+  hip.skip_rms_norm(%ctx)
+      ins(%x, %r, %g : memref<1x1x64xf32, 1>, memref<1x1x64xf32, 1>, memref<64xf32, 1>)
+      outs(%y : memref<1x1x64xf32, 1>)
+      quant_outs(%q : memref<1x1x72xui8, 1>)
+      {epsilon = 1.0e-05 : f32, quant_block_size = 32 : i64}
+  return
+}
+
+// -----
+
 func.func @pre_mix_quant_wrong_scales(%ctx: !hip.context, %x: memref<1x1x64xf16, 1>,
                                       %g: memref<1x1x64xf16, 1>,
                                       %y: memref<1x1x32xf16, 1>,

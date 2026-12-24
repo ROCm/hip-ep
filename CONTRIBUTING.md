@@ -19,7 +19,7 @@ The sections below describe the project-specific workflow.
 - For a bug, include a minimal reproduction, relevant logs, platform details, and expected versus actual behavior.
 - Coordinate substantial work in a GitHub issue or discussion before implementation. This helps contributors avoid duplicate work and gives maintainers a chance to provide early design feedback.
 - Changes to public compiler/runtime ABIs, dialect semantics, artifact formats, or pipeline architecture should have a documented design discussion before implementation begins.
-- For compiler changes, read the [compiler pass guidelines](COMPILER_PASS_GUIDELINES.md). For any [generic transform change](COMPILER_PASS_GUIDELINES.md#submitting-a-generic-transform-change), describe the problem in a GitHub issue before opening even a draft PR.
+- For compiler changes, read the [guidelines for generic compiler analyses and transformation passes](COMPILER_PASS_GUIDELINES.md). For any [generic compiler pass change](COMPILER_PASS_GUIDELINES.md#submitting-a-generic-compiler-pass-change), describe the problem in a GitHub issue before opening even a draft PR.
 - For kernel unit tests, read the [kernel unit-test leaf guidelines](lib/Runtime/Kernels/unit_test/GUIDELINES.md).
 - Use the [Windows quick start](docs/quick_start.md) or [Linux quick start](docs/quick_start_linux.md) to prepare a development environment.
 
@@ -82,7 +82,7 @@ The [pull-request template](.github/pull_request_template.md) asks for:
 | Section | What to include |
 |---|---|
 | Summary | Always: what changed and its user- or developer-visible effect |
-| Related issue or design | Generic transform changes must link the prior GitHub issue. For other changes, link the issue or discussion if applicable. |
+| Related issue or design | Generic compiler pass changes must link the prior GitHub issue. For other changes, link the issue or discussion if applicable. |
 | Why | The problem and design rationale when the choice is not obvious |
 | What | Concrete implementation details for non-trivial changes |
 | Test plan | What was run and the result, or why testing was not needed |
@@ -146,7 +146,7 @@ If a pushed commit is missing attribution, do not rewrite reviewed history solel
 
 The standard minimum is **one human approval**, including for frontend-only conversion changes. Existing [CODEOWNERS](.github/CODEOWNERS) requirements still apply.
 
-PRs that include a [generic transform change](COMPILER_PASS_GUIDELINES.md#submitting-a-generic-transform-change) require **at least two distinct human reviewers to approve**, including the designated compiler maintainer. If the maintainer authors the PR, two other reviewers must approve. Before adding the PR to the merge queue, verify the linked issue and approvals.
+PRs covered by the [generic compiler pass review policy](COMPILER_PASS_GUIDELINES.md#submitting-a-generic-compiler-pass-change) require **at least two distinct human reviewers to approve**, including a compiler maintainer listed for both HIP `Transforms/` directories in [CODEOWNERS](.github/CODEOWNERS). This applies even when the author is a maintainer. Before adding the PR to the merge queue, verify the linked issue and approvals.
 
 Work with reviewers to resolve correctness, design, testing, documentation, and maintainability concerns. Address each review thread or explain why no change is needed.
 
@@ -173,3 +173,4 @@ Register each reserved runner with its dedicated label instead of the shared one
 - Adding the label starts a new `Windows Build` run and cancels the PR's older one, so a PR stuck in the shared queue moves to the reserved runner. Any other label shows a `Windows Build` run with every job skipped; it builds nothing and cancels nothing.
 - Removing the label does not cancel or move the current run. Push a new commit after removing it to return to the shared `Strix` and `StrixHalo` queues.
 - Use the label only for work that cannot wait. Each reserved runner serves one job at a time, so a PR with the label queues behind other labelled PRs.
+- The labelled PR's Windows real, mock and RMT builds run on the self-hosted `Windows-Build` runner instead of a GitHub-hosted one. The real and RMT builds publish `gpu-test-package` / `gpu-test-package-rmt` as a zip to Artifactory (`PHX_test_case_package/hip-ep/<run id>/<attempt>/` on `xcoartifact06.amd.com`) instead of uploading a GitHub artifact, and the GPU jobs download it from that URL (shown in the build job's summary). The `Windows-Build` runner needs `jf` on `PATH` with a server configured for that Artifactory (the default one, or the one named by the repository variable `HIPEP_JF_SERVER_ID`). The build fails when the uploaded zip cannot be downloaded anonymously. A PR from a fork still builds on the GitHub-hosted runners and uploads GitHub artifacts, because `Windows-Build` holds the Artifactory upload credentials; only its GPU jobs move to the reserved runners.

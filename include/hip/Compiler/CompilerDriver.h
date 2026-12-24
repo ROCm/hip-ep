@@ -16,6 +16,7 @@
 namespace llvm {
 class LLVMContext;
 class Module;
+class raw_ostream;
 } // namespace llvm
 
 namespace mlir {
@@ -61,17 +62,24 @@ public:
                          const mlir::hip::CompilationOptionsT &options,
                          std::string &error_message);
 
+  /// Compile tensor-level HIP IR and write LLVM bitcode to the supplied stream.
+  bool compileHipModuleToBitcode(mlir::ModuleOp module,
+                                 llvm::raw_ostream &bitcode,
+                                 const mlir::hip::CompilationOptionsT &options,
+                                 std::string &errorMessage);
+
   /// Validate MLIR input without compiling.
   bool validate(llvm::StringRef input_mlir, std::string &error_message);
 
 private:
   bool compileImpl(mlir::ModuleOp module, const std::string &output_path,
                    const mlir::hip::CompilationOptionsT &options,
-                   std::string &error_message);
+                   std::string &error_message,
+                   llvm::raw_ostream *hipBitcode = nullptr);
 
   bool runMLIRPasses(mlir::ModuleOp module,
                      const mlir::hip::CompilationOptionsT &options,
-                     std::string &error_message);
+                     std::string &error_message, bool hipInput);
 
   std::unique_ptr<llvm::Module>
   translateToLLVMIR(mlir::ModuleOp module, llvm::LLVMContext &llvmContext,
