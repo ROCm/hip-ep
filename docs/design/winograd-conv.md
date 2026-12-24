@@ -9,11 +9,16 @@ Winograd F(2x2, 3x3) kernel instead of a rocMLIR conv kernel. The kernel,
 `winograd_conv_f23_wmma` in `lib/Runtime/Kernels/hip/winograd/winograd_f23_wmma.h`
 (derived from AMD MIGraphX's Winograd kernel, MIT), is compiled ahead of time.
 It needs WMMA, so it exists for gfx1151, gfx117x (gfx1170-gfx1172) and the
-gfx12 family only. gfx1151 runs Winograd by default; gfx117x, which has the
-gfx12 WMMA format, and the gfx12 family only with `HIPDNN_EP_WINOGRAD=1`.
-gfx1200 and gfx1201 have a parameter set of their own (`gfx120x`), fitted on
-gfx1201. CI runs the kernel unit test on gfx1151 only; on gfx1170, gfx1200 and
-gfx1201 it is run by hand. `HIPDNN_EP_WINOGRAD=0` turns it off.
+gfx12 family only. gfx1151 and the gfx120x family (gfx1200 and gfx1201) run
+Winograd by default, each with its own parameter set. gfx117x, which has the
+gfx12 WMMA format, takes the `layout-only` set: the gfx120x rules measured
+slower there than the channels-last layout alone, so Winograd is opt-in
+(`HIPDNN_EP_WINOGRAD=1`, with the values of the set `none`) until a gfx117x
+fit exists. The other gfx12 parts (gfx125x) run it only with
+`HIPDNN_EP_WINOGRAD=1`, and that path is untested. The gfx120x set was fitted
+on gfx1201 and validated by hand on gfx1200 and gfx1201. CI runs the kernel
+unit test on gfx1151 only; on gfx1170, gfx1200 and gfx1201 it is run by hand.
+`HIPDNN_EP_WINOGRAD=0` turns it off.
 
 ## Pipeline
 
@@ -299,7 +304,7 @@ of `+inf` is `+inf` and ReLU of `-inf` is 0.
 
 | Variable | Effect |
 |---|---|
-| `HIPDNN_EP_WINOGRAD` | unset: on where the arch's parameter set says so (gfx1151); empty or `0`: off; otherwise on wherever the kernels exist (gfx1170-gfx1172 and the gfx12 family: opt-in) |
+| `HIPDNN_EP_WINOGRAD` | unset: on where the arch's parameter set says so (gfx1151, gfx1200, gfx1201); empty or `0`: off; otherwise on wherever the kernels exist (gfx1170-gfx1172 and the other gfx12 parts: opt-in) |
 | `HIPDNN_EP_ROCMLIR_CHANNELS_LAST` | the channels-last layout, which adds the channels-last forms, the view reads and the odd class of the Winograd kernel and its gate lists ([rocmlir-channels-last.md](rocmlir-channels-last.md)); `0` keeps the channels-first gate and the general instances |
 
 On an arch without a fitted parameter set (gfx117x and gfx125x today) Winograd is

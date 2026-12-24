@@ -240,8 +240,9 @@ void testArtifactTargetFromOptions() {
 
 } // namespace
 
-// The channels-last layout is off when its switch is unset, and the arch's
-// parameter set is part of the target when Winograd is on.
+// The channels-last layout follows the arch's parameter set when its switch
+// is unset, and the set is part of the target when the layout and Winograd
+// are on. HIPDNN_EP_ROCMLIR_CHANNELS_LAST=0 gives the target without it.
 void testLayoutParamsTarget() {
   auto has = [](const std::string &target, llvm::StringRef text) {
     return llvm::StringRef(target).contains(text);
@@ -259,35 +260,27 @@ void testLayoutParamsTarget() {
   check(has(off, "+winograd") && has(off, "+lp=gfx1151.") && !has(off, "+cl="),
         "layout off, Winograd on: +lp=<key>.<fit>, no +cl=");
 
+  // Unset on an arch whose set has the layout on by default = the value 1.
   setEnv("HIPDNN_EP_ROCMLIR_CHANNELS_LAST", nullptr);
-  check(rocMlirArtifactTargetFor(&noCU) == off, "unset = 0 on gfx1151");
-  setEnv("HIPDNN_EP_ROCMLIR_CHANNELS_LAST", "1");
   std::string target = rocMlirArtifactTargetFor(&noCU);
   check(has(target, "+cl=force:") && has(target, "+lp=gfx1151."),
-        "gfx1151, layout on: +cl=force:<n>, +lp=<key>.<fit>");
-  // Set but empty is off.
+        "gfx1151, unset: layout on, +lp=<key>.<fit>");
+  setEnv("HIPDNN_EP_ROCMLIR_CHANNELS_LAST", "1");
+  check(rocMlirArtifactTargetFor(&noCU) == target, "unset = 1 on gfx1151");
+  // Set but empty is off, not the default of the arch.
   setEnv("HIPDNN_EP_ROCMLIR_CHANNELS_LAST", "");
   check(rocMlirArtifactTargetFor(&noCU) == off, "empty = 0 on gfx1151");
 
   // The gfx120x family set: gfx1201 and gfx1200 alike.
+  setEnv("HIPDNN_EP_ROCMLIR_CHANNELS_LAST", nullptr);
   for (const char *arch : {"gfx1201", "gfx1200"}) {
     setEnv("ROCK_ARCH", arch);
-    setEnv("HIPDNN_EP_WINOGRAD", nullptr);
-    setEnv("HIPDNN_EP_ROCMLIR_CHANNELS_LAST", nullptr);
-    target = rocMlirArtifactTargetFor(&noCU);
-    check(!has(target, "+winograd") && !has(target, "+cl=") &&
-              !has(target, "+lp="),
-          std::string(arch) + ", unset: layout and Winograd off");
-    setEnv("HIPDNN_EP_WINOGRAD", "1");
-    setEnv("HIPDNN_EP_ROCMLIR_CHANNELS_LAST", "1");
     target = rocMlirArtifactTargetFor(&noCU);
     check(has(target, "+winograd") && has(target, "+cl=force:") &&
               has(target, "+lp=gfx120x."),
           std::string(arch) +
-              ", both turned on: +winograd, +cl=, +lp=gfx120x.<fit>");
+              ", unset: layout and Winograd on, +lp=gfx120x.<fit>");
   }
-  setEnv("HIPDNN_EP_WINOGRAD", nullptr);
-  setEnv("HIPDNN_EP_ROCMLIR_CHANNELS_LAST", nullptr);
   // An arch without a set: the layout and Winograd are opt-in, and the set
   // is "none". gfx1250 has the gfx12 kernels and is not in the family.
   setEnv("ROCK_ARCH", "gfx1250");
@@ -319,10 +312,10 @@ void testLayoutParamsTarget() {
   setEnv("HIPDNN_EP_ROCMLIR_CHANNELS_LAST", nullptr);
 }
 
-// gfx117x (gfx1170-gfx1172) takes the layout-only set: Winograd opt-in (the
-// kernels exist). gfx1150, gfx1152 and gfx1153 take the same set but have no
-// kernels, so they never get Winograd. Every gfx11 part keeps both off by
-// default.
+// gfx117x (gfx1170-gfx1172) takes the layout-only set: the layout on by
+// default, Winograd opt-in (the kernels exist). gfx1150, gfx1152 and gfx1153
+// take the same set but have no kernels, so they never get Winograd. The
+// other gfx11 parts keep both off by default.
 void testGfx117xTarget() {
   auto has = [](const std::string &target, llvm::StringRef text) {
     return llvm::StringRef(target).contains(text);
@@ -337,11 +330,11 @@ void testGfx117xTarget() {
     setEnv("HIPDNN_EP_WINOGRAD", nullptr);
     std::string target = rocMlirArtifactTargetFor(&noCU);
     check(!has(target, "+winograd") && !has(target, "+lp=") &&
-              !has(target, "+cl="),
-          std::string(arch) + ", unset: the layout and Winograd off");
+              has(target, "+cl=force:"),
+          std::string(arch) + ", unset: the layout on, Winograd off");
     setEnv("HIPDNN_EP_WINOGRAD", "1");
     target = rocMlirArtifactTargetFor(&noCU);
-    check(has(target, "+winograd") && !has(target, "+cl=") &&
+    check(has(target, "+winograd") && has(target, "+cl=force:") &&
               has(target, "+lp=layout-only."),
           std::string(arch) +
               ", HIPDNN_EP_WINOGRAD=1: Winograd on, +lp=layout-only.<fit>");
@@ -349,15 +342,15 @@ void testGfx117xTarget() {
     check(!has(rocMlirArtifactTargetFor(&noCU), "+winograd"),
           std::string(arch) + ", HIPDNN_EP_WINOGRAD=0: Winograd off");
   }
-  // gfx1150, gfx1152, gfx1153: without Winograd (no
+  // gfx1150, gfx1152, gfx1153: the layout on, without Winograd (no
   // kernels, so HIPDNN_EP_WINOGRAD=1 does not turn it on).
   for (const char *arch : {"gfx1150", "gfx1152", "gfx1153"}) {
     setEnv("ROCK_ARCH", arch);
     setEnv("HIPDNN_EP_WINOGRAD", nullptr);
     std::string target = rocMlirArtifactTargetFor(&noCU);
     check(!has(target, "+winograd") && !has(target, "+lp=") &&
-              !has(target, "+cl="),
-          std::string(arch) + ", unset: the layout and Winograd off");
+              has(target, "+cl=force:"),
+          std::string(arch) + ", unset: the layout on, Winograd off");
     setEnv("HIPDNN_EP_WINOGRAD", "1");
     check(!has(rocMlirArtifactTargetFor(&noCU), "+winograd"),
           std::string(arch) + ": no Winograd kernels, no Winograd");
