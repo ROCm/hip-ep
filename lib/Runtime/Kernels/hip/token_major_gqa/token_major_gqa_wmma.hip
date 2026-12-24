@@ -151,10 +151,16 @@ __global__ void __launch_bounds__(Waves *kWarp)
   const int column0 = part * (D / Split);
   const int vColumn0 = part * (DV / Split);
   const int64_t sequence = blockIdx.z;
-  const int kvHead = blockIdx.y;
-  // Block x: rows x / keySplits, the key tiles split x % keySplits takes.
+  // Block x: the key tiles split x % keySplits takes, of KV head
+  // (x / keySplits) % kvHeads and row block x / keySplits / kvHeads. A row
+  // block's KV heads are dispatched together, so the blocks running at once
+  // read whole rows of the token-major cache (every head's columns of a key)
+  // rather than one head's columns at the cache's row stride, which the L2
+  // keeps little of: each row block would then read its keys from memory
+  // again.
   const int split = blockIdx.x % keySplits;
-  const int row0 = blockIdx.x / keySplits * kBlockRows;
+  const int kvHead = blockIdx.x / keySplits % kvHeads;
+  const int row0 = blockIdx.x / keySplits / kvHeads * kBlockRows;
   const int groupRows = queryTokens * groupRatio;
 
   if (thread == 0)
@@ -670,9 +676,9 @@ int launchTransposed(const TileAttentionArgs &a, const WmmaShape &shape) {
         parts + a.batchCount * a.queryTokens * a.queryHeads * shape.keySplits *
                     DV);
   }
-  const dim3 grid(static_cast<unsigned>(rowBlocks * shape.keySplits),
-                  static_cast<unsigned>(a.kvHeads),
-                  static_cast<unsigned>(a.batchCount));
+  const dim3 grid(
+      static_cast<unsigned>(rowBlocks * shape.keySplits * a.kvHeads), 1,
+      static_cast<unsigned>(a.batchCount));
   (void)hipGetLastError();
   hipLaunchKernelGGL(
       (transposedAttentionKernel<D, DV, KeyTile, Waves, Split>), grid,
@@ -713,7 +719,11 @@ bool wmmaTakes(const TileAttentionArgs &a) {
                  std::max(a.headDimension, a.valueWidth) <=
              INT32_MAX &&
          a.cacheCapacity * a.queryTokens <= INT32_MAX &&
-         a.batchCount <= 65535 && a.kvHeads <= 65535 && wmmaDevice();
+         a.batchCount <= 65535 &&
+         (a.queryTokens * (a.queryHeads / a.kvHeads) + 15) / 16 *
+                 kMaxCombinedSplits * a.kvHeads <=
+             INT32_MAX &&
+         wmmaDevice();
 }
 
 } // namespace
