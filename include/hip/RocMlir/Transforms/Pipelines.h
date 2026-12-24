@@ -29,10 +29,31 @@ namespace hip {
 /// options stay the same across tools. With `winograd`, hip-winograd-conv runs
 /// after the sibling merge and takes the convs that the shape rule gates in
 /// before the anchor fusion.
+/// A positive `channelsLast.minSpatial` adds hip-rocmlir-channels-last after
+/// the anchor fusion, before the merge of duplicate kernels; the default (0)
+/// builds the module without it.
 void addRocMlirFusionPasses(
     OpPassManager &pm, const FuseRocMlirAnchorPassOptions &fuseOptions,
     llvm::StringRef reportPath = "", bool winograd = false,
-    const FuseRocMlirAttentionPassOptions &attentionOptions = {});
+    const FuseRocMlirAttentionPassOptions &attentionOptions = {},
+    const RocMlirChannelsLastPassOptions &channelsLast = {});
+
+/// The default min-spatial of the channels-last layout. The pass's rules
+/// decide which tensors go NHWC, not a size floor.
+constexpr int64_t kRocMlirChannelsLastMinSpatial = 2;
+
+/// HIPDNN_EP_ROCMLIR_CHANNELS_LAST as the provider reads it; unset is off.
+/// The value follows the on / off rule of every switch (hip_value_is_on):
+/// empty, "0", "false", "off" and "no" (any case) keep NCHW, and the module is
+/// the one built without the pass; anything else turns the layout on. On, every
+/// tensor the pass's rules qualify is stored NHWC, and a kernel without a tuned
+/// row is searched at session creation like any other. "<n>" and "force:<n>", n
+/// >= 2, also set the smallest height x width.
+struct RocMlirChannelsLastSetting {
+  int64_t minSpatial = 0;
+};
+RocMlirChannelsLastSetting
+parseRocMlirChannelsLastSetting(llvm::StringRef value);
 
 struct RocMlirFusionPipelineOptions
     : PassPipelineOptions<RocMlirFusionPipelineOptions> {
@@ -75,6 +96,20 @@ struct RocMlirFusionPipelineOptions
       *this, "report",
       llvm::cl::desc("Append the fusion report records to this file"),
       llvm::cl::init("")};
+  Option<int64_t> channelsLastMinSpatial{
+      *this, "channels-last-min-spatial",
+      llvm::cl::desc("Run hip-rocmlir-channels-last (ungated) with this "
+                     "min-spatial on channels-last-accel-types; 0 is off"),
+      llvm::cl::init(0)};
+  ListOption<std::string> channelsLastAccelTypes{
+      *this, "channels-last-accel-types",
+      llvm::cl::desc("Element types hip-rocmlir-channels-last stores "
+                     "channels-last (the types the arch runs on matrix "
+                     "cores)")};
+  Option<bool> channelsLastKyxc{
+      *this, "channels-last-kyxc",
+      llvm::cl::desc("With channels-last, pass constant filters KYXC"),
+      llvm::cl::init(false)};
 };
 
 /// The rocMLIR fusion as one pipeline, for LIT and hip-mlir-opt.
