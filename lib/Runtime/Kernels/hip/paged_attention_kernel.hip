@@ -87,6 +87,8 @@ int layout(const hip_paged_attention_f16_desc &d, Layout &l, bool prepare_query 
   if (prefill_slices > 1 &&
       !mul(size_t(d.tokens)*d.num_heads*size_t(prefill_slices), size_t(d.head_dim+2)*sizeof(float), partial_bytes))
     return HIP_PAGED_ATTENTION_INVALID_ARGUMENT;
+  // Wide-head fallback heads keep FP32 key-range partials for few-row calls.
+  if (!fast) partial_bytes = std::max(partial_bytes, paged_attention_wide::partial_bytes(d));
   if (!region(partial_bytes, cursor, l.partial) || !region(0, cursor, ignored))
     return HIP_PAGED_ATTENTION_INVALID_ARGUMENT;
   l.bytes = cursor;
@@ -679,7 +681,7 @@ static int configured_impl(void *stream_ptr,
         desc->k_pool, desc->v_pool, l.pool_bytes, status);
     if (rc) return rc;
   }
-  if (!fast) return paged_attention_generic::launch(stream_ptr,*desc,status);
+  if (!fast) return paged_attention_generic::launch(stream_ptr,*desc,status,reinterpret_cast<float*>(base+l.partial));
   const size_t pairs=desc->do_rotary?l.append_pairs:size_t(desc->tokens)*desc->kv_num_heads*(desc->head_dim/2);
   const unsigned blocks=unsigned(std::min<size_t>(65535,(pairs+255)/256));
   rotate_append<<<blocks,256,0,stream>>>(*desc,pg,q_rotated);
