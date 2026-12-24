@@ -42,9 +42,8 @@ namespace hip {
 /// scalar lives in device or host-accessible memory).
 constexpr int64_t kDefaultExternalizeMinNumElements = 1;
 
-/// Pipeline options forwarded to ExternalizeConstantsPass. ConvertOnnxToHipPass
-/// only emits hip.constant carriers. These mirror the externalizer options
-/// so the pipeline flag surface is:
+/// Shared ONNX-to-HIP pipeline options. Compiler and EP callers use these
+/// defaults unless they override an option. Example for hip-mlir-opt:
 ///   --onnx-to-hip-pipeline='externalize-min-num-elements=256
 ///                                externalize-output-dir=/tmp'
 struct OnnxToHipPipelineOptions
@@ -68,6 +67,10 @@ struct OnnxToHipPipelineOptions
       *this, "qmoe-expert-offload",
       llvm::cl::desc("With skip-constant-data, serve eligible hip.qmoe expert "
                      "tables from disk through the runtime expert cache"),
+      llvm::cl::init(true)};
+  Option<bool> resolvePoolDomainConflicts{
+      *this, "resolve-pool-domain-conflicts",
+      llvm::cl::desc("Resolve device pool domain conflicts across calls"),
       llvm::cl::init(true)};
   Option<bool> demoteF64{
       *this, "demote-f64",
@@ -136,6 +139,13 @@ void buildOnnxToHipPipelineHead(OpPassManager &pm, bool demoteF64 = true,
                                 bool fp16Compute = false,
                                 bool allowMemorySources = false);
 
+/// Build the pipeline for HIP-dialect tensor IR whose functions already take
+/// the context argument: the folds the ONNX head runs after its conversion,
+/// then the common tail. The ONNX plugin slots and rocMLIR do not apply.
+void buildHipInputPipeline(OpPassManager &pm,
+                           const OnnxToHipPipelineOptions &options,
+                           morphizen::FileSystem *fs = nullptr);
+
 /// Build the ONNX-to-HIP compilation pipeline.
 ///
 /// Converts ONNX-level tensor IR into fully bufferized HIP memref IR with
@@ -177,6 +187,10 @@ struct HipdnnPipelineOptions
       llvm::cl::desc(
           "Minimum number of tensor elements to externalize (0 = disabled)"),
       llvm::cl::init(0)};
+  Option<bool> resolvePoolDomainConflicts{
+      *this, "resolve-pool-domain-conflicts",
+      llvm::cl::desc("Resolve device pool domain conflicts across calls"),
+      llvm::cl::init(true)};
   Option<bool> demoteF64{
       *this, "demote-f64",
       llvm::cl::desc(

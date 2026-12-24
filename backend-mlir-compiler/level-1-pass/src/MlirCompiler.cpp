@@ -83,6 +83,8 @@ std::string build_compiler_options_json(const CompilationConfig &config) {
        << ", \"precision\": " << json_string(config.rocMlir.precision) << "}";
   json << ", \"qmoe_expert_offload\": "
        << (config.qmoeExpertOffload ? "true" : "false");
+  json << ", \"resolve_pool_domain_conflicts\": "
+       << (config.resolvePoolDomainConflicts ? "true" : "false");
   json << "}";
   return json.str();
 }

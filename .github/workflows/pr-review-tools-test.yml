@@ -30,6 +30,7 @@ on:
   pull_request:
     paths:
       - tools/pr-review/**
+      - .github/CODEOWNERS
       - .github/workflows/pr-merge-facts.yml
       - .github/workflows/pr-event.yml
       - .github/workflows/pr-policy-reminder.yml

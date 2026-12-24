@@ -41,6 +41,39 @@ template.def<@hip.packed.f32.group_row_tiles> priority(1) @hip_default_group_row
   template.return %no : i1
 }
 
+// Whether the single-row F32 kernel for a projection with n output columns
+// stages a grouped-scale decoder's packed grid (hip_decoder_grouped_scale_grid:
+// IQ1_S, IQ1_M) in workgroup memory and looks each octet up there. Off by
+// default, where the lookups read the global codebook and the kernel reserves
+// no workgroup memory for the grid. A target enables it where its timing shows
+// the staged lookups are faster.
+template.decl @hip.packed.f32.row_grouped_scale_grid(%n: index) -> (i1)
+template.def<@hip.packed.f32.row_grouped_scale_grid> priority(1) @hip_default_row_grouped_scale_grid(%n: index) -> (i1) {
+  %no = scalar.constant false : i1
+  template.return %no : i1
+}
+
+// Whether a single row of a grouped-scale decoder whose row kernel stages the
+// packed grid (hip.packed.f32.row_grouped_scale_grid) computes two output
+// columns per wave (rows_f32_iq_pair), sharing each activation load and its
+// operand rounding. Each output is bitwise the same as the row kernel's. Off
+// by default: a target enables it where its timing shows the pair is faster.
+template.decl @hip.packed.f32.grouped_scale_pair(%n: index, %k: index) -> (i1)
+template.def<@hip.packed.f32.grouped_scale_pair> priority(1) @hip_default_grouped_scale_pair(%n: index, %k: index) -> (i1) {
+  %no = scalar.constant false : i1
+  template.return %no : i1
+}
+
+// Whether a single row of a sign-column decoder (IQ2_XS, IQ2_S) computes two
+// output columns per wave (rows_f32_iq_pair), sharing each activation load and
+// its operand rounding. Each output is bitwise the same as the row kernel's.
+// Off by default: a target enables it where its timing shows the pair is faster.
+template.decl @hip.packed.f32.sign_column_pair(%n: index, %k: index) -> (i1)
+template.def<@hip.packed.f32.sign_column_pair> priority(1) @hip_default_sign_column_pair(%n: index, %k: index) -> (i1) {
+  %no = scalar.constant false : i1
+  template.return %no : i1
+}
+
 // How many waves of a grouped-scale or sign-column row tile share one output
 // column, each walking 1/split of the row (1, 2 or 4). The default keeps one
 // wave per column.

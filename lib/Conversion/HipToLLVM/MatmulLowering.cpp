@@ -167,6 +167,40 @@ struct MatmulOpLowering : public ConvertOpToLLVMPattern<MatmulOp> {
       return success();
     }
 
+    // A product by a dense weight - a constant B, or a half-precision B by
+    // f32 rows - goes to wrap_dense_weight_matmul with hipBLASLt's arguments
+    // and the operands' element types: it picks a kernel that reads the
+    // weight as stored when the call fits one, and makes hipBLASLt's call
+    // (B widened first) otherwise.
+    if (op.isDenseWeightProduct()) {
+      SmallVector<Value, 15> denseArgs = {
+          statePtr,
+          getOpStateSlotValue(op, rewriter, loc),
+          APtr,
+          BPtr,
+          outputPtr,
+          M,
+          N,
+          K,
+          batchCount,
+          bBatchStride,
+          createI64Const(transA),
+          createI64Const(transB),
+          createI64Const(getHipdnnDataType(AType.getElementType())),
+          createI64Const(getHipdnnDataType(BType.getElementType())),
+          createI64Const(op.getConstantB() ? 1 : 0)};
+      SmallVector<Type, 15> denseTypes = {ptrType, i32Type, ptrType, ptrType,
+                                          ptrType};
+      denseTypes.append(denseArgs.size() - denseTypes.size(), i64Type);
+      FailureOr<LLVM::LLVMFuncOp> denseFn = LLVM::lookupOrCreateFn(
+          rewriter, module, kWrapDenseWeightMatmul, denseTypes, i32Type);
+      if (failed(denseFn))
+        return failure();
+      LLVM::CallOp::create(rewriter, loc, *denseFn, denseArgs);
+      rewriter.eraseOp(op);
+      return success();
+    }
+
     // Runtime signature:
     // int wrap_hipblasLtMatmul(RuntimeState* state,
     //                          const void* A, const void* B, void* output,

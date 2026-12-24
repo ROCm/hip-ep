@@ -21,6 +21,7 @@
 #include "hip/env.h" // shared cross-platform env reader (single Win32 call)
 #include "hip/init_config_abi.h"
 #include "hip/native_artifacts.h"
+#include "pool_domain_policy.h"
 
 // HIPDNN_EP_PERF instrumentation dependencies
 #ifdef HIPDNN_EP_LINK_HIP_HOST
@@ -698,6 +699,13 @@ MlirCustomOp::MlirCustomOp(
   // Parse metadata from JSON
   metadata_ = parse_metadata_from_metadef(context, meta_def);
   check_rocmlir_arch(*context, metadata_.rocmlir_arch());
+  const bool resolutionDisabled =
+      context->get_provider_option("resolve_pool_domain_conflicts") == "0";
+  if (!matchesPoolDomainPolicy(metadata_, resolutionDisabled))
+    throw std::runtime_error(
+        "Cached MLIR artifact has a missing or mismatched "
+        "resolve_pool_domain_conflicts setting. Recompile the model cache "
+        "or EPContext with matching options.");
   // Precompute index mappings (compiler order -> ORT kernel context order)
   input_index_map_ = build_input_index_map(*meta_def);
   output_index_map_ = build_output_index_map(metadata_.outputs(), *meta_def);

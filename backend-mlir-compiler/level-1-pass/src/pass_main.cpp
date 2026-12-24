@@ -56,6 +56,9 @@ static CompilationConfig load_config(PassContext *ctx) {
   const auto qmoe_offload = ctx->get_provider_option("qmoe_expert_offload");
   config.qmoeExpertOffload =
       !qmoe_offload.has_value() || hip_value_is_on(*qmoe_offload);
+  // Only an explicit zero disables this correctness pass.
+  config.resolvePoolDomainConflicts =
+      ctx->get_provider_option("resolve_pool_domain_conflicts") != "0";
 
   // Single compile option selecting the per-model artifact format.
   //   "LLVM_IR" (default) -> OS-portable LLVM IR (.bc), JIT-loaded by the EP.
@@ -197,6 +200,8 @@ static std::string build_metadata_json(const CompilationArtifact &artifact,
   // arch CompilerDriver embedded rocMLIR kernels for (empty if it did not).
   metadata.set_rocmlir_arch(
       hip::compiler::rocMlirArtifactTarget(config.rocMlir));
+  metadata.set_pool_domain_resolution_disabled(
+      !config.resolvePoolDomainConflicts);
 
   GraphRef graphRef(graph);
 

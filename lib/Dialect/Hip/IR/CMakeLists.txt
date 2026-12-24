@@ -19,6 +19,7 @@ add_library(HipDialectIR STATIC
   HipKQuantOps.cpp
   HipPReluCanonicalize.cpp
   HipOpStateInterface.cpp
+  HipOutlinedCallOpInterface.cpp
   HipPadCanonicalize.cpp
   HipPackedMatmul.cpp
   HipPoolCanonicalize.cpp
@@ -47,6 +48,7 @@ add_dependencies(HipDialectIR
   HipTypesIncGen
   HipDpsOpInterfaceIncGen
   HipOpStateInterfaceIncGen
+  HipOutlinedCallOpInterfaceIncGen
   RuntimeAccessOpInterfaceIncGen
   HipElementMoveInterfaceIncGen
   HipOpsIncGen
