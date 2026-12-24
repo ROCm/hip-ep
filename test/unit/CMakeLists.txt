@@ -353,6 +353,26 @@ set_target_properties(test-adaptive-benchmark PROPERTIES
   FOLDER "mlir/Test/Compiler"
 )
 
+# GPU-free tests for the f32 gemm tile candidates added to rocMLIR's quick list.
+add_executable(test-f32-gemm-candidates
+  test_f32_gemm_candidates.cpp
+  ${CMAKE_SOURCE_DIR}/lib/Compiler/RocMlir/F32GemmCandidates.cpp
+)
+
+target_compile_features(test-f32-gemm-candidates PRIVATE cxx_std_17)
+
+target_include_directories(test-f32-gemm-candidates PRIVATE
+  ${CMAKE_SOURCE_DIR}/include
+)
+
+add_test(NAME F32GemmCandidatesUnit
+  COMMAND test-f32-gemm-candidates
+)
+
+set_target_properties(test-f32-gemm-candidates PROPERTIES
+  FOLDER "mlir/Test/Compiler"
+)
+
 add_executable(test-hip-device-selection
   test_hip_device_selection.cpp
   ${CMAKE_SOURCE_DIR}/backend-mlir-compiler/custom-op-mlir/src/HipDeviceSelection.cpp

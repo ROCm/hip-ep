@@ -9,6 +9,7 @@
 #include "hip/Compiler/RocMlir/RocMlirAutotune.h"
 
 #include "hip/Compiler/RocMlir/AdaptiveBenchmark.h"
+#include "hip/Compiler/RocMlir/F32GemmCandidates.h"
 #include "hip/Compiler/RocMlir/RocMlirKernelCompiler.h"
 #include "hip/InitAllPasses.h"
 #include "nearest_conv_tune.h"
@@ -22,6 +23,7 @@
 #include "mlir/IR/MLIRContext.h"
 #include "mlir/Parser/Parser.h"
 
+#include "mlir/Dialect/Rock/IR/AmdArchDb.h"
 #include "mlir/Dialect/Rock/IR/Rock.h"
 #include "mlir/Dialect/Rock/IR/RockTuningParamAttrInterface.h"
 #include "mlir/Dialect/Rock/Tuning/RockTuning.h"
@@ -1188,6 +1190,43 @@ bool RocMlirAutotuner::Impl::autotuneKernel(ModuleOp module,
     llvm::SmallString<1024> perfConfig;
     tuningAttr.getPerfConfigStr(perfConfig);
     candidates[index].perfConfig = perfConfig.str().str();
+  }
+  // Without hardware f32 matrix instructions, rocMLIR's quick list is a set
+  // cover tuned for no gemm in particular. For archs with fitted parameters,
+  // drop the tiles that cannot win, add wide-K versions of the rest and a few
+  // tiles fitted to the gemm size (see F32GemmCandidates.h); archs without
+  // parameters keep the quick list unchanged. Full and exhaustive search their
+  // own, larger spaces.
+  if (kind == rock::TuningParamSetKind::Quick) {
+    Type f32 = Float32Type::get(module.getContext());
+    if (rock::getMatrixAccelKind(arch, f32, f32) ==
+        rock::MatrixAccelKind::None) {
+      if (const F32GemmCandidateParams *params =
+              findF32GemmCandidateParams(arch)) {
+        module.walk([&](rock::GemmOp gemm) {
+          if (!gemm.getAType().isF32() || !gemm.getBType().isF32())
+            return WalkResult::interrupt();
+          auto gemmSize = gemm.getGemmSize();
+          F32GemmSize size;
+          size.g = gemmSize.g;
+          size.m = gemmSize.m;
+          size.n = gemmSize.n;
+          size.k = gemmSize.k;
+          const int64_t numCU = resolveRocMlirNumCU();
+          if (numCU > 0)
+            size.numCU = numCU;
+          std::vector<std::string> quick;
+          for (const CompiledCandidate &candidate : candidates)
+            quick.push_back(candidate.perfConfig);
+          std::vector<std::string> refined =
+              refineF32GemmCandidates(size, quick, *params);
+          candidates.assign(refined.size(), CompiledCandidate());
+          for (auto [index, perfConfig] : llvm::enumerate(refined))
+            candidates[index].perfConfig = std::move(perfConfig);
+          return WalkResult::interrupt();
+        });
+      }
+    }
   }
   // A one-row gemm, such as a fully connected layer at batch 1, only streams
   // its weights. Without matrix instructions, the tuning spaces have no K tile
