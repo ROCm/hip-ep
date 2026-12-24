@@ -13,8 +13,11 @@ test/lit/
 ├── Conversion/          # Dialect conversion passes
 │   ├── onnx-to-hip/     # ONNX → HIP lowering tests
 │   ├── hip-to-llvm/     # HIP → LLVM lowering tests
-│   └── hip-to-tosa/     # HIP → TOSA lowering tests
+│   ├── hip-to-tosa/     # HIP → TOSA lowering tests
+│   └── tosa-to-rock/    # TOSA → rock steps of hip-ep (builds with rocMLIR)
 ├── Dialect/             # Dialect verifiers, folders, shape inference
+├── Frontend/            # Frontend import and lowering (needs the frontend built)
+│   └── PyTorch/         # Torch dialect -> HIP (HIPDNN_EP_BUILD_PYTORCH)
 ├── Transforms/          # MLIR transformation passes
 │   ├── AssignOpStateSlots/   # Op-state slot assignment
 │   ├── GenerateInterface/    # C-ABI wrapper generation
@@ -174,6 +177,9 @@ Test dialect conversion passes that lower operations from one dialect to another
 - **hip-to-llvm/**: lowering to the LLVM dialect (HIP ops become
   `llvm.call @wrap_*` runtime calls).
 - **hip-to-tosa/**: HIP → TOSA lowering.
+- **tosa-to-rock/**: the hip-ep steps from TOSA to rock, in front of the
+  rocMLIR high-level pipeline. They exist only in a build with rocMLIR, so each
+  test has `REQUIRES: hip_rocmlir`.
 
 ### Transform Tests (`Transforms/`)
 
@@ -184,6 +190,21 @@ Test MLIR transformation passes that optimize or augment IR.
 - **GenerateInterface/**: C-ABI wrapper generation for ONNX Runtime
   integration.
 - **HipFusionTransform/**: HIP op fusion.
+
+### Frontend Tests (`Frontend/`)
+
+Tests for the frontends that feed the compiler. They run only when the
+frontend is built: each directory has a `lit.local.cfg` that marks it
+unsupported without the matching feature, so a default build skips them.
+
+- **PyTorch/**: the native PyTorch frontend (`HIPDNN_EP_BUILD_PYTORCH=ON`,
+  feature `hip_pytorch`). `hip-mlir-opt` then carries the Torch dialect and
+  `--convert-torch-to-hip`, the pass the Execution Provider runs. The tests
+  cover parsing and verification of Torch IR, the positive lowering cases, and
+  the diagnostics for unsupported operations. Lowering tests run
+  `--hip-add-context-arg --convert-torch-to-hip`, which is the pipeline's
+  entry shape. Rejections use `--verify-diagnostics`, or
+  `not hip-mlir-opt ... 2>&1 | FileCheck` when the message is the point.
 
 ### Pipeline and Plugin Tests (`Pipeline/`, `Plugin/`)
 

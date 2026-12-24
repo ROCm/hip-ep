@@ -686,9 +686,11 @@ static FailureOr<int64_t> tryElemSizeBytes(Type elemTy) {
   if (!elemTy.isIntOrFloat())
     return failure();
   unsigned bits = elemTy.getIntOrFloatBitWidth();
-  if (bits % 8 != 0)
+  // i1 is stored as one byte; other sub-byte types are packed and not copyable
+  // as whole bytes.
+  if (bits != 1 && bits % 8 != 0)
     return failure();
-  return static_cast<int64_t>(bits / 8);
+  return getElementSizeBytes(elemTy);
 }
 
 /// Lowers memref.copy on GPU memrefs to wrap_hipMemcpyAsync /

@@ -15,7 +15,18 @@ the full workflow and AI-assistance disclosure requirements.
 
 ## Related issue or design
 
-<!-- Link the issue/design discussion, use "Fixes #123", or write "None". -->
+<!--
+Generic compiler pass changes (including shared analyses and pipeline
+ordering): link the GitHub issue describing the problem.
+The issue must exist before you open even a draft PR. For non-trivial
+changes, assign it to a compiler maintainer. If the fix is straightforward,
+you can implement it yourself once the issue exists.
+Request two reviewers, including a compiler maintainer listed for both HIP
+Transforms/ directories in CODEOWNERS. If you are a maintainer, another
+maintainer must approve.
+Other changes, including frontend conversion alone: link the relevant
+issue or design discussion if applicable, or write "None".
+-->
 
 ## Why
 

@@ -1567,6 +1567,300 @@
       "gaps": []
     },
     {
+      "leaf": "cast/Xfp32_Yfp64",
+      "package_executable": "hipdnn-kernel-ut-cast-xfp32-yfp64.exe",
+      "source": "test_cast.cpp",
+      "capabilities": {
+        "coverage": true,
+        "timing": "shared",
+        "mode": "label_only",
+        "rank": false
+      },
+      "suite": {
+        "args": [
+          "--coverage"
+        ],
+        "coverage_default": "HIPDNN_UT_COVERAGE, else 3"
+      },
+      "custom": {
+        "selected_by": "--n or --seed",
+        "params": [
+          {
+            "name": "n",
+            "flag": "--n",
+            "make": "N",
+            "type": "int",
+            "exe_default": 257,
+            "make_default": 257,
+            "description": "Elements of input and output; runs f32 -> f64 and f64 -> f32. The first ones are special values, the rest seeded random values."
+          },
+          {
+            "name": "seed",
+            "flag": "--seed",
+            "make": "SEED",
+            "type": "int",
+            "description": "Seed of the random values. Unset uses n, as in the suite."
+          }
+        ],
+        "constraints": [
+          "unknown, incomplete or out-of-range arguments exit 2"
+        ],
+        "checks": [
+          "n >= 1",
+          "seed >= 0"
+        ]
+      },
+      "examples": [
+        {
+          "name": "suite_tier1",
+          "coverage": 1
+        },
+        {
+          "name": "samdec_iou_scores_x_1024",
+          "values": {
+            "n": 4096
+          }
+        }
+      ],
+      "gaps": []
+    },
+    {
+      "leaf": "gemv/Xfp16_Wfp16_Yfp16",
+      "package_executable": "hipdnn-kernel-ut-gemv-xfp16-wfp16-yfp16.exe",
+      "source": "test_gemv.cpp",
+      "capabilities": {
+        "coverage": true,
+        "timing": "shared",
+        "mode": "label_only",
+        "rank": false
+      },
+      "suite": {
+        "args": [
+          "--coverage"
+        ],
+        "coverage_default": "HIPDNN_UT_COVERAGE, else 3"
+      },
+      "custom": {
+        "selected_by": "--k, --n or --seed",
+        "params": [
+          {
+            "name": "k",
+            "flag": "--k",
+            "make": "K",
+            "type": "int",
+            "exe_default": 2880,
+            "make_default": 2880,
+            "description": "Rows of B and elements of a."
+          },
+          {
+            "name": "n",
+            "flag": "--n",
+            "make": "N",
+            "type": "int",
+            "exe_default": 128,
+            "make_default": 128,
+            "description": "Columns of B and elements of out; a multiple of 8."
+          },
+          {
+            "name": "seed",
+            "flag": "--seed",
+            "make": "SEED",
+            "type": "int",
+            "description": "Seed of the random inputs. Unset uses k * 65536 + n, as in the suite."
+          }
+        ],
+        "constraints": [
+          "n is a multiple of 8",
+          "unknown, incomplete or out-of-range arguments exit 2"
+        ],
+        "checks": [
+          "1 <= k <= 65536",
+          "1 <= n <= 65536",
+          "n % 8 == 0",
+          "seed >= 0"
+        ]
+      },
+      "examples": [
+        {
+          "name": "suite_tier1",
+          "coverage": 1
+        },
+        {
+          "name": "gpt_oss_120b_router",
+          "values": {
+            "k": 2880,
+            "n": 128
+          }
+        }
+      ],
+      "gaps": []
+    },
+    {
+      "leaf": "gemv/Xfp32_Wfp32_Yfp32",
+      "package_executable": "hipdnn-kernel-ut-gemv-xfp32-wfp32-yfp32.exe",
+      "source": "test_gemv.cpp",
+      "capabilities": {
+        "coverage": true,
+        "timing": "shared",
+        "mode": "label_only",
+        "rank": false
+      },
+      "suite": {
+        "args": [
+          "--coverage"
+        ],
+        "coverage_default": "HIPDNN_UT_COVERAGE, else 3"
+      },
+      "custom": {
+        "selected_by": "--k, --n or --seed",
+        "params": [
+          {
+            "name": "k",
+            "flag": "--k",
+            "make": "K",
+            "type": "int",
+            "exe_default": 2048,
+            "make_default": 2048,
+            "description": "Rows of B and elements of a."
+          },
+          {
+            "name": "n",
+            "flag": "--n",
+            "make": "N",
+            "type": "int",
+            "exe_default": 256,
+            "make_default": 256,
+            "description": "Columns of B and elements of out; a multiple of 4."
+          },
+          {
+            "name": "seed",
+            "flag": "--seed",
+            "make": "SEED",
+            "type": "int",
+            "description": "Seed of the random inputs. Unset uses k * 65536 + n, as in the suite."
+          }
+        ],
+        "constraints": [
+          "n is a multiple of 4",
+          "unknown, incomplete or out-of-range arguments exit 2"
+        ],
+        "checks": [
+          "1 <= k <= 65536",
+          "1 <= n <= 65536",
+          "n % 4 == 0",
+          "seed >= 0"
+        ]
+      },
+      "examples": [
+        {
+          "name": "suite_tier1",
+          "coverage": 1
+        },
+        {
+          "name": "laguna_xs_router",
+          "values": {
+            "k": 2048,
+            "n": 256
+          }
+        }
+      ],
+      "gaps": []
+    },
+    {
+      "leaf": "elementwise_binary/Xfp64_Wfp64_Yfp64",
+      "package_executable": "hipdnn-kernel-ut-elementwise-binary-xfp64-wfp64-yfp64.exe",
+      "source": "test_elementwise_binary.cpp",
+      "capabilities": {
+        "coverage": true,
+        "timing": "shared",
+        "mode": "label_only",
+        "rank": false
+      },
+      "suite": {
+        "args": [
+          "--coverage"
+        ],
+        "coverage_default": "HIPDNN_UT_COVERAGE, else 3"
+      },
+      "custom": {
+        "selected_by": "--lhs, --rhs, --op or --seed",
+        "params": [
+          {
+            "name": "lhs",
+            "flag": "--lhs",
+            "make": "LHS",
+            "type": "string",
+            "exe_default": "2x3x4x5",
+            "make_default": "2x3x4x5",
+            "description": "lhs shape NxCxHxW (ranks below 4 left-padded with 1); each extent in [1, 2^20]."
+          },
+          {
+            "name": "rhs",
+            "flag": "--rhs",
+            "make": "RHS",
+            "type": "string",
+            "exe_default": "1x3x1x1",
+            "make_default": "1x3x1x1",
+            "description": "rhs shape NxCxHxW; on each axis equal to lhs, or 1 on one side (broadcast)."
+          },
+          {
+            "name": "op",
+            "flag": "--op",
+            "make": "OP",
+            "type": "string",
+            "choices": [
+              "add",
+              "mul",
+              "min",
+              "max",
+              "div"
+            ],
+            "exe_default": "add",
+            "make_default": "add",
+            "description": "Binary op."
+          },
+          {
+            "name": "seed",
+            "flag": "--seed",
+            "make": "SEED",
+            "type": "int",
+            "description": "Seed of the random values. Unset uses the output volume, as in the suite."
+          }
+        ],
+        "constraints": [
+          "every lhs and rhs axis is equal, or 1 on one side",
+          "the output volume is at most 2^28",
+          "unknown, incomplete or out-of-range arguments, and shapes that do not broadcast, exit 2"
+        ],
+        "checks": [
+          "seed >= 0"
+        ]
+      },
+      "examples": [
+        {
+          "name": "suite_tier1",
+          "coverage": 1
+        },
+        {
+          "name": "samdec_decoder_add_8",
+          "values": {
+            "lhs": "1x1x1x4",
+            "rhs": "1x1x1x4",
+            "op": "add"
+          }
+        },
+        {
+          "name": "channel_bias_64x128x128",
+          "values": {
+            "lhs": "1x64x128x128",
+            "rhs": "1x64x1x1",
+            "op": "max"
+          }
+        }
+      ],
+      "gaps": []
+    },
+    {
       "leaf": "group_norm/Xfp16_Wfp16_Yfp16",
       "package_executable": "hipdnn-kernel-ut-group-norm-xfp16-wfp16-yfp16.exe",
       "source": "test_group_norm.cpp",
@@ -2231,6 +2525,56 @@
       "gaps": []
     },
     {
+      "leaf": "conv/Xfp16_Wfp16_Yfp16",
+      "package_executable": "hipdnn-kernel-ut-conv-xfp16-wfp16-yfp16.exe",
+      "source": "test_conv.cpp",
+      "capabilities": {
+        "coverage": true,
+        "timing": "shared",
+        "mode": "label_only",
+        "rank": false
+      },
+      "suite": {
+        "args": ["--coverage"],
+        "coverage_default": "3"
+      },
+      "custom": {
+        "selected_by": "any of --n --cin --cout --h --w --k --stride --pad --group --bias --align; the five geometry flags --n --cin --cout --h --w are then required",
+        "make_args": "ARGS",
+        "params": [
+          {"name": "n", "flag": "--n", "type": "int", "required": true, "description": "Batch, >= 1."},
+          {"name": "cin", "flag": "--cin", "type": "int", "required": true, "description": "Input channels, >= 1 and a multiple of group."},
+          {"name": "cout", "flag": "--cout", "type": "int", "required": true, "description": "Output channels, >= 1 and a multiple of group."},
+          {"name": "h", "flag": "--h", "type": "int", "required": true, "description": "Input height, >= 1."},
+          {"name": "w", "flag": "--w", "type": "int", "required": true, "description": "Input width, >= 1."},
+          {"name": "k", "flag": "--k", "type": "int", "exe_default": 3, "description": "Square kernel extent, >= 1."},
+          {"name": "stride", "flag": "--stride", "type": "int", "exe_default": 1, "description": "Stride on both axes, >= 1."},
+          {"name": "pad", "flag": "--pad", "type": "int", "exe_default": 1, "description": "Padding on both sides of both axes, >= 0."},
+          {"name": "group", "flag": "--group", "type": "int", "exe_default": 1, "description": "Groups, >= 1; divides cin and cout."},
+          {"name": "bias", "flag": "--bias", "type": "int", "choices": [0, 1], "exe_default": 1, "description": "Per-channel bias."},
+          {"name": "align", "flag": "--align", "type": "enum", "choices": ["aligned", "misaligned"], "exe_default": "aligned", "description": "misaligned: input and weights one element off a 256-byte boundary."}
+        ],
+        "constraints": [
+          "cin and cout are multiples of group",
+          "the padded input is at least the kernel extent on both axes",
+          "unknown, duplicate, incomplete or unsupported arguments exit 2"
+        ],
+        "checks": [
+          "n >= 1 and cin >= 1 and cout >= 1 and h >= 1 and w >= 1",
+          "k >= 1 and stride >= 1 and pad >= 0 and group >= 1",
+          "cin % group == 0 and cout % group == 0",
+          "h + 2 * pad >= k and w + 2 * pad >= k"
+        ]
+      },
+      "examples": [
+        {"name": "suite_tier1", "coverage": 1},
+        {"name": "sd15_unet_8x8", "values": {"n": 2, "cin": 1280, "cout": 1280, "h": 8, "w": 8}},
+        {"name": "yolov5lu_40x40", "values": {"n": 1, "cin": 512, "cout": 64, "h": 40, "w": 40}}
+      ],
+      "devices": ["gfx1150", "gfx1151"],
+      "gaps": []
+    },
+    {
       "leaf": "winograd_conv/Xfp16_Wfp16_Yfp16",
       "package_executable": "hipdnn-kernel-ut-winograd-conv-xfp16-wfp16-yfp16.exe",
       "source": "test_winograd_conv.cpp",
@@ -2422,7 +2766,7 @@
       "devices": [
         "gfx1151"
       ],
-      "devices_note": "The instances are compiled for gfx1151 (and, opt-in, gfx12); every case prints SKIP on another GPU or with kernels built without instances.",
+      "devices_note": "The instances are compiled for gfx1151 (and, opt-in, gfx1170-gfx1172 and gfx12); every case prints SKIP on another GPU or with kernels built without instances.",
       "gaps": []
     },
     {

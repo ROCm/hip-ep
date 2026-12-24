@@ -98,6 +98,8 @@ std::string rocMlirArtifactTargetFor(int64_t (*numCU)()) {
 void testArtifactTarget() {
   setEnv("HIPDNN_EP_PIPELINE", nullptr);
   setEnv("HIPDNN_EP_ROCMLIR_NO_STANDALONE_ELEMENTWISE", nullptr);
+  setEnv("HIPDNN_EP_ROCMLIR_NO_ATTENTION", nullptr);
+  setEnv("HIPDNN_EP_ROCMLIR_FORCE_ATTENTION", nullptr);
   setEnv("HIP_ROCMLIR_SKIP_BENCHMARKING", nullptr);
   setEnv("ROCK_ARCH", "gfx9999");
   setEnv("HIPDNN_EP_ROCMLIR", "1");
@@ -131,10 +133,60 @@ void testArtifactTarget() {
   expectEq(rocMlirArtifactTargetFor(&twentyCU), "gfx9999+cu=20",
            "an untuned artifact still records the count");
 
+  setEnv("HIPDNN_EP_ROCMLIR_NO_STANDALONE_ELEMENTWISE", "1");
+  setEnv("HIPDNN_EP_ROCMLIR_NO_ATTENTION", "1");
+  expectEq(rocMlirArtifactTargetFor(&twentyCU),
+           "gfx9999+cu=20+no-standalone-ew+no-attention",
+           "the fusion switches that change the kernels are recorded");
+  setEnv("HIPDNN_EP_ROCMLIR_NO_STANDALONE_ELEMENTWISE", nullptr);
+  expectEq(rocMlirArtifactTargetFor(&twentyCU), "gfx9999+cu=20+no-attention",
+           "+no-attention suffix with HIPDNN_EP_ROCMLIR_NO_ATTENTION");
+  setEnv("HIPDNN_EP_ROCMLIR_NO_ATTENTION", nullptr);
+
+  setEnv("HIPDNN_EP_ROCMLIR_FORCE_ATTENTION", "1");
+  expectEq(rocMlirArtifactTargetFor(&twentyCU), "gfx9999+cu=20+force-attention",
+           "+force-attention suffix with HIPDNN_EP_ROCMLIR_FORCE_ATTENTION");
+  setEnv("HIPDNN_EP_ROCMLIR_NO_ATTENTION", "1");
+  expectEq(rocMlirArtifactTargetFor(&twentyCU), "gfx9999+cu=20+no-attention",
+           "HIPDNN_EP_ROCMLIR_NO_ATTENTION wins over the force");
+  setEnv("HIPDNN_EP_ROCMLIR_NO_ATTENTION", nullptr);
+  setEnv("HIPDNN_EP_ROCMLIR_FORCE_ATTENTION", nullptr);
+
   setEnv("HIPDNN_EP_ROCMLIR", nullptr);
   expectEq(rocMlirArtifactTarget(), "", "empty target with rocMLIR off");
   expectEq(rocMlirArtifactTargetFor(&twentyCU), "",
            "empty target with rocMLIR off, whatever the count");
+
+  setEnv("HIPDNN_EP_DEMOTE_F64", "0");
+  expectEq(rocMlirArtifactTarget(), "+no-demote-f64",
+           "+no-demote-f64 suffix with HIPDNN_EP_DEMOTE_F64=0 and rocMLIR off");
+  setEnv("HIPDNN_EP_ROCMLIR", "1");
+  expectEq(rocMlirArtifactTargetFor(&twentyCU), "gfx9999+cu=20+no-demote-f64",
+           "+no-demote-f64 suffix with HIPDNN_EP_DEMOTE_F64=0 and rocMLIR on");
+  setEnv("HIPDNN_EP_DEMOTE_F64", nullptr);
+  setEnv("HIPDNN_EP_ROCMLIR", nullptr);
+
+  // A HIPDNN_EP_PIPELINE override bypasses the env-driven builders, so the
+  // full override string is fingerprinted into the artifact target.
+  setEnv("HIPDNN_EP_PIPELINE",
+         "onnx-to-hip-pipeline{demote-f64=false},hip-to-llvm-pipeline");
+  std::string pipeNoDemote = rocMlirArtifactTarget();
+  expectEq(pipeNoDemote.substr(0, 10),
+           "+pipeline=", "HIPDNN_EP_PIPELINE starts with +pipeline=");
+  expectEq(std::to_string(pipeNoDemote.size()), "26",
+           "HIPDNN_EP_PIPELINE fingerprint is 16 hex chars");
+  setEnv("HIPDNN_EP_DEMOTE_F64", "0");
+  expectEq(
+      rocMlirArtifactTarget(), pipeNoDemote,
+      "HIPDNN_EP_DEMOTE_F64 does not alter a HIPDNN_EP_PIPELINE fingerprint");
+  setEnv("HIPDNN_EP_PIPELINE",
+         "onnx-to-hip-pipeline{demote-f64=true},hip-to-llvm-pipeline");
+  std::string pipeDemote = rocMlirArtifactTarget();
+  expectEq(
+      pipeDemote == pipeNoDemote ? "same" : "diff", "diff",
+      "different HIPDNN_EP_PIPELINE strings produce distinct fingerprints");
+  setEnv("HIPDNN_EP_DEMOTE_F64", nullptr);
+  setEnv("HIPDNN_EP_PIPELINE", nullptr);
 }
 
 // The provider options reach the target string: the level-1 pass and the
@@ -145,6 +197,8 @@ void testArtifactTargetFromOptions() {
   using hip::compiler::rocMlirArtifactTargetFor;
   setEnv("HIPDNN_EP_PIPELINE", nullptr);
   setEnv("HIPDNN_EP_ROCMLIR_NO_STANDALONE_ELEMENTWISE", nullptr);
+  setEnv("HIPDNN_EP_ROCMLIR_NO_ATTENTION", nullptr);
+  setEnv("HIPDNN_EP_ROCMLIR_FORCE_ATTENTION", nullptr);
   setEnv("HIPDNN_EP_ROCMLIR_SPLITK", nullptr);
   setEnv("HIP_ROCMLIR_SKIP_BENCHMARKING", nullptr);
   setEnv("ROCK_ARCH", "gfx9999");

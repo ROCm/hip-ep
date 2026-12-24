@@ -43,6 +43,7 @@
 #include "mlir/Dialect/Tensor/IR/Tensor.h"
 #include "mlir/Dialect/Tensor/IR/TensorInferTypeOpInterfaceImpl.h"
 #include "mlir/Dialect/Tensor/Transforms/BufferizableOpInterfaceImpl.h"
+#include "mlir/Dialect/Tosa/IR/TosaOps.h"
 #include "mlir/Dialect/UB/IR/UBOps.h"
 #include "mlir/IR/BuiltinDialect.h"
 #include "mlir/Tools/mlir-opt/MlirOptMain.h"
@@ -50,6 +51,11 @@
 
 #include "hip/Conversion/OnnxToHip/Passes.h"
 #include "hip/InitAllPasses.h"
+
+#ifdef HIPDNN_EP_BUILD_PYTORCH
+#include "Conversion/TorchToHip/Passes.h"
+#include "Conversion/TorchToHip/SourceDialects.h"
+#endif
 
 #ifdef HIPDNN_EP_INCLUDE_TEST_PASSES
 #include "Dialect/Hip/TestHipPasses.h"
@@ -72,6 +78,8 @@ int main(int argc, char **argv) {
   registry.insert<mlir::hip::HipDialect>();
   registry.insert<mlir::pdl::PDLDialect>();
   registry.insert<mlir::pdl_interp::PDLInterpDialect>();
+  // The tool reads what convert-hip-to-tosa writes, for the passes after it.
+  registry.insert<mlir::tosa::TosaDialect>();
   registry.insert<mlir::ub::UBDialect>();
 #ifdef HIPDNN_EP_BUILD_GGML
   registry.insert<mlir::ggml::GgmlDialect>();
@@ -101,6 +109,15 @@ int main(int argc, char **argv) {
   // the EP share. Defined once (InitAllPasses.h) so the two never drift; see
   // that function for the set and docs/pipeline_pass_menu.md for the catalogue.
   hip::compiler::registerAllPasses();
+
+#ifdef HIPDNN_EP_BUILD_PYTORCH
+  // The Torch backend-contract dialect and convert-torch-to-hip, so the PyTorch
+  // frontend's lit tests (test/lit/Frontend/PyTorch) run the lowering the
+  // Execution Provider runs. Tool-only: the EP reaches it through
+  // hipep_pytorch.
+  mlir::hip::pytorch::registerSourceDialects(registry);
+  mlir::hip::pytorch::registerConvertTorchToHipPass();
+#endif
 
 #ifdef HIPDNN_EP_INCLUDE_TEST_PASSES
   mlir::hip::test::registerHipTestPasses(registry);

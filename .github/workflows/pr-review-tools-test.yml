@@ -5,9 +5,9 @@
 
 # Tests the PR-review tooling on the pull request that changes it.
 #
-# pr-merge-facts.yml is triggered by the privileged "target" variant of the pull request
-# event, so GitHub runs the copy on the default branch. A pull request that adds or edits that workflow or tools/pr-review therefore
-# never exercises its own change. This workflow closes that gap: it uses the plain
+# pr-merge-facts.yml is triggered through `workflow_run`, so GitHub runs the copy on the
+# default branch. A pull request that adds or edits that workflow or tools/pr-review
+# therefore never exercises its own change. This workflow closes that gap: it uses the plain
 # pull_request event, which runs the pull request's own files, and it only runs when
 # those files change.
 #
@@ -30,7 +30,11 @@ on:
   pull_request:
     paths:
       - tools/pr-review/**
+      - .github/CODEOWNERS
       - .github/workflows/pr-merge-facts.yml
+      - .github/workflows/pr-event.yml
+      - .github/workflows/pr-policy-reminder.yml
+      - .github/workflows/transform-review*.yml
       - .github/workflows/pr-review-tools-test.yml
       - .github/copilot-instructions.md
 
@@ -60,6 +64,7 @@ jobs:
         run: |
           python -m pip install --quiet pytest pyyaml
           python -m pytest tools/pr-review/tests -q
+          node --test tools/pr-review/tests/transform-review.test.js
 
       - name: Dry-run the merge-state facts on this pull request
         env:

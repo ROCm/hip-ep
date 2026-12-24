@@ -8,11 +8,126 @@
 #include "../op_state.h"
 #include "dense_gemm.h"
 
+#include <atomic>
 #include <cstdint>
+#include <cstdlib>
+#include <string>
 
-namespace {
-struct MatmulState : OpStateT<MatmulState> {};
-} // namespace
+// Device memory the bf16 copies of f32 weights may take together:
+// HIPDNN_EP_GGML_NARROW_WEIGHT_MB MiB, by default 512; 0 makes no copies.
+static size_t narrowWeightBudgetBytes() {
+  static const size_t bytes = [] {
+    const std::string v =
+        hipdnn_ep::env_string("HIPDNN_EP_GGML_NARROW_WEIGHT_MB");
+    const int mebibytes = v.empty() ? 512 : atoi(v.c_str());
+    return mebibytes > 0 ? static_cast<size_t>(mebibytes) << 20 : size_t{0};
+  }();
+  return bytes;
+}
+static std::atomic<size_t> narrowedBytes{0};
+
+// Per-instance op state: the hip.matmul slot. Custom dense GEMM keeps no
+// per-shape state; the slot holds a constant f32 weight's bf16 copy for
+// wrap_dense_weight_matmul (hipdnn_ep_matmul_narrowed_weight).
+struct MatmulState : OpStateT<MatmulState> {
+  // A constant f32 weight's bf16 copy (hipdnn_ep_matmul_narrowed_weight):
+  // made once from `narrowedFrom` when every value of it is a bf16 value, so
+  // that the copy holds the same values; it lives as long as the session's
+  // code. A derived copy of a model constant, not a transient: allocated
+  // directly, with the int its check sets after the values.
+  const void *narrowedFrom = nullptr;
+  unsigned long long narrowedBuffer = 0; // HIP's id of its allocation
+  void *narrowed = nullptr;
+  int64_t narrowedElements = 0;
+  int64_t narrowedReads = 0; // of this copy; -1 when no more are made
+  // The weight (and its allocation) found to hold a value bf16 does not.
+  const void *inexactFrom = nullptr;
+  unsigned long long inexactBuffer = 0;
+  ~MatmulState() { freeNarrowed(); }
+  void freeNarrowed() {
+    if (!narrowed)
+      return;
+    (void)hipFree(narrowed);
+    narrowedBytes -= static_cast<size_t>(narrowedElements) * 2;
+    narrowed = nullptr;
+    narrowedElements = 0;
+  }
+};
+
+extern "C" const void *
+hipdnn_ep_matmul_narrowed_weight(RuntimeState *state, int32_t slot,
+                                 const float *weight, int64_t elements,
+                                 hipdnn_ep_narrow_exact_fn narrow) {
+  MatmulState *op = MatmulState::get_op_state(state, slot);
+  const size_t budget = narrowWeightBudgetBytes();
+  if (!op || !weight || elements <= 0 || !narrow || budget == 0 ||
+      op->narrowedReads < 0)
+    return nullptr;
+  // Another weight may be loaded at a freed one's address: only the id of its
+  // allocation tells them apart.
+  unsigned long long buffer = 0;
+  if (hipPointerGetAttribute(&buffer, HIP_POINTER_ATTRIBUTE_BUFFER_ID,
+                             const_cast<float *>(weight)) != hipSuccess) {
+    (void)hipGetLastError();
+    return nullptr;
+  }
+  if (op->narrowed && op->narrowedFrom == weight &&
+      op->narrowedBuffer == buffer && op->narrowedElements == elements) {
+    ++op->narrowedReads;
+    return op->narrowed;
+  }
+  if (op->inexactFrom == weight && op->inexactBuffer == buffer)
+    return nullptr;
+  // Equal splits share their code: one that runs on several weights in turn
+  // would make a copy a run, which costs more than reading the f32 weight.
+  constexpr int64_t kReadsToPayOff = 8;
+  if (op->narrowed && op->narrowedReads < kReadsToPayOff) {
+    op->freeNarrowed();
+    op->narrowedReads = -1;
+    return nullptr;
+  }
+  // The copy's bytes, then the int the check sets, aligned for it.
+  const size_t flagOffset =
+      (static_cast<size_t>(elements) * 2 + alignof(int) - 1) &
+      ~(alignof(int) - 1);
+  if (op->narrowedElements != elements) {
+    op->freeNarrowed();
+    const size_t bytes = static_cast<size_t>(elements) * 2;
+    if ((narrowedBytes += bytes) > budget ||
+        hipMalloc(&op->narrowed, flagOffset + sizeof(int)) != hipSuccess) {
+      (void)hipGetLastError();
+      narrowedBytes -= bytes;
+      op->narrowed = nullptr;
+      return nullptr;
+    }
+    op->narrowedElements = elements;
+  }
+  op->narrowedFrom = nullptr;
+  auto stream = static_cast<hipStream_t>(hipdnn_ep_state_get_stream(state));
+  int *flag =
+      reinterpret_cast<int *>(static_cast<char *>(op->narrowed) + flagOffset);
+  // Once per weight: the check's answer is read back before the copy is used.
+  int inexact = 1;
+  if (hipMemsetAsync(flag, 0, sizeof(int), stream) != hipSuccess ||
+      narrow(stream, weight, op->narrowed, elements, flag) != 0 ||
+      hipMemcpyAsync(&inexact, flag, sizeof(int), hipMemcpyDeviceToHost,
+                     stream) != hipSuccess ||
+      hipStreamSynchronize(stream) != hipSuccess) {
+    (void)hipGetLastError();
+    return nullptr;
+  }
+  if (inexact) {
+    // Its values need f32: the copy is no use, to this weight or another.
+    op->freeNarrowed();
+    op->inexactFrom = weight;
+    op->inexactBuffer = buffer;
+    return nullptr;
+  }
+  op->narrowedFrom = weight;
+  op->narrowedBuffer = buffer;
+  op->narrowedReads = 1;
+  return op->narrowed;
+}
 
 extern "C" int8_t hipdnn_ep_op_state_construct_matmul(RuntimeState *state,
                                                       int32_t slot) {
@@ -174,11 +289,52 @@ int wrap_matmul_broadcast_typed(
   return 0;
 }
 
+// Historical symbol: `data_type` is HIPDNN_EP_DATATYPE_* of A, B and the
+// output (#1479; f16 and bf16 are both 2 bytes, so not a byte size). It is
+// mapped to the typed entries' element kind (2=f16, 4=f32, 8=f64, -2=bf16);
+// the values of the two encodings overlap, so they must never be mixed.
 int wrap_hipblasLtMatmul(RuntimeState *state, int op_state_slot, const void *A,
                          const void *B, void *output, int64_t M, int64_t N,
-                         int64_t K, int64_t batch_count, int64_t elem_size,
+                         int64_t K, int64_t batch_count, int64_t data_type,
                          int64_t b_batch_stride, int64_t transA,
                          int64_t transB) {
+  // One fp32 row against a narrow row-major B (an fp32 MoE router, e.g.
+  // N=64..288, K=2048..4096): main's GEMV launch (#1667), kept within main's
+  // bounds. Every other request, fp16 rows included, uses the custom dense
+  // GEMM below.
+  if (data_type == HIPDNN_EP_DATATYPE_FLOAT && state && A && B && output &&
+      M == 1 && batch_count == 1 && !transB && N > 0 && N <= 512 && K > 0 &&
+      K <= 8192 && N % 4 == 0 && reinterpret_cast<uintptr_t>(B) % 16 == 0) {
+    void *stream = hipdnn_ep_state_get_stream(state);
+    if (!stream)
+      return hipdnn_ep::dense_gemm::flagFailure(state, -1);
+    RUNTIME_DEBUG_LOG("[REAL] wrap_hipblasLtMatmul: GEMV N=%lld K=%lld f32\n",
+                      (long long)N, (long long)K);
+    OP_ROCTX_MARK("hip_ep.op.matmul.run.gemv");
+    return hip_gemv_f32_kn(stream, A, B, output, K, N) == 0
+               ? 0
+               : hipdnn_ep::dense_gemm::flagFailure(state, -1);
+  }
+  int64_t elem_size;
+  switch (data_type) {
+  case HIPDNN_EP_DATATYPE_HALF:
+    elem_size = 2;
+    break;
+  case HIPDNN_EP_DATATYPE_FLOAT:
+    elem_size = 4;
+    break;
+  case HIPDNN_EP_DATATYPE_DOUBLE:
+    elem_size = 8;
+    break;
+  case HIPDNN_EP_DATATYPE_BFLOAT16:
+    elem_size = -2;
+    break;
+  default:
+    fprintf(stderr,
+            "error: wrap_hipblasLtMatmul: unsupported data_type %s (%lld)\n",
+            hipdnn_ep_datatype_name(data_type), (long long)data_type);
+    return hipdnn_ep::dense_gemm::flagFailure(state, -1);
+  }
   return wrap_matmul_typed(state, op_state_slot, A, B, output, M, N, K,
                            batch_count, elem_size, b_batch_stride, transA,
                            transB, hipdnn_ep::dense_gemm::typeCode(elem_size));

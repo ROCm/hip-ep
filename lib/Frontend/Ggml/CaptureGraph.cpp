@@ -113,22 +113,26 @@ NodeParameters typedParameters(const Tensor &tensor) {
   return UnsupportedParameters{};
 }
 
+// A constant is a weight, which the model loaded; ggml's input flag says
+// nothing more (the scheduler's copy of an input has none), so it is not read.
 std::string
 classifyExternal(const Tensor &tensor,
-                 const std::unordered_set<const Tensor *> &stateRoots) {
+                 const std::unordered_set<const Tensor *> &stateRoots,
+                 const std::unordered_set<const Tensor *> &weights) {
   if (stateRoots.count(&tensor) != 0) {
     return "state";
   }
-  if ((tensor.flags & kFlagInput) != 0) {
-    return "input";
+  if (weights.count(&tensor) != 0) {
+    return "constant";
   }
-  return "constant";
+  return "input";
 }
 
 } // namespace
 
 CapturedGraph observeSplit(const std::vector<const Tensor *> &nodes,
                            const std::vector<bool> &exported,
+                           const std::unordered_set<const Tensor *> &weights,
                            const std::string &name,
                            std::unordered_map<const Tensor *, int64_t> *ids) {
   WalkedGraph graph;
@@ -180,7 +184,7 @@ CapturedGraph observeSplit(const std::vector<const Tensor *> &nodes,
   std::unordered_map<const Tensor *, std::string> roles;
   for (const Tensor *tensor : graph.values) {
     roles.emplace(tensor, graph.isExternal(tensor)
-                              ? classifyExternal(*tensor, stateRoots)
+                              ? classifyExternal(*tensor, stateRoots, weights)
                               : "intermediate");
   }
 
@@ -234,7 +238,9 @@ CapturedGraph observeSplit(const std::vector<const Tensor *> &nodes,
 
     for (int slot = 0; slot < kMaxSources; ++slot) {
       const Tensor *sourceTensor = tensor->src[slot];
-      if (sourceTensor == nullptr) {
+      // GGML points a copy that makes its own destination (ggml_cast) at
+      // itself: no operand.
+      if (sourceTensor == nullptr || sourceTensor == tensor) {
         continue;
       }
       node.operands.push_back({slot, graph.ids.at(sourceTensor)});

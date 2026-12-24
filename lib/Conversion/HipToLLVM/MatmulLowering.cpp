@@ -31,6 +31,16 @@ struct MatmulOpLowering : public ConvertOpToLLVMPattern<MatmulOp> {
                                       rewriter.getI64IntegerAttr(value));
     };
 
+    // wrap_hipblasLtMatmul takes one data_type for A, B and the output (the
+    // uniform case). Pass the type, not its byte size: f16 and bf16 are both
+    // 2 bytes.
+    auto AType = cast<MemRefType>(op.getA().getType());
+    auto BType = cast<MemRefType>(op.getB().getType());
+    Type elemType = AType.getElementType();
+    int64_t dataType = getHipdnnDataType(elemType);
+    if (dataType < 0)
+      return rewriter.notifyMatchFailure(op, "unsupported element type");
+
     // Extract pointers
     Value statePtr = adaptor.getCtx();
     Value APtr = extractContiguousMemRefPtr(adaptor.getA(), rewriter, loc);
@@ -38,16 +48,19 @@ struct MatmulOpLowering : public ConvertOpToLLVMPattern<MatmulOp> {
     Value outputPtr =
         extractContiguousMemRefPtr(adaptor.getOutput(), rewriter, loc);
 
-    // Get memref types and shapes
-    auto AType = cast<MemRefType>(op.getA().getType());
-    auto BType = cast<MemRefType>(op.getB().getType());
-    Type inputType = AType.getElementType();
+    // An f32 A by an f16 or bf16 B (MatmulOp::hasWidenedB) takes
+    // wrap_dense_weight_matmul below. Otherwise A and B share their element
+    // type, and the output is that type or f32 for f16/bf16 inputs (the
+    // typed custom dense GEMM entries).
+    Type inputType = elemType;
     Type outputType =
         cast<MemRefType>(op.getOutput().getType()).getElementType();
-    const bool mixedOutput = outputType != inputType;
-    if (BType.getElementType() != inputType ||
-        (mixedOutput &&
-         !((inputType.isF16() || inputType.isBF16()) && outputType.isF32())))
+    const bool widenedB = op.hasWidenedB();
+    const bool mixedOutput = !widenedB && outputType != inputType;
+    if (!widenedB &&
+        (BType.getElementType() != inputType ||
+         (mixedOutput &&
+          !((inputType.isF16() || inputType.isBF16()) && outputType.isF32()))))
       return op.emitError("unsupported MatMul dtype combination");
     int64_t ARank = AType.getRank();
     int64_t BRank = BType.getRank();
@@ -83,9 +96,16 @@ struct MatmulOpLowering : public ConvertOpToLLVMPattern<MatmulOp> {
       }
     }
 
-    // Compute element size in bytes
-    Value elemSize = createI64Const(
-        inputType.isBF16() ? -2 : getElementSizeBytes(inputType));
+    // wrap_hipblasLtMatmul takes HIPDNN_EP_DATATYPE_* (dataTypeVal); the
+    // typed and broadcast custom dense GEMM entries take the dense GEMM
+    // element kind (2=f16, 4=f32, 8=f64, -2=bf16), made where it is used. The
+    // two encodings overlap (HIPDNN_EP_DATATYPE_BFLOAT16 is 2), so each call
+    // passes its own.
+    Value dataTypeVal = createI64Const(dataType);
+    auto createElemKind = [&]() -> Value {
+      return createI64Const(
+          inputType.isBF16() ? -2 : getElementSizeBytes(inputType));
+    };
 
     // b_batch_stride: the per-batch stride in elements for the retained flat
     // runtime ABI when batch_count > 1. Two distinct B
@@ -152,7 +172,7 @@ struct MatmulOpLowering : public ConvertOpToLLVMPattern<MatmulOp> {
     // integer kernel instead, or the bits are interpreted as floats. The
     // kernel still needs B's batch stride: 0 reuses one matrix, K*N steps
     // to the next. Omitting it made a rank-2 B look batch-contiguous.
-    if (AType.getElementType().isInteger(32)) {
+    if (elemType.isInteger(32)) {
       if (transA || transB)
         return op.emitError("hip.matmul of i32 does not support transpose");
       SmallVector<Type, 9> i32Params = {ptrType, ptrType, ptrType,
@@ -165,6 +185,40 @@ struct MatmulOpLowering : public ConvertOpToLLVMPattern<MatmulOp> {
       SmallVector<Value, 9> i32Args = {
           statePtr, APtr, BPtr, outputPtr, M, N, K, batchCount, bBatchStride};
       LLVM::CallOp::create(rewriter, loc, *i32Fn, i32Args);
+      rewriter.eraseOp(op);
+      return success();
+    }
+
+    // A product by a dense weight - a constant B, or a half-precision B by
+    // f32 rows - goes to wrap_dense_weight_matmul with hipBLASLt's arguments
+    // and the operands' element types: it picks a kernel that reads the
+    // weight as stored when the call fits one, and makes hipBLASLt's call
+    // (B widened first) otherwise.
+    if (op.isDenseWeightProduct()) {
+      SmallVector<Value, 15> denseArgs = {
+          statePtr,
+          getOpStateSlotValue(op, rewriter, loc),
+          APtr,
+          BPtr,
+          outputPtr,
+          M,
+          N,
+          K,
+          batchCount,
+          bBatchStride,
+          createI64Const(transA),
+          createI64Const(transB),
+          createI64Const(getHipdnnDataType(AType.getElementType())),
+          createI64Const(getHipdnnDataType(BType.getElementType())),
+          createI64Const(op.getConstantB() ? 1 : 0)};
+      SmallVector<Type, 15> denseTypes = {ptrType, i32Type, ptrType, ptrType,
+                                          ptrType};
+      denseTypes.append(denseArgs.size() - denseTypes.size(), i64Type);
+      FailureOr<LLVM::LLVMFuncOp> denseFn = LLVM::lookupOrCreateFn(
+          rewriter, module, kWrapDenseWeightMatmul, denseTypes, i32Type);
+      if (failed(denseFn))
+        return failure();
+      LLVM::CallOp::create(rewriter, loc, *denseFn, denseArgs);
       rewriter.eraseOp(op);
       return success();
     }
@@ -224,7 +278,7 @@ struct MatmulOpLowering : public ConvertOpToLLVMPattern<MatmulOp> {
                                        M,
                                        N,
                                        K,
-                                       elemSize,
+                                       createElemKind(),
                                        createI64Const(transA),
                                        createI64Const(transB),
                                        createI64Const(aBatchRank),
@@ -241,7 +295,7 @@ struct MatmulOpLowering : public ConvertOpToLLVMPattern<MatmulOp> {
     // int wrap_hipblasLtMatmul(RuntimeState* state,
     //                          const void* A, const void* B, void* output,
     //                          int64_t M, int64_t N, int64_t K,
-    //                          int64_t batch_count, int64_t elem_size,
+    //                          int64_t batch_count, int64_t data_type,
     //                          int64_t b_batch_stride, int64_t transA,
     //                          int64_t transB, int op_state_slot)
     SmallVector<Type, 13> paramTypes = {
@@ -254,7 +308,7 @@ struct MatmulOpLowering : public ConvertOpToLLVMPattern<MatmulOp> {
         i64Type, // N
         i64Type, // K
         i64Type, // batch_count
-        i64Type, // elem_size
+        i64Type, // data_type
         i64Type, // b_batch_stride
         i64Type, // transA
         i64Type  // transB
@@ -278,7 +332,7 @@ struct MatmulOpLowering : public ConvertOpToLLVMPattern<MatmulOp> {
                                    N,
                                    K,
                                    batchCount,
-                                   elemSize,
+                                   mixedOutput ? createElemKind() : dataTypeVal,
                                    bBatchStride,
                                    createI64Const(transA),
                                    createI64Const(transB)};

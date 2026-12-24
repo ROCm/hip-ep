@@ -140,6 +140,27 @@ extern "C" int hip_matmul_i32(void *, const void *, const void *, void *,
   return 0;
 }
 
+// matmul.cpp's bf16 copy of a constant f32 weight
+// (hipdnn_ep_matmul_narrowed_weight, wrap_dense_weight_matmul) is not dense
+// GEMM: no slot holds a state here, and its HIP calls fail if ever reached.
+extern "C" void *hipdnn_ep_op_state_get(RuntimeState *, int) { return nullptr; }
+extern "C" hipError_t hipPointerGetAttribute(void *, int, void *) { return 1; }
+extern "C" hipError_t hipGetLastError() { return hipSuccess; }
+extern "C" hipError_t hipMalloc(void **, size_t) { return 1; }
+extern "C" hipError_t hipFree(void *) { return hipSuccess; }
+extern "C" hipError_t hipMemsetAsync(void *, int, size_t, hipStream_t) {
+  return 1;
+}
+extern "C" hipError_t hipStreamSynchronize(hipStream_t) { return 1; }
+// wrap_hipblasLtMatmul's fp32 one-row GEMV (main #1667): recorded only; no
+// case here is an fp32 row, so dense GEMM routing is what these tests check.
+int gemvCalls = 0;
+extern "C" int hip_gemv_f32_kn(void *, const void *, const void *, void *,
+                               int64_t, int64_t) {
+  ++gemvCalls;
+  return 0;
+}
+
 static void testSuccessDoesNotTouchErrorFlag() {
   reset();
   CHECK(gemm() == 0);

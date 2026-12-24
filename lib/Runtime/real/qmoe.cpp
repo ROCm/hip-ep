@@ -211,10 +211,7 @@ static int hipdnn_ep_qmoe_run(
       expert_weight_bits == 4 && block_size == 32 && elem_size == 2 &&
       !fc1_bias && !fc2_bias && !fc1_zero_points && !fc2_zero_points;
 
-  // Per-state grow-on-demand scratch in place of 8 hipMalloc/8 hipFree per
-  // call. Sub-buffers are 64-byte aligned (matches GPU pool alignment, gives
-  // each sub-buffer its own cache line). The buffer grows when num_tokens /
-  // sizes exceed the cached capacity, never shrinks; freed in state cleanup.
+  // Pack all live temporaries into one 64-byte-aligned workspace request.
   auto align_up_64 = [](size_t s) -> size_t { return (s + 63) & ~size_t(63); };
   size_t sz_expert_indices = align_up_64(num_tokens * k * sizeof(int32_t));
   size_t sz_expert_weights = align_up_64(num_tokens * k * elem_size);
@@ -285,10 +282,16 @@ static int hipdnn_ep_qmoe_run(
 
   size_t off_expert_indices = 0;
   size_t off_expert_weights = off_expert_indices + sz_expert_indices;
+  // Grouped prefill runs FC1 -> activate -> FC2 on one stream. Activation
+  // consumes all FC1 rows into a separate buffer before FC2 writes any row.
+  const bool share_fc = grouped && !fused_decode;
+  const size_t fc1_span =
+      share_fc ? std::max(sz_fc1_buf, sz_fc2_buf) : sz_fc1_buf;
   size_t off_fc1_buf = off_expert_weights + sz_expert_weights;
-  size_t off_act_buf = off_fc1_buf + sz_fc1_buf;
-  size_t off_fc2_buf = off_act_buf + sz_act_buf;
-  size_t off_expert_counts = off_fc2_buf + sz_fc2_buf;
+  size_t off_act_buf = off_fc1_buf + fc1_span;
+  const size_t end_act_buf = off_act_buf + sz_act_buf;
+  size_t off_fc2_buf = share_fc ? off_fc1_buf : end_act_buf;
+  size_t off_expert_counts = end_act_buf + (share_fc ? 0 : sz_fc2_buf);
   size_t off_expert_offsets = off_expert_counts + sz_expert_counts;
   size_t off_sorted_token_ids = off_expert_offsets + sz_expert_offsets;
   size_t off_sorted_weights = off_sorted_token_ids + sz_sorted_token_ids;
@@ -314,13 +317,16 @@ static int hipdnn_ep_qmoe_run(
   size_t off_order_ids = off_expert_lists + sz_expert_lists;
   size_t total_scratch = off_order_ids + sz_order_ids;
 
-  if (hipdnn_ep_state_ensure_qmoe_scratch(state, total_scratch) != 0) {
-    fprintf(stderr, "error: wrap_qmoe: ensure_qmoe_scratch(%zu) failed\n",
+  // Routing, offload and the final reduce all use the session stream. No
+  // scratch escapes this op, so the next op on that stream can reuse it.
+  // Do not grow the workspace again while these views are live.
+  if (hipdnn_ep_state_ensure_workspace(state, total_scratch) != 0) {
+    fprintf(stderr, "error: wrap_qmoe: ensure_workspace(%zu) failed\n",
             total_scratch);
     return -1;
   }
   char *scratch_base =
-      static_cast<char *>(hipdnn_ep_state_get_qmoe_scratch(state));
+      static_cast<char *>(hipdnn_ep_state_get_workspace(state));
   void *d_expert_indices = scratch_base + off_expert_indices;
   void *d_expert_weights = scratch_base + off_expert_weights;
   void *d_fc1_buf = scratch_base + off_fc1_buf;
@@ -551,7 +557,7 @@ static int hipdnn_ep_qmoe_run(
       }
       if (fc1_zero_points) {
         fc1_pre_zp_u8 = hipdnn_ep_real::lookup_or_unpack_zp_u8(
-            *zpc, stream, fc1_zero_points,
+            *zpc, state, stream, fc1_zero_points,
             static_cast<int>(num_experts * fusion_inter),
             static_cast<int>(k_blocks_fc1));
         if (!fc1_pre_zp_u8) {
@@ -561,7 +567,7 @@ static int hipdnn_ep_qmoe_run(
       }
       if (fc2_zero_points) {
         fc2_pre_zp_u8 = hipdnn_ep_real::lookup_or_unpack_zp_u8(
-            *zpc, stream, fc2_zero_points,
+            *zpc, state, stream, fc2_zero_points,
             static_cast<int>(num_experts * hidden_size),
             static_cast<int>(k_blocks_fc2));
         if (!fc2_pre_zp_u8) {
@@ -671,9 +677,6 @@ static int hipdnn_ep_qmoe_run(
   }
 
 cleanup:
-  // Sub-buffers above (d_expert_indices ... d_sorted_weights) are views into
-  // the per-session RuntimeState::qmoe_scratch pool -- freed in
-  // hipdnn_ep_state_cleanup. Do NOT hipFree them here.
   if (result == 0) {
     RUNTIME_DEBUG_LOG("[REAL] wrap_qmoe: completed successfully\n");
   }
@@ -727,5 +730,8 @@ int wrap_qmoe(RuntimeState *state, const void *input, const void *router_probs,
       activation_beta, swiglu_limit, normalize_routing_weights, elem_size,
       correction_bias, routing_type, routed_scaling_factor, routing_norm_eps,
       hook);
+  if (hook) {
+    qmoe_expert_cache_release(state);
+  }
   return offload ? flagFailure(state, rc) : rc;
 }

@@ -228,10 +228,29 @@ COVERAGE=N` (any leaf, or the top-level aggregator) builds and runs it.
   f64, i64, i32, i16, i8, u8} and three unsupported pairs, on sizes COVERAGE
   thins (tier1 = 2 sizes, tier2 = 3, tier3 = 4, up to ~1M elements). Outputs
   are compared bit-exactly with a CPU reference.
+- **cast** (`Xfp32_Yfp64`, both directions): f32 -> f64 (exact) and f64 -> f32
+  (round to nearest even, including halfway values, overflow to inf and
+  underflow to a signed zero), plus one unsupported pair, on sizes COVERAGE
+  thins (tier1 = 2 sizes, tier2 = 3, tier3 = 4). Outputs are compared
+  bit-exactly with a CPU reference.
+- **elementwise_binary** (`Xfp64_Wfp64_Yfp64`): f64 Add / Mul / Min / Max / Div on
+  every special-value pair plus random full-mantissa values, on equal shapes
+  (flat kernel) and scalar, one-axis, last-axis and two-sided broadcasts (4-D
+  kernel), plus one unsupported dtype; COVERAGE thins the shapes (tier1 = 8,
+  tier2 = 9, tier3 = 11). Outputs are compared bit-exactly with a double CPU
+  reference; Min/Max follow the ORT CPU EP for NaN and signed zeros.
 - **div** (`Xbf16_Wbf16_Ybf16`): bf16 division over every pair of bf16 special
   values plus seeded random values, and one unsupported dtype, on sizes
   COVERAGE thins (tier1 = 2 sizes, tier2 = 3, tier3 = 4). Outputs are
   compared bit-exactly with an fp32-divide-then-round CPU reference.
+- **gemv** (`hip_gemv_f16_kn` / `hip_gemv_f32_kn`, fp16 and fp32 as separate
+  leaves): one-row products against a row-major `[K, N]` weight on a hand-picked
+  shape list that walks both workgroup layouts (one or two 16-byte vectors of
+  columns), a K ending in a partial step of each, an odd vector count, a K
+  below one step, the dispatch's largest K and N and the MoE router shapes
+  (fp16 tier1 = 3 shapes, tier2 = 6, tier3 = 9; fp32 3 / 7 / 10),
+  plus three rejected-argument cases. Outputs are compared with a double CPU
+  reference by relative L2 error, with guard elements and two fill bytes.
 - **group_norm** (fp16, bf16, fp32 and fp64 as separate leaves): layout
   `{NHWC,NCHW}` x workspace `{split, none, too small, misaligned tensors}` (8
   combos), SiLU alternating by shape, on a shape list COVERAGE thins (tier1 =
@@ -242,6 +261,19 @@ COVERAGE=N` (any leaf, or the top-level aggregator) builds and runs it.
   whose norm is -0 runs in each of the 8 combos and must stay -0. Each shape
   and layout also runs a hand-picked list of 21 `hip_group_norm_ex` cases
   (`kEpilogueCases`: a residual, ReLU and LeakyReLU over the same four
+  workspace situations, a residual that cancels the norm, NaN and -0 sums
+  under ReLU, and a -0 norm without it), whose output must also equal, bit
+  for bit, a separate Add and activation applied to the op's own output
+  without the epilogue.
+- **conv** (`Xfp16_Wfp16_Yfp16`, 2-D): a hand-picked shape list that walks the
+  fp16 dispatch -- every 3x3 window tile, full and ragged, its split-K, and
+  each shape its gate turns away -- crossed with bias `{on,off}`, plus
+  misaligned tensors and a run without a workspace for the 3x3 window
+  shapes; COVERAGE thins it (tier1 = 18
+  shapes, tier2 = 29, tier3 = 35 with SD and yolov5lu layers). Every case
+  checks the kernel `hip_conv` reports it picked, guard regions and
+  bitwise-identical output over two launches; the run fails unless the 3x3
+  window kernel ran both split and unsplit.
 - **winograd_conv** (`Xfp16_Wfp16_Yfp16`): the 9 fused epilogues (bias
   `{off,on}`, ReLU, LeakyRelu, the general instance on a class shape, and three
   residual tails with scale and post-activation) x waves `{4,8}`, so every
@@ -253,10 +285,6 @@ COVERAGE=N` (any leaf, or the top-level aggregator) builds and runs it.
   checks that every compiled instance ran; every case launches twice with
   different input guard values and compares the outputs bitwise, and reports
   the instance the launcher read back.
-  workspace situations, a residual that cancels the norm, NaN and -0 sums
-  under ReLU, and a -0 norm without it), whose output must also equal, bit
-  for bit, a separate Add and activation applied to the op's own output
-  without the epilogue.
 
 A new op's test cpp should follow whichever of the above shapes fit it best:
 if the kernel's dispatch paths are better covered by a small hand-picked

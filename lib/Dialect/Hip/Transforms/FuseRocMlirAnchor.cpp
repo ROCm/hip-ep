@@ -3,6 +3,7 @@
  * Licensed under the MIT License.
  */
 
+#include "FunctionRoles.h"
 #include "GemmGemm.h"
 #include "KernelOutline.h"
 #include "QLinearPlan.h"
@@ -12,6 +13,7 @@
 
 #include "hip/Dialect/Hip/IR/HipDialect.h"
 #include "hip/Dialect/Hip/Transforms/Passes.h"
+#include "hip/Dialect/Hip/Transforms/RocMlirAttentionRegion.h"
 
 #include <llvm/ADT/STLExtras.h>
 #include <llvm/ADT/SmallVectorExtras.h>
@@ -133,8 +135,17 @@ DequantizeLinearOp getInt4Weights(Operation *anchor) {
 // compile a non-quantized integer tosa op, which this pipeline does not
 // establish. The i32 accumulator of a quantized anchor is its init, not an
 // input. With `int4Weights`, a float convolution, matmul or gemm of packed-int4
-// weights takes their dequantize into its kernel.
-std::optional<Decomposition> getAnchorKind(Operation *op, bool int4Weights) {
+// weights takes their dequantize into its kernel. With `attention`, an
+// attention anchor (isAttentionAnchor: chosen by hip-fuse-rocmlir-attention
+// and converted by convert-hip-to-tosa) is an anchor as it is: the conversion
+// reads the operation itself, and its integer key padding mask is a kernel
+// input.
+std::optional<Decomposition> getAnchorKind(Operation *op, bool int4Weights,
+                                           bool attention) {
+  if (isa<MultiHeadAttentionOp, RocMlirAttentionOp>(op))
+    return attention && isAttentionAnchor(op)
+               ? std::optional(Decomposition::None)
+               : std::nullopt;
   if (auto conv = dyn_cast<QLinearConvOp>(op))
     return conv->getNumResults() == 1 && planQLinearConv(conv)
                ? std::optional(Decomposition::QLinearConv)
@@ -552,12 +563,34 @@ void KernelRegion::absorbInputProducers(
 // smaller tensor. Pass that tensor in and rebuild the view inside the kernel;
 // leaving hip.resize outside would still write the expanded copy. This takes
 // the upsample in front of a convolution's input, and one that the epilogue
-// reads, such as the upsampled operand of the Add behind a convolution.
+// reads, such as the upsampled operand of the Add behind a convolution. Input
+// views the kernel has absorbed (a crop of the upsampled tensor, say) sit
+// between the upsample and the anchor, so the candidate is the value those
+// views read. Only views are walked: a resize behind a pointwise prologue or a
+// module keeps its hip.resize, since the repeat view is only checked for the
+// anchor's own operands.
 void KernelRegion::absorbNearestUpsamples() {
+  auto throughAbsorbedViews = [&](Value value) {
+    while (Operation *def = value.getDefiningOp()) {
+      if (!ops.contains(def) || !allowsInputView(def))
+        break;
+      std::optional<SmallVector<Value>> dataInputs =
+          getDataInputs(def, context);
+      if (!dataInputs || dataInputs->size() != 1)
+        break;
+      value = dataInputs->front();
+    }
+    return value;
+  };
   SmallVector<Value> candidates;
   if (auto conv = dyn_cast<ConvOp>(anchor))
-    candidates.push_back(conv.getInput());
-  llvm::append_range(candidates, epilogueInputs);
+    candidates.push_back(throughAbsorbedViews(conv.getInput()));
+  else if (auto conv = dyn_cast<QuantConvOp>(anchor))
+    candidates.push_back(throughAbsorbedViews(conv.getInput()));
+  else if (auto conv = dyn_cast<QLinearConvOp>(anchor))
+    candidates.push_back(throughAbsorbedViews(conv.getInput()));
+  for (Value input : epilogueInputs)
+    candidates.push_back(throughAbsorbedViews(input));
 
   for (Value input : candidates) {
     if (!operands.contains(input))
@@ -697,12 +730,13 @@ Type getKernelArgumentType(Value operand, const SetVector<Operation *> &ops) {
     auto where = dyn_cast<WhereOp>(op);
     if (where && where.getCondition() == operand)
       return tensorType.clone(IntegerType::get(type.getContext(), 8));
-    auto module = dyn_cast<RocMlirElementwiseOp>(op);
-    if (!module)
+    // A module or an attention region reads the operand through a block
+    // argument of its body.
+    if (!isa<RocMlirElementwiseOp, RocMlirAttentionOp>(op))
       continue;
     for (auto [input, argument] :
-         llvm::zip(module.getInputs(),
-                   module.getBody().front().getArguments().drop_front()))
+         llvm::zip(op->getOperands().drop_front(),
+                   op->getRegion(0).front().getArguments().drop_front()))
       if (input == operand && isCondition(argument))
         return tensorType.clone(IntegerType::get(type.getContext(), 8));
   }
@@ -747,7 +781,7 @@ RocMlirOp outline(const KernelParts &parts, bool elementwise,
     kernel = func::FuncOp::create(
         rewriter, loc,
         rocMlirKernelName(parentModule, ops.getArrayRef(), counter), funcType);
-    kernel->setAttr("rock.kernel", rewriter.getUnitAttr());
+    kernel->setAttr(kRockKernelAttrName, rewriter.getUnitAttr());
     if (elementwise)
       kernel->setAttr("rock.nongemm", rewriter.getUnitAttr());
     if (!arch.empty())
@@ -765,8 +799,10 @@ RocMlirOp outline(const KernelParts &parts, bool elementwise,
           mapping.lookup(resize.getInput()), resize.getResult(0).getType());
       mapping.map(resize.getResult(0), viewed);
     }
+    // The choice of an attention anchor is consumed here: in the kernel the
+    // operation is the operation again.
     for (Operation *op : ops)
-      rewriter.clone(*op, mapping);
+      rewriter.clone(*op, mapping)->removeAttr(kRocMlirAnchorAttr);
     func::ReturnOp::create(rewriter, loc,
                            llvm::map_to_vector(results, [&](Value v) {
                              return mapping.lookup(v);
@@ -780,6 +816,13 @@ RocMlirOp outline(const KernelParts &parts, bool elementwise,
         body->getOps<RocMlirElementwiseOp>());
     for (RocMlirElementwiseOp module : modules)
       inlineRocMlirElementwise(module, rewriter);
+    // An attention region stays whole: convert-hip-to-tosa describes it. Its
+    // body reads each input as the kernel passes it (a byte mask as i8).
+    for (RocMlirAttentionOp region : body->getOps<RocMlirAttentionOp>())
+      for (auto [input, argument] :
+           llvm::zip(region.getInputs(),
+                     region.getBody().front().getArguments().drop_front()))
+        argument.setType(input.getType());
   }
 
   Operation *last = end;
@@ -851,13 +894,14 @@ RocMlirOp outline(const KernelParts &parts, bool elementwise,
 
 class AnchorPlanner {
 public:
-  AnchorPlanner(Block &block, bool int4Weights)
-      : block(block), int4Weights(int4Weights) {}
+  AnchorPlanner(Block &block, bool int4Weights, bool attention)
+      : block(block), int4Weights(int4Weights), attention(attention) {}
 
   SmallVector<KernelPlan> plan() {
     SmallVector<KernelPlan> plans;
     for (Operation &op : block)
-      if (std::optional<Decomposition> kind = getAnchorKind(&op, int4Weights))
+      if (std::optional<Decomposition> kind =
+              getAnchorKind(&op, int4Weights, attention))
         plans.push_back({&op, *kind, {}, {}});
     for (KernelPlan &plan : plans)
       claimInputViews(plan);
@@ -923,6 +967,8 @@ private:
       if (isa<DequantizeLinearOp>(op) && !quantized)
         return false;
       if (splitK && !isSplitKEpilogueOp(op, fromKernel))
+        return false;
+      if (isa<PReluOp>(op) && keepsPReluOutOfEpilogue(anchor))
         return false;
       ArrayRef<int64_t> shape =
           cast<ShapedType>(op.getResult(0).getType()).getShape();
@@ -1090,7 +1136,14 @@ private:
         if (!end)
           continue;
         auto module = dyn_cast<RocMlirElementwiseOp>(end);
-        bool crop = !module && canTakeCrop(end, kernel, path);
+        // An attention kernel keeps a crop of its result outside: storing
+        // through an inverted slice is unproven for rock.attention, and the
+        // cheaper form, narrowing its queries or values to the kept region,
+        // belongs to the attention planning.
+        bool crop =
+            !module &&
+            !isa<MultiHeadAttentionOp, RocMlirAttentionOp>(plan.anchor) &&
+            canTakeCrop(end, kernel, path);
         if (cropsOnly && !crop)
           continue;
         if (!crop && (module ? !canTake(plan.anchor, module, kernel, path)
@@ -1174,6 +1227,7 @@ private:
 
   Block &block;
   bool int4Weights;
+  bool attention;
   DenseSet<Operation *> taken;
   // The views that an anchor reads as its input, which no epilogue takes. They
   // are not in `taken`: the outline absorbs them like any input view.
@@ -1367,10 +1421,19 @@ public:
 
   void runOnOperation() override {
     func::FuncOp funcOp = getOperation();
-    if (funcOp.getSymName() != "main_graph" || funcOp.isExternal())
+    if (funcOp.getSymName() != kMainGraphName || funcOp.isExternal())
       return;
     Block &block = funcOp.getBody().front();
-    AnchorPlanner planner(block, int4Weights);
+    IRRewriter rewriter(&getContext());
+    // An attention region that is no anchor goes back to its ops first, so
+    // that its products are planned as the matmul anchors they are.
+    for (RocMlirAttentionOp region :
+         llvm::make_early_inc_range(block.getOps<RocMlirAttentionOp>()))
+      if (!getAnchorKind(region, int4Weights, attention)) {
+        rewriter.setInsertionPoint(region);
+        inlineRocMlirAttention(region, rewriter);
+      }
+    AnchorPlanner planner(block, int4Weights, attention);
     SmallVector<KernelPlan> plans = planner.plan();
     claimed = &planner.getTaken();
     rankOneShape = Value();
@@ -1380,7 +1443,6 @@ public:
     // cannot be as a whole.
     // A module that saves a launch stays whole and becomes a kernel of its
     // own instead.
-    IRRewriter rewriter(&getContext());
     for (RocMlirElementwiseOp module :
          llvm::make_early_inc_range(block.getOps<RocMlirElementwiseOp>()))
       if (!claimed->contains(module) && !outlinesAlone(module)) {
@@ -1413,19 +1475,29 @@ public:
       rewriter.setInsertionPoint(module);
       inlineRocMlirElementwise(module, rewriter);
     }
+    // An attention region whose plan did not outline runs as its ops.
+    for (RocMlirAttentionOp region :
+         llvm::make_early_inc_range(block.getOps<RocMlirAttentionOp>())) {
+      rewriter.setInsertionPoint(region);
+      inlineRocMlirAttention(region, rewriter);
+    }
     eraseDeadOps(block, rewriter);
 
     // hip.quant_conv, hip.quant_matmul and hip.unpack_int4 have no lowering
     // outside a rocMLIR kernel.
     WalkResult remaining = funcOp.walk([](Operation *op) {
-      if (!isa<QuantConvOp, QuantMatmulOp, UnpackInt4Op, RocMlirElementwiseOp>(
-              op))
+      if (!isa<QuantConvOp, QuantMatmulOp, UnpackInt4Op, RocMlirElementwiseOp,
+               RocMlirAttentionOp>(op))
         return WalkResult::advance();
       op->emitOpError("was not outlined into a rocMLIR kernel");
       return WalkResult::interrupt();
     });
     if (remaining.wasInterrupted())
       return signalPassFailure();
+    // And an operation whose plan did not outline stays the operation.
+    funcOp.walk([](MultiHeadAttentionOp attention) {
+      attention->removeAttr(kRocMlirAnchorAttr);
+    });
     fuseGemmGemmKernels(funcOp, counter, gemmGemmAccelTypes);
   }
 

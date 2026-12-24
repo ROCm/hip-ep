@@ -27,6 +27,7 @@ add_library(HipDialectTransforms STATIC
   # instantiates the driver, only ever sees their populate declarations.
   fusion_pattern/linear_attention_group_fold.cpp
   fusion_pattern/matmul_nbits_group.cpp
+  fusion_pattern/mla_attention_fusion.cpp
   fusion_pattern/pad_pad_fusion.cpp
   fusion_pattern/patch_embed_conv_to_gemm.cpp
   fusion_pattern/batch_norm_fusion.cpp
@@ -37,12 +38,14 @@ add_library(HipDialectTransforms STATIC
   fusion_pattern/runtime_shape.cpp
   fusion_pattern/swiglu_fusion.cpp
   fusion_pattern/scaled_masked_softmax_fusion.cpp
+  fusion_pattern/decomposed_attention_fusion.cpp
   fusion_pattern/transpose_removal/transpose_removal.cpp
   fusion_pattern/vision_attention_fusion.cpp
   fusion_pattern/hc_pre_mix_gemm_fusion.cpp
   AddHipContextArg.cpp
   AssignOpStateSlots.cpp
   BufferUtils.cpp
+  CollectPoolMetadata.cpp
   DecomposeConvTranspose.cpp
   DecomposeMatMulNBits.cpp
   ExternalizeConstants.cpp
@@ -50,6 +53,7 @@ add_library(HipDialectTransforms STATIC
   FoldBatchNorm.cpp
   FoldSliceStackTranspose.cpp
   FoldLayerNorm.cpp
+  FuseReduceOfProduct.cpp
   FoldSliceIntoConv.cpp
   FoldPointwiseConvPair.cpp
   FoldSpaceToDepthIntoConv.cpp
@@ -58,6 +62,8 @@ add_library(HipDialectTransforms STATIC
   FoldExtractSlices.cpp
   ForwardConcatSlots.cpp
   FuseRocMlirAnchor.cpp
+  FuseRocMlirAttention.cpp
+  RocMlirAttentionProfit.cpp
   FuseROCMlirReport.cpp
   FuseRocMlirElementwise.cpp
   GemmGemm.cpp
@@ -79,15 +85,19 @@ add_library(HipDialectTransforms STATIC
   OptimizeMemRefs.cpp
   Pipelines.cpp
   PoolAllocs.cpp
+  PoolLifetimeAnalysis.cpp
   PromoteStridedHipOperands.cpp
   QLinearPlan.cpp
   QuantizedEpilogue.cpp
   RebiasUnsignedQuantize.cpp
+  RecognizeNearestUpsample.cpp
   RelaxMultiDynExpandShape.cpp
+  RocMlirMaxPoolAsViews.cpp
   RocMlirPreFusion.cpp
   RocMlirPrepareQuant.cpp
   ResolveExternConstants.cpp
   ResolveMemRefDims.cpp
+  ResolvePoolDomainConflicts.cpp
   ResolveTensorDims.cpp
   RecognizePermutation.cpp
   SinkQuantize.cpp
@@ -118,6 +128,7 @@ target_link_libraries(HipDialectTransforms PUBLIC
   HipSchemasLib
   MLIRPass
   MLIRTransforms
+  MLIRCallInterfaces
   MLIRFuncDialect
   MLIRMemRefDialect
   MLIRArithDialect
@@ -147,4 +158,9 @@ target_link_libraries(HipDialectTransforms PUBLIC
 # The ggml-to-hip pipeline (HIPDNN_EP_BUILD_GGML).
 if(HIPDNN_EP_BUILD_GGML)
   target_link_libraries(HipDialectTransforms PUBLIC GgmlToHip)
+endif()
+# The one place the pipeline reaches the Loom backend (Pipelines.cpp).
+if(HIP_EP_ENABLE_LOOM)
+  target_compile_definitions(HipDialectTransforms PRIVATE HIP_EP_ENABLE_LOOM)
+  target_link_libraries(HipDialectTransforms PUBLIC HipLoom)
 endif()

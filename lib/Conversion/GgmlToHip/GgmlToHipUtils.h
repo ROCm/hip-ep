@@ -19,6 +19,7 @@
 #include "hip/Dialect/Ggml/IR/GgmlOps.h"
 #include "hip/Dialect/Ggml/IR/GgmlProvenance.h"
 #include "hip/Dialect/Ggml/IR/GgmlShapeExpr.h"
+#include "hip/Dialect/Ggml/IR/GgmlSymbols.h"
 #include "hip/Dialect/Hip/IR/HipDialect.h"
 #include "hip/Dialect/Hip/IR/HipKQuant.h"
 #include "mlir/Dialect/Arith/IR/Arith.h"
@@ -31,6 +32,8 @@
 #include "mlir/Transforms/DialectConversion.h"
 #include "llvm/ADT/Sequence.h"
 #include "llvm/ADT/SmallVector.h"
+#include "llvm/ADT/StringMap.h"
+#include "llvm/ADT/StringSet.h"
 #include "llvm/Support/MathExtras.h"
 
 #include <limits>
@@ -100,6 +103,13 @@ inline FailureOr<Value> getHipContext(Operation *op, PatternRewriter &) {
         "hip-add-context-arg first");
   }
   return context;
+}
+
+/// Whether `quantize` quantizes its activation as it is: no scale, activation
+/// or gate on the way.
+inline bool isPlainQuantize(QuantizeQ8_1Op quantize) {
+  return !quantize.getGate() && quantize.getInputActivation() == "none" &&
+         quantize.getInputScale().convertToFloat() == 1.0f;
 }
 
 /// Create a DPS tensor.empty whose dynamic extents are taken positionally
@@ -422,6 +432,50 @@ inline bool haveGgmlDimensionExtentWithOffset(Value input,
          inputView->offset + constant == resultView->offset;
 }
 
+/// One tensor dimension's extent as an expression: its number where the type
+/// states one, else the graph-declared expression.
+inline std::optional<mlir::ggml::ShapeExprView>
+getGgmlDimensionView(Value value, int64_t dimension) {
+  auto type = dyn_cast<RankedTensorType>(value.getType());
+  if (!type || dimension < 0 || dimension >= type.getRank())
+    return std::nullopt;
+  if (!type.isDynamicDim(dimension)) {
+    mlir::ggml::ShapeExprView view;
+    view.offset = type.getDimSize(dimension);
+    return view;
+  }
+  return mlir::ggml::getShapeExprView(
+      getGgmlDimensionExpression(value, dimension, type.getRank()));
+}
+
+/// Prove that `result == lhs + rhs` for one tensor dimension: GGML's CONCAT
+/// of operands whose joined extents both vary (a window's past rows and the
+/// step's new ones).
+inline bool haveGgmlDimensionExtentSum(Value lhs, Value rhs, Value result,
+                                       int64_t dimension) {
+  std::optional<mlir::ggml::ShapeExprView> a =
+      getGgmlDimensionView(lhs, dimension);
+  std::optional<mlir::ggml::ShapeExprView> b =
+      getGgmlDimensionView(rhs, dimension);
+  std::optional<mlir::ggml::ShapeExprView> sum =
+      getGgmlDimensionView(result, dimension);
+  if (!a || !b || !sum)
+    return false;
+  llvm::SmallDenseMap<StringRef, int64_t, 4> coefficients;
+  for (const auto &[name, coefficient] : a->terms)
+    coefficients[name] += coefficient;
+  for (const auto &[name, coefficient] : b->terms)
+    coefficients[name] += coefficient;
+  for (const auto &[name, coefficient] : sum->terms)
+    coefficients[name] -= coefficient;
+  int64_t offset = 0;
+  if (llvm::AddOverflow(a->offset, b->offset, offset))
+    return false;
+  return offset == sum->offset &&
+         llvm::all_of(coefficients,
+                      [](const auto &entry) { return entry.second == 0; });
+}
+
 /// Prove that the sole dynamic input/result dimensions carry the same
 /// graph-declared expression. Ranked tensor types erase symbolic identity to
 /// anonymous `?`, so type equality alone cannot distinguish T from T-1.
@@ -452,18 +506,269 @@ inline bool haveEquivalentGgmlDynamicExtent(Operation *op, Value input,
       input, inputDynamic.front(), op->getResult(0), resultDynamic.front());
 }
 
+/// The request's sizes as the module names them (`ggml.symbols`): what is
+/// known of each at compile time, and its value at run time.
+///
+/// A symbol's value is read off an argument of the function an extent of
+/// which is a multiple of it, plus a constant (a symbol enters at the
+/// runtime inputs); a declared product off its factors, a factor off the
+/// product and the other factor. Every value is built at the builder's
+/// insertion point when first asked for, so the reader must ask where all
+/// its uses are dominated.
+class SymbolValues {
+public:
+  using Expr = mlir::ggml::shape_expr::Expr;
+
+  SymbolValues(Operation *op, OpBuilder &builder)
+      : op(op), builder(builder), loc(op->getLoc()) {
+    mlir::ggml::declareModuleProducts(op, arithmetic);
+    auto module = op->getParentOfType<ModuleOp>();
+    std::string reason;
+    auto symbols = mlir::ggml::readSymbolDeclarations(
+        module ? module->getAttr("ggml.symbols") : Attribute{}, reason);
+    if (succeeded(symbols))
+      declarations = std::move(*symbols);
+    for (const mlir::ggml::SymbolDeclaration &declaration : declarations) {
+      auto factors = declaration.attributes.getAs<ArrayAttr>("product");
+      auto a = factors && factors.size() == 2 ? dyn_cast<StringAttr>(factors[0])
+                                              : StringAttr();
+      auto b = factors && factors.size() == 2 ? dyn_cast<StringAttr>(factors[1])
+                                              : StringAttr();
+      if (a && b)
+        products.push_back(
+            {declaration.name.getValue(), a.getValue(), b.getValue()});
+    }
+  }
+
+  /// Arithmetic that may multiply the module's declared products.
+  mlir::ggml::shape_expr::Arithmetic makeArithmetic() const {
+    return arithmetic;
+  }
+
+  /// The least and greatest value `expression` takes over the declared
+  /// ranges, or nullopt when a symbol it names has none.
+  std::optional<std::pair<int64_t, int64_t>>
+  range(const Expr &expression) const {
+    int64_t least = expression.offset, most = expression.offset;
+    for (auto [name, coefficient] : expression.terms) {
+      std::optional<std::pair<int64_t, int64_t>> bounds = symbolRange(name);
+      if (!bounds)
+        return std::nullopt;
+      int64_t low = 0, high = 0;
+      if (llvm::MulOverflow(coefficient, bounds->first, low) ||
+          llvm::MulOverflow(coefficient, bounds->second, high))
+        return std::nullopt;
+      if (low > high)
+        std::swap(low, high);
+      if (llvm::AddOverflow(least, low, least) ||
+          llvm::AddOverflow(most, high, most))
+        return std::nullopt;
+    }
+    return std::make_pair(least, most);
+  }
+
+  /// Whether `expression` is at least zero for every request.
+  bool isNonNegative(const Expr &expression) const {
+    std::optional<std::pair<int64_t, int64_t>> bounds = range(expression);
+    return bounds && bounds->first >= 0;
+  }
+
+  /// Whether `lhs` is at most `rhs` for every request.
+  bool isAtMost(const Expr &lhs, const Expr &rhs) const {
+    mlir::ggml::shape_expr::Arithmetic local = arithmetic;
+    Expr difference = local.add(rhs, local.scale(lhs, -1));
+    return !local.hasFailure() && isNonNegative(difference);
+  }
+
+  /// `expression` as an index, or null when a symbol it names cannot be
+  /// read.
+  Value materialize(const Expr &expression) {
+    Value total;
+    for (auto [name, coefficient] : expression.terms) {
+      Value value = get(name);
+      if (!value)
+        return {};
+      if (coefficient != 1)
+        value = arith::MulIOp::create(
+            builder, loc, value,
+            arith::ConstantIndexOp::create(builder, loc, coefficient));
+      total =
+          total ? arith::AddIOp::create(builder, loc, total, value).getResult()
+                : value;
+    }
+    if (!total || expression.offset != 0) {
+      Value constant =
+          arith::ConstantIndexOp::create(builder, loc, expression.offset);
+      total =
+          total
+              ? arith::AddIOp::create(builder, loc, total, constant).getResult()
+              : constant;
+    }
+    return total;
+  }
+
+  /// `expression` as a size: an attribute when it is constant.
+  OpFoldResult materializeSize(const Expr &expression) {
+    if (expression.isConstant())
+      return builder.getIndexAttr(expression.offset);
+    return materialize(expression);
+  }
+
+private:
+  struct Product {
+    StringRef product, a, b;
+  };
+
+  std::optional<std::pair<int64_t, int64_t>>
+  symbolRange(StringRef name, unsigned depth = 0) const {
+    if (const mlir::ggml::SymbolDeclaration *declaration =
+            mlir::ggml::findSymbolDeclaration(declarations, name);
+        declaration && declaration->minimum && declaration->maximum)
+      return std::make_pair(*declaration->minimum, *declaration->maximum);
+    // A product no bound was declared for is bounded by its factors'.
+    for (const Product &p : products) {
+      if (p.product != name || depth > products.size())
+        continue;
+      auto a = symbolRange(p.a, depth + 1), b = symbolRange(p.b, depth + 1);
+      int64_t low = 0, high = 0;
+      if (a && b && a->first >= 0 && b->first >= 0 &&
+          !llvm::MulOverflow(a->first, b->first, low) &&
+          !llvm::MulOverflow(a->second, b->second, high))
+        return std::make_pair(low, high);
+    }
+    return std::nullopt;
+  }
+
+  Value get(StringRef name, unsigned depth = 0) {
+    if (auto known = values.find(name); known != values.end())
+      return known->second;
+    Value value = readArgument(name);
+    for (const Product &p : products) {
+      if (value || depth > products.size())
+        break;
+      if (p.product == name) {
+        Value a = get(p.a, depth + 1), b = a ? get(p.b, depth + 1) : Value();
+        if (b)
+          value = arith::MulIOp::create(builder, loc, a, b);
+      } else if (p.a == name || p.b == name) {
+        Value whole = get(p.product, depth + 1);
+        Value other = whole ? get(p.a == name ? p.b : p.a, depth + 1) : Value();
+        if (other)
+          value = arith::DivUIOp::create(builder, loc, whole, other);
+      }
+    }
+    if (value)
+      values[name] = value;
+    return value;
+  }
+
+  /// The symbol off an argument extent `coefficient * symbol + offset`, a
+  /// unit multiple preferred.
+  Value readArgument(StringRef name) {
+    auto function = op->getParentOfType<func::FuncOp>();
+    if (!function || function.isDeclaration())
+      return {};
+    BlockArgument found;
+    int64_t foundDimension = 0;
+    Expr foundExtent;
+    for (BlockArgument argument : function.getArguments()) {
+      auto type = dyn_cast<RankedTensorType>(argument.getType());
+      if (!type)
+        continue;
+      for (int64_t dimension : llvm::seq<int64_t>(type.getRank())) {
+        if (!type.isDynamicDim(dimension))
+          continue;
+        std::optional<Expr> extent = mlir::ggml::getShapeExprView(
+            getGgmlDimensionExpression(argument, dimension, type.getRank()));
+        std::optional<std::pair<StringRef, int64_t>> term =
+            extent ? extent->getSingleTerm() : std::nullopt;
+        if (!term || term->first != name || term->second <= 0)
+          continue;
+        if (!found || term->second < foundExtent.terms.front().second) {
+          found = argument;
+          foundDimension = dimension;
+          foundExtent = *extent;
+        }
+      }
+    }
+    if (!found)
+      return {};
+    Value value = tensor::DimOp::create(builder, loc, found, foundDimension);
+    if (foundExtent.offset != 0)
+      value = arith::SubIOp::create(
+          builder, loc, value,
+          arith::ConstantIndexOp::create(builder, loc, foundExtent.offset));
+    const int64_t coefficient = foundExtent.terms.front().second;
+    if (coefficient != 1)
+      value = arith::DivUIOp::create(
+          builder, loc, value,
+          arith::ConstantIndexOp::create(builder, loc, coefficient));
+    return value;
+  }
+
+  Operation *op;
+  OpBuilder &builder;
+  Location loc;
+  mlir::ggml::shape_expr::Arithmetic arithmetic;
+  SmallVector<mlir::ggml::SymbolDeclaration> declarations;
+  SmallVector<Product> products;
+  llvm::StringMap<Value> values;
+};
+
 void populateGgmlBasicConversionPatterns(RewritePatternSet &patterns);
 void populateGgmlFusionPatterns(RewritePatternSet &patterns);
 void populateGgmlArgsortPrefixFusionPatterns(RewritePatternSet &patterns);
+void populateGgmlMoeRoutingFusionPatterns(RewritePatternSet &patterns);
 void populateGgmlRmsNormScaleFusionPatterns(RewritePatternSet &patterns);
+void populateGgmlRmsNormConversionPatterns(RewritePatternSet &patterns);
 void populateHipAddRmsNormQ8FusionPatterns(RewritePatternSet &patterns);
+/// Up to four hip.kquant_matmul_q8_1 of one activation, format and K as one
+/// hip.kquant_matmul_q8_1_parts.
+void populateHipProjectionMergingPatterns(RewritePatternSet &patterns);
+/// A quantization of a K-quant product's output (and its squared ReLU) done
+/// by the product as it writes it (its quantized output).
+void populateHipQuantizedOutputPatterns(RewritePatternSet &patterns);
+/// A shared expert's down projection added to the routes' weighted sum, made
+/// by the weighted sum (before the quantized outputs: it reads its
+/// activation's Q8_1 rows for any number of rows).
+void populateHipSharedExpertFoldPatterns(RewritePatternSet &patterns);
+/// The row-wise chains between projections (RMS norms, products by vectors,
+/// sums of rows, quantizations) as hip.row_program launches.
+void fuseHipRowPrograms(ModuleOp module);
+
+void scheduleGgmlWeightPrefetch(ModuleOp module);
+/// One quantization of rows that several quantize, reshaped or not.
+void populateHipShareQuantizedRowsPatterns(RewritePatternSet &patterns);
 void populateHipKQuantSwiGluFusionPatterns(RewritePatternSet &patterns);
 void populateHipKQuantMoeFusionPatterns(RewritePatternSet &patterns);
+/// A row's rescaling by a power of two of its magnitude into its
+/// quantization (hip.quantize_q8_1_row_scaled).
+void populateHipRowScaledQuantizeFusionPatterns(RewritePatternSet &patterns);
+/// Elementwise work that makes a packed projection's activation, done by its
+/// quantization (hip.quantize_q8_1's prologue).
+void populateHipQuantizePrologueFusionPatterns(RewritePatternSet &patterns);
 void populateGgmlLayoutConversionPatterns(RewritePatternSet &patterns);
+/// Attention heads made ready in one pass: a rotation and the RMS norm of
+/// its heads before it as hip.head_norm_rope, rows a hip.set_rows alone
+/// writes made ready by the write, a query's constant scale folded into the
+/// attention's.
+void populateHipHeadRowsFusionPatterns(RewritePatternSet &patterns);
+/// Identity transposes (CONT's copies) of values a HIP operation made
+/// dense: the values themselves.
+void populateHipCopyFoldingPatterns(RewritePatternSet &patterns);
 void populateGgmlComputeConversionPatterns(RewritePatternSet &patterns);
-void populateGgmlMatmulConversionPatterns(RewritePatternSet &patterns);
+void populateGgmlMatmulConversionPatterns(
+    RewritePatternSet &patterns, const llvm::StringSet<> &packedEncodings);
 void populateGgmlSparseAttentionConversionPatterns(RewritePatternSet &patterns);
+/// A hyper-connection's post mix and the next mix's normalization in one
+/// (hip.hyper_connection_post_mix_norm).
+void populateHipHyperConnectionQ8Patterns(RewritePatternSet &patterns);
+void populateGgmlHyperConnectionFusionPatterns(RewritePatternSet &patterns);
 void populateGgmlHyperConnectionConversionPatterns(RewritePatternSet &patterns);
+void populateGgmlRecurrentConversionPatterns(RewritePatternSet &patterns);
+/// A recurrent state of one sequence read and written in its cache, before
+/// the conversion (its copy back may come before the op that computes it).
+void populateGgmlRecurrentFusionPatterns(RewritePatternSet &patterns);
 
 /// A rank-1 i64 shape tensor of `dimensions`, static or not.
 inline Value shapeTensor(PatternRewriter &rewriter, Location loc,

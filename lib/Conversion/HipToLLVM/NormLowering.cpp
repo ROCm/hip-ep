@@ -367,12 +367,6 @@ struct LayerNormOpLowering : public ConvertOpToLLVMPattern<LayerNormOp> {
         i64Type, f32Type, i64Type  // axis, epsilon, stash_type
     };
 
-    FailureOr<LLVM::LLVMFuncOp> funcOp =
-        LLVM::lookupOrCreateFn(rewriter, module, kWrapLayerNormalization,
-                               paramTypes, rewriter.getI32Type());
-    if (failed(funcOp))
-      return failure();
-
     SmallVector<Value> args = {statePtr,         inputPtr,
                                scalePtr,         biasPtr,
                                outputPtr,        meanPtr,
@@ -380,6 +374,33 @@ struct LayerNormOpLowering : public ConvertOpToLLVMPattern<LayerNormOp> {
                                scaleNumElements, elementSizeBytesVal,
                                axisVal,          epsilonVal,
                                stashTypeVal};
+
+    // With quantized I/O the rows are codes and the parameters stay fp32;
+    // the entry also takes the type of the codes, which their size alone
+    // does not give, and the parameters of the two ends.
+    std::optional<QdqIo> qdqIo = getQdqIo(op.getOperation());
+    if (qdqIo) {
+      auto biasType = op.getBias()
+                          ? dyn_cast<MemRefType>(op.getBias().getType())
+                          : MemRefType();
+      if (outputs.size() != 1 || !scaleType.getElementType().isF32() ||
+          (biasType && !biasType.getElementType().isF32()))
+        return rewriter.notifyMatchFailure(
+            op, "hip.layer_norm with quantized I/O takes fp32 scale and bias "
+                "and one output");
+      paramTypes.push_back(i64Type);
+      args.push_back(LLVM::ConstantOp::create(
+          rewriter, loc, i64Type,
+          rewriter.getI64IntegerAttr(getHipdnnDataType(elementType))));
+      appendQdqIoArgs(*qdqIo, rewriter, loc, paramTypes, args);
+    }
+
+    FailureOr<LLVM::LLVMFuncOp> funcOp = LLVM::lookupOrCreateFn(
+        rewriter, module,
+        qdqIo ? kWrapLayerNormalizationQdq : kWrapLayerNormalization,
+        paramTypes, rewriter.getI32Type());
+    if (failed(funcOp))
+      return failure();
 
     LLVM::CallOp::create(rewriter, loc, *funcOp, args);
     rewriter.eraseOp(op);
@@ -433,11 +454,6 @@ struct SkipLayerNormOpLowering
         f32Type, // epsilon
         i32Type  // round_sum
     };
-    FailureOr<LLVM::LLVMFuncOp> funcOp = LLVM::lookupOrCreateFn(
-        rewriter, module, kWrapSkipLayerNorm, paramTypes, i32Type);
-    if (failed(funcOp))
-      return failure();
-
     SmallVector<Value> args = {
         adaptor.getCtx(),
         extractContiguousMemRefPtr(adaptor.getInput(), rewriter, loc),
@@ -457,6 +473,35 @@ struct SkipLayerNormOpLowering
             rewriter, loc, i32Type,
             rewriter.getI32IntegerAttr(op.getRoundSum() ? 1 : 0))};
 
+    // With quantized I/O the two inputs and the output are codes: the entry
+    // also takes their type and the parameters of the input, the output and
+    // the skip.
+    std::optional<QdqIo> qdqIo = getQdqIo(op.getOperation());
+    std::optional<QdqSecondInput> skipIo = getQdqSecondInput(op.getOperation());
+    if (qdqIo) {
+      if (!skipIo || outputs.size() != 1)
+        return rewriter.notifyMatchFailure(
+            op, "hip.skip_layer_norm with quantized I/O takes the skip "
+                "parameters and one output");
+      paramTypes.push_back(i64Type);
+      args.push_back(
+          LLVM::ConstantOp::create(rewriter, loc, i64Type,
+                                   rewriter.getI64IntegerAttr(getHipdnnDataType(
+                                       inputType.getElementType()))));
+      appendQdqIoArgs(*qdqIo, rewriter, loc, paramTypes, args);
+      paramTypes.append({f32Type, i64Type});
+      args.push_back(LLVM::ConstantOp::create(
+          rewriter, loc, f32Type, rewriter.getF32FloatAttr(skipIo->scale)));
+      args.push_back(LLVM::ConstantOp::create(
+          rewriter, loc, i64Type,
+          rewriter.getI64IntegerAttr(skipIo->zeroPoint)));
+    }
+
+    FailureOr<LLVM::LLVMFuncOp> funcOp = LLVM::lookupOrCreateFn(
+        rewriter, module, qdqIo ? kWrapSkipLayerNormQdq : kWrapSkipLayerNorm,
+        paramTypes, i32Type);
+    if (failed(funcOp))
+      return failure();
     LLVM::CallOp::create(rewriter, loc, *funcOp, args);
     rewriter.eraseOp(op);
     return success();
@@ -522,15 +567,21 @@ struct InstanceNormOpLowering : public ConvertOpToLLVMPattern<InstanceNormOp> {
         i64Type, f32Type           // data_type, epsilon
     };
 
-    FailureOr<LLVM::LLVMFuncOp> funcOp =
-        LLVM::lookupOrCreateFn(rewriter, module, kWrapInstanceNormalization,
-                               paramTypes, rewriter.getI32Type());
-    if (failed(funcOp))
-      return failure();
-
     SmallVector<Value> args = {statePtr,    inputPtr,  scalePtr, biasPtr,
                                outputPtr,   n,         c,        spatial,
                                dataTypeVal, epsilonVal};
+    // With quantized I/O data_type is the type of the codes and the entry
+    // takes the parameters of the two ends.
+    std::optional<QdqIo> qdqIo = getQdqIo(op.getOperation());
+    if (qdqIo)
+      appendQdqIoArgs(*qdqIo, rewriter, loc, paramTypes, args);
+
+    FailureOr<LLVM::LLVMFuncOp> funcOp = LLVM::lookupOrCreateFn(
+        rewriter, module,
+        qdqIo ? kWrapInstanceNormalizationQdq : kWrapInstanceNormalization,
+        paramTypes, rewriter.getI32Type());
+    if (failed(funcOp))
+      return failure();
     LLVM::CallOp::create(rewriter, loc, *funcOp, args);
     rewriter.eraseOp(op);
     return success();
@@ -602,15 +653,21 @@ struct BatchNormOpLowering : public ConvertOpToLLVMPattern<BatchNormOp> {
         i64Type, f32Type           // data_type, epsilon
     };
 
-    FailureOr<LLVM::LLVMFuncOp> funcOp =
-        LLVM::lookupOrCreateFn(rewriter, module, kWrapBatchNormalization,
-                               paramTypes, rewriter.getI32Type());
-    if (failed(funcOp))
-      return failure();
-
     SmallVector<Value> args = {statePtr, inputPtr,    scalePtr,    biasPtr,
                                meanPtr,  variancePtr, outputPtr,   n,
                                c,        spatial,     dataTypeVal, epsilonVal};
+    // With quantized I/O data_type is the type of the codes and the entry
+    // takes the parameters of the two ends.
+    std::optional<QdqIo> qdqIo = getQdqIo(op.getOperation());
+    if (qdqIo)
+      appendQdqIoArgs(*qdqIo, rewriter, loc, paramTypes, args);
+
+    FailureOr<LLVM::LLVMFuncOp> funcOp = LLVM::lookupOrCreateFn(
+        rewriter, module,
+        qdqIo ? kWrapBatchNormalizationQdq : kWrapBatchNormalization,
+        paramTypes, rewriter.getI32Type());
+    if (failed(funcOp))
+      return failure();
     LLVM::CallOp::create(rewriter, loc, *funcOp, args);
     rewriter.eraseOp(op);
     return success();
@@ -694,11 +751,6 @@ struct GroupNormOpLowering : public ConvertOpToLLVMPattern<GroupNormOp> {
         i64Type, f32Type, f32Type  // data_type, alpha, epsilon
     };
 
-    FailureOr<LLVM::LLVMFuncOp> funcOp = LLVM::lookupOrCreateFn(
-        rewriter, module, kWrapGroupNorm, paramTypes, rewriter.getI32Type());
-    if (failed(funcOp))
-      return failure();
-
     SmallVector<Value> args = {statePtr,
                                inputPtr,
                                scalePtr,
@@ -714,6 +766,41 @@ struct GroupNormOpLowering : public ConvertOpToLLVMPattern<GroupNormOp> {
                                dataTypeVal,
                                alphaVal,
                                epsilonVal};
+    // With quantized I/O data_type is the type of the codes and the entry
+    // takes the parameters of the two ends. That entry has no residual and
+    // no alpha: the op verifies that it has neither a residual nor a
+    // LeakyReLU.
+    std::optional<QdqIo> qdqIo = getQdqIo(op.getOperation());
+    if (qdqIo) {
+      paramTypes = {
+          ptrType,                   // state
+          ptrType, ptrType, ptrType, // input, scale, bias
+          ptrType,                   // output
+          i64Type, i64Type, i64Type, // n, c, spatial
+          i64Type, i64Type, i64Type, // groups, channels_last, activation
+          i64Type, f32Type           // data_type, epsilon
+      };
+      args = {statePtr,
+              inputPtr,
+              scalePtr,
+              biasPtr,
+              outputPtr,
+              n,
+              c,
+              spatial,
+              groupsVal,
+              channelsLastVal,
+              activationVal,
+              dataTypeVal,
+              epsilonVal};
+      appendQdqIoArgs(*qdqIo, rewriter, loc, paramTypes, args);
+    }
+
+    FailureOr<LLVM::LLVMFuncOp> funcOp = LLVM::lookupOrCreateFn(
+        rewriter, module, qdqIo ? kWrapGroupNormQdq : kWrapGroupNorm,
+        paramTypes, rewriter.getI32Type());
+    if (failed(funcOp))
+      return failure();
     LLVM::CallOp::create(rewriter, loc, *funcOp, args);
     rewriter.eraseOp(op);
     return success();
@@ -882,6 +969,34 @@ struct HyperConnectionPreMixOpLowering
     Value scale = LLVM::ConstantOp::create(rewriter, loc, f32Type,
                                            op.getReductionScaleAttr());
 
+    ValueRange quant = adaptor.getQuantOutputs();
+    // One quantized output: its Q8_1 blocks (llama.cpp's ggml path).
+    if (quant.size() == 1) {
+      SmallVector<Type> q8ParamTypes = {ptrType, ptrType, ptrType, ptrType,
+                                        ptrType, i64Type, i64Type, i64Type,
+                                        i64Type, i64Type, f32Type};
+      FailureOr<LLVM::LLVMFuncOp> q8Func = LLVM::lookupOrCreateFn(
+          rewriter, module, kWrapHyperConnectionPreMixQ8_1, q8ParamTypes,
+          rewriter.getI32Type());
+      if (failed(q8Func))
+        return failure();
+      SmallVector<Value> q8Args = {
+          adaptor.getCtx(),
+          extractContiguousMemRefPtr(adaptor.getStreams(), rewriter, loc),
+          extractContiguousMemRefPtr(adaptor.getPreMix(), rewriter, loc),
+          extractContiguousMemRefPtr(adaptor.getOutput(), rewriter, loc),
+          extractContiguousMemRefPtr(quant[0], rewriter, loc),
+          computeNumElements(streamsType, adaptor.getStreams(), rewriter, loc),
+          i64Const(op.getBranches()),
+          i64Const(op.getHidden()),
+          featureGate,
+          gateSigmoid,
+          scale};
+      LLVM::CallOp::create(rewriter, loc, *q8Func, q8Args);
+      rewriter.eraseOp(op);
+      return success();
+    }
+
     SmallVector<Type> paramTypes = {ptrType, ptrType, ptrType, ptrType, i64Type,
                                     i64Type, i64Type, i64Type, i64Type, i64Type,
                                     f32Type, ptrType, ptrType};
@@ -890,7 +1005,6 @@ struct HyperConnectionPreMixOpLowering
                                paramTypes, rewriter.getI32Type());
     if (failed(funcOp))
       return failure();
-    ValueRange quant = adaptor.getQuantOutputs();
     SmallVector<Value> args = {
         adaptor.getCtx(),
         extractContiguousMemRefPtr(adaptor.getStreams(), rewriter, loc),
@@ -1061,6 +1175,40 @@ struct HyperConnectionPostMixNormOpLowering
       return LLVM::ConstantOp::create(rewriter, loc, i64Type,
                                       rewriter.getI64IntegerAttr(v));
     };
+    ValueRange quant = adaptor.getQuantOutputs();
+    Value epsilon =
+        LLVM::ConstantOp::create(rewriter, loc, f32Type, op.getEpsilonAttr());
+    // One quantized output: its Q8_1 blocks (llama.cpp's ggml path).
+    if (quant.size() == 1) {
+      SmallVector<Type> q8ParamTypes = {ptrType, ptrType, ptrType, ptrType,
+                                        ptrType, ptrType, ptrType, ptrType,
+                                        ptrType, i64Type, i64Type, i64Type,
+                                        i64Type, i64Type, f32Type};
+      FailureOr<LLVM::LLVMFuncOp> q8Func = LLVM::lookupOrCreateFn(
+          rewriter, module, kWrapHyperConnectionPostMixNormQ8_1, q8ParamTypes,
+          rewriter.getI32Type());
+      if (failed(q8Func))
+        return failure();
+      SmallVector<Value> q8Args = {
+          adaptor.getCtx(),
+          extractContiguousMemRefPtr(adaptor.getStreams(), rewriter, loc),
+          extractContiguousMemRefPtr(adaptor.getBlockOutput(), rewriter, loc),
+          extractContiguousMemRefPtr(adaptor.getGate(), rewriter, loc),
+          getNullableMemRefPtr(adaptor.getStreamMix(), rewriter, loc),
+          extractContiguousMemRefPtr(adaptor.getNormScale(), rewriter, loc),
+          extractContiguousMemRefPtr(outputs[0], rewriter, loc),
+          extractContiguousMemRefPtr(outputs[1], rewriter, loc),
+          extractContiguousMemRefPtr(quant[0], rewriter, loc),
+          computeNumElements(streamsType, adaptor.getStreams(), rewriter, loc),
+          i64Const(op.getBranches()),
+          i64Const(op.getHidden()),
+          i64Const(op.getGateLayout() == "feature" ? 1 : 0),
+          i64Const(op.getGateActivation()),
+          epsilon};
+      LLVM::CallOp::create(rewriter, loc, *q8Func, q8Args);
+      rewriter.eraseOp(op);
+      return success();
+    }
     SmallVector<Type> paramTypes = {ptrType, ptrType, ptrType, ptrType, ptrType,
                                     ptrType, ptrType, ptrType, i64Type, i64Type,
                                     i64Type, i64Type, i64Type, i64Type, f32Type,
@@ -1070,9 +1218,6 @@ struct HyperConnectionPostMixNormOpLowering
         rewriter.getI32Type());
     if (failed(funcOp))
       return failure();
-    ValueRange quant = adaptor.getQuantOutputs();
-    Value epsilon =
-        LLVM::ConstantOp::create(rewriter, loc, f32Type, op.getEpsilonAttr());
     SmallVector<Value> args = {
         adaptor.getCtx(),
         extractContiguousMemRefPtr(adaptor.getStreams(), rewriter, loc),

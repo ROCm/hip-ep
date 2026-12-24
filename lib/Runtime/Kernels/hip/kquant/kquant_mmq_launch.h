@@ -6,10 +6,10 @@
 //===- kquant_mmq_launch.h - MMQ tile launch (private) -------------===//
 //
 // Launches the MMQ tile kernel (kquant_mmq_device.h) for one weight
-// format, picking the tile width over activation rows as llama.cpp does on
-// RDNA 3.5. One translation unit per format group instantiates
-// `launchMmqFormat` (kquant_mmq_<group>.hip) so the library builds in
-// parallel.
+// format, in the tile width over activation rows the autotune table names
+// (llama.cpp's choice on RDNA 3.5 where it has no entry). One translation
+// unit per format group instantiates `launchMmqFormat`
+// (kquant_mmq_<group>.hip) so the library builds in parallel.
 
 #ifndef HIP_KQUANT_MMQ_LAUNCH_H
 #define HIP_KQUANT_MMQ_LAUNCH_H
@@ -35,6 +35,9 @@ struct MmqProblem {
   int samples = 1;
   int64_t activationSampleStride = 0; // ints
   int64_t outputSampleStride = 0;     // floats
+  // Weight blocks from one sample's to the next: 0 (shared), or a product
+  // split over K into samples, each its part of the rows.
+  int64_t weightSampleStride = 0;
   // A mixture of experts' products: the columns sorted by expert, expert z's
   // [expertBounds[z], expertBounds[z + 1]), column c written to output row
   // idsDst[c]; `channels` experts `weightChannelStride` weight blocks apart.
@@ -47,6 +50,13 @@ struct MmqProblem {
   int channels = 1;
   int64_t weightChannelStride = 0;
   int columnsForTile = 0;
+  // The tile width to run in; 0 leaves it to the autotune table.
+  int tileWidth = 0;
+  // A gated product: `weights` the gate's, these the up projection's (as
+  // many rows), the output act(gate) * up by `gluActivation` (a
+  // hip_kquant_glu_t).
+  const void *upWeights = nullptr;
+  int gluActivation = 0;
 };
 
 /// The candidate tile widths over activation columns: llama.cpp's on RDNA
@@ -55,11 +65,11 @@ struct MmqProblem {
 /// prompt rows take 112, not 128.
 inline constexpr int kTileWidths[] = {16, 32, 48, 64, 80, 96, 112, 128};
 
-template <int Format, int J, bool Checked>
+template <int Format, int J, bool Checked, bool Glu = false>
 int launchMmqTile(hipStream_t stream, const MmqProblem &p) {
   constexpr int threads = tileThreads(Format, J);
   if constexpr (threads == 0)
-    return -1; // pickTileWidth never picks it
+    return -1; // tileWidthOf never picks it
   else {
     constexpr int I = tileRows(Format, J);
     constexpr int qk = blockValues(Format);
@@ -67,14 +77,17 @@ int launchMmqTile(hipStream_t stream, const MmqProblem &p) {
     static bool limitRaised = false;
     if (!limitRaised) {
       if (hipFuncSetAttribute(
-              reinterpret_cast<const void *>(&mmqKernel<Format, J, Checked>),
+              reinterpret_cast<const void *>(&mmqKernel<Format, J, Checked, Glu>),
               hipFuncAttributeMaxDynamicSharedMemorySize,
               static_cast<int>(bytes)) != hipSuccess)
         return -1;
       limitRaised = true;
     }
     // A last tile past the matrix's rows reads its last row and writes none.
-    const unsigned gridX = static_cast<unsigned>((p.rows + I - 1) / I);
+    // A gated tile covers I / 2 rows of each matrix.
+    constexpr int tileWeightRows = Glu ? I / 2 : I;
+    const unsigned gridX = static_cast<unsigned>(
+        (p.rows + tileWeightRows - 1) / tileWeightRows);
     // A routed product's experts have at most this many column tiles in all.
     const unsigned columnTiles = static_cast<unsigned>(
         (p.columns + J - 1) / J + (p.idsDst ? p.channels : 0));
@@ -83,7 +96,7 @@ int launchMmqTile(hipStream_t stream, const MmqProblem &p) {
       moeTileTableKernel<><<<1, kTileTableThreads, 0, stream>>>(
           p.expertBounds, p.channels, J, p.tileTable,
           static_cast<int>(columnTiles));
-    mmqKernel<Format, J, Checked>
+    mmqKernel<Format, J, Checked, Glu>
         <<<dim3(gridX, columnTiles, gridZ),
            dim3(kWarpSize, threads / kWarpSize), bytes, stream>>>(
             static_cast<const char *>(p.weights), p.activation, p.idsDst,
@@ -92,37 +105,57 @@ int launchMmqTile(hipStream_t stream, const MmqProblem &p) {
             p.rows, p.K / qk, p.channels,
             static_cast<int>(p.weightChannelStride),
             static_cast<int>(p.activationSampleStride),
-            static_cast<int>(p.outputSampleStride));
+            static_cast<int>(p.outputSampleStride),
+            static_cast<const char *>(p.upWeights), p.gluActivation,
+            static_cast<int>(p.weightSampleStride));
     return static_cast<int>(hipGetLastError());
   }
-}
-
-/// The narrowest available tile width that covers `columns` in the fewest
-/// tiles and whose row tile divides `rows`; 0 if none does.
-template <int Format> int pickTileWidth(int columns, int rows) {
-  int best = 0;
-  int bestTiles = 0;
-  for (const int J : kTileWidths) {
-    const int I = tileRows(Format, J);
-    if (I == 0 || rows % I != 0)
-      continue;
-    const int tiles = (columns + J - 1) / J;
-    if (best == 0 || tiles < bestTiles) {
-      best = J;
-      bestTiles = tiles;
-    }
-  }
-  return best;
 }
 
 /// The tile for a matrix whose rows no row tile divides: llama.cpp's
 /// fallback, its last row tile bounded (Checked), at one width.
 constexpr int kBoundedTileWidth = 32;
 
+/// The tile width the product runs in (kquant_mmq_plan.hip): the problem's
+/// own when it sets one (-1 when that width does not run it), else the
+/// autotune resolver's (autotune/kquant_mmq); 0 is the bounded tile. A gated
+/// product is planned as one of twice the rows, which its tiles divide
+/// where any does.
+int tileWidthOf(int format, const MmqProblem &p);
+
+/// A gated product's launch: it has no bounded tile.
+template <int Format>
+int launchMmqGluFormat(hipStream_t stream, const MmqProblem &p, int width) {
+  switch (width) {
+  case 16:
+    return launchMmqTile<Format, 16, false, true>(stream, p);
+  case 32:
+    return launchMmqTile<Format, 32, false, true>(stream, p);
+  case 48:
+    return launchMmqTile<Format, 48, false, true>(stream, p);
+  case 64:
+    return launchMmqTile<Format, 64, false, true>(stream, p);
+  case 80:
+    return launchMmqTile<Format, 80, false, true>(stream, p);
+  case 96:
+    return launchMmqTile<Format, 96, false, true>(stream, p);
+  case 112:
+    return launchMmqTile<Format, 112, false, true>(stream, p);
+  case 128:
+    return launchMmqTile<Format, 128, false, true>(stream, p);
+  default:
+    return -1;
+  }
+}
+
 template <int Format>
 int launchMmqFormat(hipStream_t stream, const MmqProblem &p) {
-  switch (pickTileWidth<Format>(p.idsDst ? p.columnsForTile : p.columns,
-                                p.rows)) {
+  const int width = tileWidthOf(Format, p);
+  if (width < 0)
+    return -1;
+  if (p.upWeights)
+    return launchMmqGluFormat<Format>(stream, p, width);
+  switch (width) {
   case 16:
     return launchMmqTile<Format, 16, false>(stream, p);
   case 32:

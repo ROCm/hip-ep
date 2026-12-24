@@ -30,6 +30,7 @@
 #include "hip/Frontend/Ggml/CapturedGraph.h"
 #include "hip/Frontend/Ggml/Error.h"
 #include "hip/Frontend/Ggml/GgmlEmitter.h"
+#include "hip/Frontend/Ggml/GgmlTensor.h"
 #include "hip/Frontend/Ggml/SplitGraph.h"
 
 #include "mlir/Dialect/Func/IR/FuncOps.h"
@@ -39,8 +40,19 @@
 #include "mlir/Parser/Parser.h"
 #include "mlir/Pass/PassManager.h"
 
+#include "llvm/ADT/Sequence.h"
+#include "llvm/Bitcode/BitcodeReader.h"
+#include "llvm/Bitcode/BitcodeWriter.h"
+#include "llvm/IR/Constants.h"
+#include "llvm/IR/GlobalVariable.h"
+#include "llvm/IR/LLVMContext.h"
+#include "llvm/IR/Module.h"
+#include "llvm/Support/Error.h"
+#include "llvm/Support/FileSystem.h"
 #include "llvm/Support/FormatVariadic.h"
 #include "llvm/Support/JSON.h"
+#include "llvm/Support/MemoryBuffer.h"
+#include "llvm/Support/raw_ostream.h"
 
 #include "compilation_options_generated.h"
 #include "hip/Compiler/CompilerDriver.h"
@@ -98,17 +110,25 @@ llvm::json::Value bindings(const capture::CapturedGraph &graph,
       mlir::ggml::proveStateDonation(module);
   if (failed(pairs) || failed(donation) || pairs->size() != donation->size())
     fail("the split's states cannot be read: ", reason);
-  for (auto [pair, decision] : llvm::zip(*pairs, *donation))
+  // Why a state is not updated in place, for whoever wonders where its copy
+  // comes from.
+  llvm::json::Array copied;
+  for (auto [pair, decision] : llvm::zip(*pairs, *donation)) {
     if (decision.inPlace)
       donated.push_back(
           llvm::json::Array{static_cast<int64_t>(pair.outputIndex),
                             static_cast<int64_t>(pair.inputIndex)});
+    else
+      copied.push_back(llvm::json::Array{static_cast<int64_t>(pair.outputIndex),
+                                         decision.reason});
+  }
   return llvm::json::Object{{"inputs", std::move(inputs)},
                             {"outputs", std::move(outputs)},
-                            {"donated", std::move(donated)}};
+                            {"donated", std::move(donated)},
+                            {"copied", std::move(copied)}};
 }
 
-/// A shape expression as shapes.json spells it: a number, or
+/// A shape expression as a compile's shapes spell it: a number, or
 /// {"offset": c, "terms": {symbol: coefficient}}.
 llvm::json::Value expression(mlir::Attribute attribute) {
   std::optional<mlir::ggml::ShapeExprView> view =
@@ -209,6 +229,45 @@ void write(const fs::path &path, const llvm::json::Value &document,
     throw std::runtime_error("cannot write " + path.string());
 }
 
+/// `info` in the code at `path`, a constant string it exports as
+/// kSplitInfoSymbol: the code carries what running it takes, and nothing
+/// beside it can disagree with it.
+void embedInfo(const fs::path &path, const llvm::json::Value &info) {
+  llvm::LLVMContext context;
+  std::unique_ptr<llvm::Module> module;
+  {
+    // Read, not mapped: the file is written over below.
+    llvm::ErrorOr<std::unique_ptr<llvm::MemoryBuffer>> buffer =
+        llvm::MemoryBuffer::getFile(path.string(), /*IsText=*/false,
+                                    /*RequiresNullTerminator=*/false,
+                                    /*IsVolatile=*/true);
+    if (!buffer)
+      throw std::runtime_error("cannot read " + path.string() + ": " +
+                               buffer.getError().message());
+    llvm::Expected<std::unique_ptr<llvm::Module>> parsed =
+        llvm::parseBitcodeFile((*buffer)->getMemBufferRef(), context);
+    if (!parsed)
+      throw std::runtime_error("cannot read the code in " + path.string() +
+                               ": " + llvm::toString(parsed.takeError()));
+    module = std::move(*parsed);
+  }
+  llvm::Constant *text = llvm::ConstantDataArray::getString(
+      context, llvm::formatv("{0}", info).str(), /*AddNull=*/true);
+  new llvm::GlobalVariable(*module, text->getType(), /*isConstant=*/true,
+                           llvm::GlobalValue::ExternalLinkage, text,
+                           capture::kSplitInfoSymbol);
+  std::error_code ec;
+  llvm::raw_fd_ostream out(path.string(), ec, llvm::sys::fs::OF_None);
+  if (!ec) {
+    llvm::WriteBitcodeToFile(*module, out);
+    out.close();
+  }
+  if (ec || out.has_error()) {
+    out.clear_error();
+    throw std::runtime_error("cannot write " + path.string());
+  }
+}
+
 /// Each captured value named by the described tensor it is ("t7"); a leaf
 /// read in the shape the description gives it (a cache written whole is read
 /// in the shape it is written in).
@@ -237,8 +296,11 @@ void nameValues(
   std::unordered_map<int64_t, std::string> names;
   for (const capture::Value &value : graph.values)
     names.emplace(value.id, value.name);
-  for (capture::Input &input : graph.inputs)
+  for (capture::Input &input : graph.inputs) {
     input.name = names.at(input.id);
+    input.weight = input.role == "constant" &&
+                   description.tensors[indexOfId.at(input.id)].weight;
+  }
   for (capture::Output &output : graph.outputs)
     output.name = names.at(output.id);
   for (capture::Node &node : graph.nodes)
@@ -249,23 +311,22 @@ void nameValues(
 // Which extents are symbols
 //===----------------------------------------------------------------------===//
 //
-// The split alone says which of its extents are one size: each extent of what
-// it reads (a leaf) and each length of a view the host chose (a run along an
-// extent of its source) is a candidate, a guess of its own. ggml-symbolize-
-// shapes derives the split from the guesses in its order and learns as it
-// goes: where an operation requires two extents equal (a product's shared
-// dimension, the keys as many as the mask is wide, a position per token, a
-// reshape's elements), two guesses are one, or a guess is the number the
-// model's side leaves it (a weight's, a cache's, one an operation makes). A
-// candidate of one is one (a broadcast; a step of one token is code for one
-// row). Each class left that an input carries is a symbol, read where it
-// enters.
+// Each extent of what the split reads that is not the model's (a weight's, a
+// cache's) is a guess, a size of its own; an extent of one is one (a
+// broadcast; a step of one token is code for one row). ggml-symbolize-shapes
+// derives the split from the guesses and the lengths and starts of its views
+// as unknowns, and learns from what the operations require which guesses are
+// one size and which a number. Each class left is a symbol, read where it
+// enters, bounded where the split's views stay inside their sources.
 
 /// Where a symbol is put before the symbolizer derives the rest.
 struct Seed {
   int32_t tensor = 0;
   int dimension = 0;
   std::string symbol;
+  /// The extent is this many times the symbol (an image's width, its patches
+  /// times the patch).
+  int64_t scale = 1;
 };
 
 /// The largest value a symbol is compiled for when nothing bounds it.
@@ -282,80 +343,71 @@ callerSymbols(const std::vector<Seed> &seeds,
     for (const Seed &seed : seeds)
       if (seed.symbol == name)
         symbol.places.push_back({"t" + std::to_string(seed.tensor),
-                                 static_cast<unsigned>(seed.dimension), 1});
+                                 static_cast<unsigned>(seed.dimension),
+                                 seed.scale});
     symbols.push_back(std::move(symbol));
   }
-  // A tensor of two symbolic extents has their product in its strides.
+  // A tensor of two symbolic extents has their product in its strides; an
+  // input may carry one (an image's tokens, its columns times its rows).
   for (auto a = bounds.begin(); products && a != bounds.end(); ++a)
     for (auto b = std::next(a); b != bounds.end(); ++b) {
       hip::ggml::emit::CallerSymbol product;
       product.name = a->first + "_" + b->first;
       product.maximum = a->second * b->second;
       product.product = {a->first, b->first};
+      for (const Seed &seed : seeds)
+        if (seed.symbol == product.name)
+          product.places.push_back({"t" + std::to_string(seed.tensor),
+                                    static_cast<unsigned>(seed.dimension),
+                                    seed.scale});
       symbols.push_back(std::move(product));
     }
   return symbols;
 }
 
 /// What ggml-symbolize-shapes inferred of guesses: each guess's class, none
-/// for one it fixed at a number.
-using InferredClasses = std::map<std::string, std::optional<std::string>>;
+/// for one it fixed at a number, and the least and greatest size of each
+/// class its views allow.
+struct Inferred {
+  std::map<std::string, std::optional<std::string>> classes;
+  std::map<std::string, std::pair<int64_t, int64_t>> bounds;
+  /// Classes that are the product of two others (an image's tokens), by
+  /// their guesses.
+  std::map<std::string, std::pair<std::string, std::string>> products;
+  /// Guesses that are a multiple of their class (an image's width, its
+  /// patches times the patch), and the multiple.
+  std::map<std::string, int64_t> scales;
+  /// Product classes that are a multiple of their factors' product (an
+  /// image's tokens, its patches in threes), and the multiple.
+  std::map<std::string, int64_t> productScales;
+};
 
-/// The least value of each symbol at which every view of `module` lies inside
-/// the storage it views. A view at a fixed offset into storage as long as a
-/// symbol (one row of a step's logits) is in bounds only from some length on,
-/// which the code is then compiled - and its guard checks - for.
-std::map<std::string, int64_t> viewMinimums(mlir::ModuleOp module) {
-  std::map<std::string, int64_t> minimums;
-  module.walk([&](mlir::ggml::ViewOp view) {
-    mlir::Value result = view.getResult();
-    mlir::ggml::LayoutAttr arrangement = mlir::ggml::getGgmlLayout(result);
-    std::optional<mlir::ggml::BlockLayout> layout =
-        mlir::ggml::getStorageLayout(result);
-    if (!arrangement || !layout)
-      return;
-    std::optional<mlir::ggml::ShapeExprView> length =
-        mlir::ggml::getShapeExprView(
-            mlir::ggml::deriveStorageByteLength(result));
-    std::optional<mlir::ggml::ShapeExprView> offset =
-        mlir::ggml::getShapeExprView(arrangement.getOffset());
-    std::optional<mlir::ggml::ShapeExprView> span =
-        mlir::ggml::getShapeExprView(mlir::ggml::deriveByteSpan(
-            module.getContext(), arrangement, *layout, view));
-    if (!length || !offset || !span)
-      return;
-    // length - offset - span = slack, which must not be negative.
-    std::map<std::string, int64_t> slack;
-    for (const auto &[symbol, coefficient] : length->terms)
-      slack[symbol.str()] += coefficient;
-    for (const mlir::ggml::ShapeExprView *end : {&*offset, &*span})
-      for (const auto &[symbol, coefficient] : end->terms)
-        slack[symbol.str()] -= coefficient;
-    for (auto it = slack.begin(); it != slack.end();)
-      it = it->second == 0 ? slack.erase(it) : std::next(it);
-    const int64_t constant = length->offset - offset->offset - span->offset;
-    if (slack.size() != 1 || constant >= 0)
-      return;
-    const auto &[symbol, coefficient] = *slack.begin();
-    if (coefficient <= 0)
-      return;
-    int64_t &minimum = minimums.emplace(symbol, 1).first->second;
-    minimum = std::max(minimum, (-constant + coefficient - 1) / coefficient);
-  });
-  return minimums;
+/// The symbols a split's code is compiled with, as the emitter takes them.
+std::vector<hip::ggml::emit::CallerSymbol>
+callerSymbolsOf(const capture::SymbolSpec &spec) {
+  std::vector<hip::ggml::emit::CallerSymbol> symbols;
+  for (const capture::SymbolSpec::Symbol &s : spec.symbols) {
+    hip::ggml::emit::CallerSymbol symbol;
+    symbol.name = s.name;
+    symbol.minimum = s.minimum;
+    symbol.maximum = s.maximum;
+    symbol.product = s.product;
+    for (const capture::SymbolSpec::Place &p : s.places)
+      symbol.places.push_back({"t" + std::to_string(p.tensor),
+                               static_cast<unsigned>(p.dimension), p.scale});
+    symbols.push_back(std::move(symbol));
+  }
+  return symbols;
 }
 
-/// ggml-symbolize-shapes on the split with `seeds`: whether every extent
+/// ggml-symbolize-shapes on the split with `symbols`: whether every extent
 /// follows from them (fails as the pass does), or, inferring, which of them
-/// are one size. Not inferring, `minimums` takes the least value of each
-/// symbol its views stay in bounds at.
-InferredClasses symbolize(const capture::CapturedGraph &graph,
-                          const std::vector<Seed> &seeds,
-                          const std::map<std::string, int64_t> &bounds,
-                          bool infer,
-                          std::map<std::string, int64_t> *minimums = nullptr) {
+/// are one size. `symbolized`, when given, takes the module it derived.
+Inferred symbolize(const capture::CapturedGraph &graph,
+                   std::vector<hip::ggml::emit::CallerSymbol> symbols,
+                   bool infer, std::string *symbolized = nullptr) {
   hip::ggml::emit::Options options;
-  options.callerSymbols = callerSymbols(seeds, bounds, /*products=*/!infer);
+  options.callerSymbols = std::move(symbols);
   mlir::DialectRegistry registry;
   registry.insert<mlir::func::FuncDialect, mlir::ggml::GgmlDialect>();
   mlir::MLIRContext context(registry);
@@ -378,16 +430,43 @@ InferredClasses symbolize(const capture::CapturedGraph &graph,
   manager.addPass(mlir::ggml::createGgmlSymbolizeShapesPass());
   if (mlir::failed(manager.run(*module)))
     fail("the extents do not follow: ", diagnostics);
-  if (minimums)
-    *minimums = viewMinimums(*module);
-  InferredClasses inferred;
-  if (auto inferredAttr =
+  if (symbolized != nullptr) {
+    llvm::raw_string_ostream stream(*symbolized);
+    module->print(stream);
+  }
+  Inferred inferred;
+  if (auto classes =
           (*module)->getAttrOfType<mlir::DictionaryAttr>("ggml.inferred"))
-    for (mlir::NamedAttribute entry : inferredAttr) {
+    for (mlir::NamedAttribute entry : classes) {
       auto root = llvm::dyn_cast<mlir::StringAttr>(entry.getValue());
-      inferred[entry.getName().str()] =
+      inferred.classes[entry.getName().str()] =
           root ? std::optional<std::string>(root.str()) : std::nullopt;
     }
+  if (auto products = (*module)->getAttrOfType<mlir::DictionaryAttr>(
+          "ggml.inferred_products"))
+    for (mlir::NamedAttribute entry : products)
+      if (auto factors = llvm::dyn_cast<mlir::ArrayAttr>(entry.getValue());
+          factors && factors.size() == 2)
+        inferred.products[entry.getName().str()] = {
+            llvm::cast<mlir::StringAttr>(factors[0]).str(),
+            llvm::cast<mlir::StringAttr>(factors[1]).str()};
+  if (auto scales = (*module)->getAttrOfType<mlir::DictionaryAttr>(
+          "ggml.inferred_scales"))
+    for (mlir::NamedAttribute entry : scales)
+      if (auto scale = llvm::dyn_cast<mlir::IntegerAttr>(entry.getValue()))
+        inferred.scales[entry.getName().str()] = scale.getInt();
+  if (auto scales = (*module)->getAttrOfType<mlir::DictionaryAttr>(
+          "ggml.inferred_product_scales"))
+    for (mlir::NamedAttribute entry : scales)
+      if (auto scale = llvm::dyn_cast<mlir::IntegerAttr>(entry.getValue()))
+        inferred.productScales[entry.getName().str()] = scale.getInt();
+  if (auto ranges = (*module)->getAttrOfType<mlir::DictionaryAttr>(
+          "ggml.inferred_bounds"))
+    for (mlir::NamedAttribute entry : ranges)
+      if (auto range =
+              llvm::dyn_cast<mlir::DenseI64ArrayAttr>(entry.getValue());
+          range && range.size() == 2)
+        inferred.bounds[entry.getName().str()] = {range[0], range[1]};
   return inferred;
 }
 
@@ -400,129 +479,115 @@ std::vector<bool> modelMemory(const capture::SplitDescription &description) {
   return isModelMemory;
 }
 
-/// A candidate: an extent of a leaf that is not the model's, or a length of
-/// a view of a leaf that runs along an extent of it (as stepped as it): a
-/// window into a cache's cells at any length, into anything else short of
-/// all of it (all of it is that extent). A view of a weight, or of what the
-/// split computes, is as long as its structure says.
-bool isCandidate(const capture::SplitDescription &description,
-                 const std::vector<bool> &isModelMemory, int32_t t, int d) {
-  const capture::SplitDescription::Tensor &x =
-      description.tensors[static_cast<size_t>(t)];
-  if (x.op == "NONE")
-    return !isModelMemory[static_cast<size_t>(t)];
-  if (x.op != "VIEW" || x.viewSrc < 0)
-    return false;
-  const capture::SplitDescription::Tensor &from =
-      description.tensors[static_cast<size_t>(x.viewSrc)];
-  if (from.op != "NONE" || from.weight)
-    return false;
-  const bool cache = isModelMemory[static_cast<size_t>(x.viewSrc)];
-  bool along = false;
-  // A cache's window runs along its cells; what a row holds (a head's
-  // width) the model fixes.
-  for (int e = cache ? 1 : 0; e < 4; ++e)
-    along = along || (from.nb[e] == x.nb[d] &&
-                      (cache ? from.ne[e] >= x.ne[d] : from.ne[e] > x.ne[d]));
-  return along;
-}
-
-/// The longest a view may be along extent `d` and stay inside
-/// its source, the other extents as they are.
-int64_t viewBound(const capture::SplitDescription &description, int32_t t,
-                  int d) {
-  const capture::SplitDescription::Tensor &x =
-      description.tensors[static_cast<size_t>(t)];
-  int32_t root = x.viewSrc;
-  while (root >= 0 &&
-         description.tensors[static_cast<size_t>(root)].viewSrc >= 0)
-    root = description.tensors[static_cast<size_t>(root)].viewSrc;
-  if (root < 0)
-    return kUnbounded;
-  const capture::SplitDescription::Tensor &storage =
-      description.tensors[static_cast<size_t>(root)];
-  int64_t room =
-      static_cast<int64_t>(storage.nb[3]) * storage.ne[3] -
-      static_cast<int64_t>(x.viewOffs) -
-      hip::ggml::typeLayout(x.type).value_or(hip::ggml::TypeLayout{}).typeSize;
-  for (int e = 0; e < 4; ++e)
-    if (e != d)
-      room -= (x.ne[e] - 1) * static_cast<int64_t>(x.nb[e]);
-  if (x.nb[d] == 0 || room < 0)
-    return kUnbounded;
-  return std::min(kUnbounded, room / static_cast<int64_t>(x.nb[d]) + 1);
-}
-
 /// The symbols of a split (SplitCompiler.h). Empty when no extent is free:
 /// compiled for its sizes.
 capture::SymbolSpec deriveSymbols(const capture::SplitDescription &description,
-                                  const capture::CapturedGraph &graph) {
+                                  const capture::CapturedGraph &graph,
+                                  std::string &symbolized) {
   const std::vector<bool> isModelMemory = modelMemory(description);
-  const auto extent = [&](int32_t t, int d) {
-    return description.tensors[static_cast<size_t>(t)]
-        .ne[static_cast<size_t>(d)];
-  };
   // Only what the capture holds: a tensor it left out is no value to place
   // a guess on.
+  std::vector<Seed> guesses;
+  std::map<std::string, int64_t> guessBounds;
   std::set<int32_t> captured;
   for (const capture::Value &value : graph.values)
     captured.insert(static_cast<int32_t>(describedIndex(value)));
-  std::vector<Seed> guesses;
-  std::map<std::string, int64_t> guessBounds;
-  for (int32_t t : captured)
+  for (int32_t t : captured) {
+    const capture::SplitDescription::Tensor &x =
+        description.tensors[static_cast<size_t>(t)];
+    if (x.op != "NONE" || isModelMemory[static_cast<size_t>(t)])
+      continue;
+    // An extent of one is one - a broadcast, or the one row a decode step
+    // has, the two alike in a capture - except an index list's: rows,
+    // positions, cells, which count whatever they count and never broadcast
+    // (the one row of logits a prompt asks for).
+    const std::optional<std::string> type = hip::ggml::typeName(x.type);
+    const bool indices = type && (*type == "i32" || *type == "i64");
     for (int d = 0; d < 4; ++d)
-      if (isCandidate(description, isModelMemory, t, d) && extent(t, d) > 1) {
+      if (x.ne[static_cast<size_t>(d)] > 1 ||
+          (indices && d == 0 && x.ne[0] == 1)) {
         guesses.push_back({t, d, "g" + std::to_string(guesses.size())});
         guessBounds[guesses.back().symbol] = kUnbounded;
       }
+  }
   if (guesses.empty())
     return {};
-  const InferredClasses inferred =
-      symbolize(graph, guesses, guessBounds, /*infer=*/true);
-  const auto classOf = [&](const Seed &guess) -> std::optional<std::string> {
-    auto found = inferred.find(guess.symbol);
-    return found == inferred.end() ? std::nullopt : found->second;
-  };
+  const Inferred inferred =
+      symbolize(graph, callerSymbols(guesses, guessBounds, /*products=*/false),
+                /*infer=*/true);
 
-  // A size the code reads from an input of its: one only views have is no
-  // value the code could know.
-  std::set<std::string> inputClasses;
-  for (const Seed &guess : guesses)
-    if (std::optional<std::string> c = classOf(guess);
-        c &&
-        description.tensors[static_cast<size_t>(guess.tensor)].op == "NONE")
-      inputClasses.insert(*c);
-
-  // Each class left a symbol, s0, s1, ... in the order they are read.
+  // Each class a symbol, s0, s1, ... in the order they are read - but a
+  // class that is the product of two others, which is their product symbol.
   std::map<std::string, std::string> names;
   std::vector<Seed> seeds;
-  std::map<std::string, int64_t> bounds;
+  std::vector<Seed> productSeeds;
+  std::map<std::string, int64_t> maxima;
+  std::map<std::string, int64_t> minima;
+  // A guess's class; a class no guess is (a quotient's) is its own.
+  const auto rootOf =
+      [&](const std::string &guess) -> std::optional<std::string> {
+    auto found = inferred.classes.find(guess);
+    if (found == inferred.classes.end())
+      return guess;
+    return found->second;
+  };
+  const auto isProduct = [&](const std::string &root) {
+    auto product = inferred.products.find(root);
+    return product != inferred.products.end() &&
+           rootOf(product->second.first) && rootOf(product->second.second) &&
+           !inferred.products.count(*rootOf(product->second.first)) &&
+           !inferred.products.count(*rootOf(product->second.second));
+  };
   for (const Seed &guess : guesses) {
-    std::optional<std::string> c = classOf(guess);
-    if (!c || !inputClasses.count(*c))
+    auto found = inferred.classes.find(guess.symbol);
+    if (found == inferred.classes.end() || !found->second)
       continue;
-    auto [name, inserted] = names.emplace(*c, "");
-    if (inserted)
+    const std::string &root = *found->second;
+    if (isProduct(root)) {
+      auto scale = inferred.productScales.find(root);
+      productSeeds.push_back(
+          {guess.tensor, guess.dimension, root,
+           scale == inferred.productScales.end() ? 1 : scale->second});
+      continue;
+    }
+    auto [name, inserted] = names.emplace(root, "");
+    if (inserted) {
       name->second = "s" + std::to_string(names.size() - 1);
-    seeds.push_back({guess.tensor, guess.dimension, name->second});
-    int64_t &maximum = bounds.emplace(name->second, kUnbounded).first->second;
-    if (description.tensors[static_cast<size_t>(guess.tensor)].op == "VIEW")
-      maximum = std::min(maximum,
-                         viewBound(description, guess.tensor, guess.dimension));
+      int64_t minimum = 1, maximum = kUnbounded;
+      if (auto range = inferred.bounds.find(root);
+          range != inferred.bounds.end()) {
+        minimum = std::max(minimum, range->second.first);
+        maximum = std::min(maximum, range->second.second);
+      }
+      minima[name->second] = minimum;
+      maxima[name->second] = maximum;
+    }
+    auto scale = inferred.scales.find(guess.symbol);
+    seeds.push_back({guess.tensor, guess.dimension, name->second,
+                     scale == inferred.scales.end() ? 1 : scale->second});
+  }
+  // A product class's places carry its factors' product symbol, named as
+  // callerSymbols names it: the factors in the order of their names.
+  for (Seed &seed : productSeeds) {
+    const auto &[a, b] = inferred.products.at(seed.symbol);
+    auto first = names.find(*rootOf(a)), second = names.find(*rootOf(b));
+    if (first == names.end() || second == names.end())
+      return {};
+    std::string x = first->second, y = second->second;
+    if (y < x)
+      std::swap(x, y);
+    seed.symbol = x + "_" + y;
   }
   if (seeds.empty())
     return {};
-  std::map<std::string, int64_t> minimums;
-  symbolize(graph, seeds, bounds, /*infer=*/false, &minimums);
 
   std::map<std::string, capture::SymbolSpec::Symbol> symbols;
   for (const Seed &seed : seeds) {
     capture::SymbolSpec::Symbol &symbol = symbols[seed.symbol];
     symbol.name = seed.symbol;
-    if (auto found = minimums.find(seed.symbol); found != minimums.end())
-      symbol.minimum = found->second;
-    symbol.maximum = bounds.at(seed.symbol);
-    symbol.places.push_back({seed.tensor, seed.dimension, 1});
+    symbol.minimum = minima.at(seed.symbol);
+    symbol.maximum = maxima.at(seed.symbol);
+    symbol.places.push_back({seed.tensor, seed.dimension, seed.scale});
   }
   capture::SymbolSpec spec;
   for (auto &[name, symbol] : symbols)
@@ -534,8 +599,14 @@ capture::SymbolSpec deriveSymbols(const capture::SplitDescription &description,
       product.name = spec.symbols[a].name + "_" + spec.symbols[b].name;
       product.maximum = spec.symbols[a].maximum * spec.symbols[b].maximum;
       product.product = {spec.symbols[a].name, spec.symbols[b].name};
+      for (const Seed &seed : productSeeds)
+        if (seed.symbol == product.name)
+          product.places.push_back({seed.tensor, seed.dimension, seed.scale});
       spec.symbols.push_back(std::move(product));
     }
+  // As the code is compiled, whose compile takes the module derived here:
+  // what does not follow from them is compiled for its sizes.
+  symbolize(graph, callerSymbolsOf(spec), /*infer=*/false, &symbolized);
   return spec;
 }
 
@@ -577,17 +648,20 @@ std::unique_ptr<SplitCapture> captureSplit(const SplitNodes &split,
   std::reverse(nodes.begin(), nodes.end());
   std::reverse(exported.begin(), exported.end());
   std::unordered_map<const hip::ggml::Tensor *, int64_t> ids;
-  CapturedGraph graph = observeSplit(nodes, exported, "split", &ids);
+  CapturedGraph graph =
+      observeSplit(nodes, exported, tensors.weights, "split", &ids);
   if (!graph.untypedNodes.empty())
     fail("the split holds an operation the capture has no semantics for: ",
          graph.untypedNodes.front().operation);
   nameValues(graph, result->description, ids);
   if (symbols == nullptr) {
     try {
-      result->symbols = deriveSymbols(result->description, graph);
+      result->symbols =
+          deriveSymbols(result->description, graph, result->symbolized);
     } catch (const std::exception &error) {
       // Not derivable at these sizes: compiled for them.
       result->symbols = {};
+      result->symbolized.clear();
       result->symbolsError = error.what();
     }
   } else {
@@ -599,51 +673,48 @@ std::unique_ptr<SplitCapture> captureSplit(const SplitNodes &split,
 }
 
 void compileSplit(const SplitCapture &captured,
-                  const std::string &directoryName) {
+                  const std::string &directoryName, bool dump) {
   const fs::path directory(directoryName);
   fs::create_directories(directory);
 
-  hip::ggml::emit::Options emitOptions;
-  for (const SymbolSpec::Symbol &s : captured.symbols.symbols) {
-    hip::ggml::emit::CallerSymbol symbol;
-    symbol.name = s.name;
-    symbol.minimum = s.minimum;
-    symbol.maximum = s.maximum;
-    symbol.product = s.product;
-    for (const SymbolSpec::Place &p : s.places)
-      symbol.places.push_back({"t" + std::to_string(p.tensor),
-                               static_cast<unsigned>(p.dimension), p.scale});
-    emitOptions.callerSymbols.push_back(std::move(symbol));
-  }
-
   // The module, its extents derived: what the compiler takes, and what the
-  // bindings and shapes are read from.
+  // bindings and shapes are read from. The capture derived it already when it
+  // derived the symbols.
   mlir::DialectRegistry registry;
   registry.insert<mlir::func::FuncDialect, mlir::ggml::GgmlDialect>();
   mlir::MLIRContext context(registry);
   context.loadAllAvailableDialects();
-  mlir::OwningOpRef<mlir::ModuleOp> module =
-      mlir::parseSourceString<mlir::ModuleOp>(
-          hip::ggml::emit::serializeModule(captured.graph, emitOptions),
-          &context);
-  if (!module)
-    fail("cannot parse the emitted module");
-  mlir::PassManager manager(&context);
-  manager.addPass(mlir::ggml::createGgmlSymbolizeShapesPass());
-  if (mlir::failed(manager.run(*module)))
-    fail("the compiler cannot derive the split's extents");
-  std::string text;
-  {
+  std::string text = captured.symbolized;
+  mlir::OwningOpRef<mlir::ModuleOp> module;
+  if (!text.empty()) {
+    module = mlir::parseSourceString<mlir::ModuleOp>(text, &context);
+    if (!module)
+      fail("cannot parse the derived module");
+  } else {
+    hip::ggml::emit::Options emitOptions;
+    emitOptions.callerSymbols = callerSymbolsOf(captured.symbols);
+    module = mlir::parseSourceString<mlir::ModuleOp>(
+        hip::ggml::emit::serializeModule(captured.graph, emitOptions),
+        &context);
+    if (!module)
+      fail("cannot parse the emitted module");
+    mlir::PassManager manager(&context);
+    manager.addPass(mlir::ggml::createGgmlSymbolizeShapesPass());
+    if (mlir::failed(manager.run(*module)))
+      fail("the compiler cannot derive the split's extents");
     llvm::raw_string_ostream stream(text);
     module->print(stream);
   }
   const fs::path source = directory / "model.ggml.mlir";
-  if (!writeText(source, text))
+  if (dump && !writeText(source, text))
     throw std::runtime_error("cannot write " + source.string());
 
   // hip-ep's compiler, in this process: LLVM bitcode, its constants in
   // constants.bin beside it.
   mlir::hip::CompilationOptionsT options;
+  // A split's code is one function of thousands of calls, which
+  // CalledValuePropagation takes most of the optimization's time over.
+  options.skip_called_value_propagation = true;
   mlir::hip::DiskFileSystem files(directory.string().c_str());
   hip::compiler::CompilerDriver driver;
   driver.setFileSystem(&files);
@@ -659,11 +730,20 @@ void compileSplit(const SplitCapture &captured,
          compileError.empty() ? std::string() : ": " + compileError);
   }
 
-  write(directory / "bindings.json", bindings(captured.graph, *module),
-        /*pretty=*/true);
-  write(directory / "shapes.json", shapes(*module, captured.description));
-  write(directory / "split.json", toJson(captured.description));
-  write(directory / "symbols.json", toJson(captured.symbols), /*pretty=*/true);
+  const llvm::json::Value info =
+      llvm::json::Object{{"bindings", bindings(captured.graph, *module)},
+                         {"shapes", shapes(*module, captured.description)},
+                         {"symbols", toJson(captured.symbols)}};
+  embedInfo(directory / "model.bc", info);
+  if (dump) {
+    write(directory / "info.json", info, /*pretty=*/true);
+    write(directory / "split.json", toJson(captured.description));
+  } else {
+    // The compiler writes the constants' manifest beside constants.bin; the
+    // code reads constants.bin alone.
+    std::error_code ignored;
+    fs::remove(directory / "model.constants.json", ignored);
+  }
 }
 
 } // namespace hip::ggml::capture

@@ -19,6 +19,19 @@ on:
       oga_cache_key:
         required: true
         type: string
+      priority:
+        description: >-
+          Build on the self-hosted Windows-Build runner instead of a
+          GitHub-hosted one. Set for a pull request labelled ci-priority.
+        type: boolean
+        default: false
+    outputs:
+      package_url:
+        description: >-
+          Artifactory URL of the gpu-test-package-rmt zip when the build ran
+          on the self-hosted runner (input priority) and published it; empty
+          otherwise, and the package is the gpu-test-package-rmt artifact.
+        value: ${{ jobs.build.outputs.package_url }}
 
 permissions:
   contents: read
@@ -32,8 +45,13 @@ jobs:
   # the final step fails the job, so windows_rmt_gate in windows-build.yml
   # can fail the group.
   build:
-    runs-on: windows-2022
+    # A pull request labelled ci-priority (input priority) builds on the
+    # self-hosted Windows-Build runner instead, which does not wait for a
+    # hosted runner and sits next to the GPU test boards.
+    runs-on: ${{ inputs.priority && fromJSON('["self-hosted", "Windows", "X64", "Windows-Build"]') || 'windows-2022' }}
     continue-on-error: ${{ github.event_name != 'merge_group' }}
+    outputs:
+      package_url: ${{ steps.publish.outputs.url }}
     # Only pull-request runs share a group per ref (a newer commit replaces
     # the older one). Push and merge-queue runs get a group per run: a group
     # holds one running and one pending job, so several main pushes sharing
@@ -44,16 +62,34 @@ jobs:
 
     env:
       ACTIONS_ALLOW_USE_UNSECURE_NODE_VERSION: "true"
-      HIP_ARCHITECTURES: "gfx11-generic;gfx1170"
+      HIP_ARCHITECTURES: "gfx11-generic;gfx11-7-generic;gfx12-generic"
       SCCACHE_CACHE_SIZE: "1G"
+      SCCACHE_PREFIX: sccache-windows-rmt-v2
       ONNXRUNTIME_VERSION: "1.31.0"
       ONNXRUNTIME_PR_PATCHES: ""
       OGA_VERSION: "0.20.0"
-      OGA_PR_PATCHES: "3031 3032 3033"
+      OGA_PR_PATCHES: "3109 3032 3098 3118"
       AMDGPU_EP_REF: "81e33904c7d652a54b07009d2d0eeeab741ebe2b"
       AMDGPU_PR_PATCHES: "187 188"
 
     steps:
+      # Unlike a GitHub-hosted VM, the self-hosted Windows-Build runner keeps
+      # runner.workspace between jobs, and the real and RMT builds share
+      # build.py's default build and install trees. Start every job there
+      # from an empty workspace (keeping only the checkout) so no stale
+      # build or install output leaks into the package.
+      - name: Clean persistent self-hosted workspace
+        if: runner.environment == 'self-hosted'
+        shell: pwsh
+        run: |
+          $ws = "${{ runner.workspace }}"
+          $keep = Split-Path "${{ github.workspace }}" -Leaf
+          Get-ChildItem -LiteralPath $ws -Force -ErrorAction SilentlyContinue |
+            Where-Object Name -ne $keep |
+            ForEach-Object { Write-Host "Removing $($_.FullName)"; Remove-Item -LiteralPath $_.FullName -Recurse -Force }
+          $c = Get-PSDrive C
+          Write-Host ("C: free {0:N0} GB of {1:N0} GB" -f ($c.Free / 1GB), (($c.Used + $c.Free) / 1GB))
+
       - name: Checkout
         id: checkout
         continue-on-error: true
@@ -161,9 +197,14 @@ jobs:
         if: ${{ !contains(steps.*.outcome, 'failure') }}
         continue-on-error: true
         shell: bash
+        env:
+          HEADER_HASH: ${{ hashFiles('lib/Runtime/Kernels/include/hip_custom_kernels.h') }}
         run: |
-          echo "SCCACHE_DIR=${{ runner.workspace }}/sccache-dir" >> $GITHUB_ENV
-          echo "SCCACHE_KEY_DATE=$(date -u +'%Y%m%d')" >> $GITHUB_ENV
+          # Prefer an older snapshot for this header over a newer, unrelated one.
+          prefix="$SCCACHE_PREFIX-${HEADER_HASH:?Missing hip_custom_kernels.h}"
+          echo "SCCACHE_DIR=${{ runner.workspace }}/sccache-dir" >> "$GITHUB_ENV"
+          echo "SCCACHE_HEADER_PREFIX=$prefix" >> "$GITHUB_ENV"
+          echo "SCCACHE_KEY=$prefix-$(date -u +%Y%m%d)" >> "$GITHUB_ENV"
 
       - name: Setup sccache
         id: sccache
@@ -198,15 +239,23 @@ jobs:
         uses: actions/cache/restore@9255dc7a253b0ccc959486e2bca901246202afeb # v5.0.1
         with:
           path: ${{ runner.workspace }}/sccache-dir
-          key: sccache-windows-rmt-v2-${{ env.SCCACHE_KEY_DATE }}
+          key: ${{ env.SCCACHE_KEY }}
           restore-keys: |
-            sccache-windows-rmt-v2-
+            ${{ env.SCCACHE_HEADER_PREFIX }}-
+            ${{ env.SCCACHE_PREFIX }}-
 
       - name: Build hip-ep
         id: build
         if: ${{ !contains(steps.*.outcome, 'failure') }}
         continue-on-error: true
         shell: bash
+        # GITHUB_TOKEN authenticates the configure step's GitHub source-archive
+        # downloads, which a shared egress address otherwise hits rate limits
+        # on. The tool cache lies outside runner.workspace, so a self-hosted
+        # runner keeps the downloaded archives for its later builds.
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+          HIPDNN_EP_DOWNLOAD_CACHE: ${{ runner.tool_cache }}/hip-ep-downloads
         run: |
           python build.py \
             --config Release \
@@ -377,9 +426,21 @@ jobs:
           echo "=== Staged package contents ==="
           find staging/ -type f | sort
 
+      # See windows-build-real.yml: the self-hosted runner hands the GPU
+      # board an Artifactory URL (job output package_url) instead.
+      - name: Publish GPU test package to Artifactory
+        id: publish
+        if: ${{ !contains(steps.*.outcome, 'failure') && inputs.priority }}
+        continue-on-error: true
+        uses: ./.github/actions/publish-test-package
+        with:
+          path: staging
+          name: gpu-test-package-rmt
+          server-id: ${{ vars.HIPEP_JF_SERVER_ID }}
+
       - name: Upload GPU test package
         id: upload
-        if: ${{ !contains(steps.*.outcome, 'failure') }}
+        if: ${{ !contains(steps.*.outcome, 'failure') && !inputs.priority }}
         continue-on-error: true
         uses: actions/upload-artifact@v4
         with:
@@ -387,15 +448,16 @@ jobs:
           path: staging/
           retention-days: ${{ (github.ref == 'refs/heads/main' || contains(github.ref, 'release')) && 90 || 3 }}
 
-      # Saved from main only; pull requests restore the main entry. A failed
-      # build still leaves useful objects, but a skipped one has no directory.
+      # Use the actual build outcome: continue-on-error masks a failed conclusion.
       - name: Save sccache directory
-        if: always() && (steps.build.outcome == 'success' || steps.build.outcome == 'failure') && github.event_name == 'push' && github.ref == 'refs/heads/main'
+        if: >-
+          !cancelled() && steps.build.outcome == 'success' &&
+          github.event_name == 'push' && github.ref == 'refs/heads/main'
         continue-on-error: true
         uses: actions/cache/save@9255dc7a253b0ccc959486e2bca901246202afeb # v5.0.1
         with:
           path: ${{ runner.workspace }}/sccache-dir
-          key: sccache-windows-rmt-v2-${{ env.SCCACHE_KEY_DATE }}
+          key: ${{ env.SCCACHE_KEY }}
 
       - name: Report build failure
         if: ${{ contains(steps.*.outcome, 'failure') }}
