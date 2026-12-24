@@ -572,6 +572,25 @@ static int gqa_forward_fused(
       int32_t seqlens_k_val = 0;
       if (seqlens_k_pre != kSeqlensKNotRead) {
         seqlens_k_val = seqlens_k_pre;
+      } else if (B > 1) {
+        std::vector<int32_t> seqlens_k_host(B);
+        if (hipMemcpyAsync(seqlens_k_host.data(), seqlens_k_ptr,
+                           B * sizeof(int32_t), hipMemcpyDeviceToHost,
+                           stream) != hipSuccess)
+          return -1;
+        if (hipStreamSynchronize(stream) != hipSuccess)
+          return -1;
+        seqlens_k_val = seqlens_k_host[0];
+        for (int64_t b = 1; b < B; ++b) {
+          if (seqlens_k_host[b] != seqlens_k_val) {
+            fprintf(stderr,
+                    "gqa_forward_fused (decode): per-batch seqlens_k not "
+                    "supported with separate past/present buffers "
+                    "(batch %lld has %d, batch 0 has %d)\n",
+                    (long long)b, seqlens_k_host[b], seqlens_k_val);
+            return -1;
+          }
+        }
       } else {
         if (hipMemcpyAsync(&seqlens_k_val, seqlens_k_ptr, sizeof(int32_t),
                            hipMemcpyDeviceToHost, stream) != hipSuccess)

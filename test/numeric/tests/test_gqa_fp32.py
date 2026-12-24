@@ -417,3 +417,187 @@ def test_overflow_safe_large_values(model_runner, tmp_path, seq_len, past):
     expected = np.full(output.shape, val, dtype=np.float32)
     assert np.all(np.isfinite(output)), "output overflowed to inf/nan"
     np.testing.assert_allclose(output, expected, rtol=1e-4, atol=0)
+
+
+def test_seqlens_k_sentinel_batched_rope(model_runner, tmp_path):
+    """Batched in-place decode with RoPE and seqlens_k=[-1,-1] must use pos=0."""
+    import onnx
+    from onnx import TensorProto, helper
+
+    batch, seq_len, num_heads, kv_num_heads, head_dim, capacity = 2, 1, 8, 2, 64, 32
+    half_rot = head_dim // 2
+    inputs = [
+        helper.make_tensor_value_info(
+            "query", TensorProto.FLOAT, [batch, seq_len, num_heads * head_dim]
+        ),
+        helper.make_tensor_value_info(
+            "key", TensorProto.FLOAT, [batch, seq_len, kv_num_heads * head_dim]
+        ),
+        helper.make_tensor_value_info(
+            "value", TensorProto.FLOAT, [batch, seq_len, kv_num_heads * head_dim]
+        ),
+        helper.make_tensor_value_info(
+            "past_key", TensorProto.FLOAT, [batch, kv_num_heads, capacity, head_dim]
+        ),
+        helper.make_tensor_value_info(
+            "past_value", TensorProto.FLOAT, [batch, kv_num_heads, capacity, head_dim]
+        ),
+        helper.make_tensor_value_info("seqlens_k", TensorProto.INT32, [batch]),
+        helper.make_tensor_value_info("total_sequence_length", TensorProto.INT32, []),
+        helper.make_tensor_value_info(
+            "cos_cache", TensorProto.FLOAT, [capacity, half_rot]
+        ),
+        helper.make_tensor_value_info(
+            "sin_cache", TensorProto.FLOAT, [capacity, half_rot]
+        ),
+    ]
+    outputs = [
+        helper.make_tensor_value_info(
+            "output", TensorProto.FLOAT, [batch, seq_len, num_heads * head_dim]
+        ),
+        helper.make_tensor_value_info(
+            "present_key", TensorProto.FLOAT, [batch, kv_num_heads, capacity, head_dim]
+        ),
+        helper.make_tensor_value_info(
+            "present_value",
+            TensorProto.FLOAT,
+            [batch, kv_num_heads, capacity, head_dim],
+        ),
+    ]
+    node = helper.make_node(
+        "GroupQueryAttention",
+        inputs=[
+            "query",
+            "key",
+            "value",
+            "past_key",
+            "past_value",
+            "seqlens_k",
+            "total_sequence_length",
+            "cos_cache",
+            "sin_cache",
+        ],
+        outputs=["output", "present_key", "present_value"],
+        domain="com.microsoft",
+        num_heads=num_heads,
+        kv_num_heads=kv_num_heads,
+        do_rotary=1,
+    )
+    graph = helper.make_graph([node], "gqa_fp32_sentinel_rope", inputs, outputs)
+    model = helper.make_model(
+        graph,
+        opset_imports=[
+            helper.make_opsetid("", 17),
+            helper.make_opsetid("com.microsoft", 1),
+        ],
+        ir_version=9,
+    )
+    path = tmp_path / "gqa_fp32_sentinel_rope.onnx"
+    onnx.save(model, path)
+
+    rng = np.random.default_rng(23)
+    query = rng.standard_normal((batch, seq_len, num_heads * head_dim)).astype(
+        np.float32
+    )
+    key = rng.standard_normal((batch, seq_len, kv_num_heads * head_dim)).astype(
+        np.float32
+    )
+    value = rng.standard_normal((batch, seq_len, kv_num_heads * head_dim)).astype(
+        np.float32
+    )
+    past_key = np.full(
+        (batch, kv_num_heads, capacity, head_dim), 50.0, dtype=np.float32
+    )
+    past_value = np.full(
+        (batch, kv_num_heads, capacity, head_dim), 1e6, dtype=np.float32
+    )
+    angles = rng.uniform(-np.pi, np.pi, (capacity, half_rot)).astype(np.float32)
+    cos_cache = np.cos(angles).astype(np.float32)
+    sin_cache = np.sin(angles).astype(np.float32)
+
+    output, present_key, present_value = model_runner.backend.run(
+        str(path),
+        [
+            query,
+            key,
+            value,
+            past_key,
+            past_value,
+            np.full(batch, -1, dtype=np.int32),
+            np.array(capacity, dtype=np.int32),
+            cos_cache,
+            sin_cache,
+        ],
+    )
+
+    # With seq_len=1 and past_len=0, there is only 1 visible key, so attention
+    # output equals V (broadcast across head groups) and present_key[:, :, 0]
+    # holds K rotated at position 0.
+    k_bshd = key.reshape(batch, seq_len, kv_num_heads, head_dim)
+    k1, k2 = k_bshd[..., :half_rot], k_bshd[..., half_rot:]
+    c0, s0 = cos_cache[0], sin_cache[0]
+    k_rot = np.concatenate([k1 * c0 - k2 * s0, k2 * c0 + k1 * s0], axis=-1).transpose(
+        0, 2, 1, 3
+    )
+    v_bnsd = value.reshape(batch, seq_len, kv_num_heads, head_dim).transpose(0, 2, 1, 3)
+    expected_out = (
+        np.repeat(v_bnsd, num_heads // kv_num_heads, axis=1)
+        .transpose(0, 2, 1, 3)
+        .reshape(batch, seq_len, num_heads * head_dim)
+    )
+    np.testing.assert_allclose(present_key[:, :, :1], k_rot, rtol=1e-4, atol=2e-5)
+    np.testing.assert_array_equal(present_value[:, :, :1], v_bnsd)
+    np.testing.assert_allclose(output, expected_out, rtol=1e-4, atol=2e-5)
+
+
+def test_seqlens_k_mixed_batch_separate_buffers_rejected(model_runner, tmp_path):
+    """Mixed per-batch seqlens_k with separate past/present buffers must fail."""
+    import onnx
+
+    batch, seq_len, num_heads, kv_num_heads, head_dim = 2, 1, 8, 2, 64
+    past_seq, present_seq = 3, 4
+    model = _make_model(
+        batch,
+        seq_len,
+        past_seq,
+        present_seq,
+        num_heads,
+        kv_num_heads,
+        head_dim,
+        window=-1,
+        smooth=False,
+        sink=None,
+    )
+    path = tmp_path / "gqa_fp32_mixed_batch.onnx"
+    onnx.save(model, path)
+
+    rng = np.random.default_rng(29)
+    query = rng.standard_normal((batch, seq_len, num_heads * head_dim)).astype(
+        np.float32
+    )
+    key = rng.standard_normal((batch, seq_len, kv_num_heads * head_dim)).astype(
+        np.float32
+    )
+    value = rng.standard_normal((batch, seq_len, kv_num_heads * head_dim)).astype(
+        np.float32
+    )
+    past_key = rng.standard_normal((batch, kv_num_heads, past_seq, head_dim)).astype(
+        np.float32
+    )
+    past_value = rng.standard_normal((batch, kv_num_heads, past_seq, head_dim)).astype(
+        np.float32
+    )
+
+    with pytest.raises(Exception):
+        model_runner.backend.run(
+            str(path),
+            [
+                query,
+                key,
+                value,
+                past_key,
+                past_value,
+                np.array([-1, 3], dtype=np.int32),
+                np.array(present_seq, dtype=np.int32),
+            ],
+        )

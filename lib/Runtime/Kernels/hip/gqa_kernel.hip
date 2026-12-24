@@ -315,9 +315,12 @@ __global__ void rope_kernel(
   int idx = blockIdx.x * blockDim.x + threadIdx.x;
   const int batch_idx = __builtin_amdgcn_readfirstlane(blockIdx.y);
   // When seqlens_k is provided, read past_len from device memory
-  // (ORT convention: seqlens_k[b] = total_tokens - 1, so past_len = total - sq).
+  // (ORT convention: seqlens_k[b] = total_tokens - 1, so past_len = total - sq;
+  // seqlens_k[b] == -1 is the prefill sentinel meaning past_len = 0).
   // All threads read the same address; hardware coalesces into a broadcast.
-  int eff_past_len = seqlens_k ? (seqlens_k[batch_idx] + 1 - seq_len) : past_len;
+  const int seq_val = seqlens_k ? seqlens_k[batch_idx] : 0;
+  int eff_past_len =
+      seqlens_k ? (seq_val == -1 ? 0 : seq_val + 1 - seq_len) : past_len;
   const int per_head = head_dim - half_rot;
   int elems = seq_len * num_heads * per_head;
   if (idx >= elems) return;
