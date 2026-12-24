@@ -13,9 +13,11 @@
 // f16), softmax_island, layernorm_island, reducemean_island, matmul_attention
 // (activation x activation MatMul), nonconst_weight (Conv with an activation
 // weight stays f32), overflow_constant (a weight that does not fit in f16 stays
-// f32), shape_reader (onnx.Shape does not force a cast), external_weight
-// (ORT-memory constant), plus the no-change cases: half precision model,
-// quantized model.
+// f32), shape_reader (onnx.Shape does not force a cast),
+// resize_scales_stay_f32, resize_computed_scales_stay_f32,
+// resize_shape_derived_scales_keep_data_f16,
+// upsample_and_range_metadata_stay_f32, external_weight (ORT-memory constant),
+// plus the no-change cases: half precision model, quantized model.
 // ============================================================================
 
 // RUN: hip-mlir-opt --onnx-fp16-compute %s --split-input-file | FileCheck %s
@@ -231,6 +233,96 @@ module {
     %c = "onnx.Conv"(%x, %w) {kernel_shape = [1, 1], strides = [1, 1], pads = [0, 0, 0, 0], dilations = [1, 1], group = 1 : i64} : (tensor<1x3x8x8xf32>, tensor<4x3x1x1xf32>) -> tensor<1x4x8x8xf32>
     %r = "onnx.Resize"(%c, %roi, %scales) {mode = "nearest"} : (tensor<1x4x8x8xf32>, tensor<0xf32>, tensor<4xf32>) -> tensor<1x4x16x16xf32>
     return %r : tensor<1x4x16x16xf32>
+  }
+}
+
+// -----
+
+// Computed Resize scales (MatMul -> Reshape -> Concat) stay f32 in a pure fp32
+// graph so f16 rounding cannot alter output dimensions, while Resize's data
+// input still converts to f16.
+// CHECK-LABEL: func.func @resize_computed_scales_stay_f32
+// CHECK: %[[C:.*]] = "onnx.Conv"({{.*}}) {{.*}} -> tensor<1x4x8x8xf16>
+// CHECK: %[[M:.*]] = "onnx.MatMul"({{.*}}) : (tensor<1x2xf32>, tensor<2x2xf32>) -> tensor<1x2xf32>
+// CHECK: %[[RS:.*]] = "onnx.Reshape"(%[[M]], %{{.*}}) : (tensor<1x2xf32>, tensor<1xi64>) -> tensor<2xf32>
+// CHECK: %[[SC:.*]] = "onnx.Concat"(%{{.*}}, %[[RS]]) {axis = 0 : si64} : (tensor<2xf32>, tensor<2xf32>) -> tensor<4xf32>
+// CHECK: %[[R:.*]] = "onnx.Resize"(%[[C]], %{{.*}}, %[[SC]]) {mode = "nearest"} : (tensor<1x4x8x8xf16>, tensor<0xf32>, tensor<4xf32>) -> tensor<1x4x16x16xf16>
+// CHECK: %[[Y:.*]] = "onnx.Cast"(%[[R]]) {to = f32} : (tensor<1x4x16x16xf16>) -> tensor<1x4x16x16xf32>
+// CHECK: return %[[Y]]
+module {
+  func.func @resize_computed_scales_stay_f32(%x: tensor<1x3x8x8xf32>, %a: tensor<1x2xf32>) -> tensor<1x4x16x16xf32> {
+    %w = "onnx.Constant"() {value = dense<0.5> : tensor<4x3x1x1xf32>} : () -> tensor<4x3x1x1xf32>
+    %b = "onnx.Constant"() {value = dense<1.0> : tensor<2x2xf32>} : () -> tensor<2x2xf32>
+    %shape2 = "onnx.Constant"() {value = dense<[2]> : tensor<1xi64>} : () -> tensor<1xi64>
+    %ones = "onnx.Constant"() {value = dense<[1.0, 1.0]> : tensor<2xf32>} : () -> tensor<2xf32>
+    %roi = "onnx.Constant"() {value = dense<[]> : tensor<0xf32>} : () -> tensor<0xf32>
+    %c = "onnx.Conv"(%x, %w) {kernel_shape = [1, 1], strides = [1, 1], pads = [0, 0, 0, 0], dilations = [1, 1], group = 1 : i64} : (tensor<1x3x8x8xf32>, tensor<4x3x1x1xf32>) -> tensor<1x4x8x8xf32>
+    %m = "onnx.MatMul"(%a, %b) : (tensor<1x2xf32>, tensor<2x2xf32>) -> tensor<1x2xf32>
+    %rs = "onnx.Reshape"(%m, %shape2) : (tensor<1x2xf32>, tensor<1xi64>) -> tensor<2xf32>
+    %scales = "onnx.Concat"(%ones, %rs) {axis = 0 : si64} : (tensor<2xf32>, tensor<2xf32>) -> tensor<4xf32>
+    %r = "onnx.Resize"(%c, %roi, %scales) {mode = "nearest"} : (tensor<1x4x8x8xf32>, tensor<0xf32>, tensor<4xf32>) -> tensor<1x4x16x16xf32>
+    return %r : tensor<1x4x16x16xf32>
+  }
+}
+
+// -----
+
+// Scales derived through Shape(conv) -> Cast -> Div stop pinning at Shape so
+// the data-path Conv and Resize still convert to f16 while the scale math stays
+// f32.
+// CHECK-LABEL: func.func @resize_shape_derived_scales_keep_data_f16
+// CHECK: %[[C:.*]] = "onnx.Conv"({{.*}}) {{.*}} -> tensor<1x4x8x8xf16>
+// CHECK: %[[S:.*]] = "onnx.Shape"(%[[C]]) : (tensor<1x4x8x8xf16>) -> tensor<4xi64>
+// CHECK: %[[SF:.*]] = "onnx.Cast"(%[[S]]) {to = f32} : (tensor<4xi64>) -> tensor<4xf32>
+// CHECK: %[[SC:.*]] = "onnx.Div"(%[[SF]], %{{.*}}) : (tensor<4xf32>, tensor<4xf32>) -> tensor<4xf32>
+// CHECK: %[[R:.*]] = "onnx.Resize"(%[[C]], %{{.*}}, %[[SC]]) {mode = "nearest"} : (tensor<1x4x8x8xf16>, tensor<0xf32>, tensor<4xf32>) -> tensor<1x4x16x16xf16>
+// CHECK: %[[Y:.*]] = "onnx.Cast"(%[[R]]) {to = f32} : (tensor<1x4x16x16xf16>) -> tensor<1x4x16x16xf32>
+// CHECK: return %[[Y]]
+module {
+  func.func @resize_shape_derived_scales_keep_data_f16(%x: tensor<1x3x8x8xf32>) -> tensor<1x4x16x16xf32> {
+    %w = "onnx.Constant"() {value = dense<0.5> : tensor<4x3x1x1xf32>} : () -> tensor<4x3x1x1xf32>
+    %denom = "onnx.Constant"() {value = dense<[1.0, 4.0, 4.0, 4.0]> : tensor<4xf32>} : () -> tensor<4xf32>
+    %roi = "onnx.Constant"() {value = dense<[]> : tensor<0xf32>} : () -> tensor<0xf32>
+    %c = "onnx.Conv"(%x, %w) {kernel_shape = [1, 1], strides = [1, 1], pads = [0, 0, 0, 0], dilations = [1, 1], group = 1 : i64} : (tensor<1x3x8x8xf32>, tensor<4x3x1x1xf32>) -> tensor<1x4x8x8xf32>
+    %s = "onnx.Shape"(%c) : (tensor<1x4x8x8xf32>) -> tensor<4xi64>
+    %sf = "onnx.Cast"(%s) {to = f32} : (tensor<4xi64>) -> tensor<4xf32>
+    %sc = "onnx.Div"(%sf, %denom) : (tensor<4xf32>, tensor<4xf32>) -> tensor<4xf32>
+    %r = "onnx.Resize"(%c, %roi, %sc) {mode = "nearest"} : (tensor<1x4x8x8xf32>, tensor<0xf32>, tensor<4xf32>) -> tensor<1x4x16x16xf32>
+    return %r : tensor<1x4x16x16xf32>
+  }
+}
+
+// -----
+
+// Upsample scales and float Range bounds also determine output dimensions, so
+// their backward slices stay f32 while unrelated data-path anchors convert.
+// CHECK-LABEL: func.func @upsample_and_range_metadata_stay_f32
+// CHECK: %[[C:.*]] = "onnx.Conv"({{.*}}) {{.*}} -> tensor<1x4x8x8xf16>
+// CHECK: %[[M1:.*]] = "onnx.MatMul"({{.*}}) : (tensor<1x4xf32>, tensor<4x4xf32>) -> tensor<1x4xf32>
+// CHECK: %[[S1:.*]] = "onnx.Reshape"(%[[M1]], %{{.*}}) : (tensor<1x4xf32>, tensor<1xi64>) -> tensor<4xf32>
+// CHECK: %[[CF:.*]] = "onnx.Cast"(%[[C]]) {to = f32} : (tensor<1x4x8x8xf16>) -> tensor<1x4x8x8xf32>
+// CHECK: %[[U:.*]] = "onnx.Upsample"(%[[CF]], %[[S1]]) {mode = "nearest"} : (tensor<1x4x8x8xf32>, tensor<4xf32>) -> tensor<1x4x16x16xf32>
+// CHECK: %[[M2:.*]] = "onnx.MatMul"({{.*}}) : (tensor<1x1xf32>, tensor<1x1xf32>) -> tensor<1x1xf32>
+// CHECK: %[[LIM:.*]] = "onnx.Squeeze"(%[[M2]], %{{.*}}) : (tensor<1x1xf32>, tensor<2xi64>) -> tensor<f32>
+// CHECK: %[[RG:.*]] = "onnx.Range"(%{{.*}}, %[[LIM]], %{{.*}}) : (tensor<f32>, tensor<f32>, tensor<f32>) -> tensor<?xf32>
+// CHECK: return %[[U]], %[[RG]]
+module {
+  func.func @upsample_and_range_metadata_stay_f32(%x: tensor<1x3x8x8xf32>, %a: tensor<1x4xf32>, %b: tensor<1x1xf32>) -> (tensor<1x4x16x16xf32>, tensor<?xf32>) {
+    %w = "onnx.Constant"() {value = dense<0.5> : tensor<4x3x1x1xf32>} : () -> tensor<4x3x1x1xf32>
+    %wm1 = "onnx.Constant"() {value = dense<1.0> : tensor<4x4xf32>} : () -> tensor<4x4xf32>
+    %wm2 = "onnx.Constant"() {value = dense<2.0> : tensor<1x1xf32>} : () -> tensor<1x1xf32>
+    %shape4 = "onnx.Constant"() {value = dense<[4]> : tensor<1xi64>} : () -> tensor<1xi64>
+    %axes = "onnx.Constant"() {value = dense<[0, 1]> : tensor<2xi64>} : () -> tensor<2xi64>
+    %zero = "onnx.Constant"() {value = dense<0.0> : tensor<f32>} : () -> tensor<f32>
+    %one = "onnx.Constant"() {value = dense<1.0> : tensor<f32>} : () -> tensor<f32>
+    %c = "onnx.Conv"(%x, %w) {kernel_shape = [1, 1], strides = [1, 1], pads = [0, 0, 0, 0], dilations = [1, 1], group = 1 : i64} : (tensor<1x3x8x8xf32>, tensor<4x3x1x1xf32>) -> tensor<1x4x8x8xf32>
+    %m1 = "onnx.MatMul"(%a, %wm1) : (tensor<1x4xf32>, tensor<4x4xf32>) -> tensor<1x4xf32>
+    %s1 = "onnx.Reshape"(%m1, %shape4) : (tensor<1x4xf32>, tensor<1xi64>) -> tensor<4xf32>
+    %u = "onnx.Upsample"(%c, %s1) {mode = "nearest"} : (tensor<1x4x8x8xf32>, tensor<4xf32>) -> tensor<1x4x16x16xf32>
+    %m2 = "onnx.MatMul"(%b, %wm2) : (tensor<1x1xf32>, tensor<1x1xf32>) -> tensor<1x1xf32>
+    %lim = "onnx.Squeeze"(%m2, %axes) : (tensor<1x1xf32>, tensor<2xi64>) -> tensor<f32>
+    %rg = "onnx.Range"(%zero, %lim, %one) : (tensor<f32>, tensor<f32>, tensor<f32>) -> tensor<?xf32>
+    return %u, %rg : tensor<1x4x16x16xf32>, tensor<?xf32>
   }
 }
 

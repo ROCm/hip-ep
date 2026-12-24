@@ -18,7 +18,10 @@
 // behind a Softmax converts with the big conv before it, one float region),
 // negligible_share_skipped (a conv that pays for its casts but saves under 2%
 // of the function stays f32), unsupported_quant_op (QLinearConv: module
-// untouched).
+// untouched), resize_computed_scales_stay_f32_qdq,
+// reshape_chain_below_threshold_baseline,
+// reshape_chain_below_threshold_with_views,
+// reshape_chain_above_threshold_with_views.
 // ============================================================================
 
 // RUN: hip-mlir-opt --onnx-fp16-compute %s --split-input-file | FileCheck %s
@@ -312,5 +315,130 @@ module {
     %g0 = "onnx.Gemm"(%a, %b) : (tensor<0x8xf32>, tensor<8x16xf32>) -> tensor<0x16xf32>
     %g1 = "onnx.Gemm"(%at, %b) {transA = 1 : si64} : (tensor<8x0xf32>, tensor<8x16xf32>) -> tensor<0x16xf32>
     return %g0, %g1, %q : tensor<0x16xf32>, tensor<0x16xf32>, tensor<1x8xi8>
+  }
+}
+
+// -----
+
+// Computed Resize scales (MatMul -> Reshape -> Concat) stay f32 in a QDQ graph
+// while the Resize data input from a kept float region still converts to f16.
+// CHECK-LABEL: func.func @resize_computed_scales_stay_f32_qdq
+// CHECK: "onnx.DequantizeLinear"
+// CHECK: %[[R0:.*]] = "onnx.Relu"(%{{.*}}) : (tensor<1x128x64x64xf32>) -> tensor<1x128x64x64xf32>
+// CHECK: %[[H:.*]] = "onnx.Cast"(%[[R0]]) {to = f16} : (tensor<1x128x64x64xf32>) -> tensor<1x128x64x64xf16>
+// CHECK: %[[C1:.*]] = "onnx.Conv"(%[[H]], %{{.*}}) {{.*}} -> tensor<1x128x64x64xf16>
+// CHECK: %[[M:.*]] = "onnx.MatMul"({{.*}}) : (tensor<1x2xf32>, tensor<2x2xf32>) -> tensor<1x2xf32>
+// CHECK: %[[RS:.*]] = "onnx.Reshape"(%[[M]], %{{.*}}) : (tensor<1x2xf32>, tensor<1xi64>) -> tensor<2xf32>
+// CHECK: %[[SC:.*]] = "onnx.Concat"(%{{.*}}, %[[RS]]) {axis = 0 : si64} : (tensor<2xf32>, tensor<2xf32>) -> tensor<4xf32>
+// CHECK: %[[RZ:.*]] = "onnx.Resize"(%[[C1]], %{{.*}}, %[[SC]]) {mode = "nearest"} : (tensor<1x128x64x64xf16>, tensor<0xf32>, tensor<4xf32>) -> tensor<1x128x128x128xf16>
+// CHECK: %[[Y:.*]] = "onnx.Cast"(%[[RZ]]) {to = f32} : (tensor<1x128x128x128xf16>) -> tensor<1x128x128x128xf32>
+// CHECK: return %[[Y]]
+module {
+  func.func @resize_computed_scales_stay_f32_qdq(%x: tensor<1x128x64x64xf32>, %a: tensor<1x2xf32>) -> tensor<1x128x128x128xf32> {
+    %s = "onnx.Constant"() {value = dense<0.1> : tensor<f32>} : () -> tensor<f32>
+    %z = "onnx.Constant"() {value = dense<0> : tensor<i8>} : () -> tensor<i8>
+    %wf = "onnx.Constant"() {value = dense<0.5> : tensor<128x128x3x3xf32>} : () -> tensor<128x128x3x3xf32>
+    %b = "onnx.Constant"() {value = dense<1.0> : tensor<2x2xf32>} : () -> tensor<2x2xf32>
+    %shape2 = "onnx.Constant"() {value = dense<[2]> : tensor<1xi64>} : () -> tensor<1xi64>
+    %ones = "onnx.Constant"() {value = dense<[1.0, 1.0]> : tensor<2xf32>} : () -> tensor<2xf32>
+    %roi = "onnx.Constant"() {value = dense<[]> : tensor<0xf32>} : () -> tensor<0xf32>
+    %q = "onnx.QuantizeLinear"(%x, %s, %z) : (tensor<1x128x64x64xf32>, tensor<f32>, tensor<i8>) -> tensor<1x128x64x64xi8>
+    %dq = "onnx.DequantizeLinear"(%q, %s, %z) : (tensor<1x128x64x64xi8>, tensor<f32>, tensor<i8>) -> tensor<1x128x64x64xf32>
+    %r0 = "onnx.Relu"(%dq) : (tensor<1x128x64x64xf32>) -> tensor<1x128x64x64xf32>
+    %c1 = "onnx.Conv"(%r0, %wf) {kernel_shape = [3, 3], strides = [1, 1], pads = [1, 1, 1, 1], dilations = [1, 1], group = 1 : i64} : (tensor<1x128x64x64xf32>, tensor<128x128x3x3xf32>) -> tensor<1x128x64x64xf32>
+    %m = "onnx.MatMul"(%a, %b) : (tensor<1x2xf32>, tensor<2x2xf32>) -> tensor<1x2xf32>
+    %rs = "onnx.Reshape"(%m, %shape2) : (tensor<1x2xf32>, tensor<1xi64>) -> tensor<2xf32>
+    %scales = "onnx.Concat"(%ones, %rs) {axis = 0 : si64} : (tensor<2xf32>, tensor<2xf32>) -> tensor<4xf32>
+    %rz = "onnx.Resize"(%c1, %roi, %scales) {mode = "nearest"} : (tensor<1x128x64x64xf32>, tensor<0xf32>, tensor<4xf32>) -> tensor<1x128x128x128xf32>
+    return %rz : tensor<1x128x128x128xf32>
+  }
+}
+
+// -----
+
+// Near-threshold QDQ float region (~41.4 us gain, 6 us casts -> ~35.4 us net,
+// below the 50 us floor). Missing even one boundary alias adds ~17.2 us and
+// would flip this region to f16. Baseline without zero-copy views stays f32.
+// CHECK-LABEL: func.func @reshape_chain_below_threshold_baseline
+// CHECK-NOT: f16
+// CHECK-NOT: onnx.Cast
+module {
+  func.func @reshape_chain_below_threshold_baseline(%x: tensor<1x28x256x256xf32>) -> tensor<1x28x256x256xf32> {
+    %s = "onnx.Constant"() {value = dense<0.1> : tensor<f32>} : () -> tensor<f32>
+    %z = "onnx.Constant"() {value = dense<0> : tensor<i8>} : () -> tensor<i8>
+    %wf = "onnx.Constant"() {value = dense<0.5> : tensor<28x28x3x3xf32>} : () -> tensor<28x28x3x3xf32>
+    %q = "onnx.QuantizeLinear"(%x, %s, %z) : (tensor<1x28x256x256xf32>, tensor<f32>, tensor<i8>) -> tensor<1x28x256x256xi8>
+    %dq = "onnx.DequantizeLinear"(%q, %s, %z) : (tensor<1x28x256x256xi8>, tensor<f32>, tensor<i8>) -> tensor<1x28x256x256xf32>
+    %r0 = "onnx.Relu"(%dq) : (tensor<1x28x256x256xf32>) -> tensor<1x28x256x256xf32>
+    %c = "onnx.Conv"(%r0, %wf) {kernel_shape = [3, 3], strides = [1, 1], pads = [1, 1, 1, 1], dilations = [1, 1], group = 1 : i64} : (tensor<1x28x256x256xf32>, tensor<28x28x3x3xf32>) -> tensor<1x28x256x256xf32>
+    return %c : tensor<1x28x256x256xf32>
+  }
+}
+
+// -----
+
+// Same near-threshold QDQ float region wrapped in equivalent zero-copy view
+// chains (Reshape, Unsqueeze, Squeeze, Identity, Flatten) before and after the
+// Conv: boundary casts are tracked through aliases and views earn zero gain,
+// so region selection matches the baseline and stays f32.
+// CHECK-LABEL: func.func @reshape_chain_below_threshold_with_views
+// CHECK-NOT: f16
+// CHECK-NOT: onnx.Cast
+module {
+  func.func @reshape_chain_below_threshold_with_views(%x: tensor<1x28x256x256xf32>) -> tensor<1x28x256x256xf32> {
+    %s = "onnx.Constant"() {value = dense<0.1> : tensor<f32>} : () -> tensor<f32>
+    %z = "onnx.Constant"() {value = dense<0> : tensor<i8>} : () -> tensor<i8>
+    %wf = "onnx.Constant"() {value = dense<0.5> : tensor<28x28x3x3xf32>} : () -> tensor<28x28x3x3xf32>
+    %s_flat = "onnx.Constant"() {value = dense<[1, 28, 65536]> : tensor<3xi64>} : () -> tensor<3xi64>
+    %s_4d = "onnx.Constant"() {value = dense<[1, 28, 256, 256]> : tensor<4xi64>} : () -> tensor<4xi64>
+    %axis0 = "onnx.Constant"() {value = dense<[0]> : tensor<1xi64>} : () -> tensor<1xi64>
+    %q = "onnx.QuantizeLinear"(%x, %s, %z) : (tensor<1x28x256x256xf32>, tensor<f32>, tensor<i8>) -> tensor<1x28x256x256xi8>
+    %dq = "onnx.DequantizeLinear"(%q, %s, %z) : (tensor<1x28x256x256xi8>, tensor<f32>, tensor<i8>) -> tensor<1x28x256x256xf32>
+    %r0 = "onnx.Relu"(%dq) : (tensor<1x28x256x256xf32>) -> tensor<1x28x256x256xf32>
+    %v0 = "onnx.Reshape"(%r0, %s_flat) : (tensor<1x28x256x256xf32>, tensor<3xi64>) -> tensor<1x28x65536xf32>
+    %v1 = "onnx.Unsqueeze"(%v0, %axis0) : (tensor<1x28x65536xf32>, tensor<1xi64>) -> tensor<1x1x28x65536xf32>
+    %v2 = "onnx.Squeeze"(%v1, %axis0) : (tensor<1x1x28x65536xf32>, tensor<1xi64>) -> tensor<1x28x65536xf32>
+    %v3 = "onnx.Reshape"(%v2, %s_4d) : (tensor<1x28x65536xf32>, tensor<4xi64>) -> tensor<1x28x256x256xf32>
+    %v4 = "onnx.Identity"(%v3) : (tensor<1x28x256x256xf32>) -> tensor<1x28x256x256xf32>
+    %c = "onnx.Conv"(%v4, %wf) {kernel_shape = [3, 3], strides = [1, 1], pads = [1, 1, 1, 1], dilations = [1, 1], group = 1 : i64} : (tensor<1x28x256x256xf32>, tensor<28x28x3x3xf32>) -> tensor<1x28x256x256xf32>
+    %o0 = "onnx.Flatten"(%c) {axis = 1 : si64} : (tensor<1x28x256x256xf32>) -> tensor<1x1835008xf32>
+    %o1 = "onnx.Reshape"(%o0, %s_4d) : (tensor<1x1835008xf32>, tensor<4xi64>) -> tensor<1x28x256x256xf32>
+    %o2 = "onnx.Identity"(%o1) : (tensor<1x28x256x256xf32>) -> tensor<1x28x256x256xf32>
+    return %o2 : tensor<1x28x256x256xf32>
+  }
+}
+
+// -----
+
+// Just above threshold (~65.3 us gain, 6 us casts -> ~59.3 us net >= 50 us):
+// wrapping the same region in zero-copy views still selects f16, with one cast
+// down before the input views and one cast up after the output views.
+// CHECK-LABEL: func.func @reshape_chain_above_threshold_with_views
+// CHECK: %[[R0:.*]] = "onnx.Relu"(%{{.*}}) : (tensor<1x32x256x256xf32>) -> tensor<1x32x256x256xf32>
+// CHECK: %[[H:.*]] = "onnx.Cast"(%[[R0]]) {to = f16} : (tensor<1x32x256x256xf32>) -> tensor<1x32x256x256xf16>
+// CHECK: %[[V0:.*]] = "onnx.Reshape"(%[[H]], %{{.*}}) : (tensor<1x32x256x256xf16>, tensor<3xi64>) -> tensor<1x32x65536xf16>
+// CHECK: %[[V1:.*]] = "onnx.Reshape"(%[[V0]], %{{.*}}) : (tensor<1x32x65536xf16>, tensor<4xi64>) -> tensor<1x32x256x256xf16>
+// CHECK: %[[C:.*]] = "onnx.Conv"(%[[V1]], %{{.*}}) {{.*}} -> tensor<1x32x256x256xf16>
+// CHECK: %[[O0:.*]] = "onnx.Flatten"(%[[C]]) {axis = 1 : si64} : (tensor<1x32x256x256xf16>) -> tensor<1x2097152xf16>
+// CHECK: %[[O1:.*]] = "onnx.Reshape"(%[[O0]], %{{.*}}) : (tensor<1x2097152xf16>, tensor<4xi64>) -> tensor<1x32x256x256xf16>
+// CHECK: %[[Y:.*]] = "onnx.Cast"(%[[O1]]) {to = f32} : (tensor<1x32x256x256xf16>) -> tensor<1x32x256x256xf32>
+// CHECK-NOT: onnx.Cast
+// CHECK: return %[[Y]]
+module {
+  func.func @reshape_chain_above_threshold_with_views(%x: tensor<1x32x256x256xf32>) -> tensor<1x32x256x256xf32> {
+    %s = "onnx.Constant"() {value = dense<0.1> : tensor<f32>} : () -> tensor<f32>
+    %z = "onnx.Constant"() {value = dense<0> : tensor<i8>} : () -> tensor<i8>
+    %wf = "onnx.Constant"() {value = dense<0.5> : tensor<32x32x3x3xf32>} : () -> tensor<32x32x3x3xf32>
+    %s_flat = "onnx.Constant"() {value = dense<[1, 32, 65536]> : tensor<3xi64>} : () -> tensor<3xi64>
+    %s_4d = "onnx.Constant"() {value = dense<[1, 32, 256, 256]> : tensor<4xi64>} : () -> tensor<4xi64>
+    %q = "onnx.QuantizeLinear"(%x, %s, %z) : (tensor<1x32x256x256xf32>, tensor<f32>, tensor<i8>) -> tensor<1x32x256x256xi8>
+    %dq = "onnx.DequantizeLinear"(%q, %s, %z) : (tensor<1x32x256x256xi8>, tensor<f32>, tensor<i8>) -> tensor<1x32x256x256xf32>
+    %r0 = "onnx.Relu"(%dq) : (tensor<1x32x256x256xf32>) -> tensor<1x32x256x256xf32>
+    %v0 = "onnx.Reshape"(%r0, %s_flat) : (tensor<1x32x256x256xf32>, tensor<3xi64>) -> tensor<1x32x65536xf32>
+    %v1 = "onnx.Reshape"(%v0, %s_4d) : (tensor<1x32x65536xf32>, tensor<4xi64>) -> tensor<1x32x256x256xf32>
+    %c = "onnx.Conv"(%v1, %wf) {kernel_shape = [3, 3], strides = [1, 1], pads = [1, 1, 1, 1], dilations = [1, 1], group = 1 : i64} : (tensor<1x32x256x256xf32>, tensor<32x32x3x3xf32>) -> tensor<1x32x256x256xf32>
+    %o0 = "onnx.Flatten"(%c) {axis = 1 : si64} : (tensor<1x32x256x256xf32>) -> tensor<1x2097152xf32>
+    %o1 = "onnx.Reshape"(%o0, %s_4d) : (tensor<1x2097152xf32>, tensor<4xi64>) -> tensor<1x32x256x256xf32>
+    return %o1 : tensor<1x32x256x256xf32>
   }
 }

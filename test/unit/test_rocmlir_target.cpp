@@ -204,7 +204,6 @@ void testArtifactTargetFromOptions() {
   setEnv("ROCK_ARCH", "gfx9999");
   setEnv("HIPDNN_EP_ROCMLIR", nullptr);
   setEnv("HIPDNN_EP_ROCMLIR_AUTOTUNE", nullptr);
-  setEnv("HIPDNN_EP_ROCMLIR_PRECISION", nullptr);
 
   expectEq(rocMlirArtifactTargetFor(
                resolveRocMlirSettings(std::nullopt, std::nullopt), &twentyCU),
@@ -239,7 +238,6 @@ void testArtifactTargetFromOptions() {
   setEnv("HIPDNN_EP_ROCMLIR_AUTOTUNE", nullptr);
 
   // fp16 compute is a different artifact; fp32 keeps today's key.
-  setEnv("HIPDNN_EP_ROCMLIR_PRECISION", nullptr);
   expectEq(rocMlirArtifactTargetFor(resolveRocMlirSettings(std::string("1"),
                                                            std::nullopt,
                                                            std::string("fp16")),
@@ -270,6 +268,7 @@ void testArtifactTargetFromOptions() {
 } // namespace
 
 int main() {
+  setEnv("HIPDNN_EP_ROCMLIR_PRECISION", nullptr);
   testSelectNumCU();
   testResolveNumCU();
   testArtifactTarget();

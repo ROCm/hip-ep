@@ -78,6 +78,7 @@
 #include <cstdint>
 #include <cstring>
 #include <optional>
+#include <utility>
 #include <vector>
 
 #define DEBUG_TYPE "onnx-fp16-compute"
@@ -133,6 +134,15 @@ constexpr llvm::StringLiteral kPointwise[] = {
 constexpr llvm::StringLiteral kLayout[] = {"onnx.Reshape", "onnx.Transpose",
                                            "onnx.Squeeze", "onnx.Unsqueeze",
                                            "onnx.Flatten", "onnx.Identity"};
+
+// Zero-copy view ops: contiguous metadata reinterpretations of operand 0 that
+// lower without moving data (collapse/expand shape, or direct forwarding for
+// Identity). They earn no bandwidth saving and alias operand 0 for boundary
+// cast tracking in the QDQ cost model. Transpose lowers to hip.transpose and
+// is intentionally excluded.
+constexpr llvm::StringLiteral kZeroCopyViews[] = {
+    "onnx.Reshape", "onnx.Squeeze", "onnx.Unsqueeze", "onnx.Flatten",
+    "onnx.Identity"};
 
 // Ops that only read the shape of their operand: an f16 operand is left as is.
 constexpr llvm::StringLiteral kShapeReaders[] = {"onnx.Shape", "onnx.Size"};
@@ -241,6 +251,7 @@ public:
     llvm::SmallVector<Operation *> ops;
     for (Operation &op : func.getBody().front())
       ops.push_back(&op);
+    pinMetadataSlices(ops);
     if (qdq) {
       pinQdqNeighbours(ops);
       dry = true;
@@ -276,7 +287,7 @@ private:
   // wantsHalf memo.
   llvm::DenseMap<Value, bool> wanted;
 
-  // QDQ modules. Ops that never convert: the Q / DQ ops and their neighbours.
+  // Ops pinned to f32: metadata slices (all graphs) and Q/DQ neighbours (QDQ).
   llvm::DenseSet<Operation *> pinned;
   llvm::DenseMap<Value, bool> feedsQ;
   // The dry run decides what converts without touching the IR: results that
@@ -497,6 +508,14 @@ private:
     llvm::SmallVector<unsigned> toHalf;
     for (auto [i, v] : llvm::enumerate(op->getOperands())) {
       Type type = v.getType();
+      // Resize keeps roi, scales and sizes untouched whatever X is; an
+      // already-half metadata operand must neither trigger hasHalf nor pass
+      // through unconverted.
+      if (name == "onnx.Resize" && i != 0) {
+        if (isHalf(v))
+          return false;
+        continue;
+      }
       if (isHalf(v)) {
         hasHalf = true;
         continue;
@@ -508,9 +527,6 @@ private:
           return false;
       }
       if (!isTensorOf(type, f32))
-        continue;
-      // Resize keeps roi and scales in f32 whatever X is.
-      if (name == "onnx.Resize" && i != 0)
         continue;
       toHalf.push_back(i);
     }
@@ -587,6 +603,58 @@ private:
     makeIsland(op);
   }
 
+  // Ops whose result does not depend on the float values of their operands:
+  // backward metadata pinning stops before them so shape-derived scales
+  // (e.g. Shape(conv) -> Cast -> Div -> Resize) do not pin the data path.
+  static bool isDataIndependent(Operation *op) {
+    llvm::StringRef name = op->getName().getStringRef();
+    return name == "onnx.Constant" || llvm::is_contained(kShapeReaders, name) ||
+           name == "onnx.RandomNormalLike" ||
+           name == "onnx.RandomUniformLike" || name == "onnx.EyeLike";
+  }
+
+  static bool isZeroCopyView(Operation *op) {
+    return op &&
+           llvm::is_contained(kZeroCopyViews, op->getName().getStringRef());
+  }
+
+  // Pin the backward slice of float metadata operands whose f16 rounding would
+  // change output dimensions or sampling (Resize roi/scales/sizes, Upsample
+  // scales, float Range start/limit/delta). Runs on all graphs before
+  // conversion, stopping at shape-only / data-independent ops.
+  void pinMetadataSlices(llvm::ArrayRef<Operation *> ops) {
+    llvm::SmallVector<Operation *> worklist;
+    auto enqueue = [&](Value v) {
+      Operation *def = v.getDefiningOp();
+      if (!def || def->getParentOp() != func.getOperation() ||
+          isDataIndependent(def))
+        return;
+      if (pinned.insert(def).second)
+        worklist.push_back(def);
+    };
+    for (Operation *op : ops) {
+      llvm::StringRef name = op->getName().getStringRef();
+      if (name == "onnx.Resize" || name == "onnx.Upsample") {
+        for (unsigned i = 1; i < op->getNumOperands(); ++i)
+          enqueue(op->getOperand(i));
+      } else if (name == "onnx.Range" && op->getNumResults() > 0 &&
+                 isTensorOf(op->getResult(0).getType(), f32)) {
+        for (Value v : op->getOperands())
+          enqueue(v);
+      }
+    }
+    while (!worklist.empty()) {
+      Operation *cur = worklist.pop_back_val();
+      llvm::StringRef name = cur->getName().getStringRef();
+      // CastLike's operand 1 is only a type donor, not data.
+      const unsigned limit = name == "onnx.CastLike"
+                                 ? std::min(1u, cur->getNumOperands())
+                                 : cur->getNumOperands();
+      for (unsigned i = 0; i < limit; ++i)
+        enqueue(cur->getOperand(i));
+    }
+  }
+
   //===--------------------------------------------------------------------===//
   // QDQ modules
   //===--------------------------------------------------------------------===//
@@ -635,24 +703,6 @@ private:
         pin |= toQ(v);
       if (pin)
         pinned.insert(op);
-    }
-    // Preserve f32 computation feeding Resize metadata (roi / scales) so
-    // rounding a computed scale in f16 cannot alter output dimensions.
-    llvm::SmallVector<Operation *> resizeWorklist;
-    for (Operation *op : ops) {
-      if (op->getName().getStringRef() != "onnx.Resize")
-        continue;
-      for (unsigned i = 1; i < op->getNumOperands(); ++i)
-        if (Operation *def = op->getOperand(i).getDefiningOp())
-          if (pinned.insert(def).second)
-            resizeWorklist.push_back(def);
-    }
-    while (!resizeWorklist.empty()) {
-      Operation *cur = resizeWorklist.pop_back_val();
-      for (Value operand : cur->getOperands())
-        if (Operation *def = operand.getDefiningOp())
-          if (pinned.insert(def).second)
-            resizeWorklist.push_back(def);
     }
   }
 
@@ -704,10 +754,14 @@ private:
 
   // Estimated seconds an anchor saves by running in f16: the larger of
   // compute and memory time, in f32 minus in f16. A tensor that crosses the
-  // region boundary through a cast is read or written in f32 either way (the
-  // cast fuses into the anchor or costs its own pass), so it earns no memory
-  // saving; weights and tensors inside the region do.
-  double anchorGain(Operation *op) {
+  // region boundary through a cast (possibly behind converted zero-copy views)
+  // is read or written in f32 either way (the cast fuses into the anchor or
+  // costs its own pass), so it earns no memory saving; weights and tensors
+  // inside the region do.
+  template <typename AliasRootFn>
+  double anchorGain(Operation *op, const AliasRootFn &aliasRoot,
+                    const llvm::DenseSet<Value> &downRoots,
+                    const llvm::DenseSet<Value> &upRoots) {
     double bytes32 = 0, bytes16 = 0;
     auto count = [&](Value v, bool boundary) {
       if (!isa<RankedTensorType>(v.getType()))
@@ -717,9 +771,9 @@ private:
       bytes16 += n * (boundary ? 4 : 2);
     };
     for (Value v : op->getOperands())
-      count(v, downSeen.count(v));
+      count(v, downRoots.count(aliasRoot(v)));
     for (Value v : op->getResults())
-      count(v, upSeen.count(v));
+      count(v, upRoots.count(aliasRoot(v)));
     const double flops = anchorFlops(op);
     return std::max(flops * kF32SecPerFlop, bytes32 / kBandwidth) -
            std::max(flops * kF16SecPerFlop, bytes16 / kBandwidth);
@@ -728,18 +782,21 @@ private:
   // A converted pointwise or layout op moves half the bytes of its f32 form,
   // except at the region boundary (see anchorGain). Zero-copy view ops do not
   // move data, so they contribute no bandwidth saving.
-  double pointwiseGain(Operation *op) {
-    llvm::StringRef name = op->getName().getStringRef();
-    if (name == "onnx.Reshape" || name == "onnx.Squeeze" ||
-        name == "onnx.Unsqueeze" || name == "onnx.Flatten")
+  template <typename AliasRootFn>
+  double pointwiseGain(Operation *op, const AliasRootFn &aliasRoot,
+                       const llvm::DenseSet<Value> &downRoots,
+                       const llvm::DenseSet<Value> &upRoots) {
+    if (isZeroCopyView(op))
       return 0.0;
     double bytes = 0;
-    for (Value v : op->getOperands())
-      if (isa<RankedTensorType>(v.getType()) && !downSeen.count(v) &&
-          !isConstant(v))
+    for (Value v : op->getOperands()) {
+      Value root = aliasRoot(v);
+      if (isa<RankedTensorType>(v.getType()) && !downRoots.count(root) &&
+          !isConstant(root))
         bytes += numElems(v.getType()) * 2;
+    }
     for (Value v : op->getResults())
-      if (isa<RankedTensorType>(v.getType()) && !upSeen.count(v))
+      if (isa<RankedTensorType>(v.getType()) && !upRoots.count(aliasRoot(v)))
         bytes += numElems(v.getType()) * 2;
     return bytes / kBandwidth;
   }
@@ -771,6 +828,20 @@ private:
       }
     llvm::DenseSet<Operation *> convertedSet(converted.begin(),
                                              converted.end());
+    auto aliasRoot = [&](Value v) {
+      while (Operation *def = v.getDefiningOp()) {
+        if (!isZeroCopyView(def) || !convertedSet.count(def) ||
+            def->getNumOperands() == 0)
+          break;
+        v = def->getOperand(0);
+      }
+      return v;
+    };
+    llvm::DenseSet<Value> downRoots, upRoots;
+    for (Value v : downCasts)
+      downRoots.insert(aliasRoot(v));
+    for (Value v : upCasts)
+      upRoots.insert(aliasRoot(v));
     struct Region {
       double gain = 0, cost = 0;
       llvm::SmallVector<Operation *> ops;
@@ -780,19 +851,27 @@ private:
       Region &r = regions[find(op)];
       r.ops.push_back(op);
       if (llvm::is_contained(kAnchors, op->getName().getStringRef()))
-        r.gain += anchorGain(op);
+        r.gain += anchorGain(op, aliasRoot, downRoots, upRoots);
       else
-        r.gain += pointwiseGain(op);
+        r.gain += pointwiseGain(op, aliasRoot, downRoots, upRoots);
     }
+    llvm::DenseSet<std::pair<Operation *, Value>> downCounted;
     for (Value v : downCasts) {
-      llvm::SmallPtrSet<Operation *, 4> seen;
+      Value root = aliasRoot(v);
       for (Operation *user : v.getUsers())
-        if (convertedSet.count(user) && seen.insert(find(user)).second)
-          regions[find(user)].cost += castCost(v);
+        if (convertedSet.count(user)) {
+          Operation *region = find(user);
+          if (downCounted.insert({region, root}).second)
+            regions[region].cost += castCost(v);
+        }
     }
+    llvm::DenseSet<std::pair<Operation *, Value>> upCounted;
     for (Value v : upCasts)
-      if (Operation *def = v.getDefiningOp(); def && convertedSet.count(def))
-        regions[find(def)].cost += castCost(v);
+      if (Operation *def = v.getDefiningOp(); def && convertedSet.count(def)) {
+        Operation *region = find(def);
+        if (upCounted.insert({region, aliasRoot(v)}).second)
+          regions[region].cost += castCost(v);
+      }
     double keptGain = 0, total = 0;
     for (Operation *op : ops)
       if (llvm::is_contained(kAnchors, op->getName().getStringRef()))
