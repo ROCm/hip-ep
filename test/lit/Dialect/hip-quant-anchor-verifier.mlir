@@ -138,6 +138,19 @@ func.func @quant_matmul_batches(%ctx: !hip.context, %a: tensor<2x4x3xi8>,
 
 // -----
 
+func.func @quant_matmul_batches_dynamic(%ctx: !hip.context,
+                                        %a: tensor<?x4x3xi8>,
+                                        %b: tensor<2x3x5xi8>,
+                                        %e: tensor<3x4x5xi32>)
+    -> tensor<3x4x5xi32> {
+  // expected-error @+1 {{batch dimensions must agree}}
+  %r = hip.quant_matmul(%ctx) ins(%a, %b : tensor<?x4x3xi8>, tensor<2x3x5xi8>)
+         outs(%e : tensor<3x4x5xi32>) : tensor<3x4x5xi32>
+  return %r : tensor<3x4x5xi32>
+}
+
+// -----
+
 func.func @quant_matmul_rank(%ctx: !hip.context, %a: tensor<4x3xi8>,
                              %b: tensor<2x3x5xi8>, %e: tensor<4x5xi32>)
     -> tensor<4x5xi32> {

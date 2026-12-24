@@ -449,3 +449,109 @@ func.func @main_graph(%ctx: !hip.context, %x: tensor<4x8xi8>, %w: tensor<8x0xi8>
           saturate = 1 : i64} : tensor<4x0xi8>
   return %y : tensor<4x0xi8>
 }
+
+// -----
+
+// A scale whose byte dequantize can overflow f32 (255 * 1e38 -> +inf) keeps
+// the float matmul even when a_scale * b_scale (100.0) is finite.
+
+// CHECK: hip.matmul(
+// CHECK-NOT: hip.quant_matmul
+func.func @main_graph(%ctx: !hip.context, %x: tensor<4x8xi8>)
+    -> tensor<4x6xi8> {
+  %w = hip.constant {value = dense<1> : tensor<8x6xi8>} : tensor<8x6xi8>
+  %as = hip.constant {value = dense<1.0e+38> : tensor<f32>} : tensor<f32>
+  %az = hip.constant {value = dense<0> : tensor<i8>} : tensor<i8>
+  %ae = tensor.empty() : tensor<4x8xf32>
+  %ad = hip.dequantize_linear(%ctx) ins(%x, %as : tensor<4x8xi8>, tensor<f32>)
+          zero_point(%az : tensor<i8>) outs(%ae : tensor<4x8xf32>)
+          {axis = 1 : i64, block_size = 0 : i64} : tensor<4x8xf32>
+  %bs = hip.constant {value = dense<1.0e-36> : tensor<f32>} : tensor<f32>
+  %bz = hip.constant {value = dense<0> : tensor<i8>} : tensor<i8>
+  %be = tensor.empty() : tensor<8x6xf32>
+  %bd = hip.dequantize_linear(%ctx) ins(%w, %bs : tensor<8x6xi8>, tensor<f32>)
+          zero_point(%bz : tensor<i8>) outs(%be : tensor<8x6xf32>)
+          {axis = 1 : i64, block_size = 0 : i64} : tensor<8x6xf32>
+  %ge = tensor.empty() : tensor<4x6xf32>
+  %g = hip.matmul(%ctx) ins(%ad, %bd : tensor<4x8xf32>, tensor<8x6xf32>)
+         outs(%ge : tensor<4x6xf32>) : tensor<4x6xf32>
+  %ys = hip.constant {value = dense<0.25> : tensor<f32>} : tensor<f32>
+  %yz = hip.constant {value = dense<0> : tensor<i8>} : tensor<i8>
+  %ye = tensor.empty() : tensor<4x6xi8>
+  %y = hip.quantize_linear(%ctx) ins(%g, %ys : tensor<4x6xf32>, tensor<f32>)
+         zero_point(%yz : tensor<i8>) outs(%ye : tensor<4x6xi8>)
+         {axis = 1 : i64, block_size = 0 : i64, precision = 0 : i64,
+          saturate = 1 : i64} : tensor<4x6xi8>
+  return %y : tensor<4x6xi8>
+}
+
+// -----
+
+// The same rank-2 i8 matmul with normal scales converts to hip.quant_matmul.
+
+// CHECK-LABEL: func.func @mlir_{{[a-z0-9_]+}}
+// CHECK: hip.quant_matmul(%{{.*}}) ins(%{{.*}}, %{{.*}} : tensor<4x8xi8>, tensor<8x6xi8>) outs(%{{.*}} : tensor<4x6xi32>)
+// CHECK-LABEL: func.func @main_graph
+// CHECK-NOT: hip.matmul
+// CHECK: hip.rocmlir
+func.func @main_graph(%ctx: !hip.context, %x: tensor<4x8xi8>)
+    -> tensor<4x6xi8> {
+  %w = hip.constant {value = dense<1> : tensor<8x6xi8>} : tensor<8x6xi8>
+  %as = hip.constant {value = dense<0.5> : tensor<f32>} : tensor<f32>
+  %az = hip.constant {value = dense<0> : tensor<i8>} : tensor<i8>
+  %ae = tensor.empty() : tensor<4x8xf32>
+  %ad = hip.dequantize_linear(%ctx) ins(%x, %as : tensor<4x8xi8>, tensor<f32>)
+          zero_point(%az : tensor<i8>) outs(%ae : tensor<4x8xf32>)
+          {axis = 1 : i64, block_size = 0 : i64} : tensor<4x8xf32>
+  %bs = hip.constant {value = dense<0.25> : tensor<f32>} : tensor<f32>
+  %bz = hip.constant {value = dense<0> : tensor<i8>} : tensor<i8>
+  %be = tensor.empty() : tensor<8x6xf32>
+  %bd = hip.dequantize_linear(%ctx) ins(%w, %bs : tensor<8x6xi8>, tensor<f32>)
+          zero_point(%bz : tensor<i8>) outs(%be : tensor<8x6xf32>)
+          {axis = 1 : i64, block_size = 0 : i64} : tensor<8x6xf32>
+  %ge = tensor.empty() : tensor<4x6xf32>
+  %g = hip.matmul(%ctx) ins(%ad, %bd : tensor<4x8xf32>, tensor<8x6xf32>)
+         outs(%ge : tensor<4x6xf32>) : tensor<4x6xf32>
+  %ys = hip.constant {value = dense<0.25> : tensor<f32>} : tensor<f32>
+  %yz = hip.constant {value = dense<0> : tensor<i8>} : tensor<i8>
+  %ye = tensor.empty() : tensor<4x6xi8>
+  %y = hip.quantize_linear(%ctx) ins(%g, %ys : tensor<4x6xf32>, tensor<f32>)
+         zero_point(%yz : tensor<i8>) outs(%ye : tensor<4x6xi8>)
+         {axis = 1 : i64, block_size = 0 : i64, precision = 0 : i64,
+          saturate = 1 : i64} : tensor<4x6xi8>
+  return %y : tensor<4x6xi8>
+}
+
+// -----
+
+// An overflowing scale on the second operand also keeps a batched activation
+// matmul on the float path even when a_scale * b_scale is finite.
+
+// CHECK: hip.matmul(
+// CHECK-NOT: hip.quant_matmul
+func.func @main_graph(%ctx: !hip.context, %x: tensor<2x3x4x8xi8>, %w: tensor<2x3x8x5xi8>)
+    -> tensor<2x3x4x5xi8> {
+  %as = hip.constant {value = dense<1.0e-36> : tensor<f32>} : tensor<f32>
+  %az = hip.constant {value = dense<0> : tensor<i8>} : tensor<i8>
+  %ae = tensor.empty() : tensor<2x3x4x8xf32>
+  %ad = hip.dequantize_linear(%ctx) ins(%x, %as : tensor<2x3x4x8xi8>, tensor<f32>)
+          zero_point(%az : tensor<i8>) outs(%ae : tensor<2x3x4x8xf32>)
+          {axis = 1 : i64, block_size = 0 : i64} : tensor<2x3x4x8xf32>
+  %bs = hip.constant {value = dense<1.0e+38> : tensor<f32>} : tensor<f32>
+  %bz = hip.constant {value = dense<0> : tensor<i8>} : tensor<i8>
+  %be = tensor.empty() : tensor<2x3x8x5xf32>
+  %bd = hip.dequantize_linear(%ctx) ins(%w, %bs : tensor<2x3x8x5xi8>, tensor<f32>)
+          zero_point(%bz : tensor<i8>) outs(%be : tensor<2x3x8x5xf32>)
+          {axis = 1 : i64, block_size = 0 : i64} : tensor<2x3x8x5xf32>
+  %ge = tensor.empty() : tensor<2x3x4x5xf32>
+  %g = hip.matmul(%ctx) ins(%ad, %bd : tensor<2x3x4x8xf32>, tensor<2x3x8x5xf32>)
+         outs(%ge : tensor<2x3x4x5xf32>) : tensor<2x3x4x5xf32>
+  %ys = hip.constant {value = dense<0.25> : tensor<f32>} : tensor<f32>
+  %yz = hip.constant {value = dense<0> : tensor<i8>} : tensor<i8>
+  %ye = tensor.empty() : tensor<2x3x4x5xi8>
+  %y = hip.quantize_linear(%ctx) ins(%g, %ys : tensor<2x3x4x5xf32>, tensor<f32>)
+         zero_point(%yz : tensor<i8>) outs(%ye : tensor<2x3x4x5xi8>)
+         {axis = 1 : i64, block_size = 0 : i64, precision = 0 : i64,
+          saturate = 1 : i64} : tensor<2x3x4x5xi8>
+  return %y : tensor<2x3x4x5xi8>
+}

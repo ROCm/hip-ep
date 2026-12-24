@@ -792,6 +792,15 @@ std::optional<DequantizedMatMulPlan> planDequantizedMatMul(Operation *op) {
       (rank != 2 || static_cast<int64_t>(bScales.size()) != n ||
        axis != (transB ? 0 : 1)))
     return std::nullopt;
+  // A byte dequantize computes (q - zp) * scale with |q - zp| <= 255 for both
+  // i8 and ui8; keep scales that can overflow f32 on the float path instead of
+  // folding them into a finite aScale * bScale product.
+  auto canOverflowByteDequant = [](float scale) {
+    return !std::isfinite(scale * 255.0f);
+  };
+  if (canOverflowByteDequant(*aScale.getValues<float>().begin()) ||
+      llvm::any_of(bScales, canOverflowByteDequant))
+    return std::nullopt;
 
   DequantizedMatMulPlan plan;
   plan.a = aDq.getInput();
@@ -850,16 +859,6 @@ std::optional<DequantizedMatMulPlan> planDequantizedMatMul(Operation *op) {
           RankedTensorType::get({1, n}, IntegerType::get(op->getContext(), 32)),
           ArrayRef<int32_t>(correction));
   }
-  auto canOverflowByteDequant = [](DenseElementsAttr attr) {
-    for (const llvm::APFloat &val : attr.getValues<llvm::APFloat>()) {
-      float f = val.convertToFloat();
-      if (!std::isfinite(f * 255.0f))
-        return true;
-    }
-    return false;
-  };
-  if (canOverflowByteDequant(aScale) || canOverflowByteDequant(bScales))
-    return std::nullopt;
   auto unitScale = DenseElementsAttr::get(
       RankedTensorType::get({}, Float32Type::get(op->getContext())), 1.0f);
   plan.multiplier = getRequantMultiplier(aScale, bScales, unitScale, {1, n});
