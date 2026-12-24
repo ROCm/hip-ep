@@ -6,6 +6,10 @@
     python update_lut.py compile   # json -> lut/<arch>.fb (needs flatc)
     python update_lut.py all
 
+Schema v5 stores every GemmTuneConfig geometry knob as uint16 (file
+identifier GEM3); `compact` migrates a v2/v3/v4 JSON table, `compile` refuses
+anything that is not v5.
+
 Schema v2 (plan.md §2): points are keyed on (phase, act_dtype, wts_dtype,
 trans_b) instead of v1's `type_bytes`, and cover four phases (Wmma / GemvNt /
 GemvNn / TiledFma) across three real dtypes (f16, bf16, f32) instead of one
@@ -54,7 +58,7 @@ SHAPES = ROOT / "shapes" / "gemm_shapes.csv"
 sys.path.insert(0, str(COMMON))
 from dtype import NAME_TO_VALUE  # noqa: E402  (see autotune/common/dtype.py)
 
-SCHEMA_VERSION = 4
+SCHEMA_VERSION = 5
 KERNEL_ABI = "gemm-v3"
 
 PHASES = ("Wmma", "GemvNt", "GemvNn", "TiledFma")
@@ -433,6 +437,8 @@ def cmd_build(args) -> int:
         print(f"[build] {len(pool)} distinct configs exceeds the uint16 "
               f"config index", file=sys.stderr)
         return 1
+    for c in pool:
+        check_config(c)
 
     doc = {
         "schema_version": SCHEMA_VERSION,
@@ -507,7 +513,7 @@ def cmd_compact(args) -> int:
     dst = Path(args.out) if args.out else src
     with open(src, encoding="utf-8") as f:
         doc = json.load(f)
-    if doc.get("schema_version") not in (2, 3, SCHEMA_VERSION):
+    if doc.get("schema_version") not in (2, 3, 4, SCHEMA_VERSION):
         print(f"[compact] unsupported schema_version={doc.get('schema_version')}", file=sys.stderr)
         return 1
     if len(doc.get("configs", [])) > 65536:
@@ -520,6 +526,8 @@ def cmd_compact(args) -> int:
         point.setdefault("out_dtype", point["act_dtype"])
         for field in ("batch_count", "a_group", "b_group"):
             point.setdefault(field, 1)
+    for c in doc.get("configs", []):
+        check_config(c)
     doc["points"] = compact_points(doc.get("points", []))
     with open(dst, "w", encoding="utf-8") as f:
         json.dump(doc, f, indent=1, sort_keys=False)
@@ -542,6 +550,22 @@ def cmd_compile(args) -> int:
         # config's JSON omits `family` (0, the former padding byte), so give
         # flatc an explicit copy. The table on disk stays unchanged.
         doc = json.loads(lut_json.read_text(encoding="utf-8"))
+        # flatc would range-check the uint16 fields too, but a bool/float or
+        # an old-schema table must fail here with a clear message, and the
+        # version must be written explicitly (the schema default is 4).
+        if doc.get("schema_version") != SCHEMA_VERSION or \
+                doc.get("kernel_abi") != KERNEL_ABI:
+            print(f"[compile] {lut_json} is schema "
+                  f"{doc.get('schema_version')}/{doc.get('kernel_abi')}, "
+                  f"expected {SCHEMA_VERSION}/{KERNEL_ABI}; run compact to "
+                  f"migrate it", file=sys.stderr)
+            return 1
+        try:
+            for c in doc.get("configs", []):
+                check_config(c)
+        except ValueError as error:
+            print(f"[compile] {error}", file=sys.stderr)
+            return 1
         for c in doc.get("configs", []):
             c.setdefault("family", 0)
         source = Path(tmp) / lut_json.name
@@ -573,21 +597,39 @@ import ut_rank_tools
 import ut_lut_from_table
 
 
+# Schema v5 stores every GemmTuneConfig geometry knob as uint16. `family` may
+# be omitted on legacy configs (0). Representable is not legal: the runtime
+# config tables still reject geometries they do not contain.
+CONFIG_KNOBS = ("bm16", "bn16", "swizzle", "wt_m", "wt_n", "bk", "split_k",
+                "threads", "tile_n", "family")
+
+
+def check_config(c):
+    if c.get("kind") not in ("Wmma", "Gemv", "TiledFma"):
+        raise ValueError("unsupported GEMM config kind")
+    unknown = set(c) - {"kind", *CONFIG_KNOBS}
+    if unknown:
+        raise ValueError("unknown GEMM config field: " + ", ".join(sorted(unknown)))
+    for field in CONFIG_KNOBS:
+        if field not in c:
+            if field == "family":
+                continue
+            raise ValueError("GEMM config field missing: " + field)
+        value = c[field]
+        # bool is an int subclass; a JSON true/false is never a geometry value.
+        if isinstance(value, bool) or not isinstance(value, int) or \
+                not 0 <= value <= 65535:
+            raise ValueError("GEMM config field %s=%r is not a uint16" %
+                             (field, value))
+
+
 def check_rank_table(doc):
     if doc.get("schema_version") != SCHEMA_VERSION or doc.get("kernel_abi") != KERNEL_ABI:
         raise ValueError("unsupported GEMM schema/kernel ABI")
     if len(doc["configs"]) > 65536:
         raise ValueError("GEMM config index exceeds uint16")
     for c in doc["configs"]:
-        if c["kind"] not in ("Wmma", "Gemv", "TiledFma"):
-            raise ValueError("unsupported GEMM config kind")
-        for field in ("bm16", "bn16", "swizzle", "wt_m", "wt_n", "bk", "split_k", "tile_n"):
-            if not isinstance(c[field], int) or not 0 <= c[field] <= 255:
-                raise ValueError("GEMM geometry field exceeds uint8: " + field)
-        if not isinstance(c["threads"], int) or not 0 <= c["threads"] <= 65535:
-            raise ValueError("GEMM threads exceeds uint16")
-        if not isinstance(c.get("family", 0), int) or not 0 <= c.get("family", 0) <= 255:
-            raise ValueError("GEMM config family exceeds uint8")
+        check_config(c)
     for p in [*doc["points"], *doc.get("fallbacks", [])]:
         if not isinstance(p["config"], int) or not 0 <= p["config"] < len(doc["configs"]):
             raise ValueError("GEMM config index outside pool")

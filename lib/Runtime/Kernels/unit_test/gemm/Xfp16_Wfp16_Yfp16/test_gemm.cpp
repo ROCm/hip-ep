@@ -83,6 +83,33 @@ using Output = Elem;
 static float outputFloat(Output v) { return toFloat(v); }
 static Output outputFromFloat(float v) { return fromFloat(v); }
 
+#include "gemm_reference.h"
+
+// Reference source (README.md, "Reference packets"). Unset: the leaf computes
+// the FP32 reference itself. "write:<dir>": it also stores the reference as a
+// packet; with HIPDNN_UT_GEMM_REFERENCE_ONLY=1 it stops there (no GPU work).
+// "read:<dir>": it loads the packet written for this exact case and inputs by
+// reference_producer on another host; a missing or mismatched packet fails
+// the case instead of falling back to a local reference.
+struct ReferenceSource { char mode = 0; std::string dir; bool only = false; };
+static const ReferenceSource& referenceSource() {
+  static const ReferenceSource source = [] {
+    ReferenceSource r;
+    const char* v = std::getenv("HIPDNN_UT_GEMM_REFERENCE");
+    if (!v || !*v) return r;
+    const std::string s = v;
+    if (s.rfind("read:", 0) == 0) r.mode = 'r';
+    else if (s.rfind("write:", 0) == 0) r.mode = 'w';
+    else throw std::invalid_argument("HIPDNN_UT_GEMM_REFERENCE must be read:<dir> or write:<dir>");
+    r.dir = s.substr(s.find(':') + 1);
+    if (r.dir.empty()) throw std::invalid_argument("HIPDNN_UT_GEMM_REFERENCE: empty directory");
+    const char* only = std::getenv("HIPDNN_UT_GEMM_REFERENCE_ONLY");
+    r.only = r.mode == 'w' && only && std::strcmp(only, "1") == 0;
+    return r;
+  }();
+  return source;
+}
+
 namespace hipdnn_ep_test {
 inline int resolveCoverageTier(int argc, char** argv, int default_tier = 3) {
   int tier = default_tier;
@@ -349,20 +376,13 @@ static std::string capture_selected_config(const char* tune_key, Fn&& launch) {
   return selected;
 }
 
-struct Case {
-  int m, n, k, ta, tb, c0, c1;
-  float alpha, beta;
-  const char* phase;
-  int batches = 1, a_group = 1, b_group = 1;
-  int64_t sa = -1, sb = -1, sc = -1, sy = -1;
-};
 
 // Route cases. The general family (hip/gemm_general_impl.h) serves a call only
 // from an exact point of the embedded LUT (config family >= 1) or the fixed
 // transposed-A list, never from a nearest point, and only for beta == 0 or a
 // beta == 1 row-broadcast C [1,N]. It logs
 // "[gemm] general final ... -> cfg=<id> family=<f>" (see generalFamily).
-// `family` is the general family the call must take (1..10), or 0 when it
+// `family` is the general family the call must take (1..11), or 0 when it
 // must stay on the existing routes. `bias`: 0 none, 1 beta = 1 with C [1,N]
 // (the fused general-family bias), 2 beta = 0.5 with C [1,N], 3 beta = 1
 // with a full C [M,N]. Every case also passes the full CPU check.
@@ -427,93 +447,11 @@ static RouteMode routeMode(std::string& why) {
   return mode;
 }
 
-static Case normalizedCase(Case t) {
-  if (t.m <= 0 || t.n <= 0 || t.k < 0 || t.ta < 0 || t.ta > 1 ||
-      t.tb < 0 || t.tb > 1 || t.batches < 1 || t.batches > 65535 ||
-      t.a_group < 1 || t.b_group < 1 || t.batches % t.a_group ||
-      t.batches % t.b_group || t.sa < -1 || t.sb < -1 || t.sc < -1 ||
-      t.sy < -1 || !std::isfinite(t.alpha) || !std::isfinite(t.beta))
-    throw std::invalid_argument("GEMM: invalid dimensions, groups, strides or scales");
-  if (t.c1 == -1) t.c1 = t.n;
-  if ((t.c0 != 1 && t.c0 != t.m) || (t.c1 != 1 && t.c1 != t.n))
-    throw std::invalid_argument("GEMM: invalid C broadcast");
-  if (t.sa < 0) t.sa = int64_t(t.m) * t.k;
-  if (t.sb < 0) t.sb = int64_t(t.n) * t.k;
-  if (t.sc < 0) t.sc = int64_t(t.c0) * t.c1;
-  if (t.sy < 0) t.sy = int64_t(t.m) * t.n;
-  if (t.batches > 1 && t.sy < int64_t(t.m) * t.n)
-    throw std::invalid_argument("GEMM: overlapping output batches");
-  return t;
-}
-
-static size_t operandCount(int batches, int group, int64_t stride,
-                           uint64_t matrix, size_t element) {
-  const uint64_t last = uint64_t(batches / group - 1);
-  const uint64_t limit = uint64_t(PTRDIFF_MAX) / element;
-  if (matrix > limit || (last && uint64_t(stride) > (limit - matrix) / last))
-    throw std::invalid_argument("GEMM: operand extent overflow");
-  return size_t(last * uint64_t(stride) + matrix);
-}
-
-static void cpuReference(const std::vector<float>& a, const std::vector<float>& b,
-                         const std::vector<float>& c, std::vector<float>& y,
-                         const Case& t) {
-  // Independent FP32 accumulators across output columns make NN references
-  // vectorizable without reassociating the reduction over K.
-  auto rows = [&](int64_t first, int64_t last) {
-    for (int64_t index = first; index < last; ++index) {
-      const int batch = int(index / t.m), row = int(index % t.m);
-      const size_t ao = size_t(batch / t.a_group) * t.sa;
-      const size_t bo = size_t(batch / t.b_group) * t.sb;
-      const size_t co = size_t(batch) * t.sc, yo = size_t(batch) * t.sy;
-      for (int j = 0; j < t.n; j += 16) {
-        float acc[16] = {};
-        const int width = std::min(16, t.n - j);
-        for (int kk = 0; kk < t.k; ++kk) {
-          const float av = a[ao + (t.ta ? size_t(kk)*t.m+row : size_t(row)*t.k+kk)];
-          for (int v = 0; v < width; ++v) {
-            const float bv = b[bo + (t.tb ? size_t(j+v)*t.k+kk : size_t(kk)*t.n+j+v)];
-            acc[v] += av * bv;
-          }
-        }
-        for (int v = 0; v < width; ++v) {
-          float value = t.alpha * acc[v];
-          if (t.beta != 0.0f)
-            value += t.beta * c[co + size_t(t.c0 == 1 ? 0 : row)*t.c1 + (t.c1 == 1 ? 0 : j+v)];
-          y[yo + size_t(row)*t.n+j+v] = value;
-        }
-      }
-    }
-  };
-  const int64_t total = int64_t(t.batches) * t.m;
-  const unsigned hw = std::thread::hardware_concurrency();
-  const unsigned threads = unsigned(std::min<int64_t>(hw ? hw : 4, total));
-  const int64_t chunk = (total + threads - 1) / threads;
-  std::vector<std::thread> pool;
-  for (unsigned i = 0; i < threads; ++i) {
-    const int64_t first = i * chunk, last = std::min(total, first + chunk);
-    if (first < last) pool.emplace_back(rows, first, last);
-  }
-  for (auto& thread : pool) thread.join();
-}
 
 static int runCase(const Case& raw, const hipdnn_ep_test::timing::RankRow* rank_row = nullptr,
                    int expect_family = -1) {
   const Case t = normalizedCase(raw);
-  std::ostringstream description;
-  description << "M" << t.m << "_N" << t.n << "_K" << t.k << "_ta" << t.ta << "_tb" << t.tb;
-  if (t.beta != 0) {
-    description << "_bias";
-    if (t.c0 != 1 || t.c1 != t.n) description << "_crows" << t.c0 << "_ccols" << t.c1;
-    if (t.beta != 1) description << "_beta" << std::setprecision(9) << t.beta;
-  }
-  if (t.alpha != 1) description << "_alpha" << std::setprecision(9) << t.alpha;
-  if (t.batches != 1 || t.a_group != 1 || t.b_group != 1)
-    description << "_B" << t.batches << "_ag" << t.a_group << "_bg" << t.b_group;
-  if (t.sa != int64_t(t.m)*t.k || t.sb != int64_t(t.n)*t.k ||
-      t.sc != int64_t(t.c0)*t.c1 || t.sy != int64_t(t.m)*t.n)
-    description << "_sa" << t.sa << "_sb" << t.sb << "_sc" << t.sc << "_sy" << t.sy;
-  const std::string shape = rank_row ? rank_row->shape : description.str();
+  const std::string shape = rank_row ? rank_row->shape : caseShape(t);
   hipdnn_ep_test::timing::CaseScope timing_case(
       (std::string("gemm/") + kLeafName).c_str(), shape.c_str(), "hip_gemm_strided_batched");
   const UtGemmShape rank_shape{t.m,t.n,t.k,t.ta,t.tb,kGemmDtype,t.c0,t.c1,t.alpha,t.beta,
@@ -540,17 +478,31 @@ static int runCase(const Case& raw, const hipdnn_ep_test::timing::RankRow* rank_
   const size_t yc = operandCount(t.batches,1,t.sy,uint64_t(t.m)*t.n,sizeof(Output));
   const float sentinel = -123.5f;
   constexpr size_t guardElements = 32, guardBytes = 64;
-  std::vector<float> af(ac),bf(bc),cf(cc),reference(yc,sentinel);
+  std::vector<float> reference(yc,sentinel);
   std::vector<Elem> a(ac),b(bc);
   std::vector<Output> c(cc),y(yc+2*guardElements,outputFromFloat(sentinel));
-  std::mt19937 rng(1234+t.m+t.n+t.k+t.ta+t.tb+t.batches);
-  std::uniform_real_distribution<float> dist(-0.5f,0.5f);
   // The reference consumes exactly the input/C bit patterns sent to the GPU.
-  for (size_t i=0;i<ac;++i) {a[i]=fromFloat(dist(rng));af[i]=toFloat(a[i]);}
-  for (size_t i=0;i<bc;++i) {b[i]=fromFloat(dist(rng));bf[i]=toFloat(b[i]);}
-  for (size_t i=0;i<cc;++i) {c[i]=outputFromFloat(dist(rng));cf[i]=outputFloat(c[i]);}
-  cpuReference(af,bf,cf,reference,t);
-  std::printf("CASE_CPU_READY leaf=%s shape=%s entries=%zu reference=full_represented_inputs\n",kLeafName,shape.c_str(),yc);
+  const ReferenceSource& source = referenceSource();
+  if (source.mode == 'r') {
+    generateInputs(t,a,b,c,nullptr,nullptr,nullptr,fromFloat,toFloat,outputFromFloat,outputFloat);
+    const uint64_t inputs = inputDigest(a,b,c);
+    const std::string path = packetPath(source.dir,kLeafName,t);
+    std::string digest;
+    readPacket(path,packetHeader(kLeafName,t,ac,bc,cc,yc,inputs),reference,digest);
+    std::printf("CASE_CPU_READY leaf=%s shape=%s entries=%zu reference=packet inputs=%016llx reference_digest=%s\n",
+                kLeafName,shape.c_str(),yc,(unsigned long long)inputs,digest.c_str());
+  } else {
+    std::vector<float> af(ac),bf(bc),cf(cc);
+    generateInputs(t,a,b,c,&af,&bf,&cf,fromFloat,toFloat,outputFromFloat,outputFloat);
+    cpuReference(af,bf,cf,reference,t);
+    if (source.mode == 'w') {
+      writePacket(packetPath(source.dir,kLeafName,t),
+                  packetHeader(kLeafName,t,ac,bc,cc,yc,inputDigest(a,b,c)),reference);
+      std::printf("CASE_REFERENCE_WRITTEN leaf=%s shape=%s\n",kLeafName,shape.c_str());
+      if (source.only) { std::fflush(stdout); return 0; }
+    }
+    std::printf("CASE_CPU_READY leaf=%s shape=%s entries=%zu reference=full_represented_inputs\n",kLeafName,shape.c_str(),yc);
+  }
   std::fflush(stdout);
 
   hipdnn_ep_test::GpuExecutionScope execution([] {
@@ -677,6 +629,8 @@ static const RouteCase kRoutes[] = {
     {125, 128, 2880, 0, 0, 1, 1, 1, 1, 1, "gen-wmma-bias"},     // G02 gpt-oss router + C [1,N]
     {1, 128, 2880, 0, 0, 1, 1, 0, 2, 1, "gen-gemv"},            // G01 gpt-oss router decode
     {1, 288, 4096, 0, 0, 1, 1, 0, 9, 1, "gen-gemvs"},           // G06 Step-3.5 router decode
+    {1, 512, 2048, 0, 0, 1, 1, 0, 2, 1, "gen-gemv-w64"},        // Llama-3.2-1B decode (64-column GEMV)
+    {1, 1, 3072, 0, 0, 1, 1, 0, 11, 1, "gen-dot"},              // decode N = 1 (dot product)
     {252, 2560, 768, 0, 0, 1, 1, 0, 7, 1, "gen-wmma2"},           // G22 Gemma-4-E4B
     {252, 768, 2268, 1, 0, 1, 1, 0, 7, 1, "gen-wmma2-ta"},      // G43 Gemma-4-E4B transposed A
     {7664, 128, 2880, 0, 0, 1, 1, 0, 8, 1, "gen-nnl"},             // G04 gpt-oss router
@@ -684,6 +638,12 @@ static const RouteCase kRoutes[] = {
     {125, 128, 2880, 0, 0, 1, 1, 3, 0, 1, "gate-full-c"},       // full C [M,N] is not fused
     {1, 128, 2880, 0, 0, 1, 1, 1, 2, 2, "gen-gemv-bias"},
     {1, 288, 4096, 0, 0, 1, 1, 1, 9, 2, "gen-gemvs-bias"},
+    {1, 512, 2048, 0, 0, 1, 1, 1, 2, 2, "gen-gemv-w64-bias"},
+    {1, 256, 3072, 0, 0, 1, 1, 0, 2, 2, "gen-gemv-w32"},        // decode, N = 256 (32-column GEMV)
+    {1, 1024, 2048, 0, 0, 1, 1, 0, 2, 2, "gen-gemv-t128"},      // decode, N = 1024 (128-thread GEMV)
+    {1, 512, 1024, 0, 0, 1, 1, 0, 2, 2, "gen-gemv-w64-k1024"},  // decode, K = 1024
+    {1, 1, 3072, 0, 0, 1, 1, 1, 11, 2, "gen-dot-bias"},
+    {1, 1, 3072, 0, 1, 1, 1, 0, 0, 2, "gate-dot-nt"},           // N = 1 NT keeps the existing route
     {128, 3840, 640, 0, 0, 1, 1, 0, 1, 2, "gen-wmma"},
     {512, 128, 2880, 0, 0, 1, 1, 1, 1, 2, "gen-wmma-bias"},
     {1984, 128, 2880, 0, 0, 1, 1, 0, 7, 2, "gen-wmma2"},        // G03 gpt-oss router
@@ -695,6 +655,9 @@ static const RouteCase kRoutes[] = {
     {4096, 1152, 588, 0, 1, 1, 1, 1, 7, 3, "gen-wmma2-nt-bias"}, // G34 Gemma3-4B vision
     {280, 3840, 3840, 0, 0, 1, 1, 0, 8, 3, "gen-nnl"},       // G27 Gemma-4-12B
     {1824, 2560, 4608, 0, 0, 1, 1, 1, 1, 3, "gen-wmma-bias"},   // G24 Flash-Next vision
+    {1, 256, 3072, 0, 0, 1, 1, 1, 2, 3, "gen-gemv-w32-bias"},
+    {1, 1024, 2048, 0, 0, 1, 1, 1, 2, 3, "gen-gemv-t128-bias"},
+    {1, 512, 1024, 0, 0, 1, 1, 1, 2, 3, "gen-gemv-w64-k1024-bias"},
 };
 
 // Transposed A (TA=1) with M <= 16 on the typed strided-batched route: a

@@ -768,58 +768,94 @@ __global__ void __launch_bounds__(256) gemm_gen_reduce_kernel(Args p) {
   }
 }
 
-// F16 NN GEMV, M == 1: COLS columns per workgroup, whole K.
+// F16 NN GEMV, M == 1: COLS columns per workgroup, whole K. A decode GEMV
+// reads B once, so its time is set by the B bytes kept in flight:
+//  - A's 16-byte chunks and its K % 8 tail are issued first, then the first
+//    U B rows; only the LDS stores of A wait for A (LDS-only barrier), so the
+//    latency of A overlaps the first B rows.
+//  - Each lane keeps U B-row segments in flight as a register ring: consuming
+//    slot u issues the row U steps ahead into it, so the memory latency is
+//    paid once per kernel instead of once per group of U rows.
+//  - One buffer per workgroup (uniform base, per-lane offsets). Every lane runs
+//    the same step count; rows >= K and dead column segments read the
+//    buffer's out-of-range zero and their A value is zero.
 template <int COLS, int THREADS, int U>
 __global__ void __launch_bounds__(THREADS) gemm_gen_gemv_kernel(Args p) {
 #if GEMM_GEN_BUFFER
   using T = _Float16;
   constexpr int LPR = COLS / 8;         // lanes per 16-byte B row segment
-  constexpr int RPI = THREADS / LPR;    // rows per load instruction
-  static_assert(COLS % 8 == 0 && LPR <= 32 && 32 % LPR == 0, "geometry");
+  constexpr int RPI = THREADS / LPR;    // rows per ring step
+  constexpr int AU = (16384 + THREADS * 8 - 1) / (THREADS * 8);  // legal K <= 16384
+  static_assert(COLS % 8 == 0 && LPR <= 32 && 32 % LPR == 0 && U >= 1, "geometry");
   extern __shared__ __align__(16) unsigned char smem[];
   float *sA = reinterpret_cast<float *>(smem);
   const int tid = threadIdx.x, batch = blockIdx.z, K = p.k;
   const T *A = static_cast<const T *>(p.a) + batch * p.sa;
   const T *B = static_cast<const T *>(p.b) + batch * p.sb;
-  for (int i = tid; i < K; i += THREADS) sA[i] = (float)A[i];
-  __syncthreads();
-  const int c0 = blockIdx.x * COLS + (tid % LPR) * 8;
+  const int col0 = blockIdx.x * COLS;
+  const int lc = (tid % LPR) * 8;
   const int r0 = tid / LPR;
-  const bool full = c0 + 8 <= p.n;
-  const int cb = c0 < p.n ? c0 : 0;
-  const auto rb = rsrc(B + cb, (uint32_t)(((int64_t)K * p.ldb - cb) * 2));
+  // n % 8 == 0: a segment is either full or dead (no rows: kend = 0).
+  const int kend = col0 + lc < p.n ? K : 0;
+  const uint32_t range = (uint32_t)(((int64_t)K * p.ldb - col0) * 2);
+  const auto rb = rsrc(B + col0, range);
+  const uint32_t row_bytes = (uint32_t)p.ldb * 2;
+  const int steps = (K + RPI - 1) / RPI;
+  // Row r0 + s * RPI of ring step s; a row >= kend reads `range` (out of
+  // range, zero). Branch-free selects keep the ring loop one basic block.
+  auto load = [&](int s) __attribute__((always_inline)) {
+    const int k = r0 + s * RPI;
+    const uint32_t off = k < kend ? (uint32_t)k * row_bytes + (uint32_t)lc * 2 : range;
+    return __builtin_bit_cast(u4v, __builtin_amdgcn_raw_buffer_load_b128(rb, off, 0, 0));
+  };
+  const int kc = K >> 3;                // full 16-byte A chunks
+  const auto ra = rsrc(A, (uint32_t)kc * 16);
+  const auto rt = rsrc(A, (uint32_t)K * 2);
+  u4v av[AU];
+#pragma unroll
+  for (int i = 0; i < AU; ++i)
+    av[i] = __builtin_bit_cast(
+        u4v, __builtin_amdgcn_raw_buffer_load_b128(ra, (uint32_t)(tid + i * THREADS) * 16, 0, 0));
+  const unsigned short at = __builtin_amdgcn_raw_buffer_load_b16(rt, (uint32_t)(kc * 8 + (tid & 7)) * 2, 0, 0);
+  u4v v[U];
+#pragma unroll
+  for (int u = 0; u < U; ++u) v[u] = load(u);
+  __asm__ __volatile__("" ::: "memory");  // keep the A loads ahead of B
+#pragma unroll
+  for (int i = 0; i < AU; ++i) {
+    const int q = tid + i * THREADS;
+    if (q < kc) {
+      const T *h = reinterpret_cast<const T *>(&av[i]);
+#pragma unroll
+      for (int e = 0; e < 8; ++e) sA[q * 8 + e] = (float)h[e];
+    }
+  }
+  if (tid < (K & 7)) sA[kc * 8 + tid] = (float)__builtin_bit_cast(T, at);
+  // LDS-only barrier: __syncthreads() would also wait for the B rows in
+  // flight (vmcnt(0)).
+  HIPDNN_LDS_BARRIER();
   float acc[8];
 #pragma unroll
   for (int e = 0; e < 8; ++e) acc[e] = 0.f;
-  auto fma8 = [&](const u4v &v, int k) __attribute__((always_inline)) {
-    const T *h = reinterpret_cast<const T *>(&v);
-    const float a = sA[k];
+  auto fma8 = [&](const u4v &x, int s) __attribute__((always_inline)) {
+    const T *h = reinterpret_cast<const T *>(&x);
+    const int k = r0 + s * RPI;
+    const float ak = sA[min(k, K - 1)];
+    const float a = k < K ? ak : 0.f;
 #pragma unroll
     for (int e = 0; e < 8; ++e) acc[e] = __builtin_fmaf(a, (float)h[e], acc[e]);
   };
-  int k = r0;
-  if (full) {
-    for (; k + (U - 1) * RPI < K; k += U * RPI) {
-      u4v v[U];
+  int s = 0;
+  for (; s + U < steps; s += U) {
 #pragma unroll
-      for (int u = 0; u < U; ++u)
-        v[u] = __builtin_bit_cast(
-            u4v, __builtin_amdgcn_raw_buffer_load_b128(rb, (k + u * RPI) * p.ldb * 2, 0, 0));
-#pragma unroll
-      for (int u = 0; u < U; ++u) fma8(v[u], k + u * RPI);
-    }
-    for (; k < K; k += RPI)
-      fma8(__builtin_bit_cast(u4v, __builtin_amdgcn_raw_buffer_load_b128(rb, k * p.ldb * 2, 0, 0)), k);
-  } else if (c0 < p.n) {
-    for (; k < K; k += RPI) {
-      T h[8];
-#pragma unroll
-      for (int e = 0; e < 8; ++e) h[e] = c0 + e < p.n ? B[(int64_t)k * p.ldb + c0 + e] : T{};
-      u4v v;
-      __builtin_memcpy(&v, h, 16);
-      fma8(v, k);
+    for (int u = 0; u < U; ++u) {
+      fma8(v[u], s + u);
+      v[u] = load(s + U + u);
     }
   }
+#pragma unroll
+  for (int u = 0; u < U; ++u)
+    if (s + u < steps) fma8(v[u], s + u);
   // Lanes sharing a column segment are LPR apart: shuffle, then one row per
   // wave in LDS and a final sum over waves.
   __syncthreads();
@@ -1204,11 +1240,12 @@ gemm_gen_f32tile_kernel(Args p) {
 // ---------------------------------------------------------------------------
 enum Family : int {
   kWmma = 1, kGemv = 2, kF32Tile = 3, kF32Dot = 4, kF32Rows = 5, kF32Lds = 6,
-  kWmma2 = 7, kWmmaNnl = 8, kGemvS = 9, kF32Legacy = 10
+  kWmma2 = 7, kWmmaNnl = 8, kGemvS = 9, kF32Legacy = 10, kDot = 11
 };
 // LUT field mapping (all families): bm16/bn16 (bm, bn), bk, wt_m, wt_n,
 // threads, split_k, swizzle = stagger_mod, tile_n = stagger_tiles, except
-// gemv: tile_n = columns per workgroup, bk = load unroll; f32dot: wt_m = lanes
+// gemv: tile_n = columns per workgroup, bk = load unroll; dot: threads,
+// tile_n = 1 (the existing NT GEMV body); f32dot: wt_m = lanes
 // per output (KP), wt_n = outputs per lane group, bk = K per lane; f32rows:
 // bn = NMAX, bk = KMAX, wt_m = KP.
 struct Cfg {
@@ -1317,7 +1354,28 @@ struct Cfg {
   /* The legacy FP32 register tile (gemm_f32_tile_kernel, kF32Tile id 1)  \
      as an exact-only entry: a legacy TiledFma table point would become   \
      the nearest answer for every FP32 request (that group is empty). */  \
-  X(82, kF32Legacy, 64, 128, 16, 8, 8, 128, 1, 0, 0, 0)
+  X(82, kF32Legacy, 64, 128, 16, 8, 8, 128, 1, 0, 0, 0)                     \
+  /* NN GEMV (gemm_gen_gemv_kernel<64, 256, 4>): 64 columns = one whole    \
+     128-byte line of every B row per workgroup, ring depth 4. Llama-3.2-1B \
+     decode 1x512x2048: native rank winner of the full legal catalog. */   \
+  X(83, kGemv, 0, 0, 4, 0, 0, 256, 1, 0, 0, 64)                          \
+  /* NN GEMV geometries of the same body for narrower N (fewer columns per \
+     workgroup = more workgroups over the same whole-K ring). */           \
+  X(84, kGemv, 0, 0, 4, 0, 0, 256, 1, 0, 0, 32)                          \
+  X(85, kGemv, 0, 0, 4, 0, 0, 256, 1, 0, 0, 16)                          \
+  X(86, kGemv, 0, 0, 4, 0, 0, 512, 1, 0, 0, 32)                          \
+  X(87, kGemv, 0, 0, 4, 0, 0, 512, 1, 0, 0, 16)                          \
+  X(88, kGemv, 0, 0, 4, 0, 0, 256, 1, 0, 0, 8)                           \
+  X(89, kGemv, 0, 0, 8, 0, 0, 256, 1, 0, 0, 64)                          \
+  X(90, kGemv, 0, 0, 8, 0, 0, 256, 1, 0, 0, 32)                          \
+  X(91, kGemv, 0, 0, 8, 0, 0, 256, 1, 0, 0, 16)                          \
+  X(92, kGemv, 0, 0, 4, 0, 0, 128, 1, 0, 0, 64)                          \
+  /* M == 1, N == 1 NN: B[K][1] has the bytes of B^T[1][K], so the request \
+     is one K-length dot product; run by the existing NT GEMV body         \
+     (gemm_gemv_nt_kernel<_Float16, threads, 1>), one launch. */           \
+  X(93, kDot, 0, 0, 0, 0, 0, 128, 1, 0, 0, 1)                            \
+  X(94, kDot, 0, 0, 0, 0, 0, 256, 1, 0, 0, 1)                            \
+  X(95, kDot, 0, 0, 0, 0, 0, 512, 1, 0, 0, 1)
 #define GEMM_GEN_ENTRY(ID, F, BM, BN, BK, TM, TN, TH, SP, SM, ST, TL) \
   {F, BM, BN, BK, TM, TN, TH, SP, SM, ST, TL},
 static constexpr Cfg kCfg[] = {GEMM_GEN_CFGS(GEMM_GEN_ENTRY)};
@@ -1325,7 +1383,7 @@ static constexpr Cfg kCfg[] = {GEMM_GEN_CFGS(GEMM_GEN_ENTRY)};
 static constexpr int kNumCfg = static_cast<int>(sizeof(kCfg) / sizeof(kCfg[0]));
 
 inline bool isF16Family(int f) {
-  return f == kWmma || f == kGemv || f == kWmma2 || f == kWmmaNnl || f == kGemvS;
+  return f == kWmma || f == kGemv || f == kWmma2 || f == kWmmaNnl || f == kGemvS || f == kDot;
 }
 
 // Legality for a tight row-major request (strides are element batch strides).
@@ -1372,6 +1430,9 @@ inline bool legal(const Cfg &c, int m, int n, int k, int ta, int tb, int in,
   }
   case kGemv:
     return !tb && m == 1 && n % 8 == 0 && k <= 16384 && int64_t(n) * k * 2 <= UINT32_MAX;
+  case kDot:
+    // The NT body is not batched (grid.y = M); one dot product per call.
+    return !tb && m == 1 && n == 1 && batches == 1;
   case kF32Dot:
     return !tb && k <= c.wt_m * c.bk;
   case kF32Rows:
@@ -1577,9 +1638,43 @@ static int launch(int id, hipStream_t s, const void *a, const void *b, const voi
   case kGemv: {
     const size_t lds = std::max(size_t(k), size_t(g.threads / 32) * g.tile_n) * sizeof(float);
     if (lds > 65536) return -1;
-    hipLaunchKernelGGL(HIP_KERNEL_NAME(gemm_gen_gemv_kernel<8, 512, 4>),
-                       dim3((n + 7) / 8, 1, batches), dim3(512), lds, s, p);
-    break;
+    const dim3 grid(unsigned((n + g.tile_n - 1) / g.tile_n), 1, batches);
+#define GEN_V(ID, COLS, TH, U)                                                              \
+  if (id == ID) {                                                                           \
+    hipLaunchKernelGGL(HIP_KERNEL_NAME(gemm_gen_gemv_kernel<COLS, TH, U>), grid, dim3(TH), lds, s, p); \
+    break;                                                                                  \
+  }
+    GEN_V(12, 8, 512, 4)
+    GEN_V(83, 64, 256, 4)
+    GEN_V(84, 32, 256, 4)
+    GEN_V(85, 16, 256, 4)
+    GEN_V(86, 32, 512, 4)
+    GEN_V(87, 16, 512, 4)
+    GEN_V(88, 8, 256, 4)
+    GEN_V(89, 64, 256, 8)
+    GEN_V(90, 32, 256, 8)
+    GEN_V(91, 16, 256, 8)
+    GEN_V(92, 64, 128, 4)
+#undef GEN_V
+    return -1;
+  }
+  case kDot: {
+    // N == 1 NN: Y[0] = alpha * dot(A, B[:, 0]) (+ C[0] when bias); the B
+    // column is K contiguous elements, read by the NT body as row 0.
+    const _Float16 *ah = static_cast<const _Float16 *>(a), *bh = static_cast<const _Float16 *>(b);
+    const _Float16 *ch = bias ? static_cast<const _Float16 *>(c) : nullptr;
+    _Float16 *yh = static_cast<_Float16 *>(y);
+#define GEN_DOT(ID, TH)                                                                      \
+  if (id == ID) {                                                                            \
+    hipLaunchKernelGGL(HIP_KERNEL_NAME(gemm_gemv_nt_kernel<_Float16, TH, 1>), dim3(1, 1),     \
+                       dim3(TH), 0, s, ah, bh, ch, yh, 1, 1, k, alpha, bias ? 1.f : 0.f, 1, 1); \
+    break;                                                                                   \
+  }
+    GEN_DOT(93, 128)
+    GEN_DOT(94, 256)
+    GEN_DOT(95, 512)
+#undef GEN_DOT
+    return -1;
   }
   case kF32Dot: {
 #define GEN_D(ID, TN, KP, KS, TH)                                                     \

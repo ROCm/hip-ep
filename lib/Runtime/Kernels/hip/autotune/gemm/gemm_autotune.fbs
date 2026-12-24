@@ -1,4 +1,4 @@
-// Gemm offline autotune lookup table -- schema v4.
+// Gemm offline autotune lookup table -- schema v5.
 //
 // Same design as matmul_nbits_autotune.fbs (read that file's header for the
 // rationale): a set of measured points plus a per-group fallback; a lookup
@@ -52,29 +52,34 @@ enum GemmConfigKind : ubyte {
 // geometry rather than a kWmma/kGemvNt/kTiledFma index because those indices
 // shift when the tables are edited and a stale index silently launches the
 // wrong kernel; geometry is checked against the live table at load.
+//
+// v5: every geometry knob is uint16 (v4 had ubyte knobs, so e.g. a GEMV
+// tile_n of 256 could not be stored). Representable does not mean legal: the
+// live config tables still reject any geometry they do not contain. The wider
+// struct changes the wire stride, so v5 also changes the file identifier.
 struct GemmTuneConfig {
   kind: GemmConfigKind;
 
-  // Wmma payload. bm/bn are stored divided by 16 to fit a ubyte (bm,bn <= 256).
-  bm16: ubyte;
-  bn16: ubyte;
-  swizzle: ubyte;
-  wt_m: ubyte;
-  wt_n: ubyte;
-  bk: ubyte;
-  split_k: ubyte;
+  // Wmma payload. bm/bn are stored divided by 16.
+  bm16: uint16;
+  bn16: uint16;
+  swizzle: uint16;
+  wt_m: uint16;
+  wt_n: uint16;
+  bk: uint16;
+  split_k: uint16;
 
   // Gemv payload. Zero on Wmma/TiledFma configs.
   threads: uint16;
-  tile_n: ubyte;
+  tile_n: uint16;
   // 0: the legacy kernel tables. >= 1: the general family (gemm_general_impl.h),
-  // used only for exact points; fills the former padding byte.
-  family: ubyte;
+  // used only for exact points.
+  family: uint16;
 
-  // TiledFma reuses bm16/bn16 (tile BM/BN, /16) + bk (tile BK, exact -- always
-  // <=64 so it fits the same ubyte) + wt_m/wt_n (per-thread TM/TN) + threads
-  // (block size). swizzle/split_k/tile_n are 0 on this kind. No new fields:
-  // every payload slot the FMA tile needs already exists in this struct.
+  // TiledFma reuses bm16/bn16 (tile BM/BN, /16) + bk (tile BK, exact) +
+  // wt_m/wt_n (per-thread TM/TN) + threads (block size). swizzle/split_k/tile_n
+  // are 0 on this kind. No new fields: every payload slot the FMA tile needs
+  // already exists in this struct.
 }
 
 // One measured winner for a (categorical key, M, N, K). M/N/K are literal dims.
@@ -118,6 +123,8 @@ struct GemmFallback {
 }
 
 table GemmAutotuneLut {
+  // The default stays 4 on purpose: a v4 table that omitted the field must
+  // never read as the current version. Writers store 5 explicitly.
   schema_version: uint32 = 4;
   gpu_arch: string;         // must equal the running device, e.g. "gfx1151"
   rocm_version: int32;      // advisory
@@ -147,4 +154,6 @@ table GemmAutotuneLut {
 }
 
 root_type GemmAutotuneLut;
-file_identifier "GEM2";
+// "GEM3": v5 wire layout (uint16 GemmTuneConfig knobs). A GEM2 (v4) buffer
+// fails verification instead of being read with the wrong struct stride.
+file_identifier "GEM3";

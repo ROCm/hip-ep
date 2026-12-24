@@ -25,6 +25,8 @@
  *
  * v4: output dtype, logical batch count and shared-input groups are exact
  * categorical fields. Config indices use uint16; stale schema/ABI is rejected.
+ * v5: every stored geometry knob is uint16 (file identifier GEM3); a v4
+ * table is rejected, never reinterpreted.
  * The request/point key includes three explicit HipdnnDType fields (act / wts /
  * out) instead of a `type_bytes` element-size int -- see gemm_autotune.fbs for
  * the rationale. Two new phases (GemvNn, TiledFma) give fp32 the same

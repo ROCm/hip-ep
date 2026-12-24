@@ -7,8 +7,14 @@ Licensed under the MIT License.
 Offline-tuning home for the custom dense GEMM kernel (`lib/Runtime/Kernels/hip/gemm_kernel.hip`).
 Mirrors the `matmul_nbits` autotune design (`../matmul_nbits/`), and as of
 schema v2 shares its dtype vocabulary with every other op via `../common/`.
-The installed format is v3: point and fallback config indices are `uint8`,
-with fewer than 256 distinct configs; the current table contains 62.
+The installed format is v5 (`schema_version=5`, file identifier `GEM3`):
+point and fallback config indices are `uint16`, and every stored config
+geometry knob (`bm16`, `bn16`, `swizzle`, `wt_m`, `wt_n`, `bk`, `split_k`,
+`threads`, `tile_n`, `family`) is `uint16`, so e.g. a GEMV `tile_n` of 256 is
+representable. A representable geometry still has to exist in the live config
+table to be used. v5 changed the struct's wire layout, so a v4 (`GEM2`) table
+fails verification and is never reinterpreted; `update_lut.py compact`
+migrates an older JSON table and `compile` accepts only v5.
 
 ## Dense and attention split
 
@@ -184,7 +190,8 @@ answer continues to the existing route.
 | family | kernel | covers |
 |---|---|---|
 | 1 `gen_wmma` | F16 WMMA, four-wave (2x2), eight-wave (4x2) or one row of waves; single LDS buffer, next K tile in registers, two barriers per tile; NN B natural `[k][n]` with 16-bit fragment reads, NT B `[n][k]`; LDS-staged 16-byte epilogue; optional K split (F32 partials + fixed-order reduction) and K-start stagger | large/mid F16 NN/NT (+row bias), batched attention-shaped GEMMs, small-grid split-K |
-| 2 `gen_gemv` | F16 NN M=1, whole K per workgroup, A in LDS, 16-byte B rows, one launch | router decode |
+| 2 `gen_gemv` | F16 NN M=1, whole K per workgroup, one launch: A's 16-byte chunks are issued before the first `bk` B rows and staged in LDS behind an LDS-only barrier; each lane then keeps `bk` 16-byte B rows in flight as a register ring (one buffer per workgroup, rows >= K and dead column segments read zero); `tile_n` columns per workgroup | router decode (1x128x2880), DRAM-bound decode GEMV (1x512x2048, 1x256x3072, 1x1024x2048, 1x512x1024) |
+| 11 `gen_gemv` (dot) | F16 NN M=1, N=1: B `[K][1]` has the bytes of B^T `[1][K]`, so the request is one K-length dot product run by the existing NT GEMV body (`gemm_gemv_nt_kernel`, `threads` lanes over 16-byte K chunks, shuffle + LDS reduction), one workgroup, one launch; batch 1 | decode projections with one output column (1x1x3072) |
 | 3 `gen_f32` tile | F32 register-blocked LDS tile, optional split/stagger | F32 batched/router |
 | 4-6 `gen_f32` dot/rows/lds | F32 per-lane K slices with shuffle reduction, B-in-LDS row streaming, whole-K LDS | small F32 batched GEMMs |
 | 7 `gen_wmma` (wmma2) | the family-1 K loop extended to transposed A (`[K][M]` staged like NN B), leading dimensions that are only 4-byte aligned (K or N even, e.g. K = 588 / 2268, N = 2268) and 8/4-byte stores when `ldy % 8 != 0` | transA Gemma vision, odd-K/N batched attention, short ragged-K NT |
@@ -202,9 +209,29 @@ channels when every workgroup starts at K tile 0 (7752x288x4096 NN 1.43x ->
 (252x768x2268, 252x1152x2268 on runtime gfx1151) to a family-7 entry; other
 transA requests keep the legacy route.
 
+The GEMV body (family 2) keeps `bk` B rows in flight per lane and issues A
+ahead of B (2026-12-22): a decode GEMV reads B once from DRAM, so its time is
+set by the bytes in flight, and the previous body paid one memory latency per
+group of `bk` rows plus one per serial A staging round. On runtime gfx1151 the
+existing entry (id 12, 8 columns x 512 threads, `bk` 4; 1x128x2880) runs ~10%
+faster, and the Llama-3.2-1B decode request 1x512x2048 F16 NN (previously the
+legacy nearest BM16xBN128 batched WMMA: four workgroups, ~2x hipBLASLt) has an
+exact point on catalog id 83 (64 columns x 256 threads, `bk` 4), chosen by the native rank of the full
+legal catalog. Other requests are unaffected: general answers are exact-only
+and legacy requests never see family points.
+
+Further decode GEMV points (2026-12-23, runtime gfx1151, native rank of the
+full legal catalog, each previously the legacy nearest BM16xBN128 batched
+WMMA): 1x256x3072 on 32 columns x 256 threads (id 84; eight workgroups of
+64 columns would leave most of the GPU idle), 1x1024x2048 on 64 columns x
+128 threads (id 92), 1x512x1024 on id 83, and
+the N = 1 request 1x1x3072 on family 11 (id 95, 512 threads): the batched
+route ran it as a split-16 WMMA tile plus a reduce launch with 15 of 16 tile
+columns idle.
+
 The catalog (`gemm_gen::kCfg`) stores each entry's LUT geometry: `bm16/bn16`,
 `bk`, `wt_m/wt_n`, `threads`, `split_k`, `swizzle` = stagger workgroups,
-`tile_n` = stagger tiles (GEMV: columns per workgroup, `bk` = load unroll).
+`tile_n` = stagger tiles (GEMV: columns per workgroup, `bk` = ring depth).
 F16 entries read 16-byte buffer chunks: unaligned A/B bases or batch strides
 keep the existing route. Split entries need workspace; `hip_gemm_workspace_size` reports the largest
 legal general entry for the shape independently of the LUT, so a later
@@ -807,9 +834,9 @@ weights, not after.
 Infrastructure is **wired into the DLL** (mirrors `../matmul_nbits/`):
 
 - `gemm_autotune.h/.cpp/.fbs` -- API, flatbuffer-backed nearest-neighbour
-  resolver (arch/schema/ABI gated), schema v3 (`schema_version=3`,
-  `kernel_abi="gemm-v2"`). Earlier schema versions are rejected at load and
-  lookup misses use the static custom default.
+  resolver (arch/schema/ABI gated), schema v5 (`schema_version=5`,
+  identifier `GEM3`, `kernel_abi="gemm-v3"`). Earlier schema versions are
+  rejected at load and lookup misses use the static custom default.
 - `../common/hipdnn_dtype.{fbs,h}` + `dtype.py` -- the shared dtype
   vocabulary (one enum, three consumers: this schema, the C++ loader, and
   `update_lut.py`; append-only, never renumber).
@@ -835,7 +862,7 @@ pure data addition (a `.fb`), never a code or build change.
 gemm/
   gemm_autotune.h        # LUT lookup API (Request / WmmaAnswer / GemvAnswer / TiledFmaAnswer / resolve)
   gemm_autotune.cpp      # flatbuffer-backed resolver, arch/schema/ABI gated, uint64 group keys
-  gemm_autotune.fbs      # schema v2 (includes ../common/hipdnn_dtype.fbs)
+  gemm_autotune.fbs      # schema v5 (includes ../common/hipdnn_dtype.fbs)
   shapes/gemm_shapes.csv       # 317 (N,K,category,priority,source,m_list) rows, derived from HF configs
   shapes/hf_model_configs.json # provenance for gemm_shapes.csv
   scripts/derive_shapes.py     # regenerates gemm_shapes.csv from hf_model_configs.json

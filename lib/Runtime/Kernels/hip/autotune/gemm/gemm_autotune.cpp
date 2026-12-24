@@ -30,7 +30,9 @@ namespace {
 namespace fbs = hipdnn_ep::gemm_autotune::fbs;
 namespace common_fbs = hipdnn_ep::common::fbs;
 
-constexpr uint32_t kSchemaVersion = 4;
+// v5: uint16 GemmTuneConfig knobs (file identifier GEM3). An older table is
+// rejected by the identifier check and, independently, by this version gate.
+constexpr uint32_t kSchemaVersion = 5;
 // Bump when the config tables or the meaning of a stored geometry changes.
 constexpr const char kKernelAbi[] = "gemm-v3";
 
@@ -224,7 +226,10 @@ void loadBuffer(Table &t, const unsigned char *data, size_t size) {
   flatbuffers::Verifier verifier(data, size);
   if (!fbs::VerifyGemmAutotuneLutBuffer(verifier)) {
     if (logOn())
-      fprintf(stderr, "[gemm-lut] buffer failed verification\n");
+      fprintf(stderr, "[gemm-lut] buffer failed verification%s\n",
+              size >= 8 && flatbuffers::BufferHasIdentifier(data, "GEM2")
+                  ? " (schema v4 \"GEM2\" table; regenerate it as v5)"
+                  : "");
     return;
   }
   const fbs::GemmAutotuneLut *lut = fbs::GetGemmAutotuneLut(data);

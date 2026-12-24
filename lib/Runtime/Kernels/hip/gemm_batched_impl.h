@@ -254,8 +254,21 @@ gemm_small_nt_batched_kernel(const T *a, const T *b, const Out *c, Out *y,
 
 // Each wave owns a short B panel. Contiguous NT rows are read by several
 // lanes; NN rows reuse the existing packed transpose instead of scalar gathers.
+//
+// Code placement: this one-wave kernel (about 42 KB of code) is sensitive to
+// where its code lands in the code object. On gfx1151 the same ISA ran
+// -0.2..+11% (M1 N288 K4096 split-K, M2 N256 K4096 B4) across builds that only
+// added or resized unrelated kernels in this TU. A fixed 64 KiB device-code
+// alignment makes its start offset independent of such edits (measured: equal
+// timings before/after an unrelated GEMV change). The host (COFF) object caps
+// function alignment at 8 KiB, so the attribute is device-only.
+#if defined(__HIP_DEVICE_COMPILE__)
+#define GEMM_COOP_CODE_ALIGN __attribute__((aligned(65536)))
+#else
+#define GEMM_COOP_CODE_ALIGN
+#endif
 template <typename T, typename Out, bool TB>
-__global__ void __launch_bounds__(32)
+__global__ void __launch_bounds__(32) GEMM_COOP_CODE_ALIGN
 gemm_small_cooperative_batched_kernel(const T *a, const T *b, const Out *c,
     Out *y, int m, int n, int k, float alpha, float beta, int crows, int ccols,
     int64_t sa, int64_t sb, int64_t sc, int64_t sy, int ag, int bg,

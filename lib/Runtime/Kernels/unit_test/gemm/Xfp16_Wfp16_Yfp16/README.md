@@ -69,9 +69,9 @@ the shape lists:
 
 | Tier | Comprehensive | Categorical | Route | TA small M | Total |
 |---|---|---|---|---|---|
-| 1 | 6 | 18 | 8 | 3 | 35 |
-| 2 | 20 | 18 | 17 | 6 | 61 |
-| 3 | 30 | 18 | 21 | 9 | 78 |
+| 1 | 6 | 18 | 10 | 3 | 37 |
+| 2 | 20 | 18 | 25 | 6 | 69 |
+| 3 | 30 | 18 | 32 | 9 | 89 |
 
 - Comprehensive: real-model `(M,N,K)` points (M 1..1024; TA/TB, scales and
   C broadcast round-robined).
@@ -82,7 +82,7 @@ the shape lists:
   bias/beta/alpha and shared-operand variants. These calls used to return -1
   (the batched route's M <= 16 default has no transposed-A instance); each must
   run (a -1 prints `GEMM request rejected`) and match the CPU reference.
-- Route (`kRoutes[]`): Route cases are exact gfx1151 LUT keys of general families 1, 2, 7, 8 and 9 (the F16 families), the Gemma-4 transposed-A list (252x768x2268, 252x1152x2268, TA=1 TB=0), the fused bias signature (BETA=1, C `[1,N]`) and the gates that must keep the existing route (for example BETA=0.5, a full C `[M,N]`, NT, shared inputs). The process checks the config it captured
+- Route (`kRoutes[]`): Route cases are exact gfx1151 LUT keys of general families 1, 2, 7, 8, 9 and 11 (the F16 families), the Gemma-4 transposed-A list (252x768x2268, 252x1152x2268, TA=1 TB=0), the fused bias signature (BETA=1, C `[1,N]`) and the gates that must keep the existing route (for example BETA=0.5, a full C `[M,N]`, NT, shared inputs). The process checks the config it captured
   (`HIPDNN_EP_DEBUG` logs `[gemm] general final ... family=<f>`): under
   `lookup` on gfx1151 the expected family must serve the call, under
   `HIPDNN_GEMM_AUTOTUNE_MODE=online` no call may take the general family. A
@@ -92,6 +92,34 @@ the shape lists:
 
 Each case prints `config=<source:geometry> route=<familyN|existing|-|skip(...)>`.
 Results go to `<BUILD_DIR>/results.csv`, with `UT_TIMING` JSON evidence on stdout.
+
+## Reference packets
+
+The inputs, the FP32 CPU reference and the case description live in
+`gemm_reference.h`, shared by `test_gemm.cpp` and the host-only
+`reference_producer.cpp`, so the reference can be computed on another
+machine (for example a Linux build server) while the GPU machine only
+generates the inputs it uploads and compares the result.
+
+```
+c++ -O3 -std=c++17 -pthread reference_producer.cpp -o reference_producer
+reference_producer <dir> --m 1 --n 512 --k 2048 --ta 0 --tb 0
+reference_producer <dir> --cases <file>      # one set of test_custom flags per line
+```
+
+`HIPDNN_UT_GEMM_REFERENCE` selects the reference source of every case:
+
+| Value | Behaviour |
+|---|---|
+| unset | The leaf computes the reference itself (default). |
+| `read:<dir>` | The leaf loads `<dir>/Xfp16_Wfp16_Yfp16__<shape>.ref`. The packet header must match every case field, the seed, the operand extents and a digest of the exact input bit patterns the leaf generated, and the payload must match its digest; otherwise the case fails. There is no fallback to a local reference. |
+| `write:<dir>` | The leaf computes the reference and also writes the packet. With `HIPDNN_UT_GEMM_REFERENCE_ONLY=1` it stops after writing (no GPU work), which checks a producer build against the leaf byte for byte. |
+
+The tolerance, guards and timing are the same in every mode. Inputs come
+from `std::mt19937` with the case seed and an explicit uniform conversion
+(`utUniform`) that equals the MSVC `std::uniform_real_distribution<float>`
+the leaf used before, so existing inputs are unchanged on Windows and a
+Linux producer makes the same bits.
 
 ## Native ranking (`RANK=1`)
 

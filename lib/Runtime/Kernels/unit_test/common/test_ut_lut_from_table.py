@@ -840,5 +840,94 @@ int main() {
         subprocess.run([str(binary)], check=True)
 
 
+class GemmUint16SchemaTests(unittest.TestCase):
+    """GEMM LUT schema v5: every GemmTuneConfig knob is uint16 (GEM3)."""
+    setUp, tearDown, cli = TableTests.setUp, TableTests.tearDown, TableTests.cli
+    KNOBS = ('bm16', 'bn16', 'swizzle', 'wt_m', 'wt_n', 'bk', 'split_k', 'threads', 'tile_n', 'family')
+
+    @staticmethod
+    def tool():
+        import importlib.util
+        spec = importlib.util.spec_from_file_location('gemm_update_lut', AUTOTUNE / 'gemm/scripts/update_lut.py')
+        module = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(module)
+        return module
+
+    @staticmethod
+    def config(**values):
+        c = dict(kind='Gemv', bm16=0, bn16=0, swizzle=0, wt_m=0, wt_n=0, bk=0, split_k=0, threads=256, tile_n=256)
+        c.update(values)
+        return c
+
+    def synthetic(self):
+        doc = table.read_table(AUTOTUNE / 'gemm/lut/gfx1151.json')
+        doc['configs'] = [self.config(), dict(self.config(kind='Wmma'), **{k: 65535 for k in self.KNOBS})]
+        doc['points'] = [dict(phase=phase, act_dtype='F16', wts_dtype='F16', out_dtype='F16', trans_b='NN',
+                              batch_count=1, a_group=1, b_group=1, config=i, m=1, n=4096, k=1024)
+                         for i, phase in enumerate(('GemvNn', 'Wmma'))]
+        doc['fallbacks'] = []
+        return doc
+
+    def test_config_knobs_are_uint16(self):
+        tool = self.tool()
+        for knob in self.KNOBS:
+            for value in (0, 255, 256, 65535):
+                tool.check_config(self.config(**{knob: value}))
+            for value in (-1, 65536, 1.5, 256.0, True, '1', None):
+                with self.assertRaises(ValueError, msg=(knob, value)):
+                    tool.check_config(self.config(**{knob: value}))
+        tool.check_config({k: v for k, v in self.config().items()})  # family may be omitted
+        for broken in ({k: v for k, v in self.config().items() if k != 'tile_n'}, self.config(tile_m=1),
+                       self.config(kind='Any')):
+            with self.assertRaises(ValueError):
+                tool.check_config(broken)
+
+    def test_tracked_table_is_v5(self):
+        tool = self.tool()
+        doc = table.read_table(AUTOTUNE / 'gemm/lut/gfx1151.json')
+        self.assertEqual((doc['schema_version'], tool.SCHEMA_VERSION), (5, 5))
+        tool.check_rank_table(doc)
+        self.assertEqual((AUTOTUNE / 'gemm/lut/gfx1151.fb').read_bytes()[4:8], b'GEM3')
+
+    def test_compile_roundtrip_and_old_schema(self):
+        source = self.root / 'u16.json'
+        source.write_text(json.dumps(self.synthetic()))
+        old = self.synthetic()
+        old['schema_version'] = 4
+        (self.root / 'v4.json').write_text(json.dumps(old))
+        self.cli('gemm', 'compile', '--out', self.root / 'v4.json', '--flatc', 'unused', success=False)
+        for knob, value in (('tile_n', 65536), ('bk', -1), ('threads', 256.0), ('split_k', True)):
+            doc = self.synthetic()
+            doc['configs'][0][knob] = value
+            bad = self.root / ('bad_' + knob + '.json')
+            bad.write_text(json.dumps(doc))
+            self.cli('gemm', 'compile', '--out', bad, '--flatc', 'unused', success=False)
+            self.assertFalse(bad.with_suffix('.fb').exists())
+        migrated = self.root / 'migrated.json'
+        self.cli('gemm', 'compact', '--input', self.root / 'v4.json', '--out', migrated)
+        self.assertEqual(json.loads(migrated.read_text())['schema_version'], 5)
+        flatc = os.environ.get('FLATC') or shutil.which('flatc')
+        if not flatc:
+            print('GEMM flatc wire roundtrip not run: set FLATC to the maintained compiler')
+            return
+        self.cli('gemm', 'compile', '--out', source, '--flatc', flatc)
+        binary = source.with_suffix('.fb')
+        self.assertEqual(binary.read_bytes()[4:8], b'GEM3')
+        decoded = self.root / 'decoded'
+        decoded.mkdir()
+        result = subprocess.run([flatc, '--json', '--strict-json', '--defaults-json', '-o', str(decoded),
+                                 str(AUTOTUNE / 'gemm/gemm_autotune.fbs'), '--', str(binary)],
+                                capture_output=True, text=True)
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        back = json.loads((decoded / 'u16.json').read_text())
+        self.assertEqual(back['schema_version'], 5)
+        expected = [dict(c, family=c.get('family', 0)) for c in self.synthetic()['configs']]
+        self.assertEqual(back['configs'], expected)
+        tracked = self.root / 'gfx1151.json'
+        shutil.copy(AUTOTUNE / 'gemm/lut/gfx1151.json', tracked)
+        self.cli('gemm', 'compile', '--out', tracked, '--flatc', flatc)
+        self.assertEqual(tracked.with_suffix('.fb').read_bytes(), (AUTOTUNE / 'gemm/lut/gfx1151.fb').read_bytes())
+
+
 if __name__ == '__main__':
     unittest.main()
