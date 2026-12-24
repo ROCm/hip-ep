@@ -1440,7 +1440,7 @@ def MergeSiblingMatmulsPass
     this way with `decode-gemv-only` after `hip-fusion-transform` (and before
     constant externalization), so only single-row or dynamic-M fp16 `hip.matmul`
     projections with exclusive constant weights and GEMV-eligible dimensions
-    (`!transB`, `K <= 8192`, `N % 8 == 0`, merged `N <= 16384`) merge into one
+    (`!transB`, `K <= 8192`, `N % 8 == 0`, merged `N <= 512`) merge into one
     wide GEMV without affecting static multi-row models, duplicating shared
     weights, or interfering with matmul-matching fusions.
   }];
@@ -1452,7 +1452,7 @@ def MergeSiblingMatmulsPass
            "fusable views and pointwise ops">,
     Option<"decodeGemvOnly", "decode-gemv-only", "bool", "false",
            "Merge only fp16 hip.matmul siblings eligible for the single-row "
-           "GEMV (!transB, K <= 8192, N % 8 == 0, merged N <= 16384), with "
+           "GEMV (!transB, K <= 8192, N % 8 == 0, merged N <= 512), with "
            "exclusive constant weights and no static outer extent > 1">
   ];
   let dependentDialects = ["mlir::tensor::TensorDialect"];
