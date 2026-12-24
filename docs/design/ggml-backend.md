@@ -50,9 +50,12 @@ type numbers, which GGUF files store, the bytes a block of each type takes,
 and where each operation keeps its parameters (`GgmlOps.td`) - are written
 down in hip-ep (`GgmlTensor.h`, `GgmlBlockLayout.h`). Parameters are read as
 ggml 1.0 lays them out, which ggml 1.3 keeps; the library refuses a
-description of any other ggml minor version. ggml 1.3 adds sources that no
-lowering reads (a `MUL_MAT`'s or `MUL_MAT_ID`'s scales, a `FLASH_ATTN_EXT`'s
-bias, a `GATED_DELTA_NET`'s replay of pending tokens), and the library
+description of any other ggml minor version. ggml 1.3 adds sources to some
+operations. A `MUL_MAT`'s or `MUL_MAT_ID`'s quantization scales (dense F32)
+are read by the emitter: the weight's multiplies the product - an expert's
+scale picked by each route's expert, as GGML's `GET_ROWS` of it - and the
+input's, which cancels, is left out. No lowering reads a `FLASH_ATTN_EXT`'s
+bias or a `GATED_DELTA_NET`'s replay of pending tokens, and the library
 refuses a node that has one.
 
 llama.cpp, from the AMD-Ecosystem fork's `ggml-hipep` branch, finds the
