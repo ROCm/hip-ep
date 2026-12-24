@@ -1371,17 +1371,18 @@ int visitShape(const TileAttentionArgs &a, Visitor &&visit) {
   int64_t group = maxGroup;
   while (group > 1 && ratio % group != 0)
     group /= 2;
-  // A group no power of two divides (three query heads a KV head) is padded
-  // to the next one: decoding reads the cache once a KV head instead of once
-  // a query head, at the cost of idle columns a longer step, bounded by its
-  // arithmetic, would pay for - unless the keys have no ungrouped form.
-  if (group == 1 && (DKQ > kUngroupedMaxWidth ||
-                     (ratio > 1 && ratio < maxGroup &&
-                      a.queryTokens <= kPaddedGroupTokens))) {
-    group = 2;
-    while (group < maxGroup && group < ratio)
-      group *= 2;
-  }
+  // A group the largest dividing power of two leaves smaller than the KV
+  // head's query heads (three, or six, a KV head) is padded to the next power
+  // of two: a short step reads the cache once a KV head instead of once a
+  // group, at the cost of idle columns a longer step, bounded by its
+  // arithmetic, would pay for - as are any keys that have no ungrouped form.
+  int64_t padded = 2;
+  while (padded < maxGroup && padded < ratio)
+    padded *= 2;
+  if ((group == 1 && DKQ > kUngroupedMaxWidth) ||
+      (group < ratio && ratio <= padded &&
+       a.queryTokens <= kPaddedGroupTokens))
+    group = padded;
   return visitGroup<DKQ, DV, maxGroup>(group, a, visit);
 }
 
