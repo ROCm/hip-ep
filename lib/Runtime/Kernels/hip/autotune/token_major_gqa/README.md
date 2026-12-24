@@ -31,7 +31,10 @@ A point whose config the call cannot run - the matrix-core kernel does not take
 the call (`wmma_available`: device, head width, mask, sizes) - is skipped for
 the next-nearest. No usable point, or no table for the device, leaves the
 call to the **Heuristic**: the matrix-core kernel for steps of 16 tokens or
-more, the tile kernel otherwise. `TuneSource` reports which answered.
+more, and for shorter steps whose query rows of a key head (tokens times the
+query heads sharing it) are 32 or more - latent attention's decode step, its
+keys then split over blocks - the tile kernel otherwise. `TuneSource`
+reports which answered.
 
 Unlike GQA's table there are no per-head-width fallback rows: the query length
 decides the kernel, so one config per head width would be wrong either for
