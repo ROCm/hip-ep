@@ -18,6 +18,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <cstdio>
+#include <cstdlib>
 #include <initializer_list>
 #include <limits>
 
@@ -1077,6 +1078,33 @@ int wrap_kquant_mul_mat_id_swiglu_q8_1(
                            token_count * selected_experts, N, 0));
 }
 
+int wrap_prefetch(RuntimeState *state, const void *data, int64_t bytes,
+                  int64_t limit, int64_t competing_bytes, int64_t rows) {
+  // HIPDNN_EP_PREFETCH_SCALE scales every budget (0: no prefetches).
+  static const double scale = [] {
+    if (const char *value = std::getenv("HIPDNN_EP_PREFETCH_SCALE"))
+      return std::atof(value);
+#ifdef _WIN32
+    return 0.0;
+#else
+    return 1.0;
+#endif
+  }();
+  // Attention streaming more than the last-level cache holds would evict
+  // what this reads before the projection reads it.
+  constexpr int64_t kMaxCompetingBytes = int64_t{16} << 20;
+  // A prompt's work in between keeps the device busy.
+  constexpr int64_t kMaxRows = 4;
+  if (!state || !data || scale <= 0.0 || bytes <= 0 ||
+      competing_bytes > kMaxCompetingBytes || rows > kMaxRows)
+    return 0;
+  const int64_t scaled = std::min<int64_t>(
+      limit, static_cast<int64_t>(static_cast<double>(bytes) * scale));
+  // A prefetch only speeds what follows: its failure is not the run's.
+  (void)hipdnn_ep_state_prefetch(state, data, static_cast<size_t>(scaled));
+  return 0;
+}
+
 int wrap_kquant_mul_mat_id_weighted_sum_q8_1(
     RuntimeState *state, const void *quantized_activations,
     const void *packed_weights, const int32_t *expert_ids,
@@ -1286,7 +1314,7 @@ int wrap_dense_weight_matmul(RuntimeState *state, int32_t op_state_slot,
                 0 ||
             wrap_hipblasLtMatmul(state, op_state_slot, halfInput, B,
                                  halfProduct, rows, N, K, /*batch_count=*/1,
-                                 /*elem_size=*/2, /*b_batch_stride=*/0,
+                                 HIPDNN_EP_DATATYPE_HALF, /*b_batch_stride=*/0,
                                  /*transA=*/0, /*transB=*/1) != 0)
           return -1;
         return hip_ggml_scale_rows(stream, halfProduct, scales, product, rows,
@@ -1309,8 +1337,8 @@ int wrap_dense_weight_matmul(RuntimeState *state, int32_t op_state_slot,
       matrix = widened;
     }
     return wrap_hipblasLtMatmul(state, op_state_slot, A, matrix, output, M, N,
-                                K, batch_count, /*elem_size=*/4, b_batch_stride,
-                                transA, transB);
+                                K, batch_count, HIPDNN_EP_DATATYPE_FLOAT,
+                                b_batch_stride, transA, transB);
   }());
 }
 
