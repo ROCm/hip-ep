@@ -206,7 +206,7 @@ struct Projection {
 
 // out = c @ W with W an fp16 [L, n] hip.matmul weight or an int4
 // hip.matmul_nbits weight (K = L, N = n, fp16 scales, implicit zero point,
-// no bias).
+// no bias; hip.mla_attention has no operand to carry one).
 std::optional<Projection> matchProjection(Value out, Value c, int64_t lat,
                                           int64_t n) {
   RankedTensorType outType = rankedType(out);
@@ -216,7 +216,7 @@ std::optional<Projection> matchProjection(Value out, Value c, int64_t lat,
 
   if (auto matmul = out.getDefiningOp<mlir::hip::MatmulOp>()) {
     RankedTensorType w = rankedType(matmul.getB());
-    if (matmul.getA() != c || matmul.getTransA() != 0 ||
+    if (matmul.getBias() || matmul.getA() != c || matmul.getTransA() != 0 ||
         matmul.getTransB() != 0 || !isConstant(matmul.getB()) || !w ||
         !w.hasStaticShape() || w.getRank() != 2 || w.getDimSize(0) != lat ||
         w.getDimSize(1) != n || !w.getElementType().isF16())
