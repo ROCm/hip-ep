@@ -3,6 +3,7 @@
  * Licensed under the MIT License.
  */
 
+#include "FunctionRoles.h"
 #include "GemmGemm.h"
 #include "KernelOutline.h"
 #include "QLinearPlan.h"
@@ -788,7 +789,7 @@ RocMlirOp outline(const KernelParts &parts, bool elementwise,
     kernel = func::FuncOp::create(
         rewriter, loc,
         rocMlirKernelName(parentModule, ops.getArrayRef(), counter), funcType);
-    kernel->setAttr("rock.kernel", rewriter.getUnitAttr());
+    kernel->setAttr(kRockKernelAttrName, rewriter.getUnitAttr());
     if (elementwise)
       kernel->setAttr("rock.nongemm", rewriter.getUnitAttr());
     if (!arch.empty())
@@ -1476,7 +1477,7 @@ public:
 
   void runOnOperation() override {
     func::FuncOp funcOp = getOperation();
-    if (funcOp.getSymName() != "main_graph" || funcOp.isExternal())
+    if (funcOp.getSymName() != kMainGraphName || funcOp.isExternal())
       return;
     Block &block = funcOp.getBody().front();
     IRRewriter rewriter(&getContext());
