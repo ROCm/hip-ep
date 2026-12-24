@@ -30,9 +30,11 @@ on:
   pull_request:
     paths:
       - tools/pr-review/**
+      - .github/CODEOWNERS
       - .github/workflows/pr-merge-facts.yml
       - .github/workflows/pr-event.yml
       - .github/workflows/pr-policy-reminder.yml
+      - .github/workflows/transform-review*.yml
       - .github/workflows/pr-review-tools-test.yml
       - .github/copilot-instructions.md
 
@@ -62,6 +64,7 @@ jobs:
         run: |
           python -m pip install --quiet pytest pyyaml
           python -m pytest tools/pr-review/tests -q
+          node --test tools/pr-review/tests/transform-review.test.js
 
       - name: Dry-run the merge-state facts on this pull request
         env:

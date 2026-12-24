@@ -17,6 +17,13 @@ on:
           Set for a pull request labelled ci-priority.
         type: boolean
         default: false
+      package_url:
+        description: >-
+          Artifactory URL of the gpu-test-package zip, set when the build ran
+          on the self-hosted Windows-Build runner. Empty downloads the
+          gpu-test-package artifact of the run.
+        type: string
+        default: ""
 
 permissions:
   contents: read
@@ -76,7 +83,7 @@ jobs:
     # labelled ci-priority the reserved StrixHalo-PQ runner; see
     # windows-gpu-test.yml.
     runs-on: ${{ github.event_name == 'merge_group' && 'StrixHalo-MQ' || (inputs.priority && 'StrixHalo-PQ' || 'StrixHalo') }}
-    timeout-minutes: 30
+    timeout-minutes: 60
     # Only pull-request runs share a group per ref (a newer commit replaces
     # the older one). Push and merge-queue runs get a group per run: a group
     # holds one running and one pending job, so several main pushes sharing
@@ -112,6 +119,7 @@ jobs:
         uses: ./hip-ep-ci/.github/actions/download-gpu-test-package
         with:
           path: kernel-ut-package
+          url: ${{ inputs.package_url }}
 
       - name: Run kernel unit tests (GPU)
         shell: cmd

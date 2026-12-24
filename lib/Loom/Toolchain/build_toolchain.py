@@ -19,6 +19,7 @@ import hashlib
 import json
 import shutil
 import subprocess
+import sys
 from pathlib import Path
 
 LOOM_DIR = Path(__file__).resolve().parents[1]
@@ -27,12 +28,21 @@ SUBMODULE = "third_party/hrx-system"
 INIT_COMMAND = f"git submodule update --init --depth 1 {SUBMODULE}"
 # hip-loom-prepare is built inside the Loom build from these sources.
 PREPARE_SOURCES = LOOM_DIR / "Tools/prepare"
-# Each tool and where the Loom build leaves it.
+WINDOWS = sys.platform == "win32"
+EXECUTABLE_SUFFIX = ".exe" if WINDOWS else ""
+# Each tool and where the Loom build leaves it, without the executable suffix.
 PRODUCTS = {
     "loom-compile": "loom/src/loom/tools/loom-compile/loom-compile",
     "loom-link": "loom/src/loom/tools/loom-link/loom-link",
     "hip-loom-prepare": "hip-loom-prepare",
 }
+# Ninja knows each tool by its file name: the target name on Linux, and
+# <name>.exe on Windows, where the Loom tools have no target of that name.
+BUILD_TARGETS = [Path(p).name + EXECUTABLE_SUFFIX for p in PRODUCTS.values()]
+# The tools read paths through narrow argv and file functions, which use the
+# process code page on Windows, but expect UTF-8, which the compiler passes.
+# This manifest makes the code page UTF-8 (Windows 10 1903 or newer).
+UTF8_MANIFEST = LOOM_DIR / "Toolchain/utf8-code-page.manifest"
 
 
 def prepare_sources_sha256(directory=PREPARE_SOURCES):
@@ -82,13 +92,37 @@ def checkout_identity(source, pinned):
     return revision, tree
 
 
+def require_windows_cmake():
+    """hrx-system needs CMake 4.2 or newer on Windows for short object names."""
+    output = subprocess.check_output(["cmake", "--version"], text=True)
+    version = output.split()[2]
+    major, minor = (int(part) for part in version.split("-")[0].split(".")[:2])
+    if (major, minor) < (4, 2):
+        raise SystemExit(
+            f"hrx-system needs CMake 4.2 or newer on Windows (for short object "
+            f"names); found {version}. Put a newer cmake first on PATH, for "
+            f"example from: pip install cmake==4.4.4"
+        )
+
+
 def install(build, prefix, revision, tree, targets):
     directory = prefix / "bin"
     directory.mkdir(parents=True, exist_ok=True)
     hashes = {}
     for name, product in PRODUCTS.items():
-        target = directory / name
-        shutil.copy2(build / product, target)
+        target = directory / (name + EXECUTABLE_SUFFIX)
+        shutil.copy2(build / (product + EXECUTABLE_SUFFIX), target)
+        if WINDOWS:
+            subprocess.run(
+                [
+                    "mt.exe",
+                    "-nologo",
+                    "-manifest",
+                    UTF8_MANIFEST,
+                    f"-updateresource:{target};#1",
+                ],
+                check=True,
+            )
         hashes[name] = hashlib.sha256(target.read_bytes()).hexdigest()
     (prefix / "toolchain.json").write_text(
         json.dumps(
@@ -132,6 +166,8 @@ def main():
     args = p.parse_args()
     source = args.source.resolve()
     revision, tree = checkout_identity(source, pinned_revision())
+    if WINDOWS:
+        require_windows_cmake()
     build = args.work.resolve()
     build.mkdir(parents=True, exist_ok=False)
     options = [
@@ -158,6 +194,21 @@ def main():
         # hip-loom-prepare is built inside the Loom build, against its libraries.
         "-DIREE_CMAKE_TRY_FILE=" + str(PREPARE_SOURCES / "include.cmake"),
     ]
+    if WINDOWS:
+        options += [
+            # Loom reads only the HSA headers. TheRock's Windows SDK ships the
+            # hsa-runtime64 and hsakmt CMake packages without their libraries
+            # (HIP on Windows does not use ROCr), so the package fails to load;
+            # without it, hrx-system takes include/hsa/hsa.h from
+            # IREE_ROCM_PATH, the same SDK headers the Linux build reads.
+            "-DCMAKE_DISABLE_FIND_PACKAGE_hsa-runtime64=ON",
+            # hip-loom-prepare is C++ and includes Loom's C headers, whose
+            # inline functions return compound literals. MSVC rejects those in
+            # C++ (C4576) where GCC and Clang accept them as temporaries. The
+            # flag is set here rather than on the target because the target's
+            # files are hashed into the toolchain identity on every platform.
+            "-DCMAKE_CXX_FLAGS_INIT=/wd4576",
+        ]
     # The manifest records the targets and the pinned configuration; a user
     # option that sets one of these would build something else under that
     # record.
@@ -195,7 +246,7 @@ def main():
             "--parallel",
             str(args.jobs),
             "--target",
-            *PRODUCTS,
+            *BUILD_TARGETS,
         ],
         check=True,
     )

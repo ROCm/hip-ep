@@ -50,6 +50,7 @@
 #include "llvm/Support/Path.h"
 #include "llvm/Support/SourceMgr.h"
 #include "llvm/Support/raw_ostream.h"
+#include "llvm/Support/xxhash.h"
 
 #include "hip/debug_log.h"
 
@@ -205,7 +206,8 @@ void dumpModuleText(mlir::ModuleOp module, llvm::StringRef label,
 #endif
 
 #ifdef ENABLE_ROCMLIRTRITON
-// The Winograd kernels exist for gfx1151 and the gfx12 family only.
+// The Winograd kernels exist for gfx1151, gfx117x and the gfx12 family only
+// (winogradKernelSupportsArch).
 // HIPDNN_EP_WINOGRAD unset: on for gfx1151; 0 / off: off; anything else: on
 // wherever the kernels exist.
 bool winogradRequested(llvm::StringRef arch) {
@@ -236,13 +238,26 @@ resolveRocMlirSettings(const std::optional<std::string> &rocmlirOption,
   return settings;
 }
 
+// Built-in pipeline only: HIPDNN_EP_DEMOTE_F64 feeds the head and tail
+// builders.
+static bool demoteF64Enabled() {
+  std::string v = hip_get_env("HIPDNN_EP_DEMOTE_F64");
+  return v.empty() || hip_value_is_on(v);
+}
+
 std::string rocMlirArtifactTargetFor(const RocMlirSettings &settings,
                                      int64_t (*numCU)()) {
-#ifdef ENABLE_ROCMLIRTRITON
   // Mirror the dispatch order in compileImpl: HIPDNN_EP_PIPELINE takes
-  // precedence, so the rocMLIR arm (and its HSACO) is not reached under it.
-  if (hip_get_env("HIPDNN_EP_PIPELINE").empty() &&
-      rocMlirPipelineRequested(settings)) {
+  // precedence and bypasses the built-in builders (and HIPDNN_EP_DEMOTE_F64).
+  // Fingerprint the full override string so any custom pipeline or option
+  // combination gets its own cache identity.
+  std::string customPipeline = hip_get_env("HIPDNN_EP_PIPELINE");
+  if (!customPipeline.empty()) {
+    return "+pipeline=" + llvm::utohexstr(llvm::xxh3_64bits(customPipeline),
+                                          /*LowerCase=*/true, /*Width=*/16);
+  }
+#ifdef ENABLE_ROCMLIRTRITON
+  if (rocMlirPipelineRequested(settings)) {
     std::string target = mlir::hip::resolveRocMlirArch();
     // Which perfConfig each kernel was tuned to is baked into the embedded
     // HSACO. Autotune runs unless HIP_ROCMLIR_SKIP_BENCHMARKING is set, so
@@ -283,12 +298,16 @@ std::string rocMlirArtifactTargetFor(const RocMlirSettings &settings,
     // different artifact.
     if (!target.empty() && winogradRequested(mlir::hip::resolveRocMlirArch()))
       target += "+winograd";
+    if (!target.empty() && !demoteF64Enabled())
+      target += "+no-demote-f64";
     return target;
   }
 #else
   (void)settings;
   (void)numCU;
 #endif
+  if (!demoteF64Enabled())
+    return "+no-demote-f64";
   return "";
 }
 
@@ -351,6 +370,18 @@ bool CompilerDriver::compileFromModule(
   return compileImpl(module, output_path, options, error_message);
 }
 
+bool CompilerDriver::compileHipModuleToBitcode(
+    mlir::ModuleOp module, llvm::raw_ostream &bitcode,
+    const mlir::hip::CompilationOptionsT &options, std::string &errorMessage) {
+  if (options.output_mode != mlir::hip::OutputMode::LLVM_IR) {
+    errorMessage = "In-memory HIP compilation requires LLVM bitcode output";
+    return false;
+  }
+  hip::compiler::registerAllPasses();
+  hip::compiler::dispatchPluginRegistrationsOnce();
+  return compileImpl(module, {}, options, errorMessage, &bitcode);
+}
+
 bool CompilerDriver::validate(llvm::StringRef input_mlir,
                               std::string &error_message) {
   mlir::MLIRContext context;
@@ -374,7 +405,8 @@ bool CompilerDriver::validate(llvm::StringRef input_mlir,
 bool CompilerDriver::compileImpl(mlir::ModuleOp module,
                                  const std::string &output_path,
                                  const mlir::hip::CompilationOptionsT &options,
-                                 std::string &error_message) {
+                                 std::string &error_message,
+                                 llvm::raw_ostream *hipBitcode) {
   const bool timing = hipdnn_ep_timing_enabled();
   auto phaseStart = timing_now();
   auto totalStart = phaseStart;
@@ -389,7 +421,7 @@ bool CompilerDriver::compileImpl(mlir::ModuleOp module,
   if (timing)
     llvm::errs() << "[CompilerDriver] === Compilation phases ===\n";
 
-  if (!runMLIRPasses(module, options, error_message))
+  if (!runMLIRPasses(module, options, error_message, hipBitcode != nullptr))
     return false;
   logPhase("runMLIRPasses");
 
@@ -415,12 +447,18 @@ bool CompilerDriver::compileImpl(mlir::ModuleOp module,
     logPhase("linkRuntime");
   }
 
-  optimizeLLVMIR(llvmModule.get(), options.opt_level);
+  optimizeLLVMIR(llvmModule.get(), options.opt_level,
+                 options.skip_called_value_propagation);
   logPhase("optimizeLLVMIR");
 
   if (!native) {
-    if (!emitLlvmIr(llvmModule.get(), output_path, error_message))
+    if (hipBitcode) {
+      hipdnn::LLVMBackend backend;
+      backend.emitLlvmIr(*llvmModule, *hipBitcode);
+      COMPILER_DEBUG_LOG("Emitted LLVM bitcode to memory\n");
+    } else if (!emitLlvmIr(llvmModule.get(), output_path, error_message)) {
       return false;
+    }
     logPhase("emitLlvmIr");
   } else {
     // output_path is the final .dll/.so (the EP passes an extension-less temp
@@ -486,7 +524,7 @@ bool CompilerDriver::compileImpl(mlir::ModuleOp module,
 
 bool CompilerDriver::runMLIRPasses(
     mlir::ModuleOp module, const mlir::hip::CompilationOptionsT &options,
-    std::string &error_message) {
+    std::string &error_message, bool hipInput) {
   mlir::PassManager pm(module.getContext());
   // Resolved once here and passed down, so the pipeline choice, the autotune
   // space and the LUT decision all see the same session values.
@@ -515,7 +553,32 @@ bool CompilerDriver::runMLIRPasses(
   std::string customPipeline = hip_get_env("HIPDNN_EP_PIPELINE");
   const bool overridePipeline = !customPipeline.empty();
 
-  if (overridePipeline) {
+  // All built-in pipelines share the same pooling tail.
+  mlir::hip::OnnxToHipPipelineOptions tailOpts;
+  tailOpts.externalizeMinNumElements =
+      mlir::hip::kDefaultExternalizeMinNumElements;
+  tailOpts.skipConstantData = options.skip_constant_data;
+  tailOpts.qmoeExpertOffload = options.qmoe_expert_offload;
+  tailOpts.resolvePoolDomainConflicts = options.resolve_pool_domain_conflicts;
+  if ((hipInput || !overridePipeline) && !options.resolve_pool_domain_conflicts)
+    llvm::errs() << "warning: resolve_pool_domain_conflicts=0 disables pool "
+                    "protection across calls; results may be incorrect\n";
+
+  if (hipInput) {
+    // HIP-dialect input has a single fixed pipeline; the override is for the
+    // ONNX flow, so say so instead of ignoring it silently.
+    if (overridePipeline)
+      llvm::errs() << "WARNING: HIPDNN_EP_PIPELINE is ignored for HIP-dialect "
+                      "input.\n";
+    if (rocMlirPipelineRequested(rocMlir))
+      llvm::errs() << "WARNING: HIPDNN_EP_ROCMLIR is ignored for HIP-dialect "
+                      "input.\n";
+    mlir::hip::buildHipInputPipeline(pm, tailOpts, fileSystem_);
+
+    mlir::hip::HipToLLVMPipelineOptions llvmOpts;
+    llvmOpts.constantsFile = options.constants_file;
+    mlir::hip::buildHipToLLVMPipeline(pm, llvmOpts);
+  } else if (overridePipeline) {
     std::string parseErr;
     llvm::raw_string_ostream parseErrOS(parseErr);
     llvm::StringRef desc = llvm::StringRef(customPipeline).trim();
@@ -581,7 +644,7 @@ bool CompilerDriver::runMLIRPasses(
 
     {
       mlir::PassManager headPm(module.getContext());
-      mlir::hip::buildOnnxToHipPipelineHead(headPm);
+      mlir::hip::buildOnnxToHipPipelineHead(headPm, demoteF64Enabled());
       // rocMLIR convolutions run in proportion to their outputs, so here a
       // slice that steps over output positions also becomes the stride of
       // the convolution it reads (the shared head leaves the step).
@@ -803,11 +866,6 @@ bool CompilerDriver::runMLIRPasses(
                           problemCacheRw)
                    << "\n";
 
-    mlir::hip::OnnxToHipPipelineOptions tailOpts;
-    tailOpts.externalizeMinNumElements =
-        mlir::hip::kDefaultExternalizeMinNumElements;
-    tailOpts.skipConstantData = options.skip_constant_data;
-    tailOpts.qmoeExpertOffload = options.qmoe_expert_offload;
     mlir::hip::buildOnnxToHipPipelineTail(pm, tailOpts, fileSystem_);
 
     mlir::hip::HipToLLVMPipelineOptions rocMlirLlvmOpts;
@@ -827,25 +885,15 @@ bool CompilerDriver::runMLIRPasses(
                       ggmlSchema.str() + "\"";
       return false;
     }
-    mlir::hip::OnnxToHipPipelineOptions ggmlOpts;
-    ggmlOpts.externalizeMinNumElements =
-        mlir::hip::kDefaultExternalizeMinNumElements;
-    ggmlOpts.skipConstantData = options.skip_constant_data;
-    ggmlOpts.qmoeExpertOffload = options.qmoe_expert_offload;
-    mlir::hip::buildGgmlToHipPipeline(pm, ggmlOpts, fileSystem_);
+    mlir::hip::buildGgmlToHipPipeline(pm, tailOpts, fileSystem_);
 
     mlir::hip::HipToLLVMPipelineOptions hipToLlvmOpts;
     hipToLlvmOpts.constantsFile = options.constants_file;
     mlir::hip::buildHipToLLVMPipeline(pm, hipToLlvmOpts);
 #endif
   } else {
-    mlir::hip::OnnxToHipPipelineOptions onnxToHipOpts;
-    onnxToHipOpts.externalizeMinNumElements =
-        mlir::hip::kDefaultExternalizeMinNumElements;
-    onnxToHipOpts.skipConstantData = options.skip_constant_data;
-    onnxToHipOpts.qmoeExpertOffload = options.qmoe_expert_offload;
-
-    mlir::hip::buildOnnxToHipPipeline(pm, onnxToHipOpts, fileSystem_);
+    tailOpts.demoteF64 = demoteF64Enabled();
+    mlir::hip::buildOnnxToHipPipeline(pm, tailOpts, fileSystem_);
 
     mlir::hip::HipToLLVMPipelineOptions hipToLlvmOpts;
     hipToLlvmOpts.constantsFile = options.constants_file;
@@ -982,9 +1030,10 @@ CompilerDriver::translateToLLVMIR(mlir::ModuleOp module,
   return llvmModule;
 }
 
-void CompilerDriver::optimizeLLVMIR(llvm::Module *llvmModule, int optLevel) {
+void CompilerDriver::optimizeLLVMIR(llvm::Module *llvmModule, int optLevel,
+                                    bool skipCalledValuePropagation) {
   hipdnn::LLVMBackend backend;
-  backend.optimizeLLVMIR(llvmModule, optLevel);
+  backend.optimizeLLVMIR(llvmModule, optLevel, skipCalledValuePropagation);
 }
 
 bool CompilerDriver::emitLlvmIr(llvm::Module *llvmModule,
