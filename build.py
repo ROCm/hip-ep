@@ -403,7 +403,8 @@ def run_tests(args, build_dir):
             args.config,
             "-R",
             "MlirGraphInputs|"
-            "StaticPlugins|OutputAllocator|LdsBarrierArchGate|AdaptiveBenchmark"
+            "StaticPlugins|OutputAllocator|LdsBarrierArchGate|EtRelKernelGate"
+            "|DescriptorPlanUnit|AdaptiveBenchmark"
             "|RuntimeLoweringContractsUnit|MatMulNBitsAutotune|HipLegacyTableGen"
             "|HipDeviceSelectionUnit|KvMirrorRuntimeUnitTest|PoolDomainPolicyUnit"
             # The rocMLIR problem key (registered only with
