@@ -597,6 +597,19 @@ void ConvertOnnxToHipPass::runOnOperation() {
     // tiny RewriterBase::Listener flips a flag on any IR mutation; the loop
     // breaks the first round that mutates nothing (capped at kMaxRounds as a
     // safety net).
+    //
+    // The masked row scatter fold runs once ahead of the loop: it matches a
+    // Gather(Shape) that the loop's GatherShapeFold would rewrite.
+    {
+      mlir::RewritePatternSet rowScatterPatterns(ctx);
+      populateMaskedRowScatterFoldPatterns(rowScatterPatterns, ctx);
+      mlir::GreedyRewriteConfig rowScatterConfig;
+      rowScatterConfig.setStrictness(
+          mlir::GreedyRewriteStrictness::ExistingOps);
+      if (mlir::failed(mlir::applyPatternsGreedily(
+              funcOp, std::move(rowScatterPatterns), rowScatterConfig)))
+        return signalPassFailure();
+    }
     {
       struct ChangeFlagListener final : public mlir::RewriterBase::Listener {
         bool changed = false;

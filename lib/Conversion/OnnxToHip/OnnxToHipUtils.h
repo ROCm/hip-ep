@@ -860,6 +860,14 @@ inline constexpr llvm::StringLiteral kSelectedCountsAttr =
 void populateIndexerCountsFoldPatterns(RewritePatternSet &patterns,
                                        MLIRContext *ctx);
 
+/// Pre-lowering pattern set: rewrite a ScatterND of flattened features over
+/// the elements of a mask repeated along the last dim into a ScatterND of
+/// whole feature rows. Must run BEFORE `populateGatherShapeFoldPatterns`
+/// replaces the `Gather(Shape(indices), 0)` it matches. See
+/// MaskedRowScatterFold.cpp.
+void populateMaskedRowScatterFoldPatterns(RewritePatternSet &patterns,
+                                          MLIRContext *ctx);
+
 /// Input slots the pre-lowering folds append to a com.microsoft
 /// `DynamicSparseAttention` after its 17 ORT inputs (absent ones are None):
 /// the gate, then q_norm_weight, k_norm_weight, position_ids, cos_cache and
