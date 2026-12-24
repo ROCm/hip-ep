@@ -168,6 +168,13 @@ does not cover the in-tree LLVM build
 (`--cmake_extra_defines ENABLE_ROCMLIRTRITON=ON`), which needs a single-config
 generator.
 
+Set `HIPDNN_EP_BUILD_PYTORCH=ON` to build the PyTorch frontend: the native Torch
+dialect, the `convert-torch-to-hip` pass (available in `hip-mlir-opt`) and, with a
+real HIP runtime, the `hipep_pytorch` shared library and its C ABI
+(`include/hip-c/pytorch_backend.h`).
+Set `HIPDNN_EP_TORCH_MLIR_ARCHIVE` to use a local copy of the pinned source
+archive. CMake verifies the archive SHA-256.
+
 Run from the project root:
 
 ```bash
@@ -261,9 +268,20 @@ git submodule update --init --recursive
 > `OGA_VERSION` and `OGA_PR_PATCHES` in
 > [`.github/workflows/windows-deps.yml`](../.github/workflows/windows-deps.yml);
 > match those for byte-for-byte reproducibility. `OGA_PR_PATCHES` currently
-> lists the open OGA pull requests 3031, 3032 and 3033, which add the paged
-> Engine on the AMDGPU provider, `engine_benchmark` decode scenarios and packed
-> vision for the paged Engine. They are applied in order on top of the tag.
+> lists these OGA pull requests, applied in order on top of the tag:
+>
+> | PR | What it adds |
+> |---|---|
+> | 3109 | The paged Engine on the AMDGPU provider and `engine_benchmark` on Windows (backport of 3031 to `rel-0.20.0`) |
+> | 3032 | `engine_benchmark` decode scenarios for long generations |
+> | 3098 | Packed vision for the paged Engine (backport of 3033 to `rel-0.20.0`) |
+> | 3118 | The `muse_glimmer` model type with rank-2 `pixel_values`, on `rel-0.20.0` |
+> | 3097 | The `nemotron_h_omni` model type, on `rel-0.20.0` (the same change as 3058 on `main`) |
+> | 3085 | OGA's onnxruntime-extensions pin in `cmake/deps.txt`, moved to a commit whose chat-template engine supports `str.replace`, `str.join` and substring `in` |
+>
+> A pull request against OGA `main` is listed through its `rel-0.20.0`
+> backport when its diff no longer applies to the tag. hip-ep does not pin
+> onnxruntime-extensions itself; it follows OGA's `cmake/deps.txt`.
 
 #### 3c. Build OGA
 
@@ -544,6 +562,25 @@ Dependency versions are pinned in [`cmake/deps.txt`](../cmake/deps.txt) -- the
 single source of truth for LLVM/MLIR/LLD, protobuf, flatbuffers, ONNX Runtime
 and TheRock. To move to a newer version, edit the relevant line there; the next
 configure picks it up (rebuilding from source, or re-resolving from your prefix).
+
+### Download cache and GitHub rate limits
+
+Configure downloads the TheRock SDK and, when needed, the GitHub source archives
+of LLVM, Triton and the AMD code-generation LLVM. Two optional environment
+variables change how:
+
+| Variable | Effect |
+|---|---|
+| `HIPDNN_EP_DOWNLOAD_CACHE` | Directory that keeps these archives across build trees. A pinned archive is downloaded once and reused by every later configure, including after `--clean`. Archives pinned to a full commit hash and the TheRock SDK are kept; an archive named by a branch or tag is not, because it can move. |
+| `GITHUB_TOKEN` | Downloads the GitHub source archives through the authenticated REST tarball endpoint. Anonymous downloads from an address that many machines share can fail with HTTP 429; authenticated ones use the token's own quota. Any token that can read public repositories works. |
+
+With neither set, configure downloads into the build tree as before. The
+Windows CI build jobs set both, with the cache under the runner's tool cache;
+the Linux RMT build sets only `GITHUB_TOKEN`.
+
+With either set, a GitHub source-archive download that hits a rate limit, a
+server error or a network error is retried up to three times, over about two
+minutes. The TheRock SDK download always retries this way.
 
 ## Troubleshooting
 

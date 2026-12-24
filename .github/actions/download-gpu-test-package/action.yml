@@ -4,9 +4,10 @@
 ##
 name: Download GPU test package
 description: >-
-  Download the gpu-test-package artifact and check that it is complete. An
-  incomplete package is downloaded once more; if it is still incomplete the
-  step fails with an error that names the runner.
+  Download the gpu-test-package, from the run's artifact or from an
+  Artifactory URL, and check that it is complete. An incomplete package is
+  downloaded once more; if it is still incomplete the step fails with an error
+  that names the runner.
 
 # actions/download-artifact can report success for a download that stalled
 # partway, leaving only part of the package extracted. The failure would then
@@ -15,33 +16,55 @@ description: >-
 # the package-manifest.tsv the build job writes. Callers check out this
 # directory (sparse .github/actions) before using it, because the GPU jobs do
 # not otherwise check out the repository.
+#
+# A build on the self-hosted Windows-Build runner (a pull request labelled
+# ci-priority) publishes the package to Artifactory instead of uploading an
+# artifact, and the caller passes its URL. The zip is downloaded anonymously
+# and extracted with Windows' tar.exe; the same manifest check applies.
 inputs:
   path:
     description: Directory to download the package into.
     required: true
+  url:
+    description: >-
+      Artifactory URL of the package zip. Empty downloads the gpu-test-package
+      artifact of the run instead.
+    required: false
+    default: ""
 
 runs:
   using: composite
   steps:
     - name: Download GPU test package
       id: download
+      if: inputs.url == ''
       continue-on-error: true
       uses: actions/download-artifact@v4
       with:
         name: gpu-test-package
         path: ${{ inputs.path }}
 
+    - name: Download GPU test package from Artifactory
+      id: download-url
+      if: inputs.url != ''
+      continue-on-error: true
+      shell: pwsh
+      env:
+        PACKAGE_DIR: ${{ inputs.path }}
+        PACKAGE_URL: ${{ inputs.url }}
+      run: '& "$env:GITHUB_ACTION_PATH\fetch-package.ps1" -Url $env:PACKAGE_URL -Path $env:PACKAGE_DIR'
+
     - name: Verify GPU test package
       id: verify
       shell: pwsh
       env:
         PACKAGE_DIR: ${{ inputs.path }}
-        DOWNLOAD_OUTCOME: ${{ steps.download.outcome }}
-        DOWNLOAD_PATH: ${{ steps.download.outputs.download-path }}
+        DOWNLOAD_OUTCOME: ${{ inputs.url == '' && steps.download.outcome || steps.download-url.outcome }}
+        DOWNLOAD_PATH: ${{ inputs.url == '' && steps.download.outputs.download-path || steps.download-url.outputs.download-path }}
       run: '& "$env:GITHUB_ACTION_PATH\verify-package.ps1" -Path $env:PACKAGE_DIR -DownloadOutcome $env:DOWNLOAD_OUTCOME -DownloadPath "$env:DOWNLOAD_PATH"'
 
     - name: Download GPU test package (retry)
-      if: steps.verify.outputs.complete == 'false'
+      if: steps.verify.outputs.complete == 'false' && inputs.url == ''
       id: retry
       continue-on-error: true
       uses: actions/download-artifact@v4
@@ -49,11 +72,21 @@ runs:
         name: gpu-test-package
         path: ${{ inputs.path }}
 
+    - name: Download GPU test package from Artifactory (retry)
+      if: steps.verify.outputs.complete == 'false' && inputs.url != ''
+      id: retry-url
+      continue-on-error: true
+      shell: pwsh
+      env:
+        PACKAGE_DIR: ${{ inputs.path }}
+        PACKAGE_URL: ${{ inputs.url }}
+      run: '& "$env:GITHUB_ACTION_PATH\fetch-package.ps1" -Url $env:PACKAGE_URL -Path $env:PACKAGE_DIR'
+
     - name: Verify GPU test package (retry)
       if: steps.verify.outputs.complete == 'false'
       shell: pwsh
       env:
         PACKAGE_DIR: ${{ inputs.path }}
-        DOWNLOAD_OUTCOME: ${{ steps.retry.outcome }}
-        DOWNLOAD_PATH: ${{ steps.retry.outputs.download-path }}
+        DOWNLOAD_OUTCOME: ${{ inputs.url == '' && steps.retry.outcome || steps.retry-url.outcome }}
+        DOWNLOAD_PATH: ${{ inputs.url == '' && steps.retry.outputs.download-path || steps.retry-url.outputs.download-path }}
       run: '& "$env:GITHUB_ACTION_PATH\verify-package.ps1" -Path $env:PACKAGE_DIR -DownloadOutcome $env:DOWNLOAD_OUTCOME -DownloadPath "$env:DOWNLOAD_PATH" -Final'

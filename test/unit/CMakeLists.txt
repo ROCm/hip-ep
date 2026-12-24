@@ -11,6 +11,13 @@
 
 message(STATUS "Configuring MLIR dialect/pass unit tests")
 
+add_executable(test-pool-domain-policy test_pool_domain_policy.cpp)
+target_include_directories(test-pool-domain-policy PRIVATE
+  ${CMAKE_SOURCE_DIR}/backend-mlir-compiler/custom-op-mlir/src
+)
+target_link_libraries(test-pool-domain-policy PRIVATE mlir_compilation_proto)
+add_test(NAME PoolDomainPolicyUnit COMMAND test-pool-domain-policy)
+
 # Downstream projects can use a legacy .td path as the main mlir-tblgen input.
 # A forwarding include alone exits successfully but emits no C++ interface.
 set(hip_build_includes "${PROJECT_BINARY_DIR}/include")
@@ -395,7 +402,8 @@ if(ENABLE_ROCMLIRTRITON)
       "test-rocmlir-attention-pieces;test_rocmlir_attention_pieces.cpp;RocMlirAttentionPiecesUnit"
       "test-rocmlir-target;test_rocmlir_target.cpp;RocMlirTargetUnit"
       "test-rocmlir-settings;test_rocmlir_settings.cpp;RocMlirSettingsUnit"
-      "test-winograd-rule;test_winograd_rule.cpp;WinogradRuleUnit")
+      "test-winograd-rule;test_winograd_rule.cpp;WinogradRuleUnit"
+      "test-rocmlir-problem-key;test_rocmlir_problem_key.cpp;RocMlirProblemKeyUnit")
     list(GET _rocmlir_test 0 _target)
     list(GET _rocmlir_test 1 _source)
     list(GET _rocmlir_test 2 _ctest_name)
@@ -432,6 +440,8 @@ if(ENABLE_ROCMLIRTRITON)
       FOLDER "mlir/Test/Unit"
     )
   endforeach()
+  # Registers the rocMLIR dialects, whose Triton headers need C++20.
+  target_compile_features(test-rocmlir-problem-key PRIVATE cxx_std_20)
 
   # GPU-free check of the provider's HIPDNN_EP_ROCMLIR_DUMP_* variables. It
   # runs CompilerDriver::compile several times in one process, because the dump

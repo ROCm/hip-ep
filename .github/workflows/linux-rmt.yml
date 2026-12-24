@@ -22,7 +22,7 @@ env:
   # Space-separated microsoft/onnxruntime-genai PR numbers fetched from
   # pull/<n>.diff and applied on top of v<OGA_VERSION>. Part of the OGA cache
   # key. Remove a PR once it lands in the pinned OGA release.
-  OGA_PR_PATCHES: "3109 3032 3098 3118"
+  OGA_PR_PATCHES: "3109 3032 3098 3118 3097 3085"
   # The GPU archs the artifact targets. CI runners have no GPU, so they are passed
   # explicitly (build.py auto-detects from /sys on a real GPU host).
   HIP_ARCHITECTURES: "gfx11-generic;gfx11-7-generic;gfx12-generic"
@@ -116,7 +116,11 @@ jobs:
       # are resolved from source and TheRock auto-downloaded by cmake/deps.cmake.
       # Runtime .so bundling + closure happen in a later step (not in build.py).
       # -----------------------------------------------------------------------
+      # GITHUB_TOKEN authenticates the configure step's GitHub source-archive
+      # downloads (Triton and its LLVM); anonymous ones can hit a rate limit.
       - name: Build onnx-hipdnn-ep
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
           sccache --zero-stats
