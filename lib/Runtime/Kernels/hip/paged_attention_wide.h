@@ -132,13 +132,18 @@ __device__ __forceinline__ bool tile_row(const Args &a, int r, int group, int kv
   return true;
 }
 
+// kLean (single-split launches, i.e. many rows): one S-reduction buffer with
+// a second barrier and V^T staged in 64-dim halves, cutting LDS from 54 to
+// 38 KiB for a third resident block. Split-K launches (few rows) keep the
+// double buffer and full-slice staging, which measured faster there.
+template <bool kLean>
 __global__ void __launch_bounds__(kThreads)
     wide_attention(Args a) {
 #if HIPDNN_HAS_WMMA
   if (*a.status) return;
-  __shared__ float reduce[2][kWaves][16][32];
+  __shared__ float reduce[kLean ? 1 : 2][kWaves][16][32];
   __shared__ _Float16 probs[kWaves][16 * kPStride];
-  __shared__ _Float16 values[kWaves][kSlice * kVStride];
+  __shared__ _Float16 values[kWaves][(kLean ? kSlice / 2 : kSlice) * kVStride];
   // gfx11 fragments repeat across lane halves; gfx12-style ones split K.
   __shared__ _Float16 queries[kWaves][kSteps][16 * 16];
   const int lane = int(threadIdx.x) & 31, wave = int(threadIdx.x) >> 5;
@@ -219,7 +224,8 @@ __global__ void __launch_bounds__(kThreads)
             *reinterpret_cast<const frag_t *>(kr + st * 16), acc);
       s[n] = acc;
     }
-    float *mine = &reduce[it & 1][wave][0][0];
+    const int buffer = kLean ? 0 : (it & 1);
+    float *mine = &reduce[buffer][wave][0][0];
 #pragma unroll
     for (int n = 0; n < 2; ++n)
 #pragma unroll
@@ -232,10 +238,11 @@ __global__ void __launch_bounds__(kThreads)
       for (int e = 0; e < 8; ++e) {
         float sum = 0.f;
 #pragma unroll
-        for (int w = 0; w < kWaves; ++w) sum += reduce[it & 1][w][n * 8 + e][lane];
+        for (int w = 0; w < kWaves; ++w) sum += reduce[buffer][w][n * 8 + e][lane];
         const int key = kb + n * 16 + col;
         sc[n][e] = key < key_end && key <= limits[hipdnn_wmma_acc_row(pair, e)] ? sum * a.scale_log2 : -INFINITY;
       }
+    if constexpr (kLean) HIPDNN_LDS_BARRIER();  // sums read before the next overwrite
 #pragma unroll
     for (int e = 0; e < 8; ++e) {
       float tile_max = fmaxf(sc[0][e], sc[1][e]);
@@ -256,6 +263,44 @@ __global__ void __launch_bounds__(kThreads)
       my_probs[r * kPStride + col] = _Float16(p0);
       my_probs[r * kPStride + 16 + col] = _Float16(p1);
     }
+    if constexpr (kLean) {
+#pragma unroll
+    for (int step = 0; step < 2; ++step) {
+      const frag_t pa = *reinterpret_cast<const frag_t *>(
+          &my_probs[col * kPStride + step * 16 + hipdnn_wmma_k_off(pair)]);
+      // Stage V^T for 16 keys x 64 dims at a time: lane (kp, dq) moves two
+      // keys x 16 dims; positions past the causal end are clamped (P = 0).
+      const int k0 = min(kb + step * 16 + 2 * kp, kmax);
+      const int k1 = min(kb + step * 16 + 2 * kp + 1, kmax);
+      const __half *v0 = a.v + key_row(k0) + wave * kSlice + dq * 16;
+      const __half *v1 = a.v + key_row(k1) + wave * kSlice + dq * 16;
+#pragma unroll
+      for (int half = 0; half < 2; ++half) {
+        half8_t r0[2], r1[2];
+#pragma unroll
+        for (int c = 0; c < 2; ++c) {
+          r0[c] = *reinterpret_cast<const half8_t *>(v0 + half * 64 + c * 8);
+          r1[c] = *reinterpret_cast<const half8_t *>(v1 + half * 64 + c * 8);
+        }
+        wave_sync();  // previous fragment reads precede the overwrite
+#pragma unroll
+        for (int c = 0; c < 2; ++c)
+#pragma unroll
+          for (int j = 0; j < 8; ++j) {
+            typedef _Float16 half2_t __attribute__((ext_vector_type(2)));
+            half2_t pairv = {r0[c][j], r1[c][j]};
+            *reinterpret_cast<half2_t *>(&my_values[(dq * 16 + c * 8 + j) * kVStride + 2 * kp]) = pairv;
+          }
+        wave_sync();
+#pragma unroll
+        for (int i = 0; i < kTiles / 2; ++i) {
+          const frag_t vb = *reinterpret_cast<const frag_t *>(
+              &my_values[(i * 16 + col) * kVStride + hipdnn_wmma_k_off(pair)]);
+          o[half * (kTiles / 2) + i] = HIPDNN_WMMA_F32_16X16X16_F16(pa, vb, o[half * (kTiles / 2) + i]);
+        }
+      }
+    }
+    } else {
 #pragma unroll
     for (int step = 0; step < 2; ++step) {
       // Stage V^T for 16 keys of this wave's D slice: lane (kp, dq) moves two
@@ -288,6 +333,7 @@ __global__ void __launch_bounds__(kThreads)
             &my_values[(i * 16 + col) * kVStride + hipdnn_wmma_k_off(pair)]);
         o[i] = HIPDNN_WMMA_F32_16X16X16_F16(pa, vb, o[i]);
       }
+    }
     }
     wave_sync();  // P fragments read before the next iteration rewrites them
   }
@@ -364,7 +410,8 @@ inline bool launch(hipStream_t stream, const hip_paged_attention_f16_desc &d,
   a.hpg = g.hpg; a.hpr = g.hpr; a.tpt = g.tpt; a.groups = g.groups; a.splits = g.splits;
   const float scale = d.scale == 0 ? 1.0f / std::sqrt(float(kD)) : d.scale;
   a.scale_log2 = scale * 1.4426950408889634f;
-  hipLaunchKernelGGL(wide_attention,
+  auto kernel = g.splits == 1 ? wide_attention<true> : wide_attention<false>;
+  hipLaunchKernelGGL(kernel,
                      dim3(unsigned(g.tiles), unsigned(d.kv_num_heads * g.groups), unsigned(g.splits)),
                      dim3(kThreads), 0, stream, a);
   if (hipGetLastError() != hipSuccess) { *rc = HIP_PAGED_ATTENTION_HIP_ERROR; return true; }
