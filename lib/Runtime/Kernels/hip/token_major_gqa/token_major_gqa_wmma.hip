@@ -137,8 +137,13 @@ __global__ void __launch_bounds__(Waves *kWarp)
   // The part's first column.
   const int column0 = part * (D / Split);
   const int64_t sequence = blockIdx.z;
-  const int kvHead = blockIdx.y;
-  const int row0 = blockIdx.x * kBlockRows;
+  // Block x: KV head x % kvHeads of row block x / kvHeads. A row block's KV
+  // heads are dispatched together, so the blocks running at once read whole
+  // rows of the token-major cache (every head's columns of a key) rather
+  // than one head's columns at the cache's row stride, which the L2 keeps
+  // little of: each row block would then read its keys from memory again.
+  const int kvHead = blockIdx.x % kvHeads;
+  const int row0 = blockIdx.x / kvHeads * kBlockRows;
   const int groupRows = queryTokens * groupRatio;
 
   if (thread == 0)
@@ -508,9 +513,9 @@ int launchTransposed(const TileAttentionArgs &a) {
   constexpr int kBlockRows = Waves / Split * kTileRows;
   const int64_t ratio = a.queryHeads / a.kvHeads;
   const int64_t rows = a.queryTokens * ratio;
-  const dim3 grid(static_cast<unsigned>((rows + kBlockRows - 1) / kBlockRows),
-                  static_cast<unsigned>(a.kvHeads),
-                  static_cast<unsigned>(a.batchCount));
+  const dim3 grid(static_cast<unsigned>((rows + kBlockRows - 1) / kBlockRows *
+                                        a.kvHeads),
+                  1, static_cast<unsigned>(a.batchCount));
   (void)hipGetLastError();
   hipLaunchKernelGGL(
       (transposedAttentionKernel<D, KeyTile, Waves, Split>), grid,
@@ -549,7 +554,10 @@ bool wmmaTakes(const TileAttentionArgs &a) {
                  std::max(a.headDimension, a.valueWidth) <=
              INT32_MAX &&
          a.cacheCapacity * a.queryTokens <= INT32_MAX &&
-         a.batchCount <= 65535 && a.kvHeads <= 65535 && wmmaDevice();
+         a.batchCount <= 65535 &&
+         (a.queryTokens * (a.queryHeads / a.kvHeads) + 15) / 16 * a.kvHeads <=
+             INT32_MAX &&
+         wmmaDevice();
 }
 
 } // namespace
