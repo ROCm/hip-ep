@@ -257,7 +257,7 @@ test('a symlink added in a merge dismisses the approval even if its target looks
 });
 
 test('codeLines drops whole-line comments only', () => {
-  assert.equal(codeLines('a.yml', '# c\nkey: 1 # trailing\n\n  # indented\n'), 'key: 1 # trailing\n');
+  assert.equal(codeLines('a.yml', '# c\nkey: 1 # trailing\n\n  # indented\n'), 'key: 1 # trailing\n\n');
   assert.equal(codeLines('a.yml', '#!/bin/sh\n# NOTE: kept\n'), '#!/bin/sh\n# NOTE: kept\n');
   assert.equal(codeLines('a.cpp', '/* a\n * b\n */\nint x;\n/* c */ int y;\n// d\n'), 'int x;\n/* c */ int y;\n');
   assert.equal(codeLines('a.cpp', '/* note */ return 1; /* tail */\n'), '/* note */ return 1; /* tail */\n');

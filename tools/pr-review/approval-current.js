@@ -75,7 +75,7 @@ function codeLines(path, text) {
       else if (end !== line.length - 2) lines.push(raw);
     } else lines.push(raw);
   }
-  return lines.length ? lines.join('\n') + '\n' : '';
+  return lines.join('\n');
 }
 
 // Blob text at <rev>:<path>, '' when absent, null when binary or non-regular.
