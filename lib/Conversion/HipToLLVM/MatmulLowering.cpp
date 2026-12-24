@@ -173,6 +173,55 @@ struct MatmulOpLowering : public ConvertOpToLLVMPattern<MatmulOp> {
     // weight as stored when the call fits one, and makes hipBLASLt's call
     // (B widened first) otherwise.
     if (op.isDenseWeightProduct()) {
+      auto add = dyn_cast_or_null<AddOp>(op->getNextNode());
+      auto matchesBias = [&]() {
+        auto bias = cast<MemRefType>(add.getRhs().getType());
+        auto output = cast<MemRefType>(add.getOutput().getType());
+        auto width = BType.getDimSize(BRank - 2);
+        return width > 8 && output.hasStaticShape() &&
+               output.getElementType().isF32() &&
+               output.getNumElements() / width >= 64 &&
+               output.getShape() ==
+                   cast<MemRefType>(op.getOutput().getType()).getShape() &&
+               bias.hasStaticShape() && bias.getElementType().isF32() &&
+               bias.getRank() > 0 && bias.getNumElements() == width &&
+               bias.getShape().back() == width;
+      };
+      if (op->hasAttr("hip.single_bias_user") && add && op.getConstantB() &&
+          AType.getElementType().isF32() &&
+          !transA && transB && BType.getElementType().isF16() &&
+          AType.hasStaticShape() && BType.hasStaticShape() && BRank >= 2 &&
+          llvm::all_of(BType.getShape().drop_back(2),
+                       [](int64_t extent) { return extent == 1; }) &&
+          add.getLhs() == op.getOutput() && add.getCtx() == op.getCtx() &&
+          matchesBias()) {
+        Value bias = rewriter.getRemappedValue(add.getRhs());
+        Value output = rewriter.getRemappedValue(add.getOutput());
+        if (bias && output) {
+          Value rows = LLVM::MulOp::create(rewriter, loc, batchCount, M);
+          SmallVector<Value> args = {
+              statePtr,
+              getOpStateSlotValue(op, rewriter, loc),
+              APtr,
+              BPtr,
+              extractContiguousMemRefPtr(bias, rewriter, loc),
+              extractContiguousMemRefPtr(output, rewriter, loc),
+              rows,
+              N,
+              K};
+          SmallVector<Type> types = {ptrType, i32Type, ptrType,
+                                     ptrType, ptrType, ptrType,
+                                     i64Type, i64Type, i64Type};
+          auto fused = LLVM::lookupOrCreateFn(
+              rewriter, module, "wrap_scaled_matmul_bias", types, i32Type);
+          if (failed(fused))
+            return failure();
+          LLVM::CallOp::create(rewriter, loc, *fused, args);
+          rewriter.eraseOp(add);
+          rewriter.eraseOp(op);
+          return success();
+        }
+      }
       SmallVector<Value, 15> denseArgs = {
           statePtr,
           getOpStateSlotValue(op, rewriter, loc),

@@ -1256,6 +1256,19 @@ int wrap_gated_delta_net_ggml_cache(
   return 0;
 }
 
+int wrap_scaled_matmul_bias(RuntimeState *state, int32_t slot,
+                            const float *input, const void *weight,
+                            const float *bias, float *output, int64_t rows,
+                            int64_t width, int64_t depth) {
+  (void)slot;
+  if (!state || !input || !weight || !bias || !output || rows < 64 ||
+      width <= 8 || depth <= 0)
+    return -1;
+  MOCK_PRINT("[MOCK] wrap_scaled_matmul_bias(M=%lld, N=%lld, K=%lld)\n",
+             (long long)rows, (long long)width, (long long)depth);
+  return 0;
+}
+
 int wrap_dense_weight_matmul(RuntimeState *state, int32_t op_state_slot,
                              const void *A, const void *B, void *output,
                              int64_t M, int64_t N, int64_t K,

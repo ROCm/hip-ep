@@ -1236,6 +1236,52 @@ int wrap_hyper_connection_post_mix_norm_q8_1(
   }());
 }
 
+static int scaledMatmul(RuntimeState *state, int32_t op_state_slot,
+                        const float *input, const void *weight,
+                        const float *bias, float *product, int64_t rows,
+                        int64_t width, int64_t depth) {
+  void *stream = hipdnn_ep_state_get_stream(state);
+  if (!stream)
+    return -1;
+  const size_t inputBytes = static_cast<size_t>(rows * depth) * 2;
+  const size_t productBytes = static_cast<size_t>(rows * width) * 2;
+  // The product's start aligned for hipBLASLt.
+  const size_t productOffset = (inputBytes + 255) & ~size_t{255};
+  const size_t scalesOffset = (productOffset + productBytes + 3) & ~size_t{3};
+  if (hipdnn_ep_state_ensure_matmul_dp4a_scratch(
+          state, scalesOffset + static_cast<size_t>(rows) * 4) != 0)
+    return -1;
+  auto *scratch =
+      static_cast<char *>(hipdnn_ep_state_get_matmul_dp4a_scratch(state));
+  if (!scratch)
+    return -1;
+  void *halfInput = scratch;
+  void *halfProduct = scratch + productOffset;
+  auto *scales = reinterpret_cast<float *>(scratch + scalesOffset);
+  if (hip_ggml_half_rows(stream, input, halfInput, scales, rows, depth) != 0 ||
+      wrap_hipblasLtMatmul(state, op_state_slot, halfInput, weight, halfProduct,
+                           rows, width, depth, /*batch_count=*/1,
+                           HIPDNN_EP_DATATYPE_HALF, /*b_batch_stride=*/0,
+                           /*transA=*/0, /*transB=*/1) != 0)
+    return -1;
+  if (bias)
+    return hip_ggml_scale_rows_bias(stream, halfProduct, scales, bias, product,
+                                    rows, width);
+  return hip_ggml_scale_rows(stream, halfProduct, scales, product, rows, width);
+}
+
+extern "C" int wrap_scaled_matmul_bias(RuntimeState *state, int32_t slot,
+                                       const float *input, const void *weight,
+                                       const float *bias, float *output,
+                                       int64_t rows, int64_t width,
+                                       int64_t depth) {
+  if (!state || !input || !weight || !bias || !output || rows < 64 ||
+      width <= 8 || depth <= 0)
+    return flagFailure(state, -1);
+  return flagFailure(state, scaledMatmul(state, slot, input, weight, bias,
+                                         output, rows, width, depth));
+}
+
 int wrap_dense_weight_matmul(RuntimeState *state, int32_t op_state_slot,
                              const void *A, const void *B, void *output,
                              int64_t M, int64_t N, int64_t K,
@@ -1294,31 +1340,8 @@ int wrap_dense_weight_matmul(RuntimeState *state, int32_t op_state_slot,
       constexpr int64_t kHalfProductRows = 64;
       if (b_type == HIPDNN_EP_DATATYPE_HALF && oneMatrix &&
           rows >= kHalfProductRows) {
-        const size_t inputBytes = static_cast<size_t>(rows * K) * 2;
-        const size_t productBytes = static_cast<size_t>(rows * N) * 2;
-        // The product's start aligned for hipBLASLt.
-        const size_t productOffset = (inputBytes + 255) & ~size_t{255};
-        const size_t scalesOffset =
-            (productOffset + productBytes + 3) & ~size_t{3};
-        if (hipdnn_ep_state_ensure_matmul_dp4a_scratch(
-                state, scalesOffset + static_cast<size_t>(rows) * 4) != 0)
-          return -1;
-        auto *scratch =
-            static_cast<char *>(hipdnn_ep_state_get_matmul_dp4a_scratch(state));
-        if (!scratch)
-          return -1;
-        void *halfInput = scratch;
-        void *halfProduct = scratch + productOffset;
-        auto *scales = reinterpret_cast<float *>(scratch + scalesOffset);
-        if (hip_ggml_half_rows(stream, input, halfInput, scales, rows, K) !=
-                0 ||
-            wrap_hipblasLtMatmul(state, op_state_slot, halfInput, B,
-                                 halfProduct, rows, N, K, /*batch_count=*/1,
-                                 HIPDNN_EP_DATATYPE_HALF, /*b_batch_stride=*/0,
-                                 /*transA=*/0, /*transB=*/1) != 0)
-          return -1;
-        return hip_ggml_scale_rows(stream, halfProduct, scales, product, rows,
-                                   N);
+        return scaledMatmul(state, op_state_slot, input, B, nullptr, product,
+                            rows, N, K);
       }
     }
     // hipBLASLt's f32 product, as hip.matmul's own call makes it; a

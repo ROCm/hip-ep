@@ -5779,6 +5779,10 @@ HIP_KERNEL_API int hip_ggml_half_rows(void *stream, const float *input,
 HIP_KERNEL_API int hip_ggml_scale_rows(void *stream, const void *input,
                                        const float *scales, float *output,
                                        int64_t rows, int64_t N);
+HIP_KERNEL_API int hip_ggml_scale_rows_bias(void *stream, const void *input,
+                                            const float *scales,
+                                            const float *bias, float *output,
+                                            int64_t rows, int64_t width);
 
 HIP_KERNEL_API int hip_kquant_matmul_q8_1(void *stream,
                                           const void *quantized_activation,

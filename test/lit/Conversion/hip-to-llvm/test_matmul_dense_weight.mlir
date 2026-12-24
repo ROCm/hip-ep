@@ -46,6 +46,34 @@ func.func @bf16_weight(%ctx: !hip.context, %x: memref<1x1x3x64xf32, 1>,
   return
 }
 
+// CHECK-LABEL: llvm.func @scaled_bias(
+// CHECK: llvm.call @wrap_scaled_matmul_bias(
+// CHECK-NOT: llvm.call
+// CHECK: llvm.return
+func.func @scaled_bias(%ctx: !hip.context, %input: memref<64x32xf32, 1>,
+                       %weight: memref<16x32xf16, 1>, %bias: memref<1x16xf32, 1>,
+                       %output: memref<64x16xf32, 1>) {
+  hip.matmul(%ctx) ins(%input, %weight : memref<64x32xf32, 1>, memref<16x32xf16, 1>)
+      outs(%output : memref<64x16xf32, 1>) {transB = 1 : i64, constant_b, hip.single_bias_user}
+  hip.add(%ctx) ins(%output, %bias : memref<64x16xf32, 1>, memref<1x16xf32, 1>)
+      outs(%output : memref<64x16xf32, 1>)
+  return
+}
+
+// CHECK-LABEL: llvm.func @small_bias(
+// CHECK: llvm.call @wrap_dense_weight_matmul(
+// CHECK-NOT: wrap_scaled_matmul_bias
+// CHECK: llvm.return
+func.func @small_bias(%ctx: !hip.context, %input: memref<8x32xf32, 1>,
+                      %weight: memref<16x32xf16, 1>, %bias: memref<1x16xf32, 1>,
+                      %output: memref<8x16xf32, 1>) {
+  hip.matmul(%ctx) ins(%input, %weight : memref<8x32xf32, 1>, memref<16x32xf16, 1>)
+      outs(%output : memref<8x16xf32, 1>) {transB = 1 : i64, constant_b, hip.single_bias_user}
+  hip.add(%ctx) ins(%output, %bias : memref<8x16xf32, 1>, memref<1x16xf32, 1>)
+      outs(%output : memref<8x16xf32, 1>)
+  return
+}
+
 // An f16 weight [K, N] (transB 0) is no error: the runtime takes hipBLASLt
 // for what its kernels do not read.
 // CHECK-LABEL: llvm.func @f16_weight_k_major(

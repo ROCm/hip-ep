@@ -10,7 +10,7 @@
 //--- block.mlir
 // BLOCK-LABEL: func.func @encoder(
 // BLOCK: %[[U:.*]] = hip.matmul(%{{.*}}) ins(%{{.*}}, %arg4 : tensor<1x1x64x64xf32>, tensor<1x1x128x64xf16>)
-// BLOCK-SAME: outs(%{{.*}} : tensor<1x1x64x128xf32>) {constant_b, transB = 1 : i64}
+// BLOCK-SAME: outs(%{{.*}} : tensor<1x1x64x128xf32>) {constant_b, hip.single_bias_user, transB = 1 : i64}
 // BLOCK: hip.matmul(%{{.*}}) ins(%{{.*}}, %arg6 : tensor<1x1x64x128xf32>, tensor<1x1x64x128xf16>)
 // BLOCK-SAME: outs(%{{.*}} : tensor<1x1x64x64xf32>) {constant_b, transB = 1 : i64}
 // BLOCK: return %{{.*}} : tensor<1x1x64x64xf32>

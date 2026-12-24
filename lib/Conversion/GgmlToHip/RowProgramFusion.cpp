@@ -806,6 +806,27 @@ void fuseHipRowPrograms(ModuleOp module) {
     foldHalfRoundTrips(function);
     RowProgramBuilder(function).run();
     eraseDeadCasts(function);
+    function.walk([](AddOp add) {
+      auto product = add.getLhs().getDefiningOp<MatmulOp>();
+      if (!product || !product.getConstantB() || product.getTransA() ||
+          !product.getTransB() || !add.getLhs().hasOneUse() ||
+          product.getCtx() != add.getCtx() || !isHalfRows(product.getB()))
+        return;
+      auto weight = cast<RankedTensorType>(product.getB().getType());
+      auto result = cast<RankedTensorType>(add.getLhs().getType());
+      const int64_t width = lastExtent(result);
+      if (!result.hasStaticShape() || !weight.hasStaticShape() ||
+          !result.getElementType().isF32() || width <= 8 ||
+          result.getNumElements() / width < 64 ||
+          result != add.getOutput().getType() ||
+          !isVector(add.getRhs(), width) ||
+          lastExtent(add.getRhs().getType()) != width || weight.getRank() < 2 ||
+          llvm::any_of(
+              weight.getShape().drop_back(2),
+              [](int64_t extent) { return extent != 1; }))
+        return;
+      product->setAttr("hip.single_bias_user", UnitAttr::get(add.getContext()));
+    });
   });
 }
 
