@@ -37,6 +37,7 @@
 // Generated header for the `OpStateOpInterface` C++ interface class. Must
 // precede HipOps.h.inc — stateful ops reference `OpStateOpInterface::Trait`.
 #include "hip/Dialect/Hip/IR/HipOpStateInterface.h.inc"
+#include "hip/Dialect/Hip/IR/HipOutlinedCallOpInterface.h.inc"
 
 // Generated header for `ElementMoveOpInterface`. Must precede HipOps.h.inc.
 #include "hip/Dialect/Hip/IR/HipElementMoveInterface.h.inc"

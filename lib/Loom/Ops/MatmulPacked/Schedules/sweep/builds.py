@@ -19,14 +19,19 @@ protocol (config.MEASUREMENT_PROTOCOL), so a runner left from other sources
 never times a resumed sweep.
 
 The build directory keeps the last forced table until --restore configures
-it back to the schedule directory it had before the first build."""
+it back to the schedule directory it had before the first build.
+
+Each packaged build records its identity in WORK/builds/<b>/identity.json:
+the packaged table's and rules' hashes, which must equal the plan's, and a
+hash of the whole package (package_sha256). A build packaged for another
+table or rules is never reused: the stage exits instead."""
 
 import concurrent.futures
 import json
 import shutil
 import subprocess
 
-from config import PACKAGED_TABLES, require_runner_protocol
+from config import PACKAGED_TABLES, file_sha256, require_runner_protocol, tree_sha256
 from inputs import Encodings
 
 
@@ -89,9 +94,43 @@ def package(settings, plan, build):
         raise SystemExit(
             f"build {build}: the packaged {target} table is not the forced one"
         )
+    identity = {
+        "target": target,
+        "table_sha256": file_sha256(packaged),
+        "rules_sha256": file_sha256(out / PACKAGED_TABLES / f"{target}_rules.loom"),
+        "package_sha256": tree_sha256(out / "share/hip-ep/loom"),
+    }
+    _check_identity(plan, build, identity)
+    (out / "identity.json").write_text(json.dumps(identity, indent=1) + "\n")
     runner.parent.mkdir(parents=True, exist_ok=True)
     shutil.copy2(settings.build / "bin" / "test-loom-packed-device", runner)
     require_runner_protocol(runner)
+
+
+def _check_identity(plan, build, identity):
+    """Exits unless a packaged build holds the plan's table and rules. A
+    target without its own rules packages the neutral preferences, so only
+    the table is compared then."""
+    entry = plan["builds"][build]
+    wanted = {"target": plan["target"], "table_sha256": entry.get("table_sha256")}
+    if entry.get("rules_sha256"):
+        wanted["rules_sha256"] = entry["rules_sha256"]
+    found = {key: identity.get(key) for key in wanted}
+    if found != wanted:
+        raise SystemExit(
+            f"build {build} was packaged with {found}, the plan has {wanted}: "
+            "plan into a new work directory"
+        )
+
+
+def identity_of(settings, plan, build):
+    """The packaged identity of |build|, checked against the plan."""
+    path = settings.work / "builds" / str(build) / "identity.json"
+    if not path.exists():
+        raise SystemExit(f"{path} is missing: run the build stage")
+    identity = json.loads(path.read_text())
+    _check_identity(plan, build, identity)
+    return identity
 
 
 def compile_one(settings, encodings, plan, build, encoding, storage, key):
@@ -161,9 +200,12 @@ def run(settings, builds=None, restore=False):
     encodings = Encodings(settings)
     for build in builds or [b["build"] for b in plan["builds"]]:
         marker = settings.work / "builds" / str(build) / ".packaged"
-        if not marker.exists():
+        identity = settings.work / "builds" / str(build) / "identity.json"
+        if not marker.exists() or not identity.exists():
             package(settings, plan, build)
             marker.touch()
+        else:
+            identity_of(settings, plan, build)
         keys = sorted(plan["builds"][build]["points"])
         jobs = [
             (encoding, storage, key)

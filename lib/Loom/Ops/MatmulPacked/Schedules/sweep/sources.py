@@ -100,6 +100,12 @@ def _records(settings, encoding):
 
 def run(settings, tag, sources_dir, encodings=None):
     plan = settings.plan()
+    if plan.get("schedule", "built-in") != "built-in":
+        raise SystemExit(
+            "a benchmark plan (schedule shipped) times the shipped table, not the "
+            "built-in schedule the generator compares with; plan a sweep without "
+            '"schedule" for sources'
+        )
     target = plan["target"]
     sources_dir.mkdir(parents=True, exist_ok=True)
     counts = {}

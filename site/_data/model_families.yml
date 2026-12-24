@@ -29,7 +29,7 @@
   vendor: Alibaba
   blurb: >-
     The widest family in the matrix, and the one with the most versions in it:
-    two Qwen2.5 text models, and seven Qwen3.x vision-language models spanning
+    Qwen2.5 text models and Qwen3.x and Qwen4 vision-language models spanning
     dense decoders, sparse mixtures of experts, Gated DeltaNet and QSA.
 
 - slug: gemma
@@ -95,3 +95,9 @@
   blurb: >-
     A 196B sparse MoE that activates about 11B parameters per token, added in
     v0.5.3.
+
+- slug: minicpm
+  name: MiniCPM
+  vendor: OpenBMB
+  blurb: >-
+    A compact vision-language model with a one-billion-parameter FP16 export.

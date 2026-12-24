@@ -8,8 +8,8 @@
 #include "Graph.h"
 
 #include "hip/Conversion/GgmlToHip/PackedMatmulAdmission.h"
+#include "hip/Dialect/Hip/IR/HipKQuant.h"
 #include "hip/Dialect/Hip/Transforms/Pipelines.h"
-#include "hip/Dialect/IR/HipKQuant.h"
 #include "hip/Frontend/Ggml/GgmlTensor.h"
 
 #include "llvm/ADT/STLExtras.h"
@@ -18,6 +18,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <map>
 #include <optional>
 #include <set>
 #include <sstream>
@@ -25,6 +26,10 @@
 
 namespace hipep_backend {
 namespace {
+
+bool isBF16Type(int32_t type) {
+  return hip::ggml::typeName(type).value_or("") == "bf16";
+}
 
 bool isDenseType(int32_t type) {
   const std::string name = hip::ggml::typeName(type).value_or("");
@@ -112,6 +117,12 @@ const std::set<std::string> &supportedOps() {
         "ADD",
         "MUL",
         "RMS_NORM",
+        // A vision encoder's: its layer norms, its patches, its position
+        // embeddings fitted to the image, its pooling.
+        "NORM",
+        "IM2COL",
+        "UPSCALE",
+        "POOL_2D",
         "MUL_MAT",
         "ROPE",
         "GLU",
@@ -160,6 +171,10 @@ const std::set<std::string> &supportedOps() {
         "SQRT",
         "LOG",
         "POOL_1D",
+        // A Mamba-2 layer's scan.
+        "SSM_SCAN",
+        // A depthwise convolution of one kernel row.
+        "CONV_2D_DW",
     };
     const char *filter = std::getenv("HIPEP_BACKEND_OPS");
     if (filter == nullptr || *filter == 0)
@@ -223,6 +238,24 @@ bool supports(const hipep_backend_split_desc &desc,
          indices.ne[3] != 1))
       return false;
   }
+  // Sources ggml 1.3 adds, which no lowering reads: a product's scales
+  // (ggml_mul_mat_ext, ggml_mul_mat_id_ext), an attention's bias
+  // (ggml_flash_attn_ext_set_bias) and a gated delta rule's replay of pending
+  // tokens (ggml_gated_delta_net_ext).
+  static const std::map<std::string, int> kFirstUnreadSource = {
+      {"MUL_MAT", 2},
+      {"MUL_MAT_ID", 3},
+      {"FLASH_ATTN_EXT", 6},
+      {"GATED_DELTA_NET", 6},
+  };
+  if (auto it = kFirstUnreadSource.find(op); it != kFirstUnreadSource.end()) {
+    for (int i = it->second; i < 10; ++i) {
+      if (node.src[i] >= 0) {
+        logRefusal(node, "a source the lowering does not read");
+        return false;
+      }
+    }
+  }
   // Only GGML's zero padding: the circular one wraps around.
   if (op == "PAD" && node.op_params[8] != 0)
     return false;
@@ -241,7 +274,7 @@ bool supports(const hipep_backend_split_desc &desc,
   if (op == "MUL_MAT" && node.src[0] >= 0 &&
       static_cast<size_t>(node.src[0]) < desc.n_tensors) {
     const int32_t type = tensorAt(desc, static_cast<size_t>(node.src[0])).type;
-    if (!isDenseType(type) && !isKQuantType(type)) {
+    if (!isDenseType(type) && !isKQuantType(type) && !isBF16Type(type)) {
       if (std::optional<llvm::StringRef> reason =
               packedMatmulRefusal(desc, node, packedEncodings)) {
         logRefusal(node, *reason);
@@ -270,7 +303,8 @@ bool supports(const hipep_backend_split_desc &desc,
   // F32 only, as the lowerings take them (FILL F16 too: an attention mask).
   const std::string nodeType = hip::ggml::typeName(node.type).value_or("");
   if ((op == "UNARY" || op == "SQR" || op == "SQRT" || op == "LOG" ||
-       op == "POOL_1D") &&
+       op == "POOL_1D" || op == "NORM" || op == "POOL_2D" || op == "UPSCALE" ||
+       op == "CONV_2D_DW") &&
       nodeType != "f32")
     return false;
   if (op == "FILL" && nodeType != "f32" && nodeType != "f16")
@@ -290,6 +324,56 @@ bool supports(const hipep_backend_split_desc &desc,
     if (kernel <= 0 || node.op_params[2] != kernel || node.op_params[3] != 0 ||
         tensorAt(desc, static_cast<size_t>(node.src[0])).ne[0] % kernel != 0)
       return false;
+  }
+  // A bilinear interpolation of dimensions zero and one (corners aligned or
+  // not), the others carried: hip.resize.
+  if (op == "UPSCALE" && node.src[0] >= 0) {
+    const hipep_backend_tensor_desc &input =
+        tensorAt(desc, static_cast<size_t>(node.src[0]));
+    constexpr int32_t kBilinear = 1, kAlignCorners = 1 << 8;
+    if ((node.op_params[0] & ~kAlignCorners) != kBilinear ||
+        input.ne[2] != node.ne[2] || input.ne[3] != node.ne[3])
+      return false;
+  }
+  // A 2-D im2col of windows that tile the image (a vision encoder's
+  // patches: stride the kernel, no padding or dilation), into F32 or F16.
+  if (op == "IM2COL" && node.src[0] >= 0 && node.src[1] >= 0) {
+    const hipep_backend_tensor_desc &kernel =
+        tensorAt(desc, static_cast<size_t>(node.src[0]));
+    const hipep_backend_tensor_desc &image =
+        tensorAt(desc, static_cast<size_t>(node.src[1]));
+    const std::string from = hip::ggml::typeName(image.type).value_or("");
+    if (node.op_params[6] != 1 || node.op_params[0] != kernel.ne[0] ||
+        node.op_params[1] != kernel.ne[1] || node.op_params[2] != 0 ||
+        node.op_params[3] != 0 || node.op_params[4] != 1 ||
+        node.op_params[5] != 1 || (from != "f32" && from != "f16") ||
+        (nodeType != "f32" && nodeType != "f16"))
+      return false;
+  }
+  // One f32 or f16 kernel row over an f32 input, unit strides and no padding
+  // (stride, padding and dilation pairs), over channels in GGML's [W, H, C, N]
+  // order.
+  if (op == "CONV_2D_DW") {
+    if (node.src[0] < 0 || node.src[1] < 0)
+      return false;
+    const hipep_backend_tensor_desc &kernel =
+        tensorAt(desc, static_cast<size_t>(node.src[0]));
+    const std::string kernelType =
+        hip::ggml::typeName(kernel.type).value_or("");
+    if ((kernelType != "f32" && kernelType != "f16") ||
+        hip::ggml::typeName(
+            tensorAt(desc, static_cast<size_t>(node.src[1])).type)
+                .value_or("") != "f32") {
+      logRefusal(node, "a kernel of neither f32 nor f16, or an input not f32");
+      return false;
+    }
+    if (kernel.ne[1] != 1 || node.op_params[0] != 1 || node.op_params[1] != 1 ||
+        node.op_params[2] != 0 || node.op_params[3] != 0 ||
+        node.op_params[4] <= 0 || node.nb[0] != 4) {
+      logRefusal(node, "not one kernel row, unit strides, no padding and "
+                       "channels apart");
+      return false;
+    }
   }
   // F32 and F16 copies between them, and F32 to I32 and back (ggml_cast).
   if (op == "CPY" && node.src[0] >= 0) {
@@ -313,6 +397,14 @@ bool supports(const hipep_backend_split_desc &desc,
         (std::string(table.op ? table.op : "") != "NONE" ||
          table.view_src >= 0 || table.ne[2] != 1 || table.ne[3] != 1 ||
          indices.ne[1] != 1 || indices.ne[2] != 1 || indices.ne[3] != 1))
+      return false;
+  }
+  // One decay a head (Mamba-2), one state snapshot, and a state row the
+  // kernel's wave carries (at most 8 floats a lane).
+  if (op == "SSM_SCAN" && node.src[0] >= 0 && node.src[3] >= 0) {
+    if (tensorAt(desc, static_cast<size_t>(node.src[3])).ne[0] != 1 ||
+        node.op_params[0] != 1 ||
+        tensorAt(desc, static_cast<size_t>(node.src[0])).ne[0] > 256)
       return false;
   }
   // A gate per value head, not per channel (KDA), and the kernel's widths.
@@ -341,8 +433,7 @@ bool supports(const hipep_backend_split_desc &desc,
       continue;
     }
     // A bf16 weight (a multi-token prediction layer's gates) is widened.
-    const bool bf16Weight = i == 0 && op == "MUL_MAT" &&
-                            hip::ggml::typeName(type).value_or("") == "bf16";
+    const bool bf16Weight = i == 0 && op == "MUL_MAT" && isBF16Type(type);
     // A packed weight MUL_MAT multiplies by, and a packed table's rows
     // (GET_ROWS) are decoded from: the kernels read its blocks where
     // llama.cpp loaded them.
