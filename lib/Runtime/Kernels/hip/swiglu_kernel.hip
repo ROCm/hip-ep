@@ -27,12 +27,6 @@ template <> struct SwigluTraits<__half> {
     return __half2float(value);
   }
   __device__ static __half store(ComputeType value) {
-#ifdef __AMDGCN__
-    // Prevent AMDGPU ISel from fusing the preceding f32 multiply with fptrunc
-    // into single-rounded v_fma_mix{lo,hi}_f16 so f32->f16 stores match
-    // hip_mul(f32) + hip_cast(f32->f16) bit-for-bit on halfway ties.
-    asm("" : "+v"(value));
-#endif
     return __float2half(value);
   }
   __device__ static ComputeType expFn(ComputeType value) { return expf(value); }
@@ -56,7 +50,7 @@ template <> struct SwigluTraits<double> {
   __device__ static ComputeType expFn(ComputeType value) { return exp(value); }
 };
 
-template <typename T, bool PROMOTE = false>
+template <typename T, bool PROMOTE = false, bool ROUND_BEFORE_CAST = false>
 __device__ __forceinline__ T computeSwiglu(T gateValue, T upValue) {
   using Traits = SwigluTraits<T>;
   using ComputeType = typename Traits::ComputeType;
@@ -73,17 +67,26 @@ __device__ __forceinline__ T computeSwiglu(T gateValue, T upValue) {
   ComputeType activated = gate * sigmoid;
   if constexpr (!PROMOTE)
     activated = Traits::load(Traits::store(activated));
-  return Traits::store(activated * up);
+  ComputeType result = activated * up;
+#ifdef __AMDGCN__
+  // Keeps the compiler from fusing the multiply with the conversion into a
+  // single-rounded v_fma_mix{lo,hi}_f16.
+  if constexpr (ROUND_BEFORE_CAST)
+    asm("" : "+v"(result));
+#endif
+  return Traits::store(result);
 }
 
 // The activations the kernels below apply element by element. Each names the
 // thread count its kernels are built for.
 //
-// Plain SwiGLU; PROMOTE keeps FP32 intermediates (hip_swiglu_promoted).
-template <typename T, bool PROMOTE> struct PlainSwiglu {
+// Plain SwiGLU; PROMOTE keeps FP32 intermediates and ROUND_BEFORE_CAST rounds
+// the product to FP32 before the store (hip_swiglu_promoted).
+template <typename T, bool PROMOTE, bool ROUND_BEFORE_CAST = false>
+struct PlainSwiglu {
   static constexpr int kMaxThreads = PROMOTE ? 256 : 1024;
   __device__ T operator()(T gate, T up) const {
-    return computeSwiglu<T, PROMOTE>(gate, up);
+    return computeSwiglu<T, PROMOTE, ROUND_BEFORE_CAST>(gate, up);
   }
 };
 
@@ -296,14 +299,20 @@ extern "C" int hip_swiglu(void *stream, const void *gate, const void *up,
 
 extern "C" int hip_swiglu_promoted(void *stream, const void *gate,
                                    const void *up, void *output,
-                                   int64_t numElements, int hipDtype) {
+                                   int64_t numElements, int hipDtype,
+                                   int roundBeforeCast) {
   if (hipDtype != HIP_DTYPE_FLOAT16)
     return -1;
   if (numElements <= 0)
     return 0;
   (void)hipGetLastError();
-  launchSwiglu<__half, 8>(static_cast<hipStream_t>(stream), gate, up, output,
-                          numElements, PlainSwiglu<__half, true>{});
+  hipStream_t hipStream = static_cast<hipStream_t>(stream);
+  if (roundBeforeCast)
+    launchSwiglu<__half, 8>(hipStream, gate, up, output, numElements,
+                            PlainSwiglu<__half, true, true>{});
+  else
+    launchSwiglu<__half, 8>(hipStream, gate, up, output, numElements,
+                            PlainSwiglu<__half, true>{});
   return static_cast<int>(hipGetLastError());
 }
 
