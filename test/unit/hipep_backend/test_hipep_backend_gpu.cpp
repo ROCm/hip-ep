@@ -241,14 +241,24 @@ void reportStatus(hipep_backend_ctx *ctx, hipep_backend_code *code,
   } while (0)
 
 #ifndef HIPDNN_EP_DISABLE_VENDOR_BLAS
-bool checkDenseProduct(hipep_backend_ctx *ctx, int32_t type, int64_t rows) {
+bool checkDenseProduct(hipep_backend_ctx *ctx, int32_t type, int64_t rows,
+                       bool writeCache = false) {
   constexpr int64_t width = 64, outputs = 16;
   Context graph;
   Tensor *weight =
       Context::named(graph.tensor(type, {width, outputs}), "projection.weight");
   Tensor *input = graph.tensor(kF32, {width, rows});
   Tensor *product = graph.mulMat(weight, input);
-  SplitDescBuilder builder({product}, {weight->name});
+  Tensor *cache = nullptr, *indices = nullptr, *written = nullptr;
+  std::vector<const Tensor *> nodes;
+  if (writeCache) {
+    cache = Context::named(graph.tensor(kF16, {width, 1024}), "cache_k_l0");
+    indices = Context::named(graph.tensor(kI64, {rows}), "self_k_idxs");
+    written = graph.setRows(cache, input, indices);
+    nodes.push_back(written);
+  }
+  nodes.push_back(product);
+  SplitDescBuilder builder(nodes, {weight->name}, {"cache_k_l0"});
   auto desc = builder.desc();
   int status = -1;
   auto *code = hipep_backend_compile(ctx, &desc, 1, &status);
@@ -259,9 +269,20 @@ bool checkDenseProduct(hipep_backend_ctx *ctx, int32_t type, int64_t rows) {
   std::vector<void *> memory(builder.tensors.size());
   for (size_t index = 0; index < memory.size(); ++index) {
     const auto &tensor = builder.tensors[index];
-    HIP_CHECK(hipMalloc(&memory[index], tensor.nb[3] * tensor.ne[3]));
+    if (builder.originals[index] == written)
+      memory[index] = memory[builder.indexOf(cache)];
+    else
+      HIP_CHECK(hipMalloc(&memory[index], tensor.nb[3] * tensor.ne[3]));
   }
-  const float value = rows >= 64 ? 2048.0f : 1.000244140625f;
+  if (writeCache) {
+    std::vector<int64_t> ids(rows);
+    for (int64_t row = 0; row < rows; ++row)
+      ids[row] = row;
+    HIP_CHECK(hipMemcpy(memory[builder.indexOf(indices)], ids.data(),
+                        ids.size() * sizeof(int64_t), hipMemcpyHostToDevice));
+  }
+  const float value =
+      writeCache ? 1.0f : (rows >= 64 ? 2048.0f : 1.000244140625f);
   std::vector<float> activations(width * rows, value);
   HIP_CHECK(hipMemcpy(memory[builder.indexOf(input)], activations.data(),
                       activations.size() * sizeof(float),
@@ -292,8 +313,9 @@ bool checkDenseProduct(hipep_backend_ctx *ctx, int32_t type, int64_t rows) {
         break;
       }
   }
-  for (void *buffer : memory)
-    HIP_CHECK(hipFree(buffer));
+  for (size_t index = 0; index < memory.size(); ++index)
+    if (builder.originals[index] != written)
+      HIP_CHECK(hipFree(memory[index]));
   return ok;
 }
 
@@ -485,6 +507,9 @@ int main(int argc, char **argv) {
       check(checkStreamErrors(ctx), "stream ordering and error reporting");
 #ifndef HIPDNN_EP_DISABLE_VENDOR_BLAS
       check(checkDenseProduct(ctx, kF16, 64), "scaled f16 product above 65504");
+      check(checkDenseProduct(ctx, kF16, 64, true), "f16 KV split at 64 rows");
+      check(checkDenseProduct(ctx, kF16, 128, true),
+            "f16 KV split at 128 rows");
       check(checkDenseProduct(ctx, kF16, 63), "f16 weight with f32 product");
       check(checkDenseProduct(ctx, kBF16, 5), "bf16 weight with f32 product");
       check(checkDenseProduct(ctx, kF32, 5), "f32 router product");
