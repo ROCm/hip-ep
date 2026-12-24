@@ -72,19 +72,88 @@ broadcastMatmulBatch(mlir::PatternRewriter &rewriter, mlir::Location loc,
       value = expandShape.getResult();
       return mlir::success();
     }
-    if (static_cast<int64_t>(target.size()) > kMaxHipExpandRank)
-      return mlir::failure();
+    auto buildUnitBatchReassociation =
+        [](llvm::ArrayRef<bool> keepBatch) {
+          llvm::SmallVector<mlir::ReassociationIndices> reassoc;
+          mlir::ReassociationIndices pending;
+          const int64_t batchRank = static_cast<int64_t>(keepBatch.size());
+          for (int64_t i = 0; i < batchRank; ++i) {
+            pending.push_back(i);
+            if (keepBatch[i]) {
+              reassoc.push_back(std::move(pending));
+              pending.clear();
+            }
+          }
+          pending.push_back(batchRank);
+          reassoc.push_back(std::move(pending));
+          reassoc.push_back({batchRank + 1});
+          return reassoc;
+        };
+
+    mlir::Value expandInput = value;
+    llvm::SmallVector<int64_t> expandTarget(target);
+    bool unsqueezeAfterExpand = false;
+    llvm::SmallVector<bool> keepTargetBatch;
+    if (static_cast<int64_t>(target.size()) > kMaxHipExpandRank) {
+      keepTargetBatch.reserve(batch.size());
+      llvm::SmallVector<int64_t> squeezedTarget;
+      for (int64_t dim : batch) {
+        const bool keep = dim != 1;
+        keepTargetBatch.push_back(keep);
+        if (keep)
+          squeezedTarget.push_back(dim);
+      }
+      squeezedTarget.append(shape.end() - 2, shape.end());
+      if (static_cast<int64_t>(squeezedTarget.size()) > kMaxHipExpandRank)
+        return mlir::failure();
+
+      llvm::SmallVector<bool> keepValBatch;
+      llvm::SmallVector<int64_t> squeezedValShape;
+      bool droppedValDim = false;
+      for (int64_t i = 0, e = static_cast<int64_t>(valBatch.size()); i < e;
+           ++i) {
+        const bool keep = keepTargetBatch[rankDiff + i];
+        keepValBatch.push_back(keep);
+        if (keep)
+          squeezedValShape.push_back(valBatch[i]);
+        else
+          droppedValDim = true;
+      }
+      if (droppedValDim) {
+        squeezedValShape.append(shape.end() - 2, shape.end());
+        auto collapseOp = mlir::tensor::CollapseShapeOp::create(
+            rewriter, loc,
+            mlir::RankedTensorType::get(squeezedValShape,
+                                        type.getElementType()),
+            value, buildUnitBatchReassociation(keepValBatch));
+        created.push_back(collapseOp);
+        expandInput = collapseOp.getResult();
+      }
+      expandTarget = std::move(squeezedTarget);
+      unsqueezeAfterExpand = true;
+    }
+
     auto shapeType = mlir::RankedTensorType::get(
-        {static_cast<int64_t>(target.size())}, rewriter.getI64Type());
+        {static_cast<int64_t>(expandTarget.size())}, rewriter.getI64Type());
     auto shapeOp = mlir::arith::ConstantOp::create(
         rewriter, loc, shapeType,
-        mlir::DenseElementsAttr::get(shapeType, llvm::ArrayRef(target)));
-    auto init = mlir::tensor::EmptyOp::create(rewriter, loc, target,
+        mlir::DenseElementsAttr::get(shapeType, llvm::ArrayRef(expandTarget)));
+    auto init = mlir::tensor::EmptyOp::create(rewriter, loc, expandTarget,
                                               type.getElementType());
     auto expand = mlir::hip::ExpandOp::create(
-        rewriter, loc, context, value, shapeOp.getResult(), init.getResult());
+        rewriter, loc, context, expandInput, shapeOp.getResult(),
+        init.getResult());
     created.append({shapeOp, init, expand});
-    value = expand->getResult(0);
+    mlir::Value expandedVal = expand->getResult(0);
+    if (unsqueezeAfterExpand) {
+      auto expandShape = mlir::tensor::ExpandShapeOp::create(
+          rewriter, loc,
+          mlir::RankedTensorType::get(target, type.getElementType()),
+          expandedVal, buildUnitBatchReassociation(keepTargetBatch));
+      created.push_back(expandShape);
+      expandedVal = expandShape.getResult();
+    }
+    value = expandedVal;
     return mlir::success();
   };
   if (failed(broadcast(a, aType)) || failed(broadcast(b, bType))) {

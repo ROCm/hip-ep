@@ -16,14 +16,17 @@
 // [-1, 0], so 1 - tanh(x / 2) lies in [1, 2]). For f16, widening the negative
 // branch (including alpha) to f32 also keeps small negative inputs and f32
 // alphas outside f16 range accurate before casting back. For x > 0 the
-// denominator may reach 0 (+inf), which Where never selects.
+// denominator may reach 0 (+inf), which Where never selects. Below the smallest
+// normal f32, expm1(x) == x to within rounding, and halving x would flush the
+// smallest subnormals to zero, so those inputs take the linear alpha * x.
 // Supports f16 and f32 only; other element types are left unconverted.
 //
 //   f32: %h = onnx.Mul(%x, 0.5); %t = onnx.Tanh(%h)
 //        %m = onnx.Div(onnx.Mul(%t, 2), onnx.Sub(1, %t))
-//        %n = onnx.Mul(%m, alpha)
-//        %c = onnx.Less(%x, 0); %y = onnx.Where(%c, %n, %x)
-//   f16: %x32 = onnx.Cast(%x) : f32; ... in f32 ...; %n = onnx.Cast(%n32) : f16
+//        %n = onnx.Mul(%m, alpha); %l = onnx.Mul(%x, alpha)
+//        %s = onnx.Less(%x, -FLT_MIN); %n2 = onnx.Where(%s, %n, %l)
+//        %c = onnx.Less(%x, 0); %y = onnx.Where(%c, %n2, %x)
+//   f16: %x32 = onnx.Cast(%x) : f32; ... in f32 ...; %n = onnx.Cast(%n2) : f16
 //        %c = onnx.Less(%x, 0); %y = onnx.Where(%c, %n, %x)
 //
 //===----------------------------------------------------------------------===//
@@ -35,6 +38,8 @@
 
 #include "llvm/ADT/APFloat.h"
 #include "llvm/ADT/Statistic.h"
+
+#include <limits>
 
 #define DEBUG_TYPE "convert-onnx-to-hip"
 
@@ -107,8 +112,19 @@ struct EluDecompose : public mlir::RewritePattern {
     mlir::Value denom =
         onnxOp("onnx.Sub", f32TensorType, {scalar(1.0, f32Type), t});
     mlir::Value expm1 = onnxOp("onnx.Div", f32TensorType, {twoT, denom});
-    mlir::Value n32 =
-        onnxOp("onnx.Mul", f32TensorType, {expm1, scalar(alpha, f32Type)});
+    mlir::Value alphaVal = scalar(alpha, f32Type);
+    mlir::Value scaledExpm1 =
+        onnxOp("onnx.Mul", f32TensorType, {expm1, alphaVal});
+    mlir::Value scaledX =
+        onnxOp("onnx.Mul", f32TensorType, {x32, alphaVal});
+    auto belowNormalType = mlir::RankedTensorType::get(resultType.getShape(),
+                                                     rewriter.getI1Type());
+    mlir::Value belowNormal = onnxOp(
+        "onnx.Less", belowNormalType,
+        {x32, scalar(-static_cast<double>(std::numeric_limits<float>::min()),
+                     f32Type)});
+    mlir::Value n32 = onnxOp("onnx.Where", f32TensorType,
+                             {belowNormal, scaledExpm1, scaledX});
     mlir::Value neg =
         elemType.isF16() ? onnxOp("onnx.Cast", resultType, {n32}) : n32;
     auto condType = mlir::RankedTensorType::get(resultType.getShape(),

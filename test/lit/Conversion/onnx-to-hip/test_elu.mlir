@@ -29,11 +29,18 @@ module {
   // CHECK-NEXT: %[[ALPHA:.*]] = hip.constant {serialization_order = {{[0-9]+}} : i64, value = dense<1.000000e+00> : tensor<f32>} : tensor<f32>
   // CHECK-NEXT: %[[MINIT:.*]] = tensor.empty() : tensor<1x32x63x31xf32>
   // CHECK-NEXT: %[[MUL:.*]] = hip.mul(%arg0) ins(%[[EXPM1]], %[[ALPHA]] : tensor<1x32x63x31xf32>, tensor<f32>) outs(%[[MINIT]] : tensor<1x32x63x31xf32>) -> tensor<1x32x63x31xf32>
+  // CHECK-NEXT: %[[SXINIT:.*]] = tensor.empty() : tensor<1x32x63x31xf32>
+  // CHECK-NEXT: %[[SX:.*]] = hip.mul(%arg0) ins(%arg1, %[[ALPHA]] : tensor<1x32x63x31xf32>, tensor<f32>) outs(%[[SXINIT]] : tensor<1x32x63x31xf32>) -> tensor<1x32x63x31xf32>
+  // CHECK-NEXT: %[[NMIN:.*]] = hip.constant {serialization_order = {{[0-9]+}} : i64, value = dense<-1.17549435E-38> : tensor<f32>} : tensor<f32>
+  // CHECK-NEXT: %[[BNINIT:.*]] = tensor.empty() : tensor<1x32x63x31xi1>
+  // CHECK-NEXT: %[[BN:.*]] = hip.less(%arg0) ins(%arg1, %[[NMIN]] : tensor<1x32x63x31xf32>, tensor<f32>) outs(%[[BNINIT]] : tensor<1x32x63x31xi1>) : tensor<1x32x63x31xi1>
+  // CHECK-NEXT: %[[N32INIT:.*]] = tensor.empty() : tensor<1x32x63x31xf32>
+  // CHECK-NEXT: %[[N32:.*]] = hip.where(%arg0) ins(%[[BN]], %[[MUL]], %[[SX]] : tensor<1x32x63x31xi1>, tensor<1x32x63x31xf32>, tensor<1x32x63x31xf32>) outs(%[[N32INIT]] : tensor<1x32x63x31xf32>) : tensor<1x32x63x31xf32>
   // CHECK-NEXT: %[[ZERO:.*]] = hip.constant {serialization_order = {{[0-9]+}} : i64, value = dense<0.000000e+00> : tensor<f32>} : tensor<f32>
   // CHECK-NEXT: %[[LINIT:.*]] = tensor.empty() : tensor<1x32x63x31xi1>
   // CHECK-NEXT: %[[LT:.*]] = hip.less(%arg0) ins(%arg1, %[[ZERO]] : tensor<1x32x63x31xf32>, tensor<f32>) outs(%[[LINIT]] : tensor<1x32x63x31xi1>) : tensor<1x32x63x31xi1>
   // CHECK-NEXT: %[[WINIT:.*]] = tensor.empty() : tensor<1x32x63x31xf32>
-  // CHECK-NEXT: %[[Y:.*]] = hip.where(%arg0) ins(%[[LT]], %[[MUL]], %arg1 : tensor<1x32x63x31xi1>, tensor<1x32x63x31xf32>, tensor<1x32x63x31xf32>) outs(%[[WINIT]] : tensor<1x32x63x31xf32>) : tensor<1x32x63x31xf32>
+  // CHECK-NEXT: %[[Y:.*]] = hip.where(%arg0) ins(%[[LT]], %[[N32]], %arg1 : tensor<1x32x63x31xi1>, tensor<1x32x63x31xf32>, tensor<1x32x63x31xf32>) outs(%[[WINIT]] : tensor<1x32x63x31xf32>) : tensor<1x32x63x31xf32>
   // CHECK-NEXT: return %[[Y]] : tensor<1x32x63x31xf32>
   func.func @test_elu(%input: tensor<1x32x63x31xf32>) -> tensor<1x32x63x31xf32> {
     %y = "onnx.Elu"(%input) {alpha = 1.0 : f32}
@@ -62,8 +69,15 @@ module {
   // CHECK-NEXT: %[[ALPHA:.*]] = hip.constant {serialization_order = {{[0-9]+}} : i64, value = dense<1.000000e+00> : tensor<f32>} : tensor<f32>
   // CHECK-NEXT: %[[MINIT:.*]] = tensor.empty() : tensor<8x16xf32>
   // CHECK-NEXT: %[[MUL:.*]] = hip.mul(%arg0) ins(%[[EXPM1]], %[[ALPHA]] : tensor<8x16xf32>, tensor<f32>) outs(%[[MINIT]] : tensor<8x16xf32>) -> tensor<8x16xf32>
+  // CHECK-NEXT: %[[SXINIT:.*]] = tensor.empty() : tensor<8x16xf32>
+  // CHECK-NEXT: %[[SX:.*]] = hip.mul(%arg0) ins(%[[X32]], %[[ALPHA]] : tensor<8x16xf32>, tensor<f32>) outs(%[[SXINIT]] : tensor<8x16xf32>) -> tensor<8x16xf32>
+  // CHECK-NEXT: %[[NMIN:.*]] = hip.constant {serialization_order = {{[0-9]+}} : i64, value = dense<-1.17549435E-38> : tensor<f32>} : tensor<f32>
+  // CHECK-NEXT: %[[BNINIT:.*]] = tensor.empty() : tensor<8x16xi1>
+  // CHECK-NEXT: %[[BN:.*]] = hip.less(%arg0) ins(%[[X32]], %[[NMIN]] : tensor<8x16xf32>, tensor<f32>) outs(%[[BNINIT]] : tensor<8x16xi1>) : tensor<8x16xi1>
+  // CHECK-NEXT: %[[N32INIT:.*]] = tensor.empty() : tensor<8x16xf32>
+  // CHECK-NEXT: %[[N32:.*]] = hip.where(%arg0) ins(%[[BN]], %[[MUL]], %[[SX]] : tensor<8x16xi1>, tensor<8x16xf32>, tensor<8x16xf32>) outs(%[[N32INIT]] : tensor<8x16xf32>) : tensor<8x16xf32>
   // CHECK-NEXT: %[[C2INIT:.*]] = tensor.empty() : tensor<8x16xf16>
-  // CHECK-NEXT: %[[NEG:.*]] = hip.cast(%arg0) ins(%[[MUL]] : tensor<8x16xf32>) outs(%[[C2INIT]] : tensor<8x16xf16>) {to = 10 : i64} : tensor<8x16xf16>
+  // CHECK-NEXT: %[[NEG:.*]] = hip.cast(%arg0) ins(%[[N32]] : tensor<8x16xf32>) outs(%[[C2INIT]] : tensor<8x16xf16>) {to = 10 : i64} : tensor<8x16xf16>
   // CHECK-NEXT: %[[ZERO:.*]] = hip.constant {serialization_order = {{[0-9]+}} : i64, value = dense<0.000000e+00> : tensor<f16>} : tensor<f16>
   // CHECK-NEXT: %[[LINIT:.*]] = tensor.empty() : tensor<8x16xi1>
   // CHECK-NEXT: %[[LT:.*]] = hip.less(%arg0) ins(%arg1, %[[ZERO]] : tensor<8x16xf16>, tensor<f16>) outs(%[[LINIT]] : tensor<8x16xi1>) : tensor<8x16xi1>
@@ -95,8 +109,15 @@ module {
   // CHECK-NEXT: %[[ALPHA:.*]] = hip.constant {serialization_order = {{[0-9]+}} : i64, value = dense<1.000000e+05> : tensor<f32>} : tensor<f32>
   // CHECK-NEXT: %[[MINIT:.*]] = tensor.empty() : tensor<8x16xf32>
   // CHECK-NEXT: %[[MUL:.*]] = hip.mul(%arg0) ins(%[[EXPM1]], %[[ALPHA]] : tensor<8x16xf32>, tensor<f32>) outs(%[[MINIT]] : tensor<8x16xf32>) -> tensor<8x16xf32>
+  // CHECK-NEXT: %[[SXINIT:.*]] = tensor.empty() : tensor<8x16xf32>
+  // CHECK-NEXT: %[[SX:.*]] = hip.mul(%arg0) ins(%[[X32]], %[[ALPHA]] : tensor<8x16xf32>, tensor<f32>) outs(%[[SXINIT]] : tensor<8x16xf32>) -> tensor<8x16xf32>
+  // CHECK-NEXT: %[[NMIN:.*]] = hip.constant {serialization_order = {{[0-9]+}} : i64, value = dense<-1.17549435E-38> : tensor<f32>} : tensor<f32>
+  // CHECK-NEXT: %[[BNINIT:.*]] = tensor.empty() : tensor<8x16xi1>
+  // CHECK-NEXT: %[[BN:.*]] = hip.less(%arg0) ins(%[[X32]], %[[NMIN]] : tensor<8x16xf32>, tensor<f32>) outs(%[[BNINIT]] : tensor<8x16xi1>) : tensor<8x16xi1>
+  // CHECK-NEXT: %[[N32INIT:.*]] = tensor.empty() : tensor<8x16xf32>
+  // CHECK-NEXT: %[[N32:.*]] = hip.where(%arg0) ins(%[[BN]], %[[MUL]], %[[SX]] : tensor<8x16xi1>, tensor<8x16xf32>, tensor<8x16xf32>) outs(%[[N32INIT]] : tensor<8x16xf32>) : tensor<8x16xf32>
   // CHECK-NEXT: %[[C2INIT:.*]] = tensor.empty() : tensor<8x16xf16>
-  // CHECK-NEXT: %[[NEG:.*]] = hip.cast(%arg0) ins(%[[MUL]] : tensor<8x16xf32>) outs(%[[C2INIT]] : tensor<8x16xf16>) {to = 10 : i64} : tensor<8x16xf16>
+  // CHECK-NEXT: %[[NEG:.*]] = hip.cast(%arg0) ins(%[[N32]] : tensor<8x16xf32>) outs(%[[C2INIT]] : tensor<8x16xf16>) {to = 10 : i64} : tensor<8x16xf16>
   // CHECK-NEXT: %[[ZERO:.*]] = hip.constant {serialization_order = {{[0-9]+}} : i64, value = dense<0.000000e+00> : tensor<f16>} : tensor<f16>
   // CHECK-NEXT: %[[LINIT:.*]] = tensor.empty() : tensor<8x16xi1>
   // CHECK-NEXT: %[[LT:.*]] = hip.less(%arg0) ins(%arg1, %[[ZERO]] : tensor<8x16xf16>, tensor<f16>) outs(%[[LINIT]] : tensor<8x16xi1>) : tensor<8x16xi1>

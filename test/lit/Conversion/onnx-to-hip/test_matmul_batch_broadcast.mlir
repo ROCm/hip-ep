@@ -107,23 +107,39 @@ module {
     return %y : tensor<1x1x1x1x1x1x2x8x4xf32>
   }
 
-  // A data-copying broadcast at rank > 8 exceeds hip_expand's rank-8 limit:
-  // leave onnx.MatMul unconverted with no partial IR emitted.
-  // CHECK-LABEL: func.func @data_copy_broadcast_rank9_declined(%arg0: !hip.context, %arg1: tensor<2x2x8x16xf32>, %arg2: tensor<1x1x1x1x1x2x1x16x4xf32>) -> tensor<1x1x1x1x1x2x2x8x4xf32> {
-  // CHECK-NEXT: %[[Y:.*]] = "onnx.MatMul"(%arg1, %arg2) : (tensor<2x2x8x16xf32>, tensor<1x1x1x1x1x2x1x16x4xf32>) -> tensor<1x1x1x1x1x2x2x8x4xf32>
-  // CHECK-NEXT: return %[[Y]] : tensor<1x1x1x1x1x2x2x8x4xf32>
-  func.func @data_copy_broadcast_rank9_declined(%a: tensor<2x2x8x16xf32>, %b: tensor<1x1x1x1x1x2x1x16x4xf32>) -> tensor<1x1x1x1x1x2x2x8x4xf32> {
+  // A rank-9 data-copying broadcast whose unit batch dims squeeze to rank <= 8
+  // expands at the squeezed rank and unsqueezes back with tensor.expand_shape.
+  // CHECK-LABEL: func.func @data_copy_broadcast_rank9_squeezed(%arg0: !hip.context, %arg1: tensor<2x2x8x16xf32>, %arg2: tensor<1x1x1x1x1x2x1x16x4xf32>) -> tensor<1x1x1x1x1x2x2x8x4xf32> {
+  // CHECK: tensor.expand_shape %arg1 {{.*}} : tensor<2x2x8x16xf32> into tensor<1x1x1x1x1x2x2x8x16xf32>
+  // CHECK: tensor.collapse_shape %arg2 {{.*}} : tensor<1x1x1x1x1x2x1x16x4xf32> into tensor<2x1x16x4xf32>
+  // CHECK: hip.expand(%arg0)
+  // CHECK: tensor.expand_shape {{.*}} : tensor<2x2x16x4xf32> into tensor<1x1x1x1x1x2x2x16x4xf32>
+  // CHECK: hip.matmul(%arg0)
+  func.func @data_copy_broadcast_rank9_squeezed(%a: tensor<2x2x8x16xf32>, %b: tensor<1x1x1x1x1x2x1x16x4xf32>) -> tensor<1x1x1x1x1x2x2x8x4xf32> {
     %y = "onnx.MatMul"(%a, %b) : (tensor<2x2x8x16xf32>, tensor<1x1x1x1x1x2x1x16x4xf32>) -> tensor<1x1x1x1x1x2x2x8x4xf32>
     return %y : tensor<1x1x1x1x1x2x2x8x4xf32>
   }
 
-  // Vector A against a rank-9 batched B also needs a rank-9 hip.expand:
-  // decline cleanly and roll back the vector promotion.
-  // CHECK-LABEL: func.func @vector_a_rank9_broadcast_declined(%arg0: !hip.context, %arg1: tensor<16xf32>, %arg2: tensor<2x1x1x1x1x1x1x16x4xf32>) -> tensor<2x1x1x1x1x1x1x4xf32> {
-  // CHECK-NEXT: %[[Y:.*]] = "onnx.MatMul"(%arg1, %arg2) : (tensor<16xf32>, tensor<2x1x1x1x1x1x1x16x4xf32>) -> tensor<2x1x1x1x1x1x1x4xf32>
-  // CHECK-NEXT: return %[[Y]] : tensor<2x1x1x1x1x1x1x4xf32>
-  func.func @vector_a_rank9_broadcast_declined(%a: tensor<16xf32>, %b: tensor<2x1x1x1x1x1x1x16x4xf32>) -> tensor<2x1x1x1x1x1x1x4xf32> {
+  // Vector A against a rank-9 batched B with unit batch dims squeezes to
+  // rank-3 hip.expand and unsqueezes back.
+  // CHECK-LABEL: func.func @vector_a_rank9_broadcast_squeezed(%arg0: !hip.context, %arg1: tensor<16xf32>, %arg2: tensor<2x1x1x1x1x1x1x16x4xf32>) -> tensor<2x1x1x1x1x1x1x4xf32> {
+  // CHECK: tensor.expand_shape %arg1 {{.*}} : tensor<16xf32> into tensor<1x16xf32>
+  // CHECK: hip.expand(%arg0)
+  // CHECK: tensor.expand_shape {{.*}} : tensor<2x1x16xf32> into tensor<2x1x1x1x1x1x1x1x16xf32>
+  // CHECK: hip.matmul(%arg0)
+  // CHECK: tensor.collapse_shape {{.*}} : tensor<2x1x1x1x1x1x1x1x4xf32> into tensor<2x1x1x1x1x1x1x4xf32>
+  func.func @vector_a_rank9_broadcast_squeezed(%a: tensor<16xf32>, %b: tensor<2x1x1x1x1x1x1x16x4xf32>) -> tensor<2x1x1x1x1x1x1x4xf32> {
     %y = "onnx.MatMul"(%a, %b) : (tensor<16xf32>, tensor<2x1x1x1x1x1x1x16x4xf32>) -> tensor<2x1x1x1x1x1x1x4xf32>
     return %y : tensor<2x1x1x1x1x1x1x4xf32>
+  }
+
+  // A data-copying broadcast with > 6 non-unit batch dims still exceeds
+  // hip_expand's rank-8 limit after squeezing: decline with no partial IR.
+  // CHECK-LABEL: func.func @data_copy_broadcast_rank9_nonunit_declined(%arg0: !hip.context, %arg1: tensor<2x8x16xf32>, %arg2: tensor<2x2x2x2x2x2x1x16x4xf32>) -> tensor<2x2x2x2x2x2x2x8x4xf32> {
+  // CHECK-NEXT: %[[Y:.*]] = "onnx.MatMul"(%arg1, %arg2) : (tensor<2x8x16xf32>, tensor<2x2x2x2x2x2x1x16x4xf32>) -> tensor<2x2x2x2x2x2x2x8x4xf32>
+  // CHECK-NEXT: return %[[Y]] : tensor<2x2x2x2x2x2x2x8x4xf32>
+  func.func @data_copy_broadcast_rank9_nonunit_declined(%a: tensor<2x8x16xf32>, %b: tensor<2x2x2x2x2x2x1x16x4xf32>) -> tensor<2x2x2x2x2x2x2x8x4xf32> {
+    %y = "onnx.MatMul"(%a, %b) : (tensor<2x8x16xf32>, tensor<2x2x2x2x2x2x1x16x4xf32>) -> tensor<2x2x2x2x2x2x2x8x4xf32>
+    return %y : tensor<2x2x2x2x2x2x2x8x4xf32>
   }
 }

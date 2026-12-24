@@ -418,6 +418,10 @@ class TestMatMulBatchBroadcast:
             ([1, 8, 16], [3, 16, 4]),  # unit-batch A
             ([1, 6, 1, 3, 3], [1, 1, 5, 3, 1]),  # two-way broadcast
             ([2, 1, 8, 16], [1, 3, 16, 4]),  # two-way broadcast, two batch dims
+            (
+                [8, 16],
+                [2, 1, 1, 1, 1, 1, 1, 16, 4],
+            ),  # rank-9 broadcast squeezed to rank-3 hip.expand
         ],
         ids=["unbatched_a", "unit_a", "two_way", "two_way_4d"],
     )

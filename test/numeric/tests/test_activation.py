@@ -340,7 +340,21 @@ class TestElu:
         (e.g. exp(-1e-8) rounding to 1 and giving 0 with alpha = 1e8). Compare
         against an independent float64 expm1 reference."""
         x = np.array(
-            [[-1e-20, -1e-12, -1e-8, -2e-8, -1e-7, -1e-5, -0.5, 0.0, 1e-8, 12.0]],
+            [
+                [
+                    -np.finfo(np.float32).smallest_subnormal,
+                    -1e-20,
+                    -1e-12,
+                    -1e-8,
+                    -2e-8,
+                    -1e-7,
+                    -1e-5,
+                    -0.5,
+                    0.0,
+                    1e-8,
+                    12.0,
+                ]
+            ],
             dtype=np.float32,
         )
         model = _make_unary_model("Elu", np.float32, list(x.shape), alpha=alpha)
