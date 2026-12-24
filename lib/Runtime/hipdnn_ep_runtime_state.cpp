@@ -412,22 +412,13 @@ static bool reserve_device_bytes(RuntimeState *state, size_t bytes,
   if (bytes == 0) {
     return true;
   }
-  // What a reclaim frees can sit in the carve-out, where the shared usage
-  // never shows it but the next device allocation can still use it, so freed
-  // bytes count on top of the first reading.
-  const size_t freed_before = *freed;
-  const int64_t first_headroom = checked_igpu_headroom(state);
   bool shared_fits = true;
-  bool first = true;
-  size_t missing = bytes;
+  size_t missing = 0;
   do {
-    int64_t headroom = first ? first_headroom : checked_igpu_headroom(state);
-    first = false;
-    if (headroom >= 0 && first_headroom >= 0) {
-      headroom = std::max<int64_t>(
-          headroom,
-          first_headroom + static_cast<int64_t>(*freed - freed_before));
-    }
+    // Freed bytes only count once the shared usage drops: a pool that sat in
+    // the carve-out makes no room in the shared segment, and HIP can keep a
+    // freed pool cached until the next one is freed.
+    const int64_t headroom = checked_igpu_headroom(state);
     const int64_t shortfall =
         headroom < 0
             ? 0
@@ -436,9 +427,11 @@ static bool reserve_device_bytes(RuntimeState *state, size_t bytes,
     if (shared_fits && hipdnn_ep_residency_budget_reserve(bytes) == 0) {
       return true;
     }
-    // Reclaim the whole shortfall, so the pool it frees is rebuilt smaller by
-    // that much and the margin stays free afterwards.
-    missing = shared_fits ? bytes : *freed + static_cast<size_t>(shortfall);
+    // Reclaim the whole shortfall, so the pools it frees are rebuilt smaller
+    // by that much in total. The measured usage can lag behind what was freed,
+    // so a shortfall that has not shrunk is not added to it again.
+    missing =
+        std::max(missing, shared_fits ? bytes : static_cast<size_t>(shortfall));
   } while (reclaim_device_bytes(state, missing, freed));
   if (!shared_fits) {
     fprintf(stderr,

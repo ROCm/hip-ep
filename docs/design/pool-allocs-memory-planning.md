@@ -375,8 +375,15 @@ segment, and filling it fails kernels and copies with
 `hipErrorLaunchFailure` instead of failing the allocation. There, a state with
 a slot cache also treats a charge as refused when it would leave less than
 512 MiB of that segment, and reclaims the whole shortfall so the rebuilt pool
-leaves that margin free. The first offloaded QMoE call allocates its
-workspace before the cache sizes itself from free device memory.
+leaves that margin free. A reclaimed pool only makes room there once the
+segment's measured usage drops; when no pool is left to free, the charge
+fails. Freeing one pool may not lower it, because the pool was in the carve-out
+or because HIP keeps it cached until the next one is freed, so one request can
+reclaim several pools. The last planned pools go first, since the carve-out
+fills before the shared segment. A freed pool is rebuilt only as large as the
+measured headroom allows after leaving 1 GiB; otherwise its nodes move to
+another pool. The first offloaded QMoE call allocates its workspace before the
+cache sizes itself from free device memory.
 
 The arena is released in `hipdnn_ep_state_cleanup` after every transient and
 before the constants blob.

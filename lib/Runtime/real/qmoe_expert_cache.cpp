@@ -471,16 +471,19 @@ void setHookSlots(Cache *c, int p) {
 
 // Frees the largest pool not in use by the current call, dropping its experts
 // from the cache. The next bind of one of its nodes rebuilds it, smaller by
-// the slots `bytes` takes, so the pools only shrink.
+// the slots `bytes` takes, so the pools only shrink. Among equal pools the last
+// one goes first: allocations fill an integrated GPU's carve-out before its
+// shared segment, so the last pools are the likely ones to make room there.
 size_t reclaim(RuntimeState *state, size_t bytes) {
   auto *c = static_cast<Cache *>(state->qmoe_expert_cache);
   if (!c) {
     return 0;
   }
   int victim = -1;
-  for (int p = 0; p < static_cast<int>(c->pools.size()); ++p) {
+  for (int p = static_cast<int>(c->pools.size()) - 1; p >= 0; --p) {
+    // Planned pools differ by at most one slot, which counts as equal.
     if (c->pools[p].base && p != c->locked_pool &&
-        (victim < 0 || c->pools[p].slots > c->pools[victim].slots)) {
+        (victim < 0 || c->pools[p].slots > c->pools[victim].slots + 1)) {
       victim = p;
     }
   }
@@ -515,8 +518,8 @@ size_t reclaim(RuntimeState *state, size_t bytes) {
   pool.free_slots.clear();
   pool.rebuild_slots = std::max(c->num_experts, slots - taken);
   fprintf(stderr,
-          "[QMoE offload] reclaimed %zu bytes for a %zu-byte allocation: pool "
-          "%d drops its %lld slots and is rebuilt with at most %lld\n",
+          "[QMoE offload] reclaimed %zu bytes, %zu were missing: pool %d drops "
+          "its %lld slots and is rebuilt with at most %lld\n",
           freed, bytes, victim, (long long)slots,
           (long long)pool.rebuild_slots);
   return freed;
@@ -524,12 +527,26 @@ size_t reclaim(RuntimeState *state, size_t bytes) {
 
 // Rebuilds a pool freed by reclaim, halving its slot count down to
 // num_experts until the allocation fits. When even that does not fit, its
-// nodes move to the largest remaining pool.
+// nodes move to the largest remaining pool. hipMalloc succeeds past the end of
+// an integrated GPU's shared segment, so there a pool must also leave the
+// headroom that slot planning leaves, unless it would be the only pool.
 bool rebuildPool(Cache *c, int p) {
   Pool &pool = c->pools[p];
+  int target = -1;
+  for (int q = 0; q < static_cast<int>(c->pools.size()); ++q) {
+    if (c->pools[q].base &&
+        (target < 0 || c->pools[q].slots > c->pools[target].slots)) {
+      target = q;
+    }
+  }
+  const int64_t headroom = hipdnn_ep_state_igpu_shared_headroom(c->state);
+  const int64_t room = headroom < 0 ? INT64_MAX : headroom - kReserveBytes;
   for (int64_t slots = pool.rebuild_slots;;
        slots = std::max(c->num_experts, slots / 2)) {
-    if (allocPool(c, pool, slots)) {
+    const bool fits =
+        static_cast<int64_t>(bytesForSlots(slots, c->seg_bytes)) <= room ||
+        (target < 0 && slots == c->num_experts);
+    if (fits && allocPool(c, pool, slots)) {
       pool.rebuild_slots = 0;
       setHookSlots(c, p);
       fprintf(stderr, "[QMoE offload] pool %d rebuilt with %lld slots\n", p,
@@ -538,13 +555,6 @@ bool rebuildPool(Cache *c, int p) {
     }
     if (slots == c->num_experts) {
       break;
-    }
-  }
-  int target = -1;
-  for (int q = 0; q < static_cast<int>(c->pools.size()); ++q) {
-    if (c->pools[q].base &&
-        (target < 0 || c->pools[q].slots > c->pools[target].slots)) {
-      target = q;
     }
   }
   if (target < 0) {
