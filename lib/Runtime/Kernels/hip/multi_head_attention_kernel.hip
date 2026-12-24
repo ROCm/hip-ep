@@ -50,6 +50,7 @@
 
 #include "hip_arch_compat.h"
 #include "hip_custom_kernels.h"
+#include "mha_bsnd_dispatch.h"
 
 namespace {
 
@@ -683,7 +684,12 @@ __device__ __forceinline__ half16_t mhaLoadFrag(const _Float16 *row, int base,
   return r;
 }
 
-template <int D_PAD, int NW, int BKV>
+// D normally selects a padded width. These two tiles instead require d == D
+// and a complete key range. The launcher checks both before dropping masks.
+template <int D, int NW, int BKV>
+constexpr bool kMhaFullTile = D == 40 || (D == 128 && NW == 8 && BKV == 32);
+
+template <int D, int NW, int BKV>
 __global__ void __launch_bounds__(NW * 32)
 mha_flash_bsnd_kernel(const _Float16 *__restrict__ Q,
                       const _Float16 *__restrict__ K,
@@ -691,14 +697,18 @@ mha_flash_bsnd_kernel(const _Float16 *__restrict__ Q,
                       _Float16 *__restrict__ O, int N, int sq, int skv, int d,
                       float scale_log2, int kvBnsd) {
   constexpr int kTile = 16;
+  constexpr bool kFull = kMhaFullTile<D, NW, BKV>;
+  constexpr int D_PAD = ((D + kTile - 1) / kTile) * kTile;
+  if constexpr (kFull) d = D;
   constexpr int D_TILES = D_PAD / kTile;
   constexpr int S_TILES = BKV / kTile;
-  constexpr int kChunks = D_PAD / 8;     // 16-byte chunks per staged row
+  constexpr int kChunks = D / 8;         // 16-byte chunks per staged row
   constexpr int K_STR = D_PAD + 8;       // halves; rows stay 16-byte aligned
   constexpr int VT_STR = BKV + 8;
   constexpr int kThreads = NW * 32;
   constexpr int kAcc = 8;
-  static_assert(BKV % kTile == 0 && D_PAD % kTile == 0, "whole WMMA tiles");
+  static_assert(BKV % kTile == 0 && (D == 40 || D % kTile == 0),
+                "only d40 stages a partial WMMA fragment");
 
   __shared__ __align__(16) _Float16 K_lds[BKV * K_STR];
   __shared__ __align__(16) _Float16 Vt_lds[D_PAD * VT_STR];
@@ -711,6 +721,19 @@ mha_flash_bsnd_kernel(const _Float16 *__restrict__ Q,
   const int col = lane % kTile;
   const int pair = lane / kTile;
   const int k_off = hipdnn_wmma_k_off(pair);
+
+  if constexpr (D == 40) {
+    // The five live chunks never overwrite these eight padding channels.
+    // Initialize them once; the first tile barrier publishes them too.
+    static_assert(kThreads >= BKV, "one thread per padded K row");
+    if (tid < BKV) {
+      constexpr int chunksPerVRow = BKV / 8;
+      const int vOffset = (D + tid / chunksPerVRow) * VT_STR +
+                          (tid % chunksPerVRow) * 8;
+      *reinterpret_cast<mha_half8_t *>(&K_lds[tid * K_STR + D]) = {};
+      *reinterpret_cast<mha_half8_t *>(&Vt_lds[vOffset]) = {};
+    }
+  }
 
   const size_t rowStride = static_cast<size_t>(N) * d; // one sequence position
   // K/V are either in place, [B, skv, N, d], where consecutive keys of a head
@@ -750,14 +773,15 @@ mha_flash_bsnd_kernel(const _Float16 *__restrict__ Q,
   // writes land on one V^T row. Chunks past d or skv are zero. Up to
   // kPrefetchMaxD the next tile is loaded into registers while this one is
   // computed, so the global latency is behind the WMMAs rather than in front
-  // of a barrier; the wider heads have no registers to spare for it.
+  // of a barrier. The exact d128 tile spreads the 32 keys over 8 waves,
+  // leaving just two chunks of K and two of V in flight per thread.
   constexpr int kPrefetchMaxD = 96;
-  constexpr bool kPrefetch = D_PAD <= kPrefetchMaxD;
+  constexpr bool kPrefetch = D_PAD <= kPrefetchMaxD || kFull;
   constexpr int kStage = BKV * kChunks;
   constexpr int kPerThr = (kStage + kThreads - 1) / kThreads;
   mha_half8_t kReg[kPerThr], vReg[kPerThr];
   auto loadTile = [&](int kv0) {
-    const int keys = min(BKV, skv - kv0);
+    const int keys = kFull ? BKV : min(BKV, skv - kv0);
 #pragma unroll
     for (int r = 0; r < kPerThr; ++r) {
       const int i = tid + r * kThreads;
@@ -792,13 +816,22 @@ mha_flash_bsnd_kernel(const _Float16 *__restrict__ Q,
     }
   };
 
+  // Only K_lds and Vt_lds cross waves. On the full tile avoid draining
+  // the thread-private global prefetch when synchronizing the LDS reuse.
+  auto tileBarrier = []() {
+    if constexpr (kFull) {
+      HIPDNN_LDS_BARRIER();
+    } else {
+      __syncthreads();
+    }
+  };
   if (kPrefetch) {
     loadTile(0);
     storeTile();
-    __syncthreads();
+    tileBarrier();
   }
   for (int kv0 = 0; kv0 < skv; kv0 += BKV) {
-    const int keys = min(BKV, skv - kv0);
+    const int keys = kFull ? BKV : min(BKV, skv - kv0);
     const bool hasNext = kv0 + BKV < skv;
     if (!kPrefetch) {
       __syncthreads(); // every wave is done with the previous tile
@@ -895,9 +928,9 @@ mha_flash_bsnd_kernel(const _Float16 *__restrict__ Q,
     m = mNew;
 
     if (kPrefetch && hasNext) {
-      __syncthreads(); // every wave is done reading this tile
+      tileBarrier(); // every wave is done reading this tile
       storeTile();
-      __syncthreads();
+      tileBarrier();
     }
   }
 
@@ -943,14 +976,18 @@ mha_flash_bsnd_kernel(const _Float16 *__restrict__ Q,
 #endif
 }
 
-template <int D_PAD, int NW, int BKV>
-int launchMhaBsnd(hipStream_t stream, const _Float16 *q, const _Float16 *k,
-                  const _Float16 *v, _Float16 *o, int B, int N, int sq, int skv,
-                  int d, float scale, int kvBnsd) {
+template <int D, int NW, int BKV>
+int launchMhaBsnd(hipdnn_ep::mha::Tile<D, NW, BKV>, hipStream_t stream,
+                  const _Float16 *q, const _Float16 *k, const _Float16 *v,
+                  _Float16 *o, int B, int N, int sq, int skv, int d,
+                  float scale, int kvBnsd) {
+  if constexpr (kMhaFullTile<D, NW, BKV>) {
+    if (d != D || skv % BKV != 0) return 1;
+  }
   constexpr float kLog2eF = 1.4426950408889634f;
   const dim3 grid((sq + NW * 16 - 1) / (NW * 16), N, B);
   (void)hipGetLastError();
-  mha_flash_bsnd_kernel<D_PAD, NW, BKV><<<grid, NW * 32, 0, stream>>>(
+  mha_flash_bsnd_kernel<D, NW, BKV><<<grid, NW * 32, 0, stream>>>(
       q, k, v, o, N, sq, skv, d, scale * kLog2eF, kvBnsd);
   // -1, not the hipError_t: callers take every positive return as a decline
   // (hipErrorInvalidValue is 1) and would fall back to the transposing path.
@@ -958,12 +995,27 @@ int launchMhaBsnd(hipStream_t stream, const _Float16 *q, const _Float16 *k,
   if (err != hipSuccess) {
     fprintf(stderr,
             "error: [hip_mha_flash_prefill_bsnd%s] kernel launch failed (%s): "
-            "D_PAD=%d B=%d N=%d sq=%d skv=%d d=%d\n",
-            kvBnsd ? "_kv" : "", hipGetErrorString(err), D_PAD, B, N, sq, skv,
+            "D=%d B=%d N=%d sq=%d skv=%d d=%d\n",
+            kvBnsd ? "_kv" : "", hipGetErrorString(err), D, B, N, sq, skv,
             d);
     return -1;
   }
   return 0;
+}
+
+// gfx11-generic also runs on devices with different register budgets.
+bool mhaIsStrixHalo() {
+  thread_local int cachedDevice = -1;
+  thread_local bool supported = false;
+  int device;
+  if (hipGetDevice(&device) != hipSuccess) return false;
+  if (cachedDevice != device) {
+    hipDeviceProp_t prop{};
+    if (hipGetDeviceProperties(&prop, device) != hipSuccess) return false;
+    supported = hipdnn_ep::mha::isStrixHaloArch(prop.gcnArchName);
+    cachedDevice = device;
+  }
+  return supported;
 }
 
 // Both entry points: kvBnsd is 0 for K/V [B,skv,N,d], 1 for [B,N,skv,d].
@@ -992,27 +1044,11 @@ int mhaFlashBsnd(void *stream, const void *Q, const void *K, const void *V,
   const _Float16 *k = reinterpret_cast<const _Float16 *>(K);
   const _Float16 *v = reinterpret_cast<const _Float16 *>(V);
   _Float16 *o = reinterpret_cast<_Float16 *>(O);
-  const int d_pad = ((d + 15) / 16) * 16;
-  // 64-key tiles amortise the per-tile barriers best, but a short key range
-  // wastes most of its last 64-key tile, and from d80 on the 64-key tile no
-  // longer fits in registers.
-  const bool shortKeys = skv <= 128;
-  if (d_pad <= 16)
-    return shortKeys ? launchMhaBsnd<16, 4, 32>(s, q, k, v, o, B, N, sq, skv, d, scale, kvBnsd)
-                     : launchMhaBsnd<16, 4, 64>(s, q, k, v, o, B, N, sq, skv, d, scale, kvBnsd);
-  if (d_pad <= 32)
-    return shortKeys ? launchMhaBsnd<32, 4, 32>(s, q, k, v, o, B, N, sq, skv, d, scale, kvBnsd)
-                     : launchMhaBsnd<32, 4, 64>(s, q, k, v, o, B, N, sq, skv, d, scale, kvBnsd);
-  if (d_pad <= 48)
-    return shortKeys ? launchMhaBsnd<48, 4, 32>(s, q, k, v, o, B, N, sq, skv, d, scale, kvBnsd)
-                     : launchMhaBsnd<48, 4, 64>(s, q, k, v, o, B, N, sq, skv, d, scale, kvBnsd);
-  if (d_pad <= 64)
-    return shortKeys ? launchMhaBsnd<64, 4, 32>(s, q, k, v, o, B, N, sq, skv, d, scale, kvBnsd)
-                     : launchMhaBsnd<64, 4, 64>(s, q, k, v, o, B, N, sq, skv, d, scale, kvBnsd);
-  if (d_pad <= 80) return launchMhaBsnd<80, 4, 32>(s, q, k, v, o, B, N, sq, skv, d, scale, kvBnsd);
-  if (d_pad <= 96) return launchMhaBsnd<96, 4, 32>(s, q, k, v, o, B, N, sq, skv, d, scale, kvBnsd);
-  if (d_pad <= 128) return launchMhaBsnd<128, 4, 32>(s, q, k, v, o, B, N, sq, skv, d, scale, kvBnsd);
-  return launchMhaBsnd<160, 8, 32>(s, q, k, v, o, B, N, sq, skv, d, scale, kvBnsd);
+  return hipdnn_ep::mha::dispatchBsnd(
+      sq, skv, d, mhaIsStrixHalo, [&](auto tile) {
+        return launchMhaBsnd(tile, s, q, k, v, o, B, N, sq, skv, d, scale,
+                             kvBnsd);
+      });
 }
 
 } // namespace

@@ -323,6 +323,50 @@ class TestMultiHeadAttention:
         actual, expected = model_runner.run_sample(model, [q, k, v])
         compare_outputs(actual, expected, atol=0, rtol=0, cos_threshold=0.999)
 
+    @pytest.mark.parametrize(
+        "batch, seq_q, seq_kv, num_heads, head_dim",
+        [
+            (1, 512, 512, 4, 128),  # first complete 8-wave tile range
+            (2, 512, 544, 2, 128),  # odd tile count, distinct batches and heads
+            (1, 512, 4096, 8, 128),  # exactly 8 MiB of K, transposed K/V
+            (1, 384, 512, 2, 128),  # aligned, too few queries
+            (1, 512, 480, 2, 128),  # aligned, too few keys
+            (1, 513, 512, 2, 128),  # partial query block
+            (1, 512, 513, 2, 128),  # partial key tile
+            (1, 512, 512, 2, 120),  # padded to 128, must not read channel 120
+            (1, 2048, 77, 2, 128),  # long queries, short cross-attention
+        ],
+    )
+    def test_flash_prefill_bsnd_d128(
+        self, model_runner, batch, seq_q, seq_kv, num_heads, head_dim
+    ):
+        """Exercise the exact d128 tile and its masked neighbors with peaked scores."""
+        model = _make_mha_model(batch, seq_q, seq_kv, num_heads, head_dim)
+        q, k, v = _qkv_inputs(batch, seq_q, seq_kv, num_heads, head_dim, scale=2.5)
+        actual, expected = model_runner.run_sample(model, [q, k, v])
+        compare_outputs(actual, expected, atol=1e-2, rtol=1e-2, cos_threshold=0.999)
+
+    @pytest.mark.parametrize(
+        "seq_q, seq_kv, head_dim",
+        [
+            (4096, 4096, 40),  # first complete long tile range
+            (4097, 4160, 40),  # last query block has one valid query
+            (4095, 4096, 40),  # short query range
+            (4096, 4032, 40),  # aligned, too few keys
+            (4096, 4097, 40),  # last key tile needs masking
+            (4096, 4096, 48),  # same WMMA width, no padding
+        ],
+    )
+    def test_flash_prefill_bsnd_d40(self, model_runner, seq_q, seq_kv, head_dim):
+        """Check the full tile and its masked neighbors with peaked scores."""
+        # The native test covers multiple batches and heads in both K/V
+        # layouts. Keep the CPU reference's quadratic score buffer to one head.
+        batch, num_heads = 1, 1
+        model = _make_mha_model(batch, seq_q, seq_kv, num_heads, head_dim)
+        q, k, v = _qkv_inputs(batch, seq_q, seq_kv, num_heads, head_dim, scale=2.5)
+        actual, expected = model_runner.run_sample(model, [q, k, v])
+        compare_outputs(actual, expected, atol=1e-2, rtol=1e-2, cos_threshold=0.999)
+
     @pytest.mark.parametrize("head_dim, scale", [(36, 0.0), (64, -0.125)])
     def test_flash_prefill_bsnd_declined(self, model_runner, head_dim, scale):
         """Shapes the BSND kernel declines run the transposing kernel: a head
