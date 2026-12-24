@@ -9,9 +9,10 @@ With HIPDNN_EP_ROCMLIR=1 the conv and the ops after it run as one rocMLIR
 kernel. There, QLinearAdd and QLinearMul compute ORT CPU's own formulas, so
 at these scales the scalar add and the mul match it exactly over every input.
 A tensor add can differ by one unit where its sum rounds at a half and the
-compiler does not fuse its outer multiply-add, as ORT does. A residual add
+compiler does not fuse its outer multiply-add, as ORT does. A residual add or mul
 whose skip operand also feeds a conv reads that operand as i8 rebiased by 128
-and still computes ORT's ui8 formula. Ops that
+and still computes ORT's ui8 formula, and so does an add whose own result a
+conv reads. Ops that
 dequantize to f32 and quantize again (Div, HardSigmoid) may also differ by
 one unit. The HIP kernels of the default path keep their tolerance of one
 unit.
@@ -214,6 +215,67 @@ class TestQLinearResidualAdd:
         )
         x = np.concatenate([_ROWS, _COLS], axis=1)
         actual, expected = model_runner.run_sample(model, [x])
+        compare_outputs(actual, expected, atol=_EXACT, rtol=0)
+
+
+# The YOLOv3 residual scales with an output scale for the product: 7.08 spans
+# its whole range, 2.0 with a lower zero point saturates at both ends.
+_MUL_RESIDUAL = [
+    (0.191234291, 24, 0.158037797, 27, 7.08, 30),
+    (0.191234291, 24, 0.158037797, 27, 2.0, 60),
+]
+
+
+class TestQLinearResidualMul:
+    """QLinearMul(s, conv(s)), the residual add's graph with a mul. The mul
+    subtracts the zero point, and s - zS is the same integer in i8 codes as in
+    ui8, so the retyped skip must give ORT CPU's product exactly."""
+
+    @pytest.mark.parametrize("params", _MUL_RESIDUAL, ids=["span", "saturate"])
+    def test_mul_skip_feeds_conv(self, model_runner, params):
+        sa, za, sb, zb, _, _ = params
+        shape = [1, 2, 256, 256]
+        skip, skip_inits = _conv_2ch("x", [1, 0, 0, 1], sa, za, sa, za, "s", "p_")
+        branch, branch_inits = _conv_2ch("s", [0, 1, 1, 0], sa, za, sb, zb, "t", "q_")
+        mul, mul_inits = _binary("QLinearMul", "s", "t", params, "z", "m_")
+        model = make_model_from_nodes(
+            [skip, branch, mul],
+            [_u8("x", shape)],
+            [_u8("z", shape)],
+            initializers=skip_inits + branch_inits + mul_inits,
+            opset=12,
+            extra_opsets=_MS,
+        )
+        x = np.concatenate([_ROWS, _COLS], axis=1)
+        actual, expected = model_runner.run_sample(model, [x])
+        compare_outputs(actual, expected, atol=_EXACT, rtol=0)
+
+
+class TestQLinearAddSignedResult:
+    """conv(QLinearAdd(y, r)): the add's result also feeds a conv, so it is
+    retyped to i8 and the fused add stores its rounded ui8 code 128 lower.
+    Channel 0 and 1 of each input hold the same values, the row index for y
+    and the column index for r, so the add sees every row paired with every
+    column. The residual scales saturate the sum at both ends."""
+
+    @pytest.mark.parametrize("params", _ADD_RESIDUAL, ids=["yolov3", "s0"])
+    def test_add_result_feeds_conv(self, model_runner, params):
+        sa, za, _, _, sc, zc = params
+        shape = [1, 2, 256, 256]
+        conv, conv_inits = _conv_2ch("x", [1, 0, 0, 1], sa, za, sa, za, "y", "p_")
+        add, add_inits = _binary("QLinearAdd", "y", "r", params, "t", "a_")
+        out, out_inits = _conv_2ch("t", [0, 1, 1, 0], sc, zc, sc, zc, "z", "q_")
+        model = make_model_from_nodes(
+            [conv, add, out],
+            [_u8("x", shape), _u8("r", shape)],
+            [_u8("z", shape)],
+            initializers=conv_inits + add_inits + out_inits,
+            opset=12,
+            extra_opsets=_MS,
+        )
+        rows = np.concatenate([_ROWS, _ROWS], axis=1)
+        cols = np.concatenate([_COLS, _COLS], axis=1)
+        actual, expected = model_runner.run_sample(model, [rows, cols])
         compare_outputs(actual, expected, atol=_EXACT, rtol=0)
 
 

@@ -5,6 +5,8 @@
 
 #include "QuantizedEpilogue.h"
 
+#include "RebiasUnsignedQuantize.h"
+
 #include "hip/Dialect/Hip/IR/HipDialect.h"
 
 #include <mlir/Dialect/Tensor/IR/Tensor.h>
@@ -26,6 +28,8 @@ struct DequantizedOperand {
   float scale;
   int32_t zeroPoint;
   int32_t shift = 0;
+  // An i8 operand that hip-rocmlir-prepare-quant retyped from ui8.
+  bool rebiased = false;
 };
 
 // q(add(dq(a), dq(b))) or q(mul(dq(a), dq(b))) with per-tensor parameters.
@@ -93,7 +97,8 @@ static std::optional<DequantizedOperand> matchDequantize(Value value) {
   std::optional<int32_t> zeroPoint = getZeroPoint(dq.getZeroPoint());
   if (!scale || !zeroPoint)
     return std::nullopt;
-  return DequantizedOperand{dq.getInput(), *scale, *zeroPoint};
+  return DequantizedOperand{dq.getInput(), *scale, *zeroPoint, /*shift=*/0,
+                            dq->hasAttr(kRebiasedFromUnsignedAttr)};
 }
 
 static int64_t getNumElements(Value value) {
@@ -127,20 +132,28 @@ static std::optional<QuantizedBinary> matchQuantizedBinary(QuantizeLinearOp q) {
     return std::nullopt;
   // QLinearAdd and QLinearMul take one 8-bit type for A, B, and C, but
   // hip-rocmlir-prepare-quant retypes a ui8 value that also feeds an integer
-  // conv or matmul to i8 with its zero point lowered by 128. A mix of the two
-  // is therefore a ui8 op: compute in ui8 codes, as ORT does, and store an i8
-  // result 128 lower.
+  // conv or matmul to i8 with its zero point lowered by 128, and leaves
+  // kRebiasedFromUnsignedAttr on the quantize or dequantize that reads it. A
+  // mix of a ui8 value and such a retyped one is a ui8 op: compute in ui8
+  // codes, as ORT does, and store an i8 result 128 lower. A mix the graph
+  // itself holds has no ui8 form -- ORT reads its i8 side as i8 -- so it keeps
+  // the float path.
   Type outType = q.getResult(0).getType();
-  bool inUnsigned = isUnsigned(outType) || isUnsigned(lhs->data.getType()) ||
-                    isUnsigned(rhs->data.getType());
+  bool outUnsigned = isUnsigned(outType);
   int32_t outShift = 0;
-  if (inUnsigned) {
-    for (DequantizedOperand *operand : {&*lhs, &*rhs})
-      if (!isUnsigned(operand->data.getType())) {
-        operand->shift = 128;
-        operand->zeroPoint += 128;
-      }
-    if (!isUnsigned(outType)) {
+  if (outUnsigned != isUnsigned(lhs->data.getType()) ||
+      outUnsigned != isUnsigned(rhs->data.getType())) {
+    for (DequantizedOperand *operand : {&*lhs, &*rhs}) {
+      if (isUnsigned(operand->data.getType()))
+        continue;
+      if (!operand->rebiased)
+        return std::nullopt;
+      operand->shift = 128;
+      operand->zeroPoint += 128;
+    }
+    if (!outUnsigned) {
+      if (!q->hasAttr(kRebiasedFromUnsignedAttr))
+        return std::nullopt;
       outShift = -128;
       *outZeroPoint += 128;
     }
