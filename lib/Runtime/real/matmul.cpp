@@ -136,6 +136,19 @@ struct MatmulAlgoTable {
   }
 };
 
+// Device memory the bf16 copies of f32 weights may take together:
+// HIPDNN_EP_GGML_NARROW_WEIGHT_MB MiB, by default 512; 0 makes no copies.
+static size_t narrowWeightBudgetBytes() {
+  static const size_t bytes = [] {
+    const std::string v =
+        hipdnn_ep::env_string("HIPDNN_EP_GGML_NARROW_WEIGHT_MB");
+    const int mebibytes = v.empty() ? 512 : atoi(v.c_str());
+    return mebibytes > 0 ? static_cast<size_t>(mebibytes) << 20 : size_t{0};
+  }();
+  return bytes;
+}
+static std::atomic<size_t> narrowedBytes{0};
+
 // Per-instance op state: each hip.matmul slot holds a shared_ptr to its
 // device's shared table, keeping it alive for the session's lifetime. The table
 // is reached through a global WeakStore keyed by device (see op_state.h); it is
@@ -143,13 +156,110 @@ struct MatmulAlgoTable {
 // shared_ptr to it.
 struct MatmulState : OpStateT<MatmulState> {
   std::shared_ptr<MatmulAlgoTable> table;
+  // A constant f32 weight's bf16 copy (hipdnn_ep_matmul_narrowed_weight):
+  // made once from `narrowedFrom` when every value of it is a bf16 value, so
+  // that the copy holds the same values; it lives as long as the session's
+  // code. A derived copy of a model constant, not a transient: allocated
+  // directly, with the int its check sets after the values.
+  const void *narrowedFrom = nullptr;
+  unsigned long long narrowedBuffer = 0; // HIP's id of its allocation
+  void *narrowed = nullptr;
+  int64_t narrowedElements = 0;
+  int64_t narrowedReads = 0; // of this copy; -1 when no more are made
+  // The weight (and its allocation) found to hold a value bf16 does not.
+  const void *inexactFrom = nullptr;
+  unsigned long long inexactBuffer = 0;
   MatmulState() {
     int dev = 0;
     hipGetDevice(&dev);
     table = WeakStore<int, MatmulAlgoTable>::get_or_create(
         dev, [] { return std::make_shared<MatmulAlgoTable>(); });
   }
+  ~MatmulState() { freeNarrowed(); }
+  void freeNarrowed() {
+    if (!narrowed)
+      return;
+    (void)hipFree(narrowed);
+    narrowedBytes -= static_cast<size_t>(narrowedElements) * 2;
+    narrowed = nullptr;
+    narrowedElements = 0;
+  }
 };
+
+extern "C" const void *
+hipdnn_ep_matmul_narrowed_weight(RuntimeState *state, int32_t slot,
+                                 const float *weight, int64_t elements,
+                                 hipdnn_ep_narrow_exact_fn narrow) {
+  MatmulState *op = MatmulState::get_op_state(state, slot);
+  const size_t budget = narrowWeightBudgetBytes();
+  if (!op || !weight || elements <= 0 || !narrow || budget == 0 ||
+      op->narrowedReads < 0)
+    return nullptr;
+  // Another weight may be loaded at a freed one's address: only the id of its
+  // allocation tells them apart.
+  unsigned long long buffer = 0;
+  if (hipPointerGetAttribute(&buffer, HIP_POINTER_ATTRIBUTE_BUFFER_ID,
+                             const_cast<float *>(weight)) != hipSuccess) {
+    (void)hipGetLastError();
+    return nullptr;
+  }
+  if (op->narrowed && op->narrowedFrom == weight &&
+      op->narrowedBuffer == buffer && op->narrowedElements == elements) {
+    ++op->narrowedReads;
+    return op->narrowed;
+  }
+  if (op->inexactFrom == weight && op->inexactBuffer == buffer)
+    return nullptr;
+  // Equal splits share their code: one that runs on several weights in turn
+  // would make a copy a run, which costs more than reading the f32 weight.
+  constexpr int64_t kReadsToPayOff = 8;
+  if (op->narrowed && op->narrowedReads < kReadsToPayOff) {
+    op->freeNarrowed();
+    op->narrowedReads = -1;
+    return nullptr;
+  }
+  // The copy's bytes, then the int the check sets, aligned for it.
+  const size_t flagOffset =
+      (static_cast<size_t>(elements) * 2 + alignof(int) - 1) &
+      ~(alignof(int) - 1);
+  if (op->narrowedElements != elements) {
+    op->freeNarrowed();
+    const size_t bytes = static_cast<size_t>(elements) * 2;
+    if ((narrowedBytes += bytes) > budget ||
+        hipMalloc(&op->narrowed, flagOffset + sizeof(int)) != hipSuccess) {
+      (void)hipGetLastError();
+      narrowedBytes -= bytes;
+      op->narrowed = nullptr;
+      return nullptr;
+    }
+    op->narrowedElements = elements;
+  }
+  op->narrowedFrom = nullptr;
+  auto stream = static_cast<hipStream_t>(hipdnn_ep_state_get_stream(state));
+  int *flag =
+      reinterpret_cast<int *>(static_cast<char *>(op->narrowed) + flagOffset);
+  // Once per weight: the check's answer is read back before the copy is used.
+  int inexact = 1;
+  if (hipMemsetAsync(flag, 0, sizeof(int), stream) != hipSuccess ||
+      narrow(stream, weight, op->narrowed, elements, flag) != 0 ||
+      hipMemcpyAsync(&inexact, flag, sizeof(int), hipMemcpyDeviceToHost,
+                     stream) != hipSuccess ||
+      hipStreamSynchronize(stream) != hipSuccess) {
+    (void)hipGetLastError();
+    return nullptr;
+  }
+  if (inexact) {
+    // Its values need f32: the copy is no use, to this weight or another.
+    op->freeNarrowed();
+    op->inexactFrom = weight;
+    op->inexactBuffer = buffer;
+    return nullptr;
+  }
+  op->narrowedFrom = weight;
+  op->narrowedBuffer = buffer;
+  op->narrowedReads = 1;
+  return op->narrowed;
+}
 
 extern "C" int8_t hipdnn_ep_op_state_construct_matmul(RuntimeState *state,
                                                       int32_t slot) {
@@ -507,30 +617,39 @@ int wrap_hipblasLtMatmul(RuntimeState *state, int op_state_slot, const void *A,
     return -1;
   }
 
-  // One row against a narrow row-major B (an MoE router: N=128, K=2880): one
-  // GEMV launch. A hipBLASLt call costs 5-12 us of host time on gfx1151,
-  // about as much as the whole GEMV here. Within these bounds the GEMV is also
-  // faster on the GPU; from N=1024 hipBLASLt's kernels match it, and K above
-  // 8192 is unmeasured. With M=1 the activation is K contiguous elements
-  // whatever transA says. The kernel is fp16 only: bf16 is also 2 bytes, so
-  // gate on the dtype, not the element size.
+  // One row against a narrow row-major B (an MoE router: fp16 N=128, K=2880;
+  // fp32 N=256, K=2048): one GEMV launch. A hipBLASLt call costs 5-12 us of
+  // host time on gfx1151, about as much as the whole GEMV here. Within these
+  // bounds the GEMV is also faster on the GPU; from N=1024 hipBLASLt's kernels
+  // match it, and K above 8192 is unmeasured. With M=1 the activation is K
+  // contiguous elements whatever transA says.
+  // The kernels are fp16 and fp32 only: bf16 is also 2 bytes, so gate on the
+  // dtype, not the element size.
   //
-  // Up to hipdnn_ep_matmul_gemv_max_m rows (4: a speculative-decoding verify
-  // call) run the same GEMV once per row: the weight is narrow, so a row
-  // re-reads it from cache, and every row gets exactly the result its own
+  // Up to hipdnn_ep_matmul_gemv_max_m fp16 rows (4: a speculative-decoding
+  // verify call) run the same GEMV once per row: the weight is narrow, so a
+  // row re-reads it from cache, and every row gets exactly the result its own
   // one-row call would give, which a GEMM does not promise. Rows are
   // contiguous only without transA.
-  if (data_type == HIPDNN_EP_DATATYPE_HALF && M >= 1 &&
-      M <= hipdnn_ep_matmul_gemv_max_m() && (M == 1 || !transA) &&
-      batch_count == 1 && !transB && N > 0 && N <= 512 && K > 0 && K <= 8192 &&
-      N % 8 == 0 && reinterpret_cast<uintptr_t>(B) % 16 == 0) {
-    RUNTIME_DEBUG_LOG("[REAL] wrap_hipblasLtMatmul: GEMV N=%lld K=%lld\n",
-                      (long long)N, (long long)K);
+  const bool gemv_f16 = data_type == HIPDNN_EP_DATATYPE_HALF;
+  const bool gemv_f32 = data_type == HIPDNN_EP_DATATYPE_FLOAT;
+  const int64_t elem_size = hipdnn_ep_datatype_size(data_type);
+  const int64_t gemv_max_m = gemv_f16 ? hipdnn_ep_matmul_gemv_max_m() : 1;
+  if ((gemv_f16 || gemv_f32) && M >= 1 && M <= gemv_max_m &&
+      (M == 1 || !transA) && batch_count == 1 && !transB && N > 0 && N <= 512 &&
+      K > 0 && K <= 8192 && N % (16 / elem_size) == 0 &&
+      reinterpret_cast<uintptr_t>(B) % 16 == 0) {
+    RUNTIME_DEBUG_LOG("[REAL] wrap_hipblasLtMatmul: GEMV N=%lld K=%lld %s\n",
+                      (long long)N, (long long)K, gemv_f16 ? "f16" : "f32");
     OP_ROCTX_MARK("hip_ep.op.matmul.run.gemv");
     const auto *a = static_cast<const uint8_t *>(A);
     auto *o = static_cast<uint8_t *>(output);
     for (int64_t r = 0; r < M; r++) {
-      if (hip_gemv_f16_kn(stream, a + r * K * 2, B, o + r * N * 2, K, N) != 0)
+      const void *ar = a + r * K * elem_size;
+      void *outr = o + r * N * elem_size;
+      const int rc = gemv_f16 ? hip_gemv_f16_kn(stream, ar, B, outr, K, N)
+                              : hip_gemv_f32_kn(stream, ar, B, outr, K, N);
+      if (rc != 0)
         return -1;
     }
     return 0;
@@ -548,7 +667,6 @@ int wrap_hipblasLtMatmul(RuntimeState *state, int op_state_slot, const void *A,
   }
 
   const char *type_name = hipdnn_ep_datatype_name(data_type);
-  int64_t elem_size = hipdnn_ep_datatype_size(data_type);
   RUNTIME_DEBUG_LOG("[REAL] wrap_hipblasLtMatmul: M=%lld, N=%lld, K=%lld, "
                     "batch=%lld, b_batch_stride=%lld, transA=%lld, "
                     "transB=%lld, data_type=%lld (%s), total_bytes=%lld\n",

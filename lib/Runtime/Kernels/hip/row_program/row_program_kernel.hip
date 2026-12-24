@@ -4,10 +4,12 @@
  */
 
 // A chain of row-wise operations on rows of K values in one launch
-// (hip_row_program): RMS norms, products by weight vectors and scalars,
-// sums of rows, and stores of rows in F32 or Q8_1 - a sandwich-norm block's
-// post-norms, residual adds and the next norm and its quantization, which
-// separate kernels would each read and write. A workgroup a row, each
+// (hip_row_program): RMS and layer norms, products by weight vectors and
+// scalars, sums of rows, GELU, loads of F32 or F16 rows and stores of rows in
+// F32, F16 or Q8_1 - a sandwich-norm block's post-norms, residual adds and
+// the next norm and its quantization, or an encoder block's bias, residual
+// and layer norm around its half-precision products, which separate kernels
+// would each read and write. A workgroup a row, each
 // thread `P` values of it held in registers across the whole program. The
 // rows and vectors the program reads are loaded at its start, all at once:
 // an instruction at a time, each load would wait for the one before.
@@ -31,12 +33,14 @@ constexpr int kMaxThreads = 1024;
 constexpr int kQ8Values = 32;
 
 struct Program {
-  const float *rows[HIP_ROW_PROGRAM_MAX_ROWS];
+  const void *rows[HIP_ROW_PROGRAM_MAX_ROWS];
   const float *vectors[HIP_ROW_PROGRAM_MAX_VECTORS];
   void *outputs[HIP_ROW_PROGRAM_MAX_OUTPUTS];
   int code[HIP_ROW_PROGRAM_MAX_INSTRUCTIONS * 4];
   int instructions;
   int rowCount;
+  // Bit i: rows[i] holds F16 values.
+  int halfRows;
   int vectorCount;
   // The vectors the program reads one value of (MUL_SCALAR's).
   int scalarVectors;
@@ -106,9 +110,14 @@ __global__ void __launch_bounds__(kMaxThreads)
 #pragma unroll
     for (int p = 0; p < P; ++p) {
       const int64_t column = static_cast<int64_t>(p) * threads + tid;
-      inputs[p][i] = i < program.rowCount && column < K
-                         ? program.rows[i][row * K + column]
-                         : 0.0f;
+      inputs[p][i] =
+          i < program.rowCount && column < K
+              ? ((program.halfRows >> i) & 1
+                     ? __half2float(static_cast<const __half *>(
+                           program.rows[i])[row * K + column])
+                     : static_cast<const float *>(
+                           program.rows[i])[row * K + column])
+              : 0.0f;
     }
 #pragma unroll
   for (int v = 0; v < HIP_ROW_PROGRAM_MAX_VECTORS; ++v) {
@@ -159,6 +168,45 @@ __global__ void __launch_bounds__(kMaxThreads)
       scalars[dst] = inverse;
       break;
     }
+    case HIP_ROW_CENTER: {
+      // The values past K stay 0: a norm after sums them.
+      readRow(regs, a, x);
+      float sum = 0.0f;
+#pragma unroll
+      for (int p = 0; p < P; ++p)
+        sum += x[p];
+      for (int offset = warpSize / 2; offset > 0; offset /= 2)
+        sum += __shfl_xor(sum, offset);
+      if (lane == 0)
+        partials[parity][wave] = sum;
+      __syncthreads();
+      float total = lane < waves ? partials[parity][lane] : 0.0f;
+      for (int offset = warpSize / 2; offset > 0; offset /= 2)
+        total += __shfl_xor(total, offset);
+      parity ^= 1;
+      const float mean = total / static_cast<float>(K);
+#pragma unroll
+      for (int p = 0; p < P; ++p) {
+        const int64_t column = static_cast<int64_t>(p) * threads + tid;
+        x[p] = column < K ? x[p] - mean : 0.0f;
+      }
+      writeRow(regs, dst, x);
+      break;
+    }
+    case HIP_ROW_GELU: {
+      // GGML's GELU: erf's, or the tanh form.
+      readRow(regs, a, x);
+#pragma unroll
+      for (int p = 0; p < P; ++p) {
+        const float v = x[p];
+        x[p] = b ? 0.5f * v *
+                       (1.0f + tanhf(0.7978845608028654f *
+                                     (v + 0.044715f * v * v * v)))
+                 : 0.5f * v * (1.0f + erff(v * 0.7071067811865476f));
+      }
+      writeRow(regs, dst, x);
+      break;
+    }
     case HIP_ROW_SCALE: {
       const float scale = scalars[b];
       readRow(regs, a, x);
@@ -195,6 +243,17 @@ __global__ void __launch_bounds__(kMaxThreads)
         const int64_t column = static_cast<int64_t>(p) * threads + tid;
         if (column < K)
           out[column] = x[p];
+      }
+      break;
+    }
+    case HIP_ROW_STORE_F16: {
+      readRow(regs, a, x);
+      __half *out = static_cast<__half *>(program.outputs[dst]) + row * K;
+#pragma unroll
+      for (int p = 0; p < P; ++p) {
+        const int64_t column = static_cast<int64_t>(p) * threads + tid;
+        if (column < K)
+          out[column] = __float2half(x[p]);
       }
       break;
     }
@@ -255,8 +314,8 @@ int launch(hipStream_t stream, const Program &program, int registers,
 
 } // namespace
 
-extern "C" int hip_row_program(void *stream, const float *const *rows,
-                               int row_count_inputs,
+extern "C" int hip_row_program(void *stream, const void *const *rows,
+                               int row_count_inputs, int half_rows,
                                const float *const *vectors, int vector_count,
                                void *const *outputs, int output_count,
                                const int32_t *code, int instructions,
@@ -266,7 +325,7 @@ extern "C" int hip_row_program(void *stream, const float *const *rows,
       vector_count > HIP_ROW_PROGRAM_MAX_VECTORS || output_count <= 0 ||
       output_count > HIP_ROW_PROGRAM_MAX_OUTPUTS || instructions <= 0 ||
       instructions > HIP_ROW_PROGRAM_MAX_INSTRUCTIONS || registers <= 0 ||
-      registers > HIP_ROW_PROGRAM_MAX_REGISTERS || rows_count < 0 || K <= 0 || K % kQ8Values != 0 ||
+      registers > HIP_ROW_PROGRAM_MAX_REGISTERS || rows_count < 0 || K <= 0 ||
       rows_count > 0x7fffffff) {
     std::fprintf(stderr, "[custom_kernels] hip_row_program: invalid "
                          "arguments\n");
@@ -281,9 +340,18 @@ extern "C" int hip_row_program(void *stream, const float *const *rows,
     program.vectors[i] = vectors[i];
   for (int i = 0; i < output_count; ++i)
     program.outputs[i] = outputs[i];
+  // A Q8_1 store writes whole 32-value blocks.
+  for (int at = 0; at < instructions; ++at)
+    if (code[4 * at] == HIP_ROW_STORE_Q8 && K % kQ8Values != 0) {
+      std::fprintf(stderr, "[custom_kernels] hip_row_program: Q8_1 rows of "
+                           "%lld values, not whole blocks\n",
+                   static_cast<long long>(K));
+      return -1;
+    }
   std::memcpy(program.code, code, sizeof(int32_t) * 4 * instructions);
   program.instructions = instructions;
   program.rowCount = row_count_inputs;
+  program.halfRows = half_rows;
   program.vectorCount = vector_count;
   for (int at = 0; at < instructions; ++at)
     if (code[4 * at] == HIP_ROW_MUL_SCALAR)

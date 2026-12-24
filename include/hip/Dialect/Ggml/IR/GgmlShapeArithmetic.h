@@ -133,6 +133,10 @@ public:
   /// derives has a name for it: an unknown of its own, equal to the product,
   /// which is affine once the factors are numbers.
   std::function<std::optional<Expr>(const Expr &, const Expr &)> unknownProduct;
+  /// What a quotient no affine expression holds is instead, where whoever
+  /// derives has a name for it (a convolution's windows over a varying
+  /// width): an unknown of its own, the divisor times it the dividend.
+  std::function<std::optional<Expr>(const Expr &, int64_t)> unknownQuotient;
 
   /// Multiplies two extents. A product of two request-dependent extents is not
   /// affine, and saying so is the point: approximating it would put a wrong
@@ -304,6 +308,13 @@ public:
       return nonAffine("division by zero");
     if (divisionOverflows(expression.offset, divisor))
       return overflow("extent quotient overflows int64");
+    if (unknownQuotient &&
+        (expression.offset % divisor != 0 ||
+         llvm::any_of(expression.terms, [&](const auto &term) {
+           return term.second % divisor != 0;
+         })))
+      if (std::optional<Expr> named = unknownQuotient(expression, divisor))
+        return *named;
     if (expression.offset % divisor != 0)
       return nonAffine("constant term is not divisible by " +
                        llvm::Twine(divisor));

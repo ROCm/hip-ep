@@ -31,6 +31,9 @@ amd_codegen_llvm;https://github.com/ROCm/llvm-project;ac04388758e56e7ae876e3c365
 protobuf;https://github.com/protocolbuffers/protobuf.git;v34.0
 flatbuffers;https://github.com/google/flatbuffers.git;v25.12.19
 ##
+## Native Torch dialect source archive, used only when HIPDNN_EP_BUILD_PYTORCH is enabled.
+torch_mlir;https://codeload.github.com/llvm/torch-mlir/tar.gz;56d788c4bda3712b48fe92e6d262959a6674d8d6;836ec6e9140c5adebdc2da636aec58aa187d76d2e99574924f85ecb8a9bac1aa
+##
 ## Crash-backtrace helper (always FetchContent; no find_package path).
 cpptrace;https://github.com/jeremy-rifkin/cpptrace.git;v0.8.3
 ##

@@ -3,7 +3,34 @@
  * Licensed under the MIT License.
  */
 
+const { readFileSync } = require('node:fs');
+const { join } = require('node:path');
+const { isDeepStrictEqual } = require('node:util');
+
 const transformRoots = ['lib/Dialect/Hip/Transforms/', 'include/hip/Dialect/Hip/Transforms/'];
+const ownersPath = join(__dirname, '../../.github/CODEOWNERS');
+
+// Only the exact directory entries define compiler maintainers. GitHub
+// independently enforces more specific CODEOWNERS rules.
+function transformMaintainers(codeowners = readFileSync(ownersPath, 'utf8')) {
+  const entries = new Map();
+  for (const line of codeowners.split('\n')) {
+    const [pattern, ...owners] = line.replace(/#.*/, '').trim().split(/\s+/);
+    entries.set(pattern, owners);
+  }
+
+  let maintainers;
+  for (const root of transformRoots) {
+    const owners = entries.get(`/${root}`);
+    if (!owners?.length || owners.some(owner => !/^@[a-z0-9-]+$/i.test(owner)))
+      throw new Error(`Expected individual GitHub logins for /${root} in CODEOWNERS`);
+    const logins = new Set(owners.map(owner => owner.slice(1).toLowerCase()));
+    if (maintainers && !isDeepStrictEqual(maintainers, logins))
+      throw new Error('Both HIP Transforms/ directories must list the same compiler maintainers in CODEOWNERS');
+    maintainers = logins;
+  }
+  return maintainers;
+}
 
 function touchesTransforms(files) {
   return files.some(file => transformRoots.some(root =>
@@ -41,7 +68,7 @@ async function hasPriorIssue(github, repo, pr) {
   return false;
 }
 
-async function evaluate(github, repo, number, maintainer, base, expectedHead) {
+async function evaluate(github, repo, number, codeowners, base, expectedHead) {
   const params = { ...repo, pull_number: number };
   const { data: pr } = await github.rest.pulls.get(params);
   if (pr.state !== 'open' || pr.base.ref !== base || (expectedHead && pr.head.sha !== expectedHead))
@@ -52,29 +79,28 @@ async function evaluate(github, repo, number, maintainer, base, expectedHead) {
   if (files.length !== pr.changed_files)
     throw new Error('Incomplete pull request file list');
   if (!touchesTransforms(files)) return;
-  if (!maintainer) return 'Configure HIP_EP_COMPILER_MAINTAINER in repository variables';
+  const maintainers = transformMaintainers(codeowners);
   if (!await hasPriorIssue(github, repo, pr))
     return 'Link a hip-ep issue with a description created before the PR';
 
   const reviews = await github.paginate(github.rest.pulls.listReviews, pages);
-  const required = maintainer.toLowerCase();
-  const authorIsMaintainer = pr.user.login.toLowerCase() === required;
-  const approvals = currentApprovers(pr, reviews);
-  if (!authorIsMaintainer && !approvals.has(required))
-    return 'Waiting for compiler maintainer approval on the current head';
-
-  const eligible = new Set();
-  for (const username of approvals) {
+  let maintainerApproved = false;
+  let eligible = 0;
+  for (const username of currentApprovers(pr, reviews)) {
     const { data } = await github.rest.repos.getCollaboratorPermissionLevel({
       ...repo, username,
     });
-    if (['write', 'maintain', 'admin'].includes(data.permission)) eligible.add(username);
-    if (eligible.size >= 2 && (authorIsMaintainer || eligible.has(required))) return;
+    if (!['write', 'maintain', 'admin'].includes(data.permission)) continue;
+    eligible++;
+    if (maintainers.has(username)) maintainerApproved = true;
+    if (eligible >= 2 && maintainerApproved) return;
   }
+  if (!maintainerApproved)
+    return 'Waiting for compiler maintainer approval on the current head';
   return 'Two distinct reviewers with write access must approve the current head';
 }
 
-async function report(github, context, core, maintainer) {
+async function report(github, context, core, codeowners) {
   const { workflow_run: run, repository } = context.payload;
   const repo = context.repo;
   const base = repository.default_branch;
@@ -108,20 +134,20 @@ async function report(github, context, core, maintainer) {
       // Leave it unmarked until the retargeting event triggers review.
       if (!numbers.length) return;
     }
-    await status('pending', 'Checking transform issue and reviews');
+    await status('pending', 'Checking the issue and approvals for generic compiler pass changes');
     for (const number of numbers) {
-      const reason = await evaluate(github, repo, number, maintainer, base, queued ? null : sha);
+      const reason = await evaluate(github, repo, number, codeowners, base, queued ? null : sha);
       if (reason) {
         core.notice(`PR ${number}: ${reason}`);
         await status('failure', reason);
         return;
       }
     }
-    await status('success', 'Transform review requirements satisfied or not applicable');
+    await status('success', 'Generic compiler pass review requirements satisfied or not applicable');
   } catch (error) {
-    await status('error', 'Could not verify transform reviews; see workflow log');
+    await status('error', 'Could not verify generic compiler pass reviews; see workflow log');
     throw error;
   }
 }
 
-module.exports = { report };
+module.exports = { report, transformMaintainers };

@@ -18,6 +18,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <cstdio>
+#include <cstdlib>
 #include <initializer_list>
 #include <limits>
 
@@ -300,20 +301,21 @@ int wrap_skip_rms_norm_q8_1(
   }());
 }
 
-int wrap_row_program(RuntimeState *state, const float *const *rows,
+int wrap_row_program(RuntimeState *state, const void *const *rows,
                      const float *const *vectors, void *const *outputs,
                      const int32_t *code, int64_t row_inputs,
                      int64_t vector_count, int64_t output_count,
                      int64_t instructions, int64_t registers,
-                     int64_t rows_count, int64_t K) {
+                     int64_t rows_count, int64_t K, int64_t half_rows) {
   void *stream = state ? hipdnn_ep_state_get_stream(state) : nullptr;
   return flagFailure(
       state, !stream
                  ? -1
                  : hip_row_program(stream, rows, static_cast<int>(row_inputs),
-                                   vectors, static_cast<int>(vector_count),
-                                   outputs, static_cast<int>(output_count),
-                                   code, static_cast<int>(instructions),
+                                   static_cast<int>(half_rows), vectors,
+                                   static_cast<int>(vector_count), outputs,
+                                   static_cast<int>(output_count), code,
+                                   static_cast<int>(instructions),
                                    static_cast<int>(registers), rows_count, K));
 }
 
@@ -1076,6 +1078,33 @@ int wrap_kquant_mul_mat_id_swiglu_q8_1(
                            token_count * selected_experts, N, 0));
 }
 
+int wrap_prefetch(RuntimeState *state, const void *data, int64_t bytes,
+                  int64_t limit, int64_t competing_bytes, int64_t rows) {
+  // HIPDNN_EP_PREFETCH_SCALE scales every budget (0: no prefetches).
+  static const double scale = [] {
+    if (const char *value = std::getenv("HIPDNN_EP_PREFETCH_SCALE"))
+      return std::atof(value);
+#ifdef _WIN32
+    return 0.0;
+#else
+    return 1.0;
+#endif
+  }();
+  // Attention streaming more than the last-level cache holds would evict
+  // what this reads before the projection reads it.
+  constexpr int64_t kMaxCompetingBytes = int64_t{16} << 20;
+  // A prompt's work in between keeps the device busy.
+  constexpr int64_t kMaxRows = 4;
+  if (!state || !data || scale <= 0.0 || bytes <= 0 ||
+      competing_bytes > kMaxCompetingBytes || rows > kMaxRows)
+    return 0;
+  const int64_t scaled = std::min<int64_t>(
+      limit, static_cast<int64_t>(static_cast<double>(bytes) * scale));
+  // A prefetch only speeds what follows: its failure is not the run's.
+  (void)hipdnn_ep_state_prefetch(state, data, static_cast<size_t>(scaled));
+  return 0;
+}
+
 int wrap_kquant_mul_mat_id_weighted_sum_q8_1(
     RuntimeState *state, const void *quantized_activations,
     const void *packed_weights, const int32_t *expert_ids,
@@ -1148,6 +1177,168 @@ int wrap_kquant_mul_mat_id_weighted_sum_q8_1(
         sharedInKernel ? nullptr : addend, addend_gate,
         sharedInKernel ? shared_activation : nullptr, shared_weights, shared_K,
         kernelFormat(shared_format_id), expert_scale);
+  }());
+}
+
+int wrap_hyper_connection_pre_mix_q8_1(
+    RuntimeState *state, const float *streams, const float *pre_mix,
+    float *output, void *quantized, int64_t stream_num_elements,
+    int64_t branches, int64_t hidden, int64_t feature_gate,
+    int64_t gate_sigmoid, float reduction_scale) {
+  return flagFailure(state, [&]() -> int {
+    const int64_t span = branches * hidden;
+    if (!state || !streams || !pre_mix || !output || !quantized ||
+        branches <= 0 || hidden <= 0 || stream_num_elements < 0 ||
+        stream_num_elements % span != 0 || hidden % HIP_Q8_1_BLOCK_ELEMENTS ||
+        !hipdnn_ep::kquant::hasQ8Alignment(quantized)) {
+      std::fprintf(stderr, "error: wrap_hyper_connection_pre_mix_q8_1: invalid "
+                           "arguments\n");
+      return -1;
+    }
+    void *stream = hipdnn_ep_state_get_stream(state);
+    if (!stream)
+      return -1;
+    const int64_t rows = stream_num_elements / span;
+    return hip_hyper_connection_pre_mix_q8_1(
+        stream, streams, pre_mix, output, quantized, rows, branches, hidden,
+        static_cast<int>(feature_gate), static_cast<int>(gate_sigmoid),
+        reduction_scale, rows == 1);
+  }());
+}
+
+int wrap_hyper_connection_post_mix_norm_q8_1(
+    RuntimeState *state, const float *streams, const float *block_output,
+    const float *gate, const float *stream_mix, const float *norm_scale,
+    float *residual, float *normed, void *quantized,
+    int64_t stream_num_elements, int64_t branches, int64_t hidden,
+    int64_t feature_gate, int64_t gate_activation, float epsilon) {
+  return flagFailure(state, [&]() -> int {
+    const int64_t span = branches * hidden;
+    if (!state || !streams || !block_output || !gate || !norm_scale ||
+        !residual || !normed || !quantized || branches <= 0 || hidden <= 0 ||
+        stream_num_elements < 0 || stream_num_elements % span != 0 ||
+        hidden % HIP_Q8_1_BLOCK_ELEMENTS ||
+        !hipdnn_ep::kquant::hasQ8Alignment(quantized)) {
+      std::fprintf(stderr,
+                   "error: wrap_hyper_connection_post_mix_norm_q8_1: invalid "
+                   "arguments\n");
+      return -1;
+    }
+    void *stream = hipdnn_ep_state_get_stream(state);
+    if (!stream)
+      return -1;
+    const int64_t rows = stream_num_elements / span;
+    return hip_hyper_connection_post_mix_norm_q8_1(
+        stream, streams, block_output, gate, stream_mix, norm_scale, residual,
+        normed, quantized, rows, branches, hidden,
+        static_cast<int>(feature_gate), static_cast<int>(gate_activation),
+        epsilon, rows == 1);
+  }());
+}
+
+int wrap_dense_weight_matmul(RuntimeState *state, int32_t op_state_slot,
+                             const void *A, const void *B, void *output,
+                             int64_t M, int64_t N, int64_t K,
+                             int64_t batch_count, int64_t b_batch_stride,
+                             int64_t transA, int64_t transB, int64_t a_type,
+                             int64_t b_type, int64_t constant_b) {
+  return flagFailure(state, [&]() -> int {
+    const bool f32 = b_type == HIPDNN_EP_DATATYPE_FLOAT;
+    if (!state || !A || !B || !output || M < 0 || N <= 0 || K <= 0 ||
+        batch_count < 0 || a_type != HIPDNN_EP_DATATYPE_FLOAT ||
+        (!f32 && b_type != HIPDNN_EP_DATATYPE_HALF &&
+         b_type != HIPDNN_EP_DATATYPE_BFLOAT16)) {
+      std::fprintf(stderr,
+                   "error: wrap_dense_weight_matmul: invalid arguments\n");
+      return -1;
+    }
+    if (M == 0 || batch_count == 0)
+      return 0;
+    void *stream = hipdnn_ep_state_get_stream(state);
+    if (!stream)
+      return -1;
+    const auto *input = static_cast<const float *>(A);
+    auto *product = static_cast<float *>(output);
+    const int format = f32                                 ? HIP_GGML_GEMV_F32
+                       : b_type == HIPDNN_EP_DATATYPE_HALF ? HIP_GGML_GEMV_F16
+                                                           : HIP_GGML_GEMV_BF16;
+    // One matrix for every batch: the batches' rows are one run of rows.
+    const bool oneMatrix = b_batch_stride == 0;
+    // Rows of K by the matrix's rows [N, K], what the kernels below read.
+    if (transA == 0 && transB != 0) {
+      const int64_t rows = oneMatrix ? batch_count * M : M;
+      const int64_t batches = oneMatrix ? 1 : batch_count;
+      // A few rows (decode) read the weight once, as it is - a constant f32
+      // one as its bf16 copy when that holds the same values, at half the
+      // bytes.
+      if (f32 && constant_b && oneMatrix &&
+          hip_ggml_gemv_supported(input, B, rows, N, K, 1, HIP_GGML_GEMV_BF16))
+        if (const void *narrowed = hipdnn_ep_matmul_narrowed_weight(
+                state, op_state_slot, static_cast<const float *>(B), N * K,
+                hip_ggml_narrow_exact))
+          return hip_ggml_gemv(stream, input, narrowed, product, rows, N, K, 1,
+                               HIP_GGML_GEMV_BF16);
+      if (hip_ggml_gemv_supported(input, B, rows, N, K, batches, format))
+        return hip_ggml_gemv(stream, input, B, product, rows, N, K, batches,
+                             format);
+      // More rows by a weight of a few outputs: the rows read in order, the
+      // weight as it is.
+      if (oneMatrix &&
+          hip_ggml_narrow_matmul_supported(input, B, rows, N, K, format))
+        return hip_ggml_narrow_matmul(stream, input, B, product, rows, N, K,
+                                      format);
+      // Many rows by an f16 weight (a vision encoder's projections): the rows
+      // rounded to f16 and hipBLASLt's f16 product, as ggml-hip computes it,
+      // rather than an f32 product by the weight widened. Each row is scaled
+      // so that its product stays in f16's range.
+      constexpr int64_t kHalfProductRows = 64;
+      if (b_type == HIPDNN_EP_DATATYPE_HALF && oneMatrix &&
+          rows >= kHalfProductRows) {
+        const size_t inputBytes = static_cast<size_t>(rows * K) * 2;
+        const size_t productBytes = static_cast<size_t>(rows * N) * 2;
+        // The product's start aligned for hipBLASLt.
+        const size_t productOffset = (inputBytes + 255) & ~size_t{255};
+        const size_t scalesOffset =
+            (productOffset + productBytes + 3) & ~size_t{3};
+        if (hipdnn_ep_state_ensure_matmul_dp4a_scratch(
+                state, scalesOffset + static_cast<size_t>(rows) * 4) != 0)
+          return -1;
+        auto *scratch =
+            static_cast<char *>(hipdnn_ep_state_get_matmul_dp4a_scratch(state));
+        if (!scratch)
+          return -1;
+        void *halfInput = scratch;
+        void *halfProduct = scratch + productOffset;
+        auto *scales = reinterpret_cast<float *>(scratch + scalesOffset);
+        if (hip_ggml_half_rows(stream, input, halfInput, scales, rows, K) !=
+                0 ||
+            wrap_hipblasLtMatmul(state, op_state_slot, halfInput, B,
+                                 halfProduct, rows, N, K, /*batch_count=*/1,
+                                 /*elem_size=*/2, /*b_batch_stride=*/0,
+                                 /*transA=*/0, /*transB=*/1) != 0)
+          return -1;
+        return hip_ggml_scale_rows(stream, halfProduct, scales, product, rows,
+                                   N);
+      }
+    }
+    // hipBLASLt's f32 product, as hip.matmul's own call makes it; a
+    // half-precision weight - its matrices, one or one a batch - widened to
+    // f32 into the scratch first.
+    const void *matrix = B;
+    if (!f32) {
+      const int64_t elements = (oneMatrix ? 1 : batch_count) * N * K;
+      if (hipdnn_ep_state_ensure_matmul_dp4a_scratch(
+              state, static_cast<size_t>(elements) * sizeof(float)) != 0)
+        return -1;
+      void *widened = hipdnn_ep_state_get_matmul_dp4a_scratch(state);
+      if (!widened || wrap_cast(state, const_cast<void *>(B), widened, elements,
+                                b_type, HIPDNN_EP_DATATYPE_FLOAT) != 0)
+        return -1;
+      matrix = widened;
+    }
+    return wrap_hipblasLtMatmul(state, op_state_slot, A, matrix, output, M, N,
+                                K, batch_count, /*elem_size=*/4, b_batch_stride,
+                                transA, transB);
   }());
 }
 

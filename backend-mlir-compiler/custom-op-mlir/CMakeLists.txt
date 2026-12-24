@@ -36,8 +36,10 @@ llvm_map_components_to_libnames(bitcode_jit_llvm_libs
   Core
   Support
   BitReader
+  BitWriter
   IRReader
   Passes
+  TransformUtils
   Target
   TargetParser
   MC

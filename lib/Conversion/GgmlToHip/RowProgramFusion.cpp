@@ -4,11 +4,14 @@
  */
 //===- RowProgramFusion.cpp - Row-wise chains in one launch --------------===//
 //
-// The row-wise work between a graph's projections - RMS norms, products by
-// weight vectors and scalars, sums of rows, quantizations - as programs of
-// hip.row_program, one launch each, the rows kept in registers in between
-// (a sandwich norm's post-norms, residual adds, layer scales and the next
-// norm, which each would otherwise read and write the rows).
+// The row-wise work between a graph's projections - RMS and layer norms,
+// products by weight vectors and scalars, sums of rows, GELU, quantizations
+// and conversions to and from f16 - as programs of hip.row_program, one
+// launch each, the rows kept in registers in between (a sandwich norm's
+// post-norms, residual adds, layer scales and the next norm, or an encoder
+// block's bias, residual and layer norm around its f16 products, which each
+// would otherwise read and write the rows). An f16 row widened to f32 for an
+// op (hip.cast) is read by the program as it is, F16.
 //
 // The ops are grouped by the rows they share: every row operand and result
 // of an elementwise op has the same rows, so values related through the ops
@@ -34,11 +37,13 @@ namespace {
 /// What a row op computes: `rows` its row operands (each the row type),
 /// `vectors` its broadcast operands (K values or one).
 struct RowOp {
-  enum Kind { Norm, NormQ8, Quantize, Add, Mul } kind;
+  enum Kind { Norm, NormQ8, Quantize, Add, Mul, LayerNorm, Gelu, ToHalf } kind;
   Operation *op;
   SmallVector<Value> rows;
   SmallVector<Value> vectors;
   float epsilon = 0.0f;
+  // Gelu: its tanh form.
+  bool tanh = false;
 };
 
 int64_t lastExtent(Type type) {
@@ -53,6 +58,36 @@ bool isF32Rows(Type type, int64_t k) {
          ranked.getShape().back() == k;
 }
 
+/// Whether two row types have the same rows (element types aside).
+bool sameRows(Type a, Type b) {
+  auto ra = dyn_cast<RankedTensorType>(a), rb = dyn_cast<RankedTensorType>(b);
+  return ra && rb && ra.getShape() == rb.getShape();
+}
+
+/// Whether `op` is a hip.cast of rows from `from` to `to` elements.
+bool isRowCast(Operation *op, Type from, Type to) {
+  auto cast = dyn_cast_or_null<CastOp>(op);
+  if (!cast)
+    return false;
+  auto input = dyn_cast<RankedTensorType>(cast.getInput().getType());
+  auto result =
+      dyn_cast<RankedTensorType>(cast.getResultTensors()[0].getType());
+  return input && result && input.getElementType() == from &&
+         result.getElementType() == to && input.getShape() == result.getShape();
+}
+
+/// A row operand as the program reads it: an f16 product's rows widened to
+/// f32 by a hip.cast, the product's f16 rows (loaded as F16, the same
+/// values).
+Value rowSource(Value value) {
+  Operation *definer = value.getDefiningOp();
+  Builder types(value.getContext());
+  if (isRowCast(definer, types.getF16Type(), types.getF32Type()) &&
+      cast<CastOp>(definer).getInput().getDefiningOp<MatmulOp>())
+    return cast<CastOp>(definer).getInput();
+  return value;
+}
+
 /// A static F32 operand of `k` values along its last dimension (the others
 /// 1), or of one value.
 bool isVector(Value value, int64_t k) {
@@ -65,7 +100,56 @@ bool isVector(Value value, int64_t k) {
          ranked.getNumElements() == k;
 }
 
+/// Whether `value` is read by products only (its extents aside): an f16
+/// product's operand.
+bool readByProducts(Value value) {
+  bool read = false;
+  for (Operation *user : value.getUsers()) {
+    if (isa<tensor::DimOp>(user))
+      continue;
+    if (!isa<MatmulOp>(user))
+      return false;
+    read = true;
+  }
+  return read;
+}
+
+/// Whether `value`'s rows are f16 values (an f16 row a program reads).
+bool isHalfRows(Value value) {
+  return cast<RankedTensorType>(value.getType()).getElementType().isF16();
+}
+
+/// Whether `result` is narrowed to f16 by a hip.cast (an f16 product's
+/// operand): a program writes its F16 rows directly.
+bool feedsNarrowing(Value result) {
+  Builder types(result.getContext());
+  return llvm::any_of(result.getUsers(), [&](Operation *user) {
+    return isRowCast(user, types.getF32Type(), types.getF16Type()) &&
+           readByProducts(user->getResult(0));
+  });
+}
+
+std::optional<RowOp> classifyAny(Operation *op);
+
+/// The row op `op` is. Layer norms, GELUs and rows whose width no 32 divides
+/// join programs only where they save an f16 conversion (an encoder's f16
+/// products'): they read an f16 row or are narrowed to f16.
 std::optional<RowOp> classify(Operation *op) {
+  std::optional<RowOp> row = classifyAny(op);
+  if (!row)
+    return std::nullopt;
+  const bool half = row->kind == RowOp::ToHalf ||
+                    llvm::any_of(row->rows, isHalfRows) ||
+                    feedsNarrowing(op->getResult(0));
+  const int64_t width = lastExtent(row->rows.front().getType());
+  if (ShapedType::isDynamic(width) ||
+      (!half && (row->kind == RowOp::LayerNorm || row->kind == RowOp::Gelu ||
+                 width % HIP_Q8_1_BLOCK_ELEMENTS != 0)))
+    return std::nullopt;
+  return row;
+}
+
+std::optional<RowOp> classifyAny(Operation *op) {
   if (op->getNumResults() != 1)
     return std::nullopt;
   auto resultType = dyn_cast<RankedTensorType>(op->getResult(0).getType());
@@ -111,6 +195,50 @@ std::optional<RowOp> classify(Operation *op) {
       return std::nullopt;
     return RowOp{RowOp::Quantize, op, {quantize.getActivation()}, {}};
   }
+  if (auto norm = dyn_cast<LayerNormOp>(op)) {
+    const int64_t k = lastExtent(norm.getInput().getType());
+    const int64_t rank = resultType.getRank();
+    const int64_t axis = norm.getAxis();
+    auto vectorOk = [&](Value v) {
+      auto type = dyn_cast<RankedTensorType>(v.getType());
+      return type && type.hasStaticShape() && type.getElementType().isF32() &&
+             type.getNumElements() == k;
+    };
+    if ((axis != -1 && axis != rank - 1) || norm.getOutputs().size() != 1 ||
+        norm.getStashType() != 1 || norm.getQdqInputScale() ||
+        norm.getQdqOutputScale() || !isF32Rows(resultType, k) ||
+        !sameRows(norm.getInput().getType(), resultType) ||
+        !vectorOk(norm.getScale()) ||
+        (norm.getBias() && !vectorOk(norm.getBias())))
+      return std::nullopt;
+    Value input = rowSource(norm.getInput());
+    RowOp row{RowOp::LayerNorm,
+              op,
+              {input},
+              {norm.getScale()},
+              norm.getEpsilon().convertToFloat()};
+    if (norm.getBias())
+      row.vectors.push_back(norm.getBias());
+    return row;
+  }
+  if (auto gelu = dyn_cast<GeluOp>(op)) {
+    const int64_t k = lastExtent(resultType);
+    const StringRef approximate = gelu.getApproximate();
+    if (!isF32Rows(resultType, k) ||
+        !sameRows(gelu.getInput().getType(), resultType) ||
+        (approximate != "none" && approximate != "tanh"))
+      return std::nullopt;
+    RowOp row{RowOp::Gelu, op, {rowSource(gelu.getInput())}, {}};
+    row.tanh = approximate == "tanh";
+    return row;
+  }
+  {
+    // An f16 product's operand (its only readers products).
+    Builder types(op->getContext());
+    if (isRowCast(op, types.getF32Type(), types.getF16Type()) &&
+        readByProducts(op->getResult(0)))
+      return RowOp{RowOp::ToHalf, op, {cast<CastOp>(op).getInput()}, {}};
+  }
   Value lhs, rhs;
   RowOp::Kind kind;
   if (auto add = dyn_cast<AddOp>(op)) {
@@ -127,7 +255,7 @@ std::optional<RowOp> classify(Operation *op) {
   RowOp row{kind, op, {}, {}};
   for (Value operand : {lhs, rhs}) {
     if (operand.getType() == resultType)
-      row.rows.push_back(operand);
+      row.rows.push_back(rowSource(operand));
     else if (isVector(operand, k) &&
              // A sum takes a vector of K values (no scalar add opcode).
              (kind == RowOp::Mul ||
@@ -176,15 +304,17 @@ public:
     llvm::EquivalenceClasses<Value> groups;
     for (Operation &op : body) {
       std::optional<RowOp> row = classify(&op);
-      if (!row || rowWidth(*row) % HIP_Q8_1_BLOCK_ELEMENTS != 0 ||
-          rowWidth(*row) > 8192)
+      // Q8_1 rows are whole blocks of 32.
+      const bool quantizes =
+          row && (row->kind == RowOp::NormQ8 || row->kind == RowOp::Quantize);
+      if (!row || rowWidth(*row) > 8192 ||
+          (quantizes && rowWidth(*row) % HIP_Q8_1_BLOCK_ELEMENTS != 0))
         continue;
       Value first = row->rows.front();
       groups.insert(first);
       for (Value value : row->rows)
         groups.unionSets(first, value);
-      if (row->kind == RowOp::Norm || row->kind == RowOp::Add ||
-          row->kind == RowOp::Mul)
+      if (row->kind != RowOp::NormQ8 && row->kind != RowOp::Quantize)
         groups.unionSets(first, op.getResult(0));
       rowOps.push_back(*row);
     }
@@ -203,7 +333,9 @@ public:
         list.push_back(std::make_unique<Cluster>());
         joined = list.back().get();
         joined->anchor = row.op;
-        joined->rowType = cast<RankedTensorType>(row.rows.front().getType());
+        joined->rowType = RankedTensorType::get(
+            cast<RankedTensorType>(row.rows.front().getType()).getShape(),
+            Builder(row.op->getContext()).getF32Type());
         joined->k = rowWidth(row);
       }
       joined->ops.push_back(row);
@@ -220,10 +352,21 @@ public:
     llvm::sort(order, [](Cluster *a, Cluster *b) {
       return a->anchor->isBeforeInBlock(b->anchor);
     });
+    // One op alone is worth a program when it is an RMS norm, or when it
+    // reads an f16 row (the widening cast it saves). Asked before any
+    // program is made: making one erases the ops whose rows later clusters
+    // name.
+    DenseSet<Cluster *> readsHalf;
+    for (Cluster *cluster : order)
+      if (llvm::any_of(cluster->ops, [](const RowOp &row) {
+            return llvm::any_of(row.rows, isHalfRows);
+          }))
+        readsHalf.insert(cluster);
     DenseSet<Operation *> stayed;
     for (Cluster *cluster : order) {
-      const bool eligible =
-          cluster->ops.size() >= 2 || cluster->ops.front().kind == RowOp::Norm;
+      const bool eligible = cluster->ops.size() >= 2 ||
+                            cluster->ops.front().kind == RowOp::Norm ||
+                            readsHalf.contains(cluster);
       if (!eligible || readsLaterStayed(*cluster, stayed) ||
           failed(materialize(*cluster)))
         for (const RowOp &row : cluster->ops)
@@ -283,7 +426,7 @@ private:
 
   bool canJoin(Cluster &cluster, const RowOp &row) {
     if (cluster.k != rowWidth(row) ||
-        cluster.rowType != row.rows.front().getType())
+        !sameRows(cluster.rowType, row.rows.front().getType()))
       return false;
     for (Value value : row.rows)
       if (!availableAt(value, cluster))
@@ -428,6 +571,34 @@ LogicalResult RowProgramBuilder::materialize(Cluster &cluster) {
       if (readOutside(result))
         emit(HIP_ROW_STORE_Q8, addOutput(result), in[0], 0);
       continue;
+    case RowOp::ToHalf:
+      // Its F16 rows are not a register: nothing in the program may read
+      // them.
+      if (llvm::any_of(result.getUsers(), [&](Operation *user) {
+            return cluster.members.contains(user);
+          }))
+        return failure();
+      if (readOutside(result))
+        emit(HIP_ROW_STORE_F16, addOutput(result), in[0], 0);
+      continue;
+    case RowOp::LayerNorm: {
+      dst = allocate();
+      if (dst < 0)
+        return failure();
+      emit(HIP_ROW_CENTER, dst, in[0], 0);
+      emit(HIP_ROW_RMS, 0, dst, epsilon(row.epsilon));
+      emit(HIP_ROW_SCALE, dst, dst, 0);
+      emit(HIP_ROW_MUL_VECTOR, dst, dst, vector(row.vectors[0]));
+      if (row.vectors.size() > 1)
+        emit(HIP_ROW_ADD_VECTOR, dst, dst, vector(row.vectors[1]));
+      break;
+    }
+    case RowOp::Gelu:
+      dst = allocate();
+      if (dst < 0)
+        return failure();
+      emit(HIP_ROW_GELU, dst, in[0], row.tanh ? 1 : 0);
+      break;
     case RowOp::Add:
     case RowOp::Mul: {
       dst = allocate();
@@ -477,8 +648,8 @@ LogicalResult RowProgramBuilder::materialize(Cluster &cluster) {
       auto dim = dyn_cast<tensor::DimOp>(use.getOwner());
       std::optional<int64_t> index =
           dim ? dim.getConstantIndex() : std::nullopt;
-      if (!index ||
-          (result.getType() != rowType && *index >= rowType.getRank() - 1))
+      if (!index || (!sameRows(result.getType(), rowType) &&
+                     *index >= rowType.getRank() - 1))
         return failure();
     }
   }
@@ -545,10 +716,96 @@ LogicalResult RowProgramBuilder::materialize(Cluster &cluster) {
 
 } // namespace
 
+/// `value` rebuilt on `source` (its rows' values in f16) through the reshapes
+/// between `value` and the f16 rows `source` was widened from: the same
+/// reshapes with f16 elements.
+Value reshapeLike(OpBuilder &builder, Value value, Value source,
+                  Value widenedFrom) {
+  if (value == widenedFrom)
+    return source;
+  Operation *definer = value.getDefiningOp();
+  if (!definer || definer->getNumOperands() < 1)
+    return {};
+  Value inner =
+      reshapeLike(builder, definer->getOperand(0), source, widenedFrom);
+  if (!inner)
+    return {};
+  auto resultType = cast<RankedTensorType>(value.getType());
+  auto halfType =
+      RankedTensorType::get(resultType.getShape(), builder.getF16Type());
+  builder.setInsertionPointAfter(definer);
+  Location loc = definer->getLoc();
+  if (auto reshape = dyn_cast<tensor::ReshapeOp>(definer))
+    return tensor::ReshapeOp::create(builder, loc, halfType, inner,
+                                     reshape.getShape());
+  if (auto expand = dyn_cast<tensor::ExpandShapeOp>(definer))
+    return tensor::ExpandShapeOp::create(builder, loc, halfType, inner,
+                                         expand.getReassociationIndices(),
+                                         expand.getMixedOutputShape());
+  if (auto collapse = dyn_cast<tensor::CollapseShapeOp>(definer))
+    return tensor::CollapseShapeOp::create(builder, loc, halfType, inner,
+                                           collapse.getReassociationIndices());
+  return {};
+}
+
+/// f16 rows widened to f32 and narrowed back to f16 (through reshapes, an
+/// attention's f16 output read by an f16 product): the f16 rows themselves.
+void foldHalfRoundTrips(func::FuncOp function) {
+  Builder types(function.getContext());
+  SmallVector<CastOp> narrowings;
+  function.walk([&](CastOp op) {
+    if (isRowCast(op, types.getF32Type(), types.getF16Type()))
+      narrowings.push_back(op);
+  });
+  for (CastOp narrowing : narrowings) {
+    // Back through reshapes to a widening of f16 rows.
+    Value value = narrowing.getInput();
+    while (Operation *definer = value.getDefiningOp()) {
+      if (!isa<tensor::ReshapeOp, tensor::ExpandShapeOp,
+               tensor::CollapseShapeOp>(definer))
+        break;
+      value = definer->getOperand(0);
+    }
+    Operation *widening = value.getDefiningOp();
+    if (!isRowCast(widening, types.getF16Type(), types.getF32Type()))
+      continue;
+    OpBuilder builder(narrowing);
+    Value folded = reshapeLike(builder, narrowing.getInput(),
+                               cast<CastOp>(widening).getInput(), value);
+    if (!folded ||
+        folded.getType() != narrowing.getResultTensors()[0].getType())
+      continue;
+    narrowing.getResultTensors()[0].replaceAllUsesWith(folded);
+    narrowing->erase();
+  }
+}
+
+/// The widening casts and reshapes nothing reads any more.
+void eraseDeadCasts(func::FuncOp function) {
+  bool erased = true;
+  while (erased) {
+    erased = false;
+    SmallVector<Operation *> dead;
+    function.walk([&](Operation *op) {
+      if (isa<CastOp, tensor::ReshapeOp, tensor::ExpandShapeOp,
+              tensor::CollapseShapeOp, tensor::EmptyOp>(op) &&
+          op->use_empty())
+        dead.push_back(op);
+    });
+    for (Operation *op : dead) {
+      op->erase();
+      erased = true;
+    }
+  }
+}
+
 void fuseHipRowPrograms(ModuleOp module) {
   module.walk([](func::FuncOp function) {
-    if (!function.isExternal())
-      RowProgramBuilder(function).run();
+    if (function.isExternal())
+      return;
+    foldHalfRoundTrips(function);
+    RowProgramBuilder(function).run();
+    eraseDeadCasts(function);
   });
 }
 

@@ -103,7 +103,7 @@ struct SplitDescription {
 SplitDescription describeSplit(const SplitNodes &split,
                                const SplitTensors &tensors);
 
-/// For a look at it (the cache keeps it beside the code).
+/// For a look at it (HIPEP_BACKEND_DUMP keeps it beside the code).
 llvm::json::Value toJson(const SplitDescription &description);
 
 /// What two descriptions of one compiled graph share: everything but the
@@ -144,12 +144,12 @@ llvm::json::Value toJson(const SymbolSpec &spec);
 /// Throws when `document` is not a SymbolSpec.
 SymbolSpec symbolSpecFromJson(const llvm::json::Value &document);
 
-/// A compile's shapes (shapes.json): each described tensor's extents,
-/// strides and view offset as expressions of its symbols, null for one the
-/// code does not hold (a view nothing compiled reads).
+/// A compile's shapes (its code's `shapes`, SplitCompiler.h): each described
+/// tensor's extents, strides and view offset as expressions of its symbols,
+/// null for one the code does not hold (a view nothing compiled reads).
 class SplitShapes {
 public:
-  /// Throws when `document` is not shapes.json.
+  /// Throws when `document` is not a compile's shapes.
   explicit SplitShapes(const llvm::json::Value &document);
   /// Whether `description` is the compiled graph at some sizes: each symbol
   /// bound where an extent is it alone, within its bounds, every expression

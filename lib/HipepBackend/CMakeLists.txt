@@ -36,6 +36,9 @@ target_link_libraries(hipep_backend_graph PUBLIC
   GgmlDialectIR
   LibHipCompiler
   HipSchemasLib
+  LLVMBitReader
+  LLVMBitWriter
+  LLVMCore
   MLIRParser
   MLIRPass)
 set_target_properties(hipep_backend_graph PROPERTIES

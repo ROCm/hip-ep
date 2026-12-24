@@ -405,7 +405,7 @@ def run_tests(args, build_dir):
             "MlirGraphInputs|"
             "StaticPlugins|OutputAllocator|LdsBarrierArchGate|AdaptiveBenchmark"
             "|RuntimeLoweringContractsUnit|MatMulNBitsAutotune|HipLegacyTableGen"
-            "|HipDeviceSelectionUnit|KvMirrorRuntimeUnitTest"
+            "|HipDeviceSelectionUnit|KvMirrorRuntimeUnitTest|PoolDomainPolicyUnit"
             # The Loom backend's and the packed-matmul path's tests; those
             # needing a GPU exit 77 (skipped).
             r"|^Loom\.|^PackedMatmulImage$|^PackedMatmulLaunch$|^HipepBackendUnitTest$"
