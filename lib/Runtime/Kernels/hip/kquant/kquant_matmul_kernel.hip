@@ -1992,7 +1992,7 @@ template <typename Block,
           float (*Dot)(const Block &, int, const int *, float, float)>
 int launch(void *stream, const float *activation, const void *packedWeights,
            float *output, int64_t M, int64_t N, int64_t K, int64_t batchCount,
-           int sumMode, void *q8Scratch, size_t q8ScratchBytes) {
+           int sumMode, void *q8Scratch, size_t q8ScratchBytes, int formatId) {
   if (reinterpret_cast<uintptr_t>(packedWeights) % alignof(Block) != 0) {
     std::fprintf(stderr,
                  "[custom_kernels] hip_kquant_matmul: packed weights "
@@ -2044,10 +2044,11 @@ int launch(void *stream, const float *activation, const void *packedWeights,
       batchCount, waveSize, sumMode);
   if (quantizeStatus != 0)
     return quantizeStatus;
+  // The format names the product's measured launch (autotune/kquant_mmvq).
   return launchPreparedQ8<Block, Dot>(
       stream, static_cast<const Q8_1Block *>(q8Scratch), packedWeights,
       output, M, N, K, batchCount, waveSize,
-      deviceInfo.defaultMmvqThreads);
+      deviceInfo.defaultMmvqThreads, /*q8=*/{}, formatId);
 }
 
 template <typename Block,
@@ -3374,7 +3375,7 @@ extern "C" int hip_kquant_matmul(void *stream, const float *activation,
     using Format = decltype(format);
     return launch<typename Format::Block, Format::Dot>(
         stream, activation, packedWeights, output, M, N, K, batchCount, sumMode,
-        q8Scratch, q8ScratchBytes);
+        q8Scratch, q8ScratchBytes, formatId);
   });
   if (status != kUnsupportedFormat)
     return status;

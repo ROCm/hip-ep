@@ -11,6 +11,13 @@
 
 message(STATUS "Configuring MLIR dialect/pass unit tests")
 
+add_executable(test-pool-domain-policy test_pool_domain_policy.cpp)
+target_include_directories(test-pool-domain-policy PRIVATE
+  ${CMAKE_SOURCE_DIR}/backend-mlir-compiler/custom-op-mlir/src
+)
+target_link_libraries(test-pool-domain-policy PRIVATE mlir_compilation_proto)
+add_test(NAME PoolDomainPolicyUnit COMMAND test-pool-domain-policy)
+
 # Downstream projects can use a legacy .td path as the main mlir-tblgen input.
 # A forwarding include alone exits successfully but emits no C++ interface.
 set(hip_build_includes "${PROJECT_BINARY_DIR}/include")
@@ -361,6 +368,18 @@ add_test(NAME HipDeviceSelectionUnit COMMAND test-hip-device-selection)
 
 set_target_properties(test-hip-device-selection PROPERTIES
   FOLDER "mlir/Test/Compiler"
+)
+
+# GPU-free check of the compile-time descriptor launch planners in
+# lib/Runtime/Kernels/include/hip_descriptor_plan.h.
+add_executable(test-descriptor-plan test_descriptor_plan.cpp)
+target_compile_features(test-descriptor-plan PRIVATE cxx_std_17)
+target_include_directories(test-descriptor-plan PRIVATE
+  ${CMAKE_SOURCE_DIR}/lib/Runtime/Kernels/include
+)
+add_test(NAME DescriptorPlanUnit COMMAND test-descriptor-plan)
+set_target_properties(test-descriptor-plan PROPERTIES
+  FOLDER "mlir/Test/Unit"
 )
 
 # GPU-free rocMLIR checks: elementwise pipeline selection, the lowering of
