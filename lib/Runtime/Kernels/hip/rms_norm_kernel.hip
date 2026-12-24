@@ -48,13 +48,25 @@ namespace {
 __device__ inline float rms_load(const float *p) { return *p; }
 __device__ inline float rms_load(const __half *p) { return __half2float(*p); }
 
-__device__ inline void rms_store(float *p, float v) { *p = v; }
+// True for a norm that absorbed a Cast: it writes f16 and reads some other type.
+template <typename TO, typename... TIn>
+inline constexpr bool kRmsFoldedCast =
+    std::is_same<TO, __half>::value &&
+    !(std::is_same<TIn, __half>::value && ...);
+
+// FOLDED_CAST rounds v to f32 before it converts, as the f32 norm and the Cast
+// it replaces did. Without it the compiler may fuse the last multiply with the
+// conversion into a single-rounded v_fma_mixlo_f16, which is how the all-f16
+// kernels have always stored; keep it off for them.
+template <bool FOLDED_CAST = false>
+__device__ inline void rms_store(float *p, float v) {
+  *p = v;
+}
+template <bool FOLDED_CAST = false>
 __device__ inline void rms_store(__half *p, float v) {
 #ifdef __AMDGCN__
-  // Prevent AMDGPU ISel from fusing the preceding f32 multiply with fptrunc
-  // into single-rounded v_fma_mixlo_f16 so folded f32->f16 stores match
-  // hip_rms_norm(f32) + hip_cast(f32->f16) bit-for-bit on halfway ties.
-  asm("" : "+v"(v));
+  if constexpr (FOLDED_CAST)
+    asm("" : "+v"(v));
 #endif
   *p = __float2half(v);
 }
@@ -139,7 +151,7 @@ __device__ __forceinline__ void hip_rms_norm_device(
     for (int64_t i = threadIdx.x; i < norm_size; i += blockDim.x) {
       float v = rms_load(x_row + i);
       float g = rms_load(g_row + i);
-      rms_store(y_row + i, v * inv_rms * g);
+      rms_store<kRmsFoldedCast<TO, TI, TS>>(y_row + i, v * inv_rms * g);
     }
   }
 }
@@ -257,7 +269,7 @@ __global__ void hip_gated_rms_norm_kernel(const TI *__restrict__ input,
     if constexpr (SILU) {
       act *= z;
     }
-    rms_store(y_row + i, v * inv_rms * g * act);
+    rms_store<kRmsFoldedCast<TO, TI, TS, TG>>(y_row + i, v * inv_rms * g * act);
   }
 }
 
