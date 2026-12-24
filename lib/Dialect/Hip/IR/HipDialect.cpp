@@ -1496,7 +1496,8 @@ LogicalResult QuantMatmulOp::verify() {
         "output shape must be [M, N], after the batch dimensions");
   for (int64_t i : llvm::seq<int64_t>(rank - 2))
     if (!extentsAgree(aType.getDimSize(i), bType.getDimSize(i)) ||
-        !extentsAgree(aType.getDimSize(i), outputType.getDimSize(i)))
+        !extentsAgree(aType.getDimSize(i), outputType.getDimSize(i)) ||
+        !extentsAgree(bType.getDimSize(i), outputType.getDimSize(i)))
       return emitOpError("batch dimensions must agree");
   return success();
 }

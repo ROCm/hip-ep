@@ -850,6 +850,16 @@ std::optional<DequantizedMatMulPlan> planDequantizedMatMul(Operation *op) {
           RankedTensorType::get({1, n}, IntegerType::get(op->getContext(), 32)),
           ArrayRef<int32_t>(correction));
   }
+  auto canOverflowByteDequant = [](DenseElementsAttr attr) {
+    for (const llvm::APFloat &val : attr.getValues<llvm::APFloat>()) {
+      float f = val.convertToFloat();
+      if (!std::isfinite(f * 255.0f))
+        return true;
+    }
+    return false;
+  };
+  if (canOverflowByteDequant(aScale) || canOverflowByteDequant(bScales))
+    return std::nullopt;
   auto unitScale = DenseElementsAttr::get(
       RankedTensorType::get({}, Float32Type::get(op->getContext())), 1.0f);
   plan.multiplier = getRequantMultiplier(aScale, bScales, unitScale, {1, n});
