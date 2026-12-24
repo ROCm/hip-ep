@@ -880,8 +880,8 @@ MlirCustomOp::MlirCustomOp(
               << batch_inputs_.size() << " batch inputs, "
               << (metadata_.batch_independent() ? "padding allowed"
                                                 : "no padding");
-    warn_if_buckets_differ_from_options();
   }
+  warn_if_buckets_differ_from_options();
 }
 
 // An EPContext model carries the buckets it was built with, whatever this
@@ -1327,10 +1327,18 @@ MlirCustomOp::compile_batch(int64_t batch) const {
     const std::filesystem::path overlay_dir =
         mlir_compiler_utils::generateTempPath("_dynbatch");
     std::error_code ec;
-    std::filesystem::create_directories(overlay_dir, ec);
-    if (ec) {
+    if (!std::filesystem::create_directory(overlay_dir, ec) || ec) {
       LOG(WARNING) << "dynamic batch: failed to create scratch directory "
                    << overlay_dir.string() << ": " << ec.message();
+      return nullptr;
+    }
+    std::filesystem::permissions(overlay_dir, std::filesystem::perms::owner_all,
+                                 std::filesystem::perm_options::replace, ec);
+    if (ec) {
+      LOG(WARNING) << "dynamic batch: failed to restrict scratch directory "
+                   << overlay_dir.string() << ": " << ec.message();
+      std::error_code rm_ec;
+      std::filesystem::remove_all(overlay_dir, rm_ec);
       return nullptr;
     }
     OverlayFileSystem overlay_fs(base_fs.get(), overlay_dir);
