@@ -958,6 +958,9 @@ static int initialize_state_handles(RuntimeState **out_state,
   state->igpu_probed = false;
   state->igpu_shared_bytes = 0;
   state->igpu_usage_query = nullptr;
+  state->num_declared_pools = 0;
+  state->pool_declared = nullptr;
+  state->pending_pool_bytes = nullptr;
   state->qmoe_expert_cache = nullptr;
   state->qmoe_expert_cache_destroy = nullptr;
   state->qmoe_expert_cache_failed = false;
@@ -1762,6 +1765,9 @@ int hipdnn_ep_state_cleanup(RuntimeState *state) {
     state->pool_size = nullptr;
   }
   state->num_pool_domains = 0;
+  free(state->pool_declared);
+  state->pool_declared = nullptr;
+  state->num_declared_pools = 0;
   if (state->scan_pool_base) {
     for (int i = 0; i < state->num_scan_pool_domains; ++i) {
       if (state->scan_pool_base[i]) {
@@ -1784,6 +1790,9 @@ int hipdnn_ep_state_cleanup(RuntimeState *state) {
   if (state->qmoe_expert_cache_destroy) {
     state->qmoe_expert_cache_destroy(state);
   }
+  // After the expert cache: its pin thread reads the counter.
+  delete state->pending_pool_bytes;
+  state->pending_pool_bytes = nullptr;
   destroy_transient_arena(state);
 
   // Free the single constants blob and the pointer array.
@@ -2120,6 +2129,30 @@ static bool ensure_pool_domains(RuntimeState *state, int needed_count) {
   return true;
 }
 
+static void update_pending_pool_bytes(RuntimeState *state) {
+  // In a Scan body the pool arrays are the body's own, which has no
+  // declarations.
+  if (!state->pending_pool_bytes || state->scan_pool_active) {
+    return;
+  }
+  size_t pending = 0;
+  for (int i = 0; i < state->num_declared_pools; ++i) {
+    const size_t held = i < state->num_pool_domains && state->pool_base[i]
+                            ? state->pool_size[i]
+                            : 0;
+    if (state->pool_declared[i] > held) {
+      pending += state->pool_declared[i] - held + 2 * kPoolGuard;
+    }
+  }
+  state->pending_pool_bytes->store(pending, std::memory_order_release);
+}
+
+size_t hipdnn_ep_state_pending_pool_bytes(const RuntimeState *state) {
+  return state->pending_pool_bytes
+             ? state->pending_pool_bytes->load(std::memory_order_acquire)
+             : 0;
+}
+
 static size_t sum_live_pools(void **base, const size_t *sizes, int n) {
   size_t total = 0;
   if (!base || !sizes || n <= 0) {
@@ -2343,7 +2376,12 @@ void *hipdnn_ep_get_pool_base(RuntimeState *state, int domain_id,
           "hipdnn_ep_get_pool_base: growing pool[%d] %zu -> %zu bytes "
           "(rare; first time this large input shape was seen)\n",
           domain_id, state->pool_size[domain_id], needed_size);
-      HIP_CLEANUP(pool_free(state, state->pool_base[domain_id]));
+      // Pending again before the old pool is freed, so the QMoE pin thread
+      // does not take its bytes.
+      void *old_base = state->pool_base[domain_id];
+      state->pool_base[domain_id] = nullptr;
+      update_pending_pool_bytes(state);
+      HIP_CLEANUP(pool_free(state, old_base));
     }
     void *new_base = nullptr;
     if (pool_alloc(state, &new_base, needed_size) != hipSuccess) {
@@ -2357,8 +2395,38 @@ void *hipdnn_ep_get_pool_base(RuntimeState *state, int domain_id,
     }
     state->pool_base[domain_id] = new_base;
     state->pool_size[domain_id] = needed_size;
+    update_pending_pool_bytes(state);
   }
   return state->pool_base[domain_id];
+}
+
+void hipdnn_ep_declare_pool_bound(RuntimeState *state, int domain_id,
+                                  int64_t bytes) {
+  if (!state || domain_id < 0) {
+    fprintf(stderr, "Invalid parameters to hipdnn_ep_declare_pool_bound\n");
+    return;
+  }
+  if (!state->pending_pool_bytes) {
+    state->pending_pool_bytes = new std::atomic<size_t>(0);
+  }
+  if (domain_id >= state->num_declared_pools) {
+    auto *grown = static_cast<size_t *>(
+        realloc(state->pool_declared, sizeof(size_t) * (domain_id + 1)));
+    if (!grown) {
+      fprintf(stderr, "Failed to grow pool_declared array to %d domains\n",
+              domain_id + 1);
+      return;
+    }
+    std::fill(grown + state->num_declared_pools, grown + domain_id + 1, 0);
+    state->pool_declared = grown;
+    state->num_declared_pools = domain_id + 1;
+  }
+  state->pool_declared[domain_id] =
+      static_cast<size_t>(std::max<int64_t>(bytes, 0));
+  update_pending_pool_bytes(state);
+  RUNTIME_DEBUG_LOG("[POOL] declare state=%p pool[%d] bound=%lld pending=%zu\n",
+                    static_cast<void *>(state), domain_id, (long long)bytes,
+                    hipdnn_ep_state_pending_pool_bytes(state));
 }
 
 void *hipdnn_ep_get_host_scratch_base(RuntimeState *state, size_t needed_size) {

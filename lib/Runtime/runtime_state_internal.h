@@ -27,6 +27,8 @@
 // is acyclic.
 #include "op_state.h"
 
+#include <atomic>
+
 struct DiskConstant {
   const uint8_t *data; // table start inside the read-only file `view`
   void *view;
@@ -446,7 +448,23 @@ struct RuntimeState {
   bool igpu_probed;
   size_t igpu_shared_bytes;
   void *igpu_usage_query;
+
+  // [num_declared_pools] bytes each of the graph's pool domains can reach in
+  // the current inference; 0 when undeclared. Sized apart from pool_size,
+  // which a running Scan body swaps for its own domains.
+  int num_declared_pools;
+  size_t *pool_declared;
+  // Declared bytes not allocated yet; null until the first declaration. Atomic
+  // because the QMoE pin thread reads it while the stream thread allocates
+  // pools, and held by pointer to keep this struct copyable.
+  std::atomic<size_t> *pending_pool_bytes;
 };
+
+// Device bytes the graph's pools can still ask for in the current inference,
+// from the bounds hip.declare_pool gave at its start. A caller that compares
+// it with free memory must read it first: a pool allocated in between is then
+// counted twice instead of not at all.
+size_t hipdnn_ep_state_pending_pool_bytes(const RuntimeState *state);
 
 // Bytes the shared system memory segment of the state's device can still take
 // when it is an integrated GPU under Windows; -1 otherwise. That segment holds

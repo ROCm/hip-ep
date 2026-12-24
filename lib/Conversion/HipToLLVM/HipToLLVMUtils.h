@@ -54,6 +54,8 @@ collectHostScalarValues(ModuleOp module,
 inline constexpr const char *kHipMalloc = "hip_device_malloc";
 inline constexpr const char *kHipFree = "hip_device_free";
 inline constexpr const char *kHipGetPoolBase = "hipdnn_ep_get_pool_base";
+inline constexpr const char *kHipDeclarePoolBound =
+    "hipdnn_ep_declare_pool_bound";
 inline constexpr const char *kHipGetHostScratch =
     "hipdnn_ep_get_host_scratch_base";
 inline constexpr const char *kHipAllocOutput = "hipdnn_ep_alloc_output";

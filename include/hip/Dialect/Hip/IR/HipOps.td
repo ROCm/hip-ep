@@ -295,6 +295,27 @@ def Hip_GetPoolOp : Hip_Op<"get_pool",
   let assemblyFormat = "`(` $ctx `,` $pool_size `)` attr-dict `:` type($pool)";
 }
 
+def Hip_DeclarePoolOp : Hip_Op<"declare_pool", [MemoryEffects<[MemWrite]>]> {
+  let summary = "Declare an upper bound on a memory pool's size";
+  let description = [{
+    Tells the runtime that this function's `hip.get_pool` with the same
+    `domain_id` asks for at most `bound` bytes during the current invocation. An
+    outlined body that reuses the domain is not covered. The runtime
+    records the bound and allocates nothing, so consumers that size themselves
+    from free device memory can leave room for a pool that is acquired later.
+    A pool without a declaration has no known bound.
+
+    Example:
+    ```mlir
+    hip.declare_pool(%ctx, %bound) {domain_id = 1 : i64}
+    ```
+  }];
+
+  let arguments = (ins Hip_ContextType:$ctx, Index:$bound,
+                       DefaultValuedAttr<I64Attr, "0">:$domain_id);
+  let assemblyFormat = "`(` $ctx `,` $bound `)` attr-dict";
+}
+
 def Hip_GetHostScratchOp : Hip_Op<"get_host_scratch",
     [DeclareOpInterfaceMethods<MemoryEffectsOpInterface>]> {
   let summary = "Get the runtime-owned host-mapped scratch buffer (grow-on-demand)";

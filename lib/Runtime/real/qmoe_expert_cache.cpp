@@ -155,7 +155,7 @@ size_t availablePhysicalMemoryBytes() {
 // turns it off; otherwise it is the available physical memory, measured after
 // the slot pools are allocated, minus the larger of 4 GiB and a quarter of
 // physical memory. On an integrated GPU it is capped at what the shared
-// segment can still take, minus kReserveBytes.
+// segment can still take, minus kReserveBytes and the pending pool bytes.
 int64_t ddrBudget(RuntimeState *state) {
   const char *v =
       hipdnn_ep_runtime_get_provider_option(state, "qmoe_expert_ddr_budget_mb");
@@ -168,9 +168,11 @@ int64_t ddrBudget(RuntimeState *state) {
     const int64_t keep = std::max<int64_t>(4ll << 30, physical / 4);
     budget = static_cast<int64_t>(availablePhysicalMemoryBytes()) - keep;
   }
+  const int64_t pending =
+      static_cast<int64_t>(hipdnn_ep_state_pending_pool_bytes(state));
   const int64_t headroom = hipdnn_ep_state_igpu_shared_headroom(state);
   if (headroom >= 0) {
-    budget = std::min(budget, headroom - kReserveBytes);
+    budget = std::min(budget, headroom - kReserveBytes - pending);
   }
   return std::max<int64_t>(budget, 0);
 }
@@ -539,8 +541,11 @@ bool rebuildPool(Cache *c, int p) {
       target = q;
     }
   }
+  const int64_t pending =
+      static_cast<int64_t>(hipdnn_ep_state_pending_pool_bytes(c->state));
   const int64_t headroom = hipdnn_ep_state_igpu_shared_headroom(c->state);
-  const int64_t room = headroom < 0 ? INT64_MAX : headroom - kReserveBytes;
+  const int64_t room =
+      headroom < 0 ? INT64_MAX : headroom - kReserveBytes - pending;
   for (int64_t slots = pool.rebuild_slots;;
        slots = std::max(c->num_experts, slots / 2)) {
     const bool fits =
@@ -617,6 +622,8 @@ void pinTables(Cache *c) {
   for (int64_t n = 0;
        n < c->host_nodes && !c->pin_stop.load(std::memory_order_relaxed); ++n) {
     // Transient allocations made since the budget was planned count too.
+    const int64_t pending =
+        static_cast<int64_t>(hipdnn_ep_state_pending_pool_bytes(c->state));
     const int64_t headroom = hipdnn_ep_state_igpu_shared_headroom(c->state);
     // A reclaim stops pinning before it frees a pool, so a headroom that
     // already counts the freed pool comes with the stop.
@@ -624,11 +631,13 @@ void pinTables(Cache *c) {
       return;
     }
     if (headroom >= 0 &&
-        headroom - static_cast<int64_t>(c->host_table_bytes) < kReserveBytes) {
+        headroom - pending - static_cast<int64_t>(c->host_table_bytes) <
+            kReserveBytes) {
       fprintf(stderr,
               "[QMoE offload] pinned copy stopped at node %lld of %lld: "
-              "%lld bytes of shared GPU memory left\n",
-              (long long)n, (long long)c->host_nodes, (long long)headroom);
+              "%lld bytes of shared GPU memory left, %lld pending for pools\n",
+              (long long)n, (long long)c->host_nodes, (long long)headroom,
+              (long long)pending);
       return;
     }
     uint8_t *host = pinTable(c, n);
@@ -737,6 +746,10 @@ Cache *createCache(RuntimeState *state, const int64_t constants[kSegments],
   const int64_t all = num_nodes * num_experts;
   const size_t resident_bytes =
       bytesForSlots(num_experts, c->seg_bytes) * static_cast<size_t>(num_nodes);
+  const int64_t min_pool =
+      static_cast<int64_t>(bytesForSlots(num_experts, c->seg_bytes));
+  const int64_t pending =
+      static_cast<int64_t>(hipdnn_ep_state_pending_pool_bytes(state));
   int64_t budget = optionBytes(state, "qmoe_expert_gpu_budget_mb");
   bool probed_budget = false;
   if (budget <= 0) {
@@ -775,12 +788,13 @@ Cache *createCache(RuntimeState *state, const int64_t constants[kSegments],
       budget = static_cast<int64_t>(probed) - kReserveBytes;
       probed_budget = true;
     }
+    // The declared bounds can be far above the real pool sizes, so they never
+    // take the last minimal pool.
+    budget = std::max(budget - pending, std::min(budget, min_pool));
   }
   // Leave kReserveBytes of the process budget for later transients unless that
   // would leave too little for even one minimal pool; reclaim covers the rest.
   const int64_t headroom = budgetHeadroom();
-  const int64_t min_pool =
-      static_cast<int64_t>(bytesForSlots(num_experts, c->seg_bytes));
   budget = std::min(budget, headroom - kReserveBytes >= min_pool
                                 ? headroom - kReserveBytes
                                 : headroom);
@@ -871,12 +885,13 @@ Cache *createCache(RuntimeState *state, const int64_t constants[kSegments],
     // resident experts, and nothing else tells the user which one ran.
     fprintf(stderr,
             "[QMoE offload] warning: expert tables need %zu bytes but %lld "
-            "bytes are available; serving %lld experts from %lld slots in "
-            "%lld pools; %lld of %lld nodes keep their tables in %zu bytes "
-            "of pinned host memory, pinned in the background\n",
+            "bytes are available, %lld pending for pools; serving %lld experts "
+            "from %lld slots in %lld pools; %lld of %lld nodes keep their "
+            "tables in %zu bytes of pinned host memory, pinned in the "
+            "background\n",
             resident_bytes, (long long)std::max<int64_t>(budget, 0),
-            (long long)all, (long long)total, (long long)n_pools,
-            (long long)c->host_nodes, (long long)num_nodes,
+            (long long)pending, (long long)all, (long long)total,
+            (long long)n_pools, (long long)c->host_nodes, (long long)num_nodes,
             static_cast<size_t>(c->host_nodes) * c->host_table_bytes);
   }
 

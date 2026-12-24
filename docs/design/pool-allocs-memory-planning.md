@@ -330,6 +330,14 @@ Every pool allocation, in `hipdnn_ep_pool_init`, `hipdnn_ep_get_pool_base` and t
 
 `hip.get_pool` carries an Allocate memory effect for the returned memref.
 
+### Pool bounds declared at entry
+
+A domain whose size depends on a runtime value is acquired in the middle of the graph, after other consumers have already sized themselves from free device memory. `hip-declare-pool-bounds` runs after PoolAllocs and emits `hip.declare_pool(%ctx, %bound) {domain_id = N}` at the entry of `@main_graph` for every domain whose size has an upper bound there. It evaluates the size arithmetic on upper bounds: input dimensions and constants bound themselves, and a readback clamped by `arith.minsi` with an input dimension is bounded by that dimension. A domain without a derivable bound gets no declaration and keeps the lazy behavior above. Pools in outlined If, Loop, and Scan bodies are not declared.
+
+The op lowers to `hipdnn_ep_declare_pool_bound(state, domain_id, bytes)`, which records the bound for the current inference and allocates nothing. `hipdnn_ep_state_pending_pool_bytes` sums what the declared domains can still ask for beyond their current capacity. A bound can exceed the real size: a clamp by the attention mask length, for example, covers the whole context even in a decode step.
+
+The QMoE slot cache subtracts the pending bytes from its default budget, but always keeps enough for one pool of `num_experts` slots. On an integrated GPU under Windows it also subtracts them from the pinned-copy budget and from the check before each node is pinned.
+
 ## Session transient arena
 
 Pools, the workspace, and runtime op scratch (QMoE, convolution, GQA adapters,
@@ -381,9 +389,9 @@ fails. Freeing one pool may not lower it, because the pool was in the carve-out
 or because HIP keeps it cached until the next one is freed, so one request can
 reclaim several pools. The last planned pools go first, since the carve-out
 fills before the shared segment. A freed pool is rebuilt only as large as the
-measured headroom allows after leaving 1 GiB; otherwise its nodes move to
-another pool. The first offloaded QMoE call allocates its workspace before the
-cache sizes itself from free device memory.
+measured headroom allows after leaving 1 GiB and the pending pool bytes;
+otherwise its nodes move to another pool. The first offloaded QMoE call
+allocates its workspace before the cache sizes itself from free device memory.
 
 The arena is released in `hipdnn_ep_state_cleanup` after every transient and
 before the constants blob.
@@ -499,6 +507,7 @@ Primary regression coverage:
 - `test/lit/Dialect/hip-pool-allocs-lifetime-only.mlir`
 - `test/lit/Dialect/hip-pool-allocs-fragmentation-report.mlir`
 - `test/lit/Dialect/hip-pool-preconditions.mlir`
+- `test/lit/Transforms/declare-pool-bounds.mlir`
 - `test/lit/Dialect/hip-resolve-tensor-dims.mlir`
 - `test/lit/Dialect/hip-resolve-memref-dims.mlir`
 - `test/lit/Dialect/hip-hoist-alloc-size-arith.mlir`

@@ -439,6 +439,8 @@ void mlir::hip::buildOnnxToHipPipelineTail(
   if (options.resolvePoolDomainConflicts)
     pm.addPass(mlir::hip::createResolvePoolDomainConflictsPass());
 
+  pm.addNestedPass<func::FuncOp>(mlir::hip::createDeclarePoolBoundsPass());
+
   // hip-pool-allocs records each function's pool summary on that function (a
   // function pass may not write the module that sibling threads share). Copy
   // @main_graph's summary onto the module, where hip-generate-interface reads
