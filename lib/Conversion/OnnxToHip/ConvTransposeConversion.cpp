@@ -124,15 +124,34 @@ ConvTransposeToHip::matchAndRewrite(mlir::Operation *op,
       static_cast<int64_t>(pads.size()) != numSpatial * 2)
     return rewriter.notifyMatchFailure(op, "conv_transpose attribute arity");
 
-  // With output_shape given, ONNX derives the pads from it instead of the pads
-  // attribute; an odd total puts the extra row at the head unless auto_pad is
-  // SAME_UPPER (ONNX spec and ORT's DistributePadding).
+  // numSpatial comes from the weights; the input's spatial dims are read at
+  // the same indices below.
   auto inputType = mlir::dyn_cast<mlir::RankedTensorType>(input.getType());
-  if (inputType && static_cast<int64_t>(outputShape.size()) == numSpatial) {
+  if (inputType && inputType.getRank() != weightsType.getRank())
+    return rewriter.notifyMatchFailure(op, "conv_transpose input/weight rank");
+
+  // ONNX lists only the spatial dims in output_shape; ORT also accepts the
+  // N, C, spatial form and reads its trailing entries.
+  if (static_cast<int64_t>(outputShape.size()) == numSpatial + 2)
+    outputShape.erase(outputShape.begin(), outputShape.begin() + 2);
+  if (!outputShape.empty() &&
+      static_cast<int64_t>(outputShape.size()) != numSpatial)
+    return rewriter.notifyMatchFailure(op, "conv_transpose output_shape arity");
+
+  // With output_shape given, ONNX derives the pads from it and ignores the pads
+  // attribute, even when one is set; an odd total puts the extra row at the
+  // head unless auto_pad is SAME_UPPER (ONNX spec and ORT's DistributePadding).
+  // A negative total (output_shape past the full extent) clamps to zero, as in
+  // ORT: the cells no input reaches hold just the bias.
+  if (!outputShape.empty()) {
     for (int64_t s : llvm::seq<int64_t>(numSpatial)) {
-      const int64_t in = inputType.getDimSize(2 + s);
+      const int64_t in =
+          inputType ? inputType.getDimSize(2 + s) : mlir::ShapedType::kDynamic;
+      // The pads are static attributes, so a dynamic extent cannot give them,
+      // and zero pads would shift the result.
       if (mlir::ShapedType::isDynamic(in))
-        continue;
+        return rewriter.notifyMatchFailure(
+            op, "conv_transpose output_shape with a dynamic input extent");
       const int64_t total = std::max<int64_t>(
           0, strides[s] * (in - 1) + outputPadding[s] +
                  dilations[s] * (kernelShape[s] - 1) + 1 - outputShape[s]);
@@ -169,7 +188,7 @@ ConvTransposeToHip::matchAndRewrite(mlir::Operation *op,
       continue;
     }
     const int64_t s = dimIdx - 2;
-    if (static_cast<int64_t>(outputShape.size()) == numSpatial) {
+    if (!outputShape.empty()) {
       dynSizes.push_back(
           mlir::arith::ConstantIndexOp::create(rewriter, loc, outputShape[s]));
       continue;

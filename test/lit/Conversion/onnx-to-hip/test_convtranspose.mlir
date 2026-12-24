@@ -12,9 +12,13 @@
 // 3. convtranspose_dynamic — dynamic batch dim (tensor.dim + tensor.empty)
 // 4. convtranspose_output_shape_* — pads derived from output_shape: an even
 //    total split evenly, an odd total with the extra row at the head, and
-//    with auto_pad = SAME_UPPER at the tail
+//    with auto_pad = SAME_UPPER at the tail; a pads attribute set alongside
+//    is replaced, one spatial dim, and an output_shape that also lists N and
+//    C reads its trailing entries
+// 5. Declined, the onnx.ConvTranspose stays: an input rank that differs from
+//    the weight rank, and output_shape with a dynamic input spatial extent
 //
-// All cases assert:
+// Cases 1-4 assert:
 // - context argument prepended
 // - tensor.empty() for output init (no hip.alloc)
 // - all ConvTranspose attributes forwarded (kernel_shape, strides, pads,
@@ -140,4 +144,77 @@ module {
 
   // CHECK-LABEL: func.func @convtranspose_output_shape_same_upper
   // CHECK: hip.conv_transpose({{.*}}) ins({{.*}}) outs({{.*}}) {dilations = [1, 1], group = 1 : i64, kernel_shape = [3, 3], output_padding = [0, 0], pads = [0, 0, 1, 1], strides = [2, 2]}
+
+  // output_shape takes priority over a pads attribute: [0, 0, 0, 0] becomes
+  // the derived [1, 1, 1, 1].
+  func.func @convtranspose_output_shape_overrides_pads(%input: tensor<1x1x3x3xf32>, %weights: tensor<1x2x4x4xf32>) -> tensor<1x2x6x6xf32> {
+    %output = "onnx.ConvTranspose"(%input, %weights) {
+      kernel_shape = [4, 4],
+      strides = [2, 2],
+      pads = [0, 0, 0, 0],
+      output_shape = [6, 6]
+    } : (tensor<1x1x3x3xf32>, tensor<1x2x4x4xf32>) -> tensor<1x2x6x6xf32>
+    return %output : tensor<1x2x6x6xf32>
+  }
+
+  // CHECK-LABEL: func.func @convtranspose_output_shape_overrides_pads
+  // CHECK: hip.conv_transpose({{.*}}) ins({{.*}}) outs({{.*}}) {dilations = [1, 1], group = 1 : i64, kernel_shape = [4, 4], output_padding = [0, 0], pads = [1, 1, 1, 1], strides = [2, 2]}
+
+  // One spatial dim: full 2 * (3 - 1) + 4 = 8, output 6, total 2 -> [1, 1].
+  func.func @convtranspose_output_shape_1d(%input: tensor<1x1x3xf32>, %weights: tensor<1x2x4xf32>) -> tensor<1x2x6xf32> {
+    %output = "onnx.ConvTranspose"(%input, %weights) {
+      kernel_shape = [4],
+      strides = [2],
+      output_shape = [6]
+    } : (tensor<1x1x3xf32>, tensor<1x2x4xf32>) -> tensor<1x2x6xf32>
+    return %output : tensor<1x2x6xf32>
+  }
+
+  // CHECK-LABEL: func.func @convtranspose_output_shape_1d
+  // CHECK: hip.conv_transpose({{.*}}) ins({{.*}}) outs({{.*}}) {dilations = [1], group = 1 : i64, kernel_shape = [4], output_padding = [0], pads = [1, 1], strides = [2]}
+
+  // An output_shape of N, C, H, W gives the same pads as its H, W.
+  func.func @convtranspose_output_shape_nchw(%input: tensor<1x1x3x3xf32>, %weights: tensor<1x2x4x4xf32>) -> tensor<1x2x6x6xf32> {
+    %output = "onnx.ConvTranspose"(%input, %weights) {
+      kernel_shape = [4, 4],
+      strides = [2, 2],
+      output_shape = [1, 2, 6, 6]
+    } : (tensor<1x1x3x3xf32>, tensor<1x2x4x4xf32>) -> tensor<1x2x6x6xf32>
+    return %output : tensor<1x2x6x6xf32>
+  }
+
+  // CHECK-LABEL: func.func @convtranspose_output_shape_nchw
+  // CHECK: hip.conv_transpose({{.*}}) ins({{.*}}) outs({{.*}}) {dilations = [1, 1], group = 1 : i64, kernel_shape = [4, 4], output_padding = [0, 0], pads = [1, 1, 1, 1], strides = [2, 2]}
+
+  // --------------------------------------------------------------------------
+  // 5. Declined. A dynamic input extent cannot give the pads statically.
+  // --------------------------------------------------------------------------
+  func.func @convtranspose_output_shape_dynamic_input(%input: tensor<1x1x?x?xf32>, %weights: tensor<1x2x4x4xf32>) -> tensor<1x2x6x6xf32> {
+    %output = "onnx.ConvTranspose"(%input, %weights) {
+      kernel_shape = [4, 4],
+      strides = [2, 2],
+      output_shape = [6, 6]
+    } : (tensor<1x1x?x?xf32>, tensor<1x2x4x4xf32>) -> tensor<1x2x6x6xf32>
+    return %output : tensor<1x2x6x6xf32>
+  }
+
+  // CHECK-LABEL: func.func @convtranspose_output_shape_dynamic_input
+  // CHECK: onnx.ConvTranspose
+  // CHECK-NOT: hip.conv_transpose
+  // CHECK: return
+
+  // Rank-3 input with rank-4 weights: the weights give two spatial dims,
+  // which the input does not have.
+  func.func @convtranspose_rank_mismatch(%input: tensor<1x1x3xf32>, %weights: tensor<1x2x3x3xf32>) -> tensor<1x2x6x6xf32> {
+    %output = "onnx.ConvTranspose"(%input, %weights) {
+      kernel_shape = [3, 3],
+      strides = [2, 2],
+      output_shape = [6, 6]
+    } : (tensor<1x1x3xf32>, tensor<1x2x3x3xf32>) -> tensor<1x2x6x6xf32>
+    return %output : tensor<1x2x6x6xf32>
+  }
+
+  // CHECK-LABEL: func.func @convtranspose_rank_mismatch
+  // CHECK: onnx.ConvTranspose
+  // CHECK-NOT: hip.conv_transpose
 }
