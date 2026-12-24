@@ -2087,7 +2087,7 @@ int wrap_skip_simplified_layer_norm(
 // Same op with an element size per tensor (bias shares skip's); emitted when
 // they differ, e.g. an fp32 residual with fp16 skip/gamma/output, or when
 // round_sum is set. A sum_element_size is ignored when input_skip_bias_sum is
-// nullptr. round_sum rounds the sum to its storage type before normalizing.
+// nullptr. round_sum gives the bits of a separate Add and wrap_rms_norm.
 int wrap_skip_simplified_layer_norm_mixed(
     RuntimeState *state, void *input, void *skip, void *gamma, void *bias,
     void *output, void *input_skip_bias_sum, int64_t input_num_elements,
