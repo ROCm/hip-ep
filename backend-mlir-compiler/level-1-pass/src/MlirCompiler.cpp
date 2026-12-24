@@ -85,6 +85,8 @@ std::string build_compiler_options_json(const CompilationConfig &config) {
        << (config.rocMlir.autotuneFromOption ? "true" : "false") << "}";
   json << ", \"qmoe_expert_offload\": "
        << (config.qmoeExpertOffload ? "true" : "false");
+  json << ", \"resolve_pool_domain_conflicts\": "
+       << (config.resolvePoolDomainConflicts ? "true" : "false");
   if (!config.inputShapes.empty()) {
     json << ", \"input_shapes\": [";
     for (size_t i = 0; i < config.inputShapes.size(); ++i)
@@ -108,6 +110,9 @@ CompilationConfig MlirCompiler::loadConfig(const morphizen::PassContext &ctx) {
   const auto qmoe_offload = ctx.get_provider_option("qmoe_expert_offload");
   config.qmoeExpertOffload =
       !qmoe_offload.has_value() || hip_value_is_on(*qmoe_offload);
+  // Only an explicit zero disables this correctness pass.
+  config.resolvePoolDomainConflicts =
+      ctx.get_provider_option("resolve_pool_domain_conflicts") != "0";
 
   // Single compile option selecting the per-model artifact format.
   //   "LLVM_IR" (default) -> OS-portable LLVM IR (.bc), JIT-loaded by the EP.

@@ -54,6 +54,7 @@ struct CompilationConfig {
   // cache (only with skipConstantData); provider option qmoe_expert_offload=0
   // turns it off. Sent as CompilationOptions.qmoe_expert_offload.
   bool qmoeExpertOffload = true;
+  bool resolvePoolDomainConflicts = true;
   // CompilationOptions.input_shapes: compile for these static input shapes
   // ("<name>:<d0>x<d1>x..."); empty compiles the shapes the model declares.
   std::vector<std::string> inputShapes;

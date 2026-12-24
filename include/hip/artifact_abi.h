@@ -31,8 +31,17 @@ inline constexpr const char *kRuntimeBeginCompute =
     "hipdnn_ep_runtime_begin_compute";
 inline constexpr const char *kSetOutputAllocator =
     "hipdnn_ep_set_output_allocator";
+inline constexpr const char *kRuntimeExchangeStream =
+    "hipdnn_ep_runtime_exchange_stream";
 inline constexpr const char *kRuntimeFlushOpProfile =
     "hipdnn_ep_runtime_flush_op_profile";
+// Completion left to the caller, and the stream to order against
+// (libhipep_backend's asynchronous runs).
+inline constexpr const char *kStateDeferCompletion =
+    "hipdnn_ep_state_defer_completion";
+inline constexpr const char *kStateFinishCompletion =
+    "hipdnn_ep_state_finish_completion";
+inline constexpr const char *kStateGetStream = "hipdnn_ep_state_get_stream";
 inline constexpr const char *kStateDeviceAlloc = "hipdnn_ep_state_device_alloc";
 inline constexpr const char *kStateDeviceFree = "hipdnn_ep_state_device_free";
 

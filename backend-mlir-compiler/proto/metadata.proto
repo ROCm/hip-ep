@@ -20,26 +20,29 @@ message Metadata {
   // cache identity does not cover the arch or HIPDNN_EP_ROCMLIR, so the EP
   // refuses to load an artifact whose value differs from the current one.
   string rocmlir_arch = 5;
+  // Presence distinguishes an explicitly protected plan (false) from legacy
+  // artifacts compiled before the pool ownership check existed.
+  optional bool pool_domain_resolution_disabled = 6;
   // Dynamic batch (provider options max_dynamic_batch / compile_batches):
   // artifacts compiled for one static batch each. Empty when it is off; then
   // artifact_filename, compiled for the model's dynamic shapes, runs every
   // call.
-  repeated Specialization specializations = 6;
+  repeated Specialization specializations = 7;
   // The ONNX-dialect bytecode the artifacts were compiled from, kept in the
   // file system so a batch above the largest bucket can be compiled at run
   // time. Empty when dynamic batch is off, and when the model has initializers
   // held by address of ORT memory, which a later compile could not read (the
   // batches outside the buckets then run the generic artifact).
-  string source_bytecode = 7;
+  string source_bytecode = 8;
   // No op mixes the samples of a batch (mlir::hip::isBatchIndependent), so
   // a batch may run padded up to a larger specialization.
-  bool batch_independent = 8;
+  bool batch_independent = 9;
   // The rocMLIR settings the specializations were compiled with. A compile at
   // run time uses these, not the loading session's: an EPContext model can be
   // loaded under other provider options or env vars, and a batch compiled
   // without rocMLIR would be as slow as the generic artifact.
-  bool specialization_rocmlir = 9;
-  string specialization_autotune = 10;
+  bool specialization_rocmlir = 10;
+  string specialization_autotune = 11;
 }
 
 message Specialization {

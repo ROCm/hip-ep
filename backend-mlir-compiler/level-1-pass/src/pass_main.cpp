@@ -249,6 +249,8 @@ static std::string build_metadata_json(const CompilationArtifact &artifact,
   // arch CompilerDriver embedded rocMLIR kernels for (empty if it did not).
   metadata.set_rocmlir_arch(
       hip::compiler::rocMlirArtifactTarget(config.rocMlir));
+  metadata.set_pool_domain_resolution_disabled(
+      !config.resolvePoolDomainConflicts);
 
   GraphRef graphRef(graph);
 
