@@ -657,6 +657,7 @@ struct ConvertGgmlToHipPass
       return;
     }
     shareConstants(module);
+    scheduleGgmlWeightPrefetch(module);
     dropGgmlAnnotations(module);
   }
 };
