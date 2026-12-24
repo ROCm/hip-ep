@@ -156,6 +156,8 @@ Maintainers may request additional tests, documentation, a smaller scope, or a d
 
 The default branch is protected by a merge queue. Once a PR is approved and its required checks pass, select **Merge when ready** to add it to the queue instead of merging directly. The queue squash-merges the PR after the required checks pass again on a temporary `gh-readonly-queue/<base>/pr-<number>-<sha>` branch that combines the PR with the current default branch and any PRs ahead of it in the queue. If those checks fail, the PR is removed from the queue; update it and add it again.
 
+An approval survives a merge of `main` into the PR, including one that resolves conflicts, as long as the resolution changes only documentation or comments. Any other new commit, a conflict resolution that changes code, or a rebase dismisses it, and the PR needs a new approval. The required `approval-current` check enforces this; see [tools/pr-review/README.md](tools/pr-review/README.md#keep-approvals-across-merges-of-main). Generic compiler pass PRs (`Transforms/`) are an exception: `generic-transform-review` still requires approvals on the current PR head. A PR that only falls behind `main` does not need updating: the queue tests it against the current `main`.
+
 Workflows that report a required status check must trigger on the `merge_group` event as well as `pull_request`; otherwise the queue waits on a check that never runs.
 
 The required check `gpu_test / test` stands for the whole GPU test workflow: it passes only when `gpu_suites`, `vlm_benchmark`, `perf_summary` and `genai_accuracy_gate` all passed, so a TTFT / TPS regression against main or a failed VLM benchmark also removes the PR from the queue.
