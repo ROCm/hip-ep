@@ -636,6 +636,24 @@ private:
       if (pin)
         pinned.insert(op);
     }
+    // Preserve f32 computation feeding Resize metadata (roi / scales) so
+    // rounding a computed scale in f16 cannot alter output dimensions.
+    llvm::SmallVector<Operation *> resizeWorklist;
+    for (Operation *op : ops) {
+      if (op->getName().getStringRef() != "onnx.Resize")
+        continue;
+      for (unsigned i = 1; i < op->getNumOperands(); ++i)
+        if (Operation *def = op->getOperand(i).getDefiningOp())
+          if (pinned.insert(def).second)
+            resizeWorklist.push_back(def);
+    }
+    while (!resizeWorklist.empty()) {
+      Operation *cur = resizeWorklist.pop_back_val();
+      for (Value operand : cur->getOperands())
+        if (Operation *def = operand.getDefiningOp())
+          if (pinned.insert(def).second)
+            resizeWorklist.push_back(def);
+    }
   }
 
   static int64_t numElems(Type type) {
@@ -708,8 +726,13 @@ private:
   }
 
   // A converted pointwise or layout op moves half the bytes of its f32 form,
-  // except at the region boundary (see anchorGain).
+  // except at the region boundary (see anchorGain). Zero-copy view ops do not
+  // move data, so they contribute no bandwidth saving.
   double pointwiseGain(Operation *op) {
+    llvm::StringRef name = op->getName().getStringRef();
+    if (name == "onnx.Reshape" || name == "onnx.Squeeze" ||
+        name == "onnx.Unsqueeze" || name == "onnx.Flatten")
+      return 0.0;
     double bytes = 0;
     for (Value v : op->getOperands())
       if (isa<RankedTensorType>(v.getType()) && !downSeen.count(v) &&

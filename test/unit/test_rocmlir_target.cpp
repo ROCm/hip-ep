@@ -204,6 +204,7 @@ void testArtifactTargetFromOptions() {
   setEnv("ROCK_ARCH", "gfx9999");
   setEnv("HIPDNN_EP_ROCMLIR", nullptr);
   setEnv("HIPDNN_EP_ROCMLIR_AUTOTUNE", nullptr);
+  setEnv("HIPDNN_EP_ROCMLIR_PRECISION", nullptr);
 
   expectEq(rocMlirArtifactTargetFor(
                resolveRocMlirSettings(std::nullopt, std::nullopt), &twentyCU),
