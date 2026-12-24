@@ -19,6 +19,11 @@ phase convolutions.
 A trailing LeakyRelu checks the pointwise op that moves above the interleave
 into the convolution's epilogue.
 
+An output_shape attribute in place of pads (the TensorFlow exporters' form)
+leaves the pads to be derived from it, an odd total with the extra row at the
+head, or at the tail under auto_pad SAME_UPPER, including under dilations,
+output_padding and an output_shape past the full extent.
+
 The "add" bias is the exporters' form of a bias: a bias-free ConvTranspose,
 then Add(Reshape([1,1,1,M] -> [1,M,1,1])), folded into the convolution's bias.
 Like the filter, the fold reads only constants at or below the importer's
@@ -154,6 +159,72 @@ class TestConvTranspose:
         feeds = [rng.uniform(-1.0, 1.0, [1, in_c, *spatial]).astype(dtype)]
         if bias == "input":
             feeds.append(rng.uniform(-0.5, 0.5, [out_c]).astype(dtype))
+
+        actual, expected = model_runner.run_sample(model, feeds)
+        tol = 1e-2 if dtype == np.float16 else 1e-4
+        compare_outputs(actual, expected, atol=tol, rtol=tol, cos_threshold=0.999)
+
+    @pytest.mark.parametrize("dtype", [np.float16, np.float32])
+    @pytest.mark.parametrize(
+        "k,spatial,output_shape,auto_pad,dilation,out_pad",
+        [
+            # The gnet decoder: full 2 * (8 - 1) + 4 = 18, total 2 -> [1, 1].
+            (4, [8, 8], [16, 16], "NOTSET", 1, 0),
+            # Full 15, total 1: the extra row at the head, or at the tail.
+            (3, [7, 7], [14, 14], "NOTSET", 1, 0),
+            (3, [7, 7], [14, 14], "SAME_UPPER", 1, 0),
+            # Totals 3 and 2: a different split per spatial dimension.
+            (4, [8, 8], [15, 16], "NOTSET", 1, 0),
+            # Full 2 * 6 + 2 * 2 + 1 = 17, total 2.
+            (3, [7, 7], [15, 15], "NOTSET", 2, 0),
+            # Full 2 * 6 + 1 + 3 = 16, total 2.
+            (3, [7, 7], [14, 14], "NOTSET", 1, 1),
+            # Past the full extent: the total clamps to zero and the cells no
+            # input reaches hold just the bias. Full 15 -> 16, full 7 -> 8.
+            (3, [7, 7], [16, 16], "NOTSET", 1, 0),
+            (1, [4, 4], [8, 8], "NOTSET", 1, 0),
+        ],
+        ids=[
+            "k4_even",
+            "k3_odd",
+            "k3_odd_same_upper",
+            "k4_odd_even",
+            "k3_dilated",
+            "k3_output_padding",
+            "k3_past_full",
+            "k1_past_full",
+        ],
+    )
+    def test_conv_transpose_output_shape(
+        self, model_runner, dtype, k, spatial, output_shape, auto_pad, dilation, out_pad
+    ):
+        in_c, out_c = 8, 16
+        rank = len(spatial)
+        elem = _TYPES[dtype]
+        rng = np.random.default_rng(125)
+        w = rng.uniform(-0.2, 0.2, [in_c, out_c, *([k] * rank)]).astype(dtype)
+        b = rng.uniform(-0.5, 0.5, [out_c]).astype(dtype)
+        node = helper.make_node(
+            "ConvTranspose",
+            ["input", "weight", "bias"],
+            ["output"],
+            kernel_shape=[k] * rank,
+            strides=[2] * rank,
+            dilations=[dilation] * rank,
+            output_padding=[out_pad] * rank,
+            output_shape=output_shape,
+            auto_pad=auto_pad,
+        )
+        model = make_model_from_nodes(
+            [node],
+            [helper.make_tensor_value_info("input", elem, [1, in_c, *spatial])],
+            [helper.make_tensor_value_info("output", elem, [1, out_c, *output_shape])],
+            initializers=[
+                numpy_helper.from_array(w, name="weight"),
+                numpy_helper.from_array(b, name="bias"),
+            ],
+        )
+        feeds = [rng.uniform(-1.0, 1.0, [1, in_c, *spatial]).astype(dtype)]
 
         actual, expected = model_runner.run_sample(model, feeds)
         tol = 1e-2 if dtype == np.float16 else 1e-4
