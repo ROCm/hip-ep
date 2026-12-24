@@ -100,6 +100,7 @@ inline constexpr const char *kWrapInstanceNormalizationQdq =
 inline constexpr const char *kWrapGroupNormQdq = "wrap_group_norm_qdq";
 inline constexpr const char *kWrapBatchNormalizationQdq =
     "wrap_batch_normalization_qdq";
+inline constexpr const char *kWrapPrefetch = "wrap_prefetch";
 inline constexpr const char *kWrapGatedRmsNorm = "wrap_gated_rms_norm";
 inline constexpr const char *kWrapDenseWeightMatmul =
     "wrap_dense_weight_matmul";

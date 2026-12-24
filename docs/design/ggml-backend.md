@@ -416,7 +416,7 @@ kernels (`lib/Runtime/Kernels/hip/kquant`, `token_major_gqa`,
 | `hip.kquant_mul_mat_id_swiglu_q8_1` | the experts' gate and up projections, their biases and their SwiGLU, SWIGLU_OAI or GEGLU; the gate and up rows of one fused gate-up weight too |
 | `hip.kquant_mul_mat_id_weighted_sum_q8_1` | the experts' down projections and biases summed by the routes' weights, plus a shared expert's output - or its down projection (Q8_0), made here |
 | `hip.row_program` | a chain of row-wise ops - RMS and mean-centred norms, products by weight vectors and scalars, sums of rows, GELU, F32, F16 and Q8_1 stores, F32 or F16 rows read - in one launch, the rows in registers throughout |
-| `hip.prefetch` | a projection's leading weights read into the last-level cache on a side stream while latency-bound work runs (memref form, `hip-ggml-weight-prefetch`) |
+| `hip.prefetch` | a projection's leading weights read into the last-level cache on a side stream while latency-bound work runs (read-only buffer from GGML conversion) |
 | `hip.token_major_gqa` | grouped-query attention over a token-major F16 KV cache under an additive mask, with attention sinks, its values the cache's or the keys' first columns (llama.cpp's tile kernel) |
 | `hip.set_rows` | rows written into a cache or state at row indices, rounded to its type as they are written, and rotated first when a RoPE's only reader is the write (a key cache's update); a state written twice in one step is written in place, and rows gathered from a range of its columns are gathered whole, so no step copies a state |
 | `hip.head_norm_rope` | each attention head of a row RMS-normalized, rotated as `hip.rope` rotates it and scaled, in one pass (a query's preparation for attention) |
@@ -472,7 +472,8 @@ and values) is the f16 product reshaped. Layer norms and GELU, and widths not a
 multiple of 32, join a program only next to such a conversion, so a decoder's
 row programs are as before.
 
-On the pooled memref IR, `hip-ggml-weight-prefetch` reads the next dense
+At the end of `convert-ggml-to-hip`, the scheduler inserts a read-only
+`bufferization.to_buffer` for each eligible weight and a prefetch of the next dense
 projection's leading weights into the last-level cache on a side stream after
 each streaming op, as many as the latency-bound kernels before the projection
 should take to run (`hip.prefetch`; `HIPDNN_EP_PREFETCH_SCALE` scales the

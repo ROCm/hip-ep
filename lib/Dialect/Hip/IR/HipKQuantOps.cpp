@@ -1149,6 +1149,16 @@ static std::optional<int64_t> getGatedDeltaNetGgmlAttentionRows(Value value) {
   return valueType.getDimSize(0) * valueType.getDimSize(1);
 }
 
+void PrefetchOp::getEffects(
+    SmallVectorImpl<SideEffects::EffectInstance<MemoryEffects::Effect>>
+        &effects) {
+  effects.emplace_back(MemoryEffects::Read::get(), &getSourceMutable(),
+                       SideEffects::DefaultResource::get());
+  // The side stream's work: not to be dropped or moved as a pure read.
+  effects.emplace_back(MemoryEffects::Write::get(),
+                       SideEffects::DefaultResource::get());
+}
+
 LogicalResult GatedDeltaNetGgmlOp::verify() {
   if (failed(verifyDpsMode(*this)) ||
       failed(verifyGatedDeltaNetGgml(*this, getQuery(), getKey(), getValue(),

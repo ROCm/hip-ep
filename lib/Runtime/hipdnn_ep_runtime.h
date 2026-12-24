@@ -414,6 +414,12 @@ void *hipdnn_ep_state_get_qlpnormalization_scratch(RuntimeState *state);
 int hipdnn_ep_state_ensure_qlpnormalization_scratch(RuntimeState *state,
                                                     size_t needed_size);
 
+// Reads `bytes` of `data` on a side stream after the work the state's stream
+// has so far, nothing waiting on it: weights a later projection reads land in
+// the last-level cache while the work in between leaves the memory idle.
+int hipdnn_ep_state_prefetch(RuntimeState *state, const void *data,
+                             size_t bytes);
+
 // Per-session scratch for wrap_qsigmoid: one f32 workspace plus device
 // scalars for the Q/DQ kernels. Same grow-on-demand, never-shrink policy
 // as conv_scratch; lazily allocated on first call, freed in cleanup.
@@ -2754,6 +2760,13 @@ int wrap_moe_route(RuntimeState *state, const float *logits, float *weights,
                    int64_t selected_count, int64_t gate,
                    float denominator_floor, int64_t delayed_softmax,
                    float scale, int64_t additive_floor, const float *bias);
+
+// hip.prefetch: `bytes` of `data` (at most `limit`) read on a side stream
+// into the last-level cache (hipdnn_ep_state_prefetch), unless the work it
+// overlaps streams `competing_bytes` more than the cache holds or the
+// projection's activation has more than a decode step's few `rows`.
+int wrap_prefetch(RuntimeState *state, const void *data, int64_t bytes,
+                  int64_t limit, int64_t competing_bytes, int64_t rows);
 
 // GGML's selective state-space scan (hip_custom_kernels.h,
 // hip_ssm_scan_strided_f32): output [B, T, H, D] of outputs and then the final
