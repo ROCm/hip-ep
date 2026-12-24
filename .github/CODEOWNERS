@@ -37,8 +37,8 @@
 # ---------------------------------------------------------------------------
 # Generic compiler analyses and transformation passes: keep both owner lists identical.
 # ---------------------------------------------------------------------------
-/lib/Dialect/Hip/Transforms/            @fhanuman @amd-mingw @edelaye @qianglin-amd @amd-bqiao @asparkhi @pschlan-amd @mingyueliuh @akj10
-/include/hip/Dialect/Hip/Transforms/    @fhanuman @amd-mingw @edelaye @qianglin-amd @amd-bqiao @asparkhi @pschlan-amd @mingyueliuh @akj10
+/lib/Dialect/Hip/Transforms/            @fhanuman @amd-mingw @edelaye @qianglin-amd @amd-bqiao @asparkhi @pschlan-amd @mingyueliuh @akj10 @sambanerxilinxamd
+/include/hip/Dialect/Hip/Transforms/    @fhanuman @amd-mingw @edelaye @qianglin-amd @amd-bqiao @asparkhi @pschlan-amd @mingyueliuh @akj10 @sambanerxilinxamd
 
 # ---------------------------------------------------------------------------
 # HIP-to-LLVM lowering and its lit tests. Shared with the runtime owners
