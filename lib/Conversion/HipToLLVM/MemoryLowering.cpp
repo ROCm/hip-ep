@@ -327,6 +327,8 @@ struct AllocOutputOpLowering : public ConvertOpToLLVMPattern<AllocOutputOp> {
 
     SmallVector<Value, 4> callbackSizes;
     int64_t callbackRank = rank;
+    // Tracked apart from callbackSizes: a rank-0 output has no sizes.
+    bool hasCallbackShape = false;
     if (abiShapeAttr && abiGroupsAttr) {
       ArrayRef<int64_t> abiShape = abiShapeAttr.asArrayRef();
       ArrayRef<int64_t> abiGroups = abiGroupsAttr.asArrayRef();
@@ -429,10 +431,9 @@ struct AllocOutputOpLowering : public ConvertOpToLLVMPattern<AllocOutputOp> {
           callbackRank = extRank;
       }
 
-      if (!ok)
-        callbackSizes.clear();
+      hasCallbackShape = ok;
     }
-    if (callbackSizes.empty()) {
+    if (!hasCallbackShape) {
       callbackSizes.assign(internalSizes.begin(), internalSizes.end());
       callbackRank = rank;
     }
