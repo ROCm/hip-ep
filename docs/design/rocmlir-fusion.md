@@ -375,6 +375,10 @@ anchor and store through the inverted view, a strided write, for a read that
 the consumer does at no cost. A K projection that feeds an attention matmul
 through a reshape and a transpose is the typical case.
 
+A depthwise convolution does not claim a transpose that moves the channels of
+its input (NHWC to NCHW). Folded in, the transpose makes the kernel read each
+channel with a stride, which costs more than a separate transpose kernel.
+
 Only views are claimed this early. A pointwise module between two anchors still
 goes to the epilogue of the first one, which computes it once, and not to the
 prologue of the second, which recomputes it on every reload.
