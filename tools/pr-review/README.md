@@ -108,6 +108,11 @@ shows up on PRs:
 Rebasing a PR rewrites its history, so it always needs a new approval. Use
 "Update with merge commit" to keep it.
 
+**Exception for generic compiler passes:** PRs touching
+`lib/Dialect/Hip/Transforms/` or `include/hip/Dialect/Hip/Transforms/` are also
+checked by `generic-transform-review`, which still requires fresh approvals on
+the current PR head even after a clean merge of `main`.
+
 ## Compute merge-state facts locally
 
 ```bash

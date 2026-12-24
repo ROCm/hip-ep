@@ -210,10 +210,58 @@ test('rewritten history dismisses the approval', () => {
   assert.match(result.reason, /no longer in the branch history/);
 });
 
+test('a missing approved commit dismisses without throwing', () => {
+  const r = setup();
+  const head = r.g('rev-parse', 'HEAD');
+  const result = classify(r.dir, 'deadbeef'.repeat(5), head, 'main');
+  assert.equal(result.keep, false);
+  assert.match(result.reason, /no longer in the branch history/);
+});
+
+test('an add/add comment-only conflict where base lacks the file keeps the approval', () => {
+  const { result } = scenario({
+    pr: { 'added.cpp': cpp('PR comment') },
+    main: { 'added.cpp': cpp('main comment') },
+    resolution: { 'added.cpp': cpp('merged comment') },
+  });
+  assert.equal(result.keep, true, result.reason);
+});
+
+test('changing a file executable bit in a merge dismisses the approval', () => {
+  const r = setup();
+  r.on('main');
+  r.commit({ 'README.md': 'Title\n\nIntro from main.\n' });
+  r.mergeMain();
+  r.g('update-index', '--chmod=+x', 'ci.yml');
+  r.g('commit', '--quiet', '--amend', '--no-edit');
+  const head = r.g('rev-parse', 'HEAD');
+  const result = classify(r.dir, r.approved, head, 'main');
+  assert.equal(result.keep, false);
+  assert.match(result.reason, /ci\.yml/);
+});
+
+test('a symlink added in a merge dismisses the approval even if its target looks like a comment', () => {
+  const r = setup();
+  r.on('main');
+  r.commit({ 'README.md': 'Title\n\nIntro from main.\n' });
+  r.mergeMain();
+  const blob = execFileSync('git', ['-C', r.dir, 'hash-object', '-w', '--stdin'], {
+    input: '// target', encoding: 'utf8', stdio: ['pipe', 'pipe', 'pipe'],
+  }).trim();
+  r.g('update-index', '--add', '--cacheinfo', `120000,${blob},link.cpp`);
+  r.g('commit', '--quiet', '--amend', '--no-edit');
+  const head = r.g('rev-parse', 'HEAD');
+  const result = classify(r.dir, r.approved, head, 'main');
+  assert.equal(result.keep, false);
+  assert.match(result.reason, /link\.cpp/);
+});
+
 test('codeLines drops whole-line comments only', () => {
   assert.equal(codeLines('a.yml', '# c\nkey: 1 # trailing\n\n  # indented\n'), 'key: 1 # trailing\n');
   assert.equal(codeLines('a.yml', '#!/bin/sh\n# NOTE: kept\n'), '#!/bin/sh\n# NOTE: kept\n');
   assert.equal(codeLines('a.cpp', '/* a\n * b\n */\nint x;\n/* c */ int y;\n// d\n'), 'int x;\n/* c */ int y;\n');
+  assert.equal(codeLines('a.cpp', '/* note */ return 1; /* tail */\n'), '/* note */ return 1; /* tail */\n');
+  assert.equal(codeLines('a.cpp', '/* open\n*/ return 1; /* tail */\n'), '*/ return 1; /* tail */\n');
   assert.equal(codeLines('a.cpp', '#include <x>\n'), '#include <x>\n');
 });
 

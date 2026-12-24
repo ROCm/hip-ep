@@ -56,26 +56,32 @@ function codeLines(path, text) {
     const line = raw.trim();
     if (!line) continue;
     if (slash && inBlock) {
-      if (line.includes('*/')) {
+      const end = line.indexOf('*/');
+      if (end !== -1) {
         inBlock = false;
-        if (!line.endsWith('*/')) lines.push(raw);
+        if (end !== line.length - 2) lines.push(raw);
       }
       continue;
     }
     if (directive.test(line)) lines.push(raw);
     else if (hash && line.startsWith('#')) continue;
     else if (slash && line.startsWith('//')) continue;
-    else if (slash && line.startsWith('/*') && (!line.includes('*/', 2) || line.endsWith('*/')))
-      inBlock = !line.includes('*/', 2);
-    else lines.push(raw);
+    else if (slash && line.startsWith('/*')) {
+      const end = line.indexOf('*/', 2);
+      if (end === -1) inBlock = true;
+      else if (end !== line.length - 2) lines.push(raw);
+    } else lines.push(raw);
   }
   return lines.length ? lines.join('\n') + '\n' : '';
 }
 
-// Blob text at <rev>:<path>, '' when absent, null when binary.
+// Blob text at <rev>:<path>, '' when absent, null when binary or non-regular.
 function readFile(repo, rev, path) {
-  if (!gitTest(repo, ['cat-file', '-e', `${rev}:${path}`])) return '';
-  const text = git(repo, ['cat-file', 'blob', `${rev}:${path}`]);
+  const entry = git(repo, ['ls-tree', '-z', rev, '--', path]);
+  if (!entry) return '';
+  const [mode, type, sha] = entry.split('\t')[0].split(' ');
+  if (type !== 'blob' || (mode !== '100644' && mode !== '100755')) return null;
+  const text = git(repo, ['cat-file', 'blob', sha]);
   return text.includes('\0') ? null : text;
 }
 
@@ -111,10 +117,19 @@ function mergeResolution(repo, merge, ours, theirs) {
     auto = error.stdout;
   }
   auto = auto.split('\n')[0];
-  const files = git(repo, ['diff', '--name-only', '--no-renames', auto, merge])
-    .split('\n').filter(Boolean);
-  for (const file of files) {
-    if (docPath.test(file)) continue;
+  const raw = git(repo, ['diff', '--raw', '--no-renames', '-z', auto, merge])
+    .split('\0').filter(Boolean);
+  const entries = [];
+  for (let i = 0; i < raw.length; i += 2) {
+    const [srcMode, dstMode] = raw[i].slice(1).split(' ');
+    entries.push({ file: raw[i + 1], srcMode, dstMode });
+  }
+  const files = entries.map(e => e.file);
+  const regularOrAbsent = m => m === '000000' || m === '100644' || m === '100755';
+  for (const { file, srcMode, dstMode } of entries) {
+    if (!regularOrAbsent(srcMode) || !regularOrAbsent(dstMode)) return { files, code: file };
+    if (docPath.test(file) && srcMode !== '100755' && dstMode !== '100755') continue;
+    if (srcMode !== dstMode) return { files, code: file };
     if (!hashComments.test(file) && !slashComments.test(file)) return { files, code: file };
     const text = [base, ours, theirs, merge].map(rev => readFile(repo, rev, file));
     if (text.includes(null)) return { files, code: file };
@@ -128,7 +143,7 @@ function mergeResolution(repo, merge, ours, theirs) {
 function classify(repo, approved, head, baseRef) {
   if (approved === head) return { keep: true, reason: 'approved the current head' };
   if (!approved) return { keep: false, reason: 'the approval names no commit' };
-  if (!gitTest(repo, ['cat-file', '-e', `${approved}^{commit}`]) ||
+  if (!gitTest(repo, ['rev-parse', '--verify', '--quiet', `${approved}^{commit}`]) ||
       !gitTest(repo, ['merge-base', '--is-ancestor', approved, head]))
     return { keep: false, reason: `the approved commit ${approved.slice(0, 9)} is no longer in the branch history` };
   const commits = git(repo, ['rev-list', '--parents', head, `^${approved}`, `^${baseRef}`])
