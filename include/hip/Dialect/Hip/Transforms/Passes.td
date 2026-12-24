@@ -471,8 +471,9 @@ def FoldLayerNormPass
     feeding a hip.rms_norm folds into hip.skip_rms_norm {round_sum}, which
     keeps the bits of the two ops; rms_norm(x) * swish(z) with a plain f32
     SiLU becomes hip.gated_rms_norm {silu}; and exact f16<->f32 casts around
-    these norms fold into them. A residual whose dynamic extents are not
-    proven equal stays separate.
+    these norms fold into them, except a cast whose fold would leave a norm
+    without round_steps all-f16: that kernel rounds its result once. A
+    residual whose dynamic extents are not proven equal stays separate.
 
     Only f16 and f32 LayerNorm chains with a static normalized dimension and a
     scalar constant epsilon fold; an intermediate with other users stays for
