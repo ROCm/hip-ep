@@ -164,8 +164,8 @@ _BLOCK_LAYOUTS = {
     "last": (8, 100, -1),
     # Strided reads (axis 0), rows under the strided row cutoff.
     "strided": (102, 100, 0),
-    # Contiguous, wide axis: block path even with many rows.
-    "wide_last": (16, 512, -1),
+    # Contiguous, wide axis: block path even with many rows (> 1024).
+    "wide_last": (1056, 512, -1),
     # Contiguous, many rows, short axis: thread-per-row path.
     "thread_last": (2048, 64, -1),
 }
