@@ -136,6 +136,9 @@ function mergeResolution(repo, merge, ours, theirs) {
     if (!hashComments.test(file) && !slashComments.test(file)) return { files, code: file };
     const text = [base, ours, theirs, merge].map(rev => readFile(repo, rev, file));
     if (text.includes(null)) return { files, code: file };
+    // Line splicing can make a whole-line comment consume executable code.
+    if (slashComments.test(file) && text.some(content => /\\[ \t]*\r?$/m.test(content)))
+      return { files, code: file };
     const [b, o, t, m] = text.map(content => codeLines(file, content));
     if (mergeCode(repo, o, b, t) !== m) return { files, code: file };
   }
