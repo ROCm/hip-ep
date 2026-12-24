@@ -61,11 +61,12 @@ class _RocMlirSession:
     def run_sample(self, model, feeds):
         self._fusion.start()
         result = self._runner.run_sample(model, feeds)
-        self.records = [
-            kernel
-            for compiled in self._fusion.compiles()
-            for kernel in compiled.kernels
-        ]
+        compiles = self._fusion.compiles()
+        for compiled in compiles:
+            assert not compiled.fallbacks, (
+                f"unexpected rocMLIR fallbacks: {compiled.fallbacks}"
+            )
+        self.records = [kernel for compiled in compiles for kernel in compiled.kernels]
         return result
 
 
