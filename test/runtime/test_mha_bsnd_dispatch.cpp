@@ -48,10 +48,11 @@ int main() {
   };
   for (const Case &c : cases) {
     const auto probe = [&] { return hipdnn_ep::mha::isStrixHaloArch(c.arch); };
-    const auto got = hipdnn_ep::mha::dispatchBsnd(c.sq, c.skv, c.d, probe,
-                                                  Capture{});
+    const auto got =
+        hipdnn_ep::mha::dispatchBsnd(c.sq, c.skv, c.d, probe, Capture{});
     if (got != c.expected) {
-      std::fprintf(stderr, "%s Q=%d K=%d d=%d: got <%d,%d,%d>, want <%d,%d,%d>\n",
+      std::fprintf(stderr,
+                   "%s Q=%d K=%d d=%d: got <%d,%d,%d>, want <%d,%d,%d>\n",
                    c.arch, c.sq, c.skv, c.d, got[0], got[1], got[2],
                    c.expected[0], c.expected[1], c.expected[2]);
       return 1;
