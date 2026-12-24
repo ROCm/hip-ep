@@ -41,7 +41,7 @@ module {
   // CHECK-SAME:  !llvm.ptr, !llvm.ptr, !llvm.ptr, !llvm.ptr, !llvm.ptr, !llvm.ptr,
   // CHECK-SAME:  !llvm.ptr, !llvm.ptr, !llvm.ptr, !llvm.ptr, !llvm.ptr, !llvm.ptr,
   // CHECK-SAME:  !llvm.ptr,
-  // CHECK-SAME:  i64, i64, i64, i64, i64, i64, i64, i64, i64, i64, i64, i64,
+  // CHECK-SAME:  i64, i64, i64, i64, i64, i64, i64, i64, i64, i64, i64, i64, i64,
   // CHECK-SAME:  !llvm.ptr, !llvm.ptr) -> i32
 
   func.func @group_silu(%ctx: !hip.context,
@@ -178,5 +178,33 @@ module {
   // CHECK-NEXT:  llvm.getelementptr inbounds %{{.*}}[%[[WOFF]]] : (!llvm.ptr, i64) -> !llvm.ptr, i8
   // CHECK:       %[[SOFF:.*]] = llvm.mlir.constant(40000000 : i64) : i64
   // CHECK-NEXT:  llvm.getelementptr inbounds %{{.*}}[%[[SOFF]]] : (!llvm.ptr, i64) -> !llvm.ptr, i8
+  // CHECK:       llvm.call @wrap_matmul_nbits_group(
+
+  func.func @group_fp16_zp_row_offsets(%ctx: !hip.context,
+                                       %A: memref<1x1x64xf16, 1>,
+                                       %B: memref<12x2x16xui8, 1>,
+                                       %S: memref<12x2xf16, 1>,
+                                       %Z: memref<12x2xf16, 1>,
+                                       %a: memref<1x1x8xf16, 1>,
+                                       %b: memref<1x1x4xf16, 1>) {
+    hip.matmul_nbits_group(%ctx) ins(%A : memref<1x1x64xf16, 1>)
+        weights(%B, %B : memref<12x2x16xui8, 1>, memref<12x2x16xui8, 1>)
+        scales(%S, %S : memref<12x2xf16, 1>, memref<12x2xf16, 1>)
+        zero_points(%Z, %Z : memref<12x2xf16, 1>, memref<12x2xf16, 1>)
+        outs(%a, %b : memref<1x1x8xf16, 1>, memref<1x1x4xf16, 1>)
+        {K = 64 : i64, N = [8, 4], bits = 4 : i64, block_size = 32 : i64,
+         accuracy_level = 4 : i64, zp_elem_size = 2 : i64,
+         row_offsets = array<i64: 0, 8>}
+    return
+  }
+
+  // fp16 zero points have k_blocks * 2 = 4 bytes per row, so row 8 is at byte 32.
+  // CHECK-LABEL: llvm.func @group_fp16_zp_row_offsets
+  // CHECK:       %[[WOFF:.*]] = llvm.mlir.constant(256 : i64) : i64
+  // CHECK-NEXT:  llvm.getelementptr inbounds %{{.*}}[%[[WOFF]]] : (!llvm.ptr, i64) -> !llvm.ptr, i8
+  // CHECK:       %[[SOFF:.*]] = llvm.mlir.constant(32 : i64) : i64
+  // CHECK-NEXT:  llvm.getelementptr inbounds %{{.*}}[%[[SOFF]]] : (!llvm.ptr, i64) -> !llvm.ptr, i8
+  // CHECK:       %[[ZOFF:.*]] = llvm.mlir.constant(32 : i64) : i64
+  // CHECK-NEXT:  llvm.getelementptr inbounds %{{.*}}[%[[ZOFF]]] : (!llvm.ptr, i64) -> !llvm.ptr, i8
   // CHECK:       llvm.call @wrap_matmul_nbits_group(
 }

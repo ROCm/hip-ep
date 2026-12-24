@@ -1764,6 +1764,165 @@ static void dp4aGroup() {
       verdict(rc == hipErrorInvalidValue, what);
     }
   }
+
+  // FP16 fractional zero-point dp4a entries: single, group (M=1), and group_rows (M=3).
+  {
+    struct F16Seg {
+      int N;
+      std::vector<uint8_t> B;
+      std::vector<__half> scales, zp;
+    };
+    auto makeF16Seg = [](int N, int K, int gs, unsigned s) {
+      std::mt19937 rng(s);
+      std::uniform_int_distribution<int> q(0, 15);
+      std::uniform_real_distribution<float> sc(0.01f, 0.05f), zp_dist(5.25f, 10.75f);
+      const int groups = K / gs;
+      F16Seg seg{N, std::vector<uint8_t>(static_cast<size_t>(N) * K / 2),
+                 std::vector<__half>(static_cast<size_t>(N) * groups),
+                 std::vector<__half>(static_cast<size_t>(N) * groups)};
+      std::vector<uint8_t> w(static_cast<size_t>(N) * K);
+      for (auto& v : w) v = static_cast<uint8_t>(q(rng));
+      for (size_t i = 0; i < seg.B.size(); ++i)
+        seg.B[i] = static_cast<uint8_t>(w[2 * i] | (w[2 * i + 1] << 4));
+      for (auto& v : seg.scales) v = __float2half(sc(rng));
+      for (auto& v : seg.zp) v = __float2half(zp_dist(rng));
+      return seg;
+    };
+    auto f16SegRef = [](const F16Seg& s, int K, int gs, const __half* a) {
+      const int groups = K / gs;
+      std::vector<float> ref(s.N, 0.f);
+      for (int n = 0; n < s.N; ++n) {
+        float acc = 0.f;
+        for (int g = 0; g < groups; ++g) {
+          const size_t gi = static_cast<size_t>(n) * groups + g;
+          const float scale = __half2float(s.scales[gi]);
+          const float zp = __half2float(s.zp[gi]);
+          for (int k = g * gs; k < (g + 1) * gs; ++k) {
+            const uint8_t byte = s.B[static_cast<size_t>(n) * (K / 2) + k / 2];
+            const int w = (k & 1) ? (byte >> 4) : (byte & 15);
+            acc += __half2float(a[k]) * (w - zp) * scale;
+          }
+        }
+        ref[n] = acc;
+      }
+      return ref;
+    };
+    auto relL2 = [](const Bytes& got, const std::vector<float>& ref) {
+      double ssd = 0.0, ssr = 0.0;
+      for (size_t i = 0; i < ref.size(); ++i) {
+        __half h;
+        std::memcpy(&h, &got[2 * i], 2);
+        const float g = __half2float(h);
+        if (!std::isfinite(g)) return 1.0;
+        const double d = double(g) - double(ref[i]);
+        ssd += d * d;
+        ssr += double(ref[i]) * ref[i];
+      }
+      return ssr > 0.0 ? std::sqrt(ssd / ssr) : std::sqrt(ssd);
+    };
+
+    for (int gs : {32, 128, 256}) {
+      const int K = 1024;
+      // Single-op hip_matmul_nbits_dp4a_f16zp for M=1 and M=4.
+      for (int M : {1, 4}) {
+        const auto A = randHalf(static_cast<size_t>(M) * K, ++seed, -0.5f, 0.5f);
+        const F16Seg seg = makeF16Seg(256, K, gs, ++seed);
+        void *dA = upload(A), *dB = upload(seg.B), *dS = upload(seg.scales), *dZ = upload(seg.zp);
+        void *dO = alloc(static_cast<size_t>(M) * seg.N * sizeof(__half));
+        void *dQ = alloc(static_cast<size_t>(M) * K);
+        void *dQs = alloc(static_cast<size_t>(M) * (K / gs) * sizeof(float));
+        HIP_CHECK(hipMemset(dO, 0xFF, static_cast<size_t>(M) * seg.N * sizeof(__half)));
+        const int rc = hip_matmul_nbits_dp4a_f16zp(nullptr, dA, dB, dS, dZ, nullptr, dO,
+                                                   M, seg.N, K, gs, dQ, dQs);
+        const Bytes got = download(dO, static_cast<size_t>(M) * seg.N * sizeof(__half));
+        std::vector<float> ref;
+        for (int m = 0; m < M; ++m) {
+          const auto r = f16SegRef(seg, K, gs, A.data() + static_cast<size_t>(m) * K);
+          ref.insert(ref.end(), r.begin(), r.end());
+        }
+        const double l2 = rc == 0 ? relL2(got, ref) : 1.0;
+        char what[128];
+        std::snprintf(what, sizeof(what), "dp4a_f16zp M=%d N=%d K=%d gs=%d rc=%d relL2=%.3e",
+                      M, seg.N, K, gs, rc, l2);
+        verdict(rc == 0 && l2 < 2e-2, what);
+        for (void* p : {dA, dB, dS, dZ, dO, dQ, dQs}) HIP_CHECK(hipFree(p));
+      }
+
+      // Grouped hip_matmul_nbits_dp4a_group_f16zp (M=1) and group_rows_f16zp (M=3).
+      for (int epi : {HIP_MATMUL_GROUP_EPI_CONCAT, HIP_MATMUL_GROUP_EPI_SILU_MUL}) {
+        const std::vector<int> widths =
+            epi == HIP_MATMUL_GROUP_EPI_SILU_MUL ? std::vector<int>{256, 256}
+                                                 : std::vector<int>{256, 136, 128};
+        const int nseg = static_cast<int>(widths.size());
+        const int outs = epi == HIP_MATMUL_GROUP_EPI_SILU_MUL ? 1 : nseg;
+        for (int M : {1, 3}) {
+          const auto A = randHalf(static_cast<size_t>(M) * K, ++seed, -0.5f, 0.5f);
+          std::vector<F16Seg> segs;
+          for (int n : widths) segs.push_back(makeF16Seg(n, K, gs, ++seed));
+          void* dA = upload(A);
+          const void* B[HIP_MATMUL_GROUP_MAX_SEGMENTS] = {};
+          const void* S[HIP_MATMUL_GROUP_MAX_SEGMENTS] = {};
+          const void* Z[HIP_MATMUL_GROUP_MAX_SEGMENTS] = {};
+          void* O[HIP_MATMUL_GROUP_MAX_SEGMENTS] = {};
+          int64_t N[HIP_MATMUL_GROUP_MAX_SEGMENTS] = {};
+          for (int i = 0; i < nseg; ++i) {
+            B[i] = upload(segs[i].B);
+            S[i] = upload(segs[i].scales);
+            Z[i] = upload(segs[i].zp);
+            O[i] = i < outs ? alloc(static_cast<size_t>(M) * segs[i].N * sizeof(__half)) : nullptr;
+            N[i] = segs[i].N;
+          }
+          void* dQ = alloc(static_cast<size_t>(M) * K);
+          void* dQs = alloc(static_cast<size_t>(M) * (K / gs) * sizeof(float));
+          for (int i = 0; i < outs; ++i)
+            HIP_CHECK(hipMemset(O[i], 0xFF, static_cast<size_t>(M) * segs[i].N * sizeof(__half)));
+          const int rc =
+              M == 1 ? hip_matmul_nbits_dp4a_group_f16zp(nullptr, dA, nseg, B, S, Z, O, N, K, gs,
+                                                         epi, /*quantize_a=*/1, dQ, dQs)
+                     : hip_matmul_nbits_dp4a_group_rows_f16zp(nullptr, dA, M, nseg, B, S, Z, O, N,
+                                                              K, gs, epi, /*quantize_a=*/1, dQ, dQs);
+          double worst_l2 = 0.0;
+          if (rc == 0) {
+            if (epi == HIP_MATMUL_GROUP_EPI_SILU_MUL) {
+              const Bytes got = download(O[0], static_cast<size_t>(M) * segs[0].N * sizeof(__half));
+              std::vector<float> ref;
+              for (int m = 0; m < M; ++m) {
+                const auto g = f16SegRef(segs[0], K, gs, A.data() + static_cast<size_t>(m) * K);
+                const auto u = f16SegRef(segs[1], K, gs, A.data() + static_cast<size_t>(m) * K);
+                for (int n = 0; n < segs[0].N; ++n)
+                  ref.push_back(siluMulRef(__half2float(__float2half(g[n])),
+                                           __half2float(__float2half(u[n]))));
+              }
+              worst_l2 = relL2(got, ref);
+            } else {
+              for (int i = 0; i < nseg; ++i) {
+                const Bytes got = download(O[i], static_cast<size_t>(M) * segs[i].N * sizeof(__half));
+                std::vector<float> ref;
+                for (int m = 0; m < M; ++m) {
+                  const auto r = f16SegRef(segs[i], K, gs, A.data() + static_cast<size_t>(m) * K);
+                  ref.insert(ref.end(), r.begin(), r.end());
+                }
+                worst_l2 = std::max(worst_l2, relL2(got, ref));
+              }
+            }
+          }
+          char what[160];
+          std::snprintf(what, sizeof(what),
+                        "dp4a_group_f16zp %s M=%d K=%d gs=%d rc=%d relL2=%.3e",
+                        epi == HIP_MATMUL_GROUP_EPI_SILU_MUL ? "silu_mul" : "concat",
+                        M, K, gs, rc, worst_l2);
+          verdict(rc == 0 && worst_l2 < 3e-2, what);
+          for (int i = 0; i < nseg; ++i) {
+            HIP_CHECK(hipFree(const_cast<void*>(B[i])));
+            HIP_CHECK(hipFree(const_cast<void*>(S[i])));
+            HIP_CHECK(hipFree(const_cast<void*>(Z[i])));
+            if (O[i]) HIP_CHECK(hipFree(O[i]));
+          }
+          for (void* p : {dA, dQ, dQs}) HIP_CHECK(hipFree(p));
+        }
+      }
+    }
+  }
 }
 
 // A @ W^T in fp32 for one activation row `a` against a segment's weights.

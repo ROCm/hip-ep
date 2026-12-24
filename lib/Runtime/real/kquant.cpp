@@ -1314,7 +1314,7 @@ int wrap_dense_weight_matmul(RuntimeState *state, int32_t op_state_slot,
                 0 ||
             wrap_hipblasLtMatmul(state, op_state_slot, halfInput, B,
                                  halfProduct, rows, N, K, /*batch_count=*/1,
-                                 /*elem_size=*/2, /*b_batch_stride=*/0,
+                                 HIPDNN_EP_DATATYPE_HALF, /*b_batch_stride=*/0,
                                  /*transA=*/0, /*transB=*/1) != 0)
           return -1;
         return hip_ggml_scale_rows(stream, halfProduct, scales, product, rows,
@@ -1337,8 +1337,8 @@ int wrap_dense_weight_matmul(RuntimeState *state, int32_t op_state_slot,
       matrix = widened;
     }
     return wrap_hipblasLtMatmul(state, op_state_slot, A, matrix, output, M, N,
-                                K, batch_count, /*elem_size=*/4, b_batch_stride,
-                                transA, transB);
+                                K, batch_count, HIPDNN_EP_DATATYPE_FLOAT,
+                                b_batch_stride, transA, transB);
   }());
 }
 
