@@ -808,25 +808,24 @@ def FoldLayerNormPass
     the rank>4 packs. On the rocMLIR path a neighbouring anchor kernel takes
     the transpose as a view.
 
-    Without the mean subtraction, x * rsqrt(ReduceMean(x * x) + eps) becomes
-    hip.rms_norm with a scale of ones, and the L2 form
-    x * rsqrt(ReduceSum(x * x) + eps) becomes hip.rms_norm with a scale of
-    1/sqrt(D) and epsilon eps/D, D being the last dimension. An f32 mean
-    chain gets round_steps, which keeps the bits of the separate ops; it
-    folds for 32 < D < 8192, and no residual or gate folds into it. A same-shape
-    hip.add feeding a hip.rms_norm folds into hip.skip_rms_norm {round_sum},
-    which normalizes the sum rounded to its element type as the separate add
-    did; rms_norm(x) * swish(z) with a plain f32 SiLU becomes
-    hip.gated_rms_norm {silu}; and exact f16<->f32 casts around these norms
-    fold into them. A residual whose dynamic extents are not proven equal
-    stays separate.
+    Without the mean subtraction, an f32 x * rsqrt(ReduceMean(x * x) + eps)
+    becomes hip.rms_norm {round_steps} with a scale of ones, which keeps the
+    bits of the separate ops. It folds for a last dimension of 33 to 8191 and
+    a shape that is not fully static (hip-fuse-reduce-of-product sums a static
+    chain in another order), and no residual or gate folds into it. An f16
+    chain and an L2 norm (ReduceSum) stay separate. A same-shape hip.add
+    feeding a hip.rms_norm folds into hip.skip_rms_norm {round_sum}, which
+    keeps the bits of the two ops; rms_norm(x) * swish(z) with a plain f32
+    SiLU becomes hip.gated_rms_norm {silu}; and exact f16<->f32 casts around
+    these norms fold into them. A residual whose dynamic extents are not
+    proven equal stays separate.
 
-    Only f16 and f32 chains with a static normalized dimension and a scalar
-    constant epsilon fold; an intermediate with other users stays for them. It runs
-    in the shared ONNX->HIP head right after hip-fold-batchnorm, so any
-    frontend that emits these HIP ops gets the fold, and on the rocMLIR path
-    it runs before the fusion outlines the chain into elementwise kernels or
-    the residual add into the producing GEMM.
+    Only f16 and f32 LayerNorm chains with a static normalized dimension and a
+    scalar constant epsilon fold; an intermediate with other users stays for
+    them. The pass runs in the shared ONNX->HIP head right after
+    hip-fold-batchnorm, so any frontend that emits these HIP ops gets the
+    fold, and on the rocMLIR path it runs before the fusion outlines the chain
+    into elementwise kernels or the residual add into the producing GEMM.
   }];
   let dependentDialects = [
     "mlir::hip::HipDialect",

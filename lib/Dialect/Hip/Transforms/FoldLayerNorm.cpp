@@ -75,7 +75,6 @@
 #include "llvm/ADT/STLExtras.h"
 #include "llvm/ADT/SmallPtrSet.h"
 
-#include <cmath>
 #include <optional>
 
 namespace hip {
@@ -262,13 +261,12 @@ std::optional<double> epsilonOf(Value v) {
   return rounded.convertToDouble();
 }
 
-/// The one axis that \p op, a keepdims \p ReduceOpT of \p data, reduces.
-template <typename ReduceOpT>
-std::optional<int64_t> reduceAxis(Operation *op, Value data, int64_t rank) {
-  auto reduce = mlir::dyn_cast_or_null<ReduceOpT>(op);
-  if (!reduce || reduce.getData() != data || reduce.getKeepdims() != 1)
+/// The one axis that \p op, a keepdims mean of \p data, reduces.
+std::optional<int64_t> meanAxis(Operation *op, Value data, int64_t rank) {
+  auto mean = mlir::dyn_cast_or_null<mlir::hip::ReduceMeanOp>(op);
+  if (!mean || mean.getData() != data || mean.getKeepdims() != 1)
     return std::nullopt;
-  auto axes = reduce.getReducedAxes();
+  auto axes = mean.getReducedAxes();
   if (!axes || axes->size() != 1)
     return std::nullopt;
   int64_t axis = (*axes)[0];
@@ -277,19 +275,6 @@ std::optional<int64_t> reduceAxis(Operation *op, Value data, int64_t rank) {
   if (axis < 0 || axis >= rank)
     return std::nullopt;
   return axis;
-}
-
-std::optional<int64_t> meanAxis(Operation *op, Value data, int64_t rank) {
-  return reduceAxis<mlir::hip::ReduceMeanOp>(op, data, rank);
-}
-
-template <typename ReduceOpT>
-bool isLastAxisReduce(Operation *op, Value data, int64_t rank) {
-  return reduceAxis<ReduceOpT>(op, data, rank) == rank - 1;
-}
-
-bool isLastAxisMean(Operation *op, Value data, int64_t rank) {
-  return isLastAxisReduce<mlir::hip::ReduceMeanOp>(op, data, rank);
 }
 
 bool isPerChannel(Value v, int64_t dim) {
@@ -830,15 +815,15 @@ struct LayerNormMulFusion : public mlir::OpRewritePattern<mlir::hip::MulOp> {
   }
 };
 
-/// x * rsqrt(reduce(x * x) + eps) over the last axis, where reduce is a mean
-/// (RMS norm) or a sum (L2 norm). Over D elements
-///   x / sqrt(sum(x^2) + eps) = x / sqrt(mean(x^2) + eps / D) / sqrt(D)
-/// so both become hip.rms_norm, the sum with a constant scale of 1/sqrt(D).
-/// The kernel accumulates in f32, which also removes the intermediate
-/// roundings of a decomposed f16 chain. An f32 mean chain already computes in
-/// f32, so its norm gets round_steps and keeps the chain's bits; a width that
-/// round_steps does not cover stays unfused. Unlike fuseLayerNorm there is no
-/// rank>4 pack handling and no affine tail.
+/// x * rsqrt(mean(x * x) + eps) over the last axis becomes hip.rms_norm
+/// {round_steps} with a scale of ones, which keeps the bits of the separate
+/// ops. Chains whose bits it would not keep stay unfused:
+///   - f16, where every op rounds to f16;
+///   - a fully static shape, whose square and mean hip-fuse-reduce-of-product
+///     sums in another order;
+///   - a width that round_steps does not cover.
+/// An L2 norm (a ReduceSum) is not matched either. Unlike fuseLayerNorm there
+/// is no rank>4 pack handling and no affine tail.
 struct RmsNormFusion : public mlir::OpRewritePattern<mlir::hip::MulOp> {
   using OpRewritePattern::OpRewritePattern;
 
@@ -853,14 +838,14 @@ struct RmsNormFusion : public mlir::OpRewritePattern<mlir::hip::MulOp> {
       if (mlir::isa_and_nonnull<mlir::hip::SubOp>(x.getDefiningOp()))
         continue;
       auto xType = mlir::dyn_cast<mlir::RankedTensorType>(x.getType());
-      // The rms_norm runtime reads any 2-byte element as fp16.
-      if (!xType || xType.getRank() < 1 ||
-          !(xType.getElementType().isF16() || xType.getElementType().isF32()) ||
-          xType.isDynamicDim(xType.getRank() - 1) ||
+      if (!xType || xType.getRank() < 1 || !xType.getElementType().isF32() ||
+          xType.hasStaticShape() || xType.isDynamicDim(xType.getRank() - 1) ||
           mul->getResult(0).getType() != xType)
         continue;
       int64_t rank = xType.getRank();
       int64_t dim = xType.getDimSize(rank - 1);
+      if (dim <= 32 || dim >= 8192)
+        continue;
 
       llvm::SmallVector<Operation *> chain;
       llvm::SmallPtrSet<Operation *, 16> seen;
@@ -892,8 +877,7 @@ struct RmsNormFusion : public mlir::OpRewritePattern<mlir::hip::MulOp> {
       if (!reduceOp || !sameContext(reduceOp, ctx))
         continue;
       Value sq = reduceOp->getOperand(1);
-      bool isSum = isLastAxisReduce<mlir::hip::ReduceSumOp>(reduceOp, sq, rank);
-      if (!isSum && !isLastAxisMean(reduceOp, sq, rank))
+      if (meanAxis(reduceOp, sq, rank) != rank - 1)
         continue;
 
       Operation *sqOp = sq.getDefiningOp();
@@ -905,30 +889,18 @@ struct RmsNormFusion : public mlir::OpRewritePattern<mlir::hip::MulOp> {
             pow.getInput() == x && pow.getExponent().convertToDouble() == 2.0;
       if (!isSquare || !sameContext(sqOp, ctx))
         continue;
-      bool roundSteps = !isSum && xType.getElementType().isF32();
-      if (roundSteps && (dim <= 32 || dim >= 8192))
-        continue;
       keep(chain, seen, epsAdd);
       keep(chain, seen, reduceOp);
       keep(chain, seen, sqOp);
 
       rewriter.setInsertionPoint(mul);
-      auto elemType = mlir::cast<mlir::FloatType>(xType.getElementType());
-      // 1/sqrt(D) rounded to f16 is off by up to ~5e-4 relative, so the L2
-      // scale stays f32 (the mixed-type rms_norm entry takes f16 input with an
-      // f32 scale). A ones scale is exact in the input type.
-      mlir::FloatType scaleElem = isSum ? rewriter.getF32Type() : elemType;
-      auto scaleType = mlir::RankedTensorType::get({dim}, scaleElem);
-      llvm::APFloat scale(isSum ? 1.0 / std::sqrt(static_cast<double>(dim))
-                                : 1.0);
-      bool losesInfo = false;
-      scale.convert(scaleElem.getFloatSemantics(),
-                    llvm::APFloat::rmNearestTiesToEven, &losesInfo);
-      Value scaleValue = mlir::hip::ConstantOp::create(
-                             rewriter, mul.getLoc(), scaleType,
-                             mlir::DenseElementsAttr::get(scaleType, scale))
-                             .getResult();
-      double rmsEps = isSum ? *eps / static_cast<double>(dim) : *eps;
+      auto scaleType =
+          mlir::RankedTensorType::get({dim}, rewriter.getF32Type());
+      Value scaleValue =
+          mlir::hip::ConstantOp::create(
+              rewriter, mul.getLoc(), scaleType,
+              mlir::DenseElementsAttr::get(scaleType, llvm::APFloat(1.0f)))
+              .getResult();
 
       Value outInit = mul.getOutput();
       if (outInit.getType() != xType)
@@ -939,9 +911,8 @@ struct RmsNormFusion : public mlir::OpRewritePattern<mlir::hip::MulOp> {
       auto rms = mlir::hip::RmsNormOp::create(
           rewriter, mul.getLoc(), ctx, x, scaleValue, outInit,
           rewriter.getI64IntegerAttr(-1),
-          rewriter.getF32FloatAttr(static_cast<float>(rmsEps)),
-          rewriter.getI64IntegerAttr(1),
-          roundSteps ? rewriter.getUnitAttr() : mlir::UnitAttr());
+          rewriter.getF32FloatAttr(static_cast<float>(*eps)),
+          rewriter.getI64IntegerAttr(1), rewriter.getUnitAttr());
 
       for (Operation *op : chain)
         if (op->getNumResults() == 1)
@@ -965,7 +936,7 @@ struct RmsNormFusion : public mlir::OpRewritePattern<mlir::hip::MulOp> {
       eraseDeadOps(rewriter, side);
       return mlir::success();
     }
-    return rewriter.notifyMatchFailure(mul, "not x * rsqrt(reduce(x * x))");
+    return rewriter.notifyMatchFailure(mul, "not x * rsqrt(mean(x * x))");
   }
 };
 
@@ -1247,8 +1218,9 @@ struct ResidualLayerNormFusion
 };
 
 /// ResidualLayerNormFusion for hip.rms_norm: a same-shape hip.add feeding the
-/// norm becomes hip.skip_rms_norm {round_sum}. The runtime takes uniform
-/// f16/f32 operands, or an f16 row with an f32 scale.
+/// norm becomes hip.skip_rms_norm {round_sum}, which keeps the bits of the
+/// two ops. The runtime takes uniform f16/f32 operands, or an f16 row with an
+/// f32 scale.
 struct ResidualRmsNormFusion
     : public mlir::OpRewritePattern<mlir::hip::RmsNormOp> {
   using OpRewritePattern::OpRewritePattern;
@@ -1319,7 +1291,6 @@ struct ResidualRmsNormFusion
     state.addTypes(withSum ? mlir::TypeRange{resultType, resultType}
                            : mlir::TypeRange{resultType});
     state.addAttribute("epsilon", rms.getEpsilonAttr());
-    // The original hip.add rounds the sum before the norm reads it.
     state.addAttribute("round_sum", rewriter.getUnitAttr());
     state.addAttribute(
         "operand_segment_sizes",
