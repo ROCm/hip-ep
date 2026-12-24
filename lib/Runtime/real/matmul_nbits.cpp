@@ -900,7 +900,7 @@ int run_matmul_nbits(RuntimeState *state, int op_state_slot, const void *A,
   if (hipdnn_ep_matmul_dp4a_enabled() && M >= 1 &&
       M <= hipdnn_ep_matmul_dp4a_max_m() && batch_count == 1 && bits == 4 &&
       block_size > 0 && (K % 32 == 0) && elem_size == 2 &&
-      (!zero_points || (zp_elem_size == 1 && pre_zp_u8))) {
+      (!zero_points || (zp_elem_size == 1 && pre_zp_u8) || zp_elem_size == 2)) {
     const size_t k_blocks =
         static_cast<size_t>((K + block_size - 1) / block_size);
     // a_qb at offset 0 (M*K bytes, hipMalloc base is over-aligned); a_scale
@@ -915,9 +915,13 @@ int run_matmul_nbits(RuntimeState *state, int op_state_slot, const void *A,
       if (base) {
         void *a_qb = base;
         void *a_scale = base + scale_off;
-        int rc =
-            hip_matmul_nbits_dp4a(stream, A, B, scales, pre_zp_u8, bias, output,
-                                  M, N, K, block_size, a_qb, a_scale);
+        int rc = (zero_points && zp_elem_size == 2)
+                     ? hip_matmul_nbits_dp4a_f16zp(
+                           stream, A, B, scales, zero_points, bias, output, M,
+                           N, K, block_size, a_qb, a_scale)
+                     : hip_matmul_nbits_dp4a(stream, A, B, scales, pre_zp_u8,
+                                             bias, output, M, N, K, block_size,
+                                             a_qb, a_scale);
         if (rc == 0) {
           result = 0;
           goto cleanup;
@@ -1037,8 +1041,8 @@ int wrap_matmul_nbits_group(
     const void *zero_points2, const void *zero_points3, void *out0, void *out1,
     void *out2, void *out3, int64_t N0, int64_t N1, int64_t N2, int64_t N3,
     int64_t M, int64_t K, int64_t batch_count, int64_t bits, int64_t block_size,
-    int64_t elem_size, int64_t scale_elem_size, int64_t epilogue,
-    const void *a_quant, const void *a_scale) {
+    int64_t elem_size, int64_t zp_elem_size, int64_t scale_elem_size,
+    int64_t epilogue, const void *a_quant, const void *a_scale) {
   OP_PROFILE(
       "matmul_nbits_group",
       [&] {
@@ -1087,7 +1091,8 @@ int wrap_matmul_nbits_group(
   // The grouped kernel reads one activation scale per 32-wide K step, so
   // block_size must be a power of two no smaller than 32.
   const void *zp_u8[HIP_MATMUL_GROUP_MAX_SEGMENTS] = {};
-  bool zp_ready = !has_zp;
+  const bool fp16_zp = has_zp && (zp_elem_size == 2);
+  bool zp_ready = !has_zp || fp16_zp;
   const bool dp4a_shape =
       batch_count == 1 && hipdnn_ep_matmul_dp4a_enabled() && bits == 4 &&
       block_size >= 32 && (block_size & (block_size - 1)) == 0 &&
@@ -1098,7 +1103,7 @@ int wrap_matmul_nbits_group(
       dp4a_shape && M >= 2 && M <= hipdnn_ep_matmul_group_max_m() &&
       M <= hipdnn_ep_matmul_dp4a_max_m() &&
       hip_matmul_nbits_dp4a_group_rows_supported(M, K, block_size);
-  if ((grouped_kernel || rows_kernel) && has_zp) {
+  if ((grouped_kernel || rows_kernel) && has_zp && !fp16_zp) {
     MatmulNbitsState *mst =
         MatmulNbitsState::get_op_state(state, op_state_slot);
     zp_ready = mst != nullptr;
@@ -1109,13 +1114,28 @@ int wrap_matmul_nbits_group(
       zp_ready = zp_u8[s] != nullptr;
     }
   }
+  auto launch_dp4a_group = [&](int quantize_a, void *aq, void *asc) {
+    if (fp16_zp)
+      return hip_matmul_nbits_dp4a_group_f16zp(
+          stream, A, static_cast<int>(nseg), Bs, Ss, Zs, Os, Ns, K, block_size,
+          static_cast<int>(epilogue), quantize_a, aq, asc);
+    return hip_matmul_nbits_dp4a_group(
+        stream, A, static_cast<int>(nseg), Bs, Ss, has_zp ? zp_u8 : nullptr, Os,
+        Ns, K, block_size, static_cast<int>(epilogue), quantize_a, aq, asc);
+  };
+  auto launch_dp4a_group_rows = [&](int quantize_a, void *aq, void *asc) {
+    if (fp16_zp)
+      return hip_matmul_nbits_dp4a_group_rows_f16zp(
+          stream, A, M, static_cast<int>(nseg), Bs, Ss, Zs, Os, Ns, K,
+          block_size, static_cast<int>(epilogue), quantize_a, aq, asc);
+    return hip_matmul_nbits_dp4a_group_rows(
+        stream, A, M, static_cast<int>(nseg), Bs, Ss, has_zp ? zp_u8 : nullptr,
+        Os, Ns, K, block_size, static_cast<int>(epilogue), quantize_a, aq, asc);
+  };
   if (grouped_kernel && zp_ready) {
-    const void *const *zps = has_zp ? zp_u8 : nullptr;
     if (a_quant && a_scale && hip_norm_quant_supported(1, K, block_size)) {
-      int rc = hip_matmul_nbits_dp4a_group(
-          stream, A, static_cast<int>(nseg), Bs, Ss, zps, Os, Ns, K, block_size,
-          static_cast<int>(epilogue), /*quantize_a=*/0,
-          const_cast<void *>(a_quant), const_cast<void *>(a_scale));
+      int rc = launch_dp4a_group(/*quantize_a=*/0, const_cast<void *>(a_quant),
+                                 const_cast<void *>(a_scale));
       if (rc == 0)
         return 0;
       RUNTIME_DEBUG_LOG(
@@ -1130,10 +1150,7 @@ int wrap_matmul_nbits_group(
       char *base =
           static_cast<char *>(hipdnn_ep_state_get_matmul_dp4a_scratch(state));
       if (base) {
-        int rc = hip_matmul_nbits_dp4a_group(
-            stream, A, static_cast<int>(nseg), Bs, Ss, zps, Os, Ns, K,
-            block_size, static_cast<int>(epilogue), /*quantize_a=*/1, base,
-            base + scale_off);
+        int rc = launch_dp4a_group(/*quantize_a=*/1, base, base + scale_off);
         if (rc == 0)
           return 0;
         RUNTIME_DEBUG_LOG(
@@ -1143,10 +1160,9 @@ int wrap_matmul_nbits_group(
   }
   if (rows_kernel && zp_ready && a_quant && a_scale &&
       hip_norm_quant_supported(M, K, block_size)) {
-    int rc = hip_matmul_nbits_dp4a_group_rows(
-        stream, A, M, static_cast<int>(nseg), Bs, Ss, has_zp ? zp_u8 : nullptr,
-        Os, Ns, K, block_size, static_cast<int>(epilogue), /*quantize_a=*/0,
-        const_cast<void *>(a_quant), const_cast<void *>(a_scale));
+    int rc =
+        launch_dp4a_group_rows(/*quantize_a=*/0, const_cast<void *>(a_quant),
+                               const_cast<void *>(a_scale));
     if (rc == 0)
       return 0;
     RUNTIME_DEBUG_LOG(
@@ -1164,11 +1180,8 @@ int wrap_matmul_nbits_group(
       char *base =
           static_cast<char *>(hipdnn_ep_state_get_matmul_dp4a_scratch(state));
       if (base) {
-        int rc = hip_matmul_nbits_dp4a_group_rows(
-            stream, A, M, static_cast<int>(nseg), Bs, Ss,
-            has_zp ? zp_u8 : nullptr, Os, Ns, K, block_size,
-            static_cast<int>(epilogue), /*quantize_a=*/1, base,
-            base + scale_off);
+        int rc =
+            launch_dp4a_group_rows(/*quantize_a=*/1, base, base + scale_off);
         if (rc == 0)
           return 0;
         RUNTIME_DEBUG_LOG("[REAL] matmul_nbits_group dp4a rows rc=%d, running "
@@ -1207,7 +1220,7 @@ int wrap_matmul_nbits_group(
         if (both &&
             run_matmul_nbits(state, op_state_slot, A, Bs[s], Ss[s], nullptr,
                              nullptr, nullptr, both, M, n, K, batch_count, bits,
-                             block_size, elem_size, /*zp_elem_size=*/1,
+                             block_size, elem_size, zp_elem_size,
                              scale_elem_size) == 0 &&
             wrap_strided_copy(state, Os[s], both, elem_size, M, n, Ns[s],
                               Ns[s]) == 0 &&
@@ -1221,7 +1234,7 @@ int wrap_matmul_nbits_group(
       int rc = run_matmul_nbits(state, op_state_slot, A, Bs[s], Ss[s], Zs[s],
                                 nullptr, nullptr, Os[s], M, Ns[s], K,
                                 batch_count, bits, block_size, elem_size,
-                                /*zp_elem_size=*/1, scale_elem_size);
+                                zp_elem_size, scale_elem_size);
       if (rc != 0)
         return rc;
     }
@@ -1237,10 +1250,10 @@ int wrap_matmul_nbits_group(
   void *up = hipdnn_ep_state_get_matmul_group_scratch(state);
   void *proj[2] = {out0, up};
   for (int s = 0; s < 2; ++s) {
-    int rc = run_matmul_nbits(state, op_state_slot, A, Bs[s], Ss[s], Zs[s],
-                              nullptr, nullptr, proj[s], M, N0, K, batch_count,
-                              bits, block_size, elem_size,
-                              /*zp_elem_size=*/1, scale_elem_size);
+    int rc =
+        run_matmul_nbits(state, op_state_slot, A, Bs[s], Ss[s], Zs[s], nullptr,
+                         nullptr, proj[s], M, N0, K, batch_count, bits,
+                         block_size, elem_size, zp_elem_size, scale_elem_size);
     if (rc != 0)
       return rc;
   }
