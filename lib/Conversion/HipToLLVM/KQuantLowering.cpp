@@ -264,6 +264,15 @@ static Value pointerArray(ConversionPatternRewriter &rewriter, Location loc,
 /// The row pointers, vector pointers and output pointers as stack arrays,
 /// the code as a constant global, the rows (the first output's leading
 /// extents) and K.
+/// Bit i set when the row program's rows[i] holds F16 values.
+int64_t halfRowsMask(RowProgramOp op) {
+  int64_t mask = 0;
+  for (auto [index, row] : llvm::enumerate(op.getRows()))
+    if (cast<ShapedType>(row.getType()).getElementType().isF16())
+      mask |= int64_t{1} << index;
+  return mask;
+}
+
 struct RowProgramOpLowering : public ConvertOpToLLVMPattern<RowProgramOp> {
   using ConvertOpToLLVMPattern::ConvertOpToLLVMPattern;
 
@@ -312,7 +321,8 @@ struct RowProgramOpLowering : public ConvertOpToLLVMPattern<RowProgramOp> {
                         createI64(rewriter, loc, outputs.size()),
                         createI64(rewriter, loc, op.getCode().size() / 4),
                         createI64(rewriter, loc, op.getRegisters()), rowCount,
-                        createI64(rewriter, loc, op.getK())},
+                        createI64(rewriter, loc, op.getK()),
+                        createI64(rewriter, loc, halfRowsMask(op))},
                        rewriter);
   }
 };
@@ -589,6 +599,39 @@ struct KQuantMulMatIdWeightedSumQ8_1OpLowering
              : createI64(rewriter, loc, -1),
          optionalPointer(op.getExpertScale(), adaptor.getExpertScale(),
                          rewriter, loc)},
+        rewriter);
+  }
+};
+
+/// The first byte (`offset` on), the budget, the bytes to the source's end
+/// and the competing bytes (0 without them).
+struct PrefetchOpLowering : public ConvertOpToLLVMPattern<PrefetchOp> {
+  using ConvertOpToLLVMPattern::ConvertOpToLLVMPattern;
+
+  LogicalResult
+  matchAndRewrite(PrefetchOp op, OpAdaptor adaptor,
+                  ConversionPatternRewriter &rewriter) const override {
+    Location loc = op.getLoc();
+    auto sourceType = cast<MemRefType>(op.getSource().getType());
+    if (!sourceType.hasStaticShape() ||
+        !sourceType.getElementType().isIntOrFloat())
+      return rewriter.notifyMatchFailure(op, "requires a static source");
+    const int64_t total =
+        sourceType.getNumElements() * sourceType.getElementTypeBitWidth() / 8;
+    const int64_t offset = std::min<int64_t>(op.getOffset(), total);
+    Value pointer =
+        extractContiguousMemRefPtr(adaptor.getSource(), rewriter, loc);
+    if (offset > 0)
+      pointer = LLVM::GEPOp::create(rewriter, loc, pointer.getType(),
+                                    rewriter.getI8Type(), pointer,
+                                    ArrayRef<LLVM::GEPArg>{offset});
+    return callWrapper(
+        op, kWrapPrefetch, adaptor.getCtx(), {pointer},
+        {createI64(rewriter, loc, op.getBytes()),
+         createI64(rewriter, loc, total - offset),
+         adaptor.getCompetingBytes() ? adaptor.getCompetingBytes()
+                                     : createI64(rewriter, loc, 0),
+         adaptor.getRows() ? adaptor.getRows() : createI64(rewriter, loc, 1)},
         rewriter);
   }
 };
@@ -1007,7 +1050,7 @@ struct StridedGatherOpLowering
 
 // The cache shape gives C, G and D; the query B, S and H; the mask's batch is
 // 1 or B. The mask's and the output's S go along for the wrapper to check
-// against the query's.
+// against the query's. Without max_visible the bound is 0: none.
 struct TokenMajorGqaOpLowering
     : public ConvertOpToLLVMPattern<TokenMajorGqaOp> {
   using ConvertOpToLLVMPattern::ConvertOpToLLVMPattern;
@@ -1056,7 +1099,9 @@ struct TokenMajorGqaOpLowering
          dim(outputType, 1, adaptor.getOutput()),
          LLVM::ConstantOp::create(rewriter, loc, rewriter.getF32Type(),
                                   op.getScaleAttr()),
-         writtenRowsPointer, writtenRowCount, sinksPointer},
+         writtenRowsPointer, writtenRowCount, sinksPointer,
+         op.getMaxVisible() ? adaptor.getMaxVisible()
+                            : createI64(rewriter, loc, 0)},
         rewriter);
   }
 };
@@ -1072,7 +1117,7 @@ void populateKQuantLoweringPatterns(const LLVMTypeConverter &converter,
   patterns
       .add<QuantizeQ8_1OpLowering, SkipRmsNormQ8_1OpLowering,
            KQuantMatmulOpLowering, KQuantMatmulQ8_1OpLowering,
-           KQuantSwigluQ8_1OpLowering, MoeRouteOpLowering,
+           PrefetchOpLowering, KQuantSwigluQ8_1OpLowering, MoeRouteOpLowering,
            KQuantMulMatIdQ8_1OpLowering, KQuantMulMatIdSwigluQ8_1OpLowering,
            KQuantMulMatIdWeightedSumQ8_1OpLowering, KQuantGetRowsOpLowering,
            GatedDeltaNetGgmlOpLowering, GatedDeltaNetGgmlCacheOpLowering,

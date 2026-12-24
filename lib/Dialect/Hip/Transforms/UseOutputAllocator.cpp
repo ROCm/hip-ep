@@ -75,6 +75,7 @@
 //===----------------------------------------------------------------------===//
 
 #include "hip/Dialect/Hip/IR/HipDialect.h"
+#include "hip/Dialect/Hip/Transforms/BufferUtils.h"
 #include "hip/Dialect/Hip/Transforms/Passes.h"
 
 #include "mlir/Dialect/Arith/IR/Arith.h"
@@ -533,6 +534,7 @@ struct UseOutputAllocatorPass
     // memref.dim materializes an arith.constant for a static dimension index.
     registry
         .insert<hip::HipDialect, memref::MemRefDialect, arith::ArithDialect>();
+    registerBufferViewFlowModels(registry);
   }
 
   void runOnOperation() override {

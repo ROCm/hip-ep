@@ -553,6 +553,17 @@ bool CompilerDriver::runMLIRPasses(
   std::string customPipeline = hip_get_env("HIPDNN_EP_PIPELINE");
   const bool overridePipeline = !customPipeline.empty();
 
+  // All built-in pipelines share the same pooling tail.
+  mlir::hip::OnnxToHipPipelineOptions tailOpts;
+  tailOpts.externalizeMinNumElements =
+      mlir::hip::kDefaultExternalizeMinNumElements;
+  tailOpts.skipConstantData = options.skip_constant_data;
+  tailOpts.qmoeExpertOffload = options.qmoe_expert_offload;
+  tailOpts.resolvePoolDomainConflicts = options.resolve_pool_domain_conflicts;
+  if ((hipInput || !overridePipeline) && !options.resolve_pool_domain_conflicts)
+    llvm::errs() << "warning: resolve_pool_domain_conflicts=0 disables pool "
+                    "protection across calls; results may be incorrect\n";
+
   if (hipInput) {
     // HIP-dialect input has a single fixed pipeline; the override is for the
     // ONNX flow, so say so instead of ignoring it silently.
@@ -562,12 +573,7 @@ bool CompilerDriver::runMLIRPasses(
     if (rocMlirPipelineRequested(rocMlir))
       llvm::errs() << "WARNING: HIPDNN_EP_ROCMLIR is ignored for HIP-dialect "
                       "input.\n";
-    mlir::hip::OnnxToHipPipelineOptions hipOpts;
-    hipOpts.externalizeMinNumElements =
-        mlir::hip::kDefaultExternalizeMinNumElements;
-    hipOpts.skipConstantData = options.skip_constant_data;
-    hipOpts.qmoeExpertOffload = options.qmoe_expert_offload;
-    mlir::hip::buildHipInputPipeline(pm, hipOpts, fileSystem_);
+    mlir::hip::buildHipInputPipeline(pm, tailOpts, fileSystem_);
 
     mlir::hip::HipToLLVMPipelineOptions llvmOpts;
     llvmOpts.constantsFile = options.constants_file;
@@ -860,11 +866,6 @@ bool CompilerDriver::runMLIRPasses(
                           problemCacheRw)
                    << "\n";
 
-    mlir::hip::OnnxToHipPipelineOptions tailOpts;
-    tailOpts.externalizeMinNumElements =
-        mlir::hip::kDefaultExternalizeMinNumElements;
-    tailOpts.skipConstantData = options.skip_constant_data;
-    tailOpts.qmoeExpertOffload = options.qmoe_expert_offload;
     mlir::hip::buildOnnxToHipPipelineTail(pm, tailOpts, fileSystem_);
 
     mlir::hip::HipToLLVMPipelineOptions rocMlirLlvmOpts;
@@ -884,26 +885,15 @@ bool CompilerDriver::runMLIRPasses(
                       ggmlSchema.str() + "\"";
       return false;
     }
-    mlir::hip::OnnxToHipPipelineOptions ggmlOpts;
-    ggmlOpts.externalizeMinNumElements =
-        mlir::hip::kDefaultExternalizeMinNumElements;
-    ggmlOpts.skipConstantData = options.skip_constant_data;
-    ggmlOpts.qmoeExpertOffload = options.qmoe_expert_offload;
-    mlir::hip::buildGgmlToHipPipeline(pm, ggmlOpts, fileSystem_);
+    mlir::hip::buildGgmlToHipPipeline(pm, tailOpts, fileSystem_);
 
     mlir::hip::HipToLLVMPipelineOptions hipToLlvmOpts;
     hipToLlvmOpts.constantsFile = options.constants_file;
     mlir::hip::buildHipToLLVMPipeline(pm, hipToLlvmOpts);
 #endif
   } else {
-    mlir::hip::OnnxToHipPipelineOptions onnxToHipOpts;
-    onnxToHipOpts.externalizeMinNumElements =
-        mlir::hip::kDefaultExternalizeMinNumElements;
-    onnxToHipOpts.skipConstantData = options.skip_constant_data;
-    onnxToHipOpts.qmoeExpertOffload = options.qmoe_expert_offload;
-    onnxToHipOpts.demoteF64 = demoteF64Enabled();
-
-    mlir::hip::buildOnnxToHipPipeline(pm, onnxToHipOpts, fileSystem_);
+    tailOpts.demoteF64 = demoteF64Enabled();
+    mlir::hip::buildOnnxToHipPipeline(pm, tailOpts, fileSystem_);
 
     mlir::hip::HipToLLVMPipelineOptions hipToLlvmOpts;
     hipToLlvmOpts.constantsFile = options.constants_file;
