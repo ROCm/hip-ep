@@ -109,6 +109,9 @@ void populateFrontendPatterns(RewritePatternSet &patterns,
   hip::pytorch::populateConstantPatterns(patterns, converter);
   hip::pytorch::populateCopyPatterns(patterns, converter);
   hip::pytorch::populateElementwisePatterns(patterns, converter);
+  hip::pytorch::populateIndexingPatterns(patterns, converter);
+  hip::pytorch::populateLayoutPatterns(patterns, converter);
+  hip::pytorch::populateReductionPatterns(patterns, converter);
   hip::pytorch::populateStaticScalarPatterns(patterns, converter);
   hip::pytorch::populateCreationPatterns(patterns, converter);
   hip::pytorch::populateTensorPatterns(patterns, converter);
@@ -129,6 +132,7 @@ public:
   }
 
   void runOnOperation() override {
+    hip::pytorch::refineStaticSliceShapes(getOperation());
     auto &context = getContext();
     TypeConverter converter;
     converter.addConversion([](Type type) -> Type {
@@ -170,6 +174,9 @@ public:
               {static_cast<int64_t>(construct.getElements().size())}, element));
           return success();
         });
+
+    hip::pytorch::addIndexingTypeConversions(converter);
+    hip::pytorch::addStaticLayoutTypeConversions(converter);
 
     ConversionTarget target(context);
     target.addLegalOp<ModuleOp>();
