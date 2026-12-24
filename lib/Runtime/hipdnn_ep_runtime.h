@@ -1721,9 +1721,11 @@ int wrap_pow(RuntimeState *state, void *input, void *output,
 int wrap_swiglu(RuntimeState *state, void *gate, void *up, void *output,
                 int64_t num_elements, int64_t data_type);
 
-// Half buffers with FP32 sigmoid and multiply intermediates.
+// Half buffers with FP32 sigmoid and multiply intermediates. A nonzero
+// round_before_cast rounds the last product to FP32 before it converts to half.
 int wrap_swiglu_promoted(RuntimeState *state, void *gate, void *up,
-                         void *output, int64_t num_elements, int64_t data_type);
+                         void *output, int64_t num_elements, int64_t data_type,
+                         int32_t round_before_cast);
 
 // Clamped SwiGLU (hip.swiglu with activation_alpha / activation_beta /
 // swiglu_limit): g = min(gate, limit), u = clamp(up, -limit, limit),

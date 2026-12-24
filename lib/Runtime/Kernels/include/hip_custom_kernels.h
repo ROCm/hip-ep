@@ -1171,10 +1171,14 @@ HIP_KERNEL_API int hip_swiglu(void *stream, const void *gate, const void *up,
                               void *output, int64_t num_elements,
                               int hip_dtype);
 
-// Half input/output, with FP32 activation intermediates.
+// Half input/output, with FP32 activation intermediates. A nonzero
+// round_before_cast rounds the last product to FP32 before it converts to half,
+// as an FP32 multiply followed by hip_cast does; otherwise the compiler may
+// round once.
 HIP_KERNEL_API int hip_swiglu_promoted(void *stream, const void *gate,
                                       const void *up, void *output,
-                                      int64_t num_elements, int hip_dtype);
+                                      int64_t num_elements, int hip_dtype,
+                                      int round_before_cast);
 
 // Clamped SwiGLU, computed in FP32 and rounded once:
 //   g = min(gate, limit), u = clamp(up, -limit, limit),

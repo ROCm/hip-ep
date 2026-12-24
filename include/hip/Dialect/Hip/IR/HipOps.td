@@ -4004,6 +4004,10 @@ def Hip_SwigluOp : Hip_DpsOp_AutoReify<"swiglu"> {
     not perform broadcasting. The fused runtime kernel supports f16, f32,
     bf16, and f64. With promote_activation, f16 inputs and output use f32
     sigmoid and multiply intermediates; only the final result rounds to f16.
+    With `round_before_cast` the last product rounds to f32 before that, as an
+    f32 multiply followed by a hip.cast rounds it. Fusion sets it on an f32 op
+    and carries it over when the op absorbs its casts; it changes only the
+    promoted form.
 
     `activation_alpha`, `activation_beta` and `swiglu_limit` select the
     clamped form `hip.qmoe` applies between its projections (GPT-OSS's
@@ -4039,7 +4043,8 @@ def Hip_SwigluOp : Hip_DpsOp_AutoReify<"swiglu"> {
     DefaultValuedAttr<BoolAttr, "false">:$promote_activation,
     DefaultValuedAttr<F32Attr, "1.0f">:$activation_alpha,
     DefaultValuedAttr<F32Attr, "0.0f">:$activation_beta,
-    DefaultValuedAttr<F32Attr, "0.0f">:$swiglu_limit
+    DefaultValuedAttr<F32Attr, "0.0f">:$swiglu_limit,
+    DefaultValuedAttr<BoolAttr, "false">:$round_before_cast
   );
 
   // Plain SwiGLU, the clamped form's attributes at their defaults.
@@ -4047,10 +4052,11 @@ def Hip_SwigluOp : Hip_DpsOp_AutoReify<"swiglu"> {
     OpBuilder<(ins "::mlir::TypeRange":$result_tensors, "::mlir::Value":$ctx,
                    "::mlir::Value":$gate, "::mlir::Value":$up,
                    "::mlir::Value":$output,
-                   CArg<"bool", "false">:$promote_activation), [{
+                   CArg<"bool", "false">:$promote_activation,
+                   CArg<"bool", "false">:$round_before_cast), [{
       build($_builder, $_state, result_tensors, ctx, gate, up, output,
             promote_activation, ::llvm::APFloat(1.0f), ::llvm::APFloat(0.0f),
-            ::llvm::APFloat(0.0f));
+            ::llvm::APFloat(0.0f), round_before_cast);
     }]>
   ];
 

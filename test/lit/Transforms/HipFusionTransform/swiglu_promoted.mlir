@@ -9,6 +9,7 @@
 // CHECK-NOT: hip.mul
 // CHECK: hip.swiglu
 // CHECK-SAME: promote_activation = true
+// CHECK-NOT: round_before_cast
 // CHECK-NOT: hip.cast
 func.func @promoted_static(%ctx: !hip.context, %g: tensor<8x128xf16>, %u: tensor<8x128xf16>) -> tensor<8x128xf16> {
   %eg = tensor.empty() : tensor<8x128xf32>
@@ -19,6 +20,30 @@ func.func @promoted_static(%ctx: !hip.context, %g: tensor<8x128xf16>, %u: tensor
   %s = hip.sigmoid(%ctx) ins(%gf : tensor<8x128xf32>) outs(%es : tensor<8x128xf32>) : tensor<8x128xf32>
   %ea = tensor.empty() : tensor<8x128xf32>
   %a = hip.mul(%ctx) ins(%gf, %s : tensor<8x128xf32>, tensor<8x128xf32>) outs(%ea : tensor<8x128xf32>) -> tensor<8x128xf32>
+  %ey = tensor.empty() : tensor<8x128xf32>
+  %y = hip.mul(%ctx) ins(%a, %uf : tensor<8x128xf32>, tensor<8x128xf32>) outs(%ey : tensor<8x128xf32>) -> tensor<8x128xf32>
+  %eo = tensor.empty() : tensor<8x128xf16>
+  %o = hip.cast(%ctx) ins(%y : tensor<8x128xf32>) outs(%eo : tensor<8x128xf16>) {to = 10 : i64} : tensor<8x128xf16>
+  return %o : tensor<8x128xf16>
+}
+
+// -----
+
+// The hip.swish form keeps the rounding of the f32 multiply and the cast.
+// CHECK-LABEL: func.func @promoted_swish
+// CHECK-NOT: hip.cast
+// CHECK-NOT: hip.swish
+// CHECK-NOT: hip.mul
+// CHECK: hip.swiglu
+// CHECK-SAME: promote_activation = true, round_before_cast = true
+// CHECK-NOT: hip.cast
+func.func @promoted_swish(%ctx: !hip.context, %g: tensor<8x128xf16>, %u: tensor<8x128xf16>) -> tensor<8x128xf16> {
+  %eg = tensor.empty() : tensor<8x128xf32>
+  %gf = hip.cast(%ctx) ins(%g : tensor<8x128xf16>) outs(%eg : tensor<8x128xf32>) {to = 1 : i64} : tensor<8x128xf32>
+  %eu = tensor.empty() : tensor<8x128xf32>
+  %uf = hip.cast(%ctx) ins(%u : tensor<8x128xf16>) outs(%eu : tensor<8x128xf32>) {to = 1 : i64} : tensor<8x128xf32>
+  %ea = tensor.empty() : tensor<8x128xf32>
+  %a = hip.swish(%ctx) ins(%gf : tensor<8x128xf32>) outs(%ea : tensor<8x128xf32>) {alpha = 1.0 : f64} : tensor<8x128xf32>
   %ey = tensor.empty() : tensor<8x128xf32>
   %y = hip.mul(%ctx) ins(%a, %uf : tensor<8x128xf32>, tensor<8x128xf32>) outs(%ey : tensor<8x128xf32>) -> tensor<8x128xf32>
   %eo = tensor.empty() : tensor<8x128xf16>
