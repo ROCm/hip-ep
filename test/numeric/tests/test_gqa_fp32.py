@@ -422,7 +422,12 @@ def test_overflow_safe_large_values(model_runner, tmp_path, seq_len, past):
 def test_seqlens_k_sentinel_batched_rope(model_runner, tmp_path):
     """Batched in-place decode with RoPE and seqlens_k=[-1,-1] must use pos=0."""
     import onnx
+    import onnxruntime as ort
     from onnx import TensorProto, helper
+
+    backend = model_runner.backend
+    if not hasattr(backend, "_ep_device"):
+        pytest.skip("requires the ORT EP backend for aliased GPU IOBinding")
 
     batch, seq_len, num_heads, kv_num_heads, head_dim, capacity = 2, 1, 8, 2, 64, 32
     half_rot = head_dim // 2
@@ -515,20 +520,41 @@ def test_seqlens_k_sentinel_batched_rope(model_runner, tmp_path):
     cos_cache = np.cos(angles).astype(np.float32)
     sin_cache = np.sin(angles).astype(np.float32)
 
-    output, present_key, present_value = model_runner.backend.run(
-        str(path),
-        [
-            query,
-            key,
-            value,
-            past_key,
-            past_value,
-            np.full(batch, -1, dtype=np.int32),
-            np.array(capacity, dtype=np.int32),
-            cos_cache,
-            sin_cache,
-        ],
+    options = ort.SessionOptions()
+    options.add_session_config_entry("session.disable_cpu_ep_fallback", "1")
+    options.add_provider_for_devices(
+        [backend._ep_device], dict(backend._provider_options)
     )
+    session = ort.InferenceSession(str(path), sess_options=options)
+    caches = [
+        ort.OrtValue.ortvalue_from_shape_and_type(
+            list(past_key.shape), np.float32, "gpu", 0, 0x1002
+        )
+        for _ in range(2)
+    ]
+    for cache, values in zip(caches, [past_key, past_value]):
+        cache.update_inplace(values)
+
+    io = session.io_binding()
+    for name, array in {
+        "query": query,
+        "key": key,
+        "value": value,
+        "seqlens_k": np.full(batch, -1, dtype=np.int32),
+        "total_sequence_length": np.array(capacity, dtype=np.int32),
+        "cos_cache": cos_cache,
+        "sin_cache": sin_cache,
+    }.items():
+        io.bind_cpu_input(name, array)
+    io.bind_output("output", "cpu")
+    for kind, cache in zip(["key", "value"], caches):
+        io.bind_ortvalue_input("past_" + kind, cache)
+        io.bind_ortvalue_output("present_" + kind, cache)
+    session.run_with_iobinding(io)
+    io.synchronize_outputs()
+    for actual, cache in zip(io.get_outputs()[1:], caches):
+        assert actual.data_ptr() == cache.data_ptr()
+    output, present_key, present_value = io.copy_outputs_to_cpu()
 
     # With seq_len=1 and past_len=0, there is only 1 visible key, so attention
     # output equals V (broadcast across head groups) and present_key[:, :, 0]
