@@ -1746,6 +1746,9 @@ constexpr unsigned kMatMulNBitsGroupBenefit = 1;
 constexpr unsigned kSwigluFusionBenefit = 2;
 constexpr unsigned kGegluFusionBenefit = 2;
 constexpr unsigned kGeluFusionBenefit = 2;
+/// The only pattern rooted at `hip.geglu`; it consumes the op GegluFusion
+/// forms once the greedy driver revisits it.
+constexpr unsigned kGemmGegluFusionBenefit = 1;
 
 /// Rooted at the last op of the chain: the bias add, else the last multiply or
 /// divide.
@@ -1802,6 +1805,8 @@ inline mlir::LogicalResult run(mlir::ModuleOp module,
   // After GeluFusion so expanded erf/tanh chains become hip.gelu first.
   populateGegluFusionPattern(patterns,
                              mlir::PatternBenefit(kGegluFusionBenefit));
+  populateGemmGegluFusionPattern(patterns,
+                                 mlir::PatternBenefit(kGemmGegluFusionBenefit));
   populateBatchNormFusionPattern(patterns,
                                  mlir::PatternBenefit(kBatchNormFusionBenefit));
   populateLinearAttentionGroupFoldPattern(

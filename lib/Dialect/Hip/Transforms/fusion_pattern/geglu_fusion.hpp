@@ -17,6 +17,11 @@
 // produce identical f16 or f32 tensors. Each intermediate must have one value
 // use; tensor.dim queries are retargeted before those intermediates are erased.
 //
+// populateGemmGegluFusionPattern folds the hip.gemm (with a bias) whose
+// [M, 2H] result is the only input of a hip.geglu into hip.gemm_geglu, so the
+// projection is never written to memory when the runtime's fused kernel
+// applies.
+//
 // Before/After IR: geglu_fusion.cpp.
 //===----------------------------------------------------------------------===//
 #pragma once
@@ -28,6 +33,9 @@ namespace fusion_transform {
 
 void populateGegluFusionPattern(mlir::RewritePatternSet &patterns,
                                 mlir::PatternBenefit benefit);
+
+void populateGemmGegluFusionPattern(mlir::RewritePatternSet &patterns,
+                                    mlir::PatternBenefit benefit);
 
 } // namespace fusion_transform
 } // namespace hip
