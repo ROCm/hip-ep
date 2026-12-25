@@ -316,6 +316,7 @@ populateLoweringPatterns(LLVMTypeConverter &typeConverter,
   populateGlobalPoolLoweringPatterns(typeConverter, patterns);
   populateQElementwiseLoweringPatterns(typeConverter, patterns);
   populateReduceProductLoweringPatterns(typeConverter, patterns);
+  populateSinkhornNormLoweringPatterns(typeConverter, patterns);
   populateQMatMulLoweringPatterns(typeConverter, patterns);
   populateQGemmLoweringPatterns(typeConverter, patterns);
   populateQConvLoweringPatterns(typeConverter, patterns);
