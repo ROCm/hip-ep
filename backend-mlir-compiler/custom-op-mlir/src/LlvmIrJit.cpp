@@ -594,6 +594,26 @@ bool installSearchGenerators(llvm::orc::LLJIT &jit) {
   }
 #endif // _WIN32
 
+#ifdef _WIN32
+  // The MSVC STL used to compile runtime.bc expects the VC redistributable
+  // C++ runtime, not the Windows inbox msvcp_win.dll implementation. In
+  // particular, resolving _Mtx_lock through the process-wide search can
+  // select a different mutex ABI. Prefer the matching VC runtime explicitly.
+#ifdef _DEBUG
+  constexpr const char *kMsvcCppDll = "msvcp140d.dll";
+#else
+  constexpr const char *kMsvcCppDll = "msvcp140.dll";
+#endif
+  if (auto cpp = llvm::orc::DynamicLibrarySearchGenerator::Load(
+          kMsvcCppDll, global_prefix)) {
+    jd.addGenerator(std::move(*cpp));
+  } else {
+    LOG(ERROR) << "LlvmIrJit: required C++ runtime " << kMsvcCppDll
+               << " could not be loaded: " << llvm::toString(cpp.takeError());
+    return false;
+  }
+#endif // _WIN32
+
   // Process image: EP DLL, amdhip64, the libs above, the CRT, ORT, ...
   auto gen = llvm::orc::DynamicLibrarySearchGenerator::GetForCurrentProcess(
       global_prefix);
