@@ -762,6 +762,9 @@ def Ggml_SsmConvOp : Ggml_Op<"ssm_conv", [Pure]> {
   }];
   let arguments = (ins AnyRankedTensor:$input, AnyRankedTensor:$kernel);
   let results = (outs AnyRankedTensor:$result);
+  let extraClassDeclaration = [{
+    void constrainOperands(::mlir::ggml::ShapeConstraints &constraints);
+  }];
 
   let ggmlOperation = "SSM_CONV";
 }

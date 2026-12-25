@@ -15,6 +15,9 @@
 // RUN: hip-mlir-opt %t/kept-all.mlir --ggml-symbolize-shapes | FileCheck %s --check-prefix=FULL
 // RUN: hip-mlir-opt %t/window.mlir --ggml-symbolize-shapes | FileCheck %s --check-prefix=WINDOW
 // RUN: hip-mlir-opt %t/repeat-one.mlir --ggml-symbolize-shapes | FileCheck %s --check-prefix=REPEAT-ONE
+// RUN: hip-mlir-opt %t/repeat-tiled.mlir --ggml-symbolize-shapes | FileCheck %s --check-prefix=REPEAT-TILED
+// RUN: hip-mlir-opt %t/cont-kept.mlir --ggml-symbolize-shapes | FileCheck %s --check-prefix=CONT-KEPT
+// RUN: hip-mlir-opt %t/cont-read.mlir --ggml-symbolize-shapes | FileCheck %s --check-prefix=CONT-READ
 // RUN: hip-mlir-opt %t/permuted-free.mlir --ggml-symbolize-shapes | FileCheck %s --check-prefix=PERMUTED-FREE
 // RUN: hip-mlir-opt %t/reshape-two.mlir --ggml-symbolize-shapes | FileCheck %s --check-prefix=RESHAPE-TWO
 // RUN: hip-mlir-opt %t/unit-axis.mlir --ggml-symbolize-shapes | FileCheck %s --check-prefix=UNIT-AXIS
@@ -551,6 +554,95 @@ func.func @main_graph(%table: tensor<1x1x5x4xf32, #table> {
     ggml.value_id = 4 : i64
   } : (tensor<1x1x1x4xf32, #row>, tensor<1x1x1x4xf32, #row>) -> tensor<1x1x1x4xf32, #row>
   return %product : tensor<1x1x1x4xf32, #row>
+}
+}
+
+//--- repeat-tiled.mlir
+// A row of a guessed extent the capture saw tiled into a block (a step's one
+// row repeated as the block's rows): the block's rows are a size of their
+// own, not the guess, and the block read as one row of all its elements
+// holds.
+
+// REPEAT-TILED: ggml.inferred = {g0 = "g0"}
+// REPEAT-TILED: ggml.repeat
+// REPEAT-TILED-SAME: -> tensor<1x1x16x4xf32
+
+#row = #ggml.layout<ne = [4, 1, 1, 1], nb = [4, 16, 16, 16], offset = 0>
+#block = #ggml.layout<ne = [4, 16, 1, 1], nb = [4, 16, 256, 256], offset = 0>
+#flat = #ggml.layout<ne = [64, 1, 1, 1], nb = [4, 256, 256, 256], offset = 0>
+
+module attributes {ggml.infer_symbols, ggml.symbols = [
+    {name = "g0", inputs = [{input = "x", dimension = 1 : i64}]}]} {
+func.func @main_graph(%x: tensor<1x1x1x4xf32, #row> {
+      ggml.source_name = "x", ggml.value_id = 0 : i64})
+    -> tensor<1x1x1x64xf32, #flat> {
+  %t = "ggml.repeat"(%x) {ggml.value_id = 1 : i64}
+    : (tensor<1x1x1x4xf32, #row>) -> tensor<1x1x16x4xf32, #block>
+  %r = "ggml.reshape"(%t) {ggml.value_id = 2 : i64}
+    : (tensor<1x1x16x4xf32, #block>) -> tensor<1x1x1x64xf32, #flat>
+  return %r : tensor<1x1x1x64xf32, #flat>
+}
+}
+
+//--- cont-kept.mlir
+// A contiguous copy of a transposed window (llama.cpp's convolution input:
+// the carried columns and the step's, channels first) that nothing reading it
+// decides: redrawn from its source, whose boundaries it keeps.
+
+// CONT-KEPT-DAG: #[[COLUMNS:layout[0-9]*]] = #ggml.layout<ne = [1*tokens + 1, 8, 1, 1], nb = [4, 4*tokens + 4,
+// CONT-KEPT: ggml.cont
+// CONT-KEPT-SAME: -> tensor<1x1x8x?xf32, #[[COLUMNS]]>
+
+#rows = #ggml.layout<ne = [8, 3, 1, 1], nb = [4, 32, 96, 96], offset = 0>
+#one = #ggml.layout<ne = [8, 1, 1, 1], nb = [4, 32, 32, 32], offset = 0>
+#all = #ggml.layout<ne = [8, 4, 1, 1], nb = [4, 32, 128, 128], offset = 0>
+#cols = #ggml.layout<ne = [4, 8, 1, 1], nb = [32, 4, 128, 128], offset = 0>
+#dense = #ggml.layout<ne = [4, 8, 1, 1], nb = [4, 16, 128, 128], offset = 0>
+
+module attributes {ggml.symbols = [
+    {name = "tokens", inputs = [{input = "rows", dimension = 1 : i64}]}]} {
+func.func @main_graph(%rows: tensor<1x1x3x8xf32, #rows> {
+      ggml.source_name = "rows", ggml.value_id = 0 : i64},
+    %x: tensor<1x1x1x8xf32, #one> {
+      ggml.source_name = "x", ggml.value_id = 1 : i64})
+    -> tensor<1x1x8x4xf32, #dense> {
+  %a = "ggml.concat"(%rows, %x) {dimension = 1 : i64, ggml.value_id = 2 : i64}
+    : (tensor<1x1x3x8xf32, #rows>, tensor<1x1x1x8xf32, #one>) -> tensor<1x1x4x8xf32, #all>
+  %p = "ggml.permute"(%a) {axes = [1, 0, 2, 3], ggml.value_id = 3 : i64}
+    : (tensor<1x1x4x8xf32, #all>) -> tensor<1x1x8x4xf32, #cols>
+  %c = "ggml.cont"(%p) {ggml.value_id = 4 : i64}
+    : (tensor<1x1x8x4xf32, #cols>) -> tensor<1x1x8x4xf32, #dense>
+  return %c : tensor<1x1x8x4xf32, #dense>
+}
+}
+
+//--- cont-read.mlir
+// A contiguous copy the capture saw as its source's numbers, [4, 4], but
+// whose extents its reader decides: a convolution's input has the kernel's
+// channels, so the copy is [tokens, 4] (ggml_cont_2d's, not ggml_cont's),
+// and the tokens stay the request's.
+
+// CONT-READ-DAG: #[[SOURCE:layout[0-9]*]] = #ggml.layout<ne = [4, 1*tokens, 1, 1]
+// CONT-READ-DAG: #[[CONTIG:layout[0-9]*]] = #ggml.layout<ne = [1*tokens, 4, 1, 1]
+// CONT-READ: ggml.cont {{.*}} -> tensor<1x1x4x?xf32, #[[CONTIG]]>
+
+#x = #ggml.layout<ne = [4, 4, 1, 1], nb = [4, 16, 64, 64], offset = 0>
+#c = #ggml.layout<ne = [4, 4, 1, 1], nb = [4, 16, 64, 64], offset = 0>
+#k = #ggml.layout<ne = [3, 4, 1, 1], nb = [4, 12, 48, 48], offset = 0>
+#y = #ggml.layout<ne = [4, 2, 1, 1], nb = [4, 16, 32, 32], offset = 0>
+
+module attributes {ggml.symbols = [
+    {name = "tokens", inputs = [{input = "x", dimension = 1 : i64}]}]} {
+func.func @main_graph(%x: tensor<1x1x4x4xf32, #x> {
+      ggml.source_name = "x", ggml.value_id = 0 : i64},
+    %k: tensor<1x1x4x3xf32, #k> {
+      ggml.source_name = "k", ggml.value_id = 1 : i64})
+    -> tensor<1x1x2x4xf32, #y> {
+  %c = "ggml.cont"(%x) {ggml.value_id = 2 : i64}
+    : (tensor<1x1x4x4xf32, #x>) -> tensor<1x1x4x4xf32, #c>
+  %y = "ggml.ssm_conv"(%c, %k) {ggml.value_id = 3 : i64}
+    : (tensor<1x1x4x4xf32, #c>, tensor<1x1x4x3xf32, #k>) -> tensor<1x1x2x4xf32, #y>
+  return %y : tensor<1x1x2x4xf32, #y>
 }
 }
 

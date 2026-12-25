@@ -286,7 +286,8 @@ broadcast (the one row of logits a step asks for is a symbol at one).
 `ggml-symbolize-shapes` derives the split with the guesses, and each length and
 start of its views, as unknowns: the operations' shape rules carry them to
 their results, and what the operations require is equations an integer solver
-eliminates (`ShapeSolver.h`) - a product's shared dimension, the keys as many
+eliminates (`ShapeSolver.h`) - a product's shared dimension, a convolution's
+channels, the keys as many
 as the mask is wide and its rows a query each, a position per token, a written
 row per index, elementwise operands alike, a reshape's elements, and a view
 that reached its source's end in the capture reaching it at every size (a row's
@@ -303,8 +304,14 @@ that the capture saw equal to the step's tokens, fewer than the slots, is the
 tokens (as many as the slots, the views reaching their ends make it the slots).
 Steps of two tokens to one fewer than the slots are then one dynamic-shape
 code, and steps of as many or more - a whole speculative step, a prompt -
-another. A product of two unknowns a rule makes (a head's width times the
-heads) is an unknown of its own until its factors are numbers. Inputs whose
+another. A `CONT` records where its boundaries ended up but not how they were
+drawn (`ggml_cont` and `ggml_cont_2d` to `_4d` are one operation): where what
+reads it decides its extents - a convolution's input has the kernel's
+channels - they are unknowns of their own, as many elements as its source,
+which those readers solve; a first pass of the rounds, nothing pinned, finds
+which are. The others are redrawn from the source as a reshape is. A product
+of two unknowns a rule makes (a head's width times the heads) is an unknown
+of its own until its factors are numbers. Inputs whose
 product is a number (a head's width times the heads) are that number - but a
 reshape's run of whole extents, two or more of them varying, merged into one
 (an image's columns and rows of patches as its tokens) is their product, which
