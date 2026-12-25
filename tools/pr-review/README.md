@@ -54,9 +54,11 @@ node --test tools/pr-review/tests/approval-current.test.js
 merge queue entries without a write token. `transform-review.yml` runs on
 the default branch, reads current GitHub metadata and posts the status on
 the PR head or the queue commit. It never reads artifacts or runs PR code.
-If all open PRs at that head target other branches, it posts no status.
-Retargeting a stacked PR to `main` triggers a fresh evaluation, even when
-the head commit stays the same.
+If all open PRs at that head target other branches (and are not part of a
+GitHub stack rooted at `main`), it posts no status. PRs in a native GitHub
+stack rooted at `main` are evaluated at every layer so approved stacked PRs
+can enter the merge queue together. Retargeting an unstacked PR to `main`
+triggers a fresh evaluation, even when the head commit stays the same.
 
 The queue lookup assumes the current single-PR merge group limit; revisit
 it before increasing that limit. If a lookup fails, the status cannot pass.
