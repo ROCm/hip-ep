@@ -36,6 +36,10 @@ on:
           success without running the models.
         type: boolean
         default: true
+      board_queue_attempt:
+        description: See windows-gpu-test.yml.
+        type: string
+        default: ""
       priority:
         description: Use Strix-PQ for a pull request labelled ci-priority.
         type: boolean
@@ -55,7 +59,9 @@ permissions:
 jobs:
   performance:
     if: ${{ !inputs.docs_only && inputs.rmt_changed && github.event_name != 'merge_group' }}
-    runs-on: &rmt_runner ${{ inputs.priority && 'Strix-PQ' || 'Strix' }}
+    # A ci-priority pull request uses Strix-PQ; otherwise the board queue
+    # routes the job when board_queue_attempt is the current run attempt.
+    runs-on: &rmt_runner ${{ inputs.priority && 'Strix-PQ' || (inputs.board_queue_attempt == format('{0}', github.run_attempt) && format('hipboard-Strix-{0}-{1}-rmt_performance', github.run_id, github.run_attempt)) || 'Strix' }}
     timeout-minutes: 120
     outputs:
       complete: ${{ steps.perf.outputs.complete == 'true' && !contains(steps.*.outcome, 'failure') }}
