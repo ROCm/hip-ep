@@ -142,9 +142,16 @@ struct SsmConvToHip final : OpRewritePattern<ggml::SsmConvOp> {
   }
 };
 
+/// keep_replayed, when the rule keeps the state its replay leaves.
+static UnitAttr keepReplayed(ggml::GatedDeltaNetOp op,
+                             PatternRewriter &rewriter) {
+  return op.hasReplay() && op.getKeepReplayed() != 0 ? rewriter.getUnitAttr()
+                                                     : UnitAttr();
+}
+
 /// GGML's GATED_DELTA_NET, as hip.gated_delta_net_ggml: the packed result's
 /// rows, B * T attention rows and K * D * B state rows, from the value's
-/// sequences and tokens.
+/// sequences and tokens, a replay's pending tokens run first.
 struct GatedDeltaNetToHip final : OpRewritePattern<ggml::GatedDeltaNetOp> {
   using OpRewritePattern::OpRewritePattern;
 
@@ -185,8 +192,8 @@ struct GatedDeltaNetToHip final : OpRewritePattern<ggml::GatedDeltaNetOp> {
     auto lowered = hip::GatedDeltaNetGgmlOp::create(
         rewriter, loc, TypeRange{resultType}, *context, op.getQuery(),
         op.getKey(), op.getValue(), op.getDecay(), op.getBeta(), op.getState(),
-        /*replay=*/ValueRange{}, init, rewriter.getI64IntegerAttr(snapshots),
-        /*keep_replayed=*/UnitAttr());
+        op.getReplay(), init, rewriter.getI64IntegerAttr(snapshots),
+        keepReplayed(op, rewriter));
     copyGgmlResultProvenanceAttrs(op, lowered);
     lowered->setAttr("ggml.contiguous", rewriter.getBoolAttr(true));
     rewriter.replaceOp(op, lowered.getResultTensors());
@@ -198,6 +205,7 @@ static bool isScaledShapeExpr(Attribute attribute, Attribute of, int64_t scale);
 static std::optional<int64_t> constantShapeExpr(Attribute attribute);
 static Value throughReshapes(Value value);
 static bool isWholeOf(Value value, Value cache);
+static Value singleSlotCacheRead(Value value, int64_t elements);
 
 /// GGML's SSM_SCAN with one decay a head and one state snapshot (Mamba-2
 /// without speculative decoding's rollback): hip.ssm_scan into the packed
@@ -610,11 +618,11 @@ struct GatedDeltaNetIntoCache final : OpRewritePattern<ggml::GatedDeltaNetOp> {
     auto lowered = hip::GatedDeltaNetGgmlCacheOp::create(
         rewriter, loc, TypeRange{resultType, cacheType}, *context,
         op.getQuery(), op.getKey(), op.getValue(), op.getDecay(), op.getBeta(),
-        op.getState(), /*replay=*/ValueRange{}, copied,
-        ValueRange{init, cacheInit}, rewriter.getI64IntegerAttr(snapshots),
+        op.getState(), op.getReplay(), copied, ValueRange{init, cacheInit},
+        rewriter.getI64IntegerAttr(snapshots),
         rewriter.getI64IntegerAttr(*firstByte / 4),
         rewriter.getI64IntegerAttr(*strideBytes / 4),
-        /*keep_replayed=*/UnitAttr());
+        keepReplayed(op, rewriter));
     copyGgmlResultProvenanceAttrs(op, lowered);
     lowered->setAttr("ggml.contiguous", rewriter.getBoolAttr(true));
     // The cache result is the publication's.
@@ -665,9 +673,60 @@ static bool isWholeOf(Value value, Value cache) {
   }
 }
 
+/// The copy of the state a GATED_DELTA_NET of one sequence makes over all of
+/// `cache`: the result read through views alone, of its attention rows (at
+/// offset zero) and of the one state after them (`tokens` rows on), which
+/// only that copy reads. Sets `states` to the state's view.
+static ggml::CpyOp stateCopyOverCache(ggml::GatedDeltaNetOp op, Value cache,
+                                      Attribute tokens, ggml::ViewOp &states) {
+  auto valueType = cast<RankedTensorType>(op.getValue().getType());
+  const int64_t heads = valueType.getDimSize(2);
+  const int64_t width = valueType.getDimSize(3);
+  states = {};
+  for (Operation *user : op->getUsers()) {
+    auto view = dyn_cast<ggml::ViewOp>(user);
+    if (!view)
+      return {};
+    Attribute offset = getConvertedGgmlOffset(view.getResult());
+    if (!offset)
+      return {};
+    if (constantShapeExpr(offset) == 0) {
+      // The attention's rows alone.
+      bool attention = deriveConvertedContiguity(view.getResult()) ==
+                       ggml::Contiguity::Dense;
+      for (int64_t dimension : llvm::seq<int64_t>(0, 4))
+        attention = attention &&
+                    haveEquivalentGgmlDimensionExtent(
+                        view.getResult(), dimension, op.getValue(), dimension);
+      if (!attention)
+        return {};
+      continue;
+    }
+    if (states || !isScaledShapeExpr(offset, tokens, heads * width * 4))
+      return {};
+    states = view;
+  }
+  auto statesType =
+      states ? dyn_cast<RankedTensorType>(states.getResult().getType())
+             : RankedTensorType{};
+  if (!statesType || !statesType.hasStaticShape() ||
+      statesType.getNumElements() != heads * width * width ||
+      deriveConvertedContiguity(states.getResult()) !=
+          ggml::Contiguity::Dense ||
+      !states->hasOneUse())
+    return {};
+  auto copy = dyn_cast<ggml::CpyOp>(*states->getUsers().begin());
+  if (!copy || copy.getSource() != states.getResult() ||
+      copy.getImplicitDestination() || !copy.getDestination() ||
+      !isWholeOf(copy.getDestination(), cache) ||
+      copy.getResult().getType() != copy.getDestination().getType())
+    return {};
+  return copy;
+}
+
 /// GGML's GATED_DELTA_NET of one sequence whose recurrent state lives in a
 /// cache of that one slot (llama.cpp's recurrent memory of a single
-/// sequence), read through GET_ROWS and written back by a copy:
+/// sequence), read through GET_ROWS (or whole) and written back by a copy:
 ///
 ///   %s = reshape(view(get_rows(%cache, %ids)))   the slot (%ids can only be 0)
 ///   %r = gated_delta_net ..., %s
@@ -676,6 +735,8 @@ static bool isWholeOf(Value value, Value cache) {
 /// as hip.gated_delta_net_ggml_cache reading the state from the cache and
 /// writing the new one over it: no gathered copy of the state, no copy back.
 /// Each thread of the rule reads its part of the state before it writes it.
+/// A replay of pending tokens (speculative decoding's) runs in the same rule;
+/// kept, the state it leaves is the one written.
 struct GatedDeltaNetStateInPlace final
     : OpRewritePattern<ggml::GatedDeltaNetOp> {
   GatedDeltaNetStateInPlace(MLIRContext *context)
@@ -696,66 +757,18 @@ struct GatedDeltaNetStateInPlace final
     if (!tokens)
       return failure();
 
-    // The state read: the first row GET_ROWS takes of a one-row cache.
-    auto stateView =
-        throughReshapes(op.getState()).getDefiningOp<ggml::ViewOp>();
-    auto rows = stateView
-                    ? stateView.getInput().getDefiningOp<ggml::GetRowsOp>()
-                    : ggml::GetRowsOp{};
-    if (!rows || !rows->hasOneUse() || !stateView->hasOneUse())
+    // The state read: the first row GET_ROWS takes of a one-row cache, or
+    // the cache read whole.
+    Value cache = singleSlotCacheRead(op.getState(), stateElements);
+    if (!cache)
       return failure();
-    Value cache = throughReshapes(rows.getData());
-    auto cacheType = dyn_cast<RankedTensorType>(cache.getType());
-    Attribute viewOffset = getConvertedGgmlOffset(stateView.getResult());
-    Attribute cacheOffset = getConvertedGgmlOffset(cache);
-    if (!isa<BlockArgument>(cache) || !cacheType ||
-        !cacheType.hasStaticShape() || !cacheType.getElementType().isF32() ||
-        cacheType.getNumElements() != stateElements || !viewOffset ||
-        constantShapeExpr(viewOffset) != 0 || !cacheOffset ||
-        constantShapeExpr(cacheOffset) != 0 ||
-        deriveConvertedContiguity(cache) != ggml::Contiguity::Dense)
-      return failure();
+    auto cacheType = cast<RankedTensorType>(cache.getType());
 
     // The state written: the views of the result are the attention's and the
     // state's, copied over all of the cache.
     ggml::ViewOp states;
-    for (Operation *user : op->getUsers()) {
-      auto view = dyn_cast<ggml::ViewOp>(user);
-      if (!view)
-        return failure();
-      Attribute offset = getConvertedGgmlOffset(view.getResult());
-      if (!offset)
-        return failure();
-      if (constantShapeExpr(offset) == 0) {
-        // The attention's rows alone.
-        bool attention = deriveConvertedContiguity(view.getResult()) ==
-                         ggml::Contiguity::Dense;
-        for (int64_t dimension : llvm::seq<int64_t>(0, 4))
-          attention = attention && haveEquivalentGgmlDimensionExtent(
-                                       view.getResult(), dimension,
-                                       op.getValue(), dimension);
-        if (!attention)
-          return failure();
-        continue;
-      }
-      if (states || !isScaledShapeExpr(offset, tokens, heads * width * 4))
-        return failure();
-      states = view;
-    }
-    auto statesType =
-        states ? dyn_cast<RankedTensorType>(states.getResult().getType())
-               : RankedTensorType{};
-    if (!statesType || !statesType.hasStaticShape() ||
-        statesType.getNumElements() != stateElements ||
-        deriveConvertedContiguity(states.getResult()) !=
-            ggml::Contiguity::Dense ||
-        !states->hasOneUse())
-      return failure();
-    auto copy = dyn_cast<ggml::CpyOp>(*states->getUsers().begin());
-    if (!copy || copy.getSource() != states.getResult() ||
-        copy.getImplicitDestination() || !copy.getDestination() ||
-        !isWholeOf(copy.getDestination(), cache) ||
-        copy.getResult().getType() != copy.getDestination().getType())
+    ggml::CpyOp copy = stateCopyOverCache(op, cache, tokens, states);
+    if (!copy)
       return failure();
 
     FailureOr<Value> context = getHipContext(op, rewriter);
@@ -785,10 +798,9 @@ struct GatedDeltaNetStateInPlace final
     auto lowered = hip::GatedDeltaNetGgmlCacheOp::create(
         rewriter, loc, TypeRange{resultType, cacheType}, *context,
         op.getQuery(), op.getKey(), op.getValue(), op.getDecay(), op.getBeta(),
-        state, /*replay=*/ValueRange{}, /*cache=*/Value(),
-        ValueRange{init, cacheInit}, rewriter.getI64IntegerAttr(1),
-        rewriter.getI64IntegerAttr(0), rewriter.getI64IntegerAttr(0),
-        /*keep_replayed=*/UnitAttr());
+        state, op.getReplay(), /*cache=*/Value(), ValueRange{init, cacheInit},
+        rewriter.getI64IntegerAttr(1), rewriter.getI64IntegerAttr(0),
+        rewriter.getI64IntegerAttr(0), keepReplayed(op, rewriter));
     copyGgmlResultProvenanceAttrs(op, lowered);
     lowered->setAttr("ggml.contiguous", rewriter.getBoolAttr(true));
     for (StringRef name :
@@ -1167,6 +1179,9 @@ struct GatedDeltaNetPacked final : OpRewritePattern<ggml::GatedDeltaNetOp> {
         ShapedType::isDynamic(width) || ShapedType::isDynamic(queryHeads) ||
         heads % queryHeads != 0 || (width != 64 && width != 128) ||
         op.getStateSnapshotCount() != 1)
+      return failure();
+    // A replay of pending tokens: the packed rule does not run one.
+    if (op.hasReplay())
       return failure();
     const int64_t stateElements = heads * width * width;
     Attribute tokens = getGgmlDimensionExpression(op.getValue(), 1, 4);

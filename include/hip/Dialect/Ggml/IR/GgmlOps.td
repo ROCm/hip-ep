@@ -796,8 +796,8 @@ def Ggml_SsmScanOp : Ggml_Op<"ssm_scan", [Pure]> {
 def Ggml_GatedDeltaNetOp : Ggml_Op<"gated_delta_net", [Pure]> {
   let summary = "Gated delta rule recurrent attention";
   let description = [{
-    GGML's GATED_DELTA_NET (`ggml_gated_delta_net`). Per value head h of a
-    state S (S[v][k], each row a value channel), for each token:
+    GGML's GATED_DELTA_NET (`ggml_gated_delta_net_ext`). Per value head h of
+    a state S (S[v][k], each row a value channel), for each token:
     S = exp(g) S; S += k (x) beta (v - S k); out = S q / sqrt(Sv). Query
     and key heads repeat over the value heads (head h reads h mod their
     count).
@@ -805,6 +805,13 @@ def Ggml_GatedDeltaNetOp : Ggml_Op<"gated_delta_net", [Pure]> {
     then `state_snapshot_count` states of every sequence, the newest first
     (slot i the state i tokens back; slots past the step's tokens are not
     written).
+
+    With a `replay` (speculative decoding's rollback: GGML's pending keys
+    [Sk, Hk, P, B], pending values [Sv, H, P, B], their gates then betas
+    [1, H, 2 P, B], and the counts I32 [B]), the first counts[b] of the
+    `replay_tokens` (P) pending tokens of sequence b run first, from the
+    state. The state the result holds is then the state after the replay
+    when `keep_replayed` is set, else the final one; one snapshot.
   }];
   let arguments = (ins
     AnyRankedTensor:$query,
@@ -813,17 +820,29 @@ def Ggml_GatedDeltaNetOp : Ggml_Op<"gated_delta_net", [Pure]> {
     AnyRankedTensor:$decay,
     AnyRankedTensor:$beta,
     AnyRankedTensor:$state,
-    I64Attr:$state_snapshot_count
+    Variadic<AnyRankedTensor>:$replay,
+    I64Attr:$state_snapshot_count,
+    DefaultValuedAttr<I64Attr, "0">:$replay_tokens,
+    DefaultValuedAttr<I64Attr, "0">:$keep_replayed
   );
   let results = (outs AnyRankedTensor:$result);
   let extraClassDeclaration = [{
     void constrainOperands(::mlir::ggml::ShapeConstraints &constraints);
+    /// Whether the pending tokens of a replay run first.
+    bool hasReplay() { return !getReplay().empty(); }
+    ::mlir::Value getPendingKeys() { return getReplay()[0]; }
+    ::mlir::Value getPendingValues() { return getReplay()[1]; }
+    ::mlir::Value getPendingGates() { return getReplay()[2]; }
+    ::mlir::Value getPendingCounts() { return getReplay()[3]; }
+    ::mlir::LogicalResult verifyReplay();
   }];
 
   let ggmlOperation = "GATED_DELTA_NET";
   let ggmlParameters = "GatedDeltaNetParameters";
   let ggmlSources = [
-    FromI32<"state_snapshot_count", 0, "stateSnapshotCount">
+    FromI32<"state_snapshot_count", 0, "stateSnapshotCount">,
+    FromI32<"replay_tokens", 1, "replayTokens">,
+    FromI32<"keep_replayed", 2, "keepReplayed">
   ];
 }
 

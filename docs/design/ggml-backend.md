@@ -55,8 +55,9 @@ operations. A `MUL_MAT`'s or `MUL_MAT_ID`'s quantization scales (dense F32)
 are read by the emitter: the weight's multiplies the product - an expert's
 scale picked by each route's expert, as GGML's `GET_ROWS` of it - and the
 input's, which cancels, is left out. No lowering reads a `FLASH_ATTN_EXT`'s
-bias or a `GATED_DELTA_NET`'s replay of pending tokens, and the library
-refuses a node that has one.
+bias, and the library refuses a node that has one; a `GATED_DELTA_NET`'s
+replay of pending tokens (`ggml_gated_delta_net_ext`, F32 pending rows and
+I32 counts) is read.
 
 llama.cpp, from the AMD-Ecosystem fork's `ggml-hipep` branch, finds the
 library with `find_package(hipep_backend)` and includes `hipep_backend.h`
@@ -107,8 +108,9 @@ sorting each row whole; as many as the row, each row's indices), `SUM_ROWS`,
 `ADD_ID`, `PAD` (zeros; llama.cpp's backend sampling pads the logits by a row)
 and `REPEAT` (also of one to the step's rows); and hybrid models' recurrent
 layers (Qwen3.5/3.6, Mamba-2): `SSM_CONV`, `GATED_DELTA_NET` (a gate per value
-head), `SSM_SCAN` (one decay a head, states of up to 256), `UNARY` (SiLU,
-sigmoid, softplus, exp, neg, tanh, abs, sign, ReLU, GELU, floor, ceil), `CONT`,
+head; speculative decoding's replay of pending tokens), `SSM_SCAN` (one decay
+a head, states of up to 256), `UNARY` (SiLU, sigmoid, softplus, exp, neg, tanh,
+abs, sign, ReLU, GELU, floor, ceil), `CONT`,
 `CPY`, `FILL` (F32 or F16), `CONCAT` and `ARANGE`, their states updated in
 place; and `SQR`, `SQRT`, `LOG` and `POOL_1D` (windows that tile a row:
 attention temperature tuning, a squared ReLU); and vision encoders' `NORM`
@@ -264,7 +266,13 @@ caches from attention over a single cache.
    and then copied; a one-slot cache's (one sequence, no rollback) is read
    and written in place, and one sequence's rule over the packed rows of
    its convolution (q, k and v heads of one row, the gate and beta of their
-   projections' columns) is `hip.gated_delta_net_ggml_packed`. A
+   projections' columns) is `hip.gated_delta_net_ggml_packed`. A rule that
+   replays pending tokens first (llama.cpp's speculative decoding keeps the
+   inputs of tokens it may roll back, not their states) runs them in the same
+   kernel, before the step's: the state is read once and one state is
+   written, the one the replay leaves when it is kept (the step's tokens then
+   give their attention alone), else the step's; from a one-slot cache, over
+   the cache's memory. A
    convolution of one sequence (`SSM_CONV`) with its state carried in a
    cache is `hip.ssm_conv_ggml_cache`, which reads the state's columns and
    a projection's columns (Mamba-2's xBC, with its bias) in place and writes
