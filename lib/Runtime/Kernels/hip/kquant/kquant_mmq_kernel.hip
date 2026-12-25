@@ -25,9 +25,11 @@ namespace {
 constexpr int kMaximumCachedDevices = 16;
 // A dense product of up to eight rows goes to MMVQ (hip_kquant_matmul_q8_1),
 // whose few-row kernel decodes each weight group once for all the rows and
-// streams the weights faster than MMQ's tiles there on gfx1151; up to eight
-// tokens' routed products too, as in llama.cpp.
+// streams the weights faster than MMQ's tiles there on gfx1151.
 constexpr int64_t kMinInputRows = 9;
+// Up to eight tokens' routed products go to MMVQ, as in llama.cpp; and those
+// its few-token kernel takes (hip_kquant_mul_mat_id_rows_is_supported).
+constexpr int64_t kMinRoutedRows = 9;
 // hip_kquant_mmq_parts_from_q8_1's parts, as hip_kquant_matmul_q8_1_parts'.
 constexpr int kMaxMmqParts = 4;
 
@@ -817,7 +819,9 @@ extern "C" int hip_kquant_mmq_moe_is_supported(int64_t token_count,
                                                int64_t K, int format_id) {
   const int64_t rows = token_count * selected_experts;
   // The grid spans every expert's column tiles, of 16 rows at the narrowest.
-  if (token_count < kMinInputRows || selected_experts <= 0 ||
+  if (token_count < kMinRoutedRows || selected_experts <= 0 ||
+      hip_kquant_mul_mat_id_rows_is_supported(token_count, selected_experts,
+                                              expert_count) ||
       expert_count <= 0 || rows > std::numeric_limits<int>::max() / 2 ||
       (rows + 15) / 16 + expert_count > 65535)
     return 0;
@@ -828,7 +832,7 @@ extern "C" int hip_kquant_mmq_moe_is_supported(int64_t token_count,
   // llama.cpp does on RDNA 3; any width runs any row count.
   if (!hip_kquant_mmq_is_supported(
           std::max<int64_t>((rows + expert_count - 1) / expert_count,
-                            kMinInputRows),
+                            kMinRoutedRows),
           N, K, 1, format_id))
     return 0;
   // That check bounds one expert's columns and matrix; mmqKernel indexes the
@@ -911,7 +915,7 @@ MmqProblem routedProblem(const void *workspace, const void *packed_weights,
   problem.channels = static_cast<int>(expert_count);
   problem.weightChannelStride = N * (K / kquant_mmq::blockValues(format_id));
   problem.columnsForTile = static_cast<int>(std::max<int64_t>(
-      (rows + expert_count - 1) / expert_count, kMinInputRows));
+      (rows + expert_count - 1) / expert_count, kMinRoutedRows));
   return problem;
 }
 

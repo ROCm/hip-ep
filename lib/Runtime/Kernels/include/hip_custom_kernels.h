@@ -5876,6 +5876,16 @@ HIP_KERNEL_API int hip_kquant_mul_mat_id_q8_1(
     int64_t expert_count, int64_t N, int64_t K, int format_id,
     void *device_error_flag);
 
+/* Whether hip_kquant_mul_mat_id_q8_1 and _glu_q8_1 take token_count tokens of
+ * selected_experts routes over expert_count experts expert by expert (on a
+ * 32-lane wave, up to eight tokens, or up to sixteen with a route an expert
+ * at most on average): each expert's matrix read once for all the routes
+ * to it, where otherwise each route reads its expert's. With weights aligned
+ * for its loads (16 bytes for Q4_K and Q5_K) they do. The routed MMQ entry
+ * points refuse what these take. */
+HIP_KERNEL_API int hip_kquant_mul_mat_id_rows_is_supported(
+    int64_t token_count, int64_t selected_experts, int64_t expert_count);
+
 
 /* Each token's S routes (activations [T, S, K]) by their experts, plus the
  * expert's `bias` row [E, N] when not null, each times route_weights [T, S]

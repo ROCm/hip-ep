@@ -497,6 +497,18 @@ up projections of `hip.kquant_swiglu_q8_1` one pass that writes their GLU (two
 columns a lane group for Q4_K and Q5_K, one for the formats decoded word by
 word); their Q8_1 output is quantized after them.
 
+A few tokens' routed products run expert by expert
+(`kquantMulMatIdRowsKernel`; up to eight tokens, or up to sixteen while the
+experts have a route each at most on average,
+`hip_kquant_mul_mat_id_rows_is_supported`): the blocks of a route run when it
+is its expert's first, gather all the expert's routes and decode each weight
+group once for four of them at a time. An expert's matrix is read once
+however many of the step's tokens chose it, where a route each reads it once a
+route; a GLU's gate and up are one pass, and a weighted sum's routes go to
+scratch, then `hip_kquant_moe_weighted_sum_f32` (but up to eight tokens with a
+Q8_0 shared expert, whose down projection the per-route kernel makes in its
+own pass). Past that MMQ takes them, over expert-sorted rows.
+
 For a prompt, a `hip.kquant_swiglu_q8_1`'s gate and up projections are one MMQ
 pass where a tile divides their rows (`hip_kquant_mmq_glu_from_q8_1`, and for
 the routed experts' `hip_kquant_mmq_moe_glu`): a tile's first half of rows are
