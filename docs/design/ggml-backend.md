@@ -50,9 +50,12 @@ type numbers, which GGUF files store, the bytes a block of each type takes,
 and where each operation keeps its parameters (`GgmlOps.td`) - are written
 down in hip-ep (`GgmlTensor.h`, `GgmlBlockLayout.h`). Parameters are read as
 ggml 1.0 lays them out, which ggml 1.3 keeps; the library refuses a
-description of any other ggml minor version. ggml 1.3 adds sources that no
-lowering reads (a `MUL_MAT`'s or `MUL_MAT_ID`'s scales, a `FLASH_ATTN_EXT`'s
-bias, a `GATED_DELTA_NET`'s replay of pending tokens), and the library
+description of any other ggml minor version. ggml 1.3 adds sources to some
+operations. A `MUL_MAT`'s or `MUL_MAT_ID`'s quantization scales (dense F32)
+are read by the emitter: the weight's multiplies the product - an expert's
+scale picked by each route's expert, as GGML's `GET_ROWS` of it - and the
+input's, which cancels, is left out. No lowering reads a `FLASH_ATTN_EXT`'s
+bias or a `GATED_DELTA_NET`'s replay of pending tokens, and the library
 refuses a node that has one.
 
 llama.cpp, from the AMD-Ecosystem fork's `ggml-hipep` branch, finds the
@@ -417,7 +420,7 @@ kernels (`lib/Runtime/Kernels/hip/kquant`, `token_major_gqa`,
 | `hip.kquant_mul_mat_id_weighted_sum_q8_1` | the experts' down projections and biases summed by the routes' weights, plus a shared expert's output - or its down projection (Q8_0), made here |
 | `hip.row_program` | a chain of row-wise ops - RMS and mean-centred norms, products by weight vectors and scalars, sums of rows, GELU, F32, F16 and Q8_1 stores, F32 or F16 rows read - in one launch, the rows in registers throughout |
 | `hip.prefetch` | a projection's leading weights read into the last-level cache on a side stream while latency-bound work runs (read-only buffer from GGML conversion) |
-| `hip.token_major_gqa` | grouped-query attention over a token-major F16 KV cache under an additive mask, with attention sinks, its values the cache's or the keys' first columns (llama.cpp's tile kernel, or the matrix-core kernel - for prompts, and for a decode step of many query heads a key head with its keys split over blocks) |
+| `hip.token_major_gqa` | grouped-query attention over a token-major F16 KV cache under an additive mask, with attention sinks, its values the cache's or the keys' first columns (the matrix-core kernel for prompts and for a decode step of many query heads a key head, its keys split over blocks; a streaming decode kernel for other decode steps of keys and values of one width - blocks of contiguous cache rows of every KV head, read a stage ahead, stages the mask hides skipped; llama.cpp's tile kernel for the rest) |
 | `hip.set_rows` | rows written into a cache or state at row indices, rounded to its type as they are written, and rotated first when a RoPE's only reader is the write (a key cache's update); a state written twice in one step is written in place, and rows gathered from a range of its columns are gathered whole, so no step copies a state |
 | `hip.head_norm_rope` | each attention head of a row RMS-normalized, rotated as `hip.rope` rotates it and scaled, in one pass (a query's preparation for attention) |
 | `hip.ssm_scan` | a Mamba-2 layer's selective state-space scan (GGML's SSM_SCAN, one decay a head): the outputs, then each sequence's final state (or the states over the cache they were read from), with D x and dt's bias added on the way |

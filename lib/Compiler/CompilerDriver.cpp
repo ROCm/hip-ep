@@ -10,6 +10,8 @@
 #include "hip/Dialect/Hip/Transforms/Passes.h"
 #include "hip/Dialect/Hip/Transforms/Pipelines.h"
 #include "hip/InitAllPasses.h"
+#include "hip/RocMlir/Transforms/Passes.h"
+#include "hip/RocMlir/Transforms/Pipelines.h"
 #include "hip/Support/DiskFileSystem.h"
 #include "llvm/ADT/StringExtras.h"
 
@@ -206,6 +208,13 @@ void dumpModuleText(mlir::ModuleOp module, llvm::StringRef label,
 #endif
 
 #ifdef ENABLE_ROCMLIRTRITON
+// HIPDNN_EP_ROCMLIR_CHANNELS_LAST for this compile. Unset or empty is off
+// (hip_value_is_on).
+mlir::hip::RocMlirChannelsLastSetting channelsLastSetting() {
+  return mlir::hip::parseRocMlirChannelsLastSetting(
+      hip_get_env("HIPDNN_EP_ROCMLIR_CHANNELS_LAST"));
+}
+
 // The Winograd kernels exist for gfx1151, gfx117x and the gfx12 family only
 // (winogradKernelSupportsArch).
 // HIPDNN_EP_WINOGRAD unset: on for gfx1151; 0 / off: off; anything else: on
@@ -298,6 +307,12 @@ std::string rocMlirArtifactTargetFor(const RocMlirSettings &settings,
     // different artifact.
     if (!target.empty() && winogradRequested(mlir::hip::resolveRocMlirArch()))
       target += "+winograd";
+    // The channels-last layout changes kernel signatures and filters, so
+    // each setting is its own artifact. Off adds nothing.
+    const mlir::hip::RocMlirChannelsLastSetting channelsLast =
+        channelsLastSetting();
+    if (!target.empty() && channelsLast.minSpatial > 0)
+      target += "+cl=force:" + std::to_string(channelsLast.minSpatial);
     if (!target.empty() && !demoteF64Enabled())
       target += "+no-demote-f64";
     return target;
@@ -696,9 +711,30 @@ bool CompilerDriver::runMLIRPasses(
       // (HIPDNN_EP_WINOGRAD: unset = on for gfx1151, 0 = off); see
       // docs/design/winograd-conv.md.
       const bool winograd = winogradRequested(fuseOpts.arch);
+      // HIPDNN_EP_ROCMLIR_CHANNELS_LAST (unset or 0: off; see
+      // parseRocMlirChannelsLastSetting) stores the tensors passed between
+      // convolution kernels NHWC, for the element types the arch runs on
+      // matrix cores. It is the one switch of the layout: with it on, every
+      // part is on.
+      const mlir::hip::RocMlirChannelsLastSetting channelsLast =
+          channelsLastSetting();
+      const bool layout = channelsLast.minSpatial > 0;
+      // KYXC filters: the constant filter of each conv that reads an NHWC
+      // tensor is passed OHWI, so rocMLIR loads it in the NHWC input's K order
+      // (y, x, c). On with the layout.
+      // Weights held as memory addresses are read only with an injected
+      // FileSystem (the EP: ORT initializers live during this compile), the
+      // rule of ExternalizeConstants. Without one the module can come from
+      // text, whose addresses mean nothing here.
+      mlir::hip::RocMlirChannelsLastPassOptions channelsLastPass;
+      channelsLastPass.minSpatial = channelsLast.minSpatial;
+      channelsLastPass.kyxc = layout;
+      channelsLastPass.memorySources = fileSystem_ != nullptr;
+      channelsLastPass.accelTypes.assign(accelTypes.begin(), accelTypes.end());
+      channelsLastPass.verbose = hip_env_is_on("HIPDNN_EP_ROCMLIR_VERBOSE");
       mlir::hip::addRocMlirFusionPasses(
           fusePm, fuseOpts, hip_get_env("HIPDNN_EP_ROCMLIR_FUSION_REPORT"),
-          winograd, attentionOpts);
+          winograd, attentionOpts, channelsLastPass);
       if (mlir::failed(fusePm.run(module))) {
         error_message = "rocMLIR fusion passes failed";
         return false;

@@ -67,6 +67,12 @@
 /tools/hip-rocmlir-compiler/            @asparkhi @sambanerxilinxamd @ayanshul-amd @fhanuman @amd-mingw @edelaye @mingyueliuh
 
 # ---------------------------------------------------------------------------
+# rocMLIR flow: the passes and pipelines that only the rocMLIR path creates.
+# ---------------------------------------------------------------------------
+/lib/RocMlir/                           @asparkhi @sambanerxilinxamd @ayanshul-amd @fhanuman @amd-mingw @edelaye @mingyueliuh
+/include/hip/RocMlir/                   @asparkhi @sambanerxilinxamd @ayanshul-amd @fhanuman @amd-mingw @edelaye @mingyueliuh
+
+# ---------------------------------------------------------------------------
 # Runtime: EP runtime state, real/mock GPU backends, runtime test tools that
 # exercise the EP ABI, and the MlirCustomOp marshaller
 # (backend-mlir-compiler/custom-op-mlir/), which lives inside the EP DLL.
@@ -80,8 +86,6 @@
 # rocMLIR files outside the HIP-to-TOSA tree: their directory owners plus the
 # HIP-to-TOSA owners. Keep this after the sections it overrides.
 # ---------------------------------------------------------------------------
-/lib/Dialect/Hip/Transforms/*RocMlir*       @fhanuman @amd-mingw @edelaye @qianglin-amd @amd-bqiao @asparkhi @pschlan-amd @sambanerxilinxamd @ayanshul-amd @mingyueliuh
-/lib/Dialect/Hip/Transforms/*ROCMlir*       @fhanuman @amd-mingw @edelaye @qianglin-amd @amd-bqiao @asparkhi @pschlan-amd @sambanerxilinxamd @ayanshul-amd @mingyueliuh
 /test/lit/Dialect/*rocmlir*                 @fhanuman @amd-mingw @edelaye @qianglin-amd @amd-bqiao @asparkhi @pschlan-amd @sambanerxilinxamd @ayanshul-amd @mingyueliuh
 /lib/Conversion/HipToLLVM/*RocMlir*         @fhanuman @edelaye @qianglin-amd @amd-bqiao @asparkhi @pschlan-amd @amd-mingw @CaymanYang @akj10 @sambanerxilinxamd @ayanshul-amd @mingyueliuh
 /test/lit/Conversion/hip-to-llvm/*rocmlir*  @fhanuman @edelaye @qianglin-amd @amd-bqiao @asparkhi @pschlan-amd @amd-mingw @CaymanYang @akj10 @sambanerxilinxamd @ayanshul-amd @mingyueliuh
@@ -125,6 +129,7 @@
 /.github/workflows/pr-merge-facts.yml      @amd-mingw @amd-huizhan1 @fhanuman @edelaye @qianglin-amd @amd-bqiao @mingyueliuh
 /.github/workflows/transform-review-event.yml @amd-mingw @amd-huizhan1 @fhanuman @edelaye @qianglin-amd @amd-bqiao @mingyueliuh
 /.github/workflows/transform-review.yml    @amd-mingw @amd-huizhan1 @fhanuman @edelaye @qianglin-amd @amd-bqiao @mingyueliuh
+/.github/workflows/approval-current.yml    @amd-mingw @amd-huizhan1 @fhanuman @edelaye @qianglin-amd @amd-bqiao @mingyueliuh
 /.github/copilot-instructions.md           @amd-mingw @amd-huizhan1 @fhanuman @edelaye @qianglin-amd @amd-bqiao @mingyueliuh
 /tools/pr-review/                           @amd-mingw @amd-huizhan1 @fhanuman @edelaye @qianglin-amd @amd-bqiao @mingyueliuh
 /docs/pr_review_checklist.md                @amd-mingw @amd-huizhan1 @fhanuman @edelaye @qianglin-amd @amd-bqiao @mingyueliuh

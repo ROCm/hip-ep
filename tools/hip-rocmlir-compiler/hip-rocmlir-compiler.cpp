@@ -29,6 +29,8 @@
 #include "hip/Dialect/Hip/Transforms/Passes.h"
 #include "hip/Dialect/Hip/Transforms/Pipelines.h"
 #include "hip/InitAllPasses.h"
+#include "hip/RocMlir/Transforms/Passes.h"
+#include "hip/RocMlir/Transforms/Pipelines.h"
 #include "hip/Support/DiskFileSystem.h"
 #include "hip/Target/LLVM/LLVMBackend.h"
 #include "hip/debug_log.h"
@@ -493,7 +495,10 @@ int main(int argc, char **argv) {
       mlir::hip::createDecomposeConvTransposePass());
   pm.addPass(mlir::createCanonicalizerPass());
   // The same arch and gemm accelerated types as CompilerDriver, so an offline
-  // compile forms the same kernels (gemm-elementwise-gemm needs the types).
+  // compile forms the same kernels (gemm-elementwise-gemm needs the types),
+  // except for the convolutions: this tool runs neither Winograd nor the
+  // channels-last layout, so on an arch where a session has them on its
+  // conv kernels and their problem keys are the channels-first ones.
   const std::string arch = mlir::hip::resolveRocMlirArch();
   // The generated problem-cache file for this arch, or none when it is off.
   const mlir::hip::ProblemCacheRwSetting problemCache =

@@ -283,8 +283,11 @@ def generate_build_tree(args, build_dir, prefix_paths, hip_arch, mock):
         f"-DCMAKE_INSTALL_PREFIX={args.install_dir}",
         "-DCMAKE_EXPORT_COMPILE_COMMANDS=ON",
     ]
-    if IS_WINDOWS and not mock and not args.skip_wheel:
-        cmd.append("-DBUILD_PYTHON_WHEEL=ON")
+    # The wheels need the real runtime. Linux has only the PyTorch wheel, which
+    # python/CMakeLists.txt skips when the PyTorch frontend is not built.
+    # Always set explicitly: an omitted flag would keep a cached ON value.
+    build_wheel = not mock and not args.skip_wheel
+    cmd.append(f"-DBUILD_PYTHON_WHEEL={'ON' if build_wheel else 'OFF'}")
     if prefix_paths:
         # CMAKE_PREFIX_PATH always uses ';' as the list separator.
         cmd.append("-DCMAKE_PREFIX_PATH=" + ";".join(prefix_paths))
@@ -403,16 +406,21 @@ def run_tests(args, build_dir):
             args.config,
             "-R",
             "MlirGraphInputs|"
-            "StaticPlugins|OutputAllocator|LdsBarrierArchGate|AdaptiveBenchmark"
+            "StaticPlugins|OutputAllocator|LdsBarrierArchGate|EtRelKernelGate"
+            "|DescriptorPlanUnit|AdaptiveBenchmark"
             "|RuntimeLoweringContractsUnit|MatMulNBitsAutotune|HipLegacyTableGen"
             "|HipDeviceSelectionUnit|KvMirrorRuntimeUnitTest|PoolDomainPolicyUnit|GemmLut"
-            # The rocMLIR problem key (registered only with
-            # ENABLE_ROCMLIRTRITON) and the tuning-table lookup.
-            "|^RocMlirProblemKeyUnit$|^NearestConvTuneUnit$"
+            # The channels-last layout: the pass, the artifact target and the
+            # problem key (registered only with ENABLE_ROCMLIRTRITON), and the
+            # tuning-table lookup.
+            "|^RocMlirTargetUnit$"
+            "|^RocMlirProblemKeyUnit$|^RocMlirChannelsLastUnit$"
+            "|^NearestConvTuneUnit$"
             # The Loom backend's and the packed-matmul path's tests; those
             # needing a GPU exit 77 (skipped).
             r"|^Loom\.|^PackedMatmulImage$|^PackedMatmulLaunch$|^HipepBackendUnitTest$"
-            r"|^HipepBackend\.PackedMatmulRouting$|^HipepBackend\.GpuGraph$",
+            r"|^HipepBackend\.PackedMatmulRouting$|^HipepBackend\.GpuGraph$"
+            "|PyTorchPythonUnit",
             "--output-on-failure",
         ]
     )
@@ -480,7 +488,8 @@ def parse_arguments():
     p.add_argument(
         "--skip_wheel",
         action="store_true",
-        help="do not build the Python wheel (built by default on real Windows builds)",
+        help="do not build the Python wheels (built by default on real builds; "
+        "on Linux only the PyTorch wheel, with HIPDNN_EP_BUILD_PYTORCH=ON)",
     )
     p.add_argument(
         "--skip_tests",

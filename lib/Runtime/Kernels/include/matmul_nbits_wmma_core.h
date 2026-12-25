@@ -355,7 +355,11 @@ void GemmFp16U4Impl(
     [[maybe_unused]] int      grp_k_end = 0;
     [[maybe_unused]] uint32_t s_pk      = 0;
     [[maybe_unused]] uint32_t bias_pk   = 0;
+    [[maybe_unused]] uint32_t zfrac_pk  = 0;
     [[maybe_unused]] uint32_t zp_u4     = BITS == 2 ? 2 : 8;
+    // fp16 zero points may be fractional (AWQ/GPTQ exports, AMD Quark 2-bit);
+    // uint8 ones never are.
+    constexpr bool kFracZp = USE_ZEROS && !ZEROS_U8;
 
     // fp16 1024.0. OR-ing a 4-bit value into the mantissa of 1024.0 yields
     // exactly 1024+q, which is the integer-to-fp16 conversion without any
@@ -365,10 +369,13 @@ void GemmFp16U4Impl(
     auto loadGroupConstants = [&](int grp) __attribute__((always_inline))
     {
         const _Float16 s16 = s_src[grp];
-        // Subtracting (1024 + zp) from (1024 + q) is exact in fp16 -- both
-        // operands and the result are exactly representable -- so the magic-bias
-        // conversion loses no accuracy. Folding it into the scale instead
-        // (fma(1024+q, s, -(1024+zp)*s)) would not: the fp16 constant
+        // Subtracting (1024 + zp) from (1024 + q) is exact in fp16 only for an
+        // integer zp: the fp16 spacing at 1024 is 1.0, so a fractional zp would
+        // be rounded away. The bias therefore carries rint(zp), and the
+        // remainder enters as fma((1024+q) - (1024+rint(zp)), s,
+        // (rint(zp)-zp)*s), whose constant is small and so rounds harmlessly.
+        // Folding the whole zp into the scale instead
+        // (fma(1024+q, s, -(1024+zp)*s)) would not work: the fp16 constant
         // -(1024+zp)*s carries a rounding error of half an ULP at magnitude
         // ~1024*s, which is a few percent of the (q-zp)*s result.
         _Float16 zp = (_Float16)(BITS == 2 ? 2 : 8);
@@ -396,6 +403,13 @@ void GemmFp16U4Impl(
                     zp = z_src_f16[grp];
                 }
             }
+        }
+        if constexpr (kFracZp) {
+            const _Float16 zr = (_Float16)__builtin_rintf((float)zp);
+            const _Float16 zf = (zr - zp) * s16;
+            const uint16_t f_bits = __builtin_bit_cast(uint16_t, zf);
+            zfrac_pk = (uint32_t(f_bits) << 16) | f_bits;
+            zp = zr;
         }
         const _Float16 bias = -((_Float16)1024 + zp);
         const uint16_t s_bits = __builtin_bit_cast(uint16_t, s16);
@@ -511,6 +525,14 @@ void GemmFp16U4Impl(
                  * from static_cast<_Float16>(unsigned). */
                 const half2v bias2 = __builtin_bit_cast(half2v, bias_pk);
                 const half2v scale2 = __builtin_bit_cast(half2v, s_pk);
+                [[maybe_unused]] const half2v zfrac2 = __builtin_bit_cast(half2v, zfrac_pk);
+                auto dequant2 = [&](half2v q) __attribute__((always_inline)) -> uint32_t {
+                    if constexpr (kFracZp)
+                        return __builtin_bit_cast(
+                            uint32_t, __builtin_elementwise_fma(q + bias2, scale2, zfrac2));
+                    else
+                        return __builtin_bit_cast(uint32_t, (q + bias2) * scale2);
+                };
                 if constexpr (BITS == 2) {
                     /* Same magic-bias conversion. A word holds q0..q15;
                      * masking its four 2-bit lanes of every byte gives
@@ -535,9 +557,7 @@ void GemmFp16U4Impl(
                         u32x4 out;
 #pragma unroll
                         for (int i = 0; i < 4; i++) {
-                            const half2v q =
-                                __builtin_bit_cast(half2v, raw[i] | kMagicPk);
-                            out[i] = __builtin_bit_cast(uint32_t, (q + bias2) * scale2);
+                            out[i] = dequant2(__builtin_bit_cast(half2v, raw[i] | kMagicPk));
                         }
                         reinterpret_cast<u32x4*>(&smB[buf][b_col][b_k8])[v] = out;
                     }
@@ -557,9 +577,7 @@ void GemmFp16U4Impl(
                     u32x4 out;
 #pragma unroll
                     for (int i = 0; i < 4; i++) {
-                        const half2v q =
-                            __builtin_bit_cast(half2v, raw[i] | kMagicPk);
-                        out[i] = __builtin_bit_cast(uint32_t, (q + bias2) * scale2);
+                        out[i] = dequant2(__builtin_bit_cast(half2v, raw[i] | kMagicPk));
                     }
                     reinterpret_cast<u32x4*>(&smB[buf][b_col][b_k8])[w] = out;
                 }

@@ -34,7 +34,8 @@ call to the **Heuristic**: the matrix-core kernel for steps of 16 tokens or
 more, and for shorter steps whose query rows of a key head (tokens times the
 query heads sharing it) are 32 or more - latent attention's decode step, its
 keys then split over blocks - the tile kernel otherwise. `TuneSource`
-reports which answered.
+reports which answered. A call resolved to the tile kernel runs on the
+streaming decode kernel (`token_major_gqa_decode.hip`) when that takes it.
 
 Unlike GQA's table there are no per-head-width fallback rows: the query length
 decides the kernel, so one config per head width would be wrong either for

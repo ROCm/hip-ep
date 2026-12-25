@@ -21,6 +21,8 @@
 #include "hip/Dialect/Hip/Transforms/Passes.h"
 #include "hip/Dialect/Hip/Transforms/Pipelines.h"
 #include "hip/InitAllPasses.h"
+#include "hip/RocMlir/Transforms/Passes.h"
+#include "hip/RocMlir/Transforms/Pipelines.h"
 
 #include "mlir/Dialect/Func/IR/FuncOps.h"
 #include "mlir/IR/BuiltinOps.h"
@@ -343,7 +345,7 @@ std::string printMergedWithoutAttentionKernel(mlir::MLIRContext &context,
   pm.addNestedPass<mlir::func::FuncOp>(
       mlir::hip::createFuseRocMlirAttentionPass());
   pm.addNestedPass<mlir::func::FuncOp>(
-      mlir::hip::createMergeSiblingMatmulsPass());
+      mlir::hip::createRocMlirMergeSiblingAnchorsPass());
   mlir::hip::addRocMlirFusionPasses(pm, options);
   if (!module || mlir::failed(pm.run(*module)))
     return "";

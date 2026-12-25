@@ -69,15 +69,23 @@ def test_classify_files_groups_by_layer_and_prefers_specific_prefix():
             "lib/Runtime/Kernels/gemm.hip",
             "lib/Runtime/hipdnn_ep_runtime.h",
             "lib/Dialect/Hip/Transforms/Pipelines.cpp",
+            "lib/RocMlir/Transforms/Pipelines.cpp",
             "lib/Dialect/HipOps.cpp",
+            "lib/RocMlir/Transforms/FuseRocMlirAnchor.cpp",
             "docs/design/foo.md",
             "README.md",
         ]
     )
     assert areas["custom-kernels"] == ["lib/Runtime/Kernels/gemm.hip"]
     assert areas["runtime"] == ["lib/Runtime/hipdnn_ep_runtime.h"]
-    assert areas["pipeline-order"] == ["lib/Dialect/Hip/Transforms/Pipelines.cpp"]
-    assert areas["hip-dialect"] == ["lib/Dialect/HipOps.cpp"]
+    assert areas["pipeline-order"] == [
+        "lib/Dialect/Hip/Transforms/Pipelines.cpp",
+        "lib/RocMlir/Transforms/Pipelines.cpp",
+    ]
+    assert areas["hip-dialect"] == [
+        "lib/Dialect/HipOps.cpp",
+        "lib/RocMlir/Transforms/FuseRocMlirAnchor.cpp",
+    ]
     assert areas["docs"] == ["docs/design/foo.md"]
     assert areas["other"] == ["README.md"]
 
@@ -106,6 +114,8 @@ def test_artifact_sensitive_covers_the_compiler_that_produces_the_artifact():
         "lib/Dialect/Hip/Transforms/Pipelines.cpp",
         "lib/Compiler/Driver.cpp",
         "include/hip/Dialect/Hip/IR/HipOps.td",
+        "lib/RocMlir/Transforms/FuseRocMlirAnchor.cpp",
+        "include/hip/RocMlir/Transforms/Passes.td",
     ]
     assert preflight.artifact_sensitive(files) == sorted(files)
 
