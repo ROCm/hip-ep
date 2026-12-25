@@ -22,8 +22,8 @@
 
 namespace mlir::hip {
 
-/// Whether hip.winograd_conv is used for `arch` (gfx1151; the gfx12
-/// family is opt-in and untested).
+/// Whether hip.winograd_conv is used for `arch` (gfx1151; gfx1170-gfx1172
+/// and the gfx12 family are opt-in; CI runs the kernels on gfx1151 only).
 bool winogradKernelSupportsArch(llvm::StringRef arch);
 
 /// A kernel configuration. The kernels have one output block and no channel
@@ -38,7 +38,7 @@ struct WinogradConfig {
 
 /// The shape rule: the compiled instance that runs an [N, C, H, W] ->
 /// [N, K, H, W] conv that the gate (isProfitable in
-/// lib/Dialect/Hip/Transforms/WinogradConv.cpp) admitted. 4,1,0 (four waves,
+/// lib/RocMlir/Transforms/WinogradConv.cpp) admitted. 4,1,0 (four waves,
 /// fold-at-end, T store) by default; 8,1,0 when N * C * K >= 1.5M. Always
 /// one of the compiled instances. Kept as one function so it can be refit
 /// from new timings.

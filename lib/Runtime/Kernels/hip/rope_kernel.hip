@@ -4,11 +4,36 @@
  */
 
 #include <hip/hip_runtime.h>
+#include <hip/hip_bf16.h>
 #include <hip/hip_fp16.h>
 #include <cstdint>
 #include <cstdio>
 
 #include "hip_custom_kernels.h"
+
+namespace {
+template <typename T>
+struct RopeRot {
+  static __device__ __forceinline__ void apply(T x0, T x1, T c, T s, T& o0,
+                                               T& o1) {
+    o0 = x0 * c - x1 * s;
+    o1 = x0 * s + x1 * c;
+  }
+};
+template <>
+struct RopeRot<__hip_bfloat16> {
+  static __device__ __forceinline__ void apply(
+      __hip_bfloat16 x0, __hip_bfloat16 x1, __hip_bfloat16 c, __hip_bfloat16 s,
+      __hip_bfloat16& o0, __hip_bfloat16& o1) {
+    const float fx0 = __bfloat162float(x0);
+    const float fx1 = __bfloat162float(x1);
+    const float fc  = __bfloat162float(c);
+    const float fs  = __bfloat162float(s);
+    o0              = __float2bfloat16(fx0 * fc - fx1 * fs);
+    o1              = __float2bfloat16(fx0 * fs + fx1 * fc);
+  }
+};
+} // namespace
 
 // Layout helpers
 //
@@ -77,7 +102,7 @@ static __device__ __forceinline__ int rope_resolve_pos(
 // Half-rotated RoPE: dimensions [0..half) and [half..rotary_dim) form pairs.
 // Uses int32 index arithmetic for RDNA GPU performance (int64 div/mod is slow).
 template <typename T>
-__global__ void rope_half_rotated_kernel(
+static __device__ __forceinline__ void rope_half_rotated_device(
     const T* __restrict__ input,
     const int64_t* __restrict__ position_ids,
     const T* __restrict__ cos_cache,
@@ -116,12 +141,129 @@ __global__ void rope_half_rotated_kernel(
     int idx_0 = base + d;
     int idx_1 = base + d + half_rot;
 
-    T x0 = input[idx_0];
-    T x1 = input[idx_1];
-    output[idx_0] = x0 * cos_val - x1 * sin_val;
-    output[idx_1] = x0 * sin_val + x1 * cos_val;
+    T o0, o1;
+    RopeRot<T>::apply(input[idx_0], input[idx_1], cos_val, sin_val, o0, o1);
+    output[idx_0] = o0;
+    output[idx_1] = o1;
   }
 }
+
+template <typename T>
+__global__ void rope_half_rotated_kernel(
+    const T* __restrict__ input,
+    const int64_t* __restrict__ position_ids,
+    const T* __restrict__ cos_cache,
+    const T* __restrict__ sin_cache,
+    T* __restrict__ output,
+    int batch_size,
+    int seq_len,
+    int num_heads,
+    int head_dim,
+    int rotary_dim,
+    int half_rot,
+    int max_seq_len,
+    int is_bnsh) {
+  rope_half_rotated_device<T>(input, position_ids, cos_cache, sin_cache, output,
+                              batch_size, seq_len, num_heads, head_dim,
+                              rotary_dim, half_rot, max_seq_len, is_bnsh);
+}
+
+#if defined(HIP_EP_DEVICE_ONLY)
+template <typename T>
+static __device__ __forceinline__ void rope_interleaved_full_device(
+    const T* __restrict__ input,
+    const int64_t* __restrict__ position_ids,
+    const T* __restrict__ cos_cache,
+    const T* __restrict__ sin_cache,
+    T* __restrict__ output,
+    int batch_size,
+    int seq_len,
+    int num_heads,
+    int head_dim,
+    int rotary_dim,
+    int half_rot,
+    int max_seq_len,
+    int is_bnsh) {
+  int idx            = blockIdx.x * blockDim.x + threadIdx.x;
+  int total_elements = batch_size * seq_len * num_heads * head_dim;
+  if (idx >= total_elements)
+    return;
+
+  int b, s, h, d;
+  rope_decompose_idx(idx, seq_len, num_heads, head_dim, is_bnsh, b, s, h, d);
+  if (d >= rotary_dim) {
+    output[idx] = input[idx];
+    return;
+  }
+  if ((d & 1) == 0) {
+    int pair  = d >> 1;
+    int pos   = rope_resolve_pos(position_ids, b, s, seq_len, max_seq_len);
+    T cos_val = cos_cache[pos * half_rot + pair];
+    T sin_val = sin_cache[pos * half_rot + pair];
+    int base  = rope_base_offset(b, s, h, seq_len, num_heads, head_dim, is_bnsh);
+    int idx_0 = base + d;
+    int idx_1 = base + d + 1;
+    T o0, o1;
+    RopeRot<T>::apply(input[idx_0], input[idx_1], cos_val, sin_val, o0, o1);
+    output[idx_0] = o0;
+    output[idx_1] = o1;
+  }
+}
+
+#define HIPEP_NATIVE_ROPE_ENTRIES(suffix, T)                                   \
+  extern "C" __global__ __launch_bounds__(256) void                            \
+      hipep_native_rope_half_##suffix(                                         \
+          const T* __restrict__ input,                                         \
+          const int64_t* __restrict__ position_ids,                            \
+          const T* __restrict__ cos_cache, const T* __restrict__ sin_cache,    \
+          T* __restrict__ output, int batch_size, int seq_len, int num_heads,  \
+          int head_dim, int rotary_dim, int half_rot, int max_seq_len,         \
+          int is_bnsh) {                                                       \
+    rope_half_rotated_device<T>(input, position_ids, cos_cache, sin_cache,     \
+                                output, batch_size, seq_len, num_heads,        \
+                                head_dim, rotary_dim, half_rot, max_seq_len,   \
+                                is_bnsh);                                      \
+  }                                                                            \
+  extern "C" __global__ __launch_bounds__(256) void                            \
+      hipep_native_rope_half_nopos_##suffix(                                   \
+          const T* __restrict__ input, const T* __restrict__ cos_cache,        \
+          const T* __restrict__ sin_cache, T* __restrict__ output,             \
+          int batch_size, int seq_len, int num_heads, int head_dim,            \
+          int rotary_dim, int half_rot, int max_seq_len, int is_bnsh) {        \
+    rope_half_rotated_device<T>(input, nullptr, cos_cache, sin_cache, output,  \
+                                batch_size, seq_len, num_heads, head_dim,      \
+                                rotary_dim, half_rot, max_seq_len, is_bnsh);   \
+  }                                                                            \
+  extern "C" __global__ __launch_bounds__(256) void                            \
+      hipep_native_rope_interleaved_##suffix(                                  \
+          const T* __restrict__ input,                                         \
+          const int64_t* __restrict__ position_ids,                            \
+          const T* __restrict__ cos_cache, const T* __restrict__ sin_cache,    \
+          T* __restrict__ output, int batch_size, int seq_len, int num_heads,  \
+          int head_dim, int rotary_dim, int half_rot, int max_seq_len,         \
+          int is_bnsh) {                                                       \
+    rope_interleaved_full_device<T>(input, position_ids, cos_cache, sin_cache, \
+                                    output, batch_size, seq_len, num_heads,    \
+                                    head_dim, rotary_dim, half_rot,            \
+                                    max_seq_len, is_bnsh);                     \
+  }                                                                            \
+  extern "C" __global__ __launch_bounds__(256) void                            \
+      hipep_native_rope_interleaved_nopos_##suffix(                            \
+          const T* __restrict__ input, const T* __restrict__ cos_cache,        \
+          const T* __restrict__ sin_cache, T* __restrict__ output,             \
+          int batch_size, int seq_len, int num_heads, int head_dim,            \
+          int rotary_dim, int half_rot, int max_seq_len, int is_bnsh) {        \
+    rope_interleaved_full_device<T>(input, nullptr, cos_cache, sin_cache,      \
+                                    output, batch_size, seq_len, num_heads,    \
+                                    head_dim, rotary_dim, half_rot,            \
+                                    max_seq_len, is_bnsh);                     \
+  }
+
+HIPEP_NATIVE_ROPE_ENTRIES(f16, __half)
+HIPEP_NATIVE_ROPE_ENTRIES(bf16, __hip_bfloat16)
+HIPEP_NATIVE_ROPE_ENTRIES(f32, float)
+#undef HIPEP_NATIVE_ROPE_ENTRIES
+#else // !defined(HIP_EP_DEVICE_ONLY)
 
 // Interleaved RoPE: dimensions (2d, 2d+1) form pairs.
 template <typename T>
@@ -491,3 +633,4 @@ extern "C" int hip_mrope_forward(
   }
   return 0;
 }
+#endif // !defined(HIP_EP_DEVICE_ONLY)

@@ -12,6 +12,42 @@
 
 using namespace mlir;
 
+FailureOr<SmallVector<int64_t>>
+mlir::hip::normalizeReductionAxes(int64_t rank, ArrayRef<int64_t> axes) {
+  SmallVector<int64_t> normalized;
+  normalized.reserve(axes.size());
+  for (int64_t axis : axes) {
+    if (axis < 0)
+      axis += rank;
+    if (axis < 0 || axis >= rank)
+      return failure();
+    normalized.push_back(axis);
+  }
+  llvm::sort(normalized);
+  normalized.erase(llvm::unique(normalized), normalized.end());
+  return normalized;
+}
+
+FailureOr<SmallVector<int64_t>>
+mlir::hip::inferReductionShape(ArrayRef<int64_t> inputShape,
+                               ArrayRef<int64_t> axes, bool keepdims) {
+  if (axes.empty())
+    return failure();
+  FailureOr<SmallVector<int64_t>> reduced =
+      normalizeReductionAxes(static_cast<int64_t>(inputShape.size()), axes);
+  if (failed(reduced))
+    return failure();
+  SmallVector<int64_t> shape;
+  shape.reserve(inputShape.size());
+  for (auto [dim, extent] : llvm::enumerate(inputShape)) {
+    if (!llvm::is_contained(*reduced, static_cast<int64_t>(dim)))
+      shape.push_back(extent);
+    else if (keepdims)
+      shape.push_back(1);
+  }
+  return shape;
+}
+
 LogicalResult mlir::hip::reifyReductionWithKeepdims(
     OpBuilder &b, Location loc, Value data, Value axes, int64_t keepdims,
     int64_t noopWithEmptyAxes, SmallVectorImpl<OpFoldResult> &out) {
@@ -48,14 +84,15 @@ LogicalResult mlir::hip::reifyReductionWithKeepdims(
     return success();
   }
 
-  llvm::SmallSet<int64_t, 8> reducedSet;
-  for (int64_t axis : axesList) {
-    if (axis < 0)
-      axis += dataRank;
-    if (axis < 0 || axis >= dataRank)
-      return failure();
-    reducedSet.insert(axis);
-  }
+  // Validate through the shared rule before any index SSA is created.
+  if (failed(inferReductionShape(dataShape, axesList, keepdims)))
+    return failure();
+  FailureOr<SmallVector<int64_t>> reducedAxes =
+      normalizeReductionAxes(dataRank, axesList);
+  if (failed(reducedAxes))
+    return failure();
+  llvm::SmallSet<int64_t, 8> reducedSet(reducedAxes->begin(),
+                                        reducedAxes->end());
 
   out.reserve(dataRank);
   for (int64_t i : llvm::seq<int64_t>(0, dataRank)) {

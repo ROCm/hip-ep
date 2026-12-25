@@ -2,11 +2,12 @@
 # Copyright (C) 2026 Advanced Micro Devices, Inc. All rights reserved.
 # Licensed under the MIT License.
 #
-"""Guardrails for .github/workflows/pr-merge-facts.yml.
+"""Guardrails for the pull request comment and generic compiler pass review workflows.
 
-The workflow runs from the default branch with a write-scoped job token and reads
-pull request content, so a careless edit could let untrusted pull request code run
-with that token. These tests pin the properties that keep it safe.
+pr-merge-facts.yml and pr-policy-reminder.yml run from the default branch with a
+write-scoped job token, triggered through `workflow_run` by pr-event.yml, which runs
+the pull request's own files. A careless edit could let untrusted pull request code
+or data reach that token. These tests pin the properties that keep it safe.
 """
 
 from __future__ import annotations
@@ -18,13 +19,20 @@ import pytest
 
 yaml = pytest.importorskip("yaml")
 
-WORKFLOW = (
-    Path(__file__).resolve().parents[3] / ".github" / "workflows" / "pr-merge-facts.yml"
-)
+WORKFLOWS = Path(__file__).resolve().parents[3] / ".github" / "workflows"
+WORKFLOW = WORKFLOWS / "pr-merge-facts.yml"
+EVENT_WORKFLOW = WORKFLOWS / "pr-event.yml"
+REMINDER_WORKFLOW = WORKFLOWS / "pr-policy-reminder.yml"
+TRANSFORM_EVENT = WORKFLOWS / "transform-review-event.yml"
+TRANSFORM_WRITER = WORKFLOWS / "transform-review.yml"
+APPROVAL_WRITER = WORKFLOWS / "approval-current.yml"
+APPROVAL_SCRIPT = WORKFLOWS.parents[1] / "tools" / "pr-review" / "approval-current.js"
 
 # Context values an author controls. They must never be spliced into shell text.
 UNTRUSTED_EXPRESSION = re.compile(
     r"\$\{\{[^}]*(github\.event\.(pull_request|issue|comment)\.(title|body|head|user)|"
+    r"github\.event\.workflow_run\.(head_branch|head_commit|display_title|"
+    r"head_repository|pull_requests)|"
     r"github\.head_ref|inputs\.)[^}]*\}\}"
 )
 
@@ -34,12 +42,16 @@ FORBIDDEN_COMMANDS = re.compile(
 )
 
 
-@pytest.fixture(scope="module")
-def workflow():
+def _load(path):
     # PyYAML parses the bare key `on` as the boolean True.
-    data = yaml.safe_load(WORKFLOW.read_text(encoding="utf-8"))
+    data = yaml.safe_load(path.read_text(encoding="utf-8"))
     data["on"] = data.pop(True, data.get("on"))
     return data
+
+
+@pytest.fixture(scope="module")
+def workflow():
+    return _load(WORKFLOW)
 
 
 def _steps(workflow):
@@ -117,6 +129,7 @@ def test_self_test_workflow_is_unprivileged_and_runs_the_pr_own_files():
     paths = triggers["pull_request"]["paths"]
     assert "tools/pr-review/**" in paths
     assert ".github/workflows/pr-merge-facts.yml" in paths
+    assert ".github/CODEOWNERS" in paths
     # It must not post, comment, or review.
     assert "createComment" not in text and "gh pr " not in text
 
@@ -132,11 +145,7 @@ def test_checkout_falls_back_to_the_default_branch(workflow):
     assert len(checkouts) == 1
     ref = str(checkouts[0]["with"]["ref"])
     assert "github.event.repository.default_branch" in ref
-    assert set(workflow["on"]) >= {
-        "pull_request_target",
-        "workflow_dispatch",
-        "workflow_call",
-    }
+    assert set(workflow["on"]) == {"workflow_run", "workflow_dispatch", "workflow_call"}
 
 
 def test_scripts_ref_never_reaches_a_run_step(workflow):
@@ -167,3 +176,143 @@ def test_token_is_dropped_before_the_script_runs(workflow):
     script = steps[0]["run"]
     assert script.index("unset GH_TOKEN") < script.index("preflight.py")
     assert "--ignore-run-id" in script
+
+
+# Two-stage trigger: pr-event.yml (pull_request, untrusted) -> workflow_run (trusted).
+
+
+@pytest.mark.parametrize("path", [EVENT_WORKFLOW, TRANSFORM_EVENT])
+def test_event_workflow_is_unprivileged_and_produces_nothing(path):
+    # The pull request's own copy must hold no token scope and hand nothing
+    # to the second stage.
+    data = _load(path)
+    text = path.read_text(encoding="utf-8")
+    if path == TRANSFORM_EVENT:
+        assert set(data["on"]) == {"pull_request", "pull_request_review", "merge_group"}
+        assert "edited" in data["on"]["pull_request"]["types"]  # Base changes.
+        assert "dismissed" in data["on"]["pull_request_review"]["types"]
+        assert data["on"]["merge_group"]["types"] == ["checks_requested"]
+    else:
+        assert data["name"] == "PR event"
+        assert set(data["on"]) == {"pull_request"}
+    assert data["permissions"] == {}
+    for job in data["jobs"].values():
+        assert "permissions" not in job
+        assert all("uses" not in step for step in job["steps"])
+    assert "secrets." not in text and "upload-artifact" not in text
+
+
+def test_transform_writer_only_runs_default_branch_code_with_status_write():
+    data = _load(TRANSFORM_WRITER)
+    assert data["on"] == {
+        "workflow_run": {
+            "workflows": [_load(TRANSFORM_EVENT)["name"]],
+            "types": ["completed"],
+        }
+    }
+    assert data["permissions"] == {}
+    assert set(data["jobs"]) == {"evaluate"}
+    job = data["jobs"]["evaluate"]
+    assert job["permissions"] == {
+        "contents": "read",
+        "pull-requests": "read",
+        "issues": "read",
+        "statuses": "write",
+    }
+    checkout, writer = job["steps"]
+    assert re.fullmatch(r"actions/checkout@[0-9a-f]{40}", checkout["uses"])
+    assert checkout["with"]["ref"] == "${{ github.sha }}"
+    assert checkout["with"]["persist-credentials"] is False
+    assert checkout["with"]["sparse-checkout-cone-mode"] is False
+    assert set(checkout["with"]["sparse-checkout"].splitlines()) == {
+        "/tools/pr-review/",
+        "/.github/CODEOWNERS",
+    }
+    assert re.fullmatch(r"actions/github-script@[0-9a-f]{40}", writer["uses"])
+    script = writer["with"]["script"]
+    assert "require('./tools/pr-review/transform-review.js')" in script
+    assert "report(github, context, core)" in script
+    assert "${{" not in script
+    text = TRANSFORM_WRITER.read_text(encoding="utf-8")
+    assert "secrets." not in text and "download-artifact" not in text
+
+
+def test_approval_writer_only_runs_default_branch_code():
+    # It may dismiss reviews, so it must never run or check out PR content.
+    data = _load(APPROVAL_WRITER)
+    assert data["on"] == {
+        "workflow_run": {
+            "workflows": [_load(TRANSFORM_EVENT)["name"]],
+            "types": ["completed"],
+        }
+    }
+    assert data["permissions"] == {}
+    assert set(data["jobs"]) == {"evaluate"}
+    job = data["jobs"]["evaluate"]
+    assert job["permissions"] == {
+        "contents": "read",
+        "pull-requests": "write",
+        "statuses": "write",
+    }
+    checkout, writer = job["steps"]
+    assert re.fullmatch(r"actions/checkout@[0-9a-f]{40}", checkout["uses"])
+    assert checkout["with"]["ref"] == "${{ github.sha }}"
+    assert checkout["with"]["persist-credentials"] is False
+    assert checkout["with"]["sparse-checkout-cone-mode"] is False
+    assert set(checkout["with"]["sparse-checkout"].splitlines()) == {
+        "/tools/pr-review/"
+    }
+    assert re.fullmatch(r"actions/github-script@[0-9a-f]{40}", writer["uses"])
+    script = writer["with"]["script"]
+    assert "require('./tools/pr-review/approval-current.js')" in script
+    assert "report(github, context, core)" in script
+    assert "${{" not in script
+    text = APPROVAL_WRITER.read_text(encoding="utf-8")
+    assert "secrets." not in text and "download-artifact" not in text
+
+
+def test_approval_script_only_reads_git_objects():
+    # The PR head is fetched into a bare repository and read through merge-tree,
+    # merge-file, diff and cat-file. Nothing may materialize or execute it.
+    text = APPROVAL_SCRIPT.read_text(encoding="utf-8")
+    assert "'--bare'" in text
+    forbidden = r"'(checkout|switch|merge|rebase|pull|apply|am|worktree|submodule|reset|restore)'"
+    assert not re.search(forbidden, text)
+    assert "execFileSync('git'" in text and "exec(" not in text and "shell:" not in text
+
+
+@pytest.mark.parametrize("path", [WORKFLOW, REMINDER_WORKFLOW])
+def test_second_stage_subscribes_to_the_event_workflow(path):
+    data = _load(path)
+    text = path.read_text(encoding="utf-8")
+    assert "pull_request_target" not in text
+    trigger = data["on"]["workflow_run"]
+    assert trigger["workflows"] == [_load(EVENT_WORKFLOW)["name"]]
+    assert trigger["types"] == ["completed"]
+    assert data["permissions"] == {}
+    for job in data["jobs"].values():
+        condition = " ".join(str(job["if"]).split())
+        assert "github.event.workflow_run.event == 'pull_request'" in condition
+        assert "github.event.workflow_run.conclusion == 'success'" in condition
+
+
+@pytest.mark.parametrize("path", [WORKFLOW, REMINDER_WORKFLOW])
+def test_second_stage_trusts_nothing_from_the_first_stage(path):
+    # The pull request is found through the API and must match the run's head SHA.
+    # Artifacts and outputs of pr-event.yml are written by pull request code.
+    text = path.read_text(encoding="utf-8")
+    assert "download-artifact" not in text
+    assert "listWorkflowRunArtifacts" not in text
+    assert "p.head.sha === run.head_sha" in text
+    assert "pull_requests" not in text
+
+
+def test_policy_reminder_cannot_push_or_run_pr_content():
+    data = _load(REMINDER_WORKFLOW)
+    text = REMINDER_WORKFLOW.read_text(encoding="utf-8")
+    assert "secrets." not in text and "actions/checkout" not in text
+    for job in data["jobs"].values():
+        assert set(job["permissions"]) <= {"pull-requests", "issues"}
+        assert all("run" not in step for step in job["steps"])
+    # It fires on every push, so it must post the reminder only once.
+    assert "hip-ep-policy-reminder" in text

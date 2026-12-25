@@ -546,10 +546,24 @@ OnnxAttentionToHip::matchAndRewrite(mlir::Operation *op,
   // and expand+transpose the runtime output back afterwards.  The output init
   // is emitted before the present inits so the DPS operands materialise in the
   // canonical output -> present_key -> present_value order.
-  auto res0Type =
+  auto origRes0Type =
       mlir::cast<mlir::RankedTensorType>(op->getResult(0).getType());
+  auto res0Type = origRes0Type;
   mlir::RankedTensorType gqaOutType;
   if (rank4) {
+    // Shape inference may leave Y as [B, ?, S, ?] even though the head count
+    // and V head dim are fixed by the op: Y is [B, q_num_heads, S, v_head].
+    llvm::SmallVector<int64_t> res0Shape(res0Type.getShape());
+    if (res0Shape[0] == kDyn)
+      res0Shape[0] = queryType.getDimSize(0);
+    if (res0Shape[1] == kDyn)
+      res0Shape[1] = qNumHeads;
+    if (res0Shape[2] == kDyn)
+      res0Shape[2] = queryType.getDimSize(2);
+    if (res0Shape[3] == kDyn)
+      res0Shape[3] = valueType.getDimSize(3);
+    res0Type =
+        mlir::RankedTensorType::get(res0Shape, res0Type.getElementType());
     int64_t B = res0Type.getDimSize(0), N = res0Type.getDimSize(1),
             S = res0Type.getDimSize(2), Dv = res0Type.getDimSize(3);
     if (N == kDyn || Dv == kDyn)
@@ -751,8 +765,12 @@ OnnxAttentionToHip::matchAndRewrite(mlir::Operation *op,
 
   // === Map hip.gqa results back to the onnx.Attention results ==========
   mlir::Value finalOut = gqaOp->getResult(0);
-  if (rank4)
+  if (rank4) {
     finalOut = bshdToBnsd(finalOut, res0Type);
+    if (res0Type != origRes0Type)
+      finalOut =
+          mlir::tensor::CastOp::create(rewriter, loc, origRes0Type, finalOut);
+  }
 
   llvm::SmallVector<mlir::Value> newResults;
   newResults.push_back(finalOut);

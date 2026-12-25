@@ -38,10 +38,13 @@ ifeq ($(HIP_SDK),)
 endif
 
 # Keep in sync with unit_test/CMakeLists.txt and kernel_ut_main.cpp.
-LEAVES := cast/Xany_Yany_bf16 \
+LEAVES := cast/Xany_Yany_bf16 cast/Xfp32_Yfp64 \
+	conv/Xfp16_Wfp16_Yfp16 \
 	div/Xbf16_Wbf16_Ybf16 \
+	elementwise_binary/Xfp64_Wfp64_Yfp64 \
 	gather_block_quantized/Xi64_Wfp8_Yfp16 \
 	gather_block_quantized/Xi64_Wu4_Yfp16 gather_block_quantized/Xi64_Wu8_Yfp16 \
+	gemv/Xfp16_Wfp16_Yfp16 gemv/Xfp32_Wfp32_Yfp32 \
 	gqa/kv_pareto/Xfp16_Wi8_Yfp16 \
 	gqa/decode/Xfp16_Wfp16_Yfp16 gqa/decode/Xfp16_Wi8_Yfp16 \
 	gqa/prefill/Xfp16_Wfp16_Yfp16 gqa/prefill/Xfp16_Wi8_Yfp16 \

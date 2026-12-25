@@ -25,6 +25,13 @@ static int hipdnn_ep_to_hip_dtype_elementwise_unary(int64_t data_type) {
   }
 }
 
+// Reciprocal also has an f64 kernel; Sqrt does not, so it keeps the map above.
+static int hipdnn_ep_to_hip_dtype_reciprocal(int64_t data_type) {
+  if (data_type == HIPDNN_EP_DATATYPE_DOUBLE)
+    return HIP_DTYPE_FLOAT64;
+  return hipdnn_ep_to_hip_dtype_elementwise_unary(data_type);
+}
+
 // HipToLLVM lowers hip.reciprocal and hip.sqrt to @wrap_power with
 // (alpha, beta, gamma):
 // - Reciprocal (0, 1, -1): ONNX 1/x via hip_elementwise_reciprocal.
@@ -41,7 +48,7 @@ int launchReciprocalHip(RuntimeState *state, void *input, void *output,
   }
 
   void *stream = hipdnn_ep_state_get_stream(state);
-  int hip_dtype = hipdnn_ep_to_hip_dtype_elementwise_unary(data_type);
+  int hip_dtype = hipdnn_ep_to_hip_dtype_reciprocal(data_type);
   if (hip_dtype < 0) {
     fprintf(stderr,
             "[REAL] wrap_power (reciprocal HIP): unsupported data_type %lld "

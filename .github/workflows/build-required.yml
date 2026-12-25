@@ -6,7 +6,9 @@ name: Build required
 
 # Tells the compile workflows whether this diff can change build output.
 # pull_request and merge_group set run=false only when every path is under
-# docs/, under site/, or a Markdown file. Callers then skip compile jobs.
+# docs/, under site/, or a Markdown file, or is the root CMakeLists.txt with
+# nothing changed but the version in project(). Callers then skip compile
+# jobs. The push to main still builds a version bump and uploads its artifacts.
 # The caller workflow still runs: a path filter on the workflow itself
 # would leave a required status check pending, and a skipped reusable
 # caller does not report its inner job name.
@@ -14,17 +16,48 @@ name: Build required
 # push and workflow_dispatch always set run=true. A successful Windows
 # Build on main or a release branch is what later runs download for the
 # perf baseline, the DLL size gate, and release packages. Skipping that
-# push would be a green run with no artifacts. The compare API only
-# accepts a three-dot spec, so this workflow does not try to classify a
-# push.
+# push would be a green run with no artifacts. Only gpu (below) is
+# classified for a push, and only on main.
 #
 # Mixed diffs and any compare the API cannot fully return still build.
+#
+# loom gates the Loom backend jobs: linux-build.yml's build-linux-loom and
+# windows-build.yml's build_loom. The backend is off by default, so a pull
+# request or merge group runs them only when it changes a Loom input
+# (is_loom_input below): the backend, the GGML frontend and packed matmul it
+# compiles, or a build file the jobs use. push and workflow_dispatch run
+# them, so a change elsewhere that breaks the Loom build still shows on main.
+# Every fallback that builds also sets loom.
+#
+# rmt gates the RMT performance test on the Strix runners
+# (windows-rmt-test.yml) in the same way: a pull request runs it only when
+# it changes a rocMLIR input (is_rmt_input below). The RMT build itself is
+# not gated. Shared code such as CompilerDriver.cpp, Pipelines.cpp and
+# lib/Conversion/OnnxToHip is not listed: the push to main still measures it.
+#
+# gpu gates the GPU suites of windows-gpu-test.yml. It is false only when
+# every path is known not to change what those suites run (is_gpu_neutral
+# below): sources that the package build leaves out, tests that run
+# elsewhere, and scripts. A path that is not listed runs the suites, and so
+# does every fallback. The builds still run, and a push to main still uploads
+# its artifacts; a baseline lookup passes over a run without GPU results.
+# Release branches and manual runs always run the suites. The kernel unit
+# tests have their own filter in windows-kernel-ut.yml.
 on:
   workflow_call:
     outputs:
       run:
         description: true when compile jobs must run
         value: ${{ jobs.detect.outputs.run }}
+      loom:
+        description: true when the Loom backend job must run
+        value: ${{ jobs.detect.outputs.loom }}
+      rmt:
+        description: true when the RMT performance test must run
+        value: ${{ jobs.detect.outputs.rmt }}
+      gpu:
+        description: true when the GPU suites must run
+        value: ${{ jobs.detect.outputs.gpu }}
 
 permissions:
   contents: read
@@ -34,6 +67,9 @@ jobs:
     runs-on: ubuntu-latest
     outputs:
       run: ${{ steps.detect.outputs.run }}
+      loom: ${{ steps.detect.outputs.loom }}
+      rmt: ${{ steps.detect.outputs.rmt }}
+      gpu: ${{ steps.detect.outputs.gpu }}
     steps:
       - name: Detect compile inputs
         id: detect
@@ -45,10 +81,136 @@ jobs:
           PR_HEAD: ${{ github.event.pull_request.head.sha }}
           MQ_BASE: ${{ github.event.merge_group.base_sha }}
           MQ_HEAD: ${{ github.event.merge_group.head_sha }}
+          PUSH_BASE: ${{ github.event.before }}
+          PUSH_HEAD: ${{ github.event.after }}
         run: |
           set -euo pipefail
-          build() { echo "run=true" >> "$GITHUB_OUTPUT"; }
-          skip() { echo "run=false" >> "$GITHUB_OUTPUT"; }
+          # build takes the values of loom, rmt and gpu; only a classified
+          # diff passes false.
+          build() {
+            echo "run=true" >> "$GITHUB_OUTPUT"
+            echo "loom=${1:-true}" >> "$GITHUB_OUTPUT"
+            echo "rmt=${2:-true}" >> "$GITHUB_OUTPUT"
+            echo "gpu=${3:-true}" >> "$GITHUB_OUTPUT"
+          }
+          skip() {
+            echo "run=false" >> "$GITHUB_OUTPUT"
+            echo "loom=false" >> "$GITHUB_OUTPUT"
+            echo "rmt=false" >> "$GITHUB_OUTPUT"
+            echo "gpu=false" >> "$GITHUB_OUTPUT"
+          }
+          # A change to one of these can break the Loom build or its tests.
+          is_loom_input() {
+            case "$1" in
+              lib/Loom/* | include/hip/Loom/*) ;;
+              test/unit/loom/* | test/lit/Loom/*) ;;
+              third_party/hrx-system | .gitmodules) ;;
+              include/hip/Dialect/Hip/IR/BlockEncodings.h) ;;
+              lib/Dialect/Hip/IR/HipPackedMatmul.cpp) ;;
+              test/lit/Dialect/hip-matmul-packed*) ;;
+              lib/HipepBackend/* | test/unit/hipep_backend/*) ;;
+              include/hip/Frontend/Ggml/* | lib/Frontend/Ggml/*) ;;
+              include/hip/Dialect/Ggml/* | lib/Dialect/Ggml/*) ;;
+              test/lib/Dialect/Ggml/* | test/lit/Dialect/Ggml/*) ;;
+              include/hip/Conversion/GgmlToHip/*) ;;
+              lib/Conversion/GgmlToHip/*) ;;
+              test/lit/Conversion/ggml-to-hip/*) ;;
+              test/lit/Pipeline/ggml/* | tools/ggml-tblgen/*) ;;
+              CMakeLists.txt | build.py | cmake/*) ;;
+              .gitattributes | test/unit/CMakeLists.txt) ;;
+              lib/Runtime/Kernels/cmake/hip_utils.cmake) ;;
+              .github/workflows/linux-build.yml) ;;
+              .github/workflows/windows-build.yml) ;;
+              .github/workflows/windows-build-loom.yml) ;;
+              .github/workflows/build-required.yml) ;;
+              *) return 1 ;;
+            esac
+          }
+          # A change to one of these can change what the rocMLIR path compiles
+          # or how fast it runs on Strix. Winograd files are left out: those
+          # kernels do not exist for gfx1150.
+          is_rmt_input() {
+            case "$1" in
+              include/hip/Compiler/RocMlir/* | lib/Compiler/RocMlir/*) ;;
+              include/hip/Conversion/HipToTosa/*) ;;
+              lib/Conversion/HipToTosa/*) ;;
+              lib/Conversion/HipToLLVM/RocMlir*) ;;
+              lib/RocMlir/Transforms/WinogradConv.cpp) return 1 ;;
+              include/hip/RocMlir/* | lib/RocMlir/*) ;;
+              include/hip/Dialect/Hip/Transforms/FusionAnchor.h) ;;
+              include/hip/Dialect/Hip/Transforms/FusionPredicates.h) ;;
+              lib/Dialect/Hip/Transforms/FusionAnchor.cpp) ;;
+              include/hip/Dialect/Hip/IR/AttentionDesc.h) ;;
+              lib/Dialect/Hip/IR/Attention*Desc.cpp) ;;
+              lib/Runtime/real/rocmlir.cpp) ;;
+              tools/problem-cache/*) ;;
+              cmake/rocmlirTriton-* | cmake/deps.*) ;;
+              .github/workflows/windows-rmt.yml) ;;
+              .github/workflows/windows-rmt-test.yml) ;;
+              .github/workflows/build-required.yml) ;;
+              *) return 1 ;;
+            esac
+          }
+          # A change to one of these cannot change what the GPU suites run.
+          # List a path only when windows-build-real.yml's build leaves it out
+          # of every binary the suites use. These stay unlisted on purpose:
+          # include/hip/*_abi.h and lib/Dialect/Hip/IR/HipKQuantOps.cpp (always
+          # compiled), the RocMlir passes and HipToTosa (always linked),
+          # tools/problem-cache and tools/turboquant (used by that build), and
+          # test/genai_accuracy (run by the suites).
+          is_gpu_neutral() {
+            case "$1" in
+              # The Loom backend (HIP_EP_ENABLE_LOOM, off in that build).
+              lib/Loom/* | include/hip/Loom/*) ;;
+              third_party/hrx-system | .gitmodules) ;;
+              # The ggml path (HIPDNN_EP_BUILD_GGML, off in that build).
+              lib/HipepBackend/* | tools/ggml-tblgen/*) ;;
+              include/hip/Frontend/Ggml/* | lib/Frontend/Ggml/*) ;;
+              include/hip/Dialect/Ggml/* | lib/Dialect/Ggml/*) ;;
+              include/hip/Conversion/GgmlToHip/*) ;;
+              lib/Conversion/GgmlToHip/*) ;;
+              lib/Conversion/HipToLLVM/KQuantLowering.cpp) ;;
+              lib/Runtime/Kernels/hip/kquant/*) ;;
+              lib/Runtime/Kernels/hip/row_program/*) ;;
+              lib/Runtime/Kernels/hip/ssm_scan/*) ;;
+              lib/Runtime/Kernels/hip/strided_gather/*) ;;
+              lib/Runtime/Kernels/hip/token_major_gqa/*) ;;
+              lib/Runtime/Kernels/hip/autotune/kquant_mmq/*) ;;
+              lib/Runtime/Kernels/hip/autotune/kquant_mmvq/*) ;;
+              lib/Runtime/Kernels/hip/autotune/token_major_gqa/*) ;;
+              lib/Runtime/real/kquant.cpp) ;;
+              lib/Runtime/real/kquant_contract.h) ;;
+              lib/Runtime/real/gated_delta_net_ggml.cpp) ;;
+              lib/Runtime/real/moe_route.cpp) ;;
+              lib/Runtime/real/ssm_scan.cpp) ;;
+              lib/Runtime/real/strided_gather.cpp) ;;
+              lib/Runtime/real/token_major_gqa.cpp) ;;
+              # Tests that run on the build runners or in kernel_ut.
+              test/lit/* | test/unit/* | test/runtime/*) ;;
+              test/numeric/* | test/e2e/*) ;;
+              lib/Runtime/Kernels/unit_test/*) ;;
+              # Scripts and examples that no Windows build or test uses.
+              scripts/* | docker/* | examples/*) ;;
+              tools/kv_pareto/* | tools/oga-test/*) ;;
+              tools/onnx-merged-convert/* | tools/onnx-model-splitter/*) ;;
+              tools/perf-report/* | tools/pr-review/*) ;;
+              tools/prune-logits/* | tools/rgp_parser/*) ;;
+              # Workflows that do not build or test the package.
+              .github/workflows/linux-*.yml) ;;
+              .github/workflows/windows-build-loom.yml) ;;
+              .github/workflows/windows-rmt.yml) ;;
+              .github/workflows/windows-rmt-test.yml) ;;
+              .github/workflows/pages.yml) ;;
+              .github/workflows/pre-commit.yml) ;;
+              .github/workflows/pr-*.yml) ;;
+              .github/workflows/transform-review*.yml) ;;
+              # Repository metadata.
+              .cursor/* | .cursorrules | .clinerules | .gitignore) ;;
+              .github/CODEOWNERS) ;;
+              .lintrunner.toml | .pre-commit-config.yaml) ;;
+              *) return 1 ;;
+            esac
+          }
 
           case "$EVENT" in
             workflow_dispatch)
@@ -58,11 +220,15 @@ jobs:
               ;;
             # A push to main or a release branch must upload artifacts even
             # when the diff is documentation. Later GPU runs and releases
-            # read those artifacts from the latest successful run.
+            # read those artifacts from the latest successful run. On main the
+            # diff still decides whether the GPU suites run.
             push)
-              echo "push: building"
-              build
-              exit 0
+              if [ "$GITHUB_REF" != "refs/heads/main" ]; then
+                echo "push to $GITHUB_REF: building"
+                build
+                exit 0
+              fi
+              spec="${PUSH_BASE}...${PUSH_HEAD}"
               ;;
             # Three-dot: changes this pull request or merge group introduced.
             pull_request) spec="${PR_BASE}...${PR_HEAD}" ;;
@@ -89,13 +255,33 @@ jobs:
             exit 0
           fi
 
+          # A three-dot diff misses the commits that a force push removed.
+          if [ "$EVENT" = "push" ] &&
+             [ "$(jq -r '.status' <<< "$json")" != "ahead" ]; then
+            echo "::warning::push is not a fast-forward; building"
+            build
+            exit 0
+          fi
+
+          # A bump of the project version is listed as @version-bump: exactly
+          # that one line of the root CMakeLists.txt, read from the patch. Any
+          # other edit of the file, or a missing patch, keeps the file name.
           if ! list=$(jq -r '
+            def version_bump:
+              .filename == "CMakeLists.txt" and .status == "modified"
+              and .additions == 1 and .deletions == 1
+              and ((.patch // "") | test(
+                "\n project[(]\n   onnx-hipdnn-ep\n"
+                + "-  VERSION [0-9]+[.][0-9]+[.][0-9]+\n"
+                + "[+]  VERSION [0-9]+[.][0-9]+[.][0-9]+\n"));
             if (.files | type) != "array" then
               "@invalid"
             elif (.files | length) >= 300 then
               "@truncated"
             else
-              .files[] | .filename, (.previous_filename // empty)
+              .files[]
+              | if version_bump then "@version-bump"
+                else .filename, (.previous_filename // empty) end
             end
           ' <<< "$json"); then
             echo "::warning::could not read compare payload; building"
@@ -118,6 +304,12 @@ jobs:
               ;;
           esac
 
+          if [ -z "$list" ] && [ "$EVENT" = "push" ]; then
+            echo "compare is empty; building"
+            build
+            exit 0
+          fi
+
           if [ -z "$list" ]; then
             echo "compare is empty; skipping compile"
             skip
@@ -125,20 +317,43 @@ jobs:
           fi
 
           code=
+          loom=false
+          rmt=false
+          gpu=false
+          gpu_inputs=
           while IFS= read -r f; do
             [ -z "$f" ] && continue
             case "$f" in
-              docs/*|site/*|*.md) ;;
-              *) code+="$f"$'\n' ;;
+              docs/*|site/*|*.md|@version-bump) ;;
+              *)
+                code+="$f"$'\n'
+                if is_loom_input "$f"; then
+                  loom=true
+                fi
+                if is_rmt_input "$f"; then
+                  rmt=true
+                fi
+                if ! is_gpu_neutral "$f"; then
+                  gpu=true
+                  gpu_inputs+="$f"$'\n'
+                fi
+                ;;
             esac
           done <<< "$list"
 
-          if [ -n "$code" ]; then
+          echo "GPU suites needed: $gpu"
+          printf '%s' "$gpu_inputs"
+          if [ "$EVENT" = "push" ]; then
+            echo "push to main: building"
+            build true true "$gpu"
+          elif [ -n "$code" ]; then
             echo "Compile inputs:"
             printf '%s' "$code"
-            build
+            echo "Loom backend inputs changed: $loom"
+            echo "RMT inputs changed: $rmt"
+            build "$loom" "$rmt" "$gpu"
           else
-            echo "Documentation and site changes only; skipping compile"
+            echo "Documentation, site or project version only; skipping compile"
             printf '%s\n' "$list"
             skip
           fi

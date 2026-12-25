@@ -69,7 +69,7 @@ existing `--convert-hip-to-llvm` pipeline.
 | `InstanceNormalization` | `hip.instance_norm` | `instance_norm_kernel.hip`; long rows use `group_norm_kernel.hip` |
 | `BatchNormalization` | `hip.batch_norm` | custom HIP kernel; inference only |
 | `GroupNorm` (`com.microsoft`) | `hip.group_norm` | `group_norm_kernel.hip` |
-| `GroupNormalization` (opset 21) | `hip.group_norm` | `group_norm_kernel.hip`; NCHW, per-channel scale and bias only |
+| `GroupNormalization` | `hip.group_norm` | `group_norm_kernel.hip`; NCHW; per-channel scale and bias (opset 21), or constant per-group ones (opset 18); a following per-channel Mul / Add and SiLU fuse into it |
 | `Relu` / `LeakyRelu` / `Add` over a single-use `InstanceNormalization` or GroupNorm (fused) | `hip.group_norm` with `activation`, `alpha`, `residual` | `group_norm_kernel.hip`; InstanceNormalization needs a static C |
 | `RMSNormalization` | `hip.rms_norm` | `rms_norm_kernel.hip` |
 | `SimplifiedLayerNormalization` | `hip.rms_norm` | `rms_norm_kernel.hip` |
@@ -204,7 +204,7 @@ shifted two-pass FP32 statistics.
 | `QLinearMul` (`com.microsoft`) | `hip.qmul` | decomposed, then QDQ fusion |
 | `QLinearConcat` (`com.microsoft`) | DQ + Concat + Q | no fused kernel |
 | `QLinearGlobalAveragePool` (`com.microsoft`) | DQ + `hip.global_pool` + Q | `channels_last` transposed around the pool |
-| `QLinearAveragePool` (`com.microsoft`) | DQ + `hip.pool` + Q | `channels_last` transposed around the pool |
+| `QLinearAveragePool` (`com.microsoft`) | DQ + `hip.pool` + Q | `channels_last` transposed around the pool; without it the three fuse to `hip.pool` with quantized I/O |
 | `QLinearLeakyRelu` (`com.microsoft`) | DQ + `hip.leaky_relu` + Q | int8 or uint8, then the f32 LeakyRelu kernel |
 | `QLinearSigmoid` (`com.microsoft`) | DQ + `hip.sigmoid` + Q | int8 or uint8, then the f32 Sigmoid kernel |
 | `QLinearMatMul` | `hip.qlinear_matmul` | `qlinear_matmul_kernel.hip` |
@@ -260,7 +260,7 @@ runtime coverage.
 
 | ONNX | HIP | Backend |
 |---|---|---|
-| `Softmax` | `hip.miopen.softmax` | `hip_softmax_typed`, custom HIP kernel. Last axis only (normalized `axis == rank-1`); a missing `axis` is accepted for rank 2 only, where the opset defaults agree. f16/f32; the kernel also takes bf16, but the MorphiZen importer maps ONNX BFLOAT16 to f32 today |
+| `Softmax` | `hip.miopen.softmax` | `hip_softmax_typed` for the last axis; `hip_softmax_strided_typed` for any other axis (normalized `axis` carried on the op). A missing `axis` is the last axis. Before opset 13, `axis` starts a flattened suffix and defaults to 1, so the importer marks such a node `legacy_axis_flatten` and only its last axis is lowered; other axes stay as `onnx.Softmax`. f16/f32; the kernels also take bf16, but the MorphiZen importer maps ONNX BFLOAT16 to f32 today |
 
 ### Element-wise Tensor Ops
 
@@ -306,6 +306,7 @@ runtime coverage.
 | `Upsample` | `hip.resize` | Schema 9 `scales` input and opset 7–8 `scales` attribute; asymmetric coordinates, nearest uses floor |
 | `HardSigmoid` | `hip.mul` + `hip.add` + `hip.max` + `hip.min` | Clip(alpha*x + beta, 0, 1); decomposed pre-lowering; f16/f32 only |
 | `HardSwish` | `hip.mul` (with the `HardSigmoid` decomposition) | x * HardSigmoid(x, 1/6, 0.5); decomposed pre-lowering; f16/f32 only |
+| `LSTM` | `hip.gemm` + `hip.sigmoid` + `hip.tanh` + `hip.mul` + `hip.add` | Unrolled pre-lowering over a static sequence length; one input-projection Gemm per direction, one recurrent Gemm per step, skipped in the first step only for a zero initial state and a finite constant `R`; default activations; f16/f32 only |
 
 Unmapped ops default to `hip.<OpType>`.
 

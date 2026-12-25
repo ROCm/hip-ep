@@ -51,6 +51,28 @@ def SimplifyOnnxPass : Pass<"simplify-onnx", "mlir::ModuleOp"> {
           frees up any function argument that was wired up only to feed
           that type-donor slot.
 
+      * f64 -> f32 demotion
+          The GPU runtime has f32 <-> f64 (and bf16 <-> f64) casts, but lacks
+          f16 <-> f64 casts and f64 kernels for most ops. Double precision is
+          also rarely meaningful for compute inside an f32/f16 graph (the usual
+          source is a mixed-precision normalization that casts to double,
+          reduces, and casts back). When a function's own signature has no
+          f64 tensor, every f64 tensor value in its body becomes f32:
+          result types, onnx.Constant / dense attribute payloads, and the
+          integer dtype attributes (`to`, `dtype`) that name f64. Casts that
+          become same-type identities are forwarded. A function is left
+          untouched when f64 crosses its boundary (arguments, results,
+          block arguments, calls, regions), a constant cannot be rewritten
+          inline, the function has an f64 onnx.Range (rounding its bounds
+          changes the produced sequence), an f64 Floor/Ceil/Round/Sign/Mod
+          (rounding can flip integer or zero boundaries), an op that touches
+          f64 produces an integer or BOOL result (rounding can change a cast,
+          comparison, or index; onnx.Shape, onnx.Size, and consumers whose f64
+          operands are proven exact in f32 are exempt), an f64 constant would overflow to
+          infinity or underflow to 0 in f32, or it casts an integer wider than
+          24 bits to f64 (f32 cannot represent all such integers), so no
+          caller/callee type mismatch can result.
+
     Future-friendly: additional simplifiers (e.g. onnx.EyeLike /
     onnx.RandomNormalLike, which are similar shape/type-donor patterns)
     can be added by writing one `static void simplify<Op>(func::FuncOp)`
@@ -63,7 +85,15 @@ def SimplifyOnnxPass : Pass<"simplify-onnx", "mlir::ModuleOp"> {
         so the existing "metadata captures the original signature"
         contract asserted by test/lit/Pipeline/module-metadata.mlir
         stays intact.
+      * Functions with call sites (func.call in the module) keep their
+        argument lists, so no call is left with a mismatched operand count.
+
+    Set `demote-f64=false` to keep f64 untouched.
   }];
+  let options = [
+    Option<"demoteF64", "demote-f64", "bool", /*default=*/"true",
+           "Demote f64 tensors to f32 inside functions with no f64 boundary.">
+  ];
   let dependentDialects = [
     "mlir::func::FuncDialect"
   ];
@@ -180,27 +210,6 @@ def OptimizeMemRefsPass : Pass<"hip-optimize-memrefs", "mlir::func::FuncOp"> {
   ];
 }
 
-def HoistPointwiseOverViewsPass
-    : Pass<"hip-hoist-pointwise-over-views", "mlir::func::FuncOp"> {
-  let summary = "Move pointwise ops above the views that follow an anchor";
-  let description = [{
-    A pointwise op that HIP-to-TOSA converts, whose other inputs are constant
-    scalars and whose result type is that of its one tensor input, maps each
-    element of that input on its own, so it commutes with ops that only move
-    elements. The pass looks only at the top-level block of main_graph, the
-    block that the anchor fusion plans. When that input is a chain of
-    single-use element-move ops (reshapes, transposes, slices) over the
-    single-use result of a gemm or convolution anchor, the op is rebuilt on
-    the anchor's result and the chain is replayed after it. The anchor fusion
-    then takes the op into the kernel's epilogue instead of running it as a
-    kernel of its own behind a view it cannot absorb, such as the crop after
-    a decomposed ConvTranspose. The op then also computes the elements that
-    the chain drops, so the anchor's result may have at most 50% more
-    elements than the op's input.
-  }];
-  let dependentDialects = ["mlir::tensor::TensorDialect"];
-}
-
 def HoistPointwiseOverUpsamplePass
     : Pass<"hip-hoist-pointwise-over-upsample", "mlir::func::FuncOp"> {
   let summary = "Run a pointwise op before the upsamples that feed it";
@@ -223,190 +232,35 @@ def HoistPointwiseOverUpsamplePass
     upsampled operands, all shapes static; an integer divide or modulo is left
     in place.
 
+    A hip.expand counts as such an op: a broadcast copies each input element
+    along the axes it grows, so `OP(Expand(x), scalar)` becomes
+    `Expand(OP(x, scalar))`, and a static Tile, which lowers to a broadcast
+    between reshapes, is covered as a chain. Two broadcasts are the same move
+    when their shape operands are the same value or inline constants of the
+    same value.
+
+    The same holds for a chain of such ops in which each is the only reader of
+    the one before: the op moves in front of the part of the chain that all
+    its operands share. A chain that keeps the element count is taken when two
+    operands come through it, so that one chain is left: a DepthToSpace is a
+    reshape, a transpose and a reshape, and
+    `Add(DepthToSpace(a), DepthToSpace(b))` becomes `DepthToSpace(Add(a, b))`.
+    With one operand the chain must return more elements than it reads.
+
     Pipeline placement: in the shared ONNX-to-HIP head, after
     `--convert-onnx-to-hip`, so that on the rocMLIR path the fusion sees the
-    op next to the producer of the upsample input.
-  }];
-  let dependentDialects = ["mlir::tensor::TensorDialect"];
-}
-
-def RocMlirPreFusionPass
-    : Pass<"hip-rocmlir-pre-fusion", "mlir::func::FuncOp"> {
-  let summary = "Rewrite main_graph into forms the rocMLIR fusion can take";
-  let description = [{
-    Applies the pre-fusion patterns to the ops of the top-level block of
-    main_graph, the block that the anchor fusion plans, without folding. It
-    runs after hip-fuse-rocmlir-elementwise, so a pattern can see which
-    pointwise readers are grouped into hip.rocmlir_elementwise modules. The
-    patterns:
-
-    - A hip.gather of one constant in-range index, or of a 1-D constant of
-      consecutive in-range indices, on static floating-point data becomes a
-      tensor.extract_slice of the gathered axis, plus a
-      tensor.collapse_shape that drops the axis for a scalar index, when its
-      result has one reader that will likely run in a rocMLIR kernel: an
-      anchor, a module next to an anchor, a module that the anchor pass makes
-      into a kernel of its own (the test of its outlinesAlone), or a fusable
-      view whose result in turn has such a reader. A module
-      takes each input once, so one op inside it must read the input. The
-      fusion absorbs the view into that kernel, so the gather launch goes
-      away. A slice that a kernel reads through several readers, or that the
-      fusion declines, would become a copy for each HIP reader; a gather with
-      an identical sibling is skipped, since CSE would merge the two slices.
-  }];
-  let dependentDialects = ["mlir::tensor::TensorDialect"];
-}
-
-def RocMlirPrepareQuantPass
-    : Pass<"hip-rocmlir-prepare-quant", "mlir::func::FuncOp"> {
-  let summary = "Prepare the quantize trees of main_graph for rocMLIR kernels";
-  let description = [{
-    First splits each static 4-bit hip.matmul_nbits into hip.unpack_int4, a
-    blocked dequantize and a transposed hip.matmul, so the fusion treats it
-    as a matmul anchor. Then moves each per-tensor quantize backward through
-    the element-move ops that feed it, so those ops run on 8- or 16-bit
-    values. Then replaces each QLinearConv and QLinearMatMul whose requantize
-    multiplier is below 2^-33 on every channel with a constant of its output
-    zero point, and rewrites each QLinearConv and QLinearMatMul with ui8
-    weights or a non-zero weight zero point into hip.quant_conv /
-    hip.quant_matmul on i8 weights w - offset, a second integer op over a
-    filter of the shifted weight zero points zw' (the zw' * window-sum term of
-    the zero-point correction), their difference, and the requantize
-    epilogue; the constant correction terms go into the i32 bias. Last,
-    rebiases each unsigned 8-bit tree that ends in a planned integer anchor
-    to signed 8-bit. The order matters: the sinking fixes the final shape of
-    each tree, and the rebias then plans the QLinear and dequantized
-    convolutions on i8 inputs. Only main_graph is changed.
-  }];
-  let dependentDialects = ["mlir::tensor::TensorDialect"];
-}
-
-def FuseRocMlirElementwisePass
-    : Pass<"hip-fuse-rocmlir-elementwise", "mlir::func::FuncOp"> {
-  let summary = "Group the pointwise ops of main_graph into "
-                "hip.rocmlir_elementwise modules";
-  let description = [{
-    Walks main_graph in block order. From each pointwise op that is in no
-    module yet, the pass grows a module through the readers of the module,
-    and wraps the module in one hip.rocmlir_elementwise op. A module holds
-    the pointwise ops that HIP-to-TOSA converts, transposes, static
-    reshapes, dequantizes and quantizes. A module ends
-    where an anchor epilogue must end: before an op that broadcasts a module
-    value, after a quantize, and at an op whose other input depends on the
-    module. A dequantize only starts a module. Broadcasts, slices and
-    dynamic reshapes stay outside as module inputs. No input or result is an
-    integer wider than 32 bits, no result is rank 0, and a module of views
-    alone is not made. Inline scalar constants stay outside as inputs.
-    hip-fuse-rocmlir-anchor consumes the modules.
-  }];
-  let dependentDialects = [
-    "mlir::tensor::TensorDialect"
-  ];
-}
-
-def InlineRocMlirElementwisePass
-    : Pass<"hip-inline-rocmlir-elementwise", "mlir::func::FuncOp"> {
-  let summary = "Inline every hip.rocmlir_elementwise body back into its "
-                "function";
-  let description = [{
-    Replaces each hip.rocmlir_elementwise op with the ops of its body. With
-    hip-fuse-rocmlir-elementwise before it, the function computes what it
-    computed before the grouping.
-  }];
-}
-
-def FuseRocMlirAnchorPass
-    : Pass<"hip-fuse-rocmlir-anchor", "mlir::func::FuncOp"> {
-  let summary = "Outline each convolution, matmul, gemm and attention "
-                "anchor of main_graph with its hip.rocmlir_elementwise "
-                "modules into a rocMLIR kernel";
-  let description = [{
-    Plans every kernel first and outlines them after. In block order, each
-    anchor takes the modules that read its result as its epilogue, when the
-    module keeps the shape of every value it reads from the kernel and reads
-    no value that depends on the kernel. A quantized anchor continues through
-    the modules that read its quantized results, and writes no float value
-    that a dequantize widened. A transpose or static reshape outside any
-    module, read from the kernel, is also an epilogue op, and so is a chain
-    of single-use reshapes that leads to such a view or to a module. Then each
-    anchor takes, as a prologue of an activation operand, a module that only
-    the anchor reads. A module with several inputs, or one input and a
-    dequantize or quantize, joins only while the anchor reloads its operand
-    few times, because the kernel recomputes the module on every reload.
-    Every module that no anchor takes is inlined back before the outline, so
-    a kernel can still absorb its views and unary ops one by one. A
-    QLinearConv, a QLinearMatMul and a convolution of dequantizes become
-    integer anchors only when their kernel outlines; a declined op keeps its
-    HIP kernel. A module that no anchor takes and that saves a launch stays
-    whole and becomes a rock.nongemm kernel. After the outline, a
-    matmul or gemm kernel whose only result feeds the A operand of the next
-    gemm merges into it when the gemm-elementwise-gemm shape gates pass.
-    A hip.multi_head_attention that a rocMLIR kernel takes
-    (describeRockAttention) is an anchor too, planned by the same steps. Any
-    other hip.multi_head_attention stays a HIP op.
-    Only main_graph is changed. Run hip-rocmlir-prepare-quant and
-    hip-fuse-rocmlir-elementwise before it.
+    op next to the producer of the upsample input. The head runs it with
+    `over-broadcasts=false`: a rocMLIR kernel reads a broadcast as a view, so
+    an op on the broadcast tensor costs no launch there, while the hoisted op
+    leaves the epilogue of the kernel it was in and becomes a kernel of its
+    own (mask arithmetic behind an Expand next to a matmul, say). The default
+    flow runs the pass once more behind the head with broadcasts taken.
   }];
   let options = [
-    Option<"arch", "arch", "std::string", /*default=*/"\"\"",
-           "Target GPU architecture, stamped as rock.arch on each outlined "
-           "kernel. Empty leaves rock.arch unset.">,
-    ListOption<"gemmGemmAccelTypes", "gemm-gemm-accel-types", "std::string",
-               "Gemm element types (as printed, e.g. f16) that have matrix "
-               "acceleration on the target. Both gemms of a "
-               "gemm-elementwise-gemm kernel must read a listed type; an "
-               "empty list merges no pair.">,
-    Option<"standaloneElementwise", "standalone-elementwise", "bool",
-           /*default=*/"true",
-           "Outline an elementwise module that no anchor takes as a rocMLIR "
-           "kernel of its own. False inlines every such module, so its ops "
-           "run as HIP kernels.">,
-    Option<"peelMinInputElements", "peel-min-input-elements", "int64_t",
-           /*default=*/"8",
-           "A transpose at the edge of a standalone elementwise module leaves "
-           "the kernel only when its input innermost dimension has at least "
-           "this many elements.">,
-    Option<"peelMinOutputElements", "peel-min-output-elements", "int64_t",
-           /*default=*/"32",
-           "A transpose at the edge of a standalone elementwise module leaves "
-           "the kernel only when its output innermost dimension has at least "
-           "this many elements.">,
-    Option<"int4Weights", "int4-weights", "bool", /*default=*/"false",
-           "Take the packed-int4 weight dequantize of a 1x1 convolution, or "
-           "of the B operand of a matmul or gemm (per column or blocked along "
-           "K, signed or unsigned), into its kernel, which then reads the "
-           "4-bit weights. rocMLIR packs an i4 operand under only some "
-           "perfConfigs, so this needs autotuning, which skips the ones that "
-           "fail.">,
-    Option<"attention", "attention", "bool", /*default=*/"true",
-           "Outline a hip.multi_head_attention that the rock.attention "
-           "lowering takes into a rocMLIR kernel. False keeps every such "
-           "operation a HIP op.">
+    Option<"hoistOverBroadcasts", "over-broadcasts", "bool", /*default=*/"true",
+           "Also move a pointwise op in front of a hip.expand">,
   ];
-  let dependentDialects = [
-    "mlir::arith::ArithDialect",
-    "mlir::tensor::TensorDialect",
-    "mlir::ub::UBDialect"
-  ];
-}
-
-def FuseROCMlirReportPass
-    : Pass<"hip-rocmlir-fusion-report", "mlir::ModuleOp"> {
-  let summary = "Write one JSON line per rocMLIR kernel dispatch";
-  let description = [{
-    Appends a JSON-lines record for every hip.rocmlir dispatch and one record
-    per host function to the output file. A kernel record holds the first
-    anchor op, the multiset of op names in the kernel, the kernel signature
-    and a hash of the kernel body with its symbol name removed. A host record
-    holds the multiset of op names left in that function. Two fusion
-    pipelines make the same kernels when their records are equal as
-    multisets, independent of kernel names and kernel order. The IR is not
-    changed.
-  }];
-  let options = [
-    Option<"output", "output", "std::string", /*default=*/"\"-\"",
-           "File the records are appended to; '-' writes to stderr.">
-  ];
+  let dependentDialects = ["mlir::tensor::TensorDialect"];
 }
 
 def HipFusionTransformPass
@@ -491,46 +345,32 @@ def DecomposeConvTransposePass
   ];
 }
 
-def WinogradConvPass : Pass<"hip-winograd-conv", "mlir::func::FuncOp"> {
-  let summary = "Run eligible fp16 3x3 convs as fused Winograd F(2x2, 3x3) kernels";
+def RecognizeNearestUpsamplePass
+    : Pass<"hip-recognize-nearest-upsample", "mlir::func::FuncOp"> {
+  let summary = "Replace a nearest upsample written as reshapes, broadcasts "
+                "and transposes by one hip.resize";
   let description = [{
-    Rewrites a `hip.conv` into a `hip.winograd_conv` when it is fp16, NCHW,
-    rank 4 with static shapes, a 3x3 filter that is a model constant, stride
-    1, dilation 1, padding 1 on every side and group 1, and when the gate
-    (isProfitable) says the Winograd kernel is faster: a channel/spatial-size
-    heuristic without the band of large channel counts at small spatial
-    sizes, where the tuned rocMLIR conv wins. A conv that reads an upsample,
-    transpose, reshape or slice is left alone: a rocMLIR conv reads those as
-    views.
+    Exporters write an integer nearest-neighbour upsample as a chain of
+    reshapes, broadcasts (ONNX Tile or Expand, both hip.expand) and
+    transposes. Every result element of such a chain is a copy of one input
+    element. The pass takes each chain of static tensor.expand_shape,
+    tensor.collapse_shape, hip.transpose and hip.expand ops in which every op
+    is the only reader of the one before, follows which input element each
+    result element copies, and replaces the longest run of the chain that
+    copies what a nearest upsample reads, result element (n, c, i, j) from
+    input element (n, c, i / fi, j / fj), by
 
-    Only convs in the function's entry block are rewritten: the kernel reads
-    a few bytes around its input, which must therefore be pooled
-    (`hip-winograd-guard-inputs`), and `hip-pool-allocs` only pools the
-    entry block.
+      hip.resize {mode = nearest, coord_transform = asymmetric,
+                  nearest_mode = floor}
 
-    A `hip.leaky_relu`, or a `hip.max` with a zero constant (ReLU), that is the
-    only user of the conv result moves into the op as its `activation`.
-    With `fuse-residual`, so does the chain
-    `[act] -> [hip.mul by a splat constant] -> hip.add(r) -> [act]` when the
-    conv has a bias and its shape is in the residual instances' class
-    (`WinogradConvOp::isResidualClass`: even H and W, K a multiple of 8) and
-    `r` has the result's type: `r` becomes
-    the op's `residual`, the constant its `post_scale` and the last activation
-    its `post_activation`. Every value in the chain must have one reader.
-    A conv whose every reader is a `tensor.extract_slice` (a merged sibling
-    group) stays on rocMLIR.
-
-    The op leaves this pass without a configuration (`waves` 0): the
-    compiler later picks the compiled instance by the shape rule
-    (pickWinogradInstance). The pass runs first in the rocMLIR fusion passes
-    when Winograd is on.
+    The run must contain a broadcast, keep the first two axes, scale each of
+    the other one to three axes by an integer factor, and have one of the
+    float types hip.resize takes. The chain is recognized by what it
+    computes, not by its shape, so the order and the number of its ops do
+    not matter. Tensors of more than 2^24 elements are left alone, since the
+    chain is followed element by element at compile time.
   }];
-  let options = [
-    Option<"fuseResidual", "fuse-residual", "bool", /*default=*/"true",
-           "Take a residual add (with an optional scale before it and an "
-           "activation after it) into the op">
-  ];
-  let dependentDialects = ["mlir::hip::HipDialect"];
+  let dependentDialects = ["mlir::tensor::TensorDialect"];
 }
 
 def FoldBatchNormPass
@@ -573,6 +413,33 @@ def FoldSliceStackTransposePass
   }];
 }
 
+def FuseReduceOfProductPass
+    : Pass<"hip-fuse-reduce-of-product", "mlir::func::FuncOp"> {
+  let summary = "Reduce an elementwise product without writing the product tensor";
+  let description = [{
+    A hip.mul whose only reader is a hip.reduce_sum or hip.reduce_mean becomes
+    one hip.reduce_product: its kernel reads the two operands and writes the
+    reduced tensor, so the product tensor is neither written nor read back. A
+    square (hip.mul(x, x), which a ReduceSumSquare and a constant Pow(x, 2)
+    convert to) is the same with one value twice.
+
+    The operands, the product and the result need static shapes and one
+    element type, f16 or f32. The reduced axes must be constant and one run of
+    adjacent axes, and along that run each operand must have the product's
+    extents or be broadcast along all of it. A product with another reader
+    stays. The fused kernel accumulates the products in fp32, so an f16 result
+    can differ in the last place from the two ops, which round the product to
+    f16 first.
+
+    It runs in the shared ONNX->HIP head behind hip-fold-layer-norm, so the
+    squares of a primitive LayerNorm fold into the norm first.
+  }];
+  let dependentDialects = [
+    "mlir::hip::HipDialect",
+    "mlir::tensor::TensorDialect"
+  ];
+}
+
 def FoldLayerNormPass
     : Pass<"hip-fold-layer-norm", "mlir::func::FuncOp"> {
   let summary = "Fold primitive single-axis LayerNorm chains and residual adds into one norm op";
@@ -594,17 +461,6 @@ def FoldLayerNormPass
     as vectors through tensor.collapse_shape. This form is matched without
     the rank>4 packs. On the rocMLIR path a neighbouring anchor kernel takes
     the transpose as a view.
-
-    Without the mean subtraction, x * rsqrt(ReduceMean(x * x) + eps) becomes
-    hip.rms_norm with a scale of ones, and the L2 form
-    x * rsqrt(ReduceSum(x * x) + eps) becomes hip.rms_norm with a scale of
-    1/sqrt(D) and epsilon eps/D, D being the last dimension. A same-shape
-    hip.add feeding a hip.rms_norm folds into hip.skip_rms_norm {round_sum},
-    which normalizes the sum rounded to its element type as the separate add
-    did; rms_norm(x) * swish(z) with a plain f32 SiLU becomes
-    hip.gated_rms_norm {silu}; and exact f16<->f32 casts around these norms
-    fold into them. A residual whose dynamic extents are not proven equal
-    stays separate.
 
     Only f16 and f32 chains with a static normalized dimension and a scalar
     constant epsilon fold; an intermediate with other users stays for them. It runs
@@ -751,20 +607,9 @@ def PromoteStridedHipOperandsPass
 
     This placement ensures the new transient allocations are routed through
     the HIP memory pool instead of producing extra hipMalloc calls.
-
-    A floating-point input whose static layout may still be dense at runtime
-    (for example a slice whose strided outer extents are dynamic and turn out
-    to be 1) is copied only when `hip.is_contiguous` fails. Otherwise the
-    consumer reads `hip.contiguous_alias` of the source through an
-    `arith.select`, which keeps both the source and the temporary live through
-    the consumer for pool planning. Inputs the consumer writes are always
-    copied.
   }];
   let dependentDialects = [
-    "mlir::arith::ArithDialect",
-    "mlir::hip::HipDialect",
-    "mlir::memref::MemRefDialect",
-    "mlir::scf::SCFDialect"
+    "mlir::memref::MemRefDialect"
   ];
 }
 
@@ -859,6 +704,50 @@ def PoolAllocsPass : Pass<"hip-pool-allocs", "mlir::func::FuncOp"> {
     "mlir::arith::ArithDialect",
     "mlir::memref::MemRefDialect"
   ];
+}
+
+def ResolvePoolDomainConflictsPass
+    : Pass<"hip-resolve-pool-domain-conflicts", "mlir::ModuleOp"> {
+  let summary = "Resolve pool domain conflicts across outlined calls";
+  let description = [{
+    Run after hip-pool-allocs and before hip-collect-pool-metadata. Follow
+    aliases through each call and choose one domain ID per hip.get_pool
+    that is safe at every call site. Outlined operations declare their
+    callees and pool isolation policy. Verify the proposed IDs
+    before rewriting. Entry IDs, sizes, acquisition points and view offsets
+    are unchanged. A partially live domain cannot be shared.
+  }];
+}
+
+def VerifyPoolDomainsPass : Pass<"hip-verify-pool-domains", "mlir::ModuleOp"> {
+  let summary = "Check device pool ownership across outlined control flow";
+  let description = [{
+    Check the current IDs or a proposed assignment without rewriting IR.
+    Reject a call if it or a descendant may acquire a domain that the caller
+    still references in the same runtime pool array.
+  }];
+  let options = [
+    ListOption<"propose", "propose", "std::string",
+               "Check function:domain:replacement instead of the ID in the IR">
+  ];
+}
+
+def CollectPoolMetadataPass
+    : Pass<"hip-collect-pool-metadata", "mlir::ModuleOp"> {
+  let summary = "Copy @main_graph's pool summary from the function onto the "
+                "module";
+  let description = [{
+    hip-pool-allocs is a function pass: it records each function's pool
+    summary (hipdnn.pool_size, hipdnn.buffer_count, hipdnn.buffer_offsets,
+    and for several domains hipdnn.domain_count, hipdnn.pool_sizes,
+    hipdnn.buffer_domains) on that function, because a function pass may not
+    write its parent module while other threads run it on sibling functions.
+
+    After optional pool domain conflict resolution, copy @main_graph's summary onto
+    the module, where hip-generate-interface reads it to size pool 0 at
+    session start. Attributes @main_graph does not have are removed from the
+    module. The per-function copies are removed afterwards.
+  }];
 }
 
 def HoistAllocSizeArithPass
@@ -967,6 +856,13 @@ def RelaxMultiDynExpandShapePass
 
     Single-dyn-per-group `memref.expand_shape` and all `memref.collapse_shape`
     are left untouched — upstream handles those correctly.
+
+    It also works around upstream folding constant `output_shape` operands
+    into static strides while keeping a dynamic result type ("expected result
+    type with stride = N instead of dynamic").  A `memref.expand_shape` whose
+    dynamic result dim has a constant `output_shape` operand is rebuilt with
+    that dim static (and the source dim static when its whole group becomes
+    static), bracketed by `memref.cast`s to the original types.
 
     Canonical IR pattern that triggers a match (ONNX `Range -> Reshape`
     materialising 2-D position_ids):
@@ -1369,7 +1265,7 @@ def ExternalizeConstantsPass
   let description = [{
     Validates every `hip.constant` and the unique compiler-owned absolute order,
     appends unmarked plugin carriers in stable module walk order, plans one
-    64-byte-aligned layout, serializes the current constants.bin/json artifacts,
+    256-byte-aligned layout, serializes the current constants.bin/json artifacts,
     and only then commits IR rewrites and the existing parallel module metadata
     arrays.
 
@@ -1514,28 +1410,13 @@ def MergeSiblingMatmulsPass
 
     Ops with a transposed A, dynamic K or N, non-constant weights, or siblings
     in another block are left unchanged.
-
-    With `require-kernel-readers=false` every sibling in every block joins,
-    whatever reads it; a reader that needs a dense operand gets a copy from
-    `hip-promote-strided-operands`, and one that reads a dense slice in place
-    (a single decode row) does not. The default ONNX-to-HIP pipeline runs it
-    this way with `decode-gemv-only` after `hip-fusion-transform` (and before
-    constant externalization), so only single-row or dynamic-M fp16 `hip.matmul`
-    projections with exclusive constant weights and GEMV-eligible dimensions
-    (`!transB`, `K <= 8192`, `N % 8 == 0`, merged `N <= 16384`) merge into one
-    wide GEMV without affecting static multi-row models, duplicating shared
-    weights, or interfering with matmul-matching fusions.
   }];
   let options = [
     Option<"minSiblings", "min-siblings", "int64_t", "2",
            "Smallest number of sibling matmuls to merge">,
     Option<"requireKernelReaders", "require-kernel-readers", "bool", "true",
            "Merge only siblings whose one reader is an anchor, through "
-           "fusable views and pointwise ops">,
-    Option<"decodeGemvOnly", "decode-gemv-only", "bool", "false",
-           "Merge only fp16 hip.matmul siblings eligible for the single-row "
-           "GEMV (!transB, K <= 8192, N % 8 == 0, merged N <= 16384), with "
-           "exclusive constant weights and no static outer extent > 1">
+           "fusable views and pointwise ops">
   ];
   let dependentDialects = ["mlir::tensor::TensorDialect"];
 }
@@ -1627,7 +1508,11 @@ def RecognizePermutationPass
     When the result is the tensor reshaped and its axes permuted, the group
     is replaced by reshapes around at most one hip.transpose: a split into
     equal pieces that are stacked on a new axis and transposed, as exporters
-    write a layout change, becomes one transpose.
+    write a layout change, becomes one transpose. A result axis may merge
+    axes of the tensor in another order (Transpose, Reshape, Transpose around
+    channels-last data), so each result axis is split into the factors along
+    which the element number grows by a fixed stride before the strides are
+    matched.
 
     The group is replaced when it copies at least twice, or copies once and
     the result is a plain reshape. Tensors are limited to 2^24 elements and a

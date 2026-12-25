@@ -76,11 +76,12 @@ constexpr int64_t kEpilogueConcat = 0;
 constexpr int64_t kEpilogueSiluMul = 1;
 
 /// A projection the grouped kernel can serve: int4 weights, symmetric or with
-/// packed uint8 zero points, an fp16 activation and a single tensor result.
+/// packed uint8 or fp16 zero points, an fp16 activation and a single tensor
+/// result.
 bool isGroupable(mlir::hip::MatMulNBitsOp op) {
   if (op.getGIdx() || op.getBias() || op.getRowOffset() != 0)
     return false;
-  if (op.getZeroPoints() && op.getZpElemSize() != 1)
+  if (op.getZeroPoints() && op.getZpElemSize() != 1 && op.getZpElemSize() != 2)
     return false;
   if (op.getBits() != 4 || op->getNumResults() != 1)
     return false;
@@ -97,7 +98,8 @@ bool sameGrouping(mlir::hip::MatMulNBitsOp a, mlir::hip::MatMulNBitsOp b) {
          a.getScaleElemSize() == b.getScaleElemSize() &&
          a.getAccuracyLevel() == b.getAccuracyLevel() &&
          static_cast<bool>(a.getZeroPoints()) ==
-             static_cast<bool>(b.getZeroPoints());
+             static_cast<bool>(b.getZeroPoints()) &&
+         (!a.getZeroPoints() || a.getZpElemSize() == b.getZpElemSize());
 }
 
 /// Whether `v` is available at `point`, possibly after moving its
@@ -193,8 +195,9 @@ struct SiluMulChain {
   mlir::hip::MatMulNBitsOp gate;
   mlir::hip::MatMulNBitsOp up;
   mlir::hip::SigmoidOp sigmoid;
+  mlir::hip::SwishOp swish;
   mlir::hip::MulOp gateMul; // gate * sigmoid(gate)
-  mlir::hip::MulOp upMul;   // gateMul * up
+  mlir::hip::MulOp upMul;   // gateMul * up or swish(gate) * up
 };
 
 bool isMulOf(mlir::hip::MulOp mul, mlir::Value x, mlir::Value y) {
@@ -251,7 +254,30 @@ std::optional<SiluMulChain> matchSiluMul(mlir::hip::MatMulNBitsOp gate,
   if (s.getType() != g.getType() || m.getType() != g.getType() ||
       upMul->getResult(0).getType() != g.getType())
     return std::nullopt;
-  return SiluMulChain{gate, up, sigmoid, gateMul, upMul};
+  return SiluMulChain{gate, up, sigmoid, {}, gateMul, upMul};
+}
+
+/// The hip.mul(hip.swish(gate), up) chain for standard SiLU (alpha=1,
+/// input_scale=1) consuming a gate/up pair.
+std::optional<SiluMulChain> matchSwishMul(mlir::hip::MatMulNBitsOp gate,
+                                          mlir::hip::MatMulNBitsOp up) {
+  mlir::Value g = gate->getResult(0);
+  mlir::Value u = up->getResult(0);
+  if (g.getType() != u.getType() || valueUsers(u).size() != 1)
+    return std::nullopt;
+  auto swish = soleUserOf<mlir::hip::SwishOp>(g);
+  if (!swish || swish.getInput() != g || swish->getNumResults() != 1 ||
+      swish.getAlpha().convertToDouble() != 1.0 ||
+      swish.getInputScale().convertToDouble() != 1.0)
+    return std::nullopt;
+  mlir::Value s = swish->getResult(0);
+  auto upMul = soleUserOf<mlir::hip::MulOp>(s);
+  if (!upMul || upMul->getNumResults() != 1 || !isMulOf(upMul, s, u))
+    return std::nullopt;
+  if (s.getType() != g.getType() ||
+      upMul->getResult(0).getType() != g.getType())
+    return std::nullopt;
+  return SiluMulChain{gate, up, {}, swish, {}, upMul};
 }
 
 /// The hip.swiglu that SwigluFusion makes of the same chain when it reaches the
@@ -292,11 +318,15 @@ struct MatMulNBitsGroup final
       silu = matchSiluMul(group[0], group[1]);
       if (!silu)
         silu = matchSiluMul(group[1], group[0]);
+      if (!silu)
+        silu = matchSwishMul(group[0], group[1]);
+      if (!silu)
+        silu = matchSwishMul(group[1], group[0]);
       if (!silu) {
         if ((swiglu = matchSwiglu(group[0], group[1])))
-          silu = SiluMulChain{group[0], group[1], {}, {}, {}};
+          silu = SiluMulChain{group[0], group[1], {}, {}, {}, {}};
         else if ((swiglu = matchSwiglu(group[1], group[0])))
-          silu = SiluMulChain{group[1], group[0], {}, {}, {}};
+          silu = SiluMulChain{group[1], group[0], {}, {}, {}, {}};
       }
     }
 
@@ -326,12 +356,16 @@ struct MatMulNBitsGroup final
     }
 
     rewriter.setInsertionPoint(root);
+    mlir::IntegerAttr zpElemSizeAttr = zeroPoints.empty()
+                                           ? rewriter.getI64IntegerAttr(1)
+                                           : root.getZpElemSizeAttr();
     auto groupOp = mlir::hip::MatMulNBitsGroupOp::create(
         rewriter, root.getLoc(), resultTypes, root.getHandle(), root.getA(),
         weights, scales, zeroPoints, /*a_quant=*/mlir::Value(),
         /*a_scale=*/mlir::Value(), outputs, root.getKAttr(),
         rewriter.getArrayAttr(ns), root.getBitsAttr(), root.getBlockSizeAttr(),
-        root.getAccuracyLevelAttr(), root.getScaleElemSizeAttr(),
+        root.getAccuracyLevelAttr(), zpElemSizeAttr,
+        root.getScaleElemSizeAttr(),
         rewriter.getI64IntegerAttr(silu ? kEpilogueSiluMul : kEpilogueConcat),
         /*row_offsets=*/mlir::DenseI64ArrayAttr());
 
@@ -344,8 +378,12 @@ struct MatMulNBitsGroup final
     llvm::SmallVector<mlir::Value, 4> shapeSources{silu->gate->getResult(0),
                                                    silu->up->getResult(0)};
     if (!swiglu) {
-      shapeSources.push_back(silu->sigmoid->getResult(0));
-      shapeSources.push_back(silu->gateMul->getResult(0));
+      if (silu->swish) {
+        shapeSources.push_back(silu->swish->getResult(0));
+      } else {
+        shapeSources.push_back(silu->sigmoid->getResult(0));
+        shapeSources.push_back(silu->gateMul->getResult(0));
+      }
     }
     for (mlir::Value v : shapeSources)
       for (mlir::OpOperand &use : llvm::make_early_inc_range(v.getUses()))
@@ -355,8 +393,12 @@ struct MatMulNBitsGroup final
       rewriter.replaceOp(swiglu, fused);
     } else {
       rewriter.replaceOp(silu->upMul, fused);
-      rewriter.eraseOp(silu->gateMul);
-      rewriter.eraseOp(silu->sigmoid);
+      if (silu->swish) {
+        rewriter.eraseOp(silu->swish);
+      } else {
+        rewriter.eraseOp(silu->gateMul);
+        rewriter.eraseOp(silu->sigmoid);
+      }
     }
     rewriter.eraseOp(silu->up);
     rewriter.eraseOp(silu->gate);
@@ -404,8 +446,7 @@ struct MatMulNBitsGroupReadsNormQuant final
     mlir::Operation *op = result.getOwner();
     unsigned idx = result.getResultNumber();
     if (auto norm = mlir::dyn_cast<mlir::hip::SkipRmsNormOp>(op))
-      return norm.getQuantOutputs().empty() && !norm.getRoundSum() &&
-                     idx == 0 && allF16(norm)
+      return norm.getQuantOutputs().empty() && idx == 0 && allF16(norm)
                  ? op
                  : nullptr;
     if (auto pre = mlir::dyn_cast<mlir::hip::HyperConnectionPreMixOp>(op))
@@ -683,16 +724,19 @@ mlir::LogicalResult splitByColumns(mlir::Operation *op,
         scales, zeroPoints, like.getAQuant(), like.getAScale(), outputs,
         like.getKAttr(), rewriter.getArrayAttr(ns), like.getBitsAttr(),
         like.getBlockSizeAttr(), like.getAccuracyLevelAttr(),
-        like.getScaleElemSizeAttr(), like.getEpilogueAttr(),
-        rewriter.getDenseI64ArrayAttr(rowOffsets));
+        like.getZpElemSizeAttr(), like.getScaleElemSizeAttr(),
+        like.getEpilogueAttr(), rewriter.getDenseI64ArrayAttr(rowOffsets));
   } else {
+    mlir::IntegerAttr zpElemSizeAttr = zeroPoints.empty()
+                                           ? rewriter.getI64IntegerAttr(1)
+                                           : likeSingle.getZpElemSizeAttr();
     groupOp = mlir::hip::MatMulNBitsGroupOp::create(
         rewriter, loc, resultTypes, likeSingle.getHandle(), likeSingle.getA(),
         weights, scales, zeroPoints, /*a_quant=*/mlir::Value(),
         /*a_scale=*/mlir::Value(), outputs, likeSingle.getKAttr(),
         rewriter.getArrayAttr(ns), likeSingle.getBitsAttr(),
         likeSingle.getBlockSizeAttr(), likeSingle.getAccuracyLevelAttr(),
-        likeSingle.getScaleElemSizeAttr(),
+        zpElemSizeAttr, likeSingle.getScaleElemSizeAttr(),
         rewriter.getI64IntegerAttr(kEpilogueConcat),
         rewriter.getDenseI64ArrayAttr(rowOffsets));
   }

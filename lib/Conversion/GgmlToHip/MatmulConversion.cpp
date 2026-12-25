@@ -10,9 +10,11 @@
 #include "hip/Dialect/Ggml/IR/GgmlShapeExpr.h"
 #include "hip/Dialect/Ggml/IR/GgmlSymbols.h"
 #include "mlir/Dialect/Arith/IR/Arith.h"
+#include "mlir/Dialect/Arith/Utils/Utils.h"
 #include "mlir/Dialect/Bufferization/IR/Bufferization.h"
 #include "mlir/Dialect/SCF/IR/SCF.h"
 #include "mlir/Dialect/Tensor/IR/Tensor.h"
+#include "mlir/Dialect/Utils/StaticValueUtils.h"
 #include "mlir/IR/Dominance.h"
 #include "llvm/ADT/STLExtras.h"
 #include "llvm/ADT/SmallVector.h"
@@ -22,6 +24,7 @@
 #include <array>
 #include <cmath>
 #include <limits>
+#include <numeric>
 #include <string>
 #include <vector>
 
@@ -52,8 +55,8 @@ static Value findQ8Activation(Value activation, int64_t k, Value context,
   DominanceInfo dominance(consumer->getParentOfType<func::FuncOp>());
   for (Operation *user : activation.getUsers()) {
     auto quantize = dyn_cast<QuantizeQ8_1Op>(user);
-    if (!quantize || quantize.getCtx() != context ||
-        quantize.getKAttr().getInt() != k ||
+    if (!quantize || !isPlainQuantize(quantize) ||
+        quantize.getCtx() != context || quantize.getKAttr().getInt() != k ||
         quantize.getResultTensors().size() != 1)
       continue;
     auto resultType = dyn_cast<RankedTensorType>(
@@ -164,8 +167,10 @@ static LogicalResult packedMatmul(ggml::MulMatOp op, PatternRewriter &rewriter,
     if (!init)
       return failure();
     auto matmul = KQuantMatmulQ8_1Op::create(
-        rewriter, op.getLoc(), context, quantizedActivation, packed, init,
-        rewriter.getI64IntegerAttr(k), rewriter.getI64IntegerAttr(n),
+        rewriter, op.getLoc(), context, quantizedActivation, packed,
+        /*activation_values=*/Value(), init,
+        /*quantized_output=*/Value(), rewriter.getI64IntegerAttr(k),
+        rewriter.getI64IntegerAttr(n),
         rewriter.getStringAttr(kquant::getFormatName(format.format)));
     rewriter.replaceOp(op, matmul.getResultTensors());
     return success();
@@ -181,21 +186,71 @@ static LogicalResult packedMatmul(ggml::MulMatOp op, PatternRewriter &rewriter,
   return success();
 }
 
-/// `op` by a dense f32 or f16 weight (a router's gate, a model kept in
-/// f16): hip.matmul against the weight's rows, the weight widened to the
-/// activation's f32 first as GGML's f32 product computes it. hip.matmul
+/// Whether `value` is, through casts of its type, an argument of its function
+/// that the split marks a weight of the model (ggml.model_weight): the same
+/// values on every run.
+static bool isModelConstant(Value value) {
+  while (auto cast = value.getDefiningOp<UnrealizedConversionCastOp>()) {
+    if (cast->getNumOperands() != 1)
+      return false;
+    value = cast->getOperand(0);
+  }
+  auto argument = dyn_cast<BlockArgument>(value);
+  if (!argument)
+    return false;
+  auto function = dyn_cast<func::FuncOp>(argument.getOwner()->getParentOp());
+  if (!function || argument.getOwner() != &function.getBody().front())
+    return false;
+  return function.getArgAttr(argument.getArgNumber(), "ggml.model_weight") !=
+         nullptr;
+}
+
+/// Whether `op` is an encoder's product: its function carries no state from
+/// run to run (an image's or an audio clip's encoder, not a decoder with a
+/// cache), so its rows are a whole input's, never a decode step's few, and
+/// its rows are not known at compile time to be fewer than a prompt's
+/// (dynamic, or many).
+static bool isEncoderProduct(ggml::MulMatOp op, Value input) {
+  auto function = op->getParentOfType<func::FuncOp>();
+  if (!function)
+    return false;
+  for (unsigned index : llvm::seq<unsigned>(function.getNumArguments())) {
+    auto kind =
+        function.getArgAttrOfType<StringAttr>(index, "ggml.source_kind");
+    if (kind && kind.getValue() == "state")
+      return false;
+  }
+  // A product of few rows (a pooled token, a class row) reads its weight
+  // once in f32 (the GEMV); hipBLASLt's f16 product pays from many rows.
+  constexpr int64_t kHalfProductRows = 64;
+  auto inputType = cast<RankedTensorType>(input.getType());
+  int64_t rows = 1;
+  for (int64_t extent : inputType.getShape().drop_back()) {
+    if (ShapedType::isDynamic(extent))
+      return true;
+    rows *= extent;
+  }
+  return rows >= kHalfProductRows;
+}
+
+/// `op` by a dense f32, f16 or bf16 weight (a router's gate, a model kept in
+/// f16, a multi-token prediction layer's gates kept in bf16) as hip.matmul
+/// against the weight's rows, the weight as it is stored: a half-precision
+/// one is widened to the activation's f32 by the product, as GGML's f32
+/// product computes it. A weight of the model (ggml.model_weight) is marked
+/// `constant_b`, so the runtime may keep what it derives from it. hip.matmul
 /// pairs the weight's matrices with the input's batches one to one, or
 /// repeats a single matrix across all of them; GGML's repeat along one batch
 /// dimension but not the other is neither.
 static LogicalResult denseMatmul(ggml::MulMatOp op, PatternRewriter &rewriter,
                                  Value context, Value input,
                                  Value weightOperand) {
-  auto inputType = cast<RankedTensorType>(input.getType());
   auto weightType = cast<RankedTensorType>(weightOperand.getType());
   auto resultType = cast<RankedTensorType>(op.getResult().getType());
   if (!weightType.getElementType().isF16() &&
+      !weightType.getElementType().isBF16() &&
       !weightType.getElementType().isF32())
-    return op.emitOpError("HIP lowering requires a dense f16/f32 weight");
+    return op.emitOpError("HIP lowering requires a dense f16/bf16/f32 weight");
   const bool oneMatrix =
       weightType.getDimSize(0) == 1 && weightType.getDimSize(1) == 1;
   for (int64_t dimension = 0; dimension < 2 && !oneMatrix; ++dimension) {
@@ -206,18 +261,228 @@ static LogicalResult denseMatmul(ggml::MulMatOp op, PatternRewriter &rewriter,
              << dimension << " to HIP broadcasting";
     }
   }
-  Value weight = castTensor(rewriter, op.getLoc(), context, weightOperand,
-                            inputType.getElementType());
-  if (!weight)
-    return op.emitOpError("cannot cast weight to activation type");
-  Value init = createGgmlMatmulEmptyTensor(rewriter, op.getLoc(), resultType,
-                                           input, weight);
+  // An encoder's product by an f16 weight: in f16, its rows rounded to f16
+  // and its output f16, explicit so that the ops around it read and write
+  // f16 rows themselves (convert-ggml-to-hip's row programs take the casts).
+  const bool halfProduct = weightType.getElementType().isF16() &&
+                           isModelConstant(weightOperand) &&
+                           isEncoderProduct(op, input);
+  Value lhs = input;
+  RankedTensorType productType = resultType;
+  if (halfProduct) {
+    lhs = castTensor(rewriter, op.getLoc(), context, input,
+                     rewriter.getF16Type());
+    if (!lhs)
+      return failure();
+    productType =
+        RankedTensorType::get(resultType.getShape(), rewriter.getF16Type());
+  }
+  Value init = createGgmlMatmulEmptyTensor(rewriter, op.getLoc(), productType,
+                                           lhs, weightOperand);
   if (!init)
     return failure();
-  auto matmul = hip::MatmulOp::create(rewriter, op.getLoc(), context, input,
-                                      weight, init, /*transA=*/0,
+  auto matmul = hip::MatmulOp::create(rewriter, op.getLoc(), context, lhs,
+                                      weightOperand, init, /*transA=*/0,
                                       /*transB=*/1);
-  rewriter.replaceOp(op, matmul.getResultTensors());
+  if (isModelConstant(weightOperand))
+    matmul.setConstantB(true);
+  Value result = matmul.getResultTensors().front();
+  if (halfProduct) {
+    result = castTensor(rewriter, op.getLoc(), context, result,
+                        rewriter.getF32Type());
+    if (!result)
+      return failure();
+  }
+  rewriter.replaceOp(op, result);
+  return success();
+}
+
+/// A hip.constant of `value` at the start of `op`'s function - the one there
+/// already when another product made it - so that the products of a graph
+/// that need the same constant, and what they compute from it alone, are one.
+/// (hip.constant: the code's constants are on the device.)
+static Value getOrCreateEntryConstant(PatternRewriter &rewriter, Operation *op,
+                                      DenseElementsAttr value) {
+  Block &entry = op->getParentOfType<func::FuncOp>().getBody().front();
+  for (auto constant : entry.getOps<hip::ConstantOp>())
+    if (constant.getValueAttr() == value)
+      return constant.getResult();
+  OpBuilder::InsertionGuard guard(rewriter);
+  rewriter.setInsertionPointToStart(&entry);
+  return hip::ConstantOp::create(rewriter, op->getLoc(),
+                                 cast<RankedTensorType>(value.getType()), value)
+      .getResult();
+}
+
+/// `value`'s batch and row dimensions transposed ([S, A, B, C] to
+/// [S, B, A, C]).
+static Value transposeBatches(PatternRewriter &rewriter, Location loc,
+                              Value context, Value value) {
+  constexpr std::array<int64_t, 4> kPermutation = {0, 2, 1, 3};
+  auto type = cast<RankedTensorType>(value.getType());
+  SmallVector<int64_t> shape;
+  SmallVector<Value> dynamicSizes;
+  for (int64_t dimension : kPermutation) {
+    shape.push_back(type.getDimSize(dimension));
+    if (type.isDynamicDim(dimension))
+      dynamicSizes.push_back(
+          tensor::DimOp::create(rewriter, loc, value, dimension));
+  }
+  Value init = tensor::EmptyOp::create(rewriter, loc, shape,
+                                       type.getElementType(), dynamicSizes);
+  auto transpose =
+      hip::TransposeOp::create(rewriter, loc, context, value, init,
+                               rewriter.getI64ArrayAttr(kPermutation));
+  transpose->setAttr("ggml.contiguous", rewriter.getBoolAttr(true));
+  return transpose->getResult(0);
+}
+
+/// `value` [A, B, C, D] regrouped as `sizes` ([1, A * B, C, D] or back): the
+/// same elements in order.
+static Value regroupLeading(PatternRewriter &rewriter, Location loc,
+                            Value value, ArrayRef<OpFoldResult> sizes) {
+  auto type = cast<RankedTensorType>(value.getType());
+  const SmallVector<ReassociationIndices> leading = {{0, 1}, {2}, {3}};
+  int64_t rows = ShapedType::kDynamic;
+  if (!type.isDynamicDim(0) && !type.isDynamicDim(1))
+    rows = type.getDimSize(0) * type.getDimSize(1);
+  Value collapsed = tensor::CollapseShapeOp::create(
+      rewriter, loc,
+      RankedTensorType::get({rows, type.getDimSize(2), type.getDimSize(3)},
+                            type.getElementType()),
+      value, leading);
+  SmallVector<int64_t> shape;
+  for (OpFoldResult size : sizes)
+    shape.push_back(getConstantIntValue(size).value_or(ShapedType::kDynamic));
+  return tensor::ExpandShapeOp::create(
+      rewriter, loc, RankedTensorType::get(shape, type.getElementType()),
+      collapsed, leading, sizes);
+}
+
+/// A packed weight of several matrices, one per batch of the input (a
+/// latent attention's per-head projections: [1, H, N, K] by [S, H, T, K]),
+/// as GGML's expert-indexed product whose experts are the matrices: each of
+/// the S * T tokens routed to every matrix in turn, its routes the input's
+/// batches (hip.kquant_mul_mat_id_q8_1 over [1, S * T, H, K], the expert ids
+/// a constant row expanded to every token, the batches transposed in and
+/// out; the permutes around such a product undo the transposes). An input
+/// of R times as many batches as matrices reads each matrix for R batches in
+/// a row, as GGML broadcasts it. The native kernels read the matrices as
+/// they are stored, as they read a mixture's experts.
+static LogicalResult routedPackedMatmul(ggml::MulMatOp op,
+                                        PatternRewriter &rewriter,
+                                        Value context, Value input,
+                                        UnrealizedConversionCastOp packed,
+                                        const GgmlKQuantFormatInfo &format) {
+  auto inputType = cast<RankedTensorType>(input.getType());
+  auto weightType = cast<RankedTensorType>(op.getWeight().getType());
+  const int64_t matrices = weightType.getDimSize(1);
+  const int64_t routes = inputType.getDimSize(1);
+  if (ShapedType::isDynamic(routes) || routes % matrices != 0 ||
+      routes > std::numeric_limits<int32_t>::max())
+    return op.emitOpError("HIP lowering reads a packed weight's matrices for "
+                          "a static multiple of as many input batches");
+  Value bytes = packed.getInputs().front();
+  auto bytesType = cast<RankedTensorType>(bytes.getType());
+  const Location loc = op.getLoc();
+  const int64_t n = weightType.getDimSize(2);
+  const int64_t k = weightType.getDimSize(3);
+
+  // [S, H, T, K] -> [S, T, H, K] -> [1, S * T, H, K].
+  Value tokenMajor = transposeBatches(rewriter, loc, context, input);
+  const OpFoldResult sequences =
+      tensor::getMixedSize(rewriter, loc, tokenMajor, 0);
+  const OpFoldResult sequenceTokens =
+      tensor::getMixedSize(rewriter, loc, tokenMajor, 1);
+  const bool oneSequence = getConstantIntValue(sequences) == 1;
+  OpFoldResult tokens = sequenceTokens;
+  if (oneSequence && !getConstantIntValue(tokens)) {
+    // The tokens as the request's symbols give them: one value for every
+    // such product of the graph, so their expert ids are one expansion.
+    std::optional<mlir::ggml::ShapeExprView> extent =
+        mlir::ggml::getShapeExprView(
+            getGgmlDimensionExpression(op.getInput(), 2, 4));
+    SymbolValues symbols(op, rewriter);
+    if (Value size = extent ? symbols.materialize(*extent) : Value())
+      tokens = size;
+  }
+  if (!oneSequence) {
+    std::optional<int64_t> staticSequences = getConstantIntValue(sequences);
+    std::optional<int64_t> staticSequenceTokens =
+        getConstantIntValue(sequenceTokens);
+    tokens =
+        staticSequences && staticSequenceTokens
+            ? OpFoldResult(rewriter.getIndexAttr(*staticSequences *
+                                                 *staticSequenceTokens))
+            : OpFoldResult(
+                  arith::MulIOp::create(
+                      rewriter, loc,
+                      getValueOrCreateConstantIndexOp(rewriter, loc, sequences),
+                      getValueOrCreateConstantIndexOp(rewriter, loc,
+                                                      sequenceTokens))
+                      .getResult());
+    tokenMajor = regroupLeading(rewriter, loc, tokenMajor,
+                                {rewriter.getIndexAttr(1), tokens,
+                                 rewriter.getIndexAttr(routes),
+                                 rewriter.getIndexAttr(k)});
+  }
+  FailureOr<Value> quantized =
+      createQ8Activation(rewriter, loc, context, tokenMajor, k);
+  if (failed(quantized))
+    return failure();
+  Value table = tensor::CollapseShapeOp::create(
+      rewriter, loc,
+      RankedTensorType::get({bytesType.getNumElements()},
+                            bytesType.getElementType()),
+      bytes, SmallVector<ReassociationIndices>{{0, 1, 2, 3}});
+
+  // Route r of every token reads matrix r / (routes / matrices).
+  auto rowType =
+      RankedTensorType::get({1, 1, 1, routes}, rewriter.getI32Type());
+  SmallVector<int32_t> row(static_cast<size_t>(routes));
+  for (auto [route, expert] : llvm::enumerate(row))
+    expert = static_cast<int32_t>(route / (routes / matrices));
+  Value idsRow = getOrCreateEntryConstant(
+      rewriter, op, DenseElementsAttr::get(rowType, ArrayRef<int32_t>(row)));
+  const int64_t staticTokens =
+      getConstantIntValue(tokens).value_or(ShapedType::kDynamic);
+  SmallVector<Value> tokenSizes;
+  if (ShapedType::isDynamic(staticTokens))
+    tokenSizes.push_back(
+        getValueOrCreateConstantIndexOp(rewriter, loc, tokens));
+  Value idsInit =
+      tensor::EmptyOp::create(rewriter, loc, {1, 1, staticTokens, routes},
+                              rewriter.getI32Type(), tokenSizes);
+  Value expertIds =
+      hip::ExpandOp::create(
+          rewriter, loc, context, idsRow,
+          shapeTensor(rewriter, loc,
+                      {rewriter.getIndexAttr(1), rewriter.getIndexAttr(1),
+                       tokens, rewriter.getIndexAttr(routes)}),
+          idsInit)
+          ->getResult(0);
+
+  Value init =
+      tensor::EmptyOp::create(rewriter, loc, {1, staticTokens, routes, n},
+                              rewriter.getF32Type(), tokenSizes);
+  Value routed =
+      KQuantMulMatIdQ8_1Op::create(
+          rewriter, loc, context, *quantized, table, expertIds,
+          /*bias=*/Value(), init, /*quantized_output=*/Value(),
+          rewriter.getI64IntegerAttr(k), rewriter.getI64IntegerAttr(n),
+          rewriter.getI64IntegerAttr(matrices),
+          rewriter.getStringAttr(kquant::getFormatName(format.format)))
+          .getResultTensors()
+          .front();
+  // [1, S * T, H, N] -> [S, T, H, N] -> [S, H, T, N].
+  if (!oneSequence)
+    routed = regroupLeading(rewriter, loc, routed,
+                            {sequences, sequenceTokens,
+                             rewriter.getIndexAttr(routes),
+                             rewriter.getIndexAttr(n)});
+  rewriter.replaceOp(op, transposeBatches(rewriter, loc, context, routed));
+  if (packed->use_empty())
+    rewriter.eraseOp(packed);
   return success();
 }
 
@@ -249,10 +514,12 @@ struct MulMatToHip final : OpRewritePattern<ggml::MulMatOp> {
         weightType.getRank() != 4 || resultType.getRank() != 4) {
       return op.emitOpError("HIP lowering requires rank-4 tensor operands");
     }
-    if (!inputType.getElementType().isF32() ||
+    const Type activationType = inputType.getElementType();
+    if (!(activationType.isF32() || activationType.isF16() ||
+          activationType.isBF16()) ||
         !resultType.getElementType().isF32()) {
-      return op.emitOpError(
-          "HIP lowering requires f32 activations and an f32 result");
+      return op.emitOpError("HIP lowering requires f32, f16 or bf16 "
+                            "activations and an f32 result");
     }
     if (!haveEquivalentGgmlDimensionExtent(weightOperand, 3, input, 3) ||
         !haveEquivalentGgmlDimensionExtent(input, 0, op.getResult(), 0) ||
@@ -262,6 +529,14 @@ struct MulMatToHip final : OpRewritePattern<ggml::MulMatOp> {
                                            3)) {
       return op.emitOpError(
           "HIP lowering cannot prove GGML matrix/result dimension identities");
+    }
+    // Half-precision activations (an im2col's, a convolution's patches) are
+    // widened to f32 first: the product is GGML's f32 one either way.
+    if (!activationType.isF32()) {
+      input = castTensor(rewriter, op.getLoc(), *context, input,
+                         rewriter.getF32Type());
+      if (!input)
+        return op.emitOpError("cannot widen the activations to f32");
     }
 
     // A packed weight the caller hands over (a ggml backend's split reads
@@ -287,6 +562,11 @@ struct MulMatToHip final : OpRewritePattern<ggml::MulMatOp> {
         rewriter.eraseOp(cast);
       return success();
     }
+    if (bytesType && bytesType.hasStaticShape() && packedFormat &&
+        weightType.hasStaticShape() && weightType.getDimSize(0) == 1 &&
+        weightType.getDimSize(1) > 1 && k % packedFormat->blockElements == 0)
+      return routedPackedMatmul(op, rewriter, *context, input, cast,
+                                *packedFormat);
     if (!staticMatrix || !packedFormat || k % packedFormat->blockElements != 0)
       return op.emitOpError("a packed runtime weight must be one static "
                             "matrix of whole blocks the native kernels read");
@@ -396,8 +676,9 @@ struct MulMatIdToHip final : OpRewritePattern<ggml::MulMatIdOp> {
       return failure();
     auto projected = KQuantMulMatIdQ8_1Op::create(
         rewriter, loc, *context, quantized, packed, op.getExpertIds(),
-        /*bias=*/Value(), init, rewriter.getI64IntegerAttr(k),
-        rewriter.getI64IntegerAttr(n), rewriter.getI64IntegerAttr(expertCount),
+        /*bias=*/Value(), init, /*quantized_output=*/Value(),
+        rewriter.getI64IntegerAttr(k), rewriter.getI64IntegerAttr(n),
+        rewriter.getI64IntegerAttr(expertCount),
         rewriter.getStringAttr(kquant::getFormatName(packedFormat->format)));
     rewriter.replaceOp(op, projected.getResultTensors());
     if (cast->use_empty())

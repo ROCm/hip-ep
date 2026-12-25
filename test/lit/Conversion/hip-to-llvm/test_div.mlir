@@ -53,4 +53,17 @@ module {
     // CHECK: llvm.call @wrap_div({{.*}}) : (!llvm.ptr, !llvm.ptr, !llvm.ptr, !llvm.ptr, i64, i64, i64, i64, i64, i64, i64, i64, i64, i64, i64, i64, i64) -> i32
     return
   }
+
+  func.func @div_5d_broadcast(
+      %ctx: !hip.context,
+      %a: memref<?x?x64x32x1xf32, 1>,
+      %b: memref<1x?x1x32x1xf32, 1>,
+      %c: memref<?x?x64x32x1xf32, 1>) {
+    // CHECK-LABEL: llvm.func @div_5d_broadcast
+    // CHECK: llvm.call @wrap_elementwise_nd({{.*}}) : (!llvm.ptr, i32, !llvm.ptr, !llvm.ptr, !llvm.ptr, !llvm.ptr, !llvm.ptr, !llvm.ptr, i64, i64, i64) -> i32
+    hip.div(%ctx) ins(%a, %b : memref<?x?x64x32x1xf32, 1>,
+                               memref<1x?x1x32x1xf32, 1>)
+                  outs(%c : memref<?x?x64x32x1xf32, 1>)
+    return
+  }
 }

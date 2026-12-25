@@ -7,7 +7,7 @@ name: Windows GPU Test
 # Runs the perf / smoke / OGA suites (job gpu_suites, on StrixHalo), the VLM
 # benchmark (job vlm_benchmark, in parallel with gpu_suites on its own runner)
 # and the GenAI accuracy suite (job genai_accuracy, on the runners in its
-# matrix, currently Strix and GptHalo) on the self-hosted AMD GPU boxes
+# matrix, currently GptHalo only) on the self-hosted AMD GPU boxes
 # against the gpu-test-package and hip-python-package artifacts of the same
 # run. perf_summary then combines the OGA and VLM results into one TTFT / TPS
 # vs main report and gates on it.
@@ -22,37 +22,50 @@ name: Windows GPU Test
 # vlm_benchmark, perf_summary and genai_accuracy are skipped, and test
 # records success.
 # The required checks are gpu_test / test and gpu_test / genai_accuracy_gate.
-# A skipped caller never reports these inner names, so a documentation diff
-# has to record success here.
+# A skipped caller never reports these inner names, so a diff that does not
+# need the suites (documentation, or a path that build-required.yml's
+# is_gpu_neutral lists) has to record success here.
 #
-# Merge-queue runs use the StrixHalo-MQ runner label instead of StrixHalo.
-# GitHub has no job priority for self-hosted runners, so without a reserved
-# runner a merge-queue job waits behind every queued pull-request job and can
-# hit the merge queue's check timeout before it starts. A StrixHalo-MQ runner
-# must have the same models staged as the StrixHalo runners.
+# GitHub has no job priority for self-hosted runners. Reserve separate Strix
+# and StrixHalo runners for merge groups (-MQ) and ci-priority PRs (-PQ) so
+# a backlog of ordinary PRs cannot delay them. See CONTRIBUTING.md for setup.
 #
-# A pull request labelled ci-priority (input priority) uses the StrixHalo-PQ
-# runner label instead, so an urgent pull request does not wait behind the
-# whole StrixHalo queue. A StrixHalo-PQ runner must have the same models
-# staged as the StrixHalo runners. Register it with only the StrixHalo-PQ
-# label, as for StrixHalo-MQ, or ordinary jobs will fill it. Without a
-# StrixHalo-PQ runner online, a labelled pull request's GPU jobs never start.
+# When the caller's board_route job sets board_queue_attempt to the current
+# run attempt, the board jobs of a run without ci-priority run on a request
+# label hipboard-<pool>-<run_id>-<run_attempt>-<job>, and the Board Queue
+# workflow gives each a runner of the pool in queue order: merge-queue runs
+# first, by queue position. In that case StrixHalo-MQ and Strix-MQ are just
+# more runners of their pools. See docs/ci-board-queue.md.
 on:
   workflow_call:
     inputs:
       docs_only:
         description: >-
           Record success without the GPU suites. Set when the diff cannot
-          change the build output.
+          change what they run: documentation only, or build-required.yml's
+          gpu output is false.
         type: boolean
         default: false
       priority:
         description: >-
-          Run the StrixHalo jobs (gpu_suites and vlm_benchmark) on the StrixHalo-PQ
-          runner label. Set for a pull request labelled ci-priority. The
-          GenAI accuracy legs keep their own runners.
+          Use StrixHalo-PQ for gpu_suites and vlm_benchmark and Strix-PQ for
+          the Strix accuracy leg when enabled. Set on PRs labelled ci-priority.
         type: boolean
         default: false
+      board_queue_attempt:
+        description: >-
+          The run attempt whose board jobs use the board queue, set by the
+          caller's board_route job; empty when they use their runner labels
+          directly. A re-run has a new attempt and so bypasses the queue.
+        type: string
+        default: ""
+      package_url:
+        description: >-
+          Artifactory URL of the gpu-test-package zip, set when the build ran
+          on the self-hosted Windows-Build runner. Empty downloads the
+          gpu-test-package artifact of the run.
+        type: string
+        default: ""
 
 permissions:
   contents: read
@@ -109,7 +122,7 @@ jobs:
     # Run even if main_baselines somehow failed: the gates then just have no
     # baseline, while gpu_test / test must still report.
     if: ${{ !cancelled() }}
-    runs-on: ${{ inputs.docs_only && 'ubuntu-latest' || (github.event_name == 'merge_group' && 'StrixHalo-MQ' || (inputs.priority && 'StrixHalo-PQ' || 'StrixHalo')) }}
+    runs-on: ${{ inputs.docs_only && 'ubuntu-latest' || (inputs.priority && 'StrixHalo-PQ') || (inputs.board_queue_attempt == format('{0}', github.run_attempt) && format('hipboard-StrixHalo-{0}-{1}-gpu_suites', github.run_id, github.run_attempt)) || (github.event_name == 'merge_group' && 'StrixHalo-MQ' || 'StrixHalo') }}
     # Queue newer runs of the same ref behind an in-progress GPU run instead
     # of cancelling it from here. A superseded pull-request run is cancelled
     # as a whole by the Windows Build workflow's concurrency group.
@@ -132,11 +145,11 @@ jobs:
       ACTIONS_ALLOW_USE_UNSECURE_NODE_VERSION: "true"
 
     steps:
-      - name: Documentation-only diff
+      - name: Diff does not need the GPU suites
         if: ${{ inputs.docs_only }}
         shell: bash
         run: |
-          echo "Documentation and site changes only."
+          echo "No change to what the GPU suites run; see build_required / detect."
           echo "gpu_test / gpu_suites succeeded without the GPU suites."
 
       - name: Clean workspace
@@ -166,6 +179,7 @@ jobs:
         uses: ./hip-ep-ci/.github/actions/download-gpu-test-package
         with:
           path: gpu-test-package
+          url: ${{ inputs.package_url }}
 
       - name: Download Python wheel package
         if: ${{ !inputs.docs_only && success() }}
@@ -897,7 +911,7 @@ jobs:
   # each model in its VLM_MODELS without a directory as missing.
   vlm_benchmark:
     if: ${{ !inputs.docs_only }}
-    runs-on: ${{ github.event_name == 'merge_group' && 'StrixHalo-MQ' || (inputs.priority && 'StrixHalo-PQ' || 'StrixHalo') }}
+    runs-on: ${{ (inputs.priority && 'StrixHalo-PQ') || (inputs.board_queue_attempt == format('{0}', github.run_attempt) && format('hipboard-StrixHalo-{0}-{1}-vlm_benchmark', github.run_id, github.run_attempt)) || (github.event_name == 'merge_group' && 'StrixHalo-MQ' || 'StrixHalo') }}
     # Per-ref group for pull requests only; see the gpu_suites job.
     concurrency:
       group: ${{ github.event_name == 'pull_request' && format('gpu-test-vlm-{0}', github.ref) || format('gpu-test-vlm-run-{0}', github.run_id) }}
@@ -930,6 +944,7 @@ jobs:
         uses: ./hip-ep-ci/.github/actions/download-gpu-test-package
         with:
           path: gpu-test-package
+          url: ${{ inputs.package_url }}
 
       # The venv needs Python 3.14 (the package wheels are cp314).
       - name: Setup Python 3.14
@@ -1393,8 +1408,8 @@ jobs:
   # GenAI accuracy on each self-hosted GPU runner in parallel, gated per runner
   # against that runner's latest main results. To add a runner, add a matrix
   # entry with its label, a unique artifact name, and the models (space
-  # separated) that fit in its GPU memory. merge_queue_runner, when set, is the
-  # label used instead of runner for merge-queue runs.
+  # separated) that fit in its GPU memory. An optional merge_queue_runner
+  # overrides the default label for merge groups.
   # See test/genai_accuracy/README.md.
   genai_accuracy:
     needs: main_baselines
@@ -1403,12 +1418,8 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - runner: Strix
-            artifact_name: genai-accuracy-results-strix
-            models: >-
-              gpt-oss-20b-webgpu-int4-rtn-block-32
-              Llama-3.1-8B-awq-g128-int4-asym-fp16-onnx-dml
-              gemma-4-E4B-it-fp16-int4-kquant-prune-logits
+          # Temporarily omit Strix while package downloads tie up its runners.
+          # The accuracy gate still requires the GptHalo results.
           # The large models run on GptHalo: Qwen3.8-Flash-Next's text
           # weights (~66 GiB, one allocation) do not fit on Strix, and
           # Qwen3.8-27B fails there with a GPU fault (hip error 719) while
@@ -1418,7 +1429,16 @@ jobs:
             models: >-
               Qwen3.8-Flash-Next
               Qwen3.8-27B-fp16-ve-fp16-int4-k_quant-gs128-text-dml-onnx
-    runs-on: ${{ github.event_name == 'merge_group' && matrix.merge_queue_runner || matrix.runner }}
+    # Restoring the Strix leg picks up reserved labels without changing its
+    # baseline artifact or scheduling the GptHalo models on Strix. A
+    # ci-priority pull request keeps Strix-PQ; otherwise the board queue
+    # routes the leg when board_queue_attempt is the current run attempt.
+    runs-on: &genai_runner >-
+      ${{ matrix.runner == 'Strix' && inputs.priority && 'Strix-PQ'
+          || inputs.board_queue_attempt == format('{0}', github.run_attempt) && format('hipboard-{0}-{1}-{2}-genai_accuracy', matrix.runner, github.run_id, github.run_attempt)
+          || github.event_name == 'merge_group' && matrix.merge_queue_runner
+          || matrix.runner == 'Strix' && github.event_name == 'merge_group' && 'Strix-MQ'
+          || matrix.runner }}
     # Queue newer runs of the same ref on the same runner behind an
     # in-progress accuracy run. A superseded pull-request run is cancelled as
     # a whole by the Windows Build workflow's concurrency group; an
@@ -1435,6 +1455,7 @@ jobs:
 
     env:
       ACTIONS_ALLOW_USE_UNSECURE_NODE_VERSION: "true"
+      GENAI_RUNNER_LABEL: *genai_runner
 
     steps:
       - name: Clean workspace
@@ -1469,6 +1490,7 @@ jobs:
         uses: ./hip-ep-src/.github/actions/download-gpu-test-package
         with:
           path: gpu-test-package
+          url: ${{ inputs.package_url }}
 
       # -----------------------------------------------------------------------
       # GenAI accuracy: hipdnn-accuracy-test on each model in matrix.models
@@ -1605,7 +1627,7 @@ jobs:
           $sha = "${{ github.event.pull_request.head.sha || github.sha }}"
           $commitUrl = "${{ github.server_url }}/$repo/commit/$sha"
           $runUrl = "${{ github.server_url }}/$repo/actions/runs/${{ github.run_id }}/attempts/${{ github.run_attempt }}"
-          $header = "**Runner:** ``${{ matrix.runner }}`` - **Commit:** [``$($sha.Substring(0, 7))``]($commitUrl) - **Run:** [${{ github.run_id }}]($runUrl)"
+          $header = "**Runner:** ``$env:GENAI_RUNNER_LABEL`` - **Commit:** [``$($sha.Substring(0, 7))``]($commitUrl) - **Run:** [${{ github.run_id }}]($runUrl)"
           $summary = $header + "`n`n" + (Get-Content -LiteralPath "genai-accuracy-report.md" -Raw)
           Set-Content -LiteralPath "genai-accuracy-summary.md" -Value $summary -Encoding utf8
           Add-Content -Path $env:GITHUB_STEP_SUMMARY -Value $summary
@@ -1657,7 +1679,7 @@ jobs:
           RESULT: ${{ needs.genai_accuracy.result }}
         run: |
           if [ "$DOCS_ONLY" = "true" ]; then
-            echo "Documentation-only change: GenAI accuracy skipped."
+            echo "No change to what the GPU suites run: GenAI accuracy skipped."
             exit 0
           fi
           if [ "$RESULT" = "success" ]; then
@@ -1700,7 +1722,7 @@ jobs:
           }
           check gpu_suites "$GPU_SUITES"
           if [ "$DOCS_ONLY" = "true" ]; then
-            echo "Documentation-only change: the GPU suites were skipped."
+            echo "No change to what the GPU suites run: they were skipped."
             exit "$failed"
           fi
           check vlm_benchmark "$VLM_BENCHMARK"

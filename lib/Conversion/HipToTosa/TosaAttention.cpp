@@ -79,6 +79,34 @@ bool parseShape(llvm::StringRef text, ScoreShape &shape) {
   return true;
 }
 
+constexpr llvm::StringLiteral kNegativeInfinity = "-inf";
+
+std::string termText(const TosaAttentionAttrs::Term &term) {
+  if (!term.fill)
+    return shapeText(term.shape);
+  assert((std::isfinite(*term.fill) || *term.fill == -INFINITY) &&
+         "a fill value is finite or -inf");
+  return (llvm::Twine(term.fillWhereSet ? "drop:" : "keep:") +
+          (std::isfinite(*term.fill) ? scaleText(*term.fill)
+                                     : kNegativeInfinity.str()) +
+          ":" + shapeText(term.shape))
+      .str();
+}
+
+bool parseTerm(llvm::StringRef text, TosaAttentionAttrs::Term &term) {
+  bool keep = text.consume_front("keep:");
+  if (keep || text.consume_front("drop:")) {
+    auto [fill, shape] = text.split(':');
+    float value = -INFINITY;
+    if (fill != kNegativeInfinity && !parseScale(fill, value))
+      return false;
+    term.fill = value;
+    term.fillWhereSet = !keep;
+    text = shape;
+  }
+  return parseShape(text, term.shape);
+}
+
 bool parseFlag(llvm::StringRef text, bool &flag) {
   if (text != "0" && text != "1")
     return false;
@@ -95,12 +123,18 @@ std::string TosaAttentionAttrs::encode() const {
   os << kVersion << ";scale=" << scaleText(scale)
      << ";keys=" << (keyColumns ? "columns" : "rows")
      << ";causal=" << (causal ? 1 : 0)
-     << ";factor=" << (factor ? shapeText(*factor) : kNone.str()) << ";terms=";
+     << ";factor=" << (factor ? shapeText(*factor) : kNone.str());
+  assert((factor || factorScale == 1.0f) && std::isfinite(factorScale) &&
+         "a factor scale is finite and comes with a factor");
+  if (factorScale != 1.0f)
+    os << "*" << scaleText(factorScale);
+  os << ";terms=";
   if (terms.empty())
     os << kNone;
   else
     llvm::interleave(
-        terms, os, [&](const ScoreShape &shape) { os << shapeText(shape); },
+        terms, os,
+        [&](const TosaAttentionAttrs::Term &term) { os << termText(term); },
         ",");
   os << ";last_valid_key=" << (lastValidKey ? 1 : 0);
   return text;
@@ -141,17 +175,21 @@ TosaAttentionAttrs::decode(llvm::StringRef text, std::string *error) {
     return fail("field 5 is not factor=none or factor=<shape>");
   if (field != kNone) {
     attrs.factor.emplace();
-    if (!parseShape(field, *attrs.factor))
-      return fail("field 5 is not factor=none or factor=<shape>");
+    auto [shape, scalar] = field.split('*');
+    if (!parseShape(shape, *attrs.factor) ||
+        (field.contains('*') &&
+         (!parseScale(scalar, attrs.factorScale) || attrs.factorScale == 0.0f)))
+      return fail("field 5 is not factor=none, factor=<shape> or "
+                  "factor=<shape>*<number>");
   }
   if (!value(5, "terms", field))
-    return fail("field 6 is not terms=none or terms=<shape>,...");
+    return fail("field 6 is not terms=none or terms=<term>,...");
   if (field != kNone) {
-    llvm::SmallVector<llvm::StringRef, 2> shapes;
-    field.split(shapes, ',');
-    for (llvm::StringRef shape : shapes)
-      if (!parseShape(shape, attrs.terms.emplace_back()))
-        return fail("field 6 is not terms=none or terms=<shape>,...");
+    llvm::SmallVector<llvm::StringRef, 2> terms;
+    field.split(terms, ',');
+    for (llvm::StringRef term : terms)
+      if (!parseTerm(term, attrs.terms.emplace_back()))
+        return fail("field 6 is not terms=none or terms=<term>,...");
   }
   if (!value(6, "last_valid_key", field) ||
       !parseFlag(field, attrs.lastValidKey))

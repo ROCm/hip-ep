@@ -178,9 +178,11 @@ struct MatMulNBitsGroupOpLowering
 
     // Bytes per weight row of each per-member operand, for row_offsets.
     int64_t kBlocks = (op.getK() + op.getBlockSize() - 1) / op.getBlockSize();
+    int64_t zpRowBytes = (op.getZpElemSize() == 2)
+                             ? (kBlocks * 2)
+                             : ((kBlocks * op.getBits() + 7) / 8);
     int64_t rowBytes[3] = {kBlocks * op.getBlockSize() * op.getBits() / 8,
-                           kBlocks * op.getScaleElemSize(),
-                           (kBlocks * op.getBits() + 7) / 8};
+                           kBlocks * op.getScaleElemSize(), zpRowBytes};
     std::optional<ArrayRef<int64_t>> rowOffsets = op.getRowOffsets();
     Type i8Type = rewriter.getI8Type();
     auto segmentPtr = [&](ValueRange vals, int64_t i, int operand) -> Value {
@@ -228,12 +230,13 @@ struct MatMulNBitsGroupOpLowering
       args.push_back(
           createI64Const(i < nseg ? cast<IntegerAttr>(nAttr[i]).getInt() : 0));
     }
-    // M, K, batch_count, bits, block_size, elem_size, scale_elem_size,
-    // epilogue
-    paramTypes.append(8, i64Type);
+    // M, K, batch_count, bits, block_size, elem_size, zp_elem_size,
+    // scale_elem_size, epilogue
+    paramTypes.append(9, i64Type);
     args.append({m, createI64Const(op.getK()), batch,
                  createI64Const(op.getBits()),
                  createI64Const(op.getBlockSize()), createI64Const(elemSize),
+                 createI64Const(op.getZpElemSize()),
                  createI64Const(op.getScaleElemSize()),
                  createI64Const(op.getEpilogue())});
     // a_quant, a_scale

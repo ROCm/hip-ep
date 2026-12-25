@@ -192,6 +192,13 @@ Imported and inferred extents follow standard
 shaped-type compatibility: a dynamic extent on either side is compatible,
 while unequal static extents are contradictions.
 
+Reductions follow the same split. `normalizeReductionAxes` and
+`inferReductionShape` hold the axis and keepdims rule for explicit axes;
+`reifyReductionWithKeepdims` validates through them before creating index SSA,
+and frontend converters (for example the PyTorch one) derive their destination
+shape from them and add only frontend-specific checks. The meaning of an empty
+axis list stays with the caller.
+
 MatMul destination construction (`createMatmulEmptyTensor`) likewise uses
 `reifyMatmulShape`, the reifier behind `MatmulOp` and `QMatmulOp`
 result-shape queries. The batch dims are right-aligned, and each one comes
@@ -251,16 +258,6 @@ Do not confuse the two dim-resolution surfaces:
 - Production compiles use `--hip-resolve-tensor-dims`, which applies upstream reify-driven dim folds and tensor canonicalization to a fixed point.
 
 **Registry contract:** `tensor::registerInferTypeOpInterfaceExternalModels` must be registered in the dialect registry. Without it, upstream patterns silently no-op on standard tensor reshape/pad operations and opaque dim queries survive into bufferization, increasing pool fragmentation.
-
-## Proving dynamic extents equal
-
-Fusions that replace a broadcasting elementwise op with a kernel that reads both operands at one shape, such as a residual `hip.add` folded into `hip.skip_rms_norm` or a gate folded into `hip.gated_rms_norm`, run before canonicalization. They must prove that two `?` extents agree at runtime. `lib/Dialect/Hip/Transforms/fusion_pattern/runtime_shape.{hpp,cpp}` provides that proof:
-
-- `sameRuntimeShape` and `sameRuntimeExtent` trace each extent to its source through destination sizes, the operand an op's reification reads, and reshapes.
-- When the trace stops, both extents are expanded into index expressions over the extents no rule can follow. Broadcast and ONNX Reshape sizes guard an extent with `select(x == c, ...)`. An undecided comparison is proven separately for each outcome, with `x` replaced by `c` on the equal side. The extents match when every case yields identical expressions.
-- `cannotBroadcast` is the variant for the two operands of one elementwise op. A case in which the two extents are distinct constants, neither of them 1, would fail the op's own broadcast check, so it needs no proof.
-
-A fusion whose proof fails leaves the IR unchanged.
 
 ## Pipeline placement
 
@@ -361,7 +358,6 @@ Primary regression coverage:
 | `test/lit/Dialect/hip-matmul-shape-verifier.mlir` | Static MatMul shape validation |
 | `test/lit/Dialect/hip-loop-verifier.mlir` | Loop-carried type contract |
 | `test/lit/Dialect/hip-resolve-tensor-dims.mlir` | Production pre-bufferization dim folding |
-| `test/lit/Transforms/fold-residual-gated-rms-norm.mlir` | Dynamic residual extents proven equal (folded) and unproven (kept) |
 
 Complex operations may use dedicated files; common shape categories should extend the consolidated infer-shapes coverage.
 

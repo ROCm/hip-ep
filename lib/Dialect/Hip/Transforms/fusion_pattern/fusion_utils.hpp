@@ -15,10 +15,8 @@
 #include "mlir/IR/PatternMatch.h"
 #include "mlir/IR/Value.h"
 #include "mlir/Interfaces/DestinationStyleOpInterface.h"
-#include "mlir/Interfaces/SideEffectInterfaces.h"
 
 #include "llvm/ADT/APFloat.h"
-#include "llvm/ADT/STLExtras.h"
 #include "llvm/ADT/SmallVector.h"
 
 #include <cmath>
@@ -57,59 +55,6 @@ OpTy singleUseDef(mlir::Value value, mlir::Operation *consumer) {
     return {};
   auto op = value.getDefiningOp<OpTy>();
   return op && hasSingleValueUse(value, consumer) ? op : OpTy();
-}
-
-/// The f16 source of a widening f16 -> f32 hip.cast on `ctx` defining `v`, or
-/// null. The widening is exact, so an op reading the source sees the same
-/// values.
-inline mlir::hip::CastOp widenedF16Cast(mlir::Value v, mlir::Value ctx) {
-  auto cast = v.getDefiningOp<mlir::hip::CastOp>();
-  if (!cast || cast.getCtx() != ctx)
-    return nullptr;
-  auto src = mlir::dyn_cast<mlir::RankedTensorType>(cast.getInput().getType());
-  auto dst = mlir::dyn_cast<mlir::RankedTensorType>(v.getType());
-  if (!src || !dst || !src.getElementType().isF16() ||
-      !dst.getElementType().isF32())
-    return nullptr;
-  return cast;
-}
-
-/// The only value reader of the f32 tensor `v` when it is an f32 -> f16
-/// hip.cast on `ctx`, or null. An op that rounds its f32 result once can write
-/// f16 directly and get the bytes the f32 store plus the cast produced.
-inline mlir::hip::CastOp narrowingF16User(mlir::Value v, mlir::Value ctx) {
-  auto type = mlir::dyn_cast<mlir::RankedTensorType>(v.getType());
-  if (!type || !type.getElementType().isF32())
-    return nullptr;
-  mlir::hip::CastOp cast;
-  for (mlir::Operation *user : v.getUsers())
-    if (!mlir::isa<mlir::tensor::DimOp>(user))
-      cast = mlir::dyn_cast<mlir::hip::CastOp>(user);
-  if (!cast || cast.getCtx() != ctx || !hasSingleValueUse(v, cast))
-    return nullptr;
-  auto out = mlir::dyn_cast<mlir::RankedTensorType>(cast.getType(0));
-  if (!out || !out.getElementType().isF16())
-    return nullptr;
-  return cast;
-}
-
-/// Erases `cast` (and its init when that becomes dead) if its result is only
-/// shape-queried, pointing those queries at its same-shaped input. Returns
-/// whether it erased. The cast is erased with its first call, so a caller
-/// whose operands may share one cast must visit each cast once.
-inline bool eraseCastIfOnlyQueried(mlir::PatternRewriter &rewriter,
-                                   mlir::hip::CastOp cast) {
-  mlir::Value result = cast->getResult(0);
-  if (!llvm::all_of(result.getUsers(), [](mlir::Operation *user) {
-        return mlir::isa<mlir::tensor::DimOp>(user);
-      }))
-    return false;
-  retargetShapeQueries(rewriter, result, cast.getInput());
-  mlir::Operation *init = cast.getOutput().getDefiningOp();
-  rewriter.eraseOp(cast);
-  if (init && mlir::isOpTriviallyDead(init))
-    rewriter.eraseOp(init);
-  return true;
 }
 
 inline std::optional<llvm::APFloat>

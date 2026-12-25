@@ -5,17 +5,25 @@
 
 add_library(GgmlToHip STATIC
   AddRmsNormQ8Fusion.cpp
+  MoeRoutingFusion.cpp
   BasicConversion.cpp
   ComputeConversion.cpp
+  CopyFolding.cpp
   FlashAttentionFusion.cpp
   GgmlToHip.cpp
+  HeadRowsFusion.cpp
   HyperConnectionConversion.cpp
   KQuantMoeFusion.cpp
   KQuantSwiGluFusion.cpp
+  WeightPrefetch.cpp
   LayoutConversion.cpp
   MatmulConversion.cpp
   PackedMatmulConversion.cpp
+  RecurrentConversion.cpp
+  ProjectionMerging.cpp
+  QuantizePrologueFusion.cpp
   RmsNormScaleFusion.cpp
+  RowProgramFusion.cpp
   SparseAttentionConversion.cpp)
 add_dependencies(GgmlToHip
   GgmlToHipPassIncGen
