@@ -47,6 +47,7 @@ public:
                                               bool sync_stream) noexcept;
 
 private:
+  bool dynamic_batch_applies(OrtGraphWrapper &graph_viewer) const;
   OrtStatus *GetCapability(OrtGraphWrapper &graph_wrapper,
                            OrtEpGraphSupportInfo &graph_support_info);
   OrtStatus *Compile(const OrtGraph **graphs, const OrtNode **fused_nodes,

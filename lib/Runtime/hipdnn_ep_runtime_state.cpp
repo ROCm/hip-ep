@@ -287,9 +287,12 @@ static void hipdnn_ep_log_residency_release(const RuntimeState *state) {
 
 using DeviceCharges = std::unordered_map<void *, size_t>;
 
+static_assert(sizeof(hipError_t) == sizeof(int),
+              "hipError_t must be ABI-compatible with int for EP lookup");
+
 // Arena blocks are not charged: the arena is charged whole when it is created.
-hipError_t hipdnn_ep_state_device_alloc(RuntimeState *state, void **ptr,
-                                        size_t size) {
+extern "C" HIPDNN_EP_RT_EXPORT hipError_t
+hipdnn_ep_state_device_alloc(RuntimeState *state, void **ptr, size_t size) {
   if (!state) {
     return hipMalloc(ptr, size);
   }
@@ -329,7 +332,8 @@ hipError_t hipdnn_ep_state_device_alloc(RuntimeState *state, void **ptr,
   return err;
 }
 
-hipError_t hipdnn_ep_state_device_free(RuntimeState *state, void *ptr) {
+extern "C" HIPDNN_EP_RT_EXPORT hipError_t
+hipdnn_ep_state_device_free(RuntimeState *state, void *ptr) {
   if (!ptr) {
     return hipSuccess;
   }

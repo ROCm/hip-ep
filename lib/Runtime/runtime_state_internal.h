@@ -457,9 +457,10 @@ struct RuntimeState {
 // Before failing, alloc reclaims QMoE expert slots and retries.
 // The QMoE expert slot pools and resident tables are hipMalloc'd directly and
 // charge the budget themselves; reclaim may free and rebuild the slot pools.
-hipError_t hipdnn_ep_state_device_alloc(RuntimeState *state, void **ptr,
-                                        size_t size);
-hipError_t hipdnn_ep_state_device_free(RuntimeState *state, void *ptr);
+extern "C" HIPDNN_EP_RT_EXPORT hipError_t
+hipdnn_ep_state_device_alloc(RuntimeState *state, void **ptr, size_t size);
+extern "C" HIPDNN_EP_RT_EXPORT hipError_t
+hipdnn_ep_state_device_free(RuntimeState *state, void *ptr);
 
 // Charge / return device bytes against the process-wide budget
 // (residency_budget.h) for buffers allocated with raw hipMalloc. Reserve BEFORE

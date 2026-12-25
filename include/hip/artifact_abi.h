@@ -42,6 +42,8 @@ inline constexpr const char *kStateDeferCompletion =
 inline constexpr const char *kStateFinishCompletion =
     "hipdnn_ep_state_finish_completion";
 inline constexpr const char *kStateGetStream = "hipdnn_ep_state_get_stream";
+inline constexpr const char *kStateDeviceAlloc = "hipdnn_ep_state_device_alloc";
+inline constexpr const char *kStateDeviceFree = "hipdnn_ep_state_device_free";
 
 // Per-op-state-slots C-ABI symbol names (see
 // docs/design/op-state-slots-design.md). kOpStatesInitFn is emitted by

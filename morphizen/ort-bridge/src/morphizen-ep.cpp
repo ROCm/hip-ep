@@ -9,16 +9,22 @@
 #include "./ort-graph-wrapper.hpp"
 #include "./roctx-range.hpp"
 #include "glog/logging.h"
+#include "hip/Compiler/RocMlir/RocMlirArtifactTarget.h"
+#include "hip/env.h"
 #include "morphizen-utils/morphizen-utils.hpp"
 #include "morphizen/morphizen-ort-api-ext.hpp"
 #include "morphizen/morphizen.hpp"
 #include "morphizen/onnxruntime_morphizen_ep.hpp"
 #include <algorithm>
 #include <cctype>
+#include <dynamic_batch.hpp>
 #include <filesystem>
 #include <google/protobuf/util/json_util.h>
+#include <limits>
+#include <optional>
 #include <set>
 #include <string_view>
+#include <unordered_set>
 
 // Determine default backend based on compile-time configuration
 #if MORPHIZEN_ENABLE_ONNX_BACKEND
@@ -353,6 +359,53 @@ OrtStatus *ORT_API_CALL MorphiZenEP::OnRunEndImpl(
   return nullptr;
 }
 
+// Whether this model will be compiled for dynamic batch: the options ask for
+// it and the model qualifies. The level-1 pass applies the same two rules
+// (mlir_compiler_utils::readDynamicBatchRequest / dynamicBatchRefusal), so
+// the weights are copied exactly when the pass will compile from them.
+bool MorphiZenEP::dynamic_batch_applies(OrtGraphWrapper &graph_viewer) const {
+  auto option = [&](const char *key) -> std::optional<std::string> {
+    auto it = provider_options_.find(key);
+    if (it == provider_options_.end())
+      return std::nullopt;
+    return it->second;
+  };
+  const auto request = mlir_compiler_utils::readDynamicBatchRequest(
+      [&](const char *key, const char *env) {
+        auto value = option(key);
+        return value ? *value : hipdnn_ep::env_string(env);
+      });
+  if (request.buckets.empty())
+    return false;
+  std::unordered_set<std::string> initializers;
+  for (const OrtValueInfo *info : graph_viewer.initializers())
+    initializers.insert(Ort::ConstValueInfo(info).GetName());
+  std::vector<mlir_compiler_utils::InputShape> shapes;
+  for (const OrtValueInfo *info : graph_viewer.inputs()) {
+    Ort::ConstValueInfo input(info);
+    if (initializers.count(input.GetName()))
+      continue; // imported as a constant, not an input
+    mlir_compiler_utils::InputShape shape;
+    shape.name = input.GetName();
+    auto type = input.TypeInfo();
+    shape.known = type.GetONNXType() == ONNX_TYPE_TENSOR &&
+                  type.GetTensorTypeAndShapeInfo().HasShape();
+    if (shape.known)
+      shape.dims = type.GetTensorTypeAndShapeInfo().GetShape();
+    shapes.push_back(std::move(shape));
+  }
+  const std::string refusal = mlir_compiler_utils::dynamicBatchRefusal(
+      hip::compiler::resolveRocMlirSettings(
+          option(hip::compiler::kRocMlirOption),
+          option(hip::compiler::kRocMlirAutotuneOption))
+          .enabled,
+      shapes);
+  MY_LOG(1) << "dynamic batch: "
+            << (refusal.empty() ? "weights are copied into the IR"
+                                : "not applied (" + refusal + ")");
+  return refusal.empty();
+}
+
 OrtStatus *
 MorphiZenEP::GetCapability(OrtGraphWrapper &graph_viewer,
                            OrtEpGraphSupportInfo &graph_support_info) {
@@ -416,6 +469,14 @@ MorphiZenEP::GetCapability(OrtGraphWrapper &graph_viewer,
     ir_config.external_data_threshold = static_cast<size_t>(std::stoull(
         provider_options_.at("XLNX_model_clone_external_data_threshold")));
   }
+  // Dynamic batch compiles more copies of this graph from its serialized IR,
+  // at session creation and when a new batch first runs. Initializers above
+  // the threshold are referenced by address and released once the session is
+  // compiled, so copy all of them into the IR. Only when the model will be
+  // compiled that way: a model that does not qualify (an LLM) keeps today's
+  // no-copy path.
+  if (dynamic_batch_applies(graph_viewer))
+    ir_config.external_data_threshold = std::numeric_limits<size_t>::max();
   MY_LOG(2) << "IRConverter external_data_threshold: "
             << ir_config.external_data_threshold;
   auto ir_model = ir_converter(*this, graph_viewer.get(), ir_config);

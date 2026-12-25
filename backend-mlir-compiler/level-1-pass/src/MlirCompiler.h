@@ -15,6 +15,10 @@
 
 #include "hip/Compiler/RocMlir/RocMlirArtifactTarget.h"
 
+namespace morphizen {
+class PassContext;
+} // namespace morphizen
+
 namespace hipdnn::level1pass {
 
 // Per-model artifact format, selected by the `artifact_format` provider
@@ -34,10 +38,10 @@ enum class ArtifactFormat { LLVM_IR, NATIVE };
 //              MlirCustomOp ctor streams constants into the GPU blob)
 //   * false -> constants file  (model.constants.bin + .json; MlirCustomOp ctor
 //              goes through inference_init -> init_with_fs bulk hipMemcpy)
-// The in-process EP path decides this inside pass_main::load_config based
+// The in-process EP path decides this inside MlirCompiler::loadConfig based
 // on ep.context_enable; EPContext export forces constants file. The struct
 // default (true / streaming) only applies to code paths that bypass
-// load_config.
+// loadConfig.
 struct CompilationConfig {
   ArtifactFormat artifactFormat;
   int optLevel;
@@ -51,6 +55,9 @@ struct CompilationConfig {
   // turns it off. Sent as CompilationOptions.qmoe_expert_offload.
   bool qmoeExpertOffload = true;
   bool resolvePoolDomainConflicts = true;
+  // CompilationOptions.input_shapes: compile for these static input shapes
+  // ("<name>:<d0>x<d1>x..."); empty compiles the shapes the model declares.
+  std::vector<std::string> inputShapes;
 };
 
 // Compiled artifact (bytes + metadata)
@@ -74,6 +81,11 @@ struct CompilationArtifact {
  */
 class MlirCompiler {
 public:
+  /// The session's compile settings: provider options (artifact_format,
+  /// optimization_level, rocmlir, rocmlir_autotune) over their env vars, and
+  /// ep.context_enable for the constants mode.
+  static CompilationConfig loadConfig(const morphizen::PassContext &ctx);
+
   /**
    * Compile MLIR bytecode to a per-model LLVM bitcode artifact.
    *

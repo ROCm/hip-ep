@@ -382,6 +382,17 @@ set_target_properties(test-descriptor-plan PROPERTIES
   FOLDER "mlir/Test/Unit"
 )
 
+# Dynamic-batch bucket rules (max_dynamic_batch / compile_batches), header-only.
+add_executable(test-dynamic-batch test_dynamic_batch.cpp)
+target_compile_features(test-dynamic-batch PRIVATE cxx_std_17)
+target_include_directories(test-dynamic-batch PRIVATE
+  ${CMAKE_SOURCE_DIR}/backend-mlir-compiler/common
+)
+add_test(NAME DynamicBatchUnit COMMAND test-dynamic-batch)
+set_target_properties(test-dynamic-batch PROPERTIES
+  FOLDER "mlir/Test/Compiler"
+)
+
 # GPU-free rocMLIR checks: elementwise pipeline selection, the lowering of
 # hip.multi_head_attention to rock.attention, the attention kernel from the
 # fusion to its binary or back to the hip op, how the target

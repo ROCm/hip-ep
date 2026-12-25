@@ -41,6 +41,10 @@ table CompilationOptions {
   skip_called_value_propagation: bool = false;
   // Diagnostic opt-out only. Independent function-local pool IDs can alias.
   resolve_pool_domain_conflicts: bool = true;
+  // Compile for these static input shapes, each "<name>:<d0>x<d1>x..." with
+  // <name> the @main_graph argument's onnx.name (hip-specialize-main-graph-
+  // inputs). Empty: compile the shapes the model declares.
+  input_shapes: [string];
 }
 
 root_type CompilationOptions;
