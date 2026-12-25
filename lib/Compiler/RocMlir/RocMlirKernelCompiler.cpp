@@ -11,7 +11,7 @@
 #include "hip/Compiler/RocMlir/TosaAttentionToRock.h"
 #include "hip/Dialect/Hip/IR/HipDialect.h"
 #include "hip/Dialect/Hip/Transforms/Passes.h"
-#include "hip/Dialect/Hip/Transforms/RocMlirAttentionRegion.h"
+#include "hip/RocMlir/Transforms/RocMlirAttentionRegion.h"
 #include "hip/debug_log.h"
 
 #include "mlir/Dialect/Func/IR/FuncOps.h"

@@ -11,6 +11,7 @@
 #include "hip/Conversion/HipToTosa/HipToTosaLegality.h"
 #include "hip/Dialect/Hip/IR/HipDialect.h"
 #include "hip/Dialect/Hip/Transforms/Passes.h"
+#include "hip/RocMlir/Transforms/Passes.h"
 
 #include <llvm/ADT/STLExtras.h>
 #include <llvm/ADT/SetVector.h>
@@ -27,7 +28,7 @@ namespace mlir::hip {
 
 #define GEN_PASS_DEF_FUSEROCMLIRELEMENTWISEPASS
 #define GEN_PASS_DEF_INLINEROCMLIRELEMENTWISEPASS
-#include "hip/Dialect/Hip/Transforms/Passes.h.inc"
+#include "hip/RocMlir/Transforms/Passes.h.inc"
 
 void inlineRocMlirElementwise(RocMlirElementwiseOp op, RewriterBase &rewriter) {
   Block &body = op.getBody().front();

@@ -12,7 +12,7 @@
 
 #include "hip/Dialect/Hip/IR/AttentionDesc.h"
 #include "hip/Dialect/Hip/IR/HipDialect.h"
-#include "hip/Dialect/Hip/Transforms/RocMlirAttentionProfit.h"
+#include "hip/RocMlir/Transforms/RocMlirAttentionProfit.h"
 
 #include "mlir/Dialect/Func/IR/FuncOps.h"
 #include "mlir/Dialect/Tensor/IR/Tensor.h"

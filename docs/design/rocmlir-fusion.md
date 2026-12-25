@@ -15,7 +15,7 @@ This document describes how the fusion chooses the ops of each kernel.
 
 ## Pipeline
 
-`addRocMlirFusionPasses` (`lib/Dialect/Hip/Transforms/Pipelines.cpp`) builds the
+`addRocMlirFusionPasses` (`lib/RocMlir/Transforms/Pipelines.cpp`) builds the
 fusion for the EP, `hip-rocmlir-compiler`, `rocmlir-pipeline` and the
 `hip-rocmlir-fusion` pipeline of `hip-mlir-opt`:
 
@@ -715,7 +715,7 @@ is taken. Of the attentions in pieces it chooses the ones for which a kernel
 pays (see [When an attention kernel pays](#when-an-attention-kernel-pays)); a
 declined attention in pieces keeps its ops.
 `isAnchorOp`
-(`lib/Dialect/Hip/Transforms/KernelOutline.h`) is the one notion of an anchor
+(`include/hip/Dialect/Hip/Transforms/FusionAnchor.h`) is the one notion of an anchor
 for every pass after it, and it counts these two. `hip-fuse-rocmlir-anchor`
 outlines them with the `attention` option on, and removes the attribute: it is
 on no operation after the fusion. The kernel arguments keep the operand order,
@@ -734,7 +734,7 @@ runs plays no part in the choice.
 
 For an attention in pieces, whether the kernel is the faster way is a second,
 separate rule: `chooseAttentionKernel`
-(`include/hip/Dialect/Hip/Transforms/RocMlirAttentionProfit.h`), a function of
+(`include/hip/RocMlir/Transforms/RocMlirAttentionProfit.h`), a function of
 the `AttentionDesc` and of two facts of the target. `hip-fuse-rocmlir-attention`
 asks it once for each attention a kernel can take; for a
 `hip.multi_head_attention` it answers "taken" with the reason `supported`,

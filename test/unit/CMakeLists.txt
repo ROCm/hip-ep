@@ -102,7 +102,7 @@ target_include_directories(test-rocmlir-attention-profit PRIVATE
 )
 
 target_link_libraries(test-rocmlir-attention-profit PRIVATE
-  HipDialectTransforms
+  HipRocMlirTransforms
   HipDialectIR
   MLIRParser
 )
@@ -418,6 +418,7 @@ if(ENABLE_ROCMLIRTRITON)
     target_link_libraries(${_target} PRIVATE
       LibHipCompiler
       HipDialectIR
+      HipRocMlirTransforms
       HipDialectTransforms
       HipToTosa
       # HipDialectTransforms (Pipelines.cpp) needs pluginPassesForSlot; with GNU ld
