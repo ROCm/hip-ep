@@ -23,7 +23,10 @@ using kquant_mmq::MmqProblem;
 namespace {
 
 constexpr int kMaximumCachedDevices = 16;
-// Up to eight rows go to MMVQ (hip_kquant_matmul_q8_1), as in llama.cpp.
+// A dense product of up to eight rows goes to MMVQ (hip_kquant_matmul_q8_1),
+// whose few-row kernel decodes each weight group once for all the rows and
+// streams the weights faster than MMQ's tiles there on gfx1151; up to eight
+// tokens' routed products too, as in llama.cpp.
 constexpr int64_t kMinInputRows = 9;
 // hip_kquant_mmq_parts_from_q8_1's parts, as hip_kquant_matmul_q8_1_parts'.
 constexpr int kMaxMmqParts = 4;

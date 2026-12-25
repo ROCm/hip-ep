@@ -1955,6 +1955,351 @@ int launchSelectedMmvqTile(int tileM, void *stream, const void *packedWeights,
   }
 }
 
+// A few rows (2 to kMaxRowsM) of activations: a wave computes kRowsR
+// output columns, each lane one 32-value group of K at a time; the rows'
+// Q8_1 groups are read once a group and multiplied by each column's decoded
+// group, so the weights stream at the memory's rate and the activations are
+// read once for every kRowsR columns rather than once a column.
+constexpr int kMaxRowsM = 8;
+
+/// A weight group decoded for products with several activation rows: eight
+/// words of quants and its scales. Q4_K, Q5_K and Q6_K decode their own
+/// layouts; the others go through their group views.
+template <typename Block, typename = void> struct RowsDecode {
+  kquant_view::GroupView view;
+  __device__ __forceinline__ void load(const Block &weight, int group) {
+    kquant_view::unpackGroup(weight, group, view);
+  }
+  __device__ __forceinline__ float dot(const int *rowWords, float rowScale,
+                                       float) const {
+    return kquant_view::dotView(view, rowWords, rowScale);
+  }
+};
+
+/// The 6-bit scale and minimum of Q4_K's and Q5_K's group `group` from the
+/// three words of their packed scales.
+__device__ __forceinline__ void unpackScaleMinWords(int group, uint32_t s0,
+                                                    uint32_t s1, uint32_t s2,
+                                                    uint32_t &scale,
+                                                    uint32_t &minimum) {
+  const auto byte = [&](int index) -> uint32_t {
+    const uint32_t word = index < 4 ? s0 : index < 8 ? s1 : s2;
+    return (word >> (8 * (index & 3))) & 0xff;
+  };
+  if (group < 4) {
+    scale = byte(group) & 0x3f;
+    minimum = byte(group + 4) & 0x3f;
+    return;
+  }
+  scale = (byte(group + 4) & 0x0f) | ((byte(group - 4) >> 6) << 4);
+  minimum = (byte(group + 4) >> 4) | ((byte(group) >> 6) << 4);
+}
+
+/// Q4_K and Q5_K: a group's low nibbles (the high bits for Q5_K), its scale
+/// times d and minimum times dmin, the 16-byte aligned quants read whole.
+template <typename Block>
+struct RowsDecode<Block, std::enable_if_t<std::is_same_v<Block, Q4KBlock> ||
+                                          std::is_same_v<Block, Q5KBlock>>> {
+  int words[8];
+  float scale;
+  float minimum;
+  __device__ __forceinline__ void load(const Block &weight, int group) {
+    const int shift = (group & 1) * 4;
+    const int4 *quants =
+        reinterpret_cast<const int4 *>(weight.qs + (group / 2) * 32);
+    const int4 low = quants[0], high = quants[1];
+    const int packed[8] = {low.x,  low.y,  low.z,  low.w,
+                           high.x, high.y, high.z, high.w};
+#pragma unroll
+    for (int i = 0; i < 8; ++i)
+      words[i] = (packed[i] >> shift) & 0x0f0f0f0f;
+    if constexpr (std::is_same_v<Block, Q5KBlock>) {
+      const int4 *bits = reinterpret_cast<const int4 *>(weight.qh);
+      const int4 bitsLow = bits[0], bitsHigh = bits[1];
+      const int fifth[8] = {bitsLow.x,  bitsLow.y,  bitsLow.z,  bitsLow.w,
+                            bitsHigh.x, bitsHigh.y, bitsHigh.z, bitsHigh.w};
+#pragma unroll
+      for (int i = 0; i < 8; ++i)
+        words[i] |= static_cast<int>(
+            ((static_cast<uint32_t>(fifth[i]) >> group) & 0x01010101U) << 4);
+    }
+    const uint32_t *head = reinterpret_cast<const uint32_t *>(&weight);
+    uint32_t scaleBits, minimumBits;
+    unpackScaleMinWords(group, head[1], head[2], head[3], scaleBits,
+                        minimumBits);
+    scale = halfBitsToFloat(static_cast<uint16_t>(head[0] & 0xffff)) *
+            static_cast<float>(scaleBits);
+    minimum = halfBitsToFloat(static_cast<uint16_t>(head[0] >> 16)) *
+              static_cast<float>(minimumBits);
+  }
+  /// `rowSum`: the row group's quants' sum, its scale applied (exact, not
+  /// the Q8_1 block's F16 sum).
+  __device__ __forceinline__ float dot(const int *rowWords, float rowScale,
+                                       float rowSum) const {
+    int product = 0;
+#pragma unroll
+    for (int i = 0; i < 8; ++i)
+      product = kquant_sudot4(rowWords[i], words[i], product);
+    return rowScale * scale * static_cast<float>(product) - minimum * rowSum;
+  }
+};
+
+/// Q6_K: a group's two halves of 16 values, each its own scale. Its low
+/// nibbles and high bits are 32 bytes each, read 16 at a time (the blocks
+/// are only 2-byte aligned; RDNA reads them unaligned).
+template <> struct RowsDecode<Q6KBlock> {
+  int words[8];
+  float scaleLow;
+  float scaleHigh;
+  __device__ __forceinline__ void load(const Q6KBlock &weight, int group) {
+    const int half = group / 4;
+    const int quarter = group % 4;
+    int4 low[2], high[2];
+    __builtin_memcpy(low, weight.ql + half * 64 + (quarter & 1) * 32,
+                     sizeof(low));
+    __builtin_memcpy(high, weight.qh + half * 32, sizeof(high));
+    const int lowWords[8] = {low[0].x,  low[0].y,  low[0].z,  low[0].w,
+                             low[1].x,  low[1].y,  low[1].z,  low[1].w};
+    const int highWords[8] = {high[0].x, high[0].y, high[0].z, high[0].w,
+                              high[1].x, high[1].y, high[1].z, high[1].w};
+#pragma unroll
+    for (int i = 0; i < 8; ++i) {
+      const uint32_t quants =
+          ((static_cast<uint32_t>(lowWords[i]) >> (quarter < 2 ? 0 : 4)) &
+           0x0f0f0f0fU) |
+          (((static_cast<uint32_t>(highWords[i]) >> (2 * quarter)) &
+            0x03030303U)
+           << 4);
+      // [0, 63] to signed [-32, 31] byte by byte, as packQ6KQuants does.
+      const uint32_t negative = (~quants) & 0x20202020U;
+      words[i] = static_cast<int>((quants & 0x1f1f1f1fU) | negative |
+                                  (negative << 1) | (negative << 2));
+    }
+    const float d = halfBitsToFloat(weight.d);
+    scaleLow = d * weight.scales[2 * group];
+    scaleHigh = d * weight.scales[2 * group + 1];
+  }
+  __device__ __forceinline__ float dot(const int *rowWords, float rowScale,
+                                       float) const {
+    int low = 0, high = 0;
+#pragma unroll
+    for (int i = 0; i < 4; ++i) {
+      low = signedDot4(rowWords[i], words[i], low);
+      high = signedDot4(rowWords[4 + i], words[4 + i], high);
+    }
+    return rowScale * (scaleLow * static_cast<float>(low) +
+                       scaleHigh * static_cast<float>(high));
+  }
+};
+
+/// Whether RowsDecode's product takes the rows' sums (a format with
+/// minimums).
+template <typename Block>
+inline constexpr bool kRowsReadSums =
+    std::is_same_v<Block, Q4KBlock> || std::is_same_v<Block, Q5KBlock>;
+
+/// Whether RowsDecode reads `Block`'s quants 16 bytes at a time (the weights
+/// then 16-byte aligned).
+template <typename Block>
+inline constexpr bool kRowsWideLoads =
+    std::is_same_v<Block, Q4KBlock> || std::is_same_v<Block, Q5KBlock>;
+
+/// The products of the same rows by up to kMaxMmvqParts matrices of one
+/// format and K in one launch: part p's `columns[p]` output columns from
+/// `weights[p]` into `outputs[p]` [rows, columns[p]], its waves from column
+/// first[p] of them all (a multiple of the kernel's columns a wave).
+struct RowsParts {
+  const void *weights[kMaxMmvqParts];
+  float *outputs[kMaxMmvqParts];
+  int64_t columns[kMaxMmvqParts];
+  int64_t first[kMaxMmvqParts + 1];
+  int count;
+};
+
+/// The GLU of a few rows' gate and up products in kquantMmvqRowsKernel's
+/// pass (one part, its matrix the gate's): the up matrix's groups decoded
+/// beside the gate's, act(gate) * up written (`activation` a hip_kquant_glu_t).
+struct RowsGlu {
+  const void *upWeights = nullptr;
+  int activation = HIP_KQUANT_GLU_SILU;
+};
+
+/// L lanes a group of R output columns: eight where K holds a few Q8 groups,
+/// a wave else.
+template <typename Block, typename UpBlock, int M, int R, int L, bool Glu>
+__global__ void __launch_bounds__(kThreads)
+    kquantMmvqRowsKernel(const Q8_1Block *__restrict__ activation,
+                         RowsParts parts, RowsGlu glu, int64_t K) {
+  constexpr int64_t groupsPerBlock = kQ8GroupsPerWeightBlock<Block>;
+  constexpr int64_t upGroupsPerBlock = kQ8GroupsPerWeightBlock<UpBlock>;
+  constexpr bool readSums =
+      kRowsReadSums<Block> || (Glu && kRowsReadSums<UpBlock>);
+  const int groupLane = threadIdx.x % L;
+  const int64_t first0 =
+      (static_cast<int64_t>(blockIdx.x) * (kThreads / L) + threadIdx.x / L) *
+      R;
+  if (first0 >= parts.first[parts.count])
+    return;
+  int part = 0;
+  while (first0 >= parts.first[part + 1])
+    ++part;
+  const auto *packedWeights = static_cast<const Block *>(parts.weights[part]);
+  const auto *upWeights = static_cast<const UpBlock *>(glu.upWeights);
+  float *output = parts.outputs[part];
+  const int64_t N = parts.columns[part];
+  const int64_t column0 = first0 - parts.first[part];
+  if (column0 >= N)
+    return;
+  const int64_t batch = blockIdx.y;
+  const int64_t groups = K / kQ8BlockElements;
+  const int64_t blocksPerRow = K / kWeightBlockElements<Block>;
+  const int64_t upBlocksPerRow = K / kWeightBlockElements<UpBlock>;
+  const Q8_1Block *rows = activation + batch * M * groups;
+  float sums[R][M] = {};
+  float upSums[R][M] = {};
+  for (int64_t group = groupLane; group < groups; group += L) {
+    int words[M][8];
+    float scales[M], rowSums[M];
+#pragma unroll
+    for (int m = 0; m < M; ++m) {
+      const Q8_1Block &block = rows[m * groups + group];
+      int quantSum = 0;
+#pragma unroll
+      for (int i = 0; i < 8; ++i) {
+        words[m][i] = loadI32(block.qs + 4 * i);
+        if constexpr (readSums)
+          quantSum = signedDot4(words[m][i], 0x01010101, quantSum);
+      }
+      scales[m] = halfBitsToFloat(block.d);
+      rowSums[m] = scales[m] * static_cast<float>(quantSum);
+    }
+#pragma unroll
+    for (int r = 0; r < R; ++r) {
+      // The last group's columns past N repeat its first.
+      const int64_t column = column0 + r < N ? column0 + r : column0;
+      RowsDecode<Block> decoded;
+      decoded.load(packedWeights[column * blocksPerRow + group / groupsPerBlock],
+                   static_cast<int>(group % groupsPerBlock));
+      RowsDecode<UpBlock> up;
+      if constexpr (Glu)
+        up.load(upWeights[column * upBlocksPerRow + group / upGroupsPerBlock],
+                static_cast<int>(group % upGroupsPerBlock));
+#pragma unroll
+      for (int m = 0; m < M; ++m) {
+        sums[r][m] += decoded.dot(words[m], scales[m], rowSums[m]);
+        if constexpr (Glu)
+          upSums[r][m] += up.dot(words[m], scales[m], rowSums[m]);
+      }
+    }
+  }
+  const int columns = static_cast<int>(N - column0 < R ? N - column0 : R);
+#pragma unroll
+  for (int m = 0; m < M; ++m) {
+#pragma unroll
+    for (int r = 0; r < R; ++r) {
+      float sum = sums[r][m];
+      float upSum = upSums[r][m];
+      for (int offset = L / 2; offset > 0; offset >>= 1) {
+        sum += __shfl_xor(sum, offset, 32);
+        if constexpr (Glu)
+          upSum += __shfl_xor(upSum, offset, 32);
+      }
+      if constexpr (Glu)
+        sum = kquant_gated_value(sum, upSum, glu.activation);
+      if (groupLane == 0 && r < columns)
+        output[(batch * M + m) * N + column0 + r] = sum;
+    }
+  }
+}
+
+/// launchMmvqRows' status when it does not take the product.
+constexpr int kRowsNotTaken = -3;
+
+/// The few-row product, or kRowsNotTaken when it does not take these rows (a
+/// wave of another width, weights not aligned for its loads, too many rows):
+/// `parts` products of the same rows, or with `glu.upWeights` one part's GLU
+/// (gate `packedWeights[0]`).
+template <typename Block, typename UpBlock = Block>
+int launchMmvqRows(void *stream, const Q8_1Block *quantizedActivation,
+                   const void *const *packedWeights, float *const *outputs,
+                   const int64_t *Ns, int parts, int64_t M, int64_t K,
+                   int64_t batchCount, int waveSize, RowsGlu glu = {}) {
+  const bool gated = glu.upWeights != nullptr;
+  const auto wideAligned = [](const void *weights, bool wide) {
+    return !wide || reinterpret_cast<uintptr_t>(weights) % 16 == 0;
+  };
+  if (waveSize != 32 || M < 2 || M > kMaxRowsM || batchCount > 65535 ||
+      parts < 1 || parts > kMaxMmvqParts || (parts > 1 && batchCount != 1) ||
+      (gated && parts != 1) ||
+      (gated && !wideAligned(glu.upWeights, kRowsWideLoads<UpBlock>)))
+    return kRowsNotTaken;
+  for (int p = 0; p < parts; ++p)
+    if (!wideAligned(packedWeights[p], kRowsWideLoads<Block>))
+      return kRowsNotTaken;
+  const auto launch = [&](auto rows, auto columns, auto lanes, auto glued) {
+    constexpr int kM = decltype(rows)::value;
+    constexpr int kR = decltype(columns)::value;
+    constexpr int kL = decltype(lanes)::value;
+    constexpr bool kGlu = decltype(glued)::value;
+    RowsParts table{};
+    table.count = parts;
+    for (int p = 0; p < parts; ++p) {
+      table.weights[p] = packedWeights[p];
+      table.outputs[p] = outputs[p];
+      table.columns[p] = Ns[p];
+      table.first[p + 1] = table.first[p] + (Ns[p] + kR - 1) / kR * kR;
+    }
+    constexpr int64_t blockColumns = (kThreads / kL) * kR;
+    const int64_t blocks = (table.first[parts] + blockColumns - 1) / blockColumns;
+    (void)hipGetLastError();
+    hipLaunchKernelGGL((kquantMmvqRowsKernel<Block, UpBlock, kM, kR, kL, kGlu>),
+                       dim3(static_cast<unsigned>(blocks),
+                            static_cast<unsigned>(batchCount)),
+                       dim3(kThreads), 0, static_cast<hipStream_t>(stream),
+                       quantizedActivation, table, glu, K);
+    return static_cast<int>(hipGetLastError());
+  };
+  // Eight lanes a column group where K holds up to sixteen Q8 groups (two a
+  // lane at most), a wave else (measured on gfx1151).
+  constexpr int64_t kMaxShortGroups = 16;
+  const auto withLanes = [&](auto rows, auto columns) {
+    const auto withGlu = [&](auto lanes) {
+      if (gated)
+        return launch(rows, columns, lanes, std::true_type{});
+      return launch(rows, columns, lanes, std::false_type{});
+    };
+    if (K / kQ8BlockElements <= kMaxShortGroups)
+      return withGlu(std::integral_constant<int, 8>{});
+    return withGlu(std::integral_constant<int, 32>{});
+  };
+  using One = std::integral_constant<int, 1>;
+  using Two = std::integral_constant<int, 2>;
+  // A column a lane group for up to four rows, two from five - but for a GLU
+  // of formats decoded word by word, whose two matrices a column already
+  // decode two groups (measured on gfx1151).
+  const auto wide = [&](auto rows) {
+    if (gated && !(kRowsWideLoads<Block> && kRowsWideLoads<UpBlock>))
+      return withLanes(rows, One{});
+    return withLanes(rows, Two{});
+  };
+  switch (M) {
+  case 2:
+    return withLanes(std::integral_constant<int, 2>{}, One{});
+  case 3:
+    return withLanes(std::integral_constant<int, 3>{}, One{});
+  case 4:
+    return withLanes(std::integral_constant<int, 4>{}, One{});
+  case 5:
+    return wide(std::integral_constant<int, 5>{});
+  case 6:
+    return wide(std::integral_constant<int, 6>{});
+  case 7:
+    return wide(std::integral_constant<int, 7>{});
+  default:
+    return wide(std::integral_constant<int, 8>{});
+  }
+}
+
 template <typename Block,
           float (*Dot)(const Block &, int, const int *, float, float)>
 int launchPreparedQ8(void *stream, const Q8_1Block *quantizedActivation,
@@ -1971,6 +2316,12 @@ int launchPreparedQ8(void *stream, const Q8_1Block *quantizedActivation,
                                   formatId, q8);
   }
 
+  // A few rows: each column's groups decoded once for all of them.
+  if (const int status =
+          launchMmvqRows<Block>(stream, quantizedActivation, &packedWeights,
+                                &output, &N, 1, M, K, batchCount, waveSize);
+      status != kRowsNotTaken)
+    return status;
   // Up to eight rows as llama.cpp's MMVQ reads them.
   if constexpr (kHasMmvqColumns<Block>) {
     if (M <= 8 && waveSize == 32)
@@ -3064,11 +3415,11 @@ extern "C" int hip_skip_rms_norm_q8_1(
 extern "C" int hip_kquant_matmul_q8_1_parts(
     void *stream, const void *quantizedActivation,
     const void *const *packedWeights, float *const *outputs,
-    const int64_t *Ns, int parts, int64_t K, int formatId) {
+    const int64_t *Ns, int parts, int64_t M, int64_t K, int formatId) {
   const int64_t blockElements = formatBlockElements(formatId);
   if (!quantizedActivation || !packedWeights || !outputs || !Ns ||
-      parts < 1 || parts > kMaxMmvqParts || K <= 0 || blockElements <= 0 ||
-      K % blockElements != 0 ||
+      parts < 1 || parts > kMaxMmvqParts || M < 1 || M > kMaxRowsM || K <= 0 ||
+      blockElements <= 0 || K % blockElements != 0 ||
       reinterpret_cast<uintptr_t>(quantizedActivation) % alignof(Q8_1Block) !=
           0) {
     std::fprintf(stderr, "[custom_kernels] hip_kquant_matmul_q8_1_parts: "
@@ -3087,6 +3438,28 @@ extern "C" int hip_kquant_matmul_q8_1_parts(
   DeviceLaunchInfo deviceInfo{};
   if (!getDeviceLaunchInfo(deviceInfo))
     return -1;
+  if (M > 1) {
+    // A few rows: the few-row kernel over all the parts, else each part as
+    // its own product.
+    const int status = visitWeightFormat(formatId, false, [&](auto format) {
+      using Block = typename decltype(format)::Block;
+      for (int p = 0; p < parts; ++p)
+        if (reinterpret_cast<uintptr_t>(packedWeights[p]) % alignof(Block) !=
+            0)
+          return -1;
+      return launchMmvqRows<Block>(
+          stream, static_cast<const Q8_1Block *>(quantizedActivation),
+          packedWeights, outputs, Ns, parts, M, K, 1, deviceInfo.waveSize);
+    });
+    if (status != kRowsNotTaken)
+      return status == kUnsupportedFormat ? -1 : status;
+    for (int p = 0; p < parts; ++p)
+      if (const int partStatus = hip_kquant_matmul_q8_1(
+              stream, quantizedActivation, packedWeights[p], outputs[p], M,
+              Ns[p], K, 1, formatId))
+        return partStatus;
+    return 0;
+  }
   // The parts as one product of all their rows.
   const KquantMmvqConfig config =
       mmvqLaunch(hipdnn_ep::kKquantMmvqDense, formatId, table.first[parts], K,
@@ -3215,6 +3588,30 @@ extern "C" int hip_kquant_matmul_q8_1(
 
 namespace {
 
+/// A few rows' GLU by the few-row kernel, or kRowsNotTaken. (Their Q8_1
+/// output is quantized after them: as they are written, each row and column
+/// would bump its block's counter, which costs more on gfx1151.)
+int fewRowsGlu(void *stream, const void *quantizedActivation,
+               const void *gateWeights, const void *upWeights, float *output,
+               int64_t M, int64_t N, int64_t K, int64_t batchCount,
+               int gateFormatId, int upFormatId, int activation) {
+  DeviceLaunchInfo deviceInfo{};
+  if (M < 2 || M > kMaxRowsM || !getDeviceLaunchInfo(deviceInfo))
+    return kRowsNotTaken;
+  const auto *rows = static_cast<const Q8_1Block *>(quantizedActivation);
+  const void *weights[1] = {gateWeights};
+  float *outputs[1] = {output};
+  const int64_t Ns[1] = {N};
+  const int status = visitSwiGluFormats(
+      gateFormatId, upFormatId, false, [&](auto gate, auto up) {
+        return launchMmvqRows<typename decltype(gate)::Block,
+                              typename decltype(up)::Block>(
+            stream, rows, weights, outputs, Ns, 1, M, K, batchCount,
+            deviceInfo.waveSize, RowsGlu{upWeights, activation});
+      });
+  return status == kUnsupportedFormat ? kRowsNotTaken : status;
+}
+
 int kquantSwigluQ8_1(void *stream, const void *quantizedActivation,
                      const void *gateWeights, const void *upWeights,
                      float *output, int64_t M, int64_t N, int64_t K,
@@ -3316,6 +3713,13 @@ int kquantSwigluQ8_1(void *stream, const void *quantizedActivation,
                          "requires sufficient output scratch\n");
     return -1;
   }
+  // A few rows: both products and the GLU in one pass (the scratch unused).
+  if (const int status =
+          fewRowsGlu(stream, quantizedActivation, gateWeights, upWeights,
+                     output, M, N, K, batchCount, gateFormatId, upFormatId,
+                     activation);
+      status != kRowsNotTaken)
+    return status;
 
   auto *gateOutput = static_cast<float *>(outputScratch);
   int status = hip_kquant_matmul_q8_1(
