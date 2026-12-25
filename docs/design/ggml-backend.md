@@ -431,7 +431,7 @@ kernels (`lib/Runtime/Kernels/hip/kquant`, `token_major_gqa`,
 | `hip.top_k_mask` | the mask of the cells a sparse attention's picks keep - picks or picks of blocks, those of a score of minus infinity dropped, extra cells - minus infinity elsewhere |
 | `hip.moe_route` | a mixture of experts' routing - a softmax or a biased sigmoid gate, top-k and weights - in one kernel (QMoE's routing, in llama.cpp's forms) |
 | `hip.strided_gather` | a strided read of a buffer made dense, offset and strides at run time: a view no slice of its storage is |
-| `hip.gated_delta_net_ggml` | GGML's gated delta recurrence, including chunked prompt evaluation and state snapshots |
+| `hip.gated_delta_net_ggml` | GGML's gated delta recurrence, including chunked prompt evaluation, state snapshots and a replay of pending tokens |
 | `hip.gated_delta_net_ggml_cache` | the recurrence with state snapshots written directly into recurrent-cache slots |
 | `hip.gated_delta_net_ggml_packed` | normalized query/key heads and gated recurrence over packed projection rows |
 

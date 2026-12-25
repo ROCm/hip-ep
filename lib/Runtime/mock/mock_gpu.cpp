@@ -1213,13 +1213,16 @@ int wrap_head_norm_rope(RuntimeState *state, const float *rows, float *output,
   return 0;
 }
 
-int wrap_gated_delta_net_ggml(RuntimeState *state, const float *query,
-                              const float *key, const float *value,
-                              const float *gate, const float *beta,
-                              const float *initial_state, float *output,
-                              int64_t batch, int64_t seq_len,
-                              int64_t num_heads_qk, int64_t num_heads_v,
-                              int64_t head_size, int64_t snapshots) {
+int wrap_gated_delta_net_ggml(
+    RuntimeState *state, const float *query, const float *key,
+    const float *value, const float *gate, const float *beta,
+    const float *initial_state, float *output, const float *pending_keys,
+    const float *pending_values, const float *pending_gates,
+    const int32_t *pending_counts, int64_t batch, int64_t seq_len,
+    int64_t num_heads_qk, int64_t num_heads_v, int64_t head_size,
+    int64_t snapshots, int64_t pending, int64_t keep) {
+  (void)pending_keys, (void)pending_values, (void)pending_gates,
+      (void)pending_counts, (void)pending, (void)keep;
   if (!state || !query || !key || !value || !gate || !beta || !initial_state ||
       !output)
     return -1;
@@ -1242,9 +1245,14 @@ int wrap_gated_delta_net_ggml_cache(
     RuntimeState *state, const float *query, const float *key,
     const float *value, const float *gate, const float *beta,
     const float *initial_state, const float *cache, float *output,
-    float *cache_out, int64_t batch, int64_t seq_len, int64_t num_heads_qk,
-    int64_t num_heads_v, int64_t head_size, int64_t snapshots,
-    int64_t first_element, int64_t slot_stride, int64_t cache_elements) {
+    float *cache_out, const float *pending_keys, const float *pending_values,
+    const float *pending_gates, const int32_t *pending_counts, int64_t batch,
+    int64_t seq_len, int64_t num_heads_qk, int64_t num_heads_v,
+    int64_t head_size, int64_t snapshots, int64_t first_element,
+    int64_t slot_stride, int64_t cache_elements, int64_t pending,
+    int64_t keep) {
+  (void)pending_keys, (void)pending_values, (void)pending_gates,
+      (void)pending_counts, (void)pending, (void)keep;
   if (!state || !query || !key || !value || !gate || !beta || !initial_state ||
       !output || !cache_out || cache_elements <= 0)
     return -1;
