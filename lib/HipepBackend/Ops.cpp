@@ -256,13 +256,12 @@ bool supports(const hipep_backend_split_desc &desc,
     }
   }
   // Sources ggml 1.3 adds, which no lowering reads: an attention's bias
-  // (ggml_flash_attn_ext_set_bias) and a gated delta rule's replay of pending
-  // tokens (ggml_gated_delta_net_ext).
+  // (ggml_flash_attn_ext_set_bias). A gated delta rule's replay of pending
+  // tokens (ggml_gated_delta_net_ext) is read, below.
   static const std::map<std::string, int> kFirstUnreadSource = {
       {"MUL_MAT", 4},
       {"MUL_MAT_ID", 5},
       {"FLASH_ATTN_EXT", 6},
-      {"GATED_DELTA_NET", 6},
   };
   if (auto it = kFirstUnreadSource.find(op); it != kFirstUnreadSource.end()) {
     for (int i = it->second; i < 10; ++i) {
@@ -431,6 +430,22 @@ bool supports(const hipep_backend_split_desc &desc,
         (value.ne[0] != 32 && value.ne[0] != 64 && value.ne[0] != 128 &&
          value.ne[0] != 256))
       return false;
+    // A replay: its pending keys, values and gates F32 rows, its counts I32,
+    // of one state snapshot.
+    if (node.src[6] >= 0) {
+      for (int i = 6; i < 10; ++i) {
+        if (node.src[i] < 0 ||
+            static_cast<size_t>(node.src[i]) >= desc.n_tensors)
+          return false;
+        const hipep_backend_tensor_desc &source =
+            tensorAt(desc, static_cast<size_t>(node.src[i]));
+        if (hip::ggml::typeName(source.type).value_or("") !=
+            (i == 9 ? "i32" : "f32"))
+          return false;
+      }
+      if (node.op_params[0] != 1 || node.op_params[1] <= 0)
+        return false;
+    }
   }
   for (int i = 0; i < 10; ++i) {
     const int32_t s = node.src[i];

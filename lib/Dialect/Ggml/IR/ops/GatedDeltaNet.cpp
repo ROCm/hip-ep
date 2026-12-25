@@ -53,6 +53,24 @@ void GatedDeltaNetOp::constrainOperands(ShapeConstraints &constraints) {
   equate(5, 1, 2, 0);
   equate(5, 2, 2, 1);
   equate(5, 3, 2, 3);
+  if (getReplay().size() != 4)
+    return;
+  // The pending keys and values are the key's and value's rows, of every
+  // sequence; their gates the value heads'.
+  const Value pending[4] = {getPendingKeys(), getPendingValues(),
+                            getPendingGates(), getPendingCounts()};
+  const auto equatePending = [&](int64_t index, unsigned dimension,
+                                 int64_t other, unsigned otherDimension) {
+    equateCaptured(pending[index], 6 + index, dimension, operands[other], other,
+                   otherDimension, constraints);
+  };
+  for (unsigned dimension : {0u, 1u, 3u})
+    equatePending(0, dimension, 1, dimension);
+  for (unsigned dimension : {0u, 1u, 3u})
+    equatePending(1, dimension, 2, dimension);
+  equatePending(2, 1, 2, 1);
+  equatePending(2, 3, 2, 3);
+  equatePending(3, 0, 2, 3);
 }
 
 LogicalResult GatedDeltaNetOp::verify() {
@@ -115,5 +133,40 @@ LogicalResult GatedDeltaNetOp::verify() {
     return emitOpError("requires a state [Sv, Sv, H, B]");
   if (resultType.getDimSize(0) != 1 || resultType.getDimSize(1) != 1)
     return emitOpError("requires a packed result [Sv * H, rows, 1, 1]");
+  return verifyReplay();
+}
+
+/// A replay's four operands together, of one snapshot: pending keys and
+/// values [B, P, H, S] (reversed from GGML), their gates and betas
+/// [B, 2 P, H, 1] and the counts I32 [B].
+LogicalResult GatedDeltaNetOp::verifyReplay() {
+  if (!hasReplay()) {
+    if (getReplayTokens() != 0 || getKeepReplayed() != 0)
+      return emitOpError("has replay parameters but no pending tokens");
+    return success();
+  }
+  if (getReplay().size() != 4)
+    return emitOpError("requires all four replay operands or none");
+  const Value pending[4] = {getPendingKeys(), getPendingValues(),
+                            getPendingGates(), getPendingCounts()};
+  if (getStateSnapshotCount() != 1 || getReplayTokens() <= 0)
+    return emitOpError("requires one snapshot and pending tokens to replay");
+  const auto typeOf = [](Value v) {
+    return cast<RankedTensorType>(v.getType());
+  };
+  const int64_t tokens = getReplayTokens();
+  for (int64_t index : {0, 1, 2}) {
+    RankedTensorType type = typeOf(pending[index]);
+    if (type.getRank() != kGgmlRank || !type.getElementType().isF32())
+      return emitOpError("requires f32 rank-4 pending keys, values and gates");
+    if (!compatibleDimensions(type.getDimSize(1),
+                              index == 2 ? 2 * tokens : tokens))
+      return emitOpError("requires `replay_tokens` pending rows");
+  }
+  if (typeOf(pending[2]).getDimSize(3) != 1)
+    return emitOpError("requires one gate per value head and pending token");
+  RankedTensorType counts = typeOf(pending[3]);
+  if (counts.getRank() != kGgmlRank || !counts.getElementType().isInteger(32))
+    return emitOpError("requires i32 pending counts");
   return success();
 }
