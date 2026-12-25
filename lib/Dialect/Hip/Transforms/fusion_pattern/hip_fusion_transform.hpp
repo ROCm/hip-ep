@@ -44,6 +44,7 @@
 #include "pad_pad_fusion.hpp"
 #include "patch_embed_conv_to_gemm.hpp"
 #include "reduce_chain_fusion.hpp"
+#include "rope_fusion.hpp"
 #include "scaled_masked_softmax_fusion.hpp"
 #include "swiglu_fusion.hpp"
 #include "transpose_removal/transpose_removal.hpp"
@@ -1779,6 +1780,9 @@ constexpr unsigned kHyperConnectionUpPreMixBenefit = 2;
 /// The MLA attention fusion is the only pattern rooted at `hip.gqa_cached`.
 constexpr unsigned kMlaAttentionFusionBenefit = 1;
 
+/// The only pattern rooted at `tensor.insert_slice`.
+constexpr unsigned kSplitHalfRopeFusionBenefit = 1;
+
 /// apply this directory's patterns to every function body in module, failure
 /// means the embedded PDLL patterns will not parse or the driver failed
 ///
@@ -1820,6 +1824,8 @@ inline mlir::LogicalResult run(mlir::ModuleOp module,
       patterns, mlir::PatternBenefit(kHyperConnectionUpPreMixBenefit));
   populateMlaAttentionFusionPattern(
       patterns, mlir::PatternBenefit(kMlaAttentionFusionBenefit));
+  populateSplitHalfRopeFusionPattern(
+      patterns, mlir::PatternBenefit(kSplitHalfRopeFusionBenefit));
 
   // pdl patterns here
   if (pdlBuffer.getBufferSize() != 0) {
