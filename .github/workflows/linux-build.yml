@@ -434,7 +434,7 @@ jobs:
         uses: actions/cache/restore@9255dc7a253b0ccc959486e2bca901246202afeb # v5.0.1
         with:
           path: ${{ runner.workspace }}/oga-artifacts
-          key: linux-oga-${{ env.OGA_VERSION }}-engbench-pr${{ env.OGA_PR_PATCHES }}-decoder-argmax-ort${{ env.ONNXRUNTIME_VERSION }}-ortpr${{ env.ONNXRUNTIME_PR_PATCHES }}-ubuntu-24.04
+          key: linux-oga-${{ env.OGA_VERSION }}-engbench-pr${{ env.OGA_PR_PATCHES }}-device-token-handoff-ort${{ env.ONNXRUNTIME_VERSION }}-ortpr${{ env.ONNXRUNTIME_PR_PATCHES }}-ubuntu-24.04
 
       # Checkout + build are skipped on an OGA cache hit (step-level gate); the
       # install-copy below always runs so the
@@ -553,7 +553,7 @@ jobs:
         uses: actions/cache/save@9255dc7a253b0ccc959486e2bca901246202afeb
         with:
           path: ${{ runner.workspace }}/oga-artifacts
-          key: linux-oga-${{ env.OGA_VERSION }}-engbench-pr${{ env.OGA_PR_PATCHES }}-decoder-argmax-ort${{ env.ONNXRUNTIME_VERSION }}-ortpr${{ env.ONNXRUNTIME_PR_PATCHES }}-ubuntu-24.04
+          key: linux-oga-${{ env.OGA_VERSION }}-engbench-pr${{ env.OGA_PR_PATCHES }}-device-token-handoff-ort${{ env.ONNXRUNTIME_VERSION }}-ortpr${{ env.ONNXRUNTIME_PR_PATCHES }}-ubuntu-24.04
 
       - name: Install OGA artifacts into install/
         run: |
