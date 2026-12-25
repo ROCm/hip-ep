@@ -6894,8 +6894,8 @@ struct WmmaConfig {
 
 static constexpr bool wmmaConfigIsExt(const WmmaConfig& c) { return c.ext; }
 
-// The extended entries were measured and verified on gfx1151 and gfx1201, so
-// only those devices run them; every other device keeps the original entries.
+// Extended WMMA entries require RDNA3+ (gfx11xx / gfx12xx) wave32 hardware
+// with WMMA intrinsics; CDNA and gfx10xx keep the original entries.
 // gcnArchName may carry feature suffixes ("gfx1151:xnack-"). Cached per device
 // ordinal like hipdnn_device_wave_size().
 static bool wmmaExtDevice() {
@@ -6906,10 +6906,9 @@ static bool wmmaExtDevice() {
     auto probe = [](int d) {
         hipDeviceProp_t p;
         if (hipGetDeviceProperties(&p, d) != hipSuccess) return false;
-        const bool known = std::strncmp(p.gcnArchName, "gfx1151", 7) == 0 ||
-                           std::strncmp(p.gcnArchName, "gfx1201", 7) == 0;
-        return known &&
-               (p.gcnArchName[7] == '\0' || p.gcnArchName[7] == ':');
+        if (p.warpSize != 32) return false;
+        return std::strncmp(p.gcnArchName, "gfx11", 5) == 0 ||
+               std::strncmp(p.gcnArchName, "gfx12", 5) == 0;
     };
 
     int dev = 0;
@@ -8180,9 +8179,9 @@ extern "C" int hip_matmul_nbits_u4_wmma_run_config(
     const void* zeros, void* C, int ldc, int b_row_bytes)
 {
     if (cfg < 0 || cfg >= kNumWmmaConfigs || group_size <= 0) return -2;
-    // Forced launches serve the extended-entry test and offline measurement,
-    // both gfx1151 and gfx1201 only. Elsewhere, including devices whose WMMA
-    // kernels compile to a trap (CDNA, gfx10), it launches nothing.
+    // Forced launches serve the extended-entry test and offline measurement on
+    // RDNA3+ (gfx11xx / gfx12xx) wave32 devices. Elsewhere, including devices
+    // whose WMMA kernels compile to a trap (CDNA, gfx10), it launches nothing.
     if (!wmmaExtDevice()) return -2;
     const WmmaConfig& c = kWmmaConfigs[cfg];
     if (!c.fused || !wmmaConfigSupported(c, N, K, group_size)) return -2;
