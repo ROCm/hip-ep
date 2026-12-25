@@ -6069,11 +6069,27 @@ HIP_KERNEL_API int hip_kquant_moe_bias_f32(void *stream, float *output,
  * kernel - 1]; output[t, c] = act(sum_k sx[c][t + k] * weights[c][k] +
  * bias[c]) with sx[c] the state's columns then the tokens', bias [channels]
  * when not null, act SiLU when `activation` is 1; new_state (which may be
- * `state`) gets sx[c]'s last kernel - 1 columns. */
+ * `state`) gets sx[c]'s last kernel - 1 columns. With `window` (kernel - 1
+ * I32 row indices), the state is `state_rows` token-major rows [state_rows,
+ * channels] the carried columns are the named rows of, and new_state's rows
+ * from the first get all of sx's kernel - 1 + tokens columns (at most
+ * state_rows); its others are not written. */
 HIP_KERNEL_API int hip_ssm_conv_ggml_cache_f32(
     void *stream, const float *x, const float *weights, const float *state,
     float *output, float *new_state, int64_t tokens, int64_t channels,
-    int64_t kernel, int activation, const float *bias);
+    int64_t kernel, int activation, const float *bias, const int32_t *window,
+    int64_t state_rows);
+
+/* Where a packed rule writes its step's inputs as a later replay reads
+ * them (hip_gated_delta_net_ggml_replay_t): the normalized keys [T, Hk, D],
+ * the values [T, Hv, D], and the log gates a[h] softplus(alpha + dt_bias)
+ * and betas, [T, Hv] each. */
+typedef struct {
+  float *keys;
+  float *values;
+  float *gates;
+  float *betas;
+} hip_gated_delta_net_ggml_inputs_t;
 
 /* GGML's gated delta rule of one sequence over packed rows qkv [T,
  * (2 Hk + Hv) D] (q heads, k heads, v heads): q and k normalized by

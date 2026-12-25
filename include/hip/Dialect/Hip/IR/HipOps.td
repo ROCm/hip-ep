@@ -9461,6 +9461,13 @@ def Hip_SsmConvGgmlCacheOp : Hip_DpsOp_AutoReify<"ssm_conv_ggml_cache",
     may be `state`'s buffer: each channel's columns are read before they are
     written, by the thread that writes them. GGML's concatenation, SSM_CONV
     and copy of the new columns into the cache, in one.
+
+    With a `window` (K - 1 I32 row indices), `state` is a cache of R
+    token-major rows `[R, C]` (`R * C` values) whose named rows are the
+    carried columns, oldest first, and `outputs[1]` is the cache with its
+    rows from the first holding all of `sx`'s K - 1 + T columns (at most R);
+    its later rows are the cache's. A speculative step's window, picked from
+    the cache's rows, and its tokens written back over them.
   }];
   let arguments = (ins
     Hip_ContextType:$ctx,
@@ -9468,6 +9475,7 @@ def Hip_SsmConvGgmlCacheOp : Hip_DpsOp_AutoReify<"ssm_conv_ggml_cache",
     Hip_TensorOrMemRef:$weights,
     Hip_TensorOrMemRef:$state,
     Optional<Hip_TensorOrMemRef>:$bias,
+    Optional<Hip_TensorOrMemRef>:$window,
     Variadic<Hip_TensorOrMemRef>:$outputs,
     I64Attr:$kernel_size,
     DefaultValuedStrAttr<StrAttr, "none">:$activation
@@ -9476,6 +9484,7 @@ def Hip_SsmConvGgmlCacheOp : Hip_DpsOp_AutoReify<"ssm_conv_ggml_cache",
     `(` $ctx `)` `ins` `(` $x `,` $weights `,` $state `:` type($x) `,`
     type($weights) `,` type($state) `)`
     (`bias` `(` $bias^ `:` type($bias) `)`)?
+    (`window` `(` $window^ `:` type($window) `)`)?
     `outs` `(` $outputs `:` type($outputs) `)`
     attr-dict (`:` type($result_tensors)^)?
   }];

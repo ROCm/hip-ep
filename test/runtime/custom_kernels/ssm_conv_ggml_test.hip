@@ -8,7 +8,8 @@
 // hip_ssm_conv_ggml_cache_f32 against the host's: a decode step, fewer
 // tokens than the window carries, a prompt of several runs of tokens, each
 // kernel width, with and without bias and SiLU, the state updated in place
-// and into a second buffer.
+// and into a second buffer; and a cache of token-major rows whose window
+// rows are named (a speculative step's), written over from its first row.
 //
 //===----------------------------------------------------------------------===//
 
@@ -35,13 +36,18 @@ struct Case {
   int silu;
   bool bias;
   bool inPlace;
+  // A cache of `rows` token-major rows, its window the rows named; or none.
+  int64_t rows = 0;
+  std::vector<int32_t> window = {};
 };
 
 bool run(const Case &c) {
   const int64_t K = c.kernel;
   std::vector<float> x(static_cast<size_t>(c.tokens * c.channels));
   std::vector<float> weights(static_cast<size_t>(c.channels * K));
-  std::vector<float> state(static_cast<size_t>(c.channels * (K - 1)));
+  const bool rows = !c.window.empty();
+  std::vector<float> state(
+      static_cast<size_t>(c.channels * (rows ? c.rows : K - 1)));
   std::vector<float> bias(static_cast<size_t>(c.channels));
   for (size_t i = 0; i < x.size(); ++i)
     x[i] = std::sin(0.37f * static_cast<float>(i)) * 2.0f;
@@ -54,11 +60,16 @@ bool run(const Case &c) {
 
   // The host's: column t of channel ch's sequence, the state's first.
   const auto column = [&](int64_t ch, int64_t t) {
-    return t < 0 ? state[static_cast<size_t>(ch * (K - 1) + (K - 1) + t)]
-                 : x[static_cast<size_t>(t * c.channels + ch)];
+    if (t >= 0)
+      return x[static_cast<size_t>(t * c.channels + ch)];
+    if (rows)
+      return state[static_cast<size_t>(
+          c.window[static_cast<size_t>(K - 1 + t)] * c.channels + ch)];
+    return state[static_cast<size_t>(ch * (K - 1) + (K - 1) + t)];
   };
   std::vector<float> expected(x.size());
-  std::vector<float> expectedState(state.size());
+  // Rows the kernel does not write keep the state's (compared in place).
+  std::vector<float> expectedState(state);
   for (int64_t ch = 0; ch < c.channels; ++ch) {
     for (int64_t t = 0; t < c.tokens; ++t) {
       float sum = 0.0f;
@@ -71,16 +82,22 @@ bool run(const Case &c) {
         sum = sum / (1.0f + std::exp(-sum));
       expected[static_cast<size_t>(t * c.channels + ch)] = sum;
     }
-    for (int64_t j = 0; j < K - 1; ++j)
-      expectedState[static_cast<size_t>(ch * (K - 1) + j)] =
-          column(ch, c.tokens - (K - 1) + j);
+    if (rows) {
+      for (int64_t j = 0; j < K - 1 + c.tokens; ++j)
+        expectedState[static_cast<size_t>(j * c.channels + ch)] =
+            column(ch, j - (K - 1));
+    } else {
+      for (int64_t j = 0; j < K - 1; ++j)
+        expectedState[static_cast<size_t>(ch * (K - 1) + j)] =
+            column(ch, c.tokens - (K - 1) + j);
+    }
   }
 
   const size_t xBytes = (x.empty() ? 1 : x.size()) * sizeof(float);
   const size_t stateBytes = state.size() * sizeof(float);
   DeviceBuffer dX(xBytes), dWeights(weights.size() * sizeof(float)),
       dState(stateBytes), dNewState(stateBytes), dBias(bias.size() * 4),
-      dOutput(xBytes);
+      dOutput(xBytes), dWindow(c.window.size() * 4 + 4);
   if (!dX.get() || !dWeights.get() || !dState.get() || !dNewState.get() ||
       !dBias.get() || !dOutput.get()) {
     std::fprintf(stderr, "%s: allocation failed\n", kTestName);
@@ -98,6 +115,13 @@ bool run(const Case &c) {
                 "hipMemcpy", kTestName) ||
       !checkHip(hipMemcpy(dBias.get(), bias.data(), bias.size() * 4,
                           hipMemcpyHostToDevice),
+                "hipMemcpy", kTestName) ||
+      !checkHip(hipMemcpy(dWindow.get(), c.window.data(),
+                          c.window.size() * 4, hipMemcpyHostToDevice),
+                "hipMemcpy", kTestName) ||
+      // A second buffer starts as the state: its unwritten rows compare so.
+      !checkHip(hipMemcpy(dNewState.get(), state.data(), stateBytes,
+                          hipMemcpyHostToDevice),
                 "hipMemcpy", kTestName))
     return false;
   auto *newState = static_cast<float *>(c.inPlace ? dState.get()
@@ -107,8 +131,10 @@ bool run(const Case &c) {
           static_cast<const float *>(dWeights.get()),
           static_cast<const float *>(dState.get()),
           static_cast<float *>(dOutput.get()), newState, c.tokens, c.channels,
-          K, c.silu, c.bias ? static_cast<const float *>(dBias.get())
-                            : nullptr) != 0 ||
+          K, c.silu,
+          c.bias ? static_cast<const float *>(dBias.get()) : nullptr,
+          rows ? static_cast<const int32_t *>(dWindow.get()) : nullptr,
+          c.rows) != 0 ||
       !checkHip(hipDeviceSynchronize(), "hipDeviceSynchronize", kTestName))
     return false;
   std::vector<float> output(x.size());
@@ -153,6 +179,12 @@ int main() {
       {"prompt, a second state buffer", 517, 256, 4, 1, false, false},
       {"width 3, no activation", 40, 96, 3, 0, true, true},
       {"width 2", 17, 64, 2, 1, false, false},
+      {"rows: window of rows 3 4 5, in place", 3, 256, 4, 1, false, true, 6,
+       {3, 4, 5}},
+      {"rows: window of rows 1 0 2, one token", 1, 300, 4, 1, true, true, 11,
+       {1, 0, 2}},
+      {"rows: a second buffer, all rows", 8, 128, 4, 0, false, false, 11,
+       {8, 9, 10}},
   };
   std::printf("%s:\n", kTestName);
   bool passed = true;

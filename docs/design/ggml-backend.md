@@ -268,7 +268,10 @@ caches from attention over a single cache.
    convolution of one sequence (`SSM_CONV`) with its state carried in a
    cache is `hip.ssm_conv_ggml_cache`, which reads the state's columns and
    a projection's columns (Mamba-2's xBC, with its bias) in place and writes
-   the next state back; the scan reads xBC as the convolution left it. A packed
+   the next state back; the scan reads xBC as the convolution left it. Given
+   a window (K - 1 row indices) it convolves over a cache of token-major rows
+   instead: it reads the window's rows from the cache and writes all the
+   window's and the step's columns back over its first rows. A packed
    weight is a `u8` input of its blocks, which the kernels read where
    llama.cpp loaded them: the native kernels for the `HIP_KQUANT_FORMATS`
    formats, and for the block encodings the compiler lowers through

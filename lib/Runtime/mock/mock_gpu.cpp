@@ -1328,10 +1328,12 @@ int wrap_kquant_swiglu_q8_1(
 
 int wrap_ssm_conv_ggml_cache(RuntimeState *state, const float *x,
                              const float *weights, const float *conv_state,
-                             float *output, float *new_state, int64_t tokens,
+                             float *output, float *new_state,
+                             const int32_t *window, int64_t tokens,
                              int64_t channels, int64_t kernel,
-                             int64_t activation, const float *bias) {
-  (void)activation, (void)bias;
+                             int64_t activation, const float *bias,
+                             int64_t state_rows) {
+  (void)activation, (void)bias, (void)window, (void)state_rows;
   if (!state || !x || !weights || !conv_state || !output || !new_state)
     return -1;
   MOCK_PRINT("[MOCK] wrap_ssm_conv_ggml_cache(tokens=%lld, channels=%lld, "

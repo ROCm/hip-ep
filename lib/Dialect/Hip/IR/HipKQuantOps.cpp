@@ -1250,10 +1250,21 @@ LogicalResult SsmConvGgmlCacheOp::verify() {
   if (k < 2 || !weightsType.hasStaticShape() ||
       weightsType.getNumElements() != channels * k)
     return emitOpError("requires K >= 2 taps for each channel");
-  if (!stateType.hasStaticShape() || stateType != newStateType ||
-      stateType.getNumElements() != channels * (k - 1))
+  if (Value window = getWindow()) {
+    auto windowType = cast<ShapedType>(window.getType());
+    if (!windowType.getElementType().isInteger(32) ||
+        !windowType.hasStaticShape() || windowType.getNumElements() != k - 1)
+      return emitOpError("requires a window of K - 1 I32 rows");
+    if (!stateType.hasStaticShape() || stateType != newStateType ||
+        stateType.getNumElements() % channels != 0 ||
+        stateType.getNumElements() / channels < k - 1)
+      return emitOpError("requires a cache of rows of C values, at least "
+                         "K - 1, written back as the same type");
+  } else if (!stateType.hasStaticShape() || stateType != newStateType ||
+             stateType.getNumElements() != channels * (k - 1)) {
     return emitOpError("requires a state of K - 1 columns a channel, "
                        "written back as the same type");
+  }
   if (getActivation() != "none" && getActivation() != "silu")
     return emitOpError("requires activation \"none\" or \"silu\"");
   if (Value bias = getBias()) {
