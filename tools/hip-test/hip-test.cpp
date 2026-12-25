@@ -38,6 +38,9 @@
 #include <iomanip>
 #include <iostream>
 #include <map>
+#include <set>
+#include <limits>
+#include <stdexcept>
 #include <sstream>
 #include <string>
 #include <vector>
@@ -238,6 +241,34 @@ void generateTestData(void *data, size_t sizeBytes, size_t elemSize) {
   }
 }
 
+// Explicit integer fixtures avoid interpreting float bits or arbitrary bytes
+// as indices, axes, lengths, or block IDs. The model metadata supplies width;
+// CTest supplies the semantic values for each specific input.
+static void writeIntegerFixture(std::vector<uint8_t> &buffer, size_t width,
+                                const std::vector<int64_t> &values) {
+  if ((width != 1 && width != 4 && width != 8) ||
+      buffer.size() / width != values.size() || buffer.size() % width != 0)
+    throw std::invalid_argument("integer fixture length or width mismatch");
+  for (size_t i = 0; i < values.size(); ++i) {
+    const auto value = values[i];
+    auto *dest = buffer.data() + i * width;
+    if (width == 1) {
+      if (value < 0 || value > 255)
+        throw std::invalid_argument("byte fixture out of range");
+      const auto v = static_cast<uint8_t>(value);
+      std::memcpy(dest, &v, sizeof(v));
+    } else if (width == 4) {
+      if (value < (std::numeric_limits<int32_t>::min)() ||
+          value > (std::numeric_limits<int32_t>::max)())
+        throw std::invalid_argument("i32 fixture out of range");
+      const auto v = static_cast<int32_t>(value);
+      std::memcpy(dest, &v, sizeof(v));
+    } else {
+      std::memcpy(dest, &value, sizeof(value));
+    }
+  }
+}
+
 // Convert IEEE 754 half-precision (binary16) to float for display/validation
 static float halfToFloat(uint16_t h) {
   uint32_t sign = (h >> 15) & 0x1;
@@ -267,8 +298,24 @@ static float halfToFloat(uint16_t h) {
 
 // Validate output buffer (check for NaN/Inf which may indicate failure)
 bool validateOutput(const void *data, size_t sizeBytes, size_t elemSize,
-                    bool verbose) {
+                    bool verbose, bool int32Output = false) {
+  if (elemSize == 0 || sizeBytes % elemSize != 0)
+    return false;
   size_t elemCount = sizeBytes / elemSize;
+  if (int32Output) {
+    if (elemSize != sizeof(int32_t))
+      return false;
+    if (verbose) {
+      std::cout << "  INT32 values (first 10): ";
+      for (size_t i = 0; i < std::min(elemCount, size_t(10)); ++i) {
+        int32_t value;
+        std::memcpy(&value, static_cast<const uint8_t *>(data) + i * elemSize, sizeof(value));
+        std::cout << value << " ";
+      }
+      std::cout << "\n  INT32 smoke check only; numeric reference comparison is separate.\n";
+    }
+    return true;
+  }
 
   if (verbose && sizeBytes > 0) {
     std::cout << "  First 10 values: ";
@@ -379,7 +426,8 @@ int main(int argc, char **argv) {
   if (argc < 2) {
     std::cerr << "Usage: " << argv[0]
               << " <model.{bc,dll,so}> [--input-shape INDEX=DIMS;...] "
-                 "[--iterations N] [--verbose] [--validate]\n";
+                 "[--iterations N] [--verbose] [--validate] "
+                 "[--input-integers INDEX=VALUES] [--output-i32 INDEX]\n";
     std::cerr << "Example: " << argv[0]
               << " model.bc --input-shape 0=8,3,224,224 --iterations 10 "
                  "--verbose --validate\n";
@@ -390,6 +438,8 @@ int main(int argc, char **argv) {
 
   std::string bc_path = argv[1];
   std::map<int, std::vector<int64_t>> shape_overrides;
+  std::map<int, std::vector<int64_t>> integer_fixtures;
+  std::set<int> int32_outputs;
   int iterations = 1;
   bool verbose = false;
   bool validate = false;
@@ -397,7 +447,17 @@ int main(int argc, char **argv) {
   for (int i = 2; i < argc; i++) {
     std::string arg = argv[i];
     if (arg == "--input-shape" && i + 1 < argc) {
-      shape_overrides = parseShapeOverrides(argv[++i]);
+      auto parsed = parseShapeOverrides(argv[++i]);
+      shape_overrides.insert(parsed.begin(), parsed.end());
+    } else if (arg == "--input-integers" && i + 1 < argc) {
+      auto parsed = parseShapeOverrides(argv[++i]);
+      if (parsed.size() != 1 || parsed.begin()->second.empty() ||
+          !integer_fixtures.insert(*parsed.begin()).second) {
+        std::cerr << "ERROR: expected one unique INDEX=VALUES integer fixture\n";
+        return 1;
+      }
+    } else if (arg == "--output-i32" && i + 1 < argc) {
+      int32_outputs.insert(std::stoi(argv[++i]));
     } else if (arg == "--iterations" && i + 1 < argc) {
       iterations = std::stoi(argv[++i]);
     } else if (arg == "--verbose") {
@@ -467,6 +527,19 @@ int main(int argc, char **argv) {
 
   size_t num_inputs = input_metas.size();
   size_t num_outputs = output_metas.size();
+  for (const auto &fixture : integer_fixtures) {
+    if (fixture.first < 0 || static_cast<size_t>(fixture.first) >= num_inputs) {
+      std::cerr << "ERROR: input fixture index out of range\n";
+      return 1;
+    }
+  }
+  for (int index : int32_outputs) {
+    if (index < 0 || static_cast<size_t>(index) >= num_outputs ||
+        output_metas[index].element_size != sizeof(int32_t)) {
+      std::cerr << "ERROR: invalid INT32 output override\n";
+      return 1;
+    }
+  }
 
   if (verbose) {
     std::cout << "Model metadata:\n";
@@ -515,7 +588,17 @@ int main(int argc, char **argv) {
     size_t count = elementCount(input_shapes[i]);
     size_t sizeBytes = count * input_elem_sizes[i];
     std::vector<uint8_t> buffer(sizeBytes);
-    generateTestData(buffer.data(), sizeBytes, input_elem_sizes[i]);
+    auto fixture = integer_fixtures.find(static_cast<int>(i));
+    if (fixture != integer_fixtures.end()) {
+      try {
+        writeIntegerFixture(buffer, input_elem_sizes[i], fixture->second);
+      } catch (const std::invalid_argument &e) {
+        std::cerr << "ERROR: input " << i << ": " << e.what() << "\n";
+        return 1;
+      }
+    } else {
+      generateTestData(buffer.data(), sizeBytes, input_elem_sizes[i]);
+    }
     input_buffers.push_back(std::move(buffer));
     input_shape_storage.push_back(input_shapes[i]);
 
@@ -624,7 +707,7 @@ int main(int argc, char **argv) {
         continue;
       }
       if (!validateOutput(slot.host.data(), slot.host.size(), slot.elem_size,
-                          verbose)) {
+                          verbose, int32_outputs.count(static_cast<int>(i)) != 0)) {
         all_valid = false;
       }
     }
