@@ -3691,6 +3691,44 @@ HIP_KERNEL_API int hip_matmul_nbits_m1_smallk(
     int64_t N, int64_t K, int64_t block_size);
 
 /**
+ * hip_matmul_nbits_m1_smallk over heads * n output columns where each head's
+ * n columns read their own activation row (MLA's per-head v_b projection).
+ *   A      : fp16, head h's row of K at A + h * lda
+ *   B      : packed int4 weights [heads * n, K/2]
+ *   scales : fp16 [heads * n, K / block_size]
+ *   zp_u8  : unpacked uint8 zero points of the same shape, or nullptr (8)
+ *   out    : fp16 [heads * n]
+ * Same K and block_size limits as hip_matmul_nbits_m1_smallk, and n must be a
+ * multiple of 16. Ignores HIPDNN_EP_MATMUL_M1_SMALLK. Returns hipSuccess or
+ * hipErrorInvalidValue when the shape is not served.
+ */
+HIP_KERNEL_API int hip_matmul_nbits_m1_smallk_heads(
+    void* stream,
+    const void* A, int64_t lda, const void* B, const void* scales,
+    const void* zp_u8, void* out,
+    int64_t heads, int64_t n, int64_t K, int64_t block_size);
+
+/**
+ * MLA query absorb on an int4 MatMulNBits weight: for each head h,
+ *   out[h, :K]      = x[h, :rows] @ W[h * rows : (h + 1) * rows, :]
+ *   out[h, K : K+R] = x[h, rows : rows + R]
+ * The product runs over W's rows, across its quantization blocks.
+ *   x      : fp16, head h's rows + R values at x + h * ldx
+ *   W      : packed int4 [heads * rows, K/2], blocks along K
+ *   scales : fp16 [heads * rows, K / block_size]
+ *   zp_u8  : unpacked uint8 zero points of the same shape, or nullptr (8)
+ *   out    : fp16, head h's K + R values at out + h * ldo
+ * Needs rows <= 512, K % 32 == 0 and a power-of-two block_size >= 32 that
+ * divides K. Returns hipSuccess or hipErrorInvalidValue when the shape is not
+ * served.
+ */
+HIP_KERNEL_API int hip_mla_absorb_q_int4(
+    void* stream,
+    const void* x, int64_t ldx, const void* W, const void* scales,
+    const void* zp_u8, void* out, int64_t ldo,
+    int64_t heads, int64_t rows, int64_t K, int64_t R, int64_t block_size);
+
+/**
  * Per-group int8 quantization of fp16 activations into the deinterleaved
  * layout hip_matmul_nbits_dp4a and hip_matmul_nbits_dp4a_group consume.
  *   A : fp16 [M, K], K % 32 == 0

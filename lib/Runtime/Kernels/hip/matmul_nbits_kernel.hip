@@ -3512,15 +3512,15 @@ static bool m1SmallKEnabled() {
     return enabled;
 }
 
-__global__ __launch_bounds__(kM1SmallKCols * (kM1SmallKMaxK / 32))
-void matmul_nbits_gemv_m1_smallk_kernel(
+template <bool kHeads>
+__device__ __forceinline__ void m1SmallKBody(
     const __half*  __restrict__ A,
     const uint8_t* __restrict__ B,
     const __half*  __restrict__ scales,
     const uint8_t* __restrict__ zp,
     const __half*  __restrict__ bias,
     __half*        __restrict__ output,
-    int N, int K, int bs_shift)
+    int N, int K, int bs_shift, unsigned blocks_per_a, int64_t lda)
 {
     __shared__ __align__(16) __half s_a[kM1SmallKMaxK];
     __shared__ float s_part[kM1SmallKCols * (kM1SmallKMaxK / 32)];
@@ -3529,6 +3529,10 @@ void matmul_nbits_gemv_m1_smallk_kernel(
     const int threads  = kM1SmallKCols * ch;
     const int tid      = threadIdx.x;
     const int k_blocks = (K + (1 << bs_shift) - 1) >> bs_shift;
+    // Every blocks_per_a blocks read their own activation row. The
+    // single-row kernel must not pay for the division.
+    if constexpr (kHeads)
+        A += static_cast<int64_t>(blockIdx.x / blocks_per_a) * lda;
     for (int i = tid; i < K; i += threads)
         s_a[i] = A[i];
 
@@ -3575,13 +3579,37 @@ void matmul_nbits_gemv_m1_smallk_kernel(
     }
 }
 
-extern "C" int hip_matmul_nbits_m1_smallk(
-    void* stream_v,
-    const void* A, const void* B, const void* scales, const void* zp_u8,
-    const void* bias, void* out,
-    int64_t N, int64_t K, int64_t block_size)
+__global__ __launch_bounds__(kM1SmallKCols * (kM1SmallKMaxK / 32))
+void matmul_nbits_gemv_m1_smallk_kernel(
+    const __half*  __restrict__ A,
+    const uint8_t* __restrict__ B,
+    const __half*  __restrict__ scales,
+    const uint8_t* __restrict__ zp,
+    const __half*  __restrict__ bias,
+    __half*        __restrict__ output,
+    int N, int K, int bs_shift)
 {
-    if (!m1SmallKEnabled()) return hipErrorNotSupported;
+    m1SmallKBody<false>(A, B, scales, zp, bias, output, N, K, bs_shift, 1u, 0);
+}
+
+__global__ __launch_bounds__(kM1SmallKCols * (kM1SmallKMaxK / 32))
+void matmul_nbits_gemv_m1_smallk_heads_kernel(
+    const __half*  __restrict__ A,
+    const uint8_t* __restrict__ B,
+    const __half*  __restrict__ scales,
+    const uint8_t* __restrict__ zp,
+    __half*        __restrict__ output,
+    int N, int K, int bs_shift, unsigned blocks_per_a, int64_t lda)
+{
+    m1SmallKBody<true>(A, B, scales, zp, nullptr, output, N, K, bs_shift,
+                       blocks_per_a, lda);
+}
+
+static int launchM1SmallK(void* stream_v, const void* A, const void* B,
+                          const void* scales, const void* zp_u8,
+                          const void* bias, void* out, int64_t N, int64_t K,
+                          int64_t block_size, int64_t rows_per_a, int64_t lda)
+{
     // A column's weights are read as K / 2 contiguous bytes, which is the
     // packed row only when block_size divides K.
     if (K < 32 || K % 32 != 0 || K > kM1SmallKMaxK || N < 1 ||
@@ -3589,19 +3617,161 @@ extern "C" int hip_matmul_nbits_m1_smallk(
         K % block_size != 0)
         return hipErrorInvalidValue;
     const int ch = static_cast<int>(K / 32);
+    const dim3 grid(static_cast<unsigned>((N + kM1SmallKCols - 1) / kM1SmallKCols));
+    const dim3 block(static_cast<unsigned>(kM1SmallKCols * ch));
+    const int bs_shift = __builtin_ctzll(static_cast<unsigned long long>(block_size));
     (void)hipGetLastError();
-    hipLaunchKernelGGL(matmul_nbits_gemv_m1_smallk_kernel,
-                       dim3(static_cast<unsigned>((N + kM1SmallKCols - 1) / kM1SmallKCols)),
-                       dim3(static_cast<unsigned>(kM1SmallKCols * ch)), 0,
+    if (rows_per_a == N) {
+        hipLaunchKernelGGL(matmul_nbits_gemv_m1_smallk_kernel, grid, block, 0,
+                           static_cast<hipStream_t>(stream_v),
+                           static_cast<const __half*>(A),
+                           static_cast<const uint8_t*>(B),
+                           static_cast<const __half*>(scales),
+                           static_cast<const uint8_t*>(zp_u8),
+                           static_cast<const __half*>(bias),
+                           static_cast<__half*>(out),
+                           static_cast<int>(N), static_cast<int>(K), bs_shift);
+    } else {
+        hipLaunchKernelGGL(matmul_nbits_gemv_m1_smallk_heads_kernel, grid, block, 0,
+                           static_cast<hipStream_t>(stream_v),
+                           static_cast<const __half*>(A),
+                           static_cast<const uint8_t*>(B),
+                           static_cast<const __half*>(scales),
+                           static_cast<const uint8_t*>(zp_u8),
+                           static_cast<__half*>(out),
+                           static_cast<int>(N), static_cast<int>(K), bs_shift,
+                           static_cast<unsigned>(rows_per_a / kM1SmallKCols), lda);
+    }
+    return hipGetLastError();
+}
+
+extern "C" int hip_matmul_nbits_m1_smallk(
+    void* stream_v,
+    const void* A, const void* B, const void* scales, const void* zp_u8,
+    const void* bias, void* out,
+    int64_t N, int64_t K, int64_t block_size)
+{
+    if (!m1SmallKEnabled()) return hipErrorNotSupported;
+    return launchM1SmallK(stream_v, A, B, scales, zp_u8, bias, out, N, K,
+                          block_size, N, 0);
+}
+
+extern "C" int hip_matmul_nbits_m1_smallk_heads(
+    void* stream_v,
+    const void* A, int64_t lda, const void* B, const void* scales,
+    const void* zp_u8, void* out,
+    int64_t heads, int64_t n, int64_t K, int64_t block_size)
+{
+    if (heads < 1 || n < 1 || n % kM1SmallKCols != 0 || lda < K)
+        return hipErrorInvalidValue;
+    return launchM1SmallK(stream_v, A, B, scales, zp_u8, nullptr, out,
+                          heads * n, K, block_size, n, lda);
+}
+
+/* -------------------------------------------------------------------------
+ * Per-head int4 GEMV over the rows of a MatMulNBits weight (MLA query absorb).
+ *
+ * W is [heads * rows, K] int4 with its blocks along K, and head h computes
+ * out_h[k] = sum over j < rows of x_h[j] * W[h * rows + j, k], i.e. x_h times
+ * the head's rows: the reduction runs across the quantization blocks, not
+ * along them. Thread (c, r) of a block owns the 8 consecutive k of one packed
+ * uint32 in column group c of the block's 256-wide tile and walks rows
+ * r, r + kAbsorbRowLanes, ...: a wave's 32 lanes read 128 contiguous bytes
+ * of one row, and a row's block scale and zero point are shared by a lane's
+ * 8 weights, so each row costs one fused multiply-add per weight plus one
+ * for the zero point. The row lanes' partial sums meet in LDS.
+ * ----------------------------------------------------------------------- */
+static constexpr int kAbsorbCols = 32;     // threads along K per row lane
+static constexpr int kAbsorbRowLanes = 8;  // rows in flight per block
+static constexpr int kAbsorbTile = kAbsorbCols * 8;
+static constexpr int kAbsorbMaxRows = 512;
+
+__global__ __launch_bounds__(kAbsorbCols * kAbsorbRowLanes)
+void mla_absorb_q_int4_kernel(
+    const __half*  __restrict__ x,
+    const uint8_t* __restrict__ W,
+    const __half*  __restrict__ scales,
+    const uint8_t* __restrict__ zp,
+    __half*        __restrict__ out,
+    int rows, int K, int R, int bs_shift, int64_t ldx, int64_t ldo)
+{
+    __shared__ float s_x[kAbsorbMaxRows];
+    __shared__ float s_part[kAbsorbRowLanes][kAbsorbTile];
+
+    const int h   = blockIdx.x;
+    const int tid = threadIdx.x;
+    const int c   = tid % kAbsorbCols;
+    const int r   = tid / kAbsorbCols;
+    const int k0  = blockIdx.y * kAbsorbTile + c * 8;
+    const __half* xh = x + h * ldx;
+    __half* oh = out + h * ldo;
+    for (int i = tid; i < rows; i += kAbsorbCols * kAbsorbRowLanes)
+        s_x[i] = static_cast<float>(xh[i]);
+    // The rotary part of the query passes through after the K latent dims.
+    if (blockIdx.y == 0)
+        for (int i = tid; i < R; i += kAbsorbCols * kAbsorbRowLanes)
+            oh[K + i] = xh[rows + i];
+    __syncthreads();
+
+    float acc[8] = {0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
+    float zacc = 0.f;
+    if (k0 < K) {
+        const int k_blocks = K >> bs_shift;
+        const int g = k0 >> bs_shift;
+        const int64_t row0 = static_cast<int64_t>(h) * rows;
+#pragma unroll 4
+        for (int j = r; j < rows; j += kAbsorbRowLanes) {
+            const int64_t row = row0 + j;
+            const uint32_t w = *reinterpret_cast<const uint32_t*>(
+                W + row * (K >> 1) + (k0 >> 1));
+            const float a = s_x[j] * static_cast<float>(scales[row * k_blocks + g]);
+            zacc += a * (zp ? static_cast<float>(zp[row * k_blocks + g]) : 8.0f);
+#pragma unroll
+            for (int i = 0; i < 8; i++)
+                acc[i] += a * static_cast<float>((w >> (4 * i)) & 0xFu);
+        }
+    }
+#pragma unroll
+    for (int i = 0; i < 8; i++)
+        s_part[r][c * 8 + i] = acc[i] - zacc;
+    __syncthreads();
+
+    const int k = blockIdx.y * kAbsorbTile + tid;
+    if (tid < kAbsorbTile && k < K) {
+        float s = 0.f;
+#pragma unroll
+        for (int i = 0; i < kAbsorbRowLanes; i++)
+            s += s_part[i][tid];
+        oh[k] = static_cast<__half>(s);
+    }
+}
+
+extern "C" int hip_mla_absorb_q_int4(
+    void* stream_v,
+    const void* x, int64_t ldx, const void* W, const void* scales,
+    const void* zp_u8, void* out, int64_t ldo,
+    int64_t heads, int64_t rows, int64_t K, int64_t R, int64_t block_size)
+{
+    if (heads < 1 || rows < 1 || rows > kAbsorbMaxRows || K < 32 ||
+        K % 32 != 0 || R < 0 || ldx < rows + R || ldo < K + R ||
+        block_size < 32 || (block_size & (block_size - 1)) ||
+        K % block_size != 0)
+        return hipErrorInvalidValue;
+    (void)hipGetLastError();
+    hipLaunchKernelGGL(mla_absorb_q_int4_kernel,
+                       dim3(static_cast<unsigned>(heads),
+                            static_cast<unsigned>((K + kAbsorbTile - 1) / kAbsorbTile)),
+                       dim3(kAbsorbCols * kAbsorbRowLanes), 0,
                        static_cast<hipStream_t>(stream_v),
-                       static_cast<const __half*>(A),
-                       static_cast<const uint8_t*>(B),
+                       static_cast<const __half*>(x),
+                       static_cast<const uint8_t*>(W),
                        static_cast<const __half*>(scales),
                        static_cast<const uint8_t*>(zp_u8),
-                       static_cast<const __half*>(bias),
                        static_cast<__half*>(out),
-                       static_cast<int>(N), static_cast<int>(K),
-                       __builtin_ctzll(static_cast<unsigned long long>(block_size)));
+                       static_cast<int>(rows), static_cast<int>(K),
+                       static_cast<int>(R),
+                       __builtin_ctzll(static_cast<unsigned long long>(block_size)),
+                       ldx, ldo);
     return hipGetLastError();
 }
 
