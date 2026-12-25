@@ -8,7 +8,8 @@ func.func @main_graph(%arg0: tensor<1xf16>) -> tensor<1xf16> {
   return %arg0 : tensor<1xf16>
 }
 
-// Two Expands of the mask and rank 2 features.
+// Two Expands of the mask and rank 2 features. The scatter consumes the
+// logical Slice view, not the backing capacity retained for an empty mask.
 // CHECK-LABEL: func.func @fold_rank2_features(
 // CHECK-SAME:      %[[CTX:[^:]*]]: !hip.context, %[[DATA:[^:]*]]: tensor<?x?x8xf16>, %[[MASK:[^:]*]]: tensor<?x?xui8>, %[[FEATURES:[^:]*]]: tensor<?x8xf16>
 // CHECK:           %[[ZERO:.*]] = hip.constant {{.*}}value = dense<0> : tensor<1xi64>
@@ -21,7 +22,8 @@ func.func @main_graph(%arg0: tensor<1xf16>) -> tensor<1xf16> {
 // CHECK:           %[[R:.*]] = tensor.dim %[[INDICES]], %{{.*}} : tensor<?x2xi64>
 // CHECK:           %[[R_I64:.*]] = arith.index_cast %[[R]] : index to i64
 // CHECK:           %[[COUNT:.*]] = tensor.from_elements %[[R_I64]] : tensor<1xi64>
-// CHECK:           %[[UPDATES:.*]] = hip.slice(%[[CTX]]) ins(%[[FEATURES]], %[[ZERO]], %[[COUNT]] : tensor<?x8xf16>, tensor<1xi64>, tensor<1xi64>) axes(%[[ZERO]] : tensor<1xi64>)
+// CHECK:           %[[BACKING:.*]] = hip.slice(%[[CTX]]) ins(%[[FEATURES]], %[[ZERO]], %[[COUNT]] : tensor<?x8xf16>, tensor<1xi64>, tensor<1xi64>) axes(%[[ZERO]] : tensor<1xi64>)
+// CHECK:           %[[UPDATES:.*]] = tensor.extract_slice %[[BACKING]][0, 0] [%{{[^,]+}}, 8] [1, 1] : tensor<?x8xf16> to tensor<?x8xf16>
 // CHECK:           %[[OUT:.*]] = hip.scatter_nd(%[[CTX]]) ins(%[[DATA]], %[[INDICES]], %[[UPDATES]] : tensor<?x?x8xf16>, tensor<?x2xi64>, tensor<?x8xf16>)
 // CHECK:           return %[[OUT]] : tensor<?x?x8xf16>
 func.func @fold_rank2_features(
@@ -59,7 +61,8 @@ func.func @fold_rank2_features(
 // CHECK:           %[[R:.*]] = tensor.dim %[[INDICES]], %{{.*}} : tensor<?x2xi64>
 // CHECK:           %[[R_I64:.*]] = arith.index_cast %[[R]] : index to i64
 // CHECK:           %[[COUNT:.*]] = tensor.from_elements %[[R_I64]] : tensor<1xi64>
-// CHECK:           %[[UPDATES:.*]] = hip.slice(%[[CTX]]) ins(%[[ROWS]], %[[ZERO]], %[[COUNT]] : tensor<?x8xf16>, tensor<1xi64>, tensor<1xi64>) axes(%[[ZERO]] : tensor<1xi64>)
+// CHECK:           %[[BACKING:.*]] = hip.slice(%[[CTX]]) ins(%[[ROWS]], %[[ZERO]], %[[COUNT]] : tensor<?x8xf16>, tensor<1xi64>, tensor<1xi64>) axes(%[[ZERO]] : tensor<1xi64>)
+// CHECK:           %[[UPDATES:.*]] = tensor.extract_slice %[[BACKING]][0, 0] [%{{[^,]+}}, 8] [1, 1] : tensor<?x8xf16> to tensor<?x8xf16>
 // CHECK:           %[[OUT:.*]] = hip.scatter_nd(%[[CTX]]) ins(%[[DATA]], %[[INDICES]], %[[UPDATES]] : tensor<?x?x8xf16>, tensor<?x2xi64>, tensor<?x8xf16>)
 // CHECK:           return %[[OUT]] : tensor<?x?x8xf16>
 func.func @fold_rank3_features(
