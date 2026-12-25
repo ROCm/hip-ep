@@ -35,6 +35,7 @@ add_library(HipDialectTransforms STATIC
   fusion_pattern/gelu_fusion.cpp
   fusion_pattern/hyper_connection_up_pre_mix.cpp
   fusion_pattern/reduce_chain_fusion.cpp
+  fusion_pattern/rope_fusion.cpp
   fusion_pattern/runtime_shape.cpp
   fusion_pattern/swiglu_fusion.cpp
   fusion_pattern/scaled_masked_softmax_fusion.cpp
