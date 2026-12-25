@@ -34,6 +34,35 @@ struct RocMlirChannelsLastOptions {
   // Print where the chains end: the tensors a convolution reads that stay
   // channels-first, counted by reason (stderr, "[channels-last] ...").
   bool verbose = false;
+  // Carriers keep a chain going: a hip.pad with compile-time pads between
+  // two members of a chain reads and writes the tensor channels-last (its
+  // pads are reordered; it moves the same bytes as before, so it adds no
+  // relayout copy). It is a carrier only when its input is channels-last and
+  // every reader of its result takes it channels-last; otherwise it stays
+  // as it is and the tensors around it stay channels-first. Its edge's
+  // producer is named "hip.pad@<n>". Off: a pad ends every chain.
+  bool padCarrier = false;
+  // A hip.resize is a carrier the same way: a static rank-4 resize (nearest
+  // or linear) that keeps N and C and changes both H and W, with
+  // compile-time scales. The runtime kernel reads the layout from the
+  // extents that change, so the op is only retyped (its `scales`, when
+  // present, are reordered). Its edge's producer is named "hip.resize@<n>".
+  // Off: a resize ends every chain.
+  bool resizeCarrier = false;
+  // A hip.pool is a carrier too when it is in the class that has a
+  // channels-last kernel: a static K x K stride-K average or max pool
+  // without padding, K 2 or 4 (PoolOp::getChannelsLastClassKernel). The op
+  // gets `channels_last = 1`; the kernel reduces the same elements in the
+  // same order, so the values do not change. Its edge's producer is named
+  // "hip.pool@<n>". Off: a pool ends every chain.
+  bool poolCarrier = false;
+  // A reader that absorbed a nearest integer upsample of a rewritten tensor
+  // reads it through a repeat view (expand_shape, hip.expand,
+  // collapse_shape). On: the view is rebuilt on the channels-last argument
+  // and the NCHW transpose follows it, so the convolution reads a transposed
+  // channels-last tensor as without the view and its filter can go KYXC.
+  // Off: the transpose stays in front of the view and the filter stays OIHW.
+  bool commuteViews = false;
   // KYXC filters: a reader whose convolution reads a rewritten tensor as its
   // input also takes its constant filter OHWI (permuted at compile time) and
   // transposes it back to OIHW at the top of its body, as the activation. So

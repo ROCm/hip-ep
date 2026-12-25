@@ -99,6 +99,10 @@ void mlir::hip::buildRocMlirFusionPipeline(
   RocMlirChannelsLastPassOptions channelsLast;
   channelsLast.minSpatial = options.channelsLastMinSpatial;
   channelsLast.kyxc = options.channelsLastKyxc;
+  channelsLast.padCarrier = options.channelsLastPadCarrier;
+  channelsLast.resizeCarrier = options.channelsLastResizeCarrier;
+  channelsLast.poolCarrier = options.channelsLastPoolCarrier;
+  channelsLast.commuteViews = options.channelsLastCommuteViews;
   channelsLast.accelTypes.assign(options.channelsLastAccelTypes.begin(),
                                  options.channelsLastAccelTypes.end());
   addRocMlirFusionPasses(pm, fuseOptions, options.report, /*winograd=*/false,
