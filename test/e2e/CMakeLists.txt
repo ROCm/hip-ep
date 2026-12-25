@@ -63,9 +63,10 @@ foreach(test_file ${MLIR_E2E_TESTS})
         WORKING_DIRECTORY "${test_dir}"
     )
 
+    set_tests_properties(E2E_Compile_${test_name} PROPERTIES
+        FIXTURES_SETUP E2E_Artifact_${test_name})
     set_tests_properties(E2E_Execute_${test_name} PROPERTIES
-        DEPENDS E2E_Compile_${test_name}
-    )
+        FIXTURES_REQUIRED E2E_Artifact_${test_name})
 endforeach()
 
 list(LENGTH MLIR_E2E_TESTS num_tests)
