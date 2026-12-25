@@ -272,7 +272,10 @@ caches from attention over a single cache.
    kernel, before the step's: the state is read once and one state is
    written, the one the replay leaves when it is kept (the step's tokens then
    give their attention alone), else the step's; from a one-slot cache, over
-   the cache's memory. A
+   the cache's memory. The packed rule replays alike, and when the step's
+   inputs are kept pending it writes them out as it computes them (the
+   normalized keys, the values, the gates and betas), which the pending
+   stores then read. A
    convolution of one sequence (`SSM_CONV`) with its state carried in a
    cache is `hip.ssm_conv_ggml_cache`, which reads the state's columns and
    a projection's columns (Mamba-2's xBC, with its bias) in place and writes

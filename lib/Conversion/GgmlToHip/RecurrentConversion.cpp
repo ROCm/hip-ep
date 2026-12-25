@@ -16,6 +16,7 @@
 //===----------------------------------------------------------------------===//
 
 #include "GgmlToHipUtils.h"
+#include "hip/Dialect/Ggml/IR/GgmlShapeArithmetic.h"
 
 #include <cmath>
 
@@ -1137,18 +1138,56 @@ static Value viewOfRowsAt(Value value, int64_t byteOffset, int64_t heads,
 }
 
 /// `value` as scale(rms_norm(%x), 1 / sqrt(width)): %x and the norm's
-/// epsilon.
-static std::optional<std::pair<Value, float>> l2Normalized(Value value,
-                                                           int64_t width) {
+/// epsilon. The scale is the rule's alone unless it may be `readElsewhere`.
+static std::optional<std::pair<Value, float>>
+l2Normalized(Value value, int64_t width, bool readElsewhere = false) {
   auto scale = value.getDefiningOp<ggml::ScaleOp>();
   auto norm = scale ? scale.getInput().getDefiningOp<ggml::RmsNormOp>()
                     : ggml::RmsNormOp{};
-  if (!norm || !scale->hasOneUse() || !norm->hasOneUse() ||
+  if (!norm || (!readElsewhere && !scale->hasOneUse()) || !norm->hasOneUse() ||
       scale.getBias().convertToDouble() != 0.0 ||
       scale.getScale().convertToFloat() !=
           1.0f / std::sqrt(static_cast<float>(width)))
     return std::nullopt;
   return std::make_pair(norm.getInput(), norm.getEpsilon().convertToFloat());
+}
+
+/// What a GGML value's readers look for of a dense value of `like`'s
+/// extents that replaces it: its extents, the strides of its elements in
+/// order from the start of its own bytes, and that those are all of them; or
+/// nothing when an extent is not affine or two vary.
+static std::optional<SmallVector<NamedAttribute>>
+denseProvenance(Value like, int64_t elementBytes) {
+  namespace shape = ggml::shape_expr;
+  ArrayRef<Attribute> extents = getConvertedGgmlExtents(like);
+  if (extents.size() != 4)
+    return std::nullopt;
+  MLIRContext *context = like.getContext();
+  shape::Arithmetic arithmetic;
+  shape::Expr stride = shape::constant(elementBytes);
+  SmallVector<Attribute> strides;
+  for (Attribute extent : extents) {
+    std::optional<ggml::ShapeExprView> view = ggml::getShapeExprView(extent);
+    if (!view)
+      return std::nullopt;
+    strides.push_back(shape::toAttribute(context, stride));
+    if (shape::isConstant(*view))
+      stride = arithmetic.scale(stride, view->offset);
+    else if (shape::isConstant(stride))
+      stride = arithmetic.scale(*view, stride.offset);
+    else
+      return std::nullopt;
+    if (arithmetic.hasFailure())
+      return std::nullopt;
+  }
+  Builder builder(context);
+  return SmallVector<NamedAttribute>{
+      builder.getNamedAttr("ggml.ne", builder.getArrayAttr(extents)),
+      builder.getNamedAttr("ggml.nb", builder.getArrayAttr(strides)),
+      builder.getNamedAttr("ggml.storage_offset", builder.getI64IntegerAttr(0)),
+      builder.getNamedAttr("ggml.storage_byte_length",
+                           shape::toAttribute(context, stride)),
+      builder.getNamedAttr("ggml.contiguous", builder.getBoolAttr(true))};
 }
 
 /// llama.cpp's gated delta net layer of one sequence (Qwen3-Next's and
@@ -1180,9 +1219,6 @@ struct GatedDeltaNetPacked final : OpRewritePattern<ggml::GatedDeltaNetOp> {
         heads % queryHeads != 0 || (width != 64 && width != 128) ||
         op.getStateSnapshotCount() != 1)
       return failure();
-    // A replay of pending tokens: the packed rule does not run one.
-    if (op.hasReplay())
-      return failure();
     const int64_t stateElements = heads * width * width;
     Attribute tokens = getGgmlDimensionExpression(op.getValue(), 1, 4);
     if (!tokens)
@@ -1191,8 +1227,10 @@ struct GatedDeltaNetPacked final : OpRewritePattern<ggml::GatedDeltaNetOp> {
     // q, k, v: rows of the one packed tensor.
     std::optional<std::pair<Value, float>> query =
         l2Normalized(op.getQuery(), width);
+    // (The normalized keys may be read elsewhere too: the rule writes them
+    // out.)
     std::optional<std::pair<Value, float>> key =
-        l2Normalized(op.getKey(), width);
+        l2Normalized(op.getKey(), width, /*readElsewhere=*/true);
     if (!query || !key || query->second != key->second)
       return failure();
     Value packed = viewOfRowsAt(query->first, 0, queryHeads, width);
@@ -1331,14 +1369,90 @@ struct GatedDeltaNetPacked final : OpRewritePattern<ggml::GatedDeltaNetOp> {
            tensor::getMixedSize(rewriter, loc, value, 1),
            rewriter.getIndexAttr(heads)});
     };
+    // The rule's normalized keys, values, gates and betas, where something
+    // else reads them too (a speculative step keeping its inputs pending):
+    // the rule writes them out as it computes them.
+    const SmallVector<Value> stepInputs = {op.getKey(), op.getValue(),
+                                           op.getDecay(), op.getBeta()};
+    const bool keepsInputs = llvm::any_of(stepInputs, [&](Value input) {
+      return llvm::any_of(input.getUsers(),
+                          [&](Operation *user) { return user != op; });
+    });
+    // A whole view of an input (the same layout) reads the rule's dense
+    // output in its place; anything else reads the output for the input
+    // itself, which must then be dense.
+    const auto wholeView = [](Operation *user, Value input) {
+      auto view = dyn_cast<ggml::ViewOp>(user);
+      return view && view.getResult().getType() == input.getType();
+    };
+    SmallVector<SmallVector<NamedAttribute>> stepProvenance;
+    if (keepsInputs) {
+      for (Value input : stepInputs) {
+        std::optional<SmallVector<NamedAttribute>> provenance =
+            denseProvenance(input, 4);
+        const bool dense =
+            deriveConvertedContiguity(input) == ggml::Contiguity::Dense;
+        if (!provenance || llvm::any_of(input.getUsers(), [&](Operation *user) {
+              return user != op && !dense && !wholeView(user, input);
+            }))
+          return failure();
+        stepProvenance.push_back(std::move(*provenance));
+      }
+    }
+    SmallVector<Type> resultTypes = {resultType, cacheType};
+    SmallVector<Value> inits = {init, cacheInit};
+    Value stepTokens = tensor::DimOp::create(rewriter, loc, packed, 2);
+    if (keepsInputs) {
+      // Each input's [heads, width] a token.
+      const std::pair<int64_t, int64_t> rowsOf[] = {
+          {queryHeads, width}, {heads, width}, {heads, 1}, {heads, 1}};
+      for (auto [input, inner] : llvm::zip_equal(stepInputs, rowsOf)) {
+        auto type = RankedTensorType::get(
+            {1, ShapedType::kDynamic, inner.first, inner.second},
+            rewriter.getF32Type());
+        resultTypes.push_back(type);
+        inits.push_back(tensor::EmptyOp::create(rewriter, loc, type.getShape(),
+                                                type.getElementType(),
+                                                ValueRange{stepTokens}));
+      }
+    }
     auto lowered = hip::GatedDeltaNetGgmlPackedOp::create(
-        rewriter, loc, TypeRange{resultType, cacheType}, *context, packed,
-        rows(alpha), rows(beta), flat(dtBias), flat(coefficient), cache,
-        /*replay=*/ValueRange{}, ValueRange{init, cacheInit},
+        rewriter, loc, resultTypes, *context, packed, rows(alpha), rows(beta),
+        flat(dtBias), flat(coefficient), cache, op.getReplay(), inits,
         rewriter.getI64IntegerAttr(queryHeads),
         rewriter.getI64IntegerAttr(heads), rewriter.getI64IntegerAttr(width),
         rewriter.getF32FloatAttr(query->second * static_cast<float>(width)),
-        /*keep_replayed=*/UnitAttr());
+        keepReplayed(op, rewriter));
+    if (keepsInputs) {
+      for (auto [index, input] : llvm::enumerate(stepInputs)) {
+        auto inputType = cast<RankedTensorType>(input.getType());
+        SmallVector<OpFoldResult> sizes;
+        for (int64_t dimension : llvm::seq<int64_t>(inputType.getRank()))
+          sizes.push_back(
+              inputType.isDynamicDim(dimension)
+                  ? OpFoldResult(stepTokens)
+                  : rewriter.getIndexAttr(inputType.getDimSize(dimension)));
+        Value written =
+            reshapeTensor(rewriter, loc, lowered.getResultTensors()[2 + index],
+                          inputType, sizes);
+        for (NamedAttribute attribute : stepProvenance[index])
+          written.getDefiningOp()->setAttr(attribute.getName(),
+                                           attribute.getValue());
+        for (Operation *user : llvm::make_early_inc_range(input.getUsers())) {
+          if (user == op.getOperation())
+            continue;
+          if (wholeView(user, input)) {
+            rewriter.replaceOp(user, written);
+            continue;
+          }
+          rewriter.modifyOpInPlace(user, [&] {
+            for (OpOperand &operand : user->getOpOperands())
+              if (operand.get() == input)
+                operand.set(written);
+          });
+        }
+      }
+    }
     copyGgmlResultProvenanceAttrs(op, lowered);
     lowered->setAttr("ggml.contiguous", rewriter.getBoolAttr(true));
     for (StringRef name :

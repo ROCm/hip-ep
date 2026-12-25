@@ -457,6 +457,66 @@ void testRecurrentStateWrites() {
   check(module.count("ggml.store") == 2, "both rows' writes are stores");
 }
 
+/// A replaying gated delta rule's step (llama.cpp's speculative decoding of
+/// a recurrent layer): the state read from its one cell, the replay of the
+/// pending tokens and the step's, the state written back over the cell, and
+/// the step's keys stored as pending into part of their cell. The pending
+/// store covers part of the cell (fewer tokens than it holds), so it is a
+/// store of that span; the step's tokens stay a symbol.
+void testReplayStep() {
+  constexpr int64_t width = 32, tokens = 3, pending = 4;
+  const size_t f32 = typeSize(kF32);
+  Context c;
+  Tensor *q = c.named(c.tensor(kF32, {width, 1, tokens}), "ROCm0#q#0");
+  Tensor *k = c.named(c.tensor(kF32, {width, 1, tokens}), "ROCm0#k#0");
+  Tensor *v = c.named(c.tensor(kF32, {width, 1, tokens}), "ROCm0#v#0");
+  Tensor *g = c.named(c.tensor(kF32, {1, 1, tokens}), "ROCm0#g#0");
+  Tensor *b = c.named(c.tensor(kF32, {1, 1, tokens}), "ROCm0#b#0");
+  Tensor *cache = c.named(c.tensor(kF32, {width * width, 1}), "cache_s_l0");
+  Tensor *spk = c.named(c.tensor(kF32, {width * pending, 1}), "cache_spk_l0");
+  Tensor *spv = c.named(c.tensor(kF32, {width * pending, 1}), "cache_spv_l0");
+  Tensor *spgb = c.named(c.tensor(kF32, {2 * pending, 1}), "cache_spgb_l0");
+  Tensor *counts = c.named(c.tensor(kI32, {1}), "rep_n");
+  Tensor *rule = c.gatedDeltaNet(
+      q, k, v, g, b, c.reshape3d(cache, width, width, 1),
+      c.reshape3d(spk, width, 1, pending), c.reshape3d(spv, width, 1, pending),
+      c.reshape3d(spgb, 1, 1, 2 * pending), counts, /*keep=*/true);
+  Tensor *state = c.view2d(rule, width * width, 1, width * width * f32,
+                           tokens * width * f32);
+  Tensor *written =
+      c.cpy(state, c.view2d(cache, width * width, 1, width * width * f32, 0));
+  Tensor *stored =
+      c.cpy(k, c.view3d(spk, width, 1, tokens, width * f32, width * f32, 0));
+  Tensor *attention =
+      c.view3d(rule, width, 1, tokens, width * f32, width * f32, 0);
+  SplitDescBuilder split(Context::forward({attention, written, stored}), {},
+                         {"cache_s_l0", "cache_spk_l0"});
+  check(hipep_backend::supports(split.desc()), "the replaying step is taken");
+  bool emitted = true;
+  Emitted module;
+  try {
+    module = emit(split);
+  } catch (const std::exception &e) {
+    std::printf("    %s\n", e.what());
+    emitted = false;
+  }
+  check(emitted, "the replaying step is emitted");
+  check(module.count("ggml.store") >= 1, "the pending keys are a store");
+  check(module.count("replay_tokens = 4") == 1,
+        "the rule replays the pending tokens");
+  check(symbolAt(deriveSymbols(split), split.indexOf(q), 2) != nullptr,
+        "the step's tokens are a symbol");
+  // Pending inputs of another type are not taken.
+  Tensor *halfKeys =
+      c.named(c.tensor(kF16, {width, 1, pending}), "ROCm0#pk16#0");
+  Tensor *halfRule =
+      c.gatedDeltaNet(q, k, v, g, b, c.reshape3d(cache, width, width, 1),
+                      halfKeys, c.reshape3d(spv, width, 1, pending),
+                      c.reshape3d(spgb, 1, 1, 2 * pending), counts, true);
+  SplitDescBuilder half(Context::forward({halfRule}), {}, {});
+  check(!hipep_backend::supports(half.desc()), "no replay of f16 pending keys");
+}
+
 /// Views of nothing: one inside a state of elements (a window of no states
 /// a step copies nothing into) is nothing, the split computable as it is;
 /// one of rows of nothing (a step's rows past its last layer when it
@@ -1115,6 +1175,7 @@ int main(int argc, char **argv) {
   testPooledRows();
   testUnmarkedResults();
   testRecurrentStateWrites();
+  testReplayStep();
   testEmptyViews();
   testRearrangedStateRows();
   testColumnRowWrites();
