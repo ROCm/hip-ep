@@ -14,7 +14,7 @@
 // 5. causal_conv_dynamic                 — dynamic batch + seq_len (LLM decode)
 // 6. causal_conv_dynamic_no_past_state   — dynamic input with no past_state
 // 7. causal_conv_channels_last_dilated   — channels_last=1, dilation=3
-// 8. causal_conv_state_window            — rejected
+// 8. causal_conv_state_window            — leading state-window axis
 // 9. causal_conv_dilated_channels_first  — rejected
 // 10. causal_conv_bf16                   — rejected
 // 11. causal_conv_channels_last_bad_state — rejected
@@ -22,6 +22,7 @@
 // 13. causal_conv_unused_state_no_past    — none present_state, [B, C, K-1] from weight
 // 14. causal_conv_unused_state_channels_last — none present_state, [B, (K-1)*dilation, C]
 // 15. causal_conv_unused_state_dynamic_weight — rejected (state type unknown)
+// 16. causal_conv_unused_windowed_state — none present_state, derived [W, B, C, K-1]
 //
 // All static cases assert:
 // - context argument prepended
@@ -242,8 +243,8 @@ module {
   }
 
   // CHECK-LABEL: func.func @causal_conv_state_window
-  // CHECK-NOT: hip.causal_conv_with_state
-  // CHECK: onnx.Custom
+  // CHECK: tensor.empty() : tensor<2x1x64x3xf16>
+  // CHECK: hip.causal_conv_with_state({{.*}}) ins({{.*}} : tensor<1x64x8xf16>, tensor<64x1x4xf16>) past_state({{.*}} : tensor<2x1x64x3xf16>) outs({{.*}} : tensor<1x64x8xf16>, tensor<2x1x64x3xf16>) {state_window = 2 : i64}
 
   func.func @causal_conv_dilated_channels_first(
       %input: tensor<1x64x8xf16>,
@@ -395,4 +396,24 @@ module {
   // CHECK-LABEL: func.func @causal_conv_unused_state_dynamic_weight
   // CHECK-NOT: hip.causal_conv_with_state
   // CHECK: onnx.Custom
+
+  func.func @causal_conv_unused_windowed_state(
+      %input: tensor<1x64x8xf16>,
+      %weight: tensor<64x1x4xf16>
+  ) -> tensor<1x64x8xf16> {
+    %none = "onnx.NoValue"() {value} : () -> none
+    %output, %present_state = "onnx.Custom"(%input, %weight, %none, %none) {
+      function_name = "CausalConvWithState",
+      domain_name = "com.microsoft",
+      ndim = 1 : si64,
+      state_window = 2 : si64
+    } : (tensor<1x64x8xf16>, tensor<64x1x4xf16>, none, none)
+      -> (tensor<1x64x8xf16>, none)
+    return %output : tensor<1x64x8xf16>
+  }
+
+  // CHECK-LABEL: func.func @causal_conv_unused_windowed_state
+  // CHECK: tensor.empty() : tensor<2x1x64x3xf16>
+  // CHECK: %[[R16:.*]]:2 = hip.causal_conv_with_state({{.*}}) ins({{.*}} : tensor<1x64x8xf16>, tensor<64x1x4xf16>) outs({{.*}}, {{.*}} : tensor<1x64x8xf16>, tensor<2x1x64x3xf16>) {state_window = 2 : i64}
+  // CHECK: return %[[R16]]#0 : tensor<1x64x8xf16>
 }

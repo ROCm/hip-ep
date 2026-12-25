@@ -126,6 +126,7 @@ set(_kernel_sources
     hip/scaled_masked_softmax_kernel.hip
     hip/nonzero_kernel.hip
     hip/strided_copy_kernel.hip
+    hip/state_slot_copy_kernel.hip
     hip/concat_kernel.hip
     hip/tensor_scatter_kernel.hip
     hip/kv_seqlen_kernel.hip
