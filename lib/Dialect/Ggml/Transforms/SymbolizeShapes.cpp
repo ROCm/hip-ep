@@ -43,6 +43,8 @@
 #include "mlir/IR/Diagnostics.h"
 
 #include "llvm/ADT/DenseMap.h"
+#include "llvm/ADT/DenseSet.h"
+#include "llvm/ADT/MapVector.h"
 #include "llvm/ADT/STLExtras.h"
 #include "llvm/ADT/Sequence.h"
 #include "llvm/ADT/SmallSet.h"
@@ -176,9 +178,16 @@ std::optional<SmallVector<int64_t>> operandSlots(Operation *op) {
 
 class Symbolizer {
 public:
-  Symbolizer(func::FuncOp function) : function(function) {}
+  /// `open`: the CONTs whose extents are left to what reads them
+  /// (redrawOpen), the others redrawn as reshapes are; null, all of them.
+  Symbolizer(func::FuncOp function,
+             const llvm::DenseSet<Operation *> *open = nullptr)
+      : function(function), open(open) {}
 
   LogicalResult run();
+  /// The CONTs whose extents what reads them decides, given them all open:
+  /// the rounds run while they teach something, nothing pinned.
+  llvm::DenseSet<Operation *> probeDecidedOpen();
 
 private:
   class Derivation;
@@ -256,6 +265,15 @@ private:
   std::optional<Shape> redraw(Operation *op, const Shape &source,
                               ArrayRef<int64_t> observed);
 
+  /// A result of `source`'s elements whose boundaries only what reads it
+  /// decides (ShapeDerivation::redrawOpen): unknowns of their own, as many
+  /// elements as the source, recorded in `openRedraws`.
+  std::optional<Shape> redrawOpen(Operation *op, const Shape &source,
+                                  ArrayRef<int64_t> observed);
+  /// Redraws each open result (redrawOpen) whose unknowns nothing decided
+  /// from its source, as `redraw` does. Whether anything was learnt.
+  bool redrawOpenDefaults();
+
   /// A view's walk of its source (`op`'s operand).
   std::optional<ViewWalk> walkView(Operation *op, ArrayRef<int64_t> extents,
                                    ArrayRef<int64_t> strides,
@@ -272,6 +290,8 @@ private:
                     ArrayRef<int64_t> extents, ArrayRef<int64_t> strides,
                     int64_t relative, BlockLayout layout);
 
+  /// The name of the unknown `op` holds as its `role`'s `index`th.
+  std::string unknownName(Operation *op, char role, unsigned index) const;
   /// The unknown `op` holds as its `role`'s `index`th, captured at `value`.
   Expr unknown(Operation *op, char role, unsigned index, int64_t value,
                Origin origin);
@@ -421,6 +441,15 @@ private:
   llvm::StringMap<StringRef> innerFactors;
   /// The unknowns nameQuotient made.
   llvm::StringSet<> quotients;
+  /// The results redrawOpen left to their readers, in the order derived:
+  /// their unknowns and what they were derived from.
+  struct OpenRedraw {
+    Shape source;
+    SmallVector<int64_t, kGgmlRank> observed;
+    Shape unknowns;
+  };
+  llvm::MapVector<Operation *, OpenRedraw> openRedraws;
+  const llvm::DenseSet<Operation *> *open = nullptr;
   /// The first operation a round could not derive, and why.
   Operation *stuck = nullptr;
   std::string stuckReason;
@@ -466,6 +495,20 @@ public:
     return operands.count(slot) != 0;
   }
   ArrayRef<int64_t> observedResultExtents() const override { return observed; }
+  std::optional<Shape> redrawOpen(const Shape &source,
+                                  ArrayRef<int64_t> extents) override {
+    if (owner.open && !owner.open->contains(op))
+      return relayout(source, extents);
+    return owner.redrawOpen(op, source, extents);
+  }
+  std::optional<SmallVector<int64_t, 4>>
+  observedOperandExtents(int64_t slot) const override {
+    std::optional<SmallVector<int64_t, kGgmlRank>> seen =
+        getObservedExtents(values.lookup(slot));
+    if (!seen)
+      return std::nullopt;
+    return SmallVector<int64_t, 4>(seen->begin(), seen->end());
+  }
   ArrayRef<int64_t> observedResultStrides() const override {
     return observedStrides;
   }
@@ -972,12 +1015,17 @@ LogicalResult Symbolizer::deriveNode(Operation *op) {
   return success();
 }
 
+std::string Symbolizer::unknownName(Operation *op, char role,
+                                    unsigned index) const {
+  // `%` is in no name a module declares.
+  return "%" + std::to_string(ordinals.lookup(op)) + role +
+         std::to_string(index);
+}
+
 ShapeSolver::Expr Symbolizer::unknown(Operation *op, char role, unsigned index,
                                       int64_t value, Origin origin) {
-  // `%` is in no name a module declares.
-  const std::string name =
-      "%" + std::to_string(ordinals.lookup(op)) + role + std::to_string(index);
-  return solver->resolve(solver->declare(name, value, origin));
+  return solver->resolve(
+      solver->declare(unknownName(op, role, index), value, origin));
 }
 
 std::optional<ShapeSolver::Expr> Symbolizer::nameProduct(Operation *op,
@@ -1364,6 +1412,68 @@ Symbolizer::mergedExtents(Operation *op, const Shape &source,
     made = *named;
   }
   return made;
+}
+
+std::optional<Shape> Symbolizer::redrawOpen(Operation *op, const Shape &source,
+                                            ArrayRef<int64_t> observed) {
+  // Fixed extents' elements are a number: so is each result extent.
+  if (llvm::all_of(source,
+                   [](const Expr &extent) { return isConstant(extent); })) {
+    SmallVector<unsigned, kGgmlRank> unmatched;
+    return relayout(source, observed, unmatched);
+  }
+  // Each extent past one an unknown, kept as the unknown itself: what it
+  // was solved in tells whether the readers decided it.
+  Shape result, unknowns;
+  for (unsigned dimension : llvm::seq<unsigned>(kGgmlRank)) {
+    if (observed[dimension] <= 1) {
+      result.push_back(constant(observed[dimension]));
+      unknowns.push_back(result.back());
+      continue;
+    }
+    unknowns.push_back(solver->declare(unknownName(op, 'c', dimension),
+                                       observed[dimension], Origin::Extent));
+    result.push_back(solver->resolve(unknowns.back()));
+  }
+  if (failed(equate(op, {Product(source.begin(), source.end())},
+                    {Product(result.begin(), result.end())})))
+    return std::nullopt;
+  OpenRedraw &redrawn = openRedraws[op];
+  redrawn.source = source;
+  redrawn.observed.assign(observed.begin(), observed.end());
+  redrawn.unknowns = std::move(unknowns);
+  return result;
+}
+
+bool Symbolizer::redrawOpenDefaults() {
+  bool any = false;
+  for (auto &[op, open] : openRedraws) {
+    // Its unknowns still unknowns: nothing that reads the result said.
+    SmallVector<unsigned, kGgmlRank> undecided;
+    for (unsigned dimension : llvm::seq<unsigned>(kGgmlRank)) {
+      const Expr extent = solver->resolve(open.unknowns[dimension]);
+      std::optional<std::pair<StringRef, int64_t>> term =
+          extent.getSingleTerm();
+      if (term && term->second == 1 && extent.offset == 0 &&
+          term->first.starts_with("%") && solver->isFree(term->first))
+        undecided.push_back(dimension);
+    }
+    if (undecided.empty())
+      continue;
+    Shape source;
+    for (const Expr &extent : open.source)
+      source.push_back(solver->resolve(extent));
+    arithmetic.clearFailure();
+    std::optional<Shape> drawn = redraw(op, source, open.observed);
+    arithmetic.clearFailure();
+    if (!drawn)
+      continue;
+    for (unsigned dimension : undecided)
+      any = succeeded(equate(op, {Product{open.unknowns[dimension]}},
+                             {Product{(*drawn)[dimension]}})) ||
+            any;
+  }
+  return any;
 }
 
 ShapeSolver::Expr Symbolizer::choose(Operation *op, char role, unsigned index,
@@ -2689,6 +2799,45 @@ void Symbolizer::writeInferred() {
   }
 }
 
+llvm::DenseSet<Operation *> Symbolizer::probeDecidedOpen() {
+  llvm::DenseSet<Operation *> decided;
+  // What fails here is said again, or not at all, by the run that follows.
+  ScopedDiagnosticHandler quiet(function.getContext(),
+                                [](Diagnostic &) { return success(); });
+  if (failed(readDeclarations()) || failed(learnSymbolValues()))
+    return decided;
+  constexpr unsigned kRounds = 256;
+  for (unsigned round = 0; round < kRounds; ++round) {
+    if (failed(deriveAll()) || contradicted) {
+      return decided;
+    }
+    if (solver->takeChanged())
+      continue;
+    adoptStepTokens();
+    if (solver->takeChanged())
+      continue;
+    if (pairMergedProducts()) {
+      (void)solver->takeChanged();
+      continue;
+    }
+    break;
+  }
+  if (contradicted)
+    return decided;
+  // Decided: an unknown solved in the request's symbols and numbers alone,
+  // no other unknown (two results found equal say nothing of either).
+  for (auto &[op, redrawn] : openRedraws)
+    if (llvm::any_of(redrawn.unknowns, [&](const Expr &extent) {
+          if (isConstant(extent))
+            return false;
+          return llvm::none_of(
+              solver->resolve(extent).terms,
+              [](const auto &term) { return term.first.starts_with("%"); });
+        }))
+      decided.insert(op);
+  return decided;
+}
+
 LogicalResult Symbolizer::run() {
   if (failed(readDeclarations()) || failed(learnSymbolValues()))
     return failure();
@@ -2717,8 +2866,15 @@ LogicalResult Symbolizer::run() {
       continue;
     }
     if (solver->pin(Origin::Start, /*zeroOnly=*/true,
-                    /*undecidedOnly=*/false) ||
-        solver->pin(Origin::Extent, false, true) ||
+                    /*undecidedOnly=*/false)) {
+      (void)solver->takeChanged();
+      continue;
+    }
+    // Open results nothing that reads them decided, redrawn from their
+    // sources, before what is left is pinned at the capture's numbers.
+    if (redrawOpenDefaults() && solver->takeChanged())
+      continue;
+    if (solver->pin(Origin::Extent, false, true) ||
         solver->pin(Origin::Start, false, true) ||
         solver->pin(Origin::Product, false, true)) {
       (void)solver->takeChanged();
@@ -2760,7 +2916,11 @@ struct GgmlSymbolizeShapesPass
     for (func::FuncOp function : getOperation().getOps<func::FuncOp>()) {
       if (function.getBody().empty())
         continue;
-      Symbolizer symbolizer(function);
+      // A CONT's extents left to its readers where they decide them, else
+      // redrawn as a reshape's.
+      const llvm::DenseSet<Operation *> open =
+          Symbolizer(function).probeDecidedOpen();
+      Symbolizer symbolizer(function, &open);
       if (failed(symbolizer.run()))
         return signalPassFailure();
     }

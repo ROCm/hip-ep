@@ -16,7 +16,15 @@ using namespace mlir::ggml;
 using namespace mlir::ggml::shared;
 
 LogicalResult ContOp::deriveResultShape(ShapeDerivation &derivation) {
-  return redrawBoundaries(*this, derivation);
+  if (!derivation.hasOperand(0))
+    return emitOpError() << "expects an operand";
+  std::optional<Shape> result = derivation.redrawOpen(
+      derivation.operandShape(0), derivation.observedResultExtents());
+  if (!result)
+    return emitOpError() << "cannot recover its extents: "
+                         << derivation.arithmetic().getFailure();
+  derivation.setResultShape(std::move(*result));
+  return success();
 }
 
 LogicalResult ContOp::verify() {

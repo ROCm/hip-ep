@@ -24,6 +24,7 @@
 
 #include "mlir/IR/OpDefinition.h"
 #include "mlir/Support/LLVM.h"
+#include "llvm/ADT/SmallVector.h"
 
 #include <cstdint>
 
@@ -93,6 +94,23 @@ public:
   /// when GGML records where the dimension boundaries ended up rather than how
   /// they were drawn.
   virtual ArrayRef<int64_t> observedResultExtents() const = 0;
+  /// The extents the capture observed for the operand at `slot`, when it
+  /// recorded them.
+  virtual std::optional<SmallVector<int64_t, 4>>
+  observedOperandExtents(int64_t slot) const {
+    return std::nullopt;
+  }
+
+  /// A result of `source`'s elements in order whose boundaries the graph
+  /// records but not how they were drawn (GGML's CONT: ggml_cont and
+  /// ggml_cont_Nd are one operation): where what reads the result decides
+  /// its extents, unknowns the capture saw, their product `source`'s, and
+  /// what nothing decides redrawn from `source`; elsewhere redrawn as
+  /// `relayout` redraws.
+  virtual std::optional<Shape> redrawOpen(const Shape &source,
+                                          ArrayRef<int64_t> observed) {
+    return relayout(source, observed);
+  }
   /// The byte strides the capture observed for the result, in the same order.
   virtual ArrayRef<int64_t> observedResultStrides() const = 0;
 

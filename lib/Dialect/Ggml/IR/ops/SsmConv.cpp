@@ -15,6 +15,12 @@ using namespace mlir;
 using namespace mlir::ggml;
 using namespace mlir::ggml::shared;
 
+/// The input's channels are the kernel's (ggml_ssm_conv asserts it).
+void SsmConvOp::constrainOperands(ShapeConstraints &constraints) {
+  constraints.equate(/*slot=*/0, /*dimension=*/1, /*otherSlot=*/1,
+                     /*otherDimension=*/1);
+}
+
 /// [L, C, B, 1] by [K, C, 1, 1] is [C, L - K + 1, B, 1].
 LogicalResult SsmConvOp::deriveResultShape(ShapeDerivation &derivation) {
   if (!derivation.hasOperand(0) || !derivation.hasOperand(1))

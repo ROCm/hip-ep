@@ -4,6 +4,7 @@
 // RUN: split-file %s %t
 // RUN: hip-mlir-opt %t/multi.mlir --split-input-file --hip-add-context-arg --convert-ggml-to-hip | FileCheck %s
 // RUN: hip-mlir-opt %t/rows-in-blocks.mlir --hip-add-context-arg --convert-ggml-to-hip | FileCheck %s --check-prefix=ROWS-IN-BLOCKS
+// RUN: hip-mlir-opt %t/blocks-in-rows.mlir --hip-add-context-arg --convert-ggml-to-hip | FileCheck %s --check-prefix=BLOCKS-IN-ROWS
 // RUN: hip-mlir-opt %t/same-extents.mlir --hip-add-context-arg --convert-ggml-to-hip | FileCheck %s --check-prefix=SAME-EXTENTS
 // RUN: not hip-mlir-opt %t/non-dividing-factor.mlir --hip-add-context-arg --convert-ggml-to-hip 2>&1 | FileCheck %s --check-prefix=NON-DIVIDING
 // RUN: not hip-mlir-opt %t/nonzero-offset.mlir --hip-add-context-arg --convert-ggml-to-hip 2>&1 | FileCheck %s --check-prefix=NONZERO-OFFSET
@@ -37,6 +38,31 @@ func.func @rows_in_blocks(%rows: tensor<1x1x?x8xf32, #rows> {ggml.source_name = 
   %blocks = ggml.reshape %rows
     : (tensor<1x1x?x8xf32, #rows>) -> tensor<1x?x4x8xf32, #blocks>
   return %blocks : tensor<1x?x4x8xf32, #blocks>
+}
+}
+
+//--- blocks-in-rows.mlir
+// The blocks run together into rows (the hyper-connection streams of a step's
+// tokens read as rows): the rows are the blocks times four.
+
+#blocks = #ggml.layout<ne = [8, 4, 1*s0, 1], nb = [4, 32, 128, 128*s0], offset = 0>
+#rows = #ggml.layout<ne = [8, 4*s0, 1, 1], nb = [4, 32, 128*s0, 128*s0], offset = 0>
+
+module attributes {ggml.symbols = [{inputs = [{dimension = 2 : i64, input = "blocks", scale = 1 : i64}], maximum = 64 : i64, minimum = 1 : i64, name = "s0", type = "index"}]} {
+// BLOCKS-IN-ROWS-LABEL: func.func @blocks_in_rows(
+// BLOCKS-IN-ROWS-SAME: %[[BLOCKS:[^:]+]]: tensor<1x?x4x8xf32>
+// BLOCKS-IN-ROWS-DAG: %[[C1:.*]] = arith.constant 1 : index
+// BLOCKS-IN-ROWS-DAG: %[[C4:.*]] = arith.constant 4 : index
+// BLOCKS-IN-ROWS: %[[EXTENT:.*]] = tensor.dim %[[BLOCKS]], %[[C1]]
+// BLOCKS-IN-ROWS: %[[ROWS:.*]] = arith.muli %[[EXTENT]], %[[C4]]
+// BLOCKS-IN-ROWS: %[[FLAT:.*]] = tensor.collapse_shape %[[BLOCKS]] {{\[}}[0, 1, 2, 3]]
+// BLOCKS-IN-ROWS: tensor.expand_shape %[[FLAT]] {{\[}}[0, 1, 2, 3]] output_shape [1, 1, %[[ROWS]], 8]
+// BLOCKS-IN-ROWS-NOT: ggml.
+func.func @blocks_in_rows(%blocks: tensor<1x?x4x8xf32, #blocks> {ggml.source_name = "blocks"})
+    -> tensor<1x1x?x8xf32, #rows> {
+  %rows = ggml.reshape %blocks
+    : (tensor<1x?x4x8xf32, #blocks>) -> tensor<1x1x?x8xf32, #rows>
+  return %rows : tensor<1x1x?x8xf32, #rows>
 }
 }
 
