@@ -36,8 +36,10 @@ GatherElementsToHip::matchAndRewrite(mlir::Operation *op,
     axis = axisAttr.getSInt();
 
   auto resultType =
-      mlir::cast<mlir::RankedTensorType>(op->getResult(0).getType());
-  auto indicesType = mlir::cast<mlir::RankedTensorType>(indices.getType());
+      mlir::dyn_cast<mlir::RankedTensorType>(op->getResult(0).getType());
+  auto indicesType = mlir::dyn_cast<mlir::RankedTensorType>(indices.getType());
+  if (!resultType || !indicesType)
+    return rewriter.notifyMatchFailure(op, "GatherElements requires ranked result and indices");
 
   llvm::SmallVector<mlir::Value> dynSizes;
   for (auto i : llvm::seq<int64_t>(0, resultType.getRank())) {
