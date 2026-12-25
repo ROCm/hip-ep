@@ -30,4 +30,30 @@ module {
                   {exponent = 0.25 : f64}
     return
   }
+
+  func.func @pow_scalar_base(
+      %ctx: !hip.context,
+      %exponent: memref<4x8xf32, 1>,
+      %output: memref<4x8xf32, 1>) {
+    // CHECK-LABEL: llvm.func @pow_scalar_base
+    // CHECK: llvm.mlir.constant(1.000000e+04 : f64) : f64
+    // CHECK: llvm.call @wrap_pow_scalar_base({{.*}}) : (!llvm.ptr, !llvm.ptr, !llvm.ptr, i64, i64, f64) -> i32
+    hip.pow_scalar_base(%ctx) ins(%exponent : memref<4x8xf32, 1>)
+                              outs(%output : memref<4x8xf32, 1>)
+                              {base = 1.0e4 : f64}
+    return
+  }
+
+  func.func @pow_scalar_base_dynamic_f16(
+      %ctx: !hip.context,
+      %exponent: memref<?xf16, 1>,
+      %output: memref<?xf16, 1>) {
+    // CHECK-LABEL: llvm.func @pow_scalar_base_dynamic_f16
+    // CHECK: llvm.extractvalue %{{.*}}[3, 0]
+    // CHECK: llvm.call @wrap_pow_scalar_base({{.*}}) : (!llvm.ptr, !llvm.ptr, !llvm.ptr, i64, i64, f64) -> i32
+    hip.pow_scalar_base(%ctx) ins(%exponent : memref<?xf16, 1>)
+                              outs(%output : memref<?xf16, 1>)
+                              {base = 10.0 : f64}
+    return
+  }
 }

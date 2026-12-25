@@ -6,7 +6,11 @@
 //
 // Constant scalar exponents that PowDecompose cannot express as Mul, Sqrt, or
 // Reciprocal become hip.pow. The exponent is a compile-time f64 attribute.
-// A non-constant exponent is left unmatched.
+// A non-constant exponent is left unmatched by that pattern.
+//
+// A constant scalar base with a tensor exponent (`b ** x[i]`, as in sinusoidal
+// position encodings) becomes hip.pow_scalar_base, which computes C pow once
+// per element instead of exp(x * ln b) that overflows for finite results.
 //
 // PowDecompose runs in pre-lowering, before lowerOnnxConstants. This pattern
 // runs in convertComputeOps, so the exponent is a hip.constant (or still an
@@ -154,11 +158,70 @@ struct PowToHip : public mlir::RewritePattern {
   }
 };
 
+/// onnx.Pow(constant scalar base, tensor exponent) -> hip.pow_scalar_base.
+/// Declines unless the exponent and result have the same float type and shape,
+/// so a type or broadcast change falls back instead of computing wrong values.
+struct PowScalarBaseToHip : public mlir::RewritePattern {
+  PowScalarBaseToHip(mlir::MLIRContext *ctx)
+      : RewritePattern("onnx.Pow", /*benefit=*/1, ctx) {}
+
+  mlir::LogicalResult
+  matchAndRewrite(mlir::Operation *op,
+                  mlir::PatternRewriter &rewriter) const override {
+    if (op->getNumOperands() != 2 || op->getNumResults() != 1)
+      return rewriter.notifyMatchFailure(op, "onnx.Pow expects 2 operands");
+
+    mlir::Value base = op->getOperand(0);
+    mlir::Value exponent = op->getOperand(1);
+    auto baseType = mlir::dyn_cast<mlir::RankedTensorType>(base.getType());
+    auto expType = mlir::dyn_cast<mlir::RankedTensorType>(exponent.getType());
+    auto resultType =
+        mlir::dyn_cast<mlir::RankedTensorType>(op->getResult(0).getType());
+    if (!baseType || !expType || !resultType)
+      return rewriter.notifyMatchFailure(op, "ranked tensor required");
+    if (baseType.getElementType() != expType.getElementType() ||
+        expType.getElementType() != resultType.getElementType() ||
+        !isPowFloatType(expType.getElementType()))
+      return rewriter.notifyMatchFailure(
+          op, "pow_scalar_base needs matching f16, f32, bf16, or f64 types");
+    if (expType != resultType)
+      return rewriter.notifyMatchFailure(
+          op, "pow_scalar_base result must have the exponent's type");
+    if (!baseType.hasStaticShape() || baseType.getNumElements() != 1)
+      return rewriter.notifyMatchFailure(op, "base is not a scalar");
+
+    // The constant-exponent pattern owns the case of two constants.
+    if (readExponent(exponent))
+      return rewriter.notifyMatchFailure(op, "exponent is a constant scalar");
+    // readExponent rounds only to the final type, so a cast chain around the
+    // base would skip its intermediate roundings (f32 -> f16 -> f32); decline.
+    if (unwrapExponentCast(base) != base)
+      return rewriter.notifyMatchFailure(op, "Pow base is cast-wrapped");
+    // The base is rounded through its own element type, as ONNX would.
+    std::optional<double> baseValue = readExponent(base);
+    if (!baseValue)
+      return rewriter.notifyMatchFailure(
+          op, "Pow base is not a finite compile-time scalar");
+
+    auto ctxOrFailure = getContextArg(op, rewriter);
+    if (mlir::failed(ctxOrFailure))
+      return mlir::failure();
+
+    mlir::Location loc = op->getLoc();
+    mlir::Value init = createEmptyTensor(rewriter, loc, resultType, exponent);
+    auto hipOp = mlir::hip::PowScalarBaseOp::create(
+        rewriter, loc, resultType, *ctxOrFailure, exponent, init,
+        rewriter.getF64FloatAttr(*baseValue));
+    rewriter.replaceOp(op, hipOp->getResult(0));
+    return mlir::success();
+  }
+};
+
 } // namespace
 
 void populatePowConversionPatterns(RewritePatternSet &patterns,
                                    MLIRContext *ctx) {
-  patterns.add<PowToHip>(ctx);
+  patterns.add<PowToHip, PowScalarBaseToHip>(ctx);
 }
 
 } // namespace hip

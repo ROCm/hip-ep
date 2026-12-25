@@ -464,6 +464,75 @@ struct PowOpLowering : public ConvertOpToLLVMPattern<PowOp> {
   }
 };
 
+// hip.pow_scalar_base(ctx, exponent, output) {base}
+//   -> wrap_pow_scalar_base(state, exponent, output, num_elements, data_type,
+//                           base)
+struct PowScalarBaseOpLowering
+    : public ConvertOpToLLVMPattern<PowScalarBaseOp> {
+  using ConvertOpToLLVMPattern::ConvertOpToLLVMPattern;
+
+  LogicalResult
+  matchAndRewrite(PowScalarBaseOp op, OpAdaptor adaptor,
+                  ConversionPatternRewriter &rewriter) const override {
+    Location loc = op.getLoc();
+    ModuleOp module = op->getParentOfType<ModuleOp>();
+    Type ptrType = LLVM::LLVMPointerType::get(rewriter.getContext(), 0);
+    Type i32Type = rewriter.getI32Type();
+    Type i64Type = rewriter.getI64Type();
+    Type f64Type = rewriter.getF64Type();
+
+    auto createI64Const = [&](int64_t value) -> Value {
+      return LLVM::ConstantOp::create(rewriter, loc, i64Type,
+                                      rewriter.getI64IntegerAttr(value));
+    };
+
+    auto outputType = cast<MemRefType>(op.getOutput().getType());
+    Type elemType = outputType.getElementType();
+    int64_t dataType = getHipdnnDataType(elemType);
+    if (dataType < 0 || (dataType > 2 && dataType != 6)) {
+      std::string errorMsg;
+      llvm::raw_string_ostream os(errorMsg);
+      os << "unsupported element type '" << elemType
+         << "' for pow_scalar_base. Only f32, f16, bf16, and f64 are "
+            "supported";
+      return rewriter.notifyMatchFailure(op, os.str());
+    }
+
+    Value statePtr = adaptor.getCtx();
+    Value exponentPtr =
+        extractContiguousMemRefPtr(adaptor.getExponent(), rewriter, loc);
+    Value outputPtr =
+        extractContiguousMemRefPtr(adaptor.getOutput(), rewriter, loc);
+
+    Value numElements = createI64Const(1);
+    MemRefDescriptor outputDesc(adaptor.getOutput());
+    for (auto dimIdx : llvm::seq<int64_t>(outputType.getRank())) {
+      Value dimSize = outputType.isDynamicDim(dimIdx)
+                          ? outputDesc.size(rewriter, loc, dimIdx)
+                          : createI64Const(outputType.getDimSize(dimIdx));
+      numElements = LLVM::MulOp::create(rewriter, loc, numElements, dimSize);
+    }
+
+    Value dataTypeVal = createI64Const(dataType);
+    Value baseConst = LLVM::ConstantOp::create(
+        rewriter, loc, f64Type,
+        rewriter.getF64FloatAttr(op.getBase().convertToDouble()));
+
+    SmallVector<Type, 6> paramTypes = {ptrType, ptrType, ptrType,
+                                       i64Type, i64Type, f64Type};
+    FailureOr<LLVM::LLVMFuncOp> funcOp = LLVM::lookupOrCreateFn(
+        rewriter, module, kWrapPowScalarBase, paramTypes, i32Type);
+    if (failed(funcOp))
+      return failure();
+
+    SmallVector<Value, 6> args = {statePtr,    exponentPtr, outputPtr,
+                                  numElements, dataTypeVal, baseConst};
+    LLVM::CallOp::create(rewriter, loc, *funcOp, args);
+    rewriter.eraseOp(op);
+    return success();
+  }
+};
+
 // hip.swiglu(ctx, gate, up, output)
 //   -> wrap_swiglu(state, gate, up, output, num_elements, data_type)
 // The clamped form (activation_alpha / activation_beta / swiglu_limit):
@@ -956,9 +1025,9 @@ void populateActivationLoweringPatterns(const LLVMTypeConverter &converter,
                                         RewritePatternSet &patterns) {
   patterns.add<SoftplusOpLowering, GeluOpLowering, LeakyReluOpLowering,
                PReluOpLowering, LRNOpLowering, SwishOpLowering, PowOpLowering,
-               SwigluOpLowering, GegluOpLowering, SiluOpLowering,
-               MiopenSoftmaxOpLowering, ScaledMaskedSoftmaxOpLowering>(
-      converter);
+               PowScalarBaseOpLowering, SwigluOpLowering, GegluOpLowering,
+               SiluOpLowering, MiopenSoftmaxOpLowering,
+               ScaledMaskedSoftmaxOpLowering>(converter);
 }
 
 } // namespace hip

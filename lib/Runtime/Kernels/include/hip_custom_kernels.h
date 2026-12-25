@@ -1158,6 +1158,23 @@ HIP_KERNEL_API int hip_pow(void *stream, const void *input, void *output,
                            double exponent);
 
 /* =========================================================================
+ * Element-wise power with a scalar base
+ * =========================================================================
+ *
+ * y[i] = pow(base, exponent[i]), with base a host scalar and exponent a
+ * tensor. Supports HIP_DTYPE_FLOAT16, HIP_DTYPE_FLOAT32, HIP_DTYPE_BFLOAT16,
+ * and HIP_DTYPE_FLOAT64. The base is rounded to the compute type (float for
+ * the 16- and 32-bit types, double for HIP_DTYPE_FLOAT64) and the result is
+ * rounded once to the element type, so a finite result is not lost to an
+ * intermediate overflow. Follows C pow for special values.
+ *
+ * Returns: 0 on success (hipSuccess), non-zero hipError_t on failure.
+ */
+HIP_KERNEL_API int hip_pow_scalar_base(void *stream, const void *exponent,
+                                       void *output, int64_t num_elements,
+                                       int hip_dtype, double base);
+
+/* =========================================================================
  * Fused SwiGLU Activation
  * =========================================================================
  *

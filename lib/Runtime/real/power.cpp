@@ -173,3 +173,57 @@ int wrap_pow(RuntimeState *state, void *input, void *output,
   RUNTIME_DEBUG_LOG("[REAL] wrap_pow: completed successfully\n");
   return 0;
 }
+
+int wrap_pow_scalar_base(RuntimeState *state, void *exponent, void *output,
+                         int64_t num_elements, int64_t data_type, double base) {
+  OP_PROFILE(
+      "pow_scalar_base",
+      [&] {
+        char b[64];
+        snprintf(b, sizeof(b), "n=%lld", (long long)num_elements);
+        return std::string(b);
+      },
+      state);
+  if (!state || !exponent || !output) {
+    fprintf(stderr, "error: [REAL] wrap_pow_scalar_base: null argument\n");
+    return -1;
+  }
+
+  int hip_dtype = -1;
+  switch (data_type) {
+  case HIPDNN_EP_DATATYPE_FLOAT:
+    hip_dtype = HIP_DTYPE_FLOAT32;
+    break;
+  case HIPDNN_EP_DATATYPE_HALF:
+    hip_dtype = HIP_DTYPE_FLOAT16;
+    break;
+  case HIPDNN_EP_DATATYPE_BFLOAT16:
+    hip_dtype = HIP_DTYPE_BFLOAT16;
+    break;
+  case HIPDNN_EP_DATATYPE_DOUBLE:
+    hip_dtype = HIP_DTYPE_FLOAT64;
+    break;
+  default:
+    fprintf(stderr,
+            "error: [REAL] wrap_pow_scalar_base: unsupported data_type %lld "
+            "(%s)\n",
+            (long long)data_type, hipdnn_ep_datatype_name(data_type));
+    return -1;
+  }
+
+  void *stream = hipdnn_ep_state_get_stream(state);
+  RUNTIME_DEBUG_LOG("[REAL] wrap_pow_scalar_base: num_elements=%lld, "
+                    "data_type=%s(%lld), base=%f\n",
+                    (long long)num_elements, hipdnn_ep_datatype_name(data_type),
+                    (long long)data_type, base);
+
+  int result = hip_pow_scalar_base(stream, exponent, output, num_elements,
+                                   hip_dtype, base);
+  if (result != 0) {
+    fprintf(stderr,
+            "error: [REAL] wrap_pow_scalar_base: kernel launch failed (%d)\n",
+            result);
+    return -1;
+  }
+  return 0;
+}
