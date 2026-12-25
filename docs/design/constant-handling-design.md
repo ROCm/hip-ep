@@ -296,7 +296,7 @@ runtime reads `constants_filename` and per-constant offsets, then:
    no per-constant allocation or copy.
 
 Disk-resident constants are excluded from the GPU buffer and its size; their
-source files are memory-mapped instead (see
+data stays in the source files (see
 [Disk-resident gather tables](#disk-resident-gather-tables)).
 
 Note: This constants buffer is separate from the working memory pool managed
@@ -331,8 +331,10 @@ the constant index instead of a data pointer (see
 
 **Runtime**:
 
-1. `inference_init` memory-maps each disk-resident source file read-only; no
-   GPU memory is allocated for it and `hipdnn_ep_constant_get` returns null.
+1. `inference_init` checks that the source file covers each disk-resident
+   constant; no GPU memory is allocated for it and `hipdnn_ep_constant_get`
+   returns null. The first gather of a table memory-maps its byte range
+   read-only.
 2. Each gather reads the indices back to the host, prefetches and copies the
    selected rows from the mapping into pinned staging memory (out-of-range
    indices produce zero rows), and uploads only those rows.
