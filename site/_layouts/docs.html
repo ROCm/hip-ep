@@ -8,8 +8,8 @@ Licensed under the MIT License.
 
 {%- comment -%}
   Flatten docs_nav into a single ordered list so the previous/next pager can be
-  derived from it. Keeping one source of truth (docs_nav in _config.yml) means
-  the sidebar and the pager can never disagree about page order.
+  derived from it. The Models section reads its children from the family data, so
+  the sidebar and pager share the same model family order.
 {%- endcomment -%}
 {%- comment -%}
   Liquid has no array-push filter, so the lists are accumulated as
@@ -22,9 +22,14 @@ Licensed under the MIT License.
     {%- assign urls_str = urls_str | append: entry.url | append: "|" -%}
     {%- assign labels_str = labels_str | append: entry.label | append: "|" -%}
   {%- endif -%}
-  {%- for child in entry.children -%}
-    {%- assign urls_str = urls_str | append: child.url | append: "|" -%}
-    {%- assign labels_str = labels_str | append: entry.label | append: " · " | append: child.label | append: "|" -%}
+  {%- assign children = entry.children -%}
+  {%- if entry.model_families -%}{%- assign children = site.data.model_families -%}{%- endif -%}
+  {%- for child in children -%}
+    {%- assign child_url = child.url -%}
+    {%- if entry.model_families -%}{%- assign child_url = entry.url | append: child.slug | append: "/" -%}{%- endif -%}
+    {%- assign child_label = child.label | default: child.name -%}
+    {%- assign urls_str = urls_str | append: child_url | append: "|" -%}
+    {%- assign labels_str = labels_str | append: entry.label | append: " · " | append: child_label | append: "|" -%}
   {%- endfor -%}
 {%- endfor -%}
 {%- assign flat_urls = urls_str | split: "|" -%}
@@ -54,18 +59,22 @@ Licensed under the MIT License.
       </div>
       <nav class="docs-nav">
         {% for entry in site.docs_nav %}
-        <div class="docs-nav__group{% if entry.children %} docs-nav__group--section{% endif %}">
+        {% assign children = entry.children %}
+        {% if entry.model_families %}{% assign children = site.data.model_families %}{% endif %}
+        <div class="docs-nav__group{% if children %} docs-nav__group--section{% endif %}">
           {% if entry.url %}
           <a href="{{ entry.url | relative_url }}"
             class="docs-nav__link{% if entry.url == here %} is-active{% endif %}">{{ entry.label }}</a>
           {% else %}
           <p class="docs-nav__label">{{ entry.label }}</p>
           {% endif %}
-          {% if entry.children %}
+          {% if children %}
           <div class="docs-nav__children">
-            {% for child in entry.children %}
-            <a href="{{ child.url | relative_url }}"
-              class="docs-nav__sublink{% if child.url == here %} is-active{% endif %}">{{ child.label }}</a>
+            {% for child in children %}
+            {% assign child_url = child.url %}
+            {% if entry.model_families %}{% assign child_url = entry.url | append: child.slug | append: "/" %}{% endif %}
+            <a href="{{ child_url | relative_url }}"
+              class="docs-nav__sublink{% if child_url == here %} is-active{% endif %}"{% if child_url == here %} aria-current="page"{% endif %}>{{ child.label | default: child.name }}</a>
             {% endfor %}
           </div>
           {% endif %}

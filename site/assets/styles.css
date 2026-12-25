@@ -1171,6 +1171,7 @@ a.card--link:hover .card__title::after { color: var(--accent); }
   margin: 0; padding-top: .8rem; border-top: 1px solid var(--border);
 }
 .model-card__metrics--single { grid-template-columns: 1fr; }
+.model-card__metrics--spd { grid-template-columns: repeat(3, minmax(0, 1fr)); }
 .model-card__metrics > div { margin: 0; }
 .model-card__metrics dt {
   font-family: var(--font-mono); font-size: .72rem; letter-spacing: .06em;
@@ -1197,6 +1198,7 @@ a.card--link:hover .card__title::after { color: var(--accent); }
    columns. The strip is two columns now and the base sizes hold, so it went. */
 .model-card__metrics dt, .model-card__metrics dd { overflow-wrap: normal; }
 .model-card__cond { margin: .6rem 0 0; font-size: var(--step--1); color: var(--text-faint); }
+
 
 /* A caption under a table, not another paragraph of body copy. The table above
    it carries the facts and this line carries only the exceptions to them, so it

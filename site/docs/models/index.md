@@ -1,25 +1,15 @@
 ---
 title: Model Matrix
-description: The models included in the HIP EP %VERSION% benchmark snapshot.
+description: Models benchmarked with HIP EP, with links to model details and performance results.
 ---
 
 {%- assign all_llm = site.data.models.llm -%}
 {%- assign all_vlm = site.data.models.vlm -%}
 {%- assign total = all_llm.size | plus: all_vlm.size -%}
 
-{% comment %}
-Keep the distinction between the benchmark snapshot and broader validation:
-models in this table have published measurements, while the wider validated set
-does not necessarily have performance data on this site.
-{% endcomment %}
-This page lists the models with published quantized exports and benchmark
-results in this release. It is not a complete list of models supported by HIP
-EP. <span class="text-accent">More than 50 models are validated across a
-release cycle</span>, while this matrix covers only the models included in this
-benchmark snapshot.
-
-A model not listed here may still run successfully. Use the same ONNX Runtime or
-OGA path, verify GPU execution, and benchmark it on your target hardware.
+The matrix lists models benchmarked with HIP EP. Model pages link to public ONNX
+packages where available. See the [Benchmarks]({{ '/docs/benchmarks/' | relative_url }})
+page for the hardware, prompt lengths and HIP EP revisions used to measure them.
 
 {% comment %}
 This section used to be seven sub-sections, one per family, each with a blurb
@@ -86,10 +76,10 @@ The same models are also listed on the
 |---|---|---|
 | Function | The model compiles and produces output in the release run | Missing operators, unresolved shapes, or crashes on your exact export |
 | Performance | Time-to-first-token and tokens-per-second for the published prompt lengths | Driver version, power profile, and thermal conditions can affect absolute numbers |
-| Accuracy | Perplexity and task scores do not degrade against the reference implementation | Validate with your own prompts, tasks, or reference outputs |
+| Accuracy | Where validated, perplexity or task scores are checked against reference outputs | Validate with your own prompts, tasks, or reference outputs |
 
 Performance and accuracy are separate measurements. A throughput result
-describes the performance of the published quantized export on the reference
+describes the performance of the tested export on the reference
 system; it does not establish whether the model is suitable for a particular
 application.
 
@@ -155,15 +145,14 @@ Placeholder mode supports builds where benchmark figures are not published.
 Keep both branches so those builds do not render zeroes as measurements.
 {% endcomment %}
 {% if site.data.benchmarks.snapshot.placeholder -%}
-The release snapshot exists, but those figures are not cleared for publication
-yet, so the family pages carry what a model *is* rather than how fast it ran.
-The [Benchmarks]({{ '/docs/benchmarks/' | relative_url }}) page explains the
-withholding in one place rather than repeating it on each card.
+Benchmark results are unavailable for this snapshot. See the
+[Benchmarks]({{ '/docs/benchmarks/' | relative_url }}) page for the measurement
+conditions.
 {%- else -%}
 Family pages show a representative prompt length for each model. The
 [Benchmarks]({{ '/docs/benchmarks/' | relative_url }}) page contains the full
 benchmark snapshot, including all three prompt lengths and the test conditions.
 
-The benchmark data represents a single release snapshot and is intended for
-comparison within the conditions documented on that page.
+Compare results under the documented conditions and check the HIP EP revision
+listed for each model.
 {%- endif %}

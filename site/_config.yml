@@ -32,36 +32,12 @@ description: >-
   graphs through an MLIR pipeline and executes them with hipBLASLt and custom
   HIP kernels.
 
-# Version currently documented. Referenced by the download blocks and by the
-# benchmark pages' environment block, so it is defined once here.
-#
-# DO NOT BUMP THIS ALONE. Bumping it is the smallest part of moving a release.
-#
-# 1. Two pages build a release-asset filename out of it, and the naming scheme
-#    is not stable across releases. It already changed once:
-#
-#      v0.4.0  gpu-test-package-windows-v0.4.0.zip
-#              hip-python-package-windows-v0.4.0.zip
-#      v0.5.1  hipep_0.5.1_windows.zip
-#              hipep_0.5.1_windows_python.zip
-#              hipep_0.5.1_linux.zip
-#
-#    Note the tag keeps its `v` and the asset names drop it, which is why both
-#    pages write `{{ site.hip_ep_version | remove_first: "v" }}` for the
-#    filename and the bare value for the tag. Check the actual asset names on
-#    the release page before assuming the next one follows this scheme too.
-#
-# 2. The benchmark numbers in _data/benchmarks.yml are tied to this version.
-#    They move in the same change, or the site documents one release and
-#    measures another.
-#
-# 3. The package CONTENTS change between releases, and the Get Started pages
-#    describe them file by file. v0.5.1 restructured the Python package --
-#    four wheels instead of three, a different install order, a different set
-#    of environment variables -- far enough that patching the previous
-#    release's prose is not a repair. Download and inspect the release archives
-#    before updating either package page.
-hip_ep_version: "v0.5.3"
+# Check the published asset filenames and package contents before changing this
+# version. Benchmark provenance is tracked separately in _data/benchmarks.yml.
+hip_ep_version: "v0.5.7"
+release_assets:
+  windows: "hipep_0.5.7_windows.zip"
+  windows_python: "hipep_0.5.7_windows_python.zip"
 
 markdown: kramdown
 highlighter: rouge
@@ -139,11 +115,8 @@ cta_links:
     icon: download
 
 # ── Documentation sidebar ───────────────────────────────────────────────────
-# Hand-maintained, and it also drives the previous/next pager in
-# _layouts/docs.html -- so the order here is the reading order of the site.
-# The sidebar is not generated from the file tree: an unlisted page is
-# reachable only by URL, and a listed-but-missing page is a live 404. Add an
-# entry in the same change that adds the page, never before.
+# The sidebar and previous/next pager share this order. The Models section
+# reads its children from _data/model_families.yml.
 #
 # No label or URL may contain "|" -- see _layouts/docs.html.
 docs_nav:
@@ -174,36 +147,9 @@ docs_nav:
       - label: Python package
         url: "/docs/get-started/python-package/"
 
-  # The children are the model families, in the order of
-  # _data/model_families.yml -- that file is the one place the order is
-  # decided, and this list has to be re-sorted by hand when it changes. Adding
-  # a family means three edits: the data file, site/docs/models/<slug>.md, and
-  # here. An entry here with no page is a live 404.
   - label: Models
     url: "/docs/models/"
-    children:
-      - label: Qwen
-        url: "/docs/models/qwen/"
-      - label: Gemma
-        url: "/docs/models/gemma/"
-      - label: GPT-OSS
-        url: "/docs/models/gpt-oss/"
-      - label: Laguna
-        url: "/docs/models/laguna/"
-      - label: Nemotron
-        url: "/docs/models/nemotron/"
-      - label: Mistral
-        url: "/docs/models/mistral/"
-      - label: Llama
-        url: "/docs/models/llama/"
-      - label: DeepSeek
-        url: "/docs/models/deepseek/"
-      - label: Phi
-        url: "/docs/models/phi/"
-      - label: Step
-        url: "/docs/models/step/"
-      - label: MiniCPM
-        url: "/docs/models/minicpm/"
+    model_families: true
 
   - label: Benchmarks
     url: "/docs/benchmarks/"
