@@ -11,7 +11,10 @@
 #include "morphizen/morphizen.hpp"
 #include "morphizen/plugin.hpp"
 
+#include <chrono>
 #include <cstdio>
+#include <cstdlib>
+#include <cstring>
 #include <filesystem>
 #include <fstream>
 #include <iterator>
@@ -20,6 +23,41 @@
 namespace mlir_compilation::customop {
 
 namespace {
+
+// Process-wide opt-in; set before loading the first LLVM artifact.
+bool sharedJitEnabled() {
+  static const bool enabled = [] {
+    const char *value = std::getenv("HIPDNN_EP_SHARED_JIT");
+    return value && std::strcmp(value, "1") == 0;
+  }();
+  return enabled;
+}
+
+std::unique_ptr<LlvmIrJit> loadLlvmArtifact(
+    const std::vector<uint8_t> &bytes, const std::string &name,
+    std::string *error) {
+  const bool shared = sharedJitEnabled();
+  const char *value = std::getenv("HIPDNN_EP_TIMING");
+  const bool timing = value && std::strcmp(value, "1") == 0;
+  using Clock = std::chrono::steady_clock;
+  const auto start = timing ? Clock::now() : Clock::time_point{};
+  auto jit = shared ? LlvmIrJit::createSharingRuntime(bytes, name)
+                    : LlvmIrJit::create(bytes, name);
+  if (timing) {
+    const auto ms = std::chrono::duration<double, std::milli>(
+        Clock::now() - start).count();
+    std::fprintf(stderr, "[INIT-P1] scope=%s stage=%s ms=%.3f elapsed_ms=%.3f\n",
+                 shared ? "artifact_shared" : "artifact_isolated",
+                 jit ? "load_ok" : "load_failed", ms, ms);
+    std::fflush(stderr);
+  }
+  // No fallback after a potentially partial shared-runtime initialization.
+  if (!jit && error)
+    *error = std::string(shared ? "LlvmIrJit::createSharingRuntime"
+                                : "LlvmIrJit::create") +
+             " failed for '" + name + "'";
+  return jit;
+}
 
 std::string nativeExtension() {
 #ifdef _WIN32
@@ -66,12 +104,9 @@ std::unique_ptr<LoadedArtifact> LoadedArtifact::createInMemory(
   art->kind_ = kind;
 
   if (kind == ArtifactKind::LLVM_IR) {
-    auto jit = LlvmIrJit::create(bytes, module_name);
-    if (!jit) {
-      if (error)
-        *error = "LlvmIrJit::create failed for '" + module_name + "'";
+    auto jit = loadLlvmArtifact(bytes, module_name, error);
+    if (!jit)
       return nullptr;
-    }
     art->backend_ = std::move(jit);
     return art;
   }
@@ -124,12 +159,9 @@ LoadedArtifact::createFromFile(const std::string &path, std::string *error) {
   const bool native = (art->kind_ == ArtifactKind::NATIVE);
 
   if (!native) {
-    auto jit = LlvmIrJit::create(bytes, path);
-    if (!jit) {
-      if (error)
-        *error = "LlvmIrJit::create failed for '" + path + "'";
+    auto jit = loadLlvmArtifact(bytes, path, error);
+    if (!jit)
       return nullptr;
-    }
     art->backend_ = std::move(jit);
     return art;
   }
