@@ -14,10 +14,16 @@
 #include <hip/hip_fp16.h>
 #include <hip/hip_runtime.h>
 #include <algorithm>
+#include <atomic>
 #include <cstdint>
 #include <cstdio>
 
 namespace {
+// Host dispatch only. The caller must serialize requests and set the variant
+// before starting inference. No device kernel reads this state.
+std::atomic<int> hc_variant{1024};
+std::atomic<uint64_t> hc_hits{0}, hc_fallbacks{0};
+
 
 __device__ inline float hc_load(const float *p) { return *p; }
 __device__ inline float hc_load(const __half *p) { return __half2float(*p); }
@@ -324,6 +330,138 @@ __global__ void hip_hc_post_mix_norm_kernel(
   }
 }
 
+template <typename T, bool QUANT = false>
+__global__ void hip_hc_dynamic_loop(
+    const T *__restrict__ streams, const T *__restrict__ block_output,
+    const T *__restrict__ gate, const T *__restrict__ stream_mix,
+    const T *__restrict__ scale, T *__restrict__ residual, T *__restrict__ normed,
+    int64_t rows, int64_t branches, int64_t hidden, int feature_gate,
+    int gate_activation, float epsilon, int8_t *__restrict__ a_quant = nullptr,
+    float *__restrict__ a_scale = nullptr) {
+  int64_t branch_row = static_cast<int64_t>(blockIdx.x);
+  if (branch_row >= rows * branches)
+    return;
+  int64_t row = branch_row / branches;
+  int64_t c = branch_row - row * branches;
+  float branch_gate = 0.f;
+  if (!feature_gate)
+    branch_gate = hc_gate<T>(hc_load(gate + row * branches + c), gate_activation);
+
+  const T *block_row = block_output + row * hidden;
+  const T *scale_row = scale + c * hidden;
+  T *residual_row = residual + branch_row * hidden;
+  T *normed_row = normed + branch_row * hidden;
+
+  __shared__ float s_reduce[32];
+  __shared__ float s_inv_rms;
+  float local_sumsq = 0.f;
+  for (int64_t h = threadIdx.x; h < hidden; h += blockDim.x) {
+    float base = 0.f;
+    if (stream_mix == nullptr) {
+      base = hc_load(streams + branch_row * hidden + h);
+    } else {
+      for (int64_t source = 0; source < branches; ++source) {
+        int64_t mix_index = (row * branches + source) * branches + c;
+        int64_t x_index = (row * branches + source) * hidden + h;
+        base += hc_load(stream_mix + mix_index) * hc_load(streams + x_index);
+      }
+    }
+    float g = branch_gate;
+    if (feature_gate) {
+      g = hc_gate<T>(hc_load(gate + branch_row * hidden + h), gate_activation);
+    }
+    float y = hc_round<T>(base + g * hc_load(block_row + h));
+    hc_store(residual_row + h, y);
+    local_sumsq += y * y;
+  }
+  for (int off = 16; off > 0; off >>= 1)
+    local_sumsq += __shfl_xor(local_sumsq, off, 32);
+  const int lane = threadIdx.x & 31;
+  const int wave = threadIdx.x / 32;
+  if (lane == 0) s_reduce[wave] = local_sumsq;
+  __syncthreads();
+  if (wave == 0) {
+    float v = lane < blockDim.x / 32 ? s_reduce[lane] : 0.f;
+    for (int off = 16; off > 0; off >>= 1)
+      v += __shfl_xor(v, off, 32);
+    if (lane == 0) s_inv_rms = rsqrtf(v / float(hidden) + epsilon);
+  }
+  __syncthreads();
+  float inv_rms = s_inv_rms;
+  for (int64_t h = threadIdx.x; h < hidden; h += blockDim.x) {
+    float y = hc_load(residual_row + h);
+    float v = y * inv_rms * hc_load(scale_row + h);
+    hc_store(normed_row + h, v);
+    if constexpr (QUANT)
+      hc_quant32(hc_round<T>(v), branch_row * hidden + h, a_quant, a_scale);
+  }
+}
+
+
+// Scratch-free two-stage split. Each normalization block reduces the full
+// residual but writes only its lane-aligned partition. Redundant RMS work is
+// intentional: this is an experimental alternative, not a speed guarantee.
+template <typename T, bool VECTOR>
+__global__ void hip_hc_split_residual(
+    const T *streams, const T *block_output, const T *gate, const T *stream_mix,
+    T *residual, int64_t branches, int64_t hidden, int feature_gate,
+    int gate_activation, int parts) {
+  const int64_t br = blockIdx.x / parts;
+  const int part = blockIdx.x % parts;
+  const int64_t row = br / branches, c = br % branches;
+  constexpr int N = VECTOR ? HcVec<T>::kN : 1;
+  for (int64_t h = (int64_t(part)*blockDim.x + threadIdx.x)*N;
+       h < hidden; h += int64_t(parts)*blockDim.x*N) {
+    HcVec<T> result;
+    HcVec<T> block_vec;
+    if constexpr (VECTOR)
+      block_vec = *reinterpret_cast<const HcVec<T> *>(block_output+row*hidden+h);
+    for (int k=0;k<N;++k) {
+      float base=0.f;
+      if (!stream_mix) base=hc_load(streams+br*hidden+h+k);
+      else for (int64_t src=0;src<branches;++src)
+        base += hc_load(stream_mix+(row*branches+src)*branches+c) *
+                hc_load(streams+(row*branches+src)*hidden+h+k);
+      float g=hc_gate<T>(hc_load(gate+(feature_gate ? br*hidden+h+k : br)),gate_activation);
+      float block_value;
+      if constexpr (VECTOR) block_value=hc_load(&block_vec.v[k]);
+      else block_value=hc_load(block_output+row*hidden+h);
+      float y=hc_round<T>(base+g*block_value);
+      if constexpr (VECTOR) hc_store(&result.v[k],y);
+      else hc_store(residual+br*hidden+h,y);
+    }
+    if constexpr (VECTOR)
+      *reinterpret_cast<HcVec<T> *>(residual+br*hidden+h)=result;
+  }
+}
+template <typename T, bool QUANT>
+__global__ void hip_hc_split_normalize(const T *residual,const T *scale,
+    T *normed,int64_t branches,int64_t hidden,float epsilon,int parts,
+    int8_t *a_quant,float *a_scale) {
+  const int64_t br=blockIdx.x/parts, c=br%branches;
+  const int part=blockIdx.x%parts;
+  float sum=0.f;
+  for(int64_t h=threadIdx.x;h<hidden;h+=blockDim.x) {
+    float y=hc_load(residual+br*hidden+h); sum+=y*y;
+  }
+  __shared__ float partial[32], inv;
+  for(int off=16;off>0;off>>=1) sum+=__shfl_xor(sum,off,32);
+  int lane=threadIdx.x&31, wave=threadIdx.x/32;
+  if(lane==0) partial[wave]=sum;
+  __syncthreads();
+  if(wave==0){
+    float v=lane<blockDim.x/32?partial[lane]:0.f;
+    for(int off=16;off>0;off>>=1) v+=__shfl_xor(v,off,32);
+    if(lane==0) inv=rsqrtf(v/float(hidden)+epsilon);
+  }
+  __syncthreads();
+  for(int64_t h=int64_t(part)*blockDim.x+threadIdx.x;h<hidden;
+      h+=int64_t(parts)*blockDim.x){
+    float v=hc_load(residual+br*hidden+h)*inv*hc_load(scale+c*hidden+h);
+    hc_store(normed+br*hidden+h,v);
+    if constexpr(QUANT) hc_quant32(hc_round<T>(v),br*hidden+h,a_quant,a_scale);
+  }
+}
 // hip_hc_post_mix_norm_kernel for a few (row, branch) pairs, as at decode: a
 // 1024-thread block per pair, thread t owning h = t + 1024 j (j < IT) in
 // registers through the reduction, the scale loaded with the inputs. With
@@ -331,11 +469,10 @@ __global__ void hip_hc_post_mix_norm_kernel(
 // thread at hidden 2560. The sum of squares is reduced in another order, so
 // normed may differ from the 256-thread kernel's by one fp16 ulp or a few
 // fp32 ulps, so its value depends on the call's row count. residual does not.
-constexpr int kPostNormWideThreads = 1024;
 constexpr int64_t kPostNormWideMaxBlocks = 64;
 
-template <typename T, int IT, bool QUANT = false>
-__global__ void __launch_bounds__(kPostNormWideThreads)
+template <typename T, int NT, int IT, bool QUANT = false>
+__global__ void __launch_bounds__(NT)
     hip_hc_post_mix_norm_wide_kernel(
         const T *__restrict__ streams, const T *__restrict__ block_output,
         const T *__restrict__ gate, const T *__restrict__ stream_mix,
@@ -344,7 +481,6 @@ __global__ void __launch_bounds__(kPostNormWideThreads)
         int feature_gate, int gate_activation, float epsilon,
         int8_t *__restrict__ a_quant = nullptr,
         float *__restrict__ a_scale = nullptr) {
-  constexpr int NT = kPostNormWideThreads;
   const int64_t branch_row = static_cast<int64_t>(blockIdx.x);
   const int64_t row = branch_row / branches;
   const int64_t c = branch_row - row * branches;
@@ -523,6 +659,18 @@ __global__ void hip_hc_post_mix_norm_row_kernel(
 // Launches the wide kernel when the call has few enough (row, branch) pairs
 // and hidden fits 4 elements per thread; false leaves it to the 256-thread
 // kernel. QUANT needs hidden % 32 == 0 so 32 aligned lanes own one group.
+template <typename T, int NT, bool QUANT, typename Launch>
+bool hc_wide_dispatch(int64_t hidden, Launch go) {
+  if (hidden <= 1 * NT) return go(hip_hc_post_mix_norm_wide_kernel<T, NT, 1, QUANT> , NT);
+  if (hidden <= 2 * NT) return go(hip_hc_post_mix_norm_wide_kernel<T, NT, 2, QUANT> , NT);
+  if (hidden <= 3 * NT) return go(hip_hc_post_mix_norm_wide_kernel<T, NT, 3, QUANT> , NT);
+  if (hidden <= 4 * NT) return go(hip_hc_post_mix_norm_wide_kernel<T, NT, 4, QUANT> , NT);
+  if constexpr (NT == 512) { if (hidden <= 5 * NT) return go(hip_hc_post_mix_norm_wide_kernel<T, NT, 5, QUANT>, NT); }
+  if constexpr (NT == 512) { if (hidden <= 6 * NT) return go(hip_hc_post_mix_norm_wide_kernel<T, NT, 6, QUANT>, NT); }
+  if constexpr (NT == 512) { if (hidden <= 7 * NT) return go(hip_hc_post_mix_norm_wide_kernel<T, NT, 7, QUANT>, NT); }
+  if constexpr (NT == 512) { if (hidden <= 8 * NT) return go(hip_hc_post_mix_norm_wide_kernel<T, NT, 8, QUANT>, NT); }
+  return false;
+}
 template <typename T, bool QUANT>
 bool launch_post_norm_wide(hipStream_t stream, const void *streams,
                            const void *block_output, const void *gate,
@@ -532,11 +680,14 @@ bool launch_post_norm_wide(hipStream_t stream, const void *streams,
                            int gate_activation, float epsilon,
                            void *a_quant = nullptr, void *a_scale = nullptr) {
   const int64_t blocks = rows * branches;
-  if (blocks <= 0 || blocks > kPostNormWideMaxBlocks)
-    return false;
-  auto go = [&](auto kernel) {
+  const int selected = hc_variant.load(std::memory_order_relaxed);
+  const int variant = selected == 0 ? 1024 : selected;
+  if (blocks <= 0 || blocks > kPostNormWideMaxBlocks || hidden > 4096) {
+    hc_fallbacks.fetch_add(1,std::memory_order_relaxed); return false;
+  }
+  auto go = [&](auto kernel, int threads) {
     hipLaunchKernelGGL(kernel, dim3(static_cast<unsigned>(blocks)),
-                       dim3(kPostNormWideThreads), 0, stream,
+                       dim3(threads), 0, stream,
                        static_cast<const T *>(streams),
                        static_cast<const T *>(block_output),
                        static_cast<const T *>(gate),
@@ -544,20 +695,44 @@ bool launch_post_norm_wide(hipStream_t stream, const void *streams,
                        static_cast<const T *>(scale), static_cast<T *>(residual),
                        static_cast<T *>(normed), rows, branches, hidden,
                        feature_gate, gate_activation, epsilon,
-                       static_cast<int8_t *>(a_quant),
-                       static_cast<float *>(a_scale));
+                       static_cast<int8_t *>(a_quant), static_cast<float *>(a_scale));
+    hc_hits.fetch_add(1,std::memory_order_relaxed);
     return true;
   };
-  constexpr int64_t NT = kPostNormWideThreads;
-  if (hidden <= NT)
-    return go(hip_hc_post_mix_norm_wide_kernel<T, 1, QUANT>);
-  if (hidden <= 2 * NT)
-    return go(hip_hc_post_mix_norm_wide_kernel<T, 2, QUANT>);
-  if (hidden <= 3 * NT)
-    return go(hip_hc_post_mix_norm_wide_kernel<T, 3, QUANT>);
-  if (hidden <= 4 * NT)
-    return go(hip_hc_post_mix_norm_wide_kernel<T, 4, QUANT>);
-  return false;
+  if (variant == 1024) return hc_wide_dispatch<T,1024,QUANT>(hidden,go);
+  if (variant == 512) return hc_wide_dispatch<T,512,QUANT>(hidden,go);
+  if (variant >= 32 && variant <= 1024 && variant % 32 == 0)
+    return go(hip_hc_dynamic_loop<T,QUANT>,variant);
+  if (variant == 4097) // existing scalar fused kernel, explicit reference
+    return go(hip_hc_post_mix_norm_kernel<T,QUANT>,256);
+  const bool vector = variant == 4096+2;
+  if (vector && (hidden % HcVec<T>::kN || !hc_aligned16(block_output) ||
+                 !hc_aligned16(residual))) {
+    hc_fallbacks.fetch_add(1,std::memory_order_relaxed); return false;
+  }
+  int parts = variant == 2048 ? 2 : variant == 4096 ? 4 : 1;
+  if (variant == 2048 || variant == 4096 || vector) {
+    int nt = vector ? 256 : 1024;
+    auto r = static_cast<T *>(residual);
+    if (vector)
+      hipLaunchKernelGGL(HIP_KERNEL_NAME(hip_hc_split_residual<T,true>),
+          dim3(blocks*parts),dim3(nt),0,stream,static_cast<const T *>(streams),
+          static_cast<const T *>(block_output),static_cast<const T *>(gate),
+          static_cast<const T *>(stream_mix),r,branches,hidden,feature_gate,gate_activation,parts);
+    else
+      hipLaunchKernelGGL(HIP_KERNEL_NAME(hip_hc_split_residual<T,false>),
+          dim3(blocks*parts),dim3(nt),0,stream,static_cast<const T *>(streams),
+          static_cast<const T *>(block_output),static_cast<const T *>(gate),
+          static_cast<const T *>(stream_mix),r,branches,hidden,feature_gate,gate_activation,parts);
+    // Keep launch failures visible to the outer launcher (do not clear error).
+    if (hipPeekAtLastError() != hipSuccess) return true;
+    hipLaunchKernelGGL(HIP_KERNEL_NAME(hip_hc_split_normalize<T,QUANT>),
+        dim3(blocks*parts),dim3(nt),0,stream,r,static_cast<const T *>(scale),
+        static_cast<T *>(normed),branches,hidden,epsilon,parts,
+        static_cast<int8_t *>(a_quant),static_cast<float *>(a_scale));
+    hc_hits.fetch_add(1,std::memory_order_relaxed); return true;
+  }
+  hc_fallbacks.fetch_add(1,std::memory_order_relaxed); return false;
 }
 
 template <typename T, int CPT>
@@ -643,7 +818,20 @@ int launch_post_norm(hipStream_t stream, const void *streams,
   return 0;
 }
 
-} // namespace
+ } // namespace
+
+extern "C" HIP_KERNEL_API int hip_hc_set_variant(int variant) {
+  if (!(variant == 0 || (variant >= 32 && variant <= 1024 && variant % 32 == 0)
+        || variant == 2048 || variant == 4096 || variant == 4097 || variant == 4098))
+    return -1;
+  hc_hits.store(0); hc_fallbacks.store(0); hc_variant.store(variant);
+  return 0;
+}
+extern "C" HIP_KERNEL_API int hip_hc_get_stats(uint64_t *hits, uint64_t *fallbacks) {
+  if (!hits || !fallbacks) return -1;
+  *hits = hc_hits.load(); *fallbacks = hc_fallbacks.load();
+  return hc_variant.load();
+}
 
 extern "C" int hip_hyper_connection_pre_mix(
     void *stream, const void *streams, const void *pre_mix, void *output,
