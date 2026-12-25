@@ -13,19 +13,29 @@ NHWC (HIPDNN_EP_ROCMLIR_CHANNELS_LAST=<min-spatial>); the cube
 case and a non-cube control must both match the CPU EP.
 
 HIPDNN_EP_ROCMLIR_CHANNELS_LAST is the one switch: with the layout on, every
-part of it is on (KYXC filters and the carriers). Each class below builds a graph in which one part does
+part of it is on (KYXC filters, the carriers, the concat split, the conv
+merges and, with Winograd, the channels-last store and load, the view reads
+and the odd class). Each class below builds a graph in which one part does
 its work and compares the layout on with the layout off
 (HIPDNN_EP_ROCMLIR_CHANNELS_LAST=0): the values must agree, and the fusion
 report shows the edge.
 """
 
 import json
+import os
 
 import numpy as np
 import pytest
-from framework.comparator import bitwise_equal, compare_outputs
-from framework.onnx_utils import make_model_from_nodes
 from onnx import TensorProto, helper, numpy_helper
+
+from framework.comparator import bitwise_equal, compare_outputs
+from framework.conv_layout_params import (
+    has_layout_forms,
+    has_view_reads,
+    layout_set,
+    loads_nhwc,
+)
+from framework.onnx_utils import make_model_from_nodes
 
 
 def _chain_model(cin, mid, cout, h, w):
@@ -145,6 +155,95 @@ class TestChannelsLastCube:
         assert rel <= 1e-3, (
             f"the layout moved the output beyond split-K jitter: rel_l2 {rel:.3e}"
         )
+
+
+def _winograd_chain_model(cin, mid, cout, h, w):
+    """A 3x3 conv the Winograd gate takes (with LeakyRelu), read by a 1x1 conv that stays on rocMLIR."""
+    rng = np.random.default_rng(29)
+    inits = [
+        numpy_helper.from_array(
+            (rng.standard_normal((mid, cin, 3, 3)) / np.sqrt(cin * 9)).astype(
+                np.float16
+            ),
+            "w0",
+        ),
+        numpy_helper.from_array(
+            rng.uniform(-0.1, 0.1, (mid,)).astype(np.float16), "b0"
+        ),
+        numpy_helper.from_array(
+            (rng.standard_normal((cout, mid, 1, 1)) / np.sqrt(mid)).astype(np.float16),
+            "w1",
+        ),
+        numpy_helper.from_array(
+            rng.uniform(-0.1, 0.1, (cout,)).astype(np.float16), "b1"
+        ),
+    ]
+    nodes = [
+        helper.make_node(
+            "Conv", ["x", "w0", "b0"], ["c0"], kernel_shape=[3, 3], pads=[1, 1, 1, 1]
+        ),
+        helper.make_node("LeakyRelu", ["c0"], ["a"], alpha=0.1),
+        helper.make_node("Conv", ["a", "w1", "b1"], ["y"], kernel_shape=[1, 1]),
+    ]
+    model = make_model_from_nodes(
+        nodes,
+        [helper.make_tensor_value_info("x", TensorProto.FLOAT16, [1, cin, h, w])],
+        [helper.make_tensor_value_info("y", TensorProto.FLOAT16, [1, cout, h, w])],
+        initializers=inits,
+    )
+    feeds = [rng.uniform(-1, 1, (1, cin, h, w)).astype(np.float16)]
+    return model, feeds
+
+
+class TestWinogradNhwcStore:
+    @pytest.mark.parametrize(
+        "cin,mid,cout,h,w",
+        [
+            (64, 64, 32, 72, 84),  # C a multiple of 16, a whole K block
+            (40, 72, 32, 72, 84),  # any-C instance, a half K block (K % 16 == 8)
+            (64, 64, 32, 64, 64),  # 1x64x64x64: the NHWC type equals the NCHW type
+            (
+                64,
+                64,
+                32,
+                71,
+                83,
+            ),  # odd H and W: the odd-class instance, partial tiles in the last row and column
+            (40, 72, 32, 45, 84),  # odd H only, any C, a half K block
+        ],
+    )
+    def test_winograd_nhwc_store_matches_nchw(
+        self, model_runner, monkeypatch, tmp_path, cin, mid, cout, h, w
+    ):
+        # The 3x3 conv reads the graph input, so it is a Winograd conv with the layout on and off; with the layout
+        # on it stores channels-last for the 1x1 reader (an odd side: the odd-class instance), unless the parameter
+        # set of the arch lists no form of the layout.
+        params = layout_set(model_runner, monkeypatch, tmp_path)
+        model, feeds = _winograd_chain_model(cin, mid, cout, h, w)
+        name = f"wnhwc_{cin}_{mid}_{h}x{w}"
+        off, on = _run_off_on(
+            model_runner, monkeypatch, tmp_path, model, feeds, name, "256"
+        )
+        if on[1] is not None and off[1] is not None:
+            print(
+                f"reader transposes: off {_kernel_transposes(off[1])}, on {_kernel_transposes(on[1])}"
+            )
+            assert _kernel_transposes(off[1]) == 0, (
+                "the layout is not off with the switch at 0"
+            )
+            if has_layout_forms(params):
+                assert _kernel_transposes(on[1]) >= 1, (
+                    "the 1x1 reader does not view a channels-last input back"
+                )
+            else:
+                assert _kernel_transposes(on[1]) == 0, (
+                    "a Winograd conv stores channels-last without the form"
+                )
+        rel = _rel_l2(on[0], off[0])
+        print(
+            f"Winograd NHWC store vs NCHW: rel_l2 {rel:.3e}, bitwise {bitwise_equal(on[0], off[0])}"
+        )
+        assert rel <= 1e-3, f"the NHWC store moved the output: rel_l2 {rel:.3e}"
 
 
 def _pad_chain_model(cin, mid, cout, h, w, mode):
@@ -365,6 +464,52 @@ class TestChannelsLastResizeCarrier:
         assert rel <= 1e-3, f"the resize carrier moved the output: rel_l2 {rel:.3e}"
 
 
+def _winograd_load_model(kind, cin, mid, cout, h, w, n=1):
+    """A Winograd conv that reads a conv result: `direct` = 1x1 conv (rocMLIR kernel) -> LeakyRelu -> 3x3 conv;
+    `wino` = 3x3 conv -> LeakyRelu -> 3x3 conv (Winograd to Winograd). The last conv is the graph output; `n` is the batch."""
+    rng = np.random.default_rng(41)
+    k0 = 1 if kind == "direct" else 3
+    inits = [
+        numpy_helper.from_array(
+            (rng.standard_normal((mid, cin, k0, k0)) / np.sqrt(cin * k0 * k0)).astype(
+                np.float16
+            ),
+            "w0",
+        ),
+        numpy_helper.from_array(
+            rng.uniform(-0.1, 0.1, (mid,)).astype(np.float16), "b0"
+        ),
+        numpy_helper.from_array(
+            (rng.standard_normal((cout, mid, 3, 3)) / np.sqrt(mid * 9)).astype(
+                np.float16
+            ),
+            "w1",
+        ),
+        numpy_helper.from_array(
+            rng.uniform(-0.1, 0.1, (cout,)).astype(np.float16), "b1"
+        ),
+    ]
+    p0 = [k0 // 2] * 4
+    nodes = [
+        helper.make_node(
+            "Conv", ["x", "w0", "b0"], ["c0"], kernel_shape=[k0, k0], pads=p0
+        ),
+        helper.make_node("LeakyRelu", ["c0"], ["a"], alpha=0.1),
+        helper.make_node(
+            "Conv", ["a", "w1", "b1"], ["c1"], kernel_shape=[3, 3], pads=[1, 1, 1, 1]
+        ),
+        helper.make_node("LeakyRelu", ["c1"], ["y"], alpha=0.1),
+    ]
+    model = make_model_from_nodes(
+        nodes,
+        [helper.make_tensor_value_info("x", TensorProto.FLOAT16, [n, cin, h, w])],
+        [helper.make_tensor_value_info("y", TensorProto.FLOAT16, [n, cout, h, w])],
+        initializers=inits,
+    )
+    feeds = [rng.uniform(-1, 1, (n, cin, h, w)).astype(np.float16)]
+    return model, feeds
+
+
 def _pool_chain_model(cin, mid, cout, h, w, pool, k):
     """conv -> LeakyRelu -> k x k stride-k AveragePool / MaxPool -> conv (an encoder step)."""
     rng = np.random.default_rng(41)
@@ -453,3 +598,263 @@ class TestChannelsLastPoolCarrier:
             f"pool carrier vs NCHW ({pool} {k}): rel_l2 {rel:.3e}, bitwise {bitwise_equal(on[0], off[0])}"
         )
         assert rel <= 1e-3, f"the pool carrier moved the output: rel_l2 {rel:.3e}"
+
+
+class TestWinogradNhwcLoad:
+    """A Winograd conv loads an NHWC edge with one vector load per tile position, where the load rule of the arch
+    admits its shape (up to 48 input channels, or a small image with a small filter). Per channel the operands
+    are those of the NCHW load, so the Winograd conv itself is bitwise equal."""
+
+    @pytest.mark.parametrize(
+        "kind,cin,mid,cout,h,w,n",
+        [
+            ("direct", 8, 32, 64, 72, 84, 1),  # C a multiple of 16
+            (
+                "direct",
+                8,
+                40,
+                72,
+                72,
+                84,
+                1,
+            ),  # any-C instance: a half channel block, a half K block
+            (
+                "direct",
+                8,
+                48,
+                64,
+                48,
+                48,
+                1,
+            ),  # 1x48x48x48: the NHWC type equals the NCHW type
+            (
+                "direct",
+                8,
+                24,
+                32,
+                30,
+                46,
+                1,
+            ),  # edge tiles on a small image, C % 16 == 8
+            (
+                "direct",
+                8,
+                64,
+                64,
+                40,
+                52,
+                1,
+            ),  # above 48 channels: a small image with a small filter
+            (
+                "wino",
+                64,
+                48,
+                64,
+                72,
+                84,
+                1,
+            ),  # Winograd -> Winograd: NHWC store and NHWC load
+            ("wino", 40, 40, 72, 72, 84, 1),
+            (
+                "wino",
+                448,
+                448,
+                448,
+                12,
+                12,
+                8,
+            ),  # N * C * K >= 1.5M: the 8-wave instances
+            (
+                "direct",
+                8,
+                48,
+                64,
+                71,
+                83,
+                1,
+            ),  # odd H and W: the odd-class load instance behind a conv kernel
+            ("direct", 8, 40, 72, 84, 45, 1),  # odd W only, C % 16 == 8
+            ("wino", 64, 48, 64, 45, 83, 1),  # odd sides, Winograd -> Winograd
+        ],
+    )
+    def test_winograd_nhwc_load_matches_nchw(
+        self, model_runner, monkeypatch, tmp_path, kind, cin, mid, cout, h, w, n
+    ):
+        params = layout_set(model_runner, monkeypatch, tmp_path)
+        model, feeds = _winograd_load_model(kind, cin, mid, cout, h, w, n)
+        name = f"wload_{kind}_{mid}_{cout}_{h}x{w}"
+        off, on = _run_off_on(
+            model_runner, monkeypatch, tmp_path, model, feeds, name, "256"
+        )
+        if kind == "direct" and on[1] is not None and off[1] is not None:
+            print(
+                f"producer transposes: off {_kernel_transposes(off[1])}, on {_kernel_transposes(on[1])}"
+            )
+            assert _kernel_transposes(off[1]) == 0, (
+                "the layout is not off with the switch at 0"
+            )
+            # The 1x1 kernel stores NHWC for the 3x3 conv behind it, where the load rule of the arch's parameter
+            # set admits that conv.
+            if loads_nhwc(mid, cout, h, w, params):
+                assert _kernel_transposes(on[1]) >= 1, (
+                    "the 1x1 conv does not store channels-last"
+                )
+        rel = _rel_l2(on[0], off[0])
+        bitwise = bitwise_equal(on[0], off[0])
+        print(
+            f"Winograd NHWC load vs NCHW ({kind}): rel_l2 {rel:.3e}, bitwise {bitwise}"
+        )
+        assert rel <= 1e-3, f"the NHWC load moved the output: rel_l2 {rel:.3e}"
+        both_winograd = (
+            kind == "wino"
+            and on[1] is not None
+            and off[1] is not None
+            and _conv_kernels(on[1]) == 0
+            and _conv_kernels(off[1]) == 0
+        )
+        if both_winograd:
+            # No rocMLIR kernel in either module: both Winograd convs compute the same values.
+            assert bitwise, "Winograd NHWC store + load is not bitwise equal to NCHW"
+
+
+def _host_ops(report):
+    """The op counts of main_graph in a fusion report."""
+    for line in report.read_text(encoding="utf-8").splitlines():
+        entry = json.loads(line)
+        if entry.get("kind") == "host" and entry.get("name") == "main_graph":
+            return entry.get("ops", {})
+    return {}
+
+
+def _unet_step_model(cin, ca, cb, cout, h, w):
+    """One U-Net level: a = act(conv(x)) is the skip; d = act(conv(AveragePool(a))); the decoder conv reads
+    concat(nearest2x(d), a)."""
+    rng = np.random.default_rng(59)
+
+    def weights(co, ci):
+        return (rng.standard_normal((co, ci, 3, 3)) / np.sqrt(ci * 9)).astype(
+            np.float16
+        )
+
+    def bias(co):
+        return rng.uniform(-0.1, 0.1, (co,)).astype(np.float16)
+
+    inits = [
+        numpy_helper.from_array(weights(ca, cin), "wa"),
+        numpy_helper.from_array(bias(ca), "ba"),
+        numpy_helper.from_array(weights(cb, ca), "wd"),
+        numpy_helper.from_array(bias(cb), "bd"),
+        numpy_helper.from_array(weights(cout, ca + cb), "w"),
+        numpy_helper.from_array(bias(cout), "b"),
+        numpy_helper.from_array(np.array([1, 1, 2, 2], dtype=np.float32), "scales"),
+    ]
+    pads = [1, 1, 1, 1]
+    nodes = [
+        helper.make_node(
+            "Conv", ["x", "wa", "ba"], ["ca"], kernel_shape=[3, 3], pads=pads
+        ),
+        helper.make_node("LeakyRelu", ["ca"], ["a"], alpha=0.1),
+        helper.make_node(
+            "AveragePool", ["a"], ["p"], kernel_shape=[2, 2], strides=[2, 2]
+        ),
+        helper.make_node(
+            "Conv", ["p", "wd", "bd"], ["cd"], kernel_shape=[3, 3], pads=pads
+        ),
+        helper.make_node("LeakyRelu", ["cd"], ["d"], alpha=0.1),
+        helper.make_node(
+            "Resize",
+            ["d", "", "scales"],
+            ["u"],
+            mode="nearest",
+            coordinate_transformation_mode="asymmetric",
+            nearest_mode="floor",
+        ),
+        helper.make_node("Concat", ["u", "a"], ["cat"], axis=1),
+        helper.make_node(
+            "Conv", ["cat", "w", "b"], ["c"], kernel_shape=[3, 3], pads=pads
+        ),
+        helper.make_node("LeakyRelu", ["c"], ["y"], alpha=0.1),
+    ]
+    model = make_model_from_nodes(
+        nodes,
+        [helper.make_tensor_value_info("x", TensorProto.FLOAT16, [1, cin, h, w])],
+        [helper.make_tensor_value_info("y", TensorProto.FLOAT16, [1, cout, h, w])],
+        initializers=inits,
+    )
+    feeds = [rng.uniform(-1, 1, (1, cin, h, w)).astype(np.float16)]
+    return model, feeds
+
+
+class TestChannelsLastSwitch:
+    """HIPDNN_EP_ROCMLIR_CHANNELS_LAST=1 turns on the layout and every part of it: KYXC filters, the Winograd
+    store / load / view reads, the carriers and the concat split, here on one U-Net level."""
+
+    @pytest.mark.parametrize("winograd", ["0", None])
+    @pytest.mark.parametrize(
+        "cin,ca,cb,cout,h,w", [(16, 32, 48, 32, 32, 48), (16, 48, 80, 48, 64, 64)]
+    )
+    def test_one_switch(
+        self, model_runner, monkeypatch, tmp_path, winograd, cin, ca, cb, cout, h, w
+    ):
+        params = layout_set(model_runner, monkeypatch, tmp_path)
+        model, feeds = _unet_step_model(cin, ca, cb, cout, h, w)
+        if winograd is not None:
+            monkeypatch.setenv("HIPDNN_EP_WINOGRAD", winograd)
+        outputs = {}
+        for switch in ("0", "1"):
+            report = tmp_path / f"fusion_switch_{switch}.jsonl"
+            dump_dir = tmp_path / f"ir_{switch}"
+            dump_dir.mkdir(exist_ok=True)
+            monkeypatch.setenv("HIPDNN_EP_ROCMLIR_CHANNELS_LAST", switch)
+            monkeypatch.setenv("HIPDNN_EP_ROCMLIR_FUSION_REPORT", str(report))
+            monkeypatch.setenv("HIPDNN_EP_IR_DUMP_PATH", str(dump_dir / "ir.mlir"))
+            monkeypatch.setenv("HIPDNN_EP_IR_DUMP_AFTER_ONLY", "1")
+            name = f"cl_switch_{switch}_{winograd}_{ca}_{cb}_{h}x{w}"
+            actual, expected = model_runner.run_sample(model, feeds, name=name)
+            compare_outputs(actual, expected, atol=2e-2, rtol=2e-2)
+            ir = "".join(
+                p.read_text(encoding="utf-8", errors="replace")
+                for p in sorted(dump_dir.glob("*.mlir"))
+            )
+            outputs[switch] = (
+                actual[0],
+                _host_ops(report) if report.exists() else None,
+                _kernel_transposes(report) if report.exists() else None,
+                ir,
+            )
+        off, on = outputs["0"], outputs["1"]
+        assert "channels_last = 1" not in off[3] and "input_view" not in off[3], (
+            "off is not today's module"
+        )
+        if on[1] is not None:
+            concat = on[1].get("hip.concat", 0) + on[1].get("tensor.insert_slice", 0)
+            print(
+                f"switch on: concat ops {concat}, kernel transposes {off[2]} -> {on[2]}"
+            )
+            if winograd is None and params is not None and not has_view_reads(params):
+                # The decoder conv is a Winograd conv, and its upsampled half would not be one on an arch whose
+                # parameter set lists no view reads: the conv stays whole.
+                assert concat > 0, (
+                    "the decoder conv was split although a half loses Winograd"
+                )
+            else:
+                assert concat == 0, "the decoder conv was not split over its concat"
+        if os.environ.get("HIPDNN_EP_ROCMLIR") != "1":
+            pass  # the layout is a rocMLIR-path feature: only the result is compared on the default path
+        elif winograd == "0":
+            # Every conv is a rocMLIR kernel: the skip, the pool and both halves of the split form chains.
+            assert "channels_last = 1" in on[3], "the pool did not carry the chain"
+            if on[2] is not None:
+                assert on[2] > off[2], "no channels-last edge"
+        elif "hip.winograd_conv(" in on[3] and has_view_reads(params):
+            # The upsampled half of the split is a Winograd conv that reads the upsample's source in place, on an
+            # arch whose parameter set lists the view reads.
+            assert 'input_view = "up2"' in on[3], (
+                "the upsampled half does not read its source in place"
+            )
+        elif params is not None:
+            # The parameter set of the arch lists no view read: no conv reads the upsample's source in place.
+            assert "input_view" not in on[3], "a conv reads a view in place"
+        rel = _rel_l2(on[0], off[0])
+        print(f"one switch on vs off (winograd {winograd}): rel_l2 {rel:.3e}")
+        assert rel <= 3e-3, f"the layout moved the output: rel_l2 {rel:.3e}"

@@ -396,10 +396,13 @@ foreach(_arch IN LISTS HIP_ARCHITECTURES)
     # - gfx12 format (gfx1170-gfx1172, which are gfx11 parts, and gfx12): the
     #   slice builds the instances for its own arch. gfx11-7-generic and
     #   gfx12-generic compile to the same code as their members.
-    # Winograd is on by default on gfx1151; the other archs with instances
-    # (gfx117x, gfx12) need HIPDNN_EP_WINOGRAD=1. Every other slice builds the
-    # entry point without instances (it returns -2), and the compiler never
-    # emits Winograd for it.
+    # Winograd is on by default where the arch's parameter set says so
+    # (gfx1151, gfx1200, gfx1201); gfx117x, which has instances too, needs
+    # HIPDNN_EP_WINOGRAD=1. Every other slice builds the entry point without
+    # instances (it returns -2). The compiler emits Winograd for no other
+    # arch by default; with HIPDNN_EP_WINOGRAD=1 it also does for the other
+    # gfx12 parts (winogradKernelSupportsArch), whose slices have no
+    # instances here, so a run then fails with the entry point's error.
     set(_winograd_link_gfx1151 OFF)
     set(_arch_kernel_sources ${_kernel_sources})
     if(_arch STREQUAL "gfx1151" OR _arch STREQUAL "gfx11-generic")

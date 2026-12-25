@@ -981,6 +981,39 @@ def Hip_WinogradConvOp : Hip_DpsOp_AutoReify<
     accumulator and rounded to half once. It is read only; the output never
     shares its buffer.
 
+    `output_nhwc` (with a bias and K % 8 == 0, `isLayoutClass`) stores the
+    result channels-last, [N, H, W, K], with one vector store per output
+    pixel; the values are those of the channels-first store. The input stays
+    [N, C, H, W]. With a `residual` the residual is stored [N, H, W, K] too
+    (it always has the output's type and layout). An odd H or W runs the
+    odd-class instances (no residual, no view).
+    `hip-rocmlir-channels-last` sets it when every reader of the result is a
+    convolution kernel that loads it channels-last.
+
+    `input_nhwc` (same conditions, and C % 8 == 0) says the input is stored
+    channels-last, [N, H, W, C]: the kernel loads the 8 channels of a tile
+    position with one vector load. The values are those of the
+    channels-first load. `hip-rocmlir-channels-last` sets it on a reader of
+    a channels-last tensor (the load rule, winograd-load).
+
+    `odd_class` allows the odd-class instance (a bias, K % 8 == 0, an odd H
+    or W) for a conv whose input and output are channels-first; without it
+    such a conv runs the general instance. A channels-last input or output
+    with an odd H or W always runs an odd-class instance.
+
+    `input_view` (a bias, a shape in the class, no residual, a channels-first
+    output) says `input` is the source of a 2x view and the conv reads
+    the view in place, without the view ever being stored: "d2s", the conv's
+    input is the DepthToSpace (blocksize 2, DCR) of `input`
+    [N, 4 C, H / 2, W / 2]; "up2", it is the nearest 2x upsample
+    (`out[y, x] = in[y / 2, x / 2]`) of `input` [N, C, H / 2, W / 2]. The
+    values are those of the conv on the stored view. `hip-winograd-conv` sets
+    it (view-read). `getConvInputShape` is the conv input's [N, C, H, W].
+    With "d2s", `input_nhwc` (C % 8 == 0) says the source is stored
+    channels-last, [N, H / 2, W / 2, 4 C]: the 8 channels of a tile position
+    are then one vector load. `hip-rocmlir-channels-last` sets it
+    (winograd-view-load).
+
     Attributes:
     - activation: "none", "relu" or "leaky_relu" (before the residual add)
     - alpha: the LeakyRelu slope (unused otherwise)
@@ -1014,7 +1047,11 @@ def Hip_WinogradConvOp : Hip_DpsOp_AutoReify<
     DefaultValuedAttr<BoolAttr, "false">:$shape_class,
     DefaultValuedAttr<F64Attr, "1.0">:$post_scale,
     DefaultValuedAttr<StrAttr, "\"none\"">:$post_activation,
-    DefaultValuedAttr<F64Attr, "0.0">:$post_alpha
+    DefaultValuedAttr<F64Attr, "0.0">:$post_alpha,
+    DefaultValuedAttr<BoolAttr, "false">:$output_nhwc,
+    DefaultValuedAttr<BoolAttr, "false">:$input_nhwc,
+    DefaultValuedAttr<StrAttr, "\"none\"">:$input_view,
+    DefaultValuedAttr<BoolAttr, "false">:$odd_class
   );
 
   let assemblyFormat = [{
@@ -1044,7 +1081,9 @@ def Hip_WinogradConvOp : Hip_DpsOp_AutoReify<
             /*input_guard_bytes=*/nullptr, /*shape_class=*/nullptr,
             $_builder.getF64FloatAttr(post_scale),
             $_builder.getStringAttr(post_activation),
-            $_builder.getF64FloatAttr(post_alpha));
+            $_builder.getF64FloatAttr(post_alpha), /*output_nhwc=*/nullptr,
+            /*input_nhwc=*/nullptr, /*input_view=*/nullptr,
+            /*odd_class=*/nullptr);
     }]>
   ];
 
@@ -1064,6 +1103,19 @@ def Hip_WinogradConvOp : Hip_DpsOp_AutoReify<
                                 int64_t k) {
       return hasBias && h % 2 == 0 && w % 2 == 0 && k % 8 == 0;
     }
+
+    /// The class of the channels-last store and load instances: a bias and
+    /// K a multiple of 8. An even H and W run the shape-class or residual
+    /// instances, an odd H or W the odd-class ones (no residual, no view
+    /// read: those need `isResidualClass`). The runtime checks the same
+    /// (hip_winograd_shape_class, hip_winograd_odd_class).
+    static bool isLayoutClass(bool hasBias, int64_t k) {
+      return hasBias && k % 8 == 0;
+    }
+
+    /// The conv input's [N, C, H, W], however `input` stores it
+    /// (`input_nhwc`) and whichever view of `input` it is (`input_view`).
+    ::llvm::SmallVector<int64_t, 4> getConvInputShape();
   }];
 }
 
