@@ -6,10 +6,12 @@
 // GPU-free checks of resolveRocMlirSettings: the provider options rocmlir and
 // rocmlir_autotune override HIPDNN_EP_ROCMLIR and HIPDNN_EP_ROCMLIR_AUTOTUNE,
 // which override the defaults (rocMLIR off; LUT + quick). Also checks the
-// autotune space and LUT decision derived from the resolved settings.
+// autotune space and LUT decision derived from the resolved settings, and which
+// problem cache directory counts as named by the user.
 
 #include "hip/Compiler/RocMlir/RocMlirArtifactTarget.h"
 #include "hip/Compiler/RocMlir/RocMlirAutotune.h"
+#include "hip/Compiler/RocMlir/RocMlirProblemCache.h"
 #include "llvm/Support/raw_ostream.h"
 #include <cstdlib>
 #include <optional>
@@ -147,11 +149,34 @@ void testAutotune() {
   setEnv("HIPDNN_EP_ROCMLIR_AUTOTUNE", nullptr);
 }
 
+// Exhaustive tuning reuses the rows of a cache directory only when the user
+// named it: the default file also holds the winners of quick sessions.
+void testProblemCacheDir() {
+  setEnv("HIPDNN_EP_ROCMLIR_PROBLEM_CACHE_DIR", nullptr);
+  mlir::hip::ProblemCacheRwSetting cache =
+      mlir::hip::resolveProblemCacheRw("gfx1151", std::nullopt);
+  check(!cache.path.empty() && !cache.userDir,
+        "no cache directory set: the default file, not named by the user");
+
+  setEnv("HIPDNN_EP_ROCMLIR_PROBLEM_CACHE_DIR", "sweep");
+  cache = mlir::hip::resolveProblemCacheRw("gfx1151", std::nullopt);
+  check(cache.userDir && llvm::StringRef(cache.path).starts_with("sweep") &&
+            llvm::StringRef(cache.path)
+                .ends_with("rocmlir_problem_cache_gfx1151.json"),
+        "HIPDNN_EP_ROCMLIR_PROBLEM_CACHE_DIR: the user's directory");
+
+  cache = mlir::hip::resolveProblemCacheRw("gfx1151", std::string("0"));
+  check(cache.path.empty() && !cache.userDir,
+        "the cache switched off names no directory");
+  setEnv("HIPDNN_EP_ROCMLIR_PROBLEM_CACHE_DIR", nullptr);
+}
+
 } // namespace
 
 int main() {
   testEnable();
   testAutotune();
+  testProblemCacheDir();
   if (g_failures) {
     llvm::errs() << g_failures << " check(s) failed\n";
     return 1;

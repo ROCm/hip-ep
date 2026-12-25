@@ -83,7 +83,8 @@ which is empty when rocMLIR was off, the arch with an
 `HIP_ROCMLIR_SKIP_BENCHMARKING` compiled the default perfConfig (`gfx1151`).
 There is no `+lut=` fingerprint. A non-empty `rocmlir_autotune` /
 `HIPDNN_EP_ROCMLIR_AUTOTUNE` skips the shipped `tools/problem-cache/lut/*.fb`
-and the external problem-cache JSON, so every problem is searched; when it is
+and the external problem-cache JSON, so every problem is searched (except in a
+cumulative exhaustive sweep, below); when it is
 unset, the lookup order is the shipped table, the winner already found in this
 compile, the external JSON, then the search. Either table answers only for an
 identical problem string. A miss borrows the nearest measured tile of the same
@@ -94,7 +95,12 @@ the artifact suffix does not record it. The external problem-cache JSON is on
 by default in both binaries. It is one generated file per GPU arch,
 `rocmlir_problem_cache_<arch>.json`, in `HIPDNN_EP_ROCMLIR_PROBLEM_CACHE_DIR`
 or, when that is unset, in `hipep/` under the user cache directory, and the
-compile's search winners are merged back into it. The switch only turns it on
+compile's search winners are merged back into it. With
+`HIPDNN_EP_ROCMLIR_AUTOTUNE=exhaustive` and that variable set, the rows of the
+file answer for the identical problem string and only the other problems are
+searched, so a sweep over many models searches each problem once. A row does
+not record the space it was found in: use a directory that holds exhaustive
+winners only. The switch only turns it on
 or off and never names a file: `0`, `false`, `off` or `no` turn it off, and
 any other value (an empty one too) leaves it on with a warning. The provider
 reads it from `HIPDNN_EP_ROCMLIR_PROBLEM_CACHE_RW`; `hip-rocmlir-compiler`

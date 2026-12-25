@@ -951,10 +951,15 @@ bool CompilerDriver::runMLIRPasses(
       // this session's winners, the file, then the search. When
       // rocmlir_autotune / HIPDNN_EP_ROCMLIR_AUTOTUNE names a space the
       // shipped LUT and the file are not read for hits: the search runs and
-      // its winners overwrite the file's rows for those problems.
+      // its winners overwrite the file's rows for those problems. The
+      // exhaustive space with a directory the user named reads the file, so
+      // that a sweep over many models searches each problem once.
       if (!problemCacheRw.empty()) {
         autotuneOpts.problemCachePath = problemCacheRw;
         autotuneOpts.problemCacheRewrite = true;
+        autotuneOpts.problemCacheReuse =
+            problemCacheSetting.userDir &&
+            autotuneSpace == mlir::hip::AutotuneSpace::Exhaustive;
       }
       autotuneOpts.tuningTypeProvided =
           mlir::hip::rocMlirTuningTypeProvided(rocMlir);
