@@ -410,9 +410,38 @@ __global__ void reduce_float_small_kernel(const T* __restrict__ x,
   y[idx] = ReduceElem<T>::store(s / denom);
 }
 
+// Short contiguous rows of 9 to 32 elements: a group of the next power of two
+// >= R lanes per output, one element per lane, summed with shuffles. With one
+// thread per output (above) the lanes of a wave read R elements apart from each
+// other; for deformable attention's [.., 300, 16] sums that was 43 % slower than
+// a block per output, and the lane groups are faster than both. `group` divides
+// the wave, so a group never straddles two waves.
+template <typename T>
+__global__ void __launch_bounds__(256)
+reduce_float_small_lanes_kernel(const T* __restrict__ x, T* __restrict__ y,
+                                int64_t R, int group,
+                                int64_t num_output_elements, float denom) {
+  const int lane = threadIdx.x % group;
+  const int64_t groups_per_grid =
+      static_cast<int64_t>(gridDim.x) * (blockDim.x / group);
+  for (int64_t idx = static_cast<int64_t>(blockIdx.x) * (blockDim.x / group) +
+                     threadIdx.x / group;
+       idx < num_output_elements; idx += groups_per_grid) {
+    float v = lane < R ? ReduceElem<T>::load(x[idx * R + lane]) : 0.f;
+    for (int offset = group / 2; offset > 0; offset >>= 1)
+      v += __shfl_xor(v, offset, group);
+    if (lane == 0)
+      y[idx] = ReduceElem<T>::store(v / denom);
+  }
+}
+
 namespace {
 
 constexpr int64_t kReduceSmallRows = 32;
+// Up to this many elements one thread per output measured faster than the lane
+// groups on gfx1151 (maptr's [48, 32, 20000, 8], fp16: 22.9 against 25.8 ms for
+// the whole model).
+constexpr int64_t kReduceSmallRowPerThreadMax = 8;
 // Rows reduce: split a row across blocks only when there are fewer rows than
 // this, into at most kReduceTargetBlocks blocks overall and chunks of at least
 // kReduceMinChunk elements (smaller chunks do not amortize the second pass).
@@ -609,6 +638,18 @@ int launch_float_reduce(hipStream_t stream, const void* data, void* output,
     return dispatch_reduce_strided<T>(stream, x, y, outer, R, inner, denom);
   if (R <= kReduceSmallRows) {
     const int64_t n = outer;
+    if (R > kReduceSmallRowPerThreadMax) {
+      int group = 1;
+      while (group < R)
+        group <<= 1;
+      const int64_t per_block = 256 / group;
+      const int64_t blocks =
+          std::min<int64_t>((n + per_block - 1) / per_block, int64_t{1} << 20);
+      hipLaunchKernelGGL(HIP_KERNEL_NAME(reduce_float_small_lanes_kernel<T>),
+                         dim3(static_cast<unsigned>(blocks)), dim3(256), 0,
+                         stream, x, y, R, group, n, denom);
+      return 0;
+    }
     hipLaunchKernelGGL(HIP_KERNEL_NAME(reduce_float_small_kernel<T>),
                        dim3(static_cast<unsigned>((n + 255) / 256)), dim3(256),
                        0, stream, x, y, R, n, denom);

@@ -31,18 +31,19 @@ def _make_scatter_elements_model(
     upd_shape: list[int],
     axis: int,
     idx_dtype: np.dtype,
+    dtype: np.dtype = np.float32,
 ):
     data = helper.make_tensor_value_info(
-        "data", np_to_onnx_type(np.float32), list(data_shape)
+        "data", np_to_onnx_type(dtype), list(data_shape)
     )
     indices = helper.make_tensor_value_info(
         "indices", np_to_onnx_type(idx_dtype), list(upd_shape)
     )
     updates = helper.make_tensor_value_info(
-        "updates", np_to_onnx_type(np.float32), list(upd_shape)
+        "updates", np_to_onnx_type(dtype), list(upd_shape)
     )
     out = helper.make_tensor_value_info(
-        "output", np_to_onnx_type(np.float32), list(data_shape)
+        "output", np_to_onnx_type(dtype), list(data_shape)
     )
     node = helper.make_node(
         "ScatterElements",
@@ -94,3 +95,41 @@ class TestScatterElements:
         )
         actual, expected = model_runner.run_sample(model, [data, indices, updates])
         compare_outputs(actual, expected, atol=0)
+
+
+@pytest.mark.parametrize("dtype", [np.float32, np.float16], ids=["fp32", "fp16"])
+def test_scatter_elements_add_duplicate_rows(model_runner, dtype):
+    """reduction='add' with many updates per target, the LSS splat pattern of
+    maptrv2_lss_bev_decoder: every column of an update row goes to the same
+    data row (indices = a column vector broadcast over the 256 columns), and
+    most rows land on a few targets. fp32 output buffers on the device take the
+    hardware float atomic add, and fp16 accumulates in an fp32 workspace. The
+    sum order is not fixed, so compare with a tolerance; the fp16 reference
+    rounds every partial sum to half, so its tolerance is wider."""
+    rows, cols, targets = 3000, 256, 64
+    rng = np.random.default_rng(71)
+    col = rng.integers(0, targets, (rows, 1))
+    col[: rows // 2] = targets - 1  # heavy contention on one row
+    indices = np.broadcast_to(col, (rows, cols)).astype(np.int64)
+    data = rng.uniform(-1, 1, (targets, cols)).astype(dtype)
+    updates = rng.uniform(-1, 1, (rows, cols)).astype(dtype)
+    model = _make_scatter_elements_model(
+        [targets, cols], [rows, cols], 0, np.int64, dtype
+    )
+    model.graph.node[0].attribute.append(helper.make_attribute("reduction", "add"))
+    model.opset_import[0].version = max(model.opset_import[0].version, 18)
+    if dtype == np.float16:
+        # ORT CPU has no fp16 ScatterElements add, so run only the EP and
+        # compare to an fp64 sum.
+        sub = model_runner._next_subdir()
+        path = sub / "model.onnx"
+        path.write_bytes(model.SerializeToString())
+        actual = model_runner.backend.run(str(path), [data, indices, updates])
+        exact = data.astype(np.float64)
+        np.add.at(exact, col[:, 0], updates.astype(np.float64))
+        np.testing.assert_allclose(
+            np.asarray(actual[0]).astype(np.float64), exact, atol=0.1, rtol=2e-3
+        )
+    else:
+        actual, expected = model_runner.run_sample(model, [data, indices, updates])
+        compare_outputs(actual, expected, atol=1e-3, rtol=1e-4)
