@@ -331,8 +331,9 @@ the constant index instead of a data pointer (see
 
 **Runtime**:
 
-1. `inference_init` memory-maps each disk-resident source file read-only; no
-   GPU memory is allocated for it and `hipdnn_ep_constant_get` returns null.
+1. `inference_init` memory-maps only the byte range of each disk-resident
+   constant in its source file, read-only; no GPU memory is allocated for it
+   and `hipdnn_ep_constant_get` returns null.
 2. Each gather reads the indices back to the host, prefetches and copies the
    selected rows from the mapping into pinned staging memory (out-of-range
    indices produce zero rows), and uploads only those rows.

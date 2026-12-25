@@ -28,8 +28,8 @@
 #include "op_state.h"
 
 struct DiskConstant {
-  const uint8_t *data; // table start inside the read-only file `view`
-  void *view;
+  const uint8_t *data; // table start inside `view`
+  void *view; // read-only map of the table's file range, start aligned down
   size_t view_size;
   int64_t size;
   char *path; // the mapped file, owned

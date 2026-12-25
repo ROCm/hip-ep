@@ -297,8 +297,9 @@ pointer:
   `wrap_gather_block_quantized`.
 
 `constant_index` is the constant's `globalIndex` and is a compile-time
-constant. For these entries `inference_init` maps the source file instead of
-uploading it, and `hipdnn_ep_constant_get` returns null. See
+constant. For these entries `inference_init` maps the constant's byte range in
+the source file instead of uploading it, and `hipdnn_ep_constant_get` returns
+null. See
 [constant-handling-design.md](constant-handling-design.md#disk-resident-gather-tables)
 for selection and the runtime read path.
 
@@ -368,7 +369,7 @@ regenerated to pick up the status checks.
 
 | Consumer | Fields used | How |
 |----------|-------------|-----|
-| Runtime (`inference_init`) | `constants_filename`, `constants[i].offset`, `constants[i].disk_resident` | Reads `__metadata_blob`; opens constants file via `fs`; indexes into blob by offset; maps disk-resident sources |
+| Runtime (`inference_init`) | `constants_filename`, `constants[i].offset`, `constants[i].disk_resident` | Reads `__metadata_blob`; opens constants file via `fs`; indexes into blob by offset; maps the byte ranges of disk-resident constants |
 | Any caller | all | Reads `__metadata_json` via `inference_get_metadata_json()` |
 
 ---
