@@ -36,20 +36,39 @@ isInverseTransposePair(mlir::PatternRewriter &, mlir::PDLResultList &,
   if (secondPerm != mlir::invertPermutationVector(firstPerm))
     return mlir::failure();
 
-  // The replacement keeps the second transpose's result type, so the type
-  // entering the first one has to be exactly that.
-  return mlir::success(second->getResult(0).getType() ==
-                       first.getInput().getType());
+  // The rebuilt op writes into the second transpose's init, so its element
+  // type is already right even when the op converts (hip.cast, hip.isnan).
+  // What has to close the loop is the shape entering the first transpose.
+  auto inputType =
+      mlir::cast<mlir::RankedTensorType>(first.getInput().getType());
+  auto resultType =
+      mlir::cast<mlir::RankedTensorType>(second->getResult(0).getType());
+  return mlir::success(inputType.getShape() == resultType.getShape() &&
+                       inputType.getEncoding() == resultType.getEncoding());
 }
 
 /// op computes each output element only from the input element at the same
 /// index and has no axis-dependent attributes, so it commutes with any
 /// transpose
+///
+/// The pattern only matches ops with an input and an init, so the ops with an
+/// extra operand (a broadcast bias, say) never get here with it present.
+/// Binary elementwise ops are left out for the same reason: their other
+/// operand would also have to be transposed.
 mlir::LogicalResult isPerElementOp(mlir::PatternRewriter &,
                                    mlir::PDLResultList &,
                                    llvm::ArrayRef<mlir::PDLValue> args) {
   return mlir::success(
-      mlir::isa<mlir::hip::GeluOp>(args[0].dyn_cast<mlir::Operation *>()));
+      mlir::isa<mlir::hip::GeluOp, mlir::hip::FastGeluOp, mlir::hip::SiluOp,
+                mlir::hip::SwishOp, mlir::hip::SigmoidOp, mlir::hip::TanhOp,
+                mlir::hip::SoftplusOp, mlir::hip::LeakyReluOp,
+                mlir::hip::ReciprocalOp, mlir::hip::SqrtOp, mlir::hip::PowOp,
+                mlir::hip::ExpOp, mlir::hip::LogOp, mlir::hip::AbsOp,
+                mlir::hip::NegOp, mlir::hip::SignOp, mlir::hip::ErfOp,
+                mlir::hip::SinOp, mlir::hip::CosOp, mlir::hip::AtanOp,
+                mlir::hip::CeilOp, mlir::hip::FloorOp, mlir::hip::RoundOp,
+                mlir::hip::NotOp, mlir::hip::BitwiseNotOp, mlir::hip::IsNaNOp,
+                mlir::hip::CastOp>(args[0].dyn_cast<mlir::Operation *>()));
 }
 
 mlir::LogicalResult rebuildOnInput(mlir::PatternRewriter &rewriter,

@@ -30,6 +30,7 @@ The generated model ABI uses `inference_compute(state, inputs)`. Graph outputs a
 | HIP dialect | `include/hip/Dialect/`, `lib/Dialect/` |
 | HIP-to-LLVM lowering | `lib/Conversion/HipToLLVM/` |
 | Compiler pipeline and driver | `lib/Dialect/Hip/Transforms/Pipelines.cpp`, `lib/Compiler/` |
+| rocMLIR flow passes and pipelines | `lib/RocMlir/`, `include/hip/RocMlir/` |
 | Runtime | `lib/Runtime/` |
 | Custom HIP kernels | `lib/Runtime/Kernels/` |
 | ONNX Runtime / MorphiZen integration | `backend-mlir-compiler/`, `morphizen/` |

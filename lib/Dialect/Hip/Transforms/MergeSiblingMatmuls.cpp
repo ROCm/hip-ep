@@ -68,12 +68,11 @@
 // repeated reshapes of one tensor). A group needs at least min-siblings
 // members.
 
-#include "KernelOutline.h"
-#include "RocMlirFusionPredicates.h"
-
 #include "hip/Conversion/HipToTosa/HipToTosaLegality.h"
 #include "hip/Dialect/Hip/IR/HipConstantData.h"
 #include "hip/Dialect/Hip/IR/HipDialect.h"
+#include "hip/Dialect/Hip/Transforms/FusionAnchor.h"
+#include "hip/Dialect/Hip/Transforms/FusionPredicates.h"
 #include "hip/Dialect/Hip/Transforms/Passes.h"
 
 #include "mlir/Dialect/Func/IR/FuncOps.h"

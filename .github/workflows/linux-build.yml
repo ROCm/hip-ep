@@ -46,7 +46,7 @@ env:
   # Space-separated microsoft/onnxruntime-genai PR numbers fetched from
   # pull/<n>.diff and applied on top of v<OGA_VERSION>. Part of the OGA cache
   # key. Remove a PR once it lands in the pinned OGA release.
-  OGA_PR_PATCHES: "3109 3032 3098 3118"
+  OGA_PR_PATCHES: "3109 3032 3098 3118 3097 3085"
   # The GPU archs the artifact targets. CI runners have no GPU, so they are passed
   # explicitly (build.py auto-detects from /sys on a real GPU host).
   HIP_ARCHITECTURES: "gfx11-generic;gfx12-generic"
@@ -415,6 +415,14 @@ jobs:
           THEROCK="$BUILD/_therock"
           export LD_LIBRARY_PATH="${THEROCK}/lib:${LD_LIBRARY_PATH:-}"
           ctest --test-dir "$BUILD" -C Release -R '^HipGpuElfContract$' --output-on-failure
+
+      - name: Run the lowered pool-domain CPU probe
+        run: |
+          set -euo pipefail
+          BUILD="${{ runner.workspace }}/build/$(basename "$PWD")"
+          export LD_LIBRARY_PATH="$BUILD/_therock/lib:${LD_LIBRARY_PATH:-}"
+          lit -av --param=build_mode=Release --param=require_pool_domain_probe=1 \
+            --filter='hip-pool-domain-capacity\.mlir$' "$BUILD/test/lit"
 
       # -----------------------------------------------------------------------
       # OGA (onnxruntime-genai) for model_benchmark and engine_benchmark: a
