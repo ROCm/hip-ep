@@ -42,6 +42,14 @@ std::unique_ptr<mlir::Pass> createExternalizeConstantsPass(
     morphizen::FileSystem *fs, int64_t minNumElements,
     bool skipConstantData = false, bool qmoeExpertOffload = true);
 
+/// Creates onnx-fp16-compute for the production EP path. Supplying
+/// \p allowMemorySources = true authorizes reading process-local ORT
+/// memory-address constant carriers (location "*/_ORT_MEM_ADDR_/*") while
+/// their backing storage is live. The generated no-arg overload rejects
+/// memory-address carriers so offline tools such as hip-mlir-opt cannot
+/// dereference untrusted addresses.
+std::unique_ptr<mlir::Pass> createOnnxFp16ComputePass(bool allowMemorySources);
+
 /// convert-hip-to-llvm with the lowerings of the compiler backends this build
 /// includes (lib/Dialect/Hip/Transforms/Pipelines.cpp); the registered pass.
 std::unique_ptr<mlir::Pass> createConvertHipToLLVMWithBackendsPass();

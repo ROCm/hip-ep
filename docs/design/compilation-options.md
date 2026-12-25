@@ -34,7 +34,7 @@ Callers may pass `NULL` for `options_json` to accept all defaults when using the
 | `resolve_pool_domain_conflicts` | `bool` | `true` | Protect caller pools across outlined calls in the built-in pipelines. The EP provider option `resolve_pool_domain_conflicts=0` disables this for diagnosis only. The old plan can produce incorrect results. The EP rejects cached or exported models with a missing or mismatched setting; recompile them with the current setting. |
 | `skip_called_value_propagation` | `bool` | `false` | Leave LLVM's CalledValuePropagation out of the `opt_level` pipeline. The pass only annotates indirect calls, and its solver is slow on one very large function of direct calls; ggml splits (`lib/Frontend/Ggml/SplitCompiler.cpp`) set it. |
 | `constants_file` | `string` | `"constants.bin"` | Filename (relative to the `FileSystem` root) where constant weight data is written during compilation and read back at `inference_init` time. See [constant-handling-design.md](constant-handling-design.md). |
-| `rocmlir` | `RocMlirSelection` table | absent | The session's resolved rocMLIR selection (`enabled`, `autotune`, `autotune_from_option`). Absent: resolved from `HIPDNN_EP_ROCMLIR` / `HIPDNN_EP_ROCMLIR_AUTOTUNE`. See [rocMLIR selection](#rocmlir-selection). |
+| `rocmlir` | `RocMlirSelection` table | absent | The session's resolved rocMLIR selection (`enabled`, `autotune`, `autotune_from_option`, `precision`). Absent: resolved from `HIPDNN_EP_ROCMLIR` / `HIPDNN_EP_ROCMLIR_AUTOTUNE` / `HIPDNN_EP_ROCMLIR_PRECISION`. See [rocMLIR selection](#rocmlir-selection). |
 | `qmoe_expert_offload` | `bool` | `true` | With `skip_constant_data`, the fc1 / fc2 expert tables of every eligible QMoE stay on disk and the runtime serves them through the expert cache: all resident on the GPU when they fit in free memory, otherwise from a GPU slot cache. The EP sets it from the provider option `qmoe_expert_offload` (default on; `0`, `false`, `off`, `no` turn it off, which keeps the expert tables in the GPU constants like any other weight). At run time the provider option `qmoe_expert_gpu_budget_mb` replaces the free device memory budget; with `residency_budget_mb` set, the expert budget is also capped at that process limit's remaining bytes minus 1 GiB, or at all of the remaining bytes when the 1 GiB margin would leave no room for one pool of `num_experts` slots. When a later device allocation fails, the runtime frees a slot pool that the running QMoE does not use and rebuilds it smaller. With the slot cache, each node whose expert tables fit in the DDR budget keeps a pinned host copy of them: an expert is read from the file on its first miss and later misses are copied from that copy. The copies are pinned by a background thread, node by node, so the first calls do not wait for them (nodes not pinned yet read the file). The provider option `qmoe_expert_ddr_budget_mb` sets the DDR budget and `0` turns the copy off; by default it is the available physical memory after the slot pools are allocated, minus the larger of 4 GiB and a quarter of physical memory. Neither budget limits the OS file cache. |
 | `output_mode` | `OutputMode` enum | `LLVM_IR` | Per-model artifact format. `LLVM_IR` (default) emits OS-portable LLVM IR (serialized as `.bc`), JIT-loaded in-process by `LlvmIrJit`. `NATIVE` emits a per-OS native `.dll`/`.so` (runtime merged at producer time, linked via `DLLLinker`) loaded via `morphizen::Plugin` (`LoadLibrary`/`dlopen`). `NATIVE` requires the CMake option `HIPDNN_EP_ENABLE_NATIVE_ARTIFACTS` (default `OFF`). See [native-vs-ir-comparison.md](../native-vs-ir-comparison.md). |
 
@@ -68,20 +68,33 @@ this field; the `hip-compiler` CLI exposes it as `--mode {LLVM_IR,NATIVE}`.
 
 ### rocMLIR selection
 
-Two EP provider options pick the rocMLIR path and its tuning mode per session.
+Three EP provider options pick the rocMLIR path, its tuning mode and its compute precision per session.
 Each overrides an env var, which keeps working for runs without the option.
 
 | Provider option | Env var | Values | Default |
 |-----------------|---------|--------|---------|
 | `rocmlir` | `HIPDNN_EP_ROCMLIR` | `""`, `0`, `false`, `off`, `no` (any case) are off; any other value is on | off (hipBLASLt/hipDNN/HIP library path) |
 | `rocmlir_autotune` | `HIPDNN_EP_ROCMLIR_AUTOTUNE` | `""`: consult the shipped problem-cache LUT, tune the quick space on a miss. `quick`, `full`, `exhaustive`: skip the LUT and tune that space. Anything else warns and tunes quick (still skipping the LUT). | `""` |
+| `rocmlir_precision` | `HIPDNN_EP_ROCMLIR_PRECISION` | `fp32` or `""`: compute as the model says. `fp16` (any case): run an fp32 model's Conv, ConvTranspose, MatMul and Gemm, and the pointwise ops between them, in f16 with f32 accumulation (pass `onnx-fp16-compute`); graph inputs and outputs stay f32. Anything else warns and stays fp32. | `fp32` |
 
-Precedence, the same for both keys: **provider option > env var > built-in
+Precedence, the same for all keys: **provider option > env var > built-in
 default**. An option that is present wins even when its value is empty, so
 `rocmlir_autotune` set to `""` selects LUT + quick whatever
 `HIPDNN_EP_ROCMLIR_AUTOTUNE` says. `HIP_ROCMLIR_SKIP_BENCHMARKING` still turns
-tuning off under either spelling. `rocmlir_autotune` has no effect unless
+tuning off under either spelling. `rocmlir_autotune` and `rocmlir_precision` have no effect unless
 rocMLIR is on.
+
+`rocmlir_precision=fp16` is opt-in and per model: it trades accuracy for speed
+and the user must validate the model. Weights are folded to f16 constants at
+compile time, softmax, normalization and reduction ops stay f32, a model with
+f16/bf16 tensors, or with a quantization op other than QuantizeLinear /
+DequantizeLinear, is left untouched, and the artifact key gains `+fp16`. A
+model with QuantizeLinear / DequantizeLinear keeps its int8 path as it is: the
+Q/DQ ops and every op next to them stay f32, and the fp32 anchors elsewhere
+convert only in float regions (the ops between those neighbours) whose
+estimated saving is at least twice the cost of their casts (and at least
+50 us) and, together, at least 2% of the function's estimated time, so a small
+float tail stays f32.
 
 Three env vars switch parts of the rocMLIR kernel plan, to compare a part
 with the HIP kernels it replaces. They have no provider option, and each adds
@@ -94,10 +107,10 @@ is not reused.
 | `HIPDNN_EP_ROCMLIR_NO_ATTENTION=1` | No rocMLIR attention kernel: every `hip.multi_head_attention` runs on the HIP runtime kernel, and an attention that arrives as separate ops keeps its two matmul kernels and its softmax. | `+no-attention` |
 | `HIPDNN_EP_ROCMLIR_FORCE_ATTENTION=1` | A rocMLIR attention kernel for every attention in pieces a kernel can take, also where the fusion would decline it because the kernel does not pay on the device (see [rocmlir-fusion.md](rocmlir-fusion.md#when-an-attention-kernel-pays)). A `hip.multi_head_attention` that a kernel supports is taken without it. For measurements. `HIPDNN_EP_ROCMLIR_NO_ATTENTION` wins over it. | `+force-attention` |
 
-The level-1 pass resolves both provider options once per session
+The level-1 pass resolves the provider options once per session
 (`hip::compiler::resolveRocMlirSettings`) and sends the result to the compiler
 as the `rocmlir` table of `CompilationOptions` (`enabled`, `autotune`,
-`autotune_from_option`). The same resolved values choose the rocMLIR pipeline,
+`autotune_from_option`, `precision`). The same resolved values choose the rocMLIR pipeline,
 the autotune space and the LUT decision, and key the artifact through
 `Metadata.rocmlir_arch` (for example `gfx1151+autotune=quick`; see
 [compiler-runtime-contract.md](compiler-runtime-contract.md)). The custom op

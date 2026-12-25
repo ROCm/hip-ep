@@ -236,11 +236,39 @@ void testArtifactTargetFromOptions() {
            "no options: the env vars decide");
   setEnv("HIPDNN_EP_ROCMLIR", nullptr);
   setEnv("HIPDNN_EP_ROCMLIR_AUTOTUNE", nullptr);
+
+  // fp16 compute is a different artifact; fp32 keeps today's key.
+  expectEq(rocMlirArtifactTargetFor(resolveRocMlirSettings(std::string("1"),
+                                                           std::nullopt,
+                                                           std::string("fp16")),
+                                    &twentyCU),
+           "gfx9999+autotune=quick+cu=20+fp16",
+           "rocmlir_precision=fp16 adds +fp16 to the target");
+  expectEq(rocMlirArtifactTargetFor(resolveRocMlirSettings(std::string("1"),
+                                                           std::nullopt,
+                                                           std::string("fp32")),
+                                    &twentyCU),
+           "gfx9999+autotune=quick+cu=20",
+           "rocmlir_precision=fp32 leaves the target unchanged");
+  expectEq(rocMlirArtifactTargetFor(resolveRocMlirSettings(std::string("0"),
+                                                           std::nullopt,
+                                                           std::string("fp16")),
+                                    &twentyCU),
+           "", "fp16 precision with rocMLIR off keeps the empty target");
+  setEnv("HIPDNN_EP_DEMOTE_F64", "0");
+  expectEq(rocMlirArtifactTargetFor(resolveRocMlirSettings(std::string("1"),
+                                                           std::nullopt,
+                                                           std::string("fp16")),
+                                    &twentyCU),
+           "gfx9999+autotune=quick+cu=20+fp16+no-demote-f64",
+           "rocmlir_precision=fp16 composes with HIPDNN_EP_DEMOTE_F64=0");
+  setEnv("HIPDNN_EP_DEMOTE_F64", nullptr);
 }
 
 } // namespace
 
 int main() {
+  setEnv("HIPDNN_EP_ROCMLIR_PRECISION", nullptr);
   testSelectNumCU();
   testResolveNumCU();
   testArtifactTarget();

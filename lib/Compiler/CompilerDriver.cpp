@@ -95,6 +95,7 @@ rocMlirSettingsFor(const mlir::hip::CompilationOptionsT &options) {
   settings.enabled = options.rocmlir->enabled;
   settings.autotune = options.rocmlir->autotune;
   settings.autotuneFromOption = options.rocmlir->autotune_from_option;
+  settings.precision = options.rocmlir->precision;
   return settings;
 }
 
@@ -226,7 +227,8 @@ bool winogradRequested(llvm::StringRef arch) {
 
 RocMlirSettings
 resolveRocMlirSettings(const std::optional<std::string> &rocmlirOption,
-                       const std::optional<std::string> &autotuneOption) {
+                       const std::optional<std::string> &autotuneOption,
+                       const std::optional<std::string> &precisionOption) {
   // hip_get_env, not std::getenv: this code is linked into the static-CRT EP
   // DLL, which cannot see host-process env vars otherwise.
   RocMlirSettings settings;
@@ -235,6 +237,15 @@ resolveRocMlirSettings(const std::optional<std::string> &rocmlirOption,
   settings.autotuneFromOption = autotuneOption.has_value();
   settings.autotune =
       autotuneOption ? *autotuneOption : hip_get_env(kRocMlirAutotuneEnv);
+  const std::string precision =
+      llvm::StringRef(precisionOption ? *precisionOption
+                                      : hip_get_env(kRocMlirPrecisionEnv))
+          .lower();
+  if (precision == "fp16")
+    settings.precision = precision;
+  else if (!precision.empty() && precision != "fp32")
+    llvm::errs() << "[CompilerDriver] ignoring " << kRocMlirPrecisionOption
+                 << "='" << precision << "': expected 'fp32' or 'fp16'\n";
   return settings;
 }
 
@@ -298,6 +309,9 @@ std::string rocMlirArtifactTargetFor(const RocMlirSettings &settings,
     // different artifact.
     if (!target.empty() && winogradRequested(mlir::hip::resolveRocMlirArch()))
       target += "+winograd";
+    // fp16 compute changes every kernel, so it is a different artifact.
+    if (!target.empty() && settings.precision == "fp16")
+      target += "+fp16";
     if (!target.empty() && !demoteF64Enabled())
       target += "+no-demote-f64";
     return target;
@@ -644,7 +658,9 @@ bool CompilerDriver::runMLIRPasses(
 
     {
       mlir::PassManager headPm(module.getContext());
-      mlir::hip::buildOnnxToHipPipelineHead(headPm, demoteF64Enabled());
+      mlir::hip::buildOnnxToHipPipelineHead(
+          headPm, demoteF64Enabled(), rocMlir.precision == "fp16",
+          /*allowMemorySources=*/fileSystem_ != nullptr);
       // rocMLIR convolutions run in proportion to their outputs, so here a
       // slice that steps over output positions also becomes the stride of
       // the convolution it reads (the shared head leaves the step).

@@ -127,7 +127,17 @@ void buildGgmlToHipPipeline(OpPassManager &pm,
 /// work between the two -- the rocMLIR path outlines kernels and compiles them
 /// there, which has to happen on tensor-level HIP IR before the tail
 /// bufferizes.
-void buildOnnxToHipPipelineHead(OpPassManager &pm, bool demoteF64 = true);
+///
+/// \p demoteF64 -- demote f64 tensors to f32 inside functions with no f64
+/// boundary (simplify-onnx). On by default.
+/// \p fp16Compute -- run an fp32 graph's compute in f16 (onnx-fp16-compute,
+/// right after the ONNX simplifications). Off by default.
+/// \p allowMemorySources -- authorize onnx-fp16-compute to read process-local
+/// ORT memory-address constant carriers while their backing storage is live
+/// (matching ExternalizeConstants). Off by default.
+void buildOnnxToHipPipelineHead(OpPassManager &pm, bool demoteF64 = true,
+                                bool fp16Compute = false,
+                                bool allowMemorySources = false);
 
 /// Build the pipeline for HIP-dialect tensor IR whose functions already take
 /// the context argument: the folds the ONNX head runs after its conversion,
