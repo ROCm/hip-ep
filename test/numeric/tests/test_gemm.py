@@ -51,7 +51,9 @@ class TestGemm:
         compare_outputs(actual, expected, atol=1e-3)
 
     def test_gemm_lut_row(self, model_runner, monkeypatch, capfd):
-        """An SD 1.5 row of the committed wrap_gemm LUT (lib/Runtime/real/gemm_lut).
+        """An SD 1.5 row of the committed wrap_gemm LUT.
+
+        The tables are lib/Runtime/Kernels/hip/autotune/hipblaslt_gemm/lut.
 
         On a GPU and hipBLASLt build a table was measured on, the problem
         takes the table's algo ("[GEMM_LUT] hit") and matches the CPU. With

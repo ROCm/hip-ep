@@ -3,15 +3,16 @@
  * Licensed under the MIT License.
  */
 
-/* GPU-free checks of wrap_gemm's offline LUT (lib/Runtime/real/gemm_lut.h):
- * the committed tables, compiled from lib/Runtime/real/gemm_lut/lut/*.json by
- * the same configure step that feeds the runtime bitcode, hold only rows
- * wrap_gemm can ask for, each found by its own key, and a table answers only
- * the GPU (arch and CU count) and hipBLASLt build it was measured on.
+/* GPU-free checks of wrap_gemm's offline hipBLASLt LUT through the resolver
+ * that ships in custom_kernels_<arch> (hipblaslt_gemm_lut.cpp), linked here
+ * with every committed lut/<arch>.fb: each table loads, holds only rows
+ * wrap_gemm can ask for, finds each row by its own key, and is selected only
+ * for the GPU (arch and CU count) and hipBLASLt build it was measured on.
  */
-#include "gemm_lut.h"
+#include "hipblaslt_gemm_lut.h"
 
 #include <cstdio>
+#include <cstring>
 #include <set>
 #include <string>
 #include <tuple>
@@ -28,70 +29,99 @@ static int failures = 0;
 
 static void testKernelHash() {
   // FNV-1a test vectors.
-  CHECK(gemmLutKernelHash("", 0) == 0xcbf29ce484222325ULL, "empty string");
-  CHECK(gemmLutKernelHash("a", 1) == 0xaf63dc4c8601ec8cULL, "\"a\"");
-  CHECK(gemmLutKernelHash("foobar", 6) == 0x85944171f73967e8ULL, "\"foobar\"");
+  CHECK(hip_hipblaslt_gemm_lut_kernel_hash("", 0) == 0xcbf29ce484222325ULL,
+        "empty string");
+  CHECK(hip_hipblaslt_gemm_lut_kernel_hash("a", 1) == 0xaf63dc4c8601ec8cULL,
+        "\"a\"");
+  CHECK(hip_hipblaslt_gemm_lut_kernel_hash("foobar", 6) ==
+            0x85944171f73967e8ULL,
+        "\"foobar\"");
 }
 
 static void testTables() {
-#ifdef GEMM_LUT_JSON_COUNT
-  CHECK(kGemmLutTableCount == GEMM_LUT_JSON_COUNT,
-        "every committed lut/*.json became a table");
+  const int count = hip_hipblaslt_gemm_lut_table_count();
+#ifdef GEMM_LUT_FB_COUNT
+  CHECK(count == GEMM_LUT_FB_COUNT, "every committed lut/*.fb loads");
 #endif
-  CHECK(!findGemmLutTable("gfx0", 0, 0, ""), "an unknown build gets no table");
-  for (size_t t = 0; t < kGemmLutTableCount; ++t) {
-    const GemmLutTable &table = kGemmLutTables[t];
-    const std::string arch = table.gpu_arch;
-    const int32_t cu = table.cu_count;
+  HipblasltGemmLutInfo none;
+  CHECK(hip_hipblaslt_gemm_lut_select("gfx0", 0, 0, "", &none) < 0 &&
+            none.rows == 0,
+        "an unknown GPU gets no table");
+  for (int t = 0; t < count; ++t) {
+    HipblasltGemmLutInfo info;
+    CHECK(hip_hipblaslt_gemm_lut_table_info(t, &info), "table info");
+    const std::string arch = info.gpu_arch;
+    const int cu = info.cu_count;
     CHECK(arch.rfind("gfx", 0) == 0 && arch.find(':') == std::string::npos,
           "gpu_arch is a bare gfx name");
     CHECK(cu >= 0, "cu_count is 0 (any) or a CU count");
-    CHECK(table.hipblaslt_version > 0, "hipblaslt_version is set");
-    CHECK(table.hipblaslt_revision[0] != '\0', "hipblaslt_revision is set");
-    CHECK(table.count > 0, "a table has rows");
-    CHECK(findGemmLutTable(table.gpu_arch, cu, table.hipblaslt_version,
-                           table.hipblaslt_revision) == &table,
+    CHECK(info.hipblaslt_version > 0, "hipblaslt_version is set");
+    CHECK(info.hipblaslt_revision[0] != '\0', "hipblaslt_revision is set");
+    CHECK(info.rows > 0, "a table has rows");
+
+    HipblasltGemmLutInfo got;
+    CHECK(hip_hipblaslt_gemm_lut_select(info.gpu_arch, cu,
+                                        info.hipblaslt_version,
+                                        info.hipblaslt_revision, &got) == t,
           "a table is the only one for its GPU and hipBLASLt build");
-    CHECK(!findGemmLutTable(table.gpu_arch, cu, table.hipblaslt_version + 1,
-                            table.hipblaslt_revision),
-          "another hipBLASLt version gets no table");
-    CHECK(!findGemmLutTable(table.gpu_arch, cu, table.hipblaslt_version, ""),
+    CHECK(hip_hipblaslt_gemm_lut_select(info.gpu_arch, cu,
+                                        info.hipblaslt_version + 1,
+                                        info.hipblaslt_revision, &got) < 0 &&
+              got.rows == info.rows,
+          "another hipBLASLt version gets no table, and reports this one");
+    CHECK(hip_hipblaslt_gemm_lut_select(info.gpu_arch, cu,
+                                        info.hipblaslt_version, "", &got) < 0,
           "another hipBLASLt revision gets no table");
-    CHECK(!findGemmLutTable("gfx0", cu, table.hipblaslt_version,
-                            table.hipblaslt_revision),
+    CHECK(hip_hipblaslt_gemm_lut_select("gfx0", cu, info.hipblaslt_version,
+                                        info.hipblaslt_revision, &got) < 0 &&
+              got.rows == 0,
           "another arch gets no table");
     if (cu != 0)
-      CHECK(!findGemmLutTable(table.gpu_arch, cu + 1, table.hipblaslt_version,
-                              table.hipblaslt_revision),
+      CHECK(hip_hipblaslt_gemm_lut_select(info.gpu_arch, cu + 1,
+                                          info.hipblaslt_version,
+                                          info.hipblaslt_revision, &got) < 0 &&
+                got.rows == 0,
             "another CU count gets no table");
-    CHECK(findGemmLutTableAnyBuild(table.gpu_arch, cu) != nullptr,
-          "a table is found for its GPU with any hipBLASLt build");
 
     std::set<std::tuple<int64_t, int64_t, int64_t, int, int, int, int>> keys;
-    for (size_t i = 0; i < table.count; ++i) {
-      const GemmLutRow &r = table.rows[i];
+    for (uint32_t i = 0; i < info.rows; ++i) {
+      HipblasltGemmLutRow r;
+      CHECK(hip_hipblaslt_gemm_lut_row(t, i, &r), "row");
       CHECK(r.m > 0 && r.n > 0 && r.k > 0, "positive M, N, K");
-      CHECK((r.trans_a == 0 || r.trans_a == 1) &&
-                (r.trans_b == 0 || r.trans_b == 1),
-            "transposes are 0 or 1");
       CHECK(r.type_code >= 0 && r.type_code <= 3, "a wrap_gemm typeCode");
-      CHECK(r.bias_epilogue == 0 || (r.bias_epilogue == 1 && r.type_code != 2),
+      CHECK(r.bias == 0 || r.type_code != 2,
             "wrap_gemm has no f64 bias epilogue");
       CHECK(r.solution >= 0, "a hipBLASLt solution index");
-      CHECK(keys.insert({r.m, r.n, r.k, r.trans_a, r.trans_b, r.type_code,
-                         r.bias_epilogue})
+      CHECK(keys.insert(
+                    {r.m, r.n, r.k, r.trans_a, r.trans_b, r.type_code, r.bias})
                 .second,
             "one row per key");
-      CHECK(findGemmLutRow(table, r.m, r.n, r.k, r.trans_a, r.trans_b,
-                           r.type_code, r.bias_epilogue != 0) == &r,
+      int32_t solution = -1;
+      uint64_t hash = 0;
+      CHECK(hip_hipblaslt_gemm_lut_find(t, r.m, r.n, r.k, r.trans_a, r.trans_b,
+                                        r.type_code, r.bias, &solution,
+                                        &hash) &&
+                solution == r.solution && hash == r.kernel_hash,
             "a row is found by its key");
-      CHECK(findGemmLutRow(table, r.m, r.n, r.k, r.trans_a, r.trans_b,
-                           r.type_code, r.bias_epilogue == 0) != &r,
+      const bool other_bias =
+          hip_hipblaslt_gemm_lut_find(t, r.m, r.n, r.k, r.trans_a, r.trans_b,
+                                      r.type_code, !r.bias, &solution, &hash);
+      CHECK(!other_bias || solution != r.solution || hash != r.kernel_hash ||
+                keys.count({r.m, r.n, r.k, r.trans_a, r.trans_b, r.type_code,
+                            !r.bias}),
             "the bias epilogue is part of the key");
     }
-    CHECK(!findGemmLutRow(table, 0, 0, 0, 0, 0, 0, false),
-          "an absent key misses");
+    int32_t solution;
+    uint64_t hash;
+    CHECK(
+        !hip_hipblaslt_gemm_lut_find(t, 0, 0, 0, 0, 0, 0, 0, &solution, &hash),
+        "an absent key misses");
   }
+  int32_t solution;
+  uint64_t hash;
+  CHECK(!hip_hipblaslt_gemm_lut_find(count, 1, 1, 1, 0, 0, 0, 0, &solution,
+                                     &hash),
+        "an invalid table index misses");
 }
 
 int main() {
@@ -101,6 +131,7 @@ int main() {
     std::fprintf(stderr, "%d check(s) failed\n", failures);
     return 1;
   }
-  std::printf("gemm LUT: %zu table(s) ok\n", kGemmLutTableCount);
+  std::printf("gemm LUT: %d table(s) ok\n",
+              hip_hipblaslt_gemm_lut_table_count());
   return 0;
 }

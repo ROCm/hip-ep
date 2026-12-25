@@ -158,149 +158,10 @@ else()
 endif()
 
 # ============================================================================
-# STEP 2b: wrap_gemm offline LUT (real/gemm_lut/README.md)
-# ============================================================================
-# real/gemm_lut/lut/<arch>.json -> gemm_lut_tables.inc, the rows gemm_lut.h
-# looks up, with pure CMake (string(JSON)) so the build needs no Python and no
-# generated source is committed. configure_file(COPYONLY) leaves the file alone
-# when the tables did not change. test/runtime's test-gemm-lut includes the
-# same file through GEMM_LUT_INC_DIR.
-#
-# The runtime takes a table only for the hipBLASLt stamp it carries. When the
-# real runtime is built against THEROCK_DIST, each table's stamp is compared
-# with the SDK's here, so a table that will not apply shows at configure time.
-set(GEMM_LUT_INC_DIR ${CMAKE_CURRENT_BINARY_DIR}/gemm_lut CACHE INTERNAL
-    "Directory of the generated wrap_gemm LUT tables")
-file(GLOB _gemm_lut_jsons CONFIGURE_DEPENDS
-    ${CMAKE_CURRENT_SOURCE_DIR}/real/gemm_lut/lut/*.json)
-list(SORT _gemm_lut_jsons)
-# CONFIGURE_DEPENDS above tracks only the set of files; re-run the configure
-# when a table's contents change too.
-set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS ${_gemm_lut_jsons})
-# The stamp the runtime reads for the linked SDK: hipblasLtGetVersion is
-# MAJOR * 100000 + MINOR * 100 + PATCH and hipblasLtGetGitRevision the
-# stringized HIPBLASLT_VERSION_TWEAK.
-set(_gemm_lut_sdk_ver "")
-set(_gemm_lut_sdk_rev "")
-set(_gemm_lut_hbl_header "${THEROCK_DIST}/include/hipblaslt-version.h")
-if(NOT BUILD_MOCK_RUNTIME AND NOT HIPDNN_EP_DISABLE_VENDOR_BLAS AND THEROCK_DIST
-   AND EXISTS "${_gemm_lut_hbl_header}")
-    file(STRINGS "${_gemm_lut_hbl_header}" _gemm_lut_hbl_lines
-        REGEX "^#define HIPBLASLT_VERSION_(MAJOR|MINOR|PATCH|TWEAK) ")
-    foreach(_line IN LISTS _gemm_lut_hbl_lines)
-        if(_line MATCHES "^#define HIPBLASLT_VERSION_([A-Z]+) +([^ ]+)")
-            set(_gemm_lut_hbl_${CMAKE_MATCH_1} "${CMAKE_MATCH_2}")
-        endif()
-    endforeach()
-    if(DEFINED _gemm_lut_hbl_MAJOR AND DEFINED _gemm_lut_hbl_MINOR AND
-       DEFINED _gemm_lut_hbl_PATCH AND DEFINED _gemm_lut_hbl_TWEAK)
-        math(EXPR _gemm_lut_sdk_ver
-            "${_gemm_lut_hbl_MAJOR} * 100000 + ${_gemm_lut_hbl_MINOR} * 100 + ${_gemm_lut_hbl_PATCH}")
-        set(_gemm_lut_sdk_rev "${_gemm_lut_hbl_TWEAK}")
-    endif()
-endif()
-# The Windows SDK is the one the tables are measured for (cmake/deps.txt
-# therock_windows); Linux pins another TheRock, where no table is expected.
-if(WIN32)
-    set(_gemm_lut_stale_level WARNING)
-else()
-    set(_gemm_lut_stale_level STATUS)
-endif()
-set(_gemm_lut_type_f16 0)
-set(_gemm_lut_type_f32 1)
-set(_gemm_lut_type_f64 2)
-set(_gemm_lut_type_bf16 3)
-set(_gemm_lut_rows "")
-set(_gemm_lut_tables "")
-set(_gemm_lut_count 0)
-foreach(_json IN LISTS _gemm_lut_jsons)
-    file(READ ${_json} _doc)
-    string(JSON _schema GET "${_doc}" schema_version)
-    if(NOT _schema EQUAL 1)
-        message(FATAL_ERROR "${_json}: schema_version ${_schema}; this build reads 1")
-    endif()
-    string(JSON _arch GET "${_doc}" gpu_arch)
-    string(JSON _ver GET "${_doc}" hipblaslt_version)
-    string(JSON _rev GET "${_doc}" hipblaslt_revision)
-    string(JSON _cu ERROR_VARIABLE _cu_err GET "${_doc}" cu_count)
-    if(_cu_err)
-        set(_cu 0)
-    elseif(NOT _cu MATCHES "^[0-9]+$")
-        message(FATAL_ERROR "${_json}: cu_count '${_cu}'")
-    endif()
-    string(JSON _n_entries LENGTH "${_doc}" entries)
-    if(_n_entries EQUAL 0)
-        continue()
-    endif()
-    if(NOT _gemm_lut_sdk_ver STREQUAL "" AND
-       NOT (_ver EQUAL _gemm_lut_sdk_ver AND _rev STREQUAL _gemm_lut_sdk_rev))
-        message(${_gemm_lut_stale_level}
-            "wrap_gemm LUT ${_arch} was measured with hipBLASLt ${_ver} ${_rev}, "
-            "but THEROCK_DIST has ${_gemm_lut_sdk_ver} ${_gemm_lut_sdk_rev}; "
-            "the table will not apply (see real/gemm_lut/README.md)")
-    endif()
-    set(_sym "kGemmLutRows${_gemm_lut_count}")
-    string(APPEND _gemm_lut_rows
-        "// ${_arch}, cu_count ${_cu}, hipBLASLt ${_ver} ${_rev}\n"
-        "static const GemmLutRow ${_sym}[] = {\n")
-    math(EXPR _last "${_n_entries} - 1")
-    foreach(_i RANGE ${_last})
-        string(JSON _e GET "${_doc}" entries ${_i})
-        foreach(_f m n k trans_a trans_b type bias solution kernel_hash)
-            string(JSON _v_${_f} GET "${_e}" ${_f})
-        endforeach()
-        foreach(_f m n k solution)
-            if(NOT _v_${_f} MATCHES "^[0-9]+$")
-                message(FATAL_ERROR "${_json}: entry ${_i} has ${_f} '${_v_${_f}}'")
-            endif()
-        endforeach()
-        foreach(_f trans_a trans_b)
-            if(NOT _v_${_f} MATCHES "^[01]$")
-                message(FATAL_ERROR "${_json}: entry ${_i} has ${_f} '${_v_${_f}}'")
-            endif()
-        endforeach()
-        set(_type_code "${_gemm_lut_type_${_v_type}}")
-        if(_type_code STREQUAL "")
-            message(FATAL_ERROR "${_json}: entry ${_i} has type '${_v_type}'")
-        endif()
-        if(NOT _v_kernel_hash MATCHES "^0x[0-9a-f]+$")
-            message(FATAL_ERROR
-                "${_json}: entry ${_i} has kernel_hash '${_v_kernel_hash}'")
-        endif()
-        if(_v_bias)
-            set(_bias 1)
-        else()
-            set(_bias 0)
-        endif()
-        string(APPEND _gemm_lut_rows
-            "    {${_v_m}, ${_v_n}, ${_v_k}, ${_v_trans_a}, ${_v_trans_b}, "
-            "${_type_code}, ${_bias}, ${_v_solution}, ${_v_kernel_hash}ULL},\n")
-    endforeach()
-    string(APPEND _gemm_lut_rows "};\n")
-    string(APPEND _gemm_lut_tables
-        "    {\"${_arch}\", ${_cu}, ${_ver}, \"${_rev}\", ${_sym},\n"
-        "     sizeof(${_sym}) / sizeof(${_sym}[0])},\n")
-    math(EXPR _gemm_lut_count "${_gemm_lut_count} + 1")
-endforeach()
-if(_gemm_lut_count EQUAL 0)
-    set(_gemm_lut_tables "    {\"\", 0, 0, \"\", nullptr, 0},\n")
-endif()
-file(WRITE ${CMAKE_CURRENT_BINARY_DIR}/gemm_lut_tables.inc.tmp
-    "// Generated from lib/Runtime/real/gemm_lut/lut/*.json by "
-    "lib/Runtime/CMakeLists.txt; do not edit, do not commit.\n"
-    "${_gemm_lut_rows}"
-    "static const GemmLutTable kGemmLutTables[] = {\n${_gemm_lut_tables}};\n"
-    "static const size_t kGemmLutTableCount = ${_gemm_lut_count};\n")
-configure_file(${CMAKE_CURRENT_BINARY_DIR}/gemm_lut_tables.inc.tmp
-    ${GEMM_LUT_INC_DIR}/gemm_lut_tables.inc COPYONLY)
-message(STATUS "wrap_gemm LUT: ${_gemm_lut_count} table(s) from real/gemm_lut/lut")
-
-# ============================================================================
 # STEP 3: Generate LLVM Bitcode from Runtime Modules
 # ============================================================================
 
-# Macro to compile a single C++ file to bitcode. Further arguments are headers
-# only this source includes, added to its dependencies.
+# Macro to compile a single C++ file to bitcode
 macro(compile_to_bitcode SOURCE_FILE OUTPUT_BC)
     # Build include flags
     # NOTE: -I and path are separate list items to handle paths with spaces
@@ -362,7 +223,6 @@ macro(compile_to_bitcode SOURCE_FILE OUTPUT_BC)
             list(APPEND COMPILE_FLAGS "-DHIPDNN_EP_BUILD_GGML=1")
         endif()
         list(APPEND COMPILE_FLAGS "-I" "${CMAKE_CURRENT_SOURCE_DIR}/real")
-        list(APPEND COMPILE_FLAGS "-I" "${GEMM_LUT_INC_DIR}")
 
         # Add custom_kernels include directory
         list(APPEND COMPILE_FLAGS "-I" "${CMAKE_SOURCE_DIR}/lib/Runtime/Kernels/include")
@@ -443,7 +303,6 @@ macro(compile_to_bitcode SOURCE_FILE OUTPUT_BC)
                 ${CMAKE_CURRENT_SOURCE_DIR}/chrome_trace.h
                 ${CMAKE_CURRENT_SOURCE_DIR}/debug_log.h
                 ${IMPL_DEPS}
-                ${ARGN}
                 ${CMAKE_BINARY_DIR}/schemas/model_metadata_generated.h
         COMMENT "Compiling ${SOURCE_FILE} to bitcode"
         VERBATIM
@@ -528,9 +387,7 @@ if(NOT BUILD_MOCK_RUNTIME)
     compile_to_bitcode(real/qdq.cpp runtime_qdq.bc)
     compile_to_bitcode(real/causal_conv_with_state.cpp runtime_causal_conv_with_state.bc)
     compile_to_bitcode(real/test_hip_from_dll.cpp test_hip_from_dll.bc)
-    compile_to_bitcode(real/gemm.cpp runtime_gemm.bc
-        ${CMAKE_CURRENT_SOURCE_DIR}/real/gemm_lut.h
-        ${GEMM_LUT_INC_DIR}/gemm_lut_tables.inc)
+    compile_to_bitcode(real/gemm.cpp runtime_gemm.bc)
     compile_to_bitcode(real/where.cpp runtime_where.bc)
     compile_to_bitcode(real/bitwise.cpp runtime_bitwise.bc)
     compile_to_bitcode(real/equal.cpp runtime_equal.bc)

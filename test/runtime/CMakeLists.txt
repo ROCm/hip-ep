@@ -109,22 +109,56 @@ set_tests_properties(GqaAutotuneUnitTest PROPERTIES
     ENVIRONMENT "HIPDNN_EP_GQA_ARCH=gfx1151")
 set_target_properties(test-gqa-autotune PROPERTIES FOLDER "runtime-tests")
 
-# wrap_gemm's offline LUT: the committed lib/Runtime/real/gemm_lut/lut/*.json,
-# read through the gemm_lut_tables.inc lib/Runtime/CMakeLists.txt generates
-# for the runtime bitcode, and the lookups of real/gemm_lut.h.
-add_executable(test-gemm-lut test_gemm_lut.cpp)
-target_compile_features(test-gemm-lut PRIVATE cxx_std_17)
-target_include_directories(test-gemm-lut PRIVATE
-    ${CMAKE_SOURCE_DIR}/lib/Runtime/real
-    ${GEMM_LUT_INC_DIR}
+# wrap_gemm's offline hipBLASLt LUT, GPU-free like the GQA test: the resolver
+# that ships in custom_kernels_<arch> (hipblaslt_gemm_lut.cpp), linked with a
+# kHipblasltGemmLutBlobs[] registry of every committed lut/<arch>.fb, generated
+# with pure CMake (file(READ ... HEX)). GEMM_LUT_FB_COUNT lets the test check
+# that every table loads; a tree without tables expects none.
+set(_gemm_lut_test_dir
+    ${CMAKE_SOURCE_DIR}/lib/Runtime/Kernels/hip/autotune/hipblaslt_gemm)
+file(GLOB _gemm_lut_test_fbs CONFIGURE_DEPENDS ${_gemm_lut_test_dir}/lut/*.fb)
+list(SORT _gemm_lut_test_fbs)
+set(_gemm_lut_test_arrays "")
+set(_gemm_lut_test_ptrs "")
+set(_gemm_lut_test_sizes "")
+set(_gemm_lut_test_count 0)
+foreach(_fb IN LISTS _gemm_lut_test_fbs)
+    set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS ${_fb})
+    file(READ ${_fb} _hex HEX)
+    string(LENGTH "${_hex}" _len)
+    math(EXPR _n "${_len} / 2")
+    string(REGEX REPLACE "([0-9a-f][0-9a-f])" "0x\\1," _body "${_hex}")
+    string(APPEND _gemm_lut_test_arrays
+        "static const unsigned char _blob${_gemm_lut_test_count}[] = {${_body}};\n")
+    string(APPEND _gemm_lut_test_ptrs "_blob${_gemm_lut_test_count}, ")
+    string(APPEND _gemm_lut_test_sizes "${_n}, ")
+    math(EXPR _gemm_lut_test_count "${_gemm_lut_test_count} + 1")
+endforeach()
+if(_gemm_lut_test_count EQUAL 0)
+    set(_gemm_lut_test_ptrs "nullptr")
+    set(_gemm_lut_test_sizes "0")
+endif()
+set(_gemm_lut_test_cpp ${CMAKE_CURRENT_BINARY_DIR}/hipblaslt_gemm_lut_data_test.cpp)
+file(WRITE ${_gemm_lut_test_cpp}
+"// Auto-generated from lut/*.fb by test/runtime/CMakeLists.txt; do not edit, do not commit.\n"
+"#include <cstddef>\n"
+"${_gemm_lut_test_arrays}"
+"extern \"C\" const unsigned char* const kHipblasltGemmLutBlobs[] = { ${_gemm_lut_test_ptrs} };\n"
+"extern \"C\" const size_t kHipblasltGemmLutBlobSizes[] = { ${_gemm_lut_test_sizes} };\n"
+"extern \"C\" const size_t kHipblasltGemmLutBlobCount = ${_gemm_lut_test_count};\n")
+
+add_executable(test-gemm-lut
+    test_gemm_lut.cpp
+    ${_gemm_lut_test_dir}/hipblaslt_gemm_lut.cpp
+    ${_gemm_lut_test_cpp}
 )
-# Every committed table must reach gemm_lut_tables.inc; a tree without tables
-# expects none.
-file(GLOB _gemm_lut_test_jsons CONFIGURE_DEPENDS
-    ${CMAKE_SOURCE_DIR}/lib/Runtime/real/gemm_lut/lut/*.json)
-list(LENGTH _gemm_lut_test_jsons _gemm_lut_test_json_count)
+target_compile_features(test-gemm-lut PRIVATE cxx_std_17)
 target_compile_definitions(test-gemm-lut PRIVATE
-    GEMM_LUT_JSON_COUNT=${_gemm_lut_test_json_count})
+    GEMM_LUT_FB_COUNT=${_gemm_lut_test_count})
+target_include_directories(test-gemm-lut PRIVATE
+    ${CMAKE_SOURCE_DIR}/lib/Runtime/Kernels/include
+)
+target_link_libraries(test-gemm-lut PRIVATE HipSchemasLib)
 add_test(NAME GemmLutUnitTest COMMAND test-gemm-lut)
 set_target_properties(test-gemm-lut PROPERTIES FOLDER "runtime-tests")
 
