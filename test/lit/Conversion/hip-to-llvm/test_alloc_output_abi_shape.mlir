@@ -132,6 +132,43 @@ func.func @expand_batch_rows(%ctx: !hip.context, %rows: index, %b: index) -> mem
   return %ret : memref<?x5x7xf16>
 }
 
+// A one-element buffer returned as a scalar: the reassociation is empty, so
+// both attrs are empty and the callback gets rank 0, not the internal rank 2.
+// STAMP-LABEL: func.func @collapse_to_scalar
+// STAMP:       hip.alloc_output
+// STAMP-SAME:    hipdnn.abi_groups = array<i64>
+// STAMP-SAME:    hipdnn.abi_shape = array<i64>
+//
+// DECOMP-LABEL: llvm.func @collapse_to_scalar
+// DECOMP:       llvm.alloca
+// DECOMP-NOT:   llvm.store
+// DECOMP:       %[[IDX:.*]] = llvm.mlir.constant(0 : i64) : i64
+// DECOMP-NEXT:  %[[RANK0:.*]] = llvm.mlir.constant(0 : i64) : i64
+// DECOMP-NEXT:  %[[ELEM:.*]] = llvm.mlir.constant(4 : i64) : i64
+// DECOMP-NEXT:  llvm.call @hipdnn_ep_alloc_output(%{{.*}}, %[[IDX]], %{{.*}}, %[[RANK0]], %[[ELEM]]) : (!llvm.ptr, i64, !llvm.ptr, i64, i64) -> !llvm.ptr
+func.func @collapse_to_scalar(%ctx: !hip.context) -> memref<f32> {
+  %out = memref.alloc() : memref<1x1xf32>
+  %ret = memref.collapse_shape %out [] : memref<1x1xf32> into memref<f32>
+  return %ret : memref<f32>
+}
+
+// The reverse: a scalar buffer returned as [1, 1] reports rank 2.
+// STAMP-LABEL: func.func @expand_from_scalar
+// STAMP:       hip.alloc_output
+// STAMP-SAME:    hipdnn.abi_groups = array<i64>
+// STAMP-SAME:    hipdnn.abi_shape = array<i64: 1, 1>
+//
+// DECOMP-LABEL: llvm.func @expand_from_scalar
+// DECOMP:       llvm.alloca %{{.*}} x !llvm.array<2 x i64>
+// DECOMP:       %[[RANK_E:.*]] = llvm.mlir.constant(2 : i64) : i64
+// DECOMP:       llvm.call @hipdnn_ep_alloc_output(%{{.*}}, %{{.*}}, %{{.*}}, %[[RANK_E]], %{{.*}}) : (!llvm.ptr, i64, !llvm.ptr, i64, i64) -> !llvm.ptr
+func.func @expand_from_scalar(%ctx: !hip.context) -> memref<1x1xf32> {
+  %out = memref.alloc() : memref<f32>
+  %ret = memref.expand_shape %out [] output_shape [1, 1]
+      : memref<f32> into memref<1x1xf32>
+  return %ret : memref<1x1xf32>
+}
+
 // The product of a group's static extents overflows int64: no division is
 // emitted and the callback falls back to the internal shape. The product wraps
 // to a positive 2^33, which a plain `<= 0` check would not catch.

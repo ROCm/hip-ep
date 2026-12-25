@@ -213,6 +213,19 @@ static AbiReshapePlan planAbiReshape(Value root, Value retVal, int64_t outIdx) {
     }
   }
 
+  // A reshape to or from rank 0 has no reassociation groups, so only the
+  // static form can describe it.
+  if (extType.getRank() == 0 || rootType.getRank() == 0) {
+    if (!rootType.hasStaticShape() || !outerReshapeType.hasStaticShape()) {
+      plan.kind = AbiReshapePlan::Kind::NeedsCopy;
+      return plan;
+    }
+    plan.kind = AbiReshapePlan::Kind::Stamp;
+    plan.shape.assign(outerReshapeType.getShape().begin(),
+                      outerReshapeType.getShape().end());
+    return plan;
+  }
+
   SmallVector<int64_t> groups;
   if (collapse) {
     int64_t total = 0;

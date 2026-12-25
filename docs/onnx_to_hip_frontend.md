@@ -304,6 +304,7 @@ runtime coverage.
 | `Sqrt` | `hip.sqrt` | Element-wise square root |
 | `IsNaN` | `hip.isnan` | Float input, 1-byte boolean output |
 | `Upsample` | `hip.resize` | Schema 9 `scales` input and opset 7–8 `scales` attribute; asymmetric coordinates, nearest uses floor |
+| `Elu` | `hip.exp` + `hip.sub` + `hip.mul` + `hip.less` + `hip.where` | Where(x < 0, alpha * (exp(x) - 1), x); decomposed pre-lowering; f16/f32 only |
 | `HardSigmoid` | `hip.mul` + `hip.add` + `hip.max` + `hip.min` | Clip(alpha*x + beta, 0, 1); decomposed pre-lowering; f16/f32 only |
 | `HardSwish` | `hip.mul` (with the `HardSigmoid` decomposition) | x * HardSigmoid(x, 1/6, 0.5); decomposed pre-lowering; f16/f32 only |
 | `LSTM` | `hip.gemm` + `hip.sigmoid` + `hip.tanh` + `hip.mul` + `hip.add` | Unrolled pre-lowering over a static sequence length; one input-projection Gemm per direction, one recurrent Gemm per step, skipped in the first step only for a zero initial state and a finite constant `R`; default activations; f16/f32 only |

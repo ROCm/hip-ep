@@ -52,7 +52,8 @@ template <> __device__ inline double from_float<double>(float v) {
   return static_cast<double>(v);
 }
 
-__device__ inline float unnormalize(float coord, int size, int align_corners) {
+__device__ inline float unnormalize(float coord, int64_t size,
+                                    int align_corners) {
   if (size <= 1)
     return 0.0f;
   if (align_corners)
@@ -64,26 +65,47 @@ __device__ inline float unnormalize(float coord, int size, int align_corners) {
 // else the pixel edges [-0.5, size - 0.5], as the ONNX reference does.
 __device__ inline float reflect_coord(float x, float lo, float hi) {
   float range = hi - lo;
-  if (range <= 0.0f)
+  if (!isfinite(x) || range <= 0.0f)
     return lo;
+  if (x >= lo && x <= hi)
+    return x;
+  float period = 2.0f * range;
+  float res;
   if (x < lo) {
-    float dx = lo - x;
-    int n = static_cast<int>(dx / range);
-    float r = dx - static_cast<float>(n) * range;
-    return (n % 2 == 0) ? lo + r : hi - r;
+    float r = fmodf(lo - x, period);
+    res = (r <= range) ? (lo + r) : (hi - (r - range));
+  } else {
+    float r = fmodf(x - hi, period);
+    res = (r <= range) ? (hi - r) : (lo + (r - range));
   }
-  if (x > hi) {
-    float dx = x - hi;
-    int n = static_cast<int>(dx / range);
-    float r = dx - static_cast<float>(n) * range;
-    return (n % 2 == 0) ? hi - r : lo + r;
-  }
-  return x;
+  return fminf(fmaxf(res, lo), hi);
 }
 
-__device__ inline int reflect_index(int i, int size, float lo, float hi) {
-  int r = static_cast<int>(reflect_coord(static_cast<float>(i), lo, hi));
+__device__ inline int64_t reflect_index(int64_t i, int64_t size, float lo,
+                                        float hi) {
+  int64_t r =
+      static_cast<int64_t>(reflect_coord(static_cast<float>(i), lo, hi));
   return r < 0 ? 0 : (r >= size ? size - 1 : r);
+}
+
+template <int PAD>
+__device__ inline float prepare_coord(float g, int64_t size, int align_corners,
+                                      float lo) {
+  float x = unnormalize(g, size, align_corners);
+  if (!isfinite(x)) {
+    if (PAD == 1 && !isnan(g))
+      return g > 0.0f ? static_cast<float>(size) + 1.0f : -2.0f;
+    if (PAD == 2 && isfinite(g))
+      x = unnormalize(fmodf(g, 4.0f), size, align_corners);
+    else
+      x = -2.0f;
+  }
+  if (PAD == 2)
+    x = reflect_coord(x, lo, static_cast<float>(size - 1) - lo);
+  // Every coordinate more than one pixel outside the input samples the same
+  // padding, and keeping extents/indices 64-bit ensures even near-32-bit
+  // extents cannot overflow the conversion or bilinear neighbor increment.
+  return fminf(fmaxf(x, -2.0f), static_cast<float>(size) + 1.0f);
 }
 
 // Offset of source pixel (h, w) within a plane after padding, or -1 when zero
@@ -91,7 +113,8 @@ __device__ inline int reflect_index(int i, int size, float lo, float hi) {
 // `lo` is the reflection bound below 0 (0 or -0.5); the upper bound is
 // size - 1 - lo.
 template <int PAD>
-__device__ inline int64_t padded_offset(int h, int w, int H, int W, float lo) {
+__device__ inline int64_t padded_offset(int64_t h, int64_t w, int64_t H,
+                                        int64_t W, float lo) {
   if (PAD == 0) {
     if (h < 0 || h >= H || w < 0 || w >= W)
       return -1;
@@ -102,7 +125,7 @@ __device__ inline int64_t padded_offset(int h, int w, int H, int W, float lo) {
     h = reflect_index(h, H, lo, static_cast<float>(H - 1) - lo);
     w = reflect_index(w, W, lo, static_cast<float>(W - 1) - lo);
   }
-  return static_cast<int64_t>(h) * W + w;
+  return h * W + w;
 }
 
 template <typename T>
@@ -141,38 +164,32 @@ grid_sample_kernel(const T *__restrict__ input, const T *__restrict__ grid,
   const T *g = grid + tid * 2;
   float gx = to_float<T>(g[0]);
   float gy = to_float<T>(g[1]);
-  int H = static_cast<int>(inH);
-  int W = static_cast<int>(inW);
-  float x = unnormalize(gx, W, align_corners);
-  float y = unnormalize(gy, H, align_corners);
   const float lo = align_corners ? 0.0f : -0.5f;
-  if (PAD == 2) {
-    x = reflect_coord(x, lo, static_cast<float>(W - 1) - lo);
-    y = reflect_coord(y, lo, static_cast<float>(H - 1) - lo);
-  }
+  float x = prepare_coord<PAD>(gx, inW, align_corners, lo);
+  float y = prepare_coord<PAD>(gy, inH, align_corners, lo);
 
   int64_t in_plane = inH * inW;
   const T *img = input + (n * C + c_begin) * in_plane;
   T *out = output + (n * C + c_begin) * out_plane + pix;
   if (MODE == 0) {
     // Round half to even, as the ONNX reference does.
-    int iy = static_cast<int>(rintf(y));
-    int ix = static_cast<int>(rintf(x));
-    int64_t off = padded_offset<PAD>(iy, ix, H, W, lo);
+    int64_t iy = static_cast<int64_t>(rintf(y));
+    int64_t ix = static_cast<int64_t>(rintf(x));
+    int64_t off = padded_offset<PAD>(iy, ix, inH, inW, lo);
     for (int64_t c = c_begin; c < c_end; ++c, img += in_plane, out += out_plane)
       *out = from_float<T>(load_or_zero(img, off));
     return;
   }
-  int y0 = static_cast<int>(floorf(y));
-  int x0 = static_cast<int>(floorf(x));
-  int y1 = y0 + 1;
-  int x1 = x0 + 1;
+  int64_t y0 = static_cast<int64_t>(floorf(y));
+  int64_t x0 = static_cast<int64_t>(floorf(x));
+  int64_t y1 = y0 + 1;
+  int64_t x1 = x0 + 1;
   float dy = y - static_cast<float>(y0);
   float dx = x - static_cast<float>(x0);
-  int64_t o00 = padded_offset<PAD>(y0, x0, H, W, lo);
-  int64_t o01 = padded_offset<PAD>(y0, x1, H, W, lo);
-  int64_t o10 = padded_offset<PAD>(y1, x0, H, W, lo);
-  int64_t o11 = padded_offset<PAD>(y1, x1, H, W, lo);
+  int64_t o00 = padded_offset<PAD>(y0, x0, inH, inW, lo);
+  int64_t o01 = padded_offset<PAD>(y0, x1, inH, inW, lo);
+  int64_t o10 = padded_offset<PAD>(y1, x0, inH, inW, lo);
+  int64_t o11 = padded_offset<PAD>(y1, x1, inH, inW, lo);
   for (int64_t c = c_begin; c < c_end; ++c, img += in_plane, out += out_plane) {
     float v00 = load_or_zero(img, o00);
     float v01 = load_or_zero(img, o01);
@@ -237,6 +254,14 @@ extern "C" int hip_grid_sample(void *stream, const void *input, const void *grid
                                int hip_dtype) {
   if (n <= 0 || c <= 0 || in_h <= 0 || in_w <= 0 || out_h <= 0 || out_w <= 0)
     return 0;
+  constexpr int64_t kMaxGridSampleExtent = int64_t{1} << 60;
+  if (in_h > kMaxGridSampleExtent || in_w > kMaxGridSampleExtent) {
+    fprintf(stderr,
+            "[custom_kernels] hip_grid_sample: input extent %lldx%lld exceeds "
+            "supported limit\n",
+            (long long)in_h, (long long)in_w);
+    return -1;
+  }
   if (mode != 0 && mode != 1) {
     fprintf(stderr, "[custom_kernels] hip_grid_sample: bad mode=%d\n", mode);
     return -1;

@@ -285,6 +285,85 @@ class TestHardSwish:
         compare_outputs(actual, expected, atol=1e-3, rtol=4e-3)
 
 
+class TestElu:
+    """Elu(x) = x for x >= 0, alpha * (exp(x) - 1) otherwise (alpha default 1.0).
+
+    The range reaches x = 12 so exp(x) overflows f16 (65504): the result must
+    still be x, because exp is only selected for x < 0.
+    """
+
+    @pytest.mark.parametrize(
+        "dtype,alpha,atol,rtol",
+        [
+            (np.float16, None, 2e-3, 2e-3),
+            (np.float16, 0.5, 2e-3, 2e-3),
+            (np.float32, None, 1e-5, 1e-5),
+            (np.float32, 1.7, 1e-5, 1e-5),
+        ],
+    )
+    def test_elu(self, model_runner, dtype, alpha, atol, rtol):
+        attrs = {} if alpha is None else {"alpha": alpha}
+        model = _make_unary_model("Elu", dtype, [4, 17], **attrs)
+
+        rng = np.random.default_rng(31)
+        x = rng.uniform(-8, 12, [4, 17]).astype(dtype)
+        x[0, :3] = 0.0  # x == 0 takes the x branch: 0, not alpha * (1 - 1)
+
+        actual, expected = model_runner.run_sample(model, [x])
+        compare_outputs(actual, expected, atol=atol, rtol=rtol)
+
+    def test_elu_f16_near_zero_and_large_alpha(self, model_runner):
+        """f16 negative branch runs in f32 so near-zero negative inputs do not
+        round exp(x) to 1 (returning 0) and an f32 alpha beyond f16 max does
+        not round to inf when the final product fits in f16."""
+        near_zero = np.array(
+            [[-1e-4, -2e-4, -5e-4, -1e-3, -2e-3, 0.0, 1e-4, 12.0]],
+            dtype=np.float16,
+        )
+        model_default = _make_unary_model("Elu", np.float16, list(near_zero.shape))
+        actual, expected = model_runner.run_sample(model_default, [near_zero])
+        compare_outputs(actual, expected, atol=1e-6, rtol=2e-3)
+
+        large_alpha_x = np.array(
+            [[-1e-4, -2e-4, -5e-4, -1e-3, -5e-3, -0.1, 0.0, 1.0]],
+            dtype=np.float16,
+        )
+        model_large_alpha = _make_unary_model(
+            "Elu", np.float16, list(large_alpha_x.shape), alpha=1e5
+        )
+        actual, expected = model_runner.run_sample(model_large_alpha, [large_alpha_x])
+        compare_outputs(actual, expected, atol=1e-1, rtol=2e-3)
+
+    @pytest.mark.parametrize("alpha", [1.0, 1e8], ids=["alpha1", "alpha1e8"])
+    def test_elu_f32_near_zero_expm1_reference(self, model_runner, alpha):
+        """f32 near-zero negative inputs must not suffer exp(x) - 1 cancellation
+        (e.g. exp(-1e-8) rounding to 1 and giving 0 with alpha = 1e8). Compare
+        against an independent float64 expm1 reference."""
+        x = np.array(
+            [
+                [
+                    -np.finfo(np.float32).smallest_subnormal,
+                    -1e-20,
+                    -1e-12,
+                    -1e-8,
+                    -2e-8,
+                    -1e-7,
+                    -1e-5,
+                    -0.5,
+                    0.0,
+                    1e-8,
+                    12.0,
+                ]
+            ],
+            dtype=np.float32,
+        )
+        model = _make_unary_model("Elu", np.float32, list(x.shape), alpha=alpha)
+        actual, _ = model_runner.run_sample(model, [x])
+        x64 = x.astype(np.float64)
+        expected = np.where(x64 < 0.0, alpha * np.expm1(x64), x64).astype(np.float32)
+        compare_outputs(actual, [expected], atol=0.0, rtol=1e-5)
+
+
 def _make_quick_gelu_model(dtype, shape: list[int], alpha=None):
     """com.microsoft.QuickGelu: y = x * sigmoid(alpha * x), alpha default 1.702."""
     tp = np_to_onnx_type(dtype)

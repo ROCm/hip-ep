@@ -654,6 +654,7 @@ void ConvertOnnxToHipPass::runOnOperation() {
         populateReduceL1LogSumConversionPatterns(preLoweringPatterns, ctx);
         populatePowDecompositionPatterns(preLoweringPatterns, ctx);
         populateHardSigmoidConversionPatterns(preLoweringPatterns, ctx);
+        populateEluConversionPatterns(preLoweringPatterns, ctx);
         populateLogSoftmaxConversionPatterns(preLoweringPatterns, ctx);
         populateHardSwishConversionPatterns(preLoweringPatterns, ctx);
         populateLstmDecompositionPatterns(preLoweringPatterns, ctx);
