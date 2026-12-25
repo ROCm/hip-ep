@@ -13,7 +13,9 @@
 // row with a bias and an F32 residual added, stored F32, then its layer norm
 // (centered, normalized, weighted, biased) stored F16; and an F16 product row
 // with a bias and its GELU (erf's and the tanh form), stored F16, at a row
-// width no 32 divides.
+// width no 32 divides. And a clamp (a minimum and a maximum by one value
+// each) stored F16, a NaN kept as hip.min and hip.max keep it, and a clamp
+// whose bounds exclude 0 normalized after it: the values past K stay 0.
 
 #include "HipTestSupport.h"
 #include "hip/kquant_abi.h"
@@ -258,6 +260,86 @@ bool runEncoder(hipStream_t stream, int64_t rows, int64_t K, int gelu) {
   return passed;
 }
 
+float clampOf(float v, float lower, float upper) {
+  if (v != v)
+    return v;
+  v = v < upper ? v : upper;
+  return v > lower ? v : lower;
+}
+
+bool runClamp(hipStream_t stream, int64_t rows, int64_t K) {
+  const float epsilon = 1e-6f;
+  std::vector<float> x(rows * K);
+  for (int64_t i = 0; i < rows * K; ++i)
+    x[i] = 2.0f * std::sin(static_cast<float>(i) * 0.031f);
+  std::vector<float> withNan = x;
+  withNan[K / 2] = std::nanf("");
+  const std::vector<float> upper = {1.25f}, lower = {-1.5f}, high = {0.75f},
+                           low = {0.25f};
+  // Program 1 - rows: withNan; vectors: upper, lower; output F16.
+  // Program 2 - rows: x; vectors: high, low (one each); outputs: the clamp's
+  // RMS norm (F32).
+  const std::vector<int32_t> code1 = {
+      HIP_ROW_LOAD, 0, 0, 0, HIP_ROW_MIN_SCALAR, 1, 0, 0,
+      HIP_ROW_MAX_SCALAR, 1, 1, 1, HIP_ROW_STORE_F16, 0, 1, 0};
+  const std::vector<int32_t> code2 = {
+      HIP_ROW_LOAD, 0, 0, 0,        HIP_ROW_MIN_SCALAR, 1, 0, 0,
+      HIP_ROW_MAX_SCALAR, 1, 1, 1,  HIP_ROW_RMS, 0, 1, bits(epsilon),
+      HIP_ROW_SCALE, 2, 1, 0,       HIP_ROW_STORE, 0, 2, 0};
+  std::vector<float> clamped(rows * K), normed(rows * K);
+  for (int64_t t = 0; t < rows; ++t) {
+    double squares = 0.0;
+    for (int64_t k = 0; k < K; ++k) {
+      const int64_t i = t * K + k;
+      clamped[i] = clampOf(withNan[i], lower[0], upper[0]);
+      const float c = clampOf(x[i], low[0], high[0]);
+      normed[i] = c;
+      squares += double(c) * c;
+    }
+    const double inverse = 1.0 / std::sqrt(squares / K + epsilon);
+    for (int64_t k = 0; k < K; ++k)
+      normed[t * K + k] = static_cast<float>(normed[t * K + k] * inverse);
+  }
+  DeviceBuffer dn(rows * K * 4), dx(rows * K * 4), du(4), dl(4), dh(4),
+      dlow(4), dclamp(rows * K * 2), dnorm(rows * K * 4);
+  if (!upload(dn, withNan) || !upload(dx, x) || !upload(du, upper) ||
+      !upload(dl, lower) || !upload(dh, high) || !upload(dlow, low))
+    return false;
+  const void *rows1[] = {dn.get()}, *rows2[] = {dx.get()};
+  const float *vectors1[] = {static_cast<const float *>(du.get()),
+                             static_cast<const float *>(dl.get())};
+  const float *vectors2[] = {static_cast<const float *>(dh.get()),
+                             static_cast<const float *>(dlow.get())};
+  void *outputs1[] = {dclamp.get()}, *outputs2[] = {dnorm.get()};
+  if (hip_row_program(stream, rows1, 1, 0, vectors1, 2, outputs1, 1,
+                      code1.data(), static_cast<int>(code1.size() / 4), 2,
+                      rows, K) != 0 ||
+      hip_row_program(stream, rows2, 1, 0, vectors2, 2, outputs2, 1,
+                      code2.data(), static_cast<int>(code2.size() / 4), 3,
+                      rows, K) != 0 ||
+      !checkHip(hipStreamSynchronize(stream), "sync"))
+    return false;
+  const auto gotClamp = download<uint16_t>(dclamp, rows * K);
+  const auto gotNorm = download<float>(dnorm, rows * K);
+  double worstHalf = 0.0, worstNorm = 0.0;
+  bool nanKept = true;
+  for (int64_t i = 0; i < rows * K; ++i) {
+    const float got = fromHalf(gotClamp[i]);
+    if (clamped[i] != clamped[i]) {
+      nanKept &= got != got;
+      continue;
+    }
+    worstHalf = std::max(worstHalf, std::fabs(double(got) - clamped[i]));
+    worstNorm = std::max(worstNorm, std::fabs(double(gotNorm[i]) - normed[i]));
+  }
+  const bool passed = nanKept && worstHalf < 1e-3 && worstNorm < 1e-5;
+  std::printf("  %s clamp rows=%lld K=%lld: F16 %.2e, norm %.2e, NaN %s\n",
+              passed ? "ok  " : "FAIL", static_cast<long long>(rows),
+              static_cast<long long>(K), worstHalf, worstNorm,
+              nanKept ? "kept" : "lost");
+  return passed;
+}
+
 } // namespace
 
 int main() {
@@ -278,6 +360,8 @@ int main() {
   for (int64_t K : {1152, 4304})
     for (int gelu : {0, 1})
       passed &= runEncoder(stream, 5, K, gelu);
+  for (int64_t K : {768, 4304})
+    passed &= runClamp(stream, 3, K);
   // A program the device rejects: past the instruction limit.
   std::vector<int32_t> tooLong(4 * (HIP_ROW_PROGRAM_MAX_INSTRUCTIONS + 1), 0);
   const float *none[1] = {nullptr};

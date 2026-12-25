@@ -6,6 +6,8 @@
 // RUN: hip-mlir-opt %t/state.mlir --hip-add-context-arg --convert-ggml-to-hip | FileCheck %s --check-prefix=STATE
 // RUN: hip-mlir-opt %t/few-rows.mlir --hip-add-context-arg --convert-ggml-to-hip | FileCheck %s --check-prefix=FEW-ROWS
 // RUN: hip-mlir-opt %t/round-trip.mlir --hip-add-context-arg --convert-ggml-to-hip | FileCheck %s --check-prefix=ROUND-TRIP
+// RUN: hip-mlir-opt %t/clamps.mlir --hip-add-context-arg --convert-ggml-to-hip | FileCheck %s --check-prefix=CLAMPS
+// RUN: hip-mlir-opt %t/clamped-mlp.mlir --hip-add-context-arg --convert-ggml-to-hip | FileCheck %s --check-prefix=CLAMPED-MLP
 
 // An encoder's products by f16 weights - a graph without state, many rows -
 // are f16 products. The conversions around them are row programs' f16 loads
@@ -104,4 +106,66 @@ func.func @round_trip(%x: tensor<1x1x64x64xf32> {ggml.source_kind = "input"},
   %r = ggml.reshape %u : (tensor<1x1x64x128xf32, #prod>) -> tensor<1x64x2x64xf32, #heads>
   %h = ggml.cpy %r {implicit_destination = true} : (tensor<1x64x2x64xf32, #heads>) -> tensor<1x64x2x64xf16, #heads16>
   return %h : tensor<1x64x2x64xf16, #heads16>
+}
+
+//--- clamps.mlir
+// A product's operand and result clamped (a vision encoder's clippable
+// projections): the operand's clamp is the program that stores its f16
+// rows, the result's the program that reads the f16 product - each clamp a
+// minimum and a maximum by its bounds, no elementwise op or cast between.
+// CLAMPS-LABEL: func.func @clamps(
+// CLAMPS: %[[I:.*]] = hip.row_program(%{{.*}}) ins(%arg1 : tensor<1x1x64x64xf32>)
+// CLAMPS-SAME: vectors(%{{.*}}, %{{.*}} : tensor<1xf32>, tensor<1xf32>)
+// CLAMPS-SAME: outs(%{{.*}} : tensor<1x1x64x64xf16>)
+// CLAMPS-SAME: code = array<i32: 0, 0, 0, 0, 13, 0, 0, 0, 14, 0, 0, 1, 12, 0, 0, 0>
+// CLAMPS: %[[P:.*]] = hip.matmul(%{{.*}}) ins(%[[I]], %arg2 : tensor<1x1x64x64xf16>, tensor<1x1x128x64xf16>)
+// CLAMPS: %[[O:.*]] = hip.row_program(%{{.*}}) ins(%[[P]] : tensor<1x1x64x128xf16>)
+// CLAMPS-SAME: outs(%{{.*}} : tensor<1x1x64x128xf32>)
+// CLAMPS-SAME: code = array<i32: 0, 0, 0, 0, 13, 0, 0, 0, 14, 0, 0, 1, 7, 0, 0, 0>
+// CLAMPS-NOT: hip.min
+// CLAMPS-NOT: hip.max
+// CLAMPS-NOT: hip.cast
+// CLAMPS: return %[[O]]
+func.func @clamps(%x: tensor<1x1x64x64xf32> {ggml.source_kind = "input"},
+                  %w: tensor<1x1x128x64xf16> {ggml.source_kind = "constant", ggml.model_weight})
+    -> tensor<1x1x64x128xf32> {
+  %i = ggml.clamp %x {maximum = 6.0 : f32, minimum = -6.5 : f32} : (tensor<1x1x64x64xf32>) -> tensor<1x1x64x64xf32>
+  %u = ggml.mul_mat %w, %i {hint = 0 : i64, precision = #ggml.compute_precision<default>} : (tensor<1x1x128x64xf16>, tensor<1x1x64x64xf32>) -> tensor<1x1x64x128xf32>
+  %o = ggml.clamp %u {maximum = 10.0 : f32, minimum = -11.0 : f32} : (tensor<1x1x64x128xf32>) -> tensor<1x1x64x128xf32>
+  return %o : tensor<1x1x64x128xf32>
+}
+
+//--- clamped-mlp.mlir
+// One row clamped alike for two products (a query's and a key's): one
+// clamp, its f16 rows read by both. A gated GELU between clamps (an
+// encoder's MLP): the GELU of the clamped gate product, its product by the
+// clamped up product and the clamp of that, one program reading the two
+// f16 products and writing the down product's f16 operand.
+// CLAMPED-MLP-LABEL: func.func @clamped_mlp(
+// CLAMPED-MLP: %[[I:.*]] = hip.row_program(%{{.*}}) ins(%arg1 : tensor<1x1x64x64xf32>)
+// CLAMPED-MLP-SAME: outs(%{{.*}} : tensor<1x1x64x64xf16>)
+// CLAMPED-MLP: %[[G:.*]] = hip.matmul(%{{.*}}) ins(%[[I]], %arg2
+// CLAMPED-MLP: %[[U:.*]] = hip.matmul(%{{.*}}) ins(%[[I]], %arg3
+// CLAMPED-MLP: %[[A:.*]] = hip.row_program(%{{.*}}) ins(%[[G]], %[[U]] : tensor<1x1x64x128xf16>, tensor<1x1x64x128xf16>)
+// CLAMPED-MLP-SAME: outs(%{{.*}} : tensor<1x1x64x128xf16>)
+// CLAMPED-MLP-NOT: hip.gelu
+// CLAMPED-MLP-NOT: hip.min
+// CLAMPED-MLP-NOT: hip.cast
+// CLAMPED-MLP: hip.matmul(%{{.*}}) ins(%[[A]], %arg4
+func.func @clamped_mlp(%x: tensor<1x1x64x64xf32> {ggml.source_kind = "input"},
+                       %wg: tensor<1x1x128x64xf16> {ggml.source_kind = "constant", ggml.model_weight},
+                       %wu: tensor<1x1x128x64xf16> {ggml.source_kind = "constant", ggml.model_weight},
+                       %wd: tensor<1x1x64x128xf16> {ggml.source_kind = "constant", ggml.model_weight})
+    -> tensor<1x1x64x64xf32> {
+  %i1 = ggml.clamp %x {maximum = 6.0 : f32, minimum = -6.5 : f32} : (tensor<1x1x64x64xf32>) -> tensor<1x1x64x64xf32>
+  %g = ggml.mul_mat %wg, %i1 {hint = 0 : i64, precision = #ggml.compute_precision<default>} : (tensor<1x1x128x64xf16>, tensor<1x1x64x64xf32>) -> tensor<1x1x64x128xf32>
+  %i2 = ggml.clamp %x {maximum = 6.0 : f32, minimum = -6.5 : f32} : (tensor<1x1x64x64xf32>) -> tensor<1x1x64x64xf32>
+  %u = ggml.mul_mat %wu, %i2 {hint = 0 : i64, precision = #ggml.compute_precision<default>} : (tensor<1x1x128x64xf16>, tensor<1x1x64x64xf32>) -> tensor<1x1x64x128xf32>
+  %gc = ggml.clamp %g {maximum = 9.0 : f32, minimum = -9.0 : f32} : (tensor<1x1x64x128xf32>) -> tensor<1x1x64x128xf32>
+  %uc = ggml.clamp %u {maximum = 8.0 : f32, minimum = -8.0 : f32} : (tensor<1x1x64x128xf32>) -> tensor<1x1x64x128xf32>
+  %a = ggml.unary %gc {unary_kind = #ggml.unary_kind<gelu>} : (tensor<1x1x64x128xf32>) -> tensor<1x1x64x128xf32>
+  %h = ggml.mul %a, %uc : (tensor<1x1x64x128xf32>, tensor<1x1x64x128xf32>) -> tensor<1x1x64x128xf32>
+  %hc = ggml.clamp %h {maximum = 7.0 : f32, minimum = -7.0 : f32} : (tensor<1x1x64x128xf32>) -> tensor<1x1x64x128xf32>
+  %d = ggml.mul_mat %wd, %hc {hint = 0 : i64, precision = #ggml.compute_precision<default>} : (tensor<1x1x64x128xf16>, tensor<1x1x64x128xf32>) -> tensor<1x1x64x64xf32>
+  return %d : tensor<1x1x64x64xf32>
 }
