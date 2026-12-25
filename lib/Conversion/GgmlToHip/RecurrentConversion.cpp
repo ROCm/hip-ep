@@ -1067,7 +1067,7 @@ struct SsmConvStateInPlace final : OpRewritePattern<ggml::SsmConvOp> {
                          : Value();
     auto lowered = hip::SsmConvGgmlCacheOp::create(
         rewriter, loc, TypeRange{resultType, cacheType}, *context, x, weights,
-        cache, bias, ValueRange{outputInit, cacheInit},
+        cache, bias, /*window=*/Value(), ValueRange{outputInit, cacheInit},
         rewriter.getI64IntegerAttr(kernel),
         rewriter.getStringAttr(silu ? "silu" : "none"));
     Operation *replaced = silu ? silu.getOperation() : beforeSilu;

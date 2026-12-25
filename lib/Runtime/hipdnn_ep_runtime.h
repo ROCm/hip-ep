@@ -2710,12 +2710,15 @@ int wrap_top_k_mask(RuntimeState *state, const void *mask, const int32_t *top_k,
 // GGML's SSM_CONV of one sequence (hip_custom_kernels.h,
 // hip_ssm_conv_ggml_cache_f32): x [tokens, channels], weights [channels,
 // kernel], state and new_state [channels, kernel - 1] (may be one buffer),
-// output [tokens, channels]; activation 1 is SiLU.
+// or with `window` [state_rows, channels] rows (another new_state buffer
+// starts as the state), output [tokens, channels]; activation 1 is SiLU.
 int wrap_ssm_conv_ggml_cache(RuntimeState *state, const float *x,
                              const float *weights, const float *conv_state,
-                             float *output, float *new_state, int64_t tokens,
+                             float *output, float *new_state,
+                             const int32_t *window, int64_t tokens,
                              int64_t channels, int64_t kernel,
-                             int64_t activation, const float *bias);
+                             int64_t activation, const float *bias,
+                             int64_t state_rows);
 
 // A strided read made dense (hip_custom_kernels.h, hip_strided_gather):
 // output [n0, n1, n2, n3], element i of it source element
