@@ -660,6 +660,27 @@ struct KQuantGetRowsOpLowering
   }
 };
 
+/// A gated delta rule's replay operands - pending keys, values, gates and
+/// counts -, or four null pointers without one.
+void appendReplay(ValueRange replay, ValueRange lowered,
+                  SmallVectorImpl<Value> &pointers,
+                  ConversionPatternRewriter &rewriter, Location loc) {
+  if (!replay.empty()) {
+    llvm::append_range(pointers, lowered);
+    return;
+  }
+  auto pointer = LLVM::LLVMPointerType::get(rewriter.getContext());
+  for (int i = 0; i < 4; ++i)
+    pointers.push_back(LLVM::ZeroOp::create(rewriter, loc, pointer));
+}
+
+/// The replay's pending tokens a sequence, or zero without one.
+int64_t pendingTokens(ValueRange replay) {
+  return replay.empty()
+             ? 0
+             : cast<MemRefType>(replay.front().getType()).getDimSize(1);
+}
+
 struct GatedDeltaNetGgmlOpLowering
     : public ConvertOpToLLVMPattern<GatedDeltaNetGgmlOp> {
   using ConvertOpToLLVMPattern::ConvertOpToLLVMPattern;
@@ -670,17 +691,21 @@ struct GatedDeltaNetGgmlOpLowering
     Location loc = op.getLoc();
     auto valueType = cast<MemRefType>(op.getValue().getType());
     auto queryType = cast<MemRefType>(op.getQuery().getType());
+    SmallVector<Value> pointers = {adaptor.getQuery(), adaptor.getKey(),
+                                   adaptor.getValue(), adaptor.getGate(),
+                                   adaptor.getBeta(),  adaptor.getState(),
+                                   adaptor.getOutput()};
+    appendReplay(op.getReplay(), adaptor.getReplay(), pointers, rewriter, loc);
     return callWrapper(
-        op, kWrapGatedDeltaNetGgml, adaptor.getCtx(),
-        {adaptor.getQuery(), adaptor.getKey(), adaptor.getValue(),
-         adaptor.getGate(), adaptor.getBeta(), adaptor.getState(),
-         adaptor.getOutput()},
+        op, kWrapGatedDeltaNetGgml, adaptor.getCtx(), pointers,
         {getMemRefDimSize(valueType, 0, adaptor.getValue(), rewriter, loc),
          getMemRefDimSize(valueType, 1, adaptor.getValue(), rewriter, loc),
          createI64(rewriter, loc, queryType.getDimSize(2)),
          createI64(rewriter, loc, valueType.getDimSize(2)),
          createI64(rewriter, loc, valueType.getDimSize(3)),
-         createI64(rewriter, loc, op.getSnapshots())},
+         createI64(rewriter, loc, op.getSnapshots()),
+         createI64(rewriter, loc, pendingTokens(op.getReplay())),
+         createI64(rewriter, loc, op.getKeepReplayed() ? 1 : 0)},
         rewriter);
   }
 };
@@ -700,11 +725,18 @@ struct GatedDeltaNetGgmlCacheOpLowering
         adaptor.getCache()
             ? adaptor.getCache()
             : LLVM::ZeroOp::create(rewriter, loc, getPtrType()).getResult();
+    SmallVector<Value> pointers = {adaptor.getQuery(),
+                                   adaptor.getKey(),
+                                   adaptor.getValue(),
+                                   adaptor.getGate(),
+                                   adaptor.getBeta(),
+                                   adaptor.getState(),
+                                   cache,
+                                   adaptor.getOutputs()[0],
+                                   adaptor.getOutputs()[1]};
+    appendReplay(op.getReplay(), adaptor.getReplay(), pointers, rewriter, loc);
     return callWrapper(
-        op, kWrapGatedDeltaNetGgmlCache, adaptor.getCtx(),
-        {adaptor.getQuery(), adaptor.getKey(), adaptor.getValue(),
-         adaptor.getGate(), adaptor.getBeta(), adaptor.getState(), cache,
-         adaptor.getOutputs()[0], adaptor.getOutputs()[1]},
+        op, kWrapGatedDeltaNetGgmlCache, adaptor.getCtx(), pointers,
         {getMemRefDimSize(valueType, 0, adaptor.getValue(), rewriter, loc),
          getMemRefDimSize(valueType, 1, adaptor.getValue(), rewriter, loc),
          createI64(rewriter, loc, queryType.getDimSize(2)),
@@ -715,7 +747,9 @@ struct GatedDeltaNetGgmlCacheOpLowering
          createI64(rewriter, loc, op.getSlotStride()),
          createI64(
              rewriter, loc,
-             cast<MemRefType>(op.getOutputs()[1].getType()).getNumElements())},
+             cast<MemRefType>(op.getOutputs()[1].getType()).getNumElements()),
+         createI64(rewriter, loc, pendingTokens(op.getReplay())),
+         createI64(rewriter, loc, op.getKeepReplayed() ? 1 : 0)},
         rewriter);
   }
 };
@@ -784,15 +818,24 @@ struct SsmConvGgmlCacheOpLowering
                   ConversionPatternRewriter &rewriter) const override {
     Location loc = op.getLoc();
     auto xType = cast<MemRefType>(op.getX().getType());
+    const int64_t channels = xType.getDimSize(3);
+    // A window's cache rows (0 without one).
+    const int64_t stateRows =
+        op.getWindow()
+            ? cast<MemRefType>(op.getState().getType()).getNumElements() /
+                  channels
+            : 0;
     return callWrapper(
         op, kWrapSsmConvGgmlCache, adaptor.getCtx(),
         {adaptor.getX(), adaptor.getWeights(), adaptor.getState(),
-         adaptor.getOutputs()[0], adaptor.getOutputs()[1]},
+         adaptor.getOutputs()[0], adaptor.getOutputs()[1],
+         optionalPointer(op.getWindow(), adaptor.getWindow(), rewriter, loc)},
         {getMemRefDimSize(xType, 2, adaptor.getX(), rewriter, loc),
-         createI64(rewriter, loc, xType.getDimSize(3)),
+         createI64(rewriter, loc, channels),
          createI64(rewriter, loc, op.getKernelSize()),
          createI64(rewriter, loc, op.getActivation() == "silu" ? 1 : 0),
-         optionalPointer(op.getBias(), adaptor.getBias(), rewriter, loc)},
+         optionalPointer(op.getBias(), adaptor.getBias(), rewriter, loc),
+         createI64(rewriter, loc, stateRows)},
         rewriter);
   }
 };
@@ -865,7 +908,8 @@ struct HeadNormRopeOpLowering : public ConvertOpToLLVMPattern<HeadNormRopeOp> {
   }
 };
 
-/// The tokens are the packed rows' third extent.
+/// The tokens are the packed rows' third extent; a replay's pointers and the
+/// step's inputs' are null when they are not given.
 struct GatedDeltaNetGgmlPackedOpLowering
     : public ConvertOpToLLVMPattern<GatedDeltaNetGgmlPackedOp> {
   using ConvertOpToLLVMPattern::ConvertOpToLLVMPattern;
@@ -875,17 +919,29 @@ struct GatedDeltaNetGgmlPackedOpLowering
                   ConversionPatternRewriter &rewriter) const override {
     Location loc = op.getLoc();
     auto qkvType = cast<MemRefType>(op.getQkv().getType());
+    SmallVector<Value> pointers = {
+        adaptor.getQkv(),        adaptor.getAlpha(),     adaptor.getBeta(),
+        adaptor.getDtBias(),     adaptor.getA(),         adaptor.getState(),
+        adaptor.getOutputs()[0], adaptor.getOutputs()[1]};
+    appendReplay(op.getReplay(), adaptor.getReplay(), pointers, rewriter, loc);
+    // The step's inputs, or none.
+    if (op.getOutputs().size() == 6) {
+      llvm::append_range(pointers, adaptor.getOutputs().drop_front(2));
+    } else {
+      auto pointer = LLVM::LLVMPointerType::get(rewriter.getContext());
+      for (int i = 0; i < 4; ++i)
+        pointers.push_back(LLVM::ZeroOp::create(rewriter, loc, pointer));
+    }
     return callWrapper(
-        op, kWrapGatedDeltaNetGgmlPacked, adaptor.getCtx(),
-        {adaptor.getQkv(), adaptor.getAlpha(), adaptor.getBeta(),
-         adaptor.getDtBias(), adaptor.getA(), adaptor.getState(),
-         adaptor.getOutputs()[0], adaptor.getOutputs()[1]},
+        op, kWrapGatedDeltaNetGgmlPacked, adaptor.getCtx(), pointers,
         {getMemRefDimSize(qkvType, 2, adaptor.getQkv(), rewriter, loc),
          createI64(rewriter, loc, op.getHeadsQk()),
          createI64(rewriter, loc, op.getHeadsV()),
          createI64(rewriter, loc, op.getHeadSize()),
          LLVM::ConstantOp::create(rewriter, loc, rewriter.getF32Type(),
-                                  op.getNormEpsilonAttr())},
+                                  op.getNormEpsilonAttr()),
+         createI64(rewriter, loc, pendingTokens(op.getReplay())),
+         createI64(rewriter, loc, op.getKeepReplayed() ? 1 : 0)},
         rewriter);
   }
 };

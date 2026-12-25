@@ -55,8 +55,9 @@ operations. A `MUL_MAT`'s or `MUL_MAT_ID`'s quantization scales (dense F32)
 are read by the emitter: the weight's multiplies the product - an expert's
 scale picked by each route's expert, as GGML's `GET_ROWS` of it - and the
 input's, which cancels, is left out. No lowering reads a `FLASH_ATTN_EXT`'s
-bias or a `GATED_DELTA_NET`'s replay of pending tokens, and the library
-refuses a node that has one.
+bias, and the library refuses a node that has one; a `GATED_DELTA_NET`'s
+replay of pending tokens (`ggml_gated_delta_net_ext`, F32 pending rows and
+I32 counts) is read.
 
 llama.cpp, from the AMD-Ecosystem fork's `ggml-hipep` branch, finds the
 library with `find_package(hipep_backend)` and includes `hipep_backend.h`
@@ -107,7 +108,7 @@ sorting each row whole; as many as the row, each row's indices), `SUM_ROWS`,
 `ADD_ID`, `PAD` (zeros; llama.cpp's backend sampling pads the logits by a row)
 and `REPEAT` (also of one to the step's rows); and hybrid models' recurrent
 layers (Qwen3.5/3.6, Mamba-2): `SSM_CONV`, `GATED_DELTA_NET` (a gate per value
-head), `SSM_SCAN` (one decay a head, states of up to 256), `UNARY` (SiLU,
+head; speculative decoding's replay of pending tokens), `SSM_SCAN` (one decay a head, states of up to 256), `UNARY` (SiLU,
 sigmoid, softplus, exp, neg, tanh, abs, sign, ReLU, GELU, floor, ceil), `CONT`,
 `CPY`, `FILL` (F32 or F16), `CONCAT` and `ARANGE`, their states updated in
 place; and `SQR`, `SQRT`, `LOG` and `POOL_1D` (windows that tile a row:
@@ -264,21 +265,39 @@ caches from attention over a single cache.
    and then copied; a one-slot cache's (one sequence, no rollback) is read
    and written in place, and one sequence's rule over the packed rows of
    its convolution (q, k and v heads of one row, the gate and beta of their
-   projections' columns) is `hip.gated_delta_net_ggml_packed`. A write of
-   part of a state's row (the pending inputs a step stores into some of a
-   cell's) is a `ggml.store` of rows narrow enough to tile it, written as one
-   block of rows from a fixed row (`hip.tensor_scatter`); a stored
-   concatenation (the convolution's window and the step's tokens) writes its
-   parts where they go rather than concatenating them first. One that covers
-   all of the state at the capture's size but not necessarily at every size
-   stays a store until its extents are derived (a store of all of a state at
-   every size is the state reinterpreted). A store into what another store
-   wrote (two of a step's pending inputs in one cache's rows) writes its rows
-   into that result in place. A
+   projections' columns) is `hip.gated_delta_net_ggml_packed`. A rule that
+   replays pending tokens first (llama.cpp's speculative decoding keeps the
+   inputs of tokens it may roll back, not their states) runs them in the same
+   kernel, before the step's: the state is read once and one state is
+   written, the one the replay leaves when it is kept (the step's tokens then
+   give their attention alone), else the step's; from a one-slot cache, over
+   the cache's memory. The packed rule replays alike, and when the step's
+   inputs are kept pending it writes them out as it computes them (the
+   normalized keys, the values, the gates and betas), which the pending
+   stores then read; their reads back (the first row of a `GET_ROWS` of a
+   one-row cache: that row, whatever the ids) read the cache itself. A store
+   into what another store wrote (two of a step's pending inputs in one
+   cache's rows) writes its rows into that result in place. A write of part of a
+   state's row (the pending inputs a step stores into some of a cell's) is a
+   `ggml.store` of rows narrow enough to tile it, written as one block of
+   rows from a fixed row (`hip.tensor_scatter`); a stored concatenation
+   (the convolution's window and the step's tokens) writes its parts where
+   they go rather than concatenating them first. One that covers all of
+   the state at the capture's size but not necessarily at every size stays a
+   store until its extents are derived (a store of all of a state at every
+   size is the state reinterpreted). A
    convolution of one sequence (`SSM_CONV`) with its state carried in a
    cache is `hip.ssm_conv_ggml_cache`, which reads the state's columns and
    a projection's columns (Mamba-2's xBC, with its bias) in place and writes
-   the next state back; the scan reads xBC as the convolution left it. A packed
+   the next state back; the scan reads xBC as the convolution left it. A
+   speculative step's convolution - its window rows picked from a cache of
+   token-major rows, the window and the step's tokens written back over the
+   cache's first rows - is the same operation given the window's rows: it
+   reads them from the cache and writes all the columns back in place. A
+   convolution over the transposed copy of token-major columns (the replay's
+   window and the step's tokens) reads the columns where they are, channels
+   last, without the transposes - the window and the tokens themselves when
+   the columns are their concatenation. A packed
    weight is a `u8` input of its blocks, which the kernels read where
    llama.cpp loaded them: the native kernels for the `HIP_KQUANT_FORMATS`
    formats, and for the block encodings the compiler lowers through
@@ -449,9 +468,9 @@ kernels (`lib/Runtime/Kernels/hip/kquant`, `token_major_gqa`,
 | `hip.top_k_mask` | the mask of the cells a sparse attention's picks keep - picks or picks of blocks, those of a score of minus infinity dropped, extra cells - minus infinity elsewhere |
 | `hip.moe_route` | a mixture of experts' routing - a softmax or a biased sigmoid gate, top-k and weights - in one kernel (QMoE's routing, in llama.cpp's forms) |
 | `hip.strided_gather` | a strided read of a buffer made dense, offset and strides at run time: a view no slice of its storage is |
-| `hip.gated_delta_net_ggml` | GGML's gated delta recurrence, including chunked prompt evaluation and state snapshots |
+| `hip.gated_delta_net_ggml` | GGML's gated delta recurrence, including chunked prompt evaluation, state snapshots and a replay of pending tokens |
 | `hip.gated_delta_net_ggml_cache` | the recurrence with state snapshots written directly into recurrent-cache slots |
-| `hip.gated_delta_net_ggml_packed` | normalized query/key heads and gated recurrence over packed projection rows |
+| `hip.gated_delta_net_ggml_packed` | normalized query/key heads and gated recurrence over packed projection rows, with a replay of pending tokens and the step's inputs written out |
 
 The packed-weight kernels read the K-quants Q4_K, Q5_K and Q6_K with products
 of their own and every other format through one decoder of 32 values

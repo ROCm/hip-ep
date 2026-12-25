@@ -5144,15 +5144,33 @@ HIP_KERNEL_API int hip_gated_delta_net(
 //                 [B, Hv, D, D], the newest first (slot n the state n
 //                 tokens before the last); slots from L on are not written
 //   states        (nullable) where the snapshots go instead: slot n
-//                 state_stride floats past it (a cache's rows); no snapshot
-//                 is then needed
+//                 state_stride floats past it (a cache's rows); it may be
+//                 initial_state's buffer: each thread reads its part of the
+//                 state before it writes it
 // D must be 32, 64, 128 or 256 and Hv a multiple of Hqk.
 //   workspace     (nullable) hip_gated_delta_net_ggml_workspace_bytes of
 //                 device memory (0: none needed): a prompt then runs the
 //                 chunked recurrence on the matrix cores, its chunks' state-
 //                 independent parts prepared there; without it, token by
 //                 token
+//   replay        (nullable) pending tokens run first, of one snapshot
+//                 (hip_gated_delta_net_ggml_replay_t)
 // hip_gated_delta_net_ggml_packed takes the same workspace.
+// A replay of pending tokens (ggml_gated_delta_net_ext, speculative
+// decoding's rollback), run on the state before the step's tokens: the first
+// counts[b] (device I32, each at most `pending`) of sequence b's, with keys
+// [B, pending, Hqk, D], values [B, pending, Hv, D] and gates [B, 2 * pending,
+// Hv] (the pending gates, then the betas), all F32, run as a step's token
+// is. `keep`: the snapshot is the state after them (the step's tokens give
+// the attention alone), not after the step.
+typedef struct {
+  const float* keys;
+  const float* values;
+  const float* gates;
+  const int32_t* counts;
+  int64_t pending;
+  int keep;
+} hip_gated_delta_net_ggml_replay_t;
 HIP_KERNEL_API size_t hip_gated_delta_net_ggml_workspace_bytes(
     int64_t batch, int64_t seq_len, int64_t num_heads_v, int64_t head_size);
 HIP_KERNEL_API int hip_gated_delta_net_ggml(
@@ -5172,7 +5190,8 @@ HIP_KERNEL_API int hip_gated_delta_net_ggml(
     int64_t num_heads_v,
     int64_t head_size,
     int64_t snapshots,
-    void* workspace);
+    void* workspace,
+    const hip_gated_delta_net_ggml_replay_t* replay);
 
 /* Exact int32 matmul. A is [batch, M, K]. b_batch_stride is 0 when every
  * batch reuses one [K, N] matrix and K*N when B is batch-contiguous.
@@ -6060,11 +6079,27 @@ HIP_KERNEL_API int hip_kquant_moe_bias_f32(void *stream, float *output,
  * kernel - 1]; output[t, c] = act(sum_k sx[c][t + k] * weights[c][k] +
  * bias[c]) with sx[c] the state's columns then the tokens', bias [channels]
  * when not null, act SiLU when `activation` is 1; new_state (which may be
- * `state`) gets sx[c]'s last kernel - 1 columns. */
+ * `state`) gets sx[c]'s last kernel - 1 columns. With `window` (kernel - 1
+ * I32 row indices), the state is `state_rows` token-major rows [state_rows,
+ * channels] the carried columns are the named rows of, and new_state's rows
+ * from the first get all of sx's kernel - 1 + tokens columns (at most
+ * state_rows); its others are not written. */
 HIP_KERNEL_API int hip_ssm_conv_ggml_cache_f32(
     void *stream, const float *x, const float *weights, const float *state,
     float *output, float *new_state, int64_t tokens, int64_t channels,
-    int64_t kernel, int activation, const float *bias);
+    int64_t kernel, int activation, const float *bias, const int32_t *window,
+    int64_t state_rows);
+
+/* Where a packed rule writes its step's inputs as a later replay reads
+ * them (hip_gated_delta_net_ggml_replay_t): the normalized keys [T, Hk, D],
+ * the values [T, Hv, D], and the log gates a[h] softplus(alpha + dt_bias)
+ * and betas, [T, Hv] each. */
+typedef struct {
+  float *keys;
+  float *values;
+  float *gates;
+  float *betas;
+} hip_gated_delta_net_ggml_inputs_t;
 
 /* GGML's gated delta rule of one sequence over packed rows qkv [T,
  * (2 Hk + Hv) D] (q heads, k heads, v heads): q and k normalized by
@@ -6073,13 +6108,17 @@ HIP_KERNEL_API int hip_ssm_conv_ggml_cache_f32(
  * sigmoid(beta[t, h]); attention rows [T, Hv D] into `out`, scaled by
  * 1 / sqrt(D), the state [Hv, D, D] from initial_state to final_state (which
  * may be the same buffer); `workspace` as hip_gated_delta_net_ggml's (batch
- * 1). */
+ * 1). `replay` (nullable, batch 1) runs pending tokens first, as
+ * hip_gated_delta_net_ggml's: kept, final_state is the state after them.
+ * `inputs` (nullable) gets the step's inputs; with it, or a kept replay,
+ * the step runs token by token. */
 HIP_KERNEL_API int hip_gated_delta_net_ggml_packed(
     void *stream, const float *qkv, const float *alpha, const float *beta,
     const float *dt_bias, const float *a, const float *initial_state,
     float *out, float *final_state, int64_t seq_len, int64_t num_heads_qk,
     int64_t num_heads_v, int64_t head_size, float norm_epsilon,
-    void *workspace);
+    void *workspace, const hip_gated_delta_net_ggml_replay_t *replay,
+    const hip_gated_delta_net_ggml_inputs_t *inputs);
 
 /* The F32 activation is quantized into `q8_1_scratch` on the way. */
 HIP_KERNEL_API int hip_kquant_matmul(

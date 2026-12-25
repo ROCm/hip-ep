@@ -1159,6 +1159,53 @@ void PrefetchOp::getEffects(
                        SideEffects::DefaultResource::get());
 }
 
+/// A gated delta rule's replay of pending tokens: none, or keys
+/// [B, P, Hk, D], values [B, P, Hv, D] and gates [B, 2 P, Hv, 1] (F32) and
+/// counts [1, 1, 1, B] (I32) against the state [B, Hv, D, D], of one
+/// snapshot; kept only when given.
+/// A replay of `sequences` sequences' pending tokens, against a state of
+/// `valueHeads` heads of width `width`.
+static LogicalResult verifyGatedDeltaNetReplay(Operation *op, int64_t sequences,
+                                               int64_t valueHeads,
+                                               int64_t width, ValueRange replay,
+                                               int64_t snapshots, bool keep) {
+  if (replay.empty())
+    return keep ? op->emitOpError("keeps a replay it was not given")
+                : success();
+  if (replay.size() != 4)
+    return op->emitOpError("requires a replay of keys, values, gates and "
+                           "counts");
+  if (snapshots != 1)
+    return op->emitOpError("requires one snapshot with a replay");
+  auto keysType = cast<ShapedType>(replay[0].getType());
+  auto valuesType = cast<ShapedType>(replay[1].getType());
+  auto gatesType = cast<ShapedType>(replay[2].getType());
+  auto countsType = cast<ShapedType>(replay[3].getType());
+  for (ShapedType type : {keysType, valuesType, gatesType})
+    if (type.getRank() != 4 || !type.getElementType().isF32())
+      return op->emitOpError("requires rank-4 f32 pending rows");
+  if (countsType.getRank() != 4 || !countsType.getElementType().isInteger(32))
+    return op->emitOpError("requires rank-4 i32 counts");
+  const int64_t pending = valuesType.getDimSize(1);
+  if (ShapedType::isDynamic(pending) || pending <= 0 ||
+      keysType.getDimSize(1) != pending || keysType.getDimSize(3) != width ||
+      valuesType.getDimSize(2) != valueHeads ||
+      valuesType.getDimSize(3) != width ||
+      gatesType.getDimSize(1) != 2 * pending ||
+      gatesType.getDimSize(2) != valueHeads || gatesType.getDimSize(3) != 1)
+    return op->emitOpError("requires pending keys [B, P, Hk, D], values "
+                           "[B, P, Hv, D] and gates [B, 2 P, Hv, 1]");
+  for (ShapedType type : {keysType, valuesType, gatesType})
+    if (!areCompatibleDimensions(type.getDimSize(0), sequences))
+      return op->emitOpError("requires the pending rows of the state's "
+                             "sequences");
+  if (!areCompatibleDimensions(countsType.getDimSize(3), sequences) ||
+      countsType.getDimSize(0) != 1 || countsType.getDimSize(1) != 1 ||
+      countsType.getDimSize(2) != 1)
+    return op->emitOpError("requires counts [1, 1, 1, B]");
+  return success();
+}
+
 LogicalResult GatedDeltaNetGgmlOp::verify() {
   if (failed(verifyDpsMode(*this)) ||
       failed(verifyGatedDeltaNetGgml(*this, getQuery(), getKey(), getValue(),
@@ -1167,6 +1214,12 @@ LogicalResult GatedDeltaNetGgmlOp::verify() {
     return failure();
   if (getSnapshots() <= 0)
     return emitOpError("requires at least one snapshot");
+  auto stateType = cast<ShapedType>(getState().getType());
+  if (failed(verifyGatedDeltaNetReplay(*this, stateType.getDimSize(0),
+                                       stateType.getDimSize(1),
+                                       stateType.getDimSize(3), getReplay(),
+                                       getSnapshots(), getKeepReplayed())))
+    return failure();
   // The kernel writes the snapshots after the attention without knowing the
   // buffer's size.
   auto valueType = cast<ShapedType>(getValue().getType());
@@ -1208,6 +1261,12 @@ LogicalResult GatedDeltaNetGgmlCacheOp::verify() {
     return emitOpError("requires the cache it copies of the cache's type");
   if (getSnapshots() <= 0 || getFirstElement() < 0 || getSlotStride() < 0)
     return emitOpError("requires a slot and non-negative offsets");
+  auto stateType = cast<ShapedType>(getState().getType());
+  if (failed(verifyGatedDeltaNetReplay(*this, stateType.getDimSize(0),
+                                       stateType.getDimSize(1),
+                                       stateType.getDimSize(3), getReplay(),
+                                       getSnapshots(), getKeepReplayed())))
+    return failure();
   // Every slot lies in the cache, and no two overlap, when the sequences are
   // known.
   auto valueType = cast<ShapedType>(getValue().getType());
@@ -1250,10 +1309,21 @@ LogicalResult SsmConvGgmlCacheOp::verify() {
   if (k < 2 || !weightsType.hasStaticShape() ||
       weightsType.getNumElements() != channels * k)
     return emitOpError("requires K >= 2 taps for each channel");
-  if (!stateType.hasStaticShape() || stateType != newStateType ||
-      stateType.getNumElements() != channels * (k - 1))
+  if (Value window = getWindow()) {
+    auto windowType = cast<ShapedType>(window.getType());
+    if (!windowType.getElementType().isInteger(32) ||
+        !windowType.hasStaticShape() || windowType.getNumElements() != k - 1)
+      return emitOpError("requires a window of K - 1 I32 rows");
+    if (!stateType.hasStaticShape() || stateType != newStateType ||
+        stateType.getNumElements() % channels != 0 ||
+        stateType.getNumElements() / channels < k - 1)
+      return emitOpError("requires a cache of rows of C values, at least "
+                         "K - 1, written back as the same type");
+  } else if (!stateType.hasStaticShape() || stateType != newStateType ||
+             stateType.getNumElements() != channels * (k - 1)) {
     return emitOpError("requires a state of K - 1 columns a channel, "
                        "written back as the same type");
+  }
   if (getActivation() != "none" && getActivation() != "silu")
     return emitOpError("requires activation \"none\" or \"silu\"");
   if (Value bias = getBias()) {
@@ -1266,9 +1336,9 @@ LogicalResult SsmConvGgmlCacheOp::verify() {
 }
 
 LogicalResult GatedDeltaNetGgmlPackedOp::verify() {
-  if (getOutputs().size() != 2)
-    return emitOpError("requires two outputs: the attention rows and the "
-                       "state");
+  if (getOutputs().size() != 2 && getOutputs().size() != 6)
+    return emitOpError("requires two outputs, the attention rows and the "
+                       "state, or six with the step's inputs");
   if (failed(verifyDpsMode(*this)))
     return failure();
   for (Value output : getOutputs())
@@ -1299,6 +1369,24 @@ LogicalResult GatedDeltaNetGgmlPackedOp::verify() {
   if (outType.getRank() != 4 || outType.isDynamicDim(3) ||
       outType.getDimSize(3) != hv * d)
     return emitOpError("requires [.., Hv * D] attention rows");
+  if (failed(verifyGatedDeltaNetReplay(*this, 1, hv, d, getReplay(), 1,
+                                       getKeepReplayed())))
+    return failure();
+  if (getOutputs().size() == 6) {
+    const auto rows = [&](Value value, int64_t heads, int64_t width) {
+      auto type = cast<ShapedType>(value.getType());
+      return type.getRank() == 4 && type.getElementType().isF32() &&
+             type.getDimSize(0) == 1 &&
+             areCompatibleDimensions(type.getDimSize(1),
+                                     qkvType.getDimSize(2)) &&
+             type.getDimSize(2) == heads && type.getDimSize(3) == width;
+    };
+    ValueRange outputs = getOutputs();
+    if (!rows(outputs[2], hk, d) || !rows(outputs[3], hv, d) ||
+        !rows(outputs[4], hv, 1) || !rows(outputs[5], hv, 1))
+      return emitOpError("requires the step's keys [1, T, Hk, D], values "
+                         "[1, T, Hv, D], gates and betas [1, T, Hv, 1]");
+  }
   return success();
 }
 

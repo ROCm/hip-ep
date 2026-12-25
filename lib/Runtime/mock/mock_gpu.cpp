@@ -1213,13 +1213,16 @@ int wrap_head_norm_rope(RuntimeState *state, const float *rows, float *output,
   return 0;
 }
 
-int wrap_gated_delta_net_ggml(RuntimeState *state, const float *query,
-                              const float *key, const float *value,
-                              const float *gate, const float *beta,
-                              const float *initial_state, float *output,
-                              int64_t batch, int64_t seq_len,
-                              int64_t num_heads_qk, int64_t num_heads_v,
-                              int64_t head_size, int64_t snapshots) {
+int wrap_gated_delta_net_ggml(
+    RuntimeState *state, const float *query, const float *key,
+    const float *value, const float *gate, const float *beta,
+    const float *initial_state, float *output, const float *pending_keys,
+    const float *pending_values, const float *pending_gates,
+    const int32_t *pending_counts, int64_t batch, int64_t seq_len,
+    int64_t num_heads_qk, int64_t num_heads_v, int64_t head_size,
+    int64_t snapshots, int64_t pending, int64_t keep) {
+  (void)pending_keys, (void)pending_values, (void)pending_gates,
+      (void)pending_counts, (void)pending, (void)keep;
   if (!state || !query || !key || !value || !gate || !beta || !initial_state ||
       !output)
     return -1;
@@ -1242,9 +1245,14 @@ int wrap_gated_delta_net_ggml_cache(
     RuntimeState *state, const float *query, const float *key,
     const float *value, const float *gate, const float *beta,
     const float *initial_state, const float *cache, float *output,
-    float *cache_out, int64_t batch, int64_t seq_len, int64_t num_heads_qk,
-    int64_t num_heads_v, int64_t head_size, int64_t snapshots,
-    int64_t first_element, int64_t slot_stride, int64_t cache_elements) {
+    float *cache_out, const float *pending_keys, const float *pending_values,
+    const float *pending_gates, const int32_t *pending_counts, int64_t batch,
+    int64_t seq_len, int64_t num_heads_qk, int64_t num_heads_v,
+    int64_t head_size, int64_t snapshots, int64_t first_element,
+    int64_t slot_stride, int64_t cache_elements, int64_t pending,
+    int64_t keep) {
+  (void)pending_keys, (void)pending_values, (void)pending_gates,
+      (void)pending_counts, (void)pending, (void)keep;
   if (!state || !query || !key || !value || !gate || !beta || !initial_state ||
       !output || !cache_out || cache_elements <= 0)
     return -1;
@@ -1328,10 +1336,12 @@ int wrap_kquant_swiglu_q8_1(
 
 int wrap_ssm_conv_ggml_cache(RuntimeState *state, const float *x,
                              const float *weights, const float *conv_state,
-                             float *output, float *new_state, int64_t tokens,
+                             float *output, float *new_state,
+                             const int32_t *window, int64_t tokens,
                              int64_t channels, int64_t kernel,
-                             int64_t activation, const float *bias) {
-  (void)activation, (void)bias;
+                             int64_t activation, const float *bias,
+                             int64_t state_rows) {
+  (void)activation, (void)bias, (void)window, (void)state_rows;
   if (!state || !x || !weights || !conv_state || !output || !new_state)
     return -1;
   MOCK_PRINT("[MOCK] wrap_ssm_conv_ggml_cache(tokens=%lld, channels=%lld, "
@@ -1340,14 +1350,19 @@ int wrap_ssm_conv_ggml_cache(RuntimeState *state, const float *x,
   return 0;
 }
 
-int wrap_gated_delta_net_ggml_packed(RuntimeState *state, const float *qkv,
-                                     const float *alpha, const float *beta,
-                                     const float *dt_bias, const float *a,
-                                     const float *rule_state, float *output,
-                                     float *new_state, int64_t tokens,
-                                     int64_t heads_qk, int64_t heads_v,
-                                     int64_t head_size, float norm_epsilon) {
+int wrap_gated_delta_net_ggml_packed(
+    RuntimeState *state, const float *qkv, const float *alpha,
+    const float *beta, const float *dt_bias, const float *a,
+    const float *rule_state, float *output, float *new_state,
+    const float *pending_keys, const float *pending_values,
+    const float *pending_gates, const int32_t *pending_counts, float *step_keys,
+    float *step_values, float *step_gates, float *step_betas, int64_t tokens,
+    int64_t heads_qk, int64_t heads_v, int64_t head_size, float norm_epsilon,
+    int64_t pending, int64_t keep) {
   (void)heads_qk, (void)head_size, (void)norm_epsilon;
+  (void)pending_keys, (void)pending_values, (void)pending_gates;
+  (void)pending_counts, (void)step_keys, (void)step_values, (void)step_gates;
+  (void)step_betas, (void)pending, (void)keep;
   if (!state || !qkv || !alpha || !beta || !dt_bias || !a || !rule_state ||
       !output || !new_state)
     return -1;

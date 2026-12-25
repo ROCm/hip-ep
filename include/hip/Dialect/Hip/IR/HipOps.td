@@ -9361,6 +9361,15 @@ def Hip_GatedDeltaNetGgmlOp : Hip_DpsOp_AutoReify<"gated_delta_net_ggml"> {
     `snapshots` tokens, the newest first; slots past the step's tokens are
     not written. `D` is 32, 64, 128 or 256.
 
+    A `replay` (`ggml_gated_delta_net_ext`, speculative decoding's rollback)
+    runs pending tokens on the state first, as a step's tokens run, giving no
+    attention: the first `counts[b]` of sequence b's P pending tokens, their
+    `keys` `[B, P, Hk, D]`, `values` `[B, P, Hv, D]` and `gates`
+    `[B, 2 P, Hv, 1]` (the P gates, then the P betas), all F32, and `counts`
+    I32 `[1, 1, 1, B]`. It takes one snapshot; with `keep_replayed` that is
+    the state after the pending tokens, the step's tokens giving their
+    attention alone.
+
     ```mlir
     hip.gated_delta_net_ggml(%ctx)
         ins(%q, %k, %v, %g, %b, %s : memref<1x?x16x128xf32, 1>, ...)
@@ -9375,13 +9384,16 @@ def Hip_GatedDeltaNetGgmlOp : Hip_DpsOp_AutoReify<"gated_delta_net_ggml"> {
     Hip_TensorOrMemRef:$gate,
     Hip_TensorOrMemRef:$beta,
     Hip_TensorOrMemRef:$state,
+    Variadic<Hip_TensorOrMemRef>:$replay,
     Hip_TensorOrMemRef:$output,
-    I64Attr:$snapshots
+    I64Attr:$snapshots,
+    UnitAttr:$keep_replayed
   );
   let assemblyFormat = [{
     `(` $ctx `)` `ins` `(` $query `,` $key `,` $value `,` $gate `,` $beta `,`
     $state `:` type($query) `,` type($key) `,` type($value) `,` type($gate)
     `,` type($beta) `,` type($state) `)`
+    (`replay` `(` $replay^ `:` type($replay) `)`)?
     `outs` `(` $output `:` type($output) `)`
     attr-dict (`:` type($result_tensors)^)?
   }];
@@ -9389,7 +9401,8 @@ def Hip_GatedDeltaNetGgmlOp : Hip_DpsOp_AutoReify<"gated_delta_net_ggml"> {
 }
 
 def Hip_GatedDeltaNetGgmlPackedOp
-    : Hip_DpsOp_AutoReify<"gated_delta_net_ggml_packed"> {
+    : Hip_DpsOp_AutoReify<"gated_delta_net_ggml_packed",
+                          [AttrSizedOperandSegments]> {
   let summary = "GGML's gated delta rule of one sequence over packed rows";
   let description = [{
     GGML's GATED_DELTA_NET of one sequence as llama.cpp builds it around a
@@ -9403,6 +9416,13 @@ def Hip_GatedDeltaNetGgmlPackedOp
     buffer: each thread reads its part before it writes it), and the
     attention rows `[T, Hv * D]` from the start of `outputs[0]`, whose rows
     past them are left as they are. The output is scaled by 1 / sqrt(D).
+
+    A `replay` (pending keys `[1, P, Hk, D]`, values `[1, P, Hv, D]`, gates
+    then betas `[1, 2 P, Hv, 1]`, counts `[1, 1, 1, 1]`) runs as
+    hip.gated_delta_net_ggml's, before the step's tokens; `keep_replayed`:
+    `outputs[1]` is the state after it. Four more outputs get the step's
+    inputs as a later replay reads them: the normalized keys `[1, T, Hk, D]`,
+    the values `[1, T, Hv, D]`, the log gates and the betas `[1, T, Hv, 1]`.
   }];
   let arguments = (ins
     Hip_ContextType:$ctx,
@@ -9412,16 +9432,19 @@ def Hip_GatedDeltaNetGgmlPackedOp
     Hip_TensorOrMemRef:$dt_bias,
     Hip_TensorOrMemRef:$a,
     Hip_TensorOrMemRef:$state,
+    Variadic<Hip_TensorOrMemRef>:$replay,
     Variadic<Hip_TensorOrMemRef>:$outputs,
     I64Attr:$heads_qk,
     I64Attr:$heads_v,
     I64Attr:$head_size,
-    F32Attr:$norm_epsilon
+    F32Attr:$norm_epsilon,
+    UnitAttr:$keep_replayed
   );
   let assemblyFormat = [{
     `(` $ctx `)` `ins` `(` $qkv `,` $alpha `,` $beta `,` $dt_bias `,` $a `,`
     $state `:` type($qkv) `,` type($alpha) `,` type($beta) `,`
     type($dt_bias) `,` type($a) `,` type($state) `)`
+    (`replay` `(` $replay^ `:` type($replay) `)`)?
     `outs` `(` $outputs `:` type($outputs) `)`
     attr-dict (`:` type($result_tensors)^)?
   }];
@@ -9443,6 +9466,13 @@ def Hip_SsmConvGgmlCacheOp : Hip_DpsOp_AutoReify<"ssm_conv_ggml_cache",
     may be `state`'s buffer: each channel's columns are read before they are
     written, by the thread that writes them. GGML's concatenation, SSM_CONV
     and copy of the new columns into the cache, in one.
+
+    With a `window` (K - 1 I32 row indices), `state` is a cache of R
+    token-major rows `[R, C]` (`R * C` values) whose named rows are the
+    carried columns, oldest first, and `outputs[1]` is the cache with its
+    rows from the first holding all of `sx`'s K - 1 + T columns (at most R);
+    its later rows are the cache's. A speculative step's window, picked from
+    the cache's rows, and its tokens written back over them.
   }];
   let arguments = (ins
     Hip_ContextType:$ctx,
@@ -9450,6 +9480,7 @@ def Hip_SsmConvGgmlCacheOp : Hip_DpsOp_AutoReify<"ssm_conv_ggml_cache",
     Hip_TensorOrMemRef:$weights,
     Hip_TensorOrMemRef:$state,
     Optional<Hip_TensorOrMemRef>:$bias,
+    Optional<Hip_TensorOrMemRef>:$window,
     Variadic<Hip_TensorOrMemRef>:$outputs,
     I64Attr:$kernel_size,
     DefaultValuedStrAttr<StrAttr, "none">:$activation
@@ -9458,6 +9489,7 @@ def Hip_SsmConvGgmlCacheOp : Hip_DpsOp_AutoReify<"ssm_conv_ggml_cache",
     `(` $ctx `)` `ins` `(` $x `,` $weights `,` $state `:` type($x) `,`
     type($weights) `,` type($state) `)`
     (`bias` `(` $bias^ `:` type($bias) `)`)?
+    (`window` `(` $window^ `:` type($window) `)`)?
     `outs` `(` $outputs `:` type($outputs) `)`
     attr-dict (`:` type($result_tensors)^)?
   }];
@@ -9552,7 +9584,7 @@ def Hip_GatedDeltaNetGgmlCacheOp
     unless it is `outputs[1]`'s buffer, as a state updated in place is). It
     is GGML's copy of the snapshots into the cache's slots, done as the
     kernel goes: a state written in place is read by the threads that write
-    it before they do.
+    it before they do. A `replay` runs as hip.gated_delta_net_ggml's.
 
     ```mlir
     hip.gated_delta_net_ggml_cache(%ctx)
@@ -9571,16 +9603,19 @@ def Hip_GatedDeltaNetGgmlCacheOp
     Hip_TensorOrMemRef:$gate,
     Hip_TensorOrMemRef:$beta,
     Hip_TensorOrMemRef:$state,
+    Variadic<Hip_TensorOrMemRef>:$replay,
     Optional<Hip_TensorOrMemRef>:$cache,
     Variadic<Hip_TensorOrMemRef>:$outputs,
     I64Attr:$snapshots,
     I64Attr:$first_element,
-    I64Attr:$slot_stride
+    I64Attr:$slot_stride,
+    UnitAttr:$keep_replayed
   );
   let assemblyFormat = [{
     `(` $ctx `)` `ins` `(` $query `,` $key `,` $value `,` $gate `,` $beta `,`
     $state `:` type($query) `,` type($key) `,` type($value) `,` type($gate)
     `,` type($beta) `,` type($state) `)`
+    (`replay` `(` $replay^ `:` type($replay) `)`)?
     (`cache` `(` $cache^ `:` type($cache) `)`)?
     `outs` `(` $outputs `:` type($outputs) `)`
     attr-dict (`:` type($result_tensors)^)?

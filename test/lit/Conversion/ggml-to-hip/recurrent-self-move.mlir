@@ -1,7 +1,7 @@
 // Copyright (C) 2026 Advanced Micro Devices, Inc. All rights reserved.
 // Licensed under the MIT License.
 
-// RUN: hip-mlir-opt %s --hip-add-context-arg --convert-ggml-to-hip | FileCheck %s
+// RUN: hip-mlir-opt %s --split-input-file --hip-add-context-arg --convert-ggml-to-hip | FileCheck %s
 
 // llama.cpp moves the gathered state of a one-row cache into the cache before
 // it reads it (a copy of the cache onto itself). The convolution still reads
@@ -39,4 +39,27 @@ func.func @conv_state_moved(%cache: tensor<1x1x1x30720xf32, #cache>,
   %y = ggml.ssm_conv %cat, %w : (tensor<1x1x10240x4xf32, #cat>, tensor<1x1x10240x4xf32, #w>) -> tensor<1x1x1x10240xf32, #x>
   %a = ggml.unary %y {unary_kind = #ggml.unary_kind<silu>} : (tensor<1x1x1x10240xf32, #x>) -> tensor<1x1x1x10240xf32, #x>
   return %a, %written : tensor<1x1x1x10240xf32, #x>, tensor<1x1x1x30720xf32, #cache>
+}
+
+// -----
+
+// The first row of a GET_ROWS of a one-row cache (llama.cpp's read of a step's
+// pending inputs, one sequence): the cache itself, whatever the ids; no
+// gather.
+
+#pending = #ggml.layout<ne = [6144, 1, 1, 1], nb = [4, 24576, 24576, 24576], offset = 0>
+#seqs = #ggml.layout<ne = [1*s0, 1, 1, 1], nb = [4, 4*s0, 4*s0, 4*s0], offset = 0>
+#gathered = #ggml.layout<ne = [6144, 1*s0, 1, 1], nb = [4, 24576, 24576*s0, 24576*s0], offset = 0>
+
+// CHECK-LABEL: func.func @pending_read(
+// CHECK-SAME: %[[CACHE:[^:]+]]: tensor<1x1x1x6144xf32>
+// CHECK-NOT: hip.gather
+// CHECK: hip.add(%{{.*}}) ins(%[[CACHE]], %[[CACHE]]
+func.func @pending_read(%cache: tensor<1x1x1x6144xf32, #pending>,
+                        %ids: tensor<1x1x1x?xi32, #seqs>)
+    -> tensor<1x1x1x6144xf32, #pending> {
+  %g = ggml.get_rows %cache, %ids : (tensor<1x1x1x6144xf32, #pending>, tensor<1x1x1x?xi32, #seqs>) -> tensor<1x1x?x6144xf32, #gathered>
+  %row = ggml.view %g : (tensor<1x1x?x6144xf32, #gathered>) -> tensor<1x1x1x6144xf32, #pending>
+  %y = ggml.add %row, %row : (tensor<1x1x1x6144xf32, #pending>, tensor<1x1x1x6144xf32, #pending>) -> tensor<1x1x1x6144xf32, #pending>
+  return %y : tensor<1x1x1x6144xf32, #pending>
 }

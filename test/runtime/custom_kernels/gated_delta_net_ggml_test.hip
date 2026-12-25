@@ -5,7 +5,8 @@
 
 //===- gated_delta_net_ggml_test.hip - GGML's gated delta rule on the GPU -===//
 //
-// hip_gated_delta_net_ggml against a double-precision host recurrence:
+// hip_gated_delta_net_ggml and its replay against a double-precision host
+// recurrence:
 // attention to a relative 1e-4 (5e-3 for a prompt given the workspace, which
 // runs on the chunked kernels),
 // every snapshot slot the step writes to as much of the state's scale, and the slots it does not write left as they were -
@@ -175,7 +176,7 @@ bool runCase(const Case &c, std::mt19937 &random, bool prepared) {
       static_cast<const float *>(ds.get()), static_cast<float *>(dout.get()),
       c.cached ? static_cast<float *>(dcache.get()) + c.firstElement : nullptr,
       c.cached ? slotStride : 0, B, T, Hk, Hv, D, c.snapshots,
-      workspace.get());
+      workspace.get(), nullptr);
   if (status != 0 ||
       !checkHip(hipDeviceSynchronize(), "hipDeviceSynchronize", kTestName) ||
       !checkHip(hipMemcpy(out.data(), dout.get(), outElements * 4,
@@ -229,14 +230,24 @@ bool runCase(const Case &c, std::mt19937 &random, bool prepared) {
   return passed;
 }
 
+/// A packed rule's replay: `count` of `pending` tokens run first, the state
+/// they leave kept or not, and whether the rule writes its step's inputs.
+struct PackedReplay {
+  int64_t pending = 0;
+  int32_t count = 0;
+  bool keep = false;
+  bool inputs = false;
+};
+
 /// hip_gated_delta_net_ggml_packed (one sequence): q, k and v heads of each
 /// token's packed row, q and k L2-normalized with D times `epsilon`, the
 /// gate exp(a softplus(alpha + dt_bias)) and beta sigmoid(beta) - against the
 /// reference of the same values in GGML's form: the attention and the state
-/// after the last token.
+/// after the last token (after the replay's, kept), and the step's inputs
+/// as they are written.
 bool runPacked(const char *name, int64_t tokens, int64_t keyHeads,
                int64_t valueHeads, int64_t width, std::mt19937 &random,
-               bool prepared) {
+               bool prepared, PackedReplay replayed = {}) {
   const int64_t D = width, Hk = keyHeads, Hv = valueHeads, T = tokens;
   const int64_t rowWidth = (2 * Hk + Hv) * D;
   const float epsilon = 1e-6f;
@@ -286,26 +297,93 @@ bool runPacked(const char *name, int64_t tokens, int64_t keyHeads,
           static_cast<float>(1.0 / (1.0 + std::exp(-beta[t * Hv + h])));
     }
   }
+  // The replay's pending tokens (normalized keys, values, log gates then
+  // betas), run on the host over the state the step starts from.
+  const int64_t P = replayed.pending;
+  std::vector<float> pendingKeys(static_cast<size_t>(P * Hk * D));
+  std::vector<float> pendingValues(static_cast<size_t>(P * Hv * D));
+  std::vector<float> pendingGates(static_cast<size_t>(2 * P * Hv));
+  for (int64_t r = 0; r < P * Hk; ++r) {
+    double norm = 0.0;
+    for (int64_t i = 0; i < D; ++i) {
+      pendingKeys[r * D + i] = normal(random);
+      norm += static_cast<double>(pendingKeys[r * D + i]) *
+              pendingKeys[r * D + i];
+    }
+    for (int64_t i = 0; i < D; ++i)
+      pendingKeys[r * D + i] =
+          static_cast<float>(pendingKeys[r * D + i] / std::sqrt(norm));
+  }
+  for (float &x : pendingValues)
+    x = normal(random);
+  for (int64_t t = 0; t < P; ++t)
+    for (int64_t h = 0; h < Hv; ++h) {
+      pendingGates[t * Hv + h] = -2.0f * unit(random);
+      pendingGates[(P + t) * Hv + h] = unit(random);
+    }
+  std::vector<double> start(state.begin(), state.end());
+  for (int64_t h = 0; h < Hv; ++h)
+    for (int64_t t = 0; t < replayed.count; ++t) {
+      const float *kt = &pendingKeys[(t * Hk + h % Hk) * D];
+      const double gate = std::exp(
+          static_cast<double>(pendingGates[t * Hv + h]));
+      const double beta_ = pendingGates[(P + t) * Hv + h];
+      for (int64_t row = 0; row < D; ++row) {
+        double *sr = &start[(h * D + row) * D];
+        double kv = 0.0;
+        for (int64_t i = 0; i < D; ++i) {
+          sr[i] *= gate;
+          kv += sr[i] * kt[i];
+        }
+        const double delta =
+            beta_ * (pendingValues[(t * Hv + h) * D + row] - kv);
+        for (int64_t i = 0; i < D; ++i)
+          sr[i] += kt[i] * delta;
+      }
+    }
+
   const Case c{name, 1, T, Hk, Hv, D, 1};
   std::vector<double> expectedOut, expectedSlots;
   std::vector<bool> written;
-  reference(c, q, k, v, g, b, state, expectedOut, expectedSlots, written);
+  reference(c, q, k, v, g, b, std::vector<float>(start.begin(), start.end()),
+            expectedOut, expectedSlots, written);
+  if (replayed.keep)
+    expectedSlots = start;
 
+  const int32_t count = replayed.count;
   DeviceBuffer dPacked(packed.size() * 4), dAlpha(alpha.size() * 4),
       dBeta(beta.size() * 4), dBias(dtBias.size() * 4), dA(a.size() * 4),
       dState(state.size() * 4), dOut(expectedOut.size() * 4),
-      dFinal(state.size() * 4);
+      dFinal(state.size() * 4), dKeys(pendingKeys.size() * 4 + 4),
+      dValues(pendingValues.size() * 4 + 4), dGates(pendingGates.size() * 4 + 4),
+      dCount(4), dStepKeys(k.size() * 4), dStepValues(v.size() * 4),
+      dStepGates(g.size() * 4), dStepBetas(b.size() * 4);
   const auto upload = [](DeviceBuffer &to, const std::vector<float> &from) {
     return hipMemcpy(to.get(), from.data(), from.size() * 4,
                      hipMemcpyHostToDevice) == hipSuccess;
   };
   if (!upload(dPacked, packed) || !upload(dAlpha, alpha) ||
       !upload(dBeta, beta) || !upload(dBias, dtBias) || !upload(dA, a) ||
-      !upload(dState, state)) {
+      !upload(dState, state) || !upload(dKeys, pendingKeys) ||
+      !upload(dValues, pendingValues) || !upload(dGates, pendingGates) ||
+      hipMemcpy(dCount.get(), &count, 4, hipMemcpyHostToDevice) !=
+          hipSuccess) {
     std::fprintf(stderr, "%s: %s: cannot set up the buffers\n", kTestName,
                  name);
     return false;
   }
+  hip_gated_delta_net_ggml_replay_t replay{};
+  replay.keys = static_cast<const float *>(dKeys.get());
+  replay.values = static_cast<const float *>(dValues.get());
+  replay.gates = static_cast<const float *>(dGates.get());
+  replay.counts = static_cast<const int32_t *>(dCount.get());
+  replay.pending = P;
+  replay.keep = replayed.keep;
+  hip_gated_delta_net_ggml_inputs_t inputs{
+      static_cast<float *>(dStepKeys.get()),
+      static_cast<float *>(dStepValues.get()),
+      static_cast<float *>(dStepGates.get()),
+      static_cast<float *>(dStepBetas.get())};
   const Workspace workspace(
       prepared ? hip_gated_delta_net_ggml_workspace_bytes(1, T, Hv, D) : 0);
   const int status = hip_gated_delta_net_ggml_packed(
@@ -316,7 +394,8 @@ bool runPacked(const char *name, int64_t tokens, int64_t keyHeads,
       static_cast<const float *>(dA.get()),
       static_cast<const float *>(dState.get()),
       static_cast<float *>(dOut.get()), static_cast<float *>(dFinal.get()), T,
-      Hk, Hv, D, epsilon, workspace.get());
+      Hk, Hv, D, epsilon, workspace.get(), P > 0 ? &replay : nullptr,
+      replayed.inputs ? &inputs : nullptr);
   std::vector<float> out(expectedOut.size()), final(state.size());
   if (status != 0 ||
       !checkHip(hipDeviceSynchronize(), "hipDeviceSynchronize", kTestName) ||
@@ -330,6 +409,25 @@ bool runPacked(const char *name, int64_t tokens, int64_t keyHeads,
                  status);
     return false;
   }
+  // The step's inputs, as GGML's form reads them.
+  double inputError = 0.0;
+  if (replayed.inputs) {
+    const std::pair<const DeviceBuffer *, const std::vector<float> *>
+        expectedInputs[] = {{&dStepKeys, &k},
+                            {&dStepValues, &v},
+                            {&dStepGates, &g},
+                            {&dStepBetas, &b}};
+    for (const auto &[buffer, expected] : expectedInputs) {
+      std::vector<float> got(expected->size());
+      if (!checkHip(hipMemcpy(got.data(), buffer->get(), got.size() * 4,
+                              hipMemcpyDeviceToHost),
+                    "hipMemcpy", kTestName))
+        return false;
+      for (size_t i = 0; i < got.size(); ++i)
+        inputError = std::max(inputError, std::abs(got[i] - (*expected)[i]) /
+                                              (std::abs((*expected)[i]) + 1e-2));
+    }
+  }
   double outError = 0.0, stateError = 0.0;
   for (size_t i = 0; i < out.size(); ++i)
     outError = std::max(outError, std::abs(out[i] - expectedOut[i]) /
@@ -339,8 +437,174 @@ bool runPacked(const char *name, int64_t tokens, int64_t keyHeads,
                                           (std::abs(expectedSlots[i]) + 1e-1));
   // As runCase: a prompt given the workspace runs chunked.
   const double tolerance = prepared && T >= 16 && D == 128 ? 5e-3 : 1e-4;
+  const bool passed =
+      outError < tolerance && stateError < tolerance && inputError < 1e-5;
+  std::printf("  %s packed %s%s: attention %.2e, state %.2e, inputs %.2e\n",
+              passed ? "ok  " : "FAIL", name, prepared ? ", prepared" : "",
+              outError, stateError, inputError);
+  return passed;
+}
+
+/// Where a replaying rule writes its snapshot: after the attention, into a
+/// cache of its own, or over the initial state.
+enum class SnapshotForm { Packed, Cache, InPlace };
+
+/// hip_gated_delta_net_ggml with a replay: the first counts[b] of sequence
+/// b's P pending tokens (gates, then betas, in one array) run before the
+/// step's, against the host recurrence; kept, the snapshot is the state they
+/// leave.
+bool runReplay(const char *name, int64_t batch, int64_t tokens,
+               int64_t pending, std::vector<int32_t> counts, int64_t keyHeads,
+               int64_t valueHeads, int64_t width, bool keep, SnapshotForm form,
+               bool prepared, std::mt19937 &random) {
+  const int64_t B = batch, T = tokens, P = pending, Hk = keyHeads,
+                Hv = valueHeads, D = width;
+  std::normal_distribution<float> normal(0.0f, 1.0f);
+  std::uniform_real_distribution<float> unit(0.0f, 1.0f);
+  const auto unitRows = [&](int64_t rows) {
+    std::vector<float> x(static_cast<size_t>(rows * D));
+    for (int64_t r = 0; r < rows; ++r) {
+      double norm = 0.0;
+      for (int64_t i = 0; i < D; ++i) {
+        x[r * D + i] = normal(random);
+        norm += static_cast<double>(x[r * D + i]) * x[r * D + i];
+      }
+      for (int64_t i = 0; i < D; ++i)
+        x[r * D + i] = static_cast<float>(x[r * D + i] / std::sqrt(norm));
+    }
+    return x;
+  };
+  std::vector<float> q = unitRows(B * T * Hk), k = unitRows(B * T * Hk);
+  std::vector<float> keys = unitRows(B * P * Hk);
+  std::vector<float> v(static_cast<size_t>(B * T * Hv * D));
+  std::vector<float> g(static_cast<size_t>(B * T * Hv)), beta(g.size());
+  std::vector<float> values(static_cast<size_t>(B * P * Hv * D));
+  std::vector<float> gates(static_cast<size_t>(B * 2 * P * Hv));
+  std::vector<float> state(static_cast<size_t>(B * Hv * D * D));
+  for (std::vector<float> *x : {&v, &values})
+    for (float &e : *x)
+      e = normal(random);
+  for (size_t i = 0; i < g.size(); ++i) {
+    g[i] = -2.0f * unit(random);
+    beta[i] = unit(random);
+  }
+  for (int64_t b = 0; b < B; ++b)
+    for (int64_t t = 0; t < P; ++t)
+      for (int64_t h = 0; h < Hv; ++h) {
+        gates[(b * 2 * P + t) * Hv + h] = -2.0f * unit(random);
+        gates[(b * 2 * P + P + t) * Hv + h] = unit(random);
+      }
+  for (float &x : state)
+    x = 0.1f * normal(random);
+
+  // The replay on the host, then the step from the state it leaves.
+  std::vector<double> replayed(state.begin(), state.end());
+  for (int64_t b = 0; b < B; ++b)
+    for (int64_t h = 0; h < Hv; ++h)
+      for (int64_t t = 0; t < counts[b]; ++t) {
+        const float *kt = &keys[((b * P + t) * Hk + h % Hk) * D];
+        const float *vt = &values[((b * P + t) * Hv + h) * D];
+        const double gate =
+            std::exp(static_cast<double>(gates[(b * 2 * P + t) * Hv + h]));
+        const double beta_ = gates[(b * 2 * P + P + t) * Hv + h];
+        for (int64_t row = 0; row < D; ++row) {
+          double *sr = &replayed[((b * Hv + h) * D + row) * D];
+          double kv = 0.0;
+          for (int64_t i = 0; i < D; ++i) {
+            sr[i] *= gate;
+            kv += sr[i] * kt[i];
+          }
+          const double delta = beta_ * (vt[row] - kv);
+          for (int64_t i = 0; i < D; ++i)
+            sr[i] += kt[i] * delta;
+        }
+      }
+  const Case c{name, B, T, Hk, Hv, D, 1};
+  std::vector<double> expectedOut, expectedSlots;
+  std::vector<bool> written;
+  reference(c, q, k, v, g, beta,
+            std::vector<float>(replayed.begin(), replayed.end()), expectedOut,
+            expectedSlots, written);
+  if (keep)
+    expectedSlots = replayed;
+
+  const size_t stateElements = state.size();
+  const size_t outElements =
+      expectedOut.size() + (form == SnapshotForm::Packed ? stateElements : 0);
+  DeviceBuffer dq(q.size() * 4), dk(k.size() * 4), dv(v.size() * 4),
+      dg(g.size() * 4), db(beta.size() * 4), ds(stateElements * 4),
+      dout(outElements * 4), dcache(stateElements * 4),
+      dKeys(keys.size() * 4), dValues(values.size() * 4),
+      dGates(gates.size() * 4), dCounts(counts.size() * 4);
+  const auto upload = [](DeviceBuffer &to, const void *from, size_t bytes) {
+    return hipMemcpy(to.get(), from, bytes, hipMemcpyHostToDevice) ==
+           hipSuccess;
+  };
+  if (!upload(dq, q.data(), q.size() * 4) ||
+      !upload(dk, k.data(), k.size() * 4) ||
+      !upload(dv, v.data(), v.size() * 4) ||
+      !upload(dg, g.data(), g.size() * 4) ||
+      !upload(db, beta.data(), beta.size() * 4) ||
+      !upload(ds, state.data(), stateElements * 4) ||
+      !upload(dKeys, keys.data(), keys.size() * 4) ||
+      !upload(dValues, values.data(), values.size() * 4) ||
+      !upload(dGates, gates.data(), gates.size() * 4) ||
+      !upload(dCounts, counts.data(), counts.size() * 4)) {
+    std::fprintf(stderr, "%s: replay %s: cannot set up the buffers\n",
+                 kTestName, name);
+    return false;
+  }
+  hip_gated_delta_net_ggml_replay_t replay{};
+  replay.keys = static_cast<const float *>(dKeys.get());
+  replay.values = static_cast<const float *>(dValues.get());
+  replay.gates = static_cast<const float *>(dGates.get());
+  replay.counts = static_cast<const int32_t *>(dCounts.get());
+  replay.pending = P;
+  replay.keep = keep;
+  float *states = form == SnapshotForm::Packed ? nullptr
+                  : form == SnapshotForm::Cache
+                      ? static_cast<float *>(dcache.get())
+                      : static_cast<float *>(ds.get());
+  const Workspace workspace(
+      prepared ? hip_gated_delta_net_ggml_workspace_bytes(B, T, Hv, D) : 0);
+  const int status = hip_gated_delta_net_ggml(
+      nullptr, static_cast<const float *>(dq.get()),
+      static_cast<const float *>(dk.get()),
+      static_cast<const float *>(dv.get()),
+      static_cast<const float *>(dg.get()),
+      static_cast<const float *>(db.get()),
+      static_cast<const float *>(ds.get()), static_cast<float *>(dout.get()),
+      states, states ? static_cast<int64_t>(stateElements) : 0, B, T, Hk, Hv,
+      D, 1, workspace.get(), &replay);
+  std::vector<float> out(outElements), snapshot(stateElements);
+  const void *snapshotAt =
+      form == SnapshotForm::Packed
+          ? static_cast<const void *>(static_cast<float *>(dout.get()) +
+                                      expectedOut.size())
+          : static_cast<const void *>(states);
+  if (status != 0 ||
+      !checkHip(hipDeviceSynchronize(), "hipDeviceSynchronize", kTestName) ||
+      !checkHip(hipMemcpy(out.data(), dout.get(), outElements * 4,
+                          hipMemcpyDeviceToHost),
+                "hipMemcpy", kTestName) ||
+      !checkHip(hipMemcpy(snapshot.data(), snapshotAt, stateElements * 4,
+                          hipMemcpyDeviceToHost),
+                "hipMemcpy", kTestName)) {
+    std::fprintf(stderr, "%s: replay %s: the kernel failed (%d)\n", kTestName,
+                 name, status);
+    return false;
+  }
+  double outError = 0.0, stateError = 0.0;
+  for (size_t i = 0; i < expectedOut.size(); ++i)
+    outError = std::max(outError, std::abs(out[i] - expectedOut[i]) /
+                                      (std::abs(expectedOut[i]) + 1e-2));
+  for (size_t i = 0; i < stateElements; ++i)
+    stateError = std::max(stateError, std::abs(snapshot[i] - expectedSlots[i]) /
+                                          (std::abs(expectedSlots[i]) + 1e-1));
+  const bool chunked = prepared && !keep && T >= 16 && D == 128;
+  const double tolerance = chunked ? 5e-3 : 1e-4;
   const bool passed = outError < tolerance && stateError < tolerance;
-  std::printf("  %s packed %s%s: attention %.2e, state %.2e\n",
+  std::printf("  %s replay %s%s: attention %.2e, state %.2e\n",
               passed ? "ok  " : "FAIL", name, prepared ? ", prepared" : "",
               outError, stateError);
   return passed;
@@ -351,7 +615,8 @@ bool refuses(const char *what, int64_t batch, int64_t tokens, int64_t keyHeads,
   float dummy = 0.0f;
   const int status = hip_gated_delta_net_ggml(
       nullptr, &dummy, &dummy, &dummy, &dummy, &dummy, &dummy, &dummy, nullptr,
-      0, batch, tokens, keyHeads, valueHeads, width, snapshots, nullptr);
+      0, batch, tokens, keyHeads, valueHeads, width, snapshots, nullptr,
+      nullptr);
   std::printf("  %s refuses %s\n", status != 0 ? "ok  " : "FAIL", what);
   return status != 0;
 }
@@ -410,6 +675,53 @@ int main() {
     passed = runPacked("prompt of 96", 96, 4, 4, 128, random, prepared) &&
              passed;
     passed = runPacked("prompt of 512", 512, 2, 4, 128, random, prepared) &&
+             passed;
+    // A verifying step keeping its replay's state and writing its inputs
+    // pending, all or some of the pending tokens; a step committing its
+    // state after a replay (a prompt: chunked when prepared).
+    passed = runPacked("kept replay, inputs", 3, 2, 4, 128, random, prepared,
+                       {3, 3, true, true}) &&
+             passed;
+    passed = runPacked("kept replay of one, width 64", 2, 1, 2, 64, random,
+                       prepared, {3, 1, true, true}) &&
+             passed;
+    passed = runPacked("decode after a replay", 1, 2, 4, 128, random, prepared,
+                       {3, 2, false, false}) &&
+             passed;
+    passed = runPacked("prompt of 40 after a replay", 40, 2, 4, 128, random,
+                       prepared, {3, 3, false, false}) &&
+             passed;
+  }
+  // The replay: all pending tokens, some, none, two sequences, the widths.
+  using Form = SnapshotForm;
+  for (const bool prepared : {false, true}) {
+    // A verifying step: the replayed state kept, the step's attention alone;
+    // over the cache's own state, in a cache, after the attention.
+    passed = runReplay("kept, three tokens over the state", 1, 3, 3, {2}, 2, 4,
+                       128, true, Form::InPlace, prepared, random) &&
+             passed;
+    passed = runReplay("kept, into a cache", 2, 3, 4, {3, 0}, 2, 4, 128, true,
+                       Form::Cache, prepared, random) &&
+             passed;
+    passed = runReplay("kept, after the attention", 1, 2, 3, {3}, 1, 2, 64,
+                       true, Form::Packed, prepared, random) &&
+             passed;
+    // A step that commits its state: a decode step, and prompts (chunked
+    // when prepared) from the replayed state.
+    passed = runReplay("decode over the state", 1, 1, 3, {1}, 2, 4, 128, false,
+                       Form::InPlace, prepared, random) &&
+             passed;
+    passed = runReplay("prompt of 40 over the state", 1, 40, 3, {3}, 2, 4, 128,
+                       false, Form::InPlace, prepared, random) &&
+             passed;
+    passed = runReplay("prompt of 37, two sequences", 2, 37, 4, {1, 4}, 2, 6,
+                       128, false, Form::Packed, prepared, random) &&
+             passed;
+    passed = runReplay("width 32", 1, 2, 2, {1}, 1, 2, 32, false, Form::Cache,
+                       prepared, random) &&
+             passed;
+    passed = runReplay("width 256", 1, 3, 3, {3}, 1, 1, 256, true,
+                       Form::Packed, prepared, random) &&
              passed;
   }
   passed = refuses("a width of 48", 1, 1, 1, 1, 48, 1) && passed;

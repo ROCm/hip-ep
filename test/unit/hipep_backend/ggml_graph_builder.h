@@ -260,6 +260,28 @@ struct Context {
     r->src[0] = a, r->src[1] = r;
     return r;
   }
+  /// ggml_gated_delta_net_ext of one kept state, replaying the pending
+  /// tokens `pk`, `pv`, `pgb` (the gates, then the betas) when given.
+  Tensor *gatedDeltaNet(const Tensor *q, const Tensor *k, const Tensor *v,
+                        const Tensor *g, const Tensor *b, const Tensor *s,
+                        const Tensor *pk = nullptr, const Tensor *pv = nullptr,
+                        const Tensor *pgb = nullptr,
+                        const Tensor *counts = nullptr, bool keep = false) {
+    const int64_t width = v->ne[0], heads = v->ne[1], tokens = v->ne[2],
+                  sequences = v->ne[3];
+    Tensor *r =
+        tensor(kF32, {width * heads, tokens * sequences + width * sequences});
+    r->op = "GATED_DELTA_NET";
+    r->opParams[0] = 1;
+    const Tensor *sources[] = {q, k, v, g, b, s, pk, pv, pgb, counts};
+    for (int i = 0; i < 10; ++i)
+      r->src[i] = sources[i];
+    if (pk != nullptr) {
+      r->opParams[1] = static_cast<int32_t>(pk->ne[2]);
+      r->opParams[2] = keep ? 1 : 0;
+    }
+    return r;
+  }
   /// ggml_pad: `rows` rows of zeros after the last.
   Tensor *padRows(const Tensor *a, int32_t rows) {
     Tensor *r =

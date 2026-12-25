@@ -2614,7 +2614,9 @@ int wrap_kquant_mul_mat_id_weighted_sum_q8_1(
 // GGML's gated delta rule (hip_custom_kernels.h, hip_gated_delta_net_ggml):
 // query and key [B, T, Hk, D], value [B, T, Hv, D], gate and beta
 // [B, T, Hv], initial_state [B, Hv, D, D]; output the attention [B, T, Hv, D]
-// and then `snapshots` states.
+// and then `snapshots` states. With pending_counts (else null), a replay of
+// pending tokens first (hip_gated_delta_net_ggml_replay_t: keys
+// [B, P, Hk, D], values [B, P, Hv, D], gates then betas [B, 2 P, Hv]; keep).
 // GGML's GET_ROWS of a packed table (hip_custom_kernels.h,
 // hip_kquant_get_rows): index_count rows of `width` values decoded into
 // `output`.
@@ -2623,13 +2625,14 @@ int wrap_kquant_get_rows(RuntimeState *state, const void *table,
                          int64_t index_count, int64_t row_count, int64_t width,
                          int64_t format_id);
 
-int wrap_gated_delta_net_ggml(RuntimeState *state, const float *query,
-                              const float *key, const float *value,
-                              const float *gate, const float *beta,
-                              const float *initial_state, float *output,
-                              int64_t batch, int64_t seq_len,
-                              int64_t num_heads_qk, int64_t num_heads_v,
-                              int64_t head_size, int64_t snapshots);
+int wrap_gated_delta_net_ggml(
+    RuntimeState *state, const float *query, const float *key,
+    const float *value, const float *gate, const float *beta,
+    const float *initial_state, float *output, const float *pending_keys,
+    const float *pending_values, const float *pending_gates,
+    const int32_t *pending_counts, int64_t batch, int64_t seq_len,
+    int64_t num_heads_qk, int64_t num_heads_v, int64_t head_size,
+    int64_t snapshots, int64_t pending, int64_t keep);
 
 // The same, the states written into `cache_out` instead: slot n at element
 // first_element + n * slot_stride, for n below `snapshots`; the rest of
@@ -2660,20 +2663,25 @@ int wrap_gated_delta_net_ggml_cache(
     RuntimeState *state, const float *query, const float *key,
     const float *value, const float *gate, const float *beta,
     const float *initial_state, const float *cache, float *output,
-    float *cache_out, int64_t batch, int64_t seq_len, int64_t num_heads_qk,
-    int64_t num_heads_v, int64_t head_size, int64_t snapshots,
-    int64_t first_element, int64_t slot_stride, int64_t cache_elements);
+    float *cache_out, const float *pending_keys, const float *pending_values,
+    const float *pending_gates, const int32_t *pending_counts, int64_t batch,
+    int64_t seq_len, int64_t num_heads_qk, int64_t num_heads_v,
+    int64_t head_size, int64_t snapshots, int64_t first_element,
+    int64_t slot_stride, int64_t cache_elements, int64_t pending, int64_t keep);
 
 // GGML's gated delta rule of one sequence over packed convolution rows
-// (hip_custom_kernels.h, hip_gated_delta_net_ggml_packed); conv_state and
-// new_state may be one buffer.
-int wrap_gated_delta_net_ggml_packed(RuntimeState *state, const float *qkv,
-                                     const float *alpha, const float *beta,
-                                     const float *dt_bias, const float *a,
-                                     const float *rule_state, float *output,
-                                     float *new_state, int64_t tokens,
-                                     int64_t heads_qk, int64_t heads_v,
-                                     int64_t head_size, float norm_epsilon);
+// (hip_custom_kernels.h, hip_gated_delta_net_ggml_packed); rule_state and
+// new_state may be one buffer. A replay is given with its counts, the step's
+// inputs (all four) with step_keys.
+int wrap_gated_delta_net_ggml_packed(
+    RuntimeState *state, const float *qkv, const float *alpha,
+    const float *beta, const float *dt_bias, const float *a,
+    const float *rule_state, float *output, float *new_state,
+    const float *pending_keys, const float *pending_values,
+    const float *pending_gates, const int32_t *pending_counts, float *step_keys,
+    float *step_values, float *step_gates, float *step_betas, int64_t tokens,
+    int64_t heads_qk, int64_t heads_v, int64_t head_size, float norm_epsilon,
+    int64_t pending, int64_t keep);
 
 // hip.lightning_indexer: scores [tokens, keys] of q [tokens, heads, width]
 // against k [keys, width] (k_bytes 2: f16, 4: f32), weighted by weights
@@ -2703,12 +2711,15 @@ int wrap_top_k_mask(RuntimeState *state, const void *mask, const int32_t *top_k,
 // GGML's SSM_CONV of one sequence (hip_custom_kernels.h,
 // hip_ssm_conv_ggml_cache_f32): x [tokens, channels], weights [channels,
 // kernel], state and new_state [channels, kernel - 1] (may be one buffer),
-// output [tokens, channels]; activation 1 is SiLU.
+// or with `window` [state_rows, channels] rows (another new_state buffer
+// starts as the state), output [tokens, channels]; activation 1 is SiLU.
 int wrap_ssm_conv_ggml_cache(RuntimeState *state, const float *x,
                              const float *weights, const float *conv_state,
-                             float *output, float *new_state, int64_t tokens,
+                             float *output, float *new_state,
+                             const int32_t *window, int64_t tokens,
                              int64_t channels, int64_t kernel,
-                             int64_t activation, const float *bias);
+                             int64_t activation, const float *bias,
+                             int64_t state_rows);
 
 // A strided read made dense (hip_custom_kernels.h, hip_strided_gather):
 // output [n0, n1, n2, n3], element i of it source element

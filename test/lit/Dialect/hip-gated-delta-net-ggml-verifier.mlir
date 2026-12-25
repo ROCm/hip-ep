@@ -133,6 +133,62 @@ func.func @output_rows(%ctx: !hip.context, %q: memref<1x2x1x32xf32>,
 
 // -----
 
+func.func @replay_snapshots(%ctx: !hip.context, %q: memref<1x2x1x32xf32>,
+                            %v: memref<1x2x1x32xf32>, %g: memref<1x2x1x1xf32>,
+                            %s: memref<1x1x32x32xf32>,
+                            %pk: memref<1x3x1x32xf32>,
+                            %pgb: memref<1x6x1x1xf32>,
+                            %n: memref<1x1x1x1xi32>,
+                            %out: memref<1x1x66x32xf32>) {
+  // expected-error @+1 {{requires one snapshot with a replay}}
+  hip.gated_delta_net_ggml(%ctx)
+    ins(%q, %q, %v, %g, %g, %s : memref<1x2x1x32xf32>, memref<1x2x1x32xf32>,
+        memref<1x2x1x32xf32>, memref<1x2x1x1xf32>, memref<1x2x1x1xf32>,
+        memref<1x1x32x32xf32>)
+    replay(%pk, %pk, %pgb, %n : memref<1x3x1x32xf32>, memref<1x3x1x32xf32>,
+           memref<1x6x1x1xf32>, memref<1x1x1x1xi32>)
+    outs(%out : memref<1x1x66x32xf32>) {snapshots = 2 : i64}
+  return
+}
+
+// -----
+
+func.func @replay_gates(%ctx: !hip.context, %q: memref<1x2x1x32xf32>,
+                        %v: memref<1x2x1x32xf32>, %g: memref<1x2x1x1xf32>,
+                        %s: memref<1x1x32x32xf32>,
+                        %pk: memref<1x3x1x32xf32>,
+                        %pgb: memref<1x3x1x1xf32>,
+                        %n: memref<1x1x1x1xi32>,
+                        %out: memref<1x1x34x32xf32>) {
+  // expected-error @+1 {{requires pending keys [B, P, Hk, D], values [B, P, Hv, D] and gates [B, 2 P, Hv, 1]}}
+  hip.gated_delta_net_ggml(%ctx)
+    ins(%q, %q, %v, %g, %g, %s : memref<1x2x1x32xf32>, memref<1x2x1x32xf32>,
+        memref<1x2x1x32xf32>, memref<1x2x1x1xf32>, memref<1x2x1x1xf32>,
+        memref<1x1x32x32xf32>)
+    replay(%pk, %pk, %pgb, %n : memref<1x3x1x32xf32>, memref<1x3x1x32xf32>,
+           memref<1x3x1x1xf32>, memref<1x1x1x1xi32>)
+    outs(%out : memref<1x1x34x32xf32>) {snapshots = 1 : i64}
+  return
+}
+
+// -----
+
+func.func @keep_without_replay(%ctx: !hip.context, %q: memref<1x2x1x32xf32>,
+                               %v: memref<1x2x1x32xf32>,
+                               %g: memref<1x2x1x1xf32>,
+                               %s: memref<1x1x32x32xf32>,
+                               %out: memref<1x1x34x32xf32>) {
+  // expected-error @+1 {{keeps a replay it was not given}}
+  hip.gated_delta_net_ggml(%ctx)
+    ins(%q, %q, %v, %g, %g, %s : memref<1x2x1x32xf32>, memref<1x2x1x32xf32>,
+        memref<1x2x1x32xf32>, memref<1x2x1x1xf32>, memref<1x2x1x1xf32>,
+        memref<1x1x32x32xf32>)
+    outs(%out : memref<1x1x34x32xf32>) {snapshots = 1 : i64, keep_replayed}
+  return
+}
+
+// -----
+
 func.func @attention_rows(%ctx: !hip.context, %q: memref<1x2x1x32xf32>,
                           %v: memref<1x2x1x32xf32>, %g: memref<1x2x1x1xf32>,
                           %s: memref<1x1x32x32xf32>,
@@ -163,5 +219,45 @@ func.func @overlapping_slots(%ctx: !hip.context, %q: memref<1x2x1x32xf32>,
         memref<1x1x32x32xf32>)
     outs(%out, %cache : memref<1x1x66x32xf32>, memref<1x1x2x1024xf32>)
     {snapshots = 2 : i64, first_element = 0 : i64, slot_stride = 512 : i64}
+  return
+}
+
+// -----
+
+func.func @packed_step_inputs(%ctx: !hip.context, %qkv: memref<1x1x4x256xf32>,
+                              %alpha: memref<1x1x4x2xf32>,
+                              %bias: memref<2xf32>,
+                              %state: memref<1x1x1x8192xf32>,
+                              %out: memref<1x1x4x128xf32>,
+                              %keys: memref<1x4x2x64xf32>,
+                              %values: memref<1x4x2x64xf32>,
+                              %gates: memref<1x4x2x1xf32>) {
+  // expected-error @+1 {{requires the step's keys [1, T, Hk, D], values [1, T, Hv, D], gates and betas [1, T, Hv, 1]}}
+  hip.gated_delta_net_ggml_packed(%ctx)
+    ins(%qkv, %alpha, %alpha, %bias, %bias, %state : memref<1x1x4x256xf32>,
+        memref<1x1x4x2xf32>, memref<1x1x4x2xf32>, memref<2xf32>,
+        memref<2xf32>, memref<1x1x1x8192xf32>)
+    outs(%out, %state, %keys, %values, %gates, %gates :
+         memref<1x1x4x128xf32>, memref<1x1x1x8192xf32>, memref<1x4x2x64xf32>,
+         memref<1x4x2x64xf32>, memref<1x4x2x1xf32>, memref<1x4x2x1xf32>)
+    {heads_qk = 1 : i64, heads_v = 2 : i64, head_size = 64 : i64,
+     norm_epsilon = 1.0e-06 : f32}
+  return
+}
+
+// -----
+
+func.func @packed_keep(%ctx: !hip.context, %qkv: memref<1x1x4x256xf32>,
+                       %alpha: memref<1x1x4x2xf32>, %bias: memref<2xf32>,
+                       %state: memref<1x1x1x8192xf32>,
+                       %out: memref<1x1x4x128xf32>) {
+  // expected-error @+1 {{keeps a replay it was not given}}
+  hip.gated_delta_net_ggml_packed(%ctx)
+    ins(%qkv, %alpha, %alpha, %bias, %bias, %state : memref<1x1x4x256xf32>,
+        memref<1x1x4x2xf32>, memref<1x1x4x2xf32>, memref<2xf32>,
+        memref<2xf32>, memref<1x1x1x8192xf32>)
+    outs(%out, %state : memref<1x1x4x128xf32>, memref<1x1x1x8192xf32>)
+    {heads_qk = 1 : i64, heads_v = 2 : i64, head_size = 64 : i64,
+     norm_epsilon = 1.0e-06 : f32, keep_replayed}
   return
 }
