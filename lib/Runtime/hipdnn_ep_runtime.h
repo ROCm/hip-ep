@@ -2677,15 +2677,18 @@ int wrap_gated_delta_net_ggml_cache(
     int64_t slot_stride, int64_t cache_elements, int64_t pending, int64_t keep);
 
 // GGML's gated delta rule of one sequence over packed convolution rows
-// (hip_custom_kernels.h, hip_gated_delta_net_ggml_packed); conv_state and
-// new_state may be one buffer.
-int wrap_gated_delta_net_ggml_packed(RuntimeState *state, const float *qkv,
-                                     const float *alpha, const float *beta,
-                                     const float *dt_bias, const float *a,
-                                     const float *rule_state, float *output,
-                                     float *new_state, int64_t tokens,
-                                     int64_t heads_qk, int64_t heads_v,
-                                     int64_t head_size, float norm_epsilon);
+// (hip_custom_kernels.h, hip_gated_delta_net_ggml_packed); rule_state and
+// new_state may be one buffer. A replay is given with its counts, the step's
+// inputs (all four) with step_keys.
+int wrap_gated_delta_net_ggml_packed(
+    RuntimeState *state, const float *qkv, const float *alpha,
+    const float *beta, const float *dt_bias, const float *a,
+    const float *rule_state, float *output, float *new_state,
+    const float *pending_keys, const float *pending_values,
+    const float *pending_gates, const int32_t *pending_counts, float *step_keys,
+    float *step_values, float *step_gates, float *step_betas, int64_t tokens,
+    int64_t heads_qk, int64_t heads_v, int64_t head_size, float norm_epsilon,
+    int64_t pending, int64_t keep);
 
 // hip.lightning_indexer: scores [tokens, keys] of q [tokens, heads, width]
 // against k [keys, width] (k_bytes 2: f16, 4: f32), weighted by weights

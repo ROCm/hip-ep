@@ -131,13 +131,15 @@ int wrap_gated_delta_net_ggml_cache(
           .get()));
 }
 
-int wrap_gated_delta_net_ggml_packed(RuntimeState *state, const float *qkv,
-                                     const float *alpha, const float *beta,
-                                     const float *dt_bias, const float *a,
-                                     const float *rule_state, float *output,
-                                     float *new_state, int64_t tokens,
-                                     int64_t heads_qk, int64_t heads_v,
-                                     int64_t head_size, float norm_epsilon) {
+int wrap_gated_delta_net_ggml_packed(
+    RuntimeState *state, const float *qkv, const float *alpha,
+    const float *beta, const float *dt_bias, const float *a,
+    const float *rule_state, float *output, float *new_state,
+    const float *pending_keys, const float *pending_values,
+    const float *pending_gates, const int32_t *pending_counts, float *step_keys,
+    float *step_values, float *step_gates, float *step_betas, int64_t tokens,
+    int64_t heads_qk, int64_t heads_v, int64_t head_size, float norm_epsilon,
+    int64_t pending, int64_t keep) {
   const auto finish = [&](int status) {
     if (status != 0 && state)
       hipdnn_ep_state_set_error_flag(state, status);
@@ -157,8 +159,15 @@ int wrap_gated_delta_net_ggml_packed(RuntimeState *state, const float *qkv,
                  "wrap_gated_delta_net_ggml_packed: null tensor or stream\n");
     return finish(-1);
   }
+  // The step's inputs, when they are asked for (all four or none).
+  hip_gated_delta_net_ggml_inputs_t inputs{step_keys, step_values, step_gates,
+                                           step_betas};
   return finish(hip_gated_delta_net_ggml_packed(
       stream, qkv, alpha, beta, dt_bias, a, rule_state, output, new_state,
       tokens, heads_qk, heads_v, head_size, norm_epsilon,
-      chunkWorkspace(state, 1, tokens, heads_v, head_size)));
+      chunkWorkspace(state, 1, tokens, heads_v, head_size),
+      Replay(pending_keys, pending_values, pending_gates, pending_counts,
+             pending, keep)
+          .get(),
+      step_keys ? &inputs : nullptr));
 }

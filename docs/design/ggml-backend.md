@@ -441,7 +441,7 @@ kernels (`lib/Runtime/Kernels/hip/kquant`, `token_major_gqa`,
 | `hip.strided_gather` | a strided read of a buffer made dense, offset and strides at run time: a view no slice of its storage is |
 | `hip.gated_delta_net_ggml` | GGML's gated delta recurrence, including chunked prompt evaluation, state snapshots and a replay of pending tokens |
 | `hip.gated_delta_net_ggml_cache` | the recurrence with state snapshots written directly into recurrent-cache slots |
-| `hip.gated_delta_net_ggml_packed` | normalized query/key heads and gated recurrence over packed projection rows |
+| `hip.gated_delta_net_ggml_packed` | normalized query/key heads and gated recurrence over packed projection rows, with a replay of pending tokens and the step's inputs written out |
 
 The packed-weight kernels read the K-quants Q4_K, Q5_K and Q6_K with products
 of their own and every other format through one decoder of 32 values

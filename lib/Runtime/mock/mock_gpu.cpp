@@ -1348,14 +1348,19 @@ int wrap_ssm_conv_ggml_cache(RuntimeState *state, const float *x,
   return 0;
 }
 
-int wrap_gated_delta_net_ggml_packed(RuntimeState *state, const float *qkv,
-                                     const float *alpha, const float *beta,
-                                     const float *dt_bias, const float *a,
-                                     const float *rule_state, float *output,
-                                     float *new_state, int64_t tokens,
-                                     int64_t heads_qk, int64_t heads_v,
-                                     int64_t head_size, float norm_epsilon) {
+int wrap_gated_delta_net_ggml_packed(
+    RuntimeState *state, const float *qkv, const float *alpha,
+    const float *beta, const float *dt_bias, const float *a,
+    const float *rule_state, float *output, float *new_state,
+    const float *pending_keys, const float *pending_values,
+    const float *pending_gates, const int32_t *pending_counts, float *step_keys,
+    float *step_values, float *step_gates, float *step_betas, int64_t tokens,
+    int64_t heads_qk, int64_t heads_v, int64_t head_size, float norm_epsilon,
+    int64_t pending, int64_t keep) {
   (void)heads_qk, (void)head_size, (void)norm_epsilon;
+  (void)pending_keys, (void)pending_values, (void)pending_gates;
+  (void)pending_counts, (void)step_keys, (void)step_values, (void)step_gates;
+  (void)step_betas, (void)pending, (void)keep;
   if (!state || !qkv || !alpha || !beta || !dt_bias || !a || !rule_state ||
       !output || !new_state)
     return -1;

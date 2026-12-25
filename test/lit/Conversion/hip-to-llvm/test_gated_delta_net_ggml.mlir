@@ -84,11 +84,14 @@ func.func @replay_kept(%ctx: !hip.context, %q: memref<1x?x16x128xf32, 1>,
 
 // One sequence over packed convolution rows: the rows, alpha, beta, the
 // gate's bias and coefficients, the state and both outputs as bare pointers,
-// then the tokens (the rows' third extent), the heads, the width and the
-// norm's epsilon.
+// null replay and step-input pointers, then the tokens (the rows' third
+// extent), the heads, the width, the norm's epsilon, no pending tokens and
+// nothing kept.
 // CHECK-LABEL: llvm.func @packed_rows
 // CHECK: %[[EPSILON:.*]] = llvm.mlir.constant(9.99999997E-7 : f32) : f32
-// CHECK: llvm.call @wrap_gated_delta_net_ggml_packed({{.*}}, %[[EPSILON]]) : (!llvm.ptr, !llvm.ptr, !llvm.ptr, !llvm.ptr, !llvm.ptr, !llvm.ptr, !llvm.ptr, !llvm.ptr, !llvm.ptr, i64, i64, i64, i64, f32) -> i32
+// CHECK: %[[NONE:.*]] = llvm.mlir.constant(0 : i64) : i64
+// CHECK-NEXT: %[[KEEP:.*]] = llvm.mlir.constant(0 : i64) : i64
+// CHECK: llvm.call @wrap_gated_delta_net_ggml_packed({{.*}}, %[[EPSILON]], %[[NONE]], %[[KEEP]]) : (!llvm.ptr, !llvm.ptr, !llvm.ptr, !llvm.ptr, !llvm.ptr, !llvm.ptr, !llvm.ptr, !llvm.ptr, !llvm.ptr, !llvm.ptr, !llvm.ptr, !llvm.ptr, !llvm.ptr, !llvm.ptr, !llvm.ptr, !llvm.ptr, !llvm.ptr, i64, i64, i64, i64, f32, i64, i64) -> i32
 func.func @packed_rows(%ctx: !hip.context, %qkv: memref<1x1x?x8192xf32, 1>,
                        %alpha: memref<1x1x?x32xf32, 1>,
                        %beta: memref<1x1x?x32xf32, 1>,
@@ -104,5 +107,44 @@ func.func @packed_rows(%ctx: !hip.context, %qkv: memref<1x1x?x8192xf32, 1>,
          memref<1x1x1x524288xf32, 1>)
     {heads_qk = 16 : i64, heads_v = 32 : i64, head_size = 128 : i64,
      norm_epsilon = 1.0e-06 : f32}
+  return
+}
+
+// A verifying step over packed rows: the replay's pending keys, values,
+// gates and counts after the outputs, the step's inputs after them, then
+// the pending tokens (3) and the kept state (1).
+// CHECK-LABEL: llvm.func @packed_replay_kept
+// CHECK: %[[PENDING:.*]] = llvm.mlir.constant(3 : i64) : i64
+// CHECK-NEXT: %[[KEEP:.*]] = llvm.mlir.constant(1 : i64) : i64
+// CHECK: llvm.call @wrap_gated_delta_net_ggml_packed({{.*}}, %[[PENDING]], %[[KEEP]]) : (!llvm.ptr, !llvm.ptr, !llvm.ptr, !llvm.ptr, !llvm.ptr, !llvm.ptr, !llvm.ptr, !llvm.ptr, !llvm.ptr, !llvm.ptr, !llvm.ptr, !llvm.ptr, !llvm.ptr, !llvm.ptr, !llvm.ptr, !llvm.ptr, !llvm.ptr, i64, i64, i64, i64, f32, i64, i64) -> i32
+func.func @packed_replay_kept(%ctx: !hip.context,
+                              %qkv: memref<1x1x?x8192xf32, 1>,
+                              %alpha: memref<1x1x?x32xf32, 1>,
+                              %beta: memref<1x1x?x32xf32, 1>,
+                              %bias: memref<32xf32, 1>, %a: memref<32xf32, 1>,
+                              %state: memref<1x1x1x524288xf32, 1>,
+                              %pk: memref<1x3x16x128xf32, 1>,
+                              %pv: memref<1x3x32x128xf32, 1>,
+                              %pg: memref<1x6x32x1xf32, 1>,
+                              %n: memref<1x1x1x1xi32, 1>,
+                              %out: memref<1x1x?x4096xf32, 1>,
+                              %new: memref<1x1x1x524288xf32, 1>,
+                              %sk: memref<1x?x16x128xf32, 1>,
+                              %sv: memref<1x?x32x128xf32, 1>,
+                              %sg: memref<1x?x32x1xf32, 1>,
+                              %sb: memref<1x?x32x1xf32, 1>) {
+  hip.gated_delta_net_ggml_packed(%ctx)
+    ins(%qkv, %alpha, %beta, %bias, %a, %state : memref<1x1x?x8192xf32, 1>,
+        memref<1x1x?x32xf32, 1>, memref<1x1x?x32xf32, 1>, memref<32xf32, 1>,
+        memref<32xf32, 1>, memref<1x1x1x524288xf32, 1>)
+    replay(%pk, %pv, %pg, %n : memref<1x3x16x128xf32, 1>,
+           memref<1x3x32x128xf32, 1>, memref<1x6x32x1xf32, 1>,
+           memref<1x1x1x1xi32, 1>)
+    outs(%out, %new, %sk, %sv, %sg, %sb : memref<1x1x?x4096xf32, 1>,
+         memref<1x1x1x524288xf32, 1>, memref<1x?x16x128xf32, 1>,
+         memref<1x?x32x128xf32, 1>, memref<1x?x32x1xf32, 1>,
+         memref<1x?x32x1xf32, 1>)
+    {heads_qk = 16 : i64, heads_v = 32 : i64, head_size = 128 : i64,
+     norm_epsilon = 1.0e-06 : f32, keep_replayed}
   return
 }

@@ -77,9 +77,15 @@ struct PackedForm {};
 /// and k normalized with `normEpsilon` (GGML's RMS norm by sqrt(D), D times
 /// its epsilon), value head h reading q and k head h mod their count, the
 /// gate's coefficient a given (`aLog` holds it) - and the state written back
-/// once, as the packed form's.
-struct GgmlPackedForm {
+/// once, as the packed form's. The step's inputs as a replay reads them
+/// (hip_gated_delta_net_ggml_inputs_t) go where `stepKeys` and the others
+/// say, when it is given.
+struct GgmlPackedForm : ReplayForm {
   float normEpsilon = 0.0f;
+  float *stepKeys = nullptr;
+  float *stepValues = nullptr;
+  float *stepGates = nullptr;
+  float *stepBetas = nullptr;
 };
 template <bool kGgml, bool kGgmlPacked = false>
 using FormOf = std::conditional_t<
@@ -172,7 +178,7 @@ __global__ void __launch_bounds__(kRecurrentBlockSize) gatedDeltaNetRecurrentKer
 
   // A replay's pending tokens, before the step's: each updates the state as
   // a token does, and gives no attention.
-  if constexpr (kGgml) {
+  if constexpr (kGgml || kGgmlPacked) {
     if (ggml.pendingCounts != nullptr) {
       const int replayed = min(max(ggml.pendingCounts[b], 0), ggml.pending);
       const int64_t gates = static_cast<int64_t>(b) * 2 * ggml.pending;
@@ -210,7 +216,11 @@ __global__ void __launch_bounds__(kRecurrentBlockSize) gatedDeltaNetRecurrentKer
         __syncthreads();
       }
       if (ggml.keep && active) {
-        float *kept = ggml.states + rowState;
+        float *kept;
+        if constexpr (kGgml)
+          kept = ggml.states + rowState;
+        else
+          kept = finalState + rowState;
 #pragma unroll
         for (int i = 0; i < kE; ++i)
           kept[i] = s[i];
@@ -294,13 +304,37 @@ __global__ void __launch_bounds__(kRecurrentBlockSize) gatedDeltaNetRecurrentKer
           qs[lane + e * kLanes] = qv[e] * qn;
           ks[lane + e * kLanes] = kv[e] * kn;
         }
+        const float logGate = headDecay * softplus(rawDecay + headBias);
+        const float betaValue = 1.0f / (1.0f + expf(-rawBeta));
         if (lane == 0) {
-          gateScale = expf(headDecay * softplus(rawDecay + headBias));
-          betaScalar = 1.0f / (1.0f + expf(-rawBeta));
+          gateScale = expf(logGate);
+          betaScalar = betaValue;
+        }
+        // The step's inputs as a replay reads them: key head hq by the
+        // blocks of value head hq, the gates by each head's first block.
+        if constexpr (kGgmlPacked) {
+          if (ggml.stepKeys != nullptr && rowGroup == 0) {
+            const int64_t tok = tokBase + t;
+            if (hv < numHeadsQk) {
+              float *kh = ggml.stepKeys + (tok * numHeadsQk + hq) * DK;
+#pragma unroll
+              for (int e = 0; e < kQkPerLane; ++e)
+                kh[lane + e * kLanes] = kv[e] * kn;
+            }
+            if (lane == 0) {
+              ggml.stepGates[tok * numHeadsV + hv] = logGate;
+              ggml.stepBetas[tok * numHeadsV + hv] = betaValue;
+            }
+          }
         }
       }
     }
     const float vCur = vNext;
+    if constexpr (kGgmlPacked) {
+      if (ggml.stepValues != nullptr && active && part == 0)
+        ggml.stepValues[((tokBase + t) * numHeadsV + hv) * headSizeV + v] =
+            vCur;
+    }
     __syncthreads();
     if (t + 1 < seqLen) {
       load(t + 1);
@@ -343,7 +377,10 @@ __global__ void __launch_bounds__(kRecurrentBlockSize) gatedDeltaNetRecurrentKer
   }
 
   if constexpr (!kGgml) {
-    if (active) {
+    bool kept = false;
+    if constexpr (kGgmlPacked)
+      kept = ggml.keep && ggml.pendingCounts != nullptr;
+    if (active && !kept) {
 #pragma unroll
       for (int i = 0; i < kE; ++i) {
         finalState[rowState + i] = s[i];
@@ -1504,31 +1541,65 @@ extern "C" int hip_gated_delta_net_ggml_packed(
     const float *dt_bias, const float *a, const float *initial_state,
     float *out, float *final_state, int64_t seq_len, int64_t num_heads_qk,
     int64_t num_heads_v, int64_t head_size, float norm_epsilon,
-    void *workspace) {
+    void *workspace, const hip_gated_delta_net_ggml_replay_t *replay,
+    const hip_gated_delta_net_ggml_inputs_t *inputs) {
   if (!qkv || !alpha || !beta || !dt_bias || !a || !initial_state || !out ||
-      !final_state) {
+      !final_state ||
+      (replay && (!replay->keys || !replay->values || !replay->gates ||
+                  !replay->counts)) ||
+      (inputs && (!inputs->keys || !inputs->values || !inputs->gates ||
+                  !inputs->betas))) {
     fprintf(stderr,
             "[custom_kernels] hip_gated_delta_net_ggml_packed: null pointer\n");
     return -1;
   }
   if (seq_len <= 0 || num_heads_qk <= 0 || num_heads_v <= 0 ||
-      num_heads_v % num_heads_qk != 0 || seq_len * num_heads_v > INT32_MAX) {
+      num_heads_v % num_heads_qk != 0 || seq_len * num_heads_v > INT32_MAX ||
+      (replay && (replay->pending <= 0 || replay->pending > INT32_MAX / 2))) {
     fprintf(stderr, "[custom_kernels] hip_gated_delta_net_ggml_packed: "
                     "invalid shape\n");
     return -1;
   }
   GgmlPackedForm form;
   form.normEpsilon = norm_epsilon;
+  if (replay) {
+    form.pendingKeys = replay->keys;
+    form.pendingValues = replay->values;
+    form.pendingGates = replay->gates;
+    form.pendingCounts = replay->counts;
+    form.pending = static_cast<int>(replay->pending);
+    form.keep = replay->keep != 0;
+  }
+  if (inputs) {
+    form.stepKeys = inputs->keys;
+    form.stepValues = inputs->values;
+    form.stepGates = inputs->gates;
+    form.stepBetas = inputs->betas;
+  }
   const float scale = 1.0f / sqrtf(static_cast<float>(head_size));
   const int L = static_cast<int>(seq_len);
   const int Hk = static_cast<int>(num_heads_qk);
   const int Hv = static_cast<int>(num_heads_v);
   const int D = static_cast<int>(head_size);
   hipStream_t s = static_cast<hipStream_t>(stream);
-  // A prompt on the chunked recurrence, its chunks prepared in `workspace`;
-  // without one, token by token.
-  if (workspace && ggmlChunked(seq_len, head_size)) {
+  // A prompt on the chunked recurrence, its chunks prepared in `workspace`,
+  // from the state a replay leaves (written where the state goes); without
+  // one, or keeping the replay's state or writing the step's inputs, token
+  // by token.
+  if (workspace && ggmlChunked(seq_len, head_size) && !form.keep && !inputs) {
     (void)hipGetLastError();
+    if (replay) {
+      if (const hipError_t err = launchReplay(s, initial_state, *replay,
+                                              final_state, 1, Hk, Hv, D);
+          err != hipSuccess) {
+        fprintf(stderr,
+                "[custom_kernels] hip_gated_delta_net_ggml_packed: replay "
+                "launch failed (%s)\n",
+                hipGetErrorString(err));
+        return static_cast<int>(err);
+      }
+      initial_state = final_state;
+    }
     auto *prep = static_cast<float *>(workspace);
       const int chunks = (L + kChunk - 1) / kChunk;
       hipLaunchKernelGGL(gatedDeltaNetChunkPrepKernel<GgmlPackedForm>,
