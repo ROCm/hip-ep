@@ -109,6 +109,18 @@ set_tests_properties(GqaAutotuneUnitTest PROPERTIES
     ENVIRONMENT "HIPDNN_EP_GQA_ARCH=gfx1151")
 set_target_properties(test-gqa-autotune PROPERTIES FOLDER "runtime-tests")
 
+# The fixture is built in-process and exercises the real versioned loader.
+add_executable(test-gqa-autotune-v2
+    test_gqa_autotune_v2.cpp
+    ${CMAKE_SOURCE_DIR}/lib/Runtime/Kernels/hip/autotune/gqa/gqa_autotune.cpp)
+target_compile_features(test-gqa-autotune-v2 PRIVATE cxx_std_17)
+target_compile_definitions(test-gqa-autotune-v2 PRIVATE HIPDNN_EP_GQA_AUTOTUNE_GPU_FREE=1)
+target_include_directories(test-gqa-autotune-v2 PRIVATE
+    ${CMAKE_SOURCE_DIR}/lib/Runtime/Kernels/hip/autotune/gqa)
+target_link_libraries(test-gqa-autotune-v2 PRIVATE HipSchemasLib)
+add_test(NAME GqaAutotuneV2UnitTest COMMAND test-gqa-autotune-v2)
+set_target_properties(test-gqa-autotune-v2 PROPERTIES FOLDER "runtime-tests")
+
 # ELF-only. Require DF_1_NODELETE and the two plugin entry points.
 # See test_hipgpu_elf_contract.cpp.
 if(UNIX AND NOT APPLE AND TARGET ${morphizen_CORE_DYNAMIC_UNIQUE_ID})
@@ -224,6 +236,14 @@ endforeach()
 add_test(NAME PagedAttentionRuntimeUnitTest COMMAND test-paged-attention-runtime)
 add_test(NAME FloorRuntimeUnitTest COMMAND test-floor-runtime)
 
+# Header-only Sparse Page capacity/config contracts need no GPU or HIP SDK.
+add_executable(test-sparse-paged-attention-config test_sparse_paged_attention_config.cpp)
+target_compile_features(test-sparse-paged-attention-config PRIVATE cxx_std_17)
+target_include_directories(test-sparse-paged-attention-config PRIVATE
+    ${CMAKE_SOURCE_DIR}/lib/Runtime/Kernels/include)
+add_test(NAME SparsePagedAttentionConfigUnitTest COMMAND test-sparse-paged-attention-config)
+set_target_properties(test-sparse-paged-attention-config PROPERTIES FOLDER "runtime-tests")
+
 # The KV mirror (lib/Runtime/real/kv_mirror.cpp) against CPU stand-ins for the
 # HIP calls it makes, defined by the test; kv_mirror_hip/ stands in for
 # <hip/hip_runtime.h> and <hipblaslt/hipblaslt.h>.
@@ -241,6 +261,7 @@ target_include_directories(test-kv-mirror BEFORE PRIVATE
 target_link_libraries(test-kv-mirror PRIVATE Threads::Threads)
 add_test(NAME KvMirrorRuntimeUnitTest COMMAND test-kv-mirror)
 set_target_properties(test-kv-mirror PROPERTIES FOLDER "runtime-tests")
+
 
 # The K-quant, Q8_1 and token-major GQA custom kernels, on a GPU.
 if(HIPDNN_EP_BUILD_GGML AND NOT BUILD_MOCK_RUNTIME)

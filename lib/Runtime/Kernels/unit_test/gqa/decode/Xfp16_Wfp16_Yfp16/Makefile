@@ -96,6 +96,11 @@ INCLUDES     := -I$(INCLUDE_DIR)
 
 # ---- Test parameters (test_custom) ----
 
+STREAM_HB ?= 0
+STREAM_SPLITS ?= 0
+STREAM_REJECT ?= 0
+SCALE ?= 0
+SEQLENS ?=
 ITERS   ?= 100
 B       ?= 1
 H       ?= 32
@@ -255,7 +260,7 @@ test_custom: $(TARGET)
 ifeq ($(CSV_FRESH),1)
 	@$(RESET_RESULTS_CSV)
 endif
-	$(call RUN_CMD,$(TARGET)) --b $(B) --h $(H) --g $(G) --d $(D) --max-seq $(MAX_SEQ) --total $(TOTAL) --iters $(ITERS) --copy $(COPY) --splits $(SPLITS)
+	$(call RUN_CMD,$(TARGET)) --b $(B) --h $(H) --g $(G) --d $(D) --max-seq $(MAX_SEQ) --total $(TOTAL) --iters $(ITERS) --copy $(COPY) --splits $(SPLITS) --stream-hb $(STREAM_HB) --stream-splits $(STREAM_SPLITS) --stream-reject $(STREAM_REJECT) --scale $(SCALE) $(if $(SEQLENS),--seq-lens $(SEQLENS),)
 
 # Build only. The unit_test/ aggregator passes PKG_DIR and PKG_NAME to collect the
 # exe into its hipdnn-kernel-ut package layout.

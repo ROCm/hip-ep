@@ -52,6 +52,7 @@ LEAVES := cast/Xany_Yany_bf16 cast/Xfp32_Yfp64 \
 	matmul_nbits/Xfp16_Wu4_Yfp16 matmul_nbits/Xfp16_Wi8_Yfp16 \
 	matmul_nbits/Xfp32_Wu2_Yfp32 matmul_nbits/Xfp32_Wu3_Yfp32 \
 	matmul_nbits/Xfp32_Wu4_Yfp32 matmul_nbits/Xfp32_Wi8_Yfp32 \
+	dynamic_sparse_attention/paged/Xfp16_Wfp16_Yfp16 \
 	paged_attention/decode/Xfp16_Wfp16_Yfp16 paged_attention/prefill/Xfp16_Wfp16_Yfp16 \
 	paged_attention/decode/Xfp32_Wfp16_Yfp16_mrope paged_attention/prefill/Xfp32_Wfp16_Yfp16_mrope \
 	qmoe/Xfp16_Wu4_Yfp16 \

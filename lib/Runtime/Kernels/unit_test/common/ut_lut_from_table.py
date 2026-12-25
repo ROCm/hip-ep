@@ -11,6 +11,13 @@ from pathlib import Path
 
 import ut_rank_tools as rank
 import matmul_nbits_lut_format as nbits_format
+SPARSE_OP = 'dynamic_sparse_attention'
+
+
+def sparse_adapter():
+    # Existing operators do not acquire a new optional adapter dependency.
+    import ut_sparse_paged_attention_lut
+    return ut_sparse_paged_attention_lut
 
 NBITS_KEY = ('phase', 'bits', 'group_size', 'zero_point', 'row_stride', 'm', 'n', 'k')
 GQA_KEY = ('phase', 'head_dim', 'kv_dtype', 'num_heads', 'kv_num_heads', 'batch', 'seq_q', 'seq_kv')
@@ -46,7 +53,7 @@ def paged_runtime_capacity_key(shape):
     d=paged_shape(shape)
     exact=paged_runtime_key(shape)
     maxima=(f"_maxq{max(d['q'])}_maxkv{max(p+q for p,q in zip(d['past'],d['q'])if q)}")
-    bounds=f"_qupper{sum(d['q'])}_kvlimit{min(d['M']*d['S'],(1<<31)-1)}"
+    bounds=f"_qupper{sum(d['q'])}_kvlimit{min(d['S']*d['M'],(1<<31)-1)}"
     return exact.replace(maxima,bounds,1)
 
 
@@ -64,36 +71,55 @@ def validate_paged_runtime_aliases(doc):
     return aliases
 
 
-def add_paged_runtime_aliases(doc, records):
-    """Explicit opt-in: preserve native keys and unrelated points/config indices."""
+def add_paged_runtime_aliases(doc, records, capacity=()):
+    """Explicit opt-in: preserve native keys and unrelated points/config indices.
+
+    Measured points receive their exact production key. A native recipe listed
+    in `capacity` instead carries its capacity (qupper/kvlimit) key, which the
+    runtime queries first for every length of that table; every point of the
+    same capacity family must then hold the same winner, or the build fails."""
     if doc['schema_version']!=2:
         raise ValueError('migrate Page v1 to v2 before adding runtime aliases')
     selected=set()
     for record in records:
         try:selected.add(record_point('paged_attention',record)['shape'])
         except ValueError:continue
+    capacity=set(capacity)
+    if capacity-selected:
+        raise ValueError('capacity alias requested for an unmeasured recipe: '+sorted(capacity-selected)[0])
     updated,skipped=[],[]
     for point in doc['points']:
         if point['shape']not in selected:continue
-        try:alias=paged_runtime_key(point['shape'])
+        try:
+            alias=(paged_runtime_capacity_key if point['shape'] in capacity else paged_runtime_key)(point['shape'])
         except ValueError as error:
             skipped.append(dict(shape=point['shape'],reason=str(error)))
             continue
         if point.get('runtime_shape')!=alias:
             point['runtime_shape']=alias
             updated.append(dict(shape=point['shape'],runtime_shape=alias))
+    families={}
+    for point in doc['points']:
+        try:family=paged_runtime_capacity_key(point['shape'])
+        except ValueError:continue
+        families.setdefault(family,set()).add(native_config('paged_attention',doc,point))
+    for point in doc['points']:
+        if point['shape'] in capacity and len(families[point['runtime_shape']])!=1:
+            raise ValueError('conflicting winners share one Page capacity alias: '+point['runtime_shape'])
     aliases=validate_paged_runtime_aliases(doc)
-    return dict(updated=updated,skipped=skipped,unique_runtime_keys=len(aliases))
+    return dict(updated=updated,skipped=skipped,unique_runtime_keys=len(aliases),
+                capacity_aliases=sorted(capacity))
 
 
 
 def key_fields(op):
-    return ('shape',) if op == 'paged_attention' else NBITS_KEY if op == 'matmul_nbits' else GQA_KEY
+    return ('shape',) if op in ('paged_attention', SPARSE_OP) else NBITS_KEY if op == 'matmul_nbits' else GQA_KEY
 
 
 def table_key(op, point):
     """Stable, JSON-valued key; --keys accepts one such array per line."""
-    return json.dumps([point[k] for k in key_fields(op)], separators=(',', ':'))
+    fields = key_fields(op) + (('local_window',) if op == 'gqa' and 'local_window' in point else ())
+    return json.dumps([point[k] for k in fields], separators=(',', ':'))
 
 
 def config_text(values):
@@ -118,13 +144,17 @@ def paged_shape(shape):
     mrope=mrope_layout is not None
     b,h,g,d,p,size,columns,rope,rd,inter,pos,window,shared,seed=map(int,(b,h,g,d,p,size,columns,rope,rd,inter,pos,window,shared,seed))
     q,past=[int(x) for x in q.split('+')],[int(x) for x in past.split('+')]
-    if min(b,h,g,p,size,columns,pos)<=0 or d not in (64,96,128,256) or h%g or len(q)!=b or len(past)!=b:
+    if d not in (64,96,128,256):
+        # Other head sizes run main's generic compatibility path, whose only
+        # configuration is the all-zero default; production never looks it up.
+        raise ValueError('generic Page head size has no table configuration')
+    if min(b,h,g,p,size,columns,pos)<=0 or h%g or len(q)!=b or len(past)!=b:
         raise ValueError('invalid Page base dimensions/arrays')
     if not sum(q) or sum(q)>2**31-1 or any(x+y>2**31-1 or (x+y+size-1)//size>columns for x,y in zip(q,past)):
         raise ValueError('invalid Page T/post/capacity')
     if phase=='decode' and (any(x>1 for x in q) or h//g not in (1,2,3,4,5,6,8,16) and not(h//g==9 and d==128)):
         raise ValueError('unsupported Page decode geometry')
-    if phase=='prefill' and d==256 and window>0 or float(cap)!=0 or not(float(scale)>=0 and float(scale)<float('inf')):
+    if float(cap)!=0 or not(float(scale)>=0 and float(scale)<float('inf')):
         raise ValueError('unsupported Page options')
     if rope and (inter or rd not in (0,d) or any(x and x+y>pos for x,y in zip(q,past))):
         raise ValueError('invalid Page RoPE options/position')
@@ -146,31 +176,64 @@ def paged_leaf(parsed):
     return f"paged_attention/{parsed['phase']}/{variant}"
 
 
+# Host mirrors of the native Page candidate enumerator (gqa_kernel.hip
+# pagedConfigs/pagedStreamConfigs, prefillV6x/V8xCandidates) and the slice
+# rule gqa_paged_prefill_slices. The native validator stays authoritative; a
+# device-dependent streaming split count is checked structurally here.
+PAGED_DECODE_SPLITS=(0,1,2,4,8,16,32,64)
+PAGED_V8X_LAYOUTS=((2,1),(2,2),(2,3),(2,4),(4,1),(4,2))
+
+
+def paged_prefill_slices(d):
+    if d['phase']!='prefill' or d['window']>0 or d['D'] not in (128,256):return 1
+    capacity,per_split=d['S']*d['M'],sum(d['q'])*d['H']*(d['D']+2)*4
+    if capacity<=8192 or not per_split:return 1
+    budget=(512<<20)//per_split
+    if budget<2:return 1
+    keys=8192
+    if -(-capacity//keys)>budget:keys=-(-capacity//budget)
+    keys=(keys+31)//32*32
+    splits=-(-capacity//keys)
+    return splits if 1<splits<=budget and keys<=2**31-1 else 1
+
+
 def paged_config(shape, text):
     d=paged_shape(shape)
     c=config_values(text)
     fields=set(c)
     if fields not in ({'splits','bkv'},{'splits','bkv','hb','qw','mt','nd'}):
         raise ValueError('Page config must contain legacy or versioned final geometry')
+    hpg=d['H']//d['G']
+    hb,qw,mt,nd=(c.get(k,0) for k in ('hb','qw','mt','nd'))
     if d['phase']=='decode':
-        hb=c.get('hb',0)
-        grouped=d['D']==256 and hb in (1,2,3) and (d['H']//d['G'])%hb==0
-        legal=c['bkv']==0 and (0 if len(c)==6 else 1)<=c['splits']<=64
-        legal=legal and (hb==0 or grouped) and all(c.get(k,0)==0 for k in ('qw','mt','nd'))
+        if mt==1:
+            # Streaming decode: one block per whole GQA group (largest
+            # instantiated divisor), groups=256/(D/8) rows per step, >=2 steps.
+            stream_hb=next(x for x in (8,6,4,3,2,1) if hpg%x==0)
+            legal=len(c)==6 and d['D'] in (128,256) and c['bkv']==256//(d['D']//8) and hb==stream_hb
+            legal=legal and qw==0 and nd==0 and 1<=c['splits']<=64
+            legal=legal and (c['splits']==1 or c['splits']*c['bkv']*2<=d['S']*d['M'])
+        else:
+            grouped=d['D']==256 and hb in (1,2,3) and hpg%hb==0
+            legal=c['bkv']==0 and c['splits'] in PAGED_DECODE_SPLITS[0 if len(c)==6 else 1:]
+            legal=legal and (hb==0 or grouped) and qw==0 and mt==0 and nd==0
     else:
+        slices=paged_prefill_slices(d)
         legal=c['splits']==0 and c['bkv'] in ((16,32) if d['D']==256 else (16,32,64))
         if len(c)==6:
-            hb,qw,mt,nd=(c[k] for k in ('hb','qw','mt','nd'))
             legacy=(hb==1 and qw==2 and mt==1 and nd==0 and d['D']<=128)
             if d['D']==256 or d['D']==128 and nd>0:
-                legal=legal and d['window']<=0 and c['bkv'] in (16,32) and mt==1 and qw==0 and (nd,hb) in ((2,1),(2,2),(2,3),(2,4),(4,1),(4,2)) and (d['D']*(c['bkv']+8)+c['bkv']*(d['D']+8))*2+hb*nd*c['bkv']*16*4<=65536
+                layouts=PAGED_V8X_LAYOUTS+(((2,6),) if d['D']==256 else ())
+                smem=(256*(c['bkv']+8)+c['bkv']*(256+8))*2+hb*nd*c['bkv']*16*4
+                legal=c['splits'] in ((0,1) if slices>1 else (0,)) and c['bkv'] in (16,32) and mt==1 and qw==0
+                legal=legal and (nd,hb) in layouts and smem<=65536 and (d['D']==256 or d['window']<=0)
             else:
                 nw=hb*qw
                 layouts=((1,1),(2,1),(1,4),(2,2),(4,1),(1,8),(2,4),(4,2),(8,1))
                 normal=(hb,qw) in layouts and nd==0 and c['bkv'] in (32,64) and mt in ((1,2) if d['D']==64 else (1,))
                 normal=normal and not(d['window']>0 and nw>4) and not(d['D']==96 and nw<4) and not(d['D']==128 and (nw==2 or c['bkv']==64 and nw!=8)) and not(mt==2 and c['bkv']==64)
                 legal=legal and (legacy or normal)
-            legal=legal and hb>0 and (d['H']//d['G'])%hb==0
+            legal=legal and hb>0 and hpg%hb==0
     if not legal:raise ValueError('incompatible Page config geometry')
     return c
 
@@ -216,12 +279,17 @@ def migrate_paged_v1(doc):
 
 
 def native_config(op, doc, point):
+    if op == SPARSE_OP:
+        return sparse_adapter().native_config(doc, point)
     c = (paged_pool(doc) if op=='paged_attention' else doc['configs'])[point['config']]
     if op == 'paged_attention':
         return config_text({k:c[k] for k in (('splits','bkv','hb','qw','mt','nd') if doc['schema_version']==2 else ('splits','bkv'))})
     if op == 'gqa':
-        return config_text(dict(wmma=c['use_wmma'], splits=point['splits'],
-                                **{k: c[k] for k in ('bkv', 'hb', 'qw', 'mt', 'nd')}))
+        values = dict(wmma=c['use_wmma'], splits=point['splits'] if point['phase'] == 'Decode' else 0,
+                      **{k: c[k] for k in ('bkv', 'hb', 'qw', 'mt', 'nd')})
+        if c['kind'] == 'DecodeStream': values = dict(route='stream', **values)
+        if c['kind'] == 'PrefillSliced': values = dict(slice=1, **values)
+        return config_text(values)
     ext = {e['config']: e['variant'] for e in doc.get('extended_configs', [])}
     return config_text(dict(route='wmma' if c['kind'] == 'Wmma' else 'gemv',
                             bm=c['bm16'] * 16, bn=c['bn16'] * 16, swizzle=c['swizzle'],
@@ -233,6 +301,8 @@ def native_config(op, doc, point):
 
 def point_input(op, doc, point, activation='fp16', prefill_kv='fp16'):
     """Lossless schema key mapping. Unsupported semantic classes are explicit."""
+    if op == SPARSE_OP:
+        return sparse_adapter().point_input(doc, point)
     if op == 'paged_attention':
         paged_header(doc)
         d=paged_shape(point['shape'])
@@ -289,20 +359,32 @@ def point_input(op, doc, point, activation='fp16', prefill_kv='fp16'):
             raise ValueError('INT8 prefill leaf only covers past=0')
         leaf = f'gqa/{"decode" if decode else "prefill"}/Xfp16_W{"i8" if kv == "int8" else "fp16"}_Yfp16'
         shape = f'B{b}_H{h}_G{g}_D{d}_len{skv}' if decode else f'B{b}_H{h}_G{g}_D{d}_sq{sq}' + (f'_past{skv - sq}' if kv == 'fp16' else '')
-        if decode and not 1 <= point['splits'] <= 64 or not decode and point['splits'] != 0:
+        sliced = doc['configs'][point['config']]['kind'] == 'PrefillSliced'
+        if decode and not 1 <= point['splits'] <= 64 or not decode and point['splits'] != int(sliced):
             raise ValueError('splits outside the configured leaf range')
+        window = point.get('local_window', 0)
+        if not isinstance(window, int) or window < 0:
+            raise ValueError('invalid versioned GQA window')
+        if sliced and (decode or d != 256 or window > 0 or skv <= 8192):
+            raise ValueError('unsupported sliced-prefill table class')
+        if window > 0:
+            shape += f'_win{window}'
     if any(point[k] <= 0 for k in (('m', 'n', 'k') if op == 'matmul_nbits' else ('batch', 'num_heads', 'kv_num_heads', 'seq_q', 'seq_kv'))):
         raise ValueError('nonpositive dimensions')
     return dict(key=table_key(op, point), leaf=leaf, shape=shape,
                 old_config=native_config(op, doc, point), point=point)
 
 
-def inventory(op, doc, activation='fp16', prefill_kv='fp16'):
+def inventory(op, doc, activation='fp16', prefill_kv='fp16', versioned=False):
+    if op == SPARSE_OP:
+        if versioned: raise ValueError('versioned input is GQA-only')
+        return sparse_adapter().inventory(doc)
     if op=='paged_attention': paged_header(doc); validate_paged_runtime_aliases(doc)
     if op == 'matmul_nbits':
         doc = nbits_format.normalize(doc)
     points, skipped, seen = [], [], set()
-    for p in doc['points']:
+    if versioned and op != 'gqa': raise ValueError('versioned input is GQA-only')
+    for p in doc.get('v2_points', []) if versioned else doc['points']:
         key = table_key(op, p)
         if key in seen:
             raise ValueError('ambiguous duplicate table key ' + key)
@@ -326,11 +408,12 @@ def read_table(path):
 
 def seed(args, installed):
     doc = read_table(args.from_lut)
-    points, skipped = inventory(args.op, doc, getattr(args, 'activation', 'fp16'), getattr(args, 'prefill_kv', 'fp16'))
+    points, skipped = inventory(args.op, doc, getattr(args, 'activation', 'fp16'), getattr(args, 'prefill_kv', 'fp16'), versioned=getattr(args, 'versioned', False))
     requested = None
     if args.keys:
         requested = {json.dumps(json.loads(line), separators=(',', ':')) for line in Path(args.keys).read_text().splitlines() if line.strip()}
-        unknown = requested - {table_key(args.op, p) for p in doc['points']}
+        source = doc.get('v2_points', []) if getattr(args, 'versioned', False) else doc['points']
+        unknown = requested - {table_key(args.op, p) for p in source}
         if unknown:
             raise ValueError('unknown --keys: ' + ', '.join(sorted(unknown)))
     selected = []
@@ -391,6 +474,8 @@ def seed(args, installed):
 
 
 def record_point(op, record):
+    if op == SPARSE_OP:
+        return sparse_adapter().record_point(record)
     if op=='paged_attention':
         d=paged_shape(record['shape'])
         if record['leaf']!=paged_leaf(d):raise ValueError('Page phase/source-variant/leaf mismatch')
@@ -407,22 +492,29 @@ def record_point(op, record):
     decode = '/decode/' in record['leaf']
     return dict(phase='Decode' if decode else 'PrefillV8x' if d['D'] == 256 else 'PrefillV6x', head_dim='D' + str(d['D']),
                 kv_dtype='Int8' if decode and '_Wi8_' in record['leaf'] else 'Fp16', num_heads=d['H'], kv_num_heads=d['G'], batch=d['B'],
-                seq_q=1 if decode else d['sq'], seq_kv=min(d['len'] if decode else d['sq'] + d.get('past', 0), d.get('win', 0) or 2**31 - 1))
+                seq_q=1 if decode else d['sq'], seq_kv=min(d['len'], d['win']) if decode and d.get('win', 0) > 0 else d['len'] if decode else d['sq'] + d.get('past', 0))
 
 
-def update_points(op, doc, records):
+def update_points(op, doc, records, versioned=False):
     """Preserve original point order, fields and duplicate config indices."""
+    if op == SPARSE_OP:
+        if versioned: raise ValueError('versioned points are GQA-only')
+        return sparse_adapter().update_points(doc, records)
     if op == 'matmul_nbits':
         logical = nbits_format.normalize(doc)
         doc.clear()
         doc.update(logical)
+    if versioned and op != 'gqa': raise ValueError('versioned points are GQA-only')
+    destination = doc.setdefault('v2_points', []) if versioned else doc['points']
     skipped, seen = [], set()
-    by_key = {table_key(op, p): p for p in doc['points']}
-    if len(by_key) != len(doc['points']):
+    by_key = {table_key(op, p): p for p in destination}
+    if len(by_key) != len(destination):
         raise ValueError('ambiguous duplicate base table key')
     for record in records:
         try:
             p = record_point(op, record)
+            if versioned:
+                p['local_window'] = max(0, int(rank.fields(record['shape']).get('win', 0)))
         except ValueError as error:
             skipped.append(dict(leaf=record['leaf'], shape=record['shape'], reason=str(error)))
             continue
@@ -441,9 +533,12 @@ def update_points(op, doc, records):
             config=paged_config(p['shape'],text)
             pool=paged_pool(doc)
         elif op == 'gqa':
-            config = dict(kind='Decode' if p['phase'] == 'Decode' else 'Prefill', use_wmma=c['wmma'],
+            stream, sliced = c.get('route') == 'stream', bool(c.get('slice', 0))
+            if (stream or sliced or (p['phase'] == 'PrefillV8x' and c['hb'] == 6)) and not versioned:
+                raise ValueError('new GQA routes require explicit --versioned import')
+            config = dict(kind='DecodeStream' if stream else 'PrefillSliced' if sliced else 'Decode' if p['phase'] == 'Decode' else 'Prefill', use_wmma=c['wmma'],
                           **{k: c[k] for k in ('bkv', 'hb', 'qw', 'mt', 'nd')})
-            p['splits'] = c['splits']
+            p['splits'] = c['splits'] if p['phase'] == 'Decode' else int(sliced)
             pool = doc['configs']
         else:
             pool = [dict(v) for v in doc['configs']]
@@ -470,15 +565,17 @@ def update_points(op, doc, records):
                 doc['configs'].append(plain)
         p['config'] = pool.index(config) if config in pool else len(pool)
         if old is None:
-            doc['points'].append(p)
+            destination.append(p)
+            by_key[key] = p
         else:
             old.update(p)
+    if versioned: doc['schema_version'] = 10
     return dict(updated=len(seen), skipped=skipped)
 
 
 def report(args, installed):
     doc = read_table(args.from_lut)
-    points, unsupported = inventory(args.op, doc, getattr(args, 'activation', 'fp16'), getattr(args, 'prefill_kv', 'fp16'))
+    points, unsupported = inventory(args.op, doc, getattr(args, 'activation', 'fp16'), getattr(args, 'prefill_kv', 'fp16'), versioned=getattr(args, 'versioned', False))
     by_id = {(p['leaf'], p['shape']): p for p in points}
     records = rank.evidence(args.rank_log)
     output = rank.private_path(args.out, installed)

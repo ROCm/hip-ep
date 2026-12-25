@@ -13,7 +13,8 @@ inline std::string gqaConfigString(const UtGqaConfig& config) {
   char text[128];
   std::snprintf(text, sizeof(text), "wmma=%d;splits=%d;bkv=%d;hb=%d;qw=%d;mt=%d;nd=%d",
                 config.wmma, config.splits, config.bkv, config.hb, config.qw, config.mt, config.nd);
-  return text;
+  return config.route ? "route=stream;" + std::string(text) :
+         config.sliced ? "slice=1;" + std::string(text) : std::string(text);
 }
 #ifdef HIPDNN_UT_RANK_GQA_ADAPTER
 inline UtGqaConfig gqaRequestedConfig(const UtGqaShape& shape, const std::string& request) {

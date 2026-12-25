@@ -770,6 +770,23 @@ static int gqa_forward_fused(
                           "hpg=%lld key_bias=%d\n",
                           (long long)past_len, (long long)hpg,
                           static_cast<int>(key_bias != nullptr));
+      } else if (online_tune && std::isfinite(scale) && scale > 0 &&
+                 !kv_quantized && !head_sink && !use_smooth_softmax &&
+                 !key_bias && (d == 128 || d == 256) && aligned16(qSrc) &&
+                 aligned16(present_key) && aligned16(present_value) &&
+                 aligned16(partials)) {
+        hip_gqa_decode_config_v2 selected{};
+        drc = hip_gqa_flash_decode_online_v2(
+            stream, qSrc, present_key, present_value, output, partials,
+            static_cast<int>(B), static_cast<int>(H), static_cast<int>(G),
+            static_cast<int>(d), static_cast<int>(skv),
+            static_cast<int>(present_seq), kFlashDecodeMaxSplits, scale,
+            seqlens_k_ptr, static_cast<int>(local_window_size), &selected,
+            sizeof(selected));
+        RUNTIME_DEBUG_LOG("[REAL] GQA decode online route=%d wmma=%d splits=%d "
+                          "bkv=%d hb=%d\n",
+                          selected.route, selected.use_wmma, selected.splits,
+                          selected.bkv, selected.hb);
       } else if (online_tune) {
         drc = hip_gqa_flash_decode(
             stream, qSrc, present_key, present_value, output, partials,
@@ -798,25 +815,62 @@ static int gqa_forward_fused(
             effective_skv,
             kFlashDecodeMaxSplits,
             static_cast<int>(local_window_size)};
-        hipdnn_ep::GqaDecodeResult selected;
-        hip_gqa_autotune_resolve_decode(state->gqa_autotune_policy, &request,
-                                        &selected);
-        drc = hip_gqa_flash_decode_configured(
-            stream, qSrc, present_key, present_value, output, partials,
-            static_cast<int>(B), static_cast<int>(H), static_cast<int>(G),
-            static_cast<int>(d), effective_skv, static_cast<int>(present_seq),
-            kFlashDecodeMaxSplits, scale, seqlens_k_ptr,
-            static_cast<int>(local_window_size), head_sink,
-            use_smooth_softmax ? 1 : 0, kv_dtype,
-            kv_quantized ? k_scale : nullptr, kv_quantized ? v_scale : nullptr,
-            selected.config.use_wmma ? 1 : 0, selected.config.splits,
-            selected.config.bkv, key_bias, key_bias_stride);
-        RUNTIME_DEBUG_LOG(
-            "[REAL] GQA decode config source=%s impl=%s splits=%d bkv=%d "
-            "effective_skv=%d\n",
-            hipdnn_ep::gqa_tune_source_name(selected.source),
-            selected.config.use_wmma ? "wmma" : "scalar",
-            selected.config.splits, selected.config.bkv, effective_skv);
+        if (std::isfinite(scale) && scale > 0 && !kv_quantized && !head_sink &&
+            !use_smooth_softmax && !key_bias && (d == 128 || d == 256) &&
+            aligned16(qSrc) && aligned16(present_key) &&
+            aligned16(present_value) && aligned16(partials)) {
+          hipdnn_ep::GqaDecodeResultV2 selected{};
+          hip_gqa_autotune_resolve_decode_v2(state->gqa_autotune_policy,
+                                             &request, &selected);
+          if (selected.source == hipdnn_ep::GqaTuneSource::Heuristic) {
+            // A true absent/incompatible-table miss uses the existing online
+            // candidate selection. Valid legacy table answers stay table
+            // answers.
+            drc = hip_gqa_flash_decode_online_v2(
+                stream, qSrc, present_key, present_value, output, partials,
+                static_cast<int>(B), static_cast<int>(H), static_cast<int>(G),
+                static_cast<int>(d), effective_skv,
+                static_cast<int>(present_seq), kFlashDecodeMaxSplits, scale,
+                seqlens_k_ptr, static_cast<int>(local_window_size),
+                &selected.config, sizeof(selected.config));
+          } else {
+            drc = hip_gqa_flash_decode_configured_v2(
+                stream, qSrc, present_key, present_value, output, partials,
+                static_cast<int>(B), static_cast<int>(H), static_cast<int>(G),
+                static_cast<int>(d), effective_skv,
+                static_cast<int>(present_seq), kFlashDecodeMaxSplits, scale,
+                seqlens_k_ptr, static_cast<int>(local_window_size), nullptr, 0,
+                kv_dtype, nullptr, nullptr, nullptr, 0, &selected.config,
+                sizeof(selected.config));
+          }
+          RUNTIME_DEBUG_LOG("[REAL] GQA decode v2 source=%s route=%d wmma=%d "
+                            "splits=%d bkv=%d hb=%d\n",
+                            hipdnn_ep::gqa_tune_source_name(selected.source),
+                            selected.config.route, selected.config.use_wmma,
+                            selected.config.splits, selected.config.bkv,
+                            selected.config.hb);
+        } else {
+          hipdnn_ep::GqaDecodeResult selected;
+          hip_gqa_autotune_resolve_decode(state->gqa_autotune_policy, &request,
+                                          &selected);
+          drc = hip_gqa_flash_decode_configured(
+              stream, qSrc, present_key, present_value, output, partials,
+              static_cast<int>(B), static_cast<int>(H), static_cast<int>(G),
+              static_cast<int>(d), effective_skv, static_cast<int>(present_seq),
+              kFlashDecodeMaxSplits, scale, seqlens_k_ptr,
+              static_cast<int>(local_window_size), head_sink,
+              use_smooth_softmax ? 1 : 0, kv_dtype,
+              kv_quantized ? k_scale : nullptr,
+              kv_quantized ? v_scale : nullptr,
+              selected.config.use_wmma ? 1 : 0, selected.config.splits,
+              selected.config.bkv, key_bias, key_bias_stride);
+          RUNTIME_DEBUG_LOG(
+              "[REAL] GQA decode config source=%s impl=%s splits=%d bkv=%d "
+              "effective_skv=%d\n",
+              hipdnn_ep::gqa_tune_source_name(selected.source),
+              selected.config.use_wmma ? "wmma" : "scalar",
+              selected.config.splits, selected.config.bkv, effective_skv);
+        }
       }
       if (drc != 0)
         return -1;
@@ -906,13 +960,48 @@ static int gqa_forward_fused(
   // 2 bytes/elem (fp16) x 2 (K and V).
   const size_t deq_kv_bytes =
       kv_quantized ? static_cast<size_t>(B) * G * total_seq * d * 2 * 2 : 0;
-  const size_t total_ws_bytes = split_bytes + rope_temp_bytes + deq_kv_bytes;
+  // The versioned route is FP16-only; fp32 runs its own scalar kernels.
+  const bool prefill_v2 = d == 256 && !is_fp32 && !kv_quantized && !head_sink &&
+                          !use_smooth_softmax && !key_bias &&
+                          std::isfinite(scale) && scale > 0;
+  hipdnn_ep::GqaPrefillResultV2 prefill_selection{};
+  bool prefill_online = false;
+  if (prefill_v2) {
+    const hipdnn_ep::GqaPrefillRequest request{
+        hipdnn_ep::GqaPrefillVariant::V8x,
+        static_cast<int>(B),
+        static_cast<int>(H),
+        static_cast<int>(G),
+        static_cast<int>(d),
+        static_cast<int>(sq),
+        static_cast<int>(total_seq),
+        local_window_size};
+    hip_gqa_autotune_resolve_prefill_v2(state->gqa_autotune_policy, &request,
+                                        &prefill_selection);
+    prefill_online =
+        hip_gqa_autotune_mode(state->gqa_autotune_policy) ==
+            static_cast<int>(hipdnn_ep::GqaAutotuneMode::Online) ||
+        prefill_selection.source == hipdnn_ep::GqaTuneSource::Heuristic;
+  }
+  size_t prefill_partial_bytes = 0;
+  // A fixed unsliced LUT hit needs no partial storage. Online selection needs
+  // the maximum scratch to evaluate both producer forms outside timed calls.
+  if (prefill_v2 && total_seq > 8192 &&
+      (prefill_online || prefill_selection.sliced) &&
+      hip_gqa_prefill_workspace_size_v2(
+          static_cast<int>(B), static_cast<int>(H), static_cast<int>(d),
+          static_cast<int>(sq), static_cast<int>(present_seq),
+          local_window_size, &prefill_partial_bytes))
+    return -1;
+  const size_t total_ws_bytes =
+      split_bytes + rope_temp_bytes + deq_kv_bytes + prefill_partial_bytes;
   if (total_ws_bytes > 0 &&
       hipdnn_ep_state_ensure_workspace(state, total_ws_bytes) != 0)
     return -1;
   const size_t off_split = 0;
   const size_t off_rope = off_split + split_bytes;
   const size_t off_deq = off_rope + rope_temp_bytes;
+  const size_t off_prefill_partial = off_deq + deq_kv_bytes;
 
   if (packed_qkv) {
     char *ws = static_cast<char *>(hipdnn_ep_state_get_workspace(state));
@@ -1001,9 +1090,8 @@ static int gqa_forward_fused(
     attn_max_seq = static_cast<int>(total_seq);
   }
 
-  // d64, d96 and d128 run v6x, d256 runs v8x (d256 prefill never has a window
-  // or a sink here). hip_gqa_flash_prefill_v2 applies the same split when
-  // tuning online.
+  // d64, d96 and d128 run v6x; d256 uses v8x. The versioned
+  // d256 entry below also supports a positive window without a sink.
   const bool v8x_prefill = d == 256;
   const char *fused_prefill_kernel =
       is_fp32 ? "f32" : (v8x_prefill ? "v8x" : "v6x");
@@ -1016,6 +1104,32 @@ static int gqa_forward_fused(
         static_cast<int>(total_seq), static_cast<int>(d), attn_max_seq,
         static_cast<int>(past_len), scale, static_cast<int>(local_window_size),
         head_sink, static_cast<int>(H), use_smooth_softmax ? 1 : 0);
+  } else if (prefill_v2) {
+    const auto &resolved = prefill_selection;
+    hip_gqa_prefill_config_v2 selected{resolved.config.hb, resolved.config.qw,
+                                       resolved.config.mt, resolved.config.bkv,
+                                       resolved.config.nd, resolved.sliced};
+    char *ws = static_cast<char *>(hipdnn_ep_state_get_workspace(state));
+    void *partial = prefill_partial_bytes ? ws + off_prefill_partial : nullptr;
+    const bool online = prefill_online;
+    if (online)
+      fp_rc = hip_gqa_flash_prefill_online_v2(
+          stream, qSrc, kAttn, vAttn, output, partial, prefill_partial_bytes,
+          static_cast<int>(B), static_cast<int>(H), static_cast<int>(G),
+          static_cast<int>(sq), static_cast<int>(total_seq),
+          static_cast<int>(d), attn_max_seq, static_cast<int>(past_len), scale,
+          local_window_size, &selected, sizeof(selected));
+    else
+      fp_rc = hip_gqa_flash_prefill_configured_v2(
+          stream, qSrc, kAttn, vAttn, output, partial, prefill_partial_bytes,
+          static_cast<int>(B), static_cast<int>(H), static_cast<int>(G),
+          static_cast<int>(sq), static_cast<int>(total_seq),
+          static_cast<int>(d), attn_max_seq, static_cast<int>(past_len), scale,
+          local_window_size, &selected, sizeof(selected));
+    RUNTIME_DEBUG_LOG("[REAL] GQA prefill v2 source=%s online=%d nd=%d hb=%d "
+                      "bkv=%d sliced=%d\n",
+                      hipdnn_ep::gqa_tune_source_name(resolved.source), online,
+                      selected.nd, selected.hb, selected.bkv, selected.sliced);
   } else if (hip_gqa_autotune_mode(state->gqa_autotune_policy) ==
              static_cast<int>(hipdnn_ep::GqaAutotuneMode::Online)) {
     fp_rc = hip_gqa_flash_prefill(
@@ -3330,7 +3444,8 @@ int wrap_group_query_attention_host_length(
   // head_dim in {64,96,128,256} and a templated decode geometry (HpG in
   // {1,2,3,4,5,6,8,16}, plus 9 at d=128). Decode supports sink/window for every
   // templated geometry; prefill v3 supports sinks at head_dim 64 or 96 and
-  // windows at head_dim 64, 96 or 128. fp32 has its own scalar kernels (see
+  // windows at head_dim 64, 96 or 128; the versioned FP16 route adds D256
+  // windows without sink/bias. fp32 has its own scalar kernels (see
   // native_fp32). Everything else uses the feature-complete decomposed
   // hipBLASLt fallback.
   //===------------------------------------------------------------------===//
@@ -3363,14 +3478,17 @@ int wrap_group_query_attention_host_length(
   const bool has_smooth_softmax = (head_sink != nullptr || smooth_softmax == 1);
   // Sink/window are first-class decode features. Prefill (v6x) implements both
   // at D64 and D96 and the window at D128. D128 sinks and all D256 prefill
-  // features must fall back rather than silently drop them.
+  // sink/smooth/bias features must fall back rather than silently drop them.
   const bool sink_ok = !has_smooth_softmax || is_decode || head_dim == 64 ||
                        head_dim == 96 || native_fp32;
   // Decode handles the window itself (kv_lo clamp), so it is allowed for any
-  // supported geometry; fp16 prefill implements it at D64, D96 and D128.
-  const bool window_ok = is_decode || local_window_size <= 0 ||
-                         head_dim == 64 || head_dim == 96 || head_dim == 128 ||
-                         native_fp32;
+  // supported geometry; fp16 prefill implements it at D64, D96 and D128, and
+  // the versioned FP16 route at D256 without sink/bias.
+  const bool window_ok =
+      is_decode || local_window_size <= 0 || head_dim == 64 || head_dim == 96 ||
+      head_dim == 128 || native_fp32 ||
+      (head_dim == 256 && !kv_quantized && !has_smooth_softmax && !key_bias &&
+       element_size_bytes == 2 && std::isfinite(scale) && scale > 0);
   // The per-key bias is applied by every decode kernel except the wide one
   // (D320), and by v6x prefill, which builds it at D128 only. The fp32
   // kernels do not take it.

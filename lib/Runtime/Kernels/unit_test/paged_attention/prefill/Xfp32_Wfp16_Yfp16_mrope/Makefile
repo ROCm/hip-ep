@@ -104,11 +104,11 @@ $(GENERATED_H): $(AUTOTUNE_DIR)/paged_attention_autotune.fbs | $(GEN_DIR)
 	"$(FLATC)" --cpp --gen-object-api --scoped-enums -o $(GEN_DIR) $<
 $(LUT_PATH_H): FORCE | $(GEN_DIR)
 	@echo #define HIPDNN_PAGED_LUT_FB "$(LUT_FB)" > "$(subst /,\,$(LUT_PATH_H))"
-$(AUTOTUNE_OBJ): $(AUTOTUNE_DIR)/paged_attention_autotune.cpp $(AUTOTUNE_DIR)/paged_attention_autotune.h $(PUBLIC_HEADERS) $(GENERATED_H) | $(BUILD_DIR)
+$(AUTOTUNE_OBJ): $(AUTOTUNE_DIR)/paged_attention_autotune.cpp $(AUTOTUNE_DIR)/paged_attention_autotune.h $(PUBLIC_HEADERS) $(GENERATED_H) $(AUTOTUNE_DIR)/paged_attention_runtime_key.h | $(BUILD_DIR)
 	"$(HIPCC)" -c $(CXXFLAGS) $(OFFLOAD) $(INCLUDES) $< -o $@
 $(TEST_OBJ): test_paged_attention.cpp $(COMMON_HEADERS) $(PUBLIC_HEADERS) $(AUTOTUNE_DIR)/paged_attention_autotune.h $(LUT_DEP) | $(BUILD_DIR) $(GEN_DIR)
 	"$(HIPCC)" -c $(CXXFLAGS) $(OFFLOAD) $(TEST_DEFINES) $(INCLUDES) $< -o $@
-$(KERNEL_OBJ): $(KERNEL_HIP) ../../../../hip/paged_attention_generic.h $(PUBLIC_HEADERS) $(AUTOTUNE_DIR)/paged_attention_runtime_key.h | $(BUILD_DIR)
+$(KERNEL_OBJ): $(KERNEL_HIP) ../../../../hip/paged_attention_generic.h ../../../../hip/paged_attention_wide.h $(PUBLIC_HEADERS) $(AUTOTUNE_DIR)/paged_attention_runtime_key.h | $(BUILD_DIR)
 	"$(HIPCC)" -c $(KERNEL_FLAGS) $(OFFLOAD) -I$(INCLUDE_DIR) $< -o $@
 $(GQA_OBJ): $(GQA_HIP) ../../../../hip/gqa_kernel.hip $(PUBLIC_HEADERS) | $(BUILD_DIR)
 	"$(HIPCC)" -c $(KERNEL_FLAGS) $(OFFLOAD) -I$(INCLUDE_DIR) $< -o $@

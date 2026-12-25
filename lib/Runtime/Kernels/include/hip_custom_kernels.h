@@ -21,6 +21,7 @@
 
 #include <stddef.h>
 #include <stdint.h>
+#include "sparse_paged_attention_config.h"
 
 // Exports each launcher from the per-arch kernel shared library
 // (custom_kernels_<arch>.{dll,so}), which the model artifact resolves at load
@@ -1925,6 +1926,46 @@ HIP_KERNEL_API int hip_gqa_flash_decode_configured(
     int bkv,
     const void* key_bias,
     int key_bias_stride);
+
+// Additive configuration API. The legacy bool/LUT layout and entry retain
+// their meanings. STREAM is fp16 D128/D256 BHSD; hb divides heads per group,
+// bkv/use_wmma are zero, and lengths retain inclusive-final-index semantics.
+// Unsupported streaming features return an error; they remain supported by
+// the legacy entry. Caller owns [B,H,splits,D+2] FP32 partial workspace.
+#include "gqa_decode_config.h"
+#include "gqa_prefill_config.h"
+// Additive FP16 D256 prefill entry. Explicit unsupported configs fail.
+// Workspace is caller-owned; its size query performs no device work.
+HIP_KERNEL_API int hip_gqa_prefill_workspace_size_v2(int B,int H,int d,int sq,
+    int capacity,int window,size_t* bytes);
+HIP_KERNEL_API int hip_gqa_flash_prefill_configured_v2(void* stream,const void* Q,
+    const void* K,const void* V,void* O,void* workspace,size_t workspace_bytes,
+    int B,int H,int G,int sq,int skv,int d,int capacity,int past,float scale,
+    int window,const hip_gqa_prefill_config_v2* config,size_t config_size);
+HIP_KERNEL_API int hip_gqa_flash_prefill_online_v2(void* stream,const void* Q,
+    const void* K,const void* V,void* O,void* workspace,size_t workspace_bytes,
+    int B,int H,int G,int sq,int skv,int d,int capacity,int past,float scale,
+    int window,hip_gqa_prefill_config_v2* selected,size_t selected_size);
+HIP_KERNEL_API int hip_gqa_flash_decode_configured_v2(
+    void* stream, const void* Q, const void* K, const void* V, void* O,
+    void* partial, int B, int H, int G, int d, int skv, int capacity, int max_splits,
+    float scale, const void* lengths, int window, const void* sink, int smooth,
+    int kv_dtype, const void* k_scale, const void* v_scale, const void* key_bias,
+    int key_bias_stride, const hip_gqa_decode_config_v2* config, size_t config_size);
+
+// Additive online selection for aligned FP16 D128/D256 without sink,
+// smooth softmax, key bias or fused KV copy. Other features retain the
+// established entry. The returned config describes the actual final call;
+// lengths are inclusive final indices and capacity is the real BHSD stride.
+HIP_KERNEL_API int hip_gqa_flash_decode_online_v2(void* stream,const void* Q,
+    const void* K,const void* V,void* O,void* partial,int B,int H,int G,int d,
+    int skv,int capacity,int max_splits,float scale,const void* lengths,
+    int window,hip_gqa_decode_config_v2* selected,size_t selected_size);
+
+// Device-property catalog for the explicit FP16 streaming route. A null
+// output queries the count; capacity must hold all returned configurations.
+HIP_KERNEL_API int hip_gqa_decode_stream_candidates(int B,int H,int G,int d,
+    int effective_length,int max_splits,hip_gqa_decode_config_v2* output,int capacity);
 
 // Flash decode (sq=1, fp16, scalar split-K) that also performs the
 // separate-buffer KV concat: reads past K/V [B, G, past_seq, d] plus the new
@@ -5344,6 +5385,25 @@ HIP_KERNEL_API int hip_sparse_paged_attention(
     int64_t max_blocks,
     int64_t max_selected,
     float scale);
+
+/* Explicit, validated launch tuple for native UT ranking and callers that
+ * already selected a configuration. The original entry and wrapper ABI stay
+ * unchanged. Workspace remains bounded by the original workspace-size API. */
+HIP_KERNEL_API int hip_sparse_paged_attention_configured(
+void *stream, const void *query, const void *key, const void *value,
+    const void *key_cache, const void *value_cache,
+    const int32_t *cumulative_sequence_length, const int32_t *past_seqlens,
+    const int32_t *block_table, const int32_t *selected_indices,
+    const int32_t *selected_counts, void *output, void *key_cache_out,
+    void *value_cache_out, void *workspace, size_t workspace_bytes,
+    int64_t tokens, int64_t batch, int64_t num_heads, int64_t kv_num_heads,
+    int64_t head_size, int64_t num_blocks, int64_t block_size,
+    int64_t max_blocks, int64_t max_selected, float scale,
+    const hip_sparse_paged_attention_config* config);
+HIP_KERNEL_API int hip_sparse_paged_attention_last_config(
+    hip_sparse_paged_attention_config* config);
+HIP_KERNEL_API const char* hip_sparse_paged_attention_last_source();
+
 
 // com.microsoft SparseAttentionIndexer, policy_mode=qsa, packed QK.
 // T = fp16 (element_size_bytes 2) or fp32 (4).
