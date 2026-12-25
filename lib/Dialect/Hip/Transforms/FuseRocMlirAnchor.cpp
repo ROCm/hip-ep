@@ -53,6 +53,26 @@ void sortByBlockOrder(SmallVectorImpl<Operation *> &ops) {
              [](Operation *a, Operation *b) { return a->isBeforeInBlock(b); });
 }
 
+// Whether the anchor is a grouped (per-channel) convolution whose activation
+// input the transpose views: folding an NHWC->NCHW transpose into such a
+// kernel's input layout makes the conv read channel-strided, which traces
+// measured 6-7 GB/s against the 48 GB/s of the same-shape convs that read a
+// layout-preserving input. Those blocks already run faster with the transpose
+// as its own kernel, so the fold is not taken there.
+bool isDepthwiseInputView(Operation *anchor, Operation *view) {
+  auto conv = dyn_cast<ConvOp>(anchor);
+  if (!conv || conv.getGroup() < 2)
+    return false;
+  auto inputType = dyn_cast<RankedTensorType>(conv.getInput().getType());
+  if (!inputType || inputType.getRank() != 4 ||
+      inputType.getDimSize(1) != conv.getGroup())
+    return false;
+  return llvm::any_of(
+             view->getOperands(),
+             [&](Value operand) { return operand == conv.getInput(); }) ||
+         view->getResult(0) == conv.getInput();
+}
+
 bool allEqual(ArrayAttr values, int64_t expected) {
   return llvm::all_of(values, [&](Attribute a) {
     return cast<IntegerAttr>(a).getInt() == expected;
@@ -522,7 +542,8 @@ void KernelRegion::absorbInputProducers(
     bool absorb = (prologue.contains(producer) || allowsInputView(producer) ||
                    lonePrologueOp) &&
                   keepsMeaning;
-    if (!absorb || !llvm::all_of(inputs, isStaticTensor) ||
+    if (!absorb || isDepthwiseInputView(anchor, producer) ||
+        !llvm::all_of(inputs, isStaticTensor) ||
         !llvm::all_of(inputs, isKernelIOValue))
       continue;
 
@@ -1086,6 +1107,7 @@ private:
       Value result = view->getResult(0);
       if (!isStaticTensor(result) || !isKernelIOValue(result) ||
           !isSignlessSafeUnderUnsigned(view) ||
+          isDepthwiseInputView(plan.anchor, view) ||
           !llvm::all_of(view->getUsers(), [&](Operation *user) {
             return readers.contains(user);
           }))
