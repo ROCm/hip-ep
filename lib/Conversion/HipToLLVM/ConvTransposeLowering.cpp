@@ -53,34 +53,15 @@ struct ConvTransposeOpLowering
     else
       biasPtr = LLVM::ZeroOp::create(rewriter, loc, ptrType);
 
-    auto inputType = cast<MemRefType>(op.getInput().getType());
-    auto weightsType = cast<MemRefType>(op.getWeights().getType());
-    auto outputType = cast<MemRefType>(op.getOutput().getType());
-
-    if (inputType.getRank() != 4)
-      return op.emitError("Input must be rank-4 tensor [N, C, H, W]");
-    if (weightsType.getRank() != 4)
-      return op.emitError("Weights must be rank-4 tensor [C, M/group, R, S]");
-    if (outputType.getRank() != 4)
-      return op.emitError("Output must be rank-4 tensor [N, M, H', W']");
-
-    // Input shape: [N, C, H, W] (static or dynamic dims both handled).
-    Value inputN =
-        getMemRefDimSize(inputType, 0, adaptor.getInput(), rewriter, loc);
-    Value inputC =
-        getMemRefDimSize(inputType, 1, adaptor.getInput(), rewriter, loc);
-    Value inputH =
-        getMemRefDimSize(inputType, 2, adaptor.getInput(), rewriter, loc);
-    Value inputW =
-        getMemRefDimSize(inputType, 3, adaptor.getInput(), rewriter, loc);
-
-    // Output shape: [N, M, H', W'] — M is the total output channel count.
-    Value outputC =
-        getMemRefDimSize(outputType, 1, adaptor.getOutput(), rewriter, loc);
-    Value outputH =
-        getMemRefDimSize(outputType, 2, adaptor.getOutput(), rewriter, loc);
-    Value outputW =
-        getMemRefDimSize(outputType, 3, adaptor.getOutput(), rewriter, loc);
+    auto inputType = dyn_cast<MemRefType>(op.getInput().getType());
+    auto weightsType = dyn_cast<MemRefType>(op.getWeights().getType());
+    auto outputType = dyn_cast<MemRefType>(op.getOutput().getType());
+    if (!inputType || !weightsType || !outputType)
+      return op.emitError("ConvTranspose requires ranked input, weights and output");
+    const int64_t rank = inputType.getRank();
+    if ((rank != 3 && rank != 4) || weightsType.getRank() != rank ||
+        outputType.getRank() != rank)
+      return op.emitError("ConvTranspose input, weights and output must all be rank 3 or all rank 4");
 
     auto kernelShape = op.getKernelShape();
     auto strides = op.getStrides();
@@ -88,23 +69,41 @@ struct ConvTransposeOpLowering
     auto dilations = op.getDilations();
     auto outputPadding = op.getOutputPadding();
     auto group = op.getGroup();
+    const unsigned spatial = rank - 2;
+    if (!kernelShape || !strides || !pads || !dilations || !outputPadding ||
+        kernelShape.size() != spatial || strides.size() != spatial ||
+        dilations.size() != spatial || outputPadding.size() != spatial ||
+        pads.size() != 2 * spatial)
+      return op.emitError("ConvTranspose expects one kernel_shape, strides, dilations and output_padding entry per spatial dimension, and two pads entries per dimension");
+
+    // NCW and NCHW use the same contiguous layout when the added H is one.
+    const bool oneD = rank == 3;
+    const unsigned w = spatial - 1;
+    Value inputN = getMemRefDimSize(inputType, 0, adaptor.getInput(), rewriter, loc);
+    Value inputC = getMemRefDimSize(inputType, 1, adaptor.getInput(), rewriter, loc);
+    Value inputH = oneD ? createI64Const(1)
+                        : getMemRefDimSize(inputType, 2, adaptor.getInput(), rewriter, loc);
+    Value inputW = getMemRefDimSize(inputType, rank - 1, adaptor.getInput(), rewriter, loc);
+    Value outputC = getMemRefDimSize(outputType, 1, adaptor.getOutput(), rewriter, loc);
+    Value outputH = oneD ? createI64Const(1)
+                         : getMemRefDimSize(outputType, 2, adaptor.getOutput(), rewriter, loc);
+    Value outputW = getMemRefDimSize(outputType, rank - 1, adaptor.getOutput(), rewriter, loc);
 
     auto getI64 = [](Attribute attr) -> int64_t {
       return cast<IntegerAttr>(attr).getInt();
     };
-
-    Value kernelH = createI64Const(getI64(kernelShape[0]));
-    Value kernelW = createI64Const(getI64(kernelShape[1]));
-    Value strideH = createI64Const(getI64(strides[0]));
-    Value strideW = createI64Const(getI64(strides[1]));
-    Value padTop = createI64Const(getI64(pads[0]));
-    Value padLeft = createI64Const(getI64(pads[1]));
-    Value padBottom = createI64Const(getI64(pads[2]));
-    Value padRight = createI64Const(getI64(pads[3]));
-    Value dilationH = createI64Const(getI64(dilations[0]));
-    Value dilationW = createI64Const(getI64(dilations[1]));
-    Value outPadH = createI64Const(getI64(outputPadding[0]));
-    Value outPadW = createI64Const(getI64(outputPadding[1]));
+    Value kernelH = createI64Const(oneD ? 1 : getI64(kernelShape[0]));
+    Value kernelW = createI64Const(getI64(kernelShape[w]));
+    Value strideH = createI64Const(oneD ? 1 : getI64(strides[0]));
+    Value strideW = createI64Const(getI64(strides[w]));
+    Value padTop = createI64Const(oneD ? 0 : getI64(pads[0]));
+    Value padLeft = createI64Const(getI64(pads[w]));
+    Value padBottom = createI64Const(oneD ? 0 : getI64(pads[spatial]));
+    Value padRight = createI64Const(getI64(pads[spatial + w]));
+    Value dilationH = createI64Const(oneD ? 1 : getI64(dilations[0]));
+    Value dilationW = createI64Const(getI64(dilations[w]));
+    Value outPadH = createI64Const(oneD ? 0 : getI64(outputPadding[0]));
+    Value outPadW = createI64Const(getI64(outputPadding[w]));
     Value groupVal = createI64Const(group);
 
     int64_t dataType = getHipdnnDataType(outputType.getElementType());
