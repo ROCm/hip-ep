@@ -24,10 +24,9 @@
 #include "hip/Compiler/WinogradKernel.h"
 #include "hip/Dialect/Hip/IR/HipConstantData.h"
 #include "hip/Dialect/Hip/IR/HipDialect.h"
+#include "hip/Dialect/Hip/Transforms/FusionPredicates.h"
 #include "hip/Dialect/Hip/Transforms/Passes.h"
 #include "hip/artifact_abi.h"
-
-#include "RocMlirFusionPredicates.h"
 
 #include <mlir/Dialect/Func/IR/FuncOps.h>
 #include <mlir/Dialect/Tensor/IR/Tensor.h>

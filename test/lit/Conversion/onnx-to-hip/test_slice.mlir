@@ -4,10 +4,11 @@
 // Verify the two ONNX Slice lowering paths:
 //
 //   1. SliceDecompose (preferred) — all slice params are compile-time
-//      constants over static sliced axes, so onnx.Slice is rewritten to a
-//      zero-cost tensor.extract_slice, plus hip.reverse for a negative step.
-//   2. SliceToHip (fallback) — non-constant indices, or a negative step on a
-//      dynamic axis, fall through to a native hip.slice op.
+//      constants, so onnx.Slice is rewritten to a zero-cost
+//      tensor.extract_slice, plus hip.reverse for a negative step on a static
+//      axis. A dynamic sliced axis takes its clamped bounds from tensor.dim.
+//   2. SliceToHip (fallback) — non-constant indices, a negative step or an
+//      empty slice on a dynamic axis, fall through to a native hip.slice op.
 
 // RUN: hip-mlir-opt --hip-add-context-arg --convert-onnx-to-hip %s | FileCheck %s
 
@@ -289,13 +290,12 @@ module {
     return %r : tensor<2x?xf32>
   }
 
-  // Test 7: SliceDecompose bails when a sliced axis has a dynamic
-  // input dim (ONNX clamping rules need the static dim size); falls
-  // through to hip.slice. The output extent is still the slice length --
-  // clamp(end) - clamp(start) -- not the data dim, which is only an upper
-  // bound and would be handed to every consumer as the shape.
-  func.func @test_slice_native_dyn_axis(%input: tensor<?xf32>) -> tensor<?xf32> {
-    // CHECK-LABEL: func.func @test_slice_native_dyn_axis
+  // Test 7: constant bounds on a dynamic axis. The ONNX clamp runs on
+  // tensor.dim -- min(start, dim) and min(end, dim) for non-negative bounds --
+  // so the slice is a view with no hip.slice and no parameter readback. An
+  // empty result would start at dim, so the offset falls back to 0 then.
+  func.func @test_slice_decompose_dyn_axis(%input: tensor<?xf32>) -> tensor<?xf32> {
+    // CHECK-LABEL: func.func @test_slice_decompose_dyn_axis
     %starts = arith.constant dense<[1]> : tensor<1xi64>
     %ends   = arith.constant dense<[3]> : tensor<1xi64>
     %axes   = arith.constant dense<[0]> : tensor<1xi64>
@@ -304,21 +304,109 @@ module {
         : (tensor<?xf32>, tensor<1xi64>, tensor<1xi64>,
            tensor<1xi64>, tensor<1xi64>) -> tensor<?xf32>
 
-    // CHECK-NOT: tensor.extract_slice
-    // CHECK-DAG: %[[C1:.*]] = arith.constant 1 : index
-    // CHECK-DAG: %[[C3:.*]] = arith.constant 3 : index
-    // CHECK-DAG: %[[DIM:.*]] = tensor.dim %{{.*}} : tensor<?xf32>
+    // CHECK-NOT: hip.slice
+    // CHECK: %[[DIM:.*]] = tensor.dim %{{.*}}, %{{.*}} : tensor<?xf32>
     // CHECK: %[[LO:.*]] = arith.minsi %{{.*}}, %[[DIM]] : index
     // CHECK: %[[HI:.*]] = arith.minsi %{{.*}}, %[[DIM]] : index
-    // CHECK: %[[LEN:.*]] = arith.subi %[[HI]], %[[LO]] : index
-    // CHECK: %[[EXT:.*]] = arith.maxsi %[[LEN]], %{{.*}} : index
-    // A length of zero would allocate nothing, so the capacity falls back to
-    // the data dim; here the bounds are 1 and 3, so the select never fires.
-    // CHECK: %[[EMPTY:.*]] = arith.cmpi eq, %[[EXT]], %{{.*}} : index
-    // CHECK: %[[CAP:.*]] = arith.select %[[EMPTY]], %[[DIM]], %[[EXT]] : index
-    // CHECK: tensor.empty(%[[CAP]]) : tensor<?xf32>
-    // CHECK: hip.slice({{.*}}) ins({{.*}}, {{.*}}, {{.*}} : tensor<?xf32>, tensor<1xi64>, tensor<1xi64>)
+    // CHECK: %[[SPAN:.*]] = arith.subi %[[HI]], %[[LO]] : index
+    // CHECK: %[[LEN:.*]] = arith.maxsi %[[SPAN]], %{{.*}} : index
+    // CHECK: %[[EMPTY:.*]] = arith.cmpi eq, %[[LEN]], %{{.*}} : index
+    // CHECK: %[[OFF:.*]] = arith.select %[[EMPTY]], %{{.*}}, %[[LO]] : index
+    // CHECK: tensor.extract_slice %{{.*}}[%[[OFF]]] [%[[LEN]]] [1] : tensor<?xf32> to tensor<?xf32>
+    // CHECK-NOT: hip.slice
     return %r : tensor<?xf32>
+  }
+
+  // Test 7b: the shift idiom of a convolution over rows, Slice(x, 0, 1) and
+  // Slice(x, 0, -1) on a dynamic row axis. A negative end is dim + end
+  // clamped at 0, and a result the importer typed static keeps that extent.
+  func.func @test_slice_decompose_dyn_axis_shift(%input: tensor<?x16xf16>)
+      -> (tensor<1x16xf16>, tensor<?x16xf16>) {
+    // CHECK-LABEL: func.func @test_slice_decompose_dyn_axis_shift
+    %zero = arith.constant dense<[0]> : tensor<1xi64>
+    %one  = arith.constant dense<[1]> : tensor<1xi64>
+    %neg1 = arith.constant dense<[-1]> : tensor<1xi64>
+    %head = "onnx.Slice"(%input, %zero, %one, %zero)
+        : (tensor<?x16xf16>, tensor<1xi64>, tensor<1xi64>, tensor<1xi64>)
+        -> tensor<1x16xf16>
+    %body = "onnx.Slice"(%input, %zero, %neg1, %zero)
+        : (tensor<?x16xf16>, tensor<1xi64>, tensor<1xi64>, tensor<1xi64>)
+        -> tensor<?x16xf16>
+
+    // CHECK-NOT: hip.slice
+    // CHECK: tensor.extract_slice %{{.*}}[%{{.*}}, 0] [1, 16] [1, 1] : tensor<?x16xf16> to tensor<1x16xf16>
+    // CHECK: %[[DIM:.*]] = tensor.dim %{{.*}}, %{{.*}} : tensor<?x16xf16>
+    // CHECK: %[[SHIFT:.*]] = arith.addi %[[DIM]], %{{.*}} : index
+    // CHECK: %[[HI:.*]] = arith.maxsi %[[SHIFT]], %{{.*}} : index
+    // CHECK: tensor.extract_slice %{{.*}}[%{{.*}}, 0] [%{{.*}}, 16] [1, 1] : tensor<?x16xf16> to tensor<?x16xf16>
+    // CHECK-NOT: hip.slice
+    return %head, %body : tensor<1x16xf16>, tensor<?x16xf16>
+  }
+
+  // Test 7c: a negative step on a dynamic axis needs a reversed view of
+  // run-time length, and a constant slice of a dynamic axis that is empty for
+  // every dim (equal bounds, or same-sign bounds with start >= end) may seed a
+  // loop accumulator; all three stay on hip.slice.
+  func.func @test_slice_native_dyn_axis(%input: tensor<?xf32>)
+      -> (tensor<?xf32>, tensor<?xf32>, tensor<?xf32>) {
+    // CHECK-LABEL: func.func @test_slice_native_dyn_axis
+    %neg1  = arith.constant dense<[-1]> : tensor<1xi64>
+    %ninf  = arith.constant dense<[-9223372036854775807]> : tensor<1xi64>
+    %axes  = arith.constant dense<[0]> : tensor<1xi64>
+    %two   = arith.constant dense<[2]> : tensor<1xi64>
+    %five  = arith.constant dense<[5]> : tensor<1xi64>
+    %flip = "onnx.Slice"(%input, %neg1, %ninf, %axes, %neg1)
+        : (tensor<?xf32>, tensor<1xi64>, tensor<1xi64>,
+           tensor<1xi64>, tensor<1xi64>) -> tensor<?xf32>
+    %seed = "onnx.Slice"(%input, %two, %two, %axes)
+        : (tensor<?xf32>, tensor<1xi64>, tensor<1xi64>, tensor<1xi64>)
+        -> tensor<?xf32>
+    %backwards = "onnx.Slice"(%input, %five, %two, %axes)
+        : (tensor<?xf32>, tensor<1xi64>, tensor<1xi64>, tensor<1xi64>)
+        -> tensor<?xf32>
+
+    // CHECK-NOT: tensor.extract_slice
+    // CHECK: hip.slice
+    // CHECK: hip.slice
+    // CHECK: hip.slice
+    return %flip, %seed, %backwards : tensor<?xf32>, tensor<?xf32>, tensor<?xf32>
+  }
+
+  // Test 7d: a step of 2 on a dynamic axis divides the clamped span, rounding
+  // up, and keeps the step as a static stride.
+  func.func @test_slice_decompose_dyn_axis_step(%input: tensor<?xf32>) -> tensor<?xf32> {
+    // CHECK-LABEL: func.func @test_slice_decompose_dyn_axis_step
+    %starts = arith.constant dense<[1]> : tensor<1xi64>
+    %ends   = arith.constant dense<[9]> : tensor<1xi64>
+    %axes   = arith.constant dense<[0]> : tensor<1xi64>
+    %steps  = arith.constant dense<[2]> : tensor<1xi64>
+    %r = "onnx.Slice"(%input, %starts, %ends, %axes, %steps)
+        : (tensor<?xf32>, tensor<1xi64>, tensor<1xi64>,
+           tensor<1xi64>, tensor<1xi64>) -> tensor<?xf32>
+
+    // CHECK-NOT: hip.slice
+    // CHECK: %[[SPAN:.*]] = arith.maxsi %{{.*}}, %{{.*}} : index
+    // CHECK: %[[LEN:.*]] = arith.ceildivsi %[[SPAN]], %{{.*}} : index
+    // CHECK: tensor.extract_slice %{{.*}}[%{{.*}}] [%[[LEN]]] [2] : tensor<?xf32> to tensor<?xf32>
+    return %r : tensor<?xf32>
+  }
+
+  // Test 7e: the take-one-element idiom with a huge step. The result holds
+  // at most one element, so the stride is 1 rather than the step, which
+  // would overflow the bufferized view's strides.
+  func.func @test_slice_decompose_dyn_axis_huge_step(%input: tensor<?x4xf32>) -> tensor<1x4xf32> {
+    // CHECK-LABEL: func.func @test_slice_decompose_dyn_axis_huge_step
+    %starts = arith.constant dense<[0]> : tensor<1xi64>
+    %ends   = arith.constant dense<[9223372036854775807]> : tensor<1xi64>
+    %axes   = arith.constant dense<[0]> : tensor<1xi64>
+    %steps  = arith.constant dense<[9223372036854775807]> : tensor<1xi64>
+    %r = "onnx.Slice"(%input, %starts, %ends, %axes, %steps)
+        : (tensor<?x4xf32>, tensor<1xi64>, tensor<1xi64>,
+           tensor<1xi64>, tensor<1xi64>) -> tensor<1x4xf32>
+
+    // CHECK-NOT: hip.slice
+    // CHECK: tensor.extract_slice %{{.*}}[%{{.*}}, 0] [1, 4] [1, 1] : tensor<?x4xf32> to tensor<1x4xf32>
+    return %r : tensor<1x4xf32>
   }
 
   // Test 8: the decode-mask idiom from Gemma-4 26B-A4B. `starts` is

@@ -136,9 +136,11 @@ a manual-reification family define their member functions in
 
 Frontend-neutral destination construction lives in
 `hip/Conversion/HipConversionUtils.h`: result-shape compatibility, broadcast,
-reduction and matmul destination construction, and HIP context
-lookup. `OnnxToHipUtils` retains only ONNX import semantics and wrappers, so a
-future frontend can target HIP without depending on the ONNX conversion layer.
+reduction and matmul destination construction, HIP context lookup, and the
+`hip.resize` rule for whether constant `scales` must reach the kernel, shared by
+every frontend. `OnnxToHipUtils` retains only ONNX import semantics and
+wrappers, so a future frontend can target HIP without depending on the ONNX
+conversion layer.
 
 Pure descriptor transformations such as Reshape, Squeeze, and Unsqueeze generally lower to standard tensor operations rather than HIP DPS compute operations. Their shape inference and dim folding use MLIR's standard tensor interfaces and external models, not a second HIP-specific contract.
 
@@ -191,6 +193,13 @@ chain in a detached block until every pair succeeds.
 Imported and inferred extents follow standard
 shaped-type compatibility: a dynamic extent on either side is compatible,
 while unequal static extents are contradictions.
+
+Reductions follow the same split. `normalizeReductionAxes` and
+`inferReductionShape` hold the axis and keepdims rule for explicit axes;
+`reifyReductionWithKeepdims` validates through them before creating index SSA,
+and frontend converters (for example the PyTorch one) derive their destination
+shape from them and add only frontend-specific checks. The meaning of an empty
+axis list stays with the caller.
 
 MatMul destination construction (`createMatmulEmptyTensor`) likewise uses
 `reifyMatmulShape`, the reifier behind `MatmulOp` and `QMatmulOp`

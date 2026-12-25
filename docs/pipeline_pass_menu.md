@@ -17,7 +17,8 @@ through the `HIPDNN_EP_PIPELINE` override or when deciding which
 > release and re-check this table when you upgrade. The single source of truth
 > for *which* names are registered is
 > `include/hip/InitAllPasses.h::registerAllPasses()`; the order is
-> `lib/Dialect/Hip/Transforms/Pipelines.cpp`.
+> `lib/Dialect/Hip/Transforms/Pipelines.cpp`, and for the rocMLIR passes
+> `lib/RocMlir/Transforms/Pipelines.cpp`.
 
 ---
 
@@ -268,7 +269,7 @@ ONNX-to-HIP tail; the others do not. The fusion design is in
 | Name | Anchor | One-liner |
 |---|---|---|
 | `hip-decompose-conv-transpose` | func.func | Rewrite `hip.conv_transpose` into stride-1 `hip.conv`s, one per stride residue (MIOpen backward-data v4r1). Residues with equal tap counts, or unequal ones whose zero-padded filters cost at most twice the real taps, stack on the output-channel axis into one convolution with the constant bias tiled into it (a single-use `hip.add` of a per-channel constant after the op folds into that bias too); its result is interleaved by an expand, a transpose (DepthToSpace) and a collapse, then cropped. Other residues are one convolution each, with the bias, reassembled with `tensor.insert_slice`. Reads the filter from an inline or file-backed `hip.constant`. Rank-3 inputs expand to a unit-height rank-4 conv so dynamic batch and width stay legal. A rank-4 grouped transposed convolution becomes grouped residue convolutions with the same `group` (depthwise for a depthwise one), the stacked filter keeping each group's residues together. Leaves unsupported cases (rank-3 grouped, dilated, rank-4 dynamic, non-constant, memory-address-backed or non-f16/bf16/f32 weights, stride > kernel, > 64 residues) for the MIOpen path. Also runs in the ONNX-to-HIP tail, before shape inference. A transposed convolution that only copies (rank 4, one group per channel, `stride == kernel`, no padding, output padding, dilation or bias, every tap of a readable filter 1) becomes a nearest `hip.resize` instead. |
-| `hip-merge-sibling-matmuls` | func.func | Merge `hip.matmul` / `hip.gemm` / `hip.matmul_nbits` / `hip.conv` ops that apply constant weights to one activation into one op over the weights concatenated along N (a conv's output channels), with a `tensor.extract_slice` per result. By default (`require-kernel-readers`) a sibling joins only when its one reader is an anchor, through fusable views and pointwise ops with one reader each. The rocMLIR fusion runs it first. |
+| `hip-rocmlir-merge-sibling-anchors` | func.func | Merge `hip.matmul` / `hip.gemm` / `hip.matmul_nbits` / `hip.conv` ops that apply constant weights to one activation into one op over the weights concatenated along N (a conv's output channels), with a `tensor.extract_slice` per result. By default (`require-kernel-readers`) a sibling joins only when its one reader is an anchor, through fusable views and pointwise ops with one reader each. The rocMLIR fusion runs it first. A copy of the generic `hip-merge-sibling-matmuls` (`lib/Dialect/Hip/Transforms`), with rules of its own; no pipeline runs the generic pass today. |
 | `hip-winograd-conv` | func.func | Rewrite an eligible fp16 3x3 stride-1 pad-1 group-1 `hip.conv` with a constant filter, and the LeakyRelu or ReLU that alone consumes it, into `hip.winograd_conv` when the shape rule admits it. Runs first in the rocMLIR fusion passes when Winograd is on (by default on gfx1151; `HIPDNN_EP_WINOGRAD=0/1`). The default flow runs it in the ONNX-to-HIP tail after `hip-fold-batchnorm` only with `HIPDNN_EP_WINOGRAD=1`, with `resize-input` and `assign-configs`, and `gate` from `HIPDNN_EP_WINOGRAD_GATE` (`default`, `rocmlir` or `none`); see [winograd-conv.md](design/winograd-conv.md). |
 | `hip-rocmlir-max-pool-as-views` | func.func | Rewrite a channels-last max pool, transpose `[0, 3, 1, 2]` -> `hip.pool` -> transpose `[0, 2, 3, 1]`, whose window tiles the static, non-empty f16 / bf16 / f32 input (strides equal to the kernel, the kernel divides H and W, no padding or dilation, at most 16 window elements) into an expand to `[N, Ho, kh, Wo, kw, C]`, one unit-stride slice per window offset and the pool's reduction over them: from the pool's seed (`-FLT_MAX` stored in the element type), a `hip.less` and a `hip.where` per slice, which skip a NaN as `hip.pool` does. The fusion folds the slices and the reduction into the kernel that reads them. |
 | `hip-hoist-pointwise-over-views` | func.func | Move a pointwise op whose other inputs are constant scalars above a chain of single-use element-move views over the single-use result of an anchor (a conv, a matmul, a gemm or an attention anchor), so the anchor fusion takes it into the epilogue. The anchor result may have at most 50% more elements than the op's input. |
@@ -291,14 +292,14 @@ activation after the interleave and crop onto the convolution's result.
 before the elementwise pass groups them, and the anchor pass plans its kernels
 on those modules. `hip-rocmlir-pre-fusion` runs between the two, so its
 patterns can tell a pointwise reader inside a module from one that stays a HIP
-op. `hip-merge-sibling-matmuls` runs ahead of all of them so that
+op. `hip-rocmlir-merge-sibling-anchors` runs ahead of all of them so that
 `hip-rocmlir-prepare-quant` splits a merged `hip.matmul_nbits` like any other.
 `hip-fuse-rocmlir-attention` runs before every other fusion pass (with
 `attention` on), because it reads the ops of an attention as the importer left
 them: the hoist would move a scale on Q away from the product, and the
 elementwise pass would group the ops on the scores into modules. It also
 chooses the attention anchors, and the passes after it read that choice from
-the IR: `hip-merge-sibling-matmuls`, `hip-hoist-pointwise-over-views` and
+the IR: `hip-rocmlir-merge-sibling-anchors`, `hip-hoist-pointwise-over-views` and
 `hip-rocmlir-pre-fusion` count an attention anchor as an anchor only after it
 has run (`test/lit/Dialect/hip-fuse-rocmlir-attention-projections.mlir`).
 The registered pipeline runs
@@ -306,7 +307,7 @@ The registered pipeline runs
 ```
 func.func(hip-decompose-conv-transpose)
 func.func(hip-fuse-rocmlir-attention)
-func.func(hip-merge-sibling-matmuls)
+func.func(hip-rocmlir-merge-sibling-anchors)
 func.func(hip-rocmlir-max-pool-as-views)
 func.func(hip-hoist-pointwise-over-views)
 func.func(hip-rocmlir-prepare-quant)

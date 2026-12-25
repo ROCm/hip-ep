@@ -1,0 +1,103 @@
+/*
+ * Copyright (C) 2026 Advanced Micro Devices, Inc. All rights reserved.
+ * Licensed under the MIT License.
+ */
+
+#ifndef HIP_DIALECT_TRANSFORMS_ROCMLIRFUSIONPREDICATES_H
+#define HIP_DIALECT_TRANSFORMS_ROCMLIRFUSIONPREDICATES_H
+
+#include "hip/Dialect/Hip/IR/HipDialect.h"
+#include "hip/Dialect/Hip/Transforms/FusionPredicates.h"
+
+#include <llvm/ADT/DenseSet.h>
+#include <llvm/ADT/STLExtras.h>
+#include <llvm/ADT/SetVector.h>
+
+#include <algorithm>
+
+namespace mlir::hip {
+
+// Whether `value` is computed, through ops outside the kernel, from a chain
+// op. Only ops between the anchor and the reader can be on such a path, so
+// the walk stops at anything defined before the anchor.
+inline bool dependsOnChain(Value value, Operation *anchor,
+                           const SetVector<Operation *> &chain) {
+  Block *block = anchor->getBlock();
+  SmallVector<Value> worklist = {value};
+  DenseSet<Operation *> visited;
+  while (!worklist.empty()) {
+    Operation *def = worklist.pop_back_val().getDefiningOp();
+    if (def)
+      def = block->findAncestorOpInBlock(*def);
+    if (!def || def->isBeforeInBlock(anchor))
+      continue;
+    if (chain.contains(def))
+      return true;
+    if (!visited.insert(def).second)
+      continue;
+    // A region can read a chain value without passing it as an operand.
+    def->walk([&](Operation *nested) {
+      llvm::append_range(worklist, nested->getOperands());
+    });
+  }
+  return false;
+}
+
+// A float convolution whose reduction (input channels of a group times the
+// kernel window) is deep and whose output is small next to it is the conv
+// counterpart of the gemm of reliesOnSplitK: its kernel has few output tiles
+// and usually wins with split-K, which rocMLIR offers only for a linear
+// epilogue. A PRelu in its epilogue would cost it every split-K configuration,
+// so the PRelu of such a convolution stays outside the kernel. The other
+// nonlinear epilogue ops are not held to this: their kernels are tuned as they
+// are fused today.
+inline constexpr int64_t kConvSplitKMinDepth = 256;
+inline constexpr int64_t kConvSplitKMaxOutputsPerDepth = 256;
+
+inline bool keepsPReluOutOfEpilogue(Operation *anchor) {
+  auto conv = dyn_cast_or_null<ConvOp>(anchor);
+  if (!conv)
+    return false;
+  auto weights = dyn_cast<ShapedType>(conv.getWeights().getType());
+  auto result = dyn_cast<ShapedType>(conv->getResult(0).getType());
+  if (!weights || !weights.hasStaticShape() || weights.getRank() < 3 ||
+      !result || !result.hasStaticShape() ||
+      !isa<FloatType>(result.getElementType()))
+    return false;
+  int64_t depth = 1;
+  for (int64_t extent : weights.getShape().drop_front())
+    depth *= extent;
+  int64_t group = std::max<int64_t>(static_cast<int64_t>(conv.getGroup()), 1);
+  int64_t outputs = result.getNumElements() / group;
+  return depth >= kConvSplitKMinDepth &&
+         outputs <= kConvSplitKMaxOutputsPerDepth * depth;
+}
+
+// Whether `anchor` is such a gemm: kSplitKMaxColumns (FusionPredicates.h) says
+// what split-K is and why the epilogue must stay linear.
+inline bool reliesOnSplitK(Operation *anchor) {
+  Value a;
+  bool transA = false;
+  if (auto matmul = dyn_cast<MatmulOp>(anchor)) {
+    a = matmul.getA();
+    transA = matmul.getTransA() != 0;
+  } else if (auto gemm = dyn_cast<GemmOp>(anchor)) {
+    a = gemm.getInputA();
+    transA = gemm.getTransA() != 0;
+  } else {
+    return false;
+  }
+  auto aType = dyn_cast<ShapedType>(a.getType());
+  auto result = dyn_cast<ShapedType>(anchor->getResult(0).getType());
+  if (!aType || !aType.hasStaticShape() || aType.getRank() < 2 || !result ||
+      !result.hasStaticShape() || !isa<FloatType>(result.getElementType()))
+    return false;
+  int64_t depth = aType.getDimSize(aType.getRank() - (transA ? 2 : 1));
+  int64_t columns = result.getShape().back();
+  return columns <= kSplitKMaxColumns &&
+         depth >= kSplitKMinDepthPerColumn * columns;
+}
+
+} // namespace mlir::hip
+
+#endif // HIP_DIALECT_TRANSFORMS_ROCMLIRFUSIONPREDICATES_H

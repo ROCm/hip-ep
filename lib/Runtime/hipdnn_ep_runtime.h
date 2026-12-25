@@ -414,6 +414,12 @@ void *hipdnn_ep_state_get_qlpnormalization_scratch(RuntimeState *state);
 int hipdnn_ep_state_ensure_qlpnormalization_scratch(RuntimeState *state,
                                                     size_t needed_size);
 
+// Reads `bytes` of `data` on a side stream after the work the state's stream
+// has so far, nothing waiting on it: weights a later projection reads land in
+// the last-level cache while the work in between leaves the memory idle.
+int hipdnn_ep_state_prefetch(RuntimeState *state, const void *data,
+                             size_t bytes);
+
 // Per-session scratch for wrap_qsigmoid: one f32 workspace plus device
 // scalars for the Q/DQ kernels. Same grow-on-demand, never-shrink policy
 // as conv_scratch; lazily allocated on first call, freed in cleanup.
@@ -2114,8 +2120,9 @@ int wrap_dequant_bnb4(RuntimeState *state, void *packed, void *absmax,
 // hip.matmul_nbits_group: 1-4 N-bit weights (no bias) that read the same
 // activation A [batch_count x M x K]. Segment s has weight B<s>
 // [N<s> x k_blocks x blob_size], scales<s> [N<s> x k_blocks] and, for
-// asymmetric weights, zero_points<s> (uint8, packed at `bits` bits per
-// value); either every segment has zero points or none does.
+// asymmetric weights, zero_points<s> (zp_elem_size=1: uint8 packed at `bits`
+// bits per value; zp_elem_size=2: fp16 [N<s>, k_blocks]); either every segment
+// has zero points or none does.
 // epilogue HIP_MATMUL_GROUP_EPI_CONCAT writes out<s> = A @ dequant(B<s>)^T;
 // HIP_MATMUL_GROUP_EPI_SILU_MUL (nseg == 2, N0 == N1, fp16) writes
 // out0 = silu(A @ dequant(B0)^T) * (A @ dequant(B1)^T). Unused segments pass
@@ -2130,8 +2137,8 @@ int wrap_matmul_nbits_group(
     const void *zero_points2, const void *zero_points3, void *out0, void *out1,
     void *out2, void *out3, int64_t N0, int64_t N1, int64_t N2, int64_t N3,
     int64_t M, int64_t K, int64_t batch_count, int64_t bits, int64_t block_size,
-    int64_t elem_size, int64_t scale_elem_size, int64_t epilogue,
-    const void *a_quant, const void *a_scale);
+    int64_t elem_size, int64_t zp_elem_size, int64_t scale_elem_size,
+    int64_t epilogue, const void *a_quant, const void *a_scale);
 
 // GatherBlockQuantized operation wrapper (com.microsoft).
 // Gather + block-wise dequantize: gather rows from `data` along
@@ -2754,6 +2761,13 @@ int wrap_moe_route(RuntimeState *state, const float *logits, float *weights,
                    int64_t selected_count, int64_t gate,
                    float denominator_floor, int64_t delayed_softmax,
                    float scale, int64_t additive_floor, const float *bias);
+
+// hip.prefetch: `bytes` of `data` (at most `limit`) read on a side stream
+// into the last-level cache (hipdnn_ep_state_prefetch), unless the work it
+// overlaps streams `competing_bytes` more than the cache holds or the
+// projection's activation has more than a decode step's few `rows`.
+int wrap_prefetch(RuntimeState *state, const void *data, int64_t bytes,
+                  int64_t limit, int64_t competing_bytes, int64_t rows);
 
 // GGML's selective state-space scan (hip_custom_kernels.h,
 // hip_ssm_scan_strided_f32): output [B, T, H, D] of outputs and then the final

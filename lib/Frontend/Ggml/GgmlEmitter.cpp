@@ -352,6 +352,16 @@ void addValueProvenance(mlir::OperationState &state, mlir::OpBuilder &builder,
   state.addAttribute("ggml.source_name", builder.getStringAttr(value.name));
 }
 
+/// The operand slot of a product's weight scale (ggml_mul_mat_ext,
+/// ggml_mul_mat_id_ext); its input scale takes the next one.
+std::optional<int64_t> weightScaleSlot(const std::string &operation) {
+  if (operation == "MUL_MAT")
+    return 2;
+  if (operation == "MUL_MAT_ID")
+    return 3;
+  return std::nullopt;
+}
+
 /// Whether a write's result is whole rows of a dense storage of rows, one
 /// after another (a recurrent state's cell, a step's last states).
 bool writesWholeRows(const capture::Value &result,
@@ -1248,6 +1258,19 @@ mlir::ModuleOp emitModule(mlir::MLIRContext &context,
         storageRoots.emplace(outputId, root);
     }
 
+    // A product's quantization scales are not its operands here. The input's
+    // cancels: GGML divides the input by it and multiplies the product by it
+    // again. The weight's multiplies the product, below.
+    std::optional<int64_t> weightScale;
+    if (const std::optional<int64_t> first = weightScaleSlot(node.operation)) {
+      for (const capture::Operand &operand : ssaOperands)
+        if (operand.slot == *first)
+          weightScale = operand.value;
+      llvm::erase_if(ssaOperands, [&](const capture::Operand &operand) {
+        return operand.slot >= *first;
+      });
+    }
+
     std::vector<mlir::Value> operands;
     std::vector<int64_t> operandSlots;
     std::unordered_map<int64_t, int64_t> operandsBySlot;
@@ -1263,12 +1286,31 @@ mlir::ModuleOp emitModule(mlir::MLIRContext &context,
     }
 
     const capture::Value &outputValue = *valueDescriptors.at(outputId);
+    // A value of its own dense F32 bytes, shaped `ne`.
+    const auto madeF32 = [&](llvm::StringRef prefix, capture::Extents ne) {
+      capture::Value value = outputValue;
+      value.id = nextMadeId--;
+      value.name = prefix.str() + "." + node.name;
+      value.ggmlType = "f32";
+      value.ne = ne;
+      value.nb[0] = 4;
+      for (int d : llvm::seq<int>(1, 4))
+        value.nb[d] = value.nb[d - 1] * value.ne[d - 1];
+      value.byteCount = value.nb[3] * value.ne[3];
+      value.storageId = value.id;
+      value.storageOffset = 0;
+      storageRoots.emplace(value.id, value.id);
+      return value;
+    };
+    // A scaled product's own, before its scale.
+    const capture::Value unscaled =
+        weightScale ? madeF32("unscaled", outputValue.ne) : outputValue;
     const mlir::OperationName registered(
         dialectOperationName(context, node.operation), &context);
     mlir::OperationState state(
         mlir::NameLoc::get(builder.getStringAttr(node.name)), registered);
     state.addOperands(operands);
-    state.addTypes(emittedTensorType(outputValue));
+    state.addTypes(emittedTensorType(unscaled));
     // The SSA operand order is the GGML slot order, and an operation writes
     // the storage its own result names. Both were recorded; both are checked
     // here and left out of the module.
@@ -1297,8 +1339,60 @@ mlir::ModuleOp emitModule(mlir::MLIRContext &context,
         writtenStorage(node, operandsBySlot, valueDescriptors, outputValue);
     addDeclaredParameters(state, builder, node.parameters);
     addOperandParameters(state, builder, node, operandsBySlot, outputValue);
-    addValueProvenance(state, builder, outputValue);
-    values.emplace(outputId, builder.create(state)->getResult(0));
+    if (!weightScale) {
+      addValueProvenance(state, builder, outputValue);
+      values.emplace(outputId, builder.create(state)->getResult(0));
+    } else {
+      values.emplace(unscaled.id, builder.create(state)->getResult(0));
+      const auto emit = [&](llvm::StringRef name, mlir::ValueRange inputs,
+                            const capture::Value &value) {
+        mlir::OperationState op(
+            mlir::NameLoc::get(builder.getStringAttr(value.name)),
+            mlir::OperationName(name, &context));
+        op.addOperands(inputs);
+        op.addTypes(emittedTensorType(value));
+        op.addAttribute("ggml.source_name", builder.getStringAttr(value.name));
+        return builder.create(op)->getResult(0);
+      };
+      const capture::Value &scale = *valueDescriptors.at(*weightScale);
+      mlir::Value factor = values.at(*weightScale);
+      // An expert's scale, or its output channels' [N, experts]: each
+      // route's expert's, gathered by the routes' ids as GGML gathered them
+      // before its products carried their scales (the scale [width,
+      // experts] repeated along the tokens, its rows picked by the ids). A
+      // scale of one value, and a product's of a weight - one value or its
+      // output channels' - multiply the product as they are.
+      if (node.operation == "MUL_MAT_ID" &&
+          scale.ne[0] * scale.ne[1] * scale.ne[2] * scale.ne[3] != 1) {
+        const capture::Value &ids = *valueDescriptors.at(operandsBySlot.at(2));
+        const int64_t experts =
+            valueDescriptors.at(operandsBySlot.at(0))->ne[2];
+        const int64_t width =
+            scale.ne[0] == outputValue.ne[0] && scale.ne[1] == experts
+                ? outputValue.ne[0]
+                : 1;
+        capture::Value table = madeF32("expert_scale", {width, experts, 1, 1});
+        const auto root = storageRoots.find(*weightScale);
+        table.storageId =
+            root == storageRoots.end() ? *weightScale : root->second;
+        table.storageOffset = scale.storageOffset;
+        storageRoots[table.id] = table.storageId;
+        factor = emit("ggml.reshape", {factor}, table);
+        factor = emit(
+            "ggml.repeat", {factor},
+            madeF32("expert_scale_tokens", {width, experts, ids.ne[1], 1}));
+        factor =
+            emit("ggml.get_rows", {factor, values.at(operandsBySlot.at(2))},
+                 madeF32("route_scale", {width, ids.ne[0], ids.ne[1], 1}));
+      }
+      mlir::OperationState scaled(
+          mlir::NameLoc::get(builder.getStringAttr(node.name)),
+          mlir::OperationName("ggml.mul", &context));
+      scaled.addOperands({values.at(unscaled.id), factor});
+      scaled.addTypes(emittedTensorType(outputValue));
+      addValueProvenance(scaled, builder, outputValue);
+      values.emplace(outputId, builder.create(scaled)->getResult(0));
+    }
 
     // What this node leaves the buffer holding, for the reads that follow. A
     // write that covers no elements leaves it as it was, so the state keeps

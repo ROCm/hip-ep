@@ -104,6 +104,27 @@ void populateFrontendPatterns(RewritePatternSet &patterns,
   auto &context = *patterns.getContext();
   patterns.add<ConstantIntLowering, ConstantBoolLowering, IntListLowering,
                NoneLowering>(converter, &context);
+  hip::pytorch::populateActivationPatterns(patterns, converter);
+  hip::pytorch::populateArithmeticPatterns(patterns, converter);
+  hip::pytorch::populateAttentionPatterns(patterns, converter);
+  hip::pytorch::populateConstantPatterns(patterns, converter);
+  hip::pytorch::populateConvolutionPatterns(patterns, converter);
+  hip::pytorch::populateCopyPatterns(patterns, converter);
+  hip::pytorch::populateElementwisePatterns(patterns, converter);
+  hip::pytorch::populateEmbeddingPatterns(patterns, converter);
+  hip::pytorch::populateIndexingPatterns(patterns, converter);
+  hip::pytorch::populateLayerNormPatterns(patterns, converter);
+  hip::pytorch::populateLayoutPatterns(patterns, converter);
+  hip::pytorch::populateMatmulPatterns(patterns, converter);
+  hip::pytorch::populateOperatorDecompositionPatterns(patterns, converter);
+  hip::pytorch::populatePoolingPatterns(patterns, converter);
+  hip::pytorch::populateReductionPatterns(patterns, converter);
+  hip::pytorch::populateResamplingPatterns(patterns, converter);
+  hip::pytorch::populateSortPatterns(patterns, converter);
+  hip::pytorch::populateStaticScalarPatterns(patterns, converter);
+  hip::pytorch::populateCreationPatterns(patterns, converter);
+  hip::pytorch::populateStableMathPatterns(patterns, converter);
+  hip::pytorch::populateTensorPatterns(patterns, converter);
 }
 
 class ConvertTorchToHipPass
@@ -121,6 +142,8 @@ public:
   }
 
   void runOnOperation() override {
+    hip::pytorch::refineStaticSliceShapes(getOperation());
+    hip::pytorch::foldStaticIndexCoordinates(getOperation());
     auto &context = getContext();
     TypeConverter converter;
     converter.addConversion([](Type type) -> Type {
@@ -162,6 +185,9 @@ public:
               {static_cast<int64_t>(construct.getElements().size())}, element));
           return success();
         });
+
+    hip::pytorch::addIndexingTypeConversions(converter);
+    hip::pytorch::addStaticLayoutTypeConversions(converter);
 
     ConversionTarget target(context);
     target.addLegalOp<ModuleOp>();
@@ -227,7 +253,12 @@ std::string hip::pytorch::buildTorchCapabilityDocument() {
   for (const auto &name : structuralNames)
     structural.push_back(name);
   llvm::json::Array operators;
+  for (llvm::StringRef name : hip::pytorch::getLoweredTorchOperators())
+    operators.push_back(name);
   llvm::json::Array keepWhole;
+  // SDPA stays whole so the importer does not decompose it into ops this
+  // frontend would then need to lower one by one.
+  keepWhole.push_back("aten.scaled_dot_product_attention");
   llvm::json::Object document{{"schema", 3},
                               {"lowered", std::move(lowered)},
                               {"keep_whole", std::move(keepWhole)},

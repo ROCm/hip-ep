@@ -75,6 +75,9 @@ extern "C" int hip_winograd_f23_weight_transform_f16(void* stream,
                                                      int full_transform) {
   if (!weights || !store || K <= 0 || C <= 0)
     return -1;
+  // The conv launcher's store limit, checked before the padded K * C below.
+  if (hip_winograd_f23_store_bytes(K, C, full_transform) > INT64_C(0x7fffffff))
+    return -3;
   const int64_t kc = (K + 15) / 16 * 16 * ((C + 15) / 16 * 16);
   constexpr int kThreads = 256;
   const int64_t blocks = (kc + kThreads - 1) / kThreads;

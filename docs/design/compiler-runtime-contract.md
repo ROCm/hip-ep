@@ -77,7 +77,7 @@ built for, not only the GPU arch: it is `hip::compiler::rocMlirArtifactTarget()`
 of the session's rocMLIR settings (provider options `rocmlir` /
 `rocmlir_autotune` over `HIPDNN_EP_ROCMLIR` / `HIPDNN_EP_ROCMLIR_AUTOTUNE`, see
 [compilation-options.md](compilation-options.md#rocmlir-selection)),
-which is empty when rocMLIR was off, the arch with an
+which is empty when rocMLIR was off (apart from the suffixes below), the arch with an
 `+autotune=<space>` suffix when rocMLIR benchmarked perfConfigs
 (`gfx1151+autotune=quick`, `gfx1151+autotune=full`), and the arch alone when
 `HIP_ROCMLIR_SKIP_BENCHMARKING` compiled the default perfConfig (`gfx1151`).

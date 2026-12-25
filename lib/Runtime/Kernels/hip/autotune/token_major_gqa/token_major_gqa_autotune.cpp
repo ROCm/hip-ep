@@ -51,6 +51,9 @@ constexpr const char kGpuFreeArchVariable[] = "HIPDNN_EP_TOKEN_MAJOR_GQA_ARCH";
 // The heuristic gives steps of at least this many query tokens to the
 // matrix cores.
 constexpr int kWmmaMinTokens = 16;
+// ... and steps of fewer tokens whose rows of a key head are at least this
+// many.
+constexpr int64_t kWmmaMinGroupRows = 32;
 
 bool logOn() {
   static const bool on = autotune::envEnabled(kLogVariable);
@@ -62,9 +65,11 @@ void logLine(const char *line) {
     std::fprintf(stderr, "%s\n", line);
 }
 
-// The head widths token_major_gqa_wmma.hip instantiates.
+// The key widths token_major_gqa_wmma.hip instantiates (320: latent
+// attention's, its values 256 wide).
 bool wmmaInstantiated(int headDim) {
-  return headDim == 64 || headDim == 128 || headDim == 256 || headDim == 512;
+  return headDim == 64 || headDim == 128 || headDim == 256 ||
+         headDim == 320 || headDim == 512;
 }
 
 bool validConfig(const TokenMajorGqaRequest &request,
@@ -73,11 +78,18 @@ bool validConfig(const TokenMajorGqaRequest &request,
          (request.wmma_available && wmmaInstantiated(request.head_dim));
 }
 
-// The matrix-core kernel for steps of 16 tokens or more, llama.cpp's tile
-// kernel otherwise.
+// The matrix-core kernel for steps of 16 tokens or more, and for any step
+// whose query rows of a key head - tokens times the query heads sharing it -
+// fill two of its 16-row tiles (a decode step of latent attention's many
+// heads a key head); llama.cpp's tile kernel otherwise.
 TokenMajorGqaConfig heuristic(const TokenMajorGqaRequest &request) {
   const TokenMajorGqaConfig wmma{TokenMajorGqaKernel::Wmma};
-  if (request.seq_q < kWmmaMinTokens || !validConfig(request, wmma))
+  const int64_t groupRows =
+      static_cast<int64_t>(request.seq_q) *
+      (request.kv_num_heads > 0 ? request.num_heads / request.kv_num_heads
+                                : 0);
+  if ((request.seq_q < kWmmaMinTokens && groupRows < kWmmaMinGroupRows) ||
+      !validConfig(request, wmma))
     return {TokenMajorGqaKernel::Tile};
   return wmma;
 }

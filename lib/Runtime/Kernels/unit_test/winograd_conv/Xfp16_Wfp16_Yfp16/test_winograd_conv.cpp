@@ -101,7 +101,7 @@ constexpr Shape kShapes[] = {
     {1, 64, 64, 64, 64, 2},   // super-resolution trunk
     {1, 128, 56, 56, 128, 3}, // ResNet stage
     {1, 256, 28, 28, 256, 3}, // ResNet stage
-    {1, 1280, 8, 8, 1280, 3}, // large C * K over 16 tiles: the rule picks 4
+    {1, 1280, 8, 8, 1280, 3}, // N * C * K >= 1.5M: the rule picks 8 waves
     {1, 64, 180, 320, 64, 3}, // super-resolution trunk, 180x320 frame
 };
 
@@ -391,12 +391,8 @@ struct ResultRow {
 
 // The compiler's rule (pickWinogradInstance,
 // lib/Dialect/Hip/Transforms/WinogradKernel.cpp):
-// 4 waves, 8 when N * C * K >= 1.5M and there are at least 128 output tiles;
-// always fold-at-end and the T store.
-int rule_waves(const Shape &s) {
-  const int64_t tiles = s.n * ((s.h + 1) / 2) * ((s.w + 1) / 2);
-  return s.n * s.c * s.k >= 1500000 && tiles >= 128 ? 8 : 4;
-}
+// 4 waves, 8 when N * C * K >= 1.5M; always fold-at-end and the T store.
+int rule_waves(const Shape &s) { return s.n * s.c * s.k >= 1500000 ? 8 : 4; }
 
 // The shape class of the class and residual instances
 // (hip_winograd_shape_class, hip/winograd/winograd_conv.h).
@@ -902,7 +898,8 @@ Verdict run_case(const Problem &p, const Epilogue &e, int waves, bool supported,
 
 // The launcher's argument contract: -1 for a null tensor, a residual outside
 // the shape class or off 4-byte alignment; -2 for a configuration that is not
-// compiled; -3 for a shape past the 32-bit ranges. No kernel runs.
+// compiled; -3 for a shape past the 32-bit ranges. The filter transform's
+// -3 for a store past them. No kernel runs.
 bool run_contract(hipStream_t stream) {
   DeviceBytes d(4096);
   char *p = d.get() + 256;
@@ -927,6 +924,21 @@ bool run_contract(hipStream_t stream) {
        call(p, p, nullptr, 4, 4, 0, int64_t(1) << 28), -3},
       {"filter store past 2 GiB",
        call(p, p, nullptr, 4, 4, 0, int64_t(1) << 26), -3},
+      // C = 4 pads to 16: K = 5592401 pads to 5592416, a store of 2 GiB + 4 KiB
+      // that fits unpadded; one K less fits padded. 2 waves is not compiled,
+      // so a store the range check lets through returns -2 and runs nothing.
+      {"padded filter store past 2 GiB",
+       call(p, p, nullptr, 4, 2, 0, 5592401), -3},
+      {"padded filter store just under 2 GiB",
+       call(p, p, nullptr, 4, 2, 0, 5592400), -2},
+      {"weight transform store past 2 GiB",
+       hip_winograd_f23_weight_transform_f16(stream, p, p, int64_t(1) << 14,
+                                             int64_t(1) << 14, 0),
+       -3},
+      {"weight transform K past 2^23",
+       hip_winograd_f23_weight_transform_f16(stream, p, p, int64_t(1) << 62,
+                                             16, 0),
+       -3},
       {"last_config with a null argument",
        hip_winograd_f23_conv_f16_last_config(&value, &value, &value, nullptr),
        -1},

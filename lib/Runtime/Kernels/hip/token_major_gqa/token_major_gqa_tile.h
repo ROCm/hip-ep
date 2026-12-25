@@ -58,10 +58,33 @@ int launchTileAttention(const TileAttentionArgs &args);
 
 // The matrix-core (WMMA, RDNA3) kernel's instantiations
 
-// Whether the WMMA kernel takes the call in `config`, and runs it there:
-// kTileUnsupported when it does not. It needs no scratch.
+// Whether the WMMA kernel has an instantiation for keys and values this
+// wide, whether it takes the call, and runs it there: kTileUnsupported when
+// it does not. A call whose rows are too few to fill the device splits its
+// keys over blocks, whose partial results take the scratch
+// wmmaAttentionScratchBytes names (else none) and are merged by
+// launchSplitCombine.
+bool wmmaWidths(int64_t keyWidth, int64_t valueWidth);
 bool wmmaAttentionTakes(const TileAttentionArgs &args);
+size_t wmmaAttentionScratchBytes(const TileAttentionArgs &args);
 int launchWmmaAttention(const TileAttentionArgs &args);
+
+// The streaming decode kernel (token_major_gqa_decode.hip): whether it takes
+// the call - a step of few query rows a KV head over a cache of keys and
+// values of one width - the scratch its split results take, and the launch
+// (kTileUnsupported when it does not take the call).
+bool decodeAttentionTakes(const TileAttentionArgs &args);
+size_t decodeAttentionScratchBytes(const TileAttentionArgs &args);
+int launchDecodeAttention(const TileAttentionArgs &args);
+
+// The most key splits (the tile kernel's parallel blocks) the merge reads.
+constexpr int kMaxCombinedSplits = 64;
+// Merges `splits` partial results of each output row - their unnormalized
+// sums at parts[(row * splits + s) * valueDimension] and (max, sum) pairs at
+// meta[row * splits + s], split s having taken key tiles s, s + splits, ...
+// of `keyTile` keys - into the call's output, its sinks joining the softmax.
+int launchSplitCombine(const TileAttentionArgs &args, const float *parts,
+                       const float2 *meta, int splits, int keyTile);
 
 // Which kernel runs a call (token_major_gqa_plan.hip): the autotune
 // resolver's choice (autotune/token_major_gqa), from the measured table for

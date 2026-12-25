@@ -17,6 +17,71 @@ class OperatorOp;
 } // namespace torch::Torch
 } // namespace mlir
 
-namespace mlir::hip::pytorch {} // namespace mlir::hip::pytorch
+namespace mlir::hip::pytorch {
+
+void populateConvolutionPatterns(RewritePatternSet &patterns,
+                                 const TypeConverter &converter);
+
+void populateCopyPatterns(RewritePatternSet &patterns,
+                          const TypeConverter &converter);
+void populateConstantPatterns(RewritePatternSet &patterns,
+                              const TypeConverter &converter);
+void populateElementwisePatterns(RewritePatternSet &patterns,
+                                 const TypeConverter &converter);
+void populateMatmulPatterns(RewritePatternSet &patterns,
+                            const TypeConverter &converter);
+void populateStaticScalarPatterns(mlir::RewritePatternSet &,
+                                  const mlir::TypeConverter &);
+void populateCreationPatterns(RewritePatternSet &, const TypeConverter &);
+void populateStableMathPatterns(RewritePatternSet &, const TypeConverter &);
+void populateTensorPatterns(RewritePatternSet &patterns,
+                            const TypeConverter &converter);
+
+void populateEmbeddingPatterns(RewritePatternSet &patterns,
+                               const TypeConverter &converter);
+
+void populateActivationPatterns(RewritePatternSet &patterns,
+                                const TypeConverter &converter);
+void populateSortPatterns(RewritePatternSet &patterns,
+                          const TypeConverter &converter);
+void populateArithmeticPatterns(RewritePatternSet &patterns,
+                                const TypeConverter &converter);
+void populateAttentionPatterns(RewritePatternSet &patterns,
+                               const TypeConverter &converter);
+void addIndexingTypeConversions(TypeConverter &converter);
+void addStaticLayoutTypeConversions(TypeConverter &converter);
+void populateIndexingPatterns(RewritePatternSet &patterns,
+                              const TypeConverter &converter);
+void foldStaticIndexCoordinates(ModuleOp module);
+void refineStaticSliceShapes(ModuleOp module);
+void populateLayoutPatterns(RewritePatternSet &patterns,
+                            const TypeConverter &converter);
+void populatePoolingPatterns(RewritePatternSet &patterns,
+                             const TypeConverter &converter);
+void populateResamplingPatterns(RewritePatternSet &patterns,
+                                const TypeConverter &converter);
+void populateReductionPatterns(RewritePatternSet &patterns,
+                               const TypeConverter &converter);
+void populateLayerNormPatterns(RewritePatternSet &patterns,
+                               const TypeConverter &converter);
+
+/// The `torch.operator` names the frontend lowers, as "aten.<op>[.<overload>]"
+/// (sorted). The capability document publishes this list.
+llvm::ArrayRef<llvm::StringLiteral> getLoweredTorchOperators();
+
+/// True if `op` is the importer's `torch.operator "torch.<name>"` with
+/// `numOperands` operands, `numResults` results and no regions. False for a
+/// `name` that is not in getLoweredTorchOperators(), so no pattern can lower an
+/// operator the capability document omits. Every `torch.operator` pattern
+/// starts with this check.
+bool matchAtenOperator(torch::Torch::OperatorOp op, llvm::StringRef name,
+                       unsigned numOperands, unsigned numResults);
+
+/// Rewrites unregistered composite ATen operators (`torch.operator`) into
+/// registered Torch ops that the other patterns lower.
+void populateOperatorDecompositionPatterns(RewritePatternSet &patterns,
+                                           const TypeConverter &converter);
+
+} // namespace mlir::hip::pytorch
 
 #endif // HIP_FRONTEND_PYTORCH_PATTERNS_H

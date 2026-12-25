@@ -13,7 +13,8 @@ that alone consumes it, runs as one hip.winograd_conv kernel compiled ahead of
 time. These cases cover each epilogue (bias + LeakyRelu, ReLU without a bias,
 bias alone), odd spatial sizes (partial 2x2 output tiles), a batch of two, an
 input channel count that is not a multiple of 16, and small images whose
-output has few tiles. The reference is the ORT CPU EP.
+output has few tiles; on the default flow, a conv that reads a nearest 2x
+Resize. The reference is the ORT CPU EP.
 
 The kernel reads a few bytes before and after its input (guard bytes), so its
 input must live in a runtime memory pool. A graph input reaches the conv
@@ -45,6 +46,7 @@ from onnx import TensorProto, helper, numpy_helper
 
 from framework.comparator import compare_outputs
 from framework.onnx_utils import make_model_from_nodes
+from framework.rocmlir import rocmlir_path_active
 
 # HIPDNN_EP_WINOGRAD as the compiler reads it (winogradRequested in
 # lib/Compiler/CompilerDriver.cpp): unset is on for gfx1151, the usual
@@ -314,12 +316,77 @@ class TestConvWinogradPooledInput:
         _check_corner_tiles(actual[0], expected[0], n, h, w)
 
 
+def _make_resize_model(n, in_c, out_c, h, w, seed=23):
+    """x -> nearest 2x Resize -> fp16 Conv 3x3 + bias: the conv reads the
+    resize kernel's output, a pooled intermediate of twice the spatial size."""
+    x = helper.make_tensor_value_info("x", TensorProto.FLOAT16, [n, in_c, h, w])
+    y = helper.make_tensor_value_info(
+        "y", TensorProto.FLOAT16, [n, out_c, 2 * h, 2 * w]
+    )
+    rng = np.random.default_rng(seed)
+    scale = 1.0 / np.sqrt(9.0 * in_c)
+    inits = [
+        numpy_helper.from_array(
+            rng.uniform(-scale, scale, [out_c, in_c, 3, 3]).astype(np.float16), "w"
+        ),
+        numpy_helper.from_array(
+            rng.uniform(-0.5, 0.5, [out_c]).astype(np.float16), "b"
+        ),
+        numpy_helper.from_array(np.array([1.0, 1.0, 2.0, 2.0], np.float32), "s"),
+    ]
+    nodes = [
+        helper.make_node(
+            "Resize",
+            ["x", "", "s"],
+            ["u"],
+            mode="nearest",
+            coordinate_transformation_mode="asymmetric",
+            nearest_mode="floor",
+        ),
+        helper.make_node(
+            "Conv",
+            ["u", "w", "b"],
+            ["y"],
+            kernel_shape=[3, 3],
+            strides=[1, 1],
+            pads=[1, 1, 1, 1],
+            dilations=[1, 1],
+            group=1,
+        ),
+    ]
+    return make_model_from_nodes(nodes, [x], [y], initializers=inits)
+
+
+# The default flow runs the resize as its own kernel and the conv as a
+# Winograd conv on its output (resize-input); the rocMLIR flow absorbs the
+# resize into its own conv and leaves such a conv alone.
+class TestConvWinogradResizeInput:
+    @pytest.mark.parametrize(
+        "n,in_c,out_c,h,w", [(1, 48, 48, 16, 16), (2, 24, 40, 9, 11)]
+    )
+    def test_resize_input(
+        self, request, model_runner, monkeypatch, tmp_path, n, in_c, out_c, h, w
+    ):
+        if rocmlir_path_active(
+            request.config.getoption("--ep-dll"),
+            request.config.getoption("--ep-option"),
+        ):
+            pytest.skip("the rocMLIR flow keeps a conv that reads a resize")
+        model = _make_resize_model(n, in_c, out_c, h, w)
+        rng = np.random.default_rng(987)
+        x = rng.uniform(-1.0, 1.0, [n, in_c, h, w]).astype(np.float16)
+        actual, expected, _ = _run_expecting_one_winograd(
+            model_runner, monkeypatch, tmp_path, model, x
+        )
+        compare_outputs(actual, expected, atol=2e-2, rtol=2e-2, cos_threshold=0.999)
+        _check_corner_tiles(actual[0], expected[0], n, 2 * h, 2 * w)
+
+
 # No switch forces an instance: the shape picks it, and each case asserts the
 # pick from the compiled IR. The rule (pickWinogradInstance,
 # lib/Dialect/Hip/Transforms/WinogradKernel.cpp) runs 4,1,0 (waves, fold_at_end,
-# full_transform) below N * C * K = 1.5M and 8,1,0 from there on when the
-# conv has at least 128 output tiles (every 8-wave case here has more); the
-# gate keeps C * K under 700000, so the 8-wave shapes have a batch. A residual conv
+# full_transform) below N * C * K = 1.5M and 8,1,0 from there on; the gate
+# keeps C * K under 700000, so the 8-wave shapes have a batch. A residual conv
 # runs 8,1,0 only for C a multiple of 16, else 4,1,0. At run time a shape in
 # the class (bias, even H and W, K a multiple of 8) takes the shape-class
 # instance of its configuration (with the C16 flag for C a multiple of 16; the

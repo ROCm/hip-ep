@@ -59,20 +59,12 @@ int main() {
   // Both sides of the eight-wave threshold (N * C * K = 1.5M).
   expectPick(1, 1000, 32, 32, 1499, "4,1,0");
   expectPick(1, 1000, 32, 32, 1500, "8,1,0");
-  // Both sides of the tile threshold (128 output tiles of 2x2), odd sides
-  // rounding up.
-  expectPick(2, 1280, 16, 16, 1280, "8,1,0");
-  expectPick(1, 1280, 16, 15, 1280, "4,1,0");
-  expectPick(1, 1280, 16, 31, 1280, "8,1,0");
   // Eight waves with fold-at-end, never the raw filter (not instantiated):
   // large N * C * K at a large image, and large C * K at a small one.
   expectPick(16, 320, 90, 160, 320, "8,1,0");
   expectPick(16, 640, 90, 160, 320, "8,1,0");
+  expectPick(1, 1280, 8, 8, 1280, "8,1,0");
   expectPick(4, 640, 16, 16, 640, "8,1,0");
-  // Large C * K over too few tiles for eight waves.
-  expectPick(1, 1280, 8, 8, 1280, "4,1,0");
-  expectPick(2, 1280, 8, 8, 1280, "4,1,0");
-  expectPick(2, 2560, 8, 8, 1280, "4,1,0");
   // The archs with instances (lib/Runtime/Kernels/CMakeLists.txt): of the
   // gfx11 ones gfx1151 (gfx11 WMMA format) and gfx117x (gfx12 WMMA format).
   using mlir::hip::winogradKernelSupportsArch;

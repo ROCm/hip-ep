@@ -1492,8 +1492,8 @@ HIP_KERNEL_API int hip_gqa_softmax_inplace(
  * 16 K x 16 C as [Kp/16, Cp/16, rows * 3, 16, 16] with Kp, Cp the K, C
  * rounded up to 16 and the padding zero. `store` holds
  * hip_winograd_f23_store_bytes(K, C, full_transform) bytes (INT64_MAX for a
- * K or C past 2^23, where the product would overflow). Returns the launch
- * status.
+ * K or C past 2^23, where the product would overflow). Returns -3 for a
+ * store past 2 GiB (the conv launcher's limit), else the launch status.
  *
  * The store is scaled by HIP_WINOGRAD_FILTER_SCALE, and the T store holds its
  * middle column halved again, so that no stored value and no partial sum of
@@ -1729,6 +1729,16 @@ HIP_KERNEL_API int hip_gqa_flash_prefill_v3_configured(
     int hb, int qw, int mt, int bkv, int nd,
     const void* key_bias, int key_bias_stride);
 
+/* Native fp32 scalar causal flash-prefill (no WMMA, no hipBLASLt).
+ * Q [B, sq, Hq, d] (BSHD), Kcache/Vcache [B, G, max_seq, d] (BNSD),
+ * O [B, sq, Hq, d] (BSHD), optional head_sink [num_heads] — all float.
+ * Supports d in {64, 96, 128, 256}, sliding window, and smooth softmax. */
+HIP_KERNEL_API int hip_gqa_flash_prefill_f32(
+    void* stream, const void* Q, const void* Kcache, const void* Vcache,
+    void* O, int B, int Hq, int G, int sq, int skv, int d, int max_seq,
+    int past_len, float scale, int local_window_size, const void* head_sink,
+    int num_heads, int smooth_softmax);
+
 /* NB: prefill is compute-bound, so there is deliberately NO separate int8
  * prefill kernel. The runtime (real/gqa.cpp) dequantizes the int8 KV cache to an
  * fp16 scratch ONCE (hip_gqa_dequant_kv_i8_to_fp16) and reuses the tuned fp16
@@ -1931,6 +1941,23 @@ HIP_KERNEL_API int hip_gqa_flash_decode_fused_copy(
     int past_len, int past_seq, int present_seq, int max_splits, int splits,
     float scale, const void* head_sink, int use_smooth_softmax,
     const void* key_bias, int key_bias_stride);
+
+/* Native fp32 scalar split-K flash-decode (no WMMA, no hipBLASLt).
+ * Q [B, 1, H, d], Kcache/Vcache [B, G, max_seq, d], O [B, 1, H, d],
+ * optional head_sink [H] — all float. partials_workspace: float
+ * [B * H * max_splits * (d + 2)]. Supports d in {64, 96, 128, 256} and
+ * H/G in {1, 2, 3, 4, 5, 6, 8, 16}. */
+HIP_KERNEL_API int hip_gqa_flash_decode_f32(
+    void* stream,
+    const void* Q, const void* Kcache, const void* Vcache,
+    void* O,
+    void* partials_workspace,
+    int B, int H, int G, int d, int skv, int max_seq, int max_splits,
+    float scale,
+    const void* seqlens_k,
+    int local_window_size,
+    const void* head_sink,
+    int use_smooth_softmax);
 
 /* =========================================================================
  * Cast (Element Type Conversion)
@@ -3642,6 +3669,14 @@ HIP_KERNEL_API int hip_matmul_nbits_dp4a(
     int64_t M, int64_t N, int64_t K, int64_t block_size,
     void* a_qb_scratch, void* a_scale_scratch);
 
+/** Same as hip_matmul_nbits_dp4a with fp16 zero points [N, ceil(K/block_size)]. */
+HIP_KERNEL_API int hip_matmul_nbits_dp4a_f16zp(
+    void* stream,
+    const void* A, const void* B, const void* scales, const void* zp_fp16,
+    const void* bias, void* out,
+    int64_t M, int64_t N, int64_t K, int64_t block_size,
+    void* a_qb_scratch, void* a_scale_scratch);
+
 /**
  * Single-row (M == 1) fp16 int4 GEMV for short K, without activation
  * quantization.
@@ -3700,6 +3735,13 @@ HIP_KERNEL_API int hip_matmul_nbits_dp4a_group(
     const int64_t* N, int64_t K, int64_t block_size, int epilogue,
     int quantize_a, void* a_qb_scratch, void* a_scale_scratch);
 
+/** Same as hip_matmul_nbits_dp4a_group with fp16 zero points [N[s], ceil(K/block_size)]. */
+HIP_KERNEL_API int hip_matmul_nbits_dp4a_group_f16zp(
+    void* stream, const void* A, int nseg, const void* const* B,
+    const void* const* scales, const void* const* zp_fp16, void* const* out,
+    const int64_t* N, int64_t K, int64_t block_size, int epilogue,
+    int quantize_a, void* a_qb_scratch, void* a_scale_scratch);
+
 /**
  * hip_matmul_nbits_dp4a_group for 2..8 activation rows, the rows of a
  * speculative verify call: one quantization of the M rows into the scratch
@@ -3721,6 +3763,13 @@ HIP_KERNEL_API int hip_matmul_nbits_dp4a_group(
 HIP_KERNEL_API int hip_matmul_nbits_dp4a_group_rows(
     void* stream, const void* A, int64_t M, int nseg, const void* const* B,
     const void* const* scales, const void* const* zp_u8, void* const* out,
+    const int64_t* N, int64_t K, int64_t block_size, int epilogue,
+    int quantize_a, void* a_qb_scratch, void* a_scale_scratch);
+
+/** Same as hip_matmul_nbits_dp4a_group_rows with fp16 zero points [N[s], ceil(K/block_size)]. */
+HIP_KERNEL_API int hip_matmul_nbits_dp4a_group_rows_f16zp(
+    void* stream, const void* A, int64_t M, int nseg, const void* const* B,
+    const void* const* scales, const void* const* zp_fp16, void* const* out,
     const int64_t* N, int64_t K, int64_t block_size, int epilogue,
     int quantize_a, void* a_qb_scratch, void* a_scale_scratch);
 
@@ -5707,6 +5756,12 @@ HIP_KERNEL_API int hip_rms_norm_q8_1(void *stream, const float *input,
                                      int64_t K, int64_t group_width,
                                      float epsilon);
 
+/* Reads `bytes` of `data` (its whole 16-byte words) on `workgroups`
+ * workgroups and drops them: they are then in the last-level cache for
+ * whatever reads them next. */
+HIP_KERNEL_API int hip_prefetch_bytes(void *stream, const void *data,
+                                      size_t bytes, int workgroups);
+
 /* GGML's GET_ROWS of a packed table: rows `indices` (index_count of them,
  * each below row_count) of `table`, width values each in format_id's blocks,
  * decoded to F32 [index_count, width]. An index out of range writes NaNs and
@@ -6198,10 +6253,11 @@ HIP_KERNEL_API int hip_token_major_gqa(
 
 /* hip_token_major_gqa on the kernel a caller names rather than the one its
  * autotune table resolves (autotune/token_major_gqa): llama.cpp's tile
- * kernel, or the matrix-core one. For the table's sweep and for tests; -1 when
- * the call cannot run there. */
+ * kernel, the matrix-core one, or the streaming decode kernel. For the table's
+ * sweep and for tests; -1 when the call cannot run there. */
 #define HIP_TOKEN_MAJOR_GQA_KERNEL_TILE 0
 #define HIP_TOKEN_MAJOR_GQA_KERNEL_WMMA 1
+#define HIP_TOKEN_MAJOR_GQA_KERNEL_DECODE 2
 HIP_KERNEL_API int hip_token_major_gqa_configured(
     void *stream, const float *query, const void *key_cache,
     const void *value_cache, const void *mask, float *output,

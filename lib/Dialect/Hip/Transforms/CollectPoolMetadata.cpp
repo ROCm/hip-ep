@@ -26,9 +26,9 @@
 //
 //===----------------------------------------------------------------------===//
 
-#include "FunctionRoles.h"
 #include "PoolMetadata.h"
 #include "hip/Dialect/Hip/IR/HipDialect.h"
+#include "hip/Dialect/Hip/Transforms/FunctionRoles.h"
 #include "hip/Dialect/Hip/Transforms/Passes.h"
 
 #include "mlir/Dialect/Func/IR/FuncOps.h"

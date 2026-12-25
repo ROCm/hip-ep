@@ -16,16 +16,18 @@
 // 2. configs      - assign-configs writes the 4,1,0 configuration, the shape
 //    class and the input guard
 // 3. few_tiles    - 1280 -> 1280 channels at 8x8 (32 output tiles) is gated
-//    out by rocmlir and by gate=default; gate=none rewrites it, and its 32
-//    tiles pick 4 waves although N * C * K >= 1.5M
+//    out by rocmlir and by gate=default; gate=none rewrites it
 // 4. vae_512_256  - 512 -> 512 channels at 256x256: gate=default and
 //    gate=none rewrite it, rocmlir does not
 // 5. vae_512_128  - 512 -> 512 channels at 128x128: gate=default rewrites it,
 //    rocmlir does not
-// 6. eight_waves  - 1280 -> 1280 channels at 16x16 (128 tiles): gate=default
-//    rewrites it, and it picks 8 waves
+// 6. tiles_128    - 1280 -> 1280 channels at 16x16 (128 tiles): gate=default
+//    rewrites it, and N * C * K >= 1.5M picks 8 waves
 // 7. tiles_127    - the same channels at 254x2 (127 tiles): gate=default
-//    keeps the hip.conv; gate=none rewrites it with 4 waves
+//    keeps the hip.conv
+// 8. channels_1023 / channels_1024 / channels_1280_512 - the channel bound
+//    at 8x8 (16 tiles): gate=default keeps the conv only when both channel
+//    counts are at least 1024
 // ============================================================================
 
 // RUN: hip-mlir-opt %s --split-input-file --hip-winograd-conv | FileCheck %s --check-prefix=ROCMLIR
@@ -103,8 +105,7 @@ func.func @configs(%ctx: !hip.context, %x: tensor<1x48x32x32xf16>)
 // Both channel counts >= 511 at a side of at most 32: rocmlir gates it out.
 // Both channel counts >= 1024 over 2 * 4 * 4 = 32 output tiles: the default
 // flow's gate keeps it too. gate=none takes it; N * C * K = 2 * 1280 * 1280
-// >= 1.5M, but 32 tiles leave most of an eight-wave group idle, so it runs
-// 4 waves.
+// >= 1.5M, so it runs 8 waves.
 // ROCMLIR-LABEL: func.func @few_tiles
 // ROCMLIR-NOT: hip.winograd_conv
 // ROCMLIR: hip.conv
@@ -117,7 +118,7 @@ func.func @configs(%ctx: !hip.context, %x: tensor<1x48x32x32xf16>)
 // NONE-LABEL: func.func @few_tiles
 // NONE-NOT: hip.conv
 // NONE: hip.winograd_conv
-// NONE-DAG: waves = 4 : i64
+// NONE-DAG: waves = 8 : i64
 // NONE: return
 func.func @few_tiles(%ctx: !hip.context, %x: tensor<2x1280x8x8xf16>)
     -> tensor<2x1280x8x8xf16> {
@@ -187,16 +188,16 @@ func.func @vae_512_128(%ctx: !hip.context, %x: tensor<1x512x128x128xf16>)
 // -----
 
 // The same channels at 16x16: 2 * 8 * 8 = 128 output tiles, enough for the
-// default flow's gate, fill an eight-wave group, so it runs 8 waves.
-// DEFGATE-LABEL: func.func @eight_waves
+// default flow's gate; N * C * K >= 1.5M, so it runs 8 waves.
+// DEFGATE-LABEL: func.func @tiles_128
 // DEFGATE-NOT: hip.conv
 // DEFGATE: hip.winograd_conv
-// NONE-LABEL: func.func @eight_waves
+// NONE-LABEL: func.func @tiles_128
 // NONE-NOT: hip.conv
 // NONE: hip.winograd_conv
 // NONE-DAG: waves = 8 : i64
 // NONE: return
-func.func @eight_waves(%ctx: !hip.context, %x: tensor<2x1280x16x16xf16>)
+func.func @tiles_128(%ctx: !hip.context, %x: tensor<2x1280x16x16xf16>)
     -> tensor<2x1280x16x16xf16> {
   %w = hip.constant {memory_address = 4096 : i64, size = 29491200 : i64} : tensor<1280x1280x3x3xf16>
   %b = hip.constant {value = dense<0.0> : tensor<1280xf16>} : tensor<1280xf16>
@@ -211,15 +212,10 @@ func.func @eight_waves(%ctx: !hip.context, %x: tensor<2x1280x16x16xf16>)
 // -----
 
 // One tile short: 127 * 1 = 127 output tiles at 254x2. The default flow's
-// gate keeps it on hip.conv; gate=none runs it with 4 waves.
+// gate keeps it on hip.conv.
 // DEFGATE-LABEL: func.func @tiles_127
 // DEFGATE-NOT: hip.winograd_conv
 // DEFGATE: hip.conv
-// NONE-LABEL: func.func @tiles_127
-// NONE-NOT: hip.conv
-// NONE: hip.winograd_conv
-// NONE-DAG: waves = 4 : i64
-// NONE: return
 func.func @tiles_127(%ctx: !hip.context, %x: tensor<1x1280x254x2xf16>)
     -> tensor<1x1280x254x2xf16> {
   %w = hip.constant {memory_address = 4096 : i64, size = 29491200 : i64} : tensor<1280x1280x3x3xf16>
@@ -230,4 +226,61 @@ func.func @tiles_127(%ctx: !hip.context, %x: tensor<1x1280x254x2xf16>)
       {kernel_shape = [3, 3], strides = [1, 1], pads = [1, 1, 1, 1],
        dilations = [1, 1], group = 1 : i64} : tensor<1x1280x254x2xf16>
   return %c : tensor<1x1280x254x2xf16>
+}
+
+// -----
+
+// 1023 -> 1280 channels at 8x8 (16 tiles): one channel count is under 1024,
+// so the default flow's gate rewrites it.
+// DEFGATE-LABEL: func.func @channels_1023
+// DEFGATE-NOT: hip.conv
+// DEFGATE: hip.winograd_conv
+func.func @channels_1023(%ctx: !hip.context, %x: tensor<1x1023x8x8xf16>)
+    -> tensor<1x1280x8x8xf16> {
+  %w = hip.constant {memory_address = 4096 : i64, size = 23569920 : i64} : tensor<1280x1023x3x3xf16>
+  %b = hip.constant {value = dense<0.0> : tensor<1280xf16>} : tensor<1280xf16>
+  %i0 = tensor.empty() : tensor<1x1280x8x8xf16>
+  %c = hip.conv(%ctx) ins(%x, %w, %b : tensor<1x1023x8x8xf16>,
+      tensor<1280x1023x3x3xf16>, tensor<1280xf16>) outs(%i0 : tensor<1x1280x8x8xf16>)
+      {kernel_shape = [3, 3], strides = [1, 1], pads = [1, 1, 1, 1],
+       dilations = [1, 1], group = 1 : i64} : tensor<1x1280x8x8xf16>
+  return %c : tensor<1x1280x8x8xf16>
+}
+
+// -----
+
+// 1024 -> 1024 channels at 8x8 (16 tiles): both channel counts are at least
+// 1024, so the default flow's gate keeps the hip.conv.
+// DEFGATE-LABEL: func.func @channels_1024
+// DEFGATE-NOT: hip.winograd_conv
+// DEFGATE: hip.conv
+func.func @channels_1024(%ctx: !hip.context, %x: tensor<1x1024x8x8xf16>)
+    -> tensor<1x1024x8x8xf16> {
+  %w = hip.constant {memory_address = 4096 : i64, size = 18874368 : i64} : tensor<1024x1024x3x3xf16>
+  %b = hip.constant {value = dense<0.0> : tensor<1024xf16>} : tensor<1024xf16>
+  %i0 = tensor.empty() : tensor<1x1024x8x8xf16>
+  %c = hip.conv(%ctx) ins(%x, %w, %b : tensor<1x1024x8x8xf16>,
+      tensor<1024x1024x3x3xf16>, tensor<1024xf16>) outs(%i0 : tensor<1x1024x8x8xf16>)
+      {kernel_shape = [3, 3], strides = [1, 1], pads = [1, 1, 1, 1],
+       dilations = [1, 1], group = 1 : i64} : tensor<1x1024x8x8xf16>
+  return %c : tensor<1x1024x8x8xf16>
+}
+
+// -----
+
+// 1280 -> 512 channels at 8x8 (16 tiles): the output channel count is under
+// 1024, so the default flow's gate rewrites it.
+// DEFGATE-LABEL: func.func @channels_1280_512
+// DEFGATE-NOT: hip.conv
+// DEFGATE: hip.winograd_conv
+func.func @channels_1280_512(%ctx: !hip.context, %x: tensor<1x1280x8x8xf16>)
+    -> tensor<1x512x8x8xf16> {
+  %w = hip.constant {memory_address = 4096 : i64, size = 11796480 : i64} : tensor<512x1280x3x3xf16>
+  %b = hip.constant {value = dense<0.0> : tensor<512xf16>} : tensor<512xf16>
+  %i0 = tensor.empty() : tensor<1x512x8x8xf16>
+  %c = hip.conv(%ctx) ins(%x, %w, %b : tensor<1x1280x8x8xf16>,
+      tensor<512x1280x3x3xf16>, tensor<512xf16>) outs(%i0 : tensor<1x512x8x8xf16>)
+      {kernel_shape = [3, 3], strides = [1, 1], pads = [1, 1, 1, 1],
+       dilations = [1, 1], group = 1 : i64} : tensor<1x512x8x8xf16>
+  return %c : tensor<1x512x8x8xf16>
 }

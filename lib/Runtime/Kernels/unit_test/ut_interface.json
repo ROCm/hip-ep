@@ -2697,7 +2697,7 @@
               8
             ],
             "exe_default": 0,
-            "description": "Waves per work group of the instance; 0 applies the compiler's rule (8 when n * c * k >= 1500000 and n * ceil(h / 2) * ceil(w / 2) >= 128 tiles, else 4)."
+            "description": "Waves per work group of the instance; 0 applies the compiler's rule (8 when n * c * k >= 1500000, else 4)."
           },
           {
             "name": "shape_class",

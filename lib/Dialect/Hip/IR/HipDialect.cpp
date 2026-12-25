@@ -170,7 +170,7 @@ LogicalResult AllocOutputOp::verify() {
 // rock.blockwise_load and rock.blockwise_store take integers of at most 32
 // bits, so a wider integer tensor cannot cross a kernel boundary, and of the
 // float types only f16, bf16 and f32 can. This is the rule of
-// isKernelIOType in lib/Dialect/Hip/Transforms/KernelOutline.cpp; keep the two
+// isKernelIOType in lib/Dialect/Hip/Transforms/FusionAnchor.cpp; keep the two
 // in step.
 static bool isRocMlirKernelIOType(RankedTensorType type) {
   if (!type.hasStaticShape())
@@ -4167,23 +4167,33 @@ LogicalResult MatMulNBitsGroupOp::verify() {
     return emitOpError("K and block_size must be positive");
   if (static_cast<bool>(getAQuant()) != static_cast<bool>(getAScale()))
     return emitOpError("a_quant and a_scale must be given together");
+  int64_t zpElemSize = getZpElemSize();
+  if (!getZeroPoints().empty() && zpElemSize != 1 && zpElemSize != 2)
+    return emitOpError(
+               "zp_elem_size must be 1 or 2 when zero_points are present, got ")
+           << zpElemSize;
 
-  // Packed zero points hold ceil(k_blocks * bits / 8) bytes per row, whatever
-  // their shape; member i reads rows [row_offsets[i], row_offsets[i] + N[i]).
+  // Packed uint8 zero points hold ceil(k_blocks * bits / 8) elements per row;
+  // fp16 zero points hold k_blocks elements per row. Member i reads rows
+  // [row_offsets[i], row_offsets[i] + N[i]).
   int64_t kBlocks = (getK() + getBlockSize() - 1) / getBlockSize();
-  int64_t zpRowBytes = (kBlocks * getBits() + 7) / 8;
+  int64_t zpRowElems =
+      (zpElemSize == 2) ? kBlocks : (kBlocks * getBits() + 7) / 8;
   for (auto [i, zp] : llvm::enumerate(getZeroPoints())) {
     auto type = dyn_cast<ShapedType>(zp.getType());
     if (!type || !type.hasStaticShape())
       continue;
+    if (zpElemSize == 2 && !type.getElementType().isF16())
+      return emitOpError("member ")
+             << i << " expects f16 zero_points for zp_elem_size=2";
     int64_t offset = getRowOffsets() ? (*getRowOffsets())[i] : 0;
     int64_t end = offset + cast<IntegerAttr>(nAttr[i]).getInt();
-    int64_t rows = type.getNumElements() / zpRowBytes;
+    int64_t rows = type.getNumElements() / zpRowElems;
     if (end > rows)
       return emitOpError("member ")
              << i << " reads zero-point rows [" << offset << ", " << end
-             << ") of an operand with " << rows << " rows of " << zpRowBytes
-             << " bytes";
+             << ") of an operand with " << rows << " rows of " << zpRowElems
+             << (zpElemSize == 2 ? " elements" : " bytes");
   }
 
   SmallVector<Value> dataOperands;

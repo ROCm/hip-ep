@@ -5,9 +5,11 @@
 
 // hip_token_major_gqa: its arguments checked, the call run on the kernel
 // its plan names (token_major_gqa_plan.hip): the matrix-core kernel
-// (token_major_gqa_wmma.hip) or llama.cpp's tile kernel
-// (token_major_gqa_tile.hip); hip_token_major_gqa_configured runs it on
-// the kernel a caller names instead.
+// (token_major_gqa_wmma.hip), or for a plan of llama.cpp's tile kernel
+// (token_major_gqa_tile.hip) the streaming decode kernel
+// (token_major_gqa_decode.hip) where it takes the call;
+// hip_token_major_gqa_configured runs it on the kernel a caller names
+// instead.
 
 #include "hip_custom_kernels.h"
 #include "hip/token_major_gqa_abi.h"
@@ -17,6 +19,7 @@
 #include <hip/hip_fp16.h>
 #include <hip/hip_runtime.h>
 
+#include <algorithm>
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
@@ -60,14 +63,17 @@ extern "C" size_t hip_token_major_gqa_scratch_size(
   // mask.
   args.mask = reinterpret_cast<const __half *>(&args);
   args.maxVisible = maxVisible;
-  return token_major_gqa::tileAttentionScratchBytes(args);
+  return std::max({token_major_gqa::tileAttentionScratchBytes(args),
+                   token_major_gqa::wmmaAttentionScratchBytes(args),
+                   token_major_gqa::decodeAttentionScratchBytes(args)});
 }
 
 namespace {
 
 /// Checks the call's arguments and runs it on `config`'s kernel, or on the
-/// resolved one when `config` is null. -1 on invalid arguments, and on a
-/// `config` the call cannot run.
+/// resolved one when `config` is null; `decode` names the streaming decode
+/// kernel instead. -1 on invalid arguments, and on a named kernel the call
+/// cannot run.
 int runAttention(void *stream, const float *query, const void *keyCache,
                  const void *valueCache, const void *mask, float *output,
                  int64_t batchCount, int64_t queryTokens, int64_t queryHeads,
@@ -77,7 +83,8 @@ int runAttention(void *stream, const float *query, const void *keyCache,
                  int64_t valueWidth, int64_t maskBatchCount, float scale,
                  const float *sinks, int64_t maxVisible, void *scratch,
                  size_t scratchSize,
-                 const hipdnn_ep::TokenMajorGqaConfig *config) {
+                 const hipdnn_ep::TokenMajorGqaConfig *config,
+                 bool decode = false) {
   if (!query || !keyCache || !valueCache || !mask || !output) {
     std::fprintf(stderr,
                  "[custom_kernels] hip_token_major_gqa: null tensor\n");
@@ -111,6 +118,10 @@ int runAttention(void *stream, const float *query, const void *keyCache,
   args.maxVisible = maxVisible;
   args.scratch = scratch;
   args.scratchBytes = scratchSize;
+  if (decode) {
+    const int status = token_major_gqa::launchDecodeAttention(args);
+    return status == token_major_gqa::kTileUnsupported ? -1 : status;
+  }
   token_major_gqa::AttentionPlan plan;
   if (config) {
     const hipdnn_ep::TokenMajorGqaRequest request =
@@ -127,6 +138,10 @@ int runAttention(void *stream, const float *query, const void *keyCache,
   if (status == token_major_gqa::kTileUnsupported && config &&
       plan.kernel == token_major_gqa::AttentionKernel::Wmma)
     return -1;
+  // A step the tile kernel would take runs on the streaming decode kernel
+  // where that takes it (it reads the cache at full bandwidth).
+  if (status == token_major_gqa::kTileUnsupported && !config)
+    status = token_major_gqa::launchDecodeAttention(args);
   if (status == token_major_gqa::kTileUnsupported)
     status = token_major_gqa::launchTileAttention(args);
   if (status == token_major_gqa::kTileUnsupported) {
@@ -165,6 +180,13 @@ extern "C" int hip_token_major_gqa_configured(
     int64_t valueWidth, int64_t maskBatchCount, float scale,
     const float *sinks, int64_t maxVisible, void *scratch, size_t scratchSize,
     int kernel) {
+  if (kernel == HIP_TOKEN_MAJOR_GQA_KERNEL_DECODE)
+    return runAttention(stream, query, keyCache, valueCache, mask, output,
+                        batchCount, queryTokens, queryHeads, kvHeads,
+                        cacheCapacity, writtenRows, writtenRowCount,
+                        headDimension, valueDimension, valueWidth,
+                        maskBatchCount, scale, sinks, maxVisible, scratch,
+                        scratchSize, /*config=*/nullptr, /*decode=*/true);
   if (kernel != HIP_TOKEN_MAJOR_GQA_KERNEL_TILE &&
       kernel != HIP_TOKEN_MAJOR_GQA_KERNEL_WMMA)
     return -1;
