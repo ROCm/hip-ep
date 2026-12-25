@@ -759,6 +759,51 @@ def FoldSliceStackTransposePass
   }];
 }
 
+def NormalizePass : Pass<"hip-normalize", "mlir::func::FuncOp"> {
+  let summary = "Frontend-neutral rewrites into the hip ops the runtime kernels take";
+  let description = [{
+    Runs right after the frontend conversion (convert-onnx-to-hip, which
+    also covers a plugin frontend that converts at the AfterOnnxLoopOutline
+    slot, and convert-ggml-to-hip), so every frontend reaches the rest of
+    the pipeline with the same kinds of hip ops. A frontend with its own
+    pipeline adds hip-normalize right after its own conversion; the HIP input
+    pipeline runs it before the shared folds. A rewrite belongs here when it
+    is the same for every frontend and the later
+    passes accept its result; the ONNX conversion has done several of
+    them on ONNX ops so far.
+
+    Constant-exponent hip.pow. The replacement keeps the sign of a negative
+    base and is correct for every input sign in the ordinary range; it differs
+    from hip.pow in rounding and in special values and overflow cases:
+
+    * an integer n with 2 <= |n| <= 16: multiply by squaring, i.e.
+      floor(log2 |n|) squarings plus one hip.mul by the input per further set
+      bit of |n| (x^3 = (x*x)*x, x^16 = four squarings); a negative n takes
+      a hip.reciprocal of that product.
+    * 1: the input; -1: hip.reciprocal.
+    * 0: a fill of ones of the result type (hip.expand of a rank-0
+      hip.constant), for every integer and float element type, rank and
+      dynamic shape.
+    * 0.5: hip.sqrt; -0.5: hip.reciprocal of hip.sqrt.
+
+    The bound 16: squaring needs at most 6 hip.mul below it (n = 15), and the
+    rounding error of the product grows with |n|, while hip.pow is one powf
+    kernel that rounds once.
+
+    These stay hip.pow, which lowers to powf: |n| > 16, other fractions,
+    non-finite exponents, the memref form, a pow that changes the type, an
+    element type without a kernel for the replacement (hip.sqrt and
+    hip.reciprocal take f16/f32/bf16; hip.mul also takes i16/i32/i64; f64
+    keeps hip.pow), and a rank above 4 when a hip.mul would be needed
+    (hip.mul takes rank <= 4; hip.sqrt and hip.reciprocal take any rank).
+
+    The LayerNorm, GELU and batch-norm matchers that run later accept the
+    decomposed forms, as they do for ONNX models. The pass is idempotent.
+  }];
+  let dependentDialects = ["mlir::arith::ArithDialect",
+                           "mlir::tensor::TensorDialect"];
+}
+
 def FuseReduceOfProductPass
     : Pass<"hip-fuse-reduce-of-product", "mlir::func::FuncOp"> {
   let summary = "Reduce an elementwise product without writing the product tensor";

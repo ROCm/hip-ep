@@ -484,6 +484,7 @@ void mlir::hip::buildGgmlToHipPipeline(OpPassManager &pm,
   ConvertGgmlToHipPassOptions ggmlOptions;
   llvm::append_range(ggmlOptions.packedEncodings, getPackedMatmulEncodings());
   pm.addPass(createConvertGgmlToHipPass(ggmlOptions));
+  pm.addNestedPass<func::FuncOp>(createNormalizePass());
   buildOnnxToHipPipelineTail(pm, options, fs);
 }
 #endif
@@ -493,6 +494,8 @@ namespace mlir::hip {
 // The folds of the ONNX head that need only HIP IR. They are in two groups
 // because the AfterConvertOnnxToHip plugin slot sits between them.
 static void addHipFoldPasses(OpPassManager &pm) {
+  // Normalize converted or directly supplied HIP IR before the shared folds.
+  pm.addNestedPass<func::FuncOp>(createNormalizePass());
   // Turn a nearest upsample written as reshapes, broadcasts and transposes
   // into one hip.resize, before either flow fuses around its parts.
   pm.addNestedPass<func::FuncOp>(createRecognizeNearestUpsamplePass());

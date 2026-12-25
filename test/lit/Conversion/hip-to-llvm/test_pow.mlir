@@ -30,4 +30,17 @@ module {
                   {exponent = 0.25 : f64}
     return
   }
+
+  func.func @pow_rank5(
+      %ctx: !hip.context,
+      %input: memref<1x2x3x4x5xf32, 1>,
+      %output: memref<1x2x3x4x5xf32, 1>) {
+    // CHECK-LABEL: llvm.func @pow_rank5
+    // CHECK: llvm.mlir.constant(2.000000e+00 : f64) : f64
+    // CHECK: llvm.call @wrap_pow({{.*}}) : (!llvm.ptr, !llvm.ptr, !llvm.ptr, i64, i64, f64) -> i32
+    hip.pow(%ctx) ins(%input : memref<1x2x3x4x5xf32, 1>)
+                  outs(%output : memref<1x2x3x4x5xf32, 1>)
+                  {exponent = 2.0 : f64}
+    return
+  }
 }

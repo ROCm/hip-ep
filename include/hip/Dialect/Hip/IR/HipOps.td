@@ -4172,8 +4172,8 @@ def Hip_PowOp : Hip_DpsOp_AutoReify<"pow"> {
   let summary = "Element-wise power with a compile-time scalar exponent";
   let description = [{
     Computes Y = X ^ exponent element-wise. The exponent is a compile-time
-    scalar baked into the op. Integer exponents that decompose to Mul, and
-    the exponents 0.5, -0.5, and -1, are rewritten before this op is created.
+    scalar baked into the op. The `hip-normalize` pass rewrites most constant
+    exponents into other hip ops; see that pass.
 
     A negative base with a non-integer exponent yields NaN.
 
