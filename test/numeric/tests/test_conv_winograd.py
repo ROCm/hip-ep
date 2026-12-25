@@ -32,9 +32,13 @@ the GPU whether a conv becomes a Winograd conv, so a case that requires one
 skips when the compiled IR has none and nothing says it must: that is a GPU
 without the kernels, or a gfx117x / gfx12 part whose parameter set leaves
 Winograd off and without the opt-in. With HIPDNN_EP_WINOGRAD set on, or
-ROCK_ARCH naming gfx1151, a missing Winograd conv is a failure.
+ROCK_ARCH naming gfx1151, gfx1200 or gfx1201, a missing Winograd conv is a
+failure.
 
-The channels-last layout (HIPDNN_EP_ROCMLIR_CHANNELS_LAST=1) changes which convs the gate admits and which instance runs them.
+The channels-last layout (HIPDNN_EP_ROCMLIR_CHANNELS_LAST, on by default on
+gfx1150-gfx1153, gfx117x, gfx1200 and gfx1201; gfx1150, gfx1152 and gfx1153
+have no Winograd kernels, and gfx117x runs Winograd only when opted in)
+changes which convs the gate admits and which instance runs them.
 The cases that test the kernel as such run with the layout off (the fixture
 below sets the switch to 0); the classes at the end turn it on and compare
 with the layout off.
@@ -58,8 +62,9 @@ from framework.conv_layout_params import (
 from framework.onnx_utils import make_model_from_nodes
 
 # HIPDNN_EP_WINOGRAD as the compiler reads it (winogradRequested in
-# lib/Compiler/CompilerDriver.cpp): unset is on for gfx1151, empty and the
-# usual negatives are off, anything else is on wherever the kernels exist.
+# lib/Compiler/CompilerDriver.cpp): unset is on for gfx1151, gfx1200 and
+# gfx1201, empty and the usual negatives are off, anything else is on wherever
+# the kernels exist.
 _WINOGRAD_ENV = os.environ.get("HIPDNN_EP_WINOGRAD")
 _WINOGRAD_OFF = _WINOGRAD_ENV is not None and _WINOGRAD_ENV.lower() in (
     "",
@@ -88,7 +93,11 @@ def _winograd_required():
     kernels: the variable is set on, or ROCK_ARCH names an arch with a
     parameter set that has Winograd on by default."""
     arch = os.environ.get("ROCK_ARCH", "").split(":")[0]
-    return bool(_WINOGRAD_ENV) or arch == "gfx1151"
+    return bool(_WINOGRAD_ENV) or arch in (
+        "gfx1151",
+        "gfx1200",
+        "gfx1201",
+    )
 
 
 def _make_model(n, in_c, out_c, h, w, bias, activation, seed=7):

@@ -13,25 +13,29 @@ NHWC (HIPDNN_EP_ROCMLIR_CHANNELS_LAST=<min-spatial>); the cube
 case and a non-cube control must both match the CPU EP.
 
 HIPDNN_EP_ROCMLIR_CHANNELS_LAST is the one switch: with the layout on, every
-part of it is on (KYXC filters, the carriers and, with Winograd, the
-channels-last store and load, the view reads and the odd class). Each class below builds a graph in which one part does
+part of it is on (KYXC filters, the carriers, the concat split, the conv
+merges and, with Winograd, the channels-last store and load, the view reads
+and the odd class). Each class below builds a graph in which one part does
 its work and compares the layout on with the layout off
 (HIPDNN_EP_ROCMLIR_CHANNELS_LAST=0): the values must agree, and the fusion
 report shows the edge.
 """
 
 import json
+import os
 
 import numpy as np
 import pytest
+from onnx import TensorProto, helper, numpy_helper
+
 from framework.comparator import bitwise_equal, compare_outputs
 from framework.conv_layout_params import (
     has_layout_forms,
+    has_view_reads,
     layout_set,
     loads_nhwc,
 )
 from framework.onnx_utils import make_model_from_nodes
-from onnx import TensorProto, helper, numpy_helper
 
 
 def _chain_model(cin, mid, cout, h, w):
@@ -711,3 +715,146 @@ class TestWinogradNhwcLoad:
         if both_winograd:
             # No rocMLIR kernel in either module: both Winograd convs compute the same values.
             assert bitwise, "Winograd NHWC store + load is not bitwise equal to NCHW"
+
+
+def _host_ops(report):
+    """The op counts of main_graph in a fusion report."""
+    for line in report.read_text(encoding="utf-8").splitlines():
+        entry = json.loads(line)
+        if entry.get("kind") == "host" and entry.get("name") == "main_graph":
+            return entry.get("ops", {})
+    return {}
+
+
+def _unet_step_model(cin, ca, cb, cout, h, w):
+    """One U-Net level: a = act(conv(x)) is the skip; d = act(conv(AveragePool(a))); the decoder conv reads
+    concat(nearest2x(d), a)."""
+    rng = np.random.default_rng(59)
+
+    def weights(co, ci):
+        return (rng.standard_normal((co, ci, 3, 3)) / np.sqrt(ci * 9)).astype(
+            np.float16
+        )
+
+    def bias(co):
+        return rng.uniform(-0.1, 0.1, (co,)).astype(np.float16)
+
+    inits = [
+        numpy_helper.from_array(weights(ca, cin), "wa"),
+        numpy_helper.from_array(bias(ca), "ba"),
+        numpy_helper.from_array(weights(cb, ca), "wd"),
+        numpy_helper.from_array(bias(cb), "bd"),
+        numpy_helper.from_array(weights(cout, ca + cb), "w"),
+        numpy_helper.from_array(bias(cout), "b"),
+        numpy_helper.from_array(np.array([1, 1, 2, 2], dtype=np.float32), "scales"),
+    ]
+    pads = [1, 1, 1, 1]
+    nodes = [
+        helper.make_node(
+            "Conv", ["x", "wa", "ba"], ["ca"], kernel_shape=[3, 3], pads=pads
+        ),
+        helper.make_node("LeakyRelu", ["ca"], ["a"], alpha=0.1),
+        helper.make_node(
+            "AveragePool", ["a"], ["p"], kernel_shape=[2, 2], strides=[2, 2]
+        ),
+        helper.make_node(
+            "Conv", ["p", "wd", "bd"], ["cd"], kernel_shape=[3, 3], pads=pads
+        ),
+        helper.make_node("LeakyRelu", ["cd"], ["d"], alpha=0.1),
+        helper.make_node(
+            "Resize",
+            ["d", "", "scales"],
+            ["u"],
+            mode="nearest",
+            coordinate_transformation_mode="asymmetric",
+            nearest_mode="floor",
+        ),
+        helper.make_node("Concat", ["u", "a"], ["cat"], axis=1),
+        helper.make_node(
+            "Conv", ["cat", "w", "b"], ["c"], kernel_shape=[3, 3], pads=pads
+        ),
+        helper.make_node("LeakyRelu", ["c"], ["y"], alpha=0.1),
+    ]
+    model = make_model_from_nodes(
+        nodes,
+        [helper.make_tensor_value_info("x", TensorProto.FLOAT16, [1, cin, h, w])],
+        [helper.make_tensor_value_info("y", TensorProto.FLOAT16, [1, cout, h, w])],
+        initializers=inits,
+    )
+    feeds = [rng.uniform(-1, 1, (1, cin, h, w)).astype(np.float16)]
+    return model, feeds
+
+
+class TestChannelsLastSwitch:
+    """HIPDNN_EP_ROCMLIR_CHANNELS_LAST=1 turns on the layout and every part of it: KYXC filters, the Winograd
+    store / load / view reads, the carriers and the concat split, here on one U-Net level."""
+
+    @pytest.mark.parametrize("winograd", ["0", None])
+    @pytest.mark.parametrize(
+        "cin,ca,cb,cout,h,w", [(16, 32, 48, 32, 32, 48), (16, 48, 80, 48, 64, 64)]
+    )
+    def test_one_switch(
+        self, model_runner, monkeypatch, tmp_path, winograd, cin, ca, cb, cout, h, w
+    ):
+        params = layout_set(model_runner, monkeypatch, tmp_path)
+        model, feeds = _unet_step_model(cin, ca, cb, cout, h, w)
+        if winograd is not None:
+            monkeypatch.setenv("HIPDNN_EP_WINOGRAD", winograd)
+        outputs = {}
+        for switch in ("0", "1"):
+            report = tmp_path / f"fusion_switch_{switch}.jsonl"
+            dump_dir = tmp_path / f"ir_{switch}"
+            dump_dir.mkdir(exist_ok=True)
+            monkeypatch.setenv("HIPDNN_EP_ROCMLIR_CHANNELS_LAST", switch)
+            monkeypatch.setenv("HIPDNN_EP_ROCMLIR_FUSION_REPORT", str(report))
+            monkeypatch.setenv("HIPDNN_EP_IR_DUMP_PATH", str(dump_dir / "ir.mlir"))
+            monkeypatch.setenv("HIPDNN_EP_IR_DUMP_AFTER_ONLY", "1")
+            name = f"cl_switch_{switch}_{winograd}_{ca}_{cb}_{h}x{w}"
+            actual, expected = model_runner.run_sample(model, feeds, name=name)
+            compare_outputs(actual, expected, atol=2e-2, rtol=2e-2)
+            ir = "".join(
+                p.read_text(encoding="utf-8", errors="replace")
+                for p in sorted(dump_dir.glob("*.mlir"))
+            )
+            outputs[switch] = (
+                actual[0],
+                _host_ops(report) if report.exists() else None,
+                _kernel_transposes(report) if report.exists() else None,
+                ir,
+            )
+        off, on = outputs["0"], outputs["1"]
+        assert "channels_last = 1" not in off[3] and "input_view" not in off[3], (
+            "off is not today's module"
+        )
+        if on[1] is not None:
+            concat = on[1].get("hip.concat", 0) + on[1].get("tensor.insert_slice", 0)
+            print(
+                f"switch on: concat ops {concat}, kernel transposes {off[2]} -> {on[2]}"
+            )
+            if winograd is None and params is not None and not has_view_reads(params):
+                # The decoder conv is a Winograd conv, and its upsampled half would not be one on an arch whose
+                # parameter set lists no view reads: the conv stays whole.
+                assert concat > 0, (
+                    "the decoder conv was split although a half loses Winograd"
+                )
+            else:
+                assert concat == 0, "the decoder conv was not split over its concat"
+        if os.environ.get("HIPDNN_EP_ROCMLIR") != "1":
+            pass  # the layout is a rocMLIR-path feature: only the result is compared on the default path
+        elif winograd == "0":
+            # Every conv is a rocMLIR kernel: the skip, the pool and both halves of the split form chains.
+            assert "channels_last = 1" in on[3], "the pool did not carry the chain"
+            if on[2] is not None:
+                assert on[2] > off[2], "no channels-last edge"
+        elif "hip.winograd_conv(" in on[3] and has_view_reads(params):
+            # The upsampled half of the split is a Winograd conv that reads the upsample's source in place, on an
+            # arch whose parameter set lists the view reads.
+            assert 'input_view = "up2"' in on[3], (
+                "the upsampled half does not read its source in place"
+            )
+        elif params is not None:
+            # The parameter set of the arch lists no view read: no conv reads the upsample's source in place.
+            assert "input_view" not in on[3], "a conv reads a view in place"
+        rel = _rel_l2(on[0], off[0])
+        print(f"one switch on vs off (winograd {winograd}): rel_l2 {rel:.3e}")
+        assert rel <= 3e-3, f"the layout moved the output: rel_l2 {rel:.3e}"

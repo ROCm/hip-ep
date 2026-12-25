@@ -219,7 +219,7 @@ std::vector<ConvLayoutParams> buildTable() {
   gfx1151.key = "gfx1151";
   gfx1151.fit = "20261219b";
   gfx1151.winogradDefaultOn = true;
-  gfx1151.layoutDefaultOn = false;
+  gfx1151.layoutDefaultOn = true;
   // The numeric suites pass with every form on gfx1151. The odd class
   // against the general instance, both channels-first: 0.83 at 96x96@35x35,
   // 0.90 at 480x480@9x9, 0.96 at 456x456@12x21.
@@ -241,8 +241,8 @@ std::vector<ConvLayoutParams> buildTable() {
   ConvLayoutParams gfx120x;
   gfx120x.key = "gfx120x";
   gfx120x.fit = "20261220";
-  gfx120x.winogradDefaultOn = false;
-  gfx120x.layoutDefaultOn = false;
+  gfx120x.winogradDefaultOn = true;
+  gfx120x.layoutDefaultOn = true;
   // The numeric suites pass with every form on gfx1200 and gfx1201. On
   // gfx1201, the channels-last store costs 4 to 11% of a large conv against the
   // channels-first store (ws/wn), and is still listed: it keeps a chain of
@@ -262,18 +262,22 @@ std::vector<ConvLayoutParams> buildTable() {
   table.push_back(std::move(gfx120x));
 
   // The layout without Winograd, for gfx1150, gfx1152, gfx1153 and gfx117x
-  // (gfx1170-gfx1172; by alias, kSetAliases): the values of the set "none".
-  // The rules of the direct convs (KYXC filters, carriers) are the same on
-  // every arch, so the layout needs no other value here. On gfx1150, gfx1152
-  // and gfx1153 the Winograd instances spill on the smaller register file, so
-  // the kernels are not built for them (winogradKernelSupportsArch) and the
-  // Winograd values are never read. On gfx117x the instances exist;
-  // HIPDNN_EP_WINOGRAD=1 turns Winograd on, with the channels-first gate and
-  // the general form of the set "none".
+  // (gfx1170-gfx1172; by alias, kSetAliases): the set "none" with the layout
+  // on by default. Validated layout only, 22 models with the layout forced
+  // on against off: geomean 0.81 on gfx1152 and 0.815 on gfx1170. The rules
+  // of the direct convs (KYXC filters, carriers) are the
+  // same on every arch, so the layout needs no other value here. Winograd
+  // stays off by default. On gfx1150, gfx1152 and gfx1153 the Winograd
+  // instances spill on the smaller register file, so the kernels are not
+  // built for them (winogradKernelSupportsArch) and the Winograd values are
+  // never read. On gfx117x the instances exist, but the gfx12 Winograd rules
+  // measured slower than the layout alone; HIPDNN_EP_WINOGRAD=1 still turns
+  // Winograd on, with the channels-first gate and the general form of the
+  // set "none". A gfx117x fit is pending.
   ConvLayoutParams layoutOnly = buildNone();
   layoutOnly.key = "layout-only";
   layoutOnly.fit = "20261221";
-  layoutOnly.layoutDefaultOn = false;
+  layoutOnly.layoutDefaultOn = true;
   table.push_back(std::move(layoutOnly));
   return table;
 }

@@ -16,6 +16,7 @@ add_library(HipRocMlirTransforms STATIC
   GemmGemm.cpp
   HoistPointwiseOverViews.cpp
   KernelOutline.cpp
+  MergeConvAdd.cpp
   Pipelines.cpp
   QLinearPlan.cpp
   QuantizedEpilogue.cpp
@@ -27,6 +28,7 @@ add_library(HipRocMlirTransforms STATIC
   RocMlirPreFusion.cpp
   RocMlirPrepareQuant.cpp
   SinkQuantize.cpp
+  SplitConvOverConcat.cpp
   WinogradConv.cpp
 )
 

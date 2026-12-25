@@ -23,12 +23,22 @@ struct RocMlirFusionExtraOptions {
   /// hip-winograd-conv's view-min-spatial: the channels-last layout's
   /// smallest height x width, for a d2s source.
   int64_t winogradViewMinSpatial = 0;
-  /// hip-winograd-conv's layout-params: the parameter set of the Winograd
-  /// gate (ConvLayoutParams.h).
+  /// hip-split-conv-over-concat splits (the pass's own conditions decide
+  /// where).
+  bool concatSplit = false;
+  /// hip-winograd-conv's and hip-split-conv-over-concat's layout-params: the
+  /// parameter set of the Winograd gate (ConvLayoutParams.h).
   std::string layoutParams = "none";
-  /// Its channels-last-gate: the channels-last layout is on, so the gate
+  /// Their channels-last-gate: the channels-last layout is on, so the gate
   /// reads the set's lists for that layout.
   bool winogradChannelsLastGate = false;
+  /// The structural conv merges of ConvFusion.h: hip-merge-conv-add, and
+  /// the shared-reader members of hip-rocmlir-merge-sibling-anchors.
+  /// hip-split-conv-over-concat then runs last whatever `concatSplit` says,
+  /// to remove the derived marks.
+  bool convFusion = false;
+  /// The passes that can report what they did print it.
+  bool verbose = false;
 };
 
 /// Add the rocMLIR kernel fusion to a module pass manager: the merge of sibling
