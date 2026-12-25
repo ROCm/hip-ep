@@ -2728,6 +2728,11 @@ int wrap_dense_weight_matmul(RuntimeState *state, int32_t op_state_slot,
                              int64_t transA, int64_t transB, int64_t a_type,
                              int64_t b_type, int64_t constant_b);
 
+int wrap_scaled_matmul_bias(RuntimeState *state, int32_t slot,
+                            const float *input, const void *weight,
+                            const float *bias, float *output, int64_t rows,
+                            int64_t width, int64_t depth);
+
 // Narrows `count` f32 values into a bf16 copy and sets the device int when
 // any value is not a bf16 value (hip_ggml_narrow_exact's signature).
 typedef int (*hipdnn_ep_narrow_exact_fn)(void *stream, const float *source,

@@ -34,7 +34,8 @@ all: $(TARGET)
 
 $(TARGET): token_major_gqa_autotune_sweep.cpp
 	@mkdir -p $(BUILD_DIR)
-	$(HIPCC) -O2 -std=c++17 $(INCLUDES) $< -o $@ $(abspath $(KERNELS_LIB)) \
+	$(HIPCC) -O2 -std=c++17 $(INCLUDES) $< -o $@ \
+	    -L$(KERNELS_DIR) -l:$(notdir $(KERNELS_LIB)) \
 	    -Wl,-rpath,$(KERNELS_DIR)
 
 run: $(TARGET)

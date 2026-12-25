@@ -66,8 +66,7 @@ be ranked.
 
 ```bash
 cd tools
-make KERNELS_LIB=<build>/lib/Runtime/Kernels/libcustom_kernels_gfx1151.so
-make run SHAPES=shapes.csv           # -> build/kquant_mmvq_best.csv
+make run KERNELS_LIB=<build>/lib/Runtime/Kernels/libcustom_kernels_gfx1151.so SHAPES=shapes.csv
 cd ../scripts
 python update_lut.py build --best ../tools/build/kquant_mmvq_best.csv --arch gfx1151
 python update_lut.py compile --arch gfx1151 --flatc <flatc>

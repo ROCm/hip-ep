@@ -41,7 +41,7 @@ set_tests_properties(HipepBackend.PackedMatmulRouting PROPERTIES
 # skips without a GPU or on a GPU Loom does not target, and fails when a GPU
 # Loom targets rejects one of the encodings.
 # (lib/HipepBackend is added after the tests; the link resolves at generate time.)
-if(NOT BUILD_MOCK_RUNTIME AND HIP_EP_ENABLE_LOOM)
+if(NOT BUILD_MOCK_RUNTIME)
   find_package(hip CONFIG REQUIRED)
   add_executable(test-hipep-backend-gpu test_hipep_backend_gpu.cpp
     "${PROJECT_SOURCE_DIR}/lib/Frontend/Ggml/GgmlTensor.cpp")
@@ -50,6 +50,9 @@ if(NOT BUILD_MOCK_RUNTIME AND HIP_EP_ENABLE_LOOM)
     "${PROJECT_SOURCE_DIR}/include"
     ${LLVM_INCLUDE_DIRS})
   target_link_libraries(test-hipep-backend-gpu PRIVATE hipep_backend hip::host)
+  if(HIPDNN_EP_DISABLE_VENDOR_BLAS)
+    target_compile_definitions(test-hipep-backend-gpu PRIVATE HIPDNN_EP_DISABLE_VENDOR_BLAS)
+  endif()
   if(TARGET hip-loom-test-runtime)
     add_dependencies(test-hipep-backend-gpu hip-loom-test-runtime)
   endif()
@@ -71,6 +74,13 @@ if(NOT BUILD_MOCK_RUNTIME AND HIP_EP_ENABLE_LOOM)
         VERBATIM)
     endif()
   endforeach()
+  add_test(NAME HipepBackend.GpuRuntime
+    COMMAND test-hipep-backend-gpu "${CMAKE_CURRENT_BINARY_DIR}/gpu-runtime-cache"
+            --runtime)
+  set_tests_properties(HipepBackend.GpuRuntime PROPERTIES
+    LABELS "gpu" SKIP_RETURN_CODE 77)
+endif()
+if(NOT BUILD_MOCK_RUNTIME AND HIP_EP_ENABLE_LOOM)
   get_property(_gpu_graph_processors GLOBAL PROPERTY HIP_LOOM_PROCESSORS)
   list(JOIN _gpu_graph_processors "," _gpu_graph_processors)
   add_test(NAME HipepBackend.GpuGraph

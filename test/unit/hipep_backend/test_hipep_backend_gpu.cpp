@@ -240,12 +240,25 @@ void reportStatus(hipep_backend_ctx *ctx, hipep_backend_code *code,
     }                                                                          \
   } while (0)
 
-bool checkStreamErrors(hipep_backend_ctx *ctx) {
+#ifndef HIPDNN_EP_DISABLE_VENDOR_BLAS
+bool checkDenseProduct(hipep_backend_ctx *ctx, int32_t type, int64_t rows,
+                       bool writeCache = false) {
+  constexpr int64_t width = 64, outputs = 16;
   Context graph;
-  Tensor *table = Context::named(graph.tensor(kF32, {16, 8}), "table");
-  Tensor *ids = Context::named(graph.tensor(kI32, {2}), "ids");
-  Tensor *rows = graph.getRows(table, ids);
-  SplitDescBuilder builder({rows});
+  Tensor *weight =
+      Context::named(graph.tensor(type, {width, outputs}), "projection.weight");
+  Tensor *input = graph.tensor(kF32, {width, rows});
+  Tensor *product = graph.mulMat(weight, input);
+  Tensor *cache = nullptr, *indices = nullptr, *written = nullptr;
+  std::vector<const Tensor *> nodes;
+  if (writeCache) {
+    cache = Context::named(graph.tensor(kF16, {width, 1024}), "cache_k_l0");
+    indices = Context::named(graph.tensor(kI64, {rows}), "self_k_idxs");
+    written = graph.setRows(cache, input, indices);
+    nodes.push_back(written);
+  }
+  nodes.push_back(product);
+  SplitDescBuilder builder(nodes, {weight->name}, {"cache_k_l0"});
   auto desc = builder.desc();
   int status = -1;
   auto *code = hipep_backend_compile(ctx, &desc, 1, &status);
@@ -256,11 +269,82 @@ bool checkStreamErrors(hipep_backend_ctx *ctx) {
   std::vector<void *> memory(builder.tensors.size());
   for (size_t index = 0; index < memory.size(); ++index) {
     const auto &tensor = builder.tensors[index];
-    HIP_CHECK(hipMalloc(&memory[index], tensor.nb[3] * tensor.ne[3]));
+    if (builder.originals[index] == written)
+      memory[index] = memory[builder.indexOf(cache)];
+    else
+      HIP_CHECK(hipMalloc(&memory[index], tensor.nb[3] * tensor.ne[3]));
+  }
+  if (writeCache) {
+    std::vector<int64_t> ids(rows);
+    for (int64_t row = 0; row < rows; ++row)
+      ids[row] = row;
+    HIP_CHECK(hipMemcpy(memory[builder.indexOf(indices)], ids.data(),
+                        ids.size() * sizeof(int64_t), hipMemcpyHostToDevice));
+  }
+  const float value =
+      writeCache ? 1.0f : (rows >= 64 ? 2048.0f : 1.000244140625f);
+  std::vector<float> activations(width * rows, value);
+  HIP_CHECK(hipMemcpy(memory[builder.indexOf(input)], activations.data(),
+                      activations.size() * sizeof(float),
+                      hipMemcpyHostToDevice));
+  void *matrix = memory[builder.indexOf(weight)];
+  if (type == kF32) {
+    std::vector<float> weights(width * outputs, 1.0f);
+    HIP_CHECK(hipMemcpy(matrix, weights.data(), weights.size() * sizeof(float),
+                        hipMemcpyHostToDevice));
+  } else {
+    std::vector<uint16_t> weights(width * outputs,
+                                  type == kF16 ? floatToHalf(1.0f) : 0x3f80);
+    HIP_CHECK(hipMemcpy(matrix, weights.data(),
+                        weights.size() * sizeof(uint16_t),
+                        hipMemcpyHostToDevice));
+  }
+  HIP_CHECK(hipDeviceSynchronize());
+  bool ok = hipep_backend_run(code, memory.data(), nullptr) == 0 &&
+            hipep_backend_synchronize(code) == 0;
+  if (ok) {
+    std::vector<float> result(rows * outputs);
+    HIP_CHECK(hipMemcpy(result.data(), memory[builder.indexOf(product)],
+                        result.size() * sizeof(float), hipMemcpyDeviceToHost));
+    for (float actual : result)
+      if (actual != width * value) {
+        std::fprintf(stderr, "expected %g, got %g\n", width * value, actual);
+        ok = false;
+        break;
+      }
+  }
+  for (size_t index = 0; index < memory.size(); ++index)
+    if (builder.originals[index] != written)
+      HIP_CHECK(hipFree(memory[index]));
+  return ok;
+}
+
+#endif
+
+bool checkStreamErrors(hipep_backend_ctx *ctx) {
+  Context graph;
+  constexpr int64_t width = 256;
+  Tensor *table = Context::named(graph.tensor(kQ4K, {width, 8}), "table");
+  Tensor *ids = Context::named(graph.tensor(kI32, {2}), "ids");
+  Tensor *rows = graph.getRows(table, ids);
+  SplitDescBuilder builder({rows}, {table->name});
+  auto desc = builder.desc();
+  int status = -1;
+  auto *code = hipep_backend_compile(ctx, &desc, 1, &status);
+  if (!code) {
+    reportStatus(ctx, code, status);
+    return false;
+  }
+  std::vector<void *> memory(builder.tensors.size());
+  for (size_t index = 0; index < memory.size(); ++index) {
+    const auto &tensor = builder.tensors[index];
+    const size_t bytes = tensor.nb[3] * tensor.ne[3];
+    HIP_CHECK(hipMalloc(&memory[index], bytes));
+    if (builder.originals[index] == table)
+      HIP_CHECK(hipMemset(memory[index], 0, bytes));
   }
   hipStream_t stream = nullptr;
   HIP_CHECK(hipStreamCreateWithFlags(&stream, hipStreamNonBlocking));
-  HIP_CHECK(hipMemset(memory[builder.indexOf(table)], 0, 128 * sizeof(float)));
   auto run = [&](hipStream_t caller) {
     return hipep_backend_run(code, memory.data(), caller);
   };
@@ -287,9 +371,9 @@ bool checkStreamErrors(hipep_backend_ctx *ctx) {
   ok &= run(stream) == 0;
   HIP_CHECK(hipMemsetAsync(indices, 0, 2 * sizeof(int32_t), stream));
   void *output = memory[builder.indexOf(rows)];
-  HIP_CHECK(hipMemsetAsync(output, 1, 32 * sizeof(float), stream));
+  int32_t result[2 * width];
+  HIP_CHECK(hipMemsetAsync(output, 1, sizeof(result), stream));
   ok &= run(stream) == 0;
-  int32_t result[32];
   HIP_CHECK(hipMemcpyAsync(result, output, sizeof(result),
                            hipMemcpyDeviceToHost, stream));
   HIP_CHECK(hipStreamSynchronize(stream));
@@ -382,7 +466,8 @@ bool listed(const std::string &list, const std::string &processor) {
 
 int main(int argc, char **argv) {
   if (argc != 2 && argc != 3) {
-    std::fprintf(stderr, "usage: %s <cache directory> [<processor>,...]\n",
+    std::fprintf(stderr,
+                 "usage: %s <cache directory> [--runtime|<processor>,...]\n",
                  argv[0]);
     return 2;
   }
@@ -415,6 +500,25 @@ int main(int argc, char **argv) {
     return 2;
   }
   const std::string cacheDirectory = cache.string();
+  if (argc == 3 && std::strcmp(argv[2], "--runtime") == 0) {
+    auto *ctx = hipep_backend_open(0, cacheDirectory.c_str());
+    check(ctx != nullptr, "open runtime context");
+    if (ctx) {
+      check(checkStreamErrors(ctx), "stream ordering and error reporting");
+#ifndef HIPDNN_EP_DISABLE_VENDOR_BLAS
+      check(checkDenseProduct(ctx, kF16, 64), "scaled f16 product above 65504");
+      check(checkDenseProduct(ctx, kF16, 64, true), "f16 KV split at 64 rows");
+      check(checkDenseProduct(ctx, kF16, 128, true),
+            "f16 KV split at 128 rows");
+      check(checkDenseProduct(ctx, kF16, 63), "f16 weight with f32 product");
+      check(checkDenseProduct(ctx, kBF16, 5), "bf16 weight with f32 product");
+      check(checkDenseProduct(ctx, kF32, 5), "f32 router product");
+#endif
+      hipep_backend_close(ctx);
+    }
+    std::filesystem::remove_all(cache);
+    return failures ? 1 : 0;
+  }
   std::mt19937 random(2026);
   std::vector<Layer> layers = {{kQ4K, kInput, kHidden, {}, {}},
                                {kQ40, kHidden, kInner, {}, {}},
@@ -467,8 +571,6 @@ int main(int argc, char **argv) {
     delete builder;
   }
 
-  check(checkStreamErrors(ctx),
-        "stream ordering and per-handle error reporting");
   std::printf("compile at M = 3\n");
   Graph graph3;
   SplitDescBuilder *builder3 = nullptr;

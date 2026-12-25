@@ -263,6 +263,7 @@ constexpr int64_t kMaxHalfRows = 0xffffffffll / kRowThreads;
 
 // A block a row: the row times the power of two that brings its norm below
 // one, as F16, and that power's inverse.
+template <int Items>
 __global__ void __launch_bounds__(kRowThreads)
     ggmlHalfRowsKernel(const float *__restrict__ input,
                        __half *__restrict__ output, float *__restrict__ scales,
@@ -270,8 +271,17 @@ __global__ void __launch_bounds__(kRowThreads)
   const float *x = input + blockIdx.x * K;
   __half *y = output + blockIdx.x * K;
   float sum = 0.f;
-  for (int64_t k = threadIdx.x; k < K; k += kRowThreads)
-    sum += x[k] * x[k];
+  float values[Items ? Items : 1];
+  if constexpr (Items) {
+#pragma unroll
+    for (int item = 0; item < Items; ++item) {
+      values[item] = x[threadIdx.x + item * kRowThreads];
+      sum += values[item] * values[item];
+    }
+  } else {
+    for (int64_t column = threadIdx.x; column < K; column += kRowThreads)
+      sum += x[column] * x[column];
+  }
   for (int offset = warpSize / 2; offset > 0; offset >>= 1)
     sum += __shfl_xor(sum, offset);
   __shared__ float waveSums[kRowThreads / 32];
@@ -285,19 +295,49 @@ __global__ void __launch_bounds__(kRowThreads)
   if (total > 0.f && isfinite(total))
     (void)frexpf(sqrtf(total), &exponent);
   const float scale = ldexpf(1.f, -exponent);
-  for (int64_t k = threadIdx.x; k < K; k += kRowThreads)
-    y[k] = __float2half_rn(x[k] * scale);
+  if constexpr (Items) {
+#pragma unroll
+    for (int item = 0; item < Items; ++item)
+      y[threadIdx.x + item * kRowThreads] =
+          __float2half_rn(values[item] * scale);
+  } else {
+    for (int64_t column = threadIdx.x; column < K; column += kRowThreads)
+      y[column] = __float2half_rn(x[column] * scale);
+  }
   if (threadIdx.x == 0)
     scales[blockIdx.x] = ldexpf(1.f, exponent);
+}
+
+struct alignas(8) HalfQuad {
+  __half2 low, high;
+};
+
+__global__ void __launch_bounds__(kRowThreads)
+    ggmlScaleQuadsKernel(const HalfQuad *__restrict__ input,
+                         const float *__restrict__ scales,
+                         float4 *__restrict__ output, int64_t width) {
+  const float scale = scales[blockIdx.x];
+  for (int64_t column = threadIdx.x; column < width; column += kRowThreads) {
+    const int64_t index = blockIdx.x * width + column;
+    const HalfQuad values = input[index];
+    const float2 low = __half22float2(values.low);
+    const float2 high = __half22float2(values.high);
+    output[index] = make_float4(low.x * scale, low.y * scale, high.x * scale,
+                                high.y * scale);
+  }
 }
 
 __global__ void __launch_bounds__(kRowThreads)
     ggmlScaleRowsKernel(const __half *__restrict__ input,
                         const float *__restrict__ scales,
-                        float *__restrict__ output, int64_t N) {
+                        float *__restrict__ output, int64_t N,
+                        const float *bias) {
   const float scale = scales[blockIdx.x];
-  for (int64_t n = threadIdx.x; n < N; n += kRowThreads)
-    output[blockIdx.x * N + n] = __half2float(input[blockIdx.x * N + n]) * scale;
+  for (int64_t column = threadIdx.x; column < N; column += kRowThreads) {
+    const int64_t index = blockIdx.x * N + column;
+    const float value = __half2float(input[index]) * scale;
+    output[index] = bias ? value + bias[column] : value;
+  }
 }
 
 // f32 values as bf16 by dropping their low 16 bits, and whether any of
@@ -352,7 +392,10 @@ extern "C" int hip_ggml_half_rows(void *stream, const float *input,
       K <= 0)
     return -1;
   (void)hipGetLastError();
-  hipLaunchKernelGGL(ggmlHalfRowsKernel, dim3(static_cast<unsigned>(rows)),
+  const auto kernel = K == 3 * kRowThreads    ? ggmlHalfRowsKernel<3>
+                      : K == 12 * kRowThreads ? ggmlHalfRowsKernel<12>
+                                              : ggmlHalfRowsKernel<0>;
+  hipLaunchKernelGGL(kernel, dim3(static_cast<unsigned>(rows)),
                      dim3(kRowThreads), 0, static_cast<hipStream_t>(stream),
                      input, static_cast<__half *>(output), scales, K);
   return static_cast<int>(hipGetLastError());
@@ -361,13 +404,31 @@ extern "C" int hip_ggml_half_rows(void *stream, const float *input,
 extern "C" int hip_ggml_scale_rows(void *stream, const void *input,
                                    const float *scales, float *output,
                                    int64_t rows, int64_t N) {
+  return hip_ggml_scale_rows_bias(stream, input, scales, nullptr, output, rows,
+                                  N);
+}
+
+extern "C" int hip_ggml_scale_rows_bias(void *stream, const void *input,
+                                        const float *scales, const float *bias,
+                                        float *output, int64_t rows,
+                                        int64_t N) {
   if (!input || !scales || !output || rows <= 0 || rows > kMaxHalfRows ||
       N <= 0)
     return -1;
   (void)hipGetLastError();
+  if (!bias && N % 4 == 0 &&
+      reinterpret_cast<uintptr_t>(input) % alignof(HalfQuad) == 0 &&
+      reinterpret_cast<uintptr_t>(output) % alignof(float4) == 0) {
+    hipLaunchKernelGGL(ggmlScaleQuadsKernel, dim3(static_cast<unsigned>(rows)),
+                       dim3(kRowThreads), 0, static_cast<hipStream_t>(stream),
+                       static_cast<const HalfQuad *>(input), scales,
+                       reinterpret_cast<float4 *>(output), N / 4);
+    return static_cast<int>(hipGetLastError());
+  }
   hipLaunchKernelGGL(ggmlScaleRowsKernel, dim3(static_cast<unsigned>(rows)),
                      dim3(kRowThreads), 0, static_cast<hipStream_t>(stream),
-                     static_cast<const __half *>(input), scales, output, N);
+                     static_cast<const __half *>(input), scales, output, N,
+                     bias);
   return static_cast<int>(hipGetLastError());
 }
 
