@@ -243,11 +243,29 @@ Value carrierInput(Operation *op) {
   return nullptr;
 }
 
+// Whether a layout form leaves `conv` on the instance its channels-first
+// form runs (winogradFormKeepsInstance), by the configuration already on the
+// op (waves != 0), else the rule's. A residual conv runs a residual instance
+// in either layout. The shapes are static.
+bool formKeepsInstance(WinogradConvOp conv,
+                       const RocMlirChannelsLastOptions &options) {
+  if (conv.getResidual())
+    return true;
+  SmallVector<int64_t, 4> x = conv.getConvInputShape();
+  const int64_t k = cast<ShapedType>(conv.getWeights().getType()).getDimSize(0);
+  if (conv.getWaves() != 0)
+    return hasResidualClassInstance(conv.getWaves(), conv.getFoldAtEnd(),
+                                    conv.getFullTransform(), x[1]);
+  return winogradFormKeepsInstance(*options.instanceParams, x[0], x[1], k);
+}
+
 // Whether `op` may produce a channels-last tensor as its result `index`: a
-// convolution kernel that computes that result, or a carrier (a pad, a
-// resize) -- an op that keeps the layout of its input, so it produces
-// channels-last only when it reads channels-last (qualifyingResults checks
-// that).
+// convolution kernel that computes that result, a Winograd conv in the class
+// of the channels-last store instances (a bias, K a multiple of 8, no view
+// read; with a residual the residual must be in the set too, which
+// qualifyingResults checks), or a carrier (a pad, a resize) -- an op that
+// keeps the layout of its input, so it produces channels-last only when it
+// reads channels-last (qualifyingResults checks that).
 bool isProducer(Operation *op, unsigned index, const KernelIndex &kernels,
                 const RocMlirChannelsLastOptions &options) {
   if (auto dispatch = dyn_cast<RocMlirOp>(op)) {
@@ -258,6 +276,18 @@ bool isProducer(Operation *op, unsigned index, const KernelIndex &kernels,
     // The kernel must compute the value it returns, not forward an argument.
     return !isa<BlockArgument>(ret.getOperand(index));
   }
+  if (auto conv = dyn_cast<WinogradConvOp>(op)) {
+    if (!options.winogradStore || conv->getNumResults() != 1 ||
+        conv.getOutputNhwc() || conv.getInputView() != "none")
+      return false;
+    auto type = dyn_cast<RankedTensorType>(conv->getResult(0).getType());
+    auto in = dyn_cast<RankedTensorType>(conv.getInput().getType());
+    return type && type.getRank() == 4 && type.hasStaticShape() && in &&
+           in.getRank() == 4 && in.hasStaticShape() &&
+           WinogradConvOp::isLayoutClass(static_cast<bool>(conv.getBias()),
+                                         type.getDimSize(1)) &&
+           formKeepsInstance(conv, options);
+  }
   if (auto pad = dyn_cast<PadOp>(op))
     return options.padCarrier && carrierPads(pad);
   if (auto resize = dyn_cast<ResizeOp>(op))
@@ -267,8 +297,77 @@ bool isProducer(Operation *op, unsigned index, const KernelIndex &kernels,
   return false;
 }
 
-// An edge's producer: a convolution kernel dispatch or a carrier, and the
-// result it stores.
+// Whether the Winograd conv `conv` can read `use`, a tensor of the candidate
+// set, channels-last: `use` is its input, the conv is in the class of
+// the channels-last load instances (a bias, K a multiple of 8), and C is a
+// multiple of 8 (the load is 8 channels wide)
+// and the load rule admits the shape (options.winogradLoad, the clause list
+// of the arch's parameter set). The rule is the Winograd layout choice: the
+// vector load wins for few channels and on small images and loses for many
+// channels on large ones (the lists are fitted from timings; no list is
+// off). Unless the rule says behindWinograd, the tensor must also not come
+// from a Winograd conv, directly or through carriers. A conv that reads a
+// view's source in place has its own rule (winogradViewLoad). Returns why the
+// conv refuses the tensor, null when it takes it.
+const char *winogradLoadRefusal(WinogradConvOp conv, OpOperand &use,
+                                const RocMlirChannelsLastOptions &options) {
+  if (&use != &conv.getInputMutable())
+    return "not its input operand";
+  if (conv.getInputNhwc())
+    return "already channels-last";
+  if (conv.getInputView() != "none") {
+    // A view read: only the DepthToSpace source has a channels-last form
+    // (winogradViewLoad). The candidate is the source [N, 4 C, H, W]; the op
+    // is in the shape class already.
+    auto source = dyn_cast<RankedTensorType>(use.get().getType());
+    if (!options.winogradViewLoad || conv.getInputView() != "d2s")
+      return "view read without a channels-last form";
+    if (!source || source.getRank() != 4 || !source.hasStaticShape() ||
+        source.getDimSize(1) % 32 != 0)
+      return "view source channels not a multiple of 32";
+    return nullptr;
+  }
+  if (!options.winogradLoad.list)
+    return "channels-last load off";
+  if (!options.winogradLoad.behindWinograd) {
+    Value root = use.get();
+    while (Operation *def = root.getDefiningOp()) {
+      Value carried = carrierInput(def);
+      if (!carried)
+        break;
+      root = carried;
+    }
+    if (root.getDefiningOp<WinogradConvOp>())
+      return "Winograd producer";
+  }
+  if (!conv.getBias() || conv->getNumResults() != 1)
+    return "no channels-last load instance (no bias)";
+  auto in = dyn_cast<RankedTensorType>(use.get().getType());
+  auto weights = dyn_cast<RankedTensorType>(conv.getWeights().getType());
+  if (!in || !weights || in.getRank() != 4 || !in.hasStaticShape() ||
+      !weights.hasStaticShape())
+    return "shape";
+  // The candidate is [N, C, H, W] while the set is being chosen.
+  const int64_t channels = in.getDimSize(1);
+  if (channels % 8 != 0)
+    return "channels not a multiple of 8";
+  if (!options.winogradLoad.admits({channels, weights.getDimSize(0),
+                                    in.getDimSize(2), in.getDimSize(3)}))
+    return "channels above the load limit";
+  if (!WinogradConvOp::isLayoutClass(true, weights.getDimSize(0)))
+    return "not in the shape class";
+  if (!formKeepsInstance(conv, options))
+    return "no residual-class instance for its configuration";
+  return nullptr;
+}
+
+bool isWinogradLoadReader(WinogradConvOp conv, OpOperand &use,
+                          const RocMlirChannelsLastOptions &options) {
+  return winogradLoadRefusal(conv, use, options) == nullptr;
+}
+
+// An edge's producer: a convolution kernel dispatch, a Winograd conv or a
+// carrier, and the result it stores.
 using Producer = std::pair<Operation *, unsigned>;
 
 // The tensors of main_graph to store channels-last, in block order: the
@@ -308,6 +407,10 @@ qualifyingResults(ModuleOp module, int64_t minSpatial,
     if (Value carried = carrierInput(producer);
         carried && !set.contains(carried))
       return {"carrier of a channels-first tensor", producer};
+    // A Winograd conv reads its residual in the layout it stores.
+    if (auto conv = dyn_cast<WinogradConvOp>(producer);
+        conv && conv.getResidual() && !set.contains(conv.getResidual()))
+      return {"residual is channels-first", producer};
     for (OpOperand &use : result.getUses()) {
       Operation *owner = use.getOwner();
       if (carrierInput(owner)) {
@@ -315,6 +418,19 @@ qualifyingResults(ModuleOp module, int64_t minSpatial,
             set.contains(owner->getResult(0)))
           continue;
         return {"reader does not carry it", owner};
+      }
+      if (auto conv = dyn_cast<WinogradConvOp>(owner)) {
+        if (owner == producer)
+          return {"reader is its producer", owner};
+        if (conv.getResidual() && &use == &conv.getResidualMutable()[0]) {
+          // The residual: read channels-last when the result is stored so.
+          if (set.contains(conv->getResult(0)))
+            continue;
+          return {"residual of a channels-first result", owner};
+        }
+        if (const char *why = winogradLoadRefusal(conv, use, options))
+          return {why, owner};
+        continue;
       }
       auto reader = dyn_cast<RocMlirOp>(owner);
       if (!reader || owner == producer || !isConvKernelOf(reader, kernels))
@@ -349,8 +465,8 @@ qualifyingResults(ModuleOp module, int64_t minSpatial,
   if (!log)
     return chosen;
 
-  // The tensors a convolution kernel reads that stay channels-first, by
-  // reason: where the chains end.
+  // The tensors a convolution reads (a conv kernel's input, a Winograd conv's
+  // input) that stay channels-first, by reason: where the chains end.
   auto nameOf = [&](Operation *op) {
     if (auto dispatch = dyn_cast<RocMlirOp>(op)) {
       // The kernel's fused ops: its name without the trailing index.
@@ -361,6 +477,8 @@ qualifyingResults(ModuleOp module, int64_t minSpatial,
   };
   auto feedsConv = [&](OpResult result) {
     return llvm::any_of(result.getUses(), [&](OpOperand &use) {
+      if (auto conv = dyn_cast<WinogradConvOp>(use.getOwner()))
+        return &use == &conv.getInputMutable();
       auto reader = dyn_cast<RocMlirOp>(use.getOwner());
       return reader && isConvKernelOf(reader, kernels);
     });
@@ -537,7 +655,11 @@ void rewrite(Operation *producer, unsigned index, bool commuteViews,
   Value init = tensor::EmptyOp::create(builder, producer->getLoc(),
                                        nhwc.getShape(), nhwc.getElementType());
 
-  if (auto pad = dyn_cast<PadOp>(producer)) {
+  if (auto conv = dyn_cast<WinogradConvOp>(producer)) {
+    // The Winograd conv stores channels-last itself.
+    conv.setOutputNhwcAttr(builder.getBoolAttr(true));
+    conv.getOutputMutable().assign(init);
+  } else if (auto pad = dyn_cast<PadOp>(producer)) {
     // A carrier pads the tensor in the order it is stored: only the pads
     // move. Its input is a tensor of the set, retyped as that edge.
     ConstantOp oldPads = carrierPads(pad);
@@ -593,6 +715,14 @@ void rewrite(Operation *producer, unsigned index, bool commuteViews,
   // when C == H == W the NHWC type equals the NCHW one.
   llvm::SmallDenseSet<Value, 4> rewritten;
   for (OpOperand &use : llvm::make_early_inc_range(result.getUses())) {
+    if (auto conv = dyn_cast<WinogradConvOp>(use.getOwner())) {
+      // The Winograd conv loads channels-last itself. As a residual the
+      // tensor follows the conv's output layout (the conv's result is in the
+      // set too), with no attribute of its own.
+      if (&use == &conv.getInputMutable())
+        conv.setInputNhwcAttr(builder.getBoolAttr(true));
+      continue;
+    }
     auto reader = dyn_cast<RocMlirOp>(use.getOwner());
     if (!reader)
       continue; // a carrier reads the tensor as it is stored
@@ -695,9 +825,14 @@ public:
     options.memorySources = memorySources;
     options.accelTypes.assign(accelTypes.begin(), accelTypes.end());
     options.vectorBytes = vectorBytes;
+    options.winogradStore = winogradStore;
     options.padCarrier = padCarrier;
     options.resizeCarrier = resizeCarrier;
     options.poolCarrier = poolCarrier;
+    const ConvLayoutParams &params = findConvLayoutParams(layoutParams);
+    options.instanceParams = &params;
+    options.winogradLoad = winogradLoadRule(params, winogradLoad);
+    options.winogradViewLoad = winogradViewLoad;
     options.verbose = verbose;
     options.commuteViews = commuteViews;
     applyRocMlirChannelsLast(getOperation(), minSpatial, options);

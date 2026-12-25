@@ -94,10 +94,13 @@ is not reused.
 | `HIPDNN_EP_ROCMLIR_NO_ATTENTION=1` | No rocMLIR attention kernel: every `hip.multi_head_attention` runs on the HIP runtime kernel, and an attention that arrives as separate ops keeps its two matmul kernels and its softmax. | `+no-attention` |
 | `HIPDNN_EP_ROCMLIR_FORCE_ATTENTION=1` | A rocMLIR attention kernel for every attention in pieces a kernel can take, also where the fusion would decline it because the kernel does not pay on the device (see [rocmlir-fusion.md](rocmlir-fusion.md#when-an-attention-kernel-pays)). A `hip.multi_head_attention` that a kernel supports is taken without it. For measurements. `HIPDNN_EP_ROCMLIR_NO_ATTENTION` wins over it. | `+force-attention` |
 
-One more variable chooses how convolutions run:
+Two more variables choose how convolutions run. Unset, each takes the default
+of the arch's parameter set, so the suffix can be present with no variable
+set.
 
 | Env var | Effect | Suffix |
 |---------|--------|--------|
+| `HIPDNN_EP_WINOGRAD` | Eligible fp16 3x3 convolutions run as Winograd kernels ([winograd-conv.md](winograd-conv.md)). | `+winograd+lp=<key>.<fit>` (the parameter set and its fit) |
 | `HIPDNN_EP_ROCMLIR_CHANNELS_LAST` | The tensors between convolution kernels are stored channels-last ([rocmlir-channels-last.md](rocmlir-channels-last.md)). | `+cl=force:<n>` |
 
 The level-1 pass resolves both provider options once per session

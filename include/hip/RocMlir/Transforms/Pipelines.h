@@ -14,6 +14,23 @@
 namespace mlir {
 namespace hip {
 
+/// Options of the fusion passes that are off by default and have no slot in
+/// the pass options above.
+struct RocMlirFusionExtraOptions {
+  /// hip-winograd-conv's view-read: the kinds of conv inputs a Winograd
+  /// kernel reads in place from the source of a view. Empty: none.
+  std::string winogradViewRead;
+  /// hip-winograd-conv's view-min-spatial: the channels-last layout's
+  /// smallest height x width, for a d2s source.
+  int64_t winogradViewMinSpatial = 0;
+  /// hip-winograd-conv's layout-params: the parameter set of the Winograd
+  /// gate (ConvLayoutParams.h).
+  std::string layoutParams = "none";
+  /// Its channels-last-gate: the channels-last layout is on, so the gate
+  /// reads the set's lists for that layout.
+  bool winogradChannelsLastGate = false;
+};
+
 /// Add the rocMLIR kernel fusion to a module pass manager: the merge of sibling
 /// matmuls, gemms and convolutions that read one activation, the quantize
 /// preparation, the grouping of the pointwise ops of main_graph into
@@ -36,19 +53,22 @@ void addRocMlirFusionPasses(
     OpPassManager &pm, const FuseRocMlirAnchorPassOptions &fuseOptions,
     llvm::StringRef reportPath = "", bool winograd = false,
     const FuseRocMlirAttentionPassOptions &attentionOptions = {},
-    const RocMlirChannelsLastPassOptions &channelsLast = {});
+    const RocMlirChannelsLastPassOptions &channelsLast = {},
+    const RocMlirFusionExtraOptions &extra = {});
 
 /// The default min-spatial of the channels-last layout. The pass's rules
 /// decide which tensors go NHWC, not a size floor.
 constexpr int64_t kRocMlirChannelsLastMinSpatial = 2;
 
-/// HIPDNN_EP_ROCMLIR_CHANNELS_LAST as the provider reads it; unset is off.
-/// The value follows the on / off rule of every switch (hip_value_is_on):
-/// empty, "0", "false", "off" and "no" (any case) keep NCHW, and the module is
-/// the one built without the pass; anything else turns the layout on. On, every
-/// tensor the pass's rules qualify is stored NHWC, and a kernel without a tuned
-/// row is searched at session creation like any other. "<n>" and "force:<n>", n
-/// >= 2, also set the smallest height x width.
+/// HIPDNN_EP_ROCMLIR_CHANNELS_LAST as the provider reads it. The provider
+/// takes "1" when the variable is unset and the arch's parameter set has
+/// layoutDefaultOn (ConvLayoutParams.h), else "0". The value follows the on /
+/// off rule of every switch (hip_value_is_on): empty, "0", "false", "off"
+/// and "no" (any case) keep NCHW, and the module is the one built without
+/// the pass; anything else turns the layout on. On, every tensor the pass's
+/// rules qualify is stored NHWC, and a kernel without a tuned row is searched
+/// at session creation like any other. "<n>" and "force:<n>", n >= 2, also
+/// set the smallest height x width.
 struct RocMlirChannelsLastSetting {
   int64_t minSpatial = 0;
 };
@@ -106,6 +126,28 @@ struct RocMlirFusionPipelineOptions
       llvm::cl::desc("Element types hip-rocmlir-channels-last stores "
                      "channels-last (the types the arch runs on matrix "
                      "cores)")};
+  Option<bool> channelsLastWinogradStore{
+      *this, "channels-last-winograd-store",
+      llvm::cl::desc("With channels-last, shape-class Winograd convs store "
+                     "channels-last"),
+      llvm::cl::init(false)};
+  Option<std::string> channelsLastLayoutParams{
+      *this, "channels-last-layout-params",
+      llvm::cl::desc("The parameter set channels-last-winograd-load=params "
+                     "reads (an arch name or a key of ConvLayoutParams.cpp)"),
+      llvm::cl::init("none")};
+  Option<std::string> channelsLastWinogradLoad{
+      *this, "channels-last-winograd-load",
+      llvm::cl::desc("With channels-last, the shape-class Winograd convs "
+                     "that load channels-last inputs: off, params, or "
+                     "<channels>[:all] (hip-rocmlir-channels-last's "
+                     "winograd-load)"),
+      llvm::cl::init("off")};
+  Option<bool> channelsLastWinogradViewLoad{
+      *this, "channels-last-winograd-view-load",
+      llvm::cl::desc("With channels-last, a Winograd conv that reads a "
+                     "DepthToSpace source in place takes it channels-last"),
+      llvm::cl::init(false)};
   Option<bool> channelsLastPadCarrier{
       *this, "channels-last-pad-carrier",
       llvm::cl::desc("With channels-last, pads with compile-time pads carry "

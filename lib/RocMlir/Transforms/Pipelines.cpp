@@ -33,7 +33,8 @@ void mlir::hip::addRocMlirFusionPasses(
     OpPassManager &pm, const FuseRocMlirAnchorPassOptions &fuseOptions,
     llvm::StringRef reportPath, bool winograd,
     const FuseRocMlirAttentionPassOptions &attentionOptions,
-    const RocMlirChannelsLastPassOptions &channelsLast) {
+    const RocMlirChannelsLastPassOptions &channelsLast,
+    const RocMlirFusionExtraOptions &extra) {
   // First, on the ops as the importer left them: an attention that arrives
   // as separate ops becomes one region before any pass regroups its ops. The
   // pass chooses the attention anchors, which every pass below reads from
@@ -47,8 +48,14 @@ void mlir::hip::addRocMlirFusionPasses(
   // chain the anchor fusion outlines: the merged op is split the same way.
   // Before Winograd too, so a merged sibling conv group stays one rocMLIR conv.
   pm.addNestedPass<func::FuncOp>(createRocMlirMergeSiblingAnchorsPass());
-  if (winograd)
-    pm.addNestedPass<func::FuncOp>(createWinogradConvPass());
+  if (winograd) {
+    WinogradConvPassOptions winogradOptions;
+    winogradOptions.viewRead = extra.winogradViewRead;
+    winogradOptions.viewMinSpatial = extra.winogradViewMinSpatial;
+    winogradOptions.layoutParams = extra.layoutParams;
+    winogradOptions.channelsLastGate = extra.winogradChannelsLastGate;
+    pm.addNestedPass<func::FuncOp>(createWinogradConvPass(winogradOptions));
+  }
   pm.addNestedPass<func::FuncOp>(createRocMlirMaxPoolAsViewsPass());
   pm.addNestedPass<func::FuncOp>(createHoistPointwiseOverViewsPass());
   pm.addNestedPass<func::FuncOp>(createRocMlirPrepareQuantPass());
@@ -99,7 +106,11 @@ void mlir::hip::buildRocMlirFusionPipeline(
   RocMlirChannelsLastPassOptions channelsLast;
   channelsLast.minSpatial = options.channelsLastMinSpatial;
   channelsLast.kyxc = options.channelsLastKyxc;
+  channelsLast.winogradStore = options.channelsLastWinogradStore;
   channelsLast.padCarrier = options.channelsLastPadCarrier;
+  channelsLast.layoutParams = options.channelsLastLayoutParams;
+  channelsLast.winogradLoad = options.channelsLastWinogradLoad;
+  channelsLast.winogradViewLoad = options.channelsLastWinogradViewLoad;
   channelsLast.resizeCarrier = options.channelsLastResizeCarrier;
   channelsLast.poolCarrier = options.channelsLastPoolCarrier;
   channelsLast.commuteViews = options.channelsLastCommuteViews;

@@ -1519,9 +1519,17 @@ HIP_KERNEL_API int hip_winograd_f23_weight_transform_f16(void* stream, const voi
  * ReLU, with ReLU of -inf 0 and a NaN kept, as ONNX). The kernel reads HIP_WINOGRAD_INPUT_GUARD_BYTES before and after x,
  * which must be readable. shape_class allows the shape-class instance of the
  * configuration (bias, even H and W, K % 8 == 0; the C16 one for
- * C % 16 == 0 where the configuration has it).
+ * C % 16 == 0 where the configuration has it). It is a set of flags: bit 0
+ * allows that instance; bit 1 (bias, K % 8 == 0) stores y [N, H, W, K];
+ * bit 2 (the same, C % 8 == 0) reads x as [N, H, W, C]. Bits 3 and 4 (shape class, no residual, no other layout bit):
+ * x is the packed source of a 2x view of the input, read in place; 8: a DepthToSpace (blocksize 2, DCR), x [N, 4 C, H / 2, W / 2];
+ * 16: a nearest 2x upsample, x [N, C, H / 2, W / 2]. N, C, H, W stay the conv input's. Bit 2 with bit 3 (C % 8 == 0): the
+ * DepthToSpace source is stored [N, H / 2, W / 2, 4 C].
+ * Bits 1 and 2 hold for the shape class, with a residual (bit 1: the residual is stored [N, H, W, K] like y) and, without
+ * one, for an odd H or W (the odd class). Bit 5 allows the odd-class instance for an odd H or W when neither
+ * bit 1 nor bit 2 is set (otherwise such a conv runs the general instance).
  *
- * With a residual [N, K, H, W] (4-byte aligned, not y):
+ * With a residual [N, K, H, W] (4-byte aligned, not y; [N, H, W, K] with bit 1):
  * y = act2(act1(conv + bias) * scale + residual), in fp32 and rounded to half
  * once, where act1 is max(t, t * alpha) when act and act2 max(t, t * alpha2)
  * (alpha2 1: none). It needs the shape class (-1 otherwise) and runs the
