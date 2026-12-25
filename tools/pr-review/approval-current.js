@@ -181,10 +181,14 @@ function latestApprovals(pr, reviews) {
   return [...latest.values()].filter(review => review.state === 'APPROVED');
 }
 
+function targetsBase(pr, base) {
+  return pr.base.ref === base || pr.stack?.base?.ref === base;
+}
+
 async function evaluate(github, core, repo, number, base, head, options) {
   const params = { ...repo, pull_number: number };
   const { data: pr } = await github.rest.pulls.get(params);
-  if (pr.state !== 'open' || pr.base.ref !== base || pr.head.sha !== head)
+  if (pr.state !== 'open' || !targetsBase(pr, base) || pr.head.sha !== head)
     throw new Error('Pull request closed, retargeted or updated during review');
   const reviews = await github.paginate(github.rest.pulls.listReviews, { ...params, per_page: 100 });
   const older = latestApprovals(pr, reviews).filter(review => review.commit_id !== head);
@@ -253,7 +257,7 @@ async function report(github, context, core, options = {}) {
       ...repo, commit_sha: sha, per_page: 100,
     });
     const numbers = associated
-      .filter(pr => pr.state === 'open' && pr.head.sha === sha && pr.base.ref === base)
+      .filter(pr => pr.state === 'open' && pr.head.sha === sha && targetsBase(pr, base))
       .map(pr => pr.number);
     if (!numbers.length) return;
     await status('pending', 'Checking whether earlier approvals still cover this head');

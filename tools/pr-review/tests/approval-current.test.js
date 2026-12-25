@@ -266,14 +266,14 @@ test('codeLines drops whole-line comments only', () => {
 });
 
 // report() against a local remote and a mocked REST boundary.
-async function run({ reviews, event = 'pull_request', dismissFails = false, mutate } = {}) {
+async function run({ reviews, event = 'pull_request', dismissFails = false, mutate, base = 'main', stack = null } = {}) {
   const r = setup();
   r.on('main');
   r.commit({ 'README.md': 'Title\n\nIntro from main.\n' });
   let head = r.mergeMain();
   if (mutate) head = mutate(r);
   r.g('update-ref', 'refs/pull/7/head', head);
-  const pr = { number: 7, state: 'open', base: { ref: 'main' }, head: { sha: head }, user: { id: 'author' } };
+  const pr = { number: 7, state: 'open', base: { ref: base }, stack, head: { sha: head }, user: { id: 'author' } };
   const statuses = [];
   const dismissed = [];
   const github = {
@@ -352,4 +352,16 @@ test('report passes merge queue entries', async () => {
   assert.equal(statuses.length, 1);
   assert.equal(final.state, 'success');
   assert.equal(final.sha, 'queue-sha');
+});
+
+test('report evaluates stacked PRs rooted at main and skips unstacked feature-base PRs', async () => {
+  const skipped = await run({ base: 'feature', reviews: ({ head }) => [review(1, 'r', 'APPROVED', head)] });
+  assert.equal(skipped.statuses.length, 0);
+  const stacked = await run({
+    base: 'feature', stack: { base: { ref: 'main' } },
+    mutate: r => r.commit({ 'src.cpp': cpp('entry point', 'return 7;') }),
+    reviews: ({ approved }) => [review(1, 'r', 'APPROVED', approved)],
+  });
+  assert.equal(stacked.final.state, 'success');
+  assert.deepEqual(stacked.dismissed, [1]);
 });
