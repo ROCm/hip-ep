@@ -264,7 +264,9 @@ caches from attention over a single cache.
    and then copied; a one-slot cache's (one sequence, no rollback) is read
    and written in place, and one sequence's rule over the packed rows of
    its convolution (q, k and v heads of one row, the gate and beta of their
-   projections' columns) is `hip.gated_delta_net_ggml_packed`. A
+   projections' columns) is `hip.gated_delta_net_ggml_packed`. The first
+   row of a `GET_ROWS` of a one-row tensor (one sequence's row of a cache
+   read back) is that row whatever the ids, the tensor itself: no gather. A
    convolution of one sequence (`SSM_CONV`) with its state carried in a
    cache is `hip.ssm_conv_ggml_cache`, which reads the state's columns and
    a projection's columns (Mamba-2's xBC, with its bias) in place and writes
