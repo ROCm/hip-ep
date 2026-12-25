@@ -22,6 +22,7 @@
 #include <cmath>
 #include <cstring>
 #include <limits>
+#include <numeric>
 #include <string>
 
 namespace mlir {
@@ -1513,16 +1514,124 @@ struct GluToHip final : OpRewritePattern<ggml::GluOp> {
   }
 };
 
-/// What the emitter writes for whole rows of a state written through a view
-/// of them (ggml.store): the rows scattered into the state, as SET_ROWS
-/// writes rows, at the rows the value's offset names.
-struct StoreToHip final : OpRewritePattern<ggml::StoreOp> {
+/// A store whose span is all of the state at every size - its extents fixed,
+/// dense from the state's first byte, as many elements: the state is the
+/// value, reinterpreted. Where the value's extents vary with the request the
+/// span may cover all of the state at one size and part of it at another, and
+/// the store stays.
+struct FoldWholeStateStore final : OpRewritePattern<ggml::StoreOp> {
   using OpRewritePattern::OpRewritePattern;
 
   LogicalResult matchAndRewrite(ggml::StoreOp op,
                                 PatternRewriter &rewriter) const override {
     auto storageType = cast<RankedTensorType>(op.getStorage().getType());
     auto valueType = cast<RankedTensorType>(op.getValue().getType());
+    std::optional<int64_t> offset =
+        ggml::getShapeExprConstant(getConvertedGgmlOffset(op.getValue()));
+    if (!storageType.hasStaticShape() || !valueType.hasStaticShape() ||
+        storageType.getElementType() != valueType.getElementType() ||
+        storageType.getNumElements() != valueType.getNumElements() ||
+        offset != 0 ||
+        deriveConvertedContiguity(op.getValue()) != ggml::Contiguity::Dense)
+      return failure();
+    auto reshape = rewriter.replaceOpWithNewOp<ggml::ReshapeOp>(
+        op, op.getResult().getType(), op.getValue());
+    // The state's layout, as the store's result has it.
+    for (NamedAttribute attribute : op->getAttrs())
+      if (attribute.getName().getValue().starts_with("ggml."))
+        reshape->setAttr(attribute.getName(), attribute.getValue());
+    return success();
+  }
+};
+
+/// Whether `view` is all of its input, element for element.
+static bool isWholeView(ggml::ViewOp view) {
+  auto inputType = cast<RankedTensorType>(view.getInput().getType());
+  auto viewType = cast<RankedTensorType>(view.getResult().getType());
+  if (inputType.getShape() != viewType.getShape() ||
+      getConvertedGgmlOffset(view.getResult()) !=
+          getConvertedGgmlOffset(view.getInput()) ||
+      deriveConvertedContiguity(view.getResult()) != ggml::Contiguity::Dense ||
+      deriveConvertedContiguity(view.getInput()) != ggml::Contiguity::Dense)
+    return false;
+  for (int64_t dimension : llvm::seq<int64_t>(viewType.getRank()))
+    if (viewType.isDynamicDim(dimension) &&
+        !haveEquivalentGgmlDimensionExtent(view.getResult(), dimension,
+                                           view.getInput(), dimension))
+      return false;
+  return true;
+}
+
+/// The parts a stored value concatenates, in order, each a run of its
+/// elements (a concatenation along a dimension whose outer ones are single):
+/// seen through copies of one element type, reshapes and whole views; or the
+/// value alone.
+static SmallVector<Value> storedParts(Value value) {
+  Value source = value;
+  for (;;) {
+    Operation *producer = source.getDefiningOp();
+    if (!producer)
+      break;
+    const auto sameElements = [&](Value input) {
+      return cast<ShapedType>(input.getType()).getElementType() ==
+             cast<ShapedType>(source.getType()).getElementType();
+    };
+    if (auto copy = dyn_cast<ggml::CpyOp>(producer);
+        copy && sameElements(copy.getSource())) {
+      source = copy.getSource();
+      continue;
+    }
+    if (auto view = dyn_cast<ggml::ViewOp>(producer);
+        view && isWholeView(view)) {
+      source = view.getInput();
+      continue;
+    }
+    if (auto reshape = dyn_cast<ggml::ReshapeOp>(producer)) {
+      source = reshape.getInput();
+      continue;
+    }
+    if (auto cast = dyn_cast<hip::CastOp>(producer);
+        cast && sameElements(cast.getInput())) {
+      source = cast.getInput();
+      continue;
+    }
+    if (isa<tensor::ReshapeOp, tensor::CollapseShapeOp, tensor::ExpandShapeOp>(
+            producer)) {
+      source = producer->getOperand(0);
+      continue;
+    }
+    break;
+  }
+  const auto outerSingle = [&](int64_t dimension) {
+    auto type = cast<RankedTensorType>(source.getType());
+    return llvm::all_of(llvm::seq<int64_t>(dimension), [&](int64_t outer) {
+      return type.getDimSize(outer) == 1;
+    });
+  };
+  if (auto concat = source.getDefiningOp<tensor::ConcatOp>();
+      concat && outerSingle(concat.getDim()))
+    return llvm::to_vector(concat.getInputs());
+  if (auto concat = source.getDefiningOp<ggml::ConcatOp>();
+      concat && concat.getDimension() >= 0 && concat.getDimension() < 4 &&
+      outerSingle(3 - concat.getDimension()) &&
+      deriveConvertedContiguity(concat.getResult()) == ggml::Contiguity::Dense)
+    return {concat.getLhs(), concat.getRhs()};
+  return {value};
+}
+
+/// What the emitter writes for a dense span of a state written through a
+/// view of it (ggml.store): the span's rows written into the state from the
+/// row the value's offset names, one block of rows (hip.tensor_scatter) -
+/// when the span concatenates parts, the first so and the others copied into
+/// the result where they go, rather than concatenated first. The rows are the
+/// state's, or narrower ones that tile it when the span is part of a row (a
+/// speculative step's pending inputs, written into some of a cell's).
+struct StoreToHip final : OpRewritePattern<ggml::StoreOp> {
+  using OpRewritePattern::OpRewritePattern;
+
+  LogicalResult matchAndRewrite(ggml::StoreOp op,
+                                PatternRewriter &rewriter) const override {
+    auto storageType = cast<RankedTensorType>(op.getStorage().getType());
     if (!storageType.hasStaticShape() || storageType.getDimSize(0) != 1 ||
         storageType.getDimSize(1) != 1)
       return op.emitOpError("HIP lowering requires a static [rows, width] "
@@ -1532,115 +1641,163 @@ struct StoreToHip final : OpRewritePattern<ggml::StoreOp> {
         element.isIntOrFloat() ? element.getIntOrFloatBitWidth() : 0;
     std::optional<int64_t> offset =
         ggml::getShapeExprConstant(getConvertedGgmlOffset(op.getValue()));
-    const int64_t width = storageType.getDimSize(3);
-    const int64_t capacity = storageType.getDimSize(2);
-    const int64_t rowBytes = width * static_cast<int64_t>(bitWidth / 8);
-    // The value's elements: a static part, times at most one varying extent.
-    int64_t staticElements = 1;
-    int64_t dynamicDimension = -1;
-    for (int64_t dimension : llvm::seq<int64_t>(valueType.getRank())) {
-      if (!valueType.isDynamicDim(dimension)) {
-        staticElements *= valueType.getDimSize(dimension);
-        continue;
-      }
-      if (dynamicDimension >= 0)
-        return op.emitOpError("HIP lowering takes one varying extent");
-      dynamicDimension = dimension;
-    }
-    if (bitWidth == 0 || bitWidth % 8 != 0 || !offset || rowBytes <= 0 ||
-        *offset % rowBytes != 0 || staticElements % width != 0)
-      return op.emitOpError("HIP lowering requires whole rows at a fixed "
+    const int64_t elementBytes = bitWidth / 8;
+    if (bitWidth == 0 || bitWidth % 8 != 0 || !offset ||
+        *offset % elementBytes != 0)
+      return op.emitOpError("HIP lowering requires whole elements at a fixed "
                             "offset");
-    const int64_t first = *offset / rowBytes;
+    // Each part's elements: a static part, times at most one varying extent;
+    // the parts before the last static, so each begins at a fixed element.
+    SmallVector<Value> parts = storedParts(op.getValue());
+    struct Part {
+      Value value;
+      int64_t staticElements = 1;
+      int64_t dynamicDimension = -1;
+      int64_t first = 0; // its first element in the state
+    };
+    SmallVector<Part> spans;
+    int64_t next = *offset / elementBytes;
+    for (Value value : parts) {
+      auto type = cast<RankedTensorType>(value.getType());
+      if (type.getElementType() != element)
+        return op.emitOpError("HIP lowering requires the state's element type");
+      Part part{value};
+      part.first = next;
+      for (int64_t dimension : llvm::seq<int64_t>(type.getRank())) {
+        if (!type.isDynamicDim(dimension)) {
+          part.staticElements *= type.getDimSize(dimension);
+          continue;
+        }
+        if (part.dynamicDimension >= 0)
+          return op.emitOpError("HIP lowering takes one varying extent");
+        part.dynamicDimension = dimension;
+      }
+      if (!spans.empty() && spans.back().dynamicDimension >= 0)
+        return op.emitOpError("HIP lowering takes a varying extent in the "
+                              "last part only");
+      next += part.staticElements;
+      spans.push_back(part);
+    }
     FailureOr<Value> context = getHipContext(op, rewriter);
     if (failed(context))
       return failure();
     const Location loc = op.getLoc();
-    const int64_t staticRows =
-        dynamicDimension < 0 ? staticElements / width : ShapedType::kDynamic;
-    if (dynamicDimension < 0 && first + staticRows > capacity)
-      return op.emitOpError("writes rows past the state");
-    Value rows;
-    if (dynamicDimension >= 0) {
-      // extent * static elements / width rows.
-      Value extent =
-          tensor::DimOp::create(rewriter, loc, op.getValue(), dynamicDimension);
-      Value elements = arith::MulIOp::create(
-          rewriter, loc, extent,
-          arith::ConstantIndexOp::create(rewriter, loc, staticElements));
-      rows = arith::DivUIOp::create(
-          rewriter, loc, elements,
-          arith::ConstantIndexOp::create(rewriter, loc, width));
-    }
-    auto rowsType = RankedTensorType::get({staticRows, width}, element);
-    Value updates = tensor::CollapseShapeOp::create(
-        rewriter, loc,
-        RankedTensorType::get({dynamicDimension < 0 ? valueType.getNumElements()
-                                                    : ShapedType::kDynamic},
-                              element),
-        op.getValue(), SmallVector<ReassociationIndices>{{0, 1, 2, 3}});
-    SmallVector<OpFoldResult> rowsShape{
-        rows ? OpFoldResult(rows)
-             : OpFoldResult(rewriter.getIndexAttr(staticRows)),
-        rewriter.getIndexAttr(width)};
-    updates = tensor::ExpandShapeOp::create(
-        rewriter, loc, rowsType, updates,
-        SmallVector<ReassociationIndices>{{0, 1}}, rowsShape);
-    auto indicesType =
-        RankedTensorType::get({staticRows, 1}, rewriter.getI64Type());
-    Value indices;
-    if (!rows) {
-      SmallVector<int64_t> rowIndices;
-      for (int64_t row : llvm::seq<int64_t>(staticRows))
-        rowIndices.push_back(first + row);
-      indices = hip::ConstantOp::create(
-          rewriter, loc, indicesType,
-          DenseElementsAttr::get(indicesType, ArrayRef<int64_t>(rowIndices)));
-    } else {
-      // first, first + 1, ... as many as there are rows.
-      const auto scalar = [&](Value index) -> Value {
-        Value value = arith::IndexCastOp::create(rewriter, loc,
-                                                 rewriter.getI64Type(), index);
-        return tensor::FromElementsOp::create(
-            rewriter, loc, RankedTensorType::get({}, rewriter.getI64Type()),
-            ValueRange{value});
-      };
-      Value start = arith::ConstantIndexOp::create(rewriter, loc, first);
-      Value limit = arith::AddIOp::create(rewriter, loc, start, rows);
-      auto rangeType =
-          RankedTensorType::get({ShapedType::kDynamic}, rewriter.getI64Type());
-      Value init =
-          tensor::EmptyOp::create(rewriter, loc, rangeType.getShape(),
-                                  rewriter.getI64Type(), ValueRange{rows});
-      Value range =
-          hip::RangeOp::create(
-              rewriter, loc, TypeRange{rangeType}, *context, scalar(start),
-              scalar(limit),
-              scalar(arith::ConstantIndexOp::create(rewriter, loc, 1)), init)
-              ->getResult(0);
-      indices = tensor::ExpandShapeOp::create(
-          rewriter, loc, indicesType, range,
-          SmallVector<ReassociationIndices>{{0, 1}},
-          SmallVector<OpFoldResult>{OpFoldResult(rows),
-                                    rewriter.getIndexAttr(1)});
-    }
-    auto stateType = RankedTensorType::get({capacity, width}, element);
-    const SmallVector<ReassociationIndices> fold{{0, 1, 2}, {3}};
-    Value state = tensor::CollapseShapeOp::create(rewriter, loc, stateType,
-                                                  op.getStorage(), fold);
+    const int64_t stateWidth = storageType.getDimSize(3);
+    auto flatType =
+        RankedTensorType::get({storageType.getNumElements()}, element);
+    const SmallVector<ReassociationIndices> all{{0, 1, 2, 3}},
+        triple{{0, 1, 2}}, fold{{0, 1}, {2}, {3}};
     // The result at the public state type, as SET_ROWS keeps it: a state
-    // updated in place is not copied onto itself.
-    Value resultInit = bufferization::AllocTensorOp::create(
+    // updated in place is not copied onto itself. A state another store made
+    // first (llama.cpp's two stores into one cache) is written in place.
+    Value written = op.getStorage();
+    const bool storedBefore = [&] {
+      Value state = written;
+      while (Operation *producer = state.getDefiningOp()) {
+        if (!isa<ggml::ReshapeOp, tensor::ExpandShapeOp,
+                 tensor::CollapseShapeOp, tensor::ReshapeOp>(producer))
+          return true;
+        state = producer->getOperand(0);
+      }
+      return false;
+    }();
+    Value into = bufferization::AllocTensorOp::create(
         rewriter, loc, storageType, ValueRange{});
-    Value init = tensor::CollapseShapeOp::create(rewriter, loc, stateType,
-                                                 resultInit, fold);
-    Value written = hip::ScatterNDOp::create(
-                        rewriter, loc, TypeRange{stateType}, *context, state,
-                        indices, updates, init, rewriter.getStringAttr("none"))
-                        .getResultTensors()
-                        .front();
-    rewriter.replaceOpWithNewOp<tensor::ExpandShapeOp>(op, storageType, written,
-                                                       fold);
+    for (const Part &part : spans) {
+      // Rows as wide as the state's that tile the part: the state's own when
+      // the part is whole rows.
+      const int64_t width =
+          std::gcd(std::gcd(stateWidth, part.first), part.staticElements);
+      const int64_t capacity = storageType.getNumElements() / width;
+      const int64_t first = part.first / width;
+      const int64_t staticRows = part.dynamicDimension < 0
+                                     ? part.staticElements / width
+                                     : ShapedType::kDynamic;
+      if (part.dynamicDimension < 0 && first + staticRows > capacity)
+        return op.emitOpError("writes rows past the state");
+      Value rows;
+      if (part.dynamicDimension >= 0) {
+        // extent * static elements / width rows.
+        Value extent = tensor::DimOp::create(rewriter, loc, part.value,
+                                             part.dynamicDimension);
+        Value elements = arith::MulIOp::create(
+            rewriter, loc, extent,
+            arith::ConstantIndexOp::create(rewriter, loc, part.staticElements));
+        rows = arith::DivUIOp::create(
+            rewriter, loc, elements,
+            arith::ConstantIndexOp::create(rewriter, loc, width));
+      }
+      // The part as [1, rows, width], the state as [1, capacity, width]: the
+      // block written along the rows.
+      auto partType = cast<RankedTensorType>(part.value.getType());
+      SmallVector<ReassociationIndices> flatten(1);
+      for (int64_t dimension : llvm::seq<int64_t>(partType.getRank()))
+        flatten.front().push_back(dimension);
+      Value updates = tensor::CollapseShapeOp::create(
+          rewriter, loc,
+          RankedTensorType::get({part.dynamicDimension < 0
+                                     ? part.staticElements
+                                     : ShapedType::kDynamic},
+                                element),
+          part.value, flatten);
+      updates = tensor::ExpandShapeOp::create(
+          rewriter, loc, RankedTensorType::get({1, staticRows, width}, element),
+          updates, triple,
+          SmallVector<OpFoldResult>{
+              rewriter.getIndexAttr(1),
+              rows ? OpFoldResult(rows)
+                   : OpFoldResult(rewriter.getIndexAttr(staticRows)),
+              rewriter.getIndexAttr(width)});
+      // The first row, unless it is the state's first.
+      Value offsets;
+      if (first != 0 && written == op.getStorage() && !storedBefore) {
+        auto offsetsType = RankedTensorType::get({1}, rewriter.getI64Type());
+        offsets = hip::ConstantOp::create(
+            rewriter, loc, offsetsType,
+            DenseElementsAttr::get(offsetsType, ArrayRef<int64_t>{first}));
+      }
+      // The state as the rows of `width` - its own rows, or narrower ones of
+      // its elements in order - and back.
+      auto stateType = RankedTensorType::get({1, capacity, width}, element);
+      const bool ownRows = width == stateWidth;
+      const auto asRows = [&](Value value) -> Value {
+        if (ownRows)
+          return tensor::CollapseShapeOp::create(rewriter, loc, stateType,
+                                                 value, fold);
+        Value flat = tensor::CollapseShapeOp::create(rewriter, loc, flatType,
+                                                     value, all);
+        return tensor::ExpandShapeOp::create(rewriter, loc, stateType, flat,
+                                             triple);
+      };
+      // The first part written over the state into the result; the others
+      // into the result as it is, where they go.
+      Value block;
+      if (written == op.getStorage() && !storedBefore) {
+        block = hip::TensorScatterOp::create(
+                    rewriter, loc, *context, asRows(written), updates, offsets,
+                    asRows(into), rewriter.getI64IntegerAttr(1),
+                    rewriter.getBoolAttr(false))
+                    ->getResult(0);
+      } else {
+        block = tensor::InsertSliceOp::create(
+            rewriter, loc, updates, asRows(written),
+            SmallVector<OpFoldResult>{rewriter.getIndexAttr(0),
+                                      rewriter.getIndexAttr(first),
+                                      rewriter.getIndexAttr(0)},
+            tensor::getMixedSizes(rewriter, loc, updates),
+            SmallVector<OpFoldResult>(3, rewriter.getIndexAttr(1)));
+      }
+      if (ownRows) {
+        written = tensor::ExpandShapeOp::create(rewriter, loc, storageType,
+                                                block, fold);
+      } else {
+        Value flat = tensor::CollapseShapeOp::create(rewriter, loc, flatType,
+                                                     block, triple);
+        written = tensor::ExpandShapeOp::create(rewriter, loc, storageType,
+                                                flat, all);
+      }
+    }
+    rewriter.replaceOp(op, written);
     return success();
   }
 };
@@ -2760,6 +2917,10 @@ struct RopeToHip final : OpRewritePattern<ggml::RopeOp> {
 
 void populateGgmlArgsortPrefixFusionPatterns(RewritePatternSet &patterns) {
   patterns.add<FuseArgsortPrefix>(patterns.getContext());
+}
+
+void populateGgmlStoreFoldingPatterns(RewritePatternSet &patterns) {
+  patterns.add<FoldWholeStateStore>(patterns.getContext());
 }
 
 void populateGgmlComputeConversionPatterns(RewritePatternSet &patterns) {

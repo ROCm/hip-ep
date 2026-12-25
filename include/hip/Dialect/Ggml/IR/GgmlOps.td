@@ -849,13 +849,14 @@ def Ggml_ArangeOp : Ggml_Op<"arange", [Pure]> {
 }
 
 def Ggml_StoreOp : Ggml_Op<"store", [Pure, DestinationStyleOpInterface]> {
-  let summary = "A state with some of its rows replaced";
+  let summary = "A state with a span of it replaced";
   let description = [{
-    No GGML operation: what a GGML write through a view of whole rows of a
+    No GGML operation: what a GGML write through a view of a dense span of a
     state (a FILL or CPY into a view of it, as llama.cpp zeroes a recurrent
-    state's cell or keeps a step's last states) leaves the state holding.
-    `value` is the write's result, its layout the rows it covers in the
-    state's bytes; `storage` the state before.
+    state's cell, keeps a step's last states or a speculative step's pending
+    inputs) leaves the state holding. `value` is the write's result, its
+    layout the span it covers in the state's bytes; `storage` the state
+    before.
   }];
   let arguments = (ins AnyRankedTensor:$storage, AnyRankedTensor:$value);
   let results = (outs AnyRankedTensor:$result);
