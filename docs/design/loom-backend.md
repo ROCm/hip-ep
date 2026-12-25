@@ -66,7 +66,7 @@ compiled into the same kernel for every format and target at once.
 | Operators | Packed matmul (`hip.matmul_packed`): 27 GGUF block formats, F16 or F32 storage | [Operator providers](#operator-providers), then fused epilogues and further operators |
 | Targets | gfx1151 (RDNA 3.5) and gfx1201 (RDNA4), from the RDNA3 and RDNA4 recipe families | More RDNA processors: a target recipe, a toolchain target and optional schedules |
 | Frontends | GGML (`hipep_backend`, the GGML-to-HIP conversion) | ONNX `MatMulNBits` emitting the same operation |
-| Platforms | Linux | [Windows](#windows) |
+| Platforms | Linux and [Windows](#windows) | gfx1201 on Windows; the Loom GPU tests on the Windows CI runners |
 | Schedules | Built-in rules, per-target rules and generated tables in each operator's `Schedules` folder | Per-operator schedule variables when a second operator brings schedules |
 
 ## Rules every change keeps
@@ -298,6 +298,15 @@ commands and how each shipped table is generated.
 | Diff-timing | a performance change is faster | every changed point of a fixed corpus sample, base and change in alternating process order, rocprofv3 kernel times, replays for regressions |
 | Held-out set | the gain holds on shapes the change never saw | real-model shapes outside every corpus, plan and earlier set, chosen before the change is frozen, revealed after the freeze and scored once |
 
+On a gfx1151 or gfx1201, `ctest -R '^(Loom\.|PackedMatmul|HipepBackend)'` in a
+build with Loom, the GGML frontend (`HIPDNN_EP_BUILD_GGML=ON`) and TheRock
+(`build.py --therock_dist`; without it, the Loom device tests and
+`PackedMatmulLaunch` aren't registered) runs the CPU tests and the GPU tests:
+numerics, launches, routing and a GGML graph. On Windows that build also
+copies TheRock's HIP runtime next to the tests.
+`Loom.DeviceNumericsProduction` is allowed up to an hour; `-E Production`
+leaves it out.
+
 Comparisons with llama.cpp's Vulkan backend report decode (M = 1) and prefill
 (M = 128 to 512) separately, use both Vulkan builds (with and without integer
 dot products), state the numerics difference (Vulkan quantizes activations),
@@ -459,34 +468,44 @@ calls are the first step.
 
 ### Windows
 
-The backend is Linux-only today; configuration stops with
-`HIP_EP_ENABLE_LOOM requires Linux (ROCr)`. The Loom compiler itself is not the
-obstacle: ROCm/hrx-system builds its core on Windows and qualifies a
-cross-built Windows Loom SDK. The work in hip-ep:
+The backend builds and runs on Windows as well as Linux, from the same recipes
+and schedules. Windows differs in a few places:
 
-| Area | Linux-only today | Windows needs |
-|---|---|---|
-| GPU identity | `Core/DeviceTarget.cpp` and `Runtime/PackedDeviceProfile.h` read the processor and physical compute-unit count from ROCr, which the Windows HIP SDK lacks; HIP's multiprocessor count may report WGPs | a compute-unit source without ROCr, verified on gfx1151 and gfx1201 |
-| Package lookup | the compiler finds `share/hip-ep/loom` with `dladdr` | `GetModuleFileNameW` |
-| Launcher export | `wrap_packed_matmul` is not marked `HIPDNN_EP_RT_EXPORT` | the export macro, and the model linking against the runtime DLL |
-| Toolchain | `build_toolchain.py` builds on Linux only | a Windows Loom SDK at the pinned commit and `hip-loom-prepare` built on Windows |
-| Tests | GPU tests and the sweep load `grid.so` with `dlopen` and use rocprofv3 | Windows test hosts, or Linux-only tests marked so |
-| CI | the Windows workflow builds with Loom off | a Loom-enabled Windows job with a prebuilt toolchain and GPU tests on a Windows runner |
-
-The compute-unit question decides the design; the rest is porting.
+- **Toolchain.** `build_toolchain.py` has a Windows path: MSVC, TheRock's
+  Windows SDK and CMake 4.2 or newer. The
+  [Toolchain README](../../lib/Loom/Toolchain/README.md) gives the command.
+- **Compiler.** It finds its package with `GetModuleFileNameW`, passes UTF-8
+  paths and runs the tools as `.exe` files, which carry a UTF-8 code-page
+  manifest.
+- **Compute units.** The physical compute-unit count comes from HIP's
+  `hipDeviceGetDevResource` instead of ROCr, checked against
+  `multiProcessorCount`, which counts WGPs there by default; the compiler and
+  the launcher share the query (`Runtime/PackedComputeUnits.h`). It needs a HIP
+  runtime with that function, such as TheRock's 7.18, next to the program:
+  Windows loads the display driver's older runtime from System32 before
+  `PATH`, and with it models compile without Loom.
+- **Line endings.** `.gitattributes` keeps Loom's files LF on every checkout,
+  so Windows and Linux checkouts of a commit give the same toolchain and
+  package identities. A Windows checkout made before that rule refreshes its
+  Loom files once, as the Toolchain README describes.
+- **Tests and CI.** The Loom CPU and GPU tests run on Windows and pass on a
+  gfx1151; a gfx1201 hasn't run them on Windows yet. CI builds with Loom on
+  Windows (`build_loom` in `windows-build.yml`) and runs the CPU tests; the
+  GPU tests on the Windows runners are next. The tuning sweep and the Vulkan
+  benchmark use rocprofv3 and run on Linux only.
 
 ## Roadmap
 
 | Step | Delivers | Gate |
 |---|---|---|
 | Done | Packed matmul end to end: operation, admission, compile pass, image, launcher, 27 formats, gfx1151 and gfx1201, generated schedules, per-operator schedule folders | CPU tests, numerics on both GPUs, identity, held-out scores |
+| Done | Windows: toolchain, compiler, compute-unit query, tests and a CI build | the Loom CPU and GPU tests on a Windows gfx1151 |
 | 1 | Operator providers: interface, registry, generic pass; packed matmul as the first provider (in progress) | identity 100%, CPU tests, lit |
 | 2 | Shared recipe compiler in `Core`; named bindings in `hip-loom-prepare` | identity 100% |
 | 3 | General image and launcher; packed matmul migrated | identity of code objects, numerics on both GPUs |
 | 4 | First fusion (packed matmul with a residual or activation epilogue) | numerics, diff-timing, held-out |
 | 5 | Next operators from the prototype, one at a time | each operator's numerics and qualification |
 | 6 | ONNX `MatMulNBits` route | ONNX model tests |
-| 7 | Windows | the compute-unit source, then the table above |
 
 ## Decisions
 
@@ -512,5 +531,7 @@ The compute-unit question decides the design; the rest is porting.
   matmul is benchmarked against llama.cpp's Vulkan backend.
 - [Toolchain README](../../lib/Loom/Toolchain/README.md): building and pinning
   the Loom tools.
+- [ggml-backend.md](ggml-backend.md): building llama.cpp against hip-ep and
+  running models through it.
 - [The Loom skill](../../.cursor/skills/loom-backend/SKILL.md): the working
   checklist for changes, with references for recipes, schedules and validation.

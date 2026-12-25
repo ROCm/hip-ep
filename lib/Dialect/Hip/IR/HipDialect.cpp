@@ -1547,6 +1547,17 @@ LogicalResult MatmulOp::verify() {
                                 /*numInits=*/1)))
     return failure();
 
+  // A half-precision B by f32 A is widened to f32: the product is f32.
+  // Otherwise A, B and the output share their element type.
+  Type elemType = getElementTypeOrSelf(getA());
+  if (hasWidenedB()) {
+    if (!getElementTypeOrSelf(getOutput()).isF32())
+      return emitOpError("an f16 or bf16 B by an f32 A requires an f32 output");
+  } else if (getElementTypeOrSelf(getB()) != elemType ||
+             getElementTypeOrSelf(getOutput()) != elemType) {
+    return emitOpError("does not support mixed element types");
+  }
+
   return mlir::hip::verifyHipOpShape(*this, [&] {
     return mlir::hip::inferMatmulShape(
         detail::getShapeOf(getA()), detail::getShapeOf(getB()),
@@ -1795,16 +1806,39 @@ void SkipRmsNormOp::getEffects(
 // `source` and f32 scales with one entry per 32-element run of its last axis.
 // The kernels write both with the source's row stride and no bounds check,
 // and always in 32-element groups, so another block size would size a_scale
-// for fewer entries than they write.
+// for fewer entries than they write. `allowQ8_1`: the operation's lowering
+// also takes one quant_output, `source` as Q8_1 blocks.
 template <typename OpT>
-static LogicalResult verifyQuantOutputs(OpT op, Value source) {
+static LogicalResult verifyQuantOutputs(OpT op, Value source,
+                                        bool allowQ8_1 = false) {
   size_t numQuant = op.getQuantOutputs().size();
-  if (numQuant != 0 && numQuant != 2)
-    return op.emitOpError(
-               "expected 0 or 2 quant_outputs (a_quant, a_scale), got ")
+  if (numQuant > 2 || (numQuant == 1 && !allowQ8_1))
+    return op.emitOpError(allowQ8_1 ? "expected 0, 1 (Q8_1 blocks) or 2 "
+                                      "quant_outputs (a_quant, a_scale), got "
+                                    : "expected 0 or 2 quant_outputs (a_quant, "
+                                      "a_scale), got ")
            << numQuant;
   if (numQuant == 0)
     return success();
+  if (numQuant == 1) {
+    // Q8_1 blocks of 32 values (hip/kquant_abi.h) of an F32 output.
+    auto src = dyn_cast<ShapedType>(source.getType());
+    auto blocks = dyn_cast<ShapedType>(op.getQuantOutputs()[0].getType());
+    if (op.getQuantBlockSize() != 32 || !src || !src.hasRank() ||
+        src.getRank() < 1 || !src.getElementType().isF32() || !blocks ||
+        !blocks.hasRank() || !blocks.getElementType().isUnsignedInteger(8))
+      return op.emitOpError("a Q8_1 quant_output must be ui8 blocks of an "
+                            "f32 output, quant_block_size 32");
+    const int64_t width = src.getShape().back();
+    if (!ShapedType::isDynamic(width) && width % 32 != 0)
+      return op.emitOpError("Q8_1 quantized width ")
+             << width << " is not a multiple of 32";
+    if (src.hasStaticShape() && blocks.hasStaticShape() &&
+        blocks.getNumElements() != src.getNumElements() / 32 * 36)
+      return op.emitOpError("a Q8_1 quant_output must hold 36 bytes per 32 "
+                            "values of the output it quantizes");
+    return success();
+  }
   int64_t block = op.getQuantBlockSize();
   if (block != 32)
     return op.emitOpError("quant_outputs require quant_block_size 32, got ")
@@ -2312,7 +2346,7 @@ void HyperConnectionPreMixOp::getEffects(
 }
 
 LogicalResult HyperConnectionPreMixOp::verify() {
-  if (failed(verifyQuantOutputs(*this, getOutput())))
+  if (failed(verifyQuantOutputs(*this, getOutput(), /*allowQ8_1=*/true)))
     return failure();
   SmallVector<Value> dataOperands{getStreams(), getPreMix(), getOutput()};
   llvm::append_range(dataOperands, getQuantOutputs());
@@ -2555,7 +2589,7 @@ LogicalResult HyperConnectionPostMixNormOp::verify() {
     dataOperands.push_back(getStreamMix());
   dataOperands.push_back(getOutputs()[0]);
   dataOperands.push_back(getOutputs()[1]);
-  if (failed(verifyQuantOutputs(*this, getOutputs()[1])))
+  if (failed(verifyQuantOutputs(*this, getOutputs()[1], /*allowQ8_1=*/true)))
     return failure();
   llvm::append_range(dataOperands, getQuantOutputs());
   if (failed(verifyDpsComputeOp(*this, dataOperands,
@@ -4133,23 +4167,33 @@ LogicalResult MatMulNBitsGroupOp::verify() {
     return emitOpError("K and block_size must be positive");
   if (static_cast<bool>(getAQuant()) != static_cast<bool>(getAScale()))
     return emitOpError("a_quant and a_scale must be given together");
+  int64_t zpElemSize = getZpElemSize();
+  if (!getZeroPoints().empty() && zpElemSize != 1 && zpElemSize != 2)
+    return emitOpError(
+               "zp_elem_size must be 1 or 2 when zero_points are present, got ")
+           << zpElemSize;
 
-  // Packed zero points hold ceil(k_blocks * bits / 8) bytes per row, whatever
-  // their shape; member i reads rows [row_offsets[i], row_offsets[i] + N[i]).
+  // Packed uint8 zero points hold ceil(k_blocks * bits / 8) elements per row;
+  // fp16 zero points hold k_blocks elements per row. Member i reads rows
+  // [row_offsets[i], row_offsets[i] + N[i]).
   int64_t kBlocks = (getK() + getBlockSize() - 1) / getBlockSize();
-  int64_t zpRowBytes = (kBlocks * getBits() + 7) / 8;
+  int64_t zpRowElems =
+      (zpElemSize == 2) ? kBlocks : (kBlocks * getBits() + 7) / 8;
   for (auto [i, zp] : llvm::enumerate(getZeroPoints())) {
     auto type = dyn_cast<ShapedType>(zp.getType());
     if (!type || !type.hasStaticShape())
       continue;
+    if (zpElemSize == 2 && !type.getElementType().isF16())
+      return emitOpError("member ")
+             << i << " expects f16 zero_points for zp_elem_size=2";
     int64_t offset = getRowOffsets() ? (*getRowOffsets())[i] : 0;
     int64_t end = offset + cast<IntegerAttr>(nAttr[i]).getInt();
-    int64_t rows = type.getNumElements() / zpRowBytes;
+    int64_t rows = type.getNumElements() / zpRowElems;
     if (end > rows)
       return emitOpError("member ")
              << i << " reads zero-point rows [" << offset << ", " << end
-             << ") of an operand with " << rows << " rows of " << zpRowBytes
-             << " bytes";
+             << ") of an operand with " << rows << " rows of " << zpRowElems
+             << (zpElemSize == 2 ? " elements" : " bytes");
   }
 
   SmallVector<Value> dataOperands;

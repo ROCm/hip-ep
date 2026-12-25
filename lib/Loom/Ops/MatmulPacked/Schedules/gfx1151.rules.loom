@@ -24,6 +24,79 @@ template.def<@hip.packed.f32.group_row_tiles> priority(2) @hip_gfx1151_group_row
   template.return %yes : i1
 }
 
+// At M = 1 each IQ1_S or IQ1_M octet's codebook lookup serves one row, and the
+// global gather leaves the single-row kernel below its VALU bound on Strix.
+// Stage the 4 KB packed grid in workgroup memory from 256 output columns, the
+// group row tiles' boundary (hip.packed.f32.group_tile_min_columns). Below it
+// the row kernel serves every row of a narrow projection and the per-workgroup
+// staging is not repaid (N = 1 and 48 lost on halo20, N = 320 gained).
+template.decl @hip.packed.f32.row_grouped_scale_grid(%n: index) -> (i1)
+template.def<@hip.packed.f32.row_grouped_scale_grid> priority(2) @hip_gfx1151_row_grouped_scale_grid(%n: index) -> (i1) {
+  %min_columns = index.constant 256 : index
+  %wide = index.cmp uge, %n, %min_columns : index
+  template.return %wide : i1
+}
+
+func.decl @hip_iq_values4_sign_first(%grid: vector<4xi8>, %db: f32, %signs: index,
+    %lane: index) -> (vector<4xf32>)
+
+// The IQ2 and IQ3 decoders are VALU-bound at M = 1 on Strix, so they sign each
+// grid magnitude before the scale multiply (packet.loom's sign-first body,
+// one instruction fewer per weight, bitwise the same weights).
+func.def public inline @hip_iq_values4(%grid: vector<4xi8>, %db: f32, %signs: index,
+    %lane: index) -> (vector<4xf32>) {
+  %result = func.call @hip_iq_values4_sign_first(%grid, %db, %signs, %lane) : (vector<4xi8>, f32, index, index) -> (vector<4xf32>)
+  func.return %result : vector<4xf32>
+}
+
+// Pair the output columns of a single IQ1_S or IQ1_M row (rows_f32_iq_pair
+// with the staged packed grid) when the paired grid gives at least 12
+// workgroups per CU, K is at least 2048 and N is at most 152064. On Strix at
+// M = 1 the pair was 1-14% faster on every measured projection from N = 4096
+// (K 2048-14336, up to 14% on the 152064x5120 output head analog). Below 12
+// paired workgroups per CU IQ1_M lost up to 3% (N = 2560 and 2816). Wider
+// vocabulary heads (N 248320 and 262144) keep the codebook column kernel,
+// which took 0.58-0.69 of the pair's time there.
+template.decl @hip.packed.f32.grouped_scale_pair(%n: index, %k: index) -> (i1)
+template.def<@hip.packed.f32.grouped_scale_pair> priority(2) @hip_gfx1151_grouped_scale_pair(%n: index, %k: index) -> (i1) {
+  %one = index.constant 1 : index
+  %min_groups_per_cu = index.constant 12 : index
+  %min_reduction = index.constant 2048 : index
+  %max_columns = index.constant 152064 : index
+  %paired = scalar.constant true : i1
+  %groups = func.call pure @hip_iq_row_groups(%n, %paired) : (index, i1) -> (index)
+  %cus = func.call pure @hip_target_active_cus_or(%one) : (index) -> (index)
+  %minimum = index.mul %cus, %min_groups_per_cu : index
+  %enough_groups = index.cmp uge, %groups, %minimum : index
+  %long_rows = index.cmp uge, %k, %min_reduction : index
+  %measured_columns = index.cmp ule, %n, %max_columns : index
+  %shape = scalar.andi %enough_groups, %long_rows : i1
+  %use = scalar.andi %shape, %measured_columns : i1
+  template.return %use : i1
+}
+
+// Pair the output columns of a single IQ2_XS or IQ2_S row (rows_f32_iq_pair
+// with the staged sign grid) under the staged-grid decoders' rule: at least 12
+// paired workgroups per CU and K of 4096 or more. On Strix at M = 1 the pair
+// was 4-112% faster at all 20 measured projections inside the rule (N
+// 4096-152064, K 5120-53248), most at long rows, where the single-column row
+// kernel is bound by rereading the F32 activation row. Below 12 paired
+// workgroups per CU (N = 640 and 2816) it was up to 4% slower.
+template.decl @hip.packed.f32.sign_column_pair(%n: index, %k: index) -> (i1)
+template.def<@hip.packed.f32.sign_column_pair> priority(2) @hip_gfx1151_sign_column_pair(%n: index, %k: index) -> (i1) {
+  %one = index.constant 1 : index
+  %min_groups_per_cu = index.constant 12 : index
+  %min_reduction = index.constant 4096 : index
+  %paired = scalar.constant true : i1
+  %groups = func.call pure @hip_iq_row_groups(%n, %paired) : (index, i1) -> (index)
+  %cus = func.call pure @hip_target_active_cus_or(%one) : (index) -> (index)
+  %minimum = index.mul %cus, %min_groups_per_cu : index
+  %enough_groups = index.cmp uge, %groups, %minimum : index
+  %long_rows = index.cmp uge, %k, %min_reduction : index
+  %use = scalar.andi %enough_groups, %long_rows : i1
+  template.return %use : i1
+}
+
 // Two adjacent output columns per wave of a group row tile share each
 // activation load (the tiles are bound by their activation reads on Strix).
 template.decl @hip.packed.f32.group_tile_columns(%n: index, %k: index, %blocks: index) -> (index)
@@ -270,6 +343,24 @@ func.def public pure inline @hip_matmul_f32_row_tiles_over_square32(%format: ind
   func.return %limit : index
 }
 
+// The decoders and shapes of hip_gfx1151_prefill_rectangle (the decoders that
+// declare hip_decoder_qualified_f32_prefill_rectangle, 2816 to 17920 columns,
+// K >= 2048) move the table's square64 choices to the 128x64 rectangle from
+// 128 rows; other decoders and shapes get the empty range (first > last).
+// On Strix Halo, 128x64 took 0.72-0.77 of square64's time for IQ1_M at three
+// Saluki-27B table shapes (5120x6144, 5120x17408, 6144x5120, M 512-16384).
+func.def public pure inline @hip_matmul_f32_rectangle_over_square64(%format: index, %n: index, %k: index,
+    %block_elements: index, %block_bytes: index) -> (index, index) {
+  %rectangle = func.call pure @hip_gfx1151_prefill_rectangle(%format, %n, %k) : (index, index, index) -> (i1)
+  %one = index.constant 1 : index
+  %zero = index.constant 0 : index
+  %tile_rows = index.constant 128 : index
+  %any_rows = index.constant 65536 : index
+  %first = scf.select %rectangle, %tile_rows, %one : index
+  %last = scf.select %rectangle, %any_rows, %zero : index
+  func.return %first, %last : index, index
+}
+
 // Decoders that read native blocks: no codebook (staged, sign or grouped
 // scale) and no block header the WMMA cores cache. The FP16 prefill tiles
 // below measured faster for all of them; codebook and cached-header
@@ -417,12 +508,17 @@ func.def pure inline @hip_gfx1151_prefill_rectangle(%format: index, %n: index, %
 // schedule reduces decoded-weight staging on these measured projections.
 // The command program handles wide and square selections separately.
 // The decoders that declare hip_decoder_qualified_f32_prefill_rectangle
-// (IQ2_XS, IQ2_XXS, IQ3_S, IQ3_XXS, Q8_0) take it on every projection from
-// 2816 to 17920 columns with a 2048-element reduction or longer. Output heads
-// above 17920 columns were not measured. On Strix at M 128-512 it was
-// 1.29-1.37x faster than the 64-wide square (median per decoder, 1.01-1.48)
-// and 1.12-1.18x faster than the wide tile (0.98-1.52) on five corpus shapes
-// from 2816x8192 to 17920x5120.
+// (Q4_0, Q4_1, IQ1_S, IQ1_M, IQ2_S, IQ2_XS, IQ2_XXS, IQ3_S, IQ3_XXS, Q8_0) take
+// it on every projection from 2816 to 17920 columns with a 2048-element
+// reduction or longer. Output heads above 17920 columns were not measured. On Strix at
+// M 128-512 it was 1.29-1.37x faster than the 64-wide square (median per
+// decoder, 0.97-1.48) and 1.07-1.18x faster than the wide tile (0.93-1.52)
+// on five corpus shapes from 2816x8192 to 17920x5120.
+// Q4_0 was 1.22x faster than the 64-wide square (geomean of 26 points,
+// 0.98-1.39) on eight projections from 4096x2048 to 17408x5120 at M
+// 128-16384 (forced layouts, 5 samples); the one loss was 5120x17408 at M 128.
+// Q4_1 was 1.21x faster (geomean of 23 points, 0.98-1.37) on nine
+// projections from 4096x2048 to 17408x5120, with the same loss.
 func.def public pure inline @hip_matmul_f32_rectangle(%format: index, %n: index, %k: index, %block_elements: index, %block_bytes: index) -> (i1) {
   %hidden = index.constant 5120 : index
   %intermediate = index.constant 17408 : index
@@ -471,26 +567,30 @@ func.def public pure inline @hip_matmul_f32_short_square(%format: index, %n: ind
   func.return %eligible : i1
 }
 
-// Pair output columns on the FFN and QKV-input projections, where paired
-// resident rows measured faster for every decoder whose codebook the row
-// kernel stages (the command launches the pair only for those, and only for a
-// single row; from two rows the codebook batch runs). The command program
-// retains the M16 WMMA cutoff and the plain F32 route.
+func.decl pure @hip_iq_row_groups(%n: index, %paired: i1) -> (index)
+func.decl pure @hip_target_active_cus_or(%fallback: index) -> (index)
+
+// Pair output columns (rows_f32_iq_pair) for the decoders whose codebook the
+// row kernel stages (the command launches the pair only for those, and only
+// for a single row; from two rows the codebook batch runs). Two columns per
+// wave share each activation load and halve the workgroups. On Strix at M = 1
+// the pair was 2-10% faster than one column per wave for IQ2_XXS, IQ3_XXS and
+// IQ3_S from N = 4096 (at least 12 paired workgroups per CU on 40 CUs) with K
+// of 4096 or more. It lost up to 5% at N = 2816 (about 9 per CU), and IQ3_S
+// lost 2% at K = 2048. The command program retains the M16 WMMA cutoff and the
+// plain F32 route.
 func.def public pure inline @hip_matmul_f32_iq_pair(%format: index, %n: index, %k: index) -> (i1) {
-  %hidden = index.constant 5120 : index
-  %intermediate = index.constant 17408 : index
-  %qkv = index.constant 10240 : index
-  %n_hidden = index.cmp eq, %n, %hidden : index
-  %k_hidden = index.cmp eq, %k, %hidden : index
-  %n_intermediate = index.cmp eq, %n, %intermediate : index
-  %k_intermediate = index.cmp eq, %k, %intermediate : index
-  %up = scalar.andi %n_intermediate, %k_hidden : i1
-  %down = scalar.andi %n_hidden, %k_intermediate : i1
-  %ffn = scalar.ori %up, %down : i1
-  %n_qkv = index.cmp eq, %n, %qkv : index
-  %qkv_input = scalar.andi %n_qkv, %k_hidden : i1
-  %paired = scalar.ori %ffn, %qkv_input : i1
-  func.return %paired : i1
+  %one = index.constant 1 : index
+  %min_groups_per_cu = index.constant 12 : index
+  %min_reduction = index.constant 4096 : index
+  %paired = scalar.constant true : i1
+  %groups = func.call pure @hip_iq_row_groups(%n, %paired) : (index, i1) -> (index)
+  %cus = func.call pure @hip_target_active_cus_or(%one) : (index) -> (index)
+  %minimum = index.mul %cus, %min_groups_per_cu : index
+  %enough_groups = index.cmp uge, %groups, %minimum : index
+  %long_rows = index.cmp uge, %k, %min_reduction : index
+  %use = scalar.andi %enough_groups, %long_rows : i1
+  func.return %use : i1
 }
 
 
@@ -498,6 +598,17 @@ func.def public pure inline @hip_matmul_f32_iq_pair(%format: index, %n: index, %
 func.def public pure inline @hip_matmul_f32_wide_decoder(%format: index) -> (i1) {
   %wide = func.call pure @hip_decoder_wide_tile(%format) : (index) -> (i1)
   func.return %wide : i1
+}
+
+// Decoders that declare both the wide tile and the prefill rectangle keep the
+// rectangle on its projections (hip_gfx1151_prefill_rectangle). For Q4_0, the
+// only such decoder, the 128x64 tile was 1.25x faster than the wide tile
+// (geomean of 20 points at M 512-16384 on the eight projections measured at
+// hip_matmul_f32_rectangle): 1.17-1.51x at 19, and within noise (0.99) at
+// 8192x2048 M 512.
+func.def public pure inline @hip_matmul_f32_rectangle_over_wide(%format: index, %n: index, %k: index) -> (i1) {
+  %rectangle = func.call pure @hip_gfx1151_prefill_rectangle(%format, %n, %k) : (index, index, index) -> (i1)
+  func.return %rectangle : i1
 }
 
 // The 128x64 F32 tile reuses one decoded block scale across a block's eight

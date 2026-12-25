@@ -16,11 +16,11 @@
 # value-range, -inf bias and argument-contract cases. Inputs and the CPU
 # reference are generated in-process -- no python, no data files.
 #
-# The Winograd instances exist for gfx1151 (and gfx12): as in the production
-# build, a gfx1151 or gfx11-generic OFFLOAD compiles the instance units for
-# gfx1151 alone, a gfx12 OFFLOAD for its own arch, and any other OFFLOAD
-# builds the entry point without instances. The test prints SKIP on a GPU
-# without instances.
+# The Winograd instances exist for gfx1151 (and gfx1170-gfx1172, gfx12): as in
+# the production build, a gfx1151 or gfx11-generic OFFLOAD compiles the instance
+# units for gfx1151 alone, a gfx1170-gfx1172, gfx11-7-generic or gfx12 OFFLOAD
+# for its own arch, and any other OFFLOAD builds the entry point without
+# instances. The test prints SKIP on a GPU without instances.
 # ============================================================
 
 ifeq ($(OS),Windows_NT)
@@ -66,7 +66,7 @@ ifneq ($(filter gfx1151 gfx11-generic,$(ARCH)),)
     WINOGRAD_DEFINES   := -DHIP_WINOGRAD_DEVICE_ENABLED=1 -DHIP_WINOGRAD_DEVICE_GFX11=1
     ENTRY_DEFINES      :=
     WINOGRAD_INSTANCES := nw4 nw8
-else ifneq ($(filter gfx12-generic gfx1200 gfx1201,$(ARCH)),)
+else ifneq ($(filter gfx1170 gfx1171 gfx1172 gfx11-7-generic gfx12-generic gfx1200 gfx1201,$(ARCH)),)
     WINOGRAD_OFFLOAD   := $(OFFLOAD)
     WINOGRAD_DEFINES   := -DHIP_WINOGRAD_DEVICE_ENABLED=1 -DHIP_WINOGRAD_DEVICE_GFX11=0
     ENTRY_DEFINES      :=

@@ -239,6 +239,25 @@ void rocMlirAutotuneBenchmarkFromEnv(AutotuneBenchmark &out);
 // --enable-nearest-config turns it on for that run.
 bool rocMlirNearestConfigFromEnv();
 
+// The order in which a rocMLIR kernel stores the dimensions of its fused
+// result, fastest first, e.g. "1,3,2" -- but only when that is NOT the
+// result's own row-major order, i.e. when a transpose was fused into the
+// output. Empty for a row-major store, and for any store path this cannot
+// read (it must be a chain of rock.transform views over a static shape).
+//
+// rocMLIR's tuning problem string does not describe the output layout, so a
+// conv with and without a fused output transpose share one problem-cache row
+// although their best tiles differ (the best tile of one store order can be
+// much slower than the default for the other). The autotuner appends
+// " -outputOrder=<this>" to the problem string when it is not empty.
+std::string rocMlirOutputOrder(ModuleOp module);
+
+// The problem-cache key of \p module: rocMLIR's tuning problem string plus
+// " -outputOrder=..." when rocMlirOutputOrder is not empty. Failure when
+// rocMLIR cannot describe the problem.
+LogicalResult rocMlirProblemKey(ModuleOp module,
+                                llvm::SmallVectorImpl<char> &key);
+
 } // namespace hip
 } // namespace mlir
 

@@ -1,0 +1,189 @@
+##
+## Copyright (C) 2026 Advanced Micro Devices, Inc. All rights reserved.
+## Licensed under the MIT License.
+##
+name: Windows Build (Loom)
+
+# The Loom compiler backend (lib/Loom) on Windows, off by default: a tree with
+# HIP_EP_ENABLE_LOOM and the GGML frontend, like linux-build.yml's
+# build-linux-loom. windows-build.yml calls it when build-required.yml's loom
+# output is true. The Loom toolchain (lib/Loom/Toolchain/build_toolchain.py)
+# is cached under a key of everything it is built from, so most runs only
+# restore it. build.py then builds hip-ep and runs the lit suite and the CPU
+# tests, which include Loom.*; the GPU tests exit 77 (skipped) on this
+# GPU-less runner.
+
+on:
+  workflow_call:
+    inputs:
+      llvm_cache_key:
+        description: Cache key of the prebuilt LLVM/MLIR/LLD install prefix.
+        required: true
+        type: string
+      ort_cache_key:
+        description: Cache key of the prebuilt ONNX Runtime install prefix.
+        required: true
+        type: string
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: windows-2022
+    env:
+      # ilammy/msvc-dev-cmd and mozilla-actions/sccache-action have no
+      # Node.js 24 releases yet; allow Node.js 20 until they are updated.
+      ACTIONS_ALLOW_USE_UNSECURE_NODE_VERSION: "true"
+      HIP_ARCHITECTURES: "gfx11-generic;gfx11-7-generic;gfx12-generic"
+      SCCACHE_CACHE_SIZE: "512M"
+    steps:
+      - name: Checkout
+        uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        with:
+          submodules: false
+          fetch-depth: 1
+          show-progress: false
+
+      - name: Download llvm-install
+        uses: actions/download-artifact@v4
+        with:
+          name: ${{ inputs.llvm_cache_key }}
+          path: ${{ runner.workspace }}/llvm-install
+
+      - name: Restore ort-install
+        id: restore-ort
+        uses: actions/cache/restore@9255dc7a253b0ccc959486e2bca901246202afeb # v5.0.1
+        with:
+          path: ${{ runner.workspace }}/ort-install
+          key: ${{ inputs.ort_cache_key }}
+
+      - name: Download ort-install
+        if: steps.restore-ort.outputs.cache-hit != 'true'
+        uses: actions/download-artifact@v4
+        with:
+          name: ${{ inputs.ort_cache_key }}
+          path: ${{ runner.workspace }}/ort-install
+
+      - name: Setup Python 3.14
+        uses: actions/setup-python@e797f83bcb11b83ae66e0230d6156d7c80228e7c # v6.0.0
+        with:
+          python-version: "3.14"
+
+      # hrx-system needs CMake 4.2 or newer on Windows; pip's cmake goes into
+      # an environment of its own so only the toolchain build uses it.
+      - name: Install pip dependencies
+        shell: bash
+        run: |
+          set -euo pipefail
+          pip install lit requests numpy
+          venv="$(cygpath -u "$RUNNER_TEMP")/cmake4"
+          python -m venv "$venv"
+          "$venv/Scripts/python" -m pip install cmake==4.4.4
+          echo "CMAKE4_BIN=$venv/Scripts" >> "$GITHUB_ENV"
+
+      - name: Setup MSVC environment
+        uses: ilammy/msvc-dev-cmd@0b201ec74fa43914dc39ae48a89fd1d8cb592756 # v1.13.0
+
+      # Restores windows-build-real.yml's cache; only that job saves it.
+      - name: Prepare sccache local cache
+        shell: bash
+        run: echo "SCCACHE_DIR=${{ runner.workspace }}/sccache-dir" >> "$GITHUB_ENV"
+
+      - name: Restore sccache directory
+        uses: actions/cache/restore@9255dc7a253b0ccc959486e2bca901246202afeb # v5.0.1
+        with:
+          path: ${{ runner.workspace }}/sccache-dir
+          key: sccache-windows-real-v2-loom
+          restore-keys: |
+            sccache-windows-real-v2-
+
+      - name: Setup sccache
+        uses: mozilla-actions/sccache-action@v0.0.9
+
+      # The toolchain build needs TheRock's headers before the tree is
+      # configured, so fetch the SDK cmake/deps.cmake would download (the
+      # therock_windows pin in cmake/deps.txt) and give it to both.
+      - name: Download TheRock
+        shell: bash
+        run: |
+          set -euo pipefail
+          if ! pin=$(grep '^therock_windows;' cmake/deps.txt); then
+            echo "::error::cmake/deps.txt has no therock_windows pin"
+            exit 1
+          fi
+          IFS=';' read -r _ url base <<< "$pin"
+          # POSIX paths for curl and tar (tar reads "D:" as a host name).
+          sdk="$(cygpath -u "${{ runner.workspace }}")/therock"
+          archive="$(cygpath -u "$RUNNER_TEMP")/$base.tar.gz"
+          curl -fsSL --retry 3 -o "$archive" "$url/$base.tar.gz"
+          mkdir -p "$sdk"
+          tar -xzf "$archive" -C "$sdk"
+          rm "$archive"
+          echo "THEROCK_SDK=$(cygpath -m "$sdk")/rocm" >> "$GITHUB_ENV"
+          echo "THEROCK_PIN=$base" >> "$GITHUB_ENV"
+
+      # Configuration checks that the checkout is at the gitlink's commit, so
+      # the submodule is needed even when the toolchain comes from the cache.
+      - name: Initialize the Loom compiler source
+        shell: bash
+        run: git submodule update --init --depth 1 -- third_party/hrx-system
+
+      # The tools depend on the hrx-system commit, the builder and the
+      # hip-loom-prepare sources it builds, and the SDK headers.
+      - name: Compute the Loom toolchain key
+        id: toolchain-key
+        shell: bash
+        run: |
+          set -euo pipefail
+          pin=$(git rev-parse HEAD:third_party/hrx-system)
+          builder=$(git rev-parse HEAD:lib/Loom/Toolchain/build_toolchain.py)
+          prepare=$(git rev-parse HEAD:lib/Loom/Tools/prepare)
+          echo "value=loom-toolchain-windows-msvc-$pin-$builder-$prepare-$THEROCK_PIN" >> "$GITHUB_OUTPUT"
+
+      - name: Restore the Loom toolchain
+        id: restore-toolchain
+        uses: actions/cache/restore@9255dc7a253b0ccc959486e2bca901246202afeb # v5.0.1
+        with:
+          path: ${{ runner.workspace }}/loom-tools
+          key: ${{ steps.toolchain-key.outputs.value }}
+
+      - name: Build the Loom toolchain
+        if: steps.restore-toolchain.outputs.cache-hit != 'true'
+        shell: bash
+        run: |
+          set -euo pipefail
+          PATH="$CMAKE4_BIN:$PATH" python lib/Loom/Toolchain/build_toolchain.py \
+            --work "${{ runner.workspace }}/loom-toolchain" \
+            --prefix "${{ runner.workspace }}/loom-tools" \
+            --jobs "$NUMBER_OF_PROCESSORS" -- \
+            -DCMAKE_C_COMPILER=cl.exe \
+            -DCMAKE_CXX_COMPILER=cl.exe \
+            -DCMAKE_C_COMPILER_LAUNCHER=sccache \
+            -DCMAKE_CXX_COMPILER_LAUNCHER=sccache \
+            "-DIREE_ROCM_PATH=$THEROCK_SDK"
+
+      - name: Save the Loom toolchain
+        if: steps.restore-toolchain.outputs.cache-hit != 'true' && github.event_name == 'push' && github.ref == 'refs/heads/main'
+        uses: actions/cache/save@9255dc7a253b0ccc959486e2bca901246202afeb # v5.0.1
+        with:
+          path: ${{ runner.workspace }}/loom-tools
+          key: ${{ steps.toolchain-key.outputs.value }}
+
+      - name: Build and test with the Loom backend
+        shell: bash
+        run: |
+          set -euo pipefail
+          sccache --zero-stats
+          trap 'sccache --show-stats' EXIT
+          python build.py \
+            --config Release \
+            --cmake_generator Ninja \
+            --hip_arch "${{ env.HIP_ARCHITECTURES }}" \
+            --cmake_prefix_path "${{ runner.workspace }}/ort-install;${{ runner.workspace }}/llvm-install" \
+            --therock_dist "$THEROCK_SDK" \
+            --skip_wheel \
+            --cmake_extra_defines CMAKE_DISABLE_FIND_PACKAGE_OpenSSL=ON \
+            --cmake_extra_defines HIP_EP_ENABLE_LOOM=ON \
+            --cmake_extra_defines "HIP_EP_LOOM_TOOLCHAIN=${{ runner.workspace }}/loom-tools" \
+            --cmake_extra_defines HIPDNN_EP_BUILD_GGML=ON

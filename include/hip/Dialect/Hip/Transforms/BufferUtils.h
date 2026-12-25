@@ -21,6 +21,10 @@
 namespace mlir {
 namespace hip {
 
+/// Keep local packing, interprocedural planning and verification on the same
+/// set of alias edges, including when the passes run independently.
+void registerBufferViewFlowModels(DialectRegistry &registry);
+
 /// Whether static strides describe one flat run. Unit dimensions span no
 /// distance, so their strides do not affect contiguity.
 inline bool isContiguousRowMajor(ArrayRef<int64_t> shape,

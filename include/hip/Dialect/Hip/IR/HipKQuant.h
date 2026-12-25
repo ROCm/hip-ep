@@ -10,6 +10,9 @@
 #define HIP_DIALECT_IR_HIPKQUANT_H
 
 #include "hip/kquant_abi.h"
+#include "hip/token_major_gqa_abi.h"
+
+#define HIP_HAS_GGML_DENSE_MATMUL 1
 
 #include "llvm/ADT/StringRef.h"
 #include "llvm/Support/MathExtras.h"
@@ -132,24 +135,48 @@ inline std::optional<int64_t> getGluActivationId(llvm::StringRef activation) {
   return std::nullopt;
 }
 
-} // namespace kquant
+/// The rows up to which a product's quantized output that only projections
+/// with its F32 values read is written (`quantized_rows`), and past which
+/// those projections read the values instead (`activation_values`): a decode
+/// step's few rows take the decode kernels, a prompt's MMQ's, which quantize
+/// F32 rows themselves.
+inline constexpr int64_t kQuantizedOutputRows = 8;
 
-/// The head dimensions hip.token_major_gqa has a kernel for
-/// (hip_token_major_gqa_head_dimension_valid in hip_custom_kernels.h).
-inline constexpr bool isTokenMajorGqaHeadDimension(int64_t headDimension) {
-  return headDimension == 40 || headDimension == 64 || headDimension == 72 ||
-         headDimension == 80 || headDimension == 96 || headDimension == 112 ||
-         headDimension == 128 || headDimension == 256 || headDimension == 512;
+/// The kernels' identifier (hip_kquant_quantize_input_t) of
+/// hip.quantize_q8_1's input_activation: "none", "silu" or "relu_sqr".
+inline std::optional<int64_t>
+getQuantizeActivationId(llvm::StringRef activation) {
+  if (activation == "none")
+    return HIP_KQUANT_QUANTIZE_INPUT_NONE;
+  if (activation == "silu")
+    return HIP_KQUANT_QUANTIZE_INPUT_SILU;
+  if (activation == "relu_sqr")
+    return HIP_KQUANT_QUANTIZE_INPUT_RELU_SQR;
+  return std::nullopt;
 }
 
-/// The key and value widths it has one for
-/// (hip_token_major_gqa_dimensions_valid): alike, or a latent attention's
-/// 320-wide keys and 256-wide values.
-inline constexpr bool isTokenMajorGqaDimensions(int64_t headDimension,
-                                                int64_t valueDimension) {
-  return valueDimension == headDimension
-             ? isTokenMajorGqaHeadDimension(headDimension)
-             : headDimension == 320 && valueDimension == 256;
+/// The kernels' identifier (hip_kquant_quantize_gate_t) of
+/// hip.quantize_q8_1's gate_activation: "none" or "sigmoid".
+inline std::optional<int64_t> getQuantizeGateId(llvm::StringRef activation) {
+  if (activation == "none")
+    return HIP_KQUANT_QUANTIZE_GATE_NONE;
+  if (activation == "sigmoid")
+    return HIP_KQUANT_QUANTIZE_GATE_SIGMOID;
+  return std::nullopt;
+}
+
+} // namespace kquant
+
+/// The key and value widths hip.token_major_gqa has a kernel for
+/// (hip/token_major_gqa_abi.h).
+inline bool isTokenMajorGqaDimensions(int64_t headDimension,
+                                      int64_t valueDimension) {
+  return hip_token_major_gqa_widths_valid(headDimension, valueDimension);
+}
+
+/// And keys `headDimension` wide over a cache of `capacity` rows.
+inline bool isTokenMajorGqaCapacity(int64_t headDimension, int64_t capacity) {
+  return hip_token_major_gqa_capacity_valid(headDimension, capacity);
 }
 
 } // namespace mlir::hip
