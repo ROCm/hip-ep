@@ -382,8 +382,10 @@ weight as stored - an f16 or bf16 one widened by the product - marked
 (`ggml.model_weight`). Such a product, and any of a half-precision B by f32
 rows, takes `wrap_dense_weight_matmul`; every other `hip.matmul` takes
 hipBLASLt as before. A decode step's few rows read each matrix as stored
-(`hip_ggml_gemv`, a matrix a batch), a prompt's rows by a matrix of at most 8
-outputs one kernel that reads the rows in order (`hip_ggml_narrow_matmul`),
+(`hip_ggml_gemv`, a matrix a batch; up to sixteen rows - a speculative
+step's - by a matrix of at most 256 outputs, a router's), a prompt's rows by a
+matrix of at most 8 outputs one kernel that reads the rows in order
+(`hip_ggml_narrow_matmul`),
 many rows by an f16 weight hipBLASLt's f16 product of rows scaled into f16's
 range, and the rest hipBLASLt, a half-precision weight widened into the
 runtime's scratch first. A constant f32 weight is read by the GEMV as a bf16
