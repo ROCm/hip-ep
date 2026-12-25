@@ -107,7 +107,7 @@ Choose the smallest mechanism that matches the operation's semantics:
 | Gather/GatherND/GatherElements | Gather-specific helpers or thunks |
 | OneHot, Compress, TopK | Dedicated reification thunks |
 | Pad, Tile, Expand, Range | Fold-or-bail helpers with fallback to DPS-init shape |
-| Slice | Ranked results fold or fall back to the DPS-init shape. An unranked result gets a rank and an exact extent; see [Slice](#slice) |
+| Slice | Ranked results fold or use an exact view when SliceToHip resolves the extent. Unranked results get rank/exact extent; see [Slice](#slice) |
 | MatMul/Gemm/MatMulNBits | Dedicated shape logic based on operand dimensions and attributes |
 | Attention or normalization with multiple destinations | One shape vector per DPS init unless an op supplies a dedicated thunk |
 | Convolution, pooling, or resize with converter-computed destinations | DPS-init shape, with semantic validity handled by conversion or verification |
@@ -115,13 +115,27 @@ Choose the smallest mechanism that matches the operation's semantics:
 
 ### Slice
 
-`Slice` keeps the data rank. A ranked result uses the fold-or-bail path: constant positive steps become `tensor.extract_slice`, and any other `hip.slice` reports its DPS-init shape. A zero length on that path keeps the data dimension as capacity. The init is the allocation, and `FixLoopAccumulatorOffset` appends into a `Slice(x, k, k, axis)` seed on that assumption.
+`Slice` keeps the data rank. A ranked result uses the fold-or-bail path:
+constant positive steps on static sliced axes become `tensor.extract_slice`.
+For a dynamic sliced axis, `SliceToHip` uses `hip.slice`; whenever it resolves
+the bounds through host arithmetic or readback, it adds a
+`tensor.extract_slice` view with the exact logical extent. The `hip.slice` init
+may retain the input dimension as backing capacity when that extent is zero,
+but consumers see the view's logical shape. If the bounds cannot be resolved,
+the existing DPS-init upper-bound fallback remains.
 
-An unranked result has no declared shape, so the destination size would be the only shape consumers see. `SliceToHip` gives it the data rank and an exact extent:
+The exception is the canonical `Slice(x, k, k, axis)` loop accumulator seed:
+its init is the allocation, and `FixLoopAccumulatorOffset` appends into it on
+that assumption, so the capacity-shaped result is preserved.
+
+An unranked result has no declared shape, so the destination size would be the
+only shape consumers see. `SliceToHip` gives it the data rank and an exact
+extent:
 
 - axes and steps must be constant, steps must be positive, and starts and ends must be integer vectors with one entry per axis;
 - a bound that host arithmetic cannot resolve is read back from the device;
-- a runtime length that can be zero still allocates the data dimension, and a `tensor.extract_slice` of the exact length is the value consumers see;
+- a runtime length that can be zero still allocates the data dimension, and a
+  `tensor.extract_slice` of the exact length is the value consumers see;
 - `Slice(x, k, k, axis)`, with one SSA value for both bounds, is empty at compile time and lowers to a bare `tensor.empty` with no `hip.slice`.
 
 An unranked result is never the accumulator seed that needs capacity: `hip.loop` requires a ranked `v_init`, and loop outlining runs before ONNX-to-HIP conversion. A scan loop lowers to `scf.while` in the parent function, where an exact empty seed is correct.
