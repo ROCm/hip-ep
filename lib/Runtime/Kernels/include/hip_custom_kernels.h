@@ -1247,7 +1247,10 @@ HIP_KERNEL_API int hip_softplus(
  *                        [max_seq, rotary_dim/2] indexed by position_ids[b,s].
  *                        position_ids == NULL: precomputed
  *                        [batch, seq_len, rotary_dim/2] indexed by the flat
- *                        token position b*seq+s.
+ *                        token position b*seq+s, or broadcast from
+ *                        [1, seq_len, rotary_dim/2] (max_seq_len == seq_len)
+ *                        or [1, 1, rotary_dim/2] (max_seq_len == 1). Any
+ *                        other max_seq_len returns -1 without launching.
  *   sin_cache          - GPU pointer, same shape convention as cos_cache
  *   output             - GPU pointer (same shape/layout as input)
  *   batch_size         - batch dimension
@@ -1255,7 +1258,8 @@ HIP_KERNEL_API int hip_softplus(
  *   num_heads          - number of attention heads
  *   head_dim           - dimension per head (>= rotary_dim)
  *   rotary_dim         - number of dimensions to rotate (<= head_dim)
- *   max_seq_len        - max sequence length in cos/sin cache (for bounds clamping)
+ *   max_seq_len        - rows in the cos/sin cache: the clamp bound with
+ *                        position_ids, the broadcast form without
  *   interleaved        - 0 = half-rotated, 1 = interleaved
  *   element_size_bytes - 2 for fp16, 4 for fp32
  *   is_bnsh            - layout flag, see input above (0 = BSNH/3D, 1 = BNSH)

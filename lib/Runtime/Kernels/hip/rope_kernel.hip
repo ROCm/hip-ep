@@ -86,14 +86,21 @@ static __device__ __forceinline__ int rope_base_offset(
 //                          position_ids[b, s], clamped to the table bounds.
 //   position_ids == null : cos/sin are already position-expanded to
 //                          [batch, seq, half] (native ai.onnx RotaryEmbedding
-//                          without position_ids). Element (b, s, *) lives at
-//                          flat offset (b*seq+s)*half, so the row index is
-//                          simply b*seq+s and no clamp is needed (it is always
-//                          < batch*seq = the number of rows).
+//                          without position_ids), or broadcast to it from
+//                          [1, seq, half] or [1, 1, half]. max_seq_len is the
+//                          number of rows: 1 serves every token, seq_len
+//                          serves every batch, and batch*seq gives token
+//                          (b, s) the row b*seq+s. The runtime wrapper
+//                          refuses any other row count.
 static __device__ __forceinline__ int rope_resolve_pos(
     const int64_t* position_ids, int b, int s, int seq_len, int max_seq_len) {
-  if (!position_ids)
+  if (!position_ids) {
+    if (max_seq_len == 1)
+      return 0;
+    if (max_seq_len == seq_len)
+      return s;
     return b * seq_len + s;
+  }
   int64_t pos_raw = position_ids[b * seq_len + s];
   return static_cast<int>(pos_raw < 0 ? 0 :
              (pos_raw >= max_seq_len ? max_seq_len - 1 : pos_raw));
@@ -379,6 +386,17 @@ extern "C" int hip_rope_forward(
   // them by the flat token position instead of looking up position_ids.
   if (!input || !cos_cache || !sin_cache || !output) {
     fprintf(stderr, "hip_rope_forward: null pointer argument\n");
+    return -1;
+  }
+  // Without position_ids a token's row comes from the row count alone (see
+  // rope_resolve_pos); any other count would index past the table.
+  if (!position_ids && max_seq_len_i64 != 1 && max_seq_len_i64 != seq_len &&
+      max_seq_len_i64 != batch_size * seq_len) {
+    fprintf(stderr,
+            "hip_rope_forward: %lld cos/sin rows for batch=%lld, seq=%lld "
+            "without position_ids (expected 1, seq or batch*seq)\n",
+            (long long)max_seq_len_i64, (long long)batch_size,
+            (long long)seq_len);
     return -1;
   }
 
