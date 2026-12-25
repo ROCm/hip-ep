@@ -53,6 +53,9 @@ until reuse. A slower moving average also contributes when the pool's
 slots per layer exceed twice that layer's average distinct demand.
 An expert used only by a rejected draft still contributes to the history.
 The predictor needs neither phase labels nor acceptance feedback.
+It reuses a layer's estimates until the next visit or a change in the
+pressure threshold. Victim selection checks the live slot map and keeps
+only as many candidates as there are slots to evict.
 See the [MoE-Infinity LCNU
 study](https://github.com/EfficientMoE/MoE-Infinity/blob/a306c25df26f0669d3d3636cf1e417e48bf057c1/benchmarks/cache_simulator/research/decode_policy_study.md#4-lcnu-layer-cycle-next-use).
 

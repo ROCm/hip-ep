@@ -1153,16 +1153,8 @@ int prepareSlots(PrepareCtx *ctx, void *d_expert_indices, void *d_order_ids,
   // Record per-row routing before the indices are rewritten to GPU slots.
   c->eviction->observe(node, num_tokens, k, c->host_idx);
   const size_t evictions = missing - std::min(missing, pool.free_slots.size());
-  // Reclaim can merge pools. Count their current members directly because
-  // the Windows JIT cannot resolve the MSVC helper used by std::count.
-  int64_t pool_layers = 0;
-  for (int pool_id : c->node_pool) {
-    if (pool_id == c->node_pool[node]) {
-      ++pool_layers;
-    }
-  }
-  if (!c->eviction->selectVictims(node, pool_layers, pool.owner, c->demanded,
-                                  evictions, c->victims)) {
+  if (!c->eviction->selectVictims(node, pool.slots, c->node_pool, c->key_slot,
+                                  c->demanded, evictions, c->victims)) {
     fprintf(stderr, "[QMoE offload] no free slot for node %lld\n",
             (long long)node);
     return -1;

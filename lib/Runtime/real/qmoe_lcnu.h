@@ -15,15 +15,22 @@
 namespace hipdnn_ep {
 
 // Row-aware variant of Layer-Cycle Next-Use (LCNU) from MoE-Infinity.
-// The caller owns the slots and passes one pool at a time. Expert keys are
+// The caller owns the slots and supplies both live maps. Expert keys are
 // layer * experts_per_layer + expert.
 class QMoELayerCycleNextUse {
+  struct Score {
+    double cycles;
+    int64_t key;
+  };
+
   struct Layer {
     uint64_t visits = 0;
     uint64_t rows = 0;
     uint64_t total_demand = 0;
     int64_t distinct = 0;
     int64_t top_k = 1;
+    bool use_medium = false;
+    std::vector<Score> scores;
   };
 
   struct History {
@@ -33,17 +40,17 @@ class QMoELayerCycleNextUse {
     int64_t copies = 0;
     double ema = 0.0;
     double medium = 0.0;
-
-    // Other layers revisit this slot without changing its reuse estimate.
-    uint64_t scored_visit = 0;
-    bool used_medium = false;
-    double cycles = 0.0;
   };
 
   struct Candidate {
     double distance;
     int64_t key;
     int32_t slot;
+
+    bool operator<(const Candidate &other) const {
+      return distance != other.distance ? distance > other.distance
+                                        : key < other.key;
+    }
   };
 
   static constexpr double kAlpha = 0.3;
@@ -68,6 +75,7 @@ class QMoELayerCycleNextUse {
   int64_t experts_;
   std::vector<Layer> stats_;
   std::vector<History> history_;
+  std::vector<int64_t> score_keys_;
   std::vector<Candidate> candidates_;
 
   static Decay decay(uint64_t visits) {
@@ -79,12 +87,9 @@ class QMoELayerCycleNextUse {
   }
 
   // Estimate the number of unsuccessful cycles before the next use.
-  double expectedCycles(History &h, const Layer &layer, bool use_medium) const {
+  double expectedCycles(const History &h, const Layer &layer) const {
     if (h.last_visit == 0) {
       return 1.0 / prior(layer.top_k) - 1.0;
-    }
-    if (h.scored_visit == layer.visits && h.used_medium == use_medium) {
-      return h.cycles;
     }
 
     // Smooth the per-row rate with four rows of uniform routing. Scale it
@@ -98,27 +103,66 @@ class QMoELayerCycleNextUse {
     const Decay d = decay(age);
     const double recent = h.ema * d.recent;
     double p = 0.5 * (recent + frequency);
-    if (use_medium) {
+    if (layer.use_medium) {
       const double medium =
           h.medium * d.medium + frequency * decay(layer.visits).medium;
       p = (recent + medium + frequency) / 3.0;
     }
 
     // Repeated routes shorten the estimated wait for this visit only.
-    h.cycles = 1.0 / std::max(1e-12, p) - 1.0;
+    double cycles = 1.0 / std::max(1e-12, p) - 1.0;
     if (age == 0 && h.copies > 1) {
-      h.cycles *= std::pow(1.0 - p, h.copies - 1);
+      cycles *= std::pow(1.0 - p, h.copies - 1);
     }
-    h.scored_visit = layer.visits;
-    h.used_medium = use_medium;
-    return h.cycles;
+    return cycles;
+  }
+
+  // Between visits a layer can lose residents, but only the observed layer
+  // can gain them. Include its pending admissions and check the live slot
+  // map at selection time to exclude evictions, failed loads and reclaims.
+  void refreshScores(Layer &stats, int64_t base,
+                     const std::vector<int32_t> &key_slot,
+                     const uint8_t *pending) {
+    // Compact the sparse slot map before reading the larger histories.
+    size_t n = 0;
+    for (int64_t e = 0; e < experts_; ++e) {
+      const int64_t key = base + e;
+      score_keys_[n] = key;
+      const bool requested = pending && pending[e];
+      n += key_slot[key] >= 0 || requested;
+    }
+    stats.scores.clear();
+    for (size_t i = 0; i < n; ++i) {
+      const int64_t key = score_keys_[i];
+      stats.scores.push_back({expectedCycles(history_[key], stats), key});
+    }
+  }
+
+  // Keep only the requested number of victims. Once full, the heap root
+  // is the least preferable victim, so its distance is the next cutoff.
+  double addCandidate(Candidate candidate, size_t count) {
+    if (candidates_.size() < count) {
+      candidates_.push_back(candidate);
+      if (candidates_.size() < count) {
+        return -1.0;
+      }
+      std::make_heap(candidates_.begin(), candidates_.end());
+    } else {
+      std::pop_heap(candidates_.begin(), candidates_.end());
+      candidates_.back() = candidate;
+      std::push_heap(candidates_.begin(), candidates_.end());
+    }
+    return candidates_.front().distance;
   }
 
 public:
   QMoELayerCycleNextUse(int64_t layers, int64_t experts, size_t pool_slots)
       : layers_(layers), experts_(experts), stats_(layers),
-        history_(static_cast<size_t>(layers) * experts) {
+        history_(static_cast<size_t>(layers) * experts), score_keys_(experts) {
     candidates_.reserve(pool_slots);
+    for (Layer &stats : stats_) {
+      stats.scores.reserve(experts);
+    }
   }
 
   // Count every valid route but advance each expert's averages only once
@@ -126,6 +170,7 @@ public:
   void observe(int64_t layer, int64_t rows, int64_t top_k,
                const int32_t *routes) {
     Layer &stats = stats_[layer];
+    stats.scores.clear();
     const uint64_t visit = ++stats.visits;
     stats.rows += rows;
     stats.top_k = top_k;
@@ -152,8 +197,9 @@ public:
     stats.total_demand += stats.distinct;
   }
 
-  bool selectVictims(int64_t layer, int64_t pool_layers,
-                     const std::vector<int64_t> &owners,
+  bool selectVictims(int64_t layer, int64_t pool_slots,
+                     const std::vector<int> &node_pool,
+                     const std::vector<int32_t> &key_slot,
                      const std::vector<uint8_t> &demanded, size_t count,
                      std::vector<int32_t> &victims) {
     victims.clear();
@@ -161,39 +207,48 @@ public:
       return true;
     }
     candidates_.clear();
-    for (size_t slot = 0; slot < owners.size(); ++slot) {
-      const int64_t key = owners[slot];
-      if (key < 0) {
+    double cutoff = -1.0;
+    // A pool merge can change the pressure threshold for every member.
+    int64_t pool_layers = 0;
+    for (int id : node_pool) {
+      pool_layers += id == node_pool[layer];
+    }
+    for (int64_t owner = 0; owner < layers_; ++owner) {
+      if (node_pool[owner] != node_pool[layer]) {
         continue;
       }
-      const int64_t owner_layer = key / experts_;
-      if (owner_layer == layer && demanded[key % experts_]) {
-        continue;
-      }
-      // Include a slower average only when the pool can cover more than
-      // two passes at this layer's average demand. Reclaim can change this.
-      const Layer &stats = stats_[owner_layer];
+      Layer &stats = stats_[owner];
       const bool use_medium = 2.0 * stats.total_demand * pool_layers <
-                              static_cast<double>(owners.size()) * stats.visits;
-      const double cycles = expectedCycles(history_[key], stats, use_medium);
+                              static_cast<double>(pool_slots) * stats.visits;
+      const int64_t base = owner * experts_;
+      if (stats.scores.empty() || stats.use_medium != use_medium) {
+        stats.use_medium = use_medium;
+        refreshScores(stats, base, key_slot,
+                      owner == layer ? demanded.data() : nullptr);
+      }
       // Unrequested experts in this layer wait a full cycle.
-      int64_t steps = owner_layer - layer;
+      int64_t steps = owner - layer;
       if (steps <= 0) {
         steps += layers_;
       }
-      const double distance = steps + layers_ * cycles;
-      candidates_.push_back({distance, key, static_cast<int32_t>(slot)});
+      for (const Score &score : stats.scores) {
+        // Scores are visited in increasing key order, so a tie cannot
+        // displace a victim that we have already accepted.
+        const double distance = steps + layers_ * score.cycles;
+        if (distance <= cutoff) {
+          continue;
+        }
+        const int32_t slot = key_slot[score.key];
+        if (slot < 0 || (owner == layer && demanded[score.key - base])) {
+          continue;
+        }
+        cutoff = addCandidate({distance, score.key, slot}, count);
+      }
     }
     if (count > candidates_.size()) {
       return false;
     }
-    std::partial_sort(candidates_.begin(), candidates_.begin() + count,
-                      candidates_.end(),
-                      [](const Candidate &a, const Candidate &b) {
-                        return a.distance != b.distance
-                                   ? a.distance > b.distance
-                                   : a.key < b.key;
-                      });
+    std::sort_heap(candidates_.begin(), candidates_.end());
     for (size_t i = 0; i < count; ++i) {
       victims.push_back(candidates_[i].slot);
     }
