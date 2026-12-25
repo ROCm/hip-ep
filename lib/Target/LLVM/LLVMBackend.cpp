@@ -38,6 +38,26 @@
 #include "hip/debug_log.h"
 
 #include <system_error>
+#include <type_traits>
+
+namespace {
+// Newer LLVM's PassBuilder takes the LLVMContext as its first argument and no
+// longer has the (TargetMachine *, ...) form; older ones only have the latter.
+template <typename PassBuilderT = llvm::PassBuilder>
+PassBuilderT makePassBuilder(llvm::LLVMContext &ctx,
+                             llvm::PassInstrumentationCallbacks *callbacks) {
+  if constexpr (std::is_constructible_v<PassBuilderT, llvm::LLVMContext &,
+                                        llvm::TargetMachine *,
+                                        llvm::PipelineTuningOptions,
+                                        std::optional<llvm::PGOOptions>,
+                                        llvm::PassInstrumentationCallbacks *>)
+    return PassBuilderT(ctx, nullptr, llvm::PipelineTuningOptions(),
+                        std::nullopt, callbacks);
+  else
+    return PassBuilderT(nullptr, llvm::PipelineTuningOptions(), std::nullopt,
+                        callbacks);
+}
+} // namespace
 
 namespace hipdnn {
 
@@ -110,8 +130,7 @@ void LLVMBackend::optimizeLLVMIR(llvm::Module *module, int optLevel,
         });
 
   // Create pass builder with optimization level
-  llvm::PassBuilder PB(nullptr, llvm::PipelineTuningOptions(), std::nullopt,
-                       &callbacks);
+  llvm::PassBuilder PB = makePassBuilder(module->getContext(), &callbacks);
 
   // Create analysis managers
   llvm::LoopAnalysisManager LAM;
