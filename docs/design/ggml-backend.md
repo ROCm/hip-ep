@@ -271,7 +271,13 @@ caches from attention over a single cache.
    the next state back; the scan reads xBC as the convolution left it. Given
    a window (K - 1 row indices) it convolves over a cache of token-major rows
    instead: it reads the window's rows from the cache and writes all the
-   window's and the step's columns back over its first rows. A packed
+   window's and the step's columns back over its first rows - a speculative
+   step's convolution, its window picked from the cache and the window and
+   the step's tokens stored back. A convolution over the transposed copy of
+   token-major columns (the replay's window and the step's tokens) reads the
+   columns where they are, channels last, without the transposes - the
+   window and the tokens themselves when the columns are their
+   concatenation. A packed
    weight is a `u8` input of its blocks, which the kernels read where
    llama.cpp loaded them: the native kernels for the `HIP_KQUANT_FORMATS`
    formats, and for the block encodings the compiler lowers through
