@@ -362,14 +362,15 @@ std::optional<int64_t> weightScaleSlot(const std::string &operation) {
   return std::nullopt;
 }
 
-/// Whether a write's result is whole rows of a dense storage of rows, one
-/// after another (a recurrent state's cell, a step's last states).
-bool writesWholeRows(const capture::Value &result,
+/// Whether a write's result is a dense span of a dense storage of rows, its
+/// elements one after another: whole rows (a recurrent state's cell, a
+/// step's last states) or part of one (a speculative step's pending inputs).
+bool writesDenseSpan(const capture::Value &result,
                      const capture::Value &storage) {
   const int64_t row = storage.nb[1];
   if (storage.ne[2] != 1 || storage.ne[3] != 1 || row <= 0 ||
-      storage.nb[0] * storage.ne[0] != row || result.storageOffset % row != 0 ||
-      result.byteCount % row != 0)
+      storage.nb[0] * storage.ne[0] != row ||
+      result.storageOffset % storage.nb[0] != 0)
     return false;
   // Dense: its elements one after another.
   int64_t next = result.nb[0];
@@ -1205,11 +1206,22 @@ mlir::ModuleOp emitModule(mlir::MLIRContext &context,
       auto producer = nodesById.find(valueId);
       if (producer == nodesById.end() ||
           nodeOrder.at(producer->second->id) < lastWrite.at(storageId)) {
-        const bool viewOfState =
-            producer != nodesById.end() &&
-            producer->second->operation == "VIEW" &&
-            producer->second->operands.size() == 1 &&
-            producer->second->operands.front().value == storageId;
+        // (Through reshapes and views of the state alone, its layout the
+        // state's bytes as the alias reads them.)
+        bool viewOfState = false;
+        for (auto link = producer; link != nodesById.end() &&
+                                   (link->second->operation == "VIEW" ||
+                                    link->second->operation == "RESHAPE" ||
+                                    link->second->operation == "PERMUTE" ||
+                                    link->second->operation == "TRANSPOSE") &&
+                                   link->second->operands.size() == 1;) {
+          const int64_t source = link->second->operands.front().value;
+          if (source == storageId) {
+            viewOfState = true;
+            break;
+          }
+          link = nodesById.find(source);
+        }
         if (!viewOfState)
           fail("state alias ", valueId, " is read after storage ", storageId,
                " changed, but the alias was not rebuilt from the updated "
@@ -1398,12 +1410,17 @@ mlir::ModuleOp emitModule(mlir::MLIRContext &context,
     // write that covers no elements leaves it as it was, so the state keeps
     // its identity rather than gaining a result nothing produced.
     if (written && !writesNothing(outputValue)) {
-      // Whole rows of a dense state written through a view of them: the
-      // state with those rows replaced.
+      // A dense span of a dense state written through a view of it: the
+      // state with that span replaced. Also where the span covers all of the
+      // state here: how much it covers may depend on the request (a step's
+      // tokens), which this graph alone does not say; a store that covers
+      // all of it at every size is folded once the extents are derived
+      // (ggml.store's folding in GgmlToHip).
       const capture::Value &storage = *valueDescriptors.at(*written);
-      if (!coversWholeStorage(outputValue) &&
+      if ((!coversWholeStorage(outputValue) ||
+           emittedTensorType(outputValue) != emittedTensorType(storage)) &&
           (node.operation == "FILL" || node.operation == "CPY") &&
-          writesWholeRows(outputValue, storage)) {
+          writesDenseSpan(outputValue, storage)) {
         capture::Value stored = storage;
         stored.id = nextMadeId--;
         mlir::OperationState store(
