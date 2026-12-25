@@ -92,6 +92,7 @@ static const Leaf kLeaves[] = {
     {"div", "Xbf16_Wbf16_Ybf16", "hipdnn-kernel-ut-div-xbf16-wbf16-ybf16.exe"},
     {"elementwise_binary", "Xfp64_Wfp64_Yfp64",
      "hipdnn-kernel-ut-elementwise-binary-xfp64-wfp64-yfp64.exe"},
+    {"rope", "Xfp16_Wfp16_Yfp16", "hipdnn-kernel-ut-rope-xfp16-wfp16-yfp16.exe"},
     {"group_norm", "Xfp16_Wfp16_Yfp16",
      "hipdnn-kernel-ut-group-norm-xfp16-wfp16-yfp16.exe"},
     {"group_norm", "Xbf16_Wbf16_Ybf16",

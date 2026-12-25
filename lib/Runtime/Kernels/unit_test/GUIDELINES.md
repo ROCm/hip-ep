@@ -222,6 +222,14 @@ COVERAGE=N` (any leaf, or the top-level aggregator) builds and runs it.
   values plus seeded random values, and one unsupported dtype, on sizes
   COVERAGE thins (tier1 = 2 sizes, tier2 = 3, tier3 = 4). Outputs are
   compared bit-exactly with an fp32-divide-then-round CPU reference.
+- **rope** (`Xfp16_Wfp16_Yfp16`): half-rotated `hip_rope_forward` in BSNH and
+  BNSH over every cos/sin table form -- one row per token, per position
+  (shared by the batch) or for every token without position_ids, and a
+  clamped position_ids lookup -- plus partial rotation; COVERAGE thins the
+  cases (tier1 = 7, tier2 = 11, tier3 = 13), and every tier checks that a row
+  count none of those forms has is refused. Rotated values are compared with
+  an fp32 CPU reference within a few fp16 ulps, copied columns bit for bit,
+  with guard elements and two fill bytes.
 - **gemv** (`hip_gemv_f16_kn` / `hip_gemv_f32_kn`, fp16 and fp32 as separate
   leaves): one-row products against a row-major `[K, N]` weight on a hand-picked
   shape list that walks both workgroup layouts (one or two 16-byte vectors of
