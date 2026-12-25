@@ -1285,13 +1285,14 @@ static int per_entry_load_constants(RuntimeState *state,
       auto *fref = c->source_as_FileRefSource();
       const char *path = fref && fref->path() ? fref->path()->c_str() : "";
       int64_t file_offset = fref ? fref->file_offset() : 0;
-      void *view = nullptr;
-      size_t view_size = 0;
-      const uint8_t *data =
-          map_file_range_readonly(path, file_offset, sz, &view, &view_size);
-      if (!data) {
+      // Reading the last byte makes a missing or truncated source fail here
+      // instead of at the first inference.
+      uint8_t last_byte;
+      if (sz == 0 || file_offset < 0 || !fref_cache_open(&fcache, path) ||
+          fref_fetch(&fcache, file_offset + static_cast<int64_t>(sz) - 1, 1,
+                     &last_byte) != 0) {
         fprintf(stderr,
-                "per_entry: failed to map disk-resident entry %lld source: "
+                "per_entry: disk-resident entry %lld is not readable from "
                 "%s\n",
                 (long long)i, path);
         free(staging);
@@ -1301,13 +1302,12 @@ static int per_entry_load_constants(RuntimeState *state,
       const size_t path_len = std::strlen(path);
       char *path_copy = static_cast<char *>(malloc(path_len + 1));
       if (!path_copy) {
-        unmap_file(view, view_size);
         free(staging);
         fref_cache_release(&fcache);
         return 1;
       }
       memcpy(path_copy, path, path_len + 1);
-      state->disk_constants[i] = {data,      view,      view_size,
+      state->disk_constants[i] = {nullptr,   nullptr,   0,
                                   c->size(), path_copy, file_offset};
       disk_resident_bytes += sz;
       continue;
@@ -1726,8 +1726,8 @@ int hipdnn_ep_disk_constant_gather_rows(RuntimeState *state,
             (long long)constant_index);
     return -1;
   }
-  const DiskConstant &table = state->disk_constants[constant_index];
-  if (!table.data || num_rows <= 0 || row_bytes <= 0 ||
+  DiskConstant &table = state->disk_constants[constant_index];
+  if (!table.path || num_rows <= 0 || row_bytes <= 0 ||
       row_bytes * num_rows != table.size) {
     fprintf(stderr,
             "disk-resident gather: constant %lld is not a disk-resident table "
@@ -1735,6 +1735,17 @@ int hipdnn_ep_disk_constant_gather_rows(RuntimeState *state,
             (long long)constant_index, (long long)num_rows,
             (long long)row_bytes);
     return -1;
+  }
+  if (!table.data) {
+    table.data = map_file_range_readonly(table.path, table.file_offset,
+                                         static_cast<size_t>(table.size),
+                                         &table.view, &table.view_size);
+    if (!table.data) {
+      fprintf(stderr,
+              "disk-resident gather: failed to map constant %lld from %s\n",
+              (long long)constant_index, table.path);
+      return -1;
+    }
   }
 
   const size_t indices_size = (size_t)(num_indices * index_bytes);

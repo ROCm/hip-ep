@@ -28,11 +28,13 @@
 #include "op_state.h"
 
 struct DiskConstant {
-  const uint8_t *data; // table start inside `view`
-  void *view; // read-only map of the table's file range, start aligned down
+  // `data` is the table start inside `view`, a read-only map of the table's
+  // file range. Both are null until the first gather of the table.
+  const uint8_t *data;
+  void *view;
   size_t view_size;
   int64_t size;
-  char *path; // the mapped file, owned
+  char *path; // owned
   int64_t file_offset;
 };
 
@@ -69,7 +71,7 @@ struct RuntimeState {
   size_t num_constants;
 
   // Indexed like gpu_constants; null when no constant is disk-resident.
-  // Entry i has a non-null data exactly when ConstantInfo[i].disk_resident,
+  // Entry i has a non-null path exactly when ConstantInfo[i].disk_resident,
   // and then gpu_constants[i] is null.
   DiskConstant *disk_constants;
   void *disk_gather_staging; // hipHostMalloc'd, grown on demand

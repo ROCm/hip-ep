@@ -285,9 +285,9 @@ attribute, lowering, and grow-on-demand runtime contract.
 
 ### Disk-resident constants
 
-A constant with `disk_resident` set is consumed only by gathers along axis 0,
-which lower to wrappers that take the constant index instead of a data
-pointer:
+A constant with `disk_resident` set is consumed either by gathers along axis 0
+or by `hip.qmoe` as an expert table. Their wrappers take the constant index
+instead of a data pointer:
 
 - `wrap_gather_from_file(state, constant_index, indices, output, axis, ...)` —
   same trailing arguments as `wrap_gather`; `axis` is normalized and must be
@@ -295,11 +295,13 @@ pointer:
 - `wrap_gather_block_quantized_from_file(state, constant_index, indices,
   scales, zero_points, output, ...)` — same trailing arguments as
   `wrap_gather_block_quantized`.
+- `wrap_qmoe` — takes the constant indices of its expert tables in
+  `hipdnn_qmoe_offload_t` and reads the experts from the source file.
 
 `constant_index` is the constant's `globalIndex` and is a compile-time
-constant. For these entries `inference_init` maps the constant's byte range in
-the source file instead of uploading it, and `hipdnn_ep_constant_get` returns
-null. See
+constant. For these entries `inference_init` checks that the source file covers
+the constant instead of uploading it, and `hipdnn_ep_constant_get` returns
+null. The first gather of a table maps its byte range. See
 [constant-handling-design.md](constant-handling-design.md#disk-resident-gather-tables)
 for selection and the runtime read path.
 
@@ -369,7 +371,7 @@ regenerated to pick up the status checks.
 
 | Consumer | Fields used | How |
 |----------|-------------|-----|
-| Runtime (`inference_init`) | `constants_filename`, `constants[i].offset`, `constants[i].disk_resident` | Reads `__metadata_blob`; opens constants file via `fs`; indexes into blob by offset; maps the byte ranges of disk-resident constants |
+| Runtime (`inference_init`) | `constants_filename`, `constants[i].offset`, `constants[i].disk_resident` | Reads `__metadata_blob`; opens constants file via `fs`; indexes into blob by offset; checks the source ranges of disk-resident constants |
 | Any caller | all | Reads `__metadata_json` via `inference_get_metadata_json()` |
 
 ---
