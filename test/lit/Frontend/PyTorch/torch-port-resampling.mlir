@@ -23,7 +23,7 @@ module {
     %grid = torch.vtensor.literal(dense<[[[[-1.0, -1.0], [1.0, 1.0]]]]> : tensor<1x1x2x2xf32>) : !torch.vtensor<[1,1,2,2],f32>
     %sampled = torch.aten.grid_sampler %x, %grid, %one, %zero, %true : !torch.vtensor<[1,1,2,2],f32>, !torch.vtensor<[1,1,2,2],f32>, !torch.int, !torch.int, !torch.bool -> !torch.vtensor<[1,1,1,2],f32>
     %size = torch.prim.ListConstruct %two : (!torch.int) -> !torch.list<int>
-    %linear = torch.operator "aten.upsample_linear1d.vec"(%y, %size, %false, %none) : (!torch.vtensor<[1,1,4],f32>, !torch.list<int>, !torch.bool, !torch.none) -> !torch.vtensor<[1,1,2],f32>
+    %linear = torch.operator "torch.aten.upsample_linear1d.vec"(%y, %size, %false, %none) : (!torch.vtensor<[1,1,4],f32>, !torch.list<int>, !torch.bool, !torch.none) -> !torch.vtensor<[1,1,2],f32>
     return %sampled, %linear : !torch.vtensor<[1,1,1,2],f32>, !torch.vtensor<[1,1,2],f32>
   }
 }

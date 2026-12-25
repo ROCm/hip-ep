@@ -13,6 +13,7 @@
 #include "torch-mlir/Dialect/Torch/IR/TorchOps.h"
 
 #include <cmath>
+#include <optional>
 #include <type_traits>
 
 using namespace mlir;
@@ -109,19 +110,38 @@ class BilinearLowering : public OpConversionPattern<TorchOp> {
   }
 };
 
-LogicalResult lowerLinear1d(Operation *op, Value input, Value outputSize,
+// PyTorch samples with 1 / scale when align_corners is false and the scale is
+// positive; the kernel samples with the extent ratio unless `scales` is
+// supplied. An axis whose extent does not change is a copy on the GPU, so it
+// gets none.
+ArrayAttr linearScales(RankedTensorType source, RankedTensorType result,
+                       std::optional<double> scale, bool align,
+                       Builder &builder) {
+  if (!scale || *scale <= 0.0 || align ||
+      result.getDimSize(2) == source.getDimSize(2))
+    return {};
+  SmallVector<double> values{1.0, 1.0, *scale};
+  if (!hip::resizeScalesDifferFromExtents(source, result, values))
+    return {};
+  return builder.getF64ArrayAttr(values);
+}
+
+// The result type gives the output extent, as in the ONNX Resize conversion;
+// `scale` only decides whether `scales` reach the kernel.
+LogicalResult lowerLinear1d(Operation *op, Value input,
+                            std::optional<double> scale,
                             RankedTensorType result, bool align,
                             ConversionPatternRewriter &rewriter) {
   auto source = dyn_cast<RankedTensorType>(input.getType());
-  SmallVector<int64_t> size;
+  // The destination is allocated from `result` while the kernel stores in the
+  // input's element type and resizes only the last axis, so a mismatch would
+  // undersize the buffer or resize N or C.
   if (!isResizeTensor(source, 3) || !isResizeTensor(result, 3) ||
-      source.getShape().take_front(2) != result.getShape().take_front(2) ||
       source.getElementType() != result.getElementType() ||
-      (!source.getElementType().isF32() && !source.getElementType().isF16()) ||
-      !matchPattern(outputSize, Torch::m_TorchListOfConstantInts(size)) ||
-      size != result.getShape().drop_front(2))
+      source.getShape().take_front(2) != result.getShape().take_front(2))
     return rewriter.notifyMatchFailure(
-        op, "requires matching static NCW tensors and an explicit size");
+        op, "requires static NCW tensors of one element type that differ "
+            "only in width");
   FailureOr<Value> ctxOrFailure = hip::getContextArg(op, rewriter);
   if (failed(ctxOrFailure))
     return failure();
@@ -132,7 +152,7 @@ LogicalResult lowerLinear1d(Operation *op, Value input, Value outputSize,
       rewriter, loc, TypeRange{result}, *ctxOrFailure, input, ValueRange{},
       init, rewriter.getI64IntegerAttr(1),
       rewriter.getI64IntegerAttr(align ? 2 : 0), rewriter.getI64IntegerAttr(0),
-      ArrayAttr{});
+      linearScales(source, result, scale, align, rewriter));
   rewriter.replaceOp(op, resize.getResultTensors());
   return success();
 }
@@ -211,7 +231,7 @@ class LinearInterpolationLowering
           op, "requires size-based 1-D linear interpolation");
 
     return lowerLinear1d(
-        op, adaptor.getInput().front(), op.getSize(),
+        op, adaptor.getInput().front(), std::nullopt,
         getTypeConverter()->convertType<RankedTensorType>(op.getResult()),
         align, rewriter);
   }
@@ -222,23 +242,41 @@ class Linear1dOperatorLowering : public OpConversionPattern<Torch::OperatorOp> {
   LogicalResult
   matchAndRewrite(Torch::OperatorOp op, OneToNOpAdaptor adaptor,
                   ConversionPatternRewriter &rewriter) const override {
-    if ((!hip::pytorch::isAtenOperator(op, "aten.upsample_linear1d") &&
-         !hip::pytorch::isAtenOperator(op, "aten.upsample_linear1d.vec")) ||
-        op->getNumOperands() != 4 || op->getNumResults() != 1 ||
-        op->getNumRegions() != 0)
+    bool vec =
+        hip::pytorch::matchAtenOperator(op, "aten.upsample_linear1d.vec", 4, 1);
+    if (!vec &&
+        !hip::pytorch::matchAtenOperator(op, "aten.upsample_linear1d", 4, 1))
       return failure();
     bool align;
-    if (!matchPattern(op->getOperand(2), Torch::m_TorchConstantBool(&align)) ||
-        !isa<Torch::NoneType>(op->getOperand(3).getType()))
-      return rewriter.notifyMatchFailure(
-          op, "requires size-based 1-D linear interpolation");
+    if (!matchPattern(op->getOperand(2), Torch::m_TorchConstantBool(&align)))
+      return rewriter.notifyMatchFailure(op,
+                                         "requires a constant align_corners");
+    // Operand 3 is scale_factors (a list) of the .vec overload and scales of
+    // the base op, none when only the output size is given.
+    Value scaleOperand = op->getOperand(3);
+    std::optional<double> scale;
+    if (!isa<Torch::NoneType>(scaleOperand.getType())) {
+      if (vec) {
+        SmallVector<double> factors;
+        if (!matchPattern(scaleOperand,
+                          Torch::m_TorchListOfConstantFloats(factors)) ||
+            factors.size() != 1)
+          return rewriter.notifyMatchFailure(
+              op, "requires one constant scale factor");
+        scale = factors.front();
+      } else {
+        double value;
+        if (!matchPattern(scaleOperand, Torch::m_TorchConstantFloat(&value)))
+          return rewriter.notifyMatchFailure(op, "requires a constant scale");
+        scale = value;
+      }
+    }
     ValueRange input = adaptor.getODSOperands(0).front();
     if (input.size() != 1)
       return failure();
     auto result =
         getTypeConverter()->convertType<RankedTensorType>(op->getResult(0));
-    return lowerLinear1d(op, input.front(), op->getOperand(1), result, align,
-                         rewriter);
+    return lowerLinear1d(op, input.front(), scale, result, align, rewriter);
   }
 };
 
