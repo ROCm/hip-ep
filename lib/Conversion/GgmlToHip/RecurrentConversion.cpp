@@ -1334,9 +1334,11 @@ struct GatedDeltaNetPacked final : OpRewritePattern<ggml::GatedDeltaNetOp> {
     auto lowered = hip::GatedDeltaNetGgmlPackedOp::create(
         rewriter, loc, TypeRange{resultType, cacheType}, *context, packed,
         rows(alpha), rows(beta), flat(dtBias), flat(coefficient), cache,
-        ValueRange{init, cacheInit}, rewriter.getI64IntegerAttr(queryHeads),
+        /*replay=*/ValueRange{}, ValueRange{init, cacheInit},
+        rewriter.getI64IntegerAttr(queryHeads),
         rewriter.getI64IntegerAttr(heads), rewriter.getI64IntegerAttr(width),
-        rewriter.getF32FloatAttr(query->second * static_cast<float>(width)));
+        rewriter.getF32FloatAttr(query->second * static_cast<float>(width)),
+        /*keep_replayed=*/UnitAttr());
     copyGgmlResultProvenanceAttrs(op, lowered);
     lowered->setAttr("ggml.contiguous", rewriter.getBoolAttr(true));
     for (StringRef name :

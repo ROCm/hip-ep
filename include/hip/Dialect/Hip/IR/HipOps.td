@@ -9419,7 +9419,8 @@ def Hip_GatedDeltaNetGgmlOp : Hip_DpsOp_AutoReify<"gated_delta_net_ggml"> {
 }
 
 def Hip_GatedDeltaNetGgmlPackedOp
-    : Hip_DpsOp_AutoReify<"gated_delta_net_ggml_packed"> {
+    : Hip_DpsOp_AutoReify<"gated_delta_net_ggml_packed",
+                          [AttrSizedOperandSegments]> {
   let summary = "GGML's gated delta rule of one sequence over packed rows";
   let description = [{
     GGML's GATED_DELTA_NET of one sequence as llama.cpp builds it around a
@@ -9433,6 +9434,13 @@ def Hip_GatedDeltaNetGgmlPackedOp
     buffer: each thread reads its part before it writes it), and the
     attention rows `[T, Hv * D]` from the start of `outputs[0]`, whose rows
     past them are left as they are. The output is scaled by 1 / sqrt(D).
+
+    A `replay` (pending keys `[1, P, Hk, D]`, values `[1, P, Hv, D]`, gates
+    then betas `[1, 2 P, Hv, 1]`, counts `[1, 1, 1, 1]`) runs as
+    hip.gated_delta_net_ggml's, before the step's tokens; `keep_replayed`:
+    `outputs[1]` is the state after it. Four more outputs get the step's
+    inputs as a later replay reads them: the normalized keys `[1, T, Hk, D]`,
+    the values `[1, T, Hv, D]`, the log gates and the betas `[1, T, Hv, 1]`.
   }];
   let arguments = (ins
     Hip_ContextType:$ctx,
@@ -9442,16 +9450,19 @@ def Hip_GatedDeltaNetGgmlPackedOp
     Hip_TensorOrMemRef:$dt_bias,
     Hip_TensorOrMemRef:$a,
     Hip_TensorOrMemRef:$state,
+    Variadic<Hip_TensorOrMemRef>:$replay,
     Variadic<Hip_TensorOrMemRef>:$outputs,
     I64Attr:$heads_qk,
     I64Attr:$heads_v,
     I64Attr:$head_size,
-    F32Attr:$norm_epsilon
+    F32Attr:$norm_epsilon,
+    UnitAttr:$keep_replayed
   );
   let assemblyFormat = [{
     `(` $ctx `)` `ins` `(` $qkv `,` $alpha `,` $beta `,` $dt_bias `,` $a `,`
     $state `:` type($qkv) `,` type($alpha) `,` type($beta) `,`
     type($dt_bias) `,` type($a) `,` type($state) `)`
+    (`replay` `(` $replay^ `:` type($replay) `)`)?
     `outs` `(` $outputs `:` type($outputs) `)`
     attr-dict (`:` type($result_tensors)^)?
   }];

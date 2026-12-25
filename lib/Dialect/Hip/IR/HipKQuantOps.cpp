@@ -1325,9 +1325,9 @@ LogicalResult SsmConvGgmlCacheOp::verify() {
 }
 
 LogicalResult GatedDeltaNetGgmlPackedOp::verify() {
-  if (getOutputs().size() != 2)
-    return emitOpError("requires two outputs: the attention rows and the "
-                       "state");
+  if (getOutputs().size() != 2 && getOutputs().size() != 6)
+    return emitOpError("requires two outputs, the attention rows and the "
+                       "state, or six with the step's inputs");
   if (failed(verifyDpsMode(*this)))
     return failure();
   for (Value output : getOutputs())
@@ -1358,6 +1358,24 @@ LogicalResult GatedDeltaNetGgmlPackedOp::verify() {
   if (outType.getRank() != 4 || outType.isDynamicDim(3) ||
       outType.getDimSize(3) != hv * d)
     return emitOpError("requires [.., Hv * D] attention rows");
+  if (failed(verifyGatedDeltaNetReplay(*this, 1, hv, d, getReplay(), 1,
+                                       getKeepReplayed())))
+    return failure();
+  if (getOutputs().size() == 6) {
+    const auto rows = [&](Value value, int64_t heads, int64_t width) {
+      auto type = cast<ShapedType>(value.getType());
+      return type.getRank() == 4 && type.getElementType().isF32() &&
+             type.getDimSize(0) == 1 &&
+             areCompatibleDimensions(type.getDimSize(1),
+                                     qkvType.getDimSize(2)) &&
+             type.getDimSize(2) == heads && type.getDimSize(3) == width;
+    };
+    ValueRange outputs = getOutputs();
+    if (!rows(outputs[2], hk, d) || !rows(outputs[3], hv, d) ||
+        !rows(outputs[4], hv, 1) || !rows(outputs[5], hv, 1))
+      return emitOpError("requires the step's keys [1, T, Hk, D], values "
+                         "[1, T, Hv, D], gates and betas [1, T, Hv, 1]");
+  }
   return success();
 }
 

@@ -899,7 +899,8 @@ struct HeadNormRopeOpLowering : public ConvertOpToLLVMPattern<HeadNormRopeOp> {
   }
 };
 
-/// The tokens are the packed rows' third extent.
+/// The tokens are the packed rows' third extent; a replay's pointers and the
+/// step's inputs' are null when they are not given.
 struct GatedDeltaNetGgmlPackedOpLowering
     : public ConvertOpToLLVMPattern<GatedDeltaNetGgmlPackedOp> {
   using ConvertOpToLLVMPattern::ConvertOpToLLVMPattern;
@@ -909,17 +910,29 @@ struct GatedDeltaNetGgmlPackedOpLowering
                   ConversionPatternRewriter &rewriter) const override {
     Location loc = op.getLoc();
     auto qkvType = cast<MemRefType>(op.getQkv().getType());
+    SmallVector<Value> pointers = {
+        adaptor.getQkv(),        adaptor.getAlpha(),     adaptor.getBeta(),
+        adaptor.getDtBias(),     adaptor.getA(),         adaptor.getState(),
+        adaptor.getOutputs()[0], adaptor.getOutputs()[1]};
+    appendReplay(op.getReplay(), adaptor.getReplay(), pointers, rewriter, loc);
+    // The step's inputs, or none.
+    if (op.getOutputs().size() == 6) {
+      llvm::append_range(pointers, adaptor.getOutputs().drop_front(2));
+    } else {
+      auto pointer = LLVM::LLVMPointerType::get(rewriter.getContext());
+      for (int i = 0; i < 4; ++i)
+        pointers.push_back(LLVM::ZeroOp::create(rewriter, loc, pointer));
+    }
     return callWrapper(
-        op, kWrapGatedDeltaNetGgmlPacked, adaptor.getCtx(),
-        {adaptor.getQkv(), adaptor.getAlpha(), adaptor.getBeta(),
-         adaptor.getDtBias(), adaptor.getA(), adaptor.getState(),
-         adaptor.getOutputs()[0], adaptor.getOutputs()[1]},
+        op, kWrapGatedDeltaNetGgmlPacked, adaptor.getCtx(), pointers,
         {getMemRefDimSize(qkvType, 2, adaptor.getQkv(), rewriter, loc),
          createI64(rewriter, loc, op.getHeadsQk()),
          createI64(rewriter, loc, op.getHeadsV()),
          createI64(rewriter, loc, op.getHeadSize()),
          LLVM::ConstantOp::create(rewriter, loc, rewriter.getF32Type(),
-                                  op.getNormEpsilonAttr())},
+                                  op.getNormEpsilonAttr()),
+         createI64(rewriter, loc, pendingTokens(op.getReplay())),
+         createI64(rewriter, loc, op.getKeepReplayed() ? 1 : 0)},
         rewriter);
   }
 };
