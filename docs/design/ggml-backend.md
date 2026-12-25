@@ -412,8 +412,8 @@ kernels (`lib/Runtime/Kernels/hip/kquant`, `token_major_gqa`,
 | `hip.quantize_q8_1` | an activation in Q8_1 blocks, for several projections to share; with the elementwise work that made it done on the way (a scaled SiLU, a squared ReLU, a sigmoid gate; `QuantizePrologueFusion.cpp`) |
 | `hip.skip_rms_norm_q8_1` | `hip.skip_rms_norm` whose normalized value projections read, in Q8_1, and in F32 too for its other readers; its addend optionally RMS-normalized first (a sandwich norm's post-norm) |
 | `hip.quantize_q8_1_row_scaled` | each row divided by a power of two of its largest magnitude, in Q8_1 blocks, and the divisors (llama.cpp's rescaling before an expert's down projection) |
-| `hip.kquant_matmul_q8_1` | a projection of a Q8_1 activation (MMVQ, or llama.cpp's MMQ tiles), of rows from `row_offset` of its weight |
-| `hip.kquant_matmul_q8_1_parts` | two to four projections of one Q8_1 activation and format (a layer's Q, K and V; the parts of a fused projection), one launch for a decode step's row (`ProjectionMerging.cpp`) |
+| `hip.kquant_matmul_q8_1` | a projection of a Q8_1 activation (MMVQ for a row, the few-row kernel for two to eight, llama.cpp's MMQ tiles from nine), of rows from `row_offset` of its weight |
+| `hip.kquant_matmul_q8_1_parts` | two to four projections of one Q8_1 activation and format (a layer's Q, K and V; the parts of a fused projection), one launch for up to eight rows (`ProjectionMerging.cpp`) |
 | `hip.kquant_swiglu_q8_1` | the gate and up projections of a Q8_1 activation and their SwiGLU or GEGLU |
 | `hip.kquant_mul_mat_id_q8_1` | each route by its expert's matrix (MUL_MAT_ID; MMQ over expert-sorted rows for a prompt), with the expert's bias (ADD_ID) |
 | `hip.kquant_mul_mat_id_swiglu_q8_1` | the experts' gate and up projections, their biases and their SwiGLU, SWIGLU_OAI or GEGLU; the gate and up rows of one fused gate-up weight too |
@@ -485,6 +485,17 @@ streams, and over 16 MB the prefetch is dropped. The default scale is 1 on
 Linux and 0 on Windows, where event recording and stream waits can cost more
 than prefetching saves. Set `HIPDNN_EP_PREFETCH_SCALE=1` before launching the
 process to enable prefetching on Windows.
+
+A few rows (two to eight: a speculative step's) run the few-row kernel
+(`kquantMmvqRowsKernel`): a group of lanes computes one or two output columns,
+each lane a 32-value group of K at a time, and decodes each weight group once
+for all the rows, whose Q8_1 groups it reads once for its columns - so the
+weights stream at the memory's rate however many rows there are. Eight lanes
+take a column group where K holds up to sixteen Q8 groups, a wave else. The
+parts of `hip.kquant_matmul_q8_1_parts` are one launch of it, and the gate and
+up projections of `hip.kquant_swiglu_q8_1` one pass that writes their GLU (two
+columns a lane group for Q4_K and Q5_K, one for the formats decoded word by
+word); their Q8_1 output is quantized after them.
 
 For a prompt, a `hip.kquant_swiglu_q8_1`'s gate and up projections are one MMQ
 pass where a tile divides their rows (`hip_kquant_mmq_glu_from_q8_1`, and for
