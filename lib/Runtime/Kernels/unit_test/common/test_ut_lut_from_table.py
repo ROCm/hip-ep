@@ -289,7 +289,7 @@ class TableTests(unittest.TestCase):
         print('ROUNDTRIP paged_attention: exact ragged keys, duplicate indices, fields/order preserved PASS')
 
     def test_full_existing_tables_roundtrip(self):
-        for op in ('matmul_nbits', 'gqa'):
+        for op in ('matmul_nbits', 'gqa', 'gemm'):
             source = AUTOTUNE / op / 'lut/gfx1151.json'
             doc = table.read_table(source)
             csv_path = self.root / (op + '.csv')
@@ -410,7 +410,7 @@ class TableTests(unittest.TestCase):
             nbits_format.pack(doc)
 
     def test_sampling_filters_and_keys(self):
-        for op in ('matmul_nbits', 'gqa'):
+        for op in ('matmul_nbits', 'gqa', 'gemm'):
             source = AUTOTUNE / op / 'lut/gfx1151.json'
             outputs = [self.root / (op + str(i) + '.csv') for i in range(2)]
             for out in outputs:
@@ -427,7 +427,7 @@ class TableTests(unittest.TestCase):
             self.assertEqual({r['shape'] for r in rank.read_csv(out)}, {points[0]['shape']})
             self.cli(op, 'rank-seed', '--from-lut', source, '--rank-phase', 'decode', '--dtype', 'fp16', '--sample', 4, '--out', out)
             selected = json.loads(out.with_suffix('.seed.json').read_text())['selected']
-            self.assertTrue(all(p['point']['phase'] == 'Decode' for p in selected))
+            self.assertTrue(all(p['point']['phase'] in ('GemvNt', 'GemvNn') if op == 'gemm' else p['point']['phase'] == 'Decode' for p in selected))
 
     def test_catalog_default_dedup_and_append(self):
         source = AUTOTUNE / 'gqa/lut/gfx1151.json'
@@ -440,6 +440,25 @@ class TableTests(unittest.TestCase):
         out = self.root / 'candidates.csv'
         self.cli('gqa', 'rank-seed', '--from-lut', source, '--keys', keys, '--with-catalog', '--catalog', log, '--out', out)
         self.assertEqual([r['config'] for r in rank.read_csv(out)], ['default', 'id=2'])
+
+    def test_gemm_catalog_and_reference_aliases(self):
+        source = AUTOTUNE / 'gemm/lut/gfx1151.json'
+        point = table.inventory('gemm', table.read_table(source))[0][0]
+        keys = self.root / 'keys.txt'
+        keys.write_text(point['key'] + '\n')
+        log = self.root / 'catalog.log'
+        catalog = dict(leaf=point['leaf'], shape=point['shape'], default='canonical',
+                       configs=[dict(request='id=0', final='canonical', geometry=point['old_config']),
+                                dict(request='id=1', final='other', geometry='other')])
+        log.write_text('UT_CANDIDATES ' + json.dumps(catalog) + '\n')
+        output = self.root / 'seed.csv'
+        self.cli('gemm', 'rank-seed', '--from-lut', source, '--keys', keys, '--with-catalog', '--catalog', log, '--out', output)
+        self.assertEqual([r['config'] for r in rank.read_csv(output)], ['default', 'id=1'])
+        evidence = self.root / 'rank.log'
+        evidence.write_text('UT_RANK ' + json.dumps(synthetic(point)) + '\n')
+        reference = self.root / 'reference.csv'
+        self.cli('gemm', 'rank-reference-candidates', '--catalog', log, '--rank-log', evidence, '--out', reference)
+        self.assertEqual([r['config'] for r in rank.read_csv(reference)], ['default', 'id=0'])
 
     def test_invalid_and_unsupported_inputs(self):
         source = AUTOTUNE / 'matmul_nbits/lut/gfx1151.json'
@@ -474,7 +493,7 @@ class TableTests(unittest.TestCase):
             table.point_input('matmul_nbits', doc, partial)
 
     def test_preserves_duplicate_config_index_and_fields(self):
-        for op in ('matmul_nbits', 'gqa'):
+        for op in ('matmul_nbits', 'gqa', 'gemm'):
             doc = table.read_table(AUTOTUNE / op / 'lut/gfx1151.json')
             p = copy.deepcopy(table.inventory(op, doc)[0][0]['point'])
             doc['configs'].append(copy.deepcopy(doc['configs'][p['config']]))
@@ -513,11 +532,40 @@ class TableTests(unittest.TestCase):
         self.assertEqual(row['old_status'], 'excluded')
         self.assertAlmostEqual(float(row['winner_over_old']), 1. / .9)
 
+    def test_reports_new_exact_keys_without_old_ratios(self):
+        for op in ('matmul_nbits', 'gqa', 'gemm'):
+            original = table.read_table(AUTOTUNE / op / 'lut/gfx1151.json')
+            point = table.inventory(op, original)[0][0]
+            record = synthetic(point)
+            source = self.root / (op + '-empty.json')
+            empty = copy.deepcopy(original)
+            empty['points'] = []
+            source.write_text(json.dumps(empty))
+            log = self.root / (op + '-addition.log')
+            log.write_text('UT_RANK ' + json.dumps(record) + '\n')
+            out = self.root / (op + '-addition.csv')
+            self.cli(op, 'rank-report', '--from-lut', source, '--rank-log', log, '--out', out)
+            with out.open() as stream:
+                row = next(csv.DictReader(stream))
+            self.assertEqual(row['key'], point['key'])
+            self.assertEqual(row['added'], 'True')
+            self.assertEqual(row['old_status'], 'absent_input_table')
+            for field in ('old_config', 'old_index', 'winner_over_old', 'old_over_default', 'old_ratio_phase'):
+                self.assertEqual(row[field], '')
+            self.assertEqual(float(row['winner_over_default']), .9)
+            summary = json.loads(out.with_suffix('.summary.json').read_text())
+            self.assertEqual(summary['added'], 1)
+            self.assertEqual(summary['unmeasured'], 0)
+            self.assertEqual(summary['distribution']['unavailable'], 1)
+            self.assertEqual(table.read_table(source), empty)
+
     def test_native_geometry_resolution_and_default_dedup(self):
         source = self.root / 'inputs.cpp'
         source.write_text(r'''
+#define HIPDNN_UT_RANK_GEMM_ADAPTER
 #define HIPDNN_UT_RANK_NBITS_ADAPTER
 #define HIPDNN_UT_RANK_GQA_ADAPTER
+#include "ut_gemm_rank_input.h"
 #include "ut_matmul_nbits_rank_input.h"
 #include "ut_gqa_rank_input.h"
 #include <cassert>
@@ -534,7 +582,40 @@ extern "C" int hipdnn_ut_gqa_config(const UtGqaShape*, int id, UtGqaConfig* c) {
   if (id < 0 || id > 1) return -1;
   *c=UtGqaConfig{}; c->bkv=16; c->splits=id ? 8 : 10; return 0;
 }
+extern "C" int hipdnn_ut_gemm_config_count(const UtGemmShape*) { return 3; }
+extern "C" int hipdnn_ut_gemm_config(const UtGemmShape*, int id, UtGemmConfig* c) {
+  if (id > 2) return -1;
+  const int selected = id < 0 ? 0 : id;
+  *c = {selected, "geometry" + std::to_string(selected), selected == 2 ? "different" : "same"};
+  return 0;
+}
+extern "C" int hipdnn_ut_gemm_select(const UtGemmShape*, const UtGemmConfig*) { return 0; }
 int main() {
+  const auto shape = gemmRankShape("M16_N32_K64_ta0_tb1_bias_crows16_ccols1", 3);
+  assert(shape.m == 16 && shape.dtype == 3 && shape.beta == 1 && shape.crows == 16 && shape.ccols == 1);
+  const auto grouped = gemmRankShape("M19_N128_K256_ta0_tb1_B8_ag1_bg4_sa8192_sb33792_sy2560", 0, 1);
+  assert(grouped.output == 1 && grouped.batches == 8 && grouped.b_group == 4 &&
+         grouped.stride_a == 8192 && grouped.stride_b == 33792 && grouped.stride_y == 2560);
+  const auto zero_stride = gemmRankShape("M2_N256_K4096_ta0_tb0_B4_ag2_bg1_sa0", 3, 1);
+  assert(zero_stride.a_group == 2 && zero_stride.stride_a == 0);
+  for (const auto& bad_shape : {"M0_N32_K64_ta0_tb1", "M16_N32_K64_ta2_tb1", "M16_N32_K64_ta0_tb1_extra1",
+      "M16_N32_K64_ta0_tb1_bias2", "M16_N32_K64_ta0_tb1_crows16", "M16_N32_K64_ta0_tb1_bias_crows2_ccols1"}) {
+    bool bad = false; try { gemmRankShape(bad_shape, 0); } catch(const std::invalid_argument&) { bad = true; }
+    assert(bad);
+  }
+  for (const auto& bad_shape : {"M19_N128_K256_ta0_tb1_B0", "M19_N128_K256_ta0_tb1_B8_bg3",
+      "M19_N128_K256_ta0_tb1_B8_sy0", "M19_N128_K256_ta0_tb1_B65536"}) {
+    bool bad=false; try {gemmRankShape(bad_shape,0,1);}catch(const std::invalid_argument&){bad=true;}
+    assert(bad);
+  }
+  auto gemm = gemmRankOptions(shape, RankRow{"", {"default", "id=1", "id=2", "geometry2"}, false}, [] {return 0.;});
+  assert(gemm.configs.size() == 2 && gemm.configs[0] == "geometry0" && gemm.configs[1] == "geometry2");
+  assert(gemm.requests[0] == (std::vector<std::string>{"geometry0", "geometry1", "id=1"}));
+  assert(gemm.requests[1] == (std::vector<std::string>{"geometry2", "id=2"}));
+  assert(gemm.final_launches == (std::vector<std::string>{"same", "different"}));
+  gemm.select(1); assert(gemm.validate(0) == 0.);
+  bool gemm_bad = false; try { gemmRankOptions(shape, RankRow{"", {"id=1"}, false}, [] {return 0.;}); }
+  catch(const std::invalid_argument&) {gemm_bad = true;} assert(gemm_bad);
   UtNbitsShape ns{16,32,256,4,128,0,2}; UtNbitsConfig nc;
   hipdnn_ut_nbits_config(&ns,-1,&nc);
   auto no=nbitsRankOptions(ns,RankRow{"",{"default",nbitsConfigString(nc)},false}, [] {return 0.;});
@@ -553,6 +634,110 @@ int main() {
         binary = self.root / 'inputs'
         subprocess.run([os.environ.get('CXX', 'c++'), '-std=c++17', '-Wall', '-Wextra', '-Werror', '-I', str(HERE), str(source), '-o', str(binary)], check=True)
         subprocess.run([str(binary)], check=True)
+
+    def test_gemm_alias_report_and_preservation(self):
+        source = AUTOTUNE / 'gemm/lut/gfx1151.json'
+        doc = table.read_table(source)
+        point = table.inventory('gemm', doc)[0][0]
+        record = synthetic(point)
+        record['candidates'][1].update(config=record['candidates'][0]['config'] + ';alias=1',
+                                       requests=[point['old_config']], final_launch='actual old')
+        record['candidates'][0]['final_launch'] = 'actual default'
+        log = self.root / 'aliases.log'
+        log.write_text('UT_RANK ' + json.dumps(record) + '\n')
+        self.assertEqual(len(rank.evidence([log])), 1)
+        output = self.root / 'alias-built.json'
+        self.cli('gemm', 'rank-build', '--base', source, '--rank-log', log, '--out', output)
+        self.assertEqual(table.read_table(output), doc)
+        report = self.root / 'alias-report.csv'
+        self.cli('gemm', 'rank-report', '--from-lut', source, '--rank-log', log, '--out', report)
+        with report.open() as f:
+            row = next(csv.DictReader(f))
+        self.assertEqual(row['changed'], 'False')
+        self.assertEqual(row['old_status'], 'measured_final')
+        self.assertEqual(float(row['winner_over_old']), 1.)
+        self.assertEqual(float(row['old_over_default']), .9)
+        record['candidates'][0]['requests'] = [point['old_config']]
+        log.write_text('UT_RANK ' + json.dumps(record) + '\n')
+        with self.assertRaisesRegex(ValueError, 'ambiguous'):
+            rank.evidence([log])
+
+    def test_gemm_skipped_and_bf16_filter(self):
+        source = AUTOTUNE / 'gemm/lut/gfx1151.json'
+        doc = table.read_table(source)
+        rows, skipped = table.inventory('gemm', doc)
+        self.assertEqual((len(rows), len(skipped)), (len(doc['points']), 0))
+        # The 1254 refreshed-table points stay first; ranked exact keys append.
+        self.assertGreaterEqual(len(doc['points']), 1254)
+        for change, reason in ((dict(wts_dtype='F32'), 'mixed'), (dict(act_dtype='F64'), 'dtype'),
+                               (dict(phase='Any'), 'phase'), (dict(m=2), 'phase')):
+            modified = copy.deepcopy(doc)
+            modified['points'] = [{**doc['points'][0], **change}]
+            points, skipped = table.inventory('gemm', modified)
+            self.assertFalse(points)
+            self.assertIn(reason, skipped[0]['reason'])
+        output = self.root / 'bf16.csv'
+        self.cli('gemm', 'rank-seed', '--from-lut', source, '--dtype', 'bf16', '--sample', 20, '--seed', 111616, '--out', output)
+        self.assertEqual(len({r['shape'] for r in rank.read_csv(output)}), 20)
+        self.assertTrue(all('_Wbf16_' in r['leaf'] for r in rank.read_csv(output)))
+        record = synthetic(rows[0])
+        record['candidates'][record['selected']]['config'] = 'route=default'
+        table.update_points('gemm', doc, [record])
+        self.assertEqual(doc, table.read_table(source))
+        self.cli('gemm', 'rank-seed', '--from-lut', source.with_suffix('.fb'), '--out', output, success=False)
+        self.cli('gemm', 'rank-seed', '--from-lut', source, '--out', source, success=False)
+
+    def test_gemm_general_family_new_key_roundtrip(self):
+        source = AUTOTUNE / 'gemm/lut/gfx1151.json'
+        doc = table.read_table(source)
+        point = dict(phase='Wmma', act_dtype='F16', wts_dtype='F16', out_dtype='F16', trans_b='NN',
+                     batch_count=1, a_group=1, b_group=1, m=777, n=4096, k=1152)
+        self.assertNotIn(table.table_key('gemm', point), {table.table_key('gemm', p) for p in doc['points']})
+        general = 'route=gen_wmma;bm=128;bn=96;swizzle=0;wt_m=4;wt_n=3;bk=64;split_k=1;threads=128;tile_n=0;family=1'
+        legacy = 'route=wmma;bm=128;bn=128;swizzle=8;wt_m=4;wt_n=2;bk=64;split_k=1;threads=0;tile_n=0'
+        record = synthetic(dict(old_config=legacy, leaf='gemm/Xfp16_Wfp16_Yfp16', shape='M777_N4096_K1152_ta0_tb0'))
+        record['candidates'][1]['config'] = general
+        log = self.root / 'general.log'
+        log.write_text('UT_RANK ' + json.dumps(record) + '\n')
+        output = self.root / 'general.json'
+        self.cli('gemm', 'rank-build', '--base', source, '--rank-log', log, '--out', output)
+        built = table.read_table(output)
+        # Legacy points and configs are untouched; the new exact point uses a family-1 config.
+        self.assertEqual(built['points'][:len(doc['points'])], doc['points'])
+        self.assertEqual(built['configs'][:len(doc['configs'])], doc['configs'])
+        added = built['points'][-1]
+        self.assertEqual(table.table_key('gemm', added), table.table_key('gemm', point))
+        config = built['configs'][added['config']]
+        self.assertEqual((config['kind'], config['family']), ('Wmma', 1))
+        self.assertEqual(table.native_config('gemm', built, added), general)
+        rows, skipped = table.inventory('gemm', built)
+        self.assertFalse(skipped)
+        self.assertIn(('gemm/Xfp16_Wfp16_Yfp16', 'M777_N4096_K1152_ta0_tb0'), {(r['leaf'], r['shape']) for r in rows})
+        # Rebuilding with the same evidence keeps the exact table.
+        again = self.root / 'general-again.json'
+        self.cli('gemm', 'rank-build', '--base', output, '--rank-log', log, '--out', again)
+        self.assertEqual(table.read_table(again), built)
+
+    def test_gemm_output_batch_group_partitions_roundtrip(self):
+        doc = table.read_table(AUTOTUNE / 'gemm/lut/gfx1151.json')
+        template = next(p for p in doc['points'] if p['phase'] == 'Wmma' and p['act_dtype'] == 'F16')
+        template = dict(template, trans_b='NT')
+        points = [dict(template, m=19, n=128, k=256, out_dtype=out,
+                       batch_count=batch, a_group=1, b_group=group)
+                  for out, batch, group in [('F16', 1, 1), ('F32', 1, 1), ('F32', 8, 4), ('F32', 8, 2)]]
+        # uint16 indices survive the same importer with no renumbering.
+        doc['configs'] += [copy.deepcopy(doc['configs'][template['config']]) for _ in range(258)]
+        points[-1]['config'] = len(doc['configs']) - 1
+        self.assertGreater(points[-1]['config'], 255)
+        doc['points'] = points
+        before = copy.deepcopy(doc)
+        mapped, skipped = table.inventory('gemm', doc)
+        self.assertFalse(skipped)
+        self.assertEqual(len({p['key'] for p in mapped}), 4)
+        self.assertEqual(len({(p['leaf'], p['shape']) for p in mapped}), 4)
+        self.assertIn('_B8_ag1_bg4', mapped[2]['shape'])
+        table.update_points('gemm', doc, [synthetic(p) for p in mapped])
+        self.assertEqual(doc, before)
 
     def test_gpu_admission_boundary(self):
         source = self.root / 'phase.cpp'
@@ -653,6 +838,95 @@ int main() {
         subprocess.run([os.environ.get('CXX', 'c++'), '-std=c++17', '-Wall', '-Wextra', '-Werror',
                         '-I', str(AUTOTUNE / 'matmul_nbits'), str(source), '-o', str(binary)], check=True)
         subprocess.run([str(binary)], check=True)
+
+
+class GemmUint16SchemaTests(unittest.TestCase):
+    """GEMM LUT schema v5: every GemmTuneConfig knob is uint16 (GEM3)."""
+    setUp, tearDown, cli = TableTests.setUp, TableTests.tearDown, TableTests.cli
+    KNOBS = ('bm16', 'bn16', 'swizzle', 'wt_m', 'wt_n', 'bk', 'split_k', 'threads', 'tile_n', 'family')
+
+    @staticmethod
+    def tool():
+        import importlib.util
+        spec = importlib.util.spec_from_file_location('gemm_update_lut', AUTOTUNE / 'gemm/scripts/update_lut.py')
+        module = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(module)
+        return module
+
+    @staticmethod
+    def config(**values):
+        c = dict(kind='Gemv', bm16=0, bn16=0, swizzle=0, wt_m=0, wt_n=0, bk=0, split_k=0, threads=256, tile_n=256)
+        c.update(values)
+        return c
+
+    def synthetic(self):
+        doc = table.read_table(AUTOTUNE / 'gemm/lut/gfx1151.json')
+        doc['configs'] = [self.config(), dict(self.config(kind='Wmma'), **{k: 65535 for k in self.KNOBS})]
+        doc['points'] = [dict(phase=phase, act_dtype='F16', wts_dtype='F16', out_dtype='F16', trans_b='NN',
+                              batch_count=1, a_group=1, b_group=1, config=i, m=1, n=4096, k=1024)
+                         for i, phase in enumerate(('GemvNn', 'Wmma'))]
+        doc['fallbacks'] = []
+        return doc
+
+    def test_config_knobs_are_uint16(self):
+        tool = self.tool()
+        for knob in self.KNOBS:
+            for value in (0, 255, 256, 65535):
+                tool.check_config(self.config(**{knob: value}))
+            for value in (-1, 65536, 1.5, 256.0, True, '1', None):
+                with self.assertRaises(ValueError, msg=(knob, value)):
+                    tool.check_config(self.config(**{knob: value}))
+        tool.check_config({k: v for k, v in self.config().items()})  # family may be omitted
+        for broken in ({k: v for k, v in self.config().items() if k != 'tile_n'}, self.config(tile_m=1),
+                       self.config(kind='Any')):
+            with self.assertRaises(ValueError):
+                tool.check_config(broken)
+
+    def test_tracked_table_is_v5(self):
+        tool = self.tool()
+        doc = table.read_table(AUTOTUNE / 'gemm/lut/gfx1151.json')
+        self.assertEqual((doc['schema_version'], tool.SCHEMA_VERSION), (5, 5))
+        tool.check_rank_table(doc)
+        self.assertEqual((AUTOTUNE / 'gemm/lut/gfx1151.fb').read_bytes()[4:8], b'GEM3')
+
+    def test_compile_roundtrip_and_old_schema(self):
+        source = self.root / 'u16.json'
+        source.write_text(json.dumps(self.synthetic()))
+        old = self.synthetic()
+        old['schema_version'] = 4
+        (self.root / 'v4.json').write_text(json.dumps(old))
+        self.cli('gemm', 'compile', '--out', self.root / 'v4.json', '--flatc', 'unused', success=False)
+        for knob, value in (('tile_n', 65536), ('bk', -1), ('threads', 256.0), ('split_k', True)):
+            doc = self.synthetic()
+            doc['configs'][0][knob] = value
+            bad = self.root / ('bad_' + knob + '.json')
+            bad.write_text(json.dumps(doc))
+            self.cli('gemm', 'compile', '--out', bad, '--flatc', 'unused', success=False)
+            self.assertFalse(bad.with_suffix('.fb').exists())
+        migrated = self.root / 'migrated.json'
+        self.cli('gemm', 'compact', '--input', self.root / 'v4.json', '--out', migrated)
+        self.assertEqual(json.loads(migrated.read_text())['schema_version'], 5)
+        flatc = os.environ.get('FLATC') or shutil.which('flatc')
+        if not flatc:
+            print('GEMM flatc wire roundtrip not run: set FLATC to the maintained compiler')
+            return
+        self.cli('gemm', 'compile', '--out', source, '--flatc', flatc)
+        binary = source.with_suffix('.fb')
+        self.assertEqual(binary.read_bytes()[4:8], b'GEM3')
+        decoded = self.root / 'decoded'
+        decoded.mkdir()
+        result = subprocess.run([flatc, '--json', '--strict-json', '--defaults-json', '-o', str(decoded),
+                                 str(AUTOTUNE / 'gemm/gemm_autotune.fbs'), '--', str(binary)],
+                                capture_output=True, text=True)
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        back = json.loads((decoded / 'u16.json').read_text())
+        self.assertEqual(back['schema_version'], 5)
+        expected = [dict(c, family=c.get('family', 0)) for c in self.synthetic()['configs']]
+        self.assertEqual(back['configs'], expected)
+        tracked = self.root / 'gfx1151.json'
+        shutil.copy(AUTOTUNE / 'gemm/lut/gfx1151.json', tracked)
+        self.cli('gemm', 'compile', '--out', tracked, '--flatc', flatc)
+        self.assertEqual(tracked.with_suffix('.fb').read_bytes(), (AUTOTUNE / 'gemm/lut/gfx1151.fb').read_bytes())
 
 
 if __name__ == '__main__':

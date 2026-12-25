@@ -29,6 +29,7 @@ struct hipDeviceProp_t {
 #define HIPBLAS_STATUS_SUCCESS 0
 #define hipMemcpyHostToDevice 0
 #define hipMemcpyDeviceToHost 1
+#define hipMemcpyDeviceToDevice 2
 #define hipHostMallocDefault 0
 #define hipHostMallocMapped 0
 #define hipHostMallocNonCoherent 0
@@ -74,6 +75,11 @@ extern "C" hipError_t hipHostGetDevicePointer(void **devPtr, void *hstPtr,
                                               unsigned int flags);
 extern "C" const char *hipGetErrorString(hipError_t error);
 extern "C" hipError_t hipGetLastError();
+// hipPointerGetAttribute's allocation id (lib/Runtime/real/matmul.cpp's bf16
+// weight copy). The value only names the attribute in a GPU-free build.
+#define HIP_POINTER_ATTRIBUTE_BUFFER_ID 7
+extern "C" hipError_t hipPointerGetAttribute(void *data, int attribute,
+                                             void *ptr);
 extern "C" hipblasStatus_t hipblasLtCreate(hipblasLtHandle_t *handle);
 extern "C" hipblasStatus_t hipblasLtDestroy(hipblasLtHandle_t handle);
 

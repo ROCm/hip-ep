@@ -186,6 +186,27 @@ COVERAGE=N` (any leaf, or the top-level aggregator) builds and runs it.
   (`genCase()`'s `O(M*K*N)`, no BLAS) is now multithreaded over `N` to keep
   this affordable; see the comment above `genCase()` in any
   `matmul_nbits/*/test_matmul_nbits*.cpp`.
+- **gemm** (`Xfp16_Wfp16_Yfp16`, `Xbf16_Wbf16_Ybf16`, `Xfp32_Wfp32_Yfp32`,
+  `Xfp16_Wfp16_Yfp32`, `Xbf16_Wbf16_Yfp32`): three hand-enumerated lists in
+  each `test_gemm.cpp`. (1) 30 real-model `(M,N,K)` points (M in
+  `{1,16,64,128,512,1024}` over the 1024/2048/4096/11008/14336 layer
+  families) with TA/TB, alpha and C row/column broadcast round-robined;
+  COVERAGE thins them (tier1 = 6, tier2 = 20, tier3 = 30). (2) 18 categorical
+  cases at every tier: TA x TB x C broadcast `{1,M} x {1,N}` on batched tails
+  (M = 17/33/65 by tier) with shared B and padded/zero batch strides, K = 0,
+  and parallel NN with shared B. (3) Route cases (`kRoutes[]`, tiered): an
+  exact gfx1151 LUT key for every general family of the leaf's dtype (F16
+  families 1, 2, 7, 8, 9; F32 families 3, 4, 5, 6, 10; one cheap point each
+  at tier1), the Gemma-4 transposed-A list, the fused bias signature (beta 1,
+  C `[1,N]`) and gates that must keep the existing route (beta != 1, full C,
+  NT, shared inputs, and the dtypes without general points). Each route case
+  also asserts the route it captured: the expected family under `lookup` on
+  gfx1151, never the general family under `online`; a wrong route fails the
+  leaf. (4) The four 16-bit-input leaves add a transposed-A small-M list
+  (`kTransASmallM[]`, 3/6/9 by tier): TA=1, M <= 16 with an FP32 output or
+  more than one batch, which must run and match the reference. Per tier:
+  fp16 35/61/78 cases, fp32 30/49/64, the other three 29/48/61. The CPU
+  reference is multithreaded over output rows.
 - **qmoe_ragged_mm**: routing `{balanced, empty experts, skewed}` x input
   `{contiguous, FC1 gather}` x bias `{off,on}` x zero points `{off,on}` (24
   combos) on a shape list COVERAGE thins (tier1 = 1 shape, tier2 = 2, tier3 =
