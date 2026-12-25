@@ -131,13 +131,20 @@ __global__ void __launch_bounds__(kTopKSmallBlock)
   float lkey[kTopKSmallMax];
   int lidx[kTopKSmallMax];
   int cnt = 0;
+  float threshold_key = -INFINITY;
+  int threshold_idx = INT32_MAX;
   for (int64_t i = t; i < axis_size; i += kTopKSmallBlock) {
     float v = topk_elem_to_float(row[i]);
     float key = lg ? v : -v;
     const int idx = static_cast<int>(i);
-    if (cnt == k &&
-        !topk_pair_before(key, idx, lkey[k - 1], lidx[k - 1], 1))
-      continue;
+    if (cnt == k) {
+      if (key < threshold_key)
+        continue;
+      // An ordered greater key wins; ties and NaNs need the pair ordering.
+      if (!(key > threshold_key) &&
+          !topk_pair_before(key, idx, threshold_key, threshold_idx, 1))
+        continue;
+    }
     int pos = cnt < k ? cnt : k - 1;
     while (pos > 0 &&
            topk_pair_before(key, idx, lkey[pos - 1], lidx[pos - 1], 1)) {
@@ -149,6 +156,10 @@ __global__ void __launch_bounds__(kTopKSmallBlock)
     lidx[pos] = idx;
     if (cnt < k)
       ++cnt;
+    if (cnt == k) {
+      threshold_key = lkey[k - 1];
+      threshold_idx = lidx[k - 1];
+    }
   }
   int head = 0;
   const int64_t out_base = static_cast<int64_t>(blockIdx.x) * k;

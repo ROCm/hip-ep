@@ -193,6 +193,23 @@ class TestTopK:
             np.testing.assert_array_equal(actual[0][0, row], scores[expected_indices])
 
     @pytest.mark.parametrize("largest", [1, 0])
+    def test_topk_small_k_threshold_handles_nan_and_ties(self, model_runner, largest):
+        # A single lane sees these keys in order and fills its local list with
+        # a NaN before it sees better, worse, and tied finite candidates.
+        block_size = 256
+        keys = np.array([5, 4, np.nan, 6, 3, 4, 7, 5], dtype=np.float16)
+        x_shape = [1, (len(keys) - 1) * block_size + 1]
+        x = np.full(x_shape, np.nan, dtype=np.float16)
+        x[0, ::block_size] = keys if largest else -keys
+        model = _make_topk_model(
+            x_shape, 3, axis=1, largest=largest, sorted_=1, dtype=np.float16
+        )
+        actual, _ = model_runner.run_sample(model, [x])
+        indices = [6 * block_size, 3 * block_size, 0]
+        np.testing.assert_array_equal(actual[1][0], indices)
+        np.testing.assert_array_equal(actual[0][0], x[0, indices])
+
+    @pytest.mark.parametrize("largest", [1, 0])
     @pytest.mark.parametrize(
         "axis_size,k",
         [
