@@ -304,7 +304,6 @@ module {
         : (tensor<?xf32>, tensor<1xi64>, tensor<1xi64>,
            tensor<1xi64>, tensor<1xi64>) -> tensor<?xf32>
 
-    // CHECK-NOT: tensor.extract_slice
     // CHECK-DAG: %[[C1:.*]] = arith.constant 1 : index
     // CHECK-DAG: %[[C3:.*]] = arith.constant 3 : index
     // CHECK-DAG: %[[DIM:.*]] = tensor.dim %{{.*}} : tensor<?xf32>
@@ -318,7 +317,30 @@ module {
     // CHECK: %[[CAP:.*]] = arith.select %[[EMPTY]], %[[DIM]], %[[EXT]] : index
     // CHECK: tensor.empty(%[[CAP]]) : tensor<?xf32>
     // CHECK: hip.slice({{.*}}) ins({{.*}}, {{.*}}, {{.*}} : tensor<?xf32>, tensor<1xi64>, tensor<1xi64>)
+    // The allocation may keep capacity, but consumers get the exact extent.
+    // CHECK: tensor.extract_slice
     return %r : tensor<?xf32>
+  }
+
+  // Test 7b: a ranked dynamic slice can be empty at runtime even when its
+  // bounds are distinct constants. Keep the allocation capacity for the
+  // runtime Slice, then expose the zero logical extent through a view.
+  func.func @test_slice_native_ranked_empty_extent(
+      %input: tensor<1x1x?x512xf16>)
+      -> tensor<1x1x?x512xf16> {
+    // CHECK-LABEL: func.func @test_slice_native_ranked_empty_extent
+    %starts = arith.constant dense<[1]> : tensor<1xi64>
+    %ends = arith.constant dense<[9223372036854775807]> : tensor<1xi64>
+    %axes = arith.constant dense<[2]> : tensor<1xi64>
+    %steps = arith.constant dense<[2]> : tensor<1xi64>
+    %r = "onnx.Slice"(%input, %starts, %ends, %axes, %steps)
+        : (tensor<1x1x?x512xf16>, tensor<1xi64>, tensor<1xi64>,
+           tensor<1xi64>, tensor<1xi64>) -> tensor<1x1x?x512xf16>
+
+    // CHECK: tensor.empty(%{{.*}}) : tensor<1x1x?x512xf16>
+    // CHECK: hip.slice
+    // CHECK: tensor.extract_slice
+    return %r : tensor<1x1x?x512xf16>
   }
 
   // Test 8: the decode-mask idiom from Gemma-4 26B-A4B. `starts` is
@@ -363,6 +385,7 @@ module {
     // CHECK: %[[CAP:.*]] = arith.select %[[EMPTY]], %[[D1]], %[[EXT]] : index
     // CHECK: tensor.empty(%[[D0]], %[[CAP]]) : tensor<?x?xi64>
     // CHECK: hip.slice
+    // CHECK: tensor.extract_slice
     return %r : tensor<?x?xi64>
   }
 
@@ -388,6 +411,7 @@ module {
     // CHECK: %[[CAP:.*]] = arith.select %[[EMPTY]], %[[DIM]], %[[EXT]] : index
     // CHECK: tensor.empty(%[[CAP]]) : tensor<?xi64>
     // CHECK: hip.slice
+    // CHECK: tensor.extract_slice
     return %r : tensor<?xi64>
   }
 
@@ -436,6 +460,7 @@ module {
     // CHECK: %[[CAP:.*]] = arith.select %[[EMPTY]], %[[D1]], %[[EXT]] : index
     // CHECK: tensor.empty(%[[D0]], %[[CAP]]) : tensor<?x?xi64>
     // CHECK: hip.slice
+    // CHECK: tensor.extract_slice
     return %r : tensor<?x?xi64>
   }
 
@@ -586,6 +611,7 @@ module {
     // CHECK: %[[CAP:.*]] = arith.select %{{.*}}, %[[D1]], %{{.*}} : index
     // CHECK: tensor.empty(%[[D0]], %[[CAP]]) : tensor<?x?xi64>
     // CHECK: hip.slice
+    // CHECK: tensor.extract_slice
     return %r : tensor<?x?xi64>
   }
 
@@ -616,6 +642,7 @@ module {
     // CHECK: %[[CAP:.*]] = arith.select %{{.*}}, %[[D1]], %{{.*}} : index
     // CHECK: tensor.empty(%[[D0]], %[[CAP]]) : tensor<?x?xi64>
     // CHECK: hip.slice
+    // CHECK: tensor.extract_slice
     return %r : tensor<?x?xi64>
   }
 
@@ -1011,6 +1038,7 @@ module {
     // CHECK-NOT: hip.readback_scalar
     // CHECK: tensor.empty(%{{.*}}, %{{.*}}, %{{.*}}, %{{.*}}) : tensor<?x?x?x?xf32>
     // CHECK: hip.slice
+    // CHECK: tensor.extract_slice
     return %r : tensor<?x?x?x?xf32>
   }
 
