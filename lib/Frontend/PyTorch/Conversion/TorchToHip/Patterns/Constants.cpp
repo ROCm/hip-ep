@@ -5,10 +5,12 @@
 
 #include "Conversion/TorchToHip/CompileDevice.h"
 #include "Conversion/TorchToHip/Patterns.h"
+#include "Conversion/TorchToHip/TorchShape.h"
 
 #include "hip/Conversion/HipConversionUtils.h"
 #include "hip/Dialect/Hip/IR/HipDialect.h"
 #include "mlir/Dialect/Arith/IR/Arith.h"
+#include "mlir/Dialect/Arith/Utils/Utils.h"
 #include "mlir/Dialect/Func/IR/FuncOps.h"
 #include "mlir/Dialect/Tensor/IR/Tensor.h"
 #include "mlir/IR/BuiltinAttributes.h"
@@ -83,15 +85,79 @@ class ArangeLowering
     : public OpConversionPattern<Torch::AtenArangeStartStepOp> {
   using OpConversionPattern::OpConversionPattern;
 
+  // arange(start, end, 1) with a constant start and a run-time end. The length
+  // is end - start, a size the shape proofs can follow.
+  LogicalResult lowerDynamic(Torch::AtenArangeStartStepOp op,
+                             OneToNOpAdaptor adaptor, RankedTensorType type,
+                             ConversionPatternRewriter &rewriter) const {
+    int64_t start, step;
+    ValueRange end = adaptor.getEnd();
+    Type element = type.getElementType();
+    if (!matchPattern(op.getStart(), Torch::m_TorchConstantInt(&start)) ||
+        !matchPattern(op.getStep(), Torch::m_TorchConstantInt(&step)) ||
+        start < 0 || step != 1 || end.size() != 1 ||
+        !end.front().getType().isSignlessInteger(64) ||
+        !(element.isSignlessInteger(64) || element.isSignlessInteger(32)))
+      return rewriter.notifyMatchFailure(
+          op, "requires a nonnegative constant start, unit step, an integer "
+              "dtype and a run-time end");
+    FailureOr<Value> ctxOrFailure = hip::getContextArg(op, rewriter);
+    if (failed(ctxOrFailure))
+      return failure();
+    Location loc = op.getLoc();
+    OpFoldResult endSize =
+        hip::pytorch::toIndexSize(rewriter, loc, end.front());
+    OpFoldResult length = endSize;
+    if (start != 0) {
+      Value startIndex =
+          arith::ConstantIndexOp::create(rewriter, loc, start).getResult();
+      length = arith::SubIOp::create(
+                   rewriter, loc,
+                   getValueOrCreateConstantIndexOp(rewriter, loc, endSize),
+                   startIndex)
+                   .getResult();
+    }
+    FailureOr<Value> init =
+        hip::pytorch::createEmpty(rewriter, op, type, {length});
+    if (failed(init))
+      return failure();
+
+    auto scalarType = RankedTensorType::get({}, element);
+    auto scalar = [&](Value value) -> Value {
+      return tensor::FromElementsOp::create(rewriter, loc, scalarType, value);
+    };
+    auto constant = [&](int64_t value) -> Value {
+      return hip::ConstantOp::create(
+                 rewriter, loc, scalarType,
+                 DenseElementsAttr::get(
+                     scalarType,
+                     APInt(cast<IntegerType>(element).getWidth(), value,
+                           /*isSigned=*/true)))
+          .getResult();
+    };
+    Value limit = end.front();
+    if (element.isSignlessInteger(32))
+      limit = arith::TruncIOp::create(rewriter, loc, element, limit);
+    auto range =
+        hip::RangeOp::create(rewriter, loc, *ctxOrFailure, constant(start),
+                             scalar(limit), constant(step), *init);
+    rewriter.replaceOp(op, range->getResults());
+    return success();
+  }
+
   LogicalResult
-  matchAndRewrite(Torch::AtenArangeStartStepOp op, OneToNOpAdaptor,
+  matchAndRewrite(Torch::AtenArangeStartStepOp op, OneToNOpAdaptor adaptor,
                   ConversionPatternRewriter &rewriter) const override {
     auto type =
         getTypeConverter()->convertType<RankedTensorType>(op.getResult());
-    if (!type || type.getRank() != 1 || type.isDynamicDim(0) ||
-        type.getDimSize(0) == 0)
+    // A range whose end is a run-time size, such as the positions of a
+    // sequence of dynamic length.
+    const bool dynamicLength =
+        type && type.getRank() == 1 && type.isDynamicDim(0);
+    if (!type || type.getRank() != 1 ||
+        (!dynamicLength && type.getDimSize(0) == 0))
       return rewriter.notifyMatchFailure(
-          op, "requires a nonempty static one-dimensional range");
+          op, "requires a nonempty one-dimensional range");
     Type element = type.getElementType();
     if (!element.isF32() && !element.isSignlessInteger(32) &&
         !element.isSignlessInteger(64))
@@ -129,6 +195,9 @@ class ArangeLowering
           pin)))
       return rewriter.notifyMatchFailure(
           op, "requires an unpinned strided ROCm range");
+
+    if (dynamicLength)
+      return lowerDynamic(op, adaptor, type, rewriter);
 
     // A range over float constants, such as the pixel centers of a position
     // grid: arange(0.5, 32). hip.range takes float bounds, so it lowers like

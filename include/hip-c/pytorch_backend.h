@@ -83,8 +83,10 @@ hipep_pytorch_output_count(const hipep_pytorch_executable *executable);
 /*
  * Return the compiled input or output descriptor. Indices follow the entry
  * function's arguments and results; its arrays live with the executable.
- * Every tensor is contiguous (row-major) with static sizes. run_graph's
- * buffers must have exactly these dtypes, sizes and layout.
+ * Every tensor is contiguous (row-major). A size that is dynamic is -1, and a
+ * stride that depends on a dynamic size is -1. run_graph's buffers must have
+ * exactly these dtypes, sizes and layout; an executable with dynamic sizes is
+ * run with run_graph_shaped instead.
  */
 HIPEP_PYTORCH_API int32_t
 hipep_pytorch_get_input_desc(const hipep_pytorch_executable *executable,
@@ -106,6 +108,50 @@ HIPEP_PYTORCH_API int32_t hipep_pytorch_run_graph(
     hipep_pytorch_executable *executable, void *const *inputs,
     uint32_t input_count, void *const *outputs, uint32_t output_count,
     void *stream);
+
+/*
+ * Dynamic sizes. A graph exported with torch.export symbolic dimensions is
+ * compiled once and runs for every size in the exported ranges. It stays
+ * valid only for inputs that satisfy the export's constraints (the same
+ * symbol is the same size everywhere, within its [min, max]); the calls below
+ * check them before every run.
+ */
+
+/* Nonzero if any input or output size is dynamic. run_graph then fails with
+ * HIPEP_PYTORCH_INVALID_ARGUMENT. */
+HIPEP_PYTORCH_API uint32_t
+hipep_pytorch_is_dynamic(const hipep_pytorch_executable *executable);
+
+/* The graph's shape symbols (e.g. "s0") and their inclusive ranges. The name
+ * lives with the executable. */
+HIPEP_PYTORCH_API uint32_t
+hipep_pytorch_symbol_count(const hipep_pytorch_executable *executable);
+
+HIPEP_PYTORCH_API int32_t hipep_pytorch_get_symbol(
+    const hipep_pytorch_executable *executable, uint32_t index,
+    const char **name, int64_t *min, int64_t *max);
+
+/*
+ * Compute the output sizes for concrete input sizes. input_sizes holds the
+ * sizes of every input, concatenated in input order (input_size_count is the
+ * sum of the input ranks); output_sizes receives the sizes of every output
+ * the same way. Works for static executables too. Sizes that violate the
+ * compiled signature return HIPEP_PYTORCH_INVALID_ARGUMENT.
+ */
+HIPEP_PYTORCH_API int32_t hipep_pytorch_output_shapes(
+    const hipep_pytorch_executable *executable, const int64_t *input_sizes,
+    size_t input_size_count, int64_t *output_sizes, size_t output_size_count);
+
+/*
+ * Like run_graph, for buffers with the concrete sizes given in input_sizes
+ * (layout as in output_shapes). Output buffers must have the sizes
+ * output_shapes reports. A graph that produces another output size fails
+ * with HIPEP_PYTORCH_ERROR instead of writing to the buffers.
+ */
+HIPEP_PYTORCH_API int32_t hipep_pytorch_run_graph_shaped(
+    hipep_pytorch_executable *executable, void *const *inputs,
+    uint32_t input_count, const int64_t *input_sizes, size_t input_size_count,
+    void *const *outputs, uint32_t output_count, void *stream);
 
 /* Release the executable after all active host calls have returned. */
 HIPEP_PYTORCH_API void

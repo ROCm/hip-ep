@@ -21,12 +21,27 @@ namespace Torch = mlir::torch::Torch;
 
 namespace {
 
-bool isResizeTensor(RankedTensorType type, int64_t rank) {
+/// `allowDynamicBatch` admits a dynamic dim 0; the sampled extents stay static.
+bool isResizeTensor(RankedTensorType type, int64_t rank,
+                    bool allowDynamicBatch = false) {
   constexpr int64_t maxExactF32Coordinate = 1 << 24;
   return type && type.getRank() == rank &&
-         llvm::all_of(type.getShape(), [maxExactF32Coordinate](int64_t extent) {
-           return extent > 0 && extent <= maxExactF32Coordinate;
+         llvm::all_of(llvm::enumerate(type.getShape()), [&](auto entry) {
+           if (allowDynamicBatch && entry.index() == 0 &&
+               ShapedType::isDynamic(entry.value()))
+             return true;
+           return entry.value() > 0 && entry.value() <= maxExactF32Coordinate;
          });
+}
+
+/// The destination of a resize whose dynamic batch is the input's.
+Value resizeEmpty(OpBuilder &builder, Location loc, RankedTensorType result,
+                  Type element, Value input) {
+  SmallVector<Value> dynamic;
+  if (result.isDynamicDim(0))
+    dynamic.push_back(tensor::DimOp::create(builder, loc, input, 0));
+  return tensor::EmptyOp::create(builder, loc, result.getShape(), element,
+                                 dynamic);
 }
 
 template <typename TorchOp>
@@ -73,9 +88,10 @@ class BilinearLowering : public OpConversionPattern<TorchOp> {
     auto result =
         this->getTypeConverter()->template convertType<RankedTensorType>(
             op.getResult());
-    if (!isResizeTensor(source, 4) || !isResizeTensor(result, 4) ||
+    if (!isResizeTensor(source, 4, true) || !isResizeTensor(result, 4, true) ||
         source.getShape().take_front(2) != result.getShape().take_front(2))
-      return rewriter.notifyMatchFailure(op, "requires static NCHW tensors");
+      return rewriter.notifyMatchFailure(
+          op, "requires NCHW tensors with at most a dynamic batch");
     Type element = source.getElementType();
     if ((!element.isF16() && !element.isF32()) ||
         element != result.getElementType())
@@ -98,8 +114,7 @@ class BilinearLowering : public OpConversionPattern<TorchOp> {
       return failure();
 
     Location loc = op.getLoc();
-    auto init =
-        tensor::EmptyOp::create(rewriter, loc, result.getShape(), element);
+    auto init = resizeEmpty(rewriter, loc, result, element, input);
     auto resize = hip::ResizeOp::create(
         rewriter, loc, TypeRange{result}, *ctxOrFailure, input, ValueRange{},
         init, rewriter.getI64IntegerAttr(1),
@@ -185,7 +200,7 @@ class NearestScaleTwoLowering
     auto source = dyn_cast<RankedTensorType>(input.getType());
     auto result =
         getTypeConverter()->convertType<RankedTensorType>(op.getResult());
-    if (!isResizeTensor(source, 4) || !isResizeTensor(result, 4) ||
+    if (!isResizeTensor(source, 4, true) || !isResizeTensor(result, 4, true) ||
         source.getShape().take_front(2) != result.getShape().take_front(2) ||
         source.getElementType() != result.getElementType() ||
         (!source.getElementType().isF16() && !source.getElementType().isF32() &&
@@ -199,8 +214,8 @@ class NearestScaleTwoLowering
     if (failed(ctxOrFailure))
       return failure();
     Location loc = op.getLoc();
-    Value init = tensor::EmptyOp::create(rewriter, loc, result.getShape(),
-                                         result.getElementType());
+    Value init =
+        resizeEmpty(rewriter, loc, result, result.getElementType(), input);
     auto resize = hip::ResizeOp::create(
         rewriter, loc, TypeRange{result}, *ctxOrFailure, input, ValueRange{},
         init, rewriter.getI64IntegerAttr(0), rewriter.getI64IntegerAttr(1),

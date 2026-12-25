@@ -5,6 +5,8 @@
 
 #include "TargetDialects.h"
 
+#include "Conversion/TorchToHip/TorchShape.h"
+
 #include "hip/Dialect/Hip/IR/HipDialect.h"
 #include "mlir/Dialect/Arith/IR/Arith.h"
 #include "mlir/Dialect/Func/IR/FuncOps.h"
@@ -14,4 +16,5 @@
 void mlir::hip::pytorch::registerTargetDialects(DialectRegistry &registry) {
   registry.insert<arith::ArithDialect, func::FuncDialect, HipDialect,
                   tensor::TensorDialect>();
+  registerShapeInterfaces(registry);
 }
