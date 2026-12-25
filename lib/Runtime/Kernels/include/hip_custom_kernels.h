@@ -2671,6 +2671,17 @@ HIP_KERNEL_API int hip_slice(
     int rank,
     int hip_dtype);
 
+/* Single-index dynamic Slice fast path. Supports ranks 1-8, FP16/FP32/INT32/
+ * INT64 data, and INT32/INT64 indices. The kernel reads starts/ends and
+ * optional axes/steps directly from device memory, resolves ONNX clamping and
+ * logical output extent on device, and zero-fills any over-allocated tail. */
+HIP_KERNEL_API int hip_slice_dynamic_k1(
+    void* stream, const void* input, const void* starts, const void* ends,
+    const void* axes, const void* steps, void* output,
+    const int64_t* input_shape_host, const int64_t* output_shape_host,
+    int rank, int axes_num_elements, int steps_num_elements,
+    int data_hip_dtype, int index_hip_dtype);
+
 /* =========================================================================
  * ScatterND (ONNX-13+ with optional `reduction`)
  * =========================================================================
