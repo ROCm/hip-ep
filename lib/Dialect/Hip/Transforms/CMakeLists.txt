@@ -30,6 +30,7 @@ add_library(HipDialectTransforms STATIC
   fusion_pattern/mla_attention_fusion.cpp
   fusion_pattern/pad_pad_fusion.cpp
   fusion_pattern/patch_embed_conv_to_gemm.cpp
+  fusion_pattern/pointwise_conv_to_gemm.cpp
   fusion_pattern/batch_norm_fusion.cpp
   fusion_pattern/geglu_fusion.cpp
   fusion_pattern/gelu_fusion.cpp
@@ -46,6 +47,7 @@ add_library(HipDialectTransforms STATIC
   AssignOpStateSlots.cpp
   BufferUtils.cpp
   CollectPoolMetadata.cpp
+  ConvToGemm.cpp
   DecomposeConvTranspose.cpp
   DecomposeMatMulNBits.cpp
   ExternalizeConstants.cpp
