@@ -28,15 +28,35 @@ void *chunkWorkspace(RuntimeState *state, int64_t batch, int64_t seq_len,
   return hipdnn_ep_state_get_workspace(state);
 }
 
+/// A replay's pending tokens, when there are any (pending_counts given).
+struct Replay {
+  hip_gated_delta_net_ggml_replay_t replay{};
+  bool given = false;
+  Replay(const float *keys, const float *values, const float *gates,
+         const int32_t *counts, int64_t pending, int64_t keep)
+      : given(counts != nullptr) {
+    replay.keys = keys;
+    replay.values = values;
+    replay.gates = gates;
+    replay.counts = counts;
+    replay.pending = pending;
+    replay.keep = keep != 0;
+  }
+  const hip_gated_delta_net_ggml_replay_t *get() const {
+    return given ? &replay : nullptr;
+  }
+};
+
 } // namespace
 
-int wrap_gated_delta_net_ggml(RuntimeState *state, const float *query,
-                              const float *key, const float *value,
-                              const float *gate, const float *beta,
-                              const float *initial_state, float *output,
-                              int64_t batch, int64_t seq_len,
-                              int64_t num_heads_qk, int64_t num_heads_v,
-                              int64_t head_size, int64_t snapshots) {
+int wrap_gated_delta_net_ggml(
+    RuntimeState *state, const float *query, const float *key,
+    const float *value, const float *gate, const float *beta,
+    const float *initial_state, float *output, const float *pending_keys,
+    const float *pending_values, const float *pending_gates,
+    const int32_t *pending_counts, int64_t batch, int64_t seq_len,
+    int64_t num_heads_qk, int64_t num_heads_v, int64_t head_size,
+    int64_t snapshots, int64_t pending, int64_t keep) {
   // main_graph drops this return value, so a nonzero status must also land in
   // the device error flag that inference_compute reads after the stream sync.
   const auto finish = [&](int status) {
@@ -59,16 +79,21 @@ int wrap_gated_delta_net_ggml(RuntimeState *state, const float *query,
       stream, query, key, value, gate, beta, initial_state, output, nullptr, 0,
       batch, seq_len, num_heads_qk, num_heads_v, head_size, snapshots,
       chunkWorkspace(state, batch, seq_len, num_heads_v, head_size),
-      /*replay=*/nullptr));
+      Replay(pending_keys, pending_values, pending_gates, pending_counts,
+             pending, keep)
+          .get()));
 }
 
 int wrap_gated_delta_net_ggml_cache(
     RuntimeState *state, const float *query, const float *key,
     const float *value, const float *gate, const float *beta,
     const float *initial_state, const float *cache, float *output,
-    float *cache_out, int64_t batch, int64_t seq_len, int64_t num_heads_qk,
-    int64_t num_heads_v, int64_t head_size, int64_t snapshots,
-    int64_t first_element, int64_t slot_stride, int64_t cache_elements) {
+    float *cache_out, const float *pending_keys, const float *pending_values,
+    const float *pending_gates, const int32_t *pending_counts, int64_t batch,
+    int64_t seq_len, int64_t num_heads_qk, int64_t num_heads_v,
+    int64_t head_size, int64_t snapshots, int64_t first_element,
+    int64_t slot_stride, int64_t cache_elements, int64_t pending,
+    int64_t keep) {
   const auto finish = [&](int status) {
     if (status != 0 && state)
       hipdnn_ep_state_set_error_flag(state, status);
@@ -101,7 +126,9 @@ int wrap_gated_delta_net_ggml_cache(
       cache_out + first_element, slot_stride, batch, seq_len, num_heads_qk,
       num_heads_v, head_size, snapshots,
       chunkWorkspace(state, batch, seq_len, num_heads_v, head_size),
-      /*replay=*/nullptr));
+      Replay(pending_keys, pending_values, pending_gates, pending_counts,
+             pending, keep)
+          .get()));
 }
 
 int wrap_gated_delta_net_ggml_packed(RuntimeState *state, const float *qkv,

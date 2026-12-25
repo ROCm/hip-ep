@@ -9379,6 +9379,15 @@ def Hip_GatedDeltaNetGgmlOp : Hip_DpsOp_AutoReify<"gated_delta_net_ggml"> {
     `snapshots` tokens, the newest first; slots past the step's tokens are
     not written. `D` is 32, 64, 128 or 256.
 
+    A `replay` (`ggml_gated_delta_net_ext`, speculative decoding's rollback)
+    runs pending tokens on the state first, as a step's tokens run, giving no
+    attention: the first `counts[b]` of sequence b's P pending tokens, their
+    `keys` `[B, P, Hk, D]`, `values` `[B, P, Hv, D]` and `gates`
+    `[B, 2 P, Hv, 1]` (the P gates, then the P betas), all F32, and `counts`
+    I32 `[1, 1, 1, B]`. It takes one snapshot; with `keep_replayed` that is
+    the state after the pending tokens, the step's tokens giving their
+    attention alone.
+
     ```mlir
     hip.gated_delta_net_ggml(%ctx)
         ins(%q, %k, %v, %g, %b, %s : memref<1x?x16x128xf32, 1>, ...)
@@ -9393,13 +9402,16 @@ def Hip_GatedDeltaNetGgmlOp : Hip_DpsOp_AutoReify<"gated_delta_net_ggml"> {
     Hip_TensorOrMemRef:$gate,
     Hip_TensorOrMemRef:$beta,
     Hip_TensorOrMemRef:$state,
+    Variadic<Hip_TensorOrMemRef>:$replay,
     Hip_TensorOrMemRef:$output,
-    I64Attr:$snapshots
+    I64Attr:$snapshots,
+    UnitAttr:$keep_replayed
   );
   let assemblyFormat = [{
     `(` $ctx `)` `ins` `(` $query `,` $key `,` $value `,` $gate `,` $beta `,`
     $state `:` type($query) `,` type($key) `,` type($value) `,` type($gate)
     `,` type($beta) `,` type($state) `)`
+    (`replay` `(` $replay^ `:` type($replay) `)`)?
     `outs` `(` $output `:` type($output) `)`
     attr-dict (`:` type($result_tensors)^)?
   }];
@@ -9570,7 +9582,7 @@ def Hip_GatedDeltaNetGgmlCacheOp
     unless it is `outputs[1]`'s buffer, as a state updated in place is). It
     is GGML's copy of the snapshots into the cache's slots, done as the
     kernel goes: a state written in place is read by the threads that write
-    it before they do.
+    it before they do. A `replay` runs as hip.gated_delta_net_ggml's.
 
     ```mlir
     hip.gated_delta_net_ggml_cache(%ctx)
@@ -9589,16 +9601,19 @@ def Hip_GatedDeltaNetGgmlCacheOp
     Hip_TensorOrMemRef:$gate,
     Hip_TensorOrMemRef:$beta,
     Hip_TensorOrMemRef:$state,
+    Variadic<Hip_TensorOrMemRef>:$replay,
     Optional<Hip_TensorOrMemRef>:$cache,
     Variadic<Hip_TensorOrMemRef>:$outputs,
     I64Attr:$snapshots,
     I64Attr:$first_element,
-    I64Attr:$slot_stride
+    I64Attr:$slot_stride,
+    UnitAttr:$keep_replayed
   );
   let assemblyFormat = [{
     `(` $ctx `)` `ins` `(` $query `,` $key `,` $value `,` $gate `,` $beta `,`
     $state `:` type($query) `,` type($key) `,` type($value) `,` type($gate)
     `,` type($beta) `,` type($state) `)`
+    (`replay` `(` $replay^ `:` type($replay) `)`)?
     (`cache` `(` $cache^ `:` type($cache) `)`)?
     `outs` `(` $outputs `:` type($outputs) `)`
     attr-dict (`:` type($result_tensors)^)?

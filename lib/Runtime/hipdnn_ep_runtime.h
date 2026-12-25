@@ -2621,7 +2621,9 @@ int wrap_kquant_mul_mat_id_weighted_sum_q8_1(
 // GGML's gated delta rule (hip_custom_kernels.h, hip_gated_delta_net_ggml):
 // query and key [B, T, Hk, D], value [B, T, Hv, D], gate and beta
 // [B, T, Hv], initial_state [B, Hv, D, D]; output the attention [B, T, Hv, D]
-// and then `snapshots` states.
+// and then `snapshots` states. With pending_counts (else null), a replay of
+// pending tokens first (hip_gated_delta_net_ggml_replay_t: keys
+// [B, P, Hk, D], values [B, P, Hv, D], gates then betas [B, 2 P, Hv]; keep).
 // GGML's GET_ROWS of a packed table (hip_custom_kernels.h,
 // hip_kquant_get_rows): index_count rows of `width` values decoded into
 // `output`.
@@ -2630,13 +2632,14 @@ int wrap_kquant_get_rows(RuntimeState *state, const void *table,
                          int64_t index_count, int64_t row_count, int64_t width,
                          int64_t format_id);
 
-int wrap_gated_delta_net_ggml(RuntimeState *state, const float *query,
-                              const float *key, const float *value,
-                              const float *gate, const float *beta,
-                              const float *initial_state, float *output,
-                              int64_t batch, int64_t seq_len,
-                              int64_t num_heads_qk, int64_t num_heads_v,
-                              int64_t head_size, int64_t snapshots);
+int wrap_gated_delta_net_ggml(
+    RuntimeState *state, const float *query, const float *key,
+    const float *value, const float *gate, const float *beta,
+    const float *initial_state, float *output, const float *pending_keys,
+    const float *pending_values, const float *pending_gates,
+    const int32_t *pending_counts, int64_t batch, int64_t seq_len,
+    int64_t num_heads_qk, int64_t num_heads_v, int64_t head_size,
+    int64_t snapshots, int64_t pending, int64_t keep);
 
 // The same, the states written into `cache_out` instead: slot n at element
 // first_element + n * slot_stride, for n below `snapshots`; the rest of
@@ -2667,9 +2670,11 @@ int wrap_gated_delta_net_ggml_cache(
     RuntimeState *state, const float *query, const float *key,
     const float *value, const float *gate, const float *beta,
     const float *initial_state, const float *cache, float *output,
-    float *cache_out, int64_t batch, int64_t seq_len, int64_t num_heads_qk,
-    int64_t num_heads_v, int64_t head_size, int64_t snapshots,
-    int64_t first_element, int64_t slot_stride, int64_t cache_elements);
+    float *cache_out, const float *pending_keys, const float *pending_values,
+    const float *pending_gates, const int32_t *pending_counts, int64_t batch,
+    int64_t seq_len, int64_t num_heads_qk, int64_t num_heads_v,
+    int64_t head_size, int64_t snapshots, int64_t first_element,
+    int64_t slot_stride, int64_t cache_elements, int64_t pending, int64_t keep);
 
 // GGML's gated delta rule of one sequence over packed convolution rows
 // (hip_custom_kernels.h, hip_gated_delta_net_ggml_packed); conv_state and
