@@ -5153,15 +5153,33 @@ HIP_KERNEL_API int hip_gated_delta_net(
 //                 [B, Hv, D, D], the newest first (slot n the state n
 //                 tokens before the last); slots from L on are not written
 //   states        (nullable) where the snapshots go instead: slot n
-//                 state_stride floats past it (a cache's rows); no snapshot
-//                 is then needed
+//                 state_stride floats past it (a cache's rows); it may be
+//                 initial_state's buffer: each thread reads its part of the
+//                 state before it writes it
 // D must be 32, 64, 128 or 256 and Hv a multiple of Hqk.
 //   workspace     (nullable) hip_gated_delta_net_ggml_workspace_bytes of
 //                 device memory (0: none needed): a prompt then runs the
 //                 chunked recurrence on the matrix cores, its chunks' state-
 //                 independent parts prepared there; without it, token by
 //                 token
+//   replay        (nullable) pending tokens run first, of one snapshot
+//                 (hip_gated_delta_net_ggml_replay_t)
 // hip_gated_delta_net_ggml_packed takes the same workspace.
+// A replay of pending tokens (ggml_gated_delta_net_ext, speculative
+// decoding's rollback), run on the state before the step's tokens: the first
+// counts[b] (device I32, each at most `pending`) of sequence b's, with keys
+// [B, pending, Hqk, D], values [B, pending, Hv, D] and gates [B, 2 * pending,
+// Hv] (the pending gates, then the betas), all F32, run as a step's token
+// is. `keep`: the snapshot is the state after them (the step's tokens give
+// the attention alone), not after the step.
+typedef struct {
+  const float* keys;
+  const float* values;
+  const float* gates;
+  const int32_t* counts;
+  int64_t pending;
+  int keep;
+} hip_gated_delta_net_ggml_replay_t;
 HIP_KERNEL_API size_t hip_gated_delta_net_ggml_workspace_bytes(
     int64_t batch, int64_t seq_len, int64_t num_heads_v, int64_t head_size);
 HIP_KERNEL_API int hip_gated_delta_net_ggml(
@@ -5181,7 +5199,8 @@ HIP_KERNEL_API int hip_gated_delta_net_ggml(
     int64_t num_heads_v,
     int64_t head_size,
     int64_t snapshots,
-    void* workspace);
+    void* workspace,
+    const hip_gated_delta_net_ggml_replay_t* replay);
 
 /* Exact int32 matmul. A is [batch, M, K]. b_batch_stride is 0 when every
  * batch reuses one [K, N] matrix and K*N when B is batch-contiguous.
