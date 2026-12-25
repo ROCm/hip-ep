@@ -345,6 +345,70 @@ def DecomposeConvTransposePass
   ];
 }
 
+def WinogradConvPass : Pass<"hip-winograd-conv", "mlir::func::FuncOp"> {
+  let summary = "Run eligible fp16 3x3 convs as fused Winograd F(2x2, 3x3) kernels";
+  let description = [{
+    Rewrites a `hip.conv` into a `hip.winograd_conv` when it is fp16, NCHW,
+    rank 4 with static shapes, a 3x3 filter that is a model constant, stride
+    1, dilation 1, padding 1 on every side and group 1, and when the gate
+    (isProfitable) says the Winograd kernel is faster: a channel/spatial-size
+    heuristic without the band of large channel counts at small spatial
+    sizes, where the tuned rocMLIR conv wins. A conv that reads an upsample,
+    transpose, reshape or slice is left alone: a rocMLIR conv reads those as
+    views.
+
+    Only convs in the function's entry block are rewritten: the kernel reads
+    a few bytes around its input, which must therefore be pooled
+    (`hip-winograd-guard-inputs`), and `hip-pool-allocs` only pools the
+    entry block.
+
+    A `hip.leaky_relu`, or a `hip.max` with a zero constant (ReLU), that is the
+    only user of the conv result moves into the op as its `activation`.
+    With `fuse-residual`, so does the chain
+    `[act] -> [hip.mul by a splat constant] -> hip.add(r) -> [act]` when the
+    conv has a bias and its shape is in the residual instances' class
+    (`WinogradConvOp::isResidualClass`: even H and W, K a multiple of 8) and
+    `r` has the result's type: `r` becomes
+    the op's `residual`, the constant its `post_scale` and the last activation
+    its `post_activation`. Every value in the chain must have one reader.
+    A conv whose every reader is a `tensor.extract_slice` (a merged sibling
+    group) stays on rocMLIR.
+
+    The op leaves this pass without a configuration (`waves` 0): the
+    compiler later picks the compiled instance by the shape rule
+    (pickWinogradInstance). The pass runs first in the rocMLIR fusion passes
+    when Winograd is on.
+
+    The default (non-rocMLIR) flow runs it in the ONNX-to-HIP tail with
+    `resize-input` and `assign-configs`: there a `hip.resize` is its own
+    kernel anyway, so a conv that reads one loses nothing by running as
+    Winograd, and no later step assigns the configuration. `gate` picks the
+    shape gate: `rocmlir` (isProfitable, measured against the tuned rocMLIR
+    conv), `default` (measured against the default flow's conv kernels; all
+    but both channel counts >= 1024 over fewer than 128 output tiles) or
+    `none` (every eligible conv).
+  }];
+  let options = [
+    Option<"fuseResidual", "fuse-residual", "bool", /*default=*/"true",
+           "Take a residual add (with an optional scale before it and an "
+           "activation after it) into the op">,
+    Option<"gate", "gate", "std::string", /*default=*/"\"rocmlir\"",
+           "Shape gate: rocmlir (against the rocMLIR conv), default "
+           "(against the default flow's conv kernels) or none (every "
+           "eligible conv)">,
+    Option<"resizeInput", "resize-input", "bool", /*default=*/"false",
+           "Rewrite a conv that reads a hip.resize (the default flow runs "
+           "the resize as its own kernel)">,
+    Option<"assignConfigs", "assign-configs", "bool", /*default=*/"false",
+           "Pick each new op's compiled instance (assignWinogradConfigs) "
+           "here instead of in a later compiler step">,
+    Option<"logConfigs", "log-configs", "bool", /*default=*/"false",
+           "With assign-configs, print one [winograd] config line per "
+           "distinct conv to stderr">
+  ];
+  let dependentDialects = ["mlir::hip::HipDialect"];
+}
+
 def RecognizeNearestUpsamplePass
     : Pass<"hip-recognize-nearest-upsample", "mlir::func::FuncOp"> {
   let summary = "Replace a nearest upsample written as reshapes, broadcasts "

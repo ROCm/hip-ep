@@ -316,13 +316,19 @@ void check_rocmlir_arch(const morphizen::PassContext &context,
   if (recorded == current)
     return;
   auto describe = [](const std::string &arch) {
-    return arch.empty() ? std::string("rocMLIR off") : "rocMLIR for " + arch;
+    if (arch.empty())
+      return std::string("rocMLIR off");
+    // The default flow's opt-in Winograd ("hip+winograd=<gate>").
+    if (arch.rfind("hip+", 0) == 0)
+      return "rocMLIR off, " + arch.substr(4);
+    return "rocMLIR for " + arch;
   };
   LOG(FATAL) << "Cached MLIR artifact was compiled with " << describe(recorded)
              << ", but this session requests " << describe(current)
              << " (provider options rocmlir / rocmlir_autotune, "
                 "HIPDNN_EP_ROCMLIR / HIPDNN_EP_ROCMLIR_AUTOTUNE / "
-                "HIPDNN_EP_ROCMLIR_SPLITK / HIPDNN_EP_DEMOTE_F64 / ROCK_ARCH / "
+                "HIPDNN_EP_ROCMLIR_SPLITK / HIPDNN_EP_DEMOTE_F64 / "
+                "HIPDNN_EP_WINOGRAD / HIPDNN_EP_WINOGRAD_GATE / ROCK_ARCH / "
                 "active GPU). Delete the model cache or EPContext model and "
                 "recompile.";
 }

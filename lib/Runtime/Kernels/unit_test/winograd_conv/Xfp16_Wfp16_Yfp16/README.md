@@ -46,9 +46,8 @@ where the reference is finite.
   both sides of the input. Each case launches twice, with NaN and then with
   the largest finite fp16 in the guard, and the two outputs must be bitwise
   identical;
-- the filter store: it starts as NaN, so the transform must write every half
-  and zero the `HIP_WINOGRAD_FILTER_SLACK_BYTES` after it, and must not write
-  past the slack;
+- the filter store: it starts as NaN, so the transform must write every half,
+  must write +0 to the padding to 16 K and 16 C, and must not write past it;
 - NaN after the bias and after the residual, guard regions around the output
   and a fill pattern that fails any output left unwritten.
 
@@ -64,7 +63,8 @@ Further cases, at every tier:
   residual);
 - the launcher's argument contract: -1 for a null tensor, a residual outside
   the shape class or off 4-byte alignment, -2 for a configuration that is not
-  compiled, -3 for an input, output or filter store past the 32-bit ranges;
+  compiled, -3 for an input, output or filter store past the 32-bit ranges,
+  and -3 from the filter transform for a store past them;
 - instance coverage: every compiled instance (5 at 4 waves, 3 at 8 waves)
   ran at least once, as the launcher reports.
 
@@ -73,8 +73,9 @@ Further cases, at every tier:
 Every tier runs all 9 epilogues x 2 wave configurations on each selected shape
 (the three residual epilogues only on a shape of the class). `COVERAGE` only
 thins the shape list (N x C x H x W -> K): tier1 covers whole blocks, a first
-conv with C = 3, odd C above 16 with K % 16 == 8, and odd H and W with
-C % 16 != 0 and K % 8 != 0 at N = 2; tier2 adds an odd K, N = 3, H = W = 1, a
+conv with C = 3, odd C above 16 with K % 16 == 8, odd H and W with
+C % 16 != 0 and K % 8 != 0 at N = 2, and 2 C blocks with 3 K blocks (the
+filter store's block order); tier2 adds an odd K, N = 3, H = W = 1, a
 single tile row and a 64-channel 64x64 trunk; tier3 (default) adds the ResNet
 128 x 56x56 and 256 x 28x28 stages, the 1280-channel 8x8 shape that the rule
 gives 8 waves, and a 64-channel 180x320 frame. A successful run prints one

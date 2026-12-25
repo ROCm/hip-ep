@@ -90,9 +90,10 @@ struct Shape {
 constexpr Shape kShapes[] = {
     {1, 16, 6, 6, 16, 1},     // one whole channel block and K block
     {1, 3, 8, 8, 8, 1},       // first conv: odd C < 16, half K block
-    {1, 17, 10, 12, 24, 1},   // odd C > 16 (filter slack), K % 16 == 8
+    {1, 17, 10, 12, 24, 1},   // odd C > 16 (C padding), K % 16 == 8
     {2, 24, 7, 9, 20, 1},     // odd H and W, C % 16 != 0, K % 8 != 0, N = 2
     {1, 32, 16, 16, 32, 1},   // whole blocks, more than one tile group
+    {1, 32, 8, 8, 48, 1},     // 2 C blocks, 3 K blocks: the store's order
     {1, 40, 5, 5, 13, 2},     // odd K, odd square
     {3, 64, 14, 14, 64, 2},   // N = 3
     {1, 48, 1, 1, 16, 2},     // H = W = 1: one partial tile
@@ -388,7 +389,8 @@ struct ResultRow {
 // The configuration that runs
 //===----------------------------------------------------------------------===//
 
-// The compiler's rule (pickWinogradInstance, lib/Compiler/WinogradKernel.cpp):
+// The compiler's rule (pickWinogradInstance,
+// lib/Dialect/Hip/Transforms/WinogradKernel.cpp):
 // 4 waves, 8 when N * C * K >= 1.5M; always fold-at-end and the T store.
 int rule_waves(const Shape &s) { return s.n * s.c * s.k >= 1500000 ? 8 : 4; }
 
@@ -718,12 +720,12 @@ Verdict run_case(const Problem &p, const Epilogue &e, int waves, bool supported,
   const size_t in_guard = HIP_WINOGRAD_INPUT_GUARD_BYTES;
   const size_t x_bytes = p.x.size() * sizeof(__half);
   const size_t y_bytes = want.size() * sizeof(__half);
-  const size_t store_bytes = 12 * s.k * s.c * sizeof(__half);
-  const size_t slack = HIP_WINOGRAD_FILTER_SLACK_BYTES;
+  const size_t store_bytes =
+      static_cast<size_t>(hip_winograd_f23_store_bytes(s.k, s.c, 0));
   const size_t bias_bytes = s.k * sizeof(__half);
   DeviceBytes d_x(x_bytes + 2 * in_guard);
   DeviceBytes d_w(p.w.size() * sizeof(__half));
-  DeviceBytes d_store(store_bytes + slack + kGuardBytes);
+  DeviceBytes d_store(store_bytes + kGuardBytes);
   DeviceBytes d_bias(bias_bytes + kGuardBytes);
   DeviceBytes d_res(y_bytes + kGuardBytes);
   DeviceBytes d_y(y_bytes + 2 * kGuardBytes);
@@ -752,21 +754,30 @@ Verdict run_case(const Problem &p, const Epilogue &e, int waves, bool supported,
   }
 
   // The filter store, as the runtime builds it (real/winograd_conv.cpp). It
-  // starts as NaN: the transform must write every half and zero the slack,
-  // and leave the bytes after it alone.
-  HIP_CHECK(hipMemset(d_store.get(), 0xff, store_bytes + slack));
-  HIP_CHECK(
-      hipMemset(d_store.get() + store_bytes + slack, kFillByte, kGuardBytes));
+  // starts as NaN: the transform must write every half, the zero padding to
+  // 16 K and 16 C included, and leave the bytes after it alone.
+  HIP_CHECK(hipMemset(d_store.get(), 0xff, store_bytes));
+  HIP_CHECK(hipMemset(d_store.get() + store_bytes, kFillByte, kGuardBytes));
   int status = hip_winograd_f23_weight_transform_f16(
       stream, d_w.get(), d_store.get(), s.k, s.c, 0);
   HIP_CHECK(hipStreamSynchronize(stream));
   bool store_ok = status == 0;
   {
-    std::vector<unsigned char> tail(slack + kGuardBytes);
-    HIP_CHECK(hipMemcpy(tail.data(), d_store.get() + store_bytes, tail.size(),
+    std::vector<unsigned char> bytes(store_bytes + kGuardBytes);
+    HIP_CHECK(hipMemcpy(bytes.data(), d_store.get(), bytes.size(),
                         hipMemcpyDeviceToHost));
-    for (size_t i = 0; i < tail.size(); ++i)
-      store_ok = store_ok && tail[i] == (i < slack ? 0 : kFillByte);
+    // [Kp/16, Cp/16, 12, 16, 16]: the halves past K or C are +0.
+    const size_t cblocks = static_cast<size_t>((s.c + 15) / 16);
+    for (size_t i = 0; i < store_bytes; i += 2) {
+      store_ok = store_ok && !(bytes[i] == 0xff && bytes[i + 1] == 0xff);
+      const size_t h = i / 2, block = h / (12 * 256);
+      const auto k = static_cast<int64_t>(block / cblocks * 16 + h % 256 / 16);
+      const auto c = static_cast<int64_t>(block % cblocks * 16 + h % 16);
+      if (k >= s.k || c >= s.c)
+        store_ok = store_ok && bytes[i] == 0 && bytes[i + 1] == 0;
+    }
+    for (size_t i = store_bytes; i < bytes.size(); ++i)
+      store_ok = store_ok && bytes[i] == kFillByte;
   }
 
   const void *bias = e.bias ? d_bias.get() : nullptr;
@@ -873,7 +884,7 @@ Verdict run_case(const Problem &p, const Epilogue &e, int waves, bool supported,
   // Timed after the check, so the timed launches never feed the comparison.
   if (pass && s.n * s.k * s.h * s.w * s.c * 9 >= kMinTimedWork) {
     ColdCopies copies({{d_x.get(), d_x.size()},
-                       {d_store.get(), store_bytes + slack},
+                       {d_store.get(), store_bytes},
                        {d_bias.get(), bias ? bias_bytes : 0},
                        {d_res.get(), residual ? y_bytes : 0}});
     result.row.time_ms = rotated_mean_ms(stream, copies, [&](int copy) {
@@ -887,7 +898,8 @@ Verdict run_case(const Problem &p, const Epilogue &e, int waves, bool supported,
 
 // The launcher's argument contract: -1 for a null tensor, a residual outside
 // the shape class or off 4-byte alignment; -2 for a configuration that is not
-// compiled; -3 for a shape past the 32-bit ranges. No kernel runs.
+// compiled; -3 for a shape past the 32-bit ranges. The filter transform's
+// -3 for a store past them. No kernel runs.
 bool run_contract(hipStream_t stream) {
   DeviceBytes d(4096);
   char *p = d.get() + 256;
@@ -910,8 +922,23 @@ bool run_contract(hipStream_t stream) {
       {"input past 2 GiB", call(p, p, nullptr, int64_t(1) << 28, 4, 0), -3},
       {"output past 2^31 halves",
        call(p, p, nullptr, 4, 4, 0, int64_t(1) << 28), -3},
-      {"filter store past 2^31 halves",
+      {"filter store past 2 GiB",
        call(p, p, nullptr, 4, 4, 0, int64_t(1) << 26), -3},
+      // C = 4 pads to 16: K = 5592401 pads to 5592416, a store of 2 GiB + 4 KiB
+      // that fits unpadded; one K less fits padded. 2 waves is not compiled,
+      // so a store the range check lets through returns -2 and runs nothing.
+      {"padded filter store past 2 GiB",
+       call(p, p, nullptr, 4, 2, 0, 5592401), -3},
+      {"padded filter store just under 2 GiB",
+       call(p, p, nullptr, 4, 2, 0, 5592400), -2},
+      {"weight transform store past 2 GiB",
+       hip_winograd_f23_weight_transform_f16(stream, p, p, int64_t(1) << 14,
+                                             int64_t(1) << 14, 0),
+       -3},
+      {"weight transform K past 2^23",
+       hip_winograd_f23_weight_transform_f16(stream, p, p, int64_t(1) << 62,
+                                             16, 0),
+       -3},
       {"last_config with a null argument",
        hip_winograd_f23_conv_f16_last_config(&value, &value, &value, nullptr),
        -1},
@@ -1113,7 +1140,8 @@ bool parse_options(int argc, char **argv, Options *o) {
   // The launcher's 32-bit ranges (it returns -3 past them).
   constexpr int64_t kMax = INT64_C(0x7fffffff);
   if (s.n * s.c * s.h * s.w * 2 + 2 * HIP_WINOGRAD_INPUT_GUARD_BYTES > kMax ||
-      s.n * s.k * s.h * s.w > kMax || 12 * s.k * s.c > kMax)
+      s.n * s.k * s.h * s.w > kMax ||
+      hip_winograd_f23_store_bytes(s.k, s.c, 0) > kMax)
     return false;
   // The residual instances are shape-class kernels.
   return !e.residual || shape_class(s, e.bias);

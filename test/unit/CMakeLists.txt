@@ -113,6 +113,31 @@ set_target_properties(test-rocmlir-attention-profit PROPERTIES
   FOLDER "mlir/Test/Unit"
 )
 
+# The Winograd shape rule's picks (pickWinogradInstance). The rule lives in
+# HipDialectTransforms and runs in the default flow, with or without rocMLIR.
+add_executable(test-winograd-rule test_winograd_rule.cpp)
+
+target_compile_features(test-winograd-rule PRIVATE cxx_std_17)
+
+target_include_directories(test-winograd-rule PRIVATE
+  ${CMAKE_SOURCE_DIR}/include
+  ${CMAKE_BINARY_DIR}/include
+  ${MLIR_INCLUDE_DIRS}
+  ${LLVM_INCLUDE_DIRS}
+)
+
+target_link_libraries(test-winograd-rule PRIVATE
+  HipDialectTransforms
+  HipDialectIR
+  MLIRParser
+)
+
+add_test(NAME WinogradRuleUnit COMMAND test-winograd-rule)
+
+set_target_properties(test-winograd-rule PROPERTIES
+  FOLDER "mlir/Test/Unit"
+)
+
 # The implementation_attrs of the attention tosa.custom op are text that two
 # libraries read: the codec must round-trip every setting and refuse every
 # other text. It needs nothing of MLIR's IR.
@@ -385,9 +410,8 @@ set_target_properties(test-descriptor-plan PROPERTIES
 # GPU-free rocMLIR checks: elementwise pipeline selection, the lowering of
 # hip.multi_head_attention to rock.attention, the attention kernel from the
 # fusion to its binary or back to the hip op, how the target
-# (arch, rock.num_cu, artifact suffixes) is resolved, how the rocmlir /
-# rocmlir_autotune provider options combine with their env vars, and the
-# Winograd shape rule's picks.
+# (arch, rock.num_cu, artifact suffixes) is resolved, and how the rocmlir /
+# rocmlir_autotune provider options combine with their env vars.
 if(ENABLE_ROCMLIRTRITON)
   if(CMAKE_LINK_GROUP_USING_RESCAN_SUPPORTED)
     set(_rocmlir_link_closure "$<LINK_GROUP:RESCAN,${HIPDNN_ROCMLIR_LINK_LIBS}>")
@@ -402,7 +426,6 @@ if(ENABLE_ROCMLIRTRITON)
       "test-rocmlir-attention-pieces;test_rocmlir_attention_pieces.cpp;RocMlirAttentionPiecesUnit"
       "test-rocmlir-target;test_rocmlir_target.cpp;RocMlirTargetUnit"
       "test-rocmlir-settings;test_rocmlir_settings.cpp;RocMlirSettingsUnit"
-      "test-winograd-rule;test_winograd_rule.cpp;WinogradRuleUnit"
       "test-rocmlir-problem-key;test_rocmlir_problem_key.cpp;RocMlirProblemKeyUnit")
     list(GET _rocmlir_test 0 _target)
     list(GET _rocmlir_test 1 _source)

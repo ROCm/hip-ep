@@ -135,7 +135,6 @@ jobs:
               include/hip/Conversion/HipToTosa/*) ;;
               lib/Conversion/HipToTosa/*) ;;
               lib/Conversion/HipToLLVM/RocMlir*) ;;
-              lib/RocMlir/Transforms/WinogradConv.cpp) return 1 ;;
               include/hip/RocMlir/* | lib/RocMlir/*) ;;
               include/hip/Dialect/Hip/Transforms/FusionAnchor.h) ;;
               include/hip/Dialect/Hip/Transforms/FusionPredicates.h) ;;

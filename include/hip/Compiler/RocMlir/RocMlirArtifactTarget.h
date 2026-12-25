@@ -53,7 +53,9 @@ resolveRocMlirSettings(const std::optional<std::string> &rocmlirOption,
 
 /// What CompilerDriver embeds rocMLIR code objects for under \p settings, or
 /// "" when the rocMLIR path is off (settings.enabled false, or a build
-/// without ENABLE_ROCMLIRTRITON).
+/// without ENABLE_ROCMLIRTRITON). With the rocMLIR path off, the default
+/// flow's opt-in Winograd (HIPDNN_EP_WINOGRAD) yields "hip+winograd=<gate>"
+/// instead of "", for the same reason as below.
 ///
 /// The string is the GPU arch, plus `+autotune=<space>` when benchmarking is
 /// on. There is no `+lut=` suffix, whether or not the shipped problem-cache

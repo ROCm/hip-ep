@@ -406,7 +406,8 @@ def run_tests(args, build_dir):
             "StaticPlugins|OutputAllocator|LdsBarrierArchGate|EtRelKernelGate"
             "|DescriptorPlanUnit|AdaptiveBenchmark"
             "|RuntimeLoweringContractsUnit|MatMulNBitsAutotune|HipLegacyTableGen"
-            "|HipDeviceSelectionUnit|KvMirrorRuntimeUnitTest|PoolDomainPolicyUnit"
+            "|HipDeviceSelectionUnit|KvMirrorRuntimeUnitTest|WinogradRuleUnit"
+            "|PoolDomainPolicyUnit"
             # The rocMLIR problem key (registered only with
             # ENABLE_ROCMLIRTRITON) and the tuning-table lookup.
             "|^RocMlirProblemKeyUnit$|^NearestConvTuneUnit$"

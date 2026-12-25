@@ -78,6 +78,26 @@ struct OnnxToHipPipelineOptions
           "Demote f64 tensors to f32 inside functions with no f64 boundary "
           "(default: true)"),
       llvm::cl::init(true)};
+  Option<bool> winograd{
+      *this, "winograd",
+      llvm::cl::desc("Default flow: run eligible fp16 3x3 convs as the "
+                     "ahead-of-time Winograd F(2x2, 3x3) kernels "
+                     "(hip-winograd-conv in the tail). The kernels are "
+                     "measured on gfx1151; gfx117x and gfx12 build them "
+                     "untested, and on any other GPU the first launch fails. "
+                     "The rocMLIR flow rewrites convs in its fusion passes "
+                     "and leaves this off"),
+      llvm::cl::init(false)};
+  Option<std::string> winogradGate{
+      *this, "winograd-gate",
+      llvm::cl::desc("With winograd, the hip-winograd-conv gate: default, "
+                     "rocmlir or none"),
+      llvm::cl::init("default")};
+  Option<bool> winogradLog{
+      *this, "winograd-log",
+      llvm::cl::desc("With winograd, print each distinct conv's Winograd "
+                     "configuration to stderr"),
+      llvm::cl::init(false)};
 };
 
 /// Pipeline options for the HIP-to-LLVM lowering pipeline.

@@ -25,7 +25,6 @@ add_library(HipRocMlirTransforms STATIC
   RocMlirPreFusion.cpp
   RocMlirPrepareQuant.cpp
   SinkQuantize.cpp
-  WinogradConv.cpp
 )
 
 add_dependencies(HipRocMlirTransforms

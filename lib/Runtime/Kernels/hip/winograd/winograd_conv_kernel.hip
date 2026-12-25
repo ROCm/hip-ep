@@ -7,7 +7,8 @@
 // hip_winograd_f23_conv_f16 picks the compiled instance for a configuration
 // and launches it. The instances live in winograd_conv_nw<waves>.hip, one
 // table each; the shape rule (pickWinogradInstance in
-// lib/Compiler/WinogradKernel.cpp) only assigns configurations from them.
+// lib/Dialect/Hip/Transforms/WinogradKernel.cpp) only assigns configurations
+// from them.
 // A slice without Winograd code (HIP_WINOGRAD_NO_INSTANCES) does not compile
 // those units, and the entry returns -2.
 // hip_winograd_f23_conv_f16_last_config reads back the instance that ran.
@@ -96,7 +97,7 @@ extern "C" int hip_winograd_f23_conv_f16(
   // spans the input bytes and the guard bytes on both sides.
   constexpr int64_t kMax = INT64_C(0x7fffffff);
   if (N * C * H * W * 2 + 2 * HIP_WINOGRAD_INPUT_GUARD_BYTES > kMax ||
-      N * K * H * W > kMax || 12 * K * C > kMax)
+      N * K * H * W > kMax || hip_winograd_f23_store_bytes(K, C, 0) > kMax)
     return -3;
   HipWinogradArgs a;
   a.stream = stream;
