@@ -17,6 +17,7 @@
 #include <algorithm>
 #include <cstdint>
 #include <cstdio>
+#include <type_traits>
 
 namespace {
 
@@ -127,6 +128,11 @@ __global__ void __launch_bounds__(Threads)
 }
 
 constexpr int64_t kMaxRows = 4;
+// A weight of at most kFewOutputs outputs (a router's) takes up to
+// kMaxFewOutputRows rows (a speculative step's): a tiny product hipBLASLt
+// would launch a whole GEMM for.
+constexpr int64_t kFewOutputs = 256;
+constexpr int64_t kMaxFewOutputRows = 16;
 
 int bytesOf(int format) { return format == HIP_GGML_GEMV_F32 ? 4 : 2; }
 
@@ -153,20 +159,35 @@ int launch(hipStream_t stream, const float *input, const void *weight,
            float *output, int64_t rows, int64_t N, int64_t K,
            int64_t batches) {
   const auto *w = static_cast<const W *>(weight);
-  static_assert(kMaxRows == 4, "a kernel for each row count up to kMaxRows");
+  static_assert(kMaxFewOutputRows == 16, "a kernel for each row count");
+  const auto rowsKernel = [&](auto count) {
+    launchRows<W, decltype(count)::value>(stream, input, w, output, N, K,
+                                          batches);
+  };
   switch (rows) {
-  case 1:
-    launchRows<W, 1>(stream, input, w, output, N, K, batches);
+#define HIP_GGML_GEMV_ROWS(R)                                                  \
+  case R:                                                                      \
+    rowsKernel(std::integral_constant<int, R>{});                              \
     break;
-  case 2:
-    launchRows<W, 2>(stream, input, w, output, N, K, batches);
-    break;
-  case 3:
-    launchRows<W, 3>(stream, input, w, output, N, K, batches);
-    break;
+    HIP_GGML_GEMV_ROWS(1)
+    HIP_GGML_GEMV_ROWS(2)
+    HIP_GGML_GEMV_ROWS(3)
+    HIP_GGML_GEMV_ROWS(4)
+    HIP_GGML_GEMV_ROWS(5)
+    HIP_GGML_GEMV_ROWS(6)
+    HIP_GGML_GEMV_ROWS(7)
+    HIP_GGML_GEMV_ROWS(8)
+    HIP_GGML_GEMV_ROWS(9)
+    HIP_GGML_GEMV_ROWS(10)
+    HIP_GGML_GEMV_ROWS(11)
+    HIP_GGML_GEMV_ROWS(12)
+    HIP_GGML_GEMV_ROWS(13)
+    HIP_GGML_GEMV_ROWS(14)
+    HIP_GGML_GEMV_ROWS(15)
+    HIP_GGML_GEMV_ROWS(16)
+#undef HIP_GGML_GEMV_ROWS
   default:
-    launchRows<W, 4>(stream, input, w, output, N, K, batches);
-    break;
+    return -1;
   }
   return 0;
 }
@@ -378,7 +399,9 @@ extern "C" int hip_ggml_gemv_supported(const void *input, const void *weight,
       format != HIP_GGML_GEMV_BF16)
     return 0;
   const int64_t values = 16 / bytesOf(format);
-  return rows > 0 && rows <= kMaxRows && N > 0 && N <= 0x7fffffff && K > 0 &&
+  return rows > 0 &&
+         (rows <= kMaxRows || (rows <= kMaxFewOutputRows && N <= kFewOutputs)) &&
+         N > 0 && N <= 0x7fffffff && K > 0 &&
          K <= 0x7fffffff && K % values == 0 && batches > 0 &&
          batches <= kMaxBatches &&
          ((reinterpret_cast<uintptr_t>(input) |

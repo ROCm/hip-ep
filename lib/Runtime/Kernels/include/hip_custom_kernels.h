@@ -5790,8 +5790,8 @@ HIP_KERNEL_API int hip_strided_gather(void *stream, void *dst, const void *src,
  * [batches, rows, N], accumulated in F32: llama.cpp's ggml path's decode
  * step by a weight kept dense, batch b's rows by matrix b.
  * hip_ggml_gemv_supported says whether the call fits (at most 4 rows a
- * batch, at most 65535 batches, rows of whole 16-byte chunks, 16-byte aligned
- * input and weight). */
+ * batch - 16 by a matrix of at most 256 outputs -, at most 65535 batches, rows
+ * of whole 16-byte chunks, 16-byte aligned input and weight). */
 #define HIP_GGML_GEMV_F32 0
 #define HIP_GGML_GEMV_F16 1
 #define HIP_GGML_GEMV_BF16 2

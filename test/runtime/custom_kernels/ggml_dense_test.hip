@@ -250,6 +250,20 @@ int main() {
   passed &= run(1, 7, 1024, HIP_GGML_GEMV_BF16, false, "gemv: bf16 weight");
   passed &= run(2, 33, 512, HIP_GGML_GEMV_F16, false,
                 "gemv: f16 weight, a matrix a batch", /*batches=*/6);
+  // More rows by a matrix of few outputs (a router's, a speculative step's
+  // tokens).
+  passed &= run(16, 256, 2048, HIP_GGML_GEMV_F32, false,
+                "gemv: sixteen rows, 256 outputs");
+  passed &= run(9, 40, 1024, HIP_GGML_GEMV_BF16, false,
+                "gemv: nine rows, bf16 weight");
+  const bool gemvRefused =
+      !hip_ggml_gemv_supported(nullptr, nullptr, 5, 257, 2048, 1,
+                               HIP_GGML_GEMV_F32) &&
+      !hip_ggml_gemv_supported(nullptr, nullptr, 17, 256, 2048, 1,
+                               HIP_GGML_GEMV_F32);
+  std::printf("  %-48s %s\n", "gemv: more rows, more outputs refused",
+              gemvRefused ? "ok" : "FAILED");
+  passed &= gemvRefused;
   passed &= runNarrowExact(100003, false, "narrow exact: bf16 values kept");
   passed &= runNarrowExact(4096, true, "narrow exact: an f32 value flagged");
   passed &= run(512, 1, 2560, HIP_GGML_GEMV_F32, true, "narrow: one output");
