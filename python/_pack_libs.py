@@ -24,7 +24,7 @@ CRT_LIBS = [
 
 ROCM_DLL_GROUPS = [
     ["hipblaslt.dll", "libhipblaslt.dll"],
-    ["tensilelite-host.dll"],
+    ["tensilelite-host.dll", "origami.dll"],
 ]
 
 HIPBLASLT_DATA = ("hipblaslt", "library")

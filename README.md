@@ -203,3 +203,22 @@ This project follows LLVM's [incremental development](https://llvm.org/docs/Deve
 Copyright (C) 2026 Advanced Micro Devices, Inc. All rights reserved.
 
 Licensed under the MIT License. See [LICENSE](LICENSE).
+
+## Community Benchmark Hardware
+
+Community HIP-EP testing was performed on a legacy 2012 Intel Ivy Bridge host paired with a modern RDNA 4 GPU.
+
+| Component | Specification |
+|---|---|
+| CPU | Intel Core i7-3770K @ 3.50 GHz (4 cores / 8 threads) |
+| Motherboard | MSI Z77A-GD65 GAMING (MS-7751) |
+| RAM | 32 GB DDR3-1333 (4 × 8 GB) |
+| Memory modules | G.Skill F3-19200C10-8GBZHD |
+| GPU | AMD Radeon AI PRO R9700 (gfx1201), 32 GB VRAM |
+| OS | Windows 10 Pro, build 19045 |
+| ROCm SDK | 10.0 |
+| HIP-EP | 0.5.7 development build, upstream commit `5faf063d6` with local packaging fixes |
+
+### Community ONNX microbenchmark
+
+FP32 MatMul, 1024 × 1024, 10 warmup iterations and 100 timed iterations: HIP EP 15.352 ms/inference; CPU EP 22.801 ms/inference (1.49× speedup). This is not an LLM tokens/sec benchmark. CPU, memory and PCIe bandwidth may constrain throughput; negotiated PCIe link speed and HIP-EP model-specific token throughput remain unmeasured. The community branch is based on the official v0.5.7 tag and has not been independently rebuilt for this benchmark.
