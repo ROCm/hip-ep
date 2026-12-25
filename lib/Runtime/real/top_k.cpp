@@ -9,6 +9,7 @@
 #include "hip_custom_kernels.h"
 
 #include <algorithm>
+#include <cmath>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
@@ -105,6 +106,32 @@ double topk_float_key(const char *element, int64_t data_type) {
   }
 }
 
+// The order of hip.top_k (HipOps.td) as a strict weak order, NaN included:
+// NaN compares greater than every number, so largest = true puts NaNs first and
+// largest = false puts them after every number; equal elements (NaNs equal to
+// each other, -0.0 equal to +0.0) come by lower index.
+bool topk_host_before(double left, int64_t lhs, double right, int64_t rhs,
+                      bool largest) {
+  const bool left_nan = std::isnan(left);
+  const bool right_nan = std::isnan(right);
+  if (left_nan || right_nan) {
+    if (left_nan && right_nan)
+      return lhs < rhs;
+    return largest ? left_nan : right_nan;
+  }
+  if (left == right)
+    return lhs < rhs;
+  return largest ? left > right : left < right;
+}
+
+// Integers have no NaN: the same order, compared exactly as int64_t.
+bool topk_host_before(int64_t left, int64_t lhs, int64_t right, int64_t rhs,
+                      bool largest) {
+  if (left == right)
+    return lhs < rhs;
+  return largest ? left > right : left < right;
+}
+
 // The device kernel covers K up to 256 and, above that, full sorts of a
 // contiguous last axis. Other large K (partial TopK, a non-last axis), f64,
 // which the device kernel would compare in f32, and the integer types, which it
@@ -177,15 +204,12 @@ int host_top_k(hipStream_t stream, const void *x, void *values, void *indices,
     auto element_at = [&](int64_t index) {
       return input + (base + index * in_stride[axis]) * element_size;
     };
-    // Ties keep the lowest index, for integers and floats alike.
+    // The order of hip.top_k for integer and float keys (topk_host_before).
     auto select = [&](auto key_of) {
       std::partial_sort(order.begin(), order.begin() + k, order.end(),
                         [&](int64_t lhs, int64_t rhs) {
-                          auto a = key_of(lhs);
-                          auto b = key_of(rhs);
-                          if (a != b)
-                            return largest ? a > b : a < b;
-                          return lhs < rhs;
+                          return topk_host_before(key_of(lhs), lhs, key_of(rhs),
+                                                  rhs, largest != 0);
                         });
     };
     if (integer)
