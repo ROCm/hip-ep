@@ -1150,10 +1150,14 @@ int prepareSlots(PrepareCtx *ctx, void *d_expert_indices, void *d_order_ids,
     missing += c->key_slot[base + e] < 0;
   }
 
-  c->eviction->observe(node, k, c->demand);
+  // Record per-row routing before the indices are rewritten to GPU slots.
+  c->eviction->observe(node, num_tokens, k, c->host_idx);
   const size_t evictions = missing - std::min(missing, pool.free_slots.size());
-  if (!c->eviction->selectVictims(node, k, pool.owner, c->demanded, evictions,
-                                  c->victims)) {
+  // Pools can merge when the runtime reclaims memory.
+  const auto pool_layers =
+      std::count(c->node_pool.begin(), c->node_pool.end(), c->node_pool[node]);
+  if (!c->eviction->selectVictims(node, pool_layers, pool.owner, c->demanded,
+                                  evictions, c->victims)) {
     fprintf(stderr, "[QMoE offload] no free slot for node %lld\n",
             (long long)node);
     return -1;

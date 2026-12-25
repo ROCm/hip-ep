@@ -45,10 +45,14 @@ then evicts the experts estimated to be needed farthest in the future. Every
 expert requested by the current callback is protected before eviction. The
 predictor lives in host memory and does not change slot capacity.
 
-Each callback counts as one visit to the layer during prefill, ordinary
-decoding or speculative verification. The predictor counts each routed
-expert once per visit, even if several rows select it. An expert used only
-by a rejected draft still contributes to the session's routing history.
+Each callback counts as one layer visit during prefill, ordinary decoding
+or speculative verification. The predictor updates its moving averages
+once per distinct expert and tracks how often each expert appears across
+rows. Repeated selections in the latest visit shorten the estimated wait
+until reuse. A slower moving average also contributes when the pool's
+slots per layer exceed twice that layer's average distinct demand.
+An expert used only by a rejected draft still contributes to the history.
+The predictor needs neither phase labels nor acceptance feedback.
 See the [MoE-Infinity LCNU
 study](https://github.com/EfficientMoE/MoE-Infinity/blob/a306c25df26f0669d3d3636cf1e417e48bf057c1/benchmarks/cache_simulator/research/decode_policy_study.md#4-lcnu-layer-cycle-next-use).
 
