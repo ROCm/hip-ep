@@ -21,6 +21,7 @@ add_library(HipRocMlirTransforms STATIC
   RebiasUnsignedQuantize.cpp
   RocMlirAttentionProfit.cpp
   RocMlirMaxPoolAsViews.cpp
+  RocMlirMergeSiblingAnchors.cpp
   RocMlirPreFusion.cpp
   RocMlirPrepareQuant.cpp
   SinkQuantize.cpp

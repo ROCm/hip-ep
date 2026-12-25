@@ -21,7 +21,7 @@ fusion for the EP, `hip-rocmlir-compiler`, `rocmlir-pipeline` and the
 
 ```
 func.func(hip-fuse-rocmlir-attention)   (only with attention=true; chooses the attention anchors)
-func.func(hip-merge-sibling-matmuls)
+func.func(hip-rocmlir-merge-sibling-anchors)
 func.func(hip-rocmlir-max-pool-as-views)
 func.func(hip-hoist-pointwise-over-views)
 func.func(hip-rocmlir-prepare-quant)
@@ -37,7 +37,10 @@ before the fusion, because rocMLIR has no transposed-convolution anchor.
 Cast-to-bool (`to = 9`) is not fusable: the TOSA cast converts by value rather
 than computing `x != 0`, so the runtime cast kernel lowers it.
 
-## hip-merge-sibling-matmuls
+## hip-rocmlir-merge-sibling-anchors
+
+This pass is a copy of the generic `hip-merge-sibling-matmuls`, so that the
+rules on which ops join can differ per flow.
 
 Matmuls, gemms (with or without `transB`), 4-bit matmul_nbits ops and ungrouped
 convolutions that apply constant weights to one activation become one op over
@@ -1065,7 +1068,7 @@ in registers (head dim equal to the tuned `kPerBlock`; see
 only the Q projection applies therefore goes to the projection, not to the
 attention: into its epilogue when the projection stands alone, and, for a
 scalar scale, into its columns of the merged weights when
-`hip-merge-sibling-matmuls` merges it with K and V. An add of two full-size
+`hip-rocmlir-merge-sibling-anchors` merges it with K and V. An add of two full-size
 tensors on the key thus joins up to 512 queries (two loads on each of four
 reloads), and a dequantize or a quantize joins up to 1152 queries. A module
 with one input always joins.
@@ -1085,7 +1088,7 @@ therefore taken under the load budget alone.
 The passes before the anchor fusion count an attention anchor as an anchor,
 as they count a matmul:
 
-- `hip-merge-sibling-matmuls` merges the Q, K and V projections of one
+- `hip-rocmlir-merge-sibling-anchors` merges the Q, K and V projections of one
   activation in front of an attention into one matmul or gemm (with the three
   biases of a gemm in one). The attention kernel reads Q, K and V as slices of
   the merged result: three views of one kernel argument, no copy. One wide

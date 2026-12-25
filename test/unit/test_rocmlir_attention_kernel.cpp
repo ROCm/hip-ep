@@ -345,7 +345,7 @@ std::string printMergedWithoutAttentionKernel(mlir::MLIRContext &context,
   pm.addNestedPass<mlir::func::FuncOp>(
       mlir::hip::createFuseRocMlirAttentionPass());
   pm.addNestedPass<mlir::func::FuncOp>(
-      mlir::hip::createMergeSiblingMatmulsPass());
+      mlir::hip::createRocMlirMergeSiblingAnchorsPass());
   mlir::hip::addRocMlirFusionPasses(pm, options);
   if (!module || mlir::failed(pm.run(*module)))
     return "";
