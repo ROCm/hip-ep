@@ -152,6 +152,25 @@ PagedAttentionToHip::matchAndRewrite(mlir::Operation *op,
   auto scaleAttr = rewriter.getF32FloatAttr(
       scaleOnnx ? static_cast<float>(scaleOnnx.getValueAsDouble()) : 0.0f);
 
+  // The query width is fixed by the head count and the cache's head size, but
+  // the imported type leaves it dynamic when the producer's shape is only
+  // known at run time (e.g. Reshape(x, Shape(y))). hip.paged_attention needs
+  // it static, so the query is narrowed to that width. Every match failure is
+  // above this point: the pattern must not fail after creating IR.
+  if (auto queryType = mlir::dyn_cast<mlir::RankedTensorType>(query.getType());
+      queryType && queryType.getRank() == 2 && queryType.isDynamicDim(1)) {
+    auto cacheType = mlir::dyn_cast<mlir::RankedTensorType>(keyCache.getType());
+    if (cacheType && cacheType.getRank() == 4 && !cacheType.isDynamicDim(3)) {
+      const int64_t heads =
+          key ? numHeadsAttr.getInt()
+              : numHeadsAttr.getInt() + 2 * kvNumHeadsAttr.getInt();
+      auto narrowed = mlir::RankedTensorType::get(
+          {queryType.getDimSize(0), heads * cacheType.getDimSize(3)},
+          queryType.getElementType());
+      query = mlir::tensor::CastOp::create(rewriter, loc, narrowed, query);
+    }
+  }
+
   mlir::Value outputInit = createEmptyTensor(rewriter, loc, outputType, query);
   // The present caches are fresh graph outputs. Sharing the past buffer is
   // decided by the output allocator, as for any other present tensor.

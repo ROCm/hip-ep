@@ -10,6 +10,7 @@ build directory's CMakeCache.txt, so a configured Loom build with its tests is
 all a sweep needs. Every path may be absolute or relative to the settings
 file."""
 
+import hashlib
 import json
 import os
 import shutil
@@ -149,6 +150,24 @@ def source_commit(source):
         ["git", "-C", str(source), "rev-parse", "HEAD"], capture_output=True, text=True
     )
     return result.stdout.strip() or None
+
+
+def file_sha256(path):
+    """SHA-256 of a file's bytes, or None when it does not exist."""
+    path = Path(path)
+    return hashlib.sha256(path.read_bytes()).hexdigest() if path.exists() else None
+
+
+def tree_sha256(root):
+    """SHA-256 over every file under |root|, in path order: each file's
+    relative path and the SHA-256 of its bytes. Identifies a compiler
+    package (its tools, recipes, tables and rules)."""
+    root = Path(root)
+    digest = hashlib.sha256()
+    for path in sorted(p for p in root.rglob("*") if p.is_file()):
+        digest.update(str(path.relative_to(root)).encode() + b"\0")
+        digest.update(hashlib.sha256(path.read_bytes()).digest())
+    return digest.hexdigest()
 
 
 def require_runner_protocol(runner):

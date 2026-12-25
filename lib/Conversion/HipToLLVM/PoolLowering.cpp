@@ -57,6 +57,37 @@ struct PoolOpLowering : public ConvertOpToLLVMPattern<PoolOp> {
     };
 
     auto inputType = cast<MemRefType>(op.getInput().getType());
+    if (op.getChannelsLast() != 0) {
+      // The channels-last tiling pool (the verifier holds it to that class):
+      //   wrap_pool_tile_nhwc(state, input, output, data_type, pool_mode,
+      //                       N, H, W, C, K) -> i32
+      ArrayRef<int64_t> x = inputType.getShape();
+      const int64_t k = cast<IntegerAttr>(op.getKernelShape()[0]).getInt();
+      Value input =
+          extractContiguousMemRefPtr(adaptor.getInput(), rewriter, loc);
+      Value output =
+          extractContiguousMemRefPtr(adaptor.getOutputs()[0], rewriter, loc);
+      SmallVector<Value, 10> args{
+          adaptor.getCtx(),
+          input,
+          output,
+          createI64(getHipdnnDataType(inputType.getElementType())),
+          createI64(op.getPoolMode()),
+          createI64(x[0]),
+          createI64(x[1]),
+          createI64(x[2]),
+          createI64(x[3]),
+          createI64(k)};
+      SmallVector<Type, 10> paramTypes(3, ptrType);
+      paramTypes.append(7, i64Type);
+      FailureOr<LLVM::LLVMFuncOp> funcOp = LLVM::lookupOrCreateFn(
+          rewriter, module, kWrapPoolTileNhwc, paramTypes, i32Type);
+      if (failed(funcOp))
+        return failure();
+      LLVM::CallOp::create(rewriter, loc, *funcOp, args);
+      rewriter.eraseOp(op);
+      return success();
+    }
     int64_t rank = inputType.getRank();
     if (rank < 3 || rank > 5)
       return rewriter.notifyMatchFailure(op, "expected rank in [3, 5]");

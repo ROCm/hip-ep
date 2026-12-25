@@ -6,6 +6,7 @@
 add_subdirectory(Support)
 add_subdirectory(Dialect)
 add_subdirectory(Conversion)
+add_subdirectory(RocMlir)
 # Runtime sources a compiler backend adds to the model runtime bitcode
 # (lib/Runtime/CMakeLists.txt), relative to lib/Runtime, and the headers they
 # depend on.

@@ -90,6 +90,23 @@ __global__ void __launch_bounds__(kTop1Block)
   }
 }
 
+// Keep valid entries ahead of padding, even when the entry is NaN.
+__device__ __forceinline__ bool
+topk_pair_before(float a_key, int32_t a_index, float b_key, int32_t b_index,
+                 int largest) {
+  if (a_index == INT32_MAX)
+    return false;
+  if (b_index == INT32_MAX)
+    return true;
+  const bool a_nan = isnan(a_key);
+  const bool b_nan = isnan(b_key);
+  if (a_nan != b_nan)
+    return !a_nan;
+  if (a_nan || a_key == b_key)
+    return a_index < b_index;
+  return largest ? a_key > b_key : a_key < b_key;
+}
+
 // 2 <= K <= 32 over the contiguous last axis (draft candidate lists over a
 // vocab row): one block per row. Each thread keeps the sorted top-K of its
 // strided slice in registers, then K rounds of a block-wide (key, index) max
@@ -114,24 +131,35 @@ __global__ void __launch_bounds__(kTopKSmallBlock)
   float lkey[kTopKSmallMax];
   int lidx[kTopKSmallMax];
   int cnt = 0;
-  float thr = -INFINITY; // key of the K-th entry once the list is full
+  float threshold_key = -INFINITY;
+  int threshold_idx = INT32_MAX;
   for (int64_t i = t; i < axis_size; i += kTopKSmallBlock) {
     float v = topk_elem_to_float(row[i]);
     float key = lg ? v : -v;
-    if (cnt == k && !(key > thr))
-      continue;
+    const int idx = static_cast<int>(i);
+    if (cnt == k) {
+      if (key < threshold_key)
+        continue;
+      // An ordered greater key wins; ties and NaNs need the pair ordering.
+      if (!(key > threshold_key) &&
+          !topk_pair_before(key, idx, threshold_key, threshold_idx, 1))
+        continue;
+    }
     int pos = cnt < k ? cnt : k - 1;
-    while (pos > 0 && lkey[pos - 1] < key) {
+    while (pos > 0 &&
+           topk_pair_before(key, idx, lkey[pos - 1], lidx[pos - 1], 1)) {
       lkey[pos] = lkey[pos - 1];
       lidx[pos] = lidx[pos - 1];
       --pos;
     }
     lkey[pos] = key;
-    lidx[pos] = static_cast<int>(i);
+    lidx[pos] = idx;
     if (cnt < k)
       ++cnt;
-    if (cnt == k)
-      thr = lkey[k - 1];
+    if (cnt == k) {
+      threshold_key = lkey[k - 1];
+      threshold_idx = lidx[k - 1];
+    }
   }
   int head = 0;
   const int64_t out_base = static_cast<int64_t>(blockIdx.x) * k;
@@ -146,7 +174,7 @@ __global__ void __launch_bounds__(kTopKSmallBlock)
         int oi = s_idx[t + s];
         float mk = s_key[t];
         int mi = s_idx[t];
-        if (ok > mk || (ok == mk && oi < mi)) {
+        if (topk_pair_before(ok, oi, mk, mi, 1)) {
           s_key[t] = ok;
           s_idx[t] = oi;
           s_tid[t] = s_tid[t + s];
@@ -343,24 +371,6 @@ static size_t topk_full_sort_bytes(const TopKGeom &geom) {
   return static_cast<size_t>(elements) * bytes_per_element;
 }
 
-__device__ __forceinline__ bool topk_full_before(float a_key, int32_t a_index,
-                                                 float b_key, int32_t b_index,
-                                                 int largest) {
-  if (a_index == INT32_MAX)
-    return false;
-  if (b_index == INT32_MAX)
-    return true;
-  bool a_nan = isnan(a_key);
-  bool b_nan = isnan(b_key);
-  if (a_nan != b_nan)
-    return !a_nan;
-  if (a_nan)
-    return a_index < b_index;
-  if (a_key == b_key)
-    return a_index < b_index;
-  return largest ? a_key > b_key : a_key < b_key;
-}
-
 template <typename T>
 __global__ void topk_full_sort_init_kernel(const T *__restrict__ data,
                                            float *__restrict__ keys,
@@ -403,7 +413,7 @@ __global__ void topk_full_sort_step_kernel(float *__restrict__ keys,
   int32_t b_index = indices[partner];
   bool ascending_half = (column & stage) == 0;
   bool a_before_b =
-      topk_full_before(a_key, a_index, b_key, b_index, largest);
+      topk_pair_before(a_key, a_index, b_key, b_index, largest);
   if ((ascending_half && !a_before_b) || (!ascending_half && a_before_b)) {
     keys[linear] = b_key;
     keys[partner] = a_key;
@@ -1069,11 +1079,12 @@ static int launch_top_k(void *stream, const void *data, void *values,
   }
   // Without enough workspace a long row still takes the one-pass kernel.
   if (topk_two_pass_ok(geom) && workspace &&
-      workspace_bytes >= topk_two_pass_bytes(geom))
+      workspace_bytes >= topk_two_pass_bytes(geom)) {
     return launch_top_k_two_pass(hip_stream, static_cast<const T *>(data),
                                  static_cast<T *>(values),
                                  static_cast<int64_t *>(indices), geom,
                                  largest, workspace);
+  }
   if (topk_small_last_axis_ok(geom)) {
     (void)hipGetLastError();
     hipLaunchKernelGGL(HIP_KERNEL_NAME(topk_small_last_axis_kernel<T>),

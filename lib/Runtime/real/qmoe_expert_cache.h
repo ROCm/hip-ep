@@ -32,4 +32,8 @@ int qmoe_expert_cache_bind(RuntimeState *state,
                            int64_t num_experts, const void *tables[6],
                            const QMoEExpertHook **hook);
 
+// Ends the call that the last successful bind started. Until then, device
+// memory reclaim keeps that call's slot pool and `num_slots` stays valid.
+void qmoe_expert_cache_release(RuntimeState *state);
+
 #endif // HIPDNN_EP_REAL_QMOE_EXPERT_CACHE_H

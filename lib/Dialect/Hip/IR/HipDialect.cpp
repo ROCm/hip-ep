@@ -170,7 +170,7 @@ LogicalResult AllocOutputOp::verify() {
 // rock.blockwise_load and rock.blockwise_store take integers of at most 32
 // bits, so a wider integer tensor cannot cross a kernel boundary, and of the
 // float types only f16, bf16 and f32 can. This is the rule of
-// isKernelIOType in lib/Dialect/Hip/Transforms/KernelOutline.cpp; keep the two
+// isKernelIOType in lib/Dialect/Hip/Transforms/FusionAnchor.cpp; keep the two
 // in step.
 static bool isRocMlirKernelIOType(RankedTensorType type) {
   if (!type.hasStaticShape())
@@ -867,6 +867,20 @@ static bool isContiguousAtBase(MemRefType type) {
   return true;
 }
 
+SmallVector<int64_t, 4> WinogradConvOp::getConvInputShape() {
+  SmallVector<int64_t, 4> x(cast<ShapedType>(getInput().getType()).getShape());
+  if (x.size() != 4)
+    return x;
+  if (getInputNhwc())
+    x = {x[0], x[3], x[1], x[2]};
+  StringRef view = getInputView();
+  if (view == "d2s")
+    x = {x[0], x[1] / 4, 2 * x[2], 2 * x[3]};
+  else if (view == "up2")
+    x = {x[0], x[1], 2 * x[2], 2 * x[3]};
+  return x;
+}
+
 LogicalResult WinogradConvOp::verify() {
   auto shaped = [](Value v) { return cast<ShapedType>(v.getType()); };
   ShapedType input = shaped(getInput()), weights = shaped(getWeights()),
@@ -879,14 +893,44 @@ LogicalResult WinogradConvOp::verify() {
   if (!input.getElementType().isF16() || !weights.getElementType().isF16() ||
       !output.getElementType().isF16())
     return emitOpError("requires f16 input, weights and output");
-  ArrayRef<int64_t> x = input.getShape(), w = weights.getShape(),
-                    y = output.getShape();
+  ArrayRef<int64_t> w = weights.getShape(), y = output.getShape();
+  // The input's [N, C, H, W], however it is stored.
+  SmallVector<int64_t, 4> x = getConvInputShape();
+  StringRef view = getInputView();
+  if (view != "none") {
+    if (view != "d2s" && view != "up2")
+      return emitOpError("input_view must be none, d2s or up2");
+    // Only the DepthToSpace source has a channels-last form.
+    if ((getInputNhwc() && view != "d2s") || getOutputNhwc() || !getBias() ||
+        getResidual() || !isResidualClass(true, x[2], x[3], w[0]) ||
+        (view == "d2s" && input.getDimSize(getInputNhwc() ? 3 : 1) % 4 != 0))
+      return emitOpError("input_view requires a channels-first output, a "
+                         "bias, no residual, K % 8 == 0, for d2s a source "
+                         "with 4 C channels, and for up2 a channels-first "
+                         "input");
+  }
+  // A residual or a view read needs the even H and W of isResidualClass
+  // (checked there); another conv may have an odd H or W.
+  if (getInputNhwc()) {
+    if (!isLayoutClass(static_cast<bool>(getBias()), w[0]) || x[1] % 8 != 0)
+      return emitOpError("input_nhwc requires a bias, K % 8 == 0 and "
+                         "C % 8 == 0");
+  }
   if (w[2] != 3 || w[3] != 3)
     return emitOpError("requires a 3x3 filter");
-  if (w[1] != x[1] || y[0] != x[0] || y[1] != w[0] || y[2] != x[2] ||
-      y[3] != x[3])
+  if (getOutputNhwc()) {
+    if (w[1] != x[1] || y[0] != x[0] || y[3] != w[0] || y[1] != x[2] ||
+        y[2] != x[3])
+      return emitOpError("requires output [N, H, W, K] for input "
+                         "[N, C, H, W] and weights [K, C, 3, 3] with "
+                         "output_nhwc");
+    if (!isLayoutClass(static_cast<bool>(getBias()), w[0]))
+      return emitOpError("output_nhwc requires a bias and K % 8 == 0");
+  } else if (w[1] != x[1] || y[0] != x[0] || y[1] != w[0] || y[2] != x[2] ||
+             y[3] != x[3]) {
     return emitOpError("requires output [N, K, H, W] for input [N, C, H, W] "
                        "and weights [K, C, 3, 3]");
+  }
   if (Value bias = getBias()) {
     ShapedType b = shaped(bias);
     if (!b.hasStaticShape() || b.getRank() != 1 || b.getDimSize(0) != w[0] ||
@@ -1547,6 +1591,17 @@ LogicalResult MatmulOp::verify() {
                                 /*numInits=*/1)))
     return failure();
 
+  // A half-precision B by f32 A is widened to f32: the product is f32.
+  // Otherwise A, B and the output share their element type.
+  Type elemType = getElementTypeOrSelf(getA());
+  if (hasWidenedB()) {
+    if (!getElementTypeOrSelf(getOutput()).isF32())
+      return emitOpError("an f16 or bf16 B by an f32 A requires an f32 output");
+  } else if (getElementTypeOrSelf(getB()) != elemType ||
+             getElementTypeOrSelf(getOutput()) != elemType) {
+    return emitOpError("does not support mixed element types");
+  }
+
   return mlir::hip::verifyHipOpShape(*this, [&] {
     return mlir::hip::inferMatmulShape(
         detail::getShapeOf(getA()), detail::getShapeOf(getB()),
@@ -1795,16 +1850,39 @@ void SkipRmsNormOp::getEffects(
 // `source` and f32 scales with one entry per 32-element run of its last axis.
 // The kernels write both with the source's row stride and no bounds check,
 // and always in 32-element groups, so another block size would size a_scale
-// for fewer entries than they write.
+// for fewer entries than they write. `allowQ8_1`: the operation's lowering
+// also takes one quant_output, `source` as Q8_1 blocks.
 template <typename OpT>
-static LogicalResult verifyQuantOutputs(OpT op, Value source) {
+static LogicalResult verifyQuantOutputs(OpT op, Value source,
+                                        bool allowQ8_1 = false) {
   size_t numQuant = op.getQuantOutputs().size();
-  if (numQuant != 0 && numQuant != 2)
-    return op.emitOpError(
-               "expected 0 or 2 quant_outputs (a_quant, a_scale), got ")
+  if (numQuant > 2 || (numQuant == 1 && !allowQ8_1))
+    return op.emitOpError(allowQ8_1 ? "expected 0, 1 (Q8_1 blocks) or 2 "
+                                      "quant_outputs (a_quant, a_scale), got "
+                                    : "expected 0 or 2 quant_outputs (a_quant, "
+                                      "a_scale), got ")
            << numQuant;
   if (numQuant == 0)
     return success();
+  if (numQuant == 1) {
+    // Q8_1 blocks of 32 values (hip/kquant_abi.h) of an F32 output.
+    auto src = dyn_cast<ShapedType>(source.getType());
+    auto blocks = dyn_cast<ShapedType>(op.getQuantOutputs()[0].getType());
+    if (op.getQuantBlockSize() != 32 || !src || !src.hasRank() ||
+        src.getRank() < 1 || !src.getElementType().isF32() || !blocks ||
+        !blocks.hasRank() || !blocks.getElementType().isUnsignedInteger(8))
+      return op.emitOpError("a Q8_1 quant_output must be ui8 blocks of an "
+                            "f32 output, quant_block_size 32");
+    const int64_t width = src.getShape().back();
+    if (!ShapedType::isDynamic(width) && width % 32 != 0)
+      return op.emitOpError("Q8_1 quantized width ")
+             << width << " is not a multiple of 32";
+    if (src.hasStaticShape() && blocks.hasStaticShape() &&
+        blocks.getNumElements() != src.getNumElements() / 32 * 36)
+      return op.emitOpError("a Q8_1 quant_output must hold 36 bytes per 32 "
+                            "values of the output it quantizes");
+    return success();
+  }
   int64_t block = op.getQuantBlockSize();
   if (block != 32)
     return op.emitOpError("quant_outputs require quant_block_size 32, got ")
@@ -2312,7 +2390,7 @@ void HyperConnectionPreMixOp::getEffects(
 }
 
 LogicalResult HyperConnectionPreMixOp::verify() {
-  if (failed(verifyQuantOutputs(*this, getOutput())))
+  if (failed(verifyQuantOutputs(*this, getOutput(), /*allowQ8_1=*/true)))
     return failure();
   SmallVector<Value> dataOperands{getStreams(), getPreMix(), getOutput()};
   llvm::append_range(dataOperands, getQuantOutputs());
@@ -2555,7 +2633,7 @@ LogicalResult HyperConnectionPostMixNormOp::verify() {
     dataOperands.push_back(getStreamMix());
   dataOperands.push_back(getOutputs()[0]);
   dataOperands.push_back(getOutputs()[1]);
-  if (failed(verifyQuantOutputs(*this, getOutputs()[1])))
+  if (failed(verifyQuantOutputs(*this, getOutputs()[1], /*allowQ8_1=*/true)))
     return failure();
   llvm::append_range(dataOperands, getQuantOutputs());
   if (failed(verifyDpsComputeOp(*this, dataOperands,
@@ -3494,11 +3572,79 @@ LogicalResult GegluOp::verify() {
 
 MutableOperandRange PoolOp::getDpsInitsMutable() { return getOutputsMutable(); }
 
+// The window size K of a pool whose attributes are those of the tiling class
+// (AVERAGE or MAX, a K x K kernel with stride K, K 2 or 4, no padding, no
+// dilation, one output, no quantized I/O), else 0.
+static int64_t tilingPoolKernel(PoolOp pool) {
+  if ((pool.getPoolMode() != 0 && pool.getPoolMode() != 1) ||
+      pool.getOutputs().size() != 1 || getQdqIo(pool.getOperation()))
+    return 0;
+  auto values = [](ArrayAttr attr) {
+    SmallVector<int64_t, 4> out;
+    for (Attribute a : attr)
+      out.push_back(cast<IntegerAttr>(a).getInt());
+    return out;
+  };
+  SmallVector<int64_t, 4> kernel = values(pool.getKernelShape());
+  if (kernel.size() != 2 || kernel[0] != kernel[1] ||
+      (kernel[0] != 2 && kernel[0] != 4) ||
+      values(pool.getStrides()) != kernel ||
+      values(pool.getDilations()) != SmallVector<int64_t, 4>{1, 1} ||
+      values(pool.getPads()) != SmallVector<int64_t, 4>{0, 0, 0, 0})
+    return 0;
+  return kernel[0];
+}
+
+int64_t PoolOp::getChannelsLastClassKernel() {
+  const int64_t k = tilingPoolKernel(*this);
+  if (k == 0)
+    return 0;
+  auto in = dyn_cast<ShapedType>(getInput().getType());
+  auto out = dyn_cast<ShapedType>(getOutputs().front().getType());
+  if (!in || !out || !in.hasStaticShape() || !out.hasStaticShape() ||
+      in.getRank() != 4 || out.getRank() != 4 ||
+      !isa<FloatType>(in.getElementType()) ||
+      in.getElementTypeBitWidth() > 32 ||
+      in.getElementType() != out.getElementType())
+    return 0;
+  ArrayRef<int64_t> x = in.getShape(), y = out.getShape();
+  if (x[2] % k != 0 || x[3] % k != 0 || y[0] != x[0] || y[1] != x[1] ||
+      y[2] * k != x[2] || y[3] * k != x[3])
+    return 0;
+  return k;
+}
+
 LogicalResult PoolOp::verify() {
   // Quantized I/O covers the pooled values; there is no quantized form of
   // the argmax indices.
   if (getQdqIo(getOperation()) && getOutputs().size() != 1)
     return emitOpError("with qdq_* attributes has one output");
+  if (getChannelsLast() != 0) {
+    // The channels-last form exists for the tiling class only, on
+    // [N, H, W, C] -> [N, H / K, W / K, C].
+    const int64_t k = tilingPoolKernel(*this);
+    auto in = dyn_cast<ShapedType>(getInput().getType());
+    auto out = getOutputs().empty()
+                   ? ShapedType()
+                   : dyn_cast<ShapedType>(getOutputs().front().getType());
+    bool ok = getChannelsLast() == 1 && k != 0 && in && out &&
+              in.hasStaticShape() && out.hasStaticShape() &&
+              in.getRank() == 4 && out.getRank() == 4 &&
+              isa<FloatType>(in.getElementType()) &&
+              in.getElementTypeBitWidth() <= 32 &&
+              in.getElementType() == out.getElementType();
+    if (ok) {
+      ArrayRef<int64_t> x = in.getShape(), y = out.getShape();
+      ok = x[1] % k == 0 && x[2] % k == 0 && y[0] == x[0] && y[3] == x[3] &&
+           y[1] * k == x[1] && y[2] * k == x[2];
+    }
+    if (!ok)
+      return emitOpError(
+          "channels_last = 1 requires a static [N, H, W, C] float AVERAGE or "
+          "MAX pool with a K x K kernel and stride K (K 2 or 4), no padding, "
+          "no dilation, one output [N, H / K, W / K, C] and no qdq_* "
+          "attributes");
+  }
   if (getOutputs().empty())
     return success();
   return verifyQdqIo(getOperation(), getInput(), getOutputs().front());
@@ -4133,23 +4279,33 @@ LogicalResult MatMulNBitsGroupOp::verify() {
     return emitOpError("K and block_size must be positive");
   if (static_cast<bool>(getAQuant()) != static_cast<bool>(getAScale()))
     return emitOpError("a_quant and a_scale must be given together");
+  int64_t zpElemSize = getZpElemSize();
+  if (!getZeroPoints().empty() && zpElemSize != 1 && zpElemSize != 2)
+    return emitOpError(
+               "zp_elem_size must be 1 or 2 when zero_points are present, got ")
+           << zpElemSize;
 
-  // Packed zero points hold ceil(k_blocks * bits / 8) bytes per row, whatever
-  // their shape; member i reads rows [row_offsets[i], row_offsets[i] + N[i]).
+  // Packed uint8 zero points hold ceil(k_blocks * bits / 8) elements per row;
+  // fp16 zero points hold k_blocks elements per row. Member i reads rows
+  // [row_offsets[i], row_offsets[i] + N[i]).
   int64_t kBlocks = (getK() + getBlockSize() - 1) / getBlockSize();
-  int64_t zpRowBytes = (kBlocks * getBits() + 7) / 8;
+  int64_t zpRowElems =
+      (zpElemSize == 2) ? kBlocks : (kBlocks * getBits() + 7) / 8;
   for (auto [i, zp] : llvm::enumerate(getZeroPoints())) {
     auto type = dyn_cast<ShapedType>(zp.getType());
     if (!type || !type.hasStaticShape())
       continue;
+    if (zpElemSize == 2 && !type.getElementType().isF16())
+      return emitOpError("member ")
+             << i << " expects f16 zero_points for zp_elem_size=2";
     int64_t offset = getRowOffsets() ? (*getRowOffsets())[i] : 0;
     int64_t end = offset + cast<IntegerAttr>(nAttr[i]).getInt();
-    int64_t rows = type.getNumElements() / zpRowBytes;
+    int64_t rows = type.getNumElements() / zpRowElems;
     if (end > rows)
       return emitOpError("member ")
              << i << " reads zero-point rows [" << offset << ", " << end
-             << ") of an operand with " << rows << " rows of " << zpRowBytes
-             << " bytes";
+             << ") of an operand with " << rows << " rows of " << zpRowElems
+             << (zpElemSize == 2 ? " elements" : " bytes");
   }
 
   SmallVector<Value> dataOperands;

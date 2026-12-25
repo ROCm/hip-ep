@@ -323,6 +323,12 @@ Emitted emit(const SplitDescBuilder &split) {
   return {hip::ggml::emit::serializeModule(captured->graph, {})};
 }
 
+/// A recurrent state's step (llama.cpp's build_rs): a cell zeroed, the kept
+/// states copied into rows of it, and a copy of no states last. Each write
+/// of whole rows is the state with them replaced (ggml.store); the write of
+/// nothing leaves it as it was, the state the step hands on.
+/// Whole rows pooled and the functions GGML spells as operations of their own
+/// (attention temperature tuning, a squared ReLU): the module has them all.
 /// Whether `graph` exports the node of `t`'s name.
 bool isExported(const hipep_backend::Graph &graph, const Tensor *t) {
   for (size_t i = 0; i < graph.split.nodes.size(); ++i)
@@ -400,12 +406,6 @@ void testUnmarkedResults() {
         "an unread node that is its own operand is a result");
 }
 
-/// A recurrent state's step (llama.cpp's build_rs): a cell zeroed, the kept
-/// states copied into rows of it, and a copy of no states last. Each write
-/// of whole rows is the state with them replaced (ggml.store); the write of
-/// nothing leaves it as it was, the state the step hands on.
-/// Whole rows pooled and the functions GGML spells as operations of their own
-/// (attention temperature tuning, a squared ReLU): the module has them all.
 void testPooledRows() {
   Context c;
   Tensor *x = c.named(c.tensor(kF32, {64, 3}), "ROCm0#x#0");
@@ -516,6 +516,57 @@ void testRearrangedStateRows() {
         "and written into the state itself");
 }
 
+/// Products with quantization scales (ggml_mul_mat_ext,
+/// ggml_mul_mat_id_ext): the weight's multiplies the product - an expert's
+/// gathered by the routes' ids, as GGML spelled it before the products
+/// carried their scales - and the input's, which cancels, is left out.
+void testProductScales() {
+  const auto supported = [](const Tensor *op) {
+    SplitDescBuilder d({}, {});
+    d.addTensor(op, {op}, true);
+    return hipep_backend::supports(d.desc());
+  };
+  Context c;
+  Tensor *experts = c.tensor(kQ4K, {256, 8, 4});
+  Tensor *routed = c.named(c.tensor(kF32, {256, 1, 3}), "ROCm0#routed#0");
+  Tensor *ids = c.named(c.tensor(kI32, {2, 3}), "ROCm0#ids#0");
+  const auto scaled = [&](Tensor *weightScale, Tensor *inputScale) {
+    Tensor *product = c.mulMatId(experts, routed, ids);
+    product->src[3] = weightScale;
+    product->src[4] = inputScale;
+    return product;
+  };
+  check(supported(scaled(c.tensor(kF32, {4}), nullptr)) &&
+            supported(scaled(c.tensor(kF32, {8, 4}), c.tensor(kF32, {1}))),
+        "experts' products with their scales");
+  check(!supported(scaled(c.tensor(kF16, {4}), nullptr)),
+        "none with an F16 scale");
+
+  const Emitted perExpert = emit(SplitDescBuilder(
+      Context::forward({scaled(c.tensor(kF32, {4}), c.tensor(kF32, {1}))}),
+      {}));
+  check(perExpert.count("ggml.mul_mat_id") == 1 &&
+            perExpert.count("ggml.repeat") == 1 &&
+            perExpert.count("ggml.get_rows") == 1 &&
+            perExpert.count("ggml.mul ") == 1,
+        "an expert's scale gathered by the routes and multiplied");
+  check(perExpert.count("tensor<1x3x2x1xf32") >= 1, "one value a route");
+  const Emitted perChannel = emit(SplitDescBuilder(
+      Context::forward({scaled(c.tensor(kF32, {8, 4}), nullptr)}), {}));
+  check(perChannel.count("ggml.get_rows") == 1 &&
+            perChannel.count("tensor<1x3x2x8xf32") >= 1,
+        "an expert's output channels' scales: a row a route");
+
+  Tensor *product = c.mulMat(c.tensor(kQ4K, {256, 8}),
+                             c.named(c.tensor(kF32, {256, 4}), "ROCm0#b#0"));
+  product->src[2] = c.tensor(kF32, {8});
+  check(supported(product), "a product with its output channels' scales");
+  const Emitted plain = emit(SplitDescBuilder(Context::forward({product}), {}));
+  check(plain.count("ggml.mul_mat ") == 1 && plain.count("ggml.mul ") == 1 &&
+            plain.count("ggml.get_rows") == 0,
+        "multiplied by them as they are");
+}
+
 /// Rows written into some of a state's columns (an indexer's pooled keys
 /// beside its raw ones in one cache row): each written row's other columns
 /// read back and joined with the new ones, the rows written whole. A view of
@@ -563,6 +614,28 @@ void testCastIsItsOwnDestination() {
   const Emitted module = emit(split);
   check(module.count("implicit_destination = true") == 1,
         "a cast makes its own destination");
+}
+
+/// An input carries ggml's input flag, the scheduler's copy of it none: one
+/// split all the same, whose one constant is the weight.
+void testInputFlagIsNoSignature() {
+  Context c;
+  Tensor *w = c.named(c.tensor(kF32, {64, 32}), "blk.0.ffn.weight");
+  Tensor *input = c.named(c.tensor(kF32, {64, 7}), "inp_embd");
+  input->flags = 1; // GGML_TENSOR_FLAG_INPUT
+  Tensor *copy = c.named(c.tensor(kF32, {64, 7}), "ROCm0#inp_embd#0");
+  const SplitDescBuilder flagged({c.mulMat(w, input)}, {"blk.0.ffn.weight"});
+  const SplitDescBuilder unflagged({c.mulMat(w, copy)}, {"blk.0.ffn.weight"});
+  const hipep_backend::Graph a(flagged.desc());
+  const hipep_backend::Graph b(unflagged.desc());
+  check(capture::signature(a.description) == capture::signature(b.description),
+        "an input and the scheduler's copy of it are one split");
+  for (const SplitDescBuilder *split : {&flagged, &unflagged}) {
+    const Emitted module = emit(*split);
+    check(module.count("ggml.source_kind = \"constant\"") == 1 &&
+              module.count("ggml.source_kind = \"input\"") == 1,
+          "the weight is the one constant");
+  }
 }
 
 void testDescriptionOrder() {
@@ -682,6 +755,21 @@ void testDynamicSignature() {
   check(capture::dynamicSignature(topK(64, 64)) !=
             capture::dynamicSignature(topK(600, 512)),
         "a whole row's top-k and a part's are two");
+  // An attention over the caches of several sequences (a stream each) and
+  // one over a single cache are two; the number of streams is a size.
+  const auto streams = [](int64_t n) {
+    capture::SplitDescription d = attentionSplit(6, 256);
+    d.tensors[5].ne[3] = n; // the rotated queries
+    d.tensors[8].ne[3] = n; // the cache's window
+    d.tensors[9].ne[3] = n; // the attention
+    return d;
+  };
+  check(capture::dynamicSignature(streams(1)) !=
+            capture::dynamicSignature(streams(2)),
+        "an attention over one cache and one over several are two");
+  check(capture::dynamicSignature(streams(2)) ==
+            capture::dynamicSignature(streams(4)),
+        "attentions over any number of caches are one");
 }
 
 void testCompiledShapesFit() {
@@ -732,6 +820,12 @@ void testSupportedOps() {
     d.addTensor(op, {op}, true);
     return hipep_backend::supports(d.desc());
   };
+  Tensor *bf16 =
+      Context::named(c.tensor(kBF16, {256, 8}), "blk.3.indexer.k_proj.weight");
+  check(supportedWith(c.mulMat(bf16, b), bf16), "bf16 weight in prefill");
+  check(supportedWith(c.mulMat(bf16, c.tensor(kF32, {256, 1})), bf16),
+        "bf16 weight in decode");
+  check(!supported(c.mulMat(b, bf16)), "no bf16 activation");
   // A block format the native kernels read is admitted whether or not a
   // compiler backend also lowers it.
   Tensor *q40 = Context::named(c.tensor(kQ40, {256, 8}), "blk.0.q40.weight");
@@ -827,12 +921,12 @@ void testSupportedOps() {
   }
   Tensor *experts = c.tensor(kQ4K, {256, 8, 4});
   Tensor *routed = c.tensor(kF32, {256, 1, 3});
-  Tensor *ids = c.tensor(kI32, {2, 3});
-  check(supported(c.mulMatId(experts, routed, ids)),
+  Tensor *expertIds = c.tensor(kI32, {2, 3});
+  check(supported(c.mulMatId(experts, routed, expertIds)),
         "the experts' products by packed experts");
-  check(!supported(c.mulMatId(c.tensor(kF16, {256, 8, 4}), routed, ids)),
+  check(!supported(c.mulMatId(c.tensor(kF16, {256, 8, 4}), routed, expertIds)),
         "none by f16 experts (no lowering takes them)");
-  check(!supported(c.mulMatId(experts, c.tensor(kF16, {256, 1, 3}), ids)),
+  check(!supported(c.mulMatId(experts, c.tensor(kF16, {256, 1, 3}), expertIds)),
         "none of f16 activations");
   check(supported(c.add(b, b)), "a sum");
   Tensor *h = c.tensor(kBF16, {256, 4});
@@ -857,26 +951,45 @@ void testSupportedOps() {
   check(supported(c.softMax(b)) && supported(c.argsortDescending(b)) &&
             supported(c.sumRows(b)) && supported(c.div(b, c.sumRows(b))),
         "a router's softmax, sort, sum and division");
-  Tensor *indices = c.tensor(kI32, {3});
-  check(supported(c.getRows(b, indices)), "f32 rows");
-  check(supported(c.getRows(c.tensor(kF16, {256, 8}), indices)),
+  check(supported(c.repeat(c.tensor(kF32, {1, 4}), {16, 4})), "a repeat");
+  Tensor *ids = c.tensor(kI32, {3});
+  check(supported(c.getRows(a, ids)), "a packed table's rows");
+  check(!supported(
+            c.getRows(c.tensor(kQ4K, {256, 8, 2}), c.tensor(kI32, {3, 2}))),
+        "no rows of a packed table per batch row");
+  check(supported(c.getRows(b, ids)), "f32 rows");
+  check(supported(c.getRows(c.tensor(kF16, {256, 8}), ids)),
         "f16 rows (a cache's), as f32");
-  check(supported(c.getRows(c.tensor(kI32, {1, 8}), indices)),
+  check(supported(c.getRows(c.tensor(kI32, {1, 8}), ids)),
         "i32 rows (positions of the rows a step keeps)");
   check(
       !supported(c.getRows(c.tensor(kI32, {1, 8, 2}), c.tensor(kI32, {3, 2}))),
       "no i32 rows per batch row");
-  check(supported(c.repeat(c.tensor(kF32, {1, 4}), {16, 4})), "a repeat");
-  check(supported(c.getRows(a, indices)), "a packed table's rows");
-  check(!supported(
-            c.getRows(c.tensor(kQ4K, {256, 8, 2}), c.tensor(kI32, {3, 2}))),
-        "no rows of a packed table per batch row");
-  check(supported(c.cast(indices, kF32)), "i32 ids as f32 (ggml_cast)");
+  check(supported(c.cast(ids, kF32)), "i32 ids as f32 (ggml_cast)");
   check(supported(c.fillInPlace(c.viewOf(b), 0.0f)), "a state's cell zeroed");
   check(supported(c.fillInPlace(c.viewOf(c.tensor(kF16, {256, 4})), 0.0f)),
         "an f16 fill (an attention mask)");
   check(!supported(c.fillInPlace(c.viewOf(c.tensor(kI32, {256, 4})), 0.0f)),
         "no i32 fill (the lowering has none)");
+  // ggml 1.3's sources that no lowering reads: an attention's bias
+  // (ggml_flash_attn_ext_set_bias). A product's scales are read
+  // (testProductScales).
+  Tensor *q = c.tensor(kF32, {64, 4, 2});
+  Tensor *kv = c.tensor(kF16, {64, 32, 2});
+  Tensor *biased = c.flashAttn(q, kv, kv, c.tensor(kF16, {32, 4}), 0.125f);
+  check(supported(biased), "an attention");
+  biased->src[6] = c.tensor(kF32, {8, 2, 4});
+  check(!supported(biased), "no attention with a bias");
+  // A description of ggml 1.3 is read, one of another minor version is not.
+  const auto supportedAt = [](const Tensor *op, uint32_t version) {
+    SplitDescBuilder d({}, {});
+    d.addTensor(op, {op}, true);
+    hipep_backend_split_desc desc = d.desc();
+    desc.ggml_version = version;
+    return hipep_backend::supports(desc);
+  };
+  check(supportedAt(c.mulMat(a, b), 10300), "a split of ggml 1.3");
+  check(!supportedAt(c.mulMat(a, b), 10200), "no split of ggml 1.2");
 }
 
 /// ggml's type numbers (GgmlTensor.h) name types the dialect has a block
@@ -917,6 +1030,29 @@ void testTypeTable() {
   check(layout(9).typeSize == HIP_Q8_1_BLOCK_SIZE &&
             layout(9).blockElements == HIP_Q8_1_BLOCK_ELEMENTS,
         "Q8_1's blocks are the kernels'");
+}
+
+/// Which of a split's inputs are the model's weights: what another split
+/// computed is read from outside too, with other values each step.
+void testModelWeights() {
+  Context c;
+  Tensor *up = Context::named(c.tensor(kF32, {32, 64}), "up.weight");
+  Tensor *down = Context::named(c.tensor(kF32, {8, 16}), "down.weight");
+  Tensor *computed = Context::named(c.tensor(kF32, {64, 8}), "node_7");
+  Tensor *x = Context::named(c.tensor(kF32, {32, 1}), "inp");
+  const SplitDescBuilder desc(
+      Context::forward({c.mulMat(down, c.mulMat(computed, c.mulMat(up, x)))}),
+      {"up.weight", "down.weight"});
+  hipep_backend::Graph graph(desc.desc());
+  const auto captured =
+      capture::captureSplit(graph.split, graph.tensors, nullptr);
+  const std::string module =
+      hip::ggml::emit::serializeModule(captured->graph, {});
+  size_t marked = 0;
+  for (size_t at = 0;
+       (at = module.find("ggml.model_weight", at)) != std::string::npos; ++at)
+    ++marked;
+  check(marked == 2, "only the two weights are marked as weights");
 }
 
 /// Compiles one packed projection per GGML block encoding, at M = 1 and
@@ -971,19 +1107,22 @@ int main(int argc, char **argv) {
   testEqualExtentsAreSeparateSymbols();
   testSingleTokenIsStatic();
   testSchedulerCopyInput();
+  testInputFlagIsNoSignature();
   testReshapeFixesWidth();
   testMergedViewFixesHeads();
   testRoutingSymbols();
   testViewsBoundSymbol();
-  testUnmarkedResults();
   testPooledRows();
+  testUnmarkedResults();
   testRecurrentStateWrites();
   testEmptyViews();
   testRearrangedStateRows();
   testColumnRowWrites();
+  testProductScales();
   testCastIsItsOwnDestination();
   testPartialRowWrites();
   testDescriptionOrder();
+  testModelWeights();
   testDynamicSignature();
   testCompiledShapesFit();
   testSupportedOps();

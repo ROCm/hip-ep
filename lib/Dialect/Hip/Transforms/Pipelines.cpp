@@ -20,7 +20,6 @@
 #include "mlir/Conversion/SCFToControlFlow/SCFToControlFlow.h"
 #include "mlir/Dialect/Bufferization/Transforms/Passes.h"
 #include "mlir/Dialect/Func/IR/FuncOps.h"
-#include "mlir/Dialect/Func/Transforms/Passes.h"
 #include "mlir/Dialect/Linalg/Passes.h"
 #include "mlir/Dialect/MemRef/Transforms/Passes.h"
 #include "mlir/Pass/PassRegistry.h"
@@ -35,8 +34,8 @@ using namespace mlir;
 
 //===----------------------------------------------------------------------===//
 // Compiler backends. The only place the HIP pipeline reaches a backend built
-// into hip-ep: Loom with HIP_EP_ENABLE_LOOM (docs/design/
-// packed-matmul-loom-backend.md). Without one, every hook is empty.
+// into hip-ep: Loom with HIP_EP_ENABLE_LOOM (docs/design/loom-backend.md).
+// Without one, every hook is empty.
 //===----------------------------------------------------------------------===//
 
 #ifdef HIP_EP_ENABLE_LOOM
@@ -54,18 +53,19 @@ std::vector<std::string> packedMatmulEncodings() {
 /// Identity of everything that can change Loom's output.
 std::string identity() { return "loom:" + loom::getPackageIdentity(); }
 
-/// convert-hip-to-llvm lowers Loom's compiled hip.matmul_packed.
+/// convert-hip-to-llvm lowers every operation Loom compiled.
 SmallVector<mlir::hip::HipToLLVMPatternPopulator> loweringPatterns() {
-  return {loom::populatePackedMatmulLoweringPatterns};
+  return {loom::populateLoweringPatterns};
 }
 
-/// Compiles each hip.matmul_packed ahead of time, after bufferization and
-/// before op-state slots are assigned.
+/// Compiles the operations Loom's operator providers own ahead of time,
+/// after bufferization and before op-state slots are assigned.
 void addCompilePasses(OpPassManager &pm) {
-  pm.addPass(loom::createCompilePackedMatmulPass());
+  pm.addPass(loom::createCompilePass());
 }
 
 void registerPasses() {
+  registerPass([] { return loom::createCompilePass(); });
   registerPass([] { return loom::createCompilePackedMatmulPass(); });
 }
 
@@ -433,6 +433,11 @@ void mlir::hip::buildOnnxToHipPipelineTail(
 
   pm.addNestedPass<func::FuncOp>(mlir::hip::createPoolAllocsPass());
 
+  // All local plans must be complete before checking caller lifetimes.
+  // Assignment verifies the proposed IDs before applying them.
+  if (options.resolvePoolDomainConflicts)
+    pm.addPass(mlir::hip::createResolvePoolDomainConflictsPass());
+
   // hip-pool-allocs records each function's pool summary on that function (a
   // function pass may not write the module that sibling threads share). Copy
   // @main_graph's summary onto the module, where hip-generate-interface reads
@@ -482,12 +487,83 @@ void mlir::hip::buildGgmlToHipPipeline(OpPassManager &pm,
 }
 #endif
 
-void mlir::hip::buildOnnxToHipPipelineHead(OpPassManager &pm) {
+namespace mlir::hip {
+
+// The folds of the ONNX head that need only HIP IR. They are in two groups
+// because the AfterConvertOnnxToHip plugin slot sits between them.
+static void addHipFoldPasses(OpPassManager &pm) {
+  // Turn a nearest upsample written as reshapes, broadcasts and transposes
+  // into one hip.resize, before either flow fuses around its parts.
+  pm.addNestedPass<func::FuncOp>(createRecognizeNearestUpsamplePass());
+
+  // Fold constant-parameter BatchNorm into the producing convolutions while
+  // the conv -> add -> batch_norm chain is still as converted: these folds are
+  // shared with the rocMLIR flow, so it runs before any conv rewrite or kernel
+  // outlining there.
+  pm.addNestedPass<func::FuncOp>(createFoldBatchNormPass());
+  // Run a pointwise op on the input of a nearest upsample instead of on its
+  // larger result, before either flow fuses around the upsample. Broadcasts
+  // stay in front of their readers here: a rocMLIR kernel reads one as a
+  // view. The default flow takes them behind this head.
+  HoistPointwiseOverUpsamplePassOptions hoistOptions;
+  hoistOptions.hoistOverBroadcasts = false;
+  pm.addNestedPass<func::FuncOp>(
+      createHoistPointwiseOverUpsamplePass(hoistOptions));
+  // A slice of a convolution result restricts the convolution itself, after
+  // the batch norms are in the filters. A spatial step stays a slice here:
+  // the default flow's library convolutions are not faster at every larger
+  // stride. The rocMLIR flow folds it after this head.
+  FoldSliceIntoConvPassOptions sliceOptions;
+  sliceOptions.foldSteps = false;
+  pm.addNestedPass<func::FuncOp>(createFoldSliceIntoConvPass(sliceOptions));
+  // After the batch norms are in the filters, a 1x1 convolution next to
+  // another convolution with nothing left between them merges into it.
+  pm.addNestedPass<func::FuncOp>(createFoldPointwiseConvPairPass());
+  // Fold primitive LayerNorm chains here too: in the tail, the rocMLIR flow
+  // has already outlined their elementwise ops into kernels.
+  pm.addNestedPass<func::FuncOp>(createFoldLayerNormPass());
+  // What is left of a product read only by a sum or a mean becomes one
+  // kernel. Behind the layer norm fold, which takes its squares first.
+  pm.addNestedPass<func::FuncOp>(createFuseReduceOfProductPass());
+  // Read a slice of an assembled tensor (a Slice or Split of a Concat operand)
+  // from the part it reads, before either flow fuses around the concatenation.
+  pm.addNestedPass<func::FuncOp>(createFoldExtractSlicesPass());
+
+  // Fold a residual add of a dynamic type into the norm that feeds it, once
+  // its extents are proven equal. Here for the same reason: the rocMLIR flow
+  // outlines the add into an elementwise kernel. Not a Relu, which the tail
+  // folds after that flow has outlined the ones it takes.
+  FoldNormEpiloguePassOptions foldEpilogueOptions;
+  foldEpilogueOptions.relu = false;
+  pm.addNestedPass<func::FuncOp>(
+      createFoldNormEpiloguePass(foldEpilogueOptions));
+
+  // Concat lowering builds a channel stack with insert_slice. A transpose that
+  // reads such a stack composes with a view of its source. Runs in the same
+  // head, before any rocMLIR fusion sees the transpose.
+  pm.addNestedPass<func::FuncOp>(createFoldSliceStackTransposePass());
+}
+
+static void addHipPermutationFoldPasses(OpPassManager &pm) {
+  // Replace slices, reshapes, transposes and concatenations of one tensor
+  // that only permute its elements by one transpose, before either flow plans
+  // kernels around them.
+  pm.addNestedPass<func::FuncOp>(createRecognizePermutationPass());
+  // Fold a space-to-depth into the convolution that reads it, in the shared
+  // head so that the rocMLIR flow sees the convolution of the original tensor.
+  pm.addNestedPass<func::FuncOp>(createFoldSpaceToDepthIntoConvPass());
+}
+
+} // namespace mlir::hip
+
+void mlir::hip::buildOnnxToHipPipelineHead(OpPassManager &pm, bool demoteF64) {
   // Pre-lowering ONNX-dialect simplifications (currently: CastLike -> Cast
-  // + drop dead type-donor function arguments). Pure ONNX dialect; runs
-  // BEFORE hip-add-context-arg so it operates in the original ONNX
-  // function index space and has no HIP-dialect dependency.
-  pm.addPass(createSimplifyOnnxPass());
+  // + drop dead type-donor function arguments + f64 -> f32 demotion). Pure
+  // ONNX dialect; runs BEFORE hip-add-context-arg so it operates in the
+  // original ONNX function index space and has no HIP-dialect dependency.
+  SimplifyOnnxPassOptions simplifyOpts;
+  simplifyOpts.demoteF64 = demoteF64;
+  pm.addPass(createSimplifyOnnxPass(simplifyOpts));
 
   // Plugin slot: AfterSimplifyOnnx. Vendor passes here see canonical
   // ONNX dialect IR with no HIP context arg yet.
@@ -538,56 +614,7 @@ void mlir::hip::buildOnnxToHipPipelineHead(OpPassManager &pm) {
                          ::hip::compiler::PipelineSlot::AfterOnnxLoopOutline);
 
   pm.addPass(createConvertOnnxToHipPass());
-  // Turn a nearest upsample written as reshapes, broadcasts and transposes
-  // into one hip.resize, before either flow fuses around its parts.
-  pm.addNestedPass<func::FuncOp>(createRecognizeNearestUpsamplePass());
-
-  // Fold constant-parameter BatchNorm into the producing convolutions while
-  // the conv -> add -> batch_norm chain is still as converted: this head is
-  // shared with the rocMLIR flow, so it runs before any conv rewrite or kernel
-  // outlining there.
-  pm.addNestedPass<func::FuncOp>(createFoldBatchNormPass());
-  // Run a pointwise op on the input of a nearest upsample instead of on its
-  // larger result, before either flow fuses around the upsample. Broadcasts
-  // stay in front of their readers here: a rocMLIR kernel reads one as a
-  // view. The default flow takes them behind this head.
-  HoistPointwiseOverUpsamplePassOptions hoistOptions;
-  hoistOptions.hoistOverBroadcasts = false;
-  pm.addNestedPass<func::FuncOp>(
-      createHoistPointwiseOverUpsamplePass(hoistOptions));
-  // A slice of a convolution result restricts the convolution itself, after
-  // the batch norms are in the filters. A spatial step stays a slice here:
-  // the default flow's library convolutions are not faster at every larger
-  // stride. The rocMLIR flow folds it after this head.
-  FoldSliceIntoConvPassOptions sliceOptions;
-  sliceOptions.foldSteps = false;
-  pm.addNestedPass<func::FuncOp>(createFoldSliceIntoConvPass(sliceOptions));
-  // After the batch norms are in the filters, a 1x1 convolution next to
-  // another convolution with nothing left between them merges into it.
-  pm.addNestedPass<func::FuncOp>(createFoldPointwiseConvPairPass());
-  // Fold primitive LayerNorm chains here too: in the tail, the rocMLIR flow
-  // has already outlined their elementwise ops into kernels.
-  pm.addNestedPass<func::FuncOp>(createFoldLayerNormPass());
-  // What is left of a product read only by a sum or a mean becomes one
-  // kernel. Behind the layer norm fold, which takes its squares first.
-  pm.addNestedPass<func::FuncOp>(createFuseReduceOfProductPass());
-  // Read a slice of an assembled tensor (a Slice or Split of a Concat operand)
-  // from the part it reads, before either flow fuses around the concatenation.
-  pm.addNestedPass<func::FuncOp>(createFoldExtractSlicesPass());
-
-  // Fold a residual add of a dynamic type into the norm that feeds it, once
-  // its extents are proven equal. Here for the same reason: the rocMLIR flow
-  // outlines the add into an elementwise kernel. Not a Relu, which the tail
-  // folds after that flow has outlined the ones it takes.
-  FoldNormEpiloguePassOptions foldEpilogueOptions;
-  foldEpilogueOptions.relu = false;
-  pm.addNestedPass<func::FuncOp>(
-      createFoldNormEpiloguePass(foldEpilogueOptions));
-
-  // Concat lowering builds a channel stack with insert_slice. A transpose that
-  // reads such a stack composes with a view of its source. Runs in the same
-  // head, before any rocMLIR fusion sees the transpose.
-  pm.addNestedPass<func::FuncOp>(createFoldSliceStackTransposePass());
+  addHipFoldPasses(pm);
 
   // Plugin slot: AfterConvertOnnxToHip. The most common slot for
   // vendor lowerings of `onnx.Custom` ops or vendor-specific hip.*
@@ -596,21 +623,24 @@ void mlir::hip::buildOnnxToHipPipelineHead(OpPassManager &pm) {
   addPluginPassesForSlot(pm,
                          ::hip::compiler::PipelineSlot::AfterConvertOnnxToHip);
 
-  // Replace slices, reshapes, transposes and concatenations of one tensor
-  // that only permute its elements by one transpose, before either flow plans
-  // kernels around them.
-  pm.addNestedPass<func::FuncOp>(createRecognizePermutationPass());
-  // Fold a space-to-depth into the convolution that reads it, in the shared
-  // head so that the rocMLIR flow sees the convolution of the original tensor.
-  pm.addNestedPass<func::FuncOp>(createFoldSpaceToDepthIntoConvPass());
+  addHipPermutationFoldPasses(pm);
 }
 
 void mlir::hip::buildOnnxToHipPipeline(OpPassManager &pm,
                                        const OnnxToHipPipelineOptions &options,
                                        morphizen::FileSystem *fs) {
-  buildOnnxToHipPipelineHead(pm);
+  buildOnnxToHipPipelineHead(pm, options.demoteF64);
   // Without rocMLIR kernels a broadcast is a copy, so a pointwise op runs in
   // front of it.
+  pm.addNestedPass<func::FuncOp>(createHoistPointwiseOverUpsamplePass());
+  buildOnnxToHipPipelineTail(pm, options, fs);
+}
+
+void mlir::hip::buildHipInputPipeline(OpPassManager &pm,
+                                      const OnnxToHipPipelineOptions &options,
+                                      morphizen::FileSystem *fs) {
+  addHipFoldPasses(pm);
+  addHipPermutationFoldPasses(pm);
   pm.addNestedPass<func::FuncOp>(createHoistPointwiseOverUpsamplePass());
   buildOnnxToHipPipelineTail(pm, options, fs);
 }
@@ -693,75 +723,13 @@ void mlir::hip::buildHipdnnPipeline(OpPassManager &pm,
   OnnxToHipPipelineOptions onnxOpts;
   onnxOpts.externalizeOutputDir = options.constantsDir;
   onnxOpts.externalizeMinNumElements = options.externalizeMinNumElements;
+  onnxOpts.resolvePoolDomainConflicts = options.resolvePoolDomainConflicts;
+  onnxOpts.demoteF64 = options.demoteF64;
   buildOnnxToHipPipeline(pm, onnxOpts);
 
   HipToLLVMPipelineOptions llvmOpts;
   llvmOpts.constantsFile = options.constantsFile;
   buildHipToLLVMPipeline(pm, llvmOpts);
-}
-
-void mlir::hip::buildRocMlirPipeline(
-    OpPassManager &pm, const mlir::hip::RocMlirPipelineOptions &options) {
-  // rocMLIR has no transposed-convolution anchor, so split conv_transpose into
-  // plain convolutions before anything tries to outline a kernel around it.
-  // The pipeline is registered on builtin.module and these passes are anchored
-  // on func.func. Nest them here, as addRocMlirFusionPasses nests its passes:
-  // hip-mlir-opt's implicit nesting would paper over addPass, but the default
-  // PassManager rejects that anchor mismatch.
-  pm.addNestedPass<func::FuncOp>(mlir::hip::createDecomposeConvTransposePass());
-  addRocMlirFusionPasses(pm, FuseRocMlirAnchorPassOptions());
-  pm.addNestedPass<func::FuncOp>(mlir::hip::createConvertHipToTosaPass());
-  pm.addPass(mlir::createCanonicalizerPass());
-}
-
-void mlir::hip::addRocMlirFusionPasses(
-    OpPassManager &pm, const FuseRocMlirAnchorPassOptions &fuseOptions,
-    llvm::StringRef reportPath, bool winograd,
-    const FuseRocMlirAttentionPassOptions &attentionOptions) {
-  // First, on the ops as the importer left them: an attention that arrives
-  // as separate ops becomes one region before any pass regroups its ops. The
-  // pass chooses the attention anchors, which every pass below reads from
-  // the IR.
-  if (fuseOptions.attention) {
-    FuseRocMlirAttentionPassOptions options = attentionOptions;
-    options.report = reportPath.str();
-    pm.addNestedPass<func::FuncOp>(createFuseRocMlirAttentionPass(options));
-  }
-  // Before the quantize preparation, which splits hip.matmul_nbits into the
-  // chain the anchor fusion outlines: the merged op is split the same way.
-  // Before Winograd too, so a merged sibling conv group stays one rocMLIR conv.
-  pm.addNestedPass<func::FuncOp>(createMergeSiblingMatmulsPass());
-  if (winograd)
-    pm.addNestedPass<func::FuncOp>(createWinogradConvPass());
-  pm.addNestedPass<func::FuncOp>(createRocMlirMaxPoolAsViewsPass());
-  pm.addNestedPass<func::FuncOp>(createHoistPointwiseOverViewsPass());
-  pm.addNestedPass<func::FuncOp>(createRocMlirPrepareQuantPass());
-  pm.addNestedPass<func::FuncOp>(createFuseRocMlirElementwisePass());
-  pm.addNestedPass<func::FuncOp>(createRocMlirPreFusionPass());
-  pm.addNestedPass<func::FuncOp>(createFuseRocMlirAnchorPass(fuseOptions));
-  pm.addPass(func::createDuplicateFunctionEliminationPass());
-  if (!reportPath.empty()) {
-    FuseROCMlirReportPassOptions reportOptions;
-    reportOptions.output = reportPath.str();
-    pm.addPass(createFuseROCMlirReportPass(reportOptions));
-  }
-}
-
-void mlir::hip::buildRocMlirFusionPipeline(
-    OpPassManager &pm, const RocMlirFusionPipelineOptions &options) {
-  FuseRocMlirAnchorPassOptions fuseOptions;
-  fuseOptions.arch = options.arch;
-  fuseOptions.gemmGemmAccelTypes.assign(options.gemmGemmAccelTypes.begin(),
-                                        options.gemmGemmAccelTypes.end());
-  fuseOptions.standaloneElementwise = options.standaloneElementwise;
-  fuseOptions.int4Weights = options.int4Weights;
-  fuseOptions.attention = options.attention;
-  FuseRocMlirAttentionPassOptions attentionOptions;
-  attentionOptions.force = options.forceAttention;
-  attentionOptions.numCU = options.numCU;
-  attentionOptions.cacheBytes = options.cacheBytes;
-  addRocMlirFusionPasses(pm, fuseOptions, options.report, /*winograd=*/false,
-                         attentionOptions);
 }
 
 std::unique_ptr<Pass> mlir::hip::createConvertHipToLLVMWithBackendsPass() {
@@ -786,6 +754,14 @@ void mlir::hip::registerHipPipelines() {
         buildOnnxToHipPipeline(pm, opts);
       });
 
+  PassPipelineRegistration<OnnxToHipPipelineOptions>(
+      "hip-input-pipeline",
+      "Lower HIP tensor IR to bufferized HIP memref IR, as for a graph a "
+      "frontend delivers in the HIP dialect",
+      [](OpPassManager &pm, const OnnxToHipPipelineOptions &opts) {
+        buildHipInputPipeline(pm, opts);
+      });
+
   PassPipelineRegistration<HipToLLVMPipelineOptions>(
       "hip-to-llvm-pipeline",
       "Lower HIP memref IR to LLVM dialect and generate C interface",
@@ -794,14 +770,6 @@ void mlir::hip::registerHipPipelines() {
   PassPipelineRegistration<HipdnnPipelineOptions>(
       "hipdnn-pipeline", "Complete HIPDNN ONNX→HIP→LLVM→Interface pipeline",
       buildHipdnnPipeline);
-
-  PassPipelineRegistration<RocMlirPipelineOptions>(
-      "rocmlir-pipeline", "RocMLIR pipeline", buildRocMlirPipeline);
-
-  PassPipelineRegistration<RocMlirFusionPipelineOptions>(
-      "hip-rocmlir-fusion",
-      "Fuse main_graph into rocMLIR kernels and merge duplicate kernels",
-      buildRocMlirFusionPipeline);
 
   compiler_backends::registerPasses();
 }

@@ -1,0 +1,26 @@
+##
+## Copyright (C) 2026 Advanced Micro Devices, Inc. All rights reserved.
+## Licensed under the MIT License.
+##
+
+# Signal only. The status writers (transform-review.yml and
+# approval-current.yml) run on the default branch and do not consume
+# artifacts, logs or outputs from this untrusted workflow.
+name: Transform review event
+
+on:
+  pull_request:
+    types: [opened, reopened, synchronize, edited, ready_for_review]
+  pull_request_review:
+    types: [submitted, dismissed, edited]
+  merge_group:
+    types: [checks_requested]
+
+permissions: {}
+
+jobs:
+  record:
+    runs-on: ubuntu-latest
+    timeout-minutes: 2
+    steps:
+      - run: echo "Recorded transform review event."

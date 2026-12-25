@@ -109,4 +109,62 @@ module {
   // CHECK: %[[BATCH:.*]] = tensor.dim %[[A]], %{{.*}} : tensor<?x64x32xf32>
   // CHECK: %[[INIT:.*]] = tensor.empty(%[[BATCH]]) : tensor<?x64x49xf32>
   // CHECK: hip.matmul(%[[CTX]]) ins(%[[A]], %[[B]] : tensor<?x64x32xf32>, tensor<32x49xf32>) outs(%[[INIT]] : tensor<?x64x49xf32>)
+
+  // ===== Test 7: B broadcast over the batch dims next to its matrix =====
+  // hip.matmul steps B once per batch of A or not at all. Grouped-query
+  // scores broadcast B over the trailing batch dim, which folds into M: A
+  // collapses to [8, 4*M, K], B drops its unit dim, and the product expands
+  // back. No operand is copied.
+
+  func.func @partial_broadcast_b(%A: tensor<8x4x?x128xf16>, %B: tensor<8x1x128x?xf16>) -> tensor<8x4x?x?xf16> {
+    %result = "onnx.MatMul"(%A, %B) : (tensor<8x4x?x128xf16>, tensor<8x1x128x?xf16>) -> tensor<8x4x?x?xf16>
+    return %result : tensor<8x4x?x?xf16>
+  }
+
+  // CHECK-LABEL: func.func @partial_broadcast_b
+  // CHECK-SAME: (%[[CTX:[^:]*]]: !hip.context, %[[A:[^:]*]]: tensor<8x4x?x128xf16>, %[[B:[^:]*]]: tensor<8x1x128x?xf16>)
+  // CHECK-NOT: hip.expand
+  // CHECK: %[[INIT:.*]] = tensor.empty({{.*}}) : tensor<8x4x?x?xf16>
+  // CHECK: %[[FA:.*]] = tensor.collapse_shape %[[A]] {{\[}}[0], [1, 2], [3]] : tensor<8x4x?x128xf16> into tensor<8x?x128xf16>
+  // CHECK: %[[FB:.*]] = tensor.collapse_shape %[[B]] {{\[}}[0, 1], [2], [3]] : tensor<8x1x128x?xf16> into tensor<8x128x?xf16>
+  // CHECK: %[[FI:.*]] = tensor.collapse_shape %[[INIT]] {{\[}}[0], [1, 2], [3]] : tensor<8x4x?x?xf16> into tensor<8x?x?xf16>
+  // CHECK: %[[P:.*]] = hip.matmul(%[[CTX]]) ins(%[[FA]], %[[FB]] : tensor<8x?x128xf16>, tensor<8x128x?xf16>) outs(%[[FI]] : tensor<8x?x?xf16>)
+  // CHECK: tensor.expand_shape %[[P]] {{\[}}[0], [1, 2], [3]] output_shape {{.*}} : tensor<8x?x?xf16> into tensor<8x4x?x?xf16>
+
+  // ===== Test 7b: B broadcast over a batch dim away from its matrix =====
+  // That broadcast cannot fold into M, so B is expanded to the result batch.
+
+  func.func @leading_broadcast_b(%A: tensor<8x4x16x32xf32>, %B: tensor<1x4x32x16xf32>) -> tensor<8x4x16x16xf32> {
+    %result = "onnx.MatMul"(%A, %B) : (tensor<8x4x16x32xf32>, tensor<1x4x32x16xf32>) -> tensor<8x4x16x16xf32>
+    return %result : tensor<8x4x16x16xf32>
+  }
+
+  // CHECK-LABEL: func.func @leading_broadcast_b
+  // CHECK-SAME: (%[[CTX:[^:]*]]: !hip.context, %[[A:[^:]*]]: tensor<8x4x16x32xf32>, %[[B:[^:]*]]: tensor<1x4x32x16xf32>)
+  // CHECK: %[[SHAPE:.*]] = arith.constant dense<[8, 4, 1, 1]> : tensor<4xi64>
+  // CHECK: %[[EB:.*]] = hip.expand(%[[CTX]]) ins(%[[B]], %[[SHAPE]] : tensor<1x4x32x16xf32>, tensor<4xi64>) outs(%{{.*}} : tensor<8x4x32x16xf32>)
+  // CHECK: hip.matmul(%[[CTX]]) ins(%[[A]], %[[EB]] : tensor<8x4x16x32xf32>, tensor<8x4x32x16xf32>)
+
+  // ===== Test 8: A broadcast over part of the batch =====
+
+  func.func @partial_broadcast_a(%A: tensor<8x1x16x32xf32>, %B: tensor<8x4x32x16xf32>) -> tensor<8x4x16x16xf32> {
+    %result = "onnx.MatMul"(%A, %B) : (tensor<8x1x16x32xf32>, tensor<8x4x32x16xf32>) -> tensor<8x4x16x16xf32>
+    return %result : tensor<8x4x16x16xf32>
+  }
+
+  // CHECK-LABEL: func.func @partial_broadcast_a
+  // CHECK-SAME: (%[[CTX:.*]]: !hip.context, %[[A:.*]]: tensor<8x1x16x32xf32>, %[[B:.*]]: tensor<8x4x32x16xf32>)
+  // CHECK: %[[EA:.*]] = hip.expand(%[[CTX]]) ins(%[[A]], %{{.*}} : tensor<8x1x16x32xf32>, tensor<4xi64>) outs(%{{.*}} : tensor<8x4x16x32xf32>)
+  // CHECK: hip.matmul(%[[CTX]]) ins(%[[EA]], %[[B]] : tensor<8x4x16x32xf32>, tensor<8x4x32x16xf32>)
+
+  // ===== Test 9: matching batches stay unexpanded =====
+
+  func.func @matching_batches(%A: tensor<8x4x16x32xf32>, %B: tensor<8x4x32x16xf32>) -> tensor<8x4x16x16xf32> {
+    %result = "onnx.MatMul"(%A, %B) : (tensor<8x4x16x32xf32>, tensor<8x4x32x16xf32>) -> tensor<8x4x16x16xf32>
+    return %result : tensor<8x4x16x16xf32>
+  }
+
+  // CHECK-LABEL: func.func @matching_batches
+  // CHECK-NOT: hip.expand
+  // CHECK: hip.matmul
 }

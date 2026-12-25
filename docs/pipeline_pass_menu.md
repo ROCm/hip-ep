@@ -17,7 +17,8 @@ through the `HIPDNN_EP_PIPELINE` override or when deciding which
 > release and re-check this table when you upgrade. The single source of truth
 > for *which* names are registered is
 > `include/hip/InitAllPasses.h::registerAllPasses()`; the order is
-> `lib/Dialect/Hip/Transforms/Pipelines.cpp`.
+> `lib/Dialect/Hip/Transforms/Pipelines.cpp`, and for the rocMLIR passes
+> `lib/RocMlir/Transforms/Pipelines.cpp`.
 
 ---
 
@@ -90,6 +91,7 @@ see [below](#passes-that-are-not-individually-nameable)). Prefer, in order:
 | Name | Options | What it builds |
 |---|---|---|
 | `onnx-to-hip-pipeline` | `externalize-output-dir`, `externalize-min-num-elements`, `skip-constant-data` | ONNX dialect → fully bufferized, pooled HIP memref IR with resolved extern constants. |
+| `hip-input-pipeline` | as `onnx-to-hip-pipeline` | HIP tensor IR with its context argument → bufferized, pooled HIP memref IR (see [HIP-dialect input](#hip-dialect-input)). |
 | `ggml-to-hip-pipeline` | as `onnx-to-hip-pipeline` | `ggml` dialect → bufferized, pooled HIP memref IR (`hip-add-context-arg`, `convert-ggml-to-hip`, then the tail `onnx-to-hip-pipeline` runs after `convert-onnx-to-hip`). Built with `HIPDNN_EP_BUILD_GGML`; the compiler selects it for a module with `ggml.schema` ([ggml-backend.md](design/ggml-backend.md)). |
 | `hip-to-llvm-pipeline` | `constants-file` | HIP memref IR → LLVM dialect + the C-ABI interface (`inference_init/compute/cleanup`, metadata). |
 | `hipdnn-pipeline` | `constants-file`, `constants-dir`, `externalize-min-num-elements` | The full ONNX→HIP→LLVM→interface flow (chains the two above). |
@@ -207,7 +209,7 @@ the selected perfConfig string are printed only with `--verbose`.
 
 | Name | Anchor | One-liner |
 |---|---|---|
-| `simplify-onnx` | module | Pre-lowering ONNX cleanups (`CastLike`→`Cast`, drop dead type-donor args). |
+| `simplify-onnx` | module | Pre-lowering ONNX cleanups (`CastLike`→`Cast`, drop dead type-donor args, f64→f32 demotion inside functions with no f64 boundary; opt out with `demote-f64=false`). |
 | `hip-add-context-arg` | module | Inject the `!hip.context` argument into functions. |
 | `onnx-loop-outline` | module | Outline `onnx.Loop` bodies into separate `func.func` ops. |
 | `onnx-scan-outline` | module | Outline supported forward, axis-0 `onnx.Scan` bodies and materialize their state and stacked outputs. |
@@ -216,6 +218,7 @@ the selected perfConfig string are printed only with `--verbose`.
 | `convert-onnx-to-hip` | module | Pattern-match ONNX ops by name → HIP dialect; lower both constant sweeps to policy-neutral `hip.constant`; legalize GatherBlockQuantized (INT4 packing, unsigned, quantize_axis). Pre-lowering folds run first on ONNX IR, among them the `onnx.Attention` mask fold (sliding window and key-padding bias, `AttentionWindowFold.cpp`) and the sigmoid + correction-bias QMoE routing fold (`QMoEConversion.cpp`). |
 | `ggml-symbolize-shapes` | module | `ggml` dialect: derive each extent as an expression of the declared symbols (or, with `ggml.infer_symbols`, learn which are one size). Built with `HIPDNN_EP_BUILD_GGML`. |
 | `convert-ggml-to-hip` | module | `ggml` dialect → HIP dialect (K-quant projections, Q8_1 activations, token-major GQA). Built with `HIPDNN_EP_BUILD_GGML`. |
+| `convert-torch-to-hip` | module | `torch` backend-contract IR → tensor-mode HIP IR; any `torch.` op left over is a legalization error. Built with `HIPDNN_EP_BUILD_PYTORCH`. |
 | `hip-recognize-nearest-upsample` | func.func | Replace a nearest upsample written as a chain of static reshapes, `hip.expand` broadcasts (ONNX Tile / Expand) and `hip.transpose`s, each the only reader of the one before, by one `hip.resize` (nearest, asymmetric, floor). The chain is followed element by element at compile time and rewritten when result element (n, c, i, j) copies input element (n, c, i / fi, j / fj) for integer factors; tensors above 2^24 elements are left alone. |
 | `hip-fold-batchnorm` | func.func | Fold an inference `hip.batch_norm` with constant parameters into the filter and bias of the `hip.conv` producing it, directly or through a `hip.add` of two convs (the shift goes into one bias). Every intermediate result must have the batch norm as its only consumer. Reads inline and file-backed constants only; a batch norm over memory-address-backed weights is left in place. |
 | `hip-hoist-pointwise-over-upsample` | func.func | Rebuild a pointwise op on the inputs of the nearest upsamples that feed it and upsample its result once: `OP(Resize(a), Resize(b))` becomes `Resize(OP(a, b))`, and `OP(Resize(a), scalar)` becomes `Resize(OP(a, scalar))`. Every tensor operand must be a single element or the result of the same upsample (same op, attributes and other operands) of an input of one type, read by this op only. The upsample is any `ElementMoveOpInterface` op that moves elements and returns more elements than it reads, today a nearest-mode `hip.resize` to a larger tensor; linear resizes are not taken. With `over-broadcasts` (default true; false in the shared head, true in the run the default flow adds behind it) a `hip.expand` broadcast counts as an upsample (so `OP(Expand(x), scalar)` becomes `Expand(OP(x, scalar))`, and a static Tile is covered as a reshape / broadcast / reshape chain). A chain of element-move ops, each the only reader of the one before, is taken as one: two operands through the same chain leave one chain even when it keeps the element count, so `Add(DepthToSpace(a), DepthToSpace(b))` becomes `DepthToSpace(Add(a, b))`. Static shapes; an integer divide or modulo stays. Runs right after `hip-fold-batchnorm` in the shared head, before the fusion passes of either flow. |
@@ -245,6 +248,8 @@ the selected perfConfig string are printed only with `--verbose`.
 | `hip-resolve-memref-dims` | func.func | Fold post-bufferization `memref.dim` through view/reshape chains before pool planning. |
 | `hip-hoist-alloc-size-arith` | func.func | Hoist pure size producers before the earliest allocation their dependencies permit (PoolAllocs precondition). |
 | `hip-pool-allocs` | func.func | Pack allocations into one or more grow-on-demand GPU pools; record the pool summary on each function. |
+| `hip-resolve-pool-domain-conflicts` | module | Reassign conflicting pool IDs across calls. Enabled by default; `resolve-pool-domain-conflicts=false` disables it for comparisons. |
+| `hip-verify-pool-domains` | module | Check pool IDs against live caller domains without rewriting the module. |
 | `hip-collect-pool-metadata` | module | Copy `@main_graph`'s pool summary onto the module for `generate-interface`; remove the per-function copies. |
 | `hip-lower-allocs` | func.func | Replace `memref.alloc`/`dealloc` with `hip.alloc`/`hip.free`. |
 | `hip-relax-multi-dyn-expand-shape` | func.func | Rewrite multi-dynamic-per-group `memref.expand_shape` → `reinterpret_cast`, and fold constant `output_shape` operands of dynamic dims into a refined result type (with `memref.cast`s), before strided-metadata expansion. |
@@ -264,8 +269,11 @@ ONNX-to-HIP tail; the others do not. The fusion design is in
 | Name | Anchor | One-liner |
 |---|---|---|
 | `hip-decompose-conv-transpose` | func.func | Rewrite `hip.conv_transpose` into stride-1 `hip.conv`s, one per stride residue (MIOpen backward-data v4r1). Residues with equal tap counts, or unequal ones whose zero-padded filters cost at most twice the real taps, stack on the output-channel axis into one convolution with the constant bias tiled into it (a single-use `hip.add` of a per-channel constant after the op folds into that bias too); its result is interleaved by an expand, a transpose (DepthToSpace) and a collapse, then cropped. Other residues are one convolution each, with the bias, reassembled with `tensor.insert_slice`. Reads the filter from an inline or file-backed `hip.constant`. Rank-3 inputs expand to a unit-height rank-4 conv so dynamic batch and width stay legal. A rank-4 grouped transposed convolution becomes grouped residue convolutions with the same `group` (depthwise for a depthwise one), the stacked filter keeping each group's residues together. Leaves unsupported cases (rank-3 grouped, dilated, rank-4 dynamic, non-constant, memory-address-backed or non-f16/bf16/f32 weights, stride > kernel, > 64 residues) for the MIOpen path. Also runs in the ONNX-to-HIP tail, before shape inference. A transposed convolution that only copies (rank 4, one group per channel, `stride == kernel`, no padding, output padding, dilation or bias, every tap of a readable filter 1) becomes a nearest `hip.resize` instead. |
-| `hip-merge-sibling-matmuls` | func.func | Merge `hip.matmul` / `hip.gemm` / `hip.matmul_nbits` / `hip.conv` ops that apply constant weights to one activation into one op over the weights concatenated along N (a conv's output channels), with a `tensor.extract_slice` per result. By default (`require-kernel-readers`) a sibling joins only when its one reader is an anchor, through fusable views and pointwise ops with one reader each. The rocMLIR fusion runs it first. |
-| `hip-winograd-conv` | func.func | Rewrite an eligible fp16 3x3 stride-1 pad-1 group-1 `hip.conv` with a constant filter, and the LeakyRelu or ReLU that alone consumes it, into `hip.winograd_conv` when the shape rule admits it. Runs first in the rocMLIR fusion passes when Winograd is on (by default on gfx1151; `HIPDNN_EP_WINOGRAD=0/1`); see [winograd-conv.md](design/winograd-conv.md). |
+| `hip-rocmlir-merge-sibling-anchors` | func.func | Merge `hip.matmul` / `hip.gemm` / `hip.matmul_nbits` / `hip.conv` ops that apply constant weights to one activation into one op over the weights concatenated along N (a conv's output channels), with a `tensor.extract_slice` per result. By default (`require-kernel-readers`) a sibling joins only when its one reader is an anchor, through fusable views and pointwise ops with one reader each. The rocMLIR fusion runs it first. With `shared-readers` (the channels-last layout) a conv also joins when several anchors read it or a channel concat copies it. A copy of the generic `hip-merge-sibling-matmuls` (`lib/Dialect/Hip/Transforms`), with rules of its own; no pipeline runs the generic pass today. |
+| `hip-merge-conv-add` | func.func | Only with the channels-last layout: rewrite a `hip.add` of two `hip.conv` results (each read by the add alone, constant filters, equal kernel shape, pads and dilations; equal strides, or 1x1 convs read through a step view) into one conv over the channel concat of their inputs. Structural: every site whose inputs their producers can write into the concat in place, or that are read through a step view, is rewritten. Runs before `hip-merge-sibling-matmuls`; the inverse of `hip-split-conv-over-concat`, which leaves the conv alone (derived mark). See [rocmlir-channels-last.md](design/rocmlir-channels-last.md) |
+| `hip-split-conv-over-concat` | func.func | Only with the channels-last layout: rewrite an fp16 `hip.conv` that alone reads the channel concat of two tensors into one conv per tensor, each with its slice of the constant filter, and a `hip.add` (which the fusion takes into the second conv's kernel as a residual); the concat is never stored. Structural: applies to a concat of the model whose pieces' channels fill whole vector loads, so that each conv reads its producer in that producer's layout (an upsampled piece as a view). The result is rounded once more than the single conv's. |
+| `hip-winograd-conv` | func.func | Rewrite an eligible fp16 3x3 stride-1 pad-1 group-1 `hip.conv` with a constant filter, and the LeakyRelu or ReLU that alone consumes it, into `hip.winograd_conv` when the shape rule admits it. Runs first in the rocMLIR fusion passes when Winograd is on (by default where the arch's parameter set says so; `HIPDNN_EP_WINOGRAD=0/1`); see [winograd-conv.md](design/winograd-conv.md). |
+| `hip-rocmlir-channels-last` | builtin.module | Only with the channels-last layout (`HIPDNN_EP_ROCMLIR_CHANNELS_LAST`; unset: on where the arch's parameter set says so), after the anchor fusion and before duplicate kernels merge: store the tensors between convolution kernels channels-last (transposed store of the producer kernel, transposed view and KYXC filter in the reader, `output_nhwc` / `input_nhwc` on Winograd convs, carriers for `hip.pad`, `hip.resize` and tiling `hip.pool`); see [rocmlir-channels-last.md](design/rocmlir-channels-last.md). |
 | `hip-rocmlir-max-pool-as-views` | func.func | Rewrite a channels-last max pool, transpose `[0, 3, 1, 2]` -> `hip.pool` -> transpose `[0, 2, 3, 1]`, whose window tiles the static, non-empty f16 / bf16 / f32 input (strides equal to the kernel, the kernel divides H and W, no padding or dilation, at most 16 window elements) into an expand to `[N, Ho, kh, Wo, kw, C]`, one unit-stride slice per window offset and the pool's reduction over them: from the pool's seed (`-FLT_MAX` stored in the element type), a `hip.less` and a `hip.where` per slice, which skip a NaN as `hip.pool` does. The fusion folds the slices and the reduction into the kernel that reads them. |
 | `hip-hoist-pointwise-over-views` | func.func | Move a pointwise op whose other inputs are constant scalars above a chain of single-use element-move views over the single-use result of an anchor (a conv, a matmul, a gemm or an attention anchor), so the anchor fusion takes it into the epilogue. The anchor result may have at most 50% more elements than the op's input. |
 | `hip-fuse-rocmlir-attention` | func.func | Wrap the ops of an attention that main_graph holds as separate ops (the product of Q and K, the ops on the scores, the softmax, the product with V) in one `hip.rocmlir_attention`, when `describeRockAttention` reads them as one attention a rocMLIR kernel takes. The ops are kept unchanged in the body of the op. It also sets the `hip.rocmlir_anchor` attribute on each `hip.multi_head_attention` that a rocMLIR kernel takes. These two are the attention anchors of every later fusion pass. It takes every `hip.multi_head_attention` a rocMLIR kernel supports; of the attentions in pieces it chooses those whose kernel pays on the target (`num-cu`, `cache-bytes`; `force` takes all). With `report` it appends one decision record for each. Runs first, and only when `attention` is on. |
@@ -287,14 +295,14 @@ activation after the interleave and crop onto the convolution's result.
 before the elementwise pass groups them, and the anchor pass plans its kernels
 on those modules. `hip-rocmlir-pre-fusion` runs between the two, so its
 patterns can tell a pointwise reader inside a module from one that stays a HIP
-op. `hip-merge-sibling-matmuls` runs ahead of all of them so that
+op. `hip-rocmlir-merge-sibling-anchors` runs ahead of all of them so that
 `hip-rocmlir-prepare-quant` splits a merged `hip.matmul_nbits` like any other.
 `hip-fuse-rocmlir-attention` runs before every other fusion pass (with
 `attention` on), because it reads the ops of an attention as the importer left
 them: the hoist would move a scale on Q away from the product, and the
 elementwise pass would group the ops on the scores into modules. It also
 chooses the attention anchors, and the passes after it read that choice from
-the IR: `hip-merge-sibling-matmuls`, `hip-hoist-pointwise-over-views` and
+the IR: `hip-rocmlir-merge-sibling-anchors`, `hip-hoist-pointwise-over-views` and
 `hip-rocmlir-pre-fusion` count an attention anchor as an anchor only after it
 has run (`test/lit/Dialect/hip-fuse-rocmlir-attention-projections.mlir`).
 The registered pipeline runs
@@ -302,7 +310,7 @@ The registered pipeline runs
 ```
 func.func(hip-decompose-conv-transpose)
 func.func(hip-fuse-rocmlir-attention)
-func.func(hip-merge-sibling-matmuls)
+func.func(hip-rocmlir-merge-sibling-anchors)
 func.func(hip-rocmlir-max-pool-as-views)
 func.func(hip-hoist-pointwise-over-views)
 func.func(hip-rocmlir-prepare-quant)
@@ -433,6 +441,7 @@ ONNX → HIP  (buildOnnxToHipPipeline)
   func.func(canonicalize)
   func.func(hip-hoist-alloc-size-arith)
   func.func(hip-pool-allocs)
+  hip-resolve-pool-domain-conflicts
   hip-collect-pool-metadata
   «slot: AfterPoolAllocs»
   convert-bufferization-to-memref
@@ -454,6 +463,25 @@ HIP → LLVM  (buildHipToLLVMPipeline)
   generate-interface
   «slot: AfterGenerateInterface»
 ```
+
+### HIP-dialect input
+
+A frontend that delivers HIP-dialect IR (the PyTorch frontend, through
+`CompilerDriver::compileHipModuleToBitcode`) is compiled with
+`buildHipInputPipeline` and then `buildHipToLLVMPipeline`:
+
+```
+HIP → HIP  (buildHipInputPipeline)
+  the shared-head folds listed above, from hip-recognize-nearest-upsample
+    to hip-fold-space-to-depth-into-conv
+  func.func(hip-hoist-pointwise-over-upsample)
+  the tail listed above, from hip-fold-norm-epilogue on
+```
+
+`HIPDNN_EP_PIPELINE` and `HIPDNN_EP_ROCMLIR` do not apply to this input; the
+compiler warns when either is set. The `AfterSimplifyOnnx`,
+`AfterOnnxLoopOutline` and `AfterConvertOnnxToHip` plugin slots belong to the
+ONNX head and do not run.
 
 ---
 
