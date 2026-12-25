@@ -2821,6 +2821,229 @@ __global__ void kquantMulMatIdWeightedSumQ8Kernel(
   }
 }
 
+// A few tokens' routed products (routedRowsTaken's), expert by
+// expert: the block of route `blockIdx.y` runs when that route is its
+// expert's first, takes all the expert's routes, and decodes each weight
+// group once for kRoutedRowsChunk of them at a time - so an expert's matrix
+// is read once however many of the tokens route to it, where the per-route
+// kernels above read it once a route. A lane group of L lanes computes
+// kRoutedRowsColumns output columns.
+constexpr int64_t kMaxRoutedRowsTokens = 16;
+constexpr int kRoutedRowsChunk = 4;
+constexpr int kRoutedRowsColumns = 2;
+// The routes a launch lists in LDS at most.
+constexpr int64_t kMaxRoutedRowsRoutes = 4096;
+
+/// Whether kquantMulMatIdRowsKernel takes these routes: up to eight tokens;
+/// up to kMaxRoutedRowsTokens while an expert has a route at most on
+/// average, past which MMQ's tiles of an expert's rows outrun it (measured
+/// on gfx1151, prompts' and speculative steps' routes).
+bool routedRowsTaken(int waveSize, int64_t tokenCount,
+                     int64_t selectedExperts, int64_t expertCount) {
+  constexpr int64_t kAlwaysTokens = 8;
+  const int64_t routes = tokenCount * selectedExperts;
+  return waveSize == 32 && tokenCount >= 2 &&
+         tokenCount <= kMaxRoutedRowsTokens && selectedExperts > 0 &&
+         routes <= kMaxRoutedRowsRoutes &&
+         (tokenCount <= kAlwaysTokens || routes <= expertCount);
+}
+
+/// Output [T, S, N]: each route by its expert's gate matrix (plus its bias
+/// row, glu.gateBias) or, when `Glu`, the GLU of its gate and up products.
+template <typename Gate, typename Up, bool Glu, int L>
+__global__ void __launch_bounds__(kThreads) kquantMulMatIdRowsKernel(
+    const Q8_1Block *__restrict__ activations,
+    const Gate *__restrict__ gateWeights, const Up *__restrict__ upWeights,
+    const int32_t *__restrict__ expertIds, float *__restrict__ output,
+    RoutedGlu glu, int64_t routes, int64_t selectedExperts,
+    int64_t activationRoutes, int64_t expertCount, int64_t N, int64_t K,
+    int *deviceErrorFlag, Q8Out q8) {
+  constexpr int M = kRoutedRowsChunk;
+  constexpr int R = kRoutedRowsColumns;
+  extern __shared__ int expertRoutes[];
+  __shared__ int expertRouteCount;
+  const int lane = threadIdx.x % 32;
+  const int groupLane = threadIdx.x % L;
+  const int64_t slot = blockIdx.y;
+  const int64_t column0 =
+      (static_cast<int64_t>(blockIdx.x) * (kThreads / L) + threadIdx.x / L) *
+      R;
+  const int expert = expertIds[slot];
+  if (expert < 0 || expert >= expertCount) {
+    // This route alone, as the per-route kernels write it.
+    if (column0 >= N)
+      return;
+    const int columns = static_cast<int>(std::min<int64_t>(R, N - column0));
+    if (groupLane == 0) {
+      atomicCAS(deviceErrorFlag, 0, -1);
+      for (int r = 0; r < columns; ++r)
+        output[slot * N + column0 + r] = __int_as_float(0x7fc00000);
+    }
+    if (q8.blocks)
+      finishQ8<L>(q8, output, slot * N + column0, columns, groupLane);
+    return;
+  }
+  bool seen = false;
+  for (int64_t i = threadIdx.x; i < slot; i += kThreads)
+    seen |= expertIds[i] == expert;
+  if (__syncthreads_or(seen))
+    return;
+  if (threadIdx.x < 32) {
+    int count = 0;
+    for (int64_t base = slot; base < routes; base += 32) {
+      const int64_t route = base + lane;
+      const bool taken = route < routes && expertIds[route] == expert;
+      const uint64_t mask = __ballot(taken);
+      if (taken)
+        expertRoutes[count + __popcll(mask & ((uint64_t{1} << lane) - 1))] =
+            static_cast<int>(route);
+      count += __popcll(mask);
+    }
+    if (lane == 0)
+      expertRouteCount = count;
+  }
+  __syncthreads();
+  if (column0 >= N)
+    return;
+  const int count = expertRouteCount;
+  constexpr int64_t gateGroupsPerBlock = kQ8GroupsPerWeightBlock<Gate>;
+  constexpr int64_t upGroupsPerBlock = kQ8GroupsPerWeightBlock<Up>;
+  constexpr bool readSums = kRowsReadSums<Gate> || (Glu && kRowsReadSums<Up>);
+  const int64_t groups = K / kQ8BlockElements;
+  const int64_t gateBlocksPerRow = K / kWeightBlockElements<Gate>;
+  const int64_t upBlocksPerRow = K / kWeightBlockElements<Up>;
+  const int64_t matrixRows = glu.expertRows ? glu.expertRows : N;
+  const int columns = static_cast<int>(std::min<int64_t>(R, N - column0));
+  for (int first = 0; first < count; first += M) {
+    const int chunk = std::min(M, count - first);
+    const Q8_1Block *rows[M];
+#pragma unroll
+    for (int m = 0; m < M; ++m) {
+      const int64_t route = expertRoutes[first + (m < chunk ? m : 0)];
+      const int64_t token = route / selectedExperts;
+      rows[m] = activations +
+                (token * activationRoutes +
+                 route % selectedExperts % activationRoutes) *
+                    groups;
+    }
+    float gateSums[R][M] = {};
+    float upSums[R][M] = {};
+    for (int64_t group = groupLane; group < groups; group += L) {
+      int words[M][8];
+      float scales[M], rowSums[M] = {};
+#pragma unroll
+      for (int m = 0; m < M; ++m) {
+        if (m >= chunk)
+          break;
+        const Q8_1Block &block = rows[m][group];
+#pragma unroll
+        for (int i = 0; i < 8; ++i)
+          words[m][i] = loadI32(block.qs + 4 * i);
+        scales[m] = halfBitsToFloat(block.d);
+        // The block's F16 d * sum(q), as the per-route kernels (and GGML's)
+        // read it.
+        if constexpr (readSums)
+          rowSums[m] = halfBitsToFloat(block.s);
+      }
+#pragma unroll
+      for (int r = 0; r < R; ++r) {
+        // The last group's columns past N repeat its first.
+        const int64_t row = static_cast<int64_t>(expert) * matrixRows +
+                            column0 + (r < columns ? r : 0);
+        RowsDecode<Gate> gate;
+        gate.load(gateWeights[(row + glu.gateOffset) * gateBlocksPerRow +
+                              group / gateGroupsPerBlock],
+                  static_cast<int>(group % gateGroupsPerBlock));
+        RowsDecode<Up> up;
+        if constexpr (Glu)
+          up.load(upWeights[(row + glu.upOffset) * upBlocksPerRow +
+                            group / upGroupsPerBlock],
+                  static_cast<int>(group % upGroupsPerBlock));
+#pragma unroll
+        for (int m = 0; m < M; ++m) {
+          if (m >= chunk)
+            break;
+          gateSums[r][m] += gate.dot(words[m], scales[m], rowSums[m]);
+          if constexpr (Glu)
+            upSums[r][m] += up.dot(words[m], scales[m], rowSums[m]);
+        }
+      }
+    }
+#pragma unroll
+    for (int m = 0; m < M; ++m) {
+      if (m >= chunk)
+        break;
+      const int64_t route = expertRoutes[first + m];
+#pragma unroll
+      for (int r = 0; r < R; ++r) {
+        float gateValue = gateSums[r][m];
+        float upValue = upSums[r][m];
+        for (int offset = L / 2; offset > 0; offset >>= 1) {
+          gateValue += __shfl_xor(gateValue, offset, 32);
+          if constexpr (Glu)
+            upValue += __shfl_xor(upValue, offset, 32);
+        }
+        if (groupLane == 0 && r < columns) {
+          const int64_t biasIndex =
+              static_cast<int64_t>(expert) * N + column0 + r;
+          if (glu.gateBias)
+            gateValue += glu.gateBias[biasIndex];
+          if constexpr (Glu) {
+            if (glu.upBias)
+              upValue += glu.upBias[biasIndex];
+            gateValue = glu.value(gateValue, upValue);
+          }
+          output[route * N + column0 + r] = gateValue;
+        }
+      }
+      if (q8.blocks)
+        finishQ8<L>(q8, output, route * N + column0, columns, groupLane);
+    }
+  }
+}
+
+/// The routed products of kquantMulMatIdRowsKernel, or kRowsNotTaken when it
+/// does not take them (another wave width, one token or more than
+/// kMaxRoutedRowsTokens, weights not aligned for its loads).
+template <typename Gate, typename Up, bool Glu>
+int launchMulMatIdRows(void *stream, const void *quantizedActivations,
+                       const void *gateWeights, const void *upWeights,
+                       const int32_t *expertIds, float *output,
+                       const RoutedGlu &glu, int64_t tokenCount,
+                       int64_t activationRoutes, int64_t selectedExperts,
+                       int64_t expertCount, int64_t N, int64_t K,
+                       int *deviceErrorFlag, int waveSize, Q8Out q8) {
+  const int64_t routes = tokenCount * selectedExperts;
+  const auto aligned = [](const void *weights, bool wide) {
+    return !wide || reinterpret_cast<uintptr_t>(weights) % 16 == 0;
+  };
+  if (!routedRowsTaken(waveSize, tokenCount, selectedExperts, expertCount) ||
+      !aligned(gateWeights, kRowsWideLoads<Gate>) ||
+      (Glu && !aligned(upWeights, kRowsWideLoads<Up>)))
+    return kRowsNotTaken;
+  const auto launch = [&](auto lanes) {
+    constexpr int L = decltype(lanes)::value;
+    constexpr int64_t blockColumns = (kThreads / L) * kRoutedRowsColumns;
+    (void)hipGetLastError();
+    hipLaunchKernelGGL((kquantMulMatIdRowsKernel<Gate, Up, Glu, L>),
+                       dim3(static_cast<unsigned>((N + blockColumns - 1) /
+                                                  blockColumns),
+                            static_cast<unsigned>(routes)),
+                       dim3(kThreads), routes * sizeof(int),
+                       static_cast<hipStream_t>(stream),
+                       static_cast<const Q8_1Block *>(quantizedActivations),
+                       static_cast<const Gate *>(gateWeights),
+                       static_cast<const Up *>(upWeights), expertIds, output,
+                       glu, routes, selectedExperts, activationRoutes,
+                       expertCount, N, K, deviceErrorFlag, q8);
+    return static_cast<int>(hipGetLastError());
+  };
+  // Eight lanes a group where K is short (a few groups a lane), sixteen
+  // else (measured on gfx1151).
+  if (K / kQ8BlockElements < 64)
+    return launch(std::integral_constant<int, 8>{});
+  return launch(std::integral_constant<int, 16>{});
+}
 
 /// The grid of `taskCount` lane groups of `lanes` (0: a wave) in blocks of
 /// `threads`, or 0 (reported for `name`) when it does not fit.
@@ -3822,7 +4045,15 @@ int kquantMulMatIdQ8_1(void *stream, const void *quantized_activations,
   int *flag = static_cast<int *>(device_error_flag);
   const int status = visitWeightFormat(formatId, integerSum, [&](auto format) {
     using Format = decltype(format);
-    return launchMulMatIdQ8<typename Format::Block, Format::Dot>(
+    using Block = typename Format::Block;
+    if (const int status = launchMulMatIdRows<Block, Block, false>(
+            stream, quantized_activations, packed_weights, packed_weights,
+            expert_ids, output, RoutedGlu{bias, nullptr, 1.0f, 0.0f, 0.0f},
+            token_count, activation_routes, selected_experts, expert_count, N,
+            K, flag, device.waveSize, q8);
+        status != kRowsNotTaken)
+      return status;
+    return launchMulMatIdQ8<Block, Format::Dot>(
         stream, quantized_activations, packed_weights, expert_ids, bias,
         output, token_count, activation_routes, selected_experts, expert_count,
         N, K, flag, device, formatId, q8);
@@ -3837,6 +4068,14 @@ int kquantMulMatIdQ8_1(void *stream, const void *quantized_activations,
 }
 
 } // namespace
+
+extern "C" int hip_kquant_mul_mat_id_rows_is_supported(
+    int64_t token_count, int64_t selected_experts, int64_t expert_count) {
+  DeviceLaunchInfo device{};
+  return getDeviceLaunchInfo(device) &&
+         routedRowsTaken(device.waveSize, token_count, selected_experts,
+                         expert_count);
+}
 
 extern "C" int hip_kquant_mul_mat_id_q8_1(
     void *stream, const void *quantized_activations, const void *packed_weights,
@@ -3904,6 +4143,15 @@ int kquantMulMatIdSwigluQ8_1(
       gate_format_id, up_format_id, integerSum, [&](auto gate, auto up) {
         using Gate = decltype(gate);
         using Up = decltype(up);
+        if (const int status =
+                launchMulMatIdRows<typename Gate::Block, typename Up::Block,
+                                   true>(
+                    stream, quantized_activations, gate_weights, up_weights,
+                    expert_ids, output, glu, token_count, activation_routes,
+                    selected_experts, expert_count, N, K, flag,
+                    device.waveSize, q8);
+            status != kRowsNotTaken)
+          return status;
         if (wide)
           return launchMulMatIdSwiGluQ8<typename Gate::Block,
                                         typename Up::Block, Gate::Dot, Up::Dot,

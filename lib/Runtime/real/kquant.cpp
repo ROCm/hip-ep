@@ -1130,14 +1130,41 @@ int wrap_kquant_mul_mat_id_weighted_sum_q8_1(
       return -1;
     const int format = kernelFormat(format_id);
     const int64_t projectedFloats = token_count * selected_experts * N;
+    RoutedBytes bytes;
     // A shared expert's down projection: made by the decode kernel when its
     // weights are Q8_0, else made into the output first and added from
     // there (each element read before it is written).
     const bool mmq = hip_kquant_mmq_moe_is_supported(
         token_count, selected_experts, expert_count, N, K, format);
-    const bool sharedInKernel =
-        shared_activation && !mmq &&
-        kernelFormat(shared_format_id) == HIP_KQUANT_FORMAT_Q8_0;
+    const bool sharedQ8 = shared_activation && kernelFormat(shared_format_id) ==
+                                                   HIP_KQUANT_FORMAT_Q8_0;
+    // A few tokens: the routes expert by expert into F32 scratch, then their
+    // weighted sum - but up to eight tokens with a Q8_0 shared expert, whose
+    // down projection the per-route kernel makes in the same pass.
+    constexpr int64_t kMaxTokensFusingShared = 8;
+    float *rowsScratch = nullptr;
+    if (!mmq &&
+        hip_kquant_mul_mat_id_rows_is_supported(token_count, selected_experts,
+                                                expert_count) &&
+        !(sharedQ8 && token_count <= kMaxTokensFusingShared) &&
+        getRoutedBytes(token_count, selected_experts, expert_count, N, K,
+                       format_id, token_count * N, bytes)) {
+      const size_t scratchBytes =
+          static_cast<size_t>(projectedFloats) * sizeof(float);
+      void *candidate =
+          hipdnn_ep_state_ensure_matmul_dp4a_scratch(state, scratchBytes) == 0
+              ? hipdnn_ep_state_get_matmul_dp4a_scratch(state)
+              : nullptr;
+      using hipdnn_ep::kquant::rangesOverlap;
+      if (candidate && hipdnn_ep::kquant::hasF32Alignment(candidate) &&
+          !rangesOverlap(candidate, scratchBytes, quantized_activations,
+                         bytes.q8) &&
+          !rangesOverlap(candidate, scratchBytes, output, bytes.output) &&
+          !rangesOverlap(candidate, scratchBytes, packed_weights,
+                         bytes.weights))
+        rowsScratch = static_cast<float *>(candidate);
+    }
+    const bool sharedInKernel = sharedQ8 && !mmq && !rowsScratch;
     if (shared_activation && !sharedInKernel) {
       if (int status = wrap_kquant_matmul_q8_1(
               state, shared_activation, shared_weights, output, token_count, N,
@@ -1146,7 +1173,18 @@ int wrap_kquant_mul_mat_id_weighted_sum_q8_1(
         return status;
       addend = output;
     }
-    RoutedBytes bytes;
+    if (rowsScratch) {
+      if (int status = hip_kquant_mul_mat_id_q8_1(
+              stream, quantized_activations, packed_weights, expert_ids,
+              /*bias=*/nullptr, rowsScratch, token_count, selected_experts,
+              selected_experts, expert_count, N, K, format, flag))
+        return status;
+      return hip_kquant_moe_weighted_sum_f32(
+          stream, rowsScratch, expert_ids, route_weights,
+          static_cast<const float *>(bias), output, token_count,
+          selected_experts, N, expert_count, flag, addend, addend_gate,
+          expert_scale);
+    }
     void *workspace = nullptr;
     float *scratch = nullptr;
     if (mmq &&
