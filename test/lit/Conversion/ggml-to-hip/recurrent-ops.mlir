@@ -79,14 +79,14 @@ func.func @fill_half(%x: tensor<1x1x1x8xf16, #mask>) -> tensor<1x1x1x8xf16, #mas
 // -----
 
 // Rows of a state written through a view of them (llama.cpp zeroing a
-// recurrent state's cell): the state with those rows scattered in.
+// recurrent state's cell): the state with those rows written in.
 
 #state = #ggml.layout<ne = [8, 4, 1, 1], nb = [4, 32, 128, 128], offset = 0>
 #row = #ggml.layout<ne = [8, 1, 1, 1], nb = [4, 32, 32, 32], offset = 32>
 
 // CHECK-LABEL: func.func @store_row(
-// CHECK: %[[ROW:.*]] = hip.constant {value = dense<1> : tensor<1x1xi64>}
-// CHECK: hip.scatter_nd(%{{.*}}) ins(%{{.*}}, %[[ROW]], %{{.*}} : tensor<4x8xf32>, tensor<1x1xi64>, tensor<1x8xf32>)
+// CHECK: %[[ROW:.*]] = hip.constant {value = dense<1> : tensor<1xi64>}
+// CHECK: hip.tensor_scatter(%{{.*}}) ins(%{{.*}}, %{{.*}} : tensor<1x4x8xf32>, tensor<1x1x8xf32>) offsets(%[[ROW]] : tensor<1xi64>)
 func.func @store_row(%state: tensor<1x1x4x8xf32, #state>)
     -> tensor<1x1x4x8xf32, #state> {
   %row = ggml.view %state : (tensor<1x1x4x8xf32, #state>) -> tensor<1x1x1x8xf32, #row>
@@ -99,17 +99,17 @@ func.func @store_row(%state: tensor<1x1x4x8xf32, #state>)
 
 // -----
 
-// As many rows as the step's tokens (the states a step keeps): their
-// indices a range.
+// As many rows as the step's tokens (the states a step keeps), from the
+// state's first.
 
 #state = #ggml.layout<ne = [8, 16, 1, 1], nb = [4, 32, 512, 512], offset = 0>
 #rows = #ggml.layout<ne = [8, 1*s0, 1, 1], nb = [4, 32, 32*s0, 32*s0], offset = 0>
 
 module attributes {ggml.symbols = [{inputs = [{dimension = 1 : i64, input = "rows", scale = 1 : i64}], maximum = 16 : i64, minimum = 1 : i64, name = "s0", type = "index"}]} {
 // CHECK-LABEL: func.func @store_rows(
-// CHECK: hip.range
-// CHECK: hip.scatter_nd
-// CHECK-SAME: tensor<16x8xf32>, tensor<?x1xi64>, tensor<?x8xf32>
+// CHECK-NOT: hip.range
+// CHECK: hip.tensor_scatter
+// CHECK-SAME: ins(%{{.*}}, %{{.*}} : tensor<1x16x8xf32>, tensor<1x?x8xf32>) outs(
 func.func @store_rows(%state: tensor<1x1x16x8xf32, #state>,
                       %rows: tensor<1x1x?x8xf32, #rows> {ggml.source_name = "rows"})
     -> tensor<1x1x16x8xf32, #state> {

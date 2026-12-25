@@ -716,6 +716,8 @@ private:
 };
 
 void populateGgmlBasicConversionPatterns(RewritePatternSet &patterns);
+/// ggml.store of all of its state at every size, as the value reinterpreted.
+void populateGgmlStoreFoldingPatterns(RewritePatternSet &patterns);
 void populateGgmlFusionPatterns(RewritePatternSet &patterns);
 void populateGgmlArgsortPrefixFusionPatterns(RewritePatternSet &patterns);
 void populateGgmlMoeRoutingFusionPatterns(RewritePatternSet &patterns);

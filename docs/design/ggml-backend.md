@@ -264,7 +264,17 @@ caches from attention over a single cache.
    and then copied; a one-slot cache's (one sequence, no rollback) is read
    and written in place, and one sequence's rule over the packed rows of
    its convolution (q, k and v heads of one row, the gate and beta of their
-   projections' columns) is `hip.gated_delta_net_ggml_packed`. A
+   projections' columns) is `hip.gated_delta_net_ggml_packed`. A write of
+   part of a state's row (the pending inputs a step stores into some of a
+   cell's) is a `ggml.store` of rows narrow enough to tile it, written as one
+   block of rows from a fixed row (`hip.tensor_scatter`); a stored
+   concatenation (the convolution's window and the step's tokens) writes its
+   parts where they go rather than concatenating them first. One that covers
+   all of the state at the capture's size but not necessarily at every size
+   stays a store until its extents are derived (a store of all of a state at
+   every size is the state reinterpreted). A store into what another store
+   wrote (two of a step's pending inputs in one cache's rows) writes its rows
+   into that result in place. A
    convolution of one sequence (`SSM_CONV`) with its state carried in a
    cache is `hip.ssm_conv_ggml_cache`, which reads the state's columns and
    a projection's columns (Mamba-2's xBC, with its bias) in place and writes
@@ -397,8 +407,9 @@ turn stops making them. A weight rewritten in place is not noticed: turn the
 copies off for that.
 
 `convert-ggml-to-hip` emits `hip` IR only. Besides hip-ep's element-wise,
-`rms_norm`, `rope`, `gather`, `cast`, `swiglu`, `matmul`, `top_k` and
-`scatter_nd` (a cache's new rows), the ggml splits use these, defined with the
+`rms_norm`, `rope`, `gather`, `cast`, `swiglu`, `matmul`, `top_k`,
+`scatter_nd` and `tensor_scatter` (a cache's new rows), the ggml splits use
+these, defined with the
 rest of the dialect (`include/hip/Dialect/Hip/IR/HipOps.td`, `HipKQuantOps.cpp`)
 and lowered to the runtime (`lib/Runtime/real/kquant.cpp`, `moe_route.cpp`,
 `token_major_gqa.cpp`, `gated_delta_net_ggml.cpp`, `ssm_scan.cpp`) and its

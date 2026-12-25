@@ -170,7 +170,7 @@ func.func @states_read_elsewhere(%q: tensor<1x3x1x32xf32, #qk>,
 #slots = #ggml.layout<ne = [1024, 1, 2, 1], nb = [4, 4096, 4096, 8192], offset = 0>
 
 // CHECK-LABEL: func.func @states_into_written_cache(
-// CHECK: %[[CLEARED:.*]] = hip.scatter_nd
+// CHECK: %[[CLEARED:.*]] = hip.tensor_scatter
 // CHECK: %[[CACHE:.*]] = tensor.expand_shape %[[CLEARED]]
 // CHECK: %[[RULE:.*]]:2 = hip.gated_delta_net_ggml_cache
 // CHECK-NOT: cache(
