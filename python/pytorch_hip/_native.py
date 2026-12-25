@@ -1,0 +1,196 @@
+#
+# Copyright (C) 2026 Advanced Micro Devices, Inc. All rights reserved.
+# Licensed under the MIT License.
+#
+"""ctypes binding for hip-ep's native MLIR compiler and runtime."""
+
+import ctypes
+import os
+import weakref
+from functools import lru_cache
+from pathlib import Path
+
+import torch
+
+from . import HipepError, HipepUnsupportedError
+
+_ABI_VERSION = 3
+_UNSUPPORTED = 1
+_ABI_DTYPES = {
+    1: torch.float32,
+    2: torch.float16,
+    3: torch.int64,
+    4: torch.int32,
+    5: torch.bool,
+    6: torch.bfloat16,
+}
+_U32 = ctypes.c_uint32
+_I64 = ctypes.c_int64
+_POINTER = ctypes.c_void_p
+_PTR = ctypes.POINTER
+
+# A developer override for an uninstalled build tree; the wheel bundles the
+# library and its per-arch custom kernels in _libs/.
+LIBRARY_ENV = "PYTORCH_HIP_LIBRARY"
+_LIBRARY_NAME = "hipep_pytorch.dll" if os.name == "nt" else "libhipep_pytorch.so"
+_BUNDLED_LIBRARY = Path(__file__).resolve().parent / "_libs" / _LIBRARY_NAME
+
+
+class _TensorDesc(ctypes.Structure):
+    _fields_ = [
+        ("dtype", _U32),
+        ("rank", _U32),
+        ("sizes", _PTR(_I64)),
+        ("strides", _PTR(_I64)),
+    ]
+
+
+@lru_cache(maxsize=1)
+def _load_library(path):
+    try:
+        if os.name == "nt":
+            with os.add_dll_directory(str(path.parent)):
+                library = ctypes.CDLL(str(path))
+        else:
+            library = ctypes.CDLL(str(path))
+
+        version = library.hipep_pytorch_abi_version
+        version.argtypes = []
+        version.restype = _U32
+        actual = version()
+        if actual != _ABI_VERSION:
+            raise HipepError(
+                f"{path} has PyTorch backend ABI {actual}, expected {_ABI_VERSION}"
+            )
+
+        library.hipep_pytorch_compile_mlir.argtypes = [
+            ctypes.c_char_p,
+            ctypes.c_size_t,
+            ctypes.c_int32,
+            ctypes.c_char_p,
+            _PTR(_POINTER),
+        ]
+        library.hipep_pytorch_compile_mlir.restype = ctypes.c_int32
+        library.hipep_pytorch_get_output_desc.argtypes = [
+            _POINTER,
+            _U32,
+            _PTR(_TensorDesc),
+        ]
+        library.hipep_pytorch_get_output_desc.restype = ctypes.c_int32
+        library.hipep_pytorch_run_graph.argtypes = [
+            _POINTER,
+            _PTR(_POINTER),
+            _U32,
+            _PTR(_POINTER),
+            _U32,
+            _POINTER,
+        ]
+        library.hipep_pytorch_run_graph.restype = ctypes.c_int32
+        library.hipep_pytorch_release_graph.argtypes = [_POINTER]
+        library.hipep_pytorch_release_graph.restype = None
+        library.hipep_pytorch_last_error.argtypes = []
+        library.hipep_pytorch_last_error.restype = ctypes.c_char_p
+    except (OSError, AttributeError) as error:
+        raise HipepError(
+            f"Could not load the hip-ep PyTorch backend from {path}: {error}"
+        ) from error
+    return library
+
+
+def _check_hip_runtime():
+    # The native library imports the HIP runtime and hipBLASLt that ROCm
+    # PyTorch has already loaded, so both must come from the same HIP release.
+    try:
+        from ._build_info import HIP_VERSION
+    except ImportError:
+        return
+    runtime = torch.version.hip or ""
+    if runtime.split(".")[:2] != HIP_VERSION.split(".")[:2]:
+        raise HipepError(
+            f"pytorch-hip was built for HIP {HIP_VERSION}, but PyTorch uses "
+            f"HIP {runtime or 'none'}"
+        )
+
+
+def library_path():
+    """Return the native library path: the override or the bundled copy."""
+    override = os.environ.get(LIBRARY_ENV)
+    path = Path(override).expanduser() if override else _BUNDLED_LIBRARY
+    if not path.is_file():
+        source = LIBRARY_ENV if override else "the installed package"
+        # An installation fault, not an unsupported graph: it must not be
+        # mistaken for a reason to run the graph in PyTorch instead.
+        raise HipepError(
+            f"The hip-ep PyTorch backend library is missing from {source}: {path}"
+        )
+    return path.resolve()
+
+
+def configured_library():
+    path = library_path()
+    _check_hip_runtime()
+    return _load_library(path)
+
+
+def _check_status(library, status, operation, *, compiling=False):
+    if status == 0:
+        return
+    message = library.hipep_pytorch_last_error()
+    detail = message.decode(errors="replace") if message else "no native diagnostic"
+    if compiling and status == _UNSUPPORTED:
+        raise HipepUnsupportedError(detail)
+    raise HipepError(f"{operation}: {detail}")
+
+
+class Executable:
+    """Own a native executable and its output descriptors."""
+
+    def __init__(self, library, device, assembly, output_count):
+        handle = _POINTER()
+        status = library.hipep_pytorch_compile_mlir(
+            assembly, len(assembly), device, None, ctypes.byref(handle)
+        )
+        _check_status(library, status, "hip-ep compilation failed", compiling=True)
+        if not handle:
+            raise HipepError(
+                "hip-ep returned no executable for a successful compilation"
+            )
+
+        release = weakref.finalize(self, library.hipep_pytorch_release_graph, handle)
+        try:
+            outputs = []
+            for index in range(output_count):
+                desc = _TensorDesc()
+                status = library.hipep_pytorch_get_output_desc(
+                    handle, index, ctypes.byref(desc)
+                )
+                _check_status(
+                    library, status, "Could not read the hip-ep output descriptor"
+                )
+                dtype = _ABI_DTYPES.get(desc.dtype)
+                if dtype is None:
+                    raise HipepError(f"hip-ep returned unknown dtype {desc.dtype}")
+                outputs.append(
+                    (
+                        dtype,
+                        tuple(desc.sizes[: desc.rank]),
+                        tuple(desc.strides[: desc.rank]),
+                    )
+                )
+        except Exception:
+            release()
+            raise
+
+        self._library = library
+        self._handle = handle
+        self.outputs = outputs
+
+    def run(self, inputs, outputs, stream):
+        input_ptrs = (_POINTER * len(inputs))(*(tensor.data_ptr() for tensor in inputs))
+        output_ptrs = (_POINTER * len(outputs))(
+            *(tensor.data_ptr() for tensor in outputs)
+        )
+        status = self._library.hipep_pytorch_run_graph(
+            self._handle, input_ptrs, len(inputs), output_ptrs, len(outputs), stream
+        )
+        _check_status(self._library, status, "hip-ep execution failed")
