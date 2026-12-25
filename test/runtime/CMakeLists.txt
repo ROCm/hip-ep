@@ -46,11 +46,11 @@ target_include_directories(test-transient-arena PRIVATE
 add_test(NAME TransientArenaUnitTest COMMAND test-transient-arena)
 set_target_properties(test-transient-arena PROPERTIES FOLDER "runtime-tests")
 
-add_executable(test-qmoe-lcnu test_qmoe_lcnu.cpp)
-target_compile_features(test-qmoe-lcnu PRIVATE cxx_std_17)
-target_include_directories(test-qmoe-lcnu PRIVATE ${CMAKE_SOURCE_DIR}/lib/Runtime/real)
-add_test(NAME QMoELcnuUnitTest COMMAND test-qmoe-lcnu)
-set_target_properties(test-qmoe-lcnu PROPERTIES FOLDER "runtime-tests")
+add_executable(test-qmoe-eviction test_qmoe_eviction.cpp)
+target_compile_features(test-qmoe-eviction PRIVATE cxx_std_17)
+target_include_directories(test-qmoe-eviction PRIVATE ${CMAKE_SOURCE_DIR}/lib/Runtime/real)
+add_test(NAME QMoEEvictionUnitTest COMMAND test-qmoe-eviction)
+set_target_properties(test-qmoe-eviction PROPERTIES FOLDER "runtime-tests")
 
 # Process-wide device-memory ledger. Compiled from the same source that also
 # becomes the native shim in hipdnn-ep-tls, and it needs no HIP: the ledger is

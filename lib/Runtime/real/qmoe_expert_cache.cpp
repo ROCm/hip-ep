@@ -3,7 +3,7 @@
  * Licensed under the MIT License.
  */
 #include "qmoe_expert_cache.h"
-#include "qmoe_lcnu.h"
+#include "qmoe_eviction.h"
 
 #include "../hipdnn_ep_runtime.h"
 #include "../residency_budget.h"
@@ -279,7 +279,7 @@ struct Cache {
   std::vector<int32_t> key_slot;
   std::vector<PrepareCtx> node_ctx;
   std::vector<QMoEExpertHook> node_hook;
-  std::optional<hipdnn_ep::QMoELayerCycleNextUse> eviction;
+  std::optional<hipdnn_ep::QMoEExpertEviction> eviction;
   std::vector<int32_t> demand, victims;
   std::vector<uint8_t> demanded;
   // Pool of the wrap_qmoe call between bind and release; reclaim skips it.
@@ -1150,10 +1150,14 @@ int prepareSlots(PrepareCtx *ctx, void *d_expert_indices, void *d_order_ids,
     missing += c->key_slot[base + e] < 0;
   }
 
-  c->eviction->observe(node, k, c->demand);
+  // Preserve row order and repeated routes before rewriting IDs to slots.
+  c->eviction->observe(node, num_tokens, k, c->host_idx);
   const size_t evictions = missing - std::min(missing, pool.free_slots.size());
-  if (!c->eviction->selectVictims(node, k, pool.owner, c->demanded, evictions,
-                                  c->victims)) {
+  // Reclaim can merge pools. Use the current membership and capacity.
+  const auto pool_layers =
+      std::count(c->node_pool.begin(), c->node_pool.end(), c->node_pool[node]);
+  if (!c->eviction->selectVictims(node, num_tokens, pool_layers, pool.owner,
+                                  c->demanded, evictions, c->victims)) {
     fprintf(stderr, "[QMoE offload] no free slot for node %lld\n",
             (long long)node);
     return -1;
