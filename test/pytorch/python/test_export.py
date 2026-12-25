@@ -17,7 +17,7 @@ import torch
 
 import pytorch_hip
 from pytorch_hip import HipepError, HipepUnsupportedError, _export, runner
-from pytorch_hip._native import library_path
+from pytorch_hip._native import ImportedGraph, library_path
 
 
 class _Scaled(torch.nn.Module):
@@ -59,7 +59,7 @@ def fake_native(monkeypatch):
     def fake_import(module, inputs, dynamic_shapes=None, *, keep_whole):
         compiled.append(tuple(tensor.shape for tensor in inputs))
         program = torch.export.export(module, inputs, strict=False)
-        return b"", program.call_spec.out_spec
+        return ImportedGraph(b""), program.call_spec.out_spec
 
     def fake_run(executable, device, inputs, output_tree):
         return [tensor.clone() for tensor in inputs]
@@ -111,7 +111,7 @@ def test_a_cpu_trace_is_retargeted_to_the_compile_device(fake_native, monkeypatc
 
     class Recording:
         def __init__(self, library, device, assembly, output_count):
-            assemblies.append(assembly)
+            assemblies.append(assembly.text)
             self.output_count = output_count
 
         def output_shapes(self, shapes):
@@ -124,7 +124,7 @@ def test_a_cpu_trace_is_retargeted_to_the_compile_device(fake_native, monkeypatc
         _export,
         "import_mlir",
         lambda module, inputs, shapes=None, **_: (
-            cpu_graph,
+            ImportedGraph(cpu_graph),
             fake_import(module, inputs, keep_whole=())[1],
         ),
     )

@@ -24,12 +24,16 @@
 #include "morphizen-foundation/file_io.hpp"
 
 #include "mlir/IR/AffineExpr.h"
+#include "mlir/IR/AsmState.h"
+#include "mlir/IR/BuiltinAttributes.h"
 #include "mlir/IR/BuiltinTypes.h"
 #include "mlir/IR/Diagnostics.h"
+#include "mlir/IR/DialectResourceBlobManager.h"
 #include "mlir/IR/SymbolTable.h"
 #include "mlir/Parser/Parser.h"
 #include "mlir/Pass/PassManager.h"
 #include "mlir/Target/LLVMIR/Dialect/LLVMIR/LLVMToLLVMIRTranslation.h"
+#include "llvm/ADT/DenseMap.h"
 #include "llvm/ADT/STLFunctionalExtras.h"
 #include "llvm/ADT/ScopeExit.h"
 #include "llvm/ADT/SmallVector.h"
@@ -922,6 +926,71 @@ namespace {
 // with room for them.
 constexpr unsigned kCompileStackBytes = 64u << 20;
 
+// Gives every literal whose value is the unresolved resource
+// dense_resource<hipep_blob_N> the contents the caller passed beside the text.
+// Printing a weight into the text hex-encodes it and the parser then decodes it
+// again; the blob is used in place instead.
+void bindBlobs(mlir::ModuleOp module,
+               llvm::ArrayRef<hipep_pytorch_blob> blobs) {
+  constexpr llvm::StringLiteral prefix = "hipep_blob_";
+  // Literals that share a blob share one resource, as an imported weight does.
+  llvm::DenseMap<std::pair<size_t, mlir::Type>, mlir::Attribute> resources;
+  module.walk([&](mlir::Operation *op) {
+    if (op->getName().getStringRef() != "torch.vtensor.literal")
+      return;
+    auto value = op->getAttrOfType<mlir::DenseResourceElementsAttr>("value");
+    if (!value || value.getRawHandle().getBlob())
+      return;
+    llvm::StringRef key = value.getRawHandle().getKey();
+    // MLIR uniquifies a key a second handle reuses (hipep_blob_3_1), so only
+    // the leading digits name the blob.
+    size_t id = 0;
+    if (!key.consume_front(prefix))
+      return;
+    key = key.take_while([](char c) { return c >= '0' && c <= '9'; });
+    if (key.getAsInteger(10, id))
+      return;
+    auto type = mlir::cast<mlir::ShapedType>(value.getType());
+    if (id >= blobs.size())
+      throw std::invalid_argument("blob index " + std::to_string(id) +
+                                  " is out of range");
+    if (!type.hasStaticShape() || !type.getElementType().isIntOrFloat())
+      throw std::invalid_argument(
+          "a blob literal needs a static tensor of numbers");
+    const hipep_pytorch_blob &blob = blobs[id];
+    // A Boolean takes one byte, as it does in a torch-mlir resource.
+    const size_t elementBytes =
+        type.getElementType().isInteger(1)
+            ? 1
+            : (type.getElementType().getIntOrFloatBitWidth() + 7) / 8;
+    const size_t expected =
+        static_cast<size_t>(type.getNumElements()) * elementBytes;
+    if (!blob.data || blob.size != expected)
+      throw std::invalid_argument(
+          "blob " + std::to_string(id) + " holds " + std::to_string(blob.size) +
+          " bytes but its literal needs " + std::to_string(expected));
+
+    mlir::Attribute &resource = resources[{id, type}];
+    if (!resource) {
+      llvm::ArrayRef<char> bytes(static_cast<const char *>(blob.data),
+                                 blob.size);
+      // The resource keeps a view of the caller's memory when that memory is
+      // aligned for the element type, and a copy otherwise.
+      const auto address = reinterpret_cast<uintptr_t>(blob.data);
+      const size_t alignment = std::min<size_t>(address & ~(address - 1), 64);
+      mlir::AsmResourceBlob contents =
+          alignment >= elementBytes
+              ? mlir::AsmResourceBlob(bytes, alignment, /*deleter=*/{},
+                                      /*dataIsMutable=*/false)
+              : mlir::HeapAsmResourceBlob::allocateAndCopyWithAlign(
+                    bytes, elementBytes);
+      resource = mlir::DenseResourceElementsAttr::get(
+          type, "hipep_data_" + std::to_string(id), std::move(contents));
+    }
+    op->setAttr("value", resource);
+  });
+}
+
 std::string packOptions(const mlir::hip::CompilationOptionsT &options) {
   flatbuffers::FlatBufferBuilder builder;
   builder.Finish(mlir::hip::CompilationOptions::Pack(builder, &options));
@@ -962,6 +1031,7 @@ mlir::hip::CompilationOptionsT parseOptions(const char *json) {
 }
 
 void compileToBitcode(llvm::StringRef text,
+                      llvm::ArrayRef<hipep_pytorch_blob> blobs,
                       const mlir::hip::CompilationOptionsT &options,
                       hipep_pytorch_executable &executable,
                       llvm::SmallVectorImpl<char> &bitcode) {
@@ -985,6 +1055,7 @@ void compileToBitcode(llvm::StringRef text,
     throw std::invalid_argument(
         diagnostics.empty() ? "could not parse the MLIR module" : diagnostics);
 
+  bindBlobs(*source, blobs);
   prepareEntryPoint(*source, executable, diagnostics);
   llvm::raw_svector_ostream bitcodeOutput(bitcode);
   hip::compiler::CompilerDriver compiler;
@@ -1014,13 +1085,15 @@ void runOnLargeStack(llvm::function_ref<void()> function) {
 extern "C" {
 
 int32_t hipep_pytorch_compile_mlir(const char *data, size_t size,
-                                   int32_t device, const char *options_json,
+                                   const hipep_pytorch_blob *blobs,
+                                   size_t blobCount, int32_t device,
+                                   const char *options_json,
                                    hipep_pytorch_executable **out) {
   if (out)
     *out = nullptr;
   try {
     lastError.clear();
-    if (!data || !size || !out || device < 0)
+    if (!data || !size || !out || device < 0 || (blobCount != 0 && !blobs))
       throw std::invalid_argument(
           "MLIR text, device ordinal and output handle are required");
     const auto options = parseOptions(options_json);
@@ -1055,8 +1128,9 @@ int32_t hipep_pytorch_compile_mlir(const char *data, size_t size,
     runOnLargeStack([&] {
       const DeviceGuard threadGuard(device);
       llvm::SmallVector<char, 0> bitcode;
-      compileToBitcode(llvm::StringRef(data, size), options, *executable,
-                       bitcode);
+      compileToBitcode(llvm::StringRef(data, size),
+                       llvm::ArrayRef<hipep_pytorch_blob>(blobs, blobCount),
+                       options, *executable, bitcode);
       loadExecutable(*executable,
                      llvm::StringRef(bitcode.data(), bitcode.size()));
     });

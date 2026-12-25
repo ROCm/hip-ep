@@ -45,6 +45,28 @@ module {
 }
 )";
 
+// The weight has no data in the text; its contents arrive as a blob.
+static const char *kBlobWeight = R"(
+module {
+  func.func @main(%arg0: !torch.vtensor<[2,3],f32>) -> !torch.vtensor<[2,3],f32> {
+    %0 = torch.vtensor.literal(dense_resource<hipep_blob_1> : tensor<2x3xf32>) : !torch.vtensor<[2,3],f32>
+    return %0 : !torch.vtensor<[2,3],f32>
+  }
+}
+)";
+
+// Two literals of one weight, as a tied embedding and output head are. MLIR
+// names the second handle hipep_blob_0_1.
+static const char *kBlobTwice = R"(
+module {
+  func.func @main(%arg0: !torch.vtensor<[2,3],f32>) -> (!torch.vtensor<[2,3],f32>, !torch.vtensor<[2,3],f32>) {
+    %0 = torch.vtensor.literal(dense_resource<hipep_blob_0> : tensor<2x3xf32>) : !torch.vtensor<[2,3],f32>
+    %1 = torch.vtensor.literal(dense_resource<hipep_blob_0_1> : tensor<2x3xf32>) : !torch.vtensor<[2,3],f32>
+    return %0, %1 : !torch.vtensor<[2,3],f32>, !torch.vtensor<[2,3],f32>
+  }
+}
+)";
+
 static const char *kUnsupported = R"(
 module {
   func.func @main(%arg0: !torch.vtensor<[2,3],f32>) -> !torch.vtensor<[2,3],f32> {
@@ -146,8 +168,8 @@ module {
 
 static hipep_pytorch_executable *compile(const char *text, int32_t expected) {
   hipep_pytorch_executable *executable = nullptr;
-  const int32_t status = hipep_pytorch_compile_mlir(text, std::strlen(text), 0,
-                                                    nullptr, &executable);
+  const int32_t status = hipep_pytorch_compile_mlir(
+      text, std::strlen(text), nullptr, 0, 0, nullptr, &executable);
   EXPECT(status == expected);
   return executable;
 }
@@ -171,12 +193,12 @@ static std::vector<float> readBack(void *device, size_t count) {
 // following valid request would conflict with it.
 static void testRejectedDeviceDoesNotLock(int devices) {
   hipep_pytorch_executable *none = nullptr;
-  EXPECT(hipep_pytorch_compile_mlir(kIdentity, std::strlen(kIdentity), devices,
-                                    nullptr,
+  EXPECT(hipep_pytorch_compile_mlir(kIdentity, std::strlen(kIdentity), nullptr,
+                                    0, devices, nullptr,
                                     &none) == HIPEP_PYTORCH_INVALID_ARGUMENT);
   if (devices > 1) {
-    EXPECT(hipep_pytorch_compile_mlir(kIdentity, std::strlen(kIdentity), 1,
-                                      nullptr,
+    EXPECT(hipep_pytorch_compile_mlir(kIdentity, std::strlen(kIdentity),
+                                      nullptr, 0, 1, nullptr,
                                       &none) == HIPEP_PYTORCH_UNSUPPORTED);
     EXPECT(none == nullptr);
   }
@@ -336,16 +358,16 @@ static void testCompileOptions() {
        {"{", "{\"unknown\": 1}", "{\"skip_constant_data\": true}",
         "{\"output_mode\": \"NATIVE\"}", "{\"opt_level\": 4}"}) {
     hipep_pytorch_executable *none = nullptr;
-    EXPECT(hipep_pytorch_compile_mlir(kIdentity, std::strlen(kIdentity), 0,
-                                      options,
+    EXPECT(hipep_pytorch_compile_mlir(kIdentity, std::strlen(kIdentity),
+                                      nullptr, 0, 0, options,
                                       &none) == HIPEP_PYTORCH_INVALID_ARGUMENT);
     EXPECT(none == nullptr);
   }
   for (const char *options :
        {"", "{}", "{\"opt_level\": 0, \"verbose\": false}"}) {
     hipep_pytorch_executable *executable = nullptr;
-    EXPECT(hipep_pytorch_compile_mlir(kIdentity, std::strlen(kIdentity), 0,
-                                      options,
+    EXPECT(hipep_pytorch_compile_mlir(kIdentity, std::strlen(kIdentity),
+                                      nullptr, 0, 0, options,
                                       &executable) == HIPEP_PYTORCH_OK);
     hipep_pytorch_release_graph(executable);
   }
@@ -375,14 +397,17 @@ static void testInvalidArguments() {
   hipep_pytorch_release_graph(executable);
 
   hipep_pytorch_executable *none = nullptr;
-  EXPECT(hipep_pytorch_compile_mlir(nullptr, 0, 0, nullptr, &none) ==
-         HIPEP_PYTORCH_INVALID_ARGUMENT);
-  EXPECT(hipep_pytorch_compile_mlir(kIdentity, std::strlen(kIdentity), -1,
-                                    nullptr,
+  EXPECT(hipep_pytorch_compile_mlir(nullptr, 0, nullptr, 0, 0, nullptr,
+                                    &none) == HIPEP_PYTORCH_INVALID_ARGUMENT);
+  EXPECT(hipep_pytorch_compile_mlir(kIdentity, std::strlen(kIdentity), nullptr,
+                                    0, -1, nullptr,
+                                    &none) == HIPEP_PYTORCH_INVALID_ARGUMENT);
+  EXPECT(hipep_pytorch_compile_mlir(kIdentity, std::strlen(kIdentity), nullptr,
+                                    1, 0, nullptr,
                                     &none) == HIPEP_PYTORCH_INVALID_ARGUMENT);
   const std::string malformed = "module { func.func @main(";
-  EXPECT(hipep_pytorch_compile_mlir(malformed.data(), malformed.size(), 0,
-                                    nullptr,
+  EXPECT(hipep_pytorch_compile_mlir(malformed.data(), malformed.size(), nullptr,
+                                    0, 0, nullptr,
                                     &none) == HIPEP_PYTORCH_INVALID_ARGUMENT);
   EXPECT(none == nullptr);
   compile(kUnsupported, HIPEP_PYTORCH_UNSUPPORTED);
@@ -542,6 +567,74 @@ static void testShapedOnStaticGraph() {
   hipep_pytorch_release_graph(executable);
 }
 
+// A literal that names a hipep_blob_N resource reads its contents from the
+// caller's blob, and a blob that does not fit its literal is rejected.
+static void testBlobLiteral() {
+  const std::vector<float> weights = {1.f, 2.f, 3.f, 4.f, 5.f, 6.f};
+  const std::vector<float> unused = {9.f};
+  const hipep_pytorch_blob blobs[] = {
+      {unused.data(), unused.size() * sizeof(float)},
+      {weights.data(), weights.size() * sizeof(float)}};
+
+  hipep_pytorch_executable *executable = nullptr;
+  EXPECT(hipep_pytorch_compile_mlir(kBlobWeight, std::strlen(kBlobWeight),
+                                    blobs, 2, 0, nullptr,
+                                    &executable) == HIPEP_PYTORCH_OK);
+  if (executable) {
+    void *in = deviceBuffer(std::vector<float>(6, -1.f));
+    void *out = deviceBuffer(std::vector<float>(6, 0.f));
+    void *const inputs[] = {in};
+    void *const outputs[] = {out};
+    EXPECT(hipep_pytorch_run_graph(executable, inputs, 1, outputs, 1,
+                                   nullptr) == HIPEP_PYTORCH_OK);
+    EXPECT(readBack(out, 6) == weights);
+    (void)hipFree(in);
+    (void)hipFree(out);
+    hipep_pytorch_release_graph(executable);
+  }
+
+  hipep_pytorch_executable *none = nullptr;
+  const size_t length = std::strlen(kBlobWeight);
+  // Index 1 does not exist in a table of one blob.
+  EXPECT(hipep_pytorch_compile_mlir(kBlobWeight, length, blobs, 1, 0, nullptr,
+                                    &none) == HIPEP_PYTORCH_INVALID_ARGUMENT);
+  // A blob of five elements where the literal needs six.
+  const hipep_pytorch_blob wrongSize[] = {blobs[0], {weights.data(), 20}};
+  EXPECT(hipep_pytorch_compile_mlir(kBlobWeight, length, wrongSize, 2, 0,
+                                    nullptr,
+                                    &none) == HIPEP_PYTORCH_INVALID_ARGUMENT);
+  EXPECT(hipep_pytorch_compile_mlir(kBlobWeight, length, nullptr, 0, 0, nullptr,
+                                    &none) == HIPEP_PYTORCH_INVALID_ARGUMENT);
+  EXPECT(none == nullptr);
+}
+
+// Literals that share a weight bind to the same blob, including the one whose
+// key MLIR uniquified.
+static void testBlobSharedByTwoLiterals() {
+  const std::vector<float> weights = {1.f, 2.f, 3.f, 4.f, 5.f, 6.f};
+  const hipep_pytorch_blob blobs[] = {
+      {weights.data(), weights.size() * sizeof(float)}};
+  hipep_pytorch_executable *executable = nullptr;
+  EXPECT(hipep_pytorch_compile_mlir(kBlobTwice, std::strlen(kBlobTwice), blobs,
+                                    1, 0, nullptr,
+                                    &executable) == HIPEP_PYTORCH_OK);
+  if (!executable)
+    return;
+  void *in = deviceBuffer(std::vector<float>(6, -1.f));
+  void *a = deviceBuffer(std::vector<float>(6, 0.f));
+  void *b = deviceBuffer(std::vector<float>(6, 0.f));
+  void *const inputs[] = {in};
+  void *const outputs[] = {a, b};
+  EXPECT(hipep_pytorch_run_graph(executable, inputs, 1, outputs, 2, nullptr) ==
+         HIPEP_PYTORCH_OK);
+  EXPECT(readBack(a, 6) == weights);
+  EXPECT(readBack(b, 6) == weights);
+  (void)hipFree(in);
+  (void)hipFree(a);
+  (void)hipFree(b);
+  hipep_pytorch_release_graph(executable);
+}
+
 int main() {
   int devices = 0;
   if (hipGetDeviceCount(&devices) != hipSuccess || devices == 0) {
@@ -576,6 +669,8 @@ int main() {
   testShapeExpressionOverflow();
   testNonLinearInputBinding();
   testShapedOnStaticGraph();
+  testBlobLiteral();
+  testBlobSharedByTwoLiterals();
   if (failures)
     std::fprintf(stderr, "%d expectation(s) failed\n", failures);
   return failures ? 1 : 0;

@@ -28,7 +28,9 @@ class _FakeLibrary:
         self._sizes = (ctypes.c_int64 * 2)(2, 3)
         self._strides = (ctypes.c_int64 * 2)(3, 1)
 
-    def hipep_pytorch_compile_mlir(self, data, size, device, options_json, out):
+    def hipep_pytorch_compile_mlir(
+        self, data, size, blobs, blob_count, device, options_json, out
+    ):
         assert size == len(data)
         assert options_json is None
         out._obj.value = self.HANDLE
@@ -51,7 +53,7 @@ class _FakeLibrary:
 
 def test_executable_reads_output_descriptors_and_releases():
     library = _FakeLibrary()
-    executable = _native.Executable(library, 0, b"module {}", 1)
+    executable = _native.Executable(library, 0, _native.ImportedGraph(b"module {}"), 1)
     assert executable.outputs == [(torch.float32, (2, 3), (3, 1))]
     del executable
     gc.collect()
@@ -70,7 +72,7 @@ def test_executable_reads_output_descriptors_and_releases():
 def test_executable_maps_native_failures(kwargs, error, message):
     library = _FakeLibrary(**kwargs)
     with pytest.raises(error, match=message) as raised:
-        _native.Executable(library, 0, b"module {}", 1)
+        _native.Executable(library, 0, _native.ImportedGraph(b"module {}"), 1)
     if error is HipepError:
         assert not isinstance(raised.value, HipepUnsupportedError)
     # An executable that failed after compiling is released immediately.

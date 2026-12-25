@@ -47,6 +47,12 @@ typedef struct hipep_pytorch_tensor_desc {
   const int64_t *strides; /* In elements. */
 } hipep_pytorch_tensor_desc;
 
+/* Contents of one large constant, passed beside the MLIR text. */
+typedef struct hipep_pytorch_blob {
+  const void *data;
+  size_t size; /* In bytes: the exact size of the literal it fills. */
+} hipep_pytorch_blob;
+
 typedef struct hipep_pytorch_executable hipep_pytorch_executable;
 
 HIPEP_PYTORCH_API uint32_t hipep_pytorch_abi_version(void);
@@ -65,13 +71,23 @@ HIPEP_PYTORCH_API const char *hipep_pytorch_capabilities_json(void);
  * Malformed MLIR returns HIPEP_PYTORCH_INVALID_ARGUMENT; a graph the frontend
  * cannot lower or compile returns HIPEP_PYTORCH_UNSUPPORTED.
  *
+ * Weights need not be printed into the text. A torch.vtensor.literal whose
+ * value is dense_resource<hipep_blob_N>, with no entry in the resource
+ * section, takes its contents from blobs[N]: the bytes of the literal's tensor
+ * in row-major order, with one byte per element for a Boolean. Several
+ * literals may share a blob. An index out of range or a size that does not
+ * match the literal's type returns HIPEP_PYTORCH_INVALID_ARGUMENT. The blobs
+ * are read during this call and need not outlive it. blobs may be NULL when
+ * blob_count is 0.
+ *
  * options_json is NULL, empty or a JSON object with fields of
  * schemas/compilation_options.fbs. Only opt_level (0 to 3, default 2) and
  * verbose are supported. Malformed JSON, an unknown field, another setting or
  * a value out of range returns HIPEP_PYTORCH_INVALID_ARGUMENT.
  */
 HIPEP_PYTORCH_API int32_t hipep_pytorch_compile_mlir(
-    const char *data, size_t size, int32_t device, const char *options_json,
+    const char *data, size_t size, const hipep_pytorch_blob *blobs,
+    size_t blob_count, int32_t device, const char *options_json,
     hipep_pytorch_executable **out);
 
 /* Return the number of graph inputs or outputs, 0 for a NULL executable. */
