@@ -784,8 +784,6 @@ static int initialize_state_handles(RuntimeState **out_state,
   state->matmul_dp4a_scratch_size = 0;
   state->matmul_group_scratch = nullptr;
   state->matmul_group_scratch_size = 0;
-  state->matmul_dequant_scratch = nullptr;
-  state->matmul_dequant_scratch_size = 0;
   state->reduce_scratch = nullptr;
   state->reduce_scratch_size = 0;
   state->la_scratch = nullptr;
@@ -1484,10 +1482,6 @@ int hipdnn_ep_state_cleanup(RuntimeState *state) {
     HIP_CLEANUP(
         hipdnn_ep_state_device_free(state, state->matmul_group_scratch));
   }
-  if (state->matmul_dequant_scratch) {
-    HIP_CLEANUP(
-        hipdnn_ep_state_device_free(state, state->matmul_dequant_scratch));
-  }
   if (state->reduce_scratch) {
     HIP_CLEANUP(hipdnn_ep_state_device_free(state, state->reduce_scratch));
   }
@@ -1998,9 +1992,8 @@ void hipdnn_ep_log_device_memory(RuntimeState *state) {
       state->workspace_size + state->qmoe_amd_scratch_size +
       state->conv_scratch_size + state->qlpnormalization_scratch_size +
       state->qsigmoid_scratch_size + state->matmul_dp4a_scratch_size +
-      state->matmul_group_scratch_size + state->matmul_dequant_scratch_size +
-      state->reduce_scratch_size + state->la_scratch_size +
-      state->paged_attention_scratch_size +
+      state->matmul_group_scratch_size + state->reduce_scratch_size +
+      state->la_scratch_size + state->paged_attention_scratch_size +
       state->gqa_fp32_adapter_scratch_size;
   const size_t disk = sum_disk_constant_bytes(state);
   const size_t pinned_host =
@@ -2715,48 +2708,6 @@ int hipdnn_ep_state_ensure_matmul_group_scratch(RuntimeState *state,
     return -1;
   }
   state->matmul_group_scratch_size = alloc_size;
-  return 0;
-}
-
-void *hipdnn_ep_state_get_matmul_dequant_scratch(RuntimeState *state) {
-  return state ? state->matmul_dequant_scratch : nullptr;
-}
-
-int hipdnn_ep_state_ensure_matmul_dequant_scratch(RuntimeState *state,
-                                                  size_t needed_size) {
-  if (!state)
-    return -1;
-  if (needed_size == 0 || state->matmul_dequant_scratch_size >= needed_size)
-    return 0;
-
-  size_t alloc_size = needed_size;
-  if (state->matmul_dequant_scratch_size > 0) {
-    size_t grown = state->matmul_dequant_scratch_size +
-                   state->matmul_dequant_scratch_size / 2;
-    if (grown > alloc_size)
-      alloc_size = grown;
-  }
-
-  if (state->matmul_dequant_scratch) {
-    if (state->stream) {
-      hipStreamSynchronize(state->stream);
-    }
-    HIP_CLEANUP(
-        hipdnn_ep_state_device_free(state, state->matmul_dequant_scratch));
-    state->matmul_dequant_scratch = nullptr;
-    state->matmul_dequant_scratch_size = 0;
-  }
-
-  if (hipdnn_ep_state_device_alloc(state, &state->matmul_dequant_scratch,
-                                   alloc_size) != hipSuccess) {
-    fprintf(
-        stderr,
-        "hipdnn_ep_state_ensure_matmul_dequant_scratch: hipMalloc failed for "
-        "%zu bytes\n",
-        alloc_size);
-    return -1;
-  }
-  state->matmul_dequant_scratch_size = alloc_size;
   return 0;
 }
 

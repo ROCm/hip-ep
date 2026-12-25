@@ -197,12 +197,6 @@ struct RuntimeState {
   void *matmul_group_scratch;
   size_t matmul_group_scratch_size;
 
-  // fp16 copy of one MatMulNBits weight for the RDNA prefill GEMM, shared by
-  // every instance and rewritten per call. Kept apart from
-  // matmul_group_scratch, which can hold the output of the same call.
-  void *matmul_dequant_scratch;
-  size_t matmul_dequant_scratch_size;
-
   // Per-session scratch for split-row ReduceSum/ReduceMean: fp32 partial sums,
   // one per (output row, chunk), written by the first pass and combined by the
   // second. Same grow-on-demand / never-shrink policy as conv_scratch; freed in
