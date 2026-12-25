@@ -25,11 +25,12 @@ module {
 
   // CHECK-LABEL: func.func @main_graph
   // CHECK-SAME: (%[[CTX:.*]]: !hip.context, %[[COND:.*]]: tensor<i1>)
+  // CHECK-DAG: %[[COND_BIT:.*]] = hip.readback_scalar(%[[CTX]], %[[COND]] : tensor<i1>) -> i1
   // CHECK-DAG: %[[OUT_INIT:.*]] = tensor.empty() : tensor<5xf32>
   // Non-greedy operand match: hip.if now prints a `-> (tensor<...>)` result
   // clause, so a greedy `%{{.*}}` would consume past `outs(...)` to the last
   // `)` on the line. `[^)]*` stops at the closing paren of the operand list.
-  // CHECK: %[[RES:.*]] = hip.if(%[[CTX]], %{{[^)]*}})
+  // CHECK: %[[RES:.*]] = hip.if(%[[CTX]], %[[COND_BIT]])
   // CHECK-SAME: outs(%[[OUT_INIT]] : tensor<5xf32>)
   // CHECK-SAME: -> (tensor<5xf32>)
   // CHECK-SAME: then @main_graph_if_then_n0 else @main_graph_if_else_n1

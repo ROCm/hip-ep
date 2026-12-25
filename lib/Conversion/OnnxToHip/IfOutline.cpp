@@ -93,11 +93,9 @@ static FailureOr<Value> collapseUnitToRank0(OpBuilder &builder, Location loc,
 /// Materialize an `i1` scalar from a single-element BOOL-like tensor.
 /// Same importer spellings as `onnx-loop-outline` (i1, ui8, i8).
 ///
-/// A rank-0 non-constant still uses `tensor.extract` (the historical path).
-/// A unit tensor of higher rank is collapsed and read back with
-/// `hip.readback_scalar`: the producer is a device kernel (`onnx.Greater`
-/// of a length-1 vector broadcasts to `tensor<1xui8>`), and a bare extract
-/// would load device memory without a stream sync.
+/// Non-constant conditions, including rank-0 i1 graph inputs, may live in
+/// device memory. Read them back through hip.readback_scalar before branching.
+/// Higher-rank unit tensors are first collapsed to rank zero.
 static FailureOr<Value> unboxCond(OpBuilder &builder, Location loc, Value ctx,
                                   Value condTensor) {
   auto type = dyn_cast<RankedTensorType>(condTensor.getType());
@@ -128,15 +126,8 @@ static FailureOr<Value> unboxCond(OpBuilder &builder, Location loc, Value ctx,
     scalarTensor = *collapsed;
   }
 
-  // A rank-0 i1 is already the branch bit. Everything else is read back:
-  // the unit-tensor case is a device value, and ui8/i8 need a host byte.
-  Value extracted;
-  if (type.getRank() == 0 && width == 1) {
-    extracted =
-        tensor::ExtractOp::create(builder, loc, scalarTensor, ValueRange{});
-    return extracted;
-  }
-  extracted = readbackScalarToHost(builder, loc, ctx, scalarTensor);
+  // A rank-0 i1 is also potentially a device value (not a host SSA bit).
+  Value extracted = readbackScalarToHost(builder, loc, ctx, scalarTensor);
   if (width == 1)
     return extracted;
 
