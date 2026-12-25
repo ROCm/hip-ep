@@ -31,9 +31,11 @@
 #include "mlir/Pass/Pass.h"
 #include "model_metadata_generated.h"
 #include "model_metadata_schema.h"
+#include "llvm/ADT/DenseSet.h"
 #include "llvm/ADT/MapVector.h"
 #include "llvm/ADT/STLExtras.h"
 #include "llvm/ADT/Sequence.h"
+#include "llvm/ADT/SetVector.h"
 #include "llvm/ADT/StringSwitch.h"
 
 #include <iterator>
@@ -372,6 +374,203 @@ static bool isGraphStatusCall(LLVM::CallOp call) {
               .Default(false));
 }
 
+static constexpr size_t kMaxInlineStatusChecks = 256;
+
+/// Split each checked call's block so a nonzero i32 status branches directly to
+/// failBlock, stopping further execution immediately.
+static void emitStatusCheckBranches(OpBuilder &builder, Type i32,
+                                    Block *failBlock,
+                                    ArrayRef<LLVM::CallOp> checked) {
+  for (LLVM::CallOp call : llvm::reverse(checked)) {
+    Block *block = call->getBlock();
+    Block *next = block->splitBlock(std::next(call->getIterator()));
+    builder.setInsertionPointToEnd(block);
+    Value rc = call.getResult();
+    Value zero = LLVM::ZeroOp::create(builder, call.getLoc(), i32);
+    Value failed = LLVM::ICmpOp::create(builder, call.getLoc(),
+                                        LLVM::ICmpPredicate::ne, rc, zero);
+    LLVM::CondBrOp::create(builder, call.getLoc(), failed, failBlock,
+                           ValueRange{rc}, next, ValueRange{});
+    call->removeAttr("hip.runtime_status");
+  }
+}
+
+/// Outline a contiguous range of checked calls in a single block into a private
+/// helper function so no single LLVM function accumulates thousands of chained
+/// status-check basic blocks (which can overflow the 1 MB default Windows stack
+/// in recursive LLVM backend passes such as MachineLateInstrsCleanup).
+static LLVM::CallOp
+outlineStatusCheckChunk(ModuleOp module, LLVM::LLVMFuncOp graph,
+                        OpBuilder &builder, Type i32, Type i64, Type ptr,
+                        ArrayRef<LLVM::CallOp> chunkCalls, size_t &chunkIdx) {
+  LLVM::CallOp firstCall = chunkCalls.front();
+  LLVM::CallOp lastCall = chunkCalls.back();
+  Operation *firstOp = firstCall.getOperation();
+  Operation *lastOp = lastCall.getOperation();
+  Location loc = firstOp->getLoc();
+
+  SmallVector<Operation *> rangeOps;
+  llvm::DenseSet<Operation *> rangeSet;
+  for (auto it = firstOp->getIterator(), end = std::next(lastOp->getIterator());
+       it != end; ++it) {
+    rangeOps.push_back(&*it);
+    rangeSet.insert(&*it);
+  }
+
+  // Non-escaping allocas stay in-place inside the helper so their execution
+  // order relative to earlier status checks is preserved; escaping allocas
+  // split chunks in propagateGraphErrors so their storage outlives the helper.
+
+  auto isCloneableLiteral = [](Operation *op) {
+    return isa<LLVM::ConstantOp, LLVM::ZeroOp, LLVM::UndefOp, LLVM::PoisonOp>(
+        op);
+  };
+
+  // Collect live-in values (used in rangeOps, defined outside) and live-out
+  // values (defined in rangeOps, used outside). Clone zero-operand literals in
+  // the receiving function in both directions so immediate-only operands (e.g.
+  // llvm.is.fpclass masks) stay immediate instead of becoming params or loads.
+  llvm::SetVector<Value> liveIns;
+  llvm::SetVector<Value> liveOuts;
+  llvm::SetVector<Operation *> clonedLiveIns;
+  llvm::SetVector<Operation *> clonedLiveOuts;
+  for (Operation *op : rangeOps) {
+    for (Value operand : op->getOperands()) {
+      Operation *def = operand.getDefiningOp();
+      if (!def || !rangeSet.contains(def)) {
+        if (def && isCloneableLiteral(def))
+          clonedLiveIns.insert(def);
+        else
+          liveIns.insert(operand);
+      }
+    }
+    for (Value result : op->getResults()) {
+      bool usedOutside = llvm::any_of(result.getUsers(), [&](Operation *user) {
+        return !rangeSet.contains(user);
+      });
+      if (usedOutside) {
+        if (isCloneableLiteral(op))
+          clonedLiveOuts.insert(op);
+        else
+          liveOuts.insert(result);
+      }
+    }
+  }
+
+  // Allocate stack slots in the caller's entry block for live-out values.
+  Block &callerEntry = graph.getBody().front();
+  SmallVector<Value> outPtrs;
+  outPtrs.reserve(liveOuts.size());
+  if (!liveOuts.empty()) {
+    OpBuilder::InsertionGuard guard(builder);
+    builder.setInsertionPointToStart(&callerEntry);
+    Value one = LLVM::ConstantOp::create(builder, loc, i64,
+                                         builder.getI64IntegerAttr(1));
+    for (Value v : liveOuts) {
+      outPtrs.push_back(
+          LLVM::AllocaOp::create(builder, loc, ptr, v.getType(), one, 0));
+    }
+  }
+
+  // Build private helper function: (liveIns..., outPtrs...) -> i32.
+  SmallVector<Type> paramTypes;
+  paramTypes.reserve(liveIns.size() + liveOuts.size());
+  for (Value v : liveIns)
+    paramTypes.push_back(v.getType());
+  for (size_t i = 0; i < liveOuts.size(); ++i)
+    paramTypes.push_back(ptr);
+
+  std::string helperName;
+  do {
+    helperName =
+        (graph.getName() + "__status_chunk_" + std::to_string(chunkIdx++))
+            .str();
+  } while (module.lookupSymbol(helperName));
+  LLVM::LLVMFuncOp helper;
+  {
+    OpBuilder::InsertionGuard guard(builder);
+    builder.setInsertionPoint(graph);
+    helper = LLVM::LLVMFuncOp::create(
+        builder, loc, helperName, LLVM::LLVMFunctionType::get(i32, paramTypes),
+        LLVM::Linkage::Private);
+    helper.setNoInline(true);
+    SymbolTable::setSymbolVisibility(helper, SymbolTable::Visibility::Private);
+  }
+
+  Block *helperEntry = helper.addEntryBlock(builder);
+  Block *chunkFailBlock = helper.addBlock();
+  Value failStatus = chunkFailBlock->addArgument(i32, loc);
+  builder.setInsertionPointToStart(chunkFailBlock);
+  LLVM::ReturnOp::create(builder, loc, failStatus);
+
+  // Emit call to helper and reload live-outs in the caller before moving ops.
+  SmallVector<Value> callArgs;
+  callArgs.reserve(liveIns.size() + outPtrs.size());
+  callArgs.append(liveIns.begin(), liveIns.end());
+  callArgs.append(outPtrs.begin(), outPtrs.end());
+
+  builder.setInsertionPoint(rangeOps.front());
+  auto chunkCall = LLVM::CallOp::create(builder, loc, helper, callArgs);
+
+  SmallVector<Value> reloadedOuts;
+  reloadedOuts.reserve(liveOuts.size());
+  for (size_t i = 0; i < liveOuts.size(); ++i) {
+    reloadedOuts.push_back(
+        LLVM::LoadOp::create(builder, loc, liveOuts[i].getType(), outPtrs[i]));
+  }
+
+  // Replace outside uses of live-outs with the reloaded values, and clone
+  // literal live-outs directly in the caller.
+  for (size_t i = 0; i < liveOuts.size(); ++i) {
+    Value outVal = liveOuts[i];
+    outVal.replaceUsesWithIf(reloadedOuts[i], [&](OpOperand &use) {
+      return !rangeSet.contains(use.getOwner());
+    });
+  }
+  for (Operation *litOp : clonedLiveOuts) {
+    Operation *cloned = builder.clone(*litOp);
+    Value origVal = litOp->getResult(0);
+    origVal.replaceUsesWithIf(cloned->getResult(0), [&](OpOperand &use) {
+      return !rangeSet.contains(use.getOwner());
+    });
+  }
+
+  // Clone literal live-ins at the start of helperEntry before moving rangeOps.
+  builder.setInsertionPointToStart(helperEntry);
+  for (Operation *litOp : clonedLiveIns) {
+    Operation *cloned = builder.clone(*litOp);
+    Value origVal = litOp->getResult(0);
+    origVal.replaceUsesWithIf(cloned->getResult(0), [&](OpOperand &use) {
+      return rangeSet.contains(use.getOwner());
+    });
+  }
+
+  // Move rangeOps into helperEntry and rewire live-ins to helper arguments.
+  for (Operation *op : rangeOps)
+    op->moveBefore(helperEntry, helperEntry->end());
+
+  for (size_t i = 0; i < liveIns.size(); ++i) {
+    Value inVal = liveIns[i];
+    Value arg = helperEntry->getArgument(i);
+    inVal.replaceUsesWithIf(
+        arg, [&](OpOperand &use) { return rangeSet.contains(use.getOwner()); });
+  }
+
+  // Store live-outs to out-params and return 0 on the success path.
+  builder.setInsertionPointToEnd(helperEntry);
+  for (size_t i = 0; i < liveOuts.size(); ++i) {
+    Value outArg = helperEntry->getArgument(liveIns.size() + i);
+    LLVM::StoreOp::create(builder, loc, liveOuts[i], outArg);
+  }
+  Value zero = LLVM::ZeroOp::create(builder, loc, i32);
+  LLVM::ReturnOp::create(builder, loc, zero);
+
+  // Split the helper at each checked call in this chunk.
+  emitStatusCheckBranches(builder, i32, chunkFailBlock, chunkCalls);
+
+  return chunkCall;
+}
+
 /// The main-graph wrapper and control-flow trampolines only forward buffers:
 /// they discard the body's old result and return a constant success code.
 /// Give their private bodies a status result and forward it instead.
@@ -512,18 +711,99 @@ static LogicalResult propagateGraphErrors(ModuleOp module) {
                            ValueRange{entry.getArgument(0), head});
     }
     LLVM::ReturnOp::create(builder, loc, status);
-    for (LLVM::CallOp call : llvm::reverse(checked)) {
-      Block *block = call->getBlock();
-      Block *next = block->splitBlock(std::next(call->getIterator()));
-      builder.setInsertionPointToEnd(block);
-      Value rc = call.getResult();
-      Value zero = LLVM::ZeroOp::create(builder, call.getLoc(), i32);
-      Value failed = LLVM::ICmpOp::create(builder, call.getLoc(),
-                                          LLVM::ICmpPredicate::ne, rc, zero);
-      LLVM::CondBrOp::create(builder, call.getLoc(), failed, failBlock,
-                             ValueRange{rc}, next, ValueRange{});
-      call->removeAttr("hip.runtime_status");
+
+    // Outline large graphs into bounded chunks using a function-wide budget so
+    // no single function accumulates thousands of chained basic blocks (even
+    // across multiple original blocks). Split chunks around any llvm.alloca
+    // (fixed-size or dynamic) so stack allocations stay in the caller and only
+    // run after preceding status checks succeed.
+    if (checked.size() <= kMaxInlineStatusChecks) {
+      emitStatusCheckBranches(builder, i32, failBlock, checked);
+      continue;
     }
+
+    llvm::MapVector<Block *, SmallVector<LLVM::CallOp>> byBlock;
+    for (LLVM::CallOp call : checked)
+      byBlock[call->getBlock()].push_back(call);
+
+    // An alloca between prev and next is a chunk barrier only if its pointer
+    // can escape [firstOp .. next] (used outside the range, stored as a value,
+    // or passed to an unrecognized op). Non-escaping local allocas (such as
+    // per-op shape metadata slots) stay in-place inside the helper, preserving
+    // both execution order and stack lifetimes.
+    auto allocaEscapesRange = [](LLVM::AllocaOp alloca, Operation *firstOp,
+                                 Operation *lastOp) {
+      Block *blk = firstOp->getBlock();
+      SmallVector<Value> worklist{alloca.getResult()};
+      while (!worklist.empty()) {
+        Value ptrVal = worklist.pop_back_val();
+        for (OpOperand &use : ptrVal.getUses()) {
+          Operation *user = use.getOwner();
+          if (user->getBlock() != blk || user->isBeforeInBlock(firstOp) ||
+              lastOp->isBeforeInBlock(user))
+            return true;
+          if (isa<LLVM::GEPOp, LLVM::BitcastOp, LLVM::AddrSpaceCastOp>(user)) {
+            worklist.push_back(user->getResult(0));
+          } else if (auto store = dyn_cast<LLVM::StoreOp>(user)) {
+            // Safe when writing into the local slot; escapes if the pointer
+            // itself is stored as the value operand.
+            if (use.getOperandNumber() == 0)
+              return true;
+          } else if (isa<LLVM::LoadOp, LLVM::CallOp>(user)) {
+            // Reading from the local slot or passing it to an in-chunk call.
+            continue;
+          } else {
+            return true;
+          }
+        }
+      }
+      return false;
+    };
+
+    auto hasEscapingAllocaBetween = [&](Operation *firstOp, LLVM::CallOp prev,
+                                        LLVM::CallOp next) {
+      for (auto it = std::next(prev->getIterator()), end = next->getIterator();
+           it != end; ++it) {
+        if (auto alloca = dyn_cast<LLVM::AllocaOp>(&*it)) {
+          if (allocaEscapesRange(alloca, firstOp, next.getOperation()))
+            return true;
+        }
+      }
+      return false;
+    };
+
+    SmallVector<LLVM::CallOp> finalChecked;
+    size_t chunkIdx = 0;
+    for (auto &[blk, blkCalls] : byBlock) {
+      size_t start = 0;
+      while (start < blkCalls.size()) {
+        size_t end = start + 1;
+        while (end < blkCalls.size() &&
+               (end - start) < kMaxInlineStatusChecks &&
+               !hasEscapingAllocaBetween(blkCalls[start].getOperation(),
+                                         blkCalls[end - 1], blkCalls[end])) {
+          ++end;
+        }
+        size_t count = end - start;
+        if (count == 1) {
+          finalChecked.push_back(blkCalls[start]);
+        } else {
+          ArrayRef<LLVM::CallOp> slice(blkCalls.data() + start, count);
+          finalChecked.push_back(outlineStatusCheckChunk(
+              module, graph, builder, i32, i64, ptr, slice, chunkIdx));
+        }
+        start = end;
+      }
+    }
+
+    if (finalChecked.size() > kMaxInlineStatusChecks) {
+      return graph.emitError()
+             << "cannot bound graph status-check chain to "
+             << kMaxInlineStatusChecks << " checks (" << finalChecked.size()
+             << " remain after splitting at llvm.alloca barriers)";
+    }
+
+    emitStatusCheckBranches(builder, i32, failBlock, finalChecked);
   }
   return success();
 }
