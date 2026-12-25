@@ -17,6 +17,9 @@
 #include "mlir/Dialect/LLVMIR/LLVMDialect.h"
 #include "mlir/IR/BuiltinOps.h"
 #include "llvm/ADT/MapVector.h"
+#include "llvm/Support/Process.h"
+
+#include <limits>
 
 namespace mlir::hip::loom {
 #define GEN_PASS_DECL_LOOMCOMPILE
@@ -47,10 +50,30 @@ FailureOr<DeviceTarget> resolveTarget(ModuleOp module, StringRef pass,
   return *device;
 }
 
+FailureOr<unsigned> resolveJobs(ModuleOp module, StringRef pass, int64_t jobs) {
+  if (jobs == 0) {
+    if (auto value = llvm::sys::Process::GetEnv("HIP_EP_LOOM_COMPILE_JOBS")) {
+      int64_t envJobs;
+      if (StringRef(*value).getAsInteger(10, envJobs) || envJobs <= 0 ||
+          envJobs > std::numeric_limits<int>::max()) {
+        module.emitWarning(pass)
+            << ": ignoring invalid HIP_EP_LOOM_COMPILE_JOBS; "
+               "using the default compile job count";
+      } else {
+        jobs = envJobs;
+      }
+    }
+  }
+  if (jobs < 0 || jobs > std::numeric_limits<int>::max())
+    return module.emitError(pass) << ": jobs is out of range";
+  return static_cast<unsigned>(jobs);
+}
+
 /// Compiles every operation of |module| that a registered provider owns and
 /// selects. A module without such operations needs no device.
 LogicalResult compileOperations(ModuleOp module, StringRef pass,
-                                StringRef processor, int64_t computeUnits) {
+                                StringRef processor, int64_t computeUnits,
+                                int64_t jobs) {
   const OperatorRegistry &registry = getOperatorRegistry();
   // Each provider's operations in program order; providers in the order the
   // module first uses them.
@@ -66,7 +89,13 @@ LogicalResult compileOperations(ModuleOp module, StringRef pass,
       resolveTarget(module, pass, processor, computeUnits);
   if (failed(target))
     return failure();
-  CompileSession session(module, *target);
+  FailureOr<unsigned> jobCount = resolveJobs(module, pass, jobs);
+  if (failed(jobCount))
+    return failure();
+  CompileSession session(module, *target, *jobCount);
+  SmallVector<std::unique_ptr<CompilePlan>> plans;
+  SmallVector<CompileProduct *> products;
+  SmallVector<Operation *> anchors;
   for (auto &[provider, ops] : owned) {
     if (llvm::Error error = provider->checkTarget(session.getTarget()))
       return module.emitError(pass) << ": " << llvm::toString(std::move(error));
@@ -83,9 +112,26 @@ LogicalResult compileOperations(ModuleOp module, StringRef pass,
         return op->emitOpError(probe.reason);
       }
     }
-    if (failed(provider->compile(selected, session)))
-      return failure();
+    if (selected.empty())
+      continue;
+    auto plan = provider->plan(selected, session);
+    if (!plan)
+      return selected.front()->emitOpError("Loom planning failed: ")
+             << llvm::toString(plan.takeError());
+    for (const auto &[work, anchor] : (*plan)->getProducts()) {
+      products.push_back(work);
+      anchors.push_back(anchor);
+    }
+    plans.push_back(std::move(*plan));
   }
+
+  size_t failedProduct = 0;
+  if (auto error = session.getScheduler().run(products, failedProduct))
+    return anchors[failedProduct]->emitOpError("Loom compilation failed: ")
+           << llvm::toString(std::move(error));
+  for (auto &plan : plans)
+    if (failed(plan->materialize(session)))
+      return failure();
   return success();
 }
 
@@ -94,7 +140,7 @@ struct CompilePass : impl::LoomCompileBase<CompilePass> {
 
   void runOnOperation() override {
     if (failed(compileOperations(getOperation(), getArgument(), processor,
-                                 computeUnits)))
+                                 computeUnits, jobs)))
       signalPassFailure();
   }
 };
@@ -106,7 +152,7 @@ struct CompilePackedMatmulPass
 
   void runOnOperation() override {
     if (failed(compileOperations(getOperation(), getArgument(), processor,
-                                 computeUnits)))
+                                 computeUnits, jobs)))
       signalPassFailure();
   }
 };
