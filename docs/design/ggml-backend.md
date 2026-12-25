@@ -439,8 +439,10 @@ The packed-weight kernels read the K-quants Q4_K, Q5_K and Q6_K with products
 of their own and every other format through one decoder of 32 values
 (`kquant_group_view.h`); MMQ takes every format but IQ1_M, and a K of 32-value
 blocks that is no whole number of its 256-value steps with its last step
-shifted back to end with the rows. A dense product of few tiles over a long K is
-split over K: each part a sample of the launch, its sums in the MMQ scratch,
+shifted back to end with the rows. A tile narrower than the widest reads a
+step's first activations before it stores the step's weights, so both are one
+trip to memory (not for formats whose loaders read a lookup table). A dense
+product of few tiles over a long K is split over K: each part a sample of the launch, its sums in the MMQ scratch,
 added after in part order (the scratch sized for them too). An ADD_ID of an
 expert product's bias is
 converted to a gather and an add, which `KQuantMoeFusion.cpp` folds into the

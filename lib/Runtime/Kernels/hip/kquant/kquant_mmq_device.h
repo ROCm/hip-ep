@@ -187,6 +187,26 @@ __host__ __device__ constexpr int activationSums(int format, int J) {
   return format == HIP_KQUANT_FORMAT_Q2_K ? J * kTileWords / 4 : 0;
 }
 
+/// A format whose tile loader reads one of the lookup tables below for its
+/// values.
+__host__ __device__ constexpr bool readsTable(int format) {
+  switch (format) {
+  case HIP_KQUANT_FORMAT_IQ4_NL:
+  case HIP_KQUANT_FORMAT_IQ4_XS:
+  case HIP_KQUANT_FORMAT_MXFP4:
+  case HIP_KQUANT_FORMAT_IQ2_XXS:
+  case HIP_KQUANT_FORMAT_IQ2_XS:
+  case HIP_KQUANT_FORMAT_IQ2_S:
+  case HIP_KQUANT_FORMAT_IQ3_XXS:
+  case HIP_KQUANT_FORMAT_IQ3_S:
+  case HIP_KQUANT_FORMAT_IQ1_S:
+  case HIP_KQUANT_FORMAT_IQ1_M:
+    return true;
+  default:
+    return false;
+  }
+}
+
 /// Shared memory of one workgroup: the tile's output row ids, its activation
 /// rows (padded to whole passes of the workgroup's copy), weight rows and
 /// activation sums.
@@ -1268,10 +1288,12 @@ multiplyTiles(const int *__restrict__ x, const int *__restrict__ y,
       }
     }
   };
-  // Unrolled whole, as the compiler unrolls them, the narrowest tiles of the
+  // Unrolled whole, as the compiler unrolls them, the 32-wide tiles of the
   // formats with a float scale per 16 or 32 values keep every step's operands
-  // live at once and use every register or spill: two steps at a time there.
-  if constexpr (J <= 32 && (scales == Scales::Per32 ||
+  // live at once and use every register or spill: two steps at a time there
+  // (as llama.cpp keeps it rolled there). The 16-wide tile has the registers
+  // to unroll whole.
+  if constexpr (J == 32 && (scales == Scales::Per32 ||
                             scales == Scales::Per32Ds4 ||
                             scales == Scales::Per16)) {
 #pragma unroll 2
@@ -1430,6 +1452,22 @@ __global__ void __launch_bounds__(tileThreads(Format, J), 2)
     const int kb0 = shifted ? stepBlocks - blocksPerStep : step * blocksPerStep;
     // The step's first packed half.
     const int half0 = 2 * step - (halfOnly ? 1 : 0);
+    const int firstHalf = halfOnly ? 1 : 0;
+    // A narrower tile than the widest reads its first half's activations
+    // before it stores the weights: one trip to memory for both, not one
+    // after the other. Not the widest tile, whose step is bound by its
+    // products, nor a loader reading a table, whose dependent reads the
+    // registers held for the activations split into more trips.
+    constexpr bool readAhead = J < kMaxTileWidth && !readsTable(Format);
+    constexpr int activationLoads =
+        readAhead ? (J * kActivationRowWords + threads - 1) / threads : 1;
+    int firstActivations[activationLoads];
+    if constexpr (readAhead) {
+      const int *by0 = yTile + columns * (half0 + firstHalf) * activationWords;
+#pragma unroll
+      for (int l = 0; l < activationLoads; ++l)
+        firstActivations[l] = by0[l * threads + thread];
+    }
     if constexpr (Glu)
       loadWeights<Format, I, warps, Checked>(GatedRows<I / 2>{x, up}, tileX,
                                              offsetX + kb0, rowBlocks, iMax);
@@ -1438,12 +1476,18 @@ __global__ void __launch_bounds__(tileThreads(Format, J), 2)
                                              offsetX + kb0, rowBlocks, iMax);
 #pragma unroll
     for (int half = 0; half < 2; ++half) {
-      if (halfOnly && half == 0)
+      if (half < firstHalf)
         continue;
-      const int *by0 = yTile + columns * (half0 + half) * activationWords;
+      if (readAhead && half == firstHalf) {
 #pragma unroll
-      for (int l0 = 0; l0 < J * kActivationRowWords; l0 += threads)
-        tileY[l0 + thread] = by0[l0 + thread];
+        for (int l = 0; l < activationLoads; ++l)
+          tileY[l * threads + thread] = firstActivations[l];
+      } else {
+        const int *by0 = yTile + columns * (half0 + half) * activationWords;
+#pragma unroll
+        for (int l0 = 0; l0 < J * kActivationRowWords; l0 += threads)
+          tileY[l0 + thread] = by0[l0 + thread];
+      }
       __syncthreads();
       if constexpr (activationSums(Format, J) != 0) {
         // Each sum: 16 values of one row times their 32 values' scale.
