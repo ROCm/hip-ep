@@ -106,9 +106,9 @@ static int hipdnn_ep_qmoe_run(
   // hook's slot rows instead.
   const int64_t routing_experts = num_experts;
   if (hook) {
-    if (fc1_zero_points || fc2_zero_points || hook->num_slots < num_experts) {
-      fprintf(stderr, "wrap_qmoe: expert offload needs no zero points and at "
-                      "least num_experts slots\n");
+    if (hook->num_slots < num_experts) {
+      fprintf(stderr,
+              "wrap_qmoe: expert offload needs at least num_experts slots\n");
       return -1;
     }
     num_experts = hook->num_slots;
@@ -314,8 +314,22 @@ static int hipdnn_ep_qmoe_run(
   // rewritten d_expert_indices to slot rows.
   size_t sz_order_ids =
       hook && !fused_decode ? align_up_64(routed_rows * sizeof(int32_t)) : 0;
+  // Slot pools are refilled in place, so the 4-bit ragged GEMM's unpacked
+  // zero points are rebuilt per call instead of cached by pointer.
+  const bool unpack_slot_zp =
+      hook && !grouped && !fused_decode && expert_weight_bits == 4;
+  size_t sz_fc1_zp_u8 =
+      unpack_slot_zp && fc1_zero_points
+          ? align_up_64(num_experts * fusion_inter * k_blocks_fc1)
+          : 0;
+  size_t sz_fc2_zp_u8 =
+      unpack_slot_zp && fc2_zero_points
+          ? align_up_64(num_experts * hidden_size * k_blocks_fc2)
+          : 0;
   size_t off_order_ids = off_expert_lists + sz_expert_lists;
-  size_t total_scratch = off_order_ids + sz_order_ids;
+  size_t off_fc1_zp_u8 = off_order_ids + sz_order_ids;
+  size_t off_fc2_zp_u8 = off_fc1_zp_u8 + sz_fc1_zp_u8;
+  size_t total_scratch = off_fc2_zp_u8 + sz_fc2_zp_u8;
 
   // Routing, offload and the final reduce all use the session stream. No
   // scratch escapes this op, so the next op on that stream can reuse it.
@@ -386,7 +400,7 @@ static int hipdnn_ep_qmoe_run(
   }
 
   if (hook) {
-    const void *pools[6] = {};
+    const void *pools[8] = {};
     if (hook->prepare(hook->ctx, d_expert_indices, d_order_ids, num_tokens, k,
                       pools) != 0) {
       fprintf(stderr, "wrap_qmoe: expert offload prepare failed\n");
@@ -398,6 +412,8 @@ static int hipdnn_ep_qmoe_run(
     fc2_weights = pools[3];
     fc2_scales = pools[4];
     fc2_bias = pools[5];
+    fc1_zero_points = pools[6];
+    fc2_zero_points = pools[7];
   }
 
   if (geglu_fused) {
@@ -546,8 +562,25 @@ static int hipdnn_ep_qmoe_run(
         expert_weight_bits == 2 ? fc1_zero_points : nullptr;
     const void *fc2_pre_zp_u8 =
         expert_weight_bits == 2 ? fc2_zero_points : nullptr;
-    if (!grouped && expert_weight_bits == 4 &&
-        (fc1_zero_points || fc2_zero_points)) {
+    if (unpack_slot_zp) {
+      if (fc1_zero_points) {
+        void *dst = scratch_base + off_fc1_zp_u8;
+        hip_matmul_nbits_unpack_zp_u8(
+            stream, fc1_zero_points, dst,
+            static_cast<int>(num_experts * fusion_inter),
+            static_cast<int>(k_blocks_fc1));
+        fc1_pre_zp_u8 = dst;
+      }
+      if (fc2_zero_points) {
+        void *dst = scratch_base + off_fc2_zp_u8;
+        hip_matmul_nbits_unpack_zp_u8(
+            stream, fc2_zero_points, dst,
+            static_cast<int>(num_experts * hidden_size),
+            static_cast<int>(k_blocks_fc2));
+        fc2_pre_zp_u8 = dst;
+      }
+    } else if (!grouped && expert_weight_bits == 4 &&
+               (fc1_zero_points || fc2_zero_points)) {
       hipdnn_ep_real::ZpUnpackCache *zpc =
           hipdnn_ep_real::get_or_create_zp_cache(state);
       if (!zpc) {
@@ -708,7 +741,7 @@ int wrap_qmoe(RuntimeState *state, const void *input, const void *router_probs,
               const hipdnn_qmoe_offload_t *offload) {
   const QMoEExpertHook *hook = nullptr;
   if (offload) {
-    const void *tables[6] = {};
+    const void *tables[8] = {};
     const int rc =
         qmoe_expert_cache_bind(state, offload, num_experts, tables, &hook);
     if (rc != 0) {
@@ -720,6 +753,8 @@ int wrap_qmoe(RuntimeState *state, const void *input, const void *router_probs,
     fc2_weights = tables[3];
     fc2_scales = tables[4];
     fc2_bias = tables[5];
+    fc1_zero_points = tables[6];
+    fc2_zero_points = tables[7];
   }
   const int rc = hipdnn_ep_qmoe_run(
       state, input, router_probs, router_weights, fc1_weights, fc1_scales,

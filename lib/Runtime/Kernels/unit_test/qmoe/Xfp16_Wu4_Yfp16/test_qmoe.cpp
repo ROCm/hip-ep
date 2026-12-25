@@ -597,6 +597,7 @@ extern "C" const size_t kMatmulNbitsLutBlobCount = 1;
 
 #include "../../../../hipdnn_ep_runtime.h"
 #include "../../../../op_profile.h"
+#include "../../../../real/qmoe_expert_cache.h"
 #include "../../../../real/zp_unpack_cache.h"
 #include <array>
 #include <numeric>
@@ -1249,6 +1250,166 @@ static bool runCase(const Case &c, int iters, unsigned seed) {
   return pass;
 }
 
+// A test-owned slot pool behind the wrap_qmoe expert hook. place() moves every
+// expert to another slot row of the same buffers, so a second call reads new
+// contents at unchanged addresses.
+struct UtSlots {
+  int64_t experts = 0, slots = 0;
+  hipStream_t stream = nullptr;
+  std::array<std::vector<uint8_t>, 8> tables;
+  std::array<char *, 8> pool{};
+  std::vector<int32_t> slot_of;
+  QMoEExpertHook hook{};
+
+  void place(unsigned seed) {
+    std::vector<int32_t> rows(slots);
+    std::iota(rows.begin(), rows.end(), 0);
+    std::shuffle(rows.begin(), rows.end(), std::mt19937(seed));
+    slot_of.assign(rows.begin(), rows.begin() + experts);
+    for (size_t j = 0; j < tables.size(); ++j) {
+      if (!pool[j]) {
+        continue;
+      }
+      const size_t row = tables[j].size() / experts;
+      HIP_CHECK(hipMemset(pool[j], 0xFF, row * slots));
+      for (int64_t e = 0; e < experts; ++e) {
+        HIP_CHECK(hipMemcpy(pool[j] + row * slot_of[e],
+                            tables[j].data() + row * e, row,
+                            hipMemcpyHostToDevice));
+      }
+    }
+  }
+};
+static UtSlots *utSlots;
+
+static int utPrepare(void *ctx, void *d_expert_indices, void *d_order_ids,
+                     int64_t num_tokens, int64_t k, const void *pools[8]) {
+  auto *s = static_cast<UtSlots *>(ctx);
+  std::vector<int32_t> ids(static_cast<size_t>(num_tokens * k));
+  const size_t bytes = ids.size() * sizeof(int32_t);
+  HIP_CHECK(hipMemcpyAsync(ids.data(), d_expert_indices, bytes,
+                           hipMemcpyDeviceToHost, s->stream));
+  if (d_order_ids) {
+    HIP_CHECK(hipMemcpyAsync(d_order_ids, d_expert_indices, bytes,
+                             hipMemcpyDeviceToDevice, s->stream));
+  }
+  HIP_CHECK(hipStreamSynchronize(s->stream));
+  for (auto &id : ids) {
+    id = s->slot_of[id];
+  }
+  HIP_CHECK(hipMemcpyAsync(d_expert_indices, ids.data(), bytes,
+                           hipMemcpyHostToDevice, s->stream));
+  HIP_CHECK(hipStreamSynchronize(s->stream));
+  for (size_t j = 0; j < s->pool.size(); ++j) {
+    pools[j] = s->pool[j];
+  }
+  return 0;
+}
+
+template <class T> static std::vector<uint8_t> bytesOf(const std::vector<T> &v) {
+  const auto *p = reinterpret_cast<const uint8_t *>(v.data());
+  return std::vector<uint8_t>(p, p + v.size() * sizeof(T));
+}
+
+static bool runSlotCase(const Case &c, unsigned seed) {
+  const std::string shape = "slots_M" + std::to_string(c.m) + "_H" +
+                            std::to_string(c.h) + "_I" +
+                            std::to_string(c.inter) + "_E" +
+                            std::to_string(c.experts) + "_k" +
+                            std::to_string(c.topk) + "_zp" + std::to_string(c.zp);
+  auto x = values<uint16_t>(c.m * c.h, seed, -0.5f, 0.5f);
+  auto logits = values<uint16_t>(c.m * c.experts, seed + 1, -2.0f, 2.0f);
+  for (int64_t t = 0; t < c.m; ++t) {
+    for (int64_t r = 0; r < c.topk; ++r) {
+      logits[t * c.experts + (t * c.topk + r) % c.experts] =
+          number<uint16_t>(4.0f + 0.1f * r);
+    }
+  }
+  Weight w1(c.experts, 2 * c.inter, c.h, c.gs, c.zp, c.fc1_bias, seed + 3);
+  Weight w2(c.experts, c.h, c.inter, c.gs, c.zp, c.fc2_bias, seed + 4);
+  const bool fused = c.m <= hipdnn_ep_qmoe_fused_max_tokens();
+  const bool dp4a = fused && hipdnn_ep_matmul_dp4a_enabled();
+  std::vector<int32_t> selected;
+  std::vector<uint16_t> selected_weights;
+  const auto ref = reference(c, x, logits, {}, w1, w2, fused, dp4a, selected,
+                             selected_weights);
+
+  hipdnn_ep_test::GpuExecutionScope execution(
+      [] { HIP_CHECK(hipDeviceSynchronize()); });
+  auto *dx = to_device(x);
+  auto *dl = to_device(logits);
+  uint16_t *dy = nullptr;
+  HIP_CHECK(hipMalloc(&dy, ref.size() * 2));
+  RuntimeState state;
+  HIP_CHECK(hipStreamCreate(&state.stream));
+  UtSlots s;
+  s.experts = c.experts;
+  s.slots = c.experts + 3;
+  s.stream = state.stream;
+  s.hook = {s.slots, utPrepare, &s};
+  s.tables = {bytesOf(w1.packed), bytesOf(w1.scales), bytesOf(w1.bias),
+              bytesOf(w2.packed), bytesOf(w2.scales), bytesOf(w2.bias),
+              w1.zeros,           w2.zeros};
+  for (size_t j = 0; j < s.tables.size(); ++j) {
+    if (!s.tables[j].empty()) {
+      HIP_CHECK(hipMalloc(&s.pool[j], s.tables[j].size() / c.experts * s.slots));
+    }
+  }
+  const uint64_t rows = static_cast<uint64_t>(c.m) * c.topk;
+  state.bytes = static_cast<size_t>(
+      2 * (rows * (16 * static_cast<uint64_t>(c.h + c.inter) + 512) +
+           static_cast<uint64_t>(s.slots + 1) * 256));
+  HIP_CHECK(hipMalloc(&state.scratch, state.bytes));
+  utSlots = &s;
+
+  const hipdnn_qmoe_offload_t offload{};
+  int status = 0;
+  bool correct = true;
+  double worstL2 = 0;
+  for (unsigned placement = 0; placement < 2; ++placement) {
+    s.place(seed + placement);
+    const int rc = wrap_qmoe(
+        &state, dx, dl, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr,
+        nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, dy, c.m,
+        c.h, c.inter, c.experts, c.topk, 4, c.gs, 1,
+        HIPDNN_EP_QMOE_ACTIVATION_SWIGLU, c.alpha, c.beta, c.limit,
+        c.normalize, 2, nullptr, HIPDNN_EP_QMOE_ROUTING_SOFTMAX, 1.0f, 0.0f,
+        &offload);
+    HIP_CHECK(hipStreamSynchronize(state.stream));
+    if (rc && !status) {
+      status = rc;
+    }
+    const auto got = from_device(dy, ref.size());
+    double error = 0, square = 0;
+    for (size_t i = 0; i < ref.size(); ++i) {
+      const double value = real(got[i]), delta = value - ref[i];
+      error += delta * delta;
+      square += ref[i] * ref[i];
+      if (!std::isfinite(value) ||
+          std::abs(delta) > 0.0005 + 0.005 * std::abs(ref[i])) {
+        correct = false;
+      }
+    }
+    const double l2 = std::sqrt(error / std::max(square, 1e-30));
+    worstL2 = std::max(worstL2, l2);
+    correct &= l2 <= 0.005;
+  }
+  utSlots = nullptr;
+  const bool pass = !status && correct;
+  report("qmoe", shape, fused ? "fixed:wrap_qmoe:slots_fused"
+                              : "fixed:wrap_qmoe:slots_grouped",
+         status, 0.0, worstL2, pass);
+  for (char *p : s.pool) {
+    HIP_CHECK(hipFree(p));
+  }
+  HIP_CHECK(hipFree(dx));
+  HIP_CHECK(hipFree(dl));
+  HIP_CHECK(hipFree(dy));
+  HIP_CHECK(hipFree(state.scratch));
+  HIP_CHECK(hipStreamDestroy(state.stream));
+  return pass;
+}
+
 int main(int argc, char **argv) {
   hipdnn_ep_test::timing::printTimingMode();
   if (!options(argc, argv,
@@ -1405,6 +1566,19 @@ int main(int argc, char **argv) {
     for (size_t i = 0; i < cases.size(); ++i)
       if (!runCase(cases[i], iters, 6000 + i))
         ++failures;
+    if (!custom) {
+      for (int64_t m : {1, 33}) {
+        for (int zp : {0, 1}) {
+          Case c;
+          c.m = m;
+          c.h = 256;
+          c.zp = zp;
+          if (!runSlotCase(c, 9000 + static_cast<unsigned>(m * 2 + zp))) {
+            ++failures;
+          }
+        }
+      }
+    }
     return failures ? 1 : 0;
   } catch (const std::exception &error) {
     std::fprintf(stderr, "%s\n", error.what());
@@ -1416,7 +1590,15 @@ int main(int argc, char **argv) {
 #define hip_qmoe_decode_geglu utGegluDecode
 #include "../../../../real/qmoe.cpp"
 int qmoe_expert_cache_bind(RuntimeState *, const hipdnn_qmoe_offload_t *,
-                           int64_t, const void *[6], const QMoEExpertHook **) {
-  return -1;
+                           int64_t, const void *tables[8],
+                           const QMoEExpertHook **hook) {
+  if (!utSlots) {
+    return -1;
+  }
+  for (size_t j = 0; j < utSlots->pool.size(); ++j) {
+    tables[j] = utSlots->pool[j];
+  }
+  *hook = &utSlots->hook;
+  return 0;
 }
 void qmoe_expert_cache_release(RuntimeState *) {}

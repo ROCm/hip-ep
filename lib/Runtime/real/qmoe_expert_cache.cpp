@@ -36,7 +36,7 @@
 
 namespace {
 
-constexpr int kSegments = 6;
+constexpr int kSegments = 8;
 // hip_qmoe_bucket_tokens_ragged keeps a num_experts-entry LDS histogram and
 // rejects more than this many experts.
 constexpr int64_t kMaxPoolSlots = 1024;
@@ -1112,7 +1112,8 @@ int loadMisses(RuntimeState *state, Cache *c, int64_t node, Pool &pool,
 }
 
 int prepareSlots(PrepareCtx *ctx, void *d_expert_indices, void *d_order_ids,
-                 int64_t num_tokens, int64_t k, const void *pools_out[6]) {
+                 int64_t num_tokens, int64_t k,
+                 const void *pools_out[kSegments]) {
   RuntimeState *state = ctx->state;
   Cache *c = ctx->cache;
   const int64_t node = ctx->node;
@@ -1204,7 +1205,7 @@ int prepareSlots(PrepareCtx *ctx, void *d_expert_indices, void *d_order_ids,
 // written, so they are released once the uploads it queued have finished;
 // only this call fails.
 int prepare(void *ctx_ptr, void *d_expert_indices, void *d_order_ids,
-            int64_t num_tokens, int64_t k, const void *pools_out[6]) {
+            int64_t num_tokens, int64_t k, const void *pools_out[kSegments]) {
   auto *ctx = static_cast<PrepareCtx *>(ctx_ptr);
   Cache *c = ctx->cache;
   if (c->upload_failed) {
@@ -1278,7 +1279,8 @@ int qmoe_expert_cache_bind(RuntimeState *state,
     c->locked_pool = c->node_pool[node];
   }
   for (int j = 0; j < kSegments; ++j) {
-    tables[j] = c->resident ? c->node_seg[node][j] : nullptr;
+    tables[j] = c->resident ? c->node_seg[node][j]
+                            : c->pools[c->node_pool[node]].seg[j];
   }
   *hook = c->resident ? nullptr : &c->node_hook[node];
   return 0;
