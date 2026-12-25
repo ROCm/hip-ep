@@ -97,6 +97,28 @@ As of 2026-12-21: v0.5.7 ([`9232d3e`](https://github.com/ROCm/hip-ep/commit/9232
 | Extend the pipeline with a plugin | [Plugin authoring guide](docs/plugin_authoring.md) |
 | Contribute to the project | [Contributing guide](CONTRIBUTING.md) |
 
+### GenAI model memory budget
+
+With matching GenAI and AMDGPU builds, set `model.device_memory_budget_bytes`
+before loading a supported Qwen text model. Select the HIP profile explicitly
+on one device. An allowance of 14 GiB is `15032385536` bytes. The budget is
+optional. The decoder session opens the budget, and the other graph sessions
+share it. Other models have independent budgets. Driver overhead and other
+processes also consume device memory.
+
+HIP charges weights and full-context state to the model. It sizes retained
+graph pools from compiled shape expressions and uses the kernels' workspace
+layouts to size scratch for the configured prefill limit. The remaining space
+holds routed experts. One Generator at a time can use the model. When a
+required allocation fails, HIP can release an idle expert pool from the same
+model and device and retry that allocation. If it still cannot fit, HIP
+returns the retryable allocation error (`-100`) at the configured chunk size.
+
+Recompile older model artifacts that lack the workspace calculation. Do not
+combine the GenAI allowance with `prefill_workspace_reserve_mb` or
+`qmoe_expert_gpu_budget_mb`. Those direct ORT controls remain available for
+sessions without a model budget.
+
 ## How it works
 
 ```text

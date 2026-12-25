@@ -149,6 +149,22 @@ jobs:
             --build_dir "${{ runner.workspace }}/build/mock" \
             --cmake_prefix_path "${{ runner.workspace }}/ort-install;${{ runner.workspace }}/llvm-install"
 
+      - name: Run memory budget host tests
+        shell: bash
+        run: |
+          set -euo pipefail
+          BUILD="${{ runner.workspace }}/build/mock"
+          cmake --build "$BUILD" --config Release --target \
+            test-device-memory-budget test-prefill-workspace-budget \
+            test-matmul-nbits-workspace test-qmoe-workspace-admission \
+            test-output-allocator
+          for test in DeviceMemoryBudgetUnitTest PrefillWorkspaceBudgetUnitTest \
+            MatMulNBitsWorkspaceUnitTest QMoEWorkspaceAdmissionUnitTest \
+            OutputAllocatorUnitTest; do
+            ctest --test-dir "$BUILD" -C Release --no-tests=error \
+              -R "^$test$" --output-on-failure
+          done
+
       # -----------------------------------------------------------------------
       # Exercise the sample plugin's registrar unit test in ISOLATION. This is a
       # validation-only build (no artifacts shipped), but the sample plugin

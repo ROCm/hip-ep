@@ -72,7 +72,7 @@ if(morphizen_ENABLE_HIP_GPU_ALLOCATOR)
   # EP DLL (${morphizen_ONNXRUNTIME_MORPHIZEN_EP_TARGET}) that links us via
   # WHOLE_ARCHIVE below.
   find_package(hip REQUIRED)
-  target_link_libraries(ort-bridge PUBLIC hip::host)
+  target_link_libraries(ort-bridge PUBLIC hip::host PRIVATE hipdnn-ep-tls)
   target_compile_definitions(ort-bridge PUBLIC MORPHIZEN_ENABLE_HIP_GPU_ALLOCATOR=1)
 endif()
 

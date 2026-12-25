@@ -663,12 +663,12 @@ const void *unpackForTest(ZpUnpackCache &cache, void *stream,
     cache.u8.emplace(packed, std::make_pair(dst, bytes));
   return dst;
 }
-const void *lookup_or_unpack_zp_u8(ZpUnpackCache &c, RuntimeState *, void *s,
-                                   const void *p, int n, int g) {
+const void *lookup_or_unpack_zp_u8(ZpUnpackCache &c, void *s, const void *p,
+                                   int n, int g) {
   return unpackForTest(c, s, p, n, g, false);
 }
-const void *lookup_or_unpack_zp_u8_2bit(ZpUnpackCache &c, RuntimeState *,
-                                        void *s, const void *p, int n, int g) {
+const void *lookup_or_unpack_zp_u8_2bit(ZpUnpackCache &c, void *s,
+                                        const void *p, int n, int g) {
   return unpackForTest(c, s, p, n, g, true);
 }
 } // namespace hipdnn_ep_real
@@ -691,6 +691,8 @@ struct Case {
   float alpha = 1.0f, beta = 0.0f,
         limit = std::numeric_limits<float>::infinity();
 };
+static bool plannedScratchCovers(const Case &c, size_t requested);
+
 static void validate(const Case &c) {
   volume({c.m, c.h});
   volume({c.m, c.topk, c.inter});
@@ -1224,6 +1226,11 @@ static bool runCase(const Case &c, int iters, unsigned seed) {
       correct = false;
     }
   }
+  if (!plannedScratchCovers(c, state.scratch_requested)) {
+    std::fprintf(stderr, "%s: requested %zu bytes above the admitted layout\n",
+                 shape.c_str(), state.scratch_requested);
+    correct = false;
+  }
   const bool pass = passedTime(status, correct, ms);
   report("qmoe", shape,
          c.geglu ? (fusedCalls ? "fixed:wrap_qmoe:geglu_fused"
@@ -1416,7 +1423,15 @@ int main(int argc, char **argv) {
 #define hip_qmoe_decode_geglu utGegluDecode
 #include "../../../../real/qmoe.cpp"
 int qmoe_expert_cache_bind(RuntimeState *, const hipdnn_qmoe_offload_t *,
-                           int64_t, const void *[6], const QMoEExpertHook **) {
+                           int64_t, const QMoEScratchShape &, const void *[6],
+                           const QMoEExpertHook **) {
   return -1;
 }
 void qmoe_expert_cache_release(RuntimeState *) {}
+
+static bool plannedScratchCovers(const Case &c, size_t requested) {
+  const QMoEScratchShape shape{
+      c.m, c.h,       c.inter,  c.topk,  4,     c.gs,
+      2,   c.experts, !c.geglu, c.geglu, !c.zp, c.fc1_bias || c.fc2_bias};
+  return requested <= shape.peakBytes(c.experts, false);
+}

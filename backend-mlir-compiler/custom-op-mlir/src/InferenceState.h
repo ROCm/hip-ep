@@ -53,13 +53,13 @@ public:
   // EPContext tar. `artifact_bytes` is the raw `.bc` (Bitcode) or native
   // `.dll`/`.so` (Native) blob; `kind` selects the loader. `fs` is the
   // morphizen FileSystem that resolves model constants and is forwarded
-  // to `inference_init`. Logs FATAL and terminates on failure.
+  // to `inference_init`. A nonzero init status becomes an exception.
   // `config` carries the session's provider options and may be null; it is
   // borrowed for the duration of `inference_init`.
   static std::unique_ptr<InferenceState>
   create(const std::vector<uint8_t> &artifact_bytes, morphizen::FileSystem *fs,
          const hipdnn_ep_init_config *config,
-         ArtifactKind kind = ArtifactKind::LLVM_IR);
+         ArtifactKind kind = ArtifactKind::LLVM_IR, bool budgeted = false);
 
   ~InferenceState();
 
@@ -130,6 +130,8 @@ private:
   // Must outlive `state_`: `inference_init` returned a pointer into memory
   // allocated by the loaded artifact.
   std::unique_ptr<LoadedArtifact> artifact_;
+  struct GraphReservation;
+  std::unique_ptr<GraphReservation> reservation_;
 
   // Entry points cached at construction so the per-Compute() (compute_fn_) and
   // teardown (cleanup_fn_) paths each pay one indirect call instead of an ORC

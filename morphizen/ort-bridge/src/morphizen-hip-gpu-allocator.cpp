@@ -11,6 +11,8 @@
 #include "./morphizen-hip-gpu-allocator.hpp"
 
 #include "./ort-api-version.hpp"
+#include "hip/device_memory_allocator.h"
+#include "hip/runtime_status_abi.h"
 #include "morphizen-utils/morphizen_plugin.hpp"
 #include <glog/logging.h>
 #include <hip/hip_runtime.h>
@@ -193,9 +195,11 @@ int RequireHipDevice(int ordinal, int *locked) noexcept {
 
 // =============== HipGpuAllocator ===============
 
-HipGpuAllocator::HipGpuAllocator(const OrtMemoryInfo *memory_info,
-                                 const OrtApi & /*api*/)
-    : memory_info_{memory_info},
+HipGpuAllocator::HipGpuAllocator(
+    const OrtMemoryInfo *memory_info, const OrtApi &api,
+    std::shared_ptr<hipdnn_ep::device_budget::ModelBudget> budget)
+    : OrtAllocator{}, budget_(std::move(budget)), api_(api),
+      memory_info_{memory_info},
       memory_info_device_id_{TryGetDeviceId(memory_info)},
       device_only_{UseDeviceOnly(memory_info)} {
   version = NegotiatedOrtApiVersion();
@@ -203,10 +207,34 @@ HipGpuAllocator::HipGpuAllocator(const OrtMemoryInfo *memory_info,
   Free = FreeImpl;
   Info = InfoImpl;
   Reserve = ReserveImpl;
-  GetStats = nullptr;
+  if (budget_ && device_only_) {
+    GetStats = [](const OrtAllocator *allocator,
+                  OrtKeyValuePairs **out) noexcept -> OrtStatus * {
+      auto &self = *static_cast<const HipGpuAllocator *>(allocator);
+      HipBudgetSnapshot s{};
+      if (!hipdnn_ep::device_budget::snapshot(self.budget_->id(), &s))
+        return self.api_.CreateStatus(ORT_FAIL, "HIP budget unavailable");
+      uint64_t used = 0;
+      for (auto n : s.used)
+        used += n;
+      self.api_.CreateKeyValuePairs(out);
+      auto add = [&](const char *key, uint64_t value) {
+        char buffer[32];
+        std::snprintf(buffer, sizeof(buffer), "%llu",
+                      (unsigned long long)value);
+        self.api_.AddKeyValuePair(*out, key, buffer);
+      };
+      add("Limit", s.limit);
+      add("InUse", used);
+      add("MaxInUse", s.peak);
+      return nullptr;
+    };
+  }
 }
 
 int HipGpuAllocator::DeviceId() const noexcept {
+  if (budget_)
+    return budget_->device();
   const int selected = SelectHipDevice();
   return selected >= 0 ? selected : memory_info_device_id_;
 }
@@ -292,12 +320,28 @@ void HipGpuAllocator::DrainLarge(std::vector<void *> &out) {
   large_free_.clear();
 }
 
+void *HipGpuAllocator::AllocateForBudget(size_t size, uint32_t category) {
+  if (size == 0)
+    return nullptr;
+  hipdnn_ep::device_budget::ScopedAccount scope(budget_->id(), category,
+                                                budget_->graph());
+  if (!scope.entered())
+    return nullptr;
+  // Do not retain freed blocks in a pool shared with other models.
+  ScopedDevice device(DeviceId());
+  void *ptr = nullptr;
+  return hipdnn_ep::device_budget::allocate(&ptr, size) == hipSuccess ? ptr
+                                                                      : nullptr;
+}
+
 void *ORT_API_CALL HipGpuAllocator::AllocImpl(OrtAllocator *this_,
                                               size_t size) {
   if (size == 0) {
     return nullptr;
   }
   auto *self = static_cast<HipGpuAllocator *>(this_);
+  if (self->device_only_ && self->budget_)
+    return self->AllocateForBudget(size, HIP_BUDGET_WORKSPACE);
 
   const int cls = SizeClassIndex(size);
   // Bytes to allocate on a miss: the class capacity for a pooled request, and
@@ -396,6 +440,11 @@ void ORT_API_CALL HipGpuAllocator::FreeImpl(OrtAllocator *this_, void *p) {
     return;
   }
   auto *self = static_cast<HipGpuAllocator *>(this_);
+  if (self->device_only_ && self->budget_) {
+    ScopedDevice device(self->DeviceId());
+    (void)hipdnn_ep::device_budget::free(p);
+    return;
+  }
   // Only ever holds p: this path never evicts.
   std::vector<void *> to_release;
   {
@@ -480,7 +529,11 @@ HipGpuAllocator::InfoImpl(const OrtAllocator *this_) {
 
 void *ORT_API_CALL HipGpuAllocator::ReserveImpl(OrtAllocator *this_,
                                                 size_t size) {
-  // No special reservation strategy; behave like Alloc.
+  auto *self = static_cast<HipGpuAllocator *>(this_);
+  // Initializers and application-owned tensors share the account but
+  // cannot consume the workspace reserved for this graph.
+  if (self->device_only_ && self->budget_)
+    return self->AllocateForBudget(size, HIP_BUDGET_FIXED);
   return AllocImpl(this_, size);
 }
 
@@ -578,6 +631,18 @@ OrtStatus *HipDataTransferImpl::CopyTensorsImpl(OrtDataTransferImpl *this_ptr,
                                     src_mem_type == OrtDeviceMemoryType_DEFAULT;
     const bool dst_is_gpu_default = dst_type == OrtMemoryInfoDeviceType_GPU &&
                                     dst_mem_type == OrtDeviceMemoryType_DEFAULT;
+
+    // ORT can construct a nonempty tensor when its allocator returns null.
+    // Report the unavailable GPU buffer before trying to copy through it.
+    if (bytes != 0 && ((src_is_gpu_default && src_data == nullptr) ||
+                       (dst_is_gpu_default && dst_data == nullptr))) {
+      if (need_stream_sync)
+        (void)hipStreamSynchronize(nullptr);
+      const auto message = "[MorphiZen HIP] GPU tensor allocation failed with "
+                           "code: " +
+                           std::to_string(HIPDNN_EP_ERR_GPU_ALLOC_FAILED);
+      return impl.ort_api.CreateStatus(ORT_FAIL, message.c_str());
+    }
 
     hipStream_t hip_stream = nullptr;
     if (stream) {

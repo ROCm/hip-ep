@@ -807,6 +807,15 @@ void ConvertOnnxToHipPass::runOnOperation() {
   module.walk([&](mlir::func::FuncOp funcOp) {
     unsigned numResults = funcOp.getNumResults();
     if (numResults > 0) {
+      if (funcOp.getSymName() == "main_graph") {
+        llvm::SmallVector<Attribute> outputNames;
+        for (unsigned i = 0; i < numResults; ++i) {
+          auto name = funcOp.getResultAttrOfType<StringAttr>(i, "onnx.name");
+          outputNames.push_back(name ? name : StringAttr::get(ctx, ""));
+        }
+        funcOp->setAttr("hip.onnx_output_names",
+                        ArrayAttr::get(ctx, outputNames));
+      }
       llvm::SmallVector<mlir::DictionaryAttr> emptyResAttrs(
           numResults, mlir::DictionaryAttr::get(ctx));
       funcOp.setAllResultAttrs(emptyResAttrs);

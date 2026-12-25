@@ -12,6 +12,7 @@
 // HIP-based GPU backend (hipdnn-ep) are not affected.
 
 #include "./api-ptrs.hpp"
+#include "hip/model_budget.h"
 
 #include <array>
 #include <cstddef>
@@ -123,13 +124,19 @@ struct HipGpuAllocator : OrtAllocator {
   // SelectHipDevice(); without a host plugin they fall back to the
   // OrtMemoryInfo's device id. A host EP such as the AMD GPU umbrella numbers
   // its memory infos by DXGI adapter, which need not match the HIP ordinal.
-  HipGpuAllocator(const OrtMemoryInfo *memory_info, const OrtApi &api);
+  HipGpuAllocator(
+      const OrtMemoryInfo *memory_info, const OrtApi &api,
+      std::shared_ptr<hipdnn_ep::device_budget::ModelBudget> budget = {});
+  bool sessionOwned() const { return budget_ != nullptr; }
   // Frees every pinned buffer this allocator ever handed out (both the
   // currently-free pool entries and any still checked out). Runs when the
   // owning factory is released.
   ~HipGpuAllocator();
 
 private:
+  std::shared_ptr<hipdnn_ep::device_budget::ModelBudget> budget_;
+  const OrtApi &api_;
+  void *AllocateForBudget(size_t size, uint32_t category);
   static void *ORT_API_CALL AllocImpl(OrtAllocator *this_, size_t size);
   static void ORT_API_CALL FreeImpl(OrtAllocator *this_, void *p);
   static const OrtMemoryInfo *ORT_API_CALL InfoImpl(const OrtAllocator *this_);

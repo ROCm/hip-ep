@@ -6,9 +6,10 @@
 #include "../hipdnn_ep_runtime.h"
 #include "../op_profile.h"
 #include "../op_state.h"
-#include "../residency_budget.h"
 #include "../runtime_state_internal.h"
 #include "error_check_macros.h"
+#include "hip/device_memory_budget.h"
+#include "hip/matmul_nbits_workspace.h"
 #include "hip_arch_compat.h"
 #include "hip_custom_kernels.h"
 #include "runtime_types.h"
@@ -28,6 +29,36 @@
 #include <vector>
 
 #define HIP_CHECK(cmd) HIP_CHECK_GOTO(cmd, cleanup)
+
+namespace nbits = hipdnn_ep::nbits;
+
+static bool hasBudget() {
+  HipBudgetSnapshot snapshot{};
+  return hipdnn_ep_budget_snapshot(&snapshot);
+}
+
+namespace {
+class NativeWorkspace {
+public:
+  explicit NativeWorkspace(RuntimeState *state)
+      : bounded_(hasBudget()),
+        storage_{hipdnn_ep_state_get_workspace(state),
+                 hipdnn_ep_state_get_workspace_size(state)} {
+    if (bounded_)
+      previous_ = hip_matmul_nbits_exchange_workspace(&storage_);
+  }
+  ~NativeWorkspace() {
+    if (bounded_)
+      hip_matmul_nbits_exchange_workspace(previous_);
+  }
+
+private:
+  bool bounded_;
+  nbits::LaunchWorkspace storage_;
+  void *previous_ = nullptr;
+};
+} // namespace
+
 #define HIPBLAS_CHECK(cmd) HIPBLAS_CHECK_GOTO(cmd, cleanup)
 
 // ---------------------------------------------------------------------------
@@ -53,16 +84,16 @@ namespace {
 
 // An optional entry has a slower fallback, so a refusal neither reclaims QMoE
 // expert slots nor reports.
-void *alloc_cache_entry(RuntimeState *state, size_t bytes, const char *what,
-                        bool optional = false) {
-  if (optional ? hipdnn_ep_residency_budget_reserve(bytes) != 0
-               : !hipdnn_ep_state_reserve_device_bytes(state, bytes)) {
-    return nullptr;
-  }
+void *alloc_cache_entry(size_t bytes, const char *what, bool optional = false) {
+  uint32_t previous = HIP_BUDGET_CATEGORIES;
+  if (optional)
+    previous = hipdnn_ep_budget_category(HIP_BUDGET_OPTIONAL);
   void *dst = nullptr;
-  if (hipMalloc(&dst, bytes) != hipSuccess) {
+  const auto status = hipMalloc(&dst, bytes);
+  if (optional)
+    hipdnn_ep_budget_category(previous);
+  if (status != hipSuccess) {
     (void)hipGetLastError();
-    hipdnn_ep_state_release_device_bytes(bytes);
     if (!optional) {
       fprintf(stderr, "matmul_nbits: hipMalloc(%zu) for %s failed\n", bytes,
               what);
@@ -70,11 +101,6 @@ void *alloc_cache_entry(RuntimeState *state, size_t bytes, const char *what,
     return nullptr;
   }
   return dst;
-}
-
-void free_cache_entry(const std::pair<void *, size_t> &entry) {
-  hipFree(entry.first);
-  hipdnn_ep_state_release_device_bytes(entry.second);
 }
 
 } // namespace
@@ -86,9 +112,9 @@ namespace hipdnn_ep_real {
 // down.
 ZpUnpackCache::~ZpUnpackCache() {
   for (auto &[k, v] : u8)
-    free_cache_entry(v);
+    hipFree(v.first);
   for (auto &[k, v] : fp16)
-    free_cache_entry(v);
+    hipFree(v.first);
 }
 
 // Lazily create the per-session ZpUnpackCache owned by RuntimeState (used by
@@ -103,9 +129,8 @@ ZpUnpackCache *get_or_create_zp_cache(RuntimeState *state) {
 // Returns the cached u8 buffer for `zp_packed`, or unpacks into a freshly
 // allocated buffer on miss. Returns nullptr when the device budget refuses the
 // buffer or hipMalloc fails.
-const void *lookup_or_unpack_zp_u8(ZpUnpackCache &cache, RuntimeState *state,
-                                   void *stream, const void *zp_packed, int N,
-                                   int groups_k) {
+const void *lookup_or_unpack_zp_u8(ZpUnpackCache &cache, void *stream,
+                                   const void *zp_packed, int N, int groups_k) {
   const size_t need = static_cast<size_t>(N) * static_cast<size_t>(groups_k);
 
   std::lock_guard<std::mutex> lock(cache.mu);
@@ -115,7 +140,7 @@ const void *lookup_or_unpack_zp_u8(ZpUnpackCache &cache, RuntimeState *state,
 
   // Miss (or cached buffer too small for an unexpected re-shape on the same
   // pointer — shouldn't happen for stable model constants, but guard it).
-  void *dst = alloc_cache_entry(state, need, "zp_u8 cache");
+  void *dst = alloc_cache_entry(need, "zp_u8 cache");
   if (!dst) {
     return nullptr;
   }
@@ -123,7 +148,7 @@ const void *lookup_or_unpack_zp_u8(ZpUnpackCache &cache, RuntimeState *state,
 
   if (it != cache.u8.end()) {
     // Replace the undersized entry. Free the stale buffer.
-    free_cache_entry(it->second);
+    hipFree(it->second.first);
     it->second = {dst, need};
   } else {
     cache.u8.emplace(zp_packed, std::make_pair(dst, need));
@@ -135,8 +160,7 @@ const void *lookup_or_unpack_zp_u8(ZpUnpackCache &cache, RuntimeState *state,
 // one uint8 per group. Same pointer-keyed cache as the nibble path — a given
 // zero_points pointer is either 2-bit or 4-bit packed for the life of the
 // session, so keying by pointer keeps the two unambiguous.
-const void *lookup_or_unpack_zp_u8_2bit(ZpUnpackCache &cache,
-                                        RuntimeState *state, void *stream,
+const void *lookup_or_unpack_zp_u8_2bit(ZpUnpackCache &cache, void *stream,
                                         const void *zp_packed, int N,
                                         int groups_k) {
   const size_t need = static_cast<size_t>(N) * static_cast<size_t>(groups_k);
@@ -146,14 +170,14 @@ const void *lookup_or_unpack_zp_u8_2bit(ZpUnpackCache &cache,
   if (it != cache.u8.end() && it->second.second >= need)
     return it->second.first;
 
-  void *dst = alloc_cache_entry(state, need, "zp_u8 (2-bit) cache");
+  void *dst = alloc_cache_entry(need, "zp_u8 (2-bit) cache");
   if (!dst) {
     return nullptr;
   }
   hip_matmul_nbits_unpack_zp_u8_2bit(stream, zp_packed, dst, N, groups_k);
 
   if (it != cache.u8.end()) {
-    free_cache_entry(it->second);
+    hipFree(it->second.first);
     it->second = {dst, need};
   } else {
     cache.u8.emplace(zp_packed, std::make_pair(dst, need));
@@ -165,8 +189,7 @@ const void *lookup_or_unpack_zp_u8_2bit(ZpUnpackCache &cache,
 // stream to one uint8 per group. Shares the pointer-keyed cache with the
 // nibble/2-bit paths (a given zero_points pointer has a single packing for
 // the life of the session).
-const void *lookup_or_unpack_zp_u8_3bit(ZpUnpackCache &cache,
-                                        RuntimeState *state, void *stream,
+const void *lookup_or_unpack_zp_u8_3bit(ZpUnpackCache &cache, void *stream,
                                         const void *zp_packed, int N,
                                         int groups_k) {
   const size_t need = static_cast<size_t>(N) * static_cast<size_t>(groups_k);
@@ -176,14 +199,14 @@ const void *lookup_or_unpack_zp_u8_3bit(ZpUnpackCache &cache,
   if (it != cache.u8.end() && it->second.second >= need)
     return it->second.first;
 
-  void *dst = alloc_cache_entry(state, need, "zp_u8 (3-bit) cache");
+  void *dst = alloc_cache_entry(need, "zp_u8 (3-bit) cache");
   if (!dst) {
     return nullptr;
   }
   hip_matmul_nbits_unpack_zp_u8_3bit(stream, zp_packed, dst, N, groups_k);
 
   if (it != cache.u8.end()) {
-    free_cache_entry(it->second);
+    hipFree(it->second.first);
     it->second = {dst, need};
   } else {
     cache.u8.emplace(zp_packed, std::make_pair(dst, need));
@@ -191,9 +214,9 @@ const void *lookup_or_unpack_zp_u8_3bit(ZpUnpackCache &cache,
   return dst;
 }
 
-const void *lookup_or_convert_zp_fp16(ZpUnpackCache &cache, RuntimeState *state,
-                                      void *stream, const void *zp_packed,
-                                      int N, int groups_k) {
+const void *lookup_or_convert_zp_fp16(ZpUnpackCache &cache, void *stream,
+                                      const void *zp_packed, int N,
+                                      int groups_k) {
   const size_t need =
       static_cast<size_t>(N) * static_cast<size_t>(groups_k) * sizeof(__fp16);
 
@@ -202,14 +225,14 @@ const void *lookup_or_convert_zp_fp16(ZpUnpackCache &cache, RuntimeState *state,
   if (it != cache.fp16.end() && it->second.second >= need)
     return it->second.first;
 
-  void *dst = alloc_cache_entry(state, need, "zp_fp16 cache");
+  void *dst = alloc_cache_entry(need, "zp_fp16 cache");
   if (!dst) {
     return nullptr;
   }
   hip_matmul_nbits_convert_zp_fp16(stream, zp_packed, dst, N, groups_k);
 
   if (it != cache.fp16.end()) {
-    free_cache_entry(it->second);
+    hipFree(it->second.first);
     it->second = {dst, need};
   } else {
     cache.fp16.emplace(zp_packed, std::make_pair(dst, need));
@@ -266,9 +289,9 @@ struct MatmulNbitsState : OpStateT<MatmulNbitsState> {
 
   ~MatmulNbitsState() {
     for (auto &[k, v] : b_fp16)
-      free_cache_entry(v);
+      hipFree(v.first);
     for (auto &[k, v] : scale_fp16)
-      free_cache_entry(v);
+      hipFree(v.first);
   }
 };
 
@@ -354,9 +377,8 @@ static bool padRowDevice() {
 // Returns the cached row-major fp16 [N,K] dequant of `B`, dequantizing on the
 // first use for this weight pointer. Returns nullptr when the device budget
 // refuses the buffer or hipMalloc fails.
-const void *get_or_dequant_b_fp16(MatmulNbitsState *mst, RuntimeState *state,
-                                  void *stream, const void *B,
-                                  const void *scales_fp16,
+const void *get_or_dequant_b_fp16(MatmulNbitsState *mst, void *stream,
+                                  const void *B, const void *scales_fp16,
                                   const void *zeros_fp16, int N, int K,
                                   int group_size) {
   const size_t bytes =
@@ -367,7 +389,7 @@ const void *get_or_dequant_b_fp16(MatmulNbitsState *mst, RuntimeState *state,
   if (it != mst->b_fp16.end() && it->second.second >= bytes)
     return it->second.first;
 
-  void *dst = alloc_cache_entry(state, bytes, "fp16 B cache", true);
+  void *dst = alloc_cache_entry(bytes, "fp16 B cache", true);
   if (!dst) {
     return nullptr;
   }
@@ -375,7 +397,7 @@ const void *get_or_dequant_b_fp16(MatmulNbitsState *mst, RuntimeState *state,
                                   group_size);
 
   if (it != mst->b_fp16.end()) {
-    free_cache_entry(it->second);
+    hipFree(it->second.first);
     it->second = {dst, bytes};
   } else {
     mst->b_fp16.emplace(B, std::make_pair(dst, bytes));
@@ -388,8 +410,7 @@ const void *get_or_dequant_b_fp16(MatmulNbitsState *mst, RuntimeState *state,
 // constants, so the conversion cost is a one-time hit per session (mirrors
 // get_or_dequant_b_fp16 above). Returns nullptr when the device budget refuses
 // the buffer or hipMalloc fails.
-const void *lookup_or_convert_scale_fp16(MatmulNbitsState *mst,
-                                         RuntimeState *state, void *stream,
+const void *lookup_or_convert_scale_fp16(MatmulNbitsState *mst, void *stream,
                                          const void *scales_fp32,
                                          int64_t n_elems) {
   const size_t bytes = static_cast<size_t>(n_elems) * sizeof(__fp16);
@@ -399,7 +420,7 @@ const void *lookup_or_convert_scale_fp16(MatmulNbitsState *mst,
   if (it != mst->scale_fp16.end() && it->second.second >= bytes)
     return it->second.first;
 
-  void *dst = alloc_cache_entry(state, bytes, "fp32->fp16 scale cache");
+  void *dst = alloc_cache_entry(bytes, "fp32->fp16 scale cache");
   if (!dst) {
     return nullptr;
   }
@@ -407,7 +428,7 @@ const void *lookup_or_convert_scale_fp16(MatmulNbitsState *mst,
                                               n_elems);
 
   if (it != mst->scale_fp16.end()) {
-    free_cache_entry(it->second);
+    hipFree(it->second.first);
     it->second = {dst, bytes};
   } else {
     mst->scale_fp16.emplace(scales_fp32, std::make_pair(dst, bytes));
@@ -680,13 +701,18 @@ int wrap_matmul_nbits_hc_pre_mix(
   // tie at 1024 rows (0.53 ms), the pair is faster below, and the fused kernel
   // wins from there (0.69 vs 0.88 ms at 1536, 5.2 vs 9.0 ms at 18397).
   constexpr int64_t kFusedMinRows = 1024;
+  const auto gate_bytes = nbits::gate(rows, N, elem_size).bytes;
+  const auto dequantBytes = nbits::gateWeights(N, K).bytes;
+  if (gate_bytes == UINT64_MAX)
+    return HIPDNN_EP_ERR_GPU_ALLOC_FAILED;
   if (bits == 4 && elem_size == 2 && scale_elem_size == 2 && branches == 4 &&
       rows >= kFusedMinRows && rows <= INT32_MAX && hidden <= INT32_MAX &&
-      K <= INT32_MAX && block_size <= INT32_MAX) {
-    const size_t dequantBytes =
-        static_cast<size_t>(N) * static_cast<size_t>(K) * sizeof(uint16_t);
-    if (hipdnn_ep_state_ensure_hc_gate_scratch(state, dequantBytes) != 0)
-      return -1;
+      K <= INT32_MAX && block_size <= INT32_MAX &&
+      (dequantBytes <= gate_bytes ||
+       dequantBytes <= state->hc_gate_scratch_size || !hasBudget())) {
+    if (int status =
+            hipdnn_ep_state_ensure_hc_gate_scratch(state, dequantBytes))
+      return status;
     int rc = hip_matmul_nbits_u4_hc_pre_mix(
         hipdnn_ep_state_get_stream(state), static_cast<int>(rows),
         static_cast<int>(hidden), static_cast<int>(K),
@@ -700,10 +726,8 @@ int wrap_matmul_nbits_hc_pre_mix(
       return rc;
   }
 
-  const size_t gate_bytes = static_cast<size_t>(rows) * static_cast<size_t>(N) *
-                            static_cast<size_t>(elem_size);
-  if (hipdnn_ep_state_ensure_hc_gate_scratch(state, gate_bytes) != 0)
-    return -1;
+  if (int status = hipdnn_ep_state_ensure_hc_gate_scratch(state, gate_bytes))
+    return status;
   void *gate = hipdnn_ep_state_get_hc_gate_scratch(state);
   int rc = wrap_matmul_nbits(state, op_state_slot, A, B, scales, nullptr,
                              nullptr, nullptr, gate, rows, N, K,
@@ -734,6 +758,7 @@ int wrap_matmul_nbits(RuntimeState *state, int op_state_slot, const void *A,
         return std::string(b);
       },
       state);
+  NativeWorkspace workspace(state);
   return run_matmul_nbits(state, op_state_slot, A, B, scales, zero_points,
                           g_idx, bias, output, M, N, K, batch_count, bits,
                           block_size, elem_size, zp_elem_size, scale_elem_size);
@@ -795,7 +820,7 @@ int run_matmul_nbits(RuntimeState *state, int op_state_slot, const void *A,
     }
     const int64_t ngk = (K + block_size - 1) / block_size;
     const void *scales_fp16 =
-        lookup_or_convert_scale_fp16(mst, state, stream, scales, N * ngk);
+        lookup_or_convert_scale_fp16(mst, stream, scales, N * ngk);
     if (!scales_fp16)
       return -1;
     scales = scales_fp16;
@@ -835,13 +860,12 @@ int run_matmul_nbits(RuntimeState *state, int op_state_slot, const void *A,
     pre_zp_u8 =
         (bits == 2)
             ? hipdnn_ep_real::lookup_or_unpack_zp_u8_2bit(
-                  mst->zp, state, stream, zero_points, static_cast<int>(N), ngk)
+                  mst->zp, stream, zero_points, static_cast<int>(N), ngk)
         : (bits == 3)
             ? hipdnn_ep_real::lookup_or_unpack_zp_u8_3bit(
-                  mst->zp, state, stream, zero_points, static_cast<int>(N), ngk)
-            : hipdnn_ep_real::lookup_or_unpack_zp_u8(mst->zp, state, stream,
-                                                     zero_points,
-                                                     static_cast<int>(N), ngk);
+                  mst->zp, stream, zero_points, static_cast<int>(N), ngk)
+            : hipdnn_ep_real::lookup_or_unpack_zp_u8(
+                  mst->zp, stream, zero_points, static_cast<int>(N), ngk);
     if (!pre_zp_u8)
       return -1;
     // Every M>1 bits=4 path consumes the FP16 zero_points, not the uint8 one:
@@ -859,7 +883,7 @@ int run_matmul_nbits(RuntimeState *state, int op_state_slot, const void *A,
     // stays scoped to bits=4.
     if (bits == 4 && batch_count == 1 && M > 1) {
       pre_zp_fp16 = hipdnn_ep_real::lookup_or_convert_zp_fp16(
-          mst->zp, state, stream, zero_points, static_cast<int>(N), ngk);
+          mst->zp, stream, zero_points, static_cast<int>(N), ngk);
       if (!pre_zp_fp16)
         return -1;
     }
@@ -901,14 +925,11 @@ int run_matmul_nbits(RuntimeState *state, int op_state_slot, const void *A,
       M <= hipdnn_ep_matmul_dp4a_max_m() && batch_count == 1 && bits == 4 &&
       block_size > 0 && (K % 32 == 0) && elem_size == 2 &&
       (!zero_points || (zp_elem_size == 1 && pre_zp_u8) || zp_elem_size == 2)) {
-    const size_t k_blocks =
-        static_cast<size_t>((K + block_size - 1) / block_size);
-    // a_qb at offset 0 (M*K bytes, hipMalloc base is over-aligned); a_scale
-    // after a 64-byte-rounded gap so its float reads stay naturally aligned.
-    const size_t a_qb_bytes = static_cast<size_t>(M) * static_cast<size_t>(K);
-    const size_t scale_off = (a_qb_bytes + 63) & ~static_cast<size_t>(63);
-    const size_t need =
-        scale_off + static_cast<size_t>(M) * k_blocks * sizeof(float);
+    const auto layout = nbits::quantizedRows(M, K, block_size);
+    const size_t scale_off = layout.scales;
+    const size_t need = layout.bytes;
+    if (need == UINT64_MAX)
+      return HIPDNN_EP_ERR_GPU_ALLOC_FAILED;
     if (hipdnn_ep_state_ensure_matmul_dp4a_scratch(state, need) == 0) {
       char *base =
           static_cast<char *>(hipdnn_ep_state_get_matmul_dp4a_scratch(state));
@@ -937,8 +958,9 @@ int run_matmul_nbits(RuntimeState *state, int op_state_slot, const void *A,
   // hipBLASLt fp16 GEMM (MFMA). The kernel library's WMMA prefill path is
   // wave32-only, so on wave64 a large-M GEMM would otherwise hit the naive
   // fallback. Only int4 fp16 GEMM shapes (batch==1, K%32==0, M>=16) qualify.
-  if (hipdnn_device_is_wave64() && bits == 4 && batch_count == 1 &&
-      (K % 32 == 0) && M >= 16 && elem_size == 2 && block_size > 0) {
+  if (!hasBudget() && hipdnn_device_is_wave64() && bits == 4 &&
+      batch_count == 1 && (K % 32 == 0) && M >= 16 && elem_size == 2 &&
+      block_size > 0) {
     const void *zeros_fp16 = nullptr;
     bool zeros_ok = true;
     if (zero_points) {
@@ -955,7 +977,7 @@ int run_matmul_nbits(RuntimeState *state, int op_state_slot, const void *A,
           MatmulNbitsState::get_op_state(state, op_state_slot);
       if (mst) {
         const void *b_fp16 = get_or_dequant_b_fp16(
-            mst, state, stream, B, scales, zeros_fp16, static_cast<int>(N),
+            mst, stream, B, scales, zeros_fp16, static_cast<int>(N),
             static_cast<int>(K), static_cast<int>(block_size));
         if (b_fp16) {
           result = matmul_nbits_prefill_hipblaslt(mst, state, A, b_fp16, bias,
@@ -1015,9 +1037,14 @@ int run_matmul_nbits(RuntimeState *state, int op_state_slot, const void *A,
     }
   }
 
-  HIP_CHECK(hip_matmul_nbits(stream, A, B, scales, zero_points, bias, output, M,
-                             N, K, batch_count, bits, block_size, elem_size,
-                             zp_elem_size, pre_zp_u8, pre_zp_fp16));
+  {
+    int status = hip_matmul_nbits(
+        stream, A, B, scales, zero_points, bias, output, M, N, K, batch_count,
+        bits, block_size, elem_size, zp_elem_size, pre_zp_u8, pre_zp_fp16);
+    if (status == static_cast<int>(hipErrorOutOfMemory))
+      return HIPDNN_EP_ERR_GPU_ALLOC_FAILED;
+    HIP_CHECK(status);
+  }
 
 cleanup:
   return result;
@@ -1054,6 +1081,7 @@ int wrap_matmul_nbits_group(
       },
       state);
 
+  NativeWorkspace workspace(state);
   const bool silu = (epilogue == HIP_MATMUL_GROUP_EPI_SILU_MUL);
   if (!state || !A || nseg < 1 || nseg > HIP_MATMUL_GROUP_MAX_SEGMENTS ||
       (epilogue != HIP_MATMUL_GROUP_EPI_CONCAT && !silu) ||
@@ -1110,7 +1138,7 @@ int wrap_matmul_nbits_group(
     const int ngk = static_cast<int>(K / block_size);
     for (int64_t s = 0; zp_ready && s < nseg; ++s) {
       zp_u8[s] = hipdnn_ep_real::lookup_or_unpack_zp_u8(
-          mst->zp, state, stream, Zs[s], static_cast<int>(Ns[s]), ngk);
+          mst->zp, stream, Zs[s], static_cast<int>(Ns[s]), ngk);
       zp_ready = zp_u8[s] != nullptr;
     }
   }
@@ -1141,11 +1169,11 @@ int wrap_matmul_nbits_group(
       RUNTIME_DEBUG_LOG(
           "[REAL] matmul_nbits_group dp4a rc=%d, running per segment\n", rc);
     }
-    const size_t k_blocks =
-        static_cast<size_t>((K + block_size - 1) / block_size);
-    const size_t scale_off =
-        (static_cast<size_t>(K) + 63) & ~static_cast<size_t>(63);
-    const size_t need = scale_off + k_blocks * sizeof(float);
+    const auto layout = nbits::quantizedRows(1, K, block_size);
+    const size_t scale_off = layout.scales;
+    const size_t need = layout.bytes;
+    if (need == UINT64_MAX)
+      return HIPDNN_EP_ERR_GPU_ALLOC_FAILED;
     if (hipdnn_ep_state_ensure_matmul_dp4a_scratch(state, need) == 0) {
       char *base =
           static_cast<char *>(hipdnn_ep_state_get_matmul_dp4a_scratch(state));
@@ -1171,11 +1199,11 @@ int wrap_matmul_nbits_group(
   if (rows_kernel && zp_ready) {
     // Same scratch layout as run_matmul_nbits: a_qb at offset 0 (M*K bytes),
     // a_scale after a 64-byte-rounded gap.
-    const size_t k_blocks = static_cast<size_t>(K / block_size);
-    const size_t a_qb_bytes = static_cast<size_t>(M) * static_cast<size_t>(K);
-    const size_t scale_off = (a_qb_bytes + 63) & ~static_cast<size_t>(63);
-    const size_t need =
-        scale_off + static_cast<size_t>(M) * k_blocks * sizeof(float);
+    const auto layout = nbits::quantizedRows(M, K, block_size);
+    const size_t scale_off = layout.scales;
+    const size_t need = layout.bytes;
+    if (need == UINT64_MAX)
+      return HIPDNN_EP_ERR_GPU_ALLOC_FAILED;
     if (hipdnn_ep_state_ensure_matmul_dp4a_scratch(state, need) == 0) {
       char *base =
           static_cast<char *>(hipdnn_ep_state_get_matmul_dp4a_scratch(state));
@@ -1214,8 +1242,10 @@ int wrap_matmul_nbits_group(
           continues(s)) {
         const int64_t n = Ns[s] + Ns[s + 1];
         void *both = nullptr;
-        if (hipdnn_ep_state_ensure_matmul_group_scratch(
-                state, static_cast<size_t>(M * n * elem_size)) == 0)
+        const auto need = nbits::projection(M, n, elem_size).bytes;
+        if (need != UINT64_MAX &&
+            (need <= state->matmul_group_scratch_size || !hasBudget()) &&
+            hipdnn_ep_state_ensure_matmul_group_scratch(state, need) == 0)
           both = hipdnn_ep_state_get_matmul_group_scratch(state);
         if (both &&
             run_matmul_nbits(state, op_state_slot, A, Bs[s], Ss[s], nullptr,
@@ -1243,10 +1273,14 @@ int wrap_matmul_nbits_group(
 
   // The gate projection goes straight into out0 and the SiLU*mul runs in
   // place, so only the up projection needs scratch.
+  const auto upLayout =
+      nbits::projection(nbits::product(batch_count, M), N0, 2);
+  if (upLayout.bytes == UINT64_MAX)
+    return HIPDNN_EP_ERR_GPU_ALLOC_FAILED;
   const int64_t n = batch_count * M * N0;
-  if (hipdnn_ep_state_ensure_matmul_group_scratch(
-          state, static_cast<size_t>(n) * 2) != 0)
-    return -1;
+  if (int status =
+          hipdnn_ep_state_ensure_matmul_group_scratch(state, upLayout.bytes))
+    return status;
   void *up = hipdnn_ep_state_get_matmul_group_scratch(state);
   void *proj[2] = {out0, up};
   for (int s = 0; s < 2; ++s) {

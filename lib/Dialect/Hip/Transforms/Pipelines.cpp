@@ -439,6 +439,9 @@ void mlir::hip::buildOnnxToHipPipelineTail(
   if (options.resolvePoolDomainConflicts)
     pm.addPass(mlir::hip::createResolvePoolDomainConflictsPass());
 
+  // Use the final pool IDs before inserting host workspace queries.
+  pm.addPass(mlir::hip::createPlanPrefillWorkspacePass());
+
   // hip-pool-allocs records each function's pool summary on that function (a
   // function pass may not write the module that sibling threads share). Copy
   // @main_graph's summary onto the module, where hip-generate-interface reads
