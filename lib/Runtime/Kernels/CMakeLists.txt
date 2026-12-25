@@ -180,6 +180,7 @@ set(_ggml_kernel_sources
     hip/strided_gather/strided_gather_kernel.hip
     hip/prefetch/prefetch_kernel.hip
     hip/ssm_scan/ssm_scan_kernel.hip
+    hip/token_major_gqa/token_major_gqa_decode.hip
     hip/token_major_gqa/token_major_gqa_kernel.hip
     hip/token_major_gqa/token_major_gqa_plan.hip
     hip/token_major_gqa/token_major_gqa_tile.hip
