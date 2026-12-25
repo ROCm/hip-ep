@@ -148,7 +148,7 @@ def _make_matmul_nbits_model(
 
     ``fp32``: when True, X/Y and the scales initializer are fp32 instead of
     fp16 (ONNX MatMulNBits allows either dtype for scales, independent of the
-    packed-weight dtype -- e.g. the PSU_MF_LORA lm_head submodel uses fp32
+    packed-weight dtype -- e.g. an fp32 lm_head submodel uses fp32
     activations with fp32 scales). Regression coverage for the bug where the
     HIP EP always read `scales` as raw fp16 regardless of its actual dtype,
     producing NaN/Inf logits for fp32-scale models.
@@ -287,17 +287,55 @@ class TestMatMulNBits:
         assert np.isfinite(actual[0]).all()
         compare_outputs(actual, expected, atol=1e-2, rtol=1e-2)
 
+    @pytest.mark.parametrize("explicit_zp", [False, True])
+    @pytest.mark.parametrize(
+        "seq_len,K,N,block_size",
+        [
+            (256, 512, 2048, 32),
+            (256, 8192, 256, 32),
+            (1024, 2048, 512, 32),
+            (300, 1024, 1024, 128),
+        ],
+    )
+    def test_matmul_nbits_long_prefill(
+        self, model_runner, seq_len, K, N, block_size, explicit_zp
+    ):
+        """Long prefill (M >= 256, N >= 256) through the WMMA prefill kernels.
+
+        Covers a narrow-N, large-K shape, a square-ish shape, and a
+        non-default block size, each with and without explicit zero points.
+        """
+        zp = None
+        if explicit_zp:
+            zp = (
+                np.random.default_rng(7)
+                .integers(0, 16, [N, K // block_size])
+                .astype(np.float16)
+            )
+        model = _make_matmul_nbits_model(
+            1,
+            seq_len,
+            K,
+            N,
+            scale_range=(-0.02, 0.02),
+            block_size=block_size,
+            zero_points=zp,
+        )
+        x = np.random.default_rng(99).uniform(-1, 1, [1, seq_len, K])
+        actual, expected = model_runner.run_sample(model, [x.astype(np.float16)])
+        assert np.isfinite(actual[0]).all()
+        compare_outputs(actual, expected, atol=5e-2, rtol=1e-2, cos_threshold=0.999)
+
     @pytest.mark.parametrize("seq_len", [1, 8, 64])
     def test_matmul_nbits_fp32_activation_fp32_scale(self, model_runner, seq_len):
-        """fp32 activation + fp32 scale (PSU_MF_LORA lm_head shape/dtype).
+        """fp32 activation + fp32 scale (lm_head shape/dtype).
 
         Regression test: ONNX MatMulNBits allows `scales` to be fp16 or fp32
         independent of the packed-weight dtype. The HIP EP used to always
         read `scales` as raw fp16 regardless of its declared dtype, so a
-        fp32-scale model (e.g. PSU_MF_LORA_lm_head.onnx: fp32 hidden states,
-        fp32 scales, K=2048, N=200029, bits=4, block_size=32) produced
-        NaN/Inf logits on GPU while the CPU EP was correct. Uses a smaller N
-        than the real model to keep the test fast.
+        fp32-scale model (fp32 hidden states, fp32 scales, K=2048, N=200029,
+        bits=4, block_size=32) produced NaN/Inf logits on GPU while the CPU EP
+        was correct. Uses a smaller N than the real model to keep the test fast.
         """
         K, N = 64, 256
         model = _make_matmul_nbits_model(
