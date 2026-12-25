@@ -77,6 +77,24 @@ int SizeClassIndex(size_t size) noexcept {
 
 constexpr size_t kPageSize = 4096;
 
+// Larger GPU -> pageable CPU copies go straight to the driver instead of
+// pinning a bounce buffer of their size for the rest of the process.
+constexpr size_t kMaxPinnedStagingBytes = size_t{64} << 20;
+
+// Whether HIP allocated `ptr` as device memory, whatever its OrtMemoryInfo
+// says. onnxruntime-genai wraps slices of a device tensor with a CPU memory
+// info when it runs a vision model image by image. HIP does not track pageable
+// host memory, so a failed query means "not device memory".
+bool IsHipDeviceMemory(const void *ptr) noexcept {
+  unsigned int memory_type = 0;
+  if (hipPointerGetAttribute(&memory_type, HIP_POINTER_ATTRIBUTE_MEMORY_TYPE,
+                             const_cast<void *>(ptr)) != hipSuccess) {
+    (void)hipGetLastError();
+    return false;
+  }
+  return memory_type == static_cast<unsigned int>(hipMemoryTypeDevice);
+}
+
 // Capacity for a large request that is growing. The 1/32 headroom is the
 // reuse span: a KV tensor that is 64 MiB at a 16 K context grows 4096 bytes
 // per token, so one capacity covers the next 512 tokens. It matches the
@@ -494,6 +512,41 @@ HipDataTransferImpl::HipDataTransferImpl(const OrtApi &ort_api_in)
   Release = ReleaseImpl;
 }
 
+HipDataTransferImpl::~HipDataTransferImpl() {
+  if (staging_) {
+    (void)hipHostFree(staging_);
+  }
+}
+
+bool HipDataTransferImpl::CopyToPageableHost(void *dst, const void *src,
+                                             size_t bytes,
+                                             ihipStream_t *hip_stream,
+                                             int *hip_error) noexcept {
+  std::lock_guard<std::mutex> lk(staging_mutex_);
+  if (bytes > staging_bytes_) {
+    void *grown = nullptr;
+    if (hipHostMalloc(&grown, bytes, hipHostMallocDefault) != hipSuccess) {
+      (void)hipGetLastError();
+      return false;
+    }
+    if (staging_) {
+      (void)hipHostFree(staging_);
+    }
+    staging_ = grown;
+    staging_bytes_ = bytes;
+  }
+  hipError_t err =
+      hipMemcpyAsync(staging_, src, bytes, hipMemcpyDeviceToHost, hip_stream);
+  if (err == hipSuccess) {
+    err = hipStreamSynchronize(hip_stream);
+  }
+  if (err == hipSuccess) {
+    std::memcpy(dst, staging_, bytes);
+  }
+  *hip_error = static_cast<int>(err);
+  return true;
+}
+
 bool HipDataTransferImpl::CanCopyImpl(
     const OrtDataTransferImpl *this_ptr,
     const OrtMemoryDevice *src_memory_device,
@@ -614,12 +667,28 @@ OrtStatus *HipDataTransferImpl::CopyTensorsImpl(OrtDataTransferImpl *this_ptr,
         }
       }
     } else if (src_is_gpu_default) {
-      // GPU -> CPU (always blocking)
-      if (hip_stream) {
+      // GPU -> CPU (always blocking). The driver stages a pageable
+      // destination through its own bounce buffers, which costs far more per
+      // copy than a DMA into a reusable pinned buffer plus a host memcpy.
+      // The host memcpy faults on device memory, so a destination mislabelled
+      // as CPU must take the driver copy, which resolves the real address.
+      const bool dst_is_device = IsHipDeviceMemory(dst_data);
+      int staged_err = hipSuccess;
+      if (!dst_is_device &&
+          dst_mem_type != OrtDeviceMemoryType_HOST_ACCESSIBLE &&
+          bytes <= kMaxPinnedStagingBytes &&
+          impl.CopyToPageableHost(dst_data, src_data, bytes, hip_stream,
+                                  &staged_err)) {
+        err = static_cast<hipError_t>(staged_err);
+      } else if (hip_stream) {
         err = hipMemcpyAsync(dst_data, src_data, bytes, hipMemcpyDeviceToHost,
                              hip_stream);
       } else {
         err = hipMemcpy(dst_data, src_data, bytes, hipMemcpyDeviceToHost);
+      }
+      // The driver blocks for a pageable destination but not for a device one.
+      if (dst_is_device && err == hipSuccess) {
+        err = hipStreamSynchronize(hip_stream);
       }
     } else {
       // CPU/host-accessible <-> CPU/host-accessible: plain memcpy.
