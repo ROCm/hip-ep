@@ -214,7 +214,7 @@ bool isAttentionAnchor(Operation *op) {
 
 bool isQuantizedAnchor(Operation *op) {
   return isa<QuantConvOp, QuantMatmulOp, QLinearConvOp, QLinearMatMulOp>(op) ||
-         (isa<ConvOp>(op) && isPlannedQLinear(op));
+         (isa<ConvOp, MatmulOp, GemmOp>(op) && isPlannedQLinear(op));
 }
 
 // A QLinearAdd's constant operand is a dequantize of inline scalars, and a

@@ -1475,20 +1475,28 @@ LogicalResult QuantMatmulOp::verify() {
   auto bType = dyn_cast<ShapedType>(getB().getType());
   auto outputType = dyn_cast<ShapedType>(getOutput().getType());
   if (!aType || !bType || !outputType || !aType.hasRank() || !bType.hasRank() ||
-      !outputType.hasRank() || aType.getRank() != 2 || bType.getRank() != 2 ||
-      outputType.getRank() != 2)
-    return emitOpError("a, b, and output must be rank 2");
+      !outputType.hasRank() || aType.getRank() < 2 || aType.getRank() > 4 ||
+      bType.getRank() != aType.getRank() ||
+      outputType.getRank() != aType.getRank())
+    return emitOpError("a, b, and output must have the same rank, 2 to 4");
   if (!isAnchorByte(aType.getElementType()))
     return emitOpError("a must be i8 or ui8");
   if (!bType.getElementType().isSignlessInteger(8))
     return emitOpError("b must be i8");
   if (!outputType.getElementType().isSignlessInteger(32))
     return emitOpError("output must be i32");
-  if (!extentsAgree(bType.getDimSize(0), aType.getDimSize(1)))
+  int64_t rank = aType.getRank();
+  if (!extentsAgree(bType.getDimSize(rank - 2), aType.getDimSize(rank - 1)))
     return emitOpError("b rows must equal a columns");
-  if (!extentsAgree(outputType.getDimSize(0), aType.getDimSize(0)) ||
-      !extentsAgree(outputType.getDimSize(1), bType.getDimSize(1)))
-    return emitOpError("output shape must be [M, N]");
+  if (!extentsAgree(outputType.getDimSize(rank - 2),
+                    aType.getDimSize(rank - 2)) ||
+      !extentsAgree(outputType.getDimSize(rank - 1),
+                    bType.getDimSize(rank - 1)))
+    return emitOpError(
+        "output shape must be [M, N], after the batch dimensions");
+  for (int64_t i : llvm::seq<int64_t>(rank - 2))
+    if (!staticDimsAgree({aType, bType, outputType}, i))
+      return emitOpError("batch dimensions must agree");
   return success();
 }
 

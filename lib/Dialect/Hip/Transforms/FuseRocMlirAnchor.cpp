@@ -45,6 +45,7 @@ enum class Decomposition {
   QLinearConv,
   QLinearMatMul,
   DequantizedConv,
+  DequantizedMatMul,
   Int4Weights
 };
 
@@ -168,6 +169,8 @@ std::optional<Decomposition> getAnchorKind(Operation *op, bool int4Weights,
     return std::nullopt;
   if (auto conv = dyn_cast<ConvOp>(op); conv && planDequantizedConv(conv))
     return Decomposition::DequantizedConv;
+  if (isa<MatmulOp, GemmOp>(op) && planDequantizedMatMul(op))
+    return Decomposition::DequantizedMatMul;
   auto dps = cast<DestinationStyleOpInterface>(op);
   for (Value input : dps.getDpsInputs()) {
     auto shaped = dyn_cast<ShapedType>(input.getType());
@@ -184,13 +187,18 @@ std::optional<Decomposition> getAnchorKind(Operation *op, bool int4Weights,
 }
 
 // The activation operands a prologue may feed, as the anchor reads them once
-// it is decomposed: a convolution of dequantizes reads the integer input.
+// it is decomposed: a convolution or matmul of dequantizes reads the integer
+// input.
 SmallVector<std::pair<Value, bool>> getPrologueRoots(Operation *anchor,
                                                      Decomposition kind) {
   if (kind == Decomposition::DequantizedConv) {
     std::optional<DequantizedConvPlan> plan =
         planDequantizedConv(cast<ConvOp>(anchor));
     return {{plan->input, true}, {plan->weights, false}};
+  }
+  if (kind == Decomposition::DequantizedMatMul) {
+    std::optional<DequantizedMatMulPlan> plan = planDequantizedMatMul(anchor);
+    return {{plan->a, true}, {plan->b, false}};
   }
   return getInputRoots(anchor);
 }
@@ -1074,6 +1082,11 @@ private:
         if (auto dequantize = operand.getDefiningOp<DequantizeLinearOp>();
             dequantize && dequantize->hasOneUse())
           readers.insert(dequantize);
+    } else if (plan.kind == Decomposition::DequantizedMatMul) {
+      for (Value operand : plan.anchor->getOperands())
+        if (auto dequantize = operand.getDefiningOp<DequantizeLinearOp>();
+            dequantize && dequantize->hasOneUse())
+          readers.insert(dequantize);
     }
     SmallVector<Value> worklist;
     for (auto [root, allowPointwise] : getPrologueRoots(plan.anchor, plan.kind))
@@ -1382,6 +1395,49 @@ SmallVector<Operation *> decompose(const KernelPlan &plan,
     rewriter.replaceOp(op,
                        emitRequantizeEpilogue(rewriter, loc, matmul.getCtx(),
                                               acc, qplan, matmul.getOutput()));
+  } else if (isa<MatmulOp, GemmOp>(op)) {
+    // Before:
+    //   %da = hip.dequantize_linear ins(%a, %sa) zero_point(%za)
+    //   %db = hip.dequantize_linear ins(%b, %sb) zero_point(%zb) // zb == 0
+    //   %g  = hip.gemm ins(%da, %db, %c) {alpha=1, beta=1, transA=0, transB=1}
+    // After:
+    //   %bt  = hip.transpose ins(%b) {perm = [1, 0]}   // or inline transposedB
+    //   %acc = hip.quant_matmul ins(%a, %bt) -> i32
+    //   %cor = hip.add ins(%acc, %z_corr)              // when a_zp != offset
+    //   %f   = hip.cast ins(%cor) -> f32
+    //   %s   = hip.mul ins(%f, %sa_times_sb)
+    //   %y   = hip.add ins(%s, %bias)                  // when gemm has C
+    DequantizedMatMulPlan mplan = *planDequantizedMatMul(op);
+    Value ctx = op->getOperand(0);
+    auto resultType = cast<RankedTensorType>(op->getResult(0).getType());
+    auto accType = resultType.clone(rewriter.getI32Type());
+    Value b = mplan.b;
+    if (mplan.transposedB) {
+      b = emitConstant(rewriter, loc, mplan.transposedB);
+    } else if (mplan.transB) {
+      // An external weight: the kernel reads this transpose as an input view,
+      // so it stays out of the chain.
+      auto bType = cast<RankedTensorType>(b.getType());
+      auto transposedType = RankedTensorType::get(
+          {bType.getDimSize(1), bType.getDimSize(0)}, bType.getElementType());
+      b = TransposeOp::create(rewriter, loc, ctx, b,
+                              emitTensorEmpty(rewriter, loc, transposedType),
+                              rewriter.getI64ArrayAttr({1, 0}))
+              ->getResult(0);
+      before = b.getDefiningOp();
+    }
+    Value acc =
+        QuantMatmulOp::create(rewriter, loc, TypeRange{accType}, ctx, mplan.a,
+                              b, emitTensorEmpty(rewriter, loc, accType))
+            .getResult(0);
+    Value result = emitScaledAccumulator(rewriter, loc, ctx, acc,
+                                         mplan.correction, mplan.multiplier);
+    if (mplan.bias)
+      result = AddOp::create(rewriter, loc, TypeRange{resultType}, ctx, result,
+                             emitConstant(rewriter, loc, mplan.bias),
+                             emitTensorEmpty(rewriter, loc, resultType))
+                   .getResult(0);
+    rewriter.replaceOp(op, result);
   } else {
     auto conv = cast<ConvOp>(op);
     DequantizedConvPlan dplan = *planDequantizedConv(conv);

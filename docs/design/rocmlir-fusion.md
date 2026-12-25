@@ -279,7 +279,7 @@ every init is a `tensor.empty`:
   mask).
 - A transpose or a static reshape is a view, and a TOSA-lowerable
   per-tensor dequantize or quantize is a dequantize or a quantize. A
-  dequantize that feeds a convolution of dequantizes that
+  dequantize that feeds a convolution, matmul or gemm of dequantizes that
   becomes an integer anchor gets no role, because the anchor pass reads its
   integer operand directly.
 
@@ -352,9 +352,9 @@ slices only.
 ## hip-fuse-rocmlir-anchor
 
 The anchors are `hip.conv`, `hip.matmul`, `hip.gemm`, a `hip.qlinear_conv`
-and a `hip.qlinear_matmul` that can become integer anchors, and a `hip.conv`
-of dequantizes. Such an anchor has static shapes and no i32 input. A
-`hip.multi_head_attention` that `convert-hip-to-tosa` converts and that
+and a `hip.qlinear_matmul` that can become integer anchors, and a `hip.conv`,
+`hip.matmul` or `hip.gemm` of dequantizes. Such an anchor has static shapes
+and no i32 input. A `hip.multi_head_attention` that `convert-hip-to-tosa` converts and that
 `hip-fuse-rocmlir-attention` chose is an anchor too
 (see [Attention in a kernel](#attention-in-a-kernel)); its i32
 `key_padding_mask` is a kernel input. A `hip.rocmlir_attention` (see
@@ -362,6 +362,20 @@ of dequantizes. Such an anchor has static shapes and no i32 input. A
 kind. The pass makes a plan for every anchor
 first, and then outlines the plans. Every anchor goes through the same
 planning steps below.
+
+A `hip.matmul` or `hip.gemm` of dequantizes becomes `hip.quant_matmul` on the
+quantized operands (`planDequantizedMatMul`), as the conv does. The matmul
+has rank 2, or rank 3 or 4 with equal batch dimensions and no broadcast, as in
+attention; a batched matmul has per-tensor scales and no zero-point correction.
+The input is a per-tensor i8 or u8 dequantize with inline parameters, and B an
+i8 dequantize with zero point 0 and inline per-tensor or per-column scales. A
+gemm has alpha = beta = 1, no transA, and a constant C (an f32 constant or a
+dequantize of inline integers). The kernel adds the zero-point correction
+(`-z' * colsum(B)`, so B must then be inline) in i32, scales by
+`a_scale * b_scale`, and adds C in f32. With transB, an inline B is transposed
+at compile time, and any other B by a `hip.transpose` that the kernel reads as
+an input view, because `hip.quant_matmul` has no transB. Anything
+else keeps the float matmul.
 
 ### Input views
 
