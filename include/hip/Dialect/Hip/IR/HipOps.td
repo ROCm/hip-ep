@@ -8603,6 +8603,38 @@ def Hip_ReduceProductOp : Hip_DpsOp_AutoReifyInfer<"reduce_product"> {
   let hasVerifier = 1;
 }
 
+def Hip_SinkhornNormOp : Hip_DpsOp_AutoReifyInfer<"sinkhorn_norm"> {
+  let summary = "Alternating normalization of a 4x4 matrix";
+  let description = [{
+    Adds `epsilon` to the input, then repeatedly normalizes a rank-4 FP16
+    tensor over two alternating axes:
+
+      x = input + epsilon
+      x_next = x / (ReduceSum(x, axis) + epsilon)
+
+    `epsilon_bits` stores the exact IEEE-754 binary16 bit pattern.
+    The leading dimensions are dynamic batch and sequence dimensions. The
+    trailing dimensions are 4x4. `axes` contains the two normalized axes in
+    iteration order, and `iterations` is a compile-time trip count.
+  }];
+
+  let arguments = (ins
+    Hip_ContextType:$ctx,
+    Hip_TensorOrMemRef:$input,
+    Hip_TensorOrMemRef:$output,
+    I64Attr:$epsilon_bits,
+    I64Attr:$iterations,
+    DenseI64ArrayAttr:$axes
+  );
+
+  let assemblyFormat = [{
+    `(` $ctx `)` `ins` `(` $input `:` type($input) `)`
+    `outs` `(` $output `:` type($output) `)`
+    attr-dict (`:` type($result_tensors)^)?
+  }];
+  let hasVerifier = 1;
+}
+
 def Hip_QSigmoidOp : Hip_DpsOp_AutoReifyInfer<"qsigmoid"> {
   let summary = "Quantized Sigmoid with integrated QDQ";
   let description = [{

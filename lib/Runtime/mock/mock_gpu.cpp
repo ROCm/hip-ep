@@ -3500,6 +3500,20 @@ int wrap_reduce_product(RuntimeState *state, void *lhs, void *rhs, void *output,
   return 0;
 }
 
+int wrap_sinkhorn_norm(RuntimeState *state, void *input, void *output,
+                       int64_t batch, int64_t sequence, int64_t epsilon_bits,
+                       int64_t iterations) {
+  (void)input;
+  (void)output;
+  (void)epsilon_bits;
+  if (!state)
+    return -1;
+  MOCK_PRINT("[MOCK] wrap_sinkhorn_norm(batch=%lld, sequence=%lld, "
+             "iterations=%lld)\n",
+             (long long)batch, (long long)sequence, (long long)iterations);
+  return 0;
+}
+
 int wrap_qmatmul(RuntimeState *state, const void *A, const void *B, void *Y,
                  const void *B_scales, const void *B_zero_points, int64_t M,
                  int64_t N, int64_t K, int64_t batch_count,

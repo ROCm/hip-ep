@@ -27,6 +27,7 @@
 #include "hip/Dialect/Hip/IR/HipShapeUtils.h"
 
 #include <cmath>
+#include <cstdint>
 #include <limits>
 
 using namespace mlir;
@@ -1041,6 +1042,51 @@ void ConvTransposeOp::getEffects(
 // ReduceProductOp: ins(lhs, rhs), outs(output)
 // Sum or mean of lhs * rhs along one run of axes
 //===----------------------------------------------------------------------===//
+
+MutableOperandRange SinkhornNormOp::getDpsInitsMutable() {
+  return getOutputMutable();
+}
+
+void SinkhornNormOp::getEffects(
+    SmallVectorImpl<SideEffects::EffectInstance<MemoryEffects::Effect>>
+        &effects) {
+  emitDpsMemoryEffects(getDpsInputOperands(), getDpsInitsMutable(), effects);
+}
+
+LogicalResult SinkhornNormOp::verify() {
+  if (failed(verifyDpsComputeOp(*this, {getInput(), getOutput()},
+                                /*numInits=*/1)))
+    return failure();
+
+  auto inputType = dyn_cast<ShapedType>(getInput().getType());
+  auto outputType = dyn_cast<ShapedType>(getOutput().getType());
+  if (!inputType || !outputType || !inputType.hasRank() ||
+      !outputType.hasRank() || inputType.getRank() != 4 ||
+      outputType.getRank() != 4)
+    return emitOpError("expected rank-4 input and output");
+  if (inputType.getShape() != outputType.getShape() ||
+      inputType.getElementType() != outputType.getElementType() ||
+      !inputType.getElementType().isF16())
+    return emitOpError("expected same-shaped FP16 input and output");
+  if (inputType.getDimSize(2) != 4 || inputType.getDimSize(3) != 4)
+    return emitOpError("expected trailing dimensions 4x4");
+  if (getIterations() <= 0)
+    return emitOpError("iterations must be positive");
+  auto axes = getAxesAttr();
+  if (!axes)
+    return emitOpError("axes must be the alternating pair [2, 3]");
+  ArrayRef<int64_t> axisValues = axes.asArrayRef();
+  if (axisValues.size() != 2 || axisValues[0] != 2 || axisValues[1] != 3)
+    return emitOpError("axes must be the alternating pair [2, 3]");
+  const int64_t epsilonBits = getEpsilonBits();
+  if (epsilonBits < 0 || epsilonBits > 0xffff)
+    return emitOpError("epsilon_bits must fit in a binary16 value");
+  const uint16_t epsilon = static_cast<uint16_t>(epsilonBits);
+  if ((epsilon & 0x8000u) != 0 || (epsilon & 0x7fffu) == 0 ||
+      (epsilon & 0x7c00u) == 0x7c00u)
+    return emitOpError("epsilon_bits must encode a finite positive value");
+  return success();
+}
 
 MutableOperandRange ReduceProductOp::getDpsInitsMutable() {
   return getOutputMutable();
