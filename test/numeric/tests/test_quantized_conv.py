@@ -3,7 +3,7 @@
 # Licensed under the MIT License.
 #
 
-"""DynamicQuantizeLinear and ConvInteger.
+"""DynamicQuantizeLinear, high-rank Q/DQ and ConvInteger.
 
 A reduction of at most 258 accumulates in f32, which is exact for an 8-bit
 dot product. A longer reduction accumulates in i32.
@@ -81,7 +81,92 @@ def _conv_integer_1d(x, w, x_zp, w_zp, *, stride=1, pad=0, group=1):
     )
 
 
+class TestHighRankQdq:
+    @pytest.mark.parametrize(
+        "shape,axis,block_size",
+        [
+            ((1,) + (2,) * 8, 0, 0),
+            ((2,) * 9, -2, 0),
+            ((2,) * 4 + (7,) + (2,) * 4, 4, 3),
+            ((1,) * 8 + (8,), -1, 8),
+        ],
+    )
+    def test_parameter_index(self, model_runner, shape, axis, block_size):
+        # A length-one scale is per-tensor. The other cases exercise a
+        # per-axis scale and a partial last block with nontrivial strides
+        # on both sides of the axis. Vary the parameters across the tensor.
+        params = [shape[axis]]
+        if block_size:
+            params = list(shape)
+            params[axis] = (shape[axis] + block_size - 1) // block_size
+        x = (np.arange(np.prod(shape), dtype=np.float32) % 17 - 8).reshape(shape)
+        x *= 0.26
+        i = np.arange(np.prod(params)).reshape(params)
+        s = np.exp2(i % 4 - 3).astype(np.float32)
+        z = (i % 13 + 100).astype(np.uint8)
+        inputs = [
+            helper.make_tensor_value_info("x", TensorProto.FLOAT, list(shape)),
+            helper.make_tensor_value_info("s", TensorProto.FLOAT, params),
+            helper.make_tensor_value_info("z", TensorProto.UINT8, params),
+        ]
+        attrs = {"axis": axis, "block_size": block_size}
+        nodes = [
+            helper.make_node("QuantizeLinear", ["x", "s", "z"], ["q"], **attrs),
+            helper.make_node("DequantizeLinear", ["q", "s", "z"], ["y"], **attrs),
+        ]
+        outputs = [
+            helper.make_tensor_value_info("q", TensorProto.UINT8, list(shape)),
+            helper.make_tensor_value_info("y", TensorProto.FLOAT, list(shape)),
+        ]
+        model = make_model_from_nodes(nodes, inputs, outputs, opset=21)
+        actual, expected = model_runner.run_sample(model, [x, s, z])
+        compare_outputs(actual, expected, atol=0, rtol=0)
+
+
 class TestDynamicQuantizeLinear:
+    @pytest.mark.parametrize(
+        "prefix_shape,dequantize",
+        [((2, 3), False), ((2,) * 8, False), ((2,) * 8, True)],
+    )
+    def test_refined_reshape_input(self, model_runner, prefix_shape, dequantize):
+        # Reshape recovers the final extent while the quantized output still
+        # has a symbolic dimension there. Rank nine also exercises the
+        # per-tensor path beyond the kernel's coordinate array capacity.
+        prefix = [f"d{i}" for i in range(len(prefix_shape))]
+        x = np.arange(np.prod(prefix_shape) * 8, dtype=np.float32) % 18 - 7
+        x = x.reshape(*prefix_shape, 2, 4)
+        x_info = helper.make_tensor_value_info("x", TensorProto.FLOAT, [*prefix, 2, 4])
+        outputs = [
+            helper.make_tensor_value_info("y", TensorProto.UINT8, [*prefix, "K"]),
+            helper.make_tensor_value_info("scale", TensorProto.FLOAT, []),
+            helper.make_tensor_value_info("zp", TensorProto.UINT8, []),
+        ]
+        nodes = [
+            helper.make_node("Shape", ["x"], ["dims"]),
+            helper.make_node("Gather", ["dims", "indices"], ["prefix"]),
+            helper.make_node("Concat", ["prefix", "width"], ["target"], axis=0),
+            helper.make_node("Reshape", ["x", "target"], ["flat"]),
+            helper.make_node("DynamicQuantizeLinear", ["flat"], ["y", "scale", "zp"]),
+        ]
+        if dequantize:
+            nodes.append(
+                helper.make_node("DequantizeLinear", ["y", "scale", "zp"], ["f"])
+            )
+            outputs.append(
+                helper.make_tensor_value_info("f", TensorProto.FLOAT, [*prefix, "K"])
+            )
+        inits = [
+            numpy_helper.from_array(np.arange(len(prefix), dtype=np.int64), "indices"),
+            numpy_helper.from_array(np.array([8], np.int64), "width"),
+        ]
+        model = make_model_from_nodes(nodes, [x_info], outputs, initializers=inits)
+        actual, expected = model_runner.run_sample(model, [x])
+        actual[1:3] = [
+            np.asarray(a).reshape(np.asarray(e).shape)
+            for a, e in zip(actual[1:3], expected[1:3])
+        ]
+        compare_outputs(actual, expected, atol=1e-6, rtol=0)
+
     def test_range_through_zero(self, model_runner):
         x = np.array([[[[-1.0, 0.0], [1.0, 2.0]]]], dtype=np.float32)
         x_info = helper.make_tensor_value_info("x", TensorProto.FLOAT, list(x.shape))

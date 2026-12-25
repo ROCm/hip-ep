@@ -40,6 +40,56 @@ module {
   // CHECK: tensor.reshape
   // CHECK-NOT: onnx.DynamicQuantizeLinear
 
+  // A producer refined axes 0 and 3. Axis 1 is still dynamic on both sides.
+  func.func @dql_refined_input(%x: tensor<2x?x4x8xf32>)
+      -> (tensor<?x?x4x?xui8>, tensor<f32>, tensor<ui8>) {
+    %y, %scale, %zp = "onnx.DynamicQuantizeLinear"(%x)
+        : (tensor<2x?x4x8xf32>) -> (tensor<?x?x4x?xui8>, tensor<f32>, tensor<ui8>)
+    return %y, %scale, %zp : tensor<?x?x4x?xui8>, tensor<f32>, tensor<ui8>
+  }
+
+  // CHECK-LABEL: func.func @dql_refined_input
+  // CHECK-SAME: %[[X:[a-zA-Z0-9_]+]]: tensor<2x?x4x8xf32>
+  // CHECK-DAG: %[[I0:.*]] = arith.constant 0 : index
+  // CHECK-DAG: %[[I1:.*]] = arith.constant 1 : index
+  // CHECK-DAG: %[[I3:.*]] = arith.constant 3 : index
+  // CHECK: %[[D0:.*]] = tensor.dim %[[X]], %[[I0]]
+  // CHECK: %[[D1:.*]] = tensor.dim %[[X]], %[[I1]]
+  // CHECK: %[[D3:.*]] = tensor.dim %[[X]], %[[I3]]
+  // CHECK: %[[INIT:.*]] = tensor.empty(%[[D0]], %[[D1]], %[[D3]]) : tensor<?x?x4x?xui8>
+  // CHECK: hip.quantize_linear{{.*}}outs(%[[INIT]] : tensor<?x?x4x?xui8>)
+  // CHECK-NOT: onnx.DynamicQuantizeLinear
+
+  func.func @dql_conflicting_extent(%x: tensor<2x8xf32>)
+      -> (tensor<?x4xui8>, tensor<f32>, tensor<ui8>) {
+    %y, %scale, %zp = "onnx.DynamicQuantizeLinear"(%x)
+        : (tensor<2x8xf32>) -> (tensor<?x4xui8>, tensor<f32>, tensor<ui8>)
+    return %y, %scale, %zp : tensor<?x4xui8>, tensor<f32>, tensor<ui8>
+  }
+
+  // CHECK-LABEL: func.func @dql_conflicting_extent
+  // CHECK: onnx.DynamicQuantizeLinear
+
+  func.func @dql_unproven_extent(%x: tensor<2x?xf32>)
+      -> (tensor<?x4xui8>, tensor<f32>, tensor<ui8>) {
+    %y, %scale, %zp = "onnx.DynamicQuantizeLinear"(%x)
+        : (tensor<2x?xf32>) -> (tensor<?x4xui8>, tensor<f32>, tensor<ui8>)
+    return %y, %scale, %zp : tensor<?x4xui8>, tensor<f32>, tensor<ui8>
+  }
+
+  // CHECK-LABEL: func.func @dql_unproven_extent
+  // CHECK: onnx.DynamicQuantizeLinear
+
+  func.func @dql_wrong_rank(%x: tensor<2x8xf32>)
+      -> (tensor<?xui8>, tensor<f32>, tensor<ui8>) {
+    %y, %scale, %zp = "onnx.DynamicQuantizeLinear"(%x)
+        : (tensor<2x8xf32>) -> (tensor<?xui8>, tensor<f32>, tensor<ui8>)
+    return %y, %scale, %zp : tensor<?xui8>, tensor<f32>, tensor<ui8>
+  }
+
+  // CHECK-LABEL: func.func @dql_wrong_rank
+  // CHECK: onnx.DynamicQuantizeLinear
+
   // Non-f32 input is not this op. Leave it for a later pattern.
   func.func @dql_f16_rejected(%x: tensor<1x1x2x2xf16>)
       -> (tensor<1x1x2x2xui8>, tensor<f32>, tensor<ui8>) {

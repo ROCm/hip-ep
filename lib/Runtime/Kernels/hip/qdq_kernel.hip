@@ -333,11 +333,9 @@ int plan_qdq(const char *name, const void *input, const void *scale,
     fprintf(stderr, "[custom_kernels] %s: null required argument\n", name);
     return -1;
   }
-  if (input_rank < 0 || input_rank > HIP_QDQ_MAX_RANK || scale_rank < 0 ||
-      scale_rank > HIP_QDQ_MAX_RANK) {
-    fprintf(stderr,
-            "[custom_kernels] %s: rank out of range (max=%d input=%d scale=%d)\n",
-            name, HIP_QDQ_MAX_RANK, input_rank, scale_rank);
+  if (input_rank < 0 || scale_rank < 0) {
+    fprintf(stderr, "[custom_kernels] %s: negative rank (input=%d scale=%d)\n",
+            name, input_rank, scale_rank);
     return -1;
   }
   if (block_size < 0) {
@@ -360,17 +358,12 @@ int plan_qdq(const char *name, const void *input, const void *scale,
     return -1;
   }
 
-  QdqDimsND input_nd = {}, scale_nd = {};
-  for (int d = 0; d < input_rank; ++d)
-    input_nd.v[d] = input_shape[d];
-  for (int d = 0; d < scale_rank; ++d)
-    scale_nd.v[d] = scale_shape[d];
-
   int mode;
   int64_t inner = 1;
   int64_t axis_dim = 1;
-  if (scale_total == 1) {
-    // Covers a rank-0 scale as well as the 1-element 1-D spelling.
+  if (scale_total == 1 && block_size == 0) {
+    // Covers a rank-0 scale and the 1-element 1-D spelling. A single
+    // block still needs the shape checks below.
     mode = kQdqPerTensor;
   } else {
     // Every remaining granularity indexes along `axis`, so it must be a real
@@ -432,6 +425,29 @@ int plan_qdq(const char *name, const void *input, const void *scale,
               "1-D per-axis scale, or block_size > 0 for blocked\n",
               name, scale_rank, (long long)scale_total, block_size);
       return -1;
+    }
+  }
+
+  // Only blocked indexing needs coordinates. For higher ranks, fold the
+  // matching dimensions on each side of the block axis after validating
+  // them individually. This preserves row-major offsets in both tensors.
+  QdqDimsND input_nd = {}, scale_nd = {};
+  if (mode == kQdqBlocked) {
+    if (input_rank <= HIP_QDQ_MAX_RANK) {
+      for (int d = 0; d < input_rank; ++d) {
+        input_nd.v[d] = input_shape[d];
+        scale_nd.v[d] = scale_shape[d];
+      }
+    } else {
+      int64_t prefix = 1, suffix = 1;
+      for (int d = 0; d < axis; ++d)
+        prefix *= input_shape[d];
+      for (int d = axis + 1; d < input_rank; ++d)
+        suffix *= input_shape[d];
+      input_nd = {{prefix, input_shape[axis], suffix}};
+      scale_nd = {{prefix, scale_shape[axis], suffix}};
+      input_rank = 3;
+      axis = 1;
     }
   }
 
@@ -757,7 +773,7 @@ hip_quantize_linear(void *stream, const void *input, const void *scale,
       "[custom_kernels] hip_quantize_linear: total=%lld, mode=%d, "
       "input_rank=%d, scale_rank=%d, axis=%d, block_size=%d, precision=%d, "
       "in_dtype=%d, scale_dtype=%d, out_dtype=%d, out_bits=%d, has_zp=%d\n",
-      (long long)plan.total, plan.mode, input_rank, scale_rank, plan.axis,
+      (long long)plan.total, plan.mode, input_rank, scale_rank, axis,
       block_size, precision, in_dtype, scale_dtype, out_dtype, out_bits,
       zero_point != nullptr ? 1 : 0);
 
@@ -831,7 +847,7 @@ hip_dequantize_linear(void *stream, const void *input, const void *scale,
       "[custom_kernels] hip_dequantize_linear: total=%lld, mode=%d, "
       "input_rank=%d, scale_rank=%d, axis=%d, block_size=%d, in_dtype=%d, "
       "in_bits=%d, scale_dtype=%d, out_dtype=%d, has_zp=%d\n",
-      (long long)plan.total, plan.mode, input_rank, scale_rank, plan.axis,
+      (long long)plan.total, plan.mode, input_rank, scale_rank, axis,
       block_size, in_dtype, in_bits, scale_dtype, out_dtype,
       zero_point != nullptr ? 1 : 0);
 
