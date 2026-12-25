@@ -1134,9 +1134,9 @@ static const std::vector<ProblemCacheLut> &shippedProblemCaches() {
 bool RocMlirAutotuner::Impl::problemCacheActive() const {
   // A tuning type asks for a fresh search: no table answers a lookup, neither
   // the shipped LUT nor the external file. The file is then only written, so
-  // its winners replace what it holds.
+  // its winners replace what it holds. With problemCacheReuse the file answers.
   if (options.tuningTypeProvided)
-    return false;
+    return options.problemCacheReuse && !options.problemCachePath.empty();
   return !options.problemCachePath.empty() ||
          kRocmlirProblemCacheBlobCount != 0;
 }
@@ -1146,15 +1146,16 @@ bool RocMlirAutotuner::Impl::problemCacheActive() const {
 std::optional<std::string>
 RocMlirAutotuner::Impl::lookupTables(StringRef problem,
                                      const std::vector<std::string> &rejected) {
-  // A tuning type asks for a fresh search: no table answers.
-  if (options.tuningTypeProvided)
+  // A tuning type asks for a fresh search: no table answers, but for the
+  // external file with problemCacheReuse.
+  if (!problemCacheActive())
     return std::nullopt;
   std::vector<const ProblemCacheLut *> tables;
   auto forDevice = [&](const ProblemCacheLut &lut) {
     return (lut.gpuArch.empty() || lut.gpuArch == deviceGfx) &&
            !lut.entries.empty();
   };
-  if (kRocmlirProblemCacheBlobCount != 0)
+  if (kRocmlirProblemCacheBlobCount != 0 && !options.tuningTypeProvided)
     for (const ProblemCacheLut &lut : shippedProblemCaches())
       if (forDevice(lut))
         tables.push_back(&lut);
@@ -1173,10 +1174,12 @@ RocMlirAutotuner::Impl::lookupTables(StringRef problem,
   // -outputOrder=...". A row of that order, in any table, is its tile. Rows
   // written before that suffix existed hold the plain problem, whose tile was
   // measured for the row-major store; such a row is taken only when no table
-  // names the order.
+  // names the order. A search the user asked for takes neither that row nor a
+  // neighbour's: only a row of the same problem spares the search.
   std::optional<NearestConvTuneHit> hit = findConvTuneForStoreOrder(
       std::string_view(problem.data(), problem.size()), tables, rejected,
-      options.nearestConfig, /*plainFallback=*/true);
+      options.nearestConfig && !options.tuningTypeProvided,
+      /*plainFallback=*/!options.tuningTypeProvided);
   if (!hit)
     return std::nullopt;
   if (log())
@@ -1219,7 +1222,7 @@ bool RocMlirAutotuner::Impl::autotuneKernel(ModuleOp module,
   // The winner cache holds what an earlier lookup or search of this compile
   // gave for the same key, so asking it first changes no answer. A tuning
   // type skips the tables, so the search runs and its winner replaces the
-  // file's row for that problem.
+  // file's row for that problem (with problemCacheReuse, a row answers).
   // A known winner is compiled in the second pool. A problem already queued
   // waits for that pool once the search has been benchmarked. A cached
   // perfConfig that fails to compile is dropped and the search runs.

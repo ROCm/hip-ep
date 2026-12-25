@@ -121,8 +121,15 @@ struct AutotuneOptions {
   // of the shipped tables, is refused. A problem is looked up in the shipped
   // LUT, then this compile's winner cache, then this file, then searched. A
   // tuningTypeProvided skips the shipped LUT and this file for hits, so every
-  // problem is searched and its winner replaces the file's row for it.
+  // problem is searched and its winner replaces the file's row for it, unless
+  // problemCacheReuse is set.
   std::string problemCachePath;
+  // With tuningTypeProvided, let the rows of `problemCachePath` answer for the
+  // problems they hold; only the others are searched. The shipped LUT stays
+  // skipped. The file does not record the space a row was found in, so both
+  // binaries set this only for the exhaustive space and a cache directory the
+  // user named (ProblemCacheRwSetting::userDir). Off, the search is fresh.
+  bool problemCacheReuse = false;
   // Write this compile's benchmarked winners back into `problemCachePath`
   // itself. Set together with problemCachePath by both binaries; with it
   // false the path is only read. The autotuner does not write the file

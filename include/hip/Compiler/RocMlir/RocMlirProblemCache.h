@@ -13,7 +13,11 @@
 // compile's winners, then this file, and only then searched. An explicit
 // HIPDNN_EP_ROCMLIR_AUTOTUNE (--autotune on the tool) skips the shipped LUT
 // and the file for hits: every problem is searched in that space and its
-// winner replaces the file's row.
+// winner replaces the file's row. One exception makes a tuning sweep over many
+// models cumulative: with the exhaustive space and a directory named by
+// HIPDNN_EP_ROCMLIR_PROBLEM_CACHE_DIR, the file's rows are used and only the
+// problems it does not hold are searched. A row does not say which space found
+// it, so use a directory that holds exhaustive winners only.
 //
 // The switch (HIPDNN_EP_ROCMLIR_PROBLEM_CACHE_RW, or --enable-problem-cache-rw
 // [=value] on the tool, which overrides the variable) only turns the cache on
@@ -97,6 +101,8 @@ struct ProblemCacheRwSetting {
   bool requested = false;
   // Not empty for an Unrecognized value. The cache is on.
   std::string warning;
+  // HIPDNN_EP_ROCMLIR_PROBLEM_CACHE_DIR names the directory.
+  bool userDir = false;
 };
 
 // The value of HIPDNN_EP_ROCMLIR_PROBLEM_CACHE_RW. std::nullopt when it is
@@ -125,6 +131,7 @@ resolveProblemCacheRw(llvm::StringRef arch,
 
   llvm::SmallString<256> dir(
       hip_get_env("HIPDNN_EP_ROCMLIR_PROBLEM_CACHE_DIR"));
+  result.userDir = !dir.empty();
   if (dir.empty()) {
     if (!llvm::sys::path::cache_directory(dir))
       llvm::sys::path::system_temp_directory(/*ErasedOnReboot=*/false, dir);

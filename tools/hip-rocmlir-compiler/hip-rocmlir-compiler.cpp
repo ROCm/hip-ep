@@ -166,7 +166,11 @@ static void printUsage(llvm::raw_ostream &os, const char *prog) {
         "every\n"
      << "                       problem is searched, and its winner "
         "replaces\n"
-     << "                       the JSON's row for that problem.\n"
+     << "                       the JSON's row for that problem. With\n"
+     << "                       exhaustive and\n"
+     << "                       HIPDNN_EP_ROCMLIR_PROBLEM_CACHE_DIR set, the\n"
+     << "                       rows of that directory's JSON are used and\n"
+     << "                       only the other problems are searched.\n"
      << "                       HIPDNN_EP_ROCMLIR_AUTOTUNE does the same, "
         "as in\n"
      << "                       the ONNX Runtime provider; this flag "
@@ -628,6 +632,9 @@ int main(int argc, char **argv) {
     if (!problemCache.path.empty()) {
       autotune.problemCachePath = problemCache.path;
       autotune.problemCacheRewrite = true;
+      autotune.problemCacheReuse =
+          problemCache.userDir &&
+          autotune.space == mlir::hip::AutotuneSpace::Exhaustive;
       updateProblemCache = true;
     }
     autotuner.emplace(arch, autotune);
