@@ -1,0 +1,147 @@
+#
+# Copyright (C) 2026 Advanced Micro Devices, Inc. All rights reserved.
+# Licensed under the MIT License.
+#
+
+"""The channels-last layout of the rocMLIR path against the layout off.
+
+hip-rocmlir-channels-last stores the tensor between two rocMLIR conv kernels
+NHWC and has the reader transpose it back. For a 1xCxCxC tensor the NHWC type
+equals the NCHW one; the pass used to take that as "reader already rewritten"
+and skip it, so the reader read the NHWC data as NCHW. The edges are forced
+NHWC (HIPDNN_EP_ROCMLIR_CHANNELS_LAST=<min-spatial>); the cube
+case and a non-cube control must both match the CPU EP.
+
+HIPDNN_EP_ROCMLIR_CHANNELS_LAST is the one switch: with the layout on, every
+part of it is on. Each class below builds a graph in which one part does
+its work and compares the layout on with the layout off
+(HIPDNN_EP_ROCMLIR_CHANNELS_LAST=0): the values must agree, and the fusion
+report shows the edge.
+"""
+
+import json
+
+import numpy as np
+import pytest
+from framework.comparator import bitwise_equal, compare_outputs
+from framework.onnx_utils import make_model_from_nodes
+from onnx import TensorProto, helper, numpy_helper
+
+
+def _chain_model(cin, mid, cout, h, w):
+    rng = np.random.default_rng(23)
+
+    def weights(co, ci):
+        return (rng.standard_normal((co, ci, 3, 3)) / np.sqrt(ci * 9)).astype(
+            np.float16
+        )
+
+    inits = [
+        numpy_helper.from_array(weights(mid, cin), "w0"),
+        numpy_helper.from_array(
+            rng.uniform(-0.1, 0.1, (mid,)).astype(np.float16), "b0"
+        ),
+        numpy_helper.from_array(weights(cout, mid), "w1"),
+        numpy_helper.from_array(
+            rng.uniform(-0.1, 0.1, (cout,)).astype(np.float16), "b1"
+        ),
+    ]
+    pads = [1, 1, 1, 1]
+    nodes = [
+        helper.make_node(
+            "Conv", ["x", "w0", "b0"], ["c0"], kernel_shape=[3, 3], pads=pads
+        ),
+        helper.make_node("LeakyRelu", ["c0"], ["a"], alpha=0.1),
+        helper.make_node(
+            "Conv", ["a", "w1", "b1"], ["y"], kernel_shape=[3, 3], pads=pads
+        ),
+    ]
+    model = make_model_from_nodes(
+        nodes,
+        [helper.make_tensor_value_info("x", TensorProto.FLOAT16, [1, cin, h, w])],
+        [helper.make_tensor_value_info("y", TensorProto.FLOAT16, [1, cout, h, w])],
+        initializers=inits,
+    )
+    feeds = [rng.uniform(-1, 1, (1, cin, h, w)).astype(np.float16)]
+    return model, feeds
+
+
+def _kernel_transposes(report):
+    # A report may repeat a kernel's line; count each kernel once.
+    per_kernel = {}
+    for line in report.read_text(encoding="utf-8").splitlines():
+        entry = json.loads(line)
+        if entry.get("kind") == "kernel":
+            per_kernel[entry["name"]] = entry.get("ops", {}).get("hip.transpose", 0)
+    return sum(per_kernel.values())
+
+
+def _conv_kernels(report):
+    """The rocMLIR kernels of a fusion report that run a convolution."""
+    names = set()
+    for line in report.read_text(encoding="utf-8").splitlines():
+        entry = json.loads(line)
+        if entry.get("kind") == "kernel" and entry.get("anchor") == "hip.conv":
+            names.add(entry["name"])
+    return len(names)
+
+
+def _rel_l2(a, b):
+    a = np.asarray(a, dtype=np.float64)
+    b = np.asarray(b, dtype=np.float64)
+    return float(np.linalg.norm(a - b) / max(np.linalg.norm(b), 1e-30))
+
+
+def _run_off_on(model_runner, monkeypatch, tmp_path, model, feeds, name, on):
+    """The model with the layout off and with HIPDNN_EP_ROCMLIR_CHANNELS_LAST=`on`, each against the CPU EP.
+    Returns (off, on), each (output, fusion report path or None)."""
+    outputs = []
+    for arm, switch in (("off", "0"), ("on", on)):
+        report = tmp_path / f"fusion_{arm}.jsonl"
+        monkeypatch.setenv("HIPDNN_EP_ROCMLIR_CHANNELS_LAST", switch)
+        monkeypatch.setenv("HIPDNN_EP_ROCMLIR_FUSION_REPORT", str(report))
+        actual, expected = model_runner.run_sample(model, feeds, name=f"{name}_{arm}")
+        compare_outputs(actual, expected, atol=2e-2, rtol=2e-2)
+        outputs.append((actual[0], report if report.exists() else None))
+    return outputs[0], outputs[1]
+
+
+class TestChannelsLastCube:
+    @pytest.mark.parametrize(
+        "cin,mid,cout,h,w",
+        [
+            (8, 32, 16, 32, 32),  # the 1x32x32x32 edge: NHWC type == NCHW type
+            (8, 32, 16, 32, 48),  # control: 1x32x32x48
+        ],
+    )
+    def test_nhwc_edge_matches_nchw(
+        self, model_runner, monkeypatch, tmp_path, cin, mid, cout, h, w
+    ):
+        model, feeds = _chain_model(cin, mid, cout, h, w)
+        # Both convs must be rocMLIR kernels: a Winograd conv has no kernel in the report.
+        monkeypatch.setenv("HIPDNN_EP_WINOGRAD", "0")
+        off, on = _run_off_on(
+            model_runner,
+            monkeypatch,
+            tmp_path,
+            model,
+            feeds,
+            f"cl_cube_{mid}_{h}x{w}",
+            "256",
+        )
+        if on[1] is not None and off[1] is not None:
+            assert _kernel_transposes(off[1]) == 0, (
+                "the layout is not off with the switch at 0"
+            )
+            # Producer transposes to NHWC, reader back to NCHW, and the reader takes its filter KYXC (OHWI) and
+            # views it back: rocMLIR walks an NHWC input's GEMM K in (y, x, c) order either way.
+            assert _kernel_transposes(on[1]) == 3, (
+                "the conv -> conv edge is not stored NHWC with a KYXC reader"
+            )
+        rel = _rel_l2(on[0], off[0])
+        print(
+            f"channels-last vs NCHW: rel_l2 {rel:.3e}, bitwise {bitwise_equal(on[0], off[0])}"
+        )
+        assert rel <= 1e-3, (
+            f"the layout moved the output beyond split-K jitter: rel_l2 {rel:.3e}"
+        )
