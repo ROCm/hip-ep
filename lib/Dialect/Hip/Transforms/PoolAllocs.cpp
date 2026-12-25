@@ -49,7 +49,6 @@
 #include "hip/Dialect/Hip/Transforms/Passes.h"
 
 #include "mlir/Dialect/Arith/IR/Arith.h"
-#include "mlir/Dialect/Arith/Transforms/BufferViewFlowOpInterfaceImpl.h"
 #include "mlir/Dialect/Func/IR/FuncOps.h"
 #include "mlir/Dialect/MemRef/IR/MemRef.h"
 
@@ -680,7 +679,7 @@ struct PoolAllocsPass : public impl::PoolAllocsPassBase<PoolAllocsPass> {
 
   void getDependentDialects(DialectRegistry &registry) const override {
     registry.insert<arith::ArithDialect, memref::MemRefDialect>();
-    arith::registerBufferViewFlowOpInterfaceExternalModels(registry);
+    registerBufferViewFlowModels(registry);
   }
 
   void runOnOperation() override;

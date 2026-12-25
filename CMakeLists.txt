@@ -23,7 +23,7 @@ set(CMAKE_RUNTIME_OUTPUT_DIRECTORY ${CMAKE_BINARY_DIR}/bin)
 
 project(
   onnx-hipdnn-ep
-  VERSION 0.5.7
+  VERSION 0.5.8
   LANGUAGES C CXX)
 
 set(CMAKE_CXX_STANDARD 17)
@@ -334,6 +334,7 @@ if(BUILD_HIP_UNIT_TESTS)
 
   # Kernel compile-time guards (GPU-free; device-kernel arch-gating invariants).
   add_subdirectory(test/kernel_guards/lds_barrier_arch_gate)
+  add_subdirectory(test/kernel_guards/et_rel_kernel_gate)
 endif()
 
 # Out-of-tree plugin dirs (HIPDNN_EP_COMPILER_PLUGIN_PATHS): add each so it can

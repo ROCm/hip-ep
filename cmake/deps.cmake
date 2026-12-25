@@ -18,6 +18,116 @@ foreach(_dep IN LISTS _HIPDNN_DEPS_LIST)
   set(DEP_SHA256_${_dep_name} "${_dep}")
 endforeach()
 
+# Optional download cache and GitHub authentication for the pinned archives.
+#
+# HIPDNN_EP_DOWNLOAD_CACHE names a directory that outlives the build tree, so a
+# machine that builds repeatedly downloads each pinned archive once. GITHUB_TOKEN
+# makes GitHub source-archive downloads authenticated: anonymous requests from a
+# shared egress address are rate limited (HTTP 429), authenticated ones have
+# their own quota. With neither set, downloads behave as before.
+set(HIPDNN_EP_DOWNLOAD_CACHE "$ENV{HIPDNN_EP_DOWNLOAD_CACHE}" CACHE PATH
+    "Directory that keeps downloaded dependency archives across build trees")
+if(HIPDNN_EP_DOWNLOAD_CACHE)
+  get_filename_component(HIPDNN_EP_DOWNLOAD_CACHE
+    "${HIPDNN_EP_DOWNLOAD_CACHE}" ABSOLUTE)
+endif()
+
+# Download <url> to <dest> through a temporary file, so an interrupted download
+# never leaves a truncated file where a later configure would take it as done.
+# The lock keeps configures that share a download cache off the same temporary
+# file. A rate limit (HTTP 429 or 403), a server error or a network error is
+# retried after a growing pause; any other HTTP error, such as a wrong URL,
+# fails at once. ERROR_HINT is appended to the message of a failed download.
+function(_hipdnn_download url dest)
+  cmake_parse_arguments(PARSE_ARGV 2 _dl "SHOW_PROGRESS" "ERROR_HINT" "HTTPHEADER")
+  get_filename_component(_dir "${dest}" DIRECTORY)
+  file(MAKE_DIRECTORY "${_dir}")
+  file(LOCK "${dest}.lock" GUARD FUNCTION)
+  if(EXISTS "${dest}")
+    return()
+  endif()
+  set(_tmp "${dest}.part")
+  set(_headers "")
+  foreach(_h IN LISTS _dl_HTTPHEADER)
+    list(APPEND _headers HTTPHEADER "${_h}")
+  endforeach()
+  set(_progress "")
+  if(_dl_SHOW_PROGRESS)
+    set(_progress SHOW_PROGRESS)
+  endif()
+  # The pause in seconds after each failed attempt; the last one gives up.
+  foreach(_pause IN ITEMS 10 30 60 0)
+    # Never print _log: it holds the request headers, and so the token.
+    file(DOWNLOAD "${url}" "${_tmp}" ${_headers} ${_progress}
+         STATUS _status LOG _log)
+    list(GET _status 0 _code)
+    if(_code EQUAL 0)
+      file(RENAME "${_tmp}" "${dest}")
+      return()
+    endif()
+    file(REMOVE "${_tmp}")
+    list(GET _status 1 _reason)
+    # STATUS reports every HTTP error alike; only the log has the HTTP code.
+    set(_http "")
+    if(_log MATCHES "returned error: ([0-9]+)")
+      set(_http "${CMAKE_MATCH_1}")
+      set(_reason "HTTP ${_http}")
+    endif()
+    if(_pause EQUAL 0 OR (_http AND NOT _http MATCHES "^(403|408|429|5[0-9][0-9])$"))
+      break()
+    endif()
+    message(STATUS "Download of ${url} failed (${_reason}); retrying in ${_pause} s")
+    execute_process(COMMAND "${CMAKE_COMMAND}" -E sleep ${_pause})
+  endforeach()
+  message(FATAL_ERROR "Download of ${url} failed: ${_reason}. ${_dl_ERROR_HINT}")
+endfunction()
+
+# Sets <out_var> to a repository base URL such that
+# "${<out_var>}/archive/<ref>.tar.gz" fetches <ref> of <repo_url>, the URL form
+# the archive-based FetchContent_Declare calls (ours and rocmlirTriton's) build.
+# When a cache or a token is available the archive is downloaded here, through
+# the authenticated REST tarball endpoint when GITHUB_TOKEN is set, and
+# <out_var> becomes the local directory that holds it. That is a plain path, not
+# a file:// URL: CMake strips "file://" and would look for "/C:/..." on Windows.
+# Only a full commit hash is kept in HIPDNN_EP_DOWNLOAD_CACHE: a branch or tag can
+# move, so it is downloaded into the build tree instead.
+function(hipdnn_github_archive_base repo_url ref out_var)
+  string(REGEX REPLACE "\\.git$" "" _repo "${repo_url}")
+  set(_token "$ENV{GITHUB_TOKEN}")
+  if(NOT _repo MATCHES "^https://github\\.com/([^/]+)/([^/]+)$"
+     OR (NOT HIPDNN_EP_DOWNLOAD_CACHE AND NOT _token))
+    set(${out_var} "${_repo}" PARENT_SCOPE)
+    return()
+  endif()
+  set(_owner "${CMAKE_MATCH_1}")
+  set(_name "${CMAKE_MATCH_2}")
+  string(LENGTH "${ref}" _ref_len)
+  if(HIPDNN_EP_DOWNLOAD_CACHE AND ref MATCHES "^[0-9a-f]+$" AND _ref_len EQUAL 40)
+    set(_root "${HIPDNN_EP_DOWNLOAD_CACHE}")
+  else()
+    set(_root "${CMAKE_BINARY_DIR}/_downloads")
+  endif()
+  set(_base "${_root}/github.com/${_owner}/${_name}")
+  set(_archive "${_base}/archive/${ref}.tar.gz")
+  if(NOT EXISTS "${_archive}")
+    if(_token)
+      message(STATUS "Downloading ${_owner}/${_name}@${ref} (authenticated)")
+      _hipdnn_download(
+        "https://api.github.com/repos/${_owner}/${_name}/tarball/${ref}"
+        "${_archive}"
+        HTTPHEADER "Authorization: Bearer ${_token}"
+                   "Accept: application/vnd.github+json")
+    else()
+      message(STATUS "Downloading ${_owner}/${_name}@${ref}")
+      _hipdnn_download("${_repo}/archive/${ref}.tar.gz" "${_archive}")
+    endif()
+  else()
+    message(STATUS "Using cached ${_archive}")
+  endif()
+  file(TO_CMAKE_PATH "${_base}" _base)
+  set(${out_var} "${_base}" PARENT_SCOPE)
+endfunction()
+
 # hip-ep uses none of the ROCm runner, and leaving it on breaks the configure:
 # rocMLIR then adds mlir/utils/performance, which needs amd_arch_db from the
 # mlir/test tree disabled below. FORCE, ahead of every add_subdirectory, because
@@ -180,16 +290,20 @@ if(NOT BUILD_MOCK_RUNTIME)
           endif()
         endforeach()
       endif()
-      set(_therock_tgz "${CMAKE_BINARY_DIR}/${_therock_base}.tar.gz")
+      # The archive name pins the SDK build, so a download cache can keep it
+      # for every later build tree.
+      if(HIPDNN_EP_DOWNLOAD_CACHE)
+        set(_therock_tgz_dir "${HIPDNN_EP_DOWNLOAD_CACHE}/therock")
+      else()
+        set(_therock_tgz_dir "${CMAKE_BINARY_DIR}")
+      endif()
+      set(_therock_tgz "${_therock_tgz_dir}/${_therock_base}.tar.gz")
       if(NOT EXISTS "${_therock_tgz}")
         message(STATUS "THEROCK_DIST not provided; downloading ${_therock_url}")
-        file(DOWNLOAD "${_therock_url}" "${_therock_tgz}" SHOW_PROGRESS STATUS _therock_dl)
-        list(GET _therock_dl 0 _therock_dl_code)
-        if(NOT _therock_dl_code EQUAL 0)
-          file(REMOVE "${_therock_tgz}")
-          message(FATAL_ERROR "TheRock download failed (${_therock_dl}). "
-            "Set -DTHEROCK_DIST=/path/to/therock to use a local SDK instead.")
-        endif()
+        _hipdnn_download("${_therock_url}" "${_therock_tgz}" SHOW_PROGRESS
+          ERROR_HINT "Set -DTHEROCK_DIST=/path/to/therock to use a local SDK instead.")
+      else()
+        message(STATUS "Using cached ${_therock_tgz}")
       endif()
       file(MAKE_DIRECTORY "${_therock_root}")
       message(STATUS "Extracting TheRock SDK into ${_therock_root} ...")
@@ -203,7 +317,7 @@ if(NOT BUILD_MOCK_RUNTIME)
       execute_process(
         COMMAND tar -xzf "${_therock_base}.tar.gz"
                 -C "${_therock_root}" --strip-components=1
-        WORKING_DIRECTORY "${CMAKE_BINARY_DIR}"
+        WORKING_DIRECTORY "${_therock_tgz_dir}"
         RESULT_VARIABLE _therock_tar_rc)
       if(NOT _therock_tar_rc EQUAL 0)
         message(FATAL_ERROR "TheRock extraction failed (tar rc=${_therock_tar_rc}).")
@@ -330,8 +444,10 @@ else()
   # is not cloned here.
   string(REGEX REPLACE "\\.git$" "" _llvm_repo_url "${DEP_URL_llvm_project}")
   message(STATUS "LLVM/MLIR not found; building from ${_llvm_repo_url} commit ${DEP_HASH_llvm_project}")
+  hipdnn_github_archive_base("${_llvm_repo_url}" "${DEP_HASH_llvm_project}"
+                             _llvm_archive_base)
   FetchContent_Declare(llvm-project
-    URL "${_llvm_repo_url}/archive/${DEP_HASH_llvm_project}.tar.gz"
+    URL "${_llvm_archive_base}/archive/${DEP_HASH_llvm_project}.tar.gz"
     DOWNLOAD_EXTRACT_TIMESTAMP FALSE
     SOURCE_SUBDIR llvm
     EXCLUDE_FROM_ALL)
@@ -482,9 +598,16 @@ if(ENABLE_ROCMLIRTRITON)
   # rocmlirTriton fetches Triton and a second, AMDGPU-only LLVM for
   # triton_amd_codegen, and defaults both to branch tips. FORCE so an existing
   # cache picks up a bump.
-  set(ROCMLIR_TRITON_GIT_REPOSITORY "${DEP_URL_triton}" CACHE STRING "" FORCE)
+  # Both are fetched as "<repository>/archive/<commit>.tar.gz"; the base may be
+  # a local copy prefetched by hipdnn_github_archive_base.
+  hipdnn_github_archive_base("${DEP_URL_triton}" "${DEP_HASH_triton}"
+                             _triton_archive_base)
+  hipdnn_github_archive_base("${DEP_URL_amd_codegen_llvm}"
+                             "${DEP_HASH_amd_codegen_llvm}"
+                             _amd_codegen_llvm_archive_base)
+  set(ROCMLIR_TRITON_GIT_REPOSITORY "${_triton_archive_base}" CACHE STRING "" FORCE)
   set(ROCMLIR_TRITON_GIT_BRANCH "${DEP_HASH_triton}" CACHE STRING "" FORCE)
-  set(ROCMLIR_AMD_CODEGEN_LLVM_GIT_REPOSITORY "${DEP_URL_amd_codegen_llvm}"
+  set(ROCMLIR_AMD_CODEGEN_LLVM_GIT_REPOSITORY "${_amd_codegen_llvm_archive_base}"
       CACHE STRING "" FORCE)
   set(ROCMLIR_AMD_CODEGEN_LLVM_GIT_BRANCH "${DEP_HASH_amd_codegen_llvm}"
       CACHE STRING "" FORCE)

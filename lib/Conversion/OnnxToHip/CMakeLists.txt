@@ -72,6 +72,7 @@ add_library(OnnxToHip STATIC
   SparsePagedAttentionConversion.cpp
   IndexerRotaryFold.cpp
   IndexerCountsFold.cpp
+  MaskedRowScatterFold.cpp
   DsaPrologueFold.cpp
   QsaPairFold.cpp
   RangeConversion.cpp

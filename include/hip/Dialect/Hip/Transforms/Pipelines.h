@@ -42,9 +42,8 @@ namespace hip {
 /// scalar lives in device or host-accessible memory).
 constexpr int64_t kDefaultExternalizeMinNumElements = 1;
 
-/// Pipeline options forwarded to ExternalizeConstantsPass. ConvertOnnxToHipPass
-/// only emits hip.constant carriers. These mirror the externalizer options
-/// so the pipeline flag surface is:
+/// Shared ONNX-to-HIP pipeline options. Compiler and EP callers use these
+/// defaults unless they override an option. Example for hip-mlir-opt:
 ///   --onnx-to-hip-pipeline='externalize-min-num-elements=256
 ///                                externalize-output-dir=/tmp'
 struct OnnxToHipPipelineOptions
@@ -68,6 +67,10 @@ struct OnnxToHipPipelineOptions
       *this, "qmoe-expert-offload",
       llvm::cl::desc("With skip-constant-data, serve eligible hip.qmoe expert "
                      "tables from disk through the runtime expert cache"),
+      llvm::cl::init(true)};
+  Option<bool> resolvePoolDomainConflicts{
+      *this, "resolve-pool-domain-conflicts",
+      llvm::cl::desc("Resolve device pool domain conflicts across calls"),
       llvm::cl::init(true)};
   Option<bool> demoteF64{
       *this, "demote-f64",
@@ -174,6 +177,10 @@ struct HipdnnPipelineOptions
       llvm::cl::desc(
           "Minimum number of tensor elements to externalize (0 = disabled)"),
       llvm::cl::init(0)};
+  Option<bool> resolvePoolDomainConflicts{
+      *this, "resolve-pool-domain-conflicts",
+      llvm::cl::desc("Resolve device pool domain conflicts across calls"),
+      llvm::cl::init(true)};
   Option<bool> demoteF64{
       *this, "demote-f64",
       llvm::cl::desc(
@@ -186,79 +193,6 @@ struct HipdnnPipelineOptions
 /// Chains buildOnnxToHipPipeline and buildHipToLLVMPipeline.
 void buildHipdnnPipeline(OpPassManager &pm,
                          const HipdnnPipelineOptions &options);
-
-/// Add the rocMLIR kernel fusion to a module pass manager: the merge of sibling
-/// matmuls, gemms and convolutions that read one activation, the quantize
-/// preparation, the grouping of the pointwise ops of main_graph into
-/// hip.rocmlir_elementwise modules, the outline of each anchor with its
-/// modules into a rock.kernel function, then the merge of duplicate kernels.
-/// A non-empty reportPath
-/// appends the --hip-rocmlir-fusion-report records to that file, and the
-/// decision records of hip-fuse-rocmlir-attention before them. With
-/// fuseOptions.attention, hip-fuse-rocmlir-attention runs first and chooses
-/// the attention anchors under attentionOptions (the target facts and
-/// `force`; its `report` is set from reportPath). Every caller
-/// builds the fusion through this function so that the pass order and the
-/// options stay the same across tools. With `winograd`, hip-winograd-conv runs
-/// after the sibling merge and takes the convs that the shape rule gates in
-/// before the anchor fusion.
-void addRocMlirFusionPasses(
-    OpPassManager &pm, const FuseRocMlirAnchorPassOptions &fuseOptions,
-    llvm::StringRef reportPath = "", bool winograd = false,
-    const FuseRocMlirAttentionPassOptions &attentionOptions = {});
-
-struct RocMlirFusionPipelineOptions
-    : PassPipelineOptions<RocMlirFusionPipelineOptions> {
-  Option<std::string> arch{
-      *this, "arch",
-      llvm::cl::desc("Target GPU architecture stamped as rock.arch"),
-      llvm::cl::init("")};
-  ListOption<std::string> gemmGemmAccelTypes{
-      *this, "gemm-gemm-accel-types",
-      llvm::cl::desc("Gemm element types with matrix acceleration")};
-  Option<bool> standaloneElementwise{
-      *this, "standalone-elementwise",
-      llvm::cl::desc("Outline unclaimed elementwise modules as rocMLIR "
-                     "kernels of their own"),
-      llvm::cl::init(true)};
-  Option<bool> int4Weights{
-      *this, "int4-weights",
-      llvm::cl::desc("Take packed-int4 weight dequantizes into the kernel"),
-      llvm::cl::init(false)};
-  Option<bool> attention{
-      *this, "attention",
-      llvm::cl::desc("Outline hip.multi_head_attention as a rocMLIR kernel"),
-      llvm::cl::init(true)};
-  Option<bool> forceAttention{
-      *this, "force-attention",
-      llvm::cl::desc("Take every attention in pieces a rocMLIR kernel can "
-                     "take, also where the kernel does not pay"),
-      llvm::cl::init(false)};
-  Option<int64_t> numCU{
-      *this, "num-cu",
-      llvm::cl::desc("Compute units of the target device, for the choice of "
-                     "the attention kernels; 0 when not known"),
-      llvm::cl::init(0)};
-  Option<int64_t> cacheBytes{
-      *this, "cache-bytes",
-      llvm::cl::desc("Bytes of the last-level cache of the target GPU, for "
-                     "the choice of the attention kernels; 0 when not known"),
-      llvm::cl::init(0)};
-  Option<std::string> report{
-      *this, "report",
-      llvm::cl::desc("Append the fusion report records to this file"),
-      llvm::cl::init("")};
-};
-
-/// The rocMLIR fusion as one pipeline, for LIT and hip-mlir-opt.
-void buildRocMlirFusionPipeline(OpPassManager &pm,
-                                const RocMlirFusionPipelineOptions &options);
-
-struct RocMlirPipelineOptions : PassPipelineOptions<RocMlirPipelineOptions> {};
-
-/// Build rocmlirTriton pipeline
-void buildRocMlirPipeline(OpPassManager &pm,
-                          const RocMlirPipelineOptions &options);
 
 /// Register all pipelines with MLIR's global pass registry so they appear
 /// in hip-mlir-opt --help and are usable as single-flag invocations.
