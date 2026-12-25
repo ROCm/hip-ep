@@ -660,11 +660,95 @@ static bool aliasSlot(memref::CopyOp copy, IRRewriter &rewriter) {
   return true;
 }
 
+// Only use the vector-copy path for dense, zero-offset buffers with known
+// alignment. Expanding a dense allocation changes shape, not its first byte.
+static bool isAlignedDenseF16(Value value) {
+  auto type = dyn_cast<MemRefType>(value.getType());
+  if (!type || type.getRank() != 4 || !type.hasStaticShape() ||
+      !type.getElementType().isF16() || !type.getLayout().isIdentity() ||
+      type.getMemorySpace())
+    return false;
+  while (auto expand = value.getDefiningOp<memref::ExpandShapeOp>())
+    value = expand.getSrc();
+  auto alloc = value.getDefiningOp<memref::AllocOp>();
+  return alloc && alloc.getType().getLayout().isIdentity() &&
+         alloc.getAlignment().value_or(0) >= 16;
+}
+
+// concat(BSHD, axis=S) -> transpose(BHSD): each source can write a disjoint
+// S interval in every [b,h] plane. Both ops already materialized; optional
+// backends have had the opportunity to fuse their tensor-domain producers.
+static void copyIntoTransposedSlots(ConcatOp concat, IRRewriter &rewriter) {
+  constexpr int64_t perm[] = {0, 2, 1, 3};
+  auto temp = concat.getOutput().getDefiningOp<memref::AllocOp>();
+  if (concat.getAxis() != 1 || concat.getInputs().size() != 2 || !temp ||
+      !temp.getResult().hasNUses(2))
+    return;
+
+  // Match exactly concat; alloc; transpose. No source can alias the yet
+  // unallocated destination and no write can intervene between the reads.
+  // The temp's only uses must be its writer and its reader (no escaped view,
+  // shared DPS init, or dealloc). Do not reinterpret a caller's output view.
+  auto dest = dyn_cast_or_null<memref::AllocOp>(concat->getNextNode());
+  if (!dest)
+    return;
+  auto trans = dyn_cast_or_null<TransposeOp>(dest->getNextNode());
+  if (!trans || trans.getInput() != temp || trans.getOutput() != dest ||
+      trans.getCtx() != concat.getCtx() ||
+      trans.getPerm() != rewriter.getI64ArrayAttr(perm) ||
+      !isAlignedDenseF16(dest) ||
+      !llvm::all_of(concat.getInputs(), isAlignedDenseF16))
+    return;
+
+  auto type = temp.getType();
+  auto outType = dest.getType();
+  if (!type.hasStaticShape() || !type.getLayout().isIdentity() ||
+      type.getMemorySpace())
+    return;
+  auto shape = type.getShape();
+  if (outType.getShape() !=
+          ArrayRef<int64_t>({shape[0], shape[2], shape[1], shape[3]}) ||
+      shape[0] <= 1 || shape[2] <= 1 || shape[3] % 8 != 0)
+    return;
+  // Bound descriptor arithmetic and keep the vector offsets in the 32-bit
+  // index family. Aligned row widths also align the second segment's start.
+  int64_t elements = 1;
+  for (int64_t dim : shape) {
+    if (dim <= 0 || elements > INT32_MAX / dim)
+      return;
+    elements *= dim;
+  }
+  for (Value input : concat.getInputs())
+    if (cast<MemRefType>(input.getType()).getDimSize(1) <= 1)
+      return;
+
+  rewriter.setInsertionPoint(trans);
+  Location loc = trans.getLoc();
+  Value bshd = memref::TransposeOp::create(
+      rewriter, loc, dest,
+      AffineMapAttr::get(
+          AffineMap::getPermutationMap(perm, rewriter.getContext())));
+  int64_t start = 0;
+  for (Value input : concat.getInputs()) {
+    auto dims = cast<MemRefType>(input.getType()).getShape();
+    Value slot = memref::SubViewOp::create(rewriter, loc, bshd,
+                                           ArrayRef<int64_t>{0, start, 0, 0},
+                                           dims, ArrayRef<int64_t>{1, 1, 1, 1});
+    memref::CopyOp::create(rewriter, loc, input, slot);
+    start += dims[1];
+  }
+  rewriter.eraseOp(trans);
+  rewriter.eraseOp(concat);
+  rewriter.eraseOp(temp);
+}
+
 struct ForwardConcatSlotsPass
     : public impl::ForwardConcatSlotsPassBase<ForwardConcatSlotsPass> {
   void runOnOperation() override {
     func::FuncOp func = getOperation();
     IRRewriter rewriter(func.getContext());
+    func.walk(
+        [&](ConcatOp concat) { copyIntoTransposedSlots(concat, rewriter); });
     bool aliased = true;
     while (aliased) {
       aliased = false;
