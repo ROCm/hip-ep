@@ -398,7 +398,7 @@ class TestReduceMax:
 
 # ---------------------------------------------------------------------------
 # ReduceProd (added by qwen-vision-kernels PR)
-# Runtime dtypes: f16, i32, i64
+# Runtime dtypes: f32, f16, i32, i64
 # ---------------------------------------------------------------------------
 
 
@@ -406,6 +406,8 @@ class TestReduceProd:
     @pytest.mark.parametrize(
         "dtype,shape,axes,keepdims",
         [
+            (np.float32, [4, 8], [1], 1),
+            (np.float32, [3, 2, 2], [0, 1, 2], 1),
             (np.float16, [4, 8], [1], 1),
             (np.int32, [3, 4], [1], 1),
             (np.int64, [3, 4], [1], 0),
@@ -426,6 +428,8 @@ class TestReduceProd:
         actual, expected = model_runner.run_sample(model, [x])
         if np.issubdtype(dtype, np.integer):
             atol = 0
+        elif dtype == np.float32:
+            atol = 1e-6
         else:
             # fp16 ReduceProd kernel accumulates in fp32 and rounds once on
             # the output write -- end-to-end error is ~1 ULP of the fp16
