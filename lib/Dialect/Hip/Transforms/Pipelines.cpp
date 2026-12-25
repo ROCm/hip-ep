@@ -204,6 +204,13 @@ void mlir::hip::buildOnnxToHipPipelineTail(
   //     the reference cases.
   pm.addPass(mlir::hip::createInferShapesPass());
 
+  // Let hipBLASLt apply a last-two-dims transpose feeding a matmul or gemm.
+  // This tail also carries what the rocMLIR flow leaves as HIP ops, never its
+  // head, which keeps the transpose for rocMLIR to fuse. It precedes fusion so
+  // the Q/DQ matmul fusion sees the transA / transB flags.
+  pm.addNestedPass<func::FuncOp>(
+      mlir::hip::createFoldTransposeIntoMatmulPass());
+
   // 1b*. HIP-to-HIP pattern rewriting, Such as Q/DQ fusion
   pm.addPass(mlir::hip::createHipFusionTransformPass());
 
