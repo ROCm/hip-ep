@@ -1231,6 +1231,13 @@ int wrap_gated_delta_net_ggml(RuntimeState *state, const float *query,
   return 0;
 }
 
+int wrap_prefetch(RuntimeState *state, const void *data, int64_t bytes,
+                  int64_t limit, int64_t competing_bytes, int64_t rows) {
+  (void)state, (void)data, (void)bytes, (void)limit, (void)competing_bytes,
+      (void)rows;
+  return 0;
+}
+
 int wrap_gated_delta_net_ggml_cache(
     RuntimeState *state, const float *query, const float *key,
     const float *value, const float *gate, const float *beta,
@@ -3010,8 +3017,8 @@ int wrap_matmul_nbits_group(
     const void *zero_points2, const void *zero_points3, void *out0, void *out1,
     void *out2, void *out3, int64_t N0, int64_t N1, int64_t N2, int64_t N3,
     int64_t M, int64_t K, int64_t batch_count, int64_t bits, int64_t block_size,
-    int64_t elem_size, int64_t scale_elem_size, int64_t epilogue,
-    const void *a_quant, const void *a_scale) {
+    int64_t elem_size, int64_t zp_elem_size, int64_t scale_elem_size,
+    int64_t epilogue, const void *a_quant, const void *a_scale) {
   (void)op_state_slot;
   (void)zero_points1;
   (void)zero_points2;
@@ -3031,6 +3038,7 @@ int wrap_matmul_nbits_group(
   (void)out1;
   (void)out2;
   (void)out3;
+  (void)zp_elem_size;
   (void)scale_elem_size;
   if (!state) {
     fprintf(stderr, "Invalid state in wrap_matmul_nbits_group\n");

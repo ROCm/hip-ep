@@ -65,6 +65,11 @@ if(BUILD_HIP_UNIT_TESTS)
   )
   target_link_libraries(hip-mlir-opt PRIVATE HipTestPasses)
 endif()
+if(HIPDNN_EP_BUILD_PYTORCH)
+  # The Torch dialect and convert-torch-to-hip, for the PyTorch lit tests.
+  target_compile_definitions(hip-mlir-opt PRIVATE HIPDNN_EP_BUILD_PYTORCH=1)
+  target_link_libraries(hip-mlir-opt PRIVATE HipTorchToHip)
+endif()
 # After the other libraries so the GNU ld rescan group is the last link item.
 hip_link_rocmlir_closure(hip-mlir-opt)
 
