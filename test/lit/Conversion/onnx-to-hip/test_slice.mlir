@@ -369,6 +369,7 @@ module {
     // CHECK: hip.slice
     // CHECK: hip.slice
     // CHECK: hip.slice
+    // CHECK: tensor.extract_slice
     return %flip, %seed, %backwards : tensor<?xf32>, tensor<?xf32>, tensor<?xf32>
   }
 
@@ -451,6 +452,7 @@ module {
     // CHECK: %[[CAP:.*]] = arith.select %[[EMPTY]], %[[D1]], %[[EXT]] : index
     // CHECK: tensor.empty(%[[D0]], %[[CAP]]) : tensor<?x?xi64>
     // CHECK: hip.slice
+    // CHECK: tensor.extract_slice
     return %r : tensor<?x?xi64>
   }
 
@@ -476,6 +478,7 @@ module {
     // CHECK: %[[CAP:.*]] = arith.select %[[EMPTY]], %[[DIM]], %[[EXT]] : index
     // CHECK: tensor.empty(%[[CAP]]) : tensor<?xi64>
     // CHECK: hip.slice
+    // CHECK: tensor.extract_slice
     return %r : tensor<?xi64>
   }
 
@@ -524,6 +527,7 @@ module {
     // CHECK: %[[CAP:.*]] = arith.select %[[EMPTY]], %[[D1]], %[[EXT]] : index
     // CHECK: tensor.empty(%[[D0]], %[[CAP]]) : tensor<?x?xi64>
     // CHECK: hip.slice
+    // CHECK: tensor.extract_slice
     return %r : tensor<?x?xi64>
   }
 
@@ -674,6 +678,7 @@ module {
     // CHECK: %[[CAP:.*]] = arith.select %{{.*}}, %[[D1]], %{{.*}} : index
     // CHECK: tensor.empty(%[[D0]], %[[CAP]]) : tensor<?x?xi64>
     // CHECK: hip.slice
+    // CHECK: tensor.extract_slice
     return %r : tensor<?x?xi64>
   }
 
@@ -704,6 +709,7 @@ module {
     // CHECK: %[[CAP:.*]] = arith.select %{{.*}}, %[[D1]], %{{.*}} : index
     // CHECK: tensor.empty(%[[D0]], %[[CAP]]) : tensor<?x?xi64>
     // CHECK: hip.slice
+    // CHECK: tensor.extract_slice
     return %r : tensor<?x?xi64>
   }
 
@@ -1099,6 +1105,7 @@ module {
     // CHECK-NOT: hip.readback_scalar
     // CHECK: tensor.empty(%{{.*}}, %{{.*}}, %{{.*}}, %{{.*}}) : tensor<?x?x?x?xf32>
     // CHECK: hip.slice
+    // CHECK: tensor.extract_slice
     return %r : tensor<?x?x?x?xf32>
   }
 

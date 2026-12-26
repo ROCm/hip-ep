@@ -67,13 +67,13 @@ namespace {
 // growing-Concat accumulator in an outlined `hip.loop` body and, as its header
 // states, "assumes ... v_init is pre-sized to full capacity (the canonical
 // `Slice(x, k, k, axis) -> Loop` pattern)". A zero-capacity init leaves the
-// loop appending chunks into nothing -- on Qwen3.6-VL's windowed attention
-// that surfaced as `memrefCopy(rank-2 strided) failed: invalid pitch argument`,
-// because the append subview's destination pitch was 0. A ranked result is
-// that allocation, so a zero length falls back to the data dim; see
-// buildAllocCapacity. An unranked result is never a seed: `hip.loop` requires
-// a ranked v_init, and loop outlining runs before this conversion. Consumers
-// have no other shape for it, so it always gets its exact length.
+// loop appending chunks into nothing because the append subview's destination
+// pitch is 0. `buildAllocCapacity` preserves that backing capacity. Whenever
+// SliceToHip can determine the logical extent, it publishes an exact
+// `tensor.extract_slice` view so shape-sensitive consumers see the logical
+// extent rather than the allocation capacity. The canonical accumulator seed
+// is recognized by its identical starts and ends SSA value and keeps the
+// capacity-shaped result.
 
 /// Return the dense-elements attribute backing \p value if it can be
 /// determined at compile time. Recognizes arith constants, inspectable
@@ -1077,7 +1077,10 @@ struct SliceToHip : public mlir::RewritePattern {
                    << *op << "\n");
       dynSizes.push_back(extent ? extent : dim);
       exactSizes.push_back(exact ? exact : (extent ? extent : dim));
-      needsExactView |= exactExtent && exact;
+      // The init may retain full capacity for a zero-length slice, but all
+      // consumers must see the exact logical extent. The accumulator-seed
+      // case leaves `exact` unset above and intentionally keeps that capacity.
+      needsExactView |= static_cast<bool>(exact);
     }
     mlir::Value init =
         mlir::tensor::EmptyOp::create(rewriter, loc, resultType.getShape(),
