@@ -5,6 +5,7 @@
 """ctypes binding for hip-ep's native MLIR compiler and runtime."""
 
 import ctypes
+import json
 import os
 import weakref
 from functools import lru_cache
@@ -16,6 +17,7 @@ from . import HipepError, HipepUnsupportedError
 
 _ABI_VERSION = 3
 _UNSUPPORTED = 1
+_INVALID_ARGUMENT = 2
 _ABI_DTYPES = {
     1: torch.float32,
     2: torch.float16,
@@ -86,6 +88,35 @@ def _load_library(path):
             _POINTER,
         ]
         library.hipep_pytorch_run_graph.restype = ctypes.c_int32
+        # The dynamic-shape calls are additive within ABI 3, so a library
+        # without them still loads and compiles static graphs.
+        try:
+            library.hipep_pytorch_is_dynamic.argtypes = [_POINTER]
+            library.hipep_pytorch_is_dynamic.restype = _U32
+            library.hipep_pytorch_output_shapes.argtypes = [
+                _POINTER,
+                _PTR(_I64),
+                ctypes.c_size_t,
+                _PTR(_I64),
+                ctypes.c_size_t,
+            ]
+            library.hipep_pytorch_output_shapes.restype = ctypes.c_int32
+            library.hipep_pytorch_run_graph_shaped.argtypes = [
+                _POINTER,
+                _PTR(_POINTER),
+                _U32,
+                _PTR(_I64),
+                ctypes.c_size_t,
+                _PTR(_POINTER),
+                _U32,
+                _POINTER,
+            ]
+            library.hipep_pytorch_run_graph_shaped.restype = ctypes.c_int32
+            library.supports_dynamic_shapes = True
+        except AttributeError:
+            library.supports_dynamic_shapes = False
+        library.hipep_pytorch_capabilities_json.argtypes = []
+        library.hipep_pytorch_capabilities_json.restype = ctypes.c_char_p
         library.hipep_pytorch_release_graph.argtypes = [_POINTER]
         library.hipep_pytorch_release_graph.restype = None
         library.hipep_pytorch_last_error.argtypes = []
@@ -132,6 +163,18 @@ def configured_library():
     return _load_library(path)
 
 
+@lru_cache(maxsize=None)
+def keep_whole_ops(library):
+    """The ops the library lowers whole, which the importer must not decompose."""
+    try:
+        keep_whole = json.loads(library.hipep_pytorch_capabilities_json())["keep_whole"]
+    except (ValueError, KeyError, TypeError) as error:
+        raise HipepError(
+            f"The hip-ep PyTorch backend library has no keep_whole list: {error!r}"
+        ) from error
+    return tuple(keep_whole)
+
+
 def _check_status(library, status, operation, *, compiling=False):
     if status == 0:
         return
@@ -142,8 +185,17 @@ def _check_status(library, status, operation, *, compiling=False):
     raise HipepError(f"{operation}: {detail}")
 
 
+class ShapeMismatchError(HipepError):
+    """Input sizes violate the signature a graph was compiled for."""
+
+
 class Executable:
-    """Own a native executable and its output descriptors."""
+    """Own a native executable and its output descriptors.
+
+    A graph compiled with symbolic sizes has ``dynamic`` set and reports -1 for
+    each dynamic size in ``outputs``; ``output_shapes`` gives the sizes for
+    concrete inputs and ``run_shaped`` runs on them.
+    """
 
     def __init__(self, library, device, assembly, output_count):
         handle = _POINTER()
@@ -184,6 +236,10 @@ class Executable:
         self._library = library
         self._handle = handle
         self.outputs = outputs
+        self.dynamic = bool(
+            getattr(library, "supports_dynamic_shapes", False)
+            and library.hipep_pytorch_is_dynamic(handle)
+        )
 
     def run(self, inputs, outputs, stream):
         input_ptrs = (_POINTER * len(inputs))(*(tensor.data_ptr() for tensor in inputs))
@@ -194,3 +250,54 @@ class Executable:
             self._handle, input_ptrs, len(inputs), output_ptrs, len(outputs), stream
         )
         _check_status(self._library, status, "hip-ep execution failed")
+
+    def output_shapes(self, input_shapes):
+        """Return the output sizes for ``input_shapes``.
+
+        Raises ``ShapeMismatchError`` if the sizes violate the compiled
+        signature: a static size, a symbol's range, or a constraint between
+        inputs.
+        """
+        if not getattr(self._library, "supports_dynamic_shapes", False):
+            raise HipepError("This hip-ep library cannot query output shapes")
+        flat = [size for shape in input_shapes for size in shape]
+        total = sum(len(shape) for _, shape, _ in self.outputs)
+        in_sizes = (_I64 * len(flat))(*flat)
+        out_sizes = (_I64 * total)()
+        status = self._library.hipep_pytorch_output_shapes(
+            self._handle, in_sizes, len(flat), out_sizes, total
+        )
+        if status == _INVALID_ARGUMENT:
+            raise ShapeMismatchError(self._detail())
+        _check_status(self._library, status, "hip-ep could not infer output shapes")
+        shapes, offset = [], 0
+        for _, shape, _ in self.outputs:
+            shapes.append(tuple(out_sizes[offset : offset + len(shape)]))
+            offset += len(shape)
+        return shapes
+
+    def run_shaped(self, inputs, outputs, stream):
+        """Run on ``inputs`` and ``outputs`` with concrete sizes."""
+        flat = [size for tensor in inputs for size in tensor.shape]
+        in_sizes = (_I64 * len(flat))(*flat)
+        input_ptrs = (_POINTER * len(inputs))(*(tensor.data_ptr() for tensor in inputs))
+        output_ptrs = (_POINTER * len(outputs))(
+            *(tensor.data_ptr() for tensor in outputs)
+        )
+        status = self._library.hipep_pytorch_run_graph_shaped(
+            self._handle,
+            input_ptrs,
+            len(inputs),
+            in_sizes,
+            len(flat),
+            output_ptrs,
+            len(outputs),
+            stream,
+        )
+        if status == _INVALID_ARGUMENT:
+            raise ShapeMismatchError(self._detail())
+        _check_status(self._library, status, "hip-ep execution failed")
+
+    def _detail(self):
+        message = self._library.hipep_pytorch_last_error()
+        return message.decode(errors="replace") if message else "no native diagnostic"

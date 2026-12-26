@@ -6,9 +6,12 @@
 #include "Conversion/TorchToHip/CastCodes.h"
 #include "Conversion/TorchToHip/CompileDevice.h"
 #include "Conversion/TorchToHip/Patterns.h"
+#include "Conversion/TorchToHip/TorchShape.h"
 
 #include "hip/Conversion/HipConversionUtils.h"
 #include "hip/Dialect/Hip/IR/HipDialect.h"
+#include "mlir/Dialect/Arith/IR/Arith.h"
+#include "mlir/Dialect/Arith/Utils/Utils.h"
 #include "mlir/Dialect/Func/IR/FuncOps.h"
 #include "mlir/Dialect/Tensor/IR/Tensor.h"
 #include "mlir/Dialect/Utils/ReshapeOpsUtils.h"
@@ -88,10 +91,10 @@ class ToDtypeLowering : public OpConversionPattern<Torch::AtenToDtypeOp> {
     auto inputType = dyn_cast<RankedTensorType>(input.getType());
     auto resultType =
         getTypeConverter()->convertType<RankedTensorType>(op.getResult());
-    if (!getStaticElementCount(inputType) || !resultType ||
+    if (!inputType || !resultType ||
+        (inputType.hasStaticShape() && !getStaticElementCount(inputType)) ||
         inputType.getShape() != resultType.getShape())
-      return rewriter.notifyMatchFailure(
-          op, "requires the same static tensor shape");
+      return rewriter.notifyMatchFailure(op, "requires the same tensor shape");
 
     Type targetElement = resultType.getElementType();
     Type torchDtype =
@@ -123,8 +126,7 @@ class ToDtypeLowering : public OpConversionPattern<Torch::AtenToDtypeOp> {
       return rewriter.notifyMatchFailure(op, "unsupported cast target type");
 
     Location loc = op.getLoc();
-    Value init = tensor::EmptyOp::create(rewriter, loc, resultType.getShape(),
-                                         targetElement);
+    Value init = hip::pytorch::emptyLike(rewriter, loc, input, targetElement);
     rewriter.replaceOp(op,
                        emitCast(rewriter, loc, context, input, init, *code));
     return success();
@@ -142,9 +144,10 @@ class PrimsCastLowering
     auto source = dyn_cast<RankedTensorType>(input.getType());
     auto result =
         getTypeConverter()->convertType<RankedTensorType>(op.getResult());
-    if (!getStaticElementCount(source) || !result ||
+    if (!source || !result ||
+        (source.hasStaticShape() && !getStaticElementCount(source)) ||
         source.getShape() != result.getShape())
-      return rewriter.notifyMatchFailure(op, "requires matching static shapes");
+      return rewriter.notifyMatchFailure(op, "requires matching shapes");
     Type to = result.getElementType();
     Type torchDtype =
         cast<Torch::ValueTensorType>(op.getResult().getType()).getDtype();
@@ -171,7 +174,7 @@ class PrimsCastLowering
     if (!code)
       return rewriter.notifyMatchFailure(op, "unsupported cast target type");
     Location loc = op.getLoc();
-    Value init = tensor::EmptyOp::create(rewriter, loc, result.getShape(), to);
+    Value init = hip::pytorch::emptyLike(rewriter, loc, input, to);
     rewriter.replaceOp(op,
                        emitCast(rewriter, loc, context, input, init, *code));
     return success();
@@ -266,6 +269,56 @@ Reassociation flattenReassociation(int64_t rank) {
   return reassociation;
 }
 
+/// The result sizes of a view whose size list may hold run-time ints and one
+/// -1. A -1 takes the static extent of the result type when it has one, and
+/// otherwise the element count of the input divided by the other sizes.
+FailureOr<SmallVector<OpFoldResult>>
+viewSizes(ConversionPatternRewriter &rewriter, Location loc, Value input,
+          RankedTensorType resultType, const hip::pytorch::MixedIntList &list) {
+  SmallVector<OpFoldResult> sizes(list.elements.begin(), list.elements.end());
+  if (static_cast<int64_t>(sizes.size()) != resultType.getRank())
+    return failure();
+  std::optional<unsigned> inferred;
+  for (auto [axis, size] : llvm::enumerate(sizes)) {
+    std::optional<int64_t> constant = getConstantIntValue(size);
+    if (!constant || *constant != -1)
+      continue;
+    if (inferred)
+      return failure();
+    inferred = axis;
+  }
+  if (!inferred)
+    return sizes;
+  if (!resultType.isDynamicDim(*inferred)) {
+    sizes[*inferred] = rewriter.getIndexAttr(resultType.getDimSize(*inferred));
+    return sizes;
+  }
+  Value count;
+  for (OpFoldResult extent : tensor::getMixedSizes(rewriter, loc, input)) {
+    Value value = getValueOrCreateConstantIndexOp(rewriter, loc, extent);
+    count = count ? Value(arith::MulIOp::create(rewriter, loc, count, value))
+                  : value;
+  }
+  Value known;
+  for (auto [axis, size] : llvm::enumerate(sizes)) {
+    if (axis == *inferred)
+      continue;
+    Value value = getValueOrCreateConstantIndexOp(rewriter, loc, size);
+    known = known ? Value(arith::MulIOp::create(rewriter, loc, known, value))
+                  : value;
+  }
+  if (!count)
+    return failure();
+  // A lone -1 (view(-1)) has an empty product of other sizes: flatten.
+  if (!known) {
+    sizes[*inferred] = count;
+    return sizes;
+  }
+  sizes[*inferred] =
+      arith::DivUIOp::create(rewriter, loc, count, known).getResult();
+  return sizes;
+}
+
 template <typename TorchOp>
 class ViewLowering : public OpConversionPattern<TorchOp> {
   using Base = OpConversionPattern<TorchOp>;
@@ -279,9 +332,14 @@ class ViewLowering : public OpConversionPattern<TorchOp> {
     auto resultType =
         this->getTypeConverter()->template convertType<RankedTensorType>(
             op.getResult());
-    auto elementCount = getStaticElementCount(inputType);
-    if (!elementCount || getStaticElementCount(resultType) != elementCount ||
+    if (!inputType || !resultType ||
         inputType.getElementType() != resultType.getElementType())
+      return rewriter.notifyMatchFailure(
+          op, "requires ranked tensors with identical element types");
+    if (!inputType.hasStaticShape() || !resultType.hasStaticShape())
+      return lowerDynamic(op, adaptor, input, inputType, resultType, rewriter);
+    auto elementCount = getStaticElementCount(inputType);
+    if (!elementCount || getStaticElementCount(resultType) != elementCount)
       return rewriter.notifyMatchFailure(
           op, "requires static shapes with identical element counts and types");
 
@@ -348,6 +406,50 @@ class ViewLowering : public OpConversionPattern<TorchOp> {
     rewriter.replaceOp(op, input);
     return success();
   }
+
+  // A view of a dynamic tensor. The result sizes come from the size list,
+  // which may hold run-time ints such as aten.size.int results; the view is a
+  // collapse or expand of the input when the shapes are related by a
+  // reassociation, so later proofs see through it.
+  LogicalResult lowerDynamic(TorchOp op, typename Base::OpAdaptor adaptor,
+                             Value input, RankedTensorType inputType,
+                             RankedTensorType resultType,
+                             ConversionPatternRewriter &rewriter) const {
+    Location loc = op.getLoc();
+    Value shapeOperand;
+    if constexpr (std::is_same_v<TorchOp, Torch::AtenViewOp>)
+      shapeOperand = adaptor.getSize();
+    else
+      shapeOperand = adaptor.getShape();
+    FailureOr<hip::pytorch::MixedIntList> list =
+        hip::pytorch::matchMixedIntList(rewriter, loc, shapeOperand);
+    if (failed(list))
+      return rewriter.notifyMatchFailure(op, "requires a size list of ints");
+    if (resultType.getRank() == 0 || inputType.getRank() == 0)
+      return rewriter.notifyMatchFailure(
+          op, "a dynamic view cannot change between rank zero and a ranked "
+              "tensor");
+    FailureOr<SmallVector<OpFoldResult>> sizes =
+        viewSizes(rewriter, loc, input, resultType, *list);
+    if (failed(sizes))
+      return rewriter.notifyMatchFailure(op, "cannot resolve the view sizes");
+    // Equal dynamic types do not mean equal extents ([s0, s1] vs [s1, s0]).
+    if (inputType == resultType &&
+        hip::pytorch::proveAllEqual(
+            *sizes, tensor::getMixedSizes(rewriter, loc, input))) {
+      rewriter.replaceOp(op, input);
+      return success();
+    }
+    std::optional<unsigned> inferredAxis;
+    for (auto [axis, size] : llvm::enumerate(list->elements))
+      if (std::optional<int64_t> constant = getConstantIntValue(size);
+          constant && *constant == -1)
+        inferredAxis = axis;
+    rewriter.replaceOp(op,
+                       hip::pytorch::reshapeTo(rewriter, loc, input, resultType,
+                                               *sizes, inferredAxis));
+    return success();
+  }
 };
 
 LogicalResult lowerPermutation(Operation *op, Value input,
@@ -355,12 +457,15 @@ LogicalResult lowerPermutation(Operation *op, Value input,
                                MutableArrayRef<int64_t> permutation,
                                ConversionPatternRewriter &rewriter) {
   auto inputType = dyn_cast<RankedTensorType>(input.getType());
-  if (!getStaticElementCount(inputType) || !getStaticElementCount(resultType) ||
+  const bool isStatic = inputType && resultType && inputType.hasStaticShape() &&
+                        resultType.hasStaticShape();
+  if (!inputType || !resultType ||
+      (isStatic && (!getStaticElementCount(inputType) ||
+                    !getStaticElementCount(resultType))) ||
       inputType.getElementType() != resultType.getElementType() ||
       permutation.size() != static_cast<size_t>(inputType.getRank()) ||
       inputType.getRank() != resultType.getRank())
-    return rewriter.notifyMatchFailure(op,
-                                       "requires a static tensor permutation");
+    return rewriter.notifyMatchFailure(op, "requires a tensor permutation");
 
   int64_t rank = inputType.getRank();
   SmallVector<bool> seen(rank, false);
@@ -368,7 +473,8 @@ LogicalResult lowerPermutation(Operation *op, Value input,
   for (auto [axis, dim] : llvm::enumerate(permutation)) {
     dim = Torch::toPositiveDim(dim, rank);
     if (!Torch::isValidDim(dim, rank) || seen[dim] ||
-        resultType.getDimSize(axis) != inputType.getDimSize(dim))
+        (!resultType.isDynamicDim(axis) && !inputType.isDynamicDim(dim) &&
+         resultType.getDimSize(axis) != inputType.getDimSize(dim)))
       return rewriter.notifyMatchFailure(op,
                                          "invalid permutation or result shape");
     seen[dim] = true;
@@ -384,9 +490,24 @@ LogicalResult lowerPermutation(Operation *op, Value input,
     return failure();
   Value context = *ctxOrFailure;
 
-  Value init =
-      tensor::EmptyOp::create(rewriter, op->getLoc(), resultType.getShape(),
-                              resultType.getElementType());
+  Value init;
+  if (isStatic) {
+    init =
+        tensor::EmptyOp::create(rewriter, op->getLoc(), resultType.getShape(),
+                                resultType.getElementType());
+  } else {
+    // Each result extent is the extent of the input axis it came from.
+    SmallVector<OpFoldResult> inputSizes =
+        tensor::getMixedSizes(rewriter, op->getLoc(), input);
+    SmallVector<OpFoldResult> sizes;
+    for (int64_t dim : permutation)
+      sizes.push_back(inputSizes[dim]);
+    FailureOr<Value> empty =
+        hip::pytorch::createEmpty(rewriter, op, resultType, sizes);
+    if (failed(empty))
+      return failure();
+    init = *empty;
+  }
   auto transpose =
       hip::TransposeOp::create(rewriter, op->getLoc(), context, input, init,
                                rewriter.getI64ArrayAttr(permutation));

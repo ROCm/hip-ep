@@ -33,7 +33,8 @@ void mlir::hip::addRocMlirFusionPasses(
     OpPassManager &pm, const FuseRocMlirAnchorPassOptions &fuseOptions,
     llvm::StringRef reportPath, bool winograd,
     const FuseRocMlirAttentionPassOptions &attentionOptions,
-    const RocMlirChannelsLastPassOptions &channelsLast) {
+    const RocMlirChannelsLastPassOptions &channelsLast,
+    const RocMlirFusionExtraOptions &extra) {
   // First, on the ops as the importer left them: an attention that arrives
   // as separate ops becomes one region before any pass regroups its ops. The
   // pass chooses the attention anchors, which every pass below reads from
@@ -43,12 +44,51 @@ void mlir::hip::addRocMlirFusionPasses(
     options.report = reportPath.str();
     pm.addNestedPass<func::FuncOp>(createFuseRocMlirAttentionPass(options));
   }
+  // The conv rewrites around an add and a channel concat (ConvFusion.h), in
+  // a fixed order, each once. The add merge first: it takes convs of the
+  // model, not the slices of a merged sibling group.
+  if (extra.convFusion) {
+    MergeConvAddPassOptions addOptions;
+    addOptions.verbose = extra.verbose;
+    pm.addNestedPass<func::FuncOp>(createMergeConvAddPass(addOptions));
+  }
   // Before the quantize preparation, which splits hip.matmul_nbits into the
   // chain the anchor fusion outlines: the merged op is split the same way.
   // Before Winograd too, so a merged sibling conv group stays one rocMLIR conv.
-  pm.addNestedPass<func::FuncOp>(createRocMlirMergeSiblingAnchorsPass());
-  if (winograd)
-    pm.addNestedPass<func::FuncOp>(createWinogradConvPass());
+  RocMlirMergeSiblingAnchorsPassOptions siblingOptions;
+  if (extra.convFusion) {
+    siblingOptions.sharedReaders = true;
+    siblingOptions.verbose = extra.verbose;
+  }
+  // The split pass below then leaves a merged conv alone and removes the
+  // mark.
+  siblingOptions.markDerived = extra.concatSplit || extra.convFusion;
+  pm.addNestedPass<func::FuncOp>(
+      createRocMlirMergeSiblingAnchorsPass(siblingOptions));
+  // After the sibling merge, so the two convs of a split are not merged with
+  // other readers of their inputs into a sliced group; before Winograd, whose
+  // gate then sees each half. It leaves the convs of the add merge alone
+  // (the derived mark) and, as the last pass of the set, removes the marks.
+  if (extra.concatSplit || extra.convFusion) {
+    SplitConvOverConcatPassOptions splitOptions;
+    splitOptions.split = extra.concatSplit;
+    splitOptions.stripDerived = true;
+    splitOptions.winograd = winograd;
+    splitOptions.layoutParams = extra.layoutParams;
+    splitOptions.channelsLastGate = extra.winogradChannelsLastGate;
+    splitOptions.viewRead = extra.winogradViewRead;
+    splitOptions.viewMinSpatial = extra.winogradViewMinSpatial;
+    splitOptions.verbose = extra.verbose;
+    pm.addNestedPass<func::FuncOp>(createSplitConvOverConcatPass(splitOptions));
+  }
+  if (winograd) {
+    WinogradConvPassOptions winogradOptions;
+    winogradOptions.viewRead = extra.winogradViewRead;
+    winogradOptions.viewMinSpatial = extra.winogradViewMinSpatial;
+    winogradOptions.layoutParams = extra.layoutParams;
+    winogradOptions.channelsLastGate = extra.winogradChannelsLastGate;
+    pm.addNestedPass<func::FuncOp>(createWinogradConvPass(winogradOptions));
+  }
   pm.addNestedPass<func::FuncOp>(createRocMlirMaxPoolAsViewsPass());
   pm.addNestedPass<func::FuncOp>(createHoistPointwiseOverViewsPass());
   pm.addNestedPass<func::FuncOp>(createRocMlirPrepareQuantPass());
@@ -99,6 +139,14 @@ void mlir::hip::buildRocMlirFusionPipeline(
   RocMlirChannelsLastPassOptions channelsLast;
   channelsLast.minSpatial = options.channelsLastMinSpatial;
   channelsLast.kyxc = options.channelsLastKyxc;
+  channelsLast.winogradStore = options.channelsLastWinogradStore;
+  channelsLast.padCarrier = options.channelsLastPadCarrier;
+  channelsLast.layoutParams = options.channelsLastLayoutParams;
+  channelsLast.winogradLoad = options.channelsLastWinogradLoad;
+  channelsLast.winogradViewLoad = options.channelsLastWinogradViewLoad;
+  channelsLast.resizeCarrier = options.channelsLastResizeCarrier;
+  channelsLast.poolCarrier = options.channelsLastPoolCarrier;
+  channelsLast.commuteViews = options.channelsLastCommuteViews;
   channelsLast.accelTypes.assign(options.channelsLastAccelTypes.begin(),
                                  options.channelsLastAccelTypes.end());
   addRocMlirFusionPasses(pm, fuseOptions, options.report, /*winograd=*/false,

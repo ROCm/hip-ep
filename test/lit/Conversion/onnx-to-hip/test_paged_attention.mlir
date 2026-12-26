@@ -196,6 +196,76 @@ module {
         : tensor<4x64xf16>, tensor<8x16x2x16xf16>, tensor<8x16x2x16xf16>
   }
 
+  // The importer can leave the query width dynamic (its producer's shape is
+  // only known at run time). It is narrowed to num_heads * head_size, with the
+  // head size taken from the cache.
+  func.func @test_dynamic_query_width(
+      %query: tensor<?x?xf16>,
+      %key: tensor<?x?xf16>,
+      %value: tensor<?x?xf16>,
+      %key_cache: tensor<8x16x2x16xf16>,
+      %value_cache: tensor<8x16x2x16xf16>,
+      %cum_seq: tensor<2xi32>,
+      %past_seqlens: tensor<1xi32>,
+      %block_table: tensor<1x8xi32>)
+      -> (tensor<?x?xf16>, tensor<8x16x2x16xf16>, tensor<8x16x2x16xf16>) {
+
+    // CHECK-LABEL: func.func @test_dynamic_query_width
+    // CHECK-SAME: (%[[CTX:[^:]*]]: !hip.context, %[[Q:[^:]*]]: tensor<?x?xf16>,
+    %0:3 = "onnx.Custom"(%query, %key, %value, %key_cache, %value_cache,
+                          %cum_seq, %past_seqlens, %block_table)
+        <{function_name = "PagedAttention"}>
+        {domain_name = "com.microsoft",
+         num_heads = 4 : si64,
+         kv_num_heads = 2 : si64}
+        : (tensor<?x?xf16>, tensor<?x?xf16>, tensor<?x?xf16>,
+           tensor<8x16x2x16xf16>, tensor<8x16x2x16xf16>, tensor<2xi32>,
+           tensor<1xi32>, tensor<1x8xi32>)
+        -> (tensor<?x?xf16>, tensor<8x16x2x16xf16>, tensor<8x16x2x16xf16>)
+
+    // CHECK: %[[QN:.*]] = tensor.cast %[[Q]] : tensor<?x?xf16> to tensor<?x64xf16>
+    // CHECK: hip.paged_attention(%[[CTX]]) ins(%[[QN]], {{.*}} : tensor<?x64xf16>,
+    // CHECK-NOT: onnx.Custom
+
+    return %0#0, %0#1, %0#2
+        : tensor<?x?xf16>, tensor<8x16x2x16xf16>, tensor<8x16x2x16xf16>
+  }
+
+  // Packed QKV: no separate key or value, so the query carries
+  // (num_heads + 2 * kv_num_heads) heads.
+  func.func @test_dynamic_packed_query_width(
+      %query: tensor<?x?xf16>,
+      %key_cache: tensor<8x16x2x16xf16>,
+      %value_cache: tensor<8x16x2x16xf16>,
+      %cum_seq: tensor<2xi32>,
+      %past_seqlens: tensor<1xi32>,
+      %block_table: tensor<1x8xi32>)
+      -> (tensor<?x?xf16>, tensor<8x16x2x16xf16>, tensor<8x16x2x16xf16>) {
+
+    %none = "onnx.NoValue"() {value} : () -> none
+
+    // CHECK-LABEL: func.func @test_dynamic_packed_query_width
+    // CHECK-SAME: (%[[CTX:[^:]*]]: !hip.context, %[[Q:[^:]*]]: tensor<?x?xf16>,
+    %0:3 = "onnx.Custom"(%query, %none, %none, %key_cache, %value_cache,
+                          %cum_seq, %past_seqlens, %block_table)
+        <{function_name = "PagedAttention"}>
+        {domain_name = "com.microsoft",
+         num_heads = 4 : si64,
+         kv_num_heads = 2 : si64}
+        : (tensor<?x?xf16>, none, none, tensor<8x16x2x16xf16>,
+           tensor<8x16x2x16xf16>, tensor<2xi32>, tensor<1xi32>,
+           tensor<1x8xi32>)
+        -> (tensor<?x?xf16>, tensor<8x16x2x16xf16>, tensor<8x16x2x16xf16>)
+
+    // CHECK: %[[QN:.*]] = tensor.cast %[[Q]] : tensor<?x?xf16> to tensor<?x128xf16>
+    // CHECK: hip.paged_attention(%[[CTX]]) ins(%[[QN]], {{.*}} : tensor<?x128xf16>,
+    // CHECK-NOT: key(
+    // CHECK-NOT: onnx.Custom
+
+    return %0#0, %0#1, %0#2
+        : tensor<?x?xf16>, tensor<8x16x2x16xf16>, tensor<8x16x2x16xf16>
+  }
+
   // A node without the cache outputs is outside the supported subset.
   func.func @test_unsupported_no_cache_outputs(
       %query: tensor<4x64xf16>,

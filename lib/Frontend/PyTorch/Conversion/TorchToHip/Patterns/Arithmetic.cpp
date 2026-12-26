@@ -6,6 +6,7 @@
 #include "Conversion/TorchToHip/BroadcastShape.h"
 #include "Conversion/TorchToHip/CastCodes.h"
 #include "Conversion/TorchToHip/Patterns.h"
+#include "Conversion/TorchToHip/TorchShape.h"
 
 #include "hip/Conversion/HipConversionUtils.h"
 #include "hip/Dialect/Hip/IR/HipDialect.h"
@@ -148,9 +149,14 @@ class BinaryLowering : public OpConversionPattern<TorchOp> {
     auto resultType =
         this->getTypeConverter()->template convertType<RankedTensorType>(
             op.getResult());
-    if (!lhsType || !rhsType || !resultType || !lhsType.hasStaticShape() ||
-        !rhsType.hasStaticShape() || !resultType.hasStaticShape())
-      return rewriter.notifyMatchFailure(op, "requires static tensors");
+    if (!lhsType || !rhsType || !resultType)
+      return rewriter.notifyMatchFailure(op, "requires ranked tensors");
+    const bool isStatic = lhsType.hasStaticShape() &&
+                          rhsType.hasStaticShape() &&
+                          resultType.hasStaticShape();
+    if (!isStatic && resultType.getRank() > 4)
+      return rewriter.notifyMatchFailure(
+          op, "a dynamic elementwise result needs rank 4 or less");
     Type element = resultType.getElementType();
     auto canPromote = [element](Type source) {
       return source == element ||
@@ -178,22 +184,24 @@ class BinaryLowering : public OpConversionPattern<TorchOp> {
     FailureOr<SmallVector<int64_t>> broadcast = hip::pytorch::inferBroadcast(
         op.getLoc(), lhsType.getShape(), rhsType.getShape());
     if (failed(broadcast) ||
-        ArrayRef<int64_t>(*broadcast) != resultType.getShape())
+        !hip::isResultTypeCompatibleWithInferredShape(resultType, *broadcast))
       return rewriter.notifyMatchFailure(op,
                                          "has incompatible broadcast shapes");
     ArrayRef<int64_t> shape = *broadcast;
     int64_t count = 1;
-    for (int64_t extent : shape)
-      count *= extent;
-    auto packing = packBroadcast(shape, {lhsType, rhsType});
+    if (isStatic)
+      for (int64_t extent : shape)
+        count *= extent;
+    auto packing = isStatic ? packBroadcast(shape, {lhsType, rhsType})
+                            : FailureOr<BroadcastPacking>(BroadcastPacking{
+                                  SmallVector<int64_t>(shape), {}});
 
     Location loc = op.getLoc();
     Value context = *ctxOrFailure;
     auto promote = [&](Value value, RankedTensorType type) -> Value {
       if (type.getElementType() == element)
         return value;
-      Value init =
-          tensor::EmptyOp::create(rewriter, loc, type.getShape(), element);
+      Value init = hip::pytorch::emptyLike(rewriter, loc, value, element);
       return hip::CastOp::create(
                  rewriter, loc, context, value, init,
                  rewriter.getI64IntegerAttr(element.isF16()
@@ -244,8 +252,20 @@ class BinaryLowering : public OpConversionPattern<TorchOp> {
     }
     lhs = packing->pack(rewriter, loc, lhs);
     rhs = packing->pack(rewriter, loc, rhs);
-    Value init =
-        tensor::EmptyOp::create(rewriter, loc, packing->shape, element);
+    Value init;
+    if (isStatic) {
+      init = tensor::EmptyOp::create(rewriter, loc, packing->shape, element);
+    } else {
+      // The destination takes its dynamic extents from the operands, with the
+      // rule result-shape reification uses, so the two always agree.
+      FailureOr<Value> empty = hip::createBroadcastEmptyTensor(
+          rewriter, loc, RankedTensorType::get(resultType.getShape(), element),
+          ValueRange{lhs, rhs});
+      if (failed(empty))
+        return rewriter.notifyMatchFailure(
+            op, "cannot size the dynamic broadcast result");
+      init = *empty;
+    }
     Value result =
         HipOp::create(rewriter, loc, context, lhs, rhs, init)->getResult(0);
     rewriter.replaceOp(op, packing->restore(rewriter, loc, result, resultType));
@@ -274,11 +294,15 @@ class ScalarLowering : public OpConversionPattern<TorchOp> {
     auto resultType =
         this->getTypeConverter()->template convertType<RankedTensorType>(
             op.getResult());
-    if (!inputType || !resultType || !inputType.hasStaticShape() ||
-        inputType.getShape() != resultType.getShape())
-      return rewriter.notifyMatchFailure(op,
-                                         "requires matching static tensors");
-    auto packing = packBroadcast(resultType.getShape(), {inputType});
+    if (!inputType || !resultType ||
+        inputType.getShape() != resultType.getShape() ||
+        (!inputType.hasStaticShape() && inputType.getRank() > 4))
+      return rewriter.notifyMatchFailure(
+          op, "requires matching tensors, static or of rank 4 or less");
+    auto packing = inputType.hasStaticShape()
+                       ? packBroadcast(resultType.getShape(), {inputType})
+                       : FailureOr<BroadcastPacking>(BroadcastPacking{
+                             SmallVector<int64_t>(resultType.getShape()), {}});
     if (failed(packing))
       return rewriter.notifyMatchFailure(
           op, "static tensor exceeds the elementwise kernel limits");
@@ -372,16 +396,13 @@ class ScalarLowering : public OpConversionPattern<TorchOp> {
     if (narrow32)
       input = hip::CastOp::create(
                   rewriter, loc, context, input,
-                  tensor::EmptyOp::create(
-                      rewriter, loc,
-                      cast<RankedTensorType>(input.getType()).getShape(),
-                      arithmeticType),
+                  hip::pytorch::emptyLike(rewriter, loc, input, arithmeticType),
                   rewriter.getI64IntegerAttr(hip::pytorch::kCastInt64))
                   ->getResult(0);
     if (widenHalf || promoteInt) {
       // Preserve the scalar's FP32 value until the FP16 result is rounded.
       Value floatInput =
-          tensor::EmptyOp::create(rewriter, loc, shape, arithmeticType);
+          hip::pytorch::emptyLike(rewriter, loc, input, arithmeticType);
       input = hip::CastOp::create(
                   rewriter, loc, context, input, floatInput,
                   rewriter.getI64IntegerAttr(hip::pytorch::kCastFloat32))
@@ -390,7 +411,7 @@ class ScalarLowering : public OpConversionPattern<TorchOp> {
     auto scalarType = RankedTensorType::get({}, arithmeticType);
     auto constant = hip::ConstantOp::create(
         rewriter, loc, scalarType, DenseElementsAttr::get(scalarType, scalar));
-    Value init = tensor::EmptyOp::create(rewriter, loc, shape, arithmeticType);
+    Value init = hip::pytorch::emptyLike(rewriter, loc, input, arithmeticType);
     Value rhs = constant->getResult(0);
     if constexpr (std::is_same_v<TorchOp, Torch::AtenRsubScalarOp>)
       std::swap(input, rhs);
@@ -401,21 +422,19 @@ class ScalarLowering : public OpConversionPattern<TorchOp> {
             : HipOp::create(rewriter, loc, context, input, rhs, init)
                   ->getResult(0);
     if (widenHalf) {
-      Value halfResult = tensor::EmptyOp::create(rewriter, loc, shape, element);
+      Value halfResult =
+          hip::pytorch::emptyLike(rewriter, loc, result, element);
       result = hip::CastOp::create(
                    rewriter, loc, context, result, halfResult,
                    rewriter.getI64IntegerAttr(hip::pytorch::kCastFloat16))
                    ->getResult(0);
     }
     if (narrow32)
-      result =
-          hip::CastOp::create(
-              rewriter, loc, context, result,
-              tensor::EmptyOp::create(
-                  rewriter, loc,
-                  cast<RankedTensorType>(result.getType()).getShape(), element),
-              rewriter.getI64IntegerAttr(hip::pytorch::kCastInt32))
-              ->getResult(0);
+      result = hip::CastOp::create(
+                   rewriter, loc, context, result,
+                   hip::pytorch::emptyLike(rewriter, loc, result, element),
+                   rewriter.getI64IntegerAttr(hip::pytorch::kCastInt32))
+                   ->getResult(0);
     rewriter.replaceOp(op, packing->restore(rewriter, loc, result, resultType));
     return success();
   }
@@ -434,9 +453,8 @@ class UnaryLowering : public OpConversionPattern<TorchOp> {
     auto resultType =
         this->getTypeConverter()->template convertType<RankedTensorType>(
             op.getResult());
-    if (!type || type != resultType || !type.hasStaticShape())
-      return rewriter.notifyMatchFailure(op,
-                                         "requires matching static tensors");
+    if (!type || type != resultType)
+      return rewriter.notifyMatchFailure(op, "requires matching tensors");
     Type element = type.getElementType();
     const bool halfSupported =
         element.isF16() && (std::is_same_v<TorchOp, Torch::AtenAbsOp> ||
@@ -473,10 +491,7 @@ class UnaryLowering : public OpConversionPattern<TorchOp> {
         rewriter.replaceOp(
             op, hip::MulOp::create(
                     rewriter, loc, *context, input, minusOne,
-                    tensor::EmptyOp::create(
-                        rewriter, loc,
-                        cast<RankedTensorType>(input.getType()).getShape(),
-                        element))
+                    hip::pytorch::emptyLike(rewriter, loc, input, element))
                     ->getResult(0));
         return success();
       }
@@ -490,8 +505,8 @@ class UnaryLowering : public OpConversionPattern<TorchOp> {
       return failure();
 
     Location loc = op.getLoc();
-    Value init = tensor::EmptyOp::create(rewriter, loc, type.getShape(),
-                                         type.getElementType());
+    Value init =
+        hip::pytorch::emptyLike(rewriter, loc, input, type.getElementType());
     auto result =
         HipOp::create(rewriter, loc, type, *ctxOrFailure, input, init);
     rewriter.replaceOp(op, result->getResult(0));
@@ -519,17 +534,17 @@ class GeluLowering : public OpConversionPattern<Torch::AtenGeluOp> {
     auto type = dyn_cast<RankedTensorType>(input.getType());
     auto resultType =
         getTypeConverter()->convertType<RankedTensorType>(op.getResult());
-    if (!type || type != resultType || !type.hasStaticShape() ||
+    if (!type || type != resultType ||
         (!type.getElementType().isF16() && !type.getElementType().isF32()))
       return rewriter.notifyMatchFailure(
-          op, "requires matching static FP16 or FP32 tensors");
+          op, "requires matching FP16 or FP32 tensors");
     FailureOr<Value> ctxOrFailure = hip::getContextArg(op, rewriter);
     if (failed(ctxOrFailure))
       return failure();
 
     Location loc = op.getLoc();
-    Value init = tensor::EmptyOp::create(rewriter, loc, type.getShape(),
-                                         type.getElementType());
+    Value init =
+        hip::pytorch::emptyLike(rewriter, loc, input, type.getElementType());
     auto result = hip::GeluOp::create(rewriter, loc, *ctxOrFailure, input, init,
                                       rewriter.getStringAttr(mode));
     rewriter.replaceOp(op, result->getResult(0));
@@ -547,21 +562,19 @@ class RsqrtLowering : public OpConversionPattern<Torch::AtenRsqrtOp> {
     auto type = dyn_cast<RankedTensorType>(input.getType());
     auto resultType =
         getTypeConverter()->convertType<RankedTensorType>(op.getResult());
-    if (!type || type != resultType || !type.hasStaticShape() ||
-        !type.getElementType().isF32())
-      return rewriter.notifyMatchFailure(
-          op, "requires matching static FP32 tensors");
+    if (!type || type != resultType || !type.getElementType().isF32())
+      return rewriter.notifyMatchFailure(op, "requires matching FP32 tensors");
     FailureOr<Value> ctxOrFailure = hip::getContextArg(op, rewriter);
     if (failed(ctxOrFailure))
       return failure();
 
     Location loc = op.getLoc();
     Value context = *ctxOrFailure;
-    Value sqrtInit = tensor::EmptyOp::create(rewriter, loc, type.getShape(),
-                                             type.getElementType());
+    Value sqrtInit =
+        hip::pytorch::emptyLike(rewriter, loc, input, type.getElementType());
     auto sqrt = hip::SqrtOp::create(rewriter, loc, context, input, sqrtInit);
-    Value resultInit = tensor::EmptyOp::create(rewriter, loc, type.getShape(),
-                                               type.getElementType());
+    Value resultInit =
+        hip::pytorch::emptyLike(rewriter, loc, input, type.getElementType());
     auto result = hip::ReciprocalOp::create(rewriter, loc, context,
                                             sqrt->getResult(0), resultInit);
     rewriter.replaceOp(op, result->getResult(0));
@@ -584,12 +597,10 @@ class WhereLowering : public OpConversionPattern<Torch::AtenWhereSelfOp> {
     auto resultType =
         getTypeConverter()->convertType<RankedTensorType>(op.getResult());
     if (!conditionType || !yesType || !noType || !resultType ||
-        !conditionType.hasStaticShape() || !yesType.hasStaticShape() ||
-        !noType.hasStaticShape() || !resultType.hasStaticShape() ||
         resultType.getRank() > 8 ||
         !conditionType.getElementType().isSignlessInteger(1))
       return rewriter.notifyMatchFailure(
-          op, "requires static tensors and a Boolean mask");
+          op, "requires ranked tensors and a Boolean mask");
 
     Type element = resultType.getElementType();
     if (yesType.getElementType() != element ||
@@ -605,7 +616,7 @@ class WhereLowering : public OpConversionPattern<Torch::AtenWhereSelfOp> {
     if (failed(valueShape) ||
         failed(resultShape = hip::pytorch::inferBroadcast(
                    op.getLoc(), *valueShape, conditionType.getShape())) ||
-        resultType.getShape() != ArrayRef<int64_t>(*resultShape))
+        !hip::isResultTypeCompatibleWithInferredShape(resultType, *resultShape))
       return rewriter.notifyMatchFailure(op,
                                          "has incompatible broadcast shapes");
 
@@ -614,8 +625,18 @@ class WhereLowering : public OpConversionPattern<Torch::AtenWhereSelfOp> {
       return failure();
     Value context = *ctxOrFailure;
     Location loc = op.getLoc();
-    Value init = tensor::EmptyOp::create(rewriter, loc, *resultShape,
-                                         resultType.getElementType());
+    Value init;
+    if (resultType.hasStaticShape()) {
+      init = tensor::EmptyOp::create(rewriter, loc, *resultShape,
+                                     resultType.getElementType());
+    } else {
+      FailureOr<Value> empty = hip::createBroadcastEmptyTensor(
+          rewriter, loc, resultType, ValueRange{condition, yes, no});
+      if (failed(empty))
+        return rewriter.notifyMatchFailure(
+            op, "cannot size the dynamic broadcast result");
+      init = *empty;
+    }
     auto selected =
         hip::WhereOp::create(rewriter, loc, context, condition, yes, no, init);
     rewriter.replaceOp(op, selected->getResult(0));
@@ -833,14 +854,11 @@ class ScalarBasePowLowering : public OpConversionPattern<TorchOp> {
     Location loc = op.getLoc();
     auto f32 = type.getElementType();
     if (integerExponent)
-      exponent =
-          hip::CastOp::create(
-              rewriter, loc, context, exponent,
-              tensor::EmptyOp::create(
-                  rewriter, loc,
-                  cast<RankedTensorType>(exponent.getType()).getShape(), f32),
-              rewriter.getI64IntegerAttr(hip::pytorch::kCastFloat32))
-              ->getResult(0);
+      exponent = hip::CastOp::create(
+                     rewriter, loc, context, exponent,
+                     hip::pytorch::emptyLike(rewriter, loc, exponent, f32),
+                     rewriter.getI64IntegerAttr(hip::pytorch::kCastFloat32))
+                     ->getResult(0);
     auto scalarType = RankedTensorType::get({}, f32);
     const float logOfBase =
         powerOfTwo ? std::log(floatBase)
@@ -883,15 +901,19 @@ class TensorBasePowLowering : public OpConversionPattern<TorchOp> {
     auto result =
         this->getTypeConverter()->template convertType<RankedTensorType>(
             op.getResult());
+    // A scalar exponent leaves the base's shape alone, so a dynamic dim passes
+    // through; a tensor exponent is broadcast against static shapes only.
     constexpr bool scalarExponent =
         std::is_same_v<TorchOp, Torch::AtenPowTensorScalarOp>;
-    if (!type || type != result || !type.hasStaticShape() ||
+    if (!type || type != result ||
+        (!scalarExponent && !type.hasStaticShape()) ||
         !(type.getElementType().isF32() ||
           (scalarExponent && type.getElementType().isF16())) ||
-        llvm::any_of(type.getShape(),
-                     [](int64_t extent) { return extent <= 0; }))
+        llvm::any_of(type.getShape(), [](int64_t extent) {
+          return !ShapedType::isDynamic(extent) && extent <= 0;
+        }))
       return rewriter.notifyMatchFailure(
-          op, "requires static positive FP32 base and result");
+          op, "requires a positive FP32 base and result");
 
     double exponent;
     if constexpr (std::is_same_v<TorchOp, Torch::AtenPowTensorScalarOp>) {
@@ -928,22 +950,19 @@ class TensorBasePowLowering : public OpConversionPattern<TorchOp> {
     // An FP16 base is raised in FP32 and rounded once, as the cube in the
     // tanh approximation of GELU is.
     const bool half = type.getElementType().isF16();
-    auto convert = [&](Value value, Type element, int64_t code) -> Value {
+    auto cast = [&](Value value, Type element, int64_t code) -> Value {
       return hip::CastOp::create(
                  rewriter, loc, context, value,
-                 tensor::EmptyOp::create(
-                     rewriter, loc,
-                     cast<RankedTensorType>(value.getType()).getShape(),
-                     element),
+                 hip::pytorch::emptyLike(rewriter, loc, value, element),
                  rewriter.getI64IntegerAttr(code))
           ->getResult(0);
     };
     if (half)
-      input = convert(input, rewriter.getF32Type(), hip::pytorch::kCastFloat32);
+      input = cast(input, rewriter.getF32Type(), hip::pytorch::kCastFloat32);
     auto computeType =
         half ? RankedTensorType::get(type.getShape(), rewriter.getF32Type())
              : type;
-    Value output = tensor::EmptyOp::create(rewriter, loc, type.getShape(),
+    Value output = hip::pytorch::emptyLike(rewriter, loc, input,
                                            computeType.getElementType());
     auto lowered =
         hip::PowOp::create(rewriter, loc, TypeRange{computeType}, context,
@@ -951,7 +970,7 @@ class TensorBasePowLowering : public OpConversionPattern<TorchOp> {
     Value powered = lowered->getResult(0);
     if (half)
       powered =
-          convert(powered, rewriter.getF16Type(), hip::pytorch::kCastFloat16);
+          cast(powered, rewriter.getF16Type(), hip::pytorch::kCastFloat16);
     rewriter.replaceOp(op, powered);
     return success();
   }

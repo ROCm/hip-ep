@@ -10,6 +10,7 @@ import sys
 import textwrap
 import threading
 import time
+import types
 
 import pytest
 import torch
@@ -52,7 +53,10 @@ def fake_native(monkeypatch):
         def __init__(self, library, device, assembly, output_count):
             self.output_count = output_count
 
-    def fake_import(module, inputs):
+        def output_shapes(self, shapes):
+            return shapes
+
+    def fake_import(module, inputs, dynamic_shapes=None, *, keep_whole):
         compiled.append(tuple(tensor.shape for tensor in inputs))
         program = torch.export.export(module, inputs, strict=False)
         return b"", program.call_spec.out_spec
@@ -61,6 +65,7 @@ def fake_native(monkeypatch):
         return [tensor.clone() for tensor in inputs]
 
     monkeypatch.setattr(_export, "configured_library", object)
+    monkeypatch.setattr(_export, "keep_whole_ops", lambda library: ())
     monkeypatch.setattr(_export, "import_mlir", fake_import)
     monkeypatch.setattr(_export, "Executable", FakeExecutable)
     monkeypatch.setattr(_export, "run_executable", fake_run)
@@ -84,10 +89,86 @@ def test_compiles_once_per_signature(fake_native):
     compiled(x + 1, scale, **kwargs)
     assert fake_native == [((2, 4), (3,))]
 
-    # A new size of the dynamic batch dimension specializes again.
+    # The batch dimension is dynamic in the program, so a new size reuses the
+    # compilation instead of specializing again.
     (wide, _), _ = _inputs(batch=5)
     compiled(wide, scale, **kwargs)
-    assert fake_native[1:] == [((5, 4), (3,))]
+    assert fake_native == [((2, 4), (3,))]
+
+
+def test_cpu_placements_become_the_compile_device():
+    cpu = b'%cpu = torch.constant.device "cpu"\n'
+    cuda = b'%d = torch.constant.device "cuda:0"\n'
+    assert (
+        _export._retarget_cpu_devices(cpu + cuda, torch.device("cuda", 1))
+        == b'%cpu = torch.constant.device "cuda:1"\n' + cuda
+    )
+    assert _export._retarget_cpu_devices(cuda, torch.device("cuda", 1)) == cuda
+
+
+def test_a_cpu_trace_is_retargeted_to_the_compile_device(fake_native, monkeypatch):
+    assemblies = []
+
+    class Recording:
+        def __init__(self, library, device, assembly, output_count):
+            assemblies.append(assembly)
+            self.output_count = output_count
+
+        def output_shapes(self, shapes):
+            return shapes
+
+    cpu_graph = b'%cpu = torch.constant.device "cpu"\n'
+    fake_import = _export.import_mlir
+    monkeypatch.setattr(_export, "Executable", Recording)
+    monkeypatch.setattr(
+        _export,
+        "import_mlir",
+        lambda module, inputs, shapes=None, **_: (
+            cpu_graph,
+            fake_import(module, inputs, keep_whole=())[1],
+        ),
+    )
+    compiled = _export.CompiledProgram(_program(), torch.device("cuda", 0))
+    leaves, spec = torch.utils._pytree.tree_flatten(_inputs())
+    compiled._compile(leaves, spec, (0, 2))
+    assert assemblies == [b'%cpu = torch.constant.device "cuda:0"\n']
+
+
+def test_falls_back_to_a_static_compile(fake_native, monkeypatch):
+    # A graph that cannot be compiled with symbolic sizes compiles per shape.
+    def refuse(module, inputs, dynamic_shapes=None, **kwargs):
+        if dynamic_shapes is not None:
+            raise HipepUnsupportedError("no symbolic sizes")
+        return fake_import(module, inputs, **kwargs)
+
+    fake_import = _export.import_mlir
+    monkeypatch.setattr(_export, "import_mlir", refuse)
+    compiled = _export.CompiledProgram(_program(), torch.device("cpu"))
+    (x, scale), kwargs = _inputs()
+    compiled(x, scale, **kwargs)
+    (wide, _), _ = _inputs(batch=5)
+    compiled(wide, scale, **kwargs)
+    compiled(wide, scale, **kwargs)
+    assert fake_native == [((2, 4), (3,)), ((5, 4), (3,))]
+
+
+def test_derived_size_compiles_for_the_concrete_shape(fake_native):
+    # 2 * batch is not one plain shape symbol, so the dynamic plan is refused
+    # and the call compiles statically instead of raising.
+    batch = torch.export.Dim("batch", min=1, max=16)
+    args, kwargs = _inputs(batch=4)
+    program = torch.export.export(
+        _Scaled().eval(),
+        args,
+        kwargs,
+        dynamic_shapes={"x": {0: 2 * batch}, "scale": None, "bias": None},
+    )
+    compiled = _export.CompiledProgram(program, torch.device("cpu"))
+    (x, scale), kwargs = _inputs(batch=4)
+    compiled(x, scale, **kwargs)
+    (wide, _), _ = _inputs(batch=8)
+    compiled(wide, scale, **kwargs)
+    assert fake_native == [((4, 4), (3,)), ((8, 4), (3,))]
 
 
 def test_scalar_values_are_keyed_by_type_and_exact_value(fake_native, monkeypatch):
@@ -96,7 +177,10 @@ def test_scalar_values_are_keyed_by_type_and_exact_value(fake_native, monkeypatc
     # A scalar the program was not exported with fails its guard, so count the
     # compilations without running them.
     monkeypatch.setattr(
-        compiled, "_compile", lambda *args: calls.append(args) or (object(), None)
+        compiled,
+        "_compile",
+        lambda *args: calls.append(args)
+        or (types.SimpleNamespace(output_shapes=tuple), None),
     )
     (x, _), kwargs = _inputs()
 
@@ -242,19 +326,18 @@ def test_cache_drops_the_least_recently_used_signature(fake_native):
     compiled = _export.CompiledProgram(
         _program(), torch.device("cpu"), max_cache_size=2
     )
-    (_, scale), kwargs = _inputs()
+    built = []
 
-    def call(batch):
-        (x, _), _ = _inputs(batch=batch)
-        compiled.prepare(x, scale, **kwargs)
+    def get(key):
+        return compiled._cached(key, lambda: built.append(key) or key)
 
-    for batch in (2, 3, 2, 4):  # 3 is the least recently used when 4 arrives
-        call(batch)
-    assert len(fake_native) == 3
-    call(2)
-    assert len(fake_native) == 3
-    call(3)
-    assert len(fake_native) == 4
+    for key in ("a", "b", "a", "c"):  # "b" is the least recently used at "c"
+        get(key)
+    assert built == ["a", "b", "c"]
+    get("a")
+    assert built == ["a", "b", "c"]
+    get("b")
+    assert built == ["a", "b", "c", "b"]
     assert len(compiled._compiled) == 2
 
 
