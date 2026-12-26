@@ -48,12 +48,23 @@ set_target_properties(hipep_backend_graph PROPERTIES
 
 add_library(hipep_backend SHARED
   Api.cpp
+  BlasWarmup.cpp
   Engine.cpp)
 target_include_directories(hipep_backend PRIVATE
   "${CMAKE_CURRENT_SOURCE_DIR}/include"
   "${PROJECT_SOURCE_DIR}/include"
   "${PROJECT_SOURCE_DIR}/backend-mlir-compiler/custom-op-mlir/src")
 target_compile_definitions(hipep_backend PRIVATE HIPEP_BACKEND_BUILD)
+# hipBLASLt's headers only: its functions are looked up in the library the
+# runtime's code loads (BlasWarmup.cpp).
+if(NOT HIPDNN_EP_DISABLE_VENDOR_BLAS)
+  find_package(hipblaslt QUIET)
+  if(hipblaslt_FOUND)
+    target_include_directories(hipep_backend PRIVATE
+      $<TARGET_PROPERTY:roc::hipblaslt,INTERFACE_INCLUDE_DIRECTORIES>)
+    target_compile_definitions(hipep_backend PRIVATE HIPEP_BACKEND_BLAS_WARMUP)
+  endif()
+endif()
 target_link_libraries(hipep_backend PRIVATE
   hipep_backend_graph
   morphizen-custom-op-mlir
