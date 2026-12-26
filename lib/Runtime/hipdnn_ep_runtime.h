@@ -1887,6 +1887,14 @@ int wrap_rms_norm(RuntimeState *state, void *input, void *scale, void *output,
                   int64_t norm_num_elements, int64_t input_dtype,
                   int64_t scale_dtype, int64_t output_dtype, int64_t axis,
                   float epsilon, int64_t stash_type);
+// hip.rms_norm {round_steps}: wrap_rms_norm with the bits of the separate fp32
+// ops (hip_custom_kernels.h, hip_rms_norm_steps).
+int wrap_rms_norm_steps(RuntimeState *state, void *input, void *scale,
+                        void *output, int64_t input_num_elements,
+                        int64_t scale_num_elements, int64_t norm_num_elements,
+                        int64_t input_dtype, int64_t scale_dtype,
+                        int64_t output_dtype, int64_t axis, float epsilon,
+                        int64_t stash_type);
 
 // LayerNormalization operation wrapper (standard ONNX opset 17+)
 // bias, mean, inv_std may be nullptr when optional inputs/outputs are absent
@@ -2079,7 +2087,7 @@ int wrap_skip_simplified_layer_norm(
 // Same op with an element size per tensor (bias shares skip's); emitted when
 // they differ, e.g. an fp32 residual with fp16 skip/gamma/output, or when
 // round_sum is set. A sum_element_size is ignored when input_skip_bias_sum is
-// nullptr. round_sum rounds the sum to its storage type before normalizing.
+// nullptr. round_sum gives the bits of a separate Add and wrap_rms_norm.
 int wrap_skip_simplified_layer_norm_mixed(
     RuntimeState *state, void *input, void *skip, void *gamma, void *bias,
     void *output, void *input_skip_bias_sum, int64_t input_num_elements,

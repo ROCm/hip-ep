@@ -43,6 +43,7 @@ inline Value getNullableMemRefPtr(Value memref,
 //   -> wrap_rms_norm(state, input, scale, output,
 //        input_num_elements, scale_num_elements, norm_num_elements,
 //        element_size_bytes, axis, epsilon, stash_type)
+// round_steps calls wrap_rms_norm_steps with the same arguments.
 // Rank-generic. norm_num_elements is the ONNX reduction width -- the product
 // of the input dims from `axis` on -- so a 3D [B,S,D] input with axis = -1
 // normalizes B*S rows of width D. It has to be computed here, the only place
@@ -130,7 +131,8 @@ struct RmsNormOpLowering : public ConvertOpToLLVMPattern<RmsNormOp> {
     };
 
     FailureOr<LLVM::LLVMFuncOp> funcOp = LLVM::lookupOrCreateFn(
-        rewriter, module, kWrapRmsNorm, paramTypes, rewriter.getI32Type());
+        rewriter, module, op.getRoundSteps() ? kWrapRmsNormSteps : kWrapRmsNorm,
+        paramTypes, rewriter.getI32Type());
     if (failed(funcOp))
       return failure();
 

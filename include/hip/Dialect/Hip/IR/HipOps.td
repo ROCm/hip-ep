@@ -1961,6 +1961,11 @@ def Hip_RmsNormOp : Hip_DpsOp_WithInfer<"rms_norm", "Output"> {
     hip-fold-layer-norm cast folds produce such mixes); the result is rounded
     to the output element type once.
 
+    With `round_steps` the result has the bits of the separate fp32 ops
+    (square, hip.reduce_mean, add, hip.sqrt, hip.reciprocal, mul), each of
+    which rounds. hip-fold-layer-norm sets it when it folds such a chain. The
+    normalized width must then be above 32 and below 8192.
+
     Uses destination-passing style: output buffer is provided as argument.
 
     Example:
@@ -1987,7 +1992,8 @@ def Hip_RmsNormOp : Hip_DpsOp_WithInfer<"rms_norm", "Output"> {
     Hip_TensorOrMemRef:$output,
     I64Attr:$axis,
     F32Attr:$epsilon,
-    I64Attr:$stash_type
+    I64Attr:$stash_type,
+    UnitAttr:$round_steps
   );
 
   // result_tensors inherited from Hip_DpsOp
@@ -2744,10 +2750,11 @@ def Hip_SkipRmsNormOp :
     allocated but neither written nor read.
 
     The adds run in fp32. Without `round_sum` the fp32 sum is normalized, as
-    ORT's SkipSimplifiedLayerNormalization does. With `round_sum` it is first
-    rounded to the sum's element type, which is what hip-fold-layer-norm sets
-    when it folds a separate hip.add into the norm. `round_sum` excludes
-    quant_outputs.
+    ORT's SkipSimplifiedLayerNormalization does. With `round_sum`, which
+    hip-fold-layer-norm sets when it folds a separate hip.add into a
+    hip.rms_norm, the result has the bits of those two ops: the sum is first
+    rounded to its element type, and the squares add in hip.rms_norm's order.
+    `round_sum` excludes quant_outputs.
 
     Uses destination-passing style: output buffers are provided as arguments.
 

@@ -3079,6 +3079,26 @@ HIP_KERNEL_API int hip_rms_norm(
     int scale_dtype,
     int output_dtype);
 
+/* hip_rms_norm with the bits of the fp32 op chain it replaces (x * x,
+ * hip.reduce_mean, + epsilon, sqrt, reciprocal, x * inv): each step rounds to
+ * FP32 and the squares add in hip_reduce_mean's order. norm_size must lie
+ * strictly between the two bounds, where that order does not depend on
+ * `outer`; anything else returns -1. */
+#define HIP_RMS_NORM_STEPS_MIN_EXCLUSIVE 32
+#define HIP_RMS_NORM_STEPS_MAX_EXCLUSIVE 8192
+HIP_KERNEL_API int hip_rms_norm_steps(
+    void* stream,
+    const void* input,
+    const void* scale,
+    void* output,
+    int64_t outer,
+    int64_t norm_size,
+    int64_t scale_rows,
+    float epsilon,
+    int input_dtype,
+    int scale_dtype,
+    int output_dtype);
+
 /* =========================================================================
  * Gated RMS Normalization (com.microsoft GatedRMSNorm)
  * =========================================================================
@@ -3324,17 +3344,16 @@ HIP_KERNEL_API int hip_skip_rms_norm(
     int hip_dtype);
 
 /* hip_skip_rms_norm with a dtype per tensor (bias shares skip's). Besides the
- * all-equal case, which forwards to hip_skip_rms_norm unless round_sum is
- * set, the supported combinations are
+ * all-equal case, which forwards to hip_skip_rms_norm, the supported
+ * combinations are
  *   - input FLOAT32, skip/gamma/output FLOAT16, sum FLOAT32: an fp32 residual
  *     stream in an fp16 model, with the Casts on skip, gamma and output
  *     folded in;
  *   - input/skip/output/sum FLOAT16, gamma FLOAT32: an fp16 residual stream
  *     normalized with an fp32 scale.
  * Pass sum_dtype = input_dtype when input_skip_bias_sum is null. A non-zero
- * round_sum rounds the sum to sum_dtype before the norm reads it, which is
- * what a separate Add followed by an RMS norm computes. Returns -1 for any
- * other combination. */
+ * round_sum forwards to hip_add_rms_norm. Returns -1 for any other
+ * combination. */
 HIP_KERNEL_API int hip_skip_rms_norm_mixed(
     void* stream,
     const void* input,
@@ -3352,6 +3371,27 @@ HIP_KERNEL_API int hip_skip_rms_norm_mixed(
     int output_dtype,
     int sum_dtype,
     int round_sum);
+
+/* A separate Add followed by hip_rms_norm, in one launch and with the bits of
+ * the two: the sum is rounded to sum_dtype before the norm reads it, and the
+ * norm adds the squares in hip_rms_norm's order, not in hip_skip_rms_norm's.
+ * Arguments and dtype combinations are hip_skip_rms_norm_mixed's. */
+HIP_KERNEL_API int hip_add_rms_norm(
+    void* stream,
+    const void* input,
+    const void* skip,
+    const void* scale,
+    const void* bias,              // optional
+    void* output,
+    void* sum_out,                 // optional
+    int64_t outer,
+    int64_t norm_size,
+    float epsilon,
+    int input_dtype,
+    int skip_dtype,
+    int scale_dtype,
+    int output_dtype,
+    int sum_dtype);
 
 /* Most rows a producer quantizes for hip.matmul_nbits_group: a decode row or
  * the rows of a speculative verify call. */
