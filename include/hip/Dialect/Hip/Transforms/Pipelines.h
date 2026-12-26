@@ -72,6 +72,10 @@ struct OnnxToHipPipelineOptions
       *this, "resolve-pool-domain-conflicts",
       llvm::cl::desc("Resolve device pool domain conflicts across calls"),
       llvm::cl::init(true)};
+  /// Lets hip-resolve-if-result-dims read shape tensors held by memory-address
+  /// carriers. Deliberately not a textual option: only an in-process caller
+  /// that owns the importer's storage may set it.
+  bool allowMemoryShapeConstants = false;
   Option<bool> demoteF64{
       *this, "demote-f64",
       llvm::cl::desc(
