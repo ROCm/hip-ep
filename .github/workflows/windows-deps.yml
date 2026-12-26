@@ -526,10 +526,17 @@ jobs:
       cache_key: ${{ steps.key.outputs.value }}
 
     steps:
+      - name: Checkout the Strix Halo test patch
+        uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        with:
+          path: strix-ci-source
+          sparse-checkout: .github/patches
+          show-progress: false
+
       - name: Compute cache key
         id: key
         shell: bash
-        run: echo "value=windows-oga-${{ env.OGA_VERSION }}-engbench-pr${{ env.OGA_PR_PATCHES }}-ort${{ env.ONNXRUNTIME_VERSION }}-ortpr${{ env.ONNXRUNTIME_PR_PATCHES }}" >> "$GITHUB_OUTPUT"
+        run: echo "value=windows-oga-${{ env.OGA_VERSION }}-engbench-pr${{ env.OGA_PR_PATCHES }}-strix-${{ hashFiles('strix-ci-source/.github/patches/strix-halo-oga-selection.patch') }}-ort${{ env.ONNXRUNTIME_VERSION }}-ortpr${{ env.ONNXRUNTIME_PR_PATCHES }}" >> "$GITHUB_OUTPUT"
 
       # Same as amdgpu: materialize a cache hit so the upload below always
       # publishes this run's copy. A later eviction must not strand the build.
@@ -643,6 +650,18 @@ jobs:
               throw "PR #$pr failed to apply (exit $LASTEXITCODE)"
             }
           }
+
+      - name: Apply the integrated Strix Halo OGA patch
+        if: steps.cache-oga.outputs.cache-hit != 'true'
+        shell: pwsh
+        working-directory: ${{ github.workspace }}\source-oga
+        run: |
+          $patch = Join-Path $env:GITHUB_WORKSPACE 'strix-ci-source/.github/patches/strix-halo-oga-selection.patch'
+          Get-FileHash -Algorithm SHA256 -LiteralPath $patch
+          git apply --check $patch
+          if ($LASTEXITCODE -ne 0) { throw 'The Strix Halo test patch does not apply to pinned OGA' }
+          git apply $patch
+          if ($LASTEXITCODE -ne 0) { throw 'Applying the Strix Halo test patch failed' }
 
       - name: Prepare ORT_HOME for OGA
         if: steps.cache-oga.outputs.cache-hit != 'true'

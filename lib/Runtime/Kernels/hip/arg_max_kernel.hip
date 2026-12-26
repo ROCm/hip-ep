@@ -27,10 +27,21 @@
 #include <cstdint>
 #include <cstdio>
 #include <limits>
+#include <type_traits>
 
 namespace {
 
 constexpr int kMaxRank = 8;
+constexpr int kBlockSize = 256;
+constexpr int kValuesPerTile = 2048;
+constexpr int kMinParallelWidth = 8192;
+constexpr int kMaxParallelWidth = 1 << 20;
+constexpr int kMaxParallelRows = 4;
+
+struct PartialMaximum {
+  float value;
+  int index;
+};
 
 struct ArgMaxGeom {
   int64_t rank;
@@ -129,14 +140,98 @@ __global__ void arg_max_kernel(const T *__restrict__ data,
   argmax_row(data, indices, geom, row_id, select_last);
 }
 
+__device__ PartialMaximum choose_max(PartialMaximum a, PartialMaximum b,
+                                     int select_last) {
+  // An empty lane loses even when the input contains negative infinity.
+  if (b.index < 0)
+    return a;
+  if (a.index < 0)
+    return b;
+  const bool b_wins_tie = select_last ? b.index > a.index : b.index < a.index;
+  return argmax_take_float(b.value, a.value, b_wins_tie) ? b : a;
+}
+
+__device__ PartialMaximum reduce_block(PartialMaximum local, int select_last) {
+  __shared__ PartialMaximum maxima[kBlockSize];
+  const int lane = threadIdx.x;
+  maxima[lane] = local;
+  __syncthreads();
+  for (int stride = kBlockSize / 2; stride > 0; stride /= 2) {
+    if (lane < stride)
+      maxima[lane] = choose_max(maxima[lane], maxima[lane + stride], select_last);
+    __syncthreads();
+  }
+  return maxima[0];
+}
+
+template <typename T>
+__global__ void arg_max_tiles(const T *__restrict__ data,
+                              PartialMaximum *__restrict__ partials, int width,
+                              int select_last) {
+  const T *row = data + static_cast<int64_t>(blockIdx.y) * width;
+  const int start = blockIdx.x * kValuesPerTile;
+  const int end = min(start + kValuesPerTile, width);
+  PartialMaximum best{0, -1};
+  for (int i = start + threadIdx.x; i < end; i += kBlockSize)
+    best = choose_max(best, {static_cast<float>(row[i]), i}, select_last);
+  const auto winner = reduce_block(best, select_last);
+  if (threadIdx.x == 0)
+    partials[blockIdx.y * gridDim.x + blockIdx.x] = winner;
+}
+
+__global__ void arg_max_commit(const PartialMaximum *__restrict__ partials,
+                               int64_t *__restrict__ indices, int tiles,
+                               int select_last) {
+  const auto *row = partials + blockIdx.x * tiles;
+  PartialMaximum best{0, -1};
+  for (int i = threadIdx.x; i < tiles; i += kBlockSize)
+    best = choose_max(best, row[i], select_last);
+  const auto winner = reduce_block(best, select_last);
+  if (threadIdx.x == 0)
+    indices[blockIdx.x] = winner.index;
+}
+
+int parallel_tiles(int64_t rows, int64_t width) {
+  if (rows < 1 || rows > kMaxParallelRows || width < kMinParallelWidth ||
+      width > kMaxParallelWidth)
+    return 0;
+  return (static_cast<int>(width) + kValuesPerTile - 1) / kValuesPerTile;
+}
+
+size_t parallel_workspace(const ArgMaxGeom &geom) {
+  if (geom.axis != geom.rank - 1)
+    return 0;
+  return parallel_tiles(geom.num_rows, geom.axis_size) *
+         static_cast<size_t>(geom.num_rows) * sizeof(PartialMaximum);
+}
+
 template <typename T>
 static int launch_arg_max(void *stream, const void *data, void *indices,
-                          const ArgMaxGeom &geom, int select_last) {
+                          const ArgMaxGeom &geom, int select_last,
+                          void *workspace = nullptr, size_t workspace_bytes = 0) {
   if (geom.num_rows <= 0)
     return 0;
 
   hipStream_t hip_stream = static_cast<hipStream_t>(stream);
-  constexpr int kBlockSize = 256;
+  if constexpr (std::is_same_v<T, float> || std::is_same_v<T, __half>) {
+    const size_t bytes = parallel_workspace(geom);
+    if (workspace && bytes && workspace_bytes >= bytes) {
+      const int tiles = parallel_tiles(geom.num_rows, geom.axis_size);
+      auto *partials = static_cast<PartialMaximum *>(workspace);
+      (void)hipGetLastError();
+      hipLaunchKernelGGL(HIP_KERNEL_NAME(arg_max_tiles<T>),
+                         dim3(tiles, static_cast<unsigned>(geom.num_rows)),
+                         dim3(kBlockSize), 0, hip_stream,
+                         static_cast<const T *>(data), partials,
+                         static_cast<int>(geom.axis_size), select_last);
+      if (const auto error = hipGetLastError(); error != hipSuccess)
+        return static_cast<int>(error);
+      hipLaunchKernelGGL(arg_max_commit, dim3(static_cast<unsigned>(geom.num_rows)),
+                         dim3(kBlockSize), 0, hip_stream, partials,
+                         static_cast<int64_t *>(indices), tiles, select_last);
+      return static_cast<int>(hipGetLastError());
+    }
+  }
   int grid_size =
       static_cast<int>((geom.num_rows + kBlockSize - 1) / kBlockSize);
 
@@ -157,10 +252,27 @@ static int launch_arg_max(void *stream, const void *data, void *indices,
 
 } // namespace
 
-extern "C" int hip_arg_max(void *stream, const void *data, void *indices,
-                           int64_t axis, int64_t select_last_index,
-                           int64_t rank, const int64_t *data_shape,
-                           int hip_dtype) {
+extern "C" size_t hip_arg_max_workspace_bytes(int64_t axis, int64_t rank,
+                                               const int64_t *data_shape,
+                                               int hip_dtype) {
+  if (!data_shape || rank <= 0 || rank > kMaxRank ||
+      (axis != -1 && axis != rank - 1) ||
+      (hip_dtype != HIP_DTYPE_FLOAT16 && hip_dtype != HIP_DTYPE_FLOAT32))
+    return 0;
+  int64_t rows = 1;
+  for (int64_t i = 0; i < rank - 1; ++i) {
+    if (data_shape[i] <= 0 || data_shape[i] > kMaxParallelRows / rows)
+      return 0;
+    rows *= data_shape[i];
+  }
+  return parallel_tiles(rows, data_shape[rank - 1]) *
+         static_cast<size_t>(rows) * sizeof(PartialMaximum);
+}
+
+extern "C" int hip_arg_max_with_workspace(
+    void *stream, const void *data, void *indices, int64_t axis,
+    int64_t select_last_index, int64_t rank, const int64_t *data_shape,
+    int hip_dtype, void *workspace, size_t workspace_bytes) {
   if (!data || !indices || !data_shape)
     return -1;
   if (rank <= 0 || rank > kMaxRank)
@@ -215,12 +327,14 @@ extern "C" int hip_arg_max(void *stream, const void *data, void *indices,
   int select_last = select_last_index != 0 ? 1 : 0;
   switch (hip_dtype) {
   case HIP_DTYPE_FLOAT16:
-    return launch_arg_max<__half>(stream, data, indices, geom, select_last);
+    return launch_arg_max<__half>(stream, data, indices, geom, select_last,
+                                  workspace, workspace_bytes);
   case HIP_DTYPE_BFLOAT16:
     return launch_arg_max<hip_bfloat16>(stream, data, indices, geom,
                                         select_last);
   case HIP_DTYPE_FLOAT32:
-    return launch_arg_max<float>(stream, data, indices, geom, select_last);
+    return launch_arg_max<float>(stream, data, indices, geom, select_last,
+                                 workspace, workspace_bytes);
   case HIP_DTYPE_FLOAT64:
     return launch_arg_max<double>(stream, data, indices, geom, select_last);
   case HIP_DTYPE_INT8:
@@ -240,4 +354,13 @@ extern "C" int hip_arg_max(void *stream, const void *data, void *indices,
             hip_dtype);
     return -1;
   }
+}
+
+extern "C" int hip_arg_max(void *stream, const void *data, void *indices,
+                            int64_t axis, int64_t select_last_index,
+                            int64_t rank, const int64_t *data_shape,
+                            int hip_dtype) {
+  return hip_arg_max_with_workspace(stream, data, indices, axis,
+                                    select_last_index, rank, data_shape,
+                                    hip_dtype, nullptr, 0);
 }

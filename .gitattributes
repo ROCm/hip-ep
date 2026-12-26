@@ -24,3 +24,6 @@ test/lit/Loom/** text eol=lf
 lib/Loom/**/*.bin binary
 lib/Loom/**/*.gz binary
 test/unit/loom/**/*.npz binary
+
+# Keep unified-diff context prefixes and a stable CI cache fingerprint.
+.github/patches/strix-halo-oga-selection.patch text eol=lf whitespace=-blank-at-eol
