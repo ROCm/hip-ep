@@ -1,0 +1,61 @@
+// Copyright (C) 2026 Advanced Micro Devices, Inc. All rights reserved.
+// Licensed under the MIT License.
+
+// wrap_gemm's offline hipBLASLt LUT (README.md in this directory).
+//
+// One table per GPU and hipBLASLt build: the hipBLASLt solution measured
+// offline for each exact wrap_gemm problem. A solution index names a kernel
+// only within the hipBLASLt build and kernel library it was read from, so a
+// table applies only to the arch, CU count and hipBLASLt stamp it records.
+// There is no nearest-neighbour answer: a problem without a row is selected
+// at run time as before.
+
+namespace hipdnn_ep.hipblaslt_gemm_lut.fbs;
+
+// wrap_gemm's typeCode. Append only: tables store these values.
+enum GemmType : byte {
+  F16 = 0,
+  F32 = 1,
+  F64 = 2,
+  BF16 = 3
+}
+
+table GemmRow {
+  // The key, as wrap_gemm's algo cache: M, N, K, transposes, type and whether
+  // the fused bias epilogue is used.
+  m:long;
+  n:long;
+  k:long;
+  trans_a:bool;
+  trans_b:bool;
+  type:GemmType = F16;
+  bias:bool;
+  // hipblaslt_ext::getIndexFromAlgo of the measured algo, and the 64-bit
+  // FNV-1a hash of its getKernelNameFromAlgo.
+  solution:int = -1;
+  kernel_hash:ulong;
+  // For review only; the runtime does not read them.
+  models:string;
+  us:float;
+  main_us:float;
+}
+
+table GemmLut {
+  schema_version:uint;
+  // gcnArchName up to the first ':'.
+  gpu_arch:string;
+  // hipDeviceProp_t::multiProcessorCount of the measuring GPU; 0 = any.
+  cu_count:int;
+  // hipblasLtGetVersion and hipblasLtGetGitRevision of the measured build.
+  hipblaslt_version:int;
+  hipblaslt_revision:string;
+  // The SDK package and the hash of its Tensile library for this arch, for
+  // review and for re-stamping the table to another SDK.
+  sdk:string;
+  tensile_library_sha256:string;
+  rows:[GemmRow];
+}
+
+root_type GemmLut;
+file_identifier "HBGL";
+file_extension "fb";
