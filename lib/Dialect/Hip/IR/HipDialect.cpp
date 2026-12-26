@@ -150,6 +150,32 @@ LogicalResult PackedViewOp::verify() {
   return success();
 }
 
+LogicalResult IsContiguousOp::verify() {
+  if (!isa<MemRefType>(getSource().getType()))
+    return emitOpError("requires a ranked memref source");
+  int64_t alignment = getAlignment();
+  if (alignment <= 0 || !llvm::isPowerOf2_64(alignment))
+    return emitOpError("alignment must be a positive power of two");
+  return success();
+}
+
+Value ContiguousAliasOp::getViewSource() { return getSource(); }
+
+LogicalResult ContiguousAliasOp::verify() {
+  auto sourceType = dyn_cast<MemRefType>(getSource().getType());
+  auto resultType = dyn_cast<MemRefType>(getResult().getType());
+  if (!sourceType || !resultType)
+    return emitOpError("requires ranked memref source and result");
+  if (!resultType.getLayout().isIdentity())
+    return emitOpError("requires an identity-layout result");
+  if (sourceType.getShape() != resultType.getShape() ||
+      sourceType.getElementType() != resultType.getElementType() ||
+      sourceType.getMemorySpace() != resultType.getMemorySpace())
+    return emitOpError(
+        "source and result shape, element type and memory space must match");
+  return success();
+}
+
 LogicalResult AllocOutputOp::verify() {
   // Operand convention matches hip.alloc: exactly one Index per dynamic dim of
   // the result memref (static dims come from the type, dynamic dims from
