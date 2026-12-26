@@ -3371,9 +3371,11 @@ struct RmsNormConverter final : public OpConversionPattern<RmsNormOp> {
     auto resultTy = dyn_cast<RankedTensorType>(op.getResult(0).getType());
     if (!resultTy || !resultTy.hasStaticShape())
       return rewriter.notifyMatchFailure(op, "expected a static ranked tensor");
-    if (adaptor.getInput().getType() != resultTy)
-      return rewriter.notifyMatchFailure(op,
-                                         "RMS input/result types must match");
+    if (adaptor.getInput().getType() != resultTy ||
+        getElementTypeOrSelf(adaptor.getScale().getType()) !=
+            resultTy.getElementType())
+      return rewriter.notifyMatchFailure(
+          op, "RMS input/scale/result element types must match");
     FailureOr<Value> y =
         emitRmsNorm(adaptor.getInput(), adaptor.getScale(), op.getAxis(),
                     op.getEpsilon().convertToFloat(), op.getStashType() != 0,
@@ -3709,6 +3711,16 @@ struct SkipRmsNormConverter final : public OpConversionPattern<SkipRmsNormOp> {
     auto yTy = dyn_cast<RankedTensorType>(op.getResult(0).getType());
     if (!yTy || !yTy.hasStaticShape())
       return rewriter.notifyMatchFailure(op, "expected a static Y tensor");
+    // TOSA add/mul need one element type; a skip_rms_norm that mixes f16
+    // activations with an f32 gamma (the runtime's mixed entry) has no TOSA
+    // spelling here and stays a hip op.
+    Type elemTy = yTy.getElementType();
+    for (Value operand : {adaptor.getInput(), adaptor.getSkip(),
+                          adaptor.getGamma(), adaptor.getBias()})
+      if (operand && getElementTypeOrSelf(operand.getType()) != elemTy)
+        return rewriter.notifyMatchFailure(
+            op, "skip RMS input/skip/gamma/bias/result element types must "
+                "match");
     Value x = adaptor.getInput();
     Value skip = adaptor.getSkip();
     Location loc = op.getLoc();

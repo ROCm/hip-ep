@@ -1942,6 +1942,8 @@ static LogicalResult verifyQuantOutputs(OpT op, Value source,
 LogicalResult SkipRmsNormOp::verify() {
   if (getOutputs().empty())
     return emitOpError("expected at least one output");
+  if (getRoundSum() && !getQuantOutputs().empty())
+    return emitOpError("round_sum excludes quant_outputs");
   return verifyQuantOutputs(*this, getOutputs()[0]);
 }
 
@@ -2314,9 +2316,8 @@ LogicalResult GatedRmsNormOp::verify() {
   }
   auto gateType = dyn_cast<ShapedType>(getGate().getType());
   if (!gateType || !gateType.hasRank() ||
-      gateType.getShape() != inputType.getShape() ||
-      gateType.getElementType() != inputType.getElementType()) {
-    return emitOpError("gate shape and element type must match the input");
+      gateType.getShape() != inputType.getShape()) {
+    return emitOpError("gate shape must match the input");
   }
   int64_t last = inputType.getDimSize(inputType.getRank() - 1);
   int64_t groupWidth = scaleType.getDimSize(0);
