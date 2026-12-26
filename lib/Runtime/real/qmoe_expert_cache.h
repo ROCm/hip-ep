@@ -9,6 +9,10 @@
 
 #include <cstdint>
 
+// Most slot rows a slot pool holds: hip_qmoe_bucket_tokens_ragged keeps a
+// num_experts-entry LDS histogram and rejects more than this many experts.
+constexpr int64_t kQMoEMaxPoolSlots = 1024;
+
 // Replaces the expert operands of one hip.qmoe call with a slot pool.
 // `prepare` runs after routing, with the num_tokens * k device expert indices
 // on the state stream. It makes those experts resident, rewrites the indices
@@ -35,5 +39,8 @@ int qmoe_expert_cache_bind(RuntimeState *state,
 // Ends the call that the last successful bind started. Until then, device
 // memory reclaim keeps that call's slot pool and `num_slots` stays valid.
 void qmoe_expert_cache_release(RuntimeState *state);
+
+// True once a bind has sized the cache from free device memory, or failed to.
+bool qmoe_expert_cache_planned(const RuntimeState *state);
 
 #endif // HIPDNN_EP_REAL_QMOE_EXPERT_CACHE_H

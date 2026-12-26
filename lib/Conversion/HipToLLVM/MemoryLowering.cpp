@@ -189,6 +189,33 @@ struct GetPoolOpLowering : public ConvertOpToLLVMPattern<GetPoolOp> {
   }
 };
 
+// --- DeclarePoolOp: hip.declare_pool(%ctx, %bound) {domain_id = N}
+//     -> llvm.call @hipdnn_ep_declare_pool_bound(state, N, bound)
+struct DeclarePoolOpLowering : public ConvertOpToLLVMPattern<DeclarePoolOp> {
+  using ConvertOpToLLVMPattern::ConvertOpToLLVMPattern;
+
+  LogicalResult
+  matchAndRewrite(DeclarePoolOp op, OpAdaptor adaptor,
+                  ConversionPatternRewriter &rewriter) const override {
+    Location loc = op.getLoc();
+    Type i32Type = rewriter.getI32Type();
+    FailureOr<LLVM::LLVMFuncOp> funcOp = LLVM::lookupOrCreateFn(
+        rewriter, op->getParentOfType<ModuleOp>(), kHipDeclarePoolBound,
+        {getPtrType(), i32Type, rewriter.getI64Type()}, getVoidType());
+    if (failed(funcOp)) {
+      return failure();
+    }
+    Value domainId = LLVM::ConstantOp::create(
+        rewriter, loc, i32Type,
+        rewriter.getI32IntegerAttr(static_cast<int32_t>(op.getDomainId())));
+    LLVM::CallOp::create(
+        rewriter, loc, *funcOp,
+        ValueRange{adaptor.getCtx(), domainId, adaptor.getBound()});
+    rewriter.eraseOp(op);
+    return success();
+  }
+};
+
 // --- GetHostScratchOp: hip.get_host_scratch(%ctx, %scratch_size) :memref<?xi8>
 //     -> llvm.call @hipdnn_ep_get_host_scratch_base(state, size) + descriptor.
 // The runtime returns hipHostMalloc(hipHostMallocMapped) memory, which is
@@ -1024,10 +1051,11 @@ struct PackedViewOpLowering : public ConvertOpToLLVMPattern<PackedViewOp> {
 
 void populateMemoryLoweringPatterns(const LLVMTypeConverter &converter,
                                     RewritePatternSet &patterns) {
-  patterns.add<AllocOpLowering, FreeOpLowering, GetPoolOpLowering,
-               GetHostScratchOpLowering, AllocOutputOpLowering,
-               GetConstantOpLowering, MemRefAllocOpLowering,
-               MemRefDeallocOpLowering, PackedViewOpLowering>(converter);
+  patterns
+      .add<AllocOpLowering, FreeOpLowering, GetPoolOpLowering,
+           DeclarePoolOpLowering, GetHostScratchOpLowering,
+           AllocOutputOpLowering, GetConstantOpLowering, MemRefAllocOpLowering,
+           MemRefDeallocOpLowering, PackedViewOpLowering>(converter);
   patterns.add<MemRefCopyOpLowering>(converter);
 }
 

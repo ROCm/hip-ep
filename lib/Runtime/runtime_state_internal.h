@@ -27,6 +27,8 @@
 // is acyclic.
 #include "op_state.h"
 
+#include <atomic>
+
 struct DiskConstant {
   // `data` is the table start inside `view`, a read-only map of the table's
   // file range. Both are null until the first gather of the table.
@@ -448,7 +450,38 @@ struct RuntimeState {
   // Bytes charged to the device budget per live hipdnn_ep_state_device_alloc
   // allocation that is not an arena block; null until the first one.
   void *device_charges;
+
+  // Set by the first hipdnn_ep_state_igpu_shared_headroom. igpu_shared_bytes
+  // stays 0 unless the device is an integrated GPU under Windows, and
+  // igpu_usage_query is its open query on the segment's usage.
+  bool igpu_probed;
+  size_t igpu_shared_bytes;
+  void *igpu_usage_query;
+
+  // [num_declared_pools] bytes each of the graph's pool domains can reach in
+  // the current inference; 0 when undeclared. Sized apart from pool_size,
+  // which a running Scan body swaps for its own domains.
+  int num_declared_pools;
+  size_t *pool_declared;
+  // Declared bytes not allocated yet; null until the first declaration. Atomic
+  // because the QMoE pin thread reads it while the stream thread allocates
+  // pools, and held by pointer to keep this struct copyable.
+  std::atomic<size_t> *pending_pool_bytes;
 };
+
+// Device bytes the graph's pools can still ask for in the current inference,
+// from the bounds hip.declare_pool gave at its start. A caller that compares
+// it with free memory must read it first: a pool allocated in between is then
+// counted twice instead of not at all.
+size_t hipdnn_ep_state_pending_pool_bytes(const RuntimeState *state);
+
+// Bytes the shared system memory segment of the state's device can still take
+// when it is an integrated GPU under Windows; -1 otherwise. That segment holds
+// pinned host memory and the device allocations past the carve-out, and
+// filling it fails kernels and copies with hipErrorLaunchFailure instead of
+// failing the allocation. The first call probes the device and must not race
+// with another call.
+int64_t hipdnn_ep_state_igpu_shared_headroom(RuntimeState *state);
 
 // Every session-owned device transient (pools, workspace, op scratch) must be
 // allocated and freed through these, never with raw hipMalloc/hipFree, so it

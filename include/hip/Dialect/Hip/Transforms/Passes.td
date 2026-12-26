@@ -732,6 +732,29 @@ def VerifyPoolDomainsPass : Pass<"hip-verify-pool-domains", "mlir::ModuleOp"> {
   ];
 }
 
+def DeclarePoolBoundsPass
+    : Pass<"hip-declare-pool-bounds", "mlir::func::FuncOp"> {
+  let summary = "Declare an upper bound of each @main_graph pool at entry";
+  let description = [{
+    For each `hip.get_pool` in `@main_graph`, derives an upper bound of its
+    size from values available at function entry and emits `hip.declare_pool`
+    there. A size computed from input dimensions and constants is declared
+    exactly. A size that also depends on a runtime value, such as a
+    `hip.readback_scalar`, is declared when arithmetic on that value bounds it
+    (`arith.minsi` with an input dimension). A pool without a derivable bound
+    gets no declaration.
+
+    Runs after `hip-resolve-pool-domain-conflicts`, so the declared domain IDs
+    are final. The size arithmetic is cloned to the entry; the following CSE
+    merges it with the original.
+  }];
+  let dependentDialects = [
+    "mlir::hip::HipDialect",
+    "mlir::arith::ArithDialect",
+    "mlir::memref::MemRefDialect"
+  ];
+}
+
 def CollectPoolMetadataPass
     : Pass<"hip-collect-pool-metadata", "mlir::ModuleOp"> {
   let summary = "Copy @main_graph's pool summary from the function onto the "

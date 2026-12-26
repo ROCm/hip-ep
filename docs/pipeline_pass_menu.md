@@ -250,6 +250,7 @@ the selected perfConfig string are printed only with `--verbose`.
 | `hip-pool-allocs` | func.func | Pack allocations into one or more grow-on-demand GPU pools; record the pool summary on each function. |
 | `hip-resolve-pool-domain-conflicts` | module | Reassign conflicting pool IDs across calls. Enabled by default; `resolve-pool-domain-conflicts=false` disables it for comparisons. |
 | `hip-verify-pool-domains` | module | Check pool IDs against live caller domains without rewriting the module. |
+| `hip-declare-pool-bounds` | func.func | Emit `hip.declare_pool` at the entry of `@main_graph` for each pool whose size has an upper bound there, so the runtime can leave room for pools acquired later. |
 | `hip-collect-pool-metadata` | module | Copy `@main_graph`'s pool summary onto the module for `generate-interface`; remove the per-function copies. |
 | `hip-lower-allocs` | func.func | Replace `memref.alloc`/`dealloc` with `hip.alloc`/`hip.free`. |
 | `hip-relax-multi-dyn-expand-shape` | func.func | Rewrite multi-dynamic-per-group `memref.expand_shape` → `reinterpret_cast`, and fold constant `output_shape` operands of dynamic dims into a refined result type (with `memref.cast`s), before strided-metadata expansion. |
@@ -442,6 +443,7 @@ ONNX → HIP  (buildOnnxToHipPipeline)
   func.func(hip-hoist-alloc-size-arith)
   func.func(hip-pool-allocs)
   hip-resolve-pool-domain-conflicts
+  func.func(hip-declare-pool-bounds)
   hip-collect-pool-metadata
   «slot: AfterPoolAllocs»
   convert-bufferization-to-memref

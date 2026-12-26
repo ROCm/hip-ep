@@ -367,6 +367,13 @@ void *hipdnn_ep_get_buffer_from_pool(RuntimeState *state, size_t index);
 void *hipdnn_ep_get_pool_base(RuntimeState *state, int domain_id,
                               size_t needed_size);
 
+// Record that hipdnn_ep_get_pool_base will ask domain `domain_id` for at most
+// `bytes` during the current inference. Allocates nothing. Called from
+// hip.declare_pool at the start of each inference, and replaces the domain's
+// previous bound.
+void hipdnn_ep_declare_pool_bound(RuntimeState *state, int domain_id,
+                                  int64_t bytes);
+
 // Get the host-mapped scratch buffer base, growing it if needed. Called from
 // hip.get_host_scratch (emitted by hip-materialize-host-scalars) once per
 // inference for tiny host-fed scalar memrefs that would otherwise land in the
