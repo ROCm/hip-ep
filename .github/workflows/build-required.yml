@@ -29,6 +29,13 @@ name: Build required
 # them, so a change elsewhere that breaks the Loom build still shows on main.
 # Every fallback that builds also sets loom.
 #
+# pytorch gates the PyTorch frontend jobs the same way (is_pytorch_input
+# below): linux-build.yml's build-linux-pytorch and windows-build.yml's
+# build_pytorch. A pull request or merge group runs them only for a change to
+# the frontend, its tests and wheel, the shared lowering and runtime, or a
+# build file they use. push and workflow_dispatch run them, and so does every
+# fallback that builds.
+#
 # rmt gates the RMT performance test on the Strix runners
 # (windows-rmt-test.yml) in the same way: a pull request runs it only when
 # it changes a rocMLIR input (is_rmt_input below). The RMT build itself is
@@ -52,6 +59,9 @@ on:
       loom:
         description: true when the Loom backend job must run
         value: ${{ jobs.detect.outputs.loom }}
+      pytorch:
+        description: true when the PyTorch frontend job must run
+        value: ${{ jobs.detect.outputs.pytorch }}
       rmt:
         description: true when the RMT performance test must run
         value: ${{ jobs.detect.outputs.rmt }}
@@ -68,6 +78,7 @@ jobs:
     outputs:
       run: ${{ steps.detect.outputs.run }}
       loom: ${{ steps.detect.outputs.loom }}
+      pytorch: ${{ steps.detect.outputs.pytorch }}
       rmt: ${{ steps.detect.outputs.rmt }}
       gpu: ${{ steps.detect.outputs.gpu }}
     steps:
@@ -85,17 +96,19 @@ jobs:
           PUSH_HEAD: ${{ github.event.after }}
         run: |
           set -euo pipefail
-          # build takes the values of loom, rmt and gpu; only a classified
-          # diff passes false.
+          # build takes the values of loom, pytorch, rmt and gpu; only a
+          # classified diff passes false.
           build() {
             echo "run=true" >> "$GITHUB_OUTPUT"
             echo "loom=${1:-true}" >> "$GITHUB_OUTPUT"
-            echo "rmt=${2:-true}" >> "$GITHUB_OUTPUT"
-            echo "gpu=${3:-true}" >> "$GITHUB_OUTPUT"
+            echo "pytorch=${2:-true}" >> "$GITHUB_OUTPUT"
+            echo "rmt=${3:-true}" >> "$GITHUB_OUTPUT"
+            echo "gpu=${4:-true}" >> "$GITHUB_OUTPUT"
           }
           skip() {
             echo "run=false" >> "$GITHUB_OUTPUT"
             echo "loom=false" >> "$GITHUB_OUTPUT"
+            echo "pytorch=false" >> "$GITHUB_OUTPUT"
             echo "rmt=false" >> "$GITHUB_OUTPUT"
             echo "gpu=false" >> "$GITHUB_OUTPUT"
           }
@@ -212,6 +225,28 @@ jobs:
             esac
           }
 
+          # A change to one of these can break the PyTorch frontend build,
+          # its wheel or its tests. The shared lowering and runtime are
+          # listed because the frontend compiles into them.
+          is_pytorch_input() {
+            case "$1" in
+              lib/Frontend/PyTorch/* | test/lit/Frontend/PyTorch/*) ;;
+              test/pytorch/* | python/*) ;;
+              include/hip-c/pytorch_backend.h) ;;
+              lib/Conversion/HipToLLVM/* | lib/Dialect/Hip/*) ;;
+              include/hip/Dialect/Hip/* | include/hip/Conversion/HipToLLVM/*) ;;
+              lib/Conversion/HipConversionUtils.cpp | include/hip/Conversion/HipConversionUtils.h) ;;
+              lib/Compiler/* | include/hip/Compiler/*) ;;
+              backend-mlir-compiler/custom-op-mlir/* | lib/Runtime/*) ;;
+              CMakeLists.txt | build.py | cmake/*) ;;
+              .github/workflows/linux-build.yml) ;;
+              .github/workflows/windows-build.yml) ;;
+              .github/workflows/windows-pytorch.yml) ;;
+              .github/workflows/build-required.yml) ;;
+              *) return 1 ;;
+            esac
+          }
+
           case "$EVENT" in
             workflow_dispatch)
               echo "manual run: building"
@@ -318,6 +353,7 @@ jobs:
 
           code=
           loom=false
+          pytorch=false
           rmt=false
           gpu=false
           gpu_inputs=
@@ -329,6 +365,9 @@ jobs:
                 code+="$f"$'\n'
                 if is_loom_input "$f"; then
                   loom=true
+                fi
+                if is_pytorch_input "$f"; then
+                  pytorch=true
                 fi
                 if is_rmt_input "$f"; then
                   rmt=true
@@ -345,13 +384,14 @@ jobs:
           printf '%s' "$gpu_inputs"
           if [ "$EVENT" = "push" ]; then
             echo "push to main: building"
-            build true true "$gpu"
+            build true true true "$gpu"
           elif [ -n "$code" ]; then
             echo "Compile inputs:"
             printf '%s' "$code"
             echo "Loom backend inputs changed: $loom"
+            echo "PyTorch frontend inputs changed: $pytorch"
             echo "RMT inputs changed: $rmt"
-            build "$loom" "$rmt" "$gpu"
+            build "$loom" "$pytorch" "$rmt" "$gpu"
           else
             echo "Documentation, site or project version only; skipping compile"
             printf '%s\n' "$list"

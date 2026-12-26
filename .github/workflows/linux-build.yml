@@ -403,7 +403,8 @@ jobs:
           python3 build.py \
             --config Release \
             --hip_arch "${{ env.HIP_ARCHITECTURES }}" \
-            --cmake_prefix_path "${{ runner.workspace }}/llvm-install;${{ runner.workspace }}/ort-install"
+            --cmake_prefix_path "${{ runner.workspace }}/llvm-install;${{ runner.workspace }}/ort-install" \
+            --cmake_extra_defines HIPDNN_EP_BUILD_PYTORCH=OFF
 
       # Require DF_1_NODELETE and the plugin entry points. No GPU: constructors
       # must not touch a device.
@@ -909,7 +910,138 @@ jobs:
             --therock_dist "$THEROCK_SDK" \
             --cmake_extra_defines HIP_EP_ENABLE_LOOM=ON \
             --cmake_extra_defines "HIP_EP_LOOM_TOOLCHAIN=${{ runner.workspace }}/loom-tools" \
-            --cmake_extra_defines HIPDNN_EP_BUILD_GGML=ON
+            --cmake_extra_defines HIPDNN_EP_BUILD_GGML=ON \
+            --cmake_extra_defines HIPDNN_EP_BUILD_PYTORCH=OFF
+
+  # PyTorch frontend (lib/Frontend/PyTorch, HIPDNN_EP_BUILD_PYTORCH), on by
+  # default and turned off in the other build jobs: a tree with the frontend,
+  # built beside build-linux so it adds no time to that job. build-required.yml runs it for every push and for a pull
+  # request or merge group that changes a PyTorch input. build.py runs the
+  # lit suite (including the hip_pytorch tests) and builds the pytorch-hip
+  # wheel; the Python unit tests run in their own step so that a Python
+  # without torch and pytest fails the job instead of skipping them. The
+  # runner has no GPU, so the C ABI test and the GPU Python tests do not run.
+  build-linux-pytorch:
+    needs: [build_required, llvm, ort]
+    if: needs.build_required.outputs.pytorch == 'true'
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Checkout
+        uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        with:
+          submodules: false
+          fetch-depth: 1
+          show-progress: false
+
+      # The same space as build-linux: LLVM, ORT, TheRock and one build tree.
+      - name: Free disk space
+        uses: jlumbroso/free-disk-space@54081f138730dfa15788a46383842cd2f914a1be # v1.3.1
+        with:
+          tool-cache: false
+          docker-images: true
+          android: true
+          dotnet: true
+          haskell: true
+          large-packages: false
+          swap-storage: false
+
+      # Not 3.14 like the other jobs: this one installs PyTorch, which needs a
+      # CPython the CPU wheels are published for. ORT is used only as a C++
+      # prefix here, so its cp314 wheel does not matter.
+      - name: Setup Python 3.12
+        uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6.3.0
+        with:
+          python-version: "3.12"
+
+      - name: Install build toolchain
+        run: |
+          set -euo pipefail
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            build-essential ninja-build git ca-certificates curl
+          python3 -m pip install --upgrade pip
+          python3 -m pip install cmake ninja lit numpy wheel setuptools packaging requests
+
+      # Restores build-linux's cache; only build-linux saves it.
+      - name: Prepare sccache local cache
+        run: |
+          echo "SCCACHE_DIR=${{ runner.workspace }}/sccache-dir" >> "$GITHUB_ENV"
+          echo "SCCACHE_KEY_DATE=$(date -u +'%Y%m%d')" >> "$GITHUB_ENV"
+
+      - name: Restore sccache directory
+        uses: actions/cache/restore@9255dc7a253b0ccc959486e2bca901246202afeb # v5.0.1
+        with:
+          path: ${{ runner.workspace }}/sccache-dir
+          key: sccache-standard-linux-ubuntu-24.04-v2-${{ env.SCCACHE_KEY_DATE }}
+          restore-keys: |
+            sccache-standard-linux-ubuntu-24.04-v2-
+
+      - name: Setup sccache
+        uses: mozilla-actions/sccache-action@v0.0.9
+
+      - name: Download LLVM distribution
+        uses: actions/download-artifact@v4
+        with:
+          name: linux-llvm-install
+          path: ${{ runner.temp }}/llvm-package
+
+      - name: Install LLVM distribution
+        run: |
+          prefix="$(dirname "$GITHUB_WORKSPACE")/llvm-install"
+          mkdir -p "$prefix"
+          tar --zstd -xf "$RUNNER_TEMP/llvm-package/llvm.tar.zst" -C "$prefix"
+          rm "$RUNNER_TEMP/llvm-package/llvm.tar.zst"
+
+      - uses: actions/download-artifact@v4
+        with:
+          name: linux-ort-install
+          path: ${{ runner.temp }}
+
+      - name: Unpack ORT install prefix
+        run: tar -C "$(dirname "$GITHUB_WORKSPACE")" -xzf "$RUNNER_TEMP/ort-install.tar.gz"
+
+      # The binding tests need torch and pytest in the Python that configures
+      # the tree. CPU PyTorch is enough: the GPU cases skip themselves.
+      - name: Install PyTorch and pytest
+        run: |
+          set -euo pipefail
+          python3 -m pip install pytest
+          python3 -m pip install torch --index-url https://download.pytorch.org/whl/cpu
+          python3 -c "import pytest, torch; print(torch.__version__)"
+
+      - name: Build and test with the PyTorch frontend
+        run: |
+          set -euo pipefail
+          sccache --zero-stats
+          trap 'sccache --show-stats' EXIT
+          python3 build.py \
+            --config Release \
+            --hip_arch "${{ env.HIP_ARCHITECTURES }}" \
+            --cmake_prefix_path "${{ runner.workspace }}/llvm-install;${{ runner.workspace }}/ort-install"
+
+      # build.py's test step skips PyTorchPythonUnit when it is not
+      # registered; --no-tests=error makes that a failure here.
+      - name: Run the PyTorch Python unit tests
+        run: |
+          set -euo pipefail
+          BUILD="${{ runner.workspace }}/build/$(basename "$PWD")"
+          ctest --test-dir "$BUILD" -C Release -R '^PyTorchPythonUnit$' \
+            --no-tests=error --output-on-failure
+
+      - name: Collect the pytorch-hip wheel
+        run: |
+          set -euo pipefail
+          BUILD="${{ runner.workspace }}/build/$(basename "$PWD")"
+          mkdir -p "$RUNNER_TEMP/pytorch-wheel"
+          find "$BUILD" -name 'pytorch_hip-*.whl' -exec cp {} "$RUNNER_TEMP/pytorch-wheel/" \;
+          ls -l "$RUNNER_TEMP/pytorch-wheel"
+          test -n "$(ls -A "$RUNNER_TEMP/pytorch-wheel")"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: linux-pytorch-hip-wheel
+          path: ${{ runner.temp }}/pytorch-wheel/*.whl
+          if-no-files-found: error
 
   # Runs in the merge queue too. The callee is optional (continue-on-error)
   # everywhere except a merge group, where a failure fails the job. A

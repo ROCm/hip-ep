@@ -94,6 +94,16 @@ jobs:
       contents: read
       actions: read
 
+  # PyTorch frontend, off by default: built and tested without a GPU only
+  # when build-required.yml reports a PyTorch input (see windows-pytorch.yml).
+  build_pytorch:
+    needs: [build_required, prebuild]
+    if: needs.build_required.outputs.pytorch == 'true'
+    uses: ./.github/workflows/windows-pytorch.yml
+    with:
+      llvm_cache_key: ${{ needs.prebuild.outputs.llvm_cache_key }}
+      ort_cache_key: ${{ needs.prebuild.outputs.ort_cache_key }}
+
   # Loom compiler backend (lib/Loom), off by default: build-required.yml's
   # loom output runs it, as it runs linux-build.yml's build-linux-loom.
   build_loom:
