@@ -807,10 +807,11 @@ hipError_t launch_ragged_by_policy(
   return hipErrorInvalidValue;
 }
 
-constexpr int kReduceBlock = 128;
-// Rows a reduce thread holds in registers at once. Holding all kMaxTopK rows
-// spills at kVec = 8.
-constexpr int kReduceRowBatch = 16;
+constexpr int kReduceBlock = 256;
+// Rows a reduce thread holds in registers at once. Keeping this small (4)
+// avoids blowing VGPRs (152 -> ~56) so higher wave occupancy hides DDR
+// random-row gather latency across the 64+ MB sorted_expert_output buffer.
+constexpr int kReduceRowBatch = 4;
 
 template <int kVec>
 struct alignas(2 * kVec) HalfVec {
