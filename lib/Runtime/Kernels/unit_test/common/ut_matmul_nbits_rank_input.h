@@ -55,7 +55,8 @@ inline void printNbitsCatalog(const UtNbitsShape& shape) {
 template <class Validate>
 RankOptions nbitsRankOptions(const UtNbitsShape& shape, const RankRow& row, Validate validate) {
   for (const char* name : {"HIPDNN_MATMUL_NBITS_WMMA_CFG", "HIPDNN_EP_MATMUL_SMALLM_CFG",
-                          "HIPDNN_EP_MATMUL_SMALLM_I8_CFG", "HIPDNN_EP_MATMUL_DP4A_CFG"}) {
+                          "HIPDNN_EP_MATMUL_SMALLM_I8_CFG", "HIPDNN_EP_MATMUL_DP4A_CFG",
+                          "HIPDNN_EP_MATMUL_WMMA_SMALLM_CFG"}) {
     const char* value = std::getenv(name);
     if (value && value[0]) throw std::invalid_argument("UT rank: conflicting latched production config pin");
   }

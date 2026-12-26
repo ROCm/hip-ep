@@ -3633,6 +3633,33 @@ HIP_KERNEL_API int hip_matmul_nbits_wmma_smallm_grouped_supported(
     int cfg, int64_t tile_rows, int64_t N, int64_t K, int64_t bits,
     int64_t block_size, int64_t element_size_bytes);
 
+/* Dense int4 MatMulNBits of a few rows on the direct-B WMMA core of
+ * hip_matmul_nbits_wmma_smallm_grouped: C[M, N] = A[M, K] @ dequant(B)^T
+ * (+ bias[N]), fp16, every row tile reading the weight once.
+ *   B           : packed uint4 [N, num_groups_k * (block_size / 2)] bytes
+ *   scales      : fp16 [N, num_groups_k]
+ *   zero_points : nullptr (symmetric 8), fp16 [N, num_groups_k], or with
+ *                 zp_packed_u4 the MatMulNBits nibble layout
+ *                 [N, ceil(num_groups_k / 2)] bytes
+ * cfg < 0 takes the built-in choice for this shape. K % 32 == 0, power-of-two
+ * block_size >= 32, wave32. Returns 0, a hipError_t, or -1 when the shape or
+ * config cannot run here. */
+HIP_KERNEL_API int hip_matmul_nbits_wmma_smallm(
+    void* stream, int cfg, const void* A, const void* B, const void* scales,
+    const void* zero_points, int zp_packed_u4, const void* bias, void* C,
+    int64_t M, int64_t N, int64_t K, int64_t block_size);
+
+/* Number of configs hip_matmul_nbits_wmma_smallm accepts (0 <= cfg < count). */
+HIP_KERNEL_API int hip_matmul_nbits_wmma_smallm_config_count(void);
+
+/* 1 when hip_matmul_nbits serves this int4 shape with
+ * hip_matmul_nbits_wmma_smallm (row window and HIPDNN_EP_MATMUL_WMMA_SMALLM*
+ * switches included), else 0. 0 as well while HIPDNN_MATMUL_NBITS_WMMA_CFG
+ * pins an LDS-staged WMMA config. */
+HIP_KERNEL_API int hip_matmul_nbits_wmma_smallm_claims(
+    int64_t M, int64_t N, int64_t K, int64_t bits, int64_t block_size,
+    int64_t element_size_bytes);
+
 /* Row tile height of hip_matmul_nbits_wmma_tiled_grouped. */
 #define HIP_MATMUL_NBITS_TILED_GROUPED_ROWS 128
 
