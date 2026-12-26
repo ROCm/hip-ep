@@ -898,7 +898,8 @@ static mlir::Value buildHostBoundView(mlir::PatternRewriter &rewriter,
     sliceAt[axis] = static_cast<int64_t>(k);
   }
   for (int64_t axis : llvm::seq<int64_t>(rank)) {
-    if (sliceAt[axis] < 0 && resultType.getDimSize(axis) != dataType.getDimSize(axis))
+    if (sliceAt[axis] < 0 &&
+        resultType.getDimSize(axis) != dataType.getDimSize(axis))
       return {};
   }
   llvm::SmallVector<mlir::OpFoldResult> offsets, sizes, strides;
@@ -929,7 +930,8 @@ static mlir::Value buildHostBoundView(mlir::PatternRewriter &rewriter,
     mlir::Value isEmpty = mlir::arith::CmpIOp::create(
         rewriter, loc, mlir::arith::CmpIPredicate::eq, len, zero);
     mlir::Value offset = mlir::arith::SelectOp::create(
-        rewriter, loc, isEmpty, zero, normalizeSliceBound(rewriter, loc, s, dim));
+        rewriter, loc, isEmpty, zero,
+        normalizeSliceBound(rewriter, loc, s, dim));
     offsets.push_back(offset);
     sizes.push_back(len);
     strides.push_back(rewriter.getIndexAttr(stepsVec[k]));

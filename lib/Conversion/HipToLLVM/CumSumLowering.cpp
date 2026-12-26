@@ -93,9 +93,8 @@ struct CumSumOpLowering : public ConvertOpToLLVMPattern<CumSumOp> {
       if (failed(staticFn))
         return failure();
       SmallVector<Value, 10> staticArgs = {
-          statePtr,    xPtr,        yPtr,
-          shapeArr,    rankVal,     numElements,
-          dataTypeVal, createI64Const(*staticAxis),
+          statePtr,     xPtr,        yPtr,        shapeArr,
+          rankVal,      numElements, dataTypeVal, createI64Const(*staticAxis),
           exclusiveVal, reverseVal};
       LLVM::CallOp::create(rewriter, loc, *staticFn, staticArgs);
       rewriter.eraseOp(op);
