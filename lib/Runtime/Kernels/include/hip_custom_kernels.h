@@ -5939,6 +5939,8 @@ HIP_KERNEL_API int hip_kquant_moe_glu_fused_f32(
  *   MUL_VECTOR d, r, v d = r * vectors[v] (K values)
  *   MUL_SCALAR d, r, v d = r * vectors[v][0]
  *   ADD_VECTOR d, r, v d = r + vectors[v] (K values)
+ *   MIN_SCALAR d, r, v d = min(r, vectors[v][0]) / max (a NaN of r kept, as
+ *   / MAX_SCALAR       hip.min and hip.max keep it)
  *   ADD d, r, q / MUL  d = r + q / r * q
  *   GELU d, r, tanh    d = GELU(r), its tanh form when `tanh` is 1
  *   STORE o, r         outputs[o] (F32 rows) = r
