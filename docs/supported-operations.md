@@ -205,6 +205,16 @@ These operations are handled through standard MLIR transformations and generally
 
 ## Fusion and preprocessing
 
+### Alternating FP16 matrix normalization
+
+`hip-fusion-transform` recognizes an initial epsilon add followed by 39
+`ReduceSum` / `Add` / `Div` rounds on a rank-4 FP16 tensor with trailing
+dimensions `4 x 4`. The reductions keep their dimensions and alternate axes
+2 and 3, starting with axis 2. All adds must use the same finite positive FP16
+epsilon, and intermediate results must have no other data users. The fused
+`hip.sinkhorn_norm` lowers to a single GPU kernel that preserves FP16 rounding
+at the original operation boundaries.
+
 ### Quantized I/O of a float kernel
 
 A `DequantizeLinear -> op -> QuantizeLinear` chain runs as three launches through two f32 tensors. For the ops below `hip-fusion-transform` moves the two into the op's kernel: the op keeps its name, operands and attributes, reads and writes the quantized codes, and carries the parameters of the two ends as `qdq_input_scale`, `qdq_input_zp`, `qdq_output_scale` and `qdq_output_zp`. The kernel dequantizes each element it reads and quantizes each element it writes with the arithmetic of the two ops it replaces, and computes in fp32 as before (the sum and the mean, which add integers, are the exception noted in the table).
