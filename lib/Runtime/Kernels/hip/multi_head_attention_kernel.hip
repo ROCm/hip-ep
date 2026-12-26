@@ -906,6 +906,32 @@ mha_flash_bsnd_kernel(const _Float16 *__restrict__ Q,
   const float invL = 1.0f / fmaxf(l, 1e-20f);
   _Float16 *oRow =
       O + (static_cast<size_t>(batch) * sq + q) * rowStride + head * d;
+#if HIPDNN_HAS_WMMA && !HIPDNN_WMMA_GFX12
+  // On gfx11 the two lanes for a query own the even and odd channels of
+  // each 16-wide tile. Exchange four halves each so the lanes can write
+  // channels [0,8) and [8,16) in one aligned store apiece. Both lanes have
+  // the same qValid; even a tail of 8 needs both parities before the store.
+  typedef _Float16 half4v_t __attribute__((ext_vector_type(4)));
+  typedef int int2v_t __attribute__((ext_vector_type(2)));
+#pragma unroll
+  for (int tj = 0; tj < D_TILES; ++tj) {
+    half4v_t lo, hi;
+#pragma unroll
+    for (int i = 0; i < 4; ++i) {
+      lo[i] = static_cast<_Float16>(Oacc[tj][i] * invL);
+      hi[i] = static_cast<_Float16>(Oacc[tj][4 + i] * invL);
+    }
+    const int2v_t send = __builtin_bit_cast(int2v_t, pair ? lo : hi);
+    const int2v_t recv = {mha_swap_halves(send[0]), mha_swap_halves(send[1])};
+    const half4v_t peer = __builtin_bit_cast(half4v_t, recv);
+    const half4v_t even = pair ? peer : lo;
+    const half4v_t odd = pair ? hi : peer;
+    const int dd = tj * kTile + pair * 8;
+    if (dd < d)
+      *reinterpret_cast<mha_half8_t *>(oRow + dd) =
+          __builtin_shufflevector(even, odd, 0, 4, 1, 5, 2, 6, 3, 7);
+  }
+#else
 #pragma unroll
   for (int tj = 0; tj < D_TILES; ++tj)
 #pragma unroll
@@ -914,6 +940,7 @@ mha_flash_bsnd_kernel(const _Float16 *__restrict__ Q,
       if (dd < d)
         oRow[dd] = static_cast<_Float16>(Oacc[tj][e] * invL);
     }
+#endif
 }
 
 template <int D_PAD, int NW, int BKV>

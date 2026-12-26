@@ -3,21 +3,19 @@
 # ** Licensed under the MIT License.
 ##
 
-# The fp32 GEMV, packed-weight (products and rows), Q8_1, routing, state-row,
-# token-major GQA, gated delta rule and selective scan kernels of
-# custom_kernels_<arch> against host references, on a gfx1151 GPU (exit 77: no
-# such GPU, skipped).
+# The BSND MHA and optional ggml kernels of custom_kernels_<arch>
+# against host references, on a gfx1151 GPU (exit 77: no such GPU, skipped).
 # Each slice a gfx1151 loads is tested: its own and the gfx11-generic one
 # release builds ship.
 
 include("${PROJECT_SOURCE_DIR}/lib/Runtime/Kernels/cmake/hip_utils.cmake")
 
-# The tests convert fp16 <-> fp32 on the host, which clang lowers to
+# The ggml tests convert fp16 <-> fp32 on the host, which clang lowers to
 # compiler-rt calls (__extendhfsf2 / __truncsfhf2). On Windows the link is
 # MSVC's, so ask hipcc for clang_rt.builtins as lib/Runtime/Kernels/unit_test
 # does.
 set(_custom_kernels_test_clang_rt "")
-if(WIN32)
+if(WIN32 AND HIPDNN_EP_BUILD_GGML)
   execute_process(
     COMMAND ${CMAKE_COMMAND} -E env HIPCC_VERBOSE=0 ${HIPCC_ENV}
             ${HIPCC_EXECUTABLE} -print-libgcc-file-name --rtlib=compiler-rt
@@ -39,7 +37,9 @@ foreach(arch IN ITEMS gfx1151 gfx11-generic)
   if(NOT "${arch}" IN_LIST HIP_ARCHITECTURES OR NOT TARGET custom_kernels_${arch})
     continue()
   endif()
-  foreach(source IN ITEMS
+  set(ggml_tests)
+  if(HIPDNN_EP_BUILD_GGML)
+    set(ggml_tests
       set_rows_test.hip
       gated_delta_net_ggml_test.hip
       gemv_f32_test.hip
@@ -61,11 +61,17 @@ foreach(arch IN ITEMS gfx1151 gfx11-generic)
       sparse_attention_test.hip
       strided_gather_test.hip
       token_major_gqa_test.hip)
+  endif()
+  foreach(source IN ITEMS mha_bsnd_test.hip ${ggml_tests})
     get_filename_component(name "${source}" NAME_WE)
     set(target "${name}-${arch}")
+    set(reference)
+    if(source IN_LIST ggml_tests)
+      set(reference KQuantReference.cpp)
+    endif()
     # hipcc defaults to C++14 on Windows, where MSVC's STL then hides the
     # C++17 library (std::clamp, ...) these tests use.
-    hip_add_executable(${target} ${source} KQuantReference.cpp
+    hip_add_executable(${target} ${source} ${reference}
       INCLUDE_DIRECTORIES
         "${CMAKE_CURRENT_SOURCE_DIR}"
         "${PROJECT_SOURCE_DIR}/lib/Runtime/Kernels/include"

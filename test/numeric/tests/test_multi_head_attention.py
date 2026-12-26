@@ -308,6 +308,21 @@ class TestMultiHeadAttention:
         actual, expected = model_runner.run_sample(model, [q, k, v])
         compare_outputs(actual, expected, atol=1e-2, rtol=1e-2, cos_threshold=0.999)
 
+    @pytest.mark.parametrize("head_dim", [8, 40, 80, 104, 120, 128, 136, 160])
+    def test_flash_prefill_bsnd_output_groups(self, model_runner, head_dim):
+        """Every 8-channel store must contain both WMMA accumulator parities.
+
+        One key makes the expected output exactly V for every query. Distinct,
+        exactly representable channels expose a swapped half-wave or a missing
+        last group; query 128 is alone in the last tile.
+        """
+        batch, seq_q, num_heads = 2, 129, 3
+        model = _make_mha_model(batch, seq_q, 1, num_heads, head_dim)
+        q, k, v = _qkv_inputs(batch, seq_q, 1, num_heads, head_dim)
+        v[:] = np.arange(v.size, dtype=np.float16).reshape(v.shape) / 1024
+        actual, expected = model_runner.run_sample(model, [q, k, v])
+        compare_outputs(actual, expected, atol=0, rtol=0, cos_threshold=0.999)
+
     @pytest.mark.parametrize("head_dim, scale", [(36, 0.0), (64, -0.125)])
     def test_flash_prefill_bsnd_declined(self, model_runner, head_dim, scale):
         """Shapes the BSND kernel declines run the transposing kernel: a head
