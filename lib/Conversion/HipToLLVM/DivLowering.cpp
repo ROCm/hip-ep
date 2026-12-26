@@ -34,8 +34,22 @@ struct DivOpLowering : public ConvertOpToLLVMPattern<DivOp> {
     auto rhsType = cast<MemRefType>(op.getRhs().getType());
     auto outputType = cast<MemRefType>(op.getOutput().getType());
 
-    if (outputType.getRank() > 4) {
-      Type elemType = outputType.getElementType();
+    auto sameStaticShape = [](MemRefType a, MemRefType b) {
+      if (!a.hasStaticShape() || !b.hasStaticShape() ||
+          a.getRank() != b.getRank())
+        return false;
+      for (int64_t dim = 0; dim < a.getRank(); ++dim)
+        if (a.getDimSize(dim) != b.getDimSize(dim))
+          return false;
+      return true;
+    };
+    const bool hasBroadcast = !sameStaticShape(lhsType, outputType) ||
+                              !sameStaticShape(rhsType, outputType);
+
+    // Keep supported broadcast operands intact for the stride-aware kernel.
+    // f64 remains on the legacy ABI, whose broadcast kernel supports it.
+    Type elemType = outputType.getElementType();
+    if (outputType.getRank() > 4 || (hasBroadcast && !elemType.isF64())) {
       if (!elemType.isF16() && !elemType.isBF16() && !elemType.isF32() &&
           !elemType.isInteger(32) && !elemType.isInteger(64))
         return rewriter.notifyMatchFailure(
