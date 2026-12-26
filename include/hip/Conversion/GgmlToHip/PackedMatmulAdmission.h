@@ -12,6 +12,7 @@
 #ifndef HIP_CONVERSION_GGMLTOHIP_PACKEDMATMULADMISSION_H
 #define HIP_CONVERSION_GGMLTOHIP_PACKEDMATMULADMISSION_H
 
+#include "hip/Conversion/GgmlToHip/MulMatProducts.h"
 #include "hip/Dialect/Hip/IR/BlockEncodings.h"
 
 #include "llvm/ADT/STLFunctionalExtras.h"
@@ -44,26 +45,14 @@ inline std::optional<llvm::StringRef> packedMatmulRowRefusal(int64_t m,
   return std::nullopt;
 }
 
-/// Why GGML_OP_MUL_MAT's parameters keep a product off the HIP lowering
-/// (MulMatToHip refuses every product with them, whatever its weight);
-/// nothing when they are the defaults. |defaultPrecision| is op_params[0] ==
-/// GGML_PREC_DEFAULT; |hint| is op_params[1].
-inline std::optional<llvm::StringRef>
-mulMatParameterRefusal(bool defaultPrecision, int64_t hint) {
-  if (!defaultPrecision)
-    return "a precision other than the default";
-  if (hint != 0)
-    return "a nonzero hint";
-  return std::nullopt;
-}
-
 /// A MUL_MAT by a packed weight, in GGML's terms.
 struct PackedMatmulOperands {
   /// The weight's GGML type name.
   llvm::StringRef encoding;
-  /// GGML's MUL_MAT parameters: the default precision and a zero hint are
-  /// the only ones the lowering takes.
-  bool defaultPrecision = true;
+  /// GGML's MUL_MAT parameters (mulMatRefusal): its accumulation and
+  /// activation precisions, and its hint.
+  int32_t accumulation = kGgmlPrecUndefined;
+  int32_t activationPrecision = kGgmlPrecUndefined;
   int64_t hint = 0;
   /// GGML extents (ne): the weight [K, N, 1, 1] and the activations
   /// [K, M, 1, 1]. M below zero is a row count known only at run time.
@@ -87,8 +76,10 @@ packedMatmulRefusal(const PackedMatmulOperands &operands,
     return "not a block encoding";
   if (!accepts(operands.encoding))
     return "no compiler backend lowers the encoding";
+  // A compiler backend's product is taken to read its activations quantized.
   if (std::optional<llvm::StringRef> reason =
-          mulMatParameterRefusal(operands.defaultPrecision, operands.hint))
+          mulMatRefusal(MulMatWeight::Quantized, operands.accumulation,
+                        operands.activationPrecision, operands.hint))
     return reason;
   const int64_t k = operands.weight[0], n = operands.weight[1];
   const int64_t m = operands.activations[1];

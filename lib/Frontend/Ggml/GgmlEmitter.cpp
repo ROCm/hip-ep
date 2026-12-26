@@ -274,6 +274,10 @@ void addDeclaredParameters(mlir::OperationState &state,
       if (auto value = mlir::ggml::symbolizeComputePrecision(spelling))
         symbol =
             mlir::ggml::ComputePrecisionAttr::get(builder.getContext(), *value);
+    } else if (name == "source_precision") {
+      if (auto value = mlir::ggml::symbolizeSourcePrecision(spelling))
+        symbol =
+            mlir::ggml::SourcePrecisionAttr::get(builder.getContext(), *value);
     } else if (name == "glu_kind") {
       if (auto value = mlir::ggml::symbolizeGluKind(spelling))
         symbol = mlir::ggml::GluKindAttr::get(builder.getContext(), *value);

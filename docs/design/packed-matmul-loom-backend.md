@@ -163,8 +163,9 @@ ggml-hip) learn which encodings can be lowered from the core query (empty when
 Loom is off, when the current GPU has no Loom recipes or toolchain target, or
 when its compute-unit count can't be read, as with the Windows display
 driver's HIP runtime), and both decide with the same admission check, so a
-node the backend admits always lowers. The check takes MUL_MAT's default
-precision and zero hint only, at most 2^22 output columns, 2^20 rows and
+node the backend admits always lowers. The check takes MUL_MAT's precisions
+where they allow Q8_1 activations (`MulMatProducts.h`) and zero hint only, at
+most 2^22 output columns, 2^20 rows and
 2^35 outputs (rows times columns), within which every Loom launch fits HIP's
 grid limits, and weights of at most 2^31 − 1 bytes (launches pass the weight
 size as a 32-bit argument). The backend checks each graph's actual row count,

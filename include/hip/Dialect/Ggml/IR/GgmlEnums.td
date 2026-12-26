@@ -28,13 +28,47 @@ class Ggml_GgmlEnum<string name, string summary, list<Ggml_EnumCase> cases,
   string ggmlSpelling = spelling;
 }
 
+/// The least precision an operation may accumulate its results in
+/// (ggml_prec_set_acc): f32 requires F32; each other one allows itself and
+/// every precision GGML ranks above it. Every ggml_prec is one, as GGML takes
+/// any of them.
 def Ggml_ComputePrecisionDefault :
     Ggml_EnumCase<"Default", 0, "default", "GGML_PREC_UNDEFINED", 0>;
 def Ggml_ComputePrecisionF32 : Ggml_EnumCase<"F32", 1, "f32", "GGML_PREC_F32", 10>;
+def Ggml_ComputePrecisionBF16 :
+    Ggml_EnumCase<"BF16", 2, "bf16", "GGML_PREC_BF16", 15>;
+def Ggml_ComputePrecisionF16 : Ggml_EnumCase<"F16", 3, "f16", "GGML_PREC_F16", 20>;
+def Ggml_ComputePrecisionQ8 : Ggml_EnumCase<"Q8", 4, "q8", "GGML_PREC_Q8", 30>;
+def Ggml_ComputePrecisionQ4 : Ggml_EnumCase<"Q4", 5, "q4", "GGML_PREC_Q4", 40>;
 
 def Ggml_ComputePrecision : Ggml_GgmlEnum<
     "ComputePrecision", "requested computation precision",
-    [Ggml_ComputePrecisionDefault, Ggml_ComputePrecisionF32], "compute_precision_name"> {
+    [Ggml_ComputePrecisionDefault, Ggml_ComputePrecisionF32,
+     Ggml_ComputePrecisionBF16, Ggml_ComputePrecisionF16,
+     Ggml_ComputePrecisionQ8, Ggml_ComputePrecisionQ4],
+    "compute_precision_name"> {
+  let cppNamespace = "::mlir::ggml";
+  let genSpecializedAttr = 0;
+}
+
+/// The least precision an operation may convert a source's data to before
+/// it reads it (ggml_prec_set_src): f32 keeps F32, bf16 allows BF16, f16
+/// F16 (or BF16), q8 8-bit quantizations, q4 also 4-bit ones.
+def Ggml_SourcePrecisionDefault :
+    Ggml_EnumCase<"Default", 0, "default", "GGML_PREC_UNDEFINED", 0>;
+def Ggml_SourcePrecisionF32 : Ggml_EnumCase<"F32", 1, "f32", "GGML_PREC_F32", 10>;
+def Ggml_SourcePrecisionBF16 :
+    Ggml_EnumCase<"BF16", 2, "bf16", "GGML_PREC_BF16", 15>;
+def Ggml_SourcePrecisionF16 : Ggml_EnumCase<"F16", 3, "f16", "GGML_PREC_F16", 20>;
+def Ggml_SourcePrecisionQ8 : Ggml_EnumCase<"Q8", 4, "q8", "GGML_PREC_Q8", 30>;
+def Ggml_SourcePrecisionQ4 : Ggml_EnumCase<"Q4", 5, "q4", "GGML_PREC_Q4", 40>;
+
+def Ggml_SourcePrecision : Ggml_GgmlEnum<
+    "SourcePrecision", "least precision a source may be converted to",
+    [Ggml_SourcePrecisionDefault, Ggml_SourcePrecisionF32,
+     Ggml_SourcePrecisionBF16, Ggml_SourcePrecisionF16, Ggml_SourcePrecisionQ8,
+     Ggml_SourcePrecisionQ4],
+    "source_precision_name"> {
   let cppNamespace = "::mlir::ggml";
   let genSpecializedAttr = 0;
 }

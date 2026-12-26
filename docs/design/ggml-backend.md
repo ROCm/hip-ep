@@ -54,7 +54,22 @@ description of any other ggml minor version. ggml 1.3 adds sources to some
 operations. A `MUL_MAT`'s or `MUL_MAT_ID`'s quantization scales (dense F32)
 are read by the emitter: the weight's multiplies the product - an expert's
 scale picked by each route's expert, as GGML's `GET_ROWS` of it - and the
-input's, which cancels, is left out. No lowering reads a `FLASH_ATTN_EXT`'s
+input's, which cancels, is left out. Their precisions (`ggml_prec_set_acc`,
+`ggml_prec_set_src`) choose the product (`MulMatProducts.h`): each product
+the lowering can compute states the ggml_prec ranks it converts its
+activations and its result to - f32 rows (`F32`), many rows by an f16 weight
+scaled into f16 and back (`ScaledF16`: nothing overflows, but values far below
+a row's largest lose their precision, f16's range row by row), an encoder's
+rows and result in f16 or bf16 (`F16`, `BF16`, an f16 weight narrowed to bf16
+for the latter), rows quantized to Q8_1 (`Q8`) - and a node takes the fastest product
+of its weight that keeps both precisions. The backend admits a node and the
+lowering picks its product by that one table (an f32 product by an f16
+weight of rows that may be many widens the weight before the runtime's
+product, which would otherwise scale them into f16; a decode step's few
+rows read the f16 weight as stored, in f32); a
+node no product keeps (activations kept above Q8 by a quantized weight) or
+with a precision GGML does not define is left to ggml-hip. No lowering reads a
+`FLASH_ATTN_EXT`'s
 bias or a `GATED_DELTA_NET`'s replay of pending tokens, and the library
 refuses a node that has one.
 
@@ -466,7 +481,10 @@ is there, so work only moves earlier; a sandwich-norm block's post-norms,
 residual adds, layer scale and the next norm's quantization become one launch.
 
 An encoder's products by f16 weights - a graph without state, its rows dynamic
-or at least 64 - are f16 products (`MatmulConversion.cpp`): the rows are
+or at least 64 - are f16 products where their precisions allow one
+(`MulMatProducts.h`; BF16 accumulation asks for more range than f16's and
+takes a bf16 product, the weight narrowed to bf16, as ggml-hip computes it):
+the rows are
 narrowed to f16 and the product, hipBLASLt's f16 GEMM, is widened back. Those
 conversions join the row programs around the product: the norm, bias or GELU
 before it stores f16 rows, and the bias, GELU or residual add after it reads

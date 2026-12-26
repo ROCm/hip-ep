@@ -101,8 +101,7 @@ static bool isEligibleNativeKQuantConsumer(Operation *user, Value activation,
                                            int64_t k) {
   auto candidate = dyn_cast<ggml::MulMatOp>(user);
   return candidate && candidate.getInput() == activation &&
-         candidate.getPrecision() == ggml::ComputePrecision::Default &&
-         candidate.getHint() == 0 &&
+         !mulMatRefusal(candidate, MulMatWeight::Quantized) &&
          isEligibleNativeKQuantWeight(candidate.getWeight(), k);
 }
 
@@ -205,6 +204,19 @@ static bool isModelConstant(Value value) {
          nullptr;
 }
 
+/// The rows of `input` (its extents but the last, multiplied); nothing when
+/// they are known only at run time.
+static std::optional<int64_t> staticRows(Value input) {
+  int64_t rows = 1;
+  for (int64_t extent :
+       cast<RankedTensorType>(input.getType()).getShape().drop_back()) {
+    if (ShapedType::isDynamic(extent))
+      return std::nullopt;
+    rows *= extent;
+  }
+  return rows;
+}
+
 /// Whether `op` is an encoder's product: its function carries no state from
 /// run to run (an image's or an audio clip's encoder, not a decoder with a
 /// cache), so its rows are a whole input's, never a decode step's few, and
@@ -222,15 +234,8 @@ static bool isEncoderProduct(ggml::MulMatOp op, Value input) {
   }
   // A product of few rows (a pooled token, a class row) reads its weight
   // once in f32 (the GEMV); hipBLASLt's f16 product pays from many rows.
-  constexpr int64_t kHalfProductRows = 64;
-  auto inputType = cast<RankedTensorType>(input.getType());
-  int64_t rows = 1;
-  for (int64_t extent : inputType.getShape().drop_back()) {
-    if (ShapedType::isDynamic(extent))
-      return true;
-    rows *= extent;
-  }
-  return rows >= kHalfProductRows;
+  const std::optional<int64_t> rows = staticRows(input);
+  return !rows || *rows >= kHalfProductRows;
 }
 
 /// `op` by a dense f32, f16 or bf16 weight (a router's gate, a model kept in
@@ -261,30 +266,65 @@ static LogicalResult denseMatmul(ggml::MulMatOp op, PatternRewriter &rewriter,
              << dimension << " to HIP broadcasting";
     }
   }
-  // An encoder's product by an f16 weight: in f16, its rows rounded to f16
-  // and its output f16, explicit so that the ops around it read and write
-  // f16 rows themselves (convert-ggml-to-hip's row programs take the casts).
-  const bool halfProduct = weightType.getElementType().isF16() &&
-                           isModelConstant(weightOperand) &&
-                           isEncoderProduct(op, input);
+  // The fastest product that keeps what the precisions ask for
+  // (MulMatProducts.h). An encoder's product by a half-precision weight may
+  // be in f16 or bf16: its rows rounded to that type and its output of it,
+  // explicit so that the ops around it read and write such rows themselves
+  // (convert-ggml-to-hip's row programs take the casts) - hipBLASLt's f16 or
+  // bf16 product, as ggml-hip computes it, rather than an f32 one by the
+  // weight widened; a bf16 product by an f16 weight narrows the weight too.
+  // Otherwise the runtime's product by an f16 weight scales many rows into
+  // f16 (wrap_dense_weight_matmul, ScaledF16); one that must stay f32 widens
+  // the weight here, so that the runtime's product is an f32 one.
+  const Type weightElement = weightType.getElementType();
+  const MulMatWeight weight = weightElement.isF16()    ? MulMatWeight::F16
+                              : weightElement.isBF16() ? MulMatWeight::BF16
+                                                       : MulMatWeight::F32;
+  if (std::optional<StringRef> reason = mulMatRefusal(op, weight))
+    return op.emitOpError("HIP lowering does not take the product's "
+                          "parameters: ")
+           << *reason;
+  // mulMatRefusal found a product without halfRows, a tail of the products
+  // with it.
+  const bool constantWeight = isModelConstant(weightOperand);
+  const MulMatProduct product = *selectMulMatProduct(
+      op, weight,
+      /*halfRows=*/constantWeight && isEncoderProduct(op, input));
+  const bool halfProduct =
+      product == MulMatProduct::F16 || product == MulMatProduct::BF16;
   Value lhs = input;
+  Value rhs = weightOperand;
   RankedTensorType productType = resultType;
   if (halfProduct) {
-    lhs = castTensor(rewriter, op.getLoc(), context, input,
-                     rewriter.getF16Type());
+    const Type element = product == MulMatProduct::F16
+                             ? Type(rewriter.getF16Type())
+                             : Type(rewriter.getBF16Type());
+    lhs = castTensor(rewriter, op.getLoc(), context, input, element);
     if (!lhs)
       return failure();
-    productType =
-        RankedTensorType::get(resultType.getShape(), rewriter.getF16Type());
+    if (element != weightElement) {
+      rhs = castTensor(rewriter, op.getLoc(), context, weightOperand, element);
+      if (!rhs)
+        return failure();
+    }
+    productType = RankedTensorType::get(resultType.getShape(), element);
+  } else if (product == MulMatProduct::F32 && weightElement.isF16() &&
+             runtimeMayScaleRows(staticRows(input), oneMatrix)) {
+    // Where the runtime would scale the rows into f16: a decode step's few
+    // rows read the f16 weight as stored, in f32, unconverted.
+    rhs = castTensor(rewriter, op.getLoc(), context, weightOperand,
+                     rewriter.getF32Type());
+    if (!rhs)
+      return failure();
   }
-  Value init = createGgmlMatmulEmptyTensor(rewriter, op.getLoc(), productType,
-                                           lhs, weightOperand);
+  Value init =
+      createGgmlMatmulEmptyTensor(rewriter, op.getLoc(), productType, lhs, rhs);
   if (!init)
     return failure();
-  auto matmul = hip::MatmulOp::create(rewriter, op.getLoc(), context, lhs,
-                                      weightOperand, init, /*transA=*/0,
-                                      /*transB=*/1);
-  if (isModelConstant(weightOperand))
+  auto matmul = hip::MatmulOp::create(rewriter, op.getLoc(), context, lhs, rhs,
+                                      init, /*transA=*/0, /*transB=*/1);
+  // A weight converted here is no longer the model's buffer.
+  if (constantWeight && rhs == weightOperand)
     matmul.setConstantB(true);
   Value result = matmul.getResultTensors().front();
   if (halfProduct) {
@@ -495,11 +535,6 @@ struct MulMatToHip final : OpRewritePattern<ggml::MulMatOp> {
 
   LogicalResult matchAndRewrite(ggml::MulMatOp op,
                                 PatternRewriter &rewriter) const override {
-    if (op.getPrecision() != ggml::ComputePrecision::Default ||
-        op.getHint() != 0) {
-      return op.emitOpError(
-          "HIP lowering supports only default precision and hint");
-    }
     FailureOr<Value> context = getHipContext(op, rewriter);
     if (failed(context)) {
       return failure();
@@ -545,6 +580,12 @@ struct MulMatToHip final : OpRewritePattern<ggml::MulMatOp> {
     auto cast = weightOperand.getDefiningOp<UnrealizedConversionCastOp>();
     if (!cast || cast.getInputs().size() != 1)
       return denseMatmul(op, rewriter, *context, input, weightOperand);
+    // A packed weight's products read their activations in Q8_1.
+    if (std::optional<StringRef> reason =
+            mulMatRefusal(op, MulMatWeight::Quantized))
+      return op.emitOpError("HIP lowering does not take the product's "
+                            "parameters: ")
+             << *reason;
     Value bytes = cast.getInputs().front();
     auto bytesType = dyn_cast<RankedTensorType>(bytes.getType());
     auto encoding = cast->getAttrOfType<StringAttr>("ggml.source_encoding");
@@ -607,6 +648,12 @@ struct MulMatIdToHip final : OpRewritePattern<ggml::MulMatIdOp> {
     if (!activationsType.getElementType().isF32() ||
         !resultType.getElementType().isF32())
       return op.emitOpError("HIP lowering requires f32 activations and result");
+    // The experts' products read their activations in Q8_1.
+    if (std::optional<StringRef> reason =
+            mulMatRefusal(op, MulMatWeight::Quantized))
+      return op.emitOpError("HIP lowering does not take the product's "
+                            "parameters: ")
+             << *reason;
 
     const int64_t expertCount = weightsType.getDimSize(1);
     const int64_t n = weightsType.getDimSize(2);
