@@ -124,6 +124,15 @@ struct WinogradConvOpLowering : public ConvertOpToLLVMPattern<WinogradConvOp> {
 
 } // namespace
 
+static bool isViewOfGetPool(Value value) {
+  while (auto view = value.getDefiningOp<ViewLikeOpInterface>())
+    value = view.getViewSource();
+  if (auto select = value.getDefiningOp<arith::SelectOp>())
+    return isViewOfGetPool(select.getTrueValue()) &&
+           isViewOfGetPool(select.getFalseValue());
+  return static_cast<bool>(value.getDefiningOp<GetPoolOp>());
+}
+
 // The kernel reads input_guard_bytes before and after its input. Only the
 // runtime pools are allocated with that slack (kPoolGuard in
 // lib/Runtime/hipdnn_ep_runtime_state.cpp), and hip-winograd-guard-inputs
@@ -132,10 +141,7 @@ struct WinogradConvOpLowering : public ConvertOpToLLVMPattern<WinogradConvOp> {
 LogicalResult verifyWinogradConvInputGuard(WinogradConvOp op) {
   if (op.getInputGuardBytes() <= 0)
     return success();
-  Value root = op.getInput();
-  while (auto view = root.getDefiningOp<ViewLikeOpInterface>())
-    root = view.getViewSource();
-  if (root.getDefiningOp<GetPoolOp>())
+  if (isViewOfGetPool(op.getInput()))
     return success();
   return op.emitError("hip.winograd_conv reads ")
          << op.getInputGuardBytes()

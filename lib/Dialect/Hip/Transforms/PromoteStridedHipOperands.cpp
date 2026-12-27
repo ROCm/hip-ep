@@ -178,17 +178,47 @@ static bool mayBeDenseAtRuntime(MemRefType type) {
   return true;
 }
 
+/// Follows view-like ops (subview, reinterpret_cast, contiguous_alias, etc.)
+/// to the underlying buffer value.
+static Value viewRoot(Value value) {
+  while (auto view = value.getDefiningOp<ViewLikeOpInterface>())
+    value = view.getViewSource();
+  return value;
+}
+
+/// Conservatively checks whether \p a and \p b may refer to the same
+/// underlying buffer, recursing through arith.select.
+static bool mayAliasBuffer(Value a, Value b) {
+  a = viewRoot(a);
+  b = viewRoot(b);
+  if (a == b)
+    return true;
+  if (auto sel = a.getDefiningOp<arith::SelectOp>())
+    return mayAliasBuffer(sel.getTrueValue(), b) ||
+           mayAliasBuffer(sel.getFalseValue(), b);
+  if (auto sel = b.getDefiningOp<arith::SelectOp>())
+    return mayAliasBuffer(a, sel.getTrueValue()) ||
+           mayAliasBuffer(a, sel.getFalseValue());
+  return false;
+}
+
 /// Reading the source in place is only sound when the consumer does not write
-/// it; an op without declared effects is assumed to.
+/// or free it (directly or through an alias); an op without declared effects,
+/// or with a non-read effect not bound to a value, is assumed to.
 static bool consumerOnlyReads(Operation *consumer, Value value) {
   auto effects = dyn_cast<MemoryEffectOpInterface>(consumer);
   if (!effects)
     return false;
   SmallVector<MemoryEffects::EffectInstance> instances;
-  effects.getEffectsOnValue(value, instances);
-  return llvm::none_of(instances, [](const MemoryEffects::EffectInstance &e) {
-    return !isa<MemoryEffects::Read>(e.getEffect());
-  });
+  effects.getEffects(instances);
+  for (const MemoryEffects::EffectInstance &e : instances) {
+    if (isa<MemoryEffects::Read>(e.getEffect()))
+      continue;
+    Value target = e.getValue();
+    if (!target || mayAliasBuffer(target, value))
+      return false;
+  }
+  return true;
 }
 
 /// Materializes an identity-layout copy of \p input immediately before

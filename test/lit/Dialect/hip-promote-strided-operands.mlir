@@ -747,3 +747,32 @@ func.func @ssm_scan_strided_values_promoted(
     outs(%out : memref<1x1x1x672xf32>)
   return
 }
+
+// ----------------------------------------------------------------------------
+// Negative: when the consumer writes to a view aliasing the strided input,
+// in-place elision is unsafe and an unconditional copy must be retained.
+// ----------------------------------------------------------------------------
+// CHECK-LABEL: func.func @alias_output_keeps_unconditional_copy
+// CHECK-SAME:    (%[[CTX:.*]]: !hip.context,
+// CHECK-SAME:     %[[BUF:.*]]: memref<2x128x1024xf16>)
+// CHECK:         %[[IN:.*]] = memref.subview %[[BUF]]
+// CHECK:         %[[OUT:.*]] = memref.subview %[[BUF]]
+// CHECK:         %[[TMP:.*]] = memref.alloc() : memref<1x128x1024xf16>
+// CHECK-NOT:     hip.is_contiguous
+// CHECK-NOT:     hip.contiguous_alias
+// CHECK:         memref.copy %[[IN]], %[[TMP]]
+// CHECK:         hip.sigmoid(%[[CTX]]) ins(%[[TMP]] : memref<1x128x1024xf16>) outs(%[[OUT]]
+// CHECK:         memref.dealloc %[[TMP]]
+func.func @alias_output_keeps_unconditional_copy(
+    %ctx: !hip.context,
+    %buf: memref<2x128x1024xf16>) {
+  %in = memref.subview %buf[1, 0, 0][1, 128, 1024][1, 1, 1]
+      : memref<2x128x1024xf16>
+        to memref<1x128x1024xf16, strided<[131072, 1024, 1], offset: 131072>>
+  %out = memref.subview %buf[0, 0, 0][1, 128, 1024][1, 1, 1]
+      : memref<2x128x1024xf16> to memref<1x128x1024xf16>
+  hip.sigmoid(%ctx)
+    ins(%in : memref<1x128x1024xf16, strided<[131072, 1024, 1], offset: 131072>>)
+    outs(%out : memref<1x128x1024xf16>)
+  return
+}
