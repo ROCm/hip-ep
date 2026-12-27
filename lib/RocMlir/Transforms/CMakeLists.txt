@@ -7,6 +7,7 @@
 # generic HIP transforms, never the other way round. No rocMLIR header is
 # needed, so the library is part of every build.
 add_library(HipRocMlirTransforms STATIC
+  ConvLayoutParams.cpp
   DecomposeMatMulNBits.cpp
   FuseRocMlirAnchor.cpp
   FuseRocMlirAttention.cpp
@@ -15,16 +16,19 @@ add_library(HipRocMlirTransforms STATIC
   GemmGemm.cpp
   HoistPointwiseOverViews.cpp
   KernelOutline.cpp
+  MergeConvAdd.cpp
   Pipelines.cpp
   QLinearPlan.cpp
   QuantizedEpilogue.cpp
   RebiasUnsignedQuantize.cpp
   RocMlirAttentionProfit.cpp
+  RocMlirChannelsLast.cpp
   RocMlirMaxPoolAsViews.cpp
   RocMlirMergeSiblingAnchors.cpp
   RocMlirPreFusion.cpp
   RocMlirPrepareQuant.cpp
   SinkQuantize.cpp
+  SplitConvOverConcat.cpp
   WinogradConv.cpp
 )
 

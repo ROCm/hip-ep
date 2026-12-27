@@ -349,6 +349,53 @@ def Hip_PackedViewOp : Hip_Op<"packed_view", [
   let hasVerifier = 1;
 }
 
+def Hip_IsContiguousOp : Hip_Op<"is_contiguous", [Pure]> {
+  let summary = "Whether a memref is packed row-major at runtime";
+  let description = [{
+    Returns true when the runtime descriptor of `source` addresses a dense
+    row-major block: every dimension whose extent is not 1 has the stride
+    implied by the inner extents, and the first element is aligned to
+    `alignment` bytes. A dimension of extent 1 constrains nothing, so a slice
+    that is strided in general can be contiguous for particular extents.
+
+    Example:
+    ```mlir
+    %dense = hip.is_contiguous %slice {alignment = 16 : i64}
+        : memref<?x?x2048xf16, strided<[?, 6144, 1], offset: 2048>>
+    ```
+  }];
+  let arguments = (ins AnyMemRef:$source, I64Attr:$alignment);
+  let results = (outs I1:$result);
+  let assemblyFormat = "$source attr-dict `:` type($source)";
+  let hasVerifier = 1;
+}
+
+def Hip_ContiguousAliasOp : Hip_Op<"contiguous_alias", [
+    Pure,
+    DeclareOpInterfaceMethods<ViewLikeOpInterface, ["getViewSource"]>
+  ]> {
+  let summary = "Identity-layout alias of a memref that is dense at runtime";
+  let description = [{
+    Names `source`'s elements through an identity-layout memref of the same
+    shape whose aligned pointer is `source`'s first element. The alias only
+    addresses the same elements when `hip.is_contiguous` holds for `source`;
+    otherwise it must not be read.
+
+    Example:
+    ```mlir
+    %alias = hip.contiguous_alias %slice
+        : memref<?x2048xf16, strided<[6144, 1], offset: ?>>
+          to memref<?x2048xf16>
+    ```
+  }];
+  let arguments = (ins AnyMemRef:$source);
+  let results = (outs AnyMemRef:$result);
+  let assemblyFormat = [{
+    $source attr-dict `:` type($source) `to` type($result)
+  }];
+  let hasVerifier = 1;
+}
+
 def Hip_AllocOutputOp : Hip_Op<"alloc_output",
     [DeclareOpInterfaceMethods<MemoryEffectsOpInterface>]> {
   let summary = "Obtain a graph-output buffer from the EP output allocator";
@@ -566,6 +613,54 @@ def Hip_IfOp : Hip_Op<"if",
     attr-dict
   }];
 
+  let hasVerifier = 1;
+}
+
+def Hip_IfResultDimOp : Hip_Op<"if_result_dim",
+    [Pure, DeclareOpInterfaceMethods<SymbolUserOpInterface>]> {
+  let summary = "Run-time size of one dynamic dimension of a hip.if output";
+  let description = [{
+    Size of dimension `$dim` of output `$result_index` of the hip.if whose
+    branches are `$then_func` / `$else_func`, for the branch `$cond` selects.
+    `$captures` are that hip.if's captures, in the same order.
+
+    `onnx-if-outline` emits this op to size the `tensor.empty` o_init of an
+    output whose type has a `?` dimension. The branch bodies are still ONNX
+    there, so the size is not yet known. `hip-resolve-if-result-dims` replaces
+    the op after conversion: it rebuilds each branch's size from its captures
+    on the host and selects between them on `$cond`. The op must not survive
+    to bufferization; the pipeline checks that before bufferizing.
+
+    `$then_func` and `$else_func` must name func.func ops, each with more
+    than `$result_index` results, and `$dim` must be a dimension of that
+    result when it is a ranked tensor.
+
+    Example:
+    ```mlir
+    %d1 = hip.if_result_dim(%cond) captures(%ids : tensor<?x?xi64>)
+              then @main_graph_if_then_n0 else @main_graph_if_else_n1
+              {result_index = 0 : i32, dim = 1 : i64}
+    %init = tensor.empty(%d1) : tensor<1x?xf32>
+    ```
+  }];
+
+  let arguments = (ins
+    I1:$cond,
+    Variadic<AnyType>:$captures,
+    FlatSymbolRefAttr:$then_func,
+    FlatSymbolRefAttr:$else_func,
+    I32Attr:$result_index,
+    I64Attr:$dim
+  );
+
+  let results = (outs Index:$size);
+
+  let assemblyFormat = [{
+    `(` $cond `)`
+    ( `captures` `(` $captures^ `:` type($captures) `)` )?
+    `then` $then_func `else` $else_func
+    attr-dict
+  }];
   let hasVerifier = 1;
 }
 
@@ -933,6 +1028,39 @@ def Hip_WinogradConvOp : Hip_DpsOp_AutoReify<
     accumulator and rounded to half once. It is read only; the output never
     shares its buffer.
 
+    `output_nhwc` (with a bias and K % 8 == 0, `isLayoutClass`) stores the
+    result channels-last, [N, H, W, K], with one vector store per output
+    pixel; the values are those of the channels-first store. The input stays
+    [N, C, H, W]. With a `residual` the residual is stored [N, H, W, K] too
+    (it always has the output's type and layout). An odd H or W runs the
+    odd-class instances (no residual, no view).
+    `hip-rocmlir-channels-last` sets it when every reader of the result is a
+    convolution kernel that loads it channels-last.
+
+    `input_nhwc` (same conditions, and C % 8 == 0) says the input is stored
+    channels-last, [N, H, W, C]: the kernel loads the 8 channels of a tile
+    position with one vector load. The values are those of the
+    channels-first load. `hip-rocmlir-channels-last` sets it on a reader of
+    a channels-last tensor (the load rule, winograd-load).
+
+    `odd_class` allows the odd-class instance (a bias, K % 8 == 0, an odd H
+    or W) for a conv whose input and output are channels-first; without it
+    such a conv runs the general instance. A channels-last input or output
+    with an odd H or W always runs an odd-class instance.
+
+    `input_view` (a bias, a shape in the class, no residual, a channels-first
+    output) says `input` is the source of a 2x view and the conv reads
+    the view in place, without the view ever being stored: "d2s", the conv's
+    input is the DepthToSpace (blocksize 2, DCR) of `input`
+    [N, 4 C, H / 2, W / 2]; "up2", it is the nearest 2x upsample
+    (`out[y, x] = in[y / 2, x / 2]`) of `input` [N, C, H / 2, W / 2]. The
+    values are those of the conv on the stored view. `hip-winograd-conv` sets
+    it (view-read). `getConvInputShape` is the conv input's [N, C, H, W].
+    With "d2s", `input_nhwc` (C % 8 == 0) says the source is stored
+    channels-last, [N, H / 2, W / 2, 4 C]: the 8 channels of a tile position
+    are then one vector load. `hip-rocmlir-channels-last` sets it
+    (winograd-view-load).
+
     Attributes:
     - activation: "none", "relu" or "leaky_relu" (before the residual add)
     - alpha: the LeakyRelu slope (unused otherwise)
@@ -966,7 +1094,11 @@ def Hip_WinogradConvOp : Hip_DpsOp_AutoReify<
     DefaultValuedAttr<BoolAttr, "false">:$shape_class,
     DefaultValuedAttr<F64Attr, "1.0">:$post_scale,
     DefaultValuedAttr<StrAttr, "\"none\"">:$post_activation,
-    DefaultValuedAttr<F64Attr, "0.0">:$post_alpha
+    DefaultValuedAttr<F64Attr, "0.0">:$post_alpha,
+    DefaultValuedAttr<BoolAttr, "false">:$output_nhwc,
+    DefaultValuedAttr<BoolAttr, "false">:$input_nhwc,
+    DefaultValuedAttr<StrAttr, "\"none\"">:$input_view,
+    DefaultValuedAttr<BoolAttr, "false">:$odd_class
   );
 
   let assemblyFormat = [{
@@ -996,7 +1128,9 @@ def Hip_WinogradConvOp : Hip_DpsOp_AutoReify<
             /*input_guard_bytes=*/nullptr, /*shape_class=*/nullptr,
             $_builder.getF64FloatAttr(post_scale),
             $_builder.getStringAttr(post_activation),
-            $_builder.getF64FloatAttr(post_alpha));
+            $_builder.getF64FloatAttr(post_alpha), /*output_nhwc=*/nullptr,
+            /*input_nhwc=*/nullptr, /*input_view=*/nullptr,
+            /*odd_class=*/nullptr);
     }]>
   ];
 
@@ -1016,6 +1150,19 @@ def Hip_WinogradConvOp : Hip_DpsOp_AutoReify<
                                 int64_t k) {
       return hasBias && h % 2 == 0 && w % 2 == 0 && k % 8 == 0;
     }
+
+    /// The class of the channels-last store and load instances: a bias and
+    /// K a multiple of 8. An even H and W run the shape-class or residual
+    /// instances, an odd H or W the odd-class ones (no residual, no view
+    /// read: those need `isResidualClass`). The runtime checks the same
+    /// (hip_winograd_shape_class, hip_winograd_odd_class).
+    static bool isLayoutClass(bool hasBias, int64_t k) {
+      return hasBias && k % 8 == 0;
+    }
+
+    /// The conv input's [N, C, H, W], however `input` stores it
+    /// (`input_nhwc`) and whichever view of `input` it is (`input_view`).
+    ::llvm::SmallVector<int64_t, 4> getConvInputShape();
   }];
 }
 
@@ -7625,6 +7772,16 @@ def Hip_PoolOp : Hip_DpsOp_AutoReify<"pool"> {
     quantizes the result. (A MAX pool on i8 / ui8 without the attributes
     compares the codes themselves.)
 
+    With `channels_last = 1` the input is `(N, H, W, C)` and the output
+    `(N, H / K, W / K, C)`: the pool reads and writes the tensor
+    channels-last. Only the tiling class has that form (`isChannelsLastClass`):
+    a static rank-4 AVERAGE or MAX pool of a float type with one output, a
+    K x K kernel with stride K (K 2 or 4), no padding, no dilation, H and W
+    multiples of K, and no quantized I/O. The values are those of the pool on
+    the channels-first tensor. `hip-rocmlir-channels-last` sets it on a pool
+    between two members of a channels-last chain (pool-carrier); the
+    canonicalization patterns leave such a pool alone.
+
     Example (2D MaxPool, with indices):
     ```mlir
     hip.pool(%ctx) ins(%x : memref<1x3x32x32xf16, 1>)
@@ -7649,7 +7806,8 @@ def Hip_PoolOp : Hip_DpsOp_AutoReify<"pool"> {
     I64Attr:$ceil_mode,
     I64Attr:$storage_order,
     DefaultValuedAttr<I64Attr, "0">:$count_include_pad,
-    DefaultValuedAttr<I64Attr, "2">:$p
+    DefaultValuedAttr<I64Attr, "2">:$p,
+    DefaultValuedAttr<I64Attr, "0">:$channels_last
   ), Hip_QdqIoAttrs);
 
   let assemblyFormat = [{
@@ -7662,6 +7820,13 @@ def Hip_PoolOp : Hip_DpsOp_AutoReify<"pool"> {
   // See lib/Dialect/Hip/IR/HipPoolCanonicalize.cpp.
   let hasCanonicalizer = 1;
   let hasVerifier = 1;
+
+  let extraClassDeclaration = [{
+    /// Whether the pool, as a channels-first op, is in the class that has a
+    /// channels-last form (see `channels_last`); then the window size K, else
+    /// 0. Does not look at `channels_last`.
+    int64_t getChannelsLastClassKernel();
+  }];
 }
 
 def Hip_ResizeOp : Hip_DpsOp_AutoReify<"resize",

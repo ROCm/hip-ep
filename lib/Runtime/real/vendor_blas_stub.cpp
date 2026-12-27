@@ -136,6 +136,16 @@ hipblasLtMatrixLayoutSetAttribute(hipblasLtMatrixLayout_t matLayout,
   (void)sizeInBytes;
   return HIPBLAS_STATUS_NOT_SUPPORTED;
 }
+hipblasStatus_t hipblasLtGetVersion(hipblasLtHandle_t handle, int *version) {
+  (void)handle;
+  (void)version;
+  return HIPBLAS_STATUS_NOT_SUPPORTED;
+}
+hipblasStatus_t hipblasLtGetGitRevision(hipblasLtHandle_t handle, char *rev) {
+  (void)handle;
+  (void)rev;
+  return HIPBLAS_STATUS_NOT_SUPPORTED;
+}
 
 } // extern "C"
 

@@ -4,6 +4,7 @@
  */
 
 #include "Conversion/TorchToHip/Patterns.h"
+#include "Conversion/TorchToHip/TorchShape.h"
 
 #include "hip/Conversion/HipConversionUtils.h"
 #include "hip/Dialect/Hip/IR/HipDialect.h"
@@ -24,9 +25,10 @@ namespace {
 
 class FloatMath {
 public:
+  /// `like` supplies the run-time extents of a dynamic dim.
   FloatMath(ConversionPatternRewriter &builder, Location loc, Value context,
-            RankedTensorType type)
-      : builder(builder), loc(loc), context(context), type(type),
+            Value like, RankedTensorType type)
+      : builder(builder), loc(loc), context(context), like(like), type(type),
         maskType(RankedTensorType::get(type.getShape(), builder.getI1Type())) {}
 
   Value scalar(float value) {
@@ -86,13 +88,13 @@ public:
 
 private:
   Value empty(RankedTensorType result) {
-    return tensor::EmptyOp::create(builder, loc, result.getShape(),
-                                   result.getElementType());
+    return hip::pytorch::emptyLike(builder, loc, like, result.getElementType());
   }
 
   ConversionPatternRewriter &builder;
   Location loc;
   Value context;
+  Value like;
   RankedTensorType type;
   RankedTensorType maskType;
 };
@@ -122,17 +124,17 @@ class StableMathLowering : public OpConversionPattern<TorchOp> {
         this->getTypeConverter()->template convertType<RankedTensorType>(
             op.getResult());
     constexpr bool close = std::is_same_v<TorchOp, Torch::AtenIscloseOp>;
-    if (!type || !result || !type.hasStaticShape() || type.getRank() > 4 ||
+    if (!type || !result || type.getRank() > 4 ||
         !type.getElementType().isF32() ||
         type.getShape() != result.getShape() ||
         (close ? !result.getElementType().isSignlessInteger(1)
                : type != result))
       return rewriter.notifyMatchFailure(
-          op, "requires a static FP32 tensor of rank at most four");
+          op, "requires an FP32 tensor of rank at most four");
     FailureOr<Value> ctxOrFailure = hip::getContextArg(op, rewriter);
     if (failed(ctxOrFailure))
       return failure();
-    FloatMath math(rewriter, op.getLoc(), *ctxOrFailure, type);
+    FloatMath math(rewriter, op.getLoc(), *ctxOrFailure, input, type);
 
     if constexpr (std::is_same_v<TorchOp, Torch::AtenLog1pOp>) {
       rewriter.replaceOp(op, math.log1p(input));
@@ -158,8 +160,17 @@ class StableMathLowering : public OpConversionPattern<TorchOp> {
     } else {
       Value other = adaptor.getOther();
       if (other.getType() != type)
-        return rewriter.notifyMatchFailure(
-            op, "requires identical static FP32 inputs");
+        return rewriter.notifyMatchFailure(op,
+                                           "requires identical FP32 inputs");
+      // Equal dynamic types do not imply equal run-time extents.
+      for (int64_t dim : llvm::seq<int64_t>(0, type.getRank()))
+        if (type.isDynamicDim(dim) &&
+            failed(hip::pytorch::requireEqualDims(
+                rewriter, op,
+                tensor::getMixedSize(rewriter, op.getLoc(), input, dim),
+                tensor::getMixedSize(rewriter, op.getLoc(), other, dim),
+                "operand")))
+          return failure();
       if constexpr (close) {
         float rtol, atol;
         bool equalNaN;

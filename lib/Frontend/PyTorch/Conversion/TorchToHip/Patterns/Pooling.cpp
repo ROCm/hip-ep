@@ -36,16 +36,30 @@ bool readWindow(Value value, SmallVectorImpl<int64_t> &window,
          });
 }
 
-bool isStaticPoolingTensor(RankedTensorType type, unsigned dimensions) {
+/// Positive int32 extents; with `allowDynamicBatch` the batch may be dynamic
+/// while the window geometry stays compile-time.
+bool isStaticPoolingTensor(RankedTensorType type, unsigned dimensions,
+                           bool allowDynamicBatch = false) {
   return type && type.getRank() == dimensions + 2 &&
-         llvm::all_of(type.getShape(), [](int64_t extent) {
-           return extent > 0 && extent <= std::numeric_limits<int32_t>::max();
+         llvm::all_of(llvm::enumerate(type.getShape()), [&](auto entry) {
+           if (allowDynamicBatch && entry.index() == 0 &&
+               ShapedType::isDynamic(entry.value()))
+             return true;
+           return entry.value() > 0 &&
+                  entry.value() <= std::numeric_limits<int32_t>::max();
          });
 }
 
-Value makeEmpty(OpBuilder &builder, Location loc, RankedTensorType type) {
-  return tensor::EmptyOp::create(builder, loc, type.getShape(),
-                                 type.getElementType());
+/// A dynamic batch is read from `batchFrom`, which shares the batch of every
+/// tensor of a pooling.
+Value makeEmpty(OpBuilder &builder, Location loc, RankedTensorType type,
+                Value batchFrom = {}) {
+  if (type.hasStaticShape())
+    return tensor::EmptyOp::create(builder, loc, type.getShape(),
+                                   type.getElementType());
+  return tensor::EmptyOp::create(
+      builder, loc, type.getShape(), type.getElementType(),
+      ValueRange{tensor::DimOp::create(builder, loc, batchFrom, 0)});
 }
 
 Value halfScalar(OpBuilder &builder, Location loc, double value) {
@@ -157,8 +171,9 @@ class PoolLowering : public OpConversionPattern<TorchOp> {
     auto resultType =
         this->getTypeConverter()->template convertType<RankedTensorType>(
             op->getResult(0));
-    if (!isStaticPoolingTensor(inputType, Dimensions) ||
-        !isStaticPoolingTensor(resultType, Dimensions) ||
+    if (!isStaticPoolingTensor(inputType, Dimensions, true) ||
+        !isStaticPoolingTensor(resultType, Dimensions, true) ||
+        inputType.isDynamicDim(0) != resultType.isDynamicDim(0) ||
         resultType.getElementType() != inputType.getElementType() ||
         inputType.getShape().take_front(2) !=
             resultType.getShape().take_front(2))
@@ -250,7 +265,7 @@ class PoolLowering : public OpConversionPattern<TorchOp> {
         rewriter.getNamedAttr("count_include_pad",
                               rewriter.getI64IntegerAttr(countIncludePad))};
     auto pool = [&](Value data, RankedTensorType type) {
-      Value init = makeEmpty(rewriter, loc, type);
+      Value init = makeEmpty(rewriter, loc, type, input);
       return hip::PoolOp::create(rewriter, loc, TypeRange{type},
                                  ValueRange{context, data, init}, attrs)
           .getResult(0);
@@ -272,10 +287,10 @@ class PoolLowering : public OpConversionPattern<TorchOp> {
         RankedTensorType::get(inputType.getShape(), rewriter.getF16Type());
     auto pooledMarkerType =
         RankedTensorType::get(resultType.getShape(), rewriter.getF16Type());
-    Value isNaN =
-        hip::IsNaNOp::create(rewriter, loc, context, input,
-                             makeEmpty(rewriter, loc, boolTensor(inputType)))
-            .getResult(0);
+    Value isNaN = hip::IsNaNOp::create(
+                      rewriter, loc, context, input,
+                      makeEmpty(rewriter, loc, boolTensor(inputType), input))
+                      .getResult(0);
     Value zero = halfScalar(rewriter, loc, 0);
     Value one = halfScalar(rewriter, loc, 1);
     // The pool's maximum starts at -FLT_MAX, which an FP16 store rounds to
@@ -290,38 +305,40 @@ class PoolLowering : public OpConversionPattern<TorchOp> {
       negativeInfinity = elementScalar(
           rewriter, loc, element, -std::numeric_limits<double>::infinity());
       Value isNegativeInf =
-          hip::EqualOp::create(rewriter, loc, context, input, negativeInfinity,
-                               makeEmpty(rewriter, loc, boolTensor(inputType)))
+          hip::EqualOp::create(
+              rewriter, loc, context, input, negativeInfinity,
+              makeEmpty(rewriter, loc, boolTensor(inputType), input))
               .getResult(0);
       otherMarker =
           hip::WhereOp::create(rewriter, loc, context, isNegativeInf, zero, one,
-                               makeEmpty(rewriter, loc, markerType))
+                               makeEmpty(rewriter, loc, markerType, input))
               .getResult(0);
     }
-    Value marked =
-        hip::WhereOp::create(rewriter, loc, context, isNaN, nanMarker,
-                             otherMarker, makeEmpty(rewriter, loc, markerType))
-            .getResult(0);
+    Value marked = hip::WhereOp::create(
+                       rewriter, loc, context, isNaN, nanMarker, otherMarker,
+                       makeEmpty(rewriter, loc, markerType, input))
+                       .getResult(0);
     Value pooledMarker = pool(marked, pooledMarkerType);
-    Value anyNaN =
-        hip::LessOp::create(rewriter, loc, context, nanThreshold, pooledMarker,
-                            makeEmpty(rewriter, loc, boolTensor(resultType)))
-            .getResult(0);
+    Value anyNaN = hip::LessOp::create(
+                       rewriter, loc, context, nanThreshold, pooledMarker,
+                       makeEmpty(rewriter, loc, boolTensor(resultType), input))
+                       .getResult(0);
     if (negativeInfinity) {
       Value allNegativeInf =
-          hip::LessOp::create(rewriter, loc, context, pooledMarker, one,
-                              makeEmpty(rewriter, loc, boolTensor(resultType)))
+          hip::LessOp::create(
+              rewriter, loc, context, pooledMarker, one,
+              makeEmpty(rewriter, loc, boolTensor(resultType), input))
               .getResult(0);
       pooled = hip::WhereOp::create(rewriter, loc, context, allNegativeInf,
                                     negativeInfinity, pooled,
-                                    makeEmpty(rewriter, loc, resultType))
+                                    makeEmpty(rewriter, loc, resultType, input))
                    ->getResult(0);
     }
     Value output = hip::WhereOp::create(
                        rewriter, loc, context, anyNaN,
                        elementScalar(rewriter, loc, element,
                                      std::numeric_limits<double>::quiet_NaN()),
-                       pooled, makeEmpty(rewriter, loc, resultType))
+                       pooled, makeEmpty(rewriter, loc, resultType, input))
                        ->getResult(0);
     if constexpr (hasIndices)
       rewriter.replaceOpWithMultiple(op, {ValueRange{output}, {}});

@@ -28,8 +28,10 @@ add_library(HipTorchToHip STATIC
   Patterns/StableMath.cpp
   Patterns/Tensor.cpp
   SourceDialects.cpp
+  Symbols.cpp
   TargetDialects.cpp
   TorchOperators.cpp
+  TorchShape.cpp
 )
 add_dependencies(HipTorchToHip HipDialectIR HipConversionUtils)
 target_compile_features(HipTorchToHip PRIVATE cxx_std_17)
@@ -41,6 +43,12 @@ target_link_libraries(HipTorchToHip PRIVATE
   HipConversionUtils
   HipDialectIR
   MLIRArithDialect
+  MLIRArithUtils
+  MLIRArithValueBoundsOpInterfaceImpl
+  MLIRDestinationStyleOpInterface
+  MLIRDialectUtils
+  MLIRFunctionInterfaces
+  MLIRValueBoundsOpInterface
   MLIRFuncDialect
   MLIRFuncTransforms
   MLIRPass

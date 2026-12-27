@@ -81,6 +81,7 @@ add_library(HipDialectTransforms STATIC
   RecognizeNearestUpsample.cpp
   RelaxMultiDynExpandShape.cpp
   ResolveExternConstants.cpp
+  ResolveIfResultDims.cpp
   ResolveMemRefDims.cpp
   ResolvePoolDomainConflicts.cpp
   ResolveTensorDims.cpp
