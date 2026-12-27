@@ -441,6 +441,9 @@ jobs:
         if: ${{ !inputs.docs_only && !cancelled() }}
         timeout-minutes: 240
         shell: pwsh
+        env:
+          ORTGENAI_ENABLE_AMDGPU_TOKEN_SELECTION: "1"
+          ORTGENAI_AMDGPU_TOKEN_SELECTION_DIAGNOSTICS: "1"
         run: |
           $ErrorActionPreference = 'Continue'
           $PSNativeCommandUseErrorActionPreference = $false
@@ -955,6 +958,9 @@ jobs:
       - name: Run VLM benchmark (Python + C++ bin)
         timeout-minutes: 240
         shell: pwsh
+        env:
+          ORTGENAI_ENABLE_AMDGPU_TOKEN_SELECTION: "1"
+          ORTGENAI_AMDGPU_TOKEN_SELECTION_DIAGNOSTICS: "1"
         run: |
           $ErrorActionPreference = 'Continue'
           $PSNativeCommandUseErrorActionPreference = $false
