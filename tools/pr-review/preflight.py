@@ -41,8 +41,11 @@ AREA_PREFIXES: list[tuple[str, str]] = [
     ("lib/Conversion/OnnxToHip/", "onnx-to-hip-conversion"),
     ("lib/Conversion/HipToLLVM/", "hip-to-llvm-lowering"),
     ("lib/Dialect/Hip/Transforms/Pipelines.cpp", "pipeline-order"),
+    ("lib/RocMlir/Transforms/Pipelines.cpp", "pipeline-order"),
     ("lib/Dialect/", "hip-dialect"),
     ("include/hip/Dialect/", "hip-dialect"),
+    ("lib/RocMlir/", "hip-dialect"),
+    ("include/hip/RocMlir/", "hip-dialect"),
     ("lib/Compiler/", "compiler-driver"),
     ("backend-mlir-compiler/", "ort-integration"),
     ("morphizen/", "ort-integration"),
@@ -68,6 +71,8 @@ ARTIFACT_SENSITIVE_PREFIXES = (
     "lib/Dialect/",
     "lib/Compiler/",
     "include/hip/Dialect/",
+    "lib/RocMlir/",
+    "include/hip/RocMlir/",
 )
 
 # A completed check run counts as passing only with one of these conclusions. Any

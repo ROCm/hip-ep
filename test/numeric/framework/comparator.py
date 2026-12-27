@@ -50,6 +50,13 @@ def _cosine_similarity(a: np.ndarray, b: np.ndarray) -> float:
     return float(dot / (norm_a * norm_b))
 
 
+def bitwise_equal(a: np.ndarray, b: np.ndarray) -> bool:
+    """Whether two arrays hold the same bits. np.array_equal compares values: it takes +0 and -0 as equal, and two
+    equal NaNs as different."""
+    a, b = np.ascontiguousarray(a), np.ascontiguousarray(b)
+    return a.dtype == b.dtype and a.shape == b.shape and a.tobytes() == b.tobytes()
+
+
 def compare_outputs(
     actual: list[np.ndarray],
     expected: list[np.ndarray],

@@ -816,6 +816,17 @@ inline Operation *onnxProducer(Value v, StringRef name) {
   return op && op->getName().getStringRef() == name ? op : nullptr;
 }
 
+/// Returns the value of a single-element integer onnx.Constant, or
+/// std::nullopt when `v` has another producer.
+inline std::optional<int64_t> scalarConstant(Value v) {
+  Operation *op = onnxProducer(v, "onnx.Constant");
+  auto attr = op ? op->getAttrOfType<DenseIntElementsAttr>("value") : nullptr;
+  if (!attr || attr.getNumElements() != 1) {
+    return std::nullopt;
+  }
+  return (*attr.getValues<APInt>().begin()).getSExtValue();
+}
+
 /// Returns true when `op` is a com.microsoft `SparseAttentionIndexer`
 /// onnx.Custom with policy_mode = "qsa", the op IndexerRotaryFold and
 /// IndexerCountsFold rewrite.
@@ -859,6 +870,14 @@ inline constexpr llvm::StringLiteral kSelectedCountsAttr =
 /// glue's constants) and `convertComputeOps`. See IndexerCountsFold.cpp.
 void populateIndexerCountsFoldPatterns(RewritePatternSet &patterns,
                                        MLIRContext *ctx);
+
+/// Pre-lowering pattern set: rewrite a ScatterND of flattened features over
+/// the elements of a mask repeated along the last dim into a ScatterND of
+/// whole feature rows. Must run BEFORE `populateGatherShapeFoldPatterns`
+/// replaces the `Gather(Shape(indices), 0)` it matches. See
+/// MaskedRowScatterFold.cpp.
+void populateMaskedRowScatterFoldPatterns(RewritePatternSet &patterns,
+                                          MLIRContext *ctx);
 
 /// Input slots the pre-lowering folds append to a com.microsoft
 /// `DynamicSparseAttention` after its 17 ORT inputs (absent ones are None):

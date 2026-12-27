@@ -49,45 +49,64 @@
 namespace {
 using ProviderOptions = std::unordered_map<std::string, std::string>;
 
-// Maps the whole file read-only; the view outlives the closed handles.
-void *map_file_readonly(const char *path, size_t *out_size) {
+bool range_in_file(int64_t offset, size_t size, uint64_t file_size) {
+  return offset >= 0 && size > 0 && static_cast<uint64_t>(offset) < file_size &&
+         size <= file_size - static_cast<uint64_t>(offset);
+}
+
+// Maps bytes [offset, offset + size) of the file read-only and returns the
+// address of `offset`, or nullptr. *view and *view_size are what unmap_file
+// takes; the view outlives the closed handles. Only the range is mapped because
+// Windows charges page tables for the whole view against the commit limit.
+const uint8_t *map_file_range_readonly(const char *path, int64_t offset,
+                                       size_t size, void **view,
+                                       size_t *view_size) {
+  *view = nullptr;
+  *view_size = 0;
 #ifdef _WIN32
   HANDLE file = CreateFileA(path, GENERIC_READ, FILE_SHARE_READ, nullptr,
                             OPEN_EXISTING, FILE_FLAG_RANDOM_ACCESS, nullptr);
   if (file == INVALID_HANDLE_VALUE) {
     return nullptr;
   }
-  LARGE_INTEGER size;
-  void *view = nullptr;
-  if (GetFileSizeEx(file, &size) && size.QuadPart > 0) {
+  SYSTEM_INFO info;
+  GetSystemInfo(&info);
+  const size_t lead =
+      static_cast<size_t>(offset % info.dwAllocationGranularity);
+  LARGE_INTEGER file_size;
+  if (GetFileSizeEx(file, &file_size) &&
+      range_in_file(offset, size, static_cast<uint64_t>(file_size.QuadPart))) {
     HANDLE mapping =
         CreateFileMappingA(file, nullptr, PAGE_READONLY, 0, 0, nullptr);
     if (mapping) {
-      view = MapViewOfFile(mapping, FILE_MAP_READ, 0, 0, 0);
+      ULARGE_INTEGER start;
+      start.QuadPart = static_cast<uint64_t>(offset) - lead;
+      *view = MapViewOfFile(mapping, FILE_MAP_READ, start.HighPart,
+                            start.LowPart, lead + size);
       CloseHandle(mapping);
     }
   }
   CloseHandle(file);
-  *out_size = view ? static_cast<size_t>(size.QuadPart) : 0;
-  return view;
 #else
   int fd = open(path, O_RDONLY);
   if (fd < 0) {
     return nullptr;
   }
+  const size_t lead = static_cast<size_t>(offset % sysconf(_SC_PAGESIZE));
   struct stat st;
-  void *view = nullptr;
-  if (fstat(fd, &st) == 0 && st.st_size > 0) {
-    view = mmap(nullptr, static_cast<size_t>(st.st_size), PROT_READ, MAP_SHARED,
-                fd, 0);
-    if (view == MAP_FAILED) {
-      view = nullptr;
-    }
+  if (fstat(fd, &st) == 0 &&
+      range_in_file(offset, size, static_cast<uint64_t>(st.st_size))) {
+    void *mapped = mmap(nullptr, lead + size, PROT_READ, MAP_SHARED, fd,
+                        static_cast<off_t>(offset - lead));
+    *view = mapped == MAP_FAILED ? nullptr : mapped;
   }
   close(fd);
-  *out_size = view ? static_cast<size_t>(st.st_size) : 0;
-  return view;
 #endif
+  if (!*view) {
+    return nullptr;
+  }
+  *view_size = lead + size;
+  return static_cast<const uint8_t *>(*view) + lead;
 }
 
 // Session transient arena: one device allocation made right after the
@@ -1265,17 +1284,15 @@ static int per_entry_load_constants(RuntimeState *state,
     if (c->disk_resident()) {
       auto *fref = c->source_as_FileRefSource();
       const char *path = fref && fref->path() ? fref->path()->c_str() : "";
-      size_t view_size = 0;
-      void *view = map_file_readonly(path, &view_size);
       int64_t file_offset = fref ? fref->file_offset() : 0;
-      if (view && (file_offset < 0 ||
-                   (uint64_t)file_offset + sz > (uint64_t)view_size)) {
-        unmap_file(view, view_size);
-        view = nullptr;
-      }
-      if (!view) {
+      // Reading the last byte makes a missing or truncated source fail here
+      // instead of at the first inference.
+      uint8_t last_byte;
+      if (sz == 0 || file_offset < 0 || !fref_cache_open(&fcache, path) ||
+          fref_fetch(&fcache, file_offset + static_cast<int64_t>(sz) - 1, 1,
+                     &last_byte) != 0) {
         fprintf(stderr,
-                "per_entry: failed to map disk-resident entry %lld source: "
+                "per_entry: disk-resident entry %lld is not readable from "
                 "%s\n",
                 (long long)i, path);
         free(staging);
@@ -1285,19 +1302,13 @@ static int per_entry_load_constants(RuntimeState *state,
       const size_t path_len = std::strlen(path);
       char *path_copy = static_cast<char *>(malloc(path_len + 1));
       if (!path_copy) {
-        unmap_file(view, view_size);
         free(staging);
         fref_cache_release(&fcache);
         return 1;
       }
       memcpy(path_copy, path, path_len + 1);
-      state->disk_constants[i] = {static_cast<const uint8_t *>(view) +
-                                      file_offset,
-                                  view,
-                                  view_size,
-                                  c->size(),
-                                  path_copy,
-                                  file_offset};
+      state->disk_constants[i] = {nullptr,   nullptr,   0,
+                                  c->size(), path_copy, file_offset};
       disk_resident_bytes += sz;
       continue;
     }
@@ -1715,8 +1726,8 @@ int hipdnn_ep_disk_constant_gather_rows(RuntimeState *state,
             (long long)constant_index);
     return -1;
   }
-  const DiskConstant &table = state->disk_constants[constant_index];
-  if (!table.data || num_rows <= 0 || row_bytes <= 0 ||
+  DiskConstant &table = state->disk_constants[constant_index];
+  if (!table.path || num_rows <= 0 || row_bytes <= 0 ||
       row_bytes * num_rows != table.size) {
     fprintf(stderr,
             "disk-resident gather: constant %lld is not a disk-resident table "
@@ -1724,6 +1735,17 @@ int hipdnn_ep_disk_constant_gather_rows(RuntimeState *state,
             (long long)constant_index, (long long)num_rows,
             (long long)row_bytes);
     return -1;
+  }
+  if (!table.data) {
+    table.data = map_file_range_readonly(table.path, table.file_offset,
+                                         static_cast<size_t>(table.size),
+                                         &table.view, &table.view_size);
+    if (!table.data) {
+      fprintf(stderr,
+              "disk-resident gather: failed to map constant %lld from %s\n",
+              (long long)constant_index, table.path);
+      return -1;
+    }
   }
 
   const size_t indices_size = (size_t)(num_indices * index_bytes);

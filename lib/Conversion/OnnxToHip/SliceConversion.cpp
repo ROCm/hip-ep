@@ -30,11 +30,10 @@ namespace {
 //     `hip.reverse`, one strided-copy launch with no host synchronization.
 //     The positive-step case is the by-far most common case in
 //     transformer models (slicing a fixed prefix off a static-shape KV / mask
-//     tensor) and avoids any runtime call. Dynamic input/output dims are
-//     supported as long as either the dim is NOT touched by `axes` (in
-//     which case we forward the data dim via `tensor.dim`), or the input
-//     dim is static so the per-axis ONNX clamping rules can be evaluated
-//     at compile time.
+//     tensor) and avoids any runtime call. A dim not touched by `axes`
+//     forwards through `tensor.dim`. A sliced static dim applies the ONNX
+//     clamping rules at compile time; a sliced dynamic dim with a positive
+//     step applies them with index arithmetic on `tensor.dim`.
 //
 //   * SliceToHip (benefit=1) — fallback for non-constant indices, a negative
 //     step on a dynamic axis, or a constant slice SliceDecompose declines.
@@ -528,9 +527,9 @@ struct SliceDecompose : public mlir::RewritePattern {
 
     mlir::Location loc = op->getLoc();
 
-    // Build the set of axes touched by slice and validate the input is
-    // static on each of those axes (we need the static dim size to apply
-    // the ONNX clamping rules at compile time).
+    // Build the set of axes touched by slice and validate each one: a static
+    // axis applies the ONNX clamping rules at compile time, a dynamic one
+    // only takes the forms its run-time clamp below supports.
     llvm::SmallSet<int64_t, 8> seenAxes;
     for (size_t k = 0; k < axesVec.size(); ++k) {
       int64_t axis = axesVec[k];
@@ -540,31 +539,42 @@ struct SliceDecompose : public mlir::RewritePattern {
         return rewriter.notifyMatchFailure(op, "axis out of range");
       if (!seenAxes.insert(axis).second)
         return rewriter.notifyMatchFailure(op, "duplicate axis");
-      // ONNX clamps start/end against `dim`. If dim is dynamic we cannot
-      // resolve the slice size at compile time -- fall through to the
-      // hip.slice runtime op.
-      if (dataType.isDynamicDim(axis))
+      // ONNX clamps start/end against `dim`. On a dynamic axis the clamp of
+      // a positive step is a few index ops on `tensor.dim` (see below); a
+      // negative step would also need a reversed view of run-time length,
+      // so it falls through to the hip.slice runtime op.
+      if (!dataType.isDynamicDim(axis))
+        continue;
+      if (stepsVec[k] < 0)
         return rewriter.notifyMatchFailure(
-            op, "slice axis has dynamic input dim; "
-                "cannot apply ONNX clamping at compile time");
+            op, "negative step on a dynamic input dim");
+      // A slice that is empty for every dim, such as Slice(x, k, k, axis),
+      // may seed a loop accumulator, whose allocation must keep full
+      // capacity (see the file header); hip.slice keeps it.
+      const int64_t start = startsVec[k], end = endsVec[k];
+      if ((start >= 0) == (end >= 0) && start >= end)
+        return rewriter.notifyMatchFailure(
+            op, "always-empty slice of a dynamic input dim");
+      // The stride of a run-time extent stays static, so a step that could
+      // overflow the bufferized view's strides is left to hip.slice unless
+      // the result is known to hold at most one element (stride 1 then).
+      const bool atMostOne =
+          !outType.isDynamicDim(axis) && outType.getDimSize(axis) <= 1;
+      if (!atMostOne && stepsVec[k] > std::numeric_limits<int32_t>::max())
+        return rewriter.notifyMatchFailure(op,
+                                           "huge step on a dynamic input dim");
     }
 
-    // Default: full range, unit stride on every dim. Untouched dynamic
-    // dims forward through as `tensor.dim` so the extract_slice's size
-    // operands are well-defined; untouched static dims become attrs.
+    // Default: full range, unit stride on every dim. A static dim's size is an
+    // attr; a dynamic one stays empty until every check below has passed and
+    // then takes its `tensor.dim` (the run-time clamp for a sliced axis).
     llvm::SmallVector<mlir::OpFoldResult> offsets, sizes, strides;
     offsets.assign(rank, rewriter.getIndexAttr(0));
-    sizes.reserve(rank);
+    sizes.assign(rank, mlir::OpFoldResult());
     strides.assign(rank, rewriter.getIndexAttr(1));
-    for (int64_t i : llvm::seq<int64_t>(rank)) {
-      if (dataType.isDynamicDim(i)) {
-        mlir::Value dimVal =
-            mlir::tensor::DimOp::create(rewriter, loc, data, i);
-        sizes.push_back(dimVal);
-      } else {
-        sizes.push_back(rewriter.getIndexAttr(dataType.getDimSize(i)));
-      }
-    }
+    for (int64_t i : llvm::seq<int64_t>(rank))
+      if (!dataType.isDynamicDim(i))
+        sizes[i] = rewriter.getIndexAttr(dataType.getDimSize(i));
 
     // Apply per-axis (start, end, step), implementing the ONNX spec's
     // negative-index and clamping rules.
@@ -593,10 +603,20 @@ struct SliceDecompose : public mlir::RewritePattern {
     // it is empty, including when the zero-sized axis is not sliced.
     bool noInBoundsView = llvm::is_contained(dataType.getShape(), 0);
     llvm::SmallVector<int64_t> reversedAxes;
+    // Dynamic axes get their bounds after the checks below, so a match
+    // failure leaves the IR untouched.
+    llvm::SmallVector<size_t> dynamicAxisSlots;
     for (size_t k = 0; k < axesVec.size(); ++k) {
       int64_t axis = axesVec[k];
       if (axis < 0)
         axis += rank;
+
+      if (dataType.isDynamicDim(axis)) {
+        dynamicAxisSlots.push_back(k);
+        if (!outType.isDynamicDim(axis))
+          sizes[axis] = rewriter.getIndexAttr(outType.getDimSize(axis));
+        continue;
+      }
 
       int64_t dim = dataType.getDimSize(axis);
       int64_t start = startsVec[k];
@@ -661,7 +681,8 @@ struct SliceDecompose : public mlir::RewritePattern {
     // result has no declared shape and takes this one.
     llvm::SmallVector<int64_t> sliceShape;
     for (mlir::OpFoldResult size : sizes) {
-      std::optional<int64_t> c = mlir::getConstantIntValue(size);
+      std::optional<int64_t> c =
+          size ? mlir::getConstantIntValue(size) : std::nullopt;
       sliceShape.push_back(c ? *c : mlir::ShapedType::kDynamic);
     }
     auto sliceType =
@@ -685,6 +706,65 @@ struct SliceDecompose : public mlir::RewritePattern {
             op, "computed slice size does not match inferred output");
     }
 
+    // The last check that can fail; no IR has been created before it.
+    mlir::Value context;
+    if (!reversedAxes.empty()) {
+      auto ctxOrFailure = getContextArg(op, rewriter);
+      if (mlir::failed(ctxOrFailure))
+        return rewriter.notifyMatchFailure(op, "missing context argument");
+      context = *ctxOrFailure;
+    }
+
+    llvm::SmallVector<mlir::Value> dims(rank);
+    auto dimOf = [&](int64_t i) {
+      if (!dims[i])
+        dims[i] = mlir::tensor::DimOp::create(rewriter, loc, data, i);
+      return dims[i];
+    };
+    for (int64_t i : llvm::seq<int64_t>(rank))
+      if (dataType.isDynamicDim(i) && !seenAxes.contains(i))
+        sizes[i] = dimOf(i);
+
+    // A dynamic axis applies the positive-step ONNX clamp to `tensor.dim`.
+    // The sign of each constant bound is known here, so a non-negative bound
+    // is min(v, dim) and a negative one max(v + dim, 0). An empty slice may
+    // start at dim, which extract_slice rejects, and any in-range offset
+    // selects the same nothing, so it starts at 0.
+    for (size_t k : dynamicAxisSlots) {
+      int64_t axis = axesVec[k] < 0 ? axesVec[k] + rank : axesVec[k];
+      const int64_t step = stepsVec[k];
+      mlir::Value dim = dimOf(axis);
+      mlir::Value zero = mlir::arith::ConstantIndexOp::create(rewriter, loc, 0);
+      auto bound = [&](int64_t v) -> mlir::Value {
+        mlir::Value c = mlir::arith::ConstantIndexOp::create(rewriter, loc, v);
+        if (v >= 0)
+          return mlir::arith::MinSIOp::create(rewriter, loc, c, dim);
+        mlir::Value shifted =
+            mlir::arith::AddIOp::create(rewriter, loc, dim, c);
+        return mlir::arith::MaxSIOp::create(rewriter, loc, shifted, zero);
+      };
+      mlir::Value start = bound(startsVec[k]);
+      mlir::Value len =
+          mlir::arith::SubIOp::create(rewriter, loc, bound(endsVec[k]), start);
+      len = mlir::arith::MaxSIOp::create(rewriter, loc, len, zero);
+      if (step > 1)
+        len = mlir::arith::CeilDivSIOp::create(
+            rewriter, loc, len,
+            mlir::arith::ConstantIndexOp::create(rewriter, loc, step));
+      mlir::Value isEmpty = mlir::arith::CmpIOp::create(
+          rewriter, loc, mlir::arith::CmpIPredicate::eq, len, zero);
+      offsets[axis] =
+          mlir::arith::SelectOp::create(rewriter, loc, isEmpty, zero, start)
+              .getResult();
+      if (outType.isDynamicDim(axis))
+        sizes[axis] = len;
+      // As on a static axis, a stride over at most one element selects
+      // nothing and a huge one would overflow the bufferized view's strides.
+      const bool atMostOne =
+          !outType.isDynamicDim(axis) && outType.getDimSize(axis) <= 1;
+      strides[axis] = rewriter.getIndexAttr(atMostOne ? 1 : step);
+    }
+
     auto replaceWith = [&](mlir::Value result) {
       if (result.getType() != outType)
         result = mlir::tensor::CastOp::create(rewriter, loc, outType, result);
@@ -701,14 +781,6 @@ struct SliceDecompose : public mlir::RewritePattern {
           mlir::tensor::EmptyOp::create(rewriter, loc, sliceType.getShape(),
                                         sliceType.getElementType(), dynSizes)
               .getResult());
-    }
-
-    mlir::Value context;
-    if (!reversedAxes.empty()) {
-      auto ctxOrFailure = getContextArg(op, rewriter);
-      if (mlir::failed(ctxOrFailure))
-        return rewriter.notifyMatchFailure(op, "missing context argument");
-      context = *ctxOrFailure;
     }
 
     mlir::OperationState state(

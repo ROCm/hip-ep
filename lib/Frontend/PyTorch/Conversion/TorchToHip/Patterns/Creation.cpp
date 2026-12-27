@@ -5,7 +5,9 @@
 
 #include "Conversion/TorchToHip/CompileDevice.h"
 #include "Conversion/TorchToHip/Patterns.h"
+#include "Conversion/TorchToHip/TorchShape.h"
 
+#include "hip/Conversion/HipConversionUtils.h"
 #include "hip/Dialect/Hip/IR/HipDialect.h"
 #include "mlir/Dialect/Func/IR/FuncOps.h"
 #include "mlir/Dialect/Tensor/IR/Tensor.h"
@@ -105,6 +107,34 @@ Attribute scalarLiteral(Value value, Type target, Builder &builder) {
   return FloatAttr::get(floating, result);
 }
 
+/// `scalar` broadcast to the dynamic shape of `like`. A dense constant cannot
+/// hold a dynamic shape, so the value is expanded at run time.
+LogicalResult fillDynamic(Operation *op, ConversionPatternRewriter &rewriter,
+                          RankedTensorType type, Value like, Attribute scalar) {
+  if (type.getRank() > 8)
+    return rewriter.notifyMatchFailure(
+        op, "HIP expand supports up to eight dimensions");
+  FailureOr<Value> ctxOrFailure = hip::getContextArg(op, rewriter);
+  if (failed(ctxOrFailure))
+    return failure();
+  Location loc = op->getLoc();
+  FailureOr<Value> init =
+      hip::pytorch::createEmptyLike(rewriter, op, type, like);
+  if (failed(init))
+    return failure();
+  auto scalarType = RankedTensorType::get({}, type.getElementType());
+  Value value =
+      hip::ConstantOp::create(rewriter, loc, scalarType,
+                              DenseElementsAttr::get(scalarType, scalar))
+          .getResult();
+  Value shape = hip::pytorch::shapeTensor(
+      rewriter, loc, tensor::getMixedSizes(rewriter, loc, like));
+  auto expanded =
+      hip::ExpandOp::create(rewriter, loc, *ctxOrFailure, value, shape, *init);
+  rewriter.replaceOp(op, expanded.getResultTensors());
+  return success();
+}
+
 template <typename TorchOp>
 class ValueIdentity : public OpConversionPattern<TorchOp> {
   using Base = OpConversionPattern<TorchOp>;
@@ -155,10 +185,11 @@ class AllocateTensor : public OpConversionPattern<TorchOp> {
     auto type =
         this->getTypeConverter()->template convertType<RankedTensorType>(
             op.getResult());
-    if (!type || !type.hasStaticShape() ||
+    // A like or fill result may carry its input's dynamic dims.
+    if (!type || (!type.hasStaticShape() && !(like || fill)) ||
         !supportedElement(type.getElementType()))
-      return rewriter.notifyMatchFailure(op,
-                                         "requires a static supported result");
+      return rewriter.notifyMatchFailure(
+          op, "requires a supported result with static sizes");
     if constexpr (!fill) {
       if (!allocationOptions(op, type, like))
         return rewriter.notifyMatchFailure(op,
@@ -219,8 +250,20 @@ class AllocateTensor : public OpConversionPattern<TorchOp> {
       if (!scalar)
         return rewriter.notifyMatchFailure(
             op, "requires a representable constant fill");
+      if constexpr (like || fill) {
+        if (!type.hasStaticShape())
+          return fillDynamic(op, rewriter, type, adaptor.getSelf().front(),
+                             scalar);
+      }
       rewriter.template replaceOpWithNewOp<hip::ConstantOp>(
           op, type, DenseElementsAttr::get(type, scalar));
+    } else if (!type.hasStaticShape()) {
+      // Only an empty_like reaches here with a dynamic type.
+      FailureOr<Value> init = hip::pytorch::createEmptyLike(
+          rewriter, op, type, adaptor.getOperands().front().front());
+      if (failed(init))
+        return failure();
+      rewriter.replaceOp(op, *init);
     } else {
       rewriter.template replaceOpWithNewOp<tensor::EmptyOp>(
           op, type.getShape(), type.getElementType());

@@ -143,6 +143,8 @@ int64_t getRocMlirLastLevelCacheBytes(StringRef arch);
 // the rock pipelines run on our own ModuleOp with no serialization boundary.
 // Safe to call more than once on the same context.
 void registerRocMlirDialects(MLIRContext &context);
+// The same dialects added to `registry`, e.g. as a pass's dependent dialects.
+void registerRocMlirDialects(DialectRegistry &registry);
 
 // hip -> tosa on a clone of the whole `module`, non-kernel funcs included.
 // Only for debugging (hip-rocmlir-compiler's --dump-tosa): it deep-copies the

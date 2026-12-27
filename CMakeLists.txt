@@ -150,7 +150,7 @@ option(BUILD_HIP_UNIT_TESTS "Build and register LIT and E2E tests with CTest" ON
 # for the packaging CI. Windows real-runtime builds only; OFF skips them.
 option(BUILD_HIP_KERNEL_UNIT_TESTS
   "Build the standalone GPU kernel unit-test executables (Windows, real runtime)" ON)
-option(BUILD_PYTHON_WHEEL "Configure the 'wheel' target that packages the EP as a Python wheel" OFF)
+option(BUILD_PYTHON_WHEEL "Configure the Python wheel targets: 'wheel' for the EP (Windows) and 'pytorch_wheel' for the PyTorch backend" OFF)
 # Native .dll/.so artifacts (DLLLinker + in-process lld on Windows). Off by
 # default so hipgpu does not carry the native linker. artifact_format=NATIVE
 # throws at runtime unless this is ON. Declared before deps.cmake so a
@@ -334,6 +334,7 @@ if(BUILD_HIP_UNIT_TESTS)
 
   # Kernel compile-time guards (GPU-free; device-kernel arch-gating invariants).
   add_subdirectory(test/kernel_guards/lds_barrier_arch_gate)
+  add_subdirectory(test/kernel_guards/et_rel_kernel_gate)
 endif()
 
 # Out-of-tree plugin dirs (HIPDNN_EP_COMPILER_PLUGIN_PATHS): add each so it can
@@ -416,10 +417,11 @@ foreach(header IN ITEMS compiler_api.h compiler_types.h)
   install(FILES "${canonical}" DESTINATION include/hip)
 endforeach()
 
-# Python wheel packaging (opt-in; defines the 'wheel' target). Added last so the
-# EP target (morphizen_CORE_DYNAMIC_UNIQUE_ID, from deps.cmake) exists. The JIT
-# compiler is linked into that target, so there is no separate compiler library
-# to stage.
+# Python wheel packaging (opt-in; defines the 'wheel' target and, with
+# HIPDNN_EP_BUILD_PYTORCH, 'pytorch_wheel'). Added last so the EP target
+# (morphizen_CORE_DYNAMIC_UNIQUE_ID, from deps.cmake) and hipep_pytorch exist.
+# The JIT compiler is linked into those targets, so there is no separate
+# compiler library to stage.
 if(BUILD_PYTHON_WHEEL)
   add_subdirectory(python)
 endif()

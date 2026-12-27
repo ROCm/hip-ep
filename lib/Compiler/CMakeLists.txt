@@ -231,6 +231,7 @@ target_link_libraries(LibHipCompiler PUBLIC
   HipConversion
   HipDialectIR
   HipDialectTransforms
+  HipRocMlirTransforms
   HipTargetLLVM
   MLIRIR
   MLIRPass
