@@ -671,6 +671,9 @@ bool CompilerDriver::runMLIRPasses(
   tailOpts.skipConstantData = options.skip_constant_data;
   tailOpts.qmoeExpertOffload = options.qmoe_expert_offload;
   tailOpts.resolvePoolDomainConflicts = options.resolve_pool_domain_conflicts;
+  // The EP injects a FileSystem and keeps the importer's memory-backed
+  // initializers alive for the whole compile.
+  tailOpts.allowMemoryShapeConstants = fileSystem_ != nullptr;
   if ((hipInput || !overridePipeline) && !options.resolve_pool_domain_conflicts)
     llvm::errs() << "warning: resolve_pool_domain_conflicts=0 disables pool "
                     "protection across calls; results may be incorrect\n";
