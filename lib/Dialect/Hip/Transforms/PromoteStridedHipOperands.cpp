@@ -186,39 +186,59 @@ static Value viewRoot(Value value) {
   return value;
 }
 
-/// Conservatively checks whether \p a and \p b may refer to the same
-/// underlying buffer, recursing through arith.select.
-static bool mayAliasBuffer(Value a, Value b) {
-  a = viewRoot(a);
-  b = viewRoot(b);
-  if (a == b)
-    return true;
-  if (auto sel = a.getDefiningOp<arith::SelectOp>())
-    return mayAliasBuffer(sel.getTrueValue(), b) ||
-           mayAliasBuffer(sel.getFalseValue(), b);
-  if (auto sel = b.getDefiningOp<arith::SelectOp>())
-    return mayAliasBuffer(a, sel.getTrueValue()) ||
-           mayAliasBuffer(a, sel.getFalseValue());
-  return false;
+/// True when \p root is a buffer whose origin is known: a local allocation, a
+/// graph output, a global, or an argument of the enclosing function. Anything
+/// else (a region result, an iteration argument) may forward another buffer.
+static bool hasKnownOrigin(Value root) {
+  if (auto arg = dyn_cast<BlockArgument>(root))
+    return isa<func::FuncOp>(arg.getOwner()->getParentOp());
+  return isa<memref::AllocOp, memref::GetGlobalOp, AllocOutputOp>(
+      root.getDefiningOp());
 }
 
-/// Reading the source in place is only sound when the consumer does not write
-/// or free it (directly or through an alias); an op without declared effects,
-/// or with a non-read effect not bound to a value, is assumed to.
+/// True only when \p a and \p b are proven to be different buffers: one is a
+/// local memref.alloc and the other is a different buffer of known origin.
+/// Two function arguments, or an argument and a hip.alloc_output, are not
+/// proven different: the caller may bind both to one buffer, as it does for a
+/// shared past/present KV cache.
+static bool areDistinctBuffers(Value a, Value b) {
+  a = viewRoot(a);
+  b = viewRoot(b);
+  if (auto select = a.getDefiningOp<arith::SelectOp>())
+    return areDistinctBuffers(select.getTrueValue(), b) &&
+           areDistinctBuffers(select.getFalseValue(), b);
+  if (auto select = b.getDefiningOp<arith::SelectOp>())
+    return areDistinctBuffers(a, select.getTrueValue()) &&
+           areDistinctBuffers(a, select.getFalseValue());
+  if (a == b || !hasKnownOrigin(a) || !hasKnownOrigin(b))
+    return false;
+  return a.getDefiningOp<memref::AllocOp>() ||
+         b.getDefiningOp<memref::AllocOp>();
+}
+
+/// Reading the source in place is only sound when the consumer cannot write or
+/// free it. An op without declared effects, or with a non-read effect that
+/// names no value or a buffer not proven distinct from \p value, is assumed to.
 static bool consumerOnlyReads(Operation *consumer, Value value) {
   auto effects = dyn_cast<MemoryEffectOpInterface>(consumer);
   if (!effects)
     return false;
   SmallVector<MemoryEffects::EffectInstance> instances;
   effects.getEffects(instances);
-  for (const MemoryEffects::EffectInstance &e : instances) {
-    if (isa<MemoryEffects::Read>(e.getEffect()))
-      continue;
-    Value target = e.getValue();
-    if (!target || mayAliasBuffer(target, value))
-      return false;
-  }
-  return true;
+  return llvm::all_of(instances, [&](const MemoryEffects::EffectInstance &e) {
+    return isa<MemoryEffects::Read>(e.getEffect()) ||
+           (e.getValue() && areDistinctBuffers(e.getValue(), value));
+  });
+}
+
+/// True for the input of a guarded hip.winograd_conv that no local allocation
+/// backs. hip-winograd-guard-inputs would copy the in-place view into a pooled
+/// buffer, so the promoted copy, which is pooled, is the cheaper choice.
+static bool needsPooledCopy(Operation *consumer, OpOperand &input) {
+  auto conv = dyn_cast<WinogradConvOp>(consumer);
+  return conv && conv.getInputGuardBytes() > 0 &&
+         &input == &conv.getInputMutable() &&
+         !viewRoot(input.get()).getDefiningOp<memref::AllocOp>();
 }
 
 /// Materializes an identity-layout copy of \p input immediately before
@@ -232,7 +252,8 @@ static bool consumerOnlyReads(Operation *consumer, Value value) {
 ///
 /// A floating-point view that may be dense at runtime (a slice whose strided
 /// outer extents are 1) is copied only when it is not, so the consumer reads
-/// the source in place on the dense path:
+/// the source in place on the dense path. This also requires that the consumer
+/// cannot write the source (consumerOnlyReads):
 ///   %tmp = memref.alloc(...)
 ///   %dense = hip.is_contiguous %source
 ///   scf.if (!%dense) { memref.copy %source, %tmp }
@@ -256,7 +277,8 @@ static Value materializeIdentityLayoutCopy(OpOperand &input,
   auto allocOp = memref::AllocOp::create(builder, loc, identityType, dynSizes);
   Value promoted = allocOp.getResult();
   if (isa<FloatType>(sourceType.getElementType()) &&
-      mayBeDenseAtRuntime(sourceType) && consumerOnlyReads(consumer, source)) {
+      mayBeDenseAtRuntime(sourceType) && consumerOnlyReads(consumer, source) &&
+      !needsPooledCopy(consumer, input)) {
     Value dense =
         IsContiguousOp::create(builder, loc, source, kInPlaceAlignmentBytes);
     Value strided = arith::XOrIOp::create(

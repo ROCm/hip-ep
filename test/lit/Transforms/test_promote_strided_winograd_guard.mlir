@@ -35,21 +35,21 @@ func.func @pool_backed_select_not_recopied(
   return
 }
 
-// When the alias arm comes from a non-pool-backed function argument,
-// hip-winograd-guard-inputs must still guard it with a pooled copy.
-// CHECK-LABEL: func.func @arg_backed_select_still_guarded
-// CHECK:         %[[DENSE:.*]] = hip.is_contiguous
-// CHECK:         scf.if
-// CHECK-NEXT:      memref.copy
-// CHECK:         %[[IN:.*]] = arith.select %[[DENSE]],
-// CHECK:         %[[GUARD:.*]] = memref.alloc() : memref<1x16x8x8xf16>
-// CHECK-NEXT:    memref.copy %[[IN]], %[[GUARD]]
-// CHECK-NEXT:    hip.winograd_conv(%{{.*}}) ins(%[[GUARD]], %{{.*}} :
-func.func @arg_backed_select_still_guarded(
+// An argument is not pool-backed, so reading it in place would only move the
+// copy into hip-winograd-guard-inputs. The promoted copy serves as the pooled
+// input, and the pair of passes makes exactly one copy.
+// CHECK-LABEL: func.func @arg_input_copied_once
+// CHECK-NOT:     hip.is_contiguous
+// CHECK:         %[[SV:.*]] = memref.subview
+// CHECK:         %[[TMP:.*]] = memref.alloc() : memref<1x16x8x8xf16>
+// CHECK-NEXT:    memref.copy %[[SV]], %[[TMP]]
+// CHECK-NOT:     memref.copy
+// CHECK:         hip.winograd_conv(%{{.*}}) ins(%[[TMP]], %{{.*}} :
+func.func @arg_input_copied_once(
     %ctx: !hip.context,
     %src: memref<2x16x8x8xf16>,
-    %w: memref<32x16x3x3xf16>,
-    %y: memref<1x32x8x8xf16>) {
+    %w: memref<32x16x3x3xf16>) {
+  %y = memref.alloc() : memref<1x32x8x8xf16>
   %sv = memref.subview %src[1, 0, 0, 0][1, 16, 8, 8][1, 1, 1, 1]
       : memref<2x16x8x8xf16>
         to memref<1x16x8x8xf16, strided<[1024, 64, 8, 1], offset: 1024>>
