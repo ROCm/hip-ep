@@ -733,7 +733,23 @@ default (geomean 0.79x of its time) and 4 pin the default where a distant
 nearest point would answer. Existing points are unchanged: the two keys that
 already had exact points (F16 NN 512x3072x3072, 4096x3072x3072) keep them.
 Batched keys were measured with tight strides; the runtime's B = 2
-projections may share B, which the key does not record. SDXL is not covered.
+projections may share B, which the key does not record. SDXL is covered
+below.
+
+### SDXL UNet additions (2026-12-27)
+
+The custom GEMM calls of the SDXL UNet (1024 x 1024, batch 2; the
+DreamShaper-XL-Lightning hip-ep fp16 export, attention fused into
+`multi_head_attention`) have 15 keys. The 5 M = 2 time and text-embedding
+calls have no table key; the other 10 were taken from the UNet's
+`hip.gemm` / `hip.matmul` calls, which match the shapes a gfx1151 trace of
+the same model with the custom GEMM records. They were ranked on a gfx1151
+Strix Halo (xsjnucstrhalo08) with the native flow and the leaf of this table's
+source (RANK=1 gfx11-generic, 7.18 SDK), bias calls without bias and batched
+calls with tight strides. `rank-build` added 10 points and 2 configs, all
+faster than the no-LUT default (0.49x-0.98x, final phase). Weighted by calls
+per UNet step, these GEMMs go from 293 ms to 269 ms. The SDXL text encoders
+and VAE decoder are not covered yet.
 
 ## Generating the table
 
