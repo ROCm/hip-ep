@@ -105,7 +105,9 @@ class TestCumSum:
         model = make_model_from_nodes([node], [X, axis], [Y])
         x = np.arange(6, dtype=np.int64).reshape(2, 3)
         for axis_value in (0, -1):
-            actual, expected = model_runner.run_sample(model, [x, np.array(axis_value, dtype=axis_type)])
+            actual, expected = model_runner.run_sample(
+                model, [x, np.array(axis_value, dtype=axis_type)]
+            )
             compare_outputs(actual, expected, atol=0)
 
     @pytest.mark.parametrize("exclusive", [0, 1])
