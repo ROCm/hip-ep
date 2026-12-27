@@ -1395,6 +1395,19 @@ jobs:
           # perf_summary is re-run on its own; keep one baseline artifact per run.
           overwrite: true
 
+      - name: Verify AMDGPU token selection activation
+        if: ${{ !cancelled() }}
+        shell: pwsh
+        run: |
+          $logs = Get-ChildItem 'oga-results/*.txt', 'vlm-results/*.txt' -ErrorAction SilentlyContinue
+          $active = @($logs | Select-String -List -Pattern 'AMDGPU token selection: attempted=\d+ committed=[1-9]\d*\b')
+          if ($active.Count -eq 0) {
+            throw 'The Windows GenAI benchmarks did not record a GPU-selected token'
+          }
+          foreach ($match in $active) {
+            Write-Host "$($match.Filename): $($match.Line)"
+          }
+
       - name: Check TTFT / TPS vs main
         if: ${{ !cancelled() }}
         shell: pwsh

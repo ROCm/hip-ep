@@ -43,10 +43,17 @@ env:
   # key. Remove a PR once its fix lands in the pinned ONNX Runtime release.
   ONNXRUNTIME_PR_PATCHES: ""
   OGA_VERSION: "0.20.0"
-  # Space-separated microsoft/onnxruntime-genai PR numbers fetched from
-  # pull/<n>.diff and applied on top of v<OGA_VERSION>. Part of the OGA cache
-  # key. Remove a PR once it lands in the pinned OGA release.
-  OGA_PR_PATCHES: "3109 3032 3098 3118 3097 3085 3125 3160"
+  # Apply immutable GenAI PR comparisons in order on top of v<OGA_VERSION>.
+  # Each entry records the PR number, merge base, and exact head commit.
+  OGA_PR_PATCHES: >-
+    3109:68745efd083d0cb03b94e7c3f175a918abf428f6...26f4f33d44f3148388a7ba3335b48f0cfe058cb4
+    3032:76194aa44a53c03522beec7c8bd8ca361dcba969...fec9646adb395d41e8b1aec69aaaee3c68a9160d
+    3098:68745efd083d0cb03b94e7c3f175a918abf428f6...af89a199c8a2301c81e98565293300d4920db781
+    3118:68745efd083d0cb03b94e7c3f175a918abf428f6...9d137f69db71d39b0823fee83bd734e3fd69f540
+    3097:68745efd083d0cb03b94e7c3f175a918abf428f6...b0af5fec39afa668fe7e4c05ebbc7aed70c62ffb
+    3085:68745efd083d0cb03b94e7c3f175a918abf428f6...a72fcb5f0138aed30121f606c780375139f54423
+    3125:68745efd083d0cb03b94e7c3f175a918abf428f6...a1ddf4c989bd18e3034a4d1d6cf78e8abec24805
+    3160:d779f61e5d2b6a0bc40102faaf0d86de53899a9d...380de437669f153181e47552ce10b3fa812dbfb4
   # The GPU archs the artifact targets. CI runners have no GPU, so they are passed
   # explicitly (build.py auto-detects from /sys on a real GPU host).
   HIP_ARCHITECTURES: "gfx11-generic;gfx12-generic"
@@ -429,12 +436,18 @@ jobs:
       # build.py (whose target is the project .so) because OGA is a
       # CI/artifact concern.
       # -----------------------------------------------------------------------
+      - name: Compute OGA cache key
+        id: key-oga
+        run: |
+          patch_key=$(printf '%s\n' "$OGA_PR_PATCHES" | sha256sum | cut -d' ' -f1)
+          echo "value=linux-oga-${OGA_VERSION}-engbench-${patch_key}-ort${ONNXRUNTIME_VERSION}-ortpr${ONNXRUNTIME_PR_PATCHES}-ubuntu-24.04" >> "$GITHUB_OUTPUT"
+
       - name: Cache OGA artifacts
         id: cache-oga
         uses: actions/cache/restore@9255dc7a253b0ccc959486e2bca901246202afeb # v5.0.1
         with:
           path: ${{ runner.workspace }}/oga-artifacts
-          key: linux-oga-${{ env.OGA_VERSION }}-engbench-pr${{ env.OGA_PR_PATCHES }}-device-token-handoff-ort${{ env.ONNXRUNTIME_VERSION }}-ortpr${{ env.ONNXRUNTIME_PR_PATCHES }}-ubuntu-24.04
+          key: ${{ steps.key-oga.outputs.value }}
 
       # Checkout + build are skipped on an OGA cache hit (step-level gate); the
       # install-copy below always runs so the
@@ -459,14 +472,9 @@ jobs:
           OGA_PRS: ${{ env.OGA_PR_PATCHES }}
         run: |
           set -euo pipefail
-          prs="$(echo "$OGA_PRS" | xargs || true)"
-          if [ -z "$prs" ]; then
-            echo "OGA_PR_PATCHES is empty; nothing to apply"
-            exit 0
-          fi
-          # pull/<n>.diff is the PR's net diff against its merge base. Replaying
-          # pull/<n>.patch with `git am` drops the conflict resolution of any
-          # "merge main" commit in the PR.
+          read -r -a pins <<< "$OGA_PRS"
+          # Fetch each PR's net diff at the pinned commits. The cumulative
+          # selection patch retains its policy and adapter commits if restacked.
           # --3way is required, not an optimization: a PR branched off main
           # carries context lines that main has since edited but the pinned tag
           # has not, and a plain apply rejects those hunks. The merge keeps the
@@ -477,8 +485,14 @@ jobs:
           # excluded because the build does not use them and some no longer
           # exist at the pinned tag. Markdown is excluded because the build
           # does not read it and doc edits across the listed PRs conflict.
-          for pr in $prs; do
-            url="https://github.com/microsoft/onnxruntime-genai/pull/${pr}.diff"
+          for entry in "${pins[@]}"; do
+            if [[ ! "$entry" =~ ^[0-9]+:[0-9a-f]{40}\.\.\.[0-9a-f]{40}$ ]]; then
+              echo "Invalid GenAI patch pin: $entry"
+              exit 1
+            fi
+            pr="${entry%%:*}"
+            range="${entry#*:}"
+            url="https://github.com/microsoft/onnxruntime-genai/compare/${range}.diff"
             echo "Fetching $url"
             # github.com throttles raw .diff fetches with HTTP 429; retry with
             # backoff (--retry-all-errors covers 429/5xx) to ride out the limit.
@@ -489,6 +503,10 @@ jobs:
               --exclude='.github/*' --exclude='*.md' "/tmp/oga-pr-${pr}.diff" \
               || { echo "PR #${pr} failed to apply"; exit 1; }
           done
+          art="${{ runner.workspace }}/oga-artifacts"
+          mkdir -p "$art"
+          tree=$(git write-tree)
+          printf '%s\n' "version=v$OGA_VERSION" "tree=$tree" "${pins[@]}" > "$art/oga-source.txt"
 
       - name: Build OGA
         if: steps.cache-oga.outputs.cache-hit != 'true'
@@ -553,7 +571,7 @@ jobs:
         uses: actions/cache/save@9255dc7a253b0ccc959486e2bca901246202afeb
         with:
           path: ${{ runner.workspace }}/oga-artifacts
-          key: linux-oga-${{ env.OGA_VERSION }}-engbench-pr${{ env.OGA_PR_PATCHES }}-device-token-handoff-ort${{ env.ONNXRUNTIME_VERSION }}-ortpr${{ env.ONNXRUNTIME_PR_PATCHES }}-ubuntu-24.04
+          key: ${{ steps.key-oga.outputs.value }}
 
       - name: Install OGA artifacts into install/
         run: |
@@ -562,6 +580,7 @@ jobs:
           cp "$ART/model_benchmark" "${{ runner.workspace }}/install/bin/"
           cp "$ART/engine_benchmark" "${{ runner.workspace }}/install/bin/"
           cp -a "$ART"/libonnxruntime-genai.so* "${{ runner.workspace }}/install/lib/"
+          cp "$ART/oga-source.txt" "${{ runner.workspace }}/install/"
 
       # -----------------------------------------------------------------------
       # Bundle the runtime .so into install/lib so the artifact is
