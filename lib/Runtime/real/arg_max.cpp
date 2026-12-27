@@ -81,6 +81,14 @@ int wrap_arg_max(RuntimeState *state, void *data, void *indices, int64_t axis,
       (long long)axis, (long long)keepdims, (long long)select_last_index,
       (long long)rank, hipdnn_ep_datatype_name(data_type));
 
+  const size_t needed =
+      hip_arg_max_workspace_bytes(axis, rank, data_shape, hip_dtype);
+  if (needed && hipdnn_ep_state_ensure_workspace(state, needed) == 0) {
+    return finish(hip_arg_max_with_workspace(
+        stream, data, indices, axis, select_last_index, rank, data_shape,
+        hip_dtype, hipdnn_ep_state_get_workspace(state),
+        hipdnn_ep_state_get_workspace_size(state)));
+  }
   return finish(hip_arg_max(stream, data, indices, axis, select_last_index,
                             rank, data_shape, hip_dtype));
 }

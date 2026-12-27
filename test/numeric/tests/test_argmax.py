@@ -125,6 +125,18 @@ class TestArgMax:
         actual, expected = model_runner.run_sample(model, [x])
         compare_outputs(actual, expected, atol=0)
 
+    @pytest.mark.parametrize("dtype", [np.float16, np.float32])
+    @pytest.mark.parametrize("select_last_index", [0, 1])
+    def test_wide_last_axis(self, model_runner, dtype, select_last_index):
+        # Cross tile boundaries, include a partial final tile, and exercise
+        # both the NaN ordering and the all-infinity tie case.
+        x = np.full((3, 16_387), -np.inf, dtype=dtype)
+        x[0, [17, 16_386]] = 4
+        x[1, [1, 12_001]] = np.nan
+        model = _make_argmax_model(list(x.shape), -1, 0, select_last_index, dtype)
+        actual, expected = model_runner.run_sample(model, [x])
+        compare_outputs(actual, expected, atol=0)
+
     def test_empty_reduction_axis_fails(self, model_runner):
         # Dynamic extent so the zero length is a runtime shape, not a
         # compile-time reject. A nonempty run proves the graph compiles;
