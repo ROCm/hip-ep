@@ -119,11 +119,10 @@ __device__ __forceinline__ void decodeGroup(const Block &block, int group,
 }
 
 template <typename Block>
-__global__ void __launch_bounds__(kThreads)
-    getRowsKernel(const Block *__restrict__ table,
-                  const int32_t *__restrict__ indices,
-                  float *__restrict__ output, int64_t rowCount, int64_t width,
-                  int *errorFlag) {
+static __device__ __forceinline__ void
+getRowsDevice(const Block *__restrict__ table,
+              const int32_t *__restrict__ indices, float *__restrict__ output,
+              int64_t rowCount, int64_t width, int *errorFlag) {
   constexpr int kBlockValues = BlockTraits<Block>::values;
   constexpr int kGroupsPerBlock = kBlockValues / kGroupValues;
   const int64_t selected = blockIdx.y;
@@ -135,7 +134,7 @@ __global__ void __launch_bounds__(kThreads)
   float *values = output + selected * width + group * kGroupValues;
   const int32_t row = indices[selected];
   if (row < 0 || row >= rowCount) {
-    if (group == 0)
+    if (errorFlag && group == 0)
       atomicCAS(errorFlag, 0, -1);
 #pragma unroll
     for (int i = 0; i < kGroupValues; ++i)
@@ -151,6 +150,16 @@ __global__ void __launch_bounds__(kThreads)
     *reinterpret_cast<float4 *>(values + i) =
         make_float4(decoded[i], decoded[i + 1], decoded[i + 2],
                     decoded[i + 3]);
+}
+
+#if !defined(HIP_EP_DEVICE_ONLY)
+template <typename Block>
+__global__ void __launch_bounds__(kThreads)
+    getRowsKernel(const Block *__restrict__ table,
+                  const int32_t *__restrict__ indices,
+                  float *__restrict__ output, int64_t rowCount, int64_t width,
+                  int *errorFlag) {
+  getRowsDevice<Block>(table, indices, output, rowCount, width, errorFlag);
 }
 
 template <typename Block>
@@ -171,9 +180,27 @@ int launch(void *stream, const void *table, const int32_t *indices,
                      rowCount, width, errorFlag);
   return static_cast<int>(hipGetLastError());
 }
+#endif
 
 } // namespace
 
+#if defined(HIP_EP_DEVICE_ONLY)
+#define HIPEP_DEFINE_KQUANT_GET_ROWS_NATIVE(NAME, name, id, values, bytes,     \
+                                            alignment)                         \
+  extern "C" __global__ __launch_bounds__(kThreads) void                       \
+      hipep_native_kquant_get_rows_##name(                                     \
+          const void *__restrict__ table,                                      \
+          const int32_t *__restrict__ indices, float *__restrict__ output,     \
+          int64_t rowCount, int64_t width) {                                   \
+    getRowsDevice<hip_kquant_##name##_block_t>(                                \
+        static_cast<const hip_kquant_##name##_block_t *>(table), indices,      \
+        output, rowCount, width, nullptr);                                     \
+  }
+HIP_KQUANT_FORMATS(HIPEP_DEFINE_KQUANT_GET_ROWS_NATIVE)
+#undef HIPEP_DEFINE_KQUANT_GET_ROWS_NATIVE
+#endif
+
+#if !defined(HIP_EP_DEVICE_ONLY)
 extern "C" int hip_kquant_get_rows(void *stream, const void *table,
                                    const int32_t *indices, float *output,
                                    int64_t index_count, int64_t row_count,
@@ -213,3 +240,4 @@ extern "C" int hip_kquant_get_rows(void *stream, const void *table,
                static_cast<long long>(width));
   return -1;
 }
+#endif

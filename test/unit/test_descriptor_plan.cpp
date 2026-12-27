@@ -138,6 +138,63 @@ void testMatmulNbitsAndGqaPlanners() {
   CHECK(partialsBytes == 1ull * 16 * 8 * 130 * sizeof(float));
 }
 
+void testKQuantMoeTokenMajorGqaAndScatterNdPlanners() {
+  hip_ep::KernelLaunchPlan p;
+  char symBuf[64]{};
+  uint64_t q8Bytes = 0;
+
+  CHECK(hip_ep::plan_quantize_q8_1(1, 256, p, &q8Bytes));
+  CHECK(std::strcmp(p.symbol, "hipep_native_quantize_q8_1") == 0);
+  CHECK(q8Bytes == 8u * 36u && p.scalars[1].i32 == 1);
+
+  CHECK(hip_ep::plan_rms_norm_q8_1(4, 256, 256, 1e-5f, p));
+  CHECK(std::strcmp(p.symbol, "hipep_native_rms_norm_q8_1") == 0);
+  CHECK(p.grid_x == 4u && p.block_x == 256u);
+
+  CHECK(hip_ep::plan_kquant_get_rows("q4_K", 8, 32000, 256, p, symBuf));
+  CHECK(std::strcmp(p.symbol, "hipep_native_kquant_get_rows_q4_k") == 0);
+  CHECK(p.grid_y == 8u && p.block_x == 64u);
+
+  // Single-row Q4_K picks `_r1` integer-sum specialization; multi-row picks
+  // base.
+  CHECK(hip_ep::plan_kquant_matmul_q8_1("q4_k", 1, 256, 256, p, symBuf));
+  CHECK(std::strcmp(p.symbol, "hipep_native_kquant_mmvq_q4_k_r1") == 0);
+  CHECK(hip_ep::plan_kquant_matmul_q8_1("q4_k", 8, 256, 256, p, symBuf));
+  CHECK(std::strcmp(p.symbol, "hipep_native_kquant_mmvq_q4_k") == 0);
+
+  // Cross-format Q4_K + Q6_K SwiGLU.
+  CHECK(hip_ep::plan_kquant_swiglu_q8_1("q4_k", "q6_k", 1, 512, 256, 0, p,
+                                        symBuf));
+  CHECK(std::strcmp(p.symbol, "hipep_native_kquant_swiglu_q4_k_q6_k_r1") == 0);
+
+  // MoE routing + routed SwiGLU + weighted-sum down projection.
+  hip_ep::KernelLaunchPlan idsPlan, wtsPlan;
+  CHECK(hip_ep::plan_moe_route(4, 8, 2, 0, false, 1e-5f, false, 1.0f, false,
+                               idsPlan, wtsPlan));
+  CHECK(std::strcmp(idsPlan.symbol, "hipep_native_moe_route_ids") == 0);
+  CHECK(std::strcmp(wtsPlan.symbol, "hipep_native_moe_route_weights") == 0);
+
+  CHECK(hip_ep::plan_kquant_mul_mat_id_swiglu_q8_1(
+      "q4_k", 1, 1, 2, 8, 256, 256, 1.0f, 0.0f, 0.0f, 0, p, symBuf));
+  CHECK(std::strcmp(p.symbol,
+                    "hipep_native_kquant_mul_mat_id_swiglu_q8_1_q4_k_r1") == 0);
+  CHECK(hip_ep::plan_kquant_mul_mat_id_wsum_q8_1("q6_k", 1, 2, 8, 256, 256, p,
+                                                 symBuf));
+  CHECK(std::strcmp(p.symbol,
+                    "hipep_native_kquant_mul_mat_id_wsum_q8_1_q6_k") == 0);
+
+  // Token-major GQA + ScatterND none.
+  CHECK(hip_ep::plan_token_major_gqa(1, 8, 4, 2, 256, 64, 1, false, 0, 0.125f,
+                                     p));
+  CHECK(std::strcmp(p.symbol, "hipep_native_token_major_gqa_d64") == 0);
+  CHECK(p.grid_x == 4u && p.grid_y == 8u && p.block_x == 128u);
+
+  const int64_t strides[1] = {128};
+  const int64_t dims[1] = {256};
+  CHECK(hip_ep::plan_scatter_nd_none(32768, 8, 128, 1, strides, dims, 2, p));
+  CHECK(std::strcmp(p.symbol, "hipep_native_scatter_nd_none_b16") == 0);
+}
+
 } // namespace
 
 int main() {
@@ -146,6 +203,7 @@ int main() {
   testSwigluPlanner();
   testCastSliceGatherRopePlanners();
   testMatmulNbitsAndGqaPlanners();
+  testKQuantMoeTokenMajorGqaAndScatterNdPlanners();
   if (g_failures != 0) {
     std::fprintf(stderr, "%d check(s) failed\n", g_failures);
     return 1;

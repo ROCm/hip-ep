@@ -365,6 +365,78 @@ __global__ void hip_scatter_nd_kernel(const int64_t *__restrict__ indices,
   scatter_nd_apply(output + base_offset + inner, val, reduction_id);
 }
 
+#if defined(HIP_EP_DEVICE_ONLY)
+template <typename WordT>
+static __device__ __forceinline__ void nativeScatterNdNoneDevice(
+    const WordT *data, const int64_t *__restrict__ indices,
+    const WordT *__restrict__ updates, WordT *output, int64_t totalDataElems,
+    int64_t numSlices, int64_t sliceSize, int32_t K, int64_t s0, int64_t s1,
+    int64_t s2, int64_t s3, int64_t d0, int64_t d1, int64_t d2, int64_t d3) {
+  const int64_t strides[4] = {s0, s1, s2, s3};
+  const int64_t dims[4] = {d0, d1, d2, d3};
+  const auto resolveSliceBase = [&](int64_t u) -> int64_t {
+    const int64_t *tup = indices + u * K;
+    int64_t base = 0;
+    for (int k = 0; k < K; ++k) {
+      int64_t idx = tup[k];
+      const int64_t dim = dims[k];
+      if (idx >= 0) {
+        if (idx >= dim)
+          idx = dim - 1;
+      } else {
+        idx = (idx < -dim) ? 0 : (idx + dim);
+      }
+      base += idx * strides[k];
+    }
+    return base;
+  };
+
+  const int64_t tid =
+      static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+  if (output == data) {
+    const int64_t updTotal = numSlices * sliceSize;
+    if (tid >= updTotal)
+      return;
+    const int64_t u = tid / sliceSize;
+    const int64_t inner = tid % sliceSize;
+    output[resolveSliceBase(u) + inner] = updates[tid];
+    return;
+  }
+
+  if (tid >= totalDataElems)
+    return;
+  const int64_t outSliceBase = (tid / sliceSize) * sliceSize;
+  const int64_t inner = tid % sliceSize;
+  for (int64_t u = numSlices - 1; u >= 0; --u) {
+    if (resolveSliceBase(u) == outSliceBase) {
+      output[tid] = updates[u * sliceSize + inner];
+      return;
+    }
+  }
+  output[tid] = data[tid];
+}
+
+#define HIPEP_DEFINE_SCATTER_ND_NONE_NATIVE(SUFFIX, WORD_T)                    \
+  extern "C" __global__ __launch_bounds__(256) void                            \
+      hipep_native_scatter_nd_none_##SUFFIX(                                   \
+          const WORD_T *data, const int64_t *__restrict__ indices,             \
+          const WORD_T *__restrict__ updates, WORD_T *output,                  \
+          int64_t totalDataElems, int64_t numSlices, int64_t sliceSize,        \
+          int32_t K, int64_t s0, int64_t s1, int64_t s2, int64_t s3,           \
+          int64_t d0, int64_t d1, int64_t d2, int64_t d3) {                   \
+    nativeScatterNdNoneDevice<WORD_T>(data, indices, updates, output,          \
+                                      totalDataElems, numSlices, sliceSize, K, \
+                                      s0, s1, s2, s3, d0, d1, d2, d3);         \
+  }
+
+HIPEP_DEFINE_SCATTER_ND_NONE_NATIVE(b8, uint8_t)
+HIPEP_DEFINE_SCATTER_ND_NONE_NATIVE(b16, uint16_t)
+HIPEP_DEFINE_SCATTER_ND_NONE_NATIVE(b32, uint32_t)
+HIPEP_DEFINE_SCATTER_ND_NONE_NATIVE(b64, uint64_t)
+#undef HIPEP_DEFINE_SCATTER_ND_NONE_NATIVE
+#endif
+
+#if !defined(HIP_EP_DEVICE_ONLY)
 // ----------------------------------------------------------------------------
 // Host launcher.
 
@@ -532,3 +604,4 @@ extern "C" int hip_scatter_nd(void *stream, const void *data,
   }
   return static_cast<int>(err);
 }
+#endif

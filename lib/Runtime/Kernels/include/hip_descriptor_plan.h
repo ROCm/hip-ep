@@ -751,6 +751,507 @@ inline bool plan_gqa_decode(int64_t batch, int64_t num_heads, int64_t kv_heads,
   return true;
 }
 
+// ============================================================================
+// K-Quant & Token-Major GQA Descriptor Planners (GGUF / GGML-to-HIP path)
+// ============================================================================
+
+struct KQuantFormatDesc {
+  const char *name;
+  int id;
+  int64_t block_elements;
+  int64_t block_bytes;
+};
+
+inline constexpr KQuantFormatDesc kKQuantFormats[20] = {
+    {"q4_k", 0, 256, 144},   {"q5_k", 1, 256, 176},   {"q6_k", 2, 256, 210},
+    {"q8_0", 3, 32, 34},     {"q4_0", 4, 32, 18},     {"q4_1", 5, 32, 20},
+    {"q5_0", 6, 32, 22},     {"q5_1", 7, 32, 24},     {"iq4_nl", 8, 32, 18},
+    {"mxfp4", 9, 32, 17},    {"q2_k", 10, 256, 84},   {"q3_k", 11, 256, 110},
+    {"iq4_xs", 12, 256, 136},{"iq2_xxs", 13, 256, 66},{"iq2_xs", 14, 256, 74},
+    {"iq2_s", 15, 256, 82},  {"iq3_xxs", 16, 256, 98},{"iq3_s", 17, 256, 110},
+    {"iq1_s", 18, 256, 50},  {"iq1_m", 19, 256, 56},
+};
+
+inline const KQuantFormatDesc *kquant_format_by_name(const char *fmt) noexcept {
+  if (!fmt)
+    return nullptr;
+  for (const auto &entry : kKQuantFormats) {
+    const char *a = entry.name;
+    const char *b = fmt;
+    while (*a && *b) {
+      const char ca = (*a >= 'A' && *a <= 'Z') ? static_cast<char>(*a - 'A' + 'a') : *a;
+      const char cb = (*b >= 'A' && *b <= 'Z') ? static_cast<char>(*b - 'A' + 'a') : *b;
+      if (ca != cb)
+        break;
+      ++a;
+      ++b;
+    }
+    if (*a == '\0' && *b == '\0')
+      return &entry;
+  }
+  return nullptr;
+}
+
+inline const KQuantFormatDesc *kquant_format_by_id(int id) noexcept {
+  for (const auto &entry : kKQuantFormats)
+    if (entry.id == id)
+      return &entry;
+  return nullptr;
+}
+
+inline void format_kquant_symbol(char (&buf)[64], const char *prefix,
+                                 const char *tag, bool r1_suffix) noexcept {
+  std::size_t pos = std::strlen(prefix);
+  std::memcpy(buf, prefix, pos);
+  const std::size_t tlen = std::strlen(tag);
+  std::memcpy(buf + pos, tag, tlen);
+  pos += tlen;
+  if (r1_suffix) {
+    std::memcpy(buf + pos, "_r1", 3);
+    pos += 3;
+  }
+  buf[pos] = '\0';
+}
+
+// Planner for `hip.quantize_q8_1`: (activation, quantized)
+inline bool plan_quantize_q8_1(int64_t total_rows, int64_t K,
+                               KernelLaunchPlan &out,
+                               uint64_t *q8_bytes_out = nullptr) noexcept {
+  if (total_rows <= 0 || K <= 0 || K % 32 != 0)
+    return false;
+  constexpr int64_t kThreads = 256;
+  constexpr int64_t kWavesPerBlock = kThreads / 32;
+  const int64_t block_count = total_rows * (K / 32);
+  const int64_t grid = (block_count + kWavesPerBlock - 1) / kWavesPerBlock;
+  if (grid <= 0 || grid > 0x7fffffffLL)
+    return false;
+
+  out.reset();
+  out.symbol = "hipep_native_quantize_q8_1";
+  out.block_x = static_cast<uint32_t>(kThreads);
+  out.grid_x = static_cast<uint32_t>(grid);
+  out.addI64(block_count);
+  out.addI32(total_rows == 1 ? 1 : 0); // kSumIntegerForOneRow = 1
+  if (q8_bytes_out)
+    *q8_bytes_out = static_cast<uint64_t>(block_count) * 36ULL;
+  return true;
+}
+
+// Planner for `hip.rms_norm_q8_1`: (input, gamma, quantized)
+inline bool plan_rms_norm_q8_1(int64_t total_rows, int64_t group_width,
+                               int64_t gamma_period, float epsilon,
+                               KernelLaunchPlan &out) noexcept {
+  if (total_rows <= 0 || group_width <= 0 || group_width % 32 != 0 ||
+      gamma_period <= 0 || gamma_period % group_width != 0 ||
+      total_rows > 0x7fffffffLL)
+    return false;
+
+  int64_t threads = 32;
+  for (int64_t cand = 1024; cand > 32; cand -= 32) {
+    if (group_width % cand == 0) {
+      threads = cand;
+      break;
+    }
+  }
+  out.reset();
+  out.symbol = "hipep_native_rms_norm_q8_1";
+  out.block_x = static_cast<uint32_t>(threads);
+  out.grid_x = static_cast<uint32_t>(total_rows);
+  out.addI64(gamma_period);
+  out.addI64(group_width);
+  out.addF32(epsilon);
+  out.addI32(total_rows == 1 ? 1 : 0);
+  return true;
+}
+
+// Planner for `hip.kquant_get_rows`: (table, indices, output)
+inline bool plan_kquant_get_rows(const char *format_name, int64_t index_count,
+                                 int64_t row_count, int64_t width,
+                                 KernelLaunchPlan &out,
+                                 char (&symbol_storage)[64]) noexcept {
+  const auto *fmt = kquant_format_by_name(format_name);
+  if (!fmt || index_count <= 0 || row_count <= 0 || width <= 0 ||
+      width % fmt->block_elements != 0)
+    return false;
+  const int64_t groups = width / 32;
+  const int64_t gx = (groups + 63) / 64;
+  if (gx > 0x7fffffffLL || index_count > 0x7fffffffLL)
+    return false;
+
+  format_kquant_symbol(symbol_storage, "hipep_native_kquant_get_rows_",
+                       fmt->name, false);
+  out.reset();
+  out.symbol = symbol_storage;
+  out.block_x = 64;
+  out.grid_x = static_cast<uint32_t>(gx);
+  out.grid_y = static_cast<uint32_t>(index_count);
+  out.addI64(row_count);
+  out.addI64(width);
+  return true;
+}
+
+// Planner for `hip.kquant_matmul_q8_1`: (q8_activation, packed_weights, output)
+inline bool plan_kquant_matmul_q8_1(const char *format_name, int64_t total_rows,
+                                    int64_t N, int64_t K, KernelLaunchPlan &out,
+                                    char (&symbol_storage)[64]) noexcept {
+  const auto *fmt = kquant_format_by_name(format_name);
+  if (!fmt || total_rows <= 0 || N <= 0 || K <= 0 ||
+      K % fmt->block_elements != 0)
+    return false;
+
+  constexpr int64_t kThreads = 256;
+  constexpr int64_t kTasksPerBlock = kThreads / 32;
+  const int64_t task_count = total_rows * N;
+  const int64_t gx = (task_count + kTasksPerBlock - 1) / kTasksPerBlock;
+  if (gx <= 0 || gx > 0x7fffffffLL)
+    return false;
+
+  const bool use_r1 = (total_rows == 1) && (fmt->id == 0 || fmt->id == 1);
+  format_kquant_symbol(symbol_storage, "hipep_native_kquant_mmvq_", fmt->name,
+                       use_r1);
+  out.reset();
+  out.symbol = symbol_storage;
+  out.block_x = static_cast<uint32_t>(kThreads);
+  out.grid_x = static_cast<uint32_t>(gx);
+  out.addI64(N);
+  out.addI64(K);
+  out.addI64(task_count);
+  return true;
+}
+
+// Planner for `hip.kquant_swiglu_q8_1`: (q8_activation, gate_weights, up_weights, output)
+inline bool plan_kquant_swiglu_q8_1(const char *gate_format_name,
+                                    const char *up_format_name,
+                                    int64_t total_rows, int64_t N, int64_t K,
+                                    int32_t glu_activation,
+                                    KernelLaunchPlan &out,
+                                    char (&symbol_storage)[64]) noexcept {
+  const auto *gfmt = kquant_format_by_name(gate_format_name);
+  const auto *ufmt = kquant_format_by_name(up_format_name);
+  if (!gfmt || !ufmt || total_rows <= 0 || N <= 0 || K <= 0 ||
+      K % gfmt->block_elements != 0 || K % ufmt->block_elements != 0)
+    return false;
+
+  constexpr int64_t kThreads = 256;
+  constexpr int64_t kTasksPerBlock = kThreads / 32;
+  const int64_t task_count = total_rows * N;
+  const int64_t gx = (task_count + kTasksPerBlock - 1) / kTasksPerBlock;
+  if (gx <= 0 || gx > 0x7fffffffLL)
+    return false;
+
+  if (gfmt->id == ufmt->id) {
+    const bool use_r1 = (total_rows == 1) && (gfmt->id == 0 || gfmt->id == 1);
+    format_kquant_symbol(symbol_storage, "hipep_native_kquant_swiglu_",
+                         gfmt->name, use_r1);
+  } else if (gfmt->id == 0 && ufmt->id == 2) {
+    format_kquant_symbol(symbol_storage, "hipep_native_kquant_swiglu_",
+                         "q4_k_q6_k", total_rows == 1);
+  } else if (gfmt->id == 2 && ufmt->id == 0) {
+    format_kquant_symbol(symbol_storage, "hipep_native_kquant_swiglu_",
+                         "q6_k_q4_k", total_rows == 1);
+  } else {
+    return false;
+  }
+
+  out.reset();
+  out.symbol = symbol_storage;
+  out.block_x = static_cast<uint32_t>(kThreads);
+  out.grid_x = static_cast<uint32_t>(gx);
+  out.addI64(N);
+  out.addI64(K);
+  out.addI64(task_count);
+  out.addI32(glu_activation);
+  return true;
+}
+
+inline bool plan_kquant_geglu_f32(int64_t num_elements,
+                                  KernelLaunchPlan &out) noexcept {
+  if (num_elements <= 0)
+    return false;
+  const int64_t gx = (num_elements + 255) / 256;
+  if (gx > 0x7fffffffLL)
+    return false;
+  out.reset();
+  out.symbol = "hipep_native_kquant_geglu_f32";
+  out.block_x = 256;
+  out.grid_x = static_cast<uint32_t>(gx);
+  out.addI64(num_elements);
+  return true;
+}
+
+// Planners for routed MoE (`hip.kquant_mul_mat_id*`)
+inline bool plan_kquant_mul_mat_id_q8_1(
+    const char *format_name, int64_t token_count, int64_t activation_routes,
+    int64_t selected_experts, int64_t expert_count, int64_t N, int64_t K,
+    KernelLaunchPlan &out, char (&symbol_storage)[64]) noexcept {
+  const auto *fmt = kquant_format_by_name(format_name);
+  if (!fmt || token_count <= 0 || activation_routes <= 0 ||
+      selected_experts <= 0 || expert_count <= 0 || N <= 0 || K <= 0 ||
+      K % fmt->block_elements != 0)
+    return false;
+  const int64_t total_act_rows = token_count * activation_routes;
+  const int64_t task_count = token_count * selected_experts * N;
+  const int64_t gx = (task_count + 7) / 8;
+  if (gx <= 0 || gx > 0x7fffffffLL)
+    return false;
+  const bool use_r1 =
+      (total_act_rows == 1) && (fmt->id == 0 || fmt->id == 1);
+  format_kquant_symbol(symbol_storage, "hipep_native_kquant_mul_mat_id_q8_1_",
+                       fmt->name, use_r1);
+  out.reset();
+  out.symbol = symbol_storage;
+  out.block_x = 256;
+  out.grid_x = static_cast<uint32_t>(gx);
+  out.addI64(activation_routes);
+  out.addI64(selected_experts);
+  out.addI64(expert_count);
+  out.addI64(N);
+  out.addI64(K);
+  out.addI64(task_count);
+  return true;
+}
+
+inline bool plan_kquant_mul_mat_id_swiglu_q8_1(
+    const char *format_name, int64_t token_count, int64_t activation_routes,
+    int64_t selected_experts, int64_t expert_count, int64_t N, int64_t K,
+    float alpha, float beta, float limit, int32_t gelu, KernelLaunchPlan &out,
+    char (&symbol_storage)[64]) noexcept {
+  const auto *fmt = kquant_format_by_name(format_name);
+  if (!fmt || token_count <= 0 || activation_routes <= 0 ||
+      selected_experts <= 0 || expert_count <= 0 || N <= 0 || K <= 0 ||
+      K % fmt->block_elements != 0)
+    return false;
+  const int64_t total_act_rows = token_count * activation_routes;
+  const int64_t task_count = token_count * selected_experts * N;
+  const int64_t gx = (task_count + 7) / 8;
+  if (gx <= 0 || gx > 0x7fffffffLL)
+    return false;
+  const bool use_r1 =
+      (total_act_rows == 1) && (fmt->id == 0 || fmt->id == 1);
+  format_kquant_symbol(symbol_storage,
+                       "hipep_native_kquant_mul_mat_id_swiglu_q8_1_", fmt->name,
+                       use_r1);
+  out.reset();
+  out.symbol = symbol_storage;
+  out.block_x = 256;
+  out.grid_x = static_cast<uint32_t>(gx);
+  out.addI64(activation_routes);
+  out.addI64(selected_experts);
+  out.addI64(expert_count);
+  out.addI64(N);
+  out.addI64(K);
+  out.addI64(task_count);
+  out.addF32(alpha);
+  out.addF32(beta);
+  out.addF32(limit);
+  out.addI32(gelu);
+  return true;
+}
+
+inline bool plan_kquant_mul_mat_id_wsum_q8_1(
+    const char *format_name, int64_t token_count, int64_t selected_experts,
+    int64_t expert_count, int64_t N, int64_t K, KernelLaunchPlan &out,
+    char (&symbol_storage)[64]) noexcept {
+  const auto *fmt = kquant_format_by_name(format_name);
+  if (!fmt || token_count <= 0 || selected_experts <= 0 || expert_count <= 0 ||
+      N <= 0 || K <= 0 || K % fmt->block_elements != 0)
+    return false;
+  const int64_t total_act_rows = token_count * selected_experts;
+  const int64_t task_count = token_count * N;
+  const int64_t gx = (task_count + 7) / 8;
+  if (gx <= 0 || gx > 0x7fffffffLL)
+    return false;
+  const bool use_r1 =
+      (total_act_rows == 1) && (fmt->id == 0 || fmt->id == 1);
+  format_kquant_symbol(symbol_storage,
+                       "hipep_native_kquant_mul_mat_id_wsum_q8_1_", fmt->name,
+                       use_r1);
+  out.reset();
+  out.symbol = symbol_storage;
+  out.block_x = 256;
+  out.grid_x = static_cast<uint32_t>(gx);
+  out.addI64(selected_experts);
+  out.addI64(expert_count);
+  out.addI64(N);
+  out.addI64(K);
+  out.addI64(task_count);
+  return true;
+}
+
+// Planner for `hip.token_major_gqa`
+// Buffer ABI:
+//   without written_rows: (query, key_cache, value_cache, mask, output)
+//   with written_rows   : (query, key_cache, value_cache, mask, written_rows, output)
+inline bool plan_token_major_gqa(int64_t batch_count, int64_t query_tokens,
+                                 int64_t query_heads, int64_t kv_heads,
+                                 int64_t cache_capacity, int64_t head_dim,
+                                 int64_t mask_batch_count, bool has_written_rows,
+                                 int64_t written_row_count, float scale,
+                                 KernelLaunchPlan &out) noexcept {
+  if (batch_count <= 0 || query_tokens <= 0 || query_heads <= 0 ||
+      kv_heads <= 0 || query_heads % kv_heads != 0 || cache_capacity <= 0 ||
+      (mask_batch_count != 1 && mask_batch_count != batch_count) ||
+      batch_count > 65535 || query_tokens > 65535 || query_heads > 65535)
+    return false;
+
+  const char *sym = nullptr;
+  switch (head_dim) {
+  case 64:
+    sym = has_written_rows ? "hipep_native_token_major_gqa_rows_d64"
+                           : "hipep_native_token_major_gqa_d64";
+    break;
+  case 80:
+    sym = has_written_rows ? "hipep_native_token_major_gqa_rows_d80"
+                           : "hipep_native_token_major_gqa_d80";
+    break;
+  case 96:
+    sym = has_written_rows ? "hipep_native_token_major_gqa_rows_d96"
+                           : "hipep_native_token_major_gqa_d96";
+    break;
+  case 112:
+    sym = has_written_rows ? "hipep_native_token_major_gqa_rows_d112"
+                           : "hipep_native_token_major_gqa_d112";
+    break;
+  case 128:
+    sym = has_written_rows ? "hipep_native_token_major_gqa_rows_d128"
+                           : "hipep_native_token_major_gqa_d128";
+    break;
+  case 256:
+    sym = has_written_rows ? "hipep_native_token_major_gqa_rows_d256"
+                           : "hipep_native_token_major_gqa_d256";
+    break;
+  default:
+    return false;
+  }
+
+  out.reset();
+  out.symbol = sym;
+  out.block_x = 128;
+  out.grid_x = static_cast<uint32_t>(query_heads);
+  out.grid_y = static_cast<uint32_t>(query_tokens);
+  out.grid_z = static_cast<uint32_t>(batch_count);
+  out.addI64(query_tokens);
+  out.addI64(query_heads);
+  out.addI64(kv_heads);
+  out.addI64(cache_capacity);
+  if (has_written_rows)
+    out.addI64(written_row_count);
+  out.addI64(mask_batch_count);
+  out.addF32(scale);
+  return true;
+}
+
+// Planner for `hip.moe_route` (two 32-lane wave dispatches: `idsPlan` writes
+// int32 expert_ids, `weightsPlan` writes float weights).
+inline bool plan_moe_route(int64_t row_count, int64_t expert_count,
+                           int64_t selected_count, int32_t gate_mode,
+                           bool has_bias, float denominator_floor,
+                           bool delayed_softmax, float scale,
+                           bool additive_floor, KernelLaunchPlan &idsPlan,
+                           KernelLaunchPlan &weightsPlan) noexcept {
+  // gate_mode: 0 = softmax, 1 = sigmoid (requires bias), 2 = none
+  if (row_count <= 0 || row_count > 0x7fffffffLL || expert_count <= 0 ||
+      expert_count > 512 || selected_count <= 0 || selected_count > 32 ||
+      selected_count > expert_count || gate_mode < 0 || gate_mode > 2 ||
+      (gate_mode == 1) != has_bias)
+    return false;
+  const int32_t flags =
+      (additive_floor ? 1 : 0) | (delayed_softmax ? 2 : 0);
+
+  idsPlan.reset();
+  idsPlan.block_x = 32;
+  idsPlan.grid_x = static_cast<uint32_t>(row_count);
+  weightsPlan.reset();
+  weightsPlan.block_x = 32;
+  weightsPlan.grid_x = static_cast<uint32_t>(row_count);
+
+  if (gate_mode == 1) {
+    idsPlan.symbol = "hipep_native_moe_route_sigmoid_ids";
+    idsPlan.addI32(static_cast<int32_t>(expert_count));
+    idsPlan.addI32(static_cast<int32_t>(selected_count));
+
+    weightsPlan.symbol = "hipep_native_moe_route_sigmoid_weights";
+    weightsPlan.addI32(static_cast<int32_t>(expert_count));
+    weightsPlan.addI32(static_cast<int32_t>(selected_count));
+    weightsPlan.addF32(denominator_floor);
+    weightsPlan.addF32(scale);
+    weightsPlan.addI32(flags);
+  } else {
+    const int32_t use_softmax = (gate_mode == 0) ? 1 : 0;
+    idsPlan.symbol = "hipep_native_moe_route_ids";
+    idsPlan.addI32(static_cast<int32_t>(expert_count));
+    idsPlan.addI32(static_cast<int32_t>(selected_count));
+    idsPlan.addI32(use_softmax);
+
+    weightsPlan.symbol = "hipep_native_moe_route_weights";
+    weightsPlan.addI32(static_cast<int32_t>(expert_count));
+    weightsPlan.addI32(static_cast<int32_t>(selected_count));
+    weightsPlan.addI32(use_softmax);
+    weightsPlan.addF32(denominator_floor);
+    weightsPlan.addF32(scale);
+    weightsPlan.addI32(flags);
+  }
+  return true;
+}
+
+// Planner for `hip.scatter_nd` with `reduction == "none"` (`K <= 4`).
+// Buffer ABI: (data, indices, updates, output).
+// When `output == data` on device (donated in-place KV cache state), only
+// `num_slices * slice_size` threads touch memory; when `output != data`,
+// `total_data_elems` threads produce `output` race-free.
+inline bool plan_scatter_nd_none(int64_t total_data_elems, int64_t num_slices,
+                                 int64_t slice_size, int32_t K,
+                                 const int64_t *strides_k,
+                                 const int64_t *dims_k, size_t elem_bytes,
+                                 KernelLaunchPlan &out) noexcept {
+  if (total_data_elems <= 0 || num_slices < 0 || slice_size <= 0 || K < 1 ||
+      K > 4 || !strides_k || !dims_k)
+    return false;
+  const char *sym = nullptr;
+  switch (elem_bytes) {
+  case 1:
+    sym = "hipep_native_scatter_nd_none_b8";
+    break;
+  case 2:
+    sym = "hipep_native_scatter_nd_none_b16";
+    break;
+  case 4:
+    sym = "hipep_native_scatter_nd_none_b32";
+    break;
+  case 8:
+    sym = "hipep_native_scatter_nd_none_b64";
+    break;
+  default:
+    return false;
+  }
+  const int64_t upd_total = num_slices * slice_size;
+  const int64_t launch_elems =
+      total_data_elems > upd_total ? total_data_elems : upd_total;
+  const int64_t gx = (launch_elems + 255) / 256;
+  if (gx <= 0 || gx > 0x7fffffffLL)
+    return false;
+
+  int64_t s[4] = {0, 0, 0, 0};
+  int64_t d[4] = {1, 1, 1, 1};
+  for (int i = 0; i < K; ++i) {
+    s[i] = strides_k[i];
+    d[i] = dims_k[i];
+  }
+  out.reset();
+  out.symbol = sym;
+  out.block_x = 256;
+  out.grid_x = static_cast<uint32_t>(gx);
+  out.addI64(total_data_elems);
+  out.addI64(num_slices);
+  out.addI64(slice_size);
+  out.addI32(K);
+  for (int i = 0; i < 4; ++i)
+    out.addI64(s[i]);
+  for (int i = 0; i < 4; ++i)
+    out.addI64(d[i]);
+  return true;
+}
+
 } // namespace hip_ep
 
 #endif // HIP_EP_DESCRIPTOR_PLAN_H

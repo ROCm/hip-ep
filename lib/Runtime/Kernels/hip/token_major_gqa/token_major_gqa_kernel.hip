@@ -17,6 +17,184 @@
 #include <cstdint>
 #include <cstdio>
 
+#if defined(HIP_EP_DEVICE_ONLY)
+namespace {
+
+constexpr int kTmGqaBlock = 128;
+constexpr int kTmGqaWarp = 32;
+constexpr int kTmGqaWarps = kTmGqaBlock / kTmGqaWarp;
+
+template <int D, bool HasWrittenRows>
+static __device__ __forceinline__ void tokenMajorGqaDevice(
+    const float *__restrict__ query, const __half *__restrict__ keyCache,
+    const __half *__restrict__ valueCache, const __half *__restrict__ mask,
+    const int64_t *__restrict__ writtenRows, float *__restrict__ output,
+    int64_t queryTokens, int64_t queryHeads, int64_t kvHeads,
+    int64_t cacheCapacity, int64_t writtenRowCount, int64_t maskBatchCount,
+    float scale) {
+  // Grid: (queryHeads, queryTokens, batchCount)
+  const int64_t h = blockIdx.x;
+  const int64_t s = blockIdx.y;
+  const int64_t b = blockIdx.z;
+  const int tid = threadIdx.x;
+  const int lane = tid % kTmGqaWarp;
+  const int warp = tid / kTmGqaWarp;
+
+  int64_t liveKeys = cacheCapacity;
+  if constexpr (HasWrittenRows) {
+    int64_t maxWritten = -1;
+    for (int64_t i = 0; i < writtenRowCount; ++i) {
+      const int64_t w = writtenRows[i];
+      if (w > maxWritten)
+        maxWritten = w;
+    }
+    liveKeys = maxWritten + 1;
+    if (liveKeys < 0)
+      liveKeys = 0;
+    if (liveKeys > cacheCapacity)
+      liveKeys = cacheCapacity;
+  }
+
+  constexpr int kPerLane = (D + kTmGqaWarp - 1) / kTmGqaWarp;
+  const int64_t kvHead = h / (queryHeads / kvHeads);
+  const float *qRow = query + ((b * queryTokens + s) * queryHeads + h) * D;
+  float qReg[kPerLane];
+#pragma unroll
+  for (int i = 0; i < kPerLane; ++i) {
+    const int d = lane + i * kTmGqaWarp;
+    qReg[i] = d < D ? qRow[d] * scale : 0.0f;
+  }
+
+  const __half *maskRow =
+      mask + ((b % maskBatchCount) * queryTokens + s) * cacheCapacity;
+  const __half *kBase = keyCache + b * cacheCapacity * kvHeads * D + kvHead * D;
+  const __half *vBase =
+      valueCache + b * cacheCapacity * kvHeads * D + kvHead * D;
+
+  float mMax = -3.402823466e+38f;
+  float lSum = 0.0f;
+  float acc[kPerLane];
+#pragma unroll
+  for (int i = 0; i < kPerLane; ++i)
+    acc[i] = 0.0f;
+
+  for (int64_t k = warp; k < liveKeys; k += kTmGqaWarps) {
+    const float mBias = __half2float(maskRow[k]);
+    if (isinf(mBias) && mBias < 0.0f)
+      continue;
+    const __half *kPtr = kBase + k * kvHeads * D;
+    float dot = 0.0f;
+#pragma unroll
+    for (int i = 0; i < kPerLane; ++i) {
+      const int d = lane + i * kTmGqaWarp;
+      if (d < D)
+        dot += qReg[i] * __half2float(kPtr[d]);
+    }
+#pragma unroll
+    for (int off = kTmGqaWarp / 2; off > 0; off >>= 1)
+      dot += __shfl_xor(dot, off, kTmGqaWarp);
+    const float score = dot + mBias;
+    const float newMax = fmaxf(mMax, score);
+    const float alpha = mMax > -3.0e+38f ? expf(mMax - newMax) : 0.0f;
+    const float p = expf(score - newMax);
+    lSum = lSum * alpha + p;
+    mMax = newMax;
+    const __half *vPtr = vBase + k * kvHeads * D;
+#pragma unroll
+    for (int i = 0; i < kPerLane; ++i) {
+      const int d = lane + i * kTmGqaWarp;
+      if (d < D)
+        acc[i] = acc[i] * alpha + p * __half2float(vPtr[d]);
+    }
+  }
+
+  __shared__ float smMax[kTmGqaWarps];
+  __shared__ float smSum[kTmGqaWarps];
+  __shared__ float smAcc[kTmGqaWarps][D];
+  if (lane == 0) {
+    smMax[warp] = mMax;
+    smSum[warp] = lSum;
+  }
+#pragma unroll
+  for (int i = 0; i < kPerLane; ++i) {
+    const int d = lane + i * kTmGqaWarp;
+    if (d < D)
+      smAcc[warp][d] = acc[i];
+  }
+  __syncthreads();
+
+  if (warp == 0) {
+    float gMax = -3.402823466e+38f;
+#pragma unroll
+    for (int w = 0; w < kTmGqaWarps; ++w)
+      if (smSum[w] > 0.0f)
+        gMax = fmaxf(gMax, smMax[w]);
+
+    float gSum = 0.0f;
+    float wScale[kTmGqaWarps];
+#pragma unroll
+    for (int w = 0; w < kTmGqaWarps; ++w) {
+      wScale[w] = smSum[w] > 0.0f ? expf(smMax[w] - gMax) : 0.0f;
+      gSum += smSum[w] * wScale[w];
+    }
+    const float inv = gSum > 0.0f ? 1.0f / gSum : 0.0f;
+    float *outRow = output + ((b * queryTokens + s) * queryHeads + h) * D;
+#pragma unroll
+    for (int i = 0; i < kPerLane; ++i) {
+      const int d = lane + i * kTmGqaWarp;
+      if (d < D) {
+        float sum = 0.0f;
+#pragma unroll
+        for (int w = 0; w < kTmGqaWarps; ++w)
+          sum += smAcc[w][d] * wScale[w];
+        outRow[d] = sum * inv;
+      }
+    }
+  }
+}
+
+} // namespace
+
+#define HIPEP_DEFINE_TOKEN_MAJOR_GQA_NATIVE(D_VAL)                             \
+  extern "C" __global__ __launch_bounds__(kTmGqaBlock) void                    \
+      hipep_native_token_major_gqa_d##D_VAL(                                   \
+          const float *__restrict__ query, const void *__restrict__ keyCache,  \
+          const void *__restrict__ valueCache, const void *__restrict__ mask,  \
+          float *__restrict__ output, int64_t queryTokens, int64_t queryHeads, \
+          int64_t kvHeads, int64_t cacheCapacity, int64_t maskBatchCount,      \
+          float scale) {                                                       \
+    tokenMajorGqaDevice<D_VAL, false>(                                         \
+        query, static_cast<const __half *>(keyCache),                          \
+        static_cast<const __half *>(valueCache),                               \
+        static_cast<const __half *>(mask), nullptr, output, queryTokens,       \
+        queryHeads, kvHeads, cacheCapacity, 0, maskBatchCount, scale);         \
+  }                                                                            \
+  extern "C" __global__ __launch_bounds__(kTmGqaBlock) void                    \
+      hipep_native_token_major_gqa_rows_d##D_VAL(                              \
+          const float *__restrict__ query, const void *__restrict__ keyCache,  \
+          const void *__restrict__ valueCache, const void *__restrict__ mask,  \
+          const int64_t *__restrict__ writtenRows, float *__restrict__ output, \
+          int64_t queryTokens, int64_t queryHeads, int64_t kvHeads,            \
+          int64_t cacheCapacity, int64_t writtenRowCount,                      \
+          int64_t maskBatchCount, float scale) {                               \
+    tokenMajorGqaDevice<D_VAL, true>(                                          \
+        query, static_cast<const __half *>(keyCache),                          \
+        static_cast<const __half *>(valueCache),                               \
+        static_cast<const __half *>(mask), writtenRows, output, queryTokens,   \
+        queryHeads, kvHeads, cacheCapacity, writtenRowCount, maskBatchCount,   \
+        scale);                                                                \
+  }
+
+HIPEP_DEFINE_TOKEN_MAJOR_GQA_NATIVE(64)
+HIPEP_DEFINE_TOKEN_MAJOR_GQA_NATIVE(80)
+HIPEP_DEFINE_TOKEN_MAJOR_GQA_NATIVE(96)
+HIPEP_DEFINE_TOKEN_MAJOR_GQA_NATIVE(112)
+HIPEP_DEFINE_TOKEN_MAJOR_GQA_NATIVE(128)
+HIPEP_DEFINE_TOKEN_MAJOR_GQA_NATIVE(256)
+#undef HIPEP_DEFINE_TOKEN_MAJOR_GQA_NATIVE
+#endif
+
+#if !defined(HIP_EP_DEVICE_ONLY)
 namespace {
 
 token_major_gqa::TileAttentionArgs
@@ -106,3 +284,4 @@ extern "C" int hip_token_major_gqa(
   }
   return status;
 }
+#endif

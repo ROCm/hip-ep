@@ -72,7 +72,6 @@ LEGACY_DYNAMIC_LDS_ALLOWLIST: frozenset[str] = frozenset(
         "hip/global_pool_kernel.hip",
         "hip/gqa_kernel_back.hip",
         "hip/hyper_connection_kernel.hip",
-        "hip/kquant/kquant_mmq_device.h",
         "hip/linear_attention_kernel.hip",
         "hip/multi_head_attention_kernel.hip",
         "hip/ngram_hash_mapping_kernel.hip",
@@ -94,6 +93,8 @@ SHT_NOTE = 7
 SHT_REL = 9
 STT_FUNC = 2
 STB_GLOBAL = 1
+R_AMDGPU_REL32_LO = 10
+R_AMDGPU_REL32_HI = 11
 NT_AMDGPU_METADATA = 32
 
 
@@ -188,7 +189,7 @@ def extract_cmake_et_rel_ops(cmake_path: str) -> list[str]:
 
 
 def check_all_native_tus_registered(registered_ops: list[str]) -> None:
-    registered = set(registered_ops)
+    registered_rel = {f"hip/{op}_kernel.hip" for op in registered_ops}
     unregistered: list[str] = []
     for dirpath, _dirnames, filenames in os.walk(KERNELS_HIP_DIR):
         for fname in sorted(filenames):
@@ -198,11 +199,7 @@ def check_all_native_tus_registered(registered_ops: list[str]) -> None:
             rel = os.path.relpath(fpath, KERNELS_DIR).replace("\\", "/")
             text = open(fpath, encoding="utf-8", errors="replace").read()
             if re.search(r"\bhipep_native_[A-Za-z0-9_]+\b", text):
-                if (
-                    dirpath == KERNELS_HIP_DIR
-                    and fname.endswith("_kernel.hip")
-                    and fname[: -len("_kernel.hip")] in registered
-                ):
+                if rel in registered_rel:
                     continue
                 unregistered.append(rel)
     if unregistered:
@@ -255,6 +252,27 @@ def extract_planner_symbols(header_path: str) -> set[str]:
             symbols.add(f"hipep_native_gqa_flash_decode_d{d}_hpg{hpg}_f16")
         symbols.add(f"hipep_native_gqa_flash_decode_reduce_d{d}_f16")
         symbols.add(f"hipep_native_gqa_flash_decode_reduce_sink_d{d}_f16")
+
+    # 4. K-Quant runtime-formatted symbols via kKQuantFormats[] + format_kquant_symbol.
+    kq_block = re.search(r"kKQuantFormats\[\d+\]\s*=\s*\{(.*?)\};", text, re.DOTALL)
+    if kq_block:
+        kq_fmts = re.findall(r'\{\s*"([a-z0-9_]+)"\s*,\s*(\d+)', kq_block.group(1))
+        for fname, fid_str in kq_fmts:
+            fid = int(fid_str)
+            symbols.add(f"hipep_native_kquant_get_rows_{fname}")
+            for stem in (
+                "hipep_native_kquant_mmvq_",
+                "hipep_native_kquant_swiglu_",
+                "hipep_native_kquant_mul_mat_id_q8_1_",
+                "hipep_native_kquant_mul_mat_id_swiglu_q8_1_",
+                "hipep_native_kquant_mul_mat_id_wsum_q8_1_",
+            ):
+                symbols.add(f"{stem}{fname}")
+                if fid in (0, 1):
+                    symbols.add(f"{stem}{fname}_r1")
+        for cross in ("q4_k_q6_k", "q6_k_q4_k"):
+            symbols.add(f"hipep_native_kquant_swiglu_{cross}")
+            symbols.add(f"hipep_native_kquant_swiglu_{cross}_r1")
 
     return symbols
 
@@ -592,12 +610,18 @@ def inspect_et_rel_elf(label: str, data: bytes) -> tuple[set[str], list[str]]:
         end = shstr.index(b"\x00", off)
         return shstr[off:end].decode("utf-8", errors="replace")
 
+    sym_entries: list[tuple[str, int, int]] = []
+    rela_text_secs: list[tuple[str, tuple[int, ...]]] = []
     note_meta: dict[str, Any] | None = None
     for s in shdrs:
         sname = sec_name(s[0])
         stype = s[1]
-        if stype in (SHT_RELA, SHT_REL) and sname in (".rela.text", ".rel.text"):
-            errors.append(f"{label}: unexpected code relocation section {sname}")
+        if stype == SHT_REL and sname.startswith(".rel.text"):
+            errors.append(
+                f"{label}: unexpected SHT_REL code relocation section {sname}"
+            )
+        elif stype == SHT_RELA and sname.startswith(".rela.text"):
+            rela_text_secs.append((sname, s))
         elif stype == SHT_SYMTAB:
             str_s = shdrs[s[6]]
             strtab = data[str_s[4] : str_s[4] + str_s[5]]
@@ -609,6 +633,7 @@ def inspect_et_rel_elf(label: str, data: bytes) -> tuple[set[str], list[str]]:
                 if st_name:
                     end = strtab.index(b"\x00", st_name)
                     nm = strtab[st_name:end].decode("utf-8", errors="replace")
+                sym_entries.append((nm, st_info, st_shndx))
                 if st_shndx == 0 and nm:
                     errors.append(f"{label}: undefined external device symbol {nm!r}")
                 if (
@@ -623,6 +648,29 @@ def inspect_et_rel_elf(label: str, data: bytes) -> tuple[set[str], list[str]]:
                 note_meta = parse_amdgpu_metadata(data[s[4] : s[4] + s[5]])
             except ValueError:
                 pass
+
+    # Allow PC-relative constant-table loads (R_AMDGPU_REL32_LO/HI -> .rodata)
+    # used by codebook LUTs (e.g. IQ1/IQ2/IQ3 grids), while rejecting any other
+    # .rela.text relocation (external calls, GOT/PLT, writable sections).
+    for sname, s in rela_text_secs:
+        ent_sz = s[9] or 24
+        for off in range(s[4], s[4] + s[5], ent_sz):
+            r_offset, r_info, _r_addend = struct.unpack_from("<QQq", data, off)
+            r_sym = r_info >> 32
+            r_type = r_info & 0xFFFFFFFF
+            target_sec = ""
+            if 0 < r_sym < len(sym_entries):
+                t_shndx = sym_entries[r_sym][2]
+                if 0 < t_shndx < len(shdrs):
+                    target_sec = sec_name(shdrs[t_shndx][0])
+            if r_type not in (
+                R_AMDGPU_REL32_LO,
+                R_AMDGPU_REL32_HI,
+            ) or not target_sec.startswith(".rodata"):
+                errors.append(
+                    f"{label}: disallowed {sname} relocation at 0x{r_offset:x} "
+                    f"(type={r_type}, target_sec={target_sec!r})"
+                )
 
     if note_meta is None:
         errors.append(f"{label}: missing NT_AMDGPU_METADATA note")
@@ -657,6 +705,7 @@ def build_compiler_cmd(
         cmd.append(f"--rocm-path={rocm_path}")
     for inc in include_dirs:
         cmd.extend(["-I", inc])
+    cmd.extend(["-I", os.path.join(REPO_ROOT, "include")])
     cmd.extend(["-I", KERNELS_INC_DIR])
     if os.name == "nt":
         cmd.extend(["-Xclang", "-fno-cuda-host-device-constexpr"])
@@ -690,7 +739,9 @@ def compile_and_check_op(
     arch: str,
     op: str,
 ) -> tuple[str, str, set[str], bytes, list[str]]:
-    work = os.path.join(tmp_root, f"{arch}_{op}")
+    op_flat = op.replace("/", "_")
+    op_base = os.path.basename(op)
+    work = os.path.join(tmp_root, f"{arch}_{op_flat}")
     os.makedirs(work, exist_ok=True)
     src = os.path.join(KERNELS_HIP_DIR, f"{op}_kernel.hip")
     cmd = build_compiler_cmd(clang, rocm_path, device_lib_dir, include_dirs, arch, src)
@@ -705,7 +756,7 @@ def compile_and_check_op(
             [f"{label}: compile failed:\n{proc.stderr.strip()}"],
         )
 
-    stem = f"{op}_kernel-hip-amdgcn-amd-amdhsa-{arch}"
+    stem = f"{op_base}_kernel-hip-amdgcn-amd-amdhsa-{arch}"
     hipi_path = os.path.join(work, f"{stem}.hipi")
     obj_path = os.path.join(work, f"{stem}.o")
     errors: list[str] = []

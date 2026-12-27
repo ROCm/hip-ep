@@ -1365,7 +1365,12 @@ __global__ void __launch_bounds__(tileThreads(Format, J), 2)
   // The tile's output row ids, its activation rows and its weight rows. The
   // operands are read 16 bytes at a time: the dynamic buffer must not follow
   // the static routedTile at a mere 4-byte boundary.
+#if defined(HIP_EP_STATIC_LDS)
+  __shared__ __align__(16) int
+      shared[(sharedBytes(Format, J) + sizeof(int) - 1) / sizeof(int)];
+#else
   extern __shared__ __align__(16) int shared[];
+#endif
   int *ids = shared;
   int *tileY = shared + J;
   int *tileX = tileY + padTo(J * kActivationRowWords, threads);
