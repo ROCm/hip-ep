@@ -53,21 +53,40 @@ namespace {
 constexpr int64_t kToNhwc[] = {0, 2, 3, 1};
 constexpr int64_t kToNchw[] = {0, 3, 1, 2};
 
-// The single 2-D, ungrouped convolution of an outlined kernel, if it has one.
-ConvOp getSoleConv(func::FuncOp kernel) {
-  ConvOp conv;
-  WalkResult walk = kernel.walk([&](ConvOp op) {
-    if (conv)
-      return WalkResult::interrupt();
-    conv = op;
-    return WalkResult::advance();
+// The single 2-D, ungrouped convolution of an outlined kernel, if it has one:
+// a hip.conv or a hip.quant_conv.
+struct SoleConv {
+  Operation *op = nullptr;
+  Value input, weights;
+  explicit operator bool() const { return op != nullptr; }
+};
+
+SoleConv getSoleConv(func::FuncOp kernel) {
+  SoleConv found;
+  int64_t group = 1;
+  bool several = false;
+  kernel.walk([&](Operation *op) {
+    SoleConv conv;
+    int64_t g = 1;
+    if (auto c = dyn_cast<ConvOp>(op)) {
+      conv = {op, c.getInput(), c.getWeights()};
+      g = c.getGroup();
+    } else if (auto q = dyn_cast<QuantConvOp>(op)) {
+      conv = {op, q.getInput(), q.getWeights()};
+      g = q.getGroup();
+    } else {
+      return;
+    }
+    several |= found.op != nullptr;
+    found = conv;
+    group = g;
   });
-  if (walk.wasInterrupted() || !conv || conv.getGroup() != 1)
-    return nullptr;
-  auto type = dyn_cast<RankedTensorType>(conv.getResult(0).getType());
+  if (several || !found || group != 1)
+    return {};
+  auto type = dyn_cast<RankedTensorType>(found.op->getResult(0).getType());
   if (!type || type.getRank() != 4)
-    return nullptr;
-  return conv;
+    return {};
+  return found;
 }
 
 func::FuncOp getKernel(RocMlirOp dispatch) {
@@ -111,7 +130,7 @@ private:
 // calls, so its signature can change.
 bool isConvKernelOf(RocMlirOp dispatch, const KernelIndex &index) {
   func::FuncOp kernel = index.kernelOf(dispatch);
-  return kernel && getSoleConv(kernel) && index.hasSingleUse(kernel);
+  return kernel && bool(getSoleConv(kernel)) && index.hasSingleUse(kernel);
 }
 
 RankedTensorType permuted(RankedTensorType type, ArrayRef<int64_t> perm) {
@@ -143,9 +162,11 @@ Value createTranspose(OpBuilder &builder, Location loc, Value context,
 }
 
 // Whether tensors of `type` are channels-last candidates on the target: a
-// float type the target runs on matrix cores, in whole bytes.
+// float or signless 8-bit integer type the target runs on matrix cores, in
+// whole bytes.
 bool isAccelType(Type type, const RocMlirChannelsLastOptions &options) {
-  if (!isa<FloatType>(type) || type.getIntOrFloatBitWidth() % 8 != 0)
+  if ((!isa<FloatType>(type) && !type.isSignlessInteger(8)) ||
+      type.getIntOrFloatBitWidth() % 8 != 0)
     return false;
   std::string name;
   llvm::raw_string_ostream os(name);
@@ -759,12 +780,12 @@ void rewrite(Operation *producer, unsigned index, bool commuteViews,
 bool storeFilterOhwi(RocMlirOp reader, Value nchwView, bool memorySources,
                      llvm::DenseMap<Operation *, ConstantOp> &copies) {
   func::FuncOp kernel = getKernel(reader);
-  ConvOp conv = getSoleConv(kernel);
+  SoleConv conv = getSoleConv(kernel);
   if (!conv)
     return false;
-  if (conv.getInput() != nchwView)
+  if (conv.input != nchwView)
     return false;
-  auto filter = dyn_cast<BlockArgument>(conv.getWeights());
+  auto filter = dyn_cast<BlockArgument>(conv.weights);
   Block &body = kernel.getBody().front();
   if (!filter || filter.getOwner() != &body || !filter.hasOneUse() ||
       filter.getArgNumber() >= reader.getInputs().size())

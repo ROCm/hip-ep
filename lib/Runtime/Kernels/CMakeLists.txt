@@ -310,6 +310,13 @@ endfunction()
 # a table addition, never a build break.
 set(_gqa_autotune_dir ${CMAKE_CURRENT_SOURCE_DIR}/hip/autotune/gqa)
 
+# wrap_gemm's offline hipBLASLt LUT, built as GQA's: the tables
+# (hip/autotune/hipblaslt_gemm/lut/<arch>.fb) and their resolver ride in this
+# DLL, and real/gemm.cpp (bitcode) reaches them through the exported
+# hip_hipblaslt_gemm_lut_* functions. A gfx*-generic DLL embeds every family
+# member's table; the caller picks the one for its GPU and hipBLASLt build.
+set(_hipblaslt_gemm_lut_dir ${CMAKE_CURRENT_SOURCE_DIR}/hip/autotune/hipblaslt_gemm)
+
 function(_gqa_lut_data_source arch out_var)
     _emit_lut_registry(${arch} ${_gqa_autotune_dir} kGqaLut _gen)
     set(${out_var} ${_gen} PARENT_SCOPE)
@@ -449,6 +456,7 @@ foreach(_arch IN LISTS HIP_ARCHITECTURES)
     set(_target custom_kernels_${_arch})
     _matmul_nbits_lut_data_source(${_arch} _matmul_lut_src)
     _gqa_lut_data_source(${_arch} _gqa_lut_src)
+    _emit_lut_registry(${_arch} ${_hipblaslt_gemm_lut_dir} kHipblasltGemmLut _hipblaslt_gemm_lut_src)
     set(_ggml_autotune_src "")
     if(HIPDNN_EP_BUILD_GGML)
         _ggml_autotune_sources(${_arch} _ggml_autotune_src)
@@ -459,6 +467,8 @@ foreach(_arch IN LISTS HIP_ARCHITECTURES)
             ${_matmul_lut_src}
             ${_gqa_autotune_dir}/gqa_autotune.cpp
             ${_gqa_lut_src}
+            ${_hipblaslt_gemm_lut_dir}/hipblaslt_gemm_lut.cpp
+            ${_hipblaslt_gemm_lut_src}
             ${_ggml_autotune_src}
             ${_paged_attention_autotune_dir}/paged_attention_autotune.cpp
             ${_paged_lut_src}
