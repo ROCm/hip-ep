@@ -448,11 +448,15 @@ jobs:
         if: ${{ !inputs.docs_only && !cancelled() }}
         timeout-minutes: 240
         shell: pwsh
+        env:
+          ORTGENAI_AMDGPU_TOKEN_SELECTION_DIAGNOSTICS: "1"
         run: |
           $ErrorActionPreference = 'Continue'
           $PSNativeCommandUseErrorActionPreference = $false
           $pkgBin = Join-Path $PWD "gpu-test-package\bin"
           $env:PATH = "$pkgBin;$env:PATH"
+          $env:ORTGENAI_ENABLE_AMDGPU_TOKEN_SELECTION = $null
+          Get-Content "gpu-test-package/oga-source.txt"
 
           # amdgpu-oga-models holds AMDGPU-profile genai_config copies; it was
           # generated once on the GPU runner and persists across runs, so just
@@ -528,6 +532,21 @@ jobs:
             Remove-Item $tmpOut, $tmpErr -ErrorAction SilentlyContinue
             $ec = $proc.ExitCode
             if ($null -ne $ec -and $ec -ne 0) { $failed = 1 }
+            if ($ec -eq 0 -and (Select-String -LiteralPath $outFile -Quiet -Pattern '\bnative_commits=[1-9]\d*\b')) {
+              $cpuDir = New-Item -ItemType Directory -Force -Path "oga-results/selector-cpu"
+              $cpuLog = Join-Path $cpuDir.FullName "$($modelDir.Name).txt"
+              Write-Host "=== OGA Benchmark (CPU token selection): $($modelDir.Name) ==="
+              $env:ORTGENAI_ENABLE_AMDGPU_TOKEN_SELECTION = "0"
+              try {
+                & $benchmark @bargs 2>&1 | Tee-Object -FilePath $cpuLog
+                if ($LASTEXITCODE -ne 0 -or (Select-String -LiteralPath $cpuLog -Quiet -Pattern '\bnative_commits=[1-9]\d*\b')) {
+                  Write-Host "[ERROR] CPU selector control failed for $($modelDir.Name)"
+                  $failed = 1
+                }
+              } finally {
+                $env:ORTGENAI_ENABLE_AMDGPU_TOKEN_SELECTION = $null
+              }
+            }
           }
           exit $failed
 
@@ -965,6 +984,8 @@ jobs:
       - name: Run VLM benchmark (Python + C++ bin)
         timeout-minutes: 240
         shell: pwsh
+        env:
+          ORTGENAI_AMDGPU_TOKEN_SELECTION_DIAGNOSTICS: "1"
         run: |
           $ErrorActionPreference = 'Continue'
           $PSNativeCommandUseErrorActionPreference = $false
@@ -1008,6 +1029,7 @@ jobs:
           # them, so make Python write UTF-8 and PowerShell read it as UTF-8.
           $env:PYTHONUTF8 = "1"
           $env:PYTHONIOENCODING = "utf-8"
+          $env:ORTGENAI_ENABLE_AMDGPU_TOKEN_SELECTION = $null
           [Console]::OutputEncoding = [System.Text.UTF8Encoding]::new($false)
 
           New-Item -ItemType Directory -Force -Path "vlm-results" | Out-Null
@@ -1019,11 +1041,27 @@ jobs:
             }
             $outFile = "vlm-results\$($modelDir.Name).txt"
             Write-Host "=== VLM Benchmark: $($modelDir.Name) ==="
-            & $py $launcher $bin $script `
-              -m $modelDir.FullName -i $vlmImage -p "Describe this image in detail." `
-              --max_tokens 128 --max_length 4096 -n 2 -w 1 -v `
-              2>&1 | Tee-Object -FilePath $outFile
-            if ($LASTEXITCODE -ne 0) { $failed = 1 }
+            $bargs = @($launcher, $bin, $script, "-m", $modelDir.FullName, "-i", $vlmImage,
+                       "-p", "Describe this image in detail.", "--max_tokens", "128",
+                       "--max_length", "4096", "-n", "2", "-w", "1", "-v")
+            & $py @bargs 2>&1 | Tee-Object -FilePath $outFile
+            if ($LASTEXITCODE -ne 0) {
+              $failed = 1
+            } elseif (Select-String -LiteralPath $outFile -Quiet -Pattern '\bnative_commits=[1-9]\d*\b') {
+              $cpuDir = New-Item -ItemType Directory -Force -Path "vlm-results/selector-cpu"
+              $cpuLog = Join-Path $cpuDir.FullName "$($modelDir.Name).txt"
+              Write-Host "=== VLM Benchmark (CPU token selection): $($modelDir.Name) ==="
+              $env:ORTGENAI_ENABLE_AMDGPU_TOKEN_SELECTION = "0"
+              try {
+                & $py @bargs 2>&1 | Tee-Object -FilePath $cpuLog
+                if ($LASTEXITCODE -ne 0 -or (Select-String -LiteralPath $cpuLog -Quiet -Pattern '\bnative_commits=[1-9]\d*\b')) {
+                  Write-Host "[ERROR] CPU selector control failed for $($modelDir.Name)"
+                  $failed = 1
+                }
+              } finally {
+                $env:ORTGENAI_ENABLE_AMDGPU_TOKEN_SELECTION = $null
+              }
+            }
           }
           exit $failed
 
@@ -1317,6 +1355,36 @@ jobs:
             return "{0:+0.0;-0.0;0.0}%" -f (([double]$cur - [double]$base) / [double]$base * 100)
           }
 
+          $selectorRows = ""
+          foreach ($suite in @("oga", "vlm")) {
+            foreach ($cpuFile in @(Get-ChildItem "$suite-results/selector-cpu/*.txt" -ErrorAction SilentlyContinue | Sort-Object Name)) {
+              $native = $thisPerf[$suite][$cpuFile.BaseName]
+              if ($null -eq $native) { continue }
+              $text = Get-Content -LiteralPath $cpuFile.FullName -Raw
+              if ([string]::IsNullOrWhiteSpace($text) -or $text -match '\bnative_commits=[1-9]\d*\b') { continue }
+              if ($suite -eq "oga") {
+                $cpuTtftMatch = [regex]::Match($text, 'Prompt processing \(time to first token\):\s*\n\s*avg \(us\):\s+([\d.]+)')
+                $cpuTpsMatch = [regex]::Match($text, 'Token generation:\s*\n\s*avg \(us\):\s+[\d.]+\s*\n\s*avg \(tokens/s\):\s+([\d.]+)')
+                $ttftScale = 1000
+              } else {
+                $cpuTtftMatch = [regex]::Match($text, 'Time To First Token \(TTFT\):\s*\n\s*Average:\s+([\d.]+)\s*ms')
+                $cpuTpsMatch = [regex]::Match($text, 'TPS:\s+([\d.]+)\s*tokens/sec')
+                $ttftScale = 1
+              }
+              $cpuTtft = if ($cpuTtftMatch.Success) { [double]$cpuTtftMatch.Groups[1].Value / $ttftScale }
+              $cpuTps = if ($cpuTpsMatch.Success) { [double]$cpuTpsMatch.Groups[1].Value }
+              $selectorRows += "| $suite | $($cpuFile.BaseName) | $(Format-Num $cpuTtft) | $(Format-Num $native.ttft_ms) | $(Format-Num $cpuTps) | $(Format-Num $native.tps) | $(Format-Delta $native.tps $cpuTps) |" + [Environment]::NewLine
+            }
+          }
+          $selectorSection = ""
+          if ($selectorRows) {
+            $nl = [Environment]::NewLine
+            $selectorSection = $nl + "## Native HIP sampling vs CPU selection" + $nl + $nl +
+                               "Both arms use the same package and runner within each suite." + $nl + $nl +
+                               "| Suite | Model | CPU TTFT (ms) | Native TTFT (ms) | CPU TPS | Native TPS | TPS change |" + $nl +
+                               "|-------|-------|----:|----:|----:|----:|----:|" + $nl + $selectorRows
+          }
+
           $cmpRows = ""
           $regressions = @()
           foreach ($suite in @("oga", "vlm")) {
@@ -1364,6 +1432,7 @@ jobs:
           $footer = "`nRun: [${{ github.run_number }}]($runUrl) - Commit: ``$sha``"
           $summary = "# OGA / VLM TTFT / TPS`n" + $jobNote + $ogaSection + $vlmSection + $perfCmpSection + $footer
 
+          $summary += $selectorSection
           Write-Host $summary
           Add-Content -Path $env:GITHUB_STEP_SUMMARY -Value $summary
 
@@ -1401,6 +1470,19 @@ jobs:
           if-no-files-found: ignore
           # perf_summary is re-run on its own; keep one baseline artifact per run.
           overwrite: true
+
+      - name: Verify native AMDGPU token selection activation
+        if: ${{ !cancelled() }}
+        shell: pwsh
+        run: |
+          $logs = Get-ChildItem 'oga-results/*.txt', 'vlm-results/*.txt' -ErrorAction SilentlyContinue
+          $active = @($logs | Select-String -List -Pattern '\bnative_commits=[1-9]\d*\b')
+          if ($active.Count -eq 0) {
+            throw 'The Windows GenAI benchmarks did not record a native HIP-selected token'
+          }
+          foreach ($match in $active) {
+            Write-Host "$($match.Filename): $($match.Line)"
+          }
 
       - name: Check TTFT / TPS vs main
         if: ${{ !cancelled() }}
