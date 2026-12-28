@@ -326,7 +326,7 @@ When a domain grows, the runtime synchronizes the session stream, frees that dom
 
 ### Runtime pool growth
 
-A domain's new capacity is `hipdnn_ep::grownCapacity(capacity, needed)` (`lib/Runtime/grown_capacity.h`): the demand itself on the first allocation, otherwise at least 1.5x the current capacity.
+A domain's new capacity is `hipdnn_ep::grownCapacity(capacity, needed)` (`lib/Runtime/grown_capacity.h`): the demand itself on the first allocation, otherwise at least 1.5x the current capacity. The shared workspace and the op scratch buffers grow by the same function.
 
 Growing a pool to exactly its demand is not enough when the demand rises a little on every inference, as it does when a dynamic extent follows the KV-cache length through the chunks of a long prompt. Each chunk then pays a stream synchronization, a free and an allocation, and each freed block is slightly too small for the next request, so an allocator that caches freed memory cannot reuse it. The HIP runtime on Windows keeps such blocks and charges them to the process's GPU memory until its cache is full. With 1.5x growth:
 

@@ -50,6 +50,7 @@
 //===----------------------------------------------------------------------===//
 
 #include "../debug_log.h"
+#include "../grown_capacity.h"
 #include "../hipdnn_ep_runtime.h"
 #include "../op_profile.h"
 #include "../op_state.h"
@@ -3031,13 +3032,8 @@ static int ensure_gqa_fp32_adapter_scratch(RuntimeState *state, size_t needed) {
   if (state->gqa_fp32_adapter_scratch_size >= needed)
     return 0;
 
-  size_t alloc_size = needed;
-  if (state->gqa_fp32_adapter_scratch_size > 0) {
-    size_t grown = state->gqa_fp32_adapter_scratch_size +
-                   state->gqa_fp32_adapter_scratch_size / 2;
-    if (grown > alloc_size)
-      alloc_size = grown;
-  }
+  const size_t alloc_size =
+      hipdnn_ep::grownCapacity(state->gqa_fp32_adapter_scratch_size, needed);
 
   if (state->gqa_fp32_adapter_scratch) {
     if (state->stream && hipStreamSynchronize(state->stream) != hipSuccess)
