@@ -8,20 +8,19 @@ func.func @main_graph(%arg0: tensor<1xf16>) -> tensor<1xf16> {
   return %arg0 : tensor<1xf16>
 }
 
-// Two Expands of the mask and rank 2 features.
+// Two Expands of the mask and rank 2 features. The selected feature rows are
+// passed to ScatterND as a view.
 // CHECK-LABEL: func.func @fold_rank2_features(
 // CHECK-SAME:      %[[CTX:[^:]*]]: !hip.context, %[[DATA:[^:]*]]: tensor<?x?x8xf16>, %[[MASK:[^:]*]]: tensor<?x?xui8>, %[[FEATURES:[^:]*]]: tensor<?x8xf16>
-// CHECK:           %[[ZERO:.*]] = hip.constant {{.*}}value = dense<0> : tensor<1xi64>
 // CHECK:           %[[ROW_SHAPE:.*]] = tensor.from_elements %{{.*}}, %{{.*}} : tensor<2xi64>
 // CHECK:           %[[ROW_MASK:.*]] = hip.expand(%[[CTX]]) ins(%[[MASK]], %[[ROW_SHAPE]] : tensor<?x?xui8>, tensor<2xi64>)
 // CHECK-NOT:       hip.expand
 // CHECK:           %[[NZ:.*]]:2 = hip.nonzero(%[[CTX]]) ins(%[[ROW_MASK]] : tensor<?x?xui8>) outs(%{{.*}}, %{{.*}} : tensor<2x?xi64>, tensor<i32>)
 // CHECK:           %[[COORDS:.*]] = tensor.extract_slice %[[NZ]]#0
 // CHECK:           %[[INDICES:.*]] = hip.transpose(%[[CTX]]) ins(%[[COORDS]] : tensor<2x?xi64>)
-// CHECK:           %[[R:.*]] = tensor.dim %[[INDICES]], %{{.*}} : tensor<?x2xi64>
-// CHECK:           %[[R_I64:.*]] = arith.index_cast %[[R]] : index to i64
-// CHECK:           %[[COUNT:.*]] = tensor.from_elements %[[R_I64]] : tensor<1xi64>
-// CHECK:           %[[UPDATES:.*]] = hip.slice(%[[CTX]]) ins(%[[FEATURES]], %[[ZERO]], %[[COUNT]] : tensor<?x8xf16>, tensor<1xi64>, tensor<1xi64>) axes(%[[ZERO]] : tensor<1xi64>)
+// CHECK:           tensor.dim %[[INDICES]], %{{.*}} : tensor<?x2xi64>
+// CHECK-NOT:       hip.slice
+// CHECK:           %[[UPDATES:.*]] = tensor.extract_slice %[[FEATURES]][{{[^,]+}}, 0] [%{{[^,]+}}, 8] [1, 1] : tensor<?x8xf16> to tensor<?x8xf16>
 // CHECK:           %[[OUT:.*]] = hip.scatter_nd(%[[CTX]]) ins(%[[DATA]], %[[INDICES]], %[[UPDATES]] : tensor<?x?x8xf16>, tensor<?x2xi64>, tensor<?x8xf16>)
 // CHECK:           return %[[OUT]] : tensor<?x?x8xf16>
 func.func @fold_rank2_features(
@@ -48,7 +47,6 @@ func.func @fold_rank2_features(
 // One Expand, and rank 3 features whose [-1, H] Reshape lost the static H.
 // CHECK-LABEL: func.func @fold_rank3_features(
 // CHECK-SAME:      %[[CTX:[^:]*]]: !hip.context, %[[DATA:[^:]*]]: tensor<?x?x8xf16>, %[[MASK:[^:]*]]: tensor<?x?xui8>, %[[FEATURES:[^:]*]]: tensor<?x?x8xf16>
-// CHECK:           %[[ZERO:.*]] = hip.constant {{.*}}value = dense<0> : tensor<1xi64>
 // CHECK:           %[[ROW_SHAPE:.*]] = tensor.from_elements %{{.*}}, %{{.*}} : tensor<2xi64>
 // CHECK:           %[[ROW_MASK:.*]] = hip.expand(%[[CTX]]) ins(%[[MASK]], %[[ROW_SHAPE]] : tensor<?x?xui8>, tensor<2xi64>)
 // CHECK-NOT:       hip.expand
@@ -56,10 +54,9 @@ func.func @fold_rank2_features(
 // CHECK:           %[[COORDS:.*]] = tensor.extract_slice %[[NZ]]#0
 // CHECK:           %[[INDICES:.*]] = hip.transpose(%[[CTX]]) ins(%[[COORDS]] : tensor<2x?xi64>)
 // CHECK:           %[[ROWS:.*]] = tensor.collapse_shape %[[FEATURES]] {{\[\[}}0, 1], [2]] : tensor<?x?x8xf16> into tensor<?x8xf16>
-// CHECK:           %[[R:.*]] = tensor.dim %[[INDICES]], %{{.*}} : tensor<?x2xi64>
-// CHECK:           %[[R_I64:.*]] = arith.index_cast %[[R]] : index to i64
-// CHECK:           %[[COUNT:.*]] = tensor.from_elements %[[R_I64]] : tensor<1xi64>
-// CHECK:           %[[UPDATES:.*]] = hip.slice(%[[CTX]]) ins(%[[ROWS]], %[[ZERO]], %[[COUNT]] : tensor<?x8xf16>, tensor<1xi64>, tensor<1xi64>) axes(%[[ZERO]] : tensor<1xi64>)
+// CHECK:           tensor.dim %[[INDICES]], %{{.*}} : tensor<?x2xi64>
+// CHECK-NOT:       hip.slice
+// CHECK:           %[[UPDATES:.*]] = tensor.extract_slice %[[ROWS]][{{[^,]+}}, 0] [%{{[^,]+}}, 8] [1, 1] : tensor<?x8xf16> to tensor<?x8xf16>
 // CHECK:           %[[OUT:.*]] = hip.scatter_nd(%[[CTX]]) ins(%[[DATA]], %[[INDICES]], %[[UPDATES]] : tensor<?x?x8xf16>, tensor<?x2xi64>, tensor<?x8xf16>)
 // CHECK:           return %[[OUT]] : tensor<?x?x8xf16>
 func.func @fold_rank3_features(
