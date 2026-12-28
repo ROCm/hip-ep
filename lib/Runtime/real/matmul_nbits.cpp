@@ -807,12 +807,21 @@ int run_matmul_nbits(RuntimeState *state, int op_state_slot, const void *A,
     return -1;
   }
 
+  // Rows hip_matmul_nbits serves with its direct-B WMMA kernel, which reads
+  // packed zero points as they arrive. The dp4a path below goes first for the
+  // rows it takes.
+  const bool smallm_rows =
+      batch_count == 1 &&
+      !(hipdnn_ep_matmul_dp4a_enabled() && M <= hipdnn_ep_matmul_dp4a_max_m() &&
+        (!zero_points || zp_elem_size == 1 || zp_elem_size == 2)) &&
+      hip_matmul_nbits_wmma_smallm_claims(M, N, K, bits, block_size, elem_size);
+
   // Pre-unpack zero_points (asym path) using this instance's pointer-keyed
   // cache (owned by its op-state slot). The kernel itself no longer launches
   // its own unpack/convert.
   const void *pre_zp_u8 = nullptr;
   const void *pre_zp_fp16 = nullptr;
-  if (zero_points && zp_elem_size == 1 &&
+  if (zero_points && zp_elem_size == 1 && !smallm_rows &&
       (bits == 4 || bits == 3 || bits == 2) && block_size > 0) {
     MatmulNbitsState *mst =
         MatmulNbitsState::get_op_state(state, op_state_slot);
@@ -987,10 +996,13 @@ int run_matmul_nbits(RuntimeState *state, int op_state_slot, const void *A,
   // through unpadded.
   //
   // Decode (M=1) and bias shapes never enter: the M>=16 and !bias gates stop
-  // them. wave64 (CDNA) has already taken the hipBLASLt path above.
+  // them. wave64 (CDNA) has already taken the hipBLASLt path above. Neither
+  // do the few rows hip_matmul_nbits serves with the direct-B kernel, which
+  // reads each weight row once and would only pay for the repack.
   if (!hipdnn_device_is_wave64() && bits == 4 && batch_count == 1 &&
       (K % 32 == 0) && M >= 16 && elem_size == 2 && block_size > 0 &&
-      (K % block_size == 0) && !bias && shouldPadRow(K) && padRowDevice()) {
+      (K % block_size == 0) && !bias && shouldPadRow(K) && padRowDevice() &&
+      !smallm_rows) {
     const void *zeros_fp16 = nullptr;
     bool zeros_ok = true;
     if (zero_points) {
