@@ -3,6 +3,7 @@
  * Licensed under the MIT License.
  */
 #include "qmoe_expert_cache.h"
+#include "qmoe_class_lru.h"
 #include "qmoe_lcnu.h"
 
 #include "../hipdnn_ep_runtime.h"
@@ -280,6 +281,7 @@ struct Cache {
   std::vector<PrepareCtx> node_ctx;
   std::vector<QMoEExpertHook> node_hook;
   std::optional<hipdnn_ep::QMoELayerCycleNextUse> eviction;
+  std::optional<hipdnn_ep::QMoEClassLRU> class_lru;
   std::vector<int32_t> demand, victims;
   std::vector<uint8_t> demanded;
   // Pool of the wrap_qmoe call between bind and release; reclaim skips it.
@@ -508,6 +510,9 @@ size_t reclaim(RuntimeState *state, size_t bytes) {
   std::fill(std::begin(pool.seg), std::end(pool.seg), nullptr);
   pool.owner.clear();
   pool.free_slots.clear();
+  if (c->class_lru) {
+    c->class_lru->discardPool(victim);
+  }
   pool.rebuild_slots = std::max(c->num_experts, slots - taken);
   fprintf(stderr,
           "[QMoE offload] reclaimed %zu bytes for a %zu-byte allocation: pool "
@@ -1116,7 +1121,8 @@ int prepareSlots(PrepareCtx *ctx, void *d_expert_indices, void *d_order_ids,
   RuntimeState *state = ctx->state;
   Cache *c = ctx->cache;
   const int64_t node = ctx->node;
-  Pool &pool = c->pools[c->node_pool[node]];
+  const int pool_index = c->node_pool[node];
+  Pool &pool = c->pools[pool_index];
   hipStream_t stream = state->stream;
   const int64_t routes = num_tokens * k;
   const size_t idx_bytes = static_cast<size_t>(routes) * sizeof(int32_t);
@@ -1150,15 +1156,33 @@ int prepareSlots(PrepareCtx *ctx, void *d_expert_indices, void *d_order_ids,
     missing += c->key_slot[base + e] < 0;
   }
 
-  c->eviction->observe(node, k, c->demand);
+  // Record per-row routing before the indices are rewritten to GPU slots.
+  c->eviction->observe(node, num_tokens, k, c->host_idx);
+  const bool use_class_lru = num_tokens > 8;
+  if (use_class_lru && !c->class_lru) {
+    c->class_lru.emplace(c->num_nodes, E, c->pools.size());
+  }
+  if (c->class_lru) {
+    c->class_lru->observe(pool_index, node, c->demand, pool.owner, c->key_slot);
+  }
   const size_t evictions = missing - std::min(missing, pool.free_slots.size());
-  if (!c->eviction->selectVictims(node, k, pool.owner, c->demanded, evictions,
-                                  c->victims)) {
+  const bool selected =
+      use_class_lru
+          ? c->class_lru->selectVictims(pool_index, node, pool.owner,
+                                        c->demanded, evictions, c->victims)
+          : c->eviction->selectVictims(node, pool.slots, c->node_pool,
+                                       c->key_slot, c->demanded, evictions,
+                                       c->victims);
+  if (!selected) {
     fprintf(stderr, "[QMoE offload] no free slot for node %lld\n",
             (long long)node);
     return -1;
   }
 
+  if (use_class_lru && missing > 1) {
+    // ClassLRU assigns its selected slots to misses in expert order.
+    std::sort(c->demand.begin(), c->demand.end());
+  }
   size_t victim = 0;
   for (int32_t e : c->demand) {
     const int64_t key = base + e;
@@ -1194,6 +1218,9 @@ int prepareSlots(PrepareCtx *ctx, void *d_expert_indices, void *d_order_ids,
     fprintf(stderr, "[QMoE offload] slot index upload failed\n");
     return -1;
   }
+  if (c->class_lru) {
+    c->class_lru->commit(pool_index, node, num_tokens, pool.owner, c->misses);
+  }
   for (int j = 0; j < kSegments; ++j) {
     pools_out[j] = pool.seg[j];
   }
@@ -1219,11 +1246,15 @@ int prepare(void *ctx_ptr, void *d_expert_indices, void *d_order_ids,
       c->upload_failed = true;
       return rc;
     }
-    Pool &pool = c->pools[c->node_pool[ctx->node]];
+    const int pool_index = c->node_pool[ctx->node];
+    Pool &pool = c->pools[pool_index];
     for (const auto &[slot, expert] : c->misses) {
       c->key_slot[ctx->node * c->num_experts + expert] = -1;
       pool.owner[slot] = -1;
       pool.free_slots.push_back(slot);
+      if (c->class_lru) {
+        c->class_lru->discardSlot(pool_index, slot);
+      }
     }
     c->misses.clear();
   }
