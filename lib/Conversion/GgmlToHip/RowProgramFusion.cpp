@@ -5,8 +5,9 @@
 //===- RowProgramFusion.cpp - Row-wise chains in one launch --------------===//
 //
 // The row-wise work between a graph's projections - RMS and layer norms,
-// products by weight vectors and scalars, sums of rows, GELU, quantizations
-// and conversions to and from f16 - as programs of hip.row_program, one
+// products by weight vectors and scalars, sums of rows, GELU, clamps (a
+// minimum and a maximum by a scalar), quantizations and conversions to and
+// from f16 - as programs of hip.row_program, one
 // launch each, the rows kept in registers in between (a sandwich norm's
 // post-norms, residual adds, layer scales and the next norm, or an encoder
 // block's bias, residual and layer norm around its f16 products, which each
@@ -30,6 +31,8 @@
 #include "llvm/ADT/EquivalenceClasses.h"
 #include "llvm/ADT/MapVector.h"
 
+#include <map>
+
 namespace mlir {
 namespace hip {
 namespace {
@@ -37,7 +40,18 @@ namespace {
 /// What a row op computes: `rows` its row operands (each the row type),
 /// `vectors` its broadcast operands (K values or one).
 struct RowOp {
-  enum Kind { Norm, NormQ8, Quantize, Add, Mul, LayerNorm, Gelu, ToHalf } kind;
+  enum Kind {
+    Norm,
+    NormQ8,
+    Quantize,
+    Add,
+    Mul,
+    Min,
+    Max,
+    LayerNorm,
+    Gelu,
+    ToHalf
+  } kind;
   Operation *op;
   SmallVector<Value> rows;
   SmallVector<Value> vectors;
@@ -129,18 +143,58 @@ bool feedsNarrowing(Value result) {
   });
 }
 
+/// The rows an elementwise min, max, sum or product reads.
+SmallVector<Value, 2> elementwiseInputs(Operation *op) {
+  if (auto min = dyn_cast<MinOp>(op))
+    return {min.getLhs(), min.getRhs()};
+  if (auto max = dyn_cast<MaxOp>(op))
+    return {max.getLhs(), max.getRhs()};
+  if (auto add = dyn_cast<AddOp>(op))
+    return {add.getLhs(), add.getRhs()};
+  if (auto mul = dyn_cast<MulOp>(op))
+    return {mul.getLhs(), mul.getRhs()};
+  return {};
+}
+
+/// Whether `value` is an f16 product's rows, or made of them by a few
+/// elementwise ops (a clamp of an encoder's product).
+bool fromHalfRows(Value value, int depth = 4) {
+  if (isHalfRows(rowSource(value)))
+    return true;
+  Operation *definer = value.getDefiningOp();
+  if (depth == 0 || !definer)
+    return false;
+  return llvm::any_of(elementwiseInputs(definer), [&](Value input) {
+    return input.getType() == value.getType() && fromHalfRows(input, depth - 1);
+  });
+}
+
+/// Whether `result` is narrowed to f16 for a product, directly or after a
+/// few elementwise ops (a clamp before an encoder's product).
+bool narrowedThroughRowOps(Value result, int depth = 4) {
+  if (feedsNarrowing(result))
+    return true;
+  return depth > 0 && llvm::any_of(result.getUsers(), [&](Operation *user) {
+           return !elementwiseInputs(user).empty() &&
+                  user->getNumResults() == 1 &&
+                  narrowedThroughRowOps(user->getResult(0), depth - 1);
+         });
+}
+
 std::optional<RowOp> classifyAny(Operation *op);
 
 /// The row op `op` is. Layer norms, GELUs and rows whose width no 32 divides
 /// join programs only where they save an f16 conversion (an encoder's f16
-/// products'): they read an f16 row or are narrowed to f16.
+/// products'): they read an f16 row or are narrowed to f16, directly or
+/// through a few elementwise ops (a clamp).
 std::optional<RowOp> classify(Operation *op) {
   std::optional<RowOp> row = classifyAny(op);
   if (!row)
     return std::nullopt;
-  const bool half = row->kind == RowOp::ToHalf ||
-                    llvm::any_of(row->rows, isHalfRows) ||
-                    feedsNarrowing(op->getResult(0));
+  const bool half =
+      row->kind == RowOp::ToHalf ||
+      llvm::any_of(row->rows, [](Value rows) { return fromHalfRows(rows); }) ||
+      narrowedThroughRowOps(op->getResult(0));
   const int64_t width = lastExtent(row->rows.front().getType());
   if (ShapedType::isDynamic(width) ||
       (!half && (row->kind == RowOp::LayerNorm || row->kind == RowOp::Gelu ||
@@ -245,6 +299,10 @@ std::optional<RowOp> classifyAny(Operation *op) {
     lhs = add.getLhs(), rhs = add.getRhs(), kind = RowOp::Add;
   } else if (auto mul = dyn_cast<MulOp>(op)) {
     lhs = mul.getLhs(), rhs = mul.getRhs(), kind = RowOp::Mul;
+  } else if (auto min = dyn_cast<MinOp>(op)) {
+    lhs = min.getLhs(), rhs = min.getRhs(), kind = RowOp::Min;
+  } else if (auto max = dyn_cast<MaxOp>(op)) {
+    lhs = max.getLhs(), rhs = max.getRhs(), kind = RowOp::Max;
   } else {
     return std::nullopt;
   }
@@ -258,13 +316,19 @@ std::optional<RowOp> classifyAny(Operation *op) {
       row.rows.push_back(rowSource(operand));
     else if (isVector(operand, k) &&
              // A sum takes a vector of K values (no scalar add opcode).
-             (kind == RowOp::Mul ||
+             (kind != RowOp::Add ||
               cast<RankedTensorType>(operand.getType()).getNumElements() == k))
       row.vectors.push_back(operand);
     else
       return std::nullopt;
   }
-  if (row.rows.empty())
+  // A minimum or maximum of a row by a scalar (a clamp's bound): of two rows
+  // or by K values it has no opcode.
+  if (row.rows.empty() ||
+      ((kind == RowOp::Min || kind == RowOp::Max) &&
+       (row.vectors.size() != 1 ||
+        cast<RankedTensorType>(row.vectors[0].getType()).getNumElements() !=
+            1)))
     return std::nullopt;
   return row;
 }
@@ -599,6 +663,14 @@ LogicalResult RowProgramBuilder::materialize(Cluster &cluster) {
         return failure();
       emit(HIP_ROW_GELU, dst, in[0], row.tanh ? 1 : 0);
       break;
+    case RowOp::Min:
+    case RowOp::Max:
+      dst = allocate();
+      if (dst < 0)
+        return failure();
+      emit(row.kind == RowOp::Min ? HIP_ROW_MIN_SCALAR : HIP_ROW_MAX_SCALAR,
+           dst, in[0], vector(row.vectors[0]));
+      break;
     case RowOp::Add:
     case RowOp::Mul: {
       dst = allocate();
@@ -780,6 +852,48 @@ void foldHalfRoundTrips(func::FuncOp function) {
   }
 }
 
+/// The repeats of a row op of the same rows - a clamp's minimum and maximum
+/// by the same bounds, a sum or a product, a conversion to f16 - as the
+/// first: a vision encoder clamps its norm's rows alike for each of its
+/// query, key and value products, which would be as many programs' worth of
+/// rows to write. Constants of one value are one first.
+void dedupeRowOps(func::FuncOp function) {
+  Block &body = function.getBody().front();
+  DenseMap<std::pair<Attribute, Type>, Value> constants;
+  std::map<SmallVector<const void *>, Operation *> seen;
+  for (Operation &op : llvm::make_early_inc_range(body)) {
+    if (auto constant = dyn_cast<ConstantOp>(op)) {
+      Attribute value = constant.getValueAttr();
+      if (!value)
+        continue;
+      auto [first, inserted] = constants.try_emplace(
+          std::make_pair(value, constant.getResult().getType()),
+          constant.getResult());
+      if (!inserted) {
+        constant.getResult().replaceAllUsesWith(first->second);
+        constant->erase();
+      }
+      continue;
+    }
+    if (!isa<MinOp, MaxOp, AddOp, MulOp, CastOp>(op) || op.getNumResults() != 1)
+      continue;
+    auto dps = dyn_cast<DestinationStyleOpInterface>(op);
+    if (!dps)
+      continue;
+    // The op, its attributes and what it reads (not where it writes).
+    SmallVector<const void *> key{op.getName().getAsOpaquePointer(),
+                                  op.getAttrDictionary().getAsOpaquePointer()};
+    for (OpOperand &operand : op.getOpOperands())
+      if (!dps.isDpsInit(&operand))
+        key.push_back(operand.get().getAsOpaquePointer());
+    auto [first, inserted] = seen.try_emplace(key, &op);
+    if (inserted)
+      continue;
+    op.getResult(0).replaceAllUsesWith(first->second->getResult(0));
+    op.erase();
+  }
+}
+
 /// The widening casts and reshapes nothing reads any more.
 void eraseDeadCasts(func::FuncOp function) {
   bool erased = true;
@@ -804,6 +918,7 @@ void fuseHipRowPrograms(ModuleOp module) {
     if (function.isExternal())
       return;
     foldHalfRoundTrips(function);
+    dedupeRowOps(function);
     RowProgramBuilder(function).run();
     eraseDeadCasts(function);
   });
