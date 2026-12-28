@@ -331,6 +331,27 @@ HIPDNN_EP_RT_EXPORT int hipdnn_ep_roctx_enabled(void);
 // operator range. No-op when ROCTx is off or the library has no roctxMarkA.
 HIPDNN_EP_RT_EXPORT void hipdnn_ep_roctx_mark(const char *name);
 
+// Process-wide registry of QMoE expert caches (qmoe_cache_registry.cpp, native
+// for the same reason as tls_stream.cpp). Each RuntimeState sizes its expert
+// cache from the device memory free at its first QMoE call, so another session
+// or partition on the device may later find no room for its transients; an
+// out-of-memory allocation in any of them may reclaim an idle pool. A
+// native model DLL links its own copy and sees only its own caches.
+//
+// The callback reclaims a pool and returns the bytes freed. It runs outside
+// the registry lock; until it returns, marking that owner
+// busy or unregistering it waits, so it must not do either itself.
+HIPDNN_EP_RT_EXPORT void
+hipdnn_ep_qmoe_cache_register(void *owner, int device,
+                              size_t (*release)(void *owner, size_t bytes));
+HIPDNN_EP_RT_EXPORT void hipdnn_ep_qmoe_cache_unregister(void *owner);
+// A busy owner's cache is not released.
+HIPDNN_EP_RT_EXPORT void hipdnn_ep_qmoe_cache_set_busy(void *owner, int busy);
+// Reclaims one pool on `device` from an idle cache, `preferred`'s first.
+HIPDNN_EP_RT_EXPORT size_t hipdnn_ep_qmoe_cache_release_one(int device,
+                                                            void *preferred,
+                                                            size_t bytes);
+
 // Get hipBLASLt handle from state (for GEMM operations)
 // Returns: hipblasLtHandle_t cast to void* (NULL on error)
 // Ownership: Caller does NOT own handle (destroyed in cleanup)
@@ -381,6 +402,8 @@ void *hipdnn_ep_get_host_scratch_base(RuntimeState *state, size_t needed_size);
 void *hipdnn_ep_state_get_workspace(RuntimeState *state);
 size_t hipdnn_ep_state_get_workspace_size(RuntimeState *state);
 int hipdnn_ep_state_ensure_workspace(RuntimeState *state, size_t needed_size);
+// Optional scratch may use spare memory without reclaiming expert pools.
+int hipdnn_ep_state_try_workspace(RuntimeState *state, size_t needed_size);
 
 // Pinned host mirror for QMoE routing readback.
 void *hipdnn_ep_state_get_qmoe_host_scratch(RuntimeState *state);
@@ -445,11 +468,12 @@ int hipdnn_ep_state_ensure_matmul_dp4a_scratch(RuntimeState *state,
                                                size_t needed_size);
 
 // Per-session scratch for hip.matmul_nbits_group's multi-row SiLU path (the
-// up projection before it is combined with the gate). Same policy as the dp4a
-// scratch above.
+// up projection before it is combined with the gate). Optional merged
+// projections pass may_reclaim=0 so a failed probe leaves experts in place.
 void *hipdnn_ep_state_get_matmul_group_scratch(RuntimeState *state);
 int hipdnn_ep_state_ensure_matmul_group_scratch(RuntimeState *state,
-                                                size_t needed_size);
+                                                size_t needed_size,
+                                                bool may_reclaim);
 
 // Per-session scratch for split-row ReduceSum/ReduceMean (fp32 partial sums).
 // Same policy as the scratch buffers above: grown on demand, never shrunk,

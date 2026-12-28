@@ -263,6 +263,13 @@ extern "C" void hipdnn_ep_residency_budget_release(size_t bytes);
 extern "C" void hipdnn_ep_residency_budget_stats(size_t *budget,
                                                  size_t *reserved, size_t *peak,
                                                  size_t *rejects);
+extern "C" void hipdnn_ep_qmoe_cache_register(void *owner, int device,
+                                              size_t (*release)(void *,
+                                                                size_t));
+extern "C" void hipdnn_ep_qmoe_cache_unregister(void *owner);
+extern "C" void hipdnn_ep_qmoe_cache_set_busy(void *owner, int busy);
+extern "C" size_t hipdnn_ep_qmoe_cache_release_one(int device, void *preferred,
+                                                   size_t bytes);
 
 llvm::Error installRuntimeNativeShims(llvm::orc::LLJIT &jit) {
   llvm::orc::SymbolMap syms;
@@ -290,6 +297,14 @@ llvm::Error installRuntimeNativeShims(llvm::orc::LLJIT &jit) {
       reinterpret_cast<void *>(&hipdnn_ep_residency_budget_release));
   add("hipdnn_ep_residency_budget_stats",
       reinterpret_cast<void *>(&hipdnn_ep_residency_budget_stats));
+  add("hipdnn_ep_qmoe_cache_register",
+      reinterpret_cast<void *>(&hipdnn_ep_qmoe_cache_register));
+  add("hipdnn_ep_qmoe_cache_unregister",
+      reinterpret_cast<void *>(&hipdnn_ep_qmoe_cache_unregister));
+  add("hipdnn_ep_qmoe_cache_set_busy",
+      reinterpret_cast<void *>(&hipdnn_ep_qmoe_cache_set_busy));
+  add("hipdnn_ep_qmoe_cache_release_one",
+      reinterpret_cast<void *>(&hipdnn_ep_qmoe_cache_release_one));
   return jit.getMainJITDylib().define(
       llvm::orc::absoluteSymbols(std::move(syms)));
 }
