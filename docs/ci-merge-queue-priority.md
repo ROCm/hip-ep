@@ -40,9 +40,18 @@ that has not started, the workflow only comments. If an entry cannot be added
 back, for example because its branch changed, the workflow comments on that
 pull request asking to add it again.
 
-Requests run one at a time. The moved pull requests show a removal from and a
-return to the merge queue in their timelines, with the GitHub App as the
-actor.
+If moving the waiting entries fails partway, the workflow reads the merge
+queue again and adds back, in their original order, every entry it tried to
+remove that is no longer queued. This includes an entry whose removal took
+effect even though GitHub's response was lost. It then removes the label and
+comments with the error and any entry it could not add back.
+
+The label is the request. Requests run one at a time, and each run handles
+every open pull request that still has the label, oldest request first. A
+request whose run failed or was cancelled keeps its label and is handled by
+the next run. For this, the workflow also runs every 30 minutes and can be
+started manually. The moved pull requests show a removal from and a return
+to the merge queue in their timelines, with the GitHub App as the actor.
 
 ## Setup
 

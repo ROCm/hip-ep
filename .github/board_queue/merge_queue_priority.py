@@ -20,6 +20,10 @@ Entries whose checks have started keep their groups and are not restarted.
 The entries moved in steps 2 and 3 had not started, so moving them discards
 no work. Re-enqueueing must use a GitHub App or personal token: a merge group
 created with the workflow's GITHUB_TOKEN would not trigger any workflow.
+
+The label is the request: each run handles every open pull request that has
+the label, oldest request first, and removes the label once the request is
+handled. A request whose run was replaced or failed is handled by a later run.
 See docs/ci-merge-queue-priority.md.
 """
 
@@ -72,6 +76,20 @@ mutation($id: ID!) {
   dequeuePullRequest(input: {id: $id}) { mergeQueueEntry { position } }
 }
 """
+PRIORITY_REQUESTS_QUERY = """
+query($owner: String!, $name: String!, $label: String!) {
+  repository(owner: $owner, name: $name) {
+    pullRequests(states: OPEN, labels: [$label], first: 100) {
+      nodes {
+        number
+        timelineItems(itemTypes: [LABELED_EVENT], last: 100) {
+          nodes { ... on LabeledEvent { createdAt actor { login } label { name } } }
+        }
+      }
+    }
+  }
+}
+"""
 
 
 @dataclass(frozen=True)
@@ -81,6 +99,19 @@ class Entry:
     head_oid: str
     position: int
     state: str
+
+
+@dataclass(frozen=True)
+class Request:
+    number: int
+    requested_by: str
+    requested_at: str
+
+
+@dataclass(frozen=True)
+class MoveResult:
+    not_restored: list[Entry]
+    error: Exception | None
 
 
 def entries_to_move(entries: list[Entry], target_number: int) -> list[Entry] | None:
@@ -100,6 +131,31 @@ def entries_to_move(entries: list[Entry], target_number: int) -> list[Entry] | N
     if target is not None and (target.state != "QUEUED" or waiting[0] == target):
         return None
     return [entry for entry in waiting if entry.number != target_number]
+
+
+def priority_requests(pull_requests: list[dict]) -> list[Request]:
+    """Return one request per labeled pull request, oldest first.
+
+    A request comes from the latest event that added the label, so its actor
+    is the one whose role is checked.
+    """
+    requests = []
+    for pull_request in pull_requests:
+        events = [
+            event
+            for event in pull_request["timelineItems"]["nodes"]
+            if event["label"]["name"] == LABEL
+        ]
+        if not events:
+            print(
+                f"::warning::#{pull_request['number']} has the {LABEL} label,"
+                " but the event that added it was not found; skipping it."
+            )
+            continue
+        latest = max(events, key=lambda event: event["createdAt"])
+        actor = latest["actor"]["login"] if latest["actor"] else "ghost"
+        requests.append(Request(pull_request["number"], actor, latest["createdAt"]))
+    return sorted(requests, key=lambda request: request.requested_at)
 
 
 def with_retries(action, *args):
@@ -125,9 +181,8 @@ class MergeQueue:
 
     def entries(self, branch: str) -> list[Entry]:
         variables = {"owner": self.owner, "name": self.name, "branch": branch}
-        queue = self.github.graphql(MERGE_QUEUE_QUERY, variables)["repository"][
-            "mergeQueue"
-        ]
+        data = with_retries(self.github.graphql, MERGE_QUEUE_QUERY, variables)
+        queue = data["repository"]["mergeQueue"]
         nodes = queue["entries"]["nodes"] if queue else []
         return [
             Entry(
@@ -147,6 +202,11 @@ class MergeQueue:
 
     def dequeue(self, pr_id: str):
         with_retries(self.github.graphql, DEQUEUE_MUTATION, {"id": pr_id})
+
+    def priority_requests(self) -> list[Request]:
+        variables = {"owner": self.owner, "name": self.name, "label": LABEL}
+        data = self.github.graphql(PRIORITY_REQUESTS_QUERY, variables)
+        return priority_requests(data["repository"]["pullRequests"]["nodes"])
 
 
 def comment(github: GitHub, number: int, body: str):
@@ -169,30 +229,52 @@ def role_of(github: GitHub, user: str) -> str:
     return github.get(path)["role_name"]
 
 
-def move_behind(queue: MergeQueue, moving: list[Entry]) -> list[Entry]:
+def missing_from_queue(
+    queue: MergeQueue, branch: str, entries: list[Entry]
+) -> list[Entry]:
+    """Return the entries that are not in the merge queue now.
+
+    If the queue cannot be read, every entry counts as missing.
+    """
+    try:
+        queued = {entry.number for entry in queue.entries(branch)}
+    except Exception as error:
+        print(f"::warning::Could not read the merge queue: {error}")
+        return list(entries)
+    return [entry for entry in entries if entry.number not in queued]
+
+
+def move_behind(queue: MergeQueue, branch: str, moving: list[Entry]) -> MoveResult:
     """Dequeue the entries, then enqueue them again in order.
 
-    Returns the entries that could not be enqueued again. Whatever happens
-    while dequeuing, every entry already dequeued is enqueued again.
+    A dequeue can take effect even when its response is lost, so the live
+    queue decides which entries to enqueue again. Whatever happens, every
+    entry this function tried to dequeue that is out of the queue is enqueued
+    again. Returns the entries still out of the queue and the dequeue error.
     """
-    dequeued = []
+    attempted = []
+    error = None
     try:
         # From the back, so the entries that stay never change order.
         for entry in reversed(moving):
+            attempted.insert(0, entry)
             queue.dequeue(entry.pr_id)
-            dequeued.insert(0, entry)
-    finally:
-        failed = []
-        for entry in dequeued:
-            try:
-                queue.enqueue(entry.pr_id, entry.head_oid)
-            except Exception as error:
-                print(f"::error::Could not enqueue #{entry.number} again: {error}")
-                failed.append(entry)
-    return failed
+    except Exception as dequeue_error:
+        error = dequeue_error
+        print(f"::error::Could not dequeue #{attempted[0].number}: {dequeue_error}")
+    for entry in missing_from_queue(queue, branch, attempted):
+        try:
+            queue.enqueue(entry.pr_id, entry.head_oid)
+        except Exception as enqueue_error:
+            print(f"::error::Could not enqueue #{entry.number} again: {enqueue_error}")
+    return MoveResult(missing_from_queue(queue, branch, attempted), error)
 
 
-def prioritize(github: GitHub, number: int, requested_by: str, dry_run: bool) -> int:
+def prioritize(
+    github: GitHub, queue: MergeQueue, request: Request, dry_run: bool
+) -> int:
+    number = request.number
+    requested_by = request.requested_by
     role = role_of(github, requested_by)
     if role not in ALLOWED_ROLES:
         print(
@@ -208,7 +290,6 @@ def prioritize(github: GitHub, number: int, requested_by: str, dry_run: bool) ->
             )
         return 1
 
-    queue = MergeQueue(github)
     pr = queue.pull_request(number)
     entries = queue.entries(pr["baseRefName"])
     moving = entries_to_move(entries, number)
@@ -245,30 +326,35 @@ def prioritize(github: GitHub, number: int, requested_by: str, dry_run: bool) ->
             )
             return 1
 
-    failed = move_behind(queue, moving)
-    for entry in failed:
+    result = move_behind(queue, pr["baseRefName"], moving)
+    for entry in result.not_restored:
         comment(
             github,
             entry.number,
             f"#{number} was moved ahead of this pull request in the merge queue (`{LABEL}`),"
             " but this pull request could not be added back. Please add it to the merge queue again.",
         )
-    moved = ", ".join(f"#{entry.number}" for entry in moving) or "none"
+    if result.error is None:
+        moved = ", ".join(f"#{entry.number}" for entry in moving) or "none"
+        summary = (
+            f"placed after the {started} merge queue entries already in progress,"
+            f" which keep running. Moved behind it in their original order: {moved}."
+        )
+    else:
+        summary = (
+            f"could not move every waiting entry behind this pull request ({result.error})."
+            " The entries already taken out of the queue were added back in their original order."
+        )
+    if result.not_restored:
+        not_restored = ", ".join(f"#{entry.number}" for entry in result.not_restored)
+        summary += f" Could not add back: {not_restored}."
     remove_label(github, number)
-    comment(
-        github,
-        number,
-        f"`{LABEL}` (requested by @{requested_by}): placed after the {started} merge queue"
-        f" entries already in progress, which keep running. Moved behind it in their"
-        f" original order: {moved}.",
-    )
-    return 1 if failed else 0
+    comment(github, number, f"`{LABEL}` (requested by @{requested_by}): {summary}")
+    return 1 if result.error or result.not_restored else 0
 
 
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
-    parser.add_argument("--pr", type=int, required=True)
-    parser.add_argument("--requested-by", required=True)
     parser.add_argument("--repo", default=os.environ.get("GITHUB_REPOSITORY"))
     parser.add_argument(
         "--dry-run",
@@ -277,7 +363,20 @@ def main() -> int:
     )
     args = parser.parse_args()
     github = GitHub(os.environ["GITHUB_TOKEN"], args.repo)
-    return prioritize(github, args.pr, args.requested_by, args.dry_run)
+    queue = MergeQueue(github)
+    failures = 0
+    for request in queue.priority_requests():
+        print(f"::group::#{request.number}, requested by @{request.requested_by}")
+        try:
+            failures += prioritize(github, queue, request, args.dry_run)
+        except Exception as error:
+            print(
+                f"::error::#{request.number}: {error}. The label stays, so a later"
+                " run tries again."
+            )
+            failures += 1
+        print("::endgroup::")
+    return 1 if failures else 0
 
 
 if __name__ == "__main__":

@@ -9,22 +9,33 @@ name: Merge Queue Priority
 # "jump", which puts it at the front and restarts every entry in progress,
 # the entries in progress keep running. See docs/ci-merge-queue-priority.md.
 #
+# The label is the request. Each run handles every open pull request that has
+# the label, so a request whose run failed or was cancelled is handled by a
+# later run or by the schedule.
+#
 # pull_request_target runs this workflow, and the checkout below, from the
 # base branch, so no code from the pull request runs here.
 on:
   pull_request_target:
     types: [labeled]
+  schedule:
+    - cron: "*/30 * * * *"
+  workflow_dispatch:
 
 permissions: {}
 
-# One change to the merge queue at a time.
-concurrency:
-  group: merge-queue-priority
-  cancel-in-progress: false
-
 jobs:
   prioritize:
-    if: github.event.label.name == 'mq-priority' && vars.BOARD_QUEUE_APP_CLIENT_ID != ''
+    if: >-
+      vars.BOARD_QUEUE_APP_CLIENT_ID != '' &&
+      (github.event_name != 'pull_request_target' || github.event.label.name == 'mq-priority')
+    # One change to the merge queue at a time. At job level, so that the
+    # skipped jobs of other labels never enter the group. queue: max keeps
+    # every pending request instead of replacing the pending one.
+    concurrency:
+      group: merge-queue-priority
+      cancel-in-progress: false
+      queue: max
     runs-on: ubuntu-latest
     permissions:
       contents: read
@@ -43,11 +54,7 @@ jobs:
           client-id: ${{ vars.BOARD_QUEUE_APP_CLIENT_ID }}
           private-key: ${{ secrets.BOARD_QUEUE_APP_PRIVATE_KEY }}
 
-      - name: Move the pull request in the merge queue
+      - name: Move the requested pull requests in the merge queue
         env:
           GITHUB_TOKEN: ${{ steps.app-token.outputs.token }}
-          PR_NUMBER: ${{ github.event.pull_request.number }}
-          REQUESTED_BY: ${{ github.event.sender.login }}
-        run: >-
-          python3 .github/board_queue/merge_queue_priority.py
-          --pr "$PR_NUMBER" --requested-by "$REQUESTED_BY"
+        run: python3 .github/board_queue/merge_queue_priority.py
