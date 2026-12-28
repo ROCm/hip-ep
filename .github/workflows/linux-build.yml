@@ -53,7 +53,7 @@ env:
     3097:68745efd083d0cb03b94e7c3f175a918abf428f6...b0af5fec39afa668fe7e4c05ebbc7aed70c62ffb
     3085:68745efd083d0cb03b94e7c3f175a918abf428f6...a72fcb5f0138aed30121f606c780375139f54423
     3125:68745efd083d0cb03b94e7c3f175a918abf428f6...a1ddf4c989bd18e3034a4d1d6cf78e8abec24805
-    3160:d779f61e5d2b6a0bc40102faaf0d86de53899a9d...1771b65fc50c8e82695211fc3b5c42492ed07465
+    3160:d779f61e5d2b6a0bc40102faaf0d86de53899a9d...6dcee78eaac3fe6da84e252dfe3b3b6b5c859e75
   # The GPU archs the artifact targets. CI runners have no GPU, so they are passed
   # explicitly (build.py auto-detects from /sys on a real GPU host).
   HIP_ARCHITECTURES: "gfx11-generic;gfx12-generic"
