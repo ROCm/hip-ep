@@ -3548,15 +3548,20 @@ HIP_KERNEL_API int hip_matmul_nbits(
     const void* pre_unpacked_zp_u8,
     const void* pre_unpacked_zp_fp16);
 
-// The runtime supplies workspace for the selected separate-dequant kernel.
-// The callback is invoked only during this call, with its exact byte request.
+typedef struct {
+    void* context;
+    void* (*acquire)(void* context, size_t bytes, int required);
+} HipMatmulNbitsWorkspace;
+
+// Tuning and dispatch share one dequant buffer. The callback is used only
+// during this call. Tuning can skip candidates when optional scratch is absent.
 HIP_KERNEL_API int hip_matmul_nbits_with_workspace(
     void* stream, const void* A, const void* B, const void* scales,
     const void* zero_points, const void* bias, void* output,
     int64_t M, int64_t N, int64_t K, int64_t batch_count, int64_t bits,
     int64_t block_size, int64_t element_size_bytes, int64_t zp_elem_size,
     const void* pre_unpacked_zp_u8, const void* pre_unpacked_zp_fp16,
-    void* workspace_ctx, void* (*get_workspace)(void*, size_t));
+    const HipMatmulNbitsWorkspace* workspace);
 
 // Bitsandbytes FP4/NF4 dequant. Writes row-major [N, K] f32.
 // quant_type 0 is FP4 and 1 is NF4. Even indices read the high nibble.

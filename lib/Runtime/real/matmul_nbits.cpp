@@ -1035,18 +1035,20 @@ int run_matmul_nbits(RuntimeState *state, int op_state_slot, const void *A,
       RuntimeState *state;
       bool optional;
     } request{state, optional};
+    const HipMatmulNbitsWorkspace workspace{
+        &request, [](void *ctx, size_t bytes, int required) -> void * {
+          const auto &request = *static_cast<WorkspaceRequest *>(ctx);
+          const int status =
+              required && !request.optional
+                  ? hipdnn_ep_state_ensure_workspace(request.state, bytes)
+                  : hipdnn_ep_state_try_workspace(request.state, bytes);
+          return status == 0 ? hipdnn_ep_state_get_workspace(request.state)
+                             : nullptr;
+        }};
     const int rc = hip_matmul_nbits_with_workspace(
         stream, A, B, scales, zero_points, bias, output, M, N, K, batch_count,
         bits, block_size, elem_size, zp_elem_size, pre_zp_u8, pre_zp_fp16,
-        &request, [](void *ctx, size_t bytes) -> void * {
-          const auto &request = *static_cast<WorkspaceRequest *>(ctx);
-          const int status =
-              request.optional
-                  ? hipdnn_ep_state_try_workspace(request.state, bytes)
-                  : hipdnn_ep_state_ensure_workspace(request.state, bytes);
-          return status == 0 ? hipdnn_ep_state_get_workspace(request.state)
-                             : nullptr;
-        });
+        &workspace);
     if (rc == hipErrorOutOfMemory && !optional)
       hipdnn_ep_state_set_error_flag(state, HIPDNN_EP_ERR_GPU_ALLOC_FAILED);
     HIP_CHECK(rc);
