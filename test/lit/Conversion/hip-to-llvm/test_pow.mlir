@@ -56,4 +56,33 @@ module {
                               {base = 10.0 : f64}
     return
   }
+
+  // The runtime picks the kernel by the data type code: 2 is bf16, 6 is f64.
+  func.func @pow_scalar_base_bf16(
+      %ctx: !hip.context,
+      %exponent: memref<5xbf16, 1>,
+      %output: memref<5xbf16, 1>) {
+    // CHECK-LABEL: llvm.func @pow_scalar_base_bf16
+    // CHECK: %[[TYPE:.*]] = llvm.mlir.constant(2 : i64) : i64
+    // CHECK: llvm.call @wrap_pow_scalar_base({{.*}}, %[[TYPE]], %{{[^,]*}})
+    hip.pow_scalar_base(%ctx) ins(%exponent : memref<5xbf16, 1>)
+                              outs(%output : memref<5xbf16, 1>)
+                              {base = 10.0 : f64}
+    return
+  }
+
+  // The base stays f64: 1.00000001 would round to 1.0 in f32.
+  func.func @pow_scalar_base_f64(
+      %ctx: !hip.context,
+      %exponent: memref<5xf64, 1>,
+      %output: memref<5xf64, 1>) {
+    // CHECK-LABEL: llvm.func @pow_scalar_base_f64
+    // CHECK: %[[TYPE:.*]] = llvm.mlir.constant(6 : i64) : i64
+    // CHECK: %[[BASE:.*]] = llvm.mlir.constant(1.00000000{{[0-9]+}} : f64) : f64
+    // CHECK: llvm.call @wrap_pow_scalar_base({{.*}}, %[[TYPE]], %[[BASE]])
+    hip.pow_scalar_base(%ctx) ins(%exponent : memref<5xf64, 1>)
+                              outs(%output : memref<5xf64, 1>)
+                              {base = 1.00000001 : f64}
+    return
+  }
 }

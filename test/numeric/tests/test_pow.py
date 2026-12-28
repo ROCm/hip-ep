@@ -66,10 +66,13 @@ class TestPowScalarBase:
             (np.float32, 0.1, 1e-5),
             (np.float16, 10.0, 1e-2),
             (np.float64, 10000.0, 1e-12),
+            # Rounds to 1.0 in FP32, so a base narrowed on the way fails.
+            (np.float64, 1.00000001, 1e-12),
         ],
     )
     def test_scalar_base(self, model_runner, dtype, base, rtol):
-        shape = [2, 16]
+        # More elements than one 256-thread block of the kernel.
+        shape = [3, 100]
         model = _make_scalar_base_pow_model(dtype, shape, base)
         rng = np.random.default_rng(42)
         # Sinusoidal-encoding style exponents: 2i / d in [0, 1).
@@ -78,8 +81,8 @@ class TestPowScalarBase:
         compare_outputs(actual, expected, atol=0.0, rtol=rtol)
 
     def test_finite_result_near_fp32_overflow(self, model_runner):
-        # exp(x * ln 10) overflows FP32 for exponents such as 38.53 where
-        # 10 ** x is still finite (about 3.4e38).
+        # At 38.531837, exp(x * ln 10) overflows FP32 while 10 ** x is still
+        # finite (about 3.4028e38).
         model = _make_scalar_base_pow_model(np.float32, [5], 10.0)
         x = np.array([38.0, 38.5, 38.53, 38.531837, -37.0], dtype=np.float32)
         actual, expected = model_runner.run_sample(model, [x])

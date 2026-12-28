@@ -10,7 +10,7 @@
 //
 // A constant scalar base with a tensor exponent (`b ** x[i]`, as in sinusoidal
 // position encodings) becomes hip.pow_scalar_base, which computes C pow once
-// per element instead of exp(x * ln b) that overflows for finite results.
+// per element. exp(x * ln b) would need a positive base and rounds the product.
 //
 // PowDecompose runs in pre-lowering, before lowerOnnxConstants. This pattern
 // runs in convertComputeOps, so the exponent is a hip.constant (or still an

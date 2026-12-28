@@ -4132,10 +4132,11 @@ def Hip_PowScalarBaseOp : Hip_DpsOp_AutoReify<"pow_scalar_base"> {
     reverse of `hip.pow`, which raises a tensor to a constant exponent.
 
     The result is computed with C `pow` semantics in the element type's compute
-    type (f32 for f16, f32 and bf16; f64 for f64) and rounded once, so a finite
-    result is not lost to an intermediate `exp(x * log(base))` overflow. For
-    example `pow(1, NaN)` is 1 and a negative base with a non-integer exponent
-    yields NaN.
+    type (f32 for f16, f32 and bf16; f64 for f64) and rounded once. Any base is
+    valid: for example `pow(1, NaN)` is 1 and a negative base with a non-integer
+    exponent yields NaN. An `exp(x * log(base))` rewrite needs a positive base,
+    and it rounds the product first, which costs accuracy and can overflow where
+    the result is still finite (`10 ** 38.531837` in f32).
 
     The exponent and the output have the same shape and element type, which is
     f16, f32, bf16 or f64. The runtime kernel supports exactly those types.

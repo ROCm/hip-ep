@@ -13,6 +13,17 @@ func.func @element_type_mismatch(%ctx: !hip.context,
 
 // -----
 
+// Matching types are not enough: the kernel has no integer form.
+func.func @unsupported_element_type(%ctx: !hip.context,
+    %x: memref<4xi32, 1>, %y: memref<4xi32, 1>) {
+  // expected-error @+1 {{must be f16, bf16, f32, or f64}}
+  hip.pow_scalar_base(%ctx) ins(%x : memref<4xi32, 1>)
+      outs(%y : memref<4xi32, 1>) {base = 2.0 : f64}
+  return
+}
+
+// -----
+
 func.func @extent_mismatch(%ctx: !hip.context,
     %x: memref<1xf32, 1>, %y: memref<4xf32, 1>) {
   // expected-error @+1 {{same shape}}

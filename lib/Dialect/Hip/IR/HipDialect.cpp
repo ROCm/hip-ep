@@ -3385,6 +3385,10 @@ LogicalResult PowScalarBaseOp::verify() {
     return emitOpError("exponent and output must both be tensors or memrefs");
   if (exponent.getElementType() != output.getElementType())
     return emitOpError("exponent and output must have the same element type");
+  Type element = output.getElementType();
+  if (!element.isF16() && !element.isBF16() && !element.isF32() &&
+      !element.isF64())
+    return emitOpError("exponent and output must be f16, bf16, f32, or f64");
   if (exponent.getRank() != output.getRank())
     return emitOpError("exponent and output must have the same rank");
   for (int64_t i : llvm::seq<int64_t>(output.getRank())) {
