@@ -83,33 +83,40 @@ def attention(q, keys, values, rotation, cb_k, cb_v, scale):
     """Dense FP64 attention over reconstructed KV, returning unrounded output."""
     q = np.asarray(q)
     if (
-        q.shape != (24, HEAD_DIM)
+        q.shape not in ((16, HEAD_DIM), (24, HEAD_DIM))
         or keys.shape[:1] != (4,)
         or keys.shape != values.shape
     ):
-        raise ValueError("expected Hq24/G4/D256 and matching K/V")
+        raise ValueError("expected Hq16 or Hq24/G4/D256 and matching K/V")
     if keys.shape[1] == 0 or not np.isfinite(scale):
         raise ValueError("nonempty cache and finite attention scale required")
     k = reconstruct(keys, rotation, cb_k).astype(np.float64)
     v = reconstruct(values, rotation, cb_v).astype(np.float64)
-    result = np.empty((24, HEAD_DIM), dtype=np.float64)
-    for h in range(24):
-        scores = (k[h // 6] @ q[h].astype(np.float64)) * scale
+    result = np.empty(q.shape, dtype=np.float64)
+    for h in range(len(q)):
+        scores = (k[h // (len(q) // 4)] @ q[h].astype(np.float64)) * scale
         weights = np.exp(scores - scores.max())
-        result[h] = (weights @ v[h // 6]) / weights.sum()
+        result[h] = (weights @ v[h // (len(q) // 4)]) / weights.sum()
     return result
 
 
 def partitioned_attention(q, keys, values, rotation, cb_k, cb_v, scale, partitions):
     """Rotated-frame FP32 partition reference with unnormalized numerators."""
+    q = np.asarray(q)
+    if (
+        q.shape not in ((16, HEAD_DIM), (24, HEAD_DIM))
+        or keys.shape != values.shape
+        or len(keys) != 4
+    ):
+        raise ValueError("expected Hq16 or Hq24/G4/D256 and matching K/V")
     if partitions < 1 or keys.shape[1] == 0:
         raise ValueError("positive partitions and nonempty cache required")
     ki, kn = unpack_rows(keys)
     vi, vn = unpack_rows(values)
     qr = np.asarray(q, np.float32) @ rotation.T
-    output = np.empty((24, HEAD_DIM), dtype=np.float32)
-    for h in range(24):
-        g = h // 6
+    output = np.empty(q.shape, dtype=np.float32)
+    for h in range(len(q)):
+        g = h // (len(q) // 4)
         states = []
         for positions in np.array_split(np.arange(keys.shape[1]), partitions):
             if positions.size == 0:

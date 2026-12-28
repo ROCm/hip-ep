@@ -4,12 +4,20 @@
 #
 """Frozen direct-HIP encoder and decoder checks."""
 
-from hip_test_utils import Buffer, ROOT, check, device, hip, lib, ptr
-from reference import attention, encode, unpack_rows
 import ctypes as c
 import json
-import numpy as np
+import os
 
+import numpy as np
+from hip_test_utils import ROOT, Buffer, check, device, hip, lib, ptr
+from reference import attention, encode, unpack_rows
+
+heads = int(os.environ.get("TQ_QUERY_HEADS", "24"))
+if heads not in (16, 24):
+    raise ValueError("TQ_QUERY_HEADS must be 16 or 24")
+lib.hip_tq4_decode_v2.argtypes = [c.c_int] + lib.hip_tq4_decode.argtypes
+lib.hip_tq4_decode_workspace_v2.argtypes = [c.c_int, c.c_int]
+lib.hip_tq4_decode_workspace_v2.restype = c.c_size_t
 const = np.load(ROOT / "reference/codec/constants.npz")
 pi, ck, cv = (const[k] for k in ("rotation", "cb_k", "cb_v"))
 dp, dk, dv = (device(x) for x in (pi, ck, cv))
@@ -20,7 +28,7 @@ for length in (1, 2, 15, 16, 17, 31, 32, 33, 127, 128, 129, 1023, 1024, 1025, 40
     rng = np.random.default_rng(length)
     k = rng.normal(size=(4, length, 256)).astype(np.float16)
     v = rng.normal(size=(4, length, 256)).astype(np.float16)
-    q = rng.normal(size=(24, 256)).astype(np.float16)
+    q = rng.normal(size=(heads, 256)).astype(np.float16)
     if length == 2:
         q.fill(0)
         v.fill(1)
@@ -34,8 +42,8 @@ for length in (1, 2, 15, 16, 17, 31, 32, 33, 127, 128, 129, 1023, 1024, 1025, 40
         device(q),
         Buffer(4 * capacity * 132),
         Buffer(4 * capacity * 132),
-        Buffer(24 * 256 * 2),
-        Buffer(lib.hip_tq4_decode_workspace(length)),
+        Buffer(q.nbytes),
+        Buffer(lib.hip_tq4_decode_workspace_v2(heads, length)),
     ]
     sk, sv, sq, pk, pv, out, work = bs
     check(
@@ -64,9 +72,27 @@ for length in (1, 2, 15, 16, 17, 31, 32, 33, 127, 128, 129, 1023, 1024, 1025, 40
         np.count_nonzero(kr[:, :length, 4:] != expected_k[..., 4:])
         + np.count_nonzero(vr[:, :length, 4:] != expected_v[..., 4:])
     )
-    # The 4096-vector Windows case currently has two boundary code-byte differences.
-    # Require exact code bytes and use GPU bytes for the independent oracle.
-    assert mismatches == 0, (length, mismatches)
+    examples = []
+    if mismatches:
+        for kind, actual_rows, expected_rows in (
+            ("key", kr[:, :length], expected_k),
+            ("value", vr[:, :length], expected_v),
+        ):
+            gpu = unpack_rows(actual_rows)[0]
+            cpu = unpack_rows(expected_rows)[0]
+            for group, token, channel in np.argwhere(gpu != cpu)[:8]:
+                ix = (group, token, channel)
+                examples.append(
+                    {
+                        "kind": kind,
+                        "group": int(group),
+                        "token": int(token),
+                        "channel": int(channel),
+                        "gpu": int(gpu[ix]),
+                        "cpu": int(cpu[ix]),
+                    }
+                )
+    # Defer the strict verdict so decode is also tested on the stored bytes.
     for actual, expected in (
         (kr[:, :length], expected_k),
         (vr[:, :length], expected_v),
@@ -75,7 +101,8 @@ for length in (1, 2, 15, 16, 17, 31, 32, 33, 127, 128, 129, 1023, 1024, 1025, 40
             unpack_rows(actual)[1], unpack_rows(expected)[1], rtol=3e-7, atol=2e-6
         )
     check(
-        lib.hip_tq4_decode(
+        lib.hip_tq4_decode_v2(
+            heads,
             stream,
             sq.ptr,
             pk.ptr,
@@ -92,7 +119,7 @@ for length in (1, 2, 15, 16, 17, 31, 32, 33, 127, 128, 129, 1023, 1024, 1025, 40
         )
     )
     check(hip.hipStreamSynchronize(stream))
-    actual = out.get(np.float16, (24, 256)).astype(np.float32)
+    actual = out.get(np.float16, (heads, 256)).astype(np.float32)
     expected = (
         attention(q, kr[:, :length].copy(), vr[:, :length].copy(), pi, ck, cv, 0.0625)
         .astype(np.float16)
@@ -102,7 +129,8 @@ for length in (1, 2, 15, 16, 17, 31, 32, 33, 127, 128, 129, 1023, 1024, 1025, 40
     assert np.isfinite(actual).all()
     before = out.get(np.uint8, (out.size,))
     assert (
-        lib.hip_tq4_decode(
+        lib.hip_tq4_decode_v2(
+            heads,
             stream,
             sq.ptr,
             pk.ptr,
@@ -143,6 +171,7 @@ for length in (1, 2, 15, 16, 17, 31, 32, 33, 127, 128, 129, 1023, 1024, 1025, 40
             "capacity": capacity,
             "max_abs": float(np.abs(actual - expected).max()),
             "code_byte_mismatches": mismatches,
+            "mismatch_examples": examples,
         }
     )
     print(records[-1], flush=True)
@@ -151,6 +180,10 @@ for length in (1, 2, 15, 16, 17, 31, 32, 33, 127, 128, 129, 1023, 1024, 1025, 40
 for b in (dp, dk, dv):
     b.close()
 check(hip.hipStreamDestroy(stream))
+failed = [r for r in records if r["code_byte_mismatches"]]
 (ROOT / "results/kernel-checks.json").write_text(
-    json.dumps({"status": "passed", "cases": records}, indent=2) + "\n"
+    json.dumps({"status": "failed" if failed else "passed", "cases": records}, indent=2)
+    + "\n"
 )
+
+assert not failed, failed

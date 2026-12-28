@@ -5,7 +5,7 @@
 
 """One warmed model round with explicit TTFT and decode samples.
 
-Prepare each model with prepare_genai_model.py: capacity = prompt + 256 for
+Prepare each model with prepare_model.py using capacity = prompt + 256 for
 single-turn, or 33920 for eight-turn (4096 prompt + 128 output per turn).
 Run one untimed same-length prefill request, followed by independent measured
 generators/conversations. Exclude four initial tokens from decode timing.
@@ -19,18 +19,18 @@ import ctypes
 import hashlib
 import json
 import os
-from pathlib import Path
 import time
+from pathlib import Path
 
 import numpy as np
-
-
-import onnx  # noqa: E402
+import onnx
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--mode", choices=["stock", "ring", "k8v8"], required=True)
+    parser.add_argument(
+        "--mode", choices=["stock", "ring", "k8v8", "tq4"], required=True
+    )
     parser.add_argument("--model", type=Path, required=True)
     parser.add_argument("--prompt", type=int, default=4096)
     parser.add_argument("--turns", type=int, choices=[1, 8], default=1)
@@ -42,6 +42,11 @@ def main():
         choices=["0.19.0"],
         default="0.19.0",
         help="Qualified GenAI version; use the matching CI wheel",
+    )
+    parser.add_argument(
+        "--native-genai",
+        action="store_true",
+        help="Use a staged native GenAI extension instead of CI wheels",
     )
     args = parser.parse_args()
     if not 1 <= args.warmup_tokens < 128:
@@ -55,10 +60,25 @@ def main():
         os.environ["HIPDNN_EP_USE_RING_ATTENTION"] = "1"
     if args.mode == "k8v8":
         os.environ["HIPDNN_EP_USE_KV_PARETO"] = "1"
-    import onnxruntime as ort
     import onnxruntime_genai as og
 
-    if og.__version__ != args.genai_version or ort.__version__ != "1.31.0":
+    if args.native_genai:
+        # Staged pybind modules omit the wheel package version. Capture their
+        # identity explicitly instead of reporting the default version.
+        genai_version = (
+            "sha256:" + hashlib.sha256(Path(og.__file__).read_bytes()).hexdigest()
+        )
+        ort_version = (
+            "sha256:"
+            + hashlib.sha256(Path(os.environ["ORT_LIB_PATH"]).read_bytes()).hexdigest()
+        )
+    else:
+        import onnxruntime as ort
+
+        genai_version, ort_version = og.__version__, ort.__version__
+    if not args.native_genai and (
+        genai_version != args.genai_version or ort_version != "1.31.0"
+    ):
         raise SystemExit(
             f"This campaign requires GenAI {args.genai_version} and ORT 1.31.0"
         )
@@ -81,7 +101,7 @@ def main():
         custom = json.loads(Path(selected["config_file"]).read_text())
         effective_options = dict(custom.get("provider_options", {}), **selected)
     codec = effective_options.get("kv_cache_codec")
-    if (args.mode == "k8v8") != (codec == "k8v8_g32_planar_v1"):
+    if codec != {"k8v8": "k8v8_g32_planar_v1", "tq4": "tq4_mse_qr_v1"}.get(args.mode):
         raise SystemExit("Model provider options do not match the requested mode")
     hip = ctypes.CDLL(str(Path(os.environ["HIP_PATH"]) / "lib/libamdhip64.so"))
 
@@ -102,7 +122,7 @@ def main():
         for value in graph.input
         if value.name.startswith(prefix) and value.name.endswith(suffix)
     ]
-    width = 140 if args.mode == "k8v8" else 256
+    width = {"k8v8": 140, "tq4": 66}.get(args.mode, 256)
     if not cache_inputs or any(
         value.type.tensor_type.shape.dim[3].dim_value != width for value in cache_inputs
     ):
@@ -113,11 +133,13 @@ def main():
     record = {
         "mode": args.mode,
         "model": str(args.model),
-        "genai_version": og.__version__,
-        "ort_version": ort.__version__,
+        "genai_version": genai_version,
+        "ort_version": ort_version,
         "dependency_status": os.environ.get(
             "HIPEP_DEPENDENCY_STATUS",
-            "GenAI 0.19; record actual wheel sources in provenance",
+            "Native extension"
+            if args.native_genai
+            else "GenAI 0.19; record actual wheel sources in provenance",
         ),
         "genai_module": og.__file__,
         "provider_options": options,

@@ -75,7 +75,7 @@ The runtime checks geometry, feature flags, lengths, shared aliases, physical wi
 
 Supported experimental contract:
 
-- Radeon `gfx1151`, Ring-enabled build, batch one, 24 query heads, four KV heads and head dimension 256.
+- Radeon `gfx1151` or `gfx1201`, Ring-enabled build, batch one, 16 or 24 query heads, four KV heads and head dimension 256.
 - Separate FP16 Q/K/V; causal attention; external RoPE; scale 1/16; Q/output in BSHD and cache rows in BNSD order.
 - Fresh or append prefill up to 131,072 new tokens per call, plus single-token decode; capacity and valid history at most 262,144. Full-model 256K prefill is not measured or admitted.
 - Past/present K and V alias their corresponding buffers, with physical width 66. K/V caches cannot overlap each other or activations.
@@ -85,7 +85,7 @@ The longer admission limits are experimental extensions beyond the parent Ring P
 
 ## Kernel choices
 
-Encoding uses one 256-thread workgroup per vector, FP32 norm reduction and rotation, and a 16-centroid search. Decode rotates Q once, shares each eight-token K/V tile across the six query heads in a KV group, and stages centroid values in FP16 for paired shared-memory loads. Norms, scores, softmax summaries and output accumulation remain FP32. FP16 centroid staging is an additional approximation that requires model-level qualification.
+Encoding uses one 256-thread workgroup per vector, FP32 norm reduction and rotation, and a 16-centroid search. Decode rotates Q once, shares each eight-token K/V tile across four or six query heads in a KV group, and stages centroid values in FP16 for paired shared-memory loads. Norms, scores, softmax summaries and output accumulation remain FP32. FP16 centroid staging is an additional approximation that requires model-level qualification.
 
 The history partition policy uses one partition through length 32, four through 128, eight through 1,024, and otherwise `ceil(length / 128)`. The merge has space for 2,048 partitions, including the 256K boundary. Both scan and merge use natural `expf`; scores and maxima are never converted to base-2 units.
 
@@ -110,9 +110,9 @@ It uses natural `expf`, not base-2 softmax. Only after all chunks finish does
 the runtime encode the new K/V into the shared packed buffers. Single-token
 calls keep the existing compressed decode path.
 
-The explicit append scratch is `min(new_tokens, 128) * 24 * 2568` bytes:
+The explicit append scratch is `min(new_tokens, 128) * query_heads * 2568` bytes:
 FP16 rotated queries, two FP32 output buffers, and two FP32 log-normalizers.
-The maximum is **7,888,896 bytes (7.5234 MiB)**, independent of history length.
+The maximum is **5,259,264 bytes for H16** or **7,888,896 bytes for H24**, independent of history length.
 This excludes input/output activations, per-workgroup LDS and retained runtime
 allocator capacity. Persistent K/V remains 132 bytes per vector; neither the
 ONNX cache layout nor the GenAI allocation contract changes.

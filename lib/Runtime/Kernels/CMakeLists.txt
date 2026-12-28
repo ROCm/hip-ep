@@ -365,9 +365,9 @@ endif()
 set(_paged_attention_autotune_dir ${CMAKE_CURRENT_SOURCE_DIR}/hip/autotune/paged_attention)
 foreach(_arch IN LISTS HIP_ARCHITECTURES)
     set(_ring_device_enabled 0)
-    # gfx11-generic also runs on Strix Halo. Compile Ring into that release
-    # slice, but retain the gfx1151-only device guard in ring_gqa.hip.
-    if(_arch STREQUAL "gfx1151" OR _arch STREQUAL "gfx11-generic")
+    # The generic release slices still check the active GPU at runtime.
+    if(_arch STREQUAL "gfx1151" OR _arch STREQUAL "gfx11-generic" OR
+       _arch STREQUAL "gfx1201" OR _arch STREQUAL "gfx12-generic")
         set(_ring_device_enabled 1)
     endif()
     set(_ring_compile_options -DHIP_EP_TURBOQUANT_ENABLED=${HIP_EP_TURBOQUANT_ENABLED})
@@ -376,11 +376,10 @@ foreach(_arch IN LISTS HIP_ARCHITECTURES)
             -DHIP_EP_RING_ENABLED=${HIP_EP_RING_ENABLED}
             -DHIP_EP_RING_DEVICE_ENABLED=${_ring_device_enabled})
     endif()
-    # KV-Pareto is validated on Strix Halo. gfx11-generic also runs there, so
-    # the release slice carries the kernels too; the gfx1151 device guard in
-    # kv_pareto_k8v8.hip still rejects other GPUs. Other slices get stubs.
+    # KV-Pareto is independent of the Ring build option.
     set(_kv_pareto_device_enabled 0)
-    if(_arch STREQUAL "gfx1151" OR _arch STREQUAL "gfx11-generic")
+    if(_arch STREQUAL "gfx1151" OR _arch STREQUAL "gfx11-generic" OR
+       _arch STREQUAL "gfx1201" OR _arch STREQUAL "gfx12-generic")
         set(_kv_pareto_device_enabled 1)
     endif()
     set(_kv_pareto_compile_options "")

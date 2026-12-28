@@ -3,10 +3,10 @@
 # Licensed under the MIT License.
 #
 
-"""Make a GenAI model folder for hip-ep: stock FP16 KV or the K8V8 v3 codec.
+"""Make a GenAI model folder for HIP EP with FP16, K8V8 or TQ4 KV.
 
 GenAI (with past_present_share_buffer) allocates every attention cache as
-[batch, kv_heads, max_length, W], where W = 256 for FP16 and 140 for K8V8
+[batch, kv_heads, max_length, W], where W = 256 for FP16, 66 for TQ4 or 140 for K8V8
 (GenAI 0.19 supports static physical width 140 with HIP-EP custom
 configuration; its bits-only formula gives 130). The cache length stays symbolic.
 --allocation-mode custom-config pins the physical width and keeps the true
@@ -18,7 +18,7 @@ attention head_size=256. This tool:
      filesystem as --model-dir: GenAI requires the graph inside the model folder and
      ORT rejects external data reached through a symlink that leaves that folder.
   2. writes the chosen ONNX graph (header only, a few hundred KB) into --out with the
-     cache length and attention_mask length symbolic, and physical width 140/256
+     cache length and attention_mask length symbolic, and physical width 66/140/256
      for custom-config mode (symbolic width for provider-options mode),
   3. writes genai_config.json with the AMDGPU (hip-ep) provider, past/present buffer
      sharing and max_length. In custom-config mode it writes HIP-EP config defaults
@@ -89,7 +89,7 @@ def main():
         default=None,
         help="graph file in --model-dir (default: genai_config filename)",
     )
-    ap.add_argument("--variant", choices=("fp16", "k8v8"), required=True)
+    ap.add_argument("--variant", choices=("fp16", "k8v8", "tq4"), required=True)
     ap.add_argument(
         "--max-length",
         type=int,
@@ -121,7 +121,17 @@ def main():
         default=Path(__file__).resolve().parents[2] / "etc/morphizen_config.json",
         help="HIP-EP compiler config template for custom-config mode",
     )
+    ap.add_argument("--codec-file", type=Path, help="D256 QR codec for tq4")
+    ap.add_argument("--chunk-size", type=int, help="Input tokens per prefill call")
     args = ap.parse_args()
+    if (args.variant == "tq4") != bool(args.codec_file):
+        ap.error("--codec-file is required for tq4 and invalid for other variants")
+    if args.codec_file and not args.codec_file.is_file():
+        ap.error("codec file does not exist")
+    if args.chunk_size is not None and args.chunk_size < 1:
+        ap.error("--chunk-size must be positive")
+    if args.out.resolve() == args.model_dir.resolve():
+        ap.error("use a separate output directory")
 
     cfg = json.loads((args.model_dir / "genai_config.json").read_text())
     dec = cfg["model"]["decoder"]
@@ -134,7 +144,8 @@ def main():
         # Skip the decoder graph (rewritten below) and earlier outputs of this tool. Other graphs
         # (e.g. embedding.onnx, vision.onnx of multimodal models) are hard-linked like the weights.
         if (
-            f.name == "genai_config.json"
+            f.name in ("genai_config.json", "morphizen_config.json")
+            or args.out.resolve().is_relative_to(f.resolve())
             or f.resolve() == src.resolve()
             or f.name.startswith("model-genai-")
             or link.exists()
@@ -154,7 +165,7 @@ def main():
 
     model = onnx.load(src, load_external_data=False)
     physical_width = (
-        (140 if args.variant == "k8v8" else 256)
+        {"k8v8": 140, "tq4": 66, "fp16": 256}[args.variant]
         if args.allocation_mode == "custom-config"
         else None
     )
@@ -179,10 +190,17 @@ def main():
         for name, options in entry.items():
             if name.lower() in ("amdgpu", "amdgpuexecutionprovider"):
                 provider.update(options)
-    for key in CODEC_OPTIONS:
+    codec_keys = set(CODEC_OPTIONS) | {"kv_cache_codec_file"}
+    for key in codec_keys:
         provider.pop(key, None)
     if args.variant == "k8v8":
         provider.update(CODEC_OPTIONS)
+    elif args.variant == "tq4":
+        provider.update(
+            kvCacheQuantizationBits="4",
+            kv_cache_codec="tq4_mse_qr_v1",
+            kv_cache_codec_file=str(args.codec_file.resolve()),
+        )
     provider.update(kv.split("=", 1) for kv in args.option)
     dec["filename"] = graph_name
     if args.allocation_mode == "custom-config":
@@ -190,15 +208,17 @@ def main():
         # GenAI reads only direct provider options. HIP-EP merges config defaults,
         # selecting the codec while GenAI allocates the declared physical width.
         defaults = custom.setdefault("provider_options", {})
-        for key in CODEC_OPTIONS:
+        for key in codec_keys:
             defaults.pop(key, None)
         defaults.update(
-            {key: value for key, value in provider.items() if key in CODEC_OPTIONS}
+            {key: value for key, value in provider.items() if key in codec_keys}
         )
-        custom_path = (args.out / "morphizen_config.json").resolve()
+        custom_path = args.out.resolve() / "morphizen_config.json"
+        if custom_path.is_symlink():
+            raise SystemExit("refusing to overwrite a linked provider configuration")
         custom_path.write_text(json.dumps(custom, indent=2) + "\n")
         provider = {
-            key: value for key, value in provider.items() if key not in CODEC_OPTIONS
+            key: value for key, value in provider.items() if key not in codec_keys
         }
         provider.update(profile="hip", config_file=str(custom_path))
     session["provider_options"] = [{"AMDGPU": provider}]
@@ -214,6 +234,8 @@ def main():
     cfg["model"]["context_length"] = max(
         cfg["model"].get("context_length", 0), args.max_length
     )
+    if args.chunk_size is not None:
+        cfg["search"]["chunk_size"] = args.chunk_size
     cfg["search"].update(
         max_length=args.max_length,
         past_present_share_buffer=True,

@@ -38,7 +38,8 @@ struct GqaOpLowering : public ConvertOpToLLVMPattern<GqaOp> {
       ringTypes &= isF16(value);
     for (Value value : {op.getPastKey(), op.getPastValue()})
       ringTypes &= !value || isF16(value);
-    if (ringTypes && op.getSoftcap().isZero() && op.getNumHeads() == 24 &&
+    if (ringTypes && op.getSoftcap().isZero() &&
+        (op.getNumHeads() == 16 || op.getNumHeads() == 24) &&
         op.getKvNumHeads() == 4 && op.getKQuantType() == "NONE" &&
         op.getVQuantType() == "NONE" && !op.getDoRotary() &&
         !op.getNoCausal() && op.getLocalWindowSizeAttr().getInt() <= 0 &&

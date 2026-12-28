@@ -7,7 +7,7 @@
 
 Three fixed-token probes (512/4096/8192-token contexts, 32 scored tokens each)
 and 12 deterministic access-code retrieval cases (2K/8K, early/middle/late,
-single request or append after an eight-token acknowledgement). Both modes
+single request or append after an eight-token acknowledgement). All modes
 use the same authored fixture token IDs, weights and GPU execution provider.
 Criteria are written before model evaluation; this is not a LongBench score.
 """
@@ -16,10 +16,10 @@ import argparse
 import hashlib
 import json
 import os
-from pathlib import Path
 import re
 import subprocess
 import sys
+from pathlib import Path
 
 import numpy as np
 
@@ -48,7 +48,7 @@ def token_hash(ids):
     return hashlib.sha256(np.asarray(ids, np.int32).tobytes()).hexdigest()
 
 
-def fixtures(tokenizer):
+def fixtures(tokenizer, extra_contexts=()):
     """Authored, deterministic textual fixtures; no random vocabulary tokens."""
 
     def enc(text):
@@ -60,11 +60,12 @@ def fixtures(tokenizer):
     assistant = "<|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n"
     filler = enc(
         "".join(
-            f"Record D{i:04d} has access code {10000 + i:05d}.\n" for i in range(1500)
+            f"Record D{i:04d} has access code {10000 + i:05d}.\n"
+            for i in range(15000 if extra_contexts else 1500)
         )
     )
     records = []
-    for context in (2048, 8192):
+    for context in (2048, 8192, *extra_contexts):
         for position in (0.1, 0.5, 0.9):
             for append in (False, True):
                 index = len(records)
@@ -132,11 +133,21 @@ def fixtures(tokenizer):
 def evaluate_mode(args):
     os.environ.pop("HIPDNN_EP_USE_RING_ATTENTION", None)
     os.environ.pop("HIPDNN_EP_USE_KV_PARETO", None)
+    if args.mode == "ring":
+        os.environ["HIPDNN_EP_USE_RING_ATTENTION"] = "1"
     if args.mode == "k8v8":
         os.environ["HIPDNN_EP_USE_KV_PARETO"] = "1"
     os.environ.setdefault("AMDGPU_EP_PATH", os.environ["HIPEP_EP_LIBRARY"])
     os.environ["HIPDNN_EP_STRICT"] = "1"
-    import onnxruntime as ort
+    if args.native_genai:
+        build_info = (
+            "sha256:"
+            + hashlib.sha256(Path(os.environ["ORT_LIB_PATH"]).read_bytes()).hexdigest()
+        )
+    else:
+        import onnxruntime as ort
+
+        build_info = ort.get_build_info()
     import onnxruntime_genai as og
 
     model = og.Model(str(args.model))
@@ -145,7 +156,7 @@ def evaluate_mode(args):
     capacity, vocab = cfg["search"]["max_length"], cfg["model"]["vocab_size"]
     fixture_path = args.work / "fixtures.json"
     if args.mode == "stock":
-        write_json(fixture_path, fixtures(tokenizer))
+        write_json(fixture_path, fixtures(tokenizer, args.extra_contexts))
     data = json.loads(fixture_path.read_text())
     assert data["criteria"] == CRITERIA
 
@@ -161,8 +172,8 @@ def evaluate_mode(args):
     result = {
         "mode": args.mode,
         "model": str(args.model),
-        "ort_build_info": ort.get_build_info(),
-        "genai_version": og.__version__,
+        "ort_build_info": build_info,
+        "genai_version": getattr(og, "__version__", None),
         "binaries": {
             key: {
                 "path": os.environ[key],
@@ -214,6 +225,8 @@ def evaluate_mode(args):
         )
         print("FIXED", args.mode, probe["id"], float(np.mean(nll)), flush=True)
     for sample in data["retrieval"]:
+        if sample["context"] > 8192 and len(result["retrieval"]) % 6 == 0:
+            write_json(args.work / f"partial-{args.mode}.json", result)
         assert token_hash(sample["ids"]) == sample["prompt_sha256"]
         limit = len(sample["ids"]) + len(sample["query_ids"]) + 48
         gen = generator(limit, len(sample["ids"]) + 8 if sample["append"] else None)
@@ -259,10 +272,10 @@ def evaluate_mode(args):
     write_json(args.work / f"quality-{args.mode}.json", result)
 
 
-def compare_modes(work):
+def compare_modes(work, mode="k8v8"):
     stock, packed = [
-        json.loads((work / f"quality-{mode}.json").read_text())
-        for mode in ("stock", "k8v8")
+        json.loads((work / f"quality-{name}.json").read_text())
+        for name in ("stock", mode)
     ]
     assert stock["fixture_sha256"] == packed["fixture_sha256"]
     assert stock["binaries"] == packed["binaries"]
@@ -300,7 +313,7 @@ def compare_modes(work):
     assert (
         len(stock["retrieval"])
         == len(packed["retrieval"])
-        == CRITERIA["retrieval_samples"]
+        >= CRITERIA["retrieval_samples"]
     )
     for a, b in zip(stock["retrieval"], packed["retrieval"], strict=True):
         assert (a["id"], a["prompt_sha256"], a["query_sha256"]) == (
@@ -308,9 +321,15 @@ def compare_modes(work):
             b["prompt_sha256"],
             b["query_sha256"],
         )
+    extended = {}
+    for n in sorted({r["context"] for r in stock["retrieval"] if r["context"] > 8192}):
+        extended[n] = {
+            name: sum(r["correct"] for r in run["retrieval"] if r["context"] == n)
+            for name, run in (("stock", stock), (mode, packed))
+        }
     counts = {
-        "stock": sum(r["correct"] for r in stock["retrieval"]),
-        "k8v8": sum(r["correct"] for r in packed["retrieval"]),
+        "stock": sum(r["correct"] for r in stock["retrieval"] if r["context"] <= 8192),
+        mode: sum(r["correct"] for r in packed["retrieval"] if r["context"] <= 8192),
     }
     mean_nll, mean_kl, max_rel = (
         float(np.mean(nll_deltas)),
@@ -320,7 +339,7 @@ def compare_modes(work):
     checks = {
         "baseline_retrieval": counts["stock"]
         >= CRITERIA["minimum_stock_retrieval_correct"],
-        "paired_retrieval": counts["stock"] - counts["k8v8"]
+        "paired_retrieval": counts["stock"] - counts[mode]
         <= CRITERIA["maximum_retrieval_correct_drop"],
         "fixed_token_nll": mean_nll <= CRITERIA["maximum_mean_nll_increase_nats"],
         "fixed_token_kl": mean_kl <= CRITERIA["maximum_mean_kl_nats"],
@@ -335,11 +354,11 @@ def compare_modes(work):
         "checks": checks,
         "criterion_origin": "Provisional thresholds chosen by Codex before this campaign; not requirements from Rajeev, hip-ep or the paper",
         "logit_artifacts": {
-            mode: [
+            variant: [
                 {key: record[key] for key in ("id", "logits_file", "logits_sha256")}
                 for record in result["fixed_token"]
             ]
-            for mode, result in (("stock", stock), ("k8v8", packed))
+            for variant, result in (("stock", stock), (mode, packed))
         },
         "fixture_sha256": stock["fixture_sha256"],
         "scored_tokens": 96,
@@ -347,11 +366,23 @@ def compare_modes(work):
         "mean_kl_nats": mean_kl,
         "maximum_centered_logit_relative_l2": max_rel,
         "retrieval_correct": counts,
+        "extended_retrieval_correct": extended,
+        "retrieval_losses_vs_stock": [
+            a["id"]
+            for a, b in zip(stock["retrieval"], packed["retrieval"], strict=True)
+            if a["correct"] and not b["correct"]
+        ],
         "fixed_token": metrics,
-        "retrieval": {"stock": stock["retrieval"], "k8v8": packed["retrieval"]},
+        "retrieval": {"stock": stock["retrieval"], mode: packed["retrieval"]},
         "scope": "Authored 2K/8K retrieval and 512/4K/8K fixed-token probes on one model export. Not general answer quality, LongBench, or a Pareto frontier. Append conversations have mode-generated acknowledgement tokens; fixed-token probes have identical teacher-forced histories.",
     }
-    write_json(work / "quality-summary.json", result)
+    write_json(
+        work
+        / (
+            "quality-summary.json" if mode == "k8v8" else f"quality-summary-{mode}.json"
+        ),
+        result,
+    )
     print(
         json.dumps(
             {
@@ -376,9 +407,23 @@ def main():
     parser.add_argument("--fp16-model", type=Path)
     parser.add_argument("--k8v8-model", type=Path)
     parser.add_argument("--out", type=Path)
-    parser.add_argument("--mode", choices=("stock", "k8v8"), help=argparse.SUPPRESS)
+    parser.add_argument(
+        "--mode", choices=("stock", "ring", "k8v8", "tq4"), help=argparse.SUPPRESS
+    )
     parser.add_argument("--model", type=Path, help=argparse.SUPPRESS)
     parser.add_argument("--work", type=Path, help=argparse.SUPPRESS)
+    parser.add_argument(
+        "--ring", action="store_true", help="Also check Ring with the FP16 model"
+    )
+    parser.add_argument("--tq4-model", type=Path)
+    parser.add_argument("--native-genai", action="store_true")
+    parser.add_argument(
+        "--extra-contexts",
+        type=int,
+        choices=[32768, 65536, 131072],
+        nargs="*",
+        default=[],
+    )
     args = parser.parse_args()
     if args.mode:
         return evaluate_mode(args)
@@ -389,9 +434,14 @@ def main():
     write_json(args.out / "acceptance-criteria.json", CRITERIA)
     import onnx
 
+    modes = {"stock": args.fp16_model, "k8v8": args.k8v8_model}
+    if args.ring:
+        modes["ring"] = args.fp16_model
+    if args.tq4_model:
+        modes["tq4"] = args.tq4_model
     prepared = []
     reference_nodes, reference_weights = None, None
-    for mode, directory in (("stock", args.fp16_model), ("k8v8", args.k8v8_model)):
+    for mode, directory in modes.items():
         directory = directory.resolve()
         cfg = json.loads((directory / "genai_config.json").read_text())
         decoder = cfg["model"]["decoder"]
@@ -432,7 +482,7 @@ def main():
             else {},
         },
     )
-    for mode, model in (("stock", args.fp16_model), ("k8v8", args.k8v8_model)):
+    for mode, model in modes.items():
         command = [
             sys.executable,
             __file__,
@@ -443,9 +493,13 @@ def main():
             "--work",
             str(args.out),
         ]
+        if args.native_genai:
+            command.append("--native-genai")
+        command.extend(["--extra-contexts", *map(str, args.extra_contexts)])
         with (args.out / f"{mode}.log").open("w") as log:
             subprocess.run(command, check=True, stdout=log, stderr=subprocess.STDOUT)
-    if not compare_modes(args.out):
+    checks = [compare_modes(args.out, mode) for mode in modes if mode != "stock"]
+    if not all(checks):
         raise SystemExit(
             "Bounded quality acceptance criteria failed; inspect quality-summary.json"
         )

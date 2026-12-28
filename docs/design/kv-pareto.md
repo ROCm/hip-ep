@@ -2,7 +2,9 @@
 Copyright (C) 2026 Advanced Micro Devices, Inc. All rights reserved.
 Licensed under the MIT License.
 -->
-# Experimental KV-Pareto KV-cache compression for Strix Halo
+# Experimental KV-Pareto KV-cache compression for gfx1151 and gfx1201
+
+See the [gfx1201 campaign](gfx1201-kv-cache.md) for Linux dGPU verification.
 
 KV-Pareto ([paper](https://aclanthology.org/2026.eacl-industry.9/)) stores the
 GQA KV cache in compressed form inside the graph's own past/present tensors.
@@ -141,7 +143,7 @@ the prefill launch config with the dense path's policy. Everything else is in
 flowchart TD
     A[ONNX GroupQueryAttention] --> B{kv_cache_codec set?}
     B -->|No| D[Existing GQA, unchanged]
-    B -->|Yes| C{Flag set, built and gfx1151?}
+    B -->|Yes| C{Flag set, built and GPU supported?}
     C -->|No| R[Reject with OrtStatus]
     C -->|Yes| Q{One new token after history?}
     Q -->|Yes| G[decode_scan: packed history + current token]
@@ -165,9 +167,9 @@ the new tokens packed.
 
 ## Supported contract
 
-- gfx1151 (Strix Halo). The kernels are compiled into the `gfx1151` and
-  `gfx11-generic` libraries behind a gfx1151 device guard; other kernel slices
-  export stubs.
+- Strix Halo (`gfx1151`) and the R9700 and RX 9070 XT (`gfx1201`). Both dedicated
+  targets and their generic release libraries check the active device. Other
+  kernel targets export stubs.
 - Batch 1, 4 KV heads, head dimension 256, 16 or 24 query heads, FP16, separate
   Q/K/V, causal attention, external RoPE; no bias, sinks, window, softcap or QK
   output.

@@ -159,12 +159,14 @@ foreach(_arch IN LISTS HIP_ARCHITECTURES)
   add_kernel_package_ut(${_arch}
     hipdnn-kernel-ut-paged-attention-prefill-xfp32-wfp16-yfp16-mrope
     paged_attention/prefill/Xfp32_Wfp16_Yfp16_mrope/test_paged_attention.cpp)
-  if(HIP_EP_RING_ENABLED AND (_arch STREQUAL "gfx1151" OR _arch STREQUAL "gfx11-generic"))
+  if(HIP_EP_RING_ENABLED AND (_arch STREQUAL "gfx1151" OR _arch STREQUAL "gfx11-generic" OR
+       _arch STREQUAL "gfx1201" OR _arch STREQUAL "gfx12-generic"))
     add_kernel_package_ut(${_arch}
       hipdnn-kernel-ut-gqa-ring-xfp16-wfp16-yfp16
       gqa/ring/Xfp16_Wfp16_Yfp16/test_gqa_ring.cpp)
   endif()
-  if(HIP_EP_KV_PARETO_ENABLED AND (_arch STREQUAL "gfx1151" OR _arch STREQUAL "gfx11-generic"))
+  if(HIP_EP_KV_PARETO_ENABLED AND (_arch STREQUAL "gfx1151" OR _arch STREQUAL "gfx11-generic" OR
+       _arch STREQUAL "gfx1201" OR _arch STREQUAL "gfx12-generic"))
     add_kernel_package_ut(${_arch}
       hipdnn-kernel-ut-gqa-kv-pareto-xfp16-wi8-yfp16
       gqa/kv_pareto/Xfp16_Wi8_Yfp16/test_gqa_kv_pareto.cpp)

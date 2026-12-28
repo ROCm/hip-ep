@@ -412,7 +412,7 @@ static bool gqa_ring_requested() {
 
 // Return 1 for a valid call outside Ring's context bound, 0 on success, and
 // -1 on failure. Validate every writable range before updating either cache.
-static int gqa_forward_ring(RuntimeState *state, hipStream_t stream,
+static int gqa_forward_ring(int heads, RuntimeState *state, hipStream_t stream,
                             const void *query, const void *key,
                             const void *value, const void *past_key,
                             const void *past_value, const void *seqlens_k,
@@ -453,7 +453,7 @@ static int gqa_forward_ring(RuntimeState *state, hipStream_t stream,
       return true;
     return x < y + b.bytes && y < x + a.bytes;
   };
-  const size_t qbytes = size_t(sq) * 24 * 256 * 2;
+  const size_t qbytes = size_t(sq) * heads * 256 * 2;
   const size_t newbytes = size_t(sq) * 4 * 256 * 2;
   const size_t cachebytes = size_t(capacity) * 4 * 256 * 2;
   const size_t pastbytes = size_t(past_capacity) * 4 * 256 * 2;
@@ -472,7 +472,7 @@ static int gqa_forward_ring(RuntimeState *state, hipStream_t stream,
     fprintf(stderr, "Ring GQA: overlapping input/output/cache buffers\n");
     return -1;
   }
-  const size_t bytes = hip_gqa_ring_workspace(int(sq), int(total));
+  const size_t bytes = hip_gqa_ring_workspace_v2(heads, int(sq), int(total));
   if (bytes && hipdnn_ep_state_ensure_workspace(state, bytes) != 0)
     return -1;
   void *workspace = bytes ? hipdnn_ep_state_get_workspace(state) : nullptr;
@@ -492,9 +492,9 @@ static int gqa_forward_ring(RuntimeState *state, hipStream_t stream,
     return -1;
   RUNTIME_DEBUG_LOG("[REAL] Ring GQA q=%lld past=%lld capacity=%lld\n",
                     (long long)sq, (long long)past, (long long)capacity);
-  return hip_gqa_ring_attention(stream, query, present_key, present_value,
-                                output, int(sq), int(past), int(capacity),
-                                workspace, bytes) == 0
+  return hip_gqa_ring_attention_v2(heads, stream, query, present_key,
+                                   present_value, output, int(sq), int(past),
+                                   int(capacity), workspace, bytes) == 0
              ? 0
              : -1;
 }
@@ -3792,8 +3792,9 @@ int wrap_group_query_attention_ring_f16(
   if (gqa_ring_requested() && state && query && output && present_key &&
       present_value && !position_ids && !output_qk && qk_output == 0 &&
       softcap == 0.0f && element_size_bytes == 2 && batch_size == 1 &&
-      num_heads == 24 && kv_num_heads == 4 && head_dim == 256 &&
-      seq_len_q >= 1 && seq_len_q <= HIP_EP_RING_MAX_QUERY_LENGTH &&
+      (num_heads == 16 || num_heads == 24) && kv_num_heads == 4 &&
+      head_dim == 256 && seq_len_q >= 1 &&
+      seq_len_q <= HIP_EP_RING_MAX_QUERY_LENGTH &&
       seq_len_new_kv == seq_len_q && key && value && seqlens_k && !kv_bnsd &&
       k_quant_type == 0 && v_quant_type == 0 && !do_rotary && no_causal == 0 &&
       (scale == 0.0f || scale == 0.0625f) && local_window_size <= 0 &&
@@ -3804,10 +3805,10 @@ int wrap_group_query_attention_ring_f16(
     if (stream) {
       OP_PROFILE(
           "gqa", [] { return std::string("ring_f16"); }, state);
-      int rc = gqa_forward_ring(state, stream, query, key, value, past_key,
-                                past_value, seqlens_k, output, present_key,
-                                present_value, seq_len_q, seq_len_kv,
-                                past_buf_seq, host_length);
+      int rc = gqa_forward_ring(int(num_heads), state, stream, query, key,
+                                value, past_key, past_value, seqlens_k, output,
+                                present_key, present_value, seq_len_q,
+                                seq_len_kv, past_buf_seq, host_length);
       // The fallback below runs the ordinary GQA mirror hook.
       if (rc != 1)
         return hipdnn_ep_kv_mirror_after_layer(state, rc, present_key,
@@ -3986,9 +3987,7 @@ static int k8v8_forward(
                "softcap, 1..262144 new tokens per call");
   }
   if (!hip_kv_pareto_device_supported())
-    return gqa_codec_error(state, "KV-Pareto is validated on gfx1151 (Strix "
-                                  "Halo) only; this device or kernel library "
-                                  "does not support it");
+    return gqa_codec_error(state, "KV-Pareto requires gfx1151 or gfx1201");
   if (scale == 0.0f)
     scale = 1.0f / 16.0f; // 1/sqrt(256)
   if (!std::isfinite(scale) || scale <= 0.0f)
@@ -4208,15 +4207,17 @@ extern "C" int wrap_group_query_attention_v5(
   if (!state)
     return tq4_error(state, "missing runtime state");
   if (!hip_gqa_ring_device_supported())
-    return tq4_error(state, "Ring requires an enabled gfx1151 device");
-  if (!fp16_tensors || batch_size != 1 || num_heads != 24 ||
-      kv_num_heads != 4 || head_dim != 256 || element_size_bytes != 2 ||
-      seq_len_q < 1 || seq_len_q > HIP_EP_RING_MAX_QUERY_LENGTH ||
-      seq_len_new_kv != seq_len_q || kv_bnsd != 0 || no_causal || do_rotary ||
-      rotary_interleaved || position_ids || cos_cache || sin_cache ||
-      attention_bias || key_bias || head_sink || k_scale || v_scale ||
-      k_quant_type || v_quant_type || softcap != 0 || local_window_size != -1 ||
-      smooth_softmax > 0 || qk_output || output_qk) {
+    return tq4_error(state,
+                     "Ring requires an enabled gfx1151 or gfx1201 device");
+  if (!fp16_tensors || batch_size != 1 ||
+      (num_heads != 16 && num_heads != 24) || kv_num_heads != 4 ||
+      head_dim != 256 || element_size_bytes != 2 || seq_len_q < 1 ||
+      seq_len_q > HIP_EP_RING_MAX_QUERY_LENGTH || seq_len_new_kv != seq_len_q ||
+      kv_bnsd != 0 || no_causal || do_rotary || rotary_interleaved ||
+      position_ids || cos_cache || sin_cache || attention_bias || key_bias ||
+      head_sink || k_scale || v_scale || k_quant_type || v_quant_type ||
+      softcap != 0 || local_window_size != -1 || smooth_softmax > 0 ||
+      qk_output || output_qk) {
     fprintf(
         stderr,
         "TurboQuant GQA contract: B=%lld H=%lld G=%lld D=%lld bytes=%lld "
@@ -4274,7 +4275,7 @@ extern "C" int wrap_group_query_attention_v5(
     return a.bytes > UINTPTR_MAX - x || b.bytes > UINTPTR_MAX - y ||
            (x < y + b.bytes && y < x + a.bytes);
   };
-  size_t qbytes = size_t(seq_len_q) * 24 * 256 * 2;
+  size_t qbytes = size_t(seq_len_q) * num_heads * 256 * 2;
   size_t newbytes = size_t(seq_len_q) * 4 * 256 * 2;
   size_t cachebytes = size_t(seq_len_kv) * 4 * 132;
   Range q{query, qbytes}, k{key, newbytes}, v{value, newbytes},
@@ -4293,10 +4294,14 @@ extern "C" int wrap_group_query_attention_v5(
   if (!gs || !tq4_load_constants(state, gs))
     return tq4_error(state, "invalid or unreadable codec constants file");
   size_t ring_bytes =
-      past == 0 ? hip_gqa_ring_workspace(int(seq_len_q), int(total)) : 0;
-  size_t bytes = past == 0       ? 2 * newbytes + ring_bytes
-                 : seq_len_q > 1 ? hip_tq4_prefill_workspace(int(seq_len_q))
-                                 : hip_tq4_decode_workspace(int(total));
+      past == 0 ? hip_gqa_ring_workspace_v2(int(num_heads), int(seq_len_q),
+                                            int(total))
+                : 0;
+  size_t bytes =
+      past == 0 ? 2 * newbytes + ring_bytes
+      : seq_len_q > 1
+          ? hip_tq4_prefill_workspace_v2(int(num_heads), int(seq_len_q))
+          : hip_tq4_decode_workspace_v2(int(num_heads), int(total));
   if (!bytes || hipdnn_ep_state_ensure_workspace(state, bytes) != 0)
     return tq4_error(state, "cannot reserve workspace");
   void *workspace = hipdnn_ep_state_get_workspace(state);
@@ -4312,24 +4317,24 @@ extern "C" int wrap_group_query_attention_v5(
     if (update_kv_cache(stream, nullptr, nullptr, key, value, dense_k, dense_v,
                         1, 0, int(seq_len_q), 4, 256, 0, int(seq_len_q),
                         nullptr, 2, 0) != 0 ||
-        hip_gqa_ring_attention(stream, query, dense_k, dense_v, output,
-                               int(seq_len_q), 0, int(seq_len_q),
-                               ring_workspace, ring_bytes) != 0)
+        hip_gqa_ring_attention_v2(
+            int(num_heads), stream, query, dense_k, dense_v, output,
+            int(seq_len_q), 0, int(seq_len_q), ring_workspace, ring_bytes) != 0)
       return tq4_error(state, "dense Ring prefill failed");
   }
   if (past && seq_len_q > 1 &&
-      hip_tq4_prefill(stream, query, key, value, present_key, present_value,
-                      output, int(seq_len_q), int(past), int(seq_len_kv), pi,
-                      cbk, cbv, workspace, bytes) != 0)
+      hip_tq4_prefill_v2(int(num_heads), stream, query, key, value, present_key,
+                         present_value, output, int(seq_len_q), int(past),
+                         int(seq_len_kv), pi, cbk, cbv, workspace, bytes) != 0)
     return tq4_error(state, "compressed-history append prefill failed");
   if (hip_tq4_encode_append(stream, key, value, present_key, present_value,
                             int(seq_len_q), int(past), int(seq_len_kv), pi, cbk,
                             cbv) != 0)
     return tq4_error(state, "encode/append failed");
   if (past && seq_len_q == 1 &&
-      hip_tq4_decode(stream, query, present_key, present_value, output,
-                     int(total), int(seq_len_kv), scale, pi, cbk, cbv,
-                     workspace, bytes) != 0)
+      hip_tq4_decode_v2(int(num_heads), stream, query, present_key,
+                        present_value, output, int(total), int(seq_len_kv),
+                        scale, pi, cbk, cbv, workspace, bytes) != 0)
     return tq4_error(state, "compressed decode failed");
   RUNTIME_DEBUG_LOG(
       "[REAL] TurboQuant KV q=%lld past=%lld capacity=%lld width=66 shared=1\n",

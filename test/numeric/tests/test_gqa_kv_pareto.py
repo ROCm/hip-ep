@@ -10,7 +10,7 @@ caches are [1, 4, C, 140] FP16 carriers holding planar INT8 K/V with one BF16
 scale and INT8 zero point per token, KV head and 32 channels, selected by the
 provider options kvCacheQuantizationBits=8 + kv_cache_codec, with past and
 present bound to the same device buffers. Geometries: Qwen3.8-27B (H24/G4/D256)
-and Qwen3.5-4B (H16/G4/D256); gfx1151 only.
+and Qwen3.5-4B (H16/G4/D256); gfx1151 and gfx1201.
 
 KV-Pareto is compiled by default but inference is opt-in. The runtime reads
 HIPDNN_EP_USE_KV_PARETO once per process, so this module follows the pytest

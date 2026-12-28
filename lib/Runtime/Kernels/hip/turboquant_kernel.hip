@@ -3,7 +3,7 @@
  * Licensed under the MIT License.
  */
 // MSE-only QR KV codec, based on the standalone TurboQuantMSE reference.
-// v1: B1/Hq24/Hkv4/D256, FP16 activations, inline FP32 norm + 128 code bytes.
+// v1: B1/Hq16 or 24/Hkv4/D256, FP16 activations, inline FP32 norm + 128 code bytes.
 // The scan uses unnormalized (maximum, denominator, numerator) summaries.
 
 #include "hip_custom_kernels.h"
@@ -13,7 +13,7 @@
 #include <cstdint>
 
 namespace {
-constexpr int D = 256, G = 4, H = 24, WORDS = 33, STATE = 258;
+constexpr int D = 256, G = 4, WORDS = 33, STATE = 258;
 
 __global__ void encode_append(const half *key, const half *value,
                              uint32_t *pk, uint32_t *pv, int count, int past,
@@ -85,7 +85,7 @@ __global__ void scan(const float *qr, const uint32_t *pk, const uint32_t *pv,
   __syncthreads();
   const int chunk = (length + parts - 1) / parts;
   const int begin = part * chunk, end = min(length, begin + chunk);
-  const int64_t head_row = int64_t(h / 6) * capacity;
+  const int64_t head_row = int64_t(h / (gridDim.x / G)) * capacity;
   float q[8], acc[8] = {};
   for (int i = 0; i < 8; ++i)
     q[i] = qr[h * D + lane * 8 + i];
@@ -119,7 +119,7 @@ __global__ void scan(const float *qr, const uint32_t *pk, const uint32_t *pv,
 }
 
 #else
-// GQA/Ring-inspired 8KB centroid tile shared by all six query heads.
+// GQA/Ring-inspired 8KB centroid tile shared by all query heads in a group.
 // FP16 centroids and paired LDS loads; FP32 norms/probabilities/accumulators.
 // Scores and partition maxima remain in natural-exponential units.
 __global__ __launch_bounds__(192) void scan(
@@ -127,10 +127,11 @@ __global__ __launch_bounds__(192) void scan(
     const uint32_t *__restrict__ pv, int length, int capacity, int parts,
     float scale, const float *__restrict__ cbk, const float *__restrict__ cbv,
     float *__restrict__ partial) {
-  constexpr int TILE = 8, THREADS = 192;
+  constexpr int TILE = 8;
+  const int THREADS = blockDim.x;
   const int tid = threadIdx.x, lane = tid % 32;
   const int g = __builtin_amdgcn_readfirstlane(blockIdx.x);
-  const int h = g * 6 + __builtin_amdgcn_readfirstlane(tid / 32);
+  const int h = g * (THREADS / 32) + __builtin_amdgcn_readfirstlane(tid / 32);
   const int part = __builtin_amdgcn_readfirstlane(blockIdx.y);
   const int chunk = ((length + parts - 1) / parts + TILE - 1) / TILE * TILE;
   const int begin = part * chunk, end = min(length, begin + chunk);
@@ -281,63 +282,87 @@ int partitions(int length) {
 } // namespace
 
 extern "C" HIP_KERNEL_API size_t hip_tq4_decode_workspace(int length) {
-  if (length < 1 || length > 262144)
-    return 0;
-  return size_t(H * D + H * partitions(length) * STATE) * sizeof(float);
+  return hip_tq4_decode_workspace_v2(24, length);
 }
 
-extern "C" HIP_KERNEL_API int hip_tq4_encode_append(
-    void *stream, const void *key, const void *value, void *pk, void *pv,
-    int count, int past, int capacity, const float *pi,
-    const float *cbk, const float *cbv) {
+extern "C" HIP_KERNEL_API size_t hip_tq4_decode_workspace_v2(int heads,
+                                                             int length) {
+  if ((heads != 16 && heads != 24) || length < 1 || length > 262144)
+    return 0;
+  return size_t(heads * D + heads * partitions(length) * STATE) * sizeof(float);
+}
+
+extern "C" HIP_KERNEL_API int
+hip_tq4_encode_append(void *stream, const void *key, const void *value,
+                      void *pk, void *pv, int count, int past, int capacity,
+                      const float *pi, const float *cbk, const float *cbv) {
   if (!key || !value || !pk || !pv || !pi || !cbk || !cbv || count < 1 ||
       past < 0 || capacity < 1 || capacity > 262144 ||
       int64_t(past) + count > capacity || pk == pv)
     return -1;
   (void)hipGetLastError();
-  hipLaunchKernelGGL(encode_append, dim3(G, count, 2), dim3(D), 0,
-                    static_cast<hipStream_t>(stream), static_cast<const half *>(key),
-                    static_cast<const half *>(value), static_cast<uint32_t *>(pk),
-                    static_cast<uint32_t *>(pv), count, past, capacity, pi, cbk, cbv);
+  hipLaunchKernelGGL(
+      encode_append, dim3(G, count, 2), dim3(D), 0,
+      static_cast<hipStream_t>(stream), static_cast<const half *>(key),
+      static_cast<const half *>(value), static_cast<uint32_t *>(pk),
+      static_cast<uint32_t *>(pv), count, past, capacity, pi, cbk, cbv);
   return hipGetLastError() == hipSuccess ? 0 : -1;
 }
 
-extern "C" HIP_KERNEL_API int hip_tq4_decode(
-    void *stream, const void *query, const void *pk, const void *pv,
-    void *output, int length, int capacity, float scale, const float *pi,
-    const float *cbk, const float *cbv, void *workspace, size_t bytes) {
-  const size_t required = hip_tq4_decode_workspace(length);
+extern "C" HIP_KERNEL_API int
+hip_tq4_decode(void *stream, const void *query, const void *pk, const void *pv,
+               void *output, int length, int capacity, float scale,
+               const float *pi, const float *cbk, const float *cbv,
+               void *workspace, size_t bytes) {
+  return hip_tq4_decode_v2(24, stream, query, pk, pv, output, length, capacity,
+                           scale, pi, cbk, cbv, workspace, bytes);
+}
+
+extern "C" HIP_KERNEL_API int
+hip_tq4_decode_v2(int heads, void *stream, const void *query, const void *pk,
+                  const void *pv, void *output, int length, int capacity,
+                  float scale, const float *pi, const float *cbk,
+                  const float *cbv, void *workspace, size_t bytes) {
+  const size_t required = hip_tq4_decode_workspace_v2(heads, length);
   if (!required || !query || !pk || !pv || !output || !pi || !cbk || !cbv ||
-      !workspace || bytes < required || capacity < length || capacity > 262144 ||
-      !std::isfinite(scale))
+      !workspace || bytes < required || capacity < length ||
+      capacity > 262144 || !std::isfinite(scale))
     return -1;
   hipStream_t s = static_cast<hipStream_t>(stream);
-  float *qr = static_cast<float *>(workspace), *partial = qr + H * D;
+  float *qr = static_cast<float *>(workspace), *partial = qr + heads * D;
   int parts = partitions(length);
   (void)hipGetLastError();
-  hipLaunchKernelGGL(rotate_query, dim3(H), dim3(D), 0, s,
-                    static_cast<const half *>(query), qr, pi);
+  hipLaunchKernelGGL(rotate_query, dim3(heads), dim3(D), 0, s,
+                     static_cast<const half *>(query), qr, pi);
   if (hipGetLastError() != hipSuccess)
     return -1;
 #ifdef TQ4_REFERENCE_DECODE
-  hipLaunchKernelGGL(scan, dim3(H, parts), dim3(32), 0, s, qr,
+  hipLaunchKernelGGL(scan, dim3(heads, parts), dim3(32), 0, s, qr,
 #else
-  hipLaunchKernelGGL(scan, dim3(G, parts), dim3(192), 0, s, qr,
+  hipLaunchKernelGGL(scan, dim3(G, parts), dim3(heads / G * 32), 0, s, qr,
 #endif
-                    static_cast<const uint32_t *>(pk), static_cast<const uint32_t *>(pv),
-                    length, capacity, parts, scale, cbk, cbv, partial);
+                     static_cast<const uint32_t *>(pk),
+                     static_cast<const uint32_t *>(pv), length, capacity, parts,
+                     scale, cbk, cbv, partial);
   if (hipGetLastError() != hipSuccess)
     return -1;
-  hipLaunchKernelGGL(merge, dim3(H), dim3(D), 0, s, partial, parts, pi,
-                    static_cast<half *>(output));
+  hipLaunchKernelGGL(merge, dim3(heads), dim3(D), 0, s, partial, parts, pi,
+                     static_cast<half *>(output));
   return hipGetLastError() == hipSuccess ? 0 : -1;
 }
 
 extern "C" HIP_KERNEL_API size_t hip_tq4_prefill_workspace(int count) {
+  return hip_tq4_prefill_workspace_v2(24, count);
+}
+
+extern "C" HIP_KERNEL_API size_t hip_tq4_prefill_workspace_v2(int heads,
+                                                              int count) {
 #if HIP_EP_RING_ENABLED && HIP_EP_RING_DEVICE_ENABLED
-  if (count < 1 || count > HIP_EP_RING_MAX_QUERY_LENGTH)
+  if ((heads != 16 && heads != 24) || count < 1 ||
+      count > HIP_EP_RING_MAX_QUERY_LENGTH)
     return 0;
-  const size_t rows = size_t(count < APPEND_CHUNK ? count : APPEND_CHUNK) * H;
+  const size_t rows =
+      size_t(count < APPEND_CHUNK ? count : APPEND_CHUNK) * heads;
   return rows * (D * sizeof(half) + (2 * D + 2) * sizeof(float));
 #else
   return 0;
@@ -345,39 +370,53 @@ extern "C" HIP_KERNEL_API size_t hip_tq4_prefill_workspace(int count) {
 }
 
 // Does not modify the cache. The caller encodes new K/V after attention.
-extern "C" HIP_KERNEL_API int hip_tq4_prefill(
-    void *stream, const void *query, const void *key, const void *value,
-    const void *pk, const void *pv, void *output, int count, int past,
-    int capacity, const float *pi, const float *cbk, const float *cbv,
-    void *workspace, size_t bytes) {
+extern "C" HIP_KERNEL_API int
+hip_tq4_prefill(void *stream, const void *query, const void *key,
+                const void *value, const void *pk, const void *pv, void *output,
+                int count, int past, int capacity, const float *pi,
+                const float *cbk, const float *cbv, void *workspace,
+                size_t bytes) {
+  return hip_tq4_prefill_v2(24, stream, query, key, value, pk, pv, output,
+                            count, past, capacity, pi, cbk, cbv, workspace,
+                            bytes);
+}
+
+extern "C" HIP_KERNEL_API int
+hip_tq4_prefill_v2(int heads, void *stream, const void *query, const void *key,
+                   const void *value, const void *pk, const void *pv,
+                   void *output, int count, int past, int capacity,
+                   const float *pi, const float *cbk, const float *cbv,
+                   void *workspace, size_t bytes) {
   // Ring can be excluded at build time. Keep this export linkable in that
   // configuration and in architecture slices that cannot execute Ring.
 #if HIP_EP_RING_ENABLED && HIP_EP_RING_DEVICE_ENABLED
-  const size_t required = hip_tq4_prefill_workspace(count);
-  if (!required || !query || !key || !value || !pk || !pv || !output ||
-      !pi || !cbk || !cbv || !workspace || bytes < required || past < 1 ||
+  const size_t required = hip_tq4_prefill_workspace_v2(heads, count);
+  if (!required || !query || !key || !value || !pk || !pv || !output || !pi ||
+      !cbk || !cbv || !workspace || bytes < required || past < 1 ||
       capacity < 1 || capacity > 262144 || past > capacity - count ||
       !hip_gqa_ring_device_supported())
     return -1;
   auto s = static_cast<hipStream_t>(stream);
   int chunk = count < APPEND_CHUNK ? count : APPEND_CHUNK;
   half *qr = static_cast<half *>(workspace);
-  float *prefix = reinterpret_cast<float *>(qr + chunk * H * D);
-  float *suffix = prefix + chunk * H * D;
-  float *plse = suffix + chunk * H * D, *slse = plse + chunk * H;
+  float *prefix = reinterpret_cast<float *>(qr + chunk * heads * D);
+  float *suffix = prefix + chunk * heads * D;
+  float *plse = suffix + chunk * heads * D, *slse = plse + chunk * heads;
   (void)hipGetLastError();
   for (int start = 0; start < count; start += chunk) {
     int n = count - start < chunk ? count - start : chunk;
-    const half *q = static_cast<const half *>(query) + int64_t(start) * H * D;
-    half *out = static_cast<half *>(output) + int64_t(start) * H * D;
-    hipLaunchKernelGGL(rotate_append_query, dim3(n * H), dim3(D), 0, s, q, qr, pi);
+    const half *q =
+        static_cast<const half *>(query) + int64_t(start) * heads * D;
+    half *out = static_cast<half *>(output) + int64_t(start) * heads * D;
+    hipLaunchKernelGGL(rotate_append_query, dim3(n * heads), dim3(D), 0, s, q,
+                       qr, pi);
     if (hipGetLastError() != hipSuccess ||
-        hip_gqa_ring_tq4_prefill(stream, qr, q, pk, pv, key, value, prefix,
-                                suffix, plse, slse, n, start, past, capacity,
-                                cbk, cbv) != 0)
+        hip_gqa_ring_tq4_prefill_v2(heads, stream, qr, q, pk, pv, key, value,
+                                    prefix, suffix, plse, slse, n, start, past,
+                                    capacity, cbk, cbv) != 0)
       return -1;
-    hipLaunchKernelGGL(join_append, dim3(n * H), dim3(D), 0, s, prefix, suffix,
-                      plse, slse, pi, out);
+    hipLaunchKernelGGL(join_append, dim3(n * heads), dim3(D), 0, s, prefix,
+                       suffix, plse, slse, pi, out);
     if (hipGetLastError() != hipSuccess)
       return -1;
   }

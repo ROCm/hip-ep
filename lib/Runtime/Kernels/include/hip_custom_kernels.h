@@ -245,26 +245,45 @@ HIP_KERNEL_API int hip_paged_attention_mrope_f16_prepare_v1(
     void *workspace, size_t workspace_bytes,
     hip_paged_attention_f16_config_v2 *config, size_t config_size);
 
-// tq4_mse_qr_v1: B1/Hq24/G4/D256, BSHD FP16 inputs, packed BNSD cache.
+// Head-aware v2 APIs accept 16 or 24 query heads. Legacy APIs select 24.
+// tq4_mse_qr_v1: B1/Hq16 or 24/G4/D256, BSHD FP16 inputs, packed BNSD cache.
 // Each row is 33 u32 words: FP32 norm then 32 words of centroid indices.
 HIP_KERNEL_API size_t hip_tq4_decode_workspace(int valid_length);
-HIP_KERNEL_API int hip_tq4_encode_append(
-    void *stream, const void *key, const void *value, void *present_key,
-    void *present_value, int count, int past, int capacity, const float *rotation,
-    const float *key_centroids, const float *value_centroids);
-HIP_KERNEL_API int hip_tq4_decode(
-    void *stream, const void *query, const void *key, const void *value,
-    void *output, int valid_length, int capacity, float scale,
-    const float *rotation, const float *key_centroids,
-    const float *value_centroids, void *workspace, size_t workspace_bytes);
+HIP_KERNEL_API size_t hip_tq4_decode_workspace_v2(int heads, int valid_length);
+HIP_KERNEL_API int
+hip_tq4_encode_append(void *stream, const void *key, const void *value,
+                      void *present_key, void *present_value, int count,
+                      int past, int capacity, const float *rotation,
+                      const float *key_centroids, const float *value_centroids);
+HIP_KERNEL_API int hip_tq4_decode(void *stream, const void *query,
+                                  const void *key, const void *value,
+                                  void *output, int valid_length, int capacity,
+                                  float scale, const float *rotation,
+                                  const float *key_centroids,
+                                  const float *value_centroids, void *workspace,
+                                  size_t workspace_bytes);
+HIP_KERNEL_API int
+hip_tq4_decode_v2(int heads, void *stream, const void *query, const void *key,
+                  const void *value, void *output, int valid_length,
+                  int capacity, float scale, const float *rotation,
+                  const float *key_centroids, const float *value_centroids,
+                  void *workspace, size_t workspace_bytes);
 
 // Append prefill: packed past plus causal FP16 BSHD new K/V; no cache writes.
 HIP_KERNEL_API size_t hip_tq4_prefill_workspace(int count);
+HIP_KERNEL_API size_t hip_tq4_prefill_workspace_v2(int heads, int count);
 HIP_KERNEL_API int hip_tq4_prefill(
     void *stream, const void *query, const void *key, const void *value,
     const void *past_key, const void *past_value, void *output, int count,
     int past, int capacity, const float *rotation, const float *key_centroids,
     const float *value_centroids, void *workspace, size_t workspace_bytes);
+HIP_KERNEL_API int
+hip_tq4_prefill_v2(int heads, void *stream, const void *query, const void *key,
+                   const void *value, const void *past_key,
+                   const void *past_value, void *output, int count, int past,
+                   int capacity, const float *rotation,
+                   const float *key_centroids, const float *value_centroids,
+                   void *workspace, size_t workspace_bytes);
 // Internal Ring statistics helper for a bounded query chunk.
 HIP_KERNEL_API int hip_gqa_ring_tq4_prefill(
     void *stream, const void *rotated_query, const void *query,
@@ -272,16 +291,31 @@ HIP_KERNEL_API int hip_gqa_ring_tq4_prefill(
     const void *value, float *prefix, float *suffix, float *prefix_lse,
     float *suffix_lse, int count, int start, int past, int capacity,
     const float *key_centroids, const float *value_centroids);
+HIP_KERNEL_API int hip_gqa_ring_tq4_prefill_v2(
+    int heads, void *stream, const void *rotated_query, const void *query,
+    const void *past_key, const void *past_value, const void *key,
+    const void *value, float *prefix, float *suffix, float *prefix_lse,
+    float *suffix_lse, int count, int start, int past, int capacity,
+    const float *key_centroids, const float *value_centroids);
 
-/* Experimental attention-only Ring entries. Q/output: [1,Q,24,256];
+/* Experimental attention-only Ring entries. Q/output: [1,Q,heads,256];
  * K/V: [1,4,capacity,256] FP16, already appended by the runtime. */
-// Validated attention-core bounds; full-model capacity depends on available memory.
+// Validated attention-core bounds; full-model capacity depends on available
+// memory.
 #define HIP_EP_RING_MAX_QUERY_LENGTH 262144
 #define HIP_EP_RING_MAX_KV_LENGTH 262272
 HIP_KERNEL_API int hip_gqa_ring_device_supported(void);
 HIP_KERNEL_API size_t hip_gqa_ring_workspace(int query_length,
                                              int total_length);
+HIP_KERNEL_API size_t hip_gqa_ring_workspace_v2(int heads, int query_length,
+                                                int total_length);
 HIP_KERNEL_API int hip_gqa_ring_attention(void *stream, const void *query,
+                                          const void *key, const void *value,
+                                          void *output, int query_length,
+                                          int past_length, int capacity,
+                                          void *workspace,
+                                          size_t workspace_bytes);
+HIP_KERNEL_API int hip_gqa_ring_attention_v2(int heads, void *stream, const void *query,
                                           const void *key, const void *value,
                                           void *output, int query_length,
                                           int past_length, int capacity,
@@ -5686,7 +5720,7 @@ HIP_KERNEL_API int hip_gemm_wmma_fp16(void* stream, const void* A, const void* B
 #define HIP_EP_KV_PARETO_MAX_CAPACITY 262272
 #define HIP_EP_KV_PARETO_MAX_NEW_TOKENS 262144
 /* 1 when this kernel library carries KV-Pareto device code and the current
- * device is a validated target (gfx1151). */
+ * device is a validated target (gfx1151 or gfx1201). */
 HIP_KERNEL_API int hip_kv_pareto_device_supported(void);
 HIP_KERNEL_API int hip_kv_pareto_k8v8_supported(int num_heads, int kv_num_heads,
                                                 int head_dim);

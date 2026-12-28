@@ -39,12 +39,12 @@ struct Buffer {
 static std::vector<float> reference(const std::vector<__half>& q,
                                     const std::vector<__half>& k,
                                     const std::vector<__half>& v,
-                                    int nq, int past, int capacity) {
+                                    int nq, int past, int capacity, int heads) {
   std::vector<float> out(q.size(), 0.f), scores(past + nq);
   for (int t = 0; t < nq; ++t) {
-    for (int h = 0; h < 24; ++h) {
-      const size_t qi = (size_t(t) * 24 + h) * 256;
-      const size_t ki = size_t(h / 6) * capacity * 256;
+    for (int h = 0; h < heads; ++h) {
+      const size_t qi = (size_t(t) * heads + h) * 256;
+      const size_t ki = size_t(h / (heads / 4)) * capacity * 256;
       const int valid = past + t + 1;
       float maximum = -INFINITY, denominator = 0.f;
       for (int s = 0; s < valid; ++s) {
@@ -71,9 +71,9 @@ static const char* env(const char* name, const char* fallback) {
   return value ? value : fallback;
 }
 
-static bool run_case(int nq, int past, int delta = 0) {
+static bool run_case(int heads, int nq, int past, int delta = 0) {
   const int total = past + nq, capacity = total + 19;
-  std::vector<__half> q(size_t(nq) * 24 * 256);
+  std::vector<__half> q(size_t(nq) * heads * 256);
   std::vector<__half> k(size_t(4) * capacity * 256), v(k.size()), actual(q.size());
   std::vector<float> expected;
   if (delta) {
@@ -91,8 +91,8 @@ static bool run_case(int nq, int past, int delta = 0) {
     expected.resize(q.size());
     for (int t = 0; t < nq; ++t) {
       const double mass = (past + t) * std::exp(-double(delta));
-      std::fill(expected.begin() + size_t(t) * 6144,
-                expected.begin() + size_t(t + 1) * 6144,
+      std::fill(expected.begin() + size_t(t) * heads * 256,
+                expected.begin() + size_t(t + 1) * heads * 256,
                 float(60000.0 * mass / (1.0 + mass)));
     }
   } else {
@@ -100,17 +100,17 @@ static bool run_case(int nq, int past, int delta = 0) {
     std::normal_distribution<float> normal(0.f, 0.5f);
     for (auto* tensor : {&q, &k, &v})
       for (auto& x : *tensor) x = __float2half(normal(rng));
-    expected = reference(q, k, v, nq, past, capacity);
+    expected = reference(q, k, v, nq, past, capacity, heads);
   }
 
   const size_t qbytes = q.size() * sizeof(__half), kvbytes = k.size() * sizeof(__half);
-  const size_t scratch = hip_gqa_ring_workspace(nq, total);
+  const size_t scratch = hip_gqa_ring_workspace_v2(heads, nq, total);
   Buffer dq(qbytes), dk(kvbytes), dv(kvbytes), dout(qbytes), workspace(scratch);
   check(hipMemcpy(dq.data, q.data(), qbytes, hipMemcpyHostToDevice));
   check(hipMemcpy(dk.data, k.data(), kvbytes, hipMemcpyHostToDevice));
   check(hipMemcpy(dv.data, v.data(), kvbytes, hipMemcpyHostToDevice));
   check(hipMemset(dout.data, 0xff, qbytes));
-  if (scratch && hip_gqa_ring_attention(nullptr, dq.data, dk.data, dv.data,
+  if (scratch && hip_gqa_ring_attention_v2(heads, nullptr, dq.data, dk.data, dv.data,
                                        dout.data, nq, past, capacity,
                                        workspace.data, scratch - 1) == 0)
     throw std::runtime_error("undersized workspace accepted");
@@ -119,8 +119,8 @@ static bool run_case(int nq, int past, int delta = 0) {
   check(hipEventCreate(&start));
   check(hipEventCreate(&stop));
   check(hipEventRecord(start));
-  check(static_cast<hipError_t>(hip_gqa_ring_attention(
-      nullptr, dq.data, dk.data, dv.data, dout.data, nq, past, capacity,
+  check(static_cast<hipError_t>(hip_gqa_ring_attention_v2(
+      heads, nullptr, dq.data, dk.data, dv.data, dout.data, nq, past, capacity,
       workspace.data, scratch)));
   check(hipEventRecord(stop));
   check(hipEventSynchronize(stop));
@@ -141,15 +141,17 @@ static bool run_case(int nq, int past, int delta = 0) {
     ref2 += double(expected[i]) * expected[i];
   }
   const double rel = std::sqrt(err2 / std::max(ref2, 1e-30));
-  const std::string shape = "q" + std::to_string(nq) + "_kv" + std::to_string(total) +
+  const std::string shape = "h" + std::to_string(heads) + "_q" + std::to_string(nq) + "_kv" + std::to_string(total) +
                             "_delta" + std::to_string(delta);
   std::printf("Ring %s: %s (%.4f ms; relL2 %.6g)\n", shape.c_str(),
               passed ? "PASS" : "FAIL", ms, rel);
   if (const char* path = std::getenv("HIPDNN_RESULTS_CSV")) {
+    hipDeviceProp_t props{};
+    check(hipGetDeviceProperties(&props, 0));
     FILE* f = std::fopen(path, "a");
     if (!f) throw std::runtime_error("cannot append kernel test results");
     std::fprintf(f, "gqa/ring,Xfp16_Wfp16_Yfp16,%s,%s,%s,ring,%.6f,%.6e,%s\n",
-                 env("HIPDNN_RESULTS_ARCH", "gfx1151"), env("HIPDNN_RESULTS_MODE", "lookup"),
+                 env("HIPDNN_RESULTS_ARCH", props.gcnArchName), env("HIPDNN_RESULTS_MODE", "lookup"),
                  shape.c_str(), ms, rel, passed ? "PASS" : "FAIL");
     std::fclose(f);
   }
@@ -166,24 +168,29 @@ int main(int argc, char** argv) {
   if (coverage < 1 || coverage > 3) return 2;
   try {
     if (!hip_gqa_ring_device_supported())
-      throw std::runtime_error("Ring kernel test requires a gfx1151 device and enabled kernel library");
+      throw std::runtime_error("Ring kernel test requires a gfx1151 or gfx1201 device and enabled kernel library");
     bool passed = true;
-    for (int total : {1, 32, 33, 128, 129, 1024, 1025, 8192, 8193})
-      passed &= run_case(1, total - 1);
-    passed &= run_case(17, 0);
-    passed &= run_case(33, 129);
-    passed &= run_case(1, 128, 18);
-    passed &= run_case(17, 0, 18);
-    passed &= run_case(17, 0, 24);
-    for (int total : {65664, 65665}) passed &= run_case(1, total - 1, 18);
-    if (coverage >= 2) {
-      passed &= run_case(1, 131071, 18);
-      passed &= run_case(17, 65536, 32);
-    }
-    if (coverage >= 3) {
-      passed &= run_case(1, 262143, 18);
-      passed &= run_case(1, 262271, 18);
-      passed &= run_case(17, 262255, 32);
+    if (hip_gqa_ring_workspace_v2(20, 1, 128) != 0 ||
+        hip_gqa_ring_workspace_v2(24, 1, 128) != hip_gqa_ring_workspace(1, 128))
+      throw std::runtime_error("invalid Ring workspace contract");
+    for (int heads : {16, 24}) {
+      for (int total : {1, 32, 33, 128, 129, 1024, 1025, 8192, 8193})
+        passed &= run_case(heads, 1, total - 1);
+      passed &= run_case(heads, 17, 0);
+      passed &= run_case(heads, 33, 129);
+      passed &= run_case(heads, 1, 128, 18);
+      passed &= run_case(heads, 17, 0, 18);
+      passed &= run_case(heads, 17, 0, 24);
+      for (int total : {65664, 65665}) passed &= run_case(heads, 1, total - 1, 18);
+      if (coverage >= 2) {
+        passed &= run_case(heads, 1, 131071, 18);
+        passed &= run_case(heads, 17, 65536, 32);
+      }
+      if (coverage >= 3) {
+        passed &= run_case(heads, 1, 262143, 18);
+        passed &= run_case(heads, 1, 262271, 18);
+        passed &= run_case(heads, 17, 262255, 32);
+      }
     }
     return passed ? 0 : 1;
   } catch (const std::exception& error) {

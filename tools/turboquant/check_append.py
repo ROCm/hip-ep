@@ -7,16 +7,22 @@
 import ctypes as c
 import json
 import os
-from pathlib import Path
 import time
+from pathlib import Path
 
 import numpy as np
-from hip_test_utils import Buffer, ROOT, check, device, hip, lib, ptr
+from hip_test_utils import ROOT, Buffer, check, device, hip, lib, ptr
 from reference import encode, pack_indices, unpack_rows
 
-lib.hip_tq4_prefill_workspace.argtypes = [c.c_int]
-lib.hip_tq4_prefill_workspace.restype = c.c_size_t
-lib.hip_tq4_prefill.argtypes = [ptr] * 7 + [c.c_int] * 3 + [ptr] * 4 + [c.c_size_t]
+HEADS = int(os.environ.get("TQ_QUERY_HEADS", "24"))
+if HEADS not in (16, 24):
+    raise ValueError("TQ_QUERY_HEADS must be 16 or 24")
+
+lib.hip_tq4_prefill_workspace_v2.argtypes = [c.c_int, c.c_int]
+lib.hip_tq4_prefill_workspace_v2.restype = c.c_size_t
+lib.hip_tq4_prefill_v2.argtypes = (
+    [c.c_int] + [ptr] * 7 + [c.c_int] * 3 + [ptr] * 4 + [c.c_size_t]
+)
 
 
 def mixed_attention(q, k, v, pk, pv, pi, ck, cv):
@@ -25,8 +31,8 @@ def mixed_attention(q, k, v, pk, pv, pi, ck, cv):
     vi, vn = unpack_rows(pv)
     rotation = pi.astype(np.float64)
     output = np.empty(q.shape, np.float64)
-    for h in range(24):
-        g = h // 6
+    for h in range(q.shape[1]):
+        g = h // (q.shape[1] // 4)
         qr = q[:, h].astype(np.float64) @ rotation.T
         # Rotated-frame algebra avoids an O(history * D^2) reconstruction.
         history_scores = qr @ ck[ki[g]].astype(np.float64).T
@@ -75,12 +81,12 @@ def main():
         (131072, 2),
         (262142, 2),
     ]
-    assert lib.hip_tq4_prefill_workspace(0) == 0
-    assert lib.hip_tq4_prefill_workspace(262145) == 0
+    assert lib.hip_tq4_prefill_workspace_v2(HEADS, 0) == 0
+    assert lib.hip_tq4_prefill_workspace_v2(HEADS, 262145) == 0
     assert (
-        lib.hip_tq4_prefill_workspace(128)
-        == lib.hip_tq4_prefill_workspace(262144)
-        == 7888896
+        lib.hip_tq4_prefill_workspace_v2(HEADS, 128)
+        == lib.hip_tq4_prefill_workspace_v2(HEADS, 262144)
+        == 128 * HEADS * (256 * 2 + 2 * 257 * 4)
     )
     for past, count in cases:
         capacity = past + count
@@ -95,7 +101,7 @@ def main():
         # Zero-norm vectors must contribute exactly zero even for arbitrary codes.
         kr[:, 0, :4] = 0
         vr[:, 0, :4] = 0
-        q = rng.normal(size=(count, 24, 256)).astype(np.float16)
+        q = rng.normal(size=(count, HEADS, 256)).astype(np.float16)
         k = rng.normal(size=(count, 4, 256)).astype(np.float16)
         v = rng.normal(size=(count, 4, 256)).astype(np.float16)
         q[0] = 0  # uniform probabilities expose incorrect prefix/suffix weighting
@@ -103,11 +109,13 @@ def main():
         if past == 15:
             q[1] = 65504  # Rotation must not overflow FP16 staging.
         bs = [device(x) for x in (q, k, v, kr, vr)]
-        bs += [Buffer(q.nbytes), Buffer(lib.hip_tq4_prefill_workspace(count))]
-        dq, nk, nv, pk, pv, out, work = bs
+        bs += [Buffer(q.nbytes), Buffer(lib.hip_tq4_prefill_workspace_v2(HEADS, count))]
+        _dq, nk, nv, pk, pv, out, work = bs
 
-        def launch(n=count, p=past, cap=capacity, size=work.size):
-            return lib.hip_tq4_prefill(
+        def launch(n=count, p=past, cap=capacity, size=work.size, buffers=bs):
+            dq, nk, nv, pk, pv, out, work = buffers
+            return lib.hip_tq4_prefill_v2(
+                HEADS,
                 stream,
                 dq.ptr,
                 nk.ptr,
@@ -200,19 +208,19 @@ def main():
             )
         fresh_k.close()
         fresh_v.close()
-        row = dict(
-            frozen_encoder_byte_exact=True,
-            cpu_encoder_code_mismatches=cpu_code_mismatches,
-            past=past,
-            count=count,
-            max_abs=float(np.max(np.abs(actual - expected))),
-            relative_l2=float(
+        row = {
+            "frozen_encoder_byte_exact": True,
+            "cpu_encoder_code_mismatches": cpu_code_mismatches,
+            "past": past,
+            "count": count,
+            "max_abs": float(np.max(np.abs(actual - expected))),
+            "relative_l2": float(
                 np.linalg.norm(actual - expected) / np.linalg.norm(expected)
             ),
-            attention_ms=ms,
-            scratch_bytes=work.size,
-            old_cache_unchanged=True,
-        )
+            "attention_ms": ms,
+            "scratch_bytes": work.size,
+            "old_cache_unchanged": True,
+        }
         records.append(row)
         print(json.dumps(row), flush=True)
         for b in bs:
@@ -224,15 +232,15 @@ def main():
     dest.mkdir(parents=True, exist_ok=True)
     (dest / "kernel.json").write_text(
         json.dumps(
-            dict(
-                status="passed",
-                gate="append_attention_and_frozen_encoder_regression",
-                strict_cpu_encoder_parity_passed=all(
+            {
+                "status": "passed",
+                "gate": "append_attention_and_frozen_encoder_regression",
+                "strict_cpu_encoder_parity_passed": all(
                     x["cpu_encoder_code_mismatches"] == 0 for x in records
                 ),
-                encoder_baseline=baseline_path,
-                cases=records,
-            ),
+                "encoder_baseline": baseline_path,
+                "cases": records,
+            },
             indent=2,
         )
         + "\n"
