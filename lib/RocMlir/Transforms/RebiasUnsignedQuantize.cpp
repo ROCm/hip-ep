@@ -233,6 +233,11 @@ void retypeResult(OpBuilder &builder, Operation *op, const Tree &tree) {
   result.setType(toSignedByte(result.getType()));
 }
 
+// Records that the op's 8-bit values were ui8 before this rewrite.
+void markRebiased(Operation *op) {
+  op->setAttr(kRebiasedFromUnsignedAttr, UnitAttr::get(op->getContext()));
+}
+
 void rewriteTree(const Tree &tree) {
   OpBuilder builder(tree.values.front().getContext());
   for (OpOperand *operand : tree.emptyOperands) {
@@ -246,6 +251,7 @@ void rewriteTree(const Tree &tree) {
     retypeResult(builder, op, tree);
     rebiasZeroPoint(builder, op,
                     cast<QuantizeLinearOp>(op).getZeroPointMutable());
+    markRebiased(op);
   }
   for (Operation *op : tree.qlinearResults) {
     retypeResult(builder, op, tree);
@@ -253,9 +259,11 @@ void rewriteTree(const Tree &tree) {
     rebiasZeroPoint(builder, op,
                     MutableOperandRange(op, zeroPoint->getOperandNumber(), 1));
   }
-  for (Operation *op : tree.dequantizes)
+  for (Operation *op : tree.dequantizes) {
     rebiasZeroPoint(builder, op,
                     cast<DequantizeLinearOp>(op).getZeroPointMutable());
+    markRebiased(op);
+  }
   for (OpOperand *input : tree.qlinearInputs) {
     Operation *op = input->getOwner();
     OpOperand *zeroPoint = getQLinearDataZeroPoint(op);
