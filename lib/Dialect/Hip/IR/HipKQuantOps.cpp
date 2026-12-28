@@ -1462,10 +1462,12 @@ LogicalResult SetRowsOp::verify() {
       failed(mlir::verifyCompatibleShape(destinationType.getShape(),
                                          outputType.getShape())))
     return emitOpError("requires F32 rows [T, W] written into an f16 or f32 "
-                       "state [C, W] of the destination's type");
-  if (rowsType.isDynamicDim(1) || outputType.isDynamicDim(1) ||
-      rowsType.getDimSize(1) != outputType.getDimSize(1))
-    return emitOpError("requires the rows' static width to be the state's");
+                       "state [C, S] of the destination's type");
+  const int64_t offset = getColumnOffset();
+  if (rowsType.isDynamicDim(1) || outputType.isDynamicDim(1) || offset < 0 ||
+      offset + rowsType.getDimSize(1) > outputType.getDimSize(1))
+    return emitOpError("requires the rows' static width within the state's "
+                       "from column_offset");
   if (!(indicesType.getElementType().isInteger(32) ||
         indicesType.getElementType().isInteger(64)) ||
       indicesType.getRank() < 1 || indicesType.getRank() > 2 ||

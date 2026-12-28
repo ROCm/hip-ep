@@ -2691,16 +2691,18 @@ int wrap_gated_delta_net_ggml(RuntimeState *state, const float *query,
 // first_element + n * slot_stride, for n below `snapshots`; the rest of
 // cache_out is `cache`'s cache_elements (nullable: as it is), copied unless
 // it is cache_out.
-// hip.set_rows: F32 rows [tokens, width] into rows indices[t] (index_bytes 4:
-// i32, 8: i64) of the state [capacity, width] (state_bytes 2: f16, 4: f32),
-// `output` `destination` with them written; each made ready first as
+// hip.set_rows: F32 rows [tokens, width] into columns [column_offset,
+// column_offset + width) of rows indices[t] (index_bytes 4: i32, 8: i64) of
+// the state [capacity, state_width] (state_bytes 2: f16, 4: f32), `output`
+// `destination` with them written; each made ready first as
 // hip.head_norm_rope makes it (cos, sin and norm null when not asked for).
 int wrap_set_rows(RuntimeState *state, const float *rows, const void *indices,
                   const void *destination, void *output, int64_t tokens,
                   int64_t width, int64_t capacity, int64_t state_bytes,
                   int64_t index_bytes, const float *cos, const float *sin,
                   const float *norm, int64_t norm_width, float epsilon,
-                  int64_t interleaved, int64_t rope_heads, int64_t rotary_dim);
+                  int64_t interleaved, int64_t rope_heads, int64_t rotary_dim,
+                  int64_t state_width, int64_t column_offset);
 
 // hip.head_norm_rope: F32 rows [tokens, width] head by head: RMS-normalized
 // by `norm` [norm_width] (epsilon) when not null, rotated by cos and sin

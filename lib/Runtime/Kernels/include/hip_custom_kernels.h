@@ -3320,9 +3320,10 @@ HIP_KERNEL_API int hip_hyper_connection_post_mix_norm_quant(
  * rotated as hip_rope_forward rotates - its first rotary_dim values paired,
  * adjacent when `interleaved`, rotary_dim / 2 apart otherwise (a rotated
  * head is the normalized one). hip_ggml_set_rows (GGML's SET_ROWS) writes
- * row t into row indices[t] (i32 or i64 by `index_bytes`) of the f16 or f32
- * (`state_bytes`) state `output` [capacity, width], an index out of
- * [0, capacity) writing nothing; hip_ggml_head_norm_rope writes F32 rows
+ * row t into columns [column_offset, column_offset + width) of row
+ * indices[t] (i32 or i64 by `index_bytes`) of the f16 or f32 (`state_bytes`)
+ * state `output` [capacity, state_width], an index out of [0, capacity)
+ * writing nothing; hip_ggml_head_norm_rope writes F32 rows
  * [tokens, width] times `scale`. */
 HIP_KERNEL_API int hip_ggml_set_rows(void *stream, const float *rows,
                                      const void *indices, int index_bytes,
@@ -3332,7 +3333,8 @@ HIP_KERNEL_API int hip_ggml_set_rows(void *stream, const float *rows,
                                      int state_bytes, int64_t tokens,
                                      int64_t width, int64_t capacity,
                                      int interleaved, int64_t rope_heads,
-                                     int64_t rotary_dim);
+                                     int64_t rotary_dim, int64_t state_width,
+                                     int64_t column_offset);
 HIP_KERNEL_API int hip_ggml_head_norm_rope(void *stream, const float *rows,
                                            const float *cos, const float *sin,
                                            const float *norm,

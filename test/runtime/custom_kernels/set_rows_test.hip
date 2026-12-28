@@ -9,7 +9,8 @@
 // i64 and i32 indices, unrotated and rotated as hip.rope rotates (adjacent
 // pairs and pairs half the rotation apart, a rotation shorter than the
 // head), each head RMS-normalized first or not, an index out of range
-// writing nothing, and rows the state's other rows keep around; and
+// writing nothing, rows the state's other rows keep around, and rows written
+// into columns of wider state rows (a part of a concatenated row); and
 // hip_ggml_head_norm_rope's F32 rows, scaled.
 //
 //===----------------------------------------------------------------------===//
@@ -42,6 +43,8 @@ struct Case {
   int interleaved;
   bool normed = false;
   bool dense = false; // hip_ggml_head_norm_rope, rows in order, scaled
+  // State columns before and after the rows' (set rows only).
+  int64_t leading = 0, trailing = 0;
 };
 
 constexpr float kEpsilon = 1e-6f;
@@ -53,6 +56,7 @@ float rounded(float value, int stateBytes) {
 
 bool run(const Case &c) {
   const int64_t width = c.heads * c.headWidth;
+  const int64_t stateWidth = c.leading + width + c.trailing;
   std::vector<float> rows(static_cast<size_t>(c.tokens * width));
   for (size_t i = 0; i < rows.size(); ++i)
     rows[i] = std::sin(0.37f * static_cast<float>(i)) * 3.0f;
@@ -79,7 +83,7 @@ bool run(const Case &c) {
   const float scale = c.dense ? kScale : 1.0f;
 
   // The state starts as values the write must leave where it does not write.
-  std::vector<float> expected(static_cast<size_t>(c.capacity * width));
+  std::vector<float> expected(static_cast<size_t>(c.capacity * stateWidth));
   for (size_t i = 0; i < expected.size(); ++i)
     expected[i] = rounded(-1.0f - static_cast<float>(i % 7), c.stateBytes);
   std::vector<float> initial = expected;
@@ -99,7 +103,8 @@ bool run(const Case &c) {
         for (int64_t d = 0; d < c.headWidth; ++d)
           x[d] = x[d] * inverse * weight[d];
       }
-      float *y = &expected[(slots[t] * c.heads + h) * c.headWidth];
+      float *y =
+          &expected[slots[t] * stateWidth + c.leading + h * c.headWidth];
       for (int64_t d = 0; d < c.headWidth; ++d)
         y[d] = rounded(x[d] * scale, c.stateBytes);
       for (int64_t p = 0; p < half; ++p) {
@@ -112,7 +117,7 @@ bool run(const Case &c) {
     }
   }
 
-  std::vector<uint8_t> state(static_cast<size_t>(c.capacity * width) *
+  std::vector<uint8_t> state(static_cast<size_t>(c.capacity * stateWidth) *
                              c.stateBytes);
   for (size_t i = 0; i < initial.size(); ++i) {
     if (c.stateBytes == 2) {
@@ -166,7 +171,7 @@ bool run(const Case &c) {
                 dIndices.get(), c.indexBytes, cosArgument, sinArgument,
                 normArgument, c.headWidth, kEpsilon, dState.get(),
                 c.stateBytes, c.tokens, width, c.capacity, c.interleaved,
-                rotated ? c.heads : 1, c.rotary);
+                rotated ? c.heads : 1, c.rotary, stateWidth, c.leading);
   if (status != 0 || !checkHip(hipDeviceSynchronize(), "sync", kTestName) ||
       !checkHip(hipMemcpy(state.data(), dState.get(), state.size(),
                           hipMemcpyDeviceToHost), "D2H", kTestName)) {
@@ -224,6 +229,12 @@ int main() {
       {"query rows: normalized, rotated, scaled", 4, 8, 5, 8, 256, 5, 256, 1,
        true, true},
       {"query rows: normalized, scaled", 4, 8, 2, 16, 64, 2, 0, 0, true, true},
+      // A latent key's row: its normalized part, then its rotated part.
+      {"normalized, a row's leading columns", 2, 8, 4, 1, 512, 16, 0, 0, true,
+       false, 0, 64},
+      {"rotated, a row's trailing columns", 2, 8, 4, 1, 64, 16, 64, 1, false,
+       false, 512, 0},
+      {"columns inside a row", 4, 4, 3, 2, 32, 8, 0, 0, false, false, 8, 24},
   };
   std::printf("%s:\n", kTestName);
   bool passed = true;
