@@ -442,7 +442,6 @@ jobs:
         timeout-minutes: 240
         shell: pwsh
         env:
-          ORTGENAI_ENABLE_AMDGPU_TOKEN_SELECTION: "1"
           ORTGENAI_AMDGPU_TOKEN_SELECTION_DIAGNOSTICS: "1"
         run: |
           $ErrorActionPreference = 'Continue'
@@ -959,7 +958,6 @@ jobs:
         timeout-minutes: 240
         shell: pwsh
         env:
-          ORTGENAI_ENABLE_AMDGPU_TOKEN_SELECTION: "1"
           ORTGENAI_AMDGPU_TOKEN_SELECTION_DIAGNOSTICS: "1"
         run: |
           $ErrorActionPreference = 'Continue'
