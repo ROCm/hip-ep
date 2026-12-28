@@ -256,7 +256,14 @@ caches from attention over a single cache.
    threads; early, `hipep_backend_prepare`), and each code in a JITDylib of
    its own linking against it (`LlvmIrJit::createSharingRuntime`: a code's
    load is its own bitcode's compile, without an optimizing code generator -
-   host code that hands tensors to kernels - not the runtime's again), and run
+   host code that hands tensors to kernels - not the runtime's again). As a
+   split of a graph without state (an encoder's) is found or compiled, a
+   background product of each hipBLASLt type its products by dense weights
+   run - the products the lowering picks by their precisions
+   (`MulMatProducts.h`): f16 or bf16, or f32 for a weight widened - loads
+   hipBLASLt's kernels for it (`BlasWarmup.cpp`), which hipBLASLt would
+   otherwise load in the encoder's first product of the type; closing the
+   library waits for them. The code is run
    through the artifact ABI (`inference_init`, `inference_compute`, the output
    allocator) on the split's tensors where ggml put them - inputs read in
    place, outputs written to their tensors' memory (first to a buffer of the

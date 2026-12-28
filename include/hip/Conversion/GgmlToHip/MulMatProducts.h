@@ -91,6 +91,27 @@ inline MulMatProductPrecision precisionOf(MulMatProduct product) {
   return {kGgmlPrecF32, kGgmlPrecF32};
 }
 
+/// The element type of the hipBLASLt product a product runs for many rows:
+/// an encoder's explicit product, or the runtime's call
+/// (wrap_dense_weight_matmul, a half-precision weight widened for F32). Q8
+/// runs the native kernels, no hipBLASLt product.
+enum class MulMatGemm { None, F32, F16, BF16 };
+
+inline MulMatGemm gemmOf(MulMatProduct product) {
+  switch (product) {
+  case MulMatProduct::F32:
+    return MulMatGemm::F32;
+  case MulMatProduct::ScaledF16:
+  case MulMatProduct::F16:
+    return MulMatGemm::F16;
+  case MulMatProduct::BF16:
+    return MulMatGemm::BF16;
+  case MulMatProduct::Q8:
+    return MulMatGemm::None;
+  }
+  return MulMatGemm::None;
+}
+
 /// Whether `product` keeps what `accumulation` and `activations` ask for.
 inline bool allowsProduct(MulMatProduct product, int32_t accumulation,
                           int32_t activations) {
