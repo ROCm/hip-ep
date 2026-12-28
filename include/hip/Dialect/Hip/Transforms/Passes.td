@@ -1359,9 +1359,9 @@ def ExternalizeConstantsPass
     recorded with source kind `DiskFile`.
 
     With `skip-constant-data`, the same applies to the fc1 / fc2 weights,
-    scales, and bias of a `hip.qmoe` that has no zero points, when each of
-    them is a file-backed carrier whose every use is expert data of a
-    `hip.qmoe`. A `hip.qmoe` gets all of them disk-resident or none, and
+    scales, bias, and zero points of a `hip.qmoe`, when each of them is a
+    file-backed carrier whose every use is expert data of a `hip.qmoe`. A
+    `hip.qmoe` gets all of them disk-resident or none, and
     `hip.qmoe` ops that share such a carrier are decided together.
     `qmoe-expert-offload` set to false keeps every `hip.qmoe` expert table in
     the GPU constants layout.
