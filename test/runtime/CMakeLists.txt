@@ -52,17 +52,20 @@ target_include_directories(test-qmoe-lcnu PRIVATE ${CMAKE_SOURCE_DIR}/lib/Runtim
 add_test(NAME QMoELcnuUnitTest COMMAND test-qmoe-lcnu)
 set_target_properties(test-qmoe-lcnu PROPERTIES FOLDER "runtime-tests")
 
-# Process-wide device-memory ledger. Compiled from the same source that also
-# becomes the native shim in hipdnn-ep-tls, and it needs no HIP: the ledger is
-# pure bookkeeping by design.
+# Native ledger and reclaim registry tests. Both compile without HIP.
+find_package(Threads REQUIRED)
 add_executable(test-residency-budget
     test_residency_budget.cpp
     ${CMAKE_SOURCE_DIR}/lib/Runtime/residency_budget.cpp
+    ${CMAKE_SOURCE_DIR}/lib/Runtime/qmoe_cache_registry.cpp
 )
 target_compile_features(test-residency-budget PRIVATE cxx_std_17)
 target_include_directories(test-residency-budget PRIVATE
     ${CMAKE_SOURCE_DIR}/lib/Runtime
+    ${CMAKE_SOURCE_DIR}/include
 )
+target_compile_definitions(test-residency-budget PRIVATE HIPDNN_EP_RT_NO_EXPORT)
+target_link_libraries(test-residency-budget PRIVATE Threads::Threads)
 add_test(NAME ResidencyBudgetUnitTest COMMAND test-residency-budget)
 set_target_properties(test-residency-budget PROPERTIES FOLDER "runtime-tests")
 
@@ -280,7 +283,6 @@ add_test(NAME FloorRuntimeUnitTest COMMAND test-floor-runtime)
 # The KV mirror (lib/Runtime/real/kv_mirror.cpp) against CPU stand-ins for the
 # HIP calls it makes, defined by the test; kv_mirror_hip/ stands in for
 # <hip/hip_runtime.h> and <hipblaslt/hipblaslt.h>.
-find_package(Threads REQUIRED)
 add_executable(test-kv-mirror
     test_kv_mirror.cpp
     ${CMAKE_SOURCE_DIR}/lib/Runtime/real/kv_mirror.cpp)

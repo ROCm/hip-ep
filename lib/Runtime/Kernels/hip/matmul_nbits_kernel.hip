@@ -7804,11 +7804,15 @@ static hipError_t scratchMalloc(T** ptr, size_t bytes) {
 // Grows a cached scratch buffer to `need` elements. Null when the device is
 // full; the buffer is then empty, so the next call tries again.
 template <typename T>
-static T* ensureScratch(T*& buf, size_t& elems, size_t need) {
+static T* ensureScratch(T*& buf, size_t& elems, size_t need,
+                        hipError_t* status = nullptr) {
+    if (status) *status = hipSuccess;
     if (buf && elems >= need) return buf;
     if (buf) hipFree(buf);
     elems = 0;
-    if (scratchMalloc(&buf, need * sizeof(T)) != hipSuccess) return nullptr;
+    const hipError_t err = scratchMalloc(&buf, need * sizeof(T));
+    if (status) *status = err;
+    if (err != hipSuccess) return nullptr;
     elems = need;
     return buf;
 }
@@ -10886,15 +10890,9 @@ extern "C" void hip_matmul_nbits_convert_scale_fp32_to_fp16(
 
 static _Float16* g_fp32cast_a_buf = nullptr;
 static size_t    g_fp32cast_a_elems = 0;
-static _Float16* ensureFp32CastABuffer(size_t elems) {
-    return ensureScratch(g_fp32cast_a_buf, g_fp32cast_a_elems, elems);
-}
 
 static _Float16* g_fp32cast_c_buf = nullptr;
 static size_t    g_fp32cast_c_elems = 0;
-static _Float16* ensureFp32CastCBuffer(size_t elems) {
-    return ensureScratch(g_fp32cast_c_buf, g_fp32cast_c_elems, elems);
-}
 
 extern "C" int hip_matmul_nbits_with_workspace(
     void* stream,
@@ -10932,12 +10930,19 @@ extern "C" int hip_matmul_nbits_with_workspace(
     const int64_t a_elems = batch_count * M * K;
     const int64_t c_elems = batch_count * M * N;
 
-    _Float16* a_fp16 = ensureFp32CastABuffer(static_cast<size_t>(a_elems));
-    _Float16* c_fp16 = ensureFp32CastCBuffer(static_cast<size_t>(c_elems));
-    if (!a_fp16 || !c_fp16) {
+    hipError_t cast_alloc = hipSuccess;
+    _Float16* a_fp16 = ensureScratch(g_fp32cast_a_buf, g_fp32cast_a_elems,
+                                    static_cast<size_t>(a_elems), &cast_alloc);
+    _Float16* c_fp16 = a_fp16
+        ? ensureScratch(g_fp32cast_c_buf, g_fp32cast_c_elems,
+                        static_cast<size_t>(c_elems), &cast_alloc)
+        : nullptr;
+    if (!c_fp16) {
+      if (cast_alloc == hipSuccess) cast_alloc = hipErrorInvalidValue;
       fprintf(stderr,
-              "[custom_kernels] hip_matmul_nbits: fp32 cast scratch alloc failed\n");
-      return -1;
+              "[custom_kernels] hip_matmul_nbits: fp32 cast scratch alloc failed: %s\n",
+              hipGetErrorString(cast_alloc));
+      return static_cast<int>(cast_alloc);
     }
 
     launchCastFp32ToFp16(cast_stream, static_cast<const float*>(A), a_fp16, a_elems);

@@ -389,15 +389,13 @@ void *ORT_API_CALL HipGpuAllocator::AllocImpl(OrtAllocator *this_,
     return DriverAlloc(&ptr, alloc_size, self->device_only_);
   };
   hipError_t err = allocate();
-  if (err != hipSuccess) {
-    // The large pool may be sitting on pinned pages this allocation could use,
-    // and failing while holding reclaimable memory would be worse than not
-    // pooling at all.
+  if (err == hipErrorOutOfMemory) {
+    // Try returning idle buffers to the driver before reclaiming expert pools.
     std::vector<void *> drained;
     {
       std::lock_guard<std::mutex> lk(self->pool_mutex_);
       self->DrainLarge(drained);
-      if (err == hipErrorOutOfMemory && self->device_only_) {
+      if (self->device_only_) {
         for (auto &list : self->free_lists_) {
           for (void *buffer : list) {
             drained.push_back(buffer);
@@ -408,11 +406,12 @@ void *ORT_API_CALL HipGpuAllocator::AllocImpl(OrtAllocator *this_,
       }
     }
     if (!drained.empty()) {
+      (void)hipGetLastError();
       ReleaseToDriver(drained, device, self->device_only_);
       err = allocate();
     }
     // A grown capacity's headroom is optional; the request itself may fit.
-    if (err != hipSuccess && alloc_size > size && cls < 0) {
+    if (err == hipErrorOutOfMemory && alloc_size > size && cls < 0) {
       (void)hipGetLastError();
       alloc_size = size;
       err = allocate();

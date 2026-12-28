@@ -271,7 +271,8 @@ bool hipdnn_ep_state_reserve_device_bytes(RuntimeState *state, size_t bytes) {
     return true;
   auto reserve = [bytes] { return hipdnn_ep_residency_budget_reserve(bytes); };
   const int result = hipdnn_ep::retryOnOom(
-      reserve(), -1, bytes, reserve,
+      reserve(), static_cast<int>(HIPDNN_EP_RESIDENCY_SHORTFALL), bytes,
+      reserve,
       [state](size_t missing) { return reclaim_device_bytes(state, missing); });
   if (result != 0)
     log_device_budget_exhausted(state, bytes);
@@ -321,10 +322,10 @@ static hipError_t state_device_alloc(RuntimeState *state, void **ptr,
       return hipSuccess;
     }
   }
-  bool budget_denied = false;
+  int reservation = 0;
   auto allocate = [&] {
-    budget_denied = hipdnn_ep_residency_budget_reserve(size) != 0;
-    if (budget_denied)
+    reservation = hipdnn_ep_residency_budget_reserve(size);
+    if (reservation != 0)
       return hipErrorOutOfMemory;
     const auto err = hipMalloc(ptr, size);
     if (err != hipSuccess) {
@@ -336,11 +337,15 @@ static hipError_t state_device_alloc(RuntimeState *state, void **ptr,
   };
   const auto err = hipdnn_ep::retryOnOom(
       allocate(), hipErrorOutOfMemory, size, allocate,
-      [state](size_t missing) { return reclaim_device_bytes(state, missing); },
+      [&](size_t missing) -> size_t {
+        if (reservation == HIPDNN_EP_RESIDENCY_REQUEST_TOO_LARGE)
+          return 0;
+        return reclaim_device_bytes(state, missing);
+      },
       may_reclaim);
   if (err != hipSuccess) {
     *ptr = nullptr;
-    if (budget_denied && may_reclaim)
+    if (reservation != 0 && may_reclaim)
       log_device_budget_exhausted(state, size);
     return err;
   }
@@ -2264,54 +2269,52 @@ size_t hipdnn_ep_state_get_workspace_size(RuntimeState *state) {
   return state ? state->workspace_size : 0;
 }
 
+static hipError_t grow_scratch(RuntimeState *state, void *&scratch,
+                               size_t &capacity, size_t needed_size,
+                               bool may_reclaim) {
+  // Amortize growth for callers that need a little more scratch each step.
+  size_t alloc_size = std::max(needed_size, capacity + capacity / 2);
+  auto release_old = [&] {
+    if (!scratch)
+      return;
+    if (state->stream)
+      HIP_CLEANUP(hipStreamSynchronize(state->stream));
+    HIP_CLEANUP(hipdnn_ep_state_device_free(state, scratch));
+    scratch = nullptr;
+    capacity = 0;
+  };
+
+  // Required growth can reuse the old buffer's capacity. An optional probe
+  // keeps the old buffer if it can't allocate a replacement.
+  if (may_reclaim)
+    release_old();
+  void *replacement = nullptr;
+  // The growth headroom is optional, so only the exact size may release an
+  // expert pool.
+  hipError_t err = state_device_alloc(state, &replacement, alloc_size,
+                                      may_reclaim && alloc_size == needed_size);
+  if (err == hipErrorOutOfMemory && alloc_size > needed_size) {
+    alloc_size = needed_size;
+    err = state_device_alloc(state, &replacement, alloc_size, may_reclaim);
+  }
+  if (err == hipSuccess) {
+    release_old();
+    scratch = replacement;
+    capacity = alloc_size;
+  }
+  return err;
+}
+
 static int ensure_workspace(RuntimeState *state, size_t needed_size,
                             bool may_reclaim) {
   if (!state)
     return -1;
-  if (needed_size == 0)
-    return 0;
   if (state->workspace_size >= needed_size)
     return 0;
 
-  // Amortize growth: when enlarging an existing workspace, round the new
-  // size up to at least 1.5x the current buffer. Callers whose request
-  // size grows monotonically by a small increment per inference (e.g. the
-  // GQA decode path, which sizes S buffers to B*H*total_seq and adds B*H
-  // elements per token) would otherwise trigger a hipStreamSynchronize +
-  // hipFree + hipMalloc cycle on every decode step; with the 1.5x factor
-  // that drops to O(log N) reallocations over the whole generation.
-  // Cold-start (no existing workspace) keeps the exact requested size so
-  // warmup doesn't silently double large initial allocations.
-  size_t alloc_size = needed_size;
-  if (state->workspace_size > 0) {
-    size_t grown = state->workspace_size + state->workspace_size / 2; // 1.5x
-    if (grown > alloc_size)
-      alloc_size = grown;
-  }
-
-  // Grow: free old, allocate new.
-  // Sync the stream first to ensure no in-flight kernel is still using the
-  // old workspace buffer (prevents use-after-free on async GPU execution).
-  if (state->workspace) {
-    if (state->stream) {
-      HIP_CLEANUP(hipStreamSynchronize(state->stream));
-    }
-    HIP_CLEANUP(hipdnn_ep_state_device_free(state, state->workspace));
-    state->workspace = nullptr;
-    state->workspace_size = 0;
-  }
-
-  // The growth headroom is optional, so only the exact size may release an
-  // expert pool.
-  hipError_t err = state_device_alloc(state, &state->workspace, alloc_size,
-                                      may_reclaim && alloc_size == needed_size);
-  if (err != hipSuccess && alloc_size > needed_size) {
-    (void)hipGetLastError();
-    alloc_size = needed_size;
-    err = state_device_alloc(state, &state->workspace, alloc_size, may_reclaim);
-  }
+  const auto err = grow_scratch(state, state->workspace, state->workspace_size,
+                                needed_size, may_reclaim);
   if (err != hipSuccess) {
-    state->workspace = nullptr;
     if (!may_reclaim)
       return -1;
     state->workspace_unmet = err == hipErrorOutOfMemory ? needed_size : 0;
@@ -2319,16 +2322,15 @@ static int ensure_workspace(RuntimeState *state, size_t needed_size,
     if (!state->qmoe_expert_cache_busy || !state->workspace_unmet)
       fprintf(
           stderr,
-          "hipdnn_ep_state_ensure_workspace: hipMalloc failed for %zu bytes\n",
-          alloc_size);
+          "hipdnn_ep_state_ensure_workspace: allocation failed for %zu bytes\n",
+          needed_size);
     return -1;
   }
 
-  state->workspace_size = alloc_size;
   state->workspace_unmet = 0;
   RUNTIME_DEBUG_LOG(
       "[workspace] Allocated shared workspace: %zu bytes (requested %zu)\n",
-      alloc_size, needed_size);
+      state->workspace_size, needed_size);
   return 0;
 }
 
@@ -2738,39 +2740,23 @@ void *hipdnn_ep_state_get_matmul_group_scratch(RuntimeState *state) {
 }
 
 int hipdnn_ep_state_ensure_matmul_group_scratch(RuntimeState *state,
-                                                size_t needed_size) {
+                                                size_t needed_size,
+                                                bool may_reclaim) {
   if (!state)
     return -1;
   if (needed_size == 0 || state->matmul_group_scratch_size >= needed_size)
     return 0;
 
-  size_t alloc_size = needed_size;
-  if (state->matmul_group_scratch_size > 0) {
-    size_t grown =
-        state->matmul_group_scratch_size + state->matmul_group_scratch_size / 2;
-    if (grown > alloc_size)
-      alloc_size = grown;
-  }
-
-  if (state->matmul_group_scratch) {
-    if (state->stream) {
-      hipStreamSynchronize(state->stream);
-    }
-    HIP_CLEANUP(
-        hipdnn_ep_state_device_free(state, state->matmul_group_scratch));
-    state->matmul_group_scratch = nullptr;
-    state->matmul_group_scratch_size = 0;
-  }
-
-  if (hipdnn_ep_state_device_alloc(state, &state->matmul_group_scratch,
-                                   alloc_size) != hipSuccess) {
-    fprintf(stderr,
-            "hipdnn_ep_state_ensure_matmul_group_scratch: hipMalloc failed for "
-            "%zu bytes\n",
-            alloc_size);
+  if (grow_scratch(state, state->matmul_group_scratch,
+                   state->matmul_group_scratch_size, needed_size,
+                   may_reclaim) != hipSuccess) {
+    if (may_reclaim)
+      fprintf(stderr,
+              "hipdnn_ep_state_ensure_matmul_group_scratch: allocation "
+              "failed for %zu bytes\n",
+              needed_size);
     return -1;
   }
-  state->matmul_group_scratch_size = alloc_size;
   return 0;
 }
 

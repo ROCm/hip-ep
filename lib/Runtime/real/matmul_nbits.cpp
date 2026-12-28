@@ -434,7 +434,7 @@ uint64_t prefill_shape_key(int64_t M, int64_t N, int64_t K) {
 int matmul_nbits_prefill_hipblaslt(MatmulNbitsState *mst, RuntimeState *state,
                                    const void *A, const void *Bfp16,
                                    const void *bias, void *Y, int64_t M,
-                                   int64_t N, int64_t K) {
+                                   int64_t N, int64_t K, bool optional) {
   hipblasLtHandle_t handle =
       static_cast<hipblasLtHandle_t>(hipdnn_ep_state_get_hipblas_handle(state));
   hipStream_t stream =
@@ -604,7 +604,9 @@ int matmul_nbits_prefill_hipblaslt(MatmulNbitsState *mst, RuntimeState *state,
 
   ws_size = have_algo ? chosen.ws : 0;
   if (ws_size > 0) {
-    if (hipdnn_ep_state_ensure_workspace(state, ws_size) != 0) {
+    const int rc = optional ? hipdnn_ep_state_try_workspace(state, ws_size)
+                            : hipdnn_ep_state_ensure_workspace(state, ws_size);
+    if (rc != 0) {
       result = -1;
       goto cleanup;
     }
@@ -909,7 +911,7 @@ int run_matmul_nbits(RuntimeState *state, int op_state_slot, const void *A,
   // ALU-bound at ~2.5x the per-byte cost of the single-row kernel. Here the
   // nibble split is two mask instructions shared by every row in the tile.
   // All other shapes fall through to hip_matmul_nbits.
-  if (hipdnn_ep_matmul_dp4a_enabled() && M >= 1 &&
+  if (!optional && hipdnn_ep_matmul_dp4a_enabled() && M >= 1 &&
       M <= hipdnn_ep_matmul_dp4a_max_m() && batch_count == 1 && bits == 4 &&
       block_size > 0 && (K % 32 == 0) && elem_size == 2 &&
       (!zero_points || (zp_elem_size == 1 && pre_zp_u8) || zp_elem_size == 2)) {
@@ -971,7 +973,7 @@ int run_matmul_nbits(RuntimeState *state, int op_state_slot, const void *A,
             static_cast<int>(K), static_cast<int>(block_size));
         if (b_fp16) {
           result = matmul_nbits_prefill_hipblaslt(mst, state, A, b_fp16, bias,
-                                                  output, M, N, K);
+                                                  output, M, N, K, optional);
           goto cleanup;
         }
       }
@@ -1049,8 +1051,10 @@ int run_matmul_nbits(RuntimeState *state, int op_state_slot, const void *A,
         stream, A, B, scales, zero_points, bias, output, M, N, K, batch_count,
         bits, block_size, elem_size, zp_elem_size, pre_zp_u8, pre_zp_fp16,
         &workspace);
-    if (rc == hipErrorOutOfMemory && !optional)
-      hipdnn_ep_state_set_error_flag(state, HIPDNN_EP_ERR_GPU_ALLOC_FAILED);
+    if (rc != hipSuccess && !optional)
+      hipdnn_ep_state_set_error_flag(state, rc == hipErrorOutOfMemory
+                                                ? HIPDNN_EP_ERR_GPU_ALLOC_FAILED
+                                                : rc);
     HIP_CHECK(rc);
   }
 
@@ -1250,7 +1254,8 @@ int wrap_matmul_nbits_group(
         const int64_t n = Ns[s] + Ns[s + 1];
         void *both = nullptr;
         if (hipdnn_ep_state_ensure_matmul_group_scratch(
-                state, static_cast<size_t>(M * n * elem_size)) == 0)
+                state, static_cast<size_t>(M * n * elem_size),
+                /*may_reclaim=*/false) == 0)
           both = hipdnn_ep_state_get_matmul_group_scratch(state);
         if (both &&
             run_matmul_nbits(state, op_state_slot, A, Bs[s], Ss[s], nullptr,
@@ -1280,7 +1285,7 @@ int wrap_matmul_nbits_group(
   // place, so only the up projection needs scratch.
   const int64_t n = batch_count * M * N0;
   if (hipdnn_ep_state_ensure_matmul_group_scratch(
-          state, static_cast<size_t>(n) * 2) != 0)
+          state, static_cast<size_t>(n) * 2, /*may_reclaim=*/true) != 0)
     return -1;
   void *up = hipdnn_ep_state_get_matmul_group_scratch(state);
   void *proj[2] = {out0, up};

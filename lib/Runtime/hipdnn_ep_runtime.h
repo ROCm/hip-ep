@@ -468,11 +468,12 @@ int hipdnn_ep_state_ensure_matmul_dp4a_scratch(RuntimeState *state,
                                                size_t needed_size);
 
 // Per-session scratch for hip.matmul_nbits_group's multi-row SiLU path (the
-// up projection before it is combined with the gate). Same policy as the dp4a
-// scratch above.
+// up projection before it is combined with the gate). Optional merged
+// projections pass may_reclaim=0 so a failed probe leaves experts in place.
 void *hipdnn_ep_state_get_matmul_group_scratch(RuntimeState *state);
 int hipdnn_ep_state_ensure_matmul_group_scratch(RuntimeState *state,
-                                                size_t needed_size);
+                                                size_t needed_size,
+                                                bool may_reclaim);
 
 // Per-session scratch for split-row ReduceSum/ReduceMean (fp32 partial sums).
 // Same policy as the scratch buffers above: grown on demand, never shrunk,
