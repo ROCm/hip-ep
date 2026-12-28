@@ -7,6 +7,7 @@
 #include "hip/Compiler/PluginRegistry.h"
 #include "hip/Compiler/RocMlir/RocMlirArtifactTarget.h"
 #include "hip/Dialect/Hip/IR/HipDialect.h"
+#include "hip/Dialect/Hip/Transforms/DefaultFlowWinogradParams.h"
 #include "hip/Dialect/Hip/Transforms/Passes.h"
 #include "hip/Dialect/Hip/Transforms/Pipelines.h"
 #include "hip/InitAllPasses.h"
@@ -318,6 +319,21 @@ bool winogradRequested(llvm::StringRef arch) {
 }
 
 #endif
+
+// The default flow has no compile-time device query, so its Winograd is
+// opt-in: HIPDNN_EP_WINOGRAD set and on. The kernels exist for gfx1151,
+// gfx117x and the gfx12 family (the latter two untested); set it on another
+// GPU and the first Winograd launch fails. See "Default flow" in
+// docs/design/winograd-conv.md.
+bool defaultFlowWinogradRequested() {
+  return hip_env_is_on("HIPDNN_EP_WINOGRAD");
+}
+
+// Use the gate fitted to the default flow unless explicitly overridden.
+std::string defaultFlowWinogradGate() {
+  std::string gate = hip_get_env("HIPDNN_EP_WINOGRAD_GATE");
+  return gate.empty() ? std::string("default") : gate;
+}
 } // namespace
 
 RocMlirSettings
@@ -417,9 +433,16 @@ std::string rocMlirArtifactTargetFor(const RocMlirSettings &settings,
   (void)settings;
   (void)numCU;
 #endif
+  // The default flow's opt-in Winograd changes which convs run as
+  // hip.winograd_conv, and the gate which ones, so it is a different
+  // artifact too.
+  std::string target;
+  if (defaultFlowWinogradRequested())
+    target = "hip+winograd=" + defaultFlowWinogradGate() +
+             "+fit=" + mlir::hip::kDefaultWinogradFit;
   if (!demoteF64Enabled())
-    return "+no-demote-f64";
-  return "";
+    target += "+no-demote-f64";
+  return target;
 }
 
 std::string rocMlirArtifactTarget(const RocMlirSettings &settings) {
@@ -1052,6 +1075,20 @@ bool CompilerDriver::runMLIRPasses(
 #endif
   } else {
     tailOpts.demoteF64 = demoteF64Enabled();
+    // HIPDNN_EP_WINOGRAD=1: the gated fp16 3x3 convs run as the
+    // ahead-of-time Winograd kernels (opt-in on this flow).
+    // HIPDNN_EP_WINOGRAD_VERBOSE=1 prints each conv's configuration.
+    if (defaultFlowWinogradRequested()) {
+      const std::string gate = defaultFlowWinogradGate();
+      if (!mlir::hip::isValidDefaultWinogradGate(gate)) {
+        error_message = "invalid HIPDNN_EP_WINOGRAD_GATE='" + gate +
+                        "' (expected default or none)";
+        return false;
+      }
+      tailOpts.winograd = true;
+      tailOpts.winogradGate = gate;
+      tailOpts.winogradLog = hip_env_is_on("HIPDNN_EP_WINOGRAD_VERBOSE");
+    }
     mlir::hip::buildOnnxToHipPipeline(pm, tailOpts, fileSystem_);
 
     mlir::hip::HipToLLVMPipelineOptions hipToLlvmOpts;

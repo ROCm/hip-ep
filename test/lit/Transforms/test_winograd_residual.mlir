@@ -30,14 +30,20 @@
 // 13c. sliced_and_read - one slice reader and one other reader: Winograd
 // 14. steep_leaky    - a LeakyRelu slope above 1 is not max(s, s * alpha): it
 //                      stays its own op, before or after the add
-// The second RUN line turns the residual fusion off.
+// Run both flows with and without residual fusion.
 // ============================================================================
 
 // RUN: hip-mlir-opt %s --split-input-file --hip-winograd-conv | FileCheck %s
 // RUN: hip-mlir-opt %s --split-input-file --hip-winograd-conv=fuse-residual=false | FileCheck %s --check-prefix=OFF
+// RUN: hip-mlir-opt %s --split-input-file --hip-default-winograd-conv | FileCheck %s --check-prefix=DEFAULT
+// RUN: hip-mlir-opt %s --split-input-file --hip-default-winograd-conv=fuse-residual=false | FileCheck %s --check-prefix=NOFUSE
 
 // OFF-NOT: ) residual(
 
+// NOFUSE-LABEL: func.func @add(
+// NOFUSE: hip.winograd_conv
+// NOFUSE-NOT: residual(
+// NOFUSE: hip.add(
 // CHECK-LABEL: func.func @add
 // CHECK-NOT: hip.add
 // CHECK: %[[Y:.*]] = hip.winograd_conv(%{{.*}}) ins(%{{.*}}, %{{.*}}, %{{.*}} : tensor<1x64x32x32xf16>, tensor<64x64x3x3xf16>, tensor<64xf16>) residual(%{{.*}} : tensor<1x64x32x32xf16>) outs(%{{.*}} : tensor<1x64x32x32xf16>) : tensor<1x64x32x32xf16>
@@ -53,6 +59,31 @@ func.func @add(%ctx: !hip.context, %x: tensor<1x64x32x32xf16>, %r: tensor<1x64x3
   %ey = tensor.empty() : tensor<1x64x32x32xf16>
   %y = hip.add(%ctx) ins(%c, %r : tensor<1x64x32x32xf16>, tensor<1x64x32x32xf16>) outs(%ey : tensor<1x64x32x32xf16>) -> tensor<1x64x32x32xf16>
   return %y : tensor<1x64x32x32xf16>
+}
+
+// -----
+
+// N*C*K = 1504000 selects eight waves, but C % 16 != 0 requires the
+// four-wave instance when the add is fused.
+// DEFAULT-LABEL: func.func @residual_wave_fallback
+// DEFAULT: hip.winograd_conv
+// DEFAULT-SAME: residual(
+// DEFAULT-SAME: waves = 4 : i64
+// NOFUSE-LABEL: func.func @residual_wave_fallback
+// NOFUSE: hip.winograd_conv
+// NOFUSE-SAME: waves = 8 : i64
+// NOFUSE: hip.add(
+func.func @residual_wave_fallback(%ctx: !hip.context, %x: tensor<47x1000x8x10xf16>,
+                                  %r: tensor<47x32x8x10xf16>) -> tensor<47x32x8x10xf16> {
+  %w = hip.constant {value = dense<0.5> : tensor<32x1000x3x3xf16>} : tensor<32x1000x3x3xf16>
+  %b = hip.constant {value = dense<1.0> : tensor<32xf16>} : tensor<32xf16>
+  %i = tensor.empty() : tensor<47x32x8x10xf16>
+  %c = hip.conv(%ctx) ins(%x, %w, %b : tensor<47x1000x8x10xf16>, tensor<32x1000x3x3xf16>, tensor<32xf16>)
+      outs(%i : tensor<47x32x8x10xf16>) {kernel_shape = [3, 3], strides = [1, 1],
+      pads = [1, 1, 1, 1], dilations = [1, 1], group = 1 : i64} : tensor<47x32x8x10xf16>
+  %e = tensor.empty() : tensor<47x32x8x10xf16>
+  %y = hip.add(%ctx) ins(%c, %r : tensor<47x32x8x10xf16>, tensor<47x32x8x10xf16>) outs(%e : tensor<47x32x8x10xf16>) -> tensor<47x32x8x10xf16>
+  return %y : tensor<47x32x8x10xf16>
 }
 
 // -----
@@ -120,6 +151,12 @@ func.func @add_leaky(%ctx: !hip.context, %x: tensor<1x64x32x32xf16>, %r: tensor<
 // -----
 
 // The RRDB tail: 0.2 * leaky(conv) + r. The scale is the f16 value of 0.2.
+// DEFAULT-LABEL: func.func @scale_add
+// DEFAULT-NOT: hip.mul
+// DEFAULT-NOT: hip.add
+// DEFAULT: hip.winograd_conv({{.*}}) residual(
+// DEFAULT-SAME: activation = "leaky_relu"
+// DEFAULT-SAME: post_scale = 0.199951171875 : f64
 // CHECK-LABEL: func.func @scale_add
 // CHECK-NOT: hip.mul
 // CHECK-NOT: hip.add
@@ -283,6 +320,10 @@ func.func @two_convs(%ctx: !hip.context, %x: tensor<1x64x32x32xf16>, %r: tensor<
 
 // A residual that is a transpose (a view the rocMLIR kernel reads in place)
 // stays an add.
+// DEFAULT-LABEL: func.func @view_residual
+// DEFAULT: hip.winograd_conv
+// DEFAULT-NOT: residual(
+// DEFAULT: hip.add
 // CHECK-LABEL: func.func @view_residual
 // CHECK: hip.winograd_conv
 // CHECK-NOT: residual
@@ -371,6 +412,10 @@ func.func @sliced_group_relu(%ctx: !hip.context, %x: tensor<1x64x32x32xf16>)
 // -----
 
 // Relu then a scale before the slices: both are pointwise, still a group.
+// DEFAULT-LABEL: func.func @sliced_group_chain
+// DEFAULT: hip.winograd_conv
+// DEFAULT-SAME: activation = "relu"
+// DEFAULT: tensor.extract_slice
 // CHECK-LABEL: func.func @sliced_group_chain
 // CHECK-NOT: hip.winograd_conv
 // CHECK: hip.conv
@@ -436,6 +481,10 @@ func.func @sliced_and_read(%ctx: !hip.context, %x: tensor<1x64x32x32xf16>)
 
 // -----
 
+// DEFAULT-LABEL: func.func @steep_leaky
+// DEFAULT: %[[CONV:.*]] = hip.winograd_conv
+// DEFAULT-NOT: activation =
+// DEFAULT: hip.leaky_relu(%{{.*}}) ins(%[[CONV]] :
 // CHECK-LABEL: func.func @steep_leaky
 // CHECK: %[[C:.*]] = hip.winograd_conv
 // CHECK-NOT: activation

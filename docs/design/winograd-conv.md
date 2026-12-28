@@ -20,7 +20,35 @@ on gfx1201 and validated by hand on gfx1200 and gfx1201. CI runs the kernel
 unit test on gfx1151 only; on gfx1170, gfx1200 and gfx1201 it is run by hand.
 `HIPDNN_EP_WINOGRAD=0` turns it off.
 
-## Pipeline
+Both passes use `WinogradRewrite` to check kernel and buffer requirements
+and match activation and residual tails. Each pass decides which inputs and
+layouts to accept, applies its own profitability gate and rewrites the graph.
+
+## Default flow
+
+Without rocMLIR, only an explicit `HIPDNN_EP_WINOGRAD=1` enables
+`hip-default-winograd-conv`. The default flow has no device query: only
+enable it on a GPU with instances, or the first launch fails. Its single
+fit was measured on gfx1151. It runs after batch-norm folding and before
+constant externalization, configures each new op and its input guard there,
+and shares the guard pass, lowering and kernels below. Resize is a separate
+producer. This path uses NCHW, not layout promotion, view reads or odd-class.
+The default gate does not model the cost of materializing a packed, guarded
+input from a transpose, reshape or slice, so it leaves these inputs alone.
+Slice-only consumers do not disqualify a conv: this flow does not merge
+sibling convolutions.
+
+`HIPDNN_EP_WINOGRAD_GATE=default` (also when unset) keeps direct convolution
+when both channel counts are at least 1024 and
+`N * ceil(H / 2) * ceil(W / 2) < 128`. `none` skips profitability only.
+Other values, including `rocmlir`, fail compilation before the default
+pipeline is built. The standalone pass also rejects invalid gates.
+The fit requests eight waves at `N * C * K >= 1500000`, four otherwise,
+subject to residual instance availability. `HIPDNN_EP_WINOGRAD_VERBOSE=1`
+logs distinct configurations per function. The target includes the gate
+and fit even with `none`, since the instance choice still depends on the fit.
+
+## rocMLIR pipeline
 
 1. `hip-winograd-conv` (first in the rocMLIR fusion passes) rewrites an
    eligible `hip.conv`, with the activation and residual tail that alone
@@ -182,6 +210,8 @@ The filter store has the same kind of overrun: it is read 8 channels per b128
 load, so when C is not a multiple of 8 the last loads run past its end. The
 kernel widens the filter descriptor by `HIP_WINOGRAD_FILTER_SLACK_BYTES` (16),
 and the store ends with that many bytes, which the filter transform zeroes.
+Both passes check that the linear T store, including the slack, fits in
+the signed 32-bit byte range (`24 * K * C + 16` bytes).
 
 ## Eligibility, gate and rule
 
@@ -300,7 +330,7 @@ finite number.
 The epilogue follows ONNX on non-finite accumulators: a NaN stays NaN, ReLU
 of `+inf` is `+inf` and ReLU of `-inf` is 0.
 
-## Environment
+## rocMLIR environment
 
 | Variable | Effect |
 |---|---|
@@ -328,10 +358,12 @@ No switch forces an instance; the tests reach each one through the shape.
   runs the residual instance. One shape with more than 65535 tile groups
   continues the launch grid in z. Each case asserts the configuration in the
   compiled IR.
-  The module runs unless `HIPDNN_EP_WINOGRAD` is off; a case that needs a
-  Winograd conv skips when the compiled IR has none (a GPU without the
-  kernels), and fails instead when the variable is set on or `ROCK_ARCH`
-  names gfx1151.
+  On the rocMLIR path, the module runs unless `HIPDNN_EP_WINOGRAD` is
+  explicitly off. On the default path, it requires Winograd to be explicitly
+  enabled (e.g. `HIPDNN_EP_WINOGRAD=1`) and also tests a materialized Resize
+  input. A case that needs a Winograd conv skips when the compiled IR has
+  none (a GPU without the kernels), and fails instead when the variable is
+  set on or `ROCK_ARCH` names gfx1151.
 - LIT: `--hip-winograd-conv=fuse-residual=false` leaves the residual tail as
   separate ops (`test/lit/Transforms/test_winograd_residual.mlir`); the
   lowering test writes the configuration and `shape_class` on the op
@@ -344,4 +376,3 @@ No switch forces an instance; the tests reach each one through the shape.
   second residual level, a tail of a conv outside the class): they stay
   separate ops after the `hip.winograd_conv`.
 - An activation on the conv input (prologue).
-- The default (non-rocMLIR) pipeline.

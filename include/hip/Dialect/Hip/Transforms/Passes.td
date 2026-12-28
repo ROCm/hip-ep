@@ -345,6 +345,26 @@ def DecomposeConvTransposePass
   ];
 }
 
+def DefaultFlowWinogradConvPass
+    : Pass<"hip-default-winograd-conv", "mlir::func::FuncOp"> {
+  let summary = "Select and configure default-flow fp16 Winograd convolutions";
+  let description = [{
+    Rewrite eligible static NCHW 3x3 convolutions with a constant filter,
+    including those reading a materialized resize. Configure the instance
+    and input guard before bufferization. The none gate bypasses only the
+    profitability check.
+  }];
+  let options = [
+    Option<"fuseResidual", "fuse-residual", "bool", "true",
+           "Fuse an eligible residual tail">,
+    Option<"gate", "gate", "std::string", "\"default\"",
+           "Default flow profitability gate: default or none">,
+    Option<"logConfigs", "log-configs", "bool", "false",
+           "Log each distinct Winograd configuration">
+  ];
+  let dependentDialects = ["mlir::hip::HipDialect"];
+}
+
 def RecognizeNearestUpsamplePass
     : Pass<"hip-recognize-nearest-upsample", "mlir::func::FuncOp"> {
   let summary = "Replace a nearest upsample written as reshapes, broadcasts "

@@ -18,6 +18,13 @@ target_include_directories(test-pool-domain-policy PRIVATE
 target_link_libraries(test-pool-domain-policy PRIVATE mlir_compilation_proto)
 add_test(NAME PoolDomainPolicyUnit COMMAND test-pool-domain-policy)
 
+add_executable(test-default-winograd test_default_winograd.cpp)
+target_compile_features(test-default-winograd PRIVATE cxx_std_17)
+target_include_directories(test-default-winograd PRIVATE
+  ${CMAKE_SOURCE_DIR}/include
+)
+add_test(NAME DefaultWinogradUnit COMMAND test-default-winograd)
+
 # Downstream projects can use a legacy .td path as the main mlir-tblgen input.
 # A forwarding include alone exits successfully but emits no C++ interface.
 set(hip_build_includes "${PROJECT_BINARY_DIR}/include")

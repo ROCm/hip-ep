@@ -26,7 +26,14 @@
 // ============================================================================
 
 // RUN: hip-mlir-opt %s --split-input-file --hip-winograd-conv | FileCheck %s
+// RUN: hip-mlir-opt %s --split-input-file --hip-default-winograd-conv="gate=none" | FileCheck %s --check-prefix=DEFAULT
+// RUN: hip-mlir-opt %s --split-input-file --hip-winograd-conv="layout-params=gfx1201 channels-last-gate=true" | FileCheck %s --check-prefix=GFX1201
 
+// DEFAULT-LABEL: func.func @leaky_relu
+// DEFAULT: hip.winograd_conv
+// DEFAULT-SAME: activation = "leaky_relu"
+// DEFAULT-NOT: hip.leaky_relu
+// DEFAULT: return
 // CHECK-LABEL: func.func @leaky_relu
 // CHECK-NOT: hip.conv
 // CHECK-NOT: hip.leaky_relu
@@ -49,6 +56,11 @@ func.func @leaky_relu(%ctx: !hip.context, %x: tensor<1x64x72x84xf16>)
 
 // -----
 
+// DEFAULT-LABEL: func.func @relu
+// DEFAULT: hip.winograd_conv
+// DEFAULT-SAME: activation = "relu"
+// DEFAULT-NOT: hip.max
+// DEFAULT: return
 // CHECK-LABEL: func.func @relu
 // CHECK-NOT: hip.max
 // CHECK: hip.winograd_conv(%{{.*}}) ins(%{{.*}}, %{{.*}} : tensor<1x32x64x64xf16>, tensor<32x32x3x3xf16>) outs(%{{.*}} : tensor<1x32x64x64xf16>) {activation = "relu"
@@ -191,6 +203,9 @@ func.func @big_small(%ctx: !hip.context, %x: tensor<1x512x16x16xf16>)
 
 // -----
 
+// DEFAULT-LABEL: func.func @view_input
+// DEFAULT-NOT: hip.winograd_conv
+// DEFAULT: hip.conv(
 // CHECK-LABEL: func.func @view_input
 // CHECK-NOT: hip.winograd_conv
 // CHECK: hip.conv
@@ -210,6 +225,43 @@ func.func @view_input(%ctx: !hip.context, %x: tensor<1x32x32x48xf16>)
 
 // -----
 
+// DEFAULT-LABEL: func.func @reshape_input
+// DEFAULT-NOT: hip.winograd_conv
+// DEFAULT: hip.conv(
+func.func @reshape_input(%ctx: !hip.context, %x: tensor<1x3x16x32x32xf16>)
+    -> tensor<1x48x32x32xf16> {
+  %v = tensor.collapse_shape %x [[0], [1, 2], [3], [4]]
+      : tensor<1x3x16x32x32xf16> into tensor<1x48x32x32xf16>
+  %w = hip.constant {value = dense<0.5> : tensor<48x48x3x3xf16>} : tensor<48x48x3x3xf16>
+  %i = tensor.empty() : tensor<1x48x32x32xf16>
+  %c = hip.conv(%ctx) ins(%v, %w : tensor<1x48x32x32xf16>, tensor<48x48x3x3xf16>)
+      outs(%i : tensor<1x48x32x32xf16>) {kernel_shape = [3, 3], strides = [1, 1],
+      pads = [1, 1, 1, 1], dilations = [1, 1], group = 1 : i64} : tensor<1x48x32x32xf16>
+  return %c : tensor<1x48x32x32xf16>
+}
+
+// -----
+
+// The gfx1201 gate has no upper filter-size bound. The element count fits
+// in 31 bits, but the descriptor addresses the filter in bytes.
+// GFX1201-LABEL: func.func @filter_byte_limit
+// GFX1201-NOT: hip.winograd_conv
+// GFX1201: hip.conv(
+func.func @filter_byte_limit(%ctx: !hip.context, %x: tensor<1x10240x8x8xf16>)
+    -> tensor<1x10240x8x8xf16> {
+  %w = hip.constant {value = dense<0.5> : tensor<10240x10240x3x3xf16>} : tensor<10240x10240x3x3xf16>
+  %i = tensor.empty() : tensor<1x10240x8x8xf16>
+  %c = hip.conv(%ctx) ins(%x, %w : tensor<1x10240x8x8xf16>, tensor<10240x10240x3x3xf16>)
+      outs(%i : tensor<1x10240x8x8xf16>) {kernel_shape = [3, 3], strides = [1, 1],
+      pads = [1, 1, 1, 1], dilations = [1, 1], group = 1 : i64} : tensor<1x10240x8x8xf16>
+  return %c : tensor<1x10240x8x8xf16>
+}
+
+// -----
+
+// DEFAULT-LABEL: func.func @computed_filter
+// DEFAULT-NOT: hip.winograd_conv
+// DEFAULT: hip.conv(
 // CHECK-LABEL: func.func @computed_filter
 // CHECK-NOT: hip.winograd_conv
 // CHECK: hip.conv
@@ -225,6 +277,10 @@ func.func @computed_filter(%ctx: !hip.context, %x: tensor<1x48x32x32xf16>,
 
 // -----
 
+// DEFAULT-LABEL: func.func @nested_region
+// DEFAULT: scf.if
+// DEFAULT-NOT: hip.winograd_conv
+// DEFAULT: hip.conv(
 // CHECK-LABEL: func.func @nested_region
 // CHECK-NOT: hip.winograd_conv
 // CHECK: scf.if

@@ -144,6 +144,10 @@ demotion and adds a `+no-demote-f64` suffix (whether rocMLIR is on or off). A
 `HIPDNN_EP_PIPELINE` override bypasses the built-in builders and records a
 `+pipeline=<hash>` fingerprint of the full pipeline string instead.
 
+With rocMLIR off, the built-in pipeline records `hip+winograd=<gate>+fit=<fit>`
+when `HIPDNN_EP_WINOGRAD=1`, before any `+no-demote-f64` suffix. Changing
+`HIPDNN_EP_WINOGRAD_GATE` or the default rule fit requires recompilation.
+
 The model cache / EPContext identity is derived from the graph alone, so the EP
 refuses to load an artifact whose recorded value differs from the current one;
 delete the cache and recompile after changing GPUs, or toggling either

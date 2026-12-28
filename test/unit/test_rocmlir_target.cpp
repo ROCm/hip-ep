@@ -238,6 +238,51 @@ void testArtifactTargetFromOptions() {
   setEnv("HIPDNN_EP_ROCMLIR_AUTOTUNE", nullptr);
 }
 
+// The default flow's opt-in Winograd keys its artifact by the gate, since the
+// gate decides which convs run as hip.winograd_conv; it leaves the rocMLIR
+// target alone.
+void testDefaultFlowWinogradTarget() {
+  setEnv("HIPDNN_EP_ROCMLIR_CHANNELS_LAST", nullptr);
+  setEnv("HIPDNN_EP_PIPELINE", nullptr);
+  setEnv("HIPDNN_EP_ROCMLIR_NO_STANDALONE_ELEMENTWISE", nullptr);
+  setEnv("HIPDNN_EP_ROCMLIR_NO_ATTENTION", nullptr);
+  setEnv("HIPDNN_EP_ROCMLIR_FORCE_ATTENTION", nullptr);
+  setEnv("HIPDNN_EP_ROCMLIR_SPLITK", nullptr);
+  setEnv("HIPDNN_EP_ROCMLIR_AUTOTUNE", nullptr);
+  setEnv("HIP_ROCMLIR_SKIP_BENCHMARKING", nullptr);
+  setEnv("HIPDNN_EP_DEMOTE_F64", nullptr);
+  setEnv("HIPDNN_EP_WINOGRAD_GATE", nullptr);
+  setEnv("ROCK_ARCH", "gfx9999");
+  setEnv("HIPDNN_EP_ROCMLIR", nullptr);
+
+  setEnv("HIPDNN_EP_WINOGRAD", nullptr);
+  expectEq(rocMlirArtifactTarget(), "",
+           "default flow without HIPDNN_EP_WINOGRAD: empty target");
+  setEnv("HIPDNN_EP_WINOGRAD", "0");
+  expectEq(rocMlirArtifactTarget(), "",
+           "default flow with HIPDNN_EP_WINOGRAD=0: empty target");
+  setEnv("HIPDNN_EP_WINOGRAD", "1");
+  expectEq(rocMlirArtifactTarget(), "hip+winograd=default+fit=default-v2",
+           "default flow with HIPDNN_EP_WINOGRAD=1: the default gate");
+  setEnv("HIPDNN_EP_WINOGRAD_GATE", "none");
+  expectEq(rocMlirArtifactTarget(), "hip+winograd=none+fit=default-v2",
+           "HIPDNN_EP_WINOGRAD_GATE is recorded in the target");
+  setEnv("HIPDNN_EP_WINOGRAD_GATE", nullptr);
+  setEnv("HIPDNN_EP_DEMOTE_F64", "0");
+  expectEq(rocMlirArtifactTarget(),
+           "hip+winograd=default+fit=default-v2+no-demote-f64",
+           "+no-demote-f64 follows the Winograd gate");
+  setEnv("HIPDNN_EP_DEMOTE_F64", nullptr);
+
+  // gfx9999 has no Winograd kernels, so the rocMLIR target gets no +winograd
+  // and never the default flow's string.
+  setEnv("HIPDNN_EP_ROCMLIR", "1");
+  expectEq(rocMlirArtifactTargetFor(&twentyCU), "gfx9999+autotune=quick+cu=20",
+           "rocMLIR on: no default-flow Winograd suffix");
+  setEnv("HIPDNN_EP_ROCMLIR", nullptr);
+  setEnv("HIPDNN_EP_WINOGRAD", nullptr);
+}
+
 } // namespace
 
 // The channels-last layout follows the arch's parameter set when its switch
@@ -371,10 +416,15 @@ void testGfx117xTarget() {
 }
 
 int main() {
+  // A shell with the default flow's Winograd on would add its suffix to the
+  // rocMLIR-off targets the earlier tests expect empty.
+  setEnv("HIPDNN_EP_WINOGRAD", nullptr);
+  setEnv("HIPDNN_EP_WINOGRAD_GATE", nullptr);
   testSelectNumCU();
   testResolveNumCU();
   testArtifactTarget();
   testArtifactTargetFromOptions();
+  testDefaultFlowWinogradTarget();
   testLayoutParamsTarget();
   testGfx117xTarget();
   if (g_failures) {

@@ -27,25 +27,28 @@
 namespace mlir::hip {
 
 /// A conv as the rules see it: [N, inC, height, width] input, outC filters.
-/// The batch is not part of a rule.
+/// rocMLIR rules omit n and use per-image tiles. Callers of rules using
+/// BatchTiles must supply the actual batch size.
 struct ConvShape {
   int64_t inC = 0;
   int64_t outC = 0;
   int64_t height = 0;
   int64_t width = 0;
+  int64_t n = 1;
 };
 
 /// The integer features a clause can bound.
 enum class ConvFeature : uint8_t {
   InC,
   OutC,
-  MinC,    // min(inC, outC)
-  MaxC,    // max(inC, outC)
-  Filter,  // inC * outC
-  MinSide, // min(height, width)
-  Pixels,  // height * width
-  Tiles,   // ceil(height / 2) * ceil(width / 2), the 2x2 output tiles
-  Odd,     // 1 when height or width is odd, else 0
+  MinC,       // min(inC, outC)
+  MaxC,       // max(inC, outC)
+  Filter,     // inC * outC
+  MinSide,    // min(height, width)
+  Pixels,     // height * width
+  Tiles,      // ceil(height / 2) * ceil(width / 2), the 2x2 output tiles
+  Odd,        // 1 when height or width is odd, else 0
+  BatchTiles, // n * Tiles
 };
 
 inline int64_t convFeature(const ConvShape &shape, ConvFeature feature) {
@@ -68,6 +71,8 @@ inline int64_t convFeature(const ConvShape &shape, ConvFeature feature) {
     return ((shape.height + 1) / 2) * ((shape.width + 1) / 2);
   case ConvFeature::Odd:
     return (shape.height % 2 != 0 || shape.width % 2 != 0) ? 1 : 0;
+  case ConvFeature::BatchTiles:
+    return shape.n * convFeature(shape, ConvFeature::Tiles);
   }
   return 0;
 }

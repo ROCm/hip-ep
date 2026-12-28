@@ -7,13 +7,15 @@
 
 With HIPDNN_EP_ROCMLIR=1, on gfx1151, gfx1200 and gfx1201 by default and on
 gfx117x (gfx1170-gfx1172) and the other gfx12 parts with HIPDNN_EP_WINOGRAD=1
-(HIPDNN_EP_WINOGRAD=0 turns it off), an fp16
+(HIPDNN_EP_WINOGRAD=0 turns it off), or with HIPDNN_EP_WINOGRAD=1 in the
+default flow, an fp16
 3x3 stride-1 pad-1 conv that the shape gate admits, with the LeakyRelu or ReLU
 that alone consumes it, runs as one hip.winograd_conv kernel compiled ahead of
 time. These cases cover each epilogue (bias + LeakyRelu, ReLU without a bias,
 bias alone), odd spatial sizes (partial 2x2 output tiles), a batch of two, an
 input channel count that is not a multiple of 16, and small images whose
-output has few tiles. The reference is the ORT CPU EP.
+output has few tiles; on the default flow, a conv that reads a nearest 2x
+Resize. The reference is the ORT CPU EP.
 
 The kernel reads a few bytes before and after its input (guard bytes), so its
 input must live in a runtime memory pool. A graph input reaches the conv
@@ -27,7 +29,8 @@ input as a graph output (a runtime-owned buffer, copied).
 Winograd accumulates in fp32 through WMMA but transforms the input in fp16,
 so the tolerance is that of an fp16 conv.
 
-The module runs unless Winograd is switched off. The compiler decides from
+The module runs with HIPDNN_EP_ROCMLIR=1 unless Winograd is switched off,
+and on the default flow with HIPDNN_EP_WINOGRAD=1. The compiler decides from
 the GPU whether a conv becomes a Winograd conv, so a case that requires one
 skips when the compiled IR has none and nothing says it must: that is a GPU
 without the kernels, or a gfx117x / gfx12 part whose parameter set leaves
@@ -60,6 +63,7 @@ from framework.conv_layout_params import (
     loads_nhwc,
 )
 from framework.onnx_utils import make_model_from_nodes
+from framework.rocmlir import rocmlir_path_active
 
 # HIPDNN_EP_WINOGRAD as the compiler reads it (winogradRequested in
 # lib/Compiler/CompilerDriver.cpp): unset is on for gfx1151, gfx1200 and
@@ -74,11 +78,23 @@ _WINOGRAD_OFF = _WINOGRAD_ENV is not None and _WINOGRAD_ENV.lower() in (
     "no",
 )
 
-pytestmark = pytest.mark.skipif(
-    os.environ.get("HIPDNN_EP_ROCMLIR") != "1" or _WINOGRAD_OFF,
-    reason="Winograd convs run only with HIPDNN_EP_ROCMLIR=1 and without "
-    "HIPDNN_EP_WINOGRAD=0",
-)
+pytestmark = pytest.mark.skipif(_WINOGRAD_OFF, reason="Winograd disabled")
+
+
+@pytest.fixture(scope="module", autouse=True)
+def winograd_rocmlir(request):
+    active = rocmlir_path_active(
+        request.config.getoption("--ep-dll"), request.config.getoption("--ep-option")
+    )
+    if not active and not _WINOGRAD_ENV:
+        pytest.skip("default flow requires HIPDNN_EP_WINOGRAD=1")
+    return active
+
+
+@pytest.fixture
+def winograd_layout(winograd_rocmlir):
+    if not winograd_rocmlir:
+        pytest.skip("Winograd layout and view reads require rocMLIR")
 
 
 @pytest.fixture(autouse=True)
@@ -209,7 +225,8 @@ def _make_pooled_model(n, in_c, out_c, h, w, pre, input_is_output=False, seed=11
 
 # The compiled IR (HIPDNN_EP_IR_DUMP_PATH) shows each conv that runs as a
 # Winograd kernel as one hip.winograd_conv with its configuration attributes
-# (assignWinogradConfigs, lib/Compiler/WinogradKernel.cpp). Without this check
+# (configureWinogradOp, lib/Dialect/Hip/Transforms/WinogradOpConfig.cpp).
+# Without this check
 # a conv the gate rejected would run as an ordinary rocMLIR conv and the
 # guard-byte cases would pass without exercising the guard path. The IR dump
 # is a file the EP writes, unlike its stderr log, which pytest's capture does
@@ -345,10 +362,81 @@ class TestConvWinogradPooledInput:
         _check_corner_tiles(actual[0], expected[0], n, h, w)
 
 
+def _make_resize_model(n, in_c, out_c, h, w, seed=23):
+    """x -> nearest 2x Resize -> fp16 Conv 3x3 + bias: the conv reads the
+    resize kernel's output, a pooled intermediate of twice the spatial size."""
+    x = helper.make_tensor_value_info("x", TensorProto.FLOAT16, [n, in_c, h, w])
+    y = helper.make_tensor_value_info(
+        "y", TensorProto.FLOAT16, [n, out_c, 2 * h, 2 * w]
+    )
+    rng = np.random.default_rng(seed)
+    scale = 1.0 / np.sqrt(9.0 * in_c)
+    inits = [
+        numpy_helper.from_array(
+            rng.uniform(-scale, scale, [out_c, in_c, 3, 3]).astype(np.float16), "w"
+        ),
+        numpy_helper.from_array(
+            rng.uniform(-0.5, 0.5, [out_c]).astype(np.float16), "b"
+        ),
+        numpy_helper.from_array(np.array([1.0, 1.0, 2.0, 2.0], np.float32), "s"),
+    ]
+    nodes = [
+        helper.make_node(
+            "Resize",
+            ["x", "", "s"],
+            ["u"],
+            mode="nearest",
+            coordinate_transformation_mode="asymmetric",
+            nearest_mode="floor",
+        ),
+        helper.make_node(
+            "Conv",
+            ["u", "w", "b"],
+            ["y"],
+            kernel_shape=[3, 3],
+            strides=[1, 1],
+            pads=[1, 1, 1, 1],
+            dilations=[1, 1],
+            group=1,
+        ),
+    ]
+    return make_model_from_nodes(nodes, [x], [y], initializers=inits)
+
+
+# The default flow runs the resize as its own kernel and the conv as a
+# Winograd conv on its output. The rocMLIR flow has separate view-read tests.
+class TestConvWinogradResizeInput:
+    @pytest.mark.parametrize(
+        "n,in_c,out_c,h,w", [(1, 48, 48, 16, 16), (2, 24, 40, 9, 11)]
+    )
+    def test_resize_input(
+        self,
+        winograd_rocmlir,
+        model_runner,
+        monkeypatch,
+        tmp_path,
+        n,
+        in_c,
+        out_c,
+        h,
+        w,
+    ):
+        if winograd_rocmlir:
+            pytest.skip("the rocMLIR flow keeps a conv that reads a resize")
+        model = _make_resize_model(n, in_c, out_c, h, w)
+        rng = np.random.default_rng(987)
+        x = rng.uniform(-1.0, 1.0, [n, in_c, h, w]).astype(np.float16)
+        actual, expected, _ = _run_expecting_one_winograd(
+            model_runner, monkeypatch, tmp_path, model, x
+        )
+        compare_outputs(actual, expected, atol=2e-2, rtol=2e-2, cos_threshold=0.999)
+        _check_corner_tiles(actual[0], expected[0], n, 2 * h, 2 * w)
+
+
 # No switch forces an instance: the shape picks it, and each case asserts the
 # pick from the compiled IR. The rule (pickWinogradInstance,
 # lib/Compiler/WinogradKernel.cpp) runs 4,1,0 (waves, fold_at_end,
-# full_transform) below N * C * K = 1.5M and 8,1,0 from there on; the gate
+# full_transform) below N * C * K = 1.5M and 8,1,0 from there on; the rocMLIR gate
 # keeps C * K under 700000, so the 8-wave shapes have a batch. A residual conv
 # runs 8,1,0 only for C a multiple of 16, else 4,1,0. At run time a shape in
 # the class (bias, even H and W, K a multiple of 8) takes the shape-class
@@ -1353,6 +1441,7 @@ def _make_view_model(kind, c, k, hs, ws, leaky, stored, n=1, seed=29):
     return model, x
 
 
+@pytest.mark.usefixtures("winograd_layout")
 class TestConvWinogradViewRead:
     """With the channels-last layout on, a Winograd conv behind a nearest 2x upsample reads the upsample's source in
     place. The kernel forms the same operands as on the stored view, so the output must be bitwise equal to the same
@@ -1541,6 +1630,7 @@ def _run_dumped_sample(model_runner, monkeypatch, tmp_path, model, x, name, swit
     return actual, expected, _WINOGRAD_LINE.findall(sections[-1]) if sections else []
 
 
+@pytest.mark.usefixtures("winograd_layout")
 class TestConvWinogradViewReadNhwcSource:
     """The channels-last layout: the Winograd conv behind a DepthToSpace reads the source in place, stored
     [N, H, W, 4 C] by its producer (a Winograd conv or a conv kernel), one vector load per tile position.
@@ -1688,6 +1778,7 @@ def _make_up2_chain_model(cin, c, k, hs, ws, seed=37):
     return model, rng.uniform(-1, 1, (1, cin, hs, ws)).astype(np.float16)
 
 
+@pytest.mark.usefixtures("winograd_layout")
 class TestConvWinogradViewReadChain:
     """The view's source is the result of another conv (the form of real models; a conv rewritten before the view
     read replaces the value the view was matched on)."""
@@ -1871,6 +1962,7 @@ def _assert_layout_values(got, ref, forms, ref_forms, what):
     assert rel <= 3e-3, f"{what}: rel_l2 {rel:.3e}"
 
 
+@pytest.mark.usefixtures("winograd_layout")
 class TestConvWinogradResidualNhwc:
     """A Winograd conv with a fused residual in a channels-last chain: it stores [N, H, W, K] and reads the residual
     [N, H, W, K] (always the output's layout), and loads its input [N, H, W, C] where the load rule admits it. Each
@@ -2071,6 +2163,7 @@ class TestConvWinogradResidualNhwc:
         _assert_bitwise(got, ref, "chain with subnormal scaled inputs")
 
 
+@pytest.mark.usefixtures("winograd_layout")
 class TestConvWinogradOddNhwc:
     """A Winograd conv with an odd H or W in a channels-last chain runs an odd-class instance (the shape class with
     partial tiles in the last row or column): channels-last store, load or both, bitwise equal to the run with the

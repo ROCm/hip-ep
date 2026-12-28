@@ -408,6 +408,7 @@ def run_tests(args, build_dir):
             "MlirGraphInputs|"
             "StaticPlugins|OutputAllocator|LdsBarrierArchGate|EtRelKernelGate"
             "|DescriptorPlanUnit|AdaptiveBenchmark"
+            "|^DefaultWinogradUnit$"
             "|RuntimeLoweringContractsUnit|MatMulNBitsAutotune|HipLegacyTableGen"
             "|HipDeviceSelectionUnit|KvMirrorRuntimeUnitTest|PoolDomainPolicyUnit|GemmLut"
             # The rocMLIR conv rules: the Winograd gate lists and instance

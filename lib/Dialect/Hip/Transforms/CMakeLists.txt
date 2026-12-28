@@ -71,7 +71,11 @@ add_library(HipDialectTransforms STATIC
   LowerAllocs.cpp
   HoistPointwiseOverUpsample.cpp
   MergeSiblingMatmuls.cpp
+  DefaultFlowWinogradConv.cpp
   WinogradGuardInputs.cpp
+  # hip.winograd_conv configuration, shared by the rocMLIR flow and the
+  # default flow. The kernels themselves are compiled ahead of time into
+  # custom_kernels_<arch> (lib/Runtime/Kernels/hip/winograd).
   WinogradOpConfig.cpp
   WinogradRewrite.cpp
   MaterializeHostScalars.cpp

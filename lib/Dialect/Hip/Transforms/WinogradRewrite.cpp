@@ -7,6 +7,7 @@
 
 #include "hip/Dialect/Hip/IR/HipConstantData.h"
 #include "hip/Dialect/Hip/Transforms/FusionPredicates.h"
+#include "hip/Dialect/Hip/Transforms/WinogradConfig.h"
 #include "hip/artifact_abi.h"
 
 #include <mlir/Dialect/Func/IR/FuncOps.h>
@@ -66,7 +67,7 @@ bool isCandidate(ConvOp conv) {
     return false;
   // The output and the filter store are indexed with 32-bit offsets too.
   if (output.getNumElements() >= (int64_t{1} << 31) ||
-      12 * weights.getDimSize(0) * input.getDimSize(1) >= (int64_t{1} << 31))
+      !winogradFilterFits(weights.getDimSize(0), input.getDimSize(1)))
     return false;
   return true;
 }
