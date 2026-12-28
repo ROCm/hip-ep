@@ -4624,12 +4624,13 @@ int wrap_hipStreamSynchronize(void *stream) {
 }
 
 int wrap_swiglu_promoted(RuntimeState *state, void *gate, void *up,
-                         void *output, int64_t num_elements,
-                         int64_t data_type) {
+                         void *output, int64_t num_elements, int64_t data_type,
+                         int32_t round_before_cast) {
   if (!state || !gate || !up || !output || data_type != 1)
     return -1;
-  MOCK_PRINT("[MOCK] wrap_swiglu_promoted(num_elements=%lld)\n",
-             (long long)num_elements);
+  MOCK_PRINT("[MOCK] wrap_swiglu_promoted(num_elements=%lld, "
+             "round_before_cast=%d)\n",
+             (long long)num_elements, (int)round_before_cast);
   return 0;
 }
 
