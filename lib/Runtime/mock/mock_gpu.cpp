@@ -1130,9 +1130,10 @@ int wrap_kquant_mul_mat_id_q8_1(
     int64_t token_count, int64_t activation_routes, int64_t selected_experts,
     int64_t expert_count, int64_t N, int64_t K, int64_t format_id,
     const void *bias, void *quantized_output, int64_t output_activation,
-    int64_t quantized_rows) {
+    int64_t quantized_rows, int64_t output_width, int64_t output_offset) {
   (void)activation_routes, (void)expert_count, (void)bias;
   (void)quantized_output, (void)output_activation, (void)quantized_rows;
+  (void)output_width, (void)output_offset;
   if (!state || !quantized_activations || !packed_weights || !expert_ids ||
       !output)
     return -1;
@@ -1213,10 +1214,12 @@ int wrap_head_norm_rope(RuntimeState *state, const float *rows, float *output,
                         const float *sin, const float *norm, int64_t norm_width,
                         float epsilon, float scale, int64_t interleaved,
                         int64_t rope_heads, int64_t rotary_dim,
-                        int64_t rows_width, int64_t rows_offset) {
+                        int64_t rows_width, int64_t rows_offset,
+                        int64_t output_width, int64_t output_offset) {
   (void)cos, (void)sin, (void)norm, (void)norm_width, (void)epsilon,
       (void)scale, (void)interleaved, (void)rope_heads, (void)rotary_dim,
-      (void)rows_width, (void)rows_offset;
+      (void)rows_width, (void)rows_offset, (void)output_width,
+      (void)output_offset;
   if (!state || !rows || !output)
     return -1;
   MOCK_PRINT("[MOCK] wrap_head_norm_rope(tokens=%lld, width=%lld)\n",

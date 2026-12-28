@@ -210,11 +210,12 @@ LogicalResult verifyPackedWeights(Operation *operation, ShapedType type,
 
 /// What the routed products share: a ui8 Q8_1 activation [1, T, R, bytes],
 /// i32 expert ids [1, 1, T, S] and an f32 output [1, T | 1, ..., N] of the
-/// same tokens, S a multiple of R, and E positive.
+/// same tokens, S a multiple of R, and E positive. With `outputOffset`, the
+/// output's rows may be wider: N columns from it.
 LogicalResult verifyRoutedOperands(Operation *operation, Value activation,
                                    Value expertIds, Value output, int64_t k,
                                    int64_t n, int64_t expertCount,
-                                   bool weightedSum) {
+                                   bool weightedSum, int64_t outputOffset = 0) {
   auto activationType = cast<ShapedType>(activation.getType());
   auto idsType = cast<ShapedType>(expertIds.getType());
   auto outputType = cast<ShapedType>(output.getType());
@@ -252,9 +253,14 @@ LogicalResult verifyRoutedOperands(Operation *operation, Value activation,
            << "requires an output "
            << (weightedSum ? "[1, 1, T, N] and a row per route"
                            : "[1, T, S, N]");
-  if (outputType.getDimSize(3) != n)
+  const int64_t width = outputType.getDimSize(3);
+  if (width != n && (ShapedType::isDynamic(width) || outputOffset < 0 ||
+                     outputOffset + n > width))
     return operation->emitOpError(
-        "requires the output's innermost dimension to be N");
+        "requires the output's innermost dimension to be N, or static and "
+        "holding N columns from output_offset");
+  if (width == n && outputOffset != 0)
+    return operation->emitOpError("requires output_offset 0 for rows of N");
   return success();
 }
 
@@ -974,9 +980,16 @@ LogicalResult KQuantMulMatIdQ8_1Op::verify() {
   if (llvm::MulOverflow(static_cast<int64_t>(getExpertCount()),
                         static_cast<int64_t>(getN()), rows))
     return emitOpError("expert matrix rows overflow int64");
+  if ((getOutputOffset() != 0 ||
+       cast<ShapedType>(getOutput().getType()).getShape().back() !=
+           static_cast<int64_t>(getN())) &&
+      getQuantizedOutput())
+    return emitOpError("requires no quantized output for a column window of "
+                       "wider rows");
   if (failed(verifyRoutedOperands(*this, getQuantizedActivation(),
                                   getExpertIds(), getOutput(), getK(), getN(),
-                                  getExpertCount(), /*weightedSum=*/false)) ||
+                                  getExpertCount(), /*weightedSum=*/false,
+                                  getOutputOffset())) ||
       failed(verifyPackedWeights(
           *this, cast<ShapedType>(getPackedWeights().getType()), rows, getK(),
           getFormat(), "packed_weights")) ||
@@ -1513,19 +1526,32 @@ LogicalResult HeadNormRopeOp::verify() {
                        "output rows alike");
   if (!getCos() && !getNorm())
     return emitOpError("requires a norm or a rotation");
-  const int64_t width = outputType.getDimSize(1);
+  // The heads' width: the output's, or with head_width, the rotation's heads
+  // of head_width values each.
+  const int64_t outputWidth = outputType.getDimSize(1);
+  const bool explicitHeads = getHeadWidth() != 0;
+  if (explicitHeads && (!getCos() || getHeadWidth() < 0 || getRopeHeads() <= 0))
+    return emitOpError("requires a rotation's heads for head_width");
+  if (!explicitHeads && getOutputOffset() != 0)
+    return emitOpError("requires head_width for output_offset");
+  const int64_t width =
+      explicitHeads ? getRopeHeads() * getHeadWidth() : outputWidth;
   int64_t headWidth = 0;
   if (failed(verifyHeadTransform(*this, width, getCos(), getSin(), getNorm(),
                                  getRopeHeads(), getRotaryDim(), &headWidth)))
     return failure();
-  // Wider rows: each head's share of a row, its values from input_offset.
+  // Wider rows: each head's share of a row, its values from the offset.
   const int64_t heads = width / headWidth;
-  const int64_t rowsWidth = rowsType.getDimSize(1);
-  const int64_t offset = getInputOffset();
-  if (rowsWidth % heads != 0 || offset < 0 ||
-      offset + headWidth > rowsWidth / heads)
+  const auto holds = [&](int64_t rowWidth, int64_t offset) {
+    return rowWidth % heads == 0 && offset >= 0 &&
+           offset + headWidth <= rowWidth / heads;
+  };
+  if (!holds(rowsType.getDimSize(1), getInputOffset()))
     return emitOpError("requires the rows to hold each head's values within "
                        "its share of a row from input_offset");
+  if (!holds(outputWidth, getOutputOffset()))
+    return emitOpError("requires the output to hold each head's values "
+                       "within its share of a row from output_offset");
   return success();
 }
 

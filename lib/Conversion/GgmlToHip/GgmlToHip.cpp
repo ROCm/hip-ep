@@ -640,9 +640,11 @@ struct ConvertGgmlToHipPass
       return;
     }
     fuseHipRowPrograms(module);
-    // Then parts of rows read where they are, by what no fusion above took.
+    // Then parts of rows read where they are, and written where they go, by
+    // what no fusion above took.
     RewritePatternSet columnPatterns(&context);
     populateHipColumnReadPatterns(columnPatterns);
+    populateHipColumnWritePatterns(columnPatterns);
     if (failed(applyPatternsGreedily(module, std::move(columnPatterns)))) {
       signalPassFailure();
       return;

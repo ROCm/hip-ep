@@ -9346,6 +9346,9 @@ def Hip_KQuantMulMatIdQ8_1Op :
     "none" or "relu_sqr"); the F32 output is still written, as the decode kernels'
     staging. With `quantized_rows` positive, only an output of at most that
     many rows is quantized (its readers read a prompt's F32 rows).
+    Without one, `output`'s rows may be wider (`[1, T, S, W]`, W static):
+    the products go into columns `[output_offset, output_offset + N)` of
+    each row, its other columns kept - a part of a concatenated row.
 
     Example:
     ```mlir
@@ -9370,7 +9373,8 @@ def Hip_KQuantMulMatIdQ8_1Op :
     I64Attr:$expert_count,
     StrAttr:$format,
     DefaultValuedStrAttr<StrAttr, "none">:$output_activation,
-    DefaultValuedAttr<I64Attr, "0">:$quantized_rows
+    DefaultValuedAttr<I64Attr, "0">:$quantized_rows,
+    DefaultValuedAttr<I64Attr, "0">:$output_offset
   );
   let assemblyFormat = [{
     `(` $ctx `)` `ins` `(` $quantized_activation `,` $packed_weights `,`
@@ -9751,6 +9755,11 @@ def Hip_HeadNormRopeOp :
     `[h * W' / H + input_offset, h * W' / H + input_offset + D)` - the
     rotated part of each of a projection's heads, read where the projection
     wrote it.
+
+    With `head_width` D (a rotation's `rope_heads` heads H), `output` may be
+    wider too (`[T, W'']`, W'' a multiple of H): head h of a row is written
+    into columns `[h * W'' / H + output_offset, ... + D)`, the row's other
+    columns kept - the rotated part of each head of a concatenated row.
   }];
   let arguments = (ins
     Hip_ContextType:$ctx,
@@ -9764,7 +9773,9 @@ def Hip_HeadNormRopeOp :
     DefaultValuedAttr<I64Attr, "0">:$rotary_dim,
     DefaultValuedAttr<F32Attr, "0.0f">:$epsilon,
     DefaultValuedAttr<F32Attr, "1.0f">:$scale,
-    DefaultValuedAttr<I64Attr, "0">:$input_offset
+    DefaultValuedAttr<I64Attr, "0">:$input_offset,
+    DefaultValuedAttr<I64Attr, "0">:$head_width,
+    DefaultValuedAttr<I64Attr, "0">:$output_offset
   );
   let assemblyFormat = [{
     `(` $ctx `)` `ins` `(` $rows `:` type($rows) `)`

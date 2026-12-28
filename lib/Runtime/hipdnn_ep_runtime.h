@@ -2628,14 +2628,16 @@ int wrap_kquant_swiglu_q8_1(
 // A mixture of experts' products. Packed weights are [expert_count, N, K];
 // expert_ids [T, S] i32 choose an expert per route; route s of token t reads
 // Q8_1 activation row (t, s % R) of [T, R, K]. bias (nullable) holds an f32
-// row [expert_count, N] per expert added to its products.
+// row [expert_count, N] per expert added to its products. A route's products
+// go into columns [output_offset, output_offset + N) of its output row of
+// output_width values (N and 0: rows of the products alone).
 int wrap_kquant_mul_mat_id_q8_1(
     RuntimeState *state, const void *quantized_activations,
     const void *packed_weights, const int32_t *expert_ids, float *output,
     int64_t token_count, int64_t activation_routes, int64_t selected_experts,
     int64_t expert_count, int64_t N, int64_t K, int64_t format_id,
     const void *bias, void *quantized_output, int64_t output_activation,
-    int64_t quantized_rows);
+    int64_t quantized_rows, int64_t output_width, int64_t output_offset);
 
 // The GLU of each route's gate and up projections, [T, S, N], each with its
 // expert's bias row when not null: SiLU(gate) * up, or with a positive limit
@@ -2712,13 +2714,15 @@ int wrap_set_rows(RuntimeState *state, const float *rows, const void *indices,
 // [tokens, rotary_dim / 2] (rope_heads heads, adjacent pairs when
 // interleaved) when not null, times `scale`, into `output`; the heads read
 // from rows [tokens, rows_width], a head's values from column rows_offset of
-// its share of the row.
+// its share of the row, and written into output rows [tokens, output_width]
+// alike (output_offset).
 int wrap_head_norm_rope(RuntimeState *state, const float *rows, float *output,
                         int64_t tokens, int64_t width, const float *cos,
                         const float *sin, const float *norm, int64_t norm_width,
                         float epsilon, float scale, int64_t interleaved,
                         int64_t rope_heads, int64_t rotary_dim,
-                        int64_t rows_width, int64_t rows_offset);
+                        int64_t rows_width, int64_t rows_offset,
+                        int64_t output_width, int64_t output_offset);
 
 int wrap_gated_delta_net_ggml_cache(
     RuntimeState *state, const float *query, const float *key,
