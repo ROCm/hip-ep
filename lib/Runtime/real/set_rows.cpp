@@ -65,7 +65,8 @@ int wrap_head_norm_rope(RuntimeState *state, const float *rows, float *output,
                         int64_t tokens, int64_t width, const float *cos,
                         const float *sin, const float *norm, int64_t norm_width,
                         float epsilon, float scale, int64_t interleaved,
-                        int64_t rope_heads, int64_t rotary_dim) {
+                        int64_t rope_heads, int64_t rotary_dim,
+                        int64_t rows_width, int64_t rows_offset) {
   const auto finish = [&](int status) {
     if (status != 0 && state)
       hipdnn_ep_state_set_error_flag(state, status);
@@ -84,5 +85,6 @@ int wrap_head_norm_rope(RuntimeState *state, const float *rows, float *output,
   }
   return finish(hip_ggml_head_norm_rope(
       stream, rows, cos, sin, norm, norm_width, epsilon, scale, output, tokens,
-      width, static_cast<int>(interleaved), rope_heads, rotary_dim));
+      width, static_cast<int>(interleaved), rope_heads, rotary_dim, rows_width,
+      rows_offset));
 }

@@ -138,7 +138,8 @@ int wrap_quantize_q8_1(RuntimeState *state, const float *activation,
                        void *quantizedActivation, int64_t M, int64_t K,
                        int64_t batchCount, float inputScale,
                        int64_t inputActivation, const float *gate,
-                       int64_t gateActivation) {
+                       int64_t gateActivation, int64_t rowWidth,
+                       int64_t columnOffset) {
   return flagFailure(state, [&]() -> int {
     if (!state || !activation || !quantizedActivation) {
       std::fprintf(stderr,
@@ -162,6 +163,17 @@ int wrap_quantize_q8_1(RuntimeState *state, const float *activation,
     if (!stream) {
       std::fprintf(stderr, "error: wrap_quantize_q8_1: null HIP stream\n");
       return -1;
+    }
+    // A column window of wider rows: a plain quantization only.
+    if (rowWidth != K || columnOffset != 0) {
+      if (gate || inputActivation != 0 || inputScale != 1.0f) {
+        std::fprintf(stderr, "error: wrap_quantize_q8_1: a column window "
+                             "takes no prologue\n");
+        return -1;
+      }
+      return hip_quantize_q8_1_columns(stream, activation, quantizedActivation,
+                                       M * batchCount, K, rowWidth,
+                                       columnOffset);
     }
     if (gate || inputActivation != 0 || inputScale != 1.0f)
       return hip_quantize_q8_1_prologue(stream, activation, quantizedActivation,

@@ -999,8 +999,10 @@ int wrap_quantize_q8_1(RuntimeState *state, const float *activation,
                        void *quantized_activation, int64_t M, int64_t K,
                        int64_t batch_count, float input_scale,
                        int64_t input_activation, const float *gate,
-                       int64_t gate_activation) {
-  (void)input_scale, (void)input_activation, (void)gate, (void)gate_activation;
+                       int64_t gate_activation, int64_t row_width,
+                       int64_t column_offset) {
+  (void)input_scale, (void)input_activation, (void)gate, (void)gate_activation,
+      (void)row_width, (void)column_offset;
   if (!state || !activation || !quantized_activation)
     return -1;
   MOCK_PRINT("[MOCK] wrap_quantize_q8_1(M=%lld, K=%lld, batch=%lld)\n",
@@ -1210,9 +1212,11 @@ int wrap_head_norm_rope(RuntimeState *state, const float *rows, float *output,
                         int64_t tokens, int64_t width, const float *cos,
                         const float *sin, const float *norm, int64_t norm_width,
                         float epsilon, float scale, int64_t interleaved,
-                        int64_t rope_heads, int64_t rotary_dim) {
+                        int64_t rope_heads, int64_t rotary_dim,
+                        int64_t rows_width, int64_t rows_offset) {
   (void)cos, (void)sin, (void)norm, (void)norm_width, (void)epsilon,
-      (void)scale, (void)interleaved, (void)rope_heads, (void)rotary_dim;
+      (void)scale, (void)interleaved, (void)rope_heads, (void)rotary_dim,
+      (void)rows_width, (void)rows_offset;
   if (!state || !rows || !output)
     return -1;
   MOCK_PRINT("[MOCK] wrap_head_norm_rope(tokens=%lld, width=%lld)\n",

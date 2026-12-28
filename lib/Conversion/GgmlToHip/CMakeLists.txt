@@ -7,6 +7,7 @@ add_library(GgmlToHip STATIC
   AddRmsNormQ8Fusion.cpp
   MoeRoutingFusion.cpp
   BasicConversion.cpp
+  ColumnReads.cpp
   ComputeConversion.cpp
   CopyFolding.cpp
   FlashAttentionFusion.cpp

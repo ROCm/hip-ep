@@ -134,6 +134,35 @@ inline Value elementCount(OpBuilder &builder, Location loc, Value value) {
   return elements;
 }
 
+/// `source`'s elements as `type` (one dynamic extent at most, then their
+/// count over `type`'s static extents): a collapse to one extent and an
+/// expand, which keep the elements' order.
+inline Value reshapeElementsTo(OpBuilder &builder, Location loc, Value source,
+                               RankedTensorType type) {
+  if (source.getType() == type)
+    return source;
+  auto sourceType = cast<RankedTensorType>(source.getType());
+  Value elements = elementCount(builder, loc, source);
+  ReassociationIndices all;
+  for (int64_t i : llvm::seq<int64_t>(sourceType.getRank()))
+    all.push_back(i);
+  Value flat = tensor::CollapseShapeOp::create(
+      builder, loc, source, ArrayRef<ReassociationIndices>{all});
+  SmallVector<OpFoldResult> extents;
+  for (int64_t extent : type.getShape())
+    extents.push_back(ShapedType::isDynamic(extent)
+                          ? OpFoldResult(arith::DivUIOp::create(
+                                builder, loc, elements,
+                                arith::ConstantIndexOp::create(
+                                    builder, loc, staticProduct(type))))
+                          : OpFoldResult(builder.getIndexAttr(extent)));
+  ReassociationIndices group;
+  for (int64_t i : llvm::seq<int64_t>(type.getRank()))
+    group.push_back(i);
+  return tensor::ExpandShapeOp::create(
+      builder, loc, type, flat, ArrayRef<ReassociationIndices>{group}, extents);
+}
+
 /// Create a DPS tensor.empty whose dynamic extents are taken positionally
 /// from a same-rank shaped value.
 inline Value createGgmlEmptyTensor(OpBuilder &builder, Location loc,
@@ -778,6 +807,9 @@ void populateHipHeadRowsFusionPatterns(RewritePatternSet &patterns);
 /// Identity transposes (CONT's copies) of values a HIP operation made
 /// dense: the values themselves.
 void populateHipCopyFoldingPatterns(RewritePatternSet &patterns);
+/// Column windows of wider rows (a part of a projection's rows) read where
+/// they are by the quantization and the head preparation that take them.
+void populateHipColumnReadPatterns(RewritePatternSet &patterns);
 void populateGgmlComputeConversionPatterns(RewritePatternSet &patterns);
 void populateGgmlMatmulConversionPatterns(
     RewritePatternSet &patterns, const llvm::StringSet<> &packedEncodings);
