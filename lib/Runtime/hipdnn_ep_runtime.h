@@ -331,6 +331,27 @@ HIPDNN_EP_RT_EXPORT int hipdnn_ep_roctx_enabled(void);
 // operator range. No-op when ROCTx is off or the library has no roctxMarkA.
 HIPDNN_EP_RT_EXPORT void hipdnn_ep_roctx_mark(const char *name);
 
+// Process-wide registry of QMoE expert caches (qmoe_cache_registry.cpp, native
+// for the same reason as tls_stream.cpp). Each RuntimeState sizes its expert
+// cache from the device memory free at its first QMoE call, so another session
+// or partition on the device may later find no room for its transients; an
+// out-of-memory allocation in any of them may reclaim an idle pool. A
+// native model DLL links its own copy and sees only its own caches.
+//
+// The callback reclaims a pool and returns the bytes freed. It runs outside
+// the registry lock; until it returns, marking that owner
+// busy or unregistering it waits, so it must not do either itself.
+HIPDNN_EP_RT_EXPORT void
+hipdnn_ep_qmoe_cache_register(void *owner, int device,
+                              size_t (*release)(void *owner, size_t bytes));
+HIPDNN_EP_RT_EXPORT void hipdnn_ep_qmoe_cache_unregister(void *owner);
+// A busy owner's cache is not released.
+HIPDNN_EP_RT_EXPORT void hipdnn_ep_qmoe_cache_set_busy(void *owner, int busy);
+// Reclaims one pool on `device` from an idle cache, `preferred`'s first.
+HIPDNN_EP_RT_EXPORT size_t hipdnn_ep_qmoe_cache_release_one(int device,
+                                                            void *preferred,
+                                                            size_t bytes);
+
 // Get hipBLASLt handle from state (for GEMM operations)
 // Returns: hipblasLtHandle_t cast to void* (NULL on error)
 // Ownership: Caller does NOT own handle (destroyed in cleanup)

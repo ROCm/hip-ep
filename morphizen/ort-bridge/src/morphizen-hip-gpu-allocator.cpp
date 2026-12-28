@@ -29,6 +29,12 @@
 #include <cstring>
 #include <string>
 
+#ifdef MORPHIZEN_QMOE_CACHE_REGISTRY
+// hip-ep's process-wide QMoE expert cache registry (lib/Runtime).
+extern "C" size_t hipdnn_ep_qmoe_cache_release_one(int device, void *preferred,
+                                                   size_t bytes);
+#endif
+
 namespace morphizen {
 
 namespace {
@@ -391,7 +397,26 @@ void *ORT_API_CALL HipGpuAllocator::AllocImpl(OrtAllocator *this_,
       ReleaseToDriver(drained, device, self->device_only_);
       err = DriverAlloc(&ptr, alloc_size, self->device_only_);
     }
+    // A grown capacity's headroom is optional; the request itself may fit.
+    if (err != hipSuccess && alloc_size > size && cls < 0) {
+      (void)hipGetLastError();
+      alloc_size = size;
+      err = DriverAlloc(&ptr, alloc_size, self->device_only_);
+    }
   }
+#ifdef MORPHIZEN_QMOE_CACHE_REGISTRY
+  // Reclaimed pools rebuild around the space left by this allocation.
+  int cache_device = device;
+  if (err == hipErrorOutOfMemory && cache_device < 0 &&
+      hipGetDevice(&cache_device) != hipSuccess) {
+    cache_device = -1;
+  }
+  while (err == hipErrorOutOfMemory && self->device_only_ &&
+         hipdnn_ep_qmoe_cache_release_one(cache_device, nullptr, alloc_size)) {
+    (void)hipGetLastError();
+    err = DriverAlloc(&ptr, alloc_size, self->device_only_);
+  }
+#endif
   if (err != hipSuccess) {
     LOG(ERROR) << "[MorphiZen HIP] "
                << (self->device_only_ ? "hipMalloc" : "hipHostMalloc")

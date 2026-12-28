@@ -371,6 +371,12 @@ the cache frees the largest slot pool that the running QMoE does not use, the
 request is retried, and the pool is rebuilt smaller the next time one of its
 QMoEs runs.
 
+Required runtime allocations can also reclaim idle slot pools from other
+sessions on the same device. The ORT HIP allocator and MatMulNBits scratch
+allocator use that path after an out-of-memory error. Workspace growth tries
+the exact request before reclaiming a pool. Reclaim leaves the pinned host
+tables and upload pipeline in place.
+
 The arena is released in `hipdnn_ep_state_cleanup` after every transient and
 before the constants blob.
 

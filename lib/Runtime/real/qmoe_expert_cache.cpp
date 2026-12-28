@@ -469,7 +469,7 @@ void setHookSlots(Cache *c, int p) {
 // Frees the largest pool not in use by the current call, dropping its experts
 // from the cache. The next bind of one of its nodes rebuilds it, smaller by
 // the slots `bytes` takes, so the pools only shrink.
-size_t reclaim(RuntimeState *state, size_t bytes) {
+size_t reclaim(RuntimeState *state, size_t bytes, bool cross_session) {
   auto *c = static_cast<Cache *>(state->qmoe_expert_cache);
   if (!c) {
     return 0;
@@ -484,11 +484,17 @@ size_t reclaim(RuntimeState *state, size_t bytes) {
   if (victim < 0) {
     return 0;
   }
-  // Earlier calls' kernels and slot uploads may still use the pool. Uploads
-  // run on copy_stream, which the state stream does not wait on after a
-  // failed prepare.
-  if ((state->stream && hipStreamSynchronize(state->stream) != hipSuccess) ||
-      (c->copy_stream && hipStreamSynchronize(c->copy_stream) != hipSuccess)) {
+  // A different session can exchange its compute stream while this callback
+  // runs. Synchronize the device in that case, as the registry selects a pool
+  // on the caller's current device. Within one session, synchronize both its
+  // compute and upload streams: a failed prepare may leave uploads in flight.
+  const bool synchronized =
+      cross_session ? hipDeviceSynchronize() == hipSuccess
+                    : (!state->stream ||
+                       hipStreamSynchronize(state->stream) == hipSuccess) &&
+                          (!c->copy_stream ||
+                           hipStreamSynchronize(c->copy_stream) == hipSuccess);
+  if (!synchronized) {
     return 0;
   }
   Pool &pool = c->pools[victim];
@@ -680,7 +686,8 @@ int readTable(Cache *c, const DiskConstant &dc, int64_t offset, void *dst,
 }
 
 Cache *createCache(RuntimeState *state, const int64_t constants[kSegments],
-                   int64_t num_nodes, int64_t num_experts) {
+                   int64_t num_nodes, int64_t num_experts,
+                   bool &out_of_memory) {
   auto *c = new Cache();
   c->num_nodes = num_nodes;
   c->num_experts = num_experts;
@@ -766,6 +773,7 @@ Cache *createCache(RuntimeState *state, const int64_t constants[kSegments],
             "[QMoE offload] %lld bytes cannot hold a slot cache of %lld "
             "experts\n",
             (long long)std::max<int64_t>(budget, 0), (long long)num_experts);
+    out_of_memory = true;
     delete c;
     return nullptr;
   }
@@ -799,6 +807,7 @@ Cache *createCache(RuntimeState *state, const int64_t constants[kSegments],
               bytesForSlots(slots, c->seg_bytes));
       state->qmoe_expert_cache = c;
       destroyCache(state);
+      out_of_memory = true;
       return nullptr;
     }
   }
@@ -851,9 +860,22 @@ Cache *createCache(RuntimeState *state, const int64_t constants[kSegments],
 
   state->qmoe_expert_cache = c;
   state->qmoe_expert_cache_destroy = destroyCache;
-  state->qmoe_expert_cache_reclaim = c->resident ? nullptr : reclaim;
+  if (!c->resident) {
+    state->qmoe_expert_cache_reclaim = [](RuntimeState *owner, size_t bytes) {
+      return reclaim(owner, bytes, false);
+    };
+    int device = -1;
+    if (hipGetDevice(&device) == hipSuccess) {
+      hipdnn_ep_qmoe_cache_register(
+          state, device, [](void *owner, size_t bytes) {
+            return reclaim(static_cast<RuntimeState *>(owner), bytes, true);
+          });
+    }
+  }
   return c;
 }
+
+constexpr int kExpertAllocationFailed = -2;
 
 int registerNode(RuntimeState *state, Cache *c, int64_t node,
                  const int64_t constants[kSegments]) {
@@ -885,11 +907,12 @@ int registerNode(RuntimeState *state, Cache *c, int64_t node,
       bytes += alignUp(static_cast<size_t>(c->num_experts * c->seg_bytes[j]));
     }
     c->node_bytes = bytes;
-    if (chargedMalloc(&c->node_base[node], bytes) != hipSuccess) {
+    const hipError_t alloc = chargedMalloc(&c->node_base[node], bytes);
+    if (alloc != hipSuccess) {
       c->node_base[node] = nullptr;
       fprintf(stderr, "[QMoE offload] expert alloc of %zu bytes failed\n",
               bytes);
-      return -1;
+      return alloc == hipErrorOutOfMemory ? kExpertAllocationFailed : -1;
     }
     char *cursor = static_cast<char *>(c->node_base[node]);
     for (int j = 0; j < kSegments; ++j) {
@@ -1230,12 +1253,9 @@ int prepare(void *ctx_ptr, void *d_expert_indices, void *d_order_ids,
   return rc;
 }
 
-} // namespace
-
-int qmoe_expert_cache_bind(RuntimeState *state,
-                           const hipdnn_qmoe_offload_t *offload,
-                           int64_t num_experts, const void *tables[kSegments],
-                           const QMoEExpertHook **hook) {
+int bindExperts(RuntimeState *state, const hipdnn_qmoe_offload_t *offload,
+                int64_t num_experts, const void *tables[kSegments],
+                const QMoEExpertHook **hook) {
   const int64_t node = offload->node;
   const int64_t num_nodes = offload->num_nodes;
   if (!state || num_experts <= 0 || num_nodes <= 0 || !state->disk_constants) {
@@ -1247,9 +1267,11 @@ int qmoe_expert_cache_bind(RuntimeState *state,
   }
   auto *c = static_cast<Cache *>(state->qmoe_expert_cache);
   if (!c) {
-    c = createCache(state, offload->constants, num_nodes, num_experts);
+    bool out_of_memory = false;
+    c = createCache(state, offload->constants, num_nodes, num_experts,
+                    out_of_memory);
     if (!c) {
-      state->qmoe_expert_cache_failed = true;
+      state->qmoe_expert_cache_failed = !out_of_memory;
       return -1;
     }
     if (!c->resident) {
@@ -1262,8 +1284,17 @@ int qmoe_expert_cache_bind(RuntimeState *state,
       }
     }
   }
-  if (c->num_nodes != num_nodes || c->num_experts != num_experts ||
-      registerNode(state, c, node, offload->constants) != 0) {
+  const int registered =
+      c->num_nodes != num_nodes || c->num_experts != num_experts
+          ? -1
+          : registerNode(state, c, node, offload->constants);
+  if (registered == kExpertAllocationFailed) {
+    // A resident cache that was planned before memory ran short can be
+    // planned again on the next call. Idle slot pools reclaim independently.
+    destroyCache(state);
+    return -1;
+  }
+  if (registered != 0) {
     fprintf(stderr,
             "wrap_qmoe: node %lld does not match the expert cache layout\n",
             (long long)node);
@@ -1284,8 +1315,55 @@ int qmoe_expert_cache_bind(RuntimeState *state,
   return 0;
 }
 
-void qmoe_expert_cache_release(RuntimeState *state) {
-  if (auto *c = static_cast<Cache *>(state->qmoe_expert_cache)) {
-    c->locked_pool = -1;
+// Keep other sessions' reclaim requests off this cache while its operands
+// are in use. Local reclaim can still release pools outside locked_pool.
+struct BusyCache {
+  explicit BusyCache(RuntimeState *state) : state(state) {
+    hipdnn_ep_qmoe_cache_set_busy(state, 1);
+    state->qmoe_expert_cache_busy = true;
   }
+  ~BusyCache() {
+    if (auto *cache = static_cast<Cache *>(state->qmoe_expert_cache))
+      cache->locked_pool = -1;
+    state->qmoe_expert_cache_busy = false;
+    hipdnn_ep_qmoe_cache_set_busy(state, 0);
+  }
+  RuntimeState *state;
+};
+
+} // namespace
+
+int qmoe_expert_cache_run(RuntimeState *state,
+                          const hipdnn_qmoe_offload_t *offload,
+                          int64_t num_experts,
+                          int (*run)(void *ctx, const void *const tables[6],
+                                     const QMoEExpertHook *hook),
+                          void *ctx) {
+  if (!state)
+    return -1;
+  int rc = 0;
+  for (int attempt = 0; attempt < 2; ++attempt) {
+    {
+      const BusyCache busy(state);
+      const void *tables[kSegments] = {};
+      const QMoEExpertHook *hook = nullptr;
+      state->workspace_unmet = 0;
+      rc = bindExperts(state, offload, num_experts, tables, &hook);
+      if (rc == 0)
+        rc = run(ctx, tables, hook);
+    }
+    const size_t unmet = state->workspace_unmet;
+    if (rc == 0 || unmet == 0)
+      break;
+    if (attempt > 0) {
+      fprintf(stderr, "wrap_qmoe: workspace of %zu bytes cannot be allocated\n",
+              unmet);
+      break;
+    }
+    // Retry workspace growth after releasing the bound operands, so even
+    // their pool may yield. Bind again after the workspace fits.
+    if (hipdnn_ep_state_ensure_workspace(state, unmet) != 0)
+      break;
+  }
+  return rc;
 }
