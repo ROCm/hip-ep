@@ -1683,6 +1683,9 @@ namespace {
 /// need more is not warmed.
 constexpr size_t kMaxWarmUpBytes = size_t{1} << 30;
 
+/// Where the regions of a warm-up's buffer start: a multiple of this.
+constexpr size_t kWarmUpAlign = 256;
+
 /// The ggml types of an attention mask, and the bits of -inf in each.
 constexpr int32_t kGgmlF32 = 0, kGgmlF16 = 1;
 constexpr uint32_t kNegativeInfinityF32 = 0xff800000u;
@@ -1742,9 +1745,8 @@ warmUpLayout(const SplitDescription &description,
              const std::map<std::string, void *> &weights, char *buffer) {
   const std::vector<SplitDescription::Tensor> &tensors = description.tensors;
   const std::set<int32_t> masks = maskLeaves(description);
-  constexpr size_t kAlign = 256;
   const auto aligned = [](size_t bytes) {
-    return (bytes + kAlign - 1) / kAlign * kAlign;
+    return (bytes + kWarmUpAlign - 1) / kWarmUpAlign * kWarmUpAlign;
   };
   const auto tensorAt = [&](int32_t index) -> const SplitDescription::Tensor & {
     return tensors.at(static_cast<size_t>(index));
