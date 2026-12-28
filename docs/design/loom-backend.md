@@ -259,7 +259,8 @@ commands and how each shipped table is generated.
   compiler share that check.
 - **Frontends.** The GGML frontend and `hipep_backend` learn which formats the
   backend compiles from the core query and decide with the shared admission
-  check (`PackedMatmulAdmission.h`): default precision and no hint, bounded
+  check (`PackedMatmulAdmission.h`): precisions that allow Q8_1 activations
+  (`MulMatProducts.h`) and no hint, bounded
   rows, columns, outputs and weight bytes so every launch fits HIP's grid
   limits. With Loom off the query is empty and nothing changes. ONNX can emit
   the same operation later; the operation and the execution path are

@@ -129,7 +129,9 @@ def Ggml_MulMatOp : Ggml_Op<"mul_mat", [Pure]> {
     AnyRankedTensor:$weight,
     AnyRankedTensor:$input,
     Ggml_ComputePrecisionAttr:$precision,
-    I64Attr:$hint
+    I64Attr:$hint,
+    DefaultValuedAttr<Ggml_SourcePrecisionAttr,
+                      "::mlir::ggml::SourcePrecision::Default">:$source_precision
   );
   let results = (outs AnyRankedTensor:$result);
 
@@ -143,7 +145,9 @@ def Ggml_MulMatOp : Ggml_Op<"mul_mat", [Pure]> {
   let ggmlParameters = "MatmulParameters";
   let ggmlSources = [
     FromI32Enum<"precision", 0, "compute_precision_name">,
-    FromI32<"hint", 1>
+    FromI32<"hint", 1>,
+    FromI32Enum<"source_precision", 3, "source_precision_name",
+                "sourcePrecision">
   ];
 }
 
@@ -157,7 +161,11 @@ def Ggml_MulMatIdOp : Ggml_Op<"mul_mat_id", [Pure]> {
   let arguments = (ins
     AnyRankedTensor:$weights,
     AnyRankedTensor:$activations,
-    AnyRankedTensor:$expert_ids
+    AnyRankedTensor:$expert_ids,
+    DefaultValuedAttr<Ggml_ComputePrecisionAttr,
+                      "::mlir::ggml::ComputePrecision::Default">:$precision,
+    DefaultValuedAttr<Ggml_SourcePrecisionAttr,
+                      "::mlir::ggml::SourcePrecision::Default">:$source_precision
   );
   let results = (outs AnyRankedTensor:$result);
   // What GGML asserts of its operands, said where the two were captured
@@ -167,6 +175,12 @@ def Ggml_MulMatIdOp : Ggml_Op<"mul_mat_id", [Pure]> {
   }];
 
   let ggmlOperation = "MUL_MAT_ID";
+  let ggmlParameters = "MatmulIdParameters";
+  let ggmlSources = [
+    FromI32Enum<"precision", 0, "compute_precision_name">,
+    FromI32Enum<"source_precision", 3, "source_precision_name",
+                "sourcePrecision">
+  ];
 }
 
 def Ggml_AddIdOp : Ggml_Op<"add_id", [Pure]> {

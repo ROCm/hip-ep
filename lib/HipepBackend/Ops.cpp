@@ -74,9 +74,10 @@ packedMatmulRefusal(const hipep_backend_split_desc &desc,
   const auto block = mlir::hip::getBlockEncoding(encoding);
   mlir::hip::PackedMatmulOperands operands;
   operands.encoding = encoding;
-  // GGML_OP_MUL_MAT: op_params[0] is the precision (GGML_PREC_DEFAULT = 0),
-  // op_params[1] the hint.
-  operands.defaultPrecision = node.op_params[0] == 0;
+  // GGML_OP_MUL_MAT: op_params[0] is the accumulation's precision,
+  // op_params[1] the hint and op_params[3] the activations' precision.
+  operands.accumulation = node.op_params[0];
+  operands.activationPrecision = node.op_params[3];
   operands.hint = node.op_params[1];
   llvm::copy(weight.ne, operands.weight.begin());
   llvm::copy(activations.ne, operands.activations.begin());
@@ -275,12 +276,23 @@ bool supports(const hipep_backend_split_desc &desc,
   // Only GGML's zero padding: the circular one wraps around.
   if (op == "PAD" && node.op_params[8] != 0)
     return false;
-  // The HIP lowering takes no MUL_MAT with another precision or a hint
-  // (MulMatToHip), whatever its weight.
-  if (op == "MUL_MAT") {
+  // The precisions and hint the HIP lowering takes: a product it can compute
+  // keeping what they ask for (MulMatProducts.h, the table the lowering
+  // picks its product by).
+  if ((op == "MUL_MAT" || op == "MUL_MAT_ID") && node.src[0] >= 0 &&
+      static_cast<size_t>(node.src[0]) < desc.n_tensors) {
+    using mlir::hip::MulMatWeight;
+    const std::string weight =
+        hip::ggml::typeName(
+            tensorAt(desc, static_cast<size_t>(node.src[0])).type)
+            .value_or("");
+    const MulMatWeight kind = weight == "f32"    ? MulMatWeight::F32
+                              : weight == "f16"  ? MulMatWeight::F16
+                              : weight == "bf16" ? MulMatWeight::BF16
+                                                 : MulMatWeight::Quantized;
     if (std::optional<llvm::StringRef> reason =
-            mlir::hip::mulMatParameterRefusal(node.op_params[0] == 0,
-                                              node.op_params[1])) {
+            mlir::hip::mulMatRefusal(kind, node.op_params[0], node.op_params[3],
+                                     op == "MUL_MAT" ? node.op_params[1] : 0)) {
       logRefusal(node, *reason);
       return false;
     }
