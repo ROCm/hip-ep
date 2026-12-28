@@ -22,12 +22,10 @@
 //===----------------------------------------------------------------------===//
 
 #include "RocMlirFusionPredicates.h"
-#include "hip/Dialect/Hip/IR/HipConstantData.h"
 #include "hip/Dialect/Hip/IR/HipDialect.h"
-#include "hip/Dialect/Hip/Transforms/FusionPredicates.h"
+#include "hip/Dialect/Hip/Transforms/WinogradRewrite.h"
 #include "hip/RocMlir/Transforms/ConvLayoutParams.h"
 #include "hip/RocMlir/Transforms/Passes.h"
-#include "hip/artifact_abi.h"
 
 #include <mlir/Dialect/Func/IR/FuncOps.h>
 #include <mlir/Dialect/Tensor/IR/Tensor.h>
@@ -36,25 +34,12 @@
 #include <llvm/ADT/StringRef.h>
 
 #include <algorithm>
-#include <optional>
-#include <vector>
 
 namespace mlir::hip {
 #define GEN_PASS_DEF_WINOGRADCONVPASS
 #include "hip/RocMlir/Transforms/Passes.h.inc"
 
 namespace {
-
-bool isI64Array(ArrayAttr attr, ArrayRef<int64_t> want) {
-  if (!attr || attr.size() != want.size())
-    return false;
-  for (auto [a, w] : llvm::zip_equal(attr, want)) {
-    auto i = dyn_cast<IntegerAttr>(a);
-    if (!i || i.getInt() != w)
-      return false;
-  }
-  return true;
-}
 
 // The gate: whether the Winograd kernel beats the rocMLIR conv for this fp16
 // shape, by the clause lists of the arch's parameter set
@@ -114,13 +99,10 @@ ViewReadKinds parseViewReadKinds(StringRef text) {
 // resize that is not a nearest repeat is no view: it runs as its own kernel
 // and stores its result whoever reads it.
 bool isAbsorbedView(Value input, bool linearIsProducer = false) {
-  Operation *def = input.getDefiningOp();
-  if (!def)
-    return false;
-  if (auto resize = dyn_cast<ResizeOp>(def))
-    return !linearIsProducer || isNearestRepeatResize(resize);
-  return isa<TransposeOp, tensor::ExtractSliceOp, tensor::ExpandShapeOp,
-             tensor::CollapseShapeOp>(def);
+  if (linearIsProducer)
+    if (auto resize = input.getDefiningOp<ResizeOp>())
+      return isNearestRepeatResize(resize);
+  return winograd::isViewProducer(input);
 }
 
 // The source S of `value` when `value` is the DepthToSpace of S with
@@ -133,7 +115,8 @@ Value matchDepthToSpace2(Value value, SmallVectorImpl<Operation *> &ops) {
   if (!collapse)
     return {};
   auto transpose = collapse.getSrc().getDefiningOp<TransposeOp>();
-  if (!transpose || !isI64Array(transpose.getPerm(), {0, 3, 4, 1, 5, 2}))
+  if (!transpose ||
+      !winograd::isI64Array(transpose.getPerm(), {0, 3, 4, 1, 5, 2}))
     return {};
   auto expand = transpose.getInput().getDefiningOp<tensor::ExpandShapeOp>();
   if (!expand)
@@ -321,166 +304,6 @@ ViewRead matchViewRead(ConvOp conv, const ViewReadKinds &kinds) {
   return read;
 }
 
-// The splat value of a constant with at most 64 elements.
-std::optional<double> splatValue(Value value) {
-  if (!value)
-    return std::nullopt;
-  auto constant = value.getDefiningOp<ConstantOp>();
-  auto type = dyn_cast<RankedTensorType>(value.getType());
-  if (!constant || !type || !type.hasStaticShape() ||
-      type.getNumElements() > 64 || !type.getElementType().isF16())
-    return std::nullopt;
-  FailureOr<DenseElementsAttr> data = readConstantData(constant, type);
-  if (failed(data))
-    return std::nullopt;
-  auto values = data->getValues<APFloat>();
-  if (values.empty())
-    return std::nullopt;
-  const APFloat first = *values.begin();
-  if (!llvm::all_of(values,
-                    [&](const APFloat &v) { return v.bitwiseIsEqual(first); }))
-    return std::nullopt;
-  return first.convertToDouble();
-}
-
-// The ops after the conv that the kernel takes:
-//   conv -> [act] -> [Mul(x, scalar)] -> Add(x, r) -> [act]
-// with act a LeakyRelu or a ReLU (hip.max with zero), every intermediate
-// value read once and of the conv result's type. Without the residual part,
-// only the activation.
-struct Epilogue {
-  SmallVector<Operation *, 4> ops; // in order; the last one is replaced
-  StringRef activation = "none";
-  double alpha = 0.0;
-  Value residual;
-  double scale = 1.0;
-  StringRef postActivation = "none";
-  double postAlpha = 0.0;
-};
-
-// The single reader of `value` when it keeps the type and sits in the block
-// that defines `value`, else null. A reader in a nested region stays its own
-// op: the fused op would replace it there, outside the entry block.
-Operation *soleReader(Value value) {
-  if (!value.hasOneUse())
-    return nullptr;
-  Operation *user = *value.getUsers().begin();
-  if (user->getBlock() != value.getParentBlock() ||
-      user->getNumResults() != 1 ||
-      user->getResult(0).getType() != value.getType())
-    return nullptr;
-  return user;
-}
-
-// The other operand of a binary `op` that reads `value`.
-Value otherOperand(Operation *op, Value value) {
-  if (op->getNumOperands() < 3)
-    return {};
-  // Binary hip ops: (ctx, lhs, rhs, output).
-  Value lhs = op->getOperand(1), rhs = op->getOperand(2);
-  if (lhs == value && rhs != value)
-    return rhs;
-  if (rhs == value && lhs != value)
-    return lhs;
-  return {};
-}
-
-// `user` as an activation of `value`: a LeakyRelu or a ReLU (max with 0).
-// The kernel computes it as max(s, s * alpha), which is a LeakyRelu only for
-// alpha <= 1: a steeper one stays its own op.
-bool matchActivation(Operation *user, Value value, StringRef &activation,
-                     double &alpha) {
-  if (!user)
-    return false;
-  if (auto leaky = dyn_cast<LeakyReluOp>(user)) {
-    if (leaky.getInput() != value)
-      return false;
-    const double slope = leaky.getAlpha().convertToDouble();
-    if (!(slope <= 1.0))
-      return false;
-    activation = "leaky_relu";
-    alpha = slope;
-    return true;
-  }
-  if (auto max = dyn_cast<MaxOp>(user)) {
-    Value other = otherOperand(max, value);
-    if (other && splatValue(other) == 0.0) {
-      activation = "relu";
-      alpha = 0.0;
-      return true;
-    }
-  }
-  return false;
-}
-
-// Whether the residual instances take this conv's shape.
-bool residualShapeOk(ConvOp conv) {
-  auto x = cast<RankedTensorType>(conv.getInput().getType()).getShape();
-  const int64_t k =
-      cast<RankedTensorType>(conv.getWeights().getType()).getDimSize(0);
-  return WinogradConvOp::isResidualClass(static_cast<bool>(conv.getBias()),
-                                         x[2], x[3], k);
-}
-
-// \p anyShape: also a residual tail the residual instances do not take
-// (what a rocMLIR conv kernel would fuse).
-Epilogue findEpilogue(ConvOp conv, bool fuseResidual, bool anyShape = false) {
-  Epilogue e;
-  Value value = conv->getResult(0);
-  Operation *user = soleReader(value);
-  if (matchActivation(user, value, e.activation, e.alpha)) {
-    e.ops.push_back(user);
-    value = user->getResult(0);
-    user = soleReader(value);
-  }
-  if (!fuseResidual || !user || !(anyShape || residualShapeOk(conv)))
-    return e;
-  Epilogue r = e;
-  if (isa<MulOp>(user)) {
-    std::optional<double> scale = splatValue(otherOperand(user, value));
-    if (!scale)
-      return e;
-    r.scale = *scale;
-    r.ops.push_back(user);
-    value = user->getResult(0);
-    user = soleReader(value);
-  }
-  if (!user || !isa<AddOp>(user))
-    return e;
-  Value residual = otherOperand(user, value);
-  // Same shape and type as the result (no broadcast); a view the rocMLIR
-  // kernel would read in place would cost a copy here.
-  if (!residual || residual.getType() != value.getType() ||
-      isAbsorbedView(residual))
-    return e;
-  r.residual = residual;
-  r.ops.push_back(user);
-  value = user->getResult(0);
-  user = soleReader(value);
-  if (matchActivation(user, value, r.postActivation, r.postAlpha))
-    r.ops.push_back(user);
-  return r;
-}
-
-// A conv whose result, after the pointwise ops that alone read it, is read
-// only through slices is the merged result of a sibling group: rocMLIR fuses
-// those pointwise ops into the conv and its readers take the slices in place,
-// and the group is wide only in K, so it stays on rocMLIR. Any other op on
-// the way ends the walk, and the conv is then not such a group.
-bool isSlicedGroup(ConvOp conv) {
-  Value result = conv->getResult(0);
-  while (Operation *user = soleReader(result)) {
-    if (!isFusablePointwise(user))
-      break;
-    result = user->getResult(0);
-  }
-  return !result.use_empty() &&
-         llvm::all_of(result.getUsers(), [&](Operation *user) {
-           auto slice = dyn_cast<tensor::ExtractSliceOp>(user);
-           return slice && slice.getSource() == result;
-         });
-}
-
 // Whether an fp16 3x3 conv can and should run as a Winograd kernel: the
 // layout checks here, then the gate (isProfitable); the compiler chooses the
 // configuration (the rule). See "Eligibility and gate" in
@@ -488,30 +311,10 @@ bool isSlicedGroup(ConvOp conv) {
 // `view` is set when the kernel is to read the conv input in place from the
 // source of a view (view-read).
 bool isEligible(ConvOp conv, const ViewReadKinds &kinds, ViewRead &view) {
-  auto input = dyn_cast<RankedTensorType>(conv.getInput().getType());
-  auto weights = dyn_cast<RankedTensorType>(conv.getWeights().getType());
-  auto output = dyn_cast<RankedTensorType>(conv.getOutput().getType());
-  if (!input || !weights || !output || !input.hasStaticShape() ||
-      !weights.hasStaticShape() || !output.hasStaticShape() ||
-      input.getRank() != 4 || weights.getRank() != 4)
+  if (!winograd::isCandidate(conv))
     return false;
-  if (!input.getElementType().isF16() || !weights.getElementType().isF16() ||
-      !output.getElementType().isF16())
-    return false;
-  if (!isI64Array(conv.getKernelShape(), {3, 3}) ||
-      !isI64Array(conv.getStrides(), {1, 1}) ||
-      !isI64Array(conv.getDilations(), {1, 1}) ||
-      !isI64Array(conv.getPads(), {1, 1, 1, 1}) || conv.getGroup() != 1)
-    return false;
-  // The runtime builds the filter store once per session, so the filter must
-  // be a model constant.
-  if (!conv.getWeights().getDefiningOp<ConstantOp>())
-    return false;
-  if (Value bias = conv.getBias()) {
-    auto b = dyn_cast<RankedTensorType>(bias.getType());
-    if (!b || !b.getElementType().isF16())
-      return false;
-  }
+  auto input = cast<RankedTensorType>(conv.getInput().getType());
+  auto weights = cast<RankedTensorType>(conv.getWeights().getType());
   view = matchViewRead(conv, kinds);
   // The view instances are shape-class kernels, and the view read must
   // leave the conv on the instance it runs on a stored input.
@@ -524,23 +327,9 @@ bool isEligible(ConvOp conv, const ViewReadKinds &kinds, ViewRead &view) {
     view = {};
   if (view.kind == "none" && isAbsorbedView(conv.getInput(), kinds.linear))
     return false;
-  if (isSlicedGroup(conv))
-    return false;
-  // The kernel reads a few bytes around its input, so the input must sit in
-  // a runtime pool (hip-winograd-guard-inputs). hip-pool-allocs only pools
-  // allocations in the function's entry block, so a conv in a nested region
-  // could not get a pooled copy of its input.
-  auto func = conv->getParentOfType<func::FuncOp>();
-  if (!func || conv->getBlock() != &func.getBody().front())
-    return false;
-  // The kernel addresses its input with 32-bit byte offsets, and the
-  // descriptor range includes the guard bytes on each side.
-  if (input.getNumElements() * 2 + 2 * hipdnn::abi::kWinogradInputGuardBytes >=
-      (int64_t{1} << 31))
-    return false;
-  // The output and the filter store are indexed with 32-bit offsets too.
-  if (output.getNumElements() >= (int64_t{1} << 31) ||
-      12 * weights.getDimSize(0) * input.getDimSize(1) >= (int64_t{1} << 31))
+  // Merged sibling groups are wide only in K. Leave them to rocMLIR,
+  // which fuses the pointwise tail and reads the slices in place.
+  if (winograd::hasOnlySliceConsumers(conv))
     return false;
   ArrayRef<int64_t> x = input.getShape(), w = weights.getShape();
   const bool aligned = x[1] % 8 == 0 && w[0] % 8 == 0;
@@ -551,7 +340,8 @@ bool isEligible(ConvOp conv, const ViewReadKinds &kinds, ViewRead &view) {
   // that conv stays as it is.
   if (kinds.channelsLastGate && kinds.params->gateCL &&
       (x[2] % 2 != 0 || x[3] % 2 != 0) &&
-      findEpilogue(conv, /*fuseResidual=*/true, /*anyShape=*/true).residual)
+      winograd::matchEpilogue(conv, /*fuseResidual=*/true, /*anyShape=*/true)
+          .residual)
     return false;
   // A view read has its own layout rule (matchViewRead); a conv that cannot
   // read channels-last is judged channels-first anyway.
@@ -616,7 +406,9 @@ struct WinogradConvPass : public impl::WinogradConvPassBase<WinogradConvPass> {
           continue;
       }
       // The view instances have no residual form.
-      Epilogue e = findEpilogue(conv, fuseResidual && !readsView);
+      // The matcher also excludes residual views: a view rocMLIR would
+      // read in place would cost a copy in the standalone kernel.
+      auto e = winograd::matchEpilogue(conv, fuseResidual && !readsView);
       Operation *replaced = e.ops.empty() ? conv.getOperation() : e.ops.back();
       auto dps = cast<DestinationStyleOpInterface>(replaced);
       Value output = dps.getDpsInitOperand(0)->get();

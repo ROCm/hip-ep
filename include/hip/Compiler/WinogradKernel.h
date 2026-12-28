@@ -18,6 +18,7 @@
 
 #include <llvm/Support/raw_ostream.h>
 
+#include "hip/Dialect/Hip/Transforms/WinogradConfig.h"
 #include "hip/RocMlir/Transforms/ConvLayoutParams.h"
 
 #include <cstdint>
@@ -29,16 +30,6 @@ namespace mlir::hip {
 /// so: gfx1151, gfx1200 and gfx1201; opt-in on gfx117x). CI runs the kernels
 /// on gfx1151 only.
 bool winogradKernelSupportsArch(llvm::StringRef arch);
-
-/// A kernel configuration. The kernels have one output block and no channel
-/// split; the compiled instances (lib/Runtime/Kernels/hip/winograd) are
-/// 4,1,0 and 8,1,0 (waves, foldAtEnd, fullTransform). The runtime rejects
-/// any other.
-struct WinogradConfig {
-  int64_t waves = 4;          // waves per workgroup
-  bool foldAtEnd = true;      // output transform once, after the c loop
-  bool fullTransform = false; // read the raw filter g, not T = G g
-};
 
 /// The shape rule: the compiled instance that runs an [N, C, H, W] ->
 /// [N, K, H, W] conv that the gate (isProfitable in

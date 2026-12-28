@@ -357,14 +357,7 @@ bool mlir::hip::winogradGate(const ConvLayoutParams &params,
 
 int64_t mlir::hip::winogradWaves(const ConvLayoutParams &params, int64_t n,
                                  int64_t c, int64_t k) {
-  return n * c * k >= params.eightWaveWork ? 8 : 4;
-}
-
-bool mlir::hip::hasResidualClassInstance(int64_t waves, bool foldAtEnd,
-                                         bool fullTransform, int64_t channels) {
-  if (!foldAtEnd || fullTransform)
-    return false;
-  return waves == 4 || (waves == 8 && channels % 16 == 0);
+  return selectWinogradConfig(n, c, k, params.eightWaveWork).waves;
 }
 
 bool mlir::hip::winogradFormKeepsInstance(const ConvLayoutParams &params,
