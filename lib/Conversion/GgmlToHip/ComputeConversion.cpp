@@ -1983,7 +1983,9 @@ struct Pool2dToHip final : OpRewritePattern<ggml::Pool2dOp> {
                                   static_cast<int64_t>(op.getPadding0())}),
         rewriter.getI64ArrayAttr({1, 1}), rewriter.getI64IntegerAttr(0),
         rewriter.getI64IntegerAttr(0), rewriter.getI64IntegerAttr(1),
-        rewriter.getI64IntegerAttr(2), /*qdq_input_scale=*/nullptr,
+        rewriter.getI64IntegerAttr(2),
+        /*channels_last=*/rewriter.getI64IntegerAttr(0),
+        /*qdq_input_scale=*/nullptr,
         /*qdq_input_zp=*/nullptr, /*qdq_output_scale=*/nullptr,
         /*qdq_output_zp=*/nullptr);
     rewriter.replaceOp(op, pooled.getResultTensors());

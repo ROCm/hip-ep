@@ -27,12 +27,12 @@ async function check({
   reviews = [lead, peer], codeowners = owners, author = 'author',
   body = 'Fixes #42', issue = {}, permissions = {},
   event = 'pull_request', branch = 'topic', expectedError,
-  base = 'main', extraPRs = [],
+  base = 'main', stack = null, extraPRs = [],
 } = {}) {
   const sha = event === 'merge_group' ? 'queue' : 'head';
   const pr = {
     number: 123, state: 'open', base: { ref: base }, head: { sha: 'head' },
-    user: { id: author, login: author }, changed_files, body, created_at: '2026-02-01',
+    stack, user: { id: author, login: author }, changed_files, body, created_at: '2026-02-01',
   };
   const statuses = [];
   const github = {
@@ -85,12 +85,22 @@ async function check({
   return statuses.at(-1).state;
 }
 
-test('stacked PRs post no status until retargeted to the default branch', async () => {
+test('unstacked non-default-branch PRs post no status until retargeted', async () => {
   for (const event of ['pull_request', 'pull_request_review']) {
     assert.equal(await check({ base: 'feature', event }), 'skipped');
   }
   // Retargeting can leave the head commit unchanged. It still needs review.
   assert.equal(await check({ base: 'main', reviews: [peer] }), 'failure');
+});
+
+test('stacked PRs rooted at the default branch are evaluated on PR and merge_group', async () => {
+  const stack = { base: { ref: 'main' } };
+  assert.equal(await check({ base: 'feature', stack, reviews: [lead, peer] }), 'success');
+  assert.equal(await check({ base: 'feature', stack, reviews: [peer] }), 'failure');
+  const branch = `gh-readonly-queue/main/pr-123-${'a'.repeat(40)}`;
+  assert.equal(await check({ base: 'feature', stack, event: 'merge_group', branch }), 'success');
+  // Stacks rooted at another branch stay skipped.
+  assert.equal(await check({ base: 'feature', stack: { base: { ref: 'release/1.0' } } }), 'skipped');
 });
 
 test('a stacked PR sharing a head with a default-branch PR does not suppress review', async () => {

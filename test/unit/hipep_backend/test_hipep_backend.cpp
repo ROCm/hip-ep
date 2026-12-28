@@ -516,6 +516,57 @@ void testRearrangedStateRows() {
         "and written into the state itself");
 }
 
+/// Products with quantization scales (ggml_mul_mat_ext,
+/// ggml_mul_mat_id_ext): the weight's multiplies the product - an expert's
+/// gathered by the routes' ids, as GGML spelled it before the products
+/// carried their scales - and the input's, which cancels, is left out.
+void testProductScales() {
+  const auto supported = [](const Tensor *op) {
+    SplitDescBuilder d({}, {});
+    d.addTensor(op, {op}, true);
+    return hipep_backend::supports(d.desc());
+  };
+  Context c;
+  Tensor *experts = c.tensor(kQ4K, {256, 8, 4});
+  Tensor *routed = c.named(c.tensor(kF32, {256, 1, 3}), "ROCm0#routed#0");
+  Tensor *ids = c.named(c.tensor(kI32, {2, 3}), "ROCm0#ids#0");
+  const auto scaled = [&](Tensor *weightScale, Tensor *inputScale) {
+    Tensor *product = c.mulMatId(experts, routed, ids);
+    product->src[3] = weightScale;
+    product->src[4] = inputScale;
+    return product;
+  };
+  check(supported(scaled(c.tensor(kF32, {4}), nullptr)) &&
+            supported(scaled(c.tensor(kF32, {8, 4}), c.tensor(kF32, {1}))),
+        "experts' products with their scales");
+  check(!supported(scaled(c.tensor(kF16, {4}), nullptr)),
+        "none with an F16 scale");
+
+  const Emitted perExpert = emit(SplitDescBuilder(
+      Context::forward({scaled(c.tensor(kF32, {4}), c.tensor(kF32, {1}))}),
+      {}));
+  check(perExpert.count("ggml.mul_mat_id") == 1 &&
+            perExpert.count("ggml.repeat") == 1 &&
+            perExpert.count("ggml.get_rows") == 1 &&
+            perExpert.count("ggml.mul ") == 1,
+        "an expert's scale gathered by the routes and multiplied");
+  check(perExpert.count("tensor<1x3x2x1xf32") >= 1, "one value a route");
+  const Emitted perChannel = emit(SplitDescBuilder(
+      Context::forward({scaled(c.tensor(kF32, {8, 4}), nullptr)}), {}));
+  check(perChannel.count("ggml.get_rows") == 1 &&
+            perChannel.count("tensor<1x3x2x8xf32") >= 1,
+        "an expert's output channels' scales: a row a route");
+
+  Tensor *product = c.mulMat(c.tensor(kQ4K, {256, 8}),
+                             c.named(c.tensor(kF32, {256, 4}), "ROCm0#b#0"));
+  product->src[2] = c.tensor(kF32, {8});
+  check(supported(product), "a product with its output channels' scales");
+  const Emitted plain = emit(SplitDescBuilder(Context::forward({product}), {}));
+  check(plain.count("ggml.mul_mat ") == 1 && plain.count("ggml.mul ") == 1 &&
+            plain.count("ggml.get_rows") == 0,
+        "multiplied by them as they are");
+}
+
 /// Rows written into some of a state's columns (an indexer's pooled keys
 /// beside its raw ones in one cache row): each written row's other columns
 /// read back and joined with the new ones, the rows written whole. A view of
@@ -920,11 +971,9 @@ void testSupportedOps() {
         "an f16 fill (an attention mask)");
   check(!supported(c.fillInPlace(c.viewOf(c.tensor(kI32, {256, 4})), 0.0f)),
         "no i32 fill (the lowering has none)");
-  // ggml 1.3's sources that no lowering reads: a product's scale
-  // (ggml_mul_mat_ext) and an attention's bias (ggml_flash_attn_ext_set_bias).
-  Tensor *scaled = c.mulMat(a, b);
-  scaled->src[2] = c.tensor(kF32, {1});
-  check(!supported(scaled), "no product with a scale");
+  // ggml 1.3's sources that no lowering reads: an attention's bias
+  // (ggml_flash_attn_ext_set_bias). A product's scales are read
+  // (testProductScales).
   Tensor *q = c.tensor(kF32, {64, 4, 2});
   Tensor *kv = c.tensor(kF16, {64, 32, 2});
   Tensor *biased = c.flashAttn(q, kv, kv, c.tensor(kF16, {32, 4}), 0.125f);
@@ -1069,6 +1118,7 @@ int main(int argc, char **argv) {
   testEmptyViews();
   testRearrangedStateRows();
   testColumnRowWrites();
+  testProductScales();
   testCastIsItsOwnDestination();
   testPartialRowWrites();
   testDescriptionOrder();

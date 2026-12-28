@@ -645,7 +645,7 @@ int growPinned(void **buf, size_t *cap, size_t need) {
 }
 
 // Reads bytes [offset, offset + bytes) of a disk constant's file into dst.
-// Expert tables are read with fread rather than through the mapped view so the
+// Expert tables are read with fread rather than through a mapped view so the
 // pages stay in the OS file cache instead of the process working set.
 int readTable(Cache *c, const DiskConstant &dc, int64_t offset, void *dst,
               size_t bytes) {
@@ -690,7 +690,7 @@ Cache *createCache(RuntimeState *state, const int64_t constants[kSegments],
       continue;
     }
     if (static_cast<size_t>(idx) >= state->num_constants ||
-        !state->disk_constants[idx].data ||
+        !state->disk_constants[idx].path ||
         state->disk_constants[idx].size % num_experts != 0) {
       fprintf(stderr,
               "[QMoE offload] constant %lld is not a disk-resident expert "
@@ -873,7 +873,7 @@ int registerNode(RuntimeState *state, Cache *c, int64_t node,
       continue;
     }
     if (static_cast<size_t>(idx) >= state->num_constants ||
-        !state->disk_constants || !state->disk_constants[idx].data ||
+        !state->disk_constants || !state->disk_constants[idx].path ||
         state->disk_constants[idx].size != c->seg_bytes[j] * c->num_experts) {
       return -1;
     }

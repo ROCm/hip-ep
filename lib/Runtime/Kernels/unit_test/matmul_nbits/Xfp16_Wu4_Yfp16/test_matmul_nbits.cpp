@@ -456,8 +456,10 @@ struct CaseData {
   std::vector<float> Cref32;
 };
 
+// frac_zp draws fp16 zero points with a fractional part (AWQ/GPTQ exports);
+// the reference uses the fp16-rounded value the kernel reads.
 static void genCase(int M, int K, int N, int gs, bool zero, bool fp32,
-                    unsigned seed, CaseData& out) {
+                    unsigned seed, CaseData& out, bool frac_zp = false) {
   const int num_groups_k = (K + gs - 1) / gs;
   const int row_bytes = num_groups_k * (gs / 2);
 
@@ -466,6 +468,7 @@ static void genCase(int M, int K, int N, int gs, bool zero, bool fp32,
   std::uniform_int_distribution<int> bdist(0, 15);
   std::uniform_real_distribution<float> sdist(0.01f, 0.05f);
   std::uniform_int_distribution<int> zdist(7, 9);
+  std::uniform_real_distribution<float> zfdist(6.0f, 10.0f);
 
   std::vector<float> A(static_cast<size_t>(M) * K);
   for (auto& v : A) v = adist(rng);
@@ -479,7 +482,8 @@ static void genCase(int M, int K, int N, int gs, bool zero, bool fp32,
   std::vector<float> zerosF;
   if (zero) {
     zerosF.resize(static_cast<size_t>(N) * num_groups_k);
-    for (auto& v : zerosF) v = static_cast<float>(zdist(rng));
+    for (auto& v : zerosF)
+      v = frac_zp ? half_to_float(float_to_half(zfdist(rng))) : static_cast<float>(zdist(rng));
   }
 
   out.Bpacked.assign(static_cast<size_t>(N) * row_bytes, 0);
@@ -997,6 +1001,112 @@ static int run() {
 }
 
 }  // namespace forced
+
+// ============================================================
+// Fractional fp16 zero points. AWQ/GPTQ-style exports store zero points as
+// fp16 with a fractional part, while the sweep above draws integer ones,
+// which the magic-bias dequant represents exactly. hip_matmul_nbits runs at
+// decode and prefill row counts, and every fused WMMA config runs by index
+// where the device allows it. Each result is held to a relative L2 error that
+// fp16 rounding stays far below and a zero point rounded to an integer
+// (~5e-2) exceeds.
+// ============================================================
+namespace frac_zp {
+
+constexpr double kMaxRelL2 = 1e-2;
+
+struct Buffers {
+  void *A = nullptr, *B = nullptr, *S = nullptr, *Z = nullptr, *C = nullptr;
+  Buffers(const CaseData& d, int M, int N) {
+    HIP_CHECK(hipMalloc(&A, d.A16.size() * sizeof(__half)));
+    HIP_CHECK(hipMalloc(&B, d.Bpacked.size()));
+    HIP_CHECK(hipMalloc(&S, d.scales.size() * sizeof(__half)));
+    HIP_CHECK(hipMalloc(&Z, d.zeros.size() * sizeof(__half)));
+    HIP_CHECK(hipMalloc(&C, static_cast<size_t>(M) * N * sizeof(__half)));
+    HIP_CHECK(hipMemcpy(A, d.A16.data(), d.A16.size() * sizeof(__half), hipMemcpyHostToDevice));
+    HIP_CHECK(hipMemcpy(B, d.Bpacked.data(), d.Bpacked.size(), hipMemcpyHostToDevice));
+    HIP_CHECK(hipMemcpy(S, d.scales.data(), d.scales.size() * sizeof(__half), hipMemcpyHostToDevice));
+    HIP_CHECK(hipMemcpy(Z, d.zeros.data(), d.zeros.size() * sizeof(__half), hipMemcpyHostToDevice));
+    // 0xFFFF is an fp16 NaN: an output the kernel never writes fails.
+    HIP_CHECK(hipMemset(C, 0xFF, static_cast<size_t>(M) * N * sizeof(__half)));
+  }
+  ~Buffers() { hipFree(A); hipFree(B); hipFree(S); hipFree(Z); hipFree(C); }
+};
+
+static bool check(const char* what, int M, int N, int K, int gs, int rc, const CaseData& d,
+                  const void* dC) {
+  double rel = 0.0;
+  bool finite = true;
+  if (rc == 0) {
+    std::vector<__half> out(static_cast<size_t>(M) * N);
+    HIP_CHECK(hipMemcpy(out.data(), dC, out.size() * sizeof(__half), hipMemcpyDeviceToHost));
+    double ssd = 0.0, ssr = 0.0;
+    for (size_t i = 0; i < out.size(); ++i) {
+      const float g = half_to_float(out[i]);
+      const float r = half_to_float(d.Cref16[i]);
+      finite = finite && std::isfinite(g);
+      ssd += static_cast<double>(g - r) * (g - r);
+      ssr += static_cast<double>(r) * r;
+    }
+    rel = ssr > 0.0 ? std::sqrt(ssd / ssr) : std::sqrt(ssd);
+  }
+  const bool pass = rc == 0 && finite && rel < kMaxRelL2;
+  std::printf("  frac-zp %s M=%d N=%d K=%d gs=%d  rc=%d  relL2=%.3e  %s\n", what, M, N, K, gs,
+              rc, rel, pass ? "PASS" : "*** FAIL ***");
+  return pass;
+}
+
+static int run() {
+  hipStream_t stream;
+  HIP_CHECK(hipStreamCreate(&stream));
+  int cases = 0, fail = 0;
+  unsigned seed = 9000u;
+
+  constexpr int kK = 4096, kN = 1024;
+  for (int gs : {32, 128, 256}) {
+    for (int M : {1, 4, 16, 64, 160}) {
+      CaseData d;
+      genCase(M, kK, kN, gs, /*zero=*/true, /*fp32=*/false, seed++, d, /*frac_zp=*/true);
+      Buffers b(d, M, kN);
+      const int rc = hip_matmul_nbits(stream, b.A, b.B, b.S, b.Z, nullptr, b.C, M, kN, kK, 1, 4,
+                                      gs, /*elem_size=*/2, /*zp_elem_size=*/2, nullptr, nullptr);
+      HIP_CHECK(hipStreamSynchronize(stream));
+      ++cases;
+      if (!check("nbits", M, kN, kK, gs, rc, d, b.C)) ++fail;
+    }
+  }
+
+  constexpr int kKc = 512;
+  std::map<std::tuple<int, int, int>, CaseData> data;
+  for (int cfg = 0; cfg < hip_matmul_nbits_u4_wmma_config_count(); ++cfg) {
+    HipMatmulNBitsWmmaConfigDesc t{};
+    if (hip_matmul_nbits_u4_wmma_config_desc(cfg, &t) != 0 || !t.fused) continue;
+    const int M = 2 * t.bm, N = 2 * t.bn;
+    for (int gs : {32, 128, 256}) {
+      auto it = data.find(std::make_tuple(M, N, gs));
+      if (it == data.end()) {
+        it = data.emplace(std::make_tuple(M, N, gs), CaseData{}).first;
+        genCase(M, kKc, N, gs, /*zero=*/true, /*fp32=*/false, seed++, it->second,
+                /*frac_zp=*/true);
+      }
+      const CaseData& d = it->second;
+      Buffers b(d, M, N);
+      const int rc = hip_matmul_nbits_u4_wmma_run_config(stream, cfg, M, N, kKc, gs, b.A, kKc,
+                                                         b.B, b.S, b.Z, b.C, N, 0);
+      if (rc == -2) continue;  // device or shape not served by this entry
+      HIP_CHECK(hipStreamSynchronize(stream));
+      ++cases;
+      char what[32];
+      std::snprintf(what, sizeof(what), "cfg[%d]", cfg);
+      if (!check(what, M, N, kKc, gs, rc, d, b.C)) ++fail;
+    }
+  }
+  HIP_CHECK(hipStreamDestroy(stream));
+  std::printf("\nFractional fp16 zero points: %d cases, %d failed\n", cases, fail);
+  return fail == 0 ? 0 : 1;
+}
+
+}  // namespace frac_zp
 
 // ============================================================
 // W4A8 dp4a rows. The sweep above never takes hip_matmul_nbits_dp4a, which
@@ -2480,6 +2590,7 @@ static int runMain(int argc, char* argv[]) {
                 "not %s\n", prop.gcnArchName);
   else
     forced_rc = forced::run();
+  const int frac_zp_rc = frac_zp::run();
   const int group_rc = group::run();
   // Last: it fills the device for a moment.
   int oom_rc = 0;
@@ -2492,8 +2603,8 @@ static int runMain(int argc, char* argv[]) {
                 "not take\n", prop.gcnArchName);
   else
     oom_rc = scratch_oom::run();
-  return sweep_rc != 0 || dp4a_rc != 0 || forced_rc != 0 || group_rc != 0 ||
-                 oom_rc != 0
+  return sweep_rc != 0 || dp4a_rc != 0 || forced_rc != 0 || frac_zp_rc != 0 ||
+                 group_rc != 0 || oom_rc != 0
              ? 1
              : 0;
 }

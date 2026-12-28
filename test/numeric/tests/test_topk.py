@@ -5,15 +5,14 @@
 
 """Tests for the ONNX TopK op (values + indices outputs).
 
-K is supplied as a constant initializer so the ONNX shape-inference resolves
-the output extent (k) statically -- the runtime still reads k from the K
-buffer at run time (real/top_k.cpp does a D2H copy of k), so the GPU kernel is
-exercised. `largest` and `sorted` are both covered.
+Constant K and runtime-input K are both covered. Dynamic output extents exercise
+the runtime path that reuses the already-resolved output dimension instead of
+reading K from device memory a second time. `largest` and `sorted` are covered.
 
 Outputs are compared bit-exact against the ORT CPU reference (atol=0).
 K above 256 runs on the GPU for full contiguous last-axis sorts and on the host
-otherwise; both are covered. The GPU full-sort NaN case checks the documented
-GPU policy directly because ONNX does not define NaN ordering.
+otherwise; both are covered. The NaN cases check the GPU policy directly
+because ONNX does not define NaN ordering.
 """
 
 from __future__ import annotations
@@ -53,6 +52,30 @@ def _make_topk_model(
     return make_model_from_nodes([node], [X], [values, indices], initializers=[k_init])
 
 
+def _make_dynamic_topk_model(
+    x_shape: list[int],
+    axis: int,
+    dtype=np.float16,
+):
+    out_shape = list(x_shape)
+    out_shape[axis] = None
+    X = helper.make_tensor_value_info("x", np_to_onnx_type(dtype), list(x_shape))
+    k = helper.make_tensor_value_info("k", np_to_onnx_type(np.int64), [1])
+    values = helper.make_tensor_value_info("values", np_to_onnx_type(dtype), out_shape)
+    indices = helper.make_tensor_value_info(
+        "indices", np_to_onnx_type(np.int64), out_shape
+    )
+    node = helper.make_node(
+        "TopK",
+        ["x", "k"],
+        ["values", "indices"],
+        axis=axis,
+        largest=1,
+        sorted=1,
+    )
+    return make_model_from_nodes([node], [X, k], [values, indices])
+
+
 def _distinct_rows(rng, rows: int, cols: int) -> np.ndarray:
     """Each row is a shuffled arange -> globally distinct within a row, so
     TopK has no ties to break."""
@@ -65,6 +88,19 @@ def _distinct_rows(rng, rows: int, cols: int) -> np.ndarray:
 
 
 class TestTopK:
+    def test_topk_dynamic_k_reuses_dynamic_output_extent(self, model_runner):
+        x_shape = [2, 3, 257]
+        model = _make_dynamic_topk_model(x_shape, axis=2)
+        x = (
+            np.random.default_rng(607)
+            .permutation(np.prod(x_shape))
+            .astype(np.float16)
+            .reshape(x_shape)
+        )
+        k = np.array([17], dtype=np.int64)
+        actual, expected = model_runner.run_sample(model, [x, k])
+        compare_outputs(actual, expected, atol=0)
+
     @pytest.mark.parametrize("largest", [1, 0])
     @pytest.mark.parametrize("sorted_", [1])
     def test_topk_axis1(self, model_runner, largest, sorted_):
@@ -132,6 +168,48 @@ class TestTopK:
         compare_outputs(actual, expected, atol=0)
 
     @pytest.mark.parametrize("largest", [1, 0])
+    @pytest.mark.parametrize("cols,k", [(18, 18), (1026, 3)])
+    def test_topk_small_k_nan_indices(self, model_runner, largest, cols, k):
+        x_shape = [1, 2, cols]
+        model = _make_topk_model(
+            x_shape, k, axis=2, largest=largest, sorted_=1, dtype=np.float16
+        )
+        x = np.full(x_shape, np.nan, dtype=np.float16)
+        x[0, 0, [2, cols - 3]] = [-np.inf, np.inf]
+        actual, _ = model_runner.run_sample(model, [x])
+
+        for row in range(x_shape[1]):
+            scores = x[0, row]
+            ranked_scores = -scores if largest else scores
+            expected_indices = sorted(
+                range(cols),
+                key=lambda i: (
+                    bool(np.isnan(scores[i])),
+                    0.0 if np.isnan(scores[i]) else float(ranked_scores[i]),
+                    i,
+                ),
+            )[:k]
+            np.testing.assert_array_equal(actual[1][0, row], expected_indices)
+            np.testing.assert_array_equal(actual[0][0, row], scores[expected_indices])
+
+    @pytest.mark.parametrize("largest", [1, 0])
+    def test_topk_small_k_threshold_handles_nan_and_ties(self, model_runner, largest):
+        # A single lane sees these keys in order and fills its local list with
+        # a NaN before it sees better, worse, and tied finite candidates.
+        block_size = 256
+        keys = np.array([5, 4, np.nan, 6, 3, 4, 7, 5], dtype=np.float16)
+        x_shape = [1, (len(keys) - 1) * block_size + 1]
+        x = np.full(x_shape, np.nan, dtype=np.float16)
+        x[0, ::block_size] = keys if largest else -keys
+        model = _make_topk_model(
+            x_shape, 3, axis=1, largest=largest, sorted_=1, dtype=np.float16
+        )
+        actual, _ = model_runner.run_sample(model, [x])
+        indices = [6 * block_size, 3 * block_size, 0]
+        np.testing.assert_array_equal(actual[1][0], indices)
+        np.testing.assert_array_equal(actual[0][0], x[0, indices])
+
+    @pytest.mark.parametrize("largest", [1, 0])
     @pytest.mark.parametrize(
         "axis_size,k",
         [
@@ -164,9 +242,9 @@ class TestTopK:
         compare_outputs(actual, expected, atol=0)
 
     @pytest.mark.parametrize("largest", [1, 0])
-    @pytest.mark.parametrize("cols", [256, 257, 1024, 9460])
+    @pytest.mark.parametrize("cols", [33, 64, 128, 163, 256, 257, 1024, 9460])
     def test_topk_large_full_sort(self, model_runner, cols, largest):
-        """Full sorts cover the K=256/257 dispatch boundary and large K."""
+        """Full sorts cover the short-row and K=256/257 dispatch boundaries."""
         x_shape = [2, cols]
         model = _make_topk_model(x_shape, cols, axis=1, largest=largest, sorted_=1)
         rng = np.random.default_rng(604)
@@ -175,12 +253,12 @@ class TestTopK:
         compare_outputs(actual, expected, atol=0)
 
     @pytest.mark.parametrize("largest", [1, 0])
-    def test_topk_large_full_sort_nan_policy(self, model_runner, largest):
+    @pytest.mark.parametrize("cols", [33, 128, 256, 512])
+    def test_topk_large_full_sort_nan_policy(self, model_runner, largest, cols):
         """Finite values precede NaNs; ties, including NaNs, use lower indices."""
-        cols = 512
         model = _make_topk_model([1, cols], cols, axis=1, largest=largest, sorted_=1)
         x = (np.arange(cols, dtype=np.float32) % 17)[np.newaxis, :]
-        x[0, [3, 100, 400]] = np.nan
+        x[0, [3, cols // 2, cols - 1]] = np.nan
         actual, _ = model_runner.run_sample(model, [x])
 
         expected_indices = sorted(

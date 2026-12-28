@@ -238,13 +238,29 @@ bool supports(const hipep_backend_split_desc &desc,
          indices.ne[3] != 1))
       return false;
   }
-  // Sources ggml 1.3 adds, which no lowering reads: a product's scales
-  // (ggml_mul_mat_ext, ggml_mul_mat_id_ext), an attention's bias
+  // A product's quantization scales (ggml_mul_mat_ext, ggml_mul_mat_id_ext):
+  // F32 and dense, which the emitter multiplies the product by (the weight's)
+  // or leaves out (the input's, which cancels).
+  if (op == "MUL_MAT" || op == "MUL_MAT_ID") {
+    for (int i = op == "MUL_MAT" ? 2 : 3; i < (op == "MUL_MAT" ? 4 : 5); ++i) {
+      if (node.src[i] < 0 || static_cast<size_t>(node.src[i]) >= desc.n_tensors)
+        continue;
+      const hipep_backend_tensor_desc &scale =
+          tensorAt(desc, static_cast<size_t>(node.src[i]));
+      if (hip::ggml::typeName(scale.type).value_or("") != "f32" ||
+          scale.nb[0] != 4 ||
+          scale.nb[1] != static_cast<uint64_t>(scale.ne[0]) * 4) {
+        logRefusal(node, "a scale that is not dense F32");
+        return false;
+      }
+    }
+  }
+  // Sources ggml 1.3 adds, which no lowering reads: an attention's bias
   // (ggml_flash_attn_ext_set_bias) and a gated delta rule's replay of pending
   // tokens (ggml_gated_delta_net_ext).
   static const std::map<std::string, int> kFirstUnreadSource = {
-      {"MUL_MAT", 2},
-      {"MUL_MAT_ID", 3},
+      {"MUL_MAT", 4},
+      {"MUL_MAT_ID", 5},
       {"FLASH_ATTN_EXT", 6},
       {"GATED_DELTA_NET", 6},
   };
