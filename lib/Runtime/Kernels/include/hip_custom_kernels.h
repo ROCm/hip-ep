@@ -426,6 +426,18 @@ HIP_KERNEL_API int hip_reduce_product(
     int rhs_rank, int first_axis, int num_axes, int mean, int hip_dtype);
 
 /* =========================================================================
+ * Repeated FP16 normalization of 4x4 matrices
+ * =========================================================================
+ *
+ * Each matrix is laid out row-major. The kernel adds epsilon once, then
+ * performs `iterations` rounds of x /= (ReduceSum(x, axis) + epsilon), with
+ * the reduction axis alternating between rows (2) and columns (3).
+ */
+HIP_KERNEL_API int hip_sinkhorn_norm(void* stream, const void* input,
+                                     void* output, int64_t matrix_count,
+                                     int64_t iterations, uint16_t epsilon_bits);
+
+/* =========================================================================
  * Quantized elementwise (Q(DQ(A) [OP] DQ(B))), OP belongs to {+,-,*,/}
  * =========================================================================
  *
