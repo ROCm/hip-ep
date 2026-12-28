@@ -51,6 +51,12 @@ void InferenceState::resolveEntryPoints(const LoadedArtifact &artifact) {
       hipdnn::abi::kInferenceCompute);
   cleanup_fn_ =
       artifact.get_method<int, void *>(hipdnn::abi::kInferenceCleanup);
+  state_stream_fn_ =
+      artifact.get_method<void *, void *>(hipdnn::abi::kStateGetStream);
+  defer_completion_fn_ =
+      artifact.get_method<int, void *>(hipdnn::abi::kStateDeferCompletion);
+  finish_completion_fn_ =
+      artifact.get_method<int, void *>(hipdnn::abi::kStateFinishCompletion);
   begin_compute_fn_ =
       artifact.get_method<void, void *>(hipdnn::abi::kRuntimeBeginCompute);
   set_output_allocator_fn_ =
@@ -252,6 +258,19 @@ static_assert(sizeof(void *) == 8, "expected 64-bit target");
 static_assert(offsetof(RuntimeStateHead, stream) == 0,
               "RuntimeState layout invariant: stream must be first field");
 } // namespace
+
+void *InferenceState::sampling_stream() const {
+  return state_stream_fn_ ? state_stream_fn_(state_) : nullptr;
+}
+
+bool InferenceState::defer_completion() const {
+  return defer_completion_fn_ && finish_completion_fn_ &&
+         defer_completion_fn_(state_) == 0;
+}
+
+int InferenceState::finish_completion() const {
+  return finish_completion_fn_(state_);
+}
 
 void *InferenceState::get_stream_raw() const {
   return state_ ? reinterpret_cast<RuntimeStateHead *>(state_)->stream

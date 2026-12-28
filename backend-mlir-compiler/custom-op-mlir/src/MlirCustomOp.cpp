@@ -25,7 +25,10 @@
 
 // HIPDNN_EP_PERF instrumentation dependencies
 #ifdef HIPDNN_EP_LINK_HIP_HOST
+#include "LlvmIrJit.h"
+#include "hip/native_sampling_abi.h"
 #include <hip/hip_runtime_api.h>
+#include <llvm/Support/DynamicLibrary.h>
 #endif
 #include <algorithm>
 #include <charconv>
@@ -45,6 +48,57 @@ DEF_ENV_PARAM(MORPHIZEN_DEBUG_MLIR_BACKEND, "0")
 #define MY_LOG(n) LOG_IF(INFO, ENV_PARAM(MORPHIZEN_DEBUG_MLIR_BACKEND) >= n)
 
 namespace mlir_compilation {
+
+#ifdef HIPDNN_EP_LINK_HIP_HOST
+namespace {
+using LaunchNativeSample = int (*)(const HipEpNativeSamplingV1 *, void *);
+using ExchangeNativeSample = HipEpNativeSamplingV1 *(*)(HipEpNativeSamplingV1 *);
+thread_local HipEpNativeSamplingV1 *native_sample_request;
+
+HipEpNativeSamplingV1 *exchangeNativeSample(HipEpNativeSamplingV1 *request) {
+  return std::exchange(native_sample_request, request);
+}
+
+LaunchNativeSample nativeSampleKernel() {
+  int device = 0;
+  if (hipGetDevice(&device) != hipSuccess)
+    return nullptr;
+  static thread_local int known_device = -1;
+  static thread_local LaunchNativeSample kernel = nullptr;
+  if (known_device == device)
+    return kernel;
+
+  known_device = device;
+  kernel = nullptr;
+  hipDeviceProp_t props{};
+  if (hipGetDeviceProperties(&props, device) != hipSuccess)
+    return nullptr;
+  const std::string arch(props.gcnArchName);
+  if (arch.substr(0, arch.find(':')) != "gfx1151")
+    return nullptr;
+  for (const auto &path : customop::customKernelLibraryCandidates("gfx1151")) {
+    auto lib = llvm::sys::DynamicLibrary::getPermanentLibrary(path.c_str());
+    if (lib.isValid()) {
+      kernel = reinterpret_cast<LaunchNativeSample>(
+          lib.getAddressOfSymbol("hip_ep_launch_native_sample_v1"));
+      break; // Match the decoder loader's architecture preference.
+    }
+  }
+  return kernel;
+}
+} // namespace
+
+#if defined(_WIN32)
+#define HIP_EP_SAMPLING_EXPORT __declspec(dllexport)
+#else
+#define HIP_EP_SAMPLING_EXPORT __attribute__((visibility("default")))
+#endif
+extern "C" HIP_EP_SAMPLING_EXPORT ExchangeNativeSample
+HipEpGetNativeSamplingV1() {
+  return nativeSampleKernel() ? &exchangeNativeSample : nullptr;
+}
+#undef HIP_EP_SAMPLING_EXPORT
+#endif
 
 // Tensor marshaling state - holds tensors, shapes, and span
 struct TensorData {
@@ -591,6 +645,9 @@ struct OutputAllocatorCtx {
   std::vector<PendingD2H> pending_d2h; // filled during compute, consumed after
   // Output-completeness guard: which metadata outputs received an alloc call.
   std::vector<bool> allocated;
+#ifdef HIPDNN_EP_LINK_HIP_HOST
+  bool has_native_sample_row = false;
+#endif
 };
 
 #ifdef HIPDNN_EP_LINK_HIP_HOST
@@ -652,6 +709,10 @@ void *output_allocate_cb(void *self, int64_t out_idx, const int64_t *shape,
     octx->allocated[static_cast<size_t>(out_idx)] = true;
 
     if (mem_type == TENSOR_MEMORY_GPU) {
+#ifdef HIPDNN_EP_LINK_HIP_HOST
+      if (native_sample_request && ort_ptr == native_sample_request->logits)
+        octx->has_native_sample_row = true;
+#endif
       // Zero-copy: ORT buffer is already GPU-accessible (e.g. the EP's
       // host-mapped allocator, or caller-provided device memory). The DLL
       // writes into it directly.
@@ -812,6 +873,28 @@ void MlirCustomOp::compute_with_output_allocator(
 #ifdef HIPDNN_EP_LINK_HIP_HOST
   if (perf)
     timer->record_start();
+
+  // The native sampler borrows the completed logits inside this partition.
+  // Defer the runtime's final fence only for a partition owning that output.
+  // The exact binding address is also checked by the allocator callback.
+  const auto launch_sample = native_sample_request ? nativeSampleKernel() : nullptr;
+  const auto sampling_stream = launch_sample ? inference_state_->sampling_stream() : nullptr;
+  const bool owns_logits = sampling_stream && native_sample_request->logits_name &&
+      std::any_of(octx.outputs->begin(), octx.outputs->end(), [&](const auto &output) {
+        return output.name() == native_sample_request->logits_name;
+      });
+  struct DeferredCompletion {
+    const customop::InferenceState *state;
+    bool active;
+    ~DeferredCompletion() {
+      if (active)
+        (void)state->finish_completion();
+    }
+    int finish() {
+      active = false;
+      return state->finish_completion();
+    }
+  } deferred{inference_state_.get(), owns_logits && inference_state_->defer_completion()};
 #endif
 
   int ret = inference_state_->compute(&inputs.span);
@@ -849,6 +932,23 @@ void MlirCustomOp::compute_with_output_allocator(
   }
 
 #ifdef HIPDNN_EP_LINK_HIP_HOST
+  HipEpNativeSamplingV1 *request = nullptr;
+  int launched = -1;
+  if (octx.has_native_sample_row && sampling_stream && native_sample_request) {
+    request = std::exchange(native_sample_request, nullptr);
+    launched = launch_sample(request, sampling_stream);
+    request->ordered_completion = deferred.active;
+  }
+  if (deferred.active) {
+    // One drain covers both the decoder and sampler. A decoder error must
+    // retain its original semantics and must never commit a sampled token.
+    if (const int status = deferred.finish(); status != 0)
+      throw std::runtime_error("Deferred decoder completion failed with code: " + std::to_string(status));
+  } else if (request && hipStreamSynchronize(static_cast<hipStream_t>(sampling_stream)) != hipSuccess) {
+    launched = -1;
+  }
+  if (request && launched != 0)
+    *request->host_token = -1;
   // Deferred host-output copies. The 2-arg interface already stream-synced, so
   // the GPU scratch holds final data; a blocking hipMemcpy is safe.
   for (const auto &p : octx.pending_d2h) {

@@ -102,6 +102,10 @@ public:
   int kv_mirror_begin(const void *table) const;
   int kv_mirror_finish() const;
 
+  void *sampling_stream() const;
+  bool defer_completion() const;
+  int finish_completion() const;
+
   // Diagnostic-only accessor: returns the hipStream_t used by
   // inference_compute, as a void*.  Relies on RuntimeState
   // (lib/Runtime/runtime_state_internal.h) keeping hipStream_t as its first
@@ -141,6 +145,9 @@ private:
   using CleanupFn = int (*)(void *);
   ComputeFn compute_fn_;
   CleanupFn cleanup_fn_;
+  void *(*state_stream_fn_)(void *){};
+  int (*defer_completion_fn_)(void *){};
+  int (*finish_completion_fn_)(void *){};
 
   // Cached so begin_compute() is a single indirect call on the decode hot
   // path. Null when the module does not export the hook.
