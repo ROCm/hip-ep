@@ -144,6 +144,26 @@ add_test(NAME Loom.CompilerPackage
           --driver $<TARGET_FILE:test-loom-packed-compiler>
           --package "${PROJECT_BINARY_DIR}/share/hip-ep/loom")
 
+if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
+  add_executable(test-loom-compiler-tool test_loom_compiler_tool.cpp)
+  target_include_directories(test-loom-compiler-tool PRIVATE
+    "${PROJECT_SOURCE_DIR}/lib/Loom/Core")
+  target_link_libraries(test-loom-compiler-tool PRIVATE HipLoom)
+  add_test(NAME Loom.CompilerToolTimeout COMMAND test-loom-compiler-tool)
+endif()
+
+add_executable(test-loom-compile-scheduler test_loom_compile_scheduler.cpp)
+target_include_directories(test-loom-compile-scheduler PRIVATE
+  "${PROJECT_SOURCE_DIR}/lib/Loom/Core")
+target_link_libraries(test-loom-compile-scheduler PRIVATE HipLoom)
+add_test(NAME Loom.CompileScheduler COMMAND test-loom-compile-scheduler)
+
+get_property(_loom_jobs_processors GLOBAL PROPERTY HIP_LOOM_PROCESSORS)
+list(GET _loom_jobs_processors 0 _loom_jobs_processor)
+add_test(NAME Loom.CompileJobs
+  COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/loom_compile_jobs.py"
+          $<TARGET_FILE:hip-mlir-opt> "${_loom_jobs_processor}")
+
 # Unlisted shapes use the nearest listed shape's schedules (frozen rule).
 add_executable(test-loom-schedule-forwarding test_loom_schedule_forwarding.cpp)
 target_include_directories(test-loom-schedule-forwarding PRIVATE

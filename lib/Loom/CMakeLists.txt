@@ -172,6 +172,9 @@ foreach(_path IN LISTS _loom_inputs)
 endforeach()
 # The compiler's own sources also shape its output.
 set(_loom_sources Core/CompilePass.cpp Core/OperatorProvider.cpp
+    Core/CompileScheduler.cpp Core/CompileScheduler.h Core/ToolRunner.cpp Core/ToolRunner.h
+    Core/RecipeInvocation.cpp Core/RecipeInvocation.h
+    Core/RecipeCompiler.cpp Core/RecipeCompiler.h
     Core/OperatorProvider.h Ops/Registry.cpp Ops/Providers.h
     Ops/MatmulPacked/Compiler/PackedMatmulProvider.cpp
     Ops/MatmulPacked/Compiler/PackedCompiler.cpp Ops/MatmulPacked/Compiler/PackedCompiler.h
@@ -200,6 +203,10 @@ add_public_tablegen_target(HipLoomPassesIncGen)
 
 add_library(HipLoom STATIC
   Core/CompilePass.cpp
+  Core/CompileScheduler.cpp
+  Core/RecipeInvocation.cpp
+  Core/RecipeCompiler.cpp
+  Core/ToolRunner.cpp
   Core/DeviceTarget.cpp
   Core/HostLaunchLowering.cpp
   Core/OperatorProvider.cpp

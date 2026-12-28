@@ -7,13 +7,26 @@
 #include "llvm/ADT/STLFunctionalExtras.h"
 
 namespace mlir::hip::loom {
-// Read the preparer's command bindings, compile their device units and embed
-// only manifests whose device ABI matches the prepared host program.
-using CompileDeviceUnit = llvm::function_ref<llvm::Error(
-    const std::filesystem::path &source, const std::filesystem::path &hsaco,
-    const std::filesystem::path &manifest)>;
+struct PreparedDeviceUnit {
+  std::string entry;
+  std::string hsaco, manifest;
+};
+
+struct PreparedProjection {
+  llvm::json::Object host;
+  llvm::json::Array commands;
+  std::vector<PreparedDeviceUnit> units;
+};
+
+// Read and validate the preparer's command bindings and collect device units
+// in dispatch order.
+llvm::Expected<PreparedProjection>
+readPreparedProjection(const RecipeOutputs &outputs, const ProjectionSpec &spec,
+                       llvm::StringRef codebooks);
+
+// Only manifests
+// whose device ABI matches the prepared host program are embedded.
 llvm::Expected<CompiledProjection>
-readPreparedProjection(const std::filesystem::path &bundle,
-                       const ProjectionSpec &spec, llvm::StringRef codebooks,
-                       CompileDeviceUnit compileUnit);
+assembleProjection(PreparedProjection &prepared, const ProjectionSpec &spec,
+                   llvm::StringRef codebooks, const RecipeOutputs &outputs);
 } // namespace mlir::hip::loom
