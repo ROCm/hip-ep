@@ -274,7 +274,7 @@ func.func @channels_1280_512(%ctx: !hip.context, %x: tensor<1x1280x8x8xf16>)
 
 // -----
 
-// The linear T store exceeds 2 GiB even though its element count fits.
+// Padding C to 16 and K to 5592416 pushes the filter store past 2 GiB.
 // Disabling the profitability gate must not bypass the descriptor limit.
 // DEFGATE-LABEL: func.func @oversized_filter
 // DEFGATE-NOT: hip.winograd_conv
@@ -282,13 +282,13 @@ func.func @channels_1280_512(%ctx: !hip.context, %x: tensor<1x1280x8x8xf16>)
 // NONE-LABEL: func.func @oversized_filter
 // NONE-NOT: hip.winograd_conv
 // NONE: hip.conv(
-func.func @oversized_filter(%ctx: !hip.context, %x: tensor<1x16x8x8xf16>)
+func.func @oversized_filter(%ctx: !hip.context, %x: tensor<1x4x8x8xf16>)
     -> tensor<1x5592408x8x8xf16> {
-  %w = hip.constant {value = dense<0.5> : tensor<5592408x16x3x3xf16>} : tensor<5592408x16x3x3xf16>
+  %w = hip.constant {value = dense<0.5> : tensor<5592408x4x3x3xf16>} : tensor<5592408x4x3x3xf16>
   %b = hip.constant {value = dense<0.0> : tensor<5592408xf16>} : tensor<5592408xf16>
   %i0 = tensor.empty() : tensor<1x5592408x8x8xf16>
-  %c = hip.conv(%ctx) ins(%x, %w, %b : tensor<1x16x8x8xf16>,
-      tensor<5592408x16x3x3xf16>, tensor<5592408xf16>) outs(%i0 : tensor<1x5592408x8x8xf16>)
+  %c = hip.conv(%ctx) ins(%x, %w, %b : tensor<1x4x8x8xf16>,
+      tensor<5592408x4x3x3xf16>, tensor<5592408xf16>) outs(%i0 : tensor<1x5592408x8x8xf16>)
       {kernel_shape = [3, 3], strides = [1, 1], pads = [1, 1, 1, 1],
        dilations = [1, 1], group = 1 : i64} : tensor<1x5592408x8x8xf16>
   return %c : tensor<1x5592408x8x8xf16>

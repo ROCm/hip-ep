@@ -24,7 +24,8 @@
 // compiler records which instance (configuration) each op uses. This entry
 // prepares the filter and launches that instance.
 //
-// The kernel reads the filter as a [rows, 3, K, C] Winograd store, not as the
+// The kernel reads the filter as a Winograd store blocked by 16 K x 16 C
+// ([Kp/16, Cp/16, rows * 3, 16, 16], hip_custom_kernels.h), not as the
 // [K, C, 3, 3] model weight. The weight is a model constant, so the store is
 // built on the first call and kept in the op state for the session. The kernel
 // reads HIP_WINOGRAD_INPUT_GUARD_BYTES (16) around the input; the compiler
@@ -107,9 +108,8 @@ int wrap_winograd_conv(RuntimeState *state, int32_t op_state_slot,
   }
   void *stream = hipdnn_ep_state_get_stream(state);
   if (!ws->store) {
-    const size_t bytes = static_cast<size_t>(full_transform ? 9 : 12) * K * C *
-                             sizeof(uint16_t) +
-                         HIP_WINOGRAD_FILTER_SLACK_BYTES;
+    const size_t bytes = static_cast<size_t>(
+        hip_winograd_f23_store_bytes(K, C, full_transform ? 1 : 0));
     void *store = nullptr;
     if (hipdnn_ep_state_device_alloc(state, &store, bytes) != hipSuccess) {
       fprintf(stderr,

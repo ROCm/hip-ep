@@ -22,6 +22,7 @@ add_executable(test-default-winograd test_default_winograd.cpp)
 target_compile_features(test-default-winograd PRIVATE cxx_std_17)
 target_include_directories(test-default-winograd PRIVATE
   ${CMAKE_SOURCE_DIR}/include
+  ${CMAKE_SOURCE_DIR}/lib/Runtime/Kernels/include
 )
 add_test(NAME DefaultWinogradUnit COMMAND test-default-winograd)
 

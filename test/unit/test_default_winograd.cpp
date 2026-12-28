@@ -4,6 +4,7 @@
  */
 #include "hip/Dialect/Hip/Transforms/DefaultFlowWinogradParams.h"
 #include "hip/Dialect/Hip/Transforms/WinogradConfig.h"
+#include "hip_custom_kernels.h"
 
 #include <cstdio>
 
@@ -25,12 +26,13 @@ int main() {
             }
           }
 
-  // With C = 1, K = 89478485 fits without slack but not with it.
-  if (!winogradFilterFits(89478484, 1) || winogradFilterFits(89478485, 1) ||
-      winogradFilterFits(10240, 10240) || winogradFilterFits(INT64_MAX, 2)) {
-    std::fprintf(stderr, "linear filter byte range mismatch\n");
-    return 1;
-  }
+  for (int k : {1, 16, 17, 5592400, 5592401, 10000000})
+    for (int c : {4, 16, 17, 512, 1024})
+      if (winogradFilterFits(k, c) !=
+          (hip_winograd_f23_store_bytes(k, c, 0) <= INT32_MAX)) {
+        std::fprintf(stderr, "filter range mismatch: K=%d C=%d\n", k, c);
+        return 1;
+      }
 
   if (selectWinogradConfig(1, 1000, 1499, kDefaultEightWaveWork).waves != 4 ||
       selectWinogradConfig(2, 1000, 750, kDefaultEightWaveWork).waves != 8) {
