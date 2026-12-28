@@ -36,10 +36,17 @@ env:
   ONNXRUNTIME_VERSION: "1.31.0"
   ONNXRUNTIME_PR_PATCHES: ""
   OGA_VERSION: "0.20.0"
-  # Space-separated microsoft/onnxruntime-genai PR numbers fetched from
-  # pull/<n>.diff and applied on top of v<OGA_VERSION>. Part of the OGA cache
-  # key. Remove a PR once it lands in the pinned OGA release.
-  OGA_PR_PATCHES: "3109 3032 3098 3118 3097 3085 3125"
+  # Apply immutable GenAI PR comparisons in order on top of v<OGA_VERSION>.
+  # Each entry records the PR number, merge base, and exact head commit.
+  OGA_PR_PATCHES: >-
+    3109:68745efd083d0cb03b94e7c3f175a918abf428f6...26f4f33d44f3148388a7ba3335b48f0cfe058cb4
+    3032:76194aa44a53c03522beec7c8bd8ca361dcba969...fec9646adb395d41e8b1aec69aaaee3c68a9160d
+    3098:68745efd083d0cb03b94e7c3f175a918abf428f6...af89a199c8a2301c81e98565293300d4920db781
+    3118:68745efd083d0cb03b94e7c3f175a918abf428f6...9d137f69db71d39b0823fee83bd734e3fd69f540
+    3097:68745efd083d0cb03b94e7c3f175a918abf428f6...b0af5fec39afa668fe7e4c05ebbc7aed70c62ffb
+    3085:68745efd083d0cb03b94e7c3f175a918abf428f6...a72fcb5f0138aed30121f606c780375139f54423
+    3125:68745efd083d0cb03b94e7c3f175a918abf428f6...a1ddf4c989bd18e3034a4d1d6cf78e8abec24805
+    3160:d779f61e5d2b6a0bc40102faaf0d86de53899a9d...f4283df58f9744a4194d0e7cb091411cbd89033c
   ACTIONS_ALLOW_USE_UNSECURE_NODE_VERSION: "true"
   AMDGPU_EP_REF: "81e33904c7d652a54b07009d2d0eeeab741ebe2b"
   # Space-separated onnxruntime/onnxruntime-ep-amdgpu PR numbers applied on top
@@ -529,7 +536,9 @@ jobs:
       - name: Compute cache key
         id: key
         shell: bash
-        run: echo "value=windows-oga-${{ env.OGA_VERSION }}-engbench-pr${{ env.OGA_PR_PATCHES }}-ort${{ env.ONNXRUNTIME_VERSION }}-ortpr${{ env.ONNXRUNTIME_PR_PATCHES }}" >> "$GITHUB_OUTPUT"
+        run: |
+          patch_key=$(printf '%s\n' "$OGA_PR_PATCHES" | sha256sum | cut -d' ' -f1)
+          echo "value=windows-oga-${OGA_VERSION}-engbench-${patch_key}-ort${ONNXRUNTIME_VERSION}-ortpr${ONNXRUNTIME_PR_PATCHES}" >> "$GITHUB_OUTPUT"
 
       # Same as amdgpu: materialize a cache hit so the upload below always
       # publishes this run's copy. A later eviction must not strand the build.
@@ -612,14 +621,10 @@ jobs:
         env:
           OGA_PRS: ${{ env.OGA_PR_PATCHES }}
         run: |
-          $prs = $env:OGA_PRS.Trim()
-          if (-not $prs) {
-            Write-Host "OGA_PR_PATCHES is empty; nothing to apply"
-            exit 0
-          }
-          # pull/<n>.diff is the PR's net diff against its merge base. Replaying
-          # pull/<n>.patch with `git am` drops the conflict resolution of any
-          # "merge main" commit in the PR.
+          $pins = @("$env:OGA_PRS" -split '\s+' | Where-Object { $_ })
+          # Fetch each PR's net diff at the pinned commits. In particular, the
+          # cumulative selection patch includes its policy and adapter commits,
+          # even after those reviews merge or the selection PR is restacked.
           # --3way is required, not an optimization: a PR branched off main
           # carries context lines that main has since edited but the pinned tag
           # has not, and a plain apply rejects those hunks. The merge keeps the
@@ -630,9 +635,13 @@ jobs:
           # excluded because the build does not use them and some no longer
           # exist at the pinned tag. Markdown is excluded because the build
           # does not read it and doc edits across the listed PRs conflict.
-          foreach ($pr in $prs -split '\s+') {
-            if (-not $pr) { continue }
-            $url = "https://github.com/microsoft/onnxruntime-genai/pull/$pr.diff"
+          foreach ($entry in $pins) {
+            if ($entry -notmatch '^(\d+):([0-9a-f]{40}\.\.\.[0-9a-f]{40})$') {
+              throw "Invalid GenAI patch pin: $entry"
+            }
+            $pr = $Matches[1]
+            $range = $Matches[2]
+            $url = "https://github.com/microsoft/onnxruntime-genai/compare/$range.diff"
             $tmp = Join-Path $env:RUNNER_TEMP "oga-pr-$pr.diff"
             Write-Host "Fetching $url"
             # github.com throttles raw .diff fetches with HTTP 429.
@@ -643,6 +652,12 @@ jobs:
               throw "PR #$pr failed to apply (exit $LASTEXITCODE)"
             }
           }
+          $tree = git write-tree
+          if ($LASTEXITCODE -ne 0) { throw 'Could not record the GenAI source tree' }
+          $artifacts = '${{ runner.workspace }}\oga-artifacts'
+          New-Item -ItemType Directory -Path $artifacts -Force | Out-Null
+          @("version=v$env:OGA_VERSION", "tree=$tree") + $pins |
+            Set-Content -LiteralPath (Join-Path $artifacts 'oga-source.txt') -Encoding utf8
 
       - name: Prepare ORT_HOME for OGA
         if: steps.cache-oga.outputs.cache-hit != 'true'

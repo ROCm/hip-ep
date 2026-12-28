@@ -441,6 +441,9 @@ jobs:
         if: ${{ !inputs.docs_only && !cancelled() }}
         timeout-minutes: 240
         shell: pwsh
+        env:
+          ORTGENAI_ENABLE_AMDGPU_TOKEN_SELECTION: "1"
+          ORTGENAI_AMDGPU_TOKEN_SELECTION_DIAGNOSTICS: "1"
         run: |
           $ErrorActionPreference = 'Continue'
           $PSNativeCommandUseErrorActionPreference = $false
@@ -955,6 +958,9 @@ jobs:
       - name: Run VLM benchmark (Python + C++ bin)
         timeout-minutes: 240
         shell: pwsh
+        env:
+          ORTGENAI_ENABLE_AMDGPU_TOKEN_SELECTION: "1"
+          ORTGENAI_AMDGPU_TOKEN_SELECTION_DIAGNOSTICS: "1"
         run: |
           $ErrorActionPreference = 'Continue'
           $PSNativeCommandUseErrorActionPreference = $false
@@ -1388,6 +1394,19 @@ jobs:
           if-no-files-found: ignore
           # perf_summary is re-run on its own; keep one baseline artifact per run.
           overwrite: true
+
+      - name: Verify AMDGPU token selection activation
+        if: ${{ !cancelled() }}
+        shell: pwsh
+        run: |
+          $logs = Get-ChildItem 'oga-results/*.txt', 'vlm-results/*.txt' -ErrorAction SilentlyContinue
+          $active = @($logs | Select-String -List -Pattern 'AMDGPU token selection: attempted=\d+ committed=[1-9]\d*\b')
+          if ($active.Count -eq 0) {
+            throw 'The Windows GenAI benchmarks did not record a GPU-selected token'
+          }
+          foreach ($match in $active) {
+            Write-Host "$($match.Filename): $($match.Line)"
+          }
 
       - name: Check TTFT / TPS vs main
         if: ${{ !cancelled() }}

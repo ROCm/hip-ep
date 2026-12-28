@@ -19,6 +19,11 @@ namespace {
 // axis. The runtime is responsible for reading it -- we only forward the
 // pointer plus the axis dtype enum so the runtime knows whether to treat
 // the byte buffer as int32 or int64.
+//
+// With `static_axis` the call is instead
+//   wrap_cumsum_static(state, x_ptr, y_ptr, x_shape_ptr, x_rank,
+//                      num_elements, data_type, axis, exclusive, reverse)
+// and the runtime never reads `axis`, which would synchronize the stream.
 struct CumSumOpLowering : public ConvertOpToLLVMPattern<CumSumOp> {
   using ConvertOpToLLVMPattern::ConvertOpToLLVMPattern;
 
@@ -76,6 +81,25 @@ struct CumSumOpLowering : public ConvertOpToLLVMPattern<CumSumOp> {
     Value axisDtypeVal = createI64Const(axisDtype);
     Value exclusiveVal = createI64Const(op.getExclusive());
     Value reverseVal = createI64Const(op.getReverse());
+
+    if (std::optional<int64_t> staticAxis = op.getStaticAxis()) {
+      SmallVector<Type, 10> staticTypes = {
+          ptrType, ptrType, ptrType, // state, x, y
+          ptrType, i64Type,          // x_shape, x_rank
+          i64Type, i64Type, i64Type, // num_elements, data_type, axis
+          i64Type, i64Type};         // exclusive, reverse
+      FailureOr<LLVM::LLVMFuncOp> staticFn = LLVM::lookupOrCreateFn(
+          rewriter, module, kWrapCumSumStatic, staticTypes, i32Type);
+      if (failed(staticFn))
+        return failure();
+      SmallVector<Value, 10> staticArgs = {
+          statePtr,     xPtr,        yPtr,        shapeArr,
+          rankVal,      numElements, dataTypeVal, createI64Const(*staticAxis),
+          exclusiveVal, reverseVal};
+      LLVM::CallOp::create(rewriter, loc, *staticFn, staticArgs);
+      rewriter.eraseOp(op);
+      return success();
+    }
 
     SmallVector<Type, 11> paramTypes = {
         ptrType, ptrType, ptrType, ptrType, // state, x, axis, y
