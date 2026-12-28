@@ -10617,17 +10617,17 @@ __global__ void unpack_zp_u8_to_fp16_kernel(
     _Float16* __restrict__ zp_fp16,
     int N, int groups_k, int packed_cols)
 {
-    int n  = static_cast<int>(blockIdx.y);
-    int g2 = static_cast<int>(blockIdx.x) * blockDim.x + threadIdx.x;
-    if (n >= N || g2 >= packed_cols) return;
+    const uint32_t i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= static_cast<uint32_t>(N) * packed_cols) return;
 
-    unsigned char packed = zp_packed[n * packed_cols + g2];
-    int g_lo = g2 * 2;
+    unsigned char packed = zp_packed[i];
+    const size_t row = static_cast<size_t>(i / packed_cols) * groups_k;
+    int g_lo = static_cast<int>(i % packed_cols) * 2;
     int g_hi = g_lo + 1;
 
-    zp_fp16[n * groups_k + g_lo] = static_cast<_Float16>(packed & 0xF);
+    zp_fp16[row + g_lo] = static_cast<_Float16>(packed & 0xF);
     if (g_hi < groups_k)
-        zp_fp16[n * groups_k + g_hi] = static_cast<_Float16>(packed >> 4);
+        zp_fp16[row + g_hi] = static_cast<_Float16>(packed >> 4);
 }
 
 /* Unpack packed nibble ZPs [N, ceil(k_blocks/2)] → [N, k_blocks] uint8,
@@ -10638,15 +10638,15 @@ __global__ void unpack_zp_nibbles_to_u8_kernel(
     uint8_t* __restrict__ out,
     int N, int k_blocks, int packed_cols)
 {
-    int n  = static_cast<int>(blockIdx.y);
-    int g2 = static_cast<int>(blockIdx.x) * blockDim.x + threadIdx.x;
-    if (n >= N || g2 >= packed_cols) return;
+    const uint32_t i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= static_cast<uint32_t>(N) * packed_cols) return;
 
-    uint8_t p = packed[n * packed_cols + g2];
-    int g_lo = g2 * 2;
-    out[n * k_blocks + g_lo] = p & 0xF;
+    uint8_t p = packed[i];
+    const size_t row = static_cast<size_t>(i / packed_cols) * k_blocks;
+    int g_lo = static_cast<int>(i % packed_cols) * 2;
+    out[row + g_lo] = p & 0xF;
     if (g_lo + 1 < k_blocks)
-        out[n * k_blocks + g_lo + 1] = p >> 4;
+        out[row + g_lo + 1] = p >> 4;
 }
 
 /* Unpack packed 2-bit ZPs [N, ceil(k_blocks/4)] → [N, k_blocks] uint8, one
@@ -10661,17 +10661,17 @@ __global__ void unpack_zp_2bit_to_u8_kernel(
     uint8_t* __restrict__ out,
     int N, int k_blocks, int packed_cols)
 {
-    int n  = static_cast<int>(blockIdx.y);
-    int g4 = static_cast<int>(blockIdx.x) * blockDim.x + threadIdx.x;
-    if (n >= N || g4 >= packed_cols) return;
+    const uint32_t i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= static_cast<uint32_t>(N) * packed_cols) return;
 
-    uint8_t p = packed[n * packed_cols + g4];
-    int g0 = g4 * 4;
+    uint8_t p = packed[i];
+    const size_t row = static_cast<size_t>(i / packed_cols) * k_blocks;
+    int g0 = static_cast<int>(i % packed_cols) * 4;
 #pragma unroll
     for (int j = 0; j < 4; ++j) {
         int g = g0 + j;
         if (g < k_blocks)
-            out[n * k_blocks + g] = (p >> (2 * j)) & 0x3;
+            out[row + g] = (p >> (2 * j)) & 0x3;
     }
 }
 
@@ -10688,9 +10688,10 @@ __global__ void unpack_zp_3bit_to_u8_kernel(
     uint8_t* __restrict__ out,
     int N, int k_blocks, int packed_cols)
 {
-    int n = static_cast<int>(blockIdx.y);
-    int g = static_cast<int>(blockIdx.x) * blockDim.x + threadIdx.x;
-    if (n >= N || g >= k_blocks) return;
+    const uint32_t i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= static_cast<uint32_t>(N) * k_blocks) return;
+    const uint32_t n = i / k_blocks;
+    const int g = static_cast<int>(i % k_blocks);
 
     int bit_pos = g * 3;
     int bp = bit_pos >> 3;
@@ -10699,7 +10700,17 @@ __global__ void unpack_zp_3bit_to_u8_kernel(
     uint32_t lo = row[bp];
     uint32_t hi = (bp + 1 < packed_cols) ? row[bp + 1] : 0u;
     uint32_t combined = lo | (hi << 8);
-    out[n * k_blocks + g] = static_cast<uint8_t>((combined >> sh) & 0x7);
+    out[i] = static_cast<uint8_t>((combined >> sh) & 0x7);
+}
+
+constexpr int kUnpackZpThreads = 256;
+
+// The whole [N, cols] table along x: gfx12 rejects a launch with too many
+// blocks in y, which the rows of an lm_head exceed.
+static dim3 unpackZpGrid(int N, int cols)
+{
+    const size_t n = static_cast<size_t>(N) * cols;
+    return dim3(static_cast<unsigned>((n + kUnpackZpThreads - 1) / kUnpackZpThreads));
 }
 
 // Stand-alone launchers (declared in hip_custom_kernels.h). Used by the
@@ -10711,12 +10722,8 @@ extern "C" void hip_matmul_nbits_unpack_zp_u8(
     void* stream, const void* zp_packed, void* dst_u8, int N, int groups_k)
 {
     int packed_cols = (groups_k + 1) / 2;
-    constexpr int THR = 256;
-    dim3 grid(static_cast<unsigned>((packed_cols + THR - 1) / THR),
-              static_cast<unsigned>(N));
-    dim3 block(THR);
     hipLaunchKernelGGL(unpack_zp_nibbles_to_u8_kernel,
-                       grid, block, 0, static_cast<hipStream_t>(stream),
+                       unpackZpGrid(N, packed_cols), dim3(kUnpackZpThreads), 0, static_cast<hipStream_t>(stream),
                        static_cast<const uint8_t*>(zp_packed),
                        static_cast<uint8_t*>(dst_u8),
                        N, groups_k, packed_cols);
@@ -10726,12 +10733,8 @@ extern "C" void hip_matmul_nbits_unpack_zp_u8_2bit(
     void* stream, const void* zp_packed, void* dst_u8, int N, int groups_k)
 {
     int packed_cols = (groups_k + 3) / 4;
-    constexpr int THR = 256;
-    dim3 grid(static_cast<unsigned>((packed_cols + THR - 1) / THR),
-              static_cast<unsigned>(N));
-    dim3 block(THR);
     hipLaunchKernelGGL(unpack_zp_2bit_to_u8_kernel,
-                       grid, block, 0, static_cast<hipStream_t>(stream),
+                       unpackZpGrid(N, packed_cols), dim3(kUnpackZpThreads), 0, static_cast<hipStream_t>(stream),
                        static_cast<const uint8_t*>(zp_packed),
                        static_cast<uint8_t*>(dst_u8),
                        N, groups_k, packed_cols);
@@ -10741,12 +10744,8 @@ extern "C" void hip_matmul_nbits_unpack_zp_u8_3bit(
     void* stream, const void* zp_packed, void* dst_u8, int N, int groups_k)
 {
     int packed_cols = (groups_k * 3 + 7) / 8;
-    constexpr int THR = 256;
-    dim3 grid(static_cast<unsigned>((groups_k + THR - 1) / THR),
-              static_cast<unsigned>(N));
-    dim3 block(THR);
     hipLaunchKernelGGL(unpack_zp_3bit_to_u8_kernel,
-                       grid, block, 0, static_cast<hipStream_t>(stream),
+                       unpackZpGrid(N, groups_k), dim3(kUnpackZpThreads), 0, static_cast<hipStream_t>(stream),
                        static_cast<const uint8_t*>(zp_packed),
                        static_cast<uint8_t*>(dst_u8),
                        N, groups_k, packed_cols);
@@ -10756,12 +10755,8 @@ extern "C" void hip_matmul_nbits_convert_zp_fp16(
     void* stream, const void* zp_packed, void* dst_fp16, int N, int groups_k)
 {
     int packed_cols = (groups_k + 1) / 2;
-    constexpr int THR = 256;
-    dim3 grid(static_cast<unsigned>((packed_cols + THR - 1) / THR),
-              static_cast<unsigned>(N));
-    dim3 block(THR);
     hipLaunchKernelGGL(unpack_zp_u8_to_fp16_kernel,
-                       grid, block, 0, static_cast<hipStream_t>(stream),
+                       unpackZpGrid(N, packed_cols), dim3(kUnpackZpThreads), 0, static_cast<hipStream_t>(stream),
                        static_cast<const unsigned char*>(zp_packed),
                        static_cast<_Float16*>(dst_fp16),
                        N, groups_k, packed_cols);
