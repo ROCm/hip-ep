@@ -225,9 +225,9 @@ MatMulToHip::matchAndRewrite(mlir::Operation *op,
   attrs.push_back(
       rewriter.getNamedAttr("transB", rewriter.getI64IntegerAttr(0)));
 
-  const BatchPlan plan = planBatchBroadcast(
-      mlir::cast<mlir::RankedTensorType>(a.getType()),
-      mlir::cast<mlir::RankedTensorType>(b.getType()));
+  const BatchPlan plan =
+      planBatchBroadcast(mlir::cast<mlir::RankedTensorType>(a.getType()),
+                         mlir::cast<mlir::RankedTensorType>(b.getType()));
   if (plan.kind == BatchPlan::FoldIntoM) {
     rewriter.replaceOp(op,
                        buildFoldedMatmul(rewriter, loc, context, a, b, *init,
