@@ -6,12 +6,14 @@
 // Lowers a compiled hip.matmul_packed to wrap_packed_matmul
 // (lib/Loom/Runtime/packed_matmul.cpp). A compiler backend has attached the
 // image (`hip.packed.image`, an LLVM global) and the host grid function
-// (`hip.packed.grid`); without them the operation stays illegal. The HIP
-// pipeline adds these patterns to convert-hip-to-llvm in builds with
-// HIP_EP_ENABLE_LOOM (lib/Dialect/Hip/Transforms/Pipelines.cpp).
+// (`hip.packed.grid`); without them the operation stays illegal. The
+// packed-matmul provider contributes these patterns to convert-hip-to-llvm in
+// builds with HIP_EP_ENABLE_LOOM (Compiler/PackedMatmulProvider.cpp).
+
+#include "PackedMatmulLowering.h"
 
 #include "HipToLLVMUtils.h"
-#include "hip/Loom/Loom.h"
+#include "hip/Dialect/Hip/IR/HipDialect.h"
 
 namespace mlir::hip {
 namespace {

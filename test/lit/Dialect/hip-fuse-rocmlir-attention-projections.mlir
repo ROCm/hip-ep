@@ -4,7 +4,7 @@
 // An attention anchor is an anchor for the passes that prepare the graph for
 // the anchor fusion, as a matmul is. hip-fuse-rocmlir-attention chooses the
 // attention anchors first; after it
-//   - hip-merge-sibling-matmuls merges the Q, K and V projections of one
+//   - hip-rocmlir-merge-sibling-anchors merges the Q, K and V projections of one
 //     activation in front of an attention, and the attention kernel reads its
 //     operands as slices of the merged result (views of one kernel argument);
 //   - hip-rocmlir-pre-fusion turns a constant-index gather that an attention
@@ -20,7 +20,7 @@
 // RUN:   --hip-rocmlir-fusion="attention=false" %s \
 // RUN:   | hip-mlir-opt --split-input-file | FileCheck %s --check-prefix=OFF
 // RUN: hip-mlir-opt --split-input-file --hip-fuse-rocmlir-attention \
-// RUN:   --hip-merge-sibling-matmuls %s | FileCheck %s --check-prefix=MERGE
+// RUN:   --hip-rocmlir-merge-sibling-anchors %s | FileCheck %s --check-prefix=MERGE
 
 // Three matmuls of one activation in front of a hip.multi_head_attention:
 // one matmul kernel, and the attention kernel slices its one argument.

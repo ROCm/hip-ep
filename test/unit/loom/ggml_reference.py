@@ -14,9 +14,12 @@ dequantizer. The files written match gguf_reference.py:
 weights.bin, and per M a_<m>.f32 (F16 values), ref_<m>.f64 (float64
 product) and bound_<m>.f64 (2^-10 of the sum of |activation| x |weight|).
 
-The library exports h2l_reference_{name,block_elements,block_bytes,
-quantize,decode,error}; build it from the hip_to_loom test/reference
-sources against the same llama.cpp. Needs numpy. Not a HIP-EP dependency.
+The library, libloom_ggml_reference.so, exports
+loom_ggml_reference_{name,block_elements,block_bytes,quantize,decode,error}.
+Build it from test/unit/loom/ggml (see its CMakeLists.txt) against llama.cpp
+f749e1390 (ggml 0.18.0), the GGML the shipped schedule measurements used, and
+pass it to the build as HIP_EP_LOOM_TEST_GGML_REFERENCE. Needs numpy. Not a
+HIP-EP dependency.
 """
 
 import ctypes
@@ -57,12 +60,12 @@ class GgmlReference:
         self.np = np
         self.path = Path(library)
         lib = ctypes.CDLL(str(self.path))
-        lib.h2l_reference_name.restype = ctypes.c_char_p
-        lib.h2l_reference_error.restype = ctypes.c_char_p
-        lib.h2l_reference_block_elements.restype = ctypes.c_int64
-        lib.h2l_reference_block_bytes.restype = ctypes.c_size_t
+        lib.loom_ggml_reference_name.restype = ctypes.c_char_p
+        lib.loom_ggml_reference_error.restype = ctypes.c_char_p
+        lib.loom_ggml_reference_block_elements.restype = ctypes.c_int64
+        lib.loom_ggml_reference_block_bytes.restype = ctypes.c_size_t
         for name in ("quantize", "decode"):
-            getattr(lib, f"h2l_reference_{name}").restype = ctypes.c_int
+            getattr(lib, f"loom_ggml_reference_{name}").restype = ctypes.c_int
         self.lib = lib
 
     def serves(self, encoding):
@@ -71,17 +74,17 @@ class GgmlReference:
     def layout(self, encoding):
         """(block elements, block bytes) as GGML defines them."""
         code = TYPES[encoding]
-        name = self.lib.h2l_reference_name(code)
+        name = self.lib.loom_ggml_reference_name(code)
         if name is None or name.decode() != encoding:
             raise ValueError(f"GGML type {code} is {name}, expected {encoding}")
         return (
-            int(self.lib.h2l_reference_block_elements(code)),
-            int(self.lib.h2l_reference_block_bytes(code)),
+            int(self.lib.loom_ggml_reference_block_elements(code)),
+            int(self.lib.loom_ggml_reference_block_bytes(code)),
         )
 
     def _check(self, status):
         if status:
-            raise RuntimeError(self.lib.h2l_reference_error().decode())
+            raise RuntimeError(self.lib.loom_ggml_reference_error().decode())
 
     def sample(self, encoding, n, k, rng):
         """GGML blocks for an N x K weight, the weights GGML decodes from them
@@ -96,7 +99,7 @@ class GgmlReference:
         blocks = np.zeros(size, dtype=np.uint8)
         f32p = ctypes.POINTER(ctypes.c_float)
         self._check(
-            self.lib.h2l_reference_quantize(
+            self.lib.loom_ggml_reference_quantize(
                 code,
                 values.ctypes.data_as(f32p),
                 ctypes.c_int64(n),
@@ -112,7 +115,7 @@ class GgmlReference:
         )
         decoded = np.zeros((n, k), dtype=np.float32)
         self._check(
-            self.lib.h2l_reference_decode(
+            self.lib.loom_ggml_reference_decode(
                 code,
                 blocks.ctypes.data_as(ctypes.c_void_p),
                 ctypes.c_int64(n),

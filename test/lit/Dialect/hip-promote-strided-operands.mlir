@@ -8,7 +8,8 @@
 // non-identity-layout DPS-input memref, regardless of the operation's dialect.
 // A floating-point input whose layout may be dense at runtime is copied only
 // under `hip.is_contiguous` failing, and otherwise read in place through
-// `hip.contiguous_alias`. DPS-init operands and identity-layout inputs are left
+// `hip.contiguous_alias`, provided the consumer's outputs are proven not to
+// share its buffer. DPS-init operands and identity-layout inputs are left
 // untouched.
 //===----------------------------------------------------------------------===//
 
@@ -172,8 +173,8 @@ func.func @func_arg_strided_promoted(
 // CHECK:         memref.dealloc %[[TMP]]
 func.func @reinterpret_cast_with_offset_promoted(
     %ctx: !hip.context,
-    %src: memref<1x128x4096xf16>,
     %out: memref<1x128x1024xf16>) {
+  %src = memref.alloc() : memref<1x128x4096xf16>
   %rc = memref.reinterpret_cast %src
       to offset: [131072], sizes: [1, 128, 1024], strides: [131072, 1024, 1]
       : memref<1x128x4096xf16>
@@ -205,10 +206,11 @@ func.func @reinterpret_cast_with_offset_promoted(
 // CHECK:         memref.dealloc %[[TMP]]
 func.func @dynamic_shape_promoted(
     %ctx: !hip.context,
-    %src: memref<?x128xf16>,
+    %n: index,
     %out: memref<?x128xf16>,
     %off: index,
     %sz: index) {
+  %src = memref.alloc(%n) : memref<?x128xf16>
   %sv = memref.subview %src[%off, 0][%sz, 128][1, 1]
       : memref<?x128xf16>
         to memref<?x128xf16, strided<[128, 1], offset: ?>>
@@ -233,10 +235,10 @@ func.func @dynamic_shape_promoted(
 // CHECK:         arith.select %[[DENSE]], %[[ALIAS]]
 func.func @dynamic_unit_extents_may_be_dense(
     %ctx: !hip.context,
-    %src: memref<?x?x6144xf16>,
     %out: memref<?x?x2048xf16>,
     %b: index,
     %s: index) {
+  %src = memref.alloc(%b, %s) : memref<?x?x6144xf16>
   %sv = memref.subview %src[0, 0, 2048][%b, %s, 2048][1, 1, 1]
       : memref<?x?x6144xf16>
         to memref<?x?x2048xf16, strided<[?, 6144, 1], offset: 2048>>
@@ -311,8 +313,8 @@ func.func @mixed_strided_and_contiguous_inputs(
 // CHECK-LABEL: func.func @matmul_promotes_strided_inputs
 // CHECK-SAME:    (%[[CTX:.*]]: !hip.context,
 // CHECK-SAME:     %[[A_PARENT:.*]]: memref<2x8xf16>,
-// CHECK-SAME:     %[[B_PARENT:.*]]: memref<8x3xf16>,
 // CHECK-SAME:     %[[OUT:.*]]: memref<2x3xf16>)
+// CHECK:         %[[B_PARENT:.*]] = memref.alloc() : memref<8x3xf16>
 // CHECK:         %[[A_SV:.*]] = memref.subview %[[A_PARENT]]
 // CHECK:         %[[B_SV:.*]] = memref.subview %[[B_PARENT]]
 // CHECK:         %[[A_TMP:.*]] = memref.alloc() : memref<2x4xf16>
@@ -332,8 +334,8 @@ func.func @mixed_strided_and_contiguous_inputs(
 func.func @matmul_promotes_strided_inputs(
     %ctx: !hip.context,
     %a_parent: memref<2x8xf16>,
-    %b_parent: memref<8x3xf16>,
     %out: memref<2x3xf16>) {
+  %b_parent = memref.alloc() : memref<8x3xf16>
   %a = memref.subview %a_parent[0, 4][2, 4][1, 1]
       : memref<2x8xf16>
         to memref<2x4xf16, strided<[8, 1], offset: 4>>
@@ -523,7 +525,7 @@ func.func @winograd_contiguous_offset_residual_kept(
 // ----------------------------------------------------------------------------
 // CHECK-LABEL: func.func @winograd_input_is_residual_input_promoted
 // CHECK-SAME:    (%[[CTX:[^:]*]]: !hip.context,
-// CHECK-SAME:     %[[X:[^:]*]]: memref<1x8x4x4xf16, strided<[128, 16, 4, 1], offset: 128>>,
+// CHECK:         %[[X:.*]] = memref.subview
 // CHECK:         %[[TMP:.*]] = memref.alloc() : memref<1x8x4x4xf16>
 // CHECK:         %[[DENSE:.*]] = hip.is_contiguous %[[X]]
 // CHECK:         scf.if
@@ -537,10 +539,13 @@ func.func @winograd_contiguous_offset_residual_kept(
 // CHECK-NOT:     memref.dealloc
 func.func @winograd_input_is_residual_input_promoted(
     %ctx: !hip.context,
-    %x: memref<1x8x4x4xf16, strided<[128, 16, 4, 1], offset: 128>>,
     %w: memref<8x8x3x3xf16>,
     %b: memref<8xf16>,
     %out: memref<1x8x4x4xf16>) {
+  %src = memref.alloc() : memref<2x8x4x4xf16>
+  %x = memref.subview %src[1, 0, 0, 0][1, 8, 4, 4][1, 1, 1, 1]
+      : memref<2x8x4x4xf16>
+        to memref<1x8x4x4xf16, strided<[128, 16, 4, 1], offset: 128>>
   hip.winograd_conv(%ctx)
     ins(%x, %w, %b : memref<1x8x4x4xf16, strided<[128, 16, 4, 1], offset: 128>>,
                      memref<8x8x3x3xf16>, memref<8xf16>)
@@ -698,5 +703,161 @@ func.func @gated_delta_net_static_alloc_runtime_size_promoted(
       outs(%out, %final : memref<1x?x48x128xf16>, memref<1x48x128x128xf32>)
       {scale = 0.0 : f32}
   memref.dealloc %gates : memref<1x4x96xf16>
+  return
+}
+
+// ----------------------------------------------------------------------------
+// hip.ssm_scan reads x, B and C at their sequence and token strides: the
+// columns of one packed row ([x | B | C] a token, 96 values) are read in
+// place. dt, a column of a wider row, is still copied.
+// ----------------------------------------------------------------------------
+// CHECK-LABEL: func.func @ssm_scan_packed_columns_in_place
+// CHECK:         memref.copy {{.*}} : memref<1x1x5x4xf32, strided<[100, 100, 20, 1], offset: 16>> to memref<1x1x5x4xf32>
+// CHECK-NOT:     memref.copy
+// CHECK:         hip.ssm_scan
+func.func @ssm_scan_packed_columns_in_place(
+    %ctx: !hip.context, %s: memref<1x4x8x16xf32>,
+    %x: memref<1x5x4x8xf32, strided<[480, 96, 8, 1]>>,
+    %dt: memref<1x1x5x4xf32, strided<[100, 100, 20, 1], offset: 16>>,
+    %a: memref<1x1x4x1xf32>,
+    %b: memref<1x5x2x16xf32, strided<[480, 96, 16, 1], offset: 32>>,
+    %c: memref<1x5x2x16xf32, strided<[480, 96, 16, 1], offset: 64>>,
+    %ids: memref<1x1x1x1xi32>, %out: memref<1x1x1x672xf32>) {
+  hip.ssm_scan(%ctx) ins(%s, %x, %dt, %a, %b, %c, %ids
+      : memref<1x4x8x16xf32>, memref<1x5x4x8xf32, strided<[480, 96, 8, 1]>>,
+        memref<1x1x5x4xf32, strided<[100, 100, 20, 1], offset: 16>>,
+        memref<1x1x4x1xf32>,
+        memref<1x5x2x16xf32, strided<[480, 96, 16, 1], offset: 32>>,
+        memref<1x5x2x16xf32, strided<[480, 96, 16, 1], offset: 64>>,
+        memref<1x1x1x1xi32>)
+    outs(%out : memref<1x1x1x672xf32>)
+  return
+}
+
+// x whose values are strided within a token is copied.
+// CHECK-LABEL: func.func @ssm_scan_strided_values_promoted
+// CHECK:         memref.copy {{.*}} : memref<1x5x4x8xf32, strided<[960, 192, 16, 2]>> to memref<1x5x4x8xf32>
+// CHECK-NOT:     memref.copy
+// CHECK:         hip.ssm_scan
+func.func @ssm_scan_strided_values_promoted(
+    %ctx: !hip.context, %s: memref<1x4x8x16xf32>,
+    %x: memref<1x5x4x8xf32, strided<[960, 192, 16, 2]>>,
+    %dt: memref<1x1x5x4xf32>, %a: memref<1x1x4x1xf32>,
+    %b: memref<1x5x2x16xf32>, %c: memref<1x5x2x16xf32>,
+    %ids: memref<1x1x1x1xi32>, %out: memref<1x1x1x672xf32>) {
+  hip.ssm_scan(%ctx) ins(%s, %x, %dt, %a, %b, %c, %ids
+      : memref<1x4x8x16xf32>, memref<1x5x4x8xf32, strided<[960, 192, 16, 2]>>,
+        memref<1x1x5x4xf32>, memref<1x1x4x1xf32>, memref<1x5x2x16xf32>,
+        memref<1x5x2x16xf32>, memref<1x1x1x1xi32>)
+    outs(%out : memref<1x1x1x672xf32>)
+  return
+}
+
+// ----------------------------------------------------------------------------
+// Negative: when the consumer writes to a view aliasing the strided input,
+// in-place elision is unsafe and an unconditional copy must be retained.
+// ----------------------------------------------------------------------------
+// CHECK-LABEL: func.func @alias_output_keeps_unconditional_copy
+// CHECK-SAME:    (%[[CTX:.*]]: !hip.context,
+// CHECK-SAME:     %[[BUF:.*]]: memref<2x128x1024xf16>)
+// CHECK:         %[[IN:.*]] = memref.subview %[[BUF]]
+// CHECK:         %[[OUT:.*]] = memref.subview %[[BUF]]
+// CHECK:         %[[TMP:.*]] = memref.alloc() : memref<1x128x1024xf16>
+// CHECK-NOT:     hip.is_contiguous
+// CHECK-NOT:     hip.contiguous_alias
+// CHECK:         memref.copy %[[IN]], %[[TMP]]
+// CHECK:         hip.sigmoid(%[[CTX]]) ins(%[[TMP]] : memref<1x128x1024xf16>) outs(%[[OUT]]
+// CHECK:         memref.dealloc %[[TMP]]
+func.func @alias_output_keeps_unconditional_copy(
+    %ctx: !hip.context,
+    %buf: memref<2x128x1024xf16>) {
+  %in = memref.subview %buf[1, 0, 0][1, 128, 1024][1, 1, 1]
+      : memref<2x128x1024xf16>
+        to memref<1x128x1024xf16, strided<[131072, 1024, 1], offset: 131072>>
+  %out = memref.subview %buf[0, 0, 0][1, 128, 1024][1, 1, 1]
+      : memref<2x128x1024xf16> to memref<1x128x1024xf16>
+  hip.sigmoid(%ctx)
+    ins(%in : memref<1x128x1024xf16, strided<[131072, 1024, 1], offset: 131072>>)
+    outs(%out : memref<1x128x1024xf16>)
+  return
+}
+
+// ----------------------------------------------------------------------------
+// Two function arguments may be bound to one buffer by the caller, so the
+// input is copied unconditionally.
+// ----------------------------------------------------------------------------
+// CHECK-LABEL: func.func @argument_input_and_output_copied
+// CHECK:         %[[SV:.*]] = memref.subview
+// CHECK:         %[[TMP:.*]] = memref.alloc() : memref<1x8xf16>
+// CHECK-NEXT:    memref.copy %[[SV]], %[[TMP]]
+// CHECK-NEXT:    hip.sigmoid({{.*}}) ins(%[[TMP]] :
+func.func @argument_input_and_output_copied(
+    %ctx: !hip.context, %src: memref<2x8xf16>, %out: memref<1x8xf16>) {
+  %sv = memref.subview %src[1, 0][1, 8][1, 1]
+      : memref<2x8xf16> to memref<1x8xf16, strided<[8, 1], offset: 8>>
+  hip.sigmoid(%ctx) ins(%sv : memref<1x8xf16, strided<[8, 1], offset: 8>>)
+                    outs(%out : memref<1x8xf16>)
+  return
+}
+
+// ----------------------------------------------------------------------------
+// The caller owns a graph output and may back it with an input's buffer (a
+// shared past/present KV cache), so an argument is still copied.
+// ----------------------------------------------------------------------------
+// CHECK-LABEL: func.func @argument_input_graph_output_copied
+// CHECK:         %[[SV:.*]] = memref.subview
+// CHECK:         %[[TMP:.*]] = memref.alloc() : memref<1x8xf16>
+// CHECK-NEXT:    memref.copy %[[SV]], %[[TMP]]
+// CHECK-NEXT:    hip.sigmoid({{.*}}) ins(%[[TMP]] :
+func.func @argument_input_graph_output_copied(
+    %ctx: !hip.context, %src: memref<2x8xf16>) {
+  %out = hip.alloc_output(%ctx) {out_idx = 0 : i64} : memref<1x8xf16>
+  %sv = memref.subview %src[1, 0][1, 8][1, 1]
+      : memref<2x8xf16> to memref<1x8xf16, strided<[8, 1], offset: 8>>
+  hip.sigmoid(%ctx) ins(%sv : memref<1x8xf16, strided<[8, 1], offset: 8>>)
+                    outs(%out : memref<1x8xf16>)
+  return
+}
+
+// ----------------------------------------------------------------------------
+// A local allocation cannot be the caller's output buffer: read in place.
+// ----------------------------------------------------------------------------
+// CHECK-LABEL: func.func @local_input_graph_output_in_place
+// CHECK:         %[[DENSE:.*]] = hip.is_contiguous
+// CHECK:         %[[IN:.*]] = arith.select %[[DENSE]]
+// CHECK:         hip.sigmoid({{.*}}) ins(%[[IN]] :
+func.func @local_input_graph_output_in_place(%ctx: !hip.context) {
+  %src = memref.alloc() : memref<2x8xf16>
+  %out = hip.alloc_output(%ctx) {out_idx = 0 : i64} : memref<1x8xf16>
+  %sv = memref.subview %src[1, 0][1, 8][1, 1]
+      : memref<2x8xf16> to memref<1x8xf16, strided<[8, 1], offset: 8>>
+  hip.sigmoid(%ctx) ins(%sv : memref<1x8xf16, strided<[8, 1], offset: 8>>)
+                    outs(%out : memref<1x8xf16>)
+  return
+}
+
+// ----------------------------------------------------------------------------
+// A region result may forward any buffer, here the output itself, so its
+// origin is unknown and the input is copied.
+// ----------------------------------------------------------------------------
+// CHECK-LABEL: func.func @unknown_origin_input_copied
+// CHECK:         %[[SV:.*]] = memref.subview
+// CHECK:         %[[TMP:.*]] = memref.alloc() : memref<1x8xf16>
+// CHECK-NEXT:    memref.copy %[[SV]], %[[TMP]]
+// CHECK-NEXT:    hip.sigmoid({{.*}}) ins(%[[TMP]] :
+func.func @unknown_origin_input_copied(
+    %ctx: !hip.context, %cond: i1, %other: memref<2x8xf16>) {
+  %buf = memref.alloc() : memref<2x8xf16>
+  %src = scf.if %cond -> (memref<2x8xf16>) {
+    scf.yield %buf : memref<2x8xf16>
+  } else {
+    scf.yield %other : memref<2x8xf16>
+  }
+  %sv = memref.subview %src[1, 0][1, 8][1, 1]
+      : memref<2x8xf16> to memref<1x8xf16, strided<[8, 1], offset: 8>>
+  %out = memref.subview %buf[0, 0][1, 8][1, 1]
+      : memref<2x8xf16> to memref<1x8xf16, strided<[8, 1]>>
+  hip.sigmoid(%ctx) ins(%sv : memref<1x8xf16, strided<[8, 1], offset: 8>>)
+                    outs(%out : memref<1x8xf16, strided<[8, 1]>>)
   return
 }

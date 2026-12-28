@@ -186,9 +186,11 @@ struct SwishSwigluFusion : public mlir::OpRewritePattern<mlir::hip::MulOp> {
 
     mlir::Operation *swishInitDef = swish.getOutput().getDefiningOp();
     retargetShapeQueries(rewriter, swishResult, gate);
-    auto swiglu =
-        mlir::hip::SwigluOp::create(rewriter, mul.getLoc(), gateType,
-                                    mul.getCtx(), gate, up, mul.getOutput());
+    // Absorbing the casts around an f32 op must not change its rounding.
+    auto swiglu = mlir::hip::SwigluOp::create(
+        rewriter, mul.getLoc(), gateType, mul.getCtx(), gate, up,
+        mul.getOutput(), /*promote_activation=*/false,
+        /*round_before_cast=*/elemType.isF32());
     rewriter.replaceOp(mul, swiglu.getResult(0));
     rewriter.eraseOp(swish);
     if (swishInitDef && mlir::isOpTriviallyDead(swishInitDef))
@@ -247,7 +249,8 @@ struct PromotedSwigluFusion : public mlir::OpRewritePattern<mlir::hip::CastOp> {
     retargetShapeQueries(rewriter, upCast.getResult(0), upCast.getInput());
     auto promoted = mlir::hip::SwigluOp::create(
         rewriter, outputCast.getLoc(), outputType, outputCast.getCtx(),
-        gateCast.getInput(), upCast.getInput(), outputCast.getOutput(), true);
+        gateCast.getInput(), upCast.getInput(), outputCast.getOutput(),
+        /*promote_activation=*/true, swiglu.getRoundBeforeCast());
     rewriter.replaceOp(outputCast, promoted.getResult(0));
     rewriter.eraseOp(swiglu);
     rewriter.eraseOp(gateCast);

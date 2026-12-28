@@ -29,11 +29,20 @@ and the build tools are in different environments; prepare then needs
 
 import argparse
 import json
+import os
 from pathlib import Path
 import re
 import shutil
+import struct
 import subprocess
 import tempfile
+
+from grid_library import GRID_LIBRARY, grid_library_command
+
+# On Windows the work directory and the compiler's temporary files get a name
+# the ANSI code page cannot represent, so every stage (compiler, tools, clang,
+# test host and grid library) also runs on UTF-8 paths.
+WORK_PREFIX = "hip loom device \u4e2d\u00e9 " if os.name == "nt" else "hip loom device "
 
 SKIP = 77
 DECODERS = Path(__file__).resolve().parents[3] / "lib/Loom/Formats/Formats.def"
@@ -153,6 +162,25 @@ def cases(gguf, ggml, golden=None, production=False):
         # so the narrow row kernel sees both full and partial final row tiles.
         for encoding in codebook_encodings:
             result.append((encoding, "f32", 513, 768, list(range(2, 16)), "gguf"))
+        # Grouped-scale and sign-column decoders take the group row tiles from
+        # 256 output columns (hip.packed.f32.group_tile_min_columns): every
+        # small M with a partial last column pair, and a 68-block row, past
+        # the sign-column eight-row tile's limit (M = 5-8 take the row kernel
+        # there) where the grouped-scale tiles may split the row.
+        for encoding in ("iq1_s", "iq1_m", "iq2_xs", "iq2_s"):
+            result.append((encoding, "f32", 513, 768, list(range(2, 16)), "gguf"))
+            result.append((encoding, "f32", 257, 17408, [2, 4, 5, 8], "gguf"))
+        # gfx1151's single-row kernel stages the grouped-scale packed grid from
+        # 256 output columns (hip.packed.f32.row_grouped_scale_grid): rows on
+        # both sides of that boundary, whose launches check() asserts.
+        for encoding, n in sorted(STAGED_GRID_CASES):
+            result.append((encoding, "f32", n, STAGED_GRID_K, [1, 3], "gguf"))
+        # gfx1151 pairs a single grouped-scale or sign-column row's output
+        # columns (hip.packed.f32.grouped_scale_pair and sign_column_pair):
+        # rows on both sides of the 40-CU boundary, whose M = 1 launches
+        # check() asserts.
+        for encoding, n, k in sorted(PAIR_CASES):
+            result.append((encoding, "f32", n, k, [1, 3], "gguf"))
     return [
         {
             "encoding": e,
@@ -273,11 +301,90 @@ def prepare(args, work, references, processor, units):
             [args.translate, "--mlir-to-llvmir", directory / "grid.mlir"]
             + ["-o", directory / "grid.ll"]
         )
-        run(
-            [args.clang, "-shared", "-fPIC", "-O2", directory / "grid.ll"]
-            + ["-o", directory / "grid.so"]
-        )
+        run(grid_library_command(args.clang, directory))
     (work / "cases.json").write_text(json.dumps(selected, indent=1))
+
+
+# The single-row F32 kernel stages a grouped-scale decoder's 4 KB packed grid
+# in workgroup memory on gfx1151 from 256 output columns
+# (hip.packed.f32.row_grouped_scale_grid in gfx1151.rules.loom). These cases sit
+# on both sides of that boundary, and check() asserts that each launches
+# packed_matmul_rows_f32_f16 with the grid staged exactly from 256 columns on
+# gfx1151, and never elsewhere.
+STAGED_GRID_CASES = {("iq1_s", 255), ("iq1_s", 256), ("iq1_m", 255), ("iq1_m", 256)}
+STAGED_GRID_K = 768
+STAGED_GRID_COLUMNS = 256
+STAGED_GRID_BYTES = 4096
+
+# gfx1151 computes two output columns per wave for a single row (rows_f32_iq_pair)
+# when the paired grid, one workgroup per eight columns, gives at least 12
+# workgroups per CU and K is long enough: at least 2048 for IQ1_S and IQ1_M
+# (hip.packed.f32.grouped_scale_pair) and 4096 for IQ2_XS and IQ2_S
+# (hip.packed.f32.sign_column_pair, both in gfx1151.rules.loom). On 40 CUs the
+# boundary falls between N = 3832 and 3840, and check() asserts which kernel
+# each (encoding, N, K) case launches at M = 1.
+PAIR_CASES = {
+    ("iq1_s", 3832, 2048),
+    ("iq1_s", 3840, 2048),
+    ("iq1_m", 3832, 2048),
+    ("iq1_m", 3840, 2048),
+    ("iq2_xs", 3832, 4096),
+    ("iq2_xs", 3840, 4096),
+    ("iq2_s", 3832, 4096),
+    ("iq2_s", 3840, 4096),
+}
+PAIR_COLUMNS_PER_GROUP = 8
+PAIR_GROUPS_PER_CU = 12
+PAIR_KERNEL = "packed_matmul_rows_f32_iq_pair"
+ROW_KERNEL = "packed_matmul_rows_f32_f16"
+
+
+def fnv1a(data):
+    """The FNV-1a hash the runner's predict mode reports as code_hash."""
+    value = 1469598103934665603
+    for byte in data:
+        value = ((value ^ byte) * 1099511628211) & 0xFFFFFFFFFFFFFFFF
+    return f"{value:016x}"
+
+
+def launched_workgroup_bytes(runner, image, grid, rows):
+    """{rows: (entry, workgroup memory bytes)} of each launch: predict's code
+    hash selects the code object in the image, and the kernel descriptor
+    (<entry>.kd) holds group_segment_fixed_size in its first four bytes."""
+    data = Path(image).read_bytes()
+    objects = {}
+    position = 0
+    while (position := data.find(b"\x7fELF", position)) >= 0:
+        (section_offset,) = struct.unpack_from("<Q", data, position + 0x28)
+        entry_size, entries = struct.unpack_from("<HH", data, position + 0x3A)
+        end = position + section_offset + entry_size * entries
+        objects[fnv1a(data[position:end])] = data[position:end]
+        position = end
+    launches = {}
+    for line in run([runner, "predict", image, grid, *rows]).splitlines():
+        if not line.startswith("{"):
+            continue
+        launch = json.loads(line)
+        elf = objects[launch["code_hash"]]
+        (section_offset,) = struct.unpack_from("<Q", elf, 0x28)
+        entry_size, entries = struct.unpack_from("<HH", elf, 0x3A)
+        sections = [
+            struct.unpack_from("<IIQQQQII", elf, section_offset + i * entry_size)
+            for i in range(entries)
+        ]
+        symbols = next(s for s in sections if s[1] == 2)
+        names = sections[symbols[6]]
+        size = None
+        for at in range(symbols[4], symbols[4] + symbols[5], 24):
+            name_offset, _, _, index, value, _ = struct.unpack_from("<IBBHQQ", elf, at)
+            name = elf[
+                names[4] + name_offset : elf.index(b"\0", names[4] + name_offset)
+            ].decode()
+            if name == launch["entry"] + ".kd":
+                section = sections[index]
+                (size,) = struct.unpack_from("<I", elf, section[4] + value - section[3])
+        launches[launch["m"]] = (launch["entry"], size)
+    return launches
 
 
 # --production: the kernels the cases reach with the shipped schedules on
@@ -326,13 +433,43 @@ def check(args, work, device):
     reached = set()
     for case in json.loads((work / "cases.json").read_text()):
         directory = work / case["directory"]
-        image, grid = directory / "image.bin", directory / "grid.so"
+        image, grid = directory / "image.bin", directory / GRID_LIBRARY
         shape = [case["n"], case["k"]]
         if case["oracle"] == "builtin":
             mode = ["run", image, grid, case["encoding"], case["storage"], *shape]
         else:
             mode = ["run-files", image, grid, case["storage"], *shape, directory]
         print(run([args.runner, *mode, *case["rows"]]), end="")
+        threshold_case = (case["encoding"], case["n"]) in STAGED_GRID_CASES
+        if threshold_case and case["k"] == STAGED_GRID_K:
+            processor = device.split()[0]
+            staged = processor == "gfx1151" and case["n"] >= STAGED_GRID_COLUMNS
+            launches = launched_workgroup_bytes(args.runner, image, grid, case["rows"])
+            label = f"{case['encoding']} {case['n']}x{case['k']}"
+            for m, (entry, workgroup_bytes) in sorted(launches.items()):
+                wrong_entry = entry != "packed_matmul_rows_f32_f16"
+                if wrong_entry or (workgroup_bytes >= STAGED_GRID_BYTES) != staged:
+                    expected = "with" if staged else "without"
+                    raise SystemExit(
+                        f"{label} M={m} launched {entry} with {workgroup_bytes} "
+                        "bytes of workgroup memory; expected "
+                        f"packed_matmul_rows_f32_f16 {expected} the "
+                        f"{STAGED_GRID_BYTES}-byte staged grid"
+                    )
+            sizes = sorted({size for _, size in launches.values()})
+            print(f"{label} staged grid: {staged} (workgroup bytes {sizes})")
+        if (case["encoding"], case["n"], case["k"]) in PAIR_CASES:
+            processor, units = device.split()
+            groups = -(-case["n"] // PAIR_COLUMNS_PER_GROUP)
+            enough_groups = groups >= PAIR_GROUPS_PER_CU * int(units)
+            paired = processor == "gfx1151" and enough_groups
+            launches = launched_workgroup_bytes(args.runner, image, grid, case["rows"])
+            entry, _ = launches[1]
+            expected = PAIR_KERNEL if paired else ROW_KERNEL
+            label = f"{case['encoding']} {case['n']}x{case['k']}"
+            if entry != expected:
+                raise SystemExit(f"{label} M=1 launched {entry}; expected {expected}")
+            print(f"{label} paired at M = 1: {paired}")
         if args.production:
             # Which kernel each row count launched (the runner's grid mode).
             lines = run([args.runner, "grid", image, grid, *case["rows"]]).split("\n")
@@ -391,8 +528,12 @@ def main():
     args = parser.parse_args()
     if args.stage != "all" and not args.work:
         parser.error("--stage prepare/run needs --work")
-    with tempfile.TemporaryDirectory(prefix="hip loom device ") as scratch:
+    with tempfile.TemporaryDirectory(prefix=WORK_PREFIX) as scratch:
         work = (args.work or Path(scratch)).resolve()
+        if os.name == "nt" and not args.work:
+            temporary = work / "temp"
+            temporary.mkdir()
+            os.environ["TMP"] = os.environ["TEMP"] = str(temporary)
         if args.stage in ("all", "prepare"):
             # Optional dependencies first, then the GPU: either missing skips.
             references = load_references(args)

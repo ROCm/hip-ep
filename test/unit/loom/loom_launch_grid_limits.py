@@ -22,6 +22,8 @@ import shutil
 import subprocess
 import tempfile
 
+from grid_library import GRID_LIBRARY, grid_library_command
+
 ROWS, COLUMNS, OUTPUTS = 1 << 20, 1 << 22, 1 << 35
 TILE = 32
 # storage, GGUF type, block elements, block bytes, N, K; for every target the
@@ -94,21 +96,11 @@ def main():
                     directory / "grid.ll",
                 ]
             )
-            run(
-                [
-                    args.clang,
-                    "-shared",
-                    "-fPIC",
-                    "-O1",
-                    directory / "grid.ll",
-                    "-o",
-                    directory / "grid.so",
-                ]
-            )
+            run(grid_library_command(args.clang, directory, "-O1"))
             rows = admissible_rows(int(n))
             if n == "1":
                 rows += [TILE * 65535, TILE * 65535 + 1]
-            image, grid = directory / "image.bin", directory / "grid.so"
+            image, grid = directory / "image.bin", directory / GRID_LIBRARY
             lines = run([args.runner, "grid", image, grid, *rows]).split("\n")
             selected = dict(line.split(" ", 1) for line in lines if line)
             label = " ".join(case)

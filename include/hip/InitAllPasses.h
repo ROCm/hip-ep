@@ -18,6 +18,8 @@
 #include "hip/Dialect/Hip/IR/HipDialect.h"
 #include "hip/Dialect/Hip/Transforms/Passes.h"
 #include "hip/Dialect/Hip/Transforms/Pipelines.h"
+#include "hip/RocMlir/Transforms/Passes.h"
+#include "hip/RocMlir/Transforms/Pipelines.h"
 #ifdef HIPDNN_EP_BUILD_GGML
 #include "hip/Conversion/GgmlToHip/Passes.h"
 #include "hip/Dialect/Ggml/IR/GgmlDialect.h"
@@ -197,6 +199,8 @@ inline void registerAllPasses() {
     // pipeline names. See docs/pipeline_pass_menu.md for the catalogue.
     mlir::hip::registerHipPasses();
     mlir::hip::registerHipPipelines();
+    mlir::hip::registerHipRocMlirPasses();
+    mlir::hip::registerHipRocMlirPipelines();
 
     // Conversion passes (convert-onnx-to-hip; convert-hip-to-llvm is a HIP
     // pass); onnx-loop-outline and its sibling onnx-if-outline are

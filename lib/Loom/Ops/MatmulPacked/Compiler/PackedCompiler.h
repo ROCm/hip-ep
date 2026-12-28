@@ -35,6 +35,12 @@ checkPackedProcessor(llvm::StringRef processor,
                      llvm::ArrayRef<llvm::StringRef> toolchainProcessors);
 llvm::Error checkPackedProcessor(llvm::StringRef processor);
 
+/// Whether the packed compiler compiles a projection of |n| output columns and
+/// reduction length |k|: both must fit a positive 32-bit index. The packed
+/// matmul provider's probe and compilePackedProjection both ask this, so an
+/// operation the provider selects never fails this check later.
+llvm::Error checkPackedDimensions(int64_t n, int64_t k);
+
 // Locate resources next to the loaded compiler and check their actual bytes
 // against the embedded build identity, once per model compilation.
 llvm::Expected<std::filesystem::path> verifiedCompilerPackage();

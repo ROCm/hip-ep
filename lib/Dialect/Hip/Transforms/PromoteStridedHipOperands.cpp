@@ -32,6 +32,9 @@
 // of contiguous buffers of the same width (e.g. the halves of one
 // [B, L, 2*Hv] projection), they are read in place.
 //
+// hip.ssm_scan reads x, B and C through their sequence and token strides, so
+// those columns of one packed row are read in place.
+//
 // hip.concat reads each input from one offset-aware pointer, so a contiguous
 // view (one flat run with a descriptor offset) is read in place. Each strided
 // input still needs a copy before the kernel. The concat kernel launches once
@@ -112,6 +115,22 @@ static bool isNonIdentityMemRef(MemRefType type) {
   return !type.getLayout().isIdentity();
 }
 
+/// hip.ssm_scan reads x, B and C through their sequence and token strides
+/// (Mamba-2's xBC columns of one packed row), its heads and their values dense
+/// within a token: such an operand needs no copy.
+static bool isTokenStridedScanOperand(SsmScanOp scan, OpOperand &input,
+                                      MemRefType type) {
+  if (input.get() != scan.getX() && input.get() != scan.getB() &&
+      input.get() != scan.getC())
+    return false;
+  SmallVector<int64_t> strides;
+  int64_t offset = 0;
+  if (type.getRank() != 4 || type.isDynamicDim(3) ||
+      failed(type.getStridesAndOffset(strides, offset)))
+    return false;
+  return strides[3] == 1 && strides[2] == type.getDimSize(3);
+}
+
 /// Builds a memref type with the same shape, element type, and memory space
 /// as \p sourceType but with identity layout.
 static MemRefType makeIdentityLayoutType(MemRefType sourceType) {
@@ -159,17 +178,67 @@ static bool mayBeDenseAtRuntime(MemRefType type) {
   return true;
 }
 
-/// Reading the source in place is only sound when the consumer does not write
-/// it; an op without declared effects is assumed to.
+/// Follows view-like ops (subview, reinterpret_cast, contiguous_alias, etc.)
+/// to the underlying buffer value.
+static Value viewRoot(Value value) {
+  while (auto view = value.getDefiningOp<ViewLikeOpInterface>())
+    value = view.getViewSource();
+  return value;
+}
+
+/// True when \p root is a buffer whose origin is known: a local allocation, a
+/// graph output, a global, or an argument of the enclosing function. Anything
+/// else (a region result, an iteration argument) may forward another buffer.
+static bool hasKnownOrigin(Value root) {
+  if (auto arg = dyn_cast<BlockArgument>(root))
+    return isa<func::FuncOp>(arg.getOwner()->getParentOp());
+  return isa<memref::AllocOp, memref::GetGlobalOp, AllocOutputOp>(
+      root.getDefiningOp());
+}
+
+/// True only when \p a and \p b are proven to be different buffers: one is a
+/// local memref.alloc and the other is a different buffer of known origin.
+/// Two function arguments, or an argument and a hip.alloc_output, are not
+/// proven different: the caller may bind both to one buffer, as it does for a
+/// shared past/present KV cache.
+static bool areDistinctBuffers(Value a, Value b) {
+  a = viewRoot(a);
+  b = viewRoot(b);
+  if (auto select = a.getDefiningOp<arith::SelectOp>())
+    return areDistinctBuffers(select.getTrueValue(), b) &&
+           areDistinctBuffers(select.getFalseValue(), b);
+  if (auto select = b.getDefiningOp<arith::SelectOp>())
+    return areDistinctBuffers(a, select.getTrueValue()) &&
+           areDistinctBuffers(a, select.getFalseValue());
+  if (a == b || !hasKnownOrigin(a) || !hasKnownOrigin(b))
+    return false;
+  return a.getDefiningOp<memref::AllocOp>() ||
+         b.getDefiningOp<memref::AllocOp>();
+}
+
+/// Reading the source in place is only sound when the consumer cannot write or
+/// free it. An op without declared effects, or with a non-read effect that
+/// names no value or a buffer not proven distinct from \p value, is assumed to.
 static bool consumerOnlyReads(Operation *consumer, Value value) {
   auto effects = dyn_cast<MemoryEffectOpInterface>(consumer);
   if (!effects)
     return false;
   SmallVector<MemoryEffects::EffectInstance> instances;
-  effects.getEffectsOnValue(value, instances);
-  return llvm::none_of(instances, [](const MemoryEffects::EffectInstance &e) {
-    return !isa<MemoryEffects::Read>(e.getEffect());
+  effects.getEffects(instances);
+  return llvm::all_of(instances, [&](const MemoryEffects::EffectInstance &e) {
+    return isa<MemoryEffects::Read>(e.getEffect()) ||
+           (e.getValue() && areDistinctBuffers(e.getValue(), value));
   });
+}
+
+/// True for the input of a guarded hip.winograd_conv that no local allocation
+/// backs. hip-winograd-guard-inputs would copy the in-place view into a pooled
+/// buffer, so the promoted copy, which is pooled, is the cheaper choice.
+static bool needsPooledCopy(Operation *consumer, OpOperand &input) {
+  auto conv = dyn_cast<WinogradConvOp>(consumer);
+  return conv && conv.getInputGuardBytes() > 0 &&
+         &input == &conv.getInputMutable() &&
+         !viewRoot(input.get()).getDefiningOp<memref::AllocOp>();
 }
 
 /// Materializes an identity-layout copy of \p input immediately before
@@ -183,7 +252,8 @@ static bool consumerOnlyReads(Operation *consumer, Value value) {
 ///
 /// A floating-point view that may be dense at runtime (a slice whose strided
 /// outer extents are 1) is copied only when it is not, so the consumer reads
-/// the source in place on the dense path:
+/// the source in place on the dense path. This also requires that the consumer
+/// cannot write the source (consumerOnlyReads):
 ///   %tmp = memref.alloc(...)
 ///   %dense = hip.is_contiguous %source
 ///   scf.if (!%dense) { memref.copy %source, %tmp }
@@ -207,7 +277,8 @@ static Value materializeIdentityLayoutCopy(OpOperand &input,
   auto allocOp = memref::AllocOp::create(builder, loc, identityType, dynSizes);
   Value promoted = allocOp.getResult();
   if (isa<FloatType>(sourceType.getElementType()) &&
-      mayBeDenseAtRuntime(sourceType) && consumerOnlyReads(consumer, source)) {
+      mayBeDenseAtRuntime(sourceType) && consumerOnlyReads(consumer, source) &&
+      !needsPooledCopy(consumer, input)) {
     Value dense =
         IsContiguousOp::create(builder, loc, source, kInPlaceAlignmentBytes);
     Value strided = arith::XOrIOp::create(
@@ -373,6 +444,7 @@ void PromoteStridedHipOperandsPass::runOnOperation() {
     if (isa<ReverseOp>(consumer))
       continue;
     auto concat = dyn_cast<ConcatOp>(consumer);
+    auto scan = dyn_cast<SsmScanOp>(consumer);
     if (concat && splitStridedConcat(concat))
       continue;
     SmallVector<Value> temporaries;
@@ -381,6 +453,8 @@ void PromoteStridedHipOperandsPass::runOnOperation() {
       if (!type || !isNonIdentityMemRef(type))
         continue;
       if (concat && isContiguousView(type))
+        continue;
+      if (scan && isTokenStridedScanOperand(scan, *input, type))
         continue;
       if (isGatedDeltaNetGateView(consumer, *input))
         continue;

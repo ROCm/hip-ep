@@ -20,6 +20,7 @@
 
 #include "GgmlToHipUtils.h"
 #include "hip/Dialect/Ggml/IR/GgmlSymbols.h"
+#include "mlir/Dialect/Arith/Utils/Utils.h"
 #include "mlir/Interfaces/ViewLikeInterface.h"
 #include "llvm/ADT/Sequence.h"
 #include "llvm/ADT/SmallVector.h"
@@ -159,13 +160,37 @@ static bool hasDenseByteStrides(ArrayRef<Attribute> strides,
   return true;
 }
 
+/// How many times the result's varying extent the input's is, when both are
+/// one symbol's multiples.
+static std::optional<int64_t> dynamicExtentFactor(Operation *op,
+                                                  int64_t inputDimension,
+                                                  int64_t resultDimension) {
+  std::optional<mlir::ggml::ShapeExprView> input = mlir::ggml::getShapeExprView(
+      getGgmlDimensionExpression(op->getOperand(0), inputDimension, kGgmlRank));
+  std::optional<mlir::ggml::ShapeExprView> result =
+      mlir::ggml::getShapeExprView(getGgmlDimensionExpression(
+          op->getResult(0), resultDimension, kGgmlRank));
+  if (!input || !result || input->offset != 0 || result->offset != 0)
+    return std::nullopt;
+  std::optional<std::pair<StringRef, int64_t>> inputTerm =
+      input->getSingleTerm();
+  std::optional<std::pair<StringRef, int64_t>> resultTerm =
+      result->getSingleTerm();
+  if (!inputTerm || !resultTerm || inputTerm->first != resultTerm->first ||
+      resultTerm->second <= 0 || inputTerm->second % resultTerm->second != 0)
+    return std::nullopt;
+  return inputTerm->second / resultTerm->second;
+}
+
 /// Materialize a rank-4 shape tensor for a cardinality-preserving reshape.
 ///
 /// Supported dynamic shapes contain one varying dimension on each side and
 /// equal static products.  In that case the output dynamic extent is exactly
-/// the input dynamic extent.  More general multi-dynamic factorizations are
-/// left illegal until the frontend carries explicit dimension SSA values;
-/// guessing them from anonymous `?` dimensions would be unsound.
+/// the input dynamic extent - or, where the input's is a multiple of the
+/// output's (one symbol's both), that part of it.  More general multi-dynamic
+/// factorizations are left illegal until the frontend carries explicit
+/// dimension SSA values; guessing them from anonymous `?` dimensions would be
+/// unsound.
 static FailureOr<Value>
 buildSafeReshapeShape(Operation *op, Value input, RankedTensorType inputType,
                       RankedTensorType resultType,
@@ -188,20 +213,81 @@ buildSafeReshapeShape(Operation *op, Value input, RankedTensorType inputType,
   SmallVector<int64_t> inputDynamic = getDynamicDimensions(inputType);
   SmallVector<int64_t> resultDynamic = getDynamicDimensions(resultType);
   Value resultDynamicExtent;
+  int64_t scaledStaticProduct = 0;
+  // Each varying extent of the result one of the input's, matched one to
+  // one (a [1, B, N, 1] table read as [1, 1, B, N]): the input's extents.
+  SmallVector<std::optional<int64_t>, 4> matched(kGgmlRank);
+  const auto matchVarying = [&]() {
+    if (inputDynamic.size() != resultDynamic.size() ||
+        *inputStaticProduct != *resultStaticProduct || *inputStaticProduct == 0)
+      return false;
+    SmallVector<bool, 4> used(inputDynamic.size(), false);
+    for (int64_t result : resultDynamic) {
+      bool found = false;
+      for (auto [index, source] : llvm::enumerate(inputDynamic)) {
+        if (used[index] ||
+            !haveEquivalentGgmlDimensionExtent(op->getOperand(0), source,
+                                               op->getResult(0), result))
+          continue;
+        used[index] = true;
+        matched[result] = source;
+        found = true;
+        break;
+      }
+      if (!found) {
+        matched.assign(kGgmlRank, std::nullopt);
+        return false;
+      }
+    }
+    return true;
+  };
+
+  // Each varying extent of the result as its layout states it, in the
+  // request's symbols (an image's tokens, its columns times its rows; its
+  // columns and rows again): what the symbolizer derived, which keeps the
+  // elements.
+  SmallVector<OpFoldResult, 4> stated(kGgmlRank);
+  const auto stateVarying = [&]() {
+    SymbolValues symbols(op, rewriter);
+    for (int64_t dimension : resultDynamic) {
+      std::optional<mlir::ggml::ShapeExprView> extent =
+          mlir::ggml::getShapeExprView(getGgmlDimensionExpression(
+              op->getResult(0), dimension, kGgmlRank));
+      if (!extent || extent->isConstant())
+        return false;
+      stated[dimension] = symbols.materializeSize(*extent);
+      if (!stated[dimension])
+        return false;
+    }
+    return true;
+  };
 
   if (inputDynamic.empty() && resultDynamic.empty()) {
     if (*inputStaticProduct != *resultStaticProduct) {
       return failure();
     }
-  } else if (inputDynamic.size() == 1 && resultDynamic.size() == 1 &&
-             *inputStaticProduct == *resultStaticProduct &&
-             *inputStaticProduct != 0 &&
-             haveEquivalentGgmlDimensionExtent(
-                 op->getOperand(0), inputDynamic.front(), op->getResult(0),
-                 resultDynamic.front())) {
-    resultDynamicExtent = tensor::DimOp::create(rewriter, op->getLoc(), input,
-                                                inputDynamic.front());
-  } else {
+  } else if (!resultDynamic.empty() && matchVarying()) {
+    // Read below, dimension by dimension.
+  } else if (std::optional<int64_t> factor =
+                 inputDynamic.size() == 1 && resultDynamic.size() == 1
+                     ? dynamicExtentFactor(op, inputDynamic.front(),
+                                           resultDynamic.front())
+                     : std::nullopt;
+             factor && *factor > 1 && *inputStaticProduct != 0 &&
+             checkedMultiply(*inputStaticProduct, *factor,
+                             scaledStaticProduct) &&
+             scaledStaticProduct == *resultStaticProduct) {
+    // A varying extent split in two, a number of its elements a row (a run
+    // of rows into blocks of them): the varying part is the input's over
+    // the factor.
+    Value extent = tensor::DimOp::create(rewriter, op->getLoc(), input,
+                                         inputDynamic.front());
+    resultDynamicExtent = arith::DivUIOp::create(
+        rewriter, op->getLoc(), extent,
+        arith::ConstantIndexOp::create(rewriter, op->getLoc(), *factor));
+  } else if (resultDynamic.empty() ||
+             (inputDynamic.size() == 1 && resultDynamic.size() == 1) ||
+             !stateVarying()) {
     return failure();
   }
 
@@ -209,7 +295,13 @@ buildSafeReshapeShape(Operation *op, Value input, RankedTensorType inputType,
   dimensions.reserve(kGgmlRank);
   for (int64_t i : llvm::seq<int64_t>(kGgmlRank)) {
     Value extent;
-    if (resultType.isDynamicDim(i)) {
+    if (matched[i]) {
+      extent =
+          tensor::DimOp::create(rewriter, op->getLoc(), input, *matched[i]);
+    } else if (stated[i]) {
+      extent =
+          getValueOrCreateConstantIndexOp(rewriter, op->getLoc(), stated[i]);
+    } else if (resultType.isDynamicDim(i)) {
       extent = resultDynamicExtent;
     } else {
       extent = arith::ConstantIndexOp::create(rewriter, op->getLoc(),
@@ -245,7 +337,20 @@ static LogicalResult lowerDenseReshape(Operation *op, Value input,
     return rewriter.notifyMatchFailure(
         op, "input is not proven to have a dense logical layout");
   }
-  if (!hasDenseByteStrides(byteStrides, resultType)) {
+  // The same extents (two that vary, which the dense byte-stride check below
+  // does not model): the same elements.
+  if (inputType == resultType &&
+      llvm::all_of(llvm::seq<int64_t>(0, kGgmlRank), [&](int64_t dimension) {
+        return haveEquivalentGgmlDimensionExtent(op->getOperand(0), dimension,
+                                                 op->getResult(0), dimension);
+      })) {
+    rewriter.replaceOp(op, input);
+    return success();
+  }
+  // The byte strides prove a layout of one varying extent; a layout the
+  // result still states proves its own, whatever its varying extents.
+  if (!deriveConvertedContiguity(op->getResult(0)) &&
+      !hasDenseByteStrides(byteStrides, resultType)) {
     return rewriter.notifyMatchFailure(
         op, "GGML byte strides do not prove a dense result layout");
   }
@@ -922,7 +1027,8 @@ struct ViewConversion final : OpConversionPattern<mlir::ggml::ViewOp> {
 };
 
 /// GGML's CONCAT as `tensor.concat` along the joined dimension, every other
-/// extent proven equal and the joined one proven the operands' sum.
+/// extent proven equal and the joined one proven the operands' sum - a
+/// number added to the other's, or two extents that vary added.
 struct ConcatConversion final : OpConversionPattern<mlir::ggml::ConcatOp> {
   using OpConversionPattern::OpConversionPattern;
 
@@ -964,10 +1070,12 @@ struct ConcatConversion final : OpConversionPattern<mlir::ggml::ConcatOp> {
       else if (!ShapedType::isDynamic(rhsExtent))
         proven = haveGgmlDimensionExtentWithOffset(
             op.getLhs(), current, op.getResult(), current, rhsExtent);
+      else
+        proven = haveGgmlDimensionExtentSum(op.getLhs(), op.getRhs(),
+                                            op.getResult(), current);
       if (!proven) {
-        return op.emitOpError()
-               << "cannot prove concatenated GGML dimension " << current
-               << " from one dynamic operand plus one static operand";
+        return op.emitOpError() << "cannot prove concatenated GGML dimension "
+                                << current << " the operands' sum";
       }
     }
     rewriter.replaceOpWithNewOp<tensor::ConcatOp>(

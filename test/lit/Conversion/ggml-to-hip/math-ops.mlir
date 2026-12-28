@@ -64,3 +64,52 @@ func.func @pool(%x: tensor<1x1x2x8xf32, #rows>)
     : (tensor<1x1x2x8xf32, #rows>) -> tensor<1x1x2x2xf32, #pooled>
   return %max, %avg : tensor<1x1x2x2xf32, #pooled>, tensor<1x1x2x2xf32, #pooled>
 }
+
+// -----
+
+#img = #ggml.layout<ne = [10, 1, 8, 1], nb = [4, 40, 40, 320], offset = 0>
+#taps = #ggml.layout<ne = [4, 1, 1, 8], nb = [4, 16, 16, 16], offset = 0>
+#conv = #ggml.layout<ne = [1, 1, 8, 1], nb = [4, 4, 4, 32], offset = 0>
+
+// The dilated taps: four column slices three apart, each times its channels'
+// tap, summed.
+// CHECK-LABEL: func.func @conv_2d_dw(
+// CHECK: tensor.extract_slice %{{.*}}[0, 0, 0, 0] [1, 8, 1, 1]
+// CHECK: hip.mul
+// CHECK: tensor.extract_slice %{{.*}}[0, 0, 0, 3] [1, 8, 1, 1]
+// CHECK: hip.mul
+// CHECK: hip.add
+// CHECK: tensor.extract_slice %{{.*}}[0, 0, 0, 9] [1, 8, 1, 1]
+// CHECK: hip.mul
+// CHECK: hip.add
+// CHECK-NOT: ggml.conv_2d_dw
+func.func @conv_2d_dw(%w: tensor<8x1x1x4xf32, #taps>, %x: tensor<1x8x1x10xf32, #img>)
+    -> tensor<1x8x1x1xf32, #conv> {
+  %y = ggml.conv_2d_dw %w, %x {stride_w = 1 : i64, stride_h = 1 : i64,
+                               pad_w = 0 : i64, pad_h = 0 : i64,
+                               dilation_w = 3 : i64, dilation_h = 1 : i64}
+    : (tensor<8x1x1x4xf32, #taps>, tensor<1x8x1x10xf32, #img>) -> tensor<1x8x1x1xf32, #conv>
+  return %y : tensor<1x8x1x1xf32, #conv>
+}
+
+// -----
+
+#img16 = #ggml.layout<ne = [10, 1, 8, 1], nb = [4, 40, 40, 320], offset = 0>
+#taps16 = #ggml.layout<ne = [4, 1, 1, 8], nb = [2, 8, 8, 8], offset = 0>
+#conv16 = #ggml.layout<ne = [1, 1, 8, 1], nb = [4, 4, 4, 32], offset = 0>
+
+// An f16 kernel is widened to f32 once, ahead of the taps.
+// CHECK-LABEL: func.func @conv_2d_dw_f16_kernel(
+// CHECK: hip.cast
+// CHECK-SAME: tensor<8x1x1x4xf16
+// CHECK: tensor.extract_slice
+// CHECK: hip.mul
+// CHECK-NOT: ggml.conv_2d_dw
+func.func @conv_2d_dw_f16_kernel(%w: tensor<8x1x1x4xf16, #taps16>, %x: tensor<1x8x1x10xf32, #img16>)
+    -> tensor<1x8x1x1xf32, #conv16> {
+  %y = ggml.conv_2d_dw %w, %x {stride_w = 1 : i64, stride_h = 1 : i64,
+                               pad_w = 0 : i64, pad_h = 0 : i64,
+                               dilation_w = 3 : i64, dilation_h = 1 : i64}
+    : (tensor<8x1x1x4xf16, #taps16>, tensor<1x8x1x10xf32, #img16>) -> tensor<1x8x1x1xf32, #conv16>
+  return %y : tensor<1x8x1x1xf32, #conv16>
+}

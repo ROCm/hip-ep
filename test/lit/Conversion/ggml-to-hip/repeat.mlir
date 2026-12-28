@@ -53,3 +53,27 @@ func.func @symbolic_tokens(%x: tensor<1x?x4x1xf32, #row> {ggml.source_name = "x"
   return %r : tensor<1x?x4x16xf32, #rows>
 }
 }
+
+// -----
+
+// One row broadcast to as many rows as the step has (an expert's scale for
+// each token): the rows read off the symbol the result's layout names.
+
+#scale = #ggml.layout<ne = [1, 128, 1, 1], nb = [4, 4, 512, 512], offset = 0>
+#tokens = #ggml.layout<ne = [8, 1*s0, 1, 1], nb = [4, 32, 32*s0, 32*s0], offset = 0>
+#scales = #ggml.layout<ne = [1, 128, 1*s0, 1], nb = [4, 4, 512, 512*s0], offset = 0>
+
+module attributes {ggml.symbols = [{inputs = [{dimension = 1 : i64, input = "x", scale = 1 : i64}], maximum = 64 : i64, minimum = 1 : i64, name = "s0", type = "index"}]} {
+// CHECK-LABEL: func.func @broadcast_to_tokens(
+// CHECK-SAME: %[[X:[^:]+]]: tensor<1x1x?x8xf32>
+// CHECK: %[[TOKENS:.*]] = tensor.dim %[[X]], %c2
+// CHECK: tensor.empty(%[[TOKENS]]) : tensor<1x?x128x1xf32>
+// CHECK: hip.expand
+// CHECK-NOT: ggml.
+func.func @broadcast_to_tokens(%x: tensor<1x1x?x8xf32, #tokens> {ggml.source_name = "x"},
+                               %scale: tensor<1x1x128x1xf32, #scale>)
+    -> tensor<1x?x128x1xf32, #scales> {
+  %r = ggml.repeat %scale : (tensor<1x1x128x1xf32, #scale>) -> tensor<1x?x128x1xf32, #scales>
+  return %r : tensor<1x?x128x1xf32, #scales>
+}
+}

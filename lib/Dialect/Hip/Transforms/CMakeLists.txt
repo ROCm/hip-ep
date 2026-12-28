@@ -25,7 +25,6 @@ add_library(HipDialectTransforms STATIC
   # Native C++ rewrites driven by hip-fusion-transform alongside the PDLL
   # ones. Each is a .hpp/.cpp pair so that HipFusionTransform.cpp, which
   # instantiates the driver, only ever sees their populate declarations.
-  fusion_pattern/linear_attention_cast_fold.cpp
   fusion_pattern/linear_attention_group_fold.cpp
   fusion_pattern/matmul_nbits_group.cpp
   fusion_pattern/mla_attention_fusion.cpp
@@ -48,7 +47,6 @@ add_library(HipDialectTransforms STATIC
   BufferUtils.cpp
   CollectPoolMetadata.cpp
   DecomposeConvTranspose.cpp
-  DecomposeMatMulNBits.cpp
   ExternalizeConstants.cpp
   FixLoopAccumulatorOffset.cpp
   FoldBatchNorm.cpp
@@ -63,44 +61,32 @@ add_library(HipDialectTransforms STATIC
   FoldConstantExtracts.cpp
   FoldExtractSlices.cpp
   ForwardConcatSlots.cpp
-  FuseRocMlirAnchor.cpp
-  FuseRocMlirAttention.cpp
-  RocMlirAttentionProfit.cpp
-  FuseROCMlirReport.cpp
-  FuseRocMlirElementwise.cpp
-  GemmGemm.cpp
+  FusionAnchor.cpp
   GenerateInterface.cpp
   GenerateOpStateInit.cpp
   HipFusionTransform.cpp
   HoistAllocSizeArith.cpp
   InferLoopBodyShapesPass.cpp
   InferShapesPass.cpp
-  KernelOutline.cpp
   LoopBodyToOutParams.cpp
   LowerAllocs.cpp
   HoistPointwiseOverUpsample.cpp
   MergeSiblingMatmuls.cpp
-  HoistPointwiseOverViews.cpp
-  WinogradConv.cpp
   WinogradGuardInputs.cpp
   MaterializeHostScalars.cpp
   OptimizeMemRefs.cpp
   Pipelines.cpp
   PoolAllocs.cpp
+  PoolLifetimeAnalysis.cpp
   PromoteStridedHipOperands.cpp
-  QLinearPlan.cpp
-  QuantizedEpilogue.cpp
-  RebiasUnsignedQuantize.cpp
   RecognizeNearestUpsample.cpp
   RelaxMultiDynExpandShape.cpp
-  RocMlirMaxPoolAsViews.cpp
-  RocMlirPreFusion.cpp
-  RocMlirPrepareQuant.cpp
   ResolveExternConstants.cpp
+  ResolveIfResultDims.cpp
   ResolveMemRefDims.cpp
+  ResolvePoolDomainConflicts.cpp
   ResolveTensorDims.cpp
   RecognizePermutation.cpp
-  SinkQuantize.cpp
   SplitDuplicateDpsInits.cpp
   UseOutputAllocator.cpp
 )
@@ -128,6 +114,7 @@ target_link_libraries(HipDialectTransforms PUBLIC
   HipSchemasLib
   MLIRPass
   MLIRTransforms
+  MLIRCallInterfaces
   MLIRFuncDialect
   MLIRMemRefDialect
   MLIRArithDialect

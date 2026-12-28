@@ -70,6 +70,38 @@ the fp16 ladder chose.
   splits. A 1x1 convolution reaches the WMMA split path only when the 1x1 kernel
   rejects it (for example a reduction that is not a multiple of 8, or stride 2).
 
+## 3x3 window kernel (fp16)
+
+`conv_window3x3_kernel` splits over input channels too, through `sliceSplit`,
+but with its own target:
+
+- It applies when the grid is at most one block per CU, as `planFp16Split`.
+- The target is the number of blocks the device holds at once (`held`: CUs / 2
+  times the blocks one WGP holds, from the kernel's VGPRs and LDS, counting at
+  most eight waves per SIMD). A grid of `held` blocks or more runs unsplit,
+  except that a kernel without prefetch over 256 input channels or more still
+  aims for twice the grid, so it takes at least two slices.
+- A slice keeps at least 32 input channels (`kWin3MinSliceCin`), and a chunk is
+  a multiple of 16 channels.
+
+The slices read disjoint parts of the filter, so the split adds blocks without
+adding filter traffic. Measured on a 40-CU gfx1151, each batch of calls queued
+behind a long memset so that only kernel time counts:
+
+- Against the other WMMA kernels' two blocks per CU: SD's 8x8 2560->1280 with
+  one image (20 blocks, 40 held) runs in two slices instead of four, 1.25x
+  faster; the 16x16 1280- and 2560-channel SD layers (20 held) run unsplit
+  instead of in four, 1.05-1.33x faster. On the other three 8x8 SD layers three
+  slices would be 4-5% faster than two.
+- The two-slice floor pays only without prefetch, where a block waits on every
+  slice's loads: unsplit, 40x40 512->256 (20 blocks, 20 held) takes 1.1x as long
+  from a cold cache. With prefetch, two slices take 16x16 2560->1280 with two
+  images 1.2x as long.
+- Without the eight-wave cap the 8x40 strip would count two blocks per WGP
+  instead of one and cut 40x40 512->64 into eight slices instead of four, 1.04x
+  as long.
+- The reduce adds 4-7 us to a split 8x8 SD layer.
+
 ## Constants
 
 Both limits were chosen on one part, a 40-CU gfx1151 (an 8060S, which reports 20
@@ -108,6 +140,9 @@ Everything here was measured on gfx1151 only.
   is what they trade off against. The minimum slice length should follow per-CU
   throughput and memory latency, and the workspace cap the last-level cache or
   memory budget.
+- The 3x3 window kernel's `held` assumes the smallest gfx11 register file (1024
+  VGPRs per lane), so on parts with more it aims low. Its target and minimum
+  slice were compared on gfx1151 only.
 - The split epilogue costs 1-2 VGPRs per launch: on 1024-VGPR parts the 32x128
   tile drops from 8 to 7 waves per SIMD. Not measured.
 - The split planners have no GPU-free test: they live in the kernel source, and

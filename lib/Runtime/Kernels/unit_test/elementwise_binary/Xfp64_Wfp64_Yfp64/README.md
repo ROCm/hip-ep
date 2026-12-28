@@ -4,6 +4,11 @@ Unit test for `hip_elementwise_binary_bcast` (`hip/elementwise_binary_kernel.hip
 with f64 lhs (`X`), rhs (`W`) and output (`Y`), for all five of its ops: Add,
 Mul, Min, Max and Div.
 
+It also checks `hip_expand` (`hip/expand_kernel.hip`) with f64 elements. For a
+broadcast output beyond the native kernel's 32-bit index range, `wrap_div`
+expands the f64 operand with `hip_expand`; that size cannot be allocated in a
+unit test, so the same call runs here on small shapes.
+
 ## What it checks
 
 Every output is compared **bit-exactly** with a CPU reference written in the
@@ -37,6 +42,14 @@ test and computed in double. A NaN result matches any NaN.
 Every shape runs all five ops. Equal shapes take the flat kernel; the others
 take the 4-D broadcast kernel. `--coverage N` (or `HIPDNN_UT_COVERAGE`,
 default 3) picks the shapes; the unsupported case runs at every tier.
+
+The three `hip_expand` cases run at every tier: `1x1x1x1` to `1x1x1x257`,
+`1x3x1x1` to `2x3x11x13` and `2x1x6x1` to `2x5x6x7`. Each output has more than
+256 elements and is not a multiple of 256, so the launch spans several blocks
+with a partial last one. The input holds the special values (NaN, infinities,
+signed zeros) and seeded random values, and every output element must be
+bit-identical to the broadcast input. The output has guard elements and runs
+with two fill bytes, like the other cases. These cases are not timed.
 
 | Tier | lhs op rhs |
 |---|---|

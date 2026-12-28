@@ -26,6 +26,10 @@ add_test(NAME HipepBackend.PackedMatmulRouting
   COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/packed_routing.py"
           $<TARGET_FILE:hipep-backend-test> "${CLANG_EXECUTABLE}"
           ${_routing_backend})
+if(TARGET hip-loom-test-runtime)
+  # Loom reads the GPU through TheRock's HIP runtime (test/unit).
+  add_dependencies(hipep-backend-test hip-loom-test-runtime)
+endif()
 set_tests_properties(HipepBackend.PackedMatmulRouting PROPERTIES
   SKIP_RETURN_CODE 77)
 
@@ -46,13 +50,22 @@ if(NOT BUILD_MOCK_RUNTIME AND HIP_EP_ENABLE_LOOM)
     "${PROJECT_SOURCE_DIR}/include"
     ${LLVM_INCLUDE_DIRS})
   target_link_libraries(test-hipep-backend-gpu PRIVATE hipep_backend hip::host)
+  if(TARGET hip-loom-test-runtime)
+    add_dependencies(test-hipep-backend-gpu hip-loom-test-runtime)
+  endif()
   # The JIT loads libcustom_kernels_<arch> from libhipep_backend's directory,
-  # as the installed package lays them out; link them there in the build tree.
+  # as the installed package lays them out; link them there in the build tree
+  # (copy on Windows, where symlinks need extra privileges).
+  if(WIN32)
+    set(_kernel_link copy_if_different)
+  else()
+    set(_kernel_link create_symlink)
+  endif()
   foreach(_arch IN LISTS HIP_ARCHITECTURES)
     if(TARGET custom_kernels_${_arch})
       add_dependencies(test-hipep-backend-gpu custom_kernels_${_arch})
       add_custom_command(TARGET test-hipep-backend-gpu POST_BUILD
-        COMMAND ${CMAKE_COMMAND} -E create_symlink
+        COMMAND ${CMAKE_COMMAND} -E ${_kernel_link}
                 $<TARGET_FILE:custom_kernels_${_arch}>
                 $<TARGET_FILE_DIR:hipep_backend>/$<TARGET_FILE_NAME:custom_kernels_${_arch}>
         VERBATIM)

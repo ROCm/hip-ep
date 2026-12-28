@@ -65,6 +65,60 @@ int dispatch_dtype(int dtype, F&& f) {
 
 } // namespace
 
+#if defined(HIP_EP_DEVICE_ONLY)
+#define HIPEP_NATIVE_CAST_VIA_FLOAT(from_s, to_s, SrcT, DstT)                  \
+  extern "C" __global__ __launch_bounds__(256) void                            \
+      hipep_native_cast_##from_s##_##to_s(const SrcT* __restrict__ input,      \
+                                          DstT* __restrict__ output,           \
+                                          int64_t num_elements) {              \
+    int64_t idx = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x; \
+    if (idx < num_elements)                                                    \
+      output[idx] = CastIO<DstT>::store(CastIO<SrcT>::load(input[idx]));       \
+  }
+
+#define HIPEP_NATIVE_CAST_INT_PAIR(from_s, to_s, SrcT, DstT)                   \
+  extern "C" __global__ __launch_bounds__(256) void                            \
+      hipep_native_cast_##from_s##_##to_s(const SrcT* __restrict__ input,      \
+                                          DstT* __restrict__ output,           \
+                                          int64_t num_elements) {              \
+    int64_t idx = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x; \
+    if (idx < num_elements)                                                    \
+      output[idx] = static_cast<DstT>(input[idx]);                             \
+  }
+
+HIPEP_NATIVE_CAST_VIA_FLOAT(f32, f16, float, __half)
+HIPEP_NATIVE_CAST_VIA_FLOAT(f16, f32, __half, float)
+HIPEP_NATIVE_CAST_VIA_FLOAT(f32, bf16, float, __hip_bfloat16)
+HIPEP_NATIVE_CAST_VIA_FLOAT(bf16, f32, __hip_bfloat16, float)
+HIPEP_NATIVE_CAST_VIA_FLOAT(f16, bf16, __half, __hip_bfloat16)
+HIPEP_NATIVE_CAST_VIA_FLOAT(bf16, f16, __hip_bfloat16, __half)
+
+#define HIPEP_NATIVE_CAST_INT_TO_FLOATS(isuf, IT)                              \
+  HIPEP_NATIVE_CAST_VIA_FLOAT(isuf, f16, IT, __half)                           \
+  HIPEP_NATIVE_CAST_VIA_FLOAT(isuf, bf16, IT, __hip_bfloat16)                  \
+  HIPEP_NATIVE_CAST_VIA_FLOAT(isuf, f32, IT, float)
+HIPEP_NATIVE_CAST_INT_TO_FLOATS(i8, int8_t)
+HIPEP_NATIVE_CAST_INT_TO_FLOATS(u8, uint8_t)
+HIPEP_NATIVE_CAST_INT_TO_FLOATS(i16, int16_t)
+HIPEP_NATIVE_CAST_INT_TO_FLOATS(u16, uint16_t)
+HIPEP_NATIVE_CAST_INT_TO_FLOATS(i32, int32_t)
+HIPEP_NATIVE_CAST_INT_TO_FLOATS(i64, int64_t)
+#undef HIPEP_NATIVE_CAST_INT_TO_FLOATS
+
+HIPEP_NATIVE_CAST_VIA_FLOAT(f16, i32, __half, int32_t)
+HIPEP_NATIVE_CAST_VIA_FLOAT(f16, i64, __half, int64_t)
+HIPEP_NATIVE_CAST_VIA_FLOAT(bf16, i32, __hip_bfloat16, int32_t)
+HIPEP_NATIVE_CAST_VIA_FLOAT(bf16, i64, __hip_bfloat16, int64_t)
+HIPEP_NATIVE_CAST_VIA_FLOAT(f32, i32, float, int32_t)
+HIPEP_NATIVE_CAST_VIA_FLOAT(f32, i64, float, int64_t)
+
+HIPEP_NATIVE_CAST_INT_PAIR(i32, i64, int32_t, int64_t)
+HIPEP_NATIVE_CAST_INT_PAIR(i64, i32, int64_t, int32_t)
+
+#undef HIPEP_NATIVE_CAST_INT_PAIR
+#undef HIPEP_NATIVE_CAST_VIA_FLOAT
+#else // !defined(HIP_EP_DEVICE_ONLY)
+
 __global__ void cast_i64_to_i32_kernel(
     const int64_t* __restrict__ input,
     int32_t* __restrict__ output,
@@ -610,3 +664,4 @@ extern "C" int hip_cast(
   }
   return static_cast<int>(err);
 }
+#endif // !defined(HIP_EP_DEVICE_ONLY)

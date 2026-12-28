@@ -68,12 +68,11 @@
 // repeated reshapes of one tensor). A group needs at least min-siblings
 // members.
 
-#include "KernelOutline.h"
-#include "RocMlirFusionPredicates.h"
-
 #include "hip/Conversion/HipToTosa/HipToTosaLegality.h"
 #include "hip/Dialect/Hip/IR/HipConstantData.h"
 #include "hip/Dialect/Hip/IR/HipDialect.h"
+#include "hip/Dialect/Hip/Transforms/FusionAnchor.h"
+#include "hip/Dialect/Hip/Transforms/FusionPredicates.h"
 #include "hip/Dialect/Hip/Transforms/Passes.h"
 
 #include "mlir/Dialect/Func/IR/FuncOps.h"
@@ -1191,10 +1190,13 @@ bool sameGroup(const Group &group, Operation *op, const Sibling &s) {
          first.sharedAttrs == s.sharedAttrs;
 }
 
-// Match wrap_hipblasLtMatmul's single-row fp16 GEMV gate so the default
-// pipeline only merges projections that benefit from a wide GEMV launch.
+// Match wrap_hipblasLtMatmul's fp16 GEMV gate so the default pipeline only
+// merges projections that benefit from a wide GEMV launch. The runtime takes
+// one row up to N = 16384, but the 2-4 rows of a speculative verify call only
+// up to N = 512: a wider merge would move those calls to a GEMM, whose rows do
+// not equal their one-row results.
 constexpr int64_t kDecodeGemvMaxK = 8192;
-constexpr int64_t kDecodeGemvMaxN = 16384;
+constexpr int64_t kDecodeGemvMaxN = 512;
 constexpr int64_t kDecodeGemvNAlign = 8;
 
 /// True when the outer extents (everything before K) guarantee M > 1 at

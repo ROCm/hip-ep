@@ -5,6 +5,7 @@
 
 #include "Graph.h"
 
+#include "llvm/ADT/STLExtras.h"
 #include "llvm/ADT/Sequence.h"
 #include <algorithm>
 #include <cstring>
@@ -15,9 +16,11 @@
 namespace hipep_backend {
 namespace {
 
-/// The ggml whose operations' parameters this library reads (GgmlOps.td):
+/// The ggmls whose operations' parameters this library reads (GgmlOps.td):
 /// major * 100 + minor, as a description's ggml_version / 100 spells it.
-constexpr uint32_t kGgmlMinorVersion = 100; // ggml 1.0
+/// ggml 1.3 lays out every parameter as 1.0 does; the sources it adds to some
+/// operations are refused in Ops.cpp.
+constexpr uint32_t kGgmlMinorVersions[] = {100, 103}; // ggml 1.0, 1.3
 
 } // namespace
 
@@ -28,7 +31,9 @@ const hipep_backend_tensor_desc &tensorAt(const hipep_backend_split_desc &desc,
 }
 
 std::string compatibilityError(const hipep_backend_split_desc &desc) {
-  if (desc.abi != HIPEP_BACKEND_ABI_VERSION)
+  // ABI 7 changed only what a run may be handed (a stream): a description
+  // of ABI 6 is one of 7.
+  if (desc.abi != HIPEP_BACKEND_ABI_VERSION && desc.abi != 6)
     return "a description of ABI " + std::to_string(desc.abi) + ", not " +
            std::to_string(HIPEP_BACKEND_ABI_VERSION);
   if (desc.tensor_size < sizeof(hipep_backend_tensor_desc))
@@ -36,12 +41,11 @@ std::string compatibilityError(const hipep_backend_split_desc &desc) {
            " bytes";
   if (desc.n_tensors > 0 && desc.tensors == nullptr)
     return "no tensors";
-  // The operations' parameters are laid out as the ggml of one minor version
-  // lays them out.
-  if (desc.ggml_version / 100 != kGgmlMinorVersion)
+  // The operations' parameters are laid out as the ggml of a known minor
+  // version lays them out.
+  if (!llvm::is_contained(kGgmlMinorVersions, desc.ggml_version / 100))
     return "a split of ggml " + std::to_string(desc.ggml_version) +
-           "; this library reads ggml " + std::to_string(kGgmlMinorVersion) +
-           "xx";
+           "; this library reads ggml 1.0 and 1.3";
   return "";
 }
 

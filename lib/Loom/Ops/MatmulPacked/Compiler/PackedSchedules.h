@@ -5,7 +5,7 @@
 
 // Packed matmul's schedule vocabulary for the generic table lookup
 // (Core/ScheduleForwarding.h): its two output policies and the provider
-// families Schedules/schedule_library.py generates for each.
+// families Schedules/generator/schedule_library.py generates for each.
 
 #pragma once
 
@@ -27,9 +27,9 @@ packedScheduleFamilies(llvm::StringRef storage, const ScheduleGroup &group);
 
 /// Refuses a schedule in |table|'s policy for output |storage| whose kernel
 /// cannot run an encoding with |blockElements|-element blocks, with the same
-/// rules as Schedules/schedule_table.py's validator: one column per wave, the
-/// FP16 matrix tiles with a complete K stage, and the F32 layouts with their
-/// packet, K-stage and N requirements.
+/// rules as Schedules/generator/schedule_table.py's validator: one column per
+/// wave, the FP16 matrix tiles with a complete K stage, and the F32 layouts
+/// with their packet, K-stage and N requirements.
 llvm::Error checkScheduleTable(const llvm::json::Value &table,
                                llvm::StringRef storage, int64_t blockElements);
 

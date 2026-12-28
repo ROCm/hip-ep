@@ -39,10 +39,12 @@ endif
 
 # Keep in sync with unit_test/CMakeLists.txt and kernel_ut_main.cpp.
 LEAVES := cast/Xany_Yany_bf16 cast/Xfp32_Yfp64 \
+	conv/Xfp16_Wfp16_Yfp16 \
 	div/Xbf16_Wbf16_Ybf16 \
 	elementwise_binary/Xfp64_Wfp64_Yfp64 \
 	gather_block_quantized/Xi64_Wfp8_Yfp16 \
 	gather_block_quantized/Xi64_Wu4_Yfp16 gather_block_quantized/Xi64_Wu8_Yfp16 \
+	gemv/Xfp16_Wfp16_Yfp16 gemv/Xfp32_Wfp32_Yfp32 \
 	gqa/kv_pareto/Xfp16_Wi8_Yfp16 \
 	gqa/decode/Xfp16_Wfp16_Yfp16 gqa/decode/Xfp16_Wi8_Yfp16 \
 	gqa/prefill/Xfp16_Wfp16_Yfp16 gqa/prefill/Xfp16_Wi8_Yfp16 \
@@ -53,6 +55,7 @@ LEAVES := cast/Xany_Yany_bf16 cast/Xfp32_Yfp64 \
 	paged_attention/decode/Xfp16_Wfp16_Yfp16 paged_attention/prefill/Xfp16_Wfp16_Yfp16 \
 	paged_attention/decode/Xfp32_Wfp16_Yfp16_mrope paged_attention/prefill/Xfp32_Wfp16_Yfp16_mrope \
 	qmoe/Xfp16_Wu4_Yfp16 \
+	rope/Xfp16_Wfp16_Yfp16 \
 	group_norm/Xfp16_Wfp16_Yfp16 group_norm/Xbf16_Wbf16_Ybf16 \
 	group_norm/Xfp32_Wfp32_Yfp32 group_norm/Xfp64_Wfp64_Yfp64 \
 	winograd_conv/Xfp16_Wfp16_Yfp16 \

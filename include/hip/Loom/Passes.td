@@ -8,15 +8,35 @@
 
 include "mlir/Pass/PassBase.td"
 
+def LoomCompile : Pass<"loom-compile", "::mlir::ModuleOp"> {
+  let summary = "Compile the operations Loom's operator providers own";
+  let description = [{
+    Hands every operation a registered Loom operator provider owns to that
+    provider (lib/Loom/Core/OperatorProvider.h). A rejected operation stops
+    compilation with the provider's reason, a declined one stays for hip-ep's
+    own lowering, and the selected ones are compiled ahead of time with the
+    installed Loom package into images and host grid functions. Packed
+    matmul attaches them to each hip.matmul_packed as hip.packed.image and
+    hip.packed.grid, sharing one image among operations with the same
+    encoding, N, K and activation width. Without options it compiles for the
+    current HIP device; a module with no such operations needs no device.
+  }];
+  let dependentDialects = ["::mlir::LLVM::LLVMDialect"];
+  let options = [
+    Option<"processor", "processor", "std::string", /*default=*/"\"\"",
+           "Processor to compile for, e.g. gfx1151 (default: the current HIP "
+           "device; requires compute-units)">,
+    Option<"computeUnits", "compute-units", "int64_t", /*default=*/"0",
+           "Physical compute units of the target device">,
+  ];
+}
+
 def LoomCompilePackedMatmul
     : Pass<"loom-compile-packed-matmul", "::mlir::ModuleOp"> {
-  let summary = "Compile hip.matmul_packed with Loom";
+  let summary = "loom-compile under its earlier name";
   let description = [{
-    Compiles each hip.matmul_packed ahead of time with the installed Loom
-    package into a packed-matmul image and a host grid function, attached as
-    hip.packed.image and hip.packed.grid. Operations with the same encoding,
-    N, K and activation width share one image. Without options it compiles
-    for the current HIP device.
+    The same pass as loom-compile, kept while scripts and tests move to the
+    new name.
   }];
   let dependentDialects = ["::mlir::LLVM::LLVMDialect"];
   let options = [

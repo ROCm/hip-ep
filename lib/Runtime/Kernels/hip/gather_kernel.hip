@@ -22,7 +22,7 @@
 // maps to 0 -> the whole gather silently returns zeros. Templating on IdxT and
 // widening to int64 in-kernel handles both layouts.
 template <typename T, typename IdxT>
-__global__ void gather_kernel(
+static __device__ __forceinline__ void gather_device(
     const T* __restrict__ data,
     const IdxT* __restrict__ indices,
     T* __restrict__ output,
@@ -46,6 +46,42 @@ __global__ void gather_kernel(
       (outer_off * axis_size + index_val) * inner_size + inner_off;
   output[tid] = data[data_off];
 }
+
+template <typename T, typename IdxT>
+__global__ void gather_kernel(
+    const T* __restrict__ data,
+    const IdxT* __restrict__ indices,
+    T* __restrict__ output,
+    int64_t outer_size,
+    int64_t axis_size,
+    int64_t inner_size,
+    int64_t indices_num,
+    int64_t total_elements) {
+  gather_device<T, IdxT>(data, indices, output, outer_size, axis_size,
+                         inner_size, indices_num, total_elements);
+}
+
+#if defined(HIP_EP_DEVICE_ONLY)
+#define HIPEP_NATIVE_GATHER_ENTRY(suffix, UIntT, IdxT)                         \
+  extern "C" __global__ __launch_bounds__(256) void                            \
+      hipep_native_gather_##suffix(                                            \
+          const UIntT* __restrict__ data, const IdxT* __restrict__ indices,    \
+          UIntT* __restrict__ output, int64_t outer_size, int64_t axis_size,   \
+          int64_t inner_size, int64_t indices_num, int64_t total_elements) {   \
+    gather_device<UIntT, IdxT>(data, indices, output, outer_size, axis_size,   \
+                               inner_size, indices_num, total_elements);       \
+  }
+
+HIPEP_NATIVE_GATHER_ENTRY(b1_i32, uint8_t, int32_t)
+HIPEP_NATIVE_GATHER_ENTRY(b2_i32, uint16_t, int32_t)
+HIPEP_NATIVE_GATHER_ENTRY(b4_i32, uint32_t, int32_t)
+HIPEP_NATIVE_GATHER_ENTRY(b8_i32, uint64_t, int32_t)
+HIPEP_NATIVE_GATHER_ENTRY(b1_i64, uint8_t, int64_t)
+HIPEP_NATIVE_GATHER_ENTRY(b2_i64, uint16_t, int64_t)
+HIPEP_NATIVE_GATHER_ENTRY(b4_i64, uint32_t, int64_t)
+HIPEP_NATIVE_GATHER_ENTRY(b8_i64, uint64_t, int64_t)
+#undef HIPEP_NATIVE_GATHER_ENTRY
+#else // !defined(HIP_EP_DEVICE_ONLY)
 
 // Unsigned division by a launch-invariant divisor as a multiply-high plus
 // shift. Exact for dividends and divisors below 2^31.
@@ -368,3 +404,4 @@ extern "C" int hip_gather(
   }
   return static_cast<int>(err);
 }
+#endif // !defined(HIP_EP_DEVICE_ONLY)

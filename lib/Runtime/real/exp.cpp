@@ -17,6 +17,8 @@ static int exp_hipdnn_to_hip_dtype(int64_t hipdnn_type) {
     return HIP_DTYPE_FLOAT16;
   case HIPDNN_EP_DATATYPE_FLOAT:
     return HIP_DTYPE_FLOAT32;
+  case HIPDNN_EP_DATATYPE_DOUBLE:
+    return HIP_DTYPE_FLOAT64;
   default:
     return -1;
   }
@@ -46,7 +48,7 @@ int wrap_exp(RuntimeState *state, void *input, void *output,
   if (hip_dtype < 0) {
     fprintf(stderr,
             "error: [REAL] wrap_exp: unsupported data_type=%s(%lld) "
-            "(supported: f16, f32)\n",
+            "(supported: f16, f32, f64)\n",
             hipdnn_ep_datatype_name(data_type), (long long)data_type);
     return -1;
   }

@@ -217,12 +217,21 @@ potentially multi-gigabyte weights throughout shape inference.
 
 Passes that fold weight values at compile time read a carrier's payload through
 `readConstantData` (`include/hip/Dialect/Hip/IR/HipConstantData.h`), which handles
-inline values and file-backed ranges and declines memory-address carriers.
+inline values and file-backed ranges and declines memory-address carriers
+unless its caller vouches for the storage. External bool data is one byte per
+element, so it normalizes i1 bytes to one-bit values.
 `hip-fold-batchnorm`, `hip-decompose-conv-transpose`, and the NhwcConv
 conversion all use it, so they fold only weights at or below the importer's
 inline threshold (raise `XLNX_ABI_2_0_CLONE_EXTERNAL_DATA_THRESHOLD` to bring
 all initializers inline). A fold emits its result as a new inline carrier, so
-only the rewritten weights are copied.
+only the rewritten weights are copied. `hip-resolve-if-result-dims` also reads
+shape tensors through it, so an If branch whose Reshape target, Where mask or
+Gather index is an external initializer is still sized on the host. The
+in-process EP compile, which injects a `FileSystem` and keeps ORT's storage
+live, creates that pass with memory-address reads enabled
+(`OnnxToHipPipelineOptions::allowMemoryShapeConstants`), so a larger outer
+initializer captured as a shape tensor is sized too; the textual pass still
+rejects memory-address carriers.
 
 For externalized constants, the pass writes raw bytes to the configured
 constants file via `fs`, and emits the existing module attributes:
@@ -296,7 +305,7 @@ runtime reads `constants_filename` and per-constant offsets, then:
    no per-constant allocation or copy.
 
 Disk-resident constants are excluded from the GPU buffer and its size; their
-source files are memory-mapped instead (see
+data stays in the source files (see
 [Disk-resident gather tables](#disk-resident-gather-tables)).
 
 Note: This constants buffer is separate from the working memory pool managed
@@ -331,8 +340,10 @@ the constant index instead of a data pointer (see
 
 **Runtime**:
 
-1. `inference_init` memory-maps each disk-resident source file read-only; no
-   GPU memory is allocated for it and `hipdnn_ep_constant_get` returns null.
+1. `inference_init` checks that the source file covers each disk-resident
+   constant; no GPU memory is allocated for it and `hipdnn_ep_constant_get`
+   returns null. The first gather of a table memory-maps its byte range
+   read-only.
 2. Each gather reads the indices back to the host, prefetches and copies the
    selected rows from the mapping into pinned staging memory (out-of-range
    indices produce zero rows), and uploads only those rows.

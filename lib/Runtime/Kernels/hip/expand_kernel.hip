@@ -287,6 +287,8 @@ extern "C" int hip_expand(void *stream, const void *input, void *output,
                  static_cast<int32_t *>(output), dims, broadcast, in_strides,
                  rank, num_output_elements, num_input_elements);
     break;
+  // f64 reuses the int64 instantiation: the kernel only copies elements.
+  case HIP_DTYPE_FLOAT64:
   case HIP_DTYPE_INT64:
     launchExpand(hip_stream, static_cast<const int64_t *>(input),
                  static_cast<int64_t *>(output), dims, broadcast, in_strides,

@@ -3,6 +3,7 @@
  * Licensed under the MIT License.
  */
 #include "PreparedProjection.h"
+#include "Utf8Path.h"
 #include "packed_matmul_image_generated.h"
 #include "llvm/ADT/StringExtras.h"
 #include "llvm/BinaryFormat/ELF.h"
@@ -18,12 +19,12 @@ namespace fb = ::hip::packed;
 namespace mlir::hip::loom {
 namespace {
 Expected<json::Value> readJson(const fs::path &path) {
-  auto data = MemoryBuffer::getFile(path.string());
+  auto data = MemoryBuffer::getFile(utf8(path));
   if (!data)
-    return createFileError(path.string(), data.getError());
+    return createFileError(utf8(path), data.getError());
   auto value = json::parse((*data)->getBuffer());
   if (!value)
-    return createFileError(path.string(), value.takeError());
+    return createFileError(utf8(path), value.takeError());
   return value;
 }
 
@@ -148,12 +149,12 @@ makeDispatch(const fs::path &bundle, const json::Object &unit,
   if (!name || name->empty() ||
       !llvm::all_of(*name, [](char c) { return isAlnum(c) || c == '_'; }) ||
       !source || source->empty() ||
-      fs::path(source->str()).filename() != source->str() ||
-      fs::path(source->str()).extension() != ".loom")
+      pathFromUtf8(*source).filename() != pathFromUtf8(*source) ||
+      pathFromUtf8(*source).extension() != ".loom")
     return createStringError("invalid prepared device unit");
   auto hsaco = bundle / (name->str() + ".hsaco"),
        manifest = bundle / (name->str() + ".json");
-  if (auto err = compileUnit(bundle / source->str(), hsaco, manifest))
+  if (auto err = compileUnit(bundle / pathFromUtf8(*source), hsaco, manifest))
     return err;
   auto details = readJson(manifest);
   if (!details)
@@ -232,9 +233,9 @@ makeDispatch(const fs::path &bundle, const json::Object &unit,
   if (!abi || abi->getInteger("parameter_count") != arguments->size() ||
       abi->getInteger("binding_count") != arguments->size() - scalars)
     return createStringError("native argument layout mismatch for " + *name);
-  auto object = MemoryBuffer::getFile(hsaco.string(), false, false);
+  auto object = MemoryBuffer::getFile(utf8(hsaco), false, false);
   if (!object)
-    return createFileError(hsaco.string(), object.getError());
+    return createFileError(utf8(hsaco), object.getError());
   auto bytes = (*object)->getBuffer();
   if (!bytes.starts_with("\177ELF"))
     return createStringError("expected AMDGPU ELF object for " + *name);

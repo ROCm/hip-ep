@@ -48,8 +48,28 @@ namespace {
 __device__ inline float rms_load(const float *p) { return *p; }
 __device__ inline float rms_load(const __half *p) { return __half2float(*p); }
 
-__device__ inline void rms_store(float *p, float v) { *p = v; }
-__device__ inline void rms_store(__half *p, float v) { *p = __float2half(v); }
+// True for a norm that absorbed a Cast: it writes f16 and reads some other type.
+template <typename TO, typename... TIn>
+inline constexpr bool kRmsFoldedCast =
+    std::is_same<TO, __half>::value &&
+    !(std::is_same<TIn, __half>::value && ...);
+
+// FOLDED_CAST rounds v to f32 before it converts, as the f32 norm and the Cast
+// it replaces did. Without it the compiler may fuse the last multiply with the
+// conversion into a single-rounded v_fma_mixlo_f16, which is how the all-f16
+// kernels have always stored; keep it off for them.
+template <bool FOLDED_CAST = false>
+__device__ inline void rms_store(float *p, float v) {
+  *p = v;
+}
+template <bool FOLDED_CAST = false>
+__device__ inline void rms_store(__half *p, float v) {
+#ifdef __AMDGCN__
+  if constexpr (FOLDED_CAST)
+    asm("" : "+v"(v));
+#endif
+  *p = __float2half(v);
+}
 
 // Block-wide sum. Every thread supplies a partial; every thread gets the total.
 __device__ inline float rms_block_sum(float partial, float *s_reduce) {
@@ -69,11 +89,10 @@ __device__ inline float rms_block_sum(float partial, float *s_reduce) {
 // Input, scale and output each have their own element type so the Casts of
 // an fp16 model that normalizes in fp32 fold into the norm.
 template <typename TI, typename TS, typename TO, bool VEC2>
-__global__ void hip_rms_norm_kernel(const TI *__restrict__ input,
-                                    const TS *__restrict__ scale,
-                                    TO *__restrict__ output, int64_t outer,
-                                    int64_t norm_size, int64_t scale_rows,
-                                    float epsilon) {
+__device__ __forceinline__ void hip_rms_norm_device(
+    const TI *__restrict__ input, const TS *__restrict__ scale,
+    TO *__restrict__ output, int64_t outer, int64_t norm_size,
+    int64_t scale_rows, float epsilon) {
   static_assert(!VEC2 || (std::is_same<TI, __half>::value &&
                           std::is_same<TS, __half>::value &&
                           std::is_same<TO, __half>::value),
@@ -132,9 +151,19 @@ __global__ void hip_rms_norm_kernel(const TI *__restrict__ input,
     for (int64_t i = threadIdx.x; i < norm_size; i += blockDim.x) {
       float v = rms_load(x_row + i);
       float g = rms_load(g_row + i);
-      rms_store(y_row + i, v * inv_rms * g);
+      rms_store<kRmsFoldedCast<TO, TI, TS>>(y_row + i, v * inv_rms * g);
     }
   }
+}
+
+template <typename TI, typename TS, typename TO, bool VEC2>
+__global__ void hip_rms_norm_kernel(const TI *__restrict__ input,
+                                    const TS *__restrict__ scale,
+                                    TO *__restrict__ output, int64_t outer,
+                                    int64_t norm_size, int64_t scale_rows,
+                                    float epsilon) {
+  hip_rms_norm_device<TI, TS, TO, VEC2>(input, scale, output, outer, norm_size,
+                                        scale_rows, epsilon);
 }
 
 // One logical wave per narrow row, eight rows per block. The shuffle tree
@@ -142,11 +171,10 @@ __global__ void hip_rms_norm_kernel(const TI *__restrict__ input,
 // zero, then offsets64/32 (width256) or32 (width128) joined each lane's pairs.
 // Keep loaded pairs in registers for the output pass; no block barriers/LDS.
 template <int NORM>
-__global__ __launch_bounds__(256)
-void hip_rms_norm_narrow_kernel(const __half *__restrict__ input,
-                                const __half *__restrict__ scale,
-                                __half *__restrict__ output, int64_t outer,
-                                int64_t scale_rows, float epsilon) {
+__device__ __forceinline__ void hip_rms_norm_narrow_device(
+    const __half *__restrict__ input, const __half *__restrict__ scale,
+    __half *__restrict__ output, int64_t outer, int64_t scale_rows,
+    float epsilon) {
   static_assert(NORM == 128 || NORM == 256, "narrow VEC2 reduction width");
   constexpr int kWave = 32;
   constexpr int kRowsPerBlock = 8;
@@ -190,6 +218,16 @@ void hip_rms_norm_narrow_kernel(const __half *__restrict__ input,
   }
 }
 
+template <int NORM>
+__global__ __launch_bounds__(256)
+void hip_rms_norm_narrow_kernel(const __half *__restrict__ input,
+                                const __half *__restrict__ scale,
+                                __half *__restrict__ output, int64_t outer,
+                                int64_t scale_rows, float epsilon) {
+  hip_rms_norm_narrow_device<NORM>(input, scale, output, outer, scale_rows,
+                                   epsilon);
+}
+
 // One block per row; blockDim.x is a power of two <= kRmsNormBlockSize.
 // Per-tensor element types as in hip_rms_norm_kernel.
 template <typename TI, typename TS, typename TG, typename TO, bool SILU>
@@ -231,7 +269,7 @@ __global__ void hip_gated_rms_norm_kernel(const TI *__restrict__ input,
     if constexpr (SILU) {
       act *= z;
     }
-    rms_store(y_row + i, v * inv_rms * g * act);
+    rms_store<kRmsFoldedCast<TO, TI, TS, TG>>(y_row + i, v * inv_rms * g * act);
   }
 }
 
@@ -388,6 +426,56 @@ inline bool rms_can_vectorize(const void *input, const void *scale,
 }
 
 } // namespace
+
+#if defined(HIP_EP_DEVICE_ONLY)
+extern "C" __global__ __launch_bounds__(256) void
+hipep_native_rms_norm_narrow_128_f16(const __half *__restrict__ input,
+                                     const __half *__restrict__ scale,
+                                     __half *__restrict__ output, int64_t outer,
+                                     int64_t scale_rows, float epsilon) {
+  hip_rms_norm_narrow_device<128>(input, scale, output, outer, scale_rows,
+                                  epsilon);
+}
+
+extern "C" __global__ __launch_bounds__(256) void
+hipep_native_rms_norm_narrow_256_f16(const __half *__restrict__ input,
+                                     const __half *__restrict__ scale,
+                                     __half *__restrict__ output, int64_t outer,
+                                     int64_t scale_rows, float epsilon) {
+  hip_rms_norm_narrow_device<256>(input, scale, output, outer, scale_rows,
+                                  epsilon);
+}
+
+extern "C" __global__ __launch_bounds__(kRmsNormBlockSize) void
+hipep_native_rms_norm_vec2_f16(const __half *__restrict__ input,
+                               const __half *__restrict__ scale,
+                               __half *__restrict__ output, int64_t outer,
+                               int64_t norm_size, int64_t scale_rows,
+                               float epsilon) {
+  hip_rms_norm_device<__half, __half, __half, true>(
+      input, scale, output, outer, norm_size, scale_rows, epsilon);
+}
+
+extern "C" __global__ __launch_bounds__(kRmsNormBlockSize) void
+hipep_native_rms_norm_f16(const __half *__restrict__ input,
+                          const __half *__restrict__ scale,
+                          __half *__restrict__ output, int64_t outer,
+                          int64_t norm_size, int64_t scale_rows,
+                          float epsilon) {
+  hip_rms_norm_device<__half, __half, __half, false>(
+      input, scale, output, outer, norm_size, scale_rows, epsilon);
+}
+
+extern "C" __global__ __launch_bounds__(kRmsNormBlockSize) void
+hipep_native_rms_norm_f32(const float *__restrict__ input,
+                          const float *__restrict__ scale,
+                          float *__restrict__ output, int64_t outer,
+                          int64_t norm_size, int64_t scale_rows,
+                          float epsilon) {
+  hip_rms_norm_device<float, float, float, false>(
+      input, scale, output, outer, norm_size, scale_rows, epsilon);
+}
+#else // !defined(HIP_EP_DEVICE_ONLY)
 
 // Keep the narrow launch local to the target chip.
 static bool rms_narrow_enabled() {
@@ -827,3 +915,4 @@ extern "C" int hip_engram_gate(void *stream, const void *key, const void *query,
   }
   return static_cast<int>(err);
 }
+#endif // !defined(HIP_EP_DEVICE_ONLY)

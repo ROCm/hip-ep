@@ -112,20 +112,41 @@ module {
     return %a, %b, %wa : tensor<1x1x8xf16>, tensor<1x1x8xf16>, tensor<4x8xf16>
   }
 
-  // Merging two N = 8200 projections would exceed the 16384 GEMV column cap,
-  // kicking decode off the GEMV path, so they stay separate.
+  // Merging two N = 264 projections would exceed N = 512, above which the
+  // runtime runs 2-4 rows as a GEMM instead of one GEMV per row, so they stay
+  // separate.
   // CHECK-LABEL: func.func @keep_exceeds_max_merged_n
   // CHECK-COUNT-2: hip.matmul
   // CHECK-NOT:     tensor.extract_slice
   func.func @keep_exceeds_max_merged_n(%ctx: !hip.context, %x: tensor<1x1x4xf16>)
-      -> (tensor<1x1x8200xf16>, tensor<1x1x8200xf16>) {
-    %wa = hip.constant {value = dense<1.0> : tensor<4x8200xf16>} : tensor<4x8200xf16>
-    %wb = hip.constant {value = dense<2.0> : tensor<4x8200xf16>} : tensor<4x8200xf16>
-    %ea = tensor.empty() : tensor<1x1x8200xf16>
-    %eb = tensor.empty() : tensor<1x1x8200xf16>
-    %a = hip.matmul(%ctx) ins(%x, %wa : tensor<1x1x4xf16>, tensor<4x8200xf16>) outs(%ea : tensor<1x1x8200xf16>) : tensor<1x1x8200xf16>
-    %b = hip.matmul(%ctx) ins(%x, %wb : tensor<1x1x4xf16>, tensor<4x8200xf16>) outs(%eb : tensor<1x1x8200xf16>) : tensor<1x1x8200xf16>
-    return %a, %b : tensor<1x1x8200xf16>, tensor<1x1x8200xf16>
+      -> (tensor<1x1x264xf16>, tensor<1x1x264xf16>) {
+    %wa = hip.constant {value = dense<1.0> : tensor<4x264xf16>} : tensor<4x264xf16>
+    %wb = hip.constant {value = dense<2.0> : tensor<4x264xf16>} : tensor<4x264xf16>
+    %ea = tensor.empty() : tensor<1x1x264xf16>
+    %eb = tensor.empty() : tensor<1x1x264xf16>
+    %a = hip.matmul(%ctx) ins(%x, %wa : tensor<1x1x4xf16>, tensor<4x264xf16>) outs(%ea : tensor<1x1x264xf16>) : tensor<1x1x264xf16>
+    %b = hip.matmul(%ctx) ins(%x, %wb : tensor<1x1x4xf16>, tensor<4x264xf16>) outs(%eb : tensor<1x1x264xf16>) : tensor<1x1x264xf16>
+    return %a, %b : tensor<1x1x264xf16>, tensor<1x1x264xf16>
+  }
+
+  // N = 256 + 256 = 512 is the widest merge; a third sibling stays separate.
+  // CHECK-LABEL: func.func @merge_up_to_max_n
+  // CHECK:         hip.matmul(%arg0) ins(%arg1, %{{.*}} : tensor<1x1x4xf16>, tensor<4x512xf16>)
+  // CHECK:         hip.matmul(%arg0) ins(%arg1, %{{.*}} : tensor<1x1x4xf16>, tensor<4x8xf16>)
+  // CHECK-NOT:     hip.matmul
+  // CHECK:         return
+  func.func @merge_up_to_max_n(%ctx: !hip.context, %x: tensor<1x1x4xf16>)
+      -> (tensor<1x1x256xf16>, tensor<1x1x256xf16>, tensor<1x1x8xf16>) {
+    %wa = hip.constant {value = dense<1.0> : tensor<4x256xf16>} : tensor<4x256xf16>
+    %wb = hip.constant {value = dense<2.0> : tensor<4x256xf16>} : tensor<4x256xf16>
+    %wc = hip.constant {value = dense<3.0> : tensor<4x8xf16>} : tensor<4x8xf16>
+    %ea = tensor.empty() : tensor<1x1x256xf16>
+    %eb = tensor.empty() : tensor<1x1x256xf16>
+    %ec = tensor.empty() : tensor<1x1x8xf16>
+    %a = hip.matmul(%ctx) ins(%x, %wa : tensor<1x1x4xf16>, tensor<4x256xf16>) outs(%ea : tensor<1x1x256xf16>) : tensor<1x1x256xf16>
+    %b = hip.matmul(%ctx) ins(%x, %wb : tensor<1x1x4xf16>, tensor<4x256xf16>) outs(%eb : tensor<1x1x256xf16>) : tensor<1x1x256xf16>
+    %c = hip.matmul(%ctx) ins(%x, %wc : tensor<1x1x4xf16>, tensor<4x8xf16>) outs(%ec : tensor<1x1x8xf16>) : tensor<1x1x8xf16>
+    return %a, %b, %c : tensor<1x1x256xf16>, tensor<1x1x256xf16>, tensor<1x1x8xf16>
   }
 
   // f32 and transposed-B matmuls do not take the fp16 GEMV kernel.

@@ -218,6 +218,34 @@ def check_encodings(work, command):
     assert f32["groups"][0]["ranges"] == [[2, 11, 0], [32, 32, 0]], f32
 
 
+def check_forward_every(work, command):
+    """--forward-every: a range is forwarded only when its winner beat the
+    built-in schedule of every encoding by more than the forward margin; by
+    default one encoding's wide win is enough."""
+    measurements = [
+        # FASTER wins 100% for q4_K but only 11% for iq2_xxs.
+        *encodings_at(8, (100.0, 100.0), (50.0, 90.0)),
+        # FASTER wins 200% for both.
+        *encodings_at(128, (300.0, 300.0), (100.0, 100.0)),
+    ]
+    (work / "m.jsonl").write_text("\n".join(json.dumps(r) for r in measurements))
+    marked = [*command, "--epsilon", "0.03", "--forward-margin", "0.3"]
+    subprocess.run(marked, check=True)
+    f32 = json.loads((work / "t.json").read_text())["policies"][F32]
+    assert f32["groups"][0]["ranges"] == [[8, 8, 0], [128, 128, 0]], f32
+    subprocess.run([*marked, "--forward-every"], check=True)
+    f32 = json.loads((work / "t.json").read_text())["policies"][F32]
+    assert f32["groups"][0]["ranges"] == [[8, 8, 0, 0], [128, 128, 0]], f32
+    result = subprocess.run(
+        [*command, "--epsilon", "0.03", "--forward-every"],
+        capture_output=True,
+        text=True,
+    )
+    assert result.returncode and "requires --forward-margin" in result.stderr, (
+        result.stderr
+    )
+
+
 def check_previous(work, command):
     """--previous: a shipped choice changes only where every encoding allows
     it."""
@@ -362,6 +390,50 @@ def check_previous_marks(work, command):
         [64, 64, 0],
         [128, 128, 0, 0],
     ], f32
+
+
+def check_previous_below(work, command):
+    """--previous-below B: every row count below B runs the previous table's
+    choice with its forward mark, or the built-in schedule where the previous
+    table had none; row counts from B are generated as usual."""
+    measurements = [
+        # FASTER beats both built-ins at every measured M.
+        *encodings_at(2, (100.0, 100.0), (50.0, 50.0)),
+        # The previous SLOWER (not forwarded) is slower than FASTER here.
+        *encodings_at(4, (100.0, 100.0), (50.0, 50.0), (80.0, 80.0)),
+        *encodings_at(16, (100.0, 100.0), (50.0, 50.0)),
+    ]
+    (work / "m.jsonl").write_text("\n".join(json.dumps(r) for r in measurements))
+    shipped = {
+        "schema_version": 4,
+        "target": "gfx1151",
+        "provenance": {},
+        "policies": {
+            F16: {"configs": [], "groups": []},
+            F32: {
+                "configs": [SLOWER],
+                "groups": [{"n": 4096, "k": 4096, "ranges": [[4, 4, 0, 0]]}],
+            },
+        },
+    }
+    (work / "previous.json").write_text(json.dumps(shipped))
+    base = [*command, "--epsilon", "0.03", "--previous", str(work / "previous.json")]
+    subprocess.run(base, check=True)
+    f32 = json.loads((work / "t.json").read_text())["policies"][F32]
+    assert f32["configs"] == [FASTER], f32["configs"]
+    assert f32["groups"][0]["ranges"] == [[2, 2, 0], [4, 4, 0], [16, 16, 0]], f32
+    # Below 9, M = 2 returns to the built-in schedule (no previous choice) and
+    # M = 4 to the previous SLOWER with its mark; M = 16 is generated.
+    subprocess.run([*base, "--previous-below", "9"], check=True)
+    f32 = json.loads((work / "t.json").read_text())["policies"][F32]
+    assert f32["configs"] == [SLOWER, FASTER], f32["configs"]
+    assert f32["groups"][0]["ranges"] == [[4, 4, 0, 0], [16, 16, 1]], f32
+    result = subprocess.run(
+        [*command, "--epsilon", "0.03", "--previous-below", "9"],
+        capture_output=True,
+        text=True,
+    )
+    assert result.returncode and "requires --previous" in result.stderr, result.stderr
 
 
 def check_previous_bounds(work, command):
@@ -669,6 +741,8 @@ def main():
         check_midpoint_margin(work, command)
         check_forward_margin(work, command, args.generator.parent)
         check_encodings(work, command)
+        check_forward_every(work, command)
+        check_previous_below(work, command)
         check_previous(work, command)
         check_previous_marks(work, command)
         check_previous_bounds(work, command)
