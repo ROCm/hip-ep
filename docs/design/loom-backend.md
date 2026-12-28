@@ -195,7 +195,8 @@ By default the pool uses one job per physical core, falling back to hardware
 threads if the physical count is unavailable. The positive `jobs` pass
 option takes precedence over `HIP_EP_LOOM_COMPILE_JOBS`. Set either to `1`
 for serial compiles. An invalid environment value emits a warning and uses
-the default. The compiled model is cached.
+the default. The compiled model is cached separately from the recipe
+outputs described below.
 
 Providers describe tool inputs as a recipe invocation with ordered arguments
 and named generated files. The session hashes the invocation, package identity,
@@ -308,6 +309,27 @@ commands and how each shipped table is generated.
   backend's own sources), the board and the accepted formats are part of the
   compiled-model cache key, and each board gets its own cache directory, so a
   change to any of them recompiles instead of reusing a stale model.
+
+### Recipe output cache
+
+The `compile-cache` option of `loom-compile` takes an existing directory.
+Core stores named, checksummed tool outputs under `loom-cache/v1` there.
+An empty path or `HIP_EP_LOOM_COMPILE_CACHE=0` disables recipe cache reads
+and writes. This setting does not disable the compiled-model cache.
+
+The session uses the same invocation digest to share work within a module
+and across graphs. During planning, the provider validates the device image
+and builds the host grid function privately. If either step fails, the
+session recompiles that invocation and replaces the rejected entry. A fully
+cached compile starts no worker pool.
+
+After all plans materialize successfully, the pass publishes new tool outputs in
+one batch. It skips the batch if the publication locks cannot be acquired
+within their shared timeout. Each file is written with mode 0600 on POSIX and
+inherits the board directory's ACL on Windows. Readers see completed files
+after an atomic rename. The cache keeps up to 512 MiB per board and evicts
+entries oldest publication first. Lock-free hits leave the publication order
+unchanged.
 
 ## Validation and performance
 
@@ -438,11 +460,12 @@ The next steps, each behavior-preserving and checked with the identity gate
 1. **Done:** the interface, the registry and the generic pass, with packed
    matmul as the first provider around its compiler.
 2. **A shared recipe compiler.** Core owns the recipe invocation, the tool
-   runner and the session's scheduler; each operator builds its invocations
-   and assembles its image from the named tool outputs. Remaining: carry the
-   live dimensions (issue scalars) and the buffer bindings with their roles
-   and extents in the invocation, so `hip-loom-prepare` takes named bindings
-   instead of the fixed projection roles.
+   runner, the session's scheduler and the compile cache; each operator
+   builds its invocations and assembles its image from the named tool
+   outputs. Remaining: carry the live dimensions (issue scalars) and the
+   buffer bindings with their roles and extents in the invocation, so
+   `hip-loom-prepare` takes named bindings instead of the fixed projection
+   roles.
 3. **The general image and launcher** below, with packed matmul moved onto
    them (the code objects stay identical; the image format and its cache
    identity change).

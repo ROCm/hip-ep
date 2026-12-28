@@ -73,7 +73,7 @@ FailureOr<unsigned> resolveJobs(ModuleOp module, StringRef pass, int64_t jobs) {
 /// selects. A module without such operations needs no device.
 LogicalResult compileOperations(ModuleOp module, StringRef pass,
                                 StringRef processor, int64_t computeUnits,
-                                int64_t jobs) {
+                                int64_t jobs, StringRef boardCacheDirectory) {
   const OperatorRegistry &registry = getOperatorRegistry();
   // Each provider's operations in program order; providers in the order the
   // module first uses them.
@@ -92,7 +92,7 @@ LogicalResult compileOperations(ModuleOp module, StringRef pass,
   FailureOr<unsigned> jobCount = resolveJobs(module, pass, jobs);
   if (failed(jobCount))
     return failure();
-  CompileSession session(module, *target, *jobCount);
+  CompileSession session(module, *target, *jobCount, boardCacheDirectory);
   SmallVector<std::unique_ptr<CompilePlan>> plans;
   SmallVector<CompileProduct *> products;
   SmallVector<Operation *> anchors;
@@ -132,6 +132,7 @@ LogicalResult compileOperations(ModuleOp module, StringRef pass,
   for (auto &plan : plans)
     if (failed(plan->materialize(session)))
       return failure();
+  session.publish();
   return success();
 }
 
@@ -140,7 +141,7 @@ struct CompilePass : impl::LoomCompileBase<CompilePass> {
 
   void runOnOperation() override {
     if (failed(compileOperations(getOperation(), getArgument(), processor,
-                                 computeUnits, jobs)))
+                                 computeUnits, jobs, compileCache)))
       signalPassFailure();
   }
 };
@@ -152,7 +153,7 @@ struct CompilePackedMatmulPass
 
   void runOnOperation() override {
     if (failed(compileOperations(getOperation(), getArgument(), processor,
-                                 computeUnits, jobs)))
+                                 computeUnits, jobs, compileCache)))
       signalPassFailure();
   }
 };
@@ -161,6 +162,12 @@ struct CompilePackedMatmulPass
 
 std::unique_ptr<Pass> createCompilePass() {
   return std::make_unique<CompilePass>();
+}
+
+std::unique_ptr<Pass> createCompilePass(StringRef boardCacheDirectory) {
+  LoomCompileOptions options;
+  options.compileCache = boardCacheDirectory.str();
+  return std::make_unique<CompilePass>(options);
 }
 
 std::unique_ptr<Pass> createCompilePackedMatmulPass() {

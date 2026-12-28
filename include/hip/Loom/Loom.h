@@ -17,6 +17,7 @@
 #define HIP_COMPILER_LOOM_LOOM_H
 
 #include "mlir/Pass/Pass.h"
+#include "llvm/ADT/StringRef.h"
 
 #include <memory>
 #include <string>
@@ -36,6 +37,7 @@ std::vector<std::string> getAcceptedEncodings();
 /// selects into an image and a host grid function, after bufferization and
 /// before the HIP-to-LLVM lowering.
 std::unique_ptr<Pass> createCompilePass();
+std::unique_ptr<Pass> createCompilePass(llvm::StringRef boardCacheDirectory);
 
 /// loom-compile-packed-matmul, the earlier name of loom-compile, kept while
 /// scripts and tests move to the new name.

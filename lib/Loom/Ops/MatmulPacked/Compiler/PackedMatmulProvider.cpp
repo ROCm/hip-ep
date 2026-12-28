@@ -77,21 +77,41 @@ ProjectionSpec projectionSpec(PackedMatmulOp op, const DeviceTarget &device,
           n * rowBytes};
 }
 
+struct PackedProduct {
+  std::vector<uint8_t> image;
+  OwningOpRef<LLVM::LLVMFuncOp> grid;
+};
+
+/// A cache hit must supply both a valid device image and a lowerable host
+/// graph. Keep the grid detached until every scheduled invocation has joined.
+llvm::Expected<PackedProduct> buildProduct(const std::filesystem::path &package,
+                                           const ProjectionSpec &spec,
+                                           const RecipeOutputs &outputs,
+                                           Location location, size_t sequence) {
+  auto compiled = assemblePackedProjection(package, spec, outputs);
+  if (!compiled)
+    return compiled.takeError();
+  auto grid =
+      buildHostLaunch(compiled->host, location,
+                      "__hip_packed_" + std::to_string(sequence) + "_grid");
+  if (!grid)
+    return grid.takeError();
+  return PackedProduct{std::move(compiled->image), std::move(*grid)};
+}
+
 /// Add one compiled image and grid function in product order on the pass
 /// thread.
-FailureOr<CompiledSymbols>
-addCompiledProjection(PackedMatmulOp op, ModuleOp module,
-                      const CompiledProjection &compiled, size_t sequence) {
+CompiledSymbols addCompiledProjection(PackedMatmulOp op, ModuleOp module,
+                                      PackedProduct &compiled,
+                                      size_t sequence) {
   // The symbol table renames either symbol if the module already has it.
   SymbolTable table(module);
   OpBuilder builder(module.getContext());
   builder.setInsertionPointToStart(module.getBody());
   const std::string base = "__hip_packed_" + std::to_string(sequence);
-  auto grid =
-      lowerHostLaunch(compiled.host, builder, op.getLoc(), base + "_grid");
-  if (failed(grid))
-    return op.emitOpError("cannot lower the Loom host launch function");
-  grid->setLinkage(LLVM::Linkage::Internal);
+  auto grid = compiled.grid.release();
+  builder.insert(grid);
+  grid.setLinkage(LLVM::Linkage::Internal);
   auto bytes = builder.getStringAttr(
       llvm::toStringRef(llvm::ArrayRef<uint8_t>(compiled.image)));
   auto image = LLVM::GlobalOp::create(
@@ -100,7 +120,7 @@ addCompiledProjection(PackedMatmulOp op, ModuleOp module,
       /*isConstant=*/true, LLVM::Linkage::Internal, base + "_image", bytes,
       /*alignment=*/16);
   CompiledSymbols symbols;
-  symbols.grid = table.insert(*grid).str();
+  symbols.grid = table.insert(grid).str();
   symbols.image = table.insert(image).str();
   return symbols;
 }
@@ -123,16 +143,31 @@ public:
       auto invocation = makePackedInvocation(package, spec);
       if (!invocation)
         return invocation.takeError();
-      auto [work, firstInSession] = session.internRecipe(
-          package, HIP_LOOM_PACKAGE_ID, std::move(*invocation));
+      auto *work = session
+                       .internRecipe(package, HIP_LOOM_PACKAGE_ID,
+                                     std::move(*invocation))
+                       .first;
       auto [it, inserted] = indices.try_emplace(work, specs.size());
       if (inserted) {
         firstUse.push_back(op);
         specs.push_back(std::move(spec));
         workItems.push_back(work);
+        auto &product = cachedProducts.emplace_back();
+        if (!session.lookup(work,
+                            [&](RecipeOutputs &&outputs) {
+                              auto assembled =
+                                  buildProduct(package, specs.back(), outputs,
+                                               op.getLoc(), it->second);
+                              if (!assembled) {
+                                llvm::consumeError(assembled.takeError());
+                                return false;
+                              }
+                              product.emplace(std::move(*assembled));
+                              return true;
+                            }) &&
+            session.schedule(work))
+          planned.push_back({work, operation});
       }
-      if (firstInSession)
-        planned.push_back({work, operation});
       ops.push_back(operation);
       operationProducts.push_back(it->second);
     }
@@ -144,19 +179,32 @@ public:
   LogicalResult materialize(CompileSession &session) override {
     SmallVector<CompiledSymbols> products;
     for (auto [index, work] : llvm::enumerate(workItems)) {
-      auto outputs = work->collect();
-      if (!outputs)
-        return firstUse[index].emitOpError("Loom compilation failed: ")
-               << llvm::toString(outputs.takeError());
-      auto product = assemblePackedProjection(package, specs[index], *outputs);
-      if (!product)
-        return firstUse[index].emitOpError("Loom compilation failed: ")
-               << llvm::toString(product.takeError());
-      auto symbols = addCompiledProjection(firstUse[index], session.getModule(),
-                                           *product, index);
-      if (failed(symbols))
-        return failure();
-      products.push_back(std::move(*symbols));
+      auto &product = cachedProducts[index];
+      if (!product) {
+        auto outputs = work->collect();
+        if (!outputs)
+          return firstUse[index].emitOpError("Loom compilation failed: ")
+                 << llvm::toString(outputs.takeError());
+        auto location = firstUse[index].getLoc();
+        auto assembled =
+            buildProduct(package, specs[index], *outputs, location, index);
+        if (!assembled)
+          return firstUse[index].emitOpError("Loom compilation failed: ")
+                 << llvm::toString(assembled.takeError());
+        product.emplace(std::move(*assembled));
+        session.stage(work, std::move(*outputs),
+                      [package = package, spec = specs[index], location,
+                       index = index](const RecipeOutputs &existing) {
+                        auto other = buildProduct(package, spec, existing,
+                                                  location, index);
+                        if (other)
+                          return true;
+                        llvm::consumeError(other.takeError());
+                        return false;
+                      });
+      }
+      products.push_back(addCompiledProjection(
+          firstUse[index], session.getModule(), *product, index));
     }
     for (auto [op, index] : llvm::zip_equal(ops, operationProducts)) {
       op->setAttr(
@@ -176,6 +224,7 @@ private:
   SmallVector<ProjectionSpec> specs;
   SmallVector<size_t> operationProducts;
   SmallVector<RecipeCompiler *> workItems;
+  SmallVector<std::optional<PackedProduct>> cachedProducts;
   SmallVector<PlannedProduct> planned;
 };
 
