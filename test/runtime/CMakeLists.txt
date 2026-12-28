@@ -46,6 +46,15 @@ target_include_directories(test-transient-arena PRIVATE
 add_test(NAME TransientArenaUnitTest COMMAND test-transient-arena)
 set_target_properties(test-transient-arena PROPERTIES FOLDER "runtime-tests")
 
+# Header-only growth policy of the grow-on-demand pools, workspace and scratch.
+add_executable(test-grown-capacity test_grown_capacity.cpp)
+target_compile_features(test-grown-capacity PRIVATE cxx_std_17)
+target_include_directories(test-grown-capacity PRIVATE
+    ${CMAKE_SOURCE_DIR}/lib/Runtime
+)
+add_test(NAME GrownCapacityUnitTest COMMAND test-grown-capacity)
+set_target_properties(test-grown-capacity PROPERTIES FOLDER "runtime-tests")
+
 add_executable(test-qmoe-lcnu test_qmoe_lcnu.cpp)
 target_compile_features(test-qmoe-lcnu PRIVATE cxx_std_17)
 target_include_directories(test-qmoe-lcnu PRIVATE ${CMAKE_SOURCE_DIR}/lib/Runtime/real)

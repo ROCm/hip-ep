@@ -3,6 +3,7 @@
  * Licensed under the MIT License.
  */
 #include "debug_log.h"
+#include "grown_capacity.h"
 #include "hip/artifact_abi.h"
 #include "hip/init_config_abi.h"
 #include "hip/timing.h"
@@ -306,9 +307,15 @@ static void hipdnn_ep_log_residency_release(const RuntimeState *state) {
 
 using DeviceCharges = std::unordered_map<void *, size_t>;
 
+namespace {
+// Whether an allocation may evict QMoE expert-cache slots to fit the device
+// budget or the device.
+enum class Reclaim { Allowed, Never };
+} // namespace
+
 // Arena blocks are not charged: the arena is charged whole when it is created.
-hipError_t hipdnn_ep_state_device_alloc(RuntimeState *state, void **ptr,
-                                        size_t size) {
+static hipError_t device_alloc(RuntimeState *state, void **ptr, size_t size,
+                               Reclaim reclaim) {
   if (!state) {
     return hipMalloc(ptr, size);
   }
@@ -323,7 +330,13 @@ hipError_t hipdnn_ep_state_device_alloc(RuntimeState *state, void **ptr,
   hipError_t err = hipSuccess;
   size_t freed = 0;
   for (;;) {
-    if (!reserve_device_bytes(state, size, &freed)) {
+    // Without reclaiming, a request the budget does not hold fails quietly:
+    // the caller has a smaller one to make.
+    const bool reserved =
+        reclaim == Reclaim::Allowed
+            ? reserve_device_bytes(state, size, &freed)
+            : size == 0 || hipdnn_ep_residency_budget_reserve(size) == 0;
+    if (!reserved) {
       *ptr = nullptr;
       return hipErrorOutOfMemory;
     }
@@ -332,7 +345,8 @@ hipError_t hipdnn_ep_state_device_alloc(RuntimeState *state, void **ptr,
       break;
     }
     hipdnn_ep_state_release_device_bytes(size);
-    if (!reclaim_device_bytes(state, size, &freed)) {
+    if (reclaim == Reclaim::Never ||
+        !reclaim_device_bytes(state, size, &freed)) {
       return err;
     }
     (void)hipGetLastError();
@@ -346,6 +360,11 @@ hipError_t hipdnn_ep_state_device_alloc(RuntimeState *state, void **ptr,
     a->track(state, size, false);
   }
   return err;
+}
+
+hipError_t hipdnn_ep_state_device_alloc(RuntimeState *state, void **ptr,
+                                        size_t size) {
+  return device_alloc(state, ptr, size, Reclaim::Allowed);
 }
 
 hipError_t hipdnn_ep_state_device_free(RuntimeState *state, void *ptr) {
@@ -402,10 +421,11 @@ static_assert(kPoolGuard >=
 
 // Allocates a pool of `size` usable bytes and returns its base, kPoolGuard
 // bytes past the start of the device allocation.
-hipError_t pool_alloc(RuntimeState *state, void **base, size_t size) {
+hipError_t pool_alloc(RuntimeState *state, void **base, size_t size,
+                      Reclaim reclaim = Reclaim::Allowed) {
   void *raw = nullptr;
   const hipError_t err =
-      hipdnn_ep_state_device_alloc(state, &raw, size + 2 * kPoolGuard);
+      device_alloc(state, &raw, size + 2 * kPoolGuard, reclaim);
   *base = err == hipSuccess ? static_cast<char *>(raw) + kPoolGuard : nullptr;
   return err;
 }
@@ -2159,26 +2179,45 @@ void *hipdnn_ep_get_pool_base(RuntimeState *state, int domain_id,
   // Grow-on-demand, per domain: when dynamic shapes produce larger
   // intermediates than the current allocation for this domain, reallocate
   // its pool. Pools never shrink, and other domains are untouched —
-  // growing domain N is independent of domain M.
+  // growing domain N is independent of domain M. The demand of a dynamic
+  // extent that follows the KV-cache length rises a little with every
+  // prefill chunk, so a pool is grown past it (grownCapacity) rather than to
+  // it, which would reallocate it on every chunk.
   if (needed_size > state->pool_size[domain_id]) {
+    const size_t capacity =
+        hipdnn_ep::grownCapacity(state->pool_size[domain_id], needed_size);
     // Sync the stream before freeing: the previous inference may have
     // dispatched async kernels that still hold pointers into THIS domain's
     // pool. hipFree on an in-flight buffer is undefined behavior. Other
     // domains' in-flight pointers are unaffected since their backing memory
     // is independent — but we still need a single stream sync because all
-    // domains share the runtime's compute stream. Grow events are rare so
-    // the cost is amortized.
+    // domains share the runtime's compute stream.
     if (state->pool_base[domain_id]) {
       if (state->stream)
         HIP_CLEANUP(hipStreamSynchronize(state->stream));
       RUNTIME_DEBUG_LOG(
           "hipdnn_ep_get_pool_base: growing pool[%d] %zu -> %zu bytes "
-          "(rare; first time this large input shape was seen)\n",
-          domain_id, state->pool_size[domain_id], needed_size);
+          "(%zu needed)\n",
+          domain_id, state->pool_size[domain_id], capacity, needed_size);
       HIP_CLEANUP(pool_free(state, state->pool_base[domain_id]));
+      state->pool_base[domain_id] = nullptr;
     }
+    // The headroom past the demand is taken from free memory only: it never
+    // evicts expert-cache slots. Where it does not fit so, the demand itself
+    // is allocated as before, reclaiming what an exact fit would.
     void *new_base = nullptr;
-    if (pool_alloc(state, &new_base, needed_size) != hipSuccess) {
+    size_t new_size = needed_size;
+    hipError_t err = hipErrorOutOfMemory;
+    if (capacity > needed_size) {
+      err = pool_alloc(state, &new_base, capacity, Reclaim::Never);
+      if (err == hipSuccess)
+        new_size = capacity;
+      else
+        (void)hipGetLastError();
+    }
+    if (err != hipSuccess)
+      err = pool_alloc(state, &new_base, needed_size);
+    if (err != hipSuccess) {
       fprintf(stderr,
               "hipdnn_ep_get_pool_base: hipMalloc failed for pool[%d] grow "
               "(%zu -> %zu bytes)\n",
@@ -2188,7 +2227,7 @@ void *hipdnn_ep_get_pool_base(RuntimeState *state, int domain_id,
       return nullptr;
     }
     state->pool_base[domain_id] = new_base;
-    state->pool_size[domain_id] = needed_size;
+    state->pool_size[domain_id] = new_size;
   }
   return state->pool_base[domain_id];
 }
