@@ -16,6 +16,8 @@
 #include "llvm/ADT/STLExtras.h"
 #include "llvm/ADT/Sequence.h"
 
+#include <cmath>
+
 namespace mlir::hip {
 
 bool isResultTypeCompatibleWithInferredShape(
@@ -162,6 +164,26 @@ FailureOr<Value> getContextArg(Operation *op, PatternRewriter &rewriter) {
     return rewriter.notifyMatchFailure(op,
                                        "first argument is not !hip.context");
   return ctx;
+}
+
+bool resizeScalesDifferFromExtents(ShapedType inputType, ShapedType outputType,
+                                   llvm::ArrayRef<double> scales) {
+  for (int64_t i = 0; i < static_cast<int64_t>(scales.size()); ++i) {
+    double scale = scales[i];
+    if (scale == 1.0)
+      continue;
+    if (inputType.isDynamicDim(i)) {
+      if (scale != std::floor(scale))
+        return true;
+      continue;
+    }
+    double prod = static_cast<double>(inputType.getDimSize(i)) * scale;
+    if (outputType.isDynamicDim(i)
+            ? prod != std::floor(prod)
+            : prod != static_cast<double>(outputType.getDimSize(i)))
+      return true;
+  }
+  return false;
 }
 
 } // namespace mlir::hip

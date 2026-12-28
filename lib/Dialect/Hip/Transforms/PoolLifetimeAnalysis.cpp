@@ -11,7 +11,7 @@
 
 #include "PoolLifetimeAnalysis.h"
 
-#include "FunctionRoles.h"
+#include "hip/Dialect/Hip/Transforms/FunctionRoles.h"
 
 #include "mlir/Dialect/Arith/IR/Arith.h"
 #include "mlir/Dialect/Bufferization/IR/BufferViewFlowOpInterface.h"

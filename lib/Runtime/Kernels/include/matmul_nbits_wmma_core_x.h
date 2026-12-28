@@ -368,6 +368,9 @@ void GemmFp16U4ImplX(
     [[maybe_unused]] int      grp_k_end = 0;
     [[maybe_unused]] uint32_t s_pk[B_NCH]    = {};
     [[maybe_unused]] uint32_t bias_pk[B_NCH] = {};
+    [[maybe_unused]] uint32_t zfrac_pk[B_NCH] = {};
+    // Zero points arrive as fp16 and may be fractional (AWQ/GPTQ exports).
+    constexpr bool kFracZp = USE_ZEROS;
     // Depth 2: raw per-tile group constants, packed at dequant time.
     [[maybe_unused]] _Float16 s_raw[PGR][B_NCH]  = {};
     [[maybe_unused]] _Float16 zp_raw[PGR][B_NCH] = {};
@@ -384,15 +387,24 @@ void GemmFp16U4ImplX(
         else return (_Float16)8;
     };
 
-    auto packConstants = [&](_Float16 s16, _Float16 zp, uint32_t& s_out, uint32_t& b_out)
-        __attribute__((always_inline))
+    auto packConstants = [&](_Float16 s16, _Float16 zp, uint32_t& s_out, uint32_t& b_out,
+                             uint32_t& f_out) __attribute__((always_inline))
     {
-        // Subtracting (1024 + zp) from (1024 + q) is exact in fp16 -- both
-        // operands and the result are exactly representable -- so the magic-bias
-        // conversion loses no accuracy. Folding it into the scale instead
-        // (fma(1024+q, s, -(1024+zp)*s)) would not: the fp16 constant
+        // Subtracting (1024 + zp) from (1024 + q) is exact in fp16 only for an
+        // integer zp: the fp16 spacing at 1024 is 1.0, so a fractional zp would
+        // be rounded away. The bias therefore carries rint(zp), and the
+        // remainder enters as fma((1024+q) - (1024+rint(zp)), s,
+        // (rint(zp)-zp)*s), whose constant is small and so rounds harmlessly.
+        // Folding the whole zp into the scale instead
+        // (fma(1024+q, s, -(1024+zp)*s)) would not work: the fp16 constant
         // -(1024+zp)*s carries a rounding error of half an ULP at magnitude
         // ~1024*s, which is a few percent of the (q-zp)*s result.
+        if constexpr (kFracZp) {
+            const _Float16 zr = (_Float16)__builtin_rintf((float)zp);
+            const uint16_t f_bits = __builtin_bit_cast(uint16_t, (_Float16)((zr - zp) * s16));
+            f_out = (uint32_t(f_bits) << 16) | f_bits;
+            zp = zr;
+        }
         const _Float16 bias = -((_Float16)1024 + zp);
         const uint16_t s_bits = __builtin_bit_cast(uint16_t, s16);
         const uint16_t b_bits = __builtin_bit_cast(uint16_t, bias);
@@ -409,7 +421,7 @@ void GemmFp16U4ImplX(
                 // loads them in, which its instruction schedule depends on.
                 const _Float16 s16 = s_src[c][grp];
                 const _Float16 zp = zeroPoint(c, grp);
-                packConstants(s16, zp, s_pk[c], bias_pk[c]);
+                packConstants(s16, zp, s_pk[c], bias_pk[c], zfrac_pk[c]);
             }
     };
 
@@ -528,15 +540,17 @@ void GemmFp16U4ImplX(
                  * 8 extracts + 8 v_cvt_f32_ubyte0 + 8 v_cvt_f16_f32 + 4 packs +
                  * 4 pk_fma for the arithmetic conversion the compiler generates
                  * from static_cast<_Float16>(unsigned). */
-                uint32_t sp, bp;
+                uint32_t sp, bp, fp = 0;
                 if constexpr (PGR == 1) {
                     sp = s_pk[c];
                     bp = bias_pk[c];
+                    fp = zfrac_pk[c];
                 } else {
-                    packConstants(s_raw[S][c], zp_raw[S][c], sp, bp);
+                    packConstants(s_raw[S][c], zp_raw[S][c], sp, bp, fp);
                 }
                 const half2v bias2 = __builtin_bit_cast(half2v, bp);
                 const half2v scale2 = __builtin_bit_cast(half2v, sp);
+                [[maybe_unused]] const half2v zfrac2 = __builtin_bit_cast(half2v, fp);
 #pragma unroll
                 for (int w = 0; w < B_U32; w++) {
                     const uint32_t packed = pf_b4[S][c][w];
@@ -554,7 +568,11 @@ void GemmFp16U4ImplX(
                     for (int i = 0; i < 4; i++) {
                         const half2v q =
                             __builtin_bit_cast(half2v, raw[i] | kMagicPk);
-                        out[i] = __builtin_bit_cast(uint32_t, (q + bias2) * scale2);
+                        if constexpr (kFracZp)
+                            out[i] = __builtin_bit_cast(
+                                uint32_t, __builtin_elementwise_fma(q + bias2, scale2, zfrac2));
+                        else
+                            out[i] = __builtin_bit_cast(uint32_t, (q + bias2) * scale2);
                     }
                     MNX_SMB_DST(w) = out;
                 }

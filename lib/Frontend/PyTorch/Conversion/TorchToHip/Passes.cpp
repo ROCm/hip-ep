@@ -7,6 +7,7 @@
 
 #include "Patterns.h"
 #include "SourceDialects.h"
+#include "TorchShape.h"
 #include "llvm/ADT/StringExtras.h"
 #include "llvm/Support/JSON.h"
 #include "llvm/Support/raw_ostream.h"
@@ -104,6 +105,27 @@ void populateFrontendPatterns(RewritePatternSet &patterns,
   auto &context = *patterns.getContext();
   patterns.add<ConstantIntLowering, ConstantBoolLowering, IntListLowering,
                NoneLowering>(converter, &context);
+  hip::pytorch::populateActivationPatterns(patterns, converter);
+  hip::pytorch::populateArithmeticPatterns(patterns, converter);
+  hip::pytorch::populateAttentionPatterns(patterns, converter);
+  hip::pytorch::populateConstantPatterns(patterns, converter);
+  hip::pytorch::populateConvolutionPatterns(patterns, converter);
+  hip::pytorch::populateCopyPatterns(patterns, converter);
+  hip::pytorch::populateElementwisePatterns(patterns, converter);
+  hip::pytorch::populateEmbeddingPatterns(patterns, converter);
+  hip::pytorch::populateIndexingPatterns(patterns, converter);
+  hip::pytorch::populateLayerNormPatterns(patterns, converter);
+  hip::pytorch::populateLayoutPatterns(patterns, converter);
+  hip::pytorch::populateMatmulPatterns(patterns, converter);
+  hip::pytorch::populateOperatorDecompositionPatterns(patterns, converter);
+  hip::pytorch::populatePoolingPatterns(patterns, converter);
+  hip::pytorch::populateReductionPatterns(patterns, converter);
+  hip::pytorch::populateResamplingPatterns(patterns, converter);
+  hip::pytorch::populateSortPatterns(patterns, converter);
+  hip::pytorch::populateStaticScalarPatterns(patterns, converter);
+  hip::pytorch::populateCreationPatterns(patterns, converter);
+  hip::pytorch::populateStableMathPatterns(patterns, converter);
+  hip::pytorch::populateTensorPatterns(patterns, converter);
 }
 
 class ConvertTorchToHipPass
@@ -121,6 +143,10 @@ public:
   }
 
   void runOnOperation() override {
+    if (failed(hip::pytorch::attachSymbolicShapes(getOperation())))
+      return signalPassFailure();
+    hip::pytorch::refineStaticSliceShapes(getOperation());
+    hip::pytorch::foldStaticIndexCoordinates(getOperation());
     auto &context = getContext();
     TypeConverter converter;
     converter.addConversion([](Type type) -> Type {
@@ -163,6 +189,9 @@ public:
           return success();
         });
 
+    hip::pytorch::addIndexingTypeConversions(converter);
+    hip::pytorch::addStaticLayoutTypeConversions(converter);
+
     ConversionTarget target(context);
     target.addLegalOp<ModuleOp>();
     target.addLegalDialect<arith::ArithDialect, hip::HipDialect,
@@ -181,8 +210,16 @@ public:
                                                                    converter);
     populateReturnOpTypeConversionPattern(patterns, converter);
     populateFrontendPatterns(patterns, converter);
-    if (failed(
-            applyFullConversion(getOperation(), target, std::move(patterns))))
+    // The proofs read the shape symbols of the entry arguments; the argument
+    // attributes are dropped when the conversion is done.
+    hip::pytorch::SymbolicShapeScope symbolicShapes;
+    LogicalResult converted =
+        applyFullConversion(getOperation(), target, std::move(patterns));
+    getOperation().walk([](func::FuncOp func) {
+      for (unsigned index : llvm::seq(func.getNumArguments()))
+        func.removeArgAttr(index, hip::pytorch::kSymbolicShapeArgAttr);
+    });
+    if (failed(converted))
       signalPassFailure();
   }
 };
@@ -227,8 +264,21 @@ std::string hip::pytorch::buildTorchCapabilityDocument() {
   for (const auto &name : structuralNames)
     structural.push_back(name);
   llvm::json::Array operators;
+  for (llvm::StringRef name : hip::pytorch::getLoweredTorchOperators())
+    operators.push_back(name);
   llvm::json::Array keepWhole;
+  // These stay whole so the importer does not decompose them into ops this
+  // frontend would then need to lower one by one: attention, and the norms
+  // whose decomposition needs FP64 sums and divisions with no kernel here. The
+  // norms are the native forms, which the lowering patterns match.
+  for (llvm::StringRef name :
+       {"aten.scaled_dot_product_attention", "aten.native_layer_norm",
+        "aten.native_group_norm"})
+    keepWhole.push_back(name);
+  // "dynamic" is additive: it says the shaped run calls accept graphs with
+  // symbolic sizes, so the schema version is unchanged.
   llvm::json::Object document{{"schema", 3},
+                              {"dynamic", true},
                               {"lowered", std::move(lowered)},
                               {"keep_whole", std::move(keepWhole)},
                               {"operators", std::move(operators)},

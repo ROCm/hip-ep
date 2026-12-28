@@ -3410,7 +3410,9 @@ struct TosaPoolWindow {
 std::optional<TosaPoolWindow> getTosaPoolWindow(PoolOp op) {
   // MaxPool's Indices result has no TOSA equivalent, and neither has a pool
   // that converts between the quantization parameters of its two ends.
-  if (op.getNumResults() != 1 || getQdqIo(op.getOperation()))
+  // A channels-last pool is a runtime kernel's form.
+  if (op.getNumResults() != 1 || getQdqIo(op.getOperation()) ||
+      op.getChannelsLast() != 0)
     return std::nullopt;
   auto inTy = dyn_cast<RankedTensorType>(op.getInput().getType());
   auto outTy = dyn_cast<RankedTensorType>(op.getResult(0).getType());

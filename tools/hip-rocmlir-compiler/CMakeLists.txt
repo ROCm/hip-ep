@@ -18,6 +18,7 @@ add_dependencies(hip-rocmlir-compiler
   HipTypesIncGen
   HipOpsIncGen
   HipPassesIncGen
+  HipRocMlirPassesIncGen
 )
 
 # rocMLIR (rocmlirTriton) is built in-tree against the same LLVM/MLIR as this
@@ -33,6 +34,7 @@ target_link_libraries(hip-rocmlir-compiler PRIVATE
   HipSchemasLib
   LibHipCompiler
   HipDialectIR
+  HipRocMlirTransforms
   HipDialectTransforms
   HipToTosa
   OnnxToHip

@@ -1759,6 +1759,13 @@ int wrap_pool(RuntimeState *state, void *input, void *output, void *indices,
               int64_t p1, int64_t p2, int64_t dil0, int64_t dil1, int64_t dil2,
               int64_t storage_order, int64_t ceil_mode, int64_t has_indices,
               int64_t count_include_pad, int64_t p);
+// hip.pool with channels_last: AVERAGE or MAX over K x K windows with stride
+// K (K 2 or 4), no padding and no dilation, on input [N, H, W, C] into output
+// [N, H / K, W / K, C]. data_type: HIPDNN_EP_DATATYPE_* (FLOAT, HALF,
+// BFLOAT16).
+int wrap_pool_tile_nhwc(RuntimeState *state, void *input, void *output,
+                        int64_t data_type, int64_t pool_mode, int64_t N,
+                        int64_t H, int64_t W, int64_t C, int64_t K);
 // hip.pool with quantized I/O (its qdq_* attributes): the arguments of
 // wrap_pool, then the parameters of the two ends. input and output hold codes
 // of data_type (INT8, UINT8, INT16 or UINT16); the kernel dequantizes what it
@@ -2120,8 +2127,9 @@ int wrap_dequant_bnb4(RuntimeState *state, void *packed, void *absmax,
 // hip.matmul_nbits_group: 1-4 N-bit weights (no bias) that read the same
 // activation A [batch_count x M x K]. Segment s has weight B<s>
 // [N<s> x k_blocks x blob_size], scales<s> [N<s> x k_blocks] and, for
-// asymmetric weights, zero_points<s> (uint8, packed at `bits` bits per
-// value); either every segment has zero points or none does.
+// asymmetric weights, zero_points<s> (zp_elem_size=1: uint8 packed at `bits`
+// bits per value; zp_elem_size=2: fp16 [N<s>, k_blocks]); either every segment
+// has zero points or none does.
 // epilogue HIP_MATMUL_GROUP_EPI_CONCAT writes out<s> = A @ dequant(B<s>)^T;
 // HIP_MATMUL_GROUP_EPI_SILU_MUL (nseg == 2, N0 == N1, fp16) writes
 // out0 = silu(A @ dequant(B0)^T) * (A @ dequant(B1)^T). Unused segments pass
@@ -2136,8 +2144,8 @@ int wrap_matmul_nbits_group(
     const void *zero_points2, const void *zero_points3, void *out0, void *out1,
     void *out2, void *out3, int64_t N0, int64_t N1, int64_t N2, int64_t N3,
     int64_t M, int64_t K, int64_t batch_count, int64_t bits, int64_t block_size,
-    int64_t elem_size, int64_t scale_elem_size, int64_t epilogue,
-    const void *a_quant, const void *a_scale);
+    int64_t elem_size, int64_t zp_elem_size, int64_t scale_elem_size,
+    int64_t epilogue, const void *a_quant, const void *a_scale);
 
 // GatherBlockQuantized operation wrapper (com.microsoft).
 // Gather + block-wise dequantize: gather rows from `data` along
