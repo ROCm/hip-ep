@@ -202,6 +202,8 @@ docs_nav:
         url: "/docs/models/phi/"
       - label: Step
         url: "/docs/models/step/"
+      - label: MiniCPM
+        url: "/docs/models/minicpm/"
 
   - label: Benchmarks
     url: "/docs/benchmarks/"

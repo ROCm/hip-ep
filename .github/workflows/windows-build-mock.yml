@@ -15,6 +15,12 @@ on:
         description: Cache key of the prebuilt ONNX Runtime install prefix.
         required: true
         type: string
+      priority:
+        description: >-
+          Build on the self-hosted Windows-Build runner instead of a
+          GitHub-hosted one. Set for a pull request labelled ci-priority.
+        type: boolean
+        default: false
 
 permissions:
   contents: read
@@ -24,7 +30,10 @@ jobs:
     # Pin to VS 2022: windows-latest now serves the VS 2026 image
     # (actions/runner-images#14017), which the pinned LLVM/ORT deps were
     # not validated against.
-    runs-on: windows-2022
+    # A pull request labelled ci-priority (input priority) builds on the
+    # self-hosted Windows-Build runner instead, which does not wait for a
+    # hosted runner and sits next to the GPU test boards.
+    runs-on: ${{ inputs.priority && fromJSON('["self-hosted", "Windows", "X64", "Windows-Build"]') || 'windows-2022' }}
     # Only pull-request runs share a group per ref (a newer commit replaces
     # the older one). Push and merge-queue runs get a group per run: a group
     # holds one running and one pending job, so several main pushes sharing
@@ -36,8 +45,26 @@ jobs:
     env:
       ACTIONS_ALLOW_USE_UNSECURE_NODE_VERSION: "true"
       SCCACHE_CACHE_SIZE: "200M"
+      SCCACHE_PREFIX: sccache-windows-mock-v2
 
     steps:
+      # Unlike a GitHub-hosted VM, the self-hosted Windows-Build runner keeps
+      # runner.workspace between jobs, and the real and RMT builds share
+      # build.py's default build and install trees. Start every job there
+      # from an empty workspace (keeping only the checkout) so no stale
+      # build or install output leaks into the package.
+      - name: Clean persistent self-hosted workspace
+        if: runner.environment == 'self-hosted'
+        shell: pwsh
+        run: |
+          $ws = "${{ runner.workspace }}"
+          $keep = Split-Path "${{ github.workspace }}" -Leaf
+          Get-ChildItem -LiteralPath $ws -Force -ErrorAction SilentlyContinue |
+            Where-Object Name -ne $keep |
+            ForEach-Object { Write-Host "Removing $($_.FullName)"; Remove-Item -LiteralPath $_.FullName -Recurse -Force }
+          $c = Get-PSDrive C
+          Write-Host ("C: free {0:N0} GB of {1:N0} GB" -f ($c.Free / 1GB), (($c.Used + $c.Free) / 1GB))
+
       - name: Checkout
         uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
         with:
@@ -83,23 +110,37 @@ jobs:
 
       - name: Prepare sccache local cache
         shell: bash
+        env:
+          HEADER_HASH: ${{ hashFiles('lib/Runtime/Kernels/include/hip_custom_kernels.h') }}
         run: |
-          echo "SCCACHE_DIR=${{ runner.workspace }}/sccache-dir" >> $GITHUB_ENV
-          echo "SCCACHE_KEY_DATE=$(date -u +'%Y%m%d')" >> $GITHUB_ENV
+          # Follow the real build's snapshot cadence, keeping mock objects separate.
+          prefix="$SCCACHE_PREFIX-${HEADER_HASH:?Missing hip_custom_kernels.h}"
+          echo "SCCACHE_DIR=${{ runner.workspace }}/sccache-dir" >> "$GITHUB_ENV"
+          echo "SCCACHE_HEADER_PREFIX=$prefix" >> "$GITHUB_ENV"
+          echo "SCCACHE_KEY=$prefix-$(date -u +%Y%m%d)" >> "$GITHUB_ENV"
 
       - name: Restore sccache directory
         uses: actions/cache/restore@9255dc7a253b0ccc959486e2bca901246202afeb # v5.0.1
         with:
           path: ${{ runner.workspace }}/sccache-dir
-          key: sccache-windows-mock-v2-${{ env.SCCACHE_KEY_DATE }}
+          key: ${{ env.SCCACHE_KEY }}
           restore-keys: |
-            sccache-windows-mock-v2-
+            ${{ env.SCCACHE_HEADER_PREFIX }}-
+            ${{ env.SCCACHE_PREFIX }}-
 
       - name: Setup sccache
         uses: mozilla-actions/sccache-action@v0.0.9
 
       - name: Build hip-ep (mock)
+        id: build
         shell: bash
+        # GITHUB_TOKEN authenticates the configure step's GitHub source-archive
+        # downloads, which a shared egress address otherwise hits rate limits
+        # on. The tool cache lies outside runner.workspace, so a self-hosted
+        # runner keeps the downloaded archives for its later builds.
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+          HIPDNN_EP_DOWNLOAD_CACHE: ${{ runner.tool_cache }}/hip-ep-downloads
         run: |
           python build.py \
             --mock \
@@ -130,9 +171,11 @@ jobs:
           ctest --test-dir "$BUILD" -C Release -R StaticPlugins --output-on-failure
 
       - name: Save sccache directory
-        if: always() && github.event_name == 'push' && github.ref == 'refs/heads/main'
+        if: >-
+          !cancelled() && steps.build.outcome == 'success' &&
+          github.event_name == 'push' && github.ref == 'refs/heads/main'
         continue-on-error: true
         uses: actions/cache/save@9255dc7a253b0ccc959486e2bca901246202afeb # v5.0.1
         with:
           path: ${{ runner.workspace }}/sccache-dir
-          key: sccache-windows-mock-v2-${{ env.SCCACHE_KEY_DATE }}
+          key: ${{ env.SCCACHE_KEY }}

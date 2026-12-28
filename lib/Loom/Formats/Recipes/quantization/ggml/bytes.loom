@@ -1,0 +1,123 @@
+// Copyright (C) 2026 Advanced Micro Devices, Inc. All rights reserved.
+// Licensed under the MIT License.
+
+// Read little-endian packed fields without changing their stored representation.
+// Offsets and sizes are bytes. The caller supplies every byte of each requested field.
+// A format decoder receives one complete block; it does not need the matrix shape.
+// These helpers also read the immutable codebook views supplied by their callers.
+// They allocate no storage and contain no barriers or output writes.
+// The semantic adapter validates layouts. Native preparation proves access bounds from caller contracts.
+// An index.assume records a compiler fact; it does not perform a runtime check.
+func.def public inline @hip_u8(%size: index, %b: view<[%size]xi8>, %offset: index) -> (index)
+    where [range(%offset, 0, 2147483647), lt(%offset, %size)] {
+  %i = index.assume %offset [range(%offset, 0, 2147483647), lt(%offset, %size)] : index
+  %raw = view.load %b[%i] : view<[%size]xi8> -> i8
+  // Zero extension treats 0xB3 as unsigned 179, preserving all eight code bits.
+  %wide = scalar.extui %raw : i8 to i32
+  %converted = index.cast %wide : i32 to index
+  %result = index.assume %converted [range(%converted, 0, 255)] : index
+  func.return %result : index
+}
+
+// Read two adjacent bytes as one unsigned 16-bit value, including unaligned fields.
+// The caller must keep offset+1 inside the view.
+func.def public inline @hip_u16(%size: index, %b: view<[%size]xi8>, %offset: index) -> (index) {
+  %bytes = vector.load %b[%offset] : view<[%size]xi8> -> vector<2xi8>
+  %word = vector.bitcast %bytes : vector<2xi8> to vector<1xi16>
+  %raw = vector.extract %word[0] : vector<1xi16> -> i16
+  %wide = scalar.extui %raw : i16 to i32
+  %converted = index.cast %wide : i32 to index
+  %result = index.assume %converted [range(%converted, 0, 65535)] : index
+  func.return %result : index
+}
+
+// Preserve all 32 bits. The caller interprets signs or extracts unsigned subfields later.
+// The caller must keep offset+3 inside the view.
+func.def public inline @hip_u32(%size: index, %b: view<[%size]xi8>, %offset: index) -> (i32) {
+  %bytes = vector.load %b[%offset] : view<[%size]xi8> -> vector<4xi8>
+  %word = vector.bitcast %bytes : vector<4xi8> to vector<1xi32>
+  %raw = vector.extract %word[0] : vector<1xi32> -> i32
+  func.return %raw : i32
+}
+
+// The caller supplies an unsigned 16-bit encoding, not a numeric integer scale.
+func.def public inline @hip_f16_bits(%bits: index) -> (f32) {
+  // Interpret the stored bits as F16, then widen the value to F32.
+  // Example: bits=0x3800 -> F16 0.5 -> F32 0.5, not the integer 14336.
+  %word = index.cast %bits : index to i16
+  %half = scalar.bitcast %word : i16 to f16
+  %result = scalar.extf %half : f16 to f32
+  func.return %result : f32
+}
+
+func.def public inline @hip_f16(%size: index, %b: view<[%size]xi8>, %offset: index) -> (f32) {
+  %bits = func.call @hip_u16(%size, %b, %offset) : (index, view<[%size]xi8>, index) -> (index)
+  %result = func.call @hip_f16_bits(%bits) : (index) -> (f32)
+  func.return %result : f32
+}
+
+// Interpret the low 32 bits directly as F32. Do not convert the integer numerically.
+func.def public inline @hip_f32_bits(%bits: index) -> (f32) {
+  %word = index.cast %bits : index to i32
+  %result = scalar.bitcast %word : i32 to f32
+  func.return %result : f32
+}
+
+func.def public inline @hip_float(%value: index) -> (f32) {
+  // Numeric signed conversion: a centered Q4 code of -5 becomes F32 -5.0.
+  // Unlike hip_f16_bits, this does not reinterpret floating-point bits.
+  %word = index.cast %value : index to i32
+  %result = scalar.sitofp %word : i32 to f32
+  func.return %result : f32
+}
+
+// The input is 0..255. Subtract 256 for values 128..255 to recover a signed byte.
+func.def public inline @hip_signed_byte(%value: index) -> (index) {
+  %c128 = index.constant 128 : index
+  %c256 = index.constant 256 : index
+  %sign = index.div %value, %c128 : index
+  %correction = index.mul %sign, %c256 : index
+  %result = index.sub %value, %correction : index
+  func.return %result : index
+}
+
+// Callers use a shift in 0..31 and a nonnegative mask no larger than INT32_MAX.
+// The result fits the nonnegative index range asserted below.
+func.def public inline @hip_bits32(%word: i32, %shift: index, %mask: index) -> (index) {
+  // Logical right shift selects the field; AND removes all other bits.
+  // Example: (0xB3 >> 4) & 0x0F = 0x0B = 11. A one-bit field uses mask=1.
+  %amount = index.cast %shift : index to i32
+  %bits = index.cast %mask : index to i32
+  %shifted = scalar.shrui %word, %amount : i32
+  %masked = scalar.andi %shifted, %bits : i32
+  %converted = index.cast %masked : i32 to index
+  %result = index.assume %converted [range(%converted, 0, 2147483647), le(%converted, %mask)] : index
+  func.return %result : index
+}
+
+// Apply the same extraction to an index value's low 32 bits.
+func.def public inline @hip_bits(%value: index, %shift: index, %mask: index) -> (index) {
+  %word = index.cast %value : index to i32
+  %result = func.call @hip_bits32(%word, %shift, %mask) : (i32, index, index) -> (index)
+  func.return %result : index
+}
+
+// Decode one four-bit code from a 32-element GGML block. For j=0..15,
+// elements j and j+16 occupy the low and high nibbles of b[offset+j].
+// Example: b[offset+2]=0xB3 holds code 3 for e=2 and code 11 for e=18.
+// The caller supplies e in 0..31 and sixteen complete bytes starting at offset.
+func.def public inline @hip_nibble(%size: index, %b: view<[%size]xi8>, %offset: index, %e: index) -> (index) {
+  %sixteen = index.constant 16 : index
+  %four = index.constant 4 : index
+  %mask = index.constant 15 : index
+  // e=2 and e=18 both select byte 2: e % 16 = 2.
+  %within = index.rem %e, %sixteen : index
+  %i = index.add %offset, %within : index
+  %byte = func.call @hip_u8(%size, %b, %i) : (index, view<[%size]xi8>, index) -> (index)
+  // e=2 selects shift 0; e=18 selects shift 4. The mask 15 (0b1111)
+  // leaves an unsigned code in 0..15. Centering and scaling belong to the caller.
+  %plane = index.div %e, %sixteen : index
+  %shift = index.mul %plane, %four : index
+  %result = func.call @hip_bits(%byte, %shift, %mask) : (index, index, index) -> (index)
+  func.return %result : index
+}

@@ -141,4 +141,62 @@ module {
   // CHECK: hip.min
   // CHECK: %[[C:.*]] = tensor.cast %{{.*}} : tensor<2x3xf32> to tensor<*xf32>
   // CHECK: return %[[C]] : tensor<*xf32>
+
+  // Clip-6 (opsets 6..10): a single operand, bounds as float attributes. This
+  // is ReLU6 as MobileNetV2-DeepLab exports it at opset 9; dropping the
+  // attributes turns it into an identity and lets fp16 activations overflow.
+  func.func @clip6_relu6_f16(%x: tensor<1x32x257x257xf16>) -> tensor<1x32x257x257xf16> {
+    %y = "onnx.Clip"(%x) {max = 6.000000e+00 : f32, min = 0.000000e+00 : f32}
+        : (tensor<1x32x257x257xf16>) -> tensor<1x32x257x257xf16>
+    return %y : tensor<1x32x257x257xf16>
+  }
+
+  // CHECK-LABEL: func.func @clip6_relu6_f16
+  // CHECK-NOT: onnx.Clip
+  // CHECK: hip.constant {{.*}}value = dense<0.000000e+00> : tensor<f16>
+  // CHECK: hip.constant {{.*}}value = dense<6.000000e+00> : tensor<f16>
+  // CHECK: hip.max
+  // CHECK: hip.min
+
+  // Clip-6 with only `min`: the absent `max` defaults to FLT_MAX.
+  func.func @clip6_min_only(%x: tensor<3x4xf32>) -> tensor<3x4xf32> {
+    %y = "onnx.Clip"(%x) {min = -1.000000e+00 : f32}
+        : (tensor<3x4xf32>) -> tensor<3x4xf32>
+    return %y : tensor<3x4xf32>
+  }
+
+  // CHECK-LABEL: func.func @clip6_min_only
+  // CHECK-NOT: onnx.Clip
+  // CHECK: hip.constant {{.*}}value = dense<-1.000000e+00> : tensor<f32>
+  // CHECK: hip.constant {{.*}}value = dense<3.40282347E+38> : tensor<f32>
+  // CHECK: hip.max
+  // CHECK: hip.min
+
+  // FLT_MAX overflows f16, so the defaulted `max` clamps nothing and is skipped.
+  func.func @clip6_min_only_f16(%x: tensor<3x4xf16>) -> tensor<3x4xf16> {
+    %y = "onnx.Clip"(%x) {min = -1.000000e+00 : f32}
+        : (tensor<3x4xf16>) -> tensor<3x4xf16>
+    return %y : tensor<3x4xf16>
+  }
+
+  // CHECK-LABEL: func.func @clip6_min_only_f16
+  // CHECK-NOT: onnx.Clip
+  // CHECK: hip.constant {{.*}}value = dense<-1.000000e+00> : tensor<f16>
+  // CHECK: hip.max
+  // CHECK-NOT: hip.min
+  // CHECK: return
+
+  // Rank-5 Clip-6: the attribute bounds count as present, so it is packed to
+  // 4-D like the operand form instead of being skipped as an identity.
+  func.func @clip6_5d(%x: tensor<4x1x6x2500x1xf32>) -> tensor<4x1x6x2500x1xf32> {
+    %y = "onnx.Clip"(%x) {max = 6.000000e+00 : f32, min = 0.000000e+00 : f32}
+        : (tensor<4x1x6x2500x1xf32>) -> tensor<4x1x6x2500x1xf32>
+    return %y : tensor<4x1x6x2500x1xf32>
+  }
+
+  // CHECK-LABEL: func.func @clip6_5d
+  // CHECK: tensor.collapse_shape {{.*}} : tensor<4x1x6x2500x1xf32> into tensor<4x1x6x2500xf32>
+  // CHECK: hip.max({{.*}}) ins({{.*}}, {{.*}} : tensor<4x1x6x2500xf32>, tensor<f32>)
+  // CHECK: hip.min({{.*}}) ins({{.*}}, {{.*}} : tensor<4x1x6x2500xf32>, tensor<f32>)
+  // CHECK: tensor.expand_shape
 }

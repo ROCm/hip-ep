@@ -769,6 +769,19 @@ OrtStatus *IRConverterImp::convert_graph_nodes(morphizen::Graph &graph) const {
                           std::string("output_half_pixel"));
     }
 
+    // Softmax before opset 13 flattens the dimensions from `axis` onward and
+    // normalizes the flattened suffix; from opset 13 it normalizes the one
+    // dimension. The attributes are identical, so mark the older semantics for
+    // the converter to tell them apart.
+    if (std::string_view(op_type) == "Softmax" &&
+        (domain == nullptr || domain[0] == '\0' ||
+         std::string_view(domain) == "ai.onnx")) {
+      int since_version = 0;
+      throw_if_error(ort_api.Node_GetSinceVersion(node, &since_version));
+      if (since_version < 13)
+        attrs_builder.add("legacy_axis_flatten", int64_t{1});
+    }
+
     // Node_GetAttributes does not always surface subgraph attributes.
     // Loop / If / Scan bodies are available from Node_GetSubgraphs, which
     // is the API ORT documents for reading them. Without this, onnx.Loop

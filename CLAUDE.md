@@ -30,6 +30,7 @@ The generated model ABI uses `inference_compute(state, inputs)`. Graph outputs a
 | HIP dialect | `include/hip/Dialect/`, `lib/Dialect/` |
 | HIP-to-LLVM lowering | `lib/Conversion/HipToLLVM/` |
 | Compiler pipeline and driver | `lib/Dialect/Hip/Transforms/Pipelines.cpp`, `lib/Compiler/` |
+| rocMLIR flow passes and pipelines | `lib/RocMlir/`, `include/hip/RocMlir/` |
 | Runtime | `lib/Runtime/` |
 | Custom HIP kernels | `lib/Runtime/Kernels/` |
 | ONNX Runtime / MorphiZen integration | `backend-mlir-compiler/`, `morphizen/` |
@@ -37,6 +38,7 @@ The generated model ABI uses `inference_compute(state, inputs)`. Graph outputs a
 | Compiler tests | `test/lit/`, `test/e2e/`, `test/runtime/` |
 | Numeric and model tests | `test/numeric/`, `test/python/` |
 | Design documentation | `docs/design/` |
+| PyTorch frontend, `torch.compile` backend and `torch.export` entry point with `hip-torch-runner` (`HIPDNN_EP_BUILD_PYTORCH`, `pytorch-hip` wheel) | `lib/Frontend/PyTorch/`, `include/hip-c/pytorch_backend.h`, `python/pytorch_hip/`, `test/pytorch/`, `test/lit/Frontend/PyTorch/`, [docs/design/pytorch-frontend.md](docs/design/pytorch-frontend.md) |
 | ggml graphs and `libhipep_backend` (llama.cpp's ggml-hip with `GGML_HIP_HIPEP`, `HIPDNN_EP_BUILD_GGML`) | `lib/Dialect/Ggml/`, `lib/Conversion/GgmlToHip/`, `lib/Frontend/Ggml/`, `lib/HipepBackend/`, [docs/design/ggml-backend.md](docs/design/ggml-backend.md) |
 
 ## Build, test, and lint
@@ -112,6 +114,7 @@ See [CONTRIBUTING.md](CONTRIBUTING.md) for PR, formatting, AI-disclosure, and co
 - Constant handling: [docs/design/constant-handling-design.md](docs/design/constant-handling-design.md)
 - Compilation options and artifact format: [docs/design/compilation-options.md](docs/design/compilation-options.md)
 - Plugin design and authoring: [docs/design/plugin-interface.md](docs/design/plugin-interface.md), [docs/plugin_authoring.md](docs/plugin_authoring.md)
+- PyTorch frontend, C ABI, `torch.compile` backend and `torch.export` path: [docs/design/pytorch-frontend.md](docs/design/pytorch-frontend.md), [docs/pytorch_compile_backend.md](docs/pytorch_compile_backend.md)
 - Windows and Linux setup: [docs/quick_start.md](docs/quick_start.md), [docs/quick_start_linux.md](docs/quick_start_linux.md)
 - Remote workflow: [docs/remote-dev-workflow.md](docs/remote-dev-workflow.md)
 
@@ -154,7 +157,7 @@ See [CONTRIBUTING.md](CONTRIBUTING.md) for PR, formatting, AI-disclosure, and co
 ### Allocation and memory planning
 
 - Every transient allocation must be pooled or rewritten as an output allocation. Leftover `hip.alloc`/`memref.alloc` paths are not a supported per-inference allocator strategy.
-- Runtime-owned device transients (pools, workspace, op scratch) must be allocated and freed with `hipdnn_ep_state_device_alloc`/`hipdnn_ep_state_device_free`, never raw `hipMalloc`/`hipFree`, so they are served from the session transient arena.
+- Runtime-owned device transients (pools, workspace, op scratch) must be allocated and freed with `hipdnn_ep_state_device_alloc`/`hipdnn_ep_state_device_free`, never raw `hipMalloc`/`hipFree`, so they are served from the session transient arena. Allocations that live for the whole session and are sized by a memory budget (the QMoE expert slot pools and resident expert tables) may use `hipMalloc`/`hipFree` directly.
 - Preserve the ordering and dominance requirements documented in [docs/design/pool-allocs-memory-planning.md](docs/design/pool-allocs-memory-planning.md).
 - `HIPDNN_EP_BUFFERIZE_COPY_BEFORE_WRITE=1` is an opt-in compile-time escape hatch for extremely large single-function graphs: it skips One-Shot Bufferize's expensive RaW analysis by copying before writes. Keep it off by default because the extra copies can reduce runtime performance.
 - HIP runtime calls consume contiguous bare pointers unless their ABI explicitly carries layout metadata. Materialize non-contiguous inputs before such calls.
@@ -204,6 +207,10 @@ design, rewrite examples, and testing.
 - Verify bitcode dependency tracking.
 - Rebuild and invalidate cached model artifacts before testing.
 - Add a GPU-free runtime unit test when the contract can be exercised without HIP libraries.
+
+### Review a pull request
+
+- Use [.github/copilot-instructions.md](.github/copilot-instructions.md) as the review rubric and report every section.
 
 ### Validate correctness
 

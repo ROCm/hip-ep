@@ -81,8 +81,8 @@ ERROR selects a reproducible invalid descriptor or device metadata, while
 keeping input allocation/reference safe: cum_start/cum_end/cum_order,
 negative_past/decode_length/post_overflow/table_small/bad_page/position,
 workspace/workspace_alignment/alias/pool_alias, softcap/negative_scale/nan_scale/
-inf_scale/nan_softcap/interleaved/partial_rotary/d256_window/geometry/
-write_conflict/null_rotary/size_overflow/tensor_alignment. d256_window is a prefill rejection only.
+inf_scale/nan_softcap/interleaved/partial_rotary/geometry/
+write_conflict/null_rotary/size_overflow/tensor_alignment.
 The public header defines asynchronous status and page ownership; the test
 checks host return, stream completion and the workspace device status separately.
 
@@ -94,7 +94,7 @@ T>=2 and valid decode geometry, table_small requires M*S<INT32_MAX, position
 requires an active post>1. position/null_rotary normalize the injected RoPE
 fields to full-D split-half. Inapplicable inputs return exit2 with the reason.
 Host descriptor errors can still test T=0; ordinary B1/B2/empty requests remain
-legal. Decode rejects ERROR=d256_window early; ordinary D256+window is supported.
+legal. Ordinary D256+window is supported in both phases.
 
 External LUT / native ranking (no installed Page table required):
 
@@ -340,7 +340,5 @@ UT timer. Record the actual key, source and selected config, and compare the
 same runtime boundary and workload against the baseline. Historical online
 figures do not qualify the final default mode after runtime changes.
 
-`ERROR=d256_window` constructs D256 storage and requires a request with Q > 1.
-It checks the unsupported prefill combination. Decode D256 with a positive
-window is a normal numerical case, not this rejection case. Requests with Q <= 1
-are classified as decode by the runtime regardless of the native leaf name.
+Requests with Q <= 1 are classified as decode by the runtime regardless of the
+native leaf name.

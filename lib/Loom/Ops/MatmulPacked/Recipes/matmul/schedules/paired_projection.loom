@@ -1,0 +1,28 @@
+// Copyright (C) 2026 Advanced Micro Devices, Inc. All rights reserved.
+// Licensed under the MIT License.
+
+// Each logical packet already owns one complete wave64 dot (or paired dot).
+// Keep the exact packet count: a last partial workgroup could otherwise read
+// an extra projection or expert. Static N selects a fixed size before dispatch.
+config.def @hip.paired_projection.waves_log2 = 0 : %value: index where [range(%value, 0, 3)]
+
+func.def public pure inline @hip_paired_projection_grid(%packets: index, %width: index) -> (index, index) {
+  %one = index.constant 1 : index
+  %zero = index.constant 0 : index
+  %shift = config.get @hip.paired_projection.waves_log2 : index
+  %requested = index.shli %one, %shift : index
+  %tail = index.rem %packets, %requested : index
+  %complete = index.cmp eq, %tail, %zero : index
+  %waves = scf.select %complete, %requested, %one : index
+  %groups = index.div %packets, %waves : index
+  %threads = index.mul %waves, %width : index
+  func.return %groups, %threads : index, index
+}
+
+func.def public inline @hip_paired_projection_packet() -> (index) {
+  %group = kernel.workgroup.id<x> : index
+  %waves = kernel.subgroup.count : index
+  %wave = kernel.subgroup.id : index
+  %packet = index.madd %group, %waves, %wave : index
+  func.return %packet : index
+}

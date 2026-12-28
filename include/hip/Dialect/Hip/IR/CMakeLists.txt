@@ -33,6 +33,11 @@ mlir_tablegen(HipOpStateInterface.h.inc -gen-op-interface-decls)
 mlir_tablegen(HipOpStateInterface.cpp.inc -gen-op-interface-defs)
 add_public_tablegen_target(HipOpStateInterfaceIncGen)
 
+set(LLVM_TARGET_DEFINITIONS HipOutlinedCallOpInterface.td)
+mlir_tablegen(HipOutlinedCallOpInterface.h.inc -gen-op-interface-decls)
+mlir_tablegen(HipOutlinedCallOpInterface.cpp.inc -gen-op-interface-defs)
+add_public_tablegen_target(HipOutlinedCallOpInterfaceIncGen)
+
 set(LLVM_TARGET_DEFINITIONS RuntimeAccessOpInterface.td)
 mlir_tablegen(RuntimeAccessOpInterface.h.inc -gen-op-interface-decls)
 mlir_tablegen(RuntimeAccessOpInterface.cpp.inc -gen-op-interface-defs)
@@ -47,10 +52,20 @@ mlir_tablegen(HipElementMoveInterface.h.inc -gen-op-interface-decls)
 mlir_tablegen(HipElementMoveInterface.cpp.inc -gen-op-interface-defs)
 add_public_tablegen_target(HipElementMoveInterfaceIncGen)
 
+# Enums and enum attributes (the packed-matmul arithmetic). Generated before
+# HipOps, whose operations use them.
+set(LLVM_TARGET_DEFINITIONS HipEnums.td)
+mlir_tablegen(HipEnums.h.inc -gen-enum-decls)
+mlir_tablegen(HipEnums.cpp.inc -gen-enum-defs)
+mlir_tablegen(HipAttrs.h.inc -gen-attrdef-decls -attrdefs-dialect=hip)
+mlir_tablegen(HipAttrs.cpp.inc -gen-attrdef-defs -attrdefs-dialect=hip)
+add_public_tablegen_target(HipEnumsIncGen)
+
 set(LLVM_TARGET_DEFINITIONS HipOps.td)
 mlir_tablegen(HipOps.h.inc -gen-op-decls)
 mlir_tablegen(HipOps.cpp.inc -gen-op-defs)
 add_public_tablegen_target(HipOpsIncGen)
 # HipDialect.h includes the interface header; targets that depend only on
 # HipOpsIncGen need it generated too.
-add_dependencies(HipOpsIncGen HipElementMoveInterfaceIncGen)
+add_dependencies(HipOpsIncGen HipElementMoveInterfaceIncGen HipEnumsIncGen
+  HipOutlinedCallOpInterfaceIncGen)

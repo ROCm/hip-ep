@@ -5,11 +5,11 @@
 // TEST PURPOSE:
 // A stride-2 4x4 transposed convolution has four equal 2x2 residues. Decompose
 // emits them as one plain convolution whose output channels are 4 * M,
-// followed by the DepthToSpace interleave. Fuse-rocmlir then outlines the
-// convolution with that interleave, so the kernel stores the interleaved
-// layout directly. There are no channel slices and no concat. Two such
-// transposed convolutions of one activation stay two kernels, each with its
-// own interleave.
+// followed by the DepthToSpace interleave and a crop of the 1-pixel border.
+// Fuse-rocmlir then outlines the convolution with that interleave and crop,
+// so the kernel stores the cropped, interleaved layout directly. There are no
+// channel slices and no concat. Two such transposed convolutions of one
+// activation stay two kernels, each with its own interleave.
 // ============================================================================
 
 // RUN: hip-mlir-opt --split-input-file %s \
@@ -25,6 +25,8 @@
 // CHECK: tensor.expand_shape {{.*}} into tensor<1x2x2x1x5x5xf32>
 // CHECK: hip.transpose
 // CHECK-SAME: perm = [0, 3, 4, 1, 5, 2]
+// CHECK: tensor.collapse_shape
+// CHECK: tensor.extract_slice {{.*}}[0, 0, 1, 1] [1, 1, 8, 8]
 // CHECK: return
 
 // CHECK-LABEL: func.func @main_graph
@@ -33,9 +35,8 @@
 // CHECK-NOT: tensor.concat
 // CHECK-NOT: hip.transpose
 // CHECK: hip.rocmlir
-// CHECK-SAME: tensor<1x1x5x2x5x2xf32>
-// CHECK: tensor.collapse_shape
-// CHECK: tensor.extract_slice {{.*}}[0, 0, 1, 1] [1, 1, 8, 8]
+// CHECK-SAME: outs({{.*}} : tensor<1x1x8x8xf32>)
+// CHECK-NOT: tensor.extract_slice
 // CHECK-NOT: hip.conv({{.*}})
 func.func @main_graph(%ctx: !hip.context, %x: tensor<1x1x4x4xf32>)
     -> tensor<1x1x8x8xf32> {

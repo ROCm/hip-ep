@@ -10,7 +10,7 @@
 // buildNonGemmPipeline by it. Both kernels then compile with the default
 // compile, the pointwise one with no perfConfig. A marked kernel whose
 // computation folds away, or that rocMLIR cannot compile, goes back to its
-// hip ops; with strictElementwise only the folded one does.
+// hip ops; in strict mode only the folded one does.
 
 #include "hip/Compiler/RocMlir/RocMlirKernelCompiler.h"
 #include "hip/Dialect/Hip/IR/HipDialect.h"
@@ -241,7 +241,7 @@ int main() {
 
   // A kernel that folds away runs its hip ops, also in strict mode.
   mlir::hip::RocMlirEmbedOptions strict = options;
-  strict.strictElementwise = true;
+  strict.strict = true;
   mlir::OwningOpRef<mlir::ModuleOp> folded =
       mlir::parseSourceString<mlir::ModuleOp>(kFolded, &context);
   if (!folded) {

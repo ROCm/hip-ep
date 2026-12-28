@@ -1,0 +1,35 @@
+##
+## Copyright (C) 2026 Advanced Micro Devices, Inc. All rights reserved.
+## Licensed under the MIT License.
+##
+
+# First half of the two-stage pull request comment workflows.
+#
+# This workflow does nothing but complete. Its completion fires `workflow_run` in
+# pr-merge-facts.yml and pr-policy-reminder.yml, which run from the default branch with
+# a write-scoped token and post the comments.
+#
+# It uses the plain pull_request event, so GitHub runs the pull request's own copy of
+# this file with a read-only token. Its author controls it, so the second stage must
+# not trust anything it produces: no artifact, output, or log is read from it. The
+# second stage finds the pull request through the API from the run's head repository,
+# branch, and SHA, and reads everything else from the API.
+#
+# The `name:` below is the key the second stage subscribes to. Renaming it
+# disconnects them.
+
+name: PR event
+
+on:
+  pull_request:
+    types: [opened, reopened, ready_for_review, synchronize]
+
+permissions: {}
+
+jobs:
+  record:
+    runs-on: ubuntu-latest
+    timeout-minutes: 2
+    steps:
+      - name: Record the pull request event
+        run: echo "Recorded. The comment workflows run on workflow_run from the default branch."

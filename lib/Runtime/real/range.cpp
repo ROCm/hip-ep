@@ -10,6 +10,9 @@
 
 int wrap_range(RuntimeState *state, void *start, void *limit, void *delta,
                void *output, int64_t output_num_elements, int64_t hip_dtype) {
+  // An empty range has nothing to write, and its output buffer may be null.
+  if (state && output_num_elements == 0)
+    return 0;
   if (!state || !start || !limit || !delta || !output) {
     fprintf(
         stderr,

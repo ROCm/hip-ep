@@ -176,4 +176,5 @@ void TransposeOp::getCanonicalizationPatterns(RewritePatternSet &patterns,
                                               MLIRContext *context) {
   patterns.add<FoldTransposeChain, FoldIdentityTranspose>(context);
   hip::detail::populateUnitDimTransposePatterns(patterns);
+  hip::detail::populateTransposeReshapePatterns(patterns);
 }

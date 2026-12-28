@@ -133,9 +133,37 @@ struct TileToHip : public mlir::RewritePattern {
       return mlir::success();
     }
 
-    // Trust shape inference: output rank == input rank, dims may be dynamic.
-    // Use input as the source for any dynamic dim sizes.
-    mlir::Value init = createEmptyTensor(rewriter, loc, resultType, input);
+    auto inputType = mlir::cast<mlir::RankedTensorType>(input.getType());
+    int64_t rank = resultType.getRank();
+    if (inputType.getRank() != rank) {
+      return rewriter.notifyMatchFailure(op, "Tile changes the rank");
+    }
+
+    SmallVector<int64_t> constantRepeats;
+    bool repeatsKnown = readConstantRepeats(repeats, constantRepeats) &&
+                        static_cast<int64_t>(constantRepeats.size()) == rank;
+    SmallVector<mlir::Value> dynSizes;
+    for (int64_t i : llvm::seq<int64_t>(rank)) {
+      if (!resultType.isDynamicDim(i)) {
+        continue;
+      }
+      mlir::Value repeat;
+      if (repeatsKnown) {
+        repeat = mlir::arith::ConstantIndexOp::create(rewriter, loc,
+                                                      constantRepeats[i]);
+      } else {
+        repeat = mlir::arith::IndexCastOp::create(
+            rewriter, loc, rewriter.getIndexType(),
+            readbackShapeEntryToHost(rewriter, loc, context, repeats, i));
+      }
+      mlir::Value inputDim =
+          mlir::tensor::DimOp::create(rewriter, loc, input, i);
+      dynSizes.push_back(
+          mlir::arith::MulIOp::create(rewriter, loc, inputDim, repeat));
+    }
+    mlir::Value init =
+        mlir::tensor::EmptyOp::create(rewriter, loc, resultType.getShape(),
+                                      resultType.getElementType(), dynSizes);
 
     auto hipOp =
         mlir::hip::TileOp::create(rewriter, loc, context, input, repeats, init);

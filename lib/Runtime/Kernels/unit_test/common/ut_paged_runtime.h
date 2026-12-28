@@ -29,6 +29,11 @@ void utPagedRuntimeLogKey(const char *shape);
 // second pass must not tune again although exact keys were evicted. Checks
 // output, device status and appended cache bytes. Throws on failure.
 void utPagedRuntimeCheckClassReuse();
+// Head dim 256, one stream, one capacity key, window size 1. History lengths
+// are not page multiples. Decode-shaped and prefill-shaped calls alternate,
+// then the same calls run again so the second pass is warm. The windowed
+// output is checked against a CPU reference. Throws on failure.
+void utPagedRuntimeCheckClassReuseWindow();
 const char *utPagedRuntimeSource();
 
 void utPagedRuntimeCheckSnapshots();

@@ -150,10 +150,94 @@ struct ForwardSameTypeCast : public OpRewritePattern<CastOp> {
   }
 };
 
+// GatedDeltaNet widens both gates to f32 on load. Bypass exact tensor
+// casts on these two edges only. Canonicalization DCE keeps any cast still
+// needed by another user, including when the gates share a producer.
+struct FoldGatedDeltaNetGateCasts : OpRewritePattern<GatedDeltaNetOp> {
+  using OpRewritePattern::OpRewritePattern;
+
+  LogicalResult matchAndRewrite(GatedDeltaNetOp op,
+                                PatternRewriter &rewriter) const override {
+    auto source = [&](Value gate) -> Value {
+      auto castOp = gate.getDefiningOp<CastOp>();
+      if (!castOp || castOp.getCtx() != op.getCtx())
+        return {};
+      auto in = dyn_cast<RankedTensorType>(castOp.getInput().getType());
+      auto out = dyn_cast<RankedTensorType>(gate.getType());
+      if (!in || !out || !in.getElementType().isF16() ||
+          !out.getElementType().isF32() || in.getShape() != out.getShape())
+        return {};
+      return castOp.getInput();
+    };
+
+    Value decay = source(op.getDecay());
+    Value beta = source(op.getBeta());
+    if (!decay || !beta)
+      return failure();
+    rewriter.modifyOpInPlace(op, [&] {
+      op.getDecayMutable().set(decay);
+      op.getBetaMutable().set(beta);
+    });
+    return success();
+  }
+};
+
+// A linear resize computes new values, so the chain fold above skips it. The
+// runtime kernel blends in f32 whatever the element type, though: it widens
+// each tap, blends, and rounds the result once to the output type. On f16 that
+// is what the f32 resize plus the narrowing cast computes, a blend of the same
+// f32 values rounded once to nearest even:
+//
+//   cast_f16(resize_linear(cast_f32(x))) == resize_linear(x)
+//
+// Only f16: the other narrow types are not checked against their runtime
+// conversion.
+struct FoldCastRoundTripThroughLinearResize : public OpRewritePattern<CastOp> {
+  using OpRewritePattern::OpRewritePattern;
+
+  LogicalResult matchAndRewrite(CastOp outer,
+                                PatternRewriter &rewriter) const override {
+    if (!getTensorCast(outer))
+      return rewriter.notifyMatchFailure(outer, "not a static tensor cast");
+    Value resized = outer.getInput();
+    auto resize = resized.getDefiningOp<ResizeOp>();
+    if (!resize || !resized.hasOneUse() || resize.getMode() != 1 ||
+        !isStaticTensor(resized.getType()))
+      return rewriter.notifyMatchFailure(outer,
+                                         "not a single-use linear resize");
+
+    Value widened = resize.getInput();
+    CastOp inner = getTensorCast(widened.getDefiningOp());
+    if (!inner || !widened.hasOneUse())
+      return rewriter.notifyMatchFailure(resize, "input is not a lone cast");
+
+    Value source = inner.getInput();
+    Type narrow = getElementType(source);
+    if (!narrow.isF16() ||
+        !isExactFloatWidening(narrow, getElementType(widened)))
+      return rewriter.notifyMatchFailure(inner, "not an f16 widening");
+    if (getElementType(outer->getResult(0)) != narrow)
+      return rewriter.notifyMatchFailure(outer, "does not undo the widening");
+
+    rewriter.setInsertionPoint(resize);
+    Value narrowResize = resize.cloneWithElementType(rewriter, source, narrow);
+    rewriter.replaceOp(outer, narrowResize);
+    rewriter.eraseOp(resize);
+    rewriter.eraseOp(inner);
+    return success();
+  }
+};
+
 } // namespace
 
 void CastOp::getCanonicalizationPatterns(RewritePatternSet &patterns,
                                          MLIRContext *context) {
-  patterns.add<FoldCastRoundTripThroughElementMoves, ForwardSameTypeCast>(
+  patterns.add<FoldCastRoundTripThroughElementMoves,
+               FoldCastRoundTripThroughLinearResize, ForwardSameTypeCast>(
       context);
+}
+
+void GatedDeltaNetOp::getCanonicalizationPatterns(RewritePatternSet &patterns,
+                                                  MLIRContext *context) {
+  patterns.add<FoldGatedDeltaNetGateCasts>(context);
 }

@@ -1,0 +1,193 @@
+// Copyright (C) 2026 Advanced Micro Devices, Inc. All rights reserved.
+// Licensed under the MIT License.
+
+func.decl pure @hip_square_grid(%m: index, %n: index, %tile: index) -> (index, index, index)
+func.decl @hip_wmma_rows_tile(%half_storage: i1, %half_output: i1, %tile: index, %format: index,
+    %m: index, %n: index, %k: index, %block_elements: index, %block_bytes: index,
+    %packed_size: index, %table_size: index, %a: buffer,
+    %b: view<[%packed_size]xi8>, %tables: view<[%table_size]xi8>, %y: buffer)
+
+// Runtime-M WMMA: HIP owns M*K activations and M*N F32 results.
+// The half_storage specialization selects F16 or F32 activation storage.
+// M changes row guards and grid Y; each entry fixes its tile, threads and LDS.
+// Arithmetic requires F16 operands and reassociation, independently of storage.
+// wmma_rows owns accumulation and publication, including collective tail handling.
+target.decl @hip_packed_f16_matrix
+
+kernel.def target(@hip_packed_f16_matrix) @packed_matmul_wmma_rows_f32(%m: index, %n: index) {
+  %one = index.constant 1 : index
+  %tile = index.constant 32 : index
+  %gx, %gy, %threads = func.call pure @hip_square_grid(%m, %n, %tile) : (index, index, index) -> (index, index, index)
+  kernel.launch.config workgroups(%gx, %gy, %one) workgroup_size(%threads, %one, %one) : index
+} launch(%half_storage: i1, %format: index, %n: index, %k: index,
+    %block_elements: index, %block_bytes: index,
+    %packed_size: index, %table_size: index, %m: index,
+    %a: buffer, %b: view<[%packed_size]xi8>,
+    %tables: view<[%table_size]xi8>, %y: buffer) {
+  %tile = index.constant 32 : index
+  %half_output = scalar.constant false : i1
+  func.call @hip_wmma_rows_tile(%half_storage, %half_output, %tile, %format, %m, %n, %k, %block_elements, %block_bytes, %packed_size, %table_size, %a, %b, %tables, %y) : (i1, i1, index, index, index, index, index, index, index, index, index, buffer, view<[%packed_size]xi8>, view<[%table_size]xi8>, buffer)
+  kernel.return
+}
+
+kernel.def target(@hip_packed_f16_matrix) @packed_matmul_wmma_rows_f32_large(%m: index, %n: index) {
+  %one = index.constant 1 : index
+  %tile = index.constant 64 : index
+  %gx, %gy, %threads = func.call pure @hip_square_grid(%m, %n, %tile) : (index, index, index) -> (index, index, index)
+  kernel.launch.config workgroups(%gx, %gy, %one) workgroup_size(%threads, %one, %one) : index
+} launch(%half_storage: i1, %format: index, %n: index, %k: index,
+    %block_elements: index, %block_bytes: index,
+    %packed_size: index, %table_size: index, %m: index,
+    %a: buffer, %b: view<[%packed_size]xi8>,
+    %tables: view<[%table_size]xi8>, %y: buffer) {
+  %tile = index.constant 64 : index
+  %half_output = scalar.constant false : i1
+  func.call @hip_wmma_rows_tile(%half_storage, %half_output, %tile, %format, %m, %n, %k, %block_elements, %block_bytes, %packed_size, %table_size, %a, %b, %tables, %y) : (i1, i1, index, index, index, index, index, index, index, index, index, buffer, view<[%packed_size]xi8>, view<[%table_size]xi8>, buffer)
+  kernel.return
+}
+
+template.decl device @hip.matrix.f16_16x16x16.operand_width() -> (index)
+func.decl @hip_decode4(%format: index, %s: index, %b: view<[%s]xi8>,
+    %e: index, %ts: index, %t: view<[%ts]xi8>) -> (vector<4xf32>)
+func.decl @hip_load_activation_row4(%half_storage: i1, %row_size: index,
+    %row_origin: index, %i: index, %a: buffer) -> (vector<4xf32>)
+
+kernel.def target(@hip_packed_f16_matrix) @packed_matmul_wmma_rows_f32_short(%m: index, %n: index) {
+  %one = index.constant 1 : index
+  %tile = index.constant 16 : index
+  %gx, %gy, %unused = func.call pure @hip_square_grid(%m, %n, %tile) : (index, index, index) -> (index, index, index)
+  %threads = index.constant 128 : index
+  kernel.launch.config workgroups(%gx, %gy, %one) workgroup_size(%threads, %one, %one) : index
+} launch(%half_storage: i1, %format: index, %n: index, %k: index,
+    %block_elements: index, %block_bytes: index,
+    %packed_size: index, %table_size: index, %m: index,
+    %a: buffer, %b: view<[%packed_size]xi8>,
+    %tables: view<[%table_size]xi8>, %y: buffer) {
+// Gfx1201 wave32. Each lane supplies the same eight K coordinates for one weight row and one activation row.
+  %zero = index.constant 0 : index
+  %one = index.constant 1 : index
+  %four = index.constant 4 : index
+  %eight = index.constant 8 : index
+  %sixteen = index.constant 16 : index
+  %thirty_two = index.constant 32 : index
+  %parts = index.constant 4 : index
+  %wave = kernel.subgroup.id : index
+  %lane = kernel.subgroup.lane.id : index
+  %gx = kernel.workgroup.id<x> : index
+  %gy = kernel.workgroup.id<y> : index
+  %base_m = index.mul %gy, %sixteen : index
+  %base_n = index.mul %gx, %sixteen : index
+  %coord = index.rem %lane, %sixteen : index
+  %half_lane = index.div %lane, %sixteen : index
+  %operand_width = template.apply<@hip.matrix.f16_16x16x16.operand_width>() : () -> (index)
+  %replicated = index.cmp eq, %operand_width, %sixteen : index
+  %lane_offset = index.mul %half_lane, %eight : index
+  %local_k = scf.select %replicated, %zero, %lane_offset : index
+  %m_row = index.add %base_m, %coord : index
+  %n_row = index.add %base_n, %coord : index
+  %valid_m = index.cmp ult, %m_row, %m : index
+  %valid_n = index.cmp ult, %n_row, %n : index
+  %blocks = index.div %k, %block_elements : index
+  %row_origin = index.mul %m_row, %k : index
+  %row_block_origin = index.mul %n_row, %blocks : index
+  %k_stride = index.mul %parts, %sixteen : index
+  %wave_k = index.mul %wave, %sixteen : index
+  %empty = vector.splatf 0.0 : vector<[%operand_width]xf16>
+  %zeros = vector.splatf 0.0 : vector<8xf32>
+  %initial = vector.fragment<init> %zeros shape [%sixteen, %sixteen] : vector<8xf32>
+  %total = scf.for %ki = [%zero to %k step %k_stride](%acc = %initial : vector<8xf32>) -> (vector<8xf32>) {
+    %stage = index.add %ki, %wave_k : index
+    %live_stage = index.cmp ult, %stage, %k : index
+    %i = index.add %stage, %local_k : index
+    %j = index.add %i, %four : index
+    %read_weight = scalar.andi %live_stage, %valid_n : i1
+    %read_input = scalar.andi %live_stage, %valid_m : i1
+    %weights = scf.if %read_weight -> (vector<[%operand_width]xf16>) {
+      %block = index.div %i, %block_elements : index
+      %lo = index.rem %i, %block_elements : index
+      %hi = index.add %lo, %four : index
+      %at = index.add %row_block_origin, %block : index
+      %off = index.mul %at, %block_bytes : index
+      %packed = view.subview %b[%off] : view<[%packed_size]xi8> -> view<[%block_bytes]xi8>
+      %w0 = func.call @hip_decode4(%format, %block_bytes, %packed, %lo, %table_size, %tables) : (index, index, view<[%block_bytes]xi8>, index, index, view<[%table_size]xi8>) -> (vector<4xf32>)
+      %w1 = func.call @hip_decode4(%format, %block_bytes, %packed, %hi, %table_size, %tables) : (index, index, view<[%block_bytes]xi8>, index, index, view<[%table_size]xi8>) -> (vector<4xf32>)
+      %wl = vector.fptrunc %w0 : vector<4xf32> to vector<4xf16>
+      %wh = vector.fptrunc %w1 : vector<4xf32> to vector<4xf16>
+      %low = vector.concat<0> %wl, %wh : vector<4xf16>, vector<4xf16> -> vector<8xf16>
+      %upper = scf.if %replicated -> (vector<8xf16>) {
+        %lo2 = index.add %lo, %eight : index
+        %hi2 = index.add %hi, %eight : index
+        %w2 = func.call @hip_decode4(%format, %block_bytes, %packed, %lo2, %table_size, %tables) : (index, index, view<[%block_bytes]xi8>, index, index, view<[%table_size]xi8>) -> (vector<4xf32>)
+        %w3 = func.call @hip_decode4(%format, %block_bytes, %packed, %hi2, %table_size, %tables) : (index, index, view<[%block_bytes]xi8>, index, index, view<[%table_size]xi8>) -> (vector<4xf32>)
+        %h2 = vector.fptrunc %w2 : vector<4xf32> to vector<4xf16>
+        %h3 = vector.fptrunc %w3 : vector<4xf32> to vector<4xf16>
+        %high = vector.concat<0> %h2, %h3 : vector<4xf16>, vector<4xf16> -> vector<8xf16>
+        scf.yield %high : vector<8xf16>
+      } else { scf.yield %low : vector<8xf16> }
+      %storage = vector.concat<0> %low, %upper : vector<8xf16>, vector<8xf16> -> vector<16xf16>
+      %operand = vector.slice %storage[%zero] : vector<16xf16> -> vector<[%operand_width]xf16>
+      scf.yield %operand : vector<[%operand_width]xf16>
+    } else { scf.yield %empty : vector<[%operand_width]xf16> }
+    %activations = scf.if %read_input -> (vector<[%operand_width]xf16>) {
+      %a0 = func.call @hip_load_activation_row4(%half_storage, %k, %row_origin, %i, %a) : (i1, index, index, index, buffer) -> (vector<4xf32>)
+      %a1 = func.call @hip_load_activation_row4(%half_storage, %k, %row_origin, %j, %a) : (i1, index, index, index, buffer) -> (vector<4xf32>)
+      %al = vector.fptrunc %a0 : vector<4xf32> to vector<4xf16>
+      %ah = vector.fptrunc %a1 : vector<4xf32> to vector<4xf16>
+      %low = vector.concat<0> %al, %ah : vector<4xf16>, vector<4xf16> -> vector<8xf16>
+      %upper = scf.if %replicated -> (vector<8xf16>) {
+        %i2 = index.add %i, %eight : index
+        %j2 = index.add %j, %eight : index
+        %a2 = func.call @hip_load_activation_row4(%half_storage, %k, %row_origin, %i2, %a) : (i1, index, index, index, buffer) -> (vector<4xf32>)
+        %a3 = func.call @hip_load_activation_row4(%half_storage, %k, %row_origin, %j2, %a) : (i1, index, index, index, buffer) -> (vector<4xf32>)
+        %h2 = vector.fptrunc %a2 : vector<4xf32> to vector<4xf16>
+        %h3 = vector.fptrunc %a3 : vector<4xf32> to vector<4xf16>
+        %high = vector.concat<0> %h2, %h3 : vector<4xf16>, vector<4xf16> -> vector<8xf16>
+        scf.yield %high : vector<8xf16>
+      } else { scf.yield %low : vector<8xf16> }
+      %storage = vector.concat<0> %low, %upper : vector<8xf16>, vector<8xf16> -> vector<16xf16>
+      %operand = vector.slice %storage[%zero] : vector<16xf16> -> vector<[%operand_width]xf16>
+      scf.yield %operand : vector<[%operand_width]xf16>
+    } else { scf.yield %empty : vector<[%operand_width]xf16> }
+    %wf = vector.fragment<lhs> %weights shape [%sixteen, %sixteen] : vector<[%operand_width]xf16>
+    %af = vector.fragment<rhs> %activations shape [%sixteen, %sixteen] : vector<[%operand_width]xf16>
+    %next = vector.mma %wf, %af, %acc : vector<[%operand_width]xf16>, vector<[%operand_width]xf16>, vector<8xf32>
+    scf.yield %next : vector<8xf32>
+  }
+  %origin = index.constant 0 : offset
+  %partial_bytes = index.constant 1024 : offset
+  %scratch_bytes = index.scale %parts, %partial_bytes : index, offset -> offset
+  %arena = buffer.alloca<workgroup> align(16) %scratch_bytes : buffer
+  %window = index.constant 1024 : offset
+  %wave_offset = index.scale %wave, %window : index, offset -> offset
+  %output_layout = encoding.layout.strided [1, %sixteen] : encoding<layout>
+  %transposed = buffer.view %arena[%wave_offset] : buffer -> view<16x16xf32, %output_layout>
+  vector.fragment.store<result> %total, %transposed[%zero, %zero] shape [%sixteen, %sixteen] : vector<8xf32>, view<16x16xf32, %output_layout>
+  kernel.barrier<workgroup> scope(workgroup) ordering(acq_rel)
+  %partials = buffer.view %arena[%origin] : buffer -> view<[%parts]x16x16xf32>
+  %threads = index.mul %parts, %thirty_two : index
+  %tid = index.madd %wave, %thirty_two, %lane : index
+  %cells = index.constant 256 : index
+  %f32_bytes = index.constant 4 : offset
+  scf.for %cell = [%tid to %cells step %threads] {
+    %r = index.div %cell, %sixteen : index
+    %c = index.rem %cell, %sixteen : index
+    %row = index.add %base_m, %r : index
+    %column = index.add %base_n, %c : index
+    %live_m = index.cmp ult, %row, %m : index
+    %live_n = index.cmp ult, %column, %n : index
+    %live = scalar.andi %live_m, %live_n : i1
+    scf.if %live {
+      %first = view.load %partials[%zero, %r, %c] : view<[%parts]x16x16xf32> -> f32
+      %sum = scf.for %p = [%one to %parts step %one](%running = %first : f32) -> (f32) unroll {
+        %part = view.load %partials[%p, %r, %c] : view<[%parts]x16x16xf32> -> f32
+        %added = scalar.addf %running, %part : f32
+        scf.yield %added : f32
+      }
+      %element = index.mul %row, %n : index
+      %offset = index.scale %element, %f32_bytes : index, offset -> offset
+      %out = buffer.view %y[%offset] : buffer -> view<[%n]xf32>
+      view.store %sum, %out[%column] : f32, view<[%n]xf32>
+    }
+  }
+  kernel.return
+}

@@ -160,6 +160,19 @@ QMoEAmdOp::reifyResultShapes(OpBuilder &b,
 }
 
 //===----------------------------------------------------------------------===//
+// PackedMatmulOp
+//===----------------------------------------------------------------------===//
+
+LogicalResult
+PackedMatmulOp::reifyResultShapes(OpBuilder &builder,
+                                  ReifiedRankedShapedTypeDims &shapes) {
+  if (!getResultTensors().empty())
+    shapes.push_back({tensor::getMixedSize(builder, getLoc(), getInput(), 0),
+                      builder.getIndexAttr(getN())});
+  return success();
+}
+
+//===----------------------------------------------------------------------===//
 // MatMulNBitsOp
 //
 // `$A` has shape `[..., K]`. Output has shape `[..., N]` where leading

@@ -28,10 +28,14 @@
 #include "op_state.h"
 
 struct DiskConstant {
-  const uint8_t *data; // table start inside the read-only file `view`
+  // `data` is the table start inside `view`, a read-only map of the table's
+  // file range. Both are null until the first gather of the table.
+  const uint8_t *data;
   void *view;
   size_t view_size;
   int64_t size;
+  char *path; // owned
+  int64_t file_offset;
 };
 
 // Copies the rows of disk-resident constant `constant_index` selected by device
@@ -67,7 +71,7 @@ struct RuntimeState {
   size_t num_constants;
 
   // Indexed like gpu_constants; null when no constant is disk-resident.
-  // Entry i has a non-null data exactly when ConstantInfo[i].disk_resident,
+  // Entry i has a non-null path exactly when ConstantInfo[i].disk_resident,
   // and then gpu_constants[i] is null.
   DiskConstant *disk_constants;
   void *disk_gather_staging; // hipHostMalloc'd, grown on demand
@@ -106,10 +110,14 @@ struct RuntimeState {
   size_t *buffer_offsets; // Offsets for static buffers in domain 0
   size_t num_buffers;     // Static buffer count in domain 0
 
-  // Shared workspace for operator temp buffers (MatMul GEMM ws, GQA pipeline).
-  // Lazily grown via hipdnn_ep_state_ensure_workspace(); never shrinks.
+  // Shared device workspace for stream-ordered operators (MatMul, GQA,
+  // com.microsoft QMoE). Views expire at the next workspace use; a nested
+  // operation must not reuse or grow the buffer while they are live.
   void *workspace;
   size_t workspace_size;
+  // Size of the last hipdnn_ep_state_ensure_workspace request that could not
+  // be allocated; 0 after one that succeeds.
+  size_t workspace_unmet;
 
   // Host-mapped scratch buffer for tiny host-fed scalars routed away from the
   // GPU pool by hip-materialize-host-scalars.
@@ -129,51 +137,21 @@ struct RuntimeState {
   // zero-initialized in initialize_state_handles.
   hipdnn_output_allocator_t output_allocator;
 
-  // Per-session scratch buffer for wrap_qmoe transient device buffers
-  // (expert_indices, expert_weights, gather_buf, fc1_buf, act_buf, fc2_buf,
-  // token_ids, token_wts -- 8 sub-buffers laid out at fixed offsets).
-  //
-  // Why this exists: pre-cache wrap_qmoe issued 8 hipMalloc + 8 hipFree per
-  // call, every layer, every inference. On 24-layer gpt-oss-20b that's 192
-  // mallocs + 192 frees per token; HIP's hipMalloc takes ~50 us each on
-  // Windows, so the storm cost ~10-12 ms/token and bottlenecked decode TPS to
-  // roughly half the Vulkan baseline on the same hardware.
-  //
-  // Layout policy: one contiguous buffer sized to fit ALL sub-buffers for the
-  // largest (num_tokens, hidden, inter, k, num_experts, elem) shape ever seen
-  // by this session. Sub-buffer offsets recomputed per-call (cheap arithmetic);
-  // the buffer itself grows on demand via hipdnn_ep_state_ensure_qmoe_scratch
-  // and never shrinks (mirrors the `workspace` field's policy). Shared by all
-  // qmoe instances in the session: safe because the HIP stream is serialised,
-  // so the next qmoe launches only after the previous one's kernels finish.
-  //
-  // Pinned host mirror is needed for the 24-bytes-per-layer D2H readback of
-  // expert routing decisions (still required at decode pre-Phase-2). hipHost-
-  // Malloc'd once with hipHostMallocDefault; reused across calls without sync.
-  void *qmoe_scratch;
-  size_t qmoe_scratch_size;
   void *qmoe_host_scratch; // pinned host mirror for D2H of expert idx/weights
   size_t qmoe_host_scratch_size;
 
-  // Per-session scratch for wrap_qmoe_amd (com.amd QMoE / LatentMoE)
-  // transient buffers. Deliberately a SEPARATE field from
-  // qmoe_scratch above -- the two ops are independent pipelines (see
-  // lib/Runtime/real/qmoe_amd.cpp) and must not share a buffer, so growing
-  // one never invalidates offsets computed for the other. Same grow-on-
-  // demand, never-shrink policy as qmoe_scratch; freed in
-  // hipdnn_ep_state_cleanup.
+  // com.amd QMoE / LatentMoE keeps its own scratch, independent of the
+  // shared workspace used by com.microsoft QMoE.
   void *qmoe_amd_scratch;
   size_t qmoe_amd_scratch_size;
   void *qmoe_amd_host_scratch; // pinned host mirror for D2H of expert counts
   size_t qmoe_amd_host_scratch_size;
 
-  // Per-session convolution workspace. Currently allocated by nobody: both
-  // convolution directions now run on in-tree kernels (hip_conv,
-  // hip_conv_transpose) that need no workspace at all. Kept only because the
-  // accessors are
-  // part of the runtime's exported surface. Same grow-on-demand policy as
-  // qmoe_scratch above if it is ever wired up again: lazily allocated on first
-  // use, never shrinks, freed in hipdnn_ep_state_cleanup.
+  // Per-session convolution workspace: the split-K partial sums of hip_conv
+  // (wrap_conv hands the kernel an allocation callback over it).
+  // hip_conv_transpose needs none. Same grow-on-demand policy as workspace
+  // above: lazily allocated on first use, never shrinks, freed in
+  // hipdnn_ep_state_cleanup.
   void *conv_scratch;
   size_t conv_scratch_size;
 
@@ -189,8 +167,22 @@ struct RuntimeState {
   // Same grow-on-demand / never-shrink policy as conv_scratch; lazily
   // allocated on first call, freed in hipdnn_ep_state_cleanup. Single-buffer
   // reuse is safe because the HIP stream is serialised.
+  // The side stream weight prefetches run on (wrap_prefetch), each after an
+  // event of the state's stream from a small ring: created on first use,
+  // destroyed in hipdnn_ep_state_cleanup.
+  hipStream_t prefetch_stream;
+  hipEvent_t prefetch_events[4];
+  int prefetch_event_next;
+
   void *qsigmoid_scratch;
   size_t qsigmoid_scratch_size;
+
+  // Per-session counters the K-quant decode products quantizing their own
+  // outputs keep, one a Q8_1 block (hipdnn_ep_state_get_q8_block_counters):
+  // zeroed when allocated, left zero by every kernel that uses them. Grows,
+  // never shrinks; freed in hipdnn_ep_state_cleanup.
+  void *q8_block_counters;
+  size_t q8_block_counters_size;
 
   // Per-session scratch for the W4A8 dp4a matmul_nbits decode path
   // (hip_matmul_nbits_dp4a). One contiguous device buffer holding the
@@ -209,6 +201,15 @@ struct RuntimeState {
   // that fill it use matmul_dp4a_scratch themselves.
   void *matmul_group_scratch;
   size_t matmul_group_scratch_size;
+
+  // Per-session scratch for split-row ReduceSum/ReduceMean: fp32 partial sums,
+  // one per (output row, chunk), written by the first pass and combined by the
+  // second. Same grow-on-demand / never-shrink policy as conv_scratch; freed in
+  // hipdnn_ep_state_cleanup. One buffer serves every reduce because the HIP
+  // stream is serialised. A per-call device_alloc/device_free pair would not
+  // do: returning an arena block synchronizes the device.
+  void *reduce_scratch;
+  size_t reduce_scratch_size;
 
   // Per-session scratch for the linear-attention chunk-parallel gated_delta
   // prefill (hip_linear_attention_prefill_chunked). One contiguous device
@@ -302,6 +303,8 @@ struct RuntimeState {
   // reset means the previous inference returned without a completed sync, so
   // its kernels may still write the flag; that reset drains the stream first.
   bool pending_sync;
+
+  bool defer_completion;
 
   // Per-Compute() cache for seqlens_k_val (decode hot path).
   //
@@ -407,19 +410,73 @@ struct RuntimeState {
   // the session runs without an arena.
   void *transient_arena;
 
+  // Per-session scratch for hip.mla_attention (expanded K/V for prefill, the
+  // latent-space query and output for decode). Grow-on-demand, freed in
+  // cleanup; shared by every layer because one stream serialises them.
+  void *mla_scratch;
+  size_t mla_scratch_size;
   // int32 seqlens_k [kv_seqlens_cap] derived from the kv_seqlen operand of
-  // hip.gqa_cached. Its own allocation so its address is stable across
-  // layers: the per-Compute seqlens_k cache is keyed on it.
+  // hip.gqa_cached / hip.mla_attention. Kept apart from mla_scratch so its
+  // address is stable across layers: the per-Compute seqlens_k cache is keyed
+  // on it.
   void *kv_seqlens;
   int64_t kv_seqlens_cap;
+
+  // QMoE expert slot cache (real/qmoe_expert_cache.cpp), created by the first
+  // offloaded wrap_qmoe. Cleanup calls the destroy hook it installs, before the
+  // disk-resident views go away.
+  void *qmoe_expert_cache;
+  void (*qmoe_expert_cache_destroy)(RuntimeState *state);
+  // Set by a layout or constant error, which no later call can fix. Running
+  // out of device memory while building the cache does not set it.
+  bool qmoe_expert_cache_failed;
+  bool qmoe_expert_cache_resident_oom;
+  // Installed by a slot cache. Frees expert slots so that a device charge or
+  // allocation of `bytes` can be retried; returns the bytes freed, 0 when
+  // nothing more can be freed. Synchronizes the state stream.
+  size_t (*qmoe_expert_cache_reclaim)(RuntimeState *state, size_t bytes);
+  bool qmoe_expert_cache_busy;
+
+  // KV mirror (real/kv_mirror.cpp). The table is borrowed from the caller and
+  // set only for the duration of one inference_compute; the events and the
+  // copy worker thread are created on first use and freed by the destroy hook.
+  const void *kv_mirror_table;
+  void *kv_mirror;
+  void (*kv_mirror_destroy)(RuntimeState *state);
+  // The mirror's copy stream, created right after `stream` when the session
+  // has the provider option kv_mirror=1, so that HIP's round-robin assignment
+  // puts it on a different hardware queue (a copy stream created later can
+  // share the compute stream's queue, and then its event-wait barriers delay
+  // kernel dispatch). Null otherwise, and the mirror stays off. Destroyed with
+  // the state, after the mirror.
+  hipStream_t kv_mirror_stream;
+
+  // Bytes charged to the device budget per live hipdnn_ep_state_device_alloc
+  // allocation that is not an arena block; null until the first one.
+  void *device_charges;
 };
 
 // Every session-owned device transient (pools, workspace, op scratch) must be
 // allocated and freed through these, never with raw hipMalloc/hipFree, so it
-// is served from the transient arena when one exists and has room. Both keep
-// hipMalloc/hipFree semantics, including the device synchronization on free.
+// is served from the transient arena when one exists and has room, and charged
+// to the process-wide device budget otherwise. Both keep hipMalloc/hipFree
+// semantics, including the device synchronization on free; alloc returns
+// hipErrorOutOfMemory without allocating when the budget refuses the charge.
+// Before failing, alloc reclaims QMoE expert slots and retries.
+// The QMoE expert slot pools and resident tables are hipMalloc'd directly and
+// charge the budget themselves; reclaim may free and rebuild the slot pools.
 hipError_t hipdnn_ep_state_device_alloc(RuntimeState *state, void **ptr,
                                         size_t size);
 hipError_t hipdnn_ep_state_device_free(RuntimeState *state, void *ptr);
+
+// Charge / return device bytes against the process-wide budget
+// (residency_budget.h) for buffers allocated with raw hipMalloc. Reserve BEFORE
+// the allocation and release exactly the bytes that were allocated.
+// reserve_device_bytes returns false when the charge would exceed a configured
+// budget even after reclaiming QMoE expert slots, in which case nothing was
+// charged and the caller must not allocate. With an unlimited budget it only
+// accounts.
+bool hipdnn_ep_state_reserve_device_bytes(RuntimeState *state, size_t bytes);
+void hipdnn_ep_state_release_device_bytes(size_t bytes);
 
 #endif // HIPDNN_EP_RUNTIME_STATE_INTERNAL_H

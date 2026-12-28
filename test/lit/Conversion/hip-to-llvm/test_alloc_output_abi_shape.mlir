@@ -26,6 +26,9 @@
 // expand-strided-metadata.
 // RUN: hip-mlir-opt %s --hip-use-output-allocator --expand-strided-metadata --convert-hip-to-llvm | FileCheck %s --check-prefix=DECOMP
 
+// Lowering only, for cases whose ABI attrs are stamped by hand.
+// RUN: hip-mlir-opt %s --convert-hip-to-llvm | FileCheck %s --check-prefix=LOWER
+
 // Vision-encoder-class case: internal rank-3 (both leading dims dynamic),
 // ONNX/OGA output rank-2. abi_groups=[2,1] -> external dim0 folds internal
 // dims 0,1 (runtime product); external dim1 = internal dim2 (static 2560).
@@ -107,4 +110,45 @@ func.func @static_reshape_chain(%ctx: !hip.context) -> memref<1x1x1x256xf32> {
   %ret = memref.expand_shape %flat [[0, 1, 2, 3]] output_shape [1, 1, 1, 256]
       : memref<256xf32> into memref<1x1x1x256xf32>
   return %ret : memref<1x1x1x256xf32>
+}
+
+// A dynamic external dim beside a static one in the same group (a batched
+// linear [B*5, 7] returned as [B, 5, 7]): the callback gets internal / 5, not
+// the internal row count.
+// STAMP-LABEL: func.func @expand_batch_rows
+// STAMP:       hip.alloc_output
+// STAMP-SAME:    hipdnn.abi_groups = array<i64: 2, 1>
+// STAMP-SAME:    hipdnn.abi_shape = array<i64: -9223372036854775808, 5, 7>
+//
+// DECOMP-LABEL: llvm.func @expand_batch_rows
+// DECOMP:       %[[FIVE:.*]] = llvm.mlir.constant(5 : i64) : i64
+// DECOMP:       %[[B:.*]] = llvm.sdiv %{{.*}}, %[[FIVE]] : i64
+// DECOMP:       llvm.alloca %{{.*}} x !llvm.array<3 x i64>
+// DECOMP:       llvm.store %[[B]], %{{.*}} : i64, !llvm.ptr
+func.func @expand_batch_rows(%ctx: !hip.context, %rows: index, %b: index) -> memref<?x5x7xf16> {
+  %out = memref.alloc(%rows) : memref<?x7xf16>
+  %ret = memref.expand_shape %out [[0, 1], [2]] output_shape [%b, 5, 7]
+      : memref<?x7xf16> into memref<?x5x7xf16>
+  return %ret : memref<?x5x7xf16>
+}
+
+// The product of a group's static extents overflows int64: no division is
+// emitted and the callback falls back to the internal shape. The product wraps
+// to a positive 2^33, which a plain `<= 0` check would not catch.
+// The attrs are stamped by hand, as hip-use-output-allocator would stamp them
+// for an expand of [?, 7] into [?, 8589934592, 2147483649, 7]: the strides of
+// that expanded type overflow too, so expand-strided-metadata cannot decompose
+// it. What is under test is the overflow guard in the lowering, not the pass
+// pipeline's stride computation.
+// LOWER-LABEL: llvm.func @expand_static_overflow
+// LOWER-NOT:   llvm.sdiv
+// LOWER:       llvm.alloca %{{.*}} x !llvm.array<2 x i64>
+func.func @expand_static_overflow(%ctx: !hip.context, %rows: index)
+    -> memref<?x7xf16> {
+  %out = hip.alloc_output(%ctx, %rows) {
+      hipdnn.abi_groups = array<i64: 3, 1>,
+      hipdnn.abi_shape = array<i64: -9223372036854775808, 8589934592,
+                                    2147483649, 7>,
+      out_idx = 0 : i64} : memref<?x7xf16>
+  return %out : memref<?x7xf16>
 }

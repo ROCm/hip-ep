@@ -648,6 +648,37 @@ class TestQMoE:
         actual, expected = model_runner.run_sample(model, [x, router])
         compare_outputs(actual, expected, atol=5e-2, rtol=1e-2, cos_threshold=0.999)
 
+    @pytest.mark.parametrize("top_k", [1, 4])
+    def test_qmoe_shared_workspace(self, model_runner, top_k):
+        """A full TopK sort between QMoEs overwrites the same workspace.
+
+        Sorting 512 values needs 4096 bytes per token: more than the first
+        QMoE requests at k=1 (grow) and less at k=4 (reuse).
+        """
+        tokens, hidden = 65, 512
+        model = _make_qmoe_model(1, tokens, hidden, 128, 4, top_k)
+        graph = model.graph
+        first = graph.node[0]
+        second = onnx.NodeProto()
+        second.CopyFrom(first)
+        first.output[0] = "projected"
+        second.input[0] = "sorted"
+        graph.initializer.append(
+            numpy_helper.from_array(np.array([hidden], dtype=np.int64), name="width")
+        )
+        graph.node.append(
+            helper.make_node("TopK", ["projected", "width"], ["sorted", "indices"])
+        )
+        graph.node.append(second)
+
+        rng = np.random.default_rng(99)
+        x = rng.uniform(-1, 1, [1, tokens, hidden]).astype(np.float16)
+        router = rng.permuted(
+            np.tile(np.arange(4, dtype=np.float16), (tokens, 1)), axis=1
+        )
+        actual, expected = model_runner.run_sample(model, [x, router])
+        compare_outputs(actual, expected, atol=5e-2, rtol=1e-2, cos_threshold=0.999)
+
     @pytest.mark.parametrize("seq_len", [1, 5, 9, 37])
     def test_qmoe_activation_beyond_fp16(self, model_runner, seq_len):
         """SwiGLU activations of ~1.2e5 (past fp16's 65504) whose down

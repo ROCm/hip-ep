@@ -1,0 +1,19 @@
+# Copyright (C) 2026 Advanced Micro Devices, Inc. All rights reserved.
+# Licensed under the MIT License.
+
+--library=matmul/commands/f32.loom
+--library=matmul/commands/f32_measured.loom
+--library=matmul/commands/f32_default.loom
+--library=matmul/kernels/rows_f32.loom
+--library=matmul/kernels/rows_f32_iq_pair.loom
+--library=matmul/kernels/wmma_rows_f32_128x64.loom
+--library=matmul/kernels/wmma_rows_f32_wide.loom
+--library=matmul/kernels/wmma_rows_f32.loom
+--library=matmul/cores/iq_dot.loom
+--library=matmul/cores/iq_group_dot.loom
+--library=matmul/cores/block_pair.loom
+--library=matmul/kernels/rows_f32_block_pair.loom
+--library=matmul/commands/f32_rdna_prefill.loom
+--library=matmul/schedules/iq_decode.loom
+--library=matmul/schedules/iq_decode_preferences.loom
+--library=matmul/schedules/paired_projection.loom

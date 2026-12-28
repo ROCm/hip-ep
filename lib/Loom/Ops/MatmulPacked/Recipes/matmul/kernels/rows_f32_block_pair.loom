@@ -1,0 +1,82 @@
+// Copyright (C) 2026 Advanced Micro Devices, Inc. All rights reserved.
+// Licensed under the MIT License.
+
+// Runtime rows with F16 operands and F32 outputs. One wave owns two outputs.
+// Paired traversal preserves each output's reduction and clamps tail loads.
+// The schedule packs complete pairs of columns into workgroups; grid Y is runtime M.
+// The first column is always live. The shared core clamps the second column's loads on an odd N tail.
+// Every lane reduces both partials; lane zero stores the first and guards the second output.
+// matmul/cores/block_pair.loom owns lane mapping and the four-component reduction within each lane.
+// half_storage selects activation storage. This entry requires F16 operands and permission for a tree reduction.
+// The command/provider own format, complete-block and byte-extent checks before launch.
+// HIP owns inputs and outputs; the provider requires output storage disjoint from its inputs.
+target.decl @hip_wave64
+func.decl pure @hip_paired_projection_grid(%packets: index, %width: index) -> (index, index)
+func.decl @hip_paired_projection_packet() -> (index)
+func.decl @hip_dot_native_pair(%format: index, %k: index, %row: index, %col: index, %n: index, %lane: index, %wave_width: index, %as: index, %ps: index, %bs: index, %ts: index, %be: index, %outer_unroll: index, %large_block_lanes: index, %half_storage: i1, %half_operands: i1, %a: buffer, %b: view<[%ps]xi8>, %t: view<[%ts]xi8>) -> (f32, f32)
+
+kernel.def target(@hip_wave64) @packed_matmul_rows_f32_block_pair(%m: index, %n: index) {
+  %one = index.constant 1 : index
+  %two = index.constant 2 : index
+  %wg = index.constant 64 : index
+  %rounded = index.add %n, %one : index
+  %columns = index.div %rounded, %two : index
+  %grid_x, %threads = func.call pure @hip_paired_projection_grid(%columns, %wg) : (index, index) -> (index, index)
+  kernel.launch.config workgroups(%grid_x, %m, %one) workgroup_size(%threads, %one, %one) : index
+} launch(%half_storage: i1, %format: index, %n: index, %k: index, %block_elements: index, %block_bytes: index, %packed_size: index, %table_size: index, %large_block_lanes: index, %outer_unroll: index, %a: buffer, %b: view<[%packed_size]xi8>, %tables: view<[%table_size]xi8>, %y: buffer) {
+  %half_operands = scalar.constant true : i1
+  func.call @hip_rows_block_pair(%half_storage, %format, %n, %k, %block_elements, %block_bytes, %packed_size, %table_size, %large_block_lanes, %outer_unroll, %half_operands, %a, %b, %tables, %y) : (i1, index, index, index, index, index, index, index, index, index, i1, buffer, view<[%packed_size]xi8>, view<[%table_size]xi8>, buffer)
+  kernel.return
+}
+
+func.def inline @hip_rows_block_pair(%half_storage: i1, %format: index, %n: index, %k: index, %block_elements: index, %block_bytes: index, %packed_size: index, %table_size: index, %large_block_lanes: index, %outer_unroll: index, %half_operands: i1, %a: buffer, %b: view<[%packed_size]xi8>, %tables: view<[%table_size]xi8>, %y: buffer) {
+  %column_group = func.call @hip_paired_projection_packet() : () -> (index)
+  %f32_output = scalar.constant false : i1
+  func.call @hip_rows_block_pair_group(%column_group, %half_storage, %f32_output, %format, %n, %k, %block_elements, %block_bytes, %packed_size, %table_size, %large_block_lanes, %outer_unroll, %half_operands, %a, %b, %tables, %y) : (index, i1, i1, index, index, index, index, index, index, index, index, index, i1, buffer, view<[%packed_size]xi8>, view<[%table_size]xi8>, buffer)
+  func.return
+}
+
+// Output columns 2*column_group and 2*column_group+1 of one projection. The
+// output stores F32, or rounds each completed F32 dot once to F16.
+func.def inline @hip_rows_block_pair_group(%column_group: index, %half_storage: i1, %half_output: i1, %format: index, %n: index, %k: index, %block_elements: index, %block_bytes: index, %packed_size: index, %table_size: index, %large_block_lanes: index, %outer_unroll: index, %half_operands: i1, %a: buffer, %b: view<[%packed_size]xi8>, %tables: view<[%table_size]xi8>, %y: buffer) {
+  %zero = index.constant 0 : index
+  %one = index.constant 1 : index
+  %two = index.constant 2 : index
+  %element_bytes = index.constant 4 : offset
+  %row = kernel.workgroup.id<y> : index
+  %lane = kernel.subgroup.lane.id : index
+  %width = kernel.subgroup.size : index
+  %col = index.mul %column_group, %two : index
+  %p0, %p1 = func.call @hip_dot_native_pair(%format, %k, %row, %col, %n, %lane, %width, %k, %packed_size, %block_bytes, %table_size, %block_elements, %outer_unroll, %large_block_lanes, %half_storage, %half_operands, %a, %b, %tables) : (index, index, index, index, index, index, index, index, index, index, index, index, index, index, i1, i1, buffer, view<[%packed_size]xi8>, view<[%table_size]xi8>) -> (f32, f32)
+  %s0 = kernel.subgroup.reduce<addf> %p0 : f32
+  %s1 = kernel.subgroup.reduce<addf> %p1 : f32
+  %leader = index.cmp eq, %lane, %zero : index
+  // Guard both columns with the logical N. Kernels compile against an open
+  // workload, so the launch grid does not bound col for the compiler.
+  %col_in_range = index.cmp ult, %col, %n : index
+  %publish = scalar.andi %leader, %col_in_range : i1
+  scf.if %publish {
+    %out_element = index.mul %row, %n : index
+    %col1 = index.add %col, %one : index
+    %valid_col1 = index.cmp ult, %col1, %n : index
+    scf.if %half_output {
+      %half_bytes = index.constant 2 : offset
+      %half_offset = index.scale %out_element, %half_bytes : index, offset -> offset
+      %yh = buffer.view %y[%half_offset] : buffer -> view<[%n]xf16>
+      %h0 = scalar.fptrunc %s0 : f32 to f16
+      view.store %h0, %yh[%col] : f16, view<[%n]xf16>
+      scf.if %valid_col1 {
+        %h1 = scalar.fptrunc %s1 : f32 to f16
+        view.store %h1, %yh[%col1] : f16, view<[%n]xf16>
+      }
+    } else {
+      %out_offset = index.scale %out_element, %element_bytes : index, offset -> offset
+      %yr = buffer.view %y[%out_offset] : buffer -> view<[%n]xf32>
+      view.store %s0, %yr[%col] : f32, view<[%n]xf32>
+      scf.if %valid_col1 {
+        view.store %s1, %yr[%col1] : f32, view<[%n]xf32>
+      }
+    }
+  }
+  func.return
+}

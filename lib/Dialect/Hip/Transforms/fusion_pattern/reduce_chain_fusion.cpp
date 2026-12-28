@@ -45,6 +45,7 @@
 #include "reduce_chain_fusion.hpp"
 
 #include "hip/Dialect/Hip/IR/HipDialect.h"
+#include "hip/Dialect/Hip/IR/HipQdqIo.h"
 
 #include "mlir/Dialect/Arith/IR/Arith.h"
 #include "mlir/IR/BuiltinTypes.h"
@@ -85,6 +86,11 @@ struct ReduceChainFusion : public mlir::OpRewritePattern<OpTy> {
           outer, "data is not a reduction of this kind read by this op only");
     if (inner.getKeepdims() != outer.getKeepdims())
       return rewriter.notifyMatchFailure(outer, "keepdims differ");
+    // A reduction with quantized I/O requantizes its result, so two of them
+    // in a row are not one reduction.
+    if (mlir::hip::getQdqIo(inner.getOperation()) ||
+        mlir::hip::getQdqIo(outer.getOperation()))
+      return rewriter.notifyMatchFailure(outer, "quantized I/O");
     bool keepdims = outer.getKeepdims() != 0;
 
     auto inputType =

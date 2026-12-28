@@ -1,0 +1,5 @@
+// Copyright (C) 2026 Advanced Micro Devices, Inc. All rights reserved.
+// Licensed under the MIT License.
+
+// Bind entries whose lane mapping requires 64 lanes to this RDNA family.
+amdgpu.target<gfx12-generic> @hip_wave64 {subgroup_size = 64}

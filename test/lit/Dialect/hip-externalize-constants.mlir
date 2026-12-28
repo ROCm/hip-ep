@@ -21,7 +21,7 @@
 
 // EXTERNAL: module attributes
 // EXTERNAL-SAME: hip.constants_file = "model.constants.bin"
-// EXTERNAL-SAME: hipdnn.constant_offsets = array<i64: 0, 64>
+// EXTERNAL-SAME: hipdnn.constant_offsets = array<i64: 0, 256>
 // EXTERNAL-SAME: hipdnn.constant_sizes = array<i64: 1, 4>
 // EXTERNAL-DAG: memref.global "private" @hip_ext_constant_plugin_weight_0 : memref<si8>
 // EXTERNAL-DAG: memref.global "private" @hip_ext_constant_1 : memref<4xui8>
@@ -41,7 +41,7 @@
 // STREAM-SAME: hipdnn.constant_source_kinds = array<i32: 2>
 // MEMORY: error: memory-address sources require production externalization with an injected FileSystem
 // ORDER: module attributes
-// ORDER-SAME: hipdnn.constant_offsets = array<i64: 0, 64, 128>
+// ORDER-SAME: hipdnn.constant_offsets = array<i64: 0, 256, 512>
 // ORDER-DAG: memref.global "private" @hip_ext_constant_first_0
 // ORDER-DAG: memref.global "private" @hip_ext_constant_second_1
 // ORDER-DAG: memref.global "private" @hip_ext_constant_plugin_2

@@ -52,12 +52,22 @@ int wrap_expand(RuntimeState *state, void *input, void *shape, void *output,
 
   (void)shape;
 
-  if (!state || !input || !output || !output_shape) {
+  if (!state || !output_shape) {
     fprintf(stderr, "error: [REAL] wrap_expand: null argument\n");
     return -1;
   }
   if (output_rank == 0) {
     return 0;
+  }
+  // A zero-element output has nothing to write, and its buffer, like that of
+  // the empty input broadcast into it, may be null.
+  for (int64_t i = 0; i < output_rank; ++i) {
+    if (output_shape[i] == 0)
+      return 0;
+  }
+  if (!input || !output) {
+    fprintf(stderr, "error: [REAL] wrap_expand: null argument\n");
+    return -1;
   }
   if (input_rank > 0 && !input_shape) {
     fprintf(stderr,

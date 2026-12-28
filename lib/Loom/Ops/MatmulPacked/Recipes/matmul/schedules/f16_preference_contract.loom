@@ -1,0 +1,58 @@
+// Copyright (C) 2026 Advanced Micro Devices, Inc. All rights reserved.
+// Licensed under the MIT License.
+
+// The two booleans are known before launch: do we need to keep either
+// alternate kernel for this static projection? Zero columns at live M means
+// keep the shared schedule. Only the selected target supplies measured rows.
+template.decl @hip.packed.f16.row_preference(%format: index, %n: index, %k: index, %m: index) -> (i1, i1, index)
+template.def<@hip.packed.f16.row_preference> priority(1) @hip_no_row_preference(%format: index, %n: index, %k: index, %m: index) -> (i1, i1, index) {
+  %no = scalar.constant false : i1
+  %none = index.constant 0 : index
+  template.return %no, %no, %none : i1, i1, index
+}
+
+// Matrix choice is 0 for the shared schedule, 1 for an explicitly measured
+// regular matrix tile, and 2 + slot for a measured geometry. Only a live row
+// count is dynamic. The linker fixes the number of slots and each geometry.
+template.decl @hip.packed.f16.matrix_choice(%format: index, %n: index, %k: index, %m: index) -> (index, index)
+template.def<@hip.packed.f16.matrix_choice> priority(1) @hip_no_matrix_choice(%format: index, %n: index, %k: index, %m: index) -> (index, index) {
+  %none = index.constant 0 : index
+  template.return %none, %none : index, index
+}
+
+template.decl @hip.packed.f16.matrix_tile(%format: index, %n: index, %k: index, %slot: index) -> (index, index, index)
+template.def<@hip.packed.f16.matrix_tile> priority(1) @hip_no_matrix_tile(%format: index, %n: index, %k: index, %slot: index) -> (index, index, index) {
+  %none = index.constant 0 : index
+  template.return %none, %none, %none : index, index, index
+}
+
+func.decl pure @hip_f16_rows_grid(%m: index, %n: index, %columns_per_wave: index) -> (index, index, index)
+func.decl pure @hip_f16_prefill_tile_grid(%m: index, %n: index, %tile_m: index, %tile_n: index) -> (index, index, index)
+func.decl pure @hip_square_grid(%m: index, %n: index, %tile: index) -> (index, index, index)
+func.decl pure @hip_packed_grid_fits(%x: index, %y: index, %threads: index) -> (i1)
+
+// For a fixed geometry and N only grid Y grows with M. A table can prove all
+// its keys for this layout with one constant M, or check the live M when its
+// largest key exceeds these bounds. The same grid is used for launch.
+func.def public pure inline @hip_f16_row_preference_fits(%m: index, %n: index, %columns: index) -> (i1) {
+  %x, %y, %threads = func.call pure @hip_f16_rows_grid(%m, %n, %columns) : (index, index, index) -> (index, index, index)
+  %fits = func.call pure @hip_packed_grid_fits(%x, %y, %threads) : (index, index, index) -> (i1)
+  func.return %fits : i1
+}
+
+func.def public pure inline @hip_f16_matrix_preference_fits(%m: index, %n: index, %tile_m: index, %tile_n: index) -> (i1) {
+  %zero = index.constant 0 : index
+  %ordinary = index.cmp eq, %tile_m, %zero : index
+  %x, %y, %threads = scf.if %ordinary -> (index, index, index) {
+    // An early entry requests the ordinary small matrix kernel. A workload
+    // already above the cutoff retains the recipe's normal tile decisions.
+    %tile = index.constant 32 : index
+    %gx, %gy, %wg = func.call pure @hip_square_grid(%m, %n, %tile) : (index, index, index) -> (index, index, index)
+    scf.yield %gx, %gy, %wg : index, index, index
+  } else {
+    %gx, %gy, %wg = func.call pure @hip_f16_prefill_tile_grid(%m, %n, %tile_m, %tile_n) : (index, index, index, index) -> (index, index, index)
+    scf.yield %gx, %gy, %wg : index, index, index
+  }
+  %fits = func.call pure @hip_packed_grid_fits(%x, %y, %threads) : (index, index, index) -> (i1)
+  func.return %fits : i1
+}

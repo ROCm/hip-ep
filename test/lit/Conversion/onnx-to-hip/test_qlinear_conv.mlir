@@ -136,4 +136,48 @@ module {
       -> tensor<1x4x3x3xui8>
     return %y : tensor<1x4x3x3xui8>
   }
+
+  // Dynamic spatial dims convert. The init buffer is sized from the formula
+  // (in + pads - effective kernel) / stride + 1, not copied from the input:
+  // the output spatial extent differs from the input's with stride 2.
+  // CHECK-LABEL: func.func @qlinear_conv_dynamic_spatial
+  // CHECK: tensor.dim
+  // CHECK: arith.divsi
+  // A span below zero (kernel larger than the padded input) is sized 0.
+  // CHECK: arith.cmpi sge
+  // CHECK: arith.select
+  // CHECK: tensor.empty(
+  // CHECK: hip.qlinear_conv
+  // CHECK-SAME: strides = [2, 2]
+  // CHECK-NOT: onnx.QLinearConv
+  func.func @qlinear_conv_dynamic_spatial(
+      %x: tensor<?x3x?x?xui8>, %xs: tensor<f32>, %xz: tensor<ui8>,
+      %w: tensor<4x3x3x3xi8>, %ws: tensor<f32>, %wz: tensor<i8>,
+      %ys: tensor<f32>, %yz: tensor<ui8>, %b: tensor<4xi32>) -> tensor<?x4x?x?xui8> {
+    %y = "onnx.QLinearConv"(%x, %xs, %xz, %w, %ws, %wz, %ys, %yz, %b) {
+      auto_pad = "NOTSET", dilations = [1, 1], group = 1 : si64,
+      kernel_shape = [3, 3], pads = [1, 1, 1, 1], strides = [2, 2]
+    } : (tensor<?x3x?x?xui8>, tensor<f32>, tensor<ui8>, tensor<4x3x3x3xi8>,
+         tensor<f32>, tensor<i8>, tensor<f32>, tensor<ui8>, tensor<4xi32>)
+      -> tensor<?x4x?x?xui8>
+    return %y : tensor<?x4x?x?xui8>
+  }
+
+  // SAME_UPPER needs the input's spatial extent to resolve its pads, so a
+  // dynamic one stays onnx.QLinearConv.
+  // CHECK-LABEL: func.func @qlinear_conv_dynamic_same_upper_rejected
+  // CHECK: onnx.QLinearConv
+  // CHECK-NOT: hip.qlinear_conv
+  func.func @qlinear_conv_dynamic_same_upper_rejected(
+      %x: tensor<?x3x?x?xui8>, %xs: tensor<f32>, %xz: tensor<ui8>,
+      %w: tensor<4x3x3x3xi8>, %ws: tensor<f32>, %wz: tensor<i8>,
+      %ys: tensor<f32>, %yz: tensor<ui8>, %b: tensor<4xi32>) -> tensor<?x4x?x?xui8> {
+    %y = "onnx.QLinearConv"(%x, %xs, %xz, %w, %ws, %wz, %ys, %yz, %b) {
+      auto_pad = "SAME_UPPER", dilations = [1, 1], group = 1 : si64,
+      kernel_shape = [3, 3], strides = [1, 1]
+    } : (tensor<?x3x?x?xui8>, tensor<f32>, tensor<ui8>, tensor<4x3x3x3xi8>,
+         tensor<f32>, tensor<i8>, tensor<f32>, tensor<ui8>, tensor<4xi32>)
+      -> tensor<?x4x?x?xui8>
+    return %y : tensor<?x4x?x?xui8>
+  }
 }

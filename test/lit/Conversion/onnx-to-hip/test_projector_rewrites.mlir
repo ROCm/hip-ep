@@ -12,11 +12,12 @@
 //     silently sum the wrong contiguous block and produce garbage
 //     downstream (NaN cascade visible at model output).
 //
-//  2. BroadcastDivToMulReciprocal turns `onnx.Div(a, b)` with
-//     differing operand shapes into `Mul(a, Reciprocal(b))`, because
-//     `hip.div` is a flat element-wise kernel with no broadcast
-//     support. Reciprocal preserves rhs shape; the subsequent Mul
-//     broadcasts via the existing path (no kernel-level OOB read).
+//  2. BroadcastDivToMulReciprocal turns a f32/bf16 `onnx.Div(a, b)` with
+//     differing operand shapes into `Mul(a, Reciprocal(b))`. Reciprocal
+//     preserves rhs shape; the subsequent Mul broadcasts via the existing
+//     path. An f16 Div is decomposed only for a scalar constant divisor:
+//     the f16 reciprocal of a runtime divisor below 2^-16 overflows to inf,
+//     so it stays a broadcasting hip.div.
 
 // RUN: hip-mlir-opt %s --hip-add-context-arg --convert-onnx-to-hip | FileCheck %s
 
@@ -41,12 +42,42 @@ module {
   // Broadcast Div with rhs lower-rank — trigger BroadcastDivToMulReciprocal.
   // Shape pattern matches the canonical Gemma-3 projector RMSNorm divide.
   func.func @test_broadcast_div_to_mul_reciprocal(
-      %x: tensor<?x256x1152xf16>, %y: tensor<?x256x1xf16>)
-      -> tensor<?x256x1152xf16> {
+      %x: tensor<?x256x1152xf32>, %y: tensor<?x256x1xf32>)
+      -> tensor<?x256x1152xf32> {
     %z = "onnx.Div"(%x, %y)
-        : (tensor<?x256x1152xf16>, tensor<?x256x1xf16>)
-        -> tensor<?x256x1152xf16>
-    return %z : tensor<?x256x1152xf16>
+        : (tensor<?x256x1152xf32>, tensor<?x256x1xf32>)
+        -> tensor<?x256x1152xf32>
+    return %z : tensor<?x256x1152xf32>
+  }
+
+  // f16 runtime divisor: stays a broadcasting hip.div.
+  func.func @test_broadcast_div_f16_runtime_divisor(
+      %x: tensor<1x4x8x64xf16>, %y: tensor<1x4x1x64xf16>)
+      -> tensor<1x4x8x64xf16> {
+    %z = "onnx.Div"(%x, %y)
+        : (tensor<1x4x8x64xf16>, tensor<1x4x1x64xf16>)
+        -> tensor<1x4x8x64xf16>
+    return %z : tensor<1x4x8x64xf16>
+  }
+
+  // f16 scalar constant divisor with a normal reciprocal: decomposed.
+  func.func @test_broadcast_div_f16_constant_divisor(
+      %x: tensor<2x16x32xf16>) -> tensor<2x16x32xf16> {
+    %c = "onnx.Constant"() {value = dense<4.0> : tensor<f16>}
+        : () -> tensor<f16>
+    %z = "onnx.Div"(%x, %c) : (tensor<2x16x32xf16>, tensor<f16>)
+        -> tensor<2x16x32xf16>
+    return %z : tensor<2x16x32xf16>
+  }
+
+  // f16 scalar constant divisor whose reciprocal overflows: not decomposed.
+  func.func @test_broadcast_div_f16_tiny_constant_divisor(
+      %x: tensor<2x16x32xf16>) -> tensor<2x16x32xf16> {
+    %c = "onnx.Constant"() {value = dense<1.1920928955078125e-07> : tensor<f16>}
+        : () -> tensor<f16>
+    %z = "onnx.Div"(%x, %c) : (tensor<2x16x32xf16>, tensor<f16>)
+        -> tensor<2x16x32xf16>
+    return %z : tensor<2x16x32xf16>
   }
 }
 
@@ -64,3 +95,20 @@ module {
 // CHECK-NOT: onnx.Div
 // CHECK-NOT: hip.div
 // CHECK: hip.reciprocal
+
+// CHECK-LABEL: func.func @test_broadcast_div_f16_runtime_divisor
+// CHECK-NOT: hip.reciprocal
+// CHECK: hip.div({{.*}}) ins({{.*}}, {{.*}} : tensor<1x4x8x64xf16>, tensor<1x4x1x64xf16>) outs({{.*}} : tensor<1x4x8x64xf16>)
+// CHECK-NOT: hip.reciprocal
+// CHECK: return
+
+// CHECK-LABEL: func.func @test_broadcast_div_f16_constant_divisor
+// CHECK-NOT: hip.div
+// CHECK: hip.reciprocal
+// CHECK: hip.mul
+
+// CHECK-LABEL: func.func @test_broadcast_div_f16_tiny_constant_divisor
+// CHECK-NOT: hip.reciprocal
+// CHECK: hip.div
+// CHECK-NOT: hip.reciprocal
+// CHECK: return

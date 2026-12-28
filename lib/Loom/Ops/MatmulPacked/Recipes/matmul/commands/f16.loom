@@ -1,0 +1,41 @@
+// Copyright (C) 2026 Advanced Micro Devices, Inc. All rights reserved.
+// Licensed under the MIT License.
+
+// F16 activations and decoded weights, F32 accumulation, F16 result.
+// Row reduction and matrix contraction are separate command closures. A zero
+// row count disables its grid. Device guards always receive the original M.
+template.decl @hip.packed.f16.matrix_choice(%format: index, %n: index, %k: index, %m: index) -> (index, index)
+template.decl @hip.packed.f16.row_preference(%format: index, %n: index, %k: index, %m: index) -> (i1, i1, index)
+func.decl pure @hip_matmul_f16_prefill_min_rows() -> (index)
+command.decl @packed_matmul_f16_rows(%format: index, %n: index, %k: index,
+    %block_elements: index, %block_bytes: index, %packed_size: index, %table_size: index, %m: index)
+    launch(%parameters: buffer, %a: buffer, %b: buffer, %y: buffer)
+command.decl @packed_matmul_f16_prefill(%format: index, %n: index, %k: index,
+    %block_elements: index, %block_bytes: index, %packed_size: index,
+    %table_size: index, %m: index, %prefill_m: index)
+    launch(%parameters: buffer, %a: buffer, %b_root: buffer, %y: buffer)
+
+command.def public @packed_matmul_f16(%format: index, %n: index, %k: index,
+    %block_elements: index, %block_bytes: index, %packed_size: index,
+    %table_size: index, %m: index) launch(
+    %parameters: buffer, %a: buffer, %b_root: buffer, %y: buffer) {
+  %zero = index.constant 0 : index
+  %wmma_min_rows = func.call pure @hip_matmul_f16_prefill_min_rows() : () -> (index)
+  // The target cutoff keeps small batches on the same per-row reduction
+  // as a single row. Larger workloads keep the tiled schedules.
+  %tile_count, %choice = template.apply<@hip.packed.f16.matrix_choice>(%format, %n, %k, %m) : (index, index, index, index) -> (index, index)
+  %regular = index.cmp eq, %choice, %zero : index
+  %cutoff = scf.select %regular, %wmma_min_rows, %zero : index
+  %default_rows = index.cmp ult, %m, %cutoff : index
+  %has_single, %has_pair, %columns = template.apply<@hip.packed.f16.row_preference>(%format, %n, %k, %m) : (index, index, index, index) -> (i1, i1, index)
+  %explicit_row = index.cmp ne, %columns, %zero : index
+  %default_row_m = scf.select %default_rows, %m, %zero : index
+  %row_m = scf.select %explicit_row, %m, %default_row_m : index
+  %use_rows = index.cmp ne, %row_m, %zero : index
+  // Forward M to one path and zero to the other. Later tile choices consume
+  // the remaining prefill rows in the same way, so only one grid is active.
+  %prefill_m = scf.select %use_rows, %zero, %m : index
+  command.launch @packed_matmul_f16_rows[%format, %n, %k, %block_elements, %block_bytes, %packed_size, %table_size, %row_m](%parameters, %a, %b_root, %y) : [index, index, index, index, index, index, index, index](buffer, buffer, buffer, buffer)
+  command.launch @packed_matmul_f16_prefill[%format, %n, %k, %block_elements, %block_bytes, %packed_size, %table_size, %m, %prefill_m](%parameters, %a, %b_root, %y) : [index, index, index, index, index, index, index, index, index](buffer, buffer, buffer, buffer)
+  command.return
+}

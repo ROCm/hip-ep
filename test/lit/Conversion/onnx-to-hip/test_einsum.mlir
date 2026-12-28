@@ -199,6 +199,39 @@ module {
   // CHECK-SAME: tensor<4x5xf32>, tensor<5x1xf32>
   // CHECK: tensor.collapse_shape %{{.*}} : tensor<4x1xf32> into tensor<4xf32>
 
+  func.func @einsum_vecmat_free_group(%A: tensor<2x8xf32>, %B: tensor<2x8x3x4xf32>) -> tensor<2x3x4xf32> {
+    %Y = "onnx.Einsum"(%A, %B) {equation = "bk,bkvw->bvw"} : (tensor<2x8xf32>, tensor<2x8x3x4xf32>) -> tensor<2x3x4xf32>
+    return %Y : tensor<2x3x4xf32>
+  }
+
+  // CHECK-LABEL: func.func @einsum_vecmat_free_group
+  // CHECK-NOT: onnx.Einsum
+  // CHECK: hip.matmul
+  // CHECK-SAME: tensor<2x1x8xf32>, tensor<2x8x12xf32>
+  // CHECK-SAME: tensor<2x1x12xf32>
+
+  func.func @einsum_matvec_k_group(%A: tensor<2x3x4x5xf32>, %B: tensor<2x3x4x5x6xf32>) -> tensor<2x3x6xf32> {
+    %Y = "onnx.Einsum"(%A, %B) {equation = "bhkl,bhklv->bhv"} : (tensor<2x3x4x5xf32>, tensor<2x3x4x5x6xf32>) -> tensor<2x3x6xf32>
+    return %Y : tensor<2x3x6xf32>
+  }
+
+  // CHECK-LABEL: func.func @einsum_matvec_k_group
+  // CHECK-NOT: onnx.Einsum
+  // CHECK: hip.matmul
+  // CHECK-SAME: tensor<2x3x1x20xf32>, tensor<2x3x20x6xf32>
+  // CHECK-SAME: tensor<2x3x1x6xf32>
+
+  func.func @einsum_unbatched_vecmat(%A: tensor<8xf32>, %B: tensor<8x6xf32>) -> tensor<6xf32> {
+    %Y = "onnx.Einsum"(%A, %B) {equation = "k,kv->v"} : (tensor<8xf32>, tensor<8x6xf32>) -> tensor<6xf32>
+    return %Y : tensor<6xf32>
+  }
+
+  // CHECK-LABEL: func.func @einsum_unbatched_vecmat
+  // CHECK-NOT: onnx.Einsum
+  // CHECK: hip.matmul
+  // CHECK-SAME: tensor<1x8xf32>, tensor<8x6xf32>
+  // CHECK-SAME: tensor<1x6xf32>
+
   func.func @einsum_dot(%A: tensor<6xf16>, %B: tensor<6xf16>) -> tensor<f16> {
     %Y = "onnx.Einsum"(%A, %B) {equation = "i,i->"} : (tensor<6xf16>, tensor<6xf16>) -> tensor<f16>
     return %Y : tensor<f16>

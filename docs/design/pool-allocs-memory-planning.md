@@ -50,18 +50,83 @@ The default domain ID is zero and is omitted from textual IR. Additional domains
 → hip-materialize-host-scalars
 → hip-optimize-memrefs
 → hip-promote-strided-operands
+→ hip-winograd-guard-inputs
 → hip-resolve-memref-dims
 → CSE → canonicalize
 → hip-hoist-alloc-size-arith
 → hip-pool-allocs
+→ hip-resolve-pool-domain-conflicts
+→ hip-collect-pool-metadata
 → convert-bufferization-to-memref
 → CSE → canonicalize
 → hip-lower-allocs
 ```
 
+### Pool domains across outlined calls
+
+`hip-pool-allocs` numbers domains independently in each function. An outlined
+If or Loop body uses the caller's runtime pool array. Acquiring the same ID
+can overwrite a live capture or invalidate an earlier view if the pool grows.
+Scan switches to a separate array for its body and descendants.
+
+`PoolLifetimeAnalysis` tracks the caller's base and aliases at each call.
+Local packing and both domain passes follow `memref.distinct_objects`
+operand/result pairs independently: each result still aliases its input.
+The domain passes reject stored memref descriptors (including in helpers)
+because a later reload has no SSA edge to the original descriptor. They
+also reject unmodeled memref-producing uses of a pool or its aliases.
+
+New outlined operations implement `HipOutlinedCallOpInterface`: return every
+possible body from `getOutlinedCallees()` and report whether the driver switches
+pool arrays in `usesIsolatedPool()`. Ordinary direct calls use MLIR's
+`CallOpInterface` and inherit the active array. Indirect calls, unresolved
+callees, unmodeled function references and nested pool isolation are rejected.
+
+`hip-resolve-pool-domain-conflicts` preserves safe IDs and the entry's pool
+summary. For a conflict it chooses an ID legal at every call site and verifies
+the complete assignment before rewriting. Sizes and view offsets do not change.
+The first placement prefers capacity common to incoming paths, including
+fixed requests from earlier unconditional calls. To break ties, a second
+pass over the conflicts estimates retained capacity if all reachable bodies
+run. It sums the largest static request per ID separately for each entry
+point and runtime array. This lets alternating arms and sequential loops
+reuse an ID without assuming that an untaken arm or zero-trip loop paid
+for it. This is a greedy estimate, not a bound on dynamic sizes or peak
+GPU memory.
+Even one live view protects a whole domain, which can increase retained memory.
+Splitting a partially live caller domain is not implemented: it could also
+prevent reuse within the caller.
+
+Conflict resolution runs by default in the EP and compiler pipelines.
+For diagnosis only, set the EP provider option `resolve_pool_domain_conflicts=0`
+or pass `resolve-pool-domain-conflicts=false` to `--onnx-to-hip-pipeline` or
+`--hipdnn-pipeline`. This restores independent local planning and can produce
+incorrect results. The EP records the setting explicitly, including when
+resolution is enabled. It rejects cached artifacts and EPContext models if
+the setting is missing or differs from the session. Recompile legacy artifacts
+before loading them. A custom `HIPDNN_EP_PIPELINE` still controls its own pass
+list.
+
+`hip-verify-pool-domains` checks a plan without changing it. Base addresses
+used only in equality or inequality checks by allocation lowering remain live
+through those comparisons. Other pointer uses are treated as potential escapes.
+
+```sh
+hip-mlir-opt test/lit/Pipeline/if-pool-lifetime.mlir \
+  --onnx-to-hip-pipeline --hip-verify-pool-domains
+```
+
+On Linux, lit runs the CPU probe when `mlir-translate` and `clang` are
+available. Linux CI requires them via `--param=require_pool_domain_probe=1`.
+To run it directly, put those tools and `hip-mlir-opt` on `PATH`
+and run `python3 test/lit/Inputs/run_pool_domains.py`. The driver checks both the
+original overwrite and the corrected results using host-backed pools.
+
 ### Correctness and ABI preparation
 
-`hip-promote-strided-operands` materializes identity-layout temporaries for non-identity-layout DPS-input memrefs. Selecting by interface covers HIP and plugin runtime consumers without coupling the pass to a dialect or operation-name prefix. The pass must run before pooling so its temporaries become pool views.
+`hip-promote-strided-operands` materializes identity-layout temporaries for non-identity-layout DPS-input memrefs. Selecting by interface covers HIP and plugin runtime consumers without coupling the pass to a dialect or operation-name prefix. The pass must run before pooling so its temporaries become pool views. When a floating-point input may be dense at runtime, the copy runs under `scf.if` only when `hip.is_contiguous` fails, and the consumer reads `arith.select(dense, hip.contiguous_alias(source), temporary)`. This needs proof that the consumer does not write the source: one of the two buffers must be a local `memref.alloc` and the other a different buffer of known origin. A function argument read while writing another argument or a `hip.alloc_output` is always copied, because the caller may bind both to one buffer. So is an argument read by a guarded `hip.winograd_conv`, whose input must be pooled anyway. Liveness follows both arms through the view-like alias and the select view-flow model, so the source and the temporary each stay live through the consumer.
+
+`hip-winograd-guard-inputs` copies the input of a guarded `hip.winograd_conv` into a fresh entry-block allocation when the input is not already backed by one (a function argument, `hip.alloc_output`, a global, host scratch). It runs after promote-strided and before pooling, so the copy becomes a pool view and the kernel's guard-byte reads stay inside the pool slack described under [Compiler/runtime contract](#compilerruntime-contract).
 
 `hip-use-output-allocator` must run before pooling so returned buffers are rewritten to runtime-owned `hip.alloc_output` operations rather than absorbed into the transient pool. The production pipeline intentionally omits ownership-based buffer deallocation because every transient is pooled and outputs are runtime-owned. See [output-allocator-design.md](output-allocator-design.md).
 
@@ -223,13 +288,16 @@ A domain with no dynamic groups and a zero-byte static prefix emits no `hip.get_
 
 ## Empty and single-allocation functions
 
-- A function with no body blocks (`funcOp.empty()`) is left unchanged and emits no pool module attributes.
-- If the entry block has no used `memref.alloc` candidates—because it has no allocations or every allocation is unused—PoolAllocs emits zeroed legacy pool attributes and makes no IR replacement.
+- A function with no body blocks (`funcOp.empty()`) is left unchanged and records no pool attributes.
+- If the entry block has no used `memref.alloc` candidates—because it has no allocations or every allocation is unused—PoolAllocs records zeroed legacy pool attributes on the function and makes no IR replacement.
 - A single used allocation is still pooled. Leaving it to lower as an unsupported per-inference device allocation is not a valid fallback.
 
 ## Compiler/runtime contract
 
-PoolAllocs writes MLIR module attributes:
+PoolAllocs records these attributes on each function it plans. It is a per-function pass, which MLIR runs in parallel, so it must
+not write the module that sibling threads share. After conflict resolution, `hip-collect-pool-metadata` copies `@main_graph`'s attributes
+onto the module (dropping any that `@main_graph` lacks), and removes the per-function copies, so only the module copy reaches
+`generate-interface`:
 
 | Attribute | Meaning |
 |---|---|
@@ -240,7 +308,7 @@ PoolAllocs writes MLIR module attributes:
 | `hipdnn.pool_sizes` | Per-domain static prefixes |
 | `hipdnn.buffer_domains` | Domain ID for each pooled allocation |
 
-The pool attributes are MLIR code-generation inputs, not fields in `schemas/model_metadata.fbs`. `generate-interface` emits `hipdnn_ep_pool_init` only when all three legacy attributes are present and `hipdnn.pool_size > 0`. Dynamic contributions are handled by the size operands on `hip.get_pool` during `inference_compute`.
+The pool attributes are MLIR code-generation inputs, not fields in `schemas/model_metadata.fbs`. `generate-interface` emits `hipdnn_ep_pool_init` only when all three legacy attributes are present and `hipdnn.pool_size > 0`, and rejects a summary whose `hipdnn.buffer_count` differs from the number of `hipdnn.buffer_offsets` entries. At run time only `hipdnn.pool_size` is used (it sizes pool 0 eagerly); the count and offsets are stored, and their only reader, `hipdnn_ep_get_buffer_from_pool`, is never called. Dynamic contributions are handled by the size operands on `hip.get_pool` during `inference_compute`.
 
 Pool behavior is therefore carried by generated LLVM IR plus `RuntimeState`, not by the FlatBuffers metadata blob. The optional multi-domain attributes are diagnostic/code-generation metadata; runtime domain selection comes from each lowered `hip.get_pool` call's `domain_id`.
 
@@ -255,6 +323,8 @@ void *hipdnn_ep_get_pool_base(RuntimeState *state,
 The runtime maintains grow-on-demand arrays of pool bases and capacities. Domain 0 is initialized eagerly when it has a static prefix; higher domains allocate lazily on first use. A zero-byte request is promoted to one byte before calling HIP.
 
 When a domain grows, the runtime synchronizes the session stream, frees that domain's old buffer, allocates the new capacity, and leaves other domains untouched. Pools never shrink.
+
+Every pool allocation, in `hipdnn_ep_pool_init`, `hipdnn_ep_get_pool_base` and the Scan-body pool set, carries 256 bytes of slack before and after the usable range (`kPoolGuard`, through the `pool_alloc`/`pool_free` helpers in `lib/Runtime/hipdnn_ep_runtime_state.cpp`); the stored pool base points past the leading slack. The Winograd conv kernel reads up to 16 bytes around its input (see [winograd-conv.md](winograd-conv.md#guard-bytes)), so a buffer at either end of a pool must still have readable memory beyond it. Reads that land in a neighbouring buffer inside the pool are harmless because the kernel discards those columns. The slack costs 512 bytes per pool and keeps the base 256-byte aligned.
 
 `hipdnn_ep_get_buffer_from_pool(state, index)` remains the legacy domain-zero accessor for compile-time offsets. Multi-domain dynamic paths use `hipdnn_ep_get_pool_base`.
 
@@ -288,6 +358,27 @@ Every session-owned device transient goes through
   synchronization of `hipFree`, because the block can be handed to new work
   immediately.
 - If reserving the arena fails, the session runs without one.
+
+Allocations that live for the whole session and whose size comes from a
+memory budget rather than from the graph are allocated with `hipMalloc` /
+`hipFree` directly. Today these are the QMoE expert slot pools and resident
+expert tables (`real/qmoe_expert_cache.cpp`), sized from free device memory or
+`qmoe_expert_gpu_budget_mb` and charged to the process device budget. They are
+not transients, so they do not go through the transient arena. Resident tables
+stay allocated until `hipdnn_ep_state_cleanup`. Slot pools can shrink: when
+`hipdnn_ep_state_device_alloc` or `hipdnn_ep_state_reserve_device_bytes` fails,
+the cache frees the largest slot pool that the running QMoE does not use, the
+request is retried, and the pool is rebuilt smaller the next time one of its
+QMoEs runs.
+
+Required runtime allocations can also reclaim idle slot pools from other
+sessions on the same device. Requests larger than the entire process budget
+fail before reclaiming pools. On OOM, the ORT HIP allocator drains its idle
+device buffers and drops optional growth headroom for large requests before
+reclaiming expert pools. MatMulNBits uses session workspace for dequantization
+when the selected kernel needs it. The transient arena, optional grouped
+MatMulNBits scratch, and GEMM and MatMulNBits tuning workspace skip reclamation.
+Reclaim leaves the pinned host tables and upload pipeline in place.
 
 The arena is released in `hipdnn_ep_state_cleanup` after every transient and
 before the constants blob.
@@ -329,6 +420,20 @@ Small copy-filled integer buffers with an explicit readback also qualify when
 their aliases are bounded and their backend readers support mapped inputs. This
 avoids extra device-pool storage when early placement separates them from
 host-written buffers. Copies and payload accesses stay in their original order.
+
+A host load that may follow an async copy or HIP op on the slot becomes a
+synchronized `hip.readback_scalar`. A slot allocated inside a loop with such
+writers is preceded by `hip.stream_wait`: each iteration reuses the same slot,
+so its host accesses would otherwise race with the previous iteration's
+pending work. Loops include repetitive regions such as an `scf.for` body and
+`cf.br`/`cf.cond_br` cycles. Outlined `hip.loop` and `hip.scan` bodies,
+functions referenced inside a loop, and every function they reference, count
+as loop-local: they run once per iteration without waiting on the stream in
+between. For a slot allocated outside a loop that has such queued work, a host
+store inside the loop is preceded by `hip.stream_wait`, and a host load inside
+it becomes a readback when the slot has an async writer. A `memref.reshape` with a dynamic result that takes its shape from
+such a slot after an async write is also preceded by `hip.stream_wait`, because
+its lowering loads the extents on the host.
 
 All selected allocations in a function share one `hip.get_host_scratch` buffer. Their offsets are aligned to 64 bytes, independently of PoolAllocs' default 256-byte alignment.
 

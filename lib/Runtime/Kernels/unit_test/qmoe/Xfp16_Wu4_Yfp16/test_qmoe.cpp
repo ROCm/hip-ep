@@ -615,15 +615,18 @@ struct RuntimeState {
 extern "C" void *hipdnn_ep_state_get_stream(RuntimeState *state) {
   return state->stream;
 }
-extern "C" void *hipdnn_ep_state_get_qmoe_scratch(RuntimeState *state) {
+extern "C" void *hipdnn_ep_state_get_workspace(RuntimeState *state) {
   return state->scratch;
 }
-extern "C" int hipdnn_ep_state_ensure_qmoe_scratch(RuntimeState *state,
-                                                   size_t bytes) {
+extern "C" int hipdnn_ep_state_ensure_workspace(RuntimeState *state,
+                                              size_t bytes) {
   // A conservative arena is allocated before all complete calls. No timed
   // allocation or replacement is allowed through this narrow state service.
   state->scratch_requested = bytes;
   return bytes <= state->bytes ? 0 : -1;
+}
+extern "C" int hipdnn_ep_state_set_error_flag(RuntimeState *, int) {
+  return 0;
 }
 namespace hipdnn_ep_real {
 ZpUnpackCache::~ZpUnpackCache() {
@@ -660,12 +663,12 @@ const void *unpackForTest(ZpUnpackCache &cache, void *stream,
     cache.u8.emplace(packed, std::make_pair(dst, bytes));
   return dst;
 }
-const void *lookup_or_unpack_zp_u8(ZpUnpackCache &c, void *s, const void *p,
-                                   int n, int g) {
+const void *lookup_or_unpack_zp_u8(ZpUnpackCache &c, RuntimeState *, void *s,
+                                   const void *p, int n, int g) {
   return unpackForTest(c, s, p, n, g, false);
 }
-const void *lookup_or_unpack_zp_u8_2bit(ZpUnpackCache &c, void *s,
-                                        const void *p, int n, int g) {
+const void *lookup_or_unpack_zp_u8_2bit(ZpUnpackCache &c, RuntimeState *,
+                                        void *s, const void *p, int n, int g) {
   return unpackForTest(c, s, p, n, g, true);
 }
 } // namespace hipdnn_ep_real
@@ -675,7 +678,8 @@ int wrap_qmoe(RuntimeState *, const void *, const void *, const void *,
               const void *, const void *, const void *, const void *, void *,
               int64_t, int64_t, int64_t, int64_t, int64_t, int64_t, int64_t,
               int64_t, int64_t, float, float, float, int64_t, int64_t,
-              const void *, int64_t, float, float);
+              const void *, int64_t, float, float,
+              const hipdnn_qmoe_offload_t *);
 
 struct Case {
   int64_t m = 1, h = 128, inter = 128, experts = 8, topk = 2, gs = 32;
@@ -683,6 +687,7 @@ struct Case {
   std::string routing = "balanced";
   bool geglu = false;
   std::optional<bool> expect_geglu_fused;
+  bool check_fc_reuse = false;
   float alpha = 1.0f, beta = 0.0f,
         limit = std::numeric_limits<float>::infinity();
 };
@@ -1089,7 +1094,7 @@ static bool runCase(const Case &c, int iters, unsigned seed) {
         c.geglu ? HIPDNN_EP_QMOE_ACTIVATION_GEGLU
                 : HIPDNN_EP_QMOE_ACTIVATION_SWIGLU,
         c.alpha, c.beta, c.limit, c.normalize, 2, nullptr,
-        HIPDNN_EP_QMOE_ROUTING_SOFTMAX, 1.0f, 0.0f);
+        HIPDNN_EP_QMOE_ROUTING_SOFTMAX, 1.0f, 0.0f, nullptr);
     if (rc && !status)
       status = rc;
   };
@@ -1201,6 +1206,23 @@ static bool runCase(const Case &c, int iters, unsigned seed) {
   if (c.expect_geglu_fused && *c.expect_geglu_fused != (fusedCalls != 0)) {
     std::fprintf(stderr, "unexpected GeGLU dispatch for %s\n", shape.c_str());
     correct = false;
+  }
+  if (c.check_fc_reuse) {
+    // Simulate an intervening workspace user outside the timed section.
+    // Enqueue the overwrite and QMoE back-to-back, with no host fence.
+    HIP_CHECK(hipMemsetAsync(state.scratch, 0xff, state.bytes, state.stream));
+    launch(nullptr, 0);
+    HIP_CHECK(hipStreamSynchronize(state.stream));
+    verify(ref);
+
+    // For these shapes the entire request, including routing and decode
+    // scratch, fits below the old three FP16 outputs alone.
+    const size_t separate = rows * (3 * c.inter + c.h) * sizeof(uint16_t);
+    if (state.scratch_requested >= separate) {
+      std::fprintf(stderr, "%s: expected scratch below %zu bytes, got %zu\n",
+                   shape.c_str(), separate, state.scratch_requested);
+      correct = false;
+    }
   }
   const bool pass = passedTime(status, correct, ms);
   report("qmoe", shape,
@@ -1359,6 +1381,17 @@ int main(int argc, char **argv) {
         geglu.expect_geglu_fused = false;
         cases.push_back(geglu);
       }
+      // Force grouped prefill even at the largest fused burst cutoff. Test
+      // both FC1 (2 * inter) and FC2 (hidden) as the larger output.
+      for (int64_t inter : {128, 384}) {
+        Case c;
+        c.m = 65;
+        c.h = 512;
+        c.inter = inter;
+        c.topk = 4;
+        c.check_fc_reuse = true;
+        cases.push_back(c);
+      }
     }
     for (const Case &c : cases)
       validate(c);
@@ -1382,3 +1415,10 @@ int main(int argc, char **argv) {
 #define hip_qmoe_decode_geglu_supports_shape utGegluSupportsShape
 #define hip_qmoe_decode_geglu utGegluDecode
 #include "../../../../real/qmoe.cpp"
+int qmoe_expert_cache_run(RuntimeState *, const hipdnn_qmoe_offload_t *,
+                          int64_t,
+                          int (*)(void *, const void *const[6],
+                                  const QMoEExpertHook *),
+                          void *) {
+  return -1;
+}

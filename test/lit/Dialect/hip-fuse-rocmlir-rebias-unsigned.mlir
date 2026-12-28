@@ -116,17 +116,19 @@ func.func @main_graph(%ctx: !hip.context, %a: tensor<1x1x4x4xf32>,
 // A nearest resize and a transpose between the quantize and the conv. The
 // transpose is the conv kernel's input view: the dequantize that reads it is
 // dead once the conv is decomposed, so it does not keep the transpose outside.
-// The resize stays a HIP op.
+// The nearest resize behind the transpose is rebuilt inside the kernel, so the
+// kernel reads the small quantized tensor.
 
 // CHECK-LABEL: func.func @mlir_{{[a-z0-9_]+}}
-// CHECK-SAME: %{{[^:]*}}: tensor<1x2x4x4xi8>
+// CHECK-SAME: %{{[^:]*}}: tensor<1x2x2x2xi8>
+// CHECK: hip.expand
 // CHECK: hip.transpose(%{{.*}}) ins(%{{.*}} : tensor<1x2x4x4xi8>) outs(%{{.*}} : tensor<1x2x4x4xi8>)
 
 // CHECK-LABEL: func.func @main_graph
 // CHECK: %[[Q:.*]] = hip.quantize_linear{{.*}} zero_point(%{{.*}} : tensor<i8>) {{.*}} : tensor<1x2x2x2xi8>
-// CHECK: %[[R:.*]] = hip.resize(%{{.*}}) ins(%[[Q]] : tensor<1x2x2x2xi8>) outs(%{{.*}} : tensor<1x2x4x4xi8>)
+// CHECK-NOT: hip.resize
 // CHECK-NOT: hip.transpose
-// CHECK: hip.rocmlir(%{{.*}}) @mlir_{{[a-z0-9_]+}} ins(%[[R]],
+// CHECK: hip.rocmlir(%{{.*}}) @mlir_{{[a-z0-9_]+}} ins(%[[Q]],
 // CHECK-NOT: ui8
 func.func @main_graph(%ctx: !hip.context, %x: tensor<1x2x2x2xf32>)
     -> tensor<1x2x4x4xf32> {

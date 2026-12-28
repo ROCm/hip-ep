@@ -17,6 +17,8 @@
 
 #include <hip/hip_bf16.h>
 #include <hip/hip_fp16.h>
+#include "hip_qdq_io.h"
+
 #include <hip/hip_runtime.h>
 #include <cstdint>
 #include <cstdio>
@@ -57,14 +59,44 @@ template <> struct InstanceNormTraits<double> {
   __device__ static inline Compute rsqrt_fn(Compute v) { return rsqrt(v); }
 };
 
-template <typename T>
-__global__ void hip_instance_norm_kernel(const T *__restrict__ input,
-                                         const T *__restrict__ scale,
-                                         const T *__restrict__ bias,
-                                         T *__restrict__ output, int64_t outer,
-                                         int64_t channels, int64_t spatial,
-                                         float epsilon) {
+// Quantized codes are normalized in fp32; the codes themselves go through
+// InstanceNormIo.
+struct InstanceNormQuantizedMath {
+  using Compute = float;
+  __device__ static inline Compute rsqrt_fn(Compute v) { return rsqrtf(v); }
+};
+template <> struct InstanceNormTraits<int8_t> : InstanceNormQuantizedMath {};
+template <> struct InstanceNormTraits<uint8_t> : InstanceNormQuantizedMath {};
+template <> struct InstanceNormTraits<int16_t> : InstanceNormQuantizedMath {};
+template <> struct InstanceNormTraits<uint16_t> : InstanceNormQuantizedMath {};
+
+// Element I/O of the tensor: the conversions of InstanceNormTraits for the
+// float types, dequantize / quantize for 8- and 16-bit codes (hip_qdq_io.h).
+template <typename T> struct InstanceNormIo {
+  using Params = HipNoQdqIo;
+  using A = typename InstanceNormTraits<T>::Compute;
+  __device__ static inline A load(T v, const Params &) {
+    return InstanceNormTraits<T>::load(v);
+  }
+  __device__ static inline T store(A v, const Params &) {
+    return InstanceNormTraits<T>::store(v);
+  }
+};
+template <> struct InstanceNormIo<int8_t> : HipKernelIo<int8_t> {};
+template <> struct InstanceNormIo<uint8_t> : HipKernelIo<uint8_t> {};
+template <> struct InstanceNormIo<int16_t> : HipKernelIo<int16_t> {};
+template <> struct InstanceNormIo<uint16_t> : HipKernelIo<uint16_t> {};
+
+// T is the element type of the tensor, P of scale and bias: the same type
+// for a float tensor, fp32 for quantized codes.
+template <typename T, typename P>
+__global__ void hip_instance_norm_kernel(
+    const T *__restrict__ input, const P *__restrict__ scale,
+    const P *__restrict__ bias, T *__restrict__ output, int64_t outer,
+    int64_t channels, int64_t spatial, float epsilon,
+    typename InstanceNormIo<T>::Params io) {
   using Tr = InstanceNormTraits<T>;
+  using Io = InstanceNormIo<T>;
   using Compute = typename Tr::Compute;
 
   int64_t row = blockIdx.x;
@@ -84,7 +116,7 @@ __global__ void hip_instance_norm_kernel(const T *__restrict__ input,
   Compute local_m2 = Compute(0);
   int64_t local_count = 0;
   for (int64_t i = threadIdx.x; i < spatial; i += blockDim.x) {
-    Compute value = Tr::load(x_row[i]);
+    Compute value = Io::load(x_row[i], io);
     ++local_count;
     Compute delta = value - local_mean;
     local_mean += delta / static_cast<Compute>(local_count);
@@ -128,11 +160,11 @@ __global__ void hip_instance_norm_kernel(const T *__restrict__ input,
 
   Compute mean = s_mean[0];
   Compute inv_std = s_inv_std;
-  Compute s = Tr::load(scale[channel]);
-  Compute b = Tr::load(bias[channel]);
+  Compute s = static_cast<Compute>(InstanceNormTraits<P>::load(scale[channel]));
+  Compute b = static_cast<Compute>(InstanceNormTraits<P>::load(bias[channel]));
   for (int64_t i = threadIdx.x; i < spatial; i += blockDim.x) {
-    Compute v = Tr::load(x_row[i]);
-    y_row[i] = Tr::store((v - mean) * inv_std * s + b);
+    Compute v = Io::load(x_row[i], io);
+    y_row[i] = Io::store((v - mean) * inv_std * s + b, io);
   }
 }
 
@@ -157,33 +189,34 @@ extern "C" int hip_instance_norm(void *stream, const void *input,
       hip_dtype, (long long)n, (long long)c, (long long)spatial, epsilon);
 
   if (hip_dtype == HIP_DTYPE_FLOAT16) {
-    hipLaunchKernelGGL(HIP_KERNEL_NAME(hip_instance_norm_kernel<__half>), grid,
+    hipLaunchKernelGGL(HIP_KERNEL_NAME(hip_instance_norm_kernel<__half, __half>), grid,
                        block, 0, hip_stream, static_cast<const __half *>(input),
                        static_cast<const __half *>(scale),
                        static_cast<const __half *>(bias),
                        static_cast<__half *>(output), outer, c, spatial,
-                       epsilon);
+                       epsilon, HipNoQdqIo{});
   } else if (hip_dtype == HIP_DTYPE_BFLOAT16) {
     hipLaunchKernelGGL(
-        HIP_KERNEL_NAME(hip_instance_norm_kernel<__hip_bfloat16>), grid, block,
+        HIP_KERNEL_NAME(hip_instance_norm_kernel<__hip_bfloat16, __hip_bfloat16>), grid, block,
         0, hip_stream, static_cast<const __hip_bfloat16 *>(input),
         static_cast<const __hip_bfloat16 *>(scale),
         static_cast<const __hip_bfloat16 *>(bias),
-        static_cast<__hip_bfloat16 *>(output), outer, c, spatial, epsilon);
+        static_cast<__hip_bfloat16 *>(output), outer, c, spatial, epsilon,
+        HipNoQdqIo{});
   } else if (hip_dtype == HIP_DTYPE_FLOAT32) {
-    hipLaunchKernelGGL(HIP_KERNEL_NAME(hip_instance_norm_kernel<float>), grid,
+    hipLaunchKernelGGL(HIP_KERNEL_NAME(hip_instance_norm_kernel<float, float>), grid,
                        block, 0, hip_stream, static_cast<const float *>(input),
                        static_cast<const float *>(scale),
                        static_cast<const float *>(bias),
                        static_cast<float *>(output), outer, c, spatial,
-                       epsilon);
+                       epsilon, HipNoQdqIo{});
   } else if (hip_dtype == HIP_DTYPE_FLOAT64) {
-    hipLaunchKernelGGL(HIP_KERNEL_NAME(hip_instance_norm_kernel<double>), grid,
+    hipLaunchKernelGGL(HIP_KERNEL_NAME(hip_instance_norm_kernel<double, double>), grid,
                        block, 0, hip_stream, static_cast<const double *>(input),
                        static_cast<const double *>(scale),
                        static_cast<const double *>(bias),
                        static_cast<double *>(output), outer, c, spatial,
-                       epsilon);
+                       epsilon, HipNoQdqIo{});
   } else {
     fprintf(stderr, "[custom_kernels] hip_instance_norm: unsupported dtype=%d\n",
             hip_dtype);
@@ -195,5 +228,45 @@ extern "C" int hip_instance_norm(void *stream, const void *input,
     fprintf(stderr, "[custom_kernels] hip_instance_norm launch failed: %s\n",
             hipGetErrorString(err));
   }
+  return static_cast<int>(err);
+}
+
+// The same with quantized I/O: `input` and `output` hold codes of hip_dtype,
+// `scale` and `bias` are fp32.
+extern "C" int hip_instance_norm_qdq(void *stream, const void *input,
+                                     const void *scale, const void *bias,
+                                     void *output, int64_t n, int64_t c,
+                                     int64_t spatial, float epsilon,
+                                     int hip_dtype, const hip_qdq_io_t *io) {
+  if (!io || !(io->in_scale > 0.0f) || !(io->out_scale > 0.0f))
+    return -1;
+  if (n <= 0 || c <= 0 || spatial <= 0)
+    return 0;
+  hipStream_t hip_stream = static_cast<hipStream_t>(stream);
+  int64_t outer = n * c;
+  dim3 grid(static_cast<unsigned int>(outer));
+  dim3 block(kInstanceNormBlockSize);
+  (void)hipGetLastError();
+  int rc = hip_qdq_dispatch(hip_dtype, [&](auto tag) {
+    using T = typename decltype(tag)::type;
+    hipLaunchKernelGGL(HIP_KERNEL_NAME(hip_instance_norm_kernel<T, float>),
+                       grid, block, 0, hip_stream,
+                       static_cast<const T *>(input),
+                       static_cast<const float *>(scale),
+                       static_cast<const float *>(bias),
+                       static_cast<T *>(output), outer, c, spatial, epsilon,
+                       *io);
+    return 0;
+  });
+  if (rc != 0) {
+    fprintf(stderr,
+            "[custom_kernels] hip_instance_norm_qdq: unsupported dtype=%d\n",
+            hip_dtype);
+    return -1;
+  }
+  hipError_t err = hipGetLastError();
+  if (err != hipSuccess)
+    fprintf(stderr, "[custom_kernels] hip_instance_norm_qdq launch failed: %s\n",
+            hipGetErrorString(err));
   return static_cast<int>(err);
 }

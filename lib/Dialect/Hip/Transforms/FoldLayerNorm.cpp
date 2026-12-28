@@ -202,6 +202,22 @@ bool sameContext(Operation *op, Value ctx) {
   return op && op->getNumOperands() > 0 && op->getOperand(0) == ctx;
 }
 
+/// True when \p cast widens an f16/f32 tensor to a wider floating-point type
+/// (f16 -> f32/f64 or f32 -> f64), as mixed-precision LayerNorm exports do
+/// around the variance and division step.
+bool isWideningFloatCast(mlir::hip::CastOp cast) {
+  auto inType =
+      mlir::dyn_cast<mlir::RankedTensorType>(cast.getInput().getType());
+  auto outType =
+      mlir::dyn_cast<mlir::RankedTensorType>(cast->getResult(0).getType());
+  if (!inType || !outType)
+    return false;
+  auto inElem = mlir::dyn_cast<mlir::FloatType>(inType.getElementType());
+  auto outElem = mlir::dyn_cast<mlir::FloatType>(outType.getElementType());
+  return inElem && outElem && (inElem.isF16() || inElem.isF32()) &&
+         outElem.getWidth() > inElem.getWidth();
+}
+
 std::optional<double> integerScalar(Value v) {
   auto constant =
       mlir::dyn_cast_or_null<mlir::hip::ConstantOp>(v.getDefiningOp());
@@ -457,6 +473,16 @@ mlir::LogicalResult fuseLayerNorm(Operation *root, Value rawD, Value rawA,
                                   mlir::PatternRewriter &rewriter) {
   Value ctx = root->getOperand(0);
   Value dCompute = definingCompute(rawD, chain, seen);
+  Value dVar = dCompute;
+  bool widened = false;
+  if (auto widen =
+          mlir::dyn_cast_or_null<mlir::hip::CastOp>(dCompute.getDefiningOp())) {
+    if (sameContext(widen, ctx) && isWideningFloatCast(widen)) {
+      widened = true;
+      keep(chain, seen, widen);
+      dCompute = definingCompute(widen.getInput(), chain, seen);
+    }
+  }
   auto sub = mlir::dyn_cast_or_null<mlir::hip::SubOp>(dCompute.getDefiningOp());
   if (!sub || !sameContext(sub, ctx))
     return rewriter.notifyMatchFailure(root, "numerator not Sub");
@@ -509,11 +535,11 @@ mlir::LogicalResult fuseLayerNorm(Operation *root, Value rawD, Value rawA,
   Operation *sqOp = sqCompute.getDefiningOp();
   bool isSquare = false;
   if (auto mul = mlir::dyn_cast_or_null<mlir::hip::MulOp>(sqOp))
-    isSquare = definingCompute(mul.getLhs(), chain, seen) == dCompute &&
-               definingCompute(mul.getRhs(), chain, seen) == dCompute &&
+    isSquare = definingCompute(mul.getLhs(), chain, seen) == dVar &&
+               definingCompute(mul.getRhs(), chain, seen) == dVar &&
                sameContext(mul, ctx);
   else if (auto pow = mlir::dyn_cast_or_null<mlir::hip::PowOp>(sqOp))
-    isSquare = definingCompute(pow.getInput(), chain, seen) == dCompute &&
+    isSquare = definingCompute(pow.getInput(), chain, seen) == dVar &&
                pow.getExponent().convertToDouble() == 2.0 &&
                sameContext(pow, ctx);
   if (!isSquare || meanAxis(varOp, sqVisible, rank) != axis)
@@ -557,6 +583,23 @@ mlir::LogicalResult fuseLayerNorm(Operation *root, Value rawD, Value rawA,
     }
     return user;
   };
+
+  if (widened) {
+    Operation *user = nextAffine(n);
+    auto narrow = mlir::dyn_cast_or_null<mlir::hip::CastOp>(user);
+    if (!narrow || !sameContext(narrow, ctx))
+      return rewriter.notifyMatchFailure(
+          root, "widened norm result not cast back to x type");
+    auto [narrowProduced, narrowN] = producedOf(narrow);
+    if (narrowN.getType() != xType)
+      return rewriter.notifyMatchFailure(
+          root, "widened norm result not cast back to x type");
+    last = narrowProduced;
+    keepRestore(narrowProduced);
+    n = narrowN;
+    normCompute = narrow->getResult(0);
+    keep(chain, seen, narrow);
+  }
 
   if (Operation *user = nextAffine(n)) {
     if (auto mul = mlir::dyn_cast<mlir::hip::MulOp>(user)) {
@@ -750,6 +793,16 @@ struct LayerNormMulFusion : public mlir::OpRewritePattern<mlir::hip::MulOp> {
         dCompute = collapse.getSrc();
       if (auto expand = dCompute.getDefiningOp<mlir::tensor::ExpandShapeOp>())
         dCompute = expand.getSrc();
+      if (auto widen = dCompute.getDefiningOp<mlir::hip::CastOp>())
+        if (isWideningFloatCast(widen)) {
+          dCompute = widen.getInput();
+          if (auto collapse =
+                  dCompute.getDefiningOp<mlir::tensor::CollapseShapeOp>())
+            dCompute = collapse.getSrc();
+          if (auto expand =
+                  dCompute.getDefiningOp<mlir::tensor::ExpandShapeOp>())
+            dCompute = expand.getSrc();
+        }
       if (!mlir::isa_and_nonnull<mlir::hip::SubOp>(dCompute.getDefiningOp()))
         continue;
       llvm::SmallVector<Operation *> chain;

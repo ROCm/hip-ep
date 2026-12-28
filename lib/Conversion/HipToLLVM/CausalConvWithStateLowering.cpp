@@ -115,8 +115,7 @@ struct CausalConvWithStateOpLowering
       activationEnum = 1;
     Value activationVal = createI64Const(activationEnum);
 
-    unsigned elemSizeBytes =
-        inputType.getElementType().getIntOrFloatBitWidth() / 8;
+    unsigned elemSizeBytes = getElementSizeBytes(inputType.getElementType());
     Value elemSizeVal = createI64Const(elemSizeBytes);
 
     Value channelsLastVal = createI64Const(channelsLast ? 1 : 0);

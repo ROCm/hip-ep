@@ -13,7 +13,9 @@ tables:
     Ceil  : f16, f32             (bit-exact; result is integral)
     Round : f16, f32             (bit-exact; ONNX ties-to-even)
     Atan  : f16, f32             (fp16 ~1e-3, fp32 ~1e-5)
-    Floor : f16, f32             (bit-exact; result is integral)
+    Floor : f16, f32             (bit-exact; result is integral). Integer types
+            are a copy at runtime, but ONNX Floor has no integer type, so
+            test/runtime/test_floor_runtime.cpp covers them.
     Log   : f16, f32             (positive inputs only; fp16 ~1e-3, fp32 ~1e-6)
 
 Each op is checked at a small smoke shape plus a llama-style [1, S, 4096]

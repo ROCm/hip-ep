@@ -4,6 +4,7 @@
  */
 
 #include "HipToLLVMUtils.h"
+#include <type_traits>
 
 #include "mlir/IR/SymbolTable.h"
 
@@ -235,21 +236,37 @@ struct ReduceOpLowering : public ConvertOpToLLVMPattern<OpTy> {
       innerSizeVal = innerSizeAfter(axis);
     }
 
-    SmallVector<Type, 11> paramTypes = {ptrType, ptrType, ptrType, ptrType,
+    SmallVector<Type, 16> paramTypes = {ptrType, ptrType, ptrType, ptrType,
                                         i64Type, i64Type, i64Type, i64Type,
                                         i64Type, i64Type, i64Type};
+    // A sum or a mean with quantized I/O goes to one entry for both, which
+    // takes the reduction (0 sum, 1 mean) and the four of appendQdqIoArgs
+    // behind the arguments every reduction has. The verifier holds the codes
+    // to one 8- or 16-bit type.
+    std::optional<QdqIo> qdqIo = getQdqIo(op.getOperation());
+    if (qdqIo && !std::is_same_v<OpTy, ReduceSumOp> &&
+        !std::is_same_v<OpTy, ReduceMeanOp>)
+      return rewriter.notifyMatchFailure(
+          op, "this reduction has no kernel with quantized I/O");
 
-    FailureOr<LLVM::LLVMFuncOp> funcOp =
-        LLVM::lookupOrCreateFn(rewriter, module, funcName, paramTypes, i32Type);
-    if (failed(funcOp))
-      return failure();
-
-    SmallVector<Value, 11> args = {statePtr,        dataPtr,
+    SmallVector<Value, 16> args = {statePtr,        dataPtr,
                                    axesPtr,         outputPtr,
                                    dataNumElements, outputNumElements,
                                    axesNumElements, dataTypeVal,
                                    keepdimsVal,     noopWithEmptyAxesVal,
                                    innerSizeVal};
+    if (qdqIo) {
+      paramTypes.push_back(i64Type);
+      args.push_back(
+          createI64Const(std::is_same_v<OpTy, ReduceMeanOp> ? 1 : 0));
+      appendQdqIoArgs(*qdqIo, rewriter, loc, paramTypes, args);
+    }
+
+    FailureOr<LLVM::LLVMFuncOp> funcOp = LLVM::lookupOrCreateFn(
+        rewriter, module, qdqIo ? kWrapReduceQdq : funcName, paramTypes,
+        i32Type);
+    if (failed(funcOp))
+      return failure();
 
     LLVM::CallOp::create(rewriter, loc, *funcOp, args);
     rewriter.eraseOp(op);

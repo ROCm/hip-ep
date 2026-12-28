@@ -22,6 +22,7 @@
 #   config.hip_build_mode  — "Debug" or "Release" (resolved at runtime for VS)
 
 import os
+import shutil
 import sys
 import lit.formats
 import lit.llvm
@@ -81,6 +82,17 @@ if not hip_tools_dirs:
 
 llvm_config.with_environment("PATH", hip_tools_dirs, append_path=True)
 
+# The CPU probe compiles the actual LLVM lowering and executes it on the host.
+# Keep the IR checks available in builds without the host tools.
+probe_path = os.pathsep.join([config.llvm_tools_dir, config.environment["PATH"]])
+if sys.platform.startswith("linux") and all(
+    shutil.which(tool, path=probe_path) for tool in ("mlir-translate", "clang")
+):
+    config.available_features.add("pool-domain-probe")
+    config.substitutions.append(("%{pool_probe_path}", probe_path))
+elif lit_config.params.get("require_pool_domain_probe") == "1":
+    lit_config.fatal("pool-domain-probe requires Linux, mlir-translate and clang")
+
 tools = [
     "hip-mlir-opt",
     "hip-compiler",
@@ -101,8 +113,24 @@ config.substitutions.append(("%python", sys.executable))
 if getattr(config, "hip_static_plugins", False):
     config.available_features.add("hip_static_plugins")
 
+# The passes that need rocMLIR (ENABLE_ROCMLIRTRITON), such as
+# tosa-attention-to-rock.
+if getattr(config, "hip_rocmlir", False):
+    config.available_features.add("hip_rocmlir")
+
+# The Loom compiler backend (HIP_EP_ENABLE_LOOM) and its toolchain package.
+if getattr(config, "hip_loom", False):
+    config.available_features.add("hip_loom")
+    # A processor the package compiles for (its first target).
+    config.substitutions.append(("%loom_processor", config.hip_loom_processor))
+
 # What llama.cpp's ggml path builds (HIPDNN_EP_BUILD_GGML): its tests, and the
 # tools they read the compiled code and the ggml analyses with.
+# The native PyTorch frontend (HIPDNN_EP_BUILD_PYTORCH): hip-mlir-opt then
+# carries the Torch dialect and convert-torch-to-hip.
+if getattr(config, "hip_pytorch", False):
+    config.available_features.add("hip_pytorch")
+
 if getattr(config, "hip_ggml", False):
     config.available_features.add("hip_ggml")
     llvm_config.add_tool_substitutions(

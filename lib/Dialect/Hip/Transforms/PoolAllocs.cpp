@@ -13,7 +13,8 @@
 // dyn-operand defs sit above the earliest alloc) is bit-identical to the
 // pre-multi-domain output: one hip.get_pool, one set of views, the legacy
 // `hipdnn.pool_size` / `hipdnn.buffer_count` / `hipdnn.buffer_offsets`
-// module attributes only.
+// attributes only. They are recorded on the function;
+// hip-collect-pool-metadata copies @main_graph's to the module.
 //
 // Multi-domain output emerges only when some alloc's dyn-operand chain comes
 // from values defined BELOW an earlier pooled alloc — typically a
@@ -48,7 +49,6 @@
 #include "hip/Dialect/Hip/Transforms/Passes.h"
 
 #include "mlir/Dialect/Arith/IR/Arith.h"
-#include "mlir/Dialect/Arith/Transforms/BufferViewFlowOpInterfaceImpl.h"
 #include "mlir/Dialect/Func/IR/FuncOps.h"
 #include "mlir/Dialect/MemRef/IR/MemRef.h"
 
@@ -679,7 +679,7 @@ struct PoolAllocsPass : public impl::PoolAllocsPassBase<PoolAllocsPass> {
 
   void getDependentDialects(DialectRegistry &registry) const override {
     registry.insert<arith::ArithDialect, memref::MemRefDialect>();
-    arith::registerBufferViewFlowOpInterfaceExternalModels(registry);
+    registerBufferViewFlowModels(registry);
   }
 
   void runOnOperation() override;
@@ -749,16 +749,14 @@ void PoolAllocsPass::runOnOperation() {
   // size) and keeps it on the RuntimeState-managed pool instead of an
   // undefined per-call malloc.
   if (allInfos.empty()) {
-    // Still emit zeroed pool metadata so downstream consumers
-    // (GenerateInterface) see the attributes regardless of input shape — a
-    // missing attribute would crash the metadata reader, while a zeroed one
-    // is a well-defined "no pool".
-    ModuleOp moduleOp = funcOp->getParentOfType<ModuleOp>();
+    // Still record zeroed pool metadata on this function, so the summary that
+    // hip-collect-pool-metadata copies to the module is a well-defined "no
+    // pool" rather than missing.
     OpBuilder zeroBuilder(funcOp.getContext());
-    moduleOp->setAttr("hipdnn.pool_size", zeroBuilder.getI64IntegerAttr(0));
-    moduleOp->setAttr("hipdnn.buffer_count", zeroBuilder.getI64IntegerAttr(0));
-    moduleOp->setAttr("hipdnn.buffer_offsets",
-                      zeroBuilder.getArrayAttr(SmallVector<Attribute>{}));
+    funcOp->setAttr("hipdnn.pool_size", zeroBuilder.getI64IntegerAttr(0));
+    funcOp->setAttr("hipdnn.buffer_count", zeroBuilder.getI64IntegerAttr(0));
+    funcOp->setAttr("hipdnn.buffer_offsets",
+                    zeroBuilder.getArrayAttr(SmallVector<Attribute>{}));
     return;
   }
 
@@ -1177,7 +1175,11 @@ void PoolAllocsPass::runOnOperation() {
   for (auto op : orphanedDeallocs)
     op.erase();
 
-  // ----- Module metadata for GenerateInterface -------------------------
+  // ----- Pool metadata for GenerateInterface ---------------------------
+  //
+  // Recorded on this function: a function pass may not write the module,
+  // which sibling threads share. hip-collect-pool-metadata copies
+  // @main_graph's summary onto the module afterwards.
   //
   // Layout:
   //
@@ -1193,34 +1195,33 @@ void PoolAllocsPass::runOnOperation() {
   //     hipdnn.domain_count   = i64
   //     hipdnn.pool_sizes     = array<i64>    // per-domain static prefix
   //     hipdnn.buffer_domains = array<i64>    // per-buffer domain id
-  ModuleOp moduleOp = funcOp->getParentOfType<ModuleOp>();
   MLIRContext *mlirCtx = funcOp.getContext();
   int64_t legacyPoolSize =
       domainPoolStaticSizes.empty() ? 0 : domainPoolStaticSizes[0];
-  moduleOp->setAttr("hipdnn.pool_size",
-                    builder.getI64IntegerAttr(legacyPoolSize));
-  moduleOp->setAttr("hipdnn.buffer_count",
-                    builder.getI64IntegerAttr((int64_t)allInfos.size()));
+  funcOp->setAttr("hipdnn.pool_size",
+                  builder.getI64IntegerAttr(legacyPoolSize));
+  funcOp->setAttr("hipdnn.buffer_count",
+                  builder.getI64IntegerAttr((int64_t)allInfos.size()));
   SmallVector<Attribute> offsetAttrs;
   for (int64_t off : bufferOffsets)
     offsetAttrs.push_back(builder.getI64IntegerAttr(off));
-  moduleOp->setAttr("hipdnn.buffer_offsets",
-                    ArrayAttr::get(mlirCtx, offsetAttrs));
+  funcOp->setAttr("hipdnn.buffer_offsets",
+                  ArrayAttr::get(mlirCtx, offsetAttrs));
 
   if (domains.size() > 1) {
-    moduleOp->setAttr(
+    funcOp->setAttr(
         "hipdnn.domain_count",
         builder.getI64IntegerAttr(static_cast<int64_t>(domains.size())));
     SmallVector<Attribute> poolSizeAttrs;
     for (int64_t s : domainPoolStaticSizes)
       poolSizeAttrs.push_back(builder.getI64IntegerAttr(s));
-    moduleOp->setAttr("hipdnn.pool_sizes",
-                      ArrayAttr::get(mlirCtx, poolSizeAttrs));
+    funcOp->setAttr("hipdnn.pool_sizes",
+                    ArrayAttr::get(mlirCtx, poolSizeAttrs));
     SmallVector<Attribute> domainAttrs;
     for (unsigned d : bufferDomains)
       domainAttrs.push_back(builder.getI64IntegerAttr(static_cast<int64_t>(d)));
-    moduleOp->setAttr("hipdnn.buffer_domains",
-                      ArrayAttr::get(mlirCtx, domainAttrs));
+    funcOp->setAttr("hipdnn.buffer_domains",
+                    ArrayAttr::get(mlirCtx, domainAttrs));
   }
 }
 

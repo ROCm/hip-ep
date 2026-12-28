@@ -1,0 +1,200 @@
+// Copyright (C) 2026 Advanced Micro Devices, Inc. All rights reserved.
+// Licensed under the MIT License.
+
+// Ternary and FP4 storage decoders for the registered GGML layouts.
+// Each helper reads a complete caller-supplied block and returns one F32 weight or its fields.
+// The caller provides an in-range element index and validated block and table extents.
+// These helpers allocate no storage and contain no barriers or output stores.
+// The contraction owns any later F16 operand rounding and accumulation order.
+config.decl @gguf.table.kvalues_fp4 : index
+func.decl @hip_u8(%s: index, %b: view<[%s]xi8>, %i: index) -> (index)
+func.decl @hip_f16(%s: index, %b: view<[%s]xi8>, %i: index) -> (f32)
+func.decl @hip_f32_bits(index) -> (f32)
+func.decl @hip_float(index) -> (f32)
+func.decl @hip_signed_byte(index) -> (index)
+func.decl @hip_bits(index, index, index) -> (index)
+
+// TQ1_0 stores 256 weights in 54 bytes: 48 main bytes, four tail bytes, then F16 d.
+// The first 32 main bytes each encode five values, followed by sixteen more five-value bytes.
+// Each tail byte encodes four values. Output order follows GGML's groups of 32, 16 and 4 lanes.
+// Select the byte and ternary digit for e, then multiply the byte by 3^digit modulo 256.
+// Recover q = floor(3*wrapped_byte/256) - 1, which lies in -1..1.
+// Return F32(q) * F32(d). The byte wrap is part of the format's decoding rule.
+func.def public inline @hip_decode_tq1_0(%s: index, %b: view<[%s]xi8>, %e: index) -> (f32) {
+  %c0 = index.constant 0 : index
+  %c1 = index.constant 1 : index
+  %c2 = index.constant 2 : index
+  %c3 = index.constant 3 : index
+  %c4 = index.constant 4 : index
+  %c8 = index.constant 8 : index
+  %c9 = index.constant 9 : index
+  %c16 = index.constant 16 : index
+  %c27 = index.constant 27 : index
+  %c32 = index.constant 32 : index
+  %c48 = index.constant 48 : index
+  %c52 = index.constant 52 : index
+  %c81 = index.constant 81 : index
+  %c160 = index.constant 160 : index
+  %c240 = index.constant 240 : index
+  %c255 = index.constant 255 : index
+  %first = index.cmp ult, %e, %c160 : index
+  %qi, %digit = scf.if %first -> (index, index) {
+    %i = index.rem %e, %c32 : index
+    %d = index.div %e, %c32 : index
+    scf.yield %i, %d : index, index
+  } else {
+    %second = index.cmp ult, %e, %c240 : index
+    %i, %d = scf.if %second -> (index, index) {
+      %relative = index.sub %e, %c160 : index
+      %lane = index.rem %relative, %c16 : index
+      %i = index.add %lane, %c32 : index
+      %d = index.div %relative, %c16 : index
+      scf.yield %i, %d : index, index
+    } else {
+      %relative = index.sub %e, %c240 : index
+      %lane = index.rem %relative, %c4 : index
+      %i = index.add %lane, %c48 : index
+      %d = index.div %relative, %c4 : index
+      scf.yield %i, %d : index, index
+    }
+    scf.yield %i, %d : index, index
+  }
+  %is0 = index.cmp eq, %digit, %c0 : index
+  %is1 = index.cmp eq, %digit, %c1 : index
+  %is2 = index.cmp eq, %digit, %c2 : index
+  %is3 = index.cmp eq, %digit, %c3 : index
+  %p3 = scf.select %is3, %c27, %c81 : index
+  %p2 = scf.select %is2, %c9, %p3 : index
+  %p1 = scf.select %is1, %c3, %p2 : index
+  %power = scf.select %is0, %c1, %p1 : index
+  %raw = func.call @hip_u8(%s, %b, %qi) : (index, view<[%s]xi8>, index) -> (index)
+  %product = index.mul %raw, %power : index
+  %wrapped = index.andi %product, %c255 : index
+  %times3 = index.mul %wrapped, %c3 : index
+  %digit_value = index.shrui %times3, %c8 : index
+  %q = index.sub %digit_value, %c1 : index
+  %qf = func.call @hip_float(%q) : (index) -> (f32)
+  %d = func.call @hip_f16(%s, %b, %c52) : (index, view<[%s]xi8>, index) -> (f32)
+  %result = scalar.mulf %qf, %d : f32
+  func.return %result : f32
+}
+
+// TQ2_0 stores 256 weights in 66 bytes: 64 code bytes followed by F16 d.
+// Each 32-byte group holds four 32-value bit planes; each plane contributes two bits per element.
+// Read the selected two-bit field, subtract one, and multiply by d in F32.
+// Code 3 decodes to 2*d; this helper does not validate whether a quantizer emits that code.
+func.def public inline @hip_decode_tq2_0(%s: index, %b: view<[%s]xi8>, %e: index) -> (f32) {
+  %c1 = index.constant 1 : index
+  %c2 = index.constant 2 : index
+  %c3 = index.constant 3 : index
+  %c32 = index.constant 32 : index
+  %c64 = index.constant 64 : index
+  %c128 = index.constant 128 : index
+  %part = index.div %e, %c128 : index
+  %lane = index.rem %e, %c32 : index
+  %qi = index.madd %part, %c32, %lane : index
+  %within = index.rem %e, %c128 : index
+  %plane = index.div %within, %c32 : index
+  %shift = index.mul %plane, %c2 : index
+  %raw = func.call @hip_u8(%s, %b, %qi) : (index, view<[%s]xi8>, index) -> (index)
+  %code = func.call @hip_bits(%raw, %shift, %c3) : (index, index, index) -> (index)
+  %q = index.sub %code, %c1 : index
+  %qf = func.call @hip_float(%q) : (index) -> (f32)
+  %d = func.call @hip_f16(%s, %b, %c64) : (index, view<[%s]xi8>, index) -> (f32)
+  %result = scalar.mulf %qf, %d : f32
+  func.return %result : f32
+}
+
+// Extract the effective scale and nibble location for MXFP4 or NVFP4.
+// The shared signed table stores twice each E2M1 value, so these scales include a factor of one half.
+// False nv selects MXFP4: 32 weights in seventeen bytes, with one E8M0 scale and sixteen packed bytes.
+// MXFP4 pairs elements j and j+16 in the low and high nibbles.
+// For scale exponent 0 or 1, construct F32 subnormal bits explicitly.
+// Other exponent bytes use F32 bits (exponent-1)<<23, matching the pinned decoder's half-scale conversion.
+// This conversion has no separate NaN-sentinel handling.
+//
+// True nv selects NVFP4: 64 weights in 36 bytes, with four UE4M3 scales and 32 packed bytes.
+// Each sixteen-weight group has its own scale; each code byte pairs group elements j and j+8.
+// Reconstruct the half-scale from four exponent bits and three mantissa bits.
+// Exponent zero uses mantissa*2^-10. Raw scale 0x7f maps to zero, as in the pinned GGML helper.
+// Return scale, start of packed bytes, byte lane and nibble shift; offsets are bytes.
+func.def public inline @hip_fp4_fields(%s: index, %b: view<[%s]xi8>, %e: index,
+    %nv: i1) -> (f32, index, index, index) {
+  %c0 = index.constant 0 : index
+  %c1 = index.constant 1 : index
+  %c2 = index.constant 2 : index
+  %c3 = index.constant 3 : index
+  %c4 = index.constant 4 : index
+  %c7 = index.constant 7 : index
+  %c8 = index.constant 8 : index
+  %c15 = index.constant 15 : index
+  %c16 = index.constant 16 : index
+  %c20 = index.constant 20 : index
+  %c23 = index.constant 23 : index
+  %c119 = index.constant 119 : index
+  %c127 = index.constant 127 : index
+  %c2097152 = index.constant 2097152 : index
+  %d, %qbase, %lane, %shift = scf.if %nv -> (f32, index, index, index) {
+    %group = index.div %e, %c16 : index
+    %raw = func.call @hip_u8(%s, %b, %group) : (index, view<[%s]xi8>, index) -> (index)
+    %exp = func.call @hip_bits(%raw, %c3, %c15) : (index, index, index) -> (index)
+    %man = index.andi %raw, %c7 : index
+    %denormal = index.cmp eq, %exp, %c0 : index
+    %mf = func.call @hip_float(%man) : (index) -> (f32)
+    %small = scalar.constant 0.0009765625 : f32
+    %subnormal_scale = scalar.mulf %mf, %small : f32
+    %biased = index.add %exp, %c119 : index
+    %ebits = index.shli %biased, %c23 : index
+    %mbits = index.shli %man, %c20 : index
+    %bits = index.add %ebits, %mbits : index
+    %normal_scale = func.call @hip_f32_bits(%bits) : (index) -> (f32)
+    %scale = scf.select %denormal, %subnormal_scale, %normal_scale : f32
+    %special = index.cmp eq, %raw, %c127 : index
+    %zero = scalar.constant 0.0 : f32
+    %v = scf.select %special, %zero, %scale : f32
+    %lane = index.rem %e, %c8 : index
+    %base = index.madd %group, %c8, %c4 : index
+    %within = index.rem %e, %c16 : index
+    %plane = index.div %within, %c8 : index
+    %sh = index.mul %plane, %c4 : index
+    scf.yield %v, %base, %lane, %sh : f32, index, index, index
+  } else {
+    %exponent = func.call @hip_u8(%s, %b, %c0) : (index, view<[%s]xi8>, index) -> (index)
+    %denormal = index.cmp ult, %exponent, %c2 : index
+    %word = scalar.constant 2097152 : i32
+    // The shift is used only for exponents 0/1; clamp it so both select
+    // operands remain defined for every encoded scale byte.
+    %low_exponent = index.andi %exponent, %c1 : index
+    %low_amount = index.cast %low_exponent : index to i32
+    %subnormal_bits = scalar.shli %word, %low_amount : i32
+    %adjusted = index.sub %exponent, %c1 : index
+    %adjusted_word = index.cast %adjusted : index to i32
+    %amount = scalar.constant 23 : i32
+    %normal_bits = scalar.shli %adjusted_word, %amount : i32
+    %bits = scf.select %denormal, %subnormal_bits, %normal_bits : i32
+    %v = scalar.bitcast %bits : i32 to f32
+    %lane = index.rem %e, %c16 : index
+    %plane = index.div %e, %c16 : index
+    %sh = index.mul %plane, %c4 : index
+    scf.yield %v, %c1, %lane, %sh : f32, index, index, index
+  }
+  func.return %d, %qbase, %lane, %shift : f32, index, index, index
+}
+
+// Extract one four-bit code and load its signed value from the sixteen-byte FP4 table.
+// Multiply that doubled E2M1 value by the effective half-scale in F32.
+func.def public inline @hip_decode_fp4(%s: index, %b: view<[%s]xi8>, %e: index,
+    %ts: index, %tables: view<[%ts]xi8>, %nv: i1) -> (f32) {
+  %c15 = index.constant 15 : index
+  %d, %qbase, %lane, %shift = func.call @hip_fp4_fields(%s, %b, %e, %nv) : (index, view<[%s]xi8>, index, i1) -> (f32, index, index, index)
+  %qi = index.add %qbase, %lane : index
+  %raw = func.call @hip_u8(%s, %b, %qi) : (index, view<[%s]xi8>, index) -> (index)
+  %code = func.call @hip_bits(%raw, %shift, %c15) : (index, index, index) -> (index)
+  %start = config.get @gguf.table.kvalues_fp4 : index
+  %i = index.add %start, %code : index
+  %raw_value = func.call @hip_u8(%ts, %tables, %i) : (index, view<[%ts]xi8>, index) -> (index)
+  %q = func.call @hip_signed_byte(%raw_value) : (index) -> (index)
+  %qf = func.call @hip_float(%q) : (index) -> (f32)
+  %result = scalar.mulf %qf, %d : f32
+  func.return %result : f32
+}

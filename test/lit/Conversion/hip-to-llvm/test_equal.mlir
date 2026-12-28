@@ -44,4 +44,23 @@ module {
     // CHECK: llvm.call @wrap_equal({{.*}}) : (!llvm.ptr, !llvm.ptr, !llvm.ptr, !llvm.ptr, i64, i64, i64, i64, i64, i64, i64, i64, i64, i64, i64, i64, i64) -> i32
     return
   }
+
+  // Boolean (i1) inputs are not in the HIPDNN dtype enum. They are stored as
+  // one byte holding 0 or 1, so the lowering passes HIPDNN_EP_DATATYPE_UINT8
+  // (7), which wrap_equal supports, instead of rejecting the op. This is what
+  // an onnx.Xor lowered as not(equal) on i1 operands reaches.
+  func.func @equal_static_i1(
+      %ctx: !hip.context,
+      %a: memref<8xi1, 1>,
+      %b: memref<8xi1, 1>,
+      %c: memref<8xi1, 1>) {
+    // CHECK-LABEL: llvm.func @equal_static_i1
+
+    hip.equal(%ctx) ins(%a, %b : memref<8xi1, 1>, memref<8xi1, 1>)
+                    outs(%c : memref<8xi1, 1>)
+
+    // CHECK: %[[DTYPE:.*]] = llvm.mlir.constant(7 : i64) : i64
+    // CHECK: llvm.call @wrap_equal({{.*}}%[[DTYPE]]) : (!llvm.ptr, !llvm.ptr, !llvm.ptr, !llvm.ptr, i64, i64, i64, i64, i64, i64, i64, i64, i64, i64, i64, i64, i64) -> i32
+    return
+  }
 }

@@ -699,6 +699,25 @@ private:
       return failure();
     }
 
+    // generateInferenceInit reads buffer_count entries of buffer_offsets, so
+    // the pool summary must agree with itself.
+    auto bufferCountAttr =
+        module->getAttrOfType<IntegerAttr>("hipdnn.buffer_count");
+    auto bufferOffsetsAttr =
+        module->getAttrOfType<ArrayAttr>("hipdnn.buffer_offsets");
+    if (bufferCountAttr && bufferOffsetsAttr) {
+      int64_t count = bufferCountAttr.getInt();
+      if (count < 0 || static_cast<size_t>(count) != bufferOffsetsAttr.size())
+        return module.emitError()
+               << "pool summary disagrees with itself: hipdnn.buffer_count is "
+               << count << " but hipdnn.buffer_offsets has length "
+               << bufferOffsetsAttr.size();
+      for (auto [i, offset] : llvm::enumerate(bufferOffsetsAttr))
+        if (!isa<IntegerAttr>(offset))
+          return module.emitError()
+                 << "hipdnn.buffer_offsets entry " << i << " is not an integer";
+    }
+
     for (StringRef attr : {"hipdnn.input_count", "hipdnn.input_shapes",
                            "hipdnn.output_count", "hipdnn.output_shapes"}) {
       if (!module->getAttr(attr)) {

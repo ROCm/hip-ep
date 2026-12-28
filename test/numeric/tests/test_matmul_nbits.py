@@ -428,7 +428,9 @@ class TestMatMulNBits:
         """Hyper-connection input_mix_weight_up: [1, S, 320] -> [1, S, 10240].
 
         K = 320 is 10 dp4a chunks, below the threads of every K-parallel
-        config, so S = 2..8 takes the column-per-thread small-K kernel.
+        config, so S = 2..7 takes the column-per-thread small-K kernel. S = 8
+        is past the dp4a row limit (HIPDNN_EP_MATMUL_DP4A_MAX_M, 7) and runs
+        on hip_matmul_nbits's WMMA tiles, hence qkv_z's atol there.
         """
         model = _make_matmul_nbits_model(
             1,
@@ -442,7 +444,8 @@ class TestMatMulNBits:
         x = rng.uniform(-1, 1, [1, seq_len, FLASH_NEXT_HC_RANK]).astype(np.float16)
 
         actual, expected = model_runner.run_sample(model, [x])
-        compare_outputs(actual, expected, atol=2e-2, rtol=1e-2, cos_threshold=0.999)
+        atol = 5e-2 if seq_len == 8 else 2e-2
+        compare_outputs(actual, expected, atol=atol, rtol=1e-2, cos_threshold=0.999)
 
     @pytest.mark.parametrize("seq_len", FLASH_NEXT_VERIFY_ROWS)
     def test_matmul_nbits_qkv_z_flash_next_shape(self, model_runner, seq_len):
@@ -469,7 +472,9 @@ class TestMatMulNBits:
         """MLP down_proj: [1, S, 640] -> [1, S, 2560].
 
         K = 640 stays on the K-parallel kernels at S = 1..4 and takes the
-        column-per-thread small-K kernel at S = 5..8.
+        column-per-thread small-K kernel at S = 5..7. S = 8 is past the dp4a
+        row limit (HIPDNN_EP_MATMUL_DP4A_MAX_M, 7) and runs on
+        hip_matmul_nbits's WMMA tiles, hence qkv_z's atol there.
         """
         model = _make_matmul_nbits_model(
             1,
@@ -483,7 +488,8 @@ class TestMatMulNBits:
         x = rng.uniform(-1, 1, [1, seq_len, FLASH_NEXT_MLP_RANK]).astype(np.float16)
 
         actual, expected = model_runner.run_sample(model, [x])
-        compare_outputs(actual, expected, atol=2e-2, rtol=1e-2, cos_threshold=0.999)
+        atol = 5e-2 if seq_len == 8 else 2e-2
+        compare_outputs(actual, expected, atol=atol, rtol=1e-2, cos_threshold=0.999)
 
     @pytest.mark.parametrize("seq_len", FLASH_NEXT_VERIFY_ROWS)
     def test_matmul_nbits_hc_down_flash_next_shape(self, model_runner, seq_len):

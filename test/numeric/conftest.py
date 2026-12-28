@@ -16,6 +16,7 @@ sys.path.insert(0, str(Path(__file__).parent))
 
 from framework.model_runner import ModelRunner
 from framework.reference_cache import ReferenceCache
+from framework.rocmlir import RocMlirFusion, rocmlir_path_active
 from framework.rocmlir_build import built_with_rocmlir
 
 # ---------------------------------------------------------------------------
@@ -206,3 +207,18 @@ def model_runner(request, _model_runner_session):
     rep = getattr(request.node, "rep_call", None)
     if not keep and rep is not None and rep.passed:
         _model_runner_session.cleanup_last()
+
+
+@pytest.fixture
+def rocmlir_fusion(request, monkeypatch, tmp_path):
+    """A ``RocMlirFusion`` for tests that assert where an operation ran.
+
+    The fixture does not choose the path: the session runs on the rocMLIR path
+    when the shell (``HIPDNN_EP_ROCMLIR``) or ``--ep-option rocmlir=...`` says
+    so, and ``rocmlir_fusion.active`` tells the test which one it is on.
+    """
+    active = rocmlir_path_active(
+        request.config.getoption("--ep-dll"),
+        request.config.getoption("--ep-option"),
+    )
+    return RocMlirFusion(active, monkeypatch, tmp_path)

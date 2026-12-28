@@ -1,0 +1,53 @@
+// Copyright (C) 2026 Advanced Micro Devices, Inc. All rights reserved.
+// Licensed under the MIT License.
+
+// The caller supplies one verified packed layout. M is the only live dimension.
+// Both the shared row and matrix paths call the same packed weight decoder.
+config.decl @projection.format : index
+config.decl @projection.n : index
+config.decl @projection.k : index
+config.decl @projection.block_elements : index
+config.decl @projection.block_bytes : index
+config.decl @projection.table_bytes : index
+
+command.decl @packed_matmul_f16(%format: index, %n: index, %k: index,
+    %block_elements: index, %block_bytes: index, %packed_size: index,
+    %table_size: index, %m: index)
+    launch(%parameters: buffer, %a: buffer, %b: buffer, %y: buffer)
+
+command.decl @packed_matmul_f32(%format: index, %n: index, %k: index,
+    %block_elements: index, %block_bytes: index, %packed_size: index,
+    %table_size: index, %m: index, %input_bytes: index)
+    launch(%parameters: buffer, %a: buffer, %b: buffer, %y: buffer)
+
+func.def pure inline @packed_layout() -> (index, index, index, index, index, index, index) {
+  %format = config.get @projection.format : index
+  %n = config.get @projection.n : index
+  %k = config.get @projection.k : index
+  %be = config.get @projection.block_elements : index
+  %bs = config.get @projection.block_bytes : index
+  %ts = config.get @projection.table_bytes : index
+  %blocks = index.div %k, %be : index
+  %stride = index.mul %blocks, %bs : index
+  %size = index.mul %n, %stride : index
+  func.return %format, %n, %k, %be, %bs, %size, %ts : index, index, index, index, index, index, index
+}
+
+command.def public @packed_f16(%m: index)
+    launch(%parameters: buffer, %a: buffer, %b: buffer, %y: buffer)
+    where [range(%m, 1, 2147483647)] {
+  %format, %n, %k, %be, %bs, %size, %ts = func.call pure @packed_layout() : () -> (index, index, index, index, index, index, index)
+  command.launch @packed_matmul_f16[%format, %n, %k, %be, %bs, %size, %ts, %m](%parameters, %a, %b, %y)
+      : [index, index, index, index, index, index, index, index](buffer, buffer, buffer, buffer)
+  command.return
+}
+
+command.def public @packed_f32(%m: index)
+    launch(%parameters: buffer, %a: buffer, %b: buffer, %y: buffer)
+    where [range(%m, 1, 2147483647)] {
+  %format, %n, %k, %be, %bs, %size, %ts = func.call pure @packed_layout() : () -> (index, index, index, index, index, index, index)
+  %input_bytes = index.constant 4 : index
+  command.launch @packed_matmul_f32[%format, %n, %k, %be, %bs, %size, %ts, %m, %input_bytes](%parameters, %a, %b, %y)
+      : [index, index, index, index, index, index, index, index, index](buffer, buffer, buffer, buffer)
+  command.return
+}

@@ -67,7 +67,7 @@ extern "C" {
  * Only Q and NEW K rotate, with FP16 storage rounding; V and old K do not.
  * local_window_size <= 0 means full causal history, W>0 includes current token.
  * scale=0 selects 1/sqrt(D); finite positive scale is used unchanged.
- * softcap=0 only. Prefill D256 with positive window is unsupported.
+ * softcap=0 only.
  * D: 64/96/128/256. Decode Hq/Hkv: 1/2/3/4/5/6/8/16, plus 9 at D128.
  * Prefill accepts positive integer Hq/Hkv. The public entry uses a geometry
  * heuristic; decode adapts splits on device to the effective length/window (up to 64).
@@ -310,7 +310,24 @@ typedef enum {
     HIP_DTYPE_UINT8    = 7,
     HIP_DTYPE_INT8     = 8,
     HIP_DTYPE_UINT16   = 9,
+    HIP_DTYPE_BOOL     = 10,
 } hip_dtype_t;
+
+/* Quantized I/O of a kernel that computes in float: the per-tensor
+ * parameters of the DequantizeLinear it reads through and of the
+ * QuantizeLinear it writes through. Both ends hold one 8- or 16-bit integer
+ * type (the entry's hip_dtype):
+ *
+ *   x   = (code_in - in_zp) * in_scale
+ *   out = saturate(round(y / out_scale) + out_zp)
+ *
+ * The device side is in hip_qdq_io.h. */
+typedef struct hip_qdq_io_t {
+    float   in_scale;
+    int32_t in_zp;
+    float   out_scale;
+    int32_t out_zp;
+} hip_qdq_io_t;
 
 /* =========================================================================
  * Elementwise Subtraction
@@ -380,6 +397,33 @@ HIP_KERNEL_API int hip_elementwise_where(
     const int64_t* y_shape,    int64_t y_rank,
     const int64_t* out_shape,  int64_t out_rank,
     int hip_dtype);
+
+/* Shapes are host arrays of length rank, with binary inputs left-padded
+ * with ones. Kind values are defined in hip/bitwise_abi.h. */
+HIP_KERNEL_API int hip_elementwise_bitwise(
+    void *stream, const void *a, const void *b, void *output,
+    const int64_t *a_shape, const int64_t *b_shape, const int64_t *out_shape,
+    int64_t rank, int32_t element_bytes, int32_t kind);
+
+/* =========================================================================
+ * Reduction of an elementwise product
+ * =========================================================================
+ *
+ * output = sum (mean == 0) or mean (mean != 0) of lhs * rhs over the
+ * `num_axes` adjacent axes of their broadcast shape that start at
+ * `first_axis`. The operands (ranks up to 8) broadcast under the NumPy
+ * rules; along the reduced axes each has the broadcast extents or extent 1
+ * throughout. `output` holds the remaining axes in order, row-major. `lhs`
+ * and `rhs` may be one buffer.
+ *
+ * Supported hip_dtype: HIP_DTYPE_FLOAT32, HIP_DTYPE_FLOAT16 (both operands
+ * and the output); products are accumulated in fp32.
+ * Returns: 0 on success, non-zero on failure.
+ */
+HIP_KERNEL_API int hip_reduce_product(
+    void* stream, const void* lhs, const void* rhs, void* output,
+    const int64_t* lhs_shape, int lhs_rank, const int64_t* rhs_shape,
+    int rhs_rank, int first_axis, int num_axes, int mean, int hip_dtype);
 
 /* =========================================================================
  * Quantized elementwise (Q(DQ(A) [OP] DQ(B))), OP belongs to {+,-,*,/}
@@ -662,7 +706,6 @@ HIP_KERNEL_API int hip_qlinear_matmul(
  *   Neg       : FLOAT16, BFLOAT16, INT32, INT64 (+ FLOAT32 for free);
  *               bf16 flips the sign bit (exact, NaN payload kept)
  *   Sign      : FLOAT16, INT32, INT64 (+ FLOAT32 for free)
- *   Cos/Sin   : FLOAT16, FLOAT32
  *   Not       : bool (i.e. 1-byte; pass element_size_bytes is unused -- the
  *               kernel reads/writes 1 byte unconditionally and ignores
  *               hip_dtype)
@@ -776,20 +819,17 @@ HIP_KERNEL_API int hip_isnan(
  *
  * Mul / Add / Min / Max are reached from wrap_elementwise: the
  * int16/int32/int64 path lands in this file's flat kernels (after
- * hip_expand materialises any broadcast), while the float16/bfloat16/float32
- * path uses the native broadcasting kernel below instead.
+ * hip_expand materialises any broadcast), while the floating-point path uses
+ * the native broadcasting kernel below instead.
  *
  * Div / Mod / Equal / Less were added for the Qwen3.5 vision path. Equal and
  * Less write bool (1 byte); their hip_dtype refers to the input element type.
- * Div and Mod preserve the input dtype. Div supports f16, bf16, f32, i32 and
- * i64.
+ * Div and Mod preserve the input dtype.
  *
  * Broadcasting is not performed in these kernels. lhs and rhs must already
  * match in shape; upstream Expand / broadcast materialization is required.
  * For Div, wrap_div (lib/Runtime/real/div.cpp) materialises broadcasts with
- * hip_expand before calling hip_elementwise_div. The Div dtype list above
- * is repeated in elementwise_binary_kernel.hip, the wrap_div error message
- * and docs/supported-operations.md; change all four together.
+ * hip_expand before calling hip_elementwise_div.
  *
  * Returns: 0 on success (hipSuccess), non-zero hipError_t on failure.
  */
@@ -842,7 +882,7 @@ HIP_KERNEL_API int hip_elementwise_mod(
     int hip_dtype,
     int fmod_flag);
 
-/* Broadcasting binary elementwise (Add / Mul / Min / Max), 4-D operands.
+/* Broadcasting binary elementwise (Add / Mul / Min / Max / Div), 4-D operands.
  *
  * Each operand is described by a 4-element int64 shape array (the lowering
  * left-pads ranks < 4 with leading 1s). NumPy/ONNX broadcasting is applied
@@ -852,11 +892,13 @@ HIP_KERNEL_API int hip_elementwise_mod(
  * Replaces MIOpen's miopenOpTensor for the float/half path, which is
  * pathologically slow on gfx1151 for vision-encoder elementwise shapes.
  *
- *   op: 0 = add, 1 = mul, 2 = min, 3 = max
+ *   op: 0 = add, 1 = mul, 2 = min, 3 = max, 4 = div
  *
  * Supported hip_dtype: HIP_DTYPE_FLOAT32, HIP_DTYPE_FLOAT16,
- * HIP_DTYPE_BFLOAT16. f16/bf16 are computed in float and rounded to nearest
- * even on store.
+ * HIP_DTYPE_BFLOAT16, HIP_DTYPE_FLOAT64. f16/bf16 are computed in float and
+ * rounded to nearest even on store; f64 is computed in double. f64 Min/Max
+ * return a NaN from either operand and rhs on a tie (Min(+0, -0) = -0), as
+ * the ORT CPU EP does.
  * Returns: 0 on success, -1 on unsupported dtype / launch error, -2 when the
  * output volume exceeds the 32-bit index range (caller should fall back).
  */
@@ -868,6 +910,23 @@ HIP_KERNEL_API int hip_elementwise_binary_bcast(
     const int64_t* lhs_shape4,
     const int64_t* rhs_shape4,
     const int64_t* out_shape4,
+    int op,
+    int hip_dtype);
+
+/* N-D broadcast Add/Mul/Sub/Div. Shape arrays contain `rank` row-major
+ * dimensions; supported rank is bounded by
+ * HIP_ELEMENTWISE_MAX_BROADCAST_RANK. Op values come from
+ * hip/elementwise_abi.h. */
+HIP_KERNEL_API int hip_elementwise_binary_bcast_nd(
+    void* stream,
+    const void* lhs,
+    const void* rhs,
+    void* output,
+    const int64_t* lhs_shape,
+    const int64_t* rhs_shape,
+    const int64_t* out_shape,
+    int64_t rank,
+    int64_t out_num_elements,
     int op,
     int hip_dtype);
 
@@ -925,7 +984,6 @@ HIP_KERNEL_API int hip_elementwise_and(
  * miopenActivationPOWER (used for other wrap_power cases) does not match
  * ONNX 1/x for negative inputs; see lib/Runtime/real/power.cpp.
  *
- * Supported hip_dtype: HIP_DTYPE_FLOAT32, HIP_DTYPE_FLOAT16, HIP_DTYPE_BFLOAT16
  * Returns: 0 on success (hipSuccess), non-zero hipError_t on failure
  */
 HIP_KERNEL_API int hip_elementwise_reciprocal(
@@ -1113,10 +1171,14 @@ HIP_KERNEL_API int hip_swiglu(void *stream, const void *gate, const void *up,
                               void *output, int64_t num_elements,
                               int hip_dtype);
 
-// Half input/output, with FP32 activation intermediates.
+// Half input/output, with FP32 activation intermediates. A nonzero
+// round_before_cast rounds the last product to FP32 before it converts to half,
+// as an FP32 multiply followed by hip_cast does; otherwise the compiler may
+// round once.
 HIP_KERNEL_API int hip_swiglu_promoted(void *stream, const void *gate,
                                       const void *up, void *output,
-                                      int64_t num_elements, int hip_dtype);
+                                      int64_t num_elements, int hip_dtype,
+                                      int round_before_cast);
 
 // Clamped SwiGLU, computed in FP32 and rounded once:
 //   g = min(gate, limit), u = clamp(up, -limit, limit),
@@ -1189,7 +1251,10 @@ HIP_KERNEL_API int hip_softplus(
  *                        [max_seq, rotary_dim/2] indexed by position_ids[b,s].
  *                        position_ids == NULL: precomputed
  *                        [batch, seq_len, rotary_dim/2] indexed by the flat
- *                        token position b*seq+s.
+ *                        token position b*seq+s, or broadcast from
+ *                        [1, seq_len, rotary_dim/2] (max_seq_len == seq_len)
+ *                        or [1, 1, rotary_dim/2] (max_seq_len == 1). Any
+ *                        other max_seq_len returns -1 without launching.
  *   sin_cache          - GPU pointer, same shape convention as cos_cache
  *   output             - GPU pointer (same shape/layout as input)
  *   batch_size         - batch dimension
@@ -1197,7 +1262,8 @@ HIP_KERNEL_API int hip_softplus(
  *   num_heads          - number of attention heads
  *   head_dim           - dimension per head (>= rotary_dim)
  *   rotary_dim         - number of dimensions to rotate (<= head_dim)
- *   max_seq_len        - max sequence length in cos/sin cache (for bounds clamping)
+ *   max_seq_len        - rows in the cos/sin cache: the clamp bound with
+ *                        position_ids, the broadcast form without
  *   interleaved        - 0 = half-rotated, 1 = interleaved
  *   element_size_bytes - 2 for fp16, 4 for fp32
  *   is_bnsh            - layout flag, see input above (0 = BSNH/3D, 1 = BNSH)
@@ -1428,6 +1494,73 @@ HIP_KERNEL_API int hip_gqa_softmax_inplace(
     int batch_stride, const void* head_sink, int num_heads,
     int use_smooth_softmax);
 
+/* Rewrite a [K, C, 3, 3] fp16 conv filter into the Winograd F(2x2, 3x3) store
+ * that the Winograd conv kernel reads, C innermost: T = G g as
+ * [4, 3, K, C] (full_transform = 0) or the raw g as [3, 3, K, C]
+ * (full_transform = 1). `store` holds (full_transform ? 9 : 12) * K * C
+ * halves and HIP_WINOGRAD_FILTER_SLACK_BYTES more, which this sets to 0: the
+ * conv kernel's last filter loads end up to that far past the halves when C
+ * is not a multiple of 8. Returns the launch status.
+ *
+ * The store is scaled by HIP_WINOGRAD_FILTER_SCALE, and the T store holds its
+ * middle column halved again, so that no stored value and no partial sum of
+ * the kernel's column transform exceeds the largest weight: the transformed
+ * filter is finite for every finite fp16 filter. The conv kernel scales its
+ * fp32 accumulator back (winograd_f23_wmma.h, "Value range"). */
+#define HIP_WINOGRAD_FILTER_SLACK_BYTES 16
+#define HIP_WINOGRAD_FILTER_SCALE 0.25f
+HIP_KERNEL_API int hip_winograd_f23_weight_transform_f16(void* stream, const void* weights, void* store,
+                                                         int64_t K, int64_t C, int full_transform);
+
+/* The bytes before and after its input that the Winograd conv kernel reads
+ * (its input buffer descriptor is widened by that much; its edge row loads
+ * reach 2 bytes before and 4 bytes after the input). The one definition: the
+ * runtime static_asserts that hipdnn::abi::kWinogradInputGuardBytes (the
+ * compiler's input_guard_bytes and the pool slack check) equals it. */
+#define HIP_WINOGRAD_INPUT_GUARD_BYTES 16
+
+/* Winograd F(2x2, 3x3) fp16 conv, stride 1, pad 1, NCHW: x [N, C, H, W] ->
+ * y [N, K, H, W], from the filter store above. The configuration
+ * (waves, fold_at_end, full_transform) picks one of the instances compiled
+ * into this library; full_transform must match the store. Optional bias [K]
+ * (null: none); act != 0 applies max(s, s * alpha) after the bias (alpha 0 is
+ * ReLU, with ReLU of -inf 0 and a NaN kept, as ONNX). The kernel reads HIP_WINOGRAD_INPUT_GUARD_BYTES before and after x,
+ * which must be readable. shape_class allows the shape-class instance of the
+ * configuration (bias, even H and W, K % 8 == 0; the C16 one for
+ * C % 16 == 0 where the configuration has it). It is a set of flags: bit 0
+ * allows that instance; bit 1 (bias, K % 8 == 0) stores y [N, H, W, K];
+ * bit 2 (the same, C % 8 == 0) reads x as [N, H, W, C]. Bits 3 and 4 (shape class, no residual, no other layout bit):
+ * x is the packed source of a 2x view of the input, read in place; 8: a DepthToSpace (blocksize 2, DCR), x [N, 4 C, H / 2, W / 2];
+ * 16: a nearest 2x upsample, x [N, C, H / 2, W / 2]. N, C, H, W stay the conv input's. Bit 2 with bit 3 (C % 8 == 0): the
+ * DepthToSpace source is stored [N, H / 2, W / 2, 4 C].
+ * Bits 1 and 2 hold for the shape class, with a residual (bit 1: the residual is stored [N, H, W, K] like y) and, without
+ * one, for an odd H or W (the odd class). Bit 5 allows the odd-class instance for an odd H or W when neither
+ * bit 1 nor bit 2 is set (otherwise such a conv runs the general instance).
+ *
+ * With a residual [N, K, H, W] (4-byte aligned, not y; [N, H, W, K] with bit 1):
+ * y = act2(act1(conv + bias) * scale + residual), in fp32 and rounded to half
+ * once, where act1 is max(t, t * alpha) when act and act2 max(t, t * alpha2)
+ * (alpha2 1: none). It needs the shape class (-1 otherwise) and runs the
+ * residual instance of the configuration, else the 4-wave one with the same
+ * filter store, never an instance without the residual.
+ *
+ * Returns 0, the launch status, -1 for a bad argument, -2 when this library
+ * has no such instance (or no Winograd code for its arch), -3 when the shape
+ * is out of range. */
+HIP_KERNEL_API int hip_winograd_f23_conv_f16(void* stream, const void* x, const void* store, const void* bias,
+                                             const void* residual, void* y, int64_t N, int64_t C, int64_t H,
+                                             int64_t W, int64_t K, int waves, int fold_at_end, int full_transform,
+                                             int act, float alpha, float scale, float alpha2, int shape_class);
+
+/* Read back the instance that the last hip_winograd_f23_conv_f16 call to
+ * return 0 on this host thread launched: its waves, fold_at_end and
+ * full_transform, and its kind (0 general, 1 shape class, 2 shape class with
+ * C % 16 == 0, 3 residual, 4 residual with C % 16 == 0). They differ from the
+ * requested configuration where the launcher falls back (see above). Returns
+ * 0, -1 for a null argument or before the first such call, -2 when this
+ * library has no Winograd instances. */
+HIP_KERNEL_API int hip_winograd_f23_conv_f16_last_config(int* waves, int* fold_at_end, int* full_transform, int* kind);
+
 /* Row-wise softmax over a flattened [rows, cols] row-major fp16 buffer,
  * reading `input` and writing normalized probabilities to `output`. Matches
  * ONNX Softmax semantics for axis = -1 on the flattened input. `input` may
@@ -1441,10 +1574,32 @@ HIP_KERNEL_API int hip_softmax_row_2d(void* stream, const void* input, void* out
 HIP_KERNEL_API int hip_softmax_row_2d_fp32(void* stream, const void* input, void* output, int rows, int cols);
 HIP_KERNEL_API int hip_softmax_row_2d_bf16(void* stream, const void* input, void* output, int rows, int cols);
 
+/* Log softmax, x - max - log(sum(exp(x - max))) per row, with the same
+ * contract and types as the three softmax entry points above; used by
+ * `hip_log_softmax_typed`. */
+HIP_KERNEL_API int hip_log_softmax_row_2d(void* stream, const void* input, void* output, int rows, int cols);
+HIP_KERNEL_API int hip_log_softmax_row_2d_fp32(void* stream, const void* input, void* output, int rows, int cols);
+HIP_KERNEL_API int hip_log_softmax_row_2d_bf16(void* stream, const void* input, void* output, int rows, int cols);
+
+/* The same softmax with quantized I/O: `input` and `output` hold codes of
+ * hip_dtype (HIP_DTYPE_INT8, HIP_DTYPE_UINT8, HIP_DTYPE_INT16 or
+ * HIP_DTYPE_UINT16), which the kernel dequantizes and quantizes with `io`;
+ * the softmax itself is the fp32 one above. Returns -1 for another type or
+ * a scale that is not positive. */
+HIP_KERNEL_API int hip_softmax_row_2d_qdq(void* stream, const void* input, void* output, int rows, int cols, int hip_dtype, const hip_qdq_io_t* io);
+
 /* Single-buffer forms of the fp16 and fp32 kernels, for callers that softmax a buffer
  * in place. Equivalent to passing `data` as both source and destination. */
 HIP_KERNEL_API int hip_softmax_row_2d_inplace(void* stream, void* data, int rows, int cols);
 HIP_KERNEL_API int hip_softmax_row_2d_inplace_fp32(void* stream, void* data, int rows, int cols);
+
+/* Softmax over the middle axis of a contiguous [outer, axis_len, inner]
+ * buffer: each group of axis_len values is `inner` elements apart. `input`
+ * may equal `output`. inner == 1 is the row case and is routed to the
+ * row kernels above. */
+HIP_KERNEL_API int hip_softmax_strided_fp16(void* stream, const void* input, void* output, int64_t outer, int64_t axis_len, int64_t inner);
+HIP_KERNEL_API int hip_softmax_strided_bf16(void* stream, const void* input, void* output, int64_t outer, int64_t axis_len, int64_t inner);
+HIP_KERNEL_API int hip_softmax_strided_fp32(void* stream, const void* input, void* output, int64_t outer, int64_t axis_len, int64_t inner);
 
 /* Last-axis softmax over [outer, R, C] scores with the scale and an id mask
  * applied on the way in:
@@ -1583,6 +1738,16 @@ HIP_KERNEL_API int hip_gqa_flash_prefill_v3_configured(
     int hb, int qw, int mt, int bkv, int nd,
     const void* key_bias, int key_bias_stride);
 
+/* Native fp32 scalar causal flash-prefill (no WMMA, no hipBLASLt).
+ * Q [B, sq, Hq, d] (BSHD), Kcache/Vcache [B, G, max_seq, d] (BNSD),
+ * O [B, sq, Hq, d] (BSHD), optional head_sink [num_heads] — all float.
+ * Supports d in {64, 96, 128, 256}, sliding window, and smooth softmax. */
+HIP_KERNEL_API int hip_gqa_flash_prefill_f32(
+    void* stream, const void* Q, const void* Kcache, const void* Vcache,
+    void* O, int B, int Hq, int G, int sq, int skv, int d, int max_seq,
+    int past_len, float scale, int local_window_size, const void* head_sink,
+    int num_heads, int smooth_softmax);
+
 /* NB: prefill is compute-bound, so there is deliberately NO separate int8
  * prefill kernel. The runtime (real/gqa.cpp) dequantizes the int8 KV cache to an
  * fp16 scratch ONCE (hip_gqa_dequant_kv_i8_to_fp16) and reuses the tuned fp16
@@ -1619,6 +1784,60 @@ HIP_KERNEL_API int hip_mha_id_mask_f32(void* stream, void* S, int heads, int sq,
                                        int skv, const void* row_ids,
                                        const void* col_ids, int row_ids_len,
                                        int col_ids_len);
+
+/* hip_mha_flash_prefill_bsnd: the same non-causal attention with Q, K, V and
+ * O all in the projections' [B, S, N, d] layout, so neither K nor V is
+ * transposed first and no workspace is used. Transposed-score FA-2 (S^T = K
+ * Q^T) with fp32 O accumulation; K and V^T staged in LDS per block. No id
+ * mask. fp16, skv > 0, d <= 160 and a multiple of 8 (past 160 the tile does
+ * not fit a wave's 256 VGPRs), scale > 0, all four pointers 16-byte aligned.
+ * Returns 0 on success or an empty output (B, N, sq or d <= 0), -1 on a null
+ * pointer or a launch failure, and 1 without launching when the limits above
+ * do not hold. */
+static inline int hip_mha_flash_prefill_bsnd_supports_head_dim(int d) {
+  return d > 0 && d % 8 == 0 && d <= 160;
+}
+
+/* Everything hip_mha_flash_prefill_bsnd(_kv) checks before launching except
+ * the pointer alignment, for callers that decide before preparing a launch.
+ * scale > 0 also turns away a NaN scale. */
+static inline int hip_mha_flash_prefill_bsnd_supports(int skv, int d,
+                                                      float scale) {
+  return skv > 0 && hip_mha_flash_prefill_bsnd_supports_head_dim(d) &&
+         scale > 0.f;
+}
+
+HIP_KERNEL_API int hip_mha_flash_prefill_bsnd(
+    void* stream, const void* Q, const void* K, const void* V, void* O,
+    int B, int N, int sq, int skv, int d, float scale);
+
+/* hip_mha_flash_prefill_bsnd_kv: hip_mha_flash_prefill_bsnd on K and V
+ * transposed to [B, N, skv, d] (what hip_mha_flash_prefill takes); Q and O
+ * stay [B, sq, N, d]. For long key ranges: every block of a head reads all of
+ * that head's keys, which in place sit a whole position (N * d) apart. Same
+ * limits and return values. */
+HIP_KERNEL_API int hip_mha_flash_prefill_bsnd_kv(
+    void* stream, const void* Q, const void* K, const void* V, void* O,
+    int B, int N, int sq, int skv, int d, float scale);
+
+/* hip_mha_add_bias: dst[r, c] = src[r, c] + bias[c] for a row-major fp16
+ * [rows, hidden] tensor (the MultiHeadAttention input-projection bias, one
+ * q / k / v slice per call). Returns 0 on success, -1 on launch failure. */
+HIP_KERNEL_API int hip_mha_add_bias(void *stream, const void *src,
+                                    const void *bias, void *dst, int64_t rows,
+                                    int hidden);
+
+/* hip_mha_key_padding_mask_f32: adds `fill` (the op's mask_filter_value, a
+ * penalty as in ORT) to the masked scores of the fp32 matrix S[B*N, sq, skv].
+ * int32 mask layouts:
+ *   mask_rank 1: [B] valid key length per batch; keys j >= len[b] are masked
+ *   mask_rank 2: [B, skv]     0 = masked key
+ *   mask_rank 3: [B, sq, skv] 0 = masked (query, key) pair
+ * Returns 0 on success, -1 on bad arguments or launch failure. */
+HIP_KERNEL_API int hip_mha_key_padding_mask_f32(void *stream, void *S,
+                                                const void *mask, int mask_rank,
+                                                int B, int N, int sq, int skv,
+                                                float fill);
 
 /* FA-2 split-K GQA decode (sq == 1, d in {64, 96, 128, 256},
  * HPG=H/G in {1,2,3,4,5,6,8,16}, and HPG=9 at d == 128):
@@ -1732,6 +1951,23 @@ HIP_KERNEL_API int hip_gqa_flash_decode_fused_copy(
     float scale, const void* head_sink, int use_smooth_softmax,
     const void* key_bias, int key_bias_stride);
 
+/* Native fp32 scalar split-K flash-decode (no WMMA, no hipBLASLt).
+ * Q [B, 1, H, d], Kcache/Vcache [B, G, max_seq, d], O [B, 1, H, d],
+ * optional head_sink [H] — all float. partials_workspace: float
+ * [B * H * max_splits * (d + 2)]. Supports d in {64, 96, 128, 256} and
+ * H/G in {1, 2, 3, 4, 5, 6, 8, 16}. */
+HIP_KERNEL_API int hip_gqa_flash_decode_f32(
+    void* stream,
+    const void* Q, const void* Kcache, const void* Vcache,
+    void* O,
+    void* partials_workspace,
+    int B, int H, int G, int d, int skv, int max_seq, int max_splits,
+    float scale,
+    const void* seqlens_k,
+    int local_window_size,
+    const void* head_sink,
+    int use_smooth_softmax);
+
 /* =========================================================================
  * Cast (Element Type Conversion)
  * =========================================================================
@@ -1753,11 +1989,11 @@ HIP_KERNEL_API int hip_gqa_flash_decode_fused_copy(
  *   FLOAT32 <-> FLOAT16; FLOAT32 -> INT64, INT32
  *   FLOAT16 -> INT64, INT32, UINT8; INT64/INT32/UINT8 -> FLOAT16, FLOAT32
  *   BFLOAT16 <-> FLOAT32, FLOAT16, FLOAT64, INT64, INT32, INT16, INT8, UINT8
- *   (FLOAT64 is kernel-only for now: wrap_cast does not map
- *   HIPDNN_EP_DATATYPE_DOUBLE yet, so model graphs cannot reach it.)
+ *   FLOAT32 <-> FLOAT64
  * bf16 conversions go through fp32: fp32 -> bf16 rounds to nearest even
  * (same as PyTorch and ONNX), bf16 -> fp32 is exact, float -> integer
- * truncates toward zero.
+ * truncates toward zero. FLOAT32 -> FLOAT64 is exact; FLOAT64 -> FLOAT32
+ * rounds once to nearest even.
  * Returns: 0 on success, non-zero on failure (-1 for an unsupported pair)
  */
 HIP_KERNEL_API int hip_cast(
@@ -1955,6 +2191,9 @@ HIP_KERNEL_API int hip_ngram_hash_mapping(
  *     final result is narrowed back to half.
  *   - FLOAT32 accumulates and stores in float; required by models that upcast
  *     to fp32 before the sum for numerical stability.
+ * FLOAT16/FLOAT32 use the shape-dispatched kernels shared with
+ * hip_reduce_mean, including its `scratch` contract (size it with
+ * hip_reduce_scratch_bytes; null is allowed). Integer types ignore `scratch`.
  * Returns: 0 on success, non-zero on failure
  */
 /* `inner_size` = product of input dims AFTER the reduced axis (1 for a
@@ -1968,7 +2207,9 @@ HIP_KERNEL_API int hip_reduce_sum(
     int64_t num_input_elements,
     int64_t num_output_elements,
     int64_t inner_size,
-    int hip_dtype);
+    int hip_dtype,
+    void* scratch,
+    size_t scratch_bytes);
 
 /* =========================================================================
  * ReduceMean (Parallel Mean Reduction)
@@ -1983,6 +2224,13 @@ HIP_KERNEL_API int hip_reduce_sum(
  * Supported types: HIP_DTYPE_FLOAT16 and HIP_DTYPE_FLOAT32 (ONNX ReduceMean is
  * float-domain; both the true-fp16 path and fp32-upcast RMSNorm-style paths
  * feed this). Both accumulate in float. Other dtypes return -1.
+ *
+ * The kernel is chosen from the shape (see reduce_sum_kernel.hip). For a
+ * contiguous reduce (inner_size == 1) with few long rows the reduce axis is
+ * split across blocks and the fp32 partial sums go through `scratch`; size it
+ * with hip_reduce_scratch_bytes. `scratch` may be null (or smaller than
+ * that): the launch then uses one block per row, which is correct but slower.
+ * The scratch must stay valid until the stream has drained the launch.
  * Returns: 0 on success, non-zero on failure
  */
 HIP_KERNEL_API int hip_reduce_mean(
@@ -1992,7 +2240,47 @@ HIP_KERNEL_API int hip_reduce_mean(
     int64_t num_input_elements,
     int64_t num_output_elements,
     int64_t inner_size,
-    int hip_dtype);
+    int hip_dtype,
+    void* scratch,
+    size_t scratch_bytes);
+
+/* Bytes of scratch hip_reduce_sum (FLOAT16/FLOAT32) or hip_reduce_mean can use
+ * for this shape; 0 when the shape needs none. */
+HIP_KERNEL_API size_t hip_reduce_scratch_bytes(
+    int64_t num_input_elements,
+    int64_t num_output_elements,
+    int64_t inner_size);
+
+/* =========================================================================
+ * Quantized ReduceSum / ReduceMean
+ * =========================================================================
+ *
+ * output = Q(reduce(DQ(data))) for per-tensor quantization, one kernel. The
+ * codes of each slice are added as 64-bit integers (exact) and converted
+ * once:
+ *   sum:  round(M * (SUM - n * input_zp)) + output_zp
+ *   mean: round(M * (SUM / n - input_zp)) + output_zp
+ * with M = input_scale / output_scale and n the slice length, saturated to
+ * the storage type. `mean` is 0 for the sum and 1 for the mean. The slice
+ * layout (num_input_elements, num_output_elements, inner_size) is that of
+ * hip_reduce_mean.
+ *
+ * Supported types: HIP_DTYPE_INT8, UINT8, INT16, UINT16. Others return -1.
+ * Returns: 0 on success, non-zero on failure
+ */
+HIP_KERNEL_API int hip_reduce_qdq(
+    void* stream,
+    const void* data,
+    void* output,
+    int64_t num_input_elements,
+    int64_t num_output_elements,
+    int64_t inner_size,
+    int hip_dtype,
+    int mean,
+    float input_scale,
+    int64_t input_zp,
+    float output_scale,
+    int64_t output_zp);
 
 /* =========================================================================
  * ReduceL2 (Parallel L2 Norm Reduction)
@@ -2068,6 +2356,30 @@ HIP_KERNEL_API int hip_pool(
     int64_t dil0, int64_t dil1, int64_t dil2,
     int count_include_pad,
     int p);
+
+/*
+ * Channels-last tiling pool: AVERAGE or MAX (the `mode` values of hip_pool) over K x K windows with stride K, no padding and no
+ * dilation, K 2 or 4, on input [N, H, W, C] (H and W multiples of K) into output [N, H / K, W / K, C]. The values are those of
+ * hip_pool on the channels-first tensor. Supported hip_dtypes: HIP_DTYPE_FLOAT32, HIP_DTYPE_FLOAT16, HIP_DTYPE_BFLOAT16.
+ * Returns: 0 on success, non-zero on failure.
+ */
+HIP_KERNEL_API int hip_pool_tile_nhwc(void* stream, const void* input, void* output, int hip_dtype, int mode,
+                                      int64_t N, int64_t H, int64_t W, int64_t C, int64_t K);
+
+/* hip_pool with quantized I/O: `input` and `output` hold codes of hip_dtype
+ * (HIP_DTYPE_INT8, HIP_DTYPE_UINT8, HIP_DTYPE_INT16 or HIP_DTYPE_UINT16),
+ * which the kernel dequantizes and quantizes with `io` around the float
+ * reduction of hip_pool. Every mode; no argmax indices. */
+HIP_KERNEL_API int hip_pool_qdq(
+    void* stream, const void* input, void* output, int hip_dtype, int mode,
+    int spatial_rank, int64_t N, int64_t C,
+    int64_t in_d0, int64_t in_d1, int64_t in_d2,
+    int64_t out_d0, int64_t out_d1, int64_t out_d2,
+    int64_t k0, int64_t k1, int64_t k2,
+    int64_t s0, int64_t s1, int64_t s2,
+    int64_t p0, int64_t p1, int64_t p2,
+    int64_t dil0, int64_t dil1, int64_t dil2,
+    int count_include_pad, int p, const hip_qdq_io_t* io);
 
 
  /* =========================================================================
@@ -2384,6 +2696,17 @@ HIP_KERNEL_API int hip_slice(
     int rank,
     int hip_dtype);
 
+/* Single-index dynamic Slice fast path. Supports ranks 1-8, FP16/FP32/INT32/
+ * INT64 data, and INT32/INT64 indices. The kernel reads starts/ends and
+ * optional axes/steps directly from device memory, resolves ONNX clamping and
+ * logical output extent on device, and zero-fills any over-allocated tail. */
+HIP_KERNEL_API int hip_slice_dynamic_k1(
+    void* stream, const void* input, const void* starts, const void* ends,
+    const void* axes, const void* steps, void* output,
+    const int64_t* input_shape_host, const int64_t* output_shape_host,
+    int rank, int axes_num_elements, int steps_num_elements,
+    int data_hip_dtype, int index_hip_dtype);
+
 /* =========================================================================
  * ScatterND (ONNX-13+ with optional `reduction`)
  * =========================================================================
@@ -2536,6 +2859,26 @@ HIP_KERNEL_API int hip_layer_norm(
     int hip_dtype,
     int mean_dtype);
 
+/* hip_layer_norm with quantized I/O: `input` and `output` hold codes of
+ * hip_dtype (HIP_DTYPE_INT8, HIP_DTYPE_UINT8, HIP_DTYPE_INT16 or
+ * HIP_DTYPE_UINT16), which the kernel dequantizes and quantizes with `io`;
+ * `scale` and `bias` (may be NULL) are fp32. No mean / inv_std outputs. */
+HIP_KERNEL_API int hip_layer_norm_qdq(
+    void* stream, const void* input, const void* scale, const void* bias,
+    void* output, int64_t outer, int64_t norm_size, float epsilon,
+    int hip_dtype, const hip_qdq_io_t* io);
+
+/* hip_skip_layer_norm with quantized I/O: `input`, `skip` and `output` hold
+ * codes of hip_dtype. The input is dequantized with io->in_*, the skip with
+ * skip_scale / skip_zp, and they are added in fp32; the normalized rows are
+ * quantized with io->out_*. gamma, beta and bias (the last two may be NULL)
+ * are fp32. No sum output. */
+HIP_KERNEL_API int hip_skip_layer_norm_qdq(
+    void* stream, const void* input, const void* skip, const void* gamma,
+    const void* beta, const void* bias, void* output, int64_t outer,
+    int64_t skip_rows, int64_t norm_size, float epsilon, int hip_dtype,
+    const hip_qdq_io_t* io, float skip_scale, int skip_zp);
+
 /* Residual add fused with LayerNormalization over the last axis:
  *
  *   sum = input + skip [+ bias]       (fp32)
@@ -2585,6 +2928,13 @@ HIP_KERNEL_API int hip_instance_norm(
     float epsilon,
     int hip_dtype);
 
+/* hip_instance_norm with quantized I/O: codes of hip_dtype in `input` and
+ * `output`, fp32 `scale` and `bias`. */
+HIP_KERNEL_API int hip_instance_norm_qdq(
+    void* stream, const void* input, const void* scale, const void* bias,
+    void* output, int64_t n, int64_t c, int64_t spatial, float epsilon,
+    int hip_dtype, const hip_qdq_io_t* io);
+
 /* =========================================================================
  * BatchNormalization (inference)
  * =========================================================================
@@ -2611,6 +2961,14 @@ HIP_KERNEL_API int hip_batch_norm(
     float epsilon,
     int hip_dtype);
 
+/* hip_batch_norm with quantized I/O: codes of hip_dtype in `input` and
+ * `output`; fp32 scale, bias, mean and variance. */
+HIP_KERNEL_API int hip_batch_norm_qdq(
+    void* stream, const void* input, const void* scale, const void* bias,
+    const void* mean, const void* variance, void* output, int64_t n,
+    int64_t c, int64_t spatial, float epsilon, int hip_dtype,
+    const hip_qdq_io_t* io);
+
 /* =========================================================================
  * GroupNorm (com.microsoft)
  * =========================================================================
@@ -2626,7 +2984,22 @@ HIP_KERNEL_API int hip_batch_norm(
  * hip_group_norm_workspace_bytes for the current device. A null or smaller
  * workspace is valid: the kernel shrinks the split or uses a slower
  * one-block-per-group path.
+ *
+ * hip_group_norm_ex adds an epilogue:
+ *   y = act(scale[c] * (x - mean) * rsqrt(var + epsilon) + bias[c] + r)
+ * where r is `residual` (same shape and layout as input; null for none) and
+ * act is HIP_GROUP_NORM_ACT_*; `alpha` is the LeakyReLU slope. The residual
+ * and the LeakyReLU stand for a separate Add and LeakyRelu over stored
+ * tensors, so for FLOAT16 and BFLOAT16 the norm is rounded to that type
+ * before r is added, and the sum before the LeakyReLU slope.
+ * ReLU keeps the sum only where it is greater than zero, so a NaN or -0 sum
+ * gives +0, as the elementwise max against +0 does. `alpha` is an fp32 for
+ * every dtype, FLOAT64 included.
  */
+#define HIP_GROUP_NORM_ACT_NONE 0
+#define HIP_GROUP_NORM_ACT_SILU 1
+#define HIP_GROUP_NORM_ACT_RELU 2
+#define HIP_GROUP_NORM_ACT_LEAKY_RELU 3
 HIP_KERNEL_API size_t hip_group_norm_workspace_bytes(
     int64_t n,
     int64_t c,
@@ -2652,6 +3025,36 @@ HIP_KERNEL_API int hip_group_norm(
     size_t workspace_bytes,
     int hip_dtype);
 
+HIP_KERNEL_API int hip_group_norm_ex(
+    void* stream,
+    const void* input,
+    const void* scale,
+    const void* bias,
+    const void* residual,
+    void* output,
+    int64_t n,
+    int64_t c,
+    int64_t spatial,
+    int64_t groups,
+    int channels_last,
+    int activation,
+    float alpha,
+    float epsilon,
+    void* workspace,
+    size_t workspace_bytes,
+    int hip_dtype);
+
+/* hip_group_norm with quantized I/O: `input` and `output` hold codes of
+ * hip_dtype (HIP_DTYPE_INT8, HIP_DTYPE_UINT8, HIP_DTYPE_INT16 or
+ * HIP_DTYPE_UINT16), which the kernels dequantize and quantize with `io`;
+ * `scale` and `bias` are fp32. The workspace is the one
+ * hip_group_norm_workspace_bytes gives for hip_dtype. */
+HIP_KERNEL_API int hip_group_norm_qdq(
+    void* stream, const void* input, const void* scale, const void* bias,
+    void* output, int64_t n, int64_t c, int64_t spatial, int64_t groups,
+    int channels_last, int activation, float epsilon, void* workspace,
+    size_t workspace_bytes, int hip_dtype, const hip_qdq_io_t* io);
+
 /* =========================================================================
  * RMS Normalization (ONNX RMSNormalization / SimplifiedLayerNormalization)
  * =========================================================================
@@ -2669,10 +3072,14 @@ HIP_KERNEL_API int hip_group_norm(
  *                        r % scale_rows; 1 is the ordinary shared-gain case,
  *                        >1 is a grouped norm such as scale [G, D] applied to
  *                        input [N, G, D] with axis = -1.
- * `hip_dtype`          : I/O type for input/scale/output -- FLOAT16 or FLOAT32.
+ * `input_dtype`, `scale_dtype`, `output_dtype`: each FLOAT16 or FLOAT32. The
+ *                        math is FP32 and the result is rounded once to the
+ *                        output type, so an fp16 input can take an fp32 scale
+ *                        into an fp16 output (Casts folded into the norm).
  *
- * FLOAT16 automatically uses a packed __half2 body when norm_size is even and
- * all three pointers are 4-byte aligned; otherwise it falls back to scalar.
+ * When all three dtypes are FLOAT16 it automatically uses a packed __half2
+ * body when norm_size is even and all three pointers are 4-byte aligned;
+ * otherwise it falls back to scalar. Mixed dtypes take the scalar body.
  */
 HIP_KERNEL_API int hip_rms_norm(
     void* stream,
@@ -2683,7 +3090,9 @@ HIP_KERNEL_API int hip_rms_norm(
     int64_t norm_size,
     int64_t scale_rows,
     float epsilon,
-    int hip_dtype);
+    int input_dtype,
+    int scale_dtype,
+    int output_dtype);
 
 /* =========================================================================
  * Gated RMS Normalization (com.microsoft GatedRMSNorm)
@@ -2693,7 +3102,8 @@ HIP_KERNEL_API int hip_rms_norm(
  *
  * input / gate / output are [outer, norm_size]; scale is [norm_size].
  * `activation`: 0 = sigmoid(z), 1 = SiLU z * sigmoid(z). FP32 math, one
- * rounding to the I/O type. `hip_dtype`: FLOAT16 or FLOAT32.
+ * rounding to the output type. The input, scale, gate and output dtypes are
+ * each FLOAT16 or FLOAT32.
  */
 HIP_KERNEL_API int hip_gated_rms_norm(
     void* stream,
@@ -2705,7 +3115,10 @@ HIP_KERNEL_API int hip_gated_rms_norm(
     int64_t norm_size,
     int activation,
     float epsilon,
-    int hip_dtype);
+    int input_dtype,
+    int scale_dtype,
+    int gate_dtype,
+    int output_dtype);
 
 /* =========================================================================
  * Engram gate (com.microsoft EngramGate)
@@ -2827,6 +3240,35 @@ HIP_KERNEL_API int hip_hyper_connection_post_mix_norm_quant(
     void* a_quant,
     void* a_scale);
 
+/* Attention heads' rows made ready in one pass. Each row of F32 `rows`
+ * [tokens, width] is taken head by head: with `norm` (F32 [norm_width]) the
+ * head of norm_width values is RMS-normalized (epsilon) and multiplied by it;
+ * with `cos` and `sin` [tokens, rotary_dim / 2] each of `rope_heads` heads is
+ * rotated as hip_rope_forward rotates - its first rotary_dim values paired,
+ * adjacent when `interleaved`, rotary_dim / 2 apart otherwise (a rotated
+ * head is the normalized one). hip_ggml_set_rows (GGML's SET_ROWS) writes
+ * row t into row indices[t] (i32 or i64 by `index_bytes`) of the f16 or f32
+ * (`state_bytes`) state `output` [capacity, width], an index out of
+ * [0, capacity) writing nothing; hip_ggml_head_norm_rope writes F32 rows
+ * [tokens, width] times `scale`. */
+HIP_KERNEL_API int hip_ggml_set_rows(void *stream, const float *rows,
+                                     const void *indices, int index_bytes,
+                                     const float *cos, const float *sin,
+                                     const float *norm, int64_t norm_width,
+                                     float epsilon, void *output,
+                                     int state_bytes, int64_t tokens,
+                                     int64_t width, int64_t capacity,
+                                     int interleaved, int64_t rope_heads,
+                                     int64_t rotary_dim);
+HIP_KERNEL_API int hip_ggml_head_norm_rope(void *stream, const float *rows,
+                                           const float *cos, const float *sin,
+                                           const float *norm,
+                                           int64_t norm_width, float epsilon,
+                                           float scale, float *output,
+                                           int64_t tokens, int64_t width,
+                                           int interleaved, int64_t rope_heads,
+                                           int64_t rotary_dim);
+
 /*
  * 1 to 4 fp16 rows of hip.hyper_connection_up_pre_mix in a single launch:
  *   gate   = MatMulNBits(ScaledSiLU(x))   int4, symmetric (zero point 8)
@@ -2897,11 +3339,17 @@ HIP_KERNEL_API int hip_skip_rms_norm(
     int hip_dtype);
 
 /* hip_skip_rms_norm with a dtype per tensor (bias shares skip's). Besides the
- * all-equal case, which forwards to hip_skip_rms_norm, the supported
- * combination is input FLOAT32, skip FLOAT16, gamma FLOAT16, output FLOAT16,
- * sum FLOAT32: an fp32 residual stream in an fp16 model, with the Casts on
- * skip, gamma and output folded in. Pass sum_dtype = input_dtype when
- * input_skip_bias_sum is null. Returns -1 for any other combination. */
+ * all-equal case, which forwards to hip_skip_rms_norm unless round_sum is
+ * set, the supported combinations are
+ *   - input FLOAT32, skip/gamma/output FLOAT16, sum FLOAT32: an fp32 residual
+ *     stream in an fp16 model, with the Casts on skip, gamma and output
+ *     folded in;
+ *   - input/skip/output/sum FLOAT16, gamma FLOAT32: an fp16 residual stream
+ *     normalized with an fp32 scale.
+ * Pass sum_dtype = input_dtype when input_skip_bias_sum is null. A non-zero
+ * round_sum rounds the sum to sum_dtype before the norm reads it, which is
+ * what a separate Add followed by an RMS norm computes. Returns -1 for any
+ * other combination. */
 HIP_KERNEL_API int hip_skip_rms_norm_mixed(
     void* stream,
     const void* input,
@@ -2917,7 +3365,8 @@ HIP_KERNEL_API int hip_skip_rms_norm_mixed(
     int skip_dtype,
     int gamma_dtype,
     int output_dtype,
-    int sum_dtype);
+    int sum_dtype,
+    int round_sum);
 
 /* Most rows a producer quantizes for hip.matmul_nbits_group: a decode row or
  * the rows of a speculative verify call. */
@@ -3127,6 +3576,21 @@ HIP_KERNEL_API int hip_matmul_nbits(
     const void* pre_unpacked_zp_u8,
     const void* pre_unpacked_zp_fp16);
 
+typedef struct {
+    void* context;
+    void* (*acquire)(void* context, size_t bytes, int required);
+} HipMatmulNbitsWorkspace;
+
+// Tuning and dispatch share one dequant buffer. The callback is used only
+// during this call. Tuning can skip candidates when optional scratch is absent.
+HIP_KERNEL_API int hip_matmul_nbits_with_workspace(
+    void* stream, const void* A, const void* B, const void* scales,
+    const void* zero_points, const void* bias, void* output,
+    int64_t M, int64_t N, int64_t K, int64_t batch_count, int64_t bits,
+    int64_t block_size, int64_t element_size_bytes, int64_t zp_elem_size,
+    const void* pre_unpacked_zp_u8, const void* pre_unpacked_zp_fp16,
+    const HipMatmulNbitsWorkspace* workspace);
+
 // Bitsandbytes FP4/NF4 dequant. Writes row-major [N, K] f32.
 // quant_type 0 is FP4 and 1 is NF4. Even indices read the high nibble.
 HIP_KERNEL_API int hip_dequant_bnb4(
@@ -3220,6 +3684,33 @@ HIP_KERNEL_API int hip_matmul_nbits_wmma_smallm_grouped_supported(
     int cfg, int64_t tile_rows, int64_t N, int64_t K, int64_t bits,
     int64_t block_size, int64_t element_size_bytes);
 
+/* Dense int4 MatMulNBits of a few rows on the direct-B WMMA core of
+ * hip_matmul_nbits_wmma_smallm_grouped: C[M, N] = A[M, K] @ dequant(B)^T
+ * (+ bias[N]), fp16, every row tile reading the weight once.
+ *   B           : packed uint4 [N, num_groups_k * (block_size / 2)] bytes
+ *   scales      : fp16 [N, num_groups_k]
+ *   zero_points : nullptr (symmetric 8), fp16 [N, num_groups_k], or with
+ *                 zp_packed_u4 the MatMulNBits nibble layout
+ *                 [N, ceil(num_groups_k / 2)] bytes
+ * cfg < 0 takes the built-in choice for this shape. K % 32 == 0, power-of-two
+ * block_size >= 32, wave32. Returns 0, a hipError_t, or -1 when the shape or
+ * config cannot run here. */
+HIP_KERNEL_API int hip_matmul_nbits_wmma_smallm(
+    void* stream, int cfg, const void* A, const void* B, const void* scales,
+    const void* zero_points, int zp_packed_u4, const void* bias, void* C,
+    int64_t M, int64_t N, int64_t K, int64_t block_size);
+
+/* Number of configs hip_matmul_nbits_wmma_smallm accepts (0 <= cfg < count). */
+HIP_KERNEL_API int hip_matmul_nbits_wmma_smallm_config_count(void);
+
+/* 1 when hip_matmul_nbits serves this int4 shape with
+ * hip_matmul_nbits_wmma_smallm (row window and HIPDNN_EP_MATMUL_WMMA_SMALLM*
+ * switches included), else 0. 0 as well while HIPDNN_MATMUL_NBITS_WMMA_CFG
+ * pins an LDS-staged WMMA config. */
+HIP_KERNEL_API int hip_matmul_nbits_wmma_smallm_claims(
+    int64_t M, int64_t N, int64_t K, int64_t bits, int64_t block_size,
+    int64_t element_size_bytes);
+
 /* Row tile height of hip_matmul_nbits_wmma_tiled_grouped. */
 #define HIP_MATMUL_NBITS_TILED_GROUPED_ROWS 128
 
@@ -3262,6 +3753,14 @@ HIP_KERNEL_API int hip_matmul_nbits_wmma_tiled_grouped_supported(
 HIP_KERNEL_API int hip_matmul_nbits_dp4a(
     void* stream,
     const void* A, const void* B, const void* scales, const void* zp_u8,
+    const void* bias, void* out,
+    int64_t M, int64_t N, int64_t K, int64_t block_size,
+    void* a_qb_scratch, void* a_scale_scratch);
+
+/** Same as hip_matmul_nbits_dp4a with fp16 zero points [N, ceil(K/block_size)]. */
+HIP_KERNEL_API int hip_matmul_nbits_dp4a_f16zp(
+    void* stream,
+    const void* A, const void* B, const void* scales, const void* zp_fp16,
     const void* bias, void* out,
     int64_t M, int64_t N, int64_t K, int64_t block_size,
     void* a_qb_scratch, void* a_scale_scratch);
@@ -3324,6 +3823,13 @@ HIP_KERNEL_API int hip_matmul_nbits_dp4a_group(
     const int64_t* N, int64_t K, int64_t block_size, int epilogue,
     int quantize_a, void* a_qb_scratch, void* a_scale_scratch);
 
+/** Same as hip_matmul_nbits_dp4a_group with fp16 zero points [N[s], ceil(K/block_size)]. */
+HIP_KERNEL_API int hip_matmul_nbits_dp4a_group_f16zp(
+    void* stream, const void* A, int nseg, const void* const* B,
+    const void* const* scales, const void* const* zp_fp16, void* const* out,
+    const int64_t* N, int64_t K, int64_t block_size, int epilogue,
+    int quantize_a, void* a_qb_scratch, void* a_scale_scratch);
+
 /**
  * hip_matmul_nbits_dp4a_group for 2..8 activation rows, the rows of a
  * speculative verify call: one quantization of the M rows into the scratch
@@ -3345,6 +3851,13 @@ HIP_KERNEL_API int hip_matmul_nbits_dp4a_group(
 HIP_KERNEL_API int hip_matmul_nbits_dp4a_group_rows(
     void* stream, const void* A, int64_t M, int nseg, const void* const* B,
     const void* const* scales, const void* const* zp_u8, void* const* out,
+    const int64_t* N, int64_t K, int64_t block_size, int epilogue,
+    int quantize_a, void* a_qb_scratch, void* a_scale_scratch);
+
+/** Same as hip_matmul_nbits_dp4a_group_rows with fp16 zero points [N[s], ceil(K/block_size)]. */
+HIP_KERNEL_API int hip_matmul_nbits_dp4a_group_rows_f16zp(
+    void* stream, const void* A, int64_t M, int nseg, const void* const* B,
+    const void* const* scales, const void* const* zp_fp16, void* const* out,
     const int64_t* N, int64_t K, int64_t block_size, int epilogue,
     int quantize_a, void* a_qb_scratch, void* a_scale_scratch);
 
@@ -3431,10 +3944,11 @@ HIP_KERNEL_API int hip_matmul_nbits_u4_wmma_stride(
  * returns 0, else -1. hip_matmul_nbits_u4_wmma_run_config is
  * hip_matmul_nbits_u4_wmma_stride with config `cfg` and no other: it returns
  * -2 and launches nothing when `cfg` is not a fused config that serves this
- * N, K and group_size, or the device is not gfx1151, instead of substituting
- * the tuned one. hip_matmul_nbits_u4_wmma_ext_device returns 1 when the
- * current device runs the extended entries (gfx1151 only, where they were
- * measured), else 0; elsewhere no path selects or launches one. */
+ * N, K and group_size, or the device is not gfx1151 or gfx1201, instead of
+ * substituting the tuned one. hip_matmul_nbits_u4_wmma_ext_device returns 1
+ * when the current device runs the extended entries (gfx1151 and gfx1201,
+ * where they were measured), else 0; elsewhere no path selects or launches
+ * one. */
 typedef struct HipMatmulNBitsWmmaConfigDesc {
     int bm, bn, wt_m, wt_n, bk, swizzle_n;
     int fused;   /* 1: dequant fused into the WMMA kernel */
@@ -3934,13 +4448,17 @@ HIP_KERNEL_API int hip_qmoe_ragged_matmul_nbits_get_task_kind(
  * [sorted rows], may be null) multiplies each sorted row's contribution; it is
  * the buffer hip_qmoe_swiglu filled for that row's fc2 input. fc2_bias (fp16
  * [num_experts, width], may be null) is added to each contribution after the
- * row scale, so the fc2 GEMM must not also add it.
+ * row scale, so the fc2 GEMM must not also add it. order_ids (int32
+ * [num_tokens, k], may be null) replaces expert_indices as the ordering key
+ * when expert_indices hold remapped rows; fc2_bias is still indexed by
+ * expert_indices.
  */
 HIP_KERNEL_API int hip_qmoe_reduce_sorted_pairs(
     void* stream,
     const void* sorted_expert_output,
     const void* pair_to_sorted,
     const void* expert_indices,
+    const void* order_ids,
     const void* expert_weights,
     const void* row_scale,
     const void* fc2_bias,
@@ -4683,11 +5201,16 @@ HIP_KERNEL_API int hip_varlen_causal_conv(
 // request whose range is empty or out of bounds leaves its state unchanged.
 // When it is null every request has T / batch tokens.
 // dk must be 32, 64, 128 or 256 and Hv a multiple of Hqk.
+// gate_f16 = 0: decay and beta are fp32 [T, Hv] (gate_stride and
+// gate_scratch are unused). gate_f16 = 1: they are fp16 with token stride
+// gate_stride >= Hv, e.g. the two halves of one [T, 2 * Hv] projection; when
+// the chunked prefill kernel runs, gate_scratch (2 * T * Hv fp32, or null to
+// use the recurrent kernel instead) receives fp32 copies.
 HIP_KERNEL_API int hip_gated_delta_net(
     void* stream,
     const void* qkv,
-    const float* decay,
-    const float* beta,
+    const void* decay,
+    const void* beta,
     const void* cumulative_sequence_length,
     const float* initial_state,
     const float* a_log,
@@ -4701,7 +5224,10 @@ HIP_KERNEL_API int hip_gated_delta_net(
     int64_t head_size_qk,
     int64_t head_size_v,
     float scale,
-    int element_size_bytes);
+    int element_size_bytes,
+    int gate_f16,
+    int64_t gate_stride,
+    void* gate_scratch);
 
 // GGML's GATED_DELTA_NET (llama.cpp's graphs), on the same recurrence: q and
 // k as given, the gate exp(gate), beta as given, scale 1/sqrt(head_size).
@@ -4716,6 +5242,14 @@ HIP_KERNEL_API int hip_gated_delta_net(
 //                 state_stride floats past it (a cache's rows); no snapshot
 //                 is then needed
 // D must be 32, 64, 128 or 256 and Hv a multiple of Hqk.
+//   workspace     (nullable) hip_gated_delta_net_ggml_workspace_bytes of
+//                 device memory (0: none needed): a prompt then runs the
+//                 chunked recurrence on the matrix cores, its chunks' state-
+//                 independent parts prepared there; without it, token by
+//                 token
+// hip_gated_delta_net_ggml_packed takes the same workspace.
+HIP_KERNEL_API size_t hip_gated_delta_net_ggml_workspace_bytes(
+    int64_t batch, int64_t seq_len, int64_t num_heads_v, int64_t head_size);
 HIP_KERNEL_API int hip_gated_delta_net_ggml(
     void* stream,
     const float* q,
@@ -4732,7 +5266,8 @@ HIP_KERNEL_API int hip_gated_delta_net_ggml(
     int64_t num_heads_qk,
     int64_t num_heads_v,
     int64_t head_size,
-    int64_t snapshots);
+    int64_t snapshots,
+    void* workspace);
 
 /* Exact int32 matmul. A is [batch, M, K]. b_batch_stride is 0 when every
  * batch reuses one [K, N] matrix and K*N when B is batch-contiguous.
@@ -4835,6 +5370,59 @@ HIP_KERNEL_API int hip_dynamic_sparse_attention(
     float scale,
     const HipDsaPair* pair);
 
+// com.microsoft SparsePagedAttention, attention_mode = selected_only over the
+// main paged KV cache (f16): writes the packed tokens' K/V into the cache and
+// attends each query row to its own selected request-local positions.
+//   query            [T, N*D]; key, value [T, kvN*D]
+//   key_cache, value_cache [num_blocks, block_size, kvN, D]
+//   cumulative_sequence_length [B+1], past_seqlens [B], block_table
+//                    [B, max_blocks] (int32, device resident; -1 = unmapped)
+//   selected_indices [T, max_selected] request-local positions, selected_counts
+//                    [T]; a position above the row's own or in an unmapped
+//                    block is skipped, an empty row outputs zeros
+//   output           [T, N*D]
+// key_cache_out / value_cache_out are the updated caches: the input buffers
+// themselves, or distinct buffers that first receive a full copy. A request
+// whose metadata is inconsistent (past < 0, or past + tokens beyond
+// max_blocks * block_size) writes nothing and outputs zeros. scale 0 is the
+// caller's to resolve. D must be 128 or 256, N/kvN at most 16, tensors 16-byte
+// aligned, each cache below 4 GiB. workspace must hold
+// hip_sparse_paged_attention_workspace_size() bytes.
+HIP_KERNEL_API size_t hip_sparse_paged_attention_workspace_size(
+    int64_t tokens,
+    int64_t num_heads,
+    int64_t kv_num_heads,
+    int64_t head_size,
+    int64_t max_selected);
+
+HIP_KERNEL_API int hip_sparse_paged_attention(
+    void* stream,
+    const void* query,
+    const void* key,
+    const void* value,
+    const void* key_cache,
+    const void* value_cache,
+    const int32_t* cumulative_sequence_length,
+    const int32_t* past_seqlens,
+    const int32_t* block_table,
+    const int32_t* selected_indices,
+    const int32_t* selected_counts,
+    void* output,
+    void* key_cache_out,
+    void* value_cache_out,
+    void* workspace,
+    size_t workspace_bytes,
+    int64_t tokens,
+    int64_t batch,
+    int64_t num_heads,
+    int64_t kv_num_heads,
+    int64_t head_size,
+    int64_t num_blocks,
+    int64_t block_size,
+    int64_t max_blocks,
+    int64_t max_selected,
+    float scale);
+
 // com.microsoft SparseAttentionIndexer, policy_mode=qsa, packed QK.
 // T = fp16 (element_size_bytes 2) or fp32 (4).
 //   query            [B, S, (N+1)*D] T; the last D channels are the key
@@ -4904,6 +5492,84 @@ HIP_KERNEL_API int hip_sparse_attention_indexer(
     int32_t* selected_counts,
     int pair_format);
 
+// com.microsoft PackedSparseAttentionIndexer, policy_mode=qsa.
+// T = fp16 (element_size_bytes 2) or fp32 (4). The tokens of `batch` requests
+// are packed into `tokens` rows; request b owns rows cumulative[b] ..
+// cumulative[b + 1] - 1.
+//   query            [tokens, N*D] T, or [tokens, (N+1)*D] with key == null
+//                    (packed_key), whose last D channels are the key
+//   key              [tokens, D] T or null
+//   query/key_norm_weight [D] T
+//   cos/sin_cache    [X, R] (rotary_batched 0) or [batch, X, R] (1) T
+//   cumulative_sequence_lengths [batch + 1] int32, past_sequence_lengths
+//                    [batch] int32, past/present_state_lengths [batch, 2]
+//                    int32 (complete blocks, pending keys): all read on the
+//                    device, nothing is copied to the host
+//   past/present_key_state [batch, state_capacity, D] T prepared block keys
+//   past/present_kv_buffer [batch, 2 * r - 1, D] T raw keys of the incomplete
+//                    block
+//   selected_indices [tokens, token_budget + r - 1] int32,
+//   selected_counts  [tokens] int32
+// past_* and present_* may alias; otherwise the valid prefix of the state is
+// copied. A request with inconsistent metadata keeps its state and gets an
+// empty selection. Pointers must be 16-byte aligned. D must be 128,
+// 1 <= N <= 8, R even in (0, D], r <= 32, token_budget / r <= 512.
+// workspace must hold hip_packed_sparse_attention_indexer_workspace_size()
+// bytes.
+HIP_KERNEL_API size_t hip_packed_sparse_attention_indexer_workspace_size(
+    int64_t tokens,
+    int64_t batch,
+    int64_t num_heads,
+    int64_t state_capacity);
+
+HIP_KERNEL_API int hip_packed_sparse_attention_indexer(
+    void* stream,
+    const void* query,
+    const void* key,
+    const void* query_norm_weight,
+    const void* key_norm_weight,
+    const void* cos_cache,
+    const void* sin_cache,
+    const int32_t* cumulative_sequence_lengths,
+    const int32_t* past_sequence_lengths,
+    const void* past_key_state,
+    const void* past_kv_buffer,
+    const int32_t* past_state_lengths,
+    int32_t* selected_indices,
+    int32_t* selected_counts,
+    void* present_key_state,
+    void* present_kv_buffer,
+    int32_t* present_state_lengths,
+    void* workspace,
+    size_t workspace_bytes,
+    int64_t tokens,
+    int64_t batch,
+    int64_t num_heads,
+    int64_t head_size,
+    int64_t rotary_width,
+    int64_t rotary_rows,
+    int64_t rotary_batched,
+    int64_t state_capacity,
+    int64_t compress_ratio,
+    int64_t token_budget,
+    int element_size_bytes,
+    float epsilon,
+    float scale);
+
+/* =========================================================================
+ * Conv workspace.
+ * =========================================================================
+ * Some shapes are faster with the reduction split across blocks
+ * (split-K), which needs device memory for the partial sums. The kernel asks for
+ * it through `workspace_fn(workspace_ctx, bytes)`: called at most once per
+ * hip_conv call, before any launch, with the size the chosen plan needs. The
+ * returned device pointer must stay valid until the work enqueued on `stream`
+ * has run, and may be reused by a later hip_conv on the same stream (stream
+ * order serialises them). A NULL return, or a NULL `workspace_fn`, is not an
+ * error: the kernel then uses a path that needs no workspace.
+ */
+typedef void* (*hip_conv_workspace_fn)(void* ctx, size_t bytes);
+
 /* =========================================================================
  * Conv — general forward convolution (1D / 2D / 3D spatial)
  * =========================================================================
@@ -4933,6 +5599,7 @@ HIP_KERNEL_API int hip_sparse_attention_indexer(
  * Supported hip_dtypes: HIP_DTYPE_FLOAT32, HIP_DTYPE_FLOAT16,
  * HIP_DTYPE_BFLOAT16, HIP_DTYPE_INT32. All of input / weights / bias / output
  * share the dtype.
+ *
  * Returns: 0 on success, non-zero on failure.
  */
 HIP_KERNEL_API int hip_conv(
@@ -4950,7 +5617,9 @@ HIP_KERNEL_API int hip_conv(
     int64_t s0, int64_t s1, int64_t s2,
     int64_t p0, int64_t p1, int64_t p2,
     int64_t dil0, int64_t dil1, int64_t dil2,
-    int64_t group);
+    int64_t group,
+    hip_conv_workspace_fn workspace_fn,  /* nullable, see "Workspace" above */
+    void* workspace_ctx);
 
 /* =========================================================================
  * ConvTranspose — forward transposed convolution (2D spatial)
@@ -4997,7 +5666,8 @@ HIP_KERNEL_API int hip_conv_transpose(
     int64_t group);
 
 // fp16 GEMV out[N] = a[K] . B[K, N] with B row-major (N contiguous), fp32
-// accumulation. For narrow decode MatMuls such as an MoE router (N=128).
+// accumulation. For single-row decode MatMuls, from MoE routers (N=128) to
+// dense projections.
 // N must be a multiple of 8 and B 16-byte aligned; returns -1 otherwise.
 HIP_KERNEL_API int hip_gemv_f16_kn(void* stream, const void* a, const void* B,
                                    void* out, int64_t K, int64_t N);
@@ -5006,6 +5676,11 @@ HIP_KERNEL_API int hip_gemv_f16_kn(void* stream, const void* a, const void* B,
 // fp32 accumulation: a one-row MatMul against a transposed B. float4 loads
 // when K is a multiple of 4 and a and B are 16-byte aligned.
 HIP_KERNEL_API int hip_gemv_f32_nk(void* stream, const void* a, const void* B,
+                                   void* out, int64_t K, int64_t N);
+
+// fp32 variant of hip_gemv_f16_kn (fp32 MoE routers). N must be a multiple of
+// 4 and B 16-byte aligned; returns -1 otherwise.
+HIP_KERNEL_API int hip_gemv_f32_kn(void* stream, const void* a, const void* B,
                                    void* out, int64_t K, int64_t N);
 
 /* =========================================================================
@@ -5094,17 +5769,97 @@ HIP_KERNEL_API int hip_kv_pareto_k8v8_gqa(void* stream, const void* query,
  * success.
  * =================================================================== */
 
+/* The F32 pre-mix and post-mix-norm (llama.cpp's ggml path) that also write
+ * `output` / `normed` as Q8_1 blocks into `quantized`, as hip_quantize_q8_1
+ * writes them with K a multiple of 32 dividing the row (hidden % 32 == 0):
+ * `sum_integer` holds one row's integer sums (hip/kquant_abi.h). */
+HIP_KERNEL_API int hip_hyper_connection_pre_mix_q8_1(
+    void *stream, const float *streams, const float *pre_mix, float *output,
+    void *quantized, int64_t rows, int64_t branches, int64_t hidden,
+    int feature_gate, int gate_sigmoid, float reduction_scale,
+    int sum_integer);
+HIP_KERNEL_API int hip_hyper_connection_post_mix_norm_q8_1(
+    void *stream, const float *streams, const float *block_output,
+    const float *gate, const float *stream_mix, const float *scale,
+    float *residual, float *normed, void *quantized, int64_t rows,
+    int64_t branches, int64_t hidden, int feature_gate, int gate_activation,
+    float epsilon, int sum_integer);
+
 HIP_KERNEL_API int hip_quantize_q8_1(void *stream, const float *activation,
                                      void *quantized_activation, int64_t M,
                                      int64_t K, int64_t batch_count);
 
-/* residual = lhs + rhs, then RMSNorm(residual) * scale into Q8_1. */
+/* Each of `rows` rows [K] divided by its divisor
+ * exp(exp_scale * clamp(ceil(log_scale * log(amax_scale * max|row|)),
+ * exponent_min, exponent_max)), quantized into Q8_1 as hip_quantize_q8_1
+ * does, and the divisors into `scales` [rows], each times
+ * `multipliers[row]` when `multipliers` is not null. */
+HIP_KERNEL_API int hip_quantize_q8_1_row_scaled(
+    void *stream, const float *activation, void *quantized_activation,
+    float *scales, int64_t rows, int64_t K, float amax_scale, float log_scale,
+    float exponent_min, float exponent_max, float exp_scale,
+    const float *multipliers);
+
+/* hip_quantize_q8_1 of the value act(activation * input_scale)
+ * (input_activation a hip_kquant_quantize_input_t: SiLU x / (1 + exp(-x)), or
+ * max(x, 0) squared) times gate_act(gate[i]) when `gate` is not null
+ * (gate_activation a hip_kquant_quantize_gate_t: the sigmoid
+ * 1 / (1 + exp(-g))), each step an F32 operation. */
+HIP_KERNEL_API int hip_quantize_q8_1_prologue(
+    void *stream, const float *activation, void *quantized_activation,
+    int64_t M, int64_t K, int64_t batch_count, float input_scale,
+    int input_activation, const float *gate, int gate_activation);
+
+/* residual = lhs + rhs, then RMSNorm(residual) * scale into Q8_1, and into
+ * `normalized` as F32 when it is not null. With `rhs_scale` the addend is
+ * RMSNorm(rhs) * rhs_scale (epsilon `rhs_epsilon`) instead: a sandwich
+ * norm's post-norm of the block's output, added to the residual stream. */
 HIP_KERNEL_API int hip_skip_rms_norm_q8_1(void *stream, const float *lhs,
                                           const float *rhs, const float *scale,
                                           float *residual,
                                           void *quantized_activation,
                                           int64_t row_count, int64_t K,
-                                          float epsilon);
+                                          float epsilon, float *normalized,
+                                          const float *rhs_scale,
+                                          float rhs_epsilon);
+
+/* hip_kquant_matmul_q8_1 of one activation row by up to four weights of one
+ * format and K (`parts` of them, part p's `Ns[p]` rows from
+ * packed_weights[p] into outputs[p]) in one launch: a layer's projections of
+ * the same input (Q, K and V; a Mamba-2 in_proj's parts). One row only. */
+HIP_KERNEL_API int hip_kquant_matmul_q8_1_parts(
+    void *stream, const void *quantized_activation,
+    const void *const *packed_weights, float *const *outputs,
+    const int64_t *Ns, int parts, int64_t K, int format_id);
+
+/* Each `group_width` values of `rows` rows [K] (input * gate / (1 +
+ * exp(-gate)) when `gate` is not null) RMS-normalized (epsilon) and
+ * multiplied by `gamma` (its value at each row offset modulo
+ * `gamma_period`: group_width, or K for a weight a group), quantized into
+ * Q8_1 as hip_quantize_q8_1 quantizes `rows` rows. group_width is a multiple
+ * of 32 dividing K. */
+HIP_KERNEL_API int hip_rms_norm_q8_1(void *stream, const float *input,
+                                     const float *gate, const float *gamma,
+                                     int64_t gamma_period,
+                                     void *quantized_activation, int64_t rows,
+                                     int64_t K, int64_t group_width,
+                                     float epsilon);
+
+/* Reads `bytes` of `data` (its whole 16-byte words) on `workgroups`
+ * workgroups and drops them: they are then in the last-level cache for
+ * whatever reads them next. */
+HIP_KERNEL_API int hip_prefetch_bytes(void *stream, const void *data,
+                                      size_t bytes, int workgroups);
+
+/* GGML's GET_ROWS of a packed table: rows `indices` (index_count of them,
+ * each below row_count) of `table`, width values each in format_id's blocks,
+ * decoded to F32 [index_count, width]. An index out of range writes NaNs and
+ * sets *error_flag (device memory) to -1. */
+HIP_KERNEL_API int hip_kquant_get_rows(void *stream, const void *table,
+                                       const int32_t *indices, float *output,
+                                       int64_t index_count, int64_t row_count,
+                                       int64_t width, int format_id,
+                                       int *error_flag);
 
 /* A strided read of `src` made dense: element (i0, i1, i2, i3) of `dst`
  * (extents[0..3], outermost first) is source element
@@ -5117,6 +5872,59 @@ HIP_KERNEL_API int hip_strided_gather(void *stream, void *dst, const void *src,
 
 /* Two to eight rows run llama.cpp's MMVQ over several columns, whose
  * Q4_K/Q5_K minimums take the quants' integer sums as llama.cpp's do. */
+/* A few F32 rows [batches, rows, K] by dense matrices [batches, N, K] (K
+ * contiguous) of f32, f16 or bf16 weights (format), into output
+ * [batches, rows, N], accumulated in F32: llama.cpp's ggml path's decode
+ * step by a weight kept dense, batch b's rows by matrix b.
+ * hip_ggml_gemv_supported says whether the call fits (at most 4 rows a
+ * batch, at most 65535 batches, rows of whole 16-byte chunks, 16-byte aligned
+ * input and weight). */
+#define HIP_GGML_GEMV_F32 0
+#define HIP_GGML_GEMV_F16 1
+#define HIP_GGML_GEMV_BF16 2
+HIP_KERNEL_API int hip_ggml_gemv_supported(const void *input,
+                                           const void *weight, int64_t rows,
+                                           int64_t N, int64_t K,
+                                           int64_t batches, int format);
+HIP_KERNEL_API int hip_ggml_gemv(void *stream, const float *input,
+                                 const void *weight, float *output,
+                                 int64_t rows, int64_t N, int64_t K,
+                                 int64_t batches, int format);
+
+/* `count` f32 values as bf16 by dropping their low 16 bits, into
+ * `narrowed`; sets *inexact (device memory, zeroed by the caller) when any
+ * value had one of those bits set, so the bf16 copy holds the same values
+ * exactly when it stays zero. */
+HIP_KERNEL_API int hip_ggml_narrow_exact(void *stream, const float *source,
+                                         void *narrowed, int64_t count,
+                                         int *inexact);
+
+/* Any number of F32 rows [rows, K] by a narrow dense matrix [N, K] (N at
+ * most 8; K contiguous, format as hip_ggml_gemv's) into output [rows, N],
+ * accumulated in F32: a prompt's product by a weight kept dense of a few
+ * outputs (a shared expert's gate, a hyper-connection's mixing weights).
+ * hip_ggml_narrow_matmul_supported says whether the call fits (rows of whole
+ * 16-byte chunks, 16-byte aligned input and weight). */
+HIP_KERNEL_API int hip_ggml_narrow_matmul_supported(const void *input,
+                                                    const void *weight,
+                                                    int64_t rows, int64_t N,
+                                                    int64_t K, int format);
+HIP_KERNEL_API int hip_ggml_narrow_matmul(void *stream, const float *input,
+                                          const void *weight, float *output,
+                                          int64_t rows, int64_t N, int64_t K,
+                                          int format);
+
+/* F32 rows [rows, K] as F16 for a product by an F16 weight, each times the
+ * power of two that brings its norm below one: its products are then at most
+ * the weight rows' norms and stay in F16's range. hip_ggml_scale_rows takes
+ * the product [rows, N] back to F32 by the inverses in `scales` [rows]. */
+HIP_KERNEL_API int hip_ggml_half_rows(void *stream, const float *input,
+                                      void *output, float *scales, int64_t rows,
+                                      int64_t K);
+HIP_KERNEL_API int hip_ggml_scale_rows(void *stream, const void *input,
+                                       const float *scales, float *output,
+                                       int64_t rows, int64_t N);
+
 HIP_KERNEL_API int hip_kquant_matmul_q8_1(void *stream,
                                           const void *quantized_activation,
                                           const void *packed_weights,
@@ -5124,40 +5932,252 @@ HIP_KERNEL_API int hip_kquant_matmul_q8_1(void *stream,
                                           int64_t K, int64_t batch_count,
                                           int format_id);
 
-/* SiLU(activation * gate^T) * (activation * up^T). Several rows need
- * `output_scratch` of M * N floats for the gate projection. */
+/* act(activation * gate^T) * (activation * up^T), act a hip_kquant_glu_t
+ * (SiLU or GELU's tanh approximation). Several rows need `output_scratch` of
+ * M * N floats for the gate projection. */
 HIP_KERNEL_API int hip_kquant_swiglu_q8_1(
     void *stream, const void *quantized_activation, const void *gate_weights,
     const void *up_weights, float *output, int64_t M, int64_t N, int64_t K,
-    int64_t batch_count, int gate_format_id, int up_format_id,
+    int64_t batch_count, int gate_format_id, int up_format_id, int activation,
     void *output_scratch, size_t output_scratch_size);
+
+/* act(gate) * up over `count` floats (`output` may be `up`), act a
+ * hip_kquant_glu_t: a gated product's epilogue. */
+HIP_KERNEL_API int hip_kquant_glu_f32(void *stream, const float *gate,
+                                      const float *up, float *output,
+                                      int64_t count, int activation);
 
 /* A mixture of experts' products (GGML's MUL_MAT_ID). Packed weights are
  * [E, N, K]: expert_count matrices one after another. expert_ids [T, S] chose
  * an expert per route; route s of token t reads Q8_1 activation row
- * (t, s % activation_routes) of [T, R, K]. Expert ids out of range set
- * `device_error_flag` (an int on the device) and write NaN. */
+ * (t, s % activation_routes) of [T, R, K]. `bias`, when not null, holds a row
+ * [E, N] per expert added to its products (GGML's ADD_ID). Expert ids out of
+ * range set `device_error_flag` (an int on the device) and write NaN. */
 HIP_KERNEL_API int hip_kquant_mul_mat_id_q8_1(
     void *stream, const void *quantized_activations, const void *packed_weights,
-    const int32_t *expert_ids, float *output, int64_t token_count,
-    int64_t activation_routes, int64_t selected_experts, int64_t expert_count,
-    int64_t N, int64_t K, int format_id, void *device_error_flag);
+    const int32_t *expert_ids, const float *bias, float *output,
+    int64_t token_count, int64_t activation_routes, int64_t selected_experts,
+    int64_t expert_count, int64_t N, int64_t K, int format_id,
+    void *device_error_flag);
 
-/* SiLU(gate projection) * up projection of each route, output [T, S, N]. */
-HIP_KERNEL_API int hip_kquant_mul_mat_id_swiglu_q8_1(
+
+/* Each token's S routes (activations [T, S, K]) by their experts, plus the
+ * expert's `bias` row [E, N] when not null, each times route_weights [T, S]
+ * (and its expert's `expert_scale` [E] when that is not null), added in
+ * route order: output [T, N]. Then `addend` [T, N] when not null, times
+ * sigmoid(addend_gate [T]) when that is not null (a shared expert and its
+ * gate), is added; or, with `shared_activation` (`addend` null), the addend
+ * a shared expert's down projection makes here: Q8_1 `shared_activation`
+ * [T, shared_K] by `shared_weights` [N, shared_K] in `shared_format_id`
+ * (Q8_0), times sigmoid(addend_gate) alike. */
+HIP_KERNEL_API int hip_kquant_mul_mat_id_weighted_sum_q8_1(
+    void *stream, const void *quantized_activations, const void *packed_weights,
+    const int32_t *expert_ids, const float *route_weights, const float *bias,
+    float *output, int64_t token_count, int64_t selected_experts,
+    int64_t expert_count, int64_t N, int64_t K, int format_id,
+    void *device_error_flag, const float *addend, const float *addend_gate,
+    const void *shared_activation, const void *shared_weights, int64_t shared_K,
+    int shared_format_id, const float *expert_scale);
+
+/* The GLU of each route's gate and up projections, each with its expert's
+ * bias row [E, N] when not null: SiLU(gate) * up, or with a positive `limit`
+ * GGML's SWIGLU_OAI as hip_swiglu_clamped computes it (alpha, beta, limit),
+ * or GEGLU (GELU's tanh form) when `gelu`. Output [T, S, N]. A fused gate-up
+ * weight when `expert_rows` is not 0: each expert's matrix of expert_rows
+ * rows, the gate's N from row `gate_row_offset`, the up's from
+ * `up_row_offset` (no biases then). `q8_output` (nullable) as the _q8out
+ * entries'. */
+HIP_KERNEL_API int hip_kquant_mul_mat_id_glu_q8_1(
     void *stream, const void *quantized_activations, const void *gate_weights,
     const void *up_weights, const int32_t *expert_ids, float *output,
     int64_t token_count, int64_t activation_routes, int64_t selected_experts,
     int64_t expert_count, int64_t N, int64_t K, int gate_format_id,
-    int up_format_id, void *device_error_flag);
+    int up_format_id, const float *gate_bias, const float *up_bias, float alpha,
+    float beta, float limit, int gelu, int64_t expert_rows,
+    int64_t gate_row_offset, int64_t up_row_offset, void *device_error_flag,
+    void *q8_output, unsigned *block_counters);
 
-/* Each token's S routes (activations [T, S, K]) by their experts, each times
- * route_weights [T, S], added in route order: output [T, N]. */
-HIP_KERNEL_API int hip_kquant_mul_mat_id_weighted_sum_q8_1(
+/* The routed GLU of a fused gate-up product [rows, row_width]: columns
+ * gate_offset and up_offset on, N each, into `output` [rows, N]. */
+HIP_KERNEL_API int hip_kquant_moe_glu_fused_f32(
+    void *stream, const float *product, float *output,
+    const int32_t *expert_ids, int64_t rows, int64_t N, int64_t expert_count,
+    int64_t row_width, int64_t gate_offset, int64_t up_offset, int gelu,
+    float alpha, float beta, float limit, void *device_error_flag);
+
+/* A row program (hip.row_program): `rows_count` rows of K values (K a
+ * multiple of 32 when the program stores Q8_1), each run through
+ * `instructions` instructions of 4 int32 (`code`: opcode, destination, a, b)
+ * on `registers` row registers and HIP_ROW_PROGRAM_MAX_SCALARS scalar slots:
+ *   LOAD d, i          register d = row of rows[i] (F16 when bit i of
+ *                      `half_rows` is set, F32 otherwise)
+ *   RMS s, r, eps      scalar s = 1 / sqrt(mean(r^2) + eps) (eps's F32 bits)
+ *   CENTER d, r        d = r - mean(r)
+ *   SCALE d, r, s      d = r * scalar s
+ *   MUL_VECTOR d, r, v d = r * vectors[v] (K values)
+ *   MUL_SCALAR d, r, v d = r * vectors[v][0]
+ *   ADD_VECTOR d, r, v d = r + vectors[v] (K values)
+ *   MIN_SCALAR d, r, v d = min(r, vectors[v][0]) / max (a NaN of r kept, as
+ *   / MAX_SCALAR       hip.min and hip.max keep it)
+ *   ADD d, r, q / MUL  d = r + q / r * q
+ *   GELU d, r, tanh    d = GELU(r), its tanh form when `tanh` is 1
+ *   STORE o, r         outputs[o] (F32 rows) = r
+ *   STORE_F16 o, r     outputs[o] (F16 rows) = r rounded to F16
+ *   STORE_Q8 o, r      outputs[o] (Q8_1 rows) = r quantized, as
+ *                      hip_quantize_q8_1 quantizes it. */
+/* (hip/row_program_abi.h: the opcodes and limits.) */
+HIP_KERNEL_API int hip_row_program(void *stream, const void *const *rows,
+                                   int row_count_inputs, int half_rows,
+                                   const float *const *vectors,
+                                   int vector_count, void *const *outputs,
+                                   int output_count, const int32_t *code,
+                                   int instructions, int registers,
+                                   int64_t rows_count, int64_t K);
+
+/* The products above, with their values quantized as they are written:
+ * `q8_output` receives the output's rows (N a multiple of 32) in Q8_1, as
+ * hip_quantize_q8_1_prologue would make them from `output` with
+ * `output_activation` (0 none, 2 max(v, 0) squared; the GLUs' none), which
+ * is still written. `block_counters` holds one zero counter a Q8_1 block of
+ * the output, left zero: the decode kernels count each block's values in it
+ * and the lane group that completes a block writes it; other paths quantize
+ * the output after. */
+HIP_KERNEL_API int hip_kquant_matmul_q8_1_q8out(
+    void *stream, const void *quantized_activation, const void *packed_weights,
+    float *output, int64_t M, int64_t N, int64_t K, int64_t batch_count,
+    int format_id, void *q8_output, int output_activation,
+    unsigned *block_counters);
+HIP_KERNEL_API int hip_kquant_swiglu_q8_1_q8out(
+    void *stream, const void *quantized_activation, const void *gate_weights,
+    const void *up_weights, float *output, int64_t M, int64_t N, int64_t K,
+    int64_t batch_count, int gate_format_id, int up_format_id, int activation,
+    void *output_scratch, size_t output_scratch_size, void *q8_output,
+    unsigned *block_counters);
+HIP_KERNEL_API int hip_kquant_mul_mat_id_q8_1_q8out(
     void *stream, const void *quantized_activations, const void *packed_weights,
-    const int32_t *expert_ids, const float *route_weights, float *output,
+    const int32_t *expert_ids, const float *bias, float *output,
+    int64_t token_count, int64_t activation_routes, int64_t selected_experts,
+    int64_t expert_count, int64_t N, int64_t K, int format_id,
+    void *device_error_flag, void *q8_output, int output_activation,
+    unsigned *block_counters);
+
+/* MMQ runs a product in the tile width (activation columns a tile) its
+ * autotune table resolves for the product's shape (autotune/kquant_mmq;
+ * HIPDNN_KQUANT_MMQ_LUT_LOG=1 logs each shape's width once). The _configured
+ * entries below run it in `tile_width` instead (16, 32, ..., 128; 0 resolves
+ * it), for the table's sweep and for tests: -1 when that width does not run
+ * the product. A width runs it when the format's row tile at that width,
+ * hip_kquant_mmq_tile_rows (0: no tile), divides N. */
+HIP_KERNEL_API int hip_kquant_mmq_tile_rows(int format_id, int tile_width);
+
+
+/* A mixture of experts' products by MMQ (gfx1151, many tokens): the routed
+ * rows sorted by expert into `workspace` (hip_kquant_mmq_moe_workspace_bytes
+ * of it) with their activations packed for MMQ by _prepare, then each
+ * expert's tile products by _matmul into output [T, S, N]; one prepare
+ * serves several matmuls of the same activations and
+ * ids, in stream order (a matmul lists its column tiles in the workspace). */
+HIP_KERNEL_API int hip_kquant_mmq_moe_is_supported(int64_t token_count,
+                                                   int64_t selected_experts,
+                                                   int64_t expert_count,
+                                                   int64_t N, int64_t K,
+                                                   int format_id);
+HIP_KERNEL_API size_t hip_kquant_mmq_moe_workspace_bytes(
     int64_t token_count, int64_t selected_experts, int64_t expert_count,
-    int64_t N, int64_t K, int format_id, void *device_error_flag);
+    int64_t K);
+HIP_KERNEL_API int hip_kquant_mmq_moe_prepare(
+    void *stream, const void *quantized_activations, const int32_t *expert_ids,
+    int64_t token_count, int64_t activation_routes, int64_t selected_experts,
+    int64_t expert_count, int64_t K, int format_id, void *workspace,
+    void *device_error_flag);
+HIP_KERNEL_API int hip_kquant_mmq_moe_matmul(
+    void *stream, const void *workspace, const void *quantized_activations,
+    const void *packed_weights, float *output, int64_t token_count,
+    int64_t selected_experts, int64_t expert_count, int64_t N, int64_t K,
+    int format_id);
+HIP_KERNEL_API int hip_kquant_mmq_moe_matmul_configured(
+    void *stream, const void *workspace, const void *quantized_activations,
+    const void *packed_weights, float *output, int64_t token_count,
+    int64_t selected_experts, int64_t expert_count, int64_t N, int64_t K,
+    int format_id, int tile_width);
+/* The gated routed product act(gate) * up (`activation` a hip_kquant_glu_t)
+ * in one MMQ pass over each expert's gate and up matrices (N rows each, one
+ * format) after _prepare, into output [T, S, N]: K whole 256-value steps and
+ * a tile dividing the rows, else -1 (nothing run). */
+HIP_KERNEL_API int hip_kquant_mmq_moe_glu(
+    void *stream, const void *workspace, const void *gate_weights,
+    const void *up_weights, float *output, int64_t token_count,
+    int64_t selected_experts, int64_t expert_count, int64_t N, int64_t K,
+    int format_id, int activation);
+
+/* projected [T, S, N], plus each route's expert's `bias` row [E, N] when not
+ * null, times route_weights [T, S], added in route order; then `addend` and
+ * `addend_gate` as hip_kquant_mul_mat_id_weighted_sum_q8_1 adds them. */
+HIP_KERNEL_API int hip_kquant_moe_weighted_sum_f32(
+    void *stream, const float *projected, const int32_t *expert_ids,
+    const float *route_weights, const float *bias, float *output,
+    int64_t tokens, int64_t selected_experts, int64_t N, int64_t expert_count,
+    void *device_error_flag, const float *addend, const float *addend_gate,
+    const float *expert_scale);
+/* A mixture of experts' routing, one row of router logits [experts] a token:
+ * gate them (HIP_MOE_ROUTE_GATE_SOFTMAX: a softmax over the experts;
+ * _SIGMOID: each logit's sigmoid, selected by the sigmoid plus `bias`
+ * [experts] and weighted by the sigmoid alone; _NONE: the logits), select the
+ * `selected_count` largest (ties to the lower expert) into expert_ids
+ * [rows, selected], then their weights: divided by
+ * max(their sum, denominator_floor) when the floor is positive (with
+ * `additive_floor`, by sum + floor), or a softmax over them
+ * (`delayed_softmax`, gate _NONE), times `scale`. The gates and bounds are
+ * hip/moe_route_abi.h's. */
+HIP_KERNEL_API int hip_moe_route(void *stream, const float *logits,
+                                 float *weights, int32_t *expert_ids,
+                                 int64_t row_count, int64_t expert_count,
+                                 int64_t selected_count, int gate,
+                                 float denominator_floor, int delayed_softmax,
+                                 float scale, int additive_floor,
+                                 const float *bias);
+
+/* The routed GLU of `gate` and `up` rows [rows, N] (`output` may be `up`),
+ * as hip_kquant_mul_mat_id_glu_q8_1 ends: each with its row's expert's
+ * bias when not null. */
+HIP_KERNEL_API int hip_kquant_moe_glu_f32(
+    void *stream, const float *gate, const float *up, float *output,
+    const int32_t *expert_ids, const float *gate_bias, const float *up_bias,
+    int64_t rows, int64_t N, int64_t expert_count, float alpha, float beta,
+    float limit, void *device_error_flag);
+
+/* Each routed row of `output` [rows, N] plus its expert's `bias` row [E, N]. */
+HIP_KERNEL_API int hip_kquant_moe_bias_f32(void *stream, float *output,
+                                           const int32_t *expert_ids,
+                                           const float *bias, int64_t rows,
+                                           int64_t N, int64_t expert_count,
+                                           void *device_error_flag);
+
+/* GGML's SSM_CONV of one sequence with its state in place: x [tokens,
+ * channels] token-major, weights [channels, kernel], state [channels,
+ * kernel - 1]; output[t, c] = act(sum_k sx[c][t + k] * weights[c][k] +
+ * bias[c]) with sx[c] the state's columns then the tokens', bias [channels]
+ * when not null, act SiLU when `activation` is 1; new_state (which may be
+ * `state`) gets sx[c]'s last kernel - 1 columns. */
+HIP_KERNEL_API int hip_ssm_conv_ggml_cache_f32(
+    void *stream, const float *x, const float *weights, const float *state,
+    float *output, float *new_state, int64_t tokens, int64_t channels,
+    int64_t kernel, int activation, const float *bias);
+
+/* GGML's gated delta rule of one sequence over packed rows qkv [T,
+ * (2 Hk + Hv) D] (q heads, k heads, v heads): q and k normalized by
+ * 1 / sqrt(sum(x^2) + norm_epsilon), value head h reading q/k head h mod Hk,
+ * the gate exp(a[h] softplus(alpha[t, h] + dt_bias[h])), beta
+ * sigmoid(beta[t, h]); attention rows [T, Hv D] into `out`, scaled by
+ * 1 / sqrt(D), the state [Hv, D, D] from initial_state to final_state (which
+ * may be the same buffer); `workspace` as hip_gated_delta_net_ggml's (batch
+ * 1). */
+HIP_KERNEL_API int hip_gated_delta_net_ggml_packed(
+    void *stream, const float *qkv, const float *alpha, const float *beta,
+    const float *dt_bias, const float *a, const float *initial_state,
+    float *out, float *final_state, int64_t seq_len, int64_t num_heads_qk,
+    int64_t num_heads_v, int64_t head_size, float norm_epsilon,
+    void *workspace);
 
 /* The F32 activation is quantized into `q8_1_scratch` on the way. */
 HIP_KERNEL_API int hip_kquant_matmul(
@@ -5165,22 +6185,33 @@ HIP_KERNEL_API int hip_kquant_matmul(
     float *output, int64_t M, int64_t N, int64_t K, int64_t batch_count,
     int format_id, void *q8_1_scratch, size_t q8_1_scratch_size);
 
-/* llama.cpp's quantized tile product (MMQ) on gfx1151, for at least 9 rows and
- * N a multiple of the format's row tile; K is a multiple of 256. MMQ-layout
- * activations need HIP_KQUANT_MMQ_PADDING_BYTES of addressable padding past
- * the last input tile (a tile of 128 rows of four Q8_1 blocks), and
- * hip_kquant_mmq_f32's F32 ones HIP_KQUANT_MMQ_F32_ALIGNMENT alignment. */
+/* llama.cpp's quantized tile product (MMQ) on gfx1151, for at least 9 rows;
+ * K is a multiple of 256, or for a format of 32-value blocks at least 256 and
+ * a multiple of 32 (a last part of 256 values run as a step shifted back
+ * into the rows). MMQ-layout activations hold a row in whole 128-value
+ * blocks and need HIP_KQUANT_MMQ_PADDING_BYTES of addressable padding past
+ * the last input tile (a tile of 128 rows of four Q8_1 blocks). An
+ * `mmq_scratch` (or hip_kquant_mmq_f32's `q8_scratch`) below holds them and,
+ * past them, the partial sums of a product of few tiles split over a long K:
+ * hip_kquant_mmq_scratch_bytes for `rows` rows of K by N rows of the format
+ * (0 on overflow). hip_kquant_mmq_f32's F32 activations need
+ * HIP_KQUANT_MMQ_F32_ALIGNMENT alignment. */
 #define HIP_KQUANT_MMQ_PADDING_BYTES (128 * 4 * 36)
 #define HIP_KQUANT_MMQ_F32_ALIGNMENT 16
+HIP_KERNEL_API size_t hip_kquant_mmq_scratch_bytes(int64_t rows, int64_t N,
+                                                   int64_t K, int format_id);
 
 HIP_KERNEL_API int hip_kquant_mmq_is_supported(int64_t M, int64_t N, int64_t K,
                                                int64_t batch_count,
                                                int format_id);
 
 /* Whether the product must start from standard Q8_1 blocks
- * (hip_kquant_mmq_from_q8_1) because the format reads their sums; otherwise
- * F32 activations may be quantized straight into the MMQ layout. */
-HIP_KERNEL_API int hip_kquant_mmq_reads_q8_1(int format_id);
+ * (hip_kquant_mmq_from_q8_1): K has values past its whole 256-value steps;
+ * otherwise F32 activations may be quantized straight into the MMQ layout
+ * (hip_kquant_mmq_f32: as hip_quantize_q8_1 quantizes them for a format that
+ * reads the blocks' sums). hip_kquant_mmq_packed_q8_1 runs only where K is
+ * whole steps. */
+HIP_KERNEL_API int hip_kquant_mmq_reads_q8_1(int64_t K, int format_id);
 
 HIP_KERNEL_API int hip_kquant_mmq_packed_q8_1(void *stream,
                                               const void *mmq_activation,
@@ -5189,11 +6220,37 @@ HIP_KERNEL_API int hip_kquant_mmq_packed_q8_1(void *stream,
                                               int64_t N, int64_t K,
                                               int64_t batch_count,
                                               int format_id);
+HIP_KERNEL_API int hip_kquant_mmq_packed_q8_1_configured(
+    void *stream, const void *mmq_activation, const void *packed_weights,
+    float *output, int64_t M, int64_t N, int64_t K, int64_t batch_count,
+    int format_id, int tile_width);
 
 HIP_KERNEL_API int hip_kquant_mmq_from_q8_1(
     void *stream, const void *quantized_activation, void *mmq_scratch,
     const void *packed_weights, float *output, int64_t M, int64_t N, int64_t K,
     int64_t batch_count, int format_id);
+
+/* A gated product act(gate) * up (`activation` a hip_kquant_glu_t) in one
+ * MMQ pass over both weight matrices (N rows each, one format), from
+ * standard Q8_1 rows packed into `mmq_scratch`. Supported where K is whole
+ * 256-value steps and a tile divides the rows. */
+HIP_KERNEL_API int hip_kquant_mmq_glu_is_supported(int64_t M, int64_t N,
+                                                   int64_t K,
+                                                   int64_t batch_count,
+                                                   int format_id);
+HIP_KERNEL_API int hip_kquant_mmq_glu_from_q8_1(
+    void *stream, const void *quantized_activation, void *mmq_scratch,
+    const void *gate_weights, const void *up_weights, float *output, int64_t M,
+    int64_t N, int64_t K, int64_t batch_count, int format_id, int activation);
+
+/* Up to four products of one standard-Q8_1 activation (one format, K whole
+ * 256-value steps, one sample) packed once for every part's MMQ, part p
+ * `Ns[p]` rows of `weights[p]` into `outputs[p]`. -1 when a part is not
+ * MMQ's: the caller runs them one by one. */
+HIP_KERNEL_API int hip_kquant_mmq_parts_from_q8_1(
+    void *stream, const void *quantized_activation, void *mmq_scratch,
+    const void *const *weights, float *const *outputs, const int64_t *Ns,
+    int parts, int64_t M, int64_t K, int format_id);
 
 HIP_KERNEL_API int hip_kquant_mmq_f32(void *stream, const float *activation,
                                       void *q8_scratch,
@@ -5202,32 +6259,111 @@ HIP_KERNEL_API int hip_kquant_mmq_f32(void *stream, const float *activation,
                                       int64_t K, int64_t batch_count,
                                       int format_id);
 
+// GGML's SSM_SCAN with one decay per head (Mamba-2), one state snapshot:
+//   states [rows, H, D, S] fp32, sequence b continuing row ids[b]
+//   x [B, T, H, D], dt [B, T, H], a [H], b and c [B, T, G, S] fp32, x, B and
+//     C read at `strides` (elements: x's sequence and token strides, then
+//     B's, then C's - dense, or Mamba-2's xBC columns of one packed row), the
+//     heads (groups) and their values dense within a token
+//   output [B, T, H, D] of outputs, then the final states [B, H, D, S]
+//     (in `final_states` when it is not null - which may be `states` only
+//     when ids[b] == b for every b, as for a cache of one row read and
+//     written in place)
+// `skip` (one value a head, or null) adds skip[h] * x to each output
+// (Mamba-2's D); `dt_bias` (one value a head, or null) is added to dt before
+// its softplus. H a multiple of G, S at most 8 times the wave size. An id out
+// of range sets the device error flag.
+HIP_KERNEL_API int hip_ssm_scan_strided_f32(
+    void *stream, const float *states, const float *x, const float *dt,
+    const float *a, const float *b, const float *c, const int32_t *ids,
+    const float *skip, const float *dt_bias, float *output,
+    float *final_states, const int64_t *strides, int64_t state_rows,
+    int64_t sequence_count, int64_t token_count, int64_t head_count,
+    int64_t head_width, int64_t group_count, int64_t state_width,
+    void *device_error_flag);
+
+/* Sparse attention's indexer scores of one stream (llama.cpp's ggml path):
+ * output[t, n] = sum_h weights[t, h] * max(q[t, h, :] . k[n, :], 0) +
+ * mask[t or 0, n], q [tokens, heads, width] and weights F32, k [keys, width]
+ * of k_bytes (2: f16, 4: f32), mask [mask_rows, keys] of mask_bytes. */
+HIP_KERNEL_API int hip_lightning_indexer(void *stream, const float *q,
+                                         const void *k, const float *weights,
+                                         const void *mask, float *output,
+                                         int64_t tokens, int64_t heads,
+                                         int64_t width, int64_t keys,
+                                         int64_t mask_rows, int k_bytes,
+                                         int mask_bytes);
+
+/* Per row of `rows` F32 rows of n, the I32 indices of its k largest (k <= n),
+ * in no order (GGML's TOP_K; llama.cpp's ggml path). */
+HIP_KERNEL_API int hip_select_top_k(void *stream, const float *input,
+                                    int32_t *output, int64_t rows, int64_t n,
+                                    int64_t k);
+
+/* GGML's TOP_K_MASK: output [rows, cells] (element_bytes 2: f16, 4: f32) is
+ * minus infinity but at the kept cells, which take mask's value (mask
+ * [mask_rows, cells], mask_rows 1 or rows): the cells of each pick p =
+ * top_k[r, j] in [0, Q) whose score[r, p] (when given) is above minus
+ * infinity - p, or with blocks [Q, members] its block's members - and
+ * extra [r, 0..extra_width) (when given). Q is block_count with blocks,
+ * else score_width with scores, else cells. */
+HIP_KERNEL_API int
+hip_top_k_mask(void *stream, const void *mask, const int32_t *top_k,
+               void *output, int64_t rows, int64_t cells, int64_t mask_rows,
+               int64_t picks, const float *score, int64_t score_width,
+               const int32_t *blocks, int64_t block_count, int64_t members,
+               const int32_t *extra, int64_t extra_width, int element_bytes);
+
 /* Attention of F32 `query` [B, T, H, D] over a token-major F16 cache
  * [B, capacity, G, D] under an additive F16 `mask` [1|B, T, capacity], into
- * F32 `output` [B, T, H, D], on llama.cpp's tile kernel. `written_rows`, when
+ * F32 `output` [B, T, H, Dv], on the kernel its autotune table resolves for
+ * the shape (autotune/token_major_gqa: the matrix-core kernel on gfx11, or
+ * llama.cpp's tile kernel; HIPDNN_TOKEN_MAJOR_GQA_LUT_LOG=1 logs each
+ * shape's choice once). The values are the
+ * first Dv (`value_dim`) columns of `value_cache` [B, capacity, G,
+ * `value_width`]: D itself, or a latent attention's narrower values read from
+ * its keys' cache. `written_rows`, when
  * not null, are the `written_row_count` cache rows just written: rows past
- * the largest are not read. `scratch` of `scratch_size` bytes holds partial
- * results; hip_token_major_gqa_scratch_size bytes are what the shape wants, and
- * less runs with fewer parallel blocks, down to two. */
+ * the largest are not read. `sinks`, when not null, are a logit per query
+ * head [H] that joins each query's softmax and attends to nothing.
+ * `max_visible`, when not 0, bounds the finite entries of every mask row: a
+ * bound well under the capacity has each query read only its visible rows
+ * (llama.cpp's sparse flash attention, GGML's n_kv_max). `scratch`
+ * of `scratch_size` bytes holds partial results;
+ * hip_token_major_gqa_scratch_size bytes are what the shape wants, and less
+ * runs with fewer parallel blocks, down to two. */
 HIP_KERNEL_API int hip_token_major_gqa(
     void *stream, const float *query, const void *key_cache,
     const void *value_cache, const void *mask, float *output,
     int64_t batch_count, int64_t query_tokens, int64_t query_heads,
     int64_t kv_heads, int64_t cache_capacity, const int64_t *written_rows,
-    int64_t written_row_count, int64_t head_dim, int64_t mask_batch_count,
-    float scale, void *scratch, size_t scratch_size);
+    int64_t written_row_count, int64_t head_dim, int64_t value_dim,
+    int64_t value_width, int64_t mask_batch_count, float scale,
+    const float *sinks, int64_t max_visible, void *scratch,
+    size_t scratch_size);
 
-/* Head dimensions hip_token_major_gqa has a tile kernel for. */
-static inline int hip_token_major_gqa_head_dimension_valid(int64_t head_dim) {
-  return head_dim == 40 || head_dim == 64 || head_dim == 72 || head_dim == 80 ||
-         head_dim == 96 || head_dim == 112 || head_dim == 128 ||
-         head_dim == 256;
-}
+/* hip_token_major_gqa on the kernel a caller names rather than the one its
+ * autotune table resolves (autotune/token_major_gqa): llama.cpp's tile
+ * kernel, the matrix-core one, or the streaming decode kernel. For the table's
+ * sweep and for tests; -1 when the call cannot run there. */
+#define HIP_TOKEN_MAJOR_GQA_KERNEL_TILE 0
+#define HIP_TOKEN_MAJOR_GQA_KERNEL_WMMA 1
+#define HIP_TOKEN_MAJOR_GQA_KERNEL_DECODE 2
+HIP_KERNEL_API int hip_token_major_gqa_configured(
+    void *stream, const float *query, const void *key_cache,
+    const void *value_cache, const void *mask, float *output,
+    int64_t batch_count, int64_t query_tokens, int64_t query_heads,
+    int64_t kv_heads, int64_t cache_capacity, const int64_t *written_rows,
+    int64_t written_row_count, int64_t head_dim, int64_t value_dim,
+    int64_t value_width, int64_t mask_batch_count, float scale,
+    const float *sinks, int64_t max_visible, void *scratch,
+    size_t scratch_size, int kernel);
 
 /* 0 when hip_token_major_gqa takes no call of this shape. */
 HIP_KERNEL_API size_t hip_token_major_gqa_scratch_size(
     int64_t batch_count, int64_t query_tokens, int64_t query_heads,
-    int64_t kv_heads, int64_t cache_capacity, int64_t head_dim);
+    int64_t kv_heads, int64_t cache_capacity, int64_t head_dim,
+    int64_t value_dim, int64_t max_visible);
 
 /* fp16 causal paged attention. Metadata pointers may be host or device memory.
  * scratch is device memory of at least hip_paged_attention_scratch_bytes()

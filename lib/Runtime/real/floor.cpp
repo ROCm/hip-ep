@@ -3,7 +3,8 @@
  * Licensed under the MIT License.
  */
 
-// Floor: y = floor(x) (element-wise).
+// Floor: y = floor(x) (element-wise). For an integer type the value is already
+// whole, so floor is a copy (this is what integer floor division lowers to).
 #include "../debug_log.h"
 #include "../hipdnn_ep_runtime.h"
 #include "../op_profile.h"
@@ -42,11 +43,20 @@ int wrap_floor(RuntimeState *state, void *input, void *output,
     return 0;
   }
 
+  if (hipdnn_ep_datatype_is_integer(data_type)) {
+    if (input == output) {
+      return 0;
+    }
+    size_t bytes = static_cast<size_t>(num_elements) *
+                   static_cast<size_t>(hipdnn_ep_datatype_size(data_type));
+    return wrap_hipMemcpyAsync(state, output, input, bytes);
+  }
+
   int hip_dtype = floor_hipdnn_to_hip_dtype(data_type);
   if (hip_dtype < 0) {
     fprintf(stderr,
             "error: [REAL] wrap_floor: unsupported data_type=%s(%lld) "
-            "(supported: f16, f32)\n",
+            "(supported: f16, f32, integer types)\n",
             hipdnn_ep_datatype_name(data_type), (long long)data_type);
     return -1;
   }

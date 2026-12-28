@@ -1,0 +1,37 @@
+// Copyright (C) 2026 Advanced Micro Devices, Inc. All rights reserved.
+// Licensed under the MIT License.
+//
+// Encodings the Loom recipes decode, with their GGUF storage ABI:
+//   HIP_LOOM_PACKED_DECODER(name, GGUF type id, block bytes, block elements,
+//                           FP16 paired-row kernel implements it)
+// The type id is the value the recipes switch on (projection.format); the
+// block layout must match hip.matmul_packed's (hip/Dialect/Hip/IR/
+// BlockEncodings.h). Read by the C++ compiler and by
+// Ops/MatmulPacked/Schedules/generator/schedule_encodings.py.
+HIP_LOOM_PACKED_DECODER("q4_0", 2, 18, 32, true)
+HIP_LOOM_PACKED_DECODER("q4_1", 3, 20, 32, false)
+HIP_LOOM_PACKED_DECODER("q5_0", 6, 22, 32, true)
+HIP_LOOM_PACKED_DECODER("q5_1", 7, 24, 32, false)
+HIP_LOOM_PACKED_DECODER("q8_0", 8, 34, 32, false)
+HIP_LOOM_PACKED_DECODER("q8_1", 9, 36, 32, false)
+HIP_LOOM_PACKED_DECODER("q1_0", 41, 18, 128, true)
+HIP_LOOM_PACKED_DECODER("q2_0", 42, 18, 64, false)
+HIP_LOOM_PACKED_DECODER("q2_K", 10, 84, 256, false)
+HIP_LOOM_PACKED_DECODER("q3_K", 11, 110, 256, false)
+HIP_LOOM_PACKED_DECODER("q4_K", 12, 144, 256, false)
+HIP_LOOM_PACKED_DECODER("q5_K", 13, 176, 256, false)
+HIP_LOOM_PACKED_DECODER("q6_K", 14, 210, 256, false)
+HIP_LOOM_PACKED_DECODER("q8_K", 15, 292, 256, false)
+HIP_LOOM_PACKED_DECODER("iq1_s", 19, 50, 256, false)
+HIP_LOOM_PACKED_DECODER("iq1_m", 29, 56, 256, false)
+HIP_LOOM_PACKED_DECODER("iq2_xxs", 16, 66, 256, false)
+HIP_LOOM_PACKED_DECODER("iq2_xs", 17, 74, 256, false)
+HIP_LOOM_PACKED_DECODER("iq2_s", 22, 82, 256, false)
+HIP_LOOM_PACKED_DECODER("iq3_xxs", 18, 98, 256, false)
+HIP_LOOM_PACKED_DECODER("iq3_s", 21, 110, 256, false)
+HIP_LOOM_PACKED_DECODER("iq4_nl", 20, 18, 32, false)
+HIP_LOOM_PACKED_DECODER("iq4_xs", 23, 136, 256, false)
+HIP_LOOM_PACKED_DECODER("tq1_0", 34, 54, 256, false)
+HIP_LOOM_PACKED_DECODER("tq2_0", 35, 66, 256, false)
+HIP_LOOM_PACKED_DECODER("mxfp4", 39, 17, 32, false)
+HIP_LOOM_PACKED_DECODER("nvfp4", 40, 36, 64, false)

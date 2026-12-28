@@ -24,6 +24,11 @@
 #define GET_TYPEDEF_CLASSES
 #include "hip/Dialect/Hip/IR/HipTypes.h.inc"
 
+#include "hip/Dialect/Hip/IR/HipEnums.h.inc"
+
+#define GET_ATTRDEF_CLASSES
+#include "hip/Dialect/Hip/IR/HipAttrs.h.inc"
+
 // Generated header for the `HipDpsOp` C++ interface class (TableGen def
 // `HipDpsOpInterface`). Must precede HipOps.h.inc — every Hip_DpsOp's
 // generated declaration references `HipDpsOp::Trait`.
@@ -32,6 +37,7 @@
 // Generated header for the `OpStateOpInterface` C++ interface class. Must
 // precede HipOps.h.inc — stateful ops reference `OpStateOpInterface::Trait`.
 #include "hip/Dialect/Hip/IR/HipOpStateInterface.h.inc"
+#include "hip/Dialect/Hip/IR/HipOutlinedCallOpInterface.h.inc"
 
 // Generated header for `ElementMoveOpInterface`. Must precede HipOps.h.inc.
 #include "hip/Dialect/Hip/IR/HipElementMoveInterface.h.inc"

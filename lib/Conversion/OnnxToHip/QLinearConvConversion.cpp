@@ -130,12 +130,11 @@ struct QLinearConvToHip : public RewritePattern {
       return rewriter.notifyMatchFailure(
           op, "onnx.QLinearConv lowering expects rank-4 input, weights, and "
               "result");
-    for (int64_t dim : llvm::seq<int64_t>(1, 4)) {
-      if (resultType.isDynamicDim(dim))
-        return rewriter.notifyMatchFailure(
-            op, "onnx.QLinearConv result channel and spatial dims must be "
-                "static");
-    }
+    // Output channels come from the weights and must be static. Spatial dims
+    // may be dynamic; the init buffer computes them from the input below.
+    if (resultType.isDynamicDim(1))
+      return rewriter.notifyMatchFailure(
+          op, "onnx.QLinearConv result channel dim must be static");
 
     if (!isEightBit(inputType.getElementType()) ||
         !isEightBit(weightsType.getElementType()) ||
@@ -190,7 +189,8 @@ struct QLinearConvToHip : public RewritePattern {
       pads.assign(4, 0);
     } else if (autoPad == "SAME_UPPER" || autoPad == "SAME_LOWER") {
       for (int axis : {0, 1}) {
-        if (inputType.isDynamicDim(axis + 2))
+        if (inputType.isDynamicDim(axis + 2) ||
+            resultType.isDynamicDim(axis + 2))
           return rewriter.notifyMatchFailure(
               op, "onnx.QLinearConv auto_pad=SAME_* requires static spatial "
                   "dims");
@@ -233,7 +233,7 @@ struct QLinearConvToHip : public RewritePattern {
 
     for (int axis : {0, 1}) {
       int64_t inDim = inputType.getDimSize(axis + 2);
-      if (inputType.isDynamicDim(axis + 2))
+      if (inputType.isDynamicDim(axis + 2) || resultType.isDynamicDim(axis + 2))
         continue;
       int64_t expected =
           convOutDim(inDim, pads[axis], pads[axis + 2], dilations[axis],
@@ -268,7 +268,45 @@ struct QLinearConvToHip : public RewritePattern {
     }
 
     Location loc = op->getLoc();
-    Value init = createEmptyTensor(rewriter, loc, resultType, input);
+    // The init buffer takes its batch dim from the input. Its spatial dims are
+    // not the input's: they follow the convolution formula, so a dynamic one
+    // is computed from the input extent with the same pads, strides, and
+    // dilations the kernel uses.
+    auto index = [&](int64_t value) -> Value {
+      return arith::ConstantIndexOp::create(rewriter, loc, value);
+    };
+    SmallVector<Value> dynSizes;
+    for (int64_t dimIdx : llvm::seq<int64_t>(4)) {
+      if (!resultType.isDynamicDim(dimIdx))
+        continue;
+      if (dimIdx == 0) {
+        dynSizes.push_back(tensor::DimOp::create(rewriter, loc, input, 0));
+        continue;
+      }
+      int axis = static_cast<int>(dimIdx - 2);
+      Value inExtent =
+          inputType.isDynamicDim(axis + 2)
+              ? Value(tensor::DimOp::create(rewriter, loc, input, axis + 2))
+              : index(inputType.getDimSize(axis + 2));
+      int64_t effective = (kernel[axis] - 1) * dilations[axis] + 1;
+      Value padded = arith::AddIOp::create(rewriter, loc, inExtent,
+                                           index(pads[axis] + pads[axis + 2]));
+      Value span =
+          arith::SubIOp::create(rewriter, loc, padded, index(effective));
+      // A kernel larger than the padded input (span < 0) has no output window.
+      // Signed division truncates toward zero and would count one for
+      // span in (-stride, 0), so that case is sized 0 and the runtime's
+      // geometry check rejects it, as the static path does.
+      Value strided =
+          arith::DivSIOp::create(rewriter, loc, span, index(strides[axis]));
+      Value windows = arith::AddIOp::create(rewriter, loc, strided, index(1));
+      Value fits = arith::CmpIOp::create(
+          rewriter, loc, arith::CmpIPredicate::sge, span, index(0));
+      dynSizes.push_back(
+          arith::SelectOp::create(rewriter, loc, fits, windows, index(0)));
+    }
+    Value init = tensor::EmptyOp::create(rewriter, loc, resultType.getShape(),
+                                         resultType.getElementType(), dynSizes);
     auto hipOp = QLinearConvOp::create(
         rewriter, loc, resultType, *ctxOrFailure, input, inputScale, inputZp,
         weights, weightScale, weightZp, outputScale, outputZp, bias, init,

@@ -3,16 +3,18 @@
 #
 #   make test        HIP_SDK=<sdk> [OFFLOAD=--offload-arch=gfx11-generic] [COVERAGE=1|2|3] [TIMING=standard]
 #   make test_custom HIP_SDK=<sdk> ARGS="--n 1 --c 512 --spatial 9216 --groups 32 [--layout nchw|nhwc]
-#                    [--silu 0|1] [--workspace split|none|small|misaligned]"
+#                    [--silu 0|1] [--activation none|silu|relu|leaky_relu] [--residual 0|1]
+#                    [--alpha SLOPE] [--workspace split|none|small|misaligned]"
 #   make clean
 #
 # The op has no autotune table and no tuner, so MODE is accepted for the
 # uniform API but only labels out/results.csv.
 #
 # `test` runs both layouts x every workspace situation (split, none, too
-# small, misaligned tensors) on the shapes COVERAGE selects (default 3; see
-# unit_test/README.md "Shape coverage"). Inputs and the CPU reference are
-# generated in-process -- no python, no data files.
+# small, misaligned tensors), and the residual / ReLU / LeakyReLU epilogue of
+# hip_group_norm_ex over the same situations, on the shapes COVERAGE selects
+# (default 3; see unit_test/README.md "Shape coverage"). Inputs and the CPU
+# reference are generated in-process -- no python, no data files.
 # ============================================================
 
 ifeq ($(OS),Windows_NT)
@@ -107,7 +109,8 @@ test: direct
 	$(call RUN_CMD,$(TARGET_DIRECT)) --coverage $(COVERAGE)
 
 # One explicit case through ARGS= (the exe's --n --c --spatial --groups and
-# optional --layout, --silu, --workspace), checked and timed like the suite.
+# optional --layout, --silu, --activation, --residual, --alpha, --workspace),
+# checked and timed like the suite.
 test_custom: direct
 	$(if $(strip $(ARGS)),,$(error test_custom requires one explicit case in ARGS))
 ifeq ($(CSV_FRESH),1)

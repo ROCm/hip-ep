@@ -320,6 +320,84 @@ func.func @main_graph(%ctx: !hip.context, %r: tensor<1x16x4x4xf16>,
 
 // -----
 
+// A crop that only reads the epilogue module, through a reshape, joins the
+// kernel after it (a decomposed ConvTranspose drops its border this way), so
+// the kernel stores the cropped value and the concat reads it directly.
+
+// CHECK-LABEL: func.func @mlir_{{[a-z0-9_]+}}
+// CHECK: %[[C:.*]] = hip.conv
+// CHECK: hip.leaky_relu
+// CHECK: %[[V:.*]] = tensor.collapse_shape
+// CHECK: %[[S:.*]] = tensor.extract_slice %[[V]][0, 0, 1] [1, 8, 30] [1, 1, 1]
+// CHECK: return %[[S]]
+// CHECK-LABEL: func.func @main_graph
+// CHECK-NOT: tensor.extract_slice
+// CHECK: %[[K:.*]] = hip.rocmlir({{.*}}) @mlir_{{[a-z0-9_]+}} {{.*}} : tensor<1x8x30xf16>
+// CHECK: tensor.insert_slice %[[K]]
+
+func.func @main_graph(%ctx: !hip.context, %in: tensor<1x8x4x8xf16>,
+                      %w: tensor<8x8x3x3xf16>, %b: tensor<8xf16>,
+                      %r: tensor<1x8x4x8xf16>, %skip: tensor<1x8x30xf16>)
+    -> tensor<1x16x30xf16> {
+  %e = tensor.empty() : tensor<1x8x4x8xf16>
+  %c = hip.conv(%ctx) ins(%in, %w, %b : tensor<1x8x4x8xf16>,
+                                       tensor<8x8x3x3xf16>, tensor<8xf16>)
+      outs(%e : tensor<1x8x4x8xf16>)
+      {dilations = [1, 1], group = 1 : i64, kernel_shape = [3, 3],
+       pads = [1, 1, 1, 1], strides = [1, 1]} : tensor<1x8x4x8xf16>
+  %ae = tensor.empty() : tensor<1x8x4x8xf16>
+  %a = hip.add(%ctx) ins(%c, %r : tensor<1x8x4x8xf16>, tensor<1x8x4x8xf16>)
+      outs(%ae : tensor<1x8x4x8xf16>) -> tensor<1x8x4x8xf16>
+  %le = tensor.empty() : tensor<1x8x4x8xf16>
+  %l = hip.leaky_relu(%ctx) ins(%a : tensor<1x8x4x8xf16>)
+      outs(%le : tensor<1x8x4x8xf16>) : tensor<1x8x4x8xf16>
+  %v = tensor.collapse_shape %l [[0], [1], [2, 3]]
+      : tensor<1x8x4x8xf16> into tensor<1x8x32xf16>
+  %s = tensor.extract_slice %v[0, 0, 1] [1, 8, 30] [1, 1, 1]
+      : tensor<1x8x32xf16> to tensor<1x8x30xf16>
+  %cat = tensor.empty() : tensor<1x16x30xf16>
+  %i0 = tensor.insert_slice %s into %cat[0, 0, 0] [1, 8, 30] [1, 1, 1]
+      : tensor<1x8x30xf16> into tensor<1x16x30xf16>
+  %i1 = tensor.insert_slice %skip into %i0[0, 8, 0] [1, 8, 30] [1, 1, 1]
+      : tensor<1x8x30xf16> into tensor<1x16x30xf16>
+  return %i1 : tensor<1x16x30xf16>
+}
+
+// -----
+
+// The value under the crop has another reader, so the kernel stores it whole
+// and the crop stays outside: taking it would store both.
+
+// CHECK-LABEL: func.func @mlir_{{[a-z0-9_]+}}
+// CHECK-NOT: tensor.extract_slice
+// CHECK: return
+// CHECK-LABEL: func.func @main_graph
+// CHECK: %[[K:.*]] = hip.rocmlir({{.*}}) @mlir_{{[a-z0-9_]+}} {{.*}} : tensor<1x8x4x8xf16>
+// CHECK: tensor.extract_slice %[[K]][0, 0, 1, 1] [1, 8, 2, 6] [1, 1, 1, 1]
+
+func.func @main_graph(%ctx: !hip.context, %in: tensor<1x8x4x8xf16>,
+                      %w: tensor<8x8x3x3xf16>, %b: tensor<8xf16>,
+                      %r: tensor<1x8x4x8xf16>)
+    -> (tensor<1x8x2x6xf16>, tensor<1x8x4x8xf16>) {
+  %e = tensor.empty() : tensor<1x8x4x8xf16>
+  %c = hip.conv(%ctx) ins(%in, %w, %b : tensor<1x8x4x8xf16>,
+                                       tensor<8x8x3x3xf16>, tensor<8xf16>)
+      outs(%e : tensor<1x8x4x8xf16>)
+      {dilations = [1, 1], group = 1 : i64, kernel_shape = [3, 3],
+       pads = [1, 1, 1, 1], strides = [1, 1]} : tensor<1x8x4x8xf16>
+  %ae = tensor.empty() : tensor<1x8x4x8xf16>
+  %a = hip.add(%ctx) ins(%c, %r : tensor<1x8x4x8xf16>, tensor<1x8x4x8xf16>)
+      outs(%ae : tensor<1x8x4x8xf16>) -> tensor<1x8x4x8xf16>
+  %le = tensor.empty() : tensor<1x8x4x8xf16>
+  %l = hip.leaky_relu(%ctx) ins(%a : tensor<1x8x4x8xf16>)
+      outs(%le : tensor<1x8x4x8xf16>) : tensor<1x8x4x8xf16>
+  %s = tensor.extract_slice %l[0, 0, 1, 1] [1, 8, 2, 6] [1, 1, 1, 1]
+      : tensor<1x8x4x8xf16> to tensor<1x8x2x6xf16>
+  return %s, %l : tensor<1x8x2x6xf16>, tensor<1x8x4x8xf16>
+}
+
+// -----
+
 // A 1x1 conv with 8192 output channels reloads its input about 64 times, so a
 // dequantize prologue would convert each input element 64 times: the module
 // stays outside the kernel and converts once.

@@ -12,10 +12,8 @@ void registerConversionPasses() {
   mlir::registerPass([]() -> std::unique_ptr<mlir::Pass> {
     return mlir::hip::createConvertOnnxToHipPass();
   });
-
-  mlir::registerPass([]() -> std::unique_ptr<mlir::Pass> {
-    return mlir::hip::createConvertHipToLLVMPass();
-  });
+  // convert-hip-to-llvm is registered with the HIP passes, with the compiler
+  // backends' lowerings (createConvertHipToLLVMWithBackendsPass).
 }
 
 } // namespace hip::compiler

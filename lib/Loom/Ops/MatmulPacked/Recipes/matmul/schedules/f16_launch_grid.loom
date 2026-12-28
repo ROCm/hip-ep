@@ -1,0 +1,29 @@
+// Copyright (C) 2026 Advanced Micro Devices, Inc. All rights reserved.
+// Licensed under the MIT License.
+
+// Shared by the kernel launch configuration and the measured schedule's
+// legality check. All participating workgroups are one-dimensional.
+func.def public pure inline @hip_f16_rows_grid(%m: index, %n: index, %columns_per_wave: index) -> (index, index, index) {
+  %one = index.constant 1 : index
+  %waves = index.constant 4 : index
+  %threads = index.constant 256 : index
+  %tile_n = index.mul %waves, %columns_per_wave : index
+  %tail = index.sub %tile_n, %one : index
+  %rounded = index.add %n, %tail : index
+  %x = index.div %rounded, %tile_n : index
+  func.return %x, %m, %threads : index, index, index
+}
+
+// The M128/N64 and M128-or-M256/N128 entries use two threads per tile row.
+func.def public pure inline @hip_f16_prefill_tile_grid(%m: index, %n: index, %tile_m: index, %tile_n: index) -> (index, index, index) {
+  %one = index.constant 1 : index
+  %two = index.constant 2 : index
+  %round_m = index.sub %tile_m, %one : index
+  %round_n = index.sub %tile_n, %one : index
+  %rounded_m = index.add %m, %round_m : index
+  %rounded_n = index.add %n, %round_n : index
+  %x = index.div %rounded_n, %tile_n : index
+  %y = index.div %rounded_m, %tile_m : index
+  %threads = index.mul %tile_m, %two : index
+  func.return %x, %y, %threads : index, index, index
+}

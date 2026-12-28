@@ -8,12 +8,13 @@
 With one scale and zero point on both ends, the largest code of a window is
 the code of its largest value, so hip-fusion-transform runs the pool on the
 quantized tensor and drops the dequantize and the quantize
-(QdqRoundTrip.pdll, isMaxPoolOnCodes). The chain stays when the parameters
-differ, when the pool averages, when the storage is 16-bit (the integer pool
-kernel is 8-bit) and when a window holds pad cells only.
+(QdqRoundTrip.pdll, isMaxPoolOnCodes). The pool does not run on the codes
+when the parameters differ, when the pool averages and when a window holds pad
+cells only: there the float kernel takes the two as its quantized I/O
+(test_qdq_pool.py).
 
 Every output is compared with ORT CPU exactly: the codes of a max pool do not
-depend on rounding. The compiled IR is checked for the dequantize.
+depend on rounding. The compiled IR is checked for the form the chain took.
 """
 
 from __future__ import annotations
@@ -36,6 +37,7 @@ _ONNX_TYPE = {
     np.uint8: TensorProto.UINT8,
     np.int8: TensorProto.INT8,
     np.uint16: TensorProto.UINT16,
+    np.int16: TensorProto.INT16,
 }
 
 
@@ -110,11 +112,20 @@ def _run(model_runner, monkeypatch, model, inputs):
     return actual, expected, ir[start : end if end >= 0 else len(ir)]
 
 
-_PARAMS = {np.uint8: (0.05, 128), np.int8: (0.02, -5)}
+_PARAMS = {
+    np.uint8: (0.05, 128),
+    np.int8: (0.02, -5),
+    np.uint16: (0.001, 32768),
+    np.int16: (0.0005, -7),
+}
 
 
 class TestMaxPoolOnCodes:
-    @pytest.mark.parametrize("storage", [np.uint8, np.int8], ids=["ui8", "i8"])
+    @pytest.mark.parametrize(
+        "storage",
+        [np.uint8, np.int8, np.uint16, np.int16],
+        ids=["ui8", "i8", "ui16", "i16"],
+    )
     @pytest.mark.parametrize(
         "attrs",
         [
@@ -159,15 +170,17 @@ class TestMaxPoolOnCodes:
         assert "hip.dequantize_linear" not in ir
 
 
-class TestChainKept:
-    def _check_kept(self, model_runner, monkeypatch, model, x, exact=True):
+class TestNotOnCodes:
+    def _check_io(self, model_runner, monkeypatch, model, x, exact=True):
         actual, expected, ir = _run(model_runner, monkeypatch, model, [x])
         if exact:
             np.testing.assert_array_equal(actual[0], expected[0])
         else:
             diff = np.abs(actual[0].astype(np.int64) - expected[0].astype(np.int64))
             assert diff.max() <= 1, f"codes differ by {diff.max()}"
-        assert "hip.dequantize_linear" in ir, "the chain was rewritten"
+        # Not the pool on codes: the float kernel with quantized I/O.
+        assert "qdq_input_scale" in ir, "the pool ran on the codes"
+        assert "hip.dequantize_linear" not in ir, "the dequantize is still there"
 
     def test_different_scale(self, model_runner, monkeypatch):
         shape = [2, 6, 16, 16]
@@ -182,7 +195,7 @@ class TestChainKept:
         )
         # A rescaled value can land on a tie, which the float kernels round
         # differently from ORT by one code.
-        self._check_kept(
+        self._check_io(
             model_runner, monkeypatch, model, _codes(np.uint8, shape), exact=False
         )
 
@@ -197,7 +210,7 @@ class TestChainKept:
             kernel_shape=[2, 2],
             strides=[2, 2],
         )
-        self._check_kept(model_runner, monkeypatch, model, _codes(np.uint8, shape))
+        self._check_io(model_runner, monkeypatch, model, _codes(np.uint8, shape))
 
     def test_average_pool(self, model_runner, monkeypatch):
         shape = [2, 6, 16, 16]
@@ -211,20 +224,6 @@ class TestChainKept:
             kernel_shape=[2, 2],
             strides=[2, 2],
         )
-        self._check_kept(
+        self._check_io(
             model_runner, monkeypatch, model, _codes(np.uint8, shape), exact=False
         )
-
-    def test_16_bit(self, model_runner, monkeypatch):
-        shape = [2, 6, 16, 16]
-        params = (0.001, 32768)
-        model = _model(
-            np.uint16,
-            shape,
-            "MaxPool",
-            params,
-            params,
-            kernel_shape=[2, 2],
-            strides=[2, 2],
-        )
-        self._check_kept(model_runner, monkeypatch, model, _codes(np.uint16, shape))

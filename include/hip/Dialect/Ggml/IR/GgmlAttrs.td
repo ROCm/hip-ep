@@ -17,6 +17,11 @@ def Ggml_ComputePrecisionAttr :
   let assemblyFormat = "`<` $value `>`";
 }
 
+def Ggml_SourcePrecisionAttr :
+    EnumAttr<Ggml_Dialect, Ggml_SourcePrecision, "source_precision"> {
+  let assemblyFormat = "`<` $value `>`";
+}
+
 def Ggml_RopeModeAttr :
     EnumAttr<Ggml_Dialect, Ggml_RopeMode, "rope_mode"> {
   let assemblyFormat = "`<` $value `>`";
@@ -27,8 +32,18 @@ def Ggml_GluKindAttr :
   let assemblyFormat = "`<` $value `>`";
 }
 
+def Ggml_UnaryKindAttr :
+    EnumAttr<Ggml_Dialect, Ggml_UnaryKind, "unary_kind"> {
+  let assemblyFormat = "`<` $value `>`";
+}
+
 def Ggml_SortOrderAttr :
     EnumAttr<Ggml_Dialect, Ggml_SortOrder, "sort_order"> {
+  let assemblyFormat = "`<` $value `>`";
+}
+
+def Ggml_PoolKindAttr :
+    EnumAttr<Ggml_Dialect, Ggml_PoolKind, "pool_kind"> {
   let assemblyFormat = "`<` $value `>`";
 }
 

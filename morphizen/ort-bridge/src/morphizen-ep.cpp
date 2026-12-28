@@ -631,9 +631,16 @@ OrtStatus *MorphiZenEP::CompileSubgraph(const morphizen::ExecutionProvider &ep,
            void **compute_state) -> OrtStatus * {
       (void)compute_context;
       auto self = static_cast<MorphiZenEP_ComputeInfo *>(this_ptr);
-      auto *p = self->morphizen_ep->compile().release();
-      *compute_state = p;
-      return nullptr;
+      // Exceptions must not cross this C callback.
+      try {
+        *compute_state = self->morphizen_ep->compile().release();
+        return nullptr;
+      } catch (const std::exception &e) {
+        return Ort::GetApi().CreateStatus(ORT_FAIL, e.what());
+      } catch (...) {
+        return Ort::GetApi().CreateStatus(
+            ORT_FAIL, "MorphiZen CreateState failed with unknown exception");
+      }
     };
     morphizen_node_compute_info->ReleaseState =
         [](OrtNodeComputeInfo *this_ptr, void *compute_state) -> void {

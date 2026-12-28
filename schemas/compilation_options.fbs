@@ -1,4 +1,4 @@
-// Copyright (C) 2023 - 2025 Advanced Micro Devices, Inc. All rights reserved.
+// Copyright (C) 2023 - 2026 Advanced Micro Devices, Inc. All rights reserved.
 // Licensed under the MIT License.
 
 namespace mlir.hip;
@@ -31,6 +31,16 @@ table CompilationOptions {
   // HIPDNN_EP_ROCMLIR and HIPDNN_EP_ROCMLIR_AUTOTUNE (hip-compiler and other
   // callers without provider options).
   rocmlir: RocMlirSelection;
+  // With skip_constant_data, serve eligible QMoE expert tables from disk
+  // through the runtime expert cache. The EP sets it from the provider option
+  // qmoe_expert_offload.
+  qmoe_expert_offload: bool = true;
+  // Leave CalledValuePropagation out of the LLVM pipeline: it only annotates
+  // indirect calls, and is slow on one huge function of direct calls (a
+  // ggml split's).
+  skip_called_value_propagation: bool = false;
+  // Diagnostic opt-out only. Independent function-local pool IDs can alias.
+  resolve_pool_domain_conflicts: bool = true;
 }
 
 root_type CompilationOptions;

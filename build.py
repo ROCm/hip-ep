@@ -99,27 +99,45 @@ def _check_python_version():
 # ---------------------------------------------------------------------------
 
 
-def update_submodules():
-    # MorphiZen is vendored in-tree as a git subtree, so there are normally no
-    # submodules to initialize; this stays a generic no-op guard for any future
-    # submodule and returns early when none are uninitialized.
-    log.info("Checking git submodules ...")
-    r = subprocess.run(
-        ["git", "submodule", "status", "--recursive"],
+# The one submodule: the Loom compiler source, read only by HIP_EP_ENABLE_LOOM
+# builds.
+LOOM_SUBMODULE = "third_party/hrx-system"
+
+
+def loom_enabled(args, build_dir):
+    """True when this configure turns HIP_EP_ENABLE_LOOM on: the last
+    --cmake_extra_defines entry for it decides, otherwise the build tree's
+    cache."""
+    for define in reversed(args.cmake_extra_defines):
+        name, _, value = define.partition("=")
+        if name.partition(":")[0] == "HIP_EP_ENABLE_LOOM":
+            return value.upper() in ("ON", "TRUE", "YES", "Y", "1")
+    return _cmake_cache_flag(build_dir, "HIP_EP_ENABLE_LOOM")
+
+
+def update_submodules(loom):
+    # MorphiZen is vendored in-tree as a git subtree. Only Loom builds need the
+    # third_party/hrx-system submodule, so only they initialize it, shallow and
+    # at the gitlink's commit. A checkout that already exists is left alone;
+    # CMake reports one that is not at the gitlink's commit.
+    if not loom:
+        return
+    log.info(f"Checking the {LOOM_SUBMODULE} submodule ...")
+    status = subprocess.run(
+        ["git", "submodule", "status", "--", LOOM_SUBMODULE],
         capture_output=True,
         text=True,
         cwd=str(REPO),
-    )
-    uninitialized = any(
-        ln.strip().startswith("-") for ln in r.stdout.splitlines() if ln.strip()
-    )
-    if not uninitialized:
-        log.info("  submodules OK.")
+        check=True,
+    ).stdout
+    if not status.strip().startswith("-"):
+        log.info("  submodule OK.")
         return
-    log.info("  initializing submodules ...")
-    run_subprocess(["git", "submodule", "sync", "--recursive"], cwd=str(REPO))
+    log.info(f"  initializing {LOOM_SUBMODULE} ...")
+    run_subprocess(["git", "submodule", "sync", "--", LOOM_SUBMODULE], cwd=str(REPO))
     run_subprocess(
-        ["git", "submodule", "update", "--init", "--recursive"], cwd=str(REPO)
+        ["git", "submodule", "update", "--init", "--depth", "1", "--", LOOM_SUBMODULE],
+        cwd=str(REPO),
     )
 
 
@@ -265,8 +283,11 @@ def generate_build_tree(args, build_dir, prefix_paths, hip_arch, mock):
         f"-DCMAKE_INSTALL_PREFIX={args.install_dir}",
         "-DCMAKE_EXPORT_COMPILE_COMMANDS=ON",
     ]
-    if IS_WINDOWS and not mock and not args.skip_wheel:
-        cmd.append("-DBUILD_PYTHON_WHEEL=ON")
+    # The wheels need the real runtime. Linux has only the PyTorch wheel, which
+    # python/CMakeLists.txt skips when the PyTorch frontend is not built.
+    # Always set explicitly: an omitted flag would keep a cached ON value.
+    build_wheel = not mock and not args.skip_wheel
+    cmd.append(f"-DBUILD_PYTHON_WHEEL={'ON' if build_wheel else 'OFF'}")
     if prefix_paths:
         # CMAKE_PREFIX_PATH always uses ';' as the list separator.
         cmd.append("-DCMAKE_PREFIX_PATH=" + ";".join(prefix_paths))
@@ -385,9 +406,22 @@ def run_tests(args, build_dir):
             args.config,
             "-R",
             "MlirGraphInputs|"
-            "StaticPlugins|OutputAllocator|LdsBarrierArchGate|AdaptiveBenchmark"
+            "StaticPlugins|OutputAllocator|LdsBarrierArchGate|EtRelKernelGate"
+            "|DescriptorPlanUnit|AdaptiveBenchmark"
             "|RuntimeLoweringContractsUnit|MatMulNBitsAutotune|HipLegacyTableGen"
-            "|HipDeviceSelectionUnit",
+            "|HipDeviceSelectionUnit|KvMirrorRuntimeUnitTest|PoolDomainPolicyUnit|GemmLut"
+            # The rocMLIR conv rules: the Winograd gate lists and instance
+            # pick, the channels-last pass, the artifact target and the
+            # problem key (registered only with ENABLE_ROCMLIRTRITON), and the
+            # tuning-table lookup.
+            "|^WinogradGateUnit$|^WinogradRuleUnit$|^RocMlirTargetUnit$"
+            "|^RocMlirProblemKeyUnit$|^RocMlirChannelsLastUnit$"
+            "|^NearestConvTuneUnit$"
+            # The Loom backend's and the packed-matmul path's tests; those
+            # needing a GPU exit 77 (skipped).
+            r"|^Loom\.|^PackedMatmulImage$|^PackedMatmulLaunch$|^HipepBackendUnitTest$"
+            r"|^HipepBackend\.PackedMatmulRouting$|^HipepBackend\.GpuGraph$"
+            "|PyTorchPythonUnit",
             "--output-on-failure",
         ]
     )
@@ -455,7 +489,8 @@ def parse_arguments():
     p.add_argument(
         "--skip_wheel",
         action="store_true",
-        help="do not build the Python wheel (built by default on real Windows builds)",
+        help="do not build the Python wheels (built by default on real builds; "
+        "on Linux only the PyTorch wheel, with HIPDNN_EP_BUILD_PYTORCH=ON)",
     )
     p.add_argument(
         "--skip_tests",
@@ -499,7 +534,7 @@ def main():
     log.info(f"cmake generator: {args.cmake_generator}")
 
     if not args.skip_submodule_sync:
-        update_submodules()
+        update_submodules(loom_enabled(args, build_dir))
     check_toolchain(args.cmake_generator)
 
     mock = args.mock

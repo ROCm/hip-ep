@@ -585,6 +585,10 @@ void populateDynamicSparseAttentionConversionPatterns(
     RewritePatternSet &patterns, MLIRContext *ctx);
 void populateSparseAttentionIndexerConversionPatterns(
     RewritePatternSet &patterns, MLIRContext *ctx);
+void populatePackedSparseAttentionIndexerConversionPatterns(
+    RewritePatternSet &patterns, MLIRContext *ctx);
+void populateSparsePagedAttentionConversionPatterns(RewritePatternSet &patterns,
+                                                    MLIRContext *ctx);
 void populateRangeConversionPatterns(RewritePatternSet &patterns,
                                      MLIRContext *ctx);
 void populateEqualConversionPatterns(RewritePatternSet &patterns,
@@ -603,6 +607,8 @@ void populateIsNaNConversionPatterns(RewritePatternSet &patterns,
                                      MLIRContext *ctx);
 void populateNotConversionPatterns(RewritePatternSet &patterns,
                                    MLIRContext *ctx);
+void populateBitwiseConversionPatterns(RewritePatternSet &patterns,
+                                       MLIRContext *ctx);
 void populateCosConversionPatterns(RewritePatternSet &patterns,
                                    MLIRContext *ctx);
 void populateErfConversionPatterns(RewritePatternSet &patterns,
@@ -658,6 +664,8 @@ void populateIdentityConversionPatterns(RewritePatternSet &patterns,
 void populateOrConversionPatterns(RewritePatternSet &patterns,
                                   MLIRContext *ctx);
 void populateAndConversionPatterns(RewritePatternSet &patterns,
+                                   MLIRContext *ctx);
+void populateXorConversionPatterns(RewritePatternSet &patterns,
                                    MLIRContext *ctx);
 void populateAbsConversionPatterns(RewritePatternSet &patterns,
                                    MLIRContext *ctx);
@@ -808,6 +816,17 @@ inline Operation *onnxProducer(Value v, StringRef name) {
   return op && op->getName().getStringRef() == name ? op : nullptr;
 }
 
+/// Returns the value of a single-element integer onnx.Constant, or
+/// std::nullopt when `v` has another producer.
+inline std::optional<int64_t> scalarConstant(Value v) {
+  Operation *op = onnxProducer(v, "onnx.Constant");
+  auto attr = op ? op->getAttrOfType<DenseIntElementsAttr>("value") : nullptr;
+  if (!attr || attr.getNumElements() != 1) {
+    return std::nullopt;
+  }
+  return (*attr.getValues<APInt>().begin()).getSExtValue();
+}
+
 /// Returns true when `op` is a com.microsoft `SparseAttentionIndexer`
 /// onnx.Custom with policy_mode = "qsa", the op IndexerRotaryFold and
 /// IndexerCountsFold rewrite.
@@ -851,6 +870,14 @@ inline constexpr llvm::StringLiteral kSelectedCountsAttr =
 /// glue's constants) and `convertComputeOps`. See IndexerCountsFold.cpp.
 void populateIndexerCountsFoldPatterns(RewritePatternSet &patterns,
                                        MLIRContext *ctx);
+
+/// Pre-lowering pattern set: rewrite a ScatterND of flattened features over
+/// the elements of a mask repeated along the last dim into a ScatterND of
+/// whole feature rows. Must run BEFORE `populateGatherShapeFoldPatterns`
+/// replaces the `Gather(Shape(indices), 0)` it matches. See
+/// MaskedRowScatterFold.cpp.
+void populateMaskedRowScatterFoldPatterns(RewritePatternSet &patterns,
+                                          MLIRContext *ctx);
 
 /// Input slots the pre-lowering folds append to a com.microsoft
 /// `DynamicSparseAttention` after its 17 ORT inputs (absent ones are None):
@@ -959,6 +986,13 @@ void populateHardSigmoidConversionPatterns(RewritePatternSet &patterns,
 void populateLogSoftmaxConversionPatterns(RewritePatternSet &patterns,
                                           MLIRContext *ctx);
 
+/// Pre-lowering pattern set: decompose `onnx.HardSwish` into
+/// `x * onnx.HardSigmoid(x, alpha=1/6, beta=0.5)`. The inner HardSigmoid is
+/// picked up by populateHardSigmoidConversionPatterns in the same loop. See
+/// HardSwishConversion.cpp.
+void populateHardSwishConversionPatterns(RewritePatternSet &patterns,
+                                         MLIRContext *ctx);
+
 /// Pre-lowering pattern set: decompose `onnx.LpNormalization` into a small
 /// chain of already-supported ONNX primitives (Mul / Sqrt / ReduceSum /
 /// Div). Lives in the pre-lowering loop next to FastGeluFusion /
@@ -980,6 +1014,12 @@ void populateReduceSumSquareConversionPatterns(RewritePatternSet &patterns,
 /// maximum subtracted first). See ReduceL1LogSumConversion.cpp.
 void populateReduceL1LogSumConversionPatterns(RewritePatternSet &patterns,
                                               MLIRContext *ctx);
+/// Pre-lowering pattern set: unroll `onnx.LSTM` over its static sequence
+/// length into onnx.Gemm, onnx.Sigmoid, onnx.Tanh, onnx.Mul and onnx.Add,
+/// joined by Split / Unsqueeze / Concat views. Lives in the pre-lowering loop
+/// for the same reason as HardSigmoid. See LstmConversion.cpp.
+void populateLstmDecompositionPatterns(RewritePatternSet &patterns,
+                                       MLIRContext *ctx);
 
 } // namespace hip
 } // namespace mlir

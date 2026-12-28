@@ -46,6 +46,29 @@ target_include_directories(test-transient-arena PRIVATE
 add_test(NAME TransientArenaUnitTest COMMAND test-transient-arena)
 set_target_properties(test-transient-arena PROPERTIES FOLDER "runtime-tests")
 
+add_executable(test-qmoe-lcnu test_qmoe_lcnu.cpp)
+target_compile_features(test-qmoe-lcnu PRIVATE cxx_std_17)
+target_include_directories(test-qmoe-lcnu PRIVATE ${CMAKE_SOURCE_DIR}/lib/Runtime/real)
+add_test(NAME QMoELcnuUnitTest COMMAND test-qmoe-lcnu)
+set_target_properties(test-qmoe-lcnu PROPERTIES FOLDER "runtime-tests")
+
+# Native ledger and reclaim registry tests. Both compile without HIP.
+find_package(Threads REQUIRED)
+add_executable(test-residency-budget
+    test_residency_budget.cpp
+    ${CMAKE_SOURCE_DIR}/lib/Runtime/residency_budget.cpp
+    ${CMAKE_SOURCE_DIR}/lib/Runtime/qmoe_cache_registry.cpp
+)
+target_compile_features(test-residency-budget PRIVATE cxx_std_17)
+target_include_directories(test-residency-budget PRIVATE
+    ${CMAKE_SOURCE_DIR}/lib/Runtime
+    ${CMAKE_SOURCE_DIR}/include
+)
+target_compile_definitions(test-residency-budget PRIVATE HIPDNN_EP_RT_NO_EXPORT)
+target_link_libraries(test-residency-budget PRIVATE Threads::Threads)
+add_test(NAME ResidencyBudgetUnitTest COMMAND test-residency-budget)
+set_target_properties(test-residency-budget PROPERTIES FOLDER "runtime-tests")
+
 # GQA offline autotune tests are GPU-free: they link the real embedded table
 # (lut/gfx1151.fb) and drive the same resolver that ships in
 # custom_kernels_<arch>, through the exported extern "C" shims. The resolver's
@@ -88,6 +111,59 @@ add_test(NAME GqaAutotuneUnitTest COMMAND test-gqa-autotune)
 set_tests_properties(GqaAutotuneUnitTest PROPERTIES
     ENVIRONMENT "HIPDNN_EP_GQA_ARCH=gfx1151")
 set_target_properties(test-gqa-autotune PROPERTIES FOLDER "runtime-tests")
+
+# wrap_gemm's offline hipBLASLt LUT, GPU-free like the GQA test: the resolver
+# that ships in custom_kernels_<arch> (hipblaslt_gemm_lut.cpp), linked with a
+# kHipblasltGemmLutBlobs[] registry of every committed lut/<arch>.fb, generated
+# with pure CMake (file(READ ... HEX)). GEMM_LUT_FB_COUNT lets the test check
+# that every table loads; a tree without tables expects none.
+set(_gemm_lut_test_dir
+    ${CMAKE_SOURCE_DIR}/lib/Runtime/Kernels/hip/autotune/hipblaslt_gemm)
+file(GLOB _gemm_lut_test_fbs CONFIGURE_DEPENDS ${_gemm_lut_test_dir}/lut/*.fb)
+list(SORT _gemm_lut_test_fbs)
+set(_gemm_lut_test_arrays "")
+set(_gemm_lut_test_ptrs "")
+set(_gemm_lut_test_sizes "")
+set(_gemm_lut_test_count 0)
+foreach(_fb IN LISTS _gemm_lut_test_fbs)
+    set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS ${_fb})
+    file(READ ${_fb} _hex HEX)
+    string(LENGTH "${_hex}" _len)
+    math(EXPR _n "${_len} / 2")
+    string(REGEX REPLACE "([0-9a-f][0-9a-f])" "0x\\1," _body "${_hex}")
+    string(APPEND _gemm_lut_test_arrays
+        "static const unsigned char _blob${_gemm_lut_test_count}[] = {${_body}};\n")
+    string(APPEND _gemm_lut_test_ptrs "_blob${_gemm_lut_test_count}, ")
+    string(APPEND _gemm_lut_test_sizes "${_n}, ")
+    math(EXPR _gemm_lut_test_count "${_gemm_lut_test_count} + 1")
+endforeach()
+if(_gemm_lut_test_count EQUAL 0)
+    set(_gemm_lut_test_ptrs "nullptr")
+    set(_gemm_lut_test_sizes "0")
+endif()
+set(_gemm_lut_test_cpp ${CMAKE_CURRENT_BINARY_DIR}/hipblaslt_gemm_lut_data_test.cpp)
+file(WRITE ${_gemm_lut_test_cpp}
+"// Auto-generated from lut/*.fb by test/runtime/CMakeLists.txt; do not edit, do not commit.\n"
+"#include <cstddef>\n"
+"${_gemm_lut_test_arrays}"
+"extern \"C\" const unsigned char* const kHipblasltGemmLutBlobs[] = { ${_gemm_lut_test_ptrs} };\n"
+"extern \"C\" const size_t kHipblasltGemmLutBlobSizes[] = { ${_gemm_lut_test_sizes} };\n"
+"extern \"C\" const size_t kHipblasltGemmLutBlobCount = ${_gemm_lut_test_count};\n")
+
+add_executable(test-gemm-lut
+    test_gemm_lut.cpp
+    ${_gemm_lut_test_dir}/hipblaslt_gemm_lut.cpp
+    ${_gemm_lut_test_cpp}
+)
+target_compile_features(test-gemm-lut PRIVATE cxx_std_17)
+target_compile_definitions(test-gemm-lut PRIVATE
+    GEMM_LUT_FB_COUNT=${_gemm_lut_test_count})
+target_include_directories(test-gemm-lut PRIVATE
+    ${CMAKE_SOURCE_DIR}/lib/Runtime/Kernels/include
+)
+target_link_libraries(test-gemm-lut PRIVATE HipSchemasLib)
+add_test(NAME GemmLutUnitTest COMMAND test-gemm-lut)
+set_target_properties(test-gemm-lut PROPERTIES FOLDER "runtime-tests")
 
 # ELF-only. Require DF_1_NODELETE and the two plugin entry points.
 # See test_hipgpu_elf_contract.cpp.
@@ -138,9 +214,56 @@ set_tests_properties(MatMulNBitsAutotuneUnitTest PROPERTIES
     ENVIRONMENT "HIPDNN_EP_MATMUL_NBITS_ARCH=gfx1151")
 set_target_properties(test-matmul-nbits-autotune PROPERTIES FOLDER "runtime-tests")
 
+# The ggml path's autotune resolvers (hip_token_major_gqa's kernel choice,
+# K-quant MMQ's tile width) on their real gfx1151 tables, GPU-free, as
+# GqaAutotuneUnitTest: the arch comes from the environment.
+if(HIPDNN_EP_BUILD_GGML)
+  function(_ggml_autotune_test name test_name dir stem sym arch_variable)
+    if(NOT EXISTS "${CMAKE_SOURCE_DIR}/lib/Runtime/Kernels/hip/autotune/${dir}/${stem}.cpp")
+      return()
+    endif()
+    set(_fb ${CMAKE_SOURCE_DIR}/lib/Runtime/Kernels/hip/autotune/${dir}/lut/gfx1151.fb)
+    set(_cpp ${CMAKE_CURRENT_BINARY_DIR}/${stem}_lut_data_test.cpp)
+    set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS ${_fb})
+    file(READ ${_fb} _hex HEX)
+    string(LENGTH "${_hex}" _len)
+    math(EXPR _n "${_len} / 2")
+    string(REGEX REPLACE "([0-9a-f][0-9a-f])" "0x\\1," _body "${_hex}")
+    file(WRITE ${_cpp}
+"// Auto-generated from gfx1151.fb by test/runtime/CMakeLists.txt; do not edit, do not commit.\n"
+"#include <cstddef>\n"
+"static const unsigned char _blob[] = {${_body}};\n"
+"extern \"C\" const unsigned char* const ${sym}Blobs[] = { _blob };\n"
+"extern \"C\" const size_t ${sym}BlobSizes[] = { ${_n} };\n"
+"extern \"C\" const size_t ${sym}BlobCount = 1;\n")
+    add_executable(test-${name}
+        test_${stem}.cpp
+        ${CMAKE_SOURCE_DIR}/lib/Runtime/Kernels/hip/autotune/${dir}/${stem}.cpp
+        ${_cpp})
+    target_compile_features(test-${name} PRIVATE cxx_std_17)
+    target_compile_definitions(test-${name} PRIVATE
+        HIPDNN_EP_AUTOTUNE_GPU_FREE=1)
+    target_include_directories(test-${name} PRIVATE
+        ${CMAKE_SOURCE_DIR}/lib/Runtime/Kernels/hip/autotune/${dir})
+    target_link_libraries(test-${name} PRIVATE HipSchemasLib)
+    add_test(NAME ${test_name} COMMAND test-${name})
+    set_tests_properties(${test_name} PROPERTIES
+        ENVIRONMENT "${arch_variable}=gfx1151")
+    set_target_properties(test-${name} PROPERTIES FOLDER "runtime-tests")
+  endfunction()
+  _ggml_autotune_test(token-major-gqa-autotune TokenMajorGqaAutotuneUnitTest
+      token_major_gqa token_major_gqa_autotune kTokenMajorGqaLut
+      HIPDNN_EP_TOKEN_MAJOR_GQA_ARCH)
+  _ggml_autotune_test(kquant-mmq-autotune KquantMmqAutotuneUnitTest kquant_mmq
+      kquant_mmq_autotune kKquantMmqLut HIPDNN_EP_KQUANT_MMQ_ARCH)
+  _ggml_autotune_test(kquant-mmvq-autotune KquantMmvqAutotuneUnitTest
+      kquant_mmvq kquant_mmvq_autotune kKquantMmvqLut
+      HIPDNN_EP_KQUANT_MMVQ_ARCH)
+endif()
+
 # Host-only tests link real wrappers against counted native/HIP boundaries.
 # They test validation and routing, not GPU arithmetic or model execution.
-foreach(_op IN ITEMS paged_attention)
+foreach(_op IN ITEMS paged_attention floor)
   string(REPLACE "_" "-" _target "${_op}")
   add_executable(test-${_target}-runtime
       test_${_op}_runtime.cpp
@@ -155,6 +278,24 @@ foreach(_op IN ITEMS paged_attention)
   set_target_properties(test-${_target}-runtime PROPERTIES FOLDER "runtime-tests")
 endforeach()
 add_test(NAME PagedAttentionRuntimeUnitTest COMMAND test-paged-attention-runtime)
+add_test(NAME FloorRuntimeUnitTest COMMAND test-floor-runtime)
+
+# The KV mirror (lib/Runtime/real/kv_mirror.cpp) against CPU stand-ins for the
+# HIP calls it makes, defined by the test; kv_mirror_hip/ stands in for
+# <hip/hip_runtime.h> and <hipblaslt/hipblaslt.h>.
+add_executable(test-kv-mirror
+    test_kv_mirror.cpp
+    ${CMAKE_SOURCE_DIR}/lib/Runtime/real/kv_mirror.cpp)
+target_compile_features(test-kv-mirror PRIVATE cxx_std_17)
+target_include_directories(test-kv-mirror BEFORE PRIVATE
+    ${CMAKE_CURRENT_SOURCE_DIR}/kv_mirror_hip
+    ${CMAKE_SOURCE_DIR}/lib/Runtime/mock
+    ${CMAKE_SOURCE_DIR}/lib/Runtime
+    ${CMAKE_SOURCE_DIR}/lib/Runtime/Kernels/include
+    ${CMAKE_SOURCE_DIR}/include)
+target_link_libraries(test-kv-mirror PRIVATE Threads::Threads)
+add_test(NAME KvMirrorRuntimeUnitTest COMMAND test-kv-mirror)
+set_target_properties(test-kv-mirror PROPERTIES FOLDER "runtime-tests")
 
 # The K-quant, Q8_1 and token-major GQA custom kernels, on a GPU.
 if(HIPDNN_EP_BUILD_GGML AND NOT BUILD_MOCK_RUNTIME)

@@ -45,6 +45,7 @@ struct GpuPhase { void begin() {} void finish(bool = false) {} void timingBegin(
 #endif
 
 #include <hip/hip_fp16.h>
+#include "hip_arch_compat.h"
 #include "hip_custom_kernels.h"
 
 #ifndef HIPDNN_KERNEL_UT_LINKS_SHARED_KERNELS
@@ -455,8 +456,10 @@ struct CaseData {
   std::vector<float> Cref32;
 };
 
+// frac_zp draws fp16 zero points with a fractional part (AWQ/GPTQ exports);
+// the reference uses the fp16-rounded value the kernel reads.
 static void genCase(int M, int K, int N, int gs, bool zero, bool fp32,
-                    unsigned seed, CaseData& out) {
+                    unsigned seed, CaseData& out, bool frac_zp = false) {
   const int num_groups_k = (K + gs - 1) / gs;
   const int row_bytes = num_groups_k * (gs / 2);
 
@@ -465,6 +468,7 @@ static void genCase(int M, int K, int N, int gs, bool zero, bool fp32,
   std::uniform_int_distribution<int> bdist(0, 15);
   std::uniform_real_distribution<float> sdist(0.01f, 0.05f);
   std::uniform_int_distribution<int> zdist(7, 9);
+  std::uniform_real_distribution<float> zfdist(6.0f, 10.0f);
 
   std::vector<float> A(static_cast<size_t>(M) * K);
   for (auto& v : A) v = adist(rng);
@@ -478,7 +482,8 @@ static void genCase(int M, int K, int N, int gs, bool zero, bool fp32,
   std::vector<float> zerosF;
   if (zero) {
     zerosF.resize(static_cast<size_t>(N) * num_groups_k);
-    for (auto& v : zerosF) v = static_cast<float>(zdist(rng));
+    for (auto& v : zerosF)
+      v = frac_zp ? half_to_float(float_to_half(zfdist(rng))) : static_cast<float>(zdist(rng));
   }
 
   out.Bpacked.assign(static_cast<size_t>(N) * row_bytes, 0);
@@ -996,6 +1001,337 @@ static int run() {
 }
 
 }  // namespace forced
+
+// ============================================================
+// Fractional fp16 zero points. AWQ/GPTQ-style exports store zero points as
+// fp16 with a fractional part, while the sweep above draws integer ones,
+// which the magic-bias dequant represents exactly. hip_matmul_nbits runs at
+// decode and prefill row counts, and every fused WMMA config runs by index
+// where the device allows it. Each result is held to a relative L2 error that
+// fp16 rounding stays far below and a zero point rounded to an integer
+// (~5e-2) exceeds.
+// ============================================================
+namespace frac_zp {
+
+constexpr double kMaxRelL2 = 1e-2;
+
+struct Buffers {
+  void *A = nullptr, *B = nullptr, *S = nullptr, *Z = nullptr, *C = nullptr;
+  Buffers(const CaseData& d, int M, int N) {
+    HIP_CHECK(hipMalloc(&A, d.A16.size() * sizeof(__half)));
+    HIP_CHECK(hipMalloc(&B, d.Bpacked.size()));
+    HIP_CHECK(hipMalloc(&S, d.scales.size() * sizeof(__half)));
+    HIP_CHECK(hipMalloc(&Z, d.zeros.size() * sizeof(__half)));
+    HIP_CHECK(hipMalloc(&C, static_cast<size_t>(M) * N * sizeof(__half)));
+    HIP_CHECK(hipMemcpy(A, d.A16.data(), d.A16.size() * sizeof(__half), hipMemcpyHostToDevice));
+    HIP_CHECK(hipMemcpy(B, d.Bpacked.data(), d.Bpacked.size(), hipMemcpyHostToDevice));
+    HIP_CHECK(hipMemcpy(S, d.scales.data(), d.scales.size() * sizeof(__half), hipMemcpyHostToDevice));
+    HIP_CHECK(hipMemcpy(Z, d.zeros.data(), d.zeros.size() * sizeof(__half), hipMemcpyHostToDevice));
+    // 0xFFFF is an fp16 NaN: an output the kernel never writes fails.
+    HIP_CHECK(hipMemset(C, 0xFF, static_cast<size_t>(M) * N * sizeof(__half)));
+  }
+  ~Buffers() { hipFree(A); hipFree(B); hipFree(S); hipFree(Z); hipFree(C); }
+};
+
+static bool check(const char* what, int M, int N, int K, int gs, int rc, const CaseData& d,
+                  const void* dC) {
+  double rel = 0.0;
+  bool finite = true;
+  if (rc == 0) {
+    std::vector<__half> out(static_cast<size_t>(M) * N);
+    HIP_CHECK(hipMemcpy(out.data(), dC, out.size() * sizeof(__half), hipMemcpyDeviceToHost));
+    double ssd = 0.0, ssr = 0.0;
+    for (size_t i = 0; i < out.size(); ++i) {
+      const float g = half_to_float(out[i]);
+      const float r = half_to_float(d.Cref16[i]);
+      finite = finite && std::isfinite(g);
+      ssd += static_cast<double>(g - r) * (g - r);
+      ssr += static_cast<double>(r) * r;
+    }
+    rel = ssr > 0.0 ? std::sqrt(ssd / ssr) : std::sqrt(ssd);
+  }
+  const bool pass = rc == 0 && finite && rel < kMaxRelL2;
+  std::printf("  frac-zp %s M=%d N=%d K=%d gs=%d  rc=%d  relL2=%.3e  %s\n", what, M, N, K, gs,
+              rc, rel, pass ? "PASS" : "*** FAIL ***");
+  return pass;
+}
+
+static int run() {
+  hipStream_t stream;
+  HIP_CHECK(hipStreamCreate(&stream));
+  int cases = 0, fail = 0;
+  unsigned seed = 9000u;
+
+  constexpr int kK = 4096, kN = 1024;
+  for (int gs : {32, 128, 256}) {
+    for (int M : {1, 4, 16, 64, 160}) {
+      CaseData d;
+      genCase(M, kK, kN, gs, /*zero=*/true, /*fp32=*/false, seed++, d, /*frac_zp=*/true);
+      Buffers b(d, M, kN);
+      const int rc = hip_matmul_nbits(stream, b.A, b.B, b.S, b.Z, nullptr, b.C, M, kN, kK, 1, 4,
+                                      gs, /*elem_size=*/2, /*zp_elem_size=*/2, nullptr, nullptr);
+      HIP_CHECK(hipStreamSynchronize(stream));
+      ++cases;
+      if (!check("nbits", M, kN, kK, gs, rc, d, b.C)) ++fail;
+    }
+  }
+
+  constexpr int kKc = 512;
+  std::map<std::tuple<int, int, int>, CaseData> data;
+  for (int cfg = 0; cfg < hip_matmul_nbits_u4_wmma_config_count(); ++cfg) {
+    HipMatmulNBitsWmmaConfigDesc t{};
+    if (hip_matmul_nbits_u4_wmma_config_desc(cfg, &t) != 0 || !t.fused) continue;
+    const int M = 2 * t.bm, N = 2 * t.bn;
+    for (int gs : {32, 128, 256}) {
+      auto it = data.find(std::make_tuple(M, N, gs));
+      if (it == data.end()) {
+        it = data.emplace(std::make_tuple(M, N, gs), CaseData{}).first;
+        genCase(M, kKc, N, gs, /*zero=*/true, /*fp32=*/false, seed++, it->second,
+                /*frac_zp=*/true);
+      }
+      const CaseData& d = it->second;
+      Buffers b(d, M, N);
+      const int rc = hip_matmul_nbits_u4_wmma_run_config(stream, cfg, M, N, kKc, gs, b.A, kKc,
+                                                         b.B, b.S, b.Z, b.C, N, 0);
+      if (rc == -2) continue;  // device or shape not served by this entry
+      HIP_CHECK(hipStreamSynchronize(stream));
+      ++cases;
+      char what[32];
+      std::snprintf(what, sizeof(what), "cfg[%d]", cfg);
+      if (!check(what, M, N, kKc, gs, rc, d, b.C)) ++fail;
+    }
+  }
+  HIP_CHECK(hipStreamDestroy(stream));
+  std::printf("\nFractional fp16 zero points: %d cases, %d failed\n", cases, fail);
+  return fail == 0 ? 0 : 1;
+}
+
+}  // namespace frac_zp
+
+// ============================================================
+// Direct-B WMMA for a few rows (hip_matmul_nbits_wmma_smallm). Every config
+// runs at the edges of its row tile (one row, a full tile, one row into the
+// next); the built-in choice runs at every row count of the dispatch window,
+// and hip_matmul_nbits must hand those rows to it. Zero points: none,
+// fractional fp16, and packed uint4 as MatMulNBits stores them. Shapes cover a
+// K that is not a multiple of the group (padded weight rows), a K long enough
+// for several runs per wave, an N that ends inside a column tile, and a bias.
+// Same relative L2 bound as frac_zp above.
+// ============================================================
+namespace smallm_dense {
+
+enum Zp { kNone, kFp16, kU4 };
+
+struct Shape {
+  int K, N, gs;
+};
+
+static int runCase(hipStream_t stream, int M, const Shape& s, Zp zp, bool bias,
+                   const std::vector<int>& cfgs, bool via_nbits, unsigned seed) {
+  CaseData d;
+  genCase(M, s.K, s.N, s.gs, zp != kNone, /*fp32=*/false, seed, d, zp == kFp16);
+  const int ngk = (s.K + s.gs - 1) / s.gs;
+  const int zrow = (ngk + 1) / 2;
+  std::vector<uint8_t> z4, z8;
+  if (zp == kU4) {
+    z4.assign(static_cast<size_t>(s.N) * zrow, 0);
+    z8.resize(d.zeros.size());
+    for (int n = 0; n < s.N; ++n)
+      for (int g = 0; g < ngk; ++g) {
+        const int q = static_cast<int>(half_to_float(d.zeros[static_cast<size_t>(n) * ngk + g]));
+        z4[static_cast<size_t>(n) * zrow + g / 2] |= static_cast<uint8_t>(q << ((g & 1) * 4));
+        z8[static_cast<size_t>(n) * ngk + g] = static_cast<uint8_t>(q);
+      }
+  }
+  std::vector<__half> hbias;
+  std::vector<float> ref(d.Cref16.size());
+  for (size_t i = 0; i < ref.size(); ++i) ref[i] = half_to_float(d.Cref16[i]);
+  if (bias) {
+    std::mt19937 rng(seed ^ 0x5bd1e995u);
+    std::uniform_real_distribution<float> bd(-1.f, 1.f);
+    hbias.resize(s.N);
+    for (auto& b : hbias) b = float_to_half(bd(rng));
+    for (int m = 0; m < M; ++m)
+      for (int n = 0; n < s.N; ++n) ref[static_cast<size_t>(m) * s.N + n] += half_to_float(hbias[n]);
+  }
+
+  const size_t out_count = static_cast<size_t>(M) * s.N;
+  void *dA, *dB, *dS, *dC, *dZ = nullptr, *dZ8 = nullptr, *dZ16 = nullptr, *dBias = nullptr;
+  HIP_CHECK(hipMalloc(&dA, d.A16.size() * sizeof(__half)));
+  HIP_CHECK(hipMalloc(&dB, d.Bpacked.size()));
+  HIP_CHECK(hipMalloc(&dS, d.scales.size() * sizeof(__half)));
+  HIP_CHECK(hipMalloc(&dC, out_count * sizeof(__half)));
+  HIP_CHECK(hipMemcpy(dA, d.A16.data(), d.A16.size() * sizeof(__half), hipMemcpyHostToDevice));
+  HIP_CHECK(hipMemcpy(dB, d.Bpacked.data(), d.Bpacked.size(), hipMemcpyHostToDevice));
+  HIP_CHECK(hipMemcpy(dS, d.scales.data(), d.scales.size() * sizeof(__half), hipMemcpyHostToDevice));
+  if (zp == kFp16) {
+    HIP_CHECK(hipMalloc(&dZ, d.zeros.size() * sizeof(__half)));
+    HIP_CHECK(hipMemcpy(dZ, d.zeros.data(), d.zeros.size() * sizeof(__half), hipMemcpyHostToDevice));
+  } else if (zp == kU4) {
+    HIP_CHECK(hipMalloc(&dZ, z4.size()));
+    HIP_CHECK(hipMalloc(&dZ8, z8.size()));
+    HIP_CHECK(hipMemcpy(dZ, z4.data(), z4.size(), hipMemcpyHostToDevice));
+    HIP_CHECK(hipMemcpy(dZ8, z8.data(), z8.size(), hipMemcpyHostToDevice));
+    // The fp16 copy the runtime builds for the other M > 1 int4 paths.
+    HIP_CHECK(hipMalloc(&dZ16, d.zeros.size() * sizeof(__half)));
+    HIP_CHECK(hipMemcpy(dZ16, d.zeros.data(), d.zeros.size() * sizeof(__half),
+                        hipMemcpyHostToDevice));
+  }
+  if (bias) {
+    HIP_CHECK(hipMalloc(&dBias, hbias.size() * sizeof(__half)));
+    HIP_CHECK(hipMemcpy(dBias, hbias.data(), hbias.size() * sizeof(__half), hipMemcpyHostToDevice));
+  }
+
+  int fail = 0;
+  auto verify = [&](const char* what, int rc) {
+    double ssd = 0.0, ssr = 0.0;
+    bool finite = true;
+    if (rc == 0) {
+      std::vector<__half> out(out_count);
+      HIP_CHECK(hipMemcpy(out.data(), dC, out_count * sizeof(__half), hipMemcpyDeviceToHost));
+      for (size_t i = 0; i < out_count; ++i) {
+        const float g = half_to_float(out[i]);
+        finite = finite && std::isfinite(g);
+        ssd += static_cast<double>(g - ref[i]) * (g - ref[i]);
+        ssr += static_cast<double>(ref[i]) * ref[i];
+      }
+    }
+    const double rel = ssr > 0.0 ? std::sqrt(ssd / ssr) : std::sqrt(ssd);
+    const bool pass = rc == 0 && finite && rel < frac_zp::kMaxRelL2;
+    if (!pass) ++fail;
+    std::printf("  smallm %-8s M=%d N=%d K=%d gs=%d zp=%d bias=%d  rc=%d  relL2=%.3e  %s\n",
+                what, M, s.N, s.K, s.gs, static_cast<int>(zp), bias, rc, rel,
+                pass ? "PASS" : "*** FAIL ***");
+  };
+  for (int cfg : cfgs) {
+    // 0xFFFF is an fp16 NaN: an output the kernel never writes fails.
+    HIP_CHECK(hipMemset(dC, 0xFF, out_count * sizeof(__half)));
+    const int rc = hip_matmul_nbits_wmma_smallm(stream, cfg, dA, dB, dS, dZ, zp == kU4, dBias, dC,
+                                                M, s.N, s.K, s.gs);
+    HIP_CHECK(hipStreamSynchronize(stream));
+    char what[16];
+    std::snprintf(what, sizeof(what), "cfg%d", cfg);
+    verify(what, rc);
+  }
+  if (via_nbits) {
+    HIP_CHECK(hipMemset(dC, 0xFF, out_count * sizeof(__half)));
+    // Rows the direct-B kernel claims need no unpacked zero points; passing
+    // none checks that hip_matmul_nbits does not ask for them.
+    const bool claimed = hip_matmul_nbits_wmma_smallm_claims(M, s.N, s.K, 4, s.gs, 2) != 0;
+    const int rc = hip_matmul_nbits(stream, dA, dB, dS, dZ, dBias, dC, M, s.N, s.K, 1, 4, s.gs,
+                                    /*elem_size=*/2, zp == kU4 ? 1 : 2,
+                                    claimed ? nullptr : dZ8, claimed ? nullptr : dZ16);
+    HIP_CHECK(hipStreamSynchronize(stream));
+    verify("nbits", rc);
+  }
+  hipFree(dA);
+  hipFree(dB);
+  hipFree(dS);
+  hipFree(dC);
+  if (dZ) hipFree(dZ);
+  if (dZ8) hipFree(dZ8);
+  if (dZ16) hipFree(dZ16);
+  if (dBias) hipFree(dBias);
+  return fail;
+}
+
+static int run() {
+  if (hipdnn_device_is_wave64()) {
+    std::printf("SKIP: hip_matmul_nbits_wmma_smallm needs wave32 WMMA\n");
+    return 0;
+  }
+  hipStream_t stream;
+  HIP_CHECK(hipStreamCreate(&stream));
+  int cases = 0, fail = 0;
+  unsigned seed = 12000u;
+  auto count = [&](int f, size_t n) {
+    cases += static_cast<int>(n);
+    fail += f;
+  };
+
+  // The dispatch window and the shapes the kernel refuses, under the default
+  // switches only: any of them set moves the window.
+  bool default_env = true;
+  for (const char* name : {"HIPDNN_EP_MATMUL_WMMA_SMALLM", "HIPDNN_EP_MATMUL_WMMA_SMALLM_MIN_M",
+                           "HIPDNN_EP_MATMUL_WMMA_SMALLM_MAX_M", "HIPDNN_EP_MATMUL_WMMA_SMALLM_CFG",
+                           "HIPDNN_MATMUL_NBITS_WMMA_CFG"}) {
+    const char* v = std::getenv(name);
+    default_env = default_env && !(v && v[0]);
+  }
+  if (default_env) {
+    struct Claim {
+      int64_t M, N, K, bits, gs, elem;
+      int want;
+      const char* what;
+    };
+    static const Claim kClaims[] = {
+        {8, 4096, 4096, 4, 128, 2, 1, "first row of the window"},
+        {15, 4096, 4096, 4, 128, 2, 1, "partial row tile"},
+        {16, 4096, 4096, 4, 128, 2, 1, "last row of the window"},
+        {7, 4096, 4096, 4, 128, 2, 0, "below the window"},
+        {17, 4096, 4096, 4, 128, 2, 0, "above the window"},
+        {1, 4096, 4096, 4, 128, 2, 0, "decode row"},
+        {16, 4096, 4080, 4, 128, 2, 0, "K % 32 != 0"},
+        {16, 4096, 4096, 4, 48, 2, 0, "block size not a power of two"},
+        {16, 4096, 4096, 4, 16, 2, 0, "block size below 32"},
+        {16, 4096, 4096, 8, 128, 2, 0, "8-bit weights"},
+        {16, 4096, 4096, 4, 128, 4, 0, "fp32 activations"},
+    };
+    for (const Claim& c : kClaims) {
+      const int got = hip_matmul_nbits_wmma_smallm_claims(c.M, c.N, c.K, c.bits, c.gs, c.elem);
+      ++cases;
+      if (got != c.want) ++fail;
+      std::printf("  smallm claims M=%lld K=%lld bits=%lld gs=%lld elem=%lld (%s): %d  %s\n",
+                  static_cast<long long>(c.M), static_cast<long long>(c.K),
+                  static_cast<long long>(c.bits), static_cast<long long>(c.gs),
+                  static_cast<long long>(c.elem), c.what, got,
+                  got == c.want ? "PASS" : "*** FAIL ***");
+    }
+  } else {
+    std::printf("SKIP: smallm claims checks need the default HIPDNN_EP_MATMUL_WMMA_SMALLM* and "
+                "HIPDNN_MATMUL_NBITS_WMMA_CFG settings\n");
+  }
+
+  // Every config at the edges of its row tile, on a short and a long K; an
+  // index past the table is refused.
+  const int n_cfg = hip_matmul_nbits_wmma_smallm_config_count();
+  std::vector<int> all;
+  for (int c = 0; c < n_cfg; ++c) all.push_back(c);
+  {
+    const int rc = hip_matmul_nbits_wmma_smallm(stream, n_cfg, nullptr, nullptr, nullptr, nullptr,
+                                                0, nullptr, nullptr, 16, 64, 4096, 128);
+    ++cases;
+    if (rc != -1) ++fail;
+    std::printf("  smallm cfg%d (past the table): rc=%d  %s\n", n_cfg, rc,
+                rc == -1 ? "PASS" : "*** FAIL ***");
+  }
+  for (int M : {1, 16, 17, 32}) {
+    count(runCase(stream, M, {4096, 300, 128}, kFp16, false, all, false, seed++), all.size());
+    count(runCase(stream, M, {19968, 64, 256}, kFp16, M == 17, all, false, seed++), all.size());
+  }
+
+  // The built-in choice and the hip_matmul_nbits dispatch across the window.
+  // At 17..32 rows hip_matmul_nbits takes other kernels unless
+  // HIPDNN_EP_MATMUL_WMMA_SMALLM_MAX_M raises the window; the result is held to
+  // the same bound either way.
+  static const Shape kShapes[] = {
+      {4096, 1000, 32},    // N ends inside a column tile
+      {2880, 512, 256},    // K % group != 0: padded weight rows, partial last group
+      {6656, 2048, 256},   // a K between the short and the long configs
+      {33280, 160, 256},   // several runs per wave, N not a multiple of 32
+      {640, 96, 64},       // fewer chunks than one run of the default config
+  };
+  for (int M : {8, 15, 16, 24, 31}) {
+    for (const Shape& s : kShapes)
+      for (Zp zp : {kNone, kFp16, kU4})
+        count(runCase(stream, M, s, zp, zp == kU4, {-1}, true, seed++), 2);
+  }
+  HIP_CHECK(hipStreamDestroy(stream));
+  std::printf("\nDirect-B WMMA (smallm): %d checks, %d failed\n", cases, fail);
+  return fail == 0 ? 0 : 1;
+}
+
+}  // namespace smallm_dense
 
 // ============================================================
 // W4A8 dp4a rows. The sweep above never takes hip_matmul_nbits_dp4a, which
@@ -1763,6 +2099,165 @@ static void dp4aGroup() {
       verdict(rc == hipErrorInvalidValue, what);
     }
   }
+
+  // FP16 fractional zero-point dp4a entries: single, group (M=1), and group_rows (M=3).
+  {
+    struct F16Seg {
+      int N;
+      std::vector<uint8_t> B;
+      std::vector<__half> scales, zp;
+    };
+    auto makeF16Seg = [](int N, int K, int gs, unsigned s) {
+      std::mt19937 rng(s);
+      std::uniform_int_distribution<int> q(0, 15);
+      std::uniform_real_distribution<float> sc(0.01f, 0.05f), zp_dist(5.25f, 10.75f);
+      const int groups = K / gs;
+      F16Seg seg{N, std::vector<uint8_t>(static_cast<size_t>(N) * K / 2),
+                 std::vector<__half>(static_cast<size_t>(N) * groups),
+                 std::vector<__half>(static_cast<size_t>(N) * groups)};
+      std::vector<uint8_t> w(static_cast<size_t>(N) * K);
+      for (auto& v : w) v = static_cast<uint8_t>(q(rng));
+      for (size_t i = 0; i < seg.B.size(); ++i)
+        seg.B[i] = static_cast<uint8_t>(w[2 * i] | (w[2 * i + 1] << 4));
+      for (auto& v : seg.scales) v = __float2half(sc(rng));
+      for (auto& v : seg.zp) v = __float2half(zp_dist(rng));
+      return seg;
+    };
+    auto f16SegRef = [](const F16Seg& s, int K, int gs, const __half* a) {
+      const int groups = K / gs;
+      std::vector<float> ref(s.N, 0.f);
+      for (int n = 0; n < s.N; ++n) {
+        float acc = 0.f;
+        for (int g = 0; g < groups; ++g) {
+          const size_t gi = static_cast<size_t>(n) * groups + g;
+          const float scale = __half2float(s.scales[gi]);
+          const float zp = __half2float(s.zp[gi]);
+          for (int k = g * gs; k < (g + 1) * gs; ++k) {
+            const uint8_t byte = s.B[static_cast<size_t>(n) * (K / 2) + k / 2];
+            const int w = (k & 1) ? (byte >> 4) : (byte & 15);
+            acc += __half2float(a[k]) * (w - zp) * scale;
+          }
+        }
+        ref[n] = acc;
+      }
+      return ref;
+    };
+    auto relL2 = [](const Bytes& got, const std::vector<float>& ref) {
+      double ssd = 0.0, ssr = 0.0;
+      for (size_t i = 0; i < ref.size(); ++i) {
+        __half h;
+        std::memcpy(&h, &got[2 * i], 2);
+        const float g = __half2float(h);
+        if (!std::isfinite(g)) return 1.0;
+        const double d = double(g) - double(ref[i]);
+        ssd += d * d;
+        ssr += double(ref[i]) * ref[i];
+      }
+      return ssr > 0.0 ? std::sqrt(ssd / ssr) : std::sqrt(ssd);
+    };
+
+    for (int gs : {32, 128, 256}) {
+      const int K = 1024;
+      // Single-op hip_matmul_nbits_dp4a_f16zp for M=1 and M=4.
+      for (int M : {1, 4}) {
+        const auto A = randHalf(static_cast<size_t>(M) * K, ++seed, -0.5f, 0.5f);
+        const F16Seg seg = makeF16Seg(256, K, gs, ++seed);
+        void *dA = upload(A), *dB = upload(seg.B), *dS = upload(seg.scales), *dZ = upload(seg.zp);
+        void *dO = alloc(static_cast<size_t>(M) * seg.N * sizeof(__half));
+        void *dQ = alloc(static_cast<size_t>(M) * K);
+        void *dQs = alloc(static_cast<size_t>(M) * (K / gs) * sizeof(float));
+        HIP_CHECK(hipMemset(dO, 0xFF, static_cast<size_t>(M) * seg.N * sizeof(__half)));
+        const int rc = hip_matmul_nbits_dp4a_f16zp(nullptr, dA, dB, dS, dZ, nullptr, dO,
+                                                   M, seg.N, K, gs, dQ, dQs);
+        const Bytes got = download(dO, static_cast<size_t>(M) * seg.N * sizeof(__half));
+        std::vector<float> ref;
+        for (int m = 0; m < M; ++m) {
+          const auto r = f16SegRef(seg, K, gs, A.data() + static_cast<size_t>(m) * K);
+          ref.insert(ref.end(), r.begin(), r.end());
+        }
+        const double l2 = rc == 0 ? relL2(got, ref) : 1.0;
+        char what[128];
+        std::snprintf(what, sizeof(what), "dp4a_f16zp M=%d N=%d K=%d gs=%d rc=%d relL2=%.3e",
+                      M, seg.N, K, gs, rc, l2);
+        verdict(rc == 0 && l2 < 2e-2, what);
+        for (void* p : {dA, dB, dS, dZ, dO, dQ, dQs}) HIP_CHECK(hipFree(p));
+      }
+
+      // Grouped hip_matmul_nbits_dp4a_group_f16zp (M=1) and group_rows_f16zp (M=3).
+      for (int epi : {HIP_MATMUL_GROUP_EPI_CONCAT, HIP_MATMUL_GROUP_EPI_SILU_MUL}) {
+        const std::vector<int> widths =
+            epi == HIP_MATMUL_GROUP_EPI_SILU_MUL ? std::vector<int>{256, 256}
+                                                 : std::vector<int>{256, 136, 128};
+        const int nseg = static_cast<int>(widths.size());
+        const int outs = epi == HIP_MATMUL_GROUP_EPI_SILU_MUL ? 1 : nseg;
+        for (int M : {1, 3}) {
+          const auto A = randHalf(static_cast<size_t>(M) * K, ++seed, -0.5f, 0.5f);
+          std::vector<F16Seg> segs;
+          for (int n : widths) segs.push_back(makeF16Seg(n, K, gs, ++seed));
+          void* dA = upload(A);
+          const void* B[HIP_MATMUL_GROUP_MAX_SEGMENTS] = {};
+          const void* S[HIP_MATMUL_GROUP_MAX_SEGMENTS] = {};
+          const void* Z[HIP_MATMUL_GROUP_MAX_SEGMENTS] = {};
+          void* O[HIP_MATMUL_GROUP_MAX_SEGMENTS] = {};
+          int64_t N[HIP_MATMUL_GROUP_MAX_SEGMENTS] = {};
+          for (int i = 0; i < nseg; ++i) {
+            B[i] = upload(segs[i].B);
+            S[i] = upload(segs[i].scales);
+            Z[i] = upload(segs[i].zp);
+            O[i] = i < outs ? alloc(static_cast<size_t>(M) * segs[i].N * sizeof(__half)) : nullptr;
+            N[i] = segs[i].N;
+          }
+          void* dQ = alloc(static_cast<size_t>(M) * K);
+          void* dQs = alloc(static_cast<size_t>(M) * (K / gs) * sizeof(float));
+          for (int i = 0; i < outs; ++i)
+            HIP_CHECK(hipMemset(O[i], 0xFF, static_cast<size_t>(M) * segs[i].N * sizeof(__half)));
+          const int rc =
+              M == 1 ? hip_matmul_nbits_dp4a_group_f16zp(nullptr, dA, nseg, B, S, Z, O, N, K, gs,
+                                                         epi, /*quantize_a=*/1, dQ, dQs)
+                     : hip_matmul_nbits_dp4a_group_rows_f16zp(nullptr, dA, M, nseg, B, S, Z, O, N,
+                                                              K, gs, epi, /*quantize_a=*/1, dQ, dQs);
+          double worst_l2 = 0.0;
+          if (rc == 0) {
+            if (epi == HIP_MATMUL_GROUP_EPI_SILU_MUL) {
+              const Bytes got = download(O[0], static_cast<size_t>(M) * segs[0].N * sizeof(__half));
+              std::vector<float> ref;
+              for (int m = 0; m < M; ++m) {
+                const auto g = f16SegRef(segs[0], K, gs, A.data() + static_cast<size_t>(m) * K);
+                const auto u = f16SegRef(segs[1], K, gs, A.data() + static_cast<size_t>(m) * K);
+                for (int n = 0; n < segs[0].N; ++n)
+                  ref.push_back(siluMulRef(__half2float(__float2half(g[n])),
+                                           __half2float(__float2half(u[n]))));
+              }
+              worst_l2 = relL2(got, ref);
+            } else {
+              for (int i = 0; i < nseg; ++i) {
+                const Bytes got = download(O[i], static_cast<size_t>(M) * segs[i].N * sizeof(__half));
+                std::vector<float> ref;
+                for (int m = 0; m < M; ++m) {
+                  const auto r = f16SegRef(segs[i], K, gs, A.data() + static_cast<size_t>(m) * K);
+                  ref.insert(ref.end(), r.begin(), r.end());
+                }
+                worst_l2 = std::max(worst_l2, relL2(got, ref));
+              }
+            }
+          }
+          char what[160];
+          std::snprintf(what, sizeof(what),
+                        "dp4a_group_f16zp %s M=%d K=%d gs=%d rc=%d relL2=%.3e",
+                        epi == HIP_MATMUL_GROUP_EPI_SILU_MUL ? "silu_mul" : "concat",
+                        M, K, gs, rc, worst_l2);
+          verdict(rc == 0 && worst_l2 < 3e-2, what);
+          for (int i = 0; i < nseg; ++i) {
+            HIP_CHECK(hipFree(const_cast<void*>(B[i])));
+            HIP_CHECK(hipFree(const_cast<void*>(S[i])));
+            HIP_CHECK(hipFree(const_cast<void*>(Z[i])));
+            if (O[i]) HIP_CHECK(hipFree(O[i]));
+          }
+          for (void* p : {dA, dQ, dQs}) HIP_CHECK(hipFree(p));
+        }
+      }
+    }
+  }
 }
 
 // A @ W^T in fp32 for one activation row `a` against a segment's weights.
@@ -2091,6 +2586,117 @@ static int run() {
 }  // namespace group
 
 // ============================================================
+// Scratch that does not fit. A K % 32 != 0 call copies A into a zero-padded
+// scratch buffer that grows with M, whichever WMMA config serves it. With the
+// device full, a call that has to grow the buffer returns hipErrorOutOfMemory
+// without launching and leaves no pending error; once memory is back the same
+// call succeeds and matches the reference. It runs only with
+// HIPDNN_UT_SCRATCH_OOM=1: filling the device takes system memory on an APU.
+// ============================================================
+namespace scratch_oom {
+
+constexpr int kK = 4304, kN = 256, kGs = 32;
+
+struct Call {
+  int M;
+  CaseData d;
+  void *A = nullptr, *B = nullptr, *S = nullptr, *C = nullptr;
+};
+
+static void upload(Call& c) {
+  HIP_CHECK(hipMalloc(&c.A, c.d.A16.size() * sizeof(__half)));
+  HIP_CHECK(hipMalloc(&c.B, c.d.Bpacked.size()));
+  HIP_CHECK(hipMalloc(&c.S, c.d.scales.size() * sizeof(__half)));
+  HIP_CHECK(hipMalloc(&c.C, c.d.Cref16.size() * sizeof(__half)));
+  HIP_CHECK(hipMemcpy(c.A, c.d.A16.data(), c.d.A16.size() * sizeof(__half),
+                      hipMemcpyHostToDevice));
+  HIP_CHECK(hipMemcpy(c.B, c.d.Bpacked.data(), c.d.Bpacked.size(), hipMemcpyHostToDevice));
+  HIP_CHECK(hipMemcpy(c.S, c.d.scales.data(), c.d.scales.size() * sizeof(__half),
+                      hipMemcpyHostToDevice));
+}
+
+static void release(Call& c) {
+  hipFree(c.A);
+  hipFree(c.B);
+  hipFree(c.S);
+  hipFree(c.C);
+}
+
+static int invoke(hipStream_t stream, const Call& c) {
+  // 0xFFFF is an fp16 NaN: an output the kernel never writes fails.
+  HIP_CHECK(hipMemset(c.C, 0xFF, c.d.Cref16.size() * sizeof(__half)));
+  const int rc = hip_matmul_nbits(stream, c.A, c.B, c.S, nullptr, nullptr, c.C,
+                                  c.M, kN, kK, 1, 4, kGs, 2, 2, nullptr, nullptr);
+  HIP_CHECK(hipStreamSynchronize(stream));
+  return rc;
+}
+
+static bool matches(const Call& c) {
+  std::vector<__half> out(c.d.Cref16.size());
+  HIP_CHECK(hipMemcpy(out.data(), c.C, out.size() * sizeof(__half), hipMemcpyDeviceToHost));
+  for (size_t i = 0; i < out.size(); ++i) {
+    const float g = half_to_float(out[i]);
+    const float r = half_to_float(c.d.Cref16[i]);
+    if (!(std::fabs(g - r) <= std::fabs(r) * 0.05f + 0.1f) || !std::isfinite(g)) return false;
+  }
+  return true;
+}
+
+// Takes device memory until none is left, largest pieces first.
+static std::vector<void*> fillDevice() {
+  std::vector<void*> taken;
+  for (size_t piece = size_t(256) << 20; piece >= (size_t(1) << 20); piece /= 4) {
+    void* p = nullptr;
+    while (hipMalloc(&p, piece) == hipSuccess) taken.push_back(p);
+  }
+  (void)hipGetLastError();
+  return taken;
+}
+
+static int run() {
+  // The M=32 call sizes the buffer and loads the kernels; the M=512 one needs
+  // 16x the buffer (4.4 MB). (Not "small": windows.h defines it as a macro.)
+  Call m32{32}, m512{512};
+  genCase(m32.M, kK, kN, kGs, /*zero=*/false, /*fp32=*/false, 9500u, m32.d);
+  genCase(m512.M, kK, kN, kGs, /*zero=*/false, /*fp32=*/false, 9501u, m512.d);
+  // Held until the memory taken below is freed.
+  hipdnn_ep_test::GpuExecutionScope gpu_execution([] { HIP_CHECK(hipDeviceSynchronize()); });
+  hipStream_t stream;
+  HIP_CHECK(hipStreamCreate(&stream));
+  upload(m32);
+  upload(m512);
+  int fail = 0;
+  auto expect = [&](bool ok, const char* what) {
+    std::printf("  scratch OOM: %-58s %s\n", what, ok ? "PASS" : "*** FAIL ***");
+    if (!ok) ++fail;
+  };
+
+  expect(invoke(stream, m32) == 0 && matches(m32), "M=32 before the device is full");
+
+  std::vector<void*> taken = fillDevice();
+  size_t free_bytes = 0, total_bytes = 0;
+  HIP_CHECK(hipMemGetInfo(&free_bytes, &total_bytes));
+  std::printf("  scratch OOM: device full, %zu KiB free\n", free_bytes >> 10);
+  const int rc = invoke(stream, m512);
+  const hipError_t pending = hipGetLastError();
+  for (void* p : taken) HIP_CHECK(hipFree(p));
+  expect(rc == static_cast<int>(hipErrorOutOfMemory),
+         "M=512 on a full device returns hipErrorOutOfMemory");
+  expect(pending == hipSuccess, "no pending error after it");
+
+  expect(invoke(stream, m512) == 0 && matches(m512), "M=512 once memory is back");
+  expect(invoke(stream, m32) == 0 && matches(m32), "M=32 on the grown buffer");
+
+  release(m32);
+  release(m512);
+  HIP_CHECK(hipStreamDestroy(stream));
+  std::printf("\nscratch OOM: %d failed\n", fail);
+  return fail == 0 ? 0 : 1;
+}
+
+}  // namespace scratch_oom
+
+// ============================================================
 // Single-shape convenience path (make test_custom): in-process rng, no data
 // files. SIZE=MxKxN GS=<group_size> [NO_ZEROS=1].
 // ============================================================
@@ -2201,16 +2807,32 @@ static int runMain(int argc, char* argv[]) {
   const int tier = hipdnn_ep_test::resolveCoverageTier(argc, argv);
   const int sweep_rc = sweep::run(tier);
   const int dp4a_rc = dp4a_rows::run();
-  // The extended entries run on gfx1151 only; elsewhere only the sweep above
-  // applies.
+  // The extended entries run on gfx1151 and gfx1201 only; elsewhere only the
+  // sweep above applies.
   int forced_rc = 0;
   if (!hip_matmul_nbits_u4_wmma_ext_device())
-    std::printf("SKIP: extended WMMA entries run on gfx1151 only, not %s\n",
-                prop.gcnArchName);
+    std::printf("SKIP: extended WMMA entries run on gfx1151 and gfx1201 only, "
+                "not %s\n", prop.gcnArchName);
   else
     forced_rc = forced::run();
+  const int frac_zp_rc = frac_zp::run();
+  const int smallm_rc = smallm_dense::run();
   const int group_rc = group::run();
-  return sweep_rc != 0 || dp4a_rc != 0 || forced_rc != 0 || group_rc != 0 ? 1 : 0;
+  // Last: it fills the device for a moment.
+  int oom_rc = 0;
+  const char* oom = std::getenv("HIPDNN_UT_SCRATCH_OOM");
+  if (!oom || std::strcmp(oom, "1") != 0)
+    std::printf("SKIP: scratch OOM fills device memory; set HIPDNN_UT_SCRATCH_OOM=1 "
+                "to run it\n");
+  else if (hipdnn_device_is_wave64())
+    std::printf("SKIP: scratch OOM needs the K-pad WMMA path, which wave64 %s does "
+                "not take\n", prop.gcnArchName);
+  else
+    oom_rc = scratch_oom::run();
+  return sweep_rc != 0 || dp4a_rc != 0 || forced_rc != 0 || frac_zp_rc != 0 ||
+                 smallm_rc != 0 || group_rc != 0 || oom_rc != 0
+             ? 1
+             : 0;
 }
 
 int main(int argc, char* argv[]) {

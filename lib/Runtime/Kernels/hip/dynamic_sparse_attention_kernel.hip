@@ -6,6 +6,10 @@
  * main KV cache: every query row attends to its own list of selected cache
  * positions. Numerics follow the ORT CUDA kernel: fp32 logits and online
  * softmax, invalid candidates skipped, empty candidate set -> zero output.
+ *
+ * The same core also serves com.microsoft SparsePagedAttention
+ * (selected_only, main cache): packed rows and a paged cache, where a
+ * candidate position is resolved through the block table.
  */
 
 #include "autotune/gqa/gqa_autotune.h"
@@ -18,6 +22,7 @@
 #include <cstdio>
 #include <hip/hip_fp16.h>
 #include <hip/hip_runtime.h>
+#include <utility>
 
 namespace {
 
@@ -79,6 +84,59 @@ dsa_kv_append_kernel(const vec16_t *__restrict__ key,
       c;
   present_key[dst] = key[src];
   present_value[dst] = value[src];
+}
+
+// Writes the packed tokens' K/V rows into the paged cache. Token t of request
+// b goes to logical position past[b] + t - cum[b], resolved through the block
+// table; tokens of a request with inconsistent metadata, or whose block is
+// unmapped, are dropped. One thread moves one 16-byte chunk of K and V.
+__global__ void __launch_bounds__(kAppendThreads)
+spa_kv_write_kernel(const vec16_t *__restrict__ key,
+                    const vec16_t *__restrict__ value,
+                    vec16_t *__restrict__ key_cache,
+                    vec16_t *__restrict__ value_cache,
+                    const int *__restrict__ cum, const int *__restrict__ past,
+                    const int *__restrict__ block_table, int tokens,
+                    int batch, int max_blocks, int block_size, int num_blocks,
+                    int chunks_per_row) {
+  const size_t i = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+  if (i >= static_cast<size_t>(tokens) * chunks_per_row) {
+    return;
+  }
+  const int t = static_cast<int>(i / chunks_per_row);
+  const int c = static_cast<int>(i % chunks_per_row);
+  int lo = 0;
+  int hi = batch - 1;
+  while (lo < hi) {
+    const int mid = (lo + hi + 1) / 2;
+    if (cum[mid] <= t) {
+      lo = mid;
+    } else {
+      hi = mid - 1;
+    }
+  }
+  const int begin = cum[lo];
+  const int end = cum[lo + 1];
+  const int p = past[lo];
+  if (t < begin || t >= end || p < 0) {
+    return;
+  }
+  const long long pos = static_cast<long long>(p) + (t - begin);
+  const long long logical_block = pos / block_size;
+  if (logical_block >= max_blocks) {
+    return;
+  }
+  const int blk = block_table[static_cast<size_t>(lo) * max_blocks +
+                              logical_block];
+  if (blk < 0 || blk >= num_blocks) {
+    return;
+  }
+  const size_t dst =
+      (static_cast<size_t>(blk) * block_size + pos % block_size) *
+          chunks_per_row +
+      c;
+  key_cache[dst] = key[i];
+  value_cache[dst] = value[i];
 }
 
 // Orders one wave's LDS accesses across its lanes without a block barrier.
@@ -356,7 +414,7 @@ __device__ __forceinline__ void frag_stream(Load &&load, Use &&use) {
 // elements apart. Rows s < dense_rows take candidate c = position c instead
 // of reading selected_indices; rows s < routed_rows of a batch whose total
 // length is routed_total were already written by a routed prefill.
-template <int D, int ND>
+template <int D, int ND, bool PAGED = false>
 __global__ void __launch_bounds__(32 * ND)
 __attribute__((amdgpu_waves_per_eu(HIPDNN_WAVES_FOR_VGPRS(256))))
 dsa_attention_kernel(const _Float16 *__restrict__ query,
@@ -370,7 +428,10 @@ dsa_attention_kernel(const _Float16 *__restrict__ query,
                      float *__restrict__ partials, int q_stride, int seq_len,
                      int num_heads, int kv_heads, int cap, int max_sel,
                      int splits, float scale_log2, int dense_rows,
-                     int routed_rows, int routed_total) {
+                     int routed_rows, int routed_total,
+                     const int *__restrict__ cum,
+                     const int *__restrict__ block_table, int batch,
+                     int max_blocks, int block_size, int num_blocks) {
   constexpr int DT = D / kTile / ND;
   constexpr int DS = DT * kTile;
   constexpr int N_TILES = kBkv / kTile;
@@ -394,16 +455,46 @@ dsa_attention_kernel(const _Float16 *__restrict__ query,
   const int wl = lane % kTile;
   const int pair = lane / kTile;
   const int hpg = num_heads / kv_heads;
-  const int b = row / seq_len;
-  const int s = row % seq_len;
-
-  const int total = __builtin_amdgcn_readfirstlane(seqlens_k[b] + 1);
-  if (s < routed_rows && total == routed_total) {
-    return;
+  int b;
+  int s;
+  int total;
+  int qpos;
+  bool valid_len;
+  if constexpr (PAGED) {
+    // Packed rows: the request owning this row is the last one that starts at
+    // or before it. seqlens_k holds the past lengths, cap the logical
+    // capacity of a block table row, and rows outside every request, or of a
+    // request with inconsistent metadata, attend to nothing.
+    int lo = 0;
+    int hi = batch - 1;
+    while (lo < hi) {
+      const int mid = (lo + hi + 1) / 2;
+      if (cum[mid] <= row) {
+        lo = mid;
+      } else {
+        hi = mid - 1;
+      }
+    }
+    b = __builtin_amdgcn_readfirstlane(lo);
+    const int begin = __builtin_amdgcn_readfirstlane(cum[b]);
+    const int end = __builtin_amdgcn_readfirstlane(cum[b + 1]);
+    const int past = __builtin_amdgcn_readfirstlane(seqlens_k[b]);
+    s = row - begin;
+    total = past + (end - begin);
+    qpos = past + s;
+    valid_len = row >= begin && row < end && past >= 0 &&
+                static_cast<long long>(past) + (end - begin) <= cap;
+  } else {
+    b = row / seq_len;
+    s = row % seq_len;
+    total = __builtin_amdgcn_readfirstlane(seqlens_k[b] + 1);
+    if (s < routed_rows && total == routed_total) {
+      return;
+    }
+    valid_len = seq_len <= total && total <= cap;
+    qpos = total - seq_len + s;
   }
-  const bool dense = s < dense_rows;
-  const bool valid_len = seq_len <= total && total <= cap;
-  const int qpos = total - seq_len + s;
+  const bool dense = !PAGED && s < dense_rows;
   int count = 0;
   if (valid_len) {
     count = __builtin_amdgcn_readfirstlane(selected_counts[row]);
@@ -430,7 +521,14 @@ dsa_attention_kernel(const _Float16 *__restrict__ query,
     }
   }
 
-  const size_t kv_base = (static_cast<size_t>(b) * kv_heads + g) * cap * D;
+  // Dense caches are [B, kv_heads, cap, D], so a head's rows are D apart.
+  // Paged caches are [slot, kv_heads, D]: the base is the head's column and
+  // the rows are kv_heads * D apart.
+  const size_t kv_base =
+      PAGED ? static_cast<size_t>(g) * D
+            : (static_cast<size_t>(b) * kv_heads + g) * cap * D;
+  const unsigned row_bytes =
+      static_cast<unsigned>((PAGED ? kv_heads * D : D) * sizeof(_Float16));
   const _Float16 *k_base = present_key + kv_base + wave * DS;
   const _Float16 *v_base = present_value + kv_base + wave * DS;
   const int *sel_row = selected_indices + static_cast<size_t>(row) * max_sel;
@@ -446,6 +544,17 @@ dsa_attention_kernel(const _Float16 *__restrict__ query,
       if (idx < 0 || idx > qpos) {
         idx = -1;
       }
+      if constexpr (PAGED) {
+        // Resolve the logical position to its cache slot; an unmapped or
+        // out-of-range block skips the candidate.
+        if (idx >= 0) {
+          const int blk = block_table[static_cast<size_t>(b) * max_blocks +
+                                      idx / block_size];
+          idx = blk >= 0 && blk < num_blocks
+                    ? blk * block_size + idx % block_size
+                    : -1;
+        }
+      }
     }
     return idx;
   };
@@ -457,8 +566,7 @@ dsa_attention_kernel(const _Float16 *__restrict__ query,
   auto row_at = [&](const _Float16 *base, int idx) {
     return reinterpret_cast<const _Float16 *>(
         reinterpret_cast<const char *>(base) +
-        static_cast<unsigned>(idx < 0 ? 0 : idx) *
-            static_cast<unsigned>(D * sizeof(_Float16)));
+        static_cast<unsigned>(idx < 0 ? 0 : idx) * row_bytes);
   };
   // Row wl of A-operand tile sj is candidate sj * 16 + wl.
   auto load_k = [&](frag_t(&kf)[N_TILES][DT], int idx) {
@@ -814,7 +922,7 @@ bool aligned16(const void *p) {
   return (reinterpret_cast<uintptr_t>(p) & 15u) == 0;
 }
 
-template <int D, int ND>
+template <int D, int ND, bool PAGED = false>
 hipError_t launchAttention(hipStream_t stream, const void *query,
                            const void *present_key, const void *present_value,
                            const int32_t *selected_indices,
@@ -823,16 +931,20 @@ hipError_t launchAttention(hipStream_t stream, const void *query,
                            void *output, float *partials, int q_stride,
                            int rows, int seq_len, int num_heads, int kv_heads,
                            int cap, int max_sel, int splits, float scale,
-                           int dense_rows, int routed_rows, int routed_total) {
+                           int dense_rows, int routed_rows, int routed_total,
+                           const int32_t *cum, const int32_t *block_table,
+                           int batch, int max_blocks, int block_size,
+                           int num_blocks) {
   const dim3 grid(rows, kv_heads, splits);
   const auto *g = static_cast<const _Float16 *>(gate);
-  dsa_attention_kernel<D, ND><<<grid, 32 * ND, 0, stream>>>(
+  dsa_attention_kernel<D, ND, PAGED><<<grid, 32 * ND, 0, stream>>>(
       static_cast<const _Float16 *>(query),
       static_cast<const _Float16 *>(present_key),
       static_cast<const _Float16 *>(present_value), selected_indices,
       selected_counts, seqlens_k, g, static_cast<_Float16 *>(output), partials,
       q_stride, seq_len, num_heads, kv_heads, cap, max_sel, splits,
-      scale * kLog2e, dense_rows, routed_rows, routed_total);
+      scale * kLog2e, dense_rows, routed_rows, routed_total, cum, block_table,
+      batch, max_blocks, block_size, num_blocks);
   hipError_t err = hipGetLastError();
   if (err != hipSuccess || splits == 1) {
     return err;
@@ -1160,7 +1272,9 @@ extern "C" int hip_dynamic_sparse_attention(
                       static_cast<int>(max_selected), splits, scale,
                       static_cast<int>(dense_rows),
                       static_cast<int>(routed_rows),
-                      static_cast<int>(pair ? pair->past_len + seq_len : 0));
+                      static_cast<int>(pair ? pair->past_len + seq_len : 0),
+                      /*cum=*/nullptr, /*block_table=*/nullptr, /*batch=*/0,
+                      /*max_blocks=*/0, /*block_size=*/0, /*num_blocks=*/0);
     };
     err = head_size == 256 ? attend(launchAttention<256, 4>)
                            : attend(launchAttention<128, 2>);
@@ -1168,6 +1282,162 @@ extern "C" int hip_dynamic_sparse_attention(
   if (err != hipSuccess) {
     fprintf(stderr,
             "[custom_kernels] hip_dynamic_sparse_attention: launch failed "
+            "(%s)\n",
+            hipGetErrorString(err));
+    return static_cast<int>(err);
+  }
+  return 0;
+}
+
+extern "C" size_t hip_sparse_paged_attention_workspace_size(
+    int64_t tokens, int64_t num_heads, int64_t kv_num_heads, int64_t head_size,
+    int64_t max_selected) {
+  const int splits = numSplits(tokens, kv_num_heads, max_selected);
+  if (splits == 1) {
+    return 0;
+  }
+  return static_cast<size_t>(tokens * num_heads) * splits * (head_size + 2) *
+         sizeof(float);
+}
+
+extern "C" int hip_sparse_paged_attention(
+    void *stream, const void *query, const void *key, const void *value,
+    const void *key_cache, const void *value_cache,
+    const int32_t *cumulative_sequence_length, const int32_t *past_seqlens,
+    const int32_t *block_table, const int32_t *selected_indices,
+    const int32_t *selected_counts, void *output, void *key_cache_out,
+    void *value_cache_out, void *workspace, size_t workspace_bytes,
+    int64_t tokens, int64_t batch, int64_t num_heads, int64_t kv_num_heads,
+    int64_t head_size, int64_t num_blocks, int64_t block_size,
+    int64_t max_blocks, int64_t max_selected, float scale) {
+  // Token tensors are empty, hence possibly null, for a step without tokens.
+  if (!key_cache || !value_cache || !key_cache_out || !value_cache_out ||
+      !cumulative_sequence_length || !past_seqlens || !block_table ||
+      (tokens > 0 && (!query || !key || !value || !selected_counts ||
+                      !output || (max_selected > 0 && !selected_indices)))) {
+    fprintf(stderr,
+            "[custom_kernels] hip_sparse_paged_attention: null pointer\n");
+    return -1;
+  }
+  if (tokens < 0 || tokens > INT32_MAX || batch <= 0 || batch > INT32_MAX ||
+      kv_num_heads <= 0 || num_heads % kv_num_heads != 0 ||
+      num_heads / kv_num_heads < 1 || num_heads / kv_num_heads > kTile ||
+      (head_size != 128 && head_size != 256) || num_blocks <= 0 ||
+      block_size <= 0 || max_blocks <= 0 || max_selected < 0 ||
+      max_selected > INT32_MAX || !(scale >= 0.0f) ||
+      block_size > INT32_MAX / num_blocks ||
+      max_blocks > INT32_MAX / block_size) {
+    fprintf(stderr,
+            "[custom_kernels] hip_sparse_paged_attention: unsupported shape "
+            "T=%lld B=%lld N=%lld kvN=%lld D=%lld blocks=%lld block_size=%lld "
+            "max_blocks=%lld max_selected=%lld\n",
+            (long long)tokens, (long long)batch, (long long)num_heads,
+            (long long)kv_num_heads, (long long)head_size,
+            (long long)num_blocks, (long long)block_size,
+            (long long)max_blocks, (long long)max_selected);
+    return -1;
+  }
+  // Candidate rows are addressed with 32-bit byte offsets from the head's
+  // column, as in the dense kernel.
+  const size_t slot_bytes =
+      static_cast<size_t>(kv_num_heads * head_size) * sizeof(_Float16);
+  const size_t cache_bytes = static_cast<size_t>(num_blocks) * block_size *
+                             slot_bytes;
+  if (cache_bytes > UINT32_MAX) {
+    fprintf(stderr, "[custom_kernels] hip_sparse_paged_attention: a cache of "
+                    "%zu bytes exceeds the 4 GiB addressable by the kernel\n",
+            cache_bytes);
+    return -1;
+  }
+  if (!aligned16(query) || !aligned16(key) || !aligned16(value) ||
+      !aligned16(key_cache) || !aligned16(value_cache) ||
+      !aligned16(key_cache_out) || !aligned16(value_cache_out) ||
+      !aligned16(output)) {
+    fprintf(stderr, "[custom_kernels] hip_sparse_paged_attention: Q/K/V, "
+                    "output and caches must be 16-byte aligned\n");
+    return -1;
+  }
+  if (hipdnn_device_wave_size() != 32) {
+    fprintf(stderr, "[custom_kernels] hip_sparse_paged_attention: requires a "
+                    "wave32 device with WMMA\n");
+    return -1;
+  }
+  const int splits = numSplits(tokens, kv_num_heads, max_selected);
+  const size_t needed = hip_sparse_paged_attention_workspace_size(
+      tokens, num_heads, kv_num_heads, head_size, max_selected);
+  if (needed > workspace_bytes || (needed > 0 && !workspace)) {
+    fprintf(stderr,
+            "[custom_kernels] hip_sparse_paged_attention: workspace %zu "
+            "bytes, need %zu\n",
+            workspace_bytes, needed);
+    return -1;
+  }
+
+  hipStream_t s = static_cast<hipStream_t>(stream);
+  (void)hipGetLastError();
+  hipError_t err = hipSuccess;
+  // An output that is not the input buffer first receives the whole input
+  // cache, since the blocks this call does not write belong to the result.
+  for (const auto &[src, dst] :
+       {std::pair<const void *, void *>{key_cache, key_cache_out},
+        std::pair<const void *, void *>{value_cache, value_cache_out}}) {
+    if (src == dst || err != hipSuccess) {
+      continue;
+    }
+    const auto a = reinterpret_cast<uintptr_t>(src);
+    const auto d = reinterpret_cast<uintptr_t>(dst);
+    if (a < d + cache_bytes && d < a + cache_bytes) {
+      fprintf(stderr, "[custom_kernels] hip_sparse_paged_attention: cache "
+                      "input and output partially overlap\n");
+      return -1;
+    }
+    err = hipMemcpyAsync(dst, src, cache_bytes, hipMemcpyDeviceToDevice, s);
+  }
+  if (err != hipSuccess) {
+    fprintf(stderr,
+            "[custom_kernels] hip_sparse_paged_attention: cache copy failed "
+            "(%s)\n",
+            hipGetErrorString(err));
+    return static_cast<int>(err);
+  }
+  if (tokens == 0) {
+    return 0;
+  }
+
+  const int chunks_per_row = static_cast<int>(kv_num_heads * head_size / 8);
+  const size_t chunks = static_cast<size_t>(tokens) * chunks_per_row;
+  spa_kv_write_kernel<<<dim3(static_cast<unsigned>(
+                             (chunks + kAppendThreads - 1) / kAppendThreads)),
+                        kAppendThreads, 0, s>>>(
+      static_cast<const vec16_t *>(key), static_cast<const vec16_t *>(value),
+      static_cast<vec16_t *>(key_cache_out),
+      static_cast<vec16_t *>(value_cache_out), cumulative_sequence_length,
+      past_seqlens, block_table, static_cast<int>(tokens),
+      static_cast<int>(batch), static_cast<int>(max_blocks),
+      static_cast<int>(block_size), static_cast<int>(num_blocks),
+      chunks_per_row);
+  err = hipGetLastError();
+  if (err == hipSuccess) {
+    float *partials = static_cast<float *>(workspace);
+    auto attend = [&](auto launcher) {
+      return launcher(
+          s, query, key_cache_out, value_cache_out, selected_indices,
+          selected_counts, past_seqlens, nullptr, output, partials,
+          static_cast<int>(num_heads * head_size), static_cast<int>(tokens),
+          /*seq_len=*/0, static_cast<int>(num_heads),
+          static_cast<int>(kv_num_heads),
+          static_cast<int>(max_blocks * block_size),
+          static_cast<int>(max_selected), splits, scale, /*dense_rows=*/0,
+          /*routed_rows=*/0, /*routed_total=*/0, cumulative_sequence_length,
+          block_table, static_cast<int>(batch), static_cast<int>(max_blocks),
+          static_cast<int>(block_size), static_cast<int>(num_blocks));
+    };
+    err = head_size == 256 ? attend(launchAttention<256, 4, true>)
+                           : attend(launchAttention<128, 2, true>);
+  }
+  if (err != hipSuccess) {
+    fprintf(stderr,
+            "[custom_kernels] hip_sparse_paged_attention: launch failed "
             "(%s)\n",
             hipGetErrorString(err));
     return static_cast<int>(err);

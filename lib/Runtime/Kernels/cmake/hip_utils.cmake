@@ -18,6 +18,8 @@ get_filename_component(_HIP_UTILS_DIR "${CMAKE_CURRENT_LIST_FILE}" DIRECTORY)
 set(_MSVC_HIP_CMATH_WORKAROUND_HEADER
     "${_HIP_UTILS_DIR}/../include/msvc_hip_cmath_workaround.h"
     CACHE INTERNAL "MSVC 14.51 <cmath> shim for HIP compilation")
+set(_HIP_DEVICE_CACHE_KEY_SCRIPT "${_HIP_UTILS_DIR}/hip_device_cache_key.py"
+    CACHE INTERNAL "Launcher wrapper adding device code to the HIP cache key")
 
 #------------------------------------------------------------------------------
 # Configuration
@@ -85,6 +87,27 @@ if(WIN32)
             CACHE INTERNAL "Environment for hipcc invocations")
     endif()
 
+    # The clang hipcc runs, called directly so a compiler launcher (sccache)
+    # hashes the real compiler rather than the hipcc wrapper.
+    find_program(HIP_CLANG_EXECUTABLE
+        NAMES clang.exe clang
+        PATHS "${HIP_PATH}/lib/llvm/bin" "${HIP_PATH}/bin"
+        NO_DEFAULT_PATH
+    )
+    if(NOT HIP_CLANG_EXECUTABLE)
+        message(FATAL_ERROR "Could not find clang in ${HIP_PATH}/lib/llvm/bin or ${HIP_PATH}/bin")
+    endif()
+
+    # Passed explicitly so a compiler launcher (sccache) hashes the device
+    # bitcode libraries the compile links.
+    find_path(HIP_DEVICE_LIB_DIR ocml.bc
+        PATHS "${HIP_PATH}/amdgcn/bitcode" "${HIP_PATH}/lib/llvm/amdgcn/bitcode"
+        NO_DEFAULT_PATH
+    )
+    if(NOT HIP_DEVICE_LIB_DIR)
+        message(FATAL_ERROR "Could not find ocml.bc in ${HIP_PATH}/amdgcn/bitcode or ${HIP_PATH}/lib/llvm/amdgcn/bitcode")
+    endif()
+
     # Set paths (used as fallback if hip::host not available)
     set(HIP_INCLUDE_DIR "${HIP_PATH}/include")
     set(HIP_LIBRARY_DIR "${HIP_PATH}/lib")
@@ -92,6 +115,8 @@ if(WIN32)
 
     message(STATUS "[hip_utils] HIP_PATH: ${HIP_PATH}")
     message(STATUS "[hip_utils] hipcc: ${HIPCC_EXECUTABLE}")
+    message(STATUS "[hip_utils] HIP clang: ${HIP_CLANG_EXECUTABLE}")
+    message(STATUS "[hip_utils] HIP device libs: ${HIP_DEVICE_LIB_DIR}")
     message(STATUS "[hip_utils] HIP_ARCHITECTURES: ${HIP_ARCHITECTURES}")
     if(TARGET hip::host)
         message(STATUS "[hip_utils] hip::host target available - using imported target")
@@ -209,6 +234,14 @@ function(_hip_compile_sources TARGET_NAME HIP_SOURCES INCLUDE_DIRS COMPILE_OPTS 
     # Compress the embedded HIP fatbin (clang-offload-bundler -compress).
     # Decompressed once by the HIP runtime at load; clang default is off.
     list(APPEND arch_flags "--offload-compress")
+    list(APPEND arch_flags "--hip-device-lib-path=${HIP_DEVICE_LIB_DIR}")
+
+    set(launcher "")
+    if(CMAKE_CXX_COMPILER_LAUNCHER)
+        find_package(Python3 COMPONENTS Interpreter REQUIRED)
+        set(launcher "${Python3_EXECUTABLE}" "${_HIP_DEVICE_CACHE_KEY_SCRIPT}"
+            ${CMAKE_CXX_COMPILER_LAUNCHER} --)
+    endif()
 
     # Build include flags
     # NOTE: -I and path are separate list items to handle paths with spaces
@@ -231,6 +264,11 @@ function(_hip_compile_sources TARGET_NAME HIP_SOURCES INCLUDE_DIRS COMPILE_OPTS 
         -fms-compatibility
         -fexceptions
     )
+
+    # The kernels are C++17, as in the Linux HIP build. Without -std, clang's
+    # MSVC-target default is C++14, which rejects a static constexpr function
+    # pointer (`Format::Dot`) as a template argument.
+    list(APPEND abi_flags -std=c++17)
 
     # MSVC <cmath> + clang-HIP `<cmath>`/`__clang_cuda_math_forward_declares.h`
     # incompatibility -- two-layer fix.
@@ -264,7 +302,12 @@ function(_hip_compile_sources TARGET_NAME HIP_SOURCES INCLUDE_DIRS COMPILE_OPTS 
     # NOTE: this is a CC1 (frontend) flag in TheRock's clang build, not a
     # driver flag, so it must be passed via `-Xclang`.  Driver-form
     # `-fno-cuda-host-device-constexpr` errors with "unknown argument".
-    list(APPEND abi_flags -Xclang -fno-cuda-host-device-constexpr)
+    #
+    # Passed only for MSVC 14.50+ (_MSC_VER 1950): sccache does not cache a
+    # command carrying this -Xclang flag.
+    if(NOT MSVC_VERSION OR MSVC_VERSION GREATER_EQUAL 1950)
+        list(APPEND abi_flags -Xclang -fno-cuda-host-device-constexpr)
+    endif()
     #
     # Layer 2 -- belt-and-suspenders: force-include a header that pre-defines
     # the `_CLANG_BUILTIN1` / `_CLANG_BUILTIN2` macros as empty.  This
@@ -304,13 +347,19 @@ function(_hip_compile_sources TARGET_NAME HIP_SOURCES INCLUDE_DIRS COMPILE_OPTS 
             if(NOT source_extra_dependencies)
                 set(source_extra_dependencies "")
             endif()
+            # Per-source options (set_source_files_properties(... COMPILE_OPTIONS)),
+            # after the target's, so e.g. a per-source -O3 wins.
+            get_source_file_property(source_compile_options ${source_abs} COMPILE_OPTIONS)
+            if(NOT source_compile_options)
+                set(source_compile_options "")
+            endif()
             set(output_obj "${obj_dir}/${source_name}.obj")
 
             # Use generator expressions for config-specific flags
             add_custom_command(
                 OUTPUT ${output_obj}
-                COMMAND ${CMAKE_COMMAND} -E env ${HIPCC_ENV} ${HIPCC_EXECUTABLE}
-                    -c "${source_abs}"
+                COMMAND ${launcher} ${HIP_CLANG_EXECUTABLE}
+                    -x hip -c "${source_abs}"
                     -o "${output_obj}"
                     -MMD -MF "${output_obj}.d" -MT "${output_obj}"
                     ${arch_flags}
@@ -328,6 +377,7 @@ function(_hip_compile_sources TARGET_NAME HIP_SOURCES INCLUDE_DIRS COMPILE_OPTS 
                     $<$<CONFIG:RelWithDebInfo>:-g>
                     ${HIP_COMPILE_OPTIONS}
                     ${COMPILE_OPTS}
+                    ${source_compile_options}
                 DEPENDS ${source_abs} ${source_extra_dependencies}
                 DEPFILE "${output_obj}.d"
                 COMMENT "Compiling HIP source: ${source_name}.hip ($<CONFIG>)"
@@ -351,12 +401,18 @@ function(_hip_compile_sources TARGET_NAME HIP_SOURCES INCLUDE_DIRS COMPILE_OPTS 
             if(NOT source_extra_dependencies)
                 set(source_extra_dependencies "")
             endif()
+            # Per-source options (set_source_files_properties(... COMPILE_OPTIONS)),
+            # after the target's, so e.g. a per-source -O3 wins.
+            get_source_file_property(source_compile_options ${source_abs} COMPILE_OPTIONS)
+            if(NOT source_compile_options)
+                set(source_compile_options "")
+            endif()
             set(output_obj "${obj_dir}/${source_name}.obj")
 
             add_custom_command(
                 OUTPUT ${output_obj}
-                COMMAND ${CMAKE_COMMAND} -E env ${HIPCC_ENV} ${HIPCC_EXECUTABLE}
-                    -c "${source_abs}"
+                COMMAND ${launcher} ${HIP_CLANG_EXECUTABLE}
+                    -x hip -c "${source_abs}"
                     -o "${output_obj}"
                     -MMD -MF "${output_obj}.d" -MT "${output_obj}"
                     ${arch_flags}
@@ -367,6 +423,7 @@ function(_hip_compile_sources TARGET_NAME HIP_SOURCES INCLUDE_DIRS COMPILE_OPTS 
                     ${build_flags}
                     ${HIP_COMPILE_OPTIONS}
                     ${COMPILE_OPTS}
+                    ${source_compile_options}
                 DEPENDS ${source_abs} ${source_extra_dependencies}
                 DEPFILE "${output_obj}.d"
                 COMMENT "Compiling HIP source: ${source_name}.hip"

@@ -51,4 +51,29 @@ module {
     // CHECK: llvm.call @wrap_layer_normalization
     return
   }
+
+  // --- Case 3: quantized I/O. The entry takes the arguments of the float
+  // one, the type code of the codes (UINT16 = 9) and the four parameters.
+  func.func @layer_norm_qdq_ui16(
+      %ctx: !hip.context,
+      %input: memref<2x197x768xui16, 1>,
+      %scale: memref<768xf32, 1>,
+      %bias: memref<768xf32, 1>,
+      %output: memref<2x197x768xui16, 1>) {
+    // CHECK-LABEL: llvm.func @layer_norm_qdq_ui16
+    hip.layer_norm(%ctx)
+        ins(%input, %scale, %bias :
+            memref<2x197x768xui16, 1>, memref<768xf32, 1>, memref<768xf32, 1>)
+        outs(%output : memref<2x197x768xui16, 1>)
+        {axis = -1 : i64, epsilon = 9.99999974E-6 : f32, stash_type = 1 : i64,
+         qdq_input_scale = 2.000000e-04 : f32, qdq_input_zp = 30000 : i64,
+         qdq_output_scale = 1.250000e-04 : f32, qdq_output_zp = 31000 : i64}
+    // CHECK: %[[DT:.*]] = llvm.mlir.constant(9 : i64) : i64
+    // CHECK: %[[IS:.*]] = llvm.mlir.constant(2.000000e-04 : f32) : f32
+    // CHECK: %[[IZ:.*]] = llvm.mlir.constant(30000 : i64) : i64
+    // CHECK: %[[OS:.*]] = llvm.mlir.constant(1.250000e-04 : f32) : f32
+    // CHECK: %[[OZ:.*]] = llvm.mlir.constant(31000 : i64) : i64
+    // CHECK: llvm.call @wrap_layer_normalization_qdq({{.*}}, %[[DT]], %[[IS]], %[[IZ]], %[[OS]], %[[OZ]])
+    return
+  }
 }

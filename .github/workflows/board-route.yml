@@ -1,0 +1,42 @@
+##
+## Copyright (C) 2026 Advanced Micro Devices, Inc. All rights reserved.
+## Licensed under the MIT License.
+##
+name: Board Route
+
+# Decides whether the board jobs that the caller creates next use the board
+# queue: only when it is enabled and its dispatcher is healthy at this
+# moment, so a dispatcher that stopped cannot hold them. The attempt output
+# is the run attempt whose board jobs use their request label; it is empty
+# otherwise, and on any error. Call it right before the board jobs. See
+# docs/ci-board-queue.md.
+on:
+  workflow_call:
+    outputs:
+      attempt:
+        description: The run attempt whose board jobs use the board queue, or empty.
+        value: ${{ jobs.route.outputs.attempt }}
+
+permissions:
+  contents: read
+  actions: read
+
+jobs:
+  route:
+    if: vars.BOARD_QUEUE_ENABLED == 'true'
+    runs-on: ubuntu-latest
+    outputs:
+      attempt: ${{ steps.route.outputs.attempt }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        with:
+          sparse-checkout: .github/board_queue
+
+      - name: Check the board queue dispatcher
+        id: route
+        continue-on-error: true
+        env:
+          BOARD_QUEUE_ENABLED: ${{ vars.BOARD_QUEUE_ENABLED }}
+          GITHUB_TOKEN: ${{ github.token }}
+        run: python3 .github/board_queue/fallback.py route >> "$GITHUB_OUTPUT"

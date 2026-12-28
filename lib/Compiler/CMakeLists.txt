@@ -14,6 +14,10 @@ add_library(LibHipCompiler STATIC
   # cmake/HipEpPlugins.cmake); empty => dispatch is a no-op.
   StaticPlugins.cpp
 )
+# Libraries the model runtime's backend components call (lib/CMakeLists.txt).
+list(JOIN HIP_EP_RUNTIME_LIBRARIES "," _hip_ep_runtime_libraries)
+target_compile_definitions(LibHipCompiler PRIVATE
+  "HIP_EP_RUNTIME_LIBRARIES=\"${_hip_ep_runtime_libraries}\"")
 
 # rocMLIR kernel compilation. Attached here rather than to
 # hip-rocmlir-compiler so that everything linking LibHipCompiler -- including
@@ -31,10 +35,14 @@ if(ENABLE_ROCMLIRTRITON)
     RocMlir/AdaptiveBenchmark.cpp
     RocMlir/RocMlirKernelCompiler.cpp
     RocMlir/RocMlirAutotune.cpp
+    RocMlir/TosaAttentionToRock.cpp
     ${CMAKE_SOURCE_DIR}/tools/problem-cache/nearest_conv_tune.cpp
   )
   target_include_directories(LibHipCompiler PRIVATE
     ${CMAKE_SOURCE_DIR}/tools/problem-cache)
+  # hip.winograd_conv configuration. The kernels themselves are compiled ahead
+  # of time into custom_kernels_<arch> (lib/Runtime/Kernels/hip/winograd).
+  target_sources(LibHipCompiler PRIVATE WinogradKernel.cpp)
   # Benchmarking calls HIP host APIs, so the file compiles to a stub unless
   # this build both permits them and knows the runtime library name to resolve
   # them from. Published rather than left implicit because hip-rocmlir-compiler
@@ -150,8 +158,9 @@ if(ENABLE_ROCMLIRTRITON)
       set(HIPDNN_EP_ROCMLIR_AUTOTUNE_AVAILABLE ON CACHE INTERNAL
           "RocMlirAutotune.cpp compiled its real implementation, not its stub")
       # Embed every checked-in tools/problem-cache/lut/<arch>.fb. A tuning type
-      # skips these. An external problem cache (--enable-problem-cache-rw) is
-      # loaded separately and still takes priority over the search. An empty
+      # skips these, and the external problem cache too. That cache (the
+      # generated per-arch JSON) is loaded separately, after these and before
+      # the search. An empty
       # lut directory still builds: the registry count is 0.
       file(GLOB _rocmlir_problem_cache_fbs CONFIGURE_DEPENDS
         "${CMAKE_SOURCE_DIR}/tools/problem-cache/lut/*.fb")
@@ -222,6 +231,7 @@ target_link_libraries(LibHipCompiler PUBLIC
   HipConversion
   HipDialectIR
   HipDialectTransforms
+  HipRocMlirTransforms
   HipTargetLLVM
   MLIRIR
   MLIRPass

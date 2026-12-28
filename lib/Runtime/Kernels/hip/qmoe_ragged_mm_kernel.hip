@@ -818,16 +818,17 @@ struct alignas(2 * kVec) HalfVec {
 };
 
 // One block per token. Contributions are accumulated in ascending expert-id
-// order (ties to the lower slot; INT32_MAX ids are skipped), with an fp16
-// round after every contribution, to match the host loop this replaced. The
-// order is resolved once per token into LDS; each thread then sums kVec
-// contiguous columns, issuing the row loads of each batch of up to
-// kReduceRowBatch rows before its first add.
-template <int kVec>
-__global__ void __launch_bounds__(kReduceBlock) qmoe_reduce_sorted_pairs_kernel(
+// order (order_ids when given, else expert_indices; ties to the lower slot;
+// INT32_MAX ids are skipped), with an fp16 round after every contribution, to
+// match the host loop this replaced. The order is resolved once per token into
+// LDS; each thread then sums kVec contiguous columns, issuing the row loads of
+// each batch of up to kReduceRowBatch rows before its first add.
+template <int kVec, int kBlock = kReduceBlock>
+__global__ void __launch_bounds__(kBlock) qmoe_reduce_sorted_pairs_kernel(
     const __half *__restrict__ sorted_expert_output,
     const int32_t *__restrict__ pair_to_sorted,
     const int32_t *__restrict__ expert_indices,
+    const int32_t *__restrict__ order_ids,
     const __half *__restrict__ expert_weights,
     const float *__restrict__ row_scale,
     const __half *__restrict__ fc2_bias,
@@ -844,12 +845,14 @@ __global__ void __launch_bounds__(kReduceBlock) qmoe_reduce_sorted_pairs_kernel(
   const int64_t token = blockIdx.x;
   const int tid = static_cast<int>(threadIdx.x);
   const int32_t *ids = expert_indices + token * k;
+  const int32_t *keys = order_ids ? order_ids + token * k : ids;
   if (tid < k) {
     const int32_t expert = ids[tid];
+    const int32_t key = keys[tid];
     int rank = 0;
     for (int slot = 0; slot < k; ++slot) {
-      const int32_t other = ids[slot];
-      rank += other < expert || (other == expert && slot < tid);
+      const int32_t other = keys[slot];
+      rank += other < key || (other == key && slot < tid);
     }
     if (expert != INT32_MAX) {
       const int32_t sorted_row = pair_to_sorted[token * k + tid];
@@ -870,7 +873,7 @@ __global__ void __launch_bounds__(kReduceBlock) qmoe_reduce_sorted_pairs_kernel(
   const int n = s_count;
   const int64_t vec_cols = width / kVec;
   __half *out_row = output + token * width;
-  for (int64_t c = tid; c < vec_cols; c += kReduceBlock) {
+  for (int64_t c = tid; c < vec_cols; c += kBlock) {
     Vec acc;
 #pragma unroll
     for (int j = 0; j < kVec; ++j) acc.h[j] = __float2half(0.0f);
@@ -1037,7 +1040,8 @@ extern "C" int hip_qmoe_ragged_matmul_nbits(
 extern "C" int hip_qmoe_reduce_sorted_pairs(
     void *stream, const void *sorted_expert_output,
     const void *pair_to_sorted, const void *expert_indices,
-    const void *expert_weights, const void *row_scale, const void *fc2_bias,
+    const void *order_ids, const void *expert_weights, const void *row_scale,
+    const void *fc2_bias,
     void *output, int64_t num_tokens, int64_t width, int64_t k,
     int64_t element_size_bytes) {
   if (!stream || !sorted_expert_output || !pair_to_sorted ||
@@ -1065,12 +1069,29 @@ extern "C" int hip_qmoe_reduce_sorted_pairs(
   hipStream_t hip_stream = static_cast<hipStream_t>(stream);
   const dim3 grid(static_cast<unsigned>(num_tokens));
   (void)hipGetLastError();
-  if (vec8) {
+  // A row of width / 8 16-byte vectors takes one pass of a block that
+  // size, so every thread issues all its row loads together; with 128
+  // threads a 2048-wide row takes two passes whose loads do not overlap.
+  // Each column's arithmetic is unchanged, so the output is the same.
+  if (vec8 && width / 8 >= 256) {
+    hipLaunchKernelGGL(
+        HIP_KERNEL_NAME(qmoe_reduce_sorted_pairs_kernel<8, 256>), grid,
+        dim3(256), 0, hip_stream,
+        static_cast<const __half *>(sorted_expert_output),
+        static_cast<const int32_t *>(pair_to_sorted),
+        static_cast<const int32_t *>(expert_indices),
+        static_cast<const int32_t *>(order_ids),
+        static_cast<const __half *>(expert_weights),
+        static_cast<const float *>(row_scale),
+        static_cast<const __half *>(fc2_bias), static_cast<__half *>(output),
+        num_tokens, width, static_cast<int>(k));
+  } else if (vec8) {
     hipLaunchKernelGGL(
         qmoe_reduce_sorted_pairs_kernel<8>, grid, dim3(kReduceBlock), 0,
         hip_stream, static_cast<const __half *>(sorted_expert_output),
         static_cast<const int32_t *>(pair_to_sorted),
         static_cast<const int32_t *>(expert_indices),
+        static_cast<const int32_t *>(order_ids),
         static_cast<const __half *>(expert_weights),
         static_cast<const float *>(row_scale),
         static_cast<const __half *>(fc2_bias), static_cast<__half *>(output),
@@ -1081,6 +1102,7 @@ extern "C" int hip_qmoe_reduce_sorted_pairs(
         hip_stream, static_cast<const __half *>(sorted_expert_output),
         static_cast<const int32_t *>(pair_to_sorted),
         static_cast<const int32_t *>(expert_indices),
+        static_cast<const int32_t *>(order_ids),
         static_cast<const __half *>(expert_weights),
         static_cast<const float *>(row_scale),
         static_cast<const __half *>(fc2_bias), static_cast<__half *>(output),

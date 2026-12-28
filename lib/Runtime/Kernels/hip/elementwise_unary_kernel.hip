@@ -197,6 +197,15 @@ __global__ void elementwise_cos_f32_kernel(const float *__restrict__ input,
   }
 }
 
+__global__ void elementwise_cos_f64_kernel(const double *__restrict__ input,
+                                           double *__restrict__ output,
+                                           int64_t num_elements) {
+  int64_t idx =
+      static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+  if (idx < num_elements)
+    output[idx] = cos(input[idx]);
+}
+
 // =====================================================================
 // Erf: y = erf(x)
 // =====================================================================
@@ -306,6 +315,15 @@ __global__ void elementwise_sin_f32_kernel(const float *__restrict__ input,
   }
 }
 
+__global__ void elementwise_sin_f64_kernel(const double *__restrict__ input,
+                                           double *__restrict__ output,
+                                           int64_t num_elements) {
+  int64_t idx =
+      static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+  if (idx < num_elements)
+    output[idx] = sin(input[idx]);
+}
+
 extern "C" int hip_elementwise_sin(void *stream, const void *input,
                                    void *output, int64_t num_elements,
                                    int hip_dtype) {
@@ -316,6 +334,8 @@ extern "C" int hip_elementwise_sin(void *stream, const void *input,
   constexpr int kBlockSize = 256;
   int grid_size =
       static_cast<int>((num_elements + kBlockSize - 1) / kBlockSize);
+
+  (void)hipGetLastError();
 
   switch (hip_dtype) {
   case HIP_DTYPE_FLOAT16:
@@ -335,6 +355,15 @@ extern "C" int hip_elementwise_sin(void *stream, const void *input,
                        dim3(kBlockSize), 0, hip_stream,
                        static_cast<const float *>(input),
                        static_cast<float *>(output), num_elements);
+    break;
+  case HIP_DTYPE_FLOAT64:
+    CUSTOM_KERNELS_DEBUG_LOG(
+        "[custom_kernels] hip_elementwise_sin: f64, num=%lld\n",
+        (long long)num_elements);
+    hipLaunchKernelGGL(elementwise_sin_f64_kernel, dim3(grid_size),
+                       dim3(kBlockSize), 0, hip_stream,
+                       static_cast<const double *>(input),
+                       static_cast<double *>(output), num_elements);
     break;
   default:
     fprintf(stderr,
@@ -646,6 +675,15 @@ __global__ void elementwise_exp_f32_kernel(const float *__restrict__ input,
   }
 }
 
+__global__ void elementwise_exp_f64_kernel(const double *__restrict__ input,
+                                           double *__restrict__ output,
+                                           int64_t num_elements) {
+  int64_t idx =
+      static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+  if (idx < num_elements)
+    output[idx] = exp(input[idx]);
+}
+
 extern "C" int hip_elementwise_exp(void *stream, const void *input,
                                    void *output, int64_t num_elements,
                                    int hip_dtype) {
@@ -656,6 +694,8 @@ extern "C" int hip_elementwise_exp(void *stream, const void *input,
   constexpr int kBlockSize = 256;
   int grid_size =
       static_cast<int>((num_elements + kBlockSize - 1) / kBlockSize);
+
+  (void)hipGetLastError();
 
   switch (hip_dtype) {
   case HIP_DTYPE_FLOAT16:
@@ -675,6 +715,15 @@ extern "C" int hip_elementwise_exp(void *stream, const void *input,
                        dim3(kBlockSize), 0, hip_stream,
                        static_cast<const float *>(input),
                        static_cast<float *>(output), num_elements);
+    break;
+  case HIP_DTYPE_FLOAT64:
+    CUSTOM_KERNELS_DEBUG_LOG(
+        "[custom_kernels] hip_elementwise_exp: f64, num=%lld\n",
+        (long long)num_elements);
+    hipLaunchKernelGGL(elementwise_exp_f64_kernel, dim3(grid_size),
+                       dim3(kBlockSize), 0, hip_stream,
+                       static_cast<const double *>(input),
+                       static_cast<double *>(output), num_elements);
     break;
   default:
     fprintf(stderr,
@@ -950,6 +999,8 @@ extern "C" int hip_elementwise_cos(void *stream, const void *input,
   int grid_size =
       static_cast<int>((num_elements + kBlockSize - 1) / kBlockSize);
 
+  (void)hipGetLastError();
+
   switch (hip_dtype) {
   case HIP_DTYPE_FLOAT16:
     CUSTOM_KERNELS_DEBUG_LOG(
@@ -968,6 +1019,15 @@ extern "C" int hip_elementwise_cos(void *stream, const void *input,
                        dim3(kBlockSize), 0, hip_stream,
                        static_cast<const float *>(input),
                        static_cast<float *>(output), num_elements);
+    break;
+  case HIP_DTYPE_FLOAT64:
+    CUSTOM_KERNELS_DEBUG_LOG(
+        "[custom_kernels] hip_elementwise_cos: f64, num=%lld\n",
+        (long long)num_elements);
+    hipLaunchKernelGGL(elementwise_cos_f64_kernel, dim3(grid_size),
+                       dim3(kBlockSize), 0, hip_stream,
+                       static_cast<const double *>(input),
+                       static_cast<double *>(output), num_elements);
     break;
   default:
     fprintf(stderr,

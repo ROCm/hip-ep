@@ -156,6 +156,60 @@ std::string memorySourceModule(uintptr_t address) {
          "}\n";
 }
 
+mlir::OwningOpRef<mlir::ModuleOp>
+runIfResultDimResolver(mlir::MLIRContext &context, llvm::StringRef text,
+                       bool allowMemorySources, bool &ok) {
+  auto module = mlir::parseSourceString<mlir::ModuleOp>(text, &context);
+  if (!module) {
+    ok = false;
+    return module;
+  }
+  mlir::PassManager manager(&context);
+  manager.addPass(allowMemorySources
+                      ? mlir::hip::createResolveIfResultDimsPass(
+                            /*allowMemorySources=*/true)
+                      : mlir::hip::createResolveIfResultDimsPass());
+  ok = mlir::succeeded(manager.run(*module));
+  return module;
+}
+
+// A dynamic If output whose then-branch Reshape target is a memory-backed
+// i64 shape tensor, as the ORT importer emits for larger outer initializers.
+std::string memoryShapeModule(uintptr_t address) {
+  return "module {\n"
+         "  func.func @memory_shape(%ctx: !hip.context, %c: i1,\n"
+         "                          %x: tensor<?x?xf32>) -> tensor<?x8x64xf32> "
+         "{\n"
+         "    %d0 = hip.if_result_dim(%c) captures(%x : tensor<?x?xf32>)\n"
+         "        then @shape_then else @shape_else\n"
+         "        {result_index = 0 : i32, dim = 0 : i64}\n"
+         "    %init = tensor.empty(%d0) : tensor<?x8x64xf32>\n"
+         "    %r = hip.if(%ctx, %c) outs(%init : tensor<?x8x64xf32>)\n"
+         "        captures(%x : tensor<?x?xf32>) -> (tensor<?x8x64xf32>)\n"
+         "        then @shape_then else @shape_else {num_outputs = 1 : i32}\n"
+         "    return %r : tensor<?x8x64xf32>\n"
+         "  }\n"
+         "  func.func private @shape_then(%ctx: !hip.context,\n"
+         "                                %x: tensor<?x?xf32>)\n"
+         "      -> tensor<?x8x64xf32> {\n"
+         "    %shape = hip.constant {memory_address = " +
+         std::to_string(address) +
+         " : i64, size = 24 : i64} : tensor<3xi64>\n"
+         "    %y = tensor.reshape %x(%shape)\n"
+         "        : (tensor<?x?xf32>, tensor<3xi64>) -> tensor<?x8x64xf32>\n"
+         "    return %y : tensor<?x8x64xf32>\n"
+         "  }\n"
+         "  func.func private @shape_else(%ctx: !hip.context,\n"
+         "                                %x: tensor<?x?xf32>)\n"
+         "      -> tensor<?x8x64xf32> {\n"
+         "    %shape = arith.constant dense<[4, 8, 64]> : tensor<3xi64>\n"
+         "    %y = tensor.reshape %x(%shape)\n"
+         "        : (tensor<?x?xf32>, tensor<3xi64>) -> tensor<?x8x64xf32>\n"
+         "    return %y : tensor<?x8x64xf32>\n"
+         "  }\n"
+         "}\n";
+}
+
 } // namespace
 
 int main() {
@@ -383,6 +437,46 @@ int main() {
   check(inlineMemoryOk && inlineMemoryModule &&
             materializedBytes == expectedBytes && inlineMemoryFs.files.empty(),
         "memory source materializes exact inline bytes");
+
+  // hip-resolve-if-result-dims reads a memory-backed shape carrier only when
+  // the in-process pipeline vouches for the storage; the textual pass, which
+  // cannot, still rejects it.
+  const std::array<int64_t, 3> shapeValues = {6, 8, 64};
+  std::string memoryShapeIr =
+      memoryShapeModule(reinterpret_cast<uintptr_t>(shapeValues.data()));
+  bool trustedShapeOk = false;
+  auto trustedShapeModule = runIfResultDimResolver(
+      context, memoryShapeIr, /*allowMemorySources=*/true, trustedShapeOk);
+  size_t remainingResultDims = 0;
+  bool sawThenSize = false;
+  if (trustedShapeModule) {
+    trustedShapeModule->walk(
+        [&](mlir::hip::IfResultDimOp) { ++remainingResultDims; });
+    trustedShapeModule->walk([&](mlir::arith::ConstantIndexOp op) {
+      sawThenSize |= op.value() == 6;
+    });
+  }
+  check(trustedShapeOk && trustedShapeModule && remainingResultDims == 0 &&
+            sawThenSize,
+        "trusted resolver sizes an If output from a memory shape carrier");
+
+  {
+    bool sawUnsizedDiagnostic = false;
+    mlir::ScopedDiagnosticHandler shapeHandler(
+        &context, [&](mlir::Diagnostic &diagnostic) {
+          std::string text;
+          llvm::raw_string_ostream stream(text);
+          diagnostic.print(stream);
+          sawUnsizedDiagnostic |=
+              llvm::StringRef(text).contains("is not host shape arithmetic");
+          return mlir::success();
+        });
+    bool untrustedShapeOk = true;
+    runIfResultDimResolver(context, memoryShapeIr,
+                           /*allowMemorySources=*/false, untrustedShapeOk);
+    check(!untrustedShapeOk && sawUnsizedDiagnostic,
+          "textual resolver rejects a memory shape carrier");
+  }
 
   if (g_failures == 0) {
     llvm::outs() << "\nAll checks passed.\n";

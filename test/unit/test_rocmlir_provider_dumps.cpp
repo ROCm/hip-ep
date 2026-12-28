@@ -21,9 +21,11 @@
 //     compile, and its number is not reused.
 //
 // HIPDNN_EP_ROCMLIR_PROBLEM_CACHE_RW needs a device to read or update its
-// file, so that is covered by test-nearest-conv-tune (the merge) and the
-// numeric tests. Here it is covered only for the no-device case: it is
-// ignored, with a message, when autotune is skipped.
+// generated file, so that is covered by test-nearest-conv-tune (the merge)
+// and the numeric tests. Here it is covered only for the no-device case: an
+// explicit on is ignored, with a message, when autotune is skipped; a value
+// that is not an on or off word warns and leaves the cache on; and a value is
+// never used as a file name.
 
 #include "compilation_options_generated.h"
 #include "hip/Compiler/CompilerDriver.h"
@@ -141,6 +143,28 @@ module {
 }
 )mlir";
 
+// Two 1x1 convolutions; the filter of the second names a memory address, as in
+// a module the EP wrote. Read from text, the address means nothing.
+constexpr const char *kStaleAddressModel = R"mlir(
+module {
+  func.func @main_graph(%arg0: tensor<1x16x16x16xf16> {onnx.name = "input_0"}) -> (tensor<1x32x16x16xf16> {onnx.name = "output_0"}) {
+    %w0 = "onnx.Constant"() {value = dense<1.000000e-02> : tensor<32x16x1x1xf16>} : () -> tensor<32x16x1x1xf16>
+    %w1 = hip.constant {memory_address = 4096 : i64, size = 2048 : i64} : tensor<32x32x1x1xf16>
+    %none = "onnx.NoValue"() {value} : () -> none
+    %0 = "onnx.Conv"(%arg0, %w0, %none) {
+      auto_pad = "NOTSET", dilations = [1, 1], group = 1 : si64,
+      kernel_shape = [1, 1], pads = [0, 0, 0, 0], strides = [1, 1]
+    } : (tensor<1x16x16x16xf16>, tensor<32x16x1x1xf16>, none) -> tensor<1x32x16x16xf16>
+    %1 = "onnx.Conv"(%0, %w1, %none) {
+      auto_pad = "NOTSET", dilations = [1, 1], group = 1 : si64,
+      kernel_shape = [1, 1], pads = [0, 0, 0, 0], strides = [1, 1]
+    } : (tensor<1x32x16x16xf16>, tensor<32x32x1x1xf16>, none) -> tensor<1x32x16x16xf16>
+    "onnx.Return"(%1) : (tensor<1x32x16x16xf16>) -> ()
+  }
+  "onnx.EntryPoint"() {func = @main_graph} : () -> ()
+}
+)mlir";
+
 struct CompileResult {
   bool ok = false;
   std::string error;
@@ -148,7 +172,8 @@ struct CompileResult {
   bool outputWritten = false;
 };
 
-CompileResult compileOnce(const fs::path &scratch) {
+CompileResult compileOnce(const fs::path &scratch,
+                          const char *model = kConvModel) {
   static int run = 0;
   const fs::path out = scratch / ("model." + std::to_string(run) + ".bc");
   StderrCapture capture(scratch / ("stderr." + std::to_string(run) + ".txt"));
@@ -158,7 +183,7 @@ CompileResult compileOnce(const fs::path &scratch) {
   options.output_mode = mlir::hip::OutputMode::LLVM_IR;
   hip::compiler::CompilerDriver driver;
   CompileResult result;
-  result.ok = driver.compile(kConvModel, out.string(), options, result.error);
+  result.ok = driver.compile(model, out.string(), options, result.error);
   result.log = capture.finish();
   result.outputWritten = fs::exists(out);
   return result;
@@ -325,27 +350,69 @@ int main() {
         "a dump after failed ones gets a number not used before");
 
   // HIPDNN_EP_ROCMLIR_PROBLEM_CACHE_RW without a device: autotune is skipped,
-  // so the file is neither read nor created, the driver says so, and the
-  // compile succeeds. Its read and update paths need a device and are covered
-  // by test-nearest-conv-tune (the merge) and the numeric tests.
+  // so the generated file is neither read nor created, the driver says so, and
+  // the compile succeeds. The switch only turns the cache on or off and never
+  // names the file: 0, false, off and no turn it off, and any other value, an
+  // empty one included, leaves it on with a warning. Its read and update paths
+  // need a device and are covered by test-nearest-conv-tune (the merge) and
+  // the numeric tests.
   unsetEnv(kDumpVar);
-  const fs::path rwFile = root / "rw" / "cache.json";
-  setEnv("HIPDNN_EP_ROCMLIR_PROBLEM_CACHE_RW", rwFile.string());
+  setEnv("HIPDNN_EP_ROCMLIR_PROBLEM_CACHE_RW", "1");
   CompileResult rw = compileOnce(scratch);
   check(rw.ok && rw.outputWritten,
         "problem cache rw, autotune skipped: the compile succeeds");
-  check(contains(rw.log, "HIPDNN_EP_ROCMLIR_PROBLEM_CACHE_RW ignored") &&
-            contains(rw.log, rwFile.string()),
-        "problem cache rw, autotune skipped: the driver says the file is "
-        "ignored");
-  check(!fs::exists(rwFile) && !fs::exists(rwFile.parent_path()),
-        "problem cache rw, autotune skipped: nothing is created");
+  check(contains(rw.log, "problem cache ignored: autotune is off") &&
+            contains(rw.log, "rocmlir_problem_cache_"),
+        "problem cache rw, autotune skipped: the driver says the generated "
+        "file is ignored");
+  check(!contains(rw.log, "not a recognized value"),
+        "problem cache rw, an on word: no warning");
+  setEnv("HIPDNN_EP_ROCMLIR_PROBLEM_CACHE_RW", "cache.json");
+  CompileResult rwOdd = compileOnce(scratch);
+  check(rwOdd.ok && rwOdd.outputWritten &&
+            contains(rwOdd.log, "not a recognized value") &&
+            contains(rwOdd.log, "cache.json"),
+        "problem cache rw, unrecognized value: warned, and the compile "
+        "succeeds");
+  check(contains(rwOdd.log, "rocmlir_problem_cache_") &&
+            !fs::exists("cache.json"),
+        "problem cache rw, unrecognized value: still the generated file, not "
+        "a file named by the value");
+#ifndef _WIN32
+  // _putenv_s with an empty string removes the variable on Windows.
+  setEnv("HIPDNN_EP_ROCMLIR_PROBLEM_CACHE_RW", "");
+  CompileResult rwEmpty = compileOnce(scratch);
+  check(rwEmpty.ok && contains(rwEmpty.log, "not a recognized value") &&
+            contains(rwEmpty.log, "rocmlir_problem_cache_"),
+        "problem cache rw, empty value: warned, and the cache stays on");
+#endif
+  setEnv("HIPDNN_EP_ROCMLIR_PROBLEM_CACHE_RW", "OFF");
+  CompileResult rwDisabled = compileOnce(scratch);
+  check(rwDisabled.ok && !contains(rwDisabled.log, "PROBLEM_CACHE_RW") &&
+            !contains(rwDisabled.log, "problem cache"),
+        "problem cache rw, off word: the driver says nothing about it");
   unsetEnv("HIPDNN_EP_ROCMLIR_PROBLEM_CACHE_RW");
   CompileResult rwOff = compileOnce(scratch);
-  check(rwOff.ok && !contains(rwOff.log, "PROBLEM_CACHE_RW"),
+  check(rwOff.ok && !contains(rwOff.log, "problem cache"),
         "problem cache rw unset: the driver says nothing about it");
 
+  // No FileSystem is injected here, so the driver must not read a memory
+  // address: with the channels-last layout on, the KYXC copy of the filter
+  // would. The compile ends with the diagnostic of the externalization, as
+  // with the layout off, and not with a crash.
   unsetEnv(kDumpVar);
+  setEnv("HIPDNN_EP_WINOGRAD", "0");
+  for (const char *layout : {"0", "1"}) {
+    setEnv("HIPDNN_EP_ROCMLIR_CHANNELS_LAST", layout);
+    CompileResult stale = compileOnce(scratch, kStaleAddressModel);
+    check(
+        !stale.ok && contains(stale.log, "memory-address sources require"),
+        std::string("a memory address in text is refused, not read, layout ") +
+            layout);
+  }
+  unsetEnv("HIPDNN_EP_ROCMLIR_CHANNELS_LAST");
+  unsetEnv("HIPDNN_EP_WINOGRAD");
+
   unsetEnv("HIP_ROCMLIR_SKIP_BENCHMARKING");
   unsetEnv("ROCK_ARCH");
   unsetEnv("HIPDNN_EP_ROCMLIR");

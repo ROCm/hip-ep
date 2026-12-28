@@ -1,0 +1,50 @@
+// Copyright (C) 2026 Advanced Micro Devices, Inc. All rights reserved.
+// Licensed under the MIT License.
+
+// Recipe-facing facts. The bound kernel selects its subgroup and matrix ABI;
+// the deployment may narrow the active CU count independently.
+// A zero initializer means this capture has no board profile. The compiler
+// binds positive deployment facts independently of ISA resource selection.
+config.def @hip.board.active_cus = 0 : %value: index where [range(%value, 0, 2147483647)]
+
+func.def public pure inline @hip_target_active_cus_or(%fallback: index) -> (index) {
+  %cus = config.get @hip.board.active_cus : index
+  %zero = index.constant 0 : index
+  %known = index.cmp ugt, %cus, %zero : index
+  %value = scf.select %known, %cus, %fallback : index
+  func.return %value : index
+}
+
+// Query only inside a bound kernel, including its launch configuration.
+// A host command can contain kernels with different subgroup widths.
+func.def public pure inline @hip_target_subgroup_size() -> (index) {
+  %width = target.subgroup.size : index
+  func.return %width : index
+}
+
+// Number of FP16 values that each lane supplies for one 16x16x16 WMMA.
+// The lane layout is an instruction contract. The caller owns the accumulator
+// type: eight F32 elements per lane for wave32 and four for wave64.
+amdgpu.target<gfx11-generic> @hip_wmma_rdna3
+amdgpu.target<gfx12-generic> @hip_wmma_rdna4
+template.decl device @hip.matrix.f16_16x16x16.operand_width() -> (index)
+template.def<@hip.matrix.f16_16x16x16.operand_width> device target(@hip_wmma_rdna3) requires [#target.subgroup.size<32>] @hip_wmma_rdna3_width() -> (index) {
+  %width = index.constant 16 : index
+  template.return %width : index
+}
+template.def<@hip.matrix.f16_16x16x16.operand_width> device target(@hip_wmma_rdna4) requires [#target.subgroup.size<32>] @hip_wmma_rdna4_width() -> (index) {
+  %width = index.constant 8 : index
+  template.return %width : index
+}
+
+template.def<@hip.matrix.f16_16x16x16.operand_width> device target(@hip_wmma_rdna3) requires [#target.subgroup.size<64>] @hip_wmma_rdna3_wave64_width() -> (index) {
+  %width = index.constant 16 : index
+  template.return %width : index
+}
+
+// GFX12 wave64 supplies four FP16 values per operand per lane. Selection in
+// production still requires device qualification for the exact processor.
+template.def<@hip.matrix.f16_16x16x16.operand_width> device target(@hip_wmma_rdna4) requires [#target.subgroup.size<64>] @hip_wmma_rdna4_wave64_width() -> (index) {
+  %width = index.constant 4 : index
+  template.return %width : index
+}

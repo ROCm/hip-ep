@@ -5,7 +5,7 @@
 # MODE=autotune explicitly prepare with the production GQA tuner.
 # RANK=1 uses the UT-only production adapter with a private empty table.
 # ERROR=write_conflict requires two active requests; metadata/storage errors
-# require T>0. ERROR=d256_window is prefill-only; see README for all triggers.
+# require T>0; see README for all triggers.
 # The existing CMake release targets and chip targets are supported.
 ifeq ($(OS),Windows_NT)
 SHELL := cmd.exe

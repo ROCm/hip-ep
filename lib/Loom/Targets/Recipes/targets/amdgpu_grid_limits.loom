@@ -1,0 +1,12 @@
+// Copyright (C) 2026 Advanced Micro Devices, Inc. All rights reserved.
+// Licensed under the MIT License.
+
+// Workitem limits from the pinned Loom AMDGPU target records. The launch IR
+// cannot query these fields. Bind this resource only for processors with this
+// profile; the runtime independently checks each live dispatch's native limits.
+func.def public pure inline @hip_grid_workitem_limits() -> (index, index, index, index) {
+  %x = index.constant 2147483647 : index
+  %yz = index.constant 65535 : index
+  %flat = index.constant 4294967295 : index
+  func.return %x, %yz, %yz, %flat : index, index, index, index
+}

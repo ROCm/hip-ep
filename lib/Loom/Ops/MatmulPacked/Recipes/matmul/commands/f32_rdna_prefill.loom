@@ -1,0 +1,89 @@
+// Copyright (C) 2026 Advanced Micro Devices, Inc. All rights reserved.
+// Licensed under the MIT License.
+
+// Select the RDNA matrix kernels for F32 output. Row kernels are owned by the caller.
+func.decl pure @hip_matmul_f32_short_square(%format: index, %n: index) -> (i1)
+func.decl pure @hip_use_short_square(%eligible: i1, %rows: index) -> (i1)
+kernel.decl @packed_matmul_wmma_rows_f32_short(%m: index, %n: index) launch(
+    %half_storage: i1, %format: index, %n: index, %k: index, %block_elements: index,
+    %block_bytes: index, %packed_size: index, %table_size: index, %m: index,
+    %a: buffer, %b: view<[%packed_size]xi8>,
+    %tables: view<[%table_size]xi8>, %y: buffer)
+kernel.decl @packed_matmul_wmma_rows_f32(%m: index, %n: index) launch(
+    %half_storage: i1, %format: index, %n: index, %k: index, %block_elements: index,
+    %block_bytes: index, %packed_size: index, %table_size: index, %m: index,
+    %a: buffer, %b: view<[%packed_size]xi8>,
+    %tables: view<[%table_size]xi8>, %y: buffer)
+kernel.decl @packed_matmul_wmma_rows_f32_large(%m: index, %n: index) launch(
+    %half_storage: i1, %format: index, %n: index, %k: index, %block_elements: index,
+    %block_bytes: index, %packed_size: index, %table_size: index, %m: index,
+    %a: buffer, %b: view<[%packed_size]xi8>,
+    %tables: view<[%table_size]xi8>, %y: buffer)
+kernel.decl @packed_matmul_wmma_rows_f32_128x64(%m: index, %n: index) launch(
+    %half_storage: i1, %format: index, %n: index, %k: index, %block_elements: index,
+    %block_bytes: index, %packed_size: index, %table_size: index, %m: index,
+    %a: buffer, %b: view<[%packed_size]xi8>,
+    %tables: view<[%table_size]xi8>, %y: buffer)
+// One entry per tile M; each fixes its workgroup size.
+kernel.decl @packed_matmul_wmma_rows_f32_wide(%m: index, %n: index) launch(
+    %half_storage: i1, %format: index, %n: index, %k: index, %block_elements: index,
+    %block_bytes: index, %packed_size: index, %table_size: index,
+    %stage_k: index, %tile_m: index, %m: index,
+    %a: buffer, %b: view<[%packed_size]xi8>,
+    %tables: view<[%table_size]xi8>, %y: buffer)
+func.decl pure @hip_wmma_wide_supported(%k: index, %stage_k: index, %tile_m: index) -> (i1)
+func.decl pure @hip_matmul_f32_wide_schedule(%format: index, %n: index, %k: index) -> (i1, index)
+func.decl pure @hip_matmul_f32_rectangle(%format: index, %n: index, %k: index, %block_elements: index, %block_bytes: index) -> (i1)
+func.decl pure @hip_matmul_use_large_square(%m: index, %n: index) -> (i1)
+
+command.def public @packed_matmul_f32_prefill(%format: index, %n: index, %k: index,
+    %block_elements: index, %block_bytes: index, %packed_size: index, %table_size: index,
+    %m: index, %prefill_m: index, %input_bytes: index)
+    launch(%parameters: buffer, %a: buffer, %b_root: buffer, %y: buffer) {
+  %two = index.constant 2 : index
+  %half_storage = index.cmp eq, %input_bytes, %two : index
+  %origin = index.constant 0 : offset
+  %b = buffer.view %b_root[%origin] : buffer -> view<[%packed_size]xi8>
+  %tables = command.parameter %parameters, "data/codebooks.bin" : view<[%table_size]xi8>
+  %zero = index.constant 0 : index
+  // Consume measured wide-prefill rows before considering rectangle or square
+  // tiles. Pass live M to device guards even when a launch grid is inactive.
+  %wide_requested, %wide_tile_m = func.call pure @hip_matmul_f32_wide_schedule(%format, %n, %k) : (index, index, index) -> (i1, index)
+  %wide_stage = index.constant 64 : index
+  %wide_supported = func.call pure @hip_wmma_wide_supported(%k, %wide_stage, %wide_tile_m) : (index, index, index) -> (i1)
+  %wide_shape = scalar.andi %wide_requested, %wide_supported : i1
+  %wide_cutoff = index.constant 512 : index
+  %wide_rows = index.cmp uge, %prefill_m, %wide_cutoff : index
+  %use_wide = scalar.andi %wide_shape, %wide_rows : i1
+  %wide_m = scf.select %use_wide, %prefill_m, %zero : index
+  %remaining_prefill_m = scf.select %use_wide, %zero, %prefill_m : index
+  scf.if %wide_shape {
+    kernel.launch @packed_matmul_wmma_rows_f32_wide[%wide_m, %n](%half_storage, %format, %n, %k, %block_elements, %block_bytes, %packed_size, %table_size, %wide_stage, %wide_tile_m, %m, %a, %b, %tables, %y) : [index, index](i1, index, index, index, index, index, index, index, index, index, index, buffer, view<[%packed_size]xi8>, view<[%table_size]xi8>, buffer)
+  }
+  %rectangle_shape = func.call pure @hip_matmul_f32_rectangle(%format, %n, %k, %block_elements, %block_bytes) : (index, index, index, index, index) -> (i1)
+  %rectangle_cutoff = index.constant 128 : index
+  %rectangle_rows = index.cmp uge, %remaining_prefill_m, %rectangle_cutoff : index
+  %use_rectangle = scalar.andi %rectangle_shape, %rectangle_rows : i1
+  %rectangle_m = scf.select %use_rectangle, %remaining_prefill_m, %zero : index
+  %square_m = scf.select %use_rectangle, %zero, %remaining_prefill_m : index
+  scf.if %rectangle_shape {
+    kernel.launch @packed_matmul_wmma_rows_f32_128x64[%rectangle_m, %n](%half_storage, %format, %n, %k, %block_elements, %block_bytes, %packed_size, %table_size, %m, %a, %b, %tables, %y) : [index, index](i1, index, index, index, index, index, index, index, index, buffer, view<[%packed_size]xi8>, view<[%table_size]xi8>, buffer)
+  }
+  %large_tile = index.constant 64 : index
+  %large_prefill = func.call pure @hip_matmul_use_large_square(%square_m, %n) : (index, index) -> (i1)
+  %large_n = index.cmp uge, %n, %large_tile : index
+  %small_m = scf.select %large_prefill, %zero, %square_m : index
+  %large_m_grid = scf.select %large_prefill, %square_m, %zero : index
+  %short_eligible = func.call pure @hip_matmul_f32_short_square(%format, %n) : (index, index) -> (i1)
+  %short_square = func.call pure @hip_use_short_square(%short_eligible, %small_m) : (i1, index) -> (i1)
+  %short_rows = scf.select %short_square, %small_m, %zero : index
+  %regular_rows = scf.select %short_square, %zero, %small_m : index
+  scf.if %short_eligible {
+    kernel.launch @packed_matmul_wmma_rows_f32_short[%short_rows, %n](%half_storage, %format, %n, %k, %block_elements, %block_bytes, %packed_size, %table_size, %m, %a, %b, %tables, %y) : [index, index](i1, index, index, index, index, index, index, index, index, buffer, view<[%packed_size]xi8>, view<[%table_size]xi8>, buffer)
+  }
+  kernel.launch @packed_matmul_wmma_rows_f32[%regular_rows, %n](%half_storage, %format, %n, %k, %block_elements, %block_bytes, %packed_size, %table_size, %m, %a, %b, %tables, %y) : [index, index](i1, index, index, index, index, index, index, index, index, buffer, view<[%packed_size]xi8>, view<[%table_size]xi8>, buffer)
+  scf.if %large_n {
+    kernel.launch @packed_matmul_wmma_rows_f32_large[%large_m_grid, %n](%half_storage, %format, %n, %k, %block_elements, %block_bytes, %packed_size, %table_size, %m, %a, %b, %tables, %y) : [index, index](i1, index, index, index, index, index, index, index, index, buffer, view<[%packed_size]xi8>, view<[%table_size]xi8>, buffer)
+  }
+  command.return
+}

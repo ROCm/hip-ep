@@ -16,8 +16,8 @@ namespace {
 //               out_n, out_c, out_h, out_w,
 //               data_type)
 //
-// Full 4D shapes enable runtime broadcast materialisation via hip_expand
-// before the flat hip_elementwise_div kernel (rank <= 4, left-padded with 1).
+// Ranks up to 4 use the legacy ABI and materialise broadcasts via hip_expand.
+// Higher ranks use the rank-generic wrap_elementwise_nd broadcast kernel.
 struct DivOpLowering : public ConvertOpToLLVMPattern<DivOp> {
   using ConvertOpToLLVMPattern::ConvertOpToLLVMPattern;
 
@@ -33,6 +33,35 @@ struct DivOpLowering : public ConvertOpToLLVMPattern<DivOp> {
     auto lhsType = cast<MemRefType>(op.getLhs().getType());
     auto rhsType = cast<MemRefType>(op.getRhs().getType());
     auto outputType = cast<MemRefType>(op.getOutput().getType());
+
+    auto sameStaticShape = [](MemRefType a, MemRefType b) {
+      if (!a.hasStaticShape() || !b.hasStaticShape() ||
+          a.getRank() != b.getRank())
+        return false;
+      for (int64_t dim = 0; dim < a.getRank(); ++dim)
+        if (a.getDimSize(dim) != b.getDimSize(dim))
+          return false;
+      return true;
+    };
+    const bool hasBroadcast = !sameStaticShape(lhsType, outputType) ||
+                              !sameStaticShape(rhsType, outputType);
+
+    // Keep supported broadcast operands intact for the stride-aware kernel.
+    // f64 remains on the legacy ABI, whose broadcast kernel supports it.
+    Type elemType = outputType.getElementType();
+    if (outputType.getRank() > 4 || (hasBroadcast && !elemType.isF64())) {
+      if (!elemType.isF16() && !elemType.isBF16() && !elemType.isF32() &&
+          !elemType.isInteger(32) && !elemType.isInteger(64))
+        return rewriter.notifyMatchFailure(
+            op, "unsupported element type for N-D division");
+      int64_t dataType = getHipdnnDataType(elemType);
+      if (dataType < 0)
+        return rewriter.notifyMatchFailure(op, "unsupported element type");
+      return lowerElementwiseBroadcastNd(
+          op, adaptor.getCtx(), op.getLhs(), op.getRhs(), op.getOutput(),
+          adaptor.getLhs(), adaptor.getRhs(), adaptor.getOutput(), dataType,
+          HIP_ELEMENTWISE_BINARY_DIV, rewriter);
+    }
 
     if (lhsType.getRank() > 4 || rhsType.getRank() > 4 ||
         outputType.getRank() > 4)

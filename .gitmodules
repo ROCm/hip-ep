@@ -1,0 +1,4 @@
+[submodule "third_party/hrx-system"]
+	path = third_party/hrx-system
+	url = https://github.com/fhanuman/hrx-system.git
+	shallow = true

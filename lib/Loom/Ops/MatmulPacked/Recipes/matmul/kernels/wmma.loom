@@ -1,0 +1,136 @@
+// Copyright (C) 2026 Advanced Micro Devices, Inc. All rights reserved.
+// Licensed under the MIT License.
+
+template.decl device @hip.matmul.wmma.publish(%tile_rows: index, %m: index, %n: index, %y_size: index,
+    %y: view<[%y_size]xf32>, %sum0: vector<8xf32>, %sum1: vector<8xf32>, %scratch: buffer)
+
+// Computation is finished: registers -> arranged results in LDS -> Y.
+// Each wave stages one 16x16 F32 result fragment: 16*16*4 = 1024 bytes (1 KiB).
+// The 64x64 schedule also has a second fragment in the next 16 output rows.
+// It reuses the same per-wave window after the first fragment has been read.
+template.def<@hip.matmul.wmma.publish> device requires [#target.subgroup.size<32>]
+    @hip_wmma_publish(%tile_rows: index, %m: index, %n: index, %y_size: index,
+    %y: view<[%y_size]xf32>, %sum0: vector<8xf32>, %sum1: vector<8xf32>, %scratch: buffer) {
+  // One 1 KiB window per wave fits in the retired operand arena.
+  %c64 = index.constant 64 : index
+  %two_fragments = index.cmp eq, %tile_rows, %c64 : index
+  %c0 = index.constant 0 : index
+  %c1 = index.constant 1 : index
+  // Fragment 0 is the only result fragment in the 32x32 example.
+  func.call @hip_wmma_publish_fragment(%tile_rows, %m, %n, %y_size, %y, %sum0, %c0, %scratch) : (index, index, index, index, view<[%y_size]xf32>, vector<8xf32>, index, buffer)
+  scf.if %two_fragments {
+    // Finish reading sum0 from LDS before sum1 overwrites the same windows.
+    // This whole branch disappears when tile_rows specializes to 32.
+    kernel.barrier<workgroup> scope(workgroup) ordering(acq_rel)
+    func.call @hip_wmma_publish_fragment(%tile_rows, %m, %n, %y_size, %y, %sum1, %c1, %scratch) : (index, index, index, index, view<[%y_size]xf32>, vector<8xf32>, index, buffer)
+  }
+  // Finish all LDS reads before the caller reuses this arena.
+  kernel.barrier<workgroup> scope(workgroup) ordering(acq_rel)
+  template.return
+}
+
+func.def public inline @hip_wmma_prepare_fragment(%tile_rows: index,
+    %sum: vector<8xf32>, %fragment: index, %y_buffer: buffer)
+    -> (index, index, view<16x16xf32>) {
+  %c0 = index.constant 0 : index
+  %c1 = index.constant 1 : index
+  %c2 = index.constant 2 : index
+  %c4 = index.constant 4 : index
+  %c8 = index.constant 8 : index
+  %c16 = index.constant 16 : index
+  %waves_n = index.div %tile_rows, %c16 : index
+  %wave_m_stride = index.div %tile_rows, %c2 : index
+  %lane = kernel.subgroup.lane.id : index
+  %wave = kernel.subgroup.id : index
+  %wave_n = index.rem %wave, %waves_n : index
+  %wave_m = index.div %wave, %waves_n : index
+  // For tile_rows=32, waves_n=2 and wave_m_stride=16:
+  //   wave 0 -> Y rows  0..15, columns  0..15
+  //   wave 1 -> Y rows  0..15, columns 16..31
+  //   wave 2 -> Y rows 16..31, columns  0..15
+  //   wave 3 -> Y rows 16..31, columns 16..31
+  %wave_n_offset = index.mul %wave_n, %c16 : index
+  %wave_m_base = index.mul %wave_m, %wave_m_stride : index
+  // Fragment 1 adds 16 output rows, keeping the same columns. In the 64x64
+  // schedule, wave 0 publishes rows 0..15 for sum0, then 16..31 for sum1.
+  %wave_m_offset = index.madd %fragment, %c16, %wave_m_base : index
+  %tile_n = kernel.workgroup.id<x> : index
+  %tile_m = kernel.workgroup.id<y> : index
+  // Locate this workgroup's tile in Y. Both bases are zero in our 1x1 grid.
+  %base_n = index.mul %tile_n, %tile_rows : index
+  %base_m = index.mul %tile_m, %tile_rows : index
+  %wave_result_bytes = index.constant 1024 : offset
+  // Four waves use byte offsets 0, 1024, 2048 and 3072 in the shared buffer.
+  %wave_result_offset = index.scale %wave, %wave_result_bytes : index, offset -> offset
+  // The contraction returns T[c,r]; the caller needs Y[r,c]. The strided
+  // fragment store transposes through LDS, then row-major loads read Y.
+  // Worked 2x2 corner from docs/wmma-scheduling.md (logical coordinates):
+  //   T[c,r] in registers     LDS transpose + barrier      Y[r,c]
+  //       96  192          -------------------------->      96  128
+  //      128  256                                          192  256
+  // yf and ys view the SAME bytes. The strides are measured in F32 elements:
+  //   store yf[c,r] -> c + 16*r; read ys[r,c] -> 16*r + c.
+  // This arranges the results for row-major Y without a global transpose buffer.
+  %transpose_y = encoding.layout.strided [1, %c16] : encoding<layout>
+  %yf = buffer.view %y_buffer[%wave_result_offset] : buffer -> view<16x16xf32, %transpose_y>
+  %ys = buffer.view %y_buffer[%wave_result_offset] : buffer -> view<16x16xf32>
+  // All 32 lanes contribute eight register values: 256 results per wave.
+  vector.fragment.store<result> %sum, %yf[%c0, %c0] shape [%c16, %c16] : vector<8xf32>, view<16x16xf32, %transpose_y>
+  // Complete all fragment writes before lanes read the arranged values.
+  // A lane may read results that were held in another lane's registers.
+  kernel.barrier<workgroup> scope(workgroup) ordering(acq_rel)
+  %output_m = index.add %base_m, %wave_m_offset : index
+  %output_n = index.add %base_n, %wave_n_offset : index
+  func.return %output_m, %output_n, %ys : index, index, view<16x16xf32>
+}
+
+func.def inline @hip_wmma_publish_fragment(%tile_rows: index, %m: index, %n: index, %y_size: index,
+    %y: view<[%y_size]xf32>, %sum: vector<8xf32>, %fragment: index, %y_buffer: buffer) {
+  %c0 = index.constant 0 : index
+  %c1 = index.constant 1 : index
+  %c4 = index.constant 4 : index
+  %c8 = index.constant 8 : index
+  %c16 = index.constant 16 : index
+  %output_m, %output_n, %ys = func.call @hip_wmma_prepare_fragment(%tile_rows, %sum, %fragment, %y_buffer) : (index, vector<8xf32>, index, buffer) -> (index, index, view<16x16xf32>)
+  %lane = kernel.subgroup.lane.id : index
+  // Transpose in LDS, then publish contiguous four-column packets. Each wave
+  // handles two groups of eight output rows; scalar stores cover the N tail.
+  // Four lanes cover one row: lane/4 selects rows 0..7, lane%4 a column packet.
+  // The loop visits r=0 and r=8, so each lane stores two packets = eight values.
+  // Wave 0, lane 9: lane_row=2, local_n=4 -> Y[2,4..7] and Y[10,4..7].
+  // These store assignments differ from the input-loading assignments.
+  %lane_row = index.div %lane, %c4 : index
+  %lane_packet = index.rem %lane, %c4 : index
+  %local_n = index.mul %lane_packet, %c4 : index
+  scf.for %r = [%c0 to %c16 step %c8] unroll {
+    %local_m = index.add %lane_row, %r : index
+    %row = index.add %output_m, %local_m : index
+    %col = index.add %output_n, %local_n : index
+    // The 32x32 example has only full packets. These checks also cover shapes
+    // with partial edge tiles: skip absent rows, then limit columns below.
+    %valid_m = index.cmp ult, %row, %m : index
+    scf.if %valid_m {
+      %row_offset = index.mul %row, %n : index
+      %destination = view.subview %y[%row_offset] : view<[%y_size]xf32> -> view<[%n]xf32>
+      %end_col = index.add %col, %c4 : index
+      %full = index.cmp ule, %end_col, %n : index
+      scf.if %full {
+        // Copy four neighboring F32 values from the arranged LDS row into Y.
+        %values = vector.load %ys[%local_m, %local_n] : view<16x16xf32> -> vector<4xf32>
+        vector.store %values, %destination[%col] : vector<4xf32>, view<[%n]xf32>
+      } else {
+        // At a partial N edge, store only the individual columns that exist.
+        scf.for %j = [%c0 to %c4 step %c1] unroll {
+          %column = index.add %col, %j : index
+          %valid_n = index.cmp ult, %column, %n : index
+          scf.if %valid_n {
+            %local_column = index.add %local_n, %j : index
+            %value = view.load %ys[%local_m, %local_column] : view<16x16xf32> -> f32
+            view.store %value, %destination[%column] : f32, view<[%n]xf32>
+          }
+        }
+      }
+    }
+  }
+  func.return
+}

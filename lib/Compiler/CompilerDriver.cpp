@@ -10,11 +10,17 @@
 #include "hip/Dialect/Hip/Transforms/Passes.h"
 #include "hip/Dialect/Hip/Transforms/Pipelines.h"
 #include "hip/InitAllPasses.h"
+#include "hip/RocMlir/Transforms/ConvLayoutParams.h"
+#include "hip/RocMlir/Transforms/Passes.h"
+#include "hip/RocMlir/Transforms/Pipelines.h"
 #include "hip/Support/DiskFileSystem.h"
+#include "llvm/ADT/StringExtras.h"
 
 #ifdef ENABLE_ROCMLIRTRITON
 #include "hip/Compiler/RocMlir/RocMlirAutotune.h"
 #include "hip/Compiler/RocMlir/RocMlirKernelCompiler.h"
+#include "hip/Compiler/RocMlir/RocMlirProblemCache.h"
+#include "hip/Compiler/WinogradKernel.h"
 #include "mlir/Dialect/Func/IR/FuncOps.h"
 #include "mlir/Dialect/Func/Transforms/Passes.h"
 #include <optional>
@@ -47,6 +53,7 @@
 #include "llvm/Support/Path.h"
 #include "llvm/Support/SourceMgr.h"
 #include "llvm/Support/raw_ostream.h"
+#include "llvm/Support/xxhash.h"
 
 #include "hip/debug_log.h"
 
@@ -99,8 +106,10 @@ rocMlirSettingsFor(const mlir::hip::CompilationOptionsT &options) {
 // fusion reads, one file per compiled graph. The first line records the
 // fusion options in --hip-rocmlir-fusion syntax, so that hip-mlir-opt can
 // replay the same fusion without a GPU.
-void dumpPreFusionIR(mlir::ModuleOp module,
-                     const mlir::hip::FuseRocMlirAnchorPassOptions &fuseOpts) {
+void dumpPreFusionIR(
+    mlir::ModuleOp module,
+    const mlir::hip::FuseRocMlirAnchorPassOptions &fuseOpts,
+    const mlir::hip::FuseRocMlirAttentionPassOptions &attentionOpts) {
   std::string dir = hip_get_env("HIPDNN_EP_ROCMLIR_PRE_FUSION_DUMP");
   if (dir.empty())
     return;
@@ -125,7 +134,11 @@ void dumpPreFusionIR(mlir::ModuleOp module,
      << llvm::join(fuseOpts.gemmGemmAccelTypes, ",")
      << " standalone-elementwise="
      << (fuseOpts.standaloneElementwise ? "true" : "false")
-     << " int4-weights=" << (fuseOpts.int4Weights ? "true" : "false") << "\n";
+     << " int4-weights=" << (fuseOpts.int4Weights ? "true" : "false")
+     << " attention=" << (fuseOpts.attention ? "true" : "false")
+     << " force-attention=" << (attentionOpts.force ? "true" : "false")
+     << " num-cu=" << attentionOpts.numCU
+     << " cache-bytes=" << attentionOpts.cacheBytes << "\n";
   module->print(os);
 }
 
@@ -194,6 +207,117 @@ void dumpModuleText(mlir::ModuleOp module, llvm::StringRef label,
                << "\n";
 }
 #endif
+
+#ifdef ENABLE_ROCMLIRTRITON
+// The Winograd kernels exist for gfx1151, gfx117x and the gfx12 family only
+// (winogradKernelSupportsArch).
+// HIPDNN_EP_WINOGRAD unset: on where the arch's parameter set says so
+// (winogradDefaultOn, ConvLayoutParams.h); 0 / off: off; anything else: on
+// wherever the kernels exist.
+// HIPDNN_EP_ROCMLIR_CHANNELS_LAST for this compile.
+mlir::hip::RocMlirChannelsLastSetting
+channelsLastSetting(llvm::StringRef arch) {
+  // Unset: on where the arch's parameter set says so (layoutDefaultOn), as
+  // the value 1; an arch without a fitted set stays channels-first. A value
+  // that is set but empty is off (hip_value_is_on).
+  std::string value;
+  if (!hip_env_lookup("HIPDNN_EP_ROCMLIR_CHANNELS_LAST", value))
+    value = mlir::hip::findConvLayoutParams(arch).layoutDefaultOn ? "1" : "0";
+  return mlir::hip::parseRocMlirChannelsLastSetting(value);
+}
+
+// The parts of the channels-last layout of one compile.
+//
+// HIPDNN_EP_ROCMLIR_CHANNELS_LAST is the one switch: when the layout is on,
+// every part below is on with the value its rule was fitted to, and nothing
+// else selects a part. The Winograd parts need Winograd, and each Winograd
+// form needs the arch's parameter set to list it (winogradForms): an arch
+// without a set keeps its Winograd convs channels-first.
+struct LayoutFeatures {
+  // A Winograd conv that only convolution kernels read stores channels-last,
+  // so it starts a chain.
+  bool winogradStore = false;
+  // The parameter set of the arch (ConvLayoutParams.h): its key and its fit.
+  // The Winograd gate, the Winograd load and the instance choice read it.
+  std::string layoutParams = "none";
+  std::string layoutParamsFit;
+  // The Winograd convs that load a channels-last input, as
+  // hip-rocmlir-channels-last's winograd-load option: "params" (the load
+  // list of the parameter set) or "off".
+  std::string winogradLoad = "off";
+  // Winograd is on: its gate and its instance choice read the parameter set,
+  // with and without the layout.
+  bool winograd = false;
+  // The layout and Winograd are both on: the Winograd-or-direct gate reads
+  // the lists of the parameter set for the channels-last layout.
+  bool winogradLayout = false;
+  // A Winograd conv with an odd H or W whose input and output stay
+  // channels-first runs the odd-class instance instead of the general one
+  // (WinogradConvOp's odd_class).
+  bool winogradOddClass = false;
+  // The conv inputs a Winograd kernel reads in place from the source of a
+  // view: a DepthToSpace source stored channels-last (d2s), the source of a
+  // nearest 2x upsample (up2).
+  bool viewD2s = false;
+  bool viewUp2 = false;
+  // The structural parts, on with the layout on every arch: KYXC filters,
+  // the ops that carry a channels-last tensor (pad, resize, tiling pool, the
+  // absorbed nearest-upsample view of a reader), the concat split and the
+  // conv merges around an add and a concat.
+  bool structural = false;
+
+  // hip-winograd-conv's view-read option.
+  std::string viewReadKinds() const {
+    std::string kinds;
+    for (auto [on, name] :
+         {std::pair<bool, const char *>{viewD2s, "d2s"}, {viewUp2, "up2"}})
+      if (on)
+        kinds += (kinds.empty() ? "" : ",") + std::string(name);
+    return kinds;
+  }
+  // The artifact target suffix: the parameter set decides the gate, the
+  // instances, the forms and the load of every Winograd conv, so its key and
+  // fit name the module whenever Winograd is on. The layout alone reads no
+  // value of the set.
+  std::string tag() const {
+    return winograd ? "+lp=" + layoutParams + "." + layoutParamsFit : "";
+  }
+};
+
+// \p layout: the channels-last layout is on. \p winograd: Winograd is on.
+// \p params: the parameter set of the arch.
+LayoutFeatures layoutFeatures(bool layout, bool winograd,
+                              const mlir::hip::ConvLayoutParams &params) {
+  LayoutFeatures features;
+  features.layoutParams = params.key;
+  features.layoutParamsFit = params.fit;
+  features.winograd = winograd;
+  features.winogradLayout = layout && winograd;
+  const unsigned forms = features.winogradLayout ? params.winogradForms : 0;
+  features.winogradStore = forms & mlir::hip::kWinogradFormStore;
+  features.winogradLoad =
+      (forms & mlir::hip::kWinogradFormLoad) ? "params" : "off";
+  features.winogradOddClass = forms & mlir::hip::kWinogradFormOddClass;
+  features.viewD2s = forms & mlir::hip::kWinogradFormViewD2s;
+  features.viewUp2 = forms & mlir::hip::kWinogradFormViewUp2;
+  features.structural = layout;
+  return features;
+}
+
+bool winogradRequested(llvm::StringRef arch) {
+  // Compare the processor only: ROCK_ARCH may carry target features
+  // (gfx1151:xnack-).
+  arch = arch.split(':').first;
+  if (!mlir::hip::winogradKernelSupportsArch(arch))
+    return false;
+  // Set but empty is off (hip_value_is_on), as for the layout switch.
+  std::string value;
+  if (!hip_env_lookup("HIPDNN_EP_WINOGRAD", value))
+    return mlir::hip::findConvLayoutParams(arch).winogradDefaultOn;
+  return hip_value_is_on(value);
+}
+
+#endif
 } // namespace
 
 RocMlirSettings
@@ -210,13 +334,26 @@ resolveRocMlirSettings(const std::optional<std::string> &rocmlirOption,
   return settings;
 }
 
+// Built-in pipeline only: HIPDNN_EP_DEMOTE_F64 feeds the head and tail
+// builders.
+static bool demoteF64Enabled() {
+  std::string v = hip_get_env("HIPDNN_EP_DEMOTE_F64");
+  return v.empty() || hip_value_is_on(v);
+}
+
 std::string rocMlirArtifactTargetFor(const RocMlirSettings &settings,
                                      int64_t (*numCU)()) {
-#ifdef ENABLE_ROCMLIRTRITON
   // Mirror the dispatch order in compileImpl: HIPDNN_EP_PIPELINE takes
-  // precedence, so the rocMLIR arm (and its HSACO) is not reached under it.
-  if (hip_get_env("HIPDNN_EP_PIPELINE").empty() &&
-      rocMlirPipelineRequested(settings)) {
+  // precedence and bypasses the built-in builders (and HIPDNN_EP_DEMOTE_F64).
+  // Fingerprint the full override string so any custom pipeline or option
+  // combination gets its own cache identity.
+  std::string customPipeline = hip_get_env("HIPDNN_EP_PIPELINE");
+  if (!customPipeline.empty()) {
+    return "+pipeline=" + llvm::utohexstr(llvm::xxh3_64bits(customPipeline),
+                                          /*LowerCase=*/true, /*Width=*/16);
+  }
+#ifdef ENABLE_ROCMLIRTRITON
+  if (rocMlirPipelineRequested(settings)) {
     std::string target = mlir::hip::resolveRocMlirArch();
     // Which perfConfig each kernel was tuned to is baked into the embedded
     // HSACO. Autotune runs unless HIP_ROCMLIR_SKIP_BENCHMARKING is set, so
@@ -242,12 +379,46 @@ std::string rocMlirArtifactTargetFor(const RocMlirSettings &settings,
     if (!target.empty() &&
         hip_env_is_on("HIPDNN_EP_ROCMLIR_NO_STANDALONE_ELEMENTWISE"))
       target += "+no-standalone-ew";
+    // And without attention kernels every hip.multi_head_attention runs on
+    // the HIP runtime.
+    // With them, HIPDNN_EP_ROCMLIR_FORCE_ATTENTION takes the kernels of the
+    // attentions in pieces that the fusion would decline as unprofitable.
+    // What it declines otherwise follows from the arch and the CU count
+    // above.
+    if (!target.empty() && hip_env_is_on("HIPDNN_EP_ROCMLIR_NO_ATTENTION"))
+      target += "+no-attention";
+    else if (!target.empty() &&
+             hip_env_is_on("HIPDNN_EP_ROCMLIR_FORCE_ATTENTION"))
+      target += "+force-attention";
+    // Winograd changes which convs run as rocMLIR kernels, so it is a
+    // different artifact.
+    if (!target.empty() && winogradRequested(mlir::hip::resolveRocMlirArch())) {
+      target += "+winograd";
+    }
+    // The channels-last layout changes kernel signatures and filters, so
+    // each setting is its own artifact. Off adds nothing.
+    if (!target.empty()) {
+      const std::string arch = mlir::hip::resolveRocMlirArch();
+      const mlir::hip::RocMlirChannelsLastSetting channelsLast =
+          channelsLastSetting(arch);
+      if (channelsLast.minSpatial > 0)
+        target += "+cl=force:" + std::to_string(channelsLast.minSpatial);
+      // The parameter set its Winograd parts follow.
+      target +=
+          layoutFeatures(channelsLast.minSpatial > 0, winogradRequested(arch),
+                         mlir::hip::findConvLayoutParams(arch))
+              .tag();
+    }
+    if (!target.empty() && !demoteF64Enabled())
+      target += "+no-demote-f64";
     return target;
   }
 #else
   (void)settings;
   (void)numCU;
 #endif
+  if (!demoteF64Enabled())
+    return "+no-demote-f64";
   return "";
 }
 
@@ -263,6 +434,14 @@ bool CompilerDriver::compile(llvm::StringRef input_mlir,
                              const std::string &output_path,
                              const mlir::hip::CompilationOptionsT &options,
                              std::string &error_message) {
+  return compile(input_mlir, output_path, options, error_message, {});
+}
+
+bool CompilerDriver::compile(llvm::StringRef input_mlir,
+                             const std::string &output_path,
+                             const mlir::hip::CompilationOptionsT &options,
+                             std::string &error_message,
+                             llvm::StringRef boardCacheDirectory) {
   hip::compiler::registerAllPasses();
   // Run every statically-linked plugin's registration (idempotent across
   // compile() calls; no-op when none were selected). Plugin passes must land in
@@ -299,7 +478,8 @@ bool CompilerDriver::compile(llvm::StringRef input_mlir,
     return false;
   }
 
-  return compileImpl(*module, output_path, options, error_message);
+  return compileImpl(*module, output_path, options, error_message, nullptr,
+                     boardCacheDirectory);
 }
 
 bool CompilerDriver::compileFromModule(
@@ -308,6 +488,18 @@ bool CompilerDriver::compileFromModule(
   hip::compiler::registerAllPasses();
   hip::compiler::dispatchPluginRegistrationsOnce();
   return compileImpl(module, output_path, options, error_message);
+}
+
+bool CompilerDriver::compileHipModuleToBitcode(
+    mlir::ModuleOp module, llvm::raw_ostream &bitcode,
+    const mlir::hip::CompilationOptionsT &options, std::string &errorMessage) {
+  if (options.output_mode != mlir::hip::OutputMode::LLVM_IR) {
+    errorMessage = "In-memory HIP compilation requires LLVM bitcode output";
+    return false;
+  }
+  hip::compiler::registerAllPasses();
+  hip::compiler::dispatchPluginRegistrationsOnce();
+  return compileImpl(module, {}, options, errorMessage, &bitcode);
 }
 
 bool CompilerDriver::validate(llvm::StringRef input_mlir,
@@ -333,7 +525,9 @@ bool CompilerDriver::validate(llvm::StringRef input_mlir,
 bool CompilerDriver::compileImpl(mlir::ModuleOp module,
                                  const std::string &output_path,
                                  const mlir::hip::CompilationOptionsT &options,
-                                 std::string &error_message) {
+                                 std::string &error_message,
+                                 llvm::raw_ostream *hipBitcode,
+                                 llvm::StringRef boardCacheDirectory) {
   const bool timing = hipdnn_ep_timing_enabled();
   auto phaseStart = timing_now();
   auto totalStart = phaseStart;
@@ -348,7 +542,8 @@ bool CompilerDriver::compileImpl(mlir::ModuleOp module,
   if (timing)
     llvm::errs() << "[CompilerDriver] === Compilation phases ===\n";
 
-  if (!runMLIRPasses(module, options, error_message))
+  if (!runMLIRPasses(module, options, error_message, hipBitcode != nullptr,
+                     boardCacheDirectory))
     return false;
   logPhase("runMLIRPasses");
 
@@ -374,12 +569,18 @@ bool CompilerDriver::compileImpl(mlir::ModuleOp module,
     logPhase("linkRuntime");
   }
 
-  optimizeLLVMIR(llvmModule.get(), options.opt_level);
+  optimizeLLVMIR(llvmModule.get(), options.opt_level,
+                 options.skip_called_value_propagation);
   logPhase("optimizeLLVMIR");
 
   if (!native) {
-    if (!emitLlvmIr(llvmModule.get(), output_path, error_message))
+    if (hipBitcode) {
+      hipdnn::LLVMBackend backend;
+      backend.emitLlvmIr(*llvmModule, *hipBitcode);
+      COMPILER_DEBUG_LOG("Emitted LLVM bitcode to memory\n");
+    } else if (!emitLlvmIr(llvmModule.get(), output_path, error_message)) {
       return false;
+    }
     logPhase("emitLlvmIr");
   } else {
     // output_path is the final .dll/.so (the EP passes an extension-less temp
@@ -445,7 +646,8 @@ bool CompilerDriver::compileImpl(mlir::ModuleOp module,
 
 bool CompilerDriver::runMLIRPasses(
     mlir::ModuleOp module, const mlir::hip::CompilationOptionsT &options,
-    std::string &error_message) {
+    std::string &error_message, bool hipInput,
+    llvm::StringRef boardCacheDirectory) {
   mlir::PassManager pm(module.getContext());
   // Resolved once here and passed down, so the pipeline choice, the autotune
   // space and the LUT decision all see the same session values.
@@ -474,7 +676,35 @@ bool CompilerDriver::runMLIRPasses(
   std::string customPipeline = hip_get_env("HIPDNN_EP_PIPELINE");
   const bool overridePipeline = !customPipeline.empty();
 
-  if (overridePipeline) {
+  // All built-in pipelines share the same pooling tail.
+  mlir::hip::OnnxToHipPipelineOptions tailOpts;
+  tailOpts.externalizeMinNumElements =
+      mlir::hip::kDefaultExternalizeMinNumElements;
+  tailOpts.skipConstantData = options.skip_constant_data;
+  tailOpts.qmoeExpertOffload = options.qmoe_expert_offload;
+  tailOpts.resolvePoolDomainConflicts = options.resolve_pool_domain_conflicts;
+  // The EP injects a FileSystem and keeps the importer's memory-backed
+  // initializers alive for the whole compile.
+  tailOpts.allowMemoryShapeConstants = fileSystem_ != nullptr;
+  if ((hipInput || !overridePipeline) && !options.resolve_pool_domain_conflicts)
+    llvm::errs() << "warning: resolve_pool_domain_conflicts=0 disables pool "
+                    "protection across calls; results may be incorrect\n";
+
+  if (hipInput) {
+    // HIP-dialect input has a single fixed pipeline; the override is for the
+    // ONNX flow, so say so instead of ignoring it silently.
+    if (overridePipeline)
+      llvm::errs() << "WARNING: HIPDNN_EP_PIPELINE is ignored for HIP-dialect "
+                      "input.\n";
+    if (rocMlirPipelineRequested(rocMlir))
+      llvm::errs() << "WARNING: HIPDNN_EP_ROCMLIR is ignored for HIP-dialect "
+                      "input.\n";
+    mlir::hip::buildHipInputPipeline(pm, tailOpts, fileSystem_);
+
+    mlir::hip::HipToLLVMPipelineOptions llvmOpts;
+    llvmOpts.constantsFile = options.constants_file;
+    mlir::hip::buildHipToLLVMPipeline(pm, llvmOpts);
+  } else if (overridePipeline) {
     std::string parseErr;
     llvm::raw_string_ostream parseErrOS(parseErr);
     llvm::StringRef desc = llvm::StringRef(customPipeline).trim();
@@ -540,7 +770,7 @@ bool CompilerDriver::runMLIRPasses(
 
     {
       mlir::PassManager headPm(module.getContext());
-      mlir::hip::buildOnnxToHipPipelineHead(headPm);
+      mlir::hip::buildOnnxToHipPipelineHead(headPm, demoteF64Enabled());
       // rocMLIR convolutions run in proportion to their outputs, so here a
       // slice that steps over output positions also becomes the stride of
       // the convolution it reads (the shared head leaves the step).
@@ -561,6 +791,19 @@ bool CompilerDriver::runMLIRPasses(
       // module that no anchor takes as HIP ops, to compare the two paths.
       fuseOpts.standaloneElementwise =
           !hip_env_is_on("HIPDNN_EP_ROCMLIR_NO_STANDALONE_ELEMENTWISE");
+      // HIPDNN_EP_ROCMLIR_NO_ATTENTION=1 keeps every hip.multi_head_attention
+      // on the HIP runtime, to compare the two paths.
+      fuseOpts.attention = !hip_env_is_on("HIPDNN_EP_ROCMLIR_NO_ATTENTION");
+      // Every hip.multi_head_attention a kernel supports becomes one. Which
+      // attentions in pieces become kernels is a choice by the target: the
+      // compute units of the device and the last-level cache of the arch.
+      // HIPDNN_EP_ROCMLIR_FORCE_ATTENTION=1 takes every attention in pieces
+      // a kernel can take, to measure the choice.
+      mlir::hip::FuseRocMlirAttentionPassOptions attentionOpts;
+      attentionOpts.force = hip_env_is_on("HIPDNN_EP_ROCMLIR_FORCE_ATTENTION");
+      attentionOpts.numCU = mlir::hip::resolveRocMlirNumCU();
+      attentionOpts.cacheBytes =
+          mlir::hip::getRocMlirLastLevelCacheBytes(fuseOpts.arch);
       // Autotuning skips the perfConfigs under which rocMLIR cannot pack an
       // i4 filter; the default perfConfig is one of them for f32.
       mlir::hip::AutotuneSpace int4Space;
@@ -570,16 +813,73 @@ bool CompilerDriver::runMLIRPasses(
         error_message = "ONNX->HIP passes before the rocMLIR fusion failed";
         return false;
       }
-      dumpPreFusionIR(module, fuseOpts);
+      dumpPreFusionIR(module, fuseOpts, attentionOpts);
       mlir::PassManager fusePm(module.getContext());
       // HIPDNN_EP_ROCMLIR_FUSION_REPORT=<file> appends one JSON line per
       // kernel, to compare the kernels of two fusion pipelines.
-      mlir::hip::addRocMlirFusionPasses(
-          fusePm, fuseOpts, hip_get_env("HIPDNN_EP_ROCMLIR_FUSION_REPORT"));
+      // The gated fp16 3x3 convs run with the ahead-of-time Winograd
+      // F(2x2, 3x3) kernels where the shape rule says they win
+      // (HIPDNN_EP_WINOGRAD: unset = the arch's default, 0 = off); see
+      // docs/design/winograd-conv.md. The shape rules are the clause lists
+      // of the arch's parameter set.
+      const bool winograd = winogradRequested(fuseOpts.arch);
+      const mlir::hip::ConvLayoutParams &layoutParams =
+          mlir::hip::findConvLayoutParams(fuseOpts.arch);
+      const std::string fusionReportPath =
+          hip_get_env("HIPDNN_EP_ROCMLIR_FUSION_REPORT");
+      // HIPDNN_EP_ROCMLIR_CHANNELS_LAST (unset: on where the arch's
+      // parameter set says so; 0: off; see parseRocMlirChannelsLastSetting)
+      // stores the tensors passed between
+      // convolution kernels NHWC, for the element types the arch runs on
+      // matrix cores. It is the one switch of the layout: its parts
+      // (layoutFeatures) follow it.
+      mlir::hip::RocMlirChannelsLastSetting channelsLast =
+          channelsLastSetting(fuseOpts.arch);
+      const LayoutFeatures features =
+          layoutFeatures(channelsLast.minSpatial > 0, winograd, layoutParams);
+      mlir::hip::RocMlirFusionExtraOptions extraOpts;
+      extraOpts.winogradViewRead = features.viewReadKinds();
+      extraOpts.winogradViewMinSpatial = channelsLast.minSpatial;
+      extraOpts.concatSplit = features.structural;
+      extraOpts.convFusion = features.structural;
+      extraOpts.layoutParams = features.layoutParams;
+      extraOpts.winogradChannelsLastGate = features.winogradLayout;
+      extraOpts.verbose = hip_env_is_on("HIPDNN_EP_ROCMLIR_VERBOSE");
+      // KYXC filters: the constant filter of each conv that reads an NHWC
+      // tensor is passed OHWI, so rocMLIR loads it in the NHWC input's K order
+      // (y, x, c). On with the layout.
+      // Weights held as memory addresses are read only with an injected
+      // FileSystem (the EP: ORT initializers live during this compile), the
+      // rule of ExternalizeConstants. Without one the module can come from
+      // text, whose addresses mean nothing here.
+      mlir::hip::RocMlirChannelsLastPassOptions channelsLastPass;
+      channelsLastPass.minSpatial = channelsLast.minSpatial;
+      channelsLastPass.kyxc = features.structural;
+      channelsLastPass.memorySources = fileSystem_ != nullptr;
+      channelsLastPass.accelTypes.assign(accelTypes.begin(), accelTypes.end());
+      channelsLastPass.winogradStore = features.winogradStore;
+      channelsLastPass.padCarrier = features.structural;
+      channelsLastPass.layoutParams = features.layoutParams;
+      channelsLastPass.winogradLoad = features.winogradLoad;
+      channelsLastPass.winogradViewLoad = features.viewD2s;
+      channelsLastPass.resizeCarrier = features.structural;
+      channelsLastPass.poolCarrier = features.structural;
+      channelsLastPass.commuteViews = features.structural;
+      channelsLastPass.verbose = extraOpts.verbose;
+      mlir::hip::addRocMlirFusionPasses(fusePm, fuseOpts, fusionReportPath,
+                                        winograd, attentionOpts,
+                                        channelsLastPass, extraOpts);
       if (mlir::failed(fusePm.run(module))) {
         error_message = "rocMLIR fusion passes failed";
         return false;
       }
+      // The rule picks each conv's instance; the pick is part of the
+      // artifact (its key carries +winograd).
+      if (winograd)
+        mlir::hip::assignWinogradConfigs(
+            module, layoutParams, features.winogradOddClass,
+            hip_env_is_on("HIPDNN_EP_ROCMLIR_VERBOSE") ? &llvm::errs()
+                                                       : nullptr);
       // HIPDNN_EP_ROCMLIR_DUMP_IR=hip: the hip MLIR after the ONNX->HIP head
       // and the rocMLIR fusion, as --dump-hip writes it.
       if (dump.kind == RocMlirDump::Kind::Hip)
@@ -606,7 +906,7 @@ bool CompilerDriver::runMLIRPasses(
       embedOpts.log = &llvm::errs();
       embedOpts.logPrefix = "[CompilerDriver/rocmlir]";
     }
-    embedOpts.strictElementwise = !hip_get_env("HIPDNN_EP_STRICT").empty();
+    embedOpts.strict = !hip_get_env("HIPDNN_EP_STRICT").empty();
     std::string fusionReport = hip_get_env("HIPDNN_EP_ROCMLIR_FUSION_REPORT");
     auto reportHipPath = [&](llvm::StringRef kernel, llvm::StringRef reason) {
       std::error_code error;
@@ -631,9 +931,17 @@ bool CompilerDriver::runMLIRPasses(
     // function_refs into it.
     std::optional<mlir::hip::RocMlirAutotuner> autotuner;
     mlir::hip::AutotuneSpace autotuneSpace;
-    const std::string problemCacheRw =
-        hip_get_env("HIPDNN_EP_ROCMLIR_PROBLEM_CACHE_RW");
+    // HIPDNN_EP_ROCMLIR_PROBLEM_CACHE_RW, on by default; see
+    // hip/Compiler/RocMlir/RocMlirProblemCache.h.
+    const mlir::hip::ProblemCacheRwSetting problemCacheSetting =
+        mlir::hip::resolveProblemCacheRw(embedOpts.arch,
+                                         mlir::hip::problemCacheRwEnv());
+    const std::string &problemCacheRw = problemCacheSetting.path;
     bool updateProblemCache = !problemCacheRw.empty();
+    // A value that is not an on or off word enables the cache, with a warning.
+    if (!problemCacheSetting.warning.empty())
+      llvm::errs() << "[CompilerDriver] " << problemCacheSetting.warning
+                   << "\n";
     if (mlir::hip::rocMlirAutotuneSpace(rocMlir, autotuneSpace)) {
       mlir::hip::AutotuneOptions autotuneOpts;
       autotuneOpts.space = autotuneSpace;
@@ -647,13 +955,18 @@ bool CompilerDriver::runMLIRPasses(
       // HIPDNN_EP_ROCMLIR_VERBOSE also turns on the per-candidate lines, one
       // per config per kernel, which hip-rocmlir-compiler --verbose prints.
       autotuneOpts.verbose = embedOpts.log != nullptr;
-      // HIPDNN_EP_ROCMLIR_PROBLEM_CACHE_RW=<file.json>: the provider's
-      // counterpart of hip-rocmlir-compiler --enable-problem-cache-rw. The
-      // file is read as the external problem cache, and this compile's
-      // benchmarked winners are merged back into it once the kernels are
-      // embedded. Without it problemCachePath stays empty, and the shipped
-      // LUT is skipped only when rocmlir_autotune / HIPDNN_EP_ROCMLIR_AUTOTUNE
-      // names a space.
+      // HIPDNN_EP_ROCMLIR_PROBLEM_CACHE_RW: the provider's counterpart of
+      // hip-rocmlir-compiler --enable-problem-cache-rw. On unless set to 0,
+      // false, off or no, with a generated per-arch file reused by every later
+      // run. Any other value, an empty one included, leaves it on with a
+      // warning. The switch does not take a file name. The file is
+      // read as the external problem cache, and this compile's benchmarked
+      // winners are merged back into it once the kernels are embedded. When
+      // it is off problemCachePath stays empty. Lookup order: shipped LUT,
+      // this session's winners, the file, then the search. When
+      // rocmlir_autotune / HIPDNN_EP_ROCMLIR_AUTOTUNE names a space the
+      // shipped LUT and the file are not read for hits: the search runs and
+      // its winners overwrite the file's rows for those problems.
       if (!problemCacheRw.empty()) {
         autotuneOpts.problemCachePath = problemCacheRw;
         autotuneOpts.problemCacheRewrite = true;
@@ -680,17 +993,18 @@ bool CompilerDriver::runMLIRPasses(
       std::string cacheError;
       if (!problemCacheRw.empty() &&
           !autotuner->checkProblemCacheFile(cacheError)) {
-        llvm::errs() << "[CompilerDriver] HIPDNN_EP_ROCMLIR_PROBLEM_CACHE_RW "
-                        "ignored, not read or updated: "
-                     << cacheError << "\n";
+        llvm::errs() << "[CompilerDriver] "
+                     << mlir::hip::problemCacheRwBadFileMessage(cacheError)
+                     << "\n";
         updateProblemCache = false;
       }
       autotuner->installInto(embedOpts);
     }
-    if (!autotuner && !problemCacheRw.empty())
-      llvm::errs() << "[CompilerDriver] HIPDNN_EP_ROCMLIR_PROBLEM_CACHE_RW "
-                      "ignored: rocMLIR autotune is off, so "
-                   << problemCacheRw << " is not read or updated\n";
+    if (!autotuner && problemCacheSetting.requested && !problemCacheRw.empty())
+      llvm::errs() << "[CompilerDriver] "
+                   << mlir::hip::problemCacheRwAutotuneOffMessage(
+                          problemCacheRw)
+                   << "\n";
 
     const bool embedOk =
         mlir::hip::compileAndEmbedRocMlirKernels(module, embedOpts).succeeded();
@@ -712,19 +1026,17 @@ bool CompilerDriver::runMLIRPasses(
       return false;
     }
 
-    // HIPDNN_EP_ROCMLIR_PROBLEM_CACHE_RW=<file.json>: merge the winners this
-    // compile benchmarked into the file, after a successful embed so a failed
-    // compile adds nothing. The file is one table across compiles, so unlike
-    // the dumps it is not numbered. A failure to update it is reported and
-    // does not fail the compile, as with the dumps.
+    // HIPDNN_EP_ROCMLIR_PROBLEM_CACHE_RW (on by default): merge the winners
+    // this compile benchmarked into the file, after a successful embed so a
+    // failed compile adds nothing. The file is one table across compiles, so
+    // unlike the dumps it is not numbered. A failure to update it is reported
+    // and does not fail the compile, as with the dumps.
     if (autotuner && updateProblemCache && !autotuner->updateProblemCacheFile())
-      llvm::errs() << "[CompilerDriver] failed to update problem cache "
-                   << problemCacheRw << "\n";
+      llvm::errs() << "[CompilerDriver] "
+                   << mlir::hip::problemCacheRwUpdateFailedMessage(
+                          problemCacheRw)
+                   << "\n";
 
-    mlir::hip::OnnxToHipPipelineOptions tailOpts;
-    tailOpts.externalizeMinNumElements =
-        mlir::hip::kDefaultExternalizeMinNumElements;
-    tailOpts.skipConstantData = options.skip_constant_data;
     mlir::hip::buildOnnxToHipPipelineTail(pm, tailOpts, fileSystem_);
 
     mlir::hip::HipToLLVMPipelineOptions rocMlirLlvmOpts;
@@ -744,26 +1056,20 @@ bool CompilerDriver::runMLIRPasses(
                       ggmlSchema.str() + "\"";
       return false;
     }
-    mlir::hip::OnnxToHipPipelineOptions ggmlOpts;
-    ggmlOpts.externalizeMinNumElements =
-        mlir::hip::kDefaultExternalizeMinNumElements;
-    ggmlOpts.skipConstantData = options.skip_constant_data;
-    mlir::hip::buildGgmlToHipPipeline(pm, ggmlOpts, fileSystem_);
+    mlir::hip::buildGgmlToHipPipeline(pm, tailOpts, fileSystem_);
 
     mlir::hip::HipToLLVMPipelineOptions hipToLlvmOpts;
     hipToLlvmOpts.constantsFile = options.constants_file;
+    hipToLlvmOpts.loomCompileCache = boardCacheDirectory.str();
     mlir::hip::buildHipToLLVMPipeline(pm, hipToLlvmOpts);
 #endif
   } else {
-    mlir::hip::OnnxToHipPipelineOptions onnxToHipOpts;
-    onnxToHipOpts.externalizeMinNumElements =
-        mlir::hip::kDefaultExternalizeMinNumElements;
-    onnxToHipOpts.skipConstantData = options.skip_constant_data;
-
-    mlir::hip::buildOnnxToHipPipeline(pm, onnxToHipOpts, fileSystem_);
+    tailOpts.demoteF64 = demoteF64Enabled();
+    mlir::hip::buildOnnxToHipPipeline(pm, tailOpts, fileSystem_);
 
     mlir::hip::HipToLLVMPipelineOptions hipToLlvmOpts;
     hipToLlvmOpts.constantsFile = options.constants_file;
+    hipToLlvmOpts.loomCompileCache = boardCacheDirectory.str();
     mlir::hip::buildHipToLLVMPipeline(pm, hipToLlvmOpts);
   }
 
@@ -897,9 +1203,10 @@ CompilerDriver::translateToLLVMIR(mlir::ModuleOp module,
   return llvmModule;
 }
 
-void CompilerDriver::optimizeLLVMIR(llvm::Module *llvmModule, int optLevel) {
+void CompilerDriver::optimizeLLVMIR(llvm::Module *llvmModule, int optLevel,
+                                    bool skipCalledValuePropagation) {
   hipdnn::LLVMBackend backend;
-  backend.optimizeLLVMIR(llvmModule, optLevel);
+  backend.optimizeLLVMIR(llvmModule, optLevel, skipCalledValuePropagation);
 }
 
 bool CompilerDriver::emitLlvmIr(llvm::Module *llvmModule,
@@ -1015,6 +1322,15 @@ void CompilerDriver::discoverInTreeLibraries(
   else
     COMPILER_DEBUG_LOG("  WARNING: hipblaslt import library not found\n");
 #endif // HIPDNN_EP_DISABLE_VENDOR_BLAS
+
+  // Libraries the compiler backends' runtime components call
+  // (HIP_EP_RUNTIME_LIBRARIES in lib/CMakeLists.txt), such as ROCr for the
+  // Loom packed-matmul launcher. Empty in builds without a backend.
+  for (llvm::StringRef library :
+       llvm::split(llvm::StringRef(HIP_EP_RUNTIME_LIBRARIES), ','))
+    if (!library.empty() &&
+        llvm::sys::fs::exists(lib_dir + "/lib" + library.str() + ".so"))
+      libraries.push_back(library.str());
 
   // Custom kernels: per-arch shared library (custom_kernels_<arch>.{dll,so}).
   // The native model DLL imports the hip_* launcher symbols from it; the EP
