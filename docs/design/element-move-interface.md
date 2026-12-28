@@ -29,7 +29,7 @@ takes only 8- and 16-bit types.
 
 ## The rewrite
 
-`sinkQuantizeThroughElementMoves` (`lib/Dialect/Hip/Transforms/SinkQuantize.cpp`)
+`sinkQuantizeThroughElementMoves` (`lib/RocMlir/Transforms/SinkQuantize.cpp`)
 runs in `hip-rocmlir-prepare-quant`, before the other rocMLIR fusion passes,
 so only the rocMLIR path uses it. For each
 per-tensor `hip.quantize_linear` with inline scalar parameters, a static shape,
@@ -59,7 +59,7 @@ elements of both its source and its destination.
 
 rocMLIR's integer conv and gemm take only signed bytes, so a ui8 input costs
 the kernel a widen, a subtraction of 128 and a narrow on each load.
-`rebiasUnsignedQuantizedTrees` (`lib/Dialect/Hip/Transforms/RebiasUnsignedQuantize.cpp`)
+`rebiasUnsignedQuantizedTrees` (`lib/RocMlir/Transforms/RebiasUnsignedQuantize.cpp`)
 runs right after the sinking and removes that cost where it can:
 
 ```text

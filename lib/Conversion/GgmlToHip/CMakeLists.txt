@@ -15,6 +15,7 @@ add_library(GgmlToHip STATIC
   HyperConnectionConversion.cpp
   KQuantMoeFusion.cpp
   KQuantSwiGluFusion.cpp
+  WeightPrefetch.cpp
   LayoutConversion.cpp
   MatmulConversion.cpp
   PackedMatmulConversion.cpp

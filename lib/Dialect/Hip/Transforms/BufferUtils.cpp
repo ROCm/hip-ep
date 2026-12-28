@@ -11,11 +11,33 @@
 #include "hip/Dialect/Hip/Transforms/BufferUtils.h"
 
 #include "mlir/Dialect/Arith/IR/Arith.h"
+#include "mlir/Dialect/Arith/Transforms/BufferViewFlowOpInterfaceImpl.h"
+#include "mlir/Dialect/Bufferization/IR/BufferViewFlowOpInterface.h"
 #include "mlir/Dialect/MemRef/IR/MemRef.h"
 
 #include "llvm/Support/MathExtras.h"
 
 using namespace mlir;
+
+namespace {
+// distinct_objects forwards each descriptor unchanged. ViewLikeOpInterface
+// cannot express multiple independent source/result pairs.
+struct DistinctObjectsFlow
+    : bufferization::BufferViewFlowOpInterface::ExternalModel<
+          DistinctObjectsFlow, memref::DistinctObjectsOp> {
+  void populateDependencies(Operation *op,
+                            bufferization::RegisterDependenciesFn add) const {
+    add(op->getOperands(), op->getResults());
+  }
+};
+} // namespace
+
+void mlir::hip::registerBufferViewFlowModels(DialectRegistry &registry) {
+  arith::registerBufferViewFlowOpInterfaceExternalModels(registry);
+  registry.addExtension(+[](MLIRContext *ctx, memref::MemRefDialect *) {
+    memref::DistinctObjectsOp::attachInterface<DistinctObjectsFlow>(*ctx);
+  });
+}
 
 int64_t mlir::hip::getStorageBitWidth(MemRefType type) {
   int64_t bits = type.getElementTypeBitWidth();

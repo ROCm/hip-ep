@@ -16,6 +16,7 @@
 // RUN: not hip-mlir-opt %t/top-k-varying-k.mlir --hip-add-context-arg --convert-ggml-to-hip 2>&1 | FileCheck %s --check-prefix=TOP-K-VARYING-K
 // RUN: hip-mlir-opt %t/sub.mlir --hip-add-context-arg --convert-ggml-to-hip | FileCheck %s --check-prefix=SUB
 // RUN: hip-mlir-opt %t/gate.mlir --hip-add-context-arg --convert-ggml-to-hip | FileCheck %s --check-prefix=GATE
+// RUN: hip-mlir-opt %t/gate-constant.mlir --hip-add-context-arg --convert-ggml-to-hip | FileCheck %s --check-prefix=GATE-CONSTANT
 // RUN: not hip-mlir-opt %t/partial-repeat.mlir --hip-add-context-arg --convert-ggml-to-hip 2>&1 | FileCheck %s --check-prefix=PARTIAL-REPEAT
 // RUN: not hip-mlir-opt %t/masked.mlir --hip-add-context-arg --convert-ggml-to-hip 2>&1 | FileCheck %s --check-prefix=MASKED
 
@@ -420,20 +421,29 @@ func.func @masked(%scores: tensor<1x1x4x8xf32>, %mask: tensor<1x1x4x8xf16>)
   return %probs : tensor<1x1x4x8xf32>
 }
 
-// A router's gate is a dense f32 weight, and some models keep theirs in f16:
-// hip.matmul against its rows, an f16 weight widened to f32 first.
+// A router's gate is a dense f32 weight, and some models keep theirs in f16
+// or bf16, one matrix or one a batch: hip.matmul by the weight as stored
+// (a half-precision one widened by the product), with no cast before it.
 
 // GATE-LABEL: func.func @gate(
 // GATE: hip.matmul
+// GATE-SAME: ins(%{{.*}}, %{{.*}} : tensor<1x1x4x16xf32>, tensor<1x1x8x16xf32>)
+// GATE-SAME: outs(%{{.*}} : tensor<1x1x4x8xf32>)
 // GATE-SAME: transB = 1
-// GATE: hip.cast
 // GATE: hip.matmul
+// GATE-SAME: ins(%{{.*}}, %{{.*}} : tensor<1x1x4x16xf32>, tensor<1x1x8x16xf16>)
+// GATE-SAME: outs(%{{.*}} : tensor<1x1x4x8xf32>)
+// GATE: hip.matmul
+// GATE-SAME: ins(%{{.*}}, %{{.*}} : tensor<1x2x4x16xf32>, tensor<1x2x8x16xbf16>)
+// GATE-SAME: outs(%{{.*}} : tensor<1x2x4x8xf32>)
+// GATE-NOT: hip.cast
 // GATE-NOT: ggml.
 
 //--- gate.mlir
 func.func @gate(%x: tensor<1x1x4x16xf32>, %w32: tensor<1x1x8x16xf32>,
-                %w16: tensor<1x1x8x16xf16>)
-    -> (tensor<1x1x4x8xf32>, tensor<1x1x4x8xf32>) {
+                %w16: tensor<1x1x8x16xf16>, %xs: tensor<1x2x4x16xf32>,
+                %ws: tensor<1x2x8x16xbf16>)
+    -> (tensor<1x1x4x8xf32>, tensor<1x1x4x8xf32>, tensor<1x2x4x8xf32>) {
   %a = "ggml.mul_mat"(%w32, %x) <{
     precision = #ggml.compute_precision<default>, hint = 0 : i64
   }> {
@@ -444,6 +454,42 @@ func.func @gate(%x: tensor<1x1x4x16xf32>, %w32: tensor<1x1x8x16xf32>,
   }> {
     ggml.contiguous = true, ggml.nb = [4, 32, 128, 128], ggml.ne = [8, 4, 1, 1]
   } : (tensor<1x1x8x16xf16>, tensor<1x1x4x16xf32>) -> tensor<1x1x4x8xf32>
+  %c = "ggml.mul_mat"(%ws, %xs) <{
+    precision = #ggml.compute_precision<default>, hint = 0 : i64
+  }> {
+    ggml.contiguous = true, ggml.nb = [4, 32, 128, 256], ggml.ne = [8, 4, 2, 1]
+  } : (tensor<1x2x8x16xbf16>, tensor<1x2x4x16xf32>) -> tensor<1x2x4x8xf32>
+  return %a, %b, %c : tensor<1x1x4x8xf32>, tensor<1x1x4x8xf32>,
+                      tensor<1x2x4x8xf32>
+}
+
+// A gate the split marks a weight of the model is the product's constant_b,
+// which lets the runtime keep what it derives from it; another "constant"
+// is not.
+
+// GATE-CONSTANT-LABEL: func.func @gate_constant(
+// GATE-CONSTANT: hip.matmul
+// GATE-CONSTANT-SAME: tensor<1x1x8x16xf32>
+// GATE-CONSTANT-SAME: constant_b
+// GATE-CONSTANT: hip.matmul
+// GATE-CONSTANT-NOT: constant_b
+// GATE-CONSTANT: return
+
+//--- gate-constant.mlir
+func.func @gate_constant(%x: tensor<1x1x4x16xf32>,
+                         %w: tensor<1x1x8x16xf32> {ggml.source_kind = "constant", ggml.model_weight},
+                         %v: tensor<1x1x8x16xf32> {ggml.source_kind = "constant"})
+    -> (tensor<1x1x4x8xf32>, tensor<1x1x4x8xf32>) {
+  %a = "ggml.mul_mat"(%w, %x) <{
+    precision = #ggml.compute_precision<default>, hint = 0 : i64
+  }> {
+    ggml.contiguous = true, ggml.nb = [4, 32, 128, 128], ggml.ne = [8, 4, 1, 1]
+  } : (tensor<1x1x8x16xf32>, tensor<1x1x4x16xf32>) -> tensor<1x1x4x8xf32>
+  %b = "ggml.mul_mat"(%v, %x) <{
+    precision = #ggml.compute_precision<default>, hint = 0 : i64
+  }> {
+    ggml.contiguous = true, ggml.nb = [4, 32, 128, 128], ggml.ne = [8, 4, 1, 1]
+  } : (tensor<1x1x8x16xf32>, tensor<1x1x4x16xf32>) -> tensor<1x1x4x8xf32>
   return %a, %b : tensor<1x1x4x8xf32>, tensor<1x1x4x8xf32>
 }
 

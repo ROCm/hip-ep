@@ -6,7 +6,11 @@
 //
 // The pass inserts memref.alloc + memref.copy + memref.dealloc for each
 // non-identity-layout DPS-input memref, regardless of the operation's dialect.
-// DPS-init operands and identity-layout inputs are left untouched.
+// A floating-point input whose layout may be dense at runtime is copied only
+// under `hip.is_contiguous` failing, and otherwise read in place through
+// `hip.contiguous_alias`, provided the consumer's outputs are proven not to
+// share its buffer. DPS-init operands and identity-layout inputs are left
+// untouched.
 //===----------------------------------------------------------------------===//
 
 // RUN: hip-mlir-opt --hip-promote-strided-operands %s | FileCheck %s
@@ -151,20 +155,26 @@ func.func @func_arg_strided_promoted(
 //
 // Models the pattern from hip-optimize-memrefs buffer-reuse: a single backing
 // allocation can be re-bound at multiple offsets for non-overlapping live
-// ranges. When the resulting reinterpret_cast carries a non-zero offset, the
-// pass must materialize an identity-layout temporary just like the subview
-// case.
+// ranges. The strides are packed, so only the runtime alignment of the offset
+// view decides between reading it in place and copying it.
 // ----------------------------------------------------------------------------
 // CHECK-LABEL: func.func @reinterpret_cast_with_offset_promoted
 // CHECK:         %[[RC:.*]] = memref.reinterpret_cast
 // CHECK:         %[[TMP:.*]] = memref.alloc() : memref<1x128x1024xf16>
-// CHECK:         memref.copy %[[RC]], %[[TMP]]
-// CHECK:         hip.sigmoid({{.*}}) ins(%[[TMP]] : memref<1x128x1024xf16>)
+// CHECK:         %[[DENSE:.*]] = hip.is_contiguous %[[RC]] {alignment = 16 : i64}
+// CHECK:         %[[STRIDED:.*]] = arith.xori %[[DENSE]], %true
+// CHECK:         scf.if %[[STRIDED]] {
+// CHECK-NEXT:      memref.copy %[[RC]], %[[TMP]]
+// CHECK-NEXT:    }
+// CHECK:         %[[ALIAS:.*]] = hip.contiguous_alias %[[RC]]
+// CHECK-SAME:      to memref<1x128x1024xf16>
+// CHECK:         %[[IN:.*]] = arith.select %[[DENSE]], %[[ALIAS]], %[[TMP]]
+// CHECK:         hip.sigmoid({{.*}}) ins(%[[IN]] : memref<1x128x1024xf16>)
 // CHECK:         memref.dealloc %[[TMP]]
 func.func @reinterpret_cast_with_offset_promoted(
     %ctx: !hip.context,
-    %src: memref<1x128x4096xf16>,
     %out: memref<1x128x1024xf16>) {
+  %src = memref.alloc() : memref<1x128x4096xf16>
   %rc = memref.reinterpret_cast %src
       to offset: [131072], sizes: [1, 128, 1024], strides: [131072, 1024, 1]
       : memref<1x128x4096xf16>
@@ -187,21 +197,54 @@ func.func @reinterpret_cast_with_offset_promoted(
 // CHECK:         %[[SV:.*]] = memref.subview
 // CHECK:         %[[DIM:.*]] = memref.dim %[[SV]]
 // CHECK:         %[[TMP:.*]] = memref.alloc(%[[DIM]]) : memref<?x128xf16>
-// CHECK:         memref.copy %[[SV]], %[[TMP]]
-// CHECK:         hip.sigmoid({{.*}}) ins(%[[TMP]] : memref<?x128xf16>)
+// CHECK:         %[[DENSE:.*]] = hip.is_contiguous %[[SV]]
+// CHECK:         scf.if
+// CHECK-NEXT:      memref.copy %[[SV]], %[[TMP]]
+// CHECK:         %[[ALIAS:.*]] = hip.contiguous_alias %[[SV]]
+// CHECK:         %[[IN:.*]] = arith.select %[[DENSE]], %[[ALIAS]], %[[TMP]] : memref<?x128xf16>
+// CHECK:         hip.sigmoid({{.*}}) ins(%[[IN]] : memref<?x128xf16>)
 // CHECK:         memref.dealloc %[[TMP]]
 func.func @dynamic_shape_promoted(
     %ctx: !hip.context,
-    %src: memref<?x128xf16>,
+    %n: index,
     %out: memref<?x128xf16>,
     %off: index,
     %sz: index) {
+  %src = memref.alloc(%n) : memref<?x128xf16>
   %sv = memref.subview %src[%off, 0][%sz, 128][1, 1]
       : memref<?x128xf16>
         to memref<?x128xf16, strided<[128, 1], offset: ?>>
   hip.sigmoid(%ctx)
     ins(%sv : memref<?x128xf16, strided<[128, 1], offset: ?>>)
     outs(%out : memref<?x128xf16>)
+  return
+}
+
+// ----------------------------------------------------------------------------
+// A head slice of a fused projection keeps the parent's row pitch, so it is
+// strided whenever the dynamic batch or sequence extents exceed 1. When both
+// are 1 the slice is one packed block and the consumer reads it in place.
+// ----------------------------------------------------------------------------
+// CHECK-LABEL: func.func @dynamic_unit_extents_may_be_dense
+// CHECK:         %[[SV:.*]] = memref.subview
+// CHECK:         %[[DENSE:.*]] = hip.is_contiguous %[[SV]] {alignment = 16 : i64}
+// CHECK-SAME:      : memref<?x?x2048xf16, strided<[?, 6144, 1], offset: 2048>>
+// CHECK:         scf.if
+// CHECK:         %[[ALIAS:.*]] = hip.contiguous_alias %[[SV]]
+// CHECK-SAME:      to memref<?x?x2048xf16>
+// CHECK:         arith.select %[[DENSE]], %[[ALIAS]]
+func.func @dynamic_unit_extents_may_be_dense(
+    %ctx: !hip.context,
+    %out: memref<?x?x2048xf16>,
+    %b: index,
+    %s: index) {
+  %src = memref.alloc(%b, %s) : memref<?x?x6144xf16>
+  %sv = memref.subview %src[0, 0, 2048][%b, %s, 2048][1, 1, 1]
+      : memref<?x?x6144xf16>
+        to memref<?x?x2048xf16, strided<[?, 6144, 1], offset: 2048>>
+  hip.sigmoid(%ctx)
+    ins(%sv : memref<?x?x2048xf16, strided<[?, 6144, 1], offset: 2048>>)
+    outs(%out : memref<?x?x2048xf16>)
   return
 }
 
@@ -262,23 +305,28 @@ func.func @mixed_strided_and_contiguous_inputs(
 
 // ----------------------------------------------------------------------------
 // MatMul lowering extracts bare pointers, so both DPS-input matrices must have
-// identity layout. This case exercises non-contiguous strides for A and
-// canonical strides with a non-zero offset for B. The identity-layout DPS init
-// remains unchanged.
+// identity layout. This case exercises non-contiguous strides for A, which is
+// always copied, and canonical strides with a non-zero offset for B, which is
+// copied only when its runtime view is misaligned. The identity-layout DPS
+// init remains unchanged.
 // ----------------------------------------------------------------------------
 // CHECK-LABEL: func.func @matmul_promotes_strided_inputs
 // CHECK-SAME:    (%[[CTX:.*]]: !hip.context,
 // CHECK-SAME:     %[[A_PARENT:.*]]: memref<2x8xf16>,
-// CHECK-SAME:     %[[B_PARENT:.*]]: memref<8x3xf16>,
 // CHECK-SAME:     %[[OUT:.*]]: memref<2x3xf16>)
+// CHECK:         %[[B_PARENT:.*]] = memref.alloc() : memref<8x3xf16>
 // CHECK:         %[[A_SV:.*]] = memref.subview %[[A_PARENT]]
 // CHECK:         %[[B_SV:.*]] = memref.subview %[[B_PARENT]]
 // CHECK:         %[[A_TMP:.*]] = memref.alloc() : memref<2x4xf16>
-// CHECK:         memref.copy %[[A_SV]], %[[A_TMP]]
+// CHECK-NEXT:    memref.copy %[[A_SV]], %[[A_TMP]]
 // CHECK:         %[[B_TMP:.*]] = memref.alloc() : memref<4x3xf16>
-// CHECK:         memref.copy %[[B_SV]], %[[B_TMP]]
+// CHECK:         %[[B_DENSE:.*]] = hip.is_contiguous %[[B_SV]]
+// CHECK:         scf.if
+// CHECK-NEXT:      memref.copy %[[B_SV]], %[[B_TMP]]
+// CHECK:         %[[B_ALIAS:.*]] = hip.contiguous_alias %[[B_SV]]
+// CHECK:         %[[B_IN:.*]] = arith.select %[[B_DENSE]], %[[B_ALIAS]], %[[B_TMP]]
 // CHECK:         hip.matmul(%[[CTX]])
-// CHECK-SAME:      ins(%[[A_TMP]], %[[B_TMP]] : memref<2x4xf16>, memref<4x3xf16>)
+// CHECK-SAME:      ins(%[[A_TMP]], %[[B_IN]] : memref<2x4xf16>, memref<4x3xf16>)
 // CHECK-SAME:      outs(%[[OUT]] : memref<2x3xf16>)
 // CHECK:         memref.dealloc %[[A_TMP]]
 // CHECK:         memref.dealloc %[[B_TMP]]
@@ -286,8 +334,8 @@ func.func @mixed_strided_and_contiguous_inputs(
 func.func @matmul_promotes_strided_inputs(
     %ctx: !hip.context,
     %a_parent: memref<2x8xf16>,
-    %b_parent: memref<8x3xf16>,
     %out: memref<2x3xf16>) {
+  %b_parent = memref.alloc() : memref<8x3xf16>
   %a = memref.subview %a_parent[0, 4][2, 4][1, 1]
       : memref<2x8xf16>
         to memref<2x4xf16, strided<[8, 1], offset: 4>>
@@ -471,24 +519,33 @@ func.func @winograd_contiguous_offset_residual_kept(
 // ----------------------------------------------------------------------------
 // conv(x) + x: the input and the residual are one value, a contiguous view
 // with an offset. The input is read from the aligned pointer alone, so it is
-// promoted; the residual operand keeps the view.
+// promoted: hip.contiguous_alias folds the offset into that pointer when the
+// view is dense at runtime, and a copy covers the other case. The residual
+// operand keeps the view.
 // ----------------------------------------------------------------------------
 // CHECK-LABEL: func.func @winograd_input_is_residual_input_promoted
 // CHECK-SAME:    (%[[CTX:[^:]*]]: !hip.context,
-// CHECK-SAME:     %[[X:[^:]*]]: memref<1x8x4x4xf16, strided<[128, 16, 4, 1], offset: 128>>,
+// CHECK:         %[[X:.*]] = memref.subview
 // CHECK:         %[[TMP:.*]] = memref.alloc() : memref<1x8x4x4xf16>
-// CHECK:         memref.copy %[[X]], %[[TMP]]
+// CHECK:         %[[DENSE:.*]] = hip.is_contiguous %[[X]]
+// CHECK:         scf.if
+// CHECK-NEXT:      memref.copy %[[X]], %[[TMP]]
+// CHECK:         %[[ALIAS:.*]] = hip.contiguous_alias %[[X]]
+// CHECK:         %[[IN:.*]] = arith.select %[[DENSE]], %[[ALIAS]], %[[TMP]]
 // CHECK-NOT:     memref.alloc
-// CHECK:         hip.winograd_conv(%[[CTX]]) ins(%[[TMP]],
+// CHECK:         hip.winograd_conv(%[[CTX]]) ins(%[[IN]],
 // CHECK-SAME:      residual(%[[X]] :
 // CHECK:         memref.dealloc %[[TMP]]
 // CHECK-NOT:     memref.dealloc
 func.func @winograd_input_is_residual_input_promoted(
     %ctx: !hip.context,
-    %x: memref<1x8x4x4xf16, strided<[128, 16, 4, 1], offset: 128>>,
     %w: memref<8x8x3x3xf16>,
     %b: memref<8xf16>,
     %out: memref<1x8x4x4xf16>) {
+  %src = memref.alloc() : memref<2x8x4x4xf16>
+  %x = memref.subview %src[1, 0, 0, 0][1, 8, 4, 4][1, 1, 1, 1]
+      : memref<2x8x4x4xf16>
+        to memref<1x8x4x4xf16, strided<[128, 16, 4, 1], offset: 128>>
   hip.winograd_conv(%ctx)
     ins(%x, %w, %b : memref<1x8x4x4xf16, strided<[128, 16, 4, 1], offset: 128>>,
                      memref<8x8x3x3xf16>, memref<8xf16>)
@@ -693,5 +750,114 @@ func.func @ssm_scan_strided_values_promoted(
         memref<1x1x5x4xf32>, memref<1x1x4x1xf32>, memref<1x5x2x16xf32>,
         memref<1x5x2x16xf32>, memref<1x1x1x1xi32>)
     outs(%out : memref<1x1x1x672xf32>)
+  return
+}
+
+// ----------------------------------------------------------------------------
+// Negative: when the consumer writes to a view aliasing the strided input,
+// in-place elision is unsafe and an unconditional copy must be retained.
+// ----------------------------------------------------------------------------
+// CHECK-LABEL: func.func @alias_output_keeps_unconditional_copy
+// CHECK-SAME:    (%[[CTX:.*]]: !hip.context,
+// CHECK-SAME:     %[[BUF:.*]]: memref<2x128x1024xf16>)
+// CHECK:         %[[IN:.*]] = memref.subview %[[BUF]]
+// CHECK:         %[[OUT:.*]] = memref.subview %[[BUF]]
+// CHECK:         %[[TMP:.*]] = memref.alloc() : memref<1x128x1024xf16>
+// CHECK-NOT:     hip.is_contiguous
+// CHECK-NOT:     hip.contiguous_alias
+// CHECK:         memref.copy %[[IN]], %[[TMP]]
+// CHECK:         hip.sigmoid(%[[CTX]]) ins(%[[TMP]] : memref<1x128x1024xf16>) outs(%[[OUT]]
+// CHECK:         memref.dealloc %[[TMP]]
+func.func @alias_output_keeps_unconditional_copy(
+    %ctx: !hip.context,
+    %buf: memref<2x128x1024xf16>) {
+  %in = memref.subview %buf[1, 0, 0][1, 128, 1024][1, 1, 1]
+      : memref<2x128x1024xf16>
+        to memref<1x128x1024xf16, strided<[131072, 1024, 1], offset: 131072>>
+  %out = memref.subview %buf[0, 0, 0][1, 128, 1024][1, 1, 1]
+      : memref<2x128x1024xf16> to memref<1x128x1024xf16>
+  hip.sigmoid(%ctx)
+    ins(%in : memref<1x128x1024xf16, strided<[131072, 1024, 1], offset: 131072>>)
+    outs(%out : memref<1x128x1024xf16>)
+  return
+}
+
+// ----------------------------------------------------------------------------
+// Two function arguments may be bound to one buffer by the caller, so the
+// input is copied unconditionally.
+// ----------------------------------------------------------------------------
+// CHECK-LABEL: func.func @argument_input_and_output_copied
+// CHECK:         %[[SV:.*]] = memref.subview
+// CHECK:         %[[TMP:.*]] = memref.alloc() : memref<1x8xf16>
+// CHECK-NEXT:    memref.copy %[[SV]], %[[TMP]]
+// CHECK-NEXT:    hip.sigmoid({{.*}}) ins(%[[TMP]] :
+func.func @argument_input_and_output_copied(
+    %ctx: !hip.context, %src: memref<2x8xf16>, %out: memref<1x8xf16>) {
+  %sv = memref.subview %src[1, 0][1, 8][1, 1]
+      : memref<2x8xf16> to memref<1x8xf16, strided<[8, 1], offset: 8>>
+  hip.sigmoid(%ctx) ins(%sv : memref<1x8xf16, strided<[8, 1], offset: 8>>)
+                    outs(%out : memref<1x8xf16>)
+  return
+}
+
+// ----------------------------------------------------------------------------
+// The caller owns a graph output and may back it with an input's buffer (a
+// shared past/present KV cache), so an argument is still copied.
+// ----------------------------------------------------------------------------
+// CHECK-LABEL: func.func @argument_input_graph_output_copied
+// CHECK:         %[[SV:.*]] = memref.subview
+// CHECK:         %[[TMP:.*]] = memref.alloc() : memref<1x8xf16>
+// CHECK-NEXT:    memref.copy %[[SV]], %[[TMP]]
+// CHECK-NEXT:    hip.sigmoid({{.*}}) ins(%[[TMP]] :
+func.func @argument_input_graph_output_copied(
+    %ctx: !hip.context, %src: memref<2x8xf16>) {
+  %out = hip.alloc_output(%ctx) {out_idx = 0 : i64} : memref<1x8xf16>
+  %sv = memref.subview %src[1, 0][1, 8][1, 1]
+      : memref<2x8xf16> to memref<1x8xf16, strided<[8, 1], offset: 8>>
+  hip.sigmoid(%ctx) ins(%sv : memref<1x8xf16, strided<[8, 1], offset: 8>>)
+                    outs(%out : memref<1x8xf16>)
+  return
+}
+
+// ----------------------------------------------------------------------------
+// A local allocation cannot be the caller's output buffer: read in place.
+// ----------------------------------------------------------------------------
+// CHECK-LABEL: func.func @local_input_graph_output_in_place
+// CHECK:         %[[DENSE:.*]] = hip.is_contiguous
+// CHECK:         %[[IN:.*]] = arith.select %[[DENSE]]
+// CHECK:         hip.sigmoid({{.*}}) ins(%[[IN]] :
+func.func @local_input_graph_output_in_place(%ctx: !hip.context) {
+  %src = memref.alloc() : memref<2x8xf16>
+  %out = hip.alloc_output(%ctx) {out_idx = 0 : i64} : memref<1x8xf16>
+  %sv = memref.subview %src[1, 0][1, 8][1, 1]
+      : memref<2x8xf16> to memref<1x8xf16, strided<[8, 1], offset: 8>>
+  hip.sigmoid(%ctx) ins(%sv : memref<1x8xf16, strided<[8, 1], offset: 8>>)
+                    outs(%out : memref<1x8xf16>)
+  return
+}
+
+// ----------------------------------------------------------------------------
+// A region result may forward any buffer, here the output itself, so its
+// origin is unknown and the input is copied.
+// ----------------------------------------------------------------------------
+// CHECK-LABEL: func.func @unknown_origin_input_copied
+// CHECK:         %[[SV:.*]] = memref.subview
+// CHECK:         %[[TMP:.*]] = memref.alloc() : memref<1x8xf16>
+// CHECK-NEXT:    memref.copy %[[SV]], %[[TMP]]
+// CHECK-NEXT:    hip.sigmoid({{.*}}) ins(%[[TMP]] :
+func.func @unknown_origin_input_copied(
+    %ctx: !hip.context, %cond: i1, %other: memref<2x8xf16>) {
+  %buf = memref.alloc() : memref<2x8xf16>
+  %src = scf.if %cond -> (memref<2x8xf16>) {
+    scf.yield %buf : memref<2x8xf16>
+  } else {
+    scf.yield %other : memref<2x8xf16>
+  }
+  %sv = memref.subview %src[1, 0][1, 8][1, 1]
+      : memref<2x8xf16> to memref<1x8xf16, strided<[8, 1], offset: 8>>
+  %out = memref.subview %buf[0, 0][1, 8][1, 1]
+      : memref<2x8xf16> to memref<1x8xf16, strided<[8, 1]>>
+  hip.sigmoid(%ctx) ins(%sv : memref<1x8xf16, strided<[8, 1], offset: 8>>)
+                    outs(%out : memref<1x8xf16, strided<[8, 1]>>)
   return
 }

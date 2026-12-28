@@ -31,6 +31,8 @@ inline constexpr const char *kRuntimeBeginCompute =
     "hipdnn_ep_runtime_begin_compute";
 inline constexpr const char *kSetOutputAllocator =
     "hipdnn_ep_set_output_allocator";
+inline constexpr const char *kRuntimeExchangeStream =
+    "hipdnn_ep_runtime_exchange_stream";
 inline constexpr const char *kRuntimeFlushOpProfile =
     "hipdnn_ep_runtime_flush_op_profile";
 // Completion left to the caller, and the stream to order against

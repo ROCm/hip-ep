@@ -145,3 +145,16 @@ template.def<@hip.packed.wide.complete_weight_tiles> priority(2) @hip_neutral_wi
   %yes = scalar.constant true : i1
   template.return %yes : i1
 }
+
+func.decl @hip_iq_values4_scale_first(%grid: vector<4xi8>, %db: f32, %signs: index,
+    %lane: index) -> (vector<4xf32>)
+
+// IQ2 and IQ3 weights scale each magnitude and then toggle its sign
+// (packet.loom). The choice is defined here, in the rules library, so that a
+// processor's rules can pick the other body without changing the recipes
+// every other target compiles.
+func.def public inline @hip_iq_values4(%grid: vector<4xi8>, %db: f32, %signs: index,
+    %lane: index) -> (vector<4xf32>) {
+  %result = func.call @hip_iq_values4_scale_first(%grid, %db, %signs, %lane) : (vector<4xi8>, f32, index, index) -> (vector<4xf32>)
+  func.return %result : vector<4xf32>
+}

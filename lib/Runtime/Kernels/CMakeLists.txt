@@ -164,6 +164,8 @@ set_source_files_properties(hip/winograd_weight_kernel.hip
 set(_winograd_include_dirs ${CMAKE_CURRENT_SOURCE_DIR}/include)
 # The kernels of llama.cpp's ggml path, built with it (HIPDNN_EP_BUILD_GGML).
 set(_ggml_kernel_sources
+    hip/hyper_connection/hyper_connection_q8_1_kernel.hip
+    hip/ggml_gemv/ggml_gemv_kernel.hip
     hip/kquant/kquant_get_rows_kernel.hip
     hip/row_program/row_program_kernel.hip
     hip/kquant/kquant_matmul_kernel.hip
@@ -176,9 +178,13 @@ set(_ggml_kernel_sources
     hip/set_rows/set_rows_kernel.hip
     hip/sparse_attention/sparse_attention_kernel.hip
     hip/strided_gather/strided_gather_kernel.hip
+    hip/prefetch/prefetch_kernel.hip
     hip/ssm_scan/ssm_scan_kernel.hip
+    hip/token_major_gqa/token_major_gqa_decode.hip
     hip/token_major_gqa/token_major_gqa_kernel.hip
+    hip/token_major_gqa/token_major_gqa_plan.hip
     hip/token_major_gqa/token_major_gqa_tile.hip
+    hip/token_major_gqa/token_major_gqa_wmma.hip
 )
 if(HIPDNN_EP_BUILD_GGML)
     list(APPEND _kernel_sources ${_ggml_kernel_sources})
@@ -304,6 +310,13 @@ endfunction()
 # a table addition, never a build break.
 set(_gqa_autotune_dir ${CMAKE_CURRENT_SOURCE_DIR}/hip/autotune/gqa)
 
+# wrap_gemm's offline hipBLASLt LUT, built as GQA's: the tables
+# (hip/autotune/hipblaslt_gemm/lut/<arch>.fb) and their resolver ride in this
+# DLL, and real/gemm.cpp (bitcode) reaches them through the exported
+# hip_hipblaslt_gemm_lut_* functions. A gfx*-generic DLL embeds every family
+# member's table; the caller picks the one for its GPU and hipBLASLt build.
+set(_hipblaslt_gemm_lut_dir ${CMAKE_CURRENT_SOURCE_DIR}/hip/autotune/hipblaslt_gemm)
+
 function(_gqa_lut_data_source arch out_var)
     _emit_lut_registry(${arch} ${_gqa_autotune_dir} kGqaLut _gen)
     set(${out_var} ${_gen} PARENT_SCOPE)
@@ -390,10 +403,13 @@ foreach(_arch IN LISTS HIP_ARCHITECTURES)
     # - gfx12 format (gfx1170-gfx1172, which are gfx11 parts, and gfx12): the
     #   slice builds the instances for its own arch. gfx11-7-generic and
     #   gfx12-generic compile to the same code as their members.
-    # Winograd is on by default on gfx1151; the other archs with instances
-    # (gfx117x, gfx12) need HIPDNN_EP_WINOGRAD=1. Every other slice builds the
-    # entry point without instances (it returns -2), and the compiler never
-    # emits Winograd for it.
+    # Winograd is on by default where the arch's parameter set says so
+    # (gfx1151, gfx1200, gfx1201); gfx117x, which has instances too, needs
+    # HIPDNN_EP_WINOGRAD=1. Every other slice builds the entry point without
+    # instances (it returns -2). The compiler emits Winograd for no other
+    # arch by default; with HIPDNN_EP_WINOGRAD=1 it also does for the other
+    # gfx12 parts (winogradKernelSupportsArch), whose slices have no
+    # instances here, so a run then fails with the entry point's error.
     set(_winograd_link_gfx1151 OFF)
     set(_arch_kernel_sources ${_kernel_sources})
     if(_arch STREQUAL "gfx1151" OR _arch STREQUAL "gfx11-generic")
@@ -440,6 +456,7 @@ foreach(_arch IN LISTS HIP_ARCHITECTURES)
     set(_target custom_kernels_${_arch})
     _matmul_nbits_lut_data_source(${_arch} _matmul_lut_src)
     _gqa_lut_data_source(${_arch} _gqa_lut_src)
+    _emit_lut_registry(${_arch} ${_hipblaslt_gemm_lut_dir} kHipblasltGemmLut _hipblaslt_gemm_lut_src)
     set(_ggml_autotune_src "")
     if(HIPDNN_EP_BUILD_GGML)
         _ggml_autotune_sources(${_arch} _ggml_autotune_src)
@@ -450,6 +467,8 @@ foreach(_arch IN LISTS HIP_ARCHITECTURES)
             ${_matmul_lut_src}
             ${_gqa_autotune_dir}/gqa_autotune.cpp
             ${_gqa_lut_src}
+            ${_hipblaslt_gemm_lut_dir}/hipblaslt_gemm_lut.cpp
+            ${_hipblaslt_gemm_lut_src}
             ${_ggml_autotune_src}
             ${_paged_attention_autotune_dir}/paged_attention_autotune.cpp
             ${_paged_lut_src}
@@ -493,6 +512,24 @@ endforeach()
 # Export include directory for Runtime bitcode compilation
 set(HIP_CUSTOM_KERNELS_INCLUDE_DIR "${CMAKE_CURRENT_SOURCE_DIR}/include" PARENT_SCOPE)
 
+# Export resolved HIP device-compiler handles for GPU-free compile-time guards
+# under test/kernel_guards/ (which run in a sibling CMake directory scope).
+if(WIN32)
+    set(HIP_EP_KERNEL_GUARD_CLANG "${HIP_CLANG_EXECUTABLE}"
+        CACHE INTERNAL "HIP clang executable for test/kernel_guards")
+    set(HIP_EP_KERNEL_GUARD_DEVICE_LIB_DIR "${HIP_DEVICE_LIB_DIR}"
+        CACHE INTERNAL "ROCm amdgcn bitcode directory for test/kernel_guards")
+else()
+    set(HIP_EP_KERNEL_GUARD_CLANG "${CMAKE_HIP_COMPILER}"
+        CACHE INTERNAL "HIP clang executable for test/kernel_guards")
+    set(HIP_EP_KERNEL_GUARD_DEVICE_LIB_DIR ""
+        CACHE INTERNAL "ROCm amdgcn bitcode directory for test/kernel_guards")
+endif()
+set(HIP_EP_KERNEL_GUARD_ROCM_PATH "${HIP_PATH}"
+    CACHE INTERNAL "ROCm root path for test/kernel_guards")
+set(HIP_EP_KERNEL_GUARD_INCLUDE_DIRS "${HIP_INCLUDE_DIR}"
+    CACHE INTERNAL "HIP runtime include directories for test/kernel_guards")
+
 # The GQA offline-autotune LUT is embedded per-arch into custom_kernels_<arch>
 # above (pure-CMake file(READ ... HEX) of lut/<arch>.fb), alongside its resolver
 # gqa_autotune.cpp. No loose file is installed and no per-model/per-compile step
@@ -527,23 +564,48 @@ if(HIP_EP_BUILD_ET_REL_KERNELS)
         ${CMAKE_CURRENT_SOURCE_DIR}/include/hip_arch_compat.h
         ${CMAKE_CURRENT_SOURCE_DIR}/include/hip_descriptor_plan.h
         ${CMAKE_CURRENT_SOURCE_DIR}/include/debug_log.h)
+    set(_et_rel_cc "")
+    set(_et_rel_platform_flags "-x" "hip")
+    if(WIN32)
+        set(_et_rel_cc "${HIP_CLANG_EXECUTABLE}")
+        list(APPEND _et_rel_platform_flags
+            "--hip-device-lib-path=${HIP_DEVICE_LIB_DIR}")
+        if(NOT MSVC_VERSION OR MSVC_VERSION GREATER_EQUAL 1950)
+            list(APPEND _et_rel_platform_flags
+                "-Xclang" "-fno-cuda-host-device-constexpr")
+        endif()
+        if(EXISTS "${_MSVC_HIP_CMATH_WORKAROUND_HEADER}")
+            list(APPEND _et_rel_platform_flags
+                "-include" "${_MSVC_HIP_CMATH_WORKAROUND_HEADER}")
+        endif()
+    else()
+        set(_et_rel_cc "${CMAKE_HIP_COMPILER}")
+        list(APPEND _et_rel_platform_flags "--rocm-path=${HIP_PATH}")
+    endif()
+    foreach(_inc IN LISTS HIP_INCLUDE_DIR)
+        list(APPEND _et_rel_platform_flags "-I" "${_inc}")
+    endforeach()
     foreach(_arch IN LISTS HIP_ARCHITECTURES)
         set(_et_rel_objs "")
         set(_et_rel_dir "${CMAKE_CURRENT_BINARY_DIR}/et_rel/${_arch}")
         foreach(_op IN LISTS _et_rel_ops)
             set(_src "${CMAKE_CURRENT_SOURCE_DIR}/hip/${_op}_kernel.hip")
+            set(_scratch "${_et_rel_dir}/scratch_${_op}")
+            set(_raw_obj "${_scratch}/${_op}_kernel-hip-amdgcn-amd-amdhsa-${_arch}.o")
             set(_obj "${_et_rel_dir}/${_op}_kernel.o")
             add_custom_command(
                 OUTPUT "${_obj}"
-                COMMAND ${CMAKE_COMMAND} -E make_directory "${_et_rel_dir}"
-                COMMAND ${CMAKE_COMMAND} -E env ${HIPCC_ENV}
-                    "${HIPCC_EXECUTABLE}"
+                COMMAND ${CMAKE_COMMAND} -E make_directory "${_scratch}"
+                COMMAND "${_et_rel_cc}"
+                    ${_et_rel_platform_flags}
                     "--offload-arch=${_arch}" "--cuda-device-only"
-                    "--no-gpu-bundle-output"
+                    "--save-temps"
                     "-DHIP_EP_DEVICE_ONLY=1" "-DHIP_EP_STATIC_LDS=1"
-                    "-std=c++17" "-O3"
-                    "-I${CMAKE_CURRENT_SOURCE_DIR}/include"
-                    "-c" "${_src}" "-o" "${_obj}"
+                    "-std=c++17" "-O3" "-Wno-ignored-attributes"
+                    "-I" "${CMAKE_CURRENT_SOURCE_DIR}/include"
+                    "-c" "${_src}" "-o" "${_scratch}/bundled.o"
+                COMMAND ${CMAKE_COMMAND} -E copy_if_different "${_raw_obj}" "${_obj}"
+                WORKING_DIRECTORY "${_scratch}"
                 DEPENDS "${_src}" ${_et_rel_headers}
                 COMMENT "Building static-LDS ET_REL kernel ${_op}_kernel.hip (${_arch})"
                 VERBATIM)

@@ -43,6 +43,8 @@ if(HIPDNN_EP_BUILD_GGML)
     set_rows_test.hip
     gated_delta_net_ggml_test.hip
     gemv_f32_test.hip
+    hyper_connection_q8_1_test.hip
+    ggml_dense_test.hip
     kquant_get_rows_test.hip
     kquant_matmul_test.hip
     kquant_mul_mat_id_test.hip

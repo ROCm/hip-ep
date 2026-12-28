@@ -7,11 +7,13 @@
 #include "../op_profile.h"
 #include "../op_state.h"
 #include "error_check_macros.h"
+#include "hipblaslt_gemm_lut.h"
 #include "runtime_types.h"
 
 #include <hipblaslt/hipblaslt-ext.hpp>
 
 #include <algorithm>
+#include <atomic>
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
@@ -94,9 +96,9 @@ struct GemmCacheEntry {
   // M=128 N=128 K=2880 and lm_head M=128 N=201088 K=2880) but the default
   // internal kernel still works.
   bool use_default_algo = false;
-  // The M this algo was selected at: the entry's own M, or the donor's when
-  // the algo was taken over from another M (reuseFamilyAlgo). 0 with
-  // use_default_algo.
+  // The M this algo was selected at: the entry's own M (benchmarked here or
+  // measured offline for the LUT), or the donor's when the algo was taken over
+  // from another M (reuseFamilyAlgo). 0 with use_default_algo.
   int64_t tuned_M = 0;
 };
 
@@ -110,6 +112,12 @@ struct GemmCacheEntry {
 struct GemmAlgoTable {
   std::mutex mu;
   std::unordered_map<GemmCacheKey, GemmCacheEntry, GemmCacheKeyHash> map;
+  // The offline LUT for this device and the loaded hipBLASLt, resolved once on
+  // the first cold miss (resolveGemmLut) under lut_mu rather than mu; -1 when
+  // there is none. lut_resolved (release) publishes lut for lock-free reads.
+  std::mutex lut_mu;
+  std::atomic<bool> lut_resolved{false};
+  int lut = -1;
 };
 
 // Per-instance op state for hip.gemm: the slot holds a shared_ptr to the one
@@ -611,6 +619,106 @@ static bool gemmEntryFromSolution(hipblasLtHandle_t handle,
   return true;
 }
 
+// The offline LUT measured on this GPU (arch and multiProcessorCount) with the
+// loaded hipBLASLt build, as an index into the tables of custom_kernels
+// (hip_hipblaslt_gemm_lut_select), or -1: HIPDNN_EP_GEMM_LUT=0, or no such
+// table. A table for this GPU measured with another hipBLASLt is an SDK or
+// packaging mismatch, so it is reported even without HIPDNN_EP_GEMM_LUT_LOG.
+static int resolveGemmLut(hipblasLtHandle_t handle) {
+  if (!hipdnn_ep_gemm_lut_enabled())
+    return -1;
+  int dev = 0;
+  hipDeviceProp_t props;
+  int version = 0;
+  char revision[128] = {};
+  if (hipGetDevice(&dev) != hipSuccess ||
+      hipGetDeviceProperties(&props, dev) != hipSuccess ||
+      hipblasLtGetVersion(handle, &version) != HIPBLAS_STATUS_SUCCESS ||
+      hipblasLtGetGitRevision(handle, revision) != HIPBLAS_STATUS_SUCCESS)
+    return -1;
+  // gcnArchName carries feature suffixes like "gfx1151:xnack-"; the tables
+  // are stamped with the bare arch.
+  char *colon = strchr(props.gcnArchName, ':');
+  if (colon)
+    *colon = '\0';
+  const int cu = props.multiProcessorCount;
+  HipblasltGemmLutInfo info;
+  const int lut = hip_hipblaslt_gemm_lut_select(props.gcnArchName, cu, version,
+                                                revision, &info);
+  if (lut < 0 && info.rows) {
+    // std::call_once is avoided: its MSVC __std_init_once_* support symbols are
+    // unresolvable in the JIT-linked runtime bitcode.
+    static std::atomic_flag warned = ATOMIC_FLAG_INIT;
+    if (!warned.test_and_set(std::memory_order_relaxed))
+      fprintf(stderr,
+              "[GEMM_LUT] %s (%d CUs): the table was measured with hipBLASLt "
+              "%d %s, but the loaded hipBLASLt is %d %s; wrap_gemm benchmarks "
+              "each new problem instead\n",
+              props.gcnArchName, cu, info.hipblaslt_version,
+              info.hipblaslt_revision, version, revision);
+  } else if (hipdnn_ep_gemm_lut_log_enabled()) {
+    if (lut >= 0)
+      fprintf(stderr,
+              "[GEMM_LUT] %s (%d CUs) hipBLASLt %d %s: table of %u rows\n",
+              props.gcnArchName, cu, version, revision, info.rows);
+    else
+      fprintf(stderr, "[GEMM_LUT] %s (%d CUs) hipBLASLt %d %s: no table\n",
+              props.gcnArchName, cu, version, revision);
+  }
+  return lut;
+}
+
+// Cold-path shortcut: the algo measured offline for this exact problem on this
+// GPU and hipBLASLt build. False when the LUT has no row for the problem, or
+// when this hipBLASLt resolves the row's solution to another kernel or does not
+// support it for the problem; the caller then selects as before.
+static bool lutGemmAlgo(GemmAlgoTable &table, const GemmCacheKey &key,
+                        hipblasLtHandle_t handle, hipblasLtMatmulDesc_t desc,
+                        hipblasLtMatrixLayout_t a, hipblasLtMatrixLayout_t b,
+                        hipblasLtMatrixLayout_t c, float alpha,
+                        GemmCacheEntry &entry) {
+  // Double-checked on lut_mu, not table.mu (std::call_once is avoided, see
+  // resolveGemmLut).
+  if (!table.lut_resolved.load(std::memory_order_acquire)) {
+    std::lock_guard<std::mutex> lk(table.lut_mu);
+    if (!table.lut_resolved.load(std::memory_order_relaxed)) {
+      table.lut = resolveGemmLut(handle);
+      table.lut_resolved.store(true, std::memory_order_release);
+    }
+  }
+  const int lut = table.lut;
+  if (lut < 0)
+    return false;
+  int32_t solution = -1;
+  uint64_t kernel_hash = 0;
+  const bool row = hip_hipblaslt_gemm_lut_find(
+                       lut, key.M, key.N, key.K, int(key.transA),
+                       int(key.transB), int(key.typeCode),
+                       key.bias_epilogue ? 1 : 0, &solution, &kernel_hash) != 0;
+  GemmCacheEntry found{};
+  bool hit = row && gemmEntryFromSolution(handle, desc, a, b, c, alpha,
+                                          solution, found);
+  if (hit) {
+    const std::string kernel =
+        hipblaslt_ext::getKernelNameFromAlgo(handle, found.algo);
+    hit = hip_hipblaslt_gemm_lut_kernel_hash(kernel.data(), kernel.size()) ==
+          kernel_hash;
+  }
+  if (hipdnn_ep_gemm_lut_log_enabled())
+    fprintf(stderr,
+            "[GEMM_LUT] %s M=%lld N=%lld K=%lld transA=%lld transB=%lld "
+            "typeCode=%lld bias=%d solution=%d\n",
+            hit ? "hit" : (row ? "rejected" : "miss"), (long long)key.M,
+            (long long)key.N, (long long)key.K, (long long)key.transA,
+            (long long)key.transB, (long long)key.typeCode,
+            (int)key.bias_epilogue, row ? solution : -1);
+  if (!hit)
+    return false;
+  found.tuned_M = key.M;
+  entry = found;
+  return true;
+}
+
 // Cold-path shortcut: take over the algo selected at another M of the same
 // family (N, K, transposes, type, bias epilogue) instead of benchmarking this
 // M. A vision tower runs the same weights at one M per picture count, and each
@@ -926,8 +1034,9 @@ int wrap_gemm(RuntimeState *state, int op_state_slot, const void *A,
         sizeof(bias_dtype)));
   }
 
-  // Algorithm selection with caching. On a cold miss, select (enumerate +
-  // benchmark) the algo for this problem shape, then publish it to the
+  // Algorithm selection with caching. On a cold miss, take the offline LUT's
+  // algo for this problem shape, else the algo of another M of its family,
+  // else select (enumerate + benchmark) one, then publish it to the
   // process-wide cache. selectGemmAlgo never throws and always yields a usable
   // entry (a concrete algo, or use_default_algo for shapes with no heuristic).
   if (!have_cached) {
@@ -935,7 +1044,9 @@ int wrap_gemm(RuntimeState *state, int op_state_slot, const void *A,
     // mark keeps them apart from the op's own GEMM (run.hipblaslt below).
     OP_ROCTX_MARK("hip_ep.op.gemm.select.benchmark");
     GemmCacheEntry entry{};
-    if (!reuseFamilyAlgo(table, key, handle, matmul_desc, matA_layout,
+    if (!lutGemmAlgo(table, key, handle, matmul_desc, matA_layout, matB_layout,
+                     matC_layout, alpha, entry) &&
+        !reuseFamilyAlgo(table, key, handle, matmul_desc, matA_layout,
                          matB_layout, matC_layout, alpha, entry))
       entry =
           selectGemmAlgo(state, handle, matmul_desc, matA_layout, matB_layout,
@@ -950,11 +1061,13 @@ int wrap_gemm(RuntimeState *state, int op_state_slot, const void *A,
     }
     have_cached = true;
 
-    RUNTIME_DEBUG_LOG("[REAL] wrap_gemm: cached algo for M=%lld N=%lld K=%lld "
-                      "transA=%lld transB=%lld (ws=%zu)\n",
-                      (long long)M, (long long)N, (long long)K,
-                      (long long)transA, (long long)transB,
-                      cached.workspace_size);
+    RUNTIME_DEBUG_LOG(
+        "[REAL] wrap_gemm: cached algo for M=%lld N=%lld K=%lld "
+        "transA=%lld transB=%lld (ws=%zu, solution=%d)\n",
+        (long long)M, (long long)N, (long long)K, (long long)transA,
+        (long long)transB, cached.workspace_size,
+        cached.use_default_algo ? -1
+                                : hipblaslt_ext::getIndexFromAlgo(cached.algo));
   }
 
   OP_ROCTX_MARK("hip_ep.op.gemm.run.hipblaslt");

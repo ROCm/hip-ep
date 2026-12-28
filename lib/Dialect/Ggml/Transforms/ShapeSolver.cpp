@@ -73,6 +73,19 @@ bool ShapeSolver::isDecided(StringRef name,
   }
   if (unknown->second.origin == Origin::Input)
     return true;
+  // A declared product nothing solved is what its factors make, once they
+  // make something else than itself: decided as that is.
+  if (!solved.count(name) && isProductName(name)) {
+    const Expr made = resolve(symbol(name));
+    const std::optional<std::pair<StringRef, int64_t>> itself =
+        made.getSingleTerm();
+    if ((itself && itself->first == name) || llvm::is_contained(seen, name))
+      return false;
+    seen.push_back(name);
+    const bool decided = allDecided(made);
+    seen.pop_back();
+    return decided;
+  }
   return solved.count(name) && allDecided(resolve(symbol(name)));
 }
 

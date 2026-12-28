@@ -50,9 +50,27 @@ type numbers, which GGUF files store, the bytes a block of each type takes,
 and where each operation keeps its parameters (`GgmlOps.td`) - are written
 down in hip-ep (`GgmlTensor.h`, `GgmlBlockLayout.h`). Parameters are read as
 ggml 1.0 lays them out, which ggml 1.3 keeps; the library refuses a
-description of any other ggml minor version. ggml 1.3 adds sources that no
-lowering reads (a `MUL_MAT`'s or `MUL_MAT_ID`'s scales, a `FLASH_ATTN_EXT`'s
-bias, a `GATED_DELTA_NET`'s replay of pending tokens), and the library
+description of any other ggml minor version. ggml 1.3 adds sources to some
+operations. A `MUL_MAT`'s or `MUL_MAT_ID`'s quantization scales (dense F32)
+are read by the emitter: the weight's multiplies the product - an expert's
+scale picked by each route's expert, as GGML's `GET_ROWS` of it - and the
+input's, which cancels, is left out. Their precisions (`ggml_prec_set_acc`,
+`ggml_prec_set_src`) choose the product (`MulMatProducts.h`): each product
+the lowering can compute states the ggml_prec ranks it converts its
+activations and its result to - f32 rows (`F32`), many rows by an f16 weight
+scaled into f16 and back (`ScaledF16`: nothing overflows, but values far below
+a row's largest lose their precision, f16's range row by row), an encoder's
+rows and result in f16 or bf16 (`F16`, `BF16`, an f16 weight narrowed to bf16
+for the latter), rows quantized to Q8_1 (`Q8`) - and a node takes the fastest product
+of its weight that keeps both precisions. The backend admits a node and the
+lowering picks its product by that one table (an f32 product by an f16
+weight of rows that may be many widens the weight before the runtime's
+product, which would otherwise scale them into f16; a decode step's few
+rows read the f16 weight as stored, in f32); a
+node no product keeps (activations kept above Q8 by a quantized weight) or
+with a precision GGML does not define is left to ggml-hip. No lowering reads a
+`FLASH_ATTN_EXT`'s
+bias or a `GATED_DELTA_NET`'s replay of pending tokens, and the library
 refuses a node that has one.
 
 llama.cpp, from the AMD-Ecosystem fork's `ggml-hipep` branch, finds the
@@ -238,7 +256,14 @@ caches from attention over a single cache.
    threads; early, `hipep_backend_prepare`), and each code in a JITDylib of
    its own linking against it (`LlvmIrJit::createSharingRuntime`: a code's
    load is its own bitcode's compile, without an optimizing code generator -
-   host code that hands tensors to kernels - not the runtime's again), and run
+   host code that hands tensors to kernels - not the runtime's again). As a
+   split of a graph without state (an encoder's) is found or compiled, a
+   background product of each hipBLASLt type its products by dense weights
+   run - the products the lowering picks by their precisions
+   (`MulMatProducts.h`): f16 or bf16, or f32 for a weight widened - loads
+   hipBLASLt's kernels for it (`BlasWarmup.cpp`), which hipBLASLt would
+   otherwise load in the encoder's first product of the type; closing the
+   library waits for them. The code is run
    through the artifact ABI (`inference_init`, `inference_compute`, the output
    allocator) on the split's tensors where ggml put them - inputs read in
    place, outputs written to their tensors' memory (first to a buffer of the
@@ -373,6 +398,26 @@ Built with `HIPDNN_EP_BUILD_GGML`, where hip-ep keeps the like of it:
 
 ## The hip operations it lowers to
 
+GGML's product by a dense f32, f16 or bf16 weight is `hip.matmul` by the
+weight as stored - an f16 or bf16 one widened by the product - marked
+`constant_b` when the split marks the weight a weight of the model
+(`ggml.model_weight`). Such a product, and any of a half-precision B by f32
+rows, takes `wrap_dense_weight_matmul`; every other `hip.matmul` takes
+hipBLASLt as before. A decode step's few rows read each matrix as stored
+(`hip_ggml_gemv`, a matrix a batch), a prompt's rows by a matrix of at most 8
+outputs one kernel that reads the rows in order (`hip_ggml_narrow_matmul`),
+many rows by an f16 weight hipBLASLt's f16 product of rows scaled into f16's
+range, and the rest hipBLASLt, a half-precision weight widened into the
+runtime's scratch first. A constant f32 weight is read by the GEMV as a bf16
+copy only when every value of it is a bf16 value (`hip_ggml_narrow_exact`
+checks once), so that the copy holds the same values: GGUF's f32 matrices
+converted from bf16 checkpoints are, a weight that needs f32 is read as f32.
+`HIPDNN_EP_GGML_NARROW_WEIGHT_MB` is the memory all copies may take together
+(default 512; 0 turns them off). A copy is made again when the weight is in
+another allocation, and an operation whose code runs on several weights in
+turn stops making them. A weight rewritten in place is not noticed: turn the
+copies off for that.
+
 `convert-ggml-to-hip` emits `hip` IR only. Besides hip-ep's element-wise,
 `rms_norm`, `rope`, `gather`, `cast`, `swiglu`, `matmul`, `top_k` and
 `scatter_nd` (a cache's new rows), the ggml splits use these, defined with the
@@ -395,9 +440,9 @@ kernels (`lib/Runtime/Kernels/hip/kquant`, `token_major_gqa`,
 | `hip.kquant_mul_mat_id_q8_1` | each route by its expert's matrix (MUL_MAT_ID; MMQ over expert-sorted rows for a prompt), with the expert's bias (ADD_ID) |
 | `hip.kquant_mul_mat_id_swiglu_q8_1` | the experts' gate and up projections, their biases and their SwiGLU, SWIGLU_OAI or GEGLU; the gate and up rows of one fused gate-up weight too |
 | `hip.kquant_mul_mat_id_weighted_sum_q8_1` | the experts' down projections and biases summed by the routes' weights, plus a shared expert's output - or its down projection (Q8_0), made here |
-| `hip.row_program` | a chain of row-wise ops - RMS norms, products by weight vectors and scalars, sums of rows, F32 and Q8_1 stores - in one launch, the rows in registers throughout |
-| `hip.prefetch` | a projection's leading weights read into the last-level cache on a side stream while latency-bound work runs (memref form, `hip-ggml-weight-prefetch`) |
-| `hip.token_major_gqa` | grouped-query attention over a token-major F16 KV cache under an additive mask, with attention sinks, its values the cache's or the keys' first columns (llama.cpp's tile kernel) |
+| `hip.row_program` | a chain of row-wise ops - RMS and mean-centred norms, products by weight vectors and scalars, sums of rows, GELU, minima and maxima by scalars (clamps), F32, F16 and Q8_1 stores, F32 or F16 rows read - in one launch, the rows in registers throughout |
+| `hip.prefetch` | a projection's leading weights read into the last-level cache on a side stream while latency-bound work runs (read-only buffer from GGML conversion) |
+| `hip.token_major_gqa` | grouped-query attention over a token-major F16 KV cache under an additive mask, with attention sinks, its values the cache's or the keys' first columns (the matrix-core kernel for prompts and for a decode step of many query heads a key head, its keys split over blocks; a streaming decode kernel for other decode steps of keys and values of one width - blocks of contiguous cache rows of every KV head, read a stage ahead, stages the mask hides skipped; llama.cpp's tile kernel for the rest) |
 | `hip.set_rows` | rows written into a cache or state at row indices, rounded to its type as they are written, and rotated first when a RoPE's only reader is the write (a key cache's update); a state written twice in one step is written in place, and rows gathered from a range of its columns are gathered whole, so no step copies a state |
 | `hip.head_norm_rope` | each attention head of a row RMS-normalized, rotated as `hip.rope` rotates it and scaled, in one pass (a query's preparation for attention) |
 | `hip.ssm_scan` | a Mamba-2 layer's selective state-space scan (GGML's SSM_SCAN, one decay a head): the outputs, then each sequence's final state (or the states over the cache they were read from), with D x and dt's bias added on the way |
@@ -407,7 +452,6 @@ kernels (`lib/Runtime/Kernels/hip/kquant`, `token_major_gqa`,
 | `hip.select_top_k` | each row's k largest, in no order (GGML's TOP_K of more picks than one pass of `hip.top_k` takes), by a radix selection |
 | `hip.top_k_mask` | the mask of the cells a sparse attention's picks keep - picks or picks of blocks, those of a score of minus infinity dropped, extra cells - minus infinity elsewhere |
 | `hip.moe_route` | a mixture of experts' routing - a softmax or a biased sigmoid gate, top-k and weights - in one kernel (QMoE's routing, in llama.cpp's forms) |
-| `hip.ggml_dense_matmul` | F32 rows by one dense f32, f16 or bf16 matrix: a decode step's few rows read it as stored (`hip_ggml_gemv`), a prompt's by a matrix of at most 8 outputs in one kernel that reads the rows in order (`hip_ggml_narrow_matmul`), wider ones by hipBLASLt, the weight widened first |
 | `hip.strided_gather` | a strided read of a buffer made dense, offset and strides at run time: a view no slice of its storage is |
 | `hip.gated_delta_net_ggml` | GGML's gated delta recurrence, including chunked prompt evaluation and state snapshots |
 | `hip.gated_delta_net_ggml_cache` | the recurrence with state snapshots written directly into recurrent-cache slots |
@@ -443,7 +487,26 @@ rows, and an op joins the earliest program of its rows at which all it reads
 is there, so work only moves earlier; a sandwich-norm block's post-norms,
 residual adds, layer scale and the next norm's quantization become one launch.
 
-On the pooled memref IR, `hip-ggml-weight-prefetch` reads the next dense
+An encoder's products by f16 weights - a graph without state, its rows dynamic
+or at least 64 - are f16 products where their precisions allow one
+(`MulMatProducts.h`; BF16 accumulation asks for more range than f16's and
+takes a bf16 product, the weight narrowed to bf16, as ggml-hip computes it):
+the rows are
+narrowed to f16 and the product, hipBLASLt's f16 GEMM, is widened back. Those
+conversions join the row programs around the product: the norm, bias or GELU
+before it stores f16 rows, and the bias, GELU or residual add after it reads
+the f16 product; an f16 product reshaped and narrowed again (attention's keys
+and values) is the f16 product reshaped. A clamp (Gemma 4's clippable
+projections clamp each product's operand and result) is a minimum and a
+maximum by scalars in the same programs, and repeats of an elementwise op of
+the same rows by the same values (one norm's rows clamped alike for the
+query, key and value products) are computed once. Layer norms and GELU, and
+widths not a multiple of 32, join a program only next to such a conversion,
+directly or through a few elementwise ops (a GELU between clamps), so a
+decoder's row programs are as before.
+
+At the end of `convert-ggml-to-hip`, the scheduler inserts a read-only
+`bufferization.to_buffer` for each eligible weight and a prefetch of the next dense
 projection's leading weights into the last-level cache on a side stream after
 each streaming op, as many as the latency-bound kernels before the projection
 should take to run (`hip.prefetch`; `HIPDNN_EP_PREFETCH_SCALE` scales the
@@ -484,6 +547,10 @@ scan packs after its rows, read as heads), a slice of the root's elements;
 otherwise (windows that overlap, a transposing read) `hip.strided_gather`
 copies its elements. A start or extent that varies with the request is read
 off the input that carries its symbol.
+
+For a sparse `TOP_K_MASK`, `hip.token_major_gqa` takes an optional `visible`
+bound (picks times block size plus extra cells). Eligible one- and two-token
+decode tiles gather only the visible keys and values.
 
 ## Checking it
 

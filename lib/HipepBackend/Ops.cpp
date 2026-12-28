@@ -74,9 +74,10 @@ packedMatmulRefusal(const hipep_backend_split_desc &desc,
   const auto block = mlir::hip::getBlockEncoding(encoding);
   mlir::hip::PackedMatmulOperands operands;
   operands.encoding = encoding;
-  // GGML_OP_MUL_MAT: op_params[0] is the precision (GGML_PREC_DEFAULT = 0),
-  // op_params[1] the hint.
-  operands.defaultPrecision = node.op_params[0] == 0;
+  // GGML_OP_MUL_MAT: op_params[0] is the accumulation's precision,
+  // op_params[1] the hint and op_params[3] the activations' precision.
+  operands.accumulation = node.op_params[0];
+  operands.activationPrecision = node.op_params[3];
   operands.hint = node.op_params[1];
   llvm::copy(weight.ne, operands.weight.begin());
   llvm::copy(activations.ne, operands.activations.begin());
@@ -238,13 +239,29 @@ bool supports(const hipep_backend_split_desc &desc,
          indices.ne[3] != 1))
       return false;
   }
-  // Sources ggml 1.3 adds, which no lowering reads: a product's scales
-  // (ggml_mul_mat_ext, ggml_mul_mat_id_ext), an attention's bias
+  // A product's quantization scales (ggml_mul_mat_ext, ggml_mul_mat_id_ext):
+  // F32 and dense, which the emitter multiplies the product by (the weight's)
+  // or leaves out (the input's, which cancels).
+  if (op == "MUL_MAT" || op == "MUL_MAT_ID") {
+    for (int i = op == "MUL_MAT" ? 2 : 3; i < (op == "MUL_MAT" ? 4 : 5); ++i) {
+      if (node.src[i] < 0 || static_cast<size_t>(node.src[i]) >= desc.n_tensors)
+        continue;
+      const hipep_backend_tensor_desc &scale =
+          tensorAt(desc, static_cast<size_t>(node.src[i]));
+      if (hip::ggml::typeName(scale.type).value_or("") != "f32" ||
+          scale.nb[0] != 4 ||
+          scale.nb[1] != static_cast<uint64_t>(scale.ne[0]) * 4) {
+        logRefusal(node, "a scale that is not dense F32");
+        return false;
+      }
+    }
+  }
+  // Sources ggml 1.3 adds, which no lowering reads: an attention's bias
   // (ggml_flash_attn_ext_set_bias) and a gated delta rule's replay of pending
   // tokens (ggml_gated_delta_net_ext).
   static const std::map<std::string, int> kFirstUnreadSource = {
-      {"MUL_MAT", 2},
-      {"MUL_MAT_ID", 3},
+      {"MUL_MAT", 4},
+      {"MUL_MAT_ID", 5},
       {"FLASH_ATTN_EXT", 6},
       {"GATED_DELTA_NET", 6},
   };
@@ -259,12 +276,23 @@ bool supports(const hipep_backend_split_desc &desc,
   // Only GGML's zero padding: the circular one wraps around.
   if (op == "PAD" && node.op_params[8] != 0)
     return false;
-  // The HIP lowering takes no MUL_MAT with another precision or a hint
-  // (MulMatToHip), whatever its weight.
-  if (op == "MUL_MAT") {
+  // The precisions and hint the HIP lowering takes: a product it can compute
+  // keeping what they ask for (MulMatProducts.h, the table the lowering
+  // picks its product by).
+  if ((op == "MUL_MAT" || op == "MUL_MAT_ID") && node.src[0] >= 0 &&
+      static_cast<size_t>(node.src[0]) < desc.n_tensors) {
+    using mlir::hip::MulMatWeight;
+    const std::string weight =
+        hip::ggml::typeName(
+            tensorAt(desc, static_cast<size_t>(node.src[0])).type)
+            .value_or("");
+    const MulMatWeight kind = weight == "f32"    ? MulMatWeight::F32
+                              : weight == "f16"  ? MulMatWeight::F16
+                              : weight == "bf16" ? MulMatWeight::BF16
+                                                 : MulMatWeight::Quantized;
     if (std::optional<llvm::StringRef> reason =
-            mlir::hip::mulMatParameterRefusal(node.op_params[0] == 0,
-                                              node.op_params[1])) {
+            mlir::hip::mulMatRefusal(kind, node.op_params[0], node.op_params[3],
+                                     op == "MUL_MAT" ? node.op_params[1] : 0)) {
       logRefusal(node, *reason);
       return false;
     }

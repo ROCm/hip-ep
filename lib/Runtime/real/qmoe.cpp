@@ -557,7 +557,7 @@ static int hipdnn_ep_qmoe_run(
       }
       if (fc1_zero_points) {
         fc1_pre_zp_u8 = hipdnn_ep_real::lookup_or_unpack_zp_u8(
-            *zpc, stream, fc1_zero_points,
+            *zpc, state, stream, fc1_zero_points,
             static_cast<int>(num_experts * fusion_inter),
             static_cast<int>(k_blocks_fc1));
         if (!fc1_pre_zp_u8) {
@@ -567,7 +567,7 @@ static int hipdnn_ep_qmoe_run(
       }
       if (fc2_zero_points) {
         fc2_pre_zp_u8 = hipdnn_ep_real::lookup_or_unpack_zp_u8(
-            *zpc, stream, fc2_zero_points,
+            *zpc, state, stream, fc2_zero_points,
             static_cast<int>(num_experts * hidden_size),
             static_cast<int>(k_blocks_fc2));
         if (!fc2_pre_zp_u8) {
@@ -730,5 +730,8 @@ int wrap_qmoe(RuntimeState *state, const void *input, const void *router_probs,
       activation_beta, swiglu_limit, normalize_routing_weights, elem_size,
       correction_bias, routing_type, routed_scaling_factor, routing_norm_eps,
       hook);
+  if (hook) {
+    qmoe_expert_cache_release(state);
+  }
   return offload ? flagFailure(state, rc) : rc;
 }

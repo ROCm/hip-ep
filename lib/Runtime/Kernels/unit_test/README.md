@@ -221,6 +221,7 @@ unit_test/
   cast/Xfp32_Yfp64/
   div/Xbf16_Wbf16_Ybf16/
   elementwise_binary/Xfp64_Wfp64_Yfp64/
+  rope/Xfp16_Wfp16_Yfp16/
   group_norm/X{fp16,bf16,fp32,fp64}_W<same>_Y<same>/
   conv/Xfp16_Wfp16_Yfp16/
   winograd_conv/Xfp16_Wfp16_Yfp16/

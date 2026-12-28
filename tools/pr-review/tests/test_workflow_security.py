@@ -2,7 +2,7 @@
 # Copyright (C) 2026 Advanced Micro Devices, Inc. All rights reserved.
 # Licensed under the MIT License.
 #
-"""Guardrails for the pull request comment and transform review workflows.
+"""Guardrails for the pull request comment and generic compiler pass review workflows.
 
 pr-merge-facts.yml and pr-policy-reminder.yml run from the default branch with a
 write-scoped job token, triggered through `workflow_run` by pr-event.yml, which runs
@@ -25,6 +25,8 @@ EVENT_WORKFLOW = WORKFLOWS / "pr-event.yml"
 REMINDER_WORKFLOW = WORKFLOWS / "pr-policy-reminder.yml"
 TRANSFORM_EVENT = WORKFLOWS / "transform-review-event.yml"
 TRANSFORM_WRITER = WORKFLOWS / "transform-review.yml"
+APPROVAL_WRITER = WORKFLOWS / "approval-current.yml"
+APPROVAL_SCRIPT = WORKFLOWS.parents[1] / "tools" / "pr-review" / "approval-current.js"
 
 # Context values an author controls. They must never be spliced into shell text.
 UNTRUSTED_EXPRESSION = re.compile(
@@ -127,6 +129,7 @@ def test_self_test_workflow_is_unprivileged_and_runs_the_pr_own_files():
     paths = triggers["pull_request"]["paths"]
     assert "tools/pr-review/**" in paths
     assert ".github/workflows/pr-merge-facts.yml" in paths
+    assert ".github/CODEOWNERS" in paths
     # It must not post, comment, or review.
     assert "createComment" not in text and "gh pr " not in text
 
@@ -220,12 +223,62 @@ def test_transform_writer_only_runs_default_branch_code_with_status_write():
     assert re.fullmatch(r"actions/checkout@[0-9a-f]{40}", checkout["uses"])
     assert checkout["with"]["ref"] == "${{ github.sha }}"
     assert checkout["with"]["persist-credentials"] is False
+    assert checkout["with"]["sparse-checkout-cone-mode"] is False
+    assert set(checkout["with"]["sparse-checkout"].splitlines()) == {
+        "/tools/pr-review/",
+        "/.github/CODEOWNERS",
+    }
     assert re.fullmatch(r"actions/github-script@[0-9a-f]{40}", writer["uses"])
     script = writer["with"]["script"]
     assert "require('./tools/pr-review/transform-review.js')" in script
+    assert "report(github, context, core)" in script
     assert "${{" not in script
     text = TRANSFORM_WRITER.read_text(encoding="utf-8")
     assert "secrets." not in text and "download-artifact" not in text
+
+
+def test_approval_writer_only_runs_default_branch_code():
+    # It may dismiss reviews, so it must never run or check out PR content.
+    data = _load(APPROVAL_WRITER)
+    assert data["on"] == {
+        "workflow_run": {
+            "workflows": [_load(TRANSFORM_EVENT)["name"]],
+            "types": ["completed"],
+        }
+    }
+    assert data["permissions"] == {}
+    assert set(data["jobs"]) == {"evaluate"}
+    job = data["jobs"]["evaluate"]
+    assert job["permissions"] == {
+        "contents": "read",
+        "pull-requests": "write",
+        "statuses": "write",
+    }
+    checkout, writer = job["steps"]
+    assert re.fullmatch(r"actions/checkout@[0-9a-f]{40}", checkout["uses"])
+    assert checkout["with"]["ref"] == "${{ github.sha }}"
+    assert checkout["with"]["persist-credentials"] is False
+    assert checkout["with"]["sparse-checkout-cone-mode"] is False
+    assert set(checkout["with"]["sparse-checkout"].splitlines()) == {
+        "/tools/pr-review/"
+    }
+    assert re.fullmatch(r"actions/github-script@[0-9a-f]{40}", writer["uses"])
+    script = writer["with"]["script"]
+    assert "require('./tools/pr-review/approval-current.js')" in script
+    assert "report(github, context, core)" in script
+    assert "${{" not in script
+    text = APPROVAL_WRITER.read_text(encoding="utf-8")
+    assert "secrets." not in text and "download-artifact" not in text
+
+
+def test_approval_script_only_reads_git_objects():
+    # The PR head is fetched into a bare repository and read through merge-tree,
+    # merge-file, diff and cat-file. Nothing may materialize or execute it.
+    text = APPROVAL_SCRIPT.read_text(encoding="utf-8")
+    assert "'--bare'" in text
+    forbidden = r"'(checkout|switch|merge|rebase|pull|apply|am|worktree|submodule|reset|restore)'"
+    assert not re.search(forbidden, text)
+    assert "execFileSync('git'" in text and "exec(" not in text and "shell:" not in text
 
 
 @pytest.mark.parametrize("path", [WORKFLOW, REMINDER_WORKFLOW])

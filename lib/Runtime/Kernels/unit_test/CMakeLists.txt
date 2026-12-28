@@ -242,6 +242,9 @@ foreach(_arch IN LISTS HIP_ARCHITECTURES)
     hipdnn-kernel-ut-elementwise-binary-xfp64-wfp64-yfp64
     elementwise_binary/Xfp64_Wfp64_Yfp64/test_elementwise_binary.cpp)
   add_kernel_package_ut(${_arch}
+    hipdnn-kernel-ut-rope-xfp16-wfp16-yfp16
+    rope/Xfp16_Wfp16_Yfp16/test_rope.cpp)
+  add_kernel_package_ut(${_arch}
     hipdnn-kernel-ut-group-norm-xfp16-wfp16-yfp16
     group_norm/Xfp16_Wfp16_Yfp16/test_group_norm.cpp)
   add_kernel_package_ut(${_arch}

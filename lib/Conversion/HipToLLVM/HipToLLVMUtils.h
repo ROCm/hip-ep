@@ -100,8 +100,15 @@ inline constexpr const char *kWrapInstanceNormalizationQdq =
 inline constexpr const char *kWrapGroupNormQdq = "wrap_group_norm_qdq";
 inline constexpr const char *kWrapBatchNormalizationQdq =
     "wrap_batch_normalization_qdq";
+inline constexpr const char *kWrapPrefetch = "wrap_prefetch";
 inline constexpr const char *kWrapGatedRmsNorm = "wrap_gated_rms_norm";
+inline constexpr const char *kWrapDenseWeightMatmul =
+    "wrap_dense_weight_matmul";
 inline constexpr const char *kWrapEngramGate = "wrap_engram_gate";
+inline constexpr const char *kWrapHyperConnectionPreMixQ8_1 =
+    "wrap_hyper_connection_pre_mix_q8_1";
+inline constexpr const char *kWrapHyperConnectionPostMixNormQ8_1 =
+    "wrap_hyper_connection_post_mix_norm_q8_1";
 inline constexpr const char *kWrapHyperConnectionPreMix =
     "wrap_hyper_connection_pre_mix";
 inline constexpr const char *kWrapHyperConnectionUpPreMix =
@@ -268,6 +275,7 @@ inline constexpr const char *kWrapPool = "wrap_pool";
 // The pool with quantized I/O: the arguments of wrap_pool and the four of
 // appendQdqIoArgs.
 inline constexpr const char *kWrapPoolQdq = "wrap_pool_qdq";
+inline constexpr const char *kWrapPoolTileNhwc = "wrap_pool_tile_nhwc";
 inline constexpr const char *kWrapResize = "wrap_resize";
 inline constexpr const char *kWrapResizeScaled = "wrap_resize_scaled";
 inline constexpr const char *kWrapGridSample = "wrap_grid_sample";

@@ -80,31 +80,89 @@ __device__ bool argmax_take(hip_bfloat16 candidate, hip_bfloat16 best,
                            static_cast<float>(best), select_last);
 }
 
+// Order-independent (value, index) comparator for parallel block reduction.
+// Ties go to the lower index when select_last == 0 and to the higher index
+// when select_last != 0. Empty lanes use index < 0.
 template <typename T>
-__device__ void argmax_row(const T *__restrict__ data,
-                           int64_t *__restrict__ indices, ArgMaxGeom geom,
-                           int64_t row_id, int select_last) {
-  int64_t coords[kMaxRank] = {0};
+__device__ __forceinline__ bool argmax_pair_better(T a, int64_t ia, T b,
+                                                   int64_t ib,
+                                                   int select_last) {
+  if (ib < 0)
+    return ia >= 0;
+  if (ia < 0)
+    return false;
+  if (a != b)
+    return a > b;
+  return select_last ? (ia > ib) : (ia < ib);
+}
+
+template <typename T>
+__device__ __forceinline__ bool argmax_pair_better_float(T a, int64_t ia, T b,
+                                                         int64_t ib,
+                                                         int select_last) {
+  if (ib < 0)
+    return ia >= 0;
+  if (ia < 0)
+    return false;
+  bool an = isnan(a);
+  bool bn = isnan(b);
+  if (an != bn)
+    return an;
+  if (!an && a != b)
+    return a > b;
+  return select_last ? (ia > ib) : (ia < ib);
+}
+
+__device__ __forceinline__ bool argmax_pair_better(float a, int64_t ia, float b,
+                                                   int64_t ib,
+                                                   int select_last) {
+  return argmax_pair_better_float(a, ia, b, ib, select_last);
+}
+
+__device__ __forceinline__ bool argmax_pair_better(double a, int64_t ia,
+                                                   double b, int64_t ib,
+                                                   int select_last) {
+  return argmax_pair_better_float(a, ia, b, ib, select_last);
+}
+
+__device__ __forceinline__ bool argmax_pair_better(__half a, int64_t ia,
+                                                   __half b, int64_t ib,
+                                                   int select_last) {
+  return argmax_pair_better_float(__half2float(a), ia, __half2float(b), ib,
+                                  select_last);
+}
+
+__device__ __forceinline__ bool argmax_pair_better(hip_bfloat16 a, int64_t ia,
+                                                   hip_bfloat16 b, int64_t ib,
+                                                   int select_last) {
+  return argmax_pair_better_float(static_cast<float>(a), ia,
+                                  static_cast<float>(b), ib, select_last);
+}
+
+__device__ __forceinline__ int64_t argmax_row_base(const ArgMaxGeom &geom,
+                                                   int64_t row_id) {
+  int64_t base = 0;
   int64_t rem = row_id;
   for (int64_t d = geom.rank - 1; d >= 0; --d) {
     if (d == geom.axis)
       continue;
     int64_t dim = geom.in_shape[d];
-    coords[d] = (dim > 0) ? (rem % dim) : 0;
+    int64_t coord = (dim > 0) ? (rem % dim) : 0;
     if (dim > 0)
       rem /= dim;
+    base += coord * geom.in_stride[d];
   }
+  return base;
+}
 
-  int64_t base = 0;
-  for (int64_t d = 0; d < geom.rank; ++d) {
-    if (d == geom.axis)
-      continue;
-    base += coords[d] * geom.in_stride[d];
-  }
-
+template <typename T>
+__device__ void argmax_row(const T *__restrict__ data,
+                           int64_t *__restrict__ indices, ArgMaxGeom geom,
+                           int64_t row_id, int select_last) {
   if (geom.axis_size <= 0)
     return;
 
+  int64_t base = argmax_row_base(geom, row_id);
   int64_t best_idx = 0;
   T best = data[base];
   int64_t axis_stride = geom.in_stride[geom.axis];
@@ -129,6 +187,56 @@ __global__ void arg_max_kernel(const T *__restrict__ data,
   argmax_row(data, indices, geom, row_id, select_last);
 }
 
+// One workgroup per output row: splits long reduction axes across threads so
+// small row counts still fill the GPU and last-axis reads stay coalesced.
+template <typename T, int kBlockSize>
+__global__ __launch_bounds__(kBlockSize) void arg_max_block_kernel(
+    const T *__restrict__ data, int64_t *__restrict__ indices, ArgMaxGeom geom,
+    int select_last) {
+  __shared__ T s_val[kBlockSize];
+  __shared__ int64_t s_idx[kBlockSize];
+
+  const int64_t row_id = static_cast<int64_t>(blockIdx.x);
+  const int tid = static_cast<int>(threadIdx.x);
+  const int64_t base = argmax_row_base(geom, row_id);
+  const int64_t axis_stride = geom.in_stride[geom.axis];
+
+  T best{};
+  int64_t best_idx = -1;
+  if (axis_stride == 1) {
+    const T *row_ptr = data + base;
+    for (int64_t i = tid; i < geom.axis_size; i += kBlockSize) {
+      T v = row_ptr[i];
+      if (argmax_pair_better(v, i, best, best_idx, select_last)) {
+        best = v;
+        best_idx = i;
+      }
+    }
+  } else {
+    for (int64_t i = tid; i < geom.axis_size; i += kBlockSize) {
+      T v = data[base + i * axis_stride];
+      if (argmax_pair_better(v, i, best, best_idx, select_last)) {
+        best = v;
+        best_idx = i;
+      }
+    }
+  }
+
+  s_val[tid] = best;
+  s_idx[tid] = best_idx;
+  for (int step = kBlockSize / 2; step > 0; step >>= 1) {
+    __syncthreads();
+    if (tid < step &&
+        argmax_pair_better(s_val[tid + step], s_idx[tid + step], s_val[tid],
+                           s_idx[tid], select_last)) {
+      s_val[tid] = s_val[tid + step];
+      s_idx[tid] = s_idx[tid + step];
+    }
+  }
+  if (tid == 0)
+    indices[row_id] = s_idx[0];
+}
+
 template <typename T>
 static int launch_arg_max(void *stream, const void *data, void *indices,
                           const ArgMaxGeom &geom, int select_last) {
@@ -136,15 +244,35 @@ static int launch_arg_max(void *stream, const void *data, void *indices,
     return 0;
 
   hipStream_t hip_stream = static_cast<hipStream_t>(stream);
-  constexpr int kBlockSize = 256;
-  int grid_size =
-      static_cast<int>((geom.num_rows + kBlockSize - 1) / kBlockSize);
+  constexpr int64_t kBlockMinAxis = 64;
+  constexpr int64_t kBlockMaxRowsStrided = 2048;
+  constexpr int64_t kBlockMaxRowsContigSmallAxis = 1024;
+  constexpr int64_t kBlockContigLargeAxis = 256;
+  const bool contiguous_axis = (geom.in_stride[geom.axis] == 1);
+  const bool use_block =
+      geom.axis_size >= kBlockMinAxis &&
+      (contiguous_axis
+           ? (geom.num_rows <= kBlockMaxRowsContigSmallAxis ||
+              geom.axis_size >= kBlockContigLargeAxis)
+           : (geom.num_rows <= kBlockMaxRowsStrided));
 
   (void)hipGetLastError();
-  hipLaunchKernelGGL(HIP_KERNEL_NAME(arg_max_kernel<T>), dim3(grid_size),
-                     dim3(kBlockSize), 0, hip_stream,
-                     static_cast<const T *>(data),
-                     static_cast<int64_t *>(indices), geom, select_last);
+  if (use_block) {
+    constexpr int kReduceBlockSize = 128;
+    hipLaunchKernelGGL(HIP_KERNEL_NAME(arg_max_block_kernel<T, kReduceBlockSize>),
+                       dim3(static_cast<unsigned>(geom.num_rows)),
+                       dim3(kReduceBlockSize), 0, hip_stream,
+                       static_cast<const T *>(data),
+                       static_cast<int64_t *>(indices), geom, select_last);
+  } else {
+    constexpr int kBlockSize = 256;
+    int grid_size =
+        static_cast<int>((geom.num_rows + kBlockSize - 1) / kBlockSize);
+    hipLaunchKernelGGL(HIP_KERNEL_NAME(arg_max_kernel<T>), dim3(grid_size),
+                       dim3(kBlockSize), 0, hip_stream,
+                       static_cast<const T *>(data),
+                       static_cast<int64_t *>(indices), geom, select_last);
+  }
 
   hipError_t err = hipGetLastError();
   if (err != hipSuccess) {

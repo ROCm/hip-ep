@@ -157,3 +157,21 @@ func.func @layer_norm_suffix_scale(%ctx: !hip.context, %x: tensor<2x3x4xf32>,
       : tensor<2x3x4xf32>
   return %r : tensor<2x3x4xf32>
 }
+
+// -----
+
+// An f16 skip_rms_norm with an f32 gamma (the runtime's mixed entry) has no
+// single-element-type TOSA form, so it is not converted.
+func.func @skip_rms_norm_f32_gamma(%ctx: !hip.context, %x: tensor<2x4xf16>,
+                                   %skip: tensor<2x4xf16>,
+                                   %gamma: tensor<4xf32>,
+                                   %init: tensor<2x4xf16>) -> tensor<2x4xf16>
+    attributes {rock.kernel} {
+  // expected-error @+1 {{failed to legalize operation 'hip.skip_rms_norm'}}
+  %r = hip.skip_rms_norm(%ctx)
+      ins(%x, %skip, %gamma : tensor<2x4xf16>, tensor<2x4xf16>, tensor<4xf32>)
+      outs(%init : tensor<2x4xf16>)
+      {epsilon = 1.000000e-05 : f32}
+      : tensor<2x4xf16>
+  return %r : tensor<2x4xf16>
+}
