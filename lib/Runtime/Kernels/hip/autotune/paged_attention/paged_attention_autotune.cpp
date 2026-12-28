@@ -4,8 +4,12 @@
  */
 #include <hip/hip_runtime.h>
 #include "paged_attention_autotune.h"
+#include "paged_attention_runtime_key.h"
 #include "paged_attention_autotune_generated.h"
 #include <cstdio>
+#include <cstdlib>
+#include <limits>
+#include <vector>
 #include <map>
 #include <set>
 extern "C" const unsigned char* const kPagedAttentionLutBlobs[];
@@ -14,7 +18,26 @@ extern "C" const size_t kPagedAttentionLutBlobCount;
 namespace hipdnn_ep {
 namespace {
 namespace fbs=hipdnn_ep::paged_attention_autotune::fbs;
-struct Loaded { std::map<std::string,GqaPagedConfig> configs; std::string status="absent"; size_t points=0; };
+struct RuntimePoint {
+ detail::PagedRuntimeLookupShape shape;
+ GqaPagedConfig config;
+ std::string key;
+};
+struct Loaded {
+ std::map<std::string,GqaPagedConfig> configs;
+ std::vector<RuntimePoint> runtime_points;
+ std::string status="absent";
+ size_t points=0;
+};
+void logResolution(const std::string& query,const char* source,
+    const std::string& measured,const GqaPagedConfig& c) {
+ static const bool enabled=[] {
+  const char* value=std::getenv("HIPDNN_PAGED_ATTENTION_LUT_LOG");
+  return value&&std::strcmp(value,"0")&&*value;
+ }();
+ if(enabled)std::printf("[paged-lut-resolve] source=%s query=%s measured=%s splits=%d bkv=%d hb=%d qw=%d mt=%d nd=%d\n",
+     source,query.c_str(),measured.c_str(),c.splits,c.bkv,c.hb,c.qw,c.mt,c.nd);
+}
 bool equal(const flatbuffers::String* s,const char* value){return s&&s->str()==value;}
 Loaded load() {
  Loaded out;int device=0;hipDeviceProp_t props{};
@@ -50,7 +73,13 @@ Loaded load() {
   if(duplicate){out.status="duplicate-key";continue;}
   if(invalid_alias){out.status="invalid-runtime-key";continue;}
   out.points=native_shapes.size();
-  out.configs=std::move(configs);out.status="compatible";break;
+  out.configs=std::move(configs);
+  for(const auto& item:out.configs) {
+   detail::PagedRuntimeLookupShape shape;
+   if(detail::pagedParseRuntimeLookupKey(item.first.c_str(),shape))
+    out.runtime_points.push_back({shape,item.second,item.first});
+  }
+  out.status="compatible";break;
  }
  std::printf("[paged-lut] arch=%s status=%s points=%zu keys=%zu schema=2 abi=paged_fp16_pshd_v2 layout=PSHD dtype=Fp16\n",arch.c_str(),out.status.c_str(),out.points,out.configs.size());
  return out;
@@ -59,8 +88,37 @@ Loaded load() {
 PagedAttentionResult resolvePagedAttention(const hip_paged_attention_f16_desc& d,const std::string& shape) {
  static const Loaded table=load();
  const auto it=table.configs.find(shape);
- if(it!=table.configs.end()&&gqa_paged_config_valid(d,it->second))return {it->second,"lookup:exact"};
- return {gqa_paged_default(d),it==table.configs.end()?"fallback:"+table.status:"fallback:invalid-config"};
+ if(it!=table.configs.end()) {
+  if(gqa_paged_config_valid(d,it->second)) {
+   logResolution(shape,"lookup:exact",it->first,it->second);
+   return {it->second,"lookup:exact"};
+  }
+  const auto fallback=gqa_paged_default(d);
+  logResolution(shape,"fallback:invalid-config",it->first,fallback);
+  return {fallback,"fallback:invalid-config"};
+ }
+ detail::PagedRuntimeLookupShape query;
+ if(detail::pagedParseRuntimeLookupKey(shape.c_str(),query)) {
+  const RuntimePoint* best=nullptr;
+  double best_distance=std::numeric_limits<double>::infinity();
+  double best_capacity=std::numeric_limits<double>::infinity();
+  for(const auto& point:table.runtime_points) {
+   double distance=0,capacity=0;
+   if(!detail::pagedRuntimeNearestDistance(query,point.shape,distance,capacity)||
+      !gqa_paged_config_valid(d,point.config))continue;
+   if(distance<best_distance || (distance==best_distance&&capacity<best_capacity)) {
+    best=&point;best_distance=distance;best_capacity=capacity;
+   }
+  }
+  if(best) {
+   logResolution(shape,"lookup:nearest",best->key,best->config);
+   return {best->config,"lookup:nearest"};
+  }
+ }
+ const auto fallback=gqa_paged_default(d);
+ const std::string source="fallback:"+table.status;
+ logResolution(shape,source.c_str(),"none",fallback);
+ return {fallback,source};
 }
 int preparePagedAttention(void* stream,const hip_paged_attention_f16_desc& d,
     void* workspace,size_t bytes,const std::string& shape,bool online_only,PagedAttentionResult* result) {

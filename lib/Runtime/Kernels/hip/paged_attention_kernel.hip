@@ -87,6 +87,8 @@ int layout(const hip_paged_attention_f16_desc &d, Layout &l, bool prepare_query 
   if (prefill_slices > 1 &&
       !mul(size_t(d.tokens)*d.num_heads*size_t(prefill_slices), size_t(d.head_dim+2)*sizeof(float), partial_bytes))
     return HIP_PAGED_ATTENTION_INVALID_ARGUMENT;
+  // Wide-head fallback heads keep FP32 key-range partials for few-row calls.
+  if (!fast) partial_bytes = std::max(partial_bytes, paged_attention_wide::partial_bytes(d));
   if (!region(partial_bytes, cursor, l.partial) || !region(0, cursor, ignored))
     return HIP_PAGED_ATTENTION_INVALID_ARGUMENT;
   l.bytes = cursor;
@@ -129,57 +131,201 @@ int storage(const hip_paged_attention_f16_desc &d, const Layout &l, void *worksp
   return HIP_PAGED_ATTENTION_SUCCESS;
 }
 
-__device__ __forceinline__ void validate_metadata_body(hip_paged_attention_f16_desc d, int32_t *post, int32_t *status) {
-  if (threadIdx.x || blockIdx.x) return;
-  *status=0;
-  if (d.cum[0]!=0 || d.cum[d.batch]!=d.tokens) { *status=HIP_PAGED_ATTENTION_BAD_CUM; return; }
+// Serial reference validator. Returns the device status code; writes post[]
+// only when post is non-null, in exactly the original order/extent.
+__device__ int serial_validate(const hip_paged_attention_f16_desc &d, int32_t *post) {
+  if (d.cum[0]!=0 || d.cum[d.batch]!=d.tokens) return HIP_PAGED_ATTENTION_BAD_CUM;
   for (int b=0;b<d.batch;++b) {
     const int begin=d.cum[b], end=d.cum[b+1], past=d.past_seqlens[b];
-    if (begin<0 || end<begin || end>d.tokens) { *status=HIP_PAGED_ATTENTION_BAD_CUM; return; }
-    if (past<0) { *status=HIP_PAGED_ATTENTION_BAD_PAST; return; }
+    if (begin<0 || end<begin || end>d.tokens) return HIP_PAGED_ATTENTION_BAD_CUM;
+    if (past<0) return HIP_PAGED_ATTENTION_BAD_PAST;
     const int q=end-begin;
-    if (d.phase==HIP_PAGED_ATTENTION_DECODE && q>1) { *status=HIP_PAGED_ATTENTION_BAD_DECODE_LENGTH; return; }
-    if (past>INT32_MAX-q) { *status=HIP_PAGED_ATTENTION_POST_OVERFLOW; return; }
-    const int len=past+q; post[b]=len;
+    if (d.phase==HIP_PAGED_ATTENTION_DECODE && q>1) return HIP_PAGED_ATTENTION_BAD_DECODE_LENGTH;
+    if (past>INT32_MAX-q) return HIP_PAGED_ATTENTION_POST_OVERFLOW;
+    const int len=past+q; if (post) post[b]=len;
     const int pages=len ? (len-1)/d.page_size+1 : 0;
-    if (pages>d.table_columns) { *status=HIP_PAGED_ATTENTION_TABLE_TOO_SMALL; return; }
+    if (pages>d.table_columns) return HIP_PAGED_ATTENTION_TABLE_TOO_SMALL;
     if (!q) continue;
-    if (d.do_rotary && len>d.max_position) { *status=HIP_PAGED_ATTENTION_BAD_POSITION; return; }
+    if (d.do_rotary && len>d.max_position) return HIP_PAGED_ATTENTION_BAD_POSITION;
     for (int j=0;j<pages;++j) {
       const int p=d.block_table[size_t(b)*d.table_columns+j];
-      if (p<0 || p>=d.num_pages) { *status=HIP_PAGED_ATTENTION_BAD_PAGE; return; }
+      if (p<0 || p>=d.num_pages) return HIP_PAGED_ATTENTION_BAD_PAGE;
     }
   }
-  // Detect overlapping new-write slots without scanning the physical pool.
-  // Read sharing is legal; ownership/COW of historical readers is caller-owned.
+  return 0;
+}
+
+// Detect overlapping new-write slots without scanning the physical pool.
+// Read sharing is legal; ownership/COW of historical readers is caller-owned.
+// Precondition: serial checks passed (all lengths/pages valid).
+__device__ int serial_conflict(const hip_paged_attention_f16_desc &d) {
   for (int b=0;b<d.batch;++b) {
     if (d.cum[b]==d.cum[b+1]) continue;
-    for (int j=d.past_seqlens[b]/d.page_size;j<=(post[b]-1)/d.page_size;++j) {
+    const int post_b=d.past_seqlens[b]+(d.cum[b+1]-d.cum[b]);
+    for (int j=d.past_seqlens[b]/d.page_size;j<=(post_b-1)/d.page_size;++j) {
       const int lo=max(0,d.past_seqlens[b]-j*d.page_size);
-      const int hi=min(d.page_size,post[b]-j*d.page_size);
+      const int hi=min(d.page_size,post_b-j*d.page_size);
       const int page=d.block_table[size_t(b)*d.table_columns+j];
       for (int c=0;c<=b;++c) {
         if (d.cum[c]==d.cum[c+1]) continue;
-        for (int k=d.past_seqlens[c]/d.page_size;k<=(post[c]-1)/d.page_size;++k) {
+        const int post_c=d.past_seqlens[c]+(d.cum[c+1]-d.cum[c]);
+        for (int k=d.past_seqlens[c]/d.page_size;k<=(post_c-1)/d.page_size;++k) {
           if (c==b && k>=j) break;
           if (page==d.block_table[size_t(c)*d.table_columns+k] &&
-              max(lo,max(0,d.past_seqlens[c]-k*d.page_size)) < min(hi,min(d.page_size,post[c]-k*d.page_size))) {
-            *status=HIP_PAGED_ATTENTION_WRITE_CONFLICT; return;
-          }
+              max(lo,max(0,d.past_seqlens[c]-k*d.page_size)) < min(hi,min(d.page_size,post_c-k*d.page_size)))
+            return HIP_PAGED_ATTENTION_WRITE_CONFLICT;
         }
       }
     }
   }
+  return 0;
+}
+
+constexpr int kValidateThreads = 256;
+constexpr int kValidateBatchCap = 256;
+constexpr int kValidateSlotCap = 1024;
+constexpr unsigned kFusedAppendBlocks = 128;
+struct ValidateShared {
+  int first, conflict;
+  int err[kValidateBatchCap], len[kValidateBatchCap], past[kValidateBatchCap];
+  int ppref[kValidateBatchCap+1], spref[kValidateBatchCap+1];
+  int page[kValidateSlotCap];
+  int2 span[kValidateSlotCap];
+};
+
+// Largest b in [0,batch) with pref[b] <= i (pref non-decreasing, pref[0]=0).
+__device__ __forceinline__ int find_batch(const int *pref, int batch, int i) {
+  int lo=0, hi=batch-1;
+  while (lo<hi) { const int mid=(lo+hi+1)>>1; if (pref[mid]<=i) lo=mid; else hi=mid-1; }
+  return lo;
+}
+
+// Block-cooperative validator: every thread of the block must call it. The
+// result is bit-identical to the serial validator: the lowest failing batch
+// reports its first failing check (cum, past, decode length, overflow, table,
+// position, page); otherwise WRITE_CONFLICT if any pair of new-write slots
+// overlaps, else 0. When publish is set, post[] is written over the same
+// extent as the serial code and *status receives the code.
+__device__ int validate_block(const hip_paged_attention_f16_desc &d, int32_t *post,
+                              int32_t *status, bool publish, ValidateShared &s) {
+  const int tid=threadIdx.x, nt=blockDim.x;
+  if (d.cum[0]!=0 || d.cum[d.batch]!=d.tokens) {
+    if (publish && !tid) *status=HIP_PAGED_ATTENTION_BAD_CUM;
+    return HIP_PAGED_ATTENTION_BAD_CUM;
+  }
+  if (d.batch>kValidateBatchCap || d.table_columns>INT32_MAX/kValidateBatchCap) {
+    __syncthreads();
+    if (!tid) {
+      int code=serial_validate(d, publish ? post : nullptr);
+      if (!code) code=serial_conflict(d);
+      if (publish) *status=code;
+      s.first=code;
+    }
+    __syncthreads();
+    return s.first;
+  }
+  if (!tid) { s.first=INT32_MAX; s.conflict=0; s.ppref[0]=0; s.spref[0]=0; }
+  __syncthreads();
+  const int ps=d.page_size;
+  for (int b=tid;b<d.batch;b+=nt) {
+    const int begin=d.cum[b], end=d.cum[b+1], past=d.past_seqlens[b];
+    int err=0, len=0, pages=0, slots=0;
+    if (begin<0 || end<begin || end>d.tokens) err=HIP_PAGED_ATTENTION_BAD_CUM;
+    else if (past<0) err=HIP_PAGED_ATTENTION_BAD_PAST;
+    else {
+      const int q=end-begin;
+      if (d.phase==HIP_PAGED_ATTENTION_DECODE && q>1) err=HIP_PAGED_ATTENTION_BAD_DECODE_LENGTH;
+      else if (past>INT32_MAX-q) err=HIP_PAGED_ATTENTION_POST_OVERFLOW;
+      else {
+        len=past+q;
+        const int need=len ? (len-1)/ps+1 : 0;
+        if (need>d.table_columns) err=HIP_PAGED_ATTENTION_TABLE_TOO_SMALL;
+        else if (q && d.do_rotary && len>d.max_position) err=HIP_PAGED_ATTENTION_BAD_POSITION;
+        else if (q) { pages=need; slots=(len-1)/ps-past/ps+1; }
+      }
+    }
+    s.err[b]=err; s.len[b]=len; s.past[b]=past;
+    s.ppref[b+1]=pages; s.spref[b+1]=slots;
+    if (err) atomicMin(&s.first,b);
+  }
+  __syncthreads();
+  if (d.batch>1 && tid<warpSize) {
+    int carry_p=0, carry_s=0;
+    for (int base=0;base<d.batch;base+=warpSize) {
+      const int b=base+tid+1;
+      int vp=b<=d.batch ? s.ppref[b] : 0, vs=b<=d.batch ? s.spref[b] : 0;
+      for (int o=1;o<warpSize;o<<=1) {
+        const int tp=__shfl_up(vp,o), ts=__shfl_up(vs,o);
+        if (tid>=o) { vp+=tp; vs+=ts; }
+      }
+      vp+=carry_p; vs+=carry_s;
+      if (b<=d.batch) { s.ppref[b]=vp; s.spref[b]=vs; }
+      carry_p=__shfl(vp,warpSize-1); carry_s=__shfl(vs,warpSize-1);
+    }
+  }
+  __syncthreads();
+  const int P=s.ppref[d.batch], W=s.spref[d.batch];
+  const bool cached=W<=kValidateSlotCap;
+  for (int i=tid;i<P;i+=nt) {
+    const int b=d.batch==1 ? 0 : find_batch(s.ppref,d.batch,i);
+    const int p=d.block_table[size_t(b)*d.table_columns+(i-s.ppref[b])];
+    if (p<0 || p>=d.num_pages) atomicMin(&s.first,b);
+  }
+  if (cached) {
+    for (int i=tid;i<W;i+=nt) {
+      const int b=d.batch==1 ? 0 : find_batch(s.spref,d.batch,i);
+      const int past=s.past[b], len=s.len[b];
+      const int j=past/ps+(i-s.spref[b]);
+      s.page[i]=d.block_table[size_t(b)*d.table_columns+j];
+      s.span[i]=make_int2(max(0,past-j*ps), min(ps,len-j*ps));
+    }
+  }
+  __syncthreads();
+  const int first=s.first;
+  int code=0;
+  if (first!=INT32_MAX) {
+    code=s.err[first] ? s.err[first] : HIP_PAGED_ATTENTION_BAD_PAGE;
+  } else {
+    if (cached) {
+      const int lanes=warpSize, wave=tid/lanes, lane=tid%lanes, waves=(nt+lanes-1)/lanes;
+      bool hit=false;
+      for (int i=wave+1;i<W;i+=waves) {
+        const int pg=s.page[i]; const int2 a=s.span[i];
+        for (int k=lane;k<i;k+=lanes) {
+          const int2 c=s.span[k];
+          hit |= s.page[k]==pg && max(a.x,c.x)<min(a.y,c.y);
+        }
+      }
+      if (hit) atomicExch(&s.conflict,1);
+    } else if (!tid) {
+      s.conflict=serial_conflict(d) ? 1 : 0;
+    }
+    __syncthreads();
+    code=s.conflict ? HIP_PAGED_ATTENTION_WRITE_CONFLICT : 0;
+  }
+  if (publish) {
+    const int last=first==INT32_MAX ? d.batch :
+        (code==HIP_PAGED_ATTENTION_TABLE_TOO_SMALL || code==HIP_PAGED_ATTENTION_BAD_POSITION ||
+         code==HIP_PAGED_ATTENTION_BAD_PAGE) ? first+1 : first;
+    for (int b=tid;b<last;b+=nt) post[b]=s.len[b];
+    if (!tid) *status=code;
+  }
+  return code;
 }
 
 // Keep the public native status contract; the runtime variant preserves an
 // earlier graph error before any append or attention kernel may write.
-__global__ void validate_metadata(hip_paged_attention_f16_desc d, int32_t *post, int32_t *status) {
-  validate_metadata_body(d, post, status);
+__global__ __launch_bounds__(kValidateThreads) void validate_metadata(hip_paged_attention_f16_desc d, int32_t *post, int32_t *status) {
+  __shared__ ValidateShared s;
+  validate_block(d, post, status, true, s);
 }
-__global__ void validate_metadata_checked(hip_paged_attention_f16_desc d, int32_t *post, int32_t *status) {
-  if (threadIdx.x || blockIdx.x || *status) return;
-  validate_metadata_body(d, post, status);
+__global__ __launch_bounds__(kValidateThreads) void validate_metadata_checked(hip_paged_attention_f16_desc d, int32_t *post, int32_t *status) {
+  __shared__ ValidateShared s;
+  if (!threadIdx.x) s.first=*status;
+  __syncthreads();
+  if (s.first) return;
+  __syncthreads();
+  validate_block(d, post, status, true, s);
 }
 
 __device__ __forceinline__ hip_paged_attention_runtime_info runtime_summary(hip_paged_attention_f16_desc d, const int32_t *session_status) {
@@ -209,18 +355,29 @@ __device__ __forceinline__ hip_paged_attention_runtime_info runtime_summary(hip_
   return info;
 }
 
-__global__ void validate_runtime_metadata(hip_paged_attention_f16_desc d,
+__global__ __launch_bounds__(kValidateThreads) void validate_runtime_metadata(hip_paged_attention_f16_desc d,
     int32_t *post, int32_t *status, hip_paged_attention_runtime_info *info,
     bool sticky, hip_paged_attention_runtime_info *snapshot) {
-  if (threadIdx.x || blockIdx.x) return;
-  *info=runtime_summary(d,sticky?status:nullptr);
-  if(info->status) *status=info->status;
-  else {
-    d.phase=info->max_queries<=1 ? HIP_PAGED_ATTENTION_DECODE : HIP_PAGED_ATTENTION_PREFILL;
-    validate_metadata_body(d,post,status);
+  __shared__ ValidateShared s;
+  __shared__ int proceed;
+  if (!threadIdx.x) {
+    *info=runtime_summary(d,sticky?status:nullptr);
+    proceed=0;
+    if(info->status) *status=info->status;
+    else {
+      const int phase=info->max_queries<=1 ? HIP_PAGED_ATTENTION_DECODE : HIP_PAGED_ATTENTION_PREFILL;
+      proceed=1+phase;
+    }
   }
-  info->status=*status;
-  if(snapshot)*snapshot=*info;
+  __syncthreads();
+  if (proceed) {
+    d.phase=static_cast<hip_paged_attention_phase_t>(proceed-1);
+    validate_block(d,post,status,true,s);
+  }
+  if (!threadIdx.x) {
+    info->status=*status;
+    if(snapshot)*snapshot=*info;
+  }
 }
 
 __global__ void rotate_append(hip_paged_attention_f16_desc d, GqaPagedArgs pg, __half *q_rotated) {
@@ -258,6 +415,39 @@ __global__ void rotate_append(hip_paged_attention_f16_desc d, GqaPagedArgs pg, _
       static_cast<__half*>(d.v_pool)[dest+c]=v[source+c];
       static_cast<__half*>(d.v_pool)[dest+c+half]=v[source+c+half];
     }
+  }
+}
+
+// Fused validation + K/V append (no rotary). Every block recomputes the
+// read-only validation (inputs never alias the written pools) so no grid-wide
+// synchronization is needed; block 0 publishes post[]/status. A block appends
+// its slice only when validation passed, so rejected calls leave pools intact.
+// Each token's [G, D] K/V row is contiguous in both source and pool, so the
+// copy moves exact 16-byte vectors (bit-identical to the scalar append).
+__global__ __launch_bounds__(kValidateThreads) void validate_append(hip_paged_attention_f16_desc d,
+    GqaPagedArgs pg, int32_t *post, int32_t *status, bool checked) {
+  __shared__ ValidateShared s;
+  if (checked) {
+    if (!threadIdx.x) s.first=*status;
+    __syncthreads();
+    if (s.first) return;
+    __syncthreads();
+  }
+  if (validate_block(d, post, status, blockIdx.x==0, s)) return;
+  // Fast geometry bounds the final row count; divide D before multiplying
+  // so the intermediate head-count product cannot wrap.
+  const unsigned row=unsigned(d.kv_num_heads)*unsigned(d.head_dim/8);
+  const size_t n=size_t(d.tokens)*row;
+  const uint4 *kn=static_cast<const uint4*>(d.k_new), *vn=static_cast<const uint4*>(d.v_new);
+  uint4 *kp=static_cast<uint4*>(d.k_pool), *vp=static_cast<uint4*>(d.v_pool);
+  for (size_t i=size_t(blockIdx.x)*blockDim.x+threadIdx.x;i<n;i+=size_t(gridDim.x)*blockDim.x) {
+    const unsigned t=n<=UINT32_MAX ? unsigned(i)/row : unsigned(i/row);
+    const unsigned c=unsigned(i-size_t(t)*row);
+    int b=0; while (d.cum[b+1]<=int(t)) ++b;
+    const int p=d.past_seqlens[b]+(int(t)-d.cum[b]);
+    const size_t dest=pg.offset(b,p,0,d.head_dim)/8+c;
+    const uint4 kv=kn[i], vv=vn[i];
+    kp[dest]=kv; vp[dest]=vv;
   }
 }
 
@@ -460,16 +650,38 @@ static int configured_impl(void *stream_ptr,
                         desc->page_size,desc->table_columns,desc->kv_num_heads,gqa_paged_page_shift(desc->page_size)};
   (void)hipGetLastError();
   pg.runtime_info=runtime_info; pg.runtime_adaptive_decode=adaptive_decode;
-  if (runtime_info) validate_runtime_metadata<<<1,1,0,stream>>>(*desc,post,status,runtime_info,session_status!=nullptr,snapshot);
-  else if (session_status) validate_metadata_checked<<<1,1,0,stream>>>(*desc,post,status);
-  else validate_metadata<<<1,1,0,stream>>>(*desc,post,status);
+  // Each active request can add at most two boundary pages to ceil(T/S).
+  // W <= T as well: each written page contains at least one new token.
+  // Keep a single validator launch whenever its serial fallback is needed;
+  // repeating the fallback in every append block would amplify its cost.
+  const int64_t active_bound=std::min(desc->batch,desc->tokens);
+  const int64_t slot_bound=std::min<int64_t>(desc->tokens,
+      (int64_t(desc->tokens)+desc->page_size-1)/desc->page_size+2*active_bound-1);
+  const bool cooperative=desc->batch<=kValidateBatchCap &&
+      desc->table_columns<=INT32_MAX/kValidateBatchCap && slot_bound<=kValidateSlotCap;
+  if (fast && cooperative && !desc->do_rotary && !runtime_info && !key_cache_source) {
+    const size_t vectors=size_t(desc->tokens)*desc->kv_num_heads*(desc->head_dim/8);
+    const unsigned blocks=unsigned(std::min<size_t>(kFusedAppendBlocks,(vectors+kValidateThreads-1)/kValidateThreads));
+    validate_append<<<blocks,kValidateThreads,0,stream>>>(*desc,pg,post,status,session_status!=nullptr);
+    if (hipGetLastError()!=hipSuccess) return HIP_PAGED_ATTENTION_HIP_ERROR;
+    rc=gqa_paged_attention_f16_launch(stream_ptr,*desc,desc->q,reinterpret_cast<float*>(base+l.partial),pg,selected);
+    if(!rc && other_config) {
+      auto other=*desc; other.phase=desc->phase==HIP_PAGED_ATTENTION_DECODE?HIP_PAGED_ATTENTION_PREFILL:HIP_PAGED_ATTENTION_DECODE;
+      auto other_pg=pg;other_pg.runtime_adaptive_decode=other_adaptive_decode;
+      rc=gqa_paged_attention_f16_launch(stream_ptr,other,desc->q,reinterpret_cast<float*>(base+l.partial),other_pg,*other_config);
+    }
+    return rc ? HIP_PAGED_ATTENTION_HIP_ERROR : HIP_PAGED_ATTENTION_SUCCESS;
+  }
+  if (runtime_info) validate_runtime_metadata<<<1,kValidateThreads,0,stream>>>(*desc,post,status,runtime_info,session_status!=nullptr,snapshot);
+  else if (session_status) validate_metadata_checked<<<1,kValidateThreads,0,stream>>>(*desc,post,status);
+  else validate_metadata<<<1,kValidateThreads,0,stream>>>(*desc,post,status);
   if (hipGetLastError()!=hipSuccess) return HIP_PAGED_ATTENTION_HIP_ERROR;
   if (key_cache_source) {
     rc = hip_paged_attention_copy_cache_checked(stream_ptr, key_cache_source, value_cache_source,
         desc->k_pool, desc->v_pool, l.pool_bytes, status);
     if (rc) return rc;
   }
-  if (!fast) return paged_attention_generic::launch(stream_ptr,*desc,status);
+  if (!fast) return paged_attention_generic::launch(stream_ptr,*desc,status,reinterpret_cast<float*>(base+l.partial));
   const size_t pairs=desc->do_rotary?l.append_pairs:size_t(desc->tokens)*desc->kv_num_heads*(desc->head_dim/2);
   const unsigned blocks=unsigned(std::min<size_t>(65535,(pairs+255)/256));
   rotate_append<<<blocks,256,0,stream>>>(*desc,pg,q_rotated);
@@ -576,9 +788,9 @@ static int mrope_configured_impl(
       p.page_size, p.table_columns, p.kv_num_heads, gqa_paged_page_shift(p.page_size)};
   (void)hipGetLastError();
   pg.runtime_info=runtime_info; pg.runtime_adaptive_decode=adaptive_decode;
-  if (runtime_info) validate_runtime_metadata<<<1,1,0,stream>>>(p,post,status,runtime_info,session_status!=nullptr,snapshot);
-  else if (session_status) validate_metadata_checked<<<1, 1, 0, stream>>>(p, post, status);
-  else validate_metadata<<<1, 1, 0, stream>>>(p, post, status);
+  if (runtime_info) validate_runtime_metadata<<<1,kValidateThreads,0,stream>>>(p,post,status,runtime_info,session_status!=nullptr,snapshot);
+  else if (session_status) validate_metadata_checked<<<1,kValidateThreads,0,stream>>>(p, post, status);
+  else validate_metadata<<<1,kValidateThreads,0,stream>>>(p, post, status);
   if (hipGetLastError() != hipSuccess) return HIP_PAGED_ATTENTION_HIP_ERROR;
   if (key_cache_source) {
     rc = hip_paged_attention_copy_cache_checked(stream_ptr, key_cache_source, value_cache_source,
