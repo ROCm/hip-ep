@@ -1250,9 +1250,9 @@ static bool runCase(const Case &c, int iters, unsigned seed) {
   return pass;
 }
 
-// A test-owned slot pool behind the wrap_qmoe expert hook. place() moves every
-// expert to another slot row of the same buffers, so a second call reads new
-// contents at unchanged addresses.
+// A test-owned slot pool behind the wrap_qmoe expert hook. Each placement puts
+// every expert in a different slot row of the same buffers, so a second call
+// reads new contents at unchanged addresses.
 struct UtSlots {
   int64_t experts = 0, slots = 0;
   hipStream_t stream = nullptr;
@@ -1261,10 +1261,11 @@ struct UtSlots {
   std::vector<int32_t> slot_of;
   QMoEExpertHook hook{};
 
-  void place(unsigned seed) {
+  void place(unsigned seed, int64_t placement) {
     std::vector<int32_t> rows(slots);
     std::iota(rows.begin(), rows.end(), 0);
     std::shuffle(rows.begin(), rows.end(), std::mt19937(seed));
+    std::rotate(rows.begin(), rows.begin() + placement, rows.end());
     slot_of.assign(rows.begin(), rows.begin() + experts);
     for (size_t j = 0; j < tables.size(); ++j) {
       if (!pool[j]) {
@@ -1316,7 +1317,8 @@ static bool runSlotCase(const Case &c, unsigned seed) {
                             std::to_string(c.h) + "_I" +
                             std::to_string(c.inter) + "_E" +
                             std::to_string(c.experts) + "_k" +
-                            std::to_string(c.topk) + "_zp" + std::to_string(c.zp);
+                            std::to_string(c.topk) + "_zp" + std::to_string(c.zp) +
+                            (c.geglu ? "_geglu" : "");
   auto x = values<uint16_t>(c.m * c.h, seed, -0.5f, 0.5f);
   auto logits = values<uint16_t>(c.m * c.experts, seed + 1, -2.0f, 2.0f);
   for (int64_t t = 0; t < c.m; ++t) {
@@ -1327,7 +1329,7 @@ static bool runSlotCase(const Case &c, unsigned seed) {
   }
   Weight w1(c.experts, 2 * c.inter, c.h, c.gs, c.zp, c.fc1_bias, seed + 3);
   Weight w2(c.experts, c.h, c.inter, c.gs, c.zp, c.fc2_bias, seed + 4);
-  const bool fused = c.m <= hipdnn_ep_qmoe_fused_max_tokens();
+  const bool fused = !c.geglu && c.m <= hipdnn_ep_qmoe_fused_max_tokens();
   const bool dp4a = fused && hipdnn_ep_matmul_dp4a_enabled();
   std::vector<int32_t> selected;
   std::vector<uint16_t> selected_weights;
@@ -1356,9 +1358,14 @@ static bool runSlotCase(const Case &c, unsigned seed) {
     }
   }
   const uint64_t rows = static_cast<uint64_t>(c.m) * c.topk;
+  const uint64_t unpacked_zp =
+      c.zp ? static_cast<uint64_t>(s.slots) *
+                 (w1.n * w1.groups + w2.n * w2.groups)
+           : 0;
   state.bytes = static_cast<size_t>(
       2 * (rows * (16 * static_cast<uint64_t>(c.h + c.inter) + 512) +
-           static_cast<uint64_t>(s.slots + 1) * 256));
+           static_cast<uint64_t>(s.slots + 1) * 256) +
+      unpacked_zp);
   HIP_CHECK(hipMalloc(&state.scratch, state.bytes));
   utSlots = &s;
 
@@ -1367,14 +1374,15 @@ static bool runSlotCase(const Case &c, unsigned seed) {
   bool correct = true;
   double worstL2 = 0;
   for (unsigned placement = 0; placement < 2; ++placement) {
-    s.place(seed + placement);
+    s.place(seed, placement);
     const int rc = wrap_qmoe(
         &state, dx, dl, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr,
         nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, dy, c.m,
         c.h, c.inter, c.experts, c.topk, 4, c.gs, 1,
-        HIPDNN_EP_QMOE_ACTIVATION_SWIGLU, c.alpha, c.beta, c.limit,
-        c.normalize, 2, nullptr, HIPDNN_EP_QMOE_ROUTING_SOFTMAX, 1.0f, 0.0f,
-        &offload);
+        c.geglu ? HIPDNN_EP_QMOE_ACTIVATION_GEGLU
+                : HIPDNN_EP_QMOE_ACTIVATION_SWIGLU,
+        c.alpha, c.beta, c.limit, c.normalize, 2, nullptr,
+        HIPDNN_EP_QMOE_ROUTING_SOFTMAX, 1.0f, 0.0f, &offload);
     HIP_CHECK(hipStreamSynchronize(state.stream));
     if (rc && !status) {
       status = rc;
@@ -1385,19 +1393,22 @@ static bool runSlotCase(const Case &c, unsigned seed) {
       const double value = real(got[i]), delta = value - ref[i];
       error += delta * delta;
       square += ref[i] * ref[i];
-      if (!std::isfinite(value) ||
-          std::abs(delta) > 0.0005 + 0.005 * std::abs(ref[i])) {
+      const double tol = c.geglu ? 0.01 + 0.02 * std::abs(ref[i])
+                                 : 0.0005 + 0.005 * std::abs(ref[i]);
+      if (!std::isfinite(value) || std::abs(delta) > tol) {
         correct = false;
       }
     }
     const double l2 = std::sqrt(error / std::max(square, 1e-30));
     worstL2 = std::max(worstL2, l2);
-    correct &= l2 <= 0.005;
+    correct &= l2 <= (c.geglu ? 0.02 : 0.005);
   }
   utSlots = nullptr;
   const bool pass = !status && correct;
-  report("qmoe", shape, fused ? "fixed:wrap_qmoe:slots_fused"
-                              : "fixed:wrap_qmoe:slots_grouped",
+  report("qmoe", shape,
+         c.geglu ? "fixed:wrap_qmoe:slots_ragged"
+         : fused ? "fixed:wrap_qmoe:slots_fused"
+                 : "fixed:wrap_qmoe:slots_grouped",
          status, 0.0, worstL2, pass);
   for (char *p : s.pool) {
     HIP_CHECK(hipFree(p));
@@ -1577,6 +1588,15 @@ int main(int argc, char **argv) {
             ++failures;
           }
         }
+      }
+      // Single-token GeGLU has no fused path under a hook, so this runs the
+      // ragged GEMM, which unpacks the slot zero points on every call.
+      Case ragged;
+      ragged.h = 256;
+      ragged.zp = 1;
+      ragged.geglu = true;
+      if (!runSlotCase(ragged, 9100)) {
+        ++failures;
       }
     }
     return failures ? 1 : 0;

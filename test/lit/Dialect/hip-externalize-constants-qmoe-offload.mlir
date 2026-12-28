@@ -3,7 +3,7 @@
 
 // RUN: split-file %s %t
 // RUN: hip-mlir-opt --hip-externalize-constants='externalize-min-num-elements=1 skip-constant-data=true' %t/experts.mlir | FileCheck %s
-// RUN: hip-mlir-opt --hip-externalize-constants='externalize-min-num-elements=1 skip-constant-data=true' %t/mixed.mlir | FileCheck %s --check-prefix=MIXED
+// RUN: hip-mlir-opt --hip-externalize-constants='externalize-min-num-elements=1 skip-constant-data=true' %t/mixed.mlir 2>&1 | FileCheck %s --check-prefix=MIXED
 // RUN: hip-mlir-opt --hip-externalize-constants='externalize-min-num-elements=1 skip-constant-data=true qmoe-expert-offload=false' %t/experts.mlir | FileCheck %s --check-prefix=OFF
 // RUN: hip-mlir-opt --hip-externalize-constants='externalize-min-num-elements=1 skip-constant-data=true' %t/shared.mlir | FileCheck %s --check-prefix=SHARED
 // RUN: hip-mlir-opt --hip-externalize-constants='externalize-min-num-elements=1 skip-constant-data=true' %t/zp.mlir | FileCheck %s --check-prefix=ZP
@@ -13,6 +13,7 @@
 // OFF: module attributes
 // OFF-SAME: hipdnn.constant_source_kinds = array<i32: 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2>
 // OFF-NOT: disk_resident
+// MIXED: warning: hip.qmoe expert layouts differ; expert offload is disabled and all expert tables stay in GPU memory
 // MIXED: module attributes
 // MIXED-SAME: hipdnn.constant_source_kinds = array<i32: 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2>
 // SHARED: module attributes
