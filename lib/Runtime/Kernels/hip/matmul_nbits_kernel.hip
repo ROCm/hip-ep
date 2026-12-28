@@ -7790,71 +7790,10 @@ static void launchWmmaConfig(
 #undef WMMA_LAUNCH
 }
 
-// The scratch buffers below are sized by the first call of each shape, which
-// can come after the QMoE expert caches have taken the free memory. They do not
-// go through the runtime's allocator, so they reclaim expert pools directly.
-// Each session adds its registry's release hook; a native model's hook lives in
-// its own DLL, so it must be removed before that DLL can unload.
-struct OomRelease {
-    void* owner;
-    size_t (*release)(int device, void* preferred, size_t bytes);
-};
-
-// Leaked so that no session outlives them at process exit.
-static std::mutex& oomReleaseMutex() {
-    static auto* mutex = new std::mutex();
-    return *mutex;
-}
-
-static std::vector<OomRelease>& oomReleases() {
-    static auto* list = new std::vector<OomRelease>();
-    return *list;
-}
-
-// Session hooks; see hip_custom_kernels.h.
-extern "C" void hip_custom_kernels_add_oom_release(
-    void* owner, size_t (*release)(int device, void* preferred, size_t bytes)) {
-    std::lock_guard<std::mutex> lock(oomReleaseMutex());
-    oomReleases().push_back({owner, release});
-}
-
-extern "C" void hip_custom_kernels_remove_oom_release(void* owner) {
-    std::lock_guard<std::mutex> lock(oomReleaseMutex());
-    auto& list = oomReleases();
-    list.erase(std::remove_if(list.begin(), list.end(),
-                              [owner](const OomRelease& r) {
-                                  return r.owner == owner;
-                              }),
-               list.end());
-}
-
-// Releases one pool on `device` through the first hook that has one. Holds
-// the lock across the call so that removing a hook waits for it to return.
-static bool releaseForScratch(int device, size_t bytes) {
-    std::lock_guard<std::mutex> lock(oomReleaseMutex());
-    const auto& list = oomReleases();
-    for (size_t i = 0; i < list.size(); ++i) {
-        bool tried = false;
-        for (size_t j = 0; j < i && !tried; ++j)
-            tried = list[j].release == list[i].release;
-        if (!tried && list[i].release(device, nullptr, bytes)) return true;
-    }
-    return false;
-}
-
 // Clears the error of a failed allocation; callers check the return value.
-// Optional scratch passes `may_release = false` to preserve expert pools.
 template <typename T>
-static hipError_t scratchMalloc(T** ptr, size_t bytes,
-                                bool may_release = true) {
+static hipError_t scratchMalloc(T** ptr, size_t bytes) {
     hipError_t err = hipMalloc(reinterpret_cast<void**>(ptr), bytes);
-    int device = 0;
-    while (err == hipErrorOutOfMemory && may_release) {
-        if (hipGetDevice(&device) != hipSuccess || !releaseForScratch(device, bytes))
-            break;
-        (void)hipGetLastError();
-        err = hipMalloc(reinterpret_cast<void**>(ptr), bytes);
-    }
     if (err != hipSuccess) {
         (void)hipGetLastError();
         *ptr = nullptr;
@@ -7865,13 +7804,11 @@ static hipError_t scratchMalloc(T** ptr, size_t bytes,
 // Grows a cached scratch buffer to `need` elements. Null when the device is
 // full; the buffer is then empty, so the next call tries again.
 template <typename T>
-static T* ensureScratch(T*& buf, size_t& elems, size_t need,
-                        bool may_release = true) {
+static T* ensureScratch(T*& buf, size_t& elems, size_t need) {
     if (buf && elems >= need) return buf;
     if (buf) hipFree(buf);
     elems = 0;
-    if (scratchMalloc(&buf, need * sizeof(T), may_release) != hipSuccess)
-        return nullptr;
+    if (scratchMalloc(&buf, need * sizeof(T)) != hipSuccess) return nullptr;
     elems = need;
     return buf;
 }
@@ -7882,13 +7819,6 @@ static size_t    g_dq_buf_elems = 0;
 
 static _Float16* ensureDqBuffer(int N, int K) {
     return ensureScratch(g_dq_buf, g_dq_buf_elems, static_cast<size_t>(N) * K);
-}
-
-// The tuners time the separate-dequant configs only when this buffer fits
-// without releasing an expert cache; null skips them.
-static _Float16* ensureTuneDqBuffer(int N, int K) {
-    return ensureScratch(g_dq_buf, g_dq_buf_elems, static_cast<size_t>(N) * K,
-                         false);
 }
 
 /* -----------------------------------------------------------------------
@@ -8006,7 +7936,7 @@ static int tuneWmmaConfig(
     hipEventCreate(&ev0);
     hipEventCreate(&ev1);
 
-    _Float16* dq_buf = ensureTuneDqBuffer(N, K);
+    _Float16* dq_buf = ensureDqBuffer(N, K);
 
     float best_ms = 1e30f;
     int   best_id = wmmaFallbackConfig(N, K, gs);
@@ -9814,7 +9744,7 @@ static int tuneWmmaConfigU3(
     constexpr int ITERS  = 7;
 
     // Scratch fp16 buffer for the separate-dequant configs (fused=false).
-    _Float16* dq_buf = ensureTuneDqBuffer(N, K);
+    _Float16* dq_buf = ensureDqBuffer(N, K);
 
     // --- Clock settle -------------------------------------------------------
     // Autotune compares configs by wall-time, so every config must be measured
@@ -10533,7 +10463,7 @@ static int tuneWmmaConfigU2(
     constexpr int WARMUP = 2;
     constexpr int ITERS  = 7;
 
-    _Float16* dq_buf = ensureTuneDqBuffer(N, K);
+    _Float16* dq_buf = ensureDqBuffer(N, K);
 
     // --- Clock settle (see tuneWmmaConfigU3 for rationale) ---------------
     {
@@ -10953,7 +10883,7 @@ static _Float16* ensureFp32CastCBuffer(size_t elems) {
     return ensureScratch(g_fp32cast_c_buf, g_fp32cast_c_elems, elems);
 }
 
-extern "C" int hip_matmul_nbits(
+extern "C" int hip_matmul_nbits_with_workspace(
     void* stream,
     const void* A,
     const void* B,
@@ -10968,7 +10898,8 @@ extern "C" int hip_matmul_nbits(
     int64_t element_size_bytes,
     int64_t zp_elem_size,
     const void* pre_unpacked_zp_u8,
-    const void* pre_unpacked_zp_fp16) {
+    const void* pre_unpacked_zp_fp16,
+    void* workspace_ctx, void* (*get_workspace)(void*, size_t)) {
   if (bits != 2 && bits != 3 && bits != 4 && bits != 8) {
     fprintf(stderr,
             "[custom_kernels] hip_matmul_nbits: only bits=2, bits=3, bits=4 "
@@ -10998,11 +10929,11 @@ extern "C" int hip_matmul_nbits(
 
     launchCastFp32ToFp16(cast_stream, static_cast<const float*>(A), a_fp16, a_elems);
 
-    int rc = hip_matmul_nbits(
+    int rc = hip_matmul_nbits_with_workspace(
         stream, a_fp16, B, scales, zero_points, bias, c_fp16,
         M, N, K, batch_count, bits, block_size,
         /*element_size_bytes=*/2, zp_elem_size,
-        pre_unpacked_zp_u8, pre_unpacked_zp_fp16);
+        pre_unpacked_zp_u8, pre_unpacked_zp_fp16, workspace_ctx, get_workspace);
     if (rc != 0) return rc;
 
     launchCastFp16ToFp32(cast_stream, c_fp16, static_cast<float*>(output), c_elems);
@@ -11025,6 +10956,15 @@ extern "C" int hip_matmul_nbits(
   }
 
   hipStream_t hip_stream = static_cast<hipStream_t>(stream);
+
+  // Reserve only after tuning selects a separate-dequant kernel. The standalone
+  // kernel ABI uses its existing scratch cache when no allocator is supplied.
+  auto dequantScratch = [&](int columns, int inner) -> _Float16* {
+    if (!get_workspace) return ensureDqBuffer(columns, inner);
+    const size_t bytes = static_cast<size_t>(columns) * inner * sizeof(_Float16);
+    return static_cast<_Float16*>(get_workspace(workspace_ctx, bytes));
+  };
+
 
   /* -------------------------------------------------------------------
    * bits=8 path: ONNX MatMulNBits with int8 weights uses an unpacked
@@ -11259,7 +11199,7 @@ extern "C" int hip_matmul_nbits(
             hip_stream, iM, iN, iK, a_ptr, lda, b_ptr,
             s_ptr, z_ptr, gs, ngk, o_ptr, ldc, has_zp);
         _Float16* dq_buf = kWmmaU2Configs[cfg_id].fused
-                               ? nullptr : ensureDqBuffer(iN, iK);
+                               ? nullptr : dequantScratch(iN, iK);
         if (!kWmmaU2Configs[cfg_id].fused && !dq_buf)
           return static_cast<int>(hipErrorOutOfMemory);
         launchWmmaConfigU2<_Float16>(cfg_id, hip_stream, iM, iN, iK, a_ptr, lda,
@@ -11271,7 +11211,7 @@ extern "C" int hip_matmul_nbits(
             hip_stream, iM, iN, iK, a_ptr, lda, b_ptr,
             s_ptr, z_ptr, gs, ngk, o_ptr, ldc, has_zp);
         _Float16* dq_buf = kWmmaU2Configs[cfg_id].fused
-                               ? nullptr : ensureDqBuffer(iN, iK);
+                               ? nullptr : dequantScratch(iN, iK);
         if (!kWmmaU2Configs[cfg_id].fused && !dq_buf)
           return static_cast<int>(hipErrorOutOfMemory);
         launchWmmaConfigU2(cfg_id, hip_stream, iM, iN, iK, a_ptr, lda, b_ptr,
@@ -11438,7 +11378,7 @@ extern "C" int hip_matmul_nbits(
           bias ? "yes" : "null", cfg_id);
 
       _Float16* dq_buf = kWmmaU3Configs[cfg_id].fused
-                             ? nullptr : ensureDqBuffer(iN, iK);
+                             ? nullptr : dequantScratch(iN, iK);
       if (!kWmmaU3Configs[cfg_id].fused && !dq_buf)
         return static_cast<int>(hipErrorOutOfMemory);
       launchWmmaConfigU3(cfg_id, hip_stream, iM, iN, iK, a_ptr, lda, b_ptr,
@@ -11670,7 +11610,7 @@ extern "C" int hip_matmul_nbits(
                                        b_ptr, s_ptr, z_ptr, gs, ngk, out_ptr,
                                        ldc, has_zp);
     _Float16* dq_buf =
-        kWmmaConfigs[wmma_cfg].fused ? nullptr : ensureDqBuffer(iN, K_pad);
+        kWmmaConfigs[wmma_cfg].fused ? nullptr : dequantScratch(iN, K_pad);
     if (!kWmmaConfigs[wmma_cfg].fused && !dq_buf)
       return static_cast<int>(hipErrorOutOfMemory);
     launchWmmaConfig(wmma_cfg, hip_stream, iM, iN, K_pad, a_pad, K_pad, b_ptr,
@@ -11728,7 +11668,7 @@ extern "C" int hip_matmul_nbits(
         s_ptr, z_ptr, gs, ngk, out_ptr, ldc, has_zp);
 
     _Float16* dq_buf = kWmmaConfigs[wmma_cfg].fused
-                           ? nullptr : ensureDqBuffer(iN, iK);
+                           ? nullptr : dequantScratch(iN, iK);
     if (!kWmmaConfigs[wmma_cfg].fused && !dq_buf)
       return static_cast<int>(hipErrorOutOfMemory);
     launchWmmaConfig(wmma_cfg, hip_stream,
@@ -12015,5 +11955,27 @@ extern "C" int hip_matmul_nbits(
             hipGetErrorString(err));
   }
   return static_cast<int>(err);
+}
+
+extern "C" int hip_matmul_nbits(
+    void* stream,
+    const void* A,
+    const void* B,
+    const void* scales,
+    const void* zero_points,
+    const void* bias,
+    void* output,
+    int64_t M, int64_t N, int64_t K,
+    int64_t batch_count,
+    int64_t bits,
+    int64_t block_size,
+    int64_t element_size_bytes,
+    int64_t zp_elem_size,
+    const void* pre_unpacked_zp_u8,
+    const void* pre_unpacked_zp_fp16) {
+  return hip_matmul_nbits_with_workspace(
+      stream, A, B, scales, zero_points, bias, output, M, N, K, batch_count,
+      bits, block_size, element_size_bytes, zp_elem_size, pre_unpacked_zp_u8,
+      pre_unpacked_zp_fp16, nullptr, nullptr);
 }
 #endif // !defined(HIP_EP_DEVICE_ONLY)

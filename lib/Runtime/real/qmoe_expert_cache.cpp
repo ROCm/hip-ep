@@ -713,9 +713,11 @@ Cache *createCache(RuntimeState *state, const int64_t constants[kSegments],
   const int64_t all = num_nodes * num_experts;
   const size_t resident_bytes =
       bytesForSlots(num_experts, c->seg_bytes) * static_cast<size_t>(num_nodes);
-  int64_t budget = optionBytes(state, "qmoe_expert_gpu_budget_mb");
+  const int64_t configured = optionBytes(state, "qmoe_expert_gpu_budget_mb");
+  const bool retry_resident = state->qmoe_expert_cache_resident_oom;
+  int64_t budget = configured;
   bool probed_budget = false;
-  if (budget <= 0) {
+  if (budget <= 0 || retry_resident) {
     size_t free_bytes = 0;
     size_t total_bytes = 0;
     const bool mem_info_ok =
@@ -751,6 +753,8 @@ Cache *createCache(RuntimeState *state, const int64_t constants[kSegments],
       budget = static_cast<int64_t>(probed) - kReserveBytes;
       probed_budget = true;
     }
+    if (configured > 0)
+      budget = std::min(budget, configured);
   }
   // Leave kReserveBytes of the process budget for later transients unless that
   // would leave too little for even one minimal pool; reclaim covers the rest.
@@ -762,7 +766,7 @@ Cache *createCache(RuntimeState *state, const int64_t constants[kSegments],
                                 : headroom);
   // A probed budget can exceed what an iGPU carve-out backs, so it only sizes
   // a slot cache and never selects resident tables.
-  c->resident = !probed_budget && budget > 0 &&
+  c->resident = !retry_resident && !probed_budget && budget > 0 &&
                 static_cast<size_t>(budget) >= resident_bytes;
   int64_t total = all;
   int64_t n_pools = 0;
@@ -1289,8 +1293,8 @@ int bindExperts(RuntimeState *state, const hipdnn_qmoe_offload_t *offload,
           ? -1
           : registerNode(state, c, node, offload->constants);
   if (registered == kExpertAllocationFailed) {
-    // A resident cache that was planned before memory ran short can be
-    // planned again on the next call. Idle slot pools reclaim independently.
+    // Recheck free memory and use slots next time, even with a configured cap.
+    state->qmoe_expert_cache_resident_oom = true;
     destroyCache(state);
     return -1;
   }

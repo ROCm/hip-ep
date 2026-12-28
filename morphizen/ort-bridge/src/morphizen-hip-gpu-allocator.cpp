@@ -30,6 +30,8 @@
 #include <string>
 
 #ifdef MORPHIZEN_QMOE_CACHE_REGISTRY
+#include "oom_retry.h"
+
 // hip-ep's process-wide QMoE expert cache registry (lib/Runtime).
 extern "C" size_t hipdnn_ep_qmoe_cache_release_one(int device, void *preferred,
                                                    size_t bytes);
@@ -383,7 +385,10 @@ void *ORT_API_CALL HipGpuAllocator::AllocImpl(OrtAllocator *this_,
   // through CopyTensors. HOST_ACCESSIBLE memory must stay host-mapped since
   // OGA's PinnedMemory aliases p_cpu_ = p_device_.
   void *ptr = nullptr;
-  hipError_t err = DriverAlloc(&ptr, alloc_size, self->device_only_);
+  auto allocate = [&] {
+    return DriverAlloc(&ptr, alloc_size, self->device_only_);
+  };
+  hipError_t err = allocate();
   if (err != hipSuccess) {
     // The large pool may be sitting on pinned pages this allocation could use,
     // and failing while holding reclaimable memory would be worse than not
@@ -392,29 +397,37 @@ void *ORT_API_CALL HipGpuAllocator::AllocImpl(OrtAllocator *this_,
     {
       std::lock_guard<std::mutex> lk(self->pool_mutex_);
       self->DrainLarge(drained);
+      if (err == hipErrorOutOfMemory && self->device_only_) {
+        for (auto &list : self->free_lists_) {
+          for (void *buffer : list) {
+            drained.push_back(buffer);
+            self->ptr_to_size_.erase(buffer);
+          }
+          list.clear();
+        }
+      }
     }
     if (!drained.empty()) {
       ReleaseToDriver(drained, device, self->device_only_);
-      err = DriverAlloc(&ptr, alloc_size, self->device_only_);
+      err = allocate();
     }
     // A grown capacity's headroom is optional; the request itself may fit.
     if (err != hipSuccess && alloc_size > size && cls < 0) {
       (void)hipGetLastError();
       alloc_size = size;
-      err = DriverAlloc(&ptr, alloc_size, self->device_only_);
+      err = allocate();
     }
   }
 #ifdef MORPHIZEN_QMOE_CACHE_REGISTRY
-  // Reclaimed pools rebuild around the space left by this allocation.
-  int cache_device = device;
-  if (err == hipErrorOutOfMemory && cache_device < 0 &&
-      hipGetDevice(&cache_device) != hipSuccess) {
-    cache_device = -1;
-  }
-  while (err == hipErrorOutOfMemory && self->device_only_ &&
-         hipdnn_ep_qmoe_cache_release_one(cache_device, nullptr, alloc_size)) {
-    (void)hipGetLastError();
-    err = DriverAlloc(&ptr, alloc_size, self->device_only_);
+  int cache_device = -1;
+  if (err == hipErrorOutOfMemory && self->device_only_ &&
+      hipGetDevice(&cache_device) == hipSuccess) {
+    err = hipdnn_ep::retryOnOom(err, hipErrorOutOfMemory, alloc_size, allocate,
+                                [cache_device](size_t missing) {
+                                  (void)hipGetLastError();
+                                  return hipdnn_ep_qmoe_cache_release_one(
+                                      cache_device, nullptr, missing);
+                                });
   }
 #endif
   if (err != hipSuccess) {

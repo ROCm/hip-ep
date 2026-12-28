@@ -3548,6 +3548,16 @@ HIP_KERNEL_API int hip_matmul_nbits(
     const void* pre_unpacked_zp_u8,
     const void* pre_unpacked_zp_fp16);
 
+// The runtime supplies workspace for the selected separate-dequant kernel.
+// The callback is invoked only during this call, with its exact byte request.
+HIP_KERNEL_API int hip_matmul_nbits_with_workspace(
+    void* stream, const void* A, const void* B, const void* scales,
+    const void* zero_points, const void* bias, void* output,
+    int64_t M, int64_t N, int64_t K, int64_t batch_count, int64_t bits,
+    int64_t block_size, int64_t element_size_bytes, int64_t zp_elem_size,
+    const void* pre_unpacked_zp_u8, const void* pre_unpacked_zp_fp16,
+    void* workspace_ctx, void* (*get_workspace)(void*, size_t));
+
 // Bitsandbytes FP4/NF4 dequant. Writes row-major [N, K] f32.
 // quant_type 0 is FP4 and 1 is NF4. Even indices read the high nibble.
 HIP_KERNEL_API int hip_dequant_bnb4(
@@ -3566,19 +3576,6 @@ HIP_KERNEL_API int hip_dequant_bnb4(
  * is process-wide and latched by the first call, so a later session gets the
  * one in force; calling this at all is optional. */
 HIP_KERNEL_API void hip_matmul_nbits_autotune_set_mode(const char* provider_mode);
-
-/* Lets the library's own scratch allocations (MatMulNBits dequant, padding and
- * transpose buffers) make room when the device is full: `release(device,
- * nullptr, bytes)` returns the bytes reclaimed on the device, for example from
- * an idle QMoE expert pool. The allocation is retried when memory was freed.
- * Without a hook, such an allocation fails with hipErrorOutOfMemory.
- *
- * `owner` keys the hook, e.g. a session; remove it before `release`'s code can
- * unload. Removal waits for a running call to return, so `release` must not
- * add or remove hooks. Owners sharing one `release` are tried once. */
-HIP_KERNEL_API void hip_custom_kernels_add_oom_release(
-      void* owner, size_t (*release)(int device, void* preferred, size_t bytes));
-HIP_KERNEL_API void hip_custom_kernels_remove_oom_release(void* owner);
 
 /* Ragged expert-batch int4 WMMA for QMoE prefill.
  *

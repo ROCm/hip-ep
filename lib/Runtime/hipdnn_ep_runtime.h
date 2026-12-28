@@ -402,6 +402,8 @@ void *hipdnn_ep_get_host_scratch_base(RuntimeState *state, size_t needed_size);
 void *hipdnn_ep_state_get_workspace(RuntimeState *state);
 size_t hipdnn_ep_state_get_workspace_size(RuntimeState *state);
 int hipdnn_ep_state_ensure_workspace(RuntimeState *state, size_t needed_size);
+// Optional scratch may use spare memory without reclaiming expert pools.
+int hipdnn_ep_state_try_workspace(RuntimeState *state, size_t needed_size);
 
 // Pinned host mirror for QMoE routing readback.
 void *hipdnn_ep_state_get_qmoe_host_scratch(RuntimeState *state);

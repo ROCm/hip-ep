@@ -3,6 +3,7 @@
  * Licensed under the MIT License.
  */
 #include "../debug_log.h"
+#include "../hipdnn_ep_errors.h"
 #include "../hipdnn_ep_runtime.h"
 #include "../op_profile.h"
 #include "../op_state.h"
@@ -540,7 +541,7 @@ int matmul_nbits_prefill_hipblaslt(MatmulNbitsState *mst, RuntimeState *state,
           maxws = c.workspaceSize;
       void *bench_ws = nullptr;
       size_t bench_ws_size = 0;
-      if (maxws > 0 && hipdnn_ep_state_ensure_workspace(state, maxws) == 0) {
+      if (maxws > 0 && hipdnn_ep_state_try_workspace(state, maxws) == 0) {
         bench_ws = hipdnn_ep_state_get_workspace(state);
         bench_ws_size = hipdnn_ep_state_get_workspace_size(state);
       }
@@ -644,7 +645,8 @@ int run_matmul_nbits(RuntimeState *state, int op_state_slot, const void *A,
                      const void *g_idx, const void *bias, void *output,
                      int64_t M, int64_t N, int64_t K, int64_t batch_count,
                      int64_t bits, int64_t block_size, int64_t elem_size,
-                     int64_t zp_elem_size, int64_t scale_elem_size);
+                     int64_t zp_elem_size, int64_t scale_elem_size,
+                     bool optional = false);
 
 } // namespace
 
@@ -746,7 +748,8 @@ int run_matmul_nbits(RuntimeState *state, int op_state_slot, const void *A,
                      const void *g_idx, const void *bias, void *output,
                      int64_t M, int64_t N, int64_t K, int64_t batch_count,
                      int64_t bits, int64_t block_size, int64_t elem_size,
-                     int64_t zp_elem_size, int64_t scale_elem_size) {
+                     int64_t zp_elem_size, int64_t scale_elem_size,
+                     bool optional) {
   if (!state || !A || !B || !scales || !output) {
     fprintf(stderr, "wrap_matmul_nbits: null argument\n");
     return -1;
@@ -1027,9 +1030,27 @@ int run_matmul_nbits(RuntimeState *state, int op_state_slot, const void *A,
     }
   }
 
-  HIP_CHECK(hip_matmul_nbits(stream, A, B, scales, zero_points, bias, output, M,
-                             N, K, batch_count, bits, block_size, elem_size,
-                             zp_elem_size, pre_zp_u8, pre_zp_fp16));
+  {
+    struct WorkspaceRequest {
+      RuntimeState *state;
+      bool optional;
+    } request{state, optional};
+    const int rc = hip_matmul_nbits_with_workspace(
+        stream, A, B, scales, zero_points, bias, output, M, N, K, batch_count,
+        bits, block_size, elem_size, zp_elem_size, pre_zp_u8, pre_zp_fp16,
+        &request, [](void *ctx, size_t bytes) -> void * {
+          const auto &request = *static_cast<WorkspaceRequest *>(ctx);
+          const int status =
+              request.optional
+                  ? hipdnn_ep_state_try_workspace(request.state, bytes)
+                  : hipdnn_ep_state_ensure_workspace(request.state, bytes);
+          return status == 0 ? hipdnn_ep_state_get_workspace(request.state)
+                             : nullptr;
+        });
+    if (rc == hipErrorOutOfMemory && !optional)
+      hipdnn_ep_state_set_error_flag(state, HIPDNN_EP_ERR_GPU_ALLOC_FAILED);
+    HIP_CHECK(rc);
+  }
 
 cleanup:
   return result;
@@ -1233,7 +1254,7 @@ int wrap_matmul_nbits_group(
             run_matmul_nbits(state, op_state_slot, A, Bs[s], Ss[s], nullptr,
                              nullptr, nullptr, both, M, n, K, batch_count, bits,
                              block_size, elem_size, zp_elem_size,
-                             scale_elem_size) == 0 &&
+                             scale_elem_size, /*optional=*/true) == 0 &&
             wrap_strided_copy(state, Os[s], both, elem_size, M, n, Ns[s],
                               Ns[s]) == 0 &&
             wrap_strided_copy(state, Os[s + 1],

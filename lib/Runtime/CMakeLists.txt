@@ -290,6 +290,7 @@ macro(compile_to_bitcode SOURCE_FILE OUTPUT_BC)
         DEPFILE ${CMAKE_CURRENT_BINARY_DIR}/${OUTPUT_BC}.d
         DEPENDS ${SOURCE_FILE}
                 ${CMAKE_CURRENT_SOURCE_DIR}/hipdnn_ep_runtime.h
+                ${CMAKE_CURRENT_SOURCE_DIR}/hipdnn_ep_errors.h
                 ${CMAKE_SOURCE_DIR}/include/hip/artifact_abi.h
                 ${CMAKE_SOURCE_DIR}/include/hip/datatype_abi.h
                 ${CMAKE_SOURCE_DIR}/include/hip/qmoe_abi.h
@@ -299,6 +300,7 @@ macro(compile_to_bitcode SOURCE_FILE OUTPUT_BC)
                 ${CMAKE_CURRENT_SOURCE_DIR}/runtime_state_internal.h
                 ${CMAKE_CURRENT_SOURCE_DIR}/transient_arena.h
                 ${CMAKE_CURRENT_SOURCE_DIR}/residency_budget.h
+                ${CMAKE_CURRENT_SOURCE_DIR}/oom_retry.h
                 ${CMAKE_CURRENT_SOURCE_DIR}/op_state.h
                 ${CMAKE_CURRENT_SOURCE_DIR}/op_profile.h
                 ${CMAKE_CURRENT_SOURCE_DIR}/chrome_trace.h

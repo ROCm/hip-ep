@@ -11,6 +11,7 @@
  * The ledger is process-global and never reset, so every case runs in the
  * order below and each one starts from the state the previous one left.
  */
+#include "oom_retry.h"
 #include "residency_budget.h"
 
 #include <cstdio>
@@ -93,11 +94,41 @@ static void testFirstBudgetWins() {
   CHECK(stats().budget == 4096, "repeating the same budget is a no-op");
 }
 
+static void testOomRetry() {
+  constexpr int oom = -1;
+  constexpr int other_error = -2;
+  size_t hints[2] = {};
+  size_t reclaims = 0;
+  size_t attempts = 0;
+  auto allocate = [&] { return ++attempts == 2 ? 0 : oom; };
+  auto reclaim = [&](size_t missing) -> size_t {
+    if (reclaims == 2)
+      return 0;
+    hints[reclaims++] = missing;
+    return 96;
+  };
+  using hipdnn_ep::retryOnOom;
+  CHECK(retryOnOom(oom, oom, 128, allocate, reclaim, false) == oom,
+        "optional allocation returns OOM without reclaim");
+  CHECK(retryOnOom(other_error, oom, 128, allocate, reclaim) == other_error,
+        "errors other than OOM do not retry");
+  CHECK(attempts == 0 && reclaims == 0,
+        "optional and non-OOM calls do no work");
+  CHECK(retryOnOom(oom, oom, 128, allocate, reclaim) == 0,
+        "allocation is retried after each successful reclaim");
+  CHECK(hints[0] == 128 && hints[1] == 32,
+        "later victims get only the shortfall");
+  CHECK(attempts == 2, "retry stops after success");
+  CHECK(retryOnOom(oom, oom, 128, allocate, reclaim) == oom && attempts == 2,
+        "retry stops if no memory was reclaimed");
+}
+
 int main() {
   testUnlimitedAccounts();
   testReleaseUnderflowClamps();
   testBudgetRejects();
   testFirstBudgetWins();
+  testOomRetry();
 
   if (failures != 0) {
     std::fprintf(stderr, "%d residency budget check(s) failed\n", failures);

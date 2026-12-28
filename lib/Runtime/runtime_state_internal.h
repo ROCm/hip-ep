@@ -430,6 +430,7 @@ struct RuntimeState {
   // Set by a layout or constant error, which no later call can fix. Running
   // out of device memory while building the cache does not set it.
   bool qmoe_expert_cache_failed;
+  bool qmoe_expert_cache_resident_oom;
   // Installed by a slot cache. Frees expert slots so that a device charge or
   // allocation of `bytes` can be retried; returns the bytes freed, 0 when
   // nothing more can be freed. Synchronizes the state stream.

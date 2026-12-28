@@ -8,6 +8,7 @@
 #include "hip/timing.h"
 #include "hip_cleanup.h"
 #include "hipdnn_ep_runtime.h"
+#include "oom_retry.h"
 #include "op_profile.h"
 #include "residency_budget.h"
 #include "runtime_state_internal.h"
@@ -194,7 +195,7 @@ void create_transient_arena(RuntimeState *state, size_t constants_bytes) {
   const size_t bytes = transient_arena_mib(state, constants_bytes) << 20;
   if (bytes == 0)
     return;
-  if (!hipdnn_ep_state_reserve_device_bytes(state, bytes)) {
+  if (hipdnn_ep_residency_budget_reserve(bytes) != 0) {
     fprintf(stderr,
             "[ARENA] skipping the transient arena: it does not fit in the "
             "device budget. Transient buffers will use hipMalloc.\n");
@@ -236,11 +237,7 @@ void destroy_transient_arena(RuntimeState *state) {
 }
 } // namespace
 
-// `freed` accumulates what earlier reclaims for the same request gave back, so
-// each reclaim only asks for the bytes still missing.
-static bool reclaim_device_bytes(RuntimeState *state, size_t bytes,
-                                 size_t *freed) {
-  const size_t missing = bytes > *freed ? bytes - *freed : 0;
+static size_t reclaim_device_bytes(RuntimeState *state, size_t missing) {
   size_t got = 0;
   // A busy state is excluded from the registry. Its own call can still
   // release an unlocked pool through the existing per-state reclaimer.
@@ -253,22 +250,10 @@ static bool reclaim_device_bytes(RuntimeState *state, size_t bytes,
     if (hipGetDevice(&device) == hipSuccess)
       got = hipdnn_ep_qmoe_cache_release_one(device, state, missing);
   }
-  *freed += got;
-  return got > 0;
+  return got;
 }
 
-static bool reserve_device_bytes(RuntimeState *state, size_t bytes,
-                                 size_t *freed, bool may_reclaim) {
-  if (bytes == 0) {
-    return true;
-  }
-  do {
-    if (hipdnn_ep_residency_budget_reserve(bytes) == 0) {
-      return true;
-    }
-  } while (may_reclaim && reclaim_device_bytes(state, bytes, freed));
-  if (!may_reclaim)
-    return false;
+static void log_device_budget_exhausted(RuntimeState *state, size_t bytes) {
   size_t budget = 0;
   size_t reserved = 0;
   size_t peak = 0;
@@ -279,12 +264,18 @@ static bool reserve_device_bytes(RuntimeState *state, size_t bytes,
           "already reserved (state=%p). Raise residency_budget_mb (0 "
           "disables the limit).\n",
           bytes, reserved, budget, static_cast<void *>(state));
-  return false;
 }
 
 bool hipdnn_ep_state_reserve_device_bytes(RuntimeState *state, size_t bytes) {
-  size_t freed = 0;
-  return reserve_device_bytes(state, bytes, &freed, true);
+  if (bytes == 0)
+    return true;
+  auto reserve = [bytes] { return hipdnn_ep_residency_budget_reserve(bytes); };
+  const int result = hipdnn_ep::retryOnOom(
+      reserve(), -1, bytes, reserve,
+      [state](size_t missing) { return reclaim_device_bytes(state, missing); });
+  if (result != 0)
+    log_device_budget_exhausted(state, bytes);
+  return result == 0;
 }
 
 void hipdnn_ep_state_release_device_bytes(size_t bytes) {
@@ -330,23 +321,28 @@ static hipError_t state_device_alloc(RuntimeState *state, void **ptr,
       return hipSuccess;
     }
   }
-  hipError_t err = hipSuccess;
-  size_t freed = 0;
-  for (;;) {
-    if (!reserve_device_bytes(state, size, &freed, may_reclaim)) {
-      *ptr = nullptr;
+  bool budget_denied = false;
+  auto allocate = [&] {
+    budget_denied = hipdnn_ep_residency_budget_reserve(size) != 0;
+    if (budget_denied)
       return hipErrorOutOfMemory;
+    const auto err = hipMalloc(ptr, size);
+    if (err != hipSuccess) {
+      hipdnn_ep_state_release_device_bytes(size);
+      if (err == hipErrorOutOfMemory)
+        (void)hipGetLastError();
     }
-    err = hipMalloc(ptr, size);
-    if (err == hipSuccess) {
-      break;
-    }
-    hipdnn_ep_state_release_device_bytes(size);
-    if (err != hipErrorOutOfMemory || !may_reclaim ||
-        !reclaim_device_bytes(state, size, &freed)) {
-      return err;
-    }
-    (void)hipGetLastError();
+    return err;
+  };
+  const auto err = hipdnn_ep::retryOnOom(
+      allocate(), hipErrorOutOfMemory, size, allocate,
+      [state](size_t missing) { return reclaim_device_bytes(state, missing); },
+      may_reclaim);
+  if (err != hipSuccess) {
+    *ptr = nullptr;
+    if (budget_denied && may_reclaim)
+      log_device_budget_exhausted(state, size);
+    return err;
   }
   if (!state->device_charges) {
     state->device_charges = new DeviceCharges();
@@ -638,10 +634,6 @@ int hipdnn_ep_state_init_with_fs(RuntimeState **out_state, void *fs,
   // No policy object to hold: MatMulNBits latches its mode process-wide.
   hip_matmul_nbits_autotune_set_mode(hipdnn_ep_runtime_get_provider_option(
       *out_state, "matmul_autotune_mode"));
-  // The registry is native, so its address outlives the session (runtime.bc's
-  // own functions would not); a native model's copy is removed at cleanup.
-  hip_custom_kernels_add_oom_release(*out_state,
-                                     &hipdnn_ep_qmoe_cache_release_one);
 #endif
 
   if (!metadata_blob || blob_size == 0) {
@@ -797,6 +789,7 @@ static int initialize_state_handles(RuntimeState **out_state,
   state->qmoe_expert_cache = nullptr;
   state->qmoe_expert_cache_destroy = nullptr;
   state->qmoe_expert_cache_failed = false;
+  state->qmoe_expert_cache_resident_oom = false;
   state->qmoe_expert_cache_reclaim = nullptr;
   state->qmoe_expert_cache_busy = false;
   state->kv_mirror_table = nullptr;
@@ -1441,7 +1434,6 @@ int hipdnn_ep_state_cleanup(RuntimeState *state) {
 #if defined(HIPDNN_EP_REAL_RUNTIME)
   hip_gqa_autotune_destroy(state->gqa_autotune_policy);
   state->gqa_autotune_policy = nullptr;
-  hip_custom_kernels_remove_oom_release(state);
 #endif
   // Wait out any cross-session reclaim before tearing down the state.
   hipdnn_ep_qmoe_cache_unregister(state);
@@ -2272,7 +2264,8 @@ size_t hipdnn_ep_state_get_workspace_size(RuntimeState *state) {
   return state ? state->workspace_size : 0;
 }
 
-int hipdnn_ep_state_ensure_workspace(RuntimeState *state, size_t needed_size) {
+static int ensure_workspace(RuntimeState *state, size_t needed_size,
+                            bool may_reclaim) {
   if (!state)
     return -1;
   if (needed_size == 0)
@@ -2311,14 +2304,16 @@ int hipdnn_ep_state_ensure_workspace(RuntimeState *state, size_t needed_size) {
   // The growth headroom is optional, so only the exact size may release an
   // expert pool.
   hipError_t err = state_device_alloc(state, &state->workspace, alloc_size,
-                                      alloc_size == needed_size);
+                                      may_reclaim && alloc_size == needed_size);
   if (err != hipSuccess && alloc_size > needed_size) {
     (void)hipGetLastError();
     alloc_size = needed_size;
-    err = hipdnn_ep_state_device_alloc(state, &state->workspace, alloc_size);
+    err = state_device_alloc(state, &state->workspace, alloc_size, may_reclaim);
   }
   if (err != hipSuccess) {
     state->workspace = nullptr;
+    if (!may_reclaim)
+      return -1;
     state->workspace_unmet = err == hipErrorOutOfMemory ? needed_size : 0;
     // wrap_qmoe can retry after releasing the active pool's operands.
     if (!state->qmoe_expert_cache_busy || !state->workspace_unmet)
@@ -2335,6 +2330,14 @@ int hipdnn_ep_state_ensure_workspace(RuntimeState *state, size_t needed_size) {
       "[workspace] Allocated shared workspace: %zu bytes (requested %zu)\n",
       alloc_size, needed_size);
   return 0;
+}
+
+int hipdnn_ep_state_ensure_workspace(RuntimeState *state, size_t needed_size) {
+  return ensure_workspace(state, needed_size, true);
+}
+
+int hipdnn_ep_state_try_workspace(RuntimeState *state, size_t needed_size) {
+  return ensure_workspace(state, needed_size, false);
 }
 
 // Pinned host mirror used for the small (k * sizeof(int32_t) + k * elem_size)
