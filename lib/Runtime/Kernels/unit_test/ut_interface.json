@@ -1558,6 +1558,133 @@
       "gaps": []
     },
     {
+      "leaf": "rope/Xfp16_Wfp16_Yfp16",
+      "package_executable": "hipdnn-kernel-ut-rope-xfp16-wfp16-yfp16.exe",
+      "source": "test_rope.cpp",
+      "capabilities": {
+        "coverage": true,
+        "timing": "shared",
+        "mode": "label_only",
+        "rank": false
+      },
+      "suite": {
+        "args": [
+          "--coverage"
+        ],
+        "coverage_default": "HIPDNN_UT_COVERAGE, else 3"
+      },
+      "custom": {
+        "selected_by": "any of the parameters below",
+        "params": [
+          {
+            "name": "batch",
+            "flag": "--batch",
+            "make": "BATCH",
+            "type": "int",
+            "exe_default": 1,
+            "make_default": 1,
+            "description": "Batch."
+          },
+          {
+            "name": "seq",
+            "flag": "--seq",
+            "make": "SEQ",
+            "type": "int",
+            "exe_default": 7,
+            "make_default": 7,
+            "description": "Sequence length."
+          },
+          {
+            "name": "heads",
+            "flag": "--heads",
+            "make": "HEADS",
+            "type": "int",
+            "exe_default": 32,
+            "make_default": 32,
+            "description": "Heads."
+          },
+          {
+            "name": "head_dim",
+            "flag": "--head-dim",
+            "make": "HEAD_DIM",
+            "type": "int",
+            "exe_default": 128,
+            "make_default": 128,
+            "description": "Head size."
+          },
+          {
+            "name": "rotary_dim",
+            "flag": "--rotary-dim",
+            "make": "ROTARY_DIM",
+            "type": "int",
+            "description": "Rotated columns of each head, even. Unset uses head_dim."
+          },
+          {
+            "name": "layout",
+            "flag": "--layout",
+            "make": "LAYOUT",
+            "type": "enum",
+            "choices": [
+              "bsnh",
+              "bnsh"
+            ],
+            "exe_default": "bsnh",
+            "make_default": "bsnh",
+            "description": "bsnh: [B, S, H, D]; bnsh: [B, H, S, D]."
+          },
+          {
+            "name": "table",
+            "flag": "--table",
+            "make": "TABLE",
+            "type": "enum",
+            "choices": [
+              "token",
+              "position",
+              "shared",
+              "ids"
+            ],
+            "exe_default": "token",
+            "make_default": "token",
+            "description": "cos/sin rows: token = batch * seq rows, position = seq rows shared by the batch, shared = one row (all without position_ids), ids = position_ids into a 37-row table."
+          },
+          {
+            "name": "seed",
+            "flag": "--seed",
+            "make": "SEED",
+            "type": "int",
+            "description": "Seed of the random inputs. Unset uses 0, as in the suite."
+          }
+        ],
+        "constraints": [
+          "unknown, incomplete or out-of-range arguments exit 2"
+        ],
+        "checks": [
+          "1 <= batch <= 4096",
+          "1 <= seq <= 65536",
+          "1 <= heads <= 256",
+          "2 <= head_dim <= 1024",
+          "rotary_dim % 2 == 0 and rotary_dim <= head_dim",
+          "seed >= 0"
+        ]
+      },
+      "examples": [
+        {
+          "name": "suite_tier1",
+          "coverage": 1
+        },
+        {
+          "name": "paged_prefill_q_32_heads",
+          "values": {
+            "seq": 512,
+            "heads": 32,
+            "head_dim": 128,
+            "table": "position"
+          }
+        }
+      ],
+      "gaps": []
+    },
+    {
       "leaf": "cast/Xfp32_Yfp64",
       "package_executable": "hipdnn-kernel-ut-cast-xfp32-yfp64.exe",
       "source": "test_cast.cpp",
