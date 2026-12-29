@@ -2540,8 +2540,8 @@ int hipdnn_ep_state_ensure_qlpnormalization_scratch(RuntimeState *state,
   if (state->qlpnormalization_scratch_size >= needed_size)
     return 0;
 
-  const size_t alloc_size =
-      hipdnn_ep::grownCapacity(state->qlpnormalization_scratch_size, needed_size);
+  const size_t alloc_size = hipdnn_ep::grownCapacity(
+      state->qlpnormalization_scratch_size, needed_size);
 
   if (state->qlpnormalization_scratch) {
     if (state->stream) {
@@ -2898,8 +2898,8 @@ int hipdnn_ep_state_ensure_paged_attention_scratch(RuntimeState *state,
   if (state->paged_attention_scratch_size >= needed_size)
     return 0;
 
-  const size_t alloc_size =
-      hipdnn_ep::grownCapacity(state->paged_attention_scratch_size, needed_size);
+  const size_t alloc_size = hipdnn_ep::grownCapacity(
+      state->paged_attention_scratch_size, needed_size);
 
   if (state->paged_attention_scratch) {
     // An earlier launch may still be reading the old buffer.
