@@ -538,13 +538,18 @@ if(HIP_EP_BUILD_ET_REL_KERNELS)
     set(_et_rel_ops
         rms_norm skip_rms_norm swiglu cast slice gather scatter_nd rope
         matmul_nbits gqa
-        kquant/kquant_get_rows kquant/kquant_matmul
+        grid_sample group_norm conv multi_head_attention concat resize pad
+        kquant/kquant_get_rows kquant/kquant_matmul kquant/kquant_mmq
+        row_program/row_program
         token_major_gqa/token_major_gqa)
     set(_et_rel_headers
         ${PROJECT_SOURCE_DIR}/include/hip/kquant_abi.h
+        ${PROJECT_SOURCE_DIR}/include/hip/kquant_iquant_grids.h
+        ${PROJECT_SOURCE_DIR}/include/hip/row_program_abi.h
         ${CMAKE_CURRENT_SOURCE_DIR}/include/hip_custom_kernels.h
         ${CMAKE_CURRENT_SOURCE_DIR}/include/hip_arch_compat.h
         ${CMAKE_CURRENT_SOURCE_DIR}/include/hip_descriptor_plan.h
+        ${CMAKE_CURRENT_SOURCE_DIR}/include/hip_qdq_io.h
         ${CMAKE_CURRENT_SOURCE_DIR}/include/debug_log.h)
     set(_et_rel_cc "")
     set(_et_rel_platform_flags "-x" "hip")

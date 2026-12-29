@@ -174,16 +174,59 @@ void testKQuantMoeTokenMajorGqaAndScatterNdPlanners() {
   CHECK(std::strcmp(idsPlan.symbol, "hipep_native_moe_route_ids") == 0);
   CHECK(std::strcmp(wtsPlan.symbol, "hipep_native_moe_route_weights") == 0);
 
+  // Routed MoE lane selection: K=256 (8 groups) picks `_l8`, K=1536 (48 groups)
+  // picks `_l16`, and K=2048 (64 groups) picks full-wave base.
   CHECK(hip_ep::plan_kquant_mul_mat_id_swiglu_q8_1(
       "q4_k", 1, 1, 2, 8, 256, 256, 1.0f, 0.0f, 0.0f, 0, p, symBuf));
+  CHECK(std::strcmp(p.symbol,
+                    "hipep_native_kquant_mul_mat_id_swiglu_q8_1_q4_k_r1_l8") ==
+        0);
+  CHECK(hip_ep::plan_kquant_mul_mat_id_swiglu_q8_1(
+      "q2_k", 1, 1, 8, 512, 2688, 1536, 1.0f, 0.0f, 0.0f, 0, p, symBuf));
+  CHECK(std::strcmp(p.symbol,
+                    "hipep_native_kquant_mul_mat_id_swiglu_q8_1_q2_k_l16") ==
+        0);
+  CHECK(hip_ep::plan_kquant_mul_mat_id_swiglu_q8_1(
+      "q4_k", 1, 1, 2, 8, 256, 2048, 1.0f, 0.0f, 0.0f, 0, p, symBuf));
   CHECK(std::strcmp(p.symbol,
                     "hipep_native_kquant_mul_mat_id_swiglu_q8_1_q4_k_r1") == 0);
   CHECK(hip_ep::plan_kquant_mul_mat_id_wsum_q8_1("q6_k", 1, 2, 8, 256, 256, p,
                                                  symBuf));
   CHECK(std::strcmp(p.symbol,
+                    "hipep_native_kquant_mul_mat_id_wsum_q8_1_q6_k_l8") == 0);
+  CHECK(hip_ep::plan_kquant_mul_mat_id_wsum_q8_1("q6_k", 1, 2, 8, 256, 4096, p,
+                                                 symBuf));
+  CHECK(std::strcmp(p.symbol,
                     "hipep_native_kquant_mul_mat_id_wsum_q8_1_q6_k") == 0);
 
-  // Token-major GQA + ScatterND none.
+  // Fused MMVQ parts (decode M=1) + RowProgram + Tiled MMQ (prefill M >= 9).
+  const int64_t partNs[2] = {6144, 1024};
+  CHECK(hip_ep::plan_kquant_matmul_q8_1_parts("q2_k", 1, partNs, 2, 3584, p,
+                                              symBuf));
+  CHECK(std::strcmp(p.symbol, "hipep_native_kquant_mmvq_parts2_q2_k") == 0);
+  CHECK(p.block_x == 32u && p.grid_x == 7168u);
+
+  CHECK(hip_ep::plan_row_program(1, 3584, 9, 2, 2, 4, 2, 0, 1, p));
+  CHECK(std::strcmp(p.symbol, "hipep_native_row_program_p4_r4") == 0);
+  CHECK(p.block_x == 896u && p.grid_x == 1u);
+
+  hip_ep::KernelLaunchPlan packPlan, mmqPlan;
+  uint64_t mmqScratch = 0;
+  CHECK(hip_ep::plan_kquant_mmq("q2_k", 1, 72, 6144, 3584, packPlan, mmqPlan,
+                                mmqScratch, symBuf));
+  CHECK(std::strcmp(packPlan.symbol, "hipep_native_kquant_pack_mmq_q8_1_d4") ==
+        0);
+  CHECK(std::strcmp(mmqPlan.symbol, "hipep_native_kquant_mmq_q2_k_j32") == 0);
+  CHECK(mmqPlan.block_x == 32u && mmqPlan.block_y == 4u);
+
+  CHECK(hip_ep::plan_kquant_swiglu_mmq("q4_k", "q4_k", 1, 72, 3584, 3584, 0,
+                                       packPlan, mmqPlan, mmqScratch, symBuf));
+  CHECK(std::strcmp(packPlan.symbol, "hipep_native_kquant_pack_mmq_q8_1_ds4") ==
+        0);
+  CHECK(std::strcmp(mmqPlan.symbol, "hipep_native_kquant_mmq_glu_q4_k_j64") ==
+        0);
+
+  // Token-major GQA + ScatterND none (out-of-place vs fused f32->f16 in-place).
   CHECK(hip_ep::plan_token_major_gqa(1, 8, 4, 2, 256, 64, 1, false, 0, 0.125f,
                                      p));
   CHECK(std::strcmp(p.symbol, "hipep_native_token_major_gqa_d64") == 0);
@@ -193,6 +236,125 @@ void testKQuantMoeTokenMajorGqaAndScatterNdPlanners() {
   const int64_t dims[1] = {256};
   CHECK(hip_ep::plan_scatter_nd_none(32768, 8, 128, 1, strides, dims, 2, p));
   CHECK(std::strcmp(p.symbol, "hipep_native_scatter_nd_none_b16") == 0);
+  CHECK(p.grid_x == 128u);
+  CHECK(hip_ep::plan_scatter_nd_none(32768, 1, 128, 1, strides, dims, 2, p,
+                                     /*is_inplace=*/true,
+                                     /*f32_to_f16=*/true));
+  CHECK(std::strcmp(p.symbol, "hipep_native_scatter_nd_none_f32_to_f16") == 0);
+  CHECK(p.grid_x == 1u);
+
+  // Pass 1-3 GGUF gap-closing planners: Q8 epilogues, mixed parts3, fused MoE
+  // route, single-dispatch QK-norm+RoPE+KV-scatter, and routed-MoE MMQ.
+  const int64_t qkvNs[3] = {6144, 1024, 1024};
+  CHECK(hip_ep::plan_kquant_matmul_q8_1_parts3_mixed("q2_k", "q2_k", "q4_k", 1,
+                                                     qkvNs, 3584, p));
+  CHECK(std::strcmp(p.symbol,
+                    "hipep_native_kquant_mmvq_parts3_q2_k_q2_k_q4_k") == 0);
+  CHECK(p.grid_x == 8192u && p.block_x == 32u);
+
+  CHECK(hip_ep::plan_moe_route_fused(1, 512, 8, 0, false, 6.1e-5f, false, 1.0f,
+                                     false, p));
+  CHECK(std::strcmp(p.symbol, "hipep_native_moe_route_fused") == 0);
+  CHECK(p.grid_x == 1u && p.block_x == 32u);
+
+  CHECK(hip_ep::plan_token_major_gqa(1, 1, 48, 8, 512, 128, 1, false, 0,
+                                     0.0883883f, p, /*q8_out=*/true));
+  CHECK(std::strcmp(p.symbol, "hipep_native_token_major_gqa_q8_d128") == 0);
+  CHECK(p.scalars[p.num_scalars - 1].i32 == 1);
+
+  CHECK(hip_ep::plan_token_major_gqa(1, 71, 48, 8, 512, 128, 1, false, 0,
+                                     0.0883883f, p, /*q8_out=*/true));
+  CHECK(p.scalars[p.num_scalars - 1].i32 == 0);
+
+  CHECK(hip_ep::plan_qk_norm_rope_kv_scatter(1, 48, 8, 512, 128, true, 128,
+                                             1e-5f, 1e-5f, p));
+  CHECK(std::strcmp(p.symbol, "hipep_native_qk_norm_rope_kv_scatter_d128") ==
+        0);
+  CHECK(p.grid_x == 64u && p.grid_y == 1u && p.block_x == 32u);
+
+  CHECK(hip_ep::plan_qk_norm_rope_kv_scatter(71, 48, 8, 4096, 128, false, 0,
+                                             1e-5f, 1e-5f, p));
+  CHECK(std::strcmp(p.symbol, "hipep_native_qk_norm_norope_kv_scatter_d128") ==
+        0);
+  CHECK(p.grid_x == 64u && p.grid_y == 71u && p.block_x == 32u);
+
+  hip_ep::KernelLaunchPlan routesPlan, tilesPlan, moePackPlan, moeMmqPlan;
+  hip_ep::KQuantMmqMoeScratchSizes moeSc{};
+  CHECK(hip_ep::plan_kquant_mmq_moe("q2_k", 71, 1, 8, 512, 2688, 1536, true, 0,
+                                    routesPlan, tilesPlan, moePackPlan,
+                                    moeMmqPlan, moeSc, symBuf));
+  CHECK(std::strcmp(moeMmqPlan.symbol,
+                    "hipep_native_kquant_mmq_moe_glu_q2_k_j16") == 0);
+  CHECK(hip_ep::plan_kquant_moe_wsum_f32(71, 8, 1536, p, /*q8_out=*/true));
+  CHECK(std::strcmp(p.symbol, "hipep_native_kquant_moe_wsum_q8_1") == 0);
+}
+
+void testVisionDiffusionPlanners() {
+  hip_ep::KernelLaunchPlan p;
+
+  // 16B-widened YOLO C2f channel slice: [1, 64, 80, 80] -> [1, 32, 80, 80] fp16.
+  const int64_t slIn[4] = {1, 64, 80, 80};
+  const int64_t slOut[4] = {1, 32, 80, 80};
+  const int64_t slStart[4] = {0, 32, 0, 0};
+  const int64_t slStep[4] = {1, 1, 1, 1};
+  CHECK(hip_ep::plan_slice(4, slIn, slOut, slStart, slStep, 2, p,
+                           /*min_align_bytes=*/256));
+  CHECK(std::strcmp(p.symbol, "hipep_native_slice_b16") == 0);
+  CHECK(p.grid_x == 100u && p.scalars[0].i64 == 2);
+
+  // GridSample bilinear border fp16.
+  CHECK(hip_ep::plan_grid_sample(1, 64, 32, 32, 64, 64, /*mode=*/1,
+                                 /*padding_mode=*/1, /*align_corners=*/0,
+                                 HIP_DTYPE_FLOAT16, p));
+  CHECK(std::strcmp(p.symbol,
+                    "hipep_native_grid_sample_bilinear_border_f16") == 0);
+
+  // GroupNorm register row path (NCHW aligned) + fused NHWC fallback.
+  CHECK(hip_ep::plan_group_norm(1, 320, 32 * 32, 32, /*channels_last=*/0,
+                                HIP_GROUP_NORM_ACT_SILU, 0.0f, 1e-5f,
+                                HIP_DTYPE_FLOAT16, /*has_residual=*/false, 256,
+                                p));
+  CHECK(std::strcmp(p.symbol, "hipep_native_group_norm_row_f16_b512_c4") == 0);
+  CHECK(p.grid_x == 32u && p.block_x == 512u);
+
+  CHECK(hip_ep::plan_group_norm(1, 32, 17, 8, /*channels_last=*/1,
+                                HIP_GROUP_NORM_ACT_NONE, 0.0f, 1e-5f,
+                                HIP_DTYPE_FLOAT32, /*has_residual=*/true, 256,
+                                p));
+  CHECK(std::strcmp(p.symbol, "hipep_native_group_norm_fused_res_f32") == 0);
+
+  // MultiHeadAttention BSND flash prefill.
+  CHECK(hip_ep::plan_multi_head_attention_bsnd(2, 16, 256, 256, 64, 0.125f, 0,
+                                               256, p));
+  CHECK(std::strcmp(p.symbol, "hipep_native_mha_bsnd_d64_bkv64_f16") == 0);
+  CHECK(p.grid_x == 4u && p.grid_y == 16u && p.grid_z == 2u &&
+        p.block_x == 128u);
+
+  // Conv depthwise + direct.
+  CHECK(hip_ep::plan_conv(HIP_DTYPE_FLOAT16, 2, 1, 96, 96, 56, 56, 1, 56, 56, 1,
+                          7, 7, 1, 1, 1, 1, 3, 3, 0, 1, 1, 1, 96, true, p));
+  CHECK(std::strcmp(p.symbol,
+                    "hipep_native_conv_depthwise_bias_b256_t4_f16") == 0);
+
+  // Multi-input 16B-coalesced Concat8.
+  const int64_t catW[4] = {32 * 80 * 80, 32 * 80 * 80, 32 * 80 * 80,
+                           32 * 80 * 80};
+  CHECK(hip_ep::plan_concat8(4, catW, 1, 2, 256, p));
+  CHECK(std::strcmp(p.symbol, "hipep_native_concat8_b16_i32") == 0);
+
+  // Resize 16B-vectorized nearest + linear.
+  CHECK(hip_ep::plan_resize(HIP_DTYPE_FLOAT16, 2, 2, 1, 128, 40, 40, 1, 80, 80,
+                            1, /*mode=*/0, /*coord_transform=*/1,
+                            /*nearest_mode=*/2, 2.0f, 2.0f, 0.0f, 256, p));
+  CHECK(std::strcmp(p.symbol, "hipep_native_resize_nearest_rows_b2_v8") == 0);
+
+  // Pad fast merged 4x kernel.
+  const int64_t padIn[4] = {1, 64, 32, 32};
+  const int64_t padOut[4] = {1, 64, 34, 34};
+  const int64_t padLow[4] = {0, 0, 1, 1};
+  CHECK(hip_ep::plan_pad(4, padIn, padOut, padLow, 2, /*pad_mode=*/1,
+                         /*has_fill_buffer=*/false, 0, p));
+  CHECK(std::strcmp(p.symbol, "hipep_native_pad_fast_m1_b2") == 0);
 }
 
 } // namespace
@@ -204,6 +366,7 @@ int main() {
   testCastSliceGatherRopePlanners();
   testMatmulNbitsAndGqaPlanners();
   testKQuantMoeTokenMajorGqaAndScatterNdPlanners();
+  testVisionDiffusionPlanners();
   if (g_failures != 0) {
     std::fprintf(stderr, "%d check(s) failed\n", g_failures);
     return 1;

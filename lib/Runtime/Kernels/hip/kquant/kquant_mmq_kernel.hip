@@ -3,14 +3,16 @@
  * Licensed under the MIT License.
  */
 
-#include "kquant_mmq_launch.h"
-
 #include "hip/kquant_abi.h"
 #include "hip_custom_kernels.h"
+#include "kquant_mmq_device.h"
 
+#if !defined(HIP_EP_DEVICE_ONLY)
+#include "kquant_mmq_launch.h"
+
+#include <algorithm>
 #include <atomic>
 #include <cstddef>
-#include <algorithm>
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
@@ -85,9 +87,7 @@ size_t blockAlignment(int formatId) {
   }
 }
 
-bool isWholeSteps(int64_t K) {
-  return K % kquant_mmq::kReductionStep == 0;
-}
+bool isWholeSteps(int64_t K) { return K % kquant_mmq::kReductionStep == 0; }
 
 /// Whether MMQ takes K for the format: whole 256-value steps, or for a
 /// 32-value format at least one step and whole blocks, a last part of a step
@@ -99,9 +99,7 @@ bool reducesK(int64_t K, int formatId) {
 }
 
 /// The part of K MMQ reduces: its whole 256-value steps.
-int64_t wholeSteps(int64_t K) {
-  return K - K % kquant_mmq::kReductionStep;
-}
+int64_t wholeSteps(int64_t K) { return K - K % kquant_mmq::kReductionStep; }
 
 /// The part of K MMQ reduces of a format's rows: all of a 32-value format's
 /// (a last part of a 256-value step as mmqKernel shifts it), else whole
@@ -261,8 +259,9 @@ int launchDense(void *stream, int formatId, const void *mmqActivation,
   const int status =
       launchMmq(static_cast<hipStream_t>(stream), formatId, problem);
   if (status < 0)
-    std::fprintf(stderr, "[custom_kernels] hip_kquant_mmq: no MMQ "
-                         "kernel for format %d\n",
+    std::fprintf(stderr,
+                 "[custom_kernels] hip_kquant_mmq: no MMQ "
+                 "kernel for format %d\n",
                  formatId);
   if (status != 0 || splits == 1)
     return status;
@@ -289,11 +288,10 @@ int launchDense(void *stream, int formatId, const void *mmqActivation,
 /// the halves of it past the last whole step, the values the whole steps
 /// already hold zero (zero quants and scales).
 template <bool StoreSums>
-__global__ void
-packMmqQ8_1Kernel(const hip_q8_1_block_t *__restrict__ source,
-                  ActivationBlock *__restrict__ destination,
-                  const int32_t *__restrict__ sourceRows, int64_t M,
-                  int64_t packedK, int64_t sourceK) {
+__global__ void packMmqQ8_1Kernel(const hip_q8_1_block_t *__restrict__ source,
+                                  ActivationBlock *__restrict__ destination,
+                                  const int32_t *__restrict__ sourceRows,
+                                  int64_t M, int64_t packedK, int64_t sourceK) {
   const int64_t packed = packedValues(packedK);
   const int64_t valueBase =
       (static_cast<int64_t>(blockDim.x) * blockIdx.y + threadIdx.x) * 4;
@@ -315,8 +313,7 @@ packMmqQ8_1Kernel(const hip_q8_1_block_t *__restrict__ source,
   const int64_t sourceBlock = value / HIP_Q8_1_BLOCK_ELEMENTS;
   const int quantIndex = static_cast<int>(valueBase % kActivationBlockValues);
   const int blockInMmq = quantIndex / HIP_Q8_1_BLOCK_ELEMENTS;
-  const int wordInBlock =
-      (quantIndex % HIP_Q8_1_BLOCK_ELEMENTS) / sizeof(int);
+  const int wordInBlock = (quantIndex % HIP_Q8_1_BLOCK_ELEMENTS) / sizeof(int);
   const hip_q8_1_block_t &sourceValue =
       source[sourceRow * (sourceK / HIP_Q8_1_BLOCK_ELEMENTS) + sourceBlock];
   ActivationBlock &destinationValue =
@@ -405,9 +402,10 @@ __global__ void quantizeMmqQ8_1D4Kernel(const float *__restrict__ activation,
 /// quantizeMmqQ8_1D4Kernel for the formats that read the blocks' sums: each
 /// 32 values quantized as hip_quantize_q8_1 quantizes them (its scale, its
 /// rounding, its scaled sum), straight into the MMQ layout's ds4 pairs.
-__global__ void quantizeMmqQ8_1Ds4Kernel(const float *__restrict__ activation,
-                                         ActivationBlock *__restrict__ quantized,
-                                         int64_t M, int64_t K) {
+__global__ void
+quantizeMmqQ8_1Ds4Kernel(const float *__restrict__ activation,
+                         ActivationBlock *__restrict__ quantized, int64_t M,
+                         int64_t K) {
   const int64_t valueBase =
       (static_cast<int64_t>(blockDim.x) * blockIdx.y + threadIdx.x) * 4;
   if (valueBase >= K)
@@ -425,7 +423,8 @@ __global__ void quantizeMmqQ8_1Ds4Kernel(const float *__restrict__ activation,
 
   const float scale = maximum / 127.0f;
   const auto quantize = [&](float value) {
-    const int quant = scale == 0.0f ? 0 : static_cast<int>(roundf(value / scale));
+    const int quant =
+        scale == 0.0f ? 0 : static_cast<int>(roundf(value / scale));
     return quant < -127 ? -127 : (quant > 127 ? 127 : quant);
   };
   const int qx = quantize(values.x), qy = quantize(values.y),
@@ -443,9 +442,9 @@ __global__ void quantizeMmqQ8_1Ds4Kernel(const float *__restrict__ activation,
       make_char4(static_cast<int8_t>(qx), static_cast<int8_t>(qy),
                  static_cast<int8_t>(qz), static_cast<int8_t>(qw));
   if (quantIndex % HIP_Q8_1_BLOCK_ELEMENTS == 0)
-    destination.ds4[quantIndex / HIP_Q8_1_BLOCK_ELEMENTS] = make_half2(
-        __float2half_rn(scale),
-        __float2half_rn(scale * static_cast<float>(quantizedSum)));
+    destination.ds4[quantIndex / HIP_Q8_1_BLOCK_ELEMENTS] =
+        make_half2(__float2half_rn(scale),
+                   __float2half_rn(scale * static_cast<float>(quantizedSum)));
 }
 
 int launchFromF32(void *stream, int formatId, const float *activation,
@@ -456,9 +455,8 @@ int launchFromF32(void *stream, int formatId, const float *activation,
       (K + quantizeThreads * 4 - 1) / (quantizeThreads * 4);
   if (quantizeGridY <= 0 ||
       quantizeGridY > std::numeric_limits<unsigned>::max()) {
-    std::fprintf(stderr,
-                 "[custom_kernels] hip_kquant_mmq_f32: quantization "
-                 "grid overflow\n");
+    std::fprintf(stderr, "[custom_kernels] hip_kquant_mmq_f32: quantization "
+                         "grid overflow\n");
     return -1;
   }
   hipLaunchKernelGGL(
@@ -493,9 +491,8 @@ bool hasValidPackedMmqArguments(const void *mmqActivation,
 
 } // namespace
 
-extern "C" int hip_kquant_mmq_is_supported(int64_t M, int64_t N,
-                                                 int64_t K, int64_t batchCount,
-                                                 int formatId) {
+extern "C" int hip_kquant_mmq_is_supported(int64_t M, int64_t N, int64_t K,
+                                           int64_t batchCount, int formatId) {
   if (!isMmqFormat(formatId) || M < kMinInputRows || N <= 0 ||
       !reducesK(K, formatId) || batchCount <= 0 ||
       M > std::numeric_limits<int>::max() ||
@@ -520,8 +517,7 @@ extern "C" int hip_kquant_mmq_is_supported(int64_t M, int64_t N,
 
 extern "C" size_t hip_kquant_mmq_scratch_bytes(int64_t rows, int64_t N,
                                                int64_t K, int format_id) {
-  if (rows <= 0 || N <= 0 || K <= 0 ||
-      rows > std::numeric_limits<int>::max() ||
+  if (rows <= 0 || N <= 0 || K <= 0 || rows > std::numeric_limits<int>::max() ||
       N > std::numeric_limits<int>::max() ||
       K > std::numeric_limits<int>::max())
     return 0;
@@ -553,11 +549,12 @@ extern "C" int hip_kquant_mmq_packed_q8_1_configured(
                      N, K, K, batchCount, tileWidth);
 }
 
-extern "C" int
-hip_kquant_mmq_packed_q8_1(void *stream, const void *mmqActivation,
-                                 const void *packedWeights, float *output,
-                                 int64_t M, int64_t N, int64_t K,
-                                 int64_t batchCount, int formatId) {
+extern "C" int hip_kquant_mmq_packed_q8_1(void *stream,
+                                          const void *mmqActivation,
+                                          const void *packedWeights,
+                                          float *output, int64_t M, int64_t N,
+                                          int64_t K, int64_t batchCount,
+                                          int formatId) {
   return hip_kquant_mmq_packed_q8_1_configured(
       stream, mmqActivation, packedWeights, output, M, N, K, batchCount,
       formatId, /*tileWidth=*/0);
@@ -565,9 +562,9 @@ hip_kquant_mmq_packed_q8_1(void *stream, const void *mmqActivation,
 
 extern "C" int
 hip_kquant_mmq_from_q8_1(void *stream, const void *quantizedActivation,
-                               void *mmqScratch, const void *packedWeights,
-                               float *output, int64_t M, int64_t N, int64_t K,
-                               int64_t batchCount, int formatId) {
+                         void *mmqScratch, const void *packedWeights,
+                         float *output, int64_t M, int64_t N, int64_t K,
+                         int64_t batchCount, int formatId) {
   if (!quantizedActivation || !isMmqFormat(formatId) ||
       reinterpret_cast<uintptr_t>(quantizedActivation) %
               HIP_Q8_1_BLOCK_ALIGNMENT !=
@@ -577,18 +574,17 @@ hip_kquant_mmq_from_q8_1(void *stream, const void *quantizedActivation,
     return -1;
   }
   const int status =
-      packMmqQ8_1(stream, kquant_mmq::readsSums(formatId),
-                  quantizedActivation, mmqScratch, /*sourceRows=*/nullptr, M,
-                  K, K, batchCount);
+      packMmqQ8_1(stream, kquant_mmq::readsSums(formatId), quantizedActivation,
+                  mmqScratch, /*sourceRows=*/nullptr, M, K, K, batchCount);
   if (status != 0)
     return status;
-  return launchDense(stream, formatId, mmqScratch, packedWeights, output, M,
-                     N, K, K, batchCount, /*tileWidth=*/0, /*upWeights=*/nullptr,
+  return launchDense(stream, formatId, mmqScratch, packedWeights, output, M, N,
+                     K, K, batchCount, /*tileWidth=*/0, /*upWeights=*/nullptr,
                      /*gluActivation=*/0, /*inScratch=*/true);
 }
 
-extern "C" int hip_kquant_mmq_glu_is_supported(int64_t M, int64_t N,
-                                               int64_t K, int64_t batch_count,
+extern "C" int hip_kquant_mmq_glu_is_supported(int64_t M, int64_t N, int64_t K,
+                                               int64_t batch_count,
                                                int format_id) {
   if (!hip_kquant_mmq_is_supported(M, N, K, batch_count, format_id) ||
       mmqValues(K, format_id) != K)
@@ -621,21 +617,21 @@ extern "C" int hip_kquant_mmq_glu_from_q8_1(
       !hasValidPackedMmqArguments(mmq_scratch, gate_weights, output, M, N, K,
                                   batch_count, format_id))
     return -1;
-  const int status =
-      packMmqQ8_1(stream, kquant_mmq::readsSums(format_id),
-                  quantized_activation, mmq_scratch, /*sourceRows=*/nullptr, M,
-                  K, K, batch_count);
+  const int status = packMmqQ8_1(stream, kquant_mmq::readsSums(format_id),
+                                 quantized_activation, mmq_scratch,
+                                 /*sourceRows=*/nullptr, M, K, K, batch_count);
   if (status != 0)
     return status;
-  return launchDense(stream, format_id, mmq_scratch, gate_weights, output, M,
-                     N, K, K, batch_count, /*tileWidth=*/0, up_weights,
+  return launchDense(stream, format_id, mmq_scratch, gate_weights, output, M, N,
+                     K, K, batch_count, /*tileWidth=*/0, up_weights,
                      activation);
 }
 
-extern "C" int hip_kquant_mmq_parts_from_q8_1(
-    void *stream, const void *quantized_activation, void *mmq_scratch,
-    const void *const *weights, float *const *outputs, const int64_t *Ns,
-    int parts, int64_t M, int64_t K, int format_id) {
+extern "C" int
+hip_kquant_mmq_parts_from_q8_1(void *stream, const void *quantized_activation,
+                               void *mmq_scratch, const void *const *weights,
+                               float *const *outputs, const int64_t *Ns,
+                               int parts, int64_t M, int64_t K, int format_id) {
   if (!quantized_activation || !weights || !outputs || !Ns || parts < 1 ||
       parts > kMaxMmqParts ||
       reinterpret_cast<uintptr_t>(quantized_activation) %
@@ -647,30 +643,25 @@ extern "C" int hip_kquant_mmq_parts_from_q8_1(
     if (!hasValidPackedMmqArguments(mmq_scratch, weights[p], outputs[p], M,
                                     Ns[p], K, 1, format_id))
       return -1;
-  int status =
-      packMmqQ8_1(stream, kquant_mmq::readsSums(format_id),
-                  quantized_activation, mmq_scratch, /*sourceRows=*/nullptr, M,
-                  K, K, /*batchCount=*/1);
+  int status = packMmqQ8_1(stream, kquant_mmq::readsSums(format_id),
+                           quantized_activation, mmq_scratch,
+                           /*sourceRows=*/nullptr, M, K, K, /*batchCount=*/1);
   // One launch per part, each in its own tiles: a launch of every part's
   // tiles must bound each part's last one, which costs every tile registers.
   for (int p = 0; status == 0 && p < parts; ++p)
-    status = launchDense(stream, format_id, mmq_scratch, weights[p],
-                         outputs[p], M, Ns[p], K, K, /*batchCount=*/1,
+    status = launchDense(stream, format_id, mmq_scratch, weights[p], outputs[p],
+                         M, Ns[p], K, K, /*batchCount=*/1,
                          /*tileWidth=*/0, /*upWeights=*/nullptr,
                          /*gluActivation=*/0, /*inScratch=*/true);
   return status;
 }
 
 extern "C" int hip_kquant_mmq_f32(void *stream, const float *activation,
-                                        void *q8Scratch,
-                                        const void *packedWeights,
-                                        float *output, int64_t M, int64_t N,
-                                        int64_t K, int64_t batchCount,
-                                        int formatId) {
-  if (!activation || !q8Scratch || !isMmqFormat(formatId) ||
-      !isWholeSteps(K) ||
-      reinterpret_cast<uintptr_t>(activation) %
-              HIP_KQUANT_MMQ_F32_ALIGNMENT !=
+                                  void *q8Scratch, const void *packedWeights,
+                                  float *output, int64_t M, int64_t N,
+                                  int64_t K, int64_t batchCount, int formatId) {
+  if (!activation || !q8Scratch || !isMmqFormat(formatId) || !isWholeSteps(K) ||
+      reinterpret_cast<uintptr_t>(activation) % HIP_KQUANT_MMQ_F32_ALIGNMENT !=
           0 ||
       !hasValidPackedMmqArguments(q8Scratch, packedWeights, output, M, N, K,
                                   batchCount, formatId)) {
@@ -678,8 +669,8 @@ extern "C" int hip_kquant_mmq_f32(void *stream, const float *activation,
                          "arguments\n");
     return -1;
   }
-  return launchFromF32(stream, formatId, activation, q8Scratch,
-                       packedWeights, output, M, N, K, batchCount);
+  return launchFromF32(stream, formatId, activation, q8Scratch, packedWeights,
+                       output, M, N, K, batchCount);
 }
 
 // Routed (MUL_MAT_ID) products: MMQ over expert-sorted rows.
@@ -712,8 +703,8 @@ MoeWorkspaceLayout moeWorkspaceLayout(int64_t rows, int64_t expertCount,
   offset += alignUp((expertCount + 1) * int64_t{sizeof(int32_t)});
   layout.idsDst = offset;
   // MMQ reads a whole tile of destination ids past the last row.
-  offset += alignUp((rows + kquant_mmq::kMaxTileWidth) *
-                    int64_t{sizeof(int32_t)});
+  offset +=
+      alignUp((rows + kquant_mmq::kMaxTileWidth) * int64_t{sizeof(int32_t)});
   layout.idsSrc = offset;
   offset += alignUp(rows * int64_t{sizeof(int32_t)});
   layout.packed = offset;
@@ -781,8 +772,8 @@ __global__ void moeRoutesKernel(const int32_t *__restrict__ expertIds,
       const bool drop = row < rows && (id < 0 || id >= expertCount);
       const unsigned long long mask = __ballot(drop);
       if (drop) {
-        const int slot = before + own + dropped +
-                         __popcll(mask & ((1ull << lane) - 1ull));
+        const int slot =
+            before + own + dropped + __popcll(mask & ((1ull << lane) - 1ull));
         idsDst[slot] = row;
         idsSrc[slot] = row / selectedExperts * activationRoutes +
                        row % selectedExperts % activationRoutes;
@@ -850,14 +841,16 @@ extern "C" size_t hip_kquant_mmq_moe_workspace_bytes(int64_t token_count,
           .bytes);
 }
 
-extern "C" int hip_kquant_mmq_moe_prepare(
-    void *stream, const void *quantized_activations, const int32_t *expert_ids,
-    int64_t token_count, int64_t activation_routes, int64_t selected_experts,
-    int64_t expert_count, int64_t K, int format_id, void *workspace,
-    void *device_error_flag) {
+extern "C" int
+hip_kquant_mmq_moe_prepare(void *stream, const void *quantized_activations,
+                           const int32_t *expert_ids, int64_t token_count,
+                           int64_t activation_routes, int64_t selected_experts,
+                           int64_t expert_count, int64_t K, int format_id,
+                           void *workspace, void *device_error_flag) {
   if (!stream || !quantized_activations || !expert_ids || !workspace ||
-      !device_error_flag || !isMmqFormat(format_id) || !reducesK(K, format_id) ||
-      activation_routes <= 0 || selected_experts % activation_routes != 0)
+      !device_error_flag || !isMmqFormat(format_id) ||
+      !reducesK(K, format_id) || activation_routes <= 0 ||
+      selected_experts % activation_routes != 0)
     return -1;
   const int64_t rows = token_count * selected_experts;
   const MoeWorkspaceLayout layout = moeWorkspaceLayout(rows, expert_count, K);
@@ -866,13 +859,12 @@ extern "C" int hip_kquant_mmq_moe_prepare(
   auto *idsDst = reinterpret_cast<int32_t *>(base + layout.idsDst);
   auto *idsSrc = reinterpret_cast<int32_t *>(base + layout.idsSrc);
   (void)hipGetLastError();
-  hipLaunchKernelGGL(moeRoutesKernel, dim3(static_cast<unsigned>(expert_count)),
-                     dim3(32), 0, static_cast<hipStream_t>(stream), expert_ids,
-                     expertBounds, idsDst, idsSrc, static_cast<int>(rows),
-                     static_cast<int>(selected_experts),
-                     static_cast<int>(activation_routes),
-                     static_cast<int>(expert_count),
-                     static_cast<int *>(device_error_flag));
+  hipLaunchKernelGGL(
+      moeRoutesKernel, dim3(static_cast<unsigned>(expert_count)), dim3(32), 0,
+      static_cast<hipStream_t>(stream), expert_ids, expertBounds, idsDst,
+      idsSrc, static_cast<int>(rows), static_cast<int>(selected_experts),
+      static_cast<int>(activation_routes), static_cast<int>(expert_count),
+      static_cast<int *>(device_error_flag));
   if (const hipError_t error = hipGetLastError(); error != hipSuccess)
     return static_cast<int>(error);
   return packMmqQ8_1(stream, kquant_mmq::readsSums(format_id),
@@ -923,18 +915,19 @@ int launchRoutedMmq(hipStream_t stream, int formatId,
       moeDroppedRoutesKernel,
       dim3(static_cast<unsigned>((problem.columns + threads - 1) / threads)),
       dim3(threads), 0, stream, problem.idsDst,
-      problem.expertBounds + problem.channels, problem.output,
-      problem.columns, problem.rows);
+      problem.expertBounds + problem.channels, problem.output, problem.columns,
+      problem.rows);
   return static_cast<int>(hipGetLastError());
 }
 
 } // namespace
 
-extern "C" int hip_kquant_mmq_moe_glu(
-    void *stream, const void *workspace, const void *gate_weights,
-    const void *up_weights, float *output, int64_t token_count,
-    int64_t selected_experts, int64_t expert_count, int64_t N, int64_t K,
-    int format_id, int activation) {
+extern "C" int
+hip_kquant_mmq_moe_glu(void *stream, const void *workspace,
+                       const void *gate_weights, const void *up_weights,
+                       float *output, int64_t token_count,
+                       int64_t selected_experts, int64_t expert_count,
+                       int64_t N, int64_t K, int format_id, int activation) {
   if (!stream || !workspace || !gate_weights || !up_weights || !output ||
       (activation != HIP_KQUANT_GLU_SILU &&
        activation != HIP_KQUANT_GLU_GELU_TANH) ||
@@ -973,13 +966,456 @@ extern "C" int hip_kquant_mmq_moe_matmul_configured(
   return launchRoutedMmq(static_cast<hipStream_t>(stream), format_id, problem);
 }
 
-extern "C" int hip_kquant_mmq_moe_matmul(
-    void *stream, const void *workspace, const void *quantized_activations,
-    const void *packed_weights, float *output, int64_t token_count,
-    int64_t selected_experts, int64_t expert_count, int64_t N, int64_t K,
-    int format_id) {
+extern "C" int hip_kquant_mmq_moe_matmul(void *stream, const void *workspace,
+                                         const void *quantized_activations,
+                                         const void *packed_weights,
+                                         float *output, int64_t token_count,
+                                         int64_t selected_experts,
+                                         int64_t expert_count, int64_t N,
+                                         int64_t K, int format_id) {
   return hip_kquant_mmq_moe_matmul_configured(
       stream, workspace, quantized_activations, packed_weights, output,
       token_count, selected_experts, expert_count, N, K, format_id,
       /*tile_width=*/0);
 }
+#endif // !HIP_EP_DEVICE_ONLY
+
+#if defined(HIP_EP_STATIC_LDS)
+namespace {
+
+constexpr int64_t kNativeMmqTailPadRows = 64;
+
+__device__ __forceinline__ int nativeLoadWord(const void *address) {
+  int value;
+  __builtin_memcpy(&value, address, sizeof(value));
+  return value;
+}
+
+__device__ __forceinline__ float nativeHalfBitsToFloat(uint16_t bits) {
+  __half_raw raw;
+  raw.x = bits;
+  return __half2float(__half(raw));
+}
+
+template <bool StoreSums>
+__device__ __forceinline__ void
+nativePackMmqQ8_1Device(const hip_q8_1_block_t *__restrict__ source,
+                        kquant_mmq::ActivationBlock *__restrict__ destination,
+                        int64_t M, int64_t packedK, int64_t sourceK,
+                        int64_t batchCount,
+                        const int32_t *__restrict__ sourceRows = nullptr) {
+  const int64_t packed = (packedK + kquant_mmq::kActivationBlockValues - 1) /
+                         kquant_mmq::kActivationBlockValues *
+                         kquant_mmq::kActivationBlockValues;
+  const int64_t valueBase =
+      (static_cast<int64_t>(blockDim.x) * blockIdx.y + threadIdx.x) * 4;
+  if (valueBase >= packed)
+    return;
+
+  const int64_t halfCount = packed / kquant_mmq::kActivationBlockValues;
+  const int64_t halfIdx = valueBase / kquant_mmq::kActivationBlockValues;
+  const int quantIndex =
+      static_cast<int>(valueBase % kquant_mmq::kActivationBlockValues);
+  const int blockInMmq = quantIndex / HIP_Q8_1_BLOCK_ELEMENTS;
+  const int wordInBlock =
+      (quantIndex % HIP_Q8_1_BLOCK_ELEMENTS) / static_cast<int>(sizeof(int));
+
+  const int64_t batch = blockIdx.z;
+  const int64_t row = blockIdx.x;
+  if (row >= M) {
+    // Zero the trailing 64-row padding region past the final half-step so any
+    // unaligned last column tile (`M % J != 0`) reads clean zeros rather than
+    // stale recycled scratch bytes.
+    if (batch == batchCount - 1 && halfIdx == halfCount - 1 &&
+        row < M + kNativeMmqTailPadRows) {
+      kquant_mmq::ActivationBlock &padDst =
+          destination[(batchCount * halfCount) * M + (row - M)];
+      reinterpret_cast<int *>(padDst.qs)[quantIndex / sizeof(int)] = 0;
+      if (wordInBlock == 0) {
+        if constexpr (StoreSums)
+          reinterpret_cast<int *>(padDst.ds4)[blockInMmq] = 0;
+        else
+          padDst.d4[blockInMmq] = 0.0f;
+      }
+    }
+    return;
+  }
+
+  const int64_t lastStep =
+      (packedK - 1) / kquant_mmq::kReductionStep * kquant_mmq::kReductionStep;
+  int64_t value = valueBase;
+  if (valueBase >= lastStep)
+    value = packedK - (packed - lastStep) + (valueBase - lastStep);
+  const bool zero = valueBase >= lastStep && value < lastStep;
+
+  const int64_t sourceRow =
+      sourceRows ? static_cast<int64_t>(sourceRows[row]) : (batch * M + row);
+  const int64_t sourceBlock = value / HIP_Q8_1_BLOCK_ELEMENTS;
+  const hip_q8_1_block_t &sourceValue =
+      source[sourceRow * (sourceK / HIP_Q8_1_BLOCK_ELEMENTS) + sourceBlock];
+  kquant_mmq::ActivationBlock &destinationValue =
+      destination[(batch * halfCount + halfIdx) * M + row];
+  reinterpret_cast<int *>(destinationValue.qs)[quantIndex / sizeof(int)] =
+      zero ? 0 : nativeLoadWord(sourceValue.qs + wordInBlock * sizeof(int));
+  if (wordInBlock == 0) {
+    if constexpr (StoreSums) {
+      reinterpret_cast<int *>(destinationValue.ds4)[blockInMmq] =
+          zero ? 0 : nativeLoadWord(&sourceValue);
+    } else {
+      destinationValue.d4[blockInMmq] =
+          zero ? 0.0f : nativeHalfBitsToFloat(sourceValue.d);
+    }
+  }
+}
+
+} // namespace
+
+extern "C" __global__
+__launch_bounds__(128) void hipep_native_kquant_pack_mmq_q8_1_d4(
+    const hip_q8_1_block_t *__restrict__ source,
+    kquant_mmq::ActivationBlock *__restrict__ destination, int64_t M,
+    int64_t packedK, int64_t sourceK, int64_t batchCount) {
+  nativePackMmqQ8_1Device<false>(source, destination, M, packedK, sourceK,
+                                 batchCount);
+}
+
+extern "C" __global__
+__launch_bounds__(128) void hipep_native_kquant_pack_mmq_q8_1_ds4(
+    const hip_q8_1_block_t *__restrict__ source,
+    kquant_mmq::ActivationBlock *__restrict__ destination, int64_t M,
+    int64_t packedK, int64_t sourceK, int64_t batchCount) {
+  nativePackMmqQ8_1Device<true>(source, destination, M, packedK, sourceK,
+                                batchCount);
+}
+
+extern "C" __global__
+__launch_bounds__(128) void hipep_native_kquant_pack_mmq_q8_1_routed_d4(
+    const hip_q8_1_block_t *__restrict__ source,
+    const int32_t *__restrict__ routesMeta,
+    kquant_mmq::ActivationBlock *__restrict__ destination, int64_t M,
+    int64_t packedK, int64_t sourceK, int32_t idsSrcOffset) {
+  nativePackMmqQ8_1Device<false>(source, destination, M, packedK, sourceK, 1,
+                                 routesMeta + idsSrcOffset);
+}
+
+extern "C" __global__
+__launch_bounds__(128) void hipep_native_kquant_pack_mmq_q8_1_routed_ds4(
+    const hip_q8_1_block_t *__restrict__ source,
+    const int32_t *__restrict__ routesMeta,
+    kquant_mmq::ActivationBlock *__restrict__ destination, int64_t M,
+    int64_t packedK, int64_t sourceK, int32_t idsSrcOffset) {
+  nativePackMmqQ8_1Device<true>(source, destination, M, packedK, sourceK, 1,
+                                routesMeta + idsSrcOffset);
+}
+
+extern "C" __global__ __launch_bounds__(32) void
+hipep_native_kquant_mmq_moe_routes(const int32_t *__restrict__ expertIds,
+                                   int32_t *__restrict__ routesMeta,
+                                   int32_t rows, int32_t selectedExperts,
+                                   int32_t activationRoutes,
+                                   int32_t expertCount, int32_t idsDstOffset,
+                                   int32_t idsSrcOffset) {
+  const int expert = static_cast<int>(blockIdx.x);
+  const int lane = static_cast<int>(threadIdx.x);
+  int32_t *expertBounds = routesMeta;
+  int32_t *idsDst = routesMeta + idsDstOffset;
+  int32_t *idsSrc = routesMeta + idsSrcOffset;
+
+  int before = 0;
+  int own = 0;
+  for (int base = 0; base < rows; base += 32) {
+    const int row = base + lane;
+    const int id = row < rows ? expertIds[row] : -1;
+    before += (id >= 0 && id < expert);
+    own += __popcll(__ballot(id == expert));
+  }
+#pragma unroll
+  for (int offset = 16; offset > 0; offset >>= 1)
+    before += __shfl_xor(before, offset, 32);
+
+  int written = 0;
+  for (int base = 0; base < rows; base += 32) {
+    const int row = base + lane;
+    const bool match = row < rows && expertIds[row] == expert;
+    const unsigned long long mask = __ballot(match);
+    if (match) {
+      const int slot =
+          before + written + __popcll(mask & ((1ull << lane) - 1ull));
+      idsDst[slot] = row;
+      idsSrc[slot] = row / selectedExperts * activationRoutes +
+                     row % selectedExperts % activationRoutes;
+    }
+    written += __popcll(mask);
+  }
+  if (lane == 0) {
+    expertBounds[expert] = before;
+    if (expert == expertCount - 1)
+      expertBounds[expertCount] = before + own;
+  }
+  if (expert == expertCount - 1) {
+    int dropped = 0;
+    for (int base = 0; base < rows; base += 32) {
+      const int row = base + lane;
+      const int id = row < rows ? expertIds[row] : 0;
+      const bool drop = row < rows && (id < 0 || id >= expertCount);
+      const unsigned long long mask = __ballot(drop);
+      if (drop) {
+        const int slot =
+            before + own + dropped + __popcll(mask & ((1ull << lane) - 1ull));
+        idsDst[slot] = row;
+        idsSrc[slot] = row / selectedExperts * activationRoutes +
+                       row % selectedExperts % activationRoutes;
+      }
+      dropped += __popcll(mask);
+    }
+    idsDst[rows + lane] = 0;
+    idsDst[rows + 32 + lane] = 0;
+  }
+}
+
+extern "C" __global__ __launch_bounds__(1024) void
+hipep_native_kquant_mmq_moe_tiles(const int32_t *__restrict__ routesMeta,
+                                  int32_t *__restrict__ table,
+                                  int32_t experts, int32_t J,
+                                  int32_t entries) {
+  __shared__ int offsets[1024];
+  __shared__ int carry;
+  const int tid = static_cast<int>(threadIdx.x);
+  if (tid == 0)
+    carry = 0;
+  __syncthreads();
+  for (int base = 0; base < experts; base += 1024) {
+    const int e = base + tid;
+    const int tiles =
+        e < experts ? (routesMeta[e + 1] - routesMeta[e] + J - 1) / J : 0;
+    offsets[tid] = tiles;
+    __syncthreads();
+    for (int offset = 1; offset < 1024; offset <<= 1) {
+      const int value = tid >= offset ? offsets[tid - offset] : 0;
+      __syncthreads();
+      offsets[tid] += value;
+      __syncthreads();
+    }
+    const int first = carry + offsets[tid] - tiles;
+    for (int t = 0; t < tiles && first + t < entries; ++t)
+      table[first + t] = (e << 16) | t;
+    __syncthreads();
+    if (tid == 1023)
+      carry += offsets[tid];
+    __syncthreads();
+  }
+  for (int i = carry + tid; i < entries; i += 1024)
+    table[i] = -1;
+}
+
+extern "C" __global__ __launch_bounds__(256) void
+hipep_native_kquant_moe_wsum_f32(const float *__restrict__ projected,
+                                 const float *__restrict__ routeWeights,
+                                 float *__restrict__ output,
+                                 int32_t tokenCount, int32_t selectedExperts,
+                                 int32_t N) {
+  const int64_t idx =
+      static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+  if ((N & 3) == 0) {
+    const int64_t nVec = N >> 2;
+    const int64_t totalVec = static_cast<int64_t>(tokenCount) * nVec;
+    if (idx >= totalVec)
+      return;
+    const int64_t tok = idx / nVec;
+    const int64_t col4 = idx % nVec;
+    const float *rw = routeWeights + tok * selectedExperts;
+    const auto *proj4 = reinterpret_cast<const float4 *>(projected);
+    float4 acc = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+    for (int32_t r = 0; r < selectedExperts; ++r) {
+      const float w = rw[r];
+      const float4 p = proj4[(tok * selectedExperts + r) * nVec + col4];
+      acc.x += p.x * w;
+      acc.y += p.y * w;
+      acc.z += p.z * w;
+      acc.w += p.w * w;
+    }
+    reinterpret_cast<float4 *>(output)[idx] = acc;
+  } else {
+    const int64_t total = static_cast<int64_t>(tokenCount) * N;
+    if (idx >= total)
+      return;
+    const int64_t tok = idx / N;
+    const int64_t col = idx % N;
+    const float *rw = routeWeights + tok * selectedExperts;
+    float acc = 0.0f;
+    for (int32_t r = 0; r < selectedExperts; ++r)
+      acc += projected[(tok * selectedExperts + r) * N + col] * rw[r];
+    output[idx] = acc;
+  }
+}
+
+extern "C" __global__ __launch_bounds__(128) void
+hipep_native_kquant_moe_wsum_q8_1(const float *__restrict__ projected,
+                                  const float *__restrict__ routeWeights,
+                                  void *__restrict__ q8Output,
+                                  int32_t tokenCount, int32_t selectedExperts,
+                                  int32_t N) {
+  const int warp = static_cast<int>(threadIdx.x) / 32;
+  const int lane = static_cast<int>(threadIdx.x) % 32;
+  const int64_t blocksPerRow = N / 32;
+  const int64_t totalBlocks = static_cast<int64_t>(tokenCount) * blocksPerRow;
+  const int64_t blk = static_cast<int64_t>(blockIdx.x) * 4 + warp;
+  if (blk >= totalBlocks)
+    return;
+  const int64_t tok = blk / blocksPerRow;
+  const int64_t col = (blk % blocksPerRow) * 32 + lane;
+  const float *rw = routeWeights + tok * selectedExperts;
+  float acc = 0.0f;
+  for (int32_t r = 0; r < selectedExperts; ++r)
+    acc += projected[(tok * selectedExperts + r) * N + col] * rw[r];
+
+  float amax = fabsf(acc);
+#pragma unroll
+  for (int off = 16; off > 0; off >>= 1)
+    amax = fmaxf(amax, __shfl_xor(amax, off, 32));
+  const float scale = amax / 127.0f;
+  int q = scale == 0.0f ? 0 : static_cast<int>(roundf(acc / scale));
+  q = q < -127 ? -127 : (q > 127 ? 127 : q);
+
+  auto *outBlock = static_cast<hip_q8_1_block_t *>(q8Output) + blk;
+  outBlock->qs[lane] = static_cast<int8_t>(q);
+  int qSum = q;
+#pragma unroll
+  for (int off = 16; off > 0; off >>= 1)
+    qSum += __shfl_xor(qSum, off, 32);
+  if (lane == 0) {
+    __half_raw dRaw = __half(scale);
+    __half_raw sRaw = __half(scale * static_cast<float>(qSum));
+    outBlock->d = dRaw.x;
+    outBlock->s = sRaw.x;
+  }
+}
+
+#define HIPEP_DEFINE_MMQ_DENSE_TILE(SYM_NAME, FMT_ID, J_VAL, CHK_VAL)          \
+  static_assert(kquant_mmq::sharedBytes(FMT_ID, J_VAL) + 16 <= 32768,          \
+                "ET_REL MMQ tile exceeds DirectX 12 32 KiB TGSM limit");       \
+  extern "C" __global__ __launch_bounds__(                                     \
+      kquant_mmq::tileThreads(FMT_ID, J_VAL),                                  \
+      2) void SYM_NAME(const char *__restrict__ x, const int *__restrict__ y,  \
+                       float *__restrict__ dst, int32_t rows, int32_t columns, \
+                       int32_t rowBlocks, int32_t stepBlocks,                  \
+                       int32_t actSampleStride, int32_t outSampleStride) {     \
+    kquant_mmq::mmqDevice<FMT_ID, J_VAL, CHK_VAL, false>(                      \
+        x, y, nullptr, nullptr, nullptr, dst, rows, columns, rowBlocks,        \
+        columns, rows, stepBlocks, 1, 0, actSampleStride, outSampleStride,     \
+        nullptr, 0, 0);                                                        \
+  }
+
+#define HIPEP_DEFINE_MMQ_GLU_TILE(SYM_NAME, FMT_ID, J_VAL)                     \
+  static_assert(kquant_mmq::sharedBytes(FMT_ID, J_VAL) + 16 <= 32768,          \
+                "ET_REL MMQ GLU tile exceeds DirectX 12 32 KiB TGSM limit");   \
+  extern "C" __global__ __launch_bounds__(                                     \
+      kquant_mmq::tileThreads(FMT_ID, J_VAL),                                  \
+      2) void SYM_NAME(const char *__restrict__ x,                             \
+                       const char *__restrict__ up, const int *__restrict__ y, \
+                       float *__restrict__ dst, int32_t rows, int32_t columns, \
+                       int32_t rowBlocks, int32_t stepBlocks,                  \
+                       int32_t actSampleStride, int32_t outSampleStride,       \
+                       int32_t gluActivation) {                                \
+    kquant_mmq::mmqDevice<FMT_ID, J_VAL, false, true>(                         \
+        x, y, nullptr, nullptr, nullptr, dst, rows, columns, rowBlocks,        \
+        columns, rows, stepBlocks, 1, 0, actSampleStride, outSampleStride, up, \
+        gluActivation, 0);                                                     \
+  }
+
+#define HIPEP_DEFINE_MMQ_MOE_DENSE_TILE(SYM_NAME, FMT_ID, J_VAL, CHK_VAL)      \
+  static_assert(kquant_mmq::sharedBytes(FMT_ID, J_VAL) + 16 <= 32768,          \
+                "ET_REL MMQ MoE tile exceeds DirectX 12 32 KiB TGSM limit");   \
+  extern "C" __global__ __launch_bounds__(                                     \
+      kquant_mmq::tileThreads(FMT_ID, J_VAL),                                  \
+      2) void SYM_NAME(const char *__restrict__ x, const int *__restrict__ y,  \
+                       const int32_t *__restrict__ routesMeta,                 \
+                       const int32_t *__restrict__ tileTable,                  \
+                       float *__restrict__ dst, int32_t rows, int32_t columns, \
+                       int32_t rowBlocks, int32_t stepBlocks,                  \
+                       int32_t channels, int32_t weightChannelStride,          \
+                       int32_t idsDstOffset) {                                 \
+    kquant_mmq::mmqDevice<FMT_ID, J_VAL, CHK_VAL, false>(                      \
+        x, y, routesMeta + idsDstOffset, routesMeta, tileTable, dst, rows,     \
+        columns, rowBlocks, columns, rows, stepBlocks, channels,               \
+        weightChannelStride, 0, 0, nullptr, 0, 0);                             \
+  }
+
+#define HIPEP_DEFINE_MMQ_MOE_GLU_TILE(SYM_NAME, FMT_ID, J_VAL)                 \
+  static_assert(                                                               \
+      kquant_mmq::sharedBytes(FMT_ID, J_VAL) + 16 <= 32768,                    \
+      "ET_REL MMQ MoE GLU tile exceeds DirectX 12 32 KiB TGSM limit");         \
+  extern "C" __global__ __launch_bounds__(                                     \
+      kquant_mmq::tileThreads(FMT_ID, J_VAL),                                  \
+      2) void SYM_NAME(const char *__restrict__ x,                             \
+                       const char *__restrict__ up, const int *__restrict__ y, \
+                       const int32_t *__restrict__ routesMeta,                 \
+                       const int32_t *__restrict__ tileTable,                  \
+                       float *__restrict__ dst, int32_t rows, int32_t columns, \
+                       int32_t rowBlocks, int32_t stepBlocks,                  \
+                       int32_t channels, int32_t weightChannelStride,          \
+                       int32_t idsDstOffset, int32_t gluActivation) {          \
+    kquant_mmq::mmqDevice<FMT_ID, J_VAL, false, true>(                         \
+        x, y, routesMeta + idsDstOffset, routesMeta, tileTable, dst, rows,     \
+        columns, rowBlocks, columns, rows, stepBlocks, channels,               \
+        weightChannelStride, 0, 0, up, gluActivation, 0);                      \
+  }
+
+#define HIPEP_DEFINE_MMQ_FORMAT_BASE(name, id)                                 \
+  HIPEP_DEFINE_MMQ_DENSE_TILE(hipep_native_kquant_mmq_##name##_j16, id, 16,    \
+                              false)                                           \
+  HIPEP_DEFINE_MMQ_DENSE_TILE(hipep_native_kquant_mmq_##name##_j32, id, 32,    \
+                              false)                                           \
+  HIPEP_DEFINE_MMQ_DENSE_TILE(hipep_native_kquant_mmq_##name##_j32_chk, id,    \
+                              32, true)                                        \
+  HIPEP_DEFINE_MMQ_GLU_TILE(hipep_native_kquant_mmq_glu_##name##_j16, id, 16)  \
+  HIPEP_DEFINE_MMQ_GLU_TILE(hipep_native_kquant_mmq_glu_##name##_j32, id, 32)  \
+  HIPEP_DEFINE_MMQ_MOE_DENSE_TILE(hipep_native_kquant_mmq_moe_##name##_j16,    \
+                                  id, 16, false)                               \
+  HIPEP_DEFINE_MMQ_MOE_DENSE_TILE(hipep_native_kquant_mmq_moe_##name##_j32,    \
+                                  id, 32, false)                               \
+  HIPEP_DEFINE_MMQ_MOE_DENSE_TILE(                                             \
+      hipep_native_kquant_mmq_moe_##name##_j32_chk, id, 32, true)              \
+  HIPEP_DEFINE_MMQ_MOE_GLU_TILE(hipep_native_kquant_mmq_moe_glu_##name##_j16,  \
+                                id, 16)                                        \
+  HIPEP_DEFINE_MMQ_MOE_GLU_TILE(hipep_native_kquant_mmq_moe_glu_##name##_j32,  \
+                                id, 32)
+
+#define HIPEP_DEFINE_MMQ_FORMAT_WIDE64(name, id)                               \
+  HIPEP_DEFINE_MMQ_FORMAT_BASE(name, id)                                       \
+  HIPEP_DEFINE_MMQ_DENSE_TILE(hipep_native_kquant_mmq_##name##_j64, id, 64,    \
+                              false)                                           \
+  HIPEP_DEFINE_MMQ_GLU_TILE(hipep_native_kquant_mmq_glu_##name##_j64, id, 64)  \
+  HIPEP_DEFINE_MMQ_MOE_DENSE_TILE(hipep_native_kquant_mmq_moe_##name##_j64,    \
+                                  id, 64, false)                               \
+  HIPEP_DEFINE_MMQ_MOE_GLU_TILE(hipep_native_kquant_mmq_moe_glu_##name##_j64,  \
+                                id, 64)
+
+HIPEP_DEFINE_MMQ_FORMAT_WIDE64(q4_k, HIP_KQUANT_FORMAT_Q4_K)
+HIPEP_DEFINE_MMQ_FORMAT_WIDE64(q5_k, HIP_KQUANT_FORMAT_Q5_K)
+HIPEP_DEFINE_MMQ_FORMAT_WIDE64(q6_k, HIP_KQUANT_FORMAT_Q6_K)
+HIPEP_DEFINE_MMQ_FORMAT_WIDE64(q8_0, HIP_KQUANT_FORMAT_Q8_0)
+HIPEP_DEFINE_MMQ_FORMAT_WIDE64(q4_0, HIP_KQUANT_FORMAT_Q4_0)
+
+HIPEP_DEFINE_MMQ_FORMAT_BASE(q4_1, HIP_KQUANT_FORMAT_Q4_1)
+HIPEP_DEFINE_MMQ_FORMAT_BASE(q5_0, HIP_KQUANT_FORMAT_Q5_0)
+HIPEP_DEFINE_MMQ_FORMAT_BASE(q5_1, HIP_KQUANT_FORMAT_Q5_1)
+HIPEP_DEFINE_MMQ_FORMAT_BASE(q2_k, HIP_KQUANT_FORMAT_Q2_K)
+HIPEP_DEFINE_MMQ_FORMAT_BASE(q3_k, HIP_KQUANT_FORMAT_Q3_K)
+HIPEP_DEFINE_MMQ_FORMAT_BASE(mxfp4, HIP_KQUANT_FORMAT_MXFP4)
+HIPEP_DEFINE_MMQ_FORMAT_BASE(iq2_xxs, HIP_KQUANT_FORMAT_IQ2_XXS)
+HIPEP_DEFINE_MMQ_FORMAT_BASE(iq2_xs, HIP_KQUANT_FORMAT_IQ2_XS)
+HIPEP_DEFINE_MMQ_FORMAT_BASE(iq3_xxs, HIP_KQUANT_FORMAT_IQ3_XXS)
+HIPEP_DEFINE_MMQ_FORMAT_BASE(iq1_s, HIP_KQUANT_FORMAT_IQ1_S)
+HIPEP_DEFINE_MMQ_FORMAT_BASE(iq4_nl, HIP_KQUANT_FORMAT_IQ4_NL)
+HIPEP_DEFINE_MMQ_FORMAT_BASE(iq3_s, HIP_KQUANT_FORMAT_IQ3_S)
+HIPEP_DEFINE_MMQ_FORMAT_BASE(iq2_s, HIP_KQUANT_FORMAT_IQ2_S)
+HIPEP_DEFINE_MMQ_FORMAT_BASE(iq4_xs, HIP_KQUANT_FORMAT_IQ4_XS)
+
+#undef HIPEP_DEFINE_MMQ_FORMAT_WIDE64
+#undef HIPEP_DEFINE_MMQ_FORMAT_BASE
+#undef HIPEP_DEFINE_MMQ_MOE_GLU_TILE
+#undef HIPEP_DEFINE_MMQ_MOE_DENSE_TILE
+#undef HIPEP_DEFINE_MMQ_GLU_TILE
+#undef HIPEP_DEFINE_MMQ_DENSE_TILE
+#endif // HIP_EP_STATIC_LDS

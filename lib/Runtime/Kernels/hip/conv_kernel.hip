@@ -1441,11 +1441,10 @@ __global__ __launch_bounds__(WAVES_M *WAVES_N * 32) void conv1x1_wmma_kernel(
 // ---------------------------------------------------------------------------
 
 template <typename T>
-__global__ void conv_direct_kernel(const T *__restrict__ x,
-                                   const T *__restrict__ w,
-                                   const T *__restrict__ bias,
-                                   T *__restrict__ y, ConvParams pr,
-                                   int64_t total) {
+__device__ __forceinline__ void
+conv_direct_device(const T *__restrict__ x, const T *__restrict__ w,
+                   const T *__restrict__ bias, T *__restrict__ y,
+                   const ConvParams &pr, int64_t total) {
   int64_t tid = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
   if (tid >= total) return;
 
@@ -1465,6 +1464,17 @@ __global__ void conv_direct_kernel(const T *__restrict__ x,
     sum += to_float<T>(wRow[kidx]) * gatherB<T>(xChan, pr, org, kidx);
   y[tid] = from_float<T>(sum);
 }
+
+#if !defined(HIP_EP_DEVICE_ONLY)
+template <typename T>
+__global__ void conv_direct_kernel(const T *__restrict__ x,
+                                   const T *__restrict__ w,
+                                   const T *__restrict__ bias,
+                                   T *__restrict__ y, ConvParams pr,
+                                   int64_t total) {
+  conv_direct_device<T>(x, w, bias, y, pr, total);
+}
+#endif // !defined(HIP_EP_DEVICE_ONLY)
 
 // ---------------------------------------------------------------------------
 // Depthwise kernel — one input channel per output channel
@@ -1502,10 +1512,10 @@ __global__ void conv_direct_kernel(const T *__restrict__ x,
 constexpr int kMaxDepthwiseK = 128;
 
 template <typename T, int kThreads, int TN>
-__global__ __launch_bounds__(kThreads) void
-conv_depthwise_kernel(const T *__restrict__ x, const T *__restrict__ w,
+__device__ __forceinline__ void
+conv_depthwise_device(const T *__restrict__ x, const T *__restrict__ w,
                       const T *__restrict__ bias, T *__restrict__ y,
-                      ConvParams pr) {
+                      const ConvParams &pr) {
   __shared__ KSlice ks[kMaxDepthwiseK];
   __shared__ float wf[kMaxDepthwiseK];
 
@@ -1555,6 +1565,184 @@ conv_depthwise_kernel(const T *__restrict__ x, const T *__restrict__ w,
     const int64_t o = oBase + static_cast<int64_t>(j) * kThreads;
     if (live[j]) yChan[o] = from_float<T>(acc[j]);
   }
+}
+
+#if defined(HIP_EP_DEVICE_ONLY)
+__device__ __forceinline__ ConvParams makeDeviceConvParams(
+    int64_t N, int64_t Cin, int64_t Cout, int64_t group, int64_t in0,
+    int64_t in1, int64_t in2, int64_t out0, int64_t out1, int64_t out2,
+    int64_t k0, int64_t k1, int64_t k2, int64_t s0, int64_t s1, int64_t s2,
+    int64_t p0, int64_t p1, int64_t p2, int64_t d0, int64_t d1, int64_t d2,
+    uint32_t rKvol_mul, uint32_t rKvol_shr, uint32_t rK1k2_mul,
+    uint32_t rK1k2_shr, uint32_t rK2_mul, uint32_t rK2_shr,
+    uint32_t rOut1out2_mul, uint32_t rOut1out2_shr, uint32_t rOut2_mul,
+    uint32_t rOut2_shr) {
+  ConvParams pr{};
+  pr.N = N;
+  pr.Cin = Cin;
+  pr.Cout = Cout;
+  pr.group = group;
+  pr.CinPerGroup = Cin / group;
+  pr.MPerGroup = Cout / group;
+  pr.in0 = in0; pr.in1 = in1; pr.in2 = in2;
+  pr.in0i = static_cast<int32_t>(in0);
+  pr.in1i = static_cast<int32_t>(in1);
+  pr.in2i = static_cast<int32_t>(in2);
+  pr.out0 = out0; pr.out1 = out1; pr.out2 = out2;
+  pr.k0 = k0; pr.k1 = k1; pr.k2 = k2;
+  pr.s0 = s0; pr.s1 = s1; pr.s2 = s2;
+  pr.p0 = p0; pr.p1 = p1; pr.p2 = p2;
+  pr.d0 = d0; pr.d1 = d1; pr.d2 = d2;
+  pr.kvol = k0 * k1 * k2;
+  pr.K = pr.CinPerGroup * pr.kvol;
+  pr.Nout = out0 * out1 * out2;
+  pr.inPlane = in0 * in1 * in2;
+  pr.k1k2 = k1 * k2;
+  pr.out1out2 = out1 * out2;
+  pr.rKvol = {rKvol_mul, rKvol_shr};
+  pr.rK1k2 = {rK1k2_mul, rK1k2_shr};
+  pr.rK2 = {rK2_mul, rK2_shr};
+  pr.rOut1out2 = {rOut1out2_mul, rOut1out2_shr};
+  pr.rOut2 = {rOut2_mul, rOut2_shr};
+  return pr;
+}
+
+__device__ __forceinline__ void conv_i32_nchw_device(
+    const int32_t *__restrict__ input, const int32_t *__restrict__ weight,
+    const int32_t *__restrict__ bias, int32_t *__restrict__ output, int64_t N,
+    int64_t Cin, int64_t Cout, int64_t H, int64_t W, int64_t OH, int64_t OW,
+    int64_t KH, int64_t KW, int64_t SH, int64_t SW, int64_t PH, int64_t PW,
+    int64_t DH, int64_t DW, int64_t group) {
+  const int64_t total = N * Cout * OH * OW;
+  const int64_t stride =
+      static_cast<int64_t>(gridDim.x) * static_cast<int64_t>(blockDim.x);
+  const int64_t coutPerGroup = Cout / group;
+  const int64_t cinPerGroup = Cin / group;
+  for (int64_t idx =
+           static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+       idx < total; idx += stride) {
+    int64_t ow = idx % OW;
+    int64_t tmp = idx / OW;
+    int64_t oh = tmp % OH;
+    tmp /= OH;
+    int64_t oc = tmp % Cout;
+    int64_t n = tmp / Cout;
+    int64_t g = oc / coutPerGroup;
+    int64_t icBase = g * cinPerGroup;
+    int64_t acc = 0;
+    for (int64_t ic = 0; ic < cinPerGroup; ++ic) {
+      for (int64_t kh = 0; kh < KH; ++kh) {
+        int64_t ih = oh * SH - PH + kh * DH;
+        if (ih < 0 || ih >= H)
+          continue;
+        for (int64_t kw = 0; kw < KW; ++kw) {
+          int64_t iw = ow * SW - PW + kw * DW;
+          if (iw < 0 || iw >= W)
+            continue;
+          int64_t inOff = ((n * Cin + (icBase + ic)) * H + ih) * W + iw;
+          int64_t wOff = ((oc * cinPerGroup + ic) * KH + kh) * KW + kw;
+          acc += static_cast<int64_t>(input[inOff]) *
+                 static_cast<int64_t>(weight[wOff]);
+        }
+      }
+    }
+    if (bias)
+      acc += bias[oc];
+    output[((n * Cout + oc) * OH + oh) * OW + ow] = static_cast<int32_t>(acc);
+  }
+}
+} // namespace
+
+#define HIPEP_CONV_SCALAR_PARAMS                                               \
+  int64_t N, int64_t Cin, int64_t Cout, int64_t group, int64_t in0,            \
+      int64_t in1, int64_t in2, int64_t out0, int64_t out1, int64_t out2,      \
+      int64_t k0, int64_t k1, int64_t k2, int64_t s0, int64_t s1, int64_t s2,  \
+      int64_t p0, int64_t p1, int64_t p2, int64_t d0, int64_t d1, int64_t d2,  \
+      uint32_t rKvol_mul, uint32_t rKvol_shr, uint32_t rK1k2_mul,              \
+      uint32_t rK1k2_shr, uint32_t rK2_mul, uint32_t rK2_shr,                  \
+      uint32_t rOut1out2_mul, uint32_t rOut1out2_shr, uint32_t rOut2_mul,      \
+      uint32_t rOut2_shr
+
+#define HIPEP_CONV_SCALAR_ARGS                                                 \
+  N, Cin, Cout, group, in0, in1, in2, out0, out1, out2, k0, k1, k2, s0, s1,    \
+      s2, p0, p1, p2, d0, d1, d2, rKvol_mul, rKvol_shr, rK1k2_mul, rK1k2_shr,  \
+      rK2_mul, rK2_shr, rOut1out2_mul, rOut1out2_shr, rOut2_mul, rOut2_shr
+
+#define HIPEP_NATIVE_CONV_DW(dsuf, T, TPB, TN)                                 \
+  extern "C" __global__ __launch_bounds__(TPB) void                            \
+  hipep_native_conv_depthwise_b##TPB##_t##TN##_##dsuf(                         \
+      const T *__restrict__ x, const T *__restrict__ w, T *__restrict__ y,     \
+      HIPEP_CONV_SCALAR_PARAMS) {                                              \
+    ConvParams pr = makeDeviceConvParams(HIPEP_CONV_SCALAR_ARGS);              \
+    conv_depthwise_device<T, TPB, TN>(x, w, nullptr, y, pr);                   \
+  }                                                                            \
+  extern "C" __global__ __launch_bounds__(TPB) void                            \
+  hipep_native_conv_depthwise_bias_b##TPB##_t##TN##_##dsuf(                    \
+      const T *__restrict__ x, const T *__restrict__ w,                        \
+      const T *__restrict__ bias, T *__restrict__ y,                           \
+      HIPEP_CONV_SCALAR_PARAMS) {                                              \
+    ConvParams pr = makeDeviceConvParams(HIPEP_CONV_SCALAR_ARGS);              \
+    conv_depthwise_device<T, TPB, TN>(x, w, bias, y, pr);                      \
+  }
+
+#define HIPEP_NATIVE_CONV_DTYPE(dsuf, T)                                       \
+  extern "C" __global__ __launch_bounds__(256) void                            \
+  hipep_native_conv_direct_##dsuf(                                             \
+      const T *__restrict__ x, const T *__restrict__ w, T *__restrict__ y,     \
+      HIPEP_CONV_SCALAR_PARAMS) {                                              \
+    ConvParams pr = makeDeviceConvParams(HIPEP_CONV_SCALAR_ARGS);              \
+    conv_direct_device<T>(x, w, nullptr, y, pr, pr.N * pr.Cout * pr.Nout);     \
+  }                                                                            \
+  extern "C" __global__ __launch_bounds__(256) void                            \
+  hipep_native_conv_direct_bias_##dsuf(                                        \
+      const T *__restrict__ x, const T *__restrict__ w,                        \
+      const T *__restrict__ bias, T *__restrict__ y,                           \
+      HIPEP_CONV_SCALAR_PARAMS) {                                              \
+    ConvParams pr = makeDeviceConvParams(HIPEP_CONV_SCALAR_ARGS);              \
+    conv_direct_device<T>(x, w, bias, y, pr, pr.N * pr.Cout * pr.Nout);        \
+  }                                                                            \
+  HIPEP_NATIVE_CONV_DW(dsuf, T, 64, 1)                                         \
+  HIPEP_NATIVE_CONV_DW(dsuf, T, 256, 1)                                        \
+  HIPEP_NATIVE_CONV_DW(dsuf, T, 256, 4)
+
+HIPEP_NATIVE_CONV_DTYPE(f16, __half)
+HIPEP_NATIVE_CONV_DTYPE(bf16, hip_bfloat16)
+HIPEP_NATIVE_CONV_DTYPE(f32, float)
+
+extern "C" __global__ __launch_bounds__(256) void hipep_native_conv_i32_nchw(
+    const int32_t *__restrict__ input, const int32_t *__restrict__ weight,
+    int32_t *__restrict__ output, int64_t N, int64_t Cin, int64_t Cout,
+    int64_t H, int64_t W, int64_t OH, int64_t OW, int64_t KH, int64_t KW,
+    int64_t SH, int64_t SW, int64_t PH, int64_t PW, int64_t DH, int64_t DW,
+    int64_t group) {
+  conv_i32_nchw_device(input, weight, nullptr, output, N, Cin, Cout, H, W, OH,
+                       OW, KH, KW, SH, SW, PH, PW, DH, DW, group);
+}
+
+extern "C" __global__ __launch_bounds__(256) void
+hipep_native_conv_i32_nchw_bias(
+    const int32_t *__restrict__ input, const int32_t *__restrict__ weight,
+    const int32_t *__restrict__ bias, int32_t *__restrict__ output, int64_t N,
+    int64_t Cin, int64_t Cout, int64_t H, int64_t W, int64_t OH, int64_t OW,
+    int64_t KH, int64_t KW, int64_t SH, int64_t SW, int64_t PH, int64_t PW,
+    int64_t DH, int64_t DW, int64_t group) {
+  conv_i32_nchw_device(input, weight, bias, output, N, Cin, Cout, H, W, OH, OW,
+                       KH, KW, SH, SW, PH, PW, DH, DW, group);
+}
+
+#undef HIPEP_NATIVE_CONV_DTYPE
+#undef HIPEP_NATIVE_CONV_DW
+#undef HIPEP_CONV_SCALAR_ARGS
+#undef HIPEP_CONV_SCALAR_PARAMS
+
+#else // !defined(HIP_EP_DEVICE_ONLY)
+
+template <typename T, int kThreads, int TN>
+__global__ __launch_bounds__(kThreads) void
+conv_depthwise_kernel(const T *__restrict__ x, const T *__restrict__ w,
+                      const T *__restrict__ bias, T *__restrict__ y,
+                      ConvParams pr) {
+  conv_depthwise_device<T, kThreads, TN>(x, w, bias, y, pr);
 }
 
 template <typename T, int kThreads, int TN>
@@ -2567,3 +2755,4 @@ extern "C" int hip_conv(void *stream, const void *input, const void *weights,
       return -1;
   }
 }
+#endif // !defined(HIP_EP_DEVICE_ONLY)

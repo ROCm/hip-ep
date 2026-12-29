@@ -16,8 +16,8 @@
 #include "hip/row_program_abi.h"
 #include "hip_custom_kernels.h"
 
-#include <hip/hip_runtime.h>
 #include <hip/hip_fp16.h>
+#include <hip/hip_runtime.h>
 
 #include <algorithm>
 #include <cmath>
@@ -41,7 +41,6 @@ struct Program {
   // The vectors the program reads one value of (MUL_SCALAR's).
   int scalarVectors;
 };
-
 
 __device__ uint16_t halfBits(float value) {
   __half_raw raw = __half(value);
@@ -81,10 +80,9 @@ __global__ void __launch_bounds__(kMaxThreads)
   // varying offset waits for memory each time.
   __shared__ int4 code[HIP_ROW_PROGRAM_MAX_INSTRUCTIONS];
   if (threadIdx.x < program.instructions)
-    code[threadIdx.x] = make_int4(program.code[4 * threadIdx.x],
-                                  program.code[4 * threadIdx.x + 1],
-                                  program.code[4 * threadIdx.x + 2],
-                                  program.code[4 * threadIdx.x + 3]);
+    code[threadIdx.x] = make_int4(
+        program.code[4 * threadIdx.x], program.code[4 * threadIdx.x + 1],
+        program.code[4 * threadIdx.x + 2], program.code[4 * threadIdx.x + 3]);
   const int64_t row = blockIdx.x;
   const int threads = blockDim.x;
   const int tid = threadIdx.x;
@@ -116,11 +114,11 @@ __global__ void __launch_bounds__(kMaxThreads)
 #pragma unroll
     for (int p = 0; p < P; ++p) {
       const int64_t column = static_cast<int64_t>(p) * threads + tid;
-      vectors[p][v] = v < program.vectorCount
-                          ? (scalar ? program.vectors[v][0]
-                                    : (column < K ? program.vectors[v][column]
-                                                  : 0.0f))
-                          : 0.0f;
+      vectors[p][v] =
+          v < program.vectorCount
+              ? (scalar ? program.vectors[v][0]
+                        : (column < K ? program.vectors[v][column] : 0.0f))
+              : 0.0f;
     }
   }
 
@@ -244,12 +242,11 @@ int launch(hipStream_t stream, const Program &program, int registers,
            int64_t rows, int64_t K, int threads, int sumMode) {
   const dim3 grid(static_cast<unsigned>(rows));
   if (registers <= 4)
-    hipLaunchKernelGGL((rowProgramKernel<P, 4>), grid, dim3(threads), 0,
-                       stream, program, K, sumMode);
+    hipLaunchKernelGGL((rowProgramKernel<P, 4>), grid, dim3(threads), 0, stream,
+                       program, K, sumMode);
   else
     hipLaunchKernelGGL((rowProgramKernel<P, HIP_ROW_PROGRAM_MAX_REGISTERS>),
-                       grid, dim3(threads), 0,
-                       stream, program, K, sumMode);
+                       grid, dim3(threads), 0, stream, program, K, sumMode);
   return 0;
 }
 
@@ -266,8 +263,8 @@ extern "C" int hip_row_program(void *stream, const float *const *rows,
       vector_count > HIP_ROW_PROGRAM_MAX_VECTORS || output_count <= 0 ||
       output_count > HIP_ROW_PROGRAM_MAX_OUTPUTS || instructions <= 0 ||
       instructions > HIP_ROW_PROGRAM_MAX_INSTRUCTIONS || registers <= 0 ||
-      registers > HIP_ROW_PROGRAM_MAX_REGISTERS || rows_count < 0 || K <= 0 || K % kQ8Values != 0 ||
-      rows_count > 0x7fffffff) {
+      registers > HIP_ROW_PROGRAM_MAX_REGISTERS || rows_count < 0 || K <= 0 ||
+      K % kQ8Values != 0 || rows_count > 0x7fffffff) {
     std::fprintf(stderr, "[custom_kernels] hip_row_program: invalid "
                          "arguments\n");
     return -1;
@@ -299,8 +296,9 @@ extern "C" int hip_row_program(void *stream, const float *const *rows,
     perThread = 8;
   const int64_t columns = (K + perThread - 1) / perThread;
   if (columns > kMaxThreads) {
-    std::fprintf(stderr, "[custom_kernels] hip_row_program: rows of %lld "
-                         "values exceed a workgroup\n",
+    std::fprintf(stderr,
+                 "[custom_kernels] hip_row_program: rows of %lld "
+                 "values exceed a workgroup\n",
                  static_cast<long long>(K));
     return -1;
   }
@@ -331,3 +329,259 @@ extern "C" int hip_row_program(void *stream, const float *const *rows,
   }
   return static_cast<int>(hipGetLastError());
 }
+
+#if defined(HIP_EP_STATIC_LDS)
+namespace {
+
+__device__ __forceinline__ const float *pickRowPtr(int idx, const float *r0,
+                                                   const float *r1,
+                                                   const float *r2,
+                                                   const float *r3) {
+  return idx == 0 ? r0 : (idx == 1 ? r1 : (idx == 2 ? r2 : r3));
+}
+
+__device__ __forceinline__ const float *
+pickVecPtr(int idx, const float *v0, const float *v1, const float *v2,
+           const float *v3, const float *v4, const float *v5, const float *v6,
+           const float *v7) {
+  switch (idx) {
+  case 0:
+    return v0;
+  case 1:
+    return v1;
+  case 2:
+    return v2;
+  case 3:
+    return v3;
+  case 4:
+    return v4;
+  case 5:
+    return v5;
+  case 6:
+    return v6;
+  default:
+    return v7;
+  }
+}
+
+__device__ __forceinline__ void *pickOutPtr(int dst, void *sec0, void *sec1,
+                                            void *sec2, void *primaryOut,
+                                            int primarySlot) {
+  if (dst == primarySlot)
+    return primaryOut;
+  const int secIdx = dst < primarySlot ? dst : (dst - 1);
+  return secIdx == 0 ? sec0 : (secIdx == 1 ? sec1 : sec2);
+}
+
+template <int P, int R>
+__device__ __forceinline__ void nativeRowProgramDevice(
+    const float *__restrict__ r0, const float *__restrict__ r1,
+    const float *__restrict__ r2, const float *__restrict__ r3,
+    const float *__restrict__ v0, const float *__restrict__ v1,
+    const float *__restrict__ v2, const float *__restrict__ v3,
+    const float *__restrict__ v4, const float *__restrict__ v5,
+    const float *__restrict__ v6, const float *__restrict__ v7,
+    const int32_t *__restrict__ codeBuf, void *__restrict__ sec0,
+    void *__restrict__ sec1, void *__restrict__ sec2,
+    void *__restrict__ primaryOut, int64_t K, int32_t instructions,
+    int32_t rowCount, int32_t vectorCount, int32_t scalarVectors,
+    int32_t sumMode, int32_t primarySlot) {
+  __shared__ float partials[2][kMaxThreads / 32];
+  int parity = 0;
+  __shared__ int4 code[HIP_ROW_PROGRAM_MAX_INSTRUCTIONS];
+  for (int idx = static_cast<int>(threadIdx.x); idx < instructions;
+       idx += static_cast<int>(blockDim.x)) {
+    code[idx] = make_int4(codeBuf[4 * idx + 0], codeBuf[4 * idx + 1],
+                          codeBuf[4 * idx + 2], codeBuf[4 * idx + 3]);
+  }
+  const int64_t row = blockIdx.x;
+  const int threads = blockDim.x;
+  const int tid = threadIdx.x;
+  const int lane = tid % warpSize;
+  const int wave = tid / warpSize;
+  const int waves = (threads + warpSize - 1) / warpSize;
+  RowFile<R> regs[P];
+  RowFile<HIP_ROW_PROGRAM_MAX_SCALARS> scalars = 0.0f;
+#pragma unroll
+  for (int p = 0; p < P; ++p)
+    regs[p] = 0.0f;
+  RowFile<HIP_ROW_PROGRAM_MAX_ROWS> inputs[P];
+  RowFile<HIP_ROW_PROGRAM_MAX_VECTORS> vectors[P];
+#pragma unroll
+  for (int i = 0; i < HIP_ROW_PROGRAM_MAX_ROWS; ++i) {
+    const float *rp = pickRowPtr(i, r0, r1, r2, r3);
+#pragma unroll
+    for (int p = 0; p < P; ++p) {
+      const int64_t column = static_cast<int64_t>(p) * threads + tid;
+      inputs[p][i] =
+          (i < rowCount && rp && column < K) ? rp[row * K + column] : 0.0f;
+    }
+  }
+#pragma unroll
+  for (int v = 0; v < HIP_ROW_PROGRAM_MAX_VECTORS; ++v) {
+    const float *vp = pickVecPtr(v, v0, v1, v2, v3, v4, v5, v6, v7);
+    const bool scalar = (scalarVectors >> v) & 1;
+#pragma unroll
+    for (int p = 0; p < P; ++p) {
+      const int64_t column = static_cast<int64_t>(p) * threads + tid;
+      vectors[p][v] = (v < vectorCount && vp)
+                          ? (scalar ? vp[0] : (column < K ? vp[column] : 0.0f))
+                          : 0.0f;
+    }
+  }
+
+  __syncthreads();
+  for (int at = 0; at < instructions; ++at) {
+    const int4 instruction = code[at];
+    const int op = __builtin_amdgcn_readfirstlane(instruction.x);
+    const int dst = __builtin_amdgcn_readfirstlane(instruction.y);
+    const int a = __builtin_amdgcn_readfirstlane(instruction.z);
+    const int b = __builtin_amdgcn_readfirstlane(instruction.w);
+    float x[P], y[P];
+    switch (op) {
+    case HIP_ROW_LOAD:
+      readRow(inputs, a, x);
+      writeRow(regs, dst, x);
+      break;
+    case HIP_ROW_RMS: {
+      readRow(regs, a, x);
+      float squares = 0.0f;
+#pragma unroll
+      for (int p = 0; p < P; ++p)
+        squares += x[p] * x[p];
+      for (int offset = warpSize / 2; offset > 0; offset /= 2)
+        squares += __shfl_xor(squares, offset);
+      if (lane == 0)
+        partials[parity][wave] = squares;
+      __syncthreads();
+      float total = lane < waves ? partials[parity][lane] : 0.0f;
+      for (int offset = warpSize / 2; offset > 0; offset /= 2)
+        total += __shfl_xor(total, offset);
+      parity ^= 1;
+      float epsilon;
+      __builtin_memcpy(&epsilon, &b, sizeof(epsilon));
+      scalars[dst] = rsqrtf(total / static_cast<float>(K) + epsilon);
+      break;
+    }
+    case HIP_ROW_SCALE: {
+      const float scale = scalars[b];
+      readRow(regs, a, x);
+#pragma unroll
+      for (int p = 0; p < P; ++p)
+        x[p] *= scale;
+      writeRow(regs, dst, x);
+      break;
+    }
+    case HIP_ROW_MUL_VECTOR:
+    case HIP_ROW_MUL_SCALAR:
+    case HIP_ROW_ADD_VECTOR:
+      readRow(regs, a, x);
+      readRow(vectors, b, y);
+#pragma unroll
+      for (int p = 0; p < P; ++p)
+        x[p] = op == HIP_ROW_ADD_VECTOR ? x[p] + y[p] : x[p] * y[p];
+      writeRow(regs, dst, x);
+      break;
+    case HIP_ROW_ADD:
+    case HIP_ROW_MUL:
+      readRow(regs, a, x);
+      readRow(regs, b, y);
+#pragma unroll
+      for (int p = 0; p < P; ++p)
+        x[p] = op == HIP_ROW_ADD ? x[p] + y[p] : x[p] * y[p];
+      writeRow(regs, dst, x);
+      break;
+    case HIP_ROW_STORE: {
+      readRow(regs, a, x);
+      void *rawOut = pickOutPtr(dst, sec0, sec1, sec2, primaryOut, primarySlot);
+      if (rawOut) {
+        float *out = static_cast<float *>(rawOut) + row * K;
+#pragma unroll
+        for (int p = 0; p < P; ++p) {
+          const int64_t column = static_cast<int64_t>(p) * threads + tid;
+          if (column < K)
+            out[column] = x[p];
+        }
+      }
+      break;
+    }
+    case HIP_ROW_STORE_Q8: {
+      readRow(regs, a, x);
+      void *rawOut = pickOutPtr(dst, sec0, sec1, sec2, primaryOut, primarySlot);
+      if (rawOut) {
+        auto *blocks =
+            static_cast<hip_q8_1_block_t *>(rawOut) + row * (K / kQ8Values);
+#pragma unroll
+        for (int p = 0; p < P; ++p) {
+          const int64_t column = static_cast<int64_t>(p) * threads + tid;
+          const float value = column < K ? x[p] : 0.0f;
+          float maximum = fabsf(value);
+          for (int offset = kQ8Values / 2; offset > 0; offset /= 2)
+            maximum = fmaxf(maximum, __shfl_xor(maximum, offset, kQ8Values));
+          const float scale = maximum / 127.0f;
+          int quant =
+              scale == 0.0f ? 0 : static_cast<int>(roundf(value / scale));
+          quant = quant < -127 ? -127 : (quant > 127 ? 127 : quant);
+          int sum = quant;
+          for (int offset = kQ8Values / 2; offset > 0; offset /= 2)
+            sum += __shfl_xor(sum, offset, kQ8Values);
+          if (column < K) {
+            hip_q8_1_block_t &block = blocks[column / kQ8Values];
+            block.qs[column % kQ8Values] = static_cast<int8_t>(quant);
+            if (column % kQ8Values == 0) {
+              block.d = halfBits(scale);
+              if (sumMode == 1) {
+                const int16_t signedSum = static_cast<int16_t>(sum);
+                __builtin_memcpy(&block.s, &signedSum, sizeof(signedSum));
+              } else {
+                block.s = halfBits(scale * static_cast<float>(sum));
+              }
+            }
+          }
+        }
+      }
+      break;
+    }
+    default:
+      break;
+    }
+  }
+}
+
+} // namespace
+
+#define HIPEP_DEFINE_ROW_PROGRAM_NATIVE(P_VAL, R_VAL)                          \
+  extern "C" __global__ __launch_bounds__(kMaxThreads) void                    \
+      hipep_native_row_program_p##P_VAL##_r##R_VAL(                            \
+          const float *__restrict__ r0, const float *__restrict__ r1,          \
+          const float *__restrict__ r2, const float *__restrict__ r3,          \
+          const float *__restrict__ v0, const float *__restrict__ v1,          \
+          const float *__restrict__ v2, const float *__restrict__ v3,          \
+          const float *__restrict__ v4, const float *__restrict__ v5,          \
+          const float *__restrict__ v6, const float *__restrict__ v7,          \
+          const int32_t *__restrict__ codeBuf, void *__restrict__ sec0,        \
+          void *__restrict__ sec1, void *__restrict__ sec2,                    \
+          void *__restrict__ primaryOut, int64_t K, int32_t instructions,      \
+          int32_t rowCount, int32_t vectorCount, int32_t scalarVectors,        \
+          int32_t sumMode, int32_t primarySlot) {                              \
+    nativeRowProgramDevice<P_VAL, R_VAL>(                                      \
+        r0, r1, r2, r3, v0, v1, v2, v3, v4, v5, v6, v7, codeBuf, sec0, sec1,   \
+        sec2, primaryOut, K, instructions, rowCount, vectorCount,              \
+        scalarVectors, sumMode, primarySlot);                                  \
+  }
+
+HIPEP_DEFINE_ROW_PROGRAM_NATIVE(1, 4)
+HIPEP_DEFINE_ROW_PROGRAM_NATIVE(1, 8)
+HIPEP_DEFINE_ROW_PROGRAM_NATIVE(2, 4)
+HIPEP_DEFINE_ROW_PROGRAM_NATIVE(2, 8)
+HIPEP_DEFINE_ROW_PROGRAM_NATIVE(3, 4)
+HIPEP_DEFINE_ROW_PROGRAM_NATIVE(3, 8)
+HIPEP_DEFINE_ROW_PROGRAM_NATIVE(4, 4)
+HIPEP_DEFINE_ROW_PROGRAM_NATIVE(4, 8)
+HIPEP_DEFINE_ROW_PROGRAM_NATIVE(6, 4)
+HIPEP_DEFINE_ROW_PROGRAM_NATIVE(6, 8)
+HIPEP_DEFINE_ROW_PROGRAM_NATIVE(8, 4)
+HIPEP_DEFINE_ROW_PROGRAM_NATIVE(8, 8)
+
+#undef HIPEP_DEFINE_ROW_PROGRAM_NATIVE
+#endif // HIP_EP_STATIC_LDS

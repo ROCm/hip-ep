@@ -66,6 +66,12 @@
 #endif
 
 #if defined(__HIP_DEVICE_COMPILE__) &&                                        \
+    (defined(__GFX12__) || defined(__gfx1170__) || defined(__gfx1171__) ||    \
+     defined(__gfx1172__)) &&                                                 \
+    __has_builtin(__builtin_amdgcn_wmma_f32_16x16x16_f16_w32_gfx12)
+#  define HIPDNN_HAS_WMMA 1
+#  define HIPDNN_WMMA_GFX12 1
+#elif defined(__HIP_DEVICE_COMPILE__) &&                                      \
     __has_builtin(__builtin_amdgcn_wmma_f32_16x16x16_f16_w32)
 #  define HIPDNN_HAS_WMMA 1
 #  define HIPDNN_WMMA_GFX12 0

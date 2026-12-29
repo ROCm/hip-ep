@@ -794,11 +794,11 @@ __device__ inline A rowBlockSum(A v, A *sh) {
 // groupSize <= TPB * C * V and spatial % V == 0, so a vector never crosses a
 // channel and all intra-group offsets fit in 32 bits.
 template <typename T, int V, int TPB, int C>
-__global__ void __launch_bounds__(TPB)
-    gn_row(const T *__restrict__ x, const T *__restrict__ scale,
-           const T *__restrict__ bias, T *__restrict__ y, int groupSize,
-           int spatial, int64_t groups, int channelsPerGroup, float epsilon,
-           Epilogue<T> ep) {
+__device__ __forceinline__ void
+gn_row_device(const T *__restrict__ x, const T *__restrict__ scale,
+              const T *__restrict__ bias, T *__restrict__ y, int groupSize,
+              int spatial, int64_t groups, int channelsPerGroup, float epsilon,
+              Epilogue<T> ep) {
   using Tr = GroupNormTraits<T>;
   using A = typename Tr::Compute;
   // warpSize is at least 32.
@@ -862,6 +862,18 @@ __global__ void __launch_bounds__(TPB)
   }
 }
 
+#if !defined(HIP_EP_DEVICE_ONLY)
+template <typename T, int V, int TPB, int C>
+__global__ void __launch_bounds__(TPB)
+    gn_row(const T *__restrict__ x, const T *__restrict__ scale,
+           const T *__restrict__ bias, T *__restrict__ y, int groupSize,
+           int spatial, int64_t groups, int channelsPerGroup, float epsilon,
+           Epilogue<T> ep) {
+  gn_row_device<T, V, TPB, C>(x, scale, bias, y, groupSize, spatial, groups,
+                              channelsPerGroup, epsilon, ep);
+}
+#endif // !defined(HIP_EP_DEVICE_ONLY)
+
 template <typename A> __device__ inline A blockSum(A *sBuf, A v) {
   sBuf[threadIdx.x] = v;
   __syncthreads();
@@ -879,11 +891,12 @@ template <typename A> __device__ inline A blockSum(A *sBuf, A v) {
 // Channels-last elements are visited pixel-major so that a group's channels
 // at one pixel are read together.
 template <typename T, typename P>
-__global__ void __launch_bounds__(kBlock)
-    gn_fused(const T *__restrict__ x, const P *__restrict__ scale,
-             const P *__restrict__ bias, T *__restrict__ y, int64_t channels,
-             int64_t spatial, int64_t groups, int channelsLast, float epsilon,
-             Epilogue<T> ep, GnIoParams<T> io) {
+__device__ __forceinline__ void
+gn_fused_device(const T *__restrict__ x, const P *__restrict__ scale,
+                const P *__restrict__ bias, T *__restrict__ y,
+                int64_t channels, int64_t spatial, int64_t groups,
+                int channelsLast, float epsilon, Epilogue<T> ep,
+                GnIoParams<T> io) {
   using Tr = GroupNormTraits<T>;
   using A = typename Tr::Compute;
   __shared__ A sBuf[kBlock];
@@ -938,6 +951,79 @@ __global__ void __launch_bounds__(kBlock)
                         ep.alpha),
         io);
   }
+}
+
+#if defined(HIP_EP_DEVICE_ONLY)
+} // namespace
+
+#define HIPEP_NATIVE_GN_ROW_ENTRY(dsuf, T, TPB, C)                             \
+  extern "C" __global__ __launch_bounds__(TPB) void                            \
+  hipep_native_group_norm_row_##dsuf##_b##TPB##_c##C(                          \
+      const T *__restrict__ x, const T *__restrict__ scale,                    \
+      const T *__restrict__ bias, T *__restrict__ y, int groupSize,            \
+      int spatial, int64_t groups, int channelsPerGroup, float epsilon,        \
+      int activation, float alpha) {                                           \
+    gn_row_device<T, 16 / sizeof(T), TPB, C>(                                  \
+        x, scale, bias, y, groupSize, spatial, groups, channelsPerGroup,       \
+        epsilon, Epilogue<T>{nullptr, activation, alpha});                     \
+  }                                                                            \
+  extern "C" __global__ __launch_bounds__(TPB) void                            \
+  hipep_native_group_norm_row_res_##dsuf##_b##TPB##_c##C(                      \
+      const T *__restrict__ x, const T *__restrict__ scale,                    \
+      const T *__restrict__ bias, const T *__restrict__ residual,              \
+      T *__restrict__ y, int groupSize, int spatial, int64_t groups,           \
+      int channelsPerGroup, float epsilon, int activation, float alpha) {      \
+    gn_row_device<T, 16 / sizeof(T), TPB, C>(                                  \
+        x, scale, bias, y, groupSize, spatial, groups, channelsPerGroup,       \
+        epsilon, Epilogue<T>{residual, activation, alpha});                    \
+  }
+
+#define HIPEP_NATIVE_GN_DTYPE(dsuf, T)                                         \
+  HIPEP_NATIVE_GN_ROW_ENTRY(dsuf, T, 64, 1)                                    \
+  HIPEP_NATIVE_GN_ROW_ENTRY(dsuf, T, 128, 1)                                   \
+  HIPEP_NATIVE_GN_ROW_ENTRY(dsuf, T, 256, 1)                                   \
+  HIPEP_NATIVE_GN_ROW_ENTRY(dsuf, T, 512, 1)                                   \
+  HIPEP_NATIVE_GN_ROW_ENTRY(dsuf, T, 512, 2)                                   \
+  HIPEP_NATIVE_GN_ROW_ENTRY(dsuf, T, 512, 4)                                   \
+  HIPEP_NATIVE_GN_ROW_ENTRY(dsuf, T, 512, 8)                                   \
+  extern "C" __global__ __launch_bounds__(kBlock) void                         \
+  hipep_native_group_norm_fused_##dsuf(                                        \
+      const T *__restrict__ x, const T *__restrict__ scale,                    \
+      const T *__restrict__ bias, T *__restrict__ y, int64_t channels,         \
+      int64_t spatial, int64_t groups, int channelsLast, float epsilon,        \
+      int activation, float alpha) {                                           \
+    gn_fused_device<T, T>(x, scale, bias, y, channels, spatial, groups,        \
+                          channelsLast, epsilon,                               \
+                          Epilogue<T>{nullptr, activation, alpha}, {});        \
+  }                                                                            \
+  extern "C" __global__ __launch_bounds__(kBlock) void                         \
+  hipep_native_group_norm_fused_res_##dsuf(                                    \
+      const T *__restrict__ x, const T *__restrict__ scale,                    \
+      const T *__restrict__ bias, const T *__restrict__ residual,              \
+      T *__restrict__ y, int64_t channels, int64_t spatial, int64_t groups,    \
+      int channelsLast, float epsilon, int activation, float alpha) {          \
+    gn_fused_device<T, T>(x, scale, bias, y, channels, spatial, groups,        \
+                          channelsLast, epsilon,                               \
+                          Epilogue<T>{residual, activation, alpha}, {});       \
+  }
+
+HIPEP_NATIVE_GN_DTYPE(f16, __half)
+HIPEP_NATIVE_GN_DTYPE(bf16, __hip_bfloat16)
+HIPEP_NATIVE_GN_DTYPE(f32, float)
+
+#undef HIPEP_NATIVE_GN_DTYPE
+#undef HIPEP_NATIVE_GN_ROW_ENTRY
+
+#else // !defined(HIP_EP_DEVICE_ONLY)
+
+template <typename T, typename P>
+__global__ void __launch_bounds__(kBlock)
+    gn_fused(const T *__restrict__ x, const P *__restrict__ scale,
+             const P *__restrict__ bias, T *__restrict__ y, int64_t channels,
+             int64_t spatial, int64_t groups, int channelsLast, float epsilon,
+             Epilogue<T> ep, GnIoParams<T> io) {
+  gn_fused_device<T, P>(x, scale, bias, y, channels, spatial, groups,
+                        channelsLast, epsilon, ep, io);
 }
 
 // Unit count and resident threads per unit of the current device.
@@ -1640,3 +1726,4 @@ extern "C" int hip_group_norm_qdq(void *stream, const void *input,
                    groups, channels_last, activation, 0.0f, epsilon, workspace,
                    workspace_bytes, hip_dtype, io);
 }
+#endif // !defined(HIP_EP_DEVICE_ONLY)

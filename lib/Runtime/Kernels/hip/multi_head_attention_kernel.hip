@@ -166,7 +166,15 @@ mha_flash_prefill_kernel(
   const int row_base = q_start + wave_id * MT * kWmmaTile;  // wave's first row
   const int pbase = wave_id * MT * kWmmaTile;               // wave's P_lds base
 
-  extern __shared__ char smem_mha[];
+  constexpr size_t kMhaSmemBytes =
+      (size_t)BKV * KV_STR * sizeof(_Float16) +
+      (size_t)ROWS * P_STR * sizeof(_Float16) +
+      (MASKED ? ((size_t)(ROWS + BKV) * sizeof(int64_t) +
+                 (size_t)MASK_WORDS * BKV * sizeof(uint32_t))
+              : 0u);
+  static_assert(kMhaSmemBytes <= 32768u,
+                "mha_flash_prefill_kernel static LDS must stay <= 32 KiB");
+  __shared__ __align__(16) char smem_mha[kMhaSmemBytes];
   _Float16 *V_lds = reinterpret_cast<_Float16 *>(smem_mha);
   _Float16 *P_lds =
       reinterpret_cast<_Float16 *>(smem_mha + (size_t)BKV * KV_STR * sizeof(_Float16));
@@ -453,6 +461,7 @@ constexpr int kMhaNW = 4;
 constexpr int kMhaBKV = 64;
 constexpr int kMhaMT = 1;
 
+#if !defined(HIP_EP_DEVICE_ONLY)
 template <int D_PAD>
 static inline int launch_mha_prefill(hipStream_t stream, const _Float16 *Q,
                                      const _Float16 *K, const _Float16 *V,
@@ -461,23 +470,21 @@ static inline int launch_mha_prefill(hipStream_t stream, const _Float16 *Q,
                                      const int64_t *row_ids,
                                      const int64_t *col_ids, int row_ids_len,
                                      int col_ids_len) {
+  constexpr int kBkv = (D_PAD >= 256) ? 32 : kMhaBKV;
   const int rows = kMhaNW * kMhaMT * 16;
   const int num_q_tiles = (sq + rows - 1) / rows;
   dim3 grid(num_q_tiles * B, N);
   const bool masked = row_ids != nullptr;
-  const size_t smem =
-      mha_prefill_smem_bytes(kMhaNW, kMhaBKV, D_PAD, kMhaMT, masked);
   (void)hipGetLastError();
   if (masked)
-    mha_flash_prefill_kernel<kMhaNW, kMhaBKV, D_PAD, kMhaMT, true>
-        <<<grid, kMhaNW * 32, smem, stream>>>(Q, K, V, O, N, sq, skv, d,
-                                              max_seq, scale, row_ids, col_ids,
-                                              row_ids_len, col_ids_len);
+    mha_flash_prefill_kernel<kMhaNW, kBkv, D_PAD, kMhaMT, true>
+        <<<grid, kMhaNW * 32, 0, stream>>>(Q, K, V, O, N, sq, skv, d, max_seq,
+                                           scale, row_ids, col_ids, row_ids_len,
+                                           col_ids_len);
   else
-    mha_flash_prefill_kernel<kMhaNW, kMhaBKV, D_PAD, kMhaMT, false>
-        <<<grid, kMhaNW * 32, smem, stream>>>(Q, K, V, O, N, sq, skv, d,
-                                              max_seq, scale, nullptr, nullptr,
-                                              0, 0);
+    mha_flash_prefill_kernel<kMhaNW, kBkv, D_PAD, kMhaMT, false>
+        <<<grid, kMhaNW * 32, 0, stream>>>(Q, K, V, O, N, sq, skv, d, max_seq,
+                                           scale, nullptr, nullptr, 0, 0);
   return (hipGetLastError() == hipSuccess) ? 0 : -1;
 }
 
@@ -565,6 +572,9 @@ extern "C" int hip_mha_flash_prefill(void *stream, const void *Q,
     return -1;
   }
 }
+#else // defined(HIP_EP_DEVICE_ONLY)
+} // namespace
+#endif // !defined(HIP_EP_DEVICE_ONLY)
 
 //===----------------------------------------------------------------------===//
 // BSND flash prefill: Q, K, V and O all in the projections' [B, S, N, d]
@@ -684,8 +694,8 @@ __device__ __forceinline__ half16_t mhaLoadFrag(const _Float16 *row, int base,
 }
 
 template <int D_PAD, int NW, int BKV>
-__global__ void __launch_bounds__(NW * 32)
-mha_flash_bsnd_kernel(const _Float16 *__restrict__ Q,
+__device__ __forceinline__ void
+mha_flash_bsnd_device(const _Float16 *__restrict__ Q,
                       const _Float16 *__restrict__ K,
                       const _Float16 *__restrict__ V,
                       _Float16 *__restrict__ O, int N, int sq, int skv, int d,
@@ -916,6 +926,56 @@ mha_flash_bsnd_kernel(const _Float16 *__restrict__ Q,
     }
 }
 
+#if defined(HIP_EP_DEVICE_ONLY)
+} // namespace
+
+#define HIPEP_NATIVE_MHA_BSND_ENTRY(DP, NW, BKV)                               \
+  extern "C" __global__ __launch_bounds__(NW * 32) void                        \
+  hipep_native_mha_bsnd_d##DP##_bkv##BKV##_f16(                                \
+      const _Float16 *__restrict__ Q, const _Float16 *__restrict__ K,          \
+      const _Float16 *__restrict__ V, _Float16 *__restrict__ O, int N, int sq, \
+      int skv, int d, float scale_log2, int kvBnsd) {                          \
+    mha_flash_bsnd_device<DP, NW, BKV>(Q, K, V, O, N, sq, skv, d, scale_log2,  \
+                                       kvBnsd);                                \
+  }
+
+HIPEP_NATIVE_MHA_BSND_ENTRY(16, 4, 32)
+HIPEP_NATIVE_MHA_BSND_ENTRY(16, 4, 64)
+HIPEP_NATIVE_MHA_BSND_ENTRY(32, 4, 32)
+HIPEP_NATIVE_MHA_BSND_ENTRY(32, 4, 64)
+HIPEP_NATIVE_MHA_BSND_ENTRY(48, 4, 32)
+HIPEP_NATIVE_MHA_BSND_ENTRY(48, 4, 64)
+HIPEP_NATIVE_MHA_BSND_ENTRY(64, 4, 32)
+HIPEP_NATIVE_MHA_BSND_ENTRY(64, 4, 64)
+HIPEP_NATIVE_MHA_BSND_ENTRY(80, 4, 32)
+HIPEP_NATIVE_MHA_BSND_ENTRY(96, 4, 32)
+HIPEP_NATIVE_MHA_BSND_ENTRY(128, 4, 32)
+HIPEP_NATIVE_MHA_BSND_ENTRY(160, 8, 32)
+#undef HIPEP_NATIVE_MHA_BSND_ENTRY
+
+extern "C" __global__ __launch_bounds__(256) void
+hipep_native_mha_add_bias_f16(const _Float16 *__restrict__ src,
+                              const _Float16 *__restrict__ bias,
+                              _Float16 *__restrict__ dst, int64_t total,
+                              int hidden) {
+  const int64_t stride = (int64_t)gridDim.x * blockDim.x;
+  for (int64_t i = (int64_t)blockIdx.x * blockDim.x + threadIdx.x; i < total;
+       i += stride)
+    dst[i] = (_Float16)((float)src[i] + (float)bias[i % hidden]);
+}
+
+#else // !defined(HIP_EP_DEVICE_ONLY)
+template <int D_PAD, int NW, int BKV>
+__global__ void __launch_bounds__(NW * 32)
+mha_flash_bsnd_kernel(const _Float16 *__restrict__ Q,
+                      const _Float16 *__restrict__ K,
+                      const _Float16 *__restrict__ V,
+                      _Float16 *__restrict__ O, int N, int sq, int skv, int d,
+                      float scale_log2, int kvBnsd) {
+  mha_flash_bsnd_device<D_PAD, NW, BKV>(Q, K, V, O, N, sq, skv, d, scale_log2,
+                                        kvBnsd);
+}
+
 template <int D_PAD, int NW, int BKV>
 int launchMhaBsnd(hipStream_t stream, const _Float16 *q, const _Float16 *k,
                   const _Float16 *v, _Float16 *o, int B, int N, int sq, int skv,
@@ -1094,3 +1154,4 @@ extern "C" int hip_mha_key_padding_mask_f32(void *stream, void *S,
       mask_rank, heads, N, sq, skv, fill);
   return (hipGetLastError() == hipSuccess) ? 0 : -1;
 }
+#endif // !defined(HIP_EP_DEVICE_ONLY)

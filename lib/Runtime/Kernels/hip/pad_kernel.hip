@@ -99,10 +99,10 @@ __device__ inline bool compute_input_offset(
 }
 
 template <typename T>
-__global__ void hip_pad_kernel(const T *__restrict__ input,
-                               T *__restrict__ output, PadParams p,
-                               int pad_mode, T pad_value,
-                               int64_t num_output_elements) {
+__device__ __forceinline__ void
+hip_pad_device(const T *__restrict__ input, T *__restrict__ output,
+               const PadParams &p, int pad_mode, T pad_value,
+               int64_t num_output_elements) {
   int64_t out_idx =
       static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
   if (out_idx >= num_output_elements)
@@ -115,6 +115,16 @@ __global__ void hip_pad_kernel(const T *__restrict__ input,
     output[out_idx] = pad_value;
   }
 }
+
+#if !defined(HIP_EP_DEVICE_ONLY)
+template <typename T>
+__global__ void hip_pad_kernel(const T *__restrict__ input,
+                               T *__restrict__ output, PadParams p,
+                               int pad_mode, T pad_value,
+                               int64_t num_output_elements) {
+  hip_pad_device<T>(input, output, p, pad_mode, pad_value, num_output_elements);
+}
+#endif // !defined(HIP_EP_DEVICE_ONLY)
 
 namespace {
 
@@ -188,9 +198,9 @@ __device__ __forceinline__ int32_t padMap(int32_t o, int32_t lower,
 // Each thread writes kPadFastPerThread consecutive outputs of one innermost
 // row. The row's outer coordinates are decoded once.
 template <typename T, int MODE, int RANK>
-__global__ void pad_fast_kernel(const T *__restrict__ input,
-                                T *__restrict__ output, PadFastParams p,
-                                T pad_value, uint32_t num_threads) {
+__device__ __forceinline__ void
+pad_fast_device(const T *__restrict__ input, T *__restrict__ output,
+                const PadFastParams &p, T pad_value, uint32_t num_threads) {
   const uint32_t tid = blockIdx.x * blockDim.x + threadIdx.x;
   if (tid >= num_threads)
     return;
@@ -223,6 +233,137 @@ __global__ void pad_fast_kernel(const T *__restrict__ input,
     const int32_t ic = padMap<MODE>(c, p.lower[RANK - 1], p.in[RANK - 1]);
     out_row[c] = (row_valid && ic >= 0) ? input[base + ic] : pad_value;
   }
+}
+
+#if defined(HIP_EP_DEVICE_ONLY)
+} // namespace
+
+#define HIPEP_NATIVE_PAD_FAST_MODE(bsuf, T, BitsT, msuf, MODE)                 \
+  extern "C" __global__ __launch_bounds__(256) void                            \
+  hipep_native_pad_fast_##msuf##_##bsuf(                                       \
+      const T *__restrict__ input, T *__restrict__ output, int32_t in0,        \
+      int32_t in1, int32_t in2, int32_t out0, int32_t out1, int32_t out2,      \
+      int32_t low0, int32_t low1, int32_t low2, int32_t istr0, int32_t istr1,  \
+      int32_t istr2, uint32_t ro0_mul, uint32_t ro0_shr, uint32_t ro1_mul,     \
+      uint32_t ro1_shr, uint32_t ro2_mul, uint32_t ro2_shr, int32_t groups,    \
+      uint32_t rg_mul, uint32_t rg_shr, BitsT pad_bits, uint32_t num_threads) {\
+    PadFastParams p{};                                                         \
+    p.in[0] = in0; p.in[1] = in1; p.in[2] = in2;                               \
+    p.out[0] = out0; p.out[1] = out1; p.out[2] = out2;                         \
+    p.lower[0] = low0; p.lower[1] = low1; p.lower[2] = low2;                   \
+    p.in_stride[0] = istr0; p.in_stride[1] = istr1; p.in_stride[2] = istr2;    \
+    p.r_out[0] = {ro0_mul, ro0_shr};                                           \
+    p.r_out[1] = {ro1_mul, ro1_shr};                                           \
+    p.r_out[2] = {ro2_mul, ro2_shr};                                           \
+    p.groups = groups;                                                         \
+    p.r_groups = {rg_mul, rg_shr};                                             \
+    pad_fast_device<T, MODE, 3>(input, output, p, static_cast<T>(pad_bits),    \
+                                num_threads);                                  \
+  }                                                                            \
+  extern "C" __global__ __launch_bounds__(256) void                            \
+  hipep_native_pad_fast_fill_##msuf##_##bsuf(                                  \
+      const T *__restrict__ input, const T *__restrict__ fill,                 \
+      T *__restrict__ output, int32_t in0, int32_t in1, int32_t in2,           \
+      int32_t out0, int32_t out1, int32_t out2, int32_t low0, int32_t low1,    \
+      int32_t low2, int32_t istr0, int32_t istr1, int32_t istr2,               \
+      uint32_t ro0_mul, uint32_t ro0_shr, uint32_t ro1_mul, uint32_t ro1_shr,  \
+      uint32_t ro2_mul, uint32_t ro2_shr, int32_t groups, uint32_t rg_mul,     \
+      uint32_t rg_shr, uint32_t num_threads) {                                 \
+    PadFastParams p{};                                                         \
+    p.in[0] = in0; p.in[1] = in1; p.in[2] = in2;                               \
+    p.out[0] = out0; p.out[1] = out1; p.out[2] = out2;                         \
+    p.lower[0] = low0; p.lower[1] = low1; p.lower[2] = low2;                   \
+    p.in_stride[0] = istr0; p.in_stride[1] = istr1; p.in_stride[2] = istr2;    \
+    p.r_out[0] = {ro0_mul, ro0_shr};                                           \
+    p.r_out[1] = {ro1_mul, ro1_shr};                                           \
+    p.r_out[2] = {ro2_mul, ro2_shr};                                           \
+    p.groups = groups;                                                         \
+    p.r_groups = {rg_mul, rg_shr};                                             \
+    pad_fast_device<T, MODE, 3>(input, output, p, fill[0], num_threads);       \
+  }
+
+#define HIPEP_NATIVE_PAD_WIDTH(bsuf, T, BitsT)                                 \
+  HIPEP_NATIVE_PAD_FAST_MODE(bsuf, T, BitsT, m0, 0)                            \
+  HIPEP_NATIVE_PAD_FAST_MODE(bsuf, T, BitsT, m1, 1)                            \
+  HIPEP_NATIVE_PAD_FAST_MODE(bsuf, T, BitsT, m2, 2)                            \
+  HIPEP_NATIVE_PAD_FAST_MODE(bsuf, T, BitsT, m3, 3)                            \
+  extern "C" __global__ __launch_bounds__(256) void                            \
+  hipep_native_pad_nd_##bsuf(                                                  \
+      const T *__restrict__ input, T *__restrict__ output, int rank,           \
+      int pad_mode, BitsT pad_bits, int64_t num_output_elements, int64_t is0,  \
+      int64_t is1, int64_t is2, int64_t is3, int64_t is4, int64_t is5,         \
+      int64_t is6, int64_t is7, int64_t os0, int64_t os1, int64_t os2,         \
+      int64_t os3, int64_t os4, int64_t os5, int64_t os6, int64_t os7,         \
+      int64_t lp0, int64_t lp1, int64_t lp2, int64_t lp3, int64_t lp4,         \
+      int64_t lp5, int64_t lp6, int64_t lp7) {                                 \
+    PadParams p{};                                                             \
+    p.rank = rank;                                                             \
+    p.input_shape[0] = is0; p.input_shape[1] = is1; p.input_shape[2] = is2;    \
+    p.input_shape[3] = is3; p.input_shape[4] = is4; p.input_shape[5] = is5;    \
+    p.input_shape[6] = is6; p.input_shape[7] = is7;                            \
+    p.output_shape[0] = os0; p.output_shape[1] = os1; p.output_shape[2] = os2; \
+    p.output_shape[3] = os3; p.output_shape[4] = os4; p.output_shape[5] = os5; \
+    p.output_shape[6] = os6; p.output_shape[7] = os7;                          \
+    p.lower_pads[0] = lp0; p.lower_pads[1] = lp1; p.lower_pads[2] = lp2;       \
+    p.lower_pads[3] = lp3; p.lower_pads[4] = lp4; p.lower_pads[5] = lp5;       \
+    p.lower_pads[6] = lp6; p.lower_pads[7] = lp7;                              \
+    int64_t in_str = 1, out_str = 1;                                           \
+    for (int d = rank - 1; d >= 0; --d) {                                      \
+      p.input_strides[d] = in_str;                                             \
+      p.output_strides[d] = out_str;                                           \
+      in_str *= p.input_shape[d];                                              \
+      out_str *= p.output_shape[d];                                            \
+    }                                                                          \
+    hip_pad_device<T>(input, output, p, pad_mode, static_cast<T>(pad_bits),    \
+                      num_output_elements);                                    \
+  }                                                                            \
+  extern "C" __global__ __launch_bounds__(256) void                            \
+  hipep_native_pad_nd_fill_##bsuf(                                             \
+      const T *__restrict__ input, const T *__restrict__ fill,                 \
+      T *__restrict__ output, int rank, int pad_mode,                          \
+      int64_t num_output_elements, int64_t is0, int64_t is1, int64_t is2,      \
+      int64_t is3, int64_t is4, int64_t is5, int64_t is6, int64_t is7,         \
+      int64_t os0, int64_t os1, int64_t os2, int64_t os3, int64_t os4,         \
+      int64_t os5, int64_t os6, int64_t os7, int64_t lp0, int64_t lp1,         \
+      int64_t lp2, int64_t lp3, int64_t lp4, int64_t lp5, int64_t lp6,         \
+      int64_t lp7) {                                                           \
+    PadParams p{};                                                             \
+    p.rank = rank;                                                             \
+    p.input_shape[0] = is0; p.input_shape[1] = is1; p.input_shape[2] = is2;    \
+    p.input_shape[3] = is3; p.input_shape[4] = is4; p.input_shape[5] = is5;    \
+    p.input_shape[6] = is6; p.input_shape[7] = is7;                            \
+    p.output_shape[0] = os0; p.output_shape[1] = os1; p.output_shape[2] = os2; \
+    p.output_shape[3] = os3; p.output_shape[4] = os4; p.output_shape[5] = os5; \
+    p.output_shape[6] = os6; p.output_shape[7] = os7;                          \
+    p.lower_pads[0] = lp0; p.lower_pads[1] = lp1; p.lower_pads[2] = lp2;       \
+    p.lower_pads[3] = lp3; p.lower_pads[4] = lp4; p.lower_pads[5] = lp5;       \
+    p.lower_pads[6] = lp6; p.lower_pads[7] = lp7;                              \
+    int64_t in_str = 1, out_str = 1;                                           \
+    for (int d = rank - 1; d >= 0; --d) {                                      \
+      p.input_strides[d] = in_str;                                             \
+      p.output_strides[d] = out_str;                                           \
+      in_str *= p.input_shape[d];                                              \
+      out_str *= p.output_shape[d];                                            \
+    }                                                                          \
+    hip_pad_device<T>(input, output, p, pad_mode, fill[0],                     \
+                      num_output_elements);                                    \
+  }
+
+HIPEP_NATIVE_PAD_WIDTH(b1, uint8_t, uint32_t)
+HIPEP_NATIVE_PAD_WIDTH(b2, uint16_t, uint32_t)
+HIPEP_NATIVE_PAD_WIDTH(b4, uint32_t, uint32_t)
+HIPEP_NATIVE_PAD_WIDTH(b8, uint64_t, uint64_t)
+
+#undef HIPEP_NATIVE_PAD_WIDTH
+#undef HIPEP_NATIVE_PAD_FAST_MODE
+
+#else // !defined(HIP_EP_DEVICE_ONLY)
+
+template <typename T, int MODE, int RANK>
+__global__ void pad_fast_kernel(const T *__restrict__ input,
+                                T *__restrict__ output, PadFastParams p,
+                                T pad_value, uint32_t num_threads) {
+  pad_fast_device<T, MODE, RANK>(input, output, p, pad_value, num_threads);
 }
 
 struct PadDim {
@@ -487,3 +628,4 @@ extern "C" int hip_pad(void *stream, const void *input, void *output,
   }
   return static_cast<int>(err);
 }
+#endif // !defined(HIP_EP_DEVICE_ONLY)

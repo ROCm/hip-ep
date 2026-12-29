@@ -9,8 +9,9 @@
  * Output layout:
  *   output.shape  = data.shape
  *   K             = indices.shape[-1]                 (in [1, data_rank])
- *   num_slices    = product(indices.shape[:-1])       = product(updates.shape[:indices_rank-1])
- *   slice_size    = product(data.shape[K:])           = product(updates.shape[indices_rank-1:])
+ *   num_slices    = product(indices.shape[:-1])       =
+ * product(updates.shape[:indices_rank-1]) slice_size    =
+ * product(data.shape[K:])           = product(updates.shape[indices_rank-1:])
  *   updates.shape = indices.shape[:-1] + data.shape[K:]
  *
  * Per ONNX spec the host wrapper first does an `output := data` D2D
@@ -21,7 +22,8 @@
  *   total_threads = num_slices * slice_size
  *   slice_id      = tid / slice_size
  *   inner         = tid % slice_size
- *   target_off    = sum_d ( indices[slice_id * K + d] * data_stride[d] ) + inner
+ *   target_off    = sum_d ( indices[slice_id * K + d] * data_stride[d] ) +
+ * inner
  *
  * Reduction modes (one templated kernel per mode):
  *   0 = "none" : direct write       — duplicate indices => last-writer-wins
@@ -41,14 +43,14 @@
  * Bounded to rank <= 8.
  */
 
-#include "hip_custom_kernels.h"
 #include "debug_log.h"
+#include "hip_custom_kernels.h"
 
-#include <hip/hip_fp16.h>
-#include <hip/hip_runtime.h>
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
+#include <hip/hip_fp16.h>
+#include <hip/hip_runtime.h>
 
 static constexpr int kScatterNDMaxRank = 8;
 static constexpr int kScatterNDMaxK = 8;
@@ -91,7 +93,8 @@ template <> struct CasWord<float> {
 };
 // __half is handled specially via packed 32-bit CAS (see below).
 
-template <typename T> __device__ inline typename CasWord<T>::type bit_cast_to_word(T v) {
+template <typename T>
+__device__ inline typename CasWord<T>::type bit_cast_to_word(T v) {
   typename CasWord<T>::type w;
   static_assert(sizeof(T) == sizeof(w), "size mismatch");
   // __builtin_memcpy compiles to no-op when the value is already in a
@@ -100,7 +103,8 @@ template <typename T> __device__ inline typename CasWord<T>::type bit_cast_to_wo
   return w;
 }
 
-template <typename T> __device__ inline T bit_cast_from_word(typename CasWord<T>::type w) {
+template <typename T>
+__device__ inline T bit_cast_from_word(typename CasWord<T>::type w) {
   T v;
   static_assert(sizeof(T) == sizeof(w), "size mismatch");
   __builtin_memcpy(&v, &w, sizeof(T));
@@ -123,8 +127,9 @@ template <typename T> __device__ inline T apply_op(T cur, T upd, Op op) {
   return cur;
 }
 
-// fp32 — NaN propagates through min/max per IEEE 754-2019 (`min(a, NaN) = NaN`),
-// matching ORT's CUDA EP behaviour. fminf/fmaxf would silently swallow NaN.
+// fp32 — NaN propagates through min/max per IEEE 754-2019 (`min(a, NaN) =
+// NaN`), matching ORT's CUDA EP behaviour. fminf/fmaxf would silently swallow
+// NaN.
 __device__ inline float apply_op(float cur, float upd, Op op) {
   switch (op) {
   case Op::Mul:
@@ -167,13 +172,13 @@ __device__ inline void cas_atomic_apply(T *addr, T val, Op op) {
 // the high half. Relies on fp16 tensors being at least 2-byte aligned.
 
 __device__ inline __half pack_load_half(uint32_t word, bool is_high) {
-  uint16_t bits =
-      is_high ? static_cast<uint16_t>((word >> 16) & 0xFFFFu)
-              : static_cast<uint16_t>(word & 0xFFFFu);
+  uint16_t bits = is_high ? static_cast<uint16_t>((word >> 16) & 0xFFFFu)
+                          : static_cast<uint16_t>(word & 0xFFFFu);
   return __ushort_as_half(bits);
 }
 
-__device__ inline uint32_t pack_store_half(uint32_t word, __half v, bool is_high) {
+__device__ inline uint32_t pack_store_half(uint32_t word, __half v,
+                                           bool is_high) {
   uint32_t bits = static_cast<uint32_t>(__half_as_ushort(v));
   if (is_high)
     return (word & 0x0000FFFFu) | (bits << 16);
@@ -316,13 +321,10 @@ __device__ inline void scatter_nd_apply(__half *addr, __half val,
 template <typename T>
 __global__ void hip_scatter_nd_kernel(const int64_t *__restrict__ indices,
                                       const T *__restrict__ updates,
-                                      T *__restrict__ output,
-                                      ScatterNDParams p,
-                                      int64_t total_threads,
-                                      int reduction_id,
+                                      T *__restrict__ output, ScatterNDParams p,
+                                      int64_t total_threads, int reduction_id,
                                       const int32_t *valid_count) {
-  int64_t tid =
-      static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+  int64_t tid = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
   if (tid >= total_threads)
     return;
 
@@ -417,13 +419,13 @@ static __device__ __forceinline__ void nativeScatterNdNoneDevice(
 }
 
 #define HIPEP_DEFINE_SCATTER_ND_NONE_NATIVE(SUFFIX, WORD_T)                    \
-  extern "C" __global__ __launch_bounds__(256) void                            \
-      hipep_native_scatter_nd_none_##SUFFIX(                                   \
-          const WORD_T *data, const int64_t *__restrict__ indices,             \
-          const WORD_T *__restrict__ updates, WORD_T *output,                  \
-          int64_t totalDataElems, int64_t numSlices, int64_t sliceSize,        \
-          int32_t K, int64_t s0, int64_t s1, int64_t s2, int64_t s3,           \
-          int64_t d0, int64_t d1, int64_t d2, int64_t d3) {                   \
+  extern "C" __global__                                                        \
+  __launch_bounds__(256) void hipep_native_scatter_nd_none_##SUFFIX(           \
+      const WORD_T *data, const int64_t *__restrict__ indices,                 \
+      const WORD_T *__restrict__ updates, WORD_T *output,                      \
+      int64_t totalDataElems, int64_t numSlices, int64_t sliceSize, int32_t K, \
+      int64_t s0, int64_t s1, int64_t s2, int64_t s3, int64_t d0, int64_t d1,  \
+      int64_t d2, int64_t d3) {                                                \
     nativeScatterNdNoneDevice<WORD_T>(data, indices, updates, output,          \
                                       totalDataElems, numSlices, sliceSize, K, \
                                       s0, s1, s2, s3, d0, d1, d2, d3);         \
@@ -434,6 +436,54 @@ HIPEP_DEFINE_SCATTER_ND_NONE_NATIVE(b16, uint16_t)
 HIPEP_DEFINE_SCATTER_ND_NONE_NATIVE(b32, uint32_t)
 HIPEP_DEFINE_SCATTER_ND_NONE_NATIVE(b64, uint64_t)
 #undef HIPEP_DEFINE_SCATTER_ND_NONE_NATIVE
+
+extern "C" __global__
+__launch_bounds__(256) void hipep_native_scatter_nd_none_f32_to_f16(
+    const __half *data, const int64_t *__restrict__ indices,
+    const float *__restrict__ updates, __half *output, int64_t totalDataElems,
+    int64_t numSlices, int64_t sliceSize, int32_t K, int64_t s0, int64_t s1,
+    int64_t s2, int64_t s3, int64_t d0, int64_t d1, int64_t d2, int64_t d3) {
+  const int64_t strides[4] = {s0, s1, s2, s3};
+  const int64_t dims[4] = {d0, d1, d2, d3};
+  auto resolveSliceBase = [&](int64_t u) -> int64_t {
+    const int64_t *tup = indices + u * K;
+    int64_t base = 0;
+    for (int k = 0; k < K; ++k) {
+      int64_t idx = tup[k];
+      const int64_t dim = dims[k];
+      if (idx >= 0) {
+        if (idx >= dim)
+          idx = dim - 1;
+      } else {
+        idx = (idx < -dim) ? 0 : (idx + dim);
+      }
+      base += idx * strides[k];
+    }
+    return base;
+  };
+  const int64_t tid =
+      static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+  if (output == data) {
+    const int64_t updTotal = numSlices * sliceSize;
+    if (tid >= updTotal)
+      return;
+    const int64_t u = tid / sliceSize;
+    const int64_t inner = tid % sliceSize;
+    output[resolveSliceBase(u) + inner] = __float2half(updates[tid]);
+    return;
+  }
+  if (tid >= totalDataElems)
+    return;
+  const int64_t outSliceBase = (tid / sliceSize) * sliceSize;
+  const int64_t inner = tid % sliceSize;
+  for (int64_t u = numSlices - 1; u >= 0; --u) {
+    if (resolveSliceBase(u) == outSliceBase) {
+      output[tid] = __float2half(updates[u * sliceSize + inner]);
+      return;
+    }
+  }
+  output[tid] = data[tid];
+}
 #endif
 
 #if !defined(HIP_EP_DEVICE_ONLY)
@@ -443,8 +493,8 @@ HIPEP_DEFINE_SCATTER_ND_NONE_NATIVE(b64, uint64_t)
 extern "C" int hip_scatter_nd(void *stream, const void *data,
                               const void *indices, const void *updates,
                               void *output, const int32_t *count_ptr,
-                              const int64_t *data_shape_host,
-                              int data_rank, const int64_t *indices_shape_host,
+                              const int64_t *data_shape_host, int data_rank,
+                              const int64_t *indices_shape_host,
                               int indices_rank, int reduction_id,
                               int hip_dtype) {
   if (data_rank <= 0 || indices_rank <= 0) {
@@ -454,8 +504,7 @@ extern "C" int hip_scatter_nd(void *stream, const void *data,
             data_rank, indices_rank);
     return -1;
   }
-  if (data_rank > kScatterNDMaxRank ||
-      indices_rank > kScatterNDMaxRank) {
+  if (data_rank > kScatterNDMaxRank || indices_rank > kScatterNDMaxRank) {
     fprintf(stderr,
             "[custom_kernels] hip_scatter_nd: rank exceeds %d "
             "(data_rank=%d, indices_rank=%d)\n",
@@ -532,14 +581,15 @@ extern "C" int hip_scatter_nd(void *stream, const void *data,
     return -1;
   }
 
-  hipError_t err =
-      output == data
-          ? hipSuccess
-          : hipMemcpyAsync(output, data,
-                           static_cast<size_t>(total_data_elements * elem_bytes),
-                           hipMemcpyDeviceToDevice, hip_stream);
+  hipError_t err = output == data
+                       ? hipSuccess
+                       : hipMemcpyAsync(output, data,
+                                        static_cast<size_t>(
+                                            total_data_elements * elem_bytes),
+                                        hipMemcpyDeviceToDevice, hip_stream);
   if (err != hipSuccess) {
-    fprintf(stderr, "[custom_kernels] hip_scatter_nd: data->output D2D failed: %s\n",
+    fprintf(stderr,
+            "[custom_kernels] hip_scatter_nd: data->output D2D failed: %s\n",
             hipGetErrorString(err));
     return -1;
   }
@@ -555,41 +605,37 @@ extern "C" int hip_scatter_nd(void *stream, const void *data,
       (long long)num_slices, reduction_id);
 
   constexpr int kBlockSize = 256;
-  int grid_size = static_cast<int>(
-      (total_threads + kBlockSize - 1) / kBlockSize);
+  int grid_size =
+      static_cast<int>((total_threads + kBlockSize - 1) / kBlockSize);
 
   switch (hip_dtype) {
   case HIP_DTYPE_FLOAT16:
-    hipLaunchKernelGGL(HIP_KERNEL_NAME(hip_scatter_nd_kernel<__half>),
-                       dim3(grid_size), dim3(kBlockSize), 0, hip_stream,
-                       static_cast<const int64_t *>(indices),
-                       static_cast<const __half *>(updates),
-                       static_cast<__half *>(output), p, total_threads,
-                       reduction_id, count_ptr);
+    hipLaunchKernelGGL(
+        HIP_KERNEL_NAME(hip_scatter_nd_kernel<__half>), dim3(grid_size),
+        dim3(kBlockSize), 0, hip_stream, static_cast<const int64_t *>(indices),
+        static_cast<const __half *>(updates), static_cast<__half *>(output), p,
+        total_threads, reduction_id, count_ptr);
     break;
   case HIP_DTYPE_FLOAT32:
-    hipLaunchKernelGGL(HIP_KERNEL_NAME(hip_scatter_nd_kernel<float>),
-                       dim3(grid_size), dim3(kBlockSize), 0, hip_stream,
-                       static_cast<const int64_t *>(indices),
-                       static_cast<const float *>(updates),
-                       static_cast<float *>(output), p, total_threads,
-                       reduction_id, count_ptr);
+    hipLaunchKernelGGL(
+        HIP_KERNEL_NAME(hip_scatter_nd_kernel<float>), dim3(grid_size),
+        dim3(kBlockSize), 0, hip_stream, static_cast<const int64_t *>(indices),
+        static_cast<const float *>(updates), static_cast<float *>(output), p,
+        total_threads, reduction_id, count_ptr);
     break;
   case HIP_DTYPE_INT32:
-    hipLaunchKernelGGL(HIP_KERNEL_NAME(hip_scatter_nd_kernel<int32_t>),
-                       dim3(grid_size), dim3(kBlockSize), 0, hip_stream,
-                       static_cast<const int64_t *>(indices),
-                       static_cast<const int32_t *>(updates),
-                       static_cast<int32_t *>(output), p, total_threads,
-                       reduction_id, count_ptr);
+    hipLaunchKernelGGL(
+        HIP_KERNEL_NAME(hip_scatter_nd_kernel<int32_t>), dim3(grid_size),
+        dim3(kBlockSize), 0, hip_stream, static_cast<const int64_t *>(indices),
+        static_cast<const int32_t *>(updates), static_cast<int32_t *>(output),
+        p, total_threads, reduction_id, count_ptr);
     break;
   case HIP_DTYPE_INT64:
-    hipLaunchKernelGGL(HIP_KERNEL_NAME(hip_scatter_nd_kernel<int64_t>),
-                       dim3(grid_size), dim3(kBlockSize), 0, hip_stream,
-                       static_cast<const int64_t *>(indices),
-                       static_cast<const int64_t *>(updates),
-                       static_cast<int64_t *>(output), p, total_threads,
-                       reduction_id, count_ptr);
+    hipLaunchKernelGGL(
+        HIP_KERNEL_NAME(hip_scatter_nd_kernel<int64_t>), dim3(grid_size),
+        dim3(kBlockSize), 0, hip_stream, static_cast<const int64_t *>(indices),
+        static_cast<const int64_t *>(updates), static_cast<int64_t *>(output),
+        p, total_threads, reduction_id, count_ptr);
     break;
   default:
     fprintf(stderr, "[custom_kernels] hip_scatter_nd: unsupported dtype=%d\n",
