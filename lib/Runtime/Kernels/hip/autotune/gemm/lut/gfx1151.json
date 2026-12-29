@@ -21011,6 +21011,62 @@
    "n": 3072,
    "k": 3072,
    "config": 60
+  },
+  {
+   "phase": "Wmma",
+   "act_dtype": "F16",
+   "wts_dtype": "F16",
+   "out_dtype": "F16",
+   "batch_count": 1,
+   "a_group": 1,
+   "b_group": 1,
+   "trans_b": "NN",
+   "m": 512,
+   "n": 3072,
+   "k": 7680,
+   "config": 99
+  },
+  {
+   "phase": "Wmma",
+   "act_dtype": "F16",
+   "wts_dtype": "F16",
+   "out_dtype": "F16",
+   "batch_count": 1,
+   "a_group": 1,
+   "b_group": 1,
+   "trans_b": "NN",
+   "m": 512,
+   "n": 3072,
+   "k": 9216,
+   "config": 65
+  },
+  {
+   "phase": "Wmma",
+   "act_dtype": "F16",
+   "wts_dtype": "F16",
+   "out_dtype": "F16",
+   "batch_count": 1,
+   "a_group": 1,
+   "b_group": 1,
+   "trans_b": "NN",
+   "m": 512,
+   "n": 9216,
+   "k": 3072,
+   "config": 65
+  },
+  {
+   "phase": "Wmma",
+   "act_dtype": "F16",
+   "wts_dtype": "F16",
+   "out_dtype": "F16",
+   "batch_count": 1,
+   "a_group": 1,
+   "b_group": 1,
+   "trans_b": "NN",
+   "m": 4176,
+   "n": 3072,
+   "k": 3072,
+   "config": 68
   }
  ]
 }
