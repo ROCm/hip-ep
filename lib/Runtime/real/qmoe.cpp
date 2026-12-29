@@ -31,17 +31,7 @@ static int hipdnn_ep_qmoe_run(
     int64_t normalize_routing_weights, int64_t elem_size,
     const void *correction_bias, int64_t routing_type,
     float routed_scaling_factor, float routing_norm_eps,
-    const QMoEExpertHook *hook) {
-  OP_PROFILE(
-      "qmoe",
-      [&] {
-        char b[64];
-        snprintf(b, sizeof(b), "%lldx%lldx%lld,e=%lld", (long long)num_tokens,
-                 (long long)hidden_size, (long long)inter_size,
-                 (long long)num_experts);
-        return std::string(b);
-      },
-      state);
+    const QMoEExpertHook *hook, size_t *scratch_bytes = nullptr) {
   if (!state || !input || !router_probs || !output) {
     fprintf(stderr, "error: wrap_qmoe: null argument\n");
     return -1;
@@ -316,6 +306,21 @@ static int hipdnn_ep_qmoe_run(
       hook && !fused_decode ? align_up_64(routed_rows * sizeof(int32_t)) : 0;
   size_t off_order_ids = off_expert_lists + sz_expert_lists;
   size_t total_scratch = off_order_ids + sz_order_ids;
+  if (scratch_bytes) {
+    *scratch_bytes = total_scratch;
+    return 0;
+  }
+
+  OP_PROFILE(
+      "qmoe",
+      [&] {
+        char b[64];
+        snprintf(b, sizeof(b), "%lldx%lldx%lld,e=%lld", (long long)num_tokens,
+                 (long long)hidden_size, (long long)inter_size,
+                 (long long)routing_experts);
+        return std::string(b);
+      },
+      state);
 
   // Routing, offload and the final reduce all use the session stream. No
   // scratch escapes this op, so the next op on that stream can reuse it.
@@ -707,7 +712,8 @@ int wrap_qmoe(RuntimeState *state, const void *input, const void *router_probs,
               const void *correction_bias, int64_t routing_type,
               float routed_scaling_factor, float routing_norm_eps,
               const hipdnn_qmoe_offload_t *offload) {
-  auto run = [&](const void *const tables[6], const QMoEExpertHook *hook) {
+  auto run = [&](const void *const tables[6], const QMoEExpertHook *hook,
+                 size_t *scratch_bytes = nullptr) {
     return hipdnn_ep_qmoe_run(
         state, input, router_probs, router_weights, tables[0], tables[1],
         tables[2], tables[3], tables[4], tables[5], fc3_weights, fc3_scales,
@@ -716,12 +722,24 @@ int wrap_qmoe(RuntimeState *state, const void *input, const void *router_probs,
         block_size, swiglu_fusion, activation_type, activation_alpha,
         activation_beta, swiglu_limit, normalize_routing_weights, elem_size,
         correction_bias, routing_type, routed_scaling_factor, routing_norm_eps,
-        hook);
+        hook, scratch_bytes);
   };
-  if (!offload) {
-    const void *const tables[6] = {fc1_weights, fc1_scales, fc1_bias,
+  const void *const operands[6] = {fc1_weights, fc1_scales, fc1_bias,
                                    fc2_weights, fc2_scales, fc2_bias};
-    return run(tables, nullptr);
+  if (!offload) {
+    return run(operands, nullptr);
+  }
+  if (!qmoe_expert_cache_planned(state)) {
+    // The first bind sizes the cache from free device memory, so this call's
+    // workspace is allocated before it. No pool holds more slot rows than
+    // the largest hook, whose workspace bounds the one the call will ask for.
+    const QMoEExpertHook largest = {
+        std::max<int64_t>(num_experts, kQMoEMaxPoolSlots), nullptr, nullptr};
+    size_t scratch = 0;
+    if (run(operands, &largest, &scratch) == 0 &&
+        hipdnn_ep_state_ensure_workspace(state, scratch) != 0) {
+      return flagFailure(state, -1);
+    }
   }
   using Run = decltype(run);
   const int rc = qmoe_expert_cache_run(

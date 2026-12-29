@@ -16,6 +16,7 @@
 // - inference_get_metadata_json: Return JSON metadata (input/output shapes)
 //===----------------------------------------------------------------------===//
 
+#include "../../../Runtime/hipdnn_ep_errors.h"
 #include "compilation_options_generated.h"
 #include "flatbuffers/flatbuffers.h"
 #include "hip/Dialect/Hip/IR/HipDialect.h"
@@ -467,7 +468,8 @@ static LogicalResult propagateGraphErrors(ModuleOp module) {
     SmallVector<LLVM::CallOp> checked, heapCalls;
     bool hasMalloc = false;
     graph.walk([&](LLVM::CallOp call) {
-      if (isGraphStatusCall(call))
+      if (isGraphStatusCall(call) ||
+          call.getCallee() == "hipdnn_ep_get_pool_base")
         checked.push_back(call);
       if (auto name = call.getCallee(); name == "malloc" || name == "free") {
         heapCalls.push_back(call);
@@ -516,11 +518,19 @@ static LogicalResult propagateGraphErrors(ModuleOp module) {
       Block *block = call->getBlock();
       Block *next = block->splitBlock(std::next(call->getIterator()));
       builder.setInsertionPointToEnd(block);
+      Location callLoc = call.getLoc();
       Value rc = call.getResult();
-      Value zero = LLVM::ZeroOp::create(builder, call.getLoc(), i32);
-      Value failed = LLVM::ICmpOp::create(builder, call.getLoc(),
-                                          LLVM::ICmpPredicate::ne, rc, zero);
-      LLVM::CondBrOp::create(builder, call.getLoc(), failed, failBlock,
+      const bool isPool = isa<LLVM::LLVMPointerType>(rc.getType());
+      Value zero = LLVM::ZeroOp::create(builder, callLoc, rc.getType());
+      Value failed = LLVM::ICmpOp::create(
+          builder, callLoc,
+          isPool ? LLVM::ICmpPredicate::eq : LLVM::ICmpPredicate::ne, rc, zero);
+      if (isPool) {
+        rc = LLVM::ConstantOp::create(
+            builder, callLoc, i32,
+            builder.getI32IntegerAttr(HIPDNN_EP_ERR_GPU_ALLOC_FAILED));
+      }
+      LLVM::CondBrOp::create(builder, callLoc, failed, failBlock,
                              ValueRange{rc}, next, ValueRange{});
       call->removeAttr("hip.runtime_status");
     }
