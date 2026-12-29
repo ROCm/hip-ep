@@ -37,6 +37,14 @@ void *runInit(const LoadedArtifact &artifact, morphizen::FileSystem *fs,
   void *state = nullptr;
   int ret = init_fn(&state, static_cast<void *>(fs), config);
   if (ret != 0) {
+    // Generated initializers publish the state before allocating pools and
+    // initializing operators. Early failures already clear the output.
+    if (state) {
+      auto cleanup =
+          artifact.get_method<int, void *>(hipdnn::abi::kInferenceCleanup);
+      if (!cleanup || cleanup(state) != 0)
+        LOG(WARNING) << "Could not clean up partial inference state";
+    }
     throw std::runtime_error("inference_init failed with code " +
                              std::to_string(ret));
   }
