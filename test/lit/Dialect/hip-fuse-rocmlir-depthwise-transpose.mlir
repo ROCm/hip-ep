@@ -155,6 +155,7 @@ func.func @main_graph(%ctx: !hip.context, %in: tensor<1x64x64x128xf16>, %w: tens
       outs(%ne : tensor<1x128x64x64xf16>) : tensor<1x128x64x64xf16>
   return %n : tensor<1x128x64x64xf16>
 }
+
 // -----
 
 // A 7x7 map has many taps only because it has many channels. It folds.
@@ -180,6 +181,7 @@ func.func @main_graph(%ctx: !hip.context, %in: tensor<1x7x7x4096xf16>, %w: tenso
       outs(%ne : tensor<1x4096x7x7xf16>) : tensor<1x4096x7x7xf16>
   return %n : tensor<1x4096x7x7xf16>
 }
+
 // -----
 
 // A 1x1 filter reads each element once, strided or not.
@@ -205,6 +207,7 @@ func.func @main_graph(%ctx: !hip.context, %in: tensor<1x80x80x512xf16>, %w: tens
       outs(%ne : tensor<1x512x80x80xf16>) : tensor<1x512x80x80xf16>
   return %n : tensor<1x512x80x80xf16>
 }
+
 // -----
 
 // Here the rows of a channel stay contiguous.
@@ -229,4 +232,30 @@ func.func @main_graph(%ctx: !hip.context, %in: tensor<1x64x128x64xf16>, %w: tens
   %n = hip.neg(%ctx) ins(%c : tensor<1x128x64x64xf16>)
       outs(%ne : tensor<1x128x64x64xf16>) : tensor<1x128x64x64xf16>
   return %n : tensor<1x128x64x64xf16>
+}
+
+// -----
+
+// The rule holds for f32 too.
+
+// SEP-LABEL: func.func @main_graph
+// SEP: %[[T:.*]] = hip.transpose(
+// SEP: hip.rocmlir({{.*}} ins(%[[T]],
+// SEP: return
+
+func.func @main_graph(%ctx: !hip.context, %in: tensor<1x64x64x128xf32>, %w: tensor<128x1x3x3xf32>)
+    -> tensor<1x128x64x64xf32> {
+  %te = tensor.empty() : tensor<1x128x64x64xf32>
+  %t = hip.transpose(%ctx) ins(%in : tensor<1x64x64x128xf32>)
+      outs(%te : tensor<1x128x64x64xf32>) {perm = [0, 3, 1, 2]}
+      : tensor<1x128x64x64xf32>
+  %ce = tensor.empty() : tensor<1x128x64x64xf32>
+  %c = hip.conv(%ctx) ins(%t, %w : tensor<1x128x64x64xf32>, tensor<128x1x3x3xf32>)
+      outs(%ce : tensor<1x128x64x64xf32>)
+      {dilations = [1, 1], group = 128 : i64, kernel_shape = [3, 3],
+       pads = [1, 1, 1, 1], strides = [1, 1]} : tensor<1x128x64x64xf32>
+  %ne = tensor.empty() : tensor<1x128x64x64xf32>
+  %n = hip.neg(%ctx) ins(%c : tensor<1x128x64x64xf32>)
+      outs(%ne : tensor<1x128x64x64xf32>) : tensor<1x128x64x64xf32>
+  return %n : tensor<1x128x64x64xf32>
 }
