@@ -14,8 +14,9 @@
 #include <cstdint>
 
 // Block-wide sum via warp shuffles; the result is valid in thread 0. `lds`
-// must hold one float per warp (at most 32 for a 1024-thread block).
-__device__ __forceinline__ float reduce_block_sum(float v, float* lds) {
+// must hold one accumulator per warp (at most 32 for a 1024-thread block).
+template <typename Acc>
+__device__ __forceinline__ Acc reduce_block_sum(Acc v, Acc* lds) {
   for (int off = warpSize / 2; off > 0; off >>= 1)
     v += __shfl_down(v, off);
   const int lane = threadIdx.x % warpSize;
@@ -24,7 +25,7 @@ __device__ __forceinline__ float reduce_block_sum(float v, float* lds) {
     lds[wid] = v;
   __syncthreads();
   const int nw = (blockDim.x + warpSize - 1) / warpSize;
-  v = (threadIdx.x < nw) ? lds[threadIdx.x] : 0.f;
+  v = (threadIdx.x < nw) ? lds[threadIdx.x] : Acc(0);
   if (wid == 0) {
     for (int off = warpSize / 2; off > 0; off >>= 1)
       v += __shfl_down(v, off);

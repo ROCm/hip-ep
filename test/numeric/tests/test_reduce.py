@@ -133,7 +133,7 @@ class TestReduceSum:
 
     # f16/f32 ReduceSum shares the shape-dispatched kernels of ReduceMean; same
     # per-kernel cases plus a length-2 axis over a wide inner dim.
-    @pytest.mark.parametrize("dtype", [np.float16, np.float32])
+    @pytest.mark.parametrize("dtype", [np.float16, np.float32, np.float64])
     @pytest.mark.parametrize(
         "shape,axes",
         [
@@ -187,12 +187,31 @@ class TestReduceSum:
             atol = 1e-4 * max(1.0, float(np.sqrt(reduce_len)))
             compare_outputs(actual, expected, atol=atol, rtol=1e-4)
 
+    # One case per kernel (strided, split rows, one block per row, short rows).
+    # The values share a large offset, so a float accumulator would lose about
+    # 1e-7 of the sum, ten orders above the tolerance asserted here.
+    @pytest.mark.parametrize(
+        "shape,axes",
+        [
+            ([1, 64, 64, 64], [1]),
+            ([1, 3, 256, 256], [2, 3]),
+            ([5, 4099], [1]),
+            ([1024, 4], [1]),
+        ],
+    )
+    def test_reduce_sum_f64_accumulates_in_double(self, model_runner, shape, axes):
+        model = _make_reduce_sum_model(np.float64, shape, axes, keepdims=1)
+        rng = np.random.default_rng(58)
+        x = (1.0e8 + rng.uniform(0.0, 1.0, shape)).astype(np.float64)
+        actual, expected = model_runner.run_sample(model, [x])
+        compare_outputs(actual, expected, atol=0, rtol=1e-12)
+
 
 # ---------------------------------------------------------------------------
 # ReduceMean -- first-class hip.reduce_mean op. The mean division happens
 # in-kernel (reduce_size = num_input / num_output), so the op needs no static
-# reduce dim. Runtime dtype: f16 only (ONNX ReduceMean is float-domain; the
-# true-fp16 EP path only ever feeds half tensors).
+# reduce dim. Runtime dtype: f16, f32, f64 (ONNX ReduceMean is float-domain; the
+# true-fp16 EP path feeds half tensors, fp32/fp64 chains keep their precision).
 # ---------------------------------------------------------------------------
 
 
@@ -235,8 +254,8 @@ class TestReduceMean:
 
     # The runtime picks a different kernel per shape (strided columns, long
     # rows split across blocks, short rows). One case per kernel, with aligned
-    # and unaligned extents, in both dtypes.
-    @pytest.mark.parametrize("dtype", [np.float16, np.float32])
+    # and unaligned extents, in every dtype.
+    @pytest.mark.parametrize("dtype", [np.float16, np.float32, np.float64])
     @pytest.mark.parametrize(
         "shape,axes",
         [
@@ -273,6 +292,23 @@ class TestReduceMean:
             compare_outputs(actual, expected, atol=2e-2, rtol=1e-2)
         else:
             compare_outputs(actual, expected, atol=1e-4, rtol=1e-4)
+
+    @pytest.mark.parametrize(
+        "shape,axes",
+        [
+            ([1, 64, 64, 64], [1]),
+            ([1, 3, 256, 256], [2, 3]),
+            ([5, 4099], [1]),
+            ([1024, 4], [1]),
+        ],
+    )
+    def test_reduce_mean_f64_accumulates_in_double(self, model_runner, shape, axes):
+        """A large common offset would cost a float accumulator ~1e-7."""
+        model = _make_reduce_model("ReduceMean", np.float64, shape, axes, 1)
+        rng = np.random.default_rng(405)
+        x = (1.0e8 + rng.uniform(0.0, 1.0, shape)).astype(np.float64)
+        actual, expected = model_runner.run_sample(model, [x])
+        compare_outputs(actual, expected, atol=0, rtol=1e-12)
 
 
 # ---------------------------------------------------------------------------
