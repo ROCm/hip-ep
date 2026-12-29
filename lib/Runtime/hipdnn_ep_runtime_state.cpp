@@ -3,6 +3,7 @@
  * Licensed under the MIT License.
  */
 #include "debug_log.h"
+#include "grown_capacity.h"
 #include "hip/artifact_abi.h"
 #include "hip/init_config_abi.h"
 #include "hip/timing.h"
@@ -418,11 +419,13 @@ static_assert(kPoolGuard >=
               "pool slack must cover the Winograd kernel's input guard bytes");
 
 // Allocates a pool of `size` usable bytes and returns its base, kPoolGuard
-// bytes past the start of the device allocation.
-hipError_t pool_alloc(RuntimeState *state, void **base, size_t size) {
+// bytes past the start of the device allocation. Without `may_reclaim` it
+// takes free memory only, never evicting expert-cache slots.
+hipError_t pool_alloc(RuntimeState *state, void **base, size_t size,
+                      bool may_reclaim = true) {
   void *raw = nullptr;
   const hipError_t err =
-      hipdnn_ep_state_device_alloc(state, &raw, size + 2 * kPoolGuard);
+      state_device_alloc(state, &raw, size + 2 * kPoolGuard, may_reclaim);
   *base = err == hipSuccess ? static_cast<char *>(raw) + kPoolGuard : nullptr;
   return err;
 }
@@ -2181,26 +2184,43 @@ void *hipdnn_ep_get_pool_base(RuntimeState *state, int domain_id,
   // Grow-on-demand, per domain: when dynamic shapes produce larger
   // intermediates than the current allocation for this domain, reallocate
   // its pool. Pools never shrink, and other domains are untouched —
-  // growing domain N is independent of domain M.
+  // growing domain N is independent of domain M. The demand of a dynamic
+  // extent that follows the KV-cache length rises a little with every
+  // prefill chunk, so a pool is grown past it (grownCapacity) rather than to
+  // it, which would reallocate it on every chunk.
   if (needed_size > state->pool_size[domain_id]) {
+    const size_t capacity =
+        hipdnn_ep::grownCapacity(state->pool_size[domain_id], needed_size);
     // Sync the stream before freeing: the previous inference may have
     // dispatched async kernels that still hold pointers into THIS domain's
     // pool. hipFree on an in-flight buffer is undefined behavior. Other
     // domains' in-flight pointers are unaffected since their backing memory
     // is independent — but we still need a single stream sync because all
-    // domains share the runtime's compute stream. Grow events are rare so
-    // the cost is amortized.
+    // domains share the runtime's compute stream.
     if (state->pool_base[domain_id]) {
       if (state->stream)
         HIP_CLEANUP(hipStreamSynchronize(state->stream));
       RUNTIME_DEBUG_LOG(
           "hipdnn_ep_get_pool_base: growing pool[%d] %zu -> %zu bytes "
-          "(rare; first time this large input shape was seen)\n",
-          domain_id, state->pool_size[domain_id], needed_size);
+          "(%zu needed)\n",
+          domain_id, state->pool_size[domain_id], capacity, needed_size);
       HIP_CLEANUP(pool_free(state, state->pool_base[domain_id]));
+      state->pool_base[domain_id] = nullptr;
     }
+    // The headroom past the demand is taken from free memory only: it never
+    // evicts expert-cache slots. Where it does not fit so, the demand itself
+    // is allocated as before, reclaiming what an exact fit would.
     void *new_base = nullptr;
-    if (pool_alloc(state, &new_base, needed_size) != hipSuccess) {
+    size_t new_size = needed_size;
+    hipError_t err = hipErrorOutOfMemory;
+    if (capacity > needed_size) {
+      err = pool_alloc(state, &new_base, capacity, /*may_reclaim=*/false);
+      if (err == hipSuccess)
+        new_size = capacity;
+    }
+    if (err != hipSuccess)
+      err = pool_alloc(state, &new_base, needed_size);
+    if (err != hipSuccess) {
       fprintf(stderr,
               "hipdnn_ep_get_pool_base: hipMalloc failed for pool[%d] grow "
               "(%zu -> %zu bytes)\n",
@@ -2210,7 +2230,7 @@ void *hipdnn_ep_get_pool_base(RuntimeState *state, int domain_id,
       return nullptr;
     }
     state->pool_base[domain_id] = new_base;
-    state->pool_size[domain_id] = needed_size;
+    state->pool_size[domain_id] = new_size;
   }
   return state->pool_base[domain_id];
 }
@@ -2272,8 +2292,9 @@ size_t hipdnn_ep_state_get_workspace_size(RuntimeState *state) {
 static hipError_t grow_scratch(RuntimeState *state, void *&scratch,
                                size_t &capacity, size_t needed_size,
                                bool may_reclaim) {
-  // Amortize growth for callers that need a little more scratch each step.
-  size_t alloc_size = std::max(needed_size, capacity + capacity / 2);
+  // Amortized growth (grown_capacity.h): the GQA decode path, for one, sizes
+  // S buffers to B*H*total_seq and asks for B*H more elements every token.
+  size_t alloc_size = hipdnn_ep::grownCapacity(capacity, needed_size);
   auto release_old = [&] {
     if (!scratch)
       return;
@@ -2359,13 +2380,8 @@ int hipdnn_ep_state_ensure_qmoe_host_scratch(RuntimeState *state,
   if (state->qmoe_host_scratch_size >= needed_size)
     return 0;
 
-  size_t alloc_size = needed_size;
-  if (state->qmoe_host_scratch_size > 0) {
-    size_t grown =
-        state->qmoe_host_scratch_size + state->qmoe_host_scratch_size / 2;
-    if (grown > alloc_size)
-      alloc_size = grown;
-  }
+  const size_t alloc_size =
+      hipdnn_ep::grownCapacity(state->qmoe_host_scratch_size, needed_size);
 
   if (state->qmoe_host_scratch) {
     // Sync first: any in-flight hipMemcpyAsync(D2H) targeting this pinned
@@ -2407,13 +2423,8 @@ int hipdnn_ep_state_ensure_qmoe_amd_scratch(RuntimeState *state,
   if (state->qmoe_amd_scratch_size >= needed_size)
     return 0;
 
-  size_t alloc_size = needed_size;
-  if (state->qmoe_amd_scratch_size > 0) {
-    size_t grown =
-        state->qmoe_amd_scratch_size + state->qmoe_amd_scratch_size / 2;
-    if (grown > alloc_size)
-      alloc_size = grown;
-  }
+  const size_t alloc_size =
+      hipdnn_ep::grownCapacity(state->qmoe_amd_scratch_size, needed_size);
 
   if (state->qmoe_amd_scratch) {
     if (state->stream) {
@@ -2449,13 +2460,8 @@ int hipdnn_ep_state_ensure_qmoe_amd_host_scratch(RuntimeState *state,
   if (state->qmoe_amd_host_scratch_size >= needed_size)
     return 0;
 
-  size_t alloc_size = needed_size;
-  if (state->qmoe_amd_host_scratch_size > 0) {
-    size_t grown = state->qmoe_amd_host_scratch_size +
-                   state->qmoe_amd_host_scratch_size / 2;
-    if (grown > alloc_size)
-      alloc_size = grown;
-  }
+  const size_t alloc_size =
+      hipdnn_ep::grownCapacity(state->qmoe_amd_host_scratch_size, needed_size);
 
   if (state->qmoe_amd_host_scratch) {
     if (state->stream) {
@@ -2494,13 +2500,8 @@ int hipdnn_ep_state_ensure_conv_scratch(RuntimeState *state,
   if (state->conv_scratch_size >= needed_size)
     return 0;
 
-  // 1.5x growth amortisation mirrors the shared workspace.
-  size_t alloc_size = needed_size;
-  if (state->conv_scratch_size > 0) {
-    size_t grown = state->conv_scratch_size + state->conv_scratch_size / 2;
-    if (grown > alloc_size)
-      alloc_size = grown;
-  }
+  const size_t alloc_size =
+      hipdnn_ep::grownCapacity(state->conv_scratch_size, needed_size);
 
   if (state->conv_scratch) {
     // Drain any in-flight conv that may still be reading the old workspace
@@ -2539,13 +2540,8 @@ int hipdnn_ep_state_ensure_qlpnormalization_scratch(RuntimeState *state,
   if (state->qlpnormalization_scratch_size >= needed_size)
     return 0;
 
-  size_t alloc_size = needed_size;
-  if (state->qlpnormalization_scratch_size > 0) {
-    size_t grown = state->qlpnormalization_scratch_size +
-                   state->qlpnormalization_scratch_size / 2;
-    if (grown > alloc_size)
-      alloc_size = grown;
-  }
+  const size_t alloc_size = hipdnn_ep::grownCapacity(
+      state->qlpnormalization_scratch_size, needed_size);
 
   if (state->qlpnormalization_scratch) {
     if (state->stream) {
@@ -2582,13 +2578,8 @@ int hipdnn_ep_state_ensure_qsigmoid_scratch(RuntimeState *state,
   if (state->qsigmoid_scratch_size >= needed_size)
     return 0;
 
-  size_t alloc_size = needed_size;
-  if (state->qsigmoid_scratch_size > 0) {
-    size_t grown =
-        state->qsigmoid_scratch_size + state->qsigmoid_scratch_size / 2;
-    if (grown > alloc_size)
-      alloc_size = grown;
-  }
+  const size_t alloc_size =
+      hipdnn_ep::grownCapacity(state->qsigmoid_scratch_size, needed_size);
 
   if (state->qsigmoid_scratch) {
     if (state->stream) {
@@ -2617,11 +2608,8 @@ unsigned *hipdnn_ep_state_get_q8_block_counters(RuntimeState *state,
     return nullptr;
   const size_t needed = count * sizeof(unsigned);
   if (state->q8_block_counters_size < needed) {
-    size_t alloc_size = needed;
-    const size_t grown =
-        state->q8_block_counters_size + state->q8_block_counters_size / 2;
-    if (grown > alloc_size)
-      alloc_size = grown;
+    const size_t alloc_size =
+        hipdnn_ep::grownCapacity(state->q8_block_counters_size, needed);
     if (state->q8_block_counters) {
       if (state->stream)
         hipStreamSynchronize(state->stream);
@@ -2703,14 +2691,8 @@ int hipdnn_ep_state_ensure_matmul_dp4a_scratch(RuntimeState *state,
   if (state->matmul_dp4a_scratch_size >= needed_size)
     return 0;
 
-  // 1.5x growth amortisation mirrors conv_scratch.
-  size_t alloc_size = needed_size;
-  if (state->matmul_dp4a_scratch_size > 0) {
-    size_t grown =
-        state->matmul_dp4a_scratch_size + state->matmul_dp4a_scratch_size / 2;
-    if (grown > alloc_size)
-      alloc_size = grown;
-  }
+  const size_t alloc_size =
+      hipdnn_ep::grownCapacity(state->matmul_dp4a_scratch_size, needed_size);
 
   if (state->matmul_dp4a_scratch) {
     // Drain any in-flight dp4a gemv that may still be reading the old buffer
@@ -2771,12 +2753,8 @@ int hipdnn_ep_state_ensure_reduce_scratch(RuntimeState *state,
   if (needed_size == 0 || state->reduce_scratch_size >= needed_size)
     return 0;
 
-  size_t alloc_size = needed_size;
-  if (state->reduce_scratch_size > 0) {
-    size_t grown = state->reduce_scratch_size + state->reduce_scratch_size / 2;
-    if (grown > alloc_size)
-      alloc_size = grown;
-  }
+  const size_t alloc_size =
+      hipdnn_ep::grownCapacity(state->reduce_scratch_size, needed_size);
 
   if (state->reduce_scratch) {
     // An earlier reduce may still be reading the old buffer.
@@ -2819,13 +2797,8 @@ int hipdnn_ep_state_ensure_la_scratch(RuntimeState *state, size_t needed_size) {
   if (state->la_scratch_size >= needed_size)
     return 0;
 
-  // 1.5x growth amortisation mirrors conv_scratch.
-  size_t alloc_size = needed_size;
-  if (state->la_scratch_size > 0) {
-    size_t grown = state->la_scratch_size + state->la_scratch_size / 2;
-    if (grown > alloc_size)
-      alloc_size = grown;
-  }
+  const size_t alloc_size =
+      hipdnn_ep::grownCapacity(state->la_scratch_size, needed_size);
 
   if (state->la_scratch) {
     // Drain any in-flight prefill still reading the old buffer before freeing.
@@ -2865,13 +2838,8 @@ int hipdnn_ep_state_ensure_hc_gate_scratch(RuntimeState *state,
   if (needed_size == 0 || state->hc_gate_scratch_size >= needed_size)
     return 0;
 
-  size_t alloc_size = needed_size;
-  if (state->hc_gate_scratch_size > 0) {
-    size_t grown =
-        state->hc_gate_scratch_size + state->hc_gate_scratch_size / 2;
-    if (grown > alloc_size)
-      alloc_size = grown;
-  }
+  const size_t alloc_size =
+      hipdnn_ep::grownCapacity(state->hc_gate_scratch_size, needed_size);
 
   if (state->hc_gate_scratch) {
     // A queued pre_mix may still read the old buffer.
@@ -2930,13 +2898,8 @@ int hipdnn_ep_state_ensure_paged_attention_scratch(RuntimeState *state,
   if (state->paged_attention_scratch_size >= needed_size)
     return 0;
 
-  size_t alloc_size = needed_size;
-  if (state->paged_attention_scratch_size > 0) {
-    size_t grown = state->paged_attention_scratch_size +
-                   state->paged_attention_scratch_size / 2;
-    if (grown > alloc_size)
-      alloc_size = grown;
-  }
+  const size_t alloc_size = hipdnn_ep::grownCapacity(
+      state->paged_attention_scratch_size, needed_size);
 
   if (state->paged_attention_scratch) {
     // An earlier launch may still be reading the old buffer.

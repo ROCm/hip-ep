@@ -16,7 +16,7 @@ The compiler uses a session-owned GPU memory plan for transient intermediate ten
 Three constraints shape the design:
 
 1. **Steady-state inference performs no transient allocator calls.** Pools are reused across invocations.
-2. **Memory grows to a high-water mark and does not shrink during the session.** A larger input shape may grow a pool after synchronizing the stream.
+2. **Memory grows to a high-water mark and does not shrink during the session.** A larger input shape may grow a pool after synchronizing the stream; a pool grows past the demand (see [Runtime pool growth](#runtime-pool-growth)) so that a demand rising step by step regrows it only a logarithmic number of times.
 3. **Pool size and offset SSA must obey dominance.** In the single-block functions PoolAllocs accepts, dominance is textual order: a pool acquisition must follow every in-block dynamic-size definition it consumes and precede every allocation it replaces.
 
 When all dynamic sizes can be computed before the earliest pooled allocation, the function uses one pool. When a size depends on a non-speculatable value produced later in the block, PoolAllocs creates another **dominance domain** with its own acquisition point and runtime buffer.
@@ -323,6 +323,18 @@ void *hipdnn_ep_get_pool_base(RuntimeState *state,
 The runtime maintains grow-on-demand arrays of pool bases and capacities. Domain 0 is initialized eagerly when it has a static prefix; higher domains allocate lazily on first use. A zero-byte request is promoted to one byte before calling HIP.
 
 When a domain grows, the runtime synchronizes the session stream, frees that domain's old buffer, allocates the new capacity, and leaves other domains untouched. Pools never shrink.
+
+### Runtime pool growth
+
+A domain's new capacity is `hipdnn_ep::grownCapacity(capacity, needed)` (`lib/Runtime/grown_capacity.h`): the demand itself on the first allocation, otherwise at least 1.5x the current capacity. The shared workspace and the op scratch buffers grow by the same function.
+
+Growing a pool to exactly its demand is not enough when the demand rises a little on every inference, as it does when a dynamic extent follows the KV-cache length through the chunks of a long prompt. Each chunk then pays a stream synchronization, a free and an allocation, and each freed block is slightly too small for the next request, so an allocator that caches freed memory cannot reuse it. The HIP runtime on Windows keeps such blocks and charges them to the process's GPU memory until its cache is full. With 1.5x growth:
+
+- a pool is reallocated `O(log(peak / first))` times for any sequence of demands;
+- its capacity is at most 1.5x the largest demand;
+- the capacities allocated over its life sum to about 3x the last one.
+
+The capacity past the demand is taken from free memory only: that allocation never reclaims QMoE expert-cache slots to fit the residency budget or the device. Where it does not fit so, the runtime allocates the demand itself, reclaiming what an exact-fit allocation would. A pool therefore never evicts more of the expert cache, and never fails, where growing it to its demand would not have. `test/runtime/test_grown_capacity.cpp` checks the bounds above.
 
 Every pool allocation, in `hipdnn_ep_pool_init`, `hipdnn_ep_get_pool_base` and the Scan-body pool set, carries 256 bytes of slack before and after the usable range (`kPoolGuard`, through the `pool_alloc`/`pool_free` helpers in `lib/Runtime/hipdnn_ep_runtime_state.cpp`); the stored pool base points past the leading slack. The Winograd conv kernel reads up to 16 bytes around its input (see [winograd-conv.md](winograd-conv.md#guard-bytes)), so a buffer at either end of a pool must still have readable memory beyond it. Reads that land in a neighbouring buffer inside the pool are harmless because the kernel discards those columns. The slack costs 512 bytes per pool and keeps the base 256-byte aligned.
 
