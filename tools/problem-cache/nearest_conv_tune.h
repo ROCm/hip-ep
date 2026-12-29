@@ -86,7 +86,7 @@ bool implicitGemmDims(std::string_view problem, int64_t &m, int64_t &n,
 // Rows whose perfConfig is gemm:/attn:. Anything else is skipped.
 //
 // The shipped tables: a verified RCAL FlatBuffer (`tools/problem-cache/lut/
-// <arch>.fb`) embedded in the library.
+// <arch>.fb`), which the library embeds gzipped (gunzip.h).
 bool loadProblemCacheLut(const uint8_t *data, size_t size, ProblemCacheLut &lut,
                          std::string &error);
 
