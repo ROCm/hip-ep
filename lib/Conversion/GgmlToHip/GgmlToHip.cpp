@@ -520,6 +520,54 @@ private:
   }
 };
 
+/// A result that is part of a larger tensor (a state written whole from the
+/// first rows of a step's tokens), through reshapes and copies of its type:
+/// a copy of its own. Its bytes would otherwise stay in the larger tensor's
+/// buffer, which the output allocator would be asked for as the result.
+static void copyReturnedParts(ModuleOp module) {
+  module.walk([](func::ReturnOp terminator) {
+    OpBuilder builder(terminator);
+    for (OpOperand &returned : terminator->getOpOperands()) {
+      Value value = returned.get();
+      if (!isa<RankedTensorType>(value.getType()))
+        continue;
+      Value cur = value;
+      while (Operation *def = cur.getDefiningOp()) {
+        if (isa<tensor::ReshapeOp, tensor::ExpandShapeOp,
+                tensor::CollapseShapeOp, tensor::CastOp>(def)) {
+          cur = def->getOperand(0);
+          continue;
+        }
+        if (auto cast = dyn_cast<CastOp>(def);
+            cast && cast.getResultTensors().size() == 1 &&
+            getElementTypeOrSelf(cast.getInput().getType()) ==
+                getElementTypeOrSelf(cast.getResultTensors()[0].getType())) {
+          cur = cast.getInput();
+          continue;
+        }
+        break;
+      }
+      auto slice = cur.getDefiningOp<tensor::ExtractSliceOp>();
+      if (!slice)
+        continue;
+      RankedTensorType sourceType = slice.getSourceType();
+      const bool whole =
+          sourceType.hasStaticShape() &&
+          slice.getResultType().getNumElements() ==
+              sourceType.getNumElements() &&
+          llvm::all_of(slice.getMixedOffsets(), [](OpFoldResult offset) {
+            return isConstantIntValue(offset, 0);
+          });
+      if (whole)
+        continue;
+      auto copy = bufferization::AllocTensorOp::create(
+          builder, terminator.getLoc(), cast<RankedTensorType>(value.getType()),
+          /*dynamicSizes=*/ValueRange{}, /*copy=*/value);
+      returned.set(copy.getResult());
+    }
+  });
+}
+
 struct ConvertGgmlToHipPass
     : impl::ConvertGgmlToHipPassBase<ConvertGgmlToHipPass> {
   using ConvertGgmlToHipPassBase::ConvertGgmlToHipPassBase;
@@ -541,6 +589,15 @@ struct ConvertGgmlToHipPass
     // Preserve layout evidence before any fusion rewrites the GGML graph: the
     // tensor encodings' layouts become the operations' attributes.
     materializeGgmlLayouts(module);
+
+    // The stores that write all of a state at every size are the state
+    // reinterpreted, as the fusions below expect a whole write.
+    RewritePatternSet storePatterns(&context);
+    populateGgmlStoreFoldingPatterns(storePatterns);
+    if (failed(applyPatternsGreedily(module, std::move(storePatterns)))) {
+      signalPassFailure();
+      return;
+    }
 
     // A router's whole subgraph first: the sort it reads a prefix of is part
     // of it, which the argsort-prefix fusion below would otherwise take.
@@ -656,6 +713,7 @@ struct ConvertGgmlToHipPass
       signalPassFailure();
       return;
     }
+    copyReturnedParts(module);
     shareConstants(module);
     scheduleGgmlWeightPrefetch(module);
     dropGgmlAnnotations(module);

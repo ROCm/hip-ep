@@ -16,11 +16,13 @@ using namespace mlir;
 using namespace mlir::ggml;
 using namespace mlir::ggml::shared;
 
-/// The destination's shape, or, made by the copy itself, the extents it was
-/// given.
+/// The destination's shape and strides - the result is the destination - or,
+/// made by the copy itself, the extents it was given.
 LogicalResult CpyOp::deriveResultShape(ShapeDerivation &derivation) {
-  if (derivation.hasOperand(1))
+  if (derivation.hasOperand(1)) {
+    derivation.setResultStrides(derivation.operandStrides(1));
     return sameShapeAs(*this, derivation, 1);
+  }
   return redrawBoundaries(*this, derivation);
 }
 
