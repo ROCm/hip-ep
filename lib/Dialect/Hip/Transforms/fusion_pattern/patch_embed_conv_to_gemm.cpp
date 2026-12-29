@@ -50,6 +50,8 @@
 
 #include "hip/Dialect/Hip/IR/HipDialect.h"
 
+#include "fusion_utils.hpp"
+
 #include "mlir/Dialect/Tensor/IR/Tensor.h"
 #include "mlir/IR/BuiltinAttributes.h"
 #include "mlir/IR/BuiltinTypes.h"
@@ -215,8 +217,12 @@ llvm::SmallVector<int64_t> readI64Array(mlir::ArrayAttr attr) {
 }
 
 struct PatchEmbedConvToGemm : public mlir::OpRewritePattern<mlir::hip::ConvOp> {
-  PatchEmbedConvToGemm(mlir::MLIRContext *ctx, mlir::PatternBenefit benefit)
-      : mlir::OpRewritePattern<mlir::hip::ConvOp>(ctx, benefit) {}
+  PatchEmbedConvToGemm(mlir::MLIRContext *ctx, mlir::PatternBenefit benefit,
+                       bool skipQuantized)
+      : mlir::OpRewritePattern<mlir::hip::ConvOp>(ctx, benefit),
+        skipQuantized(skipQuantized) {}
+
+  bool skipQuantized;
 
   mlir::LogicalResult
   matchAndRewrite(mlir::hip::ConvOp conv,
@@ -228,6 +234,8 @@ struct PatchEmbedConvToGemm : public mlir::OpRewritePattern<mlir::hip::ConvOp> {
 
     mlir::Value x = conv.getInput();
     mlir::Value w = conv.getWeights();
+    if (skipQuantized && isQuantizedConv(conv))
+      return rewriter.notifyMatchFailure(conv, "conv.quantized");
     auto xType = mlir::dyn_cast<mlir::RankedTensorType>(x.getType());
     auto wType = mlir::dyn_cast<mlir::RankedTensorType>(w.getType());
     auto yType =
@@ -434,8 +442,10 @@ struct PatchEmbedConvToGemm : public mlir::OpRewritePattern<mlir::hip::ConvOp> {
 } // namespace
 
 void populatePatchEmbedConvToGemmPattern(mlir::RewritePatternSet &patterns,
-                                         mlir::PatternBenefit benefit) {
-  patterns.add<PatchEmbedConvToGemm>(patterns.getContext(), benefit);
+                                         mlir::PatternBenefit benefit,
+                                         bool skipQuantized) {
+  patterns.add<PatchEmbedConvToGemm>(patterns.getContext(), benefit,
+                                     skipQuantized);
 }
 
 } // namespace fusion_transform
