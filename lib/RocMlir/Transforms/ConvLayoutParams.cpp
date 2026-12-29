@@ -237,9 +237,10 @@ std::vector<ConvLayoutParams> buildTable() {
   // with filled tiles, 0.83x to 1.2x up to 7x7 with part-filled ones (9x9 to
   // 25x25 maps); in f32 1.2x to 2.2x from 7x7 up, 0.75x to 0.92x below. With a
   // transpose on both sides 1.1x to 13x from the tap limit on, down to 0.7x
-  // below it.
+  // below it. Outputs of 1x1 to 5x5 from 7x7 to 11x11 filters: 0.70x to 1.5x.
   gfx1151.depthwiseWindow =
-      DepthwiseWindowParams{/*minFilterF32=*/7, /*minFilterPartTilesF16=*/9,
+      DepthwiseWindowParams{/*minOutputSide=*/6, /*minFilterF32=*/7,
+                            /*minFilterPartTilesF16=*/9,
                             /*minTapsWithView=*/int64_t(3) << 20};
   table.push_back(std::move(gfx1151));
 

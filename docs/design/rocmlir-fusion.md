@@ -382,11 +382,11 @@ fuses computation stays an anchor, because fusion saves the kernel of the other
 op. The other anchors are planned again without the convolutions left out, so
 they can take the views those would have taken.
 
-rocMLIR stays the faster one for small filters in f32, and in f16 when the
-output leaves much of the 8x8 tiles empty, a 9x9 map for example. These limits
-are measured per GPU (`DepthwiseWindowParams` in `ConvLayoutParams.h`). A GPU
-without them, today every one but gfx1151, compiles all of its depthwise
-convolutions with rocMLIR.
+rocMLIR stays the faster one for outputs smaller than 6x6, for small filters in
+f32, and in f16 when the output leaves much of the 8x8 tiles empty, a 9x9 map
+for example. These limits are measured per GPU (`DepthwiseWindowParams` in
+`ConvLayoutParams.h`). A GPU without them, today every one but gfx1151,
+compiles all of its depthwise convolutions with rocMLIR.
 
 ### Input views
 

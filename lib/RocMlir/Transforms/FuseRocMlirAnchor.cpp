@@ -82,10 +82,12 @@ bool prefersDepthwiseWindowKernel(ConvOp conv,
   if (weights.getDimSize(3) != filter ||
       !hipdnn::abi::isDepthwiseWindowSize(filter))
     return false;
+  int64_t height = output.getDimSize(2), width = output.getDimSize(3);
+  if (std::min(height, width) < params.minOutputSide)
+    return false;
   if (element.isF32())
     return filter >= params.minFilterF32;
   constexpr int64_t kTile = hipdnn::abi::kDepthwiseWindowTile;
-  int64_t height = output.getDimSize(2), width = output.getDimSize(3);
   bool partTiles = 3 * height * width < 2 * llvm::alignTo(height, kTile) *
                                             llvm::alignTo(width, kTile);
   return !partTiles || filter >= params.minFilterPartTilesF16;

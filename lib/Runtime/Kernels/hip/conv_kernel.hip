@@ -1850,6 +1850,10 @@ static void launchDepthwise(hipStream_t stream, const void *x, const void *w,
                      static_cast<T *>(y), pr);
 }
 
+// Per-device host caches below hold this many device ordinals; a higher one is
+// queried on every call.
+constexpr int kMaxCachedDevices = 16;
+
 // Depthwise convolution with a square K x K filter, unit stride and dilation.
 //
 // conv_depthwise_kernel reads the input from memory once per tap and works out
@@ -1864,7 +1868,6 @@ static void launchDepthwise(hipStream_t stream, const void *x, const void *w,
 // (5x5 to 112x112 maps, 16 to 960 channels, batch 1 to 8) in fp16 and fp32:
 // 1.5x to 2.7x faster at 3x3, 2.1x to 4.0x at 5x5, 2.6x to 3.9x at 7x7, 2.8x to
 // 4.3x at 9x9 and 2.7x to 4.7x at 11x11.
-constexpr int kMaxCachedDevices = 16;
 constexpr int kDwTile = hipdnn::abi::kDepthwiseWindowTile;
 
 template <typename T, int kK>
@@ -2016,8 +2019,6 @@ static void launchDepthwiseForShape(hipStream_t stream, const void *x,
 // Launch
 // ---------------------------------------------------------------------------
 
-// Per-device host caches below hold this many device ordinals; a higher one is
-// queried on every call.
 // Compute units the driver reports. On RDNA this counts WGPs rather than CUs (a
 // 40-CU 8060S reports 20), so it is only ever usable as a relative "how wide is
 // this part" figure -- never to derive an absolute CU count. Cached per device

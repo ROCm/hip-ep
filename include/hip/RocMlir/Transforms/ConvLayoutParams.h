@@ -56,6 +56,9 @@ enum WinogradForm : unsigned {
 /// Where the runtime's depthwise window kernel (depthwise_window_abi.h) is
 /// faster than a rocMLIR kernel that fuses no computation.
 struct DepthwiseWindowParams {
+  /// The smallest output height and width. The kernel computes whole tiles, so
+  /// a small output wastes most of its one tile.
+  int64_t minOutputSide = 0;
   /// The smallest filter side in f32.
   int64_t minFilterF32 = 0;
   /// The smallest filter side in f16 when the output fills less than two
