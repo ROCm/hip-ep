@@ -99,10 +99,11 @@ instance. These identifiers are runtime-only and are scoped to the device.
 
 HIP-EP defers vision GPU initialization when the offloaded expert tables
 alone exceed the explicit expert budget, or physical VRAM under automatic
-sizing. Otherwise vision starts loaded. If the first decoder run confirms
-partial residency, an unused encoder can then be released. Unpaired
-sessions, older artifacts without the residency hook, and fully resident
-decoders retain eager loading.
+sizing. Otherwise vision starts loaded. Each decoder partition reports its
+own residency. A single partial partition allows the encoder to unload.
+When all eligible partitions are fully resident, vision stays loaded.
+Unpaired sessions and older artifacts without the residency hook also
+retain eager loading.
 
 Set the **vision session** AMDGPU provider option `vision_idle_seconds`
 to a nonnegative integer string. The default is `"60"`. The timer restarts
@@ -114,11 +115,19 @@ algorithm choices. The first image and each reload pay the cost of
 initializing the GPU state again. Independent sessions can still choose
 different floating-point kernels during tuning.
 
-Loading vision can reclaim idle expert pools. On the next decoder call
-after release, the cache tries to restore slots within its expert cap,
-process budget and available VRAM. Growth is best effort. If vision
-cannot fit, the image request reports an error and the text session
-can still be used.
+When a required vision allocation runs out of space, HIP-EP first tries
+to release a pool in the paired decoder. On the JIT path it can also
+reclaim a pool from another model in the same process on the same GPU.
+This can slow an active text request between expert operations. An expert
+operation keeps its cache protected while it uses the weights.
+
+After vision unloads, fails to initialize or closes, each affected decoder
+can reclaim its former capacity at a safe expert operation. If a pool had
+to merge, the decoder allocates its replacement before moving layers back.
+Recovery respects the model cap, process budget and free VRAM. If memory
+is still tight, the merged layout stays usable. A later prompt or release
+can trigger another attempt. If vision cannot fit, the image request
+reports an error and the text session remains usable.
 
 ### rocMLIR selection
 

@@ -8,6 +8,7 @@
 #include <charconv>
 #include <chrono>
 #include <condition_variable>
+#include <cstdint>
 #include <functional>
 #include <map>
 #include <memory>
@@ -25,17 +26,29 @@ struct ExpertGroup {
   std::mutex mutex;
   std::condition_variable changed;
   std::atomic<int> mode{0}; // unknown, partial (1), or fully resident (-1)
-  std::atomic<bool> released{false};
+  // Odd after release. Reload invalidates all outstanding notices.
+  std::atomic<uint64_t> generation{0};
+  size_t unknown = 0, partial = 0, full = 0;
 
-  void confirm(int value) {
+  void update(int old, int next) {
+    auto count = [&](int mode) -> size_t & {
+      return mode == 0 ? unknown : mode == 1 ? partial : full;
+    };
     {
       std::lock_guard<std::mutex> lock(mutex);
-      // A partial partition suffices. Never undo it because a different
-      // partition happens to be fully resident.
-      if (mode != 1)
-        mode = value;
+      if (old != absent)
+        --count(old);
+      if (next != absent)
+        ++count(next);
+      mode = partial ? 1 : (unknown || !full) ? 0 : -1;
     }
     changed.notify_all();
+  }
+  static constexpr int absent = -2;
+
+  void loading() {
+    if (generation.load() & 1)
+      ++generation;
   }
 
   static std::shared_ptr<ExpertGroup> lookup(int device, const std::string &id,
@@ -63,6 +76,39 @@ struct ExpertGroup {
   }
 };
 
+// One per eligible partition. An early full result cannot stop other
+// partitions reporting their first binding, in either execution order.
+class DecoderPartition {
+  std::atomic<int> mode;
+  std::atomic<uint64_t> seen{0};
+
+public:
+  const std::shared_ptr<ExpertGroup> group;
+
+  DecoderPartition(std::shared_ptr<ExpertGroup> g, int initial)
+      : mode(initial), group(std::move(g)) {
+    group->update(ExpertGroup::absent, mode);
+  }
+  ~DecoderPartition() { group->update(mode, ExpertGroup::absent); }
+  DecoderPartition(const DecoderPartition &) = delete;
+  DecoderPartition &operator=(const DecoderPartition &) = delete;
+
+  bool unknown() const { return mode == 0; }
+  void confirm(int value) {
+    int unknownMode = 0;
+    if (value && mode.compare_exchange_strong(unknownMode, value))
+      group->update(0, value);
+  }
+  bool takeRelease() {
+    const auto current = group->generation.load();
+    if (!(current & 1) || mode < 0)
+      return false;
+    auto previous = seen.load();
+    return previous < current &&
+           seen.compare_exchange_strong(previous, current);
+  }
+};
+
 // Keep the timer independent of HIP. The caller selects the correct device
 // on the worker thread. Only the owning decoder consumes release notices.
 class VisionLifetime {
@@ -78,13 +124,13 @@ class VisionLifetime {
   void release() {
     unload();
     live = false;
-    group->released = true;
+    ++group->generation;
   }
 
   void waitForIdle() {
     std::unique_lock<std::mutex> lock(group->mutex);
-    while (!stopping && group->mode >= 0) {
-      if (group->mode == 0 || !live)
+    while (!stopping) {
+      if (group->mode != 1 || !live)
         group->changed.wait(lock);
       else if (Clock::now() < deadline)
         group->changed.wait_until(lock, deadline);
@@ -119,6 +165,8 @@ public:
       });
   }
 
+  const ExpertGroup *pair() const { return group.get(); }
+
   ~VisionLifetime() {
     if (!worker.joinable())
       return;
@@ -136,7 +184,7 @@ public:
     std::lock_guard<std::mutex> lock(group->mutex);
     // An image may arrive before the decoder consumes a previous release.
     // Do not grow into memory needed by the reloaded encoder.
-    group->released = false;
+    group->loading();
     try {
       encode();
     } catch (...) {

@@ -12,6 +12,9 @@
 #include <optional>
 #include <vector>
 
+namespace hipdnn_ep {
+class VisionLoan;
+}
 namespace onnxruntime {
 class Model;
 }
@@ -26,7 +29,7 @@ struct HostOutputScratch {
   size_t capacity = 0; // bytes currently allocated at ptr
 };
 
-struct ExpertGroup;
+class DecoderPartition;
 class VisionLifetime;
 
 // Custom Op implementation for MLIR-compiled models
@@ -52,12 +55,11 @@ private:
   // host-output device->host copies.
   void compute_with_output_allocator(OrtKernelContext *context) const;
 
-  // Inference state owns the artifact (clear ownership via unique_ptr)
+  // Reverse destruction order joins the timer, releases the GPU state,
+  // then retires loans. Also applies if eager construction throws.
+  std::unique_ptr<DecoderPartition> decoder_;
+  std::unique_ptr<hipdnn_ep::VisionLoan> loan_;
   mutable std::unique_ptr<customop::InferenceState> inference_state_;
-
-  // A decoder publishes its cache mode. Only its paired vision session
-  // owns an idle timer. The two sessions can be destroyed in either order.
-  std::shared_ptr<ExpertGroup> decoder_group_;
   std::unique_ptr<VisionLifetime> vision_;
   void run(OrtKernelContext *context) const;
   void initialize(const std::vector<uint8_t> *artifact, bool defer) const;
