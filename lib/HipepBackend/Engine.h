@@ -31,6 +31,7 @@
 
 #include "llvm/ADT/StringSet.h"
 
+#include <atomic>
 #include <condition_variable>
 #include <cstdint>
 #include <deque>
@@ -64,6 +65,8 @@ struct hipep_backend_code {
   /// The description's tensors of no elements made one row (Graph::padded).
   std::vector<int32_t> padded;
   mutable int asyncError = 0;
+  /// Whether it has run, for real or to warm it up (Engine::warmUp).
+  mutable std::atomic<bool> ran{false};
 };
 
 namespace hipep_backend {
@@ -99,10 +102,23 @@ public:
   bool synchronize(const hipep_backend_code &code, std::string &error);
 
 private:
+  /// run without the warm-up the first run starts.
+  bool runOnce(const hipep_backend_code &code, void *const *data, void *stream,
+               std::string &error);
   /// The inputs and output targets of a run of `code` over `data`, into its
   /// Compiled::RunPlan.
   bool planRun(const hipep_backend_code &code, void *const *data,
                std::string &error);
+  /// At the first run (`first` over `data`), runs once each split handed out
+  /// before it that had not run (a reserved graph's: a prompt's, where the
+  /// first run is a step's): what code loads or sets up the first time it
+  /// runs a split of the sizes (kernels' code objects, hipBLASLt's kernels of
+  /// a type, its pools) then happens before the next run, not in it. A warmed
+  /// code reads the weights where `first` read them, by name, and zeros for its
+  /// other tensors, and writes into a buffer of its own: no tensor of the
+  /// caller's changes. A code reading a weight `first` did not read is not
+  /// warmed.
+  void warmUp(const hipep_backend_code &first, void *const *data);
 
   /// By signature: the code that runs splits of it (its static-shape code, or
   /// dynamic-shape code that fits), or why there is none.
@@ -166,6 +182,9 @@ private:
   std::map<std::string, std::shared_ptr<SignatureEntry>> signatureEntries_;
   std::map<std::string, std::shared_ptr<DynamicCode>> dynamicCodes_;
   std::map<std::string, std::unique_ptr<hipep_backend_code>> codes_;
+  /// Handles given out before the first run, for warmUp.
+  std::vector<const hipep_backend_code *> unrun_;
+  std::atomic<bool> warmUpStarted_{false};
   std::deque<Job> queue_;
   bool stopping_ = false;
   std::thread thread_;
