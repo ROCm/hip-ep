@@ -396,3 +396,77 @@ func.func @main_graph(%ctx: !hip.context, %in: tensor<1x8x7x7xf32>, %w: tensor<8
        pads = [0, 0, 0, 0], strides = [1, 1]} : tensor<1x8x1x1xf32>
   return %c : tensor<1x8x1x1xf32>
 }
+
+// -----
+
+// rocMLIR reads through a nearest upsample of the input, so it keeps the conv.
+
+// HIP-LABEL: func.func @main_graph
+// HIP-NOT: hip.conv(
+// HIP-NOT: hip.resize(
+// HIP: hip.rocmlir(
+// HIP: return
+
+func.func @main_graph(%ctx: !hip.context, %in: tensor<1x8x16x16xf16>, %w: tensor<8x1x3x3xf16>)
+    -> tensor<1x8x32x32xf16> {
+  %re = tensor.empty() : tensor<1x8x32x32xf16>
+  %r = hip.resize(%ctx) ins(%in : tensor<1x8x16x16xf16>)
+      outs(%re : tensor<1x8x32x32xf16>)
+      {mode = 0 : i64, coord_transform = 1 : i64, nearest_mode = 0 : i64}
+      : tensor<1x8x32x32xf16>
+  %ce = tensor.empty() : tensor<1x8x32x32xf16>
+  %c = hip.conv(%ctx) ins(%r, %w : tensor<1x8x32x32xf16>,
+                                  tensor<8x1x3x3xf16>)
+      outs(%ce : tensor<1x8x32x32xf16>)
+      {dilations = [1, 1], group = 8 : i64, kernel_shape = [3, 3],
+       pads = [1, 1, 1, 1], strides = [1, 1]} : tensor<1x8x32x32xf16>
+  return %c : tensor<1x8x32x32xf16>
+}
+
+// -----
+
+// It stores only the crop of the result, so it keeps the conv here too.
+
+// HIP-LABEL: func.func @main_graph
+// HIP-NOT: hip.conv(
+// HIP: hip.rocmlir(
+// HIP-NOT: tensor.extract_slice
+// HIP: return
+
+func.func @main_graph(%ctx: !hip.context, %in: tensor<1x8x32x32xf16>, %w: tensor<8x1x3x3xf16>)
+    -> tensor<1x8x30x30xf16> {
+  %ce = tensor.empty() : tensor<1x8x32x32xf16>
+  %c = hip.conv(%ctx) ins(%in, %w : tensor<1x8x32x32xf16>,
+                                  tensor<8x1x3x3xf16>)
+      outs(%ce : tensor<1x8x32x32xf16>)
+      {dilations = [1, 1], group = 8 : i64, kernel_shape = [3, 3],
+       pads = [1, 1, 1, 1], strides = [1, 1]} : tensor<1x8x32x32xf16>
+  %s = tensor.extract_slice %c[0, 0, 1, 1] [1, 8, 30, 30] [1, 1, 1, 1]
+      : tensor<1x8x32x32xf16> to tensor<1x8x30x30xf16>
+  return %s : tensor<1x8x30x30xf16>
+}
+
+// -----
+
+// With few taps rocMLIR takes a transpose of the input as well.
+
+// HIP-LABEL: func.func @main_graph
+// HIP-NOT: hip.conv(
+// HIP-NOT: hip.transpose(
+// HIP: hip.rocmlir(
+// HIP: return
+
+func.func @main_graph(%ctx: !hip.context, %in: tensor<1x32x32x8xf16>, %w: tensor<8x1x3x3xf16>)
+    -> tensor<1x8x32x32xf16> {
+  %te = tensor.empty() : tensor<1x8x32x32xf16>
+  %t = hip.transpose(%ctx) ins(%in : tensor<1x32x32x8xf16>)
+      outs(%te : tensor<1x8x32x32xf16>) {perm = [0, 3, 1, 2]}
+      : tensor<1x8x32x32xf16>
+  %ce = tensor.empty() : tensor<1x8x32x32xf16>
+  %c = hip.conv(%ctx) ins(%t, %w : tensor<1x8x32x32xf16>,
+                                  tensor<8x1x3x3xf16>)
+      outs(%ce : tensor<1x8x32x32xf16>)
+      {dilations = [1, 1], group = 8 : i64, kernel_shape = [3, 3],
+       pads = [1, 1, 1, 1], strides = [1, 1]} : tensor<1x8x32x32xf16>
+  return %c : tensor<1x8x32x32xf16>
+}

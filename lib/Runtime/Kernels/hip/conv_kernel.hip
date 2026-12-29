@@ -1873,8 +1873,8 @@ constexpr int kDwTile = hipdnn::abi::kDepthwiseWindowTile;
 template <typename T, int kK>
 __global__ __launch_bounds__(kDwTile * kDwTile) void
 conv_depthwise_window_kernel(const T *__restrict__ x, const T *__restrict__ w,
-                         const T *__restrict__ bias, T *__restrict__ y,
-                         ConvParams pr) {
+                             const T *__restrict__ bias, T *__restrict__ y,
+                             ConvParams pr) {
   constexpr int kThreads = kDwTile * kDwTile;
   constexpr int kSide = kDwTile + kK - 1;
   __shared__ float win[kSide * kSide];
