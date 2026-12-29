@@ -380,9 +380,9 @@ through a reshape and a transpose is the typical case.
 
 One view is not free: a transpose that moves the channels of a depthwise
 convolution's input (NHWC to NCHW). Folded in, it makes the kernel read each
-channel with a stride, again for every filter tap. On gfx1151, when the
-convolution has enough taps to pay for one more launch
-(`isSeparateDepthwiseTranspose`), the convolution does not claim the transpose.
+channel with a stride, again for every filter tap. When the
+convolution has enough taps to pay for one more launch, a limit measured per GPU
+(`depthwiseTransposeMinTaps` in `ConvLayoutParams.h`), the convolution does not claim the transpose.
 The kernel that produces its input stores through it, once per element, or it
 runs on its own. The rule looks only at a transpose that the convolution reads
 directly, not at one behind a reshape or a pointwise op.

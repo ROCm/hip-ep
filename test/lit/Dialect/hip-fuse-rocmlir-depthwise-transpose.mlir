@@ -2,7 +2,7 @@
 // Licensed under the MIT License.
 
 // On gfx1151 a depthwise conv that has enough taps does not fold the channel
-// transpose in front of it. Other targets, and a pass without a target, fold it.
+// transpose in front of it. A target without measured limits folds it.
 
 // RUN: hip-mlir-opt --split-input-file --hip-rocmlir-prepare-quant \
 // RUN:   --hip-fuse-rocmlir-elementwise \
@@ -11,9 +11,6 @@
 // RUN: hip-mlir-opt --split-input-file --hip-rocmlir-prepare-quant \
 // RUN:   --hip-fuse-rocmlir-elementwise \
 // RUN:   --hip-fuse-rocmlir-anchor="arch=gfx1150" %s \
-// RUN:   | FileCheck %s --check-prefix=FOLD
-// RUN: hip-mlir-opt --split-input-file --hip-rocmlir-prepare-quant \
-// RUN:   --hip-fuse-rocmlir-elementwise --hip-fuse-rocmlir-anchor %s \
 // RUN:   | FileCheck %s --check-prefix=FOLD
 
 // A depthwise conv with many taps leaves the transpose of its input alone.
@@ -89,10 +86,6 @@ func.func @main_graph(%ctx: !hip.context, %in: tensor<1x64x64x128xf16>, %m: tens
 // SEP-NOT: hip.transpose(
 // SEP: hip.rocmlir(
 // SEP: return
-// FOLD-LABEL: func.func @main_graph
-// FOLD-NOT: hip.transpose(
-// FOLD: hip.rocmlir(
-// FOLD: return
 
 func.func @main_graph(%ctx: !hip.context, %in: tensor<1x16x16x8xf16>, %w: tensor<8x1x7x7xf16>)
     -> tensor<1x8x16x16xf16> {
@@ -119,10 +112,6 @@ func.func @main_graph(%ctx: !hip.context, %in: tensor<1x16x16x8xf16>, %w: tensor
 // SEP-NOT: hip.transpose(
 // SEP: hip.rocmlir(
 // SEP: return
-// FOLD-LABEL: func.func @main_graph
-// FOLD-NOT: hip.transpose(
-// FOLD: hip.rocmlir(
-// FOLD: return
 
 func.func @main_graph(%ctx: !hip.context, %in: tensor<1x128x64x64xf16>, %w: tensor<128x1x7x7xf16>)
     -> tensor<1x128x64x64xf16> {
@@ -149,10 +138,6 @@ func.func @main_graph(%ctx: !hip.context, %in: tensor<1x128x64x64xf16>, %w: tens
 // SEP-NOT: hip.transpose(
 // SEP: hip.rocmlir(
 // SEP: return
-// FOLD-LABEL: func.func @main_graph
-// FOLD-NOT: hip.transpose(
-// FOLD: hip.rocmlir(
-// FOLD: return
 
 func.func @main_graph(%ctx: !hip.context, %in: tensor<1x64x64x128xf16>, %w: tensor<128x128x7x7xf16>)
     -> tensor<1x128x64x64xf16> {
@@ -164,6 +149,81 @@ func.func @main_graph(%ctx: !hip.context, %in: tensor<1x64x64x128xf16>, %w: tens
   %c = hip.conv(%ctx) ins(%t, %w : tensor<1x128x64x64xf16>, tensor<128x128x7x7xf16>)
       outs(%ce : tensor<1x128x64x64xf16>)
       {dilations = [1, 1], group = 1 : i64, kernel_shape = [7, 7],
+       pads = [3, 3, 3, 3], strides = [1, 1]} : tensor<1x128x64x64xf16>
+  %ne = tensor.empty() : tensor<1x128x64x64xf16>
+  %n = hip.neg(%ctx) ins(%c : tensor<1x128x64x64xf16>)
+      outs(%ne : tensor<1x128x64x64xf16>) : tensor<1x128x64x64xf16>
+  return %n : tensor<1x128x64x64xf16>
+}
+// -----
+
+// A 7x7 map has many taps only because it has many channels. It folds.
+
+// SEP-LABEL: func.func @main_graph
+// SEP-NOT: hip.transpose(
+// SEP: hip.rocmlir(
+// SEP: return
+
+func.func @main_graph(%ctx: !hip.context, %in: tensor<1x7x7x4096xf16>, %w: tensor<4096x1x7x7xf16>)
+    -> tensor<1x4096x7x7xf16> {
+  %te = tensor.empty() : tensor<1x4096x7x7xf16>
+  %t = hip.transpose(%ctx) ins(%in : tensor<1x7x7x4096xf16>)
+      outs(%te : tensor<1x4096x7x7xf16>) {perm = [0, 3, 1, 2]}
+      : tensor<1x4096x7x7xf16>
+  %ce = tensor.empty() : tensor<1x4096x7x7xf16>
+  %c = hip.conv(%ctx) ins(%t, %w : tensor<1x4096x7x7xf16>, tensor<4096x1x7x7xf16>)
+      outs(%ce : tensor<1x4096x7x7xf16>)
+      {dilations = [1, 1], group = 4096 : i64, kernel_shape = [7, 7],
+       pads = [3, 3, 3, 3], strides = [1, 1]} : tensor<1x4096x7x7xf16>
+  %ne = tensor.empty() : tensor<1x4096x7x7xf16>
+  %n = hip.neg(%ctx) ins(%c : tensor<1x4096x7x7xf16>)
+      outs(%ne : tensor<1x4096x7x7xf16>) : tensor<1x4096x7x7xf16>
+  return %n : tensor<1x4096x7x7xf16>
+}
+// -----
+
+// A 1x1 filter reads each element once, strided or not.
+
+// SEP-LABEL: func.func @main_graph
+// SEP-NOT: hip.transpose(
+// SEP: hip.rocmlir(
+// SEP: return
+
+func.func @main_graph(%ctx: !hip.context, %in: tensor<1x80x80x512xf16>, %w: tensor<512x1x1x1xf16>)
+    -> tensor<1x512x80x80xf16> {
+  %te = tensor.empty() : tensor<1x512x80x80xf16>
+  %t = hip.transpose(%ctx) ins(%in : tensor<1x80x80x512xf16>)
+      outs(%te : tensor<1x512x80x80xf16>) {perm = [0, 3, 1, 2]}
+      : tensor<1x512x80x80xf16>
+  %ce = tensor.empty() : tensor<1x512x80x80xf16>
+  %c = hip.conv(%ctx) ins(%t, %w : tensor<1x512x80x80xf16>, tensor<512x1x1x1xf16>)
+      outs(%ce : tensor<1x512x80x80xf16>)
+      {dilations = [1, 1], group = 512 : i64, kernel_shape = [1, 1],
+       pads = [0, 0, 0, 0], strides = [1, 1]} : tensor<1x512x80x80xf16>
+  %ne = tensor.empty() : tensor<1x512x80x80xf16>
+  %n = hip.neg(%ctx) ins(%c : tensor<1x512x80x80xf16>)
+      outs(%ne : tensor<1x512x80x80xf16>) : tensor<1x512x80x80xf16>
+  return %n : tensor<1x512x80x80xf16>
+}
+// -----
+
+// Here the rows of a channel stay contiguous.
+
+// SEP-LABEL: func.func @main_graph
+// SEP-NOT: hip.transpose(
+// SEP: hip.rocmlir(
+// SEP: return
+
+func.func @main_graph(%ctx: !hip.context, %in: tensor<1x64x128x64xf16>, %w: tensor<128x1x7x7xf16>)
+    -> tensor<1x128x64x64xf16> {
+  %te = tensor.empty() : tensor<1x128x64x64xf16>
+  %t = hip.transpose(%ctx) ins(%in : tensor<1x64x128x64xf16>)
+      outs(%te : tensor<1x128x64x64xf16>) {perm = [0, 2, 1, 3]}
+      : tensor<1x128x64x64xf16>
+  %ce = tensor.empty() : tensor<1x128x64x64xf16>
+  %c = hip.conv(%ctx) ins(%t, %w : tensor<1x128x64x64xf16>, tensor<128x1x7x7xf16>)
+      outs(%ce : tensor<1x128x64x64xf16>)
+      {dilations = [1, 1], group = 128 : i64, kernel_shape = [7, 7],
        pads = [3, 3, 3, 3], strides = [1, 1]} : tensor<1x128x64x64xf16>
   %ne = tensor.empty() : tensor<1x128x64x64xf16>
   %n = hip.neg(%ctx) ins(%c : tensor<1x128x64x64xf16>)

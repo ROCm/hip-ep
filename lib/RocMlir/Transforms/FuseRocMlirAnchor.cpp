@@ -12,6 +12,7 @@
 
 #include "hip/Dialect/Hip/IR/HipDialect.h"
 #include "hip/Dialect/Hip/Transforms/FunctionRoles.h"
+#include "hip/RocMlir/Transforms/ConvLayoutParams.h"
 #include "hip/RocMlir/Transforms/Passes.h"
 #include "hip/RocMlir/Transforms/RocMlirAttentionRegion.h"
 
@@ -262,35 +263,33 @@ Value buildNearestRepeatView(RewriterBase &rewriter, Location loc,
                                          reassoc);
 }
 
-// Whether `view` is a transpose that moves the channels of the input of the
-// depthwise conv `anchor`, NHWC to NCHW for example, and runs faster outside
-// that conv's kernel. Folded in, it makes the conv read each channel with a
-// stride, again for every filter tap. Outside, it costs one more launch, so
-// the conv needs enough taps to earn that back.
-//
-// Measured on gfx1151 only, fp16, 3x3 to 11x11 filters, strides 1 and 2, 7x7 to
-// 112x112 maps: from these limits on the separate transpose was 1.07x to 3.9x
-// faster in every shape. Below them it was up to 1.18x slower.
+// Whether `view` is a channels-last to channels-first transpose of the input of
+// the depthwise conv `anchor` that runs faster outside that conv's kernel.
+// Folded in, it makes the conv read each channel with a stride, again for every
+// filter tap. Outside, it costs one more launch, so the conv needs enough taps
+// to earn that back (ConvLayoutParams.h).
 bool isSeparateDepthwiseTranspose(Operation *anchor, Operation *view,
-                                  StringRef arch) {
-  constexpr int64_t kMinTaps = int64_t(3) << 20;
-  constexpr int64_t kMinMapSide = 8;
+                                  const ConvLayoutParams &params) {
   auto conv = dyn_cast<ConvOp>(anchor);
   auto transpose = dyn_cast<TransposeOp>(view);
-  if (!conv || !transpose || arch.split(':').first != "gfx1151" ||
+  if (!conv || !transpose || params.depthwiseTransposeMinTaps == 0 ||
       transpose->getResult(0) != conv.getInput())
     return false;
   auto input = cast<RankedTensorType>(conv.getInput().getType());
   auto weights = cast<RankedTensorType>(conv.getWeights().getType());
   auto output = cast<RankedTensorType>(conv->getResult(0).getType());
-  if (input.getRank() != 4 || conv.getGroup() <= 1 ||
-      input.getDimSize(1) != static_cast<int64_t>(conv.getGroup()) ||
-      cast<IntegerAttr>(transpose.getPerm()[1]).getInt() == 1)
+  auto group = static_cast<int64_t>(conv.getGroup());
+  if (input.getRank() != 4 || group <= 1 || input.getDimSize(1) != group ||
+      output.getDimSize(1) != group ||
+      !(input.getElementType().isF16() || input.getElementType().isF32()) ||
+      cast<IntegerAttr>(transpose.getPerm()[1]).getInt() != 3)
     return false;
-  int64_t taps =
-      output.getNumElements() * weights.getDimSize(2) * weights.getDimSize(3);
-  return taps >= kMinTaps && input.getDimSize(2) >= kMinMapSide &&
-         input.getDimSize(3) >= kMinMapSide;
+  int64_t height = weights.getDimSize(2), width = weights.getDimSize(3);
+  return std::min(height, width) >= 3 &&
+         output.getNumElements() * height * width >=
+             params.depthwiseTransposeMinTaps &&
+         std::min(input.getDimSize(2), input.getDimSize(3)) >=
+             params.depthwiseTransposeMinSide;
 }
 
 // One kernel: an anchor and the modules it takes.
@@ -868,7 +867,7 @@ class AnchorPlanner {
 public:
   AnchorPlanner(Block &block, bool int4Weights, bool attention, StringRef arch)
       : block(block), int4Weights(int4Weights), attention(attention),
-        arch(arch) {}
+        params(findConvLayoutParams(arch)) {}
 
   SmallVector<KernelPlan> plan() {
     SmallVector<KernelPlan> plans;
@@ -1081,7 +1080,7 @@ private:
                    (isStaticTensor(input) && isKernelIOValue(input));
           }))
         continue;
-      if (isSeparateDepthwiseTranspose(plan.anchor, view, arch)) {
+      if (isSeparateDepthwiseTranspose(plan.anchor, view, params)) {
         separateTransposes.push_back(view);
         continue;
       }
@@ -1212,7 +1211,7 @@ private:
   Block &block;
   bool int4Weights;
   bool attention;
-  StringRef arch;
+  const ConvLayoutParams &params;
   DenseSet<Operation *> taken;
   // The views that an anchor reads as its input, which no epilogue takes. They
   // are not in `taken`: the outline absorbs them like any input view.
