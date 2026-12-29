@@ -295,6 +295,27 @@ def Hip_GetPoolOp : Hip_Op<"get_pool",
   let assemblyFormat = "`(` $ctx `,` $pool_size `)` attr-dict `:` type($pool)";
 }
 
+def Hip_DeclarePoolOp : Hip_Op<"declare_pool", [MemoryEffects<[MemWrite]>]> {
+  let summary = "Declare an upper bound on a memory pool's size";
+  let description = [{
+    Tells the runtime that this function's `hip.get_pool` with the same
+    `domain_id` asks for at most `bound` bytes during the current invocation. An
+    outlined body that reuses the domain is not covered. The runtime
+    records the bound and allocates nothing, so consumers that size themselves
+    from free device memory can leave room for a pool that is acquired later.
+    A pool without a declaration has no known bound.
+
+    Example:
+    ```mlir
+    hip.declare_pool(%ctx, %bound) {domain_id = 1 : i64}
+    ```
+  }];
+
+  let arguments = (ins Hip_ContextType:$ctx, Index:$bound,
+                       DefaultValuedAttr<I64Attr, "0">:$domain_id);
+  let assemblyFormat = "`(` $ctx `,` $bound `)` attr-dict";
+}
+
 def Hip_GetHostScratchOp : Hip_Op<"get_host_scratch",
     [DeclareOpInterfaceMethods<MemoryEffectsOpInterface>]> {
   let summary = "Get the runtime-owned host-mapped scratch buffer (grow-on-demand)";
@@ -6453,6 +6474,16 @@ def Hip_LinearAttentionOp : Hip_DpsOp_AutoReify<"linear_attention", [AttrSizedOp
       output        (required, T) - [B, T, max(H_q, H_kv) * d_v]
       present_state (required, S) - [B, H_kv, d_k, d_v]
 
+    Gate prologue (optional, folded from the elementwise ops that usually
+    produce decay and beta):
+      decay_bias, decay_scale - [H_kv] f32, present together. decay is then
+        the raw per-head projection [B, T, H_kv] in the per-token element
+        type, and the log-decay is
+        g = decay_scale[h] * softplus(f32(decay) + decay_bias[h]).
+        Requires an f32 state.
+      beta_sigmoid - beta is the raw projection; the op reads
+        sigmoid(beta) rounded to beta's element type.
+
     Example:
     ```mlir
     hip.linear_attention(%ctx)
@@ -6481,6 +6512,8 @@ def Hip_LinearAttentionOp : Hip_DpsOp_AutoReify<"linear_attention", [AttrSizedOp
     Optional<Hip_TensorOrMemRef>:$past_state,
     Optional<Hip_TensorOrMemRef>:$decay,
     Optional<Hip_TensorOrMemRef>:$beta,
+    Optional<Hip_TensorOrMemRef>:$decay_bias,
+    Optional<Hip_TensorOrMemRef>:$decay_scale,
 
     // DPS output buffers
     Hip_TensorOrMemRef:$output,
@@ -6493,7 +6526,8 @@ def Hip_LinearAttentionOp : Hip_DpsOp_AutoReify<"linear_attention", [AttrSizedOp
     // Optional attributes (with defaults)
     DefaultValuedAttr<F32Attr, "0.0">:$scale,
     DefaultValuedAttr<I64Attr, "0">:$chunk_size,
-    DefaultValuedAttr<StrAttr, "\"gated_delta\"">:$update_rule
+    DefaultValuedAttr<StrAttr, "\"gated_delta\"">:$update_rule,
+    UnitAttr:$beta_sigmoid
   );
 
   let assemblyFormat = [{
@@ -6504,10 +6538,13 @@ def Hip_LinearAttentionOp : Hip_DpsOp_AutoReify<"linear_attention", [AttrSizedOp
     (`past_state` `(` $past_state^ `:` type($past_state) `)`)?
     (`decay` `(` $decay^ `:` type($decay) `)`)?
     (`beta` `(` $beta^ `:` type($beta) `)`)?
+    (`decay_bias` `(` $decay_bias^ `:` type($decay_bias) `)`)?
+    (`decay_scale` `(` $decay_scale^ `:` type($decay_scale) `)`)?
     `outs` `(` $output `,` $present_state `:`
               type($output) `,` type($present_state) `)`
     attr-dict (`:` type($result_tensors)^)?
   }];
+  let hasVerifier = 1;
 }
 
 def Hip_GatedDeltaNetOp : Hip_DpsOp_AutoReify<"gated_delta_net"> {

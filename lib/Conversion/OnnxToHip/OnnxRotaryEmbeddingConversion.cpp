@@ -142,8 +142,12 @@ mlir::LogicalResult OnnxRotaryEmbeddingToHip::matchAndRewrite(
 
   auto resultType =
       mlir::cast<mlir::RankedTensorType>(op->getResult(0).getType());
+  auto ropeResultType = resultType;
+  if (!rotaryDimAttr || rotaryDimAttr.getSInt() == 0)
+    ropeResultType = castRopeHiddenToStatic(rewriter, loc, input, resultType,
+                                            numHeadsVal * rotaryDimVal);
 
-  mlir::Value init = createEmptyTensor(rewriter, loc, resultType, input);
+  mlir::Value init = createEmptyTensor(rewriter, loc, ropeResultType, input);
 
   // hip.rope operand order is (input, position_ids, cos_cache, sin_cache);
   // positionIds is a null Value when the ONNX op omitted it (the Optional
@@ -152,7 +156,10 @@ mlir::LogicalResult OnnxRotaryEmbeddingToHip::matchAndRewrite(
       rewriter, loc, context, input, positionIds, cosCache, sinCache, init,
       interleavedI64Attr, numHeadsI64Attr, rotaryDimI64Attr);
 
-  rewriter.replaceOp(op, hipOp->getResult(0));
+  mlir::Value result = hipOp->getResult(0);
+  if (ropeResultType != resultType)
+    result = mlir::tensor::CastOp::create(rewriter, loc, resultType, result);
+  rewriter.replaceOp(op, result);
   return mlir::success();
 }
 

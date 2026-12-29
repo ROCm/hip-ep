@@ -27,6 +27,7 @@
 #include <llvm/Support/Path.h>
 #include <llvm/Support/TargetSelect.h>
 #include <llvm/Support/raw_ostream.h>
+#include <llvm/Support/thread.h>
 #include <llvm/TargetParser/Triple.h>
 #include <llvm/Transforms/Utils/SplitModule.h>
 
@@ -48,10 +49,12 @@ extern "C" const std::size_t runtime_bc_data_size;
 #include <cstdint>
 #include <mutex>
 #include <new>
+#include <optional>
 #include <string>
 #include <thread>
 #include <type_traits>
 #include <typeinfo>
+#include <utility>
 #include <vector>
 
 #ifdef _WIN32
@@ -74,7 +77,40 @@ void ensureLLVMNativeTargetInitialized() {
   });
 }
 
+constexpr unsigned kCodegenStackBytes = 64u * 1024 * 1024;
+
+// Runs `fn` on a thread with kCodegenStackBytes of stack, waits for it, and
+// returns its result. `fn` must not depend on the caller's thread-local state.
+template <typename Fn> std::invoke_result_t<Fn &> runOnLargeStack(Fn &&fn) {
+  std::optional<std::invoke_result_t<Fn &>> result;
+  llvm::thread worker(std::optional<unsigned>(kCodegenStackBytes),
+                      [&] { result.emplace(fn()); });
+  worker.join();
+  return std::move(*result);
+}
+
+// Runs another compiler on a large stack. Wrapping the compiler rather than
+// the symbol lookups covers every path that triggers ORC's lazy codegen, and
+// moves only codegen off the calling thread: JIT'd constructors and HIP calls
+// stay on it, with its thread-local state.
+class LargeStackCompiler final : public llvm::orc::IRCompileLayer::IRCompiler {
+public:
+  explicit LargeStackCompiler(std::unique_ptr<IRCompiler> compiler)
+      : IRCompiler(compiler->getManglingOptions()),
+        compiler_(std::move(compiler)) {}
+
+  llvm::Expected<std::unique_ptr<llvm::MemoryBuffer>>
+  operator()(llvm::Module &module) override {
+    return runOnLargeStack([&] { return (*compiler_)(module); });
+  }
+
+private:
+  std::unique_ptr<IRCompiler> compiler_;
+};
+
 // Build the LLJITBuilder for this host.
+//
+// Modules are compiled by LLJIT's default compiler, on a large stack.
 //
 // On Windows this replaces LLJIT's default object linking layer with one whose
 // memory manager reserves a single contiguous allocation per object. Without
@@ -170,6 +206,18 @@ static_assert(
 
 llvm::orc::LLJITBuilder makeLLJITBuilder() {
   llvm::orc::LLJITBuilder builder;
+
+  builder.setCompileFunctionCreator(
+      [](llvm::orc::JITTargetMachineBuilder jtmb)
+          -> llvm::Expected<
+              std::unique_ptr<llvm::orc::IRCompileLayer::IRCompiler>> {
+        auto tm = jtmb.createTargetMachine();
+        if (!tm)
+          return tm.takeError();
+        return std::make_unique<LargeStackCompiler>(
+            std::make_unique<llvm::orc::TMOwningSimpleCompiler>(
+                std::move(*tm)));
+      });
 
 #ifdef _WIN32
   if (hipdnn_ep::env_enabled("HIPDNN_EP_JIT_UNRESERVED")) {
@@ -666,7 +714,9 @@ constexpr llvm::StringLiteral kModelModulePrefix = "model.";
 // it. A model's module (createSharingRuntime) is host code that hands its
 // tensors to kernels and runtime calls, which run no faster for an
 // optimizing code generator, and compiles in a fraction of the time without
-// one; the runtime's is compiled as it always is.
+// one; the runtime's is compiled as it always is. Only a model's module needs
+// a large stack: its functions grow with the model, the runtime's do not, and
+// the runtime's parts compile on several threads at once.
 class ByModuleCompiler final : public llvm::orc::IRCompileLayer::IRCompiler {
 public:
   explicit ByModuleCompiler(llvm::orc::JITTargetMachineBuilder jtmb)
@@ -678,7 +728,7 @@ public:
   operator()(llvm::Module &module) override {
     if (llvm::StringRef(module.getModuleIdentifier())
             .starts_with(kModelModulePrefix))
-      return model_(module);
+      return runOnLargeStack([&] { return model_(module); });
     return runtime_(module);
   }
 

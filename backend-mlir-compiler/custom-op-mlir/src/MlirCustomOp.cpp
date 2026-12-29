@@ -15,6 +15,7 @@
 #include "metadata.pb.h"
 
 // Component headers
+#include "../../../lib/Runtime/hipdnn_ep_errors.h"
 #include "HipDevice.h"
 #include "InferenceState.h"
 #include "hip/Compiler/RocMlir/RocMlirArtifactTarget.h"
@@ -830,7 +831,10 @@ void MlirCustomOp::compute_with_output_allocator(
     // The EP Compute callback converts this exception to an OrtStatus.
     throw std::runtime_error(
         "inference_compute (allocator) failed with code: " +
-        std::to_string(ret));
+        std::to_string(ret) +
+        (ret == HIPDNN_EP_ERR_GPU_ALLOC_FAILED
+             ? " (device memory allocation failed)"
+             : ""));
   }
 
   // Output-completeness guard. Every declared output must be produced in-graph

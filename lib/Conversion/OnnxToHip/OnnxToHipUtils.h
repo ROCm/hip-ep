@@ -74,6 +74,29 @@ inline mlir::Value createEmptyTensor(mlir::OpBuilder &builder,
                                        resultType.getElementType(), dynSizes);
 }
 
+/// hip.rope derives the head size of a 3D [batch, seq, hidden] input from a
+/// static hidden. A RotaryEmbedding without rotary_embedding_dim rotates whole
+/// heads, so its hidden is num_heads * rotary_dim even when shape inference
+/// left it dynamic. Casts a rank-3 \p input whose hidden is dynamic to
+/// \p hidden and returns \p resultType filled the same way.
+inline mlir::RankedTensorType
+castRopeHiddenToStatic(mlir::OpBuilder &builder, mlir::Location loc,
+                       mlir::Value &input, mlir::RankedTensorType resultType,
+                       int64_t hidden) {
+  auto fill = [hidden](mlir::RankedTensorType type) {
+    if (!type || type.getRank() != 3 || !type.isDynamicDim(2))
+      return type;
+    llvm::SmallVector<int64_t> shape(type.getShape());
+    shape[2] = hidden;
+    return mlir::RankedTensorType::get(shape, type.getElementType(),
+                                       type.getEncoding());
+  };
+  auto inputType = mlir::dyn_cast<mlir::RankedTensorType>(input.getType());
+  if (auto staticInput = fill(inputType); staticInput != inputType)
+    input = mlir::tensor::CastOp::create(builder, loc, staticInput, input);
+  return fill(resultType);
+}
+
 /// FuseRocMlirAnchorPass outlines anchors only from @main_graph's entry
 /// block. A hip.quant_conv or hip.quant_matmul left in any other function,
 /// including an outlined Loop, Scan, or If body, has no lowering.
