@@ -238,6 +238,10 @@ FORMS = {
 RUNTIME_FORMS = {
     "dynamic_sequence": Form(dynamic_sequence=True),
     "dynamic_sequence_causal": Form(dynamic_sequence=True, causal=True),
+    "dynamic_sequence_packed_qkv": Form(dynamic_sequence=True, layout="packed_qkv"),
+    "dynamic_sequence_packed_kv": Form(
+        dynamic_sequence=True, seq_kv=6, layout="packed_kv"
+    ),
     # The operation leaves its last query unmasked, the kernel's causal mask
     # does not, so the two agree only for as many queries as keys.
     "causal_more_keys_than_queries": Form(seq_q=4, seq_kv=6, causal=True),
@@ -264,10 +268,11 @@ def _hip_runtime_gap(form: Form, dtype: np.dtype) -> str | None:
     """
     if dtype != F16:
         return "only f16"
-    if form.layout != "separate":
-        return "only separate rank-3 query, key and value"
-    if form.bias or form.mask or form.attention_bias:
-        return "no projection bias, key_padding_mask or attention_bias"
+    # hip-unpack-attention-inputs separates packed operands for the runtime.
+    if form.layout == "split_heads":
+        return "no key and value split into heads"
+    if form.attention_bias:
+        return "no attention_bias"
     if form.hidden_v != form.hidden:
         return "value and query of one hidden size only"
     if form.causal and form.keys != form.seq_q:
@@ -1026,7 +1031,7 @@ class TestScoresAndMasks:
         attention = _Attention(model_runner, rocmlir_fusion)
         limits = dict(atol=1e-2, rtol=1e-2, cos_threshold=0.999)
         if not rocmlir_fusion.active:
-            # The HIP runtime kernel, which does not run a key padding mask.
+            # The HIP runtime kernel.
             gap = _hip_runtime_gap(form, dtype)
             try:
                 actual, expected = attention._run(form, dtype, tensors)

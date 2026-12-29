@@ -48,6 +48,7 @@ add_library(HipDialectTransforms STATIC
   BufferUtils.cpp
   CollectPoolMetadata.cpp
   DecomposeConvTranspose.cpp
+  UnpackAttentionInputs.cpp
   ExternalizeConstants.cpp
   FixLoopAccumulatorOffset.cpp
   FoldBatchNorm.cpp
