@@ -5635,6 +5635,24 @@ void MultiHeadAttentionOp::getEffects(
 }
 
 LogicalResult MultiHeadAttentionOp::verify() {
+  // A rank-4 query is [B, N, S, H]. Key and value have to be per head as well,
+  // and the other inputs are defined on [B, S, N * H] operands.
+  auto hasOtherRank = [](Value value, int64_t rank) {
+    auto type = dyn_cast<ShapedType>(value.getType());
+    return type && type.hasRank() && type.getRank() != rank;
+  };
+  auto queryType = dyn_cast<ShapedType>(getQuery().getType());
+  if (queryType && queryType.hasRank() && queryType.getRank() == 4) {
+    if (!getKey() || !getValue() || hasOtherRank(getKey(), 4) ||
+        hasOtherRank(getValue(), 4))
+      return emitOpError("a rank-4 [B, N, S, H] query needs a rank-4 key and "
+                         "value");
+    if (getBias() || getKeyPaddingMask() || getAttentionBias() ||
+        getPastKey() || getPastValue() || getPastSequenceLength() ||
+        getCacheIndirection() || getRowIds() || getColIds())
+      return emitOpError("a rank-4 [B, N, S, H] query takes no input besides "
+                         "key and value");
+  }
   if (!getRowIds() && !getColIds())
     return success();
   if (!getRowIds() || !getColIds())

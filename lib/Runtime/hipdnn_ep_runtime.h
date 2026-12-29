@@ -1170,14 +1170,16 @@ int wrap_group_query_attention_ring_f16(
 //
 // Optional pointer args: pass nullptr if the corresponding input/output is
 // absent. Shape parameters describe the query layout the compiler observed:
-//   query_rank      = 3 (standard [B, S, hidden]) or
-//                     5 (packed QKV [B, S_kv, num_heads, 3, head_size])
-//   query_hidden    = query.shape[2] when rank==3 (else 0)
-//   head_size       = query.shape[-1] when rank==5 (else 0; runtime derives
-//                                                   from hidden / num_heads)
-//   seq_len_kv      = key.shape[1] when key is provided else 0
+//   query_rank      = 3 (standard [B, S, hidden]),
+//                     4 (query, key and value all [B, num_heads, S, head_size])
+//                     or 5 (packed QKV [B, S_kv, num_heads, 3, head_size])
+//   query_hidden    = query.shape[2] when rank==3, shape[1] * shape[3] when
+//                     rank==4 (else 0)
+//   head_size       = query.shape[-1] when rank==4 or 5 (else 0; runtime
+//                     derives it from hidden / num_heads)
+//   seq_len_kv      = key's sequence length when key is provided else 0
 //                     (self-attention: == seq_len_q at runtime)
-//   v_hidden        = value.shape[2] when value is provided else 0
+//   v_hidden        = value's hidden size when value is provided else 0
 //   key_padding_mask_rank / _dim0..2 = mask rank and shape[0..2] (extents past
 //                     the rank are 0); all 0 when the mask is absent, rank -1
 //                     when it is not int32
@@ -1185,8 +1187,8 @@ int wrap_group_query_attention_ring_f16(
 //                     type, -1 for any other bias or an empty one, 0 when
 //                     absent (an empty bias has a null pointer, so 0 alone
 //                     cannot mean empty)
-//   key_batch / key_hidden = key.shape[0] / key.shape[2] (0 without key)
-//   value_batch / value_seq_len = value.shape[0] / value.shape[1] (0 without
+//   key_batch / key_hidden = key's batch and hidden size (0 without key)
+//   value_batch / value_seq_len = value's batch and sequence length (0 without
 //                     value)
 //   output_batch / _seq_len / _hidden = output.shape[0..2]
 //   row_ids_len / col_ids_len = lengths of the optional i64 id mask (query q

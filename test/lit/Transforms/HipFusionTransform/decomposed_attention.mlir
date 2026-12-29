@@ -706,3 +706,272 @@ func.func @runtime_scale(%ctx: !hip.context, %q: tensor<1x6x2x8xf16>,
       outs(%e6 : tensor<1x2x6x8xf16>) : tensor<1x2x6x8xf16>
   return %o : tensor<1x2x6x8xf16>
 }
+
+// -----
+
+// Q, K and V are [B, N, S, H] themselves, as a norm of Q and K or a concat of
+// two streams leaves them. The op reads them in place, and nothing is
+// transposed.
+// CHECK-LABEL: func.func @heads_major
+// CHECK-SAME: (%[[CTX:.*]]: !hip.context, %[[Q:.*]]: tensor<1x2x6x8xf16>, %[[K:.*]]: tensor<1x2x5x8xf16>, %[[V:.*]]: tensor<1x2x5x8xf16>)
+// CHECK-NOT: hip.{{transpose|mul|matmul|miopen.softmax}}
+// CHECK: %[[A:.*]] = hip.multi_head_attention(%[[CTX]]) ins(%[[Q]], %[[K]], %[[V]] : tensor<1x2x6x8xf16>, tensor<1x2x5x8xf16>, tensor<1x2x5x8xf16>) outs(%{{.*}} : tensor<1x6x16xf16>) {num_heads = 2 : i64, scale = 2.500000e-01 : f32} : tensor<1x6x16xf16>
+// CHECK: %[[O:.*]] = tensor.expand_shape %[[A]] {{\[}}[0], [1], [2, 3]] output_shape [1, 6, 2, 8]
+// CHECK-NOT: hip.
+// CHECK: return %[[O]]
+func.func @heads_major(%ctx: !hip.context, %q: tensor<1x2x6x8xf16>,
+                       %k: tensor<1x2x5x8xf16>, %v: tensor<1x2x5x8xf16>)
+    -> tensor<1x6x2x8xf16> {
+  %half = hip.constant {value = dense<5.000000e-01> : tensor<1xf16>} : tensor<1xf16>
+  %e0 = tensor.empty() : tensor<1x2x6x8xf16>
+  %qs = hip.mul(%ctx) ins(%q, %half : tensor<1x2x6x8xf16>, tensor<1xf16>)
+      outs(%e0 : tensor<1x2x6x8xf16>) -> tensor<1x2x6x8xf16>
+  %e1 = tensor.empty() : tensor<1x2x8x5xf16>
+  %kt = hip.transpose(%ctx) ins(%k : tensor<1x2x5x8xf16>)
+      outs(%e1 : tensor<1x2x8x5xf16>) {perm = [0, 1, 3, 2]} : tensor<1x2x8x5xf16>
+  %e2 = tensor.empty() : tensor<1x2x8x5xf16>
+  %ks = hip.mul(%ctx) ins(%kt, %half : tensor<1x2x8x5xf16>, tensor<1xf16>)
+      outs(%e2 : tensor<1x2x8x5xf16>) -> tensor<1x2x8x5xf16>
+  %es = tensor.empty() : tensor<1x2x6x5xf16>
+  %s = hip.matmul(%ctx) ins(%qs, %ks : tensor<1x2x6x8xf16>, tensor<1x2x8x5xf16>)
+      outs(%es : tensor<1x2x6x5xf16>) : tensor<1x2x6x5xf16>
+  %ep = tensor.empty() : tensor<1x2x6x5xf16>
+  %p = hip.miopen.softmax(%ctx) ins(%s : tensor<1x2x6x5xf16>)
+      outs(%ep : tensor<1x2x6x5xf16>) -> tensor<1x2x6x5xf16>
+  %eo = tensor.empty() : tensor<1x2x6x8xf16>
+  %o = hip.matmul(%ctx) ins(%p, %v : tensor<1x2x6x5xf16>, tensor<1x2x5x8xf16>)
+      outs(%eo : tensor<1x2x6x8xf16>) : tensor<1x2x6x8xf16>
+  %et = tensor.empty() : tensor<1x6x2x8xf16>
+  %ot = hip.transpose(%ctx) ins(%o : tensor<1x2x6x8xf16>)
+      outs(%et : tensor<1x6x2x8xf16>) {perm = [0, 2, 1, 3]} : tensor<1x6x2x8xf16>
+  return %ot : tensor<1x6x2x8xf16>
+}
+
+// -----
+
+// Only Q and K are normalized per head. V comes from its projection, so it is
+// transposed to the layout of the other two.
+// CHECK-LABEL: func.func @heads_major_query_key
+// CHECK-SAME: (%[[CTX:.*]]: !hip.context, %[[Q:.*]]: tensor<1x2x6x8xf16>, %[[K:.*]]: tensor<1x2x5x8xf16>, %[[V:.*]]: tensor<1x5x2x8xf16>)
+// CHECK-NOT: hip.{{matmul|miopen.softmax}}
+// CHECK: %[[VT:.*]] = hip.transpose(%[[CTX]]) ins(%[[V]] : tensor<1x5x2x8xf16>) outs(%{{.*}} : tensor<1x2x5x8xf16>) {perm = [0, 2, 1, 3]}
+// CHECK-NOT: hip.transpose
+// CHECK: hip.multi_head_attention(%[[CTX]]) ins(%[[Q]], %[[K]], %[[VT]] : {{.*}}) outs(%{{.*}} : tensor<1x6x16xf16>) {num_heads = 2 : i64, scale = 1.000000e+00 : f32}
+// CHECK-NOT: hip.{{transpose|matmul|miopen.softmax}}
+// CHECK: return
+func.func @heads_major_query_key(%ctx: !hip.context, %q: tensor<1x2x6x8xf16>,
+                                 %k: tensor<1x2x5x8xf16>,
+                                 %v: tensor<1x5x2x8xf16>)
+    -> tensor<1x6x2x8xf16> {
+  %e0 = tensor.empty() : tensor<1x2x8x5xf16>
+  %kt = hip.transpose(%ctx) ins(%k : tensor<1x2x5x8xf16>)
+      outs(%e0 : tensor<1x2x8x5xf16>) {perm = [0, 1, 3, 2]} : tensor<1x2x8x5xf16>
+  %e1 = tensor.empty() : tensor<1x2x5x8xf16>
+  %vt = hip.transpose(%ctx) ins(%v : tensor<1x5x2x8xf16>)
+      outs(%e1 : tensor<1x2x5x8xf16>) {perm = [0, 2, 1, 3]} : tensor<1x2x5x8xf16>
+  %es = tensor.empty() : tensor<1x2x6x5xf16>
+  %s = hip.matmul(%ctx) ins(%q, %kt : tensor<1x2x6x8xf16>, tensor<1x2x8x5xf16>)
+      outs(%es : tensor<1x2x6x5xf16>) : tensor<1x2x6x5xf16>
+  %ep = tensor.empty() : tensor<1x2x6x5xf16>
+  %p = hip.miopen.softmax(%ctx) ins(%s : tensor<1x2x6x5xf16>)
+      outs(%ep : tensor<1x2x6x5xf16>) -> tensor<1x2x6x5xf16>
+  %eo = tensor.empty() : tensor<1x2x6x8xf16>
+  %o = hip.matmul(%ctx) ins(%p, %vt : tensor<1x2x6x5xf16>, tensor<1x2x5x8xf16>)
+      outs(%eo : tensor<1x2x6x8xf16>) : tensor<1x2x6x8xf16>
+  %et = tensor.empty() : tensor<1x6x2x8xf16>
+  %ot = hip.transpose(%ctx) ins(%o : tensor<1x2x6x8xf16>)
+      outs(%et : tensor<1x6x2x8xf16>) {perm = [0, 2, 1, 3]} : tensor<1x6x2x8xf16>
+  return %ot : tensor<1x6x2x8xf16>
+}
+
+// -----
+
+// The factor of Q and K is computed in the graph. Q's hip.mul stays as it is;
+// K's moves in front of its transpose, which goes, and the op's scale is 1.
+// CHECK-LABEL: func.func @runtime_factor_heads_major
+// CHECK-SAME: (%[[CTX:.*]]: !hip.context, %[[Q:.*]]: tensor<1x2x6x8xf16>, %[[K:.*]]: tensor<1x2x5x8xf16>, %[[V:.*]]: tensor<1x2x5x8xf16>, %[[C:.*]]: tensor<1xf16>)
+// CHECK-NOT: hip.{{transpose|matmul|miopen.softmax}}
+// CHECK-DAG: %[[QS:.*]] = hip.mul(%[[CTX]]) ins(%[[Q]], %[[C]] : tensor<1x2x6x8xf16>, tensor<1xf16>)
+// CHECK-DAG: %[[KS:.*]] = hip.mul(%[[CTX]]) ins(%[[C]], %[[K]] : tensor<1xf16>, tensor<1x2x5x8xf16>) outs(%{{.*}} : tensor<1x2x5x8xf16>)
+// CHECK: hip.multi_head_attention(%[[CTX]]) ins(%[[QS]], %[[KS]], %[[V]] : {{.*}}) outs(%{{.*}} : tensor<1x6x16xf16>) {num_heads = 2 : i64, scale = 1.000000e+00 : f32}
+// CHECK-NOT: hip.{{transpose|mul|matmul|miopen.softmax}}
+// CHECK: return
+func.func @runtime_factor_heads_major(%ctx: !hip.context, %q: tensor<1x2x6x8xf16>,
+                                      %k: tensor<1x2x5x8xf16>,
+                                      %v: tensor<1x2x5x8xf16>,
+                                      %c: tensor<1xf16>)
+    -> tensor<1x6x2x8xf16> {
+  %e0 = tensor.empty() : tensor<1x2x6x8xf16>
+  %qs = hip.mul(%ctx) ins(%q, %c : tensor<1x2x6x8xf16>, tensor<1xf16>)
+      outs(%e0 : tensor<1x2x6x8xf16>) -> tensor<1x2x6x8xf16>
+  %e1 = tensor.empty() : tensor<1x2x8x5xf16>
+  %kt = hip.transpose(%ctx) ins(%k : tensor<1x2x5x8xf16>)
+      outs(%e1 : tensor<1x2x8x5xf16>) {perm = [0, 1, 3, 2]} : tensor<1x2x8x5xf16>
+  %e2 = tensor.empty() : tensor<1x2x8x5xf16>
+  %ks = hip.mul(%ctx) ins(%c, %kt : tensor<1xf16>, tensor<1x2x8x5xf16>)
+      outs(%e2 : tensor<1x2x8x5xf16>) -> tensor<1x2x8x5xf16>
+  %es = tensor.empty() : tensor<1x2x6x5xf16>
+  %s = hip.matmul(%ctx) ins(%qs, %ks : tensor<1x2x6x8xf16>, tensor<1x2x8x5xf16>)
+      outs(%es : tensor<1x2x6x5xf16>) : tensor<1x2x6x5xf16>
+  %ep = tensor.empty() : tensor<1x2x6x5xf16>
+  %p = hip.miopen.softmax(%ctx) ins(%s : tensor<1x2x6x5xf16>)
+      outs(%ep : tensor<1x2x6x5xf16>) -> tensor<1x2x6x5xf16>
+  %eo = tensor.empty() : tensor<1x2x6x8xf16>
+  %o = hip.matmul(%ctx) ins(%p, %v : tensor<1x2x6x5xf16>, tensor<1x2x5x8xf16>)
+      outs(%eo : tensor<1x2x6x8xf16>) : tensor<1x2x6x8xf16>
+  %et = tensor.empty() : tensor<1x6x2x8xf16>
+  %ot = hip.transpose(%ctx) ins(%o : tensor<1x2x6x8xf16>)
+      outs(%et : tensor<1x6x2x8xf16>) {perm = [0, 2, 1, 3]} : tensor<1x6x2x8xf16>
+  return %ot : tensor<1x6x2x8xf16>
+}
+
+// -----
+
+// The same factor over [B, S, N, H] projections: both hip.mul move in front of
+// their transposes and the op reads [B, S, N*H] views.
+// CHECK-LABEL: func.func @runtime_factor_seq_major
+// CHECK-SAME: (%[[CTX:.*]]: !hip.context, %[[Q:.*]]: tensor<1x6x2x8xf16>, %[[K:.*]]: tensor<1x5x2x8xf16>, %[[V:.*]]: tensor<1x5x2x8xf16>, %[[C:.*]]: tensor<f16>)
+// CHECK-NOT: hip.{{transpose|matmul|miopen.softmax}}
+// CHECK-DAG: hip.mul(%[[CTX]]) ins(%[[Q]], %[[C]] : tensor<1x6x2x8xf16>, tensor<f16>)
+// CHECK-DAG: hip.mul(%[[CTX]]) ins(%[[K]], %[[C]] : tensor<1x5x2x8xf16>, tensor<f16>)
+// CHECK: hip.multi_head_attention(%[[CTX]]) ins({{.*}} : tensor<1x6x16xf16>, tensor<1x5x16xf16>, tensor<1x5x16xf16>) outs(%{{.*}} : tensor<1x6x16xf16>) {num_heads = 2 : i64, scale = 1.000000e+00 : f32}
+// CHECK-NOT: hip.{{transpose|mul|matmul|miopen.softmax}}
+// CHECK: return
+func.func @runtime_factor_seq_major(%ctx: !hip.context, %q: tensor<1x6x2x8xf16>,
+                                    %k: tensor<1x5x2x8xf16>,
+                                    %v: tensor<1x5x2x8xf16>,
+                                    %c: tensor<f16>)
+    -> tensor<1x6x2x8xf16> {
+  %e0 = tensor.empty() : tensor<1x2x6x8xf16>
+  %qt = hip.transpose(%ctx) ins(%q : tensor<1x6x2x8xf16>)
+      outs(%e0 : tensor<1x2x6x8xf16>) {perm = [0, 2, 1, 3]} : tensor<1x2x6x8xf16>
+  %e1 = tensor.empty() : tensor<1x2x6x8xf16>
+  %qs = hip.mul(%ctx) ins(%qt, %c : tensor<1x2x6x8xf16>, tensor<f16>)
+      outs(%e1 : tensor<1x2x6x8xf16>) -> tensor<1x2x6x8xf16>
+  %e2 = tensor.empty() : tensor<1x2x8x5xf16>
+  %kt = hip.transpose(%ctx) ins(%k : tensor<1x5x2x8xf16>)
+      outs(%e2 : tensor<1x2x8x5xf16>) {perm = [0, 2, 3, 1]} : tensor<1x2x8x5xf16>
+  %e3 = tensor.empty() : tensor<1x2x8x5xf16>
+  %ks = hip.mul(%ctx) ins(%kt, %c : tensor<1x2x8x5xf16>, tensor<f16>)
+      outs(%e3 : tensor<1x2x8x5xf16>) -> tensor<1x2x8x5xf16>
+  %e4 = tensor.empty() : tensor<1x2x5x8xf16>
+  %vt = hip.transpose(%ctx) ins(%v : tensor<1x5x2x8xf16>)
+      outs(%e4 : tensor<1x2x5x8xf16>) {perm = [0, 2, 1, 3]} : tensor<1x2x5x8xf16>
+  %es = tensor.empty() : tensor<1x2x6x5xf16>
+  %s = hip.matmul(%ctx) ins(%qs, %ks : tensor<1x2x6x8xf16>, tensor<1x2x8x5xf16>)
+      outs(%es : tensor<1x2x6x5xf16>) : tensor<1x2x6x5xf16>
+  %ep = tensor.empty() : tensor<1x2x6x5xf16>
+  %p = hip.miopen.softmax(%ctx) ins(%s : tensor<1x2x6x5xf16>)
+      outs(%ep : tensor<1x2x6x5xf16>) -> tensor<1x2x6x5xf16>
+  %eo = tensor.empty() : tensor<1x2x6x8xf16>
+  %o = hip.matmul(%ctx) ins(%p, %vt : tensor<1x2x6x5xf16>, tensor<1x2x5x8xf16>)
+      outs(%eo : tensor<1x2x6x8xf16>) : tensor<1x2x6x8xf16>
+  %et = tensor.empty() : tensor<1x6x2x8xf16>
+  %ot = hip.transpose(%ctx) ins(%o : tensor<1x2x6x8xf16>)
+      outs(%et : tensor<1x6x2x8xf16>) {perm = [0, 2, 1, 3]} : tensor<1x6x2x8xf16>
+  return %ot : tensor<1x6x2x8xf16>
+}
+
+// -----
+
+// The scaled K^T has another reader, which keeps it.
+// CHECK-LABEL: func.func @shared_scaled_key
+// CHECK-SAME: (%[[CTX:.*]]: !hip.context, %[[Q:.*]]: tensor<1x2x6x8xf16>, %[[K:.*]]: tensor<1x2x5x8xf16>, %[[V:.*]]: tensor<1x2x5x8xf16>, %[[C:.*]]: tensor<1xf16>)
+// CHECK-DAG: %[[KT:.*]] = hip.transpose(%[[CTX]]) ins(%[[K]] : {{.*}}) outs({{.*}}) {perm = [0, 1, 3, 2]}
+// CHECK-DAG: %[[SHARED:.*]] = hip.mul(%[[CTX]]) ins(%[[KT]], %[[C]] :
+// CHECK-DAG: %[[KS:.*]] = hip.mul(%[[CTX]]) ins(%[[K]], %[[C]] :
+// CHECK: hip.multi_head_attention(%[[CTX]]) ins(%[[Q]], %[[KS]], %[[V]] :
+// CHECK-NOT: hip.miopen.softmax
+// CHECK: return %{{.*}}, %[[SHARED]]
+func.func @shared_scaled_key(%ctx: !hip.context, %q: tensor<1x2x6x8xf16>,
+                             %k: tensor<1x2x5x8xf16>, %v: tensor<1x2x5x8xf16>,
+                             %c: tensor<1xf16>)
+    -> (tensor<1x6x2x8xf16>, tensor<1x2x8x5xf16>) {
+  %e0 = tensor.empty() : tensor<1x2x8x5xf16>
+  %kt = hip.transpose(%ctx) ins(%k : tensor<1x2x5x8xf16>)
+      outs(%e0 : tensor<1x2x8x5xf16>) {perm = [0, 1, 3, 2]} : tensor<1x2x8x5xf16>
+  %e1 = tensor.empty() : tensor<1x2x8x5xf16>
+  %ks = hip.mul(%ctx) ins(%kt, %c : tensor<1x2x8x5xf16>, tensor<1xf16>)
+      outs(%e1 : tensor<1x2x8x5xf16>) -> tensor<1x2x8x5xf16>
+  %es = tensor.empty() : tensor<1x2x6x5xf16>
+  %s = hip.matmul(%ctx) ins(%q, %ks : tensor<1x2x6x8xf16>, tensor<1x2x8x5xf16>)
+      outs(%es : tensor<1x2x6x5xf16>) : tensor<1x2x6x5xf16>
+  %ep = tensor.empty() : tensor<1x2x6x5xf16>
+  %p = hip.miopen.softmax(%ctx) ins(%s : tensor<1x2x6x5xf16>)
+      outs(%ep : tensor<1x2x6x5xf16>) -> tensor<1x2x6x5xf16>
+  %eo = tensor.empty() : tensor<1x2x6x8xf16>
+  %o = hip.matmul(%ctx) ins(%p, %v : tensor<1x2x6x5xf16>, tensor<1x2x5x8xf16>)
+      outs(%eo : tensor<1x2x6x8xf16>) : tensor<1x2x6x8xf16>
+  %et = tensor.empty() : tensor<1x6x2x8xf16>
+  %ot = hip.transpose(%ctx) ins(%o : tensor<1x2x6x8xf16>)
+      outs(%et : tensor<1x6x2x8xf16>) {perm = [0, 2, 1, 3]} : tensor<1x6x2x8xf16>
+  return %ot, %ks : tensor<1x6x2x8xf16>, tensor<1x2x8x5xf16>
+}
+
+// -----
+
+// One factor per key does not commute with the transpose.
+// CHECK-LABEL: func.func @per_key_factor
+// CHECK-NOT: hip.multi_head_attention
+// CHECK: hip.miopen.softmax
+// CHECK-NOT: hip.multi_head_attention
+func.func @per_key_factor(%ctx: !hip.context, %q: tensor<1x2x6x8xf16>,
+                          %k: tensor<1x2x5x8xf16>, %v: tensor<1x2x5x8xf16>,
+                          %c: tensor<5xf16>)
+    -> tensor<1x6x2x8xf16> {
+  %e0 = tensor.empty() : tensor<1x2x8x5xf16>
+  %kt = hip.transpose(%ctx) ins(%k : tensor<1x2x5x8xf16>)
+      outs(%e0 : tensor<1x2x8x5xf16>) {perm = [0, 1, 3, 2]} : tensor<1x2x8x5xf16>
+  %e1 = tensor.empty() : tensor<1x2x8x5xf16>
+  %ks = hip.mul(%ctx) ins(%kt, %c : tensor<1x2x8x5xf16>, tensor<5xf16>)
+      outs(%e1 : tensor<1x2x8x5xf16>) -> tensor<1x2x8x5xf16>
+  %es = tensor.empty() : tensor<1x2x6x5xf16>
+  %s = hip.matmul(%ctx) ins(%q, %ks : tensor<1x2x6x8xf16>, tensor<1x2x8x5xf16>)
+      outs(%es : tensor<1x2x6x5xf16>) : tensor<1x2x6x5xf16>
+  %ep = tensor.empty() : tensor<1x2x6x5xf16>
+  %p = hip.miopen.softmax(%ctx) ins(%s : tensor<1x2x6x5xf16>)
+      outs(%ep : tensor<1x2x6x5xf16>) -> tensor<1x2x6x5xf16>
+  %eo = tensor.empty() : tensor<1x2x6x8xf16>
+  %o = hip.matmul(%ctx) ins(%p, %v : tensor<1x2x6x5xf16>, tensor<1x2x5x8xf16>)
+      outs(%eo : tensor<1x2x6x8xf16>) : tensor<1x2x6x8xf16>
+  %et = tensor.empty() : tensor<1x6x2x8xf16>
+  %ot = hip.transpose(%ctx) ins(%o : tensor<1x2x6x8xf16>)
+      outs(%et : tensor<1x6x2x8xf16>) {perm = [0, 2, 1, 3]} : tensor<1x6x2x8xf16>
+  return %ot : tensor<1x6x2x8xf16>
+}
+
+// -----
+
+// A factor on V scales the output, whether it is a constant or not.
+// CHECK-LABEL: func.func @runtime_factor_on_value
+// CHECK-NOT: hip.multi_head_attention
+// CHECK: hip.miopen.softmax
+// CHECK-NOT: hip.multi_head_attention
+func.func @runtime_factor_on_value(%ctx: !hip.context, %q: tensor<1x2x6x8xf16>,
+                                   %k: tensor<1x2x5x8xf16>,
+                                   %v: tensor<1x5x2x8xf16>,
+                                   %c: tensor<1xf16>)
+    -> tensor<1x6x2x8xf16> {
+  %e0 = tensor.empty() : tensor<1x2x8x5xf16>
+  %kt = hip.transpose(%ctx) ins(%k : tensor<1x2x5x8xf16>)
+      outs(%e0 : tensor<1x2x8x5xf16>) {perm = [0, 1, 3, 2]} : tensor<1x2x8x5xf16>
+  %e1 = tensor.empty() : tensor<1x2x5x8xf16>
+  %vt = hip.transpose(%ctx) ins(%v : tensor<1x5x2x8xf16>)
+      outs(%e1 : tensor<1x2x5x8xf16>) {perm = [0, 2, 1, 3]} : tensor<1x2x5x8xf16>
+  %e2 = tensor.empty() : tensor<1x2x5x8xf16>
+  %vs = hip.mul(%ctx) ins(%vt, %c : tensor<1x2x5x8xf16>, tensor<1xf16>)
+      outs(%e2 : tensor<1x2x5x8xf16>) -> tensor<1x2x5x8xf16>
+  %es = tensor.empty() : tensor<1x2x6x5xf16>
+  %s = hip.matmul(%ctx) ins(%q, %kt : tensor<1x2x6x8xf16>, tensor<1x2x8x5xf16>)
+      outs(%es : tensor<1x2x6x5xf16>) : tensor<1x2x6x5xf16>
+  %ep = tensor.empty() : tensor<1x2x6x5xf16>
+  %p = hip.miopen.softmax(%ctx) ins(%s : tensor<1x2x6x5xf16>)
+      outs(%ep : tensor<1x2x6x5xf16>) -> tensor<1x2x6x5xf16>
+  %eo = tensor.empty() : tensor<1x2x6x8xf16>
+  %o = hip.matmul(%ctx) ins(%p, %vs : tensor<1x2x6x5xf16>, tensor<1x2x5x8xf16>)
+      outs(%eo : tensor<1x2x6x8xf16>) : tensor<1x2x6x8xf16>
+  %et = tensor.empty() : tensor<1x6x2x8xf16>
+  %ot = hip.transpose(%ctx) ins(%o : tensor<1x2x6x8xf16>)
+      outs(%et : tensor<1x6x2x8xf16>) {perm = [0, 2, 1, 3]} : tensor<1x6x2x8xf16>
+  return %ot : tensor<1x6x2x8xf16>
+}

@@ -1833,6 +1833,14 @@ HIP_KERNEL_API int hip_mha_flash_prefill_bsnd_kv(
     void* stream, const void* Q, const void* K, const void* V, void* O,
     int B, int N, int sq, int skv, int d, float scale);
 
+/* hip_mha_flash_prefill_bnsd: hip_mha_flash_prefill_bsnd on Q, K and V that
+ * are all [B, N, S, d], as in a graph that works on them per head (a norm or a
+ * RoPE after the head split); O stays [B, sq, N, d]. Same limits and return
+ * values. */
+HIP_KERNEL_API int hip_mha_flash_prefill_bnsd(
+    void* stream, const void* Q, const void* K, const void* V, void* O,
+    int B, int N, int sq, int skv, int d, float scale);
+
 /* hip_mha_add_bias: dst[r, c] = src[r, c] + bias[c] for a row-major fp16
  * [rows, hidden] tensor (the MultiHeadAttention input-projection bias, one
  * q / k / v slice per call). Returns 0 on success, -1 on launch failure. */
