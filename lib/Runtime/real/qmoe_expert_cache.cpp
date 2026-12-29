@@ -151,11 +151,13 @@ size_t availablePhysicalMemoryBytes() {
   return 0;
 }
 
-// Bytes an integrated GPU's shared segment can still take after
-// kReserveBytes; INT64_MAX when the segment is not checked.
+// Bytes an integrated GPU's shared segment can still take after kReserveBytes
+// and the pending pool bytes; INT64_MAX when the segment is not checked.
 int64_t sharedRoom(RuntimeState *state) {
+  const int64_t pending =
+      static_cast<int64_t>(hipdnn_ep_state_pending_pool_bytes(state));
   const int64_t headroom = hipdnn_ep_state_igpu_shared_headroom(state);
-  return headroom < 0 ? INT64_MAX : headroom - kReserveBytes;
+  return headroom < 0 ? INT64_MAX : headroom - kReserveBytes - pending;
 }
 
 // Bytes of pinned host memory for the expert tables of nodes served by the
@@ -163,7 +165,7 @@ int64_t sharedRoom(RuntimeState *state) {
 // turns it off; otherwise it is the available physical memory, measured after
 // the slot pools are allocated, minus the larger of 4 GiB and a quarter of
 // physical memory. On an integrated GPU it is capped at what the shared
-// segment can still take, minus kReserveBytes.
+// segment can still take, minus kReserveBytes and the pending pool bytes.
 int64_t ddrBudget(RuntimeState *state) {
   const char *v =
       hipdnn_ep_runtime_get_provider_option(state, "qmoe_expert_ddr_budget_mb");
@@ -766,6 +768,10 @@ Cache *createCache(RuntimeState *state, const int64_t constants[kSegments],
   const int64_t all = num_nodes * num_experts;
   const size_t resident_bytes =
       bytesForSlots(num_experts, c->seg_bytes) * static_cast<size_t>(num_nodes);
+  const int64_t min_pool =
+      static_cast<int64_t>(bytesForSlots(num_experts, c->seg_bytes));
+  const int64_t pending =
+      static_cast<int64_t>(hipdnn_ep_state_pending_pool_bytes(state));
   const int64_t configured = optionBytes(state, "qmoe_expert_gpu_budget_mb");
   const bool retry_resident = state->qmoe_expert_cache_resident_oom;
   int64_t budget = configured;
@@ -806,14 +812,15 @@ Cache *createCache(RuntimeState *state, const int64_t constants[kSegments],
       budget = static_cast<int64_t>(probed) - kReserveBytes;
       probed_budget = true;
     }
+    // The declared bounds can be far above the real pool sizes, so they never
+    // take the last minimal pool.
+    budget = std::max(budget - pending, std::min(budget, min_pool));
     if (configured > 0)
       budget = std::min(budget, configured);
   }
   // Leave kReserveBytes of the process budget for later transients unless that
   // would leave too little for even one minimal pool; reclaim covers the rest.
   const int64_t headroom = budgetHeadroom();
-  const int64_t min_pool =
-      static_cast<int64_t>(bytesForSlots(num_experts, c->seg_bytes));
   budget = std::min(budget, headroom - kReserveBytes >= min_pool
                                 ? headroom - kReserveBytes
                                 : headroom);
@@ -906,12 +913,13 @@ Cache *createCache(RuntimeState *state, const int64_t constants[kSegments],
     // resident experts, and nothing else tells the user which one ran.
     fprintf(stderr,
             "[QMoE offload] warning: expert tables need %zu bytes but %lld "
-            "bytes are available; serving %lld experts from %lld slots in "
-            "%lld pools; %lld of %lld nodes keep their tables in %zu bytes "
-            "of pinned host memory, pinned in the background\n",
+            "bytes are available, %lld pending for pools; serving %lld experts "
+            "from %lld slots in %lld pools; %lld of %lld nodes keep their "
+            "tables in %zu bytes of pinned host memory, pinned in the "
+            "background\n",
             resident_bytes, (long long)std::max<int64_t>(budget, 0),
-            (long long)all, (long long)total, (long long)n_pools,
-            (long long)c->host_nodes, (long long)num_nodes,
+            (long long)pending, (long long)all, (long long)total,
+            (long long)n_pools, (long long)c->host_nodes, (long long)num_nodes,
             static_cast<size_t>(c->host_nodes) * c->host_table_bytes);
   }
 
