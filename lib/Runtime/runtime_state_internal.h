@@ -468,7 +468,22 @@ struct RuntimeState {
   // fly. Same growth and lifetime policy as la_mixed_scratch.
   void *la_gate_scratch;
   size_t la_gate_scratch_size;
+
+  // Set by the first hipdnn_ep_state_igpu_shared_headroom. igpu_shared_bytes
+  // stays 0 unless the device is an integrated GPU under Windows, and
+  // igpu_usage_query is its open query on the segment's usage.
+  bool igpu_probed;
+  size_t igpu_shared_bytes;
+  void *igpu_usage_query;
 };
+
+// Bytes the shared system memory segment of the state's device can still take
+// when it is an integrated GPU under Windows; -1 otherwise. That segment holds
+// pinned host memory and the device allocations past the carve-out, and
+// filling it fails kernels and copies with hipErrorLaunchFailure instead of
+// failing the allocation. The first call probes the device and must not race
+// with another call.
+int64_t hipdnn_ep_state_igpu_shared_headroom(RuntimeState *state);
 
 // Every session-owned device transient (pools, workspace, op scratch) must be
 // allocated and freed through these, never with raw hipMalloc/hipFree, so it

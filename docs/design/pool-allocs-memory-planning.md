@@ -369,7 +369,23 @@ stay allocated until `hipdnn_ep_state_cleanup`. Slot pools can shrink: when
 `hipdnn_ep_state_device_alloc` or `hipdnn_ep_state_reserve_device_bytes` fails,
 the cache frees the largest slot pool that the running QMoE does not use, the
 request is retried, and the pool is rebuilt smaller the next time one of its
-QMoEs runs.
+QMoEs runs. On an integrated GPU under Windows, pinned host memory and device
+allocations past the carve-out share the adapter's shared system memory
+segment, and filling it fails kernels and copies with
+`hipErrorLaunchFailure` instead of failing the allocation. There, a state with
+a slot cache also treats a charge as refused when it would leave less than
+512 MiB of that segment, and reclaims the whole shortfall so the rebuilt pool
+leaves that margin free. A reclaimed pool only makes room there once the
+segment's measured usage drops; when no pool is left to free, a required
+charge may use the margin and fails only when the segment cannot hold it. A
+reclaim there also stops the background pinning of expert tables.
+Freeing one pool may not lower it, because the pool was in the carve-out
+or because HIP keeps it cached until the next one is freed, so one request can
+reclaim several pools. The last planned pools go first, since the carve-out
+fills before the shared segment. A freed pool is rebuilt only as large as the
+measured headroom allows after leaving 1 GiB;
+otherwise its nodes move to another pool. The first offloaded QMoE call
+allocates its workspace before the cache sizes itself from free device memory.
 
 Required runtime allocations can also reclaim idle slot pools from other
 sessions on the same device. Requests larger than the entire process budget
