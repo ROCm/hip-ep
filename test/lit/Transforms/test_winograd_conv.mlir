@@ -153,6 +153,9 @@ func.func @two_users(%ctx: !hip.context, %x: tensor<1x48x32x32xf16>)
 
 // -----
 
+// DEFAULT-LABEL: func.func @stride2
+// DEFAULT-NOT: hip.winograd_conv
+// DEFAULT: hip.conv(
 // CHECK-LABEL: func.func @stride2
 // CHECK-NOT: hip.winograd_conv
 // CHECK: hip.conv
@@ -169,6 +172,9 @@ func.func @stride2(%ctx: !hip.context, %x: tensor<1x48x32x32xf16>)
 
 // -----
 
+// DEFAULT-LABEL: func.func @f32
+// DEFAULT-NOT: hip.winograd_conv
+// DEFAULT: hip.conv(
 // CHECK-LABEL: func.func @f32
 // CHECK-NOT: hip.winograd_conv
 // CHECK: hip.conv

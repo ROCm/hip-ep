@@ -14,6 +14,10 @@
 // RUN: hip-mlir-opt %s --onnx-to-hip-pipeline \
 // RUN:     --mlir-print-ir-before=hip-externalize-constants 2>&1 \
 // RUN:   | FileCheck %s --check-prefix=OFF --implicit-check-not=hip.winograd_conv
+// RUN: hip-mlir-opt %s --onnx-to-hip-pipeline="winograd=true" \
+// RUN:   | FileCheck %s --check-prefix=POOL
+// RUN: hip-mlir-opt %s --onnx-to-hip-pipeline="winograd=true" --hip-to-llvm-pipeline \
+// RUN:   | FileCheck %s --check-prefix=LLVM
 
 // The default flow's Winograd (OnnxToHipPipelineOptions::winograd, set by
 // HIPDNN_EP_WINOGRAD=1): hip-default-winograd-conv runs in the ONNX-to-HIP tail after
@@ -32,11 +36,21 @@
 // ON-LABEL: IR Dump Before ExternalizeConstantsPass
 // ON: hip.winograd_conv(
 // ON-DAG: fold_at_end = true
+// ON-DAG: input_guard_bytes = 16 : i64
 // ON-DAG: shape_class = true
 // ON-DAG: waves = 4 : i64
 
 // OFF-LABEL: IR Dump Before ExternalizeConstantsPass
 // OFF: hip.conv(
+
+// The function argument has no guard space. Only its pooled copy is safe
+// for the Winograd launch.
+// POOL: %[[POOL:.*]] = hip.get_pool
+// POOL: %[[COPY:.*]] = memref.view %[[POOL]]{{.*}} to memref<1x16x8x8xf16>
+// POOL: memref.copy %{{.*}}, %[[COPY]]
+// POOL: hip.winograd_conv(%{{.*}}) ins(%[[COPY]],
+// LLVM: llvm.call @hipdnn_ep_get_pool_base
+// LLVM: llvm.call @wrap_winograd_conv
 module {
   func.func @main_graph(%x: tensor<1x16x8x8xf16>) -> tensor<1x16x8x8xf16> {
     %weights = "onnx.Constant"() {value = dense<0.5> : tensor<16x16x3x3xf16>}

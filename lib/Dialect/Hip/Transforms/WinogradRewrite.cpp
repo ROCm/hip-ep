@@ -36,6 +36,9 @@ bool isCandidate(ConvOp conv) {
       !weights.hasStaticShape() || !output.hasStaticShape() ||
       input.getRank() != 4 || weights.getRank() != 4)
     return false;
+  // The launcher requires positive N, C, H and W even with the gate off.
+  if (llvm::is_contained(input.getShape(), 0))
+    return false;
   if (!input.getElementType().isF16() || !weights.getElementType().isF16() ||
       !output.getElementType().isF16())
     return false;

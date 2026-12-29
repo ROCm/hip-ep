@@ -203,6 +203,58 @@ func.func @channels_1024(%ctx: !hip.context, %x: tensor<1x1024x8x8xf16>)
 
 // -----
 
+// NONE-LABEL: func.func @slice_input
+// NONE-NOT: hip.winograd_conv
+// NONE: hip.conv(
+func.func @slice_input(%ctx: !hip.context, %x: tensor<1x32x8x8xf16>)
+    -> tensor<1x16x8x8xf16> {
+  %s = tensor.extract_slice %x[0, 8, 0, 0] [1, 16, 8, 8] [1, 1, 1, 1] : tensor<1x32x8x8xf16> to tensor<1x16x8x8xf16>
+  %w = hip.constant {value = dense<0.5> : tensor<16x16x3x3xf16>} : tensor<16x16x3x3xf16>
+  %i = tensor.empty() : tensor<1x16x8x8xf16>
+  %c = hip.conv(%ctx) ins(%s, %w : tensor<1x16x8x8xf16>,
+      tensor<16x16x3x3xf16>) outs(%i : tensor<1x16x8x8xf16>)
+      {kernel_shape = [3, 3], strides = [1, 1], pads = [1, 1, 1, 1],
+       dilations = [1, 1], group = 1 : i64} : tensor<1x16x8x8xf16>
+  return %c : tensor<1x16x8x8xf16>
+}
+
+// -----
+
+// NONE-LABEL: func.func @grouped
+// NONE-NOT: hip.winograd_conv
+// NONE: hip.conv(
+func.func @grouped(%ctx: !hip.context, %x: tensor<1x32x8x8xf16>)
+    -> tensor<1x16x8x8xf16> {
+  %w = hip.constant {value = dense<0.5> : tensor<16x16x3x3xf16>} : tensor<16x16x3x3xf16>
+  %i = tensor.empty() : tensor<1x16x8x8xf16>
+  %c = hip.conv(%ctx) ins(%x, %w : tensor<1x32x8x8xf16>,
+      tensor<16x16x3x3xf16>) outs(%i : tensor<1x16x8x8xf16>)
+      {kernel_shape = [3, 3], strides = [1, 1], pads = [1, 1, 1, 1],
+       dilations = [1, 1], group = 2 : i64} : tensor<1x16x8x8xf16>
+  return %c : tensor<1x16x8x8xf16>
+}
+
+// -----
+
+// DEFGATE-LABEL: func.func @empty_batch
+// DEFGATE-NOT: hip.winograd_conv
+// DEFGATE: hip.conv(
+// NONE-LABEL: func.func @empty_batch
+// NONE-NOT: hip.winograd_conv
+// NONE: hip.conv(
+func.func @empty_batch(%ctx: !hip.context, %x: tensor<0x16x8x8xf16>)
+    -> tensor<0x16x8x8xf16> {
+  %w = hip.constant {value = dense<0.5> : tensor<16x16x3x3xf16>} : tensor<16x16x3x3xf16>
+  %i = tensor.empty() : tensor<0x16x8x8xf16>
+  %c = hip.conv(%ctx) ins(%x, %w : tensor<0x16x8x8xf16>,
+      tensor<16x16x3x3xf16>) outs(%i : tensor<0x16x8x8xf16>)
+      {kernel_shape = [3, 3], strides = [1, 1], pads = [1, 1, 1, 1],
+       dilations = [1, 1], group = 1 : i64} : tensor<0x16x8x8xf16>
+  return %c : tensor<0x16x8x8xf16>
+}
+
+// -----
+
 // 1280 -> 512 channels at 8x8 (16 tiles): the output channel count is under
 // 1024, so the default flow's gate rewrites it.
 // DEFGATE-LABEL: func.func @channels_1280_512

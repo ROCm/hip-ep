@@ -215,7 +215,7 @@ the signed 32-bit byte range (`24 * K * C + 16` bytes).
 
 ## Eligibility, gate and rule
 
-A conv qualifies when it is fp16, NCHW, rank 4 with static shapes, a 3x3 filter
+A conv qualifies when it is fp16, NCHW, rank 4 with static, nonempty shapes, a 3x3 filter
 that is a model constant, stride 1, dilation 1, padding 1 on every side and
 group 1, in the function's entry block, with 32-bit addressable input, output
 and filter store. It stays on rocMLIR when its input is an upsample,
@@ -361,7 +361,8 @@ No switch forces an instance; the tests reach each one through the shape.
   On the rocMLIR path, the module runs unless `HIPDNN_EP_WINOGRAD` is
   explicitly off. On the default path, it requires Winograd to be explicitly
   enabled (e.g. `HIPDNN_EP_WINOGRAD=1`) and also tests a materialized Resize
-  input. A case that needs a Winograd conv skips when the compiled IR has
+  input and convolutions feeding Split or Slice. A case that needs a Winograd
+  conv skips when the compiled IR has
   none (a GPU without the kernels), and fails instead when the variable is
   set on or `ROCK_ARCH` names gfx1151.
 - LIT: `--hip-winograd-conv=fuse-residual=false` leaves the residual tail as

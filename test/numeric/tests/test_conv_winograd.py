@@ -403,6 +403,41 @@ def _make_resize_model(n, in_c, out_c, h, w, seed=23):
     return make_model_from_nodes(nodes, [x], [y], initializers=inits)
 
 
+class TestConvWinogradSlicedOutput:
+    @pytest.mark.parametrize("consumer", ["Split", "Slice"])
+    def test_sliced_output(
+        self, winograd_rocmlir, model_runner, monkeypatch, tmp_path, consumer
+    ):
+        if winograd_rocmlir:
+            pytest.skip("rocMLIR keeps slice-only convolutions for sibling groups")
+        model = _make_model(1, 64, 64, 32, 32, True, "none")
+        graph = model.graph
+        del graph.output[:]
+        if consumer == "Split":
+            outputs = ["left", "right"]
+            graph.node.append(helper.make_node("Split", ["y"], outputs, axis=1))
+        else:
+            outputs = ["half"]
+            for name, value in [("start", 0), ("end", 32), ("axis", 1)]:
+                graph.initializer.append(
+                    numpy_helper.from_array(np.array([value], dtype=np.int64), name)
+                )
+            graph.node.append(
+                helper.make_node("Slice", ["y", "start", "end", "axis"], outputs)
+            )
+        for name in outputs:
+            graph.output.append(
+                helper.make_tensor_value_info(
+                    name, TensorProto.FLOAT16, [1, 32, 32, 32]
+                )
+            )
+        x = np.random.default_rng(42).uniform(-1, 1, (1, 64, 32, 32)).astype(np.float16)
+        actual, expected, _ = _run_expecting_one_winograd(
+            model_runner, monkeypatch, tmp_path, model, x
+        )
+        compare_outputs(actual, expected, atol=2e-2, rtol=2e-2, cos_threshold=0.999)
+
+
 # The default flow runs the resize as its own kernel and the conv as a
 # Winograd conv on its output. The rocMLIR flow has separate view-read tests.
 class TestConvWinogradResizeInput:

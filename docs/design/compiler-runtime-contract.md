@@ -147,6 +147,9 @@ demotion and adds a `+no-demote-f64` suffix (whether rocMLIR is on or off). A
 With rocMLIR off, the built-in pipeline records `hip+winograd=<gate>+fit=<fit>`
 when `HIPDNN_EP_WINOGRAD=1`, before any `+no-demote-f64` suffix. Changing
 `HIPDNN_EP_WINOGRAD_GATE` or the default rule fit requires recompilation.
+The checks for nonempty Winograd inputs and addressable filter stores do
+not change the cache identity. Regenerate existing model caches and
+EPContext models to apply these checks; cache hits skip compilation.
 
 The model cache / EPContext identity is derived from the graph alone, so the EP
 refuses to load an artifact whose recorded value differs from the current one;
