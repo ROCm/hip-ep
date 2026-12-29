@@ -13,6 +13,9 @@ position_ids as the export does, for q in [batch, heads, seq, head_dim], in
 [batch, seq, heads, head_dim] and with one head, and with tables of lower rank
 than q; cos and sin given as inputs
 cannot be proven to repeat their halves and stay as written.
+
+The form that rotates neighbours, (a, b) to (-b, a), with cos and sin that
+hold each value twice in a row, becomes an interleaved hip.rope.
 """
 
 from __future__ import annotations
@@ -283,5 +286,99 @@ class TestPartialRotaryAndScale:
         pos = np.arange(5, 5 + seq, dtype=np.int64)[None, :]
         actual, expected, ir = _run(model_runner, monkeypatch, model, [x, pos])
         assert "hip.rope" in ir, "the rotary embedding was not recognized"
+        tol = 1e-5 if dtype == np.float32 else 1e-2
+        compare_outputs(actual, expected, atol=tol, rtol=tol)
+
+
+def _pairs_model(dtype, seq, heads, d, layout, repeat):
+    """q in `layout`; two position columns, each with its own frequencies for
+    half of the head -> cos, sin with every value repeated twice in a row (a
+    Tile of a new unit axis merged into the last one) -> the two parts
+    concatenated and cast to `dtype`. `repeat` = False repeats the values
+    behind each other instead, as rotate_half would need them."""
+    tp = np_to_onnx_type(dtype)
+    quarter = d // 4
+    freq = (1.0 / (2000.0 ** (np.arange(quarter, dtype=np.float32) / quarter)))[None]
+    inits = [
+        numpy_helper.from_array(freq, "freq"),
+        numpy_helper.from_array(np.array([2], np.int64), "axis2"),
+        numpy_helper.from_array(np.array([-1], np.int64), "last"),
+        numpy_helper.from_array(np.array([1, 1], np.int64), "ones"),
+        numpy_helper.from_array(
+            np.array([1, 1, 2] if repeat else [1, 2], np.int64), "repeats"
+        ),
+        numpy_helper.from_array(np.array([seq, d // 2], np.int64), "flat"),
+        numpy_helper.from_array(
+            np.array([1, seq, 1, d] if layout == "bsnh" else [1, 1, seq, d], np.int64),
+            "tshape",
+        ),
+    ]
+    nodes = [
+        helper.make_node("Cast", ["position_ids"], ["posf"], to=TensorProto.FLOAT),
+        helper.make_node("Split", ["posf", "ones"], ["pos0", "pos1"], axis=1),
+    ]
+    for fn in ("cos", "sin"):
+        for i in (0, 1):
+            t = f"{fn}{i}"
+            nodes += [
+                helper.make_node("Mul", [f"pos{i}", "freq"], [t + "_angle"]),
+                helper.make_node(fn.capitalize(), [t + "_angle"], [t + "_once"]),
+            ]
+            if repeat:
+                nodes += [
+                    helper.make_node("Unsqueeze", [t + "_once", "axis2"], [t + "_u"]),
+                    helper.make_node("Tile", [t + "_u", "repeats"], [t + "_t"]),
+                    helper.make_node("Reshape", [t + "_t", "flat"], [t]),
+                ]
+            else:
+                nodes.append(helper.make_node("Tile", [t + "_once", "repeats"], [t]))
+        nodes += [
+            helper.make_node("Concat", [f"{fn}0", f"{fn}1"], [fn + "_w"], axis=-1),
+            helper.make_node("Cast", [fn + "_w"], [fn + "_c"], to=tp),
+            helper.make_node("Reshape", [fn + "_c", "tshape"], [fn]),
+        ]
+    shape = [1, seq, heads, d] if layout == "bsnh" else [1, heads, seq, d]
+    inits += [
+        numpy_helper.from_array(np.array([*shape[:3], d // 2, 2], np.int64), "pairs"),
+        numpy_helper.from_array(np.array(shape, np.int64), "qshape"),
+    ]
+    nodes += [
+        helper.make_node("Reshape", ["q", "pairs"], ["q5"]),
+        helper.make_node("Split", ["q5", "ones"], ["a5", "b5"], axis=-1),
+        helper.make_node("Squeeze", ["b5", "last"], ["b"]),
+        helper.make_node("Neg", ["b"], ["nb"]),
+        helper.make_node("Unsqueeze", ["nb", "last"], ["nb5"]),
+        helper.make_node("Concat", ["nb5", "a5"], ["rot5"], axis=-1),
+        helper.make_node("Reshape", ["rot5", "qshape"], ["rot"]),
+        helper.make_node("Mul", ["q", "cos"], ["qc"]),
+        helper.make_node("Mul", ["rot", "sin"], ["rs"]),
+        helper.make_node("Add", ["qc", "rs"], ["y"]),
+    ]
+    return make_model_from_nodes(
+        nodes,
+        [
+            helper.make_tensor_value_info("q", tp, shape),
+            helper.make_tensor_value_info("position_ids", TensorProto.INT64, [seq, 2]),
+        ],
+        [helper.make_tensor_value_info("y", tp, shape)],
+        initializers=inits,
+        opset=18,
+    )
+
+
+class TestRotatePairsRope:
+    @pytest.mark.parametrize("dtype", [np.float32, np.float16])
+    @pytest.mark.parametrize("layout", ["bsnh", "bnsh"])
+    @pytest.mark.parametrize("repeat", [True, False], ids=["pairs", "halves"])
+    def test_pairs(self, model_runner, monkeypatch, dtype, layout, repeat):
+        """An interleaved hip.rope when cos and sin repeat neighbours; tables
+        that repeat longer runs keep the ops, and both match ORT CPU."""
+        seq, heads, d = 40, 3, 64
+        model = _pairs_model(dtype, seq, heads, d, layout, repeat)
+        shape = [1, seq, heads, d] if layout == "bsnh" else [1, heads, seq, d]
+        q = _RNG.uniform(-2.0, 2.0, shape).astype(dtype)
+        pos = _RNG.integers(0, 64, [seq, 2], dtype=np.int64)
+        actual, expected, ir = _run(model_runner, monkeypatch, model, [q, pos])
+        assert ("hip.rope" in ir) == repeat
         tol = 1e-5 if dtype == np.float32 else 1e-2
         compare_outputs(actual, expected, atol=tol, rtol=tol)
