@@ -39,6 +39,11 @@ std::vector<UtGqaConfig> rankGqaConfigs(const UtGqaShape& shape) {
           result.push_back({1, splits[i], 32, 0, 0, 0, 0});
       }
     }
+    if (s.kv_dtype == HIP_KV_DTYPE_FP16 && (s.d == 128 || s.d == 256)) {
+      hip_gqa_decode_config_v2 configs[2];
+      const int n=hip_gqa_decode_stream_candidates(s.b,s.h,s.g,s.d,effective,s.max_splits,configs,2);
+      for(int i=0;i<n;++i)result.push_back({0,configs[i].splits,0,configs[i].hb,0,0,0,HIP_GQA_DECODE_STREAM});
+    }
   } else {
     const hipdnn_ep::GqaPrefillRequest request{
         s.d == 256 ? hipdnn_ep::GqaPrefillVariant::V8x : hipdnn_ep::GqaPrefillVariant::V6x,
@@ -47,11 +52,14 @@ std::vector<UtGqaConfig> rankGqaConfigs(const UtGqaShape& shape) {
     hip_gqa_autotune_fallback_prefill(&request, &fallback);
     result.push_back({0, 0, fallback.bkv, fallback.hb, fallback.qw, fallback.mt, fallback.nd});
     if (s.d == 256) {
-      if (s.window > 0) return {};
       PrefillV8xCfg configs[kPrefillV8xMaxCandidates];
       const int count = prefillV8xCandidates(s.d, s.h, s.g, configs);
       for (int i = 0; i < count; ++i)
         result.push_back({0, 0, configs[i].bkv, configs[i].hb, 0, 0, configs[i].nd});
+      if(s.window<=0 && s.skv>kPagedPrefillSliceKeys &&
+         gqa_prefill_slices(s.capacity>0?s.capacity:s.skv,uint64_t(s.b)*s.sq,s.h,s.d,s.window,nullptr)>1)
+        for(int i=0;i<count;++i)
+          result.push_back({0,0,configs[i].bkv,configs[i].hb,0,0,configs[i].nd,0,1});
     } else {
       PrefillV6xCfg configs[kPrefillV6xMaxCandidates];
       const int count = prefillV6xCandidates(s.d, s.h, s.g, s.window, configs);

@@ -383,6 +383,15 @@ the cache frees the largest slot pool that the running QMoE does not use, the
 request is retried, and the pool is rebuilt smaller the next time one of its
 QMoEs runs.
 
+Required runtime allocations can also reclaim idle slot pools from other
+sessions on the same device. Requests larger than the entire process budget
+fail before reclaiming pools. On OOM, the ORT HIP allocator drains its idle
+device buffers and drops optional growth headroom for large requests before
+reclaiming expert pools. MatMulNBits uses session workspace for dequantization
+when the selected kernel needs it. The transient arena, optional grouped
+MatMulNBits scratch, and GEMM and MatMulNBits tuning workspace skip reclamation.
+Reclaim leaves the pinned host tables and upload pipeline in place.
+
 The arena is released in `hipdnn_ep_state_cleanup` after every transient and
 before the constants blob.
 

@@ -12,6 +12,7 @@ inline int gqa_paged_page_shift(int size) {
   int shift=0;while((1u<<shift)!=static_cast<unsigned>(size))++shift;return shift;
 }
 struct GqaPagedArgs {
+  static constexpr bool stream_paged = true;
   const int32_t *table, *cum, *past, *post, *status;
   int page_size, columns, kv_heads;
   int page_shift=-1;
@@ -64,6 +65,8 @@ struct GqaPagedArgs {
   __device__ __forceinline__ bool phase_active() const {
     return !runtime_info || ((runtime_info->max_queries <= 1) == runtime_decode);
   }
+  __device__ __forceinline__ int stream_length(int b) const { return post[b]; }
+  __device__ __forceinline__ size_t stream_query_row(int b) const { return size_t(cum[b]); }
   __device__ __forceinline__ bool active(int b) const {
     return *status == 0 && phase_active() && cum[b + 1] > cum[b];
   }
@@ -82,12 +85,13 @@ constexpr int kPagedDecodeSplits = 64;
 // scratch; a longer table then uses proportionally longer slices.
 constexpr int kPagedPrefillSliceKeys = 8192;
 constexpr size_t kPagedPrefillPartialBudget = size_t(512) << 20;
-inline int gqa_paged_prefill_slices(const hip_paged_attention_f16_desc &d, int *slice_keys) {
+inline int gqa_prefill_slices(int64_t capacity, uint64_t tokens, int heads,
+                             int dim, int window, int *slice_keys) {
   if (slice_keys) *slice_keys = 0;
-  if (d.phase != HIP_PAGED_ATTENTION_PREFILL || d.tokens <= 0 || d.local_window_size > 0) return 1;
-  if (d.head_dim != 256 && d.head_dim != 128) return 1;
-  const int64_t capacity = int64_t(d.table_columns) * d.page_size;
-  const uint64_t per_split = uint64_t(d.tokens) * uint64_t(d.num_heads) * uint64_t(d.head_dim + 2) * sizeof(float);
+  if (!tokens || heads < 1 || window > 0 || (dim != 256 && dim != 128)) return 1;
+  const uint64_t row_bytes = uint64_t(heads) * uint64_t(dim + 2) * sizeof(float);
+  if (tokens > UINT64_MAX / row_bytes) return 1;
+  const uint64_t per_split = tokens * row_bytes;
   if (capacity <= kPagedPrefillSliceKeys || !per_split) return 1;
   const int64_t budget = int64_t(kPagedPrefillPartialBudget / per_split);
   if (budget < 2) return 1;
@@ -99,6 +103,14 @@ inline int gqa_paged_prefill_slices(const hip_paged_attention_f16_desc &d, int *
   if (splits <= 1 || splits > budget || keys > INT32_MAX) return 1;
   if (slice_keys) *slice_keys = int(keys);
   return int(splits);
+}
+inline int gqa_paged_prefill_slices(const hip_paged_attention_f16_desc &d, int *slice_keys) {
+  if (d.phase != HIP_PAGED_ATTENTION_PREFILL || d.tokens <= 0) {
+    if (slice_keys) *slice_keys = 0;
+    return 1;
+  }
+  return gqa_prefill_slices(int64_t(d.table_columns) * d.page_size, d.tokens,
+                            d.num_heads, d.head_dim, d.local_window_size, slice_keys);
 }
 // Geometry covered by the shared optimized attention math. Other upstream
 // Page geometries use the retained generic kernel inside the Page entry.

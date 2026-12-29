@@ -21,6 +21,7 @@
 
 #include <stddef.h>
 #include <stdint.h>
+#include "sparse_paged_attention_config.h"
 
 // Exports each launcher from the per-arch kernel shared library
 // (custom_kernels_<arch>.{dll,so}), which the model artifact resolves at load
@@ -424,6 +425,18 @@ HIP_KERNEL_API int hip_reduce_product(
     void* stream, const void* lhs, const void* rhs, void* output,
     const int64_t* lhs_shape, int lhs_rank, const int64_t* rhs_shape,
     int rhs_rank, int first_axis, int num_axes, int mean, int hip_dtype);
+
+/* =========================================================================
+ * Repeated FP16 normalization of 4x4 matrices
+ * =========================================================================
+ *
+ * Each matrix is laid out row-major. The kernel adds epsilon once, then
+ * performs `iterations` rounds of x /= (ReduceSum(x, axis) + epsilon), with
+ * the reduction axis alternating between rows (2) and columns (3).
+ */
+HIP_KERNEL_API int hip_sinkhorn_norm(void* stream, const void* input,
+                                     void* output, int64_t matrix_count,
+                                     int64_t iterations, uint16_t epsilon_bits);
 
 /* =========================================================================
  * Quantized elementwise (Q(DQ(A) [OP] DQ(B))), OP belongs to {+,-,*,/}
@@ -1934,6 +1947,46 @@ HIP_KERNEL_API int hip_gqa_flash_decode_configured(
     const void* key_bias,
     int key_bias_stride);
 
+// Additive configuration API. The legacy bool/LUT layout and entry retain
+// their meanings. STREAM is fp16 D128/D256 BHSD; hb divides heads per group,
+// bkv/use_wmma are zero, and lengths retain inclusive-final-index semantics.
+// Unsupported streaming features return an error; they remain supported by
+// the legacy entry. Caller owns [B,H,splits,D+2] FP32 partial workspace.
+#include "gqa_decode_config.h"
+#include "gqa_prefill_config.h"
+// Additive FP16 D256 prefill entry. Explicit unsupported configs fail.
+// Workspace is caller-owned; its size query performs no device work.
+HIP_KERNEL_API int hip_gqa_prefill_workspace_size_v2(int B,int H,int d,int sq,
+    int capacity,int window,size_t* bytes);
+HIP_KERNEL_API int hip_gqa_flash_prefill_configured_v2(void* stream,const void* Q,
+    const void* K,const void* V,void* O,void* workspace,size_t workspace_bytes,
+    int B,int H,int G,int sq,int skv,int d,int capacity,int past,float scale,
+    int window,const hip_gqa_prefill_config_v2* config,size_t config_size);
+HIP_KERNEL_API int hip_gqa_flash_prefill_online_v2(void* stream,const void* Q,
+    const void* K,const void* V,void* O,void* workspace,size_t workspace_bytes,
+    int B,int H,int G,int sq,int skv,int d,int capacity,int past,float scale,
+    int window,hip_gqa_prefill_config_v2* selected,size_t selected_size);
+HIP_KERNEL_API int hip_gqa_flash_decode_configured_v2(
+    void* stream, const void* Q, const void* K, const void* V, void* O,
+    void* partial, int B, int H, int G, int d, int skv, int capacity, int max_splits,
+    float scale, const void* lengths, int window, const void* sink, int smooth,
+    int kv_dtype, const void* k_scale, const void* v_scale, const void* key_bias,
+    int key_bias_stride, const hip_gqa_decode_config_v2* config, size_t config_size);
+
+// Additive online selection for aligned FP16 D128/D256 without sink,
+// smooth softmax, key bias or fused KV copy. Other features retain the
+// established entry. The returned config describes the actual final call;
+// lengths are inclusive final indices and capacity is the real BHSD stride.
+HIP_KERNEL_API int hip_gqa_flash_decode_online_v2(void* stream,const void* Q,
+    const void* K,const void* V,void* O,void* partial,int B,int H,int G,int d,
+    int skv,int capacity,int max_splits,float scale,const void* lengths,
+    int window,hip_gqa_decode_config_v2* selected,size_t selected_size);
+
+// Device-property catalog for the explicit FP16 streaming route. A null
+// output queries the count; capacity must hold all returned configurations.
+HIP_KERNEL_API int hip_gqa_decode_stream_candidates(int B,int H,int G,int d,
+    int effective_length,int max_splits,hip_gqa_decode_config_v2* output,int capacity);
+
 // Flash decode (sq=1, fp16, scalar split-K) that also performs the
 // separate-buffer KV concat: reads past K/V [B, G, past_seq, d] plus the new
 // token [B, 1, G, d], writes present [B, G, present_seq, d] positions
@@ -3094,6 +3147,26 @@ HIP_KERNEL_API int hip_rms_norm(
     int scale_dtype,
     int output_dtype);
 
+/* hip_rms_norm with the bits of the fp32 op chain it replaces (x * x,
+ * hip.reduce_mean, + epsilon, sqrt, reciprocal, x * inv): each step rounds to
+ * FP32 and the squares add in hip_reduce_mean's order. norm_size must lie
+ * strictly between the two bounds, where that order does not depend on
+ * `outer`; anything else returns -1. */
+#define HIP_RMS_NORM_STEPS_MIN_EXCLUSIVE 32
+#define HIP_RMS_NORM_STEPS_MAX_EXCLUSIVE 8192
+HIP_KERNEL_API int hip_rms_norm_steps(
+    void* stream,
+    const void* input,
+    const void* scale,
+    void* output,
+    int64_t outer,
+    int64_t norm_size,
+    int64_t scale_rows,
+    float epsilon,
+    int input_dtype,
+    int scale_dtype,
+    int output_dtype);
+
 /* =========================================================================
  * Gated RMS Normalization (com.microsoft GatedRMSNorm)
  * =========================================================================
@@ -3339,17 +3412,16 @@ HIP_KERNEL_API int hip_skip_rms_norm(
     int hip_dtype);
 
 /* hip_skip_rms_norm with a dtype per tensor (bias shares skip's). Besides the
- * all-equal case, which forwards to hip_skip_rms_norm unless round_sum is
- * set, the supported combinations are
+ * all-equal case, which forwards to hip_skip_rms_norm, the supported
+ * combinations are
  *   - input FLOAT32, skip/gamma/output FLOAT16, sum FLOAT32: an fp32 residual
  *     stream in an fp16 model, with the Casts on skip, gamma and output
  *     folded in;
  *   - input/skip/output/sum FLOAT16, gamma FLOAT32: an fp16 residual stream
  *     normalized with an fp32 scale.
  * Pass sum_dtype = input_dtype when input_skip_bias_sum is null. A non-zero
- * round_sum rounds the sum to sum_dtype before the norm reads it, which is
- * what a separate Add followed by an RMS norm computes. Returns -1 for any
- * other combination. */
+ * round_sum forwards to hip_add_rms_norm. Returns -1 for any other
+ * combination. */
 HIP_KERNEL_API int hip_skip_rms_norm_mixed(
     void* stream,
     const void* input,
@@ -3367,6 +3439,27 @@ HIP_KERNEL_API int hip_skip_rms_norm_mixed(
     int output_dtype,
     int sum_dtype,
     int round_sum);
+
+/* A separate Add followed by hip_rms_norm, in one launch and with the bits of
+ * the two: the sum is rounded to sum_dtype before the norm reads it, and the
+ * norm adds the squares in hip_rms_norm's order, not in hip_skip_rms_norm's.
+ * Arguments and dtype combinations are hip_skip_rms_norm_mixed's. */
+HIP_KERNEL_API int hip_add_rms_norm(
+    void* stream,
+    const void* input,
+    const void* skip,
+    const void* scale,
+    const void* bias,              // optional
+    void* output,
+    void* sum_out,                 // optional
+    int64_t outer,
+    int64_t norm_size,
+    float epsilon,
+    int input_dtype,
+    int skip_dtype,
+    int scale_dtype,
+    int output_dtype,
+    int sum_dtype);
 
 /* Most rows a producer quantizes for hip.matmul_nbits_group: a decode row or
  * the rows of a speculative verify call. */
@@ -3575,6 +3668,21 @@ HIP_KERNEL_API int hip_matmul_nbits(
     // by the WMMA / col-major-GEMV (M>1) paths and may be null otherwise.
     const void* pre_unpacked_zp_u8,
     const void* pre_unpacked_zp_fp16);
+
+typedef struct {
+    void* context;
+    void* (*acquire)(void* context, size_t bytes, int required);
+} HipMatmulNbitsWorkspace;
+
+// Tuning and dispatch share one dequant buffer. The callback is used only
+// during this call. Tuning can skip candidates when optional scratch is absent.
+HIP_KERNEL_API int hip_matmul_nbits_with_workspace(
+    void* stream, const void* A, const void* B, const void* scales,
+    const void* zero_points, const void* bias, void* output,
+    int64_t M, int64_t N, int64_t K, int64_t batch_count, int64_t bits,
+    int64_t block_size, int64_t element_size_bytes, int64_t zp_elem_size,
+    const void* pre_unpacked_zp_u8, const void* pre_unpacked_zp_fp16,
+    const HipMatmulNbitsWorkspace* workspace);
 
 // Bitsandbytes FP4/NF4 dequant. Writes row-major [N, K] f32.
 // quant_type 0 is FP4 and 1 is NF4. Even indices read the high nibble.
@@ -5407,6 +5515,25 @@ HIP_KERNEL_API int hip_sparse_paged_attention(
     int64_t max_blocks,
     int64_t max_selected,
     float scale);
+
+/* Explicit, validated launch tuple for native UT ranking and callers that
+ * already selected a configuration. The original entry and wrapper ABI stay
+ * unchanged. Workspace remains bounded by the original workspace-size API. */
+HIP_KERNEL_API int hip_sparse_paged_attention_configured(
+void *stream, const void *query, const void *key, const void *value,
+    const void *key_cache, const void *value_cache,
+    const int32_t *cumulative_sequence_length, const int32_t *past_seqlens,
+    const int32_t *block_table, const int32_t *selected_indices,
+    const int32_t *selected_counts, void *output, void *key_cache_out,
+    void *value_cache_out, void *workspace, size_t workspace_bytes,
+    int64_t tokens, int64_t batch, int64_t num_heads, int64_t kv_num_heads,
+    int64_t head_size, int64_t num_blocks, int64_t block_size,
+    int64_t max_blocks, int64_t max_selected, float scale,
+    const hip_sparse_paged_attention_config* config);
+HIP_KERNEL_API int hip_sparse_paged_attention_last_config(
+    hip_sparse_paged_attention_config* config);
+HIP_KERNEL_API const char* hip_sparse_paged_attention_last_source();
+
 
 // com.microsoft SparseAttentionIndexer, policy_mode=qsa, packed QK.
 // T = fp16 (element_size_bytes 2) or fp32 (4).

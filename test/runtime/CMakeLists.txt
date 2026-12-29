@@ -61,17 +61,20 @@ target_include_directories(test-qmoe-lcnu PRIVATE ${CMAKE_SOURCE_DIR}/lib/Runtim
 add_test(NAME QMoELcnuUnitTest COMMAND test-qmoe-lcnu)
 set_target_properties(test-qmoe-lcnu PROPERTIES FOLDER "runtime-tests")
 
-# Process-wide device-memory ledger. Compiled from the same source that also
-# becomes the native shim in hipdnn-ep-tls, and it needs no HIP: the ledger is
-# pure bookkeeping by design.
+# Native ledger and reclaim registry tests. Both compile without HIP.
+find_package(Threads REQUIRED)
 add_executable(test-residency-budget
     test_residency_budget.cpp
     ${CMAKE_SOURCE_DIR}/lib/Runtime/residency_budget.cpp
+    ${CMAKE_SOURCE_DIR}/lib/Runtime/qmoe_cache_registry.cpp
 )
 target_compile_features(test-residency-budget PRIVATE cxx_std_17)
 target_include_directories(test-residency-budget PRIVATE
     ${CMAKE_SOURCE_DIR}/lib/Runtime
+    ${CMAKE_SOURCE_DIR}/include
 )
+target_compile_definitions(test-residency-budget PRIVATE HIPDNN_EP_RT_NO_EXPORT)
+target_link_libraries(test-residency-budget PRIVATE Threads::Threads)
 add_test(NAME ResidencyBudgetUnitTest COMMAND test-residency-budget)
 set_target_properties(test-residency-budget PROPERTIES FOLDER "runtime-tests")
 
@@ -117,6 +120,18 @@ add_test(NAME GqaAutotuneUnitTest COMMAND test-gqa-autotune)
 set_tests_properties(GqaAutotuneUnitTest PROPERTIES
     ENVIRONMENT "HIPDNN_EP_GQA_ARCH=gfx1151")
 set_target_properties(test-gqa-autotune PROPERTIES FOLDER "runtime-tests")
+
+# The fixture is built in-process and exercises the real versioned loader.
+add_executable(test-gqa-autotune-v2
+    test_gqa_autotune_v2.cpp
+    ${CMAKE_SOURCE_DIR}/lib/Runtime/Kernels/hip/autotune/gqa/gqa_autotune.cpp)
+target_compile_features(test-gqa-autotune-v2 PRIVATE cxx_std_17)
+target_compile_definitions(test-gqa-autotune-v2 PRIVATE HIPDNN_EP_GQA_AUTOTUNE_GPU_FREE=1)
+target_include_directories(test-gqa-autotune-v2 PRIVATE
+    ${CMAKE_SOURCE_DIR}/lib/Runtime/Kernels/hip/autotune/gqa)
+target_link_libraries(test-gqa-autotune-v2 PRIVATE HipSchemasLib)
+add_test(NAME GqaAutotuneV2UnitTest COMMAND test-gqa-autotune-v2)
+set_target_properties(test-gqa-autotune-v2 PROPERTIES FOLDER "runtime-tests")
 
 # wrap_gemm's offline hipBLASLt LUT, GPU-free like the GQA test: the resolver
 # that ships in custom_kernels_<arch> (hipblaslt_gemm_lut.cpp), linked with a
@@ -286,10 +301,17 @@ endforeach()
 add_test(NAME PagedAttentionRuntimeUnitTest COMMAND test-paged-attention-runtime)
 add_test(NAME FloorRuntimeUnitTest COMMAND test-floor-runtime)
 
+# Header-only Sparse Page capacity/config contracts need no GPU or HIP SDK.
+add_executable(test-sparse-paged-attention-config test_sparse_paged_attention_config.cpp)
+target_compile_features(test-sparse-paged-attention-config PRIVATE cxx_std_17)
+target_include_directories(test-sparse-paged-attention-config PRIVATE
+    ${CMAKE_SOURCE_DIR}/lib/Runtime/Kernels/include)
+add_test(NAME SparsePagedAttentionConfigUnitTest COMMAND test-sparse-paged-attention-config)
+set_target_properties(test-sparse-paged-attention-config PROPERTIES FOLDER "runtime-tests")
+
 # The KV mirror (lib/Runtime/real/kv_mirror.cpp) against CPU stand-ins for the
 # HIP calls it makes, defined by the test; kv_mirror_hip/ stands in for
 # <hip/hip_runtime.h> and <hipblaslt/hipblaslt.h>.
-find_package(Threads REQUIRED)
 add_executable(test-kv-mirror
     test_kv_mirror.cpp
     ${CMAKE_SOURCE_DIR}/lib/Runtime/real/kv_mirror.cpp)
@@ -303,6 +325,7 @@ target_include_directories(test-kv-mirror BEFORE PRIVATE
 target_link_libraries(test-kv-mirror PRIVATE Threads::Threads)
 add_test(NAME KvMirrorRuntimeUnitTest COMMAND test-kv-mirror)
 set_target_properties(test-kv-mirror PROPERTIES FOLDER "runtime-tests")
+
 
 # The K-quant, Q8_1 and token-major GQA custom kernels, on a GPU.
 if(HIPDNN_EP_BUILD_GGML AND NOT BUILD_MOCK_RUNTIME)

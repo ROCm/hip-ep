@@ -9,6 +9,8 @@
 
 #include "Engine.h"
 
+#include "BlasWarmup.h"
+
 #include "Graph.h"
 #include "Ops.h"
 
@@ -513,6 +515,7 @@ Engine::Engine(int device, const char *cacheDir) : device_(device) {
 
 Engine::~Engine() {
   stop();
+  waitForWarmups();
   if (logging() || compiles_ > 0)
     std::fprintf(
         stderr,
@@ -726,6 +729,8 @@ hipep_backend_code *Engine::find(const hipep_backend_split_desc &desc,
     return nullptr;
   }
   const std::string signature = capture::signature(graph->description);
+  // Before the split first runs, its code found ready (loaded) or not.
+  warmEncoderProducts(device_, graph->description);
   std::shared_ptr<SignatureEntry> entry = signatureEntryOf(signature);
   std::shared_ptr<DynamicCode> dynamic =
       dynamicCodeOf(capture::dynamicSignature(graph->description));
@@ -753,6 +758,7 @@ hipep_backend_code *Engine::compile(const hipep_backend_split_desc &desc,
   const std::string signature = capture::signature(graph->description);
   const std::string dynamicSignature =
       capture::dynamicSignature(graph->description);
+  warmEncoderProducts(device_, graph->description);
   std::shared_ptr<SignatureEntry> entry = signatureEntryOf(signature);
   std::shared_ptr<DynamicCode> dynamic = dynamicCodeOf(dynamicSignature);
   {
@@ -1072,7 +1078,7 @@ std::shared_ptr<Compiled> Engine::build(const Job &job,
   bool ok = true;
   try {
     CurrentDevice current(device_);
-    capture::compileSplit(captured, work.string(), dumping());
+    capture::compileSplit(captured, work.string(), dumping(), cacheDir_);
   } catch (const hip::ggml::Error &e) {
     ok = false;
     refused = true;

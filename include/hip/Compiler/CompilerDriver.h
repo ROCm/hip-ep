@@ -56,6 +56,9 @@ public:
   bool compile(llvm::StringRef input_mlir, const std::string &output_path,
                const mlir::hip::CompilationOptionsT &options,
                std::string &error_message);
+  bool compile(llvm::StringRef input_mlir, const std::string &output_path,
+               const mlir::hip::CompilationOptionsT &options,
+               std::string &error_message, llvm::StringRef boardCacheDirectory);
 
   /// Compile MLIR module to output file.
   bool compileFromModule(mlir::ModuleOp module, const std::string &output_path,
@@ -75,11 +78,13 @@ private:
   bool compileImpl(mlir::ModuleOp module, const std::string &output_path,
                    const mlir::hip::CompilationOptionsT &options,
                    std::string &error_message,
-                   llvm::raw_ostream *hipBitcode = nullptr);
+                   llvm::raw_ostream *hipBitcode = nullptr,
+                   llvm::StringRef boardCacheDirectory = {});
 
   bool runMLIRPasses(mlir::ModuleOp module,
                      const mlir::hip::CompilationOptionsT &options,
-                     std::string &error_message, bool hipInput);
+                     std::string &error_message, bool hipInput,
+                     llvm::StringRef boardCacheDirectory);
 
   std::unique_ptr<llvm::Module>
   translateToLLVMIR(mlir::ModuleOp module, llvm::LLVMContext &llvmContext,

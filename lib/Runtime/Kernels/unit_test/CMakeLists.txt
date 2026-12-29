@@ -72,6 +72,11 @@ function(add_kernel_package_ut arch executable_name source_file)
     list(APPEND ut_includes ${CMAKE_SOURCE_DIR}/lib/Runtime/Kernels/hip/autotune/paged_attention)
   endif()
 
+  if(source_file MATCHES "^dynamic_sparse_attention/")
+    list(APPEND ut_includes
+      ${CMAKE_SOURCE_DIR}/lib/Runtime/Kernels/hip/autotune/sparse_paged_attention)
+  endif()
+
   if(source_file MATCHES "^qmoe/")
     list(APPEND ut_includes ${CMAKE_SOURCE_DIR}/lib/Runtime/real ${CMAKE_SOURCE_DIR}/include
       ${CMAKE_SOURCE_DIR}/lib/Runtime/Kernels/hip/autotune/matmul_nbits)
@@ -147,6 +152,9 @@ function(add_kernel_package_ut arch executable_name source_file)
 endfunction()
 
 foreach(_arch IN LISTS HIP_ARCHITECTURES)
+  add_kernel_package_ut(${_arch}
+    hipdnn-kernel-ut-dynamic-sparse-attention-paged-xfp16-wfp16-yfp16
+    dynamic_sparse_attention/paged/Xfp16_Wfp16_Yfp16/test_dynamic_sparse_attention.cpp)
   add_kernel_package_ut(${_arch}
     hipdnn-kernel-ut-paged-attention-decode-xfp16-wfp16-yfp16
     paged_attention/decode/Xfp16_Wfp16_Yfp16/test_paged_attention.cpp)

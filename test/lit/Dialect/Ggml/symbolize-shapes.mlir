@@ -26,6 +26,7 @@
 // RUN: hip-mlir-opt %t/grid.mlir --ggml-symbolize-shapes | FileCheck %s --check-prefix=GRID
 // RUN: hip-mlir-opt %t/pooled-infer.mlir --ggml-symbolize-shapes | FileCheck %s --check-prefix=POOLED-INFER
 // RUN: hip-mlir-opt %t/pooled.mlir --ggml-symbolize-shapes | FileCheck %s --check-prefix=POOLED
+// RUN: hip-mlir-opt %t/scan-tail.mlir --ggml-symbolize-shapes | FileCheck %s --check-prefix=SCAN-TAIL
 
 //--- derive.mlir
 // The capture ran four tokens through a two-wide embedding of eight rows and
@@ -1038,5 +1039,67 @@ func.func @main_graph(%kernel: tensor<4x2x2x2xf16, #kernel> {
   %merged = "ggml.reshape"(%pooled) {ggml.value_id = 11 : i64}
     : (tensor<1x8x4x5xf32, #pooled>) -> tensor<1x1x8x20xf32, #merged>
   return %merged : tensor<1x1x8x20xf32, #merged>
+}
+}
+
+//--- scan-tail.mlir
+// A scan's packed result: its tokens' outputs, then each sequence's state.
+// The outputs' count is a product of a view's extents, named before the
+// view's extents are known; the states' view reaches the end of the result,
+// so its start is that product plus the states, less the view. Once the
+// extents are known the product is what they make, and the start is decided
+// by the request: it is not pinned at the capture's number, which would make
+// the tokens a function of the sequences.
+
+// SCAN-TAIL-DAG: #[[SCAN:layout[0-9]*]] = #ggml.layout<ne = [8*seqs + 4*token_count, 1, 1, 1], nb = [4, 32*seqs + 16*token_count, 32*seqs + 16*token_count, 32*seqs + 16*token_count], offset = 0>
+// SCAN-TAIL-DAG: #[[STATES:layout[0-9]*]] = #ggml.layout<ne = [8, 1, 1, 1], nb = [4, 32, 32, 32], offset = 32*seqs + 16*token_count + -32>
+
+// SCAN-TAIL-LABEL: func.func @main_graph(
+// SCAN-TAIL: ggml.ssm_scan
+// SCAN-TAIL-SAME: -> tensor<1x1x1x?xf32, #[[SCAN]]>
+// SCAN-TAIL: ggml.view
+// SCAN-TAIL-SAME: -> tensor<1x1x1x8xf32, #[[STATES]]>
+
+#state = #ggml.layout<ne = [2, 2, 2, 1], nb = [4, 8, 16, 32], offset = 0>
+#xflat = #ggml.layout<ne = [6, 4, 1, 1], nb = [4, 24, 96, 96], offset = 0>
+#x = #ggml.layout<ne = [2, 2, 4, 1], nb = [4, 8, 24, 96], offset = 0>
+#dt = #ggml.layout<ne = [2, 4, 1, 1], nb = [4, 8, 32, 32], offset = 0>
+#a = #ggml.layout<ne = [1, 2, 1, 1], nb = [4, 4, 8, 8], offset = 0>
+#bc = #ggml.layout<ne = [2, 1, 4, 1], nb = [4, 8, 8, 32], offset = 0>
+#ids = #ggml.layout<ne = [1, 1, 1, 1], nb = [4, 4, 4, 4], offset = 0>
+#scan = #ggml.layout<ne = [24, 1, 1, 1], nb = [4, 96, 96, 96], offset = 0>
+#states = #ggml.layout<ne = [8, 1, 1, 1], nb = [4, 32, 32, 32], offset = 64>
+
+module attributes {ggml.symbols = [{name = "token_count", type = "index",
+    minimum = 1 : i64, maximum = 512 : i64,
+    inputs = [{input = "xflat", dimension = 1 : i64, scale = 1 : i64},
+              {input = "dt", dimension = 1 : i64, scale = 1 : i64},
+              {input = "b", dimension = 2 : i64, scale = 1 : i64},
+              {input = "c", dimension = 2 : i64, scale = 1 : i64}]},
+    {name = "seqs", type = "index", minimum = 1 : i64, maximum = 4 : i64,
+    inputs = [{input = "ids", dimension = 0 : i64, scale = 1 : i64}]}]} {
+func.func @main_graph(%state: tensor<1x2x2x2xf32, #state> {
+      ggml.source_name = "state", ggml.value_id = 0 : i64},
+    %xflat: tensor<1x1x4x6xf32, #xflat> {
+      ggml.source_name = "xflat", ggml.value_id = 1 : i64},
+    %dt: tensor<1x1x4x2xf32, #dt> {
+      ggml.source_name = "dt", ggml.value_id = 2 : i64},
+    %a: tensor<1x1x2x1xf32, #a> {
+      ggml.source_name = "a", ggml.value_id = 3 : i64},
+    %b: tensor<1x4x1x2xf32, #bc> {
+      ggml.source_name = "b", ggml.value_id = 4 : i64},
+    %c: tensor<1x4x1x2xf32, #bc> {
+      ggml.source_name = "c", ggml.value_id = 5 : i64},
+    %ids: tensor<1x1x1x1xi32, #ids> {
+      ggml.source_name = "ids", ggml.value_id = 6 : i64})
+    -> (tensor<1x1x1x8xf32, #states>) {
+  %x = "ggml.view"(%xflat) {
+    ggml.value_id = 7 : i64
+  } : (tensor<1x1x4x6xf32, #xflat>) -> tensor<1x4x2x2xf32, #x>
+  %scan = ggml.ssm_scan %state, %x, %dt, %a, %b, %c, %ids {ggml.value_id = 8 : i64, state_snapshot_count = 1 : i64} : (tensor<1x2x2x2xf32, #state>, tensor<1x4x2x2xf32, #x>, tensor<1x1x4x2xf32, #dt>, tensor<1x1x2x1xf32, #a>, tensor<1x4x1x2xf32, #bc>, tensor<1x4x1x2xf32, #bc>, tensor<1x1x1x1xi32, #ids>) -> tensor<1x1x1x24xf32, #scan>
+  %states = "ggml.view"(%scan) {
+    ggml.value_id = 9 : i64
+  } : (tensor<1x1x1x24xf32, #scan>) -> tensor<1x1x1x8xf32, #states>
+  return %states : tensor<1x1x1x8xf32, #states>
 }
 }

@@ -11,6 +11,8 @@
  * The ledger is process-global and never reset, so every case runs in the
  * order below and each one starts from the state the previous one left.
  */
+#include "hipdnn_ep_runtime.h"
+#include "oom_retry.h"
 #include "residency_budget.h"
 
 #include <cstdio>
@@ -71,8 +73,8 @@ static void testBudgetRejects() {
         "a charge equal to the budget fits");
   CHECK(stats().reserved == 4096, "the filling charge is accounted");
 
-  CHECK(hipdnn_ep_residency_budget_reserve(1) != 0,
-        "a charge past the budget is rejected");
+  CHECK(hipdnn_ep_residency_budget_reserve(1) == HIPDNN_EP_RESIDENCY_SHORTFALL,
+        "a charge that fits the total budget reports a temporary shortfall");
   CHECK(stats().reserved == 4096, "a rejected charge changes nothing");
   CHECK(stats().rejects == rejects_before + 1, "the rejection is counted");
 
@@ -93,11 +95,76 @@ static void testFirstBudgetWins() {
   CHECK(stats().budget == 4096, "repeating the same budget is a no-op");
 }
 
+static void testOomRetry() {
+  constexpr int oom = -1;
+  constexpr int other_error = -2;
+  size_t hints[2] = {};
+  size_t reclaims = 0;
+  size_t attempts = 0;
+  auto allocate = [&] { return ++attempts == 2 ? 0 : oom; };
+  auto reclaim = [&](size_t missing) -> size_t {
+    if (reclaims == 2)
+      return 0;
+    hints[reclaims++] = missing;
+    return 96;
+  };
+  using hipdnn_ep::retryOnOom;
+  CHECK(retryOnOom(oom, oom, 128, allocate, reclaim, false) == oom,
+        "optional allocation returns OOM without reclaim");
+  CHECK(retryOnOom(other_error, oom, 128, allocate, reclaim) == other_error,
+        "errors other than OOM do not retry");
+  CHECK(attempts == 0 && reclaims == 0,
+        "optional and non-OOM calls do no work");
+  CHECK(retryOnOom(oom, oom, 128, allocate, reclaim) == 0,
+        "allocation is retried after each successful reclaim");
+  CHECK(hints[0] == 128 && hints[1] == 32,
+        "later victims get only the shortfall");
+  CHECK(attempts == 2, "retry stops after success");
+  CHECK(retryOnOom(oom, oom, 128, allocate, reclaim) == oom && attempts == 2,
+        "retry stops if no memory was reclaimed");
+}
+
+static void testOversizedRequestPreservesCache() {
+  size_t pool_bytes = 3072;
+  CHECK(hipdnn_ep_residency_budget_reserve(pool_bytes) == 0,
+        "the existing cache holds a residency charge");
+  hipdnn_ep_qmoe_cache_register(&pool_bytes, 0, [](void *owner, size_t) {
+    auto &bytes = *static_cast<size_t *>(owner);
+    const size_t freed = bytes;
+    bytes = 0;
+    hipdnn_ep_residency_budget_release(freed);
+    return freed;
+  });
+  auto reclaim = [](size_t bytes) {
+    return hipdnn_ep_qmoe_cache_release_one(0, nullptr, bytes);
+  };
+  constexpr int shortfall = HIPDNN_EP_RESIDENCY_SHORTFALL;
+  auto reserve = [] { return hipdnn_ep_residency_budget_reserve(4097); };
+  CHECK(hipdnn_ep::retryOnOom(reserve(), shortfall, 4097, reserve, reclaim) ==
+            HIPDNN_EP_RESIDENCY_REQUEST_TOO_LARGE,
+        "a request above the entire cap is not retried");
+  CHECK(pool_bytes == 3072 && stats().reserved == 3072,
+        "the impossible request leaves the cache intact");
+
+  auto reserve_fitting = [] {
+    return hipdnn_ep_residency_budget_reserve(2048);
+  };
+  CHECK(hipdnn_ep::retryOnOom(reserve_fitting(), shortfall, 2048,
+                              reserve_fitting, reclaim) == 0,
+        "a temporary shortfall still reclaims a cache and retries");
+  CHECK(pool_bytes == 0 && stats().reserved == 2048,
+        "only the successful allocation remains charged");
+  hipdnn_ep_qmoe_cache_unregister(&pool_bytes);
+  hipdnn_ep_residency_budget_release(stats().reserved);
+}
+
 int main() {
   testUnlimitedAccounts();
   testReleaseUnderflowClamps();
   testBudgetRejects();
   testFirstBudgetWins();
+  testOomRetry();
+  testOversizedRequestPreservesCache();
 
   if (failures != 0) {
     std::fprintf(stderr, "%d residency budget check(s) failed\n", failures);

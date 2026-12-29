@@ -49,6 +49,12 @@ extern "C" hipError_t hipSetDevice(int device) {
   return hipSuccess;
 }
 
+extern "C" hipError_t hipGetDevice(int *device) {
+  MOCK_PRINT("[MOCK] hipGetDevice\n");
+  *device = 0;
+  return hipSuccess;
+}
+
 extern "C" hipError_t hipGetDeviceProperties(hipDeviceProp_t *prop,
                                              int device) {
   MOCK_PRINT("[MOCK] hipGetDeviceProperties(device=%d)\n", device);
@@ -2724,6 +2730,27 @@ int wrap_rms_norm(RuntimeState *state, void *input, void *scale, void *output,
   return 0;
 }
 
+int wrap_rms_norm_steps(RuntimeState *state, void *input, void *scale,
+                        void *output, int64_t input_num_elements,
+                        int64_t scale_num_elements, int64_t norm_num_elements,
+                        int64_t input_dtype, int64_t scale_dtype,
+                        int64_t output_dtype, int64_t axis, float epsilon,
+                        int64_t stash_type) {
+  if (!state) {
+    fprintf(stderr, "Invalid state in wrap_rms_norm_steps\n");
+    return -1;
+  }
+  MOCK_PRINT("[MOCK] wrap_rms_norm_steps(input_num_elements=%lld, "
+             "scale_num_elements=%lld, norm_num_elements=%lld, "
+             "dtype in/scale/out=%lld/%lld/%lld, axis=%lld, epsilon=%f, "
+             "stash_type=%lld)\n",
+             (long long)input_num_elements, (long long)scale_num_elements,
+             (long long)norm_num_elements, (long long)input_dtype,
+             (long long)scale_dtype, (long long)output_dtype, (long long)axis,
+             (double)epsilon, (long long)stash_type);
+  return 0;
+}
+
 int wrap_gated_rms_norm(RuntimeState *state, void *input, void *scale,
                         void *gate, void *output, int64_t input_num_elements,
                         int64_t norm_size, int64_t input_dtype,
@@ -3520,6 +3547,20 @@ int wrap_reduce_product(RuntimeState *state, void *lhs, void *rhs, void *output,
              (long long)lhs_rank, (long long)rhs_rank, (long long)first_axis,
              (long long)num_axes, (long long)mean,
              hipdnn_ep_datatype_name(data_type));
+  return 0;
+}
+
+int wrap_sinkhorn_norm(RuntimeState *state, void *input, void *output,
+                       int64_t batch, int64_t sequence, int64_t epsilon_bits,
+                       int64_t iterations) {
+  (void)input;
+  (void)output;
+  (void)epsilon_bits;
+  if (!state)
+    return -1;
+  MOCK_PRINT("[MOCK] wrap_sinkhorn_norm(batch=%lld, sequence=%lld, "
+             "iterations=%lld)\n",
+             (long long)batch, (long long)sequence, (long long)iterations);
   return 0;
 }
 
