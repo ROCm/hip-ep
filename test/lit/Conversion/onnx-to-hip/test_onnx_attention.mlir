@@ -237,13 +237,14 @@ module {
 
 // Bidirectional (encoder) self-attention: is_causal=0 with NO mask and NO
 // past -> no_causal = true, no attention_bias (runtime bidirectional no-past
-// path). Single output; present synthesized and dropped.
+// path). Single output; present synthesized and dropped. fp32 stays on hip.gqa;
+// the fp16 form is in test_onnx_attention_bidirectional.mlir.
 module {
   func.func @main_graph(
-      %query: tensor<2x10x1024xf16>,
-      %key: tensor<2x10x1024xf16>,
-      %value: tensor<2x10x1024xf16>)
-      -> tensor<2x10x1024xf16> {
+      %query: tensor<2x10x1024xf32>,
+      %key: tensor<2x10x1024xf32>,
+      %value: tensor<2x10x1024xf32>)
+      -> tensor<2x10x1024xf32> {
 
     // CHECK-LABEL: func.func @main_graph
     // CHECK-SAME: (%[[CTX4:.*]]: !hip.context,
@@ -254,15 +255,15 @@ module {
          is_causal = 0 : si64,
          scale = 1.250000e-01 : f32,
          softcap = 0.000000e+00 : f32}
-        : (tensor<2x10x1024xf16>, tensor<2x10x1024xf16>, tensor<2x10x1024xf16>)
-        -> tensor<2x10x1024xf16>
+        : (tensor<2x10x1024xf32>, tensor<2x10x1024xf32>, tensor<2x10x1024xf32>)
+        -> tensor<2x10x1024xf32>
 
     // CHECK: hip.gqa(%[[CTX4]])
     // Attributes print alphabetically; no_causal = true is present (is_causal=0).
     // CHECK-SAME: {kv_num_heads = 16 : i64, no_causal = true, num_heads = 16 : i64
     // CHECK-NOT: onnx.Attention
 
-    return %y : tensor<2x10x1024xf16>
+    return %y : tensor<2x10x1024xf32>
   }
 }
 
