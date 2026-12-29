@@ -5,6 +5,7 @@
 
 #include "qmoe_class_lru.h"
 #include "qmoe_lcnu.h"
+#include "qmoe_pool_balance.h"
 
 #include <cstdio>
 
@@ -183,6 +184,66 @@ static void testClassLRU() {
         "ClassLRU rebuilds its lists from live slot ownership");
 }
 
+static void testPoolMerge() {
+  struct Pool {
+    int64_t slots;
+  };
+  auto merge = [](const std::vector<Pool> &pools, std::vector<int> nodes,
+                  int dropped, int largest) {
+    const auto plan =
+        hipdnn_ep::planQMoEPoolMerge(pools, nodes, dropped, largest);
+    for (size_t i = 0; i < nodes.size(); ++i)
+      if (nodes[i] == dropped)
+        nodes[i] = plan.destination(i);
+    return nodes;
+  };
+
+  std::vector<int> nodes;
+  for (int p = 0; p < 4; ++p)
+    nodes.insert(nodes.end(), 12, p);
+  nodes = merge({{512}, {817}, {0}, {939}}, nodes, 2, 3);
+  for (int n = 0; n < 48; ++n)
+    check(nodes[n] == (n < 12   ? 0
+                       : n < 29 ? 1
+                                : 3),
+          "Flash-Next assigns 12, 17 and 19 layers to its surviving pools");
+
+  // Qwen4's largest pool can absorb all five layers within its share.
+  nodes.clear();
+  for (int p = 0; p < 7; ++p)
+    nodes.insert(nodes.end(), p < 5 ? 6 : 5, p);
+  const auto initial = nodes;
+  nodes = merge({{450}, {378}, {863}, {450}, {863}, {0}, {938}}, nodes, 5, 6);
+  for (int n = 0; n < 40; ++n)
+    check(nodes[n] == (n < 30 ? n / 6 : 6), "retain a well-sized merge");
+
+  // A direct jump to 128K leaves two consecutive pools awaiting rebuild.
+  const std::vector<Pool> gap{{431}, {863}, {0}, {0}, {939}, {939}, {938}};
+  nodes = merge(gap, initial, 2, 4);
+  for (int n = 12; n < 24; ++n)
+    check(nodes[n] == (n < 17    ? 1
+                       : n == 17 ? 4
+                                 : 3),
+          "leave the second pool free to rebuild");
+  nodes = merge(gap, nodes, 3, 4);
+  for (int n = 0; n < 40; ++n) {
+    const int expected = n < 12 || n >= 30 ? initial[n] : n < 17 ? 1 : 4;
+    check(nodes[n] == expected, "share adjacent merges across live pools");
+  }
+
+  const std::vector<Pool> same{{4}, {0}, {4}};
+  check(merge(same, {0, 1, 1, 2}, 1, 0) == std::vector<int>({0, 0, 2, 2}),
+        "balance when the largest neighbor is on the left");
+  check(merge(same, {0, 0, 0, 1, 2}, 1, 0) == std::vector<int>({0, 0, 0, 2, 2}),
+        "never move layers outside the dropped range");
+  check(merge(same, {0, 1, 2, 1, 0}, 1, 0) == std::vector<int>({0, 0, 2, 0, 0}),
+        "a prior merge may have created a noncontiguous range");
+  check(merge({{0}, {0}, {8}}, {0, 1, 2}, 1, 2) == std::vector<int>({0, 2, 2}),
+        "do not assign layers to a pool awaiting rebuild");
+  check(merge({{0}, {8}}, {0, 0, 1}, 0, 1) == std::vector<int>({1, 1, 1}),
+        "an edge merge can leave just one pool");
+}
+
 int main() {
   testEligibilityAndTies();
   testRoutingEvidence();
@@ -190,5 +251,6 @@ int main() {
   testPaddedRoutes();
   testSlotChangesBetweenVisits();
   testClassLRU();
+  testPoolMerge();
   return failures != 0;
 }

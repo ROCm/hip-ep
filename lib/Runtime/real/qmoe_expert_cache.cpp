@@ -5,6 +5,7 @@
 #include "qmoe_expert_cache.h"
 #include "qmoe_class_lru.h"
 #include "qmoe_lcnu.h"
+#include "qmoe_pool_balance.h"
 
 #include "../hipdnn_ep_runtime.h"
 #include "../residency_budget.h"
@@ -274,6 +275,8 @@ struct Pool {
   // Non-zero while the pool is freed by reclaim: the slot count its rebuild
   // tries first.
   int64_t rebuild_slots = 0;
+  // Previous size when another session borrowed this pool's space.
+  int64_t restore_slots = 0;
 };
 
 struct Cache;
@@ -306,6 +309,7 @@ struct Cache {
   // All experts fit: each node uploads its whole tables once and runs
   // without the slot hook, so there is no per-call readback.
   bool resident = false;
+  int last_reclaimed = -1;
   size_t node_bytes = 0;
   std::vector<void *> node_base;
   std::vector<std::array<char *, kSegments>> node_seg;
@@ -485,11 +489,98 @@ void setHookSlots(Cache *c, int p) {
   }
 }
 
+// Discard all references before a pool's allocation can be reused.
+void discardPool(Cache *c, int p) {
+  Pool &pool = c->pools[p];
+  for (int64_t key : pool.owner)
+    if (key >= 0)
+      c->key_slot[key] = -1;
+  if (c->class_lru)
+    c->class_lru->discardPool(p);
+  chargedFree(pool.base, pool.bytes);
+  pool.base = nullptr;
+  pool.bytes = 0;
+  pool.slots = 0;
+  std::fill(std::begin(pool.seg), std::end(pool.seg), nullptr);
+  pool.owner.clear();
+  pool.free_slots.clear();
+}
+
+// Only on a vision-release notification, inside BusyCache. The original
+// 1 GiB margin covers decoder workspaces that may now be live. Do not charge
+// that margin a second time when restoring slots that fit before the image.
+void growAfterVision(RuntimeState *state, Cache *c) {
+  size_t free = 0, total = 0;
+  if (hipMemGetInfo(&free, &total) != hipSuccess || free > INT64_MAX)
+    return;
+  const int64_t cap = optionBytes(state, "qmoe_expert_gpu_budget_mb");
+  int64_t room = std::min<int64_t>(free, budgetHeadroom());
+  int64_t used = 0;
+  for (const Pool &pool : c->pools) {
+    const size_t pending = bytesForSlots(pool.rebuild_slots, c->seg_bytes);
+    room -= static_cast<int64_t>(pending);
+    used += pool.bytes + pending;
+  }
+  if (cap > 0)
+    room = std::min(room, cap - used);
+  if (room < c->expert_bytes ||
+      (state->stream && hipStreamSynchronize(state->stream) != hipSuccess) ||
+      (c->copy_stream && hipStreamSynchronize(c->copy_stream) != hipSuccess))
+    return;
+  // Restore the most recently borrowed pool first. A cache created while
+  // vision was loaded has no earlier size. In that case use only spare
+  // headroom above the normal reserve and keep the existing pool layout.
+  const int count = static_cast<int>(c->pools.size());
+  const bool initial = c->last_reclaimed < 0;
+  if (initial)
+    room -= kReserveBytes;
+  const int first = initial ? 0 : c->last_reclaimed;
+  for (int i = 0; i < count && room >= c->expert_bytes; ++i) {
+    const int p = (first + i) % count;
+    Pool &pool = c->pools[p];
+    const int64_t old = pool.base ? pool.slots : pool.rebuild_slots;
+    int64_t slots = pool.restore_slots;
+    if (initial) {
+      const auto nodes =
+          std::count(c->node_pool.begin(), c->node_pool.end(), p);
+      slots = std::min<int64_t>({kMaxPoolSlots, nodes * c->num_experts,
+                                 old + room / c->expert_bytes});
+    }
+    if (!old || slots <= old)
+      continue;
+    const auto extra = static_cast<int64_t>(bytesForSlots(slots, c->seg_bytes) -
+                                            bytesForSlots(old, c->seg_bytes));
+    if (extra > room)
+      continue;
+    if (pool.base) {
+      // Only the difference in sizes fits on a full card. Invalidate stale
+      // slots before reusing their budget. Keep the smaller size for retry.
+      discardPool(c, p);
+      pool.rebuild_slots = old;
+    }
+    if (!allocPool(c, pool, slots)) {
+      // An external allocation raced us. Rebuild at the old size first.
+      // If that also fails, bind retains the normal shrink/merge fallback.
+      if (allocPool(c, pool, old)) {
+        pool.rebuild_slots = 0;
+        setHookSlots(c, p);
+      }
+      break;
+    }
+    pool.rebuild_slots = 0;
+    pool.restore_slots = 0;
+    setHookSlots(c, p);
+    room -= extra;
+    fprintf(stderr,
+            "[QMoE offload] vision release: pool %d slots %lld -> %lld\n", p,
+            (long long)old, (long long)slots);
+  }
+}
+
 // Frees the largest pool not in use by the current call, dropping its experts
 // from the cache. The next bind of one of its nodes rebuilds it, smaller by
-// the slots `bytes` takes, so the pools only shrink. Among equal pools the last
-// one goes first: allocations fill an integrated GPU's carve-out before its
-// shared segment, so the last pools are the likely ones to make room there.
+// the slots `bytes` takes. The last of equal pools is most likely to use an
+// integrated GPU's shared segment. Lenders may regrow after vision exits.
 size_t reclaim(RuntimeState *state, size_t bytes, bool cross_session) {
   auto *c = static_cast<Cache *>(state->qmoe_expert_cache);
   if (!c) {
@@ -525,25 +616,15 @@ size_t reclaim(RuntimeState *state, size_t bytes, bool cross_session) {
     return 0;
   }
   Pool &pool = c->pools[victim];
-  for (int64_t key : pool.owner) {
-    if (key >= 0) {
-      c->key_slot[key] = -1;
-    }
-  }
   const int64_t slots = pool.slots;
   const size_t freed = pool.bytes;
   const int64_t taken =
       static_cast<int64_t>((bytes + c->expert_bytes - 1) / c->expert_bytes);
-  chargedFree(pool.base, pool.bytes);
-  pool.base = nullptr;
-  pool.bytes = 0;
-  pool.slots = 0;
-  std::fill(std::begin(pool.seg), std::end(pool.seg), nullptr);
-  pool.owner.clear();
-  pool.free_slots.clear();
-  if (c->class_lru) {
-    c->class_lru->discardPool(victim);
+  if (cross_session) {
+    pool.restore_slots = std::max(pool.restore_slots, slots);
+    c->last_reclaimed = victim;
   }
+  discardPool(c, victim);
   pool.rebuild_slots = std::max(c->num_experts, slots - taken);
   fprintf(stderr,
           "[QMoE offload] reclaimed %zu bytes, %zu were missing: pool %d drops "
@@ -555,9 +636,9 @@ size_t reclaim(RuntimeState *state, size_t bytes, bool cross_session) {
 
 // Rebuilds a pool freed by reclaim, halving its slot count down to
 // num_experts until the allocation fits. When even that does not fit, its
-// nodes move to the largest remaining pool. hipMalloc succeeds past the end of
-// an integrated GPU's shared segment, so there a pool must also fit poolRoom,
-// unless it would be the only pool.
+// layers can share the surviving pools without another GPU allocation.
+// On an integrated GPU a rebuilt pool must fit poolRoom unless it would
+// be the only pool. hipMalloc can succeed past the shared segment limit.
 bool rebuildPool(Cache *c, int p) {
   Pool &pool = c->pools[p];
   int target = -1;
@@ -597,15 +678,25 @@ bool rebuildPool(Cache *c, int p) {
             (long long)c->num_experts);
     return false;
   }
+  const auto plan =
+      hipdnn_ep::planQMoEPoolMerge(c->pools, c->node_pool, p, target);
   for (int64_t n = 0; n < c->num_nodes; ++n) {
-    if (c->node_pool[n] == p) {
-      c->node_pool[n] = target;
-    }
+    if (c->node_pool[n] != p)
+      continue;
+    const int dest = plan.destination(n);
+    c->node_pool[n] = dest;
+    c->node_hook[n].num_slots = c->pools[dest].slots;
   }
   pool.rebuild_slots = 0;
-  setHookSlots(c, target);
-  fprintf(stderr, "[QMoE offload] pool %d merged into pool %d (%lld slots)\n",
-          p, target, (long long)c->pools[target].slots);
+  if (plan.left == plan.right) {
+    fprintf(stderr, "[QMoE offload] pool %d merged into pool %d (%lld slots)\n",
+            p, plan.left, (long long)c->pools[plan.left].slots);
+  } else {
+    fprintf(
+        stderr,
+        "[QMoE offload] pool %d merged into pools %d and %d at layer %lld\n", p,
+        plan.left, plan.right, (long long)plan.boundary);
+  }
   return true;
 }
 
@@ -778,6 +869,12 @@ Cache *createCache(RuntimeState *state, const int64_t constants[kSegments],
   const int64_t all = num_nodes * num_experts;
   const size_t resident_bytes =
       bytesForSlots(num_experts, c->seg_bytes) * static_cast<size_t>(num_nodes);
+  if (state->expert_resident_bytes > 0 &&
+      static_cast<size_t>(state->expert_resident_bytes) != resident_bytes)
+    fprintf(
+        stderr,
+        "[QMoE offload] expert storage mismatch: metadata %lld, runtime %zu\n",
+        (long long)state->expert_resident_bytes, resident_bytes);
   const int64_t min_pool =
       static_cast<int64_t>(bytesForSlots(num_experts, c->seg_bytes));
   const int64_t pending =
@@ -1387,6 +1484,11 @@ int bindExperts(RuntimeState *state, const hipdnn_qmoe_offload_t *offload,
       }
     }
   }
+  if (state->expert_growth_pending) {
+    state->expert_growth_pending = false;
+    if (!c->resident)
+      growAfterVision(state, c);
+  }
   const int registered =
       c->num_nodes != num_nodes || c->num_experts != num_experts
           ? -1
@@ -1435,6 +1537,33 @@ struct BusyCache {
 };
 
 } // namespace
+
+// Optional artifact hook. Only the owning decoder calls this, between runs.
+// Return 1 for partial residency, 0 if the first bind must decide, -1 for
+// other graphs or a fully resident allocation. Never infer from free VRAM.
+extern "C" HIPDNN_EP_RT_EXPORT int
+hipdnn_ep_expert_cache_control(RuntimeState *state, int released) {
+  if (!state)
+    return -1;
+  if (auto *cache = static_cast<Cache *>(state->qmoe_expert_cache)) {
+    if (cache->resident)
+      return -1;
+    if (released)
+      state->expert_growth_pending = true;
+    return 1;
+  }
+  if (state->expert_resident_bytes <= 0)
+    return -1;
+  int64_t limit = optionBytes(state, "qmoe_expert_gpu_budget_mb");
+  if (!limit) {
+    size_t free = 0, total = 0;
+    if (hipMemGetInfo(&free, &total) != hipSuccess || !total ||
+        total > INT64_MAX)
+      return 0;
+    limit = static_cast<int64_t>(total);
+  }
+  return state->expert_resident_bytes > limit ? 1 : 0;
+}
 
 int qmoe_expert_cache_run(RuntimeState *state,
                           const hipdnn_qmoe_offload_t *offload,

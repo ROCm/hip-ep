@@ -26,7 +26,27 @@
 #include <cassert>
 #include <cstdlib>
 
+// A vision reload should reuse the same algorithm choices as a warm image.
+// The per-device tables own CPU metadata and descriptors only. Keeping their
+// weak-store entries alive does not retain weights, scratch or a HIP stream.
+// The opaque handle is allocated and destroyed in this same artifact.
+struct GemmAlgoTable;
+struct MatmulAlgoTable;
+
 extern "C" {
+HIPDNN_EP_RT_EXPORT void *hipdnn_ep_vision_tuning(int device, void *release) {
+  struct Tables {
+    std::shared_ptr<GemmAlgoTable> gemm;
+    std::shared_ptr<MatmulAlgoTable> matmul;
+  };
+  if (release) {
+    delete static_cast<Tables *>(release);
+    return nullptr;
+  }
+  return new (std::nothrow)
+      Tables{WeakStore<int, GemmAlgoTable>::find(device),
+             WeakStore<int, MatmulAlgoTable>::find(device)};
+}
 
 // Allocate the per-session op-state array (one entry per assigned slot).
 // Zero-fills so unconstructed slots are null. `state` is always a valid

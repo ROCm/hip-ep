@@ -997,6 +997,7 @@ int hipdnn_ep_state_init_with_fs(RuntimeState **out_state, void *fs,
   }
 
   auto *meta = flatbuffers::GetRoot<mlir::hip::HipModelMetaInfo>(metadata_blob);
+  (*out_state)->expert_resident_bytes = meta->expert_resident_bytes();
   auto *constants = meta->constants();
   int64_t count = constants ? (int64_t)constants->size() : 0;
   if (count <= 0) {
@@ -1152,6 +1153,8 @@ static int initialize_state_handles(RuntimeState **out_state,
   state->qmoe_expert_cache_resident_oom = false;
   state->qmoe_expert_cache_reclaim = nullptr;
   state->qmoe_expert_cache_busy = false;
+  state->expert_resident_bytes = 0;
+  state->expert_growth_pending = false;
   state->kv_mirror_table = nullptr;
   state->kv_mirror = nullptr;
   state->kv_mirror_destroy = nullptr;
@@ -1357,7 +1360,18 @@ static int hipmalloc_and_fixup(RuntimeState *state,
             total_size);
     return 1;
   }
-  if (hipMalloc(&state->gpu_constants_blob, total_size) != hipSuccess) {
+  // A late vision session can fit the process budget but still exhaust
+  // physical VRAM. Keep the charge while reclaiming idle expert pools.
+  auto allocate = [&] {
+    auto err = hipMalloc(&state->gpu_constants_blob, total_size);
+    if (err == hipErrorOutOfMemory)
+      (void)hipGetLastError();
+    return err;
+  };
+  if (hipdnn_ep::retryOnOom(allocate(), hipErrorOutOfMemory, total_size,
+                            allocate, [state](size_t missing) {
+                              return reclaim_device_bytes(state, missing);
+                            }) != hipSuccess) {
     hipdnn_ep_state_release_device_bytes(total_size);
     fprintf(stderr, "hipMalloc failed for constants blob (%zu bytes)\n",
             total_size);

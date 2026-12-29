@@ -90,6 +90,13 @@ template <class T> struct OpStateT : OpState {
 // space.
 template <class Key, class Val> class WeakStore {
 public:
+  static std::shared_ptr<Val> find(const Key &key) {
+    Storage &s = storage();
+    std::lock_guard<std::mutex> guard(s.mutex);
+    auto it = s.entries.find(key);
+    return it == s.entries.end() ? nullptr : it->second.lock();
+  }
+
   template <class Factory>
   static std::shared_ptr<Val> get_or_create(const Key &key, Factory factory) {
     Storage &s = storage();

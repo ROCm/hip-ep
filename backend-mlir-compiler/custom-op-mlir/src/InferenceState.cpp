@@ -13,6 +13,7 @@
 #include <cstdlib>
 #include <glog/logging.h>
 #include <mutex>
+#include <stdexcept>
 #include <utility>
 
 // Environment parameters (global scope, before namespace)
@@ -24,19 +25,20 @@ namespace mlir_compilation::customop {
 
 namespace {
 // Resolve inference_init from the loaded artifact, call it with the session's
-// init config, and return the opaque state. FATALs (like the rest of create())
-// on a missing symbol or non-zero return.
+// init config. Failures propagate through the ORT status boundary, including
+// a first image that cannot fit alongside an existing text session.
 void *runInit(const LoadedArtifact &artifact, morphizen::FileSystem *fs,
               const hipdnn_ep_init_config *config) {
   auto init_fn = artifact.get_method<int, void **, void *, const void *>(
       hipdnn::abi::kInferenceInit);
   if (!init_fn) {
-    LOG(FATAL) << "inference_init not found in artifact.";
+    throw std::runtime_error("inference_init not found in artifact");
   }
   void *state = nullptr;
   int ret = init_fn(&state, static_cast<void *>(fs), config);
   if (ret != 0) {
-    LOG(FATAL) << "inference_init() failed with code: " << ret;
+    throw std::runtime_error("inference_init failed with code " +
+                             std::to_string(ret));
   }
   return state;
 }
@@ -65,6 +67,8 @@ void InferenceState::resolveEntryPoints(const LoadedArtifact &artifact) {
           "hipdnn_ep_runtime_add_cpu_profile");
   kv_mirror_begin_fn_ = artifact.get_method<int, void *, const void *>(
       "hipdnn_ep_runtime_kv_mirror_begin");
+  expert_control_fn_ =
+      artifact.get_method<int, void *, int>(hipdnn::abi::kExpertCacheControl);
   kv_mirror_finish_fn_ =
       artifact.get_method<int, void *>("hipdnn_ep_runtime_kv_mirror_finish");
 }
@@ -108,10 +112,9 @@ InferenceState::InferenceState(PrivateTag, void *state,
   }
 }
 
-std::unique_ptr<InferenceState>
-InferenceState::create(const std::vector<uint8_t> &artifact_bytes,
-                       morphizen::FileSystem *fs,
-                       const hipdnn_ep_init_config *config, ArtifactKind kind) {
+std::unique_ptr<InferenceState> InferenceState::create(
+    const std::vector<uint8_t> &artifact_bytes, morphizen::FileSystem *fs,
+    const hipdnn_ep_init_config *config, ArtifactKind kind, bool defer) {
   auto t0 = timing_now();
   auto t_prev = t0;
 
@@ -139,20 +142,42 @@ InferenceState::create(const std::vector<uint8_t> &artifact_bytes,
 
   // The inference_init lookup also triggers ORC's lazy codegen for the host
   // wrappers (LLVM IR), so this also covers first-symbol materialization.
-  void *state = runInit(*artifact, fs, config);
+  void *state = defer ? nullptr : runInit(*artifact, fs, config);
 
   TIMING_LOG("[Session] inference_init (lookup + lazy codegen): %.3fs\n",
              record_elapsed(t_prev));
   TIMING_LOG("[Session] InferenceState::create total: %.3fs\n",
              elapsed_since(t0));
 
-  MY_LOG(1) << "Inference state initialized (" << kind_name << ")";
+  MY_LOG(1) << "Inference state " << (defer ? "deferred" : "initialized")
+            << " (" << kind_name << ")";
   return std::make_unique<InferenceState>(PrivateTag{}, state,
                                           std::move(artifact));
 }
 
 InferenceState::~InferenceState() {
-  MY_LOG(1) << "InferenceState destructor: cleaning up state";
+  release();
+  if (vision_tuning_)
+    vision_tuning_fn_(-1, vision_tuning_);
+}
+
+void InferenceState::releaseVision(int device) {
+  if (state_ && !vision_tuning_) {
+    vision_tuning_fn_ =
+        artifact_->get_method<void *, int, void *>(hipdnn::abi::kVisionTuning);
+    if (vision_tuning_fn_)
+      vision_tuning_ = vision_tuning_fn_(device, nullptr);
+  }
+  release();
+}
+
+void InferenceState::initialize(morphizen::FileSystem *fs,
+                                const hipdnn_ep_init_config *config) {
+  if (!state_)
+    state_ = runInit(*artifact_, fs, config);
+}
+
+void InferenceState::release() {
   if (state_) {
     if (cleanup_fn_) {
       int ret = cleanup_fn_(state_);
@@ -167,10 +192,6 @@ InferenceState::~InferenceState() {
     }
     state_ = nullptr;
   }
-  // artifact_ is destroyed next (LoadedArtifact tears down the ORC JIT or
-  // unloads the Plugin, and removes any native temp file it created).
-  MY_LOG(1) << "InferenceState destructor: loaded artifact will be destroyed "
-               "next";
 }
 
 int InferenceState::compute(span_t *inputs) const {
