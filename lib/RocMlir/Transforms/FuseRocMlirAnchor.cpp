@@ -64,7 +64,8 @@ bool allEqual(ArrayAttr values, int64_t expected) {
 // conv_kernel.hip) runs `anchor` faster than rocMLIR: one input and one output
 // channel per group and a filter that depthwiseWindowCovers, on gfx1151.
 // rocMLIR lowers such a conv to one GEMM row per channel and reads the input
-// again for each tap. In f32 it is still the faster one below 7x7.
+// again for each tap. It is still the faster one for f32 below 7x7, and for f16
+// up to 7x7 when less than two thirds of the kernel's output tiles are filled.
 bool prefersDepthwiseWindowKernel(Operation *anchor, StringRef arch) {
   auto conv = dyn_cast<ConvOp>(anchor);
   if (!conv || arch.split(':').first != "gfx1151")
@@ -75,8 +76,18 @@ bool prefersDepthwiseWindowKernel(Operation *anchor, StringRef arch) {
       input.getElementType() != weights.getElementType() ||
       !(input.getElementType().isF16() || input.getElementType().isF32()))
     return false;
-  if (input.getElementType().isF32() && weights.getDimSize(2) < 7)
-    return false;
+  int64_t filter = weights.getDimSize(2);
+  if (input.getElementType().isF32()) {
+    if (filter < 7)
+      return false;
+  } else if (filter <= 7) {
+    auto output = cast<RankedTensorType>(conv->getResult(0).getType());
+    int64_t height = output.getDimSize(2), width = output.getDimSize(3);
+    constexpr int64_t kTile = hipdnn::abi::kDepthwiseWindowTile;
+    if (3 * height * width <
+        2 * llvm::alignTo(height, kTile) * llvm::alignTo(width, kTile))
+      return false;
+  }
   int64_t group = static_cast<int64_t>(conv.getGroup());
   auto at = [](ArrayAttr values, unsigned i) {
     return cast<IntegerAttr>(values[i]).getInt();

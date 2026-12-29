@@ -374,14 +374,18 @@ stages the input window of an output tile in LDS
 (`conv_depthwise_window_kernel` in `conv_kernel.hip`). A convolution that this
 kernel covers (one input and one output channel per group, a square 3, 5, 7, 9
 or 11 filter, unit stride and dilation, f16 or f32) stays a `hip.conv` when its
-plan fuses no computation (in f32 only from 7x7 up, because rocMLIR is faster
-below that): no elementwise module or crop in the epilogue, and no pointwise op
-or upsample on its input. A reshape does not count. A transpose or another
-view, on either side, would become a launch of its own, so the convolution then
-also needs at least 3 << 20 filter taps (output elements times filter size).
-With any such op, the convolution stays an anchor, because fusion saves that
-op's own kernel. The other anchors are planned again without the convolutions
-left out, so they can take the views those would have taken.
+plan fuses no computation: no elementwise module or crop in the epilogue, and
+no pointwise op or upsample on its input. A reshape does not count. A transpose
+or another view, on either side, would become a launch of its own, so the
+convolution then also needs at least 3 << 20 filter taps (output elements times
+filter size). A convolution that fuses computation stays an anchor, because
+fusion saves the kernel of the other op. The other anchors are planned again
+without the convolutions left out, so they can take the views those would have
+taken.
+
+rocMLIR stays the faster one, and keeps the convolution, for f32 below 7x7, and
+for f16 up to 7x7 when the output fills less than two thirds of its 8x8 tiles,
+a 9x9 map for example.
 
 ### Input views
 

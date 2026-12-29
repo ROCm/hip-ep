@@ -1864,7 +1864,7 @@ static void launchDepthwise(hipStream_t stream, const void *x, const void *w,
 // (5x5 to 112x112 maps, 16 to 960 channels, batch 1 to 8) in fp16 and fp32:
 // 1.5x to 2.7x faster at 3x3, 2.1x to 4.0x at 5x5, 2.6x to 3.9x at 7x7, 2.8x to
 // 4.3x at 9x9 and 2.7x to 4.7x at 11x11.
-constexpr int kDwTile = 8;
+constexpr int kDwTile = hipdnn::abi::kDepthwiseWindowTile;
 
 template <typename T, int kK>
 __global__ __launch_bounds__(kDwTile * kDwTile) void

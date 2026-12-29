@@ -327,3 +327,27 @@ func.func @main_graph(%ctx: !hip.context, %in: tensor<1x8x32x32xf32>, %w: tensor
        pads = [2, 2, 2, 2], strides = [1, 1]} : tensor<1x8x32x32xf32>
   return %c : tensor<1x8x32x32xf32>
 }
+
+// -----
+
+// In f16 a 9x9 map leaves most of its 8x8 tiles empty, and rocMLIR is faster.
+
+// HIP-LABEL: func.func @main_graph
+// HIP-NOT: hip.conv(
+// HIP: hip.rocmlir(
+// HIP: return
+// OTHER-LABEL: func.func @main_graph
+// OTHER-NOT: hip.conv(
+// OTHER: hip.rocmlir(
+// OTHER: return
+
+func.func @main_graph(%ctx: !hip.context, %in: tensor<1x8x9x9xf16>, %w: tensor<8x1x5x5xf16>)
+    -> tensor<1x8x9x9xf16> {
+  %ce = tensor.empty() : tensor<1x8x9x9xf16>
+  %c = hip.conv(%ctx) ins(%in, %w : tensor<1x8x9x9xf16>,
+                                  tensor<8x1x5x5xf16>)
+      outs(%ce : tensor<1x8x9x9xf16>)
+      {dilations = [1, 1], group = 8 : i64, kernel_shape = [5, 5],
+       pads = [2, 2, 2, 2], strides = [1, 1]} : tensor<1x8x9x9xf16>
+  return %c : tensor<1x8x9x9xf16>
+}

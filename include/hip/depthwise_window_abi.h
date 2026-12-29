@@ -17,6 +17,9 @@ namespace hipdnn::abi {
 // The kernel is built for each of these square filter sizes.
 using DepthwiseWindowSizes = std::integer_sequence<int, 3, 5, 7, 9, 11>;
 
+// Each work-group computes one square output tile with this side.
+constexpr int kDepthwiseWindowTile = 8;
+
 template <int... Sizes>
 constexpr bool isDepthwiseWindowSize(int64_t size,
                                      std::integer_sequence<int, Sizes...>) {
