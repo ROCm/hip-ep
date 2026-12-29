@@ -33,6 +33,7 @@
 #include "mlir/Dialect/Func/IR/FuncOps.h"
 #include "mlir/Dialect/MemRef/IR/MemRef.h"
 #include "mlir/IR/BuiltinOps.h"
+#include "mlir/IR/Matchers.h"
 #include "mlir/Pass/Pass.h"
 
 #include "llvm/ADT/Statistic.h"
@@ -179,13 +180,41 @@ void ResolveExternConstantsPass::runOnOperation() {
       offloaded.push_back(qmoe);
     }
   });
+  // Only QMoE operands count. Disk-resident Gather tables are unrelated.
+  // Match bytesForSlots in the runtime, including each segment's alignment.
+  auto sizes =
+      module->getAttrOfType<DenseI64ArrayAttr>("hipdnn.constant_sizes");
+  int64_t bytes = 0;
+  bool known = sizes && !offloaded.empty();
   for (auto [node, qmoe] : llvm::enumerate(offloaded)) {
+    for (OpOperand &operand : qmoe->getOpOperands()) {
+      if (!known || !qmoe.isExpertOperand(operand))
+        continue;
+      auto table = operand.get().getDefiningOp<hip::GetConstantOp>();
+      llvm::APInt index;
+      if (!table || !table->hasAttr("hip.disk_resident") ||
+          !matchPattern(table.getIndex(), m_ConstantInt(&index)) ||
+          index.getLimitedValue() >= sizes.asArrayRef().size()) {
+        known = false;
+        break;
+      }
+      int64_t n = sizes.asArrayRef()[index.getZExtValue()];
+      if (n <= 0 || n > INT64_MAX - bytes - 255) {
+        known = false;
+        break;
+      }
+      bytes += (n + 255) & ~int64_t{255};
+    }
     qmoe->setAttr(
         "hip.expert_offload_node",
         DenseI64ArrayAttr::get(module.getContext(),
                                {static_cast<int64_t>(node),
                                 static_cast<int64_t>(offloaded.size())}));
   }
+
+  if (known)
+    module->setAttr("hipdnn.expert_resident_bytes",
+                    OpBuilder(module).getI64IntegerAttr(bytes));
 
   // Clean up -- erase extern globals and strip module attribute.
   for (auto &info : externGlobals)

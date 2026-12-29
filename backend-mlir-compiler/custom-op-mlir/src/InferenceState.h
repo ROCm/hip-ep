@@ -53,13 +53,22 @@ public:
   // EPContext tar. `artifact_bytes` is the raw `.bc` (Bitcode) or native
   // `.dll`/`.so` (Native) blob; `kind` selects the loader. `fs` is the
   // morphizen FileSystem that resolves model constants and is forwarded
-  // to `inference_init`. Logs FATAL and terminates on failure.
+  // to `inference_init`. A deferred state keeps the compiled artifact alive.
   // `config` carries the session's provider options and may be null; it is
   // borrowed for the duration of `inference_init`.
   static std::unique_ptr<InferenceState>
   create(const std::vector<uint8_t> &artifact_bytes, morphizen::FileSystem *fs,
          const hipdnn_ep_init_config *config,
-         ArtifactKind kind = ArtifactKind::LLVM_IR);
+         ArtifactKind kind = ArtifactKind::LLVM_IR, bool defer = false);
+
+  bool initialized() const { return state_ != nullptr; }
+  void initialize(morphizen::FileSystem *fs,
+                  const hipdnn_ep_init_config *config);
+  void releaseVision(int device);
+  int expertCacheControl(bool released) const {
+    return expert_control_fn_ && state_ ? expert_control_fn_(state_, released)
+                                        : -1;
+  }
 
   ~InferenceState();
 
@@ -141,6 +150,10 @@ private:
   using CleanupFn = int (*)(void *);
   ComputeFn compute_fn_;
   CleanupFn cleanup_fn_;
+  void release();
+  int (*expert_control_fn_)(void *, int) = nullptr;
+  void *(*vision_tuning_fn_)(int, void *) = nullptr;
+  void *vision_tuning_ = nullptr;
 
   // Cached so begin_compute() is a single indirect call on the decode hot
   // path. Null when the module does not export the hook.

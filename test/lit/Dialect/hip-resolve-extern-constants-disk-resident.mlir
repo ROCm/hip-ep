@@ -6,6 +6,7 @@
 // RUN: not hip-mlir-opt --hip-resolve-extern-constants %t/other-use.mlir 2>&1 | FileCheck %s --check-prefix=ERR
 // RUN: hip-mlir-opt --hip-resolve-extern-constants %t/qmoe.mlir | FileCheck %s --check-prefix=QMOE
 
+// CHECK-NOT: hipdnn.expert_resident_bytes
 // CHECK-LABEL: func.func @gather
 // CHECK:       %[[T:.*]] = hip.get_constant(%{{.*}}, %{{.*}}) {hip.disk_resident} : memref<4x8xf16>
 // CHECK:       hip.gather(%{{.*}}) ins(%[[T]], %{{.*}} : memref<4x8xf16>, memref<2xi64>)
@@ -15,6 +16,8 @@
 
 // ERR: error: disk-resident constant has no GPU copy; only hip.gather / hip.gather_block_quantized data and hip.qmoe expert operands may use it
 
+// Each of the two offloaded nodes needs its own copy of all six segments.
+// QMOE: hipdnn.expert_resident_bytes = 17408 : i64
 // QMOE-LABEL: func.func @qmoe
 // QMOE-COUNT-6: hip.get_constant(%{{.*}}, %{{.*}}) {hip.disk_resident}
 // QMOE:         hip.qmoe
@@ -64,7 +67,7 @@ module {
 }
 
 //--- qmoe.mlir
-module {
+module attributes {hipdnn.constant_sizes = array<i64: 4096, 1024, 512, 2048, 512, 512>} {
   memref.global "private" @w1 : memref<4x64x16xui8> alignment = 64 {
     hip.external_data = {disk_resident, index = 0 : i64, offset = 0 : i64, size = 4096 : i64}
   }

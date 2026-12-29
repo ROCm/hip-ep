@@ -26,6 +26,9 @@ struct HostOutputScratch {
   size_t capacity = 0; // bytes currently allocated at ptr
 };
 
+struct ExpertGroup;
+class VisionLifetime;
+
 // Custom Op implementation for MLIR-compiled models
 // Loads artifacts from EPContext and executes inference
 class MlirCustomOp : public morphizen::CustomOpImp {
@@ -50,7 +53,14 @@ private:
   void compute_with_output_allocator(OrtKernelContext *context) const;
 
   // Inference state owns the artifact (clear ownership via unique_ptr)
-  std::unique_ptr<customop::InferenceState> inference_state_;
+  mutable std::unique_ptr<customop::InferenceState> inference_state_;
+
+  // A decoder publishes its cache mode. Only its paired vision session
+  // owns an idle timer. The two sessions can be destroyed in either order.
+  std::shared_ptr<ExpertGroup> decoder_group_;
+  std::unique_ptr<VisionLifetime> vision_;
+  void run(OrtKernelContext *context) const;
+  void initialize(const std::vector<uint8_t> *artifact, bool defer) const;
 
   // Metadata from EPContext (contains output shapes)
   mlir_metadata::Metadata metadata_;

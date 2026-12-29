@@ -64,6 +64,16 @@ Larger calls use llama.cpp's ClassLRU policy. Both policies share the same
 expert slots, and ClassLRU keeps its history current after the first larger
 call. Recompile cached artifacts to pick up the eviction policy.
 
+When a reclaimed pool cannot be rebuilt, the cache normally assigns its
+layers to the largest remaining pool. If this would give that pool more
+than its proportional share of layers rounded up, the cache can split the
+discarded range between its two live neighbors. The range must be contiguous
+and one neighbor must be the largest pool. The split accounts for both
+neighbors' existing layers and available slots. Adjacent pools waiting to
+rebuild count toward the gap between live neighbors, but only the failed
+pool's layers are reassigned. Other layers keep their cached experts.
+This operation allocates no additional device memory.
+
 The default `LLVM_IR` format produces a single OS-portable `.bc` consumed by
 `LlvmIrJit`. The opt-in `NATIVE` format is per-OS and is intended for
 internal benchmarking/dev (the signed-DLL policy keeps it out of production).
@@ -77,6 +87,38 @@ session creation.
 
 The EP provider option `artifact_format` (`"LLVM_IR"` | `"NATIVE"`) maps to
 this field; the `hip-compiler` CLI exposes it as `--mode {LLVM_IR,NATIVE}`.
+
+### Vision memory for partially resident experts
+
+On discrete AMD GPUs, a paired GenAI Qwen decoder and vision session can
+share memory with the QMoE slot cache. No change to the checkpoint, Python
+calls, image processor or KV precision is needed. The decoder must use
+expert offload. GenAI creates the decoder first and sets matching
+`hip_ep.decoder_id` and `hip_ep.vision_for` session entries for each model
+instance. These identifiers are runtime-only and are scoped to the device.
+
+HIP-EP defers vision GPU initialization when the offloaded expert tables
+alone exceed the explicit expert budget, or physical VRAM under automatic
+sizing. Otherwise vision starts loaded. If the first decoder run confirms
+partial residency, an unused encoder can then be released. Unpaired
+sessions, older artifacts without the residency hook, and fully resident
+decoders retain eager loading.
+
+Set the **vision session** AMDGPU provider option `vision_idle_seconds`
+to a nonnegative integer string. The default is `"60"`. The timer restarts
+after each successful vision invocation. A value of `"0"` releases GPU
+state after every invocation, including between differently sized images
+in one prompt. The compiled artifact and host-side GEMM and MatMul
+algorithm tables stay loaded, so reloading vision can reuse the same
+algorithm choices. The first image and each reload pay the cost of
+initializing the GPU state again. Independent sessions can still choose
+different floating-point kernels during tuning.
+
+Loading vision can reclaim idle expert pools. On the next decoder call
+after release, the cache tries to restore slots within its expert cap,
+process budget and available VRAM. Growth is best effort. If vision
+cannot fit, the image request reports an error and the text session
+can still be used.
 
 ### rocMLIR selection
 
