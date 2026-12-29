@@ -165,8 +165,10 @@ hipep_backend_compile(hipep_backend_ctx *ctx,
    run is ordered after the stream's work, and the stream's later work after
    the run, by events. The call may wait for an earlier run sharing the code;
    check asynchronous kernel errors with hipep_backend_synchronize. With NULL it
-   returns when the run is done, its outputs and caches written. 0, or nonzero
-   (last_error). */
+   returns when the run is done, its outputs and caches written. A context's
+   first run then runs once, on buffers of the library's, each code found or
+   compiled before it that has not run (HIPEP_BACKEND_WARMUP=0: not), so that
+   their first runs are as fast as later ones. 0, or nonzero (last_error). */
 HIPEP_BACKEND_API int hipep_backend_run(hipep_backend_code *code,
                                         void *const *tensor_data, void *stream);
 
