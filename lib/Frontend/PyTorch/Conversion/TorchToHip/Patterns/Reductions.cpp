@@ -1031,8 +1031,9 @@ class CumsumLowering : public OpConversionPattern<Torch::AtenCumsumOp> {
         arith::ConstantOp::create(rewriter, loc, axisType, axisAttr);
     Value init = hip::pytorch::emptyLike(rewriter, loc, input, target);
     auto zero = rewriter.getI64IntegerAttr(0);
-    auto sum = hip::CumSumOp::create(rewriter, loc, context, input, axisValue,
-                                     init, zero, zero);
+    auto sum =
+        hip::CumSumOp::create(rewriter, loc, context, input, axisValue, init,
+                              zero, zero, rewriter.getI64IntegerAttr(axis));
     rewriter.replaceOp(op, sum->getResult(0));
     return success();
   }
