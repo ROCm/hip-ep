@@ -59,6 +59,30 @@ bool allEqual(ArrayAttr values, int64_t expected) {
   });
 }
 
+// Whether the runtime runs `conv` on its depthwise window kernel
+// (tryLaunchDepthwiseWindow in conv_kernel.hip): one input and one output
+// channel per group, a square filter of a size it is built for, unit stride
+// and dilation, on gfx1151. rocMLIR lowers such a conv to one GEMM row per
+// channel and reads the input again for each tap.
+bool hasDepthwiseWindowKernel(Operation *anchor, StringRef arch) {
+  auto conv = dyn_cast<ConvOp>(anchor);
+  if (!conv || arch.split(':').first != "gfx1151")
+    return false;
+  auto input = dyn_cast<RankedTensorType>(conv.getInput().getType());
+  auto weights = dyn_cast<RankedTensorType>(conv.getWeights().getType());
+  if (!input || !weights || input.getRank() != 4 || weights.getRank() != 4 ||
+      !(input.getElementType().isF16() || input.getElementType().isBF16() ||
+        input.getElementType().isF32()))
+    return false;
+  int64_t group = static_cast<int64_t>(conv.getGroup());
+  int64_t size = weights.getDimSize(2);
+  return group > 1 && input.getDimSize(1) == group &&
+         weights.getDimSize(0) == group && weights.getDimSize(1) == 1 &&
+         weights.getDimSize(3) == size &&
+         llvm::is_contained({3, 5, 7, 9, 11}, size) &&
+         allEqual(conv.getStrides(), 1) && allEqual(conv.getDilations(), 1);
+}
+
 // The weights operand that an anchor's kernel can read as packed int4: the
 // filter of a 1x1 convolution, or the B operand [K, N] of a matmul or gemm
 // that does not transpose it.
@@ -835,14 +859,34 @@ RocMlirOp outline(const KernelParts &parts, bool elementwise,
 
 class AnchorPlanner {
 public:
-  AnchorPlanner(Block &block, bool int4Weights, bool attention)
-      : block(block), int4Weights(int4Weights), attention(attention) {}
+  AnchorPlanner(Block &block, bool int4Weights, bool attention, StringRef arch)
+      : block(block), int4Weights(int4Weights), attention(attention),
+        arch(arch) {}
 
+  // A depthwise conv that the runtime has a faster kernel for stays a HIP op
+  // when its rocMLIR kernel would fuse no computation. Whether it would is
+  // known only once every anchor has its plan, so the rest is then planned
+  // again without these convs, and can take the views they leave.
   SmallVector<KernelPlan> plan() {
+    SmallVector<KernelPlan> plans = planAnchors({});
+    DenseSet<Operation *> left;
+    for (const KernelPlan &plan : plans)
+      if (runsOnDepthwiseWindowKernel(plan))
+        left.insert(plan.anchor);
+    return left.empty() ? plans : planAnchors(left);
+  }
+
+  const DenseSet<Operation *> &getTaken() const { return taken; }
+
+private:
+  SmallVector<KernelPlan> planAnchors(const DenseSet<Operation *> &left) {
+    taken.clear();
+    inputViews.clear();
     SmallVector<KernelPlan> plans;
     for (Operation &op : block)
       if (std::optional<Decomposition> kind =
-              getAnchorKind(&op, int4Weights, attention))
+              getAnchorKind(&op, int4Weights, attention);
+          kind && !left.contains(&op))
         plans.push_back({&op, *kind, {}, {}});
     for (KernelPlan &plan : plans)
       claimInputViews(plan);
@@ -853,9 +897,31 @@ public:
     return plans;
   }
 
-  const DenseSet<Operation *> &getTaken() const { return taken; }
+  // Fusion saves the other op's kernel and a pass over memory, so a conv that
+  // fuses an elementwise op, on its result or its input, stays with rocMLIR.
+  // KernelRegion also takes a lone pointwise producer that is in no module, and
+  // a nearest upsample.
+  bool runsOnDepthwiseWindowKernel(const KernelPlan &plan) const {
+    if (plan.kind != Decomposition::None ||
+        !hasDepthwiseWindowKernel(plan.anchor, arch) ||
+        !plan.prologue.empty() ||
+        !llvm::all_of(plan.epilogue, llvm::IsaPred<TransposeOp>))
+      return false;
+    Value input = cast<ConvOp>(plan.anchor).getInput();
+    Operation *producer = input.getDefiningOp();
+    while (producer && inputViews.contains(producer)) {
+      std::optional<SmallVector<Value>> inputs =
+          getDataInputs(producer, Value());
+      input = Value();
+      for (Value v : inputs ? *inputs : SmallVector<Value>())
+        if (!isa<ContextType>(v.getType()) && !isInlineScalarConstant(v))
+          input = v;
+      producer = input ? input.getDefiningOp() : nullptr;
+    }
+    return !producer || !input.hasOneUse() || taken.contains(producer) ||
+           !(isFusablePrologue(producer) || isa<ResizeOp>(producer));
+  }
 
-private:
   // Whether `module` can run in the epilogue of the kernel that `kernel`
   // holds. Every value it computes from a kernel value keeps that value's
   // shape, since rocMLIR cannot invert a broadcast of an epilogue value. Only
@@ -1169,6 +1235,7 @@ private:
   Block &block;
   bool int4Weights;
   bool attention;
+  StringRef arch;
   DenseSet<Operation *> taken;
   // The views that an anchor reads as its input, which no epilogue takes. They
   // are not in `taken`: the outline absorbs them like any input view.
@@ -1374,7 +1441,7 @@ public:
         rewriter.setInsertionPoint(region);
         inlineRocMlirAttention(region, rewriter);
       }
-    AnchorPlanner planner(block, int4Weights, attention);
+    AnchorPlanner planner(block, int4Weights, attention, arch);
     SmallVector<KernelPlan> plans = planner.plan();
     claimed = &planner.getTaken();
     rankOneShape = Value();

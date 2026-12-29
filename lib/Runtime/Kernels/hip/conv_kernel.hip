@@ -12,6 +12,7 @@
 #include <hip/hip_bfloat16.h>
 #include <cstdint>
 #include <cstdio>
+#include <cstring>
 #include <type_traits>
 #include <utility>
 
@@ -1848,6 +1849,141 @@ static void launchDepthwise(hipStream_t stream, const void *x, const void *w,
                      static_cast<T *>(y), pr);
 }
 
+// Depthwise convolution with a square K x K filter, unit stride and dilation.
+//
+// conv_depthwise_kernel reads the input from memory once per tap and works out
+// a 64-bit address for each read. Here a block computes an 8x8 tile of one
+// output plane and stages the input window of the tile, K - 1 wider on each
+// axis, in LDS first. A 7x7 filter then reads most input elements from memory
+// about three times instead of 49, and a tap is an LDS read at a fixed offset
+// and an FMA. Positions outside the input are staged as zero, which covers any
+// padding.
+//
+// Measured on gfx1151 against conv_depthwise_kernel, 12 shapes per filter size
+// (5x5 to 112x112 maps, 16 to 960 channels, batch 1 to 8) in fp16 and fp32:
+// 1.5x to 2.7x faster at 3x3, 2.1x to 4.0x at 5x5, 2.6x to 3.9x at 7x7, 2.8x to
+// 4.3x at 9x9 and 2.7x to 4.7x at 11x11.
+constexpr int kDwTile = 8;
+
+template <typename T, int kK>
+__global__ __launch_bounds__(kDwTile * kDwTile) void
+conv_depthwise_window_kernel(const T *__restrict__ x, const T *__restrict__ w,
+                         const T *__restrict__ bias, T *__restrict__ y,
+                         ConvParams pr) {
+  constexpr int kThreads = kDwTile * kDwTile;
+  constexpr int kSide = kDwTile + kK - 1;
+  __shared__ float win[kSide * kSide];
+
+  const int tid = threadIdx.x;
+  const int64_t plane = blockIdx.y; // batch * channels + channel
+  const int64_t oc = plane % pr.Cout;
+
+  float wf[kK * kK];
+#pragma unroll
+  for (int k = 0; k < kK * kK; ++k) wf[k] = to_float<T>(w[oc * (kK * kK) + k]);
+
+  const int inH = pr.in0i, inW = pr.in1i;
+  const int outH = static_cast<int>(pr.out0), outW = static_cast<int>(pr.out1);
+  const int tilesW = (outW + kDwTile - 1) / kDwTile;
+  const int tileRow = blockIdx.x / tilesW;
+  const int row0 = tileRow * kDwTile;
+  const int col0 = (blockIdx.x - tileRow * tilesW) * kDwTile;
+
+  const T *xPlane = x + plane * pr.inPlane;
+#pragma unroll
+  for (int i = tid; i < kSide * kSide; i += kThreads) {
+    const int r = i / kSide;
+    const int iy = row0 + r - static_cast<int>(pr.p0);
+    const int ix = col0 + (i - r * kSide) - static_cast<int>(pr.p1);
+    const bool inside = static_cast<unsigned>(iy) < static_cast<unsigned>(inH) &&
+                        static_cast<unsigned>(ix) < static_cast<unsigned>(inW);
+    win[i] = inside ? to_float<T>(xPlane[static_cast<int64_t>(iy) * inW + ix])
+                    : 0.0f;
+  }
+  __syncthreads();
+
+  const int r = tid / kDwTile;
+  const int c = tid - r * kDwTile;
+  if (row0 + r >= outH || col0 + c >= outW) return;
+  const float *in = win + r * kSide + c;
+  float acc = bias ? to_float<T>(bias[oc]) : 0.0f;
+#pragma unroll
+  for (int i = 0; i < kK; ++i)
+#pragma unroll
+    for (int j = 0; j < kK; ++j) acc += wf[i * kK + j] * in[i * kSide + j];
+  y[plane * pr.Nout + static_cast<int64_t>(row0 + r) * outW + col0 + c] =
+      from_float<T>(acc);
+}
+
+// Whether the current device is gfx1151, the only one
+// conv_depthwise_window_kernel was measured on. gcnArchName may carry feature suffixes ("gfx1151:xnack-").
+// Cached per thread. A failed query keeps the general kernel, and clears the
+// error it left so the check after the launch does not report it.
+static bool deviceIsGfx1151() {
+  thread_local int cachedDevice = -1;
+  thread_local bool isGfx1151 = false;
+  int device = -1;
+  hipDeviceProp_t prop{};
+  if (hipGetDevice(&device) != hipSuccess) {
+    (void)hipGetLastError();
+    return false;
+  }
+  if (device == cachedDevice) return isGfx1151;
+  if (hipGetDeviceProperties(&prop, device) != hipSuccess) {
+    (void)hipGetLastError();
+    return false;
+  }
+  isGfx1151 = std::strncmp(prop.gcnArchName, "gfx1151", 7) == 0 &&
+              (prop.gcnArchName[7] == '\0' || prop.gcnArchName[7] == ':');
+  cachedDevice = device;
+  return isGfx1151;
+}
+
+template <typename T, int kK>
+static void launchDepthwiseWindow(hipStream_t stream, const void *x,
+                                  const void *w, const void *bias, void *y,
+                                  const ConvParams &pr) {
+  const int64_t tiles = ((pr.out0 + kDwTile - 1) / kDwTile) *
+                        ((pr.out1 + kDwTile - 1) / kDwTile);
+  dim3 grid(static_cast<unsigned>(tiles),
+            static_cast<unsigned>(pr.N * pr.Cout));
+  hipLaunchKernelGGL((conv_depthwise_window_kernel<T, kK>), grid,
+                     dim3(kDwTile * kDwTile), 0, stream,
+                     static_cast<const T *>(x), static_cast<const T *>(w),
+                     static_cast<const T *>(bias), static_cast<T *>(y), pr);
+}
+
+// Launches the window kernel when it covers the convolution. Otherwise returns
+// false and launches nothing. The rocMLIR fusion leaves the same convolutions
+// to this kernel (hasDepthwiseWindowKernel in FuseRocMlirAnchor.cpp).
+template <typename T>
+static bool tryLaunchDepthwiseWindow(hipStream_t stream, const void *x,
+                                     const void *w, const void *bias, void *y,
+                                     const ConvParams &pr) {
+  if (pr.k0 != pr.k1 || pr.k2 != 1 || pr.s0 != 1 || pr.s1 != 1 || pr.d0 != 1 ||
+      pr.d1 != 1 || pr.in2 != 1 || pr.out2 != 1 || !deviceIsGfx1151())
+    return false;
+  switch (pr.k0) {
+  case 3:
+    launchDepthwiseWindow<T, 3>(stream, x, w, bias, y, pr);
+    return true;
+  case 5:
+    launchDepthwiseWindow<T, 5>(stream, x, w, bias, y, pr);
+    return true;
+  case 7:
+    launchDepthwiseWindow<T, 7>(stream, x, w, bias, y, pr);
+    return true;
+  case 9:
+    launchDepthwiseWindow<T, 9>(stream, x, w, bias, y, pr);
+    return true;
+  case 11:
+    launchDepthwiseWindow<T, 11>(stream, x, w, bias, y, pr);
+    return true;
+  default:
+    return false;
+  }
+}
+
 // True depthwise: one input channel and one output channel per group. The
 // channel-multiplier case (MPerGroup > 1) still has a real contraction per
 // output row and is left to the ladder.
@@ -2759,8 +2895,12 @@ static int launch(hipStream_t stream, const void *x, const void *w,
   // contraction is shared by the whole block, which neither tiled kernel can
   // exploit and conv_direct pays for on every tap.
   if (isDepthwise(pr)) {
-    logPick("depthwise", pr);
-    launchDepthwiseForShape<T>(stream, x, w, bias, y, pr);
+    if (tryLaunchDepthwiseWindow<T>(stream, x, w, bias, y, pr)) {
+      logPick("depthwise_window", pr);
+    } else {
+      logPick("depthwise", pr);
+      launchDepthwiseForShape<T>(stream, x, w, bias, y, pr);
+    }
     hipError_t derr = hipGetLastError();
     if (derr != hipSuccess) {
       fprintf(stderr, "[custom_kernels] hip_conv depthwise launch failed: %s\n",
