@@ -7,6 +7,13 @@
 
 // RUN: hip-mlir-opt %s --hip-input-pipeline | FileCheck %s
 // RUN: hip-mlir-opt %s --hip-input-pipeline --hip-to-llvm-pipeline -o /dev/null
+// RUN: hip-mlir-opt %s --hip-input-pipeline --dump-pass-pipeline -o /dev/null 2>&1 | FileCheck %s --check-prefix=ORDER
+
+// ORDER: hip-normalize
+// ORDER: hip-recognize-nearest-upsample
+// ORDER: hip-fold-layer-norm
+// ORDER: hip-fuse-reduce-of-product
+// ORDER-NOT: hip-normalize
 
 module attributes {
   hipdnn.input_count = 3 : i64,
