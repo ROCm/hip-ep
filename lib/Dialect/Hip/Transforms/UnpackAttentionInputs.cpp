@@ -10,8 +10,9 @@
 // that still has a packed operand here is rewritten to that form.
 //
 // The pack axis moves to the front, which makes each part one contiguous run
-// of the transposed tensor. The parts are then slices that
-// hip-promote-strided-operands can hand to the runtime without a copy.
+// of the transposed tensor. hip-promote-strided-operands still reserves a
+// temporary for each part, but copies into it only when hip.is_contiguous
+// fails at run time; a contiguous part is read in place.
 //
 //   Before:
 //     %y = hip.multi_head_attention(%ctx)
