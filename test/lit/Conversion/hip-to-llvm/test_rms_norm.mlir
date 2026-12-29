@@ -139,6 +139,19 @@ func.func @rms_norm_fully_dynamic(%ctx: !hip.context, %input: memref<?x?xf16, 1>
   return
 }
 
+// CHECK-LABEL: @rms_norm_round_steps
+// CHECK: llvm.call @wrap_rms_norm_steps({{.*}}) : (!llvm.ptr, !llvm.ptr, !llvm.ptr, !llvm.ptr, i64, i64, i64, i64, i64, i64, i64, f32, i64) -> i32
+func.func @rms_norm_round_steps(%ctx: !hip.context) {
+  %input = memref.alloc() : memref<4x256xf16, 1>
+  %scale = memref.alloc() : memref<256xf32, 1>
+  %output = memref.alloc() : memref<4x256xf16, 1>
+  hip.rms_norm(%ctx)
+      ins(%input, %scale : memref<4x256xf16, 1>, memref<256xf32, 1>)
+      outs(%output : memref<4x256xf16, 1>)
+      {axis = -1 : i64, epsilon = 1.0e-05 : f32, round_steps, stash_type = 1 : i64}
+  return
+}
+
 // An f32 scale on an f16 input and output (a Cast folded into the norm) goes
 // through the same entry with a dtype per tensor.
 // CHECK-LABEL: @rms_norm_mixed_dtypes

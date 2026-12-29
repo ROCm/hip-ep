@@ -33,8 +33,14 @@ extern "C" {
 // process sharing a device must agree on one number.
 void hipdnn_ep_residency_budget_init(size_t budget_bytes);
 
-// Charge `bytes` against the budget. Returns 0 when the charge was taken and
-// non-zero when it would exceed the budget (nothing is charged in that case).
+enum {
+  HIPDNN_EP_RESIDENCY_SHORTFALL = -1,
+  HIPDNN_EP_RESIDENCY_REQUEST_TOO_LARGE = -2,
+};
+
+// Charge `bytes` against the budget. Returns 0 on success, SHORTFALL if freeing
+// existing allocations could make room, or REQUEST_TOO_LARGE if the request
+// exceeds the entire budget. A refused reservation does not change the charge.
 // Always succeeds against an unlimited budget, which still counts the bytes.
 int hipdnn_ep_residency_budget_reserve(size_t bytes);
 

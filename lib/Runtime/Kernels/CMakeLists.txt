@@ -60,6 +60,7 @@ set(_kernel_sources
     hip/elementwise_bitwise_kernel.hip
     hip/qelementwise_kernel.hip
     hip/reduce_product_kernel.hip
+    hip/sinkhorn_norm_kernel.hip
     hip/qmatmul_kernel.hip
     hip/qgemm_kernel.hip
     hip/qconv_kernel.hip
@@ -363,6 +364,11 @@ if(HIP_EP_KV_PARETO_ENABLED)
 endif()
 
 set(_paged_attention_autotune_dir ${CMAKE_CURRENT_SOURCE_DIR}/hip/autotune/paged_attention)
+set(_sparse_paged_attention_autotune_dir ${CMAKE_CURRENT_SOURCE_DIR}/hip/autotune/sparse_paged_attention)
+set_source_files_properties(hip/dynamic_sparse_attention_kernel.hip PROPERTIES
+    OBJECT_DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/hip/autotune/sparse_paged_attention/sparse_paged_attention_autotune.h;${CMAKE_CURRENT_SOURCE_DIR}/include/sparse_paged_attention_config.h")
+set_source_files_properties(hip/autotune/sparse_paged_attention/sparse_paged_attention_autotune.cpp PROPERTIES
+    OBJECT_DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/hip/autotune/sparse_paged_attention/sparse_paged_attention_autotune.h;${CMAKE_CURRENT_SOURCE_DIR}/include/sparse_paged_attention_config.h;${CMAKE_BINARY_DIR}/schemas/sparse_paged_attention_autotune_generated.h")
 foreach(_arch IN LISTS HIP_ARCHITECTURES)
     set(_ring_device_enabled 0)
     # gfx11-generic also runs on Strix Halo. Compile Ring into that release
@@ -462,6 +468,7 @@ foreach(_arch IN LISTS HIP_ARCHITECTURES)
         _ggml_autotune_sources(${_arch} _ggml_autotune_src)
     endif()
     _emit_lut_registry(${_arch} ${_paged_attention_autotune_dir} kPagedAttentionLut _paged_lut_src)
+    _emit_lut_registry(${_arch} ${_sparse_paged_attention_autotune_dir} kSparsePagedAttentionLut _sparse_paged_lut_src)
     hip_add_library(${_target} SHARED ${_arch_kernel_sources}
             ${_matmul_nbits_autotune_dir}/matmul_nbits_autotune.cpp
             ${_matmul_lut_src}
@@ -472,6 +479,8 @@ foreach(_arch IN LISTS HIP_ARCHITECTURES)
             ${_ggml_autotune_src}
             ${_paged_attention_autotune_dir}/paged_attention_autotune.cpp
             ${_paged_lut_src}
+            ${_sparse_paged_attention_autotune_dir}/sparse_paged_attention_autotune.cpp
+            ${_sparse_paged_lut_src}
         INCLUDE_DIRECTORIES
             ${CMAKE_CURRENT_SOURCE_DIR}/include
             # hip/kquant_abi.h, shared with the compiler.

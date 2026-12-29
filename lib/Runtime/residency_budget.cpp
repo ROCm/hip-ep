@@ -48,9 +48,11 @@ extern "C" void hipdnn_ep_residency_budget_init(size_t budget_bytes) {
 extern "C" int hipdnn_ep_residency_budget_reserve(size_t bytes) {
   Ledger &l = ledger();
   std::lock_guard<std::mutex> lock(l.mutex);
-  if (l.budget != 0 && bytes > l.budget - l.reserved) {
+  if (l.budget != 0 && bytes != 0 &&
+      (l.reserved > l.budget || bytes > l.budget - l.reserved)) {
     ++l.rejects;
-    return -1;
+    return bytes > l.budget ? HIPDNN_EP_RESIDENCY_REQUEST_TOO_LARGE
+                            : HIPDNN_EP_RESIDENCY_SHORTFALL;
   }
   l.reserved += bytes;
   if (l.reserved > l.peak) {

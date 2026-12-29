@@ -7,6 +7,7 @@
 #include <hip/hip_fp16.h>
 #include <hip/hip_runtime.h>
 #include <cmath>
+#include "paged_attention_wide.h"
 
 // Scalar Page fallback retained from upstream main a983306d. Its online
 // softmax math is unchanged; the session guard prevents writes after failure.
@@ -228,7 +229,7 @@ __global__ void __launch_bounds__(kAttentionThreads)
 // ceil((position + 1) / chunk) are read.
 
 inline int launch(void *stream_ptr, const hip_paged_attention_f16_desc &d,
-                  const int32_t *status) {
+                  const int32_t *status, float *wide_partials = nullptr) {
   const auto stream=static_cast<hipStream_t>(stream_ptr);
   const DeviceMeta meta{d.cum,d.past_seqlens,d.block_table};
   const int slots=int(int64_t(d.num_pages)*d.page_size);
@@ -237,6 +238,8 @@ inline int launch(void *stream_ptr, const hip_paged_attention_f16_desc &d,
       static_cast<__half*>(d.k_pool),static_cast<__half*>(d.v_pool),meta,
       d.tokens,d.batch,d.kv_num_heads,d.head_dim,d.page_size,d.table_columns,slots,status);
   if(hipGetLastError()!=hipSuccess)return HIP_PAGED_ATTENTION_HIP_ERROR;
+  int wide_rc=0;
+  if(paged_attention_wide::launch(stream,d,status,wide_partials,&wide_rc))return wide_rc;
   int device=0;
   int wave=32;
   if(hipGetDevice(&device)!=hipSuccess||

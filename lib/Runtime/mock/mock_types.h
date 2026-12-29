@@ -43,6 +43,7 @@ struct hipDeviceProp_t {
 // Forward declarations for mock GPU functions (defined in mock_gpu.cpp)
 extern "C" hipError_t hipGetDeviceCount(int *count);
 extern "C" hipError_t hipSetDevice(int device);
+extern "C" hipError_t hipGetDevice(int *device);
 extern "C" hipError_t hipGetDeviceProperties(hipDeviceProp_t *prop, int device);
 extern "C" hipError_t hipStreamCreate(hipStream_t *stream);
 extern "C" hipError_t hipStreamCreateWithFlags(hipStream_t *stream,

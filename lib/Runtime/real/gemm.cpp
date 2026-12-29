@@ -542,7 +542,7 @@ static int benchmarkGemmAlgos(
       maxws = heurs[i].workspaceSize;
   void *bench_ws = nullptr;
   size_t bench_ws_size = 0;
-  if (maxws > 0 && hipdnn_ep_state_ensure_workspace(state, maxws) == 0) {
+  if (maxws > 0 && hipdnn_ep_state_try_workspace(state, maxws) == 0) {
     bench_ws = hipdnn_ep_state_get_workspace(state);
     bench_ws_size = hipdnn_ep_state_get_workspace_size(state);
   }

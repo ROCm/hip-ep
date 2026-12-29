@@ -187,8 +187,30 @@ the compiler identity. For each operation instance the backend:
    (`Core/HostLaunchLowering`), both referenced by the operation for its
    lowering.
 
-The tools run as subprocesses from the verified package, about a second per
-distinct operation instance on Strix Halo, and the compiled model is cached.
+Core runs tools as subprocesses from the verified package. One pool per
+compilation runs the providers' product preparations and device units.
+Each provider assigns product indices and adds images and grid functions
+in first-use order so the modules are byte-identical at every job count.
+By default the pool uses one job per physical core, falling back to hardware
+threads if the physical count is unavailable. The positive `jobs` pass
+option takes precedence over `HIP_EP_LOOM_COMPILE_JOBS`. Set either to `1`
+for serial compiles. An invalid environment value emits a warning and uses
+the default. The compiled model is cached separately from the recipe
+outputs described below.
+
+Providers describe tool inputs as a recipe invocation with ordered arguments
+and named generated files. The session hashes the invocation, package identity,
+target and child environment to share identical tool work across providers.
+Core stages the inputs, runs the tools and returns named outputs. Providers
+validate those outputs and assemble the runtime image.
+
+Recipe tools receive a fixed C locale, package-local library or DLL search
+paths and a temporary directory inside compiler scratch. On Windows the
+session captures SystemRoot, SystemDrive and WINDIR. The digest includes the
+captured settings and fixed locale. Resolved scratch and package paths are
+excluded because they only locate files whose identity is already captured
+by the invocation and package digest. The recipe tools do not inherit
+ambient tool overrides.
 
 ## Execution
 
@@ -288,6 +310,27 @@ commands and how each shipped table is generated.
   compiled-model cache key, and each board gets its own cache directory, so a
   change to any of them recompiles instead of reusing a stale model.
 
+### Recipe output cache
+
+The `compile-cache` option of `loom-compile` takes an existing directory.
+Core stores named, checksummed tool outputs under `loom-cache/v1` there.
+An empty path or `HIP_EP_LOOM_COMPILE_CACHE=0` disables recipe cache reads
+and writes. This setting does not disable the compiled-model cache.
+
+The session uses the same invocation digest to share work within a module
+and across graphs. During planning, the provider validates the device image
+and builds the host grid function privately. If either step fails, the
+session recompiles that invocation and replaces the rejected entry. A fully
+cached compile starts no worker pool.
+
+After all plans materialize successfully, the pass publishes new tool outputs in
+one batch. It skips the batch if the publication locks cannot be acquired
+within their shared timeout. Each file is written with mode 0600 on POSIX and
+inherits the board directory's ACL on Windows. Readers see completed files
+after an atomic rename. The cache keeps up to 512 MiB per board and evicts
+entries oldest publication first. Lock-free hits leave the publication order
+unchanged.
+
 ## Validation and performance
 
 | Gate | What it shows | How |
@@ -363,11 +406,11 @@ public:
   virtual ArrayRef<StringRef> getOperationNames() const = 0;
   /// Recipes and a toolchain target exist for this processor.
   virtual llvm::Error checkTarget(const DeviceTarget &target) const = 0;
-  /// Pure: no diagnostics, no IR changes; agrees with compile().
+  /// Pure: no diagnostics or IR changes.
   virtual Probe probe(Operation *op, const CompileSession &session) const = 0;
-  /// Compiles the selected operations: images and grid functions.
-  virtual LogicalResult compile(ArrayRef<Operation *> ops,
-                                CompileSession &session) const = 0;
+  /// Plans without changing IR or emitting diagnostics.
+  virtual llvm::Expected<std::unique_ptr<CompilePlan>>
+  plan(ArrayRef<Operation *> ops, CompileSession &session) const = 0;
   /// Lowers the compiled operations to their launcher calls.
   virtual void populateLoweringPatterns(const LLVMTypeConverter &converter,
                                         RewritePatternSet &patterns) const = 0;
@@ -382,8 +425,12 @@ public:
   module's operations by owner. A module without owned operations needs no
   device. Otherwise it resolves the target once, asks each provider's
   `checkTarget`, probes every operation (`Rejected` stops compilation with
-  the provider's reason, `Declined` keeps hip-ep's path) and hands the
-  selected ones to `compile`. `loom-compile-packed-matmul` remains as an
+  the provider's reason, `Declined` keeps hip-ep's path) and plans the
+  selected ones in provider first-use order. The plans expose ordered products
+  and diagnostic anchors. Core runs their preparation and independent device
+  units in the session's pool, reports the first failure in plan order and
+  joins the workers before the providers materialize images and grid functions
+  on the pass thread. `loom-compile-packed-matmul` remains as an
   alias of the pass while scripts move.
 - `include/hip/Loom/Loom.h` keeps four hooks: the compile pass, the lowering
   of every provider, the package identity and packed matmul's accepted
@@ -394,8 +441,8 @@ Packed matmul is the first provider
 checks the pass used to make (dense rows, an entry function, the arithmetic,
 a decoder for the encoding) and the packed compiler's 32-bit K and N limit
 (`checkPackedDimensions`, which the compiler asks too), so a selected
-operation compiles unless a tool fails. Its compile keeps one product per
-encoding, N, K and storage, as before.
+operation compiles unless a tool fails. Its plan keeps one image and grid
+function per distinct recipe invocation.
 
 Two limits to lift before an operator other than packed matmul:
 
@@ -412,14 +459,13 @@ The next steps, each behavior-preserving and checked with the identity gate
 
 1. **Done:** the interface, the registry and the generic pass, with packed
    matmul as the first provider around its compiler.
-2. **A shared recipe compiler.** Split the packed compiler into a recipe
-   compiler in `Core` (verify the package, link, prepare, compile,
-   assemble) and packed matmul's description of its invocation, replacing
-   `compile` with a `describe` that returns a `RecipeInvocation`: the root
-   recipe and flags, schedule libraries, compile-time scalars, the live
-   dimensions (issue scalars) and the buffer bindings with their roles and
-   extents. `hip-loom-prepare` then takes named bindings instead of the
-   fixed projection roles.
+2. **A shared recipe compiler.** Core owns the recipe invocation, the tool
+   runner, the session's scheduler and the compile cache; each operator
+   builds its invocations and assembles its image from the named tool
+   outputs. Remaining: carry the live dimensions (issue scalars) and the
+   buffer bindings with their roles and extents in the invocation, so
+   `hip-loom-prepare` takes named bindings instead of the fixed projection
+   roles.
 3. **The general image and launcher** below, with packed matmul moved onto
    them (the code objects stay identical; the image format and its cache
    identity change).

@@ -7804,11 +7804,15 @@ static hipError_t scratchMalloc(T** ptr, size_t bytes) {
 // Grows a cached scratch buffer to `need` elements. Null when the device is
 // full; the buffer is then empty, so the next call tries again.
 template <typename T>
-static T* ensureScratch(T*& buf, size_t& elems, size_t need) {
+static T* ensureScratch(T*& buf, size_t& elems, size_t need,
+                        hipError_t* status = nullptr) {
+    if (status) *status = hipSuccess;
     if (buf && elems >= need) return buf;
     if (buf) hipFree(buf);
     elems = 0;
-    if (scratchMalloc(&buf, need * sizeof(T)) != hipSuccess) return nullptr;
+    const hipError_t err = scratchMalloc(&buf, need * sizeof(T));
+    if (status) *status = err;
+    if (err != hipSuccess) return nullptr;
     elems = need;
     return buf;
 }
@@ -7817,8 +7821,15 @@ static T* ensureScratch(T*& buf, size_t& elems, size_t need) {
 static _Float16* g_dq_buf = nullptr;
 static size_t    g_dq_buf_elems = 0;
 
-static _Float16* ensureDqBuffer(int N, int K) {
-    return ensureScratch(g_dq_buf, g_dq_buf_elems, static_cast<size_t>(N) * K);
+static _Float16* ensureDqBuffer(int N, int K,
+                                const HipMatmulNbitsWorkspace* workspace,
+                                bool required) {
+    const size_t elems = static_cast<size_t>(N) * K;
+    if (workspace) {
+        return static_cast<_Float16*>(workspace->acquire(
+            workspace->context, elems * sizeof(_Float16), required));
+    }
+    return ensureScratch(g_dq_buf, g_dq_buf_elems, elems);
 }
 
 /* -----------------------------------------------------------------------
@@ -7930,13 +7941,14 @@ static int tuneWmmaConfig(
     const unsigned char* B,
     const _Float16* scales, const _Float16* zeros,
     int gs, int ngk,
-    _Float16* C, int ldc, bool has_zp, int b_row_bytes = 0)
+    _Float16* C, int ldc, bool has_zp, int b_row_bytes, const HipMatmulNbitsWorkspace* workspace)
 {
     hipEvent_t ev0, ev1;
     hipEventCreate(&ev0);
     hipEventCreate(&ev1);
 
-    _Float16* dq_buf = ensureDqBuffer(N, K);
+    _Float16* dq_buf = b_row_bytes == 0
+        ? ensureDqBuffer(N, K, workspace, /*required=*/false) : nullptr;
 
     float best_ms = 1e30f;
     int   best_id = wmmaFallbackConfig(N, K, gs);
@@ -8086,7 +8098,8 @@ static int getOrTuneWmmaConfig(
     const unsigned char* B,
     const _Float16* scales, const _Float16* zeros,
     int gs, int ngk,
-    _Float16* C, int ldc, bool has_zp, int b_row_bytes = 0)
+    _Float16* C, int ldc, bool has_zp, int b_row_bytes = 0,
+    const HipMatmulNbitsWorkspace* workspace = nullptr)
 {
     const int forced = forcedWmmaConfig();
     // A forced config at a padded stride must still read B directly; the
@@ -8114,7 +8127,7 @@ static int getOrTuneWmmaConfig(
 
     int best = tuneWmmaConfig(stream, M, N, K, A, lda, B,
                                scales, zeros, gs, ngk, C, ldc, has_zp,
-                               b_row_bytes);
+                               b_row_bytes, workspace);
     wmma_cache[key] = best;
 
     MATMUL_NBITS_AUTOTUNE_LOG(
@@ -9732,7 +9745,8 @@ static int tuneWmmaConfigU3(
     const unsigned char* B,
     const _Float16* scales, const unsigned char* zeros,
     int gs, int ngk,
-    _Float16* C, int ldc, bool has_zp)
+    _Float16* C, int ldc, bool has_zp,
+    const HipMatmulNbitsWorkspace* workspace)
 {
     hipEvent_t ev0, ev1;
     hipEventCreate(&ev0);
@@ -9744,7 +9758,7 @@ static int tuneWmmaConfigU3(
     constexpr int ITERS  = 7;
 
     // Scratch fp16 buffer for the separate-dequant configs (fused=false).
-    _Float16* dq_buf = ensureDqBuffer(N, K);
+    _Float16* dq_buf = ensureDqBuffer(N, K, workspace, /*required=*/false);
 
     // --- Clock settle -------------------------------------------------------
     // Autotune compares configs by wall-time, so every config must be measured
@@ -9843,7 +9857,8 @@ static int getOrTuneWmmaConfigU3(
     const unsigned char* B,
     const _Float16* scales, const unsigned char* zeros,
     int gs, int ngk,
-    _Float16* C, int ldc, bool has_zp)
+    _Float16* C, int ldc, bool has_zp,
+    const HipMatmulNbitsWorkspace* workspace)
 {
     std::string key = wmmaU3CacheKey(M, N, K, gs, has_zp);
 
@@ -9854,7 +9869,7 @@ static int getOrTuneWmmaConfigU3(
         return it->second;
 
     int best = tuneWmmaConfigU3(stream, M, N, K, A, lda, B,
-                                 scales, zeros, gs, ngk, C, ldc, has_zp);
+                                 scales, zeros, gs, ngk, C, ldc, has_zp, workspace);
     wmma_u3_cache[key] = best;
 
     MATMUL_NBITS_AUTOTUNE_LOG(
@@ -10452,7 +10467,8 @@ static int tuneWmmaConfigU2(
     const unsigned char* B,
     const _Float16* scales, const ZPT* zeros,
     int gs, int ngk,
-    _Float16* C, int ldc, bool has_zp)
+    _Float16* C, int ldc, bool has_zp,
+    const HipMatmulNbitsWorkspace* workspace)
 {
     hipEvent_t ev0, ev1;
     hipEventCreate(&ev0);
@@ -10463,7 +10479,7 @@ static int tuneWmmaConfigU2(
     constexpr int WARMUP = 2;
     constexpr int ITERS  = 7;
 
-    _Float16* dq_buf = ensureDqBuffer(N, K);
+    _Float16* dq_buf = ensureDqBuffer(N, K, workspace, /*required=*/false);
 
     // --- Clock settle (see tuneWmmaConfigU3 for rationale) ---------------
     {
@@ -10553,7 +10569,8 @@ static int getOrTuneWmmaConfigU2(
     const unsigned char* B,
     const _Float16* scales, const ZPT* zeros,
     int gs, int ngk,
-    _Float16* C, int ldc, bool has_zp)
+    _Float16* C, int ldc, bool has_zp,
+    const HipMatmulNbitsWorkspace* workspace)
 {
     // fp16 (fractional) and uint8 (integer) zero-points compile to distinct
     // kernels, so they must not share a tuned config.
@@ -10569,7 +10586,7 @@ static int getOrTuneWmmaConfigU2(
     int best = matmulNbitsLutWmmaConfigU2(M, N, K, gs, has_zp);
     if (best < 0)
         best = tuneWmmaConfigU2<ZPT>(stream, M, N, K, A, lda, B,
-                                   scales, zeros, gs, ngk, C, ldc, has_zp);
+                                   scales, zeros, gs, ngk, C, ldc, has_zp, workspace);
     wmma_u2_cache[key] = best;
 
     MATMUL_NBITS_AUTOTUNE_LOG(
@@ -10873,17 +10890,11 @@ extern "C" void hip_matmul_nbits_convert_scale_fp32_to_fp16(
 
 static _Float16* g_fp32cast_a_buf = nullptr;
 static size_t    g_fp32cast_a_elems = 0;
-static _Float16* ensureFp32CastABuffer(size_t elems) {
-    return ensureScratch(g_fp32cast_a_buf, g_fp32cast_a_elems, elems);
-}
 
 static _Float16* g_fp32cast_c_buf = nullptr;
 static size_t    g_fp32cast_c_elems = 0;
-static _Float16* ensureFp32CastCBuffer(size_t elems) {
-    return ensureScratch(g_fp32cast_c_buf, g_fp32cast_c_elems, elems);
-}
 
-extern "C" int hip_matmul_nbits(
+extern "C" int hip_matmul_nbits_with_workspace(
     void* stream,
     const void* A,
     const void* B,
@@ -10898,7 +10909,8 @@ extern "C" int hip_matmul_nbits(
     int64_t element_size_bytes,
     int64_t zp_elem_size,
     const void* pre_unpacked_zp_u8,
-    const void* pre_unpacked_zp_fp16) {
+    const void* pre_unpacked_zp_fp16,
+    const HipMatmulNbitsWorkspace* workspace) {
   if (bits != 2 && bits != 3 && bits != 4 && bits != 8) {
     fprintf(stderr,
             "[custom_kernels] hip_matmul_nbits: only bits=2, bits=3, bits=4 "
@@ -10918,21 +10930,28 @@ extern "C" int hip_matmul_nbits(
     const int64_t a_elems = batch_count * M * K;
     const int64_t c_elems = batch_count * M * N;
 
-    _Float16* a_fp16 = ensureFp32CastABuffer(static_cast<size_t>(a_elems));
-    _Float16* c_fp16 = ensureFp32CastCBuffer(static_cast<size_t>(c_elems));
-    if (!a_fp16 || !c_fp16) {
+    hipError_t cast_alloc = hipSuccess;
+    _Float16* a_fp16 = ensureScratch(g_fp32cast_a_buf, g_fp32cast_a_elems,
+                                    static_cast<size_t>(a_elems), &cast_alloc);
+    _Float16* c_fp16 = a_fp16
+        ? ensureScratch(g_fp32cast_c_buf, g_fp32cast_c_elems,
+                        static_cast<size_t>(c_elems), &cast_alloc)
+        : nullptr;
+    if (!c_fp16) {
+      if (cast_alloc == hipSuccess) cast_alloc = hipErrorInvalidValue;
       fprintf(stderr,
-              "[custom_kernels] hip_matmul_nbits: fp32 cast scratch alloc failed\n");
-      return -1;
+              "[custom_kernels] hip_matmul_nbits: fp32 cast scratch alloc failed: %s\n",
+              hipGetErrorString(cast_alloc));
+      return static_cast<int>(cast_alloc);
     }
 
     launchCastFp32ToFp16(cast_stream, static_cast<const float*>(A), a_fp16, a_elems);
 
-    int rc = hip_matmul_nbits(
+    int rc = hip_matmul_nbits_with_workspace(
         stream, a_fp16, B, scales, zero_points, bias, c_fp16,
         M, N, K, batch_count, bits, block_size,
         /*element_size_bytes=*/2, zp_elem_size,
-        pre_unpacked_zp_u8, pre_unpacked_zp_fp16);
+        pre_unpacked_zp_u8, pre_unpacked_zp_fp16, workspace);
     if (rc != 0) return rc;
 
     launchCastFp16ToFp32(cast_stream, c_fp16, static_cast<float*>(output), c_elems);
@@ -11187,9 +11206,9 @@ extern "C" int hip_matmul_nbits(
         const auto* z_ptr = static_cast<const _Float16*>(z_u2);
         int cfg_id = getOrTuneWmmaConfigU2<_Float16>(
             hip_stream, iM, iN, iK, a_ptr, lda, b_ptr,
-            s_ptr, z_ptr, gs, ngk, o_ptr, ldc, has_zp);
+            s_ptr, z_ptr, gs, ngk, o_ptr, ldc, has_zp, workspace);
         _Float16* dq_buf = kWmmaU2Configs[cfg_id].fused
-                               ? nullptr : ensureDqBuffer(iN, iK);
+                               ? nullptr : ensureDqBuffer(iN, iK, workspace, /*required=*/true);
         if (!kWmmaU2Configs[cfg_id].fused && !dq_buf)
           return static_cast<int>(hipErrorOutOfMemory);
         launchWmmaConfigU2<_Float16>(cfg_id, hip_stream, iM, iN, iK, a_ptr, lda,
@@ -11199,9 +11218,9 @@ extern "C" int hip_matmul_nbits(
         const auto* z_ptr = static_cast<const unsigned char*>(z_u2);
         int cfg_id = getOrTuneWmmaConfigU2(
             hip_stream, iM, iN, iK, a_ptr, lda, b_ptr,
-            s_ptr, z_ptr, gs, ngk, o_ptr, ldc, has_zp);
+            s_ptr, z_ptr, gs, ngk, o_ptr, ldc, has_zp, workspace);
         _Float16* dq_buf = kWmmaU2Configs[cfg_id].fused
-                               ? nullptr : ensureDqBuffer(iN, iK);
+                               ? nullptr : ensureDqBuffer(iN, iK, workspace, /*required=*/true);
         if (!kWmmaU2Configs[cfg_id].fused && !dq_buf)
           return static_cast<int>(hipErrorOutOfMemory);
         launchWmmaConfigU2(cfg_id, hip_stream, iM, iN, iK, a_ptr, lda, b_ptr,
@@ -11359,7 +11378,7 @@ extern "C" int hip_matmul_nbits(
       bool has_zp = (z_ptr != nullptr);
       int cfg_id = getOrTuneWmmaConfigU3(
           hip_stream, iM, iN, iK, a_ptr, lda, b_ptr,
-          s_ptr, z_ptr, gs, ngk, o_ptr, ldc, has_zp);
+          s_ptr, z_ptr, gs, ngk, o_ptr, ldc, has_zp, workspace);
 
       CUSTOM_KERNELS_DEBUG_LOG(
           "[custom_kernels] hip_matmul_nbits: u3 WMMA M=%d N=%d K=%d "
@@ -11368,7 +11387,7 @@ extern "C" int hip_matmul_nbits(
           bias ? "yes" : "null", cfg_id);
 
       _Float16* dq_buf = kWmmaU3Configs[cfg_id].fused
-                             ? nullptr : ensureDqBuffer(iN, iK);
+                             ? nullptr : ensureDqBuffer(iN, iK, workspace, /*required=*/true);
       if (!kWmmaU3Configs[cfg_id].fused && !dq_buf)
         return static_cast<int>(hipErrorOutOfMemory);
       launchWmmaConfigU3(cfg_id, hip_stream, iM, iN, iK, a_ptr, lda, b_ptr,
@@ -11598,9 +11617,9 @@ extern "C" int hip_matmul_nbits(
 
     int wmma_cfg = getOrTuneWmmaConfig(hip_stream, iM, iN, K_pad, a_pad, K_pad,
                                        b_ptr, s_ptr, z_ptr, gs, ngk, out_ptr,
-                                       ldc, has_zp);
+                                       ldc, has_zp, /*b_row_bytes=*/0, workspace);
     _Float16* dq_buf =
-        kWmmaConfigs[wmma_cfg].fused ? nullptr : ensureDqBuffer(iN, K_pad);
+        kWmmaConfigs[wmma_cfg].fused ? nullptr : ensureDqBuffer(iN, K_pad, workspace, /*required=*/true);
     if (!kWmmaConfigs[wmma_cfg].fused && !dq_buf)
       return static_cast<int>(hipErrorOutOfMemory);
     launchWmmaConfig(wmma_cfg, hip_stream, iM, iN, K_pad, a_pad, K_pad, b_ptr,
@@ -11655,10 +11674,10 @@ extern "C" int hip_matmul_nbits(
     bool has_zp = (z_ptr != nullptr);
     int wmma_cfg = getOrTuneWmmaConfig(
         hip_stream, iM, iN, iK, a_ptr, lda, b_ptr,
-        s_ptr, z_ptr, gs, ngk, out_ptr, ldc, has_zp);
+        s_ptr, z_ptr, gs, ngk, out_ptr, ldc, has_zp, /*b_row_bytes=*/0, workspace);
 
     _Float16* dq_buf = kWmmaConfigs[wmma_cfg].fused
-                           ? nullptr : ensureDqBuffer(iN, iK);
+                           ? nullptr : ensureDqBuffer(iN, iK, workspace, /*required=*/true);
     if (!kWmmaConfigs[wmma_cfg].fused && !dq_buf)
       return static_cast<int>(hipErrorOutOfMemory);
     launchWmmaConfig(wmma_cfg, hip_stream,
@@ -11945,5 +11964,27 @@ extern "C" int hip_matmul_nbits(
             hipGetErrorString(err));
   }
   return static_cast<int>(err);
+}
+
+extern "C" int hip_matmul_nbits(
+    void* stream,
+    const void* A,
+    const void* B,
+    const void* scales,
+    const void* zero_points,
+    const void* bias,
+    void* output,
+    int64_t M, int64_t N, int64_t K,
+    int64_t batch_count,
+    int64_t bits,
+    int64_t block_size,
+    int64_t element_size_bytes,
+    int64_t zp_elem_size,
+    const void* pre_unpacked_zp_u8,
+    const void* pre_unpacked_zp_fp16) {
+  return hip_matmul_nbits_with_workspace(
+      stream, A, B, scales, zero_points, bias, output, M, N, K, batch_count,
+      bits, block_size, element_size_bytes, zp_elem_size, pre_unpacked_zp_u8,
+      pre_unpacked_zp_fp16, nullptr);
 }
 #endif // !defined(HIP_EP_DEVICE_ONLY)

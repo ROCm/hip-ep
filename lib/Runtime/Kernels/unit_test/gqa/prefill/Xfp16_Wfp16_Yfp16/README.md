@@ -34,7 +34,7 @@ the legacy `ITERS` flag does not select native sampling counts.
 
 ## Shape coverage (3 tiers)
 
-`test_gqa_prefill.cpp`'s `main()` has an explicit `cases[]` array (75 rows,
+`test_gqa_prefill.cpp`'s `main()` has an explicit `cases[]` array (90 rows,
 each commented with why it exists) -- a hand-picked set of (categorical
 situation, typical shape) pairs. Rows 0-28 are
 the original real-model/sink/window matrix (typical `sq` of 512/1000/2048,
@@ -47,7 +47,7 @@ causal attention) is now multithreaded over `(batch, query-head)` pairs so
 this wider range -- especially the 2 `sq=8192` rows -- stays inside the
 shared ~30 min tier3 budget. `COVERAGE=1|2|3` (default 3, `make test
 COVERAGE=N` or env `HIPDNN_UT_COVERAGE`) picks a fixed index subset of that
-array (`kTier1` 26 rows, `kTier2` 68 rows, tier3 all 75) chosen so tier1
+array (`kTier1` 35 rows, `kTier2` 83 rows, tier3 all 90) chosen so tier1
 still touches every `D`(64/96/128/256)/sink-mode/window-on-off/chunked-prefill
 (`past>0`)/must-decline value, window 1, a window wider than the sequence,
 batch 2, the sink + smooth + window combination and every prefill kernel
@@ -55,7 +55,7 @@ route, plus 2 of the cheap `sq=128` rows; tier2 keeps every tier1 row and
 adds all 8 `sq=128` rows (cheap) and all the routing and head_dim 96 rows
 but deliberately excludes the 2 expensive
 `sq=8192` rows (tier3-only, a budget trade-off). At startup the exe prints
-`coverage=N -> running <n>/75 gqa_prefill cases`. No human edits a shape
+`coverage=N -> running <n>/90 gqa_prefill cases`. No human edits a shape
 list -- there is no `shapes.csv` or `gen_data.py` in this leaf.
 
 The original 29 cases (rows 0-28) cover:
@@ -133,6 +133,29 @@ flags cannot be combined with this selector.
 Configuration diagnostics are opt-in; see the logging note below.
 CPU reference and configuration selection are unchanged.
 
-Online configuration logging is disabled by default (`unlogged` in CSV).
+Legacy online configuration logging is disabled by default (`unlogged` in CSV).
+Versioned entries return their selected configuration through the structured
+v2 result, which the CSV records without legacy log capture.
 Use `HIPDNN_UT_GQA_DIAGNOSTIC=1` only for a separate diagnostic run.
 Lookup/rank retain explicit configurations; use rank output for LUT refresh.
+
+### Versioned shared prefill
+
+For FP16 D256 without a sink, smooth softmax or key bias, the leaf and
+production wrapper use `hip_gqa_flash_prefill_configured_v2` for a valid LUT
+hit and `hip_gqa_flash_prefill_online_v2` on a true table miss. Both include
+HB6 where it divides the head group. Positive windows are supported by this
+entry; the unchanged legacy configured entry still declines them. Legacy
+negative cases exercise that legacy contract explicitly.
+
+`--slice 1 --nd 2 --hb 6 --bkv 32` (Make: `SLICE=1 ND=2 HB=6 BKV=32`)
+selects key-range slicing for a global D256 prefill with total KV greater
+than 8192. The caller queries/allocates partial storage outside timing. The
+FP32 M/L/O producer and stable merge are shared with Page. A positive window,
+short context or insufficient workspace rejects an explicit sliced request.
+
+Rows 85--89 exercise HB6, a sliced unaligned history, windows 1/1024, and
+batch 3 in every coverage tier. The explicit versioned cases also verify
+invalid geometry/slice requests and insufficient workspace cannot change a
+previous valid output. Configuration comes back through the structured v2
+result; these paths do not enable the legacy logging capture in timed calls.

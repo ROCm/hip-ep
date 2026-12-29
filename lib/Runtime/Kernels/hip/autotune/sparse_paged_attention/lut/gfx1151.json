@@ -1,0 +1,104 @@
+{
+  "schema_version": 1,
+  "kernel_abi": "sparse_paged_fp16_pshd_v1",
+  "gpu_arch": "gfx1151",
+  "op": "sparse_paged_attention",
+  "layout": "PSHD",
+  "dtype": "Fp16",
+  "configs": [
+    {
+      "waves": 4,
+      "splits": 0
+    },
+    {
+      "waves": 2,
+      "splits": 0
+    },
+    {
+      "waves": 4,
+      "splits": 16
+    },
+    {
+      "waves": 4,
+      "splits": 4
+    },
+    {
+      "waves": 2,
+      "splits": 16
+    }
+  ],
+  "points": [
+    {
+      "phase": "Decode",
+      "shape": "B1_H16_G2_D256_P36_S256_M32_q1_past8191_k2051_countscausal_indicesshuffled_mappermuted_alias1_scale0.0625_seed1223_errornone_syncoff",
+      "runtime_shape": "b1_t1_h16_g2_d256_s256_k2051_z0_c8192",
+      "config": 2
+    },
+    {
+      "phase": "Decode",
+      "shape": "B1_H16_G2_D256_P132_S256_M128_q1_past32767_k2051_countscausal_indicesshuffled_mappermuted_alias1_scale0.0625_seed1223_errornone_syncoff",
+      "runtime_shape": "b1_t1_h16_g2_d256_s256_k2051_z0_c32768",
+      "config": 2
+    },
+    {
+      "phase": "Decode",
+      "shape": "B1_H16_G2_D256_P516_S256_M512_q1_past131071_k2051_countscausal_indicesshuffled_mappermuted_alias1_scale0.0625_seed1223_errornone_syncoff",
+      "runtime_shape": "b1_t1_h16_g2_d256_s256_k2051_z0_c131072",
+      "config": 2
+    },
+    {
+      "phase": "Prefill",
+      "shape": "B1_H16_G2_D256_P5_S256_M1_q128_past0_k2051_countscausal_indicesshuffled_mappermuted_alias1_scale0.0625_seed1223_errornone_syncoff",
+      "runtime_shape": "b1_t128_h16_g2_d256_s256_k2051_z0_c256",
+      "config": 0
+    },
+    {
+      "phase": "Prefill",
+      "shape": "B1_H16_G2_D256_P6_S256_M2_q512_past0_k2051_countscausal_indicesshuffled_mappermuted_alias1_scale0.0625_seed1223_errornone_syncoff",
+      "runtime_shape": "b1_t512_h16_g2_d256_s256_k2051_z0_c512",
+      "config": 0
+    },
+    {
+      "phase": "Prefill",
+      "shape": "B1_H16_G2_D256_P12_S256_M8_q2048_past0_k2051_countscausal_indicesshuffled_mappermuted_alias1_scale0.0625_seed1223_errornone_syncoff",
+      "runtime_shape": "b1_t2048_h16_g2_d256_s256_k2051_z0_c2048",
+      "config": 0
+    },
+    {
+      "phase": "Prefill",
+      "shape": "B1_H16_G2_D256_P36_S256_M32_q8192_past0_k2051_countscausal_indicesshuffled_mappermuted_alias1_scale0.0625_seed1223_errornone_syncoff",
+      "runtime_shape": "b1_t8192_h16_g2_d256_s256_k2051_z0_c8192",
+      "config": 0
+    },
+    {
+      "phase": "Prefill",
+      "shape": "B1_H16_G2_D256_P36_S256_M32_q128_past8064_k2051_countscausal_indicesshuffled_mappermuted_alias1_scale0.0625_seed1223_errornone_syncoff",
+      "runtime_shape": "b1_t128_h16_g2_d256_s256_k2051_z0_c8192",
+      "config": 0
+    },
+    {
+      "phase": "Prefill",
+      "shape": "B1_H16_G2_D256_P36_S256_M32_q512_past7680_k2051_countscausal_indicesshuffled_mappermuted_alias1_scale0.0625_seed1223_errornone_syncoff",
+      "runtime_shape": "b1_t512_h16_g2_d256_s256_k2051_z0_c8192",
+      "config": 0
+    },
+    {
+      "phase": "Decode",
+      "shape": "B4_H16_G2_D256_P132_S256_M32_q1+1+1+1_past8191+8191+8191+8191_k2051_countscausal_indicesshuffled_mappermuted_alias1_scale0.0625_seed1223_errornone_syncoff",
+      "runtime_shape": "b4_t4_h16_g2_d256_s256_k2051_z0_c8192",
+      "config": 3
+    },
+    {
+      "phase": "Decode",
+      "shape": "B1_H16_G2_D128_P36_S256_M32_q1_past8191_k2051_countscausal_indicesshuffled_mappermuted_alias1_scale0.0883883461_seed1223_errornone_syncoff",
+      "runtime_shape": "b1_t1_h16_g2_d128_s256_k2051_z0_c8192",
+      "config": 4
+    },
+    {
+      "phase": "Prefill",
+      "shape": "B1_H16_G2_D128_P5_S256_M1_q128_past0_k2051_countscausal_indicesshuffled_mappermuted_alias1_scale0.0883883461_seed1223_errornone_syncoff",
+      "runtime_shape": "b1_t128_h16_g2_d128_s256_k2051_z0_c256",
+      "config": 1
+    }
+  ]
+}
