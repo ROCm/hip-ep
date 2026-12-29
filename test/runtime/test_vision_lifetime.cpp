@@ -62,7 +62,8 @@ int main() {
   check(!ExpertGroup::lookup(1, "a", false), "cross-device pairing");
 
   std::atomic<int> unloads{0};
-  a->confirm(1);
+  DecoderPartition first(a, 1), second(a, 0);
+  second.confirm(1);
   {
     VisionLifetime immediate(
         a, 0s, false, [&] { ++unloads; }, selectDevice);
@@ -71,20 +72,22 @@ int main() {
       check(false, "failure swallowed");
     } catch (const std::runtime_error &) {
     }
-    check(a->released.exchange(false) && !b->released && unloads == 1,
+    check(first.takeRelease() && second.takeRelease() && !first.takeRelease() &&
+              !b->generation && unloads == 1,
           "release after allocation failure");
     immediate.run([] {});
-    check(a->released.exchange(false) && unloads == 2, "retry");
+    check(first.takeRelease() && unloads == 2, "retry");
   }
 
   {
     VisionLifetime eager(
         b, 0s, true, [&] { ++unloads; }, selectDevice);
     eager.run([] {});
-    b->confirm(-1);
+    DecoderPartition full(b, 0);
+    full.confirm(-1);
     eager.run([] {});
   }
-  check(unloads == 2 && !b->released, "fully resident decoder");
+  check(unloads == 2 && !b->generation, "fully resident decoder");
   b.reset();
   check(!ExpertGroup::lookup(0, "b", false), "expired registry entry");
 
@@ -93,7 +96,10 @@ int main() {
     std::promise<void> done;
     VisionLifetime vision(
         late, 60s, true, [&] { done.set_value(); }, selectDevice);
-    late->confirm(1);
+    DecoderPartition known(late, 0), pending(late, 0);
+    known.confirm(-1);
+    check(late->mode == 0, "wait for the other partition");
+    pending.confirm(1);
     check(done.get_future().wait_for(2s) == std::future_status::ready,
           "unused eager vision should release on late partial confirmation");
   }
@@ -118,5 +124,32 @@ int main() {
     timer.run([] {});
   }
   check(unloads == 2, "unexpected release at teardown");
+  for (bool partialFirst : {false, true}) {
+    auto group = std::make_shared<ExpertGroup>();
+    DecoderPartition left(group, 0), right(group, 0);
+    left.confirm(partialFirst ? 1 : -1);
+    check(group->mode == (partialFirst ? 1 : 0), "first partition");
+    right.confirm(partialFirst ? -1 : 1);
+    check(group->mode == 1, "partial wins regardless of order");
+  }
+  {
+    auto group = std::make_shared<ExpertGroup>();
+    DecoderPartition left(group, 0), right(group, 0);
+    left.confirm(-1);
+    right.confirm(-1);
+    check(group->mode == -1, "all partitions must agree on full residency");
+  }
+  {
+    auto group = std::make_shared<ExpertGroup>();
+    DecoderPartition one(group, 1), two(group, 1);
+    VisionLifetime immediate(
+        group, 0s, false, [] {}, selectDevice);
+    immediate.run([] {});
+    check(one.takeRelease(), "first consumer");
+    immediate.run(
+        [&] { check(!two.takeRelease(), "reload cancels a stale release"); });
+    check(one.takeRelease() && two.takeRelease() && !two.takeRelease(),
+          "both partitions see the new release once");
+  }
   std::cout << "Vision lifetime tests passed\n";
 }

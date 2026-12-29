@@ -71,6 +71,36 @@ QMoEPoolMerge planQMoEPoolMerge(const std::vector<Pool> &pools,
   return {left, right, cut};
 }
 
+// Allocate before changing ownership. A failed optional allocation must
+// leave the working merged layout and all its warm experts untouched.
+// key_slot stores pool-local indices, so a moved layer must drop its old
+// slots before looking them up in the new pool.
+template <class Pool, class Allocate, class Discard>
+bool restoreQMoEPool(int target, int64_t experts, const std::vector<int> &saved,
+                     std::vector<int> &mapping, std::vector<Pool> &pools,
+                     std::vector<int32_t> &keySlot, Allocate allocate,
+                     Discard discard) {
+  if (std::find(saved.begin(), saved.end(), target) == saved.end() ||
+      !allocate())
+    return false;
+  for (size_t n = 0; n < saved.size(); ++n) {
+    if (saved[n] != target || mapping[n] == target)
+      continue;
+    auto &old = pools[mapping[n]];
+    discard(mapping[n]);
+    for (int64_t e = 0; e < experts; ++e) {
+      int32_t &slot = keySlot[n * experts + e];
+      if (slot < 0)
+        continue;
+      old.owner[slot] = -1;
+      old.free_slots.push_back(slot);
+      slot = -1;
+    }
+    mapping[n] = target;
+  }
+  return true;
+}
+
 } // namespace hipdnn_ep
 
 #endif // HIPDNN_EP_REAL_QMOE_POOL_BALANCE_H

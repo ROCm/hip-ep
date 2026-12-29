@@ -310,6 +310,10 @@ struct Cache {
   // without the slot hook, so there is no per-call readback.
   bool resident = false;
   int last_reclaimed = -1;
+  // Snapshot before the first vision reclaim. A later merge can reassign
+  // layers to either neighbor, including a pool that is itself reclaimed.
+  std::vector<int> restore_mapping;
+  bool retry_growth = false;
   size_t node_bytes = 0;
   std::vector<void *> node_base;
   std::vector<std::array<char *, kSegments>> node_seg;
@@ -510,11 +514,14 @@ void discardPool(Cache *c, int p) {
 // 1 GiB margin covers decoder workspaces that may now be live. Do not charge
 // that margin a second time when restoring slots that fit before the image.
 void growAfterVision(RuntimeState *state, Cache *c) {
+  // Keep room for graph pools that have been declared but not allocated.
+  const size_t pendingGraph = hipdnn_ep_state_pending_pool_bytes(state);
   size_t free = 0, total = 0;
-  if (hipMemGetInfo(&free, &total) != hipSuccess || free > INT64_MAX)
+  if (hipMemGetInfo(&free, &total) != hipSuccess || free > INT64_MAX ||
+      free <= pendingGraph)
     return;
   const int64_t cap = optionBytes(state, "qmoe_expert_gpu_budget_mb");
-  int64_t room = std::min<int64_t>(free, budgetHeadroom());
+  int64_t room = std::min<int64_t>(free - pendingGraph, budgetHeadroom());
   int64_t used = 0;
   for (const Pool &pool : c->pools) {
     const size_t pending = bytesForSlots(pool.rebuild_slots, c->seg_bytes);
@@ -534,6 +541,8 @@ void growAfterVision(RuntimeState *state, Cache *c) {
   const bool initial = c->last_reclaimed < 0;
   if (initial)
     room -= kReserveBytes;
+  // poolRoom already discounts graph pools and the shared-memory reserve.
+  room = std::min(room, poolRoom(state));
   const int first = initial ? 0 : c->last_reclaimed;
   for (int i = 0; i < count && room >= c->expert_bytes; ++i) {
     const int p = (first + i) % count;
@@ -543,29 +552,50 @@ void growAfterVision(RuntimeState *state, Cache *c) {
     if (initial) {
       const auto nodes =
           std::count(c->node_pool.begin(), c->node_pool.end(), p);
-      slots = std::min<int64_t>({kMaxPoolSlots, nodes * c->num_experts,
+      slots = std::min<int64_t>({kQMoEMaxPoolSlots, nodes * c->num_experts,
                                  old + room / c->expert_bytes});
     }
-    if (!old || slots <= old)
+    if (slots <= old) {
+      pool.restore_slots = 0;
       continue;
+    }
     const auto extra = static_cast<int64_t>(bytesForSlots(slots, c->seg_bytes) -
                                             bytesForSlots(old, c->seg_bytes));
     if (extra > room)
       continue;
-    if (pool.base) {
-      // Only the difference in sizes fits on a full card. Invalidate stale
-      // slots before reusing their budget. Keep the smaller size for retry.
-      discardPool(c, p);
-      pool.rebuild_slots = old;
-    }
-    if (!allocPool(c, pool, slots)) {
-      // An external allocation raced us. Rebuild at the old size first.
-      // If that also fails, bind retains the normal shrink/merge fallback.
-      if (allocPool(c, pool, old)) {
-        pool.rebuild_slots = 0;
-        setHookSlots(c, p);
+    // On an iGPU, replacing a pool may move it from the carve-out to
+    // shared memory. Check the entire allocation before dropping live slots.
+    if (state->igpu_usage_query && static_cast<int64_t>(bytesForSlots(
+                                       slots, c->seg_bytes)) > poolRoom(state))
+      continue;
+    if (!old) {
+      if (initial ||
+          !hipdnn_ep::restoreQMoEPool(
+              p, c->num_experts, c->restore_mapping, c->node_pool, c->pools,
+              c->key_slot, [&] { return allocPool(c, pool, slots); },
+              [&](int from) {
+                // A pool that only saw decode may have no ClassLRU lists.
+                // Rebuild them lazily from its surviving slot owners.
+                if (c->class_lru)
+                  c->class_lru->discardPool(from);
+              }))
+        continue;
+    } else {
+      if (pool.base) {
+        // Only the difference in sizes fits on a full card. Invalidate stale
+        // slots before reusing their budget. Keep the smaller size for retry.
+        discardPool(c, p);
+        pool.rebuild_slots = old;
       }
-      break;
+      if (!allocPool(c, pool, slots)) {
+        // An external allocation raced us. Rebuild at the old size first.
+        // If that also fails, bind retains the normal shrink/merge fallback.
+        if (allocPool(c, pool, old)) {
+          pool.rebuild_slots = 0;
+          setHookSlots(c, p);
+        }
+        break;
+      }
     }
     pool.rebuild_slots = 0;
     pool.restore_slots = 0;
@@ -575,6 +605,9 @@ void growAfterVision(RuntimeState *state, Cache *c) {
             "[QMoE offload] vision release: pool %d slots %lld -> %lld\n", p,
             (long long)old, (long long)slots);
   }
+  if (std::none_of(c->pools.begin(), c->pools.end(),
+                   [](const Pool &pool) { return pool.restore_slots > 0; }))
+    c->restore_mapping.clear();
 }
 
 // Frees the largest pool not in use by the current call, dropping its experts
@@ -620,7 +653,9 @@ size_t reclaim(RuntimeState *state, size_t bytes, bool cross_session) {
   const size_t freed = pool.bytes;
   const int64_t taken =
       static_cast<int64_t>((bytes + c->expert_bytes - 1) / c->expert_bytes);
-  if (cross_session) {
+  if (cross_session && hipdnn_ep_qmoe_cache_vision_active()) {
+    if (c->restore_mapping.empty())
+      c->restore_mapping = c->node_pool;
     pool.restore_slots = std::max(pool.restore_slots, slots);
     c->last_reclaimed = victim;
   }
@@ -1313,6 +1348,11 @@ int prepareSlots(PrepareCtx *ctx, void *d_expert_indices, void *d_order_ids,
   RuntimeState *state = ctx->state;
   Cache *c = ctx->cache;
   const int64_t node = ctx->node;
+  // External allocations may outlive the image. After a failed recovery
+  // retry on a later prompt, never on every decode token. The next bind
+  // rechecks outstanding loans before it can change any mappings.
+  if (c->retry_growth && node == 0 && num_tokens > 8)
+    state->expert_growth_pending = true;
   const int pool_index = c->node_pool[node];
   Pool &pool = c->pools[pool_index];
   hipStream_t stream = state->stream;
@@ -1486,8 +1526,13 @@ int bindExperts(RuntimeState *state, const hipdnn_qmoe_offload_t *offload,
   }
   if (state->expert_growth_pending) {
     state->expert_growth_pending = false;
-    if (!c->resident)
+    if (!c->resident &&
+        (c->last_reclaimed < 0 || !c->restore_mapping.empty())) {
       growAfterVision(state, c);
+      c->retry_growth = !c->restore_mapping.empty();
+      if (!c->retry_growth)
+        hipdnn_ep_qmoe_cache_recovered(state);
+    }
   }
   const int registered =
       c->num_nodes != num_nodes || c->num_experts != num_experts
@@ -1524,7 +1569,11 @@ int bindExperts(RuntimeState *state, const hipdnn_qmoe_offload_t *offload,
 // are in use. Local reclaim can still release pools outside locked_pool.
 struct BusyCache {
   explicit BusyCache(RuntimeState *state) : state(state) {
-    hipdnn_ep_qmoe_cache_set_busy(state, 1);
+    // Coalesce the paired decoder's notification and actual loans. If a
+    // borrower reloaded in the meantime, wait for its next release.
+    const int recovery = hipdnn_ep_qmoe_cache_begin(state);
+    if (recovery)
+      state->expert_growth_pending = recovery > 0;
     state->qmoe_expert_cache_busy = true;
   }
   ~BusyCache() {

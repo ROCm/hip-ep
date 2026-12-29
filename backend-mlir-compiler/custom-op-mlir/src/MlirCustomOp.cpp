@@ -24,6 +24,7 @@
 #include "hip/init_config_abi.h"
 #include "hip/native_artifacts.h"
 #include "pool_domain_policy.h"
+#include "qmoe_cache_registry.h"
 
 // HIPDNN_EP_PERF instrumentation dependencies
 #ifdef HIPDNN_EP_LINK_HIP_HOST
@@ -728,7 +729,10 @@ MlirCustomOp::MlirCustomOp(
     auto group = ExpertGroup::lookup(
         device, context->get_session_config("hip_ep.vision_for", ""), false);
     if (group) {
-      initialize(&artifact, group->mode == 1);
+      loan_ = std::make_unique<hipdnn_ep::VisionLoan>();
+      const bool defer = group->mode == 1;
+      hipdnn_ep::CacheScope scope(group.get(), defer ? nullptr : loan_.get());
+      initialize(&artifact, defer);
       vision_ = std::make_unique<VisionLifetime>(
           group,
           VisionLifetime::timeout(
@@ -736,6 +740,7 @@ MlirCustomOp::MlirCustomOp(
           inference_state_->initialized(),
           [this, device] {
             inference_state_->releaseVision(device);
+            loan_->release();
             MY_LOG(1) << "Released idle vision GPU state";
           },
           [device] {
@@ -751,9 +756,8 @@ MlirCustomOp::MlirCustomOp(
       initialize(&artifact, false);
       int mode = inference_state_->expertCacheControl(false);
       if (mode >= 0) {
-        decoder_group_ = ExpertGroup::lookup(device, id, true);
-        if (mode == 1)
-          decoder_group_->confirm(mode);
+        decoder_ = std::make_unique<DecoderPartition>(
+            ExpertGroup::lookup(device, id, true), mode);
         MY_LOG(1) << "QMoE decoder " << id << " on device " << device
                   << (mode == 1 ? " requires partial residency"
                                 : " awaiting actual cache size");
@@ -954,6 +958,7 @@ void MlirCustomOp::Compute(const OrtApi *api, OrtKernelContext *context) const {
 #ifdef HIPDNN_EP_LINK_HIP_HOST
   if (vision_) {
     vision_->run([&] {
+      hipdnn_ep::CacheScope scope(vision_->pair(), loan_.get());
       // The worker cannot clear another thread's current stream. Restore
       // this thread's previous binding before the stream can be destroyed.
       struct RestoreStream {
@@ -976,16 +981,16 @@ void MlirCustomOp::Compute(const OrtApi *api, OrtKernelContext *context) const {
     return;
   }
 #endif
-  if (decoder_group_ &&
-      decoder_group_->released.load(std::memory_order_relaxed) &&
-      decoder_group_->released.exchange(false))
-    inference_state_->expertCacheControl(true);
-  run(context);
-  if (decoder_group_ && decoder_group_->mode == 0) {
-    int mode = inference_state_->expertCacheControl(false);
-    if (mode)
-      decoder_group_->confirm(mode);
+  if (decoder_) {
+    hipdnn_ep::CacheScope scope(decoder_->group.get());
+    if (decoder_->takeRelease())
+      inference_state_->expertCacheControl(true);
+    run(context);
+    if (decoder_->unknown())
+      decoder_->confirm(inference_state_->expertCacheControl(false));
+    return;
   }
+  run(context);
 }
 
 void MlirCustomOp::run(OrtKernelContext *context) const {

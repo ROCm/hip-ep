@@ -244,6 +244,55 @@ static void testPoolMerge() {
         "an edge merge can leave just one pool");
 }
 
+static void testPoolRecovery() {
+  struct Pool {
+    std::vector<int64_t> owner;
+    std::vector<int32_t> free_slots;
+  };
+  // Two adjacent merges. Layer 1 is in pool 0, layers 2 and 3 are in
+  // pool 3. Only experts for layers moved back may be invalidated.
+  std::vector<Pool> pools(4);
+  pools[0].owner = {0, 2};
+  pools[3].owner = {4, 6};
+  std::vector<int32_t> keySlot{0, -1, 1, -1, 0, -1, 1, -1};
+  std::vector<int> saved{0, 1, 2, 3}, current{0, 0, 3, 3};
+  std::vector<int> discarded;
+  auto restore = [&](int target, bool fits) {
+    return hipdnn_ep::restoreQMoEPool(
+        target, 2, saved, current, pools, keySlot,
+        [&] {
+          if (fits) {
+            pools[target].owner.assign(2, -1);
+            pools[target].free_slots = {1, 0};
+          }
+          return fits;
+        },
+        [&](int from) { discarded.push_back(from); });
+  };
+  check(!restore(1, false) && keySlot[2] == 1 && current[1] == 0 &&
+            discarded.empty() && pools[0].free_slots.empty(),
+        "failed restore is atomic");
+  check(restore(2, true) && current[2] == 2 && current[1] == 0 &&
+            keySlot[4] == -1 && keySlot[6] == 1 && pools[3].owner[0] == -1,
+        "restore one of two lost pools");
+  check(restore(1, true) && current == saved && keySlot[2] == -1 &&
+            keySlot[0] == 0 && pools[0].owner[0] == 0 &&
+            pools[0].free_slots == std::vector<int32_t>{1} &&
+            pools[3].free_slots == std::vector<int32_t>{0} &&
+            discarded == std::vector<int>({3, 0}),
+        "preserve unrelated experts");
+
+  // The saved mapping can already include unrelated earlier merges.
+  saved = {0, 1, 1, 3};
+  current = {0, 0, 3, 3};
+  check(!restore(2, true), "never resurrect a pool absent before the loan");
+  check(restore(1, true) && current == saved,
+        "undo a split across both neighbors");
+  current = {0, 0, 0, 0};
+  check(restore(1, true) && current == std::vector<int>({0, 1, 1, 0}),
+        "one survivor can return a range without changing other layers");
+}
+
 int main() {
   testEligibilityAndTies();
   testRoutingEvidence();
@@ -252,5 +301,6 @@ int main() {
   testSlotChangesBetweenVisits();
   testClassLRU();
   testPoolMerge();
+  testPoolRecovery();
   return failures != 0;
 }
