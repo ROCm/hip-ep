@@ -232,9 +232,10 @@ caches from attention over a single cache.
    that no write can make one out of range), and masks that hide every cache
    slot but the first (an attention's over a whole context would take
    seconds), and writes into a buffer of its own: no tensor of the caller's
-   changes. A split reading a weight the first run
-   did not, or needing more than 1 GiB besides its weights, is not warmed
-   up. A split that could be compiled neither with dynamic shapes nor
+   changes. A split reading a weight the first run did not (by name, of the
+   same type, extents and strides: a context serves every model on its
+   device, and their weights' names repeat), or needing more than 1 GiB
+   besides its weights, is not warmed up. A split that could be compiled neither with dynamic shapes nor
    with its own refuses its structure: a split of it at another size runs
    on ggml-hip without a compile. The cache keeps only what the compiler
    refused (`<signature>.failed`, `d<dynamic signature>.failed`,

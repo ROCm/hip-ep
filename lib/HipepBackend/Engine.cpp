@@ -1720,6 +1720,23 @@ std::set<int32_t> maskLeaves(const SplitDescription &description) {
   return leaves;
 }
 
+/// A weight the first run read: its tensor there, and where it was.
+struct WarmUpWeight {
+  const SplitDescription::Tensor *tensor = nullptr;
+  void *data = nullptr;
+};
+
+/// Whether `weight`, read by the first run, is `tensor`: one context serves
+/// every model on a device, and their weights' names repeat (blk.0...).
+bool sameWeight(const WarmUpWeight &weight,
+                const SplitDescription::Tensor &tensor) {
+  return weight.tensor->type == tensor.type &&
+         std::equal(std::begin(tensor.ne), std::end(tensor.ne),
+                    std::begin(weight.tensor->ne)) &&
+         std::equal(std::begin(tensor.nb), std::end(tensor.nb),
+                    std::begin(weight.tensor->nb));
+}
+
 /// Where a warm-up of a code finds its split's tensors, and what it fills
 /// in first.
 struct WarmUpLayout {
@@ -1739,10 +1756,10 @@ struct WarmUpLayout {
 /// The layout of a warm-up of `description`'s code: a weight (or a view of
 /// one) where `weights` has it, any other tensor in `buffer` (with `buffer`
 /// null, only the sizes) as WarmUpLayout says, at its view's offset. Nothing
-/// when a weight is not in `weights`.
+/// when a weight is not in `weights`, or is there of another type or shape.
 std::optional<WarmUpLayout>
 warmUpLayout(const SplitDescription &description,
-             const std::map<std::string, void *> &weights, char *buffer) {
+             const std::map<std::string, WarmUpWeight> &weights, char *buffer) {
   const std::vector<SplitDescription::Tensor> &tensors = description.tensors;
   const std::set<int32_t> masks = maskLeaves(description);
   const auto aligned = [](size_t bytes) {
@@ -1796,9 +1813,9 @@ warmUpLayout(const SplitDescription &description,
     const size_t offset = tensors[i].viewSrc >= 0 ? tensors[i].viewOffs : 0;
     if (rootTensor.weight) {
       auto found = weights.find(rootTensor.name);
-      if (found == weights.end())
+      if (found == weights.end() || !sameWeight(found->second, rootTensor))
         return std::nullopt;
-      layout.data[i] = static_cast<char *>(found->second) + offset;
+      layout.data[i] = static_cast<char *>(found->second.data) + offset;
       continue;
     }
     auto own = starts.find(root);
@@ -1852,13 +1869,14 @@ void Engine::warmUp(const hipep_backend_code &first, void *const *data) {
     std::lock_guard<std::mutex> lock(mutex_);
     handles.swap(unrun_);
   }
-  // The model's weights where the first run read them, by name.
-  std::map<std::string, void *> weights;
+  // The weights the first run read, and where, by name.
+  std::map<std::string, WarmUpWeight> weights;
   const std::vector<SplitDescription::Tensor> &read = first.description.tensors;
   for (size_t i = 0; i < read.size(); ++i)
     if (read[i].weight && read[i].viewSrc < 0)
-      weights.emplace(read[i].name, data[i]);
-  // Each split not run yet whose weights the first run read.
+      weights.emplace(read[i].name, WarmUpWeight{&read[i], data[i]});
+  // Each split not run yet whose weights (the same tensors) the first run
+  // read.
   std::set<const hipep_backend_code *> seen;
   std::vector<const hipep_backend_code *> warmed;
   size_t bufferBytes = 256, unread = 0, large = 0;
