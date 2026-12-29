@@ -244,17 +244,18 @@ void destroy_transient_arena(RuntimeState *state) {
 } // namespace
 
 #if defined(_WIN32) && defined(HIPDNN_EP_REAL_RUNTIME)
-// Size of the shared system memory segment of adapter `luid`; 0 when unknown.
-static size_t shared_system_memory_bytes(const LUID &luid) {
+// Sizes of the shared system memory segment and the carve-out of adapter
+// `luid`; left alone when unknown.
+static void adapter_memory_bytes(const LUID &luid, size_t &shared,
+                                 size_t &carve_out) {
   HMODULE dxgi =
       LoadLibraryExW(L"dxgi.dll", nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32);
   if (!dxgi) {
-    return 0;
+    return;
   }
   using CreateFactory = HRESULT(WINAPI *)(REFIID, void **);
   auto create = reinterpret_cast<CreateFactory>(
       reinterpret_cast<void *>(GetProcAddress(dxgi, "CreateDXGIFactory1")));
-  size_t bytes = 0;
   IDXGIFactory4 *factory = nullptr;
   if (create && SUCCEEDED(create(__uuidof(IDXGIFactory4),
                                  reinterpret_cast<void **>(&factory)))) {
@@ -264,23 +265,29 @@ static size_t shared_system_memory_bytes(const LUID &luid) {
                                        reinterpret_cast<void **>(&adapter)))) {
       DXGI_ADAPTER_DESC1 desc = {};
       if (SUCCEEDED(adapter->GetDesc1(&desc))) {
-        bytes = desc.SharedSystemMemory;
+        shared = desc.SharedSystemMemory;
+        carve_out = desc.DedicatedVideoMemory;
       }
       adapter->Release();
     }
     factory->Release();
   }
   FreeLibrary(dxgi);
-  return bytes;
 }
 
-// Counter on the shared segment usage of one adapter, across all processes.
+struct IgpuUsage {
+  int64_t shared = 0;
+  int64_t carve_out = 0;
+};
+
+// Counters on the memory usage of one adapter, across all processes.
 // Kept open: loading pdh.dll and opening a query cost tens of milliseconds,
 // a sample on an open query microseconds.
-struct SharedUsageQuery {
+struct IgpuUsageQuery {
   HMODULE pdh = nullptr;
   PDH_HQUERY query = nullptr;
-  PDH_HCOUNTER counter = nullptr;
+  PDH_HCOUNTER shared = nullptr;
+  PDH_HCOUNTER carve_out = nullptr;
   PDH_STATUS(WINAPI *collect)(PDH_HQUERY) = nullptr;
   PDH_STATUS(WINAPI *format)
   (PDH_HCOUNTER, DWORD, LPDWORD, PPDH_FMT_COUNTERVALUE) = nullptr;
@@ -289,8 +296,7 @@ struct SharedUsageQuery {
   SRWLOCK lock = SRWLOCK_INIT;
 };
 
-static SharedUsageQuery *open_shared_usage_query(const LUID &luid,
-                                                 unsigned phys) {
+static IgpuUsageQuery *open_igpu_usage_query(const LUID &luid, unsigned phys) {
   HMODULE pdh =
       LoadLibraryExW(L"pdh.dll", nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32);
   if (!pdh) {
@@ -303,7 +309,7 @@ static SharedUsageQuery *open_shared_usage_query(const LUID &luid,
       reinterpret_cast<void *>(GetProcAddress(pdh, "PdhOpenQueryW")));
   auto add = reinterpret_cast<AddCounter>(
       reinterpret_cast<void *>(GetProcAddress(pdh, "PdhAddEnglishCounterW")));
-  auto *q = new SharedUsageQuery();
+  auto *q = new IgpuUsageQuery();
   q->pdh = pdh;
   q->collect = reinterpret_cast<decltype(q->collect)>(
       reinterpret_cast<void *>(GetProcAddress(pdh, "PdhCollectQueryData")));
@@ -311,17 +317,22 @@ static SharedUsageQuery *open_shared_usage_query(const LUID &luid,
       GetProcAddress(pdh, "PdhGetFormattedCounterValue")));
   q->close = reinterpret_cast<decltype(q->close)>(
       reinterpret_cast<void *>(GetProcAddress(pdh, "PdhCloseQuery")));
-  wchar_t path[128];
-  swprintf(path, 128,
-           L"\\GPU Adapter Memory(luid_0x%08lX_0x%08lX_phys_%u)\\Shared Usage",
-           static_cast<unsigned long>(luid.HighPart), luid.LowPart, phys);
+  auto add_usage = [&](const wchar_t *name, PDH_HCOUNTER *counter) {
+    wchar_t path[128];
+    swprintf(path, 128,
+             L"\\GPU Adapter Memory(luid_0x%08lX_0x%08lX_phys_%u)\\%ls Usage",
+             static_cast<unsigned long>(luid.HighPart), luid.LowPart, phys,
+             name);
+    return add(q->query, path, 0, counter) == ERROR_SUCCESS;
+  };
   if (!open || !add || !q->collect || !q->format || !q->close ||
       open(nullptr, 0, &q->query) != ERROR_SUCCESS) {
     FreeLibrary(pdh);
     delete q;
     return nullptr;
   }
-  if (add(q->query, path, 0, &q->counter) != ERROR_SUCCESS) {
+  if (!add_usage(L"Shared", &q->shared) ||
+      !add_usage(L"Dedicated", &q->carve_out)) {
     q->close(q->query);
     FreeLibrary(pdh);
     delete q;
@@ -330,21 +341,25 @@ static SharedUsageQuery *open_shared_usage_query(const LUID &luid,
   return q;
 }
 
-// -1 when the sample fails.
-static int64_t sample_shared_usage(SharedUsageQuery *q) {
+static bool sample_igpu_usage(IgpuUsageQuery *q, IgpuUsage &usage) {
   AcquireSRWLockExclusive(&q->lock);
-  PDH_FMT_COUNTERVALUE value = {};
+  PDH_FMT_COUNTERVALUE shared = {};
+  PDH_FMT_COUNTERVALUE carve_out = {};
   const bool ok =
       q->collect(q->query) == ERROR_SUCCESS &&
-      q->format(q->counter, PDH_FMT_LARGE, nullptr, &value) == ERROR_SUCCESS;
+      q->format(q->shared, PDH_FMT_LARGE, nullptr, &shared) == ERROR_SUCCESS &&
+      q->format(q->carve_out, PDH_FMT_LARGE, nullptr, &carve_out) ==
+          ERROR_SUCCESS;
   ReleaseSRWLockExclusive(&q->lock);
-  return ok ? value.largeValue : -1;
+  usage.shared = shared.largeValue;
+  usage.carve_out = carve_out.largeValue;
+  return ok;
 }
 #endif
 
 static void close_igpu_usage_query(RuntimeState *state) {
 #if defined(_WIN32) && defined(HIPDNN_EP_REAL_RUNTIME)
-  if (auto *q = static_cast<SharedUsageQuery *>(state->igpu_usage_query)) {
+  if (auto *q = static_cast<IgpuUsageQuery *>(state->igpu_usage_query)) {
     q->close(q->query);
     FreeLibrary(q->pdh);
     delete q;
@@ -381,34 +396,98 @@ int64_t hipdnn_ep_state_igpu_shared_headroom(RuntimeState *state) {
         node_mask >>= 1;
         ++phys;
       }
-      state->igpu_shared_bytes = shared_system_memory_bytes(luid);
+      adapter_memory_bytes(luid, state->igpu_shared_bytes,
+                           state->igpu_carve_out_bytes);
       if (state->igpu_shared_bytes != 0) {
-        state->igpu_usage_query = open_shared_usage_query(luid, phys);
+        state->igpu_usage_query = open_igpu_usage_query(luid, phys);
       }
     } else {
       (void)hipGetLastError();
     }
-    auto *opened = static_cast<SharedUsageQuery *>(state->igpu_usage_query);
-    if (!opened || sample_shared_usage(opened) < 0) {
+    auto *opened = static_cast<IgpuUsageQuery *>(state->igpu_usage_query);
+    IgpuUsage usage;
+    if (!opened || !sample_igpu_usage(opened, usage)) {
       fprintf(stderr,
               "[RESIDENCY] shared GPU memory usage is unavailable; allocations "
               "are not checked against it (state=%p)\n",
               static_cast<void *>(state));
     }
   }
-  auto *q = static_cast<SharedUsageQuery *>(state->igpu_usage_query);
-  if (!q) {
-    return -1;
-  }
-  const int64_t used = sample_shared_usage(q);
-  if (used < 0) {
+  auto *q = static_cast<IgpuUsageQuery *>(state->igpu_usage_query);
+  IgpuUsage used;
+  if (!q || !sample_igpu_usage(q, used)) {
     return -1;
   }
   return std::max<int64_t>(
-      static_cast<int64_t>(state->igpu_shared_bytes) - used, 0);
+      static_cast<int64_t>(state->igpu_shared_bytes) - used.shared, 0);
 #else
   (void)state;
   return -1;
+#endif
+}
+
+// hipMalloc needs more free carve-out than the request to place it there. On a
+// Radeon 8060S, 64 MiB more was not enough and 256 MiB was.
+constexpr int64_t kIgpuCarveOutSlackBytes = 512ll << 20;
+
+int64_t hipdnn_ep_state_igpu_carve_out_room(RuntimeState *state) {
+#if defined(_WIN32) && defined(HIPDNN_EP_REAL_RUNTIME)
+  if (!state || state->igpu_spilled) {
+    return 0;
+  }
+  auto *q = static_cast<IgpuUsageQuery *>(state->igpu_usage_query);
+  IgpuUsage used;
+  if (!q || !sample_igpu_usage(q, used)) {
+    return 0;
+  }
+  return std::max<int64_t>(static_cast<int64_t>(state->igpu_carve_out_bytes) -
+                               used.carve_out - kIgpuCarveOutSlackBytes,
+                           0);
+#else
+  (void)state;
+  return 0;
+#endif
+}
+
+hipError_t hipdnn_ep_state_igpu_malloc(RuntimeState *state, void **ptr,
+                                       size_t bytes) {
+#if defined(_WIN32) && defined(HIPDNN_EP_REAL_RUNTIME)
+  // Smaller allocations do not stand out from other changes of the counters.
+  constexpr size_t kMinTracked = 64u << 20;
+  auto *q = state && bytes >= kMinTracked
+                ? static_cast<IgpuUsageQuery *>(state->igpu_usage_query)
+                : nullptr;
+  IgpuUsage before;
+  IgpuUsage after;
+  const bool sampled = q && sample_igpu_usage(q, before);
+  const hipError_t err = hipMalloc(ptr, bytes);
+  if (err != hipSuccess || !sampled || !sample_igpu_usage(q, after)) {
+    return err;
+  }
+  // The QMoE pin thread can raise the shared usage at the same time, so an
+  // allocation that shows up in the carve-out has not spilled.
+  const int64_t size = static_cast<int64_t>(bytes);
+  if (after.shared - before.shared < size / 2 ||
+      after.carve_out - before.carve_out >= size / 2) {
+    return hipSuccess;
+  }
+  state->igpu_spilled = true;
+  const int64_t shared = static_cast<int64_t>(state->igpu_shared_bytes);
+  if (!state->qmoe_expert_cache_reclaim ||
+      std::max(before.shared + size, after.shared) <= shared) {
+    return hipSuccess;
+  }
+  fprintf(stderr,
+          "[RESIDENCY] %zu bytes went to the shared GPU memory, which had %lld "
+          "left (state=%p)\n",
+          bytes, (long long)std::max<int64_t>(shared - before.shared, 0),
+          static_cast<void *>(state));
+  HIP_CLEANUP(hipFree(*ptr));
+  *ptr = nullptr;
+  return hipErrorOutOfMemory;
+#else
+  (void)state;
+  return hipMalloc(ptr, bytes);
 #endif
 }
 
@@ -456,7 +535,8 @@ static void log_device_budget_exhausted(RuntimeState *state, size_t bytes) {
 }
 
 // Charges one request to the process budget, and refuses it when it would take
-// the margin of an integrated GPU's shared segment.
+// the margin of an integrated GPU's shared segment and the carve-out has no
+// room for it either.
 struct DeviceReservation {
   RuntimeState *state;
   size_t bytes;
@@ -475,6 +555,13 @@ struct DeviceReservation {
     const int64_t shortfall =
         headroom < 0 ? 0 : static_cast<int64_t>(bytes) + margin - headroom;
     if (shortfall <= 0) {
+      return 0;
+    }
+    if (static_cast<int64_t>(bytes) <=
+        hipdnn_ep_state_igpu_carve_out_room(state)) {
+      RUNTIME_DEBUG_LOG("[RESIDENCY] %zu bytes admitted to the carve-out, "
+                        "%lld left in the shared GPU memory (state=%p)\n",
+                        bytes, (long long)headroom, static_cast<void *>(state));
       return 0;
     }
     hipdnn_ep_residency_budget_release(bytes);
@@ -584,7 +671,7 @@ static hipError_t state_device_alloc(RuntimeState *state, void **ptr,
     reserved = reservation.reserve();
     if (reserved != 0)
       return hipErrorOutOfMemory;
-    const auto err = hipMalloc(ptr, size);
+    const auto err = hipdnn_ep_state_igpu_malloc(state, ptr, size);
     if (err != hipSuccess) {
       hipdnn_ep_state_release_device_bytes(size);
       if (err == hipErrorOutOfMemory)
@@ -1053,6 +1140,8 @@ static int initialize_state_handles(RuntimeState **out_state,
   state->device_charges = nullptr;
   state->igpu_probed = false;
   state->igpu_shared_bytes = 0;
+  state->igpu_carve_out_bytes = 0;
+  state->igpu_spilled = false;
   state->igpu_usage_query = nullptr;
   state->num_declared_pools = 0;
   state->pool_declared = nullptr;

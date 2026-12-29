@@ -471,12 +471,16 @@ struct RuntimeState {
   void *la_gate_scratch;
   size_t la_gate_scratch_size;
 
-  // Set by the first hipdnn_ep_state_igpu_shared_headroom. igpu_shared_bytes
-  // stays 0 unless the device is an integrated GPU under Windows, and
-  // igpu_usage_query is its open query on the segment's usage.
+  // Set by the first hipdnn_ep_state_igpu_shared_headroom. The sizes of the
+  // shared segment and the carve-out stay 0 unless the device is an integrated
+  // GPU under Windows, and igpu_usage_query is its open query on their usage.
   bool igpu_probed;
   size_t igpu_shared_bytes;
+  size_t igpu_carve_out_bytes;
   void *igpu_usage_query;
+  // An allocation of this state went to the shared segment. From then on HIP
+  // can place requests there even when the carve-out has room for them.
+  bool igpu_spilled;
 
   // [num_declared_pools] bytes each of the graph's pool domains can reach in
   // the current inference; 0 when undeclared. Sized apart from pool_size,
@@ -502,6 +506,18 @@ size_t hipdnn_ep_state_pending_pool_bytes(const RuntimeState *state);
 // failing the allocation. The first call probes the device and must not race
 // with another call.
 int64_t hipdnn_ep_state_igpu_shared_headroom(RuntimeState *state);
+
+// Largest request that hipMalloc is expected to place in the carve-out of the
+// state's integrated GPU; 0 when that cannot be expected or is unknown.
+// Allocations that rely on it must go through hipdnn_ep_state_igpu_malloc.
+int64_t hipdnn_ep_state_igpu_carve_out_room(RuntimeState *state);
+
+// hipMalloc that notes when an integrated GPU places the allocation in the
+// shared segment. For a state with a slot cache, one that overfills the segment
+// is freed again and reported as hipErrorOutOfMemory. Plain hipMalloc before
+// the first hipdnn_ep_state_igpu_shared_headroom and on other devices.
+hipError_t hipdnn_ep_state_igpu_malloc(RuntimeState *state, void **ptr,
+                                       size_t bytes);
 
 // Every session-owned device transient (pools, workspace, op scratch) must be
 // allocated and freed through these, never with raw hipMalloc/hipFree, so it

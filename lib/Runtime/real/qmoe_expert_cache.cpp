@@ -73,11 +73,11 @@ int64_t budgetHeadroom() {
   return budget > reserved ? static_cast<int64_t>(budget - reserved) : 0;
 }
 
-hipError_t chargedMalloc(void **ptr, size_t bytes) {
+hipError_t chargedMalloc(RuntimeState *state, void **ptr, size_t bytes) {
   if (hipdnn_ep_residency_budget_reserve(bytes) != 0) {
     return hipErrorOutOfMemory;
   }
-  const hipError_t err = hipMalloc(ptr, bytes);
+  const hipError_t err = hipdnn_ep_state_igpu_malloc(state, ptr, bytes);
   if (err != hipSuccess) {
     (void)hipGetLastError();
     hipdnn_ep_residency_budget_release(bytes);
@@ -158,6 +158,15 @@ int64_t sharedRoom(RuntimeState *state) {
       static_cast<int64_t>(hipdnn_ep_state_pending_pool_bytes(state));
   const int64_t headroom = hipdnn_ep_state_igpu_shared_headroom(state);
   return headroom < 0 ? INT64_MAX : headroom - kReserveBytes - pending;
+}
+
+// Bytes a rebuilt slot pool may take: what is left in the shared segment or,
+// when that is more, in the carve-out.
+int64_t poolRoom(RuntimeState *state) {
+  const int64_t pending =
+      static_cast<int64_t>(hipdnn_ep_state_pending_pool_bytes(state));
+  return std::max(sharedRoom(state),
+                  hipdnn_ep_state_igpu_carve_out_room(state) - pending);
 }
 
 // Bytes of pinned host memory for the expert tables of nodes served by the
@@ -448,7 +457,7 @@ bool allocPool(Cache *c, Pool &pool, int64_t slots) {
   const size_t bytes = bytesForSlots(slots, c->seg_bytes);
   void *base = nullptr;
   if (static_cast<int64_t>(bytes) > budgetHeadroom() ||
-      chargedMalloc(&base, bytes) != hipSuccess) {
+      chargedMalloc(c->state, &base, bytes) != hipSuccess) {
     return false;
   }
   pool.slots = slots;
@@ -547,8 +556,8 @@ size_t reclaim(RuntimeState *state, size_t bytes, bool cross_session) {
 // Rebuilds a pool freed by reclaim, halving its slot count down to
 // num_experts until the allocation fits. When even that does not fit, its
 // nodes move to the largest remaining pool. hipMalloc succeeds past the end of
-// an integrated GPU's shared segment, so there a pool must also leave the
-// headroom that slot planning leaves, unless it would be the only pool.
+// an integrated GPU's shared segment, so there a pool must also fit poolRoom,
+// unless it would be the only pool.
 bool rebuildPool(Cache *c, int p) {
   Pool &pool = c->pools[p];
   int target = -1;
@@ -558,7 +567,7 @@ bool rebuildPool(Cache *c, int p) {
       target = q;
     }
   }
-  const int64_t room = sharedRoom(c->state);
+  int64_t room = poolRoom(c->state);
   auto fits = [&](int64_t slots) {
     return static_cast<int64_t>(bytesForSlots(slots, c->seg_bytes)) <= room;
   };
@@ -579,6 +588,7 @@ bool rebuildPool(Cache *c, int p) {
     if (slots == c->num_experts) {
       break;
     }
+    room = poolRoom(c->state);
   }
   if (target < 0) {
     fprintf(stderr,
@@ -809,6 +819,8 @@ Cache *createCache(RuntimeState *state, const int64_t constants[kSegments],
         upper = std::min(upper, physical - static_cast<size_t>(kReserveBytes));
       }
       const size_t probed = probeContiguousDeviceBytes(upper);
+      // The probe can allocate past an integrated GPU's carve-out.
+      state->igpu_spilled = true;
       budget = static_cast<int64_t>(probed) - kReserveBytes;
       probed_budget = true;
     }
@@ -972,7 +984,7 @@ int registerNode(RuntimeState *state, Cache *c, int64_t node,
       bytes += alignUp(static_cast<size_t>(c->num_experts * c->seg_bytes[j]));
     }
     c->node_bytes = bytes;
-    const hipError_t alloc = chargedMalloc(&c->node_base[node], bytes);
+    const hipError_t alloc = chargedMalloc(state, &c->node_base[node], bytes);
     if (alloc != hipSuccess) {
       c->node_base[node] = nullptr;
       fprintf(stderr, "[QMoE offload] expert alloc of %zu bytes failed\n",
