@@ -1262,7 +1262,7 @@ conv_window_kernel(const __half *__restrict__ x, const __half *__restrict__ w,
 }
 
 // ---------------------------------------------------------------------------
-// 3x3 window kernel (fp16, 2-D, unit stride and dilation, pad 1, group 1)
+// 3x3 window kernel (fp16, 2-D, stride 1 or 2, unit dilation, pad 1, group 1)
 // ---------------------------------------------------------------------------
 //
 // conv_window_kernel specialised to the 3x3 "same" convolution. It differs in
@@ -1290,15 +1290,22 @@ conv_window_kernel(const __half *__restrict__ x, const __half *__restrict__ w,
 //     as [split][N][Cout][Nout] for conv_splitk_reduce_kernel. It is a
 //     template parameter so that the unsplit kernels carry none of it.
 //
-// The input window is staged a window row segment at a time: TW/8 runs of eight
-// (16-byte loads; W % 8 == 0 and TW % 8 == 0 keep a run inside one input row or
-// wholly off the map) plus the two halo columns. window3x3Eligible enforces the
+//   * With S = 2 it is the stride-2 downsampling convolution: the output tile
+//     reads a (TH-1)*2+3 by (TW-1)*2+3 input window, and output (r, q) takes
+//     its taps from window row 2r and column 2q onward. The im2col kernels
+//     gather such a shape one strided element at a time.
+//
+// The input window is staged a window row segment at a time: S*TW/8 runs of
+// eight (16-byte loads; W % 8 == 0 and TW % 8 == 0 keep a run inside one input
+// row or wholly off the map) plus the halo columns, one on each side at stride
+// 1 and only the left one at stride 2, whose last tap column is the last
+// column of the runs. window3x3Eligible and window3x3s2Eligible enforce the
 // shape constraints.
 
 constexpr int kWin3Taps = 9;
 
 template <int BM, int TH, int TW, int IMGS, int WM, int WN, bool PF,
-          bool SPLIT>
+          bool SPLIT, int S = 1>
 __global__ __launch_bounds__((BM / (WM * kWmma)) *
                              ((IMGS * TH * TW) / (WN * kWmma)) * 32) void
 conv_window3x3_kernel(const __half *__restrict__ x,
@@ -1311,7 +1318,8 @@ conv_window3x3_kernel(const __half *__restrict__ x,
   constexpr int kWavesN = BN / (WN * kWmma);
   constexpr int kThreads = kWavesM * kWavesN * 32;
   constexpr int kLdsK = kWmma + 8; // see conv_window_kernel
-  constexpr int WH = TH + 2, WW = TW + 2;
+  constexpr int WH = (TH - 1) * S + 3, WW = (TW - 1) * S + 3;
+  static_assert(S == 1 || S == 2, "unit or stride-2 window");
   static_assert(BM % (WM * kWmma) == 0, "M wave tiling");
   static_assert(BN % (WN * kWmma) == 0, "N wave tiling");
   static_assert(kTile % kWmma == 0, "a fragment stays inside one image");
@@ -1319,7 +1327,8 @@ conv_window3x3_kernel(const __half *__restrict__ x,
   constexpr int kVecA = kWmma * kWin3Taps / 8;
   constexpr int kAItems = BM * kVecA;
   constexpr int kAPer = (kAItems + kThreads - 1) / kThreads;
-  constexpr int kSeg = TW / 8 + 2;
+  constexpr int kRuns = S * TW / 8;
+  constexpr int kSeg = kRuns + (S == 1 ? 2 : 1);
   constexpr int kWItems = IMGS * kWmma * WH * kSeg;
   constexpr int kWPer = (kWItems + kThreads - 1) / kThreads;
 
@@ -1345,6 +1354,8 @@ conv_window3x3_kernel(const __half *__restrict__ x,
   const int32_t oh0 = bh * TH, ow0 = bw * TW;
   const int64_t n0 = static_cast<int64_t>(blockIdx.z) * IMGS;
   const int32_t H = pr.in0i, W = pr.in1i;
+  const int32_t OH = S == 1 ? H : static_cast<int32_t>(pr.out0);
+  const int32_t OW = S == 1 ? W : static_cast<int32_t>(pr.out1);
   const _Float16 *xh = reinterpret_cast<const _Float16 *>(x);
   const _Float16 *wh = reinterpret_cast<const _Float16 *>(w);
 
@@ -1370,19 +1381,19 @@ conv_window3x3_kernel(const __half *__restrict__ x,
     const int wr = (idx / kSeg) % WH;
     const int c = (idx / (kSeg * WH)) % kWmma;
     const int img = idx / (kSeg * WH * kWmma);
-    const int32_t r = oh0 - 1 + wr;
+    const int32_t r = oh0 * S - 1 + wr;
     const bool rowOk = idx < kWItems && n0 + img < pr.N && r >= 0 && r < H;
     // An offset, not a pointer: off a row or past the batch it would point
     // outside the input.
     const int64_t off = ((n0 + img) * pr.Cin + c0 + c) * pr.inPlane +
                         static_cast<int64_t>(r) * pr.in1;
     half8 v = static_cast<half8>(0.0f);
-    if (s < TW / 8) {
-      const int32_t col = ow0 + s * 8;
+    if (s < kRuns) {
+      const int32_t col = ow0 * S + s * 8;
       if (rowOk && col < W)
         v = *reinterpret_cast<const half8 *>(xh + off + col);
     } else {
-      const int32_t col = ow0 - 1 + (s == TW / 8 ? 0 : WW - 1);
+      const int32_t col = ow0 * S - 1 + (s == kRuns ? 0 : WW - 1);
       if (rowOk && col >= 0 && col < W) v[0] = xh[off + col];
     }
     return v;
@@ -1392,11 +1403,11 @@ conv_window3x3_kernel(const __half *__restrict__ x,
     const int wr = (idx / kSeg) % WH;
     const int c = (idx / (kSeg * WH)) % kWmma;
     const int img = idx / (kSeg * WH * kWmma);
-    if (s < TW / 8) {
+    if (s < kRuns) {
 #pragma unroll
       for (int e = 0; e < 8; ++e) win[img][wr][1 + s * 8 + e][c] = v[e];
     } else {
-      win[img][wr][s == TW / 8 ? 0 : WW - 1][c] = v[0];
+      win[img][wr][s == kRuns ? 0 : WW - 1][c] = v[0];
     }
   };
 
@@ -1438,20 +1449,20 @@ conv_window3x3_kernel(const __half *__restrict__ x,
         const int wr = (idx / kSeg) % WH;
         const int c = (idx / (kSeg * WH)) % kWmma;
         const int img = idx / (kSeg * WH * kWmma);
-        const int32_t r = oh0 - 1 + wr;
+        const int32_t r = oh0 * S - 1 + wr;
         const bool rowOk = n0 + img < pr.N && r >= 0 && r < H;
         const int64_t off = ((n0 + img) * pr.Cin + c0 + c) * pr.inPlane +
                             static_cast<int64_t>(r) * pr.in1;
-        if (s < TW / 8) {
-          const int32_t col = ow0 + s * 8;
+        if (s < kRuns) {
+          const int32_t col = ow0 * S + s * 8;
           half8 v = static_cast<half8>(0.0f);
           if (rowOk && col < W)
             v = *reinterpret_cast<const half8 *>(xh + off + col);
 #pragma unroll
           for (int e = 0; e < 8; ++e) win[img][wr][1 + s * 8 + e][c] = v[e];
         } else {
-          const int wc = s == TW / 8 ? 0 : WW - 1;
-          const int32_t col = ow0 - 1 + wc;
+          const int wc = s == kRuns ? 0 : WW - 1;
+          const int32_t col = ow0 * S - 1 + wc;
           win[img][wr][wc][c] = (rowOk && col >= 0 && col < W)
                                     ? xh[off + col]
                                     : static_cast<_Float16>(0.0f);
@@ -1490,7 +1501,7 @@ conv_window3x3_kernel(const __half *__restrict__ x,
         const int n = waveN * WN * kWmma + j * kWmma + lane16;
         const int img = n / kTile, q = n % kTile;
         const half16 bFrag =
-            loadWmmaFrag(&win[img][q / TW + tr][q % TW + tc][0], pair);
+            loadWmmaFrag(&win[img][q / TW * S + tr][q % TW * S + tc][0], pair);
 #pragma unroll
         for (int i = 0; i < WM; ++i)
           acc[i][j] = HIPDNN_WMMA_F32_16X16X16_F16(aFrag[i], bFrag, acc[i][j]);
@@ -1507,7 +1518,7 @@ conv_window3x3_kernel(const __half *__restrict__ x,
     const int img = n / kTile, q = n % kTile;
     const int32_t oh = oh0 + q / TW, ow = ow0 + q % TW;
     const int64_t nb = n0 + img;
-    if (nb >= pr.N || oh >= H || ow >= W) continue;
+    if (nb >= pr.N || oh >= OH || ow >= OW) continue;
     const int64_t o = static_cast<int64_t>(oh) * pr.out1 + ow;
 #pragma unroll
     for (int i = 0; i < WM; ++i)
@@ -2199,7 +2210,8 @@ static int window3x3BlocksPerWgp(const void *kernel, int threads,
 // docs/design/conv-split-k.md has the measurements.
 constexpr int64_t kWin3MinSliceCin = 2 * kWmma;
 
-template <int BM, int TH, int TW, int IMGS, int WM, int WN, bool PF>
+template <int BM, int TH, int TW, int IMGS, int WM, int WN, bool PF,
+          int S = 1>
 static void launchWindow3x3(hipStream_t stream, const void *x, const void *w,
                             const void *bias, void *y, const ConvParams &base,
                             const SplitEnv &env) {
@@ -2209,7 +2221,7 @@ static void launchWindow3x3(hipStream_t stream, const void *x, const void *w,
   static int perWgpCache[kMaxCachedDevices] = {};
   const int perWgp = window3x3BlocksPerWgp(
       reinterpret_cast<const void *>(
-          &conv_window3x3_kernel<BM, TH, TW, IMGS, WM, WN, PF, false>),
+          &conv_window3x3_kernel<BM, TH, TW, IMGS, WM, WN, PF, false, S>),
       threads, perWgpCache);
   ConvParams pr = withWindow3x3Grid(base, BM, TH, TW);
   const int64_t imgBlocks = (pr.N + IMGS - 1) / IMGS;
@@ -2232,7 +2244,10 @@ static void launchWindow3x3(hipStream_t stream, const void *x, const void *w,
   if (custom_kernels_debug_enabled())
     snprintf(inst, sizeof(inst), " tile=%dx%dx%d imgs=%d wm=%d pf=%d", BM, TH,
              TW, IMGS, WM, PF ? 1 : 0);
-  logPick(ws ? "window3x3+splitk" : "window3x3", pr, inst);
+  if constexpr (S == 1)
+    logPick(ws ? "window3x3+splitk" : "window3x3", pr, inst);
+  else
+    logPick(ws ? "window3x3s2+splitk" : "window3x3s2", pr, inst);
   const dim3 grid(static_cast<unsigned>(pr.nBlkM * pr.nBlkN),
                   static_cast<unsigned>(split),
                   static_cast<unsigned>(imgBlocks));
@@ -2242,43 +2257,57 @@ static void launchWindow3x3(hipStream_t stream, const void *x, const void *w,
   auto *yh = static_cast<__half *>(y);
   if (ws) {
     hipLaunchKernelGGL(
-        (conv_window3x3_kernel<BM, TH, TW, IMGS, WM, WN, PF, true>), grid,
+        (conv_window3x3_kernel<BM, TH, TW, IMGS, WM, WN, PF, true, S>), grid,
         dim3(threads), 0, stream, xh, wh, bh, yh, ws, pr);
-    launchFp16SplitReduce(stream, "window3x3", bias, y, ws, pr, split);
+    launchFp16SplitReduce(stream, S == 1 ? "window3x3" : "window3x3s2", bias,
+                          y, ws, pr, split);
   } else {
     hipLaunchKernelGGL(
-        (conv_window3x3_kernel<BM, TH, TW, IMGS, WM, WN, PF, false>), grid,
+        (conv_window3x3_kernel<BM, TH, TW, IMGS, WM, WN, PF, false, S>), grid,
         dim3(threads), 0, stream, xh, wh, bh, yh, ws, pr);
   }
 }
 
-template <int BM, int TH, int TW, int IMGS, int WN>
+template <int BM, int TH, int TW, int IMGS, int WN, int S = 1>
 static void launchWindow3x3Tile(hipStream_t stream, const void *x,
                                 const void *w, const void *bias, void *y,
                                 const ConvParams &pr, const SplitEnv &env,
                                 bool heavy) {
   if (heavy)
-    launchWindow3x3<BM, TH, TW, IMGS, 1, WN, true>(stream, x, w, bias, y, pr,
-                                                   env);
+    launchWindow3x3<BM, TH, TW, IMGS, 1, WN, true, S>(stream, x, w, bias, y,
+                                                      pr, env);
   else
-    launchWindow3x3<BM, TH, TW, IMGS, 1, WN, false>(stream, x, w, bias, y, pr,
-                                                    env);
+    launchWindow3x3<BM, TH, TW, IMGS, 1, WN, false, S>(stream, x, w, bias, y,
+                                                       pr, env);
 }
 
 // Whether conv_window3x3_kernel can run this shape: a 3x3 "same" convolution
 // whose channel slices and window rows line up with its 16-byte loads. The
 // Cin and MPerGroup floors are profitability bounds, not correctness ones.
-static bool window3x3Eligible(const ConvParams &pr, const void *x,
-                              const void *w) {
+static bool window3x3Common(const ConvParams &pr, const void *x,
+                            const void *w) {
   const uintptr_t align = reinterpret_cast<uintptr_t>(x) |
                           reinterpret_cast<uintptr_t>(w);
   return pr.innerAxis == 1 && pr.group == 1 && pr.k0 == 3 && pr.k1 == 3 &&
-         pr.k2 == 1 && pr.in2 == 1 && pr.out2 == 1 && pr.s0 == 1 &&
-         pr.s1 == 1 &&
-         pr.d0 == 1 && pr.d1 == 1 && pr.p0 == 1 && pr.p1 == 1 &&
-         pr.out0 == pr.in0 && pr.out1 == pr.in1 && pr.in1 % 8 == 0 &&
+         pr.k2 == 1 && pr.in2 == 1 && pr.out2 == 1 && pr.d0 == 1 &&
+         pr.d1 == 1 && pr.p0 == 1 && pr.p1 == 1 && pr.in1 % 8 == 0 &&
          pr.Cin % kWmma == 0 && pr.Cin >= 128 && pr.MPerGroup >= 64 &&
          align % 16 == 0;
+}
+
+static bool window3x3Eligible(const ConvParams &pr, const void *x,
+                              const void *w) {
+  return window3x3Common(pr, x, w) && pr.s0 == 1 && pr.s1 == 1 &&
+         pr.out0 == pr.in0 && pr.out1 == pr.in1;
+}
+
+// The same for the stride-2 instance: the 3x3, pad-1, stride-2 downsampling
+// convolution of an even map. Its windows never reach past the map's last row
+// or column, so the end pad (0 or 1 give this output extent) does not matter.
+static bool window3x3s2Eligible(const ConvParams &pr, const void *x,
+                                const void *w) {
+  return window3x3Common(pr, x, w) && pr.s0 == 2 && pr.s1 == 2 &&
+         pr.in0 % 2 == 0 && pr.out0 == pr.in0 / 2 && pr.out1 == pr.in1 / 2;
 }
 
 // Whether the window kernel can run this shape at all. Everything here is a
@@ -2405,6 +2434,29 @@ bool launchWmmaIfProfitable<__half>(hipStream_t stream, const void *x,
   // The 8x32 tile short of a 128-row block and the 8x40 strip make enough
   // blocks to hide their loads by occupancy, so they run without prefetch and
   // with one fragment row.
+  //
+  // The stride-2 downsampling convolutions take the same kernel on an 8x8
+  // output tile, two images to a tile when the output is at most 8 wide, with
+  // the same prefetch rule. Its 17x17 window stages each input element once
+  // per slice where the im2col tiles gather it up to nine times, one strided
+  // element per load.
+  if (window3x3s2Eligible(pr, x, w)) {
+    const bool heavy =
+        pr.MPerGroup >= 128 &&
+        (pr.Cin > 256 || windowCovers(pr, 64, 8, 8, cus + 1));
+    if (pr.out1 <= 8 && pr.N >= 2) {
+      if (heavy)
+        launchWindow3x3<64, 8, 8, 2, 2, 2, true, 2>(stream, x, w, bias, y, pr,
+                                                    env);
+      else
+        launchWindow3x3<64, 8, 8, 2, 1, 4, false, 2>(stream, x, w, bias, y,
+                                                     pr, env);
+    } else {
+      launchWindow3x3Tile<64, 8, 8, 1, 2, 2>(stream, x, w, bias, y, pr, env,
+                                             heavy);
+    }
+    return true;
+  }
   if (window3x3Eligible(pr, x, w)) {
     const auto heavy = [&](int64_t th, int64_t tw) {
       return pr.MPerGroup >= 128 &&
