@@ -1,0 +1,60 @@
+##
+## Copyright (C) 2026 Advanced Micro Devices, Inc. All rights reserved.
+## Licensed under the MIT License.
+##
+name: Merge Queue Priority
+
+# Adding the mq-priority label to a pull request moves it to just after the
+# merge queue entries whose checks have already started. Unlike GitHub's
+# "jump", which puts it at the front and restarts every entry in progress,
+# the entries in progress keep running. See docs/ci-merge-queue-priority.md.
+#
+# The label is the request. Each run handles every open pull request that has
+# the label, so a request whose run failed or was cancelled is handled by a
+# later run or by the schedule.
+#
+# pull_request_target runs this workflow, and the checkout below, from the
+# base branch, so no code from the pull request runs here.
+on:
+  pull_request_target:
+    types: [labeled]
+  schedule:
+    - cron: "*/30 * * * *"
+  workflow_dispatch:
+
+permissions: {}
+
+jobs:
+  prioritize:
+    if: >-
+      vars.BOARD_QUEUE_APP_CLIENT_ID != '' &&
+      (github.event_name != 'pull_request_target' || github.event.label.name == 'mq-priority')
+    # One change to the merge queue at a time. At job level, so that the
+    # skipped jobs of other labels never enter the group. queue: max keeps
+    # every pending request instead of replacing the pending one.
+    concurrency:
+      group: merge-queue-priority
+      cancel-in-progress: false
+      queue: max
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - name: Checkout
+        uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        with:
+          sparse-checkout: .github/board_queue
+
+      # A merge group enqueued with GITHUB_TOKEN would not trigger any
+      # workflow, so the queue is changed as the board queue's GitHub App.
+      - name: Create GitHub App token
+        id: app-token
+        uses: actions/create-github-app-token@f418cff399f7aef4c2f0ad47e25ca7a6abbdd6fc # v3.4.0
+        with:
+          client-id: ${{ vars.BOARD_QUEUE_APP_CLIENT_ID }}
+          private-key: ${{ secrets.BOARD_QUEUE_APP_PRIVATE_KEY }}
+
+      - name: Move the requested pull requests in the merge queue
+        env:
+          GITHUB_TOKEN: ${{ steps.app-token.outputs.token }}
+        run: python3 .github/board_queue/merge_queue_priority.py
