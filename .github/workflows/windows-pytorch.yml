@@ -1,0 +1,153 @@
+##
+## Copyright (C) 2026 Advanced Micro Devices, Inc. All rights reserved.
+## Licensed under the MIT License.
+##
+name: Windows PyTorch
+
+# Builds the PyTorch frontend (HIPDNN_EP_BUILD_PYTORCH) with the MSVC
+# toolchain on a hosted runner and runs the tests that need no GPU. It is the
+# Windows counterpart of build-linux-pytorch in linux-build.yml and is called
+# from windows-build.yml only when build-required.yml reports a PyTorch input.
+#
+# build.py builds hipep_pytorch and the pytorch-hip wheel and
+# runs the lit suite (including the hip_pytorch tests). PyTorchPythonUnit runs
+# again in its own step with --no-tests=error so that a Python without torch
+# and pytest fails the job instead of skipping the tests.
+#
+# The runner has no GPU: the C ABI test and the GPU Python tests do not run
+# here, and the build targets one generic architecture instead of the package
+# set, since no kernel is launched. This job does not feed gpu-test-package.
+# CPU PyTorch is installed, so the wheel's HIP-version check against ROCm
+# PyTorch is not exercised either.
+on:
+  workflow_call:
+    inputs:
+      llvm_cache_key:
+        description: Cache key of the prebuilt LLVM/MLIR/LLD install prefix.
+        required: true
+        type: string
+      ort_cache_key:
+        description: Cache key of the prebuilt ONNX Runtime install prefix.
+        required: true
+        type: string
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    # Pin to VS 2022 like the other Windows builds: windows-latest serves the
+    # VS 2026 image, which the pinned LLVM/ORT deps were not validated against.
+    runs-on: windows-2022
+    concurrency:
+      group: ${{ github.event_name == 'pull_request' && format('build-windows-pytorch-{0}', github.ref) || format('build-windows-pytorch-run-{0}', github.run_id) }}
+      cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+    env:
+      ACTIONS_ALLOW_USE_UNSECURE_NODE_VERSION: "true"
+      HIP_ARCHITECTURES: "gfx11-generic"
+      SCCACHE_CACHE_SIZE: "200M"
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        with:
+          submodules: false
+          fetch-depth: 1
+          show-progress: false
+
+      - name: Download llvm-install
+        uses: actions/download-artifact@v4
+        with:
+          name: ${{ inputs.llvm_cache_key }}
+          path: ${{ runner.workspace }}/llvm-install
+
+      - name: Restore ort-install
+        id: restore-ort
+        uses: actions/cache/restore@9255dc7a253b0ccc959486e2bca901246202afeb # v5.0.1
+        with:
+          path: ${{ runner.workspace }}/ort-install
+          key: ${{ inputs.ort_cache_key }}
+
+      - name: Download ort-install
+        if: steps.restore-ort.outputs.cache-hit != 'true'
+        uses: actions/download-artifact@v4
+        with:
+          name: ${{ inputs.ort_cache_key }}
+          path: ${{ runner.workspace }}/ort-install
+
+      # Not 3.14 like the other Windows jobs: this one installs PyTorch, which
+      # needs a CPython that the CPU wheels are published for. ORT is used only
+      # as a C++ prefix here, so its cp314 wheel does not matter.
+      - name: Setup Python 3.12
+        uses: actions/setup-python@e797f83bcb11b83ae66e0230d6156d7c80228e7c # v6.0.0
+        with:
+          python-version: "3.12"
+
+      # The binding tests need torch and pytest in the Python that configures
+      # the tree. CPU PyTorch is enough: the GPU cases skip themselves.
+      # wheel and setuptools are for the pytorch-hip wheel build.
+      - name: Install pip dependencies
+        shell: bash
+        run: |
+          set -euo pipefail
+          python -m pip install lit requests pytest wheel setuptools numpy
+          python -m pip install torch --index-url https://download.pytorch.org/whl/cpu
+          python -c "import pytest, torch; print(torch.__version__)"
+
+      - name: Setup MSVC environment
+        uses: ilammy/msvc-dev-cmd@0b201ec74fa43914dc39ae48a89fd1d8cb592756 # v1.13.0
+
+      # Restores the real build's cache; only the real build saves it.
+      - name: Prepare sccache local cache
+        shell: bash
+        run: |
+          echo "SCCACHE_DIR=${{ runner.workspace }}/sccache-dir" >> $GITHUB_ENV
+
+      - name: Restore sccache directory
+        uses: actions/cache/restore@9255dc7a253b0ccc959486e2bca901246202afeb # v5.0.1
+        with:
+          path: ${{ runner.workspace }}/sccache-dir
+          key: sccache-windows-pytorch-v1-${{ github.run_id }}
+          restore-keys: |
+            sccache-windows-real-v2-
+
+      - name: Setup sccache
+        uses: mozilla-actions/sccache-action@v0.0.9
+
+      - name: Build and test with the PyTorch frontend
+        shell: bash
+        run: |
+          set -euo pipefail
+          python build.py \
+            --config Release \
+            --cmake_generator Ninja \
+            --hip_arch "${{ env.HIP_ARCHITECTURES }}" \
+            --cmake_prefix_path "${{ runner.workspace }}/ort-install;${{ runner.workspace }}/llvm-install" \
+            --cmake_extra_defines CMAKE_DISABLE_FIND_PACKAGE_OpenSSL=ON
+
+      # build.py's test step skips PyTorchPythonUnit when it is not
+      # registered; --no-tests=error makes that a failure here.
+      - name: Run the PyTorch Python unit tests
+        shell: bash
+        run: |
+          set -euo pipefail
+          BUILD="${{ runner.workspace }}/build/$(basename "$PWD")"
+          ctest --test-dir "$BUILD" -C Release -R '^PyTorchPythonUnit$' \
+            --no-tests=error --output-on-failure
+
+      - name: Collect the pytorch-hip wheel
+        shell: bash
+        run: |
+          set -euo pipefail
+          BUILD="${{ runner.workspace }}/build/$(basename "$PWD")"
+          mkdir -p "$RUNNER_TEMP/pytorch-wheel"
+          find "$BUILD" -name 'pytorch_hip-*.whl' -exec cp {} "$RUNNER_TEMP/pytorch-wheel/" \;
+          ls -l "$RUNNER_TEMP/pytorch-wheel"
+          test -n "$(ls -A "$RUNNER_TEMP/pytorch-wheel")"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: windows-pytorch-hip-wheel
+          path: ${{ runner.temp }}/pytorch-wheel/*.whl
+          if-no-files-found: error
