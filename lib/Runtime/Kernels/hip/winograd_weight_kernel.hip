@@ -5,11 +5,13 @@
 //===- winograd_weight_kernel.hip - Winograd F(2,3) filter layout ---------===//
 //
 // Rewrites a [K, C, 3, 3] fp16 conv filter into the store that the Winograd
-// F(2x2, 3x3) conv kernel reads (hip/winograd/winograd_f23_wmma.h), with
-// C innermost so the kernel's weight loads coalesce:
-//   full_transform = 0: T = G g, shape [4, 3, K, C]; the kernel applies G^T.
-//   full_transform = 1: the raw g, shape [3, 3, K, C]; the kernel applies both.
+// F(2x2, 3x3) conv kernel reads (hip/winograd/winograd_f23_wmma.h):
+//   full_transform = 0: T = G g, 4 rows x 3 columns; the kernel applies G^T.
+//   full_transform = 1: the raw g, 3 x 3; the kernel applies both.
 // G has rows [1, 0, 0], [1/2, 1/2, 1/2], [1/2, -1/2, 1/2], [0, 0, 1].
+// The store is blocked by 16 K x 16 C, [Kp/16, Cp/16, rows * 3, 16 k, 16 c]
+// with Kp, Cp the K, C rounded up to 16 and the padding zero, so the kernel's
+// step over one C block of one K block reads rows * 3 * 512 contiguous bytes.
 //
 // The filter is a model constant, so the runtime runs this once per op state.
 //===----------------------------------------------------------------------===//
@@ -23,27 +25,28 @@
 
 namespace {
 
+// One thread per (k, c) of the padded Kp x Cp.
 __global__ void winograd_f23_weight_kernel(const __half* __restrict__ g,
-                                           __half* __restrict__ u, int64_t kc,
-                                           int full_transform) {
+                                           __half* __restrict__ u, int64_t k_n,
+                                           int64_t c_n, int full_transform) {
+  const int64_t kp = (k_n + 15) / 16 * 16;
+  const int64_t cp = (c_n + 15) / 16 * 16;
+  const int64_t rows3 = full_transform ? 9 : 12;
   const int64_t idx = blockIdx.x * static_cast<int64_t>(blockDim.x) + threadIdx.x;
-  // The slack after the store (HIP_WINOGRAD_FILTER_SLACK_BYTES) is read by
-  // the conv kernel's last filter loads, as weights of channels past C
-  // (which multiply zero inputs), so it must be finite: zero it.
-  const int64_t store_halves = (full_transform ? 9 : 12) * kc;
-  if (idx < HIP_WINOGRAD_FILTER_SLACK_BYTES / 2)
-    u[store_halves + idx] = __float2half(0.0f);
-  if (idx >= kc)
+  if (idx >= kp * cp)
     return;
-  // g is [K, C, 3, 3]: (k, c) owns 9 contiguous values at idx * 9. The store
-  // is [rows, 3, K, C], so (i, j, k, c) sits at (i * 3 + j) * K * C + idx.
-  const __half* src = g + idx * 9;
-  float w[3][3];
-  for (int i = 0; i < 3; ++i)
-    for (int j = 0; j < 3; ++j)
-      w[i][j] = __half2float(src[i * 3 + j]);
+  const int64_t k = idx / cp, c = idx % cp;
+  float w[3][3] = {};
+  if (k < k_n && c < c_n) {
+    const __half* src = g + (k * c_n + c) * 9;
+    for (int i = 0; i < 3; ++i)
+      for (int j = 0; j < 3; ++j)
+        w[i][j] = __half2float(src[i * 3 + j]);
+  }
+  const int64_t base =
+      ((k / 16) * (cp / 16) + c / 16) * rows3 * 256 + (k % 16) * 16 + c % 16;
   auto store = [&](int i, int j, float v) {
-    u[(static_cast<int64_t>(i) * 3 + j) * kc + idx] = __float2half(v);
+    u[base + (i * 3 + j) * 256] = __float2half(v);
   };
   // Computed in fp32 and rounded to half once. The scale keeps every stored
   // value, and every partial sum of the conv kernel's column transform, at
@@ -72,13 +75,16 @@ extern "C" int hip_winograd_f23_weight_transform_f16(void* stream,
                                                      int full_transform) {
   if (!weights || !store || K <= 0 || C <= 0)
     return -1;
-  const int64_t kc = K * C;
+  // The conv launcher's store limit, checked before the padded K * C below.
+  if (hip_winograd_f23_store_bytes(K, C, full_transform) > INT64_C(0x7fffffff))
+    return -3;
+  const int64_t kc = (K + 15) / 16 * 16 * ((C + 15) / 16 * 16);
   constexpr int kThreads = 256;
   const int64_t blocks = (kc + kThreads - 1) / kThreads;
   (void)hipGetLastError();
   hipLaunchKernelGGL(winograd_f23_weight_kernel, dim3(static_cast<unsigned>(blocks)),
                      dim3(kThreads), 0, static_cast<hipStream_t>(stream),
                      static_cast<const __half*>(weights),
-                     static_cast<__half*>(store), kc, full_transform);
+                     static_cast<__half*>(store), K, C, full_transform);
   return hipGetLastError();
 }

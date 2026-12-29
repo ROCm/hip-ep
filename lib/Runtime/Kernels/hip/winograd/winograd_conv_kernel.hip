@@ -92,11 +92,12 @@ extern "C" int hip_winograd_f23_conv_f16(
     float alpha, float scale, float alpha2, int shape_class) {
   if (!x || !store || !y || N <= 0 || C <= 0 || H <= 0 || W <= 0 || K <= 0)
     return -1;
-  // The kernel indexes with 32-bit unsigned offsets; the input descriptor
-  // spans the input bytes and the guard bytes on both sides.
+  // Include the input guards. Like the compiler, bound the filter using
+  // the 12-coefficient T store for all requests. The weight transform
+  // checks what it actually writes (9 coefficients for raw g, 12 for T).
   constexpr int64_t kMax = INT64_C(0x7fffffff);
   if (N * C * H * W * 2 + 2 * HIP_WINOGRAD_INPUT_GUARD_BYTES > kMax ||
-      N * K * H * W > kMax || 12 * K * C > kMax)
+      N * K * H * W > kMax || hip_winograd_f23_store_bytes(K, C, 0) > kMax)
     return -3;
   HipWinogradArgs a;
   a.stream = stream;

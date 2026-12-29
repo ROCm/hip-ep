@@ -1331,13 +1331,11 @@ def _make_odd_c_model(n, c, k, h, w, wts, bias, activation):
 
 
 class TestConvWinogradOddC:
-    """An odd input channel count (concat-fed convs): the filter store
-    [rows, 3, K, C] is then only 2-byte aligned per (plane, k), and its last
-    element (last plane, k = K - 1, c = C - 1) ends 2 bytes into a 32-bit
-    word that crosses the end of the store. Each channel's last input
-    channel gets a large weight, so a lost or misread weight shows up as one
-    output channel far above the fp16 floor. Checked per output channel
-    against a float64 reference, for both configurations."""
+    """Odd C leaves the final 16x16 filter block partially padded along C.
+    Give the last valid input channel large weights for every output channel
+    so that dropping it or reading padding instead produces a clear error.
+    Check each output channel against a float64 reference for both the
+    four-wave and eight-wave configurations."""
 
     @pytest.mark.parametrize(
         "waves,n,c,k,h,w,bias,activation",

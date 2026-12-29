@@ -34,10 +34,13 @@ inline bool hasResidualClassInstance(int64_t waves, bool foldAtEnd,
          (waves == 4 || (waves == 8 && channels % 16 == 0));
 }
 
-// The linear T store uses signed byte offsets and 16 bytes of load slack.
+// Like the launcher, bound signed byte offsets using the larger T store
+// (12 fp16 coefficients per padded channel pair, versus 9 for raw g).
 inline bool winogradFilterFits(int64_t k, int64_t c) {
-  constexpr int64_t maxPairs = (INT32_MAX - 16) / (12 * 2);
-  return k > 0 && c > 0 && k <= maxPairs / c;
+  if (k <= 0 || c <= 0)
+    return false;
+  constexpr int64_t maxBlocks = INT32_MAX / (16 * 16 * 12 * 2);
+  return (k - 1) / 16 + 1 <= maxBlocks / ((c - 1) / 16 + 1);
 }
 
 } // namespace mlir::hip

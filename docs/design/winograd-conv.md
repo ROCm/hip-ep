@@ -62,8 +62,8 @@ and fit even with `none`, since the instance choice still depends on the fit.
 4. `hip.winograd_conv` lowers to one call, `wrap_winograd_conv`, with the
    shape, the configuration, the epilogue and a nullable residual. On its
    first call the runtime rewrites the constant filter into the kernel's store
-   (C innermost: `T = G g` as `[4, 3, K, C]`, or the raw `g` as `[3, 3, K, C]`;
-   scaled, see "Value range"),
+   (`T = G g`, four rows, or raw `g`, three rows; see "Value range"),
+   blocked as `[ceil(K/16), ceil(C/16), rows * 3, 16 k, 16 c]` and
    kept in the op state. Each call then launches the instance through
    `hip_winograd_f23_conv_f16`. Nothing is built or timed at compile time.
 
@@ -206,12 +206,9 @@ the runtime static_asserts equal to it. That memory must be mapped:
 - The HIP-to-LLVM lowering fails the compile when a conv with
   `input_guard_bytes > 0` has an input that is not a view of `hip.get_pool`.
 
-The filter store has the same kind of overrun: it is read 8 channels per b128
-load, so when C is not a multiple of 8 the last loads run past its end. The
-kernel widens the filter descriptor by `HIP_WINOGRAD_FILTER_SLACK_BYTES` (16),
-and the store ends with that many bytes, which the filter transform zeroes.
-Both passes check that the linear T store, including the slack, fits in
-the signed 32-bit byte range (`24 * K * C + 16` bytes).
+The filter transform zero-fills incomplete 16x16 blocks. Each eight-channel
+load stays inside a block; no extra filter slack is needed. Both flows check
+the padded store in bytes against the signed 32-bit offset limit.
 
 ## Eligibility, gate and rule
 
