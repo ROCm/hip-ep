@@ -182,42 +182,6 @@ class TestConv:
         actual, expected = model_runner.run_sample(model, [x])
         compare_outputs(actual, expected, atol=1e-2, rtol=1e-2, cos_threshold=0.999)
 
-    @pytest.mark.parametrize("dtype", [TensorProto.FLOAT16, TensorProto.FLOAT])
-    @pytest.mark.parametrize(
-        "batch,channels,height,width,pad,bias",
-        [
-            (4, 32, 16, 16, 3, True),  # whole 8x8 tiles, two images per channel
-            (2, 12, 20, 13, 3, True),  # ragged last tile row and column
-            (3, 8, 5, 3, 3, True),  # map smaller than the tile and the kernel
-            (1, 8, 17, 23, 0, True),  # no padding: output smaller than input
-            (2, 8, 9, 16, 5, False),  # output larger than input, no bias
-        ],
-    )
-    def test_conv7x7_depthwise(
-        self, model_runner, batch, channels, height, width, pad, bias, dtype
-    ):
-        """7x7 depthwise convs on the kernel that stages an input window in LDS.
-
-        The window of a tile reaches 3 rows and columns past it on each side, so
-        the sizes cover tiles that end inside the map, at its edge and past it.
-        """
-        model = _make_conv_model(
-            channels,
-            channels,
-            channels,
-            k=7,
-            pad=pad,
-            bias=bias,
-            spatial=(height, width),
-            n=batch,
-            dtype=dtype,
-        )
-        rng = np.random.default_rng(123)
-        x = rng.uniform(-1.0, 1.0, [batch, channels, height, width])
-        actual, expected = model_runner.run_sample(model, [x.astype(_np_dtype(dtype))])
-        tol = 1e-2 if dtype == TensorProto.FLOAT16 else 1e-5
-        compare_outputs(actual, expected, atol=tol, rtol=tol, cos_threshold=0.9999)
-
     def test_conv3d_temporal(self, model_runner):
         """Rank-5 NCDHW conv: depth kernel 3, spatial kernel 1x1, pad 1 on D.
 

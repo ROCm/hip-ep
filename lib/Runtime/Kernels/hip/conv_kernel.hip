@@ -12,7 +12,6 @@
 #include <hip/hip_bfloat16.h>
 #include <cstdint>
 #include <cstdio>
-#include <cstring>
 #include <type_traits>
 #include <utility>
 
@@ -1849,114 +1848,6 @@ static void launchDepthwise(hipStream_t stream, const void *x, const void *w,
                      static_cast<T *>(y), pr);
 }
 
-// 7x7 depthwise convolution with unit stride and dilation, the ConvNeXt block.
-//
-// conv_depthwise_kernel reads the input from memory once per tap and works out
-// a 64-bit address for each read. Here a block computes an 8x8 tile of one
-// output plane and stages the 14x14 input window of the tile in LDS first, so
-// most input elements are read from memory about three times instead of 49, and
-// a tap is an LDS read at a fixed offset and an FMA. Positions outside the
-// input are staged as zero, which covers any padding.
-//
-// Measured on gfx1151, fp16, batch 4, against conv_depthwise_kernel: 512
-// channels at 16x16 35 us against 122 us, 128 channels at 64x64 142 us against
-// 414 us.
-constexpr int kDw7Tile = 8;
-
-template <typename T>
-__global__ __launch_bounds__(kDw7Tile * kDw7Tile) void
-conv_depthwise7x7_kernel(const T *__restrict__ x, const T *__restrict__ w,
-                         const T *__restrict__ bias, T *__restrict__ y,
-                         ConvParams pr) {
-  constexpr int kK = 7;
-  constexpr int kThreads = kDw7Tile * kDw7Tile;
-  constexpr int kSide = kDw7Tile + kK - 1;
-  __shared__ float win[kSide * kSide];
-
-  const int tid = threadIdx.x;
-  const int64_t plane = blockIdx.y; // batch * channels + channel
-  const int64_t oc = plane % pr.Cout;
-
-  float wf[kK * kK];
-#pragma unroll
-  for (int k = 0; k < kK * kK; ++k) wf[k] = to_float<T>(w[oc * (kK * kK) + k]);
-
-  const int inH = pr.in0i, inW = pr.in1i;
-  const int outH = static_cast<int>(pr.out0), outW = static_cast<int>(pr.out1);
-  const int tilesW = (outW + kDw7Tile - 1) / kDw7Tile;
-  const int tileRow = blockIdx.x / tilesW;
-  const int row0 = tileRow * kDw7Tile;
-  const int col0 = (blockIdx.x - tileRow * tilesW) * kDw7Tile;
-
-  const T *xPlane = x + plane * pr.inPlane;
-#pragma unroll
-  for (int i = tid; i < kSide * kSide; i += kThreads) {
-    const int r = i / kSide;
-    const int iy = row0 + r - static_cast<int>(pr.p0);
-    const int ix = col0 + (i - r * kSide) - static_cast<int>(pr.p1);
-    const bool inside = static_cast<unsigned>(iy) < static_cast<unsigned>(inH) &&
-                        static_cast<unsigned>(ix) < static_cast<unsigned>(inW);
-    win[i] = inside ? to_float<T>(xPlane[static_cast<int64_t>(iy) * inW + ix])
-                    : 0.0f;
-  }
-  __syncthreads();
-
-  const int r = tid / kDw7Tile;
-  const int c = tid - r * kDw7Tile;
-  if (row0 + r >= outH || col0 + c >= outW) return;
-  const float *in = win + r * kSide + c;
-  float acc = bias ? to_float<T>(bias[oc]) : 0.0f;
-#pragma unroll
-  for (int i = 0; i < kK; ++i)
-#pragma unroll
-    for (int j = 0; j < kK; ++j) acc += wf[i * kK + j] * in[i * kSide + j];
-  y[plane * pr.Nout + static_cast<int64_t>(row0 + r) * outW + col0 + c] =
-      from_float<T>(acc);
-}
-
-// Whether the current device is gfx1151, the only one conv_depthwise7x7_kernel
-// was measured on. gcnArchName may carry feature suffixes ("gfx1151:xnack-").
-// Cached per thread. A failed query keeps the general kernel, and clears the
-// error it left so the check after the launch does not report it.
-static bool deviceIsGfx1151() {
-  thread_local int cachedDevice = -1;
-  thread_local bool isGfx1151 = false;
-  int device = -1;
-  hipDeviceProp_t prop{};
-  if (hipGetDevice(&device) != hipSuccess) {
-    (void)hipGetLastError();
-    return false;
-  }
-  if (device == cachedDevice) return isGfx1151;
-  if (hipGetDeviceProperties(&prop, device) != hipSuccess) {
-    (void)hipGetLastError();
-    return false;
-  }
-  isGfx1151 = std::strncmp(prop.gcnArchName, "gfx1151", 7) == 0 &&
-              (prop.gcnArchName[7] == '\0' || prop.gcnArchName[7] == ':');
-  cachedDevice = device;
-  return isGfx1151;
-}
-
-static bool isDepthwise7x7(const ConvParams &pr) {
-  return pr.k0 == 7 && pr.k1 == 7 && pr.k2 == 1 && pr.s0 == 1 && pr.s1 == 1 &&
-         pr.d0 == 1 && pr.d1 == 1 && pr.in2 == 1 && pr.out2 == 1;
-}
-
-template <typename T>
-static void launchDepthwise7x7(hipStream_t stream, const void *x,
-                               const void *w, const void *bias, void *y,
-                               const ConvParams &pr) {
-  const int64_t tiles = ((pr.out0 + kDw7Tile - 1) / kDw7Tile) *
-                        ((pr.out1 + kDw7Tile - 1) / kDw7Tile);
-  dim3 grid(static_cast<unsigned>(tiles),
-            static_cast<unsigned>(pr.N * pr.Cout));
-  hipLaunchKernelGGL(conv_depthwise7x7_kernel<T>, grid,
-                     dim3(kDw7Tile * kDw7Tile), 0, stream,
-                     static_cast<const T *>(x), static_cast<const T *>(w),
-                     static_cast<const T *>(bias), static_cast<T *>(y), pr);
-}
-
 // True depthwise: one input channel and one output channel per group. The
 // channel-multiplier case (MPerGroup > 1) still has a real contraction per
 // output row and is left to the ladder.
@@ -2868,13 +2759,8 @@ static int launch(hipStream_t stream, const void *x, const void *w,
   // contraction is shared by the whole block, which neither tiled kernel can
   // exploit and conv_direct pays for on every tap.
   if (isDepthwise(pr)) {
-    if (isDepthwise7x7(pr) && deviceIsGfx1151()) {
-      logPick("depthwise7x7", pr);
-      launchDepthwise7x7<T>(stream, x, w, bias, y, pr);
-    } else {
-      logPick("depthwise", pr);
-      launchDepthwiseForShape<T>(stream, x, w, bias, y, pr);
-    }
+    logPick("depthwise", pr);
+    launchDepthwiseForShape<T>(stream, x, w, bias, y, pr);
     hipError_t derr = hipGetLastError();
     if (derr != hipSuccess) {
       fprintf(stderr, "[custom_kernels] hip_conv depthwise launch failed: %s\n",
