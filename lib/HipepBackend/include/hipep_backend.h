@@ -122,7 +122,9 @@ HIPEP_BACKEND_API int hipep_backend_abi_version(void);
    links against - seconds a process otherwise spends when its first code is
    found or compiled - and says so on stderr, and when it is done. Call it
    early (while a model loads); later calls do nothing. Without it, the first
-   code compiles the runtime. */
+   code compiles the runtime. Either way the runtime's libraries are loaded
+   once, on the calling thread, by the first of this and
+   hipep_backend_open. */
 HIPEP_BACKEND_API void hipep_backend_prepare(void);
 /* Defined where hipep_backend_prepare is: a backend built against an older
    header does without it. */

@@ -487,6 +487,9 @@ Engine::Engine(int device, const char *cacheDir) : device_(device) {
   if (hipGetDeviceCount(&devices) != hipSuccess || device < 0 ||
       device >= devices)
     throw std::runtime_error("no HIP device " + std::to_string(device));
+  // Before a find or compile can start a warm-up's thread, whether or not
+  // hipep_backend_prepare was called.
+  loadRuntimeLibraries();
   std::vector<std::string> encodings;
   {
     CurrentDevice current(device_);
@@ -1229,6 +1232,8 @@ void prepareRuntime() {
 }
 
 void waitForRuntime() { RuntimePreparation::get().wait(); }
+
+void loadRuntimeLibraries() { (void)RuntimePreparation::get(); }
 
 std::shared_ptr<Compiled> Engine::load(const std::string &directory,
                                        std::string &error) {
