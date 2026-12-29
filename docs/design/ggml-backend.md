@@ -114,7 +114,10 @@ attention sinks, the key and value widths of llama.cpp's tile kernel,
 whose first columns are its values, with any number of query heads a key head;
 unmasked - an image's attention over all its patches, its keys and values f16
 copies or not - as the execution provider's token-major flash prefill,
-`hip.multi_head_attention`),
+`hip.multi_head_attention`; a query that is no dense tensor, its heads read
+out of wider rows such as a fused QKV projection's, is taken as it lies and
+copied into dense rows where it is read, by `hip-promote-strided-operands`;
+keys and values read in place, a KV cache window, must be dense),
 the views (`VIEW`, `RESHAPE`, `PERMUTE`, `TRANSPOSE`), a router's `SOFT_MAX`,
 `ARGSORT`, `TOP_K` (more than 32 a row of F32 by a radix selection, others by
 sorting each row whole; as many as the row, each row's indices), `SUM_ROWS`,

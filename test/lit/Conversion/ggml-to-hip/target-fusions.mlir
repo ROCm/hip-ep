@@ -26,6 +26,9 @@
 // RUN: hip-mlir-opt %t/head-norm-rope.mlir --hip-add-context-arg --convert-ggml-to-hip | FileCheck %s --check-prefix=HEAD-NORM-ROPE
 // RUN: hip-mlir-opt %t/norm-set-rows.mlir --hip-add-context-arg --convert-ggml-to-hip | FileCheck %s --check-prefix=NORM-SET-ROWS
 // RUN: hip-mlir-opt %t/flash-query-scale.mlir --hip-add-context-arg --convert-ggml-to-hip | FileCheck %s --check-prefix=FLASH-SCALE
+// RUN: hip-mlir-opt %t/flash-query-rows.mlir --hip-add-context-arg --convert-ggml-to-hip | FileCheck %s --check-prefix=FLASH-QUERY-ROWS
+// RUN: hip-mlir-opt %t/flash-query-rows.mlir --ggml-to-hip-pipeline | FileCheck %s --check-prefix=FLASH-QUERY-ROWS-PIPELINE
+// RUN: hip-mlir-opt %t/flash-image-qkv.mlir --hip-add-context-arg --convert-ggml-to-hip | FileCheck %s --check-prefix=FLASH-IMAGE-QKV
 
 // ADD-RMS-LABEL: func.func @add_rms_q8(
 // ADD-RMS: %[[FUSED:.*]]:2 = hip.skip_rms_norm_q8_1
@@ -869,4 +872,91 @@ func.func @flash_query_scale(
      tensor<1x2x16x64xf16>, tensor<1x1x3x16xf16>)
       -> tensor<1x3x4x64xf32>
   return %result : tensor<1x3x4x64xf32>
+}
+
+// A query read out of a fused QKV projection's rows - each token's query heads
+// followed by its keys' and values' - is no dense tensor: the cache kernel
+// takes the projection's slice, and the full pipeline copies it into dense
+// rows right before the kernel (hip-promote-strided-operands).
+// FLASH-QUERY-ROWS-LABEL: func.func @flash_query_rows(
+// FLASH-QUERY-ROWS-SAME: %[[QKV:[a-z0-9]+]]: tensor<1x1x3x384xf32>
+// FLASH-QUERY-ROWS: %[[SLICE:.*]] = tensor.extract_slice %[[QKV]][0, 0, 0, 0] [1, 1, 3, 128]
+// FLASH-QUERY-ROWS: %[[QUERY:.*]] = tensor.expand_shape %[[SLICE]]
+// FLASH-QUERY-ROWS-NOT: hip.transpose
+// FLASH-QUERY-ROWS: hip.token_major_gqa({{.*}}) ins(%[[QUERY]],
+// FLASH-QUERY-ROWS-NOT: = ggml.
+// FLASH-QUERY-ROWS-PIPELINE-LABEL: func.func @flash_query_rows(
+// FLASH-QUERY-ROWS-PIPELINE: memref.copy %{{.*}}, %[[DENSE:.*]] : memref<1x3x2x64xf32, strided<[1152, 384, 64, 1]>> to memref<1x3x2x64xf32>
+// FLASH-QUERY-ROWS-PIPELINE: hip.token_major_gqa(%{{.*}}) ins(%[[DENSE]],
+
+//--- flash-query-rows.mlir
+#query-rows_qkv = #ggml.layout<ne = [384, 3, 1, 1], nb = [4, 1536, 4608, 4608], offset = 0>
+#query-rows_q = #ggml.layout<ne = [64, 2, 3, 1], nb = [4, 256, 1536, 4608], offset = 0>
+#query-rows_qh = #ggml.layout<ne = [64, 3, 2, 1], nb = [4, 1536, 256, 4608], offset = 0>
+#query-rows_k = #ggml.layout<ne = [64, 2, 16, 1], nb = [2, 128, 256, 4096], offset = 0>
+#query-rows_kh = #ggml.layout<ne = [64, 16, 2, 1], nb = [2, 256, 128, 4096], offset = 0>
+#query-rows_r = #ggml.layout<ne = [64, 2, 3, 1], nb = [4, 256, 512, 1536], offset = 0>
+
+func.func @flash_query_rows(
+    %qkv: tensor<1x1x3x384xf32, #query-rows_qkv>,
+    %key: tensor<1x16x2x64xf16, #query-rows_k>,
+    %value: tensor<1x16x2x64xf16, #query-rows_k>,
+    %mask: tensor<1x1x3x16xf16>) -> tensor<1x3x2x64xf32, #query-rows_r> {
+  %query = "ggml.view"(%qkv) : (tensor<1x1x3x384xf32, #query-rows_qkv>) -> tensor<1x3x2x64xf32, #query-rows_q>
+  %query_h = "ggml.permute"(%query) <{axes = [0, 2, 1, 3]}> : (tensor<1x3x2x64xf32, #query-rows_q>) -> tensor<1x2x3x64xf32, #query-rows_qh>
+  %key_h = "ggml.permute"(%key) <{axes = [0, 2, 1, 3]}> : (tensor<1x16x2x64xf16, #query-rows_k>) -> tensor<1x2x16x64xf16, #query-rows_kh>
+  %value_h = "ggml.permute"(%value) <{axes = [0, 2, 1, 3]}> : (tensor<1x16x2x64xf16, #query-rows_k>) -> tensor<1x2x16x64xf16, #query-rows_kh>
+  %result = "ggml.flash_attention_ext"(%query_h, %key_h, %value_h, %mask) <{
+    operandSegmentSizes = array<i32: 1, 1, 1, 1, 0>,
+    scale = 0.125 : f32, max_bias = 0.0 : f32,
+    logit_softcap = 0.0 : f32,
+    precision = #ggml.compute_precision<f32>
+  }> :
+    (tensor<1x2x3x64xf32, #query-rows_qh>, tensor<1x2x16x64xf16, #query-rows_kh>, tensor<1x2x16x64xf16, #query-rows_kh>, tensor<1x1x3x16xf16>)
+      -> tensor<1x3x2x64xf32, #query-rows_r>
+  return %result : tensor<1x3x2x64xf32, #query-rows_r>
+}
+
+// An image's attention with one QKV projection: its query heads read from the
+// projection's rows as they lie, its keys and values copied to f16 first. The
+// flash prefill casts the query to f16 from the rows' slice (which the full
+// pipeline copies into dense rows first, as it does any strided operand).
+// FLASH-IMAGE-QKV-LABEL: func.func @flash_image_qkv(
+// FLASH-IMAGE-QKV-SAME: %[[QKV:[a-z0-9]+]]: tensor<1x1x3x384xf32>
+// FLASH-IMAGE-QKV: %[[SLICE:.*]] = tensor.extract_slice %[[QKV]][0, 0, 0, 0] [1, 1, 3, 128]
+// FLASH-IMAGE-QKV: %[[QUERY:.*]] = tensor.expand_shape %[[SLICE]]
+// FLASH-IMAGE-QKV-NOT: hip.transpose
+// FLASH-IMAGE-QKV: hip.cast({{.*}}) ins(%[[QUERY]] : tensor<1x3x2x64xf32>)
+// FLASH-IMAGE-QKV: hip.multi_head_attention
+// FLASH-IMAGE-QKV-NOT: = ggml.
+
+//--- flash-image-qkv.mlir
+#image-qkv_qkv = #ggml.layout<ne = [384, 3, 1, 1], nb = [4, 1536, 4608, 4608], offset = 0>
+#image-qkv_q = #ggml.layout<ne = [64, 2, 3, 1], nb = [4, 256, 1536, 4608], offset = 0>
+#image-qkv_qh = #ggml.layout<ne = [64, 3, 2, 1], nb = [4, 1536, 256, 4608], offset = 0>
+#image-qkv_k = #ggml.layout<ne = [64, 2, 3, 1], nb = [4, 256, 1536, 4608], offset = 512>
+#image-qkv_v = #ggml.layout<ne = [64, 2, 3, 1], nb = [4, 256, 1536, 4608], offset = 1024>
+#image-qkv_half = #ggml.layout<ne = [64, 2, 3, 1], nb = [2, 128, 256, 768], offset = 0>
+#image-qkv_halfh = #ggml.layout<ne = [64, 3, 2, 1], nb = [2, 256, 128, 768], offset = 0>
+#image-qkv_r = #ggml.layout<ne = [64, 2, 3, 1], nb = [4, 256, 512, 1536], offset = 0>
+
+func.func @flash_image_qkv(%qkv: tensor<1x1x3x384xf32, #image-qkv_qkv>)
+    -> tensor<1x3x2x64xf32, #image-qkv_r> {
+  %query = "ggml.view"(%qkv) : (tensor<1x1x3x384xf32, #image-qkv_qkv>) -> tensor<1x3x2x64xf32, #image-qkv_q>
+  %key = "ggml.view"(%qkv) : (tensor<1x1x3x384xf32, #image-qkv_qkv>) -> tensor<1x3x2x64xf32, #image-qkv_k>
+  %value = "ggml.view"(%qkv) : (tensor<1x1x3x384xf32, #image-qkv_qkv>) -> tensor<1x3x2x64xf32, #image-qkv_v>
+  %query_h = "ggml.permute"(%query) <{axes = [0, 2, 1, 3]}> : (tensor<1x3x2x64xf32, #image-qkv_q>) -> tensor<1x2x3x64xf32, #image-qkv_qh>
+  %key16 = ggml.cpy %key {implicit_destination = true} : (tensor<1x3x2x64xf32, #image-qkv_k>) -> tensor<1x3x2x64xf16, #image-qkv_half>
+  %key_h = "ggml.permute"(%key16) <{axes = [0, 2, 1, 3]}> : (tensor<1x3x2x64xf16, #image-qkv_half>) -> tensor<1x2x3x64xf16, #image-qkv_halfh>
+  %value16 = ggml.cpy %value {implicit_destination = true} : (tensor<1x3x2x64xf32, #image-qkv_v>) -> tensor<1x3x2x64xf16, #image-qkv_half>
+  %value_h = "ggml.permute"(%value16) <{axes = [0, 2, 1, 3]}> : (tensor<1x3x2x64xf16, #image-qkv_half>) -> tensor<1x2x3x64xf16, #image-qkv_halfh>
+  %result = "ggml.flash_attention_ext"(%query_h, %key_h, %value_h) <{
+    operandSegmentSizes = array<i32: 1, 1, 1, 0, 0>,
+    scale = 0.125 : f32, max_bias = 0.0 : f32,
+    logit_softcap = 0.0 : f32,
+    precision = #ggml.compute_precision<f32>
+  }> :
+    (tensor<1x2x3x64xf32, #image-qkv_qh>, tensor<1x2x3x64xf16, #image-qkv_halfh>, tensor<1x2x3x64xf16, #image-qkv_halfh>)
+      -> tensor<1x3x2x64xf32, #image-qkv_r>
+  return %result : tensor<1x3x2x64xf32, #image-qkv_r>
 }
