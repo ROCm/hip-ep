@@ -69,6 +69,7 @@ namespace {
 namespace fbs = hipdnn_ep::gqa_autotune::fbs;
 
 constexpr uint32_t kSchemaVersion = 9;
+constexpr uint32_t kVersionedSchemaVersion = 10;
 // Bump when the config knobs or the meaning of a stored config changes. A table
 // stamped with an older ABI is rejected outright rather than allowed to pick a
 // config that no longer means what it meant when it was measured. v3 is the
@@ -337,6 +338,7 @@ struct Answer {
   // Decode payload.
   bool use_wmma;
   int bkv;
+  int hb;
   // Prefill payload.
   GqaPrefillConfig prefill;
 };
@@ -347,12 +349,14 @@ struct Point {
   uint32_t num_heads, kv_num_heads, batch, seq_q, seq_kv;
   uint16_t config;
   uint8_t splits; // decode split count; 0 on prefill
+  int local_window = 0;
 };
 
 struct Table {
   std::vector<Answer> pool;
   // Primary: exact (kernel, num_heads, kv_num_heads) -> its measured points.
   std::unordered_map<uint64_t, std::vector<Point>> exact_geom;
+  std::unordered_map<uint64_t, std::vector<Point>> v2_exact_geom;
   // Fuzzy: (kernel, heads-per-group) -> every point of that ratio, pooled over
   // head pairs, for a geometry the table never measured exactly.
   std::unordered_map<uint32_t, std::vector<Point>> by_hpg;
@@ -425,7 +429,8 @@ bool pointConsistent(const fbs::GqaTunePoint &p, fbs::GqaConfigKind kind) {
 }
 
 bool compatible(const fbs::GqaAutotuneLut *lut) {
-  if (lut->schema_version() != kSchemaVersion) {
+  if (lut->schema_version() != kSchemaVersion &&
+      lut->schema_version() != kVersionedSchemaVersion) {
     if (logOn())
       fprintf(stderr, "[gqa-lut] schema %u != %u, ignoring table\n",
               lut->schema_version(), kSchemaVersion);
@@ -486,9 +491,11 @@ void loadBuffer(Table &t, const unsigned char *data, size_t size) {
   for (const fbs::GqaTuneConfig *c : *configs) {
     Answer a{};
     a.kind = c->kind();
-    if (a.kind == fbs::GqaConfigKind::Decode) {
+    if (a.kind == fbs::GqaConfigKind::Decode ||
+        a.kind == fbs::GqaConfigKind::DecodeStream) {
       a.use_wmma = c->use_wmma() != 0;
       a.bkv = c->bkv();
+      a.hb = c->hb();
     } else {
       a.prefill =
           GqaPrefillConfig{c->hb(), c->qw(), c->mt(), c->bkv(), c->nd()};
@@ -527,6 +534,44 @@ void loadBuffer(Table &t, const unsigned char *data, size_t size) {
       t.by_hpg[hpgKey(p->phase(), p->head_dim(), p->kv_dtype(), hpg)].push_back(
           point);
     ++t.points;
+  }
+
+  if (lut->schema_version() == kVersionedSchemaVersion && lut->v2_points()) {
+    for (const auto *p : *lut->v2_points()) {
+      const unsigned idx = p->config();
+      if (idx >= t.pool.size() || !p->num_heads() || !p->kv_num_heads() ||
+          !p->batch() || !p->seq_q() || !p->seq_kv() || p->local_window() < 0 ||
+          p->head_dim() == fbs::GqaHeadDim::Any ||
+          p->kv_dtype() != fbs::GqaKvDtype::Fp16) {
+        ++t.invalid_points;
+        continue;
+      }
+      const auto kind = t.pool[idx].kind;
+      const bool decode = p->phase() == fbs::GqaPhase::Decode;
+      if ((decode && kind != fbs::GqaConfigKind::Decode &&
+                     kind != fbs::GqaConfigKind::DecodeStream) ||
+          (!decode && (p->phase() != fbs::GqaPhase::PrefillV8x ||
+                       (kind != fbs::GqaConfigKind::Prefill &&
+                        kind != fbs::GqaConfigKind::PrefillSliced))) ||
+          (decode ? p->splits() < 1 || p->splits() > 64 :
+                    p->splits() != (kind == fbs::GqaConfigKind::PrefillSliced ? 1 : 0))) {
+        ++t.invalid_points;
+        continue;
+      }
+      Point point{};
+      point.num_heads = p->num_heads(); point.kv_num_heads = p->kv_num_heads();
+      point.batch = p->batch(); point.seq_q = p->seq_q(); point.seq_kv = p->seq_kv();
+      point.config = static_cast<uint16_t>(idx); point.splits = p->splits();
+      point.local_window = p->local_window();
+      auto &group = t.v2_exact_geom[geomKey(p->phase(), p->head_dim(), p->kv_dtype(),
+                                          point.num_heads, point.kv_num_heads)];
+      const bool duplicate = std::any_of(group.begin(), group.end(), [&](const Point &old) {
+        return old.batch == point.batch && old.seq_q == point.seq_q &&
+               old.seq_kv == point.seq_kv && old.local_window == point.local_window;
+      });
+      if (duplicate) { ++t.invalid_points; continue; }
+      group.push_back(point);
+    }
   }
 
   if (lut->fallbacks()) {
@@ -583,6 +628,32 @@ struct Policy {
   GqaAutotuneMode mode = GqaAutotuneMode::Lookup;
   int compute_units = 0;
 };
+
+const Point *exactV2Point(const Table &t, fbs::GqaPhase phase,
+                         fbs::GqaHeadDim hd, fbs::GqaKvDtype dt,
+                         int heads, int groups, int batch, int sq, int skv, int window) {
+  if (!t.loaded || heads < 1 || groups < 1 || batch < 1 || sq < 1 || skv < 1)
+    return nullptr;
+  const auto it = t.v2_exact_geom.find(geomKey(phase, hd, dt, heads, groups));
+  if (it == t.v2_exact_geom.end()) return nullptr;
+  for (const auto &p : it->second)
+    if (p.batch == unsigned(batch) && p.seq_q == unsigned(sq) &&
+        p.seq_kv == unsigned(skv) && p.local_window == std::max(window, 0)) return &p;
+  return nullptr;
+}
+
+bool v8xConfigSupported(const GqaPrefillRequest &r, const GqaPrefillConfig &c) {
+  if (r.head_dim != 256 || r.num_heads < 1 || r.kv_num_heads < 1 ||
+      r.num_heads % r.kv_num_heads || c.hb < 1 ||
+      (r.num_heads / r.kv_num_heads) % c.hb || c.qw || c.mt ||
+      (c.bkv != 16 && c.bkv != 32)) return false;
+  const bool layout = (c.nd == 2 && (c.hb == 1 || c.hb == 2 || c.hb == 3 ||
+                                   c.hb == 4 || c.hb == 6)) ||
+                      (c.nd == 4 && (c.hb == 1 || c.hb == 2));
+  const size_t lds = size_t(256) * (c.bkv + 8) * 2 +
+                     size_t(c.bkv) * 264 * 2 + size_t(c.hb) * c.nd * c.bkv * 16 * 4;
+  return layout && lds <= 65536;
+}
 
 // Maps a mode name to its enum, ignoring case and whitespace. Returns false
 // when the value names neither mode, leaving `out` untouched.
@@ -831,6 +902,68 @@ void hip_gqa_autotune_resolve_decode(void *policy,
     if (logLineFirstSeen(buf))
       fprintf(stderr, "%s\n", buf);
   }
+}
+
+void hip_gqa_autotune_resolve_decode_v2(void *policy,
+    const hipdnn_ep::GqaDecodeRequest *req, hipdnn_ep::GqaDecodeResultV2 *out) {
+  using namespace hipdnn_ep;
+  Table &t = table();
+  const auto *p = exactV2Point(t, decodePhase(), headDimClass(req->head_dim),
+      kvDtypeClass(req->kv_dtype), req->num_heads, req->kv_num_heads,
+      req->batch, 1, decodeEffectiveLen(*req), req->local_window);
+  if (p) {
+    const auto &a = t.pool[p->config];
+    const int splits = std::min(int(p->splits), usefulSplits(*req));
+    const bool stream = a.kind == fbs::GqaConfigKind::DecodeStream;
+    const bool stream_ok = stream && kvDtypeClass(req->kv_dtype) == fbs::GqaKvDtype::Fp16 &&
+        (req->head_dim == 128 || req->head_dim == 256) && !a.use_wmma && !a.bkv &&
+        (a.hb == 1 || a.hb == 2 || a.hb == 3 || a.hb == 4 || a.hb == 6 || a.hb == 8) &&
+        req->num_heads % req->kv_num_heads == 0 &&
+        (req->num_heads / req->kv_num_heads) % a.hb == 0 &&
+        splits >= 1 && splits <= req->max_splits;
+    const bool legacy_ok = !stream && a.kind == fbs::GqaConfigKind::Decode &&
+        validDecodeConfig(*req, {a.use_wmma, splits, a.bkv});
+    if (stream_ok || legacy_ok) {
+      out->config = {stream ? HIP_GQA_DECODE_STREAM : HIP_GQA_DECODE_LEGACY,
+                     a.use_wmma ? 1 : 0, splits, a.bkv, stream ? a.hb : 0};
+      out->source = GqaTuneSource::Exact; out->distance = 0;
+      if (logOn()) fprintf(stderr, "[gqa-lut] decode v2 exact route=%d splits=%d bkv=%d hb=%d\n",
+          out->config.route, splits, a.bkv, out->config.hb);
+      return;
+    }
+    t.rejected.fetch_add(1, std::memory_order_relaxed);
+  }
+  GqaDecodeResult old{};
+  hip_gqa_autotune_resolve_decode(policy, req, &old);
+  out->config = {HIP_GQA_DECODE_LEGACY, old.config.use_wmma ? 1 : 0,
+                 old.config.splits, old.config.bkv, 0};
+  out->source = old.source; out->distance = old.distance;
+}
+
+void hip_gqa_autotune_resolve_prefill_v2(void *policy,
+    const hipdnn_ep::GqaPrefillRequest *req, hipdnn_ep::GqaPrefillResultV2 *out) {
+  using namespace hipdnn_ep;
+  Table &t = table();
+  const auto *p = exactV2Point(t, prefillPhase(req->variant), headDimClass(req->head_dim),
+      fbs::GqaKvDtype::Fp16, req->num_heads, req->kv_num_heads,
+      req->batch, req->seq_q, req->seq_kv, req->local_window);
+  if (p) {
+    const auto &a = t.pool[p->config];
+    const bool sliced = a.kind == fbs::GqaConfigKind::PrefillSliced;
+    if (v8xConfigSupported(*req, a.prefill) &&
+        (!sliced || (req->local_window <= 0 && req->seq_kv > 8192))) {
+      out->config = a.prefill; out->sliced = sliced ? 1 : 0;
+      out->source = GqaTuneSource::Exact; out->distance = 0;
+      if (logOn()) fprintf(stderr, "[gqa-lut] prefill v2 exact nd=%d hb=%d bkv=%d sliced=%d\n",
+          out->config.nd, out->config.hb, out->config.bkv, out->sliced);
+      return;
+    }
+    t.rejected.fetch_add(1, std::memory_order_relaxed);
+  }
+  GqaPrefillResult old{};
+  hip_gqa_autotune_resolve_prefill(policy, req, &old);
+  out->config = old.config; out->sliced = 0;
+  out->source = old.source; out->distance = old.distance;
 }
 
 void hip_gqa_autotune_resolve_prefill(void *policy,

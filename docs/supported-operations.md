@@ -12,10 +12,10 @@ The conversion registrations in `lib/Conversion/OnnxToHip/OnnxToHip.cpp` and the
 
 | Operation | Backend or lowering |
 |---|---|
-| Conv | Custom HIP kernel. Rank-3 (NCL) is rewritten to a unit-height 2D conv; rank-4 (NCHW) and rank-5 (NCDHW) lower directly. With `HIPDNN_EP_ROCMLIR=1` on gfx1151 (on by default) or gfx1170-gfx1172 and gfx12 (with `HIPDNN_EP_WINOGRAD=1`), a gated fp16 3x3 stride-1 pad-1 conv runs as a fused Winograd F(2x2, 3x3) kernel compiled ahead of time ([winograd-conv.md](design/winograd-conv.md)). With `HIPDNN_EP_ROCMLIR=1`, a 2D conv of a per-tensor dequantized 8-bit input and dequantized i8 weights with a zero weight zero point runs as a rocMLIR i8 conv scaled by `x_scale * w_scale`, with the bias, activation, and quantize after it in the same kernel |
+| Conv | Custom HIP kernel. Rank-3 (NCL) is rewritten to a unit-height 2D conv; rank-4 (NCHW) and rank-5 (NCDHW) lower directly. With `HIPDNN_EP_ROCMLIR=1` on gfx1151, gfx1200 and gfx1201 (on by default) or gfx1170-gfx1172 and the other gfx12 parts (with `HIPDNN_EP_WINOGRAD=1`), a gated fp16 3x3 stride-1 pad-1 conv runs as a fused Winograd F(2x2, 3x3) kernel compiled ahead of time ([winograd-conv.md](design/winograd-conv.md)). With `HIPDNN_EP_ROCMLIR=1`, a 2D conv of a per-tensor dequantized 8-bit input and dequantized i8 weights with a zero weight zero point runs as a rocMLIR i8 conv scaled by `x_scale * w_scale`, with the bias, activation, and quantize after it in the same kernel |
 | NhwcConv (`com.microsoft`) | Rank-4 NHWC activations and `[M, kH, kW, C/group]` weights are transposed into `hip.conv` and the result is transposed back. Static weights are permuted while lowering |
 | ConvTranspose | One that only copies (one group per channel, `stride == kernel`, no padding, a readable filter of ones) is a nearest Resize. Otherwise, rank 4 with readable weights: stride-1 convolutions, one per stride residue (grouped ones for a grouped or depthwise ConvTranspose), see `hip-decompose-conv-transpose`. Otherwise custom HIP kernel |
-| MatMul | hipBLASLt |
+| MatMul | hipBLASLt. One f16 activation row against a row-major `[K, N]` B with K ≤ 8192, N ≤ 16384 and N a multiple of 8 runs a custom GEMV instead; up to 4 rows against a B with N ≤ 512 run it once per row. One f32 row runs the f32 GEMV for N ≤ 512 and N a multiple of 4. Sibling f16 MatMuls of one activation with constant weights are merged into one MatMul of N ≤ 512 first (`hip-merge-sibling-matmuls`), so a single row launches one GEMV for all of them |
 | Einsum | Static shapes. A binary contraction is Transpose + MatMul (hipBLASLt); a missing M or N is a unit axis (matrix-vector, dot product). An equation with no contracted index, such as `bc,d->bcd`, is a reshape plus `hip.mul` when the rank is at most 4. One operand, three or more (contracted left to right), implicit outputs, ellipsis (a unit axis broadcasts), repeated letters (a diagonal: a strided slice) and letters that only one operand has (`hip.reduce_sum`) are brought to that form first |
 | Gemm | hipBLASLt |
 | Transpose | Custom HIP kernel |
@@ -66,7 +66,7 @@ The conversion registrations in `lib/Conversion/OnnxToHip/OnnxToHip.cpp` and the
 | Erf | Custom HIP kernel |
 | Sin | Custom HIP kernel |
 | Atan | Custom HIP kernel |
-| Div | Custom HIP kernel. f16, bf16, f32, f64, i32, and i64; NumPy broadcast rank 0–8. Direct Div above rank 4 uses the N-D elementwise kernel. At ranks 0–4, direct broadcast float Div uses the native broadcasting kernel when possible, while integer Div expands operands with `hip_expand`. Direct f16/bf16 division computes in f32 and rounds once; integer division truncates toward zero. Broadcast bf16/f32 Div may lower to `Reciprocal` + `Mul`, which rounds twice. Broadcast f16 Div is decomposed only for a scalar constant divisor with a normal f16 reciprocal, avoiding overflow of the intermediate reciprocal for tiny divisors. In a rocMLIR-fused kernel, float Div becomes `tosa.reciprocal` + `tosa.mul`, widened to f32 for f16 operands; f64 is not a rocMLIR kernel type, so an f64 Div stays a HIP kernel. |
+| Div | Custom HIP kernel. f16, bf16, f32, f64, i32, and i64; NumPy broadcast rank 0–8 for f16, bf16, f32, i32, and i64, and rank 0–4 for f64. Ranks above 4 use the N-D elementwise kernel. At ranks 0–4, direct broadcasts use the stride-aware kernel except for f64, which uses the 4D `wrap_div` path. Direct f16/bf16 division computes in f32 and rounds once; integer division truncates toward zero. Broadcast bf16/f32 Div may lower to `Reciprocal` + `Mul`, which rounds twice. Broadcast f16 Div is decomposed only for a scalar constant divisor with a normal f16 reciprocal, avoiding overflow of the intermediate reciprocal for tiny divisors. In a rocMLIR-fused kernel, float Div becomes `tosa.reciprocal` + `tosa.mul`, widened to f32 for f16 operands; f64 is not a rocMLIR kernel type, so an f64 Div stays a HIP kernel. |
 | Mod | Custom HIP kernel |
 | Sign | Custom HIP kernel |
 | Where | Custom HIP kernel |
@@ -111,7 +111,7 @@ The conversion registrations in `lib/Conversion/OnnxToHip/OnnxToHip.cpp` and the
 | SkipLayerNormalization (`com.microsoft`) | Custom HIP kernel, add and norm fused, including the optional input bias. A skip of whole trailing rows (`[S, H]` or `[1, S, H]` against `[B, S, H]`) is fused too; any other broadcasting skip is decomposed to Add + LayerNormalization |
 | EmbedLayerNormalization (`com.microsoft`) | Decomposed to Gather + Add + LayerNormalization. A missing position-id input uses `0 .. sequence-1` when the sequence length is static. `mask_index` is the count of ones along the sequence; with no mask it is zeros |
 | RMSNormalization | Custom HIP kernel |
-| SimplifiedLayerNormalization | Custom HIP kernel |
+| SimplifiedLayerNormalization | Custom HIP kernel. A primitive fp32 RMS norm chain (Mul, ReduceMean, Add, Sqrt or Reciprocal) over a last axis of width 33 to 8191, with a shape that is not fully static, folds into it, a same-shape residual Add in front folds into SkipSimplifiedLayerNormalization's kernel, and a following Mul by a plain SiLU folds into GatedRMSNorm's kernel; the f16↔f32 Casts around an fp32 norm fold into the kernel. The folded chain and the folded residual keep the bits of their separate ops; no residual or gate folds into a folded chain |
 | SkipSimplifiedLayerNormalization (`com.microsoft`) | Custom HIP kernel, add and norm fused. Feeding a grouped MatMulNBits (see below), one f16 row with a width that is a multiple of 32 also writes the int8 copy the group reads |
 | BranchwiseRMSNorm (`com.microsoft`) | Lowered to RMSNormalization over the branch axis. The scale input is required |
 | GatedRMSNorm (`com.microsoft`) | Custom HIP kernel; silu, swish or sigmoid gate |
@@ -122,7 +122,7 @@ The conversion registrations in `lib/Conversion/OnnxToHip/OnnxToHip.cpp` and the
 | RotaryEmbedding (`com.microsoft`) | Custom HIP kernel |
 | RotaryEmbedding (`ai.onnx`) | Custom HIP kernel |
 | MRotaryEmbedding (`com.microsoft`) | Custom HIP kernel. Rank-3 input, `interleaved=0`, `is_packed_batching` 0 or 1 |
-| GroupQueryAttention (`com.microsoft`) | Custom HIP kernels and hipBLASLt. In-op RoPE rotates `2 * cos_cache width` dims, which may be below the head size (partial rotary); `rotary_interleaved=1` with in-op RoPE is not supported |
+| GroupQueryAttention (`com.microsoft`) | Custom HIP kernels and hipBLASLt. On wave32, causal fp32 attention without a mask or per-key bias uses custom kernels at head size 64, 96, 128 or 256 (decode: 1-6, 8 or 16 query heads per KV head) and hipBLASLt otherwise. In-op RoPE rotates `2 * cos_cache width` dims, which may be below the head size (partial rotary); `rotary_interleaved=1` with in-op RoPE is not supported |
 | SparseAttentionIndexer (`com.microsoft`) | Custom HIP kernels, wave32 (RDNA) only. `qsa` policy with packed QK, head size 128, up to 8 heads, `token_budget / compress_ratio` ≤ 512. With `past_sequence_length`, `past_key` / `present_key` are max-capacity caches that may share one buffer. An MRoPE cos/sin table subgraph with constant section masks is folded into the op, which then reads the base tables through the position ids. The exported per-row counts subgraph (`ReduceSum(Where(selected_indices >= 0, 1, 0))`) is folded into an extra op output. Without a mask, an indexer whose selection only feeds DynamicSparseAttention is paired with it: rows that select every position skip scoring, and the rest are listed in block order |
 | PackedSparseAttentionIndexer (`com.microsoft`) | Custom HIP kernels, wave32 (RDNA) only. `qsa` policy with a separate or packed key, head size 128, up to 8 heads, `compress_ratio` ≤ 32, `token_budget / compress_ratio` ≤ 512. The prepared block-key state (`past_key_state`), the raw pending keys (`past_kv_buffer`) and the `[complete blocks, pending count]` lengths stay on the device; `present_*` may alias `past_*`. At least one request (B >= 1) is required. Requests with inconsistent metadata leave their state unchanged and select nothing. `csa` policy, IndexShare, the gate buffer, `state_update_capacity` and the optional state-status output are not supported |
 | DynamicSparseAttention (`com.microsoft`) | Custom HIP kernel (WMMA), wave32 (RDNA) only. `selected_only` over the main KV cache, head size 128 or 256, up to 16 query heads per KV head; the op's own rotary, q/k norm and `head_sink` inputs are not supported. A surrounding packed-QKV `Split`, per-head `SimplifiedLayerNormalization` + `MRotaryEmbedding` of q/k and `Mul(output, Sigmoid(gate))` are folded into the kernel. Paired with its indexer, an unsplit call runs the dense rows of a long enough prompt on the GQA flash prefill |
@@ -149,8 +149,8 @@ The conversion registrations in `lib/Conversion/OnnxToHip/OnnxToHip.cpp` and the
 | QLinearLeakyRelu (`com.microsoft`) | Decomposed to DequantizeLinear + LeakyRelu + QuantizeLinear. int8 or uint8. `alpha` defaults to 0.01. `Y_zero_point` may be omitted |
 | QLinearSigmoid (`com.microsoft`) | Decomposed to DequantizeLinear + Sigmoid + QuantizeLinear. int8 or uint8. `Y_zero_point` may be omitted |
 | QLinearMatMul | Custom HIP kernel. Rank-2 8-bit. A and Y scales and zero points are per-tensor. B's scale and zero point are per-tensor or one value per column. Separate from the `hip.qmatmul` QDQ fusion. With `HIPDNN_EP_ROCMLIR=1`, constant parameters move it to a rocMLIR i8 matmul with a fused requantize; ui8 B or a non-zero B zero point add a second i8 matmul over the zero point |
-| LinearAttention (`com.microsoft`) | Custom HIP kernel |
-| GatedDeltaNet (`com.microsoft`) | Custom HIP kernel. Packed QKV, `gate_activation=qwen`, `beta_activation=sigmoid`, `qk_l2_norm=1`; optional `cu_seqlens` (ragged `[T, ...]` packing); no state capture |
+| LinearAttention (`com.microsoft`) | Custom HIP kernel. f32, f16 or bf16 per-token tensors with a matching or f32 state; the f16↔f32 Casts of an fp16 model with an fp32 recurrence fold into the op, and a gated delta rule's `A * softplus(a + dt_bias)` decay and `sigmoid(beta)` prologue folds into the kernel |
+| GatedDeltaNet (`com.microsoft`) | Custom HIP kernel. Packed QKV, `gate_activation=qwen`, `beta_activation=sigmoid`, `qk_l2_norm=1`, f16/f32; optional `cu_seqlens` (ragged `[T, ...]` packing); no state capture |
 | CausalConvWithState (`com.microsoft`) | Custom HIP kernel |
 | VarlenCausalConvWithState (`com.microsoft`) | Custom HIP kernel. Packed token-major input, `activation` none/silu/swish, any `dilation`; `state_update_capacity=0` only (no `capture_count` or `state_update`) |
 | PagedAttention (`com.microsoft`) | Custom HIP kernel. Causal (`is_causal=1`), separate key and value caches, `scale`, head size up to 512. The conversion refuses `softcap`, quantized caches, the `LATENT` cache layout and the optional inputs after `sin_cache` (`slot_mapping`, `head_sink`, q/k norm, quantization scales). The `key_cache_out` / `value_cache_out` outputs are required; an output that is not the same buffer as its input cache costs a full cache copy per call |
@@ -204,6 +204,16 @@ These operations are handled through standard MLIR transformations and generally
 | SpaceToDepth | `tensor.expand_shape`, `hip.transpose`, `tensor.collapse_shape` | Rank-4 NCHW. `blocksize >= 1`, `H` and `W` divisible by `blocksize`, and output `[N, C * blocksize^2, H / blocksize, W / blocksize]`. Inverse of DepthToSpace `DCR`. `blocksize == 1` is the input |
 
 ## Fusion and preprocessing
+
+### Alternating FP16 matrix normalization
+
+`hip-fusion-transform` recognizes an initial epsilon add followed by 39
+`ReduceSum` / `Add` / `Div` rounds on a rank-4 FP16 tensor with trailing
+dimensions `4 x 4`. The reductions keep their dimensions and alternate axes
+2 and 3, starting with axis 2. All adds must use the same finite positive FP16
+epsilon, and intermediate results must have no other data users. The fused
+`hip.sinkhorn_norm` lowers to a single GPU kernel that preserves FP16 rounding
+at the original operation boundaries.
 
 ### Quantized I/O of a float kernel
 

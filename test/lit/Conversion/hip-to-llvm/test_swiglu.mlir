@@ -67,10 +67,23 @@ module {
       %gate: memref<8x128xf16, 1>, %up: memref<8x128xf16, 1>,
       %output: memref<8x128xf16, 1>) {
     // CHECK-LABEL: llvm.func @swiglu_promoted_f16
-    // CHECK: llvm.call @wrap_swiglu_promoted
+    // CHECK: %[[ONCE:.*]] = llvm.mlir.constant(0 : i32) : i32
+    // CHECK: llvm.call @wrap_swiglu_promoted({{.*}}, %[[ONCE]]) : (!llvm.ptr, !llvm.ptr, !llvm.ptr, !llvm.ptr, i64, i64, i32) -> i32
     hip.swiglu(%ctx)
         ins(%gate, %up : memref<8x128xf16, 1>, memref<8x128xf16, 1>)
         outs(%output : memref<8x128xf16, 1>) {promote_activation = true}
+    return
+  }
+  func.func @swiglu_promoted_round_before_cast(%ctx: !hip.context,
+      %gate: memref<8x128xf16, 1>, %up: memref<8x128xf16, 1>,
+      %output: memref<8x128xf16, 1>) {
+    // CHECK-LABEL: llvm.func @swiglu_promoted_round_before_cast
+    // CHECK: %[[TWICE:.*]] = llvm.mlir.constant(1 : i32) : i32
+    // CHECK: llvm.call @wrap_swiglu_promoted({{.*}}, %[[TWICE]]) : (!llvm.ptr, !llvm.ptr, !llvm.ptr, !llvm.ptr, i64, i64, i32) -> i32
+    hip.swiglu(%ctx)
+        ins(%gate, %up : memref<8x128xf16, 1>, memref<8x128xf16, 1>)
+        outs(%output : memref<8x128xf16, 1>)
+        {promote_activation = true, round_before_cast = true}
     return
   }
 

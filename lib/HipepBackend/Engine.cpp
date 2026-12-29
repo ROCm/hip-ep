@@ -9,6 +9,8 @@
 
 #include "Engine.h"
 
+#include "BlasWarmup.h"
+
 #include "Graph.h"
 #include "Ops.h"
 
@@ -39,6 +41,8 @@
 #include <fstream>
 #include <map>
 #include <mutex>
+#include <optional>
+#include <set>
 #include <thread>
 #include <unordered_map>
 
@@ -513,6 +517,7 @@ Engine::Engine(int device, const char *cacheDir) : device_(device) {
 
 Engine::~Engine() {
   stop();
+  waitForWarmups();
   if (logging() || compiles_ > 0)
     std::fprintf(
         stderr,
@@ -685,6 +690,8 @@ hipep_backend_code *Engine::readyLocked(SignatureEntry &entry,
                      std::move(handle));
     handle = std::move(newHandle);
   }
+  if (!warmUpStarted_)
+    unrun_.push_back(handle.get());
   return handle.get();
 }
 
@@ -726,6 +733,8 @@ hipep_backend_code *Engine::find(const hipep_backend_split_desc &desc,
     return nullptr;
   }
   const std::string signature = capture::signature(graph->description);
+  // Before the split first runs, its code found ready (loaded) or not.
+  warmEncoderProducts(device_, graph->description);
   std::shared_ptr<SignatureEntry> entry = signatureEntryOf(signature);
   std::shared_ptr<DynamicCode> dynamic =
       dynamicCodeOf(capture::dynamicSignature(graph->description));
@@ -753,6 +762,7 @@ hipep_backend_code *Engine::compile(const hipep_backend_split_desc &desc,
   const std::string signature = capture::signature(graph->description);
   const std::string dynamicSignature =
       capture::dynamicSignature(graph->description);
+  warmEncoderProducts(device_, graph->description);
   std::shared_ptr<SignatureEntry> entry = signatureEntryOf(signature);
   std::shared_ptr<DynamicCode> dynamic = dynamicCodeOf(dynamicSignature);
   {
@@ -1072,7 +1082,7 @@ std::shared_ptr<Compiled> Engine::build(const Job &job,
   bool ok = true;
   try {
     CurrentDevice current(device_);
-    capture::compileSplit(captured, work.string(), dumping());
+    capture::compileSplit(captured, work.string(), dumping(), cacheDir_);
   } catch (const hip::ggml::Error &e) {
     ok = false;
     refused = true;
@@ -1556,12 +1566,23 @@ bool Engine::synchronize(const hipep_backend_code &handle, std::string &error) {
 
 bool Engine::run(const hipep_backend_code &handle, void *const *data,
                  void *stream, std::string &error) {
+  if (!runOnce(handle, data, stream, error))
+    return false;
+  // After the run, its code's lock let go: a split warmed up may share it.
+  if (!warmUpStarted_.exchange(true))
+    warmUp(handle, data);
+  return true;
+}
+
+bool Engine::runOnce(const hipep_backend_code &handle, void *const *data,
+                     void *stream, std::string &error) {
   const Compiled &code = *handle.compiled;
   std::lock_guard<std::mutex> lock(code.runMutex);
   if (hipSetDevice(device_) != hipSuccess) {
     error = "cannot select HIP device " + std::to_string(device_);
     return false;
   }
+  handle.ran = true;
   // The host's side of a run (the shapes it hands the code, its staging) is
   // the code's one: a run waits for the code's last before it. Done already
   // whenever the caller has waited for its stream since.
@@ -1654,6 +1675,264 @@ bool Engine::run(const hipep_backend_code &handle, void *const *data,
     return false;
   }
   return true;
+}
+
+namespace {
+
+/// The most a warm-up's buffer takes: a code whose tensors but the weights
+/// need more is not warmed.
+constexpr size_t kMaxWarmUpBytes = size_t{1} << 30;
+
+/// Where the regions of a warm-up's buffer start: a multiple of this.
+constexpr size_t kWarmUpAlign = 256;
+
+/// The ggml types of an attention mask, and the bits of -inf in each.
+constexpr int32_t kGgmlF32 = 0, kGgmlF16 = 1;
+constexpr uint32_t kNegativeInfinityF32 = 0xff800000u;
+constexpr uint16_t kNegativeInfinityF16 = 0xfc00u;
+
+/// The leaves `description`'s attentions read their masks from (through
+/// views and copies): of a warm-up's zeros, a mask would let every query see
+/// every slot of the cache - a whole context's attention for each.
+std::set<int32_t> maskLeaves(const SplitDescription &description) {
+  const std::vector<SplitDescription::Tensor> &tensors = description.tensors;
+  constexpr int kMaskSource = 3; // FLASH_ATTN_EXT: q, k, v, mask, sinks
+  std::set<int32_t> leaves;
+  for (const SplitDescription::Tensor &tensor : tensors) {
+    if (tensor.op != "FLASH_ATTN_EXT")
+      continue;
+    int32_t index = tensor.src[kMaskSource];
+    while (index >= 0) {
+      const SplitDescription::Tensor &source =
+          tensors.at(static_cast<size_t>(index));
+      if (source.viewSrc >= 0) {
+        index = source.viewSrc;
+      } else if (source.op == "CPY" || source.op == "CONT") {
+        index = source.src[0];
+      } else {
+        if (source.op == "NONE" && !source.weight &&
+            (source.type == kGgmlF32 || source.type == kGgmlF16))
+          leaves.insert(index);
+        break;
+      }
+    }
+  }
+  return leaves;
+}
+
+/// A weight the first run read: its tensor there, and where it was.
+struct WarmUpWeight {
+  const SplitDescription::Tensor *tensor = nullptr;
+  void *data = nullptr;
+};
+
+/// Whether `weight`, read by the first run, is `tensor`: one context serves
+/// every model on a device, and their weights' names repeat (blk.0...).
+bool sameWeight(const WarmUpWeight &weight,
+                const SplitDescription::Tensor &tensor) {
+  return weight.tensor->type == tensor.type &&
+         std::equal(std::begin(tensor.ne), std::end(tensor.ne),
+                    std::begin(weight.tensor->ne)) &&
+         std::equal(std::begin(tensor.nb), std::end(tensor.nb),
+                    std::begin(weight.tensor->nb));
+}
+
+/// Where a warm-up of a code finds its split's tensors, and what it fills
+/// in first.
+struct WarmUpLayout {
+  std::vector<void *> data;
+  /// The buffer the tensors but the weights are in: the caches and states
+  /// the split updates in place at its start, each over the others (their
+  /// values garbled, nothing more); then each other leaf it reads at a place
+  /// of its own (indices, positions: no write may turn them into ones out of
+  /// range); then the nodes it computes, each over the others (an output over
+  /// an input would be written aside, into a buffer its code then keeps);
+  /// the masks last.
+  size_t bytes = 0;
+  /// The masks: where each is, and its tensor.
+  std::vector<std::pair<size_t, int32_t>> masks;
+};
+
+/// The layout of a warm-up of `description`'s code: a weight (or a view of
+/// one) where `weights` has it, any other tensor in `buffer` (with `buffer`
+/// null, only the sizes) as WarmUpLayout says, at its view's offset. Nothing
+/// when a weight is not in `weights`, or is there of another type or shape.
+std::optional<WarmUpLayout>
+warmUpLayout(const SplitDescription &description,
+             const std::map<std::string, WarmUpWeight> &weights, char *buffer) {
+  const std::vector<SplitDescription::Tensor> &tensors = description.tensors;
+  const std::set<int32_t> masks = maskLeaves(description);
+  const auto aligned = [](size_t bytes) {
+    return (bytes + kWarmUpAlign - 1) / kWarmUpAlign * kWarmUpAlign;
+  };
+  const auto tensorAt = [&](int32_t index) -> const SplitDescription::Tensor & {
+    return tensors.at(static_cast<size_t>(index));
+  };
+  // ggml's view of a view is one of the first tensor, at the sum offset.
+  const auto rootOf = [&](size_t index) {
+    return tensors[index].viewSrc >= 0 ? tensors[index].viewSrc
+                                       : static_cast<int32_t>(index);
+  };
+  const auto endOf = [&](size_t index) {
+    return (tensors[index].viewSrc >= 0 ? tensors[index].viewOffs : 0) +
+           bytesOf(tensors[index]);
+  };
+  // How far each root is read, and the caches' and the nodes' extents.
+  std::map<int32_t, size_t> inputEnds;
+  size_t cacheBytes = 0, nodeBytes = 0;
+  for (size_t i = 0; i < tensors.size(); ++i) {
+    const int32_t root = rootOf(i);
+    const SplitDescription::Tensor &rootTensor = tensorAt(root);
+    if (rootTensor.weight || masks.count(root))
+      continue;
+    if (rootTensor.op != "NONE")
+      nodeBytes = std::max(nodeBytes, endOf(i));
+    else if (rootTensor.cache)
+      cacheBytes = std::max(cacheBytes, endOf(i));
+    else
+      inputEnds[root] = std::max(inputEnds[root], endOf(i));
+  }
+  std::map<int32_t, size_t> starts;
+  size_t end = cacheBytes;
+  for (const auto &[root, bytes] : inputEnds) {
+    starts[root] = aligned(end);
+    end = starts[root] + bytes;
+  }
+  const size_t nodeStart = aligned(end);
+  WarmUpLayout layout;
+  layout.bytes = nodeStart + nodeBytes;
+  for (int32_t mask : masks) {
+    starts[mask] = aligned(layout.bytes);
+    layout.masks.emplace_back(starts[mask], mask);
+    layout.bytes = starts[mask] + bytesOf(tensorAt(mask));
+  }
+  layout.data.assign(tensors.size(), nullptr);
+  for (size_t i = 0; i < tensors.size(); ++i) {
+    const int32_t root = rootOf(i);
+    const SplitDescription::Tensor &rootTensor = tensorAt(root);
+    const size_t offset = tensors[i].viewSrc >= 0 ? tensors[i].viewOffs : 0;
+    if (rootTensor.weight) {
+      auto found = weights.find(rootTensor.name);
+      if (found == weights.end() || !sameWeight(found->second, rootTensor))
+        return std::nullopt;
+      layout.data[i] = static_cast<char *>(found->second.data) + offset;
+      continue;
+    }
+    auto own = starts.find(root);
+    const size_t start = own != starts.end()       ? own->second
+                         : rootTensor.op != "NONE" ? nodeStart
+                                                   : 0;
+    layout.data[i] = buffer ? buffer + start + offset : nullptr;
+  }
+  return layout;
+}
+
+/// `layout`'s buffer as a warm-up reads it: zeros (indices and positions in
+/// range), and masks that let each query see the first slot alone, as a
+/// fresh sequence's first token's.
+bool fillWarmUp(const SplitDescription &description, const WarmUpLayout &layout,
+                char *buffer) {
+  if (hipMemset(buffer, 0, layout.bytes) != hipSuccess)
+    return false;
+  for (const auto &[offset, index] : layout.masks) {
+    const SplitDescription::Tensor &mask =
+        description.tensors.at(static_cast<size_t>(index));
+    const size_t rows =
+        static_cast<size_t>(mask.ne[1] * mask.ne[2] * mask.ne[3]);
+    const size_t elements = static_cast<size_t>(mask.ne[0]) * rows;
+    // Rows one after another (a leaf is dense): the first slot of each
+    // seen, the others hidden.
+    if (mask.nb[2] != mask.nb[1] * static_cast<size_t>(mask.ne[1]) ||
+        mask.nb[3] != mask.nb[2] * static_cast<size_t>(mask.ne[2]))
+      continue;
+    void *start = buffer + offset;
+    const hipError_t hidden =
+        mask.type == kGgmlF32
+            ? hipMemsetD32(reinterpret_cast<hipDeviceptr_t>(start),
+                           static_cast<int>(kNegativeInfinityF32), elements)
+            : hipMemsetD16(reinterpret_cast<hipDeviceptr_t>(start),
+                           kNegativeInfinityF16, elements);
+    if (hidden != hipSuccess ||
+        hipMemset2D(start, mask.nb[1], 0, mask.nb[0], rows) != hipSuccess)
+      return false;
+  }
+  return true;
+}
+
+} // namespace
+
+void Engine::warmUp(const hipep_backend_code &first, void *const *data) {
+  if (environment("HIPEP_BACKEND_WARMUP", "1") == "0")
+    return;
+  std::vector<const hipep_backend_code *> handles;
+  {
+    std::lock_guard<std::mutex> lock(mutex_);
+    handles.swap(unrun_);
+  }
+  // The weights the first run read, and where, by name.
+  std::map<std::string, WarmUpWeight> weights;
+  const std::vector<SplitDescription::Tensor> &read = first.description.tensors;
+  for (size_t i = 0; i < read.size(); ++i)
+    if (read[i].weight && read[i].viewSrc < 0)
+      weights.emplace(read[i].name, WarmUpWeight{&read[i], data[i]});
+  // Each split not run yet whose weights (the same tensors) the first run
+  // read.
+  std::set<const hipep_backend_code *> seen;
+  std::vector<const hipep_backend_code *> warmed;
+  size_t bufferBytes = 256, unread = 0, large = 0;
+  for (const hipep_backend_code *handle : handles) {
+    if (handle->ran || !seen.insert(handle).second)
+      continue;
+    std::optional<WarmUpLayout> layout =
+        warmUpLayout(handle->description, weights, nullptr);
+    if (!layout) {
+      ++unread;
+      continue;
+    }
+    if (layout->bytes > kMaxWarmUpBytes) {
+      ++large;
+      continue;
+    }
+    warmed.push_back(handle);
+    bufferBytes = std::max(bufferBytes, layout->bytes);
+  }
+  if (logging() && (unread || large))
+    std::fprintf(stderr,
+                 "hipep_backend: not warmed up: %zu codes reading weights the "
+                 "first run did not, %zu needing more than %zu MiB\n",
+                 unread, large, kMaxWarmUpBytes >> 20);
+  if (warmed.empty())
+    return;
+  const auto start = std::chrono::steady_clock::now();
+  char *buffer = nullptr;
+  if (hipMalloc(reinterpret_cast<void **>(&buffer), bufferBytes) !=
+      hipSuccess) {
+    (void)hipGetLastError();
+    return;
+  }
+  size_t done = 0;
+  for (const hipep_backend_code *handle : warmed) {
+    WarmUpLayout layout = *warmUpLayout(handle->description, weights, buffer);
+    std::string error;
+    if (!fillWarmUp(handle->description, layout, buffer) ||
+        !runOnce(*handle, layout.data.data(), nullptr, error)) {
+      (void)hipGetLastError();
+      if (logging())
+        std::fprintf(stderr, "hipep_backend: warming up a code failed: %s\n",
+                     error.c_str());
+    } else {
+      ++done;
+    }
+    // Its next run works out where the caller's tensors are.
+    std::lock_guard<std::mutex> lock(handle->compiled->runMutex);
+    handle->compiled->plan.valid = false;
+  }
+  (void)hipFree(buffer);
+  if (logging())
+    std::fprintf(
+        stderr, "hipep_backend: %zu codes warmed up in %.1f s\n", done,
+        std::chrono::duration<double>(std::chrono::steady_clock::now() - start)
+            .count());
 }
 
 bool Engine::supports(const hipep_backend_split_desc &desc) const {

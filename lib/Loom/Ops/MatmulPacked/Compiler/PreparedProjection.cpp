@@ -9,23 +9,25 @@
 #include "llvm/BinaryFormat/ELF.h"
 #include "llvm/BinaryFormat/MsgPackDocument.h"
 #include "llvm/Object/ELF.h"
-#include "llvm/Support/MemoryBuffer.h"
 
 #include <optional>
 
 using namespace llvm;
-namespace fs = std::filesystem;
 namespace fb = ::hip::packed;
 namespace mlir::hip::loom {
 namespace {
-Expected<json::Value> readJson(const fs::path &path) {
-  auto data = MemoryBuffer::getFile(utf8(path));
-  if (!data)
-    return createFileError(utf8(path), data.getError());
-  auto value = json::parse((*data)->getBuffer());
-  if (!value)
-    return createFileError(utf8(path), value.takeError());
-  return value;
+Expected<StringRef> readOutput(const RecipeOutputs &outputs, StringRef name) {
+  auto it = outputs.files.find(name.str());
+  if (it == outputs.files.end())
+    return createStringError("missing recipe output " + name);
+  return StringRef(it->second);
+}
+
+Expected<json::Value> readJson(const RecipeOutputs &outputs, StringRef name) {
+  auto bytes = readOutput(outputs, name);
+  if (!bytes)
+    return bytes.takeError();
+  return json::parse(*bytes);
 }
 
 const json::Object *singleObject(const json::Object &o, StringRef key) {
@@ -127,24 +129,21 @@ bool hasExpectedBindings(const json::Object &plan, int64_t bytes) {
          data->getInteger("offset") == 0 && data->getInteger("bytes") == bytes;
 }
 
-const json::Object *resolveUnit(const json::Object &plan,
-                                const json::Object &command) {
+std::optional<size_t> resolveUnit(const json::Object &plan,
+                                  const json::Object &command) {
   const auto *deps = plan.getArray("dependency_units"),
              *units = plan.getArray("units");
   auto index = command.getInteger("unit");
   if (!deps || !units || !index || *index < 0 ||
       static_cast<size_t>(*index) >= deps->size())
-    return nullptr;
+    return std::nullopt;
   auto unit = (*deps)[*index].getAsUINT64();
   if (!unit || *unit >= units->size())
-    return nullptr;
-  return (*units)[*unit].getAsObject();
+    return std::nullopt;
+  return *unit;
 }
 
-Expected<std::unique_ptr<fb::DispatchT>>
-makeDispatch(const fs::path &bundle, const json::Object &unit,
-             const json::Object &command, const fb::ImageT &projection,
-             unsigned gridCount, CompileDeviceUnit compileUnit) {
+Expected<PreparedDeviceUnit> readUnit(const json::Object &unit, size_t index) {
   auto name = unit.getString("root"), source = unit.getString("source");
   if (!name || name->empty() ||
       !llvm::all_of(*name, [](char c) { return isAlnum(c) || c == '_'; }) ||
@@ -152,11 +151,17 @@ makeDispatch(const fs::path &bundle, const json::Object &unit,
       pathFromUtf8(*source).filename() != pathFromUtf8(*source) ||
       pathFromUtf8(*source).extension() != ".loom")
     return createStringError("invalid prepared device unit");
-  auto hsaco = bundle / (name->str() + ".hsaco"),
-       manifest = bundle / (name->str() + ".json");
-  if (auto err = compileUnit(bundle / pathFromUtf8(*source), hsaco, manifest))
-    return err;
-  auto details = readJson(manifest);
+
+  auto stem = "compiled-" + std::to_string(index);
+  return PreparedDeviceUnit{name->str(), stem + ".hsaco", stem + ".json"};
+}
+
+Expected<std::unique_ptr<fb::DispatchT>>
+makeDispatch(const RecipeOutputs &outputs, const PreparedDeviceUnit &unit,
+             const json::Object &command, const fb::ImageT &projection,
+             unsigned gridCount) {
+  StringRef name = unit.entry;
+  auto details = readJson(outputs, unit.manifest);
   if (!details)
     return details.takeError();
   const auto *obj = details->getAsObject();
@@ -166,22 +171,22 @@ makeDispatch(const fs::path &bundle, const json::Object &unit,
       target->getString("processor") != projection.processor ||
       target->getInteger("index_bitwidth") != 32 ||
       function->getString("name") != name)
-    return createStringError("wrong device target or entry for " + *name);
+    return createStringError("wrong device target or entry for " + name);
   auto targetName = target->getString("name");
   auto *targets = function->getArray("targets");
   if (!targets || !targetName || *targets != json::Array{*targetName})
-    return createStringError("wrong target binding for " + *name);
+    return createStringError("wrong target binding for " + name);
   auto *execution = function->getObject("execution");
   auto *workgroup = execution ? execution->getArray("workgroup_size") : nullptr;
   if (!workgroup || workgroup->size() != 3)
-    return createStringError("expected a 3D workgroup for " + *name);
+    return createStringError("expected a 3D workgroup for " + name);
   auto dispatch = std::make_unique<fb::DispatchT>();
-  dispatch->entry = name->str();
+  dispatch->entry = unit.entry;
   unsigned threads = 1;
   for (const auto &value : *workgroup) {
     auto axis = value.getAsUINT64();
     if (!axis || !*axis || *axis > 1024 / threads)
-      return createStringError("invalid workgroup for " + *name);
+      return createStringError("invalid workgroup for " + name);
     dispatch->workgroup.push_back(*axis);
     threads *= *axis;
   }
@@ -216,13 +221,13 @@ makeDispatch(const fs::path &bundle, const json::Object &unit,
       if (*buffer < 0 || *buffer >= 4 || !length ||
           (*length != kWholeBuffer && *length != lengths[*buffer]) ||
           arg->get("result"))
-        return createStringError("unsupported buffer binding for " + *name);
+        return createStringError("unsupported buffer binding for " + name);
       binding->source = static_cast<fb::ArgumentSource>(*buffer);
       binding->bytes = *length;
     } else {
       auto index = arg->getInteger("result");
       if (!index || *index < 3 * gridCount || *index >= projection.result_count)
-        return createStringError("invalid host scalar for " + *name);
+        return createStringError("invalid host scalar for " + name);
       binding->source = fb::ArgumentSource::HostIndex;
       binding->index = *index;
       ++scalars;
@@ -232,30 +237,30 @@ makeDispatch(const fs::path &bundle, const json::Object &unit,
   const auto *abi = function->getObject("interface");
   if (!abi || abi->getInteger("parameter_count") != arguments->size() ||
       abi->getInteger("binding_count") != arguments->size() - scalars)
-    return createStringError("native argument layout mismatch for " + *name);
-  auto object = MemoryBuffer::getFile(utf8(hsaco), false, false);
+    return createStringError("native argument layout mismatch for " + name);
+  auto object = readOutput(outputs, unit.hsaco);
   if (!object)
-    return createFileError(utf8(hsaco), object.getError());
-  auto bytes = (*object)->getBuffer();
+    return object.takeError();
+  StringRef bytes = *object;
   if (!bytes.starts_with("\177ELF"))
-    return createStringError("expected AMDGPU ELF object for " + *name);
+    return createStringError("expected AMDGPU ELF object for " + name);
   // Each argument as the runtime passes it
   // (lib/Loom/Runtime/packed_matmul.cpp): a buffer as one 64-bit global
   // pointer, a scalar from one 32-bit host word. HIP copies each parameter's
   // metadata size from the runtime's slot, so a wider scalar would read past
   // it.
-  auto kernelArgs = kernelArguments(bytes, *name);
+  auto kernelArgs = kernelArguments(bytes, name);
   if (!kernelArgs)
     return kernelArgs.takeError();
   if (kernelArgs->size() != dispatch->arguments.size())
-    return createStringError("kernel argument count mismatch for " + *name);
+    return createStringError("kernel argument count mismatch for " + name);
   for (auto [index, binding] : llvm::enumerate(dispatch->arguments)) {
     const KernelArgument &arg = (*kernelArgs)[index];
     const bool scalar = binding->source == fb::ArgumentSource::HostIndex;
     if (scalar ? arg.valueKind != "by_value" || arg.size == 0 || arg.size > 4
                : arg.valueKind != "global_buffer" || arg.size != 8)
       return createStringError(
-          "kernel argument " + std::to_string(index) + " of " + *name + " is " +
+          "kernel argument " + std::to_string(index) + " of " + name + " is " +
           arg.valueKind + " (" + std::to_string(arg.size) +
           " bytes); the runtime passes " +
           (scalar ? "a 32-bit scalar" : "a 64-bit pointer"));
@@ -265,16 +270,16 @@ makeDispatch(const fs::path &bundle, const json::Object &unit,
 }
 } // namespace
 
-Expected<CompiledProjection>
-readPreparedProjection(const fs::path &bundle, const ProjectionSpec &spec,
-                       StringRef codebooks, CompileDeviceUnit compileUnit) {
-  auto prepared = readJson(bundle / "prepared.json");
+Expected<PreparedProjection>
+readPreparedProjection(const RecipeOutputs &outputs, const ProjectionSpec &spec,
+                       StringRef codebooks) {
+  auto prepared = readJson(outputs, "prepared.json");
   if (!prepared)
     return prepared.takeError();
-  auto host = readJson(bundle / "launch.json");
+  auto host = readJson(outputs, "launch.json");
   if (!host)
     return host.takeError();
-  auto dispatches = readJson(bundle / "dispatches.json");
+  auto dispatches = readJson(outputs, "dispatches.json");
   if (!dispatches)
     return dispatches.takeError();
   const auto *plan = prepared->getAsObject();
@@ -292,6 +297,28 @@ readPreparedProjection(const fs::path &bundle, const ProjectionSpec &spec,
       commands->size() > results->size() / 3 || !scalars ||
       *scalars != results->size() - 3 * commands->size())
     return createStringError("packed host result/dispatch count mismatch");
+  std::vector<PreparedDeviceUnit> units;
+  units.reserve(commands->size());
+  for (const auto &value : *commands) {
+    const auto *command = value.getAsObject();
+    auto index = command ? resolveUnit(*plan, *command) : std::nullopt;
+    auto *unit =
+        index ? (*plan->getArray("units"))[*index].getAsObject() : nullptr;
+    if (!unit)
+      return createStringError("missing prepared dispatch unit");
+    auto entry = readUnit(*unit, *index);
+    if (!entry)
+      return entry.takeError();
+    units.push_back(std::move(*entry));
+  }
+  return PreparedProjection{std::move(*launch), std::move(*commands),
+                            std::move(units)};
+}
+
+Expected<CompiledProjection> assembleProjection(PreparedProjection &prepared,
+                                                const ProjectionSpec &spec,
+                                                StringRef codebooks,
+                                                const RecipeOutputs &outputs) {
   fb::ImageT projection;
   projection.version = 1;
   projection.processor = spec.processor;
@@ -300,16 +327,13 @@ readPreparedProjection(const fs::path &bundle, const ProjectionSpec &spec,
   projection.k = spec.k;
   projection.packed_bytes = spec.packedBytes;
   projection.storage_bytes = spec.storage == "f16" ? 2 : 4;
-  projection.result_count = results->size();
+  projection.result_count = prepared.host.getArray("results")->size();
   projection.tables.assign(codebooks.bytes_begin(), codebooks.bytes_end());
-  std::vector<bool> seen(commands->size());
-  for (const auto &value : *commands) {
-    const auto *command = value.getAsObject();
-    const auto *unit = command ? resolveUnit(*plan, *command) : nullptr;
-    if (!unit)
-      return createStringError("missing prepared dispatch unit");
-    auto dispatch = makeDispatch(bundle, *unit, *command, projection,
-                                 commands->size(), compileUnit);
+  std::vector<bool> seen(prepared.units.size());
+  for (size_t index = 0; index < prepared.units.size(); ++index) {
+    auto dispatch = makeDispatch(outputs, prepared.units[index],
+                                 *prepared.commands[index].getAsObject(),
+                                 projection, prepared.units.size());
     if (!dispatch)
       return dispatch.takeError();
     unsigned ordinal = (*dispatch)->grid_result / 3;
@@ -320,7 +344,7 @@ readPreparedProjection(const fs::path &bundle, const ProjectionSpec &spec,
   }
   flatbuffers::FlatBufferBuilder builder;
   fb::FinishImageBuffer(builder, fb::Image::Pack(builder, &projection));
-  return CompiledProjection{std::move(*launch),
+  return CompiledProjection{std::move(prepared.host),
                             {builder.GetBufferPointer(),
                              builder.GetBufferPointer() + builder.GetSize()}};
 }

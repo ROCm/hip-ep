@@ -61,6 +61,7 @@ set(_kernel_sources
     hip/elementwise_bitwise_kernel.hip
     hip/qelementwise_kernel.hip
     hip/reduce_product_kernel.hip
+    hip/sinkhorn_norm_kernel.hip
     hip/qmatmul_kernel.hip
     hip/qgemm_kernel.hip
     hip/qconv_kernel.hip
@@ -181,6 +182,7 @@ set(_ggml_kernel_sources
     hip/strided_gather/strided_gather_kernel.hip
     hip/prefetch/prefetch_kernel.hip
     hip/ssm_scan/ssm_scan_kernel.hip
+    hip/token_major_gqa/token_major_gqa_decode.hip
     hip/token_major_gqa/token_major_gqa_kernel.hip
     hip/token_major_gqa/token_major_gqa_plan.hip
     hip/token_major_gqa/token_major_gqa_tile.hip
@@ -310,6 +312,13 @@ endfunction()
 # a table addition, never a build break.
 set(_gqa_autotune_dir ${CMAKE_CURRENT_SOURCE_DIR}/hip/autotune/gqa)
 
+# wrap_gemm's offline hipBLASLt LUT, built as GQA's: the tables
+# (hip/autotune/hipblaslt_gemm/lut/<arch>.fb) and their resolver ride in this
+# DLL, and real/gemm.cpp (bitcode) reaches them through the exported
+# hip_hipblaslt_gemm_lut_* functions. A gfx*-generic DLL embeds every family
+# member's table; the caller picks the one for its GPU and hipBLASLt build.
+set(_hipblaslt_gemm_lut_dir ${CMAKE_CURRENT_SOURCE_DIR}/hip/autotune/hipblaslt_gemm)
+
 function(_gqa_lut_data_source arch out_var)
     _emit_lut_registry(${arch} ${_gqa_autotune_dir} kGqaLut _gen)
     set(${out_var} ${_gen} PARENT_SCOPE)
@@ -397,6 +406,11 @@ if(HIP_EP_KV_PARETO_ENABLED)
 endif()
 
 set(_paged_attention_autotune_dir ${CMAKE_CURRENT_SOURCE_DIR}/hip/autotune/paged_attention)
+set(_sparse_paged_attention_autotune_dir ${CMAKE_CURRENT_SOURCE_DIR}/hip/autotune/sparse_paged_attention)
+set_source_files_properties(hip/dynamic_sparse_attention_kernel.hip PROPERTIES
+    OBJECT_DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/hip/autotune/sparse_paged_attention/sparse_paged_attention_autotune.h;${CMAKE_CURRENT_SOURCE_DIR}/include/sparse_paged_attention_config.h")
+set_source_files_properties(hip/autotune/sparse_paged_attention/sparse_paged_attention_autotune.cpp PROPERTIES
+    OBJECT_DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/hip/autotune/sparse_paged_attention/sparse_paged_attention_autotune.h;${CMAKE_CURRENT_SOURCE_DIR}/include/sparse_paged_attention_config.h;${CMAKE_BINARY_DIR}/schemas/sparse_paged_attention_autotune_generated.h")
 foreach(_arch IN LISTS HIP_ARCHITECTURES)
     set(_ring_device_enabled 0)
     # gfx11-generic also runs on Strix Halo. Compile Ring into that release
@@ -437,10 +451,13 @@ foreach(_arch IN LISTS HIP_ARCHITECTURES)
     # - gfx12 format (gfx1170-gfx1172, which are gfx11 parts, and gfx12): the
     #   slice builds the instances for its own arch. gfx11-7-generic and
     #   gfx12-generic compile to the same code as their members.
-    # Winograd is on by default on gfx1151; the other archs with instances
-    # (gfx117x, gfx12) need HIPDNN_EP_WINOGRAD=1. Every other slice builds the
-    # entry point without instances (it returns -2), and the compiler never
-    # emits Winograd for it.
+    # Winograd is on by default where the arch's parameter set says so
+    # (gfx1151, gfx1200, gfx1201); gfx117x, which has instances too, needs
+    # HIPDNN_EP_WINOGRAD=1. Every other slice builds the entry point without
+    # instances (it returns -2). The compiler emits Winograd for no other
+    # arch by default; with HIPDNN_EP_WINOGRAD=1 it also does for the other
+    # gfx12 parts (winogradKernelSupportsArch), whose slices have no
+    # instances here, so a run then fails with the entry point's error.
     set(_winograd_link_gfx1151 OFF)
     set(_arch_kernel_sources ${_kernel_sources})
     if(_arch STREQUAL "gfx1151" OR _arch STREQUAL "gfx11-generic")
@@ -488,11 +505,13 @@ foreach(_arch IN LISTS HIP_ARCHITECTURES)
     _matmul_nbits_lut_data_source(${_arch} _matmul_lut_src)
     _gqa_lut_data_source(${_arch} _gqa_lut_src)
     _gemm_lut_data_source(${_arch} _gemm_lut_src)
+    _emit_lut_registry(${_arch} ${_hipblaslt_gemm_lut_dir} kHipblasltGemmLut _hipblaslt_gemm_lut_src)
     set(_ggml_autotune_src "")
     if(HIPDNN_EP_BUILD_GGML)
         _ggml_autotune_sources(${_arch} _ggml_autotune_src)
     endif()
     _emit_lut_registry(${_arch} ${_paged_attention_autotune_dir} kPagedAttentionLut _paged_lut_src)
+    _emit_lut_registry(${_arch} ${_sparse_paged_attention_autotune_dir} kSparsePagedAttentionLut _sparse_paged_lut_src)
     hip_add_library(${_target} SHARED ${_arch_kernel_sources}
             ${_matmul_nbits_autotune_dir}/matmul_nbits_autotune.cpp
             ${_matmul_lut_src}
@@ -500,9 +519,13 @@ foreach(_arch IN LISTS HIP_ARCHITECTURES)
             ${_gqa_lut_src}
             ${_gemm_autotune_dir}/gemm_autotune.cpp
             ${_gemm_lut_src}
+            ${_hipblaslt_gemm_lut_dir}/hipblaslt_gemm_lut.cpp
+            ${_hipblaslt_gemm_lut_src}
             ${_ggml_autotune_src}
             ${_paged_attention_autotune_dir}/paged_attention_autotune.cpp
             ${_paged_lut_src}
+            ${_sparse_paged_attention_autotune_dir}/sparse_paged_attention_autotune.cpp
+            ${_sparse_paged_lut_src}
         INCLUDE_DIRECTORIES
             ${CMAKE_CURRENT_SOURCE_DIR}/include
             # hip/kquant_abi.h, shared with the compiler.

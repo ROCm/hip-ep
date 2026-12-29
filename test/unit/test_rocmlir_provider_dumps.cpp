@@ -143,6 +143,28 @@ module {
 }
 )mlir";
 
+// Two 1x1 convolutions; the filter of the second names a memory address, as in
+// a module the EP wrote. Read from text, the address means nothing.
+constexpr const char *kStaleAddressModel = R"mlir(
+module {
+  func.func @main_graph(%arg0: tensor<1x16x16x16xf16> {onnx.name = "input_0"}) -> (tensor<1x32x16x16xf16> {onnx.name = "output_0"}) {
+    %w0 = "onnx.Constant"() {value = dense<1.000000e-02> : tensor<32x16x1x1xf16>} : () -> tensor<32x16x1x1xf16>
+    %w1 = hip.constant {memory_address = 4096 : i64, size = 2048 : i64} : tensor<32x32x1x1xf16>
+    %none = "onnx.NoValue"() {value} : () -> none
+    %0 = "onnx.Conv"(%arg0, %w0, %none) {
+      auto_pad = "NOTSET", dilations = [1, 1], group = 1 : si64,
+      kernel_shape = [1, 1], pads = [0, 0, 0, 0], strides = [1, 1]
+    } : (tensor<1x16x16x16xf16>, tensor<32x16x1x1xf16>, none) -> tensor<1x32x16x16xf16>
+    %1 = "onnx.Conv"(%0, %w1, %none) {
+      auto_pad = "NOTSET", dilations = [1, 1], group = 1 : si64,
+      kernel_shape = [1, 1], pads = [0, 0, 0, 0], strides = [1, 1]
+    } : (tensor<1x32x16x16xf16>, tensor<32x32x1x1xf16>, none) -> tensor<1x32x16x16xf16>
+    "onnx.Return"(%1) : (tensor<1x32x16x16xf16>) -> ()
+  }
+  "onnx.EntryPoint"() {func = @main_graph} : () -> ()
+}
+)mlir";
+
 struct CompileResult {
   bool ok = false;
   std::string error;
@@ -150,7 +172,8 @@ struct CompileResult {
   bool outputWritten = false;
 };
 
-CompileResult compileOnce(const fs::path &scratch) {
+CompileResult compileOnce(const fs::path &scratch,
+                          const char *model = kConvModel) {
   static int run = 0;
   const fs::path out = scratch / ("model." + std::to_string(run) + ".bc");
   StderrCapture capture(scratch / ("stderr." + std::to_string(run) + ".txt"));
@@ -160,7 +183,7 @@ CompileResult compileOnce(const fs::path &scratch) {
   options.output_mode = mlir::hip::OutputMode::LLVM_IR;
   hip::compiler::CompilerDriver driver;
   CompileResult result;
-  result.ok = driver.compile(kConvModel, out.string(), options, result.error);
+  result.ok = driver.compile(model, out.string(), options, result.error);
   result.log = capture.finish();
   result.outputWritten = fs::exists(out);
   return result;
@@ -373,7 +396,23 @@ int main() {
   check(rwOff.ok && !contains(rwOff.log, "problem cache"),
         "problem cache rw unset: the driver says nothing about it");
 
+  // No FileSystem is injected here, so the driver must not read a memory
+  // address: with the channels-last layout on, the KYXC copy of the filter
+  // would. The compile ends with the diagnostic of the externalization, as
+  // with the layout off, and not with a crash.
   unsetEnv(kDumpVar);
+  setEnv("HIPDNN_EP_WINOGRAD", "0");
+  for (const char *layout : {"0", "1"}) {
+    setEnv("HIPDNN_EP_ROCMLIR_CHANNELS_LAST", layout);
+    CompileResult stale = compileOnce(scratch, kStaleAddressModel);
+    check(
+        !stale.ok && contains(stale.log, "memory-address sources require"),
+        std::string("a memory address in text is refused, not read, layout ") +
+            layout);
+  }
+  unsetEnv("HIPDNN_EP_ROCMLIR_CHANNELS_LAST");
+  unsetEnv("HIPDNN_EP_WINOGRAD");
+
   unsetEnv("HIP_ROCMLIR_SKIP_BENCHMARKING");
   unsetEnv("ROCK_ARCH");
   unsetEnv("HIPDNN_EP_ROCMLIR");

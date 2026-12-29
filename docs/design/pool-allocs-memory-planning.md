@@ -124,7 +124,7 @@ original overwrite and the corrected results using host-backed pools.
 
 ### Correctness and ABI preparation
 
-`hip-promote-strided-operands` materializes identity-layout temporaries for non-identity-layout DPS-input memrefs. Selecting by interface covers HIP and plugin runtime consumers without coupling the pass to a dialect or operation-name prefix. The pass must run before pooling so its temporaries become pool views.
+`hip-promote-strided-operands` materializes identity-layout temporaries for non-identity-layout DPS-input memrefs. Selecting by interface covers HIP and plugin runtime consumers without coupling the pass to a dialect or operation-name prefix. The pass must run before pooling so its temporaries become pool views. When a floating-point input may be dense at runtime, the copy runs under `scf.if` only when `hip.is_contiguous` fails, and the consumer reads `arith.select(dense, hip.contiguous_alias(source), temporary)`. This needs proof that the consumer does not write the source: one of the two buffers must be a local `memref.alloc` and the other a different buffer of known origin. A function argument read while writing another argument or a `hip.alloc_output` is always copied, because the caller may bind both to one buffer. So is an argument read by a guarded `hip.winograd_conv`, whose input must be pooled anyway. Liveness follows both arms through the view-like alias and the select view-flow model, so the source and the temporary each stay live through the consumer.
 
 `hip-winograd-guard-inputs` copies the input of a guarded `hip.winograd_conv` into a fresh entry-block allocation when the input is not already backed by one (a function argument, `hip.alloc_output`, a global, host scratch). It runs after promote-strided and before pooling, so the copy becomes a pool view and the kernel's guard-byte reads stay inside the pool slack described under [Compiler/runtime contract](#compilerruntime-contract).
 
@@ -370,6 +370,15 @@ stay allocated until `hipdnn_ep_state_cleanup`. Slot pools can shrink: when
 the cache frees the largest slot pool that the running QMoE does not use, the
 request is retried, and the pool is rebuilt smaller the next time one of its
 QMoEs runs.
+
+Required runtime allocations can also reclaim idle slot pools from other
+sessions on the same device. Requests larger than the entire process budget
+fail before reclaiming pools. On OOM, the ORT HIP allocator drains its idle
+device buffers and drops optional growth headroom for large requests before
+reclaiming expert pools. MatMulNBits uses session workspace for dequantization
+when the selected kernel needs it. The transient arena, optional grouped
+MatMulNBits scratch, and GEMM and MatMulNBits tuning workspace skip reclamation.
+Reclaim leaves the pinned host tables and upload pipeline in place.
 
 The arena is released in `hipdnn_ep_state_cleanup` after every transient and
 before the constants blob.

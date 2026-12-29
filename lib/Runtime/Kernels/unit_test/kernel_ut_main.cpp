@@ -65,6 +65,8 @@ static const Leaf kLeaves[] = {
      "hipdnn-kernel-ut-matmul-nbits-xfp32-wu4-yfp32.exe"},
     {"matmul_nbits", "Xfp32_Wi8_Yfp32",
      "hipdnn-kernel-ut-matmul-nbits-xfp32-wi8-yfp32.exe"},
+    {"dynamic_sparse_attention/paged", "Xfp16_Wfp16_Yfp16",
+     "hipdnn-kernel-ut-dynamic-sparse-attention-paged-xfp16-wfp16-yfp16.exe"},
     {"paged_attention/decode", "Xfp16_Wfp16_Yfp16",
      "hipdnn-kernel-ut-paged-attention-decode-xfp16-wfp16-yfp16.exe"},
     {"paged_attention/prefill", "Xfp16_Wfp16_Yfp16",
@@ -102,6 +104,7 @@ static const Leaf kLeaves[] = {
     {"div", "Xbf16_Wbf16_Ybf16", "hipdnn-kernel-ut-div-xbf16-wbf16-ybf16.exe"},
     {"elementwise_binary", "Xfp64_Wfp64_Yfp64",
      "hipdnn-kernel-ut-elementwise-binary-xfp64-wfp64-yfp64.exe"},
+    {"rope", "Xfp16_Wfp16_Yfp16", "hipdnn-kernel-ut-rope-xfp16-wfp16-yfp16.exe"},
     {"group_norm", "Xfp16_Wfp16_Yfp16",
      "hipdnn-kernel-ut-group-norm-xfp16-wfp16-yfp16.exe"},
     {"group_norm", "Xbf16_Wbf16_Ybf16",
@@ -401,7 +404,8 @@ int main(int argc, char** argv) {
         !setEnvironment("HIPDNN_KERNEL_UT_MODE", mode) ||
         !setEnvironment("HIPDNN_MATMUL_AUTOTUNE_MODE", kernel_mode) ||
         !setEnvironment("HIPDNN_GQA_AUTOTUNE_MODE", kernel_mode) ||
-        !setEnvironment("HIPDNN_GEMM_AUTOTUNE_MODE", kernel_mode))
+        !setEnvironment("HIPDNN_GEMM_AUTOTUNE_MODE", kernel_mode) ||
+        !setEnvironment("HIPDNN_SPARSE_PAGED_ATTENTION_AUTOTUNE_MODE", kernel_mode))
       return 1;
 
     DWORD exit_code = 0;

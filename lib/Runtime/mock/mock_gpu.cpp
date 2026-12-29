@@ -49,6 +49,12 @@ extern "C" hipError_t hipSetDevice(int device) {
   return hipSuccess;
 }
 
+extern "C" hipError_t hipGetDevice(int *device) {
+  MOCK_PRINT("[MOCK] hipGetDevice\n");
+  *device = 0;
+  return hipSuccess;
+}
+
 extern "C" hipError_t hipGetDeviceProperties(hipDeviceProp_t *prop,
                                              int device) {
   MOCK_PRINT("[MOCK] hipGetDeviceProperties(device=%d)\n", device);
@@ -82,7 +88,6 @@ extern "C" hipError_t hipStreamSynchronize(hipStream_t stream) {
   MOCK_PRINT("[MOCK] hipStreamSynchronize(%p)\n", stream);
   return hipSuccess;
 }
-
 extern "C" hipError_t hipDeviceSynchronize() {
   MOCK_PRINT("[MOCK] hipDeviceSynchronize()\n");
   return hipSuccess;
@@ -1017,15 +1022,14 @@ int wrap_paged_attention(RuntimeState *state, void *query, void *key,
   return 0;
 }
 
-int wrap_linear_attention(RuntimeState *state, const void *query,
-                          const void *key, const void *value,
-                          const void *past_state, const void *decay,
-                          const void *beta, void *output, void *present_state,
-                          int64_t Hq, int64_t Hkv, int64_t Nk,
-                          int64_t decay_per_key_dim, int64_t beta_per_head,
-                          float scale, int64_t chunk_size, int64_t update_rule,
-                          int64_t B, int64_t seq_len, int64_t dk, int64_t dv,
-                          int64_t type) {
+int wrap_linear_attention(
+    RuntimeState *state, const void *query, const void *key, const void *value,
+    const void *past_state, const void *decay, const void *beta, void *output,
+    void *present_state, int64_t Hq, int64_t Hkv, int64_t Nk,
+    int64_t decay_per_key_dim, int64_t beta_per_head, float scale,
+    int64_t chunk_size, int64_t update_rule, int64_t B, int64_t seq_len,
+    int64_t dk, int64_t dv, int64_t io_type, int64_t state_type,
+    const float *decay_bias, const float *decay_scale, int64_t beta_sigmoid) {
   if (!state || !query || !key || !value || !output || !present_state) {
     fprintf(stderr, "Invalid required argument in wrap_linear_attention\n");
     return -1;
@@ -1060,7 +1064,11 @@ int wrap_linear_attention(RuntimeState *state, const void *query,
   MOCK_PRINT("[MOCK]   scale=%f, chunk_size=%lld, update_rule=%s(%lld),\n",
              (double)scale, (long long)chunk_size, rule_name,
              (long long)update_rule);
-  MOCK_PRINT("[MOCK]   type=%lld,\n", (long long)type);
+  MOCK_PRINT("[MOCK]   io_type=%lld, state_type=%lld,\n", (long long)io_type,
+             (long long)state_type);
+  MOCK_PRINT("[MOCK]   gated_decay=%s, beta_sigmoid=%lld,\n",
+             decay_scale ? "yes" : "no", (long long)beta_sigmoid);
+  (void)decay_bias;
   MOCK_PRINT("[MOCK]   past_state=%s, decay=%s, beta=%s)\n",
              past_state ? "yes" : "null", decay ? "yes" : "null",
              beta ? "yes" : "null");
@@ -2290,6 +2298,22 @@ int wrap_pool(RuntimeState *state, void *input, void *output, void *indices,
   return 0;
 }
 
+int wrap_pool_tile_nhwc(RuntimeState *state, void *input, void *output,
+                        int64_t data_type, int64_t pool_mode, int64_t N,
+                        int64_t H, int64_t W, int64_t C, int64_t K) {
+  if (!state) {
+    fprintf(stderr, "Invalid state in wrap_pool_tile_nhwc\n");
+    return -1;
+  }
+  MOCK_PRINT("[MOCK] wrap_pool_tile_nhwc(mode=%s, dtype=%s(%lld), N=%lld, "
+             "H=%lld, W=%lld, C=%lld, K=%lld, in=%s, out=%s)\n",
+             hipdnn_ep_pool_mode_name(pool_mode),
+             hipdnn_ep_datatype_name(data_type), (long long)data_type,
+             (long long)N, (long long)H, (long long)W, (long long)C,
+             (long long)K, input ? "yes" : "null", output ? "yes" : "null");
+  return 0;
+}
+
 int wrap_pool_qdq(RuntimeState *state, void *input, void *output, void *indices,
                   int64_t data_type, int64_t pool_mode, int64_t spatial_rank,
                   int64_t N, int64_t C, int64_t in0, int64_t in1, int64_t in2,
@@ -2789,8 +2813,9 @@ int wrap_mrotary_embedding(RuntimeState *state, void *input, void *position_ids,
 
 int wrap_rms_norm(RuntimeState *state, void *input, void *scale, void *output,
                   int64_t input_num_elements, int64_t scale_num_elements,
-                  int64_t norm_num_elements, int64_t element_size_bytes,
-                  int64_t axis, float epsilon, int64_t stash_type) {
+                  int64_t norm_num_elements, int64_t input_dtype,
+                  int64_t scale_dtype, int64_t output_dtype, int64_t axis,
+                  float epsilon, int64_t stash_type) {
   if (!state) {
     fprintf(stderr, "Invalid state in wrap_rms_norm\n");
     return -1;
@@ -2798,29 +2823,55 @@ int wrap_rms_norm(RuntimeState *state, void *input, void *scale, void *output,
 
   MOCK_PRINT("[MOCK] wrap_rms_norm(input_num_elements=%lld, "
              "scale_num_elements=%lld, norm_num_elements=%lld, "
-             "element_size=%lld, axis=%lld, epsilon=%f, stash_type=%lld)\n",
+             "dtype in/scale/out=%lld/%lld/%lld, axis=%lld, epsilon=%f, "
+             "stash_type=%lld)\n",
              (long long)input_num_elements, (long long)scale_num_elements,
-             (long long)norm_num_elements, (long long)element_size_bytes,
-             (long long)axis, (double)epsilon, (long long)stash_type);
+             (long long)norm_num_elements, (long long)input_dtype,
+             (long long)scale_dtype, (long long)output_dtype, (long long)axis,
+             (double)epsilon, (long long)stash_type);
 
+  return 0;
+}
+
+int wrap_rms_norm_steps(RuntimeState *state, void *input, void *scale,
+                        void *output, int64_t input_num_elements,
+                        int64_t scale_num_elements, int64_t norm_num_elements,
+                        int64_t input_dtype, int64_t scale_dtype,
+                        int64_t output_dtype, int64_t axis, float epsilon,
+                        int64_t stash_type) {
+  if (!state) {
+    fprintf(stderr, "Invalid state in wrap_rms_norm_steps\n");
+    return -1;
+  }
+  MOCK_PRINT("[MOCK] wrap_rms_norm_steps(input_num_elements=%lld, "
+             "scale_num_elements=%lld, norm_num_elements=%lld, "
+             "dtype in/scale/out=%lld/%lld/%lld, axis=%lld, epsilon=%f, "
+             "stash_type=%lld)\n",
+             (long long)input_num_elements, (long long)scale_num_elements,
+             (long long)norm_num_elements, (long long)input_dtype,
+             (long long)scale_dtype, (long long)output_dtype, (long long)axis,
+             (double)epsilon, (long long)stash_type);
   return 0;
 }
 
 int wrap_gated_rms_norm(RuntimeState *state, void *input, void *scale,
                         void *gate, void *output, int64_t input_num_elements,
-                        int64_t norm_size, int64_t element_size_bytes,
-                        int64_t activation, float epsilon) {
+                        int64_t norm_size, int64_t input_dtype,
+                        int64_t scale_dtype, int64_t gate_dtype,
+                        int64_t output_dtype, int64_t activation,
+                        float epsilon) {
   if (!state) {
     fprintf(stderr, "Invalid state in wrap_gated_rms_norm\n");
     return -1;
   }
 
   MOCK_PRINT("[MOCK] wrap_gated_rms_norm(input_num_elements=%lld, "
-             "norm_size=%lld, element_size=%lld, activation=%lld, "
-             "epsilon=%f)\n",
+             "norm_size=%lld, dtype in/scale/gate/out=%lld/%lld/%lld/%lld, "
+             "activation=%lld, epsilon=%f)\n",
              (long long)input_num_elements, (long long)norm_size,
-             (long long)element_size_bytes, (long long)activation,
-             (double)epsilon);
+             (long long)input_dtype, (long long)scale_dtype,
+             (long long)gate_dtype, (long long)output_dtype,
+             (long long)activation, (double)epsilon);
 
   return 0;
 }
@@ -3021,7 +3072,8 @@ int wrap_skip_simplified_layer_norm_mixed(
     void *output, void *input_skip_bias_sum, int64_t input_num_elements,
     int64_t gamma_num_elements, int64_t input_element_size,
     int64_t skip_element_size, int64_t gamma_element_size,
-    int64_t output_element_size, int64_t sum_element_size, float epsilon) {
+    int64_t output_element_size, int64_t sum_element_size, float epsilon,
+    int32_t round_sum) {
   if (!state) {
     fprintf(stderr, "Invalid state in wrap_skip_simplified_layer_norm_mixed\n");
     return -1;
@@ -3030,12 +3082,12 @@ int wrap_skip_simplified_layer_norm_mixed(
   MOCK_PRINT("[MOCK] wrap_skip_simplified_layer_norm_mixed("
              "input_num_elements=%lld, gamma_num_elements=%lld, "
              "element_sizes=%lld/%lld/%lld/%lld/%lld, epsilon=%f, bias=%s, "
-             "input_skip_bias_sum=%s)\n",
+             "input_skip_bias_sum=%s, round_sum=%d)\n",
              (long long)input_num_elements, (long long)gamma_num_elements,
              (long long)input_element_size, (long long)skip_element_size,
              (long long)gamma_element_size, (long long)output_element_size,
              (long long)sum_element_size, (double)epsilon, bias ? "yes" : "no",
-             input_skip_bias_sum ? "yes" : "no");
+             input_skip_bias_sum ? "yes" : "no", (int)round_sum);
 
   return 0;
 }
@@ -3598,6 +3650,20 @@ int wrap_reduce_product(RuntimeState *state, void *lhs, void *rhs, void *output,
              (long long)lhs_rank, (long long)rhs_rank, (long long)first_axis,
              (long long)num_axes, (long long)mean,
              hipdnn_ep_datatype_name(data_type));
+  return 0;
+}
+
+int wrap_sinkhorn_norm(RuntimeState *state, void *input, void *output,
+                       int64_t batch, int64_t sequence, int64_t epsilon_bits,
+                       int64_t iterations) {
+  (void)input;
+  (void)output;
+  (void)epsilon_bits;
+  if (!state)
+    return -1;
+  MOCK_PRINT("[MOCK] wrap_sinkhorn_norm(batch=%lld, sequence=%lld, "
+             "iterations=%lld)\n",
+             (long long)batch, (long long)sequence, (long long)iterations);
   return 0;
 }
 
@@ -4709,12 +4775,13 @@ int wrap_hipStreamSynchronize(void *stream) {
 }
 
 int wrap_swiglu_promoted(RuntimeState *state, void *gate, void *up,
-                         void *output, int64_t num_elements,
-                         int64_t data_type) {
+                         void *output, int64_t num_elements, int64_t data_type,
+                         int32_t round_before_cast) {
   if (!state || !gate || !up || !output || data_type != 1)
     return -1;
-  MOCK_PRINT("[MOCK] wrap_swiglu_promoted(num_elements=%lld)\n",
-             (long long)num_elements);
+  MOCK_PRINT("[MOCK] wrap_swiglu_promoted(num_elements=%lld, "
+             "round_before_cast=%d)\n",
+             (long long)num_elements, (int)round_before_cast);
   return 0;
 }
 

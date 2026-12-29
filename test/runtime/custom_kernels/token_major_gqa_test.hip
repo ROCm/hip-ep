@@ -155,7 +155,7 @@ bool runCase(int64_t batchCount, int64_t queryTokens, int64_t queryHeads,
              const char *name, std::vector<int64_t> writtenRows = {},
              bool withSinks = false, int64_t latentValueDimension = 0,
              bool sparse = false, const NamedKernel *named = nullptr,
-             int64_t maxVisible = 0) {
+             int64_t maxVisible = 0, int64_t visibleWindow = 0) {
   // A latent attention reads its values from the keys' first columns.
   const bool latent = latentValueDimension > 0;
   const int64_t valueDimension = latent ? latentValueDimension : headDimension;
@@ -223,8 +223,13 @@ bool runCase(int64_t batchCount, int64_t queryTokens, int64_t queryHeads,
                                         (cacheToken / 4 + token) % 2 != 0);
         // With a visible-row bound: about one key in eight anywhere in the
         // cache, as a top-k selection leaves them.
+        // A decode step at the cache's end seeing the window of keys
+        // before it (the whole cache when the window is the capacity).
+        const int64_t position = cacheCapacity - queryTokens + token;
         const bool hidden =
-            maxVisible != 0
+            visibleWindow != 0
+                ? cacheToken > position || cacheToken <= position - visibleWindow
+            : maxVisible != 0
                 ? ((static_cast<uint32_t>(cacheToken) * 2654435761U +
                     static_cast<uint32_t>(97 * token + 13 * batch)) >>
                    7) % 8 != 0
@@ -405,8 +410,6 @@ bool testRejectedArguments() {
              0 &&
          invoke(/*H=*/8, /*G=*/2, /*D=*/48, 1.0F, 1 << 16, mask, nullptr, 0) !=
              0 &&
-         invoke(/*H=*/8, /*G=*/2, /*D=*/512, 1.0F, 1 << 16, mask, nullptr,
-                0) != 0 &&
          invoke(/*H=*/8, /*G=*/2, /*D=*/64, 0.0F, 1 << 16, mask, nullptr, 0) !=
              0 &&
          invoke(/*H=*/8, /*G=*/2, /*D=*/64, 1.0F, 1 << 16, nullptr, nullptr,
@@ -439,8 +442,20 @@ bool testRejectedArguments() {
                  headDimension, headDimension, /*maskB=*/1, 1.0F, nullptr,
                  /*maxVisible=*/0, buffer.get(), 1 << 16, kernel);
            };
+           // 512-wide heads ungrouped over a cache of no whole key tiles:
+           // the tile kernel has no such form (the decode kernel takes it).
+           const bool tileWide =
+               hip_token_major_gqa_configured(
+                   nullptr, f32, buffer.get(), buffer.get(), mask,
+                   static_cast<float *>(buffer.get()), /*B=*/1, /*T=*/1,
+                   /*H=*/8, /*G=*/2, /*C=*/8, nullptr, 0, /*D=*/512,
+                   /*Dv=*/512, /*W=*/512, /*maskB=*/1, 1.0F, nullptr,
+                   /*maxVisible=*/0, buffer.get(), 1 << 16,
+                   HIP_TOKEN_MAJOR_GQA_KERNEL_TILE) != 0;
            return configured(80, HIP_TOKEN_MAJOR_GQA_KERNEL_WMMA) != 0 &&
-                  configured(64, 7) != 0;
+                  configured(64, 7) != 0 && tileWide &&
+                  // The decode kernel takes no 16-token step.
+                  configured(64, HIP_TOKEN_MAJOR_GQA_KERNEL_DECODE) != 0;
          }();
 }
 
@@ -652,6 +667,43 @@ int main() {
               /*writtenRows=*/{}, /*withSinks=*/false,
               /*latentValueDimension=*/0, /*sparse=*/false, nullptr,
               /*maxVisible=*/1500);
+  // The streaming decode kernel, named: head widths 64 to 512, one to
+  // sixteen query rows a KV head (heads times tokens), a whole cache and a
+  // sliding window of it, written rows bounding the keys, sinks, two
+  // sequences with their own masks.
+  bool decodeKernel = true;
+  {
+    const NamedKernel decodeNamed = {HIP_TOKEN_MAJOR_GQA_KERNEL_DECODE};
+    struct DecodeCase {
+      int64_t batch, tokens, heads, kvHeads, capacity, width, window;
+      bool sinks;
+      const char *name;
+    };
+    const DecodeCase decodeCases[] = {
+        {1, 1, 64, 8, 2048, 64, 2048, true, "decode D=64 8 heads a KV head"},
+        {1, 1, 64, 8, 1024, 64, 128, true, "decode D=64 sliding window"},
+        {1, 1, 32, 8, 1536, 128, 1536, false, "decode D=128 4 heads"},
+        {2, 1, 16, 2, 1024, 256, 1024, false, "decode D=256 two sequences"},
+        {1, 1, 24, 4, 777, 256, 777, false, "decode D=256 6 heads, odd cache"},
+        {1, 2, 8, 4, 1024, 256, 300, false, "decode D=256 two tokens"},
+        {1, 1, 16, 2, 512, 512, 512, false, "decode D=512"},
+        {1, 1, 32, 2, 1024, 256, 1024, false, "decode D=256 16 heads"},
+        {1, 4, 16, 4, 640, 128, 640, true, "decode D=128 four tokens"},
+    };
+    for (const DecodeCase &c : decodeCases)
+      decodeKernel &=
+          runCase(c.batch, c.tokens, c.heads, c.kvHeads, c.capacity, c.width,
+                  /*maskB=*/c.batch, /*fullyMasked=*/false, c.name,
+                  /*writtenRows=*/{}, c.sinks, /*latentValueDimension=*/0,
+                  /*sparse=*/false, &decodeNamed, /*maxVisible=*/0, c.window);
+    // Written rows bound the keys the kernel reads.
+    std::vector<int64_t> last = {2047};
+    decodeKernel &= runCase(/*B=*/1, /*T=*/1, /*H=*/64, /*G=*/8, /*C=*/2048,
+                            /*D=*/64, /*maskB=*/1, /*fullyMasked=*/false,
+                            "decode written rows", last, /*withSinks=*/false,
+                            /*latentValueDimension=*/0, /*sparse=*/false,
+                            &decodeNamed, /*maxVisible=*/0, /*window=*/700);
+  }
   const bool rejected = testRejectedArguments();
   return gathered && decode && fullyMaskedDecode && prefill && tiledHeads && llamaDecode &&
                  llamaPrefill && paddedGroupDecode && paddedWideGroupDecode &&
@@ -659,7 +711,7 @@ int main() {
                  writtenRowsDecode && writtenRowsPrefill && sinksDecode &&
                  sinksPrefill && latentDecode && latentPrefill && latentWidths &&
                  latentSplit &&
-                 widestPadded && wmmaSparse &&
+                 widestPadded && wmmaSparse && decodeKernel &&
                  wmmaBatches && wmmaWritten && named && rejected
              ? 0
              : 1;

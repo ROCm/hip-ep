@@ -245,11 +245,19 @@ struct FuseFlashAttentionLayout final
           op, "requires the values' cache to be the keys' or their first "
               "columns");
     }
-    // A copied key or value is read from its cast, which is dense.
-    if (!isKnownContiguous(query) || (!keyCopy && !isKnownContiguous(key)) ||
+    // A query that is not dense (its heads read out of wider rows, a fused
+    // QKV projection's) takes a dense copy where it is read: hip.cast and
+    // hip.token_major_gqa read dense operands, which hip-promote-strided-
+    // operands makes them - a copy of one step's queries. A copied key or
+    // value is read from its cast, which is dense. Keys and values read in
+    // place must be dense already for now: they are a KV cache window, which
+    // a strided one (several sequences' streams, each used in part) would
+    // have copied whole on every step. Attention over such a cache is left to
+    // ggml-hip until several sequences are supported.
+    if ((!keyCopy && !isKnownContiguous(key)) ||
         (!latentValues && !valueCopy && !isKnownContiguous(value))) {
       return rewriter.notifyMatchFailure(
-          op, "requires contiguous token-major query and cache inputs");
+          op, "requires contiguous token-major cache inputs");
     }
 
     const int64_t batch = queryType.getDimSize(0);
@@ -316,7 +324,8 @@ struct FuseFlashAttentionLayout final
       return failure();
     // Without a mask, every query of an image over every key of it, head for
     // head: the execution provider's flash prefill (hip.multi_head_attention,
-    // its token-major form) - not the cache kernel over a mask of zeros.
+    // its token-major form) - not the cache kernel over a mask of zeros. Its
+    // query, keys and values are cast to f16.
     if (!mask && !sinks && !latentValues && queryHeads == kvHeads &&
         hasFlashPrefillHeadWidth(headDimension) &&
         valueDimension == headDimension) {
@@ -337,6 +346,9 @@ struct FuseFlashAttentionLayout final
       if (!key || !value)
         return failure();
     }
+    // The cache kernel reads its query linearly: one read out of wider rows
+    // (its projection fused with the keys' and values', each token's heads
+    // followed by theirs) is copied into rows of its own.
 
     // The rows this step's cache update writes do not bound the rows its
     // queries see: llama.cpp reuses freed cells (seq_rm moves the head back),

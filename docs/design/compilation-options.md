@@ -45,12 +45,24 @@ then evicts the experts estimated to be needed farthest in the future. Every
 expert requested by the current callback is protected before eviction. The
 predictor lives in host memory and does not change slot capacity.
 
-Each callback counts as one visit to the layer during prefill, ordinary
-decoding or speculative verification. The predictor counts each routed
-expert once per visit, even if several rows select it. An expert used only
-by a rejected draft still contributes to the session's routing history.
+Each callback counts as one layer visit during prefill, ordinary decoding
+or speculative verification. The predictor updates its moving averages
+once per distinct expert and tracks how often each expert appears across
+rows. Repeated selections in the latest visit shorten the estimated wait
+until reuse. A slower moving average also contributes when the pool's
+slots per layer exceed twice that layer's average distinct demand.
+An expert used only by a rejected draft still contributes to the history.
+The predictor needs neither phase labels nor acceptance feedback.
+It reuses a layer's estimates until the next visit or a change in the
+pressure threshold. Victim selection checks the live slot map and keeps
+only as many candidates as there are slots to evict.
 See the [MoE-Infinity LCNU
 study](https://github.com/EfficientMoE/MoE-Infinity/blob/a306c25df26f0669d3d3636cf1e417e48bf057c1/benchmarks/cache_simulator/research/decode_policy_study.md#4-lcnu-layer-cycle-next-use).
+
+For QMoE calls with up to eight token rows, the cache uses row-aware LCNU.
+Larger calls use llama.cpp's ClassLRU policy. Both policies share the same
+expert slots, and ClassLRU keeps its history current after the first larger
+call. Recompile cached artifacts to pick up the eviction policy.
 
 The default `LLVM_IR` format produces a single OS-portable `.bc` consumed by
 `LlvmIrJit`. The opt-in `NATIVE` format is per-OS and is intended for
@@ -93,6 +105,15 @@ is not reused.
 | `HIPDNN_EP_ROCMLIR_NO_STANDALONE_ELEMENTWISE=1` | Elementwise modules that no anchor takes run as HIP ops, not as rocMLIR kernels of their own. | `+no-standalone-ew` |
 | `HIPDNN_EP_ROCMLIR_NO_ATTENTION=1` | No rocMLIR attention kernel: every `hip.multi_head_attention` runs on the HIP runtime kernel, and an attention that arrives as separate ops keeps its two matmul kernels and its softmax. | `+no-attention` |
 | `HIPDNN_EP_ROCMLIR_FORCE_ATTENTION=1` | A rocMLIR attention kernel for every attention in pieces a kernel can take, also where the fusion would decline it because the kernel does not pay on the device (see [rocmlir-fusion.md](rocmlir-fusion.md#when-an-attention-kernel-pays)). A `hip.multi_head_attention` that a kernel supports is taken without it. For measurements. `HIPDNN_EP_ROCMLIR_NO_ATTENTION` wins over it. | `+force-attention` |
+
+Two more variables choose how convolutions run. Unset, each takes the default
+of the arch's parameter set, so the suffix can be present with no variable
+set.
+
+| Env var | Effect | Suffix |
+|---------|--------|--------|
+| `HIPDNN_EP_WINOGRAD` | Eligible fp16 3x3 convolutions run as Winograd kernels ([winograd-conv.md](winograd-conv.md)). | `+winograd+lp=<key>.<fit>` (the parameter set and its fit) |
+| `HIPDNN_EP_ROCMLIR_CHANNELS_LAST` | The tensors between convolution kernels are stored channels-last ([rocmlir-channels-last.md](rocmlir-channels-last.md)). | `+cl=force:<n>` |
 
 The level-1 pass resolves both provider options once per session
 (`hip::compiler::resolveRocMlirSettings`) and sends the result to the compiler
