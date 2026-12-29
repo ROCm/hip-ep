@@ -1455,8 +1455,10 @@ __global__ void __launch_bounds__(tileThreads(Format, J), 2)
     // before it stores the weights: one trip to memory for both, not one
     // after the other. Not the widest tile, whose step is bound by its
     // products, nor a loader reading a table, whose dependent reads the
-    // registers held for the activations split into more trips.
-    constexpr bool readAhead = J < kMaxTileWidth && !readsTable(Format);
+    // registers held for the activations split into more trips, nor the
+    // bounded tile (Checked), which runs slower with it.
+    constexpr bool readAhead =
+        J < kMaxTileWidth && !readsTable(Format) && !Checked;
     constexpr int activationLoads =
         readAhead ? (J * kActivationRowWords + threads - 1) / threads : 1;
     int firstActivations[activationLoads];
