@@ -138,9 +138,13 @@ RotaryEmbeddingToHip::matchAndRewrite(mlir::Operation *op,
 
   auto resultType =
       mlir::cast<mlir::RankedTensorType>(op->getResult(0).getType());
+  auto ropeResultType = resultType;
+  if (!rotaryDimAttr || rotaryDimAttr.getSInt() == 0)
+    ropeResultType = castRopeHiddenToStatic(rewriter, loc, input, resultType,
+                                            numHeadsVal * rotaryDimVal);
 
   // Create init tensor
-  mlir::Value init = createEmptyTensor(rewriter, loc, resultType, input);
+  mlir::Value init = createEmptyTensor(rewriter, loc, ropeResultType, input);
 
   // Result type inferred from `init` via InferTypeOpInterface — DPS contract:
   // result type == outs operand type.
@@ -148,7 +152,10 @@ RotaryEmbeddingToHip::matchAndRewrite(mlir::Operation *op,
       rewriter, loc, context, input, positionIds, cosCache, sinCache, init,
       interleavedI64Attr, numHeadsI64Attr, rotaryDimI64Attr);
 
-  rewriter.replaceOp(op, hipOp->getResult(0));
+  mlir::Value result = hipOp->getResult(0);
+  if (ropeResultType != resultType)
+    result = mlir::tensor::CastOp::create(rewriter, loc, resultType, result);
+  rewriter.replaceOp(op, result);
   return mlir::success();
 }
 
