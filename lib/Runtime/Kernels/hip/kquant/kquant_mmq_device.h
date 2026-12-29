@@ -1288,12 +1288,10 @@ multiplyTiles(const int *__restrict__ x, const int *__restrict__ y,
       }
     }
   };
-  // Unrolled whole, as the compiler unrolls them, the 32-wide tiles of the
+  // Unrolled whole, as the compiler unrolls them, the narrowest tiles of the
   // formats with a float scale per 16 or 32 values keep every step's operands
-  // live at once and use every register or spill: two steps at a time there
-  // (as llama.cpp keeps it rolled there). The 16-wide tile has the registers
-  // to unroll whole.
-  if constexpr (J == 32 && (scales == Scales::Per32 ||
+  // live at once and use every register or spill: two steps at a time there.
+  if constexpr (J <= 32 && (scales == Scales::Per32 ||
                             scales == Scales::Per32Ds4 ||
                             scales == Scales::Per16)) {
 #pragma unroll 2
