@@ -214,6 +214,11 @@ OrtStatus *ORT_API_CALL MorphiZenEpFactory::GetSupportedDevicesImpl(
     factory->ep_options_ =
         std::unique_ptr<OrtKeyValuePairs, void (*)(OrtKeyValuePairs *)>(
             ep_options, factory->ort_api.ReleaseKeyValuePairs);
+#if MORPHIZEN_ENABLE_HIP_GPU_ALLOCATOR
+    if (!cpu_debug_mode)
+      factory->ort_api.AddKeyValuePair(ep_metadata, "genai.model_budget",
+                                       "true");
+#endif
     // OrtEpDevice copies ep_metadata and ep_options.
     OrtEpDevice *registered_ep_device = nullptr;
     auto *status = factory->ort_api.GetEpApi()->CreateEpDevice(
@@ -447,11 +452,15 @@ OrtStatus *ORT_API_CALL MorphiZenEpFactory::CreateEpImpl(
   // const OrtHardwareDevice* device = devices[0];
   // const OrtKeyValuePairs* ep_metadata = ep_metadata[0];
 
-  auto morphizen_ep = std::make_unique<MorphiZenEP>(
-      *factory, factory->ep_name_, ep_metadata, *session_options, *logger);
-
-  *ep = morphizen_ep.release();
-  return nullptr;
+  try {
+    *ep = new MorphiZenEP(*factory, factory->ep_name_, ep_metadata,
+                          *session_options, *logger);
+    return nullptr;
+  } catch (const std::invalid_argument &e) {
+    return factory->ort_api.CreateStatus(ORT_INVALID_ARGUMENT, e.what());
+  } catch (const std::exception &e) {
+    return factory->ort_api.CreateStatus(ORT_FAIL, e.what());
+  }
 }
 void ORT_API_CALL MorphiZenEpFactory::ReleaseEpImpl(OrtEpFactory * /*this_ptr*/,
                                                     OrtEp *ep) noexcept {
@@ -526,9 +535,13 @@ OrtStatus *ORT_API_CALL MorphiZenEpFactory::CreateAllocatorImpl(
 }
 
 void ORT_API_CALL MorphiZenEpFactory::ReleaseAllocatorImpl(
-    OrtEpFactory * /*this*/, OrtAllocator * /*allocator*/) noexcept {
-#if !(defined(MORPHIZEN_ENABLE_HIP_GPU_ALLOCATOR) &&                           \
-      MORPHIZEN_ENABLE_HIP_GPU_ALLOCATOR)
+    OrtEpFactory * /*this*/, OrtAllocator *allocator) noexcept {
+#if MORPHIZEN_ENABLE_HIP_GPU_ALLOCATOR
+  auto *hip = static_cast<HipGpuAllocator *>(allocator);
+  if (hip && hip->sessionOwned())
+    delete hip;
+#else
+  (void)allocator;
   // Should never be called when CreateAllocator returns an error.
   LOG(FATAL) << "TODO";
 #endif

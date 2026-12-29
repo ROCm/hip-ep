@@ -340,11 +340,10 @@ memory has regions with different performance (for example a carve-out
 followed by slower overflow memory), the placement of these transients then
 depends on allocation order rather than on how hot they are.
 
-To make placement independent of that order, `hipdnn_ep_state_create` reserves
-one device allocation per `RuntimeState`, the transient arena, immediately
-after uploading the constants blob. The constants keep the first placement;
-the arena is next, ahead of anything the host allocates after session
-creation.
+For a session without a model memory budget, `hipdnn_ep_state_create` can
+reserve a transient arena immediately after uploading the constants blob.
+This gives the constants and arena their placement before the host allocates
+its long-lived buffers.
 
 Every session-owned device transient goes through
 `hipdnn_ep_state_device_alloc` / `hipdnn_ep_state_device_free`
@@ -359,26 +358,23 @@ Every session-owned device transient goes through
   immediately.
 - If reserving the arena fails, the session runs without one.
 
-Allocations that live for the whole session and whose size comes from a
-memory budget rather than from the graph are allocated with `hipMalloc` /
-`hipFree` directly. Today these are the QMoE expert slot pools and resident
-expert tables (`real/qmoe_expert_cache.cpp`), sized from free device memory or
-`qmoe_expert_gpu_budget_mb` and charged to the process device budget. They are
-not transients, so they do not go through the transient arena. Resident tables
-stay allocated until `hipdnn_ep_state_cleanup`. Slot pools can shrink: when
-`hipdnn_ep_state_device_alloc` or `hipdnn_ep_state_reserve_device_bytes` fails,
-the cache frees the largest slot pool that the running QMoE does not use, the
-request is retried, and the pool is rebuilt smaller the next time one of its
-QMoEs runs.
+QMoE resident tables and slot pools use `hipMalloc` directly. With a
+[model memory budget](../../README.md#genai-model-memory-budget), HIP places
+experts using the balance after required buffers and workspace. The same
+account retries a failed required allocation after reclaiming an idle slot
+pool from one of the model's graph sessions. The cache rebuilds the pool on
+demand or moves its nodes to another live pool. Resident tables stay in
+place until session cleanup.
 
-Required runtime allocations can also reclaim idle slot pools from other
-sessions on the same device. Requests larger than the entire process budget
-fail before reclaiming pools. On OOM, the ORT HIP allocator drains its idle
-device buffers and drops optional growth headroom for large requests before
-reclaiming expert pools. MatMulNBits uses session workspace for dequantization
-when the selected kernel needs it. The transient arena, optional grouped
-MatMulNBits scratch, and GEMM and MatMulNBits tuning workspace skip reclamation.
-Reclaim leaves the pinned host tables and upload pipeline in place.
+Without a model budget, expert placement uses free device memory or the
+explicit `qmoe_expert_gpu_budget_mb` override. A required allocation that runs
+out of device memory can reclaim idle slot space from unbudgeted sessions on
+the same device. The unbudgeted ORT HIP allocator first drains its idle device
+buffers and drops growth headroom for large requests. MatMulNBits uses session
+workspace for dequantization when the selected kernel needs it. The transient
+arena, optional grouped MatMulNBits scratch, and GEMM and MatMulNBits tuning
+workspace skip reclamation. Reclaim leaves the pinned host tables and upload
+pipeline in place.
 
 The arena is released in `hipdnn_ep_state_cleanup` after every transient and
 before the constants blob.
@@ -407,6 +403,29 @@ fallback combined; it is the size at which the arena would have served every
 request. Non-zero `misses` means the arena was too small for this workload.
 
 GPU-free coverage of the offset allocator: `test/runtime/test_transient_arena.cpp`.
+
+### Workspace reserve for routed experts
+
+Set the decoder provider option `prefill_workspace_reserve_mb` to leave headroom
+when sizing the routed-expert cache. The default is zero. Direct allocations
+for decoder graph pools, shared operator workspace and QMoE device scratch count
+toward the reserve. Arena slices receive no credit because releasing a slice
+does not release device memory. The expert planner charges the larger of the
+remaining reserve and the pending workspace forecast.
+
+The compiler forecasts late pools from sizes or upper bounds available before
+the first offloaded QMoE. It forecasts supported attention workspaces
+independently. QMoE reuses the same workspace on the session stream. The
+runtime backs the larger requirement before committing the expert cache. If a forecast allocation fails, the invocation
+returns the GPU allocation error. A subsequent invocation forecasts its own
+workspace and can retry placement on the same loaded model.
+
+The shared workspace grows geometrically when there is room for
+padding. If the padded allocation fails, the allocator retries the exact
+request. Later allocations can exceed the placement reserve when device memory
+is available. Set `HIPDNN_EP_DEBUG=1` to log the budget and expert placement.
+Allocate persistent KV state before the first invocation and submit long inputs
+in bounded chunks through the caller's existing API.
 
 ## Host scalar scratch
 

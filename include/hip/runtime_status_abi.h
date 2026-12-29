@@ -2,8 +2,8 @@
  * Copyright (C) 2026 Advanced Micro Devices, Inc. All rights reserved.
  * Licensed under the MIT License.
  */
-#ifndef HIPDNN_EP_ERRORS_H
-#define HIPDNN_EP_ERRORS_H
+#ifndef HIP_RUNTIME_STATUS_ABI_H
+#define HIP_RUNTIME_STATUS_ABI_H
 
 #ifdef __cplusplus
 extern "C" {
@@ -48,4 +48,4 @@ extern "C" {
 }
 #endif
 
-#endif // HIPDNN_EP_ERRORS_H
+#endif // HIP_RUNTIME_STATUS_ABI_H

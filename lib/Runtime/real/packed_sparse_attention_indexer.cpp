@@ -113,12 +113,12 @@ int wrap_packed_sparse_attention_indexer(
       tokens, batch, num_heads, state_capacity);
   void *workspace = nullptr;
   if (ws_bytes > 0) {
-    if (hipdnn_ep_state_ensure_workspace(state, ws_bytes) != 0) {
+    if (int status = hipdnn_ep_state_ensure_workspace(state, ws_bytes)) {
       fprintf(stderr,
               "error: wrap_packed_sparse_attention_indexer: workspace of %zu "
               "bytes unavailable\n",
               ws_bytes);
-      return -1;
+      return status;
     }
     workspace = hipdnn_ep_state_get_workspace(state);
   }

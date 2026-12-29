@@ -22,7 +22,9 @@
 #include "hip/Dialect/Hip/Transforms/Passes.h"
 #include "hip/artifact_abi.h"
 #include "hip/debug_log.h"
+#include "hip/device_memory_budget.h"
 #include "hip/flatbuffers_json.h"
+#include "hip/runtime_status_abi.h"
 #include "mlir/Dialect/Arith/IR/Arith.h"
 #include "mlir/Dialect/Func/IR/FuncOps.h"
 #include "mlir/Dialect/LLVMIR/LLVMDialect.h"
@@ -467,7 +469,9 @@ static LogicalResult propagateGraphErrors(ModuleOp module) {
     SmallVector<LLVM::CallOp> checked, heapCalls;
     bool hasMalloc = false;
     graph.walk([&](LLVM::CallOp call) {
-      if (isGraphStatusCall(call))
+      if (isGraphStatusCall(call) ||
+          call.getCallee() == "hipdnn_ep_get_pool_base" ||
+          call.getCallee() == "hipdnn_ep_alloc_output")
         checked.push_back(call);
       if (auto name = call.getCallee(); name == "malloc" || name == "free") {
         heapCalls.push_back(call);
@@ -516,10 +520,20 @@ static LogicalResult propagateGraphErrors(ModuleOp module) {
       Block *block = call->getBlock();
       Block *next = block->splitBlock(std::next(call->getIterator()));
       builder.setInsertionPointToEnd(block);
-      Value rc = call.getResult();
-      Value zero = LLVM::ZeroOp::create(builder, call.getLoc(), i32);
-      Value failed = LLVM::ICmpOp::create(builder, call.getLoc(),
-                                          LLVM::ICmpPredicate::ne, rc, zero);
+      Location loc = call.getLoc();
+      Value result = call.getResult();
+      const bool allocation = isa<LLVM::LLVMPointerType>(result.getType());
+      // Both allocation callbacks return a non-null base for empty views.
+      Value zero = LLVM::ZeroOp::create(builder, loc, result.getType());
+      Value failed = LLVM::ICmpOp::create(builder, loc,
+                                          allocation ? LLVM::ICmpPredicate::eq
+                                                     : LLVM::ICmpPredicate::ne,
+                                          result, zero);
+      Value rc = result;
+      if (allocation)
+        rc = LLVM::ConstantOp::create(
+            builder, loc, i32,
+            builder.getI32IntegerAttr(HIPDNN_EP_ERR_GPU_ALLOC_FAILED));
       LLVM::CondBrOp::create(builder, call.getLoc(), failed, failBlock,
                              ValueRange{rc}, next, ValueRange{});
       call->removeAttr("hip.runtime_status");
@@ -589,6 +603,16 @@ public:
     std::string json = buildMetadataJson(module, constantsFile);
     generateMetadataGlobal(module, json);
     generateInferenceGetMetadataJson(module);
+    OpBuilder builder(module.getContext());
+    builder.setInsertionPointToEnd(module.getBody());
+    auto marker = LLVM::LLVMFuncOp::create(
+        builder, module.getLoc(), HIP_BUDGET_CHECKED_OUTPUTS_SYMBOL,
+        LLVM::LLVMFunctionType::get(builder.getI32Type(), {}));
+    builder.setInsertionPointToStart(marker.addEntryBlock(builder));
+    auto one =
+        LLVM::ConstantOp::create(builder, module.getLoc(), builder.getI32Type(),
+                                 builder.getI32IntegerAttr(1));
+    LLVM::ReturnOp::create(builder, module.getLoc(), one.getResult());
 
     COMPILER_DEBUG_LOG("[GenerateInterface] Generated 4 interface functions\n");
   }

@@ -6,7 +6,7 @@
 #include "HipDeviceSelection.h"
 
 #ifdef HIPDNN_EP_LINK_HIP_HOST
-#include <hip/hip_runtime_api.h>
+#include "hip/device_memory_allocator.h"
 
 #include "LlvmIrJit.h"
 #include "hip/env.h"
@@ -24,6 +24,14 @@
 namespace mlir_compilation::customop {
 
 #ifdef HIPDNN_EP_LINK_HIP_HOST
+int allocateDeviceMemory(void **pointer, size_t bytes) {
+  return hipdnn_ep::device_budget::allocate(pointer, bytes);
+}
+
+int freeDeviceMemory(void *pointer) {
+  return hipdnn_ep::device_budget::free(pointer);
+}
+
 namespace {
 
 std::string archOf(const hipDeviceProp_t &prop) {

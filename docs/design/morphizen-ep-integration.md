@@ -204,10 +204,16 @@ in MiB, `0` disables it; overrides `HIPDNN_EP_TRANSIENT_ARENA_MB`; see
 [pool-allocs-memory-planning.md](pool-allocs-memory-planning.md#session-transient-arena)),
 `qmoe_expert_gpu_budget_mb` / `qmoe_expert_ddr_budget_mb` (QMoE expert
 offload device memory and pinned host memory budgets in MiB; see
-[compilation-options.md](compilation-options.md)), and `residency_budget_mb`
-(process-wide device memory limit in MiB, `0` or unset only accounts; the
-first value any session sets holds for the process; the KV cache and other
-tensors that ORT allocates through the EP allocator are not counted).
+[compilation-options.md](compilation-options.md)).
+`prefill_workspace_reserve_mb` leaves device memory for later prefill while
+sizing the decoder's routed-expert cache. See
+[compilation options](compilation-options.md) for the expert budget options.
+
+The optional [GenAI model memory budget](../../README.md#genai-model-memory-budget)
+is owned by the decoder session and shared with the other graph sessions.
+HIP charges device allocations through the EP allocator and compiled runtime.
+The allocator's `Reserve` path charges initializers and GenAI-owned buffers
+without drawing on the decoder's prefill workspace reservation.
 
 `hipdnn_ep_runtime_begin_compute` is called by the EP at the top of every
 `Compute()` (before input marshaling) to invalidate per-`Compute()` runtime

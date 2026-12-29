@@ -3,6 +3,7 @@
  * Licensed under the MIT License.
  */
 #include "InferenceState.h"
+#include "hip/device_memory_budget.h"
 
 #include "LoadedArtifact.h"
 #include "hip/artifact_abi.h"
@@ -24,8 +25,8 @@ namespace mlir_compilation::customop {
 
 namespace {
 // Resolve inference_init from the loaded artifact, call it with the session's
-// init config, and return the opaque state. FATALs (like the rest of create())
-// on a missing symbol or non-zero return.
+// init config, and return the opaque state. Propagate a non-zero return so a
+// model that fails admission can release the fixed allocations it acquired.
 void *runInit(const LoadedArtifact &artifact, morphizen::FileSystem *fs,
               const hipdnn_ep_init_config *config) {
   auto init_fn = artifact.get_method<int, void **, void *, const void *>(
@@ -35,9 +36,9 @@ void *runInit(const LoadedArtifact &artifact, morphizen::FileSystem *fs,
   }
   void *state = nullptr;
   int ret = init_fn(&state, static_cast<void *>(fs), config);
-  if (ret != 0) {
-    LOG(FATAL) << "inference_init() failed with code: " << ret;
-  }
+  if (ret != 0)
+    throw std::runtime_error("inference_init failed with code: " +
+                             std::to_string(ret));
   return state;
 }
 } // namespace
@@ -68,6 +69,19 @@ void InferenceState::resolveEntryPoints(const LoadedArtifact &artifact) {
   kv_mirror_finish_fn_ =
       artifact.get_method<int, void *>("hipdnn_ep_runtime_kv_mirror_finish");
 }
+
+// Drop this graph's pending reserve on both failed initialization and
+// teardown. Outstanding ORT tensors remain charged until the allocator frees
+// them.
+struct InferenceState::GraphReservation {
+  HipBudgetScope owner = hipdnn_ep::device_budget::current();
+  uint64_t bytes = 0;
+  ~GraphReservation() {
+    if (bytes)
+      hipdnn_ep::device_budget::removeWorkspace(owner.account, owner.graph,
+                                                bytes);
+  }
+};
 
 InferenceState::InferenceState(PrivateTag, void *state,
                                std::unique_ptr<LoadedArtifact> artifact)
@@ -108,10 +122,9 @@ InferenceState::InferenceState(PrivateTag, void *state,
   }
 }
 
-std::unique_ptr<InferenceState>
-InferenceState::create(const std::vector<uint8_t> &artifact_bytes,
-                       morphizen::FileSystem *fs,
-                       const hipdnn_ep_init_config *config, ArtifactKind kind) {
+std::unique_ptr<InferenceState> InferenceState::create(
+    const std::vector<uint8_t> &artifact_bytes, morphizen::FileSystem *fs,
+    const hipdnn_ep_init_config *config, ArtifactKind kind, bool budgeted) {
   auto t0 = timing_now();
   auto t_prev = t0;
 
@@ -132,6 +145,34 @@ InferenceState::create(const std::vector<uint8_t> &artifact_bytes,
                   "symbols -- kernels / HIP runtime / CRT -- could not be "
                   "resolved in the EP DLL process).";
   }
+  if (budgeted &&
+      !artifact->get_method<int>(HIP_BUDGET_CHECKED_OUTPUTS_SYMBOL)) {
+    throw std::runtime_error("OGA device memory budgeting requires recompiled "
+                             "model artifacts with checked output allocations");
+  }
+
+  std::unique_ptr<GraphReservation> reservation;
+  if (budgeted) {
+    reservation = std::make_unique<GraphReservation>();
+    auto plan = artifact->get_method<uint64_t, uint64_t, uint64_t, uint64_t>(
+        HIP_BUDGET_WORKSPACE_SYMBOL);
+    HipBudgetSnapshot shape{};
+    if (!plan || !hipdnn_ep_budget_snapshot(&shape))
+      throw std::runtime_error(
+          "Recompile the graph with model workspace planning");
+    const auto bytes = plan(shape.batch, shape.chunk, shape.context);
+    if (bytes == UINT64_MAX)
+      throw std::runtime_error(
+          "Unsupported model budget: cannot bound graph workspace");
+    if (!hipdnn_ep::device_budget::addWorkspace(
+            hipdnn_ep::device_budget::current().account, bytes))
+      throw std::runtime_error(
+          "HIP allocation failed (-100): model budget cannot cover " +
+          std::to_string(bytes) + " graph workspace bytes for chunk " +
+          std::to_string(shape.chunk));
+    reservation->bytes = bytes;
+    MY_LOG(1) << "Model workspace bound in bytes: " << bytes;
+  }
 
   TIMING_LOG("[Session] LoadedArtifact::createInMemory (parse + JIT-init / "
              "Plugin load): %.3fs (%zu bytes)\n",
@@ -147,8 +188,10 @@ InferenceState::create(const std::vector<uint8_t> &artifact_bytes,
              elapsed_since(t0));
 
   MY_LOG(1) << "Inference state initialized (" << kind_name << ")";
-  return std::make_unique<InferenceState>(PrivateTag{}, state,
-                                          std::move(artifact));
+  auto result = std::make_unique<InferenceState>(PrivateTag{}, state,
+                                                 std::move(artifact));
+  result->reservation_ = std::move(reservation);
+  return result;
 }
 
 InferenceState::~InferenceState() {

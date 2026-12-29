@@ -3,6 +3,10 @@
  * Licensed under the MIT License.
  */
 #include "./morphizen-ep.hpp"
+#if MORPHIZEN_ENABLE_HIP_GPU_ALLOCATOR
+#include "./morphizen-hip-gpu-allocator.hpp"
+#include "hip/model_budget.h"
+#endif
 #include "./ir-converter.hpp"
 #include "./morphizen-deps.hpp"
 #include "./ort-api-version.hpp"
@@ -19,6 +23,7 @@
 #include <google/protobuf/util/json_util.h>
 #include <set>
 #include <string_view>
+#include <unordered_map>
 
 // Determine default backend based on compile-time configuration
 #if MORPHIZEN_ENABLE_ONNX_BACKEND
@@ -107,6 +112,53 @@ MorphiZenEP::MorphiZenEP(ApiPtrs apis, const std::string &name,
 
   // Update provider options from session configuration
   update_provider_options_from_session_config(session_options);
+
+  // Only this bridge may translate the external token to a local ledger ID.
+  if (provider_options_.count("hip_internal_model_graph") ||
+      provider_options_.count("hip_internal_model_account") ||
+      provider_options_.count("oga_device_budget_account"))
+    throw std::invalid_argument("Private HIP account ID cannot be supplied");
+  std::unordered_map<std::string, std::string> request;
+  for (const auto &[key, value] : session_configs_)
+    if (key.rfind("genai.model_budget.", 0) == 0)
+      request.emplace(key.substr(sizeof("genai.model_budget.") - 1), value);
+  for (const auto &[key, value] : provider_options_) {
+    if (key.rfind("hip_budget_", 0) == 0 ||
+        key.rfind("genai.model_budget.", 0) == 0)
+      throw std::invalid_argument("Reserved model budget provider option");
+    if (!request.empty() && value != "0" &&
+        (key == "qmoe_expert_gpu_budget_mb" ||
+         key == "prefill_workspace_reserve_mb"))
+      throw std::invalid_argument(
+          "Manual expert or workspace allocation conflicts with model budget");
+  }
+  if (!request.empty()) {
+#if MORPHIZEN_ENABLE_HIP_GPU_ALLOCATOR
+    if (auto it = session_configs_.find("session.use_env_allocators");
+        it != session_configs_.end() && it->second == "1")
+      throw std::invalid_argument(
+          "HIP model budgets require session allocators");
+    budget_ =
+        hipdnn_ep::device_budget::ModelBudget::bind(request, SelectHipDevice());
+    provider_options_["hip_internal_model_account"] =
+        std::to_string(budget_->id());
+    provider_options_["hip_internal_model_graph"] =
+        std::to_string(budget_->graph());
+    OrtEp::CreateAllocator = [](OrtEp *ep, const OrtMemoryInfo *info,
+                                OrtAllocator **out) noexcept -> OrtStatus * {
+      auto &self = *static_cast<MorphiZenEP *>(ep);
+      try {
+        *out = new HipGpuAllocator(info, self.ort_api, self.budget_);
+        return nullptr;
+      } catch (const std::exception &e) {
+        return self.ort_api.CreateStatus(ORT_FAIL, e.what());
+      }
+    };
+#else
+    throw std::invalid_argument(
+        "HIP model budgets require the HIP GPU allocator");
+#endif
+  }
 
   std::string ep_context_enable;
   throw_if_error(GetSessionConfigEntryOrDefault(
