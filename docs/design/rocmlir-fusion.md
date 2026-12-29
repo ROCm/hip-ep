@@ -378,9 +378,13 @@ anchor and store through the inverted view, a strided write, for a read that
 the consumer does at no cost. A K projection that feeds an attention matmul
 through a reshape and a transpose is the typical case.
 
-A depthwise convolution does not claim a transpose that moves the channels of
-its input (NHWC to NCHW). Folded in, the transpose makes the kernel read each
-channel with a stride, which costs more than a separate transpose kernel.
+One view is not free: a transpose that moves the channels of a depthwise
+convolution's input (NHWC to NCHW). Folded in, it makes the kernel read each
+channel with a stride, again for every filter tap. On gfx1151, when the
+convolution has enough taps to pay for one more launch
+(`isSeparateDepthwiseTranspose`), no kernel takes the transpose, and it runs on
+its own. The rule looks only at a transpose that the convolution reads directly,
+not at one behind a reshape or a pointwise op.
 
 Only views are claimed this early. A pointwise module between two anchors still
 goes to the epilogue of the first one, which computes it once, and not to the

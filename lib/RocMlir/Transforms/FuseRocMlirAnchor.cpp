@@ -53,22 +53,6 @@ void sortByBlockOrder(SmallVectorImpl<Operation *> &ops) {
              [](Operation *a, Operation *b) { return a->isBeforeInBlock(b); });
 }
 
-// Whether `op` is a transpose that moves the channels of a depthwise conv's
-// input, NHWC to NCHW for example. Folded into the kernel, it makes the conv
-// read each channel with a stride, at 6-7 GB/s against 48 GB/s for the same
-// conv behind a separate transpose (gfx1151, 7x7 depthwise conv). Other views
-// and pointwise producers of that input still fuse.
-bool isDepthwiseChannelTranspose(Operation *anchor, Operation *op) {
-  auto conv = dyn_cast<ConvOp>(anchor);
-  auto transpose = dyn_cast<TransposeOp>(op);
-  if (!conv || !transpose || transpose->getResult(0) != conv.getInput())
-    return false;
-  auto inputType = dyn_cast<RankedTensorType>(conv.getInput().getType());
-  return inputType && inputType.getRank() == 4 && conv.getGroup() > 1 &&
-         inputType.getDimSize(1) == static_cast<int64_t>(conv.getGroup()) &&
-         cast<IntegerAttr>(transpose.getPerm()[1]).getInt() != 1;
-}
-
 bool allEqual(ArrayAttr values, int64_t expected) {
   return llvm::all_of(values, [&](Attribute a) {
     return cast<IntegerAttr>(a).getInt() == expected;
@@ -278,6 +262,37 @@ Value buildNearestRepeatView(RewriterBase &rewriter, Location loc,
                                          reassoc);
 }
 
+// Whether `view` is a transpose that moves the channels of the input of the
+// depthwise conv `anchor`, NHWC to NCHW for example, and runs faster as a
+// kernel of its own. Folded in, it makes the conv read each channel with a
+// stride, again for every filter tap. Outside, it costs one more launch, so
+// the conv needs enough taps to earn that back.
+//
+// Measured on gfx1151 only, fp16, 3x3 to 11x11 filters, strides 1 and 2, 7x7 to
+// 112x112 maps: from these limits on the separate transpose was 1.07x to 3.9x
+// faster in every shape. Below them it was up to 1.18x slower.
+bool isSeparateDepthwiseTranspose(Operation *anchor, Operation *view,
+                                  StringRef arch) {
+  constexpr int64_t kMinTaps = int64_t(3) << 20;
+  constexpr int64_t kMinMapSide = 8;
+  auto conv = dyn_cast<ConvOp>(anchor);
+  auto transpose = dyn_cast<TransposeOp>(view);
+  if (!conv || !transpose || arch.split(':').first != "gfx1151" ||
+      transpose->getResult(0) != conv.getInput())
+    return false;
+  auto input = cast<RankedTensorType>(conv.getInput().getType());
+  auto weights = cast<RankedTensorType>(conv.getWeights().getType());
+  auto output = cast<RankedTensorType>(conv->getResult(0).getType());
+  if (input.getRank() != 4 || conv.getGroup() <= 1 ||
+      input.getDimSize(1) != static_cast<int64_t>(conv.getGroup()) ||
+      cast<IntegerAttr>(transpose.getPerm()[1]).getInt() == 1)
+    return false;
+  int64_t taps =
+      output.getNumElements() * weights.getDimSize(2) * weights.getDimSize(3);
+  return taps >= kMinTaps && input.getDimSize(2) >= kMinMapSide &&
+         input.getDimSize(3) >= kMinMapSide;
+}
+
 // One kernel: an anchor and the modules it takes.
 struct KernelPlan {
   Operation *anchor;
@@ -479,8 +494,7 @@ void KernelRegion::absorbInputProducers(
     bool absorb = (prologue.contains(producer) || allowsInputView(producer) ||
                    lonePrologueOp) &&
                   keepsMeaning;
-    if (!absorb || isDepthwiseChannelTranspose(anchor, producer) ||
-        !llvm::all_of(inputs, isStaticTensor) ||
+    if (!absorb || !llvm::all_of(inputs, isStaticTensor) ||
         !llvm::all_of(inputs, isKernelIOValue))
       continue;
 
@@ -852,8 +866,9 @@ RocMlirOp outline(const KernelParts &parts, bool elementwise,
 
 class AnchorPlanner {
 public:
-  AnchorPlanner(Block &block, bool int4Weights, bool attention)
-      : block(block), int4Weights(int4Weights), attention(attention) {}
+  AnchorPlanner(Block &block, bool int4Weights, bool attention, StringRef arch)
+      : block(block), int4Weights(int4Weights), attention(attention),
+        arch(arch) {}
 
   SmallVector<KernelPlan> plan() {
     SmallVector<KernelPlan> plans;
@@ -1044,7 +1059,6 @@ private:
       Value result = view->getResult(0);
       if (!isStaticTensor(result) || !isKernelIOValue(result) ||
           !isSignlessSafeUnderUnsigned(view) ||
-          isDepthwiseChannelTranspose(plan.anchor, view) ||
           !llvm::all_of(view->getUsers(), [&](Operation *user) {
             return readers.contains(user);
           }))
@@ -1060,6 +1074,12 @@ private:
                    (isStaticTensor(input) && isKernelIOValue(input));
           }))
         continue;
+      // Taken by no kernel: neither this one nor the one that produces its
+      // input, which would store through the transpose.
+      if (isSeparateDepthwiseTranspose(plan.anchor, view, arch)) {
+        taken.insert(view);
+        continue;
+      }
       inputViews.insert(view);
       readers.insert(view);
       llvm::append_range(worklist, *inputs);
@@ -1187,6 +1207,7 @@ private:
   Block &block;
   bool int4Weights;
   bool attention;
+  StringRef arch;
   DenseSet<Operation *> taken;
   // The views that an anchor reads as its input, which no epilogue takes. They
   // are not in `taken`: the outline absorbs them like any input view.
@@ -1392,7 +1413,7 @@ public:
         rewriter.setInsertionPoint(region);
         inlineRocMlirAttention(region, rewriter);
       }
-    AnchorPlanner planner(block, int4Weights, attention);
+    AnchorPlanner planner(block, int4Weights, attention, arch);
     SmallVector<KernelPlan> plans = planner.plan();
     claimed = &planner.getTaken();
     rankOneShape = Value();
