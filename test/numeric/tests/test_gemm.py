@@ -3,7 +3,10 @@
 # Licensed under the MIT License.
 #
 
-"""Numeric verification for the Gemm op (fp16, constant weight and bias)."""
+"""Numeric verification for the Gemm op.
+
+fp16 with a constant weight and bias, and fp32 with dynamic result extents.
+"""
 
 import re
 
@@ -31,7 +34,76 @@ def _make_gemm_model(row_counts: list[int], k: int, n: int, seed: int = 123):
     return make_model_from_nodes(nodes, inputs, outputs, initializers=[w, b])
 
 
+def _make_dynamic_gemm_model(a_shape, b_shape, y_shape, trans_a, trans_b, bias_n):
+    """One fp32 Gemm whose A and B are graph inputs, so either can be dynamic.
+
+    ``bias_n`` is the length of a constant bias, or None for no bias.
+    """
+    tp = TensorProto.FLOAT
+    inputs = [
+        helper.make_tensor_value_info("A", tp, a_shape),
+        helper.make_tensor_value_info("B", tp, b_shape),
+    ]
+    names, initializers = ["A", "B"], []
+    if bias_n is not None:
+        bias = np.random.default_rng(5).uniform(-1, 1, [bias_n]).astype(np.float32)
+        initializers.append(numpy_helper.from_array(bias, name="C"))
+        names.append("C")
+    node = helper.make_node("Gemm", names, ["Y"], transA=trans_a, transB=trans_b)
+    output = helper.make_tensor_value_info("Y", tp, y_shape)
+    return make_model_from_nodes([node], inputs, [output], initializers=initializers)
+
+
 class TestGemm:
+    # Each case gives the run-time A and B shapes. The result is
+    # [rows(A'), columns(B')], so its dynamic extent has to be read from the
+    # operand and dim that carry it: A's dim 1 under transA, and B for the
+    # columns. Every case runs with the extent both below and above K, so a
+    # destination sized from A's dim at the same position is wrong either way.
+    @pytest.mark.parametrize(
+        "a_decl,b_decl,y_decl,trans_a,trans_b,bias_n,a_shape,b_shape",
+        [
+            ([5, "m"], [5, 3], ["m", 3], 1, 0, 3, (5, 2), (5, 3)),
+            ([5, "m"], [5, 3], ["m", 3], 1, 0, 3, (5, 9), (5, 3)),
+            ([4, 6], [6, "n"], [4, "n"], 0, 0, None, (4, 6), (6, 3)),
+            ([4, 6], [6, "n"], [4, "n"], 0, 0, None, (4, 6), (6, 8)),
+            (["m", 6], ["n", 6], ["m", "n"], 0, 1, None, (2, 6), (3, 6)),
+            (["m", 6], ["n", 6], ["m", "n"], 0, 1, None, (9, 6), (8, 6)),
+        ],
+        ids=[
+            "transA_rows_below_k",
+            "transA_rows_above_k",
+            "columns_below_k",
+            "columns_above_k",
+            "transB_rows_columns_below_k",
+            "transB_rows_columns_above_k",
+        ],
+    )
+    def test_gemm_dynamic_extents(
+        self,
+        model_runner,
+        a_decl,
+        b_decl,
+        y_decl,
+        trans_a,
+        trans_b,
+        bias_n,
+        a_shape,
+        b_shape,
+    ):
+        model = _make_dynamic_gemm_model(
+            a_decl, b_decl, y_decl, trans_a, trans_b, bias_n
+        )
+        rng = np.random.default_rng(11)
+        a = rng.uniform(-1, 1, a_shape).astype(np.float32)
+        b = rng.uniform(-1, 1, b_shape).astype(np.float32)
+
+        actual, expected = model_runner.run_sample(model, [a, b])
+        rows = a_shape[1] if trans_a else a_shape[0]
+        columns = b_shape[0] if trans_b else b_shape[1]
+        assert actual[0].shape == (rows, columns)
+        compare_outputs(actual, expected, atol=1e-5, rtol=1e-4)
+
     @pytest.mark.parametrize("k,n", [(256, 384), (1152, 1024)], ids=["small", "wide"])
     def test_gemm_one_weight_several_m(self, model_runner, k, n):
         """One weight at several M in one session.

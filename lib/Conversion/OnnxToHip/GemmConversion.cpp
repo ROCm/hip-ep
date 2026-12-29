@@ -49,8 +49,18 @@ struct GemmToHip : public mlir::RewritePattern {
     if (!resultType)
       return rewriter.notifyMatchFailure(op, "expected a ranked tensor result");
 
+    // Gemm: result[M, N] = A'[M, K] * B'[K, N], where transA/transB transpose
+    // the operand first. The destination takes its extents from the rule
+    // hip.gemm's result-shape reification and lowering use: M is A's dim 1
+    // under transA, and N is B's dim 0 under transB, never A's dim at the
+    // same position. It inserts IR only on success, and nothing below fails,
+    // so a match failure leaves the IR untouched.
     mlir::Location loc = op->getLoc();
-    mlir::Value init = createEmptyTensor(rewriter, loc, resultType, inputA);
+    FailureOr<mlir::Value> init = createMatmulEmptyTensor(
+        rewriter, loc, resultType, inputA, inputB, transA, transB);
+    if (failed(init))
+      return rewriter.notifyMatchFailure(
+          op, "gemm destination does not match the operand shapes");
 
     // hip.gemm
     llvm::SmallVector<mlir::NamedAttribute> attrs;
@@ -67,7 +77,7 @@ struct GemmToHip : public mlir::RewritePattern {
     if (hasInputC) {
       operands.push_back(inputC);
     }
-    operands.push_back(init);
+    operands.push_back(*init);
     // Result type inferred from `init` via InferTypeOpInterface — DPS contract:
     // result type == outs operand type.
     auto hipOp = mlir::hip::GemmOp::create(rewriter, loc, operands, attrs);
