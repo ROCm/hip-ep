@@ -64,8 +64,8 @@ struct Transform {
 /// angles, or two of the rest as they are - normalized, scaled and stored.
 /// Indexed, the token's row goes to row indices[token] of the state, none if
 /// out of [0, capacity); otherwise to row `token`.
-template <typename State, bool Indexed>
-__global__ void headRowsKernel(const float *__restrict__ rows,
+template <typename State, bool Indexed, typename Source>
+__global__ void headRowsKernel(const Source *__restrict__ rows,
                                const void *__restrict__ indices,
                                int indexBytes, Transform t,
                                State *__restrict__ output, int64_t tokens,
@@ -86,19 +86,19 @@ __global__ void headRowsKernel(const float *__restrict__ rows,
       if (slot < 0 || slot >= capacity)
         continue;
     }
-    const float *source = rows + token * width + head * t.headWidth;
+    const Source *source = rows + token * width + head * t.headWidth;
     State *destination = output + slot * width + head * t.headWidth;
     float inverseRms = 1.0f;
     if (t.norm) {
       float squares = 0.0f;
       for (int64_t i = threadIdx.x; i < t.headWidth; i += blockDim.x)
-        squares += source[i] * source[i];
+        squares += static_cast<float>(source[i]) * static_cast<float>(source[i]);
       inverseRms = rsqrtf(blockSum(squares, partials) /
                               static_cast<float>(t.headWidth) +
                           t.epsilon);
     }
     auto load = [&](int64_t column) {
-      const float value = source[column] * inverseRms;
+      const float value = static_cast<float>(source[column]) * inverseRms;
       return t.norm ? value * t.norm[column] : value;
     };
     for (int64_t j = firstPair + threadIdx.x; j < pairs; j += blockDim.x) {
@@ -147,8 +147,8 @@ bool headWidthOf(int64_t width, const float *cos, const float *sin,
   return true;
 }
 
-template <typename State, bool Indexed>
-int launch(void *stream, const float *rows, const void *indices,
+template <typename State, bool Indexed, typename Source>
+int launch(void *stream, const Source *rows, const void *indices,
            int indexBytes, const Transform &t, State *output, int64_t tokens,
            int64_t width, int64_t capacity) {
   const int64_t pairs = (t.headWidth + 1) / 2;
@@ -161,7 +161,7 @@ int launch(void *stream, const float *rows, const void *indices,
   const dim3 grid(static_cast<unsigned>(width / t.headWidth * chunks),
                   static_cast<unsigned>(std::min<int64_t>(tokens, 65535)));
   (void)hipGetLastError();
-  headRowsKernel<State, Indexed>
+  headRowsKernel<State, Indexed, Source>
       <<<grid, threads, 0, static_cast<hipStream_t>(stream)>>>(
           rows, indices, indexBytes, t, output, tokens, width, capacity,
           chunkPairs);
@@ -170,7 +170,8 @@ int launch(void *stream, const float *rows, const void *indices,
 
 } // namespace
 
-extern "C" int hip_ggml_set_rows(void *stream, const float *rows,
+template <typename Source>
+static int setRows(void *stream, const Source *rows,
                                  const void *indices, int index_bytes,
                                  const float *cos, const float *sin,
                                  const float *norm, int64_t norm_width,
@@ -199,6 +200,33 @@ extern "C" int hip_ggml_set_rows(void *stream, const float *rows,
   return launch<float, true>(stream, rows, indices, index_bytes, t,
                              static_cast<float *>(output), tokens, width,
                              capacity);
+}
+
+extern "C" int hip_ggml_set_rows(void *stream, const float *rows,
+                                 const void *indices, int index_bytes,
+                                 const float *cos, const float *sin,
+                                 const float *norm, int64_t norm_width,
+                                 float epsilon, void *output, int state_bytes,
+                                 int64_t tokens, int64_t width,
+                                 int64_t capacity, int interleaved,
+                                 int64_t rope_heads, int64_t rotary_dim) {
+  return setRows(stream, rows, indices, index_bytes, cos, sin, norm,
+                 norm_width, epsilon, output, state_bytes, tokens, width,
+                 capacity, interleaved, rope_heads, rotary_dim);
+}
+
+extern "C" int hip_ggml_set_rows_f16(void *stream, const void *rows,
+                                     const void *indices, int index_bytes,
+                                     const float *cos, const float *sin,
+                                     const float *norm, int64_t norm_width,
+                                     float epsilon, void *output, int state_bytes,
+                                     int64_t tokens, int64_t width,
+                                     int64_t capacity, int interleaved,
+                                     int64_t rope_heads, int64_t rotary_dim) {
+  return setRows(stream, static_cast<const __half *>(rows), indices,
+                 index_bytes, cos, sin, norm, norm_width, epsilon, output,
+                 state_bytes, tokens, width, capacity, interleaved,
+                 rope_heads, rotary_dim);
 }
 
 extern "C" int hip_ggml_head_norm_rope(void *stream, const float *rows,

@@ -1034,6 +1034,25 @@ int wrap_set_rows(RuntimeState *state, const float *rows, const void *indices,
   return 0;
 }
 
+int wrap_set_rows_f16(RuntimeState *state, const void *rows,
+                      const void *indices, const void *destination,
+                      void *output, int64_t tokens, int64_t width,
+                      int64_t capacity, int64_t state_bytes,
+                      int64_t index_bytes, const float *cos, const float *sin,
+                      const float *norm, int64_t norm_width, float epsilon,
+                      int64_t interleaved, int64_t rope_heads,
+                      int64_t rotary_dim) {
+  (void)state_bytes, (void)index_bytes, (void)cos, (void)sin, (void)norm,
+      (void)norm_width, (void)epsilon, (void)interleaved, (void)rope_heads,
+      (void)rotary_dim;
+  if (!state || !rows || !indices || !destination || !output)
+    return -1;
+  MOCK_PRINT(
+      "[MOCK] wrap_set_rows_f16(tokens=%lld, width=%lld, capacity=%lld)\n",
+      (long long)tokens, (long long)width, (long long)capacity);
+  return 0;
+}
+
 int wrap_head_norm_rope(RuntimeState *state, const float *rows, float *output,
                         int64_t tokens, int64_t width, const float *cos,
                         const float *sin, const float *norm, int64_t norm_width,
@@ -4608,5 +4627,14 @@ int wrap_swiglu_clamped(RuntimeState *state, void *gate, void *up, void *output,
   MOCK_PRINT("[MOCK] wrap_swiglu_clamped(num_elements=%lld, data_type=%lld, "
              "alpha=%g, beta=%g, limit=%g)\n",
              (long long)num_elements, (long long)data_type, alpha, beta, limit);
+  return 0;
+}
+
+int wrap_scale(RuntimeState *state, const void *input, void *output,
+               int64_t elements, int64_t data_type, float scale, float bias) {
+  (void)data_type, (void)scale, (void)bias;
+  if (!state || elements < 0 || (elements && (!input || !output)))
+    return -1;
+  MOCK_PRINT("[MOCK] wrap_scale(elements=%lld)\n", (long long)elements);
   return 0;
 }

@@ -9414,10 +9414,32 @@ def Hip_SsmConvGgmlCacheOp : Hip_DpsOp_AutoReify<"ssm_conv_ggml_cache",
   let hasVerifier = 1;
 }
 
+def Hip_ScaleOp : Hip_DpsOp_AutoReify<"scale"> {
+  let summary = "Scale and bias floating tensors with F32 coefficients";
+  let description = [{
+    Matching F16 or F32 input and output tensors: each element is promoted
+    to F32, multiplied by `scale`, then added to `bias`, and rounded once
+    into the output type. Coefficients are never rounded to the tensor type.
+  }];
+  let arguments = (ins
+    Hip_ContextType:$ctx,
+    Hip_TensorOrMemRef:$input,
+    Hip_TensorOrMemRef:$output,
+    F32Attr:$scale,
+    DefaultValuedAttr<F32Attr, "0.0f">:$bias
+  );
+  let assemblyFormat = [{
+    `(` $ctx `)` `ins` `(` $input `:` type($input) `)`
+    `outs` `(` $output `:` type($output) `)`
+    attr-dict (`:` type($result_tensors)^)?
+  }];
+  let hasVerifier = 1;
+}
+
 def Hip_SetRowsOp : Hip_DpsOp_AutoReify<"set_rows", [AttrSizedOperandSegments]> {
   let summary = "Rows written into a state at row indices, made ready first";
   let description = [{
-    GGML's SET_ROWS of F32 rows: row t of `rows` `[T, W]` into row
+    GGML's SET_ROWS of F32 or F16 rows: row t of `rows` `[T, W]` into row
     `indices[t]` (`[T]` or `[T, 1]`, i32 or i64) of `output` `[C, W]`
     (f16 or f32), rounded to its type; `output` is `destination` with the
     rows written (the same buffer when bufferization donates it, a copy

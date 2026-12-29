@@ -42,6 +42,7 @@ struct Case {
   int interleaved;
   bool normed = false;
   bool dense = false; // hip_ggml_head_norm_rope, rows in order, scaled
+  bool rowsF16 = false;
 };
 
 constexpr float kEpsilon = 1e-6f;
@@ -56,6 +57,12 @@ bool run(const Case &c) {
   std::vector<float> rows(static_cast<size_t>(c.tokens * width));
   for (size_t i = 0; i < rows.size(); ++i)
     rows[i] = std::sin(0.37f * static_cast<float>(i)) * 3.0f;
+  std::vector<__half> halfRows(rows.size());
+  if (c.rowsF16)
+    for (size_t i = 0; i < rows.size(); ++i) {
+      halfRows[i] = __float2half(rows[i]);
+      rows[i] = __half2float(halfRows[i]);
+    }
   const int64_t half = c.rotary / 2;
   std::vector<float> cos(static_cast<size_t>(c.tokens * (half ? half : 1)));
   std::vector<float> sin(cos.size());
@@ -70,7 +77,8 @@ bool run(const Case &c) {
   // range. Dense rows go in order.
   std::vector<int64_t> slots(static_cast<size_t>(c.tokens));
   for (int64_t t = 0; t < c.tokens; ++t)
-    slots[t] = c.dense ? t
+    slots[t] = c.rowsF16 && t + 2 == c.tokens ? -1
+               : c.dense ? t
                : t + 1 == c.tokens ? c.capacity
                                    : c.capacity - 1 - 2 * t;
   std::vector<float> weight(static_cast<size_t>(c.headWidth));
@@ -131,10 +139,13 @@ bool run(const Case &c) {
       std::memcpy(&indices[t * 4], &slot, 4);
     }
   }
-  DeviceBuffer dRows(rows.size() * 4), dCos(cos.size() * 4),
+  const size_t rowBytes = rows.size() * (c.rowsF16 ? 2 : 4);
+  const void *rowData = c.rowsF16 ? static_cast<const void *>(halfRows.data())
+                                  : static_cast<const void *>(rows.data());
+  DeviceBuffer dRows(rowBytes), dCos(cos.size() * 4),
       dSin(sin.size() * 4), dIndices(indices.size()), dState(state.size()),
       dWeight(weight.size() * 4);
-  if (!checkHip(hipMemcpy(dRows.get(), rows.data(), rows.size() * 4,
+  if (!checkHip(hipMemcpy(dRows.get(), rowData, rowBytes,
                           hipMemcpyHostToDevice), "H2D", kTestName) ||
       !checkHip(hipMemcpy(dCos.get(), cos.data(), cos.size() * 4,
                           hipMemcpyHostToDevice), "H2D", kTestName) ||
@@ -160,6 +171,12 @@ bool run(const Case &c) {
                 nullptr, static_cast<const float *>(dRows.get()), cosArgument,
                 sinArgument, normArgument, c.headWidth, kEpsilon, kScale,
                 static_cast<float *>(dState.get()), c.tokens, width,
+                c.interleaved, rotated ? c.heads : 1, c.rotary)
+          : c.rowsF16
+          ? hip_ggml_set_rows_f16(
+                nullptr, dRows.get(), dIndices.get(), c.indexBytes,
+                cosArgument, sinArgument, normArgument, c.headWidth, kEpsilon,
+                dState.get(), c.stateBytes, c.tokens, width, c.capacity,
                 c.interleaved, rotated ? c.heads : 1, c.rotary)
           : hip_ggml_set_rows(
                 nullptr, static_cast<const float *>(dRows.get()),
@@ -191,7 +208,8 @@ bool run(const Case &c) {
                                 tolerance);
   }
   const bool passed = worst <= 1.0;
-  std::printf("  %s %s\n", passed ? "ok  " : "FAIL", c.name);
+  std::printf("  %s %s (%s rows)\n", passed ? "ok  " : "FAIL", c.name,
+              c.rowsF16 ? "f16" : "f32");
   return passed;
 }
 
@@ -227,7 +245,13 @@ int main() {
   };
   std::printf("%s:\n", kTestName);
   bool passed = true;
-  for (const Case &c : cases)
+  for (const Case &c : cases) {
     passed = run(c) && passed;
+    if (!c.dense) {
+      Case half = c;
+      half.rowsF16 = true;
+      passed = run(half) && passed;
+    }
+  }
   return passed ? 0 : 1;
 }

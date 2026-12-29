@@ -223,6 +223,8 @@ inline constexpr const char *kWrapGatedDeltaNetGgmlCache =
 inline constexpr const char *kWrapKQuantGetRows = "wrap_kquant_get_rows";
 inline constexpr const char *kWrapSsmScan = "wrap_ssm_scan";
 inline constexpr const char *kWrapSetRows = "wrap_set_rows";
+inline constexpr const char *kWrapSetRowsF16 = "wrap_set_rows_f16";
+inline constexpr const char *kWrapScale = "wrap_scale";
 inline constexpr const char *kWrapHeadNormRope = "wrap_head_norm_rope";
 inline constexpr const char *kWrapGatedDeltaNetGgmlPacked =
     "wrap_gated_delta_net_ggml_packed";

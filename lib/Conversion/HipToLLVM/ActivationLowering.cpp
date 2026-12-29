@@ -15,6 +15,50 @@ namespace {
 // Individual Activation Lowering Patterns
 //===----------------------------------------------------------------------===//
 
+// F32 scalar arithmetic with a single conversion into the tensor element type.
+struct ScaleOpLowering : public ConvertOpToLLVMPattern<ScaleOp> {
+  using ConvertOpToLLVMPattern::ConvertOpToLLVMPattern;
+  LogicalResult
+  matchAndRewrite(ScaleOp op, OpAdaptor adaptor,
+                  ConversionPatternRewriter &rewriter) const override {
+    Location loc = op.getLoc();
+    auto outputType = cast<MemRefType>(op.getOutput().getType());
+    auto createI64Const = [&](int64_t value) -> Value {
+      return LLVM::ConstantOp::create(rewriter, loc, rewriter.getI64Type(),
+                                      rewriter.getI64IntegerAttr(value));
+    };
+    Value elements = createI64Const(1);
+    for (int64_t dim : llvm::seq<int64_t>(outputType.getRank()))
+      elements = LLVM::MulOp::create(rewriter, loc, elements,
+                                     getMemRefDimSize(outputType, dim,
+                                                      adaptor.getOutput(),
+                                                      rewriter, loc));
+    auto coefficient = [&](FloatAttr attr) -> Value {
+      return LLVM::ConstantOp::create(rewriter, loc, rewriter.getF32Type(),
+                                      attr);
+    };
+    Type ptr = LLVM::LLVMPointerType::get(rewriter.getContext());
+    auto fn = LLVM::lookupOrCreateFn(
+        rewriter, op->getParentOfType<ModuleOp>(), kWrapScale,
+        {ptr, ptr, ptr, rewriter.getI64Type(), rewriter.getI64Type(),
+         rewriter.getF32Type(), rewriter.getF32Type()},
+        rewriter.getI32Type());
+    if (failed(fn))
+      return failure();
+    LLVM::CallOp::create(
+        rewriter, loc, *fn,
+        ValueRange{
+            adaptor.getCtx(),
+            extractContiguousMemRefPtr(adaptor.getInput(), rewriter, loc),
+            extractContiguousMemRefPtr(adaptor.getOutput(), rewriter, loc),
+            elements,
+            createI64Const(getHipdnnDataType(outputType.getElementType())),
+            coefficient(op.getScaleAttr()), coefficient(op.getBiasAttr())});
+    rewriter.eraseOp(op);
+    return success();
+  }
+};
+
 // hip.softplus(ctx, x, y)
 //   -> wrap_softplus(state, input, output, num_elements, data_type)
 // Uses custom HIP kernel (hip_softplus).
@@ -954,11 +998,11 @@ struct PReluOpLowering : public ConvertOpToLLVMPattern<PReluOp> {
 
 void populateActivationLoweringPatterns(const LLVMTypeConverter &converter,
                                         RewritePatternSet &patterns) {
-  patterns.add<SoftplusOpLowering, GeluOpLowering, LeakyReluOpLowering,
-               PReluOpLowering, LRNOpLowering, SwishOpLowering, PowOpLowering,
-               SwigluOpLowering, GegluOpLowering, SiluOpLowering,
-               MiopenSoftmaxOpLowering, ScaledMaskedSoftmaxOpLowering>(
-      converter);
+  patterns
+      .add<SoftplusOpLowering, GeluOpLowering, LeakyReluOpLowering,
+           PReluOpLowering, LRNOpLowering, SwishOpLowering, PowOpLowering,
+           SwigluOpLowering, GegluOpLowering, SiluOpLowering, ScaleOpLowering,
+           MiopenSoftmaxOpLowering, ScaledMaskedSoftmaxOpLowering>(converter);
 }
 
 } // namespace hip

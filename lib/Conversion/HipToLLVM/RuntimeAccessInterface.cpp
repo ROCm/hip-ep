@@ -42,9 +42,9 @@ void mlir::hip::registerRuntimeAccessOpInterfaceExternalModels(
     // An unregistered op provides no ordering or mapped-input guarantee.
     attachAll<MappedInputAccess, CastOp, AddOp, PadOp, SliceOp>(ctx);
     TopKOp::attachInterface<TopKAccess>(*ctx);
-    attachAll<OrderedAccess, MulOp, MinOp, MaxOp, SubOp, GqaOp, NonZeroOp,
-              AndOp, OrOp, NotOp, EqualOp, LessOp, WhereOp, ExpandOp, GatherOp,
-              BitwiseAndOp, BitwiseOrOp, BitwiseXorOp, BitwiseNotOp,
+    attachAll<OrderedAccess, ScaleOp, MulOp, MinOp, MaxOp, SubOp, GqaOp,
+              NonZeroOp, AndOp, OrOp, NotOp, EqualOp, LessOp, WhereOp, ExpandOp,
+              GatherOp, BitwiseAndOp, BitwiseOrOp, BitwiseXorOp, BitwiseNotOp,
               GatherElementsOp, ScatterElementsOp, CumSumOp, GeluOp, SigmoidOp,
               TanhOp, SoftplusOp, SwishOp, SqrtOp, ReciprocalOp, ReduceMeanOp,
               ReduceSumOp, RmsNormOp, SkipRmsNormOp, SkipLayerNormOp, RopeOp,

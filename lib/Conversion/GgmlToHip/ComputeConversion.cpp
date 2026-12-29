@@ -224,8 +224,10 @@ struct ScaleToHip final : OpRewritePattern<ggml::ScaleOp> {
   LogicalResult matchAndRewrite(ggml::ScaleOp op,
                                 PatternRewriter &rewriter) const override {
     auto resultType = dyn_cast<RankedTensorType>(op.getResult().getType());
-    if (!resultType || !resultType.getElementType().isF32()) {
-      return op.emitOpError("HIP lowering currently requires an f32 tensor");
+    if (!resultType || !(resultType.getElementType().isF32() ||
+                         resultType.getElementType().isF16())) {
+      return op.emitOpError(
+          "HIP lowering currently requires an f32 or f16 tensor");
     }
     if (failed(
             verifyShapePreservingExtents(op, op.getInput(), op.getResult()))) {
@@ -234,6 +236,21 @@ struct ScaleToHip final : OpRewritePattern<ggml::ScaleOp> {
     FailureOr<Value> context = getHipContext(op, rewriter);
     if (failed(context)) {
       return failure();
+    }
+
+    // Keep the scalar coefficients in F32. A half scalar in hip.mul would
+    // round the coefficient before applying it to the activation.
+    if (resultType.getElementType().isF16()) {
+      Value init = createGgmlEmptyTensor(rewriter, op.getLoc(), resultType,
+                                         op.getInput());
+      if (!init)
+        return failure();
+      rewriter.replaceOp(
+          op, hip::ScaleOp::create(rewriter, op.getLoc(), TypeRange{resultType},
+                                   *context, op.getInput(), init,
+                                   op.getScaleAttr(), op.getBiasAttr())
+                  .getResultTensors());
+      return success();
     }
 
     const SmallVector<int64_t> scalarShape(resultType.getRank(), 1);
@@ -1810,11 +1827,12 @@ struct SetRowsToHip final : OpRewritePattern<ggml::SetRowsOp> {
       return op.emitOpError(
           "HIP lowering requires i32 or i64 SET_ROWS indices");
     }
-    if (!updatesType.getElementType().isF32() ||
+    if (!(updatesType.getElementType().isF32() ||
+          updatesType.getElementType().isF16()) ||
         !(destinationType.getElementType().isF16() ||
           destinationType.getElementType().isF32())) {
       return rewriter.notifyMatchFailure(
-          op, "requires f32 rows written into an f16 or f32 state");
+          op, "requires f32 or f16 rows written into an f16 or f32 state");
     }
     // The outermost dimension is one; the next may be a batch of row
     // tables (below). Accepting another non-unit outer dimension here would

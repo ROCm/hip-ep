@@ -1134,18 +1134,30 @@ static bool hasProvenCpyCardinality(mlir::ggml::CpyOp op, Value source,
       getStaticDimensionProduct(sourceType);
   std::optional<int64_t> resultStaticProduct =
       getStaticDimensionProduct(resultType);
-  if (!sourceStaticProduct || !resultStaticProduct ||
-      *sourceStaticProduct != *resultStaticProduct) {
+  if (!sourceStaticProduct || !resultStaticProduct) {
     return false;
   }
 
   SmallVector<int64_t> sourceDynamic = getDynamicDimensions(sourceType);
   SmallVector<int64_t> resultDynamic = getDynamicDimensions(resultType);
   if (sourceDynamic.empty() && resultDynamic.empty()) {
-    return true;
+    return *sourceStaticProduct == *resultStaticProduct;
   }
-  return sourceDynamic.size() == 1 && resultDynamic.size() == 1 &&
-         haveEquivalentGgmlDynamicExtent(op, source, sourceType, resultType);
+  if (sourceDynamic.size() != 1 || resultDynamic.size() != 1)
+    return false;
+
+  // A flattened logits result carries N*T in its dynamic extent, while the
+  // source carries T rows of N elements. Compare the complete affine counts,
+  // including their static factors, with checked coefficient arithmetic.
+  auto sourceExtent = getGgmlDimensionView(source, sourceDynamic.front());
+  auto resultExtent =
+      getGgmlDimensionView(op.getResult(), resultDynamic.front());
+  if (!sourceExtent || !resultExtent)
+    return false;
+  mlir::ggml::shape_expr::Arithmetic arithmetic;
+  Expr sourceCount = arithmetic.scale(*sourceExtent, *sourceStaticProduct);
+  Expr resultCount = arithmetic.scale(*resultExtent, *resultStaticProduct);
+  return !arithmetic.hasFailure() && sameExpr(sourceCount, resultCount);
 }
 
 /// The functional GGML IR represents CPY as a fresh result while retaining the

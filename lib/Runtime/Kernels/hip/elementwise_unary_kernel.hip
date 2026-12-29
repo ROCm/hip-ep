@@ -1251,3 +1251,44 @@ extern "C" int hip_elementwise_neg(void *stream, const void *input,
   }
   return static_cast<int>(err);
 }
+
+// GGML SCALE: use F32 coefficients and arithmetic, with one output rounding.
+// In-place input/output is supported; each thread reads before its own store.
+template <typename T>
+__global__ void elementwise_scale_kernel(const T *input, T *output,
+                                         int64_t elements, float scale,
+                                         float bias) {
+  // HIP's RN intrinsics may still be contracted by the AMD compiler.
+#pragma clang fp contract(off)
+  for (int64_t i = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+       i < elements; i += static_cast<int64_t>(gridDim.x) * blockDim.x) {
+    const float product = static_cast<float>(input[i]) * scale;
+    output[i] = static_cast<T>(product + bias);
+  }
+}
+
+extern "C" int hip_elementwise_scale(void *stream, const void *input,
+                                      void *output, int64_t elements,
+                                      int hip_dtype, float scale, float bias) {
+  if (elements < 0 || !std::isfinite(scale) || !std::isfinite(bias) ||
+      (hip_dtype != HIP_DTYPE_FLOAT16 && hip_dtype != HIP_DTYPE_FLOAT32))
+    return -1;
+  if (elements == 0)
+    return 0;
+  if (!input || !output)
+    return -1;
+  const int64_t blocks = (elements - 1) / 256 + 1;
+  const dim3 grid(static_cast<unsigned>(blocks < 65535 ? blocks : 65535));
+  (void)hipGetLastError();
+  if (hip_dtype == HIP_DTYPE_FLOAT16)
+    elementwise_scale_kernel<__half>
+        <<<grid, 256, 0, static_cast<hipStream_t>(stream)>>>(
+            static_cast<const __half *>(input), static_cast<__half *>(output),
+            elements, scale, bias);
+  else
+    elementwise_scale_kernel<float>
+        <<<grid, 256, 0, static_cast<hipStream_t>(stream)>>>(
+            static_cast<const float *>(input), static_cast<float *>(output),
+            elements, scale, bias);
+  return static_cast<int>(hipGetLastError());
+}

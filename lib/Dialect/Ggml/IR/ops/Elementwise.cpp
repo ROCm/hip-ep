@@ -85,8 +85,9 @@ GGML_SAME_SHAPE_AS(ScaleOp, 0)
 LogicalResult ScaleOp::verify() {
   if (!haveSameShapeAndElementType(getInput().getType(),
                                    getResult().getType()) ||
-      !getInput().getType().getElementType().isF32()) {
-    return emitOpError("requires matching f32 input and result tensors");
+      !(getInput().getType().getElementType().isF32() ||
+        getInput().getType().getElementType().isF16())) {
+    return emitOpError("requires matching f32 or f16 input and result tensors");
   }
   if (failed(verifyFiniteFloat(*this, getScaleAttr(), "scale")) ||
       failed(verifyFiniteFloat(*this, getBiasAttr(), "bias"))) {

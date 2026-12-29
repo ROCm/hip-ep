@@ -2537,10 +2537,24 @@ int wrap_set_rows(RuntimeState *state, const float *rows, const void *indices,
                   const float *norm, int64_t norm_width, float epsilon,
                   int64_t interleaved, int64_t rope_heads, int64_t rotary_dim);
 
+// FP16 source rows, with the same state/index/transform semantics.
+int wrap_set_rows_f16(RuntimeState *state, const void *rows,
+                      const void *indices, const void *destination,
+                      void *output, int64_t tokens, int64_t width,
+                      int64_t capacity, int64_t state_bytes,
+                      int64_t index_bytes, const float *cos, const float *sin,
+                      const float *norm, int64_t norm_width, float epsilon,
+                      int64_t interleaved, int64_t rope_heads,
+                      int64_t rotary_dim);
+
 // hip.head_norm_rope: F32 rows [tokens, width] head by head: RMS-normalized
 // by `norm` [norm_width] (epsilon) when not null, rotated by cos and sin
 // [tokens, rotary_dim / 2] (rope_heads heads, adjacent pairs when
 // interleaved) when not null, times `scale`, into `output`.
+// F16/F32 activation data; coefficients and arithmetic remain F32.
+int wrap_scale(RuntimeState *state, const void *input, void *output,
+               int64_t elements, int64_t data_type, float scale, float bias);
+
 int wrap_head_norm_rope(RuntimeState *state, const float *rows, float *output,
                         int64_t tokens, int64_t width, const float *cos,
                         const float *sin, const float *norm, int64_t norm_width,

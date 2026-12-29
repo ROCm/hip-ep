@@ -3192,6 +3192,21 @@ HIP_KERNEL_API int hip_ggml_set_rows(void *stream, const float *rows,
                                      int64_t width, int64_t capacity,
                                      int interleaved, int64_t rope_heads,
                                      int64_t rotary_dim);
+
+// FP16 source rows, with the same state/index/transform semantics.
+HIP_KERNEL_API int hip_ggml_set_rows_f16(void *stream, const void *rows,
+                                     const void *indices, int index_bytes,
+                                     const float *cos, const float *sin,
+                                     const float *norm, int64_t norm_width,
+                                     float epsilon, void *output,
+                                     int state_bytes, int64_t tokens,
+                                     int64_t width, int64_t capacity,
+                                     int interleaved, int64_t rope_heads,
+                                     int64_t rotary_dim);
+HIP_KERNEL_API int hip_elementwise_scale(void *stream, const void *input,
+                                          void *output, int64_t elements,
+                                          int hip_dtype, float scale, float bias);
+
 HIP_KERNEL_API int hip_ggml_head_norm_rope(void *stream, const float *rows,
                                            const float *cos, const float *sin,
                                            const float *norm,

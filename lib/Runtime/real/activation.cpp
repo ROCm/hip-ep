@@ -9,6 +9,7 @@
 #include "runtime_types.h"
 
 #include <climits>
+#include <cmath>
 #include <cstdio>
 #include <functional>
 
@@ -672,4 +673,25 @@ int wrap_swiglu_clamped(RuntimeState *state, void *gate, void *up, void *output,
     return -1;
   }
   return 0;
+}
+
+int wrap_scale(RuntimeState *state, const void *input, void *output,
+               int64_t elements, int64_t data_type, float scale, float bias) {
+  auto finish = [&](int status) {
+    if (status != 0 && state)
+      hipdnn_ep_state_set_error_flag(state, status);
+    return status;
+  };
+  if (!state || elements < 0 || !std::isfinite(scale) || !std::isfinite(bias) ||
+      (data_type != HIPDNN_EP_DATATYPE_HALF &&
+       data_type != HIPDNN_EP_DATATYPE_FLOAT))
+    return finish(-1);
+  if (elements == 0)
+    return 0;
+  void *stream = hipdnn_ep_state_get_stream(state);
+  if (!input || !output || !stream)
+    return finish(-1);
+  return finish(hip_elementwise_scale(
+      stream, input, output, elements,
+      hipdnn_ep_to_hip_dtype_elementwise_unary(data_type), scale, bias));
 }

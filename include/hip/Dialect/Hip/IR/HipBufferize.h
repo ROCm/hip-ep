@@ -182,6 +182,7 @@ registerHipBufferizableOpInterfaceModels(DialectRegistry &registry) {
     OneHotOp::attachInterface<HipDstBufferizableModel<OneHotOp>>(*ctx);
     RangeOp::attachInterface<HipDstBufferizableModel<RangeOp>>(*ctx);
     SiluOp::attachInterface<HipDstBufferizableModel<SiluOp>>(*ctx);
+    ScaleOp::attachInterface<HipDstBufferizableModel<ScaleOp>>(*ctx);
     GqaOp::attachInterface<HipDstBufferizableModel<GqaOp>>(*ctx);
     PagedAttentionOp::attachInterface<
         HipDstBufferizableModel<PagedAttentionOp>>(*ctx);

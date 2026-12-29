@@ -14,12 +14,13 @@
 #include <cstdio>
 #include <hip/hip_runtime.h>
 
-int wrap_set_rows(RuntimeState *state, const float *rows, const void *indices,
-                  const void *destination, void *output, int64_t tokens,
-                  int64_t width, int64_t capacity, int64_t state_bytes,
-                  int64_t index_bytes, const float *cos, const float *sin,
-                  const float *norm, int64_t norm_width, float epsilon,
-                  int64_t interleaved, int64_t rope_heads, int64_t rotary_dim) {
+static int setRows(RuntimeState *state, const void *rows, const void *indices,
+                   const void *destination, void *output, int64_t tokens,
+                   int64_t width, int64_t capacity, int64_t state_bytes,
+                   int64_t index_bytes, const float *cos, const float *sin,
+                   const float *norm, int64_t norm_width, float epsilon,
+                   int64_t interleaved, int64_t rope_heads, int64_t rotary_dim,
+                   bool rows_f16) {
   const auto finish = [&](int status) {
     if (status != 0 && state)
       hipdnn_ep_state_set_error_flag(state, status);
@@ -52,10 +53,41 @@ int wrap_set_rows(RuntimeState *state, const float *rows, const void *indices,
     std::fprintf(stderr, "wrap_set_rows: null rows or indices\n");
     return finish(-1);
   }
+  if (rows_f16)
+    return finish(hip_ggml_set_rows_f16(
+        stream, rows, indices, static_cast<int>(index_bytes), cos, sin, norm,
+        norm_width, epsilon, output, static_cast<int>(state_bytes), tokens,
+        width, capacity, static_cast<int>(interleaved), rope_heads,
+        rotary_dim));
   return finish(hip_ggml_set_rows(
-      stream, rows, indices, static_cast<int>(index_bytes), cos, sin, norm,
-      norm_width, epsilon, output, static_cast<int>(state_bytes), tokens, width,
-      capacity, static_cast<int>(interleaved), rope_heads, rotary_dim));
+      stream, static_cast<const float *>(rows), indices,
+      static_cast<int>(index_bytes), cos, sin, norm, norm_width, epsilon,
+      output, static_cast<int>(state_bytes), tokens, width, capacity,
+      static_cast<int>(interleaved), rope_heads, rotary_dim));
+}
+
+int wrap_set_rows(RuntimeState *state, const float *rows, const void *indices,
+                  const void *destination, void *output, int64_t tokens,
+                  int64_t width, int64_t capacity, int64_t state_bytes,
+                  int64_t index_bytes, const float *cos, const float *sin,
+                  const float *norm, int64_t norm_width, float epsilon,
+                  int64_t interleaved, int64_t rope_heads, int64_t rotary_dim) {
+  return setRows(state, rows, indices, destination, output, tokens, width,
+                 capacity, state_bytes, index_bytes, cos, sin, norm, norm_width,
+                 epsilon, interleaved, rope_heads, rotary_dim, false);
+}
+
+int wrap_set_rows_f16(RuntimeState *state, const void *rows,
+                      const void *indices, const void *destination,
+                      void *output, int64_t tokens, int64_t width,
+                      int64_t capacity, int64_t state_bytes,
+                      int64_t index_bytes, const float *cos, const float *sin,
+                      const float *norm, int64_t norm_width, float epsilon,
+                      int64_t interleaved, int64_t rope_heads,
+                      int64_t rotary_dim) {
+  return setRows(state, rows, indices, destination, output, tokens, width,
+                 capacity, state_bytes, index_bytes, cos, sin, norm, norm_width,
+                 epsilon, interleaved, rope_heads, rotary_dim, true);
 }
 
 int wrap_head_norm_rope(RuntimeState *state, const float *rows, float *output,

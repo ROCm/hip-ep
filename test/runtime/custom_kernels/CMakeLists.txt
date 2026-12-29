@@ -54,6 +54,7 @@ foreach(arch IN ITEMS gfx1151 gfx11-generic)
       quantize_q8_1_prologue_test.hip
       row_program_test.hip
       set_rows_test.hip
+      scale_test.hip
       moe_route_test.hip
       skip_rms_norm_q8_1_test.hip
       ssm_conv_ggml_test.hip

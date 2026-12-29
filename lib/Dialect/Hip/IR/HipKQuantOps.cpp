@@ -293,6 +293,7 @@ DEFINE_DPS_METHODS(KQuantMulMatIdWeightedSumQ8_1Op, getOutputMutable)
 DEFINE_DPS_METHODS(GatedDeltaNetGgmlOp, getOutputMutable)
 DEFINE_DPS_METHODS(GatedDeltaNetGgmlCacheOp, getOutputsMutable)
 DEFINE_DPS_METHODS(SsmConvGgmlCacheOp, getOutputsMutable)
+DEFINE_DPS_METHODS(ScaleOp, getOutputMutable)
 DEFINE_DPS_METHODS(SetRowsOp, getOutputMutable)
 DEFINE_DPS_METHODS(HeadNormRopeOp, getOutputMutable)
 DEFINE_DPS_METHODS(GatedDeltaNetGgmlPackedOp, getOutputsMutable)
@@ -1416,6 +1417,26 @@ static LogicalResult verifyHeadTransform(Operation *op, int64_t width,
   return success();
 }
 
+LogicalResult ScaleOp::verify() {
+  if (failed(verifyDpsMode(*this)))
+    return failure();
+  auto inputType = cast<ShapedType>(getInput().getType());
+  auto outputType = cast<ShapedType>(getOutput().getType());
+  Type element = inputType.getElementType();
+  if (!(element.isF16() || element.isF32()) ||
+      outputType.getElementType() != element ||
+      failed(mlir::verifyCompatibleShape(inputType.getShape(),
+                                         outputType.getShape())))
+    return emitOpError("requires matching f16 or f32 input and output shapes");
+  if (!hasIdentityMemRefLayout(getInput()) ||
+      !hasIdentityMemRefLayout(getOutput()))
+    return emitOpError("requires identity-layout memrefs");
+  if (!std::isfinite(getScale().convertToFloat()) ||
+      !std::isfinite(getBias().convertToFloat()))
+    return emitOpError("requires finite F32 scale and bias");
+  return success();
+}
+
 LogicalResult SetRowsOp::verify() {
   if (failed(verifyDpsMode(*this)))
     return failure();
@@ -1426,14 +1447,17 @@ LogicalResult SetRowsOp::verify() {
   auto destinationType = cast<ShapedType>(getDestination().getType());
   auto outputType = cast<ShapedType>(getOutput().getType());
   const Type stateType = outputType.getElementType();
-  if (!rowsType.getElementType().isF32() || rowsType.getRank() != 2 ||
-      outputType.getRank() != 2 || destinationType.getRank() != 2 ||
+  if (!(rowsType.getElementType().isF32() ||
+        rowsType.getElementType().isF16()) ||
+      rowsType.getRank() != 2 || outputType.getRank() != 2 ||
+      destinationType.getRank() != 2 ||
       !(stateType.isF16() || stateType.isF32()) ||
       destinationType.getElementType() != stateType ||
       failed(mlir::verifyCompatibleShape(destinationType.getShape(),
                                          outputType.getShape())))
-    return emitOpError("requires F32 rows [T, W] written into an f16 or f32 "
-                       "state [C, W] of the destination's type");
+    return emitOpError(
+        "requires F32 or F16 rows [T, W] written into an f16 or f32 "
+        "state [C, W] of the destination's type");
   if (rowsType.isDynamicDim(1) || outputType.isDynamicDim(1) ||
       rowsType.getDimSize(1) != outputType.getDimSize(1))
     return emitOpError("requires the rows' static width to be the state's");

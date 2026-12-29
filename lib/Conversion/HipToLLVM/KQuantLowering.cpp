@@ -828,7 +828,8 @@ struct SetRowsOpLowering : public ConvertOpToLLVMPattern<SetRowsOp> {
     auto outputType = cast<MemRefType>(op.getOutput().getType());
     auto indicesType = cast<MemRefType>(op.getIndices().getType());
     return callWrapper(
-        op, kWrapSetRows, adaptor.getCtx(),
+        op, rowsType.getElementType().isF16() ? kWrapSetRowsF16 : kWrapSetRows,
+        adaptor.getCtx(),
         {adaptor.getRows(), adaptor.getIndices(), adaptor.getDestination(),
          adaptor.getOutput()},
         {getMemRefDimSize(rowsType, 0, adaptor.getRows(), rewriter, loc),
