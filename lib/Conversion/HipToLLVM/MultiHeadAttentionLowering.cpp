@@ -7,6 +7,7 @@
 
 #include <algorithm>
 #include <array>
+#include <tuple>
 
 namespace mlir {
 namespace hip {
@@ -40,20 +41,25 @@ struct MultiHeadAttentionOpLowering
       return op.emitOpError("bf16 is not supported: the runtime would "
                             "reinterpret it as f16");
 
-    // The runtime reads key and value as [B, seq_kv, hidden]. A rank-4 BNSH or
-    // rank-5 packed layout would take its dims from the wrong axes, so refuse
-    // it here rather than run on misread extents.
-    std::array<std::pair<Value, StringRef>, 3> rank3Operands = {
-        {{op.getKey(), "key"},
-         {op.getValue(), "value"},
-         {op.getOutput(), "output"}}};
-    for (auto [operand, name] : rank3Operands) {
+    // The runtime reads key and value as [B, seq_kv, hidden], or as
+    // [B, N, seq_kv, head_size] next to a rank-4 [B, N, seq_q, head_size]
+    // query. Any other layout would take its dims from the wrong axes, so
+    // refuse it here rather than run on misread extents.
+    const bool headsMajor =
+        cast<MemRefType>(op.getQuery().getType()).getRank() == 4;
+    std::array<std::tuple<Value, StringRef, bool>, 3> checkedOperands = {
+        {{op.getKey(), "key", headsMajor},
+         {op.getValue(), "value", headsMajor},
+         {op.getOutput(), "output", false}}};
+    for (auto [operand, name, perHead] : checkedOperands) {
       if (!operand)
         continue;
       int64_t rank = cast<MemRefType>(operand.getType()).getRank();
-      if (rank != 3)
-        return op.emitOpError()
-               << name << " must be rank-3 [B, S, hidden], got rank " << rank;
+      if (rank != (perHead ? 4 : 3))
+        return op.emitOpError() << name << " must be "
+                                << (perHead ? "rank-4 [B, N, S, head_size]"
+                                            : "rank-3 [B, S, hidden]")
+                                << ", got rank " << rank;
     }
 
     // The runtime is told one element size, and its kernels read every float
@@ -149,10 +155,12 @@ struct MultiHeadAttentionOpLowering
     Value scale = createF32Const(op.getScale().convertToFloat());
     Value unidirectional = createI64Const(op.getUnidirectional());
 
-    // === Shape info from query: [batch, seq_q, hidden] (standard) or
+    // === Shape info from query: [batch, seq_q, hidden] (standard),
+    //                            [batch, num_heads, seq_q, head_size]
+    //                            (heads-major) or
     //                            [batch, seq_kv, num_heads, 3, head_size]
     //                            (packed QKV).
-    // Runtime distinguishes by query rank (3 vs 5) and key/value presence.
+    // Runtime distinguishes by query rank (3, 4 or 5) and key/value presence.
     auto queryType = cast<MemRefType>(op.getQuery().getType());
     int64_t queryRank = queryType.getRank();
 
@@ -160,59 +168,7 @@ struct MultiHeadAttentionOpLowering
     Value batchSize = getMemRefDimSize(queryType, /*dimIdx=*/0,
                                        adaptor.getQuery(), rewriter, loc);
 
-    // Sequence length of query = query dim 1.
-    Value seqLenQ = getMemRefDimSize(queryType, /*dimIdx=*/1,
-                                     adaptor.getQuery(), rewriter, loc);
-
-    // Hidden / packed-QKV-related fields are extracted from the right dim.
-    // Rank 3 standard: query[..., 2] = hidden_size.
-    // Rank 5 packed:  query[..., 2] = num_heads, [..., 4] = head_size,
-    //                                 hidden_size = num_heads * head_size.
-    Value queryHidden;
-    if (queryRank >= 3) {
-      queryHidden = getMemRefDimSize(queryType, /*dimIdx=*/2,
-                                     adaptor.getQuery(), rewriter, loc);
-    } else {
-      queryHidden = createI64Const(0);
-    }
-
-    // head_size derivation:
-    //   * packed QKV (rank 5): head_size = query.shape[-1] (dim 4)
-    //   * standard (rank 3, separate K/V): head_size = hidden / num_heads
-    //   * else (rank 3, packed QKV in hidden): head_size = hidden / (3*H)
-    // We compute this in runtime via num_heads + hidden_size to keep static
-    // and dynamic shape paths uniform; the runtime stub today only needs the
-    // raw values forwarded.
-    Value headSize;
-    bool packedQkvRank5 = (queryRank == 5);
-    if (packedQkvRank5) {
-      headSize = getMemRefDimSize(queryType, /*dimIdx=*/4, adaptor.getQuery(),
-                                  rewriter, loc);
-    } else {
-      // Sentinel 0 -- runtime derives head_size from hidden / num_heads.
-      headSize = createI64Const(0);
-    }
-
-    // KV sequence length: if key memref is present and rank-3
-    // [B, seq_kv, hidden], use key.shape[1]; otherwise fall back to 0
-    // (runtime treats 0 as "self-attention, seq_kv == seq_q"). For past_key
-    // present, runtime adds past_seq.
-    Value seqLenKV;
-    if (op.getKey()) {
-      auto keyType = cast<MemRefType>(op.getKey().getType());
-      if (keyType.getRank() >= 2)
-        seqLenKV = getMemRefDimSize(keyType, /*dimIdx=*/1, adaptor.getKey(),
-                                    rewriter, loc);
-      else
-        seqLenKV = createI64Const(0);
-    } else {
-      seqLenKV = createI64Const(0);
-    }
-
-    // Key [B, seq_kv, hidden], value [B, seq_kv, v_hidden] and output
-    // [B, seq_q, v_hidden] extents (all rank 3, checked above), so the runtime
-    // can match them against the query's batch, sequence and hidden and the
-    // key's sequence. 0 when absent.
+    // Dim of an operand; 0 when it is absent.
     auto dimOrZero = [&](Value operand, Value adapted,
                          int64_t dimIdx) -> Value {
       if (!operand)
@@ -220,11 +176,60 @@ struct MultiHeadAttentionOpLowering
       return getMemRefDimSize(cast<MemRefType>(operand.getType()), dimIdx,
                               adapted, rewriter, loc);
     };
+    // Hidden size of a query, key or value: dim 2, or num_heads * head_size of
+    // a heads-major one.
+    auto hiddenOrZero = [&](Value operand, Value adapted) -> Value {
+      if (!operand || !headsMajor)
+        return dimOrZero(operand, adapted, 2);
+      return LLVM::MulOp::create(rewriter, loc, dimOrZero(operand, adapted, 1),
+                                 dimOrZero(operand, adapted, 3));
+    };
+    const int64_t seqDim = headsMajor ? 2 : 1;
+
+    // Sequence length of query = query dim 1, or dim 2 heads-major.
+    Value seqLenQ = dimOrZero(op.getQuery(), adaptor.getQuery(), seqDim);
+
+    // Hidden / packed-QKV-related fields are extracted from the right dim.
+    // Rank 3 standard: query[..., 2] = hidden_size.
+    // Rank 4 heads-major: hidden_size = query[1] * query[3].
+    // Rank 5 packed:  query[..., 2] = num_heads, [..., 4] = head_size,
+    //                                 hidden_size = num_heads * head_size.
+    Value queryHidden;
+    if (queryRank >= 3) {
+      queryHidden = hiddenOrZero(op.getQuery(), adaptor.getQuery());
+    } else {
+      queryHidden = createI64Const(0);
+    }
+
+    // head_size derivation:
+    //   * packed QKV (rank 5) and heads-major (rank 4): head_size =
+    //     query.shape[-1]
+    //   * standard (rank 3, separate K/V): head_size = hidden / num_heads
+    //   * else (rank 3, packed QKV in hidden): head_size = hidden / (3*H)
+    // We compute this in runtime via num_heads + hidden_size to keep static
+    // and dynamic shape paths uniform; the runtime stub today only needs the
+    // raw values forwarded.
+    Value headSize;
+    if (queryRank == 4 || queryRank == 5) {
+      headSize = dimOrZero(op.getQuery(), adaptor.getQuery(), queryRank - 1);
+    } else {
+      // Sentinel 0 -- runtime derives head_size from hidden / num_heads.
+      headSize = createI64Const(0);
+    }
+
+    // KV sequence length from key, or 0 without one (the runtime treats 0 as
+    // "self-attention, seq_kv == seq_q"). For past_key present, runtime adds
+    // past_seq.
+    Value seqLenKV = dimOrZero(op.getKey(), adaptor.getKey(), seqDim);
+
+    // Key, value and output [B, seq_q, v_hidden] extents (ranks checked
+    // above), so the runtime can match them against the query's batch,
+    // sequence and hidden and the key's sequence. 0 when absent.
     Value keyBatch = dimOrZero(op.getKey(), adaptor.getKey(), 0);
-    Value keyHidden = dimOrZero(op.getKey(), adaptor.getKey(), 2);
+    Value keyHidden = hiddenOrZero(op.getKey(), adaptor.getKey());
     Value valueBatch = dimOrZero(op.getValue(), adaptor.getValue(), 0);
-    Value valueSeqLen = dimOrZero(op.getValue(), adaptor.getValue(), 1);
-    Value vHidden = dimOrZero(op.getValue(), adaptor.getValue(), 2);
+    Value valueSeqLen = dimOrZero(op.getValue(), adaptor.getValue(), seqDim);
+    Value vHidden = hiddenOrZero(op.getValue(), adaptor.getValue());
     Value outputBatch = dimOrZero(op.getOutput(), adaptor.getOutput(), 0);
     Value outputSeqLen = dimOrZero(op.getOutput(), adaptor.getOutput(), 1);
     Value outputHidden = dimOrZero(op.getOutput(), adaptor.getOutput(), 2);

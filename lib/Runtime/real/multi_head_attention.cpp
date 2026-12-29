@@ -381,12 +381,21 @@ static int multi_head_attention_impl(
             (long long)element_size_bytes);
     return -1;
   }
-  if (query_rank != 3) {
+  // Rank 4: Q, K and V are all [B, N, S, H]. The output is [B, Sq, N*H] either
+  // way.
+  const bool heads_major = query_rank == 4;
+  if (query_rank != 3 && !heads_major) {
     fprintf(stderr,
-            "error: [multi_head_attention] only rank-3 query [B,S,N*H] is "
-            "supported (got rank=%lld - packed QKV / BSN3H not yet "
-            "implemented)\n",
+            "error: [multi_head_attention] only a rank-3 query [B,S,N*H] or "
+            "rank-4 Q/K/V [B,N,S,H] is supported (got rank=%lld - packed QKV "
+            "/ BSN3H not yet implemented)\n",
             (long long)query_rank);
+    return -1;
+  }
+  if (heads_major && (bias || bias_len != 0 || row_ids || col_ids)) {
+    fprintf(stderr,
+            "error: [multi_head_attention] rank-4 Q/K/V [B,N,S,H] take no "
+            "projection bias and no id mask\n");
     return -1;
   }
   if (!key || !value) {
@@ -692,7 +701,34 @@ static int multi_head_attention_impl(
     value = value_in;
     return add_bias(ws_base);
   };
-  if (bsnd_ok || prefill_ok) {
+  if (heads_major) {
+    // Q, K and V are per head already, and the BSND kernel reads all three in
+    // place. A call it would decline takes the decomposed path, which works on
+    // this layout.
+    if (bsnd_ok && bsnd_kv_in_place_ok) {
+      OP_ROCTX_MARK("hip_ep.op.multi_head_attention.attn.flash_bnsd");
+      const int rc = hip_mha_flash_prefill_bnsd(
+          stream, query, key, value, output, static_cast<int>(B),
+          static_cast<int>(N), static_cast<int>(Sq), static_cast<int>(Skv),
+          static_cast<int>(H), scale);
+      if (rc == 0) {
+        RUNTIME_DEBUG_LOG(
+            "[multi_head_attention] flash BNSD (Q/K/V per head): B=%lld "
+            "N=%lld Sq=%lld Skv=%lld H=%lld scale=%.6f\n",
+            (long long)B, (long long)N, (long long)Sq, (long long)Skv,
+            (long long)H, (double)scale);
+        return 0;
+      }
+      if (rc < 0) {
+        fprintf(stderr,
+                "error: [multi_head_attention] BNSD flash kernel failed "
+                "(rc=%d): B=%lld N=%lld Sq=%lld Skv=%lld H=%lld\n",
+                rc, (long long)B, (long long)N, (long long)Sq, (long long)Skv,
+                (long long)H);
+        return rc;
+      }
+    }
+  } else if (bsnd_ok || prefill_ok) {
     // Q, K, V and O are all BSND here. The BSND kernel reads Q and writes O in
     // place and takes K/V either in place or transposed to BNSD.
     //
@@ -870,8 +906,9 @@ static int multi_head_attention_impl(
   // When a transpose is skipped, the source memref is BSHD [B,1,N,H] which is
   // bit-identical to BNSH [B,N,1,H] (different logical reshape, same memory
   // order), so we can point straight at the input buffer instead of copying.
-  const bool need_q_trans = (Sq > 1);
-  const bool need_kv_trans = (Skv > 1);
+  // Rank-4 Q/K/V are BNSH to begin with; only O is transposed for them.
+  const bool need_q_trans = (Sq > 1) && !heads_major;
+  const bool need_kv_trans = (Skv > 1) && !heads_major;
   const bool need_o_trans = (Sq > 1);
   const size_t sz_q_bnsh = need_q_trans ? align_up(B * N * Sq * H * 2) : 0;
   const size_t sz_k_bnsh = need_kv_trans ? align_up(B * N * Skv * H * 2) : 0;

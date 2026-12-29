@@ -6255,6 +6255,12 @@ def Hip_MultiHeadAttentionOp : Hip_DpsOp_AutoReify<"multi_head_attention", [Attr
     Inputs (1-10, MS spec order):
       1. query                 (required, T) - either:
                                   * (batch, seq_q, hidden)         standard
+                                  * (batch, num_heads, seq_q, head_size)
+                                    heads-major: key and value are
+                                    (batch, num_heads, seq_kv, head_size) too
+                                    and no other input is given (not in the
+                                    MS spec; produced by the decomposed
+                                    attention fusion)
                                   * (batch, seq_kv, num_heads, 3, head_size)
                                                                    packed QKV
       2. key                   (optional, T) - either:

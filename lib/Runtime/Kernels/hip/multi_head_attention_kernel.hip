@@ -689,7 +689,7 @@ mha_flash_bsnd_kernel(const _Float16 *__restrict__ Q,
                       const _Float16 *__restrict__ K,
                       const _Float16 *__restrict__ V,
                       _Float16 *__restrict__ O, int N, int sq, int skv, int d,
-                      float scale_log2, int kvBnsd) {
+                      float scale_log2, int qBnsd, int kvBnsd) {
   constexpr int kTile = 16;
   constexpr int D_TILES = D_PAD / kTile;
   constexpr int S_TILES = BKV / kTile;
@@ -727,9 +727,13 @@ mha_flash_bsnd_kernel(const _Float16 *__restrict__ Q,
 
   const int q = (blockIdx.x * NW + wave) * kTile + col;
   const bool qValid = q < sq;
+  // Q is [B, sq, N, d] like O, or [B, N, sq, d] like per-head K/V. A lane reads
+  // its one query here and nowhere else.
+  const size_t qPos = qValid ? q : 0;
   const _Float16 *qRow =
-      Q + (static_cast<size_t>(batch) * sq + (qValid ? q : 0)) * rowStride +
-      head * d;
+      qBnsd ? Q + ((static_cast<size_t>(batch) * N + head) * sq + qPos) * d
+            : Q + (static_cast<size_t>(batch) * sq + qPos) * rowStride +
+                  head * d;
 
   // Q^T as the B operand of S^T = K Q^T: column = this lane's query.
   half16_t Qf[D_TILES];
@@ -916,33 +920,39 @@ mha_flash_bsnd_kernel(const _Float16 *__restrict__ Q,
     }
 }
 
+// The suffix of the entry point that takes these layouts.
+const char *mhaLayoutName(int qBnsd, int kvBnsd) {
+  return qBnsd ? "bnsd" : kvBnsd ? "bsnd_kv" : "bsnd";
+}
+
 template <int D_PAD, int NW, int BKV>
 int launchMhaBsnd(hipStream_t stream, const _Float16 *q, const _Float16 *k,
                   const _Float16 *v, _Float16 *o, int B, int N, int sq, int skv,
-                  int d, float scale, int kvBnsd) {
+                  int d, float scale, int qBnsd, int kvBnsd) {
   constexpr float kLog2eF = 1.4426950408889634f;
   const dim3 grid((sq + NW * 16 - 1) / (NW * 16), N, B);
   (void)hipGetLastError();
   mha_flash_bsnd_kernel<D_PAD, NW, BKV><<<grid, NW * 32, 0, stream>>>(
-      q, k, v, o, N, sq, skv, d, scale * kLog2eF, kvBnsd);
+      q, k, v, o, N, sq, skv, d, scale * kLog2eF, qBnsd, kvBnsd);
   // -1, not the hipError_t: callers take every positive return as a decline
   // (hipErrorInvalidValue is 1) and would fall back to the transposing path.
   const hipError_t err = hipGetLastError();
   if (err != hipSuccess) {
     fprintf(stderr,
-            "error: [hip_mha_flash_prefill_bsnd%s] kernel launch failed (%s): "
+            "error: [hip_mha_flash_prefill_%s] kernel launch failed (%s): "
             "D_PAD=%d B=%d N=%d sq=%d skv=%d d=%d\n",
-            kvBnsd ? "_kv" : "", hipGetErrorString(err), D_PAD, B, N, sq, skv,
-            d);
+            mhaLayoutName(qBnsd, kvBnsd), hipGetErrorString(err), D_PAD, B, N,
+            sq, skv, d);
     return -1;
   }
   return 0;
 }
 
-// Both entry points: kvBnsd is 0 for K/V [B,skv,N,d], 1 for [B,N,skv,d].
+// Every entry point: qBnsd is 0 for Q [B,sq,N,d] and 1 for [B,N,sq,d], kvBnsd
+// likewise for K/V [B,skv,N,d] and [B,N,skv,d].
 int mhaFlashBsnd(void *stream, const void *Q, const void *K, const void *V,
                  void *O, int B, int N, int sq, int skv, int d, float scale,
-                 int kvBnsd) {
+                 int qBnsd, int kvBnsd) {
   auto aligned16 = [](const void *p) {
     return (reinterpret_cast<uintptr_t>(p) & 15u) == 0;
   };
@@ -951,9 +961,9 @@ int mhaFlashBsnd(void *stream, const void *Q, const void *K, const void *V,
     return 0;
   if (!Q || !K || !V || !O) {
     fprintf(stderr,
-            "error: [hip_mha_flash_prefill_bsnd%s] null argument: Q=%p K=%p "
+            "error: [hip_mha_flash_prefill_%s] null argument: Q=%p K=%p "
             "V=%p O=%p (B=%d N=%d sq=%d skv=%d d=%d)\n",
-            kvBnsd ? "_kv" : "", Q, K, V, O, B, N, sq, skv, d);
+            mhaLayoutName(qBnsd, kvBnsd), Q, K, V, O, B, N, sq, skv, d);
     return -1;
   }
   // The online softmax needs scale > 0.
@@ -971,21 +981,21 @@ int mhaFlashBsnd(void *stream, const void *Q, const void *K, const void *V,
   // longer fits in registers.
   const bool shortKeys = skv <= 128;
   if (d_pad <= 16)
-    return shortKeys ? launchMhaBsnd<16, 4, 32>(s, q, k, v, o, B, N, sq, skv, d, scale, kvBnsd)
-                     : launchMhaBsnd<16, 4, 64>(s, q, k, v, o, B, N, sq, skv, d, scale, kvBnsd);
+    return shortKeys ? launchMhaBsnd<16, 4, 32>(s, q, k, v, o, B, N, sq, skv, d, scale, qBnsd, kvBnsd)
+                     : launchMhaBsnd<16, 4, 64>(s, q, k, v, o, B, N, sq, skv, d, scale, qBnsd, kvBnsd);
   if (d_pad <= 32)
-    return shortKeys ? launchMhaBsnd<32, 4, 32>(s, q, k, v, o, B, N, sq, skv, d, scale, kvBnsd)
-                     : launchMhaBsnd<32, 4, 64>(s, q, k, v, o, B, N, sq, skv, d, scale, kvBnsd);
+    return shortKeys ? launchMhaBsnd<32, 4, 32>(s, q, k, v, o, B, N, sq, skv, d, scale, qBnsd, kvBnsd)
+                     : launchMhaBsnd<32, 4, 64>(s, q, k, v, o, B, N, sq, skv, d, scale, qBnsd, kvBnsd);
   if (d_pad <= 48)
-    return shortKeys ? launchMhaBsnd<48, 4, 32>(s, q, k, v, o, B, N, sq, skv, d, scale, kvBnsd)
-                     : launchMhaBsnd<48, 4, 64>(s, q, k, v, o, B, N, sq, skv, d, scale, kvBnsd);
+    return shortKeys ? launchMhaBsnd<48, 4, 32>(s, q, k, v, o, B, N, sq, skv, d, scale, qBnsd, kvBnsd)
+                     : launchMhaBsnd<48, 4, 64>(s, q, k, v, o, B, N, sq, skv, d, scale, qBnsd, kvBnsd);
   if (d_pad <= 64)
-    return shortKeys ? launchMhaBsnd<64, 4, 32>(s, q, k, v, o, B, N, sq, skv, d, scale, kvBnsd)
-                     : launchMhaBsnd<64, 4, 64>(s, q, k, v, o, B, N, sq, skv, d, scale, kvBnsd);
-  if (d_pad <= 80) return launchMhaBsnd<80, 4, 32>(s, q, k, v, o, B, N, sq, skv, d, scale, kvBnsd);
-  if (d_pad <= 96) return launchMhaBsnd<96, 4, 32>(s, q, k, v, o, B, N, sq, skv, d, scale, kvBnsd);
-  if (d_pad <= 128) return launchMhaBsnd<128, 4, 32>(s, q, k, v, o, B, N, sq, skv, d, scale, kvBnsd);
-  return launchMhaBsnd<160, 8, 32>(s, q, k, v, o, B, N, sq, skv, d, scale, kvBnsd);
+    return shortKeys ? launchMhaBsnd<64, 4, 32>(s, q, k, v, o, B, N, sq, skv, d, scale, qBnsd, kvBnsd)
+                     : launchMhaBsnd<64, 4, 64>(s, q, k, v, o, B, N, sq, skv, d, scale, qBnsd, kvBnsd);
+  if (d_pad <= 80) return launchMhaBsnd<80, 4, 32>(s, q, k, v, o, B, N, sq, skv, d, scale, qBnsd, kvBnsd);
+  if (d_pad <= 96) return launchMhaBsnd<96, 4, 32>(s, q, k, v, o, B, N, sq, skv, d, scale, qBnsd, kvBnsd);
+  if (d_pad <= 128) return launchMhaBsnd<128, 4, 32>(s, q, k, v, o, B, N, sq, skv, d, scale, qBnsd, kvBnsd);
+  return launchMhaBsnd<160, 8, 32>(s, q, k, v, o, B, N, sq, skv, d, scale, qBnsd, kvBnsd);
 }
 
 } // namespace
@@ -999,7 +1009,7 @@ extern "C" int hip_mha_flash_prefill_bsnd(void *stream, const void *Q,
                                           const void *K, const void *V, void *O,
                                           int B, int N, int sq, int skv, int d,
                                           float scale) {
-  return mhaFlashBsnd(stream, Q, K, V, O, B, N, sq, skv, d, scale, 0);
+  return mhaFlashBsnd(stream, Q, K, V, O, B, N, sq, skv, d, scale, 0, 0);
 }
 
 // The same kernel on K/V transposed to [B,N,skv,d], the layout
@@ -1010,7 +1020,17 @@ extern "C" int hip_mha_flash_prefill_bsnd_kv(void *stream, const void *Q,
                                              const void *K, const void *V,
                                              void *O, int B, int N, int sq,
                                              int skv, int d, float scale) {
-  return mhaFlashBsnd(stream, Q, K, V, O, B, N, sq, skv, d, scale, 1);
+  return mhaFlashBsnd(stream, Q, K, V, O, B, N, sq, skv, d, scale, 0, 1);
+}
+
+// The same kernel on Q, K and V all [B,N,S,d]; O stays [B,sq,N,d]. For
+// attention whose graph works on per-head tensors, so nothing is transposed.
+// Same return values.
+extern "C" int hip_mha_flash_prefill_bnsd(void *stream, const void *Q,
+                                          const void *K, const void *V, void *O,
+                                          int B, int N, int sq, int skv, int d,
+                                          float scale) {
+  return mhaFlashBsnd(stream, Q, K, V, O, B, N, sq, skv, d, scale, 1, 1);
 }
 
 namespace {
