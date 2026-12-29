@@ -36,6 +36,11 @@
 //     normalized first (`squeeze_negative_and_multiple`,
 //     `squeeze_duplicate_axes`). A Slice whose bounds are not
 //     constants stays unranked (`slice_runtime_bounds_stays_unranked`).
+//   - HardSigmoid keeps its input shape, so the Mul that gates a ranked
+//     value with it is ranked too (`hard_sigmoid_gate`). A global pool keeps
+//     N and C over unit spatial dims (`global_pool_unit_spatial`). Gemm is
+//     rows of A by columns of B after the transposes, and stays unranked
+//     when A is (`gemm_rows_and_columns`, `gemm_unranked_a_stays_unranked`).
 
 // -----------------------------------------------------------------------
 // Forward Concat rule: Concat((1x?x1152, ?x?x?), axis=1) -> 1x?x1152.
@@ -543,4 +548,62 @@ func.func @clip_and_where(%x: tensor<?x4xf32>, %c: tensor<?x1xi1>,
   %y = "onnx.Clip"(%x, %none, %none) : (tensor<?x4xf32>, none, none) -> tensor<*xf32>
   %w = "onnx.Where"(%c, %a, %b) : (tensor<?x1xi1>, tensor<1x4xf32>, tensor<f32>) -> tensor<*xf32>
   return %y, %w : tensor<*xf32>, tensor<*xf32>
+}
+
+// HardSigmoid keeps the input shape. Without that, the Mul gating %x with it
+// has one unranked operand and loses the rank for everything after it.
+// CHECK-LABEL: func.func @hard_sigmoid_gate
+// CHECK:         "onnx.HardSigmoid"{{.*}} -> tensor<?x16x63x112xf32>
+// CHECK:         "onnx.Mul"{{.*}} -> tensor<?x16x63x112xf32>
+func.func @hard_sigmoid_gate(%x: tensor<?x16x63x112xf32>) -> tensor<*xf32> {
+  %g = "onnx.HardSigmoid"(%x) {alpha = 0.166666672 : f32, beta = 5.000000e-01 : f32}
+      : (tensor<?x16x63x112xf32>) -> tensor<*xf32>
+  %y = "onnx.Mul"(%x, %g) : (tensor<?x16x63x112xf32>, tensor<*xf32>) -> tensor<*xf32>
+  return %y : tensor<*xf32>
+}
+
+// A global pool keeps N and C and reduces every spatial dim to 1, for any
+// number of spatial dims.
+// CHECK-LABEL: func.func @global_pool_unit_spatial
+// CHECK:         "onnx.GlobalAveragePool"{{.*}} -> tensor<?x16x1x1xf32>
+// CHECK:         "onnx.GlobalMaxPool"{{.*}} -> tensor<2x?x1x1x1xf32>
+// CHECK:         "onnx.GlobalLpPool"{{.*}} -> tensor<?x16x1x1xf32>
+func.func @global_pool_unit_spatial(%x: tensor<?x16x63x112xf32>,
+                                    %v: tensor<2x?x4x5x6xf32>)
+    -> (tensor<*xf32>, tensor<*xf32>, tensor<*xf32>) {
+  %a = "onnx.GlobalAveragePool"(%x) : (tensor<?x16x63x112xf32>) -> tensor<*xf32>
+  %m = "onnx.GlobalMaxPool"(%v) : (tensor<2x?x4x5x6xf32>) -> tensor<*xf32>
+  %l = "onnx.GlobalLpPool"(%x) {p = 2 : si64} : (tensor<?x16x63x112xf32>) -> tensor<*xf32>
+  return %a, %m, %l : tensor<*xf32>, tensor<*xf32>, tensor<*xf32>
+}
+
+// Gemm is [rows(A'), columns(B')]: transB reads the columns from B's first
+// dim, transA reads the rows from A's second dim, and C fixes nothing.
+// CHECK-LABEL: func.func @gemm_rows_and_columns
+// CHECK:         "onnx.Gemm"{{.*}}transB = 1{{.*}} -> tensor<?x3xf32>
+// CHECK:         "onnx.Gemm"{{.*}}transA = 1{{.*}} -> tensor<?x3xf32>
+// CHECK:         "onnx.Gemm"{{.*}} -> tensor<?x576xf32>
+func.func @gemm_rows_and_columns(%a: tensor<?x576xf32>, %w: tensor<3x576xf32>,
+                                 %bias: tensor<3xf32>, %t: tensor<576x?xf32>,
+                                 %wt: tensor<576x3xf32>, %s: tensor<576x576xf32>)
+    -> (tensor<*xf32>, tensor<*xf32>, tensor<*xf32>) {
+  %y0 = "onnx.Gemm"(%a, %w, %bias) {alpha = 1.0 : f32, beta = 1.0 : f32, transB = 1 : si64}
+      : (tensor<?x576xf32>, tensor<3x576xf32>, tensor<3xf32>) -> tensor<*xf32>
+  %y1 = "onnx.Gemm"(%t, %wt, %bias) {transA = 1 : si64}
+      : (tensor<576x?xf32>, tensor<576x3xf32>, tensor<3xf32>) -> tensor<*xf32>
+  %none = "onnx.NoValue"() {value} : () -> none
+  %y2 = "onnx.Gemm"(%a, %s, %none) : (tensor<?x576xf32>, tensor<576x576xf32>, none) -> tensor<*xf32>
+  return %y0, %y1, %y2 : tensor<*xf32>, tensor<*xf32>, tensor<*xf32>
+}
+
+// An unranked A does not say how many rows there are, so the result keeps
+// its unknown rank.
+// CHECK-LABEL: func.func @gemm_unranked_a_stays_unranked
+// CHECK:         "onnx.Gemm"{{.*}} -> tensor<*xf32>
+func.func @gemm_unranked_a_stays_unranked(%a: tensor<*xf32>, %w: tensor<3x576xf32>)
+    -> tensor<*xf32> {
+  %none = "onnx.NoValue"() {value} : () -> none
+  %y = "onnx.Gemm"(%a, %w, %none) {transB = 1 : si64}
+      : (tensor<*xf32>, tensor<3x576xf32>, none) -> tensor<*xf32>
+  return %y : tensor<*xf32>
 }

@@ -41,9 +41,15 @@ struct GemmToHip : public mlir::RewritePattern {
     if (auto attr = op->getAttrOfType<mlir::IntegerAttr>("transB"))
       transB = attr.getValue().getSExtValue();
 
-    mlir::Location loc = op->getLoc();
+    // The output buffer is sized from the result type, so an unranked result
+    // cannot be lowered; hip-infer-loop-body-shapes ranks it beforehand when
+    // A and B are ranked.
     auto resultType =
-        mlir::cast<mlir::RankedTensorType>(op->getResult(0).getType());
+        mlir::dyn_cast<mlir::RankedTensorType>(op->getResult(0).getType());
+    if (!resultType)
+      return rewriter.notifyMatchFailure(op, "expected a ranked tensor result");
+
+    mlir::Location loc = op->getLoc();
     mlir::Value init = createEmptyTensor(rewriter, loc, resultType, inputA);
 
     // hip.gemm

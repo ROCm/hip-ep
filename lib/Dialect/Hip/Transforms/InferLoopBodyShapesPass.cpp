@@ -272,14 +272,20 @@ static bool named(StringRef name, ArrayRef<StringRef> ops) {
 
 static bool preservesShape(StringRef name) {
   static constexpr StringRef kOps[] = {
-      "onnx.Cast",       "onnx.Identity",  "onnx.Sqrt",
-      "onnx.Reciprocal", "onnx.Tanh",      "onnx.Softmax",
-      "onnx.Relu",       "onnx.LeakyRelu", "onnx.Sigmoid",
-      "onnx.Exp",        "onnx.Log",       "onnx.Neg",
-      "onnx.Abs",        "onnx.Erf",       "onnx.Floor",
-      "onnx.Ceil",       "onnx.Round",     "onnx.Not",
-      "onnx.Sign",       "onnx.Clip",      "onnx.ScatterElements",
-      "onnx.BitwiseNot"};
+      "onnx.Cast",       "onnx.Identity",   "onnx.Sqrt",
+      "onnx.Reciprocal", "onnx.Tanh",       "onnx.Softmax",
+      "onnx.Relu",       "onnx.LeakyRelu",  "onnx.Sigmoid",
+      "onnx.Exp",        "onnx.Log",        "onnx.Neg",
+      "onnx.Abs",        "onnx.Erf",        "onnx.Floor",
+      "onnx.Ceil",       "onnx.Round",      "onnx.Not",
+      "onnx.Sign",       "onnx.Clip",       "onnx.ScatterElements",
+      "onnx.BitwiseNot", "onnx.HardSigmoid"};
+  return named(name, kOps);
+}
+
+static bool isGlobalPool(StringRef name) {
+  static constexpr StringRef kOps[] = {
+      "onnx.GlobalAveragePool", "onnx.GlobalMaxPool", "onnx.GlobalLpPool"};
   return named(name, kOps);
 }
 
@@ -472,6 +478,41 @@ static RankedTensorType inferMatMulResult(Operation *op) {
   if (dropCol)
     batch->pop_back();
   return rankedLike(op->getResult(0).getType(), *batch);
+}
+
+/// `onnx.Gemm`. A and B are matrices, each transposed first when its flag is
+/// set, and the result is [rows(A'), columns(B')]. C only broadcasts to that
+/// shape, so it fixes nothing. A of ?x576 against a 3x576 B with transB = 1
+/// is ?x3.
+static RankedTensorType inferGemmResult(Operation *op) {
+  if (op->getNumOperands() < 2 || op->getNumResults() != 1)
+    return {};
+  auto aType = dyn_cast<RankedTensorType>(op->getOperand(0).getType());
+  auto bType = dyn_cast<RankedTensorType>(op->getOperand(1).getType());
+  if (!aType || !bType || aType.getRank() != 2 || bType.getRank() != 2)
+    return {};
+  auto flag = [&](StringRef name) {
+    auto attr = op->getAttrOfType<IntegerAttr>(name);
+    return attr && attr.getValue().getSExtValue() != 0;
+  };
+  int64_t rows = aType.getDimSize(flag("transA") ? 1 : 0);
+  int64_t columns = bType.getDimSize(flag("transB") ? 0 : 1);
+  return rankedLike(op->getResult(0).getType(), {rows, columns});
+}
+
+/// `onnx.GlobalAveragePool`, `onnx.GlobalMaxPool` and `onnx.GlobalLpPool`
+/// pool over every spatial dim: N and C are copied and each spatial extent
+/// is 1. ?x16x63x112 is ?x16x1x1.
+static RankedTensorType inferGlobalPoolResult(Operation *op) {
+  if (op->getNumOperands() < 1 || op->getNumResults() != 1)
+    return {};
+  auto inputType = dyn_cast<RankedTensorType>(op->getOperand(0).getType());
+  if (!inputType || inputType.getRank() < 3)
+    return {};
+  SmallVector<int64_t> shape(inputType.getRank(), 1);
+  shape[0] = inputType.getDimSize(0);
+  shape[1] = inputType.getDimSize(1);
+  return rankedLike(op->getResult(0).getType(), shape);
 }
 
 static RankedTensorType inferReduceResult(Operation *op) {
@@ -1624,6 +1665,8 @@ static LogicalResult inferUnrankedOnnxResults(Operation *op,
     return pushSingle(inferTransposeResult(op));
   if (name == "onnx.MatMul")
     return pushSingle(inferMatMulResult(op));
+  if (name == "onnx.Gemm")
+    return pushSingle(inferGemmResult(op));
   if (name == "onnx.Gather")
     return pushSingle(inferGatherResult(op));
   if (isReduction(name))
@@ -1644,6 +1687,8 @@ static LogicalResult inferUnrankedOnnxResults(Operation *op,
     return pushSingle(inferConvResult(op));
   if (name == "onnx.AveragePool")
     return pushSingle(inferAveragePoolResult(op));
+  if (isGlobalPool(name))
+    return pushSingle(inferGlobalPoolResult(op));
   if (name == "onnx.ConvTranspose")
     return pushSingle(inferConvTransposeResult(op));
   if (name == "onnx.InstanceNormalization" ||

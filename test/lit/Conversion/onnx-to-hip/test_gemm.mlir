@@ -68,6 +68,20 @@ module {
     return %output : tensor<1x5120xf16>
   }
 
+  // --- Case 4: Gemm with an unranked result ---
+  // hip.gemm sizes its output from the result type, so a result whose rank
+  // is unknown is declined and the op is left as onnx.Gemm.
+  func.func @test_gemm_unranked_result(%a: tensor<*xf32>, %b: tensor<3x576xf32>, %c: tensor<3xf32>) -> tensor<*xf32> {
+    // CHECK-LABEL: func.func @test_gemm_unranked_result
+    // CHECK: "onnx.Gemm"
+    // CHECK-NOT: hip.gemm
+
+    %output = "onnx.Gemm"(%a, %b, %c) {transB = 1 : si64} : (tensor<*xf32>, tensor<3x576xf32>, tensor<3xf32>) -> tensor<*xf32>
+
+    return %output : tensor<*xf32>
+  }
+
+  // CHECK-LABEL: func.func @main_graph
   // Dummy entry point required by generateModuleMetadata.
   func.func @main_graph(%arg0: tensor<1x5120xf16>, %arg1: tensor<5120x5120xf16>, %arg2: tensor<5120xf16>) -> tensor<1x5120xf16> {
     return %arg0 : tensor<1x5120xf16>
