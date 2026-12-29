@@ -217,7 +217,7 @@ std::vector<ConvLayoutParams> buildTable() {
   std::vector<ConvLayoutParams> table;
   ConvLayoutParams gfx1151;
   gfx1151.key = "gfx1151";
-  gfx1151.fit = "20261230";
+  gfx1151.fit = "20261230b";
   gfx1151.winogradDefaultOn = true;
   gfx1151.layoutDefaultOn = true;
   // The numeric suites pass with every form on gfx1151. The odd class
