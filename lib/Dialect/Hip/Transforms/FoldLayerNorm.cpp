@@ -815,128 +815,244 @@ struct LayerNormMulFusion : public mlir::OpRewritePattern<mlir::hip::MulOp> {
   }
 };
 
+/// The f32 RMS norm chain x * rsqrt(mean(x * x) + eps) over the last axis.
+struct RmsChain {
+  Value x;
+  double eps;
+  /// The chain's ops in front of the final multiply.
+  llvm::SmallVector<Operation *> ops;
+};
+
+/// The chain that \p mul ends, or nullopt. An L2 norm (a ReduceSum) is not
+/// one. Unlike fuseLayerNorm there is no rank>4 pack handling.
+std::optional<RmsChain> matchRmsChain(mlir::hip::MulOp mul) {
+  Value ctx = mul.getCtx();
+  for (int i = 0; i < 2; ++i) {
+    Value x = i == 0 ? mul.getLhs() : mul.getRhs();
+    Value inv = i == 0 ? mul.getRhs() : mul.getLhs();
+    // (x - mean) * rsqrt(...) is a LayerNorm, which LayerNormMulFusion owns.
+    if (mlir::isa_and_nonnull<mlir::hip::SubOp>(x.getDefiningOp()))
+      continue;
+    auto xType = mlir::dyn_cast<mlir::RankedTensorType>(x.getType());
+    if (!xType || xType.getRank() < 1 || !xType.getElementType().isF32() ||
+        xType.isDynamicDim(xType.getRank() - 1) ||
+        mul->getResult(0).getType() != xType)
+      continue;
+    int64_t rank = xType.getRank();
+
+    llvm::SmallVector<Operation *> chain;
+    llvm::SmallPtrSet<Operation *, 16> seen;
+    Value a = matchInvStd(inv, chain, seen);
+    // A reshape peeled by matchInvStd would need the pack checks
+    // fuseLayerNorm runs; this matcher only takes the unpacked chain.
+    if (!a || llvm::any_of(chain, [](Operation *op) {
+          return mlir::isa<mlir::tensor::CollapseShapeOp,
+                           mlir::tensor::ExpandShapeOp>(op);
+        }))
+      continue;
+    if (llvm::any_of(chain,
+                     [&](Operation *op) { return !sameContext(op, ctx); }))
+      continue;
+
+    auto epsAdd = a.getDefiningOp<mlir::hip::AddOp>();
+    if (!epsAdd || !sameContext(epsAdd, ctx))
+      continue;
+    std::optional<double> eps;
+    Value var;
+    if ((eps = epsilonOf(epsAdd.getLhs())))
+      var = epsAdd.getRhs();
+    else if ((eps = epsilonOf(epsAdd.getRhs())))
+      var = epsAdd.getLhs();
+    else
+      continue;
+
+    Operation *reduceOp = var.getDefiningOp();
+    if (!reduceOp || !sameContext(reduceOp, ctx))
+      continue;
+    Value sq = reduceOp->getOperand(1);
+    if (meanAxis(reduceOp, sq, rank) != rank - 1)
+      continue;
+
+    Operation *sqOp = sq.getDefiningOp();
+    bool isSquare = false;
+    if (auto sqMul = mlir::dyn_cast_or_null<mlir::hip::MulOp>(sqOp))
+      isSquare = sqMul.getLhs() == x && sqMul.getRhs() == x;
+    else if (auto pow = mlir::dyn_cast_or_null<mlir::hip::PowOp>(sqOp))
+      isSquare =
+          pow.getInput() == x && pow.getExponent().convertToDouble() == 2.0;
+    if (!isSquare || !sameContext(sqOp, ctx))
+      continue;
+    keep(chain, seen, epsAdd);
+    keep(chain, seen, reduceOp);
+    keep(chain, seen, sqOp);
+    return RmsChain{x, *eps, std::move(chain)};
+  }
+  return std::nullopt;
+}
+
+/// Erases the ops of a fused chain that became dead, and their destinations
+/// and constants with them.
+void eraseFusedChain(mlir::PatternRewriter &rewriter,
+                     llvm::SmallVectorImpl<Operation *> &chain) {
+  llvm::SmallVector<Operation *> side;
+  llvm::SmallPtrSet<Operation *, 16> seen(chain.begin(), chain.end());
+  for (Operation *op : chain) {
+    if (auto dps = mlir::dyn_cast<mlir::DestinationStyleOpInterface>(op))
+      for (Value init : dps.getDpsInits())
+        if (Operation *def = init.getDefiningOp())
+          keep(side, seen, def);
+    for (Value operand : op->getOperands()) {
+      Operation *def = operand.getDefiningOp();
+      if (def &&
+          (mlir::isa<mlir::hip::ConstantOp, mlir::arith::ConstantOp>(def)))
+        keep(side, seen, def);
+    }
+  }
+  eraseDeadOps(rewriter, chain);
+  eraseDeadOps(rewriter, side);
+}
+
 /// x * rsqrt(mean(x * x) + eps) over the last axis becomes hip.rms_norm
 /// {round_steps} with a scale of ones, which keeps the bits of the separate
 /// ops. Chains whose bits it would not keep stay unfused:
 ///   - f16, where every op rounds to f16;
 ///   - a fully static shape, whose square and mean hip-fuse-reduce-of-product
-///     sums in another order;
+///     sums in another order (RoundedRmsNormFusion takes the ones whose
+///     result is rounded to f16 and scaled);
 ///   - a width that round_steps does not cover.
-/// An L2 norm (a ReduceSum) is not matched either. Unlike fuseLayerNorm there
-/// is no rank>4 pack handling and no affine tail.
 struct RmsNormFusion : public mlir::OpRewritePattern<mlir::hip::MulOp> {
   using OpRewritePattern::OpRewritePattern;
 
   mlir::LogicalResult
   matchAndRewrite(mlir::hip::MulOp mul,
                   mlir::PatternRewriter &rewriter) const override {
+    std::optional<RmsChain> chain = matchRmsChain(mul);
+    if (!chain)
+      return rewriter.notifyMatchFailure(mul, "not x * rsqrt(mean(x * x))");
+    Value x = chain->x;
+    auto xType = mlir::cast<mlir::RankedTensorType>(x.getType());
+    int64_t dim = xType.getDimSize(xType.getRank() - 1);
+    if (xType.hasStaticShape() || dim <= 32 || dim >= 8192)
+      return rewriter.notifyMatchFailure(mul, "round_steps would not keep the "
+                                              "bits of the chain");
+
+    rewriter.setInsertionPoint(mul);
+    auto scaleType = mlir::RankedTensorType::get({dim}, rewriter.getF32Type());
+    Value scaleValue =
+        mlir::hip::ConstantOp::create(
+            rewriter, mul.getLoc(), scaleType,
+            mlir::DenseElementsAttr::get(scaleType, llvm::APFloat(1.0f)))
+            .getResult();
+
+    Value outInit = mul.getOutput();
+    if (outInit.getType() != xType)
+      outInit = mlir::tensor::EmptyOp::create(
+          rewriter, mul.getLoc(),
+          mlir::tensor::getMixedSizes(rewriter, mul.getLoc(), x),
+          xType.getElementType());
+    auto rms = mlir::hip::RmsNormOp::create(
+        rewriter, mul.getLoc(), mul.getCtx(), x, scaleValue, outInit,
+        rewriter.getI64IntegerAttr(-1),
+        rewriter.getF32FloatAttr(static_cast<float>(chain->eps)),
+        rewriter.getI64IntegerAttr(1), rewriter.getUnitAttr());
+
+    for (Operation *op : chain->ops)
+      if (op->getNumResults() == 1)
+        retargetChainShapeQueries(rewriter, op->getResult(0), x);
+    rewriter.replaceOp(mul, rms->getResult(0));
+    eraseFusedChain(rewriter, chain->ops);
+    return mlir::success();
+  }
+};
+
+/// The only reader of \p v besides shape queries, when it is an \p OpTy on
+/// \p ctx.
+template <typename OpTy> OpTy onlyReader(Value v, Value ctx) {
+  auto op = mlir::dyn_cast_or_null<OpTy>(onlyUser(v));
+  return op && op.getCtx() == ctx ? op : OpTy();
+}
+
+/// An f16 tensor normalized in f32, rounded to f16 and then scaled:
+///
+///   %w = hip.cast %x                              f16 -> f32
+///   %d = %w * rsqrt(mean(%w * %w) + eps)          f32
+///   %n = hip.cast %d                              f32 -> f16
+///   %y = hip.mul %n, %gain                        f16
+///
+/// with %gain : tensor<128xf16> for %x : tensor<2x64x128xf16> becomes
+///
+///   %y = hip.rms_norm ins(%x, %gain) {axis = -1, epsilon}
+///
+/// The scale may also run in f32 between two more casts, with an f32 %gain.
+///
+/// These are the steps ONNX defines RMSNormalization by, written as separate
+/// nodes, and the rewrite gives what a RMSNormalization node lowers to. The
+/// kernel rounds once, after the scale, and sums the squares in its own
+/// order, so a last place may differ from the separate ops. Dynamic shapes
+/// are left to RmsNormFusion and RmsNormCastFold, which keep the bits.
+struct RoundedRmsNormFusion : public mlir::OpRewritePattern<mlir::hip::MulOp> {
+  using OpRewritePattern::OpRewritePattern;
+
+  mlir::LogicalResult
+  matchAndRewrite(mlir::hip::MulOp mul,
+                  mlir::PatternRewriter &rewriter) const override {
     Value ctx = mul.getCtx();
-    for (int i = 0; i < 2; ++i) {
-      Value x = i == 0 ? mul.getLhs() : mul.getRhs();
-      Value inv = i == 0 ? mul.getRhs() : mul.getLhs();
-      // (x - mean) * rsqrt(...) is a LayerNorm, which LayerNormMulFusion owns.
-      if (mlir::isa_and_nonnull<mlir::hip::SubOp>(x.getDefiningOp()))
-        continue;
-      auto xType = mlir::dyn_cast<mlir::RankedTensorType>(x.getType());
-      if (!xType || xType.getRank() < 1 || !xType.getElementType().isF32() ||
-          xType.hasStaticShape() || xType.isDynamicDim(xType.getRank() - 1) ||
-          mul->getResult(0).getType() != xType)
-        continue;
-      int64_t rank = xType.getRank();
-      int64_t dim = xType.getDimSize(rank - 1);
-      if (dim <= 32 || dim >= 8192)
-        continue;
+    auto wideType = mlir::dyn_cast<mlir::RankedTensorType>(mul.getType(0));
+    if (!wideType || !wideType.hasStaticShape() ||
+        !wideType.getElementType().isF32())
+      return rewriter.notifyMatchFailure(mul, "not a static f32 tensor");
+    mlir::hip::CastOp rounded = narrowingF16User(mul->getResult(0), ctx);
+    if (!rounded)
+      return rewriter.notifyMatchFailure(mul, "not rounded to f16");
+    std::optional<RmsChain> chain = matchRmsChain(mul);
+    if (!chain)
+      return rewriter.notifyMatchFailure(mul, "not x * rsqrt(mean(x * x))");
+    mlir::hip::CastOp widen = widenedF16Cast(chain->x, ctx);
+    if (!widen)
+      return rewriter.notifyMatchFailure(mul, "x is not a widened f16 tensor");
+    llvm::SmallVector<Operation *> &ops = chain->ops;
+    llvm::append_range(ops, llvm::ArrayRef<Operation *>{widen, mul, rounded});
 
-      llvm::SmallVector<Operation *> chain;
-      llvm::SmallPtrSet<Operation *, 16> seen;
-      Value a = matchInvStd(inv, chain, seen);
-      // A reshape peeled by matchInvStd would need the pack checks
-      // fuseLayerNorm runs; this pattern only takes the unpacked chain.
-      if (!a || llvm::any_of(chain, [](Operation *op) {
-            return mlir::isa<mlir::tensor::CollapseShapeOp,
-                             mlir::tensor::ExpandShapeOp>(op);
-          }))
-        continue;
-      if (llvm::any_of(chain,
-                       [&](Operation *op) { return !sameContext(op, ctx); }))
-        continue;
-
-      auto epsAdd = a.getDefiningOp<mlir::hip::AddOp>();
-      if (!epsAdd || !sameContext(epsAdd, ctx))
-        continue;
-      std::optional<double> eps;
-      Value var;
-      if ((eps = epsilonOf(epsAdd.getLhs())))
-        var = epsAdd.getRhs();
-      else if ((eps = epsilonOf(epsAdd.getRhs())))
-        var = epsAdd.getLhs();
-      else
-        continue;
-
-      Operation *reduceOp = var.getDefiningOp();
-      if (!reduceOp || !sameContext(reduceOp, ctx))
-        continue;
-      Value sq = reduceOp->getOperand(1);
-      if (meanAxis(reduceOp, sq, rank) != rank - 1)
-        continue;
-
-      Operation *sqOp = sq.getDefiningOp();
-      bool isSquare = false;
-      if (auto sqMul = mlir::dyn_cast_or_null<mlir::hip::MulOp>(sqOp))
-        isSquare = sqMul.getLhs() == x && sqMul.getRhs() == x;
-      else if (auto pow = mlir::dyn_cast_or_null<mlir::hip::PowOp>(sqOp))
-        isSquare =
-            pow.getInput() == x && pow.getExponent().convertToDouble() == 2.0;
-      if (!isSquare || !sameContext(sqOp, ctx))
-        continue;
-      keep(chain, seen, epsAdd);
-      keep(chain, seen, reduceOp);
-      keep(chain, seen, sqOp);
-
-      rewriter.setInsertionPoint(mul);
-      auto scaleType =
-          mlir::RankedTensorType::get({dim}, rewriter.getF32Type());
-      Value scaleValue =
-          mlir::hip::ConstantOp::create(
-              rewriter, mul.getLoc(), scaleType,
-              mlir::DenseElementsAttr::get(scaleType, llvm::APFloat(1.0f)))
-              .getResult();
-
-      Value outInit = mul.getOutput();
-      if (outInit.getType() != xType)
-        outInit = mlir::tensor::EmptyOp::create(
-            rewriter, mul.getLoc(),
-            mlir::tensor::getMixedSizes(rewriter, mul.getLoc(), x),
-            xType.getElementType());
-      auto rms = mlir::hip::RmsNormOp::create(
-          rewriter, mul.getLoc(), ctx, x, scaleValue, outInit,
-          rewriter.getI64IntegerAttr(-1),
-          rewriter.getF32FloatAttr(static_cast<float>(*eps)),
-          rewriter.getI64IntegerAttr(1), rewriter.getUnitAttr());
-
-      for (Operation *op : chain)
-        if (op->getNumResults() == 1)
-          retargetChainShapeQueries(rewriter, op->getResult(0), x);
-      rewriter.replaceOp(mul, rms->getResult(0));
-
-      llvm::SmallVector<Operation *> side;
-      for (Operation *op : chain) {
-        if (auto dps = mlir::dyn_cast<mlir::DestinationStyleOpInterface>(op))
-          for (Value init : dps.getDpsInits())
-            if (Operation *def = init.getDefiningOp())
-              keep(side, seen, def);
-        for (Value operand : op->getOperands()) {
-          Operation *def = operand.getDefiningOp();
-          if (def &&
-              (mlir::isa<mlir::hip::ConstantOp, mlir::arith::ConstantOp>(def)))
-            keep(side, seen, def);
-        }
-      }
-      eraseDeadOps(rewriter, chain);
-      eraseDeadOps(rewriter, side);
-      return mlir::success();
+    // The scale: an f16 multiply, or an f32 one between two casts.
+    Value normed = rounded->getResult(0);
+    mlir::hip::CastOp scaleWiden = onlyReader<mlir::hip::CastOp>(normed, ctx);
+    if (scaleWiden) {
+      if (widenedF16Cast(scaleWiden->getResult(0), ctx) != scaleWiden)
+        return rewriter.notifyMatchFailure(mul, "cast to another type");
+      ops.push_back(scaleWiden);
+      normed = scaleWiden->getResult(0);
     }
-    return rewriter.notifyMatchFailure(mul, "not x * rsqrt(mean(x * x))");
+    auto scale = onlyReader<mlir::hip::MulOp>(normed, ctx);
+    if (!scale || scale.getType(0) != normed.getType() ||
+        scale.getLhs() == scale.getRhs())
+      return rewriter.notifyMatchFailure(mul, "not scaled");
+    Operation *last = scale;
+    if (scaleWiden) {
+      last = narrowingF16User(scale->getResult(0), ctx);
+      if (!last)
+        return rewriter.notifyMatchFailure(mul, "scale not rounded to f16");
+      ops.push_back(scale);
+    }
+    Value gain = scale.getLhs() == normed ? scale.getRhs() : scale.getLhs();
+    int64_t rank = wideType.getRank();
+    if (!isAxisChannel(gain, rank, rank - 1, wideType.getDimSize(rank - 1)))
+      return rewriter.notifyMatchFailure(mul, "scale is not per channel");
+
+    rewriter.setInsertionPoint(last);
+    gain = channelVector(rewriter, scale.getLoc(), gain);
+    Value x = widen.getInput();
+    auto rms = mlir::hip::RmsNormOp::create(
+        rewriter, mul.getLoc(), ctx, x, gain,
+        mlir::cast<mlir::DestinationStyleOpInterface>(last).getDpsInits()[0],
+        rewriter.getI64IntegerAttr(-1),
+        rewriter.getF32FloatAttr(static_cast<float>(chain->eps)),
+        rewriter.getI64IntegerAttr(1), /*round_steps=*/mlir::UnitAttr());
+
+    for (Operation *op : ops)
+      retargetChainShapeQueries(rewriter, op->getResult(0), x);
+    rewriter.replaceOp(last, rms->getResult(0));
+    eraseFusedChain(rewriter, ops);
+    return mlir::success();
   }
 };
 
@@ -1345,6 +1461,7 @@ struct FoldLayerNormPass
     patterns.add<::hip::fusion_transform::LayerNormDivFusion,
                  ::hip::fusion_transform::LayerNormMulFusion,
                  ::hip::fusion_transform::RmsNormFusion,
+                 ::hip::fusion_transform::RoundedRmsNormFusion,
                  ::hip::fusion_transform::RmsNormCastFold,
                  ::hip::fusion_transform::GatedRmsNormFusion,
                  ::hip::fusion_transform::GatedRmsNormCastFold,

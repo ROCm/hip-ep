@@ -5,7 +5,9 @@
 // axis into one hip.rms_norm {round_steps}, which keeps the bits of the
 // separate ops. Chains whose bits it would not keep stay as they are: f16,
 // fully static shapes, L2 norms (ReduceSum), widths outside 33 to 8191 and
-// other axes.
+// other axes. A fully static f32 norm of an f16 tensor that is rounded to f16
+// and then scaled is a written-out RMSNormalization and becomes the
+// hip.rms_norm that node lowers to.
 
 // RUN: hip-mlir-opt --hip-add-context-arg --convert-onnx-to-hip --hip-fold-layer-norm %s | FileCheck %s
 
@@ -117,5 +119,125 @@ module {
   // CHECK-LABEL: func.func @not_last_axis
   // CHECK-NOT: hip.rms_norm
   // CHECK: hip.reduce_mean
+  // CHECK: return
+
+  func.func @rounded_scaled_f16(%x: tensor<2x4x8x64xf16>, %g: tensor<1x1x1x64xf16>) -> tensor<2x4x8x64xf16> {
+    %eps = "onnx.Constant"() {value = dense<1.0E-6> : tensor<f32>} : () -> tensor<f32>
+    %w = "onnx.Cast"(%x) {to = f32} : (tensor<2x4x8x64xf16>) -> tensor<2x4x8x64xf32>
+    %sq = "onnx.Mul"(%w, %w) : (tensor<2x4x8x64xf32>, tensor<2x4x8x64xf32>) -> tensor<2x4x8x64xf32>
+    %mean = "onnx.ReduceMean"(%sq) {axes = [-1], keepdims = 1 : si64} : (tensor<2x4x8x64xf32>) -> tensor<2x4x8x1xf32>
+    %a = "onnx.Add"(%mean, %eps) : (tensor<2x4x8x1xf32>, tensor<f32>) -> tensor<2x4x8x1xf32>
+    %s = "onnx.Sqrt"(%a) : (tensor<2x4x8x1xf32>) -> tensor<2x4x8x1xf32>
+    %d = "onnx.Div"(%w, %s) : (tensor<2x4x8x64xf32>, tensor<2x4x8x1xf32>) -> tensor<2x4x8x64xf32>
+    %n = "onnx.Cast"(%d) {to = f16} : (tensor<2x4x8x64xf32>) -> tensor<2x4x8x64xf16>
+    %y = "onnx.Mul"(%n, %g) : (tensor<2x4x8x64xf16>, tensor<1x1x1x64xf16>) -> tensor<2x4x8x64xf16>
+    return %y : tensor<2x4x8x64xf16>
+  }
+
+  // CHECK-LABEL: func.func @rounded_scaled_f16
+  // CHECK-SAME: (%[[CTX:.*]]: !hip.context, %[[X:.*]]: tensor<2x4x8x64xf16>, %[[G:.*]]: tensor<1x1x1x64xf16>)
+  // CHECK-NOT: hip.cast
+  // CHECK: %[[GV:.*]] = tensor.collapse_shape %[[G]] {{\[}}[0, 1, 2, 3]] : tensor<1x1x1x64xf16> into tensor<64xf16>
+  // CHECK: %[[Y:.*]] = hip.rms_norm(%[[CTX]]) ins(%[[X]], %[[GV]] : tensor<2x4x8x64xf16>, tensor<64xf16>)
+  // CHECK-SAME: {axis = -1 : i64, epsilon = 9.99999997E-7 : f32, stash_type = 1 : i64}
+  // CHECK-NOT: hip.reduce_mean
+  // CHECK: return %[[Y]]
+
+  func.func @rounded_scaled_f32(%x: tensor<2x4x128xf16>, %g: tensor<128xf32>) -> tensor<2x4x128xf16> {
+    %eps = "onnx.Constant"() {value = dense<1.0E-6> : tensor<f32>} : () -> tensor<f32>
+    %two = "onnx.Constant"() {value = dense<2.0> : tensor<f32>} : () -> tensor<f32>
+    %w = "onnx.Cast"(%x) {to = f32} : (tensor<2x4x128xf16>) -> tensor<2x4x128xf32>
+    %sq = "onnx.Pow"(%w, %two) : (tensor<2x4x128xf32>, tensor<f32>) -> tensor<2x4x128xf32>
+    %mean = "onnx.ReduceMean"(%sq) {axes = [-1], keepdims = 1 : si64} : (tensor<2x4x128xf32>) -> tensor<2x4x1xf32>
+    %a = "onnx.Add"(%mean, %eps) : (tensor<2x4x1xf32>, tensor<f32>) -> tensor<2x4x1xf32>
+    %s = "onnx.Sqrt"(%a) : (tensor<2x4x1xf32>) -> tensor<2x4x1xf32>
+    %d = "onnx.Div"(%w, %s) : (tensor<2x4x128xf32>, tensor<2x4x1xf32>) -> tensor<2x4x128xf32>
+    %n = "onnx.Cast"(%d) {to = f16} : (tensor<2x4x128xf32>) -> tensor<2x4x128xf16>
+    %nw = "onnx.Cast"(%n) {to = f32} : (tensor<2x4x128xf16>) -> tensor<2x4x128xf32>
+    %yw = "onnx.Mul"(%g, %nw) : (tensor<128xf32>, tensor<2x4x128xf32>) -> tensor<2x4x128xf32>
+    %y = "onnx.Cast"(%yw) {to = f16} : (tensor<2x4x128xf32>) -> tensor<2x4x128xf16>
+    return %y : tensor<2x4x128xf16>
+  }
+
+  // The scale stays f32; the four casts go.
+  // CHECK-LABEL: func.func @rounded_scaled_f32
+  // CHECK-SAME: (%[[CTX:.*]]: !hip.context, %[[X:.*]]: tensor<2x4x128xf16>, %[[G:.*]]: tensor<128xf32>)
+  // CHECK-NOT: hip.cast
+  // CHECK: %[[Y:.*]] = hip.rms_norm(%[[CTX]]) ins(%[[X]], %[[G]] : tensor<2x4x128xf16>, tensor<128xf32>) outs(%{{.*}} : tensor<2x4x128xf16>)
+  // CHECK-NOT: hip.cast
+  // CHECK: return %[[Y]]
+
+  func.func @rounded_second_reader_kept(%x: tensor<2x128xf16>, %g: tensor<128xf16>) -> (tensor<2x128xf16>, tensor<2x128xf16>) {
+    %eps = "onnx.Constant"() {value = dense<1.0E-6> : tensor<f32>} : () -> tensor<f32>
+    %w = "onnx.Cast"(%x) {to = f32} : (tensor<2x128xf16>) -> tensor<2x128xf32>
+    %sq = "onnx.Mul"(%w, %w) : (tensor<2x128xf32>, tensor<2x128xf32>) -> tensor<2x128xf32>
+    %mean = "onnx.ReduceMean"(%sq) {axes = [-1], keepdims = 1 : si64} : (tensor<2x128xf32>) -> tensor<2x1xf32>
+    %a = "onnx.Add"(%mean, %eps) : (tensor<2x1xf32>, tensor<f32>) -> tensor<2x1xf32>
+    %s = "onnx.Sqrt"(%a) : (tensor<2x1xf32>) -> tensor<2x1xf32>
+    %d = "onnx.Div"(%w, %s) : (tensor<2x128xf32>, tensor<2x1xf32>) -> tensor<2x128xf32>
+    %n = "onnx.Cast"(%d) {to = f16} : (tensor<2x128xf32>) -> tensor<2x128xf16>
+    %y = "onnx.Mul"(%n, %g) : (tensor<2x128xf16>, tensor<128xf16>) -> tensor<2x128xf16>
+    return %y, %n : tensor<2x128xf16>, tensor<2x128xf16>
+  }
+
+  // The unscaled norm is read as well.
+  // CHECK-LABEL: func.func @rounded_second_reader_kept
+  // CHECK-NOT: hip.rms_norm
+  // CHECK: hip.reduce_mean
+  // CHECK: return
+
+  func.func @rounded_row_scale_kept(%x: tensor<128x128xf16>, %g: tensor<128x1xf16>) -> tensor<128x128xf16> {
+    %eps = "onnx.Constant"() {value = dense<1.0E-6> : tensor<f32>} : () -> tensor<f32>
+    %w = "onnx.Cast"(%x) {to = f32} : (tensor<128x128xf16>) -> tensor<128x128xf32>
+    %sq = "onnx.Mul"(%w, %w) : (tensor<128x128xf32>, tensor<128x128xf32>) -> tensor<128x128xf32>
+    %mean = "onnx.ReduceMean"(%sq) {axes = [-1], keepdims = 1 : si64} : (tensor<128x128xf32>) -> tensor<128x1xf32>
+    %a = "onnx.Add"(%mean, %eps) : (tensor<128x1xf32>, tensor<f32>) -> tensor<128x1xf32>
+    %s = "onnx.Sqrt"(%a) : (tensor<128x1xf32>) -> tensor<128x1xf32>
+    %d = "onnx.Div"(%w, %s) : (tensor<128x128xf32>, tensor<128x1xf32>) -> tensor<128x128xf32>
+    %n = "onnx.Cast"(%d) {to = f16} : (tensor<128x128xf32>) -> tensor<128x128xf16>
+    %y = "onnx.Mul"(%n, %g) : (tensor<128x128xf16>, tensor<128x1xf16>) -> tensor<128x128xf16>
+    return %y : tensor<128x128xf16>
+  }
+
+  // The scale has one value per row, not per channel.
+  // CHECK-LABEL: func.func @rounded_row_scale_kept
+  // CHECK-NOT: hip.rms_norm
+  // CHECK: hip.reduce_mean
+  // CHECK: return
+
+  func.func @rounded_unscaled_kept(%x: tensor<2x128xf16>) -> tensor<2x128xf16> {
+    %eps = "onnx.Constant"() {value = dense<1.0E-6> : tensor<f32>} : () -> tensor<f32>
+    %w = "onnx.Cast"(%x) {to = f32} : (tensor<2x128xf16>) -> tensor<2x128xf32>
+    %sq = "onnx.Mul"(%w, %w) : (tensor<2x128xf32>, tensor<2x128xf32>) -> tensor<2x128xf32>
+    %mean = "onnx.ReduceMean"(%sq) {axes = [-1], keepdims = 1 : si64} : (tensor<2x128xf32>) -> tensor<2x1xf32>
+    %a = "onnx.Add"(%mean, %eps) : (tensor<2x1xf32>, tensor<f32>) -> tensor<2x1xf32>
+    %s = "onnx.Sqrt"(%a) : (tensor<2x1xf32>) -> tensor<2x1xf32>
+    %d = "onnx.Div"(%w, %s) : (tensor<2x128xf32>, tensor<2x1xf32>) -> tensor<2x128xf32>
+    %n = "onnx.Cast"(%d) {to = f16} : (tensor<2x128xf32>) -> tensor<2x128xf16>
+    return %n : tensor<2x128xf16>
+  }
+
+  // CHECK-LABEL: func.func @rounded_unscaled_kept
+  // CHECK-NOT: hip.rms_norm
+  // CHECK: hip.reduce_mean
+  // CHECK: return
+
+  func.func @rounded_scaled_dynamic(%x: tensor<?x128xf16>, %g: tensor<128xf16>) -> tensor<?x128xf16> {
+    %eps = "onnx.Constant"() {value = dense<1.0E-6> : tensor<f32>} : () -> tensor<f32>
+    %w = "onnx.Cast"(%x) {to = f32} : (tensor<?x128xf16>) -> tensor<?x128xf32>
+    %sq = "onnx.Mul"(%w, %w) : (tensor<?x128xf32>, tensor<?x128xf32>) -> tensor<?x128xf32>
+    %mean = "onnx.ReduceMean"(%sq) {axes = [-1], keepdims = 1 : si64} : (tensor<?x128xf32>) -> tensor<?x1xf32>
+    %a = "onnx.Add"(%mean, %eps) : (tensor<?x1xf32>, tensor<f32>) -> tensor<?x1xf32>
+    %s = "onnx.Sqrt"(%a) : (tensor<?x1xf32>) -> tensor<?x1xf32>
+    %d = "onnx.Div"(%w, %s) : (tensor<?x128xf32>, tensor<?x1xf32>) -> tensor<?x128xf32>
+    %n = "onnx.Cast"(%d) {to = f16} : (tensor<?x128xf32>) -> tensor<?x128xf16>
+    %y = "onnx.Mul"(%n, %g) : (tensor<?x128xf16>, tensor<128xf16>) -> tensor<?x128xf16>
+    return %y : tensor<?x128xf16>
+  }
+
+  // A dynamic shape keeps the bits: round_steps, and the scale on its own.
+  // CHECK-LABEL: func.func @rounded_scaled_dynamic
+  // CHECK: %[[N:.*]] = hip.rms_norm({{.*}}round_steps
+  // CHECK: hip.mul({{.*}}) ins(%[[N]],
   // CHECK: return
 }
