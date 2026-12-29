@@ -221,6 +221,15 @@ class TestConv:
         tol = 1e-2 if dtype == TensorProto.FLOAT16 else 1e-5
         compare_outputs(actual, expected, atol=tol, rtol=tol, cos_threshold=0.9999)
 
+    def test_conv_depthwise_window_uneven_padding(self, model_runner):
+        """Every side has its own padding, so swapped axes or sides show."""
+        model = _make_conv_model(32, 32, 32, k=5, pad=2, spatial=(24, 16))
+        (pads,) = [a for a in model.graph.node[0].attribute if a.name == "pads"]
+        pads.ints[:] = [3, 0, 1, 4]  # top, left, bottom, right
+        x = np.random.default_rng(123).uniform(-1.0, 1.0, [1, 32, 24, 16])
+        actual, expected = model_runner.run_sample(model, [x.astype(np.float16)])
+        compare_outputs(actual, expected, atol=1e-2, rtol=1e-2, cos_threshold=0.9999)
+
     def test_conv3d_temporal(self, model_runner):
         """Rank-5 NCDHW conv: depth kernel 3, spatial kernel 1x1, pad 1 on D.
 
