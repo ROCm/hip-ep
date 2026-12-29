@@ -880,6 +880,9 @@ public:
       claimInputViews(plan);
     for (KernelPlan &plan : plans)
       planEpilogue(plan);
+    // The kernel that produces the input of such a transpose may have taken it:
+    // one strided write costs less than one more launch. No other kernel may.
+    taken.insert(separateTransposes.begin(), separateTransposes.end());
     for (KernelPlan &plan : plans)
       planPrologue(plan);
     return plans;
@@ -1074,10 +1077,10 @@ private:
                    (isStaticTensor(input) && isKernelIOValue(input));
           }))
         continue;
-      // The kernel that produces the input of the transpose can still take it:
-      // one strided write costs less than one more launch.
-      if (isSeparateDepthwiseTranspose(plan.anchor, view, arch))
+      if (isSeparateDepthwiseTranspose(plan.anchor, view, arch)) {
+        separateTransposes.push_back(view);
         continue;
+      }
       inputViews.insert(view);
       readers.insert(view);
       llvm::append_range(worklist, *inputs);
@@ -1207,6 +1210,8 @@ private:
   bool attention;
   StringRef arch;
   DenseSet<Operation *> taken;
+  // The transposes that a depthwise conv leaves outside its kernel.
+  SmallVector<Operation *> separateTransposes;
   // The views that an anchor reads as its input, which no epilogue takes. They
   // are not in `taken`: the outline absorbs them like any input view.
   DenseSet<Operation *> inputViews;
