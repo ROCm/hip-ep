@@ -240,6 +240,70 @@ void reportStatus(hipep_backend_ctx *ctx, hipep_backend_code *code,
     }                                                                          \
   } while (0)
 
+bool checkStreamErrors(hipep_backend_ctx *ctx) {
+  Context graph;
+  Tensor *table = Context::named(graph.tensor(kF32, {16, 8}), "table");
+  Tensor *ids = Context::named(graph.tensor(kI32, {2}), "ids");
+  Tensor *rows = graph.getRows(table, ids);
+  SplitDescBuilder builder({rows});
+  auto desc = builder.desc();
+  int status = -1;
+  auto *code = hipep_backend_compile(ctx, &desc, 1, &status);
+  if (!code) {
+    reportStatus(ctx, code, status);
+    return false;
+  }
+  std::vector<void *> memory(builder.tensors.size());
+  for (size_t index = 0; index < memory.size(); ++index) {
+    const auto &tensor = builder.tensors[index];
+    HIP_CHECK(hipMalloc(&memory[index], tensor.nb[3] * tensor.ne[3]));
+  }
+  hipStream_t stream = nullptr;
+  HIP_CHECK(hipStreamCreateWithFlags(&stream, hipStreamNonBlocking));
+  HIP_CHECK(hipMemset(memory[builder.indexOf(table)], 0, 128 * sizeof(float)));
+  auto run = [&](hipStream_t caller) {
+    return hipep_backend_run(code, memory.data(), caller);
+  };
+  void *indices = memory[builder.indexOf(ids)];
+  HIP_CHECK(hipMemset(indices, 0, 2 * sizeof(int32_t)));
+  HIP_CHECK(hipDeviceSynchronize());
+  bool ok = run(nullptr) == 0;
+  HIP_CHECK(hipLaunchHostFunc(
+      stream,
+      [](void *) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(400));
+      },
+      nullptr));
+  const auto start = std::chrono::steady_clock::now();
+  ok &= run(stream) == 0;
+  ok &=
+      std::chrono::steady_clock::now() - start < std::chrono::milliseconds(300);
+  ok &= hipep_backend_synchronize(code) == 0;
+  HIP_CHECK(hipMemsetAsync(indices, 1, 2 * sizeof(int32_t), stream));
+  ok &= run(stream) == 0;
+  ok &= hipep_backend_synchronize(code) != 0;
+  ok &= hipep_backend_synchronize(code) == 0;
+  ok &= run(nullptr) != 0;
+  ok &= run(stream) == 0;
+  HIP_CHECK(hipMemsetAsync(indices, 0, 2 * sizeof(int32_t), stream));
+  void *output = memory[builder.indexOf(rows)];
+  HIP_CHECK(hipMemsetAsync(output, 1, 32 * sizeof(float), stream));
+  ok &= run(stream) == 0;
+  int32_t result[32];
+  HIP_CHECK(hipMemcpyAsync(result, output, sizeof(result),
+                           hipMemcpyDeviceToHost, stream));
+  HIP_CHECK(hipStreamSynchronize(stream));
+  for (int32_t value : result)
+    ok &= value == 0;
+  ok &= run(nullptr) == 0;
+  ok &= hipep_backend_synchronize(code) != 0;
+  ok &= hipep_backend_synchronize(code) == 0;
+  HIP_CHECK(hipStreamDestroy(stream));
+  for (void *buffer : memory)
+    HIP_CHECK(hipFree(buffer));
+  return ok;
+}
+
 /// Runs `code` on the chain at M rows and checks every product.
 bool runAndCheck(hipep_backend_ctx *ctx, hipep_backend_code *code,
                  const std::vector<Layer> &layers, int64_t m,
@@ -403,6 +467,8 @@ int main(int argc, char **argv) {
     delete builder;
   }
 
+  check(checkStreamErrors(ctx),
+        "stream ordering and per-handle error reporting");
   std::printf("compile at M = 3\n");
   Graph graph3;
   SplitDescBuilder *builder3 = nullptr;

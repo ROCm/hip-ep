@@ -23,7 +23,7 @@ set(CMAKE_RUNTIME_OUTPUT_DIRECTORY ${CMAKE_BINARY_DIR}/bin)
 
 project(
   onnx-hipdnn-ep
-  VERSION 0.5.7
+  VERSION 0.5.8
   LANGUAGES C CXX)
 
 set(CMAKE_CXX_STANDARD 17)
@@ -150,7 +150,7 @@ option(BUILD_HIP_UNIT_TESTS "Build and register LIT and E2E tests with CTest" ON
 # for the packaging CI. Windows real-runtime builds only; OFF skips them.
 option(BUILD_HIP_KERNEL_UNIT_TESTS
   "Build the standalone GPU kernel unit-test executables (Windows, real runtime)" ON)
-option(BUILD_PYTHON_WHEEL "Configure the 'wheel' target that packages the EP as a Python wheel" OFF)
+option(BUILD_PYTHON_WHEEL "Configure the Python wheel targets: 'wheel' for the EP (Windows) and 'pytorch_wheel' for the PyTorch backend" OFF)
 # Native .dll/.so artifacts (DLLLinker + in-process lld on Windows). Off by
 # default so hipgpu does not carry the native linker. artifact_format=NATIVE
 # throws at runtime unless this is ON. Declared before deps.cmake so a
@@ -166,6 +166,9 @@ option(HIPDNN_EP_ENABLE_NATIVE_ARTIFACTS
 option(HIPDNN_EP_BUILD_GGML
   "Build the ggml-to-hip pipeline, its kernels and libhipep_backend for llama.cpp's ggml-hip (GGML_HIP_HIPEP)"
   OFF)
+
+option(HIPDNN_EP_BUILD_PYTORCH
+  "Build the native PyTorch frontend for hip-ep" OFF)
 
 # Build rocMLIR/Triton (rocmlirTriton) in-tree as a subdirectory, reusing the
 # same LLVM/MLIR this project already resolves (see cmake/deps.cmake). When ON,
@@ -346,6 +349,14 @@ if(HIPDNN_EP_BUILD_GGML)
   add_subdirectory(lib/HipepBackend)
 endif()
 
+if(HIPDNN_EP_BUILD_PYTORCH)
+  add_subdirectory(lib/Frontend/PyTorch)
+  # C ABI end-to-end test; needs a GPU, so it is absent in mock builds.
+  if(BUILD_HIP_UNIT_TESTS)
+    add_subdirectory(test/lit/Frontend/PyTorch)
+  endif()
+endif()
+
 # Finalize static compiler plugins: generate the registrar include and link
 # the selected plugin static libs into LibHipCompiler. Must run after every
 # plugin package (in-tree: test/plugin; out-of-tree: the paths above) has
@@ -406,10 +417,11 @@ foreach(header IN ITEMS compiler_api.h compiler_types.h)
   install(FILES "${canonical}" DESTINATION include/hip)
 endforeach()
 
-# Python wheel packaging (opt-in; defines the 'wheel' target). Added last so the
-# EP target (morphizen_CORE_DYNAMIC_UNIQUE_ID, from deps.cmake) exists. The JIT
-# compiler is linked into that target, so there is no separate compiler library
-# to stage.
+# Python wheel packaging (opt-in; defines the 'wheel' target and, with
+# HIPDNN_EP_BUILD_PYTORCH, 'pytorch_wheel'). Added last so the EP target
+# (morphizen_CORE_DYNAMIC_UNIQUE_ID, from deps.cmake) and hipep_pytorch exist.
+# The JIT compiler is linked into those targets, so there is no separate
+# compiler library to stage.
 if(BUILD_PYTHON_WHEEL)
   add_subdirectory(python)
 endif()

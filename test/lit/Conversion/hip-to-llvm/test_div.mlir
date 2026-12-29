@@ -3,9 +3,8 @@
 
 // ============================================================================
 // TEST PURPOSE:
-// Verify hip.div lowers to llvm.call @wrap_div with 4D shape-passing for
-// ONNX broadcast (same pattern as hip.min / hip.add). Both same-shape and
-// broadcasting cases are covered.
+// Verify same-shape static hip.div lowers to @wrap_div, while broadcasts and
+// dynamic shapes use the rank-generic @wrap_elementwise_nd path.
 // ============================================================================
 
 // RUN: hip-mlir-opt %s --convert-hip-to-llvm | FileCheck %s
@@ -36,7 +35,7 @@ module {
     hip.div(%ctx) ins(%a, %b : memref<1x128x32xf16, 1>, memref<1x1x32xf16, 1>)
                   outs(%c : memref<1x128x32xf16, 1>)
 
-    // CHECK: llvm.call @wrap_div({{.*}}) : (!llvm.ptr, !llvm.ptr, !llvm.ptr, !llvm.ptr, i64, i64, i64, i64, i64, i64, i64, i64, i64, i64, i64, i64, i64) -> i32
+    // CHECK: llvm.call @wrap_elementwise_nd({{.*}}) : (!llvm.ptr, i32, !llvm.ptr, !llvm.ptr, !llvm.ptr, !llvm.ptr, !llvm.ptr, !llvm.ptr, i64, i64, i64) -> i32
     return
   }
 
@@ -50,7 +49,7 @@ module {
     hip.div(%ctx) ins(%a, %b : memref<?x?xf16, 1>, memref<?x?xf16, 1>)
                   outs(%c : memref<?x?xf16, 1>)
 
-    // CHECK: llvm.call @wrap_div({{.*}}) : (!llvm.ptr, !llvm.ptr, !llvm.ptr, !llvm.ptr, i64, i64, i64, i64, i64, i64, i64, i64, i64, i64, i64, i64, i64) -> i32
+    // CHECK: llvm.call @wrap_elementwise_nd({{.*}}) : (!llvm.ptr, i32, !llvm.ptr, !llvm.ptr, !llvm.ptr, !llvm.ptr, !llvm.ptr, !llvm.ptr, i64, i64, i64) -> i32
     return
   }
 

@@ -47,6 +47,14 @@ FailureOr<Value> createMatmulEmptyTensor(OpBuilder &builder, Location loc,
 /// Return !hip.context from function argument 0.
 FailureOr<Value> getContextArg(Operation *op, PatternRewriter &rewriter);
 
+/// Whether constant hip.resize `scales` must reach the kernel. The kernel
+/// otherwise samples with out_dim / in_dim, which differs from the supplied
+/// scale when in_dim * scale is not exactly the output extent (3 * 1.5 = 4.5
+/// -> 4). A dynamic input extent cannot be checked, so a fractional scale on
+/// it counts.
+bool resizeScalesDifferFromExtents(ShapedType inputType, ShapedType outputType,
+                                   llvm::ArrayRef<double> scales);
+
 } // namespace hip
 } // namespace mlir
 

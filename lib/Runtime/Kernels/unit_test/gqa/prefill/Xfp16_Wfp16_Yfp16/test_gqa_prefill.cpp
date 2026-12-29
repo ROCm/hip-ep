@@ -27,6 +27,7 @@
 
 #include "../../../common/ut_gpu_execution_scope.h"
 #include "../../../common/ut_gqa_rank_input.h"
+#include "gqa_prefill_config.h"
 #include <hip/hip_runtime.h>
 #include "../../../common/hip_adaptive_timing.h"
 #include "../../../common/ut_gqa_input_binding.h"
@@ -392,6 +393,17 @@ extern "C" int hip_gqa_flash_prefill_v3_configured(
     int hb, int qw, int mt, int bkv, int nd,
     const void* key_bias, int key_bias_stride);
 
+extern "C" int hip_gqa_prefill_workspace_size_v2(int B, int H, int d, int sq,
+    int capacity, int window, size_t* bytes);
+extern "C" int hip_gqa_flash_prefill_configured_v2(void* stream, const void* Q,
+    const void* K, const void* V, void* O, void* workspace, size_t workspace_bytes,
+    int B, int H, int G, int sq, int skv, int d, int capacity, int past, float scale,
+    int window, const hip_gqa_prefill_config_v2* config, size_t config_size);
+extern "C" int hip_gqa_flash_prefill_online_v2(void* stream, const void* Q,
+    const void* K, const void* V, void* O, void* workspace, size_t workspace_bytes,
+    int B, int H, int G, int sq, int skv, int d, int capacity, int past, float scale,
+    int window, hip_gqa_prefill_config_v2* selected, size_t selected_size);
+
 #ifdef HIPDNN_LUT_LINKED_EXTERNALLY
 #include "gqa_autotune.h"
 
@@ -462,6 +474,8 @@ struct Case {
   float scale = 0.0f;
   bool has_scale = false;
   int max_seq = 0;  // 0 keeps the existing compact-cache cases.
+  int sliced = 0;
+  bool slice_explicit = false;
 };
 
 // key_bias rows [B, skv]: 0 for a real key, pad_value for padding. Empty when
@@ -582,7 +596,7 @@ static std::string case_shape(const Case& c) {
 
 static bool run_case(const Case& c, int iters, const hipdnn_ep_test::timing::RankRow* rank_row = nullptr) {
   hipdnn_ep_test::timing::CaseScope timing_case("gqa/prefill/Xfp16_Wfp16_Yfp16", case_shape(c), "hip_gqa_flash_prefill");
-  const UtGqaShape rank_shape{c.B, c.H, c.G, c.D, c.sq, c.sq + c.past, c.window, 0, 64};
+  const UtGqaShape rank_shape{c.B, c.H, c.G, c.D, c.sq, c.sq + c.past, c.window, 0, 64, c.max_seq > 0 ? c.max_seq : c.sq + c.past};
   if (rank_row && std::getenv("HIPDNN_UT_RANK_CATALOG")) {
 #ifdef HIPDNN_UT_RANK_GQA_ADAPTER
     hipdnn_ep_test::timing::printGqaCatalog(rank_shape);
@@ -591,8 +605,11 @@ static bool run_case(const Case& c, int iters, const hipdnn_ep_test::timing::Ran
     throw std::runtime_error("UT rank: GQA catalog requires standalone RANK=1 build");
 #endif
   }
+  if (c.slice_explicit && c.nd <= 0)
+    throw std::invalid_argument("--slice requires an explicit --nd/--hb/--bkv config");
   const int B = c.B, H = c.H, G = c.G, D = c.D, sq = c.sq;
   const int past_len = c.past;
+  if (past_len < 0 || sq < 1 || int64_t(past_len) + sq > INT32_MAX) return false;
   const int skv = past_len + sq;   // total_seq
   const int max_seq = c.max_seq > 0 ? c.max_seq : skv;
   const float scale = c.has_scale ? c.scale : 1.0f / std::sqrt((float)D);
@@ -682,6 +699,40 @@ static bool run_case(const Case& c, int iters, const hipdnn_ep_test::timing::Ran
   const int smooth_arg =
       (c.sink_mode == kSinkSmooth || c.sink_mode == kSinkBoth) ? 1 : 0;
   const int window_arg = (c.window > 0) ? c.window : -1;
+  const bool use_v2 = D == 256 && !c.expect_reject && !sink_arg && !smooth_arg &&
+      !dKb && std::isfinite(scale) && scale > 0.0f;
+  bool use_lookup = false;
+  hip_gqa_prefill_config_v2 v2_config{c.hb, 0, 0, c.bkv, c.nd, c.sliced};
+#ifdef HIPDNN_LUT_LINKED_EXTERNALLY
+  hipdnn_ep::GqaPrefillResult lut_res{};
+  hipdnn_ep::GqaPrefillResultV2 v2_res{};
+  if (kernel_ut_lookup_mode()) {
+    hipdnn_ep::GqaPrefillRequest lut_req{prefill_variant(D), B, H, G, D, sq, skv,
+        c.window > 0 ? c.window : 0};
+    if (use_v2) {
+      hip_gqa_autotune_resolve_prefill_v2(gqa_policy(), &lut_req, &v2_res);
+      use_lookup = v2_res.source != hipdnn_ep::GqaTuneSource::Heuristic;
+      if (c.nd == 0)
+        v2_config = {v2_res.config.hb, v2_res.config.qw, v2_res.config.mt,
+            v2_res.config.bkv, v2_res.config.nd, v2_res.sliced};
+    } else if (hip_gqa_autotune_table_loaded()) {
+      hip_gqa_autotune_resolve_prefill(gqa_policy(), &lut_req, &lut_res);
+      use_lookup = true;
+    }
+  }
+#endif
+  size_t partial_bytes = 0;
+  void* partial = nullptr;
+  if (use_v2 && skv > 8192 &&
+      (rank_row || (c.nd > 0 ? c.sliced : !use_lookup || v2_config.sliced))) {
+    if (hip_gqa_prefill_workspace_size_v2(B, H, D, sq, max_seq, window_arg, &partial_bytes))
+      throw std::runtime_error("GQA prefill v2 workspace dimensions rejected");
+    if (partial_bytes) HIP_CHECK(hipMalloc(&partial, partial_bytes));
+  } else if (c.sliced) {
+    throw std::runtime_error("GQA prefill slice pin is unsupported for this class");
+  }
+  std::printf("GQA_WORKSPACE partial_bytes=%zu rank=%d lookup=%d sliced=%d\n",
+      partial_bytes, rank_row ? 1 : 0, use_lookup ? 1 : 0, v2_config.sliced);
   const char* sink_tag = (c.sink_mode == kSinkPerHead) ? "sink"
                        : (c.sink_mode == kSinkSmooth)  ? "smooth"
                        : (c.sink_mode == kSinkBoth)    ? "both"
@@ -696,6 +747,13 @@ static bool run_case(const Case& c, int iters, const hipdnn_ep_test::timing::Ran
     UtGqaConfig selected;
     auto choose = [&](const UtGqaConfig& config) { selected = config; };
     auto rank_launch = [&](const void* k, const void* v, int rows) -> int {
+      if (use_v2) {
+        const hip_gqa_prefill_config_v2 config{selected.hb, selected.qw, selected.mt,
+            selected.bkv, selected.nd, selected.sliced};
+        return hip_gqa_flash_prefill_configured_v2(nullptr, dQ, k, v, dO,
+            partial, partial_bytes, B, H, G, sq, skv, D, rows, past_len, scale,
+            window_arg, &config, sizeof(config));
+      }
       return hip_gqa_flash_prefill_v3_configured(nullptr, dQ, k, v, dO, B, H, G,
         sq, skv, D, rows, past_len, scale, window_arg, sink_arg, H, smooth_arg,
         selected.hb, selected.qw, selected.mt, selected.bkv, selected.nd, dKb, kb_stride);
@@ -714,69 +772,52 @@ static bool run_case(const Case& c, int iters, const hipdnn_ep_test::timing::Ran
     const auto options = hipdnn_ep_test::timing::gqaRankOptions(rank_shape, *rank_row, choose, validate);
     hipdnn_ep_test::rotatedMeanMs(nullptr, 0, rank_kv, [&](int i) {
       return rank_launch(rank_kv.k(i), rank_kv.v(i), rank_kv.rows());
-    }, "hip_gqa_flash_prefill_v3_configured", &options);
+    }, use_v2 ? "hip_gqa_flash_prefill_configured_v2" : "hip_gqa_flash_prefill_v3_configured", &options);
     }
-    hipFree(dQ); hipFree(dK); hipFree(dV); hipFree(dO); hipFree(dSink); hipFree(dKb);
+    hipFree(dQ); hipFree(dK); hipFree(dV); hipFree(dO); hipFree(dSink); hipFree(dKb); hipFree(partial);
     gpu_phase.finish(true);
     return true;
 #endif
   }
 
-  bool use_lookup = false;
+  const char* complete_entry = use_v2 ?
+      ((use_lookup || c.nd > 0) ? "hip_gqa_flash_prefill_configured_v2" : "hip_gqa_flash_prefill_online_v2") :
+      ((use_lookup || c.nd > 0) ? "hip_gqa_flash_prefill_v3_configured" : "hip_gqa_flash_prefill");
+  auto launch = [&](const void* k, const void* v, int kv_rows) {
+    if (use_v2) {
+      if (use_lookup || c.nd > 0)
+        return hip_gqa_flash_prefill_configured_v2(nullptr, dQ, k, v, dO,
+            partial, partial_bytes, B, H, G, sq, skv, D, kv_rows, past_len, scale,
+            window_arg, &v2_config, sizeof(v2_config));
+      return hip_gqa_flash_prefill_online_v2(nullptr, dQ, k, v, dO,
+          partial, partial_bytes, B, H, G, sq, skv, D, kv_rows, past_len, scale,
+          window_arg, &v2_config, sizeof(v2_config));
+    }
+    if (c.nd > 0)
+      return hip_gqa_flash_prefill_v3_configured(nullptr, dQ, k, v, dO, B, H, G,
+          sq, skv, D, kv_rows, past_len, scale, window_arg, sink_arg, H, smooth_arg,
+          c.hb, 0, 0, c.bkv, c.nd, dKb, kb_stride);
 #ifdef HIPDNN_LUT_LINKED_EXTERNALLY
-  hipdnn_ep::GqaPrefillResult lut_res{};
-  use_lookup = kernel_ut_lookup_mode() && hip_gqa_autotune_table_loaded();
-  if (use_lookup) {
-    // This exactly mirrors real/gqa.cpp: resolve against the LUT embedded in
-    // custom_kernels_<arch>.dll, then call the lookup-only kernel entry.
-    hipdnn_ep::GqaPrefillRequest lut_req{};
-    lut_req.variant = prefill_variant(D);
-    lut_req.batch = B;
-    lut_req.num_heads = H;
-    lut_req.kv_num_heads = G;
-    lut_req.head_dim = D;
-    lut_req.seq_q = sq;
-    lut_req.seq_kv = skv;
-    lut_req.local_window = (c.window > 0) ? c.window : 0;
-    hip_gqa_autotune_resolve_prefill(gqa_policy(), &lut_req, &lut_res);
-  }
-  auto launch = [&](const void* k, const void* v, int kv_rows) {
-    if (c.nd > 0) {
-      return hip_gqa_flash_prefill_v3_configured(
-          nullptr, dQ, k, v, dO, B, H, G, sq, skv, D, kv_rows, past_len,
-          scale, window_arg, sink_arg, H, smooth_arg, c.hb, 0, 0, c.bkv, c.nd,
-          dKb, kb_stride);
-    }
-    if (use_lookup) {
-      return hip_gqa_flash_prefill_v3_configured(
-          nullptr, dQ, k, v, dO, B, H, G, sq, skv, D, kv_rows, past_len,
-          scale, window_arg, sink_arg, H, smooth_arg, lut_res.config.hb,
-          lut_res.config.qw, lut_res.config.mt, lut_res.config.bkv,
-          lut_res.config.nd, dKb, kb_stride);
-    }
-    return hip_gqa_flash_prefill(nullptr, dQ, k, v, dO, B, H, G, sq, skv, D,
-                                  kv_rows, past_len, scale, window_arg,
-                                  sink_arg, H, smooth_arg, dKb, kb_stride);
-  };
-#else
-  auto launch = [&](const void* k, const void* v, int kv_rows) {
-    if (c.nd > 0) {
-      return hip_gqa_flash_prefill_v3_configured(
-          nullptr, dQ, k, v, dO, B, H, G, sq, skv, D, kv_rows, past_len,
-          scale, window_arg, sink_arg, H, smooth_arg, c.hb, 0, 0, c.bkv, c.nd,
-          dKb, kb_stride);
-    }
-    return hip_gqa_flash_prefill(nullptr, dQ, k, v, dO, B, H, G, sq, skv, D,
-                                    kv_rows, past_len, scale, window_arg,
-                                    sink_arg, H, smooth_arg, dKb, kb_stride);
-  };
+    if (use_lookup)
+      return hip_gqa_flash_prefill_v3_configured(nullptr, dQ, k, v, dO, B, H, G,
+          sq, skv, D, kv_rows, past_len, scale, window_arg, sink_arg, H, smooth_arg,
+          lut_res.config.hb, lut_res.config.qw, lut_res.config.mt,
+          lut_res.config.bkv, lut_res.config.nd, dKb, kb_stride);
 #endif
+    return hip_gqa_flash_prefill(nullptr, dQ, k, v, dO, B, H, G, sq, skv, D,
+        kv_rows, past_len, scale, window_arg, sink_arg, H, smooth_arg, dKb, kb_stride);
+  };
 
   // Capture the selected config during the initial correctness call, then
   // leave configuration logging disabled throughout native timing.
   std::string launched_cfg;
   int rc = 0;
-  {
+  if (use_v2) {
+    // Versioned APIs return their actual config, so do not toggle the legacy
+    // process-latched logging flag just to recover data already available.
+    rc = launch(dK, dV, max_seq);
+    HIP_CHECK(hipDeviceSynchronize());
+  } else {
     const std::vector<std::string> lines = hipdnn_ep_test::captureLogLines(
         "HIPDNN_GQA_AUTOTUNE_LOG", "_cfg_capture.tmp", [&]() {
           // First call self-tunes (or resolves from the LUT).
@@ -788,6 +829,24 @@ static bool run_case(const Case& c, int iters, const hipdnn_ep_test::timing::Ran
       if (line.find("[gqa-cfg]") != std::string::npos &&
           knobs != std::string::npos)
         launched_cfg = line.substr(knobs + 3);
+    }
+  }
+  if (use_v2 && c.nd > 0 && rc == 0) {
+    std::vector<unsigned char> before(qn*sizeof(__half)),after(before.size());
+    HIP_CHECK(hipMemcpy(before.data(),dO,before.size(),hipMemcpyDeviceToHost));
+    auto rejected = [&](hip_gqa_prefill_config_v2 bad,void* scratch,size_t bytes,int window) {
+      const int status=hip_gqa_flash_prefill_configured_v2(nullptr,dQ,dK,dV,dO,
+          scratch,bytes,B,H,G,sq,skv,D,max_seq,past_len,scale,window,&bad,sizeof(bad));
+      HIP_CHECK(hipDeviceSynchronize());
+      HIP_CHECK(hipMemcpy(after.data(),dO,after.size(),hipMemcpyDeviceToHost));
+      if(status==0||before!=after)throw std::runtime_error("versioned prefill invalid config wrote output");
+    };
+    auto bad=v2_config;bad.sliced=2;rejected(bad,partial,partial_bytes,window_arg);
+    bad=v2_config;bad.nd=9;rejected(bad,partial,partial_bytes,window_arg);
+    if(c.sliced) {
+      rejected(v2_config,nullptr,0,window_arg);
+      rejected(v2_config,partial,partial_bytes-1,window_arg);
+      rejected(v2_config,partial,partial_bytes,1);
     }
   }
   if (c.expect_reject) {
@@ -808,6 +867,7 @@ static bool run_case(const Case& c, int iters, const hipdnn_ep_test::timing::Ran
     }
     hipFree(dQ); hipFree(dK); hipFree(dV); hipFree(dO); hipFree(dSink);
     if (dKb) hipFree(dKb);
+    if (partial) hipFree(partial);
     gpu_phase.finish(true);
     return ok;
   }
@@ -857,14 +917,14 @@ static bool run_case(const Case& c, int iters, const hipdnn_ep_test::timing::Ran
         gpu_phase.timingBegin();
         ms = hipdnn_ep_test::rotatedMeanMs(nullptr, iters, kv, [&](int i) {
           return launch(kv.k(i), kv.v(i), kv.rows());
-        }, (use_lookup || c.nd > 0) ? "hip_gqa_flash_prefill_v3_configured"
-                      : "hip_gqa_flash_prefill");
+        }, complete_entry);
         gpu_phase.timingEnd();
       });
 
   }
   hipFree(dQ); hipFree(dK); hipFree(dV); hipFree(dO); hipFree(dSink);
   if (dKb) hipFree(dKb);
+    if (partial) hipFree(partial);
   gpu_phase.finish(true);
   gpu_timing.finish();
 
@@ -880,36 +940,38 @@ static bool run_case(const Case& c, int iters, const hipdnn_ep_test::timing::Ran
   {
     using namespace hipdnn_ep_test;
     CsvWriter csv;
-#ifdef HIPDNN_LUT_LINKED_EXTERNALLY
     CsvRow row;
     row.shape = case_shape(c);
-    if (use_lookup && c.nd == 0) {
-      char config_buf[96];
+    if (use_v2) {
+      char config_buf[192];
+      const char* source = "online";
+#ifdef HIPDNN_LUT_LINKED_EXTERNALLY
+      if (use_lookup) source = hipdnn_ep::gqa_tune_source_name(v2_res.source);
+#endif
       std::snprintf(config_buf, sizeof(config_buf),
-                    "lookup:hb=%d qw=%d mt=%d bkv=%d nd=%d (%s)",
-                    lut_res.config.hb, lut_res.config.qw, lut_res.config.mt,
-                    lut_res.config.bkv, lut_res.config.nd,
-                    hipdnn_ep::gqa_tune_source_name(lut_res.source));
+          "%s:hb=%d qw=%d mt=%d bkv=%d nd=%d slice=%d (%s)",
+          c.nd > 0 ? "pin" : use_lookup ? "lookup" : "autotune",
+          v2_config.hb, v2_config.qw, v2_config.mt, v2_config.bkv, v2_config.nd,
+          v2_config.sliced, source);
       row.config = config_buf;
     } else {
-      row.config =
-          launched_cfg.empty() ? "unlogged" : "autotune:" + launched_cfg;
+#ifdef HIPDNN_LUT_LINKED_EXTERNALLY
+      if (use_lookup && c.nd == 0) {
+        char config_buf[128];
+        std::snprintf(config_buf, sizeof(config_buf),
+            "lookup:hb=%d qw=%d mt=%d bkv=%d nd=%d (%s)", lut_res.config.hb,
+            lut_res.config.qw, lut_res.config.mt, lut_res.config.bkv, lut_res.config.nd,
+            hipdnn_ep::gqa_tune_source_name(lut_res.source));
+        row.config = config_buf;
+      } else
+#endif
+        row.config = launched_cfg.empty() ? "unlogged" : "autotune:" + launched_cfg;
     }
     row.time_ms = ms;
     row.timing_record_id = timing_record_id;
     row.rel_l2 = err;
     row.verdict = pass ? "PASS" : "FAIL";
     csv.write(row);
-#else
-    CsvRow row;
-    row.shape = case_shape(c);
-    row.config = launched_cfg.empty() ? "unlogged" : "autotune:" + launched_cfg;
-    row.time_ms = ms;
-    row.timing_record_id = timing_record_id;
-    row.rel_l2 = err;
-    row.verdict = pass ? "PASS" : "FAIL";
-    csv.write(row);
-#endif
   }
 
   return pass;
@@ -973,6 +1035,10 @@ int main(int argc, char** argv) try {
     else if (a == "--nd") { next(single.nd); have_single = true; }
     else if (a == "--hb") { next(single.hb); have_single = true; }
     else if (a == "--bkv") { next(single.bkv); have_single = true; }
+    else if (a == "--slice") {
+      next(single.sliced); single.slice_explicit = true; have_single = true;
+      if (single.sliced < 0 || single.sliced > 1) return 1;
+    }
     else if (a == "--max-seq" && i + 1 < argc) {
       next(single.max_seq);
       if (single.max_seq <= 0) { std::fprintf(stderr, "--max-seq must be positive\n"); return 1; }
@@ -1153,6 +1219,18 @@ int main(int argc, char** argv) try {
       {"lpad-inf",       2, 48,  8, 128, 1000, 0,    kSinkNone,   false, 0,   250, -INFINITY, true},
       {"lpad-inf-win",   2, 72,  8, 128, 1000, 0,    kSinkNone,   false, 128, 250, -INFINITY, true},
       {"lpad-3e38-past", 2, 48,  8, 128, 777,  200,  kSinkNone,   false, 0,   300, -3.4e38f,  true},
+      // Versioned shared prefill: explicit whole-group, sliced tail, windows
+      // and multi-batch cases are included in all coverage tiers.
+      [] {Case c{"shared-hb6",1,24,4,256,128,0,kSinkNone,false,0};
+          c.nd=2;c.hb=6;c.bkv=32;c.max_seq=512;return c;}(),
+      [] {Case c{"shared-slice",1,24,4,256,33,8191,kSinkNone,false,0};
+          c.nd=2;c.hb=6;c.bkv=32;c.sliced=1;c.slice_explicit=true;c.max_seq=21760;return c;}(),
+      [] {Case c{"shared-window1",1,16,8,256,33,997,kSinkNone,false,1};
+          c.nd=2;c.hb=2;c.bkv=16;c.max_seq=1536;return c;}(),
+      [] {Case c{"shared-window",1,16,8,256,65,1023,kSinkNone,false,1024};
+          c.nd=2;c.hb=2;c.bkv=16;c.max_seq=1536;return c;}(),
+      [] {Case c{"shared-batch",3,24,4,256,17,79,kSinkNone,false,0};
+          c.nd=2;c.hb=6;c.bkv=32;c.max_seq=256;return c;}(),
   };
   const size_t kNumCases = sizeof(cases) / sizeof(cases[0]);
 
@@ -1167,7 +1245,8 @@ int main(int argc, char** argv) try {
   // with and without a window, right- and -inf left-padded.
   static const size_t kTier1[] = {0,  3,  7,  9,  11, 13, 15, 17, 18, 23,
                                   24, 25, 29, 30, 40, 43, 44, 47, 50, 55,
-                                  56, 64, 66, 69, 73, 74, 76, 78, 82, 83};
+                                  56, 64, 66, 69, 73, 74, 76, 78, 82, 83,
+                                  85, 86, 87, 88, 89};
   // tier2 (~65% by case count, but includes ALL the cheap sq=128 additions
   // since they cost almost nothing -- see kTier2 vs tier3 wall time in
   // RESULT.md) still excludes the 2 new expensive sq=8192 rows (kept
@@ -1181,7 +1260,8 @@ int main(int argc, char** argv) try {
                                   47, 48, 49, 50, 51, 52, 53, 54, 55, 56,
                                   57, 58, 59, 60, 61, 62, 63, 64, 65, 66,
                                   67, 68, 69, 70, 71, 72, 73, 74, 75, 76,
-                                  77, 78, 79, 80, 81, 82, 83, 84};
+                                  77, 78, 79, 80, 81, 82, 83, 84,
+                                  85, 86, 87, 88, 89};
   const size_t* idxs = coverage_tier == 1 ? kTier1
                      : coverage_tier == 2 ? kTier2
                                           : nullptr;

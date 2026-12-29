@@ -25,16 +25,18 @@ add_library(GgmlDialectIR STATIC
   ops/MulMatId.cpp
   ops/Pad.cpp
   ops/Permute.cpp
+  ops/Conv2dDw.cpp
   ops/Pool1d.cpp
+  ops/Pool2d.cpp
   ops/Repeat.cpp
   ops/Reshape.cpp
   ops/Rope.cpp
   ops/SetRows.cpp
   ops/SoftMax.cpp
-  ops/SparseAttention.cpp
   ops/SsmConv.cpp
   ops/SsmScan.cpp
   ops/Store.cpp
+  ops/SparseAttention.cpp
   ops/SumRows.cpp
   ops/TopK.cpp
   ops/Unary.cpp

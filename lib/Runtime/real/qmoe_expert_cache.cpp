@@ -3,9 +3,11 @@
  * Licensed under the MIT License.
  */
 #include "qmoe_expert_cache.h"
+#include "qmoe_class_lru.h"
 #include "qmoe_lcnu.h"
 
 #include "../hipdnn_ep_runtime.h"
+#include "../residency_budget.h"
 #include "../runtime_state_internal.h"
 
 #include <algorithm>
@@ -61,6 +63,36 @@ size_t bytesForSlots(int64_t slots, const int64_t seg_bytes[kSegments]) {
     }
   }
   return bytes;
+}
+
+// Bytes the process device budget can still charge; INT64_MAX when unlimited.
+int64_t budgetHeadroom() {
+  size_t budget = 0;
+  size_t reserved = 0;
+  hipdnn_ep_residency_budget_stats(&budget, &reserved, nullptr, nullptr);
+  if (budget == 0) {
+    return INT64_MAX;
+  }
+  return budget > reserved ? static_cast<int64_t>(budget - reserved) : 0;
+}
+
+hipError_t chargedMalloc(void **ptr, size_t bytes) {
+  if (hipdnn_ep_residency_budget_reserve(bytes) != 0) {
+    return hipErrorOutOfMemory;
+  }
+  const hipError_t err = hipMalloc(ptr, bytes);
+  if (err != hipSuccess) {
+    (void)hipGetLastError();
+    hipdnn_ep_residency_budget_release(bytes);
+  }
+  return err;
+}
+
+void chargedFree(void *ptr, size_t bytes) {
+  if (ptr) {
+    (void)hipFree(ptr);
+    hipdnn_ep_residency_budget_release(bytes);
+  }
 }
 
 // Provider option `name`, given in MiB, as bytes; 0 when unset. A value that is
@@ -219,9 +251,13 @@ bool planSlotCache(int64_t budget, int64_t num_nodes, int64_t num_experts,
 struct Pool {
   int64_t slots = 0;
   void *base = nullptr;
+  size_t bytes = 0;
   char *seg[kSegments] = {};
   std::vector<int64_t> owner; // slot -> node * num_experts + expert, or -1
   std::vector<int32_t> free_slots;
+  // Non-zero while the pool is freed by reclaim: the slot count its rebuild
+  // tries first.
+  int64_t rebuild_slots = 0;
 };
 
 struct Cache;
@@ -245,12 +281,16 @@ struct Cache {
   std::vector<PrepareCtx> node_ctx;
   std::vector<QMoEExpertHook> node_hook;
   std::optional<hipdnn_ep::QMoELayerCycleNextUse> eviction;
+  std::optional<hipdnn_ep::QMoEClassLRU> class_lru;
   std::vector<int32_t> demand, victims;
   std::vector<uint8_t> demanded;
+  // Pool of the wrap_qmoe call between bind and release; reclaim skips it.
+  int locked_pool = -1;
 
   // All experts fit: each node uploads its whole tables once and runs
   // without the slot hook, so there is no per-call readback.
   bool resident = false;
+  size_t node_bytes = 0;
   std::vector<void *> node_base;
   std::vector<std::array<char *, kSegments>> node_seg;
 
@@ -366,14 +406,10 @@ void destroyCache(RuntimeState *state) {
 #endif
   destroyRing(c);
   for (Pool &p : c->pools) {
-    if (p.base) {
-      (void)hipFree(p.base);
-    }
+    chargedFree(p.base, p.bytes);
   }
   for (void *base : c->node_base) {
-    if (base) {
-      (void)hipFree(base);
-    }
+    chargedFree(base, c->node_bytes);
   }
   for (int64_t n = 0; n < c->host_nodes; ++n) {
     uint8_t *base = c->host_mapped[n];
@@ -397,6 +433,143 @@ void destroyCache(RuntimeState *state) {
   delete c;
   state->qmoe_expert_cache = nullptr;
   state->qmoe_expert_cache_destroy = nullptr;
+  state->qmoe_expert_cache_reclaim = nullptr;
+}
+
+bool allocPool(Cache *c, Pool &pool, int64_t slots) {
+  const size_t bytes = bytesForSlots(slots, c->seg_bytes);
+  void *base = nullptr;
+  if (static_cast<int64_t>(bytes) > budgetHeadroom() ||
+      chargedMalloc(&base, bytes) != hipSuccess) {
+    return false;
+  }
+  pool.slots = slots;
+  pool.base = base;
+  pool.bytes = bytes;
+  char *cursor = static_cast<char *>(base);
+  for (int j = 0; j < kSegments; ++j) {
+    pool.seg[j] = c->seg_bytes[j] > 0 ? cursor : nullptr;
+    cursor += alignUp(static_cast<size_t>(slots * c->seg_bytes[j]));
+  }
+  pool.owner.assign(slots, -1);
+  pool.free_slots.clear();
+  pool.free_slots.reserve(slots);
+  for (int32_t s = static_cast<int32_t>(slots) - 1; s >= 0; --s) {
+    pool.free_slots.push_back(s);
+  }
+  return true;
+}
+
+void setHookSlots(Cache *c, int p) {
+  for (int64_t n = 0; n < c->num_nodes; ++n) {
+    if (c->node_pool[n] == p) {
+      c->node_hook[n].num_slots = c->pools[p].slots;
+    }
+  }
+}
+
+// Frees the largest pool not in use by the current call, dropping its experts
+// from the cache. The next bind of one of its nodes rebuilds it, smaller by
+// the slots `bytes` takes, so the pools only shrink.
+size_t reclaim(RuntimeState *state, size_t bytes, bool cross_session) {
+  auto *c = static_cast<Cache *>(state->qmoe_expert_cache);
+  if (!c) {
+    return 0;
+  }
+  int victim = -1;
+  for (int p = 0; p < static_cast<int>(c->pools.size()); ++p) {
+    if (c->pools[p].base && p != c->locked_pool &&
+        (victim < 0 || c->pools[p].slots > c->pools[victim].slots)) {
+      victim = p;
+    }
+  }
+  if (victim < 0) {
+    return 0;
+  }
+  // A different session can exchange its compute stream while this callback
+  // runs. Synchronize the device in that case, as the registry selects a pool
+  // on the caller's current device. Within one session, synchronize both its
+  // compute and upload streams: a failed prepare may leave uploads in flight.
+  const bool synchronized =
+      cross_session ? hipDeviceSynchronize() == hipSuccess
+                    : (!state->stream ||
+                       hipStreamSynchronize(state->stream) == hipSuccess) &&
+                          (!c->copy_stream ||
+                           hipStreamSynchronize(c->copy_stream) == hipSuccess);
+  if (!synchronized) {
+    return 0;
+  }
+  Pool &pool = c->pools[victim];
+  for (int64_t key : pool.owner) {
+    if (key >= 0) {
+      c->key_slot[key] = -1;
+    }
+  }
+  const int64_t slots = pool.slots;
+  const size_t freed = pool.bytes;
+  const int64_t taken =
+      static_cast<int64_t>((bytes + c->expert_bytes - 1) / c->expert_bytes);
+  chargedFree(pool.base, pool.bytes);
+  pool.base = nullptr;
+  pool.bytes = 0;
+  pool.slots = 0;
+  std::fill(std::begin(pool.seg), std::end(pool.seg), nullptr);
+  pool.owner.clear();
+  pool.free_slots.clear();
+  if (c->class_lru) {
+    c->class_lru->discardPool(victim);
+  }
+  pool.rebuild_slots = std::max(c->num_experts, slots - taken);
+  fprintf(stderr,
+          "[QMoE offload] reclaimed %zu bytes for a %zu-byte allocation: pool "
+          "%d drops its %lld slots and is rebuilt with at most %lld\n",
+          freed, bytes, victim, (long long)slots,
+          (long long)pool.rebuild_slots);
+  return freed;
+}
+
+// Rebuilds a pool freed by reclaim, halving its slot count down to
+// num_experts until the allocation fits. When even that does not fit, its
+// nodes move to the largest remaining pool.
+bool rebuildPool(Cache *c, int p) {
+  Pool &pool = c->pools[p];
+  for (int64_t slots = pool.rebuild_slots;;
+       slots = std::max(c->num_experts, slots / 2)) {
+    if (allocPool(c, pool, slots)) {
+      pool.rebuild_slots = 0;
+      setHookSlots(c, p);
+      fprintf(stderr, "[QMoE offload] pool %d rebuilt with %lld slots\n", p,
+              (long long)slots);
+      return true;
+    }
+    if (slots == c->num_experts) {
+      break;
+    }
+  }
+  int target = -1;
+  for (int q = 0; q < static_cast<int>(c->pools.size()); ++q) {
+    if (c->pools[q].base &&
+        (target < 0 || c->pools[q].slots > c->pools[target].slots)) {
+      target = q;
+    }
+  }
+  if (target < 0) {
+    fprintf(stderr,
+            "[QMoE offload] no device memory left for a pool of %lld "
+            "experts\n",
+            (long long)c->num_experts);
+    return false;
+  }
+  for (int64_t n = 0; n < c->num_nodes; ++n) {
+    if (c->node_pool[n] == p) {
+      c->node_pool[n] = target;
+    }
+  }
+  pool.rebuild_slots = 0;
+  setHookSlots(c, target);
+  fprintf(stderr, "[QMoE offload] pool %d merged into pool %d (%lld slots)\n",
+          p, target, (long long)c->pools[target].slots);
+  return true;
 }
 
 // Maps and registers node n's table, or returns null with none of it left
@@ -483,7 +656,7 @@ int growPinned(void **buf, size_t *cap, size_t need) {
 }
 
 // Reads bytes [offset, offset + bytes) of a disk constant's file into dst.
-// Expert tables are read with fread rather than through the mapped view so the
+// Expert tables are read with fread rather than through a mapped view so the
 // pages stay in the OS file cache instead of the process working set.
 int readTable(Cache *c, const DiskConstant &dc, int64_t offset, void *dst,
               size_t bytes) {
@@ -518,7 +691,8 @@ int readTable(Cache *c, const DiskConstant &dc, int64_t offset, void *dst,
 }
 
 Cache *createCache(RuntimeState *state, const int64_t constants[kSegments],
-                   int64_t num_nodes, int64_t num_experts) {
+                   int64_t num_nodes, int64_t num_experts,
+                   bool &out_of_memory) {
   auto *c = new Cache();
   c->num_nodes = num_nodes;
   c->num_experts = num_experts;
@@ -528,7 +702,7 @@ Cache *createCache(RuntimeState *state, const int64_t constants[kSegments],
       continue;
     }
     if (static_cast<size_t>(idx) >= state->num_constants ||
-        !state->disk_constants[idx].data ||
+        !state->disk_constants[idx].path ||
         state->disk_constants[idx].size % num_experts != 0) {
       fprintf(stderr,
               "[QMoE offload] constant %lld is not a disk-resident expert "
@@ -544,9 +718,11 @@ Cache *createCache(RuntimeState *state, const int64_t constants[kSegments],
   const int64_t all = num_nodes * num_experts;
   const size_t resident_bytes =
       bytesForSlots(num_experts, c->seg_bytes) * static_cast<size_t>(num_nodes);
-  int64_t budget = optionBytes(state, "qmoe_expert_gpu_budget_mb");
+  const int64_t configured = optionBytes(state, "qmoe_expert_gpu_budget_mb");
+  const bool retry_resident = state->qmoe_expert_cache_resident_oom;
+  int64_t budget = configured;
   bool probed_budget = false;
-  if (budget <= 0) {
+  if (budget <= 0 || retry_resident) {
     size_t free_bytes = 0;
     size_t total_bytes = 0;
     const bool mem_info_ok =
@@ -582,10 +758,20 @@ Cache *createCache(RuntimeState *state, const int64_t constants[kSegments],
       budget = static_cast<int64_t>(probed) - kReserveBytes;
       probed_budget = true;
     }
+    if (configured > 0)
+      budget = std::min(budget, configured);
   }
+  // Leave kReserveBytes of the process budget for later transients unless that
+  // would leave too little for even one minimal pool; reclaim covers the rest.
+  const int64_t headroom = budgetHeadroom();
+  const int64_t min_pool =
+      static_cast<int64_t>(bytesForSlots(num_experts, c->seg_bytes));
+  budget = std::min(budget, headroom - kReserveBytes >= min_pool
+                                ? headroom - kReserveBytes
+                                : headroom);
   // A probed budget can exceed what an iGPU carve-out backs, so it only sizes
   // a slot cache and never selects resident tables.
-  c->resident = !probed_budget && budget > 0 &&
+  c->resident = !retry_resident && !probed_budget && budget > 0 &&
                 static_cast<size_t>(budget) >= resident_bytes;
   int64_t total = all;
   int64_t n_pools = 0;
@@ -596,6 +782,7 @@ Cache *createCache(RuntimeState *state, const int64_t constants[kSegments],
             "[QMoE offload] %lld bytes cannot hold a slot cache of %lld "
             "experts\n",
             (long long)std::max<int64_t>(budget, 0), (long long)num_experts);
+    out_of_memory = true;
     delete c;
     return nullptr;
   }
@@ -623,30 +810,14 @@ Cache *createCache(RuntimeState *state, const int64_t constants[kSegments],
     for (int64_t i = 0; i < nodes_in_pool; ++i) {
       c->node_pool[node++] = static_cast<int>(p);
     }
-    Pool &pool = c->pools[p];
-    pool.slots = total / n_pools + (p < total % n_pools ? 1 : 0);
-    size_t bytes = 0;
-    for (int j = 0; j < kSegments; ++j) {
-      bytes += alignUp(static_cast<size_t>(pool.slots * c->seg_bytes[j]));
-    }
-    if (hipMalloc(&pool.base, bytes) != hipSuccess) {
-      fprintf(stderr, "[QMoE offload] pool alloc of %zu bytes failed\n", bytes);
-      pool.base = nullptr;
+    const int64_t slots = total / n_pools + (p < total % n_pools ? 1 : 0);
+    if (!allocPool(c, c->pools[p], slots)) {
+      fprintf(stderr, "[QMoE offload] pool alloc of %zu bytes failed\n",
+              bytesForSlots(slots, c->seg_bytes));
       state->qmoe_expert_cache = c;
       destroyCache(state);
+      out_of_memory = true;
       return nullptr;
-    }
-    char *cursor = static_cast<char *>(pool.base);
-    for (int j = 0; j < kSegments; ++j) {
-      if (c->seg_bytes[j] > 0) {
-        pool.seg[j] = cursor;
-      }
-      cursor += alignUp(static_cast<size_t>(pool.slots * c->seg_bytes[j]));
-    }
-    pool.owner.assign(pool.slots, -1);
-    pool.free_slots.reserve(pool.slots);
-    for (int32_t s = static_cast<int32_t>(pool.slots) - 1; s >= 0; --s) {
-      pool.free_slots.push_back(s);
     }
   }
   if (!c->resident) {
@@ -698,8 +869,22 @@ Cache *createCache(RuntimeState *state, const int64_t constants[kSegments],
 
   state->qmoe_expert_cache = c;
   state->qmoe_expert_cache_destroy = destroyCache;
+  if (!c->resident) {
+    state->qmoe_expert_cache_reclaim = [](RuntimeState *owner, size_t bytes) {
+      return reclaim(owner, bytes, false);
+    };
+    int device = -1;
+    if (hipGetDevice(&device) == hipSuccess) {
+      hipdnn_ep_qmoe_cache_register(
+          state, device, [](void *owner, size_t bytes) {
+            return reclaim(static_cast<RuntimeState *>(owner), bytes, true);
+          });
+    }
+  }
   return c;
 }
+
+constexpr int kExpertAllocationFailed = -2;
 
 int registerNode(RuntimeState *state, Cache *c, int64_t node,
                  const int64_t constants[kSegments]) {
@@ -719,7 +904,7 @@ int registerNode(RuntimeState *state, Cache *c, int64_t node,
       continue;
     }
     if (static_cast<size_t>(idx) >= state->num_constants ||
-        !state->disk_constants || !state->disk_constants[idx].data ||
+        !state->disk_constants || !state->disk_constants[idx].path ||
         state->disk_constants[idx].size != c->seg_bytes[j] * c->num_experts) {
       return -1;
     }
@@ -730,11 +915,13 @@ int registerNode(RuntimeState *state, Cache *c, int64_t node,
     for (int j = 0; j < kSegments; ++j) {
       bytes += alignUp(static_cast<size_t>(c->num_experts * c->seg_bytes[j]));
     }
-    if (hipMalloc(&c->node_base[node], bytes) != hipSuccess) {
+    c->node_bytes = bytes;
+    const hipError_t alloc = chargedMalloc(&c->node_base[node], bytes);
+    if (alloc != hipSuccess) {
       c->node_base[node] = nullptr;
       fprintf(stderr, "[QMoE offload] expert alloc of %zu bytes failed\n",
               bytes);
-      return -1;
+      return alloc == hipErrorOutOfMemory ? kExpertAllocationFailed : -1;
     }
     char *cursor = static_cast<char *>(c->node_base[node]);
     for (int j = 0; j < kSegments; ++j) {
@@ -750,7 +937,7 @@ int registerNode(RuntimeState *state, Cache *c, int64_t node,
                        chunk) != 0) {
           fprintf(stderr, "[QMoE offload] staging alloc of %zu bytes failed\n",
                   chunk);
-          (void)hipFree(c->node_base[node]);
+          chargedFree(c->node_base[node], bytes);
           c->node_base[node] = nullptr;
           return -1;
         }
@@ -761,7 +948,7 @@ int registerNode(RuntimeState *state, Cache *c, int64_t node,
               hipMemcpy(cursor + done, c->staging, n, hipMemcpyHostToDevice) !=
                   hipSuccess) {
             fprintf(stderr, "[QMoE offload] expert upload failed\n");
-            (void)hipFree(c->node_base[node]);
+            chargedFree(c->node_base[node], bytes);
             c->node_base[node] = nullptr;
             return -1;
           }
@@ -961,7 +1148,8 @@ int prepareSlots(PrepareCtx *ctx, void *d_expert_indices, void *d_order_ids,
   RuntimeState *state = ctx->state;
   Cache *c = ctx->cache;
   const int64_t node = ctx->node;
-  Pool &pool = c->pools[c->node_pool[node]];
+  const int pool_index = c->node_pool[node];
+  Pool &pool = c->pools[pool_index];
   hipStream_t stream = state->stream;
   const int64_t routes = num_tokens * k;
   const size_t idx_bytes = static_cast<size_t>(routes) * sizeof(int32_t);
@@ -995,15 +1183,33 @@ int prepareSlots(PrepareCtx *ctx, void *d_expert_indices, void *d_order_ids,
     missing += c->key_slot[base + e] < 0;
   }
 
-  c->eviction->observe(node, k, c->demand);
+  // Record per-row routing before the indices are rewritten to GPU slots.
+  c->eviction->observe(node, num_tokens, k, c->host_idx);
+  const bool use_class_lru = num_tokens > 8;
+  if (use_class_lru && !c->class_lru) {
+    c->class_lru.emplace(c->num_nodes, E, c->pools.size());
+  }
+  if (c->class_lru) {
+    c->class_lru->observe(pool_index, node, c->demand, pool.owner, c->key_slot);
+  }
   const size_t evictions = missing - std::min(missing, pool.free_slots.size());
-  if (!c->eviction->selectVictims(node, k, pool.owner, c->demanded, evictions,
-                                  c->victims)) {
+  const bool selected =
+      use_class_lru
+          ? c->class_lru->selectVictims(pool_index, node, pool.owner,
+                                        c->demanded, evictions, c->victims)
+          : c->eviction->selectVictims(node, pool.slots, c->node_pool,
+                                       c->key_slot, c->demanded, evictions,
+                                       c->victims);
+  if (!selected) {
     fprintf(stderr, "[QMoE offload] no free slot for node %lld\n",
             (long long)node);
     return -1;
   }
 
+  if (use_class_lru && missing > 1) {
+    // ClassLRU assigns its selected slots to misses in expert order.
+    std::sort(c->demand.begin(), c->demand.end());
+  }
   size_t victim = 0;
   for (int32_t e : c->demand) {
     const int64_t key = base + e;
@@ -1039,6 +1245,9 @@ int prepareSlots(PrepareCtx *ctx, void *d_expert_indices, void *d_order_ids,
     fprintf(stderr, "[QMoE offload] slot index upload failed\n");
     return -1;
   }
+  if (c->class_lru) {
+    c->class_lru->commit(pool_index, node, num_tokens, pool.owner, c->misses);
+  }
   for (int j = 0; j < kSegments; ++j) {
     pools_out[j] = pool.seg[j];
   }
@@ -1064,23 +1273,24 @@ int prepare(void *ctx_ptr, void *d_expert_indices, void *d_order_ids,
       c->upload_failed = true;
       return rc;
     }
-    Pool &pool = c->pools[c->node_pool[ctx->node]];
+    const int pool_index = c->node_pool[ctx->node];
+    Pool &pool = c->pools[pool_index];
     for (const auto &[slot, expert] : c->misses) {
       c->key_slot[ctx->node * c->num_experts + expert] = -1;
       pool.owner[slot] = -1;
       pool.free_slots.push_back(slot);
+      if (c->class_lru) {
+        c->class_lru->discardSlot(pool_index, slot);
+      }
     }
     c->misses.clear();
   }
   return rc;
 }
 
-} // namespace
-
-int qmoe_expert_cache_bind(RuntimeState *state,
-                           const hipdnn_qmoe_offload_t *offload,
-                           int64_t num_experts, const void *tables[kSegments],
-                           const QMoEExpertHook **hook) {
+int bindExperts(RuntimeState *state, const hipdnn_qmoe_offload_t *offload,
+                int64_t num_experts, const void *tables[kSegments],
+                const QMoEExpertHook **hook) {
   const int64_t node = offload->node;
   const int64_t num_nodes = offload->num_nodes;
   if (!state || num_experts <= 0 || num_nodes <= 0 || !state->disk_constants) {
@@ -1092,9 +1302,11 @@ int qmoe_expert_cache_bind(RuntimeState *state,
   }
   auto *c = static_cast<Cache *>(state->qmoe_expert_cache);
   if (!c) {
-    c = createCache(state, offload->constants, num_nodes, num_experts);
+    bool out_of_memory = false;
+    c = createCache(state, offload->constants, num_nodes, num_experts,
+                    out_of_memory);
     if (!c) {
-      state->qmoe_expert_cache_failed = true;
+      state->qmoe_expert_cache_failed = !out_of_memory;
       return -1;
     }
     if (!c->resident) {
@@ -1107,17 +1319,86 @@ int qmoe_expert_cache_bind(RuntimeState *state,
       }
     }
   }
-  if (c->num_nodes != num_nodes || c->num_experts != num_experts ||
-      registerNode(state, c, node, offload->constants) != 0) {
+  const int registered =
+      c->num_nodes != num_nodes || c->num_experts != num_experts
+          ? -1
+          : registerNode(state, c, node, offload->constants);
+  if (registered == kExpertAllocationFailed) {
+    // Recheck free memory and use slots next time, even with a configured cap.
+    state->qmoe_expert_cache_resident_oom = true;
+    destroyCache(state);
+    return -1;
+  }
+  if (registered != 0) {
     fprintf(stderr,
             "wrap_qmoe: node %lld does not match the expert cache layout\n",
             (long long)node);
     state->qmoe_expert_cache_failed = true;
     return -1;
   }
+  if (!c->resident) {
+    if (!c->pools[c->node_pool[node]].base &&
+        !rebuildPool(c, c->node_pool[node])) {
+      return -1;
+    }
+    c->locked_pool = c->node_pool[node];
+  }
   for (int j = 0; j < kSegments; ++j) {
     tables[j] = c->resident ? c->node_seg[node][j] : nullptr;
   }
   *hook = c->resident ? nullptr : &c->node_hook[node];
   return 0;
+}
+
+// Keep other sessions' reclaim requests off this cache while its operands
+// are in use. Local reclaim can still release pools outside locked_pool.
+struct BusyCache {
+  explicit BusyCache(RuntimeState *state) : state(state) {
+    hipdnn_ep_qmoe_cache_set_busy(state, 1);
+    state->qmoe_expert_cache_busy = true;
+  }
+  ~BusyCache() {
+    if (auto *cache = static_cast<Cache *>(state->qmoe_expert_cache))
+      cache->locked_pool = -1;
+    state->qmoe_expert_cache_busy = false;
+    hipdnn_ep_qmoe_cache_set_busy(state, 0);
+  }
+  RuntimeState *state;
+};
+
+} // namespace
+
+int qmoe_expert_cache_run(RuntimeState *state,
+                          const hipdnn_qmoe_offload_t *offload,
+                          int64_t num_experts,
+                          int (*run)(void *ctx, const void *const tables[6],
+                                     const QMoEExpertHook *hook),
+                          void *ctx) {
+  if (!state)
+    return -1;
+  int rc = 0;
+  for (int attempt = 0; attempt < 2; ++attempt) {
+    {
+      const BusyCache busy(state);
+      const void *tables[kSegments] = {};
+      const QMoEExpertHook *hook = nullptr;
+      state->workspace_unmet = 0;
+      rc = bindExperts(state, offload, num_experts, tables, &hook);
+      if (rc == 0)
+        rc = run(ctx, tables, hook);
+    }
+    const size_t unmet = state->workspace_unmet;
+    if (rc == 0 || unmet == 0)
+      break;
+    if (attempt > 0) {
+      fprintf(stderr, "wrap_qmoe: workspace of %zu bytes cannot be allocated\n",
+              unmet);
+      break;
+    }
+    // Retry workspace growth after releasing the bound operands, so even
+    // their pool may yield. Bind again after the workspace fits.
+    if (hipdnn_ep_state_ensure_workspace(state, unmet) != 0)
+      break;
+  }
+  return rc;
 }

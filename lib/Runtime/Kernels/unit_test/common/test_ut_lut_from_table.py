@@ -24,7 +24,7 @@ AUTOTUNE = HERE.parents[1] / 'hip/autotune'
 def synthetic(point, singleton=False):
     old = point['old_config']
     values = table.config_values(old)
-    field = 'swizzle' if 'route' in values else 'bkv'
+    field = 'waves' if 'waves' in values else 'swizzle' if 'route' in values else 'bkv'
     values[field] += 1
     default = old if singleton else table.config_text(values)
     configs = [default] if singleton else [default, old]
@@ -37,6 +37,13 @@ def synthetic(point, singleton=False):
                 phases=[dict(name='standard', measurements=measurements, excluded=[])],
                 winner=winner, selected=winner, insert_nondefault=bool(winner), uncertain=False,
                 decision_status='resolved', versus_default=measurements[winner]['versus_default'], wall_ms=10.)
+
+
+def empty_page_table():
+    """Private empty Page schema-2 document; production ships measured tables only."""
+    return dict(schema_version=2, kernel_abi='paged_fp16_pshd_v2', gpu_arch='unmeasured', op='paged_attention',
+                layout='PSHD', dtype='Fp16', model_key='representative-only', weight_m=1, weight_n=1, weight_k=1,
+                fallbacks=[], configs=[], points=[], configs_v2=[], fallbacks_v2=[])
 
 
 class TableTests(unittest.TestCase):
@@ -66,8 +73,127 @@ class TableTests(unittest.TestCase):
             self.assertNotEqual(result.returncode, 0)
         return result
 
+    def test_sparse_page_capacity_alias_roundtrip_and_guards(self):
+        import ut_sparse_paged_attention_lut as sparse
+        shape = ('B1_H16_G2_D256_P36_S256_M32_q1_past8191_k2051_countsfull'
+                 '_indicesrandom_mappermuted_alias1_scale0.0625_seed1223_errornone_syncoff')
+        doc = dict(schema_version=1, kernel_abi='sparse_paged_fp16_pshd_v1',
+                   gpu_arch='gfx1151', op='sparse_paged_attention', layout='PSHD',
+                   dtype='Fp16', configs=[dict(waves=4, splits=0)], points=[])
+        point = dict(shape=shape, phase='Decode', runtime_shape=sparse.runtime_key(shape), config=0)
+        doc['points'].append(point)
+        parsed, skipped = table.inventory(sparse.OP, doc)
+        self.assertFalse(skipped)
+        self.assertEqual(parsed[0]['old_config'], 'waves=4;splits=65')
+        self.assertEqual(point['runtime_shape'], 'b1_t1_h16_g2_d256_s256_k2051_z0_c8192')
+        self.assertEqual(sparse.runtime_key(shape.replace('countsfull', 'countshalf')), point['runtime_shape'])
+        original = copy.deepcopy(doc)
+        record = synthetic(parsed[0], singleton=True)
+        table.update_points(sparse.OP, doc, [record])
+        self.assertEqual(doc, original)
+        for bad in ('waves=3;splits=1', 'waves=4;splits=66', 'waves=4;waves=4;splits=1'):
+            with self.assertRaises(ValueError):
+                sparse.parse_config(shape, bad)
+        conflicting = copy.deepcopy(point)
+        conflicting['shape'] = shape.replace('countsfull', 'countshalf')
+        conflicting['config'] = 1
+        doc['configs'].append(dict(waves=4, splits=32))
+        doc['points'].append(conflicting)
+        with self.assertRaisesRegex(ValueError, 'capacity alias'):
+            table.inventory(sparse.OP, doc)
+
+    def test_sparse_page_rank_import_uses_native_decision(self):
+        import ut_sparse_paged_attention_lut as sparse
+        shape = ('B1_H16_G2_D256_P36_S256_M32_q1_past8191_k2051_countsfull'
+                 '_indicesrandom_mappermuted_alias1_scale0.0625_seed1223_errornone_syncoff')
+        doc = dict(schema_version=1, kernel_abi='sparse_paged_fp16_pshd_v1', gpu_arch='gfx1151',
+                   op='sparse_paged_attention', layout='PSHD', dtype='Fp16',
+                   configs=[dict(waves=4, splits=65)], points=[])
+        record = dict(leaf=sparse.LEAF, shape=shape, winner=1, insert_nondefault=False,
+                      candidates=[dict(config='waves=4;splits=65'), dict(config='waves=4;splits=32')])
+        table.update_points(sparse.OP, doc, [record])
+        self.assertEqual(doc['points'][0]['config'], 0)
+        record['insert_nondefault'] = True
+        table.update_points(sparse.OP, doc, [record])
+        self.assertEqual(doc['points'][0]['config'], 1)
+        self.assertEqual(len(doc['configs']), 2)
+        self.assertEqual(table.record_point(sparse.OP, record)['runtime_shape'], sparse.runtime_key(shape))
+        with self.assertRaises(ValueError):
+            sparse.shape(shape.replace('_q1_', '_q1+1_'))
+        with self.assertRaises(ValueError):
+            sparse.shape(shape.replace('countsfull', 'counts1+2'))
+
+    def test_gqa_versioned_stream_preserves_legacy_and_window_keys(self):
+        doc = dict(schema_version=9, configs=[dict(kind='Decode', use_wmma=0,
+                   bkv=16, hb=0, qw=0, mt=0, nd=0)], points=[dict(phase='Decode',
+                   head_dim='D256', kv_dtype='Fp16', num_heads=24, kv_num_heads=4,
+                   batch=1, seq_q=1, seq_kv=2008, splits=32, config=0)])
+        original = copy.deepcopy(doc)
+        point = table.inventory('gqa', doc)[0][0]
+        records = []
+        for window in [0, 4096]:
+            record = synthetic(point)
+            record['shape'] += f'_win{window}' if window else ''
+            record['candidates'][0]['config'] = point['old_config']
+            record['candidates'][1]['config'] = 'route=stream;wmma=0;splits=5;bkv=0;hb=6;qw=0;mt=0;nd=0'
+            records.append(record)
+        table.update_points('gqa', doc, records, versioned=True)
+        self.assertEqual(doc['points'], original['points'])
+        self.assertEqual(doc['configs'][:1], original['configs'])
+        self.assertEqual(doc['schema_version'], 10)
+        self.assertEqual([p['local_window'] for p in doc['v2_points']], [0, 4096])
+        points, skipped = table.inventory('gqa', doc, versioned=True)
+        self.assertFalse(skipped)
+        self.assertEqual(len(points), 2)
+        self.assertNotEqual(points[0]['key'], points[1]['key'])
+        self.assertTrue(points[1]['shape'].endswith('_win4096'))
+        with self.assertRaisesRegex(ValueError, 'versioned'):
+            table.update_points('gqa', original, records[:1])
+
+    def test_gqa_versioned_slice_roundtrip_and_rejection(self):
+        doc = dict(schema_version=9, configs=[dict(kind='Prefill', use_wmma=0,
+                   bkv=32, hb=3, qw=0, mt=0, nd=2)], points=[dict(phase='PrefillV8x',
+                   head_dim='D256', kv_dtype='Fp16', num_heads=24, kv_num_heads=4,
+                   batch=1, seq_q=512, seq_kv=16384, splits=0, config=0)])
+        point = table.inventory('gqa', doc)[0][0]
+        record = synthetic(point)
+        record['candidates'][0]['config'] = point['old_config']
+        expected = 'slice=1;wmma=0;splits=0;bkv=32;hb=6;qw=0;mt=0;nd=2'
+        record['candidates'][1]['config'] = expected
+        table.update_points('gqa', doc, [record], versioned=True)
+        points, skipped = table.inventory('gqa', doc, versioned=True)
+        self.assertFalse(skipped)
+        self.assertEqual(points[0]['old_config'], expected)
+        self.assertEqual(points[0]['point']['splits'], 1)
+        bad = copy.deepcopy(doc); bad['v2_points'][0]['local_window'] = 1024
+        points, skipped = table.inventory('gqa', bad, versioned=True)
+        self.assertFalse(points)
+        self.assertIn('unsupported sliced', skipped[0]['reason'])
+
+    def test_gqa_versioned_measured_default_preserves_legacy(self):
+        # Native default and an installed legacy LUT answer can differ. A
+        # measured default winner must be representable in the additive vector.
+        doc = dict(schema_version=9, configs=[dict(kind='Prefill', use_wmma=0,
+                   bkv=32, hb=2, qw=0, mt=0, nd=2)], points=[dict(phase='PrefillV8x',
+                   head_dim='D256', kv_dtype='Fp16', num_heads=16, kv_num_heads=8,
+                   batch=1, seq_q=392, seq_kv=392, splits=0, config=0)])
+        original = copy.deepcopy(doc)
+        point = table.inventory('gqa', doc)[0][0]
+        record = synthetic(point, singleton=True)
+        record['shape'] += '_win1024'
+        expected = 'wmma=0;splits=0;bkv=16;hb=2;qw=0;mt=0;nd=2'
+        record['candidates'][0]['config'] = expected
+        table.update_points('gqa', doc, [record], versioned=True)
+        self.assertEqual(doc['points'], original['points'])
+        self.assertEqual(doc['configs'][:1], original['configs'])
+        points, skipped = table.inventory('gqa', doc, versioned=True)
+        self.assertFalse(skipped)
+        self.assertEqual(len(points), 1)
+        self.assertEqual(points[0]['old_config'], expected)
+        self.assertEqual(points[0]['point']['local_window'], 1024)
+
     def test_paged_mrope_leaf_and_roundtrip(self):
-        doc=table.read_table(AUTOTUNE/'paged_attention/lut/empty.json')
+        doc=empty_page_table()
         doc['gpu_arch']='gfx1151'
         doc['configs_v2']=[dict(splits=16,bkv=0,hb=0,qw=0,mt=0,nd=0),
                            dict(splits=0,bkv=32,hb=1,qw=2,mt=1,nd=0)]
@@ -127,7 +253,7 @@ class TableTests(unittest.TestCase):
             with self.assertRaises(ValueError):table.paged_config(invalid_shape,text)
         self.assertEqual(table.paged_config(shape,'splits=16;bkv=0'),dict(splits=16,bkv=0))
 
-        doc=table.read_table(AUTOTUNE/'paged_attention/lut/empty.json')
+        doc=empty_page_table()
         doc['gpu_arch']='gfx1151'
         doc['configs_v2']=[table.config_values(old)]
         doc['fallbacks_v2']=[table.config_values(old)]
@@ -165,7 +291,7 @@ class TableTests(unittest.TestCase):
         self.assertEqual(json.loads(again.read_text()),deployed)
 
     def test_paged_deployable_runtime_aliases(self):
-        doc=table.read_table(AUTOTUNE/'paged_attention/lut/empty.json')
+        doc=empty_page_table()
         doc['gpu_arch']='gfx1151'
         doc['configs_v2']=[dict(splits=0,bkv=32,hb=1,qw=2,mt=1,nd=0),
                            dict(splits=0,bkv=32,hb=2,qw=2,mt=1,nd=0)]
@@ -215,8 +341,97 @@ class TableTests(unittest.TestCase):
         receipt=table.add_paged_runtime_aliases(phase,[dict(shape=recipe['shape'],leaf=recipe['leaf'])])
         self.assertEqual(len(receipt['skipped']),1)
 
+    def test_paged_native_candidate_alignment(self):
+        # Mirrors gqa_kernel.hip pagedConfigs: D256 window prefill, the
+        # six-head v8x layout, sliced prefill and streaming decode tuples.
+        def shape(phase, h=24, g=4, d=256, p=85, q=512, past=17408, win=-1):
+            return (f'{phase}_B1_H{h}_G{g}_D{d}_P{p}_S256_M{p}_q{q}_past{past}_rope0_rD0_inter0_pos4096'
+                    f'_scale0.0625_win{win}_cap0_mappermuted_shared0_seed1218_errnone')
+        long_prefill, short_prefill = shape('prefill'), shape('prefill', p=20, past=1024)
+        window_prefill = shape('prefill', h=16, g=8, p=27, q=2283, past=0, win=1024)
+        self.assertEqual(table.paged_shape(window_prefill)['window'], 1024)
+        self.assertEqual(table.paged_prefill_slices(table.paged_shape(long_prefill)), 3)
+        self.assertEqual(table.paged_prefill_slices(table.paged_shape(short_prefill)), 1)
+        self.assertEqual(table.paged_prefill_slices(table.paged_shape(window_prefill)), 1)
+        for text in ['splits=0;bkv=32;hb=2;qw=0;mt=1;nd=2', 'splits=1;bkv=32;hb=3;qw=0;mt=1;nd=2',
+                     'splits=0;bkv=16;hb=6;qw=0;mt=1;nd=2', 'splits=1;bkv=32;hb=6;qw=0;mt=1;nd=2',
+                     'splits=1;bkv=16;hb=2;qw=0;mt=1;nd=4']:
+            self.assertEqual(table.paged_config(long_prefill, text)['mt'], 1)
+        for text in ['splits=0;bkv=32;hb=2;qw=0;mt=1;nd=2', 'splits=0;bkv=32;hb=2;qw=0;mt=1;nd=4']:
+            self.assertEqual(table.paged_config(window_prefill, text)['nd'], int(text[-1]))
+        for subject, text in [(short_prefill, 'splits=1;bkv=32;hb=2;qw=0;mt=1;nd=2'),
+                              (window_prefill, 'splits=1;bkv=32;hb=2;qw=0;mt=1;nd=2'),
+                              (window_prefill, 'splits=0;bkv=32;hb=6;qw=0;mt=1;nd=2'),
+                              (long_prefill, 'splits=0;bkv=32;hb=6;qw=0;mt=1;nd=4'),
+                              (long_prefill, 'splits=0;bkv=64;hb=2;qw=0;mt=1;nd=2'),
+                              (long_prefill, 'splits=2;bkv=32;hb=2;qw=0;mt=1;nd=2')]:
+            with self.assertRaises(ValueError): table.paged_config(subject, text)
+        d128 = long_prefill.replace('_D256_', '_D128_')
+        self.assertEqual(table.paged_config(d128, 'splits=1;bkv=32;hb=2;qw=0;mt=1;nd=2')['splits'], 1)
+        with self.assertRaises(ValueError): table.paged_config(d128, 'splits=0;bkv=32;hb=6;qw=0;mt=1;nd=2')
+        with self.assertRaises(ValueError):
+            table.paged_config(d128.replace('_win-1_', '_win64_'), 'splits=0;bkv=32;hb=2;qw=0;mt=1;nd=2')
+        decode = shape('decode', q=1, past=18460)
+        for text in ['splits=5;bkv=8;hb=6;qw=0;mt=1;nd=0', 'splits=1;bkv=8;hb=6;qw=0;mt=1;nd=0',
+                     'splits=64;bkv=0;hb=3;qw=0;mt=0;nd=0', 'splits=0;bkv=0;hb=0;qw=0;mt=0;nd=0']:
+            self.assertIn('hb', table.paged_config(decode, text))
+        gemma = shape('decode', h=16, g=8, q=1, past=455, p=20, win=1024)
+        self.assertEqual(table.paged_config(gemma, 'splits=3;bkv=8;hb=2;qw=0;mt=1;nd=0')['hb'], 2)
+        d128_decode = decode.replace('_D256_', '_D128_')
+        self.assertEqual(table.paged_config(d128_decode, 'splits=20;bkv=16;hb=6;qw=0;mt=1;nd=0')['bkv'], 16)
+        for subject, text in [(decode, 'splits=5;bkv=8;hb=2;qw=0;mt=1;nd=0'),
+                              (decode, 'splits=5;bkv=16;hb=6;qw=0;mt=1;nd=0'),
+                              (decode, 'splits=0;bkv=8;hb=6;qw=0;mt=1;nd=0'),
+                              (decode, 'splits=3;bkv=0;hb=2;qw=0;mt=0;nd=0'),
+                              (decode, 'splits=5;bkv=0'),
+                              (decode.replace('_D256_', '_D96_'), 'splits=5;bkv=8;hb=6;qw=0;mt=1;nd=0'),
+                              (decode.replace('_P85_S256_M85_', '_P2_S16_M2_').replace('past18460', 'past30'),
+                               'splits=3;bkv=8;hb=6;qw=0;mt=1;nd=0')]:
+            with self.assertRaises(ValueError): table.paged_config(subject, text)
+        tiny = decode.replace('_P85_S256_M85_', '_P2_S16_M2_').replace('past18460', 'past30')
+        self.assertEqual(table.paged_config(tiny, 'splits=2;bkv=8;hb=6;qw=0;mt=1;nd=0')['splits'], 2)
+        with self.assertRaises(ValueError): table.paged_shape(decode.replace('_D256_', '_D512_'))
+
+    def test_paged_capacity_alias_family(self):
+        doc = empty_page_table()
+        doc['gpu_arch'] = 'gfx1151'
+        doc['configs_v2'] = [dict(splits=0, bkv=0, hb=3, qw=0, mt=0, nd=0)]
+        base = ('decode_B1_H24_G4_D256_P20_S256_M20_q1_past{}_rope0_rD0_inter0_pos4096'
+                '_scale0.0625_win-1_cap0_mappermuted_shared0_seed1218_errnone')
+        shapes = [base.format(past) for past in (2007, 2070, 2133)]
+        doc['points'] = [dict(phase='decode', shape=s, config=0) for s in shapes]
+        points, skipped = table.inventory('paged_attention', doc)
+        self.assertFalse(skipped)
+        winners = ['splits=5;bkv=8;hb=6;qw=0;mt=1;nd=0'] * 3
+        def build(name, winners, capacity):
+            records = []
+            for point, winner in zip(points, winners):
+                record = synthetic(dict(point, old_config=winner))
+                record['candidates'][0]['config'] = 'splits=0;bkv=0;hb=3;qw=0;mt=0;nd=0'
+                records.append(record)
+            source = self.root / (name + '-base.json'); source.write_text(json.dumps(doc))
+            log = self.root / (name + '.log'); log.write_text(''.join('UT_RANK ' + json.dumps(r) + '\n' for r in records))
+            listed = self.root / (name + '.txt'); listed.write_text('\n'.join(capacity) + '\n')
+            output = self.root / (name + '.json')
+            return output, self.cli('paged_attention', 'rank-build', '--base', source, '--rank-log', log, '--out', output,
+                                    '--runtime-aliases', '--capacity-aliases', listed, success=bool(capacity is not None and name != 'conflict'))
+        output, _ = build('family', winners, [shapes[0]])
+        deployed = json.loads(output.read_text())
+        capacity = ('decode_model_b1_t1_h24_g4_d256_p20_s256_cols20_qbound0_kvbound0_lower0_qupper1_kvlimit5120'
+                    '_window-1_rotary0_scale0.0625_maxpos0_modelookup')
+        self.assertEqual(deployed['points'][0]['runtime_shape'], capacity)
+        self.assertEqual(deployed['points'][1]['runtime_shape'], table.paged_runtime_key(shapes[1]))
+        self.assertEqual(len(table.validate_paged_runtime_aliases(deployed)), 3)
+        build('conflict', [winners[0], winners[0], 'splits=8;bkv=0;hb=3;qw=0;mt=0;nd=0'], [shapes[0]])
+        unmeasured = self.root / 'unmeasured.txt'; unmeasured.write_text(shapes[0].replace('past2007', 'past9') + '\n')
+        self.cli('paged_attention', 'rank-build', '--base', self.root / 'family-base.json', '--rank-log',
+                 self.root / 'family.log', '--out', self.root / 'x.json', '--runtime-aliases',
+                 '--capacity-aliases', unmeasured, success=False)
+        self.cli('paged_attention', 'rank-build', '--base', self.root / 'family-base.json', '--rank-log',
+                 self.root / 'family.log', '--out', self.root / 'y.json', '--capacity-aliases', unmeasured, success=False)
+
     def test_paged_exact_ragged_roundtrip(self):
-        doc=table.read_table(AUTOTUNE/'paged_attention/lut/empty.json')
+        doc=empty_page_table()
         doc.update(schema_version=1,kernel_abi='paged_fp16_pshd_v1');doc.pop('configs_v2',None);doc.pop('fallbacks_v2',None)
         shapes=[
           'decode_B3_H8_G2_D128_P64_S17_M8_q1+0+1_past16+17+18_rope0_rD0_inter0_pos4096_scale0_win-1_cap0_mappermuted_shared0_seed1119_errnone',
@@ -289,7 +504,7 @@ class TableTests(unittest.TestCase):
         print('ROUNDTRIP paged_attention: exact ragged keys, duplicate indices, fields/order preserved PASS')
 
     def test_full_existing_tables_roundtrip(self):
-        for op in ('matmul_nbits', 'gqa'):
+        for op in ('matmul_nbits', 'gqa', 'paged_attention'):
             source = AUTOTUNE / op / 'lut/gfx1151.json'
             doc = table.read_table(source)
             csv_path = self.root / (op + '.csv')

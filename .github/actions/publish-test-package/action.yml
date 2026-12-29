@@ -1,0 +1,94 @@
+##
+## Copyright (C) 2026 Advanced Micro Devices, Inc. All rights reserved.
+## Licensed under the MIT License.
+##
+name: Publish test package to Artifactory
+description: >-
+  Zip a staged test package, upload it with the JFrog CLI to the
+  PHX_test_case_package repository, check that it can be downloaded
+  anonymously, and output its URL for the GPU test jobs.
+
+# Used by the self-hosted Windows-Build runner, which sits on the AMD network
+# next to the GPU test boards: handing them an Artifactory URL avoids the round
+# trip through GitHub artifact storage. The runner must have jf on PATH and a
+# configured server for the Artifactory instance (jf config add). The default
+# server is used unless the server-id input names another one. The anonymous
+# check after the upload catches a server that points elsewhere, because the
+# GPU test boards download without credentials.
+inputs:
+  path:
+    description: Directory holding the staged package.
+    required: true
+  name:
+    description: Package name; the archive is <name>.zip.
+    required: true
+  server-id:
+    description: jf server ID to upload with. Empty uses the default server.
+    required: false
+    default: ""
+  base-url:
+    description: Artifactory URL that the GPU test boards download from.
+    required: false
+    default: https://xcoartifact06.amd.com/artifactory
+  repo-path:
+    description: Repository and folder that per-run folders are created under.
+    required: false
+    default: PHX_test_case_package/hip-ep
+
+outputs:
+  url:
+    description: Anonymous download URL of the uploaded archive.
+    value: ${{ steps.upload.outputs.url }}
+
+runs:
+  using: composite
+  steps:
+    - name: Upload ${{ inputs.name }} to Artifactory
+      id: upload
+      shell: bash
+      env:
+        PKG_DIR: ${{ inputs.path }}
+        PKG_NAME: ${{ inputs.name }}
+        SERVER_ID: ${{ inputs.server-id }}
+        BASE_URL: ${{ inputs.base-url }}
+        REPO_PATH: ${{ inputs.repo-path }}
+      run: |
+        set -euo pipefail
+        command -v jf >/dev/null || { echo "::error::jf (JFrog CLI) is not on PATH of runner $RUNNER_NAME"; exit 1; }
+
+        # One folder per run attempt, so a re-run never overwrites the archive
+        # an earlier attempt's GPU jobs may still be downloading.
+        dest="$REPO_PATH/$GITHUB_RUN_ID/$GITHUB_RUN_ATTEMPT/$PKG_NAME.zip"
+        # jf reads the source as a pattern in which a backslash escapes, so
+        # give it forward slashes on Windows.
+        tmp="$RUNNER_TEMP"
+        command -v cygpath >/dev/null && tmp=$(cygpath -m "$tmp")
+        archive="$tmp/$PKG_NAME.zip"
+        rm -f "$archive"
+        # Paths inside the archive are relative to PKG_DIR, so the boards
+        # extract it straight into their package directory.
+        python -c 'import os, sys, zipfile
+        src, out = sys.argv[1], sys.argv[2]
+        with zipfile.ZipFile(out, "w", zipfile.ZIP_DEFLATED, compresslevel=1) as z:
+            for d, _, fs in os.walk(src):
+                for f in fs:
+                    p = os.path.join(d, f)
+                    z.write(p, os.path.relpath(p, src))' "$PKG_DIR" "$archive"
+        ls -l "$archive"
+
+        server=()
+        [ -n "$SERVER_ID" ] && server=(--server-id "$SERVER_ID")
+        jf rt upload "${server[@]}" --flat=true --fail-no-op=true \
+          --target-props "github.repository=$GITHUB_REPOSITORY;github.run_id=$GITHUB_RUN_ID;github.sha=$GITHUB_SHA" \
+          "$archive" "$dest"
+        rm -f "$archive"
+
+        url="${BASE_URL%/}/$dest"
+        code=$(curl -sSIL -o /dev/null -w '%{http_code}' --retry 3 "$url") || code=000
+        if [ "$code" != "200" ]; then
+          echo "::error::$url is not anonymously downloadable (HTTP $code). Check that jf's server on runner $RUNNER_NAME is ${BASE_URL%/}."
+          exit 1
+        fi
+        echo "Published $url"
+        echo "url=$url" >> "$GITHUB_OUTPUT"
+        echo "- $PKG_NAME: $url" >> "$GITHUB_STEP_SUMMARY"

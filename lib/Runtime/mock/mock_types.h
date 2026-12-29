@@ -25,6 +25,7 @@ struct hipDeviceProp_t {
 };
 
 #define hipSuccess 0
+#define hipErrorOutOfMemory 2
 #define HIPBLAS_STATUS_SUCCESS 0
 #define hipMemcpyHostToDevice 0
 #define hipMemcpyDeviceToHost 1
@@ -42,6 +43,7 @@ struct hipDeviceProp_t {
 // Forward declarations for mock GPU functions (defined in mock_gpu.cpp)
 extern "C" hipError_t hipGetDeviceCount(int *count);
 extern "C" hipError_t hipSetDevice(int device);
+extern "C" hipError_t hipGetDevice(int *device);
 extern "C" hipError_t hipGetDeviceProperties(hipDeviceProp_t *prop, int device);
 extern "C" hipError_t hipStreamCreate(hipStream_t *stream);
 extern "C" hipError_t hipStreamCreateWithFlags(hipStream_t *stream,
@@ -66,6 +68,7 @@ extern "C" hipError_t hipEventCreateWithFlags(hipEvent_t *event,
 extern "C" hipError_t hipEventDestroy(hipEvent_t event);
 extern "C" hipError_t hipEventRecord(hipEvent_t event, hipStream_t stream);
 extern "C" hipError_t hipEventSynchronize(hipEvent_t event);
+extern "C" hipError_t hipEventQuery(hipEvent_t event);
 extern "C" hipError_t hipEventElapsedTime(float *ms, hipEvent_t start,
                                           hipEvent_t stop);
 extern "C" hipError_t hipHostGetDevicePointer(void **devPtr, void *hstPtr,

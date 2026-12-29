@@ -74,6 +74,13 @@ if(ENABLE_ROCMLIRTRITON)
 else()
     set(HIPDNN_ROCMLIR_LIT_FEATURE "False")
 endif()
+# The PyTorch frontend (HIPDNN_EP_BUILD_PYTORCH) is tested when it is built: the
+# `hip_pytorch` lit feature gates test/lit/Frontend/PyTorch.
+if(HIPDNN_EP_BUILD_PYTORCH)
+    set(HIPDNN_PYTORCH_LIT_FEATURE "True")
+else()
+    set(HIPDNN_PYTORCH_LIT_FEATURE "False")
+endif()
 # The Loom compiler backend (HIP_EP_ENABLE_LOOM): the `hip_loom` lit feature.
 if(HIP_EP_ENABLE_LOOM)
     set(HIP_EP_LOOM_LIT_FEATURE "True")

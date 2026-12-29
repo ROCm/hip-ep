@@ -54,8 +54,11 @@ public:
       : builder(builder), location(location), function(function) {}
 
   LogicalResult fail(llvm::StringRef message) {
-    return emitError(location) << "invalid host launch graph: " << message;
+    errorMessage = message.str();
+    return failure();
   }
+  llvm::StringRef getError() const { return errorMessage; }
+
   Value constant(int64_t value, unsigned bits = 64) {
     auto type = builder.getIntegerType(bits);
     return LLVM::ConstantOp::create(builder, location, type,
@@ -377,27 +380,35 @@ private:
   Location location;
   LLVM::LLVMFuncOp function;
   SmallVector<TypedValue> values;
+  std::string errorMessage;
 };
 } // namespace
 
-FailureOr<LLVM::LLVMFuncOp>
-mlir::hip::loom::lowerHostLaunch(const llvm::json::Object &graph,
-                                 OpBuilder &builder, Location location,
-                                 llvm::StringRef name) {
-  OpBuilder::InsertionGuard guard(builder);
-  auto pointer = LLVM::LLVMPointerType::get(builder.getContext());
+llvm::Expected<OwningOpRef<LLVM::LLVMFuncOp>>
+mlir::hip::loom::buildHostLaunch(const llvm::json::Object &graph,
+                                 Location location, llvm::StringRef name) {
+  OpBuilder builder(location.getContext());
+  auto pointer = LLVM::LLVMPointerType::get(location.getContext());
   auto type = LLVM::LLVMFunctionType::get(
       builder.getI32Type(),
       {pointer, builder.getI64Type(), pointer, builder.getI64Type()});
   // The caller may be a conversion rewriter. Build privately so rejection
   // cannot erase operations behind its rollback bookkeeping.
-  OwningOpRef<ModuleOp> staging(ModuleOp::create(location));
-  OpBuilder stagingBuilder(builder.getContext());
-  stagingBuilder.setInsertionPointToStart(staging->getBody());
-  auto function =
-      LLVM::LLVMFuncOp::create(stagingBuilder, location, name, type);
-  Lowering lowering(stagingBuilder, location, function);
+  OwningOpRef<LLVM::LLVMFuncOp> function(
+      LLVM::LLVMFuncOp::create(builder, location, name, type));
+  Lowering lowering(builder, location, *function);
   if (failed(lowering.emit(graph)))
-    return failure();
-  return cast<LLVM::LLVMFuncOp>(builder.clone(*function.getOperation()));
+    return llvm::createStringError("invalid host launch graph: " +
+                                   lowering.getError());
+  return function;
+}
+
+FailureOr<LLVM::LLVMFuncOp>
+mlir::hip::loom::lowerHostLaunch(const llvm::json::Object &graph,
+                                 OpBuilder &builder, Location location,
+                                 llvm::StringRef name) {
+  auto function = buildHostLaunch(graph, location, name);
+  if (!function)
+    return emitError(location) << llvm::toString(function.takeError());
+  return cast<LLVM::LLVMFuncOp>(builder.insert(function->release()));
 }

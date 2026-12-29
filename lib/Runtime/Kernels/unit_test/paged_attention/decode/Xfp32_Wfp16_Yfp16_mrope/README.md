@@ -31,8 +31,8 @@ the existing OFFLOAD selection (`gfx11-generic`, `gfx11-7-generic`).
 launching GPU work. Every tier retains the explicit RoPE/window categorical
 matrix: full context (-1 and 0), window one, a window crossing physical pages,
 and a window larger than the context. FP16 covers RoPE off/on; the MRoPE leaf
-crosses both layouts and partial/full rotation. D256 positive-window prefill
-remains a rejection case; decode D256 positive windows are normal cases.
+crosses both layouts and partial/full rotation. D256 positive windows are
+covered numerically in both prefill and decode.
 The native descriptor's reserved SOFTCAP field is a legacy ABI check only;
 the HIP op and compiled runtime wrappers have no softcap parameter.
 
@@ -58,3 +58,19 @@ ranking and LUT refresh remain available. Native recipes retain their FP32 leaf
 identity and must not be replayed as FP16 inputs. The optional `runtime_shape`
 LUT key aliases address the native HIP dispatcher; model-wrapper integration and
 its end-to-end validation will be added separately.
+
+## Cooperative validation and streaming coverage
+
+Every coverage tier includes B=256/257. Prefill additionally checks the
+1024/1025 written-page boundary using page size one. The fused append path
+uses a conservative host bound and retains separate validation/append when
+the cooperative validator would otherwise require serial fallback.
+
+For D128/D256 native decode, each unpinned, non-ranking case also checks every
+catalogued streaming configuration (`mt=1`) against the same CPU reference,
+complete cache contents, readonly inputs and guards. `STREAM_CONFIG_CHECK`
+records these correctness-only checks; the chosen configuration is restored
+before normal timing. Runtime-wrapper calls retain their own selection.
+Streaming tuples may use non-power-of-two splits and nonzero BKV/HB fields;
+the production catalog/validator is authoritative. Existing `mt=0` tuples and
+LUT/JSON/FB configuration meanings remain valid. No new CLI argument is added.

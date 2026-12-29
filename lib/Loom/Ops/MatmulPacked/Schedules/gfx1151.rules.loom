@@ -24,6 +24,79 @@ template.def<@hip.packed.f32.group_row_tiles> priority(2) @hip_gfx1151_group_row
   template.return %yes : i1
 }
 
+// At M = 1 each IQ1_S or IQ1_M octet's codebook lookup serves one row, and the
+// global gather leaves the single-row kernel below its VALU bound on Strix.
+// Stage the 4 KB packed grid in workgroup memory from 256 output columns, the
+// group row tiles' boundary (hip.packed.f32.group_tile_min_columns). Below it
+// the row kernel serves every row of a narrow projection and the per-workgroup
+// staging is not repaid (N = 1 and 48 lost on halo20, N = 320 gained).
+template.decl @hip.packed.f32.row_grouped_scale_grid(%n: index) -> (i1)
+template.def<@hip.packed.f32.row_grouped_scale_grid> priority(2) @hip_gfx1151_row_grouped_scale_grid(%n: index) -> (i1) {
+  %min_columns = index.constant 256 : index
+  %wide = index.cmp uge, %n, %min_columns : index
+  template.return %wide : i1
+}
+
+func.decl @hip_iq_values4_sign_first(%grid: vector<4xi8>, %db: f32, %signs: index,
+    %lane: index) -> (vector<4xf32>)
+
+// The IQ2 and IQ3 decoders are VALU-bound at M = 1 on Strix, so they sign each
+// grid magnitude before the scale multiply (packet.loom's sign-first body,
+// one instruction fewer per weight, bitwise the same weights).
+func.def public inline @hip_iq_values4(%grid: vector<4xi8>, %db: f32, %signs: index,
+    %lane: index) -> (vector<4xf32>) {
+  %result = func.call @hip_iq_values4_sign_first(%grid, %db, %signs, %lane) : (vector<4xi8>, f32, index, index) -> (vector<4xf32>)
+  func.return %result : vector<4xf32>
+}
+
+// Pair the output columns of a single IQ1_S or IQ1_M row (rows_f32_iq_pair
+// with the staged packed grid) when the paired grid gives at least 12
+// workgroups per CU, K is at least 2048 and N is at most 152064. On Strix at
+// M = 1 the pair was 1-14% faster on every measured projection from N = 4096
+// (K 2048-14336, up to 14% on the 152064x5120 output head analog). Below 12
+// paired workgroups per CU IQ1_M lost up to 3% (N = 2560 and 2816). Wider
+// vocabulary heads (N 248320 and 262144) keep the codebook column kernel,
+// which took 0.58-0.69 of the pair's time there.
+template.decl @hip.packed.f32.grouped_scale_pair(%n: index, %k: index) -> (i1)
+template.def<@hip.packed.f32.grouped_scale_pair> priority(2) @hip_gfx1151_grouped_scale_pair(%n: index, %k: index) -> (i1) {
+  %one = index.constant 1 : index
+  %min_groups_per_cu = index.constant 12 : index
+  %min_reduction = index.constant 2048 : index
+  %max_columns = index.constant 152064 : index
+  %paired = scalar.constant true : i1
+  %groups = func.call pure @hip_iq_row_groups(%n, %paired) : (index, i1) -> (index)
+  %cus = func.call pure @hip_target_active_cus_or(%one) : (index) -> (index)
+  %minimum = index.mul %cus, %min_groups_per_cu : index
+  %enough_groups = index.cmp uge, %groups, %minimum : index
+  %long_rows = index.cmp uge, %k, %min_reduction : index
+  %measured_columns = index.cmp ule, %n, %max_columns : index
+  %shape = scalar.andi %enough_groups, %long_rows : i1
+  %use = scalar.andi %shape, %measured_columns : i1
+  template.return %use : i1
+}
+
+// Pair the output columns of a single IQ2_XS or IQ2_S row (rows_f32_iq_pair
+// with the staged sign grid) under the staged-grid decoders' rule: at least 12
+// paired workgroups per CU and K of 4096 or more. On Strix at M = 1 the pair
+// was 4-112% faster at all 20 measured projections inside the rule (N
+// 4096-152064, K 5120-53248), most at long rows, where the single-column row
+// kernel is bound by rereading the F32 activation row. Below 12 paired
+// workgroups per CU (N = 640 and 2816) it was up to 4% slower.
+template.decl @hip.packed.f32.sign_column_pair(%n: index, %k: index) -> (i1)
+template.def<@hip.packed.f32.sign_column_pair> priority(2) @hip_gfx1151_sign_column_pair(%n: index, %k: index) -> (i1) {
+  %one = index.constant 1 : index
+  %min_groups_per_cu = index.constant 12 : index
+  %min_reduction = index.constant 4096 : index
+  %paired = scalar.constant true : i1
+  %groups = func.call pure @hip_iq_row_groups(%n, %paired) : (index, i1) -> (index)
+  %cus = func.call pure @hip_target_active_cus_or(%one) : (index) -> (index)
+  %minimum = index.mul %cus, %min_groups_per_cu : index
+  %enough_groups = index.cmp uge, %groups, %minimum : index
+  %long_rows = index.cmp uge, %k, %min_reduction : index
+  %use = scalar.andi %enough_groups, %long_rows : i1
+  template.return %use : i1
+}
+
 // Two adjacent output columns per wave of a group row tile share each
 // activation load (the tiles are bound by their activation reads on Strix).
 template.decl @hip.packed.f32.group_tile_columns(%n: index, %k: index, %blocks: index) -> (index)
@@ -494,26 +567,30 @@ func.def public pure inline @hip_matmul_f32_short_square(%format: index, %n: ind
   func.return %eligible : i1
 }
 
-// Pair output columns on the FFN and QKV-input projections, where paired
-// resident rows measured faster for every decoder whose codebook the row
-// kernel stages (the command launches the pair only for those, and only for a
-// single row; from two rows the codebook batch runs). The command program
-// retains the M16 WMMA cutoff and the plain F32 route.
+func.decl pure @hip_iq_row_groups(%n: index, %paired: i1) -> (index)
+func.decl pure @hip_target_active_cus_or(%fallback: index) -> (index)
+
+// Pair output columns (rows_f32_iq_pair) for the decoders whose codebook the
+// row kernel stages (the command launches the pair only for those, and only
+// for a single row; from two rows the codebook batch runs). Two columns per
+// wave share each activation load and halve the workgroups. On Strix at M = 1
+// the pair was 2-10% faster than one column per wave for IQ2_XXS, IQ3_XXS and
+// IQ3_S from N = 4096 (at least 12 paired workgroups per CU on 40 CUs) with K
+// of 4096 or more. It lost up to 5% at N = 2816 (about 9 per CU), and IQ3_S
+// lost 2% at K = 2048. The command program retains the M16 WMMA cutoff and the
+// plain F32 route.
 func.def public pure inline @hip_matmul_f32_iq_pair(%format: index, %n: index, %k: index) -> (i1) {
-  %hidden = index.constant 5120 : index
-  %intermediate = index.constant 17408 : index
-  %qkv = index.constant 10240 : index
-  %n_hidden = index.cmp eq, %n, %hidden : index
-  %k_hidden = index.cmp eq, %k, %hidden : index
-  %n_intermediate = index.cmp eq, %n, %intermediate : index
-  %k_intermediate = index.cmp eq, %k, %intermediate : index
-  %up = scalar.andi %n_intermediate, %k_hidden : i1
-  %down = scalar.andi %n_hidden, %k_intermediate : i1
-  %ffn = scalar.ori %up, %down : i1
-  %n_qkv = index.cmp eq, %n, %qkv : index
-  %qkv_input = scalar.andi %n_qkv, %k_hidden : i1
-  %paired = scalar.ori %ffn, %qkv_input : i1
-  func.return %paired : i1
+  %one = index.constant 1 : index
+  %min_groups_per_cu = index.constant 12 : index
+  %min_reduction = index.constant 4096 : index
+  %paired = scalar.constant true : i1
+  %groups = func.call pure @hip_iq_row_groups(%n, %paired) : (index, i1) -> (index)
+  %cus = func.call pure @hip_target_active_cus_or(%one) : (index) -> (index)
+  %minimum = index.mul %cus, %min_groups_per_cu : index
+  %enough_groups = index.cmp uge, %groups, %minimum : index
+  %long_rows = index.cmp uge, %k, %min_reduction : index
+  %use = scalar.andi %enough_groups, %long_rows : i1
+  func.return %use : i1
 }
 
 

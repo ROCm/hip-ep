@@ -13,7 +13,7 @@
 //
 // A function pass may not write its parent module: other threads may be
 // writing it at the same time, and writes get lost or mixed. This module pass
-// runs right after hip-pool-allocs, alone, and copies the entry function's
+// runs after optional pool domain conflict resolution and copies the entry's
 // summary onto the module, where hip-generate-interface reads it to size
 // pool 0 at session start (hipdnn_ep_pool_init). Only @main_graph's summary
 // is used at run time; outlined If/Loop/Scan bodies get their pools from
@@ -21,14 +21,14 @@
 // later passes see the module summary only.
 //
 // The eager pool that hipdnn_ep_pool_init sizes from this summary is the
-// runtime's domain 0, which is @main_graph's domain 0. If hip.get_pool ids are
-// ever made unique across the module (one id range per function), @main_graph
-// must keep the range that starts at 0 for this to stay true. Today it does:
-// the outline passes append bodies after @main_graph.
+// runtime's domain 0, which is @main_graph's domain 0. Conflict resolution
+// preserves the entry's domain IDs regardless of function order.
 //
 //===----------------------------------------------------------------------===//
 
+#include "PoolMetadata.h"
 #include "hip/Dialect/Hip/IR/HipDialect.h"
+#include "hip/Dialect/Hip/Transforms/FunctionRoles.h"
 #include "hip/Dialect/Hip/Transforms/Passes.h"
 
 #include "mlir/Dialect/Func/IR/FuncOps.h"
@@ -44,15 +44,11 @@ namespace hip {
 
 namespace {
 
-constexpr llvm::StringLiteral kPoolMetadataAttrs[] = {
-    "hipdnn.pool_size",    "hipdnn.buffer_count", "hipdnn.buffer_offsets",
-    "hipdnn.domain_count", "hipdnn.pool_sizes",   "hipdnn.buffer_domains"};
-
 struct CollectPoolMetadataPass
     : public impl::CollectPoolMetadataPassBase<CollectPoolMetadataPass> {
   void runOnOperation() override {
     ModuleOp module = getOperation();
-    auto entry = module.lookupSymbol<func::FuncOp>("main_graph");
+    auto entry = module.lookupSymbol<func::FuncOp>(kMainGraphName);
 
     // The module mirrors the entry function: copy what it has, drop the rest.
     for (llvm::StringRef name : kPoolMetadataAttrs) {

@@ -77,7 +77,26 @@ int wrap_rotary_embedding(RuntimeState *state, void *input, void *position_ids,
   }
 
   int64_t half_rot = rotary_dim / 2;
-  int64_t max_seq_len = (half_rot > 0) ? cos_cache_num_elements / half_rot : 1;
+  if (half_rot <= 0 || cos_cache_num_elements <= 0 ||
+      cos_cache_num_elements % half_rot != 0) {
+    fprintf(stderr,
+            "error: wrap_rotary_embedding: %lld cos/sin elements are not whole "
+            "rows of rotary_dim / 2 = %lld\n",
+            (long long)cos_cache_num_elements, (long long)half_rot);
+    return -1;
+  }
+  int64_t max_seq_len = cos_cache_num_elements / half_rot;
+  // Without position_ids the kernel reads one row for every token, one per
+  // sequence position, or one per token of every batch; any other row count
+  // is a cos/sin broadcast it cannot index.
+  if (!position_ids && max_seq_len != 1 && max_seq_len != seq_len &&
+      max_seq_len != batch_size * seq_len) {
+    fprintf(stderr,
+            "error: wrap_rotary_embedding: %lld cos/sin rows for batch=%lld, "
+            "seq=%lld without position_ids (expected 1, seq or batch*seq)\n",
+            (long long)max_seq_len, (long long)batch_size, (long long)seq_len);
+    return -1;
+  }
 
   RUNTIME_DEBUG_LOG(
       "[REAL] wrap_rotary_embedding: batch=%lld, seq_len=%lld, "

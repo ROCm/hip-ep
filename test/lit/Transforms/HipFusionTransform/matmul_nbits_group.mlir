@@ -483,16 +483,19 @@ func.func @mixed_zero_points_not_grouped(%ctx: !hip.context,
 
 // -----
 
-// fp16 zero points (zp_elem_size = 2) are not grouped: the grouped kernel
-// reads the uint8 unpack of packed zero points.
-// CHECK-LABEL: func.func @fp16_zero_points_not_grouped
-// CHECK-NOT:     hip.matmul_nbits_group
-// CHECK-COUNT-2: hip.matmul_nbits(
-func.func @fp16_zero_points_not_grouped(%ctx: !hip.context,
-                                        %x: tensor<1x1x64xf16>,
-                                        %b: tensor<32x2x16xui8>,
-                                        %s: tensor<32x2xf16>,
-                                        %zp: tensor<32x2xf16>)
+// fp16 zero points (zp_elem_size = 2) are grouped and keep zp_elem_size = 2.
+// CHECK-LABEL: func.func @fp16_zero_points_grouped
+// CHECK:         %[[G:.*]]:2 = hip.matmul_nbits_group(%{{.*}}) ins(%arg1 : tensor<1x1x64xf16>)
+// CHECK-SAME:      weights(%arg2, %arg2 :
+// CHECK-SAME:      scales(%arg3, %arg3 :
+// CHECK-SAME:      zero_points(%arg4, %arg4 :
+// CHECK-SAME:      zp_elem_size = 2 : i64
+// CHECK-NOT:     hip.matmul_nbits(
+func.func @fp16_zero_points_grouped(%ctx: !hip.context,
+                                    %x: tensor<1x1x64xf16>,
+                                    %b: tensor<32x2x16xui8>,
+                                    %s: tensor<32x2xf16>,
+                                    %zp: tensor<32x2xf16>)
     -> (tensor<1x1x32xf16>, tensor<1x1x32xf16>) {
   %e0 = tensor.empty() : tensor<1x1x32xf16>
   %a = hip.matmul_nbits(%ctx) ins(%x, %b, %s :
@@ -830,4 +833,76 @@ func.func @sliced_later_sibling(%ctx: !hip.context, %x: tensor<1x1x64xf16>,
   %hi = tensor.extract_slice %y[0, 0, 32] [1, 1, 32] [1, 1, 1]
       : tensor<1x1x64xf16> to tensor<1x1x32xf16>
   return %lo, %hi, %z : tensor<1x1x32xf16>, tensor<1x1x32xf16>, tensor<1x1x16xf16>
+}
+
+// -----
+
+// fp16 zero points (zp_elem_size = 2) group and fold hip.swish(gate) * up into
+// a single silu_mul matmul_nbits_group.
+// CHECK-LABEL: func.func @fp16_zp_swish_mul
+// CHECK:         %[[Y:.*]] = hip.matmul_nbits_group(%{{.*}}) ins(%arg1 : tensor<1x?x64xf16>)
+// CHECK-SAME:      weights(%arg2, %arg5 :
+// CHECK-SAME:      scales(%arg3, %arg6 :
+// CHECK-SAME:      zero_points(%arg4, %arg7 :
+// CHECK-SAME:      epilogue = 1 : i64
+// CHECK-SAME:      zp_elem_size = 2 : i64
+// CHECK-NOT:     hip.matmul_nbits(
+// CHECK-NOT:     hip.swish
+// CHECK:         return %[[Y]]
+func.func @fp16_zp_swish_mul(%ctx: !hip.context, %x: tensor<1x?x64xf16>,
+                             %bg: tensor<32x2x16xui8>, %sg: tensor<32x2xf16>,
+                             %zg: tensor<32x2xf16>,
+                             %bu: tensor<32x2x16xui8>, %su: tensor<32x2xf16>,
+                             %zu: tensor<32x2xf16>) -> tensor<1x?x32xf16> {
+  %c1 = arith.constant 1 : index
+  %m = tensor.dim %x, %c1 : tensor<1x?x64xf16>
+  %eg = tensor.empty(%m) : tensor<1x?x32xf16>
+  %eu = tensor.empty(%m) : tensor<1x?x32xf16>
+  %es = tensor.empty(%m) : tensor<1x?x32xf16>
+  %em = tensor.empty(%m) : tensor<1x?x32xf16>
+  %g = hip.matmul_nbits(%ctx) ins(%x, %bg, %sg :
+      tensor<1x?x64xf16>, tensor<32x2x16xui8>, tensor<32x2xf16>)
+      zero_points(%zg : tensor<32x2xf16>)
+      outs(%eg : tensor<1x?x32xf16>)
+      {K = 64 : i64, N = 32 : i64, bits = 4 : i64, block_size = 32 : i64,
+       accuracy_level = 4 : i64, zp_elem_size = 2 : i64} : tensor<1x?x32xf16>
+  %u = hip.matmul_nbits(%ctx) ins(%x, %bu, %su :
+      tensor<1x?x64xf16>, tensor<32x2x16xui8>, tensor<32x2xf16>)
+      zero_points(%zu : tensor<32x2xf16>)
+      outs(%eu : tensor<1x?x32xf16>)
+      {K = 64 : i64, N = 32 : i64, bits = 4 : i64, block_size = 32 : i64,
+       accuracy_level = 4 : i64, zp_elem_size = 2 : i64} : tensor<1x?x32xf16>
+  %s = hip.swish(%ctx) ins(%g : tensor<1x?x32xf16>)
+      outs(%es : tensor<1x?x32xf16>) : tensor<1x?x32xf16>
+  %y = hip.mul(%ctx) ins(%s, %u : tensor<1x?x32xf16>, tensor<1x?x32xf16>)
+      outs(%em : tensor<1x?x32xf16>) -> tensor<1x?x32xf16>
+  return %y : tensor<1x?x32xf16>
+}
+
+// -----
+
+// Siblings with different zp_elem_size (1 vs 2) must not be grouped.
+// CHECK-LABEL: func.func @mixed_zp_elem_size_not_grouped
+// CHECK-NOT:     hip.matmul_nbits_group
+// CHECK-COUNT-2: hip.matmul_nbits(
+func.func @mixed_zp_elem_size_not_grouped(
+    %ctx: !hip.context, %x: tensor<1x1x64xf16>,
+    %b0: tensor<32x2x16xui8>, %s0: tensor<32x2xf16>, %z0: tensor<32xui8>,
+    %b1: tensor<32x2x16xui8>, %s1: tensor<32x2xf16>, %z1: tensor<32x2xf16>)
+    -> (tensor<1x1x32xf16>, tensor<1x1x32xf16>) {
+  %e0 = tensor.empty() : tensor<1x1x32xf16>
+  %e1 = tensor.empty() : tensor<1x1x32xf16>
+  %y0 = hip.matmul_nbits(%ctx) ins(%x, %b0, %s0 :
+      tensor<1x1x64xf16>, tensor<32x2x16xui8>, tensor<32x2xf16>)
+      zero_points(%z0 : tensor<32xui8>)
+      outs(%e0 : tensor<1x1x32xf16>)
+      {K = 64 : i64, N = 32 : i64, bits = 4 : i64, block_size = 32 : i64,
+       accuracy_level = 4 : i64, zp_elem_size = 1 : i64} : tensor<1x1x32xf16>
+  %y1 = hip.matmul_nbits(%ctx) ins(%x, %b1, %s1 :
+      tensor<1x1x64xf16>, tensor<32x2x16xui8>, tensor<32x2xf16>)
+      zero_points(%z1 : tensor<32x2xf16>)
+      outs(%e1 : tensor<1x1x32xf16>)
+      {K = 64 : i64, N = 32 : i64, bits = 4 : i64, block_size = 32 : i64,
+       accuracy_level = 4 : i64, zp_elem_size = 2 : i64} : tensor<1x1x32xf16>
+  return %y0, %y1 : tensor<1x1x32xf16>, tensor<1x1x32xf16>
 }

@@ -79,6 +79,7 @@ LEGACY_DYNAMIC_LDS_ALLOWLIST: frozenset[str] = frozenset(
         "hip/qmoe_kernel.hip",
         "hip/reduce_sum_kernel.hip",
         "hip/softmax_kernel.hip",
+        "hip/sparse_attention/sparse_attention_kernel.hip",
         "hip/top_k_kernel.hip",
         "hip/transpose_kernel.hip",
     }

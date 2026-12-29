@@ -164,15 +164,57 @@ func.func @swiglu_activation(%ctx: !hip.context, %q: tensor<1x1x4x576xui8>,
 
 // -----
 
+// An f32 A by a bf16 B (a weight kept in bf16, widened by the product), its
+// B a weight of the model.
+// CHECK-LABEL: func.func @dense_weight_matmul
+// CHECK: hip.matmul
+// CHECK-SAME: constant_b
+func.func @dense_weight_matmul(%ctx: !hip.context, %x: tensor<1x1x?x64xf32>,
+                               %w: tensor<1x1x8x64xbf16>,
+                               %y: tensor<1x1x?x8xf32>) -> tensor<1x1x?x8xf32> {
+  %r = hip.matmul(%ctx)
+    ins(%x, %w : tensor<1x1x?x64xf32>, tensor<1x1x8x64xbf16>)
+    outs(%y : tensor<1x1x?x8xf32>) {transB = 1 : i64, constant_b}
+      : tensor<1x1x?x8xf32>
+  return %r : tensor<1x1x?x8xf32>
+}
+
+// -----
+
+func.func @dense_weight_matmul_half_output(
+    %ctx: !hip.context, %x: tensor<1x1x2x64xf32>, %w: tensor<1x1x8x64xbf16>,
+    %y: tensor<1x1x2x8xbf16>) -> tensor<1x1x2x8xbf16> {
+  // expected-error @+1 {{an f16 or bf16 B by an f32 A requires an f32 output}}
+  %r = hip.matmul(%ctx)
+    ins(%x, %w : tensor<1x1x2x64xf32>, tensor<1x1x8x64xbf16>)
+    outs(%y : tensor<1x1x2x8xbf16>) {transB = 1 : i64} : tensor<1x1x2x8xbf16>
+  return %r : tensor<1x1x2x8xbf16>
+}
+
 func.func @head_dimension(%ctx: !hip.context, %q: tensor<1x4x8x48xf32>,
                           %k: tensor<1x16x2x48xf16>, %mask: tensor<1x1x4x16xf16>,
                           %o: tensor<1x4x8x48xf32>) {
-  // expected-error @+1 {{requires D to be 40, 64, 72, 80, 96, 112, 128, 256 or 512 and the output's alike, or D 320 and the output's 256}}
+  // expected-error @+1 {{requires D and the output's D to be a pair the kernel has, one of 40/40 64/64 72/72 80/80 96/96 112/112 128/128 192/128 256/256 320/256 512/512 576/512}}
   %r = hip.token_major_gqa(%ctx)
     ins(%q, %k, %k, %mask : tensor<1x4x8x48xf32>, tensor<1x16x2x48xf16>,
         tensor<1x16x2x48xf16>, tensor<1x1x4x16xf16>)
     outs(%o : tensor<1x4x8x48xf32>) {scale = 0.125 : f32}
       : tensor<1x4x8x48xf32>
+  return
+}
+
+// -----
+
+func.func @wide_heads_capacity(%ctx: !hip.context, %q: tensor<1x4x8x512xf32>,
+                               %k: tensor<1x16x2x512xf16>,
+                               %mask: tensor<1x1x4x16xf16>,
+                               %o: tensor<1x4x8x512xf32>) {
+  // expected-error @+1 {{requires a cache of whole 256-row tiles for 512-wide keys}}
+  %r = hip.token_major_gqa(%ctx)
+    ins(%q, %k, %k, %mask : tensor<1x4x8x512xf32>, tensor<1x16x2x512xf16>,
+        tensor<1x16x2x512xf16>, tensor<1x1x4x16xf16>)
+    outs(%o : tensor<1x4x8x512xf32>) {scale = 0.125 : f32}
+      : tensor<1x4x8x512xf32>
   return
 }
 
@@ -660,4 +702,14 @@ func.func @scan_skip(
     skip(%d : tensor<3xf32>)
     outs(%out : tensor<1x1x1x672xf32>) : tensor<1x1x1x672xf32>
   return %r : tensor<1x1x1x672xf32>
+}
+
+// -----
+
+func.func @select_top_k_too_many(%ctx: !hip.context, %x: tensor<4x16xf32>,
+                                 %picks: tensor<4x32xi32>) {
+  // expected-error @+1 {{requires k at most the row's length}}
+  %r = hip.select_top_k(%ctx) ins(%x : tensor<4x16xf32>)
+      outs(%picks : tensor<4x32xi32>) : tensor<4x32xi32>
+  return
 }

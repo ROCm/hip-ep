@@ -202,6 +202,18 @@ static std::vector<Case> build_cases(int coverage) {
   }
   for(const auto& error:errors){if(error=="none")continue;
     Case c;c.D=64;c.H=4;c.G=1;c.error=error;compact(c);out.push_back(c);}
+  // Both sides of the cooperative-validator batch boundary, at every tier.
+  for(int batch:{256,257}) {
+    Case c;c.B=batch;c.H=1;c.G=1;c.D=64;c.S=32;
+    c.q.assign(batch,1);c.past.assign(batch,0);compact(c);
+    c.seed=0x12160000u+unsigned(batch);out.push_back(c);
+  }
+  // Small pages reach the write-slot cache boundary without a large QK matrix.
+  if(!kDecode)for(int tokens:{1024,1025}) {
+    Case c;c.B=1;c.H=1;c.G=1;c.D=64;c.S=1;
+    c.q={tokens};c.past={0};compact(c);
+    c.seed=0x12160000u+unsigned(tokens);out.push_back(c);
+  }
   return out;
 }
 static Case rank_case(const std::string& shape) {
@@ -234,6 +246,8 @@ static GqaPagedConfig requested_config(const hip_paged_attention_f16_desc& d,con
 #ifdef HIPDNN_UT_RANK_PAGED_ADAPTER
 static void print_catalog(const Case& c) {
   validate_case(c);hip_paged_attention_f16_desc d{};d.phase=kDecode?HIP_PAGED_ATTENTION_DECODE:HIP_PAGED_ATTENTION_PREFILL;d.head_dim=c.D;d.local_window_size=c.window;d.batch=c.B;d.num_heads=c.H;d.kv_num_heads=c.G;d.tokens=0;for(int q:c.q)d.tokens+=q;
+  // Streaming decode and sliced prefill candidates depend on table capacity.
+  d.num_pages=c.P;d.page_size=c.S;d.table_columns=c.M;
   std::printf("UT_CANDIDATES {\"leaf\":%s,\"shape\":%s,\"default\":%s,\"configs\":[",timing::jsonString(kLeaf).c_str(),timing::jsonString(describe_case(c)).c_str(),timing::jsonString(config_string(gqa_paged_default(d))).c_str());
   for(int id=1;id<hipdnn_ut_paged_config_count(&d);++id){GqaPagedConfig v;if(hipdnn_ut_paged_config(&d,id,&v))throw std::runtime_error("Page catalog failed");std::printf("%s{\"request\":\"id=%d\",\"final\":%s}",id>1?",":"",id,timing::jsonString(config_string(v)).c_str());}
   std::printf("]}\n");
@@ -552,6 +566,21 @@ CaseResult result;result.config="pending";
             auto native=base.native();const int rc=hip_paged_attention_mrope_f16_prepare_v1(nullptr,&native,base.workspace.ptr(),bytes,&prepared.config,sizeof(prepared.config));prepared.source="autotune:mrope-production-prepare";
             if(rc)throw std::runtime_error("production Page preparation failed");
             selected=prepared.config;source=prepared.source;result.rel_l2=validate();
+          }
+          // Numeric coverage of every optional streaming tuple, independently
+          // of which tuple wins tuning. Restore the production selection before
+          // the ordinary complete-call timer; ranking/pins retain their meaning.
+          if(!(pin&&*pin) && (c.D==128||c.D==256) && gqa_paged_fast_geometry(h.desc)) {
+            const auto saved=selected;
+            const int count=gqa_paged_candidate_count(h.desc);
+            for(int id=0;id<count;++id) {
+              const auto config=gqa_paged_candidate(h.desc,id);
+              if(config.mt!=1)continue;
+              selected=config;const double error=validate();
+              std::printf("STREAM_CONFIG_CHECK PASS shape=%s config=%s relL2=%.9g\n",
+                  shape.c_str(),config_string(selected).c_str(),error);
+            }
+            selected=saved;
           }
           result.config=source+":"+config_string(selected);std::printf("PAGED_CONFIG shape=%s config=%s boundary=complete\n",shape.c_str(),result.config.c_str());
           if(c.compare){

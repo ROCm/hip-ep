@@ -101,8 +101,7 @@ static bool isEligibleNativeKQuantConsumer(Operation *user, Value activation,
                                            int64_t k) {
   auto candidate = dyn_cast<ggml::MulMatOp>(user);
   return candidate && candidate.getInput() == activation &&
-         candidate.getPrecision() == ggml::ComputePrecision::Default &&
-         candidate.getHint() == 0 &&
+         !mulMatRefusal(candidate, MulMatWeight::Quantized) &&
          isEligibleNativeKQuantWeight(candidate.getWeight(), k);
 }
 
@@ -186,17 +185,71 @@ static LogicalResult packedMatmul(ggml::MulMatOp op, PatternRewriter &rewriter,
   return success();
 }
 
+/// Whether `value` is, through casts of its type, an argument of its function
+/// that the split marks a weight of the model (ggml.model_weight): the same
+/// values on every run.
+static bool isModelConstant(Value value) {
+  while (auto cast = value.getDefiningOp<UnrealizedConversionCastOp>()) {
+    if (cast->getNumOperands() != 1)
+      return false;
+    value = cast->getOperand(0);
+  }
+  auto argument = dyn_cast<BlockArgument>(value);
+  if (!argument)
+    return false;
+  auto function = dyn_cast<func::FuncOp>(argument.getOwner()->getParentOp());
+  if (!function || argument.getOwner() != &function.getBody().front())
+    return false;
+  return function.getArgAttr(argument.getArgNumber(), "ggml.model_weight") !=
+         nullptr;
+}
+
+/// The rows of `input` (its extents but the last, multiplied); nothing when
+/// they are known only at run time.
+static std::optional<int64_t> staticRows(Value input) {
+  int64_t rows = 1;
+  for (int64_t extent :
+       cast<RankedTensorType>(input.getType()).getShape().drop_back()) {
+    if (ShapedType::isDynamic(extent))
+      return std::nullopt;
+    rows *= extent;
+  }
+  return rows;
+}
+
+/// Whether `op` is an encoder's product: its function carries no state from
+/// run to run (an image's or an audio clip's encoder, not a decoder with a
+/// cache), so its rows are a whole input's, never a decode step's few, and
+/// its rows are not known at compile time to be fewer than a prompt's
+/// (dynamic, or many).
+static bool isEncoderProduct(ggml::MulMatOp op, Value input) {
+  auto function = op->getParentOfType<func::FuncOp>();
+  if (!function)
+    return false;
+  for (unsigned index : llvm::seq<unsigned>(function.getNumArguments())) {
+    auto kind =
+        function.getArgAttrOfType<StringAttr>(index, "ggml.source_kind");
+    if (kind && kind.getValue() == "state")
+      return false;
+  }
+  // A product of few rows (a pooled token, a class row) reads its weight
+  // once in f32 (the GEMV); hipBLASLt's f16 product pays from many rows.
+  const std::optional<int64_t> rows = staticRows(input);
+  return !rows || *rows >= kHalfProductRows;
+}
+
 /// `op` by a dense f32, f16 or bf16 weight (a router's gate, a model kept in
-/// f16, a multi-token prediction layer's gates kept in bf16): hip.matmul
-/// against the weight's rows, the weight widened to the activation's f32 first
-/// as GGML's f32 product computes it. hip.matmul pairs the weight's matrices
-/// with the input's batches one to one, or repeats a single matrix across all
-/// of them; GGML's repeat along one batch dimension but not the other is
-/// neither.
+/// f16, a multi-token prediction layer's gates kept in bf16) as hip.matmul
+/// against the weight's rows, the weight as it is stored: a half-precision
+/// one is widened to the activation's f32 by the product, as GGML's f32
+/// product computes it. A weight of the model (ggml.model_weight) is marked
+/// `constant_b`, so the runtime may keep what it derives from it. hip.matmul
+/// pairs the weight's matrices with the input's batches one to one, or
+/// repeats a single matrix across all of them; GGML's repeat along one batch
+/// dimension but not the other is neither.
 static LogicalResult denseMatmul(ggml::MulMatOp op, PatternRewriter &rewriter,
                                  Value context, Value input,
                                  Value weightOperand) {
-  auto inputType = cast<RankedTensorType>(input.getType());
   auto weightType = cast<RankedTensorType>(weightOperand.getType());
   auto resultType = cast<RankedTensorType>(op.getResult().getType());
   if (!weightType.getElementType().isF16() &&
@@ -213,18 +266,74 @@ static LogicalResult denseMatmul(ggml::MulMatOp op, PatternRewriter &rewriter,
              << dimension << " to HIP broadcasting";
     }
   }
-  Value weight = castTensor(rewriter, op.getLoc(), context, weightOperand,
-                            inputType.getElementType());
-  if (!weight)
-    return op.emitOpError("cannot cast weight to activation type");
-  Value init = createGgmlMatmulEmptyTensor(rewriter, op.getLoc(), resultType,
-                                           input, weight);
+  // The fastest product that keeps what the precisions ask for
+  // (MulMatProducts.h). An encoder's product by a half-precision weight may
+  // be in f16 or bf16: its rows rounded to that type and its output of it,
+  // explicit so that the ops around it read and write such rows themselves
+  // (convert-ggml-to-hip's row programs take the casts) - hipBLASLt's f16 or
+  // bf16 product, as ggml-hip computes it, rather than an f32 one by the
+  // weight widened; a bf16 product by an f16 weight narrows the weight too.
+  // Otherwise the runtime's product by an f16 weight scales many rows into
+  // f16 (wrap_dense_weight_matmul, ScaledF16); one that must stay f32 widens
+  // the weight here, so that the runtime's product is an f32 one.
+  const Type weightElement = weightType.getElementType();
+  const MulMatWeight weight = weightElement.isF16()    ? MulMatWeight::F16
+                              : weightElement.isBF16() ? MulMatWeight::BF16
+                                                       : MulMatWeight::F32;
+  if (std::optional<StringRef> reason = mulMatRefusal(op, weight))
+    return op.emitOpError("HIP lowering does not take the product's "
+                          "parameters: ")
+           << *reason;
+  // mulMatRefusal found a product without halfRows, a tail of the products
+  // with it.
+  const bool constantWeight = isModelConstant(weightOperand);
+  const MulMatProduct product = *selectMulMatProduct(
+      op, weight,
+      /*halfRows=*/constantWeight && isEncoderProduct(op, input));
+  const bool halfProduct =
+      product == MulMatProduct::F16 || product == MulMatProduct::BF16;
+  Value lhs = input;
+  Value rhs = weightOperand;
+  RankedTensorType productType = resultType;
+  if (halfProduct) {
+    const Type element = product == MulMatProduct::F16
+                             ? Type(rewriter.getF16Type())
+                             : Type(rewriter.getBF16Type());
+    lhs = castTensor(rewriter, op.getLoc(), context, input, element);
+    if (!lhs)
+      return failure();
+    if (element != weightElement) {
+      rhs = castTensor(rewriter, op.getLoc(), context, weightOperand, element);
+      if (!rhs)
+        return failure();
+    }
+    productType = RankedTensorType::get(resultType.getShape(), element);
+  } else if (product == MulMatProduct::F32 && weightElement.isF16() &&
+             runtimeMayScaleRows(staticRows(input), oneMatrix)) {
+    // Where the runtime would scale the rows into f16: a decode step's few
+    // rows read the f16 weight as stored, in f32, unconverted.
+    rhs = castTensor(rewriter, op.getLoc(), context, weightOperand,
+                     rewriter.getF32Type());
+    if (!rhs)
+      return failure();
+  }
+  Value init =
+      createGgmlMatmulEmptyTensor(rewriter, op.getLoc(), productType, lhs, rhs);
   if (!init)
     return failure();
-  auto matmul = hip::MatmulOp::create(rewriter, op.getLoc(), context, input,
-                                      weight, init, /*transA=*/0,
-                                      /*transB=*/1);
-  rewriter.replaceOp(op, matmul.getResultTensors());
+  auto matmul = hip::MatmulOp::create(rewriter, op.getLoc(), context, lhs, rhs,
+                                      init, /*transA=*/0, /*transB=*/1);
+  // A weight converted here is no longer the model's buffer.
+  if (constantWeight && rhs == weightOperand)
+    matmul.setConstantB(true);
+  Value result = matmul.getResultTensors().front();
+  if (halfProduct) {
+    result = castTensor(rewriter, op.getLoc(), context, result,
+                        rewriter.getF32Type());
+    if (!result)
+      return failure();
+  }
+  rewriter.replaceOp(op, result);
   return success();
 }
 
@@ -426,11 +535,6 @@ struct MulMatToHip final : OpRewritePattern<ggml::MulMatOp> {
 
   LogicalResult matchAndRewrite(ggml::MulMatOp op,
                                 PatternRewriter &rewriter) const override {
-    if (op.getPrecision() != ggml::ComputePrecision::Default ||
-        op.getHint() != 0) {
-      return op.emitOpError(
-          "HIP lowering supports only default precision and hint");
-    }
     FailureOr<Value> context = getHipContext(op, rewriter);
     if (failed(context)) {
       return failure();
@@ -445,10 +549,12 @@ struct MulMatToHip final : OpRewritePattern<ggml::MulMatOp> {
         weightType.getRank() != 4 || resultType.getRank() != 4) {
       return op.emitOpError("HIP lowering requires rank-4 tensor operands");
     }
-    if (!inputType.getElementType().isF32() ||
+    const Type activationType = inputType.getElementType();
+    if (!(activationType.isF32() || activationType.isF16() ||
+          activationType.isBF16()) ||
         !resultType.getElementType().isF32()) {
-      return op.emitOpError(
-          "HIP lowering requires f32 activations and an f32 result");
+      return op.emitOpError("HIP lowering requires f32, f16 or bf16 "
+                            "activations and an f32 result");
     }
     if (!haveEquivalentGgmlDimensionExtent(weightOperand, 3, input, 3) ||
         !haveEquivalentGgmlDimensionExtent(input, 0, op.getResult(), 0) ||
@@ -459,6 +565,14 @@ struct MulMatToHip final : OpRewritePattern<ggml::MulMatOp> {
       return op.emitOpError(
           "HIP lowering cannot prove GGML matrix/result dimension identities");
     }
+    // Half-precision activations (an im2col's, a convolution's patches) are
+    // widened to f32 first: the product is GGML's f32 one either way.
+    if (!activationType.isF32()) {
+      input = castTensor(rewriter, op.getLoc(), *context, input,
+                         rewriter.getF32Type());
+      if (!input)
+        return op.emitOpError("cannot widen the activations to f32");
+    }
 
     // A packed weight the caller hands over (a ggml backend's split reads
     // the model's tensors where llama.cpp loaded them): its bytes, [1, 1, N,
@@ -466,6 +580,12 @@ struct MulMatToHip final : OpRewritePattern<ggml::MulMatOp> {
     auto cast = weightOperand.getDefiningOp<UnrealizedConversionCastOp>();
     if (!cast || cast.getInputs().size() != 1)
       return denseMatmul(op, rewriter, *context, input, weightOperand);
+    // A packed weight's products read their activations in Q8_1.
+    if (std::optional<StringRef> reason =
+            mulMatRefusal(op, MulMatWeight::Quantized))
+      return op.emitOpError("HIP lowering does not take the product's "
+                            "parameters: ")
+             << *reason;
     Value bytes = cast.getInputs().front();
     auto bytesType = dyn_cast<RankedTensorType>(bytes.getType());
     auto encoding = cast->getAttrOfType<StringAttr>("ggml.source_encoding");
@@ -528,6 +648,12 @@ struct MulMatIdToHip final : OpRewritePattern<ggml::MulMatIdOp> {
     if (!activationsType.getElementType().isF32() ||
         !resultType.getElementType().isF32())
       return op.emitOpError("HIP lowering requires f32 activations and result");
+    // The experts' products read their activations in Q8_1.
+    if (std::optional<StringRef> reason =
+            mulMatRefusal(op, MulMatWeight::Quantized))
+      return op.emitOpError("HIP lowering does not take the product's "
+                            "parameters: ")
+             << *reason;
 
     const int64_t expertCount = weightsType.getDimSize(1);
     const int64_t n = weightsType.getDimSize(2);

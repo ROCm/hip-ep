@@ -19,7 +19,6 @@
 #include "hip/Dialect/Hip/Transforms/Passes.h"
 
 #include "mlir/Dialect/Arith/IR/Arith.h"
-#include "mlir/Dialect/Arith/Transforms/BufferViewFlowOpInterfaceImpl.h"
 #include "mlir/Dialect/Func/IR/FuncOps.h"
 #include "mlir/Dialect/MemRef/IR/MemRef.h"
 #include "mlir/Dialect/SCF/IR/SCF.h"
@@ -345,7 +344,7 @@ struct LowerAllocsPass : public impl::LowerAllocsPassBase<LowerAllocsPass> {
   void getDependentDialects(DialectRegistry &registry) const override {
     registry.insert<hip::HipDialect, memref::MemRefDialect, arith::ArithDialect,
                     scf::SCFDialect>();
-    arith::registerBufferViewFlowOpInterfaceExternalModels(registry);
+    registerBufferViewFlowModels(registry);
   }
 
   void runOnOperation() override;
