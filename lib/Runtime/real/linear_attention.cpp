@@ -30,6 +30,8 @@ static constexpr int64_t kUpdateRuleGatedDelta = 3;
 
 // Every tensor is `type`; no gate prologue. wrap_linear_attention's path for an
 // ordinary op, and the engine its mixed-type fallback runs on widened copies.
+// The fallback calls it per batch row and token block, so it must not publish
+// present_state to the KV mirror; wrap_linear_attention does that once.
 static int linear_attention_same_type(
     RuntimeState *state, const void *query, const void *key, const void *value,
     const void *past_state, const void *decay, const void *beta, void *output,
@@ -313,7 +315,7 @@ static int linear_attention_same_type(
 
 cleanup:
   RUNTIME_DEBUG_LOG("[linear_attention] exit result=%d\n", result);
-  return hipdnn_ep_kv_mirror_after_layer(state, result, present_state);
+  return result;
 }
 
 // Tokens per block of linear_attention_typed's widening fallback.
@@ -445,7 +447,8 @@ static int linear_attention_typed(
   return 0;
 }
 
-extern "C" int wrap_linear_attention(
+// Applies the gate prologue, if any, in front of linear_attention_typed.
+static int linear_attention_gated(
     RuntimeState *state, const void *query, const void *key, const void *value,
     const void *past_state, const void *decay, const void *beta, void *output,
     void *present_state, int64_t Hq, int64_t Hkv, int64_t Nk,
@@ -529,4 +532,21 @@ extern "C" int wrap_linear_attention(
       beta_out ? beta_out : beta, output, present_state, Hq, Hkv, Nk,
       decay_per_key_dim, beta_per_head, scale, chunk_size, update_rule, B,
       seq_len, dk, dv, io_type, state_type);
+}
+
+extern "C" int wrap_linear_attention(
+    RuntimeState *state, const void *query, const void *key, const void *value,
+    const void *past_state, const void *decay, const void *beta, void *output,
+    void *present_state, int64_t Hq, int64_t Hkv, int64_t Nk,
+    int64_t decay_per_key_dim, int64_t beta_per_head, float scale,
+    int64_t chunk_size, int64_t update_rule, int64_t B, int64_t seq_len,
+    int64_t dk, int64_t dv, int64_t io_type, int64_t state_type,
+    const float *decay_bias, const float *decay_scale, int64_t beta_sigmoid) {
+  const int result = linear_attention_gated(
+      state, query, key, value, past_state, decay, beta, output, present_state,
+      Hq, Hkv, Nk, decay_per_key_dim, beta_per_head, scale, chunk_size,
+      update_rule, B, seq_len, dk, dv, io_type, state_type, decay_bias,
+      decay_scale, beta_sigmoid);
+  // Every path returns here, with all batch rows and token blocks submitted.
+  return hipdnn_ep_kv_mirror_after_layer(state, result, present_state);
 }

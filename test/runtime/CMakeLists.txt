@@ -317,6 +317,21 @@ target_link_libraries(test-kv-mirror PRIVATE Threads::Threads)
 add_test(NAME KvMirrorRuntimeUnitTest COMMAND test-kv-mirror)
 set_target_properties(test-kv-mirror PROPERTIES FOLDER "runtime-tests")
 
+# wrap_linear_attention against CPU stand-ins for its kernels and the KV mirror
+# hook: every path publishes the finished recurrent state exactly once.
+add_executable(test-linear-attention-runtime
+    test_linear_attention_runtime.cpp
+    ${CMAKE_SOURCE_DIR}/lib/Runtime/real/linear_attention.cpp)
+target_compile_features(test-linear-attention-runtime PRIVATE cxx_std_17)
+target_compile_definitions(test-linear-attention-runtime PRIVATE HIPDNN_EP_RT_NO_EXPORT)
+target_include_directories(test-linear-attention-runtime BEFORE PRIVATE
+    ${CMAKE_CURRENT_SOURCE_DIR}/kv_mirror_hip
+    ${CMAKE_SOURCE_DIR}/lib/Runtime/mock
+    ${CMAKE_SOURCE_DIR}/lib/Runtime
+    ${CMAKE_SOURCE_DIR}/lib/Runtime/Kernels/include
+    ${CMAKE_SOURCE_DIR}/include)
+add_test(NAME LinearAttentionRuntimeUnitTest COMMAND test-linear-attention-runtime)
+set_target_properties(test-linear-attention-runtime PROPERTIES FOLDER "runtime-tests")
 
 # The K-quant, Q8_1 and token-major GQA custom kernels, on a GPU.
 if(HIPDNN_EP_BUILD_GGML AND NOT BUILD_MOCK_RUNTIME)
