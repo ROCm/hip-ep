@@ -1,8 +1,8 @@
 // Copyright (C) 2026 Advanced Micro Devices, Inc. All rights reserved.
 // Licensed under the MIT License.
 
-// On gfx1151 no kernel takes the channel transpose in front of a depthwise conv
-// that has enough taps. Other targets, and a pass without a target, fold it.
+// On gfx1151 a depthwise conv that has enough taps does not fold the channel
+// transpose in front of it. Other targets, and a pass without a target, fold it.
 
 // RUN: hip-mlir-opt --split-input-file --hip-rocmlir-prepare-quant \
 // RUN:   --hip-fuse-rocmlir-elementwise \
@@ -46,13 +46,14 @@ func.func @main_graph(%ctx: !hip.context, %in: tensor<1x64x64x128xf16>, %w: tens
 
 // -----
 
-// So does the matmul that produces the input: it does not store through the
-// transpose either. The other targets fold the transpose into the conv.
+// The matmul that produces the input takes the transpose instead: it stores
+// through it once per element. The other targets fold it into the conv.
 
 // SEP-LABEL: func.func @main_graph
-// SEP: %[[M:.*]] = hip.rocmlir({{.*}}) @mlir_matmul_
-// SEP: %[[T:.*]] = hip.transpose({{.*}}) ins(%[[M]] :
-// SEP: hip.rocmlir({{.*}} ins(%[[T]],
+// SEP-NOT: hip.transpose(
+// SEP: %[[M:.*]] = hip.rocmlir({{.*}}) @mlir_matmul_transpose
+// SEP-NOT: hip.transpose(
+// SEP: hip.rocmlir({{.*}} ins(%[[M]],
 // SEP: return
 // FOLD-LABEL: func.func @main_graph
 // FOLD-NOT: hip.transpose(

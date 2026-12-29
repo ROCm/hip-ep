@@ -263,8 +263,8 @@ Value buildNearestRepeatView(RewriterBase &rewriter, Location loc,
 }
 
 // Whether `view` is a transpose that moves the channels of the input of the
-// depthwise conv `anchor`, NHWC to NCHW for example, and runs faster as a
-// kernel of its own. Folded in, it makes the conv read each channel with a
+// depthwise conv `anchor`, NHWC to NCHW for example, and runs faster outside
+// that conv's kernel. Folded in, it makes the conv read each channel with a
 // stride, again for every filter tap. Outside, it costs one more launch, so
 // the conv needs enough taps to earn that back.
 //
@@ -1074,12 +1074,10 @@ private:
                    (isStaticTensor(input) && isKernelIOValue(input));
           }))
         continue;
-      // Taken by no kernel: neither this one nor the one that produces its
-      // input, which would store through the transpose.
-      if (isSeparateDepthwiseTranspose(plan.anchor, view, arch)) {
-        taken.insert(view);
+      // The kernel that produces the input of the transpose can still take it:
+      // one strided write costs less than one more launch.
+      if (isSeparateDepthwiseTranspose(plan.anchor, view, arch))
         continue;
-      }
       inputViews.insert(view);
       readers.insert(view);
       llvm::append_range(worklist, *inputs);
