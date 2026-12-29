@@ -18,6 +18,13 @@ struct QMoEPoolMerge {
   int destination(int64_t node) const { return node < boundary ? left : right; }
 };
 
+// runtime.bc cannot depend on the MSVC vectorized find/count helpers.
+// Use predicates for these short scans of the layer-to-pool mapping.
+inline int64_t countQMoEPoolLayers(const std::vector<int> &mapping, int pool) {
+  return std::count_if(mapping.begin(), mapping.end(),
+                       [pool](int p) { return p == pool; });
+}
+
 // Only the reclaimed pool lost its contents. Keep all other layers in place
 // so their key-to-slot maps and eviction lists remain valid.
 template <class Pool>
@@ -25,11 +32,12 @@ QMoEPoolMerge planQMoEPoolMerge(const std::vector<Pool> &pools,
                                 const std::vector<int> &mapping, int dropped,
                                 int largest) {
   const QMoEPoolMerge fallback{largest, largest, 0};
-  const auto first = std::find(mapping.begin(), mapping.end(), dropped);
+  const auto isDropped = [dropped](int p) { return p == dropped; };
+  const auto first = std::find_if(mapping.begin(), mapping.end(), isDropped);
   const auto last = std::find_if(first, mapping.end(),
                                  [dropped](int p) { return p != dropped; });
   if (first == mapping.begin() || last == mapping.end() ||
-      std::find(last, mapping.end(), dropped) != mapping.end())
+      std::find_if(last, mapping.end(), isDropped) != mapping.end())
     return fallback;
 
   // A large allocation can reclaim adjacent pools before either is rebound.
@@ -54,8 +62,8 @@ QMoEPoolMerge planQMoEPoolMerge(const std::vector<Pool> &pools,
     total += pool.slots;
   const int64_t nodes = static_cast<int64_t>(mapping.size());
   const int64_t share = (nodes * pools[largest].slots + total - 1) / total;
-  const int64_t nl = std::count(mapping.begin(), mapping.end(), left);
-  const int64_t nr = std::count(mapping.begin(), mapping.end(), right);
+  const int64_t nl = countQMoEPoolLayers(mapping, left);
+  const int64_t nr = countQMoEPoolLayers(mapping, right);
   if ((largest == left ? nl : nr) + (last - first) <= share)
     return fallback;
 
@@ -80,8 +88,7 @@ bool restoreQMoEPool(int target, int64_t experts, const std::vector<int> &saved,
                      std::vector<int> &mapping, std::vector<Pool> &pools,
                      std::vector<int32_t> &keySlot, Allocate allocate,
                      Discard discard) {
-  if (std::find(saved.begin(), saved.end(), target) == saved.end() ||
-      !allocate())
+  if (!countQMoEPoolLayers(saved, target) || !allocate())
     return false;
   for (size_t n = 0; n < saved.size(); ++n) {
     if (saved[n] != target || mapping[n] == target)

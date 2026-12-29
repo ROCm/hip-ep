@@ -550,10 +550,10 @@ void growAfterVision(RuntimeState *state, Cache *c) {
     const int64_t old = pool.base ? pool.slots : pool.rebuild_slots;
     int64_t slots = pool.restore_slots;
     if (initial) {
-      const auto nodes =
-          std::count(c->node_pool.begin(), c->node_pool.end(), p);
-      slots = std::min<int64_t>({kQMoEMaxPoolSlots, nodes * c->num_experts,
-                                 old + room / c->expert_bytes});
+      const auto nodes = hipdnn_ep::countQMoEPoolLayers(c->node_pool, p);
+      // The initializer-list overload imports __std_min_8i on Windows.
+      const auto limit = std::min(kQMoEMaxPoolSlots, nodes * c->num_experts);
+      slots = std::min(limit, old + room / c->expert_bytes);
     }
     if (slots <= old) {
       pool.restore_slots = 0;
