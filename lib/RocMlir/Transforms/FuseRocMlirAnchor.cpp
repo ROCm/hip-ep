@@ -14,6 +14,7 @@
 #include "hip/Dialect/Hip/Transforms/FunctionRoles.h"
 #include "hip/RocMlir/Transforms/Passes.h"
 #include "hip/RocMlir/Transforms/RocMlirAttentionRegion.h"
+#include "hip/depthwise_window_abi.h"
 
 #include <llvm/ADT/STLExtras.h>
 #include <llvm/ADT/SmallVectorExtras.h>
@@ -61,9 +62,9 @@ bool allEqual(ArrayAttr values, int64_t expected) {
 
 // Whether the runtime runs `conv` on its depthwise window kernel
 // (tryLaunchDepthwiseWindow in conv_kernel.hip): one input and one output
-// channel per group, a square filter of a size it is built for, unit stride
-// and dilation, on gfx1151. rocMLIR lowers such a conv to one GEMM row per
-// channel and reads the input again for each tap.
+// channel per group and a filter that depthwiseWindowCovers, on gfx1151.
+// rocMLIR lowers such a conv to one GEMM row per channel and reads the input
+// again for each tap.
 bool hasDepthwiseWindowKernel(Operation *anchor, StringRef arch) {
   auto conv = dyn_cast<ConvOp>(anchor);
   if (!conv || arch.split(':').first != "gfx1151")
@@ -71,16 +72,19 @@ bool hasDepthwiseWindowKernel(Operation *anchor, StringRef arch) {
   auto input = dyn_cast<RankedTensorType>(conv.getInput().getType());
   auto weights = dyn_cast<RankedTensorType>(conv.getWeights().getType());
   if (!input || !weights || input.getRank() != 4 || weights.getRank() != 4 ||
-      !(input.getElementType().isF16() || input.getElementType().isBF16() ||
-        input.getElementType().isF32()))
+      input.getElementType() != weights.getElementType() ||
+      !(input.getElementType().isF16() || input.getElementType().isF32()))
     return false;
   int64_t group = static_cast<int64_t>(conv.getGroup());
-  int64_t size = weights.getDimSize(2);
+  auto at = [](ArrayAttr values, unsigned i) {
+    return cast<IntegerAttr>(values[i]).getInt();
+  };
   return group > 1 && input.getDimSize(1) == group &&
          weights.getDimSize(0) == group && weights.getDimSize(1) == 1 &&
-         weights.getDimSize(3) == size &&
-         llvm::is_contained({3, 5, 7, 9, 11}, size) &&
-         allEqual(conv.getStrides(), 1) && allEqual(conv.getDilations(), 1);
+         hipdnn::abi::depthwiseWindowCovers(
+             weights.getDimSize(2), weights.getDimSize(3),
+             at(conv.getStrides(), 0), at(conv.getStrides(), 1),
+             at(conv.getDilations(), 0), at(conv.getDilations(), 1));
 }
 
 // The weights operand that an anchor's kernel can read as packed int4: the
@@ -905,7 +909,7 @@ private:
     if (plan.kind != Decomposition::None ||
         !hasDepthwiseWindowKernel(plan.anchor, arch) ||
         !plan.prologue.empty() ||
-        !llvm::all_of(plan.epilogue, llvm::IsaPred<TransposeOp>))
+        !llvm::all_of(plan.epilogue, allowsForwardView))
       return false;
     Value input = cast<ConvOp>(plan.anchor).getInput();
     Operation *producer = input.getDefiningOp();
@@ -918,8 +922,12 @@ private:
           input = v;
       producer = input ? input.getDefiningOp() : nullptr;
     }
-    return !producer || !input.hasOneUse() || taken.contains(producer) ||
-           !(isFusablePrologue(producer) || isa<ResizeOp>(producer));
+    if (!producer || !input.hasOneUse() || taken.contains(producer) ||
+        allowsInputView(producer))
+      return true;
+    auto resize = dyn_cast<ResizeOp>(producer);
+    return resize ? !isNearestRepeatResize(resize)
+                  : !isFusablePrologue(producer);
   }
 
   // Whether `module` can run in the epilogue of the kernel that `kernel`

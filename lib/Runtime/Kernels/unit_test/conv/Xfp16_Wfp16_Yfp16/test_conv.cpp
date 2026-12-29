@@ -9,10 +9,11 @@
  * (conv_window3x3_kernel), full and ragged, the shapes its gate turns away
  * (too few input channels, input channels not a multiple of 16, too few output
  * channels, a width that is not a multiple of 8, group 2, stride 2) and model
- * layers. The 3x3 window shapes get a split-K workspace, as under the EP, and
- * the kernel decides whether to split. Every shape runs with and without bias;
- * the 3x3 window shapes also run with tensors one element off a 16-byte
- * boundary, which that kernel's vector loads cannot take.
+ * layers. Depthwise shapes walk both depthwise kernels. The 3x3 window shapes
+ * get a split-K workspace, as under the EP, and the kernel decides whether to
+ * split. Every shape runs with and without bias; the 3x3 window shapes also
+ * run with tensors one element off a 16-byte boundary, which that kernel's
+ * vector loads cannot take.
  *
  * The kernel each case ran is read back from hip_conv's own pick= diagnostic
  * (HIPDNN_EP_DEBUG) and checked against the one the shape is written for.
@@ -106,6 +107,14 @@ constexpr Shape kShapes[] = {
     {1, 320, 4, 64, 64, 3, 1, 1, 1, "wmma", 2},        // SD UNet output conv, 320 -> 4
     {1, 256, 256, 16, 16, 3, 1, 1, 2, "window", 2},    // group 2
     {1, 128, 128, 16, 16, 3, 2, 1, 1, "", 2},          // stride 2
+    {2, 64, 64, 16, 16, 3, 1, 1, 64, "depthwise_window", 1},   // whole 8x8 tiles
+    {1, 64, 64, 20, 13, 7, 1, 3, 64, "depthwise_window", 1},   // ragged tiles
+    {1, 64, 64, 40, 40, 5, 1, 2, 64, "depthwise_window", 2},
+    {4, 64, 64, 5, 3, 9, 1, 4, 64, "depthwise_window", 2},     // map smaller than the filter
+    {1, 64, 64, 24, 24, 11, 1, 5, 64, "depthwise_window", 2},
+    {72, 960, 960, 3, 3, 3, 1, 1, 960, "depthwise_window", 2}, // over 65536 planes
+    {1, 64, 64, 16, 16, 3, 2, 1, 64, "depthwise", 2},          // stride 2
+    {1, 64, 64, 16, 16, 4, 1, 1, 64, "depthwise", 2},          // even filter
     {2, 1280, 1280, 8, 8, 3, 1, 1, 1, "window3x3", 3}, // SD1.5 UNet 8x8
     {1, 1280, 1280, 8, 8, 3, 1, 1, 1, "window3x3", 3}, // sd-turbo UNet 8x8
     {1, 640, 640, 32, 32, 3, 1, 1, 1, "window3x3", 3}, // sd-turbo UNet 32x32
@@ -113,6 +122,14 @@ constexpr Shape kShapes[] = {
     {1, 512, 64, 40, 40, 3, 1, 1, 1, "window3x3", 3},  // yolov5lu 40x40
     {1, 256, 256, 80, 80, 3, 1, 1, 1, "window3x3", 3}, // yolov5lu 80x80
 };
+
+bool is_gfx1151() {
+  int device = 0;
+  hipDeviceProp_t prop{};
+  HIP_CHECK(hipGetDevice(&device));
+  HIP_CHECK(hipGetDeviceProperties(&prop, device));
+  return std::string(prop.gcnArchName).substr(0, 7) == "gfx1151";
+}
 
 int64_t out_extent(int64_t in, int64_t k, int64_t stride, int64_t pad) {
   return (in + 2 * pad - k) / stride + 1;
@@ -612,9 +629,12 @@ bool run_case(const Shape &s, const ShapeData &d, int with_bias,
 
   // The 3x3 window kernel needs 16-byte aligned input and weights; turned
   // away, a 3x3 unit-stride shape goes to the general window kernel.
-  const std::string expect = !misaligned        ? s.expect
-                             : !is_window3x3(s) ? ""
-                                                : "window";
+  std::string expect = !misaligned        ? s.expect
+                       : !is_window3x3(s) ? ""
+                                          : "window";
+  // The depthwise window kernel runs on gfx1151 only.
+  if (expect == "depthwise_window" && !is_gfx1151())
+    expect = "depthwise";
   // Given a workspace, a 3x3 window shape splits or not by its grid against
   // the device (CU count and the kernel's VGPRs), so either pick passes.
   const bool split_ok = with_workspace && is_window3x3(s);

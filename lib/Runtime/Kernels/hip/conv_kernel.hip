@@ -5,6 +5,7 @@
 
 #include "hip_custom_kernels.h"
 #include "hip_arch_compat.h"
+#include "hip/depthwise_window_abi.h"
 #include "debug_log.h"
 
 #include <hip/hip_runtime.h>
@@ -1875,7 +1876,13 @@ conv_depthwise_window_kernel(const T *__restrict__ x, const T *__restrict__ w,
   __shared__ float win[kSide * kSide];
 
   const int tid = threadIdx.x;
-  const int64_t plane = blockIdx.y; // batch * channels + channel
+  // blockIdx.x counts the tiles of every plane. The y and z axes of a grid
+  // hold 65536 blocks at most, which batch * channels can pass.
+  const int outH = static_cast<int>(pr.out0), outW = static_cast<int>(pr.out1);
+  const int tilesW = (outW + kDwTile - 1) / kDwTile;
+  const int tiles = tilesW * ((outH + kDwTile - 1) / kDwTile);
+  const int plane = blockIdx.x / tiles; // batch * channels + channel
+  const int tile = blockIdx.x - plane * tiles;
   const int64_t oc = plane % pr.Cout;
 
   float wf[kK * kK];
@@ -1883,11 +1890,9 @@ conv_depthwise_window_kernel(const T *__restrict__ x, const T *__restrict__ w,
   for (int k = 0; k < kK * kK; ++k) wf[k] = to_float<T>(w[oc * (kK * kK) + k]);
 
   const int inH = pr.in0i, inW = pr.in1i;
-  const int outH = static_cast<int>(pr.out0), outW = static_cast<int>(pr.out1);
-  const int tilesW = (outW + kDwTile - 1) / kDwTile;
-  const int tileRow = blockIdx.x / tilesW;
+  const int tileRow = tile / tilesW;
   const int row0 = tileRow * kDwTile;
-  const int col0 = (blockIdx.x - tileRow * tilesW) * kDwTile;
+  const int col0 = (tile - tileRow * tilesW) * kDwTile;
 
   const T *xPlane = x + plane * pr.inPlane;
 #pragma unroll
@@ -1945,43 +1950,41 @@ static void launchDepthwiseWindow(hipStream_t stream, const void *x,
                                   const ConvParams &pr) {
   const int64_t tiles = ((pr.out0 + kDwTile - 1) / kDwTile) *
                         ((pr.out1 + kDwTile - 1) / kDwTile);
-  dim3 grid(static_cast<unsigned>(tiles),
-            static_cast<unsigned>(pr.N * pr.Cout));
+  dim3 grid(static_cast<unsigned>(tiles * pr.N * pr.Cout));
   hipLaunchKernelGGL((conv_depthwise_window_kernel<T, kK>), grid,
                      dim3(kDwTile * kDwTile), 0, stream,
                      static_cast<const T *>(x), static_cast<const T *>(w),
                      static_cast<const T *>(bias), static_cast<T *>(y), pr);
 }
 
-// Launches the window kernel when it covers the convolution. Otherwise returns
-// false and launches nothing. The rocMLIR fusion leaves the same convolutions
-// to this kernel (hasDepthwiseWindowKernel in FuseRocMlirAnchor.cpp).
+template <typename T, int... kSizes>
+static void launchDepthwiseWindowForSize(hipStream_t stream, const void *x,
+                                         const void *w, const void *bias,
+                                         void *y, const ConvParams &pr,
+                                         std::integer_sequence<int, kSizes...>) {
+  ((pr.k0 == kSizes
+        ? launchDepthwiseWindow<T, kSizes>(stream, x, w, bias, y, pr)
+        : void()),
+   ...);
+}
+
+// Launches the window kernel if it covers this depthwise convolution. Otherwise
+// launches nothing and returns false. bf16 was not measured.
 template <typename T>
 static bool tryLaunchDepthwiseWindow(hipStream_t stream, const void *x,
                                      const void *w, const void *bias, void *y,
                                      const ConvParams &pr) {
-  if (pr.k0 != pr.k1 || pr.k2 != 1 || pr.s0 != 1 || pr.s1 != 1 || pr.d0 != 1 ||
-      pr.d1 != 1 || pr.in2 != 1 || pr.out2 != 1 || !deviceIsGfx1151())
-    return false;
-  switch (pr.k0) {
-  case 3:
-    launchDepthwiseWindow<T, 3>(stream, x, w, bias, y, pr);
-    return true;
-  case 5:
-    launchDepthwiseWindow<T, 5>(stream, x, w, bias, y, pr);
-    return true;
-  case 7:
-    launchDepthwiseWindow<T, 7>(stream, x, w, bias, y, pr);
-    return true;
-  case 9:
-    launchDepthwiseWindow<T, 9>(stream, x, w, bias, y, pr);
-    return true;
-  case 11:
-    launchDepthwiseWindow<T, 11>(stream, x, w, bias, y, pr);
-    return true;
-  default:
-    return false;
+  if constexpr (!std::is_same<T, hip_bfloat16>::value) {
+    if (pr.k2 == 1 && pr.p2 == 0 && pr.in2 == 1 && pr.out2 == 1 &&
+        hipdnn::abi::depthwiseWindowCovers(pr.k0, pr.k1, pr.s0, pr.s1, pr.d0,
+                                           pr.d1) &&
+        deviceIsGfx1151()) {
+      launchDepthwiseWindowForSize<T>(stream, x, w, bias, y, pr,
+                                      hipdnn::abi::DepthwiseWindowSizes{});
+      return true;
+    }
   }
+  return false;
 }
 
 // True depthwise: one input channel and one output channel per group. The

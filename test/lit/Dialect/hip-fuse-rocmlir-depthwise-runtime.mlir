@@ -174,3 +174,78 @@ func.func @main_graph(%ctx: !hip.context, %in: tensor<1x8x32x32xf16>, %w: tensor
        pads = [1, 1, 1, 1], strides = [1, 1]} : tensor<1x8x32x32xf16>
   return %c : tensor<1x8x32x32xf16>
 }
+
+// -----
+
+// Nor is a transpose of its input, whether or not the conv claims it as a view.
+
+// HIP-LABEL: func.func @main_graph
+// HIP-NOT: hip.rocmlir(
+// HIP: hip.transpose(
+// HIP: hip.conv(
+// HIP-NOT: hip.rocmlir(
+// HIP: return
+// OTHER-LABEL: func.func @main_graph
+// OTHER-NOT: hip.conv(
+// OTHER: hip.rocmlir(
+// OTHER: return
+
+func.func @main_graph(%ctx: !hip.context, %in: tensor<1x32x32x8xf16>, %w: tensor<8x1x5x5xf16>)
+    -> tensor<1x8x32x32xf16> {
+  %te = tensor.empty() : tensor<1x8x32x32xf16>
+  %t = hip.transpose(%ctx) ins(%in : tensor<1x32x32x8xf16>)
+      outs(%te : tensor<1x8x32x32xf16>) {perm = [0, 3, 1, 2]}
+      : tensor<1x8x32x32xf16>
+  %ce = tensor.empty() : tensor<1x8x32x32xf16>
+  %c = hip.conv(%ctx) ins(%t, %w : tensor<1x8x32x32xf16>,
+                                  tensor<8x1x5x5xf16>)
+      outs(%ce : tensor<1x8x32x32xf16>)
+      {dilations = [1, 1], group = 8 : i64, kernel_shape = [5, 5],
+       pads = [2, 2, 2, 2], strides = [1, 1]} : tensor<1x8x32x32xf16>
+  return %c : tensor<1x8x32x32xf16>
+}
+
+// -----
+
+// The other anchors are planned without the conv that is left out: the matmul
+// takes the transpose that the conv had claimed as its input view. The second
+// conv fuses its Neg and stays an anchor.
+
+// HIP-LABEL: func.func @mlir_matmul_transpose
+// HIP-LABEL: func.func @main_graph
+// HIP: hip.rocmlir({{.*}}) @mlir_matmul_transpose
+// HIP-NOT: hip.transpose(
+// HIP: hip.conv(
+// HIP-NOT: hip.conv(
+// HIP: hip.rocmlir(
+// HIP-NOT: hip.neg(
+// HIP: return
+// OTHER-LABEL: func.func @main_graph
+// OTHER-NOT: hip.conv(
+// OTHER: return
+
+func.func @main_graph(%ctx: !hip.context, %a: tensor<1x32x32x16xf16>, %b: tensor<1x32x16x8xf16>,
+                      %w: tensor<8x1x3x3xf16>) -> tensor<1x8x32x32xf16> {
+  %me = tensor.empty() : tensor<1x32x32x8xf16>
+  %m = hip.matmul(%ctx) ins(%a, %b : tensor<1x32x32x16xf16>, tensor<1x32x16x8xf16>)
+      outs(%me : tensor<1x32x32x8xf16>) {transA = 0 : i64, transB = 0 : i64}
+      : tensor<1x32x32x8xf16>
+  %te = tensor.empty() : tensor<1x8x32x32xf16>
+  %t = hip.transpose(%ctx) ins(%m : tensor<1x32x32x8xf16>)
+      outs(%te : tensor<1x8x32x32xf16>) {perm = [0, 3, 1, 2]}
+      : tensor<1x8x32x32xf16>
+  %ce = tensor.empty() : tensor<1x8x32x32xf16>
+  %c = hip.conv(%ctx) ins(%t, %w : tensor<1x8x32x32xf16>, tensor<8x1x3x3xf16>)
+      outs(%ce : tensor<1x8x32x32xf16>)
+      {dilations = [1, 1], group = 8 : i64, kernel_shape = [3, 3],
+       pads = [1, 1, 1, 1], strides = [1, 1]} : tensor<1x8x32x32xf16>
+  %de = tensor.empty() : tensor<1x8x32x32xf16>
+  %d = hip.conv(%ctx) ins(%c, %w : tensor<1x8x32x32xf16>, tensor<8x1x3x3xf16>)
+      outs(%de : tensor<1x8x32x32xf16>)
+      {dilations = [1, 1], group = 8 : i64, kernel_shape = [3, 3],
+       pads = [1, 1, 1, 1], strides = [1, 1]} : tensor<1x8x32x32xf16>
+  %ne = tensor.empty() : tensor<1x8x32x32xf16>
+  %n = hip.neg(%ctx) ins(%d : tensor<1x8x32x32xf16>)
+      outs(%ne : tensor<1x8x32x32xf16>) : tensor<1x8x32x32xf16>
+  return %n : tensor<1x8x32x32xf16>
+}

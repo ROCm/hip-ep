@@ -373,9 +373,9 @@ the input again for each filter tap. On gfx1151 the runtime has a kernel that
 stages the input window of an output tile in LDS (`conv_depthwise_window_kernel`
 in `conv_kernel.hip`). A convolution that this kernel covers (one input and one
 output channel per group, a square 3, 5, 7, 9 or 11 filter, unit stride and
-dilation, f16, bf16 or f32) stays a `hip.conv` when its plan fuses no
+dilation, f16 or f32) stays a `hip.conv` when its plan fuses no
 computation: no elementwise module or crop in the epilogue, and no pointwise op
-or upsample on its input. A transpose of its result does not count. With any
+or upsample on its input. A transpose or reshape of its result does not count. With any
 such op, the convolution stays an anchor, because fusion saves that op's own
 kernel. The other anchors are planned again without the convolutions left out,
 so they can take the views those would have taken.
