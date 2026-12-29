@@ -226,17 +226,17 @@ std::vector<ConvLayoutParams> buildTable() {
   gfx1151.winogradForms = kWinogradFormStore | kWinogradFormLoad |
                           kWinogradFormViewD2s | kWinogradFormViewUp2 |
                           kWinogradFormOddClass;
+  // 3x3 to 11x11 filters, strides 1 and 2, 7x7 to 112x112 maps: from these
+  // limits on the transpose outside was 1.07x to 3.9x faster in every shape,
+  // below them up to 1.18x slower.
+  gfx1151.depthwiseTransposeMinTaps = int64_t(3) << 20;
+  gfx1151.depthwiseTransposeMinSide = 8;
   gfx1151.gateCF = gateChannelsFirst();
   gfx1151.gateCFFit = gateChannelsFirstGfx1151();
   gfx1151.gateCL = gateChannelsLastGfx1151();
   gfx1151.wLoad = winogradLoadGfx1151();
   gfx1151.loadBehindWinograd = true;
   gfx1151.eightWaveWork = kEightWaveWorkGfx1151;
-  // 3x3 to 11x11 filters, strides 1 and 2, 7x7 to 112x112 maps: from these
-  // limits on the transpose outside was 1.07x to 3.9x faster in every shape,
-  // below them up to 1.18x slower.
-  gfx1151.depthwiseTransposeMinTaps = int64_t(3) << 20;
-  gfx1151.depthwiseTransposeMinSide = 8;
   table.push_back(std::move(gfx1151));
 
   // The gfx120x family (gfx1200 and gfx1201). Fitted on gfx1201; gfx1200

@@ -68,6 +68,12 @@ struct ConvLayoutParams {
   /// The Winograd forms (WinogradForm bits) the layout uses on this arch.
   unsigned winogradForms = 0;
 
+  /// The filter taps (output elements times filter size) and the shorter side
+  /// of the input from which a depthwise conv leaves a channels-last to
+  /// channels-first transpose of its input outside its kernel. 0 taps: never.
+  int64_t depthwiseTransposeMinTaps = 0;
+  int64_t depthwiseTransposeMinSide = 0;
+
   /// The gate against a channels-first rocMLIR conv; the only gate list read
   /// when the channels-last layout is off.
   ClauseList gateCF;
@@ -88,12 +94,6 @@ struct ConvLayoutParams {
 
   /// N * C * K from which the 8-wave instance runs a Winograd conv.
   int64_t eightWaveWork = 0;
-
-  /// The filter taps (output elements times filter size) and the shorter side
-  /// of the input from which a depthwise conv leaves a channels-last to
-  /// channels-first transpose of its input outside its kernel. 0 taps: never.
-  int64_t depthwiseTransposeMinTaps = 0;
-  int64_t depthwiseTransposeMinSide = 0;
 };
 
 /// The parameter sets of the arches that have a fit.
