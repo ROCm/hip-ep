@@ -29,7 +29,7 @@ takes only 8- and 16-bit types.
 
 ## The rewrite
 
-`sinkQuantizeThroughElementMoves` (`lib/Dialect/Hip/Transforms/SinkQuantize.cpp`)
+`sinkQuantizeThroughElementMoves` (`lib/RocMlir/Transforms/SinkQuantize.cpp`)
 runs in `hip-rocmlir-prepare-quant`, before the other rocMLIR fusion passes,
 so only the rocMLIR path uses it. For each
 per-tensor `hip.quantize_linear` with inline scalar parameters, a static shape,
@@ -59,7 +59,7 @@ elements of both its source and its destination.
 
 rocMLIR's integer conv and gemm take only signed bytes, so a ui8 input costs
 the kernel a widen, a subtraction of 128 and a narrow on each load.
-`rebiasUnsignedQuantizedTrees` (`lib/Dialect/Hip/Transforms/RebiasUnsignedQuantize.cpp`)
+`rebiasUnsignedQuantizedTrees` (`lib/RocMlir/Transforms/RebiasUnsignedQuantize.cpp`)
 runs right after the sinking and removes that cost where it can:
 
 ```text
@@ -115,8 +115,15 @@ with one reader. The pattern applies only if:
 
 The rewrite rebuilds each op of the chain on the narrow type through
 `cloneWithElementType`, and erases the two casts. A narrowing inner cast, an
-integer source, a linear resize or a value with a second reader stops the
-fold, because the result can change in those cases.
+integer source, a linear resize in the chain or a value with a second reader
+stops the fold, because the result can change in those cases.
+
+A linear `hip.resize` computes new values, so it is not in the chain. A second
+pattern, `FoldCastRoundTripThroughLinearResize`, folds an f16 widening, a
+single-use linear resize and the narrowing back to f16 into one f16 resize. The
+runtime kernels widen every tap to f32, blend, and round once to the output
+type, so the f16 resize gives the same bits as the f32 resize followed by the
+narrowing cast. Other narrow types are left alone.
 
 The pattern runs in every canonicalizer run, on the default path and on the
 rocMLIR path. On the rocMLIR path, the canonicalizer after

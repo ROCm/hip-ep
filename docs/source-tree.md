@@ -15,6 +15,7 @@ torch-mlir.
 |---|---|
 | HIP operation definitions, interfaces and shape rules | [Public IR](../include/hip/Dialect/Hip/IR) and [implementation](../lib/Dialect/Hip/IR) |
 | HIP transforms and existing pipeline builders | [Public transforms](../include/hip/Dialect/Hip/Transforms) and [implementation](../lib/Dialect/Hip/Transforms) |
+| Passes and pipelines that only the rocMLIR flow creates (the kernel fusion) | [Public headers](../include/hip/RocMlir/Transforms) and [implementation](../lib/RocMlir/Transforms) |
 | Source-to-destination lowering | [Conversions](../lib/Conversion) |
 | Compiler orchestration and plugin registry | [Compiler](../lib/Compiler) |
 | rocMLIR kernel compilation and autotuning | [Public headers](../include/hip/Compiler/RocMlir) and [implementation](../lib/Compiler/RocMlir) |
@@ -23,10 +24,18 @@ torch-mlir.
 | Runtime wrappers and current device kernels | [Runtime](../lib/Runtime) |
 | ggml split capture and emission as the ggml dialect | [Public headers](../include/hip/Frontend/Ggml) and [implementation](../lib/Frontend/Ggml) |
 | llama.cpp ggml backend library (`libhipep_backend`) | [HipepBackend](../lib/HipepBackend) |
+| Loom compiler backend for `hip.matmul_packed` (built with `HIP_EP_ENABLE_LOOM`): pinned toolchain, `hip-loom-prepare`, core, runtime launcher, formats, targets, and the packed-matmul operator with its schedules, table generator and tuning sweep (`Ops/MatmulPacked/Schedules`) | [Loom](../lib/Loom) |
 | MorphiZen and ONNX Runtime adapter | [EP integration](../backend-mlir-compiler) |
+| Loom compiler source (hrx-system), a git submodule that only `HIP_EP_ENABLE_LOOM` builds initialize; its gitlink pins the Loom toolchain | [third_party/hrx-system](../third_party/hrx-system) |
 
 Use `hip/Dialect/Hip/{IR,Transforms}` and `hip-c/compiler_api.h` for new code.
 Kernel compilers live under `Compiler/<Name>`, such as `Compiler/RocMlir`.
+Compiler backends live under `lib/<Name>`, such as `lib/Loom`, and own
+everything specific to them. The HIP pipeline reaches a backend only through
+the compiler-backend hooks in `lib/Dialect/Hip/Transforms/Pipelines.cpp`.
+The passes of the rocMLIR flow live under `lib/RocMlir` in the same way. They
+may use the generic HIP transforms, never the other way round: a pass that
+another flow creates belongs in `lib/Dialect/Hip/Transforms`.
 The compiler C API target remains `HipCInterface`; its symbols, types and
 installed library name are unchanged.
 

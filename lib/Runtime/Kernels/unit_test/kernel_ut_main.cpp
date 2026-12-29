@@ -35,6 +35,10 @@ static const Leaf kLeaves[] = {
     {"gqa/ring", "Xfp16_Wfp16_Yfp16",
      "hipdnn-kernel-ut-gqa-ring-xfp16-wfp16-yfp16.exe"},
 #endif
+#if HIP_EP_KV_PARETO_ENABLED
+    {"gqa/kv_pareto", "Xfp16_Wi8_Yfp16",
+     "hipdnn-kernel-ut-gqa-kv-pareto-xfp16-wi8-yfp16.exe"},
+#endif
     {"matmul_nbits", "Xfp16_Wu2_Yfp16",
      "hipdnn-kernel-ut-matmul-nbits-xfp16-wu2-yfp16.exe"},
     {"matmul_nbits", "Xfp16_Wu3_Yfp16",
@@ -51,6 +55,16 @@ static const Leaf kLeaves[] = {
      "hipdnn-kernel-ut-matmul-nbits-xfp32-wu4-yfp32.exe"},
     {"matmul_nbits", "Xfp32_Wi8_Yfp32",
      "hipdnn-kernel-ut-matmul-nbits-xfp32-wi8-yfp32.exe"},
+    {"dynamic_sparse_attention/paged", "Xfp16_Wfp16_Yfp16",
+     "hipdnn-kernel-ut-dynamic-sparse-attention-paged-xfp16-wfp16-yfp16.exe"},
+    {"paged_attention/decode", "Xfp16_Wfp16_Yfp16",
+     "hipdnn-kernel-ut-paged-attention-decode-xfp16-wfp16-yfp16.exe"},
+    {"paged_attention/prefill", "Xfp16_Wfp16_Yfp16",
+     "hipdnn-kernel-ut-paged-attention-prefill-xfp16-wfp16-yfp16.exe"},
+    {"paged_attention/prefill", "Xfp32_Wfp16_Yfp16_mrope",
+     "hipdnn-kernel-ut-paged-attention-prefill-xfp32-wfp16-yfp16-mrope.exe"},
+    {"paged_attention/decode", "Xfp32_Wfp16_Yfp16_mrope",
+     "hipdnn-kernel-ut-paged-attention-decode-xfp32-wfp16-yfp16-mrope.exe"},
     {"gqa/decode", "Xfp16_Wfp16_Yfp16",
      "hipdnn-kernel-ut-gqa-decode-xfp16-wfp16-yfp16.exe"},
     {"gqa/decode", "Xfp16_Wi8_Yfp16",
@@ -72,7 +86,15 @@ static const Leaf kLeaves[] = {
     {"gather_block_quantized", "Xi64_Wfp8_Yfp16",
      "hipdnn-kernel-ut-gather-block-quantized-xi64-wfp8-yfp16.exe"},
     {"cast", "Xany_Yany_bf16", "hipdnn-kernel-ut-cast-xany-yany-bf16.exe"},
+    {"cast", "Xfp32_Yfp64", "hipdnn-kernel-ut-cast-xfp32-yfp64.exe"},
+    {"gemv", "Xfp16_Wfp16_Yfp16",
+     "hipdnn-kernel-ut-gemv-xfp16-wfp16-yfp16.exe"},
+    {"gemv", "Xfp32_Wfp32_Yfp32",
+     "hipdnn-kernel-ut-gemv-xfp32-wfp32-yfp32.exe"},
     {"div", "Xbf16_Wbf16_Ybf16", "hipdnn-kernel-ut-div-xbf16-wbf16-ybf16.exe"},
+    {"elementwise_binary", "Xfp64_Wfp64_Yfp64",
+     "hipdnn-kernel-ut-elementwise-binary-xfp64-wfp64-yfp64.exe"},
+    {"rope", "Xfp16_Wfp16_Yfp16", "hipdnn-kernel-ut-rope-xfp16-wfp16-yfp16.exe"},
     {"group_norm", "Xfp16_Wfp16_Yfp16",
      "hipdnn-kernel-ut-group-norm-xfp16-wfp16-yfp16.exe"},
     {"group_norm", "Xbf16_Wbf16_Ybf16",
@@ -81,6 +103,9 @@ static const Leaf kLeaves[] = {
      "hipdnn-kernel-ut-group-norm-xfp32-wfp32-yfp32.exe"},
     {"group_norm", "Xfp64_Wfp64_Yfp64",
      "hipdnn-kernel-ut-group-norm-xfp64-wfp64-yfp64.exe"},
+    {"conv", "Xfp16_Wfp16_Yfp16", "hipdnn-kernel-ut-conv-xfp16-wfp16-yfp16.exe"},
+    {"winograd_conv", "Xfp16_Wfp16_Yfp16",
+     "hipdnn-kernel-ut-winograd-conv-xfp16-wfp16-yfp16.exe"},
 };
 
 static std::string executableDirectory() {
@@ -353,6 +378,12 @@ int main(int argc, char** argv) {
       std::printf("[gqa/ring] not applicable on this GPU (requires gfx1151)\n");
       continue;
     }
+    // KV-Pareto's generic package slice is validated only on Strix Halo.
+    // On gfx1151 a missing executable or failed device guard must fail CI.
+    if (std::strcmp(leaf.op, "gqa/kv_pareto") == 0 && detectedArch() != "gfx1151") {
+      std::printf("[gqa/kv_pareto] not applicable on this GPU (requires gfx1151)\n");
+      continue;
+    }
     // Do not predict a table hit from the leaf name. Every leaf receives the
     // requested mode; the DLL resolver matches its actual request (dtype/bits,
     // shape, and arch) and falls through to autotune on a miss.
@@ -362,7 +393,8 @@ int main(int argc, char** argv) {
         !setEnvironment("HIPDNN_RESULTS_MODE", mode) ||
         !setEnvironment("HIPDNN_KERNEL_UT_MODE", mode) ||
         !setEnvironment("HIPDNN_MATMUL_AUTOTUNE_MODE", kernel_mode) ||
-        !setEnvironment("HIPDNN_GQA_AUTOTUNE_MODE", kernel_mode))
+        !setEnvironment("HIPDNN_GQA_AUTOTUNE_MODE", kernel_mode) ||
+        !setEnvironment("HIPDNN_SPARSE_PAGED_ATTENTION_AUTOTUNE_MODE", kernel_mode))
       return 1;
 
     DWORD exit_code = 0;

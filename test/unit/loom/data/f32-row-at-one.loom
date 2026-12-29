@@ -1,0 +1,18 @@
+// Copyright (C) 2026 Advanced Micro Devices, Inc. All rights reserved.
+// Licensed under the MIT License.
+
+// A legal measured FP32 row at M=1, followed by the built-in schedule.
+template.decl @hip.packed.f32.choice(%format: index, %n: index, %k: index, %m: index) -> (index)
+template.def<@hip.packed.f32.choice> priority(2) @test_single_row(%format: index, %n: index, %k: index, %m: index) -> (index) {
+  %one = index.constant 1 : index
+  %miss = index.constant 0 : index
+  %decode = index.cmp eq, %m, %one : index
+  %choice = scf.select %decode, %one, %miss : index
+  template.return %choice : index
+}
+template.decl @hip.packed.f32.has_layout(%format: index, %n: index, %k: index, %layout: index) -> (i1)
+template.def<@hip.packed.f32.has_layout> priority(2) @test_has_row(%format: index, %n: index, %k: index, %layout: index) -> (i1) {
+  %row = index.constant 1 : index
+  %selected = index.cmp eq, %layout, %row : index
+  template.return %selected : i1
+}

@@ -5,6 +5,8 @@
 #ifndef HIP_ARTIFACT_ABI_H
 #define HIP_ARTIFACT_ABI_H
 
+#include <cstdint>
+
 // Single source of truth for the per-model artifact's C-ABI symbol names and
 // the embedded-metadata global names. These names form the contract between
 // the producer (GenerateInterface emits the functions / globals; CompilerDriver
@@ -29,8 +31,17 @@ inline constexpr const char *kRuntimeBeginCompute =
     "hipdnn_ep_runtime_begin_compute";
 inline constexpr const char *kSetOutputAllocator =
     "hipdnn_ep_set_output_allocator";
+inline constexpr const char *kRuntimeExchangeStream =
+    "hipdnn_ep_runtime_exchange_stream";
 inline constexpr const char *kRuntimeFlushOpProfile =
     "hipdnn_ep_runtime_flush_op_profile";
+// Completion left to the caller, and the stream to order against
+// (libhipep_backend's asynchronous runs).
+inline constexpr const char *kStateDeferCompletion =
+    "hipdnn_ep_state_defer_completion";
+inline constexpr const char *kStateFinishCompletion =
+    "hipdnn_ep_state_finish_completion";
+inline constexpr const char *kStateGetStream = "hipdnn_ep_state_get_stream";
 
 // Per-op-state-slots C-ABI symbol names (see
 // docs/design/op-state-slots-design.md). kOpStatesInitFn is emitted by
@@ -53,6 +64,16 @@ inline constexpr const char *kOpStateSet = "hipdnn_ep_op_state_set";
 //                        inference_get_metadata_json for the tools.
 inline constexpr const char *kMetadataBlobGlobal = "__metadata_blob";
 inline constexpr const char *kMetadataJsonGlobal = "__metadata_json";
+
+// Bytes before and after its input that a compiled Winograd conv kernel may
+// read (hip.winograd_conv input_guard_bytes). Defined here because both sides
+// depend on it: the compiler records it on each op, and the runtime's pool
+// slack (kPoolGuard in lib/Runtime/hipdnn_ep_runtime_state.cpp) must cover
+// it. The kernels' definition is HIP_WINOGRAD_INPUT_GUARD_BYTES
+// (hip_custom_kernels.h); lib/Runtime/real/winograd_conv.cpp static_asserts
+// that the two agree. The edge loads reach at most 2 bytes before and 4 bytes
+// after the input, so it must be at least 4; 16 is a round margin.
+inline constexpr int64_t kWinogradInputGuardBytes = 16;
 
 } // namespace hipdnn::abi
 

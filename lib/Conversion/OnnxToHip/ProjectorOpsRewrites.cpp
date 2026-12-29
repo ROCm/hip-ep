@@ -359,12 +359,17 @@ struct AveragePoolToReshapeMean : public mlir::RewritePattern {
 //===----------------------------------------------------------------------===//
 // Broadcasting Div(x, y) -> Mul(x, Reciprocal(y))
 //
-// wrap_div broadcasts (rank <= 4): hip_expand expands whichever operand
-// differs to the output shape.
-// This rewrite runs first for f16, bf16 and f32, so a different-shape Div
-// such as lhs[1,512,896] / rhs[1,512,1] lowers to hip.reciprocal + hip.mul,
-// both of which support bf16. It rounds twice (Reciprocal, then Mul), so
-// results can differ from a same-shape Div by one ulp.
+// wrap_div broadcasts (rank <= 4) and divides in f32.
+// This rewrite runs first for bf16 and f32, so a different-shape Div such as
+// lhs[1,512,896] / rhs[1,512,1] lowers to hip.reciprocal + hip.mul. It rounds
+// twice (Reciprocal, then Mul), so results can differ from a same-shape Div
+// by one ulp.
+//
+// f16 is decomposed only when the divisor is a scalar constant whose
+// reciprocal is a normal f16 value. The f16 reciprocal of any divisor below
+// 2^-16 overflows to inf, so a runtime divisor such as a linear-attention
+// normalizer `sum + eps` that reaches ~1e-7 would turn 0 / eps into
+// 0 * inf = NaN. A direct divide has no such intermediate.
 //
 // Example: the Gemma-3 multi-modal projector's RMSNorm divides
 // `x[1, 256, 1152]` by `sqrt(mean(x^2)+eps)[1, 256, 1]`.
@@ -376,12 +381,12 @@ struct AveragePoolToReshapeMean : public mlir::RewritePattern {
 // rhs-shape against lhs.
 //
 // Before:
-//   %y = onnx.Div(%x, %d) : (tensor<?x256x1152xf16>, tensor<?x256x1xf16>)
-//                       -> tensor<?x256x1152xf16>
+//   %y = onnx.Div(%x, %d) : (tensor<?x256x1152xf32>, tensor<?x256x1xf32>)
+//                       -> tensor<?x256x1152xf32>
 // After:
-//   %r = onnx.Reciprocal(%d) : tensor<?x256x1xf16>
-//   %y = onnx.Mul(%x, %r)    : (tensor<?x256x1152xf16>, tensor<?x256x1xf16>)
-//                           -> tensor<?x256x1152xf16>
+//   %r = onnx.Reciprocal(%d) : tensor<?x256x1xf32>
+//   %y = onnx.Mul(%x, %r)    : (tensor<?x256x1152xf32>, tensor<?x256x1xf32>)
+//                           -> tensor<?x256x1152xf32>
 //===----------------------------------------------------------------------===//
 
 struct BroadcastDivToMulReciprocal : public mlir::RewritePattern {
@@ -418,6 +423,14 @@ struct BroadcastDivToMulReciprocal : public mlir::RewritePattern {
     // Only fp16/fp32/bf16 — Reciprocal supports the same set.
     if (!elemType.isF16() && !elemType.isF32() && !elemType.isBF16())
       return rewriter.notifyMatchFailure(op, "div.unsupported_dtype");
+
+    if (elemType.isF16()) {
+      // Smallest f16 normal is 2^-14 and largest finite is 65504.
+      auto divisor = getOnnxConstantScalar(rhs.getDefiningOp());
+      if (!divisor || !std::isfinite(*divisor) ||
+          std::fabs(*divisor) < 1.0 / 65504.0 || std::fabs(*divisor) > 16384.0)
+        return rewriter.notifyMatchFailure(op, "div.f16_reciprocal_unsafe");
+    }
 
     mlir::Location loc = op->getLoc();
 

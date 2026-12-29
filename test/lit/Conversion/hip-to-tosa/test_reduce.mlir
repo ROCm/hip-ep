@@ -482,3 +482,24 @@ func.func @integer_mean(%ctx: !hip.context, %data: tensor<2x8xi32>,
          outs(%init : tensor<2x1xi32>) : tensor<2x1xi32>
   return %r : tensor<2x1xi32>
 }
+
+// -----
+
+// A reduction with quantized I/O converts between the parameters of its two
+// ends, which a TOSA reduction of the codes would not do; it stays a hip op.
+// CHECK-LABEL: func.func @quantized_io_reduce_sum_stays_hip
+// CHECK: hip.reduce_sum
+// CHECK-NOT: tosa.reduce_sum
+func.func @quantized_io_reduce_sum_stays_hip(%ctx: !hip.context,
+                                             %data: tensor<2x8xui8>,
+                                             %init: tensor<2x1xui8>)
+    -> tensor<2x1xui8> attributes {rock.kernel} {
+  %axes = arith.constant dense<[1]> : tensor<1xi64>
+  %r = hip.reduce_sum(%ctx)
+         ins(%data, %axes : tensor<2x8xui8>, tensor<1xi64>)
+         outs(%init : tensor<2x1xui8>)
+         {qdq_input_scale = 1.000000e+00 : f32, qdq_input_zp = 0 : i64,
+          qdq_output_scale = 2.000000e+00 : f32, qdq_output_zp = 0 : i64}
+         : tensor<2x1xui8>
+  return %r : tensor<2x1xui8>
+}

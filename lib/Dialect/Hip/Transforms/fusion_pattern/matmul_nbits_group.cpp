@@ -76,11 +76,12 @@ constexpr int64_t kEpilogueConcat = 0;
 constexpr int64_t kEpilogueSiluMul = 1;
 
 /// A projection the grouped kernel can serve: int4 weights, symmetric or with
-/// packed uint8 zero points, an fp16 activation and a single tensor result.
+/// packed uint8 or fp16 zero points, an fp16 activation and a single tensor
+/// result.
 bool isGroupable(mlir::hip::MatMulNBitsOp op) {
-  if (op.getGIdx() || op.getBias())
+  if (op.getGIdx() || op.getBias() || op.getRowOffset() != 0)
     return false;
-  if (op.getZeroPoints() && op.getZpElemSize() != 1)
+  if (op.getZeroPoints() && op.getZpElemSize() != 1 && op.getZpElemSize() != 2)
     return false;
   if (op.getBits() != 4 || op->getNumResults() != 1)
     return false;
@@ -97,7 +98,8 @@ bool sameGrouping(mlir::hip::MatMulNBitsOp a, mlir::hip::MatMulNBitsOp b) {
          a.getScaleElemSize() == b.getScaleElemSize() &&
          a.getAccuracyLevel() == b.getAccuracyLevel() &&
          static_cast<bool>(a.getZeroPoints()) ==
-             static_cast<bool>(b.getZeroPoints());
+             static_cast<bool>(b.getZeroPoints()) &&
+         (!a.getZeroPoints() || a.getZpElemSize() == b.getZpElemSize());
 }
 
 /// Whether `v` is available at `point`, possibly after moving its
@@ -193,8 +195,9 @@ struct SiluMulChain {
   mlir::hip::MatMulNBitsOp gate;
   mlir::hip::MatMulNBitsOp up;
   mlir::hip::SigmoidOp sigmoid;
+  mlir::hip::SwishOp swish;
   mlir::hip::MulOp gateMul; // gate * sigmoid(gate)
-  mlir::hip::MulOp upMul;   // gateMul * up
+  mlir::hip::MulOp upMul;   // gateMul * up or swish(gate) * up
 };
 
 bool isMulOf(mlir::hip::MulOp mul, mlir::Value x, mlir::Value y) {
@@ -251,7 +254,30 @@ std::optional<SiluMulChain> matchSiluMul(mlir::hip::MatMulNBitsOp gate,
   if (s.getType() != g.getType() || m.getType() != g.getType() ||
       upMul->getResult(0).getType() != g.getType())
     return std::nullopt;
-  return SiluMulChain{gate, up, sigmoid, gateMul, upMul};
+  return SiluMulChain{gate, up, sigmoid, {}, gateMul, upMul};
+}
+
+/// The hip.mul(hip.swish(gate), up) chain for standard SiLU (alpha=1,
+/// input_scale=1) consuming a gate/up pair.
+std::optional<SiluMulChain> matchSwishMul(mlir::hip::MatMulNBitsOp gate,
+                                          mlir::hip::MatMulNBitsOp up) {
+  mlir::Value g = gate->getResult(0);
+  mlir::Value u = up->getResult(0);
+  if (g.getType() != u.getType() || valueUsers(u).size() != 1)
+    return std::nullopt;
+  auto swish = soleUserOf<mlir::hip::SwishOp>(g);
+  if (!swish || swish.getInput() != g || swish->getNumResults() != 1 ||
+      swish.getAlpha().convertToDouble() != 1.0 ||
+      swish.getInputScale().convertToDouble() != 1.0)
+    return std::nullopt;
+  mlir::Value s = swish->getResult(0);
+  auto upMul = soleUserOf<mlir::hip::MulOp>(s);
+  if (!upMul || upMul->getNumResults() != 1 || !isMulOf(upMul, s, u))
+    return std::nullopt;
+  if (s.getType() != g.getType() ||
+      upMul->getResult(0).getType() != g.getType())
+    return std::nullopt;
+  return SiluMulChain{gate, up, {}, swish, {}, upMul};
 }
 
 /// The hip.swiglu that SwigluFusion makes of the same chain when it reaches the
@@ -292,11 +318,15 @@ struct MatMulNBitsGroup final
       silu = matchSiluMul(group[0], group[1]);
       if (!silu)
         silu = matchSiluMul(group[1], group[0]);
+      if (!silu)
+        silu = matchSwishMul(group[0], group[1]);
+      if (!silu)
+        silu = matchSwishMul(group[1], group[0]);
       if (!silu) {
         if ((swiglu = matchSwiglu(group[0], group[1])))
-          silu = SiluMulChain{group[0], group[1], {}, {}, {}};
+          silu = SiluMulChain{group[0], group[1], {}, {}, {}, {}};
         else if ((swiglu = matchSwiglu(group[1], group[0])))
-          silu = SiluMulChain{group[1], group[0], {}, {}, {}};
+          silu = SiluMulChain{group[1], group[0], {}, {}, {}, {}};
       }
     }
 
@@ -326,12 +356,16 @@ struct MatMulNBitsGroup final
     }
 
     rewriter.setInsertionPoint(root);
+    mlir::IntegerAttr zpElemSizeAttr = zeroPoints.empty()
+                                           ? rewriter.getI64IntegerAttr(1)
+                                           : root.getZpElemSizeAttr();
     auto groupOp = mlir::hip::MatMulNBitsGroupOp::create(
         rewriter, root.getLoc(), resultTypes, root.getHandle(), root.getA(),
         weights, scales, zeroPoints, /*a_quant=*/mlir::Value(),
         /*a_scale=*/mlir::Value(), outputs, root.getKAttr(),
         rewriter.getArrayAttr(ns), root.getBitsAttr(), root.getBlockSizeAttr(),
-        root.getAccuracyLevelAttr(), root.getScaleElemSizeAttr(),
+        root.getAccuracyLevelAttr(), zpElemSizeAttr,
+        root.getScaleElemSizeAttr(),
         rewriter.getI64IntegerAttr(silu ? kEpilogueSiluMul : kEpilogueConcat),
         /*row_offsets=*/mlir::DenseI64ArrayAttr());
 
@@ -344,8 +378,12 @@ struct MatMulNBitsGroup final
     llvm::SmallVector<mlir::Value, 4> shapeSources{silu->gate->getResult(0),
                                                    silu->up->getResult(0)};
     if (!swiglu) {
-      shapeSources.push_back(silu->sigmoid->getResult(0));
-      shapeSources.push_back(silu->gateMul->getResult(0));
+      if (silu->swish) {
+        shapeSources.push_back(silu->swish->getResult(0));
+      } else {
+        shapeSources.push_back(silu->sigmoid->getResult(0));
+        shapeSources.push_back(silu->gateMul->getResult(0));
+      }
     }
     for (mlir::Value v : shapeSources)
       for (mlir::OpOperand &use : llvm::make_early_inc_range(v.getUses()))
@@ -355,8 +393,12 @@ struct MatMulNBitsGroup final
       rewriter.replaceOp(swiglu, fused);
     } else {
       rewriter.replaceOp(silu->upMul, fused);
-      rewriter.eraseOp(silu->gateMul);
-      rewriter.eraseOp(silu->sigmoid);
+      if (silu->swish) {
+        rewriter.eraseOp(silu->swish);
+      } else {
+        rewriter.eraseOp(silu->gateMul);
+        rewriter.eraseOp(silu->sigmoid);
+      }
     }
     rewriter.eraseOp(silu->up);
     rewriter.eraseOp(silu->gate);
@@ -366,7 +408,8 @@ struct MatMulNBitsGroup final
 
 /// A group whose activation is the output of a producer that can also write
 /// it quantized (hip.skip_rms_norm's output, hip.hyper_connection_pre_mix's
-/// output, flattened hip.hyper_connection_post_mix_norm's normed) reads that
+/// and hip.hyper_connection_up_pre_mix's output, flattened
+/// hip.hyper_connection_post_mix_norm's normed) reads that
 /// quantized copy instead of quantizing the row itself. The group's
 /// block_size has to be the 32 the producer kernels quantize with.
 struct MatMulNBitsGroupReadsNormQuant final
@@ -403,11 +446,16 @@ struct MatMulNBitsGroupReadsNormQuant final
     mlir::Operation *op = result.getOwner();
     unsigned idx = result.getResultNumber();
     if (auto norm = mlir::dyn_cast<mlir::hip::SkipRmsNormOp>(op))
-      return norm.getQuantOutputs().empty() && idx == 0 && allF16(norm)
+      return norm.getQuantOutputs().empty() && !norm.getRoundSum() &&
+                     idx == 0 && allF16(norm)
                  ? op
                  : nullptr;
     if (auto pre = mlir::dyn_cast<mlir::hip::HyperConnectionPreMixOp>(op))
       return pre.getQuantOutputs().empty() && idx == 0 ? op : nullptr;
+    if (auto fused = mlir::dyn_cast<mlir::hip::MatMulNBitsHcPreMixOp>(op))
+      return fused.getQuantOutputs().empty() && idx == 0 ? op : nullptr;
+    if (auto up = mlir::dyn_cast<mlir::hip::HyperConnectionUpPreMixOp>(op))
+      return up.getQuantOutputs().empty() && idx == 2 ? op : nullptr;
     if (auto post = mlir::dyn_cast<mlir::hip::HyperConnectionPostMixNormOp>(op))
       return post.getQuantOutputs().empty() && post.getFlattened() == 1 &&
                      idx == 1
@@ -438,6 +486,25 @@ struct MatMulNBitsGroupReadsNormQuant final
           pre.getPreMix(), pre.getOutput(), quant, pre.getBranchesAttr(),
           pre.getHiddenAttr(), pre.getFlattenedAttr(), pre.getGateLayoutAttr(),
           pre.getReductionScaleAttr(), pre.getGateSigmoidAttr(), block);
+    if (auto fused = mlir::dyn_cast<mlir::hip::MatMulNBitsHcPreMixOp>(producer))
+      return mlir::hip::MatMulNBitsHcPreMixOp::create(
+          rewriter, loc, resultTypes, fused.getHandle(), fused.getA(),
+          fused.getB(), fused.getScales(), fused.getStreams(),
+          fused.getOutput(), quant, fused.getKAttr(), fused.getNAttr(),
+          fused.getBitsAttr(), fused.getBlockSizeAttr(),
+          fused.getScaleElemSizeAttr(), fused.getBranchesAttr(),
+          fused.getHiddenAttr(), fused.getReductionScaleAttr(), block);
+    if (auto up =
+            mlir::dyn_cast<mlir::hip::HyperConnectionUpPreMixOp>(producer))
+      return mlir::hip::HyperConnectionUpPreMixOp::create(
+          rewriter, loc, resultTypes, up.getCtx(), up.getX(), up.getB(),
+          up.getScales(), up.getZeroPoints(), up.getBias(), up.getStreams(),
+          up.getSiluOut(), up.getGate(), up.getOutput(), quant, up.getKAttr(),
+          up.getNAttr(), up.getBitsAttr(), up.getBlockSizeAttr(),
+          up.getAccuracyLevelAttr(), up.getZpElemSizeAttr(),
+          up.getScaleElemSizeAttr(), up.getSiluAlphaAttr(),
+          up.getSiluScaleAttr(), up.getBranchesAttr(), up.getHiddenAttr(),
+          up.getReductionScaleAttr(), up.getGateSigmoidAttr(), block);
     auto post = mlir::cast<mlir::hip::HyperConnectionPostMixNormOp>(producer);
     return mlir::hip::HyperConnectionPostMixNormOp::create(
         rewriter, loc, resultTypes, post.getCtx(), post.getStreams(),
@@ -545,10 +612,10 @@ struct Piece {
 
 /// The column ranges `result` (N columns) is read through, in order, when its
 /// only readers are last-axis slices that together cover [0, N) without
-/// overlap, plus `tensor.dim` of its leading dims. Empty otherwise, and empty
-/// when a range is one column wide: a member's N = 1 would reach the
-/// single-column GEMV paths, which the split form gains nothing from.
-llvm::SmallVector<Piece> columnPieces(mlir::Value result, int64_t n) {
+/// overlap, plus constant-index tensor.dim users. The grouped path only takes
+/// leading-dim users and avoids single-column GEMV members.
+llvm::SmallVector<Piece> columnPieces(mlir::Value result, int64_t n,
+                                      bool forGroup) {
   auto type = mlir::dyn_cast<mlir::RankedTensorType>(result.getType());
   if (!type || type.getRank() < 1)
     return {};
@@ -556,7 +623,7 @@ llvm::SmallVector<Piece> columnPieces(mlir::Value result, int64_t n) {
   for (mlir::Operation *user : result.getUsers()) {
     if (auto dim = mlir::dyn_cast<mlir::tensor::DimOp>(user)) {
       std::optional<int64_t> index = dim.getConstantIndex();
-      if (!index || *index + 1 >= type.getRank())
+      if (!index || (forGroup && *index + 1 >= type.getRank()))
         return {};
       continue;
     }
@@ -578,7 +645,7 @@ llvm::SmallVector<Piece> columnPieces(mlir::Value result, int64_t n) {
   });
   int64_t next = 0;
   for (const Piece &p : pieces) {
-    if (p.offset != next || p.size < 2)
+    if (p.offset != next || p.size <= 0 || (forGroup && p.size == 1))
       return {};
     next += p.size;
   }
@@ -605,7 +672,7 @@ mlir::LogicalResult splitByColumns(mlir::Operation *op,
   size_t count = 0;
   bool split = false;
   for (SplitMember &m : members) {
-    m.pieces = columnPieces(m.result, m.n);
+    m.pieces = columnPieces(m.result, m.n, /*forGroup=*/true);
     split |= !m.pieces.empty();
     count += m.pieces.empty() ? 1 : m.pieces.size();
   }
@@ -658,16 +725,19 @@ mlir::LogicalResult splitByColumns(mlir::Operation *op,
         scales, zeroPoints, like.getAQuant(), like.getAScale(), outputs,
         like.getKAttr(), rewriter.getArrayAttr(ns), like.getBitsAttr(),
         like.getBlockSizeAttr(), like.getAccuracyLevelAttr(),
-        like.getScaleElemSizeAttr(), like.getEpilogueAttr(),
-        rewriter.getDenseI64ArrayAttr(rowOffsets));
+        like.getZpElemSizeAttr(), like.getScaleElemSizeAttr(),
+        like.getEpilogueAttr(), rewriter.getDenseI64ArrayAttr(rowOffsets));
   } else {
+    mlir::IntegerAttr zpElemSizeAttr = zeroPoints.empty()
+                                           ? rewriter.getI64IntegerAttr(1)
+                                           : likeSingle.getZpElemSizeAttr();
     groupOp = mlir::hip::MatMulNBitsGroupOp::create(
         rewriter, loc, resultTypes, likeSingle.getHandle(), likeSingle.getA(),
         weights, scales, zeroPoints, /*a_quant=*/mlir::Value(),
         /*a_scale=*/mlir::Value(), outputs, likeSingle.getKAttr(),
         rewriter.getArrayAttr(ns), likeSingle.getBitsAttr(),
         likeSingle.getBlockSizeAttr(), likeSingle.getAccuracyLevelAttr(),
-        likeSingle.getScaleElemSizeAttr(),
+        zpElemSizeAttr, likeSingle.getScaleElemSizeAttr(),
         rewriter.getI64IntegerAttr(kEpilogueConcat),
         rewriter.getDenseI64ArrayAttr(rowOffsets));
   }
@@ -687,6 +757,105 @@ mlir::LogicalResult splitByColumns(mlir::Operation *op,
     for (mlir::OpOperand &use : llvm::make_early_inc_range(m.result.getUses()))
       rewriter.modifyOpInPlace(use.getOwner(), [&] { use.set(m.init); });
   }
+  rewriter.eraseOp(op);
+  return mlir::success();
+}
+
+/// bytes per weight row of operand when it is static and holds a whole number
+/// of elements for each of the n rows (scales and zero points may be flattened
+/// to [n * blocks]); nullopt otherwise, 0 for an absent operand
+std::optional<int64_t> rowBytes(mlir::Value operand, int64_t n) {
+  if (!operand)
+    return 0;
+  auto type = mlir::dyn_cast<mlir::RankedTensorType>(operand.getType());
+  if (!type || !type.hasStaticShape() || type.getNumElements() % n != 0)
+    return std::nullopt;
+  int64_t bits = type.getNumElements() / n * type.getElementTypeBitWidth();
+  if (bits % 8 != 0)
+    return std::nullopt;
+  return bits / 8;
+}
+
+/// Write each slice contiguously with its own MatMulNBits when a group cannot
+/// represent the projection. Splitting reads A once per extra piece (M*K)
+/// and saves a round trip over the output (2*M*N).
+mlir::LogicalResult splitStandalone(mlir::hip::MatMulNBitsOp op,
+                                    mlir::PatternRewriter &rewriter) {
+  if (op->getNumResults() != 1)
+    return rewriter.notifyMatchFailure(op, "expected tensor mode");
+  // MatMulNBits lowers A as [..., M, K], with M = 1 for rank-one A.
+  // Preserve one projection when decode is possible.
+  auto aType = mlir::dyn_cast<mlir::RankedTensorType>(op.getA().getType());
+  if (!aType || aType.getRank() < 2 ||
+      aType.getDimSize(aType.getRank() - 2) <= 1)
+    return rewriter.notifyMatchFailure(op, "requires static M greater than 1");
+  if (op.getRowOffset() != 0)
+    return rewriter.notifyMatchFailure(op, "already a row slice");
+  if (op.getGIdx())
+    return rewriter.notifyMatchFailure(op, "g_idx reorders weight rows");
+  auto n = static_cast<int64_t>(op.getN());
+  auto k = static_cast<int64_t>(op.getK());
+  auto bType = mlir::dyn_cast<mlir::RankedTensorType>(op.getB().getType());
+  if (n <= 0 || mlir::failed(mlir::hip::verifyMatMulNBitsRowLayout(op)) ||
+      !bType || !bType.hasStaticShape() || bType.getRank() < 1 ||
+      bType.getDimSize(0) != n)
+    return rewriter.notifyMatchFailure(op, "B must be static with N rows");
+  llvm::SmallVector<int64_t, 4> weightRowBytes;
+  for (mlir::Value weight :
+       {op.getB(), op.getScales(), op.getZeroPoints(), op.getBias()}) {
+    std::optional<int64_t> bytes = rowBytes(weight, n);
+    if (!bytes)
+      return rewriter.notifyMatchFailure(
+          op, "weights must be static with whole bytes per row");
+    weightRowBytes.push_back(*bytes);
+  }
+
+  mlir::Value result = op->getResult(0);
+  auto resultType = mlir::dyn_cast<mlir::RankedTensorType>(result.getType());
+  if (!resultType || resultType.getRank() < 1)
+    return rewriter.notifyMatchFailure(op, "unranked result");
+  int64_t last = resultType.getRank() - 1;
+
+  llvm::SmallVector<Piece> pieces = columnPieces(result, n, /*forGroup=*/false);
+  if (pieces.empty())
+    return rewriter.notifyMatchFailure(op, "slices do not tile [0, N)");
+  for (const Piece &p : pieces)
+    for (int64_t bytes : weightRowBytes)
+      if (p.offset * bytes % 16 != 0)
+        return rewriter.notifyMatchFailure(
+            op, "a piece's weights would not be 16-byte aligned");
+
+  int64_t extraReads = static_cast<int64_t>(pieces.size()) - 1;
+  if (2 * n <= extraReads * k)
+    return rewriter.notifyMatchFailure(
+        op, "re-reading A costs more than the copies save");
+
+  mlir::Value a = op.getA();
+  for (Piece &p : pieces) {
+    auto pieceType = p.slices.front().getType();
+    rewriter.setInsertionPoint(op);
+    llvm::SmallVector<mlir::Value> dynSizes;
+    for (int64_t axis = 0; axis < last; ++axis)
+      if (pieceType.isDynamicDim(axis))
+        dynSizes.push_back(
+            mlir::tensor::DimOp::create(rewriter, op.getLoc(), a, axis));
+    mlir::Value init = mlir::tensor::EmptyOp::create(
+        rewriter, op.getLoc(), pieceType.getShape(), pieceType.getElementType(),
+        dynSizes);
+    auto piece = mlir::cast<mlir::hip::MatMulNBitsOp>(rewriter.clone(*op));
+    rewriter.modifyOpInPlace(piece, [&] {
+      piece.getOutputMutable().assign(init);
+      piece.setNAttr(rewriter.getI64IntegerAttr(p.size));
+      if (p.offset != 0)
+        piece.setRowOffsetAttr(rewriter.getI64IntegerAttr(p.offset));
+      piece->getResult(0).setType(pieceType);
+    });
+    for (mlir::tensor::ExtractSliceOp slice : p.slices)
+      rewriter.replaceOp(slice, piece->getResults());
+  }
+
+  // Only tensor.dim readers remain; the original init has the same shape.
+  rewriter.replaceAllUsesWith(result, op.getOutput());
   rewriter.eraseOp(op);
   return mlir::success();
 }
@@ -712,14 +881,17 @@ struct MatMulNBitsSplitSlicedOutput final
   mlir::LogicalResult
   matchAndRewrite(mlir::hip::MatMulNBitsOp op,
                   mlir::PatternRewriter &rewriter) const override {
-    if (!isGroupable(op))
-      return rewriter.notifyMatchFailure(op, "not a groupable projection");
-    // Projections sharing the activation group first; the group is split.
-    if (joinsGroup(op))
-      return rewriter.notifyMatchFailure(op, "joins a sibling group");
-    SplitMember m{op.getB(), op.getScales(),   op.getZeroPoints(), op.getN(),
-                  0,         op->getResult(0), op.getOutput(),     {}};
-    return splitByColumns(op, m, {}, op, rewriter);
+    if (isGroupable(op)) {
+      // Leave even a later sibling intact until the first member forms the
+      // group.
+      if (joinsGroup(op))
+        return rewriter.notifyMatchFailure(op, "joins a sibling group");
+      SplitMember m{op.getB(), op.getScales(),   op.getZeroPoints(), op.getN(),
+                    0,         op->getResult(0), op.getOutput(),     {}};
+      if (mlir::succeeded(splitByColumns(op, m, {}, op, rewriter)))
+        return mlir::success();
+    }
+    return splitStandalone(op, rewriter);
   }
 };
 

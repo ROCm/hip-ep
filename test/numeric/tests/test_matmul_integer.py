@@ -7,11 +7,15 @@
 
 A reduction of at most 258 accumulates in f32, which is exact for an 8-bit
 dot product. A longer K accumulates in i32.
+
+A static MatMulInteger lowers to hip.quant_matmul, which only the rocMLIR flow
+compiles, so these tests run there (the rocmlir_flow fixture).
 """
 
 from __future__ import annotations
 
 import numpy as np
+import pytest
 from onnx import TensorProto, helper, numpy_helper
 
 from framework.comparator import compare_outputs
@@ -40,6 +44,7 @@ def _matmul_integer(a, b, a_zp=None, b_zp=None):
     )
 
 
+@pytest.mark.usefixtures("rocmlir_flow")
 class TestMatMulInteger:
     def test_per_column_zero_point(self, model_runner):
         a = np.array([[1, 2, 3, 4]], dtype=np.uint8)

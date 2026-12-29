@@ -16,7 +16,7 @@
 // the high-domain-count path.
 //===----------------------------------------------------------------------===//
 
-// Functional check: the pass succeeds and tags the module with a 9-domain
+// Functional check: the pass succeeds and tags the function with a 9-domain
 // metadata blob (one get_pool anchor per domain).
 // RUN: hip-mlir-opt --hip-pool-allocs %s | FileCheck %s
 
@@ -24,8 +24,8 @@
 // RUN: hip-mlir-opt --hip-pool-allocs --verify-diagnostics %s
 
 // Module attributes (incl. the multi-domain metadata) print before the body.
-// CHECK: hipdnn.domain_count = 9
 // CHECK-LABEL: func.func @many_domains
+// CHECK-SAME: hipdnn.domain_count = 9
 // CHECK-COUNT-9: hip.get_pool
 
 // 9 cascading load+alloc chains -> 9 domains. Each new load is non-

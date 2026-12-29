@@ -23,6 +23,7 @@
 //     linear epilogue ops: stays.
 // 11. An integer divide over a crop would also divide the dropped elements:
 //     stays.
+// 12. A swish over the interleave and crop: moved, as a leaky_relu is.
 // ============================================================================
 
 // RUN: hip-mlir-opt --split-input-file --hip-hoist-pointwise-over-views %s \
@@ -344,4 +345,44 @@ func.func @main_graph(%ctx: !hip.context, %x: tensor<3x8xi32>,
   %d = hip.div(%ctx) ins(%one, %r : tensor<i32>, tensor<2x4xi32>)
       outs(%de : tensor<2x4xi32>) : tensor<2x4xi32>
   return %d : tensor<2x4xi32>
+}
+
+// -----
+
+// A hip.swish moves over the interleave and crop the same as a leaky_relu.
+
+// CHECK-LABEL: func.func @main_graph
+// CHECK: %[[C:.*]] = hip.conv
+// CHECK: %[[S:.*]] = hip.swish({{.*}}) ins(%[[C]] : tensor<1x32x9x9xf16>)
+// CHECK: tensor.expand_shape %[[S]]
+// CHECK: hip.transpose
+// CHECK: tensor.collapse_shape
+// CHECK: %[[R:.*]] = tensor.extract_slice
+// CHECK-NOT: hip.swish
+// CHECK: return %[[R]]
+func.func @main_graph(%ctx: !hip.context, %x: tensor<1x8x8x8xf16>)
+    -> tensor<1x8x16x16xf16> {
+  %w = hip.constant {value = dense<1.000000e+00> : tensor<32x8x2x2xf16>}
+      : tensor<32x8x2x2xf16>
+  %e = tensor.empty() : tensor<1x32x9x9xf16>
+  %c = hip.conv(%ctx) ins(%x, %w : tensor<1x8x8x8xf16>, tensor<32x8x2x2xf16>)
+      outs(%e : tensor<1x32x9x9xf16>)
+      {dilations = [1, 1], group = 1 : i64, kernel_shape = [2, 2],
+       pads = [1, 1, 1, 1], strides = [1, 1]} : tensor<1x32x9x9xf16>
+  %s = tensor.expand_shape %c [[0], [1, 2, 3], [4], [5]]
+      output_shape [1, 2, 2, 8, 9, 9]
+      : tensor<1x32x9x9xf16> into tensor<1x2x2x8x9x9xf16>
+  %te = tensor.empty() : tensor<1x8x9x2x9x2xf16>
+  %t = hip.transpose(%ctx) ins(%s : tensor<1x2x2x8x9x9xf16>)
+      outs(%te : tensor<1x8x9x2x9x2xf16>) {perm = [0, 3, 4, 1, 5, 2]}
+      : tensor<1x8x9x2x9x2xf16>
+  %g = tensor.collapse_shape %t [[0], [1], [2, 3], [4, 5]]
+      : tensor<1x8x9x2x9x2xf16> into tensor<1x8x18x18xf16>
+  %r = tensor.extract_slice %g[0, 0, 1, 1] [1, 8, 16, 16] [1, 1, 1, 1]
+      : tensor<1x8x18x18xf16> to tensor<1x8x16x16xf16>
+  %se = tensor.empty() : tensor<1x8x16x16xf16>
+  %sw = hip.swish(%ctx) ins(%r : tensor<1x8x16x16xf16>)
+      outs(%se : tensor<1x8x16x16xf16>) {alpha = 1.702 : f64}
+      : tensor<1x8x16x16xf16>
+  return %sw : tensor<1x8x16x16xf16>
 }

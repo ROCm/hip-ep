@@ -17,9 +17,14 @@
 #if defined(MORPHIZEN_ENABLE_HIP_GPU_ALLOCATOR) &&                             \
     MORPHIZEN_ENABLE_HIP_GPU_ALLOCATOR
 #include "./morphizen-hip-gpu-allocator.hpp"
+#include <algorithm>
+#include <cctype>
+#include <climits>
+#include <cstdlib>
 #include <cstring>
 #include <hip/hip_runtime.h>
 #include <string>
+#include <vector>
 #endif
 
 DEF_ENV_PARAM(MORPHIZEN_DEBUG_MORPHIZEN_EP_FACTORY, "0")
@@ -334,7 +339,7 @@ OrtStatus *ORT_API_CALL MorphiZenEpFactory::GetSupportedDevicesImpl(
 
 OrtStatus *ORT_API_CALL MorphiZenEpFactory::CreateEpImpl(
     OrtEpFactory *this_ptr,
-    _In_reads_(num_devices) const OrtHardwareDevice *const * /*devices*/,
+    _In_reads_(num_devices) const OrtHardwareDevice *const *devices,
     _In_reads_(num_devices) const OrtKeyValuePairs *const *ep_metadata,
     _In_ size_t num_devices, _In_ const OrtSessionOptions *session_options,
     _In_ const OrtLogger *logger, _Out_ OrtEp **ep) noexcept {
@@ -342,10 +347,96 @@ OrtStatus *ORT_API_CALL MorphiZenEpFactory::CreateEpImpl(
   auto *factory = static_cast<MorphiZenEpFactory *>(this_ptr);
   *ep = nullptr;
 
-  // MorphiZen does not use the selected-device array: it compiles for and runs
-  // on the default / currently-selected HIP device. Any num_devices is
-  // accepted, including a parent EP (e.g. the AMD GPU umbrella) that creates
-  // the EP without forwarding the selection.
+  // MorphiZen runs on one HIP device per process: the provider option
+  // device_id (a HIP ordinal) when set, else one chosen among the selected
+  // devices by their LUIDs, or by their HIP ordinals for the devices
+  // GetOrCreateRuntimeGpuDevices synthesizes. Any num_devices is accepted,
+  // including a parent EP (e.g. the AMD GPU umbrella) that forwards no
+  // selection.
+#if defined(MORPHIZEN_ENABLE_HIP_GPU_ALLOCATOR) &&                             \
+    MORPHIZEN_ENABLE_HIP_GPU_ALLOCATOR
+  std::string name_lower = factory->ep_name_;
+  std::transform(name_lower.begin(), name_lower.end(), name_lower.begin(),
+                 ::tolower);
+  const std::string device_id_key = "ep." + name_lower + ".device_id";
+  int has_device_id = 0;
+  if (OrtStatus *st = factory->ort_api.HasSessionConfigEntry(
+          session_options, device_id_key.c_str(), &has_device_id)) {
+    return st;
+  }
+  if (has_device_id != 0) {
+    size_t size = 0;
+    if (OrtStatus *st = factory->ort_api.GetSessionConfigEntry(
+            session_options, device_id_key.c_str(), nullptr, &size)) {
+      return st;
+    }
+    std::string value(size, '\0');
+    if (OrtStatus *st = factory->ort_api.GetSessionConfigEntry(
+            session_options, device_id_key.c_str(), value.data(), &size)) {
+      return st;
+    }
+    value.resize(std::strlen(value.c_str()));
+    char *end = nullptr;
+    const long ordinal = std::strtol(value.c_str(), &end, 10);
+    if (value.empty() || *end != '\0' || ordinal < INT_MIN ||
+        ordinal > INT_MAX) {
+      return factory->ort_api.CreateStatus(
+          ORT_INVALID_ARGUMENT,
+          ("device_id '" + value + "' is not a HIP device ordinal").c_str());
+    }
+    int locked = -1;
+    const int result = RequireHipDevice(static_cast<int>(ordinal), &locked);
+    if (result == 1) {
+      return factory->ort_api.CreateStatus(
+          ORT_INVALID_ARGUMENT,
+          ("device_id " + value + ": no such HIP device").c_str());
+    }
+    if (result == 2) {
+      return factory->ort_api.CreateStatus(
+          ORT_INVALID_ARGUMENT,
+          ("device_id " + value + ": this process already runs on HIP device " +
+           std::to_string(locked) + "; the EP uses one HIP device per process")
+              .c_str());
+    }
+    if (result == -1) {
+      return factory->ort_api.CreateStatus(
+          ORT_NOT_IMPLEMENTED,
+          "device_id is not supported: the host registers no hip_device "
+          "plugin");
+    }
+    if (result != 0) {
+      return factory->ort_api.CreateStatus(
+          ORT_FAIL, ("device_id " + value + ": HIP device request failed (" +
+                     std::to_string(result) + ")")
+                        .c_str());
+    }
+    MY_LOG(1) << "CreateEpImpl: device_id " << value << " -> HIP device "
+              << locked;
+  } else {
+    std::vector<uint64_t> luids;
+    std::vector<int> ordinals;
+    for (size_t i = 0; devices != nullptr && i < num_devices; ++i) {
+      if (devices[i] == nullptr) {
+        continue;
+      }
+      const OrtKeyValuePairs *metadata =
+          factory->ort_api.HardwareDevice_Metadata(devices[i]);
+      if (const char *luid = factory->ort_api.GetKeyValue(metadata, "LUID")) {
+        luids.push_back(std::strtoull(luid, nullptr, 10));
+      } else if (const char *ordinal =
+                     factory->ort_api.GetKeyValue(metadata, "hip_device_id")) {
+        ordinals.push_back(std::atoi(ordinal));
+      }
+    }
+    const int hip_device = SelectHipDevice(luids.data(), luids.size(),
+                                           ordinals.data(), ordinals.size());
+    MY_LOG(1) << "CreateEpImpl: " << luids.size() << " LUID(s), "
+              << ordinals.size() << " HIP ordinal(s) -> HIP device "
+              << hip_device;
+  }
+#else
+  (void)devices;
+#endif
 
   // Create the execution provider
   factory->throw_if_error(factory->ort_api.Logger_LogMessage(

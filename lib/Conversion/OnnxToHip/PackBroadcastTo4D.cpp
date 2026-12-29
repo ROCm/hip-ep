@@ -6,11 +6,11 @@
 //
 // Pre-lowering pattern set inside convert-onnx-to-hip, alongside
 // GatherShapeFold / ReshapeShapeFold / PadShapeFold / SliceShapeFold. It
-// rewrites static high-rank onnx.Add/Sub/Mul/Div/Less/Greater/Max/Min/And/Mod
-// operations into collapse_shape -> rank-<=4 ONNX op -> expand_shape before
-// compute conversion creates the corresponding HIP op. Only the two-operand
-// form is matched; variadic onnx.Max/onnx.Min (three or more inputs) are left
-// unchanged.
+// rewrites static high-rank
+// onnx.Add/Sub/Mul/Div/Less/Greater/Max/Min/And/Mod/Xor operations into
+// collapse_shape -> rank-<=4 ONNX op -> expand_shape before compute conversion
+// creates the corresponding HIP op. Only the two-operand form is matched;
+// variadic onnx.Max/onnx.Min (three or more inputs) are left unchanged.
 //
 // onnx.Clip and onnx.Relu are packed the same way. They are not broadcasts,
 // but both expand into hip.max/hip.min during conversion and so hit the same
@@ -276,6 +276,11 @@ struct PackBroadcastPattern : public RewritePattern {
       anyTrailingPresent = true;
     }
 
+    // Clip-6 carries its bounds as `min` / `max` attributes, which
+    // addAttributes below copies onto the packed op.
+    if (op->hasAttr("min") || op->hasAttr("max"))
+      anyTrailingPresent = true;
+
     // An op whose optional operands are all absent is an identity: onnx.Clip
     // with neither bound does nothing, so packing it would churn reshapes and
     // inflate the statistic for no gain.
@@ -318,9 +323,9 @@ private:
 
 void populatePackBroadcastTo4DPatterns(RewritePatternSet &patterns,
                                        MLIRContext *ctx) {
-  for (StringRef opName :
-       {"onnx.Add", "onnx.Sub", "onnx.Mul", "onnx.Div", "onnx.Less",
-        "onnx.Greater", "onnx.Max", "onnx.Min", "onnx.And", "onnx.Mod"})
+  for (StringRef opName : {"onnx.Add", "onnx.Sub", "onnx.Mul", "onnx.Div",
+                           "onnx.Less", "onnx.Greater", "onnx.Max", "onnx.Min",
+                           "onnx.And", "onnx.Mod", "onnx.Xor"})
     patterns.add<PackBroadcastPattern>(opName, ctx, /*numDataOperands=*/2,
                                        /*maxOperands=*/2);
   // hip.max and hip.min are also produced by onnx.Clip and onnx.Relu, which

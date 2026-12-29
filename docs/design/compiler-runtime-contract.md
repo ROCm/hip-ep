@@ -82,21 +82,26 @@ which is empty when rocMLIR was off, the arch with an
 (`gfx1151+autotune=quick`, `gfx1151+autotune=full`), and the arch alone when
 `HIP_ROCMLIR_SKIP_BENCHMARKING` compiled the default perfConfig (`gfx1151`).
 There is no `+lut=` fingerprint. A non-empty `rocmlir_autotune` /
-`HIPDNN_EP_ROCMLIR_AUTOTUNE` skips the shipped `tools/problem-cache/lut/*.fb`; when it is unset, the shipped
-table is consulted before the search. Either table answers only for an
+`HIPDNN_EP_ROCMLIR_AUTOTUNE` skips the shipped `tools/problem-cache/lut/*.fb`
+and the external problem-cache JSON, so every problem is searched; when it is
+unset, the lookup order is the shipped table, the winner already found in this
+compile, the external JSON, then the search. Either table answers only for an
 identical problem string. A miss borrows the nearest measured tile of the same
 kernel kind only when nearest-config lookup is on:
 `HIPDNN_EP_ROCMLIR_NEAREST_CONFIG=1` in either binary, or
 `--enable-nearest-config` on `hip-rocmlir-compiler`. It is off by default, and
-the artifact suffix does not record it. `hip-rocmlir-compiler` still honors
-`--enable-problem-cache-rw` ahead of the search.
-The flag names a LUT JSON file (the document it writes) and merges the
-compile's search winners back into it; a file it would refuse to rewrite stops
-the compile before it starts; an external `.fb` is never accepted. The
-provider's counterpart of the flag is
-`HIPDNN_EP_ROCMLIR_PROBLEM_CACHE_RW=<file.json>`, which reads and updates the
-file the same way, except that a file it cannot use or update is reported and
-the compile still succeeds. The variable is ignored, with a message, when autotune is off.
+the artifact suffix does not record it. The external problem-cache JSON is on
+by default in both binaries. It is one generated file per GPU arch,
+`rocmlir_problem_cache_<arch>.json`, in `HIPDNN_EP_ROCMLIR_PROBLEM_CACHE_DIR`
+or, when that is unset, in `hipep/` under the user cache directory, and the
+compile's search winners are merged back into it. The switch only turns it on
+or off and never names a file: `0`, `false`, `off` or `no` turn it off, and
+any other value (an empty one too) leaves it on with a warning. The provider
+reads it from `HIPDNN_EP_ROCMLIR_PROBLEM_CACHE_RW`; `hip-rocmlir-compiler`
+reads the same variable and takes `--enable-problem-cache-rw[=value]`, which
+overrides it. A file that cannot be used or updated (including an external
+`.fb`) is reported and neither read nor updated, and the compile still
+succeeds. The cache is ignored, with a message, when autotune is off.
 `hip-rocmlir-compiler` and
 the ONNX Runtime provider both read the skip variable: unset or `0`
 benchmarks. A present empty value skips, and so does any other value. Autotune
@@ -124,13 +129,32 @@ the zero fill of its output, as at inference.
 `HIPDNN_EP_ROCMLIR_NO_STANDALONE_ELEMENTWISE` adds a `+no-standalone-ew` suffix
 after that, because it changes which ops run as rocMLIR kernels
 (`gfx1151+autotune=quick+cu=20+no-standalone-ew`).
+`HIPDNN_EP_ROCMLIR_NO_ATTENTION` adds a `+no-attention` suffix after that, for
+the same reason, and `HIPDNN_EP_ROCMLIR_FORCE_ATTENTION` (without the former)
+a `+force-attention` suffix. Which attentions in pieces the fusion declines
+otherwise follows from the arch and the `+cu=<n>` count, which the value
+already holds. Winograd convolutions add `+winograd` and the parameter set
+their rules read, `+lp=<key>.<fit>`; the channels-last layout adds
+`+cl=force:<n>` (`<n>` is its smallest height x width). Both follow
+`HIPDNN_EP_WINOGRAD` and `HIPDNN_EP_ROCMLIR_CHANNELS_LAST`, and when a
+variable is unset the default of the arch's parameter set
+([rocmlir-channels-last.md](rocmlir-channels-last.md)), so an EP version that
+changes such a default changes the value. `HIPDNN_EP_DEMOTE_F64=0` disables `simplify-onnx`'s f64-to-f32
+demotion and adds a `+no-demote-f64` suffix (whether rocMLIR is on or off). A
+`HIPDNN_EP_PIPELINE` override bypasses the built-in builders and records a
+`+pipeline=<hash>` fingerprint of the full pipeline string instead.
 
 The model cache / EPContext identity is derived from the graph alone, so the EP
 refuses to load an artifact whose recorded value differs from the current one;
 delete the cache and recompile after changing GPUs, or toggling either
 `HIPDNN_EP_ROCMLIR`,
 `HIP_ROCMLIR_SKIP_BENCHMARKING`,
-`HIPDNN_EP_ROCMLIR_AUTOTUNE`, or `HIPDNN_EP_ROCMLIR_SPLITK`. Compilation fails outright
+`HIPDNN_EP_ROCMLIR_AUTOTUNE`, `HIPDNN_EP_ROCMLIR_SPLITK`,
+`HIPDNN_EP_WINOGRAD`, `HIPDNN_EP_ROCMLIR_CHANNELS_LAST`, or
+`HIPDNN_EP_DEMOTE_F64`, or `HIPDNN_EP_PIPELINE`, and after an EP update that
+changes a default of one of them (an exported EPContext model is then
+exported again).
+Compilation fails outright
 if autotune is on but no HIP device could be reached, so the suffix never
 claims tuning that did not happen.
 
@@ -140,7 +164,9 @@ of artifact. `adaptive` (default) is MIGraphX's `adaptive_topk_benchmark`: a
 short coarse pass over every candidate, then bundled launches for the ten
 fastest within 4x of the best (see `include/hip/Compiler/RocMlir/AdaptiveBenchmark.h`).
 `simple` gives every candidate 20 warmup and 100 timed launches. Benchmark
-inputs hold generated data (floats in [-1, 1), small integers), not zeros.
+inputs hold generated data (floats in [-1, 1), small integers), not zeros. An
+integer argument that an attention kernel reads as its count of valid keys
+holds the number of keys, so that the kernel visits every key.
 
 ---
 
@@ -235,18 +261,28 @@ Dynamic dimensions are encoded as `-1`.
 
 ## Generated-Code Runtime Inputs
 
+A constant-only graph can have zero runtime inputs. Graph input enumeration must
+return an empty list in that case; constants remain initializers and graph
+outputs retain the usual allocation contract.
+
 Some compiler/runtime coupling is encoded directly in generated LLVM calls
 rather than serialized in `model_metadata.fbs`. These contracts are internal to
 the compiled model and are documented by the design that owns the lowering.
 
 Pool planning is the canonical example:
 
-- `hip-pool-allocs` writes `hipdnn.pool_size`,
+- `hip-pool-allocs` records `hipdnn.pool_size`,
   `hipdnn.buffer_count`, `hipdnn.buffer_offsets`, and optional
-  multi-domain attributes on the MLIR module.
+  multi-domain attributes on each function it plans (it runs per function,
+  in parallel, so it does not write the module).
+  `hip-collect-pool-metadata` then copies `@main_graph`'s attributes onto the
+  MLIR module.
 - `generate-interface` consumes the legacy attributes at compile time and emits
   `hipdnn_ep_pool_init` only when all three are present and
-  `hipdnn.pool_size > 0`.
+  `hipdnn.pool_size > 0`. It rejects a summary whose `hipdnn.buffer_count`
+  differs from the number of `hipdnn.buffer_offsets` entries. At run time only
+  the pool size is used: `hipdnn_ep_pool_init` stores the count and offsets,
+  and their only reader, `hipdnn_ep_get_buffer_from_pool`, is never called.
 - Each `hip.get_pool` lowers directly to
   `hipdnn_ep_get_pool_base(state, domain_id, needed_size)`.
 - None of the `hipdnn.pool_*` or `hipdnn.buffer_*` attributes are fields in the
@@ -258,9 +294,9 @@ attribute, lowering, and grow-on-demand runtime contract.
 
 ### Disk-resident constants
 
-A constant with `disk_resident` set is consumed only by gathers along axis 0,
-which lower to wrappers that take the constant index instead of a data
-pointer:
+A constant with `disk_resident` set is consumed either by gathers along axis 0
+or by `hip.qmoe` as an expert table. Their wrappers take the constant index
+instead of a data pointer:
 
 - `wrap_gather_from_file(state, constant_index, indices, output, axis, ...)` —
   same trailing arguments as `wrap_gather`; `axis` is normalized and must be
@@ -268,10 +304,13 @@ pointer:
 - `wrap_gather_block_quantized_from_file(state, constant_index, indices,
   scales, zero_points, output, ...)` — same trailing arguments as
   `wrap_gather_block_quantized`.
+- `wrap_qmoe` — takes the constant indices of its expert tables in
+  `hipdnn_qmoe_offload_t` and reads the experts from the source file.
 
 `constant_index` is the constant's `globalIndex` and is a compile-time
-constant. For these entries `inference_init` maps the source file instead of
-uploading it, and `hipdnn_ep_constant_get` returns null. See
+constant. For these entries `inference_init` checks that the source file covers
+the constant instead of uploading it, and `hipdnn_ep_constant_get` returns
+null. The first gather of a table maps its byte range. See
 [constant-handling-design.md](constant-handling-design.md#disk-resident-gather-tables)
 for selection and the runtime read path.
 
@@ -341,7 +380,7 @@ regenerated to pick up the status checks.
 
 | Consumer | Fields used | How |
 |----------|-------------|-----|
-| Runtime (`inference_init`) | `constants_filename`, `constants[i].offset`, `constants[i].disk_resident` | Reads `__metadata_blob`; opens constants file via `fs`; indexes into blob by offset; maps disk-resident sources |
+| Runtime (`inference_init`) | `constants_filename`, `constants[i].offset`, `constants[i].disk_resident` | Reads `__metadata_blob`; opens constants file via `fs`; indexes into blob by offset; checks the source ranges of disk-resident constants |
 | Any caller | all | Reads `__metadata_json` via `inference_get_metadata_json()` |
 
 ---

@@ -36,8 +36,10 @@ llvm_map_components_to_libnames(bitcode_jit_llvm_libs
   Core
   Support
   BitReader
+  BitWriter
   IRReader
   Passes
+  TransformUtils
   Target
   TargetParser
   MC
@@ -67,6 +69,8 @@ add_library(${LIB_NAME} STATIC
   src/plugin_registration.cpp
   src/MlirCustomOp.cpp
   src/InferenceState.cpp
+  src/HipDevice.cpp
+  src/HipDeviceSelection.cpp
   src/LlvmIrJit.cpp
   src/LoadedArtifact.cpp
 )

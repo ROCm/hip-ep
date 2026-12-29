@@ -91,6 +91,9 @@ struct Input {
   /// Whether the runtime binds it once and carries it forward, or hands it a
   /// fresh buffer each step, is whether that role is `state`.
   std::string role;
+  /// Whether a `constant` is a weight of the model, and not a value another
+  /// split computed, which changes from step to step.
+  bool weight = false;
 };
 
 struct Output {

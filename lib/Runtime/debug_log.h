@@ -60,6 +60,21 @@ inline bool hipdnn_ep_qmoe_burst_enabled() {
   return enabled;
 }
 
+// Expert-major kernels for a 4-bit dp4a burst
+// (hip_qmoe_decode_fused_dp4a_experts): 0 = slot-major (one pass over an
+// expert's weights per token routed to it), 1 = expert-major FC1, 2 =
+// expert-major FC1 and FC2 (default). Clamped to [0, 2]; 0 is the A/B control.
+inline int hipdnn_ep_qmoe_expert_major() {
+  static const int m = [] {
+    const std::string v = hipdnn_ep::env_string("HIPDNN_EP_QMOE_EXPERT_MAJOR");
+    if (v.empty())
+      return 2;
+    const int parsed = atoi(v.c_str());
+    return parsed < 0 ? 0 : (parsed > 2 ? 2 : parsed);
+  }();
+  return m;
+}
+
 // 2-bit QMoE experts on the W2A8 dp4a fused decode (needs the dp4a path on
 // too).
 inline bool hipdnn_ep_qmoe_dp4a_u2_enabled() {
@@ -158,6 +173,25 @@ inline int hipdnn_ep_gemm_family_reuse_max_ratio() {
     return parsed < 1 ? 1 : (parsed > 64 ? 64 : parsed);
   }();
   return ratio;
+}
+
+// Take wrap_gemm's algo for a new problem from the offline LUT
+// (lib/Runtime/Kernels/hip/autotune/hipblaslt_gemm/README.md) before family
+// reuse and the benchmark. Default on; HIPDNN_EP_GEMM_LUT=0 selects as before,
+// which is the A/B control.
+inline bool hipdnn_ep_gemm_lut_enabled() {
+  static const bool enabled =
+      hipdnn_ep::env_enabled_default_on("HIPDNN_EP_GEMM_LUT");
+  return enabled;
+}
+
+// HIPDNN_EP_GEMM_LUT_LOG=1 (or HIPDNN_EP_DEBUG=1) logs which LUT wrap_gemm
+// uses and whether each new problem hits, misses or rejects its row.
+inline bool hipdnn_ep_gemm_lut_log_enabled() {
+  static const bool enabled =
+      hipdnn_ep::env_enabled("HIPDNN_EP_GEMM_LUT_LOG") ||
+      hipdnn_ep_debug_enabled();
+  return enabled;
 }
 
 inline bool hipdnn_ep_perf_enabled() {

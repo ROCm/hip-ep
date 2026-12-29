@@ -1,0 +1,163 @@
+// Copyright (C) 2026 Advanced Micro Devices, Inc. All rights reserved.
+// Licensed under the MIT License.
+
+// Wave32 WMMA core: the shared extent selects M32 x N32 with four waves,
+// or M64 x N64 with eight waves and two M16 x N16 fragments per wave.
+// A weight fragment feeds both accumulators, reducing LDS reads per output.
+// The recipe owns publication; this core never receives its destination.
+// Quantized accumulation owns header-cache scopes and K traversal. Shared
+// staging/contraction below own operand rounding, LDS layout and barriers.
+// Shared by launch geometry, accumulation and stores. Shape specialization
+// removes the unused fragment and LDS extent; there is no online schedule search.
+// The target schedule chooses the square tile. Static launch geometry and
+// the kernel body must use the same extent for scratch, accumulation and stores.
+// Running example from wmma.loom: Y[32,32] = A[32,64] * transpose(W[32,64]).
+// The output tile is 32x32; accumulation processes K=64 in two K32 slices.
+template.decl device @hip.matrix.f16_16x16x16.operand_width() -> (index)
+
+template.decl device @hip.matmul.wmma.tile(%tile_rows: index, %half_storage: i1, %row_view: i1,
+    %format: index, %m: index, %n: index, %k: index,
+    %block_elements: index, %block_bytes: index,
+    %a_size: index, %packed_size: index, %table_size: index,
+    %a: buffer, %b: view<[%packed_size]xi8>,
+    %tables: view<[%table_size]xi8>, %scratch: buffer) -> (vector<8xf32>, vector<8xf32>)
+
+template.decl device @hip.matmul.wmma.accumulate(%tile_rows: index,
+    %format: index, %m: index, %n: index, %k: index,
+    %block_elements: index, %block_bytes: index, %a_size: index,
+    %half_storage: i1, %row_view: i1, %packed_size: index, %table_size: index,
+    %a: buffer, %b: view<[%packed_size]xi8>,
+    %tables: view<[%table_size]xi8>, %scratch: buffer, %activation_origin: offset)
+    -> (vector<8xf32>, vector<8xf32>)
+
+// One geometry for legality, launch and device specialization. HIP bounds M
+// and N to signed i32; adding at most 63 cannot wrap an unsigned launch index.
+func.def public pure inline @hip_square_grid(%m: index, %n: index, %tile: index) -> (index, index, index) {
+  %one = index.constant 1 : index
+  %four = index.constant 4 : index
+  %round = index.sub %tile, %one : index
+  %rounded_m = index.add %m, %round : index
+  %rounded_n = index.add %n, %round : index
+  %groups_x = index.div %rounded_n, %tile : index
+  %groups_y = index.div %rounded_m, %tile : index
+  %threads = index.mul %tile, %four : index
+  func.return %groups_x, %groups_y, %threads : index, index, index
+}
+
+
+func.decl @hip_load_activation_row4(%half_storage: i1, %row_size: index,
+    %row_origin: index, %i: index, %a: buffer) -> (vector<4xf32>)
+
+func.decl @hip_load_activation4(%half_storage: i1, %as: index,
+    %row_origin: index, %i: index, %a: buffer) -> (vector<4xf32>)
+
+// Fill one four-value packet of each shared operand tile. The caller has
+// decoded %weight to F32; this helper loads the matching four activations.
+// %i is the global K position; %local_k is the position in the current K32 slice.
+func.def public inline @hip_wmma_stage(%tile_rows: index, %m: index, %k: index, %a_size: index, %half_storage: i1, %row_view: i1,
+    %a: buffer, %base_m: index, %local_row: index,
+    %i: index, %local_k: index, %weight: vector<4xf32>,
+    %ws: view<[%tile_rows]x40xf16>, %as: view<[%tile_rows]x40xf16>) {
+  %zero = vector.splatf 0.0 : vector<4xf32>
+  %row = index.add %base_m, %local_row : index
+  %valid = index.cmp ult, %row, %m : index
+  %activation = scf.if %valid -> (vector<4xf32>) {
+    %row_origin = index.mul %row, %k : index
+    // Row views keep runtime M out of the static inner extent. Static F32
+    // consumers retain their full-root view for native extent verification.
+    %values = scf.if %row_view -> (vector<4xf32>) {
+      %packet = func.call @hip_load_activation_row4(%half_storage, %k, %row_origin, %i, %a) : (i1, index, index, index, buffer) -> (vector<4xf32>)
+      scf.yield %packet : vector<4xf32>
+    } else {
+      %packet = func.call @hip_load_activation4(%half_storage, %a_size, %row_origin, %i, %a) : (i1, index, index, index, buffer) -> (vector<4xf32>)
+      scf.yield %packet : vector<4xf32>
+    }
+    scf.yield %values : vector<4xf32>
+  } else { scf.yield %zero : vector<4xf32> }
+  // Each call stages four K values of one row. Both operands round to F16
+  // here, regardless of the packed format (docs/wmma-staging.svg).
+  // Each row of %ws and %as has a stride of 40 halves:
+  //   local K   0..3 | 4..7 | ... | 28..31 | 32..39
+  //            <---- 32 useful values --->| padding
+  // Eight lanes fill the useful part; padding does not enter the product.
+  %wh = vector.fptrunc %weight : vector<4xf32> to vector<4xf16>
+  %ah = vector.fptrunc %activation : vector<4xf32> to vector<4xf16>
+  vector.store %wh, %ws[%local_row, %local_k] : vector<4xf16>, view<[%tile_rows]x40xf16>
+  vector.store %ah, %as[%local_row, %local_k] : vector<4xf16>, view<[%tile_rows]x40xf16>
+  func.return
+}
+
+// Collective K32 step: every workitem must finish its operand stores before
+// entering. The first barrier makes those stores visible to all waves.
+// The second barrier protects LDS from the next stage's writers.
+// Per output fragment (docs/wmma-compute.svg):
+//   stage K32 -> barrier -> WMMA kh=0 -> WMMA kh=16 -> barrier -> next K32
+//                            \________ F32 accumulator persists ________/
+// Each WMMA computes a logical 16x16 tile: T[c,r] += W[c,K16] * A^T[K16,r].
+// Fragment operations handle its lane/register layout; T[c,r] becomes Y[r,c]
+// in the store function. A wave32 holds eight F32 sums per lane.
+// K=64 runs this helper twice: ki=0 covers K0..31, ki=32 covers K32..63.
+// Each wave makes four WMMA updates in total, retaining the same accumulators.
+// For the worked inputs in wmma.loom, Y[0,0] progresses 0 -> 16 -> 32 -> 64 -> 96.
+func.def public inline @hip_wmma_contract(%tile_rows: index, %ws: view<[%tile_rows]x40xf16>, %scratch: buffer, %activation_origin: offset,
+    %wave_n: index, %wave_m: index, %acc0: vector<8xf32>, %acc1: vector<8xf32>) -> (vector<8xf32>, vector<8xf32>) {
+  %c0 = index.constant 0 : index
+  %c16 = index.constant 16 : index
+  %c32 = index.constant 32 : index
+  %c40 = index.constant 40 : index
+  %c64 = index.constant 64 : index
+  %width = template.apply<@hip.matrix.f16_16x16x16.operand_width>() : () -> (index)
+  %two_fragments = index.cmp eq, %tile_rows, %c64 : index
+  // Activations were staged as A[row,k]. This view reads A^T[k,row] from the
+  // same LDS bytes; the contraction computes W[col,k] * A^T[k,row] = T[col,row].
+  %transpose = encoding.layout.strided [1, %c40] : encoding<layout>
+  %af = buffer.view %scratch[%activation_origin] : buffer -> view<32x[%tile_rows]xf16, %transpose>
+  // All lanes finish writing the current K32 slice before any wave reads it.
+  kernel.barrier<workgroup> scope(workgroup) ordering(acq_rel)
+  // One staged K32 slice needs two K16 matrix instructions per output fragment.
+  // Unrolling exposes both to instruction scheduling; it does not pipeline the
+  // next global-memory load or remove the barriers around this shared storage.
+  %next0, %next1 = scf.for %kh = [%c0 to %c32 step %c16](%partial0 = %acc0 : vector<8xf32>, %partial1 = %acc1 : vector<8xf32>) -> (vector<8xf32>, vector<8xf32>) unroll {
+    %lhs = vector.fragment.load<lhs> %ws[%wave_n, %kh] shape [%c16, %c16] : view<[%tile_rows]x40xf16> -> vector<[%width]xf16>
+    %wave_m1 = index.add %wave_m, %c16 : index
+    %rhs0 = vector.fragment.load<rhs> %af[%kh, %wave_m] shape [%c16, %c16] : view<32x[%tile_rows]xf16, %transpose> -> vector<[%width]xf16>
+    %sum0 = vector.mma %lhs, %rhs0, %partial0 : vector<[%width]xf16>, vector<[%width]xf16>, vector<8xf32>
+    %sum1 = scf.if %two_fragments -> (vector<8xf32>) {
+      // Only the 64x64 schedule uses this second output fragment. Reuse the
+      // weight operand with the next 16 activation rows, updating another
+      // eight F32 results per lane. Both fragments span the same full K.
+      %rhs1 = vector.fragment.load<rhs> %af[%kh, %wave_m1] shape [%c16, %c16] : view<32x[%tile_rows]xf16, %transpose> -> vector<[%width]xf16>
+      %value = vector.mma %lhs, %rhs1, %partial1 : vector<[%width]xf16>, vector<[%width]xf16>, vector<8xf32>
+      scf.yield %value : vector<8xf32>
+    } else { scf.yield %partial1 : vector<8xf32> }
+    scf.yield %sum0, %sum1 : vector<8xf32>, vector<8xf32>
+  }
+  // Finish reading this slice before the next stage overwrites the shared A/W.
+  kernel.barrier<workgroup> scope(workgroup) ordering(acq_rel)
+  func.return %next0, %next1 : vector<8xf32>, vector<8xf32>
+}
+
+// Implementation selected by template.apply<@hip.matmul.wmma.tile> in wmma.loom.
+// It runs on the GPU and requires a target with 32-lane subgroups.
+// Return types describe each lane's registers, not a whole workgroup tile:
+//   32x32: 4 waves * 32 lanes * 8 values       = 1024 outputs (tile0 only).
+//   64x64: 8 waves * 32 lanes * (8+8) values   = 4096 outputs (tile0 and tile1).
+// The shared signature supports both schedules; specialization removes the
+// unused second-fragment work in the 32x32 case. Publication happens in wmma.loom.
+template.def<@hip.matmul.wmma.tile> device requires [#target.subgroup.size<32>]
+    @hip_wmma_tile(%tile_rows: index, %half_storage: i1, %row_view: i1, %format: index, %m: index, %n: index, %k: index,
+    %block_elements: index, %block_bytes: index,
+    %a_size: index, %packed_size: index, %table_size: index,
+    %a: buffer, %b: view<[%packed_size]xi8>,
+    %tables: view<[%table_size]xi8>, %scratch: buffer) -> (vector<8xf32>, vector<8xf32>) {
+  // Borrow an aligned tile_rows*160-byte arena from the tile/publication caller.
+  // W starts at zero; A follows at tile_rows*80. Each row has 32 F16 values
+  // and eight padding slots. The accumulator must stay within these ranges.
+  %row_bytes = index.constant 80 : offset
+  %activation_origin = index.scale %tile_rows, %row_bytes : index, offset -> offset
+  %tile0, %tile1 = template.apply<@hip.matmul.wmma.accumulate>(%tile_rows, %format, %m, %n, %k, %block_elements, %block_bytes, %a_size, %half_storage, %row_view, %packed_size, %table_size, %a, %b, %tables, %scratch, %activation_origin) : (index, index, index, index, index, index, index, index, i1, i1, index, index, buffer, view<[%packed_size]xi8>, view<[%table_size]xi8>, buffer, offset) -> (vector<8xf32>, vector<8xf32>)
+  // A custom accumulator need not end with a barrier. Retire all of its
+  // arena readers before publication or another operation can overwrite it.
+  kernel.barrier<workgroup> scope(workgroup) ordering(acq_rel)
+  template.return %tile0, %tile1 : vector<8xf32>, vector<8xf32>
+}

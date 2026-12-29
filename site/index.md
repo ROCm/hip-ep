@@ -158,8 +158,8 @@ the first paragraph of /docs/models/, which every card now links into.
     here is the numbers on the cards below, so the tag has to move when they do
     and stay put when they do not. The two happen to agree today.
     {%- endcomment -%}
-    <h2 class="headline-md">Models that already run on your GPU
-      <span class="headline-badge"><span class="visually-hidden">Measured on release </span>{{ site.data.benchmarks.snapshot.release }}</span>
+    <h2 class="headline-md">Models validated with HIP EP
+      <span class="headline-badge"><span class="visually-hidden">Benchmark baseline </span>{{ site.data.benchmarks.snapshot.release }}</span>
     </h2>
 
     <div class="model-tabs" data-model-tabs>

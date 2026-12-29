@@ -278,7 +278,8 @@ static bool preservesShape(StringRef name) {
       "onnx.Exp",        "onnx.Log",       "onnx.Neg",
       "onnx.Abs",        "onnx.Erf",       "onnx.Floor",
       "onnx.Ceil",       "onnx.Round",     "onnx.Not",
-      "onnx.Sign",       "onnx.Clip",      "onnx.ScatterElements"};
+      "onnx.Sign",       "onnx.Clip",      "onnx.ScatterElements",
+      "onnx.BitwiseNot"};
   return named(name, kOps);
 }
 
@@ -298,6 +299,9 @@ static bool broadcastsShape(StringRef name) {
                                        "onnx.And",
                                        "onnx.Or",
                                        "onnx.Xor",
+                                       "onnx.BitwiseAnd",
+                                       "onnx.BitwiseOr",
+                                       "onnx.BitwiseXor",
                                        "onnx.Where"};
   return named(name, kOps);
 }

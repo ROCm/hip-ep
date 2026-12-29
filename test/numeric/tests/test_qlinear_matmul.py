@@ -268,6 +268,91 @@ def _make_requant_matmul(
     return model, a
 
 
+def _ep_session(model_runner, model, path):
+    """A session on the HIP EP alone, for runs that must fail on the EP."""
+    import onnx
+    import onnxruntime as ort
+
+    backend = model_runner.backend
+    if not hasattr(backend, "_ep_device"):
+        pytest.skip("requires the ORT EP backend")
+    onnx.save(model, path)
+    options = ort.SessionOptions()
+    options.add_session_config_entry("session.disable_cpu_ep_fallback", "1")
+    options.add_provider_for_devices(
+        [backend._ep_device], dict(backend._provider_options)
+    )
+    return ort.InferenceSession(str(path), sess_options=options)
+
+
+def _set_dim(value_info, index: int, name: str) -> None:
+    """Make one static dim of a graph value symbolic, so the model accepts any
+    size there at runtime."""
+    dim = value_info.type.tensor_type.shape.dim[index]
+    dim.ClearField("dim_value")
+    dim.dim_param = name
+
+
+class TestQLinearMatMulDynamicShape:
+    """A dynamic M, and M with K, on a and the output, as a detector's box head
+    produces. b stays static, so N and K are known."""
+
+    @pytest.mark.parametrize("m", [1, 7])
+    def test_dynamic_m(self, model_runner, m):
+        model = _make_qlinear_matmul(3, 4, 5, 0)
+        _set_dim(model.graph.input[0], 0, "M")
+        _set_dim(model.graph.output[0], 0, "M")
+
+        x = np.random.default_rng(23).integers(0, 5, size=(m, 4), dtype=np.uint8)
+        actual, expected = model_runner.run_sample(model, [x])
+        compare_outputs(actual, expected, atol=0, rtol=0)
+
+    def test_dynamic_m_and_k(self, model_runner):
+        """K on a is symbolic too. At runtime it must still equal b's 4 rows."""
+        model = _make_qlinear_matmul(3, 4, 5, 0)
+        _set_dim(model.graph.input[0], 0, "M")
+        _set_dim(model.graph.input[0], 1, "K")
+        _set_dim(model.graph.output[0], 0, "M")
+
+        x = np.random.default_rng(29).integers(0, 5, size=(5, 4), dtype=np.uint8)
+        actual, expected = model_runner.run_sample(model, [x])
+        compare_outputs(actual, expected, atol=0, rtol=0)
+
+    @pytest.mark.parametrize("k", [3, 9], ids=["short", "long"])
+    def test_dynamic_k_mismatch(self, model_runner, tmp_path, k):
+        """Only the runtime can tell a's K from b's 4 rows: a mismatch fails the
+        run instead of reading b out of bounds, and 4 on the same session
+        still succeeds."""
+        model = _make_qlinear_matmul(3, 4, 5, 0)
+        _set_dim(model.graph.input[0], 0, "M")
+        _set_dim(model.graph.input[0], 1, "K")
+        _set_dim(model.graph.output[0], 0, "M")
+        session = _ep_session(model_runner, model, tmp_path / f"qmm_k{k}.onnx")
+        name = model.graph.input[0].name
+
+        rng = np.random.default_rng(31)
+        with pytest.raises(Exception):
+            session.run(None, {name: rng.integers(0, 5, (5, k), dtype=np.uint8)})
+        session.run(None, {name: rng.integers(0, 5, (5, 4), dtype=np.uint8)})
+
+    def test_dynamic_m_zero(self, model_runner, tmp_path):
+        """No rows, as when a detector selects no boxes: an empty [0, N] output,
+        not an error. A wrong K is still rejected with no rows."""
+        model = _make_qlinear_matmul(3, 4, 5, 0)
+        _set_dim(model.graph.input[0], 0, "M")
+        _set_dim(model.graph.input[0], 1, "K")
+        _set_dim(model.graph.output[0], 0, "M")
+        session = _ep_session(model_runner, model, tmp_path / "qmm_m0.onnx")
+        name = model.graph.input[0].name
+
+        out = session.run(None, {name: np.zeros((0, 4), dtype=np.uint8)})[0]
+        assert out.shape == (0, 5)
+        with pytest.raises(Exception):
+            session.run(None, {name: np.zeros((0, 9), dtype=np.uint8)})
+        rng = np.random.default_rng(37)
+        session.run(None, {name: rng.integers(0, 5, (3, 4), dtype=np.uint8)})
+
+
 class TestQLinearMatMulRequantize:
     """Full-range activations and zero points with an f32 requantize.
 

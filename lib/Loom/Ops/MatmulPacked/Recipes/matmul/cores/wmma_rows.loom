@@ -1,0 +1,108 @@
+// Copyright (C) 2026 Advanced Micro Devices, Inc. All rights reserved.
+// Licensed under the MIT License.
+
+// Runtime-row WMMA computation and publication for F16 or F32 storage.
+// The shared core rounds operands to F16 and retains F32 accumulators.
+// M can change between calls. N, K, format and tile geometry are specialized.
+// Use one row view at a time so its extent is N or K, independent of M.
+template.decl device @hip.matmul.wmma.tile(%tile_rows: index, %half_storage: i1, %row_view: i1,
+    %format: index, %m: index, %n: index, %k: index,
+    %block_elements: index, %block_bytes: index,
+    %a_size: index, %packed_size: index, %table_size: index,
+    %a: buffer, %b: view<[%packed_size]xi8>,
+    %tables: view<[%table_size]xi8>, %scratch: buffer) -> (vector<8xf32>, vector<8xf32>)
+
+func.decl @hip_wmma_prepare_fragment(%tile_rows: index, %sum: vector<8xf32>,
+    %fragment: index, %y_buffer: buffer) -> (index, index, view<16x16xf32>)
+
+func.def public inline @hip_wmma_rows_tile(%half_storage: i1, %half_output: i1, %tile: index, %format: index,
+    %m: index, %n: index, %k: index, %block_elements: index, %block_bytes: index,
+    %packed_size: index, %table_size: index, %a: buffer,
+    %b: view<[%packed_size]xi8>, %tables: view<[%table_size]xi8>, %y: buffer) {
+  %row_view = scalar.constant true : i1
+  // Both storage types use the static K extent of one activation row.
+  // Every lane participates: absent rows stage zeros before the shared barriers.
+  // Operands use tile*160 bytes. After accumulation retires its readers,
+  // the first tile*128 bytes hold one 1 KiB result window per wave.
+  %bytes_per_tile_row = index.constant 160 : offset
+  %bytes = index.scale %tile, %bytes_per_tile_row : index, offset -> offset
+  %scratch = buffer.alloca<workgroup> align(16) %bytes : buffer
+  %sum0, %sum1 = template.apply<@hip.matmul.wmma.tile>(%tile, %half_storage, %row_view, %format, %m, %n, %k, %block_elements, %block_bytes, %k, %packed_size, %table_size, %a, %b, %tables, %scratch) : (index, i1, i1, index, index, index, index, index, index, index, index, index, buffer, view<[%packed_size]xi8>, view<[%table_size]xi8>, buffer) -> (vector<8xf32>, vector<8xf32>)
+  %c0 = index.constant 0 : index
+  %c1 = index.constant 1 : index
+  %c64 = index.constant 64 : index
+  %two_fragments = index.cmp eq, %tile, %c64 : index
+  func.call @hip_wmma_publish_row(%half_output, %tile, %m, %n, %sum0, %c0, %scratch, %y) : (i1, index, index, index, vector<8xf32>, index, buffer, buffer)
+  scf.if %two_fragments {
+    // Every first-fragment reader must finish before its wave's LDS window
+    // is reused for the adjacent M16 fragment. This is uniform across lanes.
+    kernel.barrier<workgroup> scope(workgroup) ordering(acq_rel)
+    func.call @hip_wmma_publish_row(%half_output, %tile, %m, %n, %sum1, %c1, %scratch, %y) : (i1, index, index, index, vector<8xf32>, index, buffer, buffer)
+  }
+  // Finish arena accesses before a later operation can reuse the storage.
+  kernel.barrier<workgroup> scope(workgroup) ordering(acq_rel)
+  func.return
+}
+
+// Each lane reads four columns from each of two rows in its 16x16 window.
+// Skip absent rows. Use vector stores for complete packets and scalar stores
+// for the N tail. Convert completed F32 sums only when output storage is F16.
+func.def inline @hip_wmma_publish_row(%half_storage: i1, %tile: index, %m: index, %n: index,
+    %sum: vector<8xf32>, %fragment: index, %result_buffer: buffer, %y: buffer) {
+  %c0 = index.constant 0 : index
+  %c1 = index.constant 1 : index
+  %c4 = index.constant 4 : index
+  %c8 = index.constant 8 : index
+  %c16 = index.constant 16 : index
+  %half_bytes = index.constant 2 : offset
+  %float_bytes = index.constant 4 : offset
+  %element_bytes = scf.select %half_storage, %half_bytes, %float_bytes : offset
+  // Shared with F32 publication: transpose the wave's register fragment and
+  // wait for all LDS writes before reading row-major output packets.
+  %output_m, %output_n, %ys = func.call @hip_wmma_prepare_fragment(%tile, %sum, %fragment, %result_buffer) : (index, vector<8xf32>, index, buffer) -> (index, index, view<16x16xf32>)
+  %lane = kernel.subgroup.lane.id : index
+  %lane_row = index.div %lane, %c4 : index
+  %lane_packet = index.rem %lane, %c4 : index
+  %local_n = index.mul %lane_packet, %c4 : index
+  scf.for %r = [%c0 to %c16 step %c8] unroll {
+    %local_m = index.add %lane_row, %r : index
+    %row = index.add %output_m, %local_m : index
+    %col = index.add %output_n, %local_n : index
+    %valid_m = index.cmp ult, %row, %m : index
+    scf.if %valid_m {
+      %element = index.mul %row, %n : index
+      %offset = index.scale %element, %element_bytes : index, offset -> offset
+      %end_col = index.add %col, %c4 : index
+      %full = index.cmp ule, %end_col, %n : index
+      scf.if %full {
+        %values = vector.load %ys[%local_m, %local_n] : view<16x16xf32> -> vector<4xf32>
+        scf.if %half_storage {
+          %destination = buffer.view %y[%offset] : buffer -> view<[%n]xf16>
+          %halves = vector.fptrunc %values : vector<4xf32> to vector<4xf16>
+          vector.store %halves, %destination[%col] : vector<4xf16>, view<[%n]xf16>
+        } else {
+          %destination = buffer.view %y[%offset] : buffer -> view<[%n]xf32>
+          vector.store %values, %destination[%col] : vector<4xf32>, view<[%n]xf32>
+        }
+      } else {
+        scf.for %j = [%c0 to %c4 step %c1] unroll {
+          %column = index.add %col, %j : index
+          %valid_n = index.cmp ult, %column, %n : index
+          scf.if %valid_n {
+            %local_column = index.add %local_n, %j : index
+            %value = view.load %ys[%local_m, %local_column] : view<16x16xf32> -> f32
+            scf.if %half_storage {
+              %destination = buffer.view %y[%offset] : buffer -> view<[%n]xf16>
+              %half = scalar.fptrunc %value : f32 to f16
+              view.store %half, %destination[%column] : f16, view<[%n]xf16>
+            } else {
+              %destination = buffer.view %y[%offset] : buffer -> view<[%n]xf32>
+              view.store %value, %destination[%column] : f32, view<[%n]xf32>
+            }
+          }
+        }
+      }
+    }
+  }
+  func.return
+}

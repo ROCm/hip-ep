@@ -50,6 +50,13 @@ def _cosine_similarity(a: np.ndarray, b: np.ndarray) -> float:
     return float(dot / (norm_a * norm_b))
 
 
+def bitwise_equal(a: np.ndarray, b: np.ndarray) -> bool:
+    """Whether two arrays hold the same bits. np.array_equal compares values: it takes +0 and -0 as equal, and two
+    equal NaNs as different."""
+    a, b = np.ascontiguousarray(a), np.ascontiguousarray(b)
+    return a.dtype == b.dtype and a.shape == b.shape and a.tobytes() == b.tobytes()
+
+
 def compare_outputs(
     actual: list[np.ndarray],
     expected: list[np.ndarray],
@@ -78,6 +85,9 @@ def compare_outputs(
         if act.shape != exp.shape:
             details.append(f"Output {i}: shape mismatch {act.shape} vs {exp.shape}")
             all_passed = False
+            continue
+        if act.size == 0:
+            details.append(f"Output {i}: OK (empty)")
             continue
 
         act_f = act.flatten().astype(np.float64)
@@ -129,9 +139,12 @@ def print_output_summary(
     """Print a per-output summary comparing *actual* and *expected* tensors."""
     print(f"{tag} Outputs:")
     for i, (act, exp) in enumerate(zip(actual, expected)):
-        diff = float(
-            np.abs(act.astype(np.float64) - exp.astype(np.float64)).max(initial=0.0)
-        )
+        if act.shape != exp.shape:
+            diff = float("nan")
+        else:
+            diff = float(
+                np.abs(act.astype(np.float64) - exp.astype(np.float64)).max(initial=0.0)
+            )
         print(
             f"{tag}   [{i}] actual  {tensor_desc(act)}"
             f"  |  expect  {tensor_desc(exp)}"

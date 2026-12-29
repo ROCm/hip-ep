@@ -27,10 +27,25 @@ message(STATUS "Using flatc: ${FLATC_EXECUTABLE}")
 set(FBS_SCHEMAS
     ${CMAKE_CURRENT_SOURCE_DIR}/compilation_options.fbs
     ${CMAKE_CURRENT_SOURCE_DIR}/model_metadata.fbs
+    ${CMAKE_SOURCE_DIR}/lib/Runtime/Kernels/hip/autotune/paged_attention/paged_attention_autotune.fbs
+    ${CMAKE_SOURCE_DIR}/lib/Runtime/Kernels/hip/autotune/sparse_paged_attention/sparse_paged_attention_autotune.fbs
     ${CMAKE_SOURCE_DIR}/lib/Runtime/Kernels/hip/autotune/gqa/gqa_autotune.fbs
+    ${CMAKE_SOURCE_DIR}/lib/Runtime/Kernels/hip/autotune/hipblaslt_gemm/hipblaslt_gemm_lut.fbs
     ${CMAKE_SOURCE_DIR}/lib/Runtime/Kernels/hip/autotune/matmul_nbits/matmul_nbits_autotune.fbs
     ${CMAKE_SOURCE_DIR}/tools/problem-cache/problem_cache.fbs
 )
+if(HIPDNN_EP_BUILD_GGML)
+    foreach(_tuner IN ITEMS token_major_gqa kquant_mmq kquant_mmvq)
+        set(_schema ${CMAKE_SOURCE_DIR}/lib/Runtime/Kernels/hip/autotune/${_tuner}/${_tuner}_autotune.fbs)
+        if(EXISTS "${_schema}")
+            list(APPEND FBS_SCHEMAS ${_schema})
+        endif()
+    endforeach()
+endif()
+# The Loom packed-matmul image (lib/Loom/Runtime) only in Loom builds.
+if(HIP_EP_ENABLE_LOOM)
+    list(APPEND FBS_SCHEMAS ${CMAKE_SOURCE_DIR}/lib/Loom/Runtime/packed_matmul_image.fbs)
+endif()
 
 set(GENERATED_HEADERS "")
 foreach(schema ${FBS_SCHEMAS})

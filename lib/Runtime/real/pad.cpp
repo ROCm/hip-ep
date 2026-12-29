@@ -40,6 +40,15 @@ static int pad_hipdnn_to_hip_dtype(int64_t hipdnn_type) {
     return HIP_DTYPE_INT32;
   case HIPDNN_EP_DATATYPE_INT64:
     return HIP_DTYPE_INT64;
+  // The storage of quantized tensors: a pad only copies elements.
+  case HIPDNN_EP_DATATYPE_INT8:
+    return HIP_DTYPE_INT8;
+  case HIPDNN_EP_DATATYPE_UINT8:
+    return HIP_DTYPE_UINT8;
+  case HIPDNN_EP_DATATYPE_INT16:
+    return HIP_DTYPE_INT16;
+  case HIPDNN_EP_DATATYPE_UINT16:
+    return HIP_DTYPE_UINT16;
   default:
     return -1;
   }
@@ -113,7 +122,7 @@ int wrap_pad(RuntimeState *state, void *data, void *pads, void *constant_value,
   if (hip_dtype < 0) {
     fprintf(stderr,
             "error: [REAL] wrap_pad: unsupported data_type=%s(%lld) "
-            "(supported: f16, f32, i32, i64)\n",
+            "(supported: f16, f32, i8, ui8, i16, ui16, i32, i64)\n",
             hipdnn_ep_datatype_name(data_type), (long long)data_type);
     return -1;
   }
@@ -253,7 +262,7 @@ int wrap_pad_static(RuntimeState *state, void *data, void *output,
   if (hip_dtype < 0) {
     fprintf(stderr,
             "error: [REAL] wrap_pad_static: unsupported data_type=%s(%lld) "
-            "(supported: f16, f32, i32, i64)\n",
+            "(supported: f16, f32, i8, ui8, i16, ui16, i32, i64)\n",
             hipdnn_ep_datatype_name(data_type), (long long)data_type);
     return -1;
   }

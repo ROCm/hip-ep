@@ -55,11 +55,16 @@ func.func @transpose_expand(%ctx: !hip.context, %x: tensor<1x4x4x8xbf16>)
   return %y : tensor<1x2x4x4x4xbf16>
 }
 
-// A linear resize computes, so its casts stay.
+// A linear resize computes new values, yet the runtime kernel already blends in
+// f32 and rounds once to the output type, so on f16 the casts fold and the
+// resize runs on f16.
 // CHECK-LABEL: func.func @linear_resize
-// CHECK: hip.cast
-// CHECK: hip.resize{{.*}}tensor<1x2x4x4xf32>
-// CHECK: hip.cast
+// CHECK-SAME: (%{{.*}}: !hip.context, %[[X:.*]]: tensor<1x2x4x4xf16>)
+// CHECK-NOT: hip.cast
+// CHECK: %[[E:.*]] = tensor.empty() : tensor<1x2x8x8xf16>
+// CHECK: %[[R:.*]] = hip.resize(%{{.*}}) ins(%[[X]] : tensor<1x2x4x4xf16>) outs(%[[E]] : tensor<1x2x8x8xf16>) {{.*}}mode = 1
+// CHECK-NOT: hip.cast
+// CHECK: return %[[R]] : tensor<1x2x8x8xf16>
 func.func @linear_resize(%ctx: !hip.context, %x: tensor<1x2x4x4xf16>)
     -> tensor<1x2x8x8xf16> {
   %we = tensor.empty() : tensor<1x2x4x4xf32>
@@ -74,6 +79,71 @@ func.func @linear_resize(%ctx: !hip.context, %x: tensor<1x2x4x4xf16>)
   %y = hip.cast(%ctx) ins(%r : tensor<1x2x8x8xf32>)
       outs(%ye : tensor<1x2x8x8xf16>) {to = 10 : i64} : tensor<1x2x8x8xf16>
   return %y : tensor<1x2x8x8xf16>
+}
+
+// Only f16 is folded: bf16 keeps its casts.
+// CHECK-LABEL: func.func @linear_resize_bf16
+// CHECK: hip.cast
+// CHECK: hip.resize{{.*}}tensor<1x2x4x4xf32>
+// CHECK: hip.cast
+func.func @linear_resize_bf16(%ctx: !hip.context, %x: tensor<1x2x4x4xbf16>)
+    -> tensor<1x2x8x8xbf16> {
+  %we = tensor.empty() : tensor<1x2x4x4xf32>
+  %w = hip.cast(%ctx) ins(%x : tensor<1x2x4x4xbf16>)
+      outs(%we : tensor<1x2x4x4xf32>) {to = 1 : i64} : tensor<1x2x4x4xf32>
+  %re = tensor.empty() : tensor<1x2x8x8xf32>
+  %r = hip.resize(%ctx) ins(%w : tensor<1x2x4x4xf32>)
+                        outs(%re : tensor<1x2x8x8xf32>)
+       {mode = 1 : i64, coord_transform = 0 : i64, nearest_mode = 0 : i64}
+       : tensor<1x2x8x8xf32>
+  %ye = tensor.empty() : tensor<1x2x8x8xbf16>
+  %y = hip.cast(%ctx) ins(%r : tensor<1x2x8x8xf32>)
+      outs(%ye : tensor<1x2x8x8xbf16>) {to = 16 : i64} : tensor<1x2x8x8xbf16>
+  return %y : tensor<1x2x8x8xbf16>
+}
+
+// The f32 result of a linear resize has another reader, so it stays f32.
+// CHECK-LABEL: func.func @linear_resize_multi_use
+// CHECK: hip.cast
+// CHECK: hip.resize{{.*}}tensor<1x2x4x4xf32>
+// CHECK: hip.cast
+func.func @linear_resize_multi_use(%ctx: !hip.context,
+                                   %x: tensor<1x2x4x4xf16>)
+    -> (tensor<1x2x8x8xf16>, tensor<1x2x8x8xf32>) {
+  %we = tensor.empty() : tensor<1x2x4x4xf32>
+  %w = hip.cast(%ctx) ins(%x : tensor<1x2x4x4xf16>)
+      outs(%we : tensor<1x2x4x4xf32>) {to = 1 : i64} : tensor<1x2x4x4xf32>
+  %re = tensor.empty() : tensor<1x2x8x8xf32>
+  %r = hip.resize(%ctx) ins(%w : tensor<1x2x4x4xf32>)
+                        outs(%re : tensor<1x2x8x8xf32>)
+       {mode = 1 : i64, coord_transform = 0 : i64, nearest_mode = 0 : i64}
+       : tensor<1x2x8x8xf32>
+  %ye = tensor.empty() : tensor<1x2x8x8xf16>
+  %y = hip.cast(%ctx) ins(%r : tensor<1x2x8x8xf32>)
+      outs(%ye : tensor<1x2x8x8xf16>) {to = 10 : i64} : tensor<1x2x8x8xf16>
+  return %y, %r : tensor<1x2x8x8xf16>, tensor<1x2x8x8xf32>
+}
+
+// The widened input has another reader, so the f32 resize keeps its input.
+// CHECK-LABEL: func.func @linear_resize_widened_shared
+// CHECK: hip.cast
+// CHECK: hip.resize{{.*}}tensor<1x2x4x4xf32>
+// CHECK: hip.cast
+func.func @linear_resize_widened_shared(%ctx: !hip.context,
+                                        %x: tensor<1x2x4x4xf16>)
+    -> (tensor<1x2x8x8xf16>, tensor<1x2x4x4xf32>) {
+  %we = tensor.empty() : tensor<1x2x4x4xf32>
+  %w = hip.cast(%ctx) ins(%x : tensor<1x2x4x4xf16>)
+      outs(%we : tensor<1x2x4x4xf32>) {to = 1 : i64} : tensor<1x2x4x4xf32>
+  %re = tensor.empty() : tensor<1x2x8x8xf32>
+  %r = hip.resize(%ctx) ins(%w : tensor<1x2x4x4xf32>)
+                        outs(%re : tensor<1x2x8x8xf32>)
+       {mode = 1 : i64, coord_transform = 0 : i64, nearest_mode = 0 : i64}
+       : tensor<1x2x8x8xf32>
+  %ye = tensor.empty() : tensor<1x2x8x8xf16>
+  %y = hip.cast(%ctx) ins(%r : tensor<1x2x8x8xf32>)
+      outs(%ye : tensor<1x2x8x8xf16>) {to = 10 : i64} : tensor<1x2x8x8xf16>
+  return %y, %w : tensor<1x2x8x8xf16>, tensor<1x2x4x4xf32>
 }
 
 // A narrowing inner cast rounds, so the round trip is not exact.

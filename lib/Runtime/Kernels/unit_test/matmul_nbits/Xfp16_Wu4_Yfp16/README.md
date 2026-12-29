@@ -109,6 +109,14 @@ the kernels that hand it an int8 copy of its activation row.
   normed within 1 fp16 ulp or 8 fp32 ulps.
 - `hip_matmul_nbits_silu_mul`, in place and not, against the CPU.
 
+With `HIPDNN_UT_SCRATCH_OOM=1`, the run ends with the `scratch_oom` namespace:
+a `K=4304` call (not a multiple of 32, so it needs the zero-padded copy of
+`A`) must return `hipErrorOutOfMemory` with no pending HIP error when the
+device is full and that scratch has to grow, and must match the CPU reference
+once memory is back. It fills device memory for a moment, which on an APU is
+system memory, so it is off by default and in CI; it is skipped on wave64
+devices, which do not take this path. Run it alone on an otherwise idle GPU.
+
 `MODE=lookup` (default) -- resolves from `hip/autotune/matmul_nbits/lut/<arch>.fb`
 if it exists for the arch in `OFFLOAD`, else falls back to `autotune` with a
 warning. `MODE=autotune` always sweeps, ignoring any `.fb`. `MODE=lookup`
@@ -174,3 +182,9 @@ The model-shape CLI also accepts `--route nbits|dp4a|padrow` and
 spellings remain available; conflicting route selections are rejected.
 `--list-configs` and pinned WMMA/DP4A configuration environment variables
 remain supported. Environment pinning cannot be combined with LUT ranking.
+
+Native ranking also accepts `M_N_K_gs` shapes with `_padrow_p<K/2+128>`
+after the optional `_noz` suffix. Candidates update the padded cache key and
+execute `hip_matmul_nbits_u4_wmma_padrow`, including its per-call repack.
+Only full quantization groups and legal fused WMMA configurations qualify;
+the importer keeps `row_stride=Padded` separate from arrival points.

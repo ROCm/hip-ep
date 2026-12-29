@@ -466,6 +466,8 @@ struct PowOpLowering : public ConvertOpToLLVMPattern<PowOp> {
 
 // hip.swiglu(ctx, gate, up, output)
 //   -> wrap_swiglu(state, gate, up, output, num_elements, data_type)
+// promote_activation:
+//   -> wrap_swiglu_promoted(<same>, round_before_cast : i32)
 // The clamped form (activation_alpha / activation_beta / swiglu_limit):
 //   -> wrap_swiglu_clamped(<same>, alpha, beta, limit : f32)
 struct SwigluOpLowering : public ConvertOpToLLVMPattern<SwigluOp> {
@@ -548,8 +550,10 @@ struct SwigluOpLowering : public ConvertOpToLLVMPattern<SwigluOp> {
       rewriter.eraseOp(op);
       return success();
     }
-    SmallVector<Type, 6> paramTypes = {ptrType, ptrType, ptrType,
+    SmallVector<Type, 7> paramTypes = {ptrType, ptrType, ptrType,
                                        ptrType, i64Type, i64Type};
+    if (op.getPromoteActivation())
+      paramTypes.push_back(i32Type);
     FailureOr<LLVM::LLVMFuncOp> funcOp = LLVM::lookupOrCreateFn(
         rewriter, module,
         op.getPromoteActivation() ? kWrapSwigluPromoted : kWrapSwiglu,
@@ -557,8 +561,12 @@ struct SwigluOpLowering : public ConvertOpToLLVMPattern<SwigluOp> {
     if (failed(funcOp))
       return failure();
 
-    SmallVector<Value, 6> args = {statePtr,  gatePtr,     upPtr,
+    SmallVector<Value, 7> args = {statePtr,  gatePtr,     upPtr,
                                   outputPtr, numElements, dataTypeVal};
+    if (op.getPromoteActivation())
+      args.push_back(LLVM::ConstantOp::create(
+          rewriter, loc, i32Type,
+          rewriter.getI32IntegerAttr(op.getRoundBeforeCast() ? 1 : 0)));
     LLVM::CallOp::create(rewriter, loc, *funcOp, args);
     rewriter.eraseOp(op);
     return success();
@@ -652,17 +660,85 @@ struct SiluOpLowering : public ConvertOpToLLVMPattern<SiluOp> {
 
 // hip.miopen.softmax(%handle) ins(%input) outs(%output)
 //   -> hip_softmax_typed(handle, input, output, rows, cols, data_type)
-// Rank-generic: softmax over last dim. For 3D [B,S,D], rows = B*S, cols = D;
-// a rank-1 input is a single row. data_type is the HIPDNN_EP_DATATYPE_* code
-// of the element type: f16 and bf16 have the same size but need different
-// kernels, so the byte size alone cannot select one.
+// for the last axis (or the default, -1), or hip_log_softmax_typed with the
+// same arguments when `log_output` is set. Rows = product of all other dims,
+// cols = last dim; a rank-1 input is a single row. data_type is the
+// HIPDNN_EP_DATATYPE_* code of the element type: f16 and bf16 have the same
+// size but need different kernels, so the byte size alone cannot select one.
+//
+// Any other axis -> hip_softmax_strided_typed(handle, input, output, outer,
+// axis_len, inner, data_type), with the input viewed as [outer, axis_len,
+// inner].
 struct MiopenSoftmaxOpLowering
     : public ConvertOpToLLVMPattern<MiopenSoftmaxOp> {
   using ConvertOpToLLVMPattern::ConvertOpToLLVMPattern;
 
+  LogicalResult lowerStrided(MiopenSoftmaxOp op, OpAdaptor adaptor,
+                             ConversionPatternRewriter &rewriter,
+                             int64_t axis) const {
+    Location loc = op.getLoc();
+    ModuleOp module = op->getParentOfType<ModuleOp>();
+    Type voidType = getVoidType();
+    Type ptrType = getPtrType();
+    Type indexType = getIndexType();
+
+    auto inputMemrefType = cast<MemRefType>(op.getInput().getType());
+    const int rank = inputMemrefType.getRank();
+    Type elemType = inputMemrefType.getElementType();
+    if (!elemType.isF16() && !elemType.isBF16() && !elemType.isF32())
+      return op.emitOpError("hip_softmax_strided_typed: unsupported element "
+                            "type; only fp16/bf16/fp32 are supported");
+    MemRefDescriptor inputDesc(adaptor.getInput());
+
+    SmallVector<Type> paramTypes = {ptrType,   ptrType,   ptrType,  indexType,
+                                    indexType, indexType, indexType};
+    FailureOr<LLVM::LLVMFuncOp> funcOp = LLVM::lookupOrCreateFn(
+        rewriter, module, kSoftmaxStrided, paramTypes, voidType);
+    if (failed(funcOp))
+      return failure();
+
+    // Product of sizes over [from, to); an empty range is 1.
+    auto productOfSizes = [&](int from, int to) -> Value {
+      Value product = LLVM::ConstantOp::create(
+          rewriter, loc, indexType, rewriter.getIntegerAttr(indexType, 1));
+      for (int i : llvm::seq(from, to))
+        product = LLVM::MulOp::create(rewriter, loc, product,
+                                      inputDesc.size(rewriter, loc, i));
+      return product;
+    };
+    Value outer = productOfSizes(0, static_cast<int>(axis));
+    Value axisLen = inputDesc.size(rewriter, loc, static_cast<int>(axis));
+    Value inner = productOfSizes(static_cast<int>(axis) + 1, rank);
+
+    Value dataType = LLVM::ConstantOp::create(
+        rewriter, loc, indexType,
+        rewriter.getIntegerAttr(indexType, getHipdnnDataType(elemType)));
+
+    SmallVector<Value> args = {
+        adaptor.getCtx(),
+        extractContiguousMemRefPtr(adaptor.getInput(), rewriter, loc),
+        extractContiguousMemRefPtr(adaptor.getOutput(), rewriter, loc),
+        outer,
+        axisLen,
+        inner,
+        dataType};
+    LLVM::CallOp::create(rewriter, loc, *funcOp, args);
+    rewriter.eraseOp(op);
+    return success();
+  }
+
   LogicalResult
   matchAndRewrite(MiopenSoftmaxOp op, OpAdaptor adaptor,
                   ConversionPatternRewriter &rewriter) const override {
+    if (op.getAxis() != -1 &&
+        op.getAxis() !=
+            cast<MemRefType>(op.getInput().getType()).getRank() - 1) {
+      if (op.getLogOutput() || getQdqIo(op.getOperation()))
+        return op.emitOpError(
+            "strided softmax does not support log_output or qdq_* attributes");
+      return lowerStrided(op, adaptor, rewriter, op.getAxis());
+    }
+
     Location loc = op.getLoc();
     ModuleOp module = op->getParentOfType<ModuleOp>();
     Type voidType = getVoidType();
@@ -671,17 +747,17 @@ struct MiopenSoftmaxOpLowering
 
     SmallVector<Type> paramTypes = {ptrType,   ptrType,   ptrType,
                                     indexType, indexType, indexType};
-    FailureOr<LLVM::LLVMFuncOp> funcOp = LLVM::lookupOrCreateFn(
-        rewriter, module, kSoftmaxTyped, paramTypes, voidType);
-    if (failed(funcOp))
-      return failure();
 
     auto inputMemrefType = cast<MemRefType>(op.getInput().getType());
     int rank = inputMemrefType.getRank();
     MemRefDescriptor inputDesc(adaptor.getInput());
 
+    // With quantized I/O the element type is the storage type of the codes
+    // (the verifier holds it to 8 or 16 bits) and the entry takes the
+    // parameters behind the float entry's arguments.
+    std::optional<QdqIo> qdqIo = getQdqIo(op.getOperation());
     Type elemType = inputMemrefType.getElementType();
-    if (!elemType.isF16() && !elemType.isBF16() && !elemType.isF32())
+    if (!qdqIo && !elemType.isF16() && !elemType.isBF16() && !elemType.isF32())
       return op.emitOpError("hip_softmax_typed: unsupported element type; "
                             "only fp16/bf16/fp32 are supported");
     if (rank < 1)
@@ -706,7 +782,17 @@ struct MiopenSoftmaxOpLowering
         rows,
         cols,
         dataType};
+    if (qdqIo)
+      appendQdqIoArgs(*qdqIo, rewriter, loc, paramTypes, args);
 
+    FailureOr<LLVM::LLVMFuncOp> funcOp =
+        LLVM::lookupOrCreateFn(rewriter, module,
+                               qdqIo               ? kSoftmaxTypedQdq
+                               : op.getLogOutput() ? kLogSoftmaxTyped
+                                                   : kSoftmaxTyped,
+                               paramTypes, voidType);
+    if (failed(funcOp))
+      return failure();
     LLVM::CallOp::create(rewriter, loc, *funcOp, args);
     rewriter.eraseOp(op);
     return success();

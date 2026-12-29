@@ -105,6 +105,22 @@ int wrap_reduce_sum(RuntimeState *state, void *data, void *axes, void *output,
       (long long)data_type, (long long)keepdims,
       (long long)noop_with_empty_axes, hip_dtype);
 
+  // Split-row partial sums live in the session scratch. If it cannot be grown
+  // the kernel still runs, with one block per row.
+  void *scratch = nullptr;
+  size_t scratch_bytes = 0;
+  if (hip_dtype == HIP_DTYPE_FLOAT16 || hip_dtype == HIP_DTYPE_FLOAT32) {
+    scratch_bytes = hip_reduce_scratch_bytes(data_num_elements,
+                                             output_num_elements, inner_size);
+    if (scratch_bytes != 0 &&
+        hipdnn_ep_state_ensure_reduce_scratch(state, scratch_bytes) == 0) {
+      scratch = hipdnn_ep_state_get_reduce_scratch(state);
+    } else {
+      scratch_bytes = 0;
+    }
+  }
+
   return hip_reduce_sum(stream, data, output, data_num_elements,
-                        output_num_elements, inner_size, hip_dtype);
+                        output_num_elements, inner_size, hip_dtype, scratch,
+                        scratch_bytes);
 }

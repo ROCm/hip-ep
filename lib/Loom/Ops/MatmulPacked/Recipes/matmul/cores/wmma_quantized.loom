@@ -1,0 +1,250 @@
+// Copyright (C) 2026 Advanced Micro Devices, Inc. All rights reserved.
+// Licensed under the MIT License.
+
+// Packed-layout scheduling for the shared WMMA core. Q4_K/Q5_K headers span
+// eight K32 stages; Q6_K caches span four stages within each 128-element half.
+// Other layouts use the common four-value decoder. Format selection remains
+// an inline constant branch so each command invocation specializes independently.
+// Workitems stage rows wave*4 + lane/8, then rows +tile_rows/2. Large tiles
+// contract N16 against two adjacent M16 fragments in the same ascending K loop.
+// Follow the Q4_0 M32/N32/K64 example from wmma.loom through the common setup,
+// then the generic K32 loop below. Its format=2 removes the K-format cache paths.
+// The caller supplies complete quantization blocks and K32 stages. M and N
+// can have partial tiles. Zero-fill missing operand rows, but keep every lane
+// in the collective staging and contraction sequence.
+func.decl pure @hip_block_cache_kind(%format: index) -> (index)
+template.decl device @hip.matmul.wmma.accumulate(%tile_rows: index,
+    %format: index, %m: index, %n: index, %k: index,
+    %block_elements: index, %block_bytes: index, %a_size: index,
+    %half_storage: i1, %row_view: i1, %packed_size: index, %table_size: index,
+    %a: buffer, %b: view<[%packed_size]xi8>,
+    %tables: view<[%table_size]xi8>, %scratch: buffer, %activation_origin: offset)
+    -> (vector<8xf32>, vector<8xf32>)
+
+func.decl @hip_scale_min_payload(%format: index, %s: index, %b: view<[%s]xi8>,
+    %pair: index, %lane: index, %valid: i1) -> (i32)
+func.decl @hip_scale_min_normalize(%hwords: vector<4xi32>) -> (vector<4xi32>, vector<2xf32>)
+func.decl @hip_decode4_scale_min_fields(%format: index, %group: index,
+    %fields: vector<4xi32>, %block_scales: vector<2xf32>,
+    %high: i32, %word: i32) -> (vector<4xf32>)
+func.decl @hip_decode4(%format: index, %s: index, %b: view<[%s]xi8>,
+    %e: index, %ts: index, %t: view<[%ts]xi8>) -> (vector<4xf32>)
+func.decl @hip_scale_min_header(%format: index, %s: index,
+    %b: view<[%s]xi8>, %lane: index, %valid: i1) -> (vector<4xi32>, i32)
+func.decl @hip_split_halves_cache(%s: index, %b: view<[%s]xi8>,
+    %half: index, %lane: index, %valid: i1) -> (vector<4xi32>, i32)
+func.decl @hip_decode4_split_halves_cached(%cache: vector<4xi32>, %scale1: i32,
+    %group: index, %lane: index, %d: f32) -> (vector<4xf32>)
+func.decl @hip_f16(%s: index, %b: view<[%s]xi8>, %i: index) -> (f32)
+
+func.decl @hip_wmma_stage(%tile_rows: index, %m: index, %k: index, %a_size: index, %half_storage: i1, %row_view: i1,
+    %a: buffer, %base_m: index, %local_row: index,
+    %i: index, %local_k: index, %weight: vector<4xf32>,
+    %ws: view<[%tile_rows]x40xf16>, %as: view<[%tile_rows]x40xf16>)
+func.decl @hip_wmma_contract(%tile_rows: index, %ws: view<[%tile_rows]x40xf16>, %scratch: buffer, %activation_origin: offset,
+    %wave_n: index, %wave_m: index, %acc0: vector<8xf32>, %acc1: vector<8xf32>) -> (vector<8xf32>, vector<8xf32>)
+
+template.def<@hip.matmul.wmma.accumulate> device requires [#target.subgroup.size<32>]
+    @hip_wmma_quantized(%tile_rows: index, %format: index, %m: index, %n: index, %k: index,
+    %block_elements: index, %block_bytes: index,
+    %a_size: index, %half_storage: i1, %row_view: i1, %packed_size: index, %table_size: index,
+    %a: buffer, %b: view<[%packed_size]xi8>,
+    %tables: view<[%table_size]xi8>,
+    %scratch: buffer, %activation_origin: offset) -> (vector<8xf32>, vector<8xf32>) {
+  %c0 = index.constant 0 : index
+  %c16 = index.constant 16 : index
+  %c1 = index.constant 1 : index
+  %c2 = index.constant 2 : index
+  %c4 = index.constant 4 : index
+  %c8 = index.constant 8 : index
+  %c32 = index.constant 32 : index
+  %c256 = index.constant 256 : index
+  %origin = index.constant 0 : offset
+  %lane = kernel.subgroup.lane.id : index
+  %wave = kernel.subgroup.id : index
+  %waves_n = index.div %tile_rows, %c16 : index
+  %stage_rows = index.div %tile_rows, %c2 : index
+  %wave_n = index.rem %wave, %waves_n : index
+  %wave_m = index.div %wave, %waves_n : index
+  %wave_n_offset = index.mul %wave_n, %c16 : index
+  %wave_m_offset = index.mul %wave_m, %stage_rows : index
+  // Small 32x32 schedule: four waves construct Y (docs/wmma-tiles.svg).
+  //                     columns 0..15   columns 16..31
+  //                    +---------------+---------------+
+  //   rows  0..15      | wave 0: 16x16 | wave 1: 16x16 |
+  //                    +---------------+---------------+
+  //   rows 16..31      | wave 2: 16x16 | wave 3: 16x16 |
+  //                    +---------------+---------------+
+  // All four help load both operands; staging and output ownership differ.
+  %tile_n = kernel.workgroup.id<x> : index
+  %tile_m = kernel.workgroup.id<y> : index
+  %base_n = index.mul %tile_n, %tile_rows : index
+  %base_m = index.mul %tile_m, %tile_rows : index
+  %row_blocks = index.div %k, %block_elements : index
+  // Each shared operand has tile_rows rows and 32 useful K values per slice.
+  // The physical stride is 40 F16 slots per row, within the caller-owned arena.
+  %ws = buffer.view %scratch[%origin] : buffer -> view<[%tile_rows]x40xf16>
+  %as = buffer.view %scratch[%activation_origin] : buffer -> view<[%tile_rows]x40xf16>
+  %zero = vector.splatf 0.0 : vector<4xf32>
+  %zeros = vector.splatf 0.0 : vector<8xf32>
+  // Initialize each lane's F32 running sums. Keep them across every K32 slice.
+  %initial0 = vector.fragment<init> %zeros shape [%c16, %c16] : vector<8xf32>
+  %initial1 = vector.fragment<init> %zeros shape [%c16, %c16] : vector<8xf32>
+  // The decoder's block state chooses the traversal: a block header (kind 1)
+  // or per-half codes and scales (kind 2) span several K32 stages; other
+  // layouts decode each K32 stage independently.
+  %kind = func.call pure @hip_block_cache_kind(%format) : (index) -> (index)
+  %cache_headers = index.cmp eq, %kind, %c1 : index
+  %is_q6k = index.cmp eq, %kind, %c2 : index
+  // Example loading assignment: eight lanes each supply four adjacent K values
+  // to complete a row. Each lane repeats for a second row 16 rows later.
+  // 128 lanes * 2 rows * 4 values = 1024 values per operand tile.
+  %cohort = index.div %lane, %c8 : index
+  %row0 = index.madd %wave, %c4, %cohort : index
+  %row1 = index.add %row0, %stage_rows : index
+  %packet_lane = index.rem %lane, %c8 : index
+  %local_k = index.mul %packet_lane, %c4 : index
+  // Small schedule, wave 0: lanes 8..15 fill row 1, then row 17, in both
+  // operand tiles. Each lane supplies four adjacent K values:
+  //   lane       8     9     10     11      12      13      14      15
+  //   local K   0..3  4..7  8..11  12..15  16..19  20..23  24..27  28..31
+  // Lane 9: cohort=1, packet_lane=1, local_k=4 (docs/wmma-staging.svg).
+  // At ki=32 it stages global K36..39 into the same local K4..7 slots.
+  %col0 = index.add %base_n, %row0 : index
+  %col1 = index.add %base_n, %row1 : index
+  %valid0 = index.cmp ult, %col0, %n : index
+  %valid1 = index.cmp ult, %col1, %n : index
+  %row_bytes = index.mul %row_blocks, %block_bytes : index
+  // Q4_0: K=64 has two 18-byte blocks per weight row, so row_bytes=36.
+  %packed_origin = index.mul %col0, %row_bytes : index
+  %packed_delta = index.mul %stage_rows, %row_bytes : index
+  %sum0, %sum1 = scf.if %cache_headers -> (vector<8xf32>, vector<8xf32>) {
+    // Normalize two block headers once; each payload word serves two K32 stages.
+    // Unroll each pair of planes, its two staging rows and K16 contractions.
+    %block_sum0, %block_sum1 = scf.for %packet = [%c0 to %row_blocks step %c1](
+        %block_acc0 = %initial0 : vector<8xf32>, %block_acc1 = %initial1 : vector<8xf32>) -> (vector<8xf32>, vector<8xf32>) {
+      %block_b0 = index.madd %packet, %block_bytes, %packed_origin : index
+      %block_b1 = index.add %block_b0, %packed_delta : index
+      %packed0 = view.subview %b[%block_b0] : view<[%packed_size]xi8> -> view<[%block_bytes]xi8>
+      %packed1 = view.subview %b[%block_b1] : view<[%packed_size]xi8> -> view<[%block_bytes]xi8>
+      %header0, %high0 = func.call @hip_scale_min_header(%format, %block_bytes, %packed0, %local_k, %valid0) : (index, index, view<[%block_bytes]xi8>, index, i1) -> (vector<4xi32>, i32)
+      %header1, %high1 = func.call @hip_scale_min_header(%format, %block_bytes, %packed1, %local_k, %valid1) : (index, index, view<[%block_bytes]xi8>, index, i1) -> (vector<4xi32>, i32)
+      %fields0, %block_scales0 = func.call @hip_scale_min_normalize(%header0) : (vector<4xi32>) -> (vector<4xi32>, vector<2xf32>)
+      %fields1, %block_scales1 = func.call @hip_scale_min_normalize(%header1) : (vector<4xi32>) -> (vector<4xi32>, vector<2xf32>)
+      %block_k = index.mul %packet, %c256 : index
+      %pair_sum0, %pair_sum1 = scf.for %pair = [%c0 to %c4 step %c1](
+          %pair_acc0 = %block_acc0 : vector<8xf32>, %pair_acc1 = %block_acc1 : vector<8xf32>) -> (vector<8xf32>, vector<8xf32>) {
+        %word0 = func.call @hip_scale_min_payload(%format, %block_bytes, %packed0, %pair, %local_k, %valid0) : (index, index, view<[%block_bytes]xi8>, index, index, i1) -> (i32)
+        %word1 = func.call @hip_scale_min_payload(%format, %block_bytes, %packed1, %pair, %local_k, %valid1) : (index, index, view<[%block_bytes]xi8>, index, index, i1) -> (i32)
+        %group_base = index.mul %pair, %c2 : index
+        %group_sum0, %group_sum1 = scf.for %plane = [%c0 to %c2 step %c1](
+            %acc0 = %pair_acc0 : vector<8xf32>, %acc1 = %pair_acc1 : vector<8xf32>) -> (vector<8xf32>, vector<8xf32>) unroll {
+          %group = index.add %group_base, %plane : index
+          %group_k = index.madd %group, %c32, %local_k : index
+          %i = index.add %block_k, %group_k : index
+          scf.for %r = [%c0 to %tile_rows step %stage_rows] unroll {
+            %first = index.cmp eq, %r, %c0 : index
+            %local_row = index.add %row0, %r : index
+            %valid_n = scf.select %first, %valid0, %valid1 : i1
+            %weight = scf.if %valid_n -> (vector<4xf32>) {
+              %fields = scf.select %first, %fields0, %fields1 : vector<4xi32>
+              %block_scales = scf.select %first, %block_scales0, %block_scales1 : vector<2xf32>
+              %high = scf.select %first, %high0, %high1 : i32
+              %word = scf.select %first, %word0, %word1 : i32
+              %decoded = func.call @hip_decode4_scale_min_fields(%format, %group, %fields, %block_scales, %high, %word) : (index, index, vector<4xi32>, vector<2xf32>, i32, i32) -> (vector<4xf32>)
+              scf.yield %decoded : vector<4xf32>
+            } else { scf.yield %zero : vector<4xf32> }
+            func.call @hip_wmma_stage(%tile_rows, %m, %k, %a_size, %half_storage, %row_view, %a, %base_m, %local_row, %i, %local_k, %weight, %ws, %as) : (index, index, index, index, i1, i1, buffer, index, index, index, index, vector<4xf32>, view<[%tile_rows]x40xf16>, view<[%tile_rows]x40xf16>)
+          }
+          %next0, %next1 = func.call @hip_wmma_contract(%tile_rows, %ws, %scratch, %activation_origin, %wave_n_offset, %wave_m_offset, %acc0, %acc1) : (index, view<[%tile_rows]x40xf16>, buffer, offset, index, index, vector<8xf32>, vector<8xf32>) -> (vector<8xf32>, vector<8xf32>)
+          scf.yield %next0, %next1 : vector<8xf32>, vector<8xf32>
+        }
+        scf.yield %group_sum0, %group_sum1 : vector<8xf32>, vector<8xf32>
+      }
+      scf.yield %pair_sum0, %pair_sum1 : vector<8xf32>, vector<8xf32>
+    }
+    scf.yield %block_sum0, %block_sum1 : vector<8xf32>, vector<8xf32>
+  } else {
+    %other_sum0, %other_sum1 = scf.if %is_q6k -> (vector<8xf32>, vector<8xf32>) {
+      %c128 = index.constant 128 : index
+      %c208 = index.constant 208 : index
+      %fzero = scalar.constant 0.0 : f32
+      %block_sum0, %block_sum1 = scf.for %packet = [%c0 to %row_blocks step %c1](
+          %block_acc0 = %initial0 : vector<8xf32>, %block_acc1 = %initial1 : vector<8xf32>) -> (vector<8xf32>, vector<8xf32>) {
+        %block_b0 = index.madd %packet, %block_bytes, %packed_origin : index
+        %block_b1 = index.add %block_b0, %packed_delta : index
+        %packed0 = view.subview %b[%block_b0] : view<[%packed_size]xi8> -> view<[%block_bytes]xi8>
+        %packed1 = view.subview %b[%block_b1] : view<[%packed_size]xi8> -> view<[%block_bytes]xi8>
+        %d0 = scf.if %valid0 -> (f32) {
+          %d = func.call @hip_f16(%block_bytes, %packed0, %c208) : (index, view<[%block_bytes]xi8>, index) -> (f32)
+          scf.yield %d : f32
+        } else { scf.yield %fzero : f32 }
+        %d1 = scf.if %valid1 -> (f32) {
+          %d = func.call @hip_f16(%block_bytes, %packed1, %c208) : (index, view<[%block_bytes]xi8>, index) -> (f32)
+          scf.yield %d : f32
+        } else { scf.yield %fzero : f32 }
+        %block_k = index.mul %packet, %c256 : index
+        %half_sum0, %half_sum1 = scf.for %half = [%c0 to %c2 step %c1](
+            %half_acc0 = %block_acc0 : vector<8xf32>, %half_acc1 = %block_acc1 : vector<8xf32>) -> (vector<8xf32>, vector<8xf32>) {
+          %cache0, %scale01 = func.call @hip_split_halves_cache(%block_bytes, %packed0, %half, %local_k, %valid0) : (index, view<[%block_bytes]xi8>, index, index, i1) -> (vector<4xi32>, i32)
+          %cache1, %scale11 = func.call @hip_split_halves_cache(%block_bytes, %packed1, %half, %local_k, %valid1) : (index, view<[%block_bytes]xi8>, index, index, i1) -> (vector<4xi32>, i32)
+          %half_k = index.madd %half, %c128, %block_k : index
+          %group_sum0, %group_sum1 = scf.for %group = [%c0 to %c4 step %c1](
+              %acc0 = %half_acc0 : vector<8xf32>, %acc1 = %half_acc1 : vector<8xf32>) -> (vector<8xf32>, vector<8xf32>) {
+            %group_k = index.madd %group, %c32, %local_k : index
+            %i = index.add %half_k, %group_k : index
+            scf.for %r = [%c0 to %tile_rows step %stage_rows] unroll {
+              %first = index.cmp eq, %r, %c0 : index
+              %local_row = index.add %row0, %r : index
+              %cache = scf.select %first, %cache0, %cache1 : vector<4xi32>
+              %scale1 = scf.select %first, %scale01, %scale11 : i32
+              %d = scf.select %first, %d0, %d1 : f32
+              %weight = func.call @hip_decode4_split_halves_cached(%cache, %scale1, %group, %local_k, %d) : (vector<4xi32>, i32, index, index, f32) -> (vector<4xf32>)
+              func.call @hip_wmma_stage(%tile_rows, %m, %k, %a_size, %half_storage, %row_view, %a, %base_m, %local_row, %i, %local_k, %weight, %ws, %as) : (index, index, index, index, i1, i1, buffer, index, index, index, index, vector<4xf32>, view<[%tile_rows]x40xf16>, view<[%tile_rows]x40xf16>)
+            }
+            %next0, %next1 = func.call @hip_wmma_contract(%tile_rows, %ws, %scratch, %activation_origin, %wave_n_offset, %wave_m_offset, %acc0, %acc1) : (index, view<[%tile_rows]x40xf16>, buffer, offset, index, index, vector<8xf32>, vector<8xf32>) -> (vector<8xf32>, vector<8xf32>)
+            scf.yield %next0, %next1 : vector<8xf32>, vector<8xf32>
+          }
+          scf.yield %group_sum0, %group_sum1 : vector<8xf32>, vector<8xf32>
+        }
+        scf.yield %half_sum0, %half_sum1 : vector<8xf32>, vector<8xf32>
+      }
+      scf.yield %block_sum0, %block_sum1 : vector<8xf32>, vector<8xf32>
+    } else {
+      // The Q4_0 example reaches this path: ki=0 then 32. Each iteration stages
+      // 32 K values, performs two K16 updates per output fragment, and reuses LDS.
+      %generic_sum0, %generic_sum1 = scf.for %ki = [%c0 to %k step %c32](%acc0 = %initial0 : vector<8xf32>, %acc1 = %initial1 : vector<8xf32>) -> (vector<8xf32>, vector<8xf32>) {
+        scf.for %r = [%c0 to %tile_rows step %stage_rows] {
+          // Here r=0 and 16 select the two staging rows. For wave 0, lane 9:
+          // local_row=1 then 17, local_k=4. The second K slice uses global i=36
+          // but writes the same local K4..7 slots as the first slice (i=4).
+          %local_row = index.add %r, %row0 : index
+          %i = index.add %ki, %local_k : index
+          %col = index.add %base_n, %local_row : index
+          %valid_n = index.cmp ult, %col, %n : index
+          %weight = scf.if %valid_n -> (vector<4xf32>) {
+            // Locate the packed block for logical W[col,i..i+3]. For lane 9's
+            // row 1: ki=0 gives byte offset 36; ki=32 gives 54. Both have within=4.
+            %packet = index.div %i, %block_elements : index
+            %within = index.rem %i, %block_elements : index
+            %block_index = index.madd %col, %row_blocks, %packet : index
+            %offset = index.mul %block_index, %block_bytes : index
+            %packed = view.subview %b[%offset] : view<[%packed_size]xi8> -> view<[%block_bytes]xi8>
+            // Decode four F32 weights. Stage then loads the four A values,
+            // rounds both operands to F16, and writes their shared-memory tiles.
+            %w = func.call @hip_decode4(%format, %block_bytes, %packed, %within, %table_size, %tables) : (index, index, view<[%block_bytes]xi8>, index, index, view<[%table_size]xi8>) -> (vector<4xf32>)
+            scf.yield %w : vector<4xf32>
+          } else { scf.yield %zero : vector<4xf32> }
+          func.call @hip_wmma_stage(%tile_rows, %m, %k, %a_size, %half_storage, %row_view, %a, %base_m, %local_row, %i, %local_k, %weight, %ws, %as) : (index, index, index, index, i1, i1, buffer, index, index, index, index, vector<4xf32>, view<[%tile_rows]x40xf16>, view<[%tile_rows]x40xf16>)
+        }
+        // All lanes participate. Contract waits for staging, updates each
+        // wave's accumulators, then waits before the next LDS overwrite.
+        %next0, %next1 = func.call @hip_wmma_contract(%tile_rows, %ws, %scratch, %activation_origin, %wave_n_offset, %wave_m_offset, %acc0, %acc1) : (index, view<[%tile_rows]x40xf16>, buffer, offset, index, index, vector<8xf32>, vector<8xf32>) -> (vector<8xf32>, vector<8xf32>)
+        scf.yield %next0, %next1 : vector<8xf32>, vector<8xf32>
+      }
+      scf.yield %generic_sum0, %generic_sum1 : vector<8xf32>, vector<8xf32>
+    }
+    scf.yield %other_sum0, %other_sum1 : vector<8xf32>, vector<8xf32>
+  }
+  template.return %sum0, %sum1 : vector<8xf32>, vector<8xf32>
+}

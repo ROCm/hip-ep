@@ -62,6 +62,23 @@ Constraint HasMatchingHipQdqParams(dq: Op, q: Op);
 Constraint IsHipQdqIdentityRoundTrip(dq: Op, q: Op);
 Constraint CanRequantizeLayoutOp(layout: Op, resultType: Type);
 Rewrite CreateRequantizedLayoutOp(dq: Op, layout: Op, q: Op) -> Value;
+Constraint CanFoldScalarIntoDequantize(dq: Op, binop: Op, k: Value);
+Rewrite CreateDequantizeWithScalar(dq: Op, binop: Op, k: Value) -> Value;
+
+// A Relu that the quantize reading it makes redundant.
+Constraint IsHipReluOf(relu: Op, x: Value, zero: Value);
+Constraint QuantizeSaturatesNegativesToZeropoint(q: Op);
+Rewrite CreateHipQuantizeOf(q: Op, x: Value) -> Value;
+
+// Quantized I/O of a float kernel: the dequantize and the quantize around an
+// op move into its kernel (the op's qdq_* attributes).
+Constraint CanFuseQdqIntoKernel(dq: Op, kernelOp: Op, q: Op);
+Rewrite CreateQdqKernelOp(dq: Op, kernelOp: Op, q: Op) -> Value;
+Constraint CanFuseQdqGlobalAveragePool(dq: Op, pool: Op, q: Op);
+Rewrite CreateQdqGlobalAverageMean(dq: Op, pool: Op, q: Op) -> Value;
+Constraint CanFuseTwoInputQdqIntoKernel(dqA: Op, dqB: Op, kernelOp: Op, q: Op);
+Rewrite CreateTwoInputQdqKernelOp(dqA: Op, dqB: Op, kernelOp: Op, q: Op)
+    -> Value;
 
 #include "QAddFusion.pdll"
 #include "QMulFusion.pdll"
@@ -71,4 +88,5 @@ Rewrite CreateRequantizedLayoutOp(dq: Op, layout: Op, q: Op) -> Value;
 #include "QSigmoidFusion.pdll"
 #include "QLpNormalizationFusion.pdll"
 #include "QdqRoundTrip.pdll"
+#include "QdqKernelIo.pdll"
 #include "transpose_removal/TransposeRemoval.pdll"

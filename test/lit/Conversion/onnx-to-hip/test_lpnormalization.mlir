@@ -11,10 +11,11 @@
 //     q/k L2-norm shape in linear-attention decoders.
 //
 //   * Generic decomposition (everything else): Mul(x,x) -> ReduceSum -> Sqrt
-//     -> Div(x, norm). The broadcasting Div is rewritten by
+//     -> Div(x, norm). For f32/bf16 the broadcasting Div is rewritten by
 //     BroadcastDivToMulReciprocal into Mul(x, Reciprocal(norm)), so the hip.*
-//     op set is hip.mul, hip.reduce_sum, hip.sqrt, hip.reciprocal, hip.mul.
-//     p=1 gets one extra hip.sqrt for the Sqrt(x*x)=|x| step.
+//     op set is hip.mul, hip.reduce_sum, hip.sqrt, hip.reciprocal, hip.mul;
+//     f16 keeps a broadcasting hip.div. p=1 gets one extra hip.sqrt for the
+//     Sqrt(x*x)=|x| step.
 
 module {
   func.func @main_graph(%arg0: tensor<4xf32>) -> tensor<4xf32> {
@@ -45,12 +46,13 @@ module {
   // CHECK-LABEL: func.func @lp_norm_p1_axis1_f16
   // CHECK-NOT: onnx.LpNormalization
   // CHECK-NOT: hip.rms_norm
-  // p=1 path: Mul(x,x) -> Sqrt(=abs) -> ReduceSum -> ... -> Reciprocal -> Mul
+  // p=1 path: Mul(x,x) -> Sqrt(=abs) -> ReduceSum -> Div. An f16 Div by a
+  // runtime norm stays a broadcasting hip.div.
   // CHECK: hip.mul
   // CHECK: hip.sqrt
   // CHECK: hip.reduce_sum
-  // CHECK: hip.reciprocal
-  // CHECK: hip.mul
+  // CHECK-NOT: hip.reciprocal
+  // CHECK: hip.div({{.*}}) ins({{.*}}, {{.*}} : tensor<2x4x5xf16>, tensor<2x1x5xf16>)
 
   // p=2 over a NON-trailing axis (axis=1). The fast path requires the trailing
   // axis, so this falls back to the generic decomposition.

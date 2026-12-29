@@ -16,6 +16,8 @@ sys.path.insert(0, str(Path(__file__).parent))
 
 from framework.model_runner import ModelRunner
 from framework.reference_cache import ReferenceCache
+from framework.rocmlir import RocMlirFusion, rocmlir_path_active
+from framework.rocmlir_build import built_with_rocmlir
 
 # ---------------------------------------------------------------------------
 # Backend registry (only user-selectable backends live here)
@@ -174,6 +176,23 @@ def _model_runner_session(request):
 
 
 @pytest.fixture
+def rocmlir_flow(request, monkeypatch):
+    """Run the test on the rocMLIR flow (HIPDNN_EP_ROCMLIR=1).
+
+    For ops whose static lowering is a rocMLIR-only op, such as ConvInteger and
+    MatMulInteger, which become hip.quant_conv and hip.quant_matmul. Skips when
+    the EP was built without ENABLE_ROCMLIRTRITON: that build ignores the
+    variable, and those ops have no lowering outside rocMLIR.
+    """
+    if not built_with_rocmlir(request.config.getoption("--ep-dll")):
+        pytest.skip(
+            "EP was built without ENABLE_ROCMLIRTRITON; "
+            "this op lowers only through rocMLIR"
+        )
+    monkeypatch.setenv("HIPDNN_EP_ROCMLIR", "1")
+
+
+@pytest.fixture
 def model_runner(request, _model_runner_session):
     """Per-test ModelRunner that tags work directories with the test name.
 
@@ -188,3 +207,18 @@ def model_runner(request, _model_runner_session):
     rep = getattr(request.node, "rep_call", None)
     if not keep and rep is not None and rep.passed:
         _model_runner_session.cleanup_last()
+
+
+@pytest.fixture
+def rocmlir_fusion(request, monkeypatch, tmp_path):
+    """A ``RocMlirFusion`` for tests that assert where an operation ran.
+
+    The fixture does not choose the path: the session runs on the rocMLIR path
+    when the shell (``HIPDNN_EP_ROCMLIR``) or ``--ep-option rocmlir=...`` says
+    so, and ``rocmlir_fusion.active`` tells the test which one it is on.
+    """
+    active = rocmlir_path_active(
+        request.config.getoption("--ep-dll"),
+        request.config.getoption("--ep-option"),
+    )
+    return RocMlirFusion(active, monkeypatch, tmp_path)

@@ -332,7 +332,7 @@ func.func @device_overwrite(%ctx: !hip.context, %n: i32,
 // CHECK-LABEL: llvm.func @topk_pending_k(
 // CHECK: llvm.call @wrap_cast
 // CHECK: llvm.call @hipdnn_ep_readback_scalar
-// CHECK: llvm.call @wrap_top_k
+// CHECK: llvm.call @wrap_top_k_kvalue
 // CHECK: llvm.return
 func.func @topk_pending_k(%ctx: !hip.context, %n: i32, %source: memref<1xi32>,
                         %data: memref<4xf32>, %values: memref<1xf32>,
@@ -403,7 +403,7 @@ func.func @copy_ops_overwrite(%ctx: !hip.context, %n: i32,
 // CHECK-LABEL: llvm.func @topk_host_k(
 // CHECK: llvm.store %arg1,
 // CHECK-NOT: llvm.call @hipdnn_ep_readback
-// CHECK: llvm.call @wrap_top_k
+// CHECK: llvm.call @wrap_top_k_kvalue
 // CHECK-NOT: llvm.call @hipdnn_ep_readback
 // CHECK: llvm.return %arg1 : i64
 func.func @topk_host_k(%ctx: !hip.context, %n: i64, %data: memref<4xf32>,

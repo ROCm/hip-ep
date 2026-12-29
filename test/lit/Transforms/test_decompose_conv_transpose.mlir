@@ -11,7 +11,9 @@
 // 2. stride1      - no upsampling -> a single conv, no reassembly
 // 3. dilated      - dilation > 1 is out of scope, op survives
 // 4. stride_gt_k  - an empty residue would leave holes, op survives
-// 5. grouped      - tosa.conv2d has no grouped form, op survives
+// 5. grouped      - a grouped residue convolution with the same group
+// 5a. grouped_residues - exact stacked grouped filter: group, residue order
+// 5b. depthwise    - depthwise residues and the bias tiled per channel
 // 6. residue_taps - exact padded filter values: tap phase, flip, zero taps
 // 7. channel_swap - exact sub-filter values: [C, M] -> [M, C]
 // 8. with_bias    - a constant bias becomes the wide conv's bias, tiled
@@ -153,8 +155,9 @@ module {
   // CHECK: hip.conv_transpose
 
   // --------------------------------------------------------------------------
-  // 5. tosa.conv2d has no grouped form, so hip.conv could not consume the
-  //    residues even though the split itself is well defined.
+  // 5. A grouped transposed convolution becomes a grouped convolution: two
+  //    groups of 4 input and 8 output channels, so the filter is [16, 4, ...]
+  //    with group = 2.
   // --------------------------------------------------------------------------
   func.func @grouped(%ctx: !hip.context, %x: tensor<1x8x16x16xf32>)
       -> tensor<1x16x18x18xf32> {
@@ -171,7 +174,74 @@ module {
   }
 
   // CHECK-LABEL: func.func @grouped
-  // CHECK: hip.conv_transpose
+  // CHECK-NOT: hip.conv_transpose
+  // CHECK: hip.conv({{.*}} tensor<16x4x3x3xf32>)
+  // CHECK-SAME: group = 2
+  // CHECK-NOT: hip.conv_transpose
+
+  // --------------------------------------------------------------------------
+  // 5a. Grouped residues stacked into one grouped convolution. Two groups of
+  //     two input channels and one output channel, a 2x2 filter at stride 2:
+  //     every residue is one tap, w[c][0][y0][y1] = 4c + 2*y0 + y1. Wide
+  //     channel g * 4 + (2*it0 + it1) reads input channels 2g and 2g + 1, so
+  //     its row is [4*(2g) + r, 4*(2g + 1) + r]: rows [0, 4] .. [3, 7] for
+  //     group 0, [8, 12] .. [11, 15] for group 1. The view keeps the group
+  //     axis in front of the strides.
+  // --------------------------------------------------------------------------
+  func.func @grouped_residues(%ctx: !hip.context, %x: tensor<1x4x4x4xf32>)
+      -> tensor<1x2x8x8xf32> {
+    %w = hip.constant {value = dense<[[[[0.0, 1.0], [2.0, 3.0]]],
+                                      [[[4.0, 5.0], [6.0, 7.0]]],
+                                      [[[8.0, 9.0], [10.0, 11.0]]],
+                                      [[[12.0, 13.0], [14.0, 15.0]]]]>
+        : tensor<4x1x2x2xf32>} : tensor<4x1x2x2xf32>
+    %init = tensor.empty() : tensor<1x2x8x8xf32>
+    %y = hip.conv_transpose(%ctx) ins(%x, %w : tensor<1x4x4x4xf32>,
+                                               tensor<4x1x2x2xf32>)
+        outs(%init : tensor<1x2x8x8xf32>)
+        {kernel_shape = [2, 2], strides = [2, 2], pads = [0, 0, 0, 0],
+         dilations = [1, 1], output_padding = [0, 0], group = 2 : i64}
+        : tensor<1x2x8x8xf32>
+    return %y : tensor<1x2x8x8xf32>
+  }
+
+  // CHECK-LABEL: func.func @grouped_residues
+  // CHECK-NOT: hip.conv_transpose
+  // CHECK: hip.constant {value = dense<{{\[}}[{{\[}}[0.000000e+00]], [{{\[}}4.000000e+00]]], [{{\[}}[1.000000e+00]], [{{\[}}5.000000e+00]]], [{{\[}}[2.000000e+00]], [{{\[}}6.000000e+00]]], [{{\[}}[3.000000e+00]], [{{\[}}7.000000e+00]]], [{{\[}}[8.000000e+00]], [{{\[}}1.200000e+01]]], [{{\[}}[9.000000e+00]], [{{\[}}1.300000e+01]]], [{{\[}}[1.000000e+01]], [{{\[}}1.400000e+01]]], [{{\[}}[1.100000e+01]], [{{\[}}1.500000e+01]]]]> : tensor<8x2x1x1xf32>}
+  // CHECK: hip.conv({{.*}} tensor<8x2x1x1xf32>) outs({{.*}} : tensor<1x8x4x4xf32>)
+  // CHECK-SAME: group = 2
+  // CHECK: tensor.expand_shape {{.*}} into tensor<1x2x2x2x1x4x4xf32>
+  // CHECK: hip.transpose
+  // CHECK-SAME: perm = [0, 1, 4, 5, 2, 6, 3]
+
+  // --------------------------------------------------------------------------
+  // 5b. A depthwise transposed convolution (group = channels = 4) at k4 s2:
+  //     depthwise residues stacked four to a group, and the bias b[c] repeated
+  //     for the four residues of channel c.
+  // --------------------------------------------------------------------------
+  func.func @depthwise(%ctx: !hip.context, %x: tensor<1x4x8x8xf32>)
+      -> tensor<1x4x16x16xf32> {
+    %w = hip.constant {value = dense<1.000000e-01> : tensor<4x1x4x4xf32>}
+        : tensor<4x1x4x4xf32>
+    %b = hip.constant {value = dense<[1.0, 2.0, 3.0, 4.0]> : tensor<4xf32>}
+        : tensor<4xf32>
+    %init = tensor.empty() : tensor<1x4x16x16xf32>
+    %y = hip.conv_transpose(%ctx) ins(%x, %w, %b : tensor<1x4x8x8xf32>,
+                                                   tensor<4x1x4x4xf32>,
+                                                   tensor<4xf32>)
+        outs(%init : tensor<1x4x16x16xf32>)
+        {kernel_shape = [4, 4], strides = [2, 2], pads = [1, 1, 1, 1],
+         dilations = [1, 1], output_padding = [0, 0], group = 4 : i64}
+        : tensor<1x4x16x16xf32>
+    return %y : tensor<1x4x16x16xf32>
+  }
+
+  // CHECK-LABEL: func.func @depthwise
+  // CHECK-NOT: hip.conv_transpose
+  // CHECK-DAG: hip.constant {value = dense<[1.000000e+00, 1.000000e+00, 1.000000e+00, 1.000000e+00, 2.000000e+00, 2.000000e+00, 2.000000e+00, 2.000000e+00, 3.000000e+00, 3.000000e+00, 3.000000e+00, 3.000000e+00, 4.000000e+00, 4.000000e+00, 4.000000e+00, 4.000000e+00]> : tensor<16xf32>}
+  // CHECK: hip.conv({{.*}} tensor<16x1x2x2xf32>, tensor<16xf32>) outs({{.*}} : tensor<1x16x9x9xf32>)
+  // CHECK-SAME: group = 4
+  // CHECK-NOT: hip.add
 
   // --------------------------------------------------------------------------
   // 6. One channel each way and a 3x3 filter numbered 0..8, so every residue's

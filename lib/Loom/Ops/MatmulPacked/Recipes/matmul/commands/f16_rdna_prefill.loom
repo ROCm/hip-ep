@@ -1,0 +1,178 @@
+// Copyright (C) 2026 Advanced Micro Devices, Inc. All rights reserved.
+// Licensed under the MIT License.
+
+// RDNA consumes prefill rows in priority order: short, wide, rectangular,
+// then square. Each site receives the actual M for guarded device indexing.
+template.decl @hip.packed.f16.matrix_choice(%format: index, %n: index, %k: index, %m: index) -> (index, index)
+template.decl @hip.packed.f16.matrix_tile(%format: index, %n: index, %k: index, %slot: index) -> (index, index, index)
+func.decl pure @hip_wmma_wide_supported(%k: index, %stage_k: index, %tile_m: index) -> (i1)
+func.decl pure @hip_matmul_use_large_square(%m: index, %n: index) -> (i1)
+func.decl pure @hip_f16_exact_tile_columns(%format: index, %n: index, %k: index, %block_elements: index) -> (index)
+func.decl pure @hip_f16_rectangle_min_rows(%format: index, %n: index, %k: index) -> (index)
+func.decl pure @hip_f16_wide_min_rows(%format: index, %n: index, %k: index, %block_elements: index) -> (index)
+func.decl pure @hip_f16_wide_geometry(%format: index, %n: index, %k: index) -> (index, index)
+kernel.decl @packed_matmul_wmma_f16(%m: index, %n: index) launch(
+    %format: index, %n: index, %k: index, %block_elements: index,
+    %block_bytes: index, %packed_size: index, %table_size: index, %m: index,
+    %a: buffer, %b: view<[%packed_size]xi8>,
+    %tables: view<[%table_size]xi8>, %y: buffer)
+kernel.decl @packed_matmul_wmma_f16_large(%m: index, %n: index) launch(
+    %format: index, %n: index, %k: index, %block_elements: index,
+    %block_bytes: index, %packed_size: index, %table_size: index, %m: index,
+    %a: buffer, %b: view<[%packed_size]xi8>,
+    %tables: view<[%table_size]xi8>, %y: buffer)
+kernel.decl @packed_matmul_wmma_f16_128x64(%m: index, %n: index) launch(
+    %format: index, %n: index, %k: index, %block_elements: index,
+    %block_bytes: index, %packed_size: index, %table_size: index, %m: index,
+    %a: buffer, %b: view<[%packed_size]xi8>,
+    %tables: view<[%table_size]xi8>, %y: buffer)
+// One entry per tile M; each fixes its workgroup size.
+kernel.decl @packed_matmul_wmma_f16_wide(%m: index, %n: index) launch(
+    %format: index, %n: index, %k: index, %block_elements: index,
+    %block_bytes: index, %packed_size: index, %table_size: index, %stage_width: index, %tile_m: index, %m: index,
+    %a: buffer, %b: view<[%packed_size]xi8>,
+    %tables: view<[%table_size]xi8>, %y: buffer)
+kernel.decl @packed_matmul_wmma_f16_wide_m256(%m: index, %n: index) launch(
+    %format: index, %n: index, %k: index, %block_elements: index,
+    %block_bytes: index, %packed_size: index, %table_size: index, %stage_width: index, %tile_m: index, %m: index,
+    %a: buffer, %b: view<[%packed_size]xi8>,
+    %tables: view<[%table_size]xi8>, %y: buffer)
+
+kernel.decl @packed_matmul_wmma_f16_128x256(%m: index, %n: index) launch(
+    %format: index, %n: index, %k: index, %block_elements: index,
+    %block_bytes: index, %packed_size: index, %table_size: index, %m: index,
+    %a: buffer, %b: view<[%packed_size]xi8>,
+    %tables: view<[%table_size]xi8>, %y: buffer)
+
+// Tests the exact M and the lower bound using index operations that the host
+// launch graph can export. A zero disables that preference; zero rows never launch.
+func.def pure inline @hip_f16_prefill_rows_match(%m: index, %exact: index, %minimum: index) -> (i1) {
+  %zero = index.constant 0 : index
+  %at_exact = index.cmp eq, %m, %exact : index
+  %cutoff = scf.select %at_exact, %exact, %minimum : index
+  %at_cutoff = index.cmp uge, %m, %cutoff : index
+  %has_minimum = index.cmp ne, %minimum, %zero : index
+  %matched = scf.select %has_minimum, %at_cutoff, %at_exact : i1
+  func.return %matched : i1
+}
+
+command.def public @packed_matmul_f16_prefill(%format: index, %n: index, %k: index,
+    %block_elements: index, %block_bytes: index, %packed_size: index,
+    %table_size: index, %m: index, %prefill_m: index)
+    launch(%parameters: buffer, %a: buffer, %b_root: buffer, %y: buffer) {
+  %origin = index.constant 0 : offset
+  %b = buffer.view %b_root[%origin] : buffer -> view<[%packed_size]xi8>
+  %tables = command.parameter %parameters, "data/codebooks.bin" : view<[%table_size]xi8>
+  %zero = index.constant 0 : index
+  // Static preferences prune unused variants. M is tested only in a retained site.
+  %exact_columns = func.call pure @hip_f16_exact_tile_columns(%format, %n, %k, %block_elements) : (index, index, index, index) -> (index)
+  %n256 = index.constant 256 : index
+  %n128 = index.constant 128 : index
+  %n64 = index.constant 64 : index
+  %full_m = index.constant 128 : index
+  %short_stage = index.constant 64 : index
+  // Try only measured geometries for this static projection. Unrolling a
+  // zero-count loop leaves the original command. Each retained site has a
+  // constant tile and uses the real M for device-side bounds checks.
+  %one = index.constant 1 : index
+  %first_slot = index.constant 2 : index
+  %k32 = index.constant 32 : index
+  %tile_count, %choice = template.apply<@hip.packed.f16.matrix_choice>(%format, %n, %k, %m) : (index, index, index, index) -> (index, index)
+  %regular_m = scf.for %slot = [%zero to %tile_count step %one](%left = %prefill_m : index) -> (index) unroll {
+    %tm, %tn, %tk = template.apply<@hip.packed.f16.matrix_tile>(%format, %n, %k, %slot) : (index, index, index, index) -> (index, index, index)
+    %rectangle = index.cmp eq, %tn, %n64 : index
+    %wide = index.cmp eq, %tn, %n128 : index
+    %m128 = index.cmp eq, %tm, %full_m : index
+    %stage32 = index.cmp eq, %tk, %k32 : index
+    %rectangle_geometry = scalar.andi %m128, %stage32 : i1
+    %geometry = scf.select %rectangle, %rectangle_geometry, %wide : i1
+    %supported = func.call pure @hip_wmma_wide_supported(%k, %tk, %tm) : (index, index, index) -> (i1)
+    %legal = scalar.andi %geometry, %supported : i1
+    %remaining = scf.if %legal -> (index) {
+      %id = index.add %slot, %first_slot : index
+      %match = index.cmp eq, %choice, %id : index
+      %rows = scf.select %match, %left, %zero : index
+      scf.if %rectangle {
+        kernel.launch @packed_matmul_wmma_f16_128x64[%rows, %n](%format, %n, %k, %block_elements, %block_bytes, %packed_size, %table_size, %m, %a, %b, %tables, %y) : [index, index](index, index, index, index, index, index, index, index, buffer, view<[%packed_size]xi8>, view<[%table_size]xi8>, buffer)
+      } else {
+        // The tile M is a link-time constant; only the matching entry remains.
+        %tile_m256 = index.constant 256 : index
+        %use_m256 = index.cmp eq, %tm, %tile_m256 : index
+        scf.if %use_m256 {
+          kernel.launch @packed_matmul_wmma_f16_wide_m256[%rows, %n](%format, %n, %k, %block_elements, %block_bytes, %packed_size, %table_size, %tk, %tm, %m, %a, %b, %tables, %y) : [index, index](index, index, index, index, index, index, index, index, index, index, buffer, view<[%packed_size]xi8>, view<[%table_size]xi8>, buffer)
+        } else {
+          kernel.launch @packed_matmul_wmma_f16_wide[%rows, %n](%format, %n, %k, %block_elements, %block_bytes, %packed_size, %table_size, %tk, %tm, %m, %a, %b, %tables, %y) : [index, index](index, index, index, index, index, index, index, index, index, index, buffer, view<[%packed_size]xi8>, view<[%table_size]xi8>, buffer)
+        }
+      }
+      %not_claimed = scf.select %match, %zero, %left : index
+      scf.yield %not_claimed : index
+    } else {
+      scf.yield %left : index
+    }
+    scf.yield %remaining : index
+  }
+  %short_supported = func.call pure @hip_wmma_wide_supported(%k, %short_stage, %full_m) : (index, index, index) -> (i1)
+  %short_requested = index.cmp eq, %exact_columns, %n256 : index
+  %short_shape = scalar.andi %short_requested, %short_supported : i1
+  %after_short_m = scf.if %short_shape -> (index) {
+    %use_short = index.cmp eq, %regular_m, %full_m : index
+    %short_m = scf.select %use_short, %regular_m, %zero : index
+    kernel.launch @packed_matmul_wmma_f16_128x256[%short_m, %n](%format, %n, %k, %block_elements, %block_bytes, %packed_size, %table_size, %m, %a, %b, %tables, %y) : [index, index](index, index, index, index, index, index, index, index, buffer, view<[%packed_size]xi8>, view<[%table_size]xi8>, buffer)
+    %remaining = scf.select %use_short, %zero, %regular_m : index
+    scf.yield %remaining : index
+  } else {
+    scf.yield %regular_m : index
+  }
+  %wide_min_rows = func.call pure @hip_f16_wide_min_rows(%format, %n, %k, %block_elements) : (index, index, index, index) -> (index)
+  %wide_stage_k, %wide_tile_m = func.call pure @hip_f16_wide_geometry(%format, %n, %k) : (index, index, index) -> (index, index)
+  %wide_min_enabled = index.cmp ne, %wide_min_rows, %zero : index
+  %wide_exact_enabled = index.cmp eq, %exact_columns, %n128 : index
+  %wide_requested = scalar.ori %wide_min_enabled, %wide_exact_enabled : i1
+  %wide_supported = func.call pure @hip_wmma_wide_supported(%k, %wide_stage_k, %wide_tile_m) : (index, index, index) -> (i1)
+  %wide_shape = scalar.andi %wide_requested, %wide_supported : i1
+  %after_wide_m = scf.if %wide_shape -> (index) {
+    %exact_rows = scf.select %wide_exact_enabled, %full_m, %zero : index
+    %use_wide = func.call pure @hip_f16_prefill_rows_match(%after_short_m, %exact_rows, %wide_min_rows) : (index, index, index) -> (i1)
+    %wide_m = scf.select %use_wide, %after_short_m, %zero : index
+    // The tile M is a link-time constant; only the matching entry remains.
+    %wide_tile_m256 = index.constant 256 : index
+    %use_wide_m256 = index.cmp eq, %wide_tile_m, %wide_tile_m256 : index
+    scf.if %use_wide_m256 {
+      kernel.launch @packed_matmul_wmma_f16_wide_m256[%wide_m, %n](%format, %n, %k, %block_elements, %block_bytes, %packed_size, %table_size, %wide_stage_k, %wide_tile_m, %m, %a, %b, %tables, %y) : [index, index](index, index, index, index, index, index, index, index, index, index, buffer, view<[%packed_size]xi8>, view<[%table_size]xi8>, buffer)
+    } else {
+      kernel.launch @packed_matmul_wmma_f16_wide[%wide_m, %n](%format, %n, %k, %block_elements, %block_bytes, %packed_size, %table_size, %wide_stage_k, %wide_tile_m, %m, %a, %b, %tables, %y) : [index, index](index, index, index, index, index, index, index, index, index, index, buffer, view<[%packed_size]xi8>, view<[%table_size]xi8>, buffer)
+    }
+    %remaining = scf.select %use_wide, %zero, %after_short_m : index
+    scf.yield %remaining : index
+  } else {
+    scf.yield %after_short_m : index
+  }
+  %rectangle_min_rows = func.call pure @hip_f16_rectangle_min_rows(%format, %n, %k) : (index, index, index) -> (index)
+  %rectangle_min_enabled = index.cmp ne, %rectangle_min_rows, %zero : index
+  %rectangle_exact_enabled = index.cmp eq, %exact_columns, %n64 : index
+  %rectangle_shape = scalar.ori %rectangle_min_enabled, %rectangle_exact_enabled : i1
+  %remaining_prefill_m = scf.if %rectangle_shape -> (index) {
+    // A target may also select one full tile below the general row cutoff.
+    %exact_rows = scf.select %rectangle_exact_enabled, %full_m, %zero : index
+    %use_rectangle = func.call pure @hip_f16_prefill_rows_match(%after_wide_m, %exact_rows, %rectangle_min_rows) : (index, index, index) -> (i1)
+    %rectangle_m = scf.select %use_rectangle, %after_wide_m, %zero : index
+    kernel.launch @packed_matmul_wmma_f16_128x64[%rectangle_m, %n](%format, %n, %k, %block_elements, %block_bytes, %packed_size, %table_size, %m, %a, %b, %tables, %y) : [index, index](index, index, index, index, index, index, index, index, buffer, view<[%packed_size]xi8>, view<[%table_size]xi8>, buffer)
+    %remaining = scf.select %use_rectangle, %zero, %after_wide_m : index
+    scf.yield %remaining : index
+  } else {
+    scf.yield %after_wide_m : index
+  }
+  // Larger prefill tiles reuse each decoded weight tile across twice as many
+  // activation rows. Both variants are compiled ahead of time with fixed LDS
+  // and workgroup size; actual M still supplies every device-side row guard.
+  %large_tile = index.constant 64 : index
+  %large_prefill = func.call pure @hip_matmul_use_large_square(%remaining_prefill_m, %n) : (index, index) -> (i1)
+  %large_n = index.cmp uge, %n, %large_tile : index
+  %small_m = scf.select %large_prefill, %zero, %remaining_prefill_m : index
+  %large_m_grid = scf.select %large_prefill, %remaining_prefill_m, %zero : index
+  kernel.launch @packed_matmul_wmma_f16[%small_m, %n](%format, %n, %k, %block_elements, %block_bytes, %packed_size, %table_size, %m, %a, %b, %tables, %y) : [index, index](index, index, index, index, index, index, index, index, buffer, view<[%packed_size]xi8>, view<[%table_size]xi8>, buffer)
+  scf.if %large_n {
+    kernel.launch @packed_matmul_wmma_f16_large[%large_m_grid, %n](%format, %n, %k, %block_elements, %block_bytes, %packed_size, %table_size, %m, %a, %b, %tables, %y) : [index, index](index, index, index, index, index, index, index, index, buffer, view<[%packed_size]xi8>, view<[%table_size]xi8>, buffer)
+  }
+  command.return
+}

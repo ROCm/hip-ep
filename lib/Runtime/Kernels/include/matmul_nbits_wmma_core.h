@@ -62,12 +62,29 @@ hipdnn_wmma_f32_16x16x16_f16_unavailable(half16, half16, float8 c) {
  * ZEROS_PACKED (with ZEROS_U8) reads the ONNX zero-point layout instead of one
  * byte per group: BITS bits per group, rows of ceil(num_groups_k*BITS/8)
  * bytes. */
+/* HC_BRANCHES > 0 fuses a following HyperConnectionPreMix (feature gate,
+ * sigmoid): B is the [HC_BRANCHES * hc_hidden, K] gate projection, and instead
+ * of the gate the kernel writes
+ *
+ *   C[m, h] = hc_scale * sum_c hc_streams[m, c, h] * sigmoid(gate[m, c*H + h])
+ *
+ * with C [M, hc_hidden]. Each warp column's WT_N == HC_BRANCHES 16-wide tiles
+ * load the B rows c*H + h for the same 16 h, so a lane holds every branch of
+ * its (m, h) in acc[wm][c] and the gate never leaves registers. The gate and
+ * the sigmoid are rounded to fp16 where the unfused graph stores them.
+ *
+ * Staging the sigmoid through LDS so the epilogue could read the streams and
+ * write C as 16-byte vectors measured slower (10.6 vs 9.2 ms at M=16384,
+ * H=2560, K=320 on gfx1151): the per-lane loads already coalesce 16 lanes into
+ * 32 contiguous bytes per branch, and the two extra barriers per wm slice cost
+ * more than the wider accesses save. */
 template <int BM_T, int BN_T, int WT_M, int WT_N, bool USE_ZEROS,
           bool BOUNDS_CHECK = false, bool FUSED_DQ = true,
           int BK_IN = BM_T / (WT_M * WT_N), bool ZEROS_U8 = false,
           bool ADD_BIAS = false, bool EXPLICIT_TILE = false,
           bool CHECK_K_TAIL = false, bool RUNTIME_OPTIONAL = false,
-          int BITS = 4, bool ZEROS_PACKED = false>
+          int BITS = 4, bool ZEROS_PACKED = false,
+          int HC_BRANCHES = 0>
 __device__ __forceinline__
 void GemmFp16U4Impl(
     int M, int N, int K,
@@ -92,8 +109,14 @@ void GemmFp16U4Impl(
      * blockIdx/swizzle mapping is compiled unchanged. */
     int tile_row0 = 0, int tile_col0 = 0, int tile_rows = BM_T,
     const int32_t* __restrict__ a_row_ids = nullptr,
-    const _Float16* __restrict__ output_bias = nullptr)
+    const _Float16* __restrict__ output_bias = nullptr,
+    const _Float16* __restrict__ hc_streams = nullptr,
+    int hc_hidden = 0, float hc_scale = 0.f)
 {
+    constexpr bool kHc = HC_BRANCHES > 0;
+    static_assert(!kHc || (WT_N == HC_BRANCHES && BOUNDS_CHECK &&
+                           !EXPLICIT_TILE && !ADD_BIAS),
+                  "the pre_mix epilogue needs one warp-column tile per branch");
     constexpr int WM_L   = BM_T / (WT_M * 16);
     constexpr int WN_L   = BN_T / (WT_N * 16);
     constexpr int THR_L  = WM_L * WN_L * 32;
@@ -205,8 +228,17 @@ void GemmFp16U4Impl(
     constexpr int B_COL_SHIFT = __builtin_ctz(B_TPR);
     const int b_col       = tid >> B_COL_SHIFT;
     const int b_k8        = (tid & (B_TPR - 1)) * B_NPT;
-    const int b_n_g_raw   = col0 + b_col;
-    const bool b_valid    = BOUNDS_CHECK ? (b_n_g_raw < N) : true;
+    int b_n_g_raw         = col0 + b_col;
+    bool b_valid          = BOUNDS_CHECK ? (b_n_g_raw < N) : true;
+    if constexpr (kHc) {
+        // Tile t of the block's BN_T columns is branch t % HC_BRANCHES of the
+        // 16 hidden columns owned by warp column t / HC_BRANCHES.
+        const int tile = b_col / WMMA_TILE;
+        const int h = col0 / HC_BRANCHES + (tile / HC_BRANCHES) * WMMA_TILE +
+                      b_col % WMMA_TILE;
+        b_valid   = h < hc_hidden;
+        b_n_g_raw = (tile % HC_BRANCHES) * hc_hidden + h;
+    }
     const int b_n_g       = (BOUNDS_CHECK && !b_valid) ? 0 : b_n_g_raw;
 
     /* Running source pointers.
@@ -323,7 +355,11 @@ void GemmFp16U4Impl(
     [[maybe_unused]] int      grp_k_end = 0;
     [[maybe_unused]] uint32_t s_pk      = 0;
     [[maybe_unused]] uint32_t bias_pk   = 0;
+    [[maybe_unused]] uint32_t zfrac_pk  = 0;
     [[maybe_unused]] uint32_t zp_u4     = BITS == 2 ? 2 : 8;
+    // fp16 zero points may be fractional (AWQ/GPTQ exports, AMD Quark 2-bit);
+    // uint8 ones never are.
+    constexpr bool kFracZp = USE_ZEROS && !ZEROS_U8;
 
     // fp16 1024.0. OR-ing a 4-bit value into the mantissa of 1024.0 yields
     // exactly 1024+q, which is the integer-to-fp16 conversion without any
@@ -333,10 +369,13 @@ void GemmFp16U4Impl(
     auto loadGroupConstants = [&](int grp) __attribute__((always_inline))
     {
         const _Float16 s16 = s_src[grp];
-        // Subtracting (1024 + zp) from (1024 + q) is exact in fp16 -- both
-        // operands and the result are exactly representable -- so the magic-bias
-        // conversion loses no accuracy. Folding it into the scale instead
-        // (fma(1024+q, s, -(1024+zp)*s)) would not: the fp16 constant
+        // Subtracting (1024 + zp) from (1024 + q) is exact in fp16 only for an
+        // integer zp: the fp16 spacing at 1024 is 1.0, so a fractional zp would
+        // be rounded away. The bias therefore carries rint(zp), and the
+        // remainder enters as fma((1024+q) - (1024+rint(zp)), s,
+        // (rint(zp)-zp)*s), whose constant is small and so rounds harmlessly.
+        // Folding the whole zp into the scale instead
+        // (fma(1024+q, s, -(1024+zp)*s)) would not work: the fp16 constant
         // -(1024+zp)*s carries a rounding error of half an ULP at magnitude
         // ~1024*s, which is a few percent of the (q-zp)*s result.
         _Float16 zp = (_Float16)(BITS == 2 ? 2 : 8);
@@ -364,6 +403,13 @@ void GemmFp16U4Impl(
                     zp = z_src_f16[grp];
                 }
             }
+        }
+        if constexpr (kFracZp) {
+            const _Float16 zr = (_Float16)__builtin_rintf((float)zp);
+            const _Float16 zf = (zr - zp) * s16;
+            const uint16_t f_bits = __builtin_bit_cast(uint16_t, zf);
+            zfrac_pk = (uint32_t(f_bits) << 16) | f_bits;
+            zp = zr;
         }
         const _Float16 bias = -((_Float16)1024 + zp);
         const uint16_t s_bits = __builtin_bit_cast(uint16_t, s16);
@@ -479,6 +525,14 @@ void GemmFp16U4Impl(
                  * from static_cast<_Float16>(unsigned). */
                 const half2v bias2 = __builtin_bit_cast(half2v, bias_pk);
                 const half2v scale2 = __builtin_bit_cast(half2v, s_pk);
+                [[maybe_unused]] const half2v zfrac2 = __builtin_bit_cast(half2v, zfrac_pk);
+                auto dequant2 = [&](half2v q) __attribute__((always_inline)) -> uint32_t {
+                    if constexpr (kFracZp)
+                        return __builtin_bit_cast(
+                            uint32_t, __builtin_elementwise_fma(q + bias2, scale2, zfrac2));
+                    else
+                        return __builtin_bit_cast(uint32_t, (q + bias2) * scale2);
+                };
                 if constexpr (BITS == 2) {
                     /* Same magic-bias conversion. A word holds q0..q15;
                      * masking its four 2-bit lanes of every byte gives
@@ -503,9 +557,7 @@ void GemmFp16U4Impl(
                         u32x4 out;
 #pragma unroll
                         for (int i = 0; i < 4; i++) {
-                            const half2v q =
-                                __builtin_bit_cast(half2v, raw[i] | kMagicPk);
-                            out[i] = __builtin_bit_cast(uint32_t, (q + bias2) * scale2);
+                            out[i] = dequant2(__builtin_bit_cast(half2v, raw[i] | kMagicPk));
                         }
                         reinterpret_cast<u32x4*>(&smB[buf][b_col][b_k8])[v] = out;
                     }
@@ -525,9 +577,7 @@ void GemmFp16U4Impl(
                     u32x4 out;
 #pragma unroll
                     for (int i = 0; i < 4; i++) {
-                        const half2v q =
-                            __builtin_bit_cast(half2v, raw[i] | kMagicPk);
-                        out[i] = __builtin_bit_cast(uint32_t, (q + bias2) * scale2);
+                        out[i] = dequant2(__builtin_bit_cast(half2v, raw[i] | kMagicPk));
                     }
                     reinterpret_cast<u32x4*>(&smB[buf][b_col][b_k8])[w] = out;
                 }
@@ -677,6 +727,36 @@ void GemmFp16U4Impl(
         buf = nxt;
     }
     computeWMMA(buf, 0, K_STEPS);
+
+    if constexpr (kHc) {
+        const int h = col0 / HC_BRANCHES + wcol * WMMA_TILE + lane;
+        const int64_t x_row = static_cast<int64_t>(HC_BRANCHES) * hc_hidden;
+#pragma unroll
+        for (int wm = 0; wm < WT_M; wm++) {
+            const int mbase = row0 + (wrow * WT_M + wm) * WMMA_TILE;
+#pragma unroll
+            for (int e = 0; e < 8; e++) {
+                const int m = mbase + hipdnn_wmma_acc_row(sub, e);
+                if (m < M && h < hc_hidden) {
+                    const _Float16* x = hc_streams + m * x_row + h;
+                    float sum = 0.f;
+#pragma unroll
+                    for (int c = 0; c < HC_BRANCHES; c++) {
+                        const float g = static_cast<float>(
+                            static_cast<_Float16>(acc[wm][c][e]));
+                        const float sig = static_cast<float>(
+                            static_cast<_Float16>(1.f / (1.f + expf(-g))));
+                        sum += static_cast<float>(
+                                   x[static_cast<int64_t>(c) * hc_hidden]) *
+                               sig;
+                    }
+                    C[static_cast<int64_t>(m) * ldc + h] =
+                        static_cast<_Float16>(sum * hc_scale);
+                }
+            }
+        }
+        return;
+    }
 
 #pragma unroll
     for(int wm = 0; wm < WT_M; wm++)

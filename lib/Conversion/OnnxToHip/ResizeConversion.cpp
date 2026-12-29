@@ -59,6 +59,10 @@ namespace {
 // constant 1. Runtime scales are not kept on hip.resize, so the kernel samples
 // with out_dim / in_dim; that equals ONNX only when in_dim * scale is integral.
 //
+// A Resize whose static output shape is its input shape is not lowered to
+// hip.resize at all: ONNX Runtime copies the input in that case, whatever the
+// mode and the scales are, and so the result is forwarded from the input.
+//
 // When `scales` is absent, operand `sizes` supplies the output extents.  A
 // compile-time constant vector is written into the result type.  A runtime
 // vector is not a shape record: each element is read with
@@ -444,6 +448,16 @@ struct ResizeToHip : public mlir::RewritePattern {
         mlir::dyn_cast<mlir::RankedTensorType>(op->getResult(0).getType());
     if (!inputType || !outputType)
       return rewriter.notifyMatchFailure(op, "expected ranked tensor types");
+
+    // ONNX Runtime copies the input when every output extent equals the input
+    // extent, before it reads the mode, the coordinate transform or the scales
+    // (Upsample::BaseCompute). A supplied scale can still differ from 1 there:
+    // floor(6 * 1.1) is 6, and sampling with 1.1 would move every coordinate
+    // away from that reference. So the result is the input, for every mode.
+    if (inputType == outputType && inputType.hasStaticShape()) {
+      rewriter.replaceOp(op, input);
+      return mlir::success();
+    }
 
     int64_t rank = inputType.getRank();
     if (rank < 3 || rank > 5 || rank != outputType.getRank())

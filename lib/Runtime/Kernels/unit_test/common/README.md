@@ -113,7 +113,11 @@ alone do not certify any GPU architecture.
 
 `UT_TIMING_BINDING` ties a CPU-checked CSV shape/config to its exact timing ID
 and returned median. Multiple implementations in a case retain separate IDs;
-unbound comparison timings are not the leaf result. An evidence-binding token
+unbound comparison timings are not the leaf result. Multi-implementation GQA
+leaves use `ResultCapture` around the intended measured invocation and pass its
+record ID to `emitCsvBinding`, so equal medians remain distinguishable. Capture
+requires exactly one new result; explicit binding still validates case, median
+and single use. Implicit duration-only bindings continue to reject ambiguity. An evidence-binding token
 supplied by a consumer binds immutable source, SDK/compiler and executable
 identities to that invocation. Untimed batch scratch preparation (ragged queue
 heads) is bounded and included in wall accounting, not in GPU group totals.
@@ -161,7 +165,9 @@ shape strings are the native leaves' strings: MatMulNBits `M_N_K_gs` with an
 optional `_noz`; GQA `B_H_G_D_len` for decode or `B_H_G_D_sq` for prefill. FP16
 GQA also accepts its native window/sink/smooth fields. FP16 prefill requires
 `_past<length>`, including `_past0`; INT8 prefill has no past suffix. Ranking
-currently excludes padding cases. M-blocked MatMulNBits has no `tile_m` in the
+supports padded FP16/W4 with the suffix `_padrow_p<K/2+128>` (after `_noz`
+when symmetric). It uses the complete repack wrapper and the separate padded
+cache key; other leaves retain their arrival entries. M-blocked MatMulNBits has no `tile_m` in the
 existing LUT schema and therefore participates as a default singleton.
 
 Every candidate must pass the owning leaf's CPU reference first. Screen all
@@ -268,3 +274,8 @@ sample is still returned to the policy and counted against the warm-up or
 measurement allowance; no measured sample, measurement retry threshold, batch cap
 or timing preset is relaxed. Persistent
 invalid durations still fail the cell. HIP API errors continue to propagate.
+
+GQA drivers emit `UT_INPUT_BITS` outside event timing. The byte count and
+FNV1a64 checksum bind host upload buffers; INT8 prefill also binds the actual
+quantized device bytes read back for its CPU reference. Source-bound poison and
+operand-rotation transformations remain part of the input preparation.

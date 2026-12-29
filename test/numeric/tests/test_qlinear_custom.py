@@ -230,6 +230,43 @@ class TestQLinearAveragePool:
         compare_outputs(actual, expected, atol=1)
 
 
+class TestQLinearSigmoid:
+    """com.microsoft QLinearSigmoid, the op a MaskRCNN int8 graph uses.
+    Decomposed to DequantizeLinear, Sigmoid, QuantizeLinear."""
+
+    @pytest.mark.parametrize(
+        "dtype,zp_dtype,x_zp,y_zp,samples",
+        [
+            (TensorProto.INT8, np.int8, 0, 0, [-100, -20, 0, 20, 100]),
+            (TensorProto.UINT8, np.uint8, 128, 0, [0, 64, 128, 192, 255]),
+        ],
+    )
+    def test_sigmoid(self, model_runner, dtype, zp_dtype, x_zp, y_zp, samples):
+        n = len(samples)
+        X = helper.make_tensor_value_info("X", dtype, [n])
+        Y = helper.make_tensor_value_info("Y", dtype, [n])
+        inits = [
+            _init("X_scale", 0.05, np.float32),
+            _init("X_zp", x_zp, zp_dtype),
+            _init(
+                "Y_scale",
+                1.0 / 256.0 if dtype == TensorProto.UINT8 else 1.0 / 128.0,
+                np.float32,
+            ),
+            _init("Y_zp", y_zp, zp_dtype),
+        ]
+        node = helper.make_node(
+            "QLinearSigmoid",
+            ["X", "X_scale", "X_zp", "Y_scale", "Y_zp"],
+            ["Y"],
+            domain="com.microsoft",
+        )
+        model = _model([node], [X], [Y], inits)
+        x = np.array(samples, dtype=zp_dtype)
+        actual, expected = model_runner.run_sample(model, [x])
+        compare_outputs(actual, expected, atol=1)
+
+
 class TestQLinearLeakyRelu:
     @pytest.mark.parametrize(
         "dtype,zp_dtype,x_zp,y_zp,samples",

@@ -3,9 +3,10 @@
 # Licensed under the MIT License.
 #
 
-"""Constant single-index Gather feeding a rocMLIR kernel, with rocMLIR forced on.
+"""Constant-index Gather feeding a rocMLIR kernel, with rocMLIR forced on.
 
-hip-rocmlir-pre-fusion turns the Gather into a tensor.extract_slice (plus a
+hip-rocmlir-pre-fusion turns a Gather of one constant index, or of constant
+consecutive indices, into a tensor.extract_slice (plus a
 tensor.collapse_shape for a scalar index), and the rocMLIR fusion reads that
 view inside the MatMul kernel or the standalone Add -> Neg kernel, so no
 gather kernel runs. The reference is ONNX Runtime's CPU EP running the Gather.
@@ -41,8 +42,9 @@ def _make_model(data_shape, axis, index, index_shape, consumer, dtype, seed):
     onnx_type = _ONNX_TYPE[dtype]
     norm_axis = axis % len(data_shape)
     g_shape = _gather_shape(data_shape, norm_axis, index_shape)
+    # `index` is one index, or the list of a 1-D index.
     index_init = helper.make_tensor(
-        "idx", TensorProto.INT64, index_shape, [index] * max(1, len(index_shape))
+        "idx", TensorProto.INT64, index_shape, np.atleast_1d(index).tolist()
     )
     gather = helper.make_node("Gather", ["X", "idx"], ["G"], axis=axis)
     if consumer == "matmul":
@@ -118,6 +120,12 @@ def _assert_gather_absorbed(dump_dir: Path) -> None:
         ([5, 32, 64], 0, 2, [1], "add_neg"),
         # Innermost-axis scalar index into a standalone elementwise kernel.
         ([64, 32, 2], 2, 0, [], "add_neg"),
+        # Consecutive indices on the outermost axis: a slice of three rows.
+        ([5, 32, 64], 0, [1, 2, 3], [3], "matmul"),
+        # Consecutive indices written from the end of a middle axis.
+        ([32, 6, 64], 1, [-3, -2], [2], "matmul"),
+        # Consecutive indices on the innermost axis into an elementwise kernel.
+        ([64, 32, 6], -1, [4, 5], [2], "add_neg"),
     ],
     ids=[
         "innermost_matmul",
@@ -125,6 +133,9 @@ def _assert_gather_absorbed(dump_dir: Path) -> None:
         "outer_matmul",
         "one_elem_add_neg",
         "innermost_add_neg",
+        "run_outer_matmul",
+        "neg_run_middle_matmul",
+        "run_innermost_add_neg",
     ],
 )
 def test_gather_slice_rocmlir(

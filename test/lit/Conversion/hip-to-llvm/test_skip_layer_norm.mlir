@@ -49,4 +49,33 @@ module {
     // CHECK: llvm.call @wrap_skip_layer_norm
     return
   }
+
+  // Quantized I/O: the arguments of the float entry, the type code of the
+  // codes (UINT8 = 7), the parameters of the input and the output, then
+  // those of the skip.
+  // CHECK-LABEL: llvm.func @skip_layer_norm_qdq_ui8
+  func.func @skip_layer_norm_qdq_ui8(
+      %ctx: !hip.context,
+      %input: memref<4x768xui8, 1>,
+      %skip: memref<4x768xui8, 1>,
+      %gamma: memref<768xf32, 1>,
+      %output: memref<4x768xui8, 1>) {
+    hip.skip_layer_norm(%ctx)
+        ins(%input, %skip, %gamma : memref<4x768xui8, 1>,
+            memref<4x768xui8, 1>, memref<768xf32, 1>)
+        outs(%output : memref<4x768xui8, 1>)
+        {epsilon = 9.99999974E-6 : f32,
+         qdq_input_scale = 2.000000e-02 : f32, qdq_input_zp = 128 : i64,
+         qdq_output_scale = 3.000000e-02 : f32, qdq_output_zp = 121 : i64,
+         qdq_input2_scale = 4.000000e-02 : f32, qdq_input2_zp = 100 : i64}
+    // CHECK: %[[DT:.*]] = llvm.mlir.constant(7 : i64) : i64
+    // CHECK: %[[IS:.*]] = llvm.mlir.constant(2.000000e-02 : f32) : f32
+    // CHECK: %[[IZ:.*]] = llvm.mlir.constant(128 : i64) : i64
+    // CHECK: %[[OS:.*]] = llvm.mlir.constant(3.000000e-02 : f32) : f32
+    // CHECK: %[[OZ:.*]] = llvm.mlir.constant(121 : i64) : i64
+    // CHECK: %[[KS:.*]] = llvm.mlir.constant(4.000000e-02 : f32) : f32
+    // CHECK: %[[KZ:.*]] = llvm.mlir.constant(100 : i64) : i64
+    // CHECK: llvm.call @wrap_skip_layer_norm_qdq({{.*}}, %[[DT]], %[[IS]], %[[IZ]], %[[OS]], %[[OZ]], %[[KS]], %[[KZ]])
+    return
+  }
 }

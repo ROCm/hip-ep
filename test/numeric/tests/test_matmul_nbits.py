@@ -428,7 +428,9 @@ class TestMatMulNBits:
         """Hyper-connection input_mix_weight_up: [1, S, 320] -> [1, S, 10240].
 
         K = 320 is 10 dp4a chunks, below the threads of every K-parallel
-        config, so S = 2..8 takes the column-per-thread small-K kernel.
+        config, so S = 2..7 takes the column-per-thread small-K kernel. S = 8
+        is past the dp4a row limit (HIPDNN_EP_MATMUL_DP4A_MAX_M, 7) and runs
+        on hip_matmul_nbits's WMMA tiles, hence qkv_z's atol there.
         """
         model = _make_matmul_nbits_model(
             1,
@@ -442,7 +444,8 @@ class TestMatMulNBits:
         x = rng.uniform(-1, 1, [1, seq_len, FLASH_NEXT_HC_RANK]).astype(np.float16)
 
         actual, expected = model_runner.run_sample(model, [x])
-        compare_outputs(actual, expected, atol=2e-2, rtol=1e-2, cos_threshold=0.999)
+        atol = 5e-2 if seq_len == 8 else 2e-2
+        compare_outputs(actual, expected, atol=atol, rtol=1e-2, cos_threshold=0.999)
 
     @pytest.mark.parametrize("seq_len", FLASH_NEXT_VERIFY_ROWS)
     def test_matmul_nbits_qkv_z_flash_next_shape(self, model_runner, seq_len):
@@ -469,7 +472,9 @@ class TestMatMulNBits:
         """MLP down_proj: [1, S, 640] -> [1, S, 2560].
 
         K = 640 stays on the K-parallel kernels at S = 1..4 and takes the
-        column-per-thread small-K kernel at S = 5..8.
+        column-per-thread small-K kernel at S = 5..7. S = 8 is past the dp4a
+        row limit (HIPDNN_EP_MATMUL_DP4A_MAX_M, 7) and runs on
+        hip_matmul_nbits's WMMA tiles, hence qkv_z's atol there.
         """
         model = _make_matmul_nbits_model(
             1,
@@ -483,7 +488,8 @@ class TestMatMulNBits:
         x = rng.uniform(-1, 1, [1, seq_len, FLASH_NEXT_MLP_RANK]).astype(np.float16)
 
         actual, expected = model_runner.run_sample(model, [x])
-        compare_outputs(actual, expected, atol=2e-2, rtol=1e-2, cos_threshold=0.999)
+        atol = 5e-2 if seq_len == 8 else 2e-2
+        compare_outputs(actual, expected, atol=atol, rtol=1e-2, cos_threshold=0.999)
 
     @pytest.mark.parametrize("seq_len", FLASH_NEXT_VERIFY_ROWS)
     def test_matmul_nbits_hc_down_flash_next_shape(self, model_runner, seq_len):
@@ -922,3 +928,90 @@ class TestMatMulNBits:
 
         actual, expected = model_runner.run_sample(model, [x])
         compare_outputs(actual, expected, atol=3e-1, rtol=1e-2, cos_threshold=0.9995)
+
+
+class TestMatMulNBitsSlicedOutput:
+    """MatMulNBits read only through last-axis Slices (Flash-Next qkv_z).
+
+    Groupable projections use the grouped path. Bias selects the standalone
+    fallback for static M > 1. Each slice then reads its weights through
+    row_offset. Single-row biased cases keep the original projection.
+    """
+
+    @pytest.mark.parametrize("seq_len", [1, 7, 2048])
+    @pytest.mark.parametrize("with_bias", [False, True])
+    def test_split_slices(self, model_runner, seq_len, with_bias):
+        K, N0, N1, block_size = 256, 1024, 512, 32
+        N = N0 + N1
+        n_blocks = K // block_size
+        rng = np.random.default_rng(44)
+        weight = numpy_helper.from_array(
+            rng.integers(0, 256, [N, n_blocks, block_size // 2], dtype=np.uint8),
+            name="weight_Q4",
+        )
+        scales = numpy_helper.from_array(
+            rng.uniform(-0.05, 0.05, [N, n_blocks]).astype(np.float16),
+            name="weight_scales",
+        )
+        zero_points = numpy_helper.from_array(
+            rng.integers(0, 256, [N * (n_blocks // 2)], dtype=np.uint8),
+            name="weight_zp",
+        )
+
+        def const(name, values):
+            return numpy_helper.from_array(np.array(values, dtype=np.int64), name)
+
+        inputs = ["X", "weight_Q4", "weight_scales", "weight_zp"]
+        bias_initializers = []
+        if with_bias:
+            inputs.extend(["", "bias"])
+            bias_initializers.append(
+                numpy_helper.from_array(
+                    rng.uniform(-0.1, 0.1, [N]).astype(np.float16), name="bias"
+                )
+            )
+        nodes = [
+            helper.make_node(
+                "MatMulNBits",
+                inputs,
+                ["Y"],
+                domain="com.microsoft",
+                K=K,
+                N=N,
+                bits=4,
+                block_size=block_size,
+                accuracy_level=4,
+            ),
+            helper.make_node("Slice", ["Y", "s0", "e0", "axes"], ["Q"]),
+            helper.make_node("Slice", ["Y", "s1", "e1", "axes"], ["Z"]),
+        ]
+        model = make_model_from_nodes(
+            nodes,
+            [helper.make_tensor_value_info("X", TensorProto.FLOAT16, [1, seq_len, K])],
+            [
+                helper.make_tensor_value_info(
+                    "Q", TensorProto.FLOAT16, [1, seq_len, N0]
+                ),
+                helper.make_tensor_value_info(
+                    "Z", TensorProto.FLOAT16, [1, seq_len, N1]
+                ),
+            ],
+            initializers=[
+                weight,
+                scales,
+                zero_points,
+                *bias_initializers,
+                const("s0", [0]),
+                const("e0", [N0]),
+                const("s1", [N0]),
+                const("e1", [N]),
+                const("axes", [2]),
+            ],
+            opset=21,
+            extra_opsets=[helper.make_opsetid("com.microsoft", 1)],
+        )
+        x = rng.uniform(-1, 1, [1, seq_len, K]).astype(np.float16)
+        actual, expected = model_runner.run_sample(model, [x])
+        # At 2048 rows the fp16 WMMA path differs from the reference by up to
+        # 0.04 on outputs near 10, split or not.
+        compare_outputs(actual, expected, atol=5e-2, rtol=1e-2, cos_threshold=0.999)

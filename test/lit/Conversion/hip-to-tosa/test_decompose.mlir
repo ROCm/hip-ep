@@ -135,6 +135,24 @@ func.func @softmax(%ctx: !hip.context, %x: tensor<2x8xf16>,
   return %r : tensor<2x8xf16>
 }
 
+// A log softmax: (x - max) - log(sum(exp(x - max))).
+// CHECK-LABEL: func.func @log_softmax
+// CHECK: %[[MAX:.*]] = tosa.reduce_max {{.*}}axis(1)
+// CHECK: %[[SUB:.*]] = tosa.sub %{{.*}}, %[[MAX]]
+// CHECK: %[[EXP:.*]] = tosa.exp %[[SUB]]
+// CHECK: %[[SUM:.*]] = tosa.reduce_sum %[[EXP]] {{.*}}axis(1)
+// CHECK: %[[LOG:.*]] = tosa.log %[[SUM]]
+// CHECK: tosa.sub %[[SUB]], %[[LOG]]
+// CHECK-NOT: tosa.reciprocal
+func.func @log_softmax(%ctx: !hip.context, %x: tensor<2x8xf16>,
+                       %init: tensor<2x8xf16>) -> tensor<2x8xf16>
+    attributes {rock.kernel} {
+  %r = hip.miopen.softmax(%ctx) ins(%x : tensor<2x8xf16>)
+                                 outs(%init : tensor<2x8xf16>)
+                                 {log_output = true} -> tensor<2x8xf16>
+  return %r : tensor<2x8xf16>
+}
+
 // 3D [B,S,D] softmax is over the last dim (axis = 2).
 // CHECK-LABEL: func.func @softmax_3d
 // CHECK: tosa.reduce_max %arg1 axis(2)
@@ -146,6 +164,20 @@ func.func @softmax_3d(%ctx: !hip.context, %x: tensor<2x4x8xf16>,
   %r = hip.miopen.softmax(%ctx) ins(%x : tensor<2x4x8xf16>)
                                  outs(%init : tensor<2x4x8xf16>)
                                  -> tensor<2x4x8xf16>
+  return %r : tensor<2x4x8xf16>
+}
+
+// 3D [B,S,D] softmax over a non-last axis (axis = 1) reduces along axis 1.
+// CHECK-LABEL: func.func @softmax_3d_axis1
+// CHECK: tosa.reduce_max %arg1 axis(1) {{.*}} -> tensor<2x1x8xf16>
+// CHECK: tosa.reduce_sum {{.*}}axis(1) {{.*}} -> tensor<2x1x8xf16>
+// CHECK-NOT: hip.miopen.softmax
+func.func @softmax_3d_axis1(%ctx: !hip.context, %x: tensor<2x4x8xf16>,
+                            %init: tensor<2x4x8xf16>) -> tensor<2x4x8xf16>
+    attributes {rock.kernel} {
+  %r = hip.miopen.softmax(%ctx) ins(%x : tensor<2x4x8xf16>)
+                                 outs(%init : tensor<2x4x8xf16>)
+                                 {axis = 1 : i64} -> tensor<2x4x8xf16>
   return %r : tensor<2x4x8xf16>
 }
 

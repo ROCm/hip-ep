@@ -48,7 +48,7 @@ struct NGramHashMappingOpLowering
         createI64Const(op.getNHeadPerNgram()),
         createI64Const(op.getPadId()),
         createI64Const(op.getResetOnEos()),
-        createI64Const(idsType.getElementType().getIntOrFloatBitWidth() / 8)};
+        createI64Const(getElementSizeBytes(idsType.getElementType()))};
 
     SmallVector<Type, 17> paramTypes(10, ptrType);
     paramTypes.append(7, i64Type);

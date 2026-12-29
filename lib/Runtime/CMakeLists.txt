@@ -170,6 +170,9 @@ macro(compile_to_bitcode SOURCE_FILE OUTPUT_BC)
     if(HIP_EP_RING_ENABLED)
         list(APPEND COMPILE_FLAGS "-DHIP_EP_RING_ENABLED=${HIP_EP_RING_ENABLED}")
     endif()
+    if(HIP_EP_KV_PARETO_ENABLED)
+        list(APPEND COMPILE_FLAGS "-DHIP_EP_KV_PARETO_ENABLED=${HIP_EP_KV_PARETO_ENABLED}")
+    endif()
 
     # PIC is required when this bitcode is later linked into the per-model
     # shared library on Linux (ELF .so). Without -fPIC the IR omits dso_local
@@ -216,6 +219,9 @@ macro(compile_to_bitcode SOURCE_FILE OUTPUT_BC)
     set(IMPL_DEPS "")
     if(NOT BUILD_MOCK_RUNTIME)
         list(APPEND COMPILE_FLAGS "-DHIPDNN_EP_REAL_RUNTIME=1")
+        if(HIPDNN_EP_BUILD_GGML)
+            list(APPEND COMPILE_FLAGS "-DHIPDNN_EP_BUILD_GGML=1")
+        endif()
         list(APPEND COMPILE_FLAGS "-I" "${CMAKE_CURRENT_SOURCE_DIR}/real")
 
         # Add custom_kernels include directory
@@ -237,10 +243,19 @@ macro(compile_to_bitcode SOURCE_FILE OUTPUT_BC)
         list(APPEND IMPL_DEPS
             ${CMAKE_CURRENT_SOURCE_DIR}/real/runtime_types.h
             ${CMAKE_CURRENT_SOURCE_DIR}/real/cache_utils.h
+            ${CMAKE_CURRENT_SOURCE_DIR}/real/gqa_fused.h
             ${CMAKE_SOURCE_DIR}/lib/Runtime/Kernels/hip/autotune/gqa/gqa_autotune.h
             ${CMAKE_CURRENT_SOURCE_DIR}/real/zp_unpack_cache.h
+            ${CMAKE_CURRENT_SOURCE_DIR}/real/qmoe_expert_cache.h
+            ${CMAKE_CURRENT_SOURCE_DIR}/real/qmoe_lcnu.h
+            ${CMAKE_CURRENT_SOURCE_DIR}/real/qmoe_class_lru.h
+            ${CMAKE_SOURCE_DIR}/include/hip/token_major_gqa_abi.h
             ${CMAKE_CURRENT_SOURCE_DIR}/real/kquant_contract.h
+            ${HIP_EP_RUNTIME_COMPONENT_DEPENDS}
             ${CMAKE_SOURCE_DIR}/include/hip/kquant_abi.h
+            ${CMAKE_SOURCE_DIR}/include/hip/row_program_abi.h
+            ${CMAKE_SOURCE_DIR}/include/hip/moe_route_abi.h
+            ${CMAKE_SOURCE_DIR}/lib/Runtime/Kernels/include/hipblaslt_gemm_lut.h
             ${CMAKE_SOURCE_DIR}/lib/Runtime/Kernels/include/hip_custom_kernels.h)
     else()
         list(APPEND COMPILE_FLAGS "-I" "${CMAKE_CURRENT_SOURCE_DIR}/mock")
@@ -266,14 +281,27 @@ macro(compile_to_bitcode SOURCE_FILE OUTPUT_BC)
                 $<$<NOT:$<CONFIG:Debug>>:-D_ITERATOR_DEBUG_LEVEL=0>
                 $<$<NOT:$<CONFIG:Debug>>:-O2>
                 ${COMPILE_FLAGS}
+                # The depfile lists every header the source includes, so an
+                # edit to any of them rebuilds this module. DEPENDS below
+                # stays for the generated header and first builds.
+                -MMD -MF ${CMAKE_CURRENT_BINARY_DIR}/${OUTPUT_BC}.d
+                -MT ${CMAKE_CURRENT_BINARY_DIR}/${OUTPUT_BC}
                 ${CMAKE_CURRENT_SOURCE_DIR}/${SOURCE_FILE}
                 -o ${CMAKE_CURRENT_BINARY_DIR}/${OUTPUT_BC}
+        DEPFILE ${CMAKE_CURRENT_BINARY_DIR}/${OUTPUT_BC}.d
         DEPENDS ${SOURCE_FILE}
                 ${CMAKE_CURRENT_SOURCE_DIR}/hipdnn_ep_runtime.h
+                ${CMAKE_CURRENT_SOURCE_DIR}/hipdnn_ep_errors.h
+                ${CMAKE_SOURCE_DIR}/include/hip/artifact_abi.h
                 ${CMAKE_SOURCE_DIR}/include/hip/datatype_abi.h
+                ${CMAKE_SOURCE_DIR}/include/hip/qmoe_abi.h
+                ${CMAKE_SOURCE_DIR}/include/hip/bitwise_abi.h
+                ${CMAKE_SOURCE_DIR}/include/hip/elementwise_abi.h
                 ${CMAKE_SOURCE_DIR}/include/hip/init_config_abi.h
                 ${CMAKE_CURRENT_SOURCE_DIR}/runtime_state_internal.h
                 ${CMAKE_CURRENT_SOURCE_DIR}/transient_arena.h
+                ${CMAKE_CURRENT_SOURCE_DIR}/residency_budget.h
+                ${CMAKE_CURRENT_SOURCE_DIR}/oom_retry.h
                 ${CMAKE_CURRENT_SOURCE_DIR}/op_state.h
                 ${CMAKE_CURRENT_SOURCE_DIR}/op_profile.h
                 ${CMAKE_CURRENT_SOURCE_DIR}/chrome_trace.h
@@ -313,6 +341,15 @@ if(NOT BUILD_MOCK_RUNTIME)
     compile_to_bitcode(real/power.cpp runtime_power.bc)
     compile_to_bitcode(real/matmul.cpp runtime_matmul.bc)
     compile_to_bitcode(real/rocmlir.cpp runtime_rocmlir.bc)
+    # Compiler backends' runtime sources (HIP_EP_RUNTIME_COMPONENTS,
+    # lib/CMakeLists.txt).
+    set(_runtime_component_modules "")
+    foreach(_component IN LISTS HIP_EP_RUNTIME_COMPONENTS)
+        get_filename_component(_component_name "${_component}" NAME_WE)
+        compile_to_bitcode(${_component} runtime_${_component_name}.bc)
+        list(APPEND _runtime_component_modules
+            ${CMAKE_CURRENT_BINARY_DIR}/runtime_${_component_name}.bc)
+    endforeach()
     compile_to_bitcode(real/activation.cpp runtime_activation.bc)
     compile_to_bitcode(real/trilu.cpp runtime_trilu.bc)
     compile_to_bitcode(real/bias_gelu.cpp runtime_bias_gelu.bc)
@@ -326,6 +363,7 @@ if(NOT BUILD_MOCK_RUNTIME)
     compile_to_bitcode(real/rotary_embedding.cpp runtime_rotary_embedding.bc)
     compile_to_bitcode(real/gqa.cpp runtime_gqa.bc)
     compile_to_bitcode(real/paged_attention.cpp runtime_paged_attention.bc)
+    compile_to_bitcode(real/mla.cpp runtime_mla.bc)
     compile_to_bitcode(real/cast.cpp runtime_cast.bc)
     compile_to_bitcode(real/range.cpp runtime_range.bc)
     compile_to_bitcode(real/gather.cpp runtime_gather.bc)
@@ -339,12 +377,15 @@ if(NOT BUILD_MOCK_RUNTIME)
     compile_to_bitcode(real/ngram_hash_mapping.cpp runtime_ngram_hash_mapping.bc)
     compile_to_bitcode(real/reduce_sum.cpp runtime_reduce_sum.bc)
     compile_to_bitcode(real/reduce_mean.cpp runtime_reduce_mean.bc)
+    compile_to_bitcode(real/reduce_qdq.cpp runtime_reduce_qdq.bc)
     compile_to_bitcode(real/reduce_l2.cpp runtime_reduce_l2.bc)
     compile_to_bitcode(real/reduce_max.cpp runtime_reduce_max.bc)
     compile_to_bitcode(real/reduce_min.cpp runtime_reduce_min.bc)
     compile_to_bitcode(real/matmul_nbits.cpp runtime_matmul_nbits.bc)
     compile_to_bitcode(real/dequant_bnb4.cpp runtime_dequant_bnb4.bc)
     compile_to_bitcode(real/qmoe.cpp runtime_qmoe.bc)
+    compile_to_bitcode(real/qmoe_expert_cache.cpp runtime_qmoe_expert_cache.bc)
+    compile_to_bitcode(real/kv_mirror.cpp runtime_kv_mirror.bc)
     compile_to_bitcode(real/qmoe_amd.cpp runtime_qmoe_amd.bc)
     compile_to_bitcode(real/gather_block_quantized.cpp runtime_gather_block_quantized.bc)
     compile_to_bitcode(real/qdq.cpp runtime_qdq.bc)
@@ -352,6 +393,7 @@ if(NOT BUILD_MOCK_RUNTIME)
     compile_to_bitcode(real/test_hip_from_dll.cpp test_hip_from_dll.bc)
     compile_to_bitcode(real/gemm.cpp runtime_gemm.bc)
     compile_to_bitcode(real/where.cpp runtime_where.bc)
+    compile_to_bitcode(real/bitwise.cpp runtime_bitwise.bc)
     compile_to_bitcode(real/equal.cpp runtime_equal.bc)
     compile_to_bitcode(real/or.cpp runtime_or.bc)
     compile_to_bitcode(real/and.cpp runtime_and.bc)
@@ -362,6 +404,10 @@ if(NOT BUILD_MOCK_RUNTIME)
                        runtime_dynamic_sparse_attention.bc)
     compile_to_bitcode(real/sparse_attention_indexer.cpp
                        runtime_sparse_attention_indexer.bc)
+    compile_to_bitcode(real/packed_sparse_attention_indexer.cpp
+                       runtime_packed_sparse_attention_indexer.bc)
+    compile_to_bitcode(real/sparse_paged_attention.cpp
+                       runtime_sparse_paged_attention.bc)
     compile_to_bitcode(real/transpose.cpp runtime_transpose.bc)
     compile_to_bitcode(real/abs.cpp runtime_abs.bc)
     compile_to_bitcode(real/neg.cpp runtime_neg.bc)
@@ -396,12 +442,15 @@ if(NOT BUILD_MOCK_RUNTIME)
     compile_to_bitcode(real/size.cpp runtime_size.bc)
     compile_to_bitcode(real/pool.cpp runtime_pool.bc)
     compile_to_bitcode(real/conv.cpp runtime_conv.bc)
+    compile_to_bitcode(real/winograd_conv.cpp runtime_winograd_conv.bc)
     compile_to_bitcode(real/conv_transpose.cpp runtime_conv_transpose.bc)
     compile_to_bitcode(real/resize.cpp runtime_resize.bc)
     compile_to_bitcode(real/grid_sample.cpp runtime_grid_sample.bc)
     compile_to_bitcode(real/roi_align.cpp runtime_roi_align.bc)
     compile_to_bitcode(real/global_pool.cpp runtime_global_pool.bc)
     compile_to_bitcode(real/qelementwise.cpp runtime_qelementwise.bc)
+    compile_to_bitcode(real/reduce_product.cpp runtime_reduce_product.bc)
+    compile_to_bitcode(real/sinkhorn_norm.cpp runtime_sinkhorn_norm.bc)
     compile_to_bitcode(real/qmatmul.cpp runtime_qmatmul.bc)
     compile_to_bitcode(real/qgemm.cpp runtime_qgemm.bc)
     compile_to_bitcode(real/qconv.cpp runtime_qconv.bc)
@@ -426,6 +475,7 @@ if(NOT BUILD_MOCK_RUNTIME)
         ${CMAKE_CURRENT_BINARY_DIR}/runtime_power.bc
         ${CMAKE_CURRENT_BINARY_DIR}/runtime_matmul.bc
         ${CMAKE_CURRENT_BINARY_DIR}/runtime_rocmlir.bc
+        ${_runtime_component_modules}
         ${CMAKE_CURRENT_BINARY_DIR}/runtime_activation.bc
         ${CMAKE_CURRENT_BINARY_DIR}/runtime_trilu.bc
         ${CMAKE_CURRENT_BINARY_DIR}/runtime_bias_gelu.bc
@@ -439,6 +489,7 @@ if(NOT BUILD_MOCK_RUNTIME)
         ${CMAKE_CURRENT_BINARY_DIR}/runtime_rotary_embedding.bc
         ${CMAKE_CURRENT_BINARY_DIR}/runtime_gqa.bc
         ${CMAKE_CURRENT_BINARY_DIR}/runtime_paged_attention.bc
+        ${CMAKE_CURRENT_BINARY_DIR}/runtime_mla.bc
         ${CMAKE_CURRENT_BINARY_DIR}/runtime_cast.bc
         ${CMAKE_CURRENT_BINARY_DIR}/runtime_range.bc
         ${CMAKE_CURRENT_BINARY_DIR}/runtime_gather.bc
@@ -452,17 +503,21 @@ if(NOT BUILD_MOCK_RUNTIME)
         ${CMAKE_CURRENT_BINARY_DIR}/runtime_ngram_hash_mapping.bc
         ${CMAKE_CURRENT_BINARY_DIR}/runtime_reduce_sum.bc
         ${CMAKE_CURRENT_BINARY_DIR}/runtime_reduce_mean.bc
+        ${CMAKE_CURRENT_BINARY_DIR}/runtime_reduce_qdq.bc
         ${CMAKE_CURRENT_BINARY_DIR}/runtime_reduce_l2.bc
         ${CMAKE_CURRENT_BINARY_DIR}/runtime_reduce_max.bc
         ${CMAKE_CURRENT_BINARY_DIR}/runtime_reduce_min.bc
         ${CMAKE_CURRENT_BINARY_DIR}/runtime_matmul_nbits.bc
         ${CMAKE_CURRENT_BINARY_DIR}/runtime_dequant_bnb4.bc
         ${CMAKE_CURRENT_BINARY_DIR}/runtime_qmoe.bc
+        ${CMAKE_CURRENT_BINARY_DIR}/runtime_qmoe_expert_cache.bc
+        ${CMAKE_CURRENT_BINARY_DIR}/runtime_kv_mirror.bc
         ${CMAKE_CURRENT_BINARY_DIR}/runtime_qmoe_amd.bc
         ${CMAKE_CURRENT_BINARY_DIR}/runtime_causal_conv_with_state.bc
         ${CMAKE_CURRENT_BINARY_DIR}/test_hip_from_dll.bc
         ${CMAKE_CURRENT_BINARY_DIR}/runtime_gemm.bc
         ${CMAKE_CURRENT_BINARY_DIR}/runtime_where.bc
+        ${CMAKE_CURRENT_BINARY_DIR}/runtime_bitwise.bc
         ${CMAKE_CURRENT_BINARY_DIR}/runtime_equal.bc
         ${CMAKE_CURRENT_BINARY_DIR}/runtime_or.bc
         ${CMAKE_CURRENT_BINARY_DIR}/runtime_and.bc
@@ -471,6 +526,8 @@ if(NOT BUILD_MOCK_RUNTIME)
         ${CMAKE_CURRENT_BINARY_DIR}/runtime_gated_delta_net.bc
         ${CMAKE_CURRENT_BINARY_DIR}/runtime_dynamic_sparse_attention.bc
         ${CMAKE_CURRENT_BINARY_DIR}/runtime_sparse_attention_indexer.bc
+        ${CMAKE_CURRENT_BINARY_DIR}/runtime_packed_sparse_attention_indexer.bc
+        ${CMAKE_CURRENT_BINARY_DIR}/runtime_sparse_paged_attention.bc
         ${CMAKE_CURRENT_BINARY_DIR}/runtime_transpose.bc
         ${CMAKE_CURRENT_BINARY_DIR}/runtime_abs.bc
         ${CMAKE_CURRENT_BINARY_DIR}/runtime_neg.bc
@@ -505,6 +562,7 @@ if(NOT BUILD_MOCK_RUNTIME)
         ${CMAKE_CURRENT_BINARY_DIR}/runtime_size.bc
         ${CMAKE_CURRENT_BINARY_DIR}/runtime_pool.bc
         ${CMAKE_CURRENT_BINARY_DIR}/runtime_conv.bc
+        ${CMAKE_CURRENT_BINARY_DIR}/runtime_winograd_conv.bc
         ${CMAKE_CURRENT_BINARY_DIR}/runtime_conv_transpose.bc
         ${CMAKE_CURRENT_BINARY_DIR}/runtime_resize.bc
         ${CMAKE_CURRENT_BINARY_DIR}/runtime_grid_sample.bc
@@ -513,6 +571,8 @@ if(NOT BUILD_MOCK_RUNTIME)
         ${CMAKE_CURRENT_BINARY_DIR}/runtime_gather_block_quantized.bc
         ${CMAKE_CURRENT_BINARY_DIR}/runtime_qdq.bc
         ${CMAKE_CURRENT_BINARY_DIR}/runtime_qelementwise.bc
+        ${CMAKE_CURRENT_BINARY_DIR}/runtime_reduce_product.bc
+        ${CMAKE_CURRENT_BINARY_DIR}/runtime_sinkhorn_norm.bc
         ${CMAKE_CURRENT_BINARY_DIR}/runtime_qmatmul.bc
         ${CMAKE_CURRENT_BINARY_DIR}/runtime_qgemm.bc
         ${CMAKE_CURRENT_BINARY_DIR}/runtime_qconv.bc
@@ -525,9 +585,25 @@ if(NOT BUILD_MOCK_RUNTIME)
     if(HIPDNN_EP_BUILD_GGML)
         compile_to_bitcode(real/kquant.cpp runtime_kquant.bc)
         compile_to_bitcode(real/token_major_gqa.cpp runtime_token_major_gqa.bc)
+        compile_to_bitcode(real/gated_delta_net_ggml.cpp
+                           runtime_gated_delta_net_ggml.bc)
+        compile_to_bitcode(real/ssm_scan.cpp runtime_ssm_scan.bc)
+        compile_to_bitcode(real/ssm_conv_ggml.cpp runtime_ssm_conv_ggml.bc)
+        compile_to_bitcode(real/sparse_attention.cpp
+                           runtime_sparse_attention.bc)
+        compile_to_bitcode(real/set_rows.cpp runtime_set_rows.bc)
+        compile_to_bitcode(real/moe_route.cpp runtime_moe_route.bc)
+        compile_to_bitcode(real/strided_gather.cpp runtime_strided_gather.bc)
         list(APPEND RUNTIME_BC_MODULES
+            ${CMAKE_CURRENT_BINARY_DIR}/runtime_sparse_attention.bc
+            ${CMAKE_CURRENT_BINARY_DIR}/runtime_set_rows.bc
             ${CMAKE_CURRENT_BINARY_DIR}/runtime_kquant.bc
-            ${CMAKE_CURRENT_BINARY_DIR}/runtime_token_major_gqa.bc)
+            ${CMAKE_CURRENT_BINARY_DIR}/runtime_token_major_gqa.bc
+            ${CMAKE_CURRENT_BINARY_DIR}/runtime_gated_delta_net_ggml.bc
+            ${CMAKE_CURRENT_BINARY_DIR}/runtime_ssm_scan.bc
+            ${CMAKE_CURRENT_BINARY_DIR}/runtime_moe_route.bc
+            ${CMAKE_CURRENT_BINARY_DIR}/runtime_strided_gather.bc
+            ${CMAKE_CURRENT_BINARY_DIR}/runtime_ssm_conv_ggml.bc)
     endif()
     # Vendor-symbol stubs (see the compile_to_bitcode above) join runtime.bc only
     # when the vendor BLAS/DNN backends are disabled.
@@ -605,7 +681,8 @@ add_custom_target(RuntimeBitcode DEPENDS HipRuntime)
 # calls exported shim functions, while this native library dynamically resolves
 # ROCTx only when requested. Keeping both shims in one archive means the
 # existing JIT host and native-model link paths need no additional library.
-add_library(hipdnn-ep-tls STATIC tls_stream.cpp roctx_shim.cpp)
+add_library(hipdnn-ep-tls STATIC tls_stream.cpp roctx_shim.cpp
+    residency_budget.cpp qmoe_cache_registry.cpp)
 set_target_properties(hipdnn-ep-tls PROPERTIES POSITION_INDEPENDENT_CODE ON)
 target_include_directories(hipdnn-ep-tls PUBLIC
     ${CMAKE_CURRENT_SOURCE_DIR}
@@ -614,6 +691,12 @@ target_include_directories(hipdnn-ep-tls PUBLIC
 # entry points. JIT resolves these by address; native model DLLs link their
 # own copy of this lib.
 target_compile_definitions(hipdnn-ep-tls PRIVATE HIPDNN_EP_RT_NO_EXPORT)
+# morphizen is configured first. Its HIP allocator releases expert caches
+# through the registry when hipMalloc runs out of memory.
+if(TARGET ort-bridge)
+  target_link_libraries(ort-bridge PRIVATE hipdnn-ep-tls)
+  target_compile_definitions(ort-bridge PRIVATE MORPHIZEN_QMOE_CACHE_REGISTRY=1)
+endif()
 
 # Install the static shim lib so NATIVE model DLLs can link it on a deploy
 # host that only has the packaged tree (no build dir). CompilerDriver bakes the

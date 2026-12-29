@@ -251,18 +251,7 @@ class TestMatMulNBitsGroup:
         "seq_len,ns",
         [
             pytest.param(1, (1, 512, 640, 640), id="four-1"),
-            pytest.param(
-                7,
-                (1, 512, 640, 640),
-                id="four-7",
-                # Strict, so it fails once the dp4a small-M fix (#1606) lands
-                # and this mark can go.
-                marks=pytest.mark.xfail(
-                    strict=True,
-                    reason="hip.matmul_nbits itself is wrong for N=1 at M=5..7, "
-                    "grouped or not; fixed by #1606",
-                ),
-            ),
+            pytest.param(7, (1, 512, 640, 640), id="four-7"),
             pytest.param(1, (640, 6144, 7168), id="three-1"),
             pytest.param(7, (640, 6144, 7168), id="three-7"),
             pytest.param(1, (96, 16384), id="two-1"),
@@ -319,7 +308,7 @@ class TestMatMulNBitsGroup:
         for g, u in zip(grouped, ungrouped):
             np.testing.assert_array_equal(g, u)
 
-    @pytest.mark.parametrize("seq_len", [1, 7])
+    @pytest.mark.parametrize("seq_len", [1, 7, 64])
     @pytest.mark.parametrize(
         "K,splits,asym",
         [
@@ -342,7 +331,8 @@ class TestMatMulNBitsGroup:
         member per piece, each reading its rows of the shared weight. K=480 has
         15 blocks, so each packed zero-point row carries a padding nibble. K=96
         has 3 blocks, so the second piece of a (5, 7) split starts 15 fp16
-        scales in, an odd element offset."""
+        scales in, an odd element offset. At 64 rows a symmetric piece under 16
+        columns runs together with its neighbour and is copied out."""
         rng = np.random.default_rng(17)
         nodes, inits, outs = [], [], []
         for i, pieces in enumerate(splits):

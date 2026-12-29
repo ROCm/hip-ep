@@ -66,7 +66,9 @@ module {
   }
 
   // CHECK-LABEL: llvm.func @test_qmoe_amd
-  // CHECK: llvm.call @wrap_qmoe_amd({{.*}}) :
+  // CHECK: %[[AMD_RELU2:[0-9]+]] = llvm.mlir.constant(0 : i64)
+  // CHECK: %[[AMD_SIGMOID:[0-9]+]] = llvm.mlir.constant(0 : i64)
+  // CHECK: llvm.call @wrap_qmoe_amd({{.*}}, %[[AMD_RELU2]], %[[AMD_SIGMOID]], {{[^,]+}}) :
   // CHECK-SAME: (!llvm.ptr, !llvm.ptr, !llvm.ptr, !llvm.ptr, !llvm.ptr, !llvm.ptr, !llvm.ptr, !llvm.ptr, !llvm.ptr,
   // CHECK-SAME:  !llvm.ptr, !llvm.ptr, !llvm.ptr, !llvm.ptr, !llvm.ptr, !llvm.ptr, !llvm.ptr, !llvm.ptr,
   // CHECK-SAME:  i64, i64, i64, i64, i64, i64, i64, i64, i64, i64, i64, f32, i64, i64, i64) -> i32

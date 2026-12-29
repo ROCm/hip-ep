@@ -95,6 +95,65 @@ func.func @where_i8_predicate(%ctx: !hip.context,
   return %r : tensor<1x2x60x60xf32>
 }
 
+// A ui8 condition computed inside the kernel (here a float mask cast to BOOL)
+// is not a kernel argument, so the fusion does not view it as i8 and it reaches
+// this pass as ui8. The zero compare that feeds the select is the only op
+// that depends on the type, and equality does not depend on signedness, so the
+// kernel is still relabeled to signless: rocMLIR lowers the unsigned_cast to an
+// i8 conversion instead of rejecting a ui8 result type.
+// CHECK-LABEL: func.func @where_ui8_cast_condition
+// CHECK-SAME: (%{{.*}}: tensor<1x1x4x4xf32>, %{{.*}}: tensor<1x1x4x4xf32>) -> tensor<1x1x4x4xf32>
+// CHECK: tosa.custom {{.*}}operator_name("unsigned_cast"){{.*}}-> tensor<1x1x4x4xi8>
+// CHECK: tosa.equal {{.*}} : (tensor<1x1x4x4xi8>, tensor<1x1x4x4xi8>) -> tensor<1x1x4x4xi1>
+// CHECK: tosa.bitwise_xor
+// CHECK: tosa.select
+// CHECK-NOT: ui8
+func.func @where_ui8_cast_condition(%mask: tensor<1x1x4x4xf32>,
+                                    %y: tensor<1x1x4x4xf32>)
+    -> tensor<1x1x4x4xf32> attributes {rock.kernel} {
+  %ctx = ub.poison : !hip.context
+  %x = hip.constant {value = dense<-1.0e+9> : tensor<f32>} : tensor<f32>
+  %cinit = tensor.empty() : tensor<1x1x4x4xui8>
+  %cond = hip.cast(%ctx) ins(%mask : tensor<1x1x4x4xf32>)
+                         outs(%cinit : tensor<1x1x4x4xui8>) {to = 9 : i64}
+                         : tensor<1x1x4x4xui8>
+  %init = tensor.empty() : tensor<1x1x4x4xf32>
+  %r = hip.where(%ctx) ins(%cond, %x, %y :
+      tensor<1x1x4x4xui8>, tensor<f32>, tensor<1x1x4x4xf32>)
+      outs(%init : tensor<1x1x4x4xf32>) : tensor<1x1x4x4xf32>
+  return %r : tensor<1x1x4x4xf32>
+}
+
+// Equality being neutral must not hide an op that does depend on signedness. A
+// 32-bit unsigned max stays a plain tosa.maximum, so a kernel that also has the
+// ui8 Where condition above keeps all of its unsigned types.
+// CHECK-LABEL: func.func @equal_does_not_hide_unsigned_max
+// CHECK-SAME: (%{{.*}}: tensor<1x1x4x4xf32>, %{{.*}}: tensor<4xui32>, %{{.*}}: tensor<4xui32>)
+// CHECK: tosa.custom {{.*}}operator_name("unsigned_cast"){{.*}}-> tensor<1x1x4x4xui8>
+// CHECK: tosa.equal {{.*}} : (tensor<1x1x4x4xui8>, tensor<1x1x4x4xui8>) -> tensor<1x1x4x4xi1>
+// CHECK: tosa.maximum {{.*}} -> tensor<4xui32>
+func.func @equal_does_not_hide_unsigned_max(%mask: tensor<1x1x4x4xf32>,
+                                            %a: tensor<4xui32>,
+                                            %b: tensor<4xui32>)
+    -> (tensor<1x1x4x4xf32>, tensor<4xui32>) attributes {rock.kernel} {
+  %ctx = ub.poison : !hip.context
+  %x = hip.constant {value = dense<-1.0e+9> : tensor<f32>} : tensor<f32>
+  %y = hip.constant {value = dense<0.0> : tensor<1x1x4x4xf32>}
+         : tensor<1x1x4x4xf32>
+  %cinit = tensor.empty() : tensor<1x1x4x4xui8>
+  %cond = hip.cast(%ctx) ins(%mask : tensor<1x1x4x4xf32>)
+                         outs(%cinit : tensor<1x1x4x4xui8>) {to = 9 : i64}
+                         : tensor<1x1x4x4xui8>
+  %winit = tensor.empty() : tensor<1x1x4x4xf32>
+  %w = hip.where(%ctx) ins(%cond, %x, %y :
+      tensor<1x1x4x4xui8>, tensor<f32>, tensor<1x1x4x4xf32>)
+      outs(%winit : tensor<1x1x4x4xf32>) : tensor<1x1x4x4xf32>
+  %minit = tensor.empty() : tensor<4xui32>
+  %m = hip.max(%ctx) ins(%a, %b : tensor<4xui32>, tensor<4xui32>)
+         outs(%minit : tensor<4xui32>) : tensor<4xui32>
+  return %w, %m : tensor<1x1x4x4xf32>, tensor<4xui32>
+}
+
 // -----
 
 func.func @dynamic_shape(%ctx: !hip.context, %cond: tensor<?x8xi1>,

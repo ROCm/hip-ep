@@ -1,0 +1,52 @@
+// Copyright (C) 2026 Advanced Micro Devices, Inc. All rights reserved.
+// Licensed under the MIT License.
+
+// Compute independent rows using F16 operands, F32 accumulation and F16 stores.
+// A known single row can link this command without any matrix instruction.
+// The mixed command also calls it for the rows assigned to decode by its schedule.
+template.decl @hip.packed.f16.row_preference(%format: index, %n: index, %k: index, %m: index) -> (i1, i1, index)
+func.decl pure @hip_matmul_f16_paired_rows(%format: index, %n: index) -> (i1)
+kernel.decl @packed_matmul_rows_f16(%m: index, %n: index) launch(
+    %format: index, %n: index, %k: index, %block_elements: index,
+    %block_bytes: index, %packed_size: index, %table_size: index,
+    %reassociate: index, %half_operands: index,
+    %a: buffer, %b: view<[%packed_size]xi8>,
+    %tables: view<[%table_size]xi8>, %y: buffer)
+kernel.decl @packed_matmul_rows_f16_pair(%m: index, %n: index) launch(
+    %format: index, %n: index, %k: index, %block_elements: index,
+    %block_bytes: index, %packed_size: index, %table_size: index,
+    %a: buffer, %b: view<[%packed_size]xi8>,
+    %tables: view<[%table_size]xi8>, %y: buffer)
+
+// The processor's preferences decide whether two columns per wave are the
+// default; a schedule entry can request the other kernel for its rows.
+command.def public @packed_matmul_f16_rows(%format: index, %n: index, %k: index,
+    %block_elements: index, %block_bytes: index, %packed_size: index,
+    %table_size: index, %m: index) launch(
+    %parameters: buffer, %a: buffer, %b_root: buffer, %y: buffer) {
+  %origin = index.constant 0 : offset
+  %b = buffer.view %b_root[%origin] : buffer -> view<[%packed_size]xi8>
+  %tables = command.parameter %parameters, "data/codebooks.bin" : view<[%table_size]xi8>
+  %one = index.constant 1 : index
+  %use_pair = func.call pure @hip_matmul_f16_paired_rows(%format, %n) : (index, index) -> (i1)
+  %has_single, %has_pair, %preference = template.apply<@hip.packed.f16.row_preference>(%format, %n, %k, %m) : (index, index, index, index) -> (i1, i1, index)
+  %true = scalar.constant true : i1
+  %use_single = scalar.xori %use_pair, %true : i1
+  %keep_pair = scalar.ori %use_pair, %has_pair : i1
+  %keep_single = scalar.ori %use_single, %has_single : i1
+  %zero = index.constant 0 : index
+  %two = index.constant 2 : index
+  %alternative = scf.select %use_pair, %one, %two : index
+  %change = index.cmp eq, %preference, %alternative : index
+  %default_m = scf.select %change, %zero, %m : index
+  %alternate_m = scf.select %change, %m, %zero : index
+  scf.if %keep_pair {
+    %paired_m = scf.select %use_pair, %default_m, %alternate_m : index
+    kernel.launch @packed_matmul_rows_f16_pair[%paired_m, %n](%format, %n, %k, %block_elements, %block_bytes, %packed_size, %table_size, %a, %b, %tables, %y) : [index, index](index, index, index, index, index, index, index, buffer, view<[%packed_size]xi8>, view<[%table_size]xi8>, buffer)
+  }
+  scf.if %keep_single {
+    %single_m = scf.select %use_pair, %alternate_m, %default_m : index
+    kernel.launch @packed_matmul_rows_f16[%single_m, %n](%format, %n, %k, %block_elements, %block_bytes, %packed_size, %table_size, %one, %one, %a, %b, %tables, %y) : [index, index](index, index, index, index, index, index, index, index, index, buffer, view<[%packed_size]xi8>, view<[%table_size]xi8>, buffer)
+  }
+  command.return
+}

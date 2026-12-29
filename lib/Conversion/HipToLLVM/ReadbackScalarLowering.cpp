@@ -5,13 +5,16 @@
 
 #include "HipToLLVMUtils.h"
 
+#include "mlir/Interfaces/FunctionInterfaces.h"
+#include "llvm/Support/MathExtras.h"
+
 namespace mlir {
 namespace hip {
 namespace {
 
 // hip.readback_scalar(ctx, scalar : memref<T>) : T
 //   -> %slot = llvm.alloca : !llvm.ptr                        // host scalar
-//   slot
+//   slot, in the function's entry block
 //      llvm.call @hipdnn_ep_readback_scalar(state, %slot,     // D2H + stream
 //                                           scalar_ptr, nbytes)//   sync
 //      %v = llvm.load %slot : T                               // host value
@@ -86,12 +89,23 @@ struct ReadbackScalarOpLowering
     if (!scalarPtr)
       return rewriter.notifyMatchFailure(op, "failed to compute scalar ptr");
 
-    // Host stack slot for the read-back value.
-    Value one = LLVM::ConstantOp::create(rewriter, loc, i64Type,
-                                         rewriter.getI64IntegerAttr(1));
-    Value hostSlot =
-        LLVM::AllocaOp::create(rewriter, loc, ptrType, slotType, one,
-                               /*alignment=*/static_cast<unsigned>(numBytes));
+    // Host stack slot for the read-back value. Align it like the element's
+    // ABI: the byte count of a padded type such as i48 is not a power of two.
+    // The slot lives in the function's entry block: an alloca at the readback
+    // would grow the stack on every iteration of an enclosing loop.
+    auto func = op->getParentOfType<FunctionOpInterface>();
+    if (!func || func.getFunctionBody().empty())
+      return rewriter.notifyMatchFailure(op, "readback outside a function");
+    unsigned alignment = static_cast<unsigned>(llvm::PowerOf2Ceil(numBytes));
+    Value hostSlot;
+    {
+      OpBuilder::InsertionGuard guard(rewriter);
+      rewriter.setInsertionPointToStart(&func.getFunctionBody().front());
+      Value one = LLVM::ConstantOp::create(rewriter, loc, i64Type,
+                                           rewriter.getI64IntegerAttr(1));
+      hostSlot = LLVM::AllocaOp::create(rewriter, loc, ptrType, slotType, one,
+                                        alignment);
+    }
 
     // void hipdnn_ep_readback_scalar(RuntimeState*, void* host_dst,
     //                                const void* device_scalar, int64_t nbytes)
@@ -114,12 +128,41 @@ struct ReadbackScalarOpLowering
   }
 };
 
+// hip.stream_wait(ctx)
+//   -> %stream = llvm.call @hipdnn_ep_state_get_stream(state)
+//      llvm.call @wrap_hipStreamSynchronize(%stream)
+struct StreamWaitOpLowering : public ConvertOpToLLVMPattern<StreamWaitOp> {
+  using ConvertOpToLLVMPattern<StreamWaitOp>::ConvertOpToLLVMPattern;
+
+  LogicalResult
+  matchAndRewrite(StreamWaitOp op, OpAdaptor adaptor,
+                  ConversionPatternRewriter &rewriter) const override {
+    Location loc = op.getLoc();
+    ModuleOp module = op->getParentOfType<ModuleOp>();
+    Type ptrType = getPtrType();
+    FailureOr<LLVM::LLVMFuncOp> getStream = LLVM::lookupOrCreateFn(
+        rewriter, module, kHipStateGetStream, {ptrType}, ptrType);
+    FailureOr<LLVM::LLVMFuncOp> sync =
+        LLVM::lookupOrCreateFn(rewriter, module, kHipStreamSynchronize,
+                               {ptrType}, rewriter.getI32Type());
+    if (failed(getStream) || failed(sync))
+      return failure();
+    Value stream = LLVM::CallOp::create(rewriter, loc, *getStream,
+                                        ValueRange{adaptor.getCtx()})
+                       .getResult();
+    LLVM::CallOp::create(rewriter, loc, *sync, ValueRange{stream});
+    rewriter.eraseOp(op);
+    return success();
+  }
+};
+
 } // namespace
 
 void populateReadbackScalarLoweringPatterns(
     const LLVMTypeConverter &converter, RewritePatternSet &patterns,
     const DenseMap<Operation *, Value> &hostScalars) {
   patterns.add<ReadbackScalarOpLowering>(converter, hostScalars);
+  patterns.add<StreamWaitOpLowering>(converter);
 }
 
 } // namespace hip

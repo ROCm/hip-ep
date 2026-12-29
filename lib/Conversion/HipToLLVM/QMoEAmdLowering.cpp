@@ -4,6 +4,7 @@
  */
 
 #include "HipToLLVMUtils.h"
+#include "hip/qmoe_abi.h"
 
 namespace mlir {
 namespace hip {
@@ -76,8 +77,7 @@ struct QMoEAmdOpLowering : public ConvertOpToLLVMPattern<QMoEAmdOp> {
         cast<MemRefType>(op.getFc1LatentWeights().getType());
     auto sharedFc1WeightsType =
         cast<MemRefType>(op.getSharedFc1Weights().getType());
-    int64_t elemSize =
-        hiddenStatesType.getElementType().getIntOrFloatBitWidth() / 8;
+    int64_t elemSize = getElementSizeBytes(hiddenStatesType.getElementType());
 
     // hidden_states shape: [batch, seq, ..., hidden] -- numTokens = product
     // of all dims except the last (hidden), supporting dynamic batch/seq.
@@ -116,14 +116,14 @@ struct QMoEAmdOpLowering : public ConvertOpToLLVMPattern<QMoEAmdOp> {
     // relu2 / sigmoid.
     int64_t activationTypeEnum;
     if (op.getActivationType() == "relu2")
-      activationTypeEnum = kQMoEAmdActivationRelu2;
+      activationTypeEnum = HIPDNN_EP_QMOE_AMD_ACTIVATION_RELU2;
     else
       return op.emitOpError("unsupported activation_type '")
              << op.getActivationType() << "'";
 
     int64_t routingTypeEnum;
     if (op.getRoutingType() == "sigmoid")
-      routingTypeEnum = kQMoEAmdRoutingSigmoid;
+      routingTypeEnum = HIPDNN_EP_QMOE_AMD_ROUTING_SIGMOID;
     else
       return op.emitOpError("unsupported routing_type '")
              << op.getRoutingType() << "'";

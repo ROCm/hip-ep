@@ -264,6 +264,9 @@ _CASES = [
     (16, 48, 128, 128, 2, 40, np.float16, "rand"),
     (16, 48, 128, 128, 1, 512, np.float16, "weak_decay"),
     (16, 48, 128, 128, 1, 64, np.float16, "alternating_keys"),
+    # Qwen3.5/Qwen4 linear-attention head layout at prefill-chunk lengths.
+    (16, 32, 128, 128, 1, 2051, np.float16, "rand"),
+    (16, 32, 128, 128, 1, 8192, np.float16, "weak_decay"),
     (4, 4, 128, 64, 1, 100, np.float16, "rand"),
     (2, 6, 32, 16, 2, 5, np.float16, "rand"),
     (2, 6, 32, 16, 2, 5, np.float32, "rand"),
@@ -326,6 +329,10 @@ _RAGGED_CASES = [
     # (Hq, Hv, dk, dv, seq_lens, dtype)
     (16, 48, 128, 128, (5, 1, 0, 9), np.float16),
     (16, 48, 128, 128, (130, 7), np.float16),
+    # Mean length >= 16 selects the chunked kernel for a ragged batch: one
+    # model-shaped prefill request, and an empty request inside a chunked launch.
+    (16, 48, 128, 128, (512,), np.float16),
+    (16, 48, 128, 128, (64, 0, 33), np.float16),
     (2, 6, 32, 16, (3, 4), np.float32),
 ]
 
@@ -361,5 +368,144 @@ def test_gated_delta_net_cu_seqlens(model_runner, Hq, Hv, dk, dv, seq_lens, dtyp
         reference_model=_make_ragged_reference_model(*args),
     )
     out_tol, state_tol = _tolerances(dtype)
+    compare_outputs(actual[:1], expected[:1], atol=out_tol[0], rtol=out_tol[1])
+    compare_outputs(actual[1:], expected[1:], atol=state_tol[0], rtol=state_tol[1])
+
+
+def _f16_gate_io(Hq, Hv, dk, dv, B, L):
+    inputs, outputs = _io(Hq, Hv, dk, dv, B, L, TP.FLOAT16)
+    gates = helper.make_tensor_value_info("gates", TP.FLOAT16, [B, L, 2 * Hv])
+    return [inputs[0], gates, inputs[3]], outputs
+
+
+def _f16_gate_nodes():
+    """decay, beta = Cast<f32>(Split(gates)): the op reads the f16 halves of
+    the gate projection in place."""
+    return [
+        helper.make_node("Split", ["gates", "gsplit"], ["decay16", "beta16"], axis=-1),
+        helper.make_node("Cast", ["decay16"], ["decay"], to=TP.FLOAT),
+        helper.make_node("Cast", ["beta16"], ["beta"], to=TP.FLOAT),
+    ]
+
+
+_F16_GATE_CASES = [
+    # (Hq, Hv, dk, dv, B, L): the Qwen4-35B-A3B linear-attention shape at one
+    # decode token, a short multi-token call, the chunked prefill and a batch.
+    (16, 32, 128, 128, 1, 1),
+    (16, 32, 128, 128, 1, 7),
+    (16, 32, 128, 128, 1, 64),
+    (16, 32, 128, 128, 2, 40),
+]
+
+
+@pytest.mark.parametrize(
+    "Hq,Hv,dk,dv,B,L",
+    _F16_GATE_CASES,
+    ids=[
+        f"hq{c[0]}_hv{c[1]}_dk{c[2]}_dv{c[3]}_b{c[4]}_l{c[5]}" for c in _F16_GATE_CASES
+    ],
+)
+def test_gated_delta_net_f16_gates(model_runner, Hq, Hv, dk, dv, B, L):
+    rng = np.random.default_rng(2468 + L)
+
+    def u(*shape):
+        return rng.uniform(-1, 1, shape).astype(np.float32)
+
+    query = u(B, L, 2 * Hq * dk + Hv * dv).astype(np.float16)
+    gates = np.concatenate([-0.05 * (u(B, L, Hv) + 1.2), u(B, L, Hv)], axis=-1).astype(
+        np.float16
+    )
+    initial_state = (0.05 * u(B, Hv, dv, dk)).astype(np.float32)
+    a_log = (0.1 * u(Hv)).astype(np.float32)
+    dt_bias = (0.1 * u(Hv)).astype(np.float32)
+
+    inputs, outputs = _f16_gate_io(Hq, Hv, dk, dv, B, L)
+    gsplit = helper.make_tensor("gsplit", TP.INT64, [2], [Hv, Hv])
+    model = _finish(
+        make_model_from_nodes(
+            _f16_gate_nodes() + [_gdn_node("")],
+            inputs,
+            outputs,
+            [
+                numpy_helper.from_array(a_log, "a_log"),
+                numpy_helper.from_array(dt_bias, "dt_bias"),
+                gsplit,
+            ],
+            **_OPSETS,
+        )
+    )
+    reference = _finish(
+        make_model_from_nodes(
+            _f16_gate_nodes()
+            + _dense_nodes(
+                "",
+                "query",
+                "decay",
+                "beta",
+                "initial_state",
+                "output",
+                "final_state",
+                Hq,
+                Hv,
+                TP.FLOAT16,
+            ),
+            inputs,
+            outputs,
+            _shared_inits(Hq, Hv, dk, dv, a_log, dt_bias) + [gsplit],
+            **_OPSETS,
+        )
+    )
+    actual, expected = model_runner.run_sample(
+        model, [query, gates, initial_state], reference_model=reference
+    )
+    out_tol, state_tol = _tolerances(np.float16)
+    compare_outputs(actual[:1], expected[:1], atol=out_tol[0], rtol=out_tol[1])
+    compare_outputs(actual[1:], expected[1:], atol=state_tol[0], rtol=state_tol[1])
+
+
+def _with_f16_gates(model, Hv, T):
+    """The same model fed decay and beta from Cast<f32>(Split(gates)) of an
+    f16 [T, 2*Hv] input instead of as f32 inputs."""
+    graph = model.graph
+    inputs = [i for i in graph.input if i.name not in ("decay", "beta")]
+    at = [i.name for i in inputs].index("initial_state")
+    inputs.insert(at, helper.make_tensor_value_info("gates", TP.FLOAT16, [T, 2 * Hv]))
+    del graph.input[:]
+    graph.input.extend(inputs)
+    for node in reversed(_f16_gate_nodes()):
+        graph.node.insert(0, node)
+    graph.initializer.append(helper.make_tensor("gsplit", TP.INT64, [2], [Hv, Hv]))
+    return model
+
+
+@pytest.mark.parametrize(
+    "seq_lens", [(130, 7), (5, 1, 0, 9)], ids=["chunked", "recurrent"]
+)
+def test_gated_delta_net_f16_gates_cu_seqlens(model_runner, seq_lens):
+    """f16 gate views on a ragged batch: the mean length picks the chunked
+    kernel (which needs the gates unpacked to f32) or the recurrent one."""
+    Hq, Hv, dk, dv = 16, 32, 128, 128
+    total, B = sum(seq_lens), len(seq_lens)
+    rng = np.random.default_rng(1357 + total)
+
+    def u(*shape):
+        return rng.uniform(-1, 1, shape).astype(np.float32)
+
+    query = u(total, 2 * Hq * dk + Hv * dv).astype(np.float16)
+    cu = np.concatenate([[0], np.cumsum(seq_lens)]).astype(np.int32)
+    gates = np.concatenate(
+        [-0.05 * (u(total, Hv) + 1.2), u(total, Hv)], axis=-1
+    ).astype(np.float16)
+    initial_state = (0.05 * u(B, Hv, dv, dk)).astype(np.float32)
+    a_log = (0.1 * u(Hv)).astype(np.float32)
+    dt_bias = (0.1 * u(Hv)).astype(np.float32)
+
+    args = (Hq, Hv, dk, dv, seq_lens, TP.FLOAT16, a_log, dt_bias)
+    model = _with_f16_gates(_make_ragged_gdn_model(*args), Hv, total)
+    reference = _with_f16_gates(_make_ragged_reference_model(*args), Hv, total)
+    actual, expected = model_runner.run_sample(
+        model, [query, cu, gates, initial_state], reference_model=reference
+    )
+    out_tol, state_tol = _tolerances(np.float16)
     compare_outputs(actual[:1], expected[:1], atol=out_tol[0], rtol=out_tol[1])
     compare_outputs(actual[1:], expected[1:], atol=state_tol[0], rtol=state_tol[1])

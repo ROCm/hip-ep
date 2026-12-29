@@ -1,0 +1,53 @@
+// Copyright (C) 2026 Advanced Micro Devices, Inc. All rights reserved.
+// Licensed under the MIT License.
+//
+// An ahead-of-time compiled hip.matmul_packed: the code objects a backend
+// produced for one projection and how to launch them. The runtime
+// (real/packed_matmul.cpp) loads and launches them; it does not know which
+// backend produced the image. See docs/design/packed-matmul-loom-backend.md.
+namespace hip.packed;
+
+// Where a kernel argument comes from. Buffer sources pass a device address;
+// HostIndex passes one 32-bit value the grid function computed from M (a
+// workgroup count, a scalar derived from M, or a constant).
+enum ArgumentSource : ubyte { Tables, Activation, Weights, Output, HostIndex }
+
+table Argument {
+  source:ArgumentSource;
+  // HostIndex: index into the grid function's results.
+  index:uint;
+  // Buffer sources: bytes the kernel may access, or UINT64_MAX for the whole
+  // buffer. Checked against the buffer's size before launch.
+  bytes:ulong;
+}
+
+table Dispatch {
+  entry:string (required);
+  code_object:[ubyte] (required);
+  // Index of this dispatch's X, Y, Z workgroup counts in the grid function's
+  // results. A dispatch with any zero count is not selected for that M.
+  grid_result:uint;
+  workgroup:[uint] (required);
+  arguments:[Argument] (required);
+}
+
+table Image {
+  version:uint;
+  // Processor (gcnArchName without features) and physical compute-unit count
+  // the code objects were compiled for. The runtime refuses another device.
+  processor:string (required);
+  compute_units:uint;
+  n:uint;
+  k:uint;
+  packed_bytes:ulong;
+  // Bytes per activation and output element: 2 (F16) or 4 (F32).
+  storage_bytes:uint;
+  // Number of values the grid function writes.
+  result_count:uint;
+  // Read-only tables copied to the device once (for example codebooks).
+  tables:[ubyte] (required);
+  dispatches:[Dispatch] (required);
+}
+
+root_type Image;
+file_identifier "HPM1";

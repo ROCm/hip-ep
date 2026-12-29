@@ -21,7 +21,16 @@ def ConvertGgmlToHipPass
     argument zero of each function containing a lowered compute operation.
     A packed K-quant weight input stays packed: the native kernels read its
     bytes where the caller put them.
+
+    A matmul whose weight is a packed model constant in one of
+    `packed-encodings` becomes `hip.matmul_packed` instead, for a compiler
+    backend to compile. The pipeline fills the option with the encodings the
+    enabled backends accept; it is empty by default.
   }];
+  let options = [
+    ListOption<"packedEncodings", "packed-encodings", "std::string",
+               "Weight encodings (GGUF names) to lower to hip.matmul_packed">
+  ];
   let dependentDialects = [
     "::mlir::arith::ArithDialect",
     "::mlir::bufferization::BufferizationDialect",

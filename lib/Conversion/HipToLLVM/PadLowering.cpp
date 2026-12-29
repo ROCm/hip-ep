@@ -114,9 +114,18 @@ struct PadOpLowering : public ConvertOpToLLVMPattern<PadOp> {
         auto cval = dyn_cast<TypedAttr>(attr);
         if (!cval || cval.getType() != dataType.getElementType())
           return rewriter.notifyMatchFailure(op, "static_constant_value type");
-        Value v = LLVM::ConstantOp::create(rewriter, loc, cval.getType(), cval);
-        staticCvalPtr = LLVM::AllocaOp::create(rewriter, loc, ptrType,
-                                               cval.getType(), one, 8);
+        // The LLVM dialect has signless integers only; the bits of a signed
+        // or unsigned fill value are the same.
+        Type llvmType = cval.getType();
+        if (auto intAttr = dyn_cast<IntegerAttr>(cval);
+            intAttr && !llvmType.isSignlessInteger()) {
+          llvmType = IntegerType::get(rewriter.getContext(),
+                                      cast<IntegerType>(llvmType).getWidth());
+          cval = IntegerAttr::get(llvmType, intAttr.getValue());
+        }
+        Value v = LLVM::ConstantOp::create(rewriter, loc, llvmType, cval);
+        staticCvalPtr =
+            LLVM::AllocaOp::create(rewriter, loc, ptrType, llvmType, one, 8);
         LLVM::StoreOp::create(rewriter, loc, v, staticCvalPtr);
       }
       SmallVector<Type, 10> staticTypes = {ptrType, ptrType, ptrType, ptrType,

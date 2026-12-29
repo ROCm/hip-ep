@@ -29,8 +29,10 @@
 
 #include "llvm/ADT/APFloat.h"
 #include "llvm/ADT/APInt.h"
+#include "llvm/ADT/DenseMap.h"
 #include "llvm/ADT/STLExtras.h"
 #include "llvm/ADT/ScopeExit.h"
+#include "llvm/ADT/SmallPtrSet.h"
 #include "llvm/ADT/SmallString.h"
 #include "llvm/ADT/StringMap.h"
 #include "llvm/ADT/StringSet.h"
@@ -155,6 +157,40 @@ bool parseAutotuneBenchmark(StringRef name, AutotuneBenchmark &out) {
   return true;
 }
 
+llvm::DenseMap<unsigned, int64_t> autotuneKeyCountArguments(func::FuncOp func) {
+  llvm::DenseMap<unsigned, int64_t> counts;
+  if (func.isExternal())
+    return counts;
+  Block *entry = &func.getBody().front();
+  func.walk([&](rock::AttentionOp attention) {
+    Value last = attention.getLastValidKVIndex();
+    auto values = dyn_cast<ShapedType>(attention.getValues().getType());
+    if (!last || !values || values.getRank() != 3)
+      return;
+    // The values are [G, T, Hv], or [G, Hv, T] when transposed.
+    const int64_t keys = values.getDimSize(attention.getVTransposed() ? 2 : 1);
+    if (ShapedType::isDynamic(keys))
+      return;
+    // The integer arguments the index is computed from.
+    llvm::SmallVector<Value, 4> worklist = {last};
+    llvm::SmallPtrSet<Operation *, 8> visited;
+    while (!worklist.empty()) {
+      Value value = worklist.pop_back_val();
+      if (auto argument = dyn_cast<BlockArgument>(value)) {
+        auto type = dyn_cast<ShapedType>(argument.getType());
+        if (argument.getOwner() == entry && type &&
+            isa<IntegerType>(type.getElementType()))
+          counts[argument.getArgNumber()] = keys;
+        continue;
+      }
+      Operation *producer = value.getDefiningOp();
+      if (visited.insert(producer).second)
+        llvm::append_range(worklist, producer->getOperands());
+    }
+  });
+  return counts;
+}
+
 void rocMlirAutotuneBenchmarkFromEnv(AutotuneBenchmark &out) {
   std::string mode = hip_get_env("HIPDNN_EP_ROCMLIR_AUTOTUNE_BENCH");
   if (mode.empty() || parseAutotuneBenchmark(mode, out))
@@ -165,6 +201,124 @@ void rocMlirAutotuneBenchmarkFromEnv(AutotuneBenchmark &out) {
 
 bool rocMlirNearestConfigFromEnv() {
   return hip_env_is_on("HIPDNN_EP_ROCMLIR_NEAREST_CONFIG");
+}
+
+// A fused epilogue op (arith/math on whole tensors) that leaves coordinates
+// unchanged, so the store path can be followed through it.
+static bool isElementwiseEpilogue(Operation *op) {
+  if (!op || op->getNumResults() != 1 || op->getNumRegions() != 0 ||
+      op->getNumOperands() == 0)
+    return false;
+  StringRef dialect = op->getName().getDialectNamespace();
+  return (dialect == "arith" || dialect == "math") &&
+         isa<RankedTensorType>(op->getResult(0).getType());
+}
+
+// True when `value` is computed from the kernel's main rock op (conv, gemm,
+// attention, ...) through views and elementwise epilogue ops only, as opposed
+// to a bias, residual or broadcast constant joined in the epilogue.
+static bool reachesKernelOp(Value value, int depth = 0) {
+  Operation *op = value.getDefiningOp();
+  if (!op || depth > 64)
+    return false;
+  if (auto view = dyn_cast<rock::TransformOp>(op))
+    return reachesKernelOp(view.getInput(), depth + 1);
+  if (isElementwiseEpilogue(op))
+    return llvm::any_of(op->getOperands(), [&](Value operand) {
+      return reachesKernelOp(operand, depth + 1);
+    });
+  return op->getName().getDialectNamespace() == "rock";
+}
+
+std::string rocMlirOutputOrder(ModuleOp module) {
+  Operation *store = nullptr;
+  module.walk([&](Operation *op) {
+    if (op->getName().getStringRef() == "rock.store")
+      store = op;
+  });
+  if (!store || store->getNumOperands() == 0)
+    return {};
+  // Compose the views the stored value is built from: stored coordinates ->
+  // coordinates of the kernel result the views start from. Elementwise
+  // epilogue ops keep coordinates, so the walk continues through the operand
+  // that carries the kernel result (a transpose fused before a trailing mul
+  // sits behind the mul).
+  Value value = store->getOperand(0);
+  std::optional<AffineMap> toResult;
+  while (true) {
+    if (auto view = value.getDefiningOp<rock::TransformOp>()) {
+      AffineMap map = view.getTransform().getMap().getValue();
+      toResult = toResult ? map.compose(*toResult) : map;
+      value = view.getInput();
+      continue;
+    }
+    Operation *op = value.getDefiningOp();
+    if (!isElementwiseEpilogue(op))
+      break;
+    auto main = llvm::find_if(op->getOperands(), [&](Value operand) {
+      return operand.getType() == value.getType() && reachesKernelOp(operand);
+    });
+    if (main == op->getOperands().end())
+      break;
+    value = *main;
+  }
+  auto resultType = dyn_cast<RankedTensorType>(value.getType());
+  auto storedType = dyn_cast<RankedTensorType>(store->getOperand(0).getType());
+  if (!toResult || !resultType || !storedType || !resultType.hasStaticShape() ||
+      storedType.getRank() != 1 || toResult->getNumDims() != 1 ||
+      toResult->getNumSymbols() != 0 ||
+      toResult->getNumResults() != resultType.getRank())
+    return {};
+  // Walk the stored (linear) index up through the dims in the order they
+  // advance: at stride s the next dim to move is the one whose coordinate is
+  // 1 while every other coordinate is 0.
+  ArrayRef<int64_t> shape = resultType.getShape();
+  const int64_t rank = resultType.getRank();
+  SmallVector<int64_t> order;
+  SmallVector<bool> placed(rank, false);
+  int64_t stride = 1;
+  int64_t nonUnit = 0;
+  for (int64_t extent : shape)
+    nonUnit += extent > 1 ? 1 : 0;
+  for (int64_t step = 0; step < nonUnit; ++step) {
+    SmallVector<int64_t> coords = toResult->compose(ArrayRef<int64_t>{stride});
+    int64_t moved = -1;
+    for (int64_t dim = 0; dim < rank; ++dim) {
+      if (coords[dim] == 0)
+        continue;
+      if (coords[dim] != 1 || moved != -1 || placed[dim] || shape[dim] <= 1)
+        return {};
+      moved = dim;
+    }
+    if (moved == -1)
+      return {};
+    order.push_back(moved);
+    placed[moved] = true;
+    stride *= shape[moved];
+  }
+  // Row-major: the non-unit dims advance last dim first.
+  if (llvm::is_sorted(llvm::reverse(order)))
+    return {};
+  std::string text;
+  for (auto [index, dim] : llvm::enumerate(order)) {
+    if (index)
+      text.push_back(',');
+    text += std::to_string(dim);
+  }
+  return text;
+}
+
+LogicalResult rocMlirProblemKey(ModuleOp module,
+                                llvm::SmallVectorImpl<char> &key) {
+  if (failed(rock::getTuningProblemStr(module, key)))
+    return failure();
+  std::string order = rocMlirOutputOrder(module);
+  if (!order.empty()) {
+    StringRef suffix = " -outputOrder=";
+    key.append(suffix.begin(), suffix.end());
+    key.append(order.begin(), order.end());
+  }
+  return success();
 }
 
 #ifdef HIPDNN_EP_HAVE_HIP_RUNTIME
@@ -228,16 +382,14 @@ void *hipRuntimeSymbol(const char *name) {
 #define HIPDNN_LOADER_STRINGIFY_(x) #x
 #define HIPDNN_LOADER_STRINGIFY(x) HIPDNN_LOADER_STRINGIFY_(x)
 
-// Each entry resolves the symbol the *header* names. Several HIP functions are
-// #defined to a versioned export (hipGetDeviceProperties ->
-// hipGetDevicePropertiesR0600), and stringifying through the macro picks up
-// whichever spelling this HIP version actually exports.
+// The unversioned hipGetDeviceProperties export fills the R0000 layout, not
+// the hipDeviceProp_t declared by the header.
 // Return type and parameter list stay separate so the same entry can spell
 // both a member declarator -- `ret (*name) params` -- and a cast target --
 // `ret (*) params`. A single function-pointer type cannot do both.
 #define HIPDNN_HIP_RUNTIME_FUNCTIONS(X)                                        \
   X(hipGetDevice, hipError_t, (int *))                                         \
-  X(hipGetDeviceProperties, hipError_t, (hipDeviceProp_t *, int))              \
+  X(hipGetDevicePropertiesR0600, hipError_t, (hipDeviceProp_t *, int))         \
   X(hipGetLastError, hipError_t, ())                                           \
   X(hipGetErrorString, const char *, (hipError_t))                             \
   X(hipStreamCreate, hipError_t, (hipStream_t *))                              \
@@ -389,6 +541,19 @@ bool fillBenchmarkPattern(Type elementType, uint64_t seed,
                                /*isSigned=*/!isUnsigned));
   }
   return true;
+}
+
+// The pattern of an integer argument that holds `value` in every element.
+void fillConstantPattern(Type elementType, int64_t value,
+                         std::vector<uint8_t> &pattern) {
+  const unsigned bits = elementType.getIntOrFloatBitWidth();
+  const unsigned elementBytes = bits / 8;
+  llvm::APInt element(bits, static_cast<uint64_t>(value), /*isSigned=*/true,
+                      /*implicitTrunc=*/true);
+  pattern.resize(kPatternElements * elementBytes);
+  for (size_t at = 0; at < pattern.size(); ++at)
+    pattern[at] = static_cast<uint8_t>(
+        element.extractBitsAsZExtValue(8, (at % elementBytes) * 8));
 }
 
 // Dialects the backend pipeline needs, built once. DialectRegistry is
@@ -604,18 +769,20 @@ struct RocMlirAutotuner::Impl {
                   std::string &bestConfig, CompiledKernel &winner);
   bool autotuneKernel(ModuleOp module, StringRef kernelName,
                       CompiledKernel &out, bool deferCacheHits);
-  bool compileAndBenchmarkSearches(llvm::StringMap<CompiledKernel> &byKernel);
-  bool compileDeferredCacheHits(llvm::StringMap<CompiledKernel> &byKernel);
+  void compileAndBenchmarkSearches(llvm::StringMap<CompiledKernel> &byKernel);
+  void compileDeferredCacheHits(llvm::StringMap<CompiledKernel> &byKernel);
   const ProblemCacheLut &loadedProblemCache();
   bool checkProblemCacheFile(std::string &error);
   bool problemCacheActive() const;
   std::optional<std::string>
-  lookupProblemCache(StringRef problem,
-                     const std::vector<std::string> &rejected);
+  lookupTables(StringRef problem, const std::vector<std::string> &rejected);
   bool updateProblemCacheFile() const;
-  bool finish(llvm::StringMap<CompiledKernel> &byKernel) {
-    return compileAndBenchmarkSearches(byKernel) &&
-           compileDeferredCacheHits(byKernel);
+  // A kernel whose search or compile fails is reported and left without a
+  // binary in `byKernel`. The other kernels still compile: the embed decides
+  // whether the kernel runs as its hip ops or fails the module.
+  void finish(llvm::StringMap<CompiledKernel> &byKernel) {
+    compileAndBenchmarkSearches(byKernel);
+    compileDeferredCacheHits(byKernel);
   }
 };
 
@@ -642,6 +809,8 @@ bool AutotuneBuffers::initialize(ModuleOp module,
     return false;
   }
 
+  const llvm::DenseMap<unsigned, int64_t> keyCounts =
+      autotuneKeyCountArguments(func);
   std::vector<uint8_t> pattern;
   for (auto [argIndex, type] : llvm::enumerate(kernelArgTypes)) {
     size_t bytes = 0;
@@ -661,7 +830,12 @@ bool AutotuneBuffers::initialize(ModuleOp module,
     deviceBuffers.push_back(buffer);
     bufferBytes.push_back(bytes);
     Type elementType = cast<ShapedType>(type).getElementType();
-    if (!fillBenchmarkPattern(elementType, argIndex, pattern)) {
+    auto keyCount = keyCounts.find(static_cast<unsigned>(argIndex));
+    const bool wholeBytes = elementType.isIntOrFloat() &&
+                            elementType.getIntOrFloatBitWidth() % 8 == 0;
+    if (keyCount != keyCounts.end() && wholeBytes) {
+      fillConstantPattern(elementType, keyCount->second, pattern);
+    } else if (!fillBenchmarkPattern(elementType, argIndex, pattern)) {
       if (hipError_t status = fns.hipMemsetAsync(buffer, 0, bytes, stream);
           status != hipSuccess) {
         llvm::errs() << "error: hipMemsetAsync failed: "
@@ -707,7 +881,7 @@ bool RocMlirAutotuner::Impl::checkDevice() {
   int device = 0;
   hipDeviceProp_t properties{};
   if (!reportError(fns.hipGetDevice(&device), "hipGetDevice") ||
-      !reportError(fns.hipGetDeviceProperties(&properties, device),
+      !reportError(fns.hipGetDevicePropertiesR0600(&properties, device),
                    "hipGetDeviceProperties"))
     return false;
   StringRef requestedArch = StringRef(arch).split(':').first;
@@ -958,56 +1132,59 @@ static const std::vector<ProblemCacheLut> &shippedProblemCaches() {
 }
 
 bool RocMlirAutotuner::Impl::problemCacheActive() const {
-  // An external problem cache always applies. The shipped LUT applies only
-  // when no tuning type was provided.
-  if (!options.problemCachePath.empty())
-    return true;
-  return !options.tuningTypeProvided && kRocmlirProblemCacheBlobCount != 0;
+  // A tuning type asks for a fresh search: no table answers a lookup, neither
+  // the shipped LUT nor the external file. The file is then only written, so
+  // its winners replace what it holds.
+  if (options.tuningTypeProvided)
+    return false;
+  return !options.problemCachePath.empty() ||
+         kRocmlirProblemCacheBlobCount != 0;
 }
 
-std::optional<std::string> RocMlirAutotuner::Impl::lookupProblemCache(
-    StringRef problem, const std::vector<std::string> &rejected) {
-  // A tuning type does not read the shipped table. Only an external path
-  // reaches the lookup below, and that file is checked before the search.
-  if (!problemCacheActive())
+// The tables a lookup reads, in order: the shipped FlatBuffer LUTs, then the
+// external JSON file. Tables for another device are left out.
+std::optional<std::string>
+RocMlirAutotuner::Impl::lookupTables(StringRef problem,
+                                     const std::vector<std::string> &rejected) {
+  // A tuning type asks for a fresh search: no table answers.
+  if (options.tuningTypeProvided)
     return std::nullopt;
-  const auto search =
-      [&](const ProblemCacheLut &lut) -> std::optional<std::string> {
-    if ((!lut.gpuArch.empty() && lut.gpuArch != deviceGfx) ||
-        lut.entries.empty())
-      return std::nullopt;
-    std::optional<NearestConvTuneHit> hit = findNearestConvTune(
-        std::string_view(problem.data(), problem.size()), lut.entries, rejected,
-        lut.weightM, lut.weightN, lut.weightK, options.nearestConfig);
-    if (!hit)
-      return std::nullopt;
-    if (log())
-      *log() << options.logPrefix << " nearest-tune "
-             << (hit->exact ? "exact" : "nearest")
-             << " d=" << llvm::format("%.3f", hit->distance) << " matched "
-             << hit->matchedProblem << " -> " << hit->solution << "\n";
-    return std::move(hit->solution);
+  std::vector<const ProblemCacheLut *> tables;
+  auto forDevice = [&](const ProblemCacheLut &lut) {
+    return (lut.gpuArch.empty() || lut.gpuArch == deviceGfx) &&
+           !lut.entries.empty();
   };
-  // An external table replaces the shipped one. A miss there goes to the
-  // in-process winner cache and then the tuning space, not back to the embed.
+  if (kRocmlirProblemCacheBlobCount != 0)
+    for (const ProblemCacheLut &lut : shippedProblemCaches())
+      if (forDevice(lut))
+        tables.push_back(&lut);
   if (!options.problemCachePath.empty()) {
     const ProblemCacheLut &lut = loadedProblemCache();
-    if (!lut.gpuArch.empty() && lut.gpuArch != deviceGfx) {
-      if (!fileCacheArchWarned) {
-        llvm::errs() << "warning: problem cache is for " << lut.gpuArch
-                     << ", device is " << deviceGfx << "; ignoring it\n";
-        fileCacheArchWarned = true;
-      }
-    } else if (std::optional<std::string> solution = search(lut)) {
-      return solution;
+    if (forDevice(lut)) {
+      tables.push_back(&lut);
+    } else if (!lut.gpuArch.empty() && lut.gpuArch != deviceGfx &&
+               !fileCacheArchWarned) {
+      llvm::errs() << "warning: problem cache is for " << lut.gpuArch
+                   << ", device is " << deviceGfx << "; ignoring it\n";
+      fileCacheArchWarned = true;
     }
+  }
+  // A kernel with a fused output transpose keys as "<problem>
+  // -outputOrder=...". A row of that order, in any table, is its tile. Rows
+  // written before that suffix existed hold the plain problem, whose tile was
+  // measured for the row-major store; such a row is taken only when no table
+  // names the order.
+  std::optional<NearestConvTuneHit> hit = findConvTuneForStoreOrder(
+      std::string_view(problem.data(), problem.size()), tables, rejected,
+      options.nearestConfig, /*plainFallback=*/true);
+  if (!hit)
     return std::nullopt;
-  }
-  for (const ProblemCacheLut &lut : shippedProblemCaches()) {
-    if (std::optional<std::string> solution = search(lut))
-      return solution;
-  }
-  return std::nullopt;
+  if (log())
+    *log() << options.logPrefix << " nearest-tune "
+           << (hit->exact ? "exact" : "nearest")
+           << " d=" << llvm::format("%.3f", hit->distance) << " matched "
+           << hit->matchedProblem << " -> " << hit->solution << "\n";
+  return std::move(hit->solution);
 }
 
 bool RocMlirAutotuner::Impl::autotuneKernel(ModuleOp module,
@@ -1037,28 +1214,33 @@ bool RocMlirAutotuner::Impl::autotuneKernel(ModuleOp module,
     return ok;
   }
 
-  // An external problem cache is checked first. With no external table, a
-  // tuning type skips the shipped LUT. A repeated problem then checks this
-  // compile's winner cache, then the selected tuning space.
+  // Lookup order: this compile's winner cache, then the tables (the shipped
+  // FlatBuffer LUT, the external JSON file), then the selected tuning space.
+  // The winner cache holds what an earlier lookup or search of this compile
+  // gave for the same key, so asking it first changes no answer. A tuning
+  // type skips the tables, so the search runs and its winner replaces the
+  // file's row for that problem.
   // A known winner is compiled in the second pool. A problem already queued
   // waits for that pool once the search has been benchmarked. A cached
   // perfConfig that fails to compile is dropped and the search runs.
   llvm::SmallString<2048> problem;
   std::string cacheKey;
-  if (succeeded(rock::getTuningProblemStr(module, problem))) {
+  if (succeeded(rocMlirProblemKey(module, problem))) {
     cacheKey = cacheKeyFor(problem);
     const bool cacheActive = problemCacheActive();
     bool retryNearest = true;
     while (retryNearest) {
       retryNearest = false;
       std::string chosen;
-      if (std::optional<std::string> fromLut =
-              lookupProblemCache(problem, rejectedSolutions[cacheKey])) {
-        chosen = std::move(*fromLut);
-        winnerCache[cacheKey] = chosen;
-      } else if (auto cached = winnerCache.find(cacheKey);
-                 cached != winnerCache.end()) {
+      const std::vector<std::string> &rejected = rejectedSolutions[cacheKey];
+      if (auto cached = winnerCache.find(cacheKey);
+          cached != winnerCache.end()) {
         chosen = cached->getValue();
+      } else if (std::optional<std::string> fromTable =
+                     cacheActive ? lookupTables(problem, rejected)
+                                 : std::nullopt) {
+        chosen = std::move(*fromTable);
+        winnerCache[cacheKey] = chosen;
       }
       if (chosen.empty())
         break;
@@ -1110,13 +1292,26 @@ bool RocMlirAutotuner::Impl::autotuneKernel(ModuleOp module,
     return false;
   }
 
-  const unsigned numConfigs = space->tuningRange.size();
-  std::vector<CompiledCandidate> candidates(numConfigs);
+  std::vector<CompiledCandidate> candidates(space->tuningRange.size());
   for (auto [index, tuningAttr] : llvm::enumerate(space->tuningRange)) {
     llvm::SmallString<1024> perfConfig;
     tuningAttr.getPerfConfigStr(perfConfig);
     candidates[index].perfConfig = perfConfig.str().str();
   }
+  // A one-row gemm, such as a fully connected layer at batch 1, only streams
+  // its weights. Without matrix instructions, the tuning spaces have no K tile
+  // long enough to reach the memory bandwidth, so also try a few GEMV tiles.
+  module.walk([&](rock::GemmOp gemm) {
+    auto size = gemm.getGemmSize();
+    if (size.m != 1 || size.k < 256)
+      return;
+    for (const char *perfConfig :
+         {"gemm:mPerBlock=1,nPerBlock=8,kPerBlock=256,numWaves=2,numStages=2",
+          "gemm:mPerBlock=1,nPerBlock=8,kPerBlock=128,numWaves=2,numStages=3",
+          "gemm:mPerBlock=1,nPerBlock=16,kPerBlock=128,numWaves=2,numStages=3"})
+      candidates.emplace_back().perfConfig = perfConfig;
+  });
+  const unsigned numConfigs = static_cast<unsigned>(candidates.size());
 
   // The fallback path (deferCacheHits == false) compiles this kernel on its
   // own. The normal path queues every candidate and returns; one pool compiles
@@ -1165,7 +1360,7 @@ bool RocMlirAutotuner::Impl::autotuneKernel(ModuleOp module,
   return true;
 }
 
-bool RocMlirAutotuner::Impl::compileAndBenchmarkSearches(
+void RocMlirAutotuner::Impl::compileAndBenchmarkSearches(
     llvm::StringMap<CompiledKernel> &byKernel) {
   std::vector<DeferredSearch> queued = std::move(searches);
   searches.clear();
@@ -1211,13 +1406,13 @@ bool RocMlirAutotuner::Impl::compileAndBenchmarkSearches(
       if (!parsed) {
         llvm::errs() << "error: failed to reparse rock module for '"
                      << search.kernelName << "'\n";
-        return false;
+        continue;
       }
       CompiledKernel winner;
       std::string bestConfig;
       if (!pickWinner(search.candidates, search.kernelName, *parsed, bestConfig,
                       winner))
-        return false;
+        continue;
       if (!search.cacheKey.empty()) {
         winnerCache[search.cacheKey] = bestConfig;
         measuredWinners[search.cacheKey] = bestConfig;
@@ -1234,7 +1429,7 @@ bool RocMlirAutotuner::Impl::compileAndBenchmarkSearches(
     if (cached == winnerCache.end()) {
       llvm::errs() << "error: no autotune winner for repeated problem on '"
                    << item.kernelName << "'\n";
-      return false;
+      continue;
     }
     DeferredCacheHit hit;
     hit.kernelName = std::move(item.kernelName);
@@ -1243,7 +1438,6 @@ bool RocMlirAutotuner::Impl::compileAndBenchmarkSearches(
     hit.cacheKey = std::move(item.cacheKey);
     cacheHits.push_back(std::move(hit));
   }
-  return true;
 }
 
 // One pool for every kernel that reused a winner. Each task compiles that
@@ -1252,12 +1446,12 @@ bool RocMlirAutotuner::Impl::compileAndBenchmarkSearches(
 // one that failed. Several kernels can share one bad LUT tile; the first
 // failure searches and stores a replacement, and a later failure must keep
 // that replacement instead of searching again.
-bool RocMlirAutotuner::Impl::compileDeferredCacheHits(
+void RocMlirAutotuner::Impl::compileDeferredCacheHits(
     llvm::StringMap<CompiledKernel> &byKernel) {
   std::vector<DeferredCacheHit> hits = std::move(cacheHits);
   cacheHits.clear();
   if (hits.empty())
-    return true;
+    return;
 
   const unsigned jobs = compileJobs(static_cast<unsigned>(hits.size()));
   if (log())
@@ -1312,10 +1506,9 @@ bool RocMlirAutotuner::Impl::compileDeferredCacheHits(
     CompiledKernel winner;
     if (!parsed || !autotuneKernel(*parsed, hit.kernelName, winner,
                                    /*deferCacheHits=*/false))
-      return false;
+      continue;
     byKernel[hit.kernelName] = std::move(winner);
   }
-  return true;
 }
 
 bool RocMlirAutotuner::Impl::checkProblemCacheFile(std::string &error) {
@@ -1445,7 +1638,8 @@ void RocMlirAutotuner::installInto(RocMlirEmbedOptions &opts) {
     return state->autotuneKernel(single, name, out, /*deferCacheHits=*/true);
   };
   state->finishFn = [state](llvm::StringMap<CompiledKernel> &byKernel) {
-    return state->finish(byKernel);
+    state->finish(byKernel);
+    return true;
   };
   opts.compileOne = state->compileOneFn;
   opts.finishCompiles = state->finishFn;

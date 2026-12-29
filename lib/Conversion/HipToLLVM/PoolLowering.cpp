@@ -57,6 +57,37 @@ struct PoolOpLowering : public ConvertOpToLLVMPattern<PoolOp> {
     };
 
     auto inputType = cast<MemRefType>(op.getInput().getType());
+    if (op.getChannelsLast() != 0) {
+      // The channels-last tiling pool (the verifier holds it to that class):
+      //   wrap_pool_tile_nhwc(state, input, output, data_type, pool_mode,
+      //                       N, H, W, C, K) -> i32
+      ArrayRef<int64_t> x = inputType.getShape();
+      const int64_t k = cast<IntegerAttr>(op.getKernelShape()[0]).getInt();
+      Value input =
+          extractContiguousMemRefPtr(adaptor.getInput(), rewriter, loc);
+      Value output =
+          extractContiguousMemRefPtr(adaptor.getOutputs()[0], rewriter, loc);
+      SmallVector<Value, 10> args{
+          adaptor.getCtx(),
+          input,
+          output,
+          createI64(getHipdnnDataType(inputType.getElementType())),
+          createI64(op.getPoolMode()),
+          createI64(x[0]),
+          createI64(x[1]),
+          createI64(x[2]),
+          createI64(x[3]),
+          createI64(k)};
+      SmallVector<Type, 10> paramTypes(3, ptrType);
+      paramTypes.append(7, i64Type);
+      FailureOr<LLVM::LLVMFuncOp> funcOp = LLVM::lookupOrCreateFn(
+          rewriter, module, kWrapPoolTileNhwc, paramTypes, i32Type);
+      if (failed(funcOp))
+        return failure();
+      LLVM::CallOp::create(rewriter, loc, *funcOp, args);
+      rewriter.eraseOp(op);
+      return success();
+    }
     int64_t rank = inputType.getRank();
     if (rank < 3 || rank > 5)
       return rewriter.notifyMatchFailure(op, "expected rank in [3, 5]");
@@ -71,19 +102,29 @@ struct PoolOpLowering : public ConvertOpToLLVMPattern<PoolOp> {
       return rewriter.notifyMatchFailure(op, "output rank mismatch");
 
     // Element type of input (and output) drives the runtime dtype.
-    // f16 / bf16 / f32 / f64 for every mode. Max also takes i8 / ui8 so a
+    // f16 / bf16 / f32 / f64 for every mode. Max also takes i8 / ui8 / i16 /
+    // ui16 so a
     // quantized activation can be pooled without a dequant round trip.
     int64_t dataType = getHipdnnDataType(inputType.getElementType());
     bool int8Max =
         op.getPoolMode() == kPoolMax && (dataType == HIPDNN_EP_DATATYPE_INT8 ||
-                                         dataType == HIPDNN_EP_DATATYPE_UINT8);
+                                         dataType == HIPDNN_EP_DATATYPE_UINT8 ||
+                                         dataType == HIPDNN_EP_DATATYPE_INT16 ||
+                                         dataType == HIPDNN_EP_DATATYPE_UINT16);
     bool floatPool = dataType == HIPDNN_EP_DATATYPE_FLOAT ||
                      dataType == HIPDNN_EP_DATATYPE_HALF ||
                      dataType == HIPDNN_EP_DATATYPE_BFLOAT16 ||
                      dataType == HIPDNN_EP_DATATYPE_DOUBLE;
-    if (!floatPool && !int8Max)
+    // With quantized I/O the element type is the storage type of the codes,
+    // which the verifier holds to 8 or 16 bits, for every mode.
+    std::optional<QdqIo> qdqIo = getQdqIo(op.getOperation());
+    if (qdqIo && hasIndices)
       return rewriter.notifyMatchFailure(
-          op, "pool: only f16 / f32 / bf16 / f64, or i8 / ui8 MaxPool");
+          op, "pool: no argmax indices with quantized I/O");
+    if (!qdqIo && !floatPool && !int8Max)
+      return rewriter.notifyMatchFailure(
+          op, "pool: only f16 / f32 / bf16 / f64, or i8 / ui8 / i16 / ui16 "
+              "MaxPool");
 
     Value statePtr = adaptor.getCtx();
     Value inputPtr =
@@ -190,9 +231,12 @@ struct PoolOpLowering : public ConvertOpToLLVMPattern<PoolOp> {
     addI64(hasIdx);
     addI64(countIncludePad);
     addI64(pNorm);
+    if (qdqIo)
+      appendQdqIoArgs(*qdqIo, rewriter, loc, paramTypes, args);
 
     FailureOr<LLVM::LLVMFuncOp> funcOp = LLVM::lookupOrCreateFn(
-        rewriter, module, kWrapPool, paramTypes, i32Type);
+        rewriter, module, qdqIo ? kWrapPoolQdq : kWrapPool, paramTypes,
+        i32Type);
     if (failed(funcOp))
       return failure();
     LLVM::CallOp::create(rewriter, loc, *funcOp, args);

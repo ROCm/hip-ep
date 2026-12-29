@@ -17,6 +17,9 @@
 // COVERAGE:
 // - Floats become reciprocal-then-multiply, with the zero shift tosa.mul's
 //   verifier requires
+// - f16 is widened to f32 around the reciprocal and multiply, because the f16
+//   reciprocal of a divisor below 2^-16 overflows to inf and 0 / eps would
+//   become 0 * inf = NaN
 // - Signless i32 and i64, the only widths tosa.intdiv accepts, become intdiv
 // - The reciprocal is taken at the divisor's own shape, so a broadcasting
 //   divisor is reciprocated once per distinct element rather than once per
@@ -95,9 +98,13 @@ func.func @div_i64(%ctx: !hip.context, %x: tensor<4xi64>, %y: tensor<4xi64>,
 // being widened to the result first: four reciprocals instead of thirty-two,
 // with the multiply broadcasting them back up. Taking it at the result shape
 // would verify just as well, which is why this is pinned.
+// The operands are f16, so both are widened to f32 first.
 // CHECK-LABEL: func.func @div_broadcast_divisor
-// CHECK: %[[RECIP:.*]] = tosa.reciprocal %arg2 : (tensor<4x1xf16>) -> tensor<4x1xf16>
-// CHECK: tosa.mul %arg1, %[[RECIP]], %{{.*}} : (tensor<4x8xf16>, tensor<4x1xf16>, tensor<1xi8>) -> tensor<4x8xf16>
+// CHECK: %[[X:.*]] = tosa.cast %arg1{{.*}} : (tensor<4x8xf16>) -> tensor<4x8xf32>
+// CHECK: %[[Y:.*]] = tosa.cast %arg2{{.*}} : (tensor<4x1xf16>) -> tensor<4x1xf32>
+// CHECK: %[[RECIP:.*]] = tosa.reciprocal %[[Y]] : (tensor<4x1xf32>) -> tensor<4x1xf32>
+// CHECK: %[[Q:.*]] = tosa.mul %[[X]], %[[RECIP]], %{{.*}} : (tensor<4x8xf32>, tensor<4x1xf32>, tensor<1xi8>) -> tensor<4x8xf32>
+// CHECK: tosa.cast %[[Q]]{{.*}} : (tensor<4x8xf32>) -> tensor<4x8xf16>
 // CHECK-NOT: hip.div
 func.func @div_broadcast_divisor(%ctx: !hip.context, %x: tensor<4x8xf16>,
                                  %y: tensor<4x1xf16>, %init: tensor<4x8xf16>)
@@ -116,8 +123,11 @@ func.func @div_broadcast_divisor(%ctx: !hip.context, %x: tensor<4x8xf16>,
 // CHECK-LABEL: func.func @div_rank_extending
 // CHECK: %[[SHAPE:.*]] = tosa.const_shape values(dense<1> : tensor<4xindex>)
 // CHECK: %[[RESHAPED:.*]] = tosa.reshape %arg2, %[[SHAPE]] : (tensor<f16>, !tosa.shape<4>) -> tensor<1x1x1x1xf16>
-// CHECK: %[[RECIP:.*]] = tosa.reciprocal %[[RESHAPED]] : (tensor<1x1x1x1xf16>) -> tensor<1x1x1x1xf16>
-// CHECK: tosa.mul %arg1, %[[RECIP]], %{{.*}} : (tensor<1x64x112x112xf16>, tensor<1x1x1x1xf16>, tensor<1xi8>) -> tensor<1x64x112x112xf16>
+// CHECK: %[[X:.*]] = tosa.cast %arg1{{.*}} : (tensor<1x64x112x112xf16>) -> tensor<1x64x112x112xf32>
+// CHECK: %[[Y:.*]] = tosa.cast %[[RESHAPED]]{{.*}} : (tensor<1x1x1x1xf16>) -> tensor<1x1x1x1xf32>
+// CHECK: %[[RECIP:.*]] = tosa.reciprocal %[[Y]] : (tensor<1x1x1x1xf32>) -> tensor<1x1x1x1xf32>
+// CHECK: %[[Q:.*]] = tosa.mul %[[X]], %[[RECIP]], %{{.*}} : (tensor<1x64x112x112xf32>, tensor<1x1x1x1xf32>, tensor<1xi8>) -> tensor<1x64x112x112xf32>
+// CHECK: tosa.cast %[[Q]]{{.*}} : (tensor<1x64x112x112xf32>) -> tensor<1x64x112x112xf16>
 // CHECK-NOT: hip.div
 func.func @div_rank_extending(%ctx: !hip.context, %x: tensor<1x64x112x112xf16>,
                               %y: tensor<f16>, %init: tensor<1x64x112x112xf16>)

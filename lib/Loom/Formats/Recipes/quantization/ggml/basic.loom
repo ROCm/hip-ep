@@ -1,0 +1,176 @@
+// Copyright (C) 2026 Advanced Micro Devices, Inc. All rights reserved.
+// Licensed under the MIT License.
+
+// Scalar block decoders that follow GGML's storage order.
+// Each call returns one F32 weight from a complete caller-supplied block.
+// The caller supplies an element index inside that block and its exact byte extent.
+// The semantic adapter validates the layout before native preparation proves field access bounds.
+// These helpers contain no matrix loops, output stores, shared storage or barriers.
+// Keep reconstruction multiplications and additions separate; the contraction selects its own accumulation and operand-rounding policy.
+func.decl @hip_u8(%size: index, %b: view<[%size]xi8>, %offset: index) -> (index)
+func.decl @hip_u32(%size: index, %b: view<[%size]xi8>, %offset: index) -> (i32)
+func.decl @hip_f16(%size: index, %b: view<[%size]xi8>, %offset: index) -> (f32)
+func.decl @hip_float(index) -> (f32)
+func.decl @hip_signed_byte(index) -> (index)
+func.decl @hip_bits(index, index, index) -> (index)
+func.decl @hip_nibble(%size: index, %b: view<[%size]xi8>, %offset: index, %e: index) -> (index)
+// Q1_0 stores 128 weights in eighteen bytes: F16 d followed by sixteen code bytes.
+// Element e uses bit e%8 of byte 2+e/8. Bit 0 gives -d; bit 1 gives +d.
+func.def public inline @hip_decode_q1_0(%size: index, %b: view<[%size]xi8>, %e: index) -> (f32) {
+  %zero = index.constant 0 : index
+  %one = index.constant 1 : index
+  %two = index.constant 2 : index
+  %eight = index.constant 8 : index
+  %i0 = index.div %e, %eight : index
+  %i = index.add %i0, %two : index
+  %shift = index.rem %e, %eight : index
+  %raw = func.call @hip_u8(%size, %b, %i) : (index, view<[%size]xi8>, index) -> (index)
+  %bit = func.call @hip_bits(%raw, %shift, %one) : (index, index, index) -> (index)
+  %twice = index.mul %bit, %two : index
+  %signed = index.sub %twice, %one : index
+  %q = func.call @hip_float(%signed) : (index) -> (f32)
+  %d = func.call @hip_f16(%size, %b, %zero) : (index, view<[%size]xi8>, index) -> (f32)
+  %v = scalar.mulf %q, %d : f32
+  func.return %v : f32
+}
+
+// Q2_0 stores 64 weights in eighteen bytes: F16 d followed by sixteen code bytes.
+// Each byte holds four consecutive two-bit codes, starting at its least significant bits.
+// Reconstruct (code - 1) * d in F32. All encoded codes 0..3 have defined decoding.
+func.def public inline @hip_decode_q2_0(%size: index, %b: view<[%size]xi8>, %e: index) -> (f32) {
+  %zero = index.constant 0 : index
+  %one = index.constant 1 : index
+  %two = index.constant 2 : index
+  %three = index.constant 3 : index
+  %four = index.constant 4 : index
+  %i0 = index.div %e, %four : index
+  %i = index.add %i0, %two : index
+  %lane = index.rem %e, %four : index
+  %shift = index.mul %lane, %two : index
+  %raw = func.call @hip_u8(%size, %b, %i) : (index, view<[%size]xi8>, index) -> (index)
+  %bits = func.call @hip_bits(%raw, %shift, %three) : (index, index, index) -> (index)
+  %signed = index.sub %bits, %one : index
+  %q = func.call @hip_float(%signed) : (index) -> (f32)
+  %d = func.call @hip_f16(%size, %b, %zero) : (index, view<[%size]xi8>, index) -> (f32)
+  %v = scalar.mulf %q, %d : f32
+  func.return %v : f32
+}
+
+// Decode element %e (0..31) from one Q4/Q5 block. Each payload byte stores
+// two four-bit codes: its low nibble is element j, its high nibble is j+16.
+// Q5 adds a separate one-bit plane to form five-bit codes.
+// The caller fixes %five and %minimum at compilation, removing unused paths.
+//
+// Format  %five  %minimum  Block layout                       %qs (byte offset)
+// Q4_0    false  false     F16 d | 16 payload bytes             2
+// Q4_1    false  true      F16 d | F16 min | 16 payload bytes   4
+// Q5_0    true   false     F16 d | 4 high-bit bytes | payload   6
+// Q5_1    true   true      F16 d | F16 min | high bits | payload 8
+//
+// This helper returns F32. Stored F16 scale/minimum values are widened to F32
+// before arithmetic. A matmul's operand policy controls any later F16 rounding.
+func.def public inline @hip_decode_q45(%size: index, %b: view<[%size]xi8>, %e: index, %five: i1, %minimum: i1) -> (f32) {
+  %zero = index.constant 0 : index
+  %one = index.constant 1 : index
+  %two = index.constant 2 : index
+  %four = index.constant 4 : index
+  %eight = index.constant 8 : index
+  %sixteen = index.constant 16 : index
+  // Skip d (2 bytes), or d and min (4 bytes). Q5 then skips its 4-byte
+  // high-bit plane. %qs points to the first of the 16 nibble payload bytes.
+  %header = scf.if %minimum -> (index) {
+    scf.yield %four : index
+  } else {
+    scf.yield %two : index
+  }
+  %qs = scf.if %five -> (index) {
+    %after_high = index.add %header, %four : index
+    scf.yield %after_high : index
+  } else {
+    scf.yield %header : index
+  }
+  // hip_nibble in bytes.loom computes:
+  //   byte = b[qs + (e % 16)]; low = (byte >> (4 * (e / 16))) & 0x0F.
+  // Integer division selects the plane. For b[qs] = 0xB3 = 1011 0011:
+  //   e=0:  shift 0, 0xB3 & 0x0F        = 0x03 = 3.
+  //   e=16: shift 4, (0xB3 >> 4) & 0x0F = 0x0B = 11.
+  // Elements 0 and 16 share this byte; elements 0 and 1 do not.
+  %low = func.call @hip_nibble(%size, %b, %qs, %e) : (index, view<[%size]xi8>, index, index) -> (index)
+  %code = scf.if %five -> (index) {
+    // The extra bit for e is (b[header + e/8] >> (e%8)) & 1.
+    // For e=0, low=3 and b[header]=0x01 give bit=1 and code=3+16=19.
+    // A zero extra bit leaves code=3. Thus Q5 codes cover 0..31.
+    %byte = index.div %e, %eight : index
+    %i = index.add %header, %byte : index
+    %shift = index.rem %e, %eight : index
+    %raw = func.call @hip_u8(%size, %b, %i) : (index, view<[%size]xi8>, index) -> (index)
+    %bit = func.call @hip_bits(%raw, %shift, %one) : (index, index, index) -> (index)
+    %high = index.mul %bit, %sixteen : index
+    %value = index.add %low, %high : index
+    scf.yield %value : index
+  } else {
+    scf.yield %low : index
+  }
+  // _0 formats subtract the midpoint: Q4 maps 0..15 to -8..7;
+  // Q5 maps 0..31 to -16..15. This is subtraction, not a signed nibble cast.
+  // In the example, Q4 code 3 becomes -5; Q5 code 19 becomes 3.
+  // _1 formats keep the unsigned code and add their stored minimum later.
+  %centered = scf.if %minimum -> (index) {
+    scf.yield %code : index
+  } else {
+    %mid = scf.if %five -> (index) {
+      scf.yield %sixteen : index
+    } else {
+      scf.yield %eight : index
+    }
+    %value = index.sub %code, %mid : index
+    scf.yield %value : index
+  }
+  // Convert the small signed integer numerically to F32: -5 becomes -5.0f.
+  // hip_f16 reads the scale's F16 bits and widens the value to F32.
+  // Example: bytes [0x00,0x38] encode F16 0.5, so d is F32 0.5 here.
+  %q = func.call @hip_float(%centered) : (index) -> (f32)
+  %d = func.call @hip_f16(%size, %b, %zero) : (index, view<[%size]xi8>, index) -> (f32)
+  // Q4_0 example: (3-8)*0.5 = -2.5; element 16 gives (11-8)*0.5 = 1.5.
+  // Q5_0 example with its extra bit set: (19-16)*0.5 = 1.5.
+  %scaled = scalar.mulf %q, %d : f32
+  %result = scf.if %minimum -> (f32) {
+    // _1 uses weight = F32(code)*F32(d) + F32(min), with separate mul/add.
+    // For min=-1.0, Q4_1 code 3 gives 3*0.5-1 = 0.5;
+    // Q5_1 code 19 gives 19*0.5-1 = 8.5. No midpoint is subtracted.
+    %min = func.call @hip_f16(%size, %b, %two) : (index, view<[%size]xi8>, index) -> (f32)
+    %v = scalar.addf %scaled, %min : f32
+    scf.yield %v : f32
+  } else {
+    scf.yield %scaled : f32
+  }
+  // Return the decoded weight as F32; do not round it to F16 here.
+  // The WMMA path uses packet decoders and rounds their F32 weights with
+  // vector.fptrunc in matmul/cores/wmma_core.loom.
+  // The row path applies its operand policy in matmul/cores/block_dot.loom.
+  func.return %result : f32
+}
+
+// Q8_1's auxiliary sum and Q8_K's block sums do not alter decoded elements.
+// Q8_0 has 32 signed bytes after F16 d; qs is 2 and wide is false.
+// Q8_1 has 32 signed bytes after F16 d and its auxiliary sum; qs is 4 and wide is false.
+// Q8_K has 256 signed bytes after F32 d; qs is 4 and wide is true.
+// The caller fixes qs and wide for the validated format. Interpret each code as signed before multiplying by d.
+// Preserve F32 scale bits for Q8_K, including small values; do not replace its scale with F16.
+func.def public inline @hip_decode_q8(%size: index, %b: view<[%size]xi8>, %e: index, %qs: index, %wide: i1) -> (f32) {
+  %zero = index.constant 0 : index
+  %i = index.add %qs, %e : index
+  %raw = func.call @hip_u8(%size, %b, %i) : (index, view<[%size]xi8>, index) -> (index)
+  %signed = func.call @hip_signed_byte(%raw) : (index) -> (index)
+  %q = func.call @hip_float(%signed) : (index) -> (f32)
+  %d = scf.if %wide -> (f32) {
+    %bits = func.call @hip_u32(%size, %b, %zero) : (index, view<[%size]xi8>, index) -> (i32)
+    %v = scalar.bitcast %bits : i32 to f32
+    scf.yield %v : f32
+  } else {
+    %v = func.call @hip_f16(%size, %b, %zero) : (index, view<[%size]xi8>, index) -> (f32)
+    scf.yield %v : f32
+  }
+  %result = scalar.mulf %q, %d : f32
+  func.return %result : f32
+}

@@ -36,7 +36,7 @@ namespace mlir::ggml::shared {
 /// What GGML asserts of an operation's operands: extent `dimension` of the
 /// operand at `slot` is extent `otherDimension` of the one at `otherSlot`.
 /// Said where the capture saw the two equal and more than one (an extent of
-/// one is a broadcast, or no evidence).
+/// one is a broadcast, or no evidence), or one of an index list's.
 inline void equateCaptured(Value operand, int64_t slot, unsigned dimension,
                            Value other, int64_t otherSlot,
                            unsigned otherDimension,
@@ -48,7 +48,10 @@ inline void equateCaptured(Value operand, int64_t slot, unsigned dimension,
   // The tensor type spells GGML's dimensions outermost first.
   const int64_t x = a.getDimSize(kGgmlRank - 1 - dimension);
   const int64_t y = b.getDimSize(kGgmlRank - 1 - otherDimension);
-  if (ShapedType::isDynamic(x) || x != y || x <= 1)
+  // Not an index list's one: its one index is one row, position or cell.
+  const bool indices = isa<IntegerType>(a.getElementType()) ||
+                       isa<IntegerType>(b.getElementType());
+  if (ShapedType::isDynamic(x) || x != y || x < 1 || (x == 1 && !indices))
     return;
   constraints.equate(slot, dimension, otherSlot, otherDimension);
 }

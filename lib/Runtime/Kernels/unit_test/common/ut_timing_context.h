@@ -86,12 +86,38 @@ inline uint64_t rememberResult(double median_ms) {
   return id;
 }
 
+// Capture the single result produced by a specific measured invocation. An ID
+// remains unique when several implementations return exactly the same median.
+class ResultCapture {
+ public:
+  ResultCapture() : first_id_(nextRecordId), case_(currentCase) {}
+  uint64_t recordId(double ms) const {
+    const CompletedRecord* selected = nullptr;
+    for (const auto& record : completedRecords) {
+      if (record.id >= first_id_) {
+        if (selected)
+          throw std::runtime_error("UT timing: result capture has multiple records");
+        selected = &record;
+      }
+    }
+    if (!selected || selected->median_ms != ms || selected->bound ||
+        case_.leaf != currentCase.leaf || case_.shape != currentCase.shape)
+      throw std::runtime_error("UT timing: result capture has no matching record");
+    return selected->id;
+  }
+ private:
+  uint64_t first_id_;
+  CaseContext case_;
+};
+
 inline void emitCsvBinding(const std::string& shape, const std::string& config,
-                           const std::string& verdict, double rel_l2, double ms) {
+                           const std::string& verdict, double rel_l2, double ms,
+                           uint64_t record_id = 0) {
   if (!(ms > 0.0)) return;  // A declined/error case has no timing PASS.
   CompletedRecord* selected = nullptr;
   for (auto& record : completedRecords) {
-    if (!record.bound && record.median_ms == ms) {
+    if (!record.bound && record.median_ms == ms &&
+        (record_id == 0 || record.id == record_id)) {
       if (selected) throw std::runtime_error("UT timing: ambiguous CSV result binding");
       selected = &record;
     }

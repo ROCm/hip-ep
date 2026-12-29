@@ -309,6 +309,40 @@ module {
 
 // -----
 
+// Rank-4 BNSH whose result type leaves num_heads and head_dim dynamic. Y's
+// static dims follow from Q and V, so the output is built as [1, 8, S, 64]
+// and cast back to the declared type.
+module {
+  func.func @main_graph(
+      %query: tensor<1x8x?x64xf32>,
+      %key: tensor<1x8x?x64xf32>,
+      %value: tensor<1x8x?x64xf32>,
+      %attn_mask: tensor<1x1x?x?xf32>)
+      -> tensor<1x?x?x?xf32> {
+
+    // CHECK-LABEL: func.func @main_graph
+    // CHECK-SAME: (%[[CTXDY:.*]]: !hip.context,
+
+    %y = "onnx.Attention"(%query, %key, %value, %attn_mask)
+        {is_causal = 0 : si64,
+         scale = 1.250000e-01 : f32,
+         softcap = 0.000000e+00 : f32}
+        : (tensor<1x8x?x64xf32>, tensor<1x8x?x64xf32>,
+           tensor<1x8x?x64xf32>, tensor<1x1x?x?xf32>)
+        -> tensor<1x?x?x?xf32>
+
+    // CHECK: hip.gqa(%[[CTXDY]])
+    // CHECK-SAME: outs(%{{.*}} : tensor<1x?x512xf32>,
+    // CHECK: hip.transpose(%[[CTXDY]]) ins(%{{.*}} : tensor<1x?x8x64xf32>)
+    // CHECK: tensor.cast %{{.*}} : tensor<1x8x?x64xf32> to tensor<1x?x?x?xf32>
+    // CHECK-NOT: onnx.Attention
+
+    return %y : tensor<1x?x?x?xf32>
+  }
+}
+
+// -----
+
 // KV-cache-sharing decoder layer (Gemma-4-E2B layers 15..34): the layers past
 // the sharing point have NO past_key/past_value and NO present outputs -- they
 // re-read an earlier layer's COMPLETE present.* cache, so K/V arrive at full

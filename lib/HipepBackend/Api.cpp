@@ -40,6 +40,14 @@ HIPEP_BACKEND_API int hipep_backend_abi_version(void) {
   return HIPEP_BACKEND_ABI_VERSION;
 }
 
+HIPEP_BACKEND_API void hipep_backend_prepare(void) {
+  try {
+    hipep_backend::prepareRuntime();
+  } catch (const std::exception &e) {
+    lastError = e.what();
+  }
+}
+
 HIPEP_BACKEND_API hipep_backend_ctx *hipep_backend_open(int device,
                                                         const char *cache_dir) {
   try {
@@ -55,7 +63,8 @@ HIPEP_BACKEND_API hipep_backend_ctx *hipep_backend_open(int device,
 HIPEP_BACKEND_API int
 hipep_backend_supports(hipep_backend_ctx *ctx,
                        const hipep_backend_split_desc *node) {
-  return ctx != nullptr && node != nullptr && hipep_backend::supports(*node)
+  return ctx != nullptr && ctx->engine && node != nullptr &&
+                 ctx->engine->supports(*node)
              ? 1
              : 0;
 }
@@ -95,16 +104,25 @@ hipep_backend_compile(hipep_backend_ctx *ctx,
 HIPEP_BACKEND_API int hipep_backend_run(hipep_backend_code *code,
                                         void *const *tensor_data,
                                         void *stream) {
-  if (code == nullptr || tensor_data == nullptr || stream != nullptr) {
-    lastError = "no code or tensors, or a stream (reserved)";
+  if (code == nullptr || tensor_data == nullptr) {
+    lastError = "no code or tensors";
     return 1;
   }
   std::string error;
-  if (!code->engine->run(*code, tensor_data, error)) {
+  if (!code->engine->run(*code, tensor_data, stream, error)) {
     lastError = error;
     return 1;
   }
   return 0;
+}
+
+HIPEP_BACKEND_API int hipep_backend_synchronize(hipep_backend_code *code) {
+  lastError.clear();
+  if (!code) {
+    lastError = "no code";
+    return 1;
+  }
+  return code->engine->synchronize(*code, lastError) ? 0 : 1;
 }
 
 HIPEP_BACKEND_API void hipep_backend_close(hipep_backend_ctx *ctx) {

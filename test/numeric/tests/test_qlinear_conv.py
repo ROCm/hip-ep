@@ -273,6 +273,88 @@ def _make_requant_conv(
     return model, _random_q(rng, x_dtype, x_shape)
 
 
+def _ep_session(model_runner, model, path):
+    """A session on the HIP EP alone, for runs that must fail on the EP."""
+    import onnx
+    import onnxruntime as ort
+
+    backend = model_runner.backend
+    if not hasattr(backend, "_ep_device"):
+        pytest.skip("requires the ORT EP backend")
+    onnx.save(model, path)
+    options = ort.SessionOptions()
+    options.add_session_config_entry("session.disable_cpu_ep_fallback", "1")
+    options.add_provider_for_devices(
+        [backend._ep_device], dict(backend._provider_options)
+    )
+    return ort.InferenceSession(str(path), sess_options=options)
+
+
+def _set_dim(value_info, index: int, name: str) -> None:
+    """Make one static dim of a graph value symbolic, so the model accepts any
+    size there at runtime."""
+    dim = value_info.type.tensor_type.shape.dim[index]
+    dim.ClearField("dim_value")
+    dim.dim_param = name
+
+
+class TestQLinearConvDynamicSpatial:
+    """Dynamic H and W on the input and output. The output's spatial extent
+    follows the convolution formula, not the input's, so the init buffer must
+    be sized from it."""
+
+    @pytest.mark.parametrize("hw", [(8, 8), (5, 9)])
+    def test_stride2_with_bias(self, model_runner, hw):
+        model = _make_qlinear_conv(
+            [1, 3, 8, 8],
+            [4, 3, 3, 3],
+            group=1,
+            stride=2,
+            pad=1,
+            bias=True,
+            per_channel=False,
+        )
+        _set_dim(model.graph.input[0], 2, "H")
+        _set_dim(model.graph.input[0], 3, "W")
+        _set_dim(model.graph.output[0], 2, "Ho")
+        _set_dim(model.graph.output[0], 3, "Wo")
+
+        h, w = hw
+        x = np.random.default_rng(31).integers(0, 5, size=(1, 3, h, w), dtype=np.uint8)
+        actual, expected = model_runner.run_sample(model, [x])
+        compare_outputs(actual, expected, atol=0, rtol=0)
+
+    @pytest.mark.parametrize("hw", [(2, 8), (8, 1), (1, 1)])
+    def test_kernel_larger_than_input(self, model_runner, tmp_path, hw):
+        """A 3x3, stride-2, unpadded window over an input with H or W below 3 has
+        no output. Signed division would round the negative span up to a
+        window, so the run must fail instead, as it does for a static shape;
+        a valid size on the same session still succeeds."""
+        model = _make_qlinear_conv(
+            [1, 3, 9, 9],
+            [4, 3, 3, 3],
+            group=1,
+            stride=2,
+            pad=0,
+            bias=True,
+            per_channel=False,
+        )
+        _set_dim(model.graph.input[0], 2, "H")
+        _set_dim(model.graph.input[0], 3, "W")
+        _set_dim(model.graph.output[0], 2, "Ho")
+        _set_dim(model.graph.output[0], 3, "Wo")
+        session = _ep_session(model_runner, model, tmp_path / "qconv_small.onnx")
+
+        rng = np.random.default_rng(41)
+        h, w = hw
+        with pytest.raises(Exception):
+            session.run(None, {"x": rng.integers(0, 5, (1, 3, h, w), dtype=np.uint8)})
+        out = session.run(
+            None, {"x": rng.integers(0, 5, (1, 3, 9, 9), dtype=np.uint8)}
+        )[0]
+        assert out.shape == (1, 4, 4, 4)
+
+
 class TestQLinearConvRequantize:
     """Full-range activations and zero points with an f32 requantize.
 

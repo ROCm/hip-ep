@@ -13,6 +13,7 @@ add_library(HipToLLVM STATIC
   ConvTransposeLowering.cpp
   MatmulLowering.cpp
   RocMlirLowering.cpp
+  WinogradConvLowering.cpp
   ElementwiseLowering.cpp
   PowerLowering.cpp
   ActivationLowering.cpp
@@ -34,6 +35,8 @@ add_library(HipToLLVM STATIC
   TransposeLowering.cpp
   RopeLowering.cpp
   GqaLowering.cpp
+  MlaAttentionLowering.cpp
+  GqaCachedLowering.cpp
   MultiHeadAttentionLowering.cpp
   PagedAttentionLowering.cpp
   MatMulNBitsLowering.cpp
@@ -47,6 +50,7 @@ add_library(HipToLLVM STATIC
   NGramHashMappingLowering.cpp
   GemmLowering.cpp
   WhereLowering.cpp
+  BitwiseLowering.cpp
   EqualLowering.cpp
   OrLowering.cpp
   AndLowering.cpp
@@ -55,6 +59,8 @@ add_library(HipToLLVM STATIC
   GatedDeltaNetLowering.cpp
   DynamicSparseAttentionLowering.cpp
   SparseAttentionIndexerLowering.cpp
+  PackedSparseAttentionIndexerLowering.cpp
+  SparsePagedAttentionLowering.cpp
   UnaryElementwiseLowering.cpp
   CumSumLowering.cpp
   PadLowering.cpp
@@ -80,6 +86,8 @@ add_library(HipToLLVM STATIC
   RoiAlignLowering.cpp
   GlobalPoolLowering.cpp
   QElementwiseLowering.cpp
+  ReduceProductLowering.cpp
+  SinkhornNormLowering.cpp
   QMatMulLowering.cpp
   QGemmLowering.cpp
   QConvLowering.cpp

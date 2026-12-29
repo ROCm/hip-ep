@@ -86,6 +86,36 @@ func.func @main_graph(%state: tensor<1x1x4x8xf16, #cache>, %updates: tensor<1x1x
 
 // -----
 
+// Rows copied into a view of a replacement and stored: the copy writes the
+// replacement, it reads nothing old (a recurrent state's row cleared, then
+// its slots written).
+// CHECK-LABEL: module attributes {test.case = "stored_into_replacement"}
+// CHECK: input_donation_eligible = true
+#state = #ggml.layout<ne = [4, 2, 1, 1], nb = [4, 16, 32, 32], offset = 0>
+#first = #ggml.layout<ne = [4, 1, 1, 1], nb = [4, 16, 16, 16], offset = 0>
+#second = #ggml.layout<ne = [4, 1, 1, 1], nb = [4, 16, 16, 16], offset = 16>
+#rows = #ggml.layout<ne = [4, 1, 1, 1], nb = [4, 16, 16, 16], offset = 0>
+module attributes {test.case = "stored_into_replacement"} {
+func.func @main_graph(%state: tensor<1x1x2x4xf32, #state>, %rows: tensor<1x1x1x4xf32, #rows>)
+    -> tensor<1x1x2x4xf32, #state>
+    attributes {ggml.state_pairs = [{name = "state.0", input_index = 0 : i64,
+      output_index = 0 : i64}]} {
+  %first = "ggml.view"(%state) : (tensor<1x1x2x4xf32, #state>) -> tensor<1x1x1x4xf32, #first>
+  %zeros = "ggml.fill"(%first) {in_place = true, value = 0.0 : f32}
+      : (tensor<1x1x1x4xf32, #first>) -> tensor<1x1x1x4xf32, #first>
+  %cleared = "ggml.store"(%state, %zeros)
+      : (tensor<1x1x2x4xf32, #state>, tensor<1x1x1x4xf32, #first>) -> tensor<1x1x2x4xf32, #state>
+  %second = "ggml.view"(%cleared) : (tensor<1x1x2x4xf32, #state>) -> tensor<1x1x1x4xf32, #second>
+  %copied = "ggml.cpy"(%rows, %second)
+      : (tensor<1x1x1x4xf32, #rows>, tensor<1x1x1x4xf32, #second>) -> tensor<1x1x1x4xf32, #second>
+  %stored = "ggml.store"(%cleared, %copied)
+      : (tensor<1x1x2x4xf32, #state>, tensor<1x1x1x4xf32, #second>) -> tensor<1x1x2x4xf32, #state>
+  return %stored : tensor<1x1x2x4xf32, #state>
+}
+}
+
+// -----
+
 // A same-shaped independent result cannot donate this state's buffer.
 // CHECK-LABEL: module attributes {test.case = "unrelated_result"}
 // CHECK: input_donation_eligible = false
@@ -148,3 +178,24 @@ func.func @main_graph() attributes {ggml.state_pairs = []} { return }
 func.func private @main_graph(tensor<1xf16>) -> tensor<1xf16>
     attributes {ggml.state_pairs = [{name = "state.0", input_index = 0 : i64,
                                     output_index = 0 : i64}]}
+
+// -----
+
+// A recurrent state's slots written whole through a view of them (a step's
+// kept states), read back as the state: the copy replaces it.
+// CHECK-LABEL: module attributes {test.case = "copied_into_slots"}
+// CHECK: input_donation_eligible = true
+#state = #ggml.layout<ne = [4, 2, 1, 1], nb = [4, 16, 32, 32], offset = 0>
+#slots = #ggml.layout<ne = [4, 1, 2, 1], nb = [4, 16, 16, 32], offset = 0>
+module attributes {test.case = "copied_into_slots"} {
+func.func @main_graph(%state: tensor<1x1x2x4xf32, #state>, %kept: tensor<1x2x1x4xf32, #slots>)
+    -> tensor<1x1x2x4xf32, #state>
+    attributes {ggml.state_pairs = [{name = "state.0", input_index = 0 : i64,
+      output_index = 0 : i64}]} {
+  %slots = "ggml.view"(%state) : (tensor<1x1x2x4xf32, #state>) -> tensor<1x2x1x4xf32, #slots>
+  %copied = "ggml.cpy"(%kept, %slots)
+      : (tensor<1x2x1x4xf32, #slots>, tensor<1x2x1x4xf32, #slots>) -> tensor<1x2x1x4xf32, #slots>
+  %whole = "ggml.reshape"(%copied) : (tensor<1x2x1x4xf32, #slots>) -> tensor<1x1x2x4xf32, #state>
+  return %whole : tensor<1x1x2x4xf32, #state>
+}
+}

@@ -1,0 +1,511 @@
+// Copyright (C) 2026 Advanced Micro Devices, Inc. All rights reserved.
+// Licensed under the MIT License.
+
+// Shared wide WMMA tile with compile-time F16 or F32 external storage.
+// The tile, fragment mapping, K order and F16 operand arena are shared.
+// Each wave computes M64 x N32 as eight M16 x N16 fragments. It keeps
+// eight independent F32 accumulators per lane, each with eight components.
+// The caller launches one wave per 2048 output elements. Eight threads stage
+// one operand row, with four values each for K32 or eight each for K64.
+// HIP owns the input and output buffers. This core owns the shared arena.
+// The command checks each proposed tile before it consumes rows or adds a
+// kernel to the image. A packed row may end after 32 weights, but a K64
+// stage reads both halves. Only the M128 and M256 launch layouts exist.
+func.def public pure inline @hip_wmma_wide_supported(%k: index, %stage_k: index, %tile_m: index) -> (i1) {
+  %zero = index.constant 0 : index
+  %k32 = index.constant 32 : index
+  %k64 = index.constant 64 : index
+  %m128 = index.constant 128 : index
+  %m256 = index.constant 256 : index
+  %stage32 = index.cmp eq, %stage_k, %k32 : index
+  %stage64 = index.cmp eq, %stage_k, %k64 : index
+  %tail32 = index.rem %k, %k32 : index
+  %tail64 = index.rem %k, %k64 : index
+  %aligned32 = index.cmp eq, %tail32, %zero : index
+  %aligned64 = index.cmp eq, %tail64, %zero : index
+  %can_stage32 = scalar.andi %stage32, %aligned32 : i1
+  %can_stage64 = scalar.andi %stage64, %aligned64 : i1
+  %complete_stages = scalar.ori %can_stage32, %can_stage64 : i1
+  %tile128 = index.cmp eq, %tile_m, %m128 : index
+  %tile256 = index.cmp eq, %tile_m, %m256 : index
+  %valid_tile = scalar.ori %tile128, %tile256 : i1
+  %supported = scalar.andi %complete_stages, %valid_tile : i1
+  func.return %supported : i1
+}
+
+template.decl device @hip.matrix.f16_16x16x16.operand_width() -> (index)
+template.decl @hip.packed.wide.complete_weight_tiles() -> (i1)
+func.decl @hip_decode4(%format: index, %s: index, %b: view<[%s]xi8>,
+    %e: index, %ts: index, %t: view<[%ts]xi8>) -> (vector<4xf32>)
+
+func.def public inline @hip_wmma_wide_tile(%half_storage: i1, %half_output: i1, %format: index, %n: index, %k_arg: index,
+    %block_elements: index, %block_bytes: index, %packed_size: index,
+    %table_size: index, %stage_width_arg: index, %tile_m_arg: index,
+    %tile_n_arg: index, %m: index, %a: buffer, %b: view<[%packed_size]xi8>,
+    %tables: view<[%table_size]xi8>, %y: buffer) {
+  %zero = index.constant 0 : index
+  %eight = index.constant 8 : index
+  %sixteen = index.constant 16 : index
+  %operand_width = template.apply<@hip.matrix.f16_16x16x16.operand_width>() : () -> (index)
+  %thirty_two = index.constant 32 : index
+  %sixty_four = index.constant 64 : index
+  %origin = index.constant 0 : offset
+  %half_bytes = index.constant 2 : offset
+  // The command must supply static stage32 or stage64, with K divisible by the
+  // selected stage width. These preconditions are not repaired at runtime.
+  %stage_width = index.assume %stage_width_arg [range(%stage_width_arg, 32, 64), multiple_of(%stage_width_arg, 32)] : index
+  %tile_m = index.assume %tile_m_arg [range(%tile_m_arg, 128, 256), multiple_of(%tile_m_arg, 128)] : index
+  %tile_n = index.assume %tile_n_arg [range(%tile_n_arg, 128, 256), multiple_of(%tile_n_arg, 128)] : index
+  %elements_per_stage_row = index.constant 512 : index
+  %tile_elements = index.mul %tile_m, %tile_n : index
+  %stage_row_step = index.div %tile_elements, %elements_per_stage_row : index
+  %wave_columns = index.div %tile_n, %thirty_two : index
+  %arena_rows = index.add %tile_n, %tile_m : index
+  %stage_pitch = index.add %stage_width, %eight : index
+  %thread_stage_elements = index.div %stage_width, %eight : index
+  %weight_elements = index.mul %tile_n, %stage_pitch : index
+  %arena_elements = index.mul %arena_rows, %stage_pitch : index
+  %weight_bytes = index.scale %weight_elements, %half_bytes : index, offset -> offset
+  %arena_bytes = index.scale %arena_elements, %half_bytes : index, offset -> offset
+  %wide_stage = index.cmp eq, %stage_width, %sixty_four : index
+  %k = scf.if %wide_stage -> (index) {
+    %aligned_k = index.assume %k_arg [multiple_of(%k_arg, 64)] : index
+    scf.yield %aligned_k : index
+  } else {
+    %aligned_k = index.assume %k_arg [multiple_of(%k_arg, 32)] : index
+    scf.yield %aligned_k : index
+  }
+  %wave_bytes = index.constant 1024 : offset
+  %wave = kernel.subgroup.id : index
+  %tid = kernel.workitem.id<x> : index
+  %group_n = kernel.workgroup.id<x> : index
+  %group_m = kernel.workgroup.id<y> : index
+  %base_n = index.mul %group_n, %tile_n : index
+  %base_m = index.mul %group_m, %tile_m : index
+  %wave_col = index.rem %wave, %wave_columns : index
+  %wave_row = index.div %wave, %wave_columns : index
+  %wave_n = index.mul %wave_col, %thirty_two : index
+  %wave_m = index.mul %wave_row, %sixty_four : index
+  %stage_row = index.div %tid, %eight : index
+  %stage_packet = index.rem %tid, %eight : index
+  %stage_k = index.mul %stage_packet, %thread_stage_elements : index
+  %row_blocks = index.div %k, %block_elements : index
+  %row_bytes = index.mul %row_blocks, %block_bytes : index
+  // Two F16 tiles use pitch stage_width+8, W followed by A.
+  // Each lane stages its rows in both operands; the static tile dimensions
+  // determine the row counts.
+  // After the last K barrier, each wave reuses an independent 1 KiB
+  // window at the start of the arena. No operand remains live then.
+  %arena = buffer.alloca<workgroup> align(16) %arena_bytes : buffer
+  %weight_tile = buffer.view %arena[%origin] : buffer -> view<[%tile_n]x[%stage_pitch]xf16>
+  %activation_tile = buffer.view %arena[%weight_bytes] : buffer -> view<[%tile_m]x[%stage_pitch]xf16>
+  %transpose = encoding.layout.strided [1, %stage_pitch] : encoding<layout>
+  %transposed_activation = buffer.view %arena[%weight_bytes] : buffer -> view<[%stage_width]x[%tile_m]xf16, %transpose>
+  %zeros = vector.splatf 0.0 : vector<8xf32>
+  %initial = vector.fragment<init> %zeros shape [%sixteen, %sixteen] : vector<8xf32>
+  %sum0, %sum1, %sum2, %sum3, %sum4, %sum5, %sum6, %sum7 = scf.for %ki = [%zero to %k step %stage_width](%acc0 = %initial : vector<8xf32>, %acc1 = %initial : vector<8xf32>, %acc2 = %initial : vector<8xf32>, %acc3 = %initial : vector<8xf32>, %acc4 = %initial : vector<8xf32>, %acc5 = %initial : vector<8xf32>, %acc6 = %initial : vector<8xf32>, %acc7 = %initial : vector<8xf32>) -> (vector<8xf32>, vector<8xf32>, vector<8xf32>, vector<8xf32>, vector<8xf32>, vector<8xf32>, vector<8xf32>, vector<8xf32>) {
+    %j = index.add %ki, %stage_k : index
+    %block = index.div %j, %block_elements : index
+    // Issue A reads before weight decoding. Holding the packets in registers
+    // permits overlap with independent weight reads. Actual overlap depends
+    // on the generated instructions and their dependencies.
+    %a_packet_count = index.div %tile_m, %stage_row_step : index
+    %tile_end_m = index.add %base_m, %tile_m : index
+    %full_m_tile = index.cmp ule, %tile_end_m, %m : index
+    %a0, %a1, %a2, %a3 = func.call @hip_wmma_wide_load_activations(%half_storage, %m, %k, %base_m, %stage_row, %stage_row_step, %j, %a_packet_count, %thread_stage_elements, %full_m_tile, %a) : (i1, index, index, index, index, index, index, index, index, i1, buffer) -> (vector<[%thread_stage_elements]xf16>, vector<[%thread_stage_elements]xf16>, vector<[%thread_stage_elements]xf16>, vector<[%thread_stage_elements]xf16>)
+    // All lanes stage their weight and activation rows. Inactive
+    // matrix rows are zero-filled, so every wave reaches the same barriers.
+    // Where the target enables it, a tile whose columns all exist stages its
+    // weights without column checks, so the lane's packet reads are not
+    // split by branches. The staged values are the same either way.
+    %complete_tiles = template.apply<@hip.packed.wide.complete_weight_tiles>() : () -> (i1)
+    %tile_end_n = index.add %base_n, %tile_n : index
+    %columns_exist = index.cmp ule, %tile_end_n, %n : index
+    %full_n_tile = scalar.andi %complete_tiles, %columns_exist : i1
+    %check_none = scalar.constant false : i1
+    %check_columns = scalar.constant true : i1
+    scf.if %full_n_tile {
+      func.call @hip_wmma_wide_stage_weights(%check_none, %format, %n, %base_n, %tile_n, %stage_row, %stage_row_step, %stage_k, %thread_stage_elements, %j, %block, %block_elements, %block_bytes, %row_bytes, %packed_size, %table_size, %stage_pitch, %b, %tables, %weight_tile) : (i1, index, index, index, index, index, index, index, index, index, index, index, index, index, index, index, index, view<[%packed_size]xi8>, view<[%table_size]xi8>, view<[%tile_n]x[%stage_pitch]xf16>)
+    } else {
+      func.call @hip_wmma_wide_stage_weights(%check_columns, %format, %n, %base_n, %tile_n, %stage_row, %stage_row_step, %stage_k, %thread_stage_elements, %j, %block, %block_elements, %block_bytes, %row_bytes, %packed_size, %table_size, %stage_pitch, %b, %tables, %weight_tile) : (i1, index, index, index, index, index, index, index, index, index, index, index, index, index, index, index, index, view<[%packed_size]xi8>, view<[%table_size]xi8>, view<[%tile_n]x[%stage_pitch]xf16>)
+    }
+    %ap0 = index.constant 0 : index
+    %a_live0 = index.cmp ult, %ap0, %a_packet_count : index
+    scf.if %a_live0 {
+      %local = index.madd %ap0, %stage_row_step, %stage_row : index
+      vector.store %a0, %activation_tile[%local, %stage_k] : vector<[%thread_stage_elements]xf16>, view<[%tile_m]x[%stage_pitch]xf16>
+    }
+    %ap1 = index.constant 1 : index
+    %a_live1 = index.cmp ult, %ap1, %a_packet_count : index
+    scf.if %a_live1 {
+      %local = index.madd %ap1, %stage_row_step, %stage_row : index
+      vector.store %a1, %activation_tile[%local, %stage_k] : vector<[%thread_stage_elements]xf16>, view<[%tile_m]x[%stage_pitch]xf16>
+    }
+    %ap2 = index.constant 2 : index
+    %a_live2 = index.cmp ult, %ap2, %a_packet_count : index
+    scf.if %a_live2 {
+      %local = index.madd %ap2, %stage_row_step, %stage_row : index
+      vector.store %a2, %activation_tile[%local, %stage_k] : vector<[%thread_stage_elements]xf16>, view<[%tile_m]x[%stage_pitch]xf16>
+    }
+    %ap3 = index.constant 3 : index
+    %a_live3 = index.cmp ult, %ap3, %a_packet_count : index
+    scf.if %a_live3 {
+      %local = index.madd %ap3, %stage_row_step, %stage_row : index
+      vector.store %a3, %activation_tile[%local, %stage_k] : vector<[%thread_stage_elements]xf16>, view<[%tile_m]x[%stage_pitch]xf16>
+    }
+    kernel.barrier<workgroup> scope(workgroup) ordering(acq_rel)
+    // Ascending K16 contractions span the selected stage. Reuse each weight
+    // fragment across four M fragments and each activation fragment across
+    // two N fragments.
+    %next0, %next1, %next2, %next3, %next4, %next5, %next6, %next7 = scf.for %kh = [%zero to %stage_width step %sixteen](%partial0 = %acc0 : vector<8xf32>, %partial1 = %acc1 : vector<8xf32>, %partial2 = %acc2 : vector<8xf32>, %partial3 = %acc3 : vector<8xf32>, %partial4 = %acc4 : vector<8xf32>, %partial5 = %acc5 : vector<8xf32>, %partial6 = %acc6 : vector<8xf32>, %partial7 = %acc7 : vector<8xf32>) -> (vector<8xf32>, vector<8xf32>, vector<8xf32>, vector<8xf32>, vector<8xf32>, vector<8xf32>, vector<8xf32>, vector<8xf32>) unroll {
+      %second_n = index.add %wave_n, %sixteen : index
+      %lhs0 = vector.fragment.load<lhs> %weight_tile[%wave_n, %kh] shape [%sixteen, %sixteen] : view<[%tile_n]x[%stage_pitch]xf16> -> vector<[%operand_width]xf16>
+      %lhs1 = vector.fragment.load<lhs> %weight_tile[%second_n, %kh] shape [%sixteen, %sixteen] : view<[%tile_n]x[%stage_pitch]xf16> -> vector<[%operand_width]xf16>
+      %offset0 = index.constant 0 : index
+      %m0 = index.add %wave_m, %offset0 : index
+      %rhs0 = vector.fragment.load<rhs> %transposed_activation[%kh, %m0] shape [%sixteen, %sixteen] : view<[%stage_width]x[%tile_m]xf16, %transpose> -> vector<[%operand_width]xf16>
+      %value0 = vector.mma %lhs0, %rhs0, %partial0 : vector<[%operand_width]xf16>, vector<[%operand_width]xf16>, vector<8xf32>
+      %value4 = vector.mma %lhs1, %rhs0, %partial4 : vector<[%operand_width]xf16>, vector<[%operand_width]xf16>, vector<8xf32>
+      %offset1 = index.constant 16 : index
+      %m1 = index.add %wave_m, %offset1 : index
+      %rhs1 = vector.fragment.load<rhs> %transposed_activation[%kh, %m1] shape [%sixteen, %sixteen] : view<[%stage_width]x[%tile_m]xf16, %transpose> -> vector<[%operand_width]xf16>
+      %value1 = vector.mma %lhs0, %rhs1, %partial1 : vector<[%operand_width]xf16>, vector<[%operand_width]xf16>, vector<8xf32>
+      %value5 = vector.mma %lhs1, %rhs1, %partial5 : vector<[%operand_width]xf16>, vector<[%operand_width]xf16>, vector<8xf32>
+      %offset2 = index.constant 32 : index
+      %m2 = index.add %wave_m, %offset2 : index
+      %rhs2 = vector.fragment.load<rhs> %transposed_activation[%kh, %m2] shape [%sixteen, %sixteen] : view<[%stage_width]x[%tile_m]xf16, %transpose> -> vector<[%operand_width]xf16>
+      %value2 = vector.mma %lhs0, %rhs2, %partial2 : vector<[%operand_width]xf16>, vector<[%operand_width]xf16>, vector<8xf32>
+      %value6 = vector.mma %lhs1, %rhs2, %partial6 : vector<[%operand_width]xf16>, vector<[%operand_width]xf16>, vector<8xf32>
+      %offset3 = index.constant 48 : index
+      %m3 = index.add %wave_m, %offset3 : index
+      %rhs3 = vector.fragment.load<rhs> %transposed_activation[%kh, %m3] shape [%sixteen, %sixteen] : view<[%stage_width]x[%tile_m]xf16, %transpose> -> vector<[%operand_width]xf16>
+      %value3 = vector.mma %lhs0, %rhs3, %partial3 : vector<[%operand_width]xf16>, vector<[%operand_width]xf16>, vector<8xf32>
+      %value7 = vector.mma %lhs1, %rhs3, %partial7 : vector<[%operand_width]xf16>, vector<[%operand_width]xf16>, vector<8xf32>
+      scf.yield %value0, %value1, %value2, %value3, %value4, %value5, %value6, %value7 : vector<8xf32>, vector<8xf32>, vector<8xf32>, vector<8xf32>, vector<8xf32>, vector<8xf32>, vector<8xf32>, vector<8xf32>
+    }
+    kernel.barrier<workgroup> scope(workgroup) ordering(acq_rel)
+    scf.yield %next0, %next1, %next2, %next3, %next4, %next5, %next6, %next7 : vector<8xf32>, vector<8xf32>, vector<8xf32>, vector<8xf32>, vector<8xf32>, vector<8xf32>, vector<8xf32>, vector<8xf32>
+  }
+  // All operand reads finish at the final collective K barrier. Result windows
+  // reuse the operand arena, with one 1 KiB window per wave. All threads reach
+  // both publication barriers, so later writes cannot race earlier reads.
+  %wave_offset = index.scale %wave, %wave_bytes : index, offset -> offset
+  %output_n = index.add %base_n, %wave_n : index
+  %output_m = index.add %base_m, %wave_m : index
+  %row_offset0 = index.constant 0 : index
+  %column_offset0 = index.constant 0 : index
+  %row0 = index.add %output_m, %row_offset0 : index
+  %column0 = index.add %output_n, %column_offset0 : index
+  func.call @hip_wmma_wide_store(%half_output, %m, %n, %row0, %column0, %sum0, %arena, %wave_offset, %y) : (i1, index, index, index, index, vector<8xf32>, buffer, offset, buffer)
+  %row_offset1 = index.constant 16 : index
+  %column_offset1 = index.constant 0 : index
+  %row1 = index.add %output_m, %row_offset1 : index
+  %column1 = index.add %output_n, %column_offset1 : index
+  func.call @hip_wmma_wide_store(%half_output, %m, %n, %row1, %column1, %sum1, %arena, %wave_offset, %y) : (i1, index, index, index, index, vector<8xf32>, buffer, offset, buffer)
+  %row_offset2 = index.constant 32 : index
+  %column_offset2 = index.constant 0 : index
+  %row2 = index.add %output_m, %row_offset2 : index
+  %column2 = index.add %output_n, %column_offset2 : index
+  func.call @hip_wmma_wide_store(%half_output, %m, %n, %row2, %column2, %sum2, %arena, %wave_offset, %y) : (i1, index, index, index, index, vector<8xf32>, buffer, offset, buffer)
+  %row_offset3 = index.constant 48 : index
+  %column_offset3 = index.constant 0 : index
+  %row3 = index.add %output_m, %row_offset3 : index
+  %column3 = index.add %output_n, %column_offset3 : index
+  func.call @hip_wmma_wide_store(%half_output, %m, %n, %row3, %column3, %sum3, %arena, %wave_offset, %y) : (i1, index, index, index, index, vector<8xf32>, buffer, offset, buffer)
+  %row_offset4 = index.constant 0 : index
+  %column_offset4 = index.constant 16 : index
+  %row4 = index.add %output_m, %row_offset4 : index
+  %column4 = index.add %output_n, %column_offset4 : index
+  func.call @hip_wmma_wide_store(%half_output, %m, %n, %row4, %column4, %sum4, %arena, %wave_offset, %y) : (i1, index, index, index, index, vector<8xf32>, buffer, offset, buffer)
+  %row_offset5 = index.constant 16 : index
+  %column_offset5 = index.constant 16 : index
+  %row5 = index.add %output_m, %row_offset5 : index
+  %column5 = index.add %output_n, %column_offset5 : index
+  func.call @hip_wmma_wide_store(%half_output, %m, %n, %row5, %column5, %sum5, %arena, %wave_offset, %y) : (i1, index, index, index, index, vector<8xf32>, buffer, offset, buffer)
+  %row_offset6 = index.constant 32 : index
+  %column_offset6 = index.constant 16 : index
+  %row6 = index.add %output_m, %row_offset6 : index
+  %column6 = index.add %output_n, %column_offset6 : index
+  func.call @hip_wmma_wide_store(%half_output, %m, %n, %row6, %column6, %sum6, %arena, %wave_offset, %y) : (i1, index, index, index, index, vector<8xf32>, buffer, offset, buffer)
+  %row_offset7 = index.constant 48 : index
+  %column_offset7 = index.constant 16 : index
+  %row7 = index.add %output_m, %row_offset7 : index
+  %column7 = index.add %output_n, %column_offset7 : index
+  func.call @hip_wmma_wide_store(%half_output, %m, %n, %row7, %column7, %sum7, %arena, %wave_offset, %y) : (i1, index, index, index, index, vector<8xf32>, buffer, offset, buffer)
+  func.return
+}
+
+// Decode and stage this lane's weight packets of one K stage: one four-value
+// packet for K32, two for K64, at rows stage_row + i * stage_row_step. The
+// selected schedules keep every packet inside its original quantization
+// block. With check_columns (a compile-time constant), packets of columns at
+// or beyond N are zero; without it the caller guarantees every column exists.
+func.def inline @hip_wmma_wide_stage_weights(%check_columns: i1, %format: index, %n: index,
+    %base_n: index, %tile_n: index, %stage_row: index, %stage_row_step: index,
+    %stage_k: index, %thread_stage_elements: index, %j: index, %block: index,
+    %block_elements: index, %block_bytes: index, %row_bytes: index,
+    %packed_size: index, %table_size: index, %stage_pitch: index,
+    %b: view<[%packed_size]xi8>, %tables: view<[%table_size]xi8>,
+    %weight_tile: view<[%tile_n]x[%stage_pitch]xf16>) {
+  %zero = index.constant 0 : index
+  %four = index.constant 4 : index
+  %all = scalar.constant true : i1
+  %half_zero = vector.splatf 0.0 : vector<4xf16>
+  %unchecked = scalar.xori %check_columns, %all : i1
+  scf.for %offset = [%zero to %tile_n step %stage_row_step] unroll {
+    %local_n = index.add %stage_row, %offset : index
+    %col = index.add %base_n, %local_n : index
+    %in_range = index.cmp ult, %col, %n : index
+    %valid = scalar.ori %unchecked, %in_range : i1
+    scf.for %packet_offset = [%zero to %thread_stage_elements step %four] unroll {
+      %packet_global = index.add %j, %packet_offset : index
+      %packet_within = index.rem %packet_global, %block_elements : index
+      %packet_stage_k = index.add %stage_k, %packet_offset : index
+      %weight = scf.if %valid -> (vector<4xf16>) {
+        %row_offset = index.mul %col, %row_bytes : index
+        %block_offset = index.madd %block, %block_bytes, %row_offset : index
+        %block_view = view.subview %b[%block_offset] : view<[%packed_size]xi8> -> view<[%block_bytes]xi8>
+        %decoded = func.call @hip_decode4(%format, %block_bytes, %block_view, %packet_within, %table_size, %tables) : (index, index, view<[%block_bytes]xi8>, index, index, view<[%table_size]xi8>) -> (vector<4xf32>)
+        %half = vector.fptrunc %decoded : vector<4xf32> to vector<4xf16>
+        scf.yield %half : vector<4xf16>
+      } else {
+        scf.yield %half_zero : vector<4xf16>
+      }
+      vector.store %weight, %weight_tile[%local_n, %packet_stage_k] : vector<4xf16>, view<[%tile_n]x[%stage_pitch]xf16>
+    }
+  }
+  func.return
+}
+
+// One N128 tile needs four packets per lane; N256 needs two. Static
+// specialization removes unused slots. The complete-tile path issues every
+// load without per-row branches. The tail path checks each row before loading.
+func.def inline @hip_wmma_wide_load_activations(%half_storage: i1, %m: index, %k: index,
+    %base_m: index, %stage_row: index, %stage_row_step: index, %j: index,
+    %a_packet_count: index, %thread_stage_elements: index, %full_m_tile: i1,
+    %a: buffer) -> (vector<[%thread_stage_elements]xf16>, vector<[%thread_stage_elements]xf16>, vector<[%thread_stage_elements]xf16>, vector<[%thread_stage_elements]xf16>) {
+  %zero = index.constant 0 : index
+  %a_zero = vector.splatf 0.0 : vector<[%thread_stage_elements]xf16>
+  %a0, %a1, %a2, %a3 = scf.if %full_m_tile -> (vector<[%thread_stage_elements]xf16>, vector<[%thread_stage_elements]xf16>, vector<[%thread_stage_elements]xf16>, vector<[%thread_stage_elements]xf16>) {
+    %ap0 = index.constant 0 : index
+    %live0 = index.cmp ult, %ap0, %a_packet_count : index
+    %slot0 = scf.if %live0 -> (vector<[%thread_stage_elements]xf16>) {
+      %local = index.madd %ap0, %stage_row_step, %stage_row : index
+      %row = index.add %base_m, %local : index
+      %element = index.madd %row, %k, %j : index
+      %read = func.call @hip_wmma_wide_load_packet(%half_storage, %thread_stage_elements, %a, %element) : (i1, index, buffer, index) -> (vector<[%thread_stage_elements]xf16>)
+      scf.yield %read : vector<[%thread_stage_elements]xf16>
+    } else {
+      scf.yield %a_zero : vector<[%thread_stage_elements]xf16>
+    }
+    %ap1 = index.constant 1 : index
+    %live1 = index.cmp ult, %ap1, %a_packet_count : index
+    %slot1 = scf.if %live1 -> (vector<[%thread_stage_elements]xf16>) {
+      %local = index.madd %ap1, %stage_row_step, %stage_row : index
+      %row = index.add %base_m, %local : index
+      %element = index.madd %row, %k, %j : index
+      %read = func.call @hip_wmma_wide_load_packet(%half_storage, %thread_stage_elements, %a, %element) : (i1, index, buffer, index) -> (vector<[%thread_stage_elements]xf16>)
+      scf.yield %read : vector<[%thread_stage_elements]xf16>
+    } else {
+      scf.yield %a_zero : vector<[%thread_stage_elements]xf16>
+    }
+    %ap2 = index.constant 2 : index
+    %live2 = index.cmp ult, %ap2, %a_packet_count : index
+    %slot2 = scf.if %live2 -> (vector<[%thread_stage_elements]xf16>) {
+      %local = index.madd %ap2, %stage_row_step, %stage_row : index
+      %row = index.add %base_m, %local : index
+      %element = index.madd %row, %k, %j : index
+      %read = func.call @hip_wmma_wide_load_packet(%half_storage, %thread_stage_elements, %a, %element) : (i1, index, buffer, index) -> (vector<[%thread_stage_elements]xf16>)
+      scf.yield %read : vector<[%thread_stage_elements]xf16>
+    } else {
+      scf.yield %a_zero : vector<[%thread_stage_elements]xf16>
+    }
+    %ap3 = index.constant 3 : index
+    %live3 = index.cmp ult, %ap3, %a_packet_count : index
+    %slot3 = scf.if %live3 -> (vector<[%thread_stage_elements]xf16>) {
+      %local = index.madd %ap3, %stage_row_step, %stage_row : index
+      %row = index.add %base_m, %local : index
+      %element = index.madd %row, %k, %j : index
+      %read = func.call @hip_wmma_wide_load_packet(%half_storage, %thread_stage_elements, %a, %element) : (i1, index, buffer, index) -> (vector<[%thread_stage_elements]xf16>)
+      scf.yield %read : vector<[%thread_stage_elements]xf16>
+    } else {
+      scf.yield %a_zero : vector<[%thread_stage_elements]xf16>
+    }
+    scf.yield %slot0, %slot1, %slot2, %slot3 : vector<[%thread_stage_elements]xf16>, vector<[%thread_stage_elements]xf16>, vector<[%thread_stage_elements]xf16>, vector<[%thread_stage_elements]xf16>
+  } else {
+    %ap0 = index.constant 0 : index
+    %live0 = index.cmp ult, %ap0, %a_packet_count : index
+    %slot0 = scf.if %live0 -> (vector<[%thread_stage_elements]xf16>) {
+      %local = index.madd %ap0, %stage_row_step, %stage_row : index
+      %row = index.add %base_m, %local : index
+      %valid = index.cmp ult, %row, %m : index
+      %value = scf.if %valid -> (vector<[%thread_stage_elements]xf16>) {
+        %element = index.madd %row, %k, %j : index
+        %read = func.call @hip_wmma_wide_load_packet(%half_storage, %thread_stage_elements, %a, %element) : (i1, index, buffer, index) -> (vector<[%thread_stage_elements]xf16>)
+        scf.yield %read : vector<[%thread_stage_elements]xf16>
+      } else {
+        scf.yield %a_zero : vector<[%thread_stage_elements]xf16>
+      }
+      scf.yield %value : vector<[%thread_stage_elements]xf16>
+    } else {
+      scf.yield %a_zero : vector<[%thread_stage_elements]xf16>
+    }
+    %ap1 = index.constant 1 : index
+    %live1 = index.cmp ult, %ap1, %a_packet_count : index
+    %slot1 = scf.if %live1 -> (vector<[%thread_stage_elements]xf16>) {
+      %local = index.madd %ap1, %stage_row_step, %stage_row : index
+      %row = index.add %base_m, %local : index
+      %valid = index.cmp ult, %row, %m : index
+      %value = scf.if %valid -> (vector<[%thread_stage_elements]xf16>) {
+        %element = index.madd %row, %k, %j : index
+        %read = func.call @hip_wmma_wide_load_packet(%half_storage, %thread_stage_elements, %a, %element) : (i1, index, buffer, index) -> (vector<[%thread_stage_elements]xf16>)
+        scf.yield %read : vector<[%thread_stage_elements]xf16>
+      } else {
+        scf.yield %a_zero : vector<[%thread_stage_elements]xf16>
+      }
+      scf.yield %value : vector<[%thread_stage_elements]xf16>
+    } else {
+      scf.yield %a_zero : vector<[%thread_stage_elements]xf16>
+    }
+    %ap2 = index.constant 2 : index
+    %live2 = index.cmp ult, %ap2, %a_packet_count : index
+    %slot2 = scf.if %live2 -> (vector<[%thread_stage_elements]xf16>) {
+      %local = index.madd %ap2, %stage_row_step, %stage_row : index
+      %row = index.add %base_m, %local : index
+      %valid = index.cmp ult, %row, %m : index
+      %value = scf.if %valid -> (vector<[%thread_stage_elements]xf16>) {
+        %element = index.madd %row, %k, %j : index
+        %read = func.call @hip_wmma_wide_load_packet(%half_storage, %thread_stage_elements, %a, %element) : (i1, index, buffer, index) -> (vector<[%thread_stage_elements]xf16>)
+        scf.yield %read : vector<[%thread_stage_elements]xf16>
+      } else {
+        scf.yield %a_zero : vector<[%thread_stage_elements]xf16>
+      }
+      scf.yield %value : vector<[%thread_stage_elements]xf16>
+    } else {
+      scf.yield %a_zero : vector<[%thread_stage_elements]xf16>
+    }
+    %ap3 = index.constant 3 : index
+    %live3 = index.cmp ult, %ap3, %a_packet_count : index
+    %slot3 = scf.if %live3 -> (vector<[%thread_stage_elements]xf16>) {
+      %local = index.madd %ap3, %stage_row_step, %stage_row : index
+      %row = index.add %base_m, %local : index
+      %valid = index.cmp ult, %row, %m : index
+      %value = scf.if %valid -> (vector<[%thread_stage_elements]xf16>) {
+        %element = index.madd %row, %k, %j : index
+        %read = func.call @hip_wmma_wide_load_packet(%half_storage, %thread_stage_elements, %a, %element) : (i1, index, buffer, index) -> (vector<[%thread_stage_elements]xf16>)
+        scf.yield %read : vector<[%thread_stage_elements]xf16>
+      } else {
+        scf.yield %a_zero : vector<[%thread_stage_elements]xf16>
+      }
+      scf.yield %value : vector<[%thread_stage_elements]xf16>
+    } else {
+      scf.yield %a_zero : vector<[%thread_stage_elements]xf16>
+    }
+    scf.yield %slot0, %slot1, %slot2, %slot3 : vector<[%thread_stage_elements]xf16>, vector<[%thread_stage_elements]xf16>, vector<[%thread_stage_elements]xf16>, vector<[%thread_stage_elements]xf16>
+  }
+  func.return %a0, %a1, %a2, %a3 : vector<[%thread_stage_elements]xf16>, vector<[%thread_stage_elements]xf16>, vector<[%thread_stage_elements]xf16>, vector<[%thread_stage_elements]xf16>
+}
+
+// Collective publication: transpose one fragment, wait for all its writes,
+// publish guarded output packets, then retire readers before reusing the window.
+func.def inline @hip_wmma_wide_store(%half_storage: i1, %m: index, %n: index,
+    %base_m: index, %base_n: index, %sum: vector<8xf32>,
+    %arena: buffer, %wave_offset: offset,
+    %y: buffer) {
+  %zero = index.constant 0 : index
+  %sixteen = index.constant 16 : index
+  %layout = encoding.layout.strided [1, %sixteen] : encoding<layout>
+  %tile = buffer.view %arena[%wave_offset] : buffer -> view<16x16xf32>
+  %transposed = buffer.view %arena[%wave_offset] : buffer -> view<16x16xf32, %layout>
+  vector.fragment.store<result> %sum, %transposed[%zero, %zero] shape [%sixteen, %sixteen] : vector<8xf32>, view<16x16xf32, %layout>
+  kernel.barrier<workgroup> scope(workgroup) ordering(acq_rel)
+  func.call @hip_wmma_wide_publish(%half_storage, %m, %n, %base_m, %base_n, %tile, %y) : (i1, index, index, index, index, view<16x16xf32>, buffer)
+  kernel.barrier<workgroup> scope(workgroup) ordering(acq_rel)
+  func.return
+}
+
+// Publish the completed F32 fragment after the caller's staging barrier.
+// Each lane stores four columns from two rows. Guard M and N tails, and
+// round to F16 only if the output uses F16 storage.
+func.def inline @hip_wmma_wide_publish(%half_storage: i1, %m: index, %n: index,
+    %base_m: index, %base_n: index, %tile: view<16x16xf32>, %y: buffer) {
+  %zero = index.constant 0 : index
+  %one = index.constant 1 : index
+  %four = index.constant 4 : index
+  %eight = index.constant 8 : index
+  %sixteen = index.constant 16 : index
+  %half_bytes = index.constant 2 : offset
+  %float_bytes = index.constant 4 : offset
+  %element_bytes = scf.if %half_storage -> (offset) {
+    scf.yield %half_bytes : offset
+  } else {
+    scf.yield %float_bytes : offset
+  }
+  %lane = kernel.subgroup.lane.id : index
+  %lane_row = index.div %lane, %four : index
+  %lane_packet = index.rem %lane, %four : index
+  %local_n = index.mul %lane_packet, %four : index
+  %col = index.add %base_n, %local_n : index
+  scf.for %step = [%zero to %sixteen step %eight] unroll {
+    %local_m = index.add %lane_row, %step : index
+    %row = index.add %base_m, %local_m : index
+    %valid_m = index.cmp ult, %row, %m : index
+    scf.if %valid_m {
+      %element = index.mul %row, %n : index
+      %offset = index.scale %element, %element_bytes : index, offset -> offset
+      %end_col = index.add %col, %four : index
+      %full = index.cmp ule, %end_col, %n : index
+      scf.if %full {
+        %values = vector.load %tile[%local_m, %local_n] : view<16x16xf32> -> vector<4xf32>
+        scf.if %half_storage {
+          %destination = buffer.view %y[%offset] : buffer -> view<[%n]xf16>
+          %halves = vector.fptrunc %values : vector<4xf32> to vector<4xf16>
+          vector.store %halves, %destination[%col] : vector<4xf16>, view<[%n]xf16>
+        } else {
+          %destination = buffer.view %y[%offset] : buffer -> view<[%n]xf32>
+          vector.store %values, %destination[%col] : vector<4xf32>, view<[%n]xf32>
+        }
+      } else {
+        scf.for %j = [%zero to %four step %one] unroll {
+          %column = index.add %col, %j : index
+          %valid_n = index.cmp ult, %column, %n : index
+          scf.if %valid_n {
+            %local_column = index.add %local_n, %j : index
+            %value = view.load %tile[%local_m, %local_column] : view<16x16xf32> -> f32
+            scf.if %half_storage {
+              %destination = buffer.view %y[%offset] : buffer -> view<[%n]xf16>
+              %half = scalar.fptrunc %value : f32 to f16
+              view.store %half, %destination[%column] : f16, view<[%n]xf16>
+            } else {
+              %destination = buffer.view %y[%offset] : buffer -> view<[%n]xf32>
+              view.store %value, %destination[%column] : f32, view<[%n]xf32>
+            }
+          }
+        }
+      }
+    }
+  }
+  func.return
+}
+
+// The compile-time storage flag changes external loads only. Each F32 value
+// rounds once to F16, as required by the existing WMMA operand policy.
+func.def inline @hip_wmma_wide_load_packet(%half_storage: i1,
+    %count: index, %a: buffer, %element: index) -> (vector<[%count]xf16>) {
+  %zero = index.constant 0 : index
+  %result = scf.if %half_storage -> (vector<[%count]xf16>) {
+    %bytes = index.constant 2 : offset
+    %offset = index.scale %element, %bytes : index, offset -> offset
+    %view = buffer.view %a[%offset] : buffer -> view<[%count]xf16>
+    %value = vector.load %view[%zero] : view<[%count]xf16> -> vector<[%count]xf16>
+    scf.yield %value : vector<[%count]xf16>
+  } else {
+    %bytes = index.constant 4 : offset
+    %offset = index.scale %element, %bytes : index, offset -> offset
+    %view = buffer.view %a[%offset] : buffer -> view<[%count]xf32>
+    %value = vector.load %view[%zero] : view<[%count]xf32> -> vector<[%count]xf32>
+    %half = vector.fptrunc %value : vector<[%count]xf32> to vector<[%count]xf16>
+    scf.yield %half : vector<[%count]xf16>
+  }
+  func.return %result : vector<[%count]xf16>
+}

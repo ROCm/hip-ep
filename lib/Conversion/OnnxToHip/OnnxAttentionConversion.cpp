@@ -9,6 +9,10 @@
 #include "mlir/IR/BuiltinTypes.h"
 
 #include "llvm/ADT/APInt.h"
+#include "llvm/ADT/STLFunctionalExtras.h"
+
+#include <cmath>
+#include <optional>
 
 namespace mlir {
 namespace hip {
@@ -58,8 +62,13 @@ namespace {
 /// silently miscompiled (see the guards below).
 ///
 /// Not yet supported (rejected with a clear message): the 4th qk_matmul_output
-/// result, the opset-24 nonpad_kv_seqlen external-cache input, and boolean
-/// attn_mask (the runtime's attention_bias is additive-float only).
+/// result and boolean attn_mask (the runtime's attention_bias is additive-float
+/// only).
+///
+/// The opset-24 nonpad_kv_seqlen input makes K/V a buffer whose first
+/// nonpad_kv_seqlen[b] rows are valid. That form becomes hip.gqa_cached
+/// instead (see lowerNonpadAttention): hip.gqa appends K/V to a past cache,
+/// which this form has no use for.
 ///
 /// Mask-extent assumption: the additive mask is passed to the runtime verbatim;
 /// its batch/head dims broadcast (extent 1 -> all), but its q/kv extents must
@@ -101,6 +110,120 @@ struct OnnxAttentionToHip : public mlir::RewritePattern {
                   mlir::PatternRewriter &rewriter) const override;
 };
 
+/// onnx.Attention(%q, %k, %v, none, none, none, %nonpad) {is_causal = 1}
+///   -> hip.gqa_cached(%ctx) ins(%q3, %k4, %v4) kv_seqlen(%nonpad)
+///
+/// Query row i attends to keys j <= i + nonpad[b] - S among the first
+/// nonpad[b], which is hip.gqa_cached's causal contract. Rank-3 K/V
+/// [B, T, G * d] are reshaped to [B, T, G, d] and transposed to BNSH; rank-4
+/// K/V are BNSH already. A rank-4 query is flattened to BSHD and the output
+/// mapped back. Masks, past inputs, is_causal = 0, softcap, present outputs
+/// with uses and K/V head dims that differ are not part of this contract and
+/// are rejected.
+mlir::LogicalResult lowerNonpadAttention(
+    mlir::Operation *op, mlir::PatternRewriter &rewriter, mlir::Value context,
+    mlir::Value kvSeqlen, int64_t qNumHeads, int64_t kvNumHeads,
+    int64_t isCausal, float softcap, mlir::Value attnMask, mlir::Value pastKey,
+    llvm::function_ref<mlir::FailureOr<mlir::Value>(mlir::Value)> bnsdToBshd,
+    llvm::function_ref<mlir::Value(mlir::Value, mlir::RankedTensorType)>
+        bshdToBnsd) {
+  mlir::Location loc = op->getLoc();
+  if (attnMask || pastKey)
+    return rewriter.notifyMatchFailure(
+        op, "nonpad_kv_seqlen with attn_mask or past KV not supported");
+  if (isCausal != 1)
+    return rewriter.notifyMatchFailure(
+        op, "nonpad_kv_seqlen without is_causal not supported");
+  if (softcap != 0.0f)
+    return rewriter.notifyMatchFailure(
+        op, "nonpad_kv_seqlen with softcap not supported");
+  for (unsigned i = 1; i < op->getNumResults(); ++i)
+    if (!op->getResult(i).use_empty())
+      return rewriter.notifyMatchFailure(
+          op, "nonpad_kv_seqlen with used present outputs not supported");
+  auto lengthsType = mlir::dyn_cast<mlir::RankedTensorType>(kvSeqlen.getType());
+  if (!lengthsType || lengthsType.getRank() != 1 ||
+      !lengthsType.getElementType().isInteger(64))
+    return rewriter.notifyMatchFailure(op, "nonpad_kv_seqlen must be [B] "
+                                           "int64");
+
+  mlir::Value query = op->getOperand(0);
+  auto queryType = mlir::cast<mlir::RankedTensorType>(query.getType());
+  const bool rank4 = queryType.getRank() == 4;
+  // UnrankedOpGuard lets an unranked Y through over ranked Q/K/V.
+  auto resultType =
+      mlir::dyn_cast<mlir::RankedTensorType>(op->getResult(0).getType());
+  if (!resultType)
+    return rewriter.notifyMatchFailure(op, "nonpad_kv_seqlen with an unranked "
+                                           "output not supported");
+  if (rank4 && (resultType.isDynamicDim(1) || resultType.isDynamicDim(3)))
+    return rewriter.notifyMatchFailure(
+        op, "rank-4 attention requires static num_heads and head_dim");
+
+  // Head dim of rank-3 [B, T, G * d] or rank-4 [B, G, T, d] K/V.
+  auto headDim = [&](mlir::Value v) -> std::optional<int64_t> {
+    auto t = mlir::cast<mlir::RankedTensorType>(v.getType());
+    const unsigned dim = rank4 ? 3 : 2;
+    if (t.isDynamicDim(dim) || (!rank4 && t.getDimSize(dim) % kvNumHeads != 0))
+      return std::nullopt;
+    return rank4 ? t.getDimSize(dim) : t.getDimSize(dim) / kvNumHeads;
+  };
+  const std::optional<int64_t> dk = headDim(op->getOperand(1));
+  const std::optional<int64_t> dv = headDim(op->getOperand(2));
+  if (!dk || !dv)
+    return rewriter.notifyMatchFailure(op, "K/V head dims must be static and "
+                                           "split into kv_num_heads");
+  if (*dk != *dv)
+    return rewriter.notifyMatchFailure(
+        op, "nonpad_kv_seqlen with different K and V head dims not supported");
+  // An absent scale means 1/sqrt(dk). ORT rejects a scale that is not
+  // positive, so such a node is left to report that error.
+  float scale = 1.0f / std::sqrt(static_cast<float>(*dk));
+  if (auto attr = op->getAttrOfType<mlir::FloatAttr>("scale")) {
+    scale = static_cast<float>(attr.getValueAsDouble());
+    if (!(scale > 0.0f) || !std::isfinite(scale))
+      return rewriter.notifyMatchFailure(op, "scale must be positive");
+  }
+
+  // Everything above only inspects; IR changes start here.
+  mlir::Value q3 = query;
+  if (rank4) {
+    mlir::FailureOr<mlir::Value> flat = bnsdToBshd(query);
+    if (mlir::failed(flat))
+      return mlir::failure();
+    q3 = *flat;
+  }
+  // [B, T, G * d] -> [B, G, T, d]; rank-4 K/V pass through.
+  auto toBnsh = [&](mlir::Value v, int64_t d) -> mlir::Value {
+    if (rank4)
+      return v;
+    auto t = mlir::cast<mlir::RankedTensorType>(v.getType());
+    auto bnsh = mlir::RankedTensorType::get(
+        {t.getDimSize(0), kvNumHeads, t.getDimSize(1), d}, t.getElementType());
+    return bshdToBnsd(v, bnsh);
+  };
+  mlir::Value key = toBnsh(op->getOperand(1), *dk);
+  mlir::Value value = toBnsh(op->getOperand(2), *dv);
+
+  mlir::RankedTensorType outType = resultType;
+  if (rank4)
+    outType = mlir::RankedTensorType::get(
+        {resultType.getDimSize(0), resultType.getDimSize(2),
+         resultType.getDimSize(1) * resultType.getDimSize(3)},
+        resultType.getElementType());
+  mlir::Value init = createEmptyTensor(rewriter, loc, outType, q3);
+  auto attn = mlir::hip::GqaCachedOp::create(
+      rewriter, loc, context, q3, key, value, kvSeqlen, init,
+      rewriter.getI64IntegerAttr(qNumHeads),
+      rewriter.getI64IntegerAttr(kvNumHeads), rewriter.getF32FloatAttr(scale));
+  mlir::Value out = attn->getResult(0);
+  if (rank4)
+    out = bshdToBnsd(out, resultType);
+  rewriter.replaceAllUsesWith(op->getResult(0), out);
+  rewriter.eraseOp(op);
+  return mlir::success();
+}
+
 mlir::LogicalResult
 OnnxAttentionToHip::matchAndRewrite(mlir::Operation *op,
                                     mlir::PatternRewriter &rewriter) const {
@@ -116,9 +239,9 @@ OnnxAttentionToHip::matchAndRewrite(mlir::Operation *op,
     return v && !mlir::isa<mlir::NoneType>(v.getType());
   };
 
-  if (numOps == 7 && isLive(op->getOperand(6)))
-    return rewriter.notifyMatchFailure(
-        op, "nonpad_kv_seqlen (external-cache mode) not supported yet");
+  mlir::Value nonpadKvSeqlen = numOps == 7 && isLive(op->getOperand(6))
+                                   ? op->getOperand(6)
+                                   : mlir::Value();
 
   mlir::Value query = op->getOperand(0);
   mlir::Value key = op->getOperand(1);
@@ -334,6 +457,11 @@ OnnxAttentionToHip::matchAndRewrite(mlir::Operation *op,
     return transOp->getResult(0);
   };
 
+  if (nonpadKvSeqlen)
+    return lowerNonpadAttention(op, rewriter, context, nonpadKvSeqlen,
+                                qNumHeads, kvNumHeads, isCausal, softcap,
+                                attnMask, pastKey, bnsdToBshd, bshdToBnsd);
+
   // Flatten rank-4 Q/K/V to the rank-3 BSHD layout the runtime consumes.
   mlir::Value q3 = query, k3 = key, v3 = value;
   if (rank4) {
@@ -418,10 +546,24 @@ OnnxAttentionToHip::matchAndRewrite(mlir::Operation *op,
   // and expand+transpose the runtime output back afterwards.  The output init
   // is emitted before the present inits so the DPS operands materialise in the
   // canonical output -> present_key -> present_value order.
-  auto res0Type =
+  auto origRes0Type =
       mlir::cast<mlir::RankedTensorType>(op->getResult(0).getType());
+  auto res0Type = origRes0Type;
   mlir::RankedTensorType gqaOutType;
   if (rank4) {
+    // Shape inference may leave Y as [B, ?, S, ?] even though the head count
+    // and V head dim are fixed by the op: Y is [B, q_num_heads, S, v_head].
+    llvm::SmallVector<int64_t> res0Shape(res0Type.getShape());
+    if (res0Shape[0] == kDyn)
+      res0Shape[0] = queryType.getDimSize(0);
+    if (res0Shape[1] == kDyn)
+      res0Shape[1] = qNumHeads;
+    if (res0Shape[2] == kDyn)
+      res0Shape[2] = queryType.getDimSize(2);
+    if (res0Shape[3] == kDyn)
+      res0Shape[3] = valueType.getDimSize(3);
+    res0Type =
+        mlir::RankedTensorType::get(res0Shape, res0Type.getElementType());
     int64_t B = res0Type.getDimSize(0), N = res0Type.getDimSize(1),
             S = res0Type.getDimSize(2), Dv = res0Type.getDimSize(3);
     if (N == kDyn || Dv == kDyn)
@@ -623,8 +765,12 @@ OnnxAttentionToHip::matchAndRewrite(mlir::Operation *op,
 
   // === Map hip.gqa results back to the onnx.Attention results ==========
   mlir::Value finalOut = gqaOp->getResult(0);
-  if (rank4)
+  if (rank4) {
     finalOut = bshdToBnsd(finalOut, res0Type);
+    if (res0Type != origRes0Type)
+      finalOut =
+          mlir::tensor::CastOp::create(rewriter, loc, origRes0Type, finalOut);
+  }
 
   llvm::SmallVector<mlir::Value> newResults;
   newResults.push_back(finalOut);

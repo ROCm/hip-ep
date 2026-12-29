@@ -39,6 +39,7 @@
 #include "../../../common/ut_gpu_execution_scope.h"
 #include <hip/hip_runtime.h>
 #include "../../../common/hip_adaptive_timing.h"
+#include "../../../common/ut_gqa_input_binding.h"
 #include "../../../common/ut_gqa_rank_input.h"
 #include <hip/hip_fp16.h>
 
@@ -50,9 +51,11 @@
 #include <cstring>
 #include <fstream>
 #include <functional>
+#include <memory>
 #include <random>
 #include <vector>
 #include <string>
+#include <sstream>
 
 // ---- Tiny inline coverage-tier resolver (replaces unit_test/common/coverage.h) ----
 // Model: categorical situations (real models, MHA/GQA head-dim geometries,
@@ -74,6 +77,7 @@ inline int resolveCoverageTier(int argc, char** argv, int default_tier = 3) {
 struct CsvRow {
   std::string shape, config;
   double time_ms = 0.0;
+  uint64_t timing_record_id = 0;
   double rel_l2 = 0.0;
   std::string verdict;
 };
@@ -97,7 +101,8 @@ class CsvWriter {
   }
   ~CsvWriter() { if (f_) std::fclose(f_); }
   void write(const CsvRow& r) {
-    timing::emitCsvBinding(r.shape, r.config, r.verdict, r.rel_l2, r.time_ms);
+    timing::emitCsvBinding(r.shape, r.config, r.verdict, r.rel_l2, r.time_ms,
+                           r.timing_record_id);
     if (!f_) return;
     std::fprintf(f_, "%s,%s,%s,%s,%s,%s,%.6f,%.6e,%s\n",
                  env_or("HIPDNN_RESULTS_OP", "unknown"),
@@ -141,6 +146,10 @@ inline std::string besideExe(const std::string& name) {
 inline std::vector<std::string> captureLogLines(
     const char* env_var, const std::string& tmp_name,
     const std::function<void()>& fn) {
+  // Normal measurements leave production configuration logging disabled.
+  // A separate diagnostic process observes routes without poisoning timing.
+  if (!std::getenv("HIPDNN_UT_GQA_DIAGNOSTIC")) { fn(); return {}; }
+  if (!env_var) { fn(); return {}; }
   const char* leaf_stderr = std::getenv("HIPDNN_KERNEL_UT_STDERR");
   const bool redirect = !leaf_stderr || !leaf_stderr[0];
   const std::string path = redirect ? besideExe(tmp_name) : leaf_stderr;
@@ -229,8 +238,10 @@ class ColdKvCopies {
     const int n = 1 + static_cast<int>(std::min<size_t>(
                           kColdMaxCopies - 1,
                           (kColdRotationBytes + bytes_ - 1) / bytes_));
-    const int copy_rows = hi + (n - 1) * span_;
-    const size_t buf_bytes = static_cast<size_t>(planes) * copy_rows * row_bytes;
+    copies_per_bank_ = 1 + (rows - hi) / span_;
+    const int banks = (n + copies_per_bank_ - 1) / copies_per_bank_;
+    bank_bytes_ = static_cast<size_t>(planes) * rows * row_bytes;
+    const size_t buf_bytes = static_cast<size_t>(banks) * bank_bytes_;
     if (hipMalloc(&kbuf_, buf_bytes) != hipSuccess ||
         (!shared_ && hipMalloc(&vbuf_, buf_bytes) != hipSuccess)) {
       std::fprintf(stderr, "cold-cache copies do not fit; timing on warm caches\n");
@@ -239,31 +250,34 @@ class ColdKvCopies {
     }
     (void)hipMemset(kbuf_, 0, buf_bytes);
     if (vbuf_) (void)hipMemset(vbuf_, 0, buf_bytes);
-    // The copies sit back to back from row lo of every plane: copy 0 comes
-    // from the cache, then the run of filled copies doubles until all n are.
-    const size_t src_pitch = static_cast<size_t>(rows) * row_bytes;
-    const size_t dst_pitch = static_cast<size_t>(copy_rows) * row_bytes;
+    // Fill each bank from the original cache, then double the populated slots
+    // within it. Every 2D copy and every timed launch keeps that same pitch.
+    const size_t pitch = static_cast<size_t>(rows) * row_bytes;
     const size_t off = static_cast<size_t>(lo) * row_bytes;
     const size_t span_bytes = static_cast<size_t>(span_) * row_bytes;
-    (void)hipMemcpy2D(kbuf_ + off, dst_pitch, static_cast<const char*>(k) + off,
-                      src_pitch, span_bytes, planes, hipMemcpyDeviceToDevice);
-    if (vbuf_)
-      (void)hipMemcpy2D(vbuf_ + off, dst_pitch,
-                        static_cast<const char*>(v) + off, src_pitch,
-                        span_bytes, planes, hipMemcpyDeviceToDevice);
-    for (int filled = 1; filled < n;) {
-      const int more = std::min(filled, n - filled);
-      (void)hipMemcpy2D(kbuf_ + off + filled * span_bytes, dst_pitch,
-                        kbuf_ + off, dst_pitch, more * span_bytes, planes,
-                        hipMemcpyDeviceToDevice);
-      if (vbuf_)
-        (void)hipMemcpy2D(vbuf_ + off + filled * span_bytes, dst_pitch,
-                          vbuf_ + off, dst_pitch, more * span_bytes, planes,
+    for (int bank = 0; bank < banks; ++bank) {
+      const size_t base = static_cast<size_t>(bank) * bank_bytes_ + off;
+      const int slots = std::min(copies_per_bank_, n - bank * copies_per_bank_);
+      (void)hipMemcpy2D(kbuf_ + base, pitch, static_cast<const char*>(k) + off,
+                        pitch, span_bytes, planes, hipMemcpyDeviceToDevice);
+      if (vbuf_) (void)hipMemcpy2D(vbuf_ + base, pitch, static_cast<const char*>(v) + off,
+                        pitch, span_bytes, planes, hipMemcpyDeviceToDevice);
+      for (int filled = 1; filled < slots;) {
+        const int more = std::min(filled, slots - filled);
+        (void)hipMemcpy2D(kbuf_ + base + filled * span_bytes, pitch,
+                          kbuf_ + base, pitch, more * span_bytes, planes,
                           hipMemcpyDeviceToDevice);
-      filled += more;
+        if (vbuf_) (void)hipMemcpy2D(vbuf_ + base + filled * span_bytes, pitch,
+                          vbuf_ + base, pitch, more * span_bytes, planes,
+                          hipMemcpyDeviceToDevice);
+        filled += more;
+      }
     }
     count_ = n;
-    rows_ = copy_rows;
+    std::printf("GQA_KV_ROTATION capacity=%d planes=%d span=%d copies=%d "
+                "copies_per_bank=%d banks=%d allocated_bytes=%zu\n",
+                rows_, planes, span_, count_, copies_per_bank_, banks,
+                (shared_ ? 1 : 2) * buf_bytes);
   }
   ~ColdKvCopies() { release(); }
   ColdKvCopies(const ColdKvCopies&) = delete;
@@ -280,7 +294,8 @@ class ColdKvCopies {
 
  private:
   size_t offset(int c) const {
-    return static_cast<size_t>(c) * span_ * row_bytes_;
+    return static_cast<size_t>(c / copies_per_bank_) * bank_bytes_ +
+           static_cast<size_t>(c % copies_per_bank_) * span_ * row_bytes_;
   }
   void release() {
     if (kbuf_) (void)hipFree(kbuf_);
@@ -295,6 +310,8 @@ class ColdKvCopies {
   size_t row_bytes_;
   int span_ = 0;
   size_t bytes_ = 0;
+  size_t bank_bytes_ = 0;
+  int copies_per_bank_ = 1;
   int count_ = 1;
   char* kbuf_ = nullptr;
   char* vbuf_ = nullptr;
@@ -429,13 +446,19 @@ struct Case {
   // -inf (and -3.4e38, which rounds to -inf in fp16) must not turn a fully
   // masked KV split into NaN.
   float pad_value = -65504.0f;
+  int copy = 0, copy_splits = 0;
   // 1: one buffer is passed as both the K and the V cache, as absorbed latent
   // attention passes its latent cache.
   int shared_kv = 0;
+  int stream_hb = 0, stream_splits = 0, stream_reject = 0;
+  float custom_scale = 0;
+  std::vector<int> sequence_override;
+  bool capacity_explicit = false;
+
 };
 
 // results.csv shape: the parameters that tell any two cases apart. The window,
-// sink, smooth, pad and shared-KV fields appear only when set.
+// sink, smooth, pad, COPY and shared-KV fields appear only when set.
 static std::string case_shape(const Case& c) {
   std::string s = "B" + std::to_string(c.B) + "_H" + std::to_string(c.H) +
                   "_G" + std::to_string(c.G) + "_D" + std::to_string(c.D) +
@@ -446,7 +469,18 @@ static std::string case_shape(const Case& c) {
   if (c.pad > 0) s += "_pad" + std::to_string(c.pad);
   if (c.pad > 0 && std::isinf(c.pad_value)) s += "_ninf";
   else if (c.pad > 0 && c.pad_value < -65504.0f) s += "_m3e38";
+  if (c.copy) s += "_copy_splits" + std::to_string(c.copy_splits);
   if (c.shared_kv) s += "_sharedkv";
+  if (c.stream_hb) s += "_streamHB" + std::to_string(c.stream_hb);
+  if (c.stream_hb || c.capacity_explicit) s += "_cap" + std::to_string(c.max_seq);
+  if (c.custom_scale) s += "_scale" + std::to_string(c.custom_scale);
+  if (!c.sequence_override.empty()) {
+    s += "_seq";
+    for (size_t i = 0; i < c.sequence_override.size(); ++i) {
+      if (i) s += "+";
+      s += std::to_string(c.sequence_override[i]);
+    }
+  }
   return s;
 }
 
@@ -497,7 +531,7 @@ static void cpu_reference(const Case& c,
   };
   O.assign((size_t)B * H * D, 0.0f);
   for (int b = 0; b < B; ++b) {
-    int raw = seqlens[b] + 1;
+    int64_t raw = int64_t(seqlens[b]) + 1;
     int eff = raw < 0 ? 0 : (raw > max_seq ? max_seq : raw);
     int kv_lo = (c.window > 0 && eff > c.window) ? (eff - c.window) : 0;
     for (int h = 0; h < H; ++h) {
@@ -587,7 +621,7 @@ static double run_kernel(DecodeMode mode, const Case& c, float scale,
                          __half* dO, float* dPart, const int* dSeq,
                          const __half* dSink, const __half* dKb, int iters,
                          const hipdnn_ep_test::ColdKvCopies& kv,
-                         std::vector<float>& host_O) {
+                         std::vector<float>& host_O, std::string* actual_config=nullptr) {
   clear_mode_env();
 
   const int B = c.B, H = c.H, G = c.G, D = c.D, max_seq = c.max_seq;
@@ -599,7 +633,14 @@ static double run_kernel(DecodeMode mode, const Case& c, float scale,
                        : mode == MODE_WMMA8  ? (wmma_ok ? 1 : 0)
                        : mode == MODE_BASELINE ? (wmma_ok && D == 64 ? 1 : 0)
                                                : -1;
+  hip_gqa_decode_config_v2 online_config{};bool used_online=false;
   auto launch = [&](const void* k, const void* v, int kv_rows) {
+    if (use_wmma < 0 && std::isfinite(scale) && scale > 0 &&
+        (D == 128 || D == 256) && !sinkp && !c.smooth && !dKb) {
+      used_online=true;
+      return hip_gqa_flash_decode_online_v2(nullptr,dQ,k,v,dO,dPart,B,H,G,D,
+          c.total,kv_rows,MAX_SPLITS,scale,dSeq,c.window,&online_config,sizeof(online_config));
+    }
     if (use_wmma < 0)
       return hip_gqa_flash_decode(nullptr, dQ, k, v, dO, dPart, B, H, G, D,
                                   c.total, kv_rows, MAX_SPLITS, scale, dSeq,
@@ -614,6 +655,7 @@ static double run_kernel(DecodeMode mode, const Case& c, float scale,
   // Warmup + correctness fetch. For AUTO this first call also runs the autotune
   // pass (timed candidates) and caches the winner; subsequent calls reuse it.
   HIP_CHECK((hipError_t)launch(dK, dV, max_seq));
+  HIP_CHECK((hipError_t)launch(kv.k(kv.count() - 1), kv.v(kv.count() - 1), max_seq));
   HIP_CHECK(hipDeviceSynchronize());
   host_O.resize((size_t)B * H * D);
   {
@@ -623,9 +665,17 @@ static double run_kernel(DecodeMode mode, const Case& c, float scale,
     for (size_t i = 0; i < tmp.size(); ++i) host_O[i] = __half2float(tmp[i]);
   }
 
+  if(used_online&&actual_config) {
+    *actual_config="online:route="+std::to_string(online_config.route)+
+        ";wmma="+std::to_string(online_config.use_wmma)+";splits="+std::to_string(online_config.splits)+
+        ";bkv="+std::to_string(online_config.bkv)+";hb="+std::to_string(online_config.hb);
+  }
+  // Config capture belongs to the preceding correctness call.
+  _putenv_s("HIPDNN_GQA_AUTOTUNE_LOG", "");
   return hipdnn_ep_test::rotatedMeanMs(nullptr, iters, kv, [&](int i) {
     return launch(kv.k(i), kv.v(i), kv.rows());
-  }, use_wmma < 0 ? "hip_gqa_flash_decode" : "hip_gqa_flash_decode_configured");
+  }, used_online ? "hip_gqa_flash_decode_online_v2" :
+     use_wmma < 0 ? "hip_gqa_flash_decode" : "hip_gqa_flash_decode_configured");
 }
 
 #ifdef HIPDNN_LUT_LINKED_EXTERNALLY
@@ -639,7 +689,7 @@ static double run_kernel_lut(const Case& c, float scale,
                              const hipdnn_ep_test::ColdKvCopies& kv,
                              std::vector<float>& host_O,
                              hipdnn_ep::GqaTuneSource& out_source,
-                             hipdnn_ep::GqaDecodeConfig& out_config) {
+                             hip_gqa_decode_config_v2& out_config) {
   const int B = c.B, H = c.H, G = c.G, D = c.D, max_seq = c.max_seq;
   const void* sinkp = c.sink ? (const void*)dSink : nullptr;
   const int eff_skv = (c.window > 0 && c.total > c.window) ? c.window : c.total;
@@ -655,20 +705,35 @@ static double run_kernel_lut(const Case& c, float scale,
   req.local_window = c.window;
 
   void* policy = hip_gqa_autotune_create(nullptr);
-  hipdnn_ep::GqaDecodeResult res{};
-  hip_gqa_autotune_resolve_decode(policy, &req, &res);
+  hipdnn_ep::GqaDecodeResultV2 res{};
+  const bool eligible = std::isfinite(scale) && scale > 0 &&
+      (D == 128 || D == 256) && !sinkp && !c.smooth && !dKb &&
+      ((reinterpret_cast<uintptr_t>(dQ) | reinterpret_cast<uintptr_t>(dK) |
+        reinterpret_cast<uintptr_t>(dV) | reinterpret_cast<uintptr_t>(dPart)) % 16 == 0);
+  if (eligible) hip_gqa_autotune_resolve_decode_v2(policy, &req, &res);
+  else {
+    hipdnn_ep::GqaDecodeResult old{};
+    hip_gqa_autotune_resolve_decode(policy, &req, &old);
+    res = {{HIP_GQA_DECODE_LEGACY, old.config.use_wmma ? 1 : 0,
+            old.config.splits, old.config.bkv, 0}, old.source, old.distance};
+  }
   hip_gqa_autotune_destroy(policy);
   out_source = res.source;
   out_config = res.config;
 
-  const int use_wmma = res.config.use_wmma ? 1 : 0;
-  const int splits = res.config.splits;
-  const int bkv = res.config.bkv;
-
-  HIP_CHECK((hipError_t)hip_gqa_flash_decode_configured(
-      nullptr, dQ, dK, dV, dO, dPart, B, H, G, D, c.total, max_seq, MAX_SPLITS,
-      scale, dSeq, c.window, sinkp, c.smooth, HIP_KV_DTYPE_FP16, nullptr,
-      nullptr, use_wmma, splits, bkv, dKb, max_seq));
+  auto launch = [&](const void *k, const void *v, int rows) {
+    if (eligible && res.source == hipdnn_ep::GqaTuneSource::Heuristic)
+      return hip_gqa_flash_decode_online_v2(nullptr, dQ, k, v, dO, dPart,
+          B, H, G, D, c.total, rows, MAX_SPLITS, scale, dSeq, c.window,
+          &res.config, sizeof(res.config));
+    return hip_gqa_flash_decode_configured_v2(nullptr, dQ, k, v, dO, dPart,
+        B, H, G, D, c.total, rows, MAX_SPLITS, scale, dSeq, c.window, sinkp,
+        c.smooth, HIP_KV_DTYPE_FP16, nullptr, nullptr, dKb, max_seq,
+        &res.config, sizeof(res.config));
+  };
+  HIP_CHECK((hipError_t)launch(dK, dV, max_seq));
+  HIP_CHECK((hipError_t)launch(kv.k(kv.count() - 1), kv.v(kv.count() - 1), max_seq));
+  out_config = res.config;
   HIP_CHECK(hipDeviceSynchronize());
   host_O.resize((size_t)B * H * D);
   {
@@ -678,13 +743,12 @@ static double run_kernel_lut(const Case& c, float scale,
     for (size_t i = 0; i < tmp.size(); ++i) host_O[i] = __half2float(tmp[i]);
   }
 
+  // Config capture belongs to the preceding correctness call.
+  _putenv_s("HIPDNN_GQA_AUTOTUNE_LOG", "");
   return hipdnn_ep_test::rotatedMeanMs(nullptr, iters, kv, [&](int i) {
-    return hip_gqa_flash_decode_configured(nullptr, dQ, kv.k(i), kv.v(i), dO, dPart,
-                                    B, H, G, D, c.total, kv.rows(), MAX_SPLITS,
-                                    scale, dSeq, c.window, sinkp, c.smooth,
-                                    HIP_KV_DTYPE_FP16, nullptr, nullptr,
-                                    use_wmma, splits, bkv, dKb, max_seq);
-  }, "hip_gqa_flash_decode_configured");
+    return launch(kv.k(i), kv.v(i), kv.rows());
+  }, eligible && res.source == hipdnn_ep::GqaTuneSource::Heuristic ?
+     "hip_gqa_flash_decode_online_v2" : "hip_gqa_flash_decode_configured_v2");
 }
 #endif  // HIPDNN_LUT_LINKED_EXTERNALLY
 
@@ -705,13 +769,27 @@ static double run_fused(const Case& c, float scale,
                         hipMemcpyDeviceToHost));
     for (size_t i = 0; i < tmp.size(); ++i) host_O[i] = __half2float(tmp[i]);
   }
+  // Config capture belongs to the preceding correctness call.
+  _putenv_s("HIPDNN_GQA_AUTOTUNE_LOG", "");
   return hipdnn_ep_test::rotatedMeanMs(nullptr, iters, kv, [&](int i) {
     return hip_gqa_fused_decode(nullptr, dQ, kv.k(i), kv.v(i), dO, B, H, G, D,
                          c.total, kv.rows(), scale, dSeq);
   }, "hip_gqa_fused_decode");
 }
 
+extern "C" int hip_gqa_flash_decode_fused_copy(
+    void*, const void*, const void*, const void*, const void*, const void*,
+    void*, void*, void*, void*, int, int, int, int, int, int, int, int, int,
+    float, const void*, int, const void*, int);
+
 static int run_case(const Case& c, int iters, unsigned seed, bool verbose, const hipdnn_ep_test::timing::RankRow* rank_row = nullptr) {
+  if (c.copy) {
+    if (const char* error = gqaCopyInputError(c.B, c.H, c.G, c.D,
+        c.max_seq, c.total, c.window, c.copy_splits, MAX_SPLITS)) {
+      std::fprintf(stderr, "Invalid COPY input: %s\n", error);
+      return 1;
+    }
+  }
   hipdnn_ep_test::timing::CaseScope timing_case("gqa/decode/Xfp16_Wfp16_Yfp16", case_shape(c), "hip_gqa_flash_decode");
   const UtGqaShape rank_shape{c.B, c.H, c.G, c.D, 1, c.total, c.window, 0, MAX_SPLITS};
   if (rank_row && std::getenv("HIPDNN_UT_RANK_CATALOG")) {
@@ -724,7 +802,7 @@ static int run_case(const Case& c, int iters, unsigned seed, bool verbose, const
   }
   const int B = c.B, H = c.H, G = c.G, D = c.D, max_seq = c.max_seq;
   if (H % G != 0) { printf("[skip] %s: H%%G!=0\n", c.name); return 0; }
-  const float scale = 1.0f / std::sqrt((float)D);
+  const float scale = c.custom_scale ? c.custom_scale : 1.0f / std::sqrt((float)D);
 
   std::mt19937 rng(seed);
   std::uniform_real_distribution<float> dist(-1.0f, 1.0f);
@@ -734,11 +812,19 @@ static int run_case(const Case& c, int iters, unsigned seed, bool verbose, const
   std::vector<float> Vv((size_t)B * G * max_seq * D);
   std::vector<float> Sink(H);
   std::vector<int> Seq(B, c.total - 1);
+  if (!c.sequence_override.empty()) {
+    if (c.sequence_override.size() != size_t(B)) throw std::invalid_argument("seq-lens must have B inclusive indices");
+    Seq = c.sequence_override;
+  }
   for (auto& x : Q) x = dist(rng);
   for (auto& x : K) x = dist(rng);
   for (auto& x : Vv) x = dist(rng);
   for (auto& x : Sink) x = dist(rng);  // natural-unit sink logits
   if (c.shared_kv) Vv = K;
+
+  const std::vector<float> Kb = make_key_bias(c);
+  std::vector<float> ref;
+  cpu_reference(c, Q, K, Vv, Seq, Sink, Kb, scale, ref);
 
   // fp16 device copies.
   auto to_half = [](const std::vector<float>& f) {
@@ -747,26 +833,36 @@ static int run_case(const Case& c, int iters, unsigned seed, bool verbose, const
     return h;
   };
   auto hQ = to_half(Q), hK = to_half(K), hV = to_half(Vv), hSink = to_half(Sink);
+  gqaInputBinding(case_shape(c).c_str(), "Q_fp16", hQ);
+  gqaInputBinding(case_shape(c).c_str(), "K_fp16", hK);
+  gqaInputBinding(case_shape(c).c_str(), "V_fp16", hV);
+  gqaInputBinding(case_shape(c).c_str(), "sink_fp16", hSink);
+  gqaInputBinding(case_shape(c).c_str(), "seq_i32", Seq);
+  gqaInputBinding(case_shape(c).c_str(), "key_bias_fp32", Kb);
 
-  __half *dQ, *dK, *dV, *dO, *dSink;
+  __half *dQ, *dK, *dV, *dO, *dSink, *dOBase;
   float* dPart;
+  float* dPartBase;
   int* dSeq;
   hipdnn_ep_test::GpuExecutionScope gpu_execution([] { HIP_CHECK(hipDeviceSynchronize()); });
   HIP_CHECK(hipMalloc(&dQ, hQ.size() * sizeof(__half)));
   HIP_CHECK(hipMalloc(&dK, hK.size() * sizeof(__half)));
   if (c.shared_kv) dV = dK;
   else HIP_CHECK(hipMalloc(&dV, hV.size() * sizeof(__half)));
-  HIP_CHECK(hipMalloc(&dO, (size_t)B * H * D * sizeof(__half)));
+  const size_t output_count=size_t(B)*H*D, partial_count=size_t(B)*H*MAX_SPLITS*(D+2);
+  const size_t output_guard=c.stream_hb?16:0, partial_guard=c.stream_hb?64:0;
+  HIP_CHECK(hipMalloc(&dOBase, (output_count+2*output_guard)*sizeof(__half)));dO=dOBase+output_guard;
+  if(output_guard){std::vector<__half> init(output_count+2*output_guard,__float2half(19));HIP_CHECK(hipMemcpy(dOBase,init.data(),init.size()*2,hipMemcpyHostToDevice));}
   HIP_CHECK(hipMalloc(&dSink, hSink.size() * sizeof(__half)));
   HIP_CHECK(hipMalloc(&dSeq, (size_t)B * sizeof(int)));
-  HIP_CHECK(hipMalloc(&dPart, (size_t)B * H * MAX_SPLITS * (D + 2) * sizeof(float)));
+  HIP_CHECK(hipMalloc(&dPartBase,(partial_count+2*partial_guard)*sizeof(float)));dPart=dPartBase+partial_guard;
+  if(partial_guard){std::vector<float> init(partial_count+2*partial_guard,19);HIP_CHECK(hipMemcpy(dPartBase,init.data(),init.size()*4,hipMemcpyHostToDevice));}
   HIP_CHECK(hipMemcpy(dQ, hQ.data(), hQ.size() * sizeof(__half), hipMemcpyHostToDevice));
   HIP_CHECK(hipMemcpy(dK, hK.data(), hK.size() * sizeof(__half), hipMemcpyHostToDevice));
   if (dV != dK)
     HIP_CHECK(hipMemcpy(dV, hV.data(), hV.size() * sizeof(__half), hipMemcpyHostToDevice));
   HIP_CHECK(hipMemcpy(dSink, hSink.data(), hSink.size() * sizeof(__half), hipMemcpyHostToDevice));
   HIP_CHECK(hipMemcpy(dSeq, Seq.data(), Seq.size() * sizeof(int), hipMemcpyHostToDevice));
-  const std::vector<float> Kb = make_key_bias(c);
   __half* dKb = nullptr;
   if (!Kb.empty()) {
     const auto hKb = to_half(Kb);
@@ -775,13 +871,186 @@ static int run_case(const Case& c, int iters, unsigned seed, bool verbose, const
                         hipMemcpyHostToDevice));
   }
 
-  std::vector<float> ref;
-  cpu_reference(c, Q, K, Vv, Seq, Sink, Kb, scale, ref);
 
-  // The rows a launch reads: the window when there is one, else every key.
-  const hipdnn_ep_test::ColdKvCopies kv(
-      dK, dV, B * G, max_seq, static_cast<size_t>(D) * sizeof(__half),
-      c.window > 0 ? std::max(0, c.total - c.window) : 0, c.total);
+  // Cover every request's visible rows. A short request can read row zero
+  // even when the longest request's sliding window starts near the cache end.
+  int kv_lo = max_seq, kv_hi = 0;
+  for (int last : Seq) {
+    const int length = int(std::max<int64_t>(0, std::min<int64_t>(max_seq, int64_t(last) + 1)));
+    if (!length) continue;
+    kv_hi = std::max(kv_hi, length);
+    kv_lo = std::min(kv_lo, c.window > 0 ? std::max(0, length - c.window) : 0);
+  }
+  if (!kv_hi) kv_lo = 0;
+  std::printf("GQA_KV_VISIBLE lo=%d hi=%d capacity=%d batch=%d\n", kv_lo, kv_hi, max_seq, B);
+  auto kv_owner = std::make_unique<hipdnn_ep_test::ColdKvCopies>(
+      dK, dV, B * G, max_seq, static_cast<size_t>(D) * sizeof(__half), kv_lo, kv_hi);
+  const auto& kv = *kv_owner;
+  if (kv.rows() != max_seq) throw std::runtime_error("KV rotation changed cache capacity");
+  auto finish_device = [&] {
+    kv_owner.reset();
+    hipFree(dQ); hipFree(dK); if (dV != dK) hipFree(dV); hipFree(dOBase);
+    hipFree(dSink); hipFree(dSeq); hipFree(dPartBase);
+    if (dKb) hipFree(dKb);
+    gpu_execution.finish();
+  };
+
+
+  if (c.copy) {
+    // Test the public COPY=true entry: history reads, KV append and attention.
+    // The existing cold-KV rotation and complete-call timer remain the owner.
+    constexpr size_t guard = 16;
+    const __half sentinel = __float2half(19.0f);
+    std::vector<__half> nk(static_cast<size_t>(G) * D), nv(nk.size());
+    for (int g = 0; g < G; ++g)
+      for (int e = 0; e < D; ++e) {
+        nk[g * D + e] = hK[(static_cast<size_t>(g) * max_seq + c.total - 1) * D + e];
+        nv[g * D + e] = hV[(static_cast<size_t>(g) * max_seq + c.total - 1) * D + e];
+      }
+    __half *dnk, *dnv, *nkbase, *nvbase, *pastkbase, *pastvbase, *pk, *pv, *co;
+    std::vector<__half> expected_k(hK.size() + 2 * guard, sentinel);
+    std::vector<__half> expected_v(hV.size() + 2 * guard, sentinel);
+    std::vector<__half> expected_o(ref.size() + 2 * guard, sentinel);
+    for (int g = 0; g < G; ++g)
+      for (int row = 0; row < c.total; ++row)
+        for (int e = 0; e < D; ++e) {
+          const size_t at = (static_cast<size_t>(g) * max_seq + row) * D + e;
+          expected_k[guard + at] = hK[at]; expected_v[guard + at] = hV[at];
+        }
+    std::vector<__half> guarded_nk(nk.size() + 2 * guard, sentinel), guarded_nv(nv.size() + 2 * guard, sentinel);
+    std::copy(nk.begin(), nk.end(), guarded_nk.begin() + guard);
+    std::copy(nv.begin(), nv.end(), guarded_nv.begin() + guard);
+    std::vector<__half> guarded_pastk(hK.size() + 2 * guard, sentinel), guarded_pastv(hV.size() + 2 * guard, sentinel);
+    std::copy(hK.begin(), hK.end(), guarded_pastk.begin() + guard);
+    std::copy(hV.begin(), hV.end(), guarded_pastv.begin() + guard);
+    HIP_CHECK(hipMalloc(&nkbase, guarded_nk.size() * sizeof(__half)));
+    HIP_CHECK(hipMalloc(&nvbase, guarded_nv.size() * sizeof(__half)));
+    HIP_CHECK(hipMalloc(&pastkbase, guarded_pastk.size() * sizeof(__half)));
+    HIP_CHECK(hipMalloc(&pastvbase, guarded_pastv.size() * sizeof(__half)));
+    dnk = nkbase + guard; dnv = nvbase + guard;
+    HIP_CHECK(hipMemcpy(nkbase, guarded_nk.data(), guarded_nk.size() * sizeof(__half), hipMemcpyHostToDevice));
+    HIP_CHECK(hipMemcpy(nvbase, guarded_nv.data(), guarded_nv.size() * sizeof(__half), hipMemcpyHostToDevice));
+    HIP_CHECK(hipMemcpy(pastkbase, guarded_pastk.data(), guarded_pastk.size() * sizeof(__half), hipMemcpyHostToDevice));
+    HIP_CHECK(hipMemcpy(pastvbase, guarded_pastv.data(), guarded_pastv.size() * sizeof(__half), hipMemcpyHostToDevice));
+    HIP_CHECK(hipMalloc(&pk, expected_k.size() * sizeof(__half)));
+    HIP_CHECK(hipMalloc(&pv, expected_v.size() * sizeof(__half)));
+    HIP_CHECK(hipMalloc(&co, expected_o.size() * sizeof(__half)));
+    HIP_CHECK(hipMemcpy(dnk, nk.data(), nk.size() * sizeof(__half), hipMemcpyHostToDevice));
+    HIP_CHECK(hipMemcpy(dnv, nv.data(), nv.size() * sizeof(__half), hipMemcpyHostToDevice));
+    std::vector<__half> blank(expected_k.size(), sentinel);
+    HIP_CHECK(hipMemcpy(pk, blank.data(), blank.size() * sizeof(__half), hipMemcpyHostToDevice));
+    HIP_CHECK(hipMemcpy(pv, blank.data(), blank.size() * sizeof(__half), hipMemcpyHostToDevice));
+    HIP_CHECK(hipMemcpy(co, expected_o.data(), expected_o.size() * sizeof(__half), hipMemcpyHostToDevice));
+    auto launch_copy = [&](const void* k, const void* v, int rows) {
+      return hip_gqa_flash_decode_fused_copy(nullptr, dQ, k, v, dnk, dnv,
+          pk + guard, pv + guard, co + guard, dPart, B, H, G, D, c.total - 1,
+          rows, max_seq, MAX_SPLITS, c.copy_splits, scale,
+          c.sink ? dSink : nullptr, c.smooth, dKb, max_seq);
+    };
+    int rc = launch_copy(pastkbase + guard, pastvbase + guard, max_seq);
+    if (rc) {
+      HIP_CHECK(hipDeviceSynchronize());
+      hipFree(nkbase); hipFree(nvbase); hipFree(pastkbase); hipFree(pastvbase); hipFree(pk); hipFree(pv); hipFree(co);
+      finish_device();
+      std::printf("COPY_DECLINED B=%d H=%d G=%d D=%d past=%d capacity=%d splits=%d rc=%d\n",
+                  B, H, G, D, c.total - 1, max_seq, c.copy_splits, rc);
+      return 1;
+    }
+    HIP_CHECK(hipDeviceSynchronize());
+    const double ms = hipdnn_ep_test::rotatedMeanMs(nullptr, 0, kv, [&](int i) {
+      return launch_copy(kv.k(i), kv.v(i), kv.rows());
+    }, "hip_gqa_flash_decode_fused_copy");
+    HIP_CHECK(hipDeviceSynchronize());
+    std::vector<__half> actual_k(expected_k.size()), actual_v(expected_v.size()), actual_o(expected_o.size());
+    std::vector<__half> source_k(hK.size()), source_v(hV.size()), new_k(guarded_nk.size()), new_v(guarded_nv.size());
+    std::vector<__half> actual_pastk(guarded_pastk.size()), actual_pastv(guarded_pastv.size());
+    HIP_CHECK(hipMemcpy(actual_k.data(), pk, actual_k.size() * sizeof(__half), hipMemcpyDeviceToHost));
+    HIP_CHECK(hipMemcpy(actual_v.data(), pv, actual_v.size() * sizeof(__half), hipMemcpyDeviceToHost));
+    HIP_CHECK(hipMemcpy(actual_o.data(), co, actual_o.size() * sizeof(__half), hipMemcpyDeviceToHost));
+    HIP_CHECK(hipMemcpy(source_k.data(), dK, source_k.size() * sizeof(__half), hipMemcpyDeviceToHost));
+    HIP_CHECK(hipMemcpy(source_v.data(), dV, source_v.size() * sizeof(__half), hipMemcpyDeviceToHost));
+    HIP_CHECK(hipMemcpy(new_k.data(), nkbase, new_k.size() * sizeof(__half), hipMemcpyDeviceToHost));
+    HIP_CHECK(hipMemcpy(new_v.data(), nvbase, new_v.size() * sizeof(__half), hipMemcpyDeviceToHost));
+    HIP_CHECK(hipMemcpy(actual_pastk.data(), pastkbase, actual_pastk.size() * sizeof(__half), hipMemcpyDeviceToHost));
+    HIP_CHECK(hipMemcpy(actual_pastv.data(), pastvbase, actual_pastv.size() * sizeof(__half), hipMemcpyDeviceToHost));
+    hipFree(nkbase); hipFree(nvbase); hipFree(pastkbase); hipFree(pastvbase); hipFree(pk); hipFree(pv); hipFree(co);
+    finish_device();
+    bool guards_ok = !std::memcmp(actual_k.data(), expected_k.data(), actual_k.size() * sizeof(__half)) &&
+                     !std::memcmp(actual_v.data(), expected_v.data(), actual_v.size() * sizeof(__half));
+    guards_ok = guards_ok && !std::memcmp(source_k.data(), hK.data(), hK.size() * sizeof(__half)) &&
+                !std::memcmp(source_v.data(), hV.data(), hV.size() * sizeof(__half)) &&
+                !std::memcmp(new_k.data(), guarded_nk.data(), guarded_nk.size() * sizeof(__half)) &&
+                !std::memcmp(new_v.data(), guarded_nv.data(), guarded_nv.size() * sizeof(__half));
+    guards_ok = guards_ok && !std::memcmp(actual_pastk.data(), guarded_pastk.data(), guarded_pastk.size() * sizeof(__half)) &&
+                !std::memcmp(actual_pastv.data(), guarded_pastv.data(), guarded_pastv.size() * sizeof(__half));
+    std::vector<float> output(ref.size());
+    for (size_t i = 0; i < actual_o.size(); ++i) {
+      if (i < guard || i >= guard + ref.size())
+        guards_ok = guards_ok && __half2float(actual_o[i]) == 19.0f;
+      else output[i - guard] = __half2float(actual_o[i]);
+    }
+    const double error = rel_l2(output, ref);
+    const bool ok = guards_ok && error < 2e-2;
+    hipdnn_ep_test::CsvWriter csv;
+    hipdnn_ep_test::CsvRow row;
+    row.shape = case_shape(c); row.config = "copy:splits=" + std::to_string(c.copy_splits);
+    row.time_ms = ms; row.rel_l2 = error; row.verdict = ok ? "PASS" : "FAIL"; csv.write(row);
+    std::printf("COPY_VALIDATION %s source/new/present/output_guards=%s relL2=%.8g ms=%.8g %s\n",
+                row.shape.c_str(), guards_ok ? "PASS" : "FAIL", error, ms, row.verdict.c_str());
+    return ok ? 0 : 1;
+  }
+
+  if (c.stream_hb) {
+    if (rank_row || c.copy) throw std::invalid_argument("stream pin conflicts with rank or copy");
+    const hip_gqa_decode_config_v2 config{HIP_GQA_DECODE_STREAM, 0, c.stream_splits, 0, c.stream_hb};
+    auto launch = [&](const void* k, const void* v, int rows) {
+      return hip_gqa_flash_decode_configured_v2(nullptr,dQ,k,v,dO,dPart,B,H,G,D,c.total,rows,
+          MAX_SPLITS,scale,dSeq,c.window,c.sink?dSink:nullptr,c.smooth,HIP_KV_DTYPE_FP16,
+          nullptr,nullptr,dKb,max_seq,&config,sizeof(config));
+    };
+    const int rc = launch(dK,dV,max_seq);
+    if (c.stream_reject) {
+      HIP_CHECK(hipDeviceSynchronize()); finish_device();
+      std::printf("STREAM_REJECTION %s rc=%d %s\n",case_shape(c).c_str(),rc,rc ? "PASS" : "FAIL");
+      return rc ? 0 : 1;
+    }
+    if (rc) throw std::runtime_error("explicit streaming config rejected; no fallback");
+    HIP_CHECK(hipDeviceSynchronize());
+    std::vector<__half> raw(size_t(B)*H*D), actualQ(hQ.size()), actualK(hK.size()), actualV(hV.size());
+    std::vector<int> actualSeq(Seq.size());
+    HIP_CHECK(hipMemcpy(raw.data(),dO,raw.size()*2,hipMemcpyDeviceToHost));
+    std::vector<float> output(raw.size());for(size_t i=0;i<raw.size();++i)output[i]=__half2float(raw[i]);
+    const double original_error=rel_l2(output,ref);
+    if (launch(kv.k(kv.count()-1),kv.v(kv.count()-1),max_seq))
+      throw std::runtime_error("rotated streaming config rejected");
+    HIP_CHECK(hipDeviceSynchronize());
+    HIP_CHECK(hipMemcpy(raw.data(),dO,raw.size()*sizeof(__half),hipMemcpyDeviceToHost));
+    for(size_t i=0;i<raw.size();++i)output[i]=__half2float(raw[i]);
+    const double rotated_error=rel_l2(output,ref);
+    const double error=std::max(original_error,rotated_error);
+    std::printf("STREAM_INPUT_VALIDATION original_relL2=%.8g rotated_relL2=%.8g\n",original_error,rotated_error);
+    const double ms=hipdnn_ep_test::rotatedMeanMs(nullptr,0,kv,[&](int i){return launch(kv.k(i),kv.v(i),kv.rows());},"hip_gqa_flash_decode_configured_v2");
+    HIP_CHECK(hipDeviceSynchronize());
+    HIP_CHECK(hipMemcpy(actualQ.data(),dQ,actualQ.size()*2,hipMemcpyDeviceToHost));
+    HIP_CHECK(hipMemcpy(actualK.data(),dK,actualK.size()*2,hipMemcpyDeviceToHost));
+    HIP_CHECK(hipMemcpy(actualV.data(),dV,actualV.size()*2,hipMemcpyDeviceToHost));
+    HIP_CHECK(hipMemcpy(actualSeq.data(),dSeq,actualSeq.size()*4,hipMemcpyDeviceToHost));
+    const bool readonly_ok=!std::memcmp(actualQ.data(),hQ.data(),hQ.size()*2)&&!std::memcmp(actualK.data(),hK.data(),hK.size()*2)&&!std::memcmp(actualV.data(),hV.data(),hV.size()*2)&&actualSeq==Seq;
+    std::vector<__half> output_storage(output_count+2*output_guard);
+    std::vector<float> partial_storage(partial_count+2*partial_guard);
+    HIP_CHECK(hipMemcpy(output_storage.data(),dOBase,output_storage.size()*2,hipMemcpyDeviceToHost));
+    HIP_CHECK(hipMemcpy(partial_storage.data(),dPartBase,partial_storage.size()*4,hipMemcpyDeviceToHost));
+    bool guards_ok=true;
+    for(size_t i=0;i<output_guard;++i)guards_ok=guards_ok&&__half2float(output_storage[i])==19&&__half2float(output_storage[output_guard+output_count+i])==19;
+    for(size_t i=0;i<partial_guard;++i)guards_ok=guards_ok&&partial_storage[i]==19&&partial_storage[partial_guard+partial_count+i]==19;
+    finish_device();
+    const bool ok=readonly_ok&&guards_ok&&std::isfinite(error)&&error<2e-2;
+    hipdnn_ep_test::CsvWriter csv;hipdnn_ep_test::CsvRow row;row.shape=case_shape(c);
+    row.config="route=stream;hb="+std::to_string(c.stream_hb)+";splits="+std::to_string(c.stream_splits);
+    row.time_ms=ms;row.rel_l2=error;row.verdict=ok?"PASS":"FAIL";csv.write(row);
+    std::printf("STREAM_VALIDATION %s readonly=%s guards=%s relL2=%.8g ms=%.8g %s\n",row.shape.c_str(),readonly_ok?"PASS":"FAIL",guards_ok?"PASS":"FAIL",error,ms,row.verdict.c_str());
+    return ok?0:1;
+  }
 
   if (rank_row) {
 #ifndef HIPDNN_UT_RANK_GQA_ADAPTER
@@ -790,27 +1059,44 @@ static int run_case(const Case& c, int iters, unsigned seed, bool verbose, const
     UtGqaConfig selected;
     auto choose = [&](const UtGqaConfig& config) { selected = config; };
     auto rank_launch = [&](const void* k, const void* v, int rows) -> int {
+      if (selected.route == HIP_GQA_DECODE_STREAM) {
+        const hip_gqa_decode_config_v2 config{HIP_GQA_DECODE_STREAM, selected.wmma,
+            selected.splits, selected.bkv, selected.hb};
+        return hip_gqa_flash_decode_configured_v2(nullptr, dQ, k, v, dO, dPart,
+            B,H,G,D,c.total,rows,MAX_SPLITS,scale,dSeq,c.window,
+            c.sink ? dSink : nullptr,c.smooth,HIP_KV_DTYPE_FP16,nullptr,nullptr,
+            dKb,max_seq,&config,sizeof(config));
+      }
       return hip_gqa_flash_decode_configured(nullptr, dQ, k, v, dO, dPart,
         B, H, G, D, c.total, rows, MAX_SPLITS, scale, dSeq, c.window,
         c.sink ? dSink : nullptr, c.smooth, HIP_KV_DTYPE_FP16, nullptr, nullptr,
         selected.wmma, selected.splits, selected.bkv, dKb, max_seq);
     };
     auto validate = [&]() {
-      if (rank_launch(dK, dV, max_seq)) throw std::runtime_error("UT rank: GQA candidate launch failed");
-      HIP_CHECK(hipDeviceSynchronize());
-      std::vector<__half> raw(static_cast<size_t>(B) * H * D);
-      HIP_CHECK(hipMemcpy(raw.data(), dO, raw.size() * sizeof(__half), hipMemcpyDeviceToHost));
-      std::vector<float> output(raw.size());
-      for (size_t i = 0; i < raw.size(); ++i) output[i] = __half2float(raw[i]);
-      const double error = rel_l2(output, ref);
-      if (!(error < 2e-2)) throw std::runtime_error("UT rank: GQA candidate CPU reference FAIL");
+      double error = 0.0;
+      // Validate the original layout and the last rotated bank before timing.
+      for (int copy : {-1, kv.count() - 1}) {
+        const void* key = copy < 0 ? dK : kv.k(copy);
+        const void* value = copy < 0 ? dV : kv.v(copy);
+        if (rank_launch(key, value, max_seq))
+          throw std::runtime_error("UT rank: GQA candidate launch failed");
+        HIP_CHECK(hipDeviceSynchronize());
+        std::vector<__half> raw(static_cast<size_t>(B) * H * D);
+        HIP_CHECK(hipMemcpy(raw.data(), dO, raw.size() * sizeof(__half), hipMemcpyDeviceToHost));
+        std::vector<float> output(raw.size());
+        for (size_t i = 0; i < raw.size(); ++i) output[i] = __half2float(raw[i]);
+        const double current = rel_l2(output, ref);
+        if (!(current < 2e-2))
+          throw std::runtime_error("UT rank: GQA candidate CPU reference FAIL");
+        error = std::max(error, current);
+      }
       return error;
     };
     const auto options = hipdnn_ep_test::timing::gqaRankOptions(rank_shape, *rank_row, choose, validate);
     hipdnn_ep_test::rotatedMeanMs(nullptr, 0, kv, [&](int i) {
       return rank_launch(kv.k(i), kv.v(i), kv.rows());
     }, "hip_gqa_flash_decode_configured", &options);
-    hipFree(dQ); hipFree(dK); if (dV != dK) hipFree(dV); hipFree(dO); hipFree(dSink); hipFree(dSeq); hipFree(dPart); hipFree(dKb);
+    finish_device();
     return 0;
 #endif
   }
@@ -819,21 +1105,23 @@ static int run_case(const Case& c, int iters, unsigned seed, bool verbose, const
   // (default impl @ 8 splits). scalar8/wmma8 give per-impl correctness coverage.
   // --prod-only drops all three: when comparing two builds, the extra configs
   // would run between the timed ones and move the clock state under them.
-  std::vector<float> O_auto, O_base, O_wmma, O_scalar;
+  std::vector<float> O_auto, O_base, O_wmma, O_scalar, O_fused;
 
-  // Every launch runs inside a capture window so the config that was actually
-  // dispatched can be recorded. The op's [gqa-cfg] diagnostic latches on at its
-  // first read and then prints once per dispatch, so a launch left outside a
-  // window would spill those lines onto the console.
+  // Capture the config from the first correctness call. run_kernel clears
+  // the capture flag before entering the shared timer.
   std::string launched_cfg;
   auto timed = [&](DecodeMode mode, std::vector<float>& out, std::string* cfg) {
     double ms = 0.0;
+    if (mode == MODE_AUTO && std::isfinite(scale) && scale > 0 &&
+        (c.D == 128 || c.D == 256) && !c.sink && !c.smooth && !dKb)
+      return run_kernel(mode, c, scale, dQ, dK, dV, dO, dPart, dSeq, dSink,
+                        dKb, iters, kv, out, cfg);
     const std::vector<std::string> lines = hipdnn_ep_test::captureLogLines(
         "HIPDNN_GQA_AUTOTUNE_LOG", "_cfg_capture.tmp", [&]() {
           ms = run_kernel(mode, c, scale, dQ, dK, dV, dO, dPart, dSeq, dSink,
-                          dKb, iters, kv, out);
+                          dKb, iters, kv, out, cfg);
         });
-    if (cfg)
+    if (cfg && cfg->empty())
       for (const std::string& line : lines) {
         const size_t knobs = line.find("-> ");
         if (line.find("[gqa-cfg]") != std::string::npos &&
@@ -843,20 +1131,17 @@ static int run_case(const Case& c, int iters, unsigned seed, bool verbose, const
     return ms;
   };
 
+  const hipdnn_ep_test::timing::ResultCapture auto_capture;
   double ms_auto = timed(MODE_AUTO, O_auto, &launched_cfg);
+  const uint64_t auto_record_id = auto_capture.recordId(ms_auto);
   double ms_base = 0.0, ms_wmma = 0.0, ms_scalar = 0.0;
   double l2_base = 0.0, l2_wmma = 0.0, l2_scalar = 0.0, l2_ab = 0.0;
   if (!g_prod_only) {
     ms_base   = timed(MODE_BASELINE, O_base,   nullptr);
     ms_wmma   = timed(MODE_WMMA8,    O_wmma,   nullptr);
     ms_scalar = timed(MODE_SCALAR8,  O_scalar, nullptr);
-    l2_base   = rel_l2(O_base, ref);
-    l2_wmma   = rel_l2(O_wmma, ref);
-    l2_scalar = rel_l2(O_scalar, ref);
-    l2_ab     = rel_l2(O_wmma, O_scalar);
   }
 
-  double l2_auto   = rel_l2(O_auto, ref);
 
   // One-block-per-head fused decode = the OLDEST baseline (pre-split-K); only
   // valid without window/sink, and very slow at long context, so it is opt-in
@@ -865,12 +1150,28 @@ static int run_case(const Case& c, int iters, unsigned seed, bool verbose, const
       g_do_fused && (c.window <= 0 && !c.sink && !c.smooth && c.pad <= 0);
   double ms_fused = 0.0; double l2_fused = 0.0; bool fused_ran = false;
   if (fused_ok_shape) {
-    std::vector<float> O_fused;
     int fiters = iters < 16 ? iters : 16;
     ms_fused = run_fused(c, scale, dQ, dK, dV, dO, dSeq, fiters, kv, O_fused);
-    l2_fused = rel_l2(O_fused, ref);
     fused_ran = true;
   }
+
+#ifdef HIPDNN_LUT_LINKED_EXTERNALLY
+  const bool use_lut = kernel_ut_lookup_mode() && hip_gqa_autotune_table_loaded();
+#else
+  const bool use_lut = false;
+#endif
+  // Finish the device phase before CPU comparison and CSV emission. A later
+  // lookup measurement reacquires admission while retaining owned input buffers.
+  if (use_lut) gpu_execution.finish();
+  else finish_device();
+  if (!g_prod_only) {
+    l2_base   = rel_l2(O_base, ref);
+    l2_wmma   = rel_l2(O_wmma, ref);
+    l2_scalar = rel_l2(O_scalar, ref);
+    l2_ab     = rel_l2(O_wmma, O_scalar);
+  }
+  double l2_auto = rel_l2(O_auto, ref);
+  if (fused_ran) l2_fused = rel_l2(O_fused, ref);
 
   const double tol = 2e-2;  // fp16 accumulation tolerance
   bool ok = (l2_auto < tol) && (!fused_ran || l2_fused < tol);
@@ -879,24 +1180,29 @@ static int run_case(const Case& c, int iters, unsigned seed, bool verbose, const
 
   const std::string csv_shape = case_shape(c);
 #ifdef HIPDNN_LUT_LINKED_EXTERNALLY
-  if (kernel_ut_lookup_mode() && hip_gqa_autotune_table_loaded()) {
+  if (use_lut) {
+    hipdnn_ep_test::GpuExecutionScope gpu_lut([] { HIP_CHECK(hipDeviceSynchronize()); });
     using namespace hipdnn_ep_test;
     std::vector<float> O_lut;
     double ms_lut = 0.0;
     hipdnn_ep::GqaTuneSource src{};
-    hipdnn_ep::GqaDecodeConfig lut_cfg{};
+    hip_gqa_decode_config_v2 lut_cfg{};
     // The resolver hands back the config and where it came from, so both are
-    // read from it directly. The capture window is only here to keep the op's
-    // per-dispatch diagnostic off the console.
-    captureLogLines("HIPDNN_GQA_AUTOTUNE_LOG", "_cfg_capture.tmp", [&]() {
+    // read from it directly. Configuration logging stays disabled while
+    // the lookup entry is timed.
+    const timing::ResultCapture lut_capture;
+    captureLogLines(nullptr, "", [&]() {
       ms_lut = run_kernel_lut(c, scale, dQ, dK, dV, dO, dPart, dSeq, dSink,
                               dKb, iters, kv, O_lut, src, lut_cfg);
     });
-    char lut_config[96];
+    const uint64_t lut_record_id = lut_capture.recordId(ms_lut);
+    char lut_config[128];
     std::snprintf(lut_config, sizeof(lut_config),
-                  "lookup:impl=%s splits=%d bkv=%d (%s)",
-                  lut_cfg.use_wmma ? "wmma" : "scalar", lut_cfg.splits,
-                  lut_cfg.bkv, hipdnn_ep::gqa_tune_source_name(src));
+                  "lookup:route=%d impl=%s splits=%d bkv=%d hb=%d (%s)",
+                  lut_cfg.route, lut_cfg.use_wmma ? "wmma" : "scalar", lut_cfg.splits,
+                  lut_cfg.bkv, lut_cfg.hb, hipdnn_ep::gqa_tune_source_name(src));
+    finish_device();
+    gpu_lut.finish();
     const double l2_lut = rel_l2(O_lut, ref);
     const bool lut_ok = l2_lut < tol;
     ok = ok && lut_ok;
@@ -908,6 +1214,7 @@ static int run_case(const Case& c, int iters, unsigned seed, bool verbose, const
     row.shape = csv_shape;
     row.config = lut_config;
     row.time_ms = ms_lut;
+    row.timing_record_id = lut_record_id;
     row.rel_l2 = l2_lut;
     row.verdict = lut_ok ? "PASS" : "FAIL";
     csv.write(row);
@@ -918,6 +1225,7 @@ static int run_case(const Case& c, int iters, unsigned seed, bool verbose, const
     row.shape = csv_shape;
     row.config = launched_cfg.empty() ? "unlogged" : "autotune:" + launched_cfg;
     row.time_ms = ms_auto;
+    row.timing_record_id = auto_record_id;
     row.rel_l2 = l2_auto;
     row.verdict = ok ? "PASS" : "FAIL";
     csv.write(row);
@@ -930,6 +1238,7 @@ static int run_case(const Case& c, int iters, unsigned seed, bool verbose, const
     row.shape = csv_shape;
     row.config = launched_cfg.empty() ? "unlogged" : "autotune:" + launched_cfg;
     row.time_ms = ms_auto;
+    row.timing_record_id = auto_record_id;
     row.rel_l2 = l2_auto;
     row.verdict = ok ? "PASS" : "FAIL";
     csv.write(row);
@@ -972,10 +1281,6 @@ static int run_case(const Case& c, int iters, unsigned seed, bool verbose, const
   g_rows.push_back({std::string(c.name), H, G, D, c.total, c.window, c.sink,
                     c.smooth, ms_scalar, ms_base, ms_auto, l2_auto, ok});
 
-  hipFree(dQ); hipFree(dK); hipFree(dO);
-  if (dV != dK) hipFree(dV);
-  hipFree(dSink); hipFree(dSeq); hipFree(dPart);
-  if (dKb) hipFree(dKb);
   return ok ? 0 : 1;
 }
 
@@ -999,16 +1304,31 @@ static void emit_markdown(int iters, const char* dev, int cus) {
   }
 }
 
-int main(int argc, char** argv) {
+int main(int argc, char** argv) try {
   if (hipdnn_ep_test::timing::rankRequested()) {
     try {
       const auto rows = hipdnn_ep_test::timing::readRankRows("gqa/decode/Xfp16_Wfp16_Yfp16");
       for (size_t i = 0; i < rows.size(); ++i) {
-        const auto fields = hipdnn_ep_test::timing::rankShapeFields(rows[i].shape);
+        std::string integer_shape = rows[i].shape;
+        const size_t scale_at = integer_shape.find("_scale");
+        float explicit_scale = 0.f;
+        if (scale_at != std::string::npos) {
+          const std::string text = integer_shape.substr(scale_at + 6);
+          char* end = nullptr;
+          explicit_scale = std::strtof(text.c_str(), &end);
+          if (text.empty() || *end || !std::isfinite(explicit_scale) || explicit_scale <= 0)
+            throw std::invalid_argument("UT rank: invalid explicit decode scale");
+          integer_shape.erase(scale_at);
+        }
+        const auto fields = hipdnn_ep_test::timing::rankShapeFields(integer_shape);
         auto value = [&](const char* name, int fallback = 0) {
           const auto it = fields.find(name); return it == fields.end() ? fallback : it->second;
         };
-        Case c{"rank", value("B"), value("H"), value("G"), value("D"), value("len"), value("len"), value("win"), value("sink"), value("smooth"), 0};
+        Case c{"rank", value("B"), value("H"), value("G"), value("D"), value("cap", value("len")), value("len"), value("win"), value("sink"), value("smooth"), 0};
+        c.capacity_explicit = fields.count("cap") != 0;
+        c.custom_scale = explicit_scale;
+        if (c.total < 1 || c.max_seq < c.total)
+          throw std::invalid_argument("UT rank: invalid decode cache capacity");
         if (c.B <= 0 || c.H <= 0 || c.G <= 0 || c.H % c.G || c.D <= 0 ||
             case_shape(c) != rows[i].shape)
           throw std::invalid_argument("UT rank: malformed or unsupported GQA shape");
@@ -1025,6 +1345,7 @@ int main(int argc, char** argv) {
   bool all = false, verbose = false;
   Case single = {"custom", 1, 64, 8, 64, 8192, 8192, 0, 0, 0};
   bool have_single = false;
+  std::string only_shape;
 
   for (int i = 1; i < argc; ++i) {
     std::string a = argv[i];
@@ -1035,20 +1356,40 @@ int main(int argc, char** argv) {
     else if (a == "--fused") g_do_fused = true;
     else if (a == "--prod-only") g_prod_only = true;
     else if (a == "--only" && i + 1 < argc) { g_only = argv[++i]; all = true; }
+    else if (a == "--only-shape" && i + 1 < argc) { only_shape = argv[++i]; all = true; }
     else if (a == "--iters") next(iters);
     else if (a == "--seed") { int s; next(s); seed = (unsigned)s; }
     else if (a == "--b") { next(single.B); have_single = true; }
     else if (a == "--h") { next(single.H); have_single = true; }
     else if (a == "--g") { next(single.G); have_single = true; }
     else if (a == "--d") { next(single.D); have_single = true; }
-    else if (a == "--max-seq") { next(single.max_seq); have_single = true; }
+    else if (a == "--max-seq") { next(single.max_seq); single.capacity_explicit = true; have_single = true; }
     else if (a == "--total") { next(single.total); have_single = true; }
     else if (a == "--window") { next(single.window); have_single = true; }
     else if (a == "--sink") { next(single.sink); have_single = true; }
     else if (a == "--smooth") { next(single.smooth); have_single = true; }
+    else if (a == "--copy") { next(single.copy); have_single = true; }
+    else if (a == "--splits") { next(single.copy_splits); have_single = true; }
     else if (a == "--pad") { next(single.pad); have_single = true; }
+    else if (a == "--stream-hb") { next(single.stream_hb); have_single = true; }
+    else if (a == "--stream-splits") { next(single.stream_splits); have_single = true; }
+    else if (a == "--stream-reject") { next(single.stream_reject); have_single = true; }
+    else if (a == "--scale" && i+1<argc) { single.custom_scale=std::stof(argv[++i]); have_single=true; }
+    else if (a == "--seq-lens" && i+1<argc) {
+      std::istringstream values(argv[++i]);std::string value;
+      while(std::getline(values,value,',')) single.sequence_override.push_back(std::stoi(value));
+      have_single=true;
+    }
   }
 
+  if (have_single && !all && single.copy) {
+    if (const char* error = gqaCopyInputError(single.B, single.H, single.G,
+        single.D, single.max_seq, single.total, single.window,
+        single.copy_splits, MAX_SPLITS)) {
+      std::fprintf(stderr, "Invalid COPY input: %s\n", error);
+      return 2;
+    }
+  }
   int dev = 0;
   HIP_CHECK(hipGetDevice(&dev));
   hipDeviceProp_t prop;
@@ -1135,18 +1476,50 @@ int main(int argc, char** argv) {
       // 256 latent + 64 RoPE dims shared by 32 query heads ----
       full_cases.push_back({"mistral-small-4 mla", 1, 32,  1, 320, L, L,   0, 0, 0});
       // The latent cache as both K and V: the wide kernel then stages only K.
-      full_cases.push_back({"mistral-small-4 mla shared", 1, 32, 1, 320, L, L, 0, 0, 0, 0, -65504.0f, 1});
+      Case shared_case{"mistral-small-4 mla shared", 1, 32, 1, 320, L, L, 0, 0, 0};
+      shared_case.shared_kv = 1;
+      full_cases.push_back(shared_case);
     }
 
-    printf("coverage=%d -> running %zu typical length(s) x %zu categorical "
-           "case(s) = %zu gqa_decode cases\n",
-           coverage_tier, n_lens, full_cases.size() / n_lens,
-           full_cases.size());
+    full_cases.push_back({"scalar-hpg3", 1, 12, 4, 64, 544, 513, 127, 0, 0, 0});
+    for (int hpg : {4, 5, 6, 8}) {
+      Case copy_case{"copy-history-append", 1, 2 * hpg, 2, 128, 528, 514, 0, 0, 0, 0};
+      copy_case.copy = 1; copy_case.copy_splits = hpg == 4 ? 0 : 8;
+      copy_case.sink = hpg == 6; copy_case.smooth = hpg == 6 || hpg == 8;
+      full_cases.push_back(copy_case);
+    }
+    Case short_copy{"copy-short-history", 1, 8, 2, 128, 16, 2, 0, 0, 0, 0};
+    short_copy.copy = 1; short_copy.copy_splits = 8; full_cases.push_back(short_copy);
+
+    // Fixed at every tier: different visible windows, an empty request and
+    // shared K/V exercise the rotated input actually used during timing.
+    for (int dim : {128, 256}) {
+      Case ragged{"shared-stream-ragged", 3, 12, 2, dim, 512, 257, 41, 0, 0, 0};
+      ragged.stream_hb = dim == 128 ? 3 : 6;
+      ragged.stream_splits = 16;
+      ragged.sequence_override = {-1, 0, 256};
+      full_cases.push_back(ragged);
+      if (dim == 256) {
+        ragged.name = "shared-stream-ragged-shared-kv";
+        ragged.shared_kv = 1;
+        full_cases.push_back(ragged);
+      }
+    }
+
+    printf("coverage=%d -> running %zu gqa_decode cases; %zu length representatives plus fixed property representatives\n",
+           coverage_tier, full_cases.size(), n_lens);
+    size_t selected = 0;
     for (const Case& c : full_cases) {
+      if (!only_shape.empty() && case_shape(c) != only_shape) continue;
       if (!g_only.empty() &&
           std::string(c.name).find(g_only) == std::string::npos)
         continue;
+      ++selected;
       fails += run_case(c, iters, seed, verbose);
+    }
+    if (!only_shape.empty() && selected != 1) {
+      std::fprintf(stderr, "--only-shape matched %zu cases at coverage=%d\n", selected, coverage_tier);
+      return 1;
     }
   } else {
     fails += run_case(single, iters, seed, verbose);
@@ -1156,4 +1529,7 @@ int main(int argc, char** argv) {
   printf("%s%s (%d failing case(s))\n", g_md ? "\n" : "",
          fails == 0 ? "ALL PASS" : "FAILURES", fails);
   return fails == 0 ? 0 : 1;
+} catch (const std::exception& error) {
+  std::fprintf(stderr, "GQA UT failed: %s\n", error.what());
+  return 1;
 }
