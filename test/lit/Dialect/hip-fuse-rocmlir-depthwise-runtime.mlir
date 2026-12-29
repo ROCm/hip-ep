@@ -305,6 +305,7 @@ func.func @main_graph(%ctx: !hip.context, %in: tensor<1x8x9x9xf16>, %w: tensor<8
        pads = [2, 2, 2, 2], strides = [1, 1]} : tensor<1x8x9x9xf16>
   return %c : tensor<1x8x9x9xf16>
 }
+
 // -----
 
 // A 9x9 filter runs faster on the runtime kernel even so.
@@ -324,6 +325,7 @@ func.func @main_graph(%ctx: !hip.context, %in: tensor<1x8x9x9xf16>, %w: tensor<8
        pads = [4, 4, 4, 4], strides = [1, 1]} : tensor<1x8x9x9xf16>
   return %c : tensor<1x8x9x9xf16>
 }
+
 // -----
 
 // The Neg behind a reshape of the input still fuses.
@@ -339,8 +341,8 @@ func.func @main_graph(%ctx: !hip.context, %in: tensor<8x32x32xf16>, %w: tensor<8
   %ne = tensor.empty() : tensor<8x32x32xf16>
   %n = hip.neg(%ctx) ins(%in : tensor<8x32x32xf16>)
       outs(%ne : tensor<8x32x32xf16>) : tensor<8x32x32xf16>
-  %s = arith.constant dense<[1, 8, 32, 32]> : tensor<4xi64>
-  %r = tensor.reshape %n(%s) : (tensor<8x32x32xf16>, tensor<4xi64>) -> tensor<1x8x32x32xf16>
+  %r = tensor.expand_shape %n [[0, 1], [2], [3]] output_shape [1, 8, 32, 32]
+      : tensor<8x32x32xf16> into tensor<1x8x32x32xf16>
   %ce = tensor.empty() : tensor<1x8x32x32xf16>
   %c = hip.conv(%ctx) ins(%r, %w : tensor<1x8x32x32xf16>,
                                   tensor<8x1x3x3xf16>)
@@ -349,6 +351,7 @@ func.func @main_graph(%ctx: !hip.context, %in: tensor<8x32x32xf16>, %w: tensor<8
        pads = [1, 1, 1, 1], strides = [1, 1]} : tensor<1x8x32x32xf16>
   return %c : tensor<1x8x32x32xf16>
 }
+
 // -----
 
 // A transpose of the weights would be a launch too, which few taps do not earn.

@@ -922,8 +922,7 @@ private:
       return getFusableViewKind(view) != ViewKind::Reshape;
     };
     bool addsLaunch = llvm::any_of(plan.epilogue, launches);
-    // What the kernel reads behind the views it claims. A view's data is its
-    // first input; the target shape of a reshape comes after it.
+    // What the kernel reads behind the views it claims.
     auto skipViews = [&](Value value) {
       for (Operation *view = value.getDefiningOp();
            view && inputViews.contains(view); view = value.getDefiningOp()) {
