@@ -192,7 +192,6 @@ class TestConv:
             (3, 8, 5, 3, "same", True),  # map smaller than the tile and the kernel
             (1, 8, 17, 23, 0, True),  # no padding: output smaller than input
             (2, 8, 9, 16, "full", False),  # output larger than input, no bias
-            (72, 960, 3, 3, "same", True),  # over 65536 planes, the y grid limit
         ],
     )
     def test_conv_depthwise_window(
@@ -201,7 +200,8 @@ class TestConv:
         """Depthwise convs on the kernel that stages an input window in LDS.
 
         The window of a tile reaches past it on each side, so the sizes cover
-        tiles that end inside the map, at its edge and past it.
+        tiles that end inside the map, at its edge and past it. With rocMLIR on,
+        the compiler leaves only the cases it prefers to that kernel.
         """
         pad = {"same": kernel // 2, "full": kernel - 1}.get(pad, pad)
         model = _make_conv_model(

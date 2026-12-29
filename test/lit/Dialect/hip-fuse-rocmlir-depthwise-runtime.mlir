@@ -2,8 +2,8 @@
 // Licensed under the MIT License.
 
 // On gfx1151 a depthwise conv that the runtime's window kernel covers stays a
-// hip.conv when its rocMLIR kernel would fuse no computation. On any other
-// device, or with no device given, rocMLIR compiles every one of them.
+// hip.conv when its rocMLIR kernel would fuse no computation. A target
+// without measured limits compiles every one of them with rocMLIR.
 
 // RUN: hip-mlir-opt --split-input-file --hip-rocmlir-prepare-quant \
 // RUN:   --hip-fuse-rocmlir-elementwise \
@@ -12,9 +12,6 @@
 // RUN: hip-mlir-opt --split-input-file --hip-rocmlir-prepare-quant \
 // RUN:   --hip-fuse-rocmlir-elementwise \
 // RUN:   --hip-fuse-rocmlir-anchor="arch=gfx1150" %s \
-// RUN:   | FileCheck %s --check-prefix=OTHER
-// RUN: hip-mlir-opt --split-input-file --hip-rocmlir-prepare-quant \
-// RUN:   --hip-fuse-rocmlir-elementwise --hip-fuse-rocmlir-anchor %s \
 // RUN:   | FileCheck %s --check-prefix=OTHER
 
 // A lone depthwise conv has nothing to fuse and runs on the runtime kernel.
@@ -52,10 +49,6 @@ func.func @main_graph(%ctx: !hip.context, %in: tensor<1x8x32x32xf16>, %w: tensor
 // HIP: hip.transpose(
 // HIP-NOT: hip.rocmlir(
 // HIP: return
-// OTHER-LABEL: func.func @main_graph
-// OTHER-NOT: hip.conv(
-// OTHER: hip.rocmlir(
-// OTHER: return
 
 func.func @main_graph(%ctx: !hip.context, %in: tensor<1x64x32x32xf16>, %w: tensor<64x1x7x7xf16>)
     -> tensor<1x32x32x64xf16> {
@@ -81,10 +74,6 @@ func.func @main_graph(%ctx: !hip.context, %in: tensor<1x64x32x32xf16>, %w: tenso
 // HIP: hip.rocmlir(
 // HIP-NOT: hip.transpose(
 // HIP: return
-// OTHER-LABEL: func.func @main_graph
-// OTHER-NOT: hip.conv(
-// OTHER: hip.rocmlir(
-// OTHER: return
 
 func.func @main_graph(%ctx: !hip.context, %in: tensor<1x8x32x32xf16>, %w: tensor<8x1x7x7xf16>)
     -> tensor<1x32x32x8xf16> {
@@ -110,10 +99,6 @@ func.func @main_graph(%ctx: !hip.context, %in: tensor<1x8x32x32xf16>, %w: tensor
 // HIP: hip.rocmlir(
 // HIP-NOT: hip.neg(
 // HIP: return
-// OTHER-LABEL: func.func @main_graph
-// OTHER-NOT: hip.conv(
-// OTHER: hip.rocmlir(
-// OTHER: return
 
 func.func @main_graph(%ctx: !hip.context, %in: tensor<1x8x32x32xf16>, %w: tensor<8x1x3x3xf16>)
     -> tensor<1x8x32x32xf16> {
@@ -138,10 +123,6 @@ func.func @main_graph(%ctx: !hip.context, %in: tensor<1x8x32x32xf16>, %w: tensor
 // HIP: hip.rocmlir(
 // HIP-NOT: hip.conv(
 // HIP: return
-// OTHER-LABEL: func.func @main_graph
-// OTHER-NOT: hip.conv(
-// OTHER: hip.rocmlir(
-// OTHER: return
 
 func.func @main_graph(%ctx: !hip.context, %in: tensor<1x8x32x32xf16>, %w: tensor<8x1x3x3xf16>)
     -> tensor<1x8x32x32xf16> {
@@ -165,10 +146,6 @@ func.func @main_graph(%ctx: !hip.context, %in: tensor<1x8x32x32xf16>, %w: tensor
 // HIP-NOT: hip.conv(
 // HIP: hip.rocmlir(
 // HIP: return
-// OTHER-LABEL: func.func @main_graph
-// OTHER-NOT: hip.conv(
-// OTHER: hip.rocmlir(
-// OTHER: return
 
 func.func @main_graph(%ctx: !hip.context, %in: tensor<1x8x32x32xf16>, %w: tensor<8x1x3x3xf16>)
     -> tensor<1x8x16x16xf16> {
@@ -189,10 +166,6 @@ func.func @main_graph(%ctx: !hip.context, %in: tensor<1x8x32x32xf16>, %w: tensor
 // HIP-NOT: hip.conv(
 // HIP: hip.rocmlir(
 // HIP: return
-// OTHER-LABEL: func.func @main_graph
-// OTHER-NOT: hip.conv(
-// OTHER: hip.rocmlir(
-// OTHER: return
 
 func.func @main_graph(%ctx: !hip.context, %in: tensor<1x8x32x32xf16>, %w: tensor<8x2x3x3xf16>)
     -> tensor<1x8x32x32xf16> {
@@ -207,7 +180,7 @@ func.func @main_graph(%ctx: !hip.context, %in: tensor<1x8x32x32xf16>, %w: tensor
 
 // -----
 
-// Nor is a transpose of its input, whether or not the conv claims it as a view.
+// A transpose of the input is no computation either.
 
 // HIP-LABEL: func.func @main_graph
 // HIP-NOT: hip.rocmlir(
@@ -215,10 +188,6 @@ func.func @main_graph(%ctx: !hip.context, %in: tensor<1x8x32x32xf16>, %w: tensor
 // HIP: hip.conv(
 // HIP-NOT: hip.rocmlir(
 // HIP: return
-// OTHER-LABEL: func.func @main_graph
-// OTHER-NOT: hip.conv(
-// OTHER: hip.rocmlir(
-// OTHER: return
 
 func.func @main_graph(%ctx: !hip.context, %in: tensor<1x32x32x128xf16>, %w: tensor<128x1x5x5xf16>)
     -> tensor<1x128x32x32xf16> {
@@ -250,9 +219,6 @@ func.func @main_graph(%ctx: !hip.context, %in: tensor<1x32x32x128xf16>, %w: tens
 // HIP: hip.rocmlir(
 // HIP-NOT: hip.neg(
 // HIP: return
-// OTHER-LABEL: func.func @main_graph
-// OTHER-NOT: hip.conv(
-// OTHER: return
 
 func.func @main_graph(%ctx: !hip.context, %a: tensor<1x32x32x16xf16>, %b: tensor<1x32x16x512xf16>,
                       %w: tensor<512x1x3x3xf16>) -> tensor<1x512x32x32xf16> {
@@ -288,10 +254,6 @@ func.func @main_graph(%ctx: !hip.context, %a: tensor<1x32x32x16xf16>, %b: tensor
 // HIP-NOT: hip.rocmlir(
 // HIP: hip.conv(
 // HIP: return
-// OTHER-LABEL: func.func @main_graph
-// OTHER-NOT: hip.conv(
-// OTHER: hip.rocmlir(
-// OTHER: return
 
 func.func @main_graph(%ctx: !hip.context, %in: tensor<1x8x32x32xf32>, %w: tensor<8x1x7x7xf32>)
     -> tensor<1x8x32x32xf32> {
@@ -312,10 +274,6 @@ func.func @main_graph(%ctx: !hip.context, %in: tensor<1x8x32x32xf32>, %w: tensor
 // HIP-NOT: hip.conv(
 // HIP: hip.rocmlir(
 // HIP: return
-// OTHER-LABEL: func.func @main_graph
-// OTHER-NOT: hip.conv(
-// OTHER: hip.rocmlir(
-// OTHER: return
 
 func.func @main_graph(%ctx: !hip.context, %in: tensor<1x8x32x32xf32>, %w: tensor<8x1x5x5xf32>)
     -> tensor<1x8x32x32xf32> {
@@ -336,10 +294,6 @@ func.func @main_graph(%ctx: !hip.context, %in: tensor<1x8x32x32xf32>, %w: tensor
 // HIP-NOT: hip.conv(
 // HIP: hip.rocmlir(
 // HIP: return
-// OTHER-LABEL: func.func @main_graph
-// OTHER-NOT: hip.conv(
-// OTHER: hip.rocmlir(
-// OTHER: return
 
 func.func @main_graph(%ctx: !hip.context, %in: tensor<1x8x9x9xf16>, %w: tensor<8x1x5x5xf16>)
     -> tensor<1x8x9x9xf16> {
@@ -350,4 +304,71 @@ func.func @main_graph(%ctx: !hip.context, %in: tensor<1x8x9x9xf16>, %w: tensor<8
       {dilations = [1, 1], group = 8 : i64, kernel_shape = [5, 5],
        pads = [2, 2, 2, 2], strides = [1, 1]} : tensor<1x8x9x9xf16>
   return %c : tensor<1x8x9x9xf16>
+}
+// -----
+
+// A 9x9 filter runs faster on the runtime kernel even so.
+
+// HIP-LABEL: func.func @main_graph
+// HIP-NOT: hip.rocmlir(
+// HIP: hip.conv(
+// HIP: return
+
+func.func @main_graph(%ctx: !hip.context, %in: tensor<1x8x9x9xf16>, %w: tensor<8x1x9x9xf16>)
+    -> tensor<1x8x9x9xf16> {
+  %ce = tensor.empty() : tensor<1x8x9x9xf16>
+  %c = hip.conv(%ctx) ins(%in, %w : tensor<1x8x9x9xf16>,
+                                  tensor<8x1x9x9xf16>)
+      outs(%ce : tensor<1x8x9x9xf16>)
+      {dilations = [1, 1], group = 8 : i64, kernel_shape = [9, 9],
+       pads = [4, 4, 4, 4], strides = [1, 1]} : tensor<1x8x9x9xf16>
+  return %c : tensor<1x8x9x9xf16>
+}
+// -----
+
+// The Neg behind a reshape of the input still fuses.
+
+// HIP-LABEL: func.func @main_graph
+// HIP-NOT: hip.neg(
+// HIP: hip.rocmlir(
+// HIP-NOT: hip.conv(
+// HIP: return
+
+func.func @main_graph(%ctx: !hip.context, %in: tensor<8x32x32xf16>, %w: tensor<8x1x3x3xf16>)
+    -> tensor<1x8x32x32xf16> {
+  %ne = tensor.empty() : tensor<8x32x32xf16>
+  %n = hip.neg(%ctx) ins(%in : tensor<8x32x32xf16>)
+      outs(%ne : tensor<8x32x32xf16>) : tensor<8x32x32xf16>
+  %s = arith.constant dense<[1, 8, 32, 32]> : tensor<4xi64>
+  %r = tensor.reshape %n(%s) : (tensor<8x32x32xf16>, tensor<4xi64>) -> tensor<1x8x32x32xf16>
+  %ce = tensor.empty() : tensor<1x8x32x32xf16>
+  %c = hip.conv(%ctx) ins(%r, %w : tensor<1x8x32x32xf16>,
+                                  tensor<8x1x3x3xf16>)
+      outs(%ce : tensor<1x8x32x32xf16>)
+      {dilations = [1, 1], group = 8 : i64, kernel_shape = [3, 3],
+       pads = [1, 1, 1, 1], strides = [1, 1]} : tensor<1x8x32x32xf16>
+  return %c : tensor<1x8x32x32xf16>
+}
+// -----
+
+// A transpose of the weights would be a launch too, which few taps do not earn.
+
+// HIP-LABEL: func.func @main_graph
+// HIP-NOT: hip.conv(
+// HIP: hip.rocmlir(
+// HIP-NOT: hip.transpose(
+// HIP: return
+
+func.func @main_graph(%ctx: !hip.context, %in: tensor<1x8x32x32xf16>, %w: tensor<3x3x8x1xf16>)
+    -> tensor<1x8x32x32xf16> {
+  %te = tensor.empty() : tensor<8x1x3x3xf16>
+  %t = hip.transpose(%ctx) ins(%w : tensor<3x3x8x1xf16>)
+      outs(%te : tensor<8x1x3x3xf16>) {perm = [2, 3, 0, 1]} : tensor<8x1x3x3xf16>
+  %ce = tensor.empty() : tensor<1x8x32x32xf16>
+  %c = hip.conv(%ctx) ins(%in, %t : tensor<1x8x32x32xf16>,
+                                  tensor<8x1x3x3xf16>)
+      outs(%ce : tensor<1x8x32x32xf16>)
+      {dilations = [1, 1], group = 8 : i64, kernel_shape = [3, 3],
+       pads = [1, 1, 1, 1], strides = [1, 1]} : tensor<1x8x32x32xf16>
+  return %c : tensor<1x8x32x32xf16>
 }

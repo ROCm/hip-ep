@@ -217,7 +217,7 @@ std::vector<ConvLayoutParams> buildTable() {
   std::vector<ConvLayoutParams> table;
   ConvLayoutParams gfx1151;
   gfx1151.key = "gfx1151";
-  gfx1151.fit = "20261219b";
+  gfx1151.fit = "20261230";
   gfx1151.winogradDefaultOn = true;
   gfx1151.layoutDefaultOn = true;
   // The numeric suites pass with every form on gfx1151. The odd class
@@ -232,6 +232,15 @@ std::vector<ConvLayoutParams> buildTable() {
   gfx1151.wLoad = winogradLoadGfx1151();
   gfx1151.loadBehindWinograd = true;
   gfx1151.eightWaveWork = kEightWaveWorkGfx1151;
+  // Chains of depthwise convs, 7x7 to 112x112 maps, 16 to 2048 channels.
+  // Window kernel against tuned rocMLIR kernel: 1.07x to 2.1x faster in f16
+  // with filled tiles, 0.83x to 1.2x up to 7x7 with part-filled ones (9x9 to
+  // 25x25 maps); in f32 1.2x to 2.2x from 7x7 up, 0.75x to 0.92x below. With a
+  // transpose on both sides 1.1x to 13x from the tap limit on, down to 0.7x
+  // below it.
+  gfx1151.depthwiseWindow =
+      DepthwiseWindowParams{/*minFilterF32=*/7, /*minFilterPartTilesF16=*/9,
+                            /*minTapsWithView=*/int64_t(3) << 20};
   table.push_back(std::move(gfx1151));
 
   // The gfx120x family (gfx1200 and gfx1201). Fitted on gfx1201; gfx1200

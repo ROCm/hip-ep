@@ -8,9 +8,10 @@
 #include <cstdint>
 #include <utility>
 
-// The 2-D depthwise convolutions that conv_depthwise_window_kernel
-// (conv_kernel.hip) computes. The rocMLIR fusion leaves such a convolution to
-// the runtime, so both sides read the coverage from here.
+// What conv_depthwise_window_kernel (conv_kernel.hip) computes: 2-D depthwise
+// convolutions with one of these square filters, unit stride and dilation, in
+// f16 or f32. The rocMLIR fusion leaves such a convolution to the runtime, so
+// both sides read the sizes from here.
 
 namespace hipdnn::abi {
 
@@ -26,12 +27,8 @@ constexpr bool isDepthwiseWindowSize(int64_t size,
   return ((size == Sizes) || ...);
 }
 
-constexpr bool depthwiseWindowCovers(int64_t kernelH, int64_t kernelW,
-                                     int64_t strideH, int64_t strideW,
-                                     int64_t dilationH, int64_t dilationW) {
-  return kernelH == kernelW && strideH == 1 && strideW == 1 && dilationH == 1 &&
-         dilationW == 1 &&
-         isDepthwiseWindowSize(kernelH, DepthwiseWindowSizes{});
+constexpr bool isDepthwiseWindowSize(int64_t size) {
+  return isDepthwiseWindowSize(size, DepthwiseWindowSizes{});
 }
 
 } // namespace hipdnn::abi

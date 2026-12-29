@@ -52,7 +52,7 @@ ARCH := $(patsubst --offload-arch=%,%,$(OFFLOAD))
 
 KERNEL_FLAGS := -O2 -std=c++17 -x hip -DNDEBUG
 CXXFLAGS     := -O3 -std=c++17
-INCLUDES     := -I$(INCLUDE_DIR)
+INCLUDES     := -I$(INCLUDE_DIR) -I../../../../../../include
 
 # ---- OS-specific: run command + clean ----
 

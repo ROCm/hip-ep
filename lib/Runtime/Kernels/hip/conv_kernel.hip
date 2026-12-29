@@ -1864,6 +1864,7 @@ static void launchDepthwise(hipStream_t stream, const void *x, const void *w,
 // (5x5 to 112x112 maps, 16 to 960 channels, batch 1 to 8) in fp16 and fp32:
 // 1.5x to 2.7x faster at 3x3, 2.1x to 4.0x at 5x5, 2.6x to 3.9x at 7x7, 2.8x to
 // 4.3x at 9x9 and 2.7x to 4.7x at 11x11.
+constexpr int kMaxCachedDevices = 16;
 constexpr int kDwTile = hipdnn::abi::kDepthwiseWindowTile;
 
 template <typename T, int kK>
@@ -1920,28 +1921,28 @@ conv_depthwise_window_kernel(const T *__restrict__ x, const T *__restrict__ w,
       from_float<T>(acc);
 }
 
-// Whether the current device is gfx1151, the only one
-// conv_depthwise_window_kernel was measured on. gcnArchName may carry feature suffixes ("gfx1151:xnack-").
-// Cached per thread. A failed query keeps the general kernel, and clears the
-// error it left so the check after the launch does not report it.
-static bool deviceIsGfx1151() {
-  thread_local int cachedDevice = -1;
-  thread_local bool isGfx1151 = false;
-  int device = -1;
+// Whether conv_depthwise_window_kernel was measured on the current device. The
+// compiler's list is depthwiseWindow in ConvLayoutParams.cpp. gcnArchName may
+// carry feature suffixes ("gfx1151:xnack-"). Cached per device ordinal; a
+// failed query keeps the general kernel, is not cached, and clears the error it
+// left so the check after the launch does not report it.
+static bool deviceHasDepthwiseWindowKernel() {
+  static int cached[kMaxCachedDevices] = {}; // 0 not queried, 1 no, 2 yes
+  int dev = 0;
   hipDeviceProp_t prop{};
-  if (hipGetDevice(&device) != hipSuccess) {
+  if (hipGetDevice(&dev) != hipSuccess || dev < 0) {
     (void)hipGetLastError();
     return false;
   }
-  if (device == cachedDevice) return isGfx1151;
-  if (hipGetDeviceProperties(&prop, device) != hipSuccess) {
+  if (dev < kMaxCachedDevices && cached[dev] > 0) return cached[dev] == 2;
+  if (hipGetDeviceProperties(&prop, dev) != hipSuccess) {
     (void)hipGetLastError();
     return false;
   }
-  isGfx1151 = std::strncmp(prop.gcnArchName, "gfx1151", 7) == 0 &&
-              (prop.gcnArchName[7] == '\0' || prop.gcnArchName[7] == ':');
-  cachedDevice = device;
-  return isGfx1151;
+  const bool has = std::strncmp(prop.gcnArchName, "gfx1151", 7) == 0 &&
+                   (prop.gcnArchName[7] == '\0' || prop.gcnArchName[7] == ':');
+  if (dev < kMaxCachedDevices) cached[dev] = has ? 2 : 1;
+  return has;
 }
 
 template <typename T, int kK>
@@ -1976,9 +1977,9 @@ static bool tryLaunchDepthwiseWindow(hipStream_t stream, const void *x,
                                      const ConvParams &pr) {
   if constexpr (!std::is_same<T, hip_bfloat16>::value) {
     if (pr.k2 == 1 && pr.p2 == 0 && pr.in2 == 1 && pr.out2 == 1 &&
-        hipdnn::abi::depthwiseWindowCovers(pr.k0, pr.k1, pr.s0, pr.s1, pr.d0,
-                                           pr.d1) &&
-        deviceIsGfx1151()) {
+        pr.k0 == pr.k1 && pr.s0 == 1 && pr.s1 == 1 && pr.d0 == 1 &&
+        pr.d1 == 1 && hipdnn::abi::isDepthwiseWindowSize(pr.k0) &&
+        deviceHasDepthwiseWindowKernel()) {
       launchDepthwiseWindowForSize<T>(stream, x, w, bias, y, pr,
                                       hipdnn::abi::DepthwiseWindowSizes{});
       return true;
@@ -2017,8 +2018,6 @@ static void launchDepthwiseForShape(hipStream_t stream, const void *x,
 
 // Per-device host caches below hold this many device ordinals; a higher one is
 // queried on every call.
-constexpr int kMaxCachedDevices = 16;
-
 // Compute units the driver reports. On RDNA this counts WGPs rather than CUs (a
 // 40-CU 8060S reports 20), so it is only ever usable as a relative "how wide is
 // this part" figure -- never to derive an absolute CU count. Cached per device
