@@ -347,7 +347,9 @@ def FuseRocMlirAnchorPass
   let options = [
     Option<"arch", "arch", "std::string", /*default=*/"\"\"",
            "Target GPU architecture, stamped as rock.arch on each outlined "
-           "kernel. Empty leaves rock.arch unset.">,
+           "kernel. Empty leaves rock.arch unset. "
+           "It also selects the measured depthwise limits "
+           "(ConvLayoutParams.h).">,
     ListOption<"gemmGemmAccelTypes", "gemm-gemm-accel-types", "std::string",
                "Gemm element types (as printed, e.g. f16) that have matrix "
                "acceleration on the target. Both gemms of a "
