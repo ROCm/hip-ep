@@ -345,11 +345,17 @@ A data-dependent extent that reaches a graph output must additionally be a real 
 For each outlined `hip.loop` body it:
 
 1. seeds carried block arguments from `v_init`;
-2. forward-infers supported unranked ONNX results (currently Concat);
+2. forward-infers supported unranked ONNX results;
 3. applies the ONNX loop-carried type contract as a fallback;
 4. reconciles the body function signature with the terminator.
 
 The loop-carried fallback is authoritative: if a carried body output is still unranked, the pass assigns the corresponding ranked `v_init` type as required by the ONNX Loop contract. Interior unranked values without a forward rule remain unchanged. Post-conversion `--hip-infer-shapes` performs static-dimension narrowing within the established rank.
+
+The forward walk of step 2 also runs on functions that are not loop bodies, so an interior main-graph value that arrives unranked gets a rank when a rule covers the op that produces it. A rule only assigns a type the lowering of that op can produce. These rules leave extents to run time:
+
+- `Pad` whose `pads` are not constants: the data rank, with each padded axis dynamic. `axes` has to be absent or a constant the lowering reads directly, and `pads` needs two entries per padded axis. The pad lowering then sizes each dynamic axis as input + begin + end from the pads it reads.
+
+Any other form stays unranked and remains an explicit conversion failure.
 
 ## Adding or changing a HIP DPS operation
 

@@ -25,6 +25,9 @@
 //     reads its scales attribute, and a Slice with runtime bounds keeps
 //     the stored shape (`average_pool_static`, `upsample_scales_attribute`,
 //     `slice_keeps_stored_shape`).
+//   - A Pad whose pads are not constants keeps the input rank with each
+//     padded axis dynamic (`pad_runtime_pads`), and stays unranked in the
+//     forms pad lowering cannot size (`pad_runtime_pads_stay_unranked`).
 //   - a constant Slice that feeds hip.loop updates the loop result and the
 //     body signature to the refined v_init (`loop_follows_refined_slice`).
 //   - binary Min and Max broadcast like Add, so an unranked tail after a
@@ -235,6 +238,50 @@ func.func @pad_conv_static(%x: tensor<1x3x224x224xf32>,
   %n = "onnx.InstanceNormalization"(%c, %scale, %bias)
       : (tensor<*xf32>, tensor<32xf32>, tensor<32xf32>) -> tensor<*xf32>
   return %n : tensor<*xf32>
+}
+
+// Runtime pads keep the input rank and make each padded axis dynamic. The
+// pad lowering needs a ranked result and reads the pads to size it. Without
+// axes every axis is padded; with constant axes the others keep their
+// extent, and the Relu after the Pad gets its rank.
+// CHECK-LABEL: func.func @pad_runtime_pads
+// CHECK:         "onnx.Pad"{{.*}} -> tensor<?x?x?x?xf32>
+// CHECK:         "onnx.Pad"{{.*}} -> tensor<?x?x?x8xf32>
+// CHECK:         "onnx.Relu"{{.*}} -> tensor<?x?x?x8xf32>
+func.func @pad_runtime_pads(%x: tensor<?x64x64x8xf32>, %pads: tensor<8xi64>,
+                            %some: tensor<4xi64>)
+    -> (tensor<*xf32>, tensor<*xf32>) {
+  %none = "onnx.NoValue"() {value} : () -> none
+  %axes = "onnx.Constant"() {value = dense<[1, 2]> : tensor<2xi64>} : () -> tensor<2xi64>
+  %all = "onnx.Pad"(%x, %pads, %none) {mode = "constant"}
+      : (tensor<?x64x64x8xf32>, tensor<8xi64>, none) -> tensor<*xf32>
+  %two = "onnx.Pad"(%x, %some, %none, %axes) {mode = "constant"}
+      : (tensor<?x64x64x8xf32>, tensor<4xi64>, none, tensor<2xi64>)
+        -> tensor<*xf32>
+  %y = "onnx.Relu"(%two) : (tensor<*xf32>) -> tensor<*xf32>
+  return %all, %y : tensor<*xf32>, tensor<*xf32>
+}
+
+// Forms the pad lowering cannot size stay unranked: runtime axes, and pads
+// without two entries per padded axis.
+// CHECK-LABEL: func.func @pad_runtime_pads_stay_unranked
+// CHECK-COUNT-3: "onnx.Pad"{{.*}} -> tensor<*xf32>
+func.func @pad_runtime_pads_stay_unranked(%x: tensor<?x64x64x8xf32>,
+                                          %pads: tensor<8xi64>,
+                                          %some: tensor<4xi64>,
+                                          %open: tensor<?xi64>,
+                                          %axes: tensor<2xi64>)
+    -> (tensor<*xf32>, tensor<*xf32>, tensor<*xf32>) {
+  %none = "onnx.NoValue"() {value} : () -> none
+  %runtime_axes = "onnx.Pad"(%x, %some, %none, %axes) {mode = "constant"}
+      : (tensor<?x64x64x8xf32>, tensor<4xi64>, none, tensor<2xi64>)
+        -> tensor<*xf32>
+  %short_pads = "onnx.Pad"(%x, %some, %none) {mode = "constant"}
+      : (tensor<?x64x64x8xf32>, tensor<4xi64>, none) -> tensor<*xf32>
+  %open_pads = "onnx.Pad"(%x, %open, %none) {mode = "constant"}
+      : (tensor<?x64x64x8xf32>, tensor<?xi64>, none) -> tensor<*xf32>
+  return %runtime_axes, %short_pads, %open_pads
+      : tensor<*xf32>, tensor<*xf32>, tensor<*xf32>
 }
 
 // Upsample scales folded from Shape(x) * 2 / Shape(x), i.e. [1, 1, 2, 2].

@@ -623,6 +623,34 @@ static bool readIntArrayAttr(Operation *op, StringRef name,
   return true;
 }
 
+/// An integer-list parameter as the ONNX-to-HIP lowering of the op reads it:
+/// the `hipdnn.*` attribute named \p attrName, or a 1-D i32/i64
+/// `onnx.Constant` operand. `readConstInt1D` folds through more producers
+/// than the lowerings do, so it would accept a parameter that a lowering
+/// then treats as unknown.
+static bool readInlineIntParam(Operation *op, StringRef attrName, Value operand,
+                               SmallVectorImpl<int64_t> &out) {
+  if (auto attr = op->getAttrOfType<DenseI64ArrayAttr>(attrName)) {
+    out.assign(attr.asArrayRef().begin(), attr.asArrayRef().end());
+    return true;
+  }
+  Operation *def = operand.getDefiningOp();
+  if (!def || def->getName().getStringRef() != "onnx.Constant")
+    return false;
+  auto dense = def->getAttrOfType<DenseElementsAttr>("value");
+  auto type =
+      dense ? dyn_cast<RankedTensorType>(dense.getType()) : RankedTensorType();
+  if (!type || type.getRank() != 1)
+    return false;
+  Type elementType = type.getElementType();
+  if (!elementType.isInteger(64) && !elementType.isInteger(32))
+    return false;
+  out.clear();
+  for (APInt entry : dense.getValues<APInt>())
+    out.push_back(entry.getSExtValue());
+  return true;
+}
+
 static int64_t floorDiv(int64_t n, int64_t d) {
   int64_t q = n / d;
   int64_t r = n % d;
@@ -631,9 +659,54 @@ static int64_t floorDiv(int64_t n, int64_t d) {
   return q;
 }
 
+/// `onnx.Pad` whose pads are only known at run time. The rank is the
+/// input's, an axis that is not padded keeps its extent, and a padded axis
+/// is dynamic:
+///
+///   %y = "onnx.Pad"(%x, %pads, %none)
+///       : (tensor<?x64x64x8xf32>, tensor<8xi64>, none) -> tensor<*xf32>
+///   ->                                                   tensor<?x?x?x?xf32>
+///
+/// The pad lowering needs a ranked result and sizes each dynamic axis as
+/// input + begin + end, reading the pads it cannot fold. It needs the pads
+/// as an integer vector with two entries per padded axis, and axes that are
+/// absent or an inline constant, so only that form gets a rank.
+static RankedTensorType inferRuntimePadResult(Operation *op,
+                                              RankedTensorType input) {
+  if (op->getNumOperands() < 2 || op->getNumOperands() > 4)
+    return {};
+  int64_t rank = input.getRank();
+  SmallVector<int64_t> axes;
+  if (op->getNumOperands() == 4 && !isOnnxNone(op->getOperand(3))) {
+    if (!readInlineIntParam(op, "hipdnn.pad_axes", op->getOperand(3), axes))
+      return {};
+  } else {
+    for (int64_t axis : llvm::seq<int64_t>(rank))
+      axes.push_back(axis);
+  }
+  auto padsType = dyn_cast<RankedTensorType>(op->getOperand(1).getType());
+  if (!padsType || padsType.getRank() != 1 ||
+      padsType.getDimSize(0) != 2 * static_cast<int64_t>(axes.size()) ||
+      !padsType.getElementType().isSignlessInteger())
+    return {};
+  SmallVector<int64_t> shape(input.getShape());
+  SmallVector<bool> padded(rank, false);
+  for (int64_t axis : axes) {
+    if (axis < 0)
+      axis += rank;
+    if (axis < 0 || axis >= rank || padded[axis])
+      return {};
+    padded[axis] = true;
+    shape[axis] = ShapedType::kDynamic;
+  }
+  return rankedLike(op->getResult(0).getType(), shape);
+}
+
 /// `onnx.Pad`. out[i] = in[i] + begin[i] + end[i]. Pads come from the
-/// attribute, or from a constant pads input. A runtime pads tensor yields
-/// no type, so a stored shape is left alone.
+/// attribute, or from a constant pads input. A runtime pads tensor makes
+/// the padded axes dynamic, in the form `inferRuntimePadResult` accepts,
+/// and otherwise yields no type. A shape already stored on the result is
+/// kept by `mergeInferredType`.
 static RankedTensorType inferPadResult(Operation *op) {
   if (op->getNumOperands() < 1 || op->getNumResults() != 1)
     return {};
@@ -647,7 +720,7 @@ static RankedTensorType inferPadResult(Operation *op) {
       return {};
     auto padValues = readConstInt1D(op->getOperand(1));
     if (!padValues)
-      return {};
+      return inferRuntimePadResult(op, inputType);
     pads = std::move(*padValues);
   }
   SmallVector<int64_t> axes;
