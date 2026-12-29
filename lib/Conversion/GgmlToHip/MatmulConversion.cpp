@@ -9,6 +9,7 @@
 #include "PackedMatmulConversion.h"
 #include "hip/Dialect/Ggml/IR/GgmlShapeExpr.h"
 #include "hip/Dialect/Ggml/IR/GgmlSymbols.h"
+#include "hip/ggml_q40_runtime_abi.h"
 #include "mlir/Dialect/Arith/IR/Arith.h"
 #include "mlir/Dialect/Arith/Utils/Utils.h"
 #include "mlir/Dialect/Bufferization/IR/Bufferization.h"
@@ -491,9 +492,10 @@ struct MulMatToHip final : OpRewritePattern<ggml::MulMatOp> {
     const Type activationType = inputType.getElementType();
     if (!(activationType.isF32() || activationType.isF16() ||
           activationType.isBF16()) ||
-        !resultType.getElementType().isF32()) {
-      return op.emitOpError("HIP lowering requires f32, f16 or bf16 "
-                            "activations and an f32 result");
+        (!resultType.getElementType().isF32() &&
+         !(activationType.isF16() && resultType.getElementType().isF16()))) {
+      return op.emitOpError("HIP lowering requires f32 activations/results or "
+                            "matching f16 tensors");
     }
     if (!haveEquivalentGgmlDimensionExtent(weightOperand, 3, input, 3) ||
         !haveEquivalentGgmlDimensionExtent(input, 0, op.getResult(), 0) ||
@@ -504,6 +506,46 @@ struct MulMatToHip final : OpRewritePattern<ggml::MulMatOp> {
       return op.emitOpError(
           "HIP lowering cannot prove GGML matrix/result dimension identities");
     }
+    if (resultType.getElementType().isF16()) {
+      auto packed = weightOperand.getDefiningOp<UnrealizedConversionCastOp>();
+      if (!packed) {
+        if (!weightType.getElementType().isF16())
+          return op.emitOpError(
+              "FP16 graph requires a prepared FP16 dense weight");
+        return denseMatmul(op, rewriter, *context, input, weightOperand);
+      }
+      auto encoding = packed->getAttrOfType<StringAttr>("ggml.source_encoding");
+      auto module = op->getParentOfType<ModuleOp>();
+      if (!module->hasAttr(HIP_GGML_Q40_MATMUL_NBITS_ATTR) || !encoding ||
+          encoding.getValue() != "q4_0" || packed.getInputs().size() != 1 ||
+          !weightType.hasStaticShape() || weightType.getDimSize(0) != 1 ||
+          weightType.getDimSize(1) != 1)
+        return op.emitOpError("FP16 packed graph requires one Q4_0 matrix and "
+                              "an attached MatMulNBits cache");
+      Value bytes = packed.getInputs().front();
+      auto bytesType = dyn_cast<RankedTensorType>(bytes.getType());
+      if (!bytesType || bytesType.getRank() != 4 || !bytesType.hasStaticShape())
+        return op.emitOpError(
+            "FP16 Q4_0 weight bytes must have a static rank-4 shape");
+      Value flat = tensor::CollapseShapeOp::create(
+          rewriter, op.getLoc(),
+          RankedTensorType::get({bytesType.getNumElements()},
+                                bytesType.getElementType()),
+          bytes, SmallVector<ReassociationIndices>{{0, 1, 2, 3}});
+      Value init =
+          createGgmlEmptyTensor(rewriter, op.getLoc(), resultType, input);
+      if (!init)
+        return failure();
+      auto matmul = Q40MatmulNBitsOp::create(
+          rewriter, op.getLoc(), *context, input, flat, init,
+          rewriter.getI64IntegerAttr(weightType.getDimSize(3)),
+          rewriter.getI64IntegerAttr(weightType.getDimSize(2)));
+      rewriter.replaceOp(op, matmul.getResultTensors());
+      if (packed->use_empty())
+        rewriter.eraseOp(packed);
+      return success();
+    }
+
     // Half-precision activations (an im2col's, a convolution's patches) are
     // widened to f32 first: the product is GGML's f32 one either way.
     if (!activationType.isF32()) {

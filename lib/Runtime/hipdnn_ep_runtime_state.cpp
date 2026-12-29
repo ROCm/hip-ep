@@ -629,6 +629,7 @@ static int initialize_state_handles(RuntimeState **out_state) {
   state->mla_scratch_size = 0;
   state->kv_seqlens = nullptr;
   state->kv_seqlens_cap = 0;
+  state->ggml_q40_runner = {};
   state->zp_unpack_cache = nullptr;
   state->op_profile = hipdnn_ep_perf_enabled() ? op_profile_create() : nullptr;
   state->gqa_autotune_policy = nullptr;
@@ -1444,6 +1445,7 @@ int hipdnn_ep_state_cleanup(RuntimeState *state) {
     hipdnn_ep_zp_unpack_cache_destroy(state->zp_unpack_cache);
     state->zp_unpack_cache = nullptr;
   }
+  state->ggml_q40_runner = {};
 
   // Free op profiling state
   if (state->op_profile) {
@@ -1566,6 +1568,23 @@ int hipdnn_ep_disk_constant_gather_rows(RuntimeState *state,
     return -1;
   }
   return 0;
+}
+
+extern "C"
+#ifdef _WIN32
+    __declspec(dllexport)
+#endif
+        int hipdnn_ep_set_ggml_q40_runner(
+            RuntimeState *state, const hipdnn_ggml_q40_runner *runner) {
+  if (!state)
+    return -1;
+  state->ggml_q40_runner = runner ? *runner : hipdnn_ggml_q40_runner{};
+  return 0;
+}
+
+const hipdnn_ggml_q40_runner *
+hipdnn_ep_state_get_ggml_q40_runner(RuntimeState *state) {
+  return state ? &state->ggml_q40_runner : nullptr;
 }
 
 void *hipdnn_ep_state_get_stream(RuntimeState *state) {

@@ -228,8 +228,10 @@ struct FuseFlashAttentionLayout final
     if (!queryType || !keyType || !valueType || (mask && !maskType) ||
         !resultType || queryType.getRank() != 4 || keyType.getRank() != 4 ||
         valueType.getRank() != 4 || (maskType && maskType.getRank() != 4) ||
-        resultType.getRank() != 4 || !queryType.getElementType().isF32() ||
-        !resultType.getElementType().isF32() ||
+        resultType.getRank() != 4 ||
+        !(queryType.getElementType().isF32() ||
+          queryType.getElementType().isF16()) ||
+        resultType.getElementType() != queryType.getElementType() ||
         !keyType.getElementType().isF16() ||
         !valueType.getElementType().isF16() ||
         (maskType && !maskType.getElementType().isF16()) ||
@@ -342,6 +344,18 @@ struct FuseFlashAttentionLayout final
         return failure();
     }
 
+    if (queryType.getElementType().isF16()) {
+      if (sinks || latentValues || headDimension != valueDimension)
+        return rewriter.notifyMatchFailure(
+            op, "FP16 GQA requires equal key/value widths and no sinks");
+      if (failed(halfAttention(op, rewriter, *context, query, key, value, mask,
+                               init)))
+        return failure();
+      eraseInputs(rewriter, queryPermute, keyPermute, valuePermute, keyCopy,
+                  valueCopy);
+      return success();
+    }
+
     // The rows this step's cache update writes do not bound the rows its
     // queries see: llama.cpp reuses freed cells (seq_rm moves the head back),
     // so a step can write below cells that are still live. Without
@@ -376,6 +390,86 @@ struct FuseFlashAttentionLayout final
   /// `op` as hip.multi_head_attention over the token-major query, keys and
   /// values [B, S, H, D] read as [B, S, H * D] in f16, its f16 result widened
   /// into `init`, `op`'s result.
+  // The existing GGML token-major kernel takes FP32 rows. For an FP16
+  // graph preserve Q/Y and feed the explicit GGML mask to the complete
+  // HIP GQA entry as additive bias. It consumes all cache rows with no
+  // implicit causal triangle: the GGML mask defines every visible cell.
+  // This entry can use its existing decomposed path and private BNSH cache
+  // outputs; those layout/copy costs belong in the reported full entry.
+  static LogicalResult halfAttention(ggml::FlashAttentionExtOp op,
+                                     PatternRewriter &rewriter, Value context,
+                                     Value query, Value key, Value value,
+                                     Value mask, Value init) {
+    const Location loc = op.getLoc();
+    auto qType = cast<RankedTensorType>(query.getType());
+    auto kType = cast<RankedTensorType>(key.getType());
+    const int64_t batch = qType.getDimSize(0);
+    const int64_t heads = qType.getDimSize(2);
+    const int64_t groups = kType.getDimSize(2);
+    const int64_t width = qType.getDimSize(3);
+    auto rows = [&](Value tensor) -> Value {
+      auto type = cast<RankedTensorType>(tensor.getType());
+      return tensor::CollapseShapeOp::create(
+          rewriter, loc,
+          RankedTensorType::get({type.getDimSize(0), type.getDimSize(1),
+                                 type.getDimSize(2) * type.getDimSize(3)},
+                                type.getElementType()),
+          tensor, SmallVector<ReassociationIndices>{{0}, {1}, {2, 3}});
+    };
+    Value q = rows(query), k = rows(key), v = rows(value), out = rows(init);
+    Value capacity = tensor::DimOp::create(rewriter, loc, key, 1);
+    Value length = arith::IndexCastOp::create(rewriter, loc,
+                                              rewriter.getI32Type(), capacity);
+    // Match the GQA uniform-length contract. With no past cache the
+    // bidirectional entry uses the full key extent; the explicit mask
+    // determines visibility. Uniform metadata also forwards the host length
+    // instead of reading this device tensor back before dispatch.
+    Value lastIndex = arith::SubIOp::create(
+        rewriter, loc, length,
+        arith::ConstantIntOp::create(rewriter, loc, 1, 32));
+    auto lengthsType = RankedTensorType::get({batch}, rewriter.getI32Type());
+    Value lengths = tensor::FromElementsOp::create(
+        rewriter, loc, lengthsType, SmallVector<Value>(batch, lastIndex));
+    Value total = tensor::FromElementsOp::create(
+        rewriter, loc, RankedTensorType::get({}, rewriter.getI32Type()),
+        ValueRange{length});
+    auto cacheType = RankedTensorType::get(
+        {batch, groups, kType.getDimSize(1), width}, rewriter.getF16Type());
+    SmallVector<Value> dynamicSizes;
+    if (kType.isDynamicDim(1))
+      dynamicSizes.push_back(capacity);
+    Value presentKey =
+        tensor::EmptyOp::create(rewriter, loc, cacheType.getShape(),
+                                cacheType.getElementType(), dynamicSizes);
+    Value presentValue =
+        tensor::EmptyOp::create(rewriter, loc, cacheType.getShape(),
+                                cacheType.getElementType(), dynamicSizes);
+    auto attended = hip::GqaOp::create(
+        rewriter, loc, TypeRange{out.getType(), cacheType, cacheType}, context,
+        q, k, v, /*past_key=*/Value(), /*past_value=*/Value(), lengths, total,
+        /*cos=*/Value(), /*sin=*/Value(), /*positions=*/Value(), mask,
+        /*head_sink=*/Value(), /*k_scale=*/Value(), /*v_scale=*/Value(),
+        /*key_bias=*/Value(), out, presentKey, presentValue, /*qk=*/Value(),
+        rewriter.getI64IntegerAttr(heads), rewriter.getI64IntegerAttr(groups),
+        op.getScaleAttr(), rewriter.getI64IntegerAttr(0),
+        rewriter.getI64IntegerAttr(0), rewriter.getF32FloatAttr(0.0f),
+        rewriter.getI64IntegerAttr(-1), rewriter.getI64IntegerAttr(0),
+        rewriter.getI64IntegerAttr(0), rewriter.getStringAttr("NONE"),
+        rewriter.getStringAttr("NONE"), rewriter.getI64IntegerAttr(8),
+        rewriter.getBoolAttr(true), rewriter.getUnitAttr());
+    OpFoldResult tokens = tensor::getMixedSize(rewriter, loc, init, 1);
+    Value result = tensor::ExpandShapeOp::create(
+        rewriter, loc, cast<RankedTensorType>(init.getType()),
+        attended.getResultTensors().front(),
+        SmallVector<ReassociationIndices>{{0}, {1}, {2, 3}},
+        SmallVector<OpFoldResult>{rewriter.getIndexAttr(batch), tokens,
+                                  rewriter.getIndexAttr(heads),
+                                  rewriter.getIndexAttr(width)});
+    copyGgmlResultProvenanceAttrs(op, result.getDefiningOp());
+    rewriter.replaceOp(op, result);
+    return success();
+  }
+
   static LogicalResult multiHeadAttention(ggml::FlashAttentionExtOp op,
                                           PatternRewriter &rewriter,
                                           Value context, Value query, Value key,
@@ -424,6 +518,11 @@ struct FuseFlashAttentionLayout final
             rewriter.getIndexAttr(queryType.getDimSize(0)), tokens,
             rewriter.getIndexAttr(queryType.getDimSize(2)),
             rewriter.getIndexAttr(queryType.getDimSize(3))});
+    if (cast<RankedTensorType>(init.getType()).getElementType().isF16()) {
+      copyGgmlResultProvenanceAttrs(op, heads.getDefiningOp());
+      rewriter.replaceOp(op, heads);
+      return success();
+    }
     auto widened = hip::CastOp::create(
         rewriter, loc, TypeRange{init.getType()}, context, heads, init,
         rewriter.getI64IntegerAttr(

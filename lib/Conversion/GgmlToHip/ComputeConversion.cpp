@@ -812,7 +812,6 @@ struct PadToHip final : OpRewritePattern<ggml::PadOp> {
   }
 };
 
-
 /// GGML's REPEAT: a broadcast (hip.expand) where each repeated dimension of
 /// the input is one, a tiling (hip.tile) otherwise. A dimension that varies
 /// with the request is repeated once.
@@ -921,8 +920,9 @@ struct UnaryToHip final : OpRewritePattern<ggml::UnaryOp> {
   LogicalResult matchAndRewrite(ggml::UnaryOp op,
                                 PatternRewriter &rewriter) const override {
     auto resultType = dyn_cast<RankedTensorType>(op.getResult().getType());
-    if (!resultType || !resultType.getElementType().isF32())
-      return op.emitOpError("HIP lowering requires an f32 tensor");
+    if (!resultType || !(resultType.getElementType().isF32() ||
+                         resultType.getElementType().isF16()))
+      return op.emitOpError("HIP lowering requires an f32 or f16 tensor");
     if (failed(verifyShapePreservingExtents(op, op.getInput(), op.getResult())))
       return failure();
     FailureOr<Value> context = getHipContext(op, rewriter);
@@ -2466,6 +2466,14 @@ static FailureOr<Value> rotateRows(PatternRewriter &rewriter, ggml::RopeOp op,
   Value init = createGgmlEmptyTensor(rewriter, loc, bshType, bsh);
   if (!init)
     return failure();
+  // The existing HIP RoPE entry reads its angle tables in the rows' dtype.
+  // Compute angles in FP32 and convert only those tables for FP16 rows.
+  if (inputType.getElementType().isF16()) {
+    cosine = castTensor(rewriter, loc, context, cosine, rewriter.getF16Type());
+    sine = castTensor(rewriter, loc, context, sine, rewriter.getF16Type());
+    if (!cosine || !sine)
+      return failure();
+  }
   auto rope = hip::RopeOp::create(
       rewriter, loc, context, bsh, /*position_ids=*/Value(), cosine, sine, init,
       rewriter.getI64IntegerAttr(interleaved ? 1 : 0),
@@ -2649,8 +2657,9 @@ struct RopeToHip final : OpRewritePattern<ggml::RopeOp> {
       return rewriter.notifyMatchFailure(
           op, "requires rank-4 [B,S,H,D] input and matching result");
     }
-    if (!inputType.getElementType().isF32()) {
-      return rewriter.notifyMatchFailure(op, "the cosines and sines are f32");
+    if (!(inputType.getElementType().isF32() ||
+          inputType.getElementType().isF16())) {
+      return rewriter.notifyMatchFailure(op, "requires f32 or f16 RoPE rows");
     }
     // hip.rope receives positions reshaped to [1, tokens], and the generated
     // cache is shared across that single batch/outer coordinate. Do not

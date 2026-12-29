@@ -188,3 +188,52 @@ after the optional `_noz` suffix. Candidates update the padded cache key and
 execute `hip_matmul_nbits_u4_wmma_padrow`, including its per-call repack.
 Only full quantization groups and legal fused WMMA configurations qualify;
 the importer keeps `row_stride=Padded` separate from arrival points.
+
+## Full runtime and Q4_0 entries
+
+Build with `RUNTIME=1`, `FLATC` and `FLATBUFFERS_INC` to compile the selected
+production runtime/state/cache TUs alongside the unchanged compute kernel.
+`--route runtime` calls `wrap_matmul_nbits`; `--route q40-reuse` and
+`--route q40-first` call `wrap_ggml_q40_matmul_nbits` with a real
+MatmulNbitsState slot. Q4_0 uses FP16 A/Y, GS32, K divisible by32 and no
+zero-points. Every Q4_0 source is derived from this leaf's exact B/scales.
+The source bytes must remain unchanged. Reuse checks one preparation per
+rotating source; first-use checks one preparation and zero reuses per call.
+
+All three entries use the existing shared timer, named presets and coherent
+stream gate. First-use allocates independent cache storage before each native
+batch, with that wall cost recorded as timer preparation. Conversion and the
+complete runtime compute stay inside the GPU events. This isolates recurring
+GPU preparation from host allocation; report allocation/preparation wall time
+separately. The runtime's shape/config warmup and scratch growth remain outside
+timing, as in the ordinary UT. A new entry/device uses the normal timer profile.
+
+For server-side CPU reference preparation, run this SAME executable with one
+shape and `--prepare-reference /absolute/case.ref`. It runs the original
+`genCase` oracle and exits before device enumeration. On the board pass
+`--reference C:/absolute/case.ref` and `HIPDNN_UT_REQUIRE_REFERENCE=1`; a missing
+packet then fails without board-local reference generation. Both processes
+require the same `HIPDNN_UT_REFERENCE_SPEC` SHA256 of the selected source/spec
+manifest. The native packet binds all geometry, precision, zero-point semantics,
+seed and exact represented input/golden vectors; it validates lengths, checksum,
+source/spec and trailing bytes. Transport additionally verifies whole-file
+SHA256. This optional path does not change the oracle or acceptance thresholds.
+`--validate-reference /absolute/case.ref` checks the native packet and exits
+before device enumeration. Version2 also contains the exact represented Q4_0
+source for eligible GS32 symmetric cases, prepared on the CPU server. The board
+loads it without rebuilding the source block layout.
+
+The reuse route additionally checks the production preparation API with both
+source and scale alignments (0/2 modulo4), byte-exact B/scales, unchanged source
+and output guards. For M>1 it reuses the same cache through a separate runtime
+state and stream at M=1, checking the original oracle's first output row and
+proving that the shared weight is not converted again. These correctness calls
+are outside the reported timed entry.
+
+Object targets reuse unchanged source/header dependencies within one bound
+`BUILD_DIR`; select a fresh directory when the compiler or flags change.
+The existing group checks link the production skip-RMSNorm, Swish and
+hyper-connection TUs, without replacing them with host stubs.
+The full-runtime build also links the production norm, memory and activation
+wrappers with their kernel dependencies, including references retained by the
+Windows linker.

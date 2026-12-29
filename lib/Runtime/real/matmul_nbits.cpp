@@ -1224,3 +1224,30 @@ int wrap_matmul_nbits_group(
   }
   return hip_matmul_nbits_silu_mul(stream, out0, up, out0, n) == 0 ? 0 : -1;
 }
+
+// Prepared Q4_0 weights enter the same complete runtime as ONNX U4 weights.
+static int dispatch_ggml_q40_nbits(void *runtime, int32_t slot,
+                                   const void *activation, const void *b,
+                                   const void *scales, void *output, int64_t m,
+                                   int64_t n, int64_t k) {
+  return wrap_matmul_nbits(static_cast<RuntimeState *>(runtime), slot,
+                           activation, b, scales, nullptr, nullptr, nullptr,
+                           output, m, n, k, 1, 4, 32, 2, 0, 2);
+}
+
+int wrap_ggml_q40_matmul_nbits(RuntimeState *state, const void *activation,
+                               const void *raw_weights, void *output, int64_t m,
+                               int64_t n, int64_t k, int64_t batch_count,
+                               int32_t op_state_slot) {
+  if (!state || !activation || !raw_weights || !output || m <= 0 || n <= 0 ||
+      k <= 0 || k % 32 != 0 || batch_count <= 0 ||
+      m > INT64_MAX / batch_count || op_state_slot < 0)
+    return -1;
+  const auto *runner = hipdnn_ep_state_get_ggml_q40_runner(state);
+  void *stream = hipdnn_ep_state_get_stream(state);
+  if (!runner || !runner->run || !stream)
+    return -1;
+  return runner->run(runner->owner, state, op_state_slot, stream, activation,
+                     raw_weights, output, m * batch_count, n, k,
+                     &dispatch_ggml_q40_nbits);
+}

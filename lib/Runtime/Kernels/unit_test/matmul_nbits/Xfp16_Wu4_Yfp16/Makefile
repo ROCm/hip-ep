@@ -38,6 +38,7 @@ OFFLOAD  ?= --offload-arch=gfx11-generic
 HIP_SDK  ?= $(HIP_PATH)
 MODE     ?= lookup
 RANK     ?= 0
+RUNTIME  ?= 0
 ifeq ($(RANK),1)
     override MODE := autotune
 endif
@@ -160,10 +161,16 @@ endif
 GEN_DIR := $(BUILD_DIR)/gen
 
 $(GEN_DIR): | $(BUILD_DIR)
+ifeq ($(DETECTED_OS),Windows)
 	@if not exist $(subst /,\,$(GEN_DIR)) mkdir $(subst /,\,$(GEN_DIR))
+else
+	@mkdir -p $(GEN_DIR)
+endif
 
 DIRECT_TEST_OBJ   := $(BUILD_DIR)/direct_test.obj
 DIRECT_KERNEL_OBJ := $(BUILD_DIR)/direct_kernel.obj
+DIRECT_AUX_NAMES := skip_rms_norm swish hyper_connection
+DIRECT_AUX_OBJS = $(addprefix $(BUILD_DIR)/,$(addsuffix .obj,$(DIRECT_AUX_NAMES)))
 
 # ---- MODE=lookup extras: flatc-generated header (kept, not python) + the real
 # resolver, reused unmodified from hip/autotune/matmul_nbits/. The LUT bytes
@@ -180,7 +187,11 @@ $(LUT_GENERATED_H): $(AUTOTUNE_DIR)/matmul_nbits_autotune.fbs | $(GEN_DIR)
 	$(FLATC) --cpp --gen-object-api --scoped-enums -o $(GEN_DIR) $(AUTOTUNE_DIR)/matmul_nbits_autotune.fbs
 
 $(LUT_FB_HEADER): | $(GEN_DIR)
+ifeq ($(DETECTED_OS),Windows)
 	@echo #define HIPDNN_LUT_FB "$(LUT_FB)" > $(subst /,\,$(LUT_FB_HEADER))
+else
+	@printf '%s\n' '#define HIPDNN_LUT_FB "$(LUT_FB)"' > $(LUT_FB_HEADER)
+endif
 
 $(AUTOTUNE_OBJ): $(AUTOTUNE_DIR)/matmul_nbits_autotune.cpp $(AUTOTUNE_DIR)/matmul_nbits_lut_format.h $(LUT_GENERATED_H) | $(BUILD_DIR)
 	$(HIPCC) -c $(CXXFLAGS) $(OFFLOAD) -x hip -I$(AUTOTUNE_DIR) -I$(GEN_DIR) -I$(FLATBUFFERS_INC) $(AUTOTUNE_DIR)/matmul_nbits_autotune.cpp -o $(AUTOTUNE_OBJ)
@@ -211,15 +222,81 @@ ifneq ($(RANK_KERNEL_OBJ),)
     endif
 endif
 
-direct: FORCE mode_info $(LUT_OBJS) $(LUT_HEADER_DEP) | $(BUILD_DIR)
+# Optional full runtime entry. Compile the production TUs directly; the leaf
+# owns only its stream/handle/one MatmulNbitsState and uses the same timer.
+RUNTIME_ROOT := $(abspath ../../../../../..)
+RUNTIME_DIR := $(RUNTIME_ROOT)/lib/Runtime
+RUNTIME_NAMES := state matmul opstate profile trace roctx tls q40 norm memory activation
+RUNTIME_OBJS :=
+RUNTIME_LDFLAGS :=
+ifeq ($(RUNTIME),1)
+    # Windows links all references in the production wrapper objects. Include
+    # their genuine kernel dependencies even when this case uses only MatMul.
+    DIRECT_AUX_NAMES += rms_norm strided_copy concat softmax scaled_masked_softmax elementwise_gelu softplus prelu lrn swiglu geglu leaky_relu
+    ifeq ($(RANK),1)
+        $(error RUNTIME=1 and RANK=1 select different entries)
+    endif
+    ifeq ($(FLATBUFFERS_INC),)
+        $(error RUNTIME=1 requires FLATBUFFERS_INC)
+    endif
+    RUNTIME_OBJS := $(addprefix $(BUILD_DIR)/runtime_,$(addsuffix .obj,$(RUNTIME_NAMES))) $(BUILD_DIR)/prepack.obj
+    CXXFLAGS += -DHIPDNN_UT_MATMUL_RUNTIME=1 -DHIPDNN_EP_RT_NO_EXPORT=1 -ffunction-sections -fdata-sections
+    INCLUDES += -D__HIP_PLATFORM_AMD__ -I$(FLATBUFFERS_INC) -I$(HIP_SDK)/include -I$(RUNTIME_ROOT)/include -I$(RUNTIME_DIR) -I$(RUNTIME_DIR)/real -I$(RUNTIME_ROOT)/lib/HipepBackend -I$(GEN_DIR) -I$(FLATBUFFERS_INC)
+    RUNTIME_LDFLAGS := -L$(HIP_SDK)/lib -lhipblaslt
+    ifeq ($(DETECTED_OS),Windows)
+        RUNTIME_LDFLAGS += -Wl,/OPT:REF
+    else
+        RUNTIME_LDFLAGS += -Wl,--gc-sections -ldl -lpthread
+    endif
+endif
+
+$(GEN_DIR)/model_metadata_generated.h: $(RUNTIME_ROOT)/schemas/model_metadata.fbs | $(GEN_DIR)
+	$(FLATC) --cpp --gen-object-api --scoped-enums -o $(GEN_DIR) $<
+
+RUNTIME_CPP_state := $(RUNTIME_DIR)/hipdnn_ep_runtime_state.cpp
+RUNTIME_CPP_matmul := $(RUNTIME_DIR)/real/matmul_nbits.cpp
+RUNTIME_CPP_opstate := $(RUNTIME_DIR)/op_state.cpp
+RUNTIME_CPP_profile := $(RUNTIME_DIR)/op_profile.cpp
+RUNTIME_CPP_trace := $(RUNTIME_DIR)/chrome_trace.cpp
+RUNTIME_CPP_roctx := $(RUNTIME_DIR)/roctx_shim.cpp
+RUNTIME_CPP_tls := $(RUNTIME_DIR)/tls_stream.cpp
+RUNTIME_CPP_q40 := $(RUNTIME_ROOT)/lib/HipepBackend/Q40Cache.cpp
+RUNTIME_CPP_norm := $(RUNTIME_DIR)/real/simplified_layer_norm.cpp
+RUNTIME_CPP_memory := $(RUNTIME_DIR)/real/memory.cpp
+RUNTIME_CPP_activation := $(RUNTIME_DIR)/real/activation.cpp
+RUNTIME_HEADERS := $(wildcard $(RUNTIME_DIR)/*.h $(RUNTIME_DIR)/real/*.h $(RUNTIME_ROOT)/include/hip/*.h $(RUNTIME_ROOT)/lib/HipepBackend/Q40Cache.h) $(wildcard ../../common/*.h)
+
+define RUNTIME_OBJECT
+$(BUILD_DIR)/runtime_$(1).obj: $$(RUNTIME_CPP_$(1)) $(RUNTIME_HEADERS) $(GEN_DIR)/model_metadata_generated.h | $(BUILD_DIR)
+	$$(HIPCC) -c $$(CXXFLAGS) $$(OFFLOAD) $$(INCLUDES) -x c++ $$(RUNTIME_CPP_$(1)) -o $$@
+endef
+$(foreach name,$(RUNTIME_NAMES),$(eval $(call RUNTIME_OBJECT,$(name))))
+
+$(BUILD_DIR)/prepack.obj: $(RUNTIME_ROOT)/lib/Runtime/Kernels/hip/matmul_nbits_prepack_kernel.hip $(RUNTIME_ROOT)/lib/Runtime/Kernels/include/hip_custom_kernels.h | $(BUILD_DIR)
+	$(HIPCC) -c $(KERNEL_FLAGS) $(OFFLOAD) $(INCLUDES) -DHIP_KERNEL_API= $< -o $@
+
+DIRECT_HEADERS := $(wildcard $(INCLUDE_DIR)/*.h ../../common/*.h)
+$(DIRECT_TEST_OBJ): test_matmul_nbits.cpp $(DIRECT_HEADERS) $(LUT_HEADER_DEP) $(if $(filter 1,$(RUNTIME)),$(RUNTIME_HEADERS)) | $(BUILD_DIR)
 	$(HIPCC) -c $(CXXFLAGS) $(OFFLOAD) $(TEST_DEFINES) $(INCLUDES) -I$(AUTOTUNE_DIR) $(LUT_EXTRA_INCLUDES) -x hip test_matmul_nbits.cpp -o $(DIRECT_TEST_OBJ)
 ifeq ($(RANK_KERNEL_OBJ),)
+$(DIRECT_KERNEL_OBJ): $(KERNEL_HIP) $(DIRECT_HEADERS) | $(BUILD_DIR)
 	$(HIPCC) -c $(KERNEL_FLAGS) $(OFFLOAD) $(INCLUDES) $(KERNEL_HIP) -o $(DIRECT_KERNEL_OBJ)
 endif
-	$(HIPCC) $(OFFLOAD) $(DIRECT_TEST_OBJ) $(DIRECT_KERNEL_OBJ) $(LUT_OBJS) -o $(TARGET_DIRECT)
+
+$(BUILD_DIR)/%.obj: ../../../hip/%_kernel.hip $(DIRECT_HEADERS) | $(BUILD_DIR)
+	$(HIPCC) -c $(KERNEL_FLAGS) $(OFFLOAD) $(INCLUDES) -DHIP_KERNEL_API= $< -o $@
+
+# BUILD_DIR belongs to one bound compiler/flags/source envelope. A changed
+# envelope needs a fresh directory; dependency targets reuse unchanged objects.
+direct: FORCE mode_info $(DIRECT_TEST_OBJ) $(DIRECT_KERNEL_OBJ) $(DIRECT_AUX_OBJS) $(LUT_OBJS) $(RUNTIME_OBJS) | $(BUILD_DIR)
+	$(HIPCC) $(OFFLOAD) $(DIRECT_TEST_OBJ) $(DIRECT_KERNEL_OBJ) $(DIRECT_AUX_OBJS) $(LUT_OBJS) $(RUNTIME_OBJS) $(RUNTIME_LDFLAGS) -o $(TARGET_DIRECT)
 
 mode_info:
+ifeq ($(DETECTED_OS),Windows)
 	@echo [MODE=$(MODE) -^> $(MODE_RESOLVED)] arch=$(ARCH) lut_fb=$(LUT_FB)
+else
+	@echo '[MODE=$(MODE) -> $(MODE_RESOLVED)] arch=$(ARCH) lut_fb=$(LUT_FB)'
+endif
 ifeq ($(MODE),lookup)
 ifneq ($(MODE_RESOLVED),lookup)
 	@echo [MODE=lookup] no LUT for $(LUT_ARCH) at $(LUT_FB) -- falling back to MODE=autotune

@@ -122,10 +122,10 @@ func.func @get_rows_indices(
 
 // -----
 
-func.func @rms_norm_type(%input: tensor<1x1x2x4xf16>) {
-  // expected-error @below {{requires f32 input and result tensors}}
+func.func @rms_norm_type(%input: tensor<1x1x2x4xbf16>) {
+  // expected-error @below {{requires matching f32 or f16 input and result tensors}}
   %0 = "ggml.rms_norm"(%input) <{epsilon = 1.000000e-5 : f32}>
-    : (tensor<1x1x2x4xf16>) -> tensor<1x1x2x4xf16>
+    : (tensor<1x1x2x4xbf16>) -> tensor<1x1x2x4xbf16>
   return
 }
 

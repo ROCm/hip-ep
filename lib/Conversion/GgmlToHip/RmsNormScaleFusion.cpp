@@ -27,9 +27,10 @@ static bool haveEquivalentShape(Value lhs, Value rhs) {
 
 /// A gamma of [1, 1, 1, H], or [1, 1, G, H] for a grouped norm whose rows
 /// cycle through the G groups (Mamba-2's per-group output norm).
-static bool isExactRmsGamma(Value gamma, int64_t groups, int64_t hiddenSize) {
+static bool isExactRmsGamma(Value gamma, int64_t groups, int64_t hiddenSize,
+                            Type elementType) {
   auto type = dyn_cast<RankedTensorType>(gamma.getType());
-  return type && type.getRank() == 4 && type.getElementType().isF32() &&
+  return type && type.getRank() == 4 && type.getElementType() == elementType &&
          type.getDimSize(0) == 1 && type.getDimSize(1) == 1 &&
          (type.getDimSize(2) == 1 ||
           (!ShapedType::isDynamic(groups) && type.getDimSize(2) == groups)) &&
@@ -67,10 +68,10 @@ struct FuseRmsNormScale final : OpRewritePattern<ggml::MulOp> {
     auto resultType = dyn_cast<RankedTensorType>(op.getResult().getType());
     if (!inputType || !normalizedType || !resultType ||
         inputType.getRank() != 4 || normalizedType.getRank() != 4 ||
-        resultType.getRank() != 4 || !inputType.getElementType().isF32() ||
-        !normalizedType.getElementType().isF32() ||
-        !resultType.getElementType().isF32() || inputType != normalizedType ||
-        normalizedType != resultType) {
+        resultType.getRank() != 4 ||
+        !(inputType.getElementType().isF32() ||
+          inputType.getElementType().isF16()) ||
+        inputType != normalizedType || normalizedType != resultType) {
       return rewriter.notifyMatchFailure(
           op, "requires matching rank-4 f32 input, normalized, and result "
               "tensors");
@@ -79,7 +80,8 @@ struct FuseRmsNormScale final : OpRewritePattern<ggml::MulOp> {
     const int64_t hiddenSize = normalizedType.getDimSize(3);
     const int64_t groups = normalizedType.getDimSize(2);
     if (ShapedType::isDynamic(hiddenSize) || hiddenSize <= 0 ||
-        !isExactRmsGamma(gamma, groups, hiddenSize)) {
+        !isExactRmsGamma(gamma, groups, hiddenSize,
+                         inputType.getElementType())) {
       return rewriter.notifyMatchFailure(
           op, "requires exact rank-4 [1,1,1,H] or [1,1,G,H] f32 gamma");
     }
@@ -101,12 +103,13 @@ struct FuseRmsNormScale final : OpRewritePattern<ggml::MulOp> {
         gammaRows == 1
             ? Value(tensor::CollapseShapeOp::create(
                   rewriter, op.getLoc(),
-                  RankedTensorType::get({hiddenSize}, rewriter.getF32Type()),
+                  RankedTensorType::get({hiddenSize},
+                                        inputType.getElementType()),
                   gamma, SmallVector<ReassociationIndices>{{0, 1, 2, 3}}))
             : Value(tensor::CollapseShapeOp::create(
                   rewriter, op.getLoc(),
                   RankedTensorType::get({gammaRows, hiddenSize},
-                                        rewriter.getF32Type()),
+                                        inputType.getElementType()),
                   gamma, SmallVector<ReassociationIndices>{{0, 1, 2}, {3}}));
     Value init = createGgmlEmptyTensor(rewriter, op.getLoc(), resultType,
                                        rms.getInput());
@@ -131,7 +134,8 @@ struct FuseRmsNormScale final : OpRewritePattern<ggml::MulOp> {
 static LogicalResult rmsNormByConstant(Operation *op, ggml::RmsNormOp rms,
                                        float scale, PatternRewriter &rewriter) {
   auto type = dyn_cast<RankedTensorType>(rms.getResult().getType());
-  if (!type || type.getRank() != 4 || !type.getElementType().isF32() ||
+  if (!type || type.getRank() != 4 ||
+      !(type.getElementType().isF32() || type.getElementType().isF16()) ||
       rms.getInput().getType() != type || op->getResult(0).getType() != type)
     return rewriter.notifyMatchFailure(op, "requires matching rank-4 f32 "
                                            "input and result tensors");
@@ -146,10 +150,20 @@ static LogicalResult rmsNormByConstant(Operation *op, ggml::RmsNormOp rms,
   if (failed(context))
     return failure();
   const Location loc = op->getLoc();
-  auto gammaType = RankedTensorType::get({hiddenSize}, rewriter.getF32Type());
+  APFloat gammaValue(scale);
+  if (type.getElementType().isF16()) {
+    bool losesInfo = false;
+    gammaValue.convert(APFloat::IEEEhalf(), APFloat::rmNearestTiesToEven,
+                       &losesInfo);
+    if (losesInfo)
+      return rewriter.notifyMatchFailure(
+          op, "scale is not exactly representable in f16");
+  }
+  auto gammaType = RankedTensorType::get({hiddenSize}, type.getElementType());
   Value gamma = hip::ConstantOp::create(
       rewriter, loc, gammaType,
-      DenseElementsAttr::get(gammaType, rewriter.getF32FloatAttr(scale)));
+      DenseElementsAttr::get(
+          gammaType, FloatAttr::get(type.getElementType(), gammaValue)));
   Value init = createGgmlEmptyTensor(rewriter, loc, type, rms.getInput());
   if (!init)
     return failure();

@@ -288,8 +288,10 @@ bool supports(const hipep_backend_split_desc &desc,
   }
   // F32 only, as the lowerings take them (FILL F16 too: an attention mask).
   const std::string nodeType = hip::ggml::typeName(node.type).value_or("");
-  if ((op == "UNARY" || op == "SQR" || op == "SQRT" || op == "LOG" ||
-       op == "POOL_1D" || op == "NORM" || op == "POOL_2D" || op == "UPSCALE" ||
+  if (op == "UNARY" && nodeType != "f32" && nodeType != "f16")
+    return false;
+  if ((op == "SQR" || op == "SQRT" || op == "LOG" || op == "POOL_1D" ||
+       op == "NORM" || op == "POOL_2D" || op == "UPSCALE" ||
        op == "CONV_2D_DW") &&
       nodeType != "f32")
     return false;

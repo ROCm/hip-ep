@@ -7,6 +7,7 @@
 
 #include "hip/datatype_abi.h"
 #include "hip/elementwise_abi.h"
+#include "hip/ggml_q40_runtime_abi.h"
 #include "hip/qmoe_abi.h"
 #include "hipdnn_ep_errors.h"
 #include <stdbool.h>
@@ -293,6 +294,14 @@ int hipdnn_ep_state_cleanup(RuntimeState *state);
 // Returns: hipStream_t cast to void* (NULL on error)
 // Ownership: Caller does NOT own stream (destroyed in cleanup)
 void *hipdnn_ep_state_get_stream(RuntimeState *state);
+int hipdnn_ep_set_ggml_q40_runner(RuntimeState *state,
+                                  const hipdnn_ggml_q40_runner *runner);
+const hipdnn_ggml_q40_runner *
+hipdnn_ep_state_get_ggml_q40_runner(RuntimeState *state);
+int wrap_ggml_q40_matmul_nbits(RuntimeState *state, const void *activation,
+                               const void *raw_weights, void *output, int64_t m,
+                               int64_t n, int64_t k, int64_t batch_count,
+                               int32_t op_state_slot);
 
 // Current inference session stream (hipStream_t as void*), set per Compute by
 // hipdnn_ep_runtime_begin_compute. Lets ABI-fixed runtime helpers that don't

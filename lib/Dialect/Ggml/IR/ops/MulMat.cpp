@@ -52,16 +52,18 @@ LogicalResult MulMatOp::verify() {
   if ((!weightElement.isF16() && !weightElement.isBF16() &&
        !weightElement.isF32()) ||
       (!inputElement.isF16() && !inputElement.isF32()) ||
-      !resultType.getElementType().isF32()) {
-    return emitOpError(
-        "requires a bf16/f16/f32 weight, an f16/f32 input, and an f32 result");
+      (!resultType.getElementType().isF32() &&
+       !(inputElement.isF16() && resultType.getElementType().isF16()))) {
+    return emitOpError("requires a bf16/f16/f32 weight, an f16/f32 input, and "
+                       "an f32 or matching f16 result");
   }
   // GGML converts the activation to the weight's dot-product type, so an f16
   // activation is only meaningful against an f16 weight. BF16 parameters use
   // f32 graph activations and perform that conversion inside MUL_MAT. Vision
   // patch embedding relies on the explicit f16 form because im2col already
   // produces f16 patches.
-  if (inputElement.isF16() && !weightElement.isF16()) {
+  if (inputElement.isF16() && !weightElement.isF16() &&
+      !resultType.getElementType().isF16()) {
     return emitOpError("requires an f16 weight when the input is f16");
   }
   if (getHint() != 0 && getHint() != 1) {

@@ -125,7 +125,8 @@ LogicalResult RmsNormOp::verify() {
   if (failed(verifyElementwiseUnary(*this, getInput(), getResult()))) {
     return failure();
   }
-  if (!getInput().getType().getElementType().isF32())
-    return emitOpError("requires f32 input and result tensors");
+  Type element = getInput().getType().getElementType();
+  if (!element.isF32() && !element.isF16())
+    return emitOpError("requires matching f32 or f16 input and result tensors");
   return verifyFiniteNonNegativeFloat(*this, getEpsilonAttr(), "epsilon");
 }

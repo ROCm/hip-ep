@@ -77,7 +77,7 @@ std::unique_ptr<SplitCapture> captureSplit(const SplitNodes &split,
 
 /// Throws when it cannot be compiled.
 void compileSplit(const SplitCapture &capture, const std::string &directory,
-                  bool dump = false);
+                  bool dump = false, bool q40MatmulNbits = false);
 
 } // namespace hip::ggml::capture
 

@@ -87,6 +87,18 @@ extern "C" const size_t               kMatmulNbitsLutBlobCount    = 1;
 #include <cstdlib>
 #include <cstring>
 #include <fstream>
+#include <filesystem>
+#include <array>
+#include <memory>
+#ifndef _WIN32
+#include <unistd.h>
+static int _putenv_s(const char* key, const char* value) { return setenv(key, value, 1); }
+#endif
+#ifdef HIPDNN_UT_MATMUL_RUNTIME
+#include "runtime_state_internal.h"
+#include "Q40Cache.h"
+extern "C" int8_t hipdnn_ep_op_state_construct_matmul_nbits(RuntimeState*, int32_t);
+#endif
 #include <map>
 #include <random>
 #include <string>
@@ -283,9 +295,16 @@ double rotatedMeanMs(hipStream_t stream, int /*legacy_iters*/, const ColdCopies&
 // stderr closed, and the next diagnostic ends the process with 0xC0000409
 // before it prints anything.
 static std::string beside_exe(const char* name) {
+#ifdef _WIN32
   char* exe = nullptr;
   if (_get_pgmptr(&exe) != 0 || !exe) return name;
   const std::string path(exe);
+#else
+  std::array<char, 4096> exe{};
+  const auto count = readlink("/proc/self/exe", exe.data(), exe.size() - 1);
+  if (count <= 0) return name;
+  const std::string path(exe.data(), static_cast<size_t>(count));
+#endif
   const size_t slash = path.find_last_of("\\/");
   return slash == std::string::npos ? name : path.substr(0, slash + 1) + name;
 }
@@ -454,6 +473,7 @@ struct CaseData {
   std::vector<__half> zeros;
   std::vector<__half> Cref16;
   std::vector<float> Cref32;
+  std::vector<uint8_t> Q40raw;
 };
 
 static void genCase(int M, int K, int N, int gs, bool zero, bool fp32,
@@ -549,7 +569,234 @@ static void genCase(int M, int K, int N, int gs, bool zero, bool fp32,
     out.Cref16.resize(Cref.size());
     for (size_t i = 0; i < Cref.size(); ++i) out.Cref16[i] = float_to_half(Cref[i]);
   }
+  if (!fp32 && !zero && gs == 32 && K % 32 == 0) {
+    const size_t groups = size_t(N) * (K / 32);
+    out.Q40raw.resize(groups * 18);
+    for (size_t g = 0; g < groups; ++g) {
+      std::memcpy(out.Q40raw.data() + 18 * g, out.scales.data() + g, 2);
+      auto nibble = [&](size_t k) {
+        return (out.Bpacked[16 * g + k / 2] >> (4 * (k & 1))) & 15;
+      };
+      for (size_t k = 0; k < 16; ++k)
+        out.Q40raw[18 * g + 2 + k] = uint8_t(nibble(k) | (nibble(k + 16) << 4));
+    }
+  }
 }
+
+// Optional server-prepared packets retain this leaf's original generator and
+// numerical oracle. The board loads exact represented inputs and golden outputs.
+static std::string referenceInput, referenceOutput;
+static std::string referenceSpec() {
+  const char* value = std::getenv("HIPDNN_UT_REFERENCE_SPEC");
+  const std::string spec = value ? value : "";
+  if (spec.size() != 64 || spec.find_first_not_of("0123456789abcdef") != std::string::npos)
+    throw std::invalid_argument("reference packets require a 64-digit source/spec SHA256 binding");
+  return spec;
+}
+static void referencePacket(const std::string& path, bool writing, int M, int K,
+                            int N, int gs, bool zero, bool fp32, bool zp_u8,
+                            unsigned seed, CaseData& d) {
+  if (!std::filesystem::path(path).is_absolute())
+    throw std::invalid_argument("reference packet path must be absolute");
+  const std::string spec = referenceSpec();
+  const uint64_t ng = (uint64_t(K) + gs - 1) / gs;
+  const std::array<uint64_t, 10> header = {0x31524634424e5455ULL, 2,
+      uint64_t(M), uint64_t(K), uint64_t(N), uint64_t(gs), uint64_t(zero),
+      uint64_t(fp32), uint64_t(zp_u8), uint64_t(seed)};
+  std::fstream f(path, std::ios::binary | (writing ? std::ios::out | std::ios::trunc : std::ios::in));
+  if (!f) throw std::runtime_error("cannot open reference packet");
+  uint64_t digest = 14695981039346656037ULL;
+  auto transfer = [&](void* data, size_t bytes) {
+    if (writing) f.write(static_cast<const char*>(data), bytes);
+    else f.read(static_cast<char*>(data), bytes);
+    if (!f) throw std::runtime_error("truncated/unwritable reference packet");
+    for (size_t i = 0; i < bytes; ++i) {
+      digest ^= static_cast<const uint8_t*>(data)[i]; digest *= 1099511628211ULL;
+    }
+  };
+  auto actual = header;
+  transfer(actual.data(), sizeof(actual));
+  if (actual != header) throw std::runtime_error("reference geometry/seed/precision mismatch");
+  std::string actualSpec = spec;
+  transfer(actualSpec.data(), actualSpec.size());
+  if (actualSpec != spec) throw std::runtime_error("reference source/spec mismatch");
+  auto vector = [&](auto& values, size_t count) {
+    if (writing && values.size() != count) throw std::runtime_error("reference oracle vector mismatch");
+    if (!writing) values.resize(count);
+    transfer(values.data(), count * sizeof(typename std::decay_t<decltype(values)>::value_type));
+  };
+  vector(d.A16, fp32 ? 0 : size_t(M) * K);
+  vector(d.A32, fp32 ? size_t(M) * K : 0);
+  vector(d.Bpacked, size_t(N) * ng * (gs / 2));
+  vector(d.scales, size_t(N) * ng);
+  vector(d.zeros, zero ? size_t(N) * ng : 0);
+  vector(d.Cref16, fp32 ? 0 : size_t(M) * N);
+  vector(d.Cref32, fp32 ? size_t(M) * N : 0);
+  vector(d.Q40raw, !fp32 && !zero && gs == 32 && K % 32 == 0 ? size_t(N) * ng * 18 : 0);
+  uint64_t expected = digest;
+  if (writing) f.write(reinterpret_cast<const char*>(&expected), sizeof(expected));
+  else {
+    f.read(reinterpret_cast<char*>(&expected), sizeof(expected));
+    if (!f || expected != digest || f.peek() != std::char_traits<char>::eof())
+      throw std::runtime_error("reference packet checksum/trailing data mismatch");
+  }
+  if (!f) throw std::runtime_error("reference packet I/O failed");
+  f.close();
+  std::printf("UT_REFERENCE source_spec=%s seed=%u represented_input_and_output_digest=%016llx mode=%s\n",
+      spec.c_str(), seed, static_cast<unsigned long long>(digest), writing ? "prepare" : "load");
+}
+
+#ifdef HIPDNN_UT_MATMUL_RUNTIME
+// Only the resources this native leaf uses are initialized here. All dispatch,
+// allocation policies and op-state implementations below are production TUs.
+class RuntimeCall {
+ public:
+  RuntimeCall(hipStream_t stream, int m, int n, int k, int gs)
+      : m_(m), n_(n), k_(k), gs_(gs) {
+    state_.stream = stream;
+    if (hipblasLtCreate(&state_.hipblas_handle) != HIPBLAS_STATUS_SUCCESS)
+      throw std::runtime_error("runtime UT: hipBLASLt initialization failed");
+    if (!hipdnn_ep_op_states_alloc(&state_, 1) ||
+        hipdnn_ep_op_state_construct_matmul_nbits(&state_, 0) != 0)
+      throw std::runtime_error("runtime UT: MatmulNbitsState initialization failed");
+    int device = 0; HIP_CHECK(hipGetDevice(&device)); device_ = device;
+    cache_ = std::make_unique<hipep_backend::Q40Cache>(device);
+    auto runner = cache_->runner();
+    if (hipdnn_ep_set_ggml_q40_runner(&state_, &runner))
+      throw std::runtime_error("runtime UT: Q40 runner binding failed");
+  }
+  ~RuntimeCall() {
+    (void)hipStreamSynchronize(state_.stream);
+    first_.clear(); cache_.reset();
+    if (state_.op_states) { state_.op_states[0]->deletor(state_.op_states[0]); std::free(state_.op_states); }
+    if (state_.matmul_dp4a_scratch) (void)hipFree(state_.matmul_dp4a_scratch);
+    if (state_.workspace) (void)hipFree(state_.workspace);
+    if (state_.hipblas_handle) (void)hipblasLtDestroy(state_.hipblas_handle);
+  }
+  int direct(const void* a, const void* b, const void* scales, const void* zeros,
+             void* out, int zp_size) {
+    return wrap_matmul_nbits(&state_, 0, a, b, scales, zeros, nullptr, nullptr,
+                            out, m_, n_, k_, 1, 4, gs_, 2, zp_size, 2);
+  }
+  int q40(const void* a, const void* raw, void* out, bool first) {
+    if (first) {
+      if (next_ >= first_.size()) throw std::runtime_error("runtime UT: first-use batch exhausted");
+      if (first_raw_.at(next_) != raw) throw std::runtime_error("runtime UT: first-use rotation mismatch");
+      auto runner = first_[next_]->runner();
+      if (hipdnn_ep_set_ggml_q40_runner(&state_, &runner))
+        throw std::runtime_error("runtime UT: first-use runner binding failed");
+    } else {
+      auto runner = cache_->runner();
+      if (hipdnn_ep_set_ggml_q40_runner(&state_, &runner)) return -1;
+    }
+    const int rc = wrap_ggml_q40_matmul_nbits(&state_, a, raw, out, m_, n_, k_, 1, 0);
+    if (first && rc == 0) {
+      const auto stats = first_[next_++]->stats();
+      if (stats.preparations != 1 || stats.reuses != 0 || stats.weights != 1)
+        throw std::runtime_error("runtime UT: first use did not prepare exactly once");
+      ++first_calls_;
+    }
+    return rc;
+  }
+  void prepareFirst(uint32_t count, const hipdnn_ep_test::ColdCopies& raw) {
+    first_.clear(); first_raw_.clear(); next_ = 0;
+    // Allocate the next frozen batch's rotating source keys outside the gate.
+    for (uint32_t i = 0; i < count; ++i) {
+      auto cache = std::make_unique<hipep_backend::Q40Cache>(device_);
+      const void* source = raw.part(int((first_calls_ + i) % raw.count()), 0);
+      if (cache->reserveWeight(source, n_, k_))
+        throw std::runtime_error("runtime UT: first-use weight allocation failed");
+      first_raw_.push_back(source);
+      first_.push_back(std::move(cache));
+    }
+  }
+  void auditReuse(int copies) {
+    const auto stats = cache_->stats();
+    if (stats.preparations != uint64_t(copies) || stats.weights != size_t(copies) || !stats.reuses)
+      throw std::runtime_error("runtime UT: rotating weights were not prepared once and reused");
+    std::printf("UT_Q40_CACHE preparations=%llu reuses=%llu weights=%zu replacement_bytes=%zu first_calls=%llu\n",
+        static_cast<unsigned long long>(stats.preparations),
+        static_cast<unsigned long long>(stats.reuses), stats.weights,
+        stats.replacement_bytes, static_cast<unsigned long long>(first_calls_));
+  }
+  void auditCrossState(const void* a, const void* raw, void* out,
+                       const std::vector<__half>& expected) {
+    hipStream_t stream;
+    HIP_CHECK(hipStreamCreate(&stream));
+    {
+      RuntimeCall decode(stream, 1, n_, k_, gs_);
+      auto runner = cache_->runner();
+      const auto before = cache_->stats();
+      if (hipdnn_ep_set_ggml_q40_runner(&decode.state_, &runner) ||
+          wrap_ggml_q40_matmul_nbits(&decode.state_, a, raw, out, 1, n_, k_, 1, 0))
+        throw std::runtime_error("runtime UT: cross-state decode failed");
+      HIP_CHECK(hipStreamSynchronize(stream));
+      const auto after = cache_->stats();
+      if (after.preparations != before.preparations || after.weights != before.weights ||
+          after.reuses != before.reuses + 1)
+        throw std::runtime_error("runtime UT: cross-M/state call converted weights again");
+      std::vector<__half> got(n_);
+      HIP_CHECK(hipMemcpy(got.data(), out, got.size() * 2, hipMemcpyDeviceToHost));
+      for (int n = 0; n < n_; ++n) {
+        const float ref = half_to_float(expected[n]);
+        if (!(std::fabs(half_to_float(got[n]) - ref) <= std::fabs(ref) * .05f + .1f))
+          throw std::runtime_error("runtime UT: cross-state decode CPU reference FAIL");
+      }
+      std::printf("UT_Q40_CROSS_STATE prefill_m=%d decode_m=1 independent_state=1 separate_stream=1 preparations=%llu reuses_delta=1 cpu=PASS\n",
+          m_, static_cast<unsigned long long>(after.preparations));
+    }
+    HIP_CHECK(hipStreamDestroy(stream));
+  }
+ private:
+  RuntimeState state_{};
+  int m_, n_, k_, gs_, device_ = 0;
+  size_t next_ = 0;
+  uint64_t first_calls_ = 0;
+  std::unique_ptr<hipep_backend::Q40Cache> cache_;
+  std::vector<std::unique_ptr<hipep_backend::Q40Cache>> first_;
+  std::vector<const void*> first_raw_;
+};
+
+static void auditQ40Prepack(hipStream_t stream, int n, int k,
+                           const std::vector<uint8_t>& raw,
+                           const CaseData& expected) {
+  constexpr size_t guard = 64;
+  void *src = nullptr, *b = nullptr, *scales = nullptr;
+  const size_t sb = expected.scales.size() * 2;
+  HIP_CHECK(hipMalloc(&src, raw.size() + 2 * guard + 2));
+  HIP_CHECK(hipMalloc(&b, expected.Bpacked.size() + 2 * guard));
+  HIP_CHECK(hipMalloc(&scales, sb + 2 * guard + 2));
+  for (size_t source_offset : {size_t(0), size_t(2)}) {
+    std::vector<uint8_t> source(raw.size() + 2 * guard + 2, 0xa5);
+    std::copy(raw.begin(), raw.end(), source.begin() + guard + source_offset);
+    HIP_CHECK(hipMemcpy(src, source.data(), source.size(), hipMemcpyHostToDevice));
+    for (size_t scale_offset : {size_t(0), size_t(2)}) {
+      auto* sp = static_cast<uint8_t*>(src) + guard + source_offset;
+      auto* bp = static_cast<uint8_t*>(b) + guard;
+      auto* dp = static_cast<uint8_t*>(scales) + guard + scale_offset;
+      HIP_CHECK(hipMemset(b, 0xa5, expected.Bpacked.size() + 2 * guard));
+      HIP_CHECK(hipMemset(scales, 0xa5, sb + 2 * guard + 2));
+      if (hip_matmul_nbits_prepack(stream, HIP_MATMUL_NBITS_SRC_GGML_Q4_0,
+              n, k, sp, raw.size(), bp, expected.Bpacked.size(), dp, sb, nullptr, 0))
+        throw std::runtime_error("runtime UT: production Q40 prepack failed");
+      HIP_CHECK(hipStreamSynchronize(stream));
+      std::vector<uint8_t> got_b(expected.Bpacked.size() + 2 * guard);
+      std::vector<uint8_t> got_s(sb + 2 * guard + 2), got_src(source.size());
+      HIP_CHECK(hipMemcpy(got_b.data(), b, got_b.size(), hipMemcpyDeviceToHost));
+      HIP_CHECK(hipMemcpy(got_s.data(), scales, got_s.size(), hipMemcpyDeviceToHost));
+      HIP_CHECK(hipMemcpy(got_src.data(), src, got_src.size(), hipMemcpyDeviceToHost));
+      std::vector<uint8_t> want_b(got_b.size(), 0xa5), want_s(got_s.size(), 0xa5);
+      std::copy(expected.Bpacked.begin(), expected.Bpacked.end(), want_b.begin() + guard);
+      std::memcpy(want_s.data() + guard + scale_offset, expected.scales.data(), sb);
+      if (got_b != want_b || got_s != want_s || got_src != source)
+        throw std::runtime_error("runtime UT: Q40 bits/scales/guards/source mismatch");
+      std::printf("UT_Q40_PREPACK n=%d k=%d source_mod4=%zu scales_mod4=%zu blocks=%zu bits=EXACT guards=PASS source=UNCHANGED\n",
+          n, k, source_offset, scale_offset, raw.size() / 18);
+    }
+  }
+  HIP_CHECK(hipFree(src)); HIP_CHECK(hipFree(b)); HIP_CHECK(hipFree(scales));
+}
+#endif
 
 // ============================================================
 // Categorical situations (group_size x zero-points) -- ALWAYS run in full,
@@ -627,8 +874,13 @@ static bool runOne(const Case& c, int idx, const hipdnn_ep_test::timing::RankRow
   if (c.zero && c.zp_u8) std::strcat(timing_shape, "_zpu8");
   if (c.route == 1) std::strcat(timing_shape, "_dp4a");
   if (c.route == 2) std::strcat(timing_shape, "_padrow");
+  if (c.route == 3) std::strcat(timing_shape, "_runtime");
+  if (c.route == 4) std::strcat(timing_shape, "_q40_reuse");
+  if (c.route == 5) std::strcat(timing_shape, "_q40_first");
   if (c.b_row_bytes) std::strcat(timing_shape, ("_p" + std::to_string(c.b_row_bytes)).c_str());
-  const char* entry = c.route == 1 ? "hip_matmul_nbits_dp4a" :
+  const char* entry = c.route == 5 ? "wrap_ggml_q40_matmul_nbits_first" :
+      c.route == 4 ? "wrap_ggml_q40_matmul_nbits" :
+      c.route == 3 ? "wrap_matmul_nbits" : c.route == 1 ? "hip_matmul_nbits_dp4a" :
       c.route == 2 ? "hip_matmul_nbits_u4_wmma_padrow" : "hip_matmul_nbits";
   hipdnn_ep_test::timing::CaseScope timing_case("matmul_nbits/Xfp16_Wu4_Yfp16", timing_shape, entry);
   const UtNbitsShape rank_shape{c.M, c.N, c.K, 4, c.gs, c.zero ? 1 : 0, 2, c.b_row_bytes};
@@ -670,7 +922,13 @@ static bool runOne(const Case& c, int idx, const hipdnn_ep_test::timing::RankRow
   if (rank_row && !pinned_config.empty())
     throw std::invalid_argument("UT ranking cannot run with an environment-pinned config");
   CaseData d;
-  genCase(c.M, c.K, c.N, c.gs, c.zero, c.fp32, /*seed=*/1000u + idx, d);
+  if (referenceInput.empty() && std::getenv("HIPDNN_UT_REQUIRE_REFERENCE"))
+    throw std::invalid_argument("this board invocation requires a server-prepared reference packet");
+  if (referenceInput.empty())
+    genCase(c.M, c.K, c.N, c.gs, c.zero, c.fp32, /*seed=*/1000u + idx, d);
+  else
+    referencePacket(referenceInput, false, c.M, c.K, c.N, c.gs, c.zero, c.fp32,
+                    c.zp_u8, 1000u + idx, d);
 
   const size_t countA = static_cast<size_t>(c.M) * c.K;
   const size_t countC = static_cast<size_t>(c.M) * c.N;
@@ -727,7 +985,27 @@ static bool runOne(const Case& c, int idx, const hipdnn_ep_test::timing::RankRow
     HIP_CHECK(hipMalloc(&dp4a_scratch, scale_offset + static_cast<size_t>(c.M) * ((c.K + c.gs - 1) / c.gs) * sizeof(float)));
   const void* active_zeros = c.route == 1 ? zero_u8 : static_cast<void*>(dZ);
   const size_t zero_bytes = c.zero ? d.zeros.size() * (c.route == 1 ? 1 : sizeof(__half)) : 0;
+#ifdef HIPDNN_UT_MATMUL_RUNTIME
+  std::unique_ptr<RuntimeCall> runtime;
+  if (c.route >= 3) runtime = std::make_unique<RuntimeCall>(stream, c.M, c.N, c.K, c.gs);
+#endif
+  void* dQ40 = nullptr;
+  std::vector<uint8_t> q40;
+  if (c.route >= 4) {
+    q40 = std::move(d.Q40raw);
+    if (q40.size() != size_t(c.N) * (c.K / 32) * 18)
+      throw std::runtime_error("runtime UT: represented Q40 input is missing");
+    HIP_CHECK(hipMalloc(&dQ40, q40.size()));
+    HIP_CHECK(hipMemcpy(dQ40, q40.data(), q40.size(), hipMemcpyHostToDevice));
+#ifdef HIPDNN_UT_MATMUL_RUNTIME
+    if (c.route == 4) auditQ40Prepack(stream, c.N, c.K, q40, d);
+#endif
+  }
   auto invoke = [&](const void* b, const void* scales, const void* zeros) {
+#ifdef HIPDNN_UT_MATMUL_RUNTIME
+    if (c.route == 3) return runtime->direct(dA, b, scales, zeros, dC, 2);
+    if (c.route >= 4) return runtime->q40(dA, b, dC, false);
+#endif
     if (c.route == 1)
       return hip_matmul_nbits_dp4a(stream, dA, b, scales, zeros, nullptr, dC,
                                   c.M, c.N, c.K, c.gs, dp4a_scratch,
@@ -742,7 +1020,7 @@ static bool runOne(const Case& c, int idx, const hipdnn_ep_test::timing::RankRow
                             c.M, c.N, c.K, 1, 4, c.gs,
                             static_cast<int>(elem), 2, nullptr, nullptr);
   };
-  auto launch = [&]() { return invoke(dB, dS, c.zero ? active_zeros : nullptr); };
+  auto launch = [&]() { return invoke(c.route >= 4 ? dQ40 : dB, dS, c.zero ? active_zeros : nullptr); };
 
   // 3 calls: first triggers this shape's autotune search / LUT resolve
   // (cached after), the rest are correctness-check warmup.
@@ -796,9 +1074,43 @@ static bool runOne(const Case& c, int idx, const hipdnn_ep_test::timing::RankRow
   }
 
   if (!pinned_config.empty()) selected_config = pinned_config;
+#ifdef HIPDNN_UT_MATMUL_RUNTIME
+  if (c.route == 4 && c.M > 1 && status == 0)
+    runtime->auditCrossState(dA, dQ40, dC, d.Cref16);
+#endif
   double avg_ms = 0.0;
   if (status == 0) {
     constexpr int kIters = 20;
+#ifdef HIPDNN_UT_MATMUL_RUNTIME
+    if (c.route >= 4) {
+      const hipdnn_ep_test::ColdCopies weights({{dQ40, q40.size()}});
+      // Drain every cache's first conversion before timing the reuse path.
+      for (int copy = 0; copy < weights.count(); ++copy)
+        if (runtime->q40(dA, weights.part(copy, 0), dC, false))
+          throw std::runtime_error("runtime UT: Q40 rotation warmup failed");
+      HIP_CHECK(hipStreamSynchronize(stream));
+      gpu_phase.timingBegin();
+      auto timed_launch = [&](int copy) {
+        return runtime->q40(dA, weights.part(copy, 0), dC, c.route == 5);
+      };
+      auto hold = [&](const int* flag) {
+        hipdnn_ep_test::holdStreamKernel<<<1, 1, 0, stream>>>(flag);
+      };
+      if (c.route == 5)
+        avg_ms = hipdnn_ep_test::timing::adaptiveRotatedMeanMs(
+            stream, weights, timed_launch, hipdnn_ep_test::holdReleaseFlag(), hold,
+            hipdnn_ep_test::warmTiming(), hipdnn_ep_test::kColdSettleBytes,
+            "unqualified_q40_entry", entry,
+            [&](uint32_t count) { runtime->prepareFirst(count, weights); });
+      else
+        avg_ms = hipdnn_ep_test::timing::adaptiveRotatedMeanMs(
+            stream, weights, timed_launch, hipdnn_ep_test::holdReleaseFlag(), hold,
+            hipdnn_ep_test::warmTiming(), hipdnn_ep_test::kColdSettleBytes,
+            "unqualified_q40_entry", entry);
+      gpu_phase.timingEnd();
+      runtime->auditReuse(weights.count());
+    } else {
+#endif
     // The weight side is what a model streams from DRAM; the activation and
     // the output stay single, as they do in a model.
     const hipdnn_ep_test::ColdCopies weights(
@@ -806,16 +1118,36 @@ static bool runOne(const Case& c, int idx, const hipdnn_ep_test::timing::RankRow
          {dS, d.scales.size() * sizeof(__half)},
          {active_zeros, zero_bytes}});
     gpu_phase.timingBegin();
-    avg_ms = hipdnn_ep_test::rotatedMeanMs(stream, kIters, weights, [&](int i) {
+    auto timed_launch = [&](int i) {
       return invoke(weights.part(i, 0), weights.part(i, 1),
                     c.zero ? weights.part(i, 2) : nullptr);
-    });
+    };
+    if (c.route == 3)
+      avg_ms = hipdnn_ep_test::timing::adaptiveRotatedMeanMs(
+          stream, weights, timed_launch, hipdnn_ep_test::holdReleaseFlag(),
+          [&](const int* flag) { hipdnn_ep_test::holdStreamKernel<<<1, 1, 0, stream>>>(flag); },
+          hipdnn_ep_test::warmTiming(), hipdnn_ep_test::kColdSettleBytes,
+          "unqualified_runtime_entry", entry);
+    else
+      avg_ms = hipdnn_ep_test::rotatedMeanMs(stream, kIters, weights, timed_launch);
     gpu_phase.timingEnd();
+#ifdef HIPDNN_UT_MATMUL_RUNTIME
+    }
+#endif
   }
 
   std::vector<uint8_t> raw(countC * elem);
   if (status == 0)
     HIP_CHECK(hipMemcpy(raw.data(), dC, countC * elem, hipMemcpyDeviceToHost));
+#ifdef HIPDNN_UT_MATMUL_RUNTIME
+  runtime.reset();
+#endif
+  if (dQ40) {
+    std::vector<uint8_t> unchanged(q40.size());
+    HIP_CHECK(hipMemcpy(unchanged.data(), dQ40, unchanged.size(), hipMemcpyDeviceToHost));
+    if (unchanged != q40) throw std::runtime_error("runtime UT: Q40 source was modified");
+    HIP_CHECK(hipFree(dQ40));
+  }
   hipFree(dA);
   hipFree(dB);
   hipFree(dS);
@@ -2257,6 +2589,7 @@ static int runMain(int argc, char* argv[]) {
   using namespace hipdnn_ep_test::input;
   sweep::Case single{0, 0, 0, 128, true, sweep::kFp32};
   bool have_custom = false, semantic_option = false, route_selected = false;
+  bool validate_reference = false;
   auto choose_route = [&](int route) {
     if (route_selected && single.route != route)
       throw std::invalid_argument("conflicting --route/--dp4a/--b-row-bytes options");
@@ -2266,8 +2599,14 @@ static int runMain(int argc, char* argv[]) {
   for (int i = 1; i < argc; ++i) {
     const std::string a = argv[i];
     if (a == "--help") {
-      std::printf("usage: %s [MxKxN --group-size G --no-zeros --zp-type fp16|u8 --route nbits|dp4a|padrow] [--coverage 1|2|3]\n", argv[0]);
+      std::printf("usage: %s [MxKxN --group-size G --no-zeros --zp-type fp16|u8 --route nbits|dp4a|padrow|runtime|q40-reuse|q40-first --reference FILE] [--prepare-reference FILE | --validate-reference FILE] [--coverage 1|2|3]\n", argv[0]);
       return 0;
+    }
+    if (a == "--reference" || a == "--prepare-reference" || a == "--validate-reference") {
+      auto& target = a == "--prepare-reference" ? referenceOutput : referenceInput;
+      if (!target.empty()) throw std::invalid_argument("duplicate reference option");
+      validate_reference = a == "--validate-reference";
+      target = value(argc, argv, i); semantic_option = true; continue;
     }
     if (a == "--coverage") { (void)integer(value(argc, argv, i), "coverage", 1, 3); continue; }
     if (a == "--no-zeros") { single.zero = false; semantic_option = true; }
@@ -2281,8 +2620,10 @@ static int runMain(int argc, char* argv[]) {
       semantic_option = true;
     } else if (a == "--route") {
       const auto v = value(argc, argv, i);
-      if (v != "nbits" && v != "dp4a" && v != "padrow") throw std::invalid_argument("unknown --route");
-      choose_route(v == "dp4a" ? 1 : v == "padrow" ? 2 : 0);
+      if (v != "nbits" && v != "dp4a" && v != "padrow" && v != "runtime" &&
+          v != "q40-reuse" && v != "q40-first") throw std::invalid_argument("unknown --route");
+      choose_route(v == "dp4a" ? 1 : v == "padrow" ? 2 : v == "runtime" ? 3 :
+                   v == "q40-reuse" ? 4 : v == "q40-first" ? 5 : 0);
       semantic_option = true;
     } else if (!a.empty() && a[0] != '-') {
       if (have_custom) throw std::invalid_argument("only one MxKxN may be supplied");
@@ -2305,6 +2646,31 @@ static int runMain(int argc, char* argv[]) {
     if (c.route == 2 && (c.fp32 || c.M < 2 || c.K % 32 || c.K % c.gs))
       throw std::invalid_argument("padrow requires fp16, M>=2 and 32-aligned K divisible by group-size");
   }
+  if (single.route >= 3) {
+#ifndef HIPDNN_UT_MATMUL_RUNTIME
+    throw std::invalid_argument("runtime routes require RUNTIME=1 build");
+#endif
+    if (single.fp32 || single.zp_u8 || single.b_row_bytes ||
+        (single.route >= 4 && (single.gs != 32 || single.K % 32 || single.zero)))
+      throw std::invalid_argument("Q40 requires GS32, aligned K, F16 and absent zero points; runtime rejects custom packed ZP/pitch");
+  }
+  if (!referenceInput.empty() && !referenceOutput.empty())
+    throw std::invalid_argument("reference input/output are mutually exclusive");
+  if (validate_reference) {
+    CaseData d;
+    referencePacket(referenceInput, false, single.M, single.K, single.N, single.gs,
+                    single.zero, single.fp32, single.zp_u8, 1000u, d);
+    return 0;
+  }
+  if (!referenceOutput.empty()) {
+    CaseData d;
+    genCase(single.M, single.K, single.N, single.gs, single.zero, single.fp32, 1000u, d);
+    referencePacket(referenceOutput, true, single.M, single.K, single.N, single.gs,
+                    single.zero, single.fp32, single.zp_u8, 1000u, d);
+    return 0;
+  }
+  if (referenceInput.empty() && std::getenv("HIPDNN_UT_REQUIRE_REFERENCE"))
+    throw std::invalid_argument("this board invocation requires a server-prepared reference packet");
   hipDeviceProp_t prop;
   HIP_CHECK(hipGetDeviceProperties(&prop, 0));
   std::printf("GPU: %s (arch: %s)\n", prop.name, prop.gcnArchName);

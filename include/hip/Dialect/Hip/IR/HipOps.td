@@ -8868,6 +8868,35 @@ def Hip_PrefetchOp : Hip_Op<"prefetch",
   }];
 }
 
+def Hip_Q40MatmulNBitsOp :
+    Hip_DpsOp_AutoReifyInfer<"q40_matmul_nbits", "Output", [OpStateOpInterface]> {
+  let summary = "FP16 MatMulNBits with once-prepared GGML Q4_0 weights";
+  let description = [{
+    The backend-owned cache prepares the constant Q4_0 bytes once as U4 B/S.
+    FP16 activation and output enter the ordinary MatMulNBits runtime with
+    this operation's MatmulNbitsState. Accumulation and dispatch are unchanged.
+  }];
+  let arguments = (ins Hip_ContextType:$ctx,
+    Hip_TensorOrMemRef:$activation, Hip_TensorOrMemRef:$packed_weights,
+    Hip_TensorOrMemRef:$output, I64Attr:$K, I64Attr:$N);
+  let assemblyFormat = [{
+    `(` $ctx `)` `ins` `(` $activation `,` $packed_weights `:`
+    type($activation) `,` type($packed_weights) `)`
+    `outs` `(` $output `:` type($output) `)`
+    attr-dict (`:` type($result_tensors)^)?
+  }];
+  let hasVerifier = 1;
+  let extraClassDeclaration = [{
+    ::mlir::Value generateOpStateInit(::mlir::OpBuilder &builder,
+                                      ::mlir::Location loc,
+                                      ::mlir::Value statePtr, int32_t slot) {
+      return ::mlir::hip::emitOpStateConstruct(
+          builder, loc, statePtr, slot,
+          "hipdnn_ep_op_state_construct_matmul_nbits", {});
+    }
+  }];
+}
+
 def Hip_KQuantMatmulOp : Hip_DpsOp_AutoReifyInfer<"kquant_matmul"> {
   let summary = "Matrix multiplication by packed weights";
   let description = [{

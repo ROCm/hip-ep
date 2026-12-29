@@ -76,3 +76,12 @@ endif()
 install(TARGETS hipep_backend LIBRARY DESTINATION lib)
 install(FILES include/hipep_backend.h DESTINATION include)
 install(FILES cmake/hipep_backendConfig.cmake DESTINATION lib/cmake/hipep_backend)
+
+option(HIPDNN_EP_GGML_Q40_MATMUL_NBITS
+  "Prepare FP16 GGML Q4_0 weights for the common MatMulNBits runtime" ON)
+if(HIPDNN_EP_GGML_Q40_MATMUL_NBITS AND NOT BUILD_MOCK_RUNTIME
+   AND TARGET custom_kernels_gfx11-generic)
+  target_compile_definitions(hipep_backend PRIVATE
+    HIPDNN_EP_GGML_Q40_MATMUL_NBITS=1)
+  add_subdirectory(q40)
+endif()

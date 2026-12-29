@@ -56,7 +56,9 @@ LogicalResult GetRowsOp::verify() {
   Type expectedResultElementType = dataElementType.isInteger(32)
                                        ? dataElementType
                                        : Float32Type::get(getContext());
-  if (resultType.getElementType() != expectedResultElementType) {
+  const bool halfResult =
+      dataElementType.isF16() && resultType.getElementType().isF16();
+  if (!halfResult && resultType.getElementType() != expectedResultElementType) {
     return emitOpError("has a result element type inconsistent with GGML");
   }
   if (indicesType.getDimSize(0) != 1 ||

@@ -350,6 +350,26 @@ struct PrefetchOpLowering : public ConvertOpToLLVMPattern<PrefetchOp> {
   }
 };
 
+struct Q40MatmulNBitsOpLowering
+    : public ConvertOpToLLVMPattern<Q40MatmulNBitsOp> {
+  using ConvertOpToLLVMPattern::ConvertOpToLLVMPattern;
+  LogicalResult
+  matchAndRewrite(Q40MatmulNBitsOp op, OpAdaptor adaptor,
+                  ConversionPatternRewriter &rewriter) const override {
+    Location loc = op.getLoc();
+    auto [rows, batch] =
+        getRowsAndBatch(cast<MemRefType>(op.getActivation().getType()),
+                        adaptor.getActivation(), rewriter, loc);
+    return callWrapper(op, kWrapQ40MatmulNBits, adaptor.getCtx(),
+                       {adaptor.getActivation(), adaptor.getPackedWeights(),
+                        adaptor.getOutput()},
+                       {rows, createI64(rewriter, loc, op.getN()),
+                        createI64(rewriter, loc, op.getK()), batch,
+                        getOpStateSlotValue(op, rewriter, loc)},
+                       rewriter);
+  }
+};
+
 struct KQuantMatmulOpLowering : public ConvertOpToLLVMPattern<KQuantMatmulOp> {
   using ConvertOpToLLVMPattern::ConvertOpToLLVMPattern;
 
@@ -1141,19 +1161,21 @@ struct TokenMajorGqaOpLowering
 
 void populateKQuantLoweringPatterns(const LLVMTypeConverter &converter,
                                     RewritePatternSet &patterns) {
-  patterns.add<
-      QuantizeQ8_1OpLowering, SkipRmsNormQ8_1OpLowering, KQuantMatmulOpLowering,
-      KQuantMatmulQ8_1OpLowering, KQuantSwigluQ8_1OpLowering,
-      KQuantMulMatIdQ8_1OpLowering, KQuantMulMatIdSwigluQ8_1OpLowering,
-      KQuantMulMatIdWeightedSumQ8_1OpLowering, GatedDeltaNetGgmlOpLowering,
-      GatedDeltaNetGgmlCacheOpLowering, StridedGatherOpLowering,
-      KQuantGetRowsOpLowering, SsmScanOpLowering,
-      GatedDeltaNetGgmlPackedOpLowering, QuantizeQ8_1RowScaledOpLowering,
-      KQuantMatmulQ8_1PartsOpLowering, RmsNormQ8_1OpLowering,
-      LightningIndexerOpLowering, SelectTopKOpLowering, TopKMaskOpLowering,
-      MoeRouteOpLowering, GgmlDenseMatmulOpLowering, SsmConvGgmlCacheOpLowering,
-      PrefetchOpLowering, RowProgramOpLowering, SetRowsOpLowering,
-      HeadNormRopeOpLowering, TokenMajorGqaOpLowering>(converter);
+  patterns
+      .add<Q40MatmulNBitsOpLowering, QuantizeQ8_1OpLowering,
+           SkipRmsNormQ8_1OpLowering, KQuantMatmulOpLowering,
+           KQuantMatmulQ8_1OpLowering, KQuantSwigluQ8_1OpLowering,
+           KQuantMulMatIdQ8_1OpLowering, KQuantMulMatIdSwigluQ8_1OpLowering,
+           KQuantMulMatIdWeightedSumQ8_1OpLowering, GatedDeltaNetGgmlOpLowering,
+           GatedDeltaNetGgmlCacheOpLowering, StridedGatherOpLowering,
+           KQuantGetRowsOpLowering, SsmScanOpLowering,
+           GatedDeltaNetGgmlPackedOpLowering, QuantizeQ8_1RowScaledOpLowering,
+           KQuantMatmulQ8_1PartsOpLowering, RmsNormQ8_1OpLowering,
+           LightningIndexerOpLowering, SelectTopKOpLowering, TopKMaskOpLowering,
+           MoeRouteOpLowering, GgmlDenseMatmulOpLowering,
+           SsmConvGgmlCacheOpLowering, PrefetchOpLowering, RowProgramOpLowering,
+           SetRowsOpLowering, HeadNormRopeOpLowering, TokenMajorGqaOpLowering>(
+          converter);
 }
 
 } // namespace hip

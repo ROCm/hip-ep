@@ -282,6 +282,7 @@ DEFINE_DPS_METHODS(QuantizeQ8_1RowScaledOp, getOutputsMutable)
 DEFINE_DPS_METHODS(SkipRmsNormQ8_1Op, getOutputsMutable)
 DEFINE_DPS_METHODS(RmsNormQ8_1Op, getOutputMutable)
 DEFINE_DPS_METHODS(RowProgramOp, getOutputsMutable)
+DEFINE_DPS_METHODS(Q40MatmulNBitsOp, getOutputMutable)
 DEFINE_DPS_METHODS(KQuantMatmulOp, getOutputMutable)
 DEFINE_Q8_OUT_DPS_METHODS(KQuantMatmulQ8_1Op)
 DEFINE_DPS_METHODS(KQuantMatmulQ8_1PartsOp, getOutputsMutable)
@@ -304,7 +305,6 @@ DEFINE_DPS_METHODS(StridedGatherOp, getOutputMutable)
 DEFINE_DPS_METHODS(LightningIndexerOp, getOutputMutable)
 DEFINE_DPS_METHODS(SelectTopKOp, getOutputMutable)
 DEFINE_DPS_METHODS(TopKMaskOp, getOutputMutable)
-
 
 #undef DEFINE_DPS_METHODS
 
@@ -585,6 +585,39 @@ LogicalResult SkipRmsNormQ8_1Op::verify() {
   }
   if (failed(verifyQ8Activation(*this, quantizedType, k)) ||
       failed(verifyRowPrefix(*this, inputType, quantizedType)))
+    return failure();
+  return success();
+}
+
+LogicalResult Q40MatmulNBitsOp::verify() {
+  if (failed(verifyDpsMode(*this)))
+    return failure();
+  if ((!hasIdentityMemRefLayout(getOutput()) ||
+       !hasIdentityMemRefLayout(getActivation())))
+    return emitOpError(
+        "requires identity-layout activation and output memrefs");
+
+  auto activationType = cast<ShapedType>(getActivation().getType());
+  auto outputType = cast<ShapedType>(getOutput().getType());
+  if (!activationType.getElementType().isF16() ||
+      !outputType.getElementType().isF16())
+    return emitOpError("requires an f16 activation and output");
+  if (activationType.getRank() < 2 ||
+      outputType.getRank() != activationType.getRank())
+    return emitOpError("requires a rank >= 2 activation and an equal-rank "
+                       "output");
+  const int64_t k = getK();
+  const int64_t n = getN();
+  if (n <= 0)
+    return emitOpError("requires N to be positive");
+  if (activationType.getShape().back() != k)
+    return emitOpError("requires the activation's innermost dimension to be K");
+  if (outputType.getShape().back() != n)
+    return emitOpError("requires the output's innermost dimension to be N");
+  if (failed(verifyPackedWeights(*this,
+                                 cast<ShapedType>(getPackedWeights().getType()),
+                                 n, k, "q4_0", "packed_weights")) ||
+      failed(verifyRowPrefix(*this, activationType, outputType)))
     return failure();
   return success();
 }

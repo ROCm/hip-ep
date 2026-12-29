@@ -50,6 +50,7 @@ namespace hipep_backend {
 
 class DescriptionCopy;
 class Engine;
+class Q40Cache;
 struct Compiled;
 
 } // namespace hipep_backend
@@ -153,6 +154,7 @@ private:
   /// Waits for the compile under way and stops compiling.
   void stop();
 
+  std::shared_ptr<Q40Cache> q40Cache_;
   int device_;
   /// The block encodings the compiler backends lower on device_, asked once.
   llvm::StringSet<> packedEncodings_;

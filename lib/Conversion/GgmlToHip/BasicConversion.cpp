@@ -279,10 +279,10 @@ struct GetRowsToHip final : OpRewritePattern<ggml::GetRowsOp> {
     // hip.gather moves elements of any width. F16 rows (a cache's) GGML
     // hands back as F32: gathered, then cast.
     const bool integerRows = dataType.getElementType().isInteger(32);
-    const bool halfRows = dataType.getElementType().isF16() &&
-                          resultType.getElementType().isF32();
-    if (!halfRows &&
-        ((!dataType.getElementType().isF32() && !integerRows) ||
+    const bool halfRows = dataType.getElementType().isF16();
+    const bool widenHalfRows = halfRows && resultType.getElementType().isF32();
+    if (!widenHalfRows &&
+        ((!dataType.getElementType().isF32() && !halfRows && !integerRows) ||
          resultType.getElementType() != dataType.getElementType())) {
       return rewriter.notifyMatchFailure(op,
                                          "supports only f32, f16 or i32 rows");
@@ -353,7 +353,7 @@ struct GetRowsToHip final : OpRewritePattern<ggml::GetRowsOp> {
                               rewriter.getI64IntegerAttr(/*axis=*/2))
             .getResultTensors()
             .front();
-    if (halfRows)
+    if (widenHalfRows)
       gathered = castTensor(rewriter, op.getLoc(), *context, gathered,
                             resultType.getElementType());
     rewriter.replaceOp(op, gathered);
