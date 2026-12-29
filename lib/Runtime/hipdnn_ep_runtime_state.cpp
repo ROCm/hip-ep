@@ -2516,7 +2516,7 @@ void *hipdnn_ep_get_pool_base(RuntimeState *state, int domain_id,
     void *new_base = nullptr;
     if (pool_alloc(state, &new_base, needed_size) != hipSuccess) {
       fprintf(stderr,
-              "hipdnn_ep_get_pool_base: hipMalloc failed for pool[%d] grow "
+              "hipdnn_ep_get_pool_base: allocation failed for pool[%d] grow "
               "(%zu -> %zu bytes)\n",
               domain_id, state->pool_size[domain_id], needed_size);
       state->pool_base[domain_id] = nullptr;
