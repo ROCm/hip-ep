@@ -876,8 +876,9 @@ public:
       if (std::optional<Decomposition> kind =
               getAnchorKind(&op, int4Weights, attention))
         plans.push_back({&op, *kind, {}, {}});
+    SmallVector<Operation *> separateTransposes;
     for (KernelPlan &plan : plans)
-      claimInputViews(plan);
+      claimInputViews(plan, separateTransposes);
     for (KernelPlan &plan : plans)
       planEpilogue(plan);
     // The kernel that produces the input of such a transpose may have taken it:
@@ -1042,7 +1043,10 @@ private:
   // once it is decomposed. A dequantize that only this convolution reads is
   // then dead, so it counts as one of the anchor's readers; one that another
   // op reads keeps running, and so keeps reading the view.
-  void claimInputViews(const KernelPlan &plan) {
+  //
+  // `separateTransposes` gets the transposes that a depthwise conv leaves out.
+  void claimInputViews(const KernelPlan &plan,
+                       SmallVectorImpl<Operation *> &separateTransposes) {
     DenseSet<Operation *> readers = {plan.anchor};
     if (plan.kind == Decomposition::DequantizedConv) {
       auto conv = cast<ConvOp>(plan.anchor);
@@ -1210,8 +1214,6 @@ private:
   bool attention;
   StringRef arch;
   DenseSet<Operation *> taken;
-  // The transposes that a depthwise conv leaves outside its kernel.
-  SmallVector<Operation *> separateTransposes;
   // The views that an anchor reads as its input, which no epilogue takes. They
   // are not in `taken`: the outline absorbs them like any input view.
   DenseSet<Operation *> inputViews;
