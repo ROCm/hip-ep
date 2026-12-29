@@ -34,6 +34,11 @@ Each runner is gated and reported on its own. To add a runner, add a matrix
 entry with its label, a unique artifact name, and its space-separated model
 list; the legs run in parallel.
 
+With the CI board queue enabled, a leg's `runner` names its pool in
+`.github/board_queue/pools.json`, and the queue runs merge-queue legs first
+(`Strix-MQ` is one more runner of the `Strix` pool); see
+[docs/ci-board-queue.md](../../docs/ci-board-queue.md).
+
 When restored, the `Strix` leg will use `Strix-MQ` for merge groups and
 `Strix-PQ` for PRs labelled `ci-priority`. All three Strix labels share the
 same models and `genai-accuracy-results-strix` baseline. Other legs can set

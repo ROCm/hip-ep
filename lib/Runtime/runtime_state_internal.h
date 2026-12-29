@@ -28,11 +28,13 @@
 #include "op_state.h"
 
 struct DiskConstant {
-  const uint8_t *data; // table start inside the read-only file `view`
+  // `data` is the table start inside `view`, a read-only map of the table's
+  // file range. Both are null until the first gather of the table.
+  const uint8_t *data;
   void *view;
   size_t view_size;
   int64_t size;
-  char *path; // the mapped file, owned
+  char *path; // owned
   int64_t file_offset;
 };
 
@@ -69,7 +71,7 @@ struct RuntimeState {
   size_t num_constants;
 
   // Indexed like gpu_constants; null when no constant is disk-resident.
-  // Entry i has a non-null data exactly when ConstantInfo[i].disk_resident,
+  // Entry i has a non-null path exactly when ConstantInfo[i].disk_resident,
   // and then gpu_constants[i] is null.
   DiskConstant *disk_constants;
   void *disk_gather_staging; // hipHostMalloc'd, grown on demand
@@ -113,6 +115,9 @@ struct RuntimeState {
   // operation must not reuse or grow the buffer while they are live.
   void *workspace;
   size_t workspace_size;
+  // Size of the last hipdnn_ep_state_ensure_workspace request that could not
+  // be allocated; 0 after one that succeeds.
+  size_t workspace_unmet;
 
   // Host-mapped scratch buffer for tiny host-fed scalars routed away from the
   // GPU pool by hip-materialize-host-scalars.
@@ -419,15 +424,18 @@ struct RuntimeState {
 
   // QMoE expert slot cache (real/qmoe_expert_cache.cpp), created by the first
   // offloaded wrap_qmoe. Cleanup calls the destroy hook it installs, before the
-  // disk-resident views go away. A failed create or node registration is
-  // latched so later calls do not retry it.
+  // disk-resident views go away.
   void *qmoe_expert_cache;
   void (*qmoe_expert_cache_destroy)(RuntimeState *state);
+  // Set by a layout or constant error, which no later call can fix. Running
+  // out of device memory while building the cache does not set it.
   bool qmoe_expert_cache_failed;
+  bool qmoe_expert_cache_resident_oom;
   // Installed by a slot cache. Frees expert slots so that a device charge or
   // allocation of `bytes` can be retried; returns the bytes freed, 0 when
   // nothing more can be freed. Synchronizes the state stream.
   size_t (*qmoe_expert_cache_reclaim)(RuntimeState *state, size_t bytes);
+  bool qmoe_expert_cache_busy;
 
   // KV mirror (real/kv_mirror.cpp). The table is borrowed from the caller and
   // set only for the duration of one inference_compute; the events and the

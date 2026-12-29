@@ -8,6 +8,7 @@
 #include "hip/timing.h"
 #include "hip_cleanup.h"
 #include "hipdnn_ep_runtime.h"
+#include "oom_retry.h"
 #include "op_profile.h"
 #include "residency_budget.h"
 #include "runtime_state_internal.h"
@@ -49,45 +50,64 @@
 namespace {
 using ProviderOptions = std::unordered_map<std::string, std::string>;
 
-// Maps the whole file read-only; the view outlives the closed handles.
-void *map_file_readonly(const char *path, size_t *out_size) {
+bool range_in_file(int64_t offset, size_t size, uint64_t file_size) {
+  return offset >= 0 && size > 0 && static_cast<uint64_t>(offset) < file_size &&
+         size <= file_size - static_cast<uint64_t>(offset);
+}
+
+// Maps bytes [offset, offset + size) of the file read-only and returns the
+// address of `offset`, or nullptr. *view and *view_size are what unmap_file
+// takes; the view outlives the closed handles. Only the range is mapped because
+// Windows charges page tables for the whole view against the commit limit.
+const uint8_t *map_file_range_readonly(const char *path, int64_t offset,
+                                       size_t size, void **view,
+                                       size_t *view_size) {
+  *view = nullptr;
+  *view_size = 0;
 #ifdef _WIN32
   HANDLE file = CreateFileA(path, GENERIC_READ, FILE_SHARE_READ, nullptr,
                             OPEN_EXISTING, FILE_FLAG_RANDOM_ACCESS, nullptr);
   if (file == INVALID_HANDLE_VALUE) {
     return nullptr;
   }
-  LARGE_INTEGER size;
-  void *view = nullptr;
-  if (GetFileSizeEx(file, &size) && size.QuadPart > 0) {
+  SYSTEM_INFO info;
+  GetSystemInfo(&info);
+  const size_t lead =
+      static_cast<size_t>(offset % info.dwAllocationGranularity);
+  LARGE_INTEGER file_size;
+  if (GetFileSizeEx(file, &file_size) &&
+      range_in_file(offset, size, static_cast<uint64_t>(file_size.QuadPart))) {
     HANDLE mapping =
         CreateFileMappingA(file, nullptr, PAGE_READONLY, 0, 0, nullptr);
     if (mapping) {
-      view = MapViewOfFile(mapping, FILE_MAP_READ, 0, 0, 0);
+      ULARGE_INTEGER start;
+      start.QuadPart = static_cast<uint64_t>(offset) - lead;
+      *view = MapViewOfFile(mapping, FILE_MAP_READ, start.HighPart,
+                            start.LowPart, lead + size);
       CloseHandle(mapping);
     }
   }
   CloseHandle(file);
-  *out_size = view ? static_cast<size_t>(size.QuadPart) : 0;
-  return view;
 #else
   int fd = open(path, O_RDONLY);
   if (fd < 0) {
     return nullptr;
   }
+  const size_t lead = static_cast<size_t>(offset % sysconf(_SC_PAGESIZE));
   struct stat st;
-  void *view = nullptr;
-  if (fstat(fd, &st) == 0 && st.st_size > 0) {
-    view = mmap(nullptr, static_cast<size_t>(st.st_size), PROT_READ, MAP_SHARED,
-                fd, 0);
-    if (view == MAP_FAILED) {
-      view = nullptr;
-    }
+  if (fstat(fd, &st) == 0 &&
+      range_in_file(offset, size, static_cast<uint64_t>(st.st_size))) {
+    void *mapped = mmap(nullptr, lead + size, PROT_READ, MAP_SHARED, fd,
+                        static_cast<off_t>(offset - lead));
+    *view = mapped == MAP_FAILED ? nullptr : mapped;
   }
   close(fd);
-  *out_size = view ? static_cast<size_t>(st.st_size) : 0;
-  return view;
 #endif
+  if (!*view) {
+    return nullptr;
+  }
+  *view_size = lead + size;
+  return static_cast<const uint8_t *>(*view) + lead;
 }
 
 // Session transient arena: one device allocation made right after the
@@ -175,7 +195,7 @@ void create_transient_arena(RuntimeState *state, size_t constants_bytes) {
   const size_t bytes = transient_arena_mib(state, constants_bytes) << 20;
   if (bytes == 0)
     return;
-  if (!hipdnn_ep_state_reserve_device_bytes(state, bytes)) {
+  if (hipdnn_ep_residency_budget_reserve(bytes) != 0) {
     fprintf(stderr,
             "[ARENA] skipping the transient arena: it does not fit in the "
             "device budget. Transient buffers will use hipMalloc.\n");
@@ -217,29 +237,23 @@ void destroy_transient_arena(RuntimeState *state) {
 }
 } // namespace
 
-// `freed` accumulates what earlier reclaims for the same request gave back, so
-// each reclaim only asks for the bytes still missing.
-static bool reclaim_device_bytes(RuntimeState *state, size_t bytes,
-                                 size_t *freed) {
-  if (!state || !state->qmoe_expert_cache_reclaim) {
-    return false;
+static size_t reclaim_device_bytes(RuntimeState *state, size_t missing) {
+  size_t got = 0;
+  // A busy state is excluded from the registry. Its own call can still
+  // release an unlocked pool through the existing per-state reclaimer.
+  if (state && state->qmoe_expert_cache_busy &&
+      state->qmoe_expert_cache_reclaim) {
+    got = state->qmoe_expert_cache_reclaim(state, missing);
   }
-  const size_t got = state->qmoe_expert_cache_reclaim(
-      state, bytes > *freed ? bytes - *freed : 0);
-  *freed += got;
-  return got > 0;
+  if (!got) {
+    int device = -1;
+    if (hipGetDevice(&device) == hipSuccess)
+      got = hipdnn_ep_qmoe_cache_release_one(device, state, missing);
+  }
+  return got;
 }
 
-static bool reserve_device_bytes(RuntimeState *state, size_t bytes,
-                                 size_t *freed) {
-  if (bytes == 0) {
-    return true;
-  }
-  do {
-    if (hipdnn_ep_residency_budget_reserve(bytes) == 0) {
-      return true;
-    }
-  } while (reclaim_device_bytes(state, bytes, freed));
+static void log_device_budget_exhausted(RuntimeState *state, size_t bytes) {
   size_t budget = 0;
   size_t reserved = 0;
   size_t peak = 0;
@@ -250,12 +264,19 @@ static bool reserve_device_bytes(RuntimeState *state, size_t bytes,
           "already reserved (state=%p). Raise residency_budget_mb (0 "
           "disables the limit).\n",
           bytes, reserved, budget, static_cast<void *>(state));
-  return false;
 }
 
 bool hipdnn_ep_state_reserve_device_bytes(RuntimeState *state, size_t bytes) {
-  size_t freed = 0;
-  return reserve_device_bytes(state, bytes, &freed);
+  if (bytes == 0)
+    return true;
+  auto reserve = [bytes] { return hipdnn_ep_residency_budget_reserve(bytes); };
+  const int result = hipdnn_ep::retryOnOom(
+      reserve(), static_cast<int>(HIPDNN_EP_RESIDENCY_SHORTFALL), bytes,
+      reserve,
+      [state](size_t missing) { return reclaim_device_bytes(state, missing); });
+  if (result != 0)
+    log_device_budget_exhausted(state, bytes);
+  return result == 0;
 }
 
 void hipdnn_ep_state_release_device_bytes(size_t bytes) {
@@ -288,8 +309,8 @@ static void hipdnn_ep_log_residency_release(const RuntimeState *state) {
 using DeviceCharges = std::unordered_map<void *, size_t>;
 
 // Arena blocks are not charged: the arena is charged whole when it is created.
-hipError_t hipdnn_ep_state_device_alloc(RuntimeState *state, void **ptr,
-                                        size_t size) {
+static hipError_t state_device_alloc(RuntimeState *state, void **ptr,
+                                     size_t size, bool may_reclaim) {
   if (!state) {
     return hipMalloc(ptr, size);
   }
@@ -301,22 +322,32 @@ hipError_t hipdnn_ep_state_device_alloc(RuntimeState *state, void **ptr,
       return hipSuccess;
     }
   }
-  hipError_t err = hipSuccess;
-  size_t freed = 0;
-  for (;;) {
-    if (!reserve_device_bytes(state, size, &freed)) {
-      *ptr = nullptr;
+  int reservation = 0;
+  auto allocate = [&] {
+    reservation = hipdnn_ep_residency_budget_reserve(size);
+    if (reservation != 0)
       return hipErrorOutOfMemory;
+    const auto err = hipMalloc(ptr, size);
+    if (err != hipSuccess) {
+      hipdnn_ep_state_release_device_bytes(size);
+      if (err == hipErrorOutOfMemory)
+        (void)hipGetLastError();
     }
-    err = hipMalloc(ptr, size);
-    if (err == hipSuccess) {
-      break;
-    }
-    hipdnn_ep_state_release_device_bytes(size);
-    if (!reclaim_device_bytes(state, size, &freed)) {
-      return err;
-    }
-    (void)hipGetLastError();
+    return err;
+  };
+  const auto err = hipdnn_ep::retryOnOom(
+      allocate(), hipErrorOutOfMemory, size, allocate,
+      [&](size_t missing) -> size_t {
+        if (reservation == HIPDNN_EP_RESIDENCY_REQUEST_TOO_LARGE)
+          return 0;
+        return reclaim_device_bytes(state, missing);
+      },
+      may_reclaim);
+  if (err != hipSuccess) {
+    *ptr = nullptr;
+    if (reservation != 0 && may_reclaim)
+      log_device_budget_exhausted(state, size);
+    return err;
   }
   if (!state->device_charges) {
     state->device_charges = new DeviceCharges();
@@ -327,6 +358,11 @@ hipError_t hipdnn_ep_state_device_alloc(RuntimeState *state, void **ptr,
     a->track(state, size, false);
   }
   return err;
+}
+
+hipError_t hipdnn_ep_state_device_alloc(RuntimeState *state, void **ptr,
+                                        size_t size) {
+  return state_device_alloc(state, ptr, size, true);
 }
 
 hipError_t hipdnn_ep_state_device_free(RuntimeState *state, void *ptr) {
@@ -745,6 +781,7 @@ static int initialize_state_handles(RuntimeState **out_state,
   state->num_buffers = 0;
   state->workspace = nullptr;
   state->workspace_size = 0;
+  state->workspace_unmet = 0;
   state->host_scratch_base = nullptr;
   state->host_scratch_size = 0;
   // Start with no output allocator (null context + callback). The EP installs
@@ -757,7 +794,9 @@ static int initialize_state_handles(RuntimeState **out_state,
   state->qmoe_expert_cache = nullptr;
   state->qmoe_expert_cache_destroy = nullptr;
   state->qmoe_expert_cache_failed = false;
+  state->qmoe_expert_cache_resident_oom = false;
   state->qmoe_expert_cache_reclaim = nullptr;
+  state->qmoe_expert_cache_busy = false;
   state->kv_mirror_table = nullptr;
   state->kv_mirror = nullptr;
   state->kv_mirror_destroy = nullptr;
@@ -1265,17 +1304,15 @@ static int per_entry_load_constants(RuntimeState *state,
     if (c->disk_resident()) {
       auto *fref = c->source_as_FileRefSource();
       const char *path = fref && fref->path() ? fref->path()->c_str() : "";
-      size_t view_size = 0;
-      void *view = map_file_readonly(path, &view_size);
       int64_t file_offset = fref ? fref->file_offset() : 0;
-      if (view && (file_offset < 0 ||
-                   (uint64_t)file_offset + sz > (uint64_t)view_size)) {
-        unmap_file(view, view_size);
-        view = nullptr;
-      }
-      if (!view) {
+      // Reading the last byte makes a missing or truncated source fail here
+      // instead of at the first inference.
+      uint8_t last_byte;
+      if (sz == 0 || file_offset < 0 || !fref_cache_open(&fcache, path) ||
+          fref_fetch(&fcache, file_offset + static_cast<int64_t>(sz) - 1, 1,
+                     &last_byte) != 0) {
         fprintf(stderr,
-                "per_entry: failed to map disk-resident entry %lld source: "
+                "per_entry: disk-resident entry %lld is not readable from "
                 "%s\n",
                 (long long)i, path);
         free(staging);
@@ -1285,19 +1322,13 @@ static int per_entry_load_constants(RuntimeState *state,
       const size_t path_len = std::strlen(path);
       char *path_copy = static_cast<char *>(malloc(path_len + 1));
       if (!path_copy) {
-        unmap_file(view, view_size);
         free(staging);
         fref_cache_release(&fcache);
         return 1;
       }
       memcpy(path_copy, path, path_len + 1);
-      state->disk_constants[i] = {static_cast<const uint8_t *>(view) +
-                                      file_offset,
-                                  view,
-                                  view_size,
-                                  c->size(),
-                                  path_copy,
-                                  file_offset};
+      state->disk_constants[i] = {nullptr,   nullptr,   0,
+                                  c->size(), path_copy, file_offset};
       disk_resident_bytes += sz;
       continue;
     }
@@ -1409,6 +1440,8 @@ int hipdnn_ep_state_cleanup(RuntimeState *state) {
   hip_gqa_autotune_destroy(state->gqa_autotune_policy);
   state->gqa_autotune_policy = nullptr;
 #endif
+  // Wait out any cross-session reclaim before tearing down the state.
+  hipdnn_ep_qmoe_cache_unregister(state);
 
   // Synchronize stream to ensure all GPU operations complete
   if (state->stream) {
@@ -1715,8 +1748,8 @@ int hipdnn_ep_disk_constant_gather_rows(RuntimeState *state,
             (long long)constant_index);
     return -1;
   }
-  const DiskConstant &table = state->disk_constants[constant_index];
-  if (!table.data || num_rows <= 0 || row_bytes <= 0 ||
+  DiskConstant &table = state->disk_constants[constant_index];
+  if (!table.path || num_rows <= 0 || row_bytes <= 0 ||
       row_bytes * num_rows != table.size) {
     fprintf(stderr,
             "disk-resident gather: constant %lld is not a disk-resident table "
@@ -1724,6 +1757,17 @@ int hipdnn_ep_disk_constant_gather_rows(RuntimeState *state,
             (long long)constant_index, (long long)num_rows,
             (long long)row_bytes);
     return -1;
+  }
+  if (!table.data) {
+    table.data = map_file_range_readonly(table.path, table.file_offset,
+                                         static_cast<size_t>(table.size),
+                                         &table.view, &table.view_size);
+    if (!table.data) {
+      fprintf(stderr,
+              "disk-resident gather: failed to map constant %lld from %s\n",
+              (long long)constant_index, table.path);
+      return -1;
+    }
   }
 
   const size_t indices_size = (size_t)(num_indices * index_bytes);
@@ -2225,56 +2269,77 @@ size_t hipdnn_ep_state_get_workspace_size(RuntimeState *state) {
   return state ? state->workspace_size : 0;
 }
 
-int hipdnn_ep_state_ensure_workspace(RuntimeState *state, size_t needed_size) {
+static hipError_t grow_scratch(RuntimeState *state, void *&scratch,
+                               size_t &capacity, size_t needed_size,
+                               bool may_reclaim) {
+  // Amortize growth for callers that need a little more scratch each step.
+  size_t alloc_size = std::max(needed_size, capacity + capacity / 2);
+  auto release_old = [&] {
+    if (!scratch)
+      return;
+    if (state->stream)
+      HIP_CLEANUP(hipStreamSynchronize(state->stream));
+    HIP_CLEANUP(hipdnn_ep_state_device_free(state, scratch));
+    scratch = nullptr;
+    capacity = 0;
+  };
+
+  // Required growth can reuse the old buffer's capacity. An optional probe
+  // keeps the old buffer if it can't allocate a replacement.
+  if (may_reclaim)
+    release_old();
+  void *replacement = nullptr;
+  // The growth headroom is optional, so only the exact size may release an
+  // expert pool.
+  hipError_t err = state_device_alloc(state, &replacement, alloc_size,
+                                      may_reclaim && alloc_size == needed_size);
+  if (err == hipErrorOutOfMemory && alloc_size > needed_size) {
+    alloc_size = needed_size;
+    err = state_device_alloc(state, &replacement, alloc_size, may_reclaim);
+  }
+  if (err == hipSuccess) {
+    release_old();
+    scratch = replacement;
+    capacity = alloc_size;
+  }
+  return err;
+}
+
+static int ensure_workspace(RuntimeState *state, size_t needed_size,
+                            bool may_reclaim) {
   if (!state)
     return -1;
-  if (needed_size == 0)
-    return 0;
   if (state->workspace_size >= needed_size)
     return 0;
 
-  // Amortize growth: when enlarging an existing workspace, round the new
-  // size up to at least 1.5x the current buffer. Callers whose request
-  // size grows monotonically by a small increment per inference (e.g. the
-  // GQA decode path, which sizes S buffers to B*H*total_seq and adds B*H
-  // elements per token) would otherwise trigger a hipStreamSynchronize +
-  // hipFree + hipMalloc cycle on every decode step; with the 1.5x factor
-  // that drops to O(log N) reallocations over the whole generation.
-  // Cold-start (no existing workspace) keeps the exact requested size so
-  // warmup doesn't silently double large initial allocations.
-  size_t alloc_size = needed_size;
-  if (state->workspace_size > 0) {
-    size_t grown = state->workspace_size + state->workspace_size / 2; // 1.5x
-    if (grown > alloc_size)
-      alloc_size = grown;
-  }
-
-  // Grow: free old, allocate new.
-  // Sync the stream first to ensure no in-flight kernel is still using the
-  // old workspace buffer (prevents use-after-free on async GPU execution).
-  if (state->workspace) {
-    if (state->stream) {
-      HIP_CLEANUP(hipStreamSynchronize(state->stream));
-    }
-    HIP_CLEANUP(hipdnn_ep_state_device_free(state, state->workspace));
-    state->workspace = nullptr;
-    state->workspace_size = 0;
-  }
-
-  if (hipdnn_ep_state_device_alloc(state, &state->workspace, alloc_size) !=
-      hipSuccess) {
-    fprintf(
-        stderr,
-        "hipdnn_ep_state_ensure_workspace: hipMalloc failed for %zu bytes\n",
-        alloc_size);
+  const auto err = grow_scratch(state, state->workspace, state->workspace_size,
+                                needed_size, may_reclaim);
+  if (err != hipSuccess) {
+    if (!may_reclaim)
+      return -1;
+    state->workspace_unmet = err == hipErrorOutOfMemory ? needed_size : 0;
+    // wrap_qmoe can retry after releasing the active pool's operands.
+    if (!state->qmoe_expert_cache_busy || !state->workspace_unmet)
+      fprintf(
+          stderr,
+          "hipdnn_ep_state_ensure_workspace: allocation failed for %zu bytes\n",
+          needed_size);
     return -1;
   }
 
-  state->workspace_size = alloc_size;
+  state->workspace_unmet = 0;
   RUNTIME_DEBUG_LOG(
       "[workspace] Allocated shared workspace: %zu bytes (requested %zu)\n",
-      alloc_size, needed_size);
+      state->workspace_size, needed_size);
   return 0;
+}
+
+int hipdnn_ep_state_ensure_workspace(RuntimeState *state, size_t needed_size) {
+  return ensure_workspace(state, needed_size, true);
+}
+
+int hipdnn_ep_state_try_workspace(RuntimeState *state, size_t needed_size) {
+  return ensure_workspace(state, needed_size, false);
 }
 
 // Pinned host mirror used for the small (k * sizeof(int32_t) + k * elem_size)
@@ -2675,39 +2740,23 @@ void *hipdnn_ep_state_get_matmul_group_scratch(RuntimeState *state) {
 }
 
 int hipdnn_ep_state_ensure_matmul_group_scratch(RuntimeState *state,
-                                                size_t needed_size) {
+                                                size_t needed_size,
+                                                bool may_reclaim) {
   if (!state)
     return -1;
   if (needed_size == 0 || state->matmul_group_scratch_size >= needed_size)
     return 0;
 
-  size_t alloc_size = needed_size;
-  if (state->matmul_group_scratch_size > 0) {
-    size_t grown =
-        state->matmul_group_scratch_size + state->matmul_group_scratch_size / 2;
-    if (grown > alloc_size)
-      alloc_size = grown;
-  }
-
-  if (state->matmul_group_scratch) {
-    if (state->stream) {
-      hipStreamSynchronize(state->stream);
-    }
-    HIP_CLEANUP(
-        hipdnn_ep_state_device_free(state, state->matmul_group_scratch));
-    state->matmul_group_scratch = nullptr;
-    state->matmul_group_scratch_size = 0;
-  }
-
-  if (hipdnn_ep_state_device_alloc(state, &state->matmul_group_scratch,
-                                   alloc_size) != hipSuccess) {
-    fprintf(stderr,
-            "hipdnn_ep_state_ensure_matmul_group_scratch: hipMalloc failed for "
-            "%zu bytes\n",
-            alloc_size);
+  if (grow_scratch(state, state->matmul_group_scratch,
+                   state->matmul_group_scratch_size, needed_size,
+                   may_reclaim) != hipSuccess) {
+    if (may_reclaim)
+      fprintf(stderr,
+              "hipdnn_ep_state_ensure_matmul_group_scratch: allocation "
+              "failed for %zu bytes\n",
+              needed_size);
     return -1;
   }
-  state->matmul_group_scratch_size = alloc_size;
   return 0;
 }
 

@@ -135,11 +135,11 @@ jobs:
               include/hip/Conversion/HipToTosa/*) ;;
               lib/Conversion/HipToTosa/*) ;;
               lib/Conversion/HipToLLVM/RocMlir*) ;;
-              include/hip/Dialect/Hip/Transforms/RocMlir*) ;;
-              lib/Dialect/Hip/Transforms/*RocMlir*) ;;
-              lib/Dialect/Hip/Transforms/*ROCMlir*) ;;
-              lib/Dialect/Hip/Transforms/KernelOutline.*) ;;
-              lib/Dialect/Hip/Transforms/GemmGemm.*) ;;
+              lib/RocMlir/Transforms/WinogradConv.cpp) return 1 ;;
+              include/hip/RocMlir/* | lib/RocMlir/*) ;;
+              include/hip/Dialect/Hip/Transforms/FusionAnchor.h) ;;
+              include/hip/Dialect/Hip/Transforms/FusionPredicates.h) ;;
+              lib/Dialect/Hip/Transforms/FusionAnchor.cpp) ;;
               include/hip/Dialect/Hip/IR/AttentionDesc.h) ;;
               lib/Dialect/Hip/IR/Attention*Desc.cpp) ;;
               lib/Runtime/real/rocmlir.cpp) ;;

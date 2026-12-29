@@ -68,10 +68,14 @@ async function hasPriorIssue(github, repo, pr) {
   return false;
 }
 
+function targetsBase(pr, base) {
+  return pr.base.ref === base || pr.stack?.base?.ref === base;
+}
+
 async function evaluate(github, repo, number, codeowners, base, expectedHead) {
   const params = { ...repo, pull_number: number };
   const { data: pr } = await github.rest.pulls.get(params);
-  if (pr.state !== 'open' || pr.base.ref !== base || (expectedHead && pr.head.sha !== expectedHead))
+  if (pr.state !== 'open' || !targetsBase(pr, base) || (expectedHead && pr.head.sha !== expectedHead))
     throw new Error('Pull request closed, retargeted or updated during review');
   const pages = { ...params, per_page: 100 };
   const files = await github.paginate(github.rest.pulls.listFiles, pages);
@@ -129,9 +133,9 @@ async function report(github, context, core, codeowners) {
       });
       const current = associated.filter(pr => pr.state === 'open' && pr.head.sha === sha);
       if (!current.length) throw new Error('No current pull request for this head');
-      numbers = current.filter(pr => pr.base.ref === base).map(pr => pr.number);
-      // A stacked PR may later target the default branch with this same SHA.
-      // Leave it unmarked until the retargeting event triggers review.
+      numbers = current.filter(pr => targetsBase(pr, base)).map(pr => pr.number);
+      // An unstacked PR targeting another branch may later target the default
+      // branch with this same SHA. Leave it unmarked until retargeted.
       if (!numbers.length) return;
     }
     await status('pending', 'Checking the issue and approvals for generic compiler pass changes');

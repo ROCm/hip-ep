@@ -457,6 +457,49 @@ __global__ void __launch_bounds__(kMaxNormThreads)
   }
 }
 
+/// The inverse RMS of a row of K values from each thread's sum of squares,
+/// plus `epsilon`, into `inverseRms` for every thread of the workgroup: each
+/// wave's sum by shuffles, then the waves' sums by the first wave.
+__device__ void blockInverseRms(float localSumSquares, int64_t K, float epsilon,
+                                float *reduction, float *inverseRms) {
+  const int lane = threadIdx.x % warpSize;
+  const int waveInBlock = threadIdx.x / warpSize;
+  const float waveSumSquares = waveReduceSum(localSumSquares);
+  if (lane == 0)
+    reduction[waveInBlock] = waveSumSquares;
+  __syncthreads();
+  if (waveInBlock == 0) {
+    const float blockSumSquares = waveReduceSum(
+        lane < static_cast<int>(blockDim.x / warpSize) ? reduction[lane] : 0.0f);
+    if (lane == 0)
+      *inverseRms = rsqrtf(blockSumSquares / static_cast<float>(K) + epsilon);
+  }
+  __syncthreads();
+}
+
+/// A wave's Q8_1 block of `value`s, a lane each (lanes past the block's 32,
+/// of a 64-lane wave, hold zeros).
+__device__ void quantizeQ8Block(float value, int lane, int sumMode,
+                                Q8_1Block &block) {
+  float maximum = waveReduceMax(fabsf(value));
+  maximum = __shfl(maximum, 0);
+  const float q8Scale = maximum / 127.0f;
+  int quant = q8Scale == 0.0f ? 0 : static_cast<int>(roundf(value / q8Scale));
+  quant = quant < -127 ? -127 : (quant > 127 ? 127 : quant);
+  const int quantizedSum = waveReduceSum(quant);
+  if (lane < kQ8BlockElements)
+    block.qs[lane] = static_cast<int8_t>(quant);
+  if (lane == 0) {
+    block.d = floatToHalfBits(q8Scale);
+    if (sumMode == kSumIntegerForOneRow) {
+      const int16_t signedSum = static_cast<int16_t>(quantizedSum);
+      __builtin_memcpy(&block.s, &signedSum, sizeof(signedSum));
+    } else {
+      block.s = floatToHalfBits(q8Scale * static_cast<float>(quantizedSum));
+    }
+  }
+}
+
 // A row per workgroup of Threads: as many waves as there are, each Q8 block
 // of the row one wave's, so each wave quantizes K / 32 / waves of them one
 // after another.
@@ -475,28 +518,15 @@ __global__ void addRmsNormQuantizeQ8_1Kernel(const float *lhs, const float *rhs,
                                              float rhsEpsilon) {
   const int64_t row = blockIdx.x;
   const int64_t rowOffset = row * K;
+  const int lane = threadIdx.x % warpSize;
+  const int waveInBlock = threadIdx.x / warpSize;
+  const int wavesPerBlock = blockDim.x / warpSize;
+  const int64_t q8BlocksPerRow = K / kQ8BlockElements;
 
   // A wave's partial sum each: at least 32 lanes a wave.
   __shared__ float reduction[Threads / 32];
   __shared__ float inverseRms;
   __shared__ float rhsInverseRms;
-
-  if (rhsScale) {
-    float rhsSquares = 0.0f;
-    for (int64_t column = threadIdx.x; column < K; column += blockDim.x)
-      rhsSquares += rhs[rowOffset + column] * rhs[rowOffset + column];
-    rhsSquares = waveReduceSum(rhsSquares);
-    if (threadIdx.x % warpSize == 0)
-      reduction[threadIdx.x / warpSize] = rhsSquares;
-    __syncthreads();
-    if (threadIdx.x < warpSize) {
-      const float total = waveReduceSum(
-          threadIdx.x < blockDim.x / warpSize ? reduction[threadIdx.x] : 0.0f);
-      if (threadIdx.x == 0)
-        rhsInverseRms = rsqrtf(total / static_cast<float>(K) + rhsEpsilon);
-    }
-    __syncthreads();
-  }
 
   // Each thread keeps the sums it makes (columns threadIdx.x + i * blockDim.x)
   // for the quantization, which reads them back block by block: a wave's 32
@@ -506,8 +536,72 @@ __global__ void addRmsNormQuantizeQ8_1Kernel(const float *lhs, const float *rhs,
   const int64_t steps = K / blockDim.x;
   const bool kept = K % blockDim.x == 0 && steps <= kKeptSteps &&
                     blockDim.x / warpSize * kQ8BlockElements == blockDim.x;
-  float sums[kKeptSteps], scales[kKeptSteps];
 
+  // A row of at most kLoadedSteps columns a thread (a decode step's) is
+  // loaded whole before any of it is used, and read by constant indices. The
+  // loops below cannot hoist their loads - `residual` may alias an input, and
+  // their trip count is not constant - so each step's loads wait for the
+  // last step's store. The sums are added in the same order, so the results
+  // are the same.
+  constexpr int kLoadedSteps = 8;
+  if (kept && steps <= kLoadedSteps) {
+    float lhsValues[kLoadedSteps], rhsValues[kLoadedSteps],
+        weights[kLoadedSteps], rhsWeights[kLoadedSteps];
+#pragma unroll
+    for (int i = 0; i < kLoadedSteps; ++i) {
+      if (i < steps) {
+        const int64_t column = threadIdx.x + int64_t{i} * blockDim.x;
+        lhsValues[i] = lhs[rowOffset + column];
+        rhsValues[i] = rhs[rowOffset + column];
+        weights[i] = scale[column];
+        if (rhsScale)
+          rhsWeights[i] = rhsScale[column];
+      }
+    }
+    if (rhsScale) {
+      float rhsSquares = 0.0f;
+#pragma unroll
+      for (int i = 0; i < kLoadedSteps; ++i)
+        if (i < steps)
+          rhsSquares += rhsValues[i] * rhsValues[i];
+      blockInverseRms(rhsSquares, K, rhsEpsilon, reduction, &rhsInverseRms);
+    }
+    float localSumSquares = 0.0f;
+#pragma unroll
+    for (int i = 0; i < kLoadedSteps; ++i) {
+      if (i < steps) {
+        const float addend = rhsScale
+                                 ? rhsValues[i] * rhsInverseRms * rhsWeights[i]
+                                 : rhsValues[i];
+        lhsValues[i] += addend;
+        residual[rowOffset + threadIdx.x + int64_t{i} * blockDim.x] =
+            lhsValues[i];
+        localSumSquares += lhsValues[i] * lhsValues[i];
+      }
+    }
+    blockInverseRms(localSumSquares, K, epsilon, reduction, &inverseRms);
+#pragma unroll
+    for (int i = 0; i < kLoadedSteps; ++i) {
+      if (i < steps) {
+        const int64_t q8Block = waveInBlock + int64_t{i} * wavesPerBlock;
+        const float value = lhsValues[i] * inverseRms * weights[i];
+        if (normalized)
+          normalized[rowOffset + q8Block * kQ8BlockElements + lane] = value;
+        quantizeQ8Block(value, lane, sumMode,
+                        quantized[row * q8BlocksPerRow + q8Block]);
+      }
+    }
+    return;
+  }
+
+  if (rhsScale) {
+    float rhsSquares = 0.0f;
+    for (int64_t column = threadIdx.x; column < K; column += blockDim.x)
+      rhsSquares += rhs[rowOffset + column] * rhs[rowOffset + column];
+    blockInverseRms(rhsSquares, K, rhsEpsilon, reduction, &rhsInverseRms);
+  }
+
+  float sums[kKeptSteps], scales[kKeptSteps];
   float localSumSquares = 0.0f;
   for (int64_t column = threadIdx.x, step = 0; column < K;
        column += blockDim.x, ++step) {
@@ -527,24 +621,8 @@ __global__ void addRmsNormQuantizeQ8_1Kernel(const float *lhs, const float *rhs,
         }
     }
   }
+  blockInverseRms(localSumSquares, K, epsilon, reduction, &inverseRms);
 
-  // Each wave's sum by shuffles, then the waves' sums by the first wave.
-  const int lane = threadIdx.x % warpSize;
-  const int waveInBlock = threadIdx.x / warpSize;
-  const int wavesPerBlock = blockDim.x / warpSize;
-  const float waveSumSquares = waveReduceSum(localSumSquares);
-  if (lane == 0)
-    reduction[waveInBlock] = waveSumSquares;
-  __syncthreads();
-  if (waveInBlock == 0) {
-    const float blockSumSquares =
-        waveReduceSum(lane < wavesPerBlock ? reduction[lane] : 0.0f);
-    if (lane == 0)
-      inverseRms = rsqrtf(blockSumSquares / static_cast<float>(K) + epsilon);
-  }
-  __syncthreads();
-
-  const int64_t q8BlocksPerRow = K / kQ8BlockElements;
   for (int64_t q8Block = waveInBlock, step = 0; q8Block < q8BlocksPerRow;
        q8Block += wavesPerBlock, ++step) {
     const int64_t column = q8Block * kQ8BlockElements + lane;
@@ -566,27 +644,8 @@ __global__ void addRmsNormQuantizeQ8_1Kernel(const float *lhs, const float *rhs,
       if (normalized)
         normalized[rowOffset + column] = value;
     }
-
-    float maximum = waveReduceMax(fabsf(value));
-    maximum = __shfl(maximum, 0);
-    const float q8Scale = maximum / 127.0f;
-    int quant = q8Scale == 0.0f ? 0 : static_cast<int>(roundf(value / q8Scale));
-    quant = quant < -127 ? -127 : (quant > 127 ? 127 : quant);
-    const int quantizedSum = waveReduceSum(quant);
-
-    Q8_1Block &outputBlock = quantized[row * q8BlocksPerRow + q8Block];
-    if (lane < kQ8BlockElements)
-      outputBlock.qs[lane] = static_cast<int8_t>(quant);
-    if (lane == 0) {
-      outputBlock.d = floatToHalfBits(q8Scale);
-      if (sumMode == kSumIntegerForOneRow) {
-        const int16_t signedSum = static_cast<int16_t>(quantizedSum);
-        __builtin_memcpy(&outputBlock.s, &signedSum, sizeof(signedSum));
-      } else {
-        outputBlock.s =
-            floatToHalfBits(q8Scale * static_cast<float>(quantizedSum));
-      }
-    }
+    quantizeQ8Block(value, lane, sumMode,
+                    quantized[row * q8BlocksPerRow + q8Block]);
   }
 }
 
@@ -1992,7 +2051,7 @@ template <typename Block,
           float (*Dot)(const Block &, int, const int *, float, float)>
 int launch(void *stream, const float *activation, const void *packedWeights,
            float *output, int64_t M, int64_t N, int64_t K, int64_t batchCount,
-           int sumMode, void *q8Scratch, size_t q8ScratchBytes) {
+           int sumMode, void *q8Scratch, size_t q8ScratchBytes, int formatId) {
   if (reinterpret_cast<uintptr_t>(packedWeights) % alignof(Block) != 0) {
     std::fprintf(stderr,
                  "[custom_kernels] hip_kquant_matmul: packed weights "
@@ -2044,10 +2103,11 @@ int launch(void *stream, const float *activation, const void *packedWeights,
       batchCount, waveSize, sumMode);
   if (quantizeStatus != 0)
     return quantizeStatus;
+  // The format names the product's measured launch (autotune/kquant_mmvq).
   return launchPreparedQ8<Block, Dot>(
       stream, static_cast<const Q8_1Block *>(q8Scratch), packedWeights,
       output, M, N, K, batchCount, waveSize,
-      deviceInfo.defaultMmvqThreads);
+      deviceInfo.defaultMmvqThreads, /*q8=*/{}, formatId);
 }
 
 template <typename Block,
@@ -3374,7 +3434,7 @@ extern "C" int hip_kquant_matmul(void *stream, const float *activation,
     using Format = decltype(format);
     return launch<typename Format::Block, Format::Dot>(
         stream, activation, packedWeights, output, M, N, K, batchCount, sumMode,
-        q8Scratch, q8ScratchBytes);
+        q8Scratch, q8ScratchBytes, formatId);
   });
   if (status != kUnsupportedFormat)
     return status;

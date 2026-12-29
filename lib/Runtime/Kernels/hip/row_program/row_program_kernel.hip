@@ -226,6 +226,22 @@ __global__ void __launch_bounds__(kMaxThreads)
         x[p] = op == HIP_ROW_ADD_VECTOR ? x[p] + y[p] : x[p] * y[p];
       writeRow(regs, dst, x);
       break;
+    case HIP_ROW_MIN_SCALAR:
+    case HIP_ROW_MAX_SCALAR:
+      // hip.min's and hip.max's NaN; the values past K stay 0 (a norm after
+      // sums them).
+      readRow(regs, a, x);
+      readRow(vectors, b, y);
+#pragma unroll
+      for (int p = 0; p < P; ++p) {
+        const int64_t column = static_cast<int64_t>(p) * threads + tid;
+        const bool keep = x[p] != x[p] || (op == HIP_ROW_MIN_SCALAR
+                                               ? x[p] < y[p]
+                                               : x[p] > y[p]);
+        x[p] = column < K ? (keep ? x[p] : y[p]) : 0.0f;
+      }
+      writeRow(regs, dst, x);
+      break;
     case HIP_ROW_ADD:
     case HIP_ROW_MUL:
       readRow(regs, a, x);
@@ -354,7 +370,9 @@ extern "C" int hip_row_program(void *stream, const void *const *rows,
   program.halfRows = half_rows;
   program.vectorCount = vector_count;
   for (int at = 0; at < instructions; ++at)
-    if (code[4 * at] == HIP_ROW_MUL_SCALAR)
+    if (code[4 * at] == HIP_ROW_MUL_SCALAR ||
+        code[4 * at] == HIP_ROW_MIN_SCALAR ||
+        code[4 * at] == HIP_ROW_MAX_SCALAR)
       program.scalarVectors |= 1 << code[4 * at + 3];
   // The fewest values a thread that keep the threads within a workgroup.
   // (More threads with fewer values each: an instruction's work a thread

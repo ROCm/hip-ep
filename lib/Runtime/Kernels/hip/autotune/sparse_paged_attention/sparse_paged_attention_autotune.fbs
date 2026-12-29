@@ -1,0 +1,25 @@
+namespace hipdnn_ep.sparse_paged_lut;
+struct Config {
+  waves:int;
+  splits:int;
+}
+table Point {
+  phase:string;
+  shape:string;
+  runtime_shape:string;
+  config:uint;
+}
+table SparsePagedAttentionLut {
+  schema_version:uint = 1;
+  kernel_abi:string;
+  gpu_arch:string;
+  op:string;
+  layout:string;
+  dtype:string;
+  configs:[Config];
+  points:[Point];
+}
+root_type SparsePagedAttentionLut;
+file_identifier "SPAL";
+
+file_extension "fb";

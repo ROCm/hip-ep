@@ -48,6 +48,7 @@
 #include <cstdio>
 #include <cstring>
 #include <limits>
+#include <type_traits>
 
 // llama.cpp's RDNA (vendors/hip.h) and V_DOT2_F32_F16_AVAILABLE
 // (common.cuh) device groupings.
@@ -76,7 +77,7 @@ constexpr int kExtentKeysPerBlock = 16 * kExtentThreads;
 constexpr int kMaxSparseTokens = 2;
 constexpr int kVisibleThreads = 512;
 constexpr int kVisibleKeysPerThread = 8;
-constexpr int kMaximumParallelBlocks = 64;
+constexpr int kMaximumParallelBlocks = kMaxCombinedSplits;
 // Widest single load or store (ggml_cuda_get_max_cpy_bytes) and the 32-bit
 // words it moves.
 constexpr int kCopyBytes = 16;
@@ -1371,17 +1372,18 @@ int visitShape(const TileAttentionArgs &a, Visitor &&visit) {
   int64_t group = maxGroup;
   while (group > 1 && ratio % group != 0)
     group /= 2;
-  // A group no power of two divides (three query heads a KV head) is padded
-  // to the next one: decoding reads the cache once a KV head instead of once
-  // a query head, at the cost of idle columns a longer step, bounded by its
-  // arithmetic, would pay for - unless the keys have no ungrouped form.
-  if (group == 1 && (DKQ > kUngroupedMaxWidth ||
-                     (ratio > 1 && ratio < maxGroup &&
-                      a.queryTokens <= kPaddedGroupTokens))) {
-    group = 2;
-    while (group < maxGroup && group < ratio)
-      group *= 2;
-  }
+  // A group the largest dividing power of two leaves smaller than the KV
+  // head's query heads (three, or six, a KV head) is padded to the next power
+  // of two: a short step reads the cache once a KV head instead of once a
+  // group, at the cost of idle columns a longer step, bounded by its
+  // arithmetic, would pay for - as are any keys that have no ungrouped form.
+  int64_t padded = 2;
+  while (padded < maxGroup && padded < ratio)
+    padded *= 2;
+  if ((group == 1 && DKQ > kUngroupedMaxWidth) ||
+      (group < ratio && ratio <= padded &&
+       a.queryTokens <= kPaddedGroupTokens))
+    group = padded;
   return visitGroup<DKQ, DV, maxGroup>(group, a, visit);
 }
 
@@ -1404,6 +1406,44 @@ int launchTileAttention(const TileAttentionArgs &a) {
     return kTileUnsupported;
   return visitTile(
       a, [&](auto shape) { return launchTile<decltype(shape)>(a, device); });
+}
+
+int launchSplitCombine(const TileAttentionArgs &a, const float *parts,
+                       const float2 *meta, int splits, int keyTile) {
+  if (splits < 1 || splits > kMaximumParallelBlocks)
+    return kTileUnsupported;
+  // The splits' extent as their kernel finds it: the rows the cache update
+  // wrote, else the live keys.
+  const KeyExtent keyExtent{
+      nullptr,
+      a.writtenRows,
+      static_cast<int32_t>(a.writtenRowCount),
+      static_cast<int32_t>(std::min<int64_t>(a.liveKeys, a.cacheCapacity)),
+      static_cast<int32_t>(std::min<int64_t>(a.liveKeys, a.cacheCapacity)),
+      /*granularity=*/1};
+  const auto launch = [&](auto dv) {
+    hipLaunchKernelGGL(tileCombineKernel<decltype(dv)::value>,
+                       dim3(static_cast<unsigned>(a.queryHeads),
+                            static_cast<unsigned>(a.queryTokens),
+                            static_cast<unsigned>(a.batchCount)),
+                       dim3(decltype(dv)::value), 0, a.stream, parts, meta,
+                       a.sinks, a.output, keyExtent, splits, /*ncols1=*/1,
+                       keyTile);
+    return static_cast<int>(hipGetLastError());
+  };
+  (void)hipGetLastError();
+  switch (a.valueDimension) {
+  case 64:
+    return launch(std::integral_constant<int, 64>{});
+  case 128:
+    return launch(std::integral_constant<int, 128>{});
+  case 256:
+    return launch(std::integral_constant<int, 256>{});
+  case 512:
+    return launch(std::integral_constant<int, 512>{});
+  default:
+    return kTileUnsupported;
+  }
 }
 
 size_t tileAttentionScratchBytes(const TileAttentionArgs &a) {

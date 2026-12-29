@@ -331,6 +331,27 @@ HIPDNN_EP_RT_EXPORT int hipdnn_ep_roctx_enabled(void);
 // operator range. No-op when ROCTx is off or the library has no roctxMarkA.
 HIPDNN_EP_RT_EXPORT void hipdnn_ep_roctx_mark(const char *name);
 
+// Process-wide registry of QMoE expert caches (qmoe_cache_registry.cpp, native
+// for the same reason as tls_stream.cpp). Each RuntimeState sizes its expert
+// cache from the device memory free at its first QMoE call, so another session
+// or partition on the device may later find no room for its transients; an
+// out-of-memory allocation in any of them may reclaim an idle pool. A
+// native model DLL links its own copy and sees only its own caches.
+//
+// The callback reclaims a pool and returns the bytes freed. It runs outside
+// the registry lock; until it returns, marking that owner
+// busy or unregistering it waits, so it must not do either itself.
+HIPDNN_EP_RT_EXPORT void
+hipdnn_ep_qmoe_cache_register(void *owner, int device,
+                              size_t (*release)(void *owner, size_t bytes));
+HIPDNN_EP_RT_EXPORT void hipdnn_ep_qmoe_cache_unregister(void *owner);
+// A busy owner's cache is not released.
+HIPDNN_EP_RT_EXPORT void hipdnn_ep_qmoe_cache_set_busy(void *owner, int busy);
+// Reclaims one pool on `device` from an idle cache, `preferred`'s first.
+HIPDNN_EP_RT_EXPORT size_t hipdnn_ep_qmoe_cache_release_one(int device,
+                                                            void *preferred,
+                                                            size_t bytes);
+
 // Get hipBLASLt handle from state (for GEMM operations)
 // Returns: hipblasLtHandle_t cast to void* (NULL on error)
 // Ownership: Caller does NOT own handle (destroyed in cleanup)
@@ -381,6 +402,8 @@ void *hipdnn_ep_get_host_scratch_base(RuntimeState *state, size_t needed_size);
 void *hipdnn_ep_state_get_workspace(RuntimeState *state);
 size_t hipdnn_ep_state_get_workspace_size(RuntimeState *state);
 int hipdnn_ep_state_ensure_workspace(RuntimeState *state, size_t needed_size);
+// Optional scratch may use spare memory without reclaiming expert pools.
+int hipdnn_ep_state_try_workspace(RuntimeState *state, size_t needed_size);
 
 // Pinned host mirror for QMoE routing readback.
 void *hipdnn_ep_state_get_qmoe_host_scratch(RuntimeState *state);
@@ -445,11 +468,12 @@ int hipdnn_ep_state_ensure_matmul_dp4a_scratch(RuntimeState *state,
                                                size_t needed_size);
 
 // Per-session scratch for hip.matmul_nbits_group's multi-row SiLU path (the
-// up projection before it is combined with the gate). Same policy as the dp4a
-// scratch above.
+// up projection before it is combined with the gate). Optional merged
+// projections pass may_reclaim=0 so a failed probe leaves experts in place.
 void *hipdnn_ep_state_get_matmul_group_scratch(RuntimeState *state);
 int hipdnn_ep_state_ensure_matmul_group_scratch(RuntimeState *state,
-                                                size_t needed_size);
+                                                size_t needed_size,
+                                                bool may_reclaim);
 
 // Per-session scratch for split-row ReduceSum/ReduceMean (fp32 partial sums).
 // Same policy as the scratch buffers above: grown on demand, never shrunk,
@@ -1262,6 +1286,13 @@ int wrap_reduce_product(RuntimeState *state, void *lhs, void *rhs, void *output,
                         int64_t first_axis, int64_t num_axes, int64_t mean,
                         int64_t data_type);
 
+// FP16 alternating normalization of batch * sequence independent 4x4
+// matrices. The input is the softmax result; the kernel first adds epsilon,
+// then performs `iterations` ReduceSum/Add/Div rounds over axes 2 and 3.
+int wrap_sinkhorn_norm(RuntimeState *state, void *input, void *output,
+                       int64_t batch, int64_t sequence, int64_t epsilon_bits,
+                       int64_t iterations);
+
 // Quantized element-wise wrapper (NumPy-style multidirectional broadcasting,
 // arbitrary rank). `kind` selects the operation (HIPDNN_EP_QELEMENTWISE_*).
 //
@@ -1721,9 +1752,11 @@ int wrap_pow(RuntimeState *state, void *input, void *output,
 int wrap_swiglu(RuntimeState *state, void *gate, void *up, void *output,
                 int64_t num_elements, int64_t data_type);
 
-// Half buffers with FP32 sigmoid and multiply intermediates.
+// Half buffers with FP32 sigmoid and multiply intermediates. A nonzero
+// round_before_cast rounds the last product to FP32 before it converts to half.
 int wrap_swiglu_promoted(RuntimeState *state, void *gate, void *up,
-                         void *output, int64_t num_elements, int64_t data_type);
+                         void *output, int64_t num_elements, int64_t data_type,
+                         int32_t round_before_cast);
 
 // Clamped SwiGLU (hip.swiglu with activation_alpha / activation_beta /
 // swiglu_limit): g = min(gate, limit), u = clamp(up, -limit, limit),
@@ -1759,6 +1792,13 @@ int wrap_pool(RuntimeState *state, void *input, void *output, void *indices,
               int64_t p1, int64_t p2, int64_t dil0, int64_t dil1, int64_t dil2,
               int64_t storage_order, int64_t ceil_mode, int64_t has_indices,
               int64_t count_include_pad, int64_t p);
+// hip.pool with channels_last: AVERAGE or MAX over K x K windows with stride
+// K (K 2 or 4), no padding and no dilation, on input [N, H, W, C] into output
+// [N, H / K, W / K, C]. data_type: HIPDNN_EP_DATATYPE_* (FLOAT, HALF,
+// BFLOAT16).
+int wrap_pool_tile_nhwc(RuntimeState *state, void *input, void *output,
+                        int64_t data_type, int64_t pool_mode, int64_t N,
+                        int64_t H, int64_t W, int64_t C, int64_t K);
 // hip.pool with quantized I/O (its qdq_* attributes): the arguments of
 // wrap_pool, then the parameters of the two ends. input and output hold codes
 // of data_type (INT8, UINT8, INT16 or UINT16); the kernel dequantizes what it
@@ -1870,10 +1910,22 @@ int wrap_mrotary_embedding(RuntimeState *state, void *input, void *position_ids,
 // norm_num_elements is the reduction width the lowering derived from `axis`
 // (the product of the input dims from `axis` on). It is independent of
 // scale_num_elements, which may cover several rows for a grouped norm.
+// Each tensor has its own HIPDNN_EP_DATATYPE_* (FLOAT or HALF), e.g. an fp16
+// input normalized with an fp32 scale into an fp16 output. Equal dtypes run
+// the packed and narrow fast paths.
 int wrap_rms_norm(RuntimeState *state, void *input, void *scale, void *output,
                   int64_t input_num_elements, int64_t scale_num_elements,
-                  int64_t norm_num_elements, int64_t element_size_bytes,
-                  int64_t axis, float epsilon, int64_t stash_type);
+                  int64_t norm_num_elements, int64_t input_dtype,
+                  int64_t scale_dtype, int64_t output_dtype, int64_t axis,
+                  float epsilon, int64_t stash_type);
+// hip.rms_norm {round_steps}: wrap_rms_norm with the bits of the separate fp32
+// ops (hip_custom_kernels.h, hip_rms_norm_steps).
+int wrap_rms_norm_steps(RuntimeState *state, void *input, void *scale,
+                        void *output, int64_t input_num_elements,
+                        int64_t scale_num_elements, int64_t norm_num_elements,
+                        int64_t input_dtype, int64_t scale_dtype,
+                        int64_t output_dtype, int64_t axis, float epsilon,
+                        int64_t stash_type);
 
 // LayerNormalization operation wrapper (standard ONNX opset 17+)
 // bias, mean, inv_std may be nullptr when optional inputs/outputs are absent
@@ -1976,8 +2028,10 @@ int wrap_group_norm_qdq(RuntimeState *state, void *input, void *scale,
 // length. activation 0 is sigmoid, 1 is SiLU.
 int wrap_gated_rms_norm(RuntimeState *state, void *input, void *scale,
                         void *gate, void *output, int64_t input_num_elements,
-                        int64_t norm_size, int64_t element_size_bytes,
-                        int64_t activation, float epsilon);
+                        int64_t norm_size, int64_t input_dtype,
+                        int64_t scale_dtype, int64_t gate_dtype,
+                        int64_t output_dtype, int64_t activation,
+                        float epsilon);
 
 // com.microsoft EngramGate. key / query / output / normed are
 // (B, S, hc, hidden), value is (B, S, hidden), scales are (hc, hidden).
@@ -2061,15 +2115,17 @@ int wrap_skip_simplified_layer_norm(
     int64_t gamma_num_elements, int64_t element_size_bytes, float epsilon,
     void *a_quant, void *a_scale, int64_t quant_block_size);
 
-// Same op with an element size per tensor (bias shares skip's); emitted only
-// when they differ, e.g. an fp32 residual with fp16 skip/gamma/output. A
-// sum_element_size is ignored when input_skip_bias_sum is nullptr.
+// Same op with an element size per tensor (bias shares skip's); emitted when
+// they differ, e.g. an fp32 residual with fp16 skip/gamma/output, or when
+// round_sum is set. A sum_element_size is ignored when input_skip_bias_sum is
+// nullptr. round_sum gives the bits of a separate Add and wrap_rms_norm.
 int wrap_skip_simplified_layer_norm_mixed(
     RuntimeState *state, void *input, void *skip, void *gamma, void *bias,
     void *output, void *input_skip_bias_sum, int64_t input_num_elements,
     int64_t gamma_num_elements, int64_t input_element_size,
     int64_t skip_element_size, int64_t gamma_element_size,
-    int64_t output_element_size, int64_t sum_element_size, float epsilon);
+    int64_t output_element_size, int64_t sum_element_size, float epsilon,
+    int32_t round_sum);
 
 // MatMulNBits operation wrapper (quantized N-bit matrix multiplication)
 // Dequantizes packed int4 weights and computes Y = A @ dequant(B)^T + bias
@@ -2120,8 +2176,9 @@ int wrap_dequant_bnb4(RuntimeState *state, void *packed, void *absmax,
 // hip.matmul_nbits_group: 1-4 N-bit weights (no bias) that read the same
 // activation A [batch_count x M x K]. Segment s has weight B<s>
 // [N<s> x k_blocks x blob_size], scales<s> [N<s> x k_blocks] and, for
-// asymmetric weights, zero_points<s> (uint8, packed at `bits` bits per
-// value); either every segment has zero points or none does.
+// asymmetric weights, zero_points<s> (zp_elem_size=1: uint8 packed at `bits`
+// bits per value; zp_elem_size=2: fp16 [N<s>, k_blocks]); either every segment
+// has zero points or none does.
 // epilogue HIP_MATMUL_GROUP_EPI_CONCAT writes out<s> = A @ dequant(B<s>)^T;
 // HIP_MATMUL_GROUP_EPI_SILU_MUL (nseg == 2, N0 == N1, fp16) writes
 // out0 = silu(A @ dequant(B0)^T) * (A @ dequant(B1)^T). Unused segments pass
@@ -2136,8 +2193,8 @@ int wrap_matmul_nbits_group(
     const void *zero_points2, const void *zero_points3, void *out0, void *out1,
     void *out2, void *out3, int64_t N0, int64_t N1, int64_t N2, int64_t N3,
     int64_t M, int64_t K, int64_t batch_count, int64_t bits, int64_t block_size,
-    int64_t elem_size, int64_t scale_elem_size, int64_t epilogue,
-    const void *a_quant, const void *a_scale);
+    int64_t elem_size, int64_t zp_elem_size, int64_t scale_elem_size,
+    int64_t epilogue, const void *a_quant, const void *a_scale);
 
 // GatherBlockQuantized operation wrapper (com.microsoft).
 // Gather + block-wise dequantize: gather rows from `data` along
